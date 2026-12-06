@@ -68,6 +68,7 @@ import text;
 import tc_rows;
 import tc_traits;
 import testgen;
+import threads;
 import typeck;
 import unsafety;
 import ir.bytes;
@@ -386,6 +387,7 @@ fn main() -> i32 {
             // stage0's checker reports these: every later pass reads the bodies' error flags
             unsafety.check(&mut d, c, &sg, &ds, &md, &fl, &nm, &lx, &set, &toks, &cut, &tree, &bk);
             ffi_check.variadic_diags(&mut d, c, &sg, &ds, &nm, &lx, &set, &toks, &tree);
+            threads.check(&mut d, c, &mut sg, &ds, &md, &fl, &nm, &lx, &set, &toks, &tree, &cp);
             // the call graph reads the kinds of the bodies' types (drop glue)
             let cg = callgraph.build_all(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
             recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);

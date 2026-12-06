@@ -1,0 +1,199 @@
+// Thread-crossing captures (E0802, E0806), read from the closure bodies and their captures
+// (`captures`) and the checker's facts, in every checked body without an error (stage0 checks
+// them as a body's check ends; they give the body no error):
+// - sent: a `spawn` body, and the `a` / `b` arguments of `std.thread.join`: a capture by `&`
+//   (`M_REF`) needs `T: Sync` (E0802 case `sync`, at its first use), any other `T: Send` (the
+//   plain case, at its first mutating use);
+// - shared: the `body` argument of `std.thread.par_for` / `par_for_mut`, called from many threads
+//   at once: a `&mut` capture is E0802 case `par-mut` (at its first mutating use), any other
+//   needs `T: Sync` (case `sync`, at its first use);
+// - such an argument must be a closure literal or a fn item, looked for through the `Unary` and
+//   `Postfix` nodes over it that start at its first token (a fn item made a value on one of
+//   them): any other is E0806.
+// T is the captured local's type; the trait answers are asked in the body's environment, the
+// questions not decided yet solved once for all bodies. A body whose error state the checker
+// does not know (`tc_facts.B_ERROR_UNK`) is checked as one without error: where stage0 finds an
+// error there it rejects the program anyway. A body with a node the checker did not decide, a
+// closure whose captures `captures` did not decide, and an answer still open after the solve
+// report nothing.
+import ast;
+import captures;
+import consteval;
+import decls;
+import diag;
+import diag_sigs;
+import diag_tc;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import lex;
+import modules;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import unsafety;
+import ir.types;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+const SENT: u8 = 0;
+const SHARED: u8 = 1;
+
+// The E0802 questions: per capture its decl, type, trait (NONE: case `par-mut`, no question),
+// token, binding row, and whether the case is `sync`.
+struct Asked {
+    d: vec.Vec<u32>,
+    ty: vec.Vec<u32>,
+    tr: vec.Vec<u32>,
+    tok: vec.Vec<u32>,
+    bind: vec.Vec<u32>,
+    sync: vec.Vec<bool>,
+}
+
+// E0802 and E0806 over every checked body without an error.
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, cp: &captures.Captures) {
+    // `std.thread.join`, `par_for`, `par_for_mut`: (decl, the arguments checked, how, callee text)
+    let th = sigs.builtin_module(fl, md, mem.str_bytes("std.thread"));
+    let join = thread_fn(ds, nm, th, "join");
+    let pf = thread_fn(ds, nm, th, "par_for");
+    let pfm = thread_fn(ds, nm, th, "par_for_mut");
+    let mut q = Asked.{ d: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), tr: vec.Vec::<u32>.new(), tok: vec.Vec::<u32>.new(), bind: vec.Vec::<u32>.new(), sync: vec.Vec::<bool>.new() };
+    let send = tc.tq.tr.lang.send;
+    let sync = tc.tq.tr.lang.sync;
+    for dd in 0..ds.decls() {
+        let b = unsafety.body_of(tc, ds, tree, dd as% u32);
+        if b.d == NONE || tc.fx.body.as_slice()[dd] & (tc_facts.B_ERROR | tc_facts.B_UNKNOWN) != 0 { continue; }
+        let (clo, chi) = cp.bodies(b.d);
+        for k in clo..chi {
+            if cp.kind.as_slice()[k] == captures.CK_SPAWN { ask(&mut q, tc, cp, k, SENT, b.d, send, sync); }
+        }
+        if join == NONE && pf == NONE && pfm == NONE { continue; }
+        let (rlo, rhi) = unsafety.steps(&tc.fx, b);
+        for x in rlo..rhi {
+            let tok = tc.fx.tok.as_slice()[x];
+            let c = tc.fx.decl.as_slice()[x];
+            if tc.fx.d.as_slice()[x] != b.d || tc.fx.kind.as_slice()[x] != tc_facts.T_FN || consteval.tk(t, tok) != terminals.T_L_PAREN || c == NONE { continue; }
+            // the argument positions checked: `join` its first two, `par_for` its third,
+            // `par_for_mut` its second
+            let (i0, i1, cross, callee) = if c == join then (0usize, 2usize, SENT, "`thread.join`") else if c == pf then (2usize, 3usize, SHARED, "`thread.par_for`") else if c == pfm then (1usize, 2usize, SHARED, "`thread.par_for_mut`") else (0usize, 0usize, SENT, "");
+            if i1 == 0 { continue; }
+            let args = unsafety.args_at(tree, b, tok);
+            if args == NONE { continue; }
+            let ks = tree.kids.row(args as usize);
+            for i in i0..i1 {
+                if i >= ks.len() { break; }
+                let arg = (b.base + ks[i] as usize) as% u32;
+                let (core, item) = wrapped(tc, tree, b.base, arg);
+                let k = cp.row_of(b.d, core);
+                if k != NONE {
+                    ask(&mut q, tc, cp, k as usize, cross, b.d, send, sync);
+                } else if !item {
+                    d.begin(806, "");
+                    d.arg("callee", mem.str_bytes(callee));
+                    let (f, s, z) = diag_tc.node_span(tree, lx, set, t, arg);
+                    d.end(f, s, z);
+                }
+            }
+        }
+    }
+    answer(d, tc, sg, ds, nm, lx, set, t, tree, &q);
+}
+
+// The decl of `std.thread.<name>` (NONE: none).
+fn thread_fn(ds: &decls.Decls, nm: &intern.Interned, th: u32, name: &str) -> u32 {
+    if th == NONE { return NONE; }
+    let s = modules.lookup(&nm.tab, mem.str_bytes(name));
+    if s == NONE { return NONE; }
+    let c = ds.module_item(th, s);
+    if c == NONE || ds.kind.as_slice()[c as usize] != decls.DK_FN { return NONE; }
+    return c;
+}
+
+// Argument row arg's core: the last of the `Unary` and `Postfix` nodes with one child that
+// starts at their own first token, from arg down; and whether a fn item was made a value on one.
+fn wrapped(tc: &tc_rows.Typeck, tree: &ast.Ast, base: usize, arg: u32) -> (u32, bool) {
+    let mut cur = arg as usize;
+    let mut item = tc.fn_item.as_slice()[cur];
+    let n = tree.kind.len();
+    for _ in 0..n {
+        let k = tree.kind.as_slice()[cur];
+        let ks = tree.kids.row(cur);
+        if (k != node_kinds.KIND_UNARY && k != node_kinds.KIND_POSTFIX) || ks.len() != 1 { break; }
+        let c = base + ks[0] as usize;
+        if tree.tok.as_slice()[c] != tree.tok.as_slice()[cur] { break; }
+        cur = c;
+        item = item || tc.fn_item.as_slice()[cur];
+    }
+    return (cur as% u32, item);
+}
+
+// The E0802 questions of the captures of closure body k of decl dd, crossing threads as cross.
+fn ask(q: &mut Asked, tc: &tc_rows.Typeck, cp: &captures.Captures, k: usize, cross: u8, dd: u32, send: u32, sync: u32) {
+    if !cp.known.as_slice()[k] { return; }
+    let cs = cp.caps.row(k);
+    for j in 0..cs.len() {
+        let c = cs[j];
+        let ty = tc.loc.as_slice()[c.binding as usize];
+        if ty == NONE || ty == UNK || ty == ERR || tc_rows.is_lit(ty) { continue; }
+        let by_ref = c.mode == captures.M_REF;
+        q.d.push(dd);
+        q.ty.push(ty);
+        q.bind.push(c.binding);
+        if cross == SHARED && !by_ref {
+            q.tr.push(NONE);
+            q.tok.push(c.first_mut);
+            q.sync.push(false);
+        } else if cross == SHARED || by_ref {
+            q.tr.push(sync);
+            q.tok.push(c.first_use);
+            q.sync.push(true);
+        } else {
+            q.tr.push(send);
+            q.tok.push(c.first_mut);
+            q.sync.push(false);
+        }
+    }
+}
+
+// The answers of q, the open ones solved once; E0802 for each capture whose trait does not hold.
+fn answer(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, q: &Asked) {
+    let mut open = false;
+    for i in 0..q.d.len() {
+        let tr = q.tr.as_slice()[i];
+        if tr == NONE { continue; }
+        let sc = sigs.scope_of(&sg.cx, ds, q.d.as_slice()[i], NONE);
+        let e = tc.tq.tr.env_of(sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi);
+        if tc.tq.holds(sg, e, q.ty.as_slice()[i], tr) == tc_traits.A_WAIT { open = true; }
+    }
+    if open { tc.tq.solve(sg); }
+    let mut buf = vec.Vec::<u8>.new();
+    for i in 0..q.d.len() {
+        let tr = q.tr.as_slice()[i];
+        let sc = sigs.scope_of(&sg.cx, ds, q.d.as_slice()[i], NONE);
+        let ty = q.ty.as_slice()[i];
+        if tr != NONE {
+            let e = tc.tq.tr.env_of(sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi);
+            if tc.tq.holds(sg, e, ty, tr) != tc_traits.A_NO { continue; }
+        }
+        d.begin(802, if tr == NONE then "par-mut" else if q.sync.as_slice()[i] then "sync" else "");
+        let bind = q.bind.as_slice()[i];
+        let a0 = tree.tok.as_slice()[bind as usize];
+        let a = if consteval.tk(t, a0) == terminals.T_KW_MUT then a0 + 1 else a0;
+        let (f, s, z) = modules.tok_span(lx, set, t, a);
+        d.arg("name", &set.file(f as usize)[s as usize..(s + z) as usize]);
+        buf.clear();
+        let w = [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi];
+        diag_sigs.display(&mut buf, sg, ds, nm, &w, ty);
+        d.arg("type", buf.as_slice());
+        let (f2, s2, z2) = modules.tok_span(lx, set, t, q.tok.as_slice()[i]);
+        d.end(f2, s2, z2);
+    }
+}
