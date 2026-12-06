@@ -1,7 +1,7 @@
 // Tests of `holds`: every separate struct or enum cycle reported once, also those a component has
 // left after a report, the same cycle at other args not again, a long ring of structs as one
 // report, and alias cycles in the order signature building meets them (a fn type's return before
-// its params).
+// its params), and types too deep through fields reported once per new cause.
 import diag;
 import files;
 import holds;
@@ -113,4 +113,24 @@ test fn cycle_past_a_slice_alignment() {
 test fn cycle_beside_an_unevaluated_length() {
     let m = holds_messages("struct S { s: S, a: [u8; (1usize, 2usize).0] }\nfn main() -> i32 {\n    return 0;\n}\n");
     debug.assert(lines(m.as_slice()) == 1 && test_kit.has(m.as_slice(), "`main.S` holds itself by value"), "the cycle does not depend on a length stage1 does not evaluate");
+}
+
+test fn too_deep_through_fields_once_per_new_cause() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("struct D0<T> { x: T }\n"));
+    for i in 1..10u32 {
+        src.extend_from_slice(mem.str_bytes("struct D"));
+        text.push_u32(&mut src, i);
+        src.extend_from_slice(mem.str_bytes("<T> { x: D"));
+        text.push_u32(&mut src, i - 1);
+        src.extend_from_slice(mem.str_bytes("<D"));
+        text.push_u32(&mut src, i - 1);
+        src.extend_from_slice(mem.str_bytes("<T>> }\n"));
+    }
+    src.extend_from_slice(mem.str_bytes("fn f(x: &D9<u8>) {}\nstruct H { h: D9<u8> }\nstruct P<T> { v: T, n: *const P<(T,)> }\nfn main() -> i32 {\n    return 0;\n}\n"));
+    let m = holds_messages(text.string_of(src.as_slice()).as_str());
+    let ms = m.as_slice();
+    debug.assert(lines(ms) == 3, "`D9<T>`, `D9<u8>` first reached by `f`, the family of `P`; not `H`, which holds a type too deep");
+    debug.assert(test_kit.has(ms, "type nested deeper than 1000 levels\n"), "E0005 case `type`");
+    debug.assert(!test_kit.has(ms, "holds itself by value"), "no cycle");
 }
