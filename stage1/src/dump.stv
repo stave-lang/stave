@@ -26,6 +26,7 @@
 import ast;
 import consteval;
 import files;
+import fmt_cmd;
 import generated.ll1_table;
 import generated.terminals;
 import diag;
@@ -36,14 +37,33 @@ import items;
 import kinds;
 import lex;
 import modules;
+import paths;
 import resolve;
 import sigs;
 import source;
 import tc_rows;
 import text;
 import ir.types;
+import std.io;
 import std.mem;
+import std.string;
 import std.vec;
+
+pub const D_TOKENS: u32 = 1;
+pub const D_ITEMS: u32 = 2;
+pub const D_AST: u32 = 4;
+pub const D_STRINGS: u32 = 8;
+pub const D_NAMES: u32 = 16;
+pub const D_SIGS: u32 = 32;
+pub const D_KINDS: u32 = 64;
+pub const D_TYPES: u32 = 128;
+pub const D_MIR: u32 = 256;
+pub const D_FLOW: u32 = 512;
+pub const D_BORROW: u32 = 1024;
+pub const D_LIR: u32 = 2048;
+pub const D_IR: u32 = 4096;
+pub const D_OPT: u32 = 8192;
+pub const D_DIAGS: u32 = 16384;
 
 pub fn tokens(lx: &lex.Lexer, t: &lex.Tokens) -> vec.Vec<u8> {
     let mut buf = vec.Vec::<u8>.with_capacity(t.kind.len() * 12);
@@ -734,4 +754,139 @@ fn decl_line(buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modul
         }
     }
     buf.push(10);
+}
+
+// Returns the dump bit for stage name `st`, or an error when unknown/unimplemented.
+pub fn dump_bit(st: &[u8]) -> Result<u32, string.String> {
+    if text.eq_str(st, "tokens") { return Result.Ok(D_TOKENS); }
+    if text.eq_str(st, "items") { return Result.Ok(D_ITEMS); }
+    if text.eq_str(st, "ast") { return Result.Ok(D_AST); }
+    if text.eq_str(st, "strings") { return Result.Ok(D_STRINGS); }
+    if text.eq_str(st, "names") { return Result.Ok(D_NAMES); }
+    if text.eq_str(st, "sigs") { return Result.Ok(D_SIGS); }
+    if text.eq_str(st, "kinds") { return Result.Ok(D_KINDS); }
+    if text.eq_str(st, "types") { return Result.Ok(D_TYPES); }
+    if text.eq_str(st, "mir") { return Result.Ok(D_MIR); }
+    if text.eq_str(st, "flow") { return Result.Ok(D_FLOW); }
+    if text.eq_str(st, "borrow") { return Result.Ok(D_BORROW); }
+    if text.eq_str(st, "lir") { return Result.Ok(D_LIR); }
+    if text.eq_str(st, "ir") { return Result.Ok(D_IR); }
+    if text.eq_str(st, "opt") { return Result.Ok(D_OPT); }
+    if text.eq_str(st, "diags") { return Result.Ok(D_DIAGS); }
+    let s = text.string_of(st);
+    return Result.Err(f"dump `{s}` is not implemented in stage1");
+}
+
+fn push_io_err(action: &str, path: &str, e: io.Error, err: &mut vec.Vec<u8>) {
+    let m = fmt_cmd.os_message(e);
+    let s = f"stage1: cannot {action} {path}: {m}\n";
+    err.extend_from_slice(s.as_bytes());
+}
+
+fn put_bytes(dir: &str, name: &str, data: &[u8], err: &mut vec.Vec<u8>) -> bool {
+    let path = paths.join(dir, name);
+    match io.write_file(path.as_str(), data) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            push_io_err("write", path.as_str(), e, err);
+            return false;
+        }
+    }
+    return true;
+}
+
+fn put_stage(dir: &str, stem: &str, wanted: bool, suppressed: bool, data: &Option<vec.Vec<u8>>, not_run: &mut string.String, err: &mut vec.Vec<u8>) -> bool {
+    if !wanted { return true; }
+    let fname = f"{stem}.txt";
+    if !suppressed {
+        match data {
+            Option.Some(b) => { return put_bytes(dir, fname.as_str(), b.as_slice(), err); }
+            Option.None => {}
+        }
+    }
+    let path = paths.join(dir, fname.as_str());
+    match io.remove_file(path.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            let nf = match e {
+                io.Error.NotFound => true,
+                _ => false,
+            };
+            if !nf {
+                push_io_err("remove", path.as_str(), e, err);
+                return false;
+            }
+        }
+    }
+    if !suppressed && not_run.len() == 0 { *not_run = string.String.from_str(stem); }
+    return true;
+}
+
+// Writes all requested dump files into `dir`, deleting stale unavailable/suppressed files and
+// recording the first unsuppressed unavailable stage in `not_run`.
+pub fn write_dir(
+    dir: &str,
+    mask: u32,
+    over_sigs: bool,
+    over: bool,
+    sigs_ok: bool,
+    no_ir: bool,
+    lx: &lex.Lexer,
+    toks: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    nm: &intern.Interned,
+    res: &resolve.Names,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    md: &modules.Modules,
+    kd: &Option<kinds.Kinds>,
+    tc: &Option<tc_rows.Typeck>,
+    mir_out: &Option<vec.Vec<u8>>,
+    flow_out: &Option<vec.Vec<u8>>,
+    borrow_out: &Option<vec.Vec<u8>>,
+    lir_out: &Option<vec.Vec<u8>>,
+    ir_out: &Option<vec.Vec<u8>>,
+    opt_out: &Option<vec.Vec<u8>>,
+    diags_dump: &Option<vec.Vec<u8>>,
+    not_run: &mut string.String,
+    err: &mut vec.Vec<u8>,
+) -> bool {
+    match io.create_dir_all(dir) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            push_io_err("create", dir, e, err);
+            return false;
+        }
+    }
+    if (mask & D_TOKENS) != 0 && !put_bytes(dir, "tokens.txt", tokens(lx, toks).as_slice(), err) { return false; }
+    if (mask & D_ITEMS) != 0 && !put_bytes(dir, "items.txt", items_txt(cut, tree).as_slice(), err) { return false; }
+    if (mask & D_AST) != 0 && !put_bytes(dir, "ast.txt", ast_txt(cut, tree, toks).as_slice(), err) { return false; }
+    if (mask & D_STRINGS) != 0 && !put_bytes(dir, "strings.txt", strings_txt(&nm.tab).as_slice(), err) { return false; }
+    if (mask & D_NAMES) != 0 && !put_bytes(dir, "names.txt", names_txt(res).as_slice(), err) { return false; }
+    let sig_d = if (mask & D_SIGS) != 0 && !over_sigs && sigs_ok then Option.Some(sigs_txt(sg, ds, md)) else Option.None;
+    if !put_stage(dir, "sigs", (mask & D_SIGS) != 0, over_sigs, &sig_d, not_run, err) { return false; }
+    let mut kind_d: Option<vec.Vec<u8>> = Option.None;
+    if (mask & D_KINDS) != 0 && !over {
+        match kd {
+            Option.Some(k) => { kind_d = Option.Some(kinds_txt(k)); }
+            Option.None => {}
+        }
+    }
+    if !put_stage(dir, "kinds", (mask & D_KINDS) != 0, over, &kind_d, not_run, err) { return false; }
+    let mut type_d: Option<vec.Vec<u8>> = Option.None;
+    if (mask & D_TYPES) != 0 && !over {
+        match tc {
+            Option.Some(c) => { type_d = Option.Some(types_txt(c, &sg.cx.tab, tree)); }
+            Option.None => {}
+        }
+    }
+    if !put_stage(dir, "types", (mask & D_TYPES) != 0, over, &type_d, not_run, err) { return false; }
+    if !put_stage(dir, "mir", (mask & D_MIR) != 0, over, mir_out, not_run, err) { return false; }
+    if !put_stage(dir, "flow", (mask & D_FLOW) != 0, false, flow_out, not_run, err) { return false; }
+    if !put_stage(dir, "borrow", (mask & D_BORROW) != 0, false, borrow_out, not_run, err) { return false; }
+    if !put_stage(dir, "lir", (mask & D_LIR) != 0, no_ir, lir_out, not_run, err) { return false; }
+    if !put_stage(dir, "ir", (mask & D_IR) != 0, no_ir, ir_out, not_run, err) { return false; }
+    if !put_stage(dir, "opt", (mask & D_OPT) != 0, no_ir, opt_out, not_run, err) { return false; }
+    return put_stage(dir, "diags", (mask & D_DIAGS) != 0, false, diags_dump, not_run, err);
 }

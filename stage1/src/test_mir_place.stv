@@ -87,10 +87,15 @@ fn run() -> Run {
 }
 
 fn run_with(src: &str) -> Run {
+    return run_files("", src);
+}
+
+fn run_files(sub_src: &str, src: &str) -> Run {
     let mut k = test_kit.kit();
     let p = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(p, "std", s);
+    if mem.str_bytes(sub_src).len() > 0 { k.file(p, "sub", sub_src); }
     k.file(p, "main", src);
     k.file(s, "core", CORE);
     k.file(s, "vec", VEC);
@@ -361,4 +366,12 @@ test fn cast_chains_and_discarded_places() {
     debug.assert(built(&r, "discard_match_one", X_DISCARD_MATCH_ONE), "`match *r { E.A(_) => {} }` reads `r`");
     debug.assert(built(&r, "discard_match_ref", X_DISCARD_MATCH_REF), "`match r { _ => {} }` reads `r` (`peel_refs = true`)");
     debug.assert(built(&r, "discard_vec_wild", X_DISCARD_VEC_WILD), "`Vec<P>` wildcard destructuring builds without pre-existing `&[P]`");
+}
+
+test fn module_qualified_unit_variant_method() {
+    let sub_src = "pub enum EV { L128, L256 }\nimpl Copy for EV {}\nimpl EV {\n    pub fn code(self) -> u8 {\n        return match self {\n            EV.L128 => 0u8,\n            EV.L256 => 1u8,\n        };\n    }\n    pub fn bytes(self) -> u32 { return 16u32 << (self.code() as u32); }\n}\n";
+    let main_src = "import sub;\nfn ev_bytes() -> u32 { return sub.EV.L128.bytes(); }\nfn main() -> i32 { return ev_bytes() as i32 - 16; }\n";
+    let r = run_files(sub_src, main_src);
+    debug.assert(built_ok(&r, "ev_bytes"), "module-qualified unit variant method receiver builds MIR ok");
+    debug.assert(test_kit.has(text_of(&r, "ev_bytes").as_slice(), "call[copy l"), "module-qualified unit variant method passes temporary receiver");
 }

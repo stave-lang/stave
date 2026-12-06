@@ -13,8 +13,8 @@
 # decls, resolve, manifests, signatures, impl checks, types that hold themselves by value (E0423),
 # and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0214 E0413 E0707, its pattern checks
 # E0300 E0301 E0302, its nesting limit E0005 `expr`, borrow checking's E0501-E0505 E0510 E0512
-# E0513, effects and contracts E0211 E0215-E0218 E1401 E1403, and lock ranks E1405 E1406) and the
-# shapes of other
+# E0513, missing `main` E0108, effects and contracts E0211 E0215-E0218 E1401 E1403, and lock ranks
+# E1405 E1406) and the shapes of other
 # codes it has (S1_SHAPES). Every dump covers the whole program, so each root also compares std,
 # runtime, and the arch package.
 #
@@ -160,7 +160,7 @@ LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' '
 REC_MATCH_MIN=36
 MEMBER_MATCH_MIN=83
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
-S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0211|E0214|E0215|E0216|E0217|E0218|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0607|E0707|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1401|E1403|E1404|E1405|E1406|E1408'
+S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0108|E0201|E0202|E0203|E0204|E0206|E0207|E0211|E0214|E0215|E0216|E0217|E0218|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0607|E0707|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1401|E1403|E1404|E1405|E1406|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type; it reports neither there.
 # Shapes of codes outside S1_CODES that stage1 has (E0208's pattern that leaves fields out; its
@@ -850,7 +850,14 @@ if [ "${1:-}" = "--one" ]; then
   case " $LIR_OPEN " in *" $rel "*) listed=1 ;; esac
   : > "$d/lir.reasons"
   "$S0" build "$root" "$@" -o "$d/exe" --dump=$dumps --dump-dir "$d/0" >"$d/stage0.err" 2>&1 || s0=$?
-  "$S1" build "$root" "$@" --dump=$dumps --dump-dir "$d/1" >"$d/stage1.err" 2>&1 || s1=$?
+  # On NO_MAIN roots (`E0108` without `0/lir.txt`), run `stage1 build` without `,lir` so
+  # `E0108` matches stage0 before `effects`/`ranks` (e.g. `CHECK-ONLY` roots omitting `main`)
+  # and stage1 never tries lowering when stage0 stopped at `E0108`.
+  if [ ! -f "$d/0/lir.txt" ] && grep -q '"code":"E0108"' "$d/0/diags.txt" 2>/dev/null; then
+    "$S1" build "$root" "$@" -o "$d/exe1" --dump="${dumps%,lir}" --dump-dir "$d/1" >"$d/stage1.err" 2>&1 || s1=$?
+  else
+    "$S1" check "$root" "$@" --dump=$dumps --dump-dir "$d/1" >"$d/stage1.err" 2>&1 || s1=$?
+  fi
   over=0
   if grep -q '"code":"E0902".*"message":"type instance limit ' "$d/0/diags.txt" 2>/dev/null; then over=1; fi
   # stage0's lowering refused the program: its refusal status, no `lir.txt`, and `lower`/`mono`

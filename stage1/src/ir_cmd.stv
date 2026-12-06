@@ -85,6 +85,13 @@ pub fn base_pass(file: &string.String, m: &mut model.Module, err: &mut vec.Vec<u
     return optimize(file, m, &lim, 0, SHOW_OUTPUT, false, fn(mm: &mut model.Module, r: u64, ph: u8) {}, &mut out, err);
 }
 
+// Runs the full release optimizer (`--passes=full`) on `release checked` module `m`, writing the
+// verified canonical `LEVEL_OPT` IR text into `out` (exit 3 on verifier failure).
+pub fn full_pass(file: &string.String, m: &mut model.Module, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
+    let lim = decide.Limits.table();
+    return optimize(file, m, &lim, lim.rounds, SHOW_OUTPUT, false, fn(mm: &mut model.Module, r: u64, ph: u8) {}, out, err);
+}
+
 // What `ir opt` prints: the `inline` dump, the module after X or after C* of the last round, or
 // the output (after the base passes). The last three also name the phases X, C*, and B.
 pub const SHOW_DUMP: u8 = 0;

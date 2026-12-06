@@ -708,6 +708,11 @@ pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize)
 // holds the program's type table meanwhile (`adopt`). False: a job ended in a refusal or an
 // internal error (`lo.state`, `lo.err_msg`), and module is not a module.
 pub fn lower(lo: &mut Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, m: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64) -> bool {
+    return lower_mode(lo, module, sg, ds, fl, md, nm, set, t, cut, tree, tc, st, cp, m, kn, x86, target, base, false);
+}
+
+// Lowers the program into module (`release` omits dead `own` roots in mono, level `lowered`).
+pub fn lower_mode(lo: &mut Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, m: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64, release: bool) -> bool {
     let x = In.{
         tree: tree,
         t: t,
@@ -731,8 +736,9 @@ pub fn lower(lo: &mut Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &dec
         target: target,
         base: base,
     };
+    lo.s_mono.release = release;
     module.target = target;
-    module.mode = model.MODE_DEBUG;
+    module.mode = if release then model.MODE_RELEASE else model.MODE_DEBUG;
     module.level = model.LEVEL_LOWERED;
     return lo.lower_all(&x, module);
 }

@@ -1,10 +1,16 @@
 // Borrow diagnostic formatting (`E0501`–`E0505`, `E0510`, `E0512`, `E0513`) from checked MIR
 // findings (`mir_check`), matching stage0's `crates/stave-borrow/src/report.rs`.
+import ast;
 import bkinds_ext;
 import decls;
 import diag;
 import diag_borrow_sub;
 import diag_sigs;
+import dump_borrow;
+import dump_flow;
+import intern;
+import items;
+import lex;
 import mir;
 import mir_check;
 import mir_check_sub;
@@ -13,6 +19,8 @@ import mir_loans;
 import modules;
 import prims.col;
 import sigs;
+import source;
+import tc_rows;
 import ir.types;
 import std.mem;
 import std.vec;
@@ -523,5 +531,73 @@ pub fn borrow_diags(d: &mut diag.Diags, s: &diag_borrow_sub.Src, sg: &sigs.Sigs,
             borrow_body(d, s, sg, x, &mut fl, &ck[x]);
         }
     }
+    return unsolved;
+}
+
+// Solves and checks every MIR body, emitting borrow diagnostics and optional `flow` / `borrow` dumps.
+pub fn run_pass(
+    d: &mut diag.Diags,
+    m: &mir.Mir,
+    dg: &mir_ext.MirDiag,
+    ek: &bkinds_ext.ExtKinds,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    nm: &intern.Interned,
+    c: &tc_rows.Typeck,
+    tree: &ast.Ast,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    want_flow: bool,
+    want_borrow: bool,
+    flow_out: &mut Option<vec.Vec<u8>>,
+    borrow_out: &mut Option<vec.Vec<u8>>,
+) -> bool {
+    let want_dumps = want_flow || want_borrow;
+    let nb = m.bodies();
+    let mut ck = if want_dumps then vec.Vec::<mir_check.CheckOut>.with_capacity(nb) else vec.Vec::<mir_check.CheckOut>.new();
+    let bsrc = diag_borrow_sub.Src.{ m: m, md: dg, ek: ek, ds: ds, nm: nm, tab: &sg.cx.tab, mem_k: c.tq.mem_k.as_slice(), mem_d: c.tq.mem_d.as_slice(), tree: tree, t: t, mate: cut.mate.as_slice(), lx: lx, set: set };
+    let mut unsolved = false;
+    let mut bi: usize = 0;
+    while bi < nb {
+        let top = bi;
+        let mut end = bi + 1;
+        while end < nb && m.k.as_slice()[end] != mir.NONE { end = end + 1; }
+        bi = end;
+        if end == top + 1 && !want_dumps && m.state.as_slice()[top] != mir.S_OK { continue; }
+        let mut fls = vec.Vec::<mir_loans.Flow>.with_capacity(end - top);
+        let mut cks = vec.Vec::<mir_check.CheckOut>.with_capacity(end - top);
+        let mut bad = false;
+        for x in top..end {
+            if m.state.as_slice()[x] == mir.S_OK {
+                let mut fl_x = mir_loans.solve_body(m, dg, ek, x, mir_loans.MAX_ROUNDS);
+                let ck_x = mir_check.check_body_at(m, dg, ek, &mut fl_x, t, tree, want_borrow, want_flow);
+                if fl_x.unsolved { bad = true; }
+                fls.push(fl_x);
+                cks.push(ck_x);
+            } else {
+                fls.push(mir_loans.solve_body(m, dg, ek, x, 0));
+                cks.push(mir_check.empty_check(false, false));
+            }
+        }
+        if bad {
+            unsolved = true;
+        } else {
+            for k in 0..(end - top) {
+                let x = top + k;
+                if m.state.as_slice()[x] == mir.S_OK {
+                    borrow_body(d, &bsrc, sg, x, &mut fls.as_mut_slice()[k], &cks.as_slice()[k]);
+                }
+            }
+        }
+        if want_dumps {
+            for k in 0..(end - top) {
+                ck.push(mem.replace(&mut cks.as_mut_slice()[k], mir_check.empty_check(false, false)));
+            }
+        }
+    }
+    if want_flow { *flow_out = Option.Some(dump_flow.flow_txt_diag(m, dg, ck.as_slice(), ds, t)); }
+    if want_borrow { *borrow_out = Option.Some(dump_borrow.borrow_txt_diag(m, dg, ck.as_slice(), ds, tree, t)); }
     return unsolved;
 }

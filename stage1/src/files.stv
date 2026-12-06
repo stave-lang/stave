@@ -619,3 +619,55 @@ fn ordered(l: &Loader) -> FileList {
     }
     return out;
 }
+
+pub fn root_pkg_idx(fl: &FileList) -> usize {
+    for p in 0..fl.pkg_root.len() {
+        if fl.pkg_root.as_slice()[p] { return p; }
+    }
+    return NONE as usize;
+}
+
+fn manifest_run_stack(fl: &FileList, single: bool, pkg_name: &str) -> (bool, u64) {
+    if single || fl.man_pkg.len() == 0 || fl.man_off.len() < 2 || !text.eq(fl.man_pkg.get_ref(0).as_bytes(), mem.str_bytes(pkg_name)) {
+        return (false, 0);
+    }
+    let lo = fl.man_off.as_slice()[0] as usize;
+    let hi = fl.man_off.as_slice()[1] as usize;
+    if hi > fl.man_bytes.len() || lo >= hi { return (false, 0); }
+    let (doc, _) = manifest.read(&fl.man_bytes.as_slice()[lo..hi]);
+    let mut re: usize = 0;
+    match doc.find(0, mem.str_bytes("run")) {
+        Option.Some(x) => { re = x; }
+        Option.None => { return (false, 0); }
+    }
+    let mut rt: u32 = 0;
+    match doc.sub_table(re) {
+        Option.Some(x) => { rt = x; }
+        Option.None => { return (false, 0); }
+    }
+    let mut se: usize = 0;
+    match doc.find(rt, mem.str_bytes("stack")) {
+        Option.Some(x) => { se = x; }
+        Option.None => { return (false, 0); }
+    }
+    if doc.e_kind.as_slice()[se] != manifest.V_STR { return (false, 0); }
+    let sz = manifest_check.parse_size(doc.e_str.get_ref(se).as_slice());
+    if sz < 4096 { return (false, 0); }
+    return (true, sz);
+}
+
+// Returns `(is_lib, single_file, pkg_name, has_run, run_stack)` for the root package.
+pub fn root_meta(fl: &FileList, root: &str) -> (bool, bool, string.String, bool, u64) {
+    let rp = root_pkg_idx(fl);
+    let is_lib = rp < fl.pkg_lib.len() && fl.pkg_lib.as_slice()[rp];
+    let pkg_name = if rp < fl.pkg_name.len() then dup(fl.pkg_name.get_ref(rp)) else string.String.from_str("main");
+    let mut single = false;
+    if paths.has_extension(root, "stv") && is_file(root) {
+        single = true;
+    } else if rp < fl.pkg_name.len() {
+        let has_man = fl.man_pkg.len() > 0 && text.eq(fl.man_pkg.get_ref(0).as_bytes(), pkg_name.as_bytes());
+        single = !has_man && fl.abs_path.len() > 0 && fl.file_pkg.as_slice()[0] as usize == rp && paths.has_extension(fl.abs_path.get_ref(0).as_str(), "stv") && fl.man_off.len() <= 1;
+    }
+    let (has_run, run_stack) = manifest_run_stack(fl, single, pkg_name.as_str());
+    return (is_lib, single, pkg_name, has_run, run_stack);
+}

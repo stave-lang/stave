@@ -12,6 +12,7 @@
 // target or op, 3 internal compiler error (witness/audit/verifier bug, unbuilt lowering,
 // codegen/link failure).
 import fmt_cmd;
+import lw_stack;
 import paths;
 import text;
 import be.stack;
@@ -173,13 +174,33 @@ fn push_refuted_errs(file: &[u8], pre: &PreLines, r: &bfindings.CheckRemoval, er
     }
 }
 
-fn push_lower_bug(msg: &[u8], err: &mut vec.Vec<u8>) {
-    bytes.push_str(err, "stage1: lower failed: ");
+fn push_stage_bug(stage: &str, msg: &[u8], err: &mut vec.Vec<u8>) {
+    bytes.push_str(err, "stage1: ");
+    bytes.push_str(err, stage);
+    bytes.push_str(err, " failed: ");
     err.extend_from_slice(msg);
     err.push(10);
 }
 
-fn verify_final(m: &model.Module, printed: &[u8], run_audit: bool, err: &mut vec.Vec<u8>) -> bool {
+fn push_lower_bug(msg: &[u8], err: &mut vec.Vec<u8>) {
+    push_stage_bug("lower", msg, err);
+}
+
+// Runs bounds and `slice.ptr` audit across `m`, appending a formatted error to `err` on failure.
+pub fn check_audit(m: &model.Module, stage: &str, err: &mut vec.Vec<u8>) -> bool {
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
+    let (_, bad) = baudit.audit_module(m, &cl);
+    if bad.inst.len() > 0 {
+        let msg = bfindings.format_audit_err(m, &bad);
+        push_stage_bug(stage, msg.as_slice(), err);
+        return false;
+    }
+    return true;
+}
+
+pub fn verify_final(m: &model.Module, printed: &[u8], run_audit: bool, err: &mut vec.Vec<u8>) -> bool {
     let mut tmp = vec.Vec::<u8>.new();
     if printed.len() == 0 {
         tmp = print.print(m);
@@ -194,17 +215,53 @@ fn verify_final(m: &model.Module, printed: &[u8], run_audit: bool, err: &mut vec
         return false;
     }
     if run_audit && m.level != model.LEVEL_OPT {
-        let kt = known.Table.new();
-        let pids = known.panic_ids(&kt);
-        let cl = bsummary.claims_from_module(m, pids.req_fail, pids.ens_fail);
-        let (_, bad) = baudit.audit_module(m, &cl);
-        if bad.inst.len() > 0 {
-            let msg = bfindings.format_audit_err(m, &bad);
-            push_lower_bug(msg.as_slice(), err);
-            return false;
-        }
+        return check_audit(m, "lower", err);
     }
     return true;
+}
+
+// Promotes canonical `lowered` module `m` to `checked` (extending and permuting `fn_nodes`),
+// runs `--release` full passes + bounds audit when `run_opt`, and captures requested dump text.
+pub fn promote_and_opt(
+    file: &string.String,
+    m: &mut model.Module,
+    fn_nodes: &mut ragged.Ragged<u32>,
+    release: bool,
+    run_opt: bool,
+    full_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>, &mut vec.Vec<u8>) -> i32,
+    want_lir: bool,
+    lir_out: &mut Option<vec.Vec<u8>>,
+    want_ir: bool,
+    ir_out: &mut Option<vec.Vec<u8>>,
+    want_opt: bool,
+    opt_out: &mut Option<vec.Vec<u8>>,
+    err: &mut vec.Vec<u8>,
+) -> i32 {
+    if release { m.mode = model.MODE_RELEASE; }
+    canon.canon(m);
+    let lir_txt = print.print(&*m);
+    if !verify_final(&*m, lir_txt.as_slice(), false, err) { return EXIT_BUG; }
+    if want_lir { *lir_out = Option.Some(lir_txt); }
+    match bfindings.remove_proven_checks(m, true) {
+        Result.Err(msg) => {
+            push_lower_bug(msg.as_slice(), err);
+            return EXIT_BUG;
+        }
+        Result.Ok(rem) => {
+            *fn_nodes = lw_stack.extend_and_permute_nodes(&*fn_nodes, &rem.removal, rem.remap.as_slice());
+            let ir_txt = print.print(&*m);
+            if !verify_final(&*m, ir_txt.as_slice(), true, err) { return EXIT_BUG; }
+            if want_ir { *ir_out = Option.Some(ir_txt); }
+            if release && run_opt {
+                let mut o_txt = vec.Vec::<u8>.new();
+                let rc = full_pass(file, m, &mut o_txt, err);
+                if rc != EXIT_OK { return rc; }
+                if !check_audit(&*m, "opt", err) { return EXIT_BUG; }
+                if want_opt { *opt_out = Option.Some(o_txt); }
+            }
+            return EXIT_OK;
+        }
+    }
 }
 
 fn lower_to_checked(
@@ -363,7 +420,7 @@ pub fn parse_args(rest: &[Option<string.String>], base_idx: usize, file: &mut st
     return Result.Ok(false);
 }
 
-fn valid_output_name(b: &[u8]) -> bool {
+pub fn valid_output_name(b: &[u8]) -> bool {
     if b.len() == 0 || (b.len() == 1 && b[0] == 46) || (b.len() == 2 && b[0] == 46 && b[1] == 46) { return false; }
     if b[0] == 45 { return false; }
     for i in 0..b.len() {
@@ -412,35 +469,9 @@ fn push_fault_line(f: &cg.Fault, stage: &str, err: &mut vec.Vec<u8>) {
     err.push(10);
 }
 
-// Compiles a loaded IR module `m` (`base_pass` runs the base release passes on `release checked`
-// text), writing errors into `err` and returning the linked static ELF64 image bytes.
-pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) -> i32, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
-    if m.level == model.LEVEL_LOWERED {
-        canon.canon(m);
-        let empty_u32: [u32; 0] = [];
-        let pre = snapshot_pre(&*m, 1, &empty_u32, &empty_u32);
-        let mut unused = vec.Vec::<u8>.new();
-        let rc = lower_to_checked(file.as_bytes(), m, &pre, false, &mut unused, err);
-        if rc != EXIT_OK { return Result.Err(rc); }
-    }
-    if m.main == model.NONE {
-        let s = f"{file}:1: error: the file has no `main` line: nothing to build\n";
-        err.extend_from_slice(s.as_bytes());
-        return Result.Err(EXIT_USER);
-    }
-    if m.target > 2 {
-        bytes.push_str(err, "stage1: target `");
-        bytes.push_target(err, m.target);
-        bytes.push_str(err, "` is not supported by stage1\n");
-        return Result.Err(EXIT_USAGE);
-    }
-    if m.mode == model.MODE_RELEASE && m.level == model.LEVEL_CHECKED {
-        let rc = base_pass(file, m, err);
-        if rc != 0 { return Result.Err(rc); }
-    } else {
-        canon.canon(m);
-    }
-    let rm = &*m;
+// Emits x86-64 machine code for canonical module `rm`, computes stack tables if `rm.has_stack`,
+// and links a static ELF64 executable image, writing diagnostics into `err`.
+pub fn emit_and_link(rm: &model.Module, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let release = rm.mode == model.MODE_RELEASE;
     let mut graph: Option<stack.Graph> = Option.None;
     let mut reserve_slots = vec.Vec::<u32>.new();
@@ -539,6 +570,37 @@ pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(
             return Result.Err(EXIT_BUG);
         }
     }
+}
+
+// Compiles a loaded IR module `m` (`base_pass` runs the base release passes on `release checked`
+// text), writing errors into `err` and returning the linked static ELF64 image bytes.
+pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) -> i32, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    if m.level == model.LEVEL_LOWERED {
+        canon.canon(m);
+        let empty_u32: [u32; 0] = [];
+        let pre = snapshot_pre(&*m, 1, &empty_u32, &empty_u32);
+        let mut unused = vec.Vec::<u8>.new();
+        let rc = lower_to_checked(file.as_bytes(), m, &pre, false, &mut unused, err);
+        if rc != EXIT_OK { return Result.Err(rc); }
+    }
+    if m.main == model.NONE {
+        let s = f"{file}:1: error: the file has no `main` line: nothing to build\n";
+        err.extend_from_slice(s.as_bytes());
+        return Result.Err(EXIT_USER);
+    }
+    if m.target > 2 {
+        bytes.push_str(err, "stage1: target `");
+        bytes.push_target(err, m.target);
+        bytes.push_str(err, "` is not supported by stage1\n");
+        return Result.Err(EXIT_USAGE);
+    }
+    if m.mode == model.MODE_RELEASE && m.level == model.LEVEL_CHECKED {
+        let rc = base_pass(file, m, err);
+        if rc != 0 { return Result.Err(rc); }
+    } else {
+        canon.canon(m);
+    }
+    return emit_and_link(&*m, err);
 }
 
 // Loads `src` and compiles it to an executable ELF64 image.

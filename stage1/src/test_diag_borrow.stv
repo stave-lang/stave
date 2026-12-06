@@ -32,13 +32,16 @@ const VEC_MOD: &str = "import std.core;\npub struct Vec<T: view> { ptr: *mut T, 
 const SOA_MOD: &str = "import std.core;\npub struct Soa<T> { len: usize, cap: usize }\nimpl<T> Soa<T> {\n    pub fn new() -> Soa<T> { return Soa::<T>.{ len: 0, cap: 0 }; }\n    pub fn push(&mut self, v: T) {}\n}\n";
 const THREAD_MOD: &str = "import std.core;\npub struct Thread<T> { h: usize }\npub struct Scope { s: usize }\nimpl Scope {\n    pub fn spawn<T>(&self, f: fn() -> T) -> Thread<T> { return Thread::<T>.{ h: 0 }; }\n}\n";
 
-fn run_json_mode(src: &str, with_extras: bool, check_clause: bool) -> vec.Vec<u8> {
+const STRING_MOD: &str = "pub struct String {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\n\nimpl Drop for String {\n    fn drop(&mut self) {}\n}\n";
+
+fn run_json_opts(src: &str, with_extras: bool, with_string: bool, check_clause: bool) -> vec.Vec<u8> {
     let mut k = test_kit.kit();
     let pm = k.package("main", false, true, false);
     let ps = k.package("std", true, false, false);
     k.dep(pm, "std", ps);
     k.file(pm, "main", src);
     k.file(ps, "core", CORE);
+    if with_string { k.file(ps, "string", STRING_MOD); }
     if with_extras {
         k.file(ps, "cell", CELL);
         k.file(ps, "mem", MEM_MOD);
@@ -81,6 +84,10 @@ fn run_json_mode(src: &str, with_extras: bool, check_clause: bool) -> vec.Vec<u8
     for f in 0..ft.nsrc { ft.path.push(o.fl.module.get_ref(f).as_bytes()); }
     let rows = d.order(ft.rank.as_slice());
     return diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
+}
+
+fn run_json_mode(src: &str, with_extras: bool, check_clause: bool) -> vec.Vec<u8> {
+    return run_json_opts(src, with_extras, false, check_clause);
 }
 
 fn run_json(src: &str, with_extras: bool) -> vec.Vec<u8> {
@@ -192,4 +199,14 @@ test fn e0505_e0510_e0512_e0513_and_long_temp_and_unsolved() {
     let mut d = diag.Diags.new();
     let cks = [mir_check.empty_check(false, true)];
     debug.assert(diag_borrow.borrow_diags(&mut d, &bsrc, &sg, &cks), "expected unsolved trace to return true");
+}
+
+test fn fstring_field_borrow_conflict() {
+    let conflict_src = "import std.string;\nstruct Pair {\n    pub x: u32,\n    pub y: u32,\n}\nfn main() -> i32 {\n    let mut p = Pair.{ x: 1, y: 2 };\n    let m = &mut p.x;\n    let s = f\"{p.x}\";\n    *m = 9;\n    return 0;\n}\n";
+    let jc = run_json_opts(conflict_src, false, true, false);
+    debug.assert(test_kit.has(jc.as_slice(), "\"code\":\"E0501\"") && test_kit.has(jc.as_slice(), "cannot borrow `p.x`: it has a live `&mut` borrow") && test_kit.has(jc.as_slice(), "`&mut` borrow of `p.x` created here"), "expected E0501 on f-string read of mutably borrowed field");
+
+    let disjoint_src = "import std.string;\nstruct Pair {\n    pub x: u32,\n    pub y: u32,\n}\nfn main() -> i32 {\n    let mut p = Pair.{ x: 1, y: 2 };\n    let m = &mut p.x;\n    let s = f\"{p.y}\";\n    *m = 9;\n    return 0;\n}\n";
+    let jd = run_json_opts(disjoint_src, false, true, false);
+    debug.assert(jd.len() == 0, "expected disjoint f-string field read not to conflict");
 }
