@@ -422,7 +422,7 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
     debug.assert(c_chk == 1 && j_chk.as_slice().eq(mem.str_bytes(exp_both)), "check pipeline emits exact Stage0 JSON for E1405 + E1406");
     debug.assert(c_bld == 1 && j_bld.as_slice().eq(mem.str_bytes(exp_both)), "build pipeline emits exact Stage0 JSON for E1405 + E1406");
 
-    let arch_src = "import std.sync;\nstatic M4: sync.Mutex<u32, 4> = sync.Mutex::<u32, 4>.new(1);\nfn arm_locks(x: u32) -> u32 { let g = M4.lock(); return x + *g.get(); }\nfn arm_base(x: u32) -> u32 { return x + 2; }\ndispatch fn half(x: u32) -> u32 { sve => arm_locks, _ => arm_base, }\nfn main() -> u32 { let g = M4.lock(); return half(10) + *g.get(); }\n";
+    let arch_src = "import std.sync;\nstatic M4: sync.Mutex<u32, 4> = sync.Mutex::<u32, 4>.new(1);\nfn arm_locks(x: u32) -> u32 needs(sve) { let g = M4.lock(); return x + *g.get(); }\nfn arm_base(x: u32) -> u32 { return x + 2; }\ndispatch fn half(x: u32) -> u32 { sve => arm_locks, _ => arm_base, }\nfn main() -> u32 { let g = M4.lock(); return half(10) + *g.get(); }\n";
     let (c_x86, j_x86) = full_check_kit(arch_src, "x86_64-linux", false);
     let (c_a64, j_a64) = full_check_kit(arch_src, "aarch64-linux", false);
     debug.assert(c_x86 == 0 && j_x86.len() == 0, "main pipeline passes x86=true to ranks and skips sve arm");
