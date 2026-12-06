@@ -513,6 +513,19 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
         } else if code == consteval.EV_CONST_ARG {
             d.begin(201, "const-arg");
             d.arg("operand", src);
+        } else if consteval.is_vec_spelling(code) {
+            d.begin(609, if code == consteval.EV_VEC_LANES then "lanes" else if code == consteval.EV_VEC_GENERIC_LANE then "generic-lane" else if code == consteval.EV_VEC_LANE_TYPE then "lane-type" else "");
+            d.arg("spelled", src);
+            if code == consteval.EV_VEC_SPELLED || code == consteval.EV_VEC_LANE_TYPE {
+                buf.clear();
+                display(&mut buf, sg, ds, nm, &sc, ty);
+                d.arg(if code == consteval.EV_VEC_SPELLED then "concrete" else "lane", buf.as_slice());
+            }
+            if code == consteval.EV_VEC_LANE_TYPE {
+                buf.clear();
+                text.push_u32(&mut buf, x);
+                d.arg("n", buf.as_slice());
+            }
         } else if code == consteval.EV_DUP_FIELD {
             d.begin(105, "literal-field");
             let sym = r.y.as_slice()[k];

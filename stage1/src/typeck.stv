@@ -998,9 +998,12 @@ impl tc_rows.Typeck {
             if ks.len() >= 3 {
                 let rhs = self.base + ks[2] as usize;
                 let op = tk(t, first_tok(tree, self.base + ks[1] as usize));
+                let n0 = self.dg.len();
                 self.coerce_acc(&sg.cx.tab, rhs, r, lhs as% u32);
                 let lt = self.acc.as_slice()[r];
-                if op != terminals.T_EQ { self.compound(sg, op, lt, first_tok(tree, self.base + ks[1] as usize)); }
+                // a right side that does not convert is of the error type: the operator is not
+                // checked (stage0's `compound_assign`)
+                if op != terminals.T_EQ && self.dg.len() == n0 { self.compound(sg, op, lt, first_tok(tree, self.base + ks[1] as usize)); }
             } else {
                 let _ = self.force_at(lhs);
             }
@@ -1564,6 +1567,7 @@ impl tc_rows.Typeck {
     fn binop(&mut self, sg: &mut sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, c: usize, lv: u32) -> u32 {
         let optok = first_tok(tree, c) - 1;
         let op = tk(t, optok);
+        let ln = self.left_operand(sg, tree, c);
         let tab = &mut sg.cx.tab;
         let lt = self.resolve_e(lv);
         let rt = self.resolve_e_at(c);
@@ -1575,8 +1579,7 @@ impl tc_rows.Typeck {
             return UNK;
         }
         if is_lit(lt) && !is_lit(rt) && rt != NONE && tab.tag_of(rt) == types.TK_VECTOR {
-            // E0602: the literal is the error type from then on
-            self.fix_err(lt);
+            self.literal_vector(lt, rt, ln);
             return ERR;
         }
         if is_shift(op) && is_lit(rt) && !is_lit(lt) && lt != NONE && tab.tag_of(lt) == types.TK_VECTOR {
@@ -1626,8 +1629,10 @@ impl tc_rows.Typeck {
         if tag == types.TK_VECTOR {
             let int_lane = tab.tag_of(tab.a_of(ty)) == types.TK_INT;
             if int_lane {
-                // E0604
-                if is_plain(op) { return ERR; }
+                if is_plain(op) {
+                    self.report_span(604, 0u8, optok, optok, NONE, ty, op as u32, NONE);
+                    return ERR;
+                }
                 if op == terminals.T_SLASH {
                     self.report_span(607, 0u8, optok, optok, NONE, ty, NONE, NONE);
                     return ERR;

@@ -635,6 +635,37 @@ test fn impl_of_no_trait_is_inherent() {
     debug.assert(occurrences(ty.as_slice(), " ?\n") == 0, "the calls on values and through types are decided");
 }
 
+test fn simd_operand_rules() {
+    let (d, _, ty) = run("fn f(a: i32x4, b: u32x4, x: i32, m: mask16x8, n: mask32x4, s: &[i32]) {\n    let c = a +% 1;\n    let e = 0 -% a;\n    let g = a +% x;\n    let h = a +% b;\n    let k = a + a;\n    let mut w = a;\n    w *= a;\n    let p = m.select(a, a);\n    let q = n.select(a, b);\n    let r = i32x4.load_masked(s, 0, m);\n    let t = a.permute::<[3, 4, 0, 1]>();\n    let u = a.permute::<[0, 1]>();\n    let v = n.select(a, a) +% a.permute::<[3, 2, 1, 0]>();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 12, "one error per rejected form");
+    debug.assert(occurrences(ms, "scalar `{integer}` and vector `i32x4` mixed in one operation\n") == 2, "E0602 at a literal operand, either side");
+    debug.assert(occurrences(ms, "scalar `i32` and vector `i32x4` mixed in one operation\n") == 1, "E0602 at a scalar operand");
+    debug.assert(occurrences(ms, "vector types differ: `i32x4` and `u32x4`\n") == 2, "E0603 at an operator and a mask `select`");
+    debug.assert(occurrences(ms, "plain `+` on integer vector `i32x4`\n") == 1 && occurrences(ms, "plain `*` on integer vector `i32x4`\n") == 1, "E0604 at an operator and a compound assignment");
+    debug.assert(occurrences(ms, "mask `mask16x8` does not match vector `i32x4`\n") == 1, "E0605 at a mask `select`");
+    debug.assert(occurrences(ms, "mask `mask16x8` does not match vector `u32x4`\n") == 1, "E0605 at a mask argument names the unsigned vector of the wanted mask");
+    debug.assert(occurrences(ms, "index 4 out of range for 4 lanes\n") == 1, "E0608 at the first index past the lanes");
+    debug.assert(occurrences(ms, "`<[0, 1]>` is not a const generic argument\n") == 1, "E0201 `const-arg` at a short index list");
+    debug.assert(decided(ty.as_slice()), "every rejected form is of the error type, the accepted ones typed");
+}
+
+test fn generic_vector_spellings() {
+    let (d, _) = check("struct P { a: u32 }\nfn a(x: vec<u32, 4>, m: mask<32, 4>) {}\nfn b<T, const M: usize>(x: vec<T, 4>, y: vec<u32, M>, z: mask<32, 3>) {}\nfn c(x: vec<P, 4>, y: vec<bool, 2>) {}\nfn d(v: u32x4) {\n    let w: vec<u32, 4> = v;\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 8, "one E0609 per spelling");
+    for i in 0..d.len() {
+        debug.assert(d.code.as_slice()[i] == 609, "every diagnostic is E0609");
+    }
+    debug.assert(occurrences(ms, "`vec<u32, 4>` has no generic argument: write `u32x4`\n") == 2, "the plain shape, in a signature and a body");
+    debug.assert(occurrences(ms, "`mask<32, 4>` has no generic argument: write `mask32x4`\n") == 1, "a mask");
+    debug.assert(occurrences(ms, "`vec<T, 4>` has a generic lane type: vectors of a generic param are not supported yet\n") == 1, "case `generic-lane`");
+    debug.assert(occurrences(ms, "`M` is not a fixed lane count or mask width\n") == 1 && occurrences(ms, "`3` is not a fixed lane count or mask width\n") == 1, "case `lanes`");
+    debug.assert(occurrences(ms, "`vec<P, 4>` has the lane type `P`, which no vector has\n") == 1 && occurrences(ms, "`vec<bool, 2>` has the lane type `bool`, which no vector has\n") == 1, "case `lane-type`");
+}
+
 // The number of times needle occurs in hay.
 fn occurrences(hay: &[u8], needle: &str) -> u32 {
     let n = mem.str_bytes(needle);

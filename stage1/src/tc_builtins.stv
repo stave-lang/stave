@@ -375,7 +375,7 @@ fn aligned_slice(tab: &mut types.Table, c: u32, mutable: bool) -> u32 {
 
 // The shape of a `select` operand: (lane bits, lanes) of a vector or mask, NONE for any other
 // type.
-fn shape(tab: &types.Table, t: u32) -> (u32, u32) {
+pub fn shape(tab: &types.Table, t: u32) -> (u32, u32) {
     let tag = tab.tag_of(t);
     if tag == types.TK_VECTOR { return (lane_bits(tab, tab.a_of(t)), tab.b_of(t)); }
     if tag == types.TK_MASK { return (tab.a_of(t), tab.b_of(t)); }

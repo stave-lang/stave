@@ -826,7 +826,11 @@ impl tc_rows.Typeck {
                             self.set_chain(r, S_ERR, UNK);
                         } else {
                             let v = self.bi_targs(&mut sg.cx.tab, t, set, cut, tree, m, inst, ga, seg, xs.as_slice());
-                            if v != NONE {
+                            if v == ERR {
+                                // E0608: the call is of the error type, its arguments checked as
+                                // those of a call on one
+                                self.set_chain(r, S_VAL, ERR);
+                            } else if v != NONE {
                                 // a built-in's generic arguments are followed by its `()`
                                 let x = self.method_fact(sg, r, seg, NONE, m, inst, NONE);
                                 self.fx.set_val(x, v);

@@ -198,6 +198,9 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("operand", &set.file(f as usize)[s0 as usize..(s0 + z0) as usize]);
             num_arg(d, &mut buf, "count", g.a.as_slice()[k]);
             num_arg(d, &mut buf, "given", g.b.as_slice()[k]);
+        } else if code == 201 && case == tc_rows.C_CONST_ARG {
+            d.begin(201, "const-arg");
+            d.arg("operand", &set.file(f as usize)[s as usize..(s + z) as usize]);
         } else if code == 201 && case == tc_rows.C_ARITY {
             d.begin(201, "arity");
             let (_, s0, z0) = tok_range(lx, set, t, g.x.as_slice()[k], lo - 1);
@@ -474,6 +477,31 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             buf.clear();
             sigs.push_effect(&mut buf, e);
             d.arg("effect", buf.as_slice());
+        } else if code == 602 || code == 603 || code == 605 {
+            // two types (scalar and vector, left and right, mask and vector); E0602's operand is
+            // the span's text, E0605's lane width in x
+            d.begin(code, "");
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg(if code == 602 then "scalar" else if code == 603 then "left" else "mask", buf.as_slice());
+            ty_text(&mut buf, sg, ds, nm, sc, g.b.as_slice()[k]);
+            d.arg(if code == 602 then "vector" else if code == 603 then "right" else "vector", buf.as_slice());
+            if code == 602 { d.arg("operand", &set.file(f as usize)[s as usize..(s + z) as usize]); }
+            if code == 605 { num_arg(d, &mut buf, "width", g.x.as_slice()[k]); }
+        } else if code == 604 {
+            // the plain operator's terminal in b
+            d.begin(604, "");
+            let op = g.b.as_slice()[k];
+            d.arg("op", mem.str_bytes(if op == terminals.T_PLUS as u32 then "+" else if op == terminals.T_MINUS as u32 then "-" else "*"));
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
+        } else if code == 608 {
+            // the index as its literal's value (any suffix), the lanes in a
+            d.begin(608, "");
+            let (h, l) = consteval.parse_wide(&set.file(f as usize)[s as usize..(s + z) as usize]);
+            buf.clear();
+            text.push_u128(&mut buf, h, l);
+            d.arg("index", buf.as_slice());
+            num_arg(d, &mut buf, "lanes", g.a.as_slice()[k]);
         } else if code == 607 {
             d.begin(607, if case == tc_rows.C_ZERO then "zero" else "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);

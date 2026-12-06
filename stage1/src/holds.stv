@@ -1547,7 +1547,7 @@ fn new_ens(sg: &sigs.Sigs, ds: &decls.Decls, typing: &[u64]) -> Ens {
     let mut at = vec.Vec::<u64>.new();
     for r in 0..sg.cx.rep.len() {
         let c = sg.cx.rep.code.as_slice()[r];
-        if c == consteval.EV_RANGE || c == consteval.EV_FLOAT || c == consteval.EV_NO_OP || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX || c == consteval.EV_DATA_SIZE || c == consteval.EV_NO_LAYOUT { continue; }
+        if c == consteval.EV_RANGE || c == consteval.EV_FLOAT || c == consteval.EV_NO_OP || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX || c == consteval.EV_DATA_SIZE || c == consteval.EV_NO_LAYOUT || consteval.is_vec_spelling(c) { continue; }
         at.push(search.pair(sg.cx.rep.item.as_slice()[r], sg.cx.rep.lo.as_slice()[r]));
     }
     at.extend_from_slice(typing);

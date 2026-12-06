@@ -1,0 +1,133 @@
+// The SIMD operand rules of the body checker (stage0's `unify_operands`, `lit_with_vector`,
+// `mask_arg`, `select_ty`, `permute_indices`): where the checker decides that a value is the error
+// type because of one, it reports the code here, so the body has a decided error.
+// - E0602: a scalar and a vector combined; a literal operand of a vector operator is a scalar
+//   (`{integer}` / `{float}`), the fix broadcasts the operand at the span;
+// - E0603: two vector types (of an operator, a comparison, the arms of a value, `select`);
+// - E0605: a mask argument of another width or lane count than the mask wanted, and a mask
+//   `select` whose operands have another lane width or count than the mask;
+// - E0608: a `permute` lane index not below the lane count (E0201 `const-arg` for an index list
+//   of another form).
+import ast;
+import consteval;
+import generated.terminals;
+import items;
+import lex;
+import sigs;
+import source;
+import tc_builtins;
+import tc_rows;
+import ir.types;
+
+const NONE: u32 = tc_rows.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+impl tc_rows.Typeck {
+    // Operands of the decided types lt and rt (not equal, neither of the error type), one of them a
+    // vector: E0603 when both are, else E0602 with the other as the scalar, at node row rn.
+    pub fn vector_operands(&mut self, tab: &types.Table, lt: u32, rt: u32, rn: u32) {
+        let lv = tab.tag_of(lt) == types.TK_VECTOR;
+        if lv && tab.tag_of(rt) == types.TK_VECTOR {
+            self.report(603, 0u8, rn, lt, rt, NONE);
+            return;
+        }
+        let (s, v) = if lv then (rt, lt) else (lt, rt);
+        self.report(602, 0u8, rn, s, v, NONE);
+    }
+
+    // Pending literal group value g against vector type v: E0602 at node row n; the literal is
+    // the error type from then on.
+    pub fn literal_vector(&mut self, g: u32, v: u32, n: u32) {
+        let k = self.lit_kind(g);
+        self.fix_err(g);
+        self.report(602, 0u8, n, k, v, NONE);
+    }
+
+    // The left operand of the binary operator whose right operand is child row c of a chain: the
+    // chain's first child for its first operator, else the chain itself (the value so far).
+    pub fn left_operand(&self, sg: &sigs.Sigs, tree: &ast.Ast, c: usize) -> u32 {
+        let p = sg.cx.parent.as_slice()[c];
+        if p == NONE { return c as% u32; }
+        let ks = tree.kids.row(p as usize);
+        if ks.len() > 1 && self.base + ks[1] as usize == c { return (self.base + ks[0] as usize) as% u32; }
+        return p;
+    }
+
+    // Mask argument row a of type v where mask type want is wanted, both masks, not equal: E0605,
+    // the vector it names the unsigned one of want's lane width and count.
+    pub fn mask_mismatch(&mut self, tab: &mut types.Table, a: usize, v: u32, want: u32) {
+        let w = tab.a_of(want);
+        let wc = if w == 8 then types.W_8 else if w == 16 then types.W_16 else if w == 64 then types.W_64 else types.W_32;
+        let u = tab.int(false, wc);
+        let vt = tab.key(types.TK_VECTOR, u, tab.b_of(want));
+        self.report(605, 0u8, a as% u32, v, vt, NONE);
+        self.set_last_x(w);
+    }
+
+    // The value of `m.select(x, y)` on mask type m, the operands (rows a0, a1) of the decided
+    // types x and y: `select_ret`'s type. Else the error type: an operand of it (no report), a
+    // first operand that is no vector or mask (E0201 against m), a second of another type
+    // (E0603 if it is a vector or mask, else E0201 against the first), lanes of another width or
+    // count (E0605 at the first).
+    pub fn mask_select(&mut self, tab: &types.Table, m: u32, x: u32, y: u32, a0: usize, a1: usize) -> u32 {
+        if x == ERR || y == ERR || consteval.has_error(tab, x) || consteval.has_error(tab, y) { return ERR; }
+        let r = self.bt.select_ret(tab, m, x, y);
+        if r != NONE { return r; }
+        let (wx, _) = tc_builtins.shape(tab, x);
+        if wx == NONE {
+            self.mismatch(a0, x, m, NONE);
+        } else if x != y {
+            let (wy, _) = tc_builtins.shape(tab, y);
+            if wy == NONE {
+                self.mismatch(a1, y, x, NONE);
+            } else {
+                self.report(603, 0u8, a1 as% u32, x, y, NONE);
+            }
+        } else {
+            self.report(605, 0u8, a0 as% u32, m, x, NONE);
+            self.set_last_x(wx);
+        }
+        return ERR;
+    }
+
+    // Whether the lane indices of `permute::<[i0, ..]>` (`GenericArgs` row ga) on a vector of n
+    // lanes have an error, reported here: an int literal (any suffix) not below n is E0608 at it;
+    // a list that is not one int literal per lane, read up to such an index, is E0201 case
+    // `const-arg` at the arguments.
+    pub fn permute_indices(&mut self, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, tree: &ast.Ast, ga: usize, n: u32) -> bool {
+        let ks = tree.kids.row(ga);
+        let a = if ks.len() == 1 then tree.tok.as_slice()[self.base + ks[0] as usize] else NONE;
+        let close = if a != NONE && consteval.tk(t, a) == terminals.T_L_BRACKET then cut.mate.as_slice()[a as usize] else NONE;
+        let mut count: u32 = 0;
+        if close != NONE {
+            for tok in a + 1..close {
+                let k = consteval.tk(t, tok);
+                if k == terminals.T_COMMA { continue; }
+                if k != terminals.T_INT_LIT {
+                    count = NONE;
+                    break;
+                }
+                let (v, big, suf) = consteval.parse_int(consteval.tok_text(t, set, cut, self.it, tok, false));
+                if suf == 0xffu8 {
+                    count = NONE;
+                    break;
+                }
+                if big || v >= n as u64 {
+                    self.report_span(608, 0u8, tok, tok, NONE, n, NONE, NONE);
+                    return true;
+                }
+                count = count + 1;
+            }
+        }
+        if close != NONE && count == n { return false; }
+        self.report_span(201, tc_rows.C_CONST_ARG, tree.tok.as_slice()[ga], tree.tok_end.as_slice()[ga] - 1, NONE, NONE, NONE, NONE);
+        return true;
+    }
+
+    // Sets the extra word of the last type error row.
+    fn set_last_x(&mut self, x: u32) {
+        let k = self.dg.x.len() - 1;
+        self.dg.x.as_mut_slice()[k] = x;
+    }
+}
