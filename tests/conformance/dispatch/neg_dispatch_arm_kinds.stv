@@ -1,0 +1,84 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux-v2
+// E0705 for each kind of name that is no fn with a body of the dispatch's shape: a struct, an
+// enum variant, a const, a module; a trait method (no body: its fn type is the found one); a
+// generic fn; a fn whose return `from` clause differs. An unresolved target is E0101 alone. E0718
+// counts the dispatch's own needs. An arm with an unknown feature name (E0708) shadows none and is
+// checked with its known features.
+import std.io;
+
+struct P { n: u32 }
+
+enum E { A(u32), B }
+
+const C: u32 = 3;
+
+trait T {
+    fn t(x: u32) -> u32;
+}
+
+fn gen<X>(x: u32) -> u32 { return x; }
+fn base(x: u32) -> u32 { return x; }
+fn wide(x: u32) -> u32 needs(avx2) { return x; }
+fn both(x: u32) -> u32 needs(avx2, fma) { return x; }
+fn first(a: &u32, b: &u32) -> &u32 from a { return a; }
+fn second(a: &u32, b: &u32) -> &u32 from b { return b; }
+
+dispatch fn a_struct(x: u32) -> u32 {
+    _ => P, //~ ERROR E0705
+}
+
+dispatch fn a_variant(x: u32) -> E {
+    _ => E.A, //~ ERROR E0705
+}
+
+dispatch fn a_const(x: u32) -> u32 {
+    _ => C, //~ ERROR E0705
+}
+
+dispatch fn a_module(x: u32) -> u32 {
+    _ => io, //~ ERROR E0705
+}
+
+dispatch fn a_trait_method(x: u32) -> u32 {
+    _ => T.t, //~ ERROR E0705
+}
+
+dispatch fn a_generic(x: u32) -> u32 {
+    _ => gen, //~ ERROR E0705
+}
+
+dispatch fn a_from(a: &u32, b: &u32) -> &u32 from a {
+    _ => second, //~ ERROR E0705
+}
+
+dispatch fn a_from_same(a: &u32, b: &u32) -> &u32 from a {
+    _ => first,
+}
+
+dispatch fn a_unresolved(x: u32) -> u32 {
+    _ => nowhere, //~ ERROR E0101
+}
+
+// With `needs(avx2)` the `avx2` arm always matches: an arm after it is never picked.
+dispatch fn own_needs(x: u32) -> u32 needs(avx2) {
+    avx2 => wide,
+    fma => both, //~ ERROR E0718
+    _ => wide,
+}
+
+dispatch fn unknown_name(x: u32) -> u32 {
+    avx2 => wide,
+    avx2 + nope => wide, //~ ERROR E0708
+    _ => base,
+}
+
+dispatch fn unknown_checked(x: u32) -> u32 {
+    avx2 + nope //~ ERROR E0708
+    => base, //~ ERROR E0705
+    _ => base,
+}
+
+fn main() -> i32 {
+    return 0;
+}

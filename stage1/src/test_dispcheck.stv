@@ -1,0 +1,98 @@
+// Tests of `dispcheck`: the arms of a dispatch (closed features, unknown names, `_`), E0705 in its
+// three shapes, E0706 against the dispatch's needs and the target baseline, E0718 with implied
+// features and on arms the target drops, and no diagnostic for a valid dispatch or an
+// unresolved target.
+import decls;
+import diag;
+import dispcheck;
+import sigs;
+import test_kit;
+import text;
+import std.debug;
+import std.mem;
+import std.vec;
+
+// The diagnostics of the arm checks of `src` for target `target` (x86-64 unless it is an
+// AArch64 one), as `CODE message` lines.
+fn run(src: &str, target: &str) -> vec.Vec<u8> {
+    let o = test_kit.single(src);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    let s = dispcheck.Src.{ md: &o.md, ds: &o.ds, nm: &o.nm, lx: &o.lx, set: &o.set, t: &o.toks, tree: &o.tree };
+    let x86 = mem.str_bytes(target)[0] == 120;
+    dispcheck.check(&mut d, &mut sg, &o.fl, &s, x86, sigs.baseline(mem.str_bytes(target)));
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        out.push(69);
+        let c = d.code.as_slice()[i] as u32;
+        if c < 1000 { out.push(48); }
+        text.push_u32(&mut out, c);
+        out.push(32);
+        d.message(i, &mut out);
+        out.push(10);
+    }
+    return out;
+}
+
+fn count(hay: &[u8], needle: &str) -> usize {
+    let n = mem.str_bytes(needle);
+    let mut k: usize = 0;
+    if n.len() > hay.len() { return 0; }
+    for i in 0..hay.len() - n.len() + 1 {
+        if hay[i..i + n.len()].eq(n) { k = k + 1; }
+    }
+    return k;
+}
+
+const ARMS: &str = "fn b(x: u32) -> u32 { return x; }\nfn w(x: u32) -> u32 needs(avx2) { return x; }\ndispatch fn d(x: u32) -> u32 { v3 => w, avx2 + nope => w, _ => b, }\nfn main() -> i32 { return 0; }\n";
+
+test fn arms_closed_unknown_and_default() {
+    let o = test_kit.single(ARMS);
+    let mut dp: usize = 0;
+    for k in 0..o.ds.decls() {
+        if o.ds.flags.as_slice()[k] & decls.F_DISPATCH != 0 { dp = k; }
+    }
+    let it = o.ds.item.as_slice()[dp] as usize;
+    let ib = o.tree.item_node.as_slice()[it] as usize;
+    let a = dispcheck.arms_of(&o.tree, &o.nm, ib, ib + o.ds.node.as_slice()[dp] as usize);
+    debug.assert(a.len() == 3, "two feature arms and `_`");
+    let (_, v3) = sigs.feature_of(mem.str_bytes("v3"));
+    let (_, avx2) = sigs.feature_of(mem.str_bytes("avx2"));
+    debug.assert(a.fs.as_slice()[0] == v3 && (v3 & avx2) == avx2, "a group arm holds its features, closed");
+    debug.assert(a.unk.as_slice()[1] && a.fs.as_slice()[1] == avx2, "an unknown name marks the arm and keeps the known ones");
+    debug.assert(a.wild.as_slice()[2] && a.fs.as_slice()[2] == 0 && a.name.as_slice()[2] == a.node.as_slice()[2], "`_` is its name");
+}
+
+test fn valid_and_unresolved_are_silent() {
+    let ok = run("fn b(x: u32) -> u32 { return x; }\nfn w(x: u32) -> u32 needs(avx2) { return x; }\nfn s(x: u32) -> u32 needs(sve) { return x; }\ndispatch fn d(x: u32) -> u32 { avx2 => w, sve => s, _ => b, }\ndispatch fn e(x: u32) -> u32 { _ => nowhere, }\nfn main() -> i32 { return 0; }\n", "x86_64-linux");
+    debug.assert(ok.len() == 0, "a valid dispatch and an unresolved target get nothing");
+}
+
+test fn wrong_type_shapes() {
+    let src = "struct P { n: u32 }\nfn b(x: u32) -> u32 { return x; }\nfn p64(x: u64) -> u32 { return 0; }\ndispatch fn inner(x: u32) -> u32 { _ => b, }\ndispatch fn d1(x: u32) -> u32 needs(fma) { avx2 => b, _ => p64, }\ndispatch fn d2(x: u32) -> u32 { _ => inner, }\ndispatch fn d3(x: u32) -> u32 { _ => P, }\ndispatch fn d4(x: u32) -> u32 { _ => u32, }\nfn main() -> i32 { return 0; }\n";
+    let out = run(src, "x86_64-linux");
+    debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm has type `fn(u32) -> u32`, expected `fn(u32) -> u32 needs(avx2, fma)`"), "a feature arm needs the dispatch's needs and its own");
+    debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm has type `fn(u64) -> u32`, expected `fn(u32) -> u32 needs(fma)`"), "another param type");
+    debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm names `dispatch fn` `main.inner`"), "case `dispatch`");
+    debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm has type `main.P`, expected `fn(u32) -> u32`"), "a type: its path");
+    debug.assert(test_kit.has(out.as_slice(), "E0705 dispatch arm has type `u32`, expected `fn(u32) -> u32`"), "no decl: the name as written");
+    debug.assert(count(out.as_slice(), "E0") == 5, "one diagnostic per wrong arm");
+}
+
+test fn default_against_needs_and_baseline() {
+    let src = "fn f(x: u32) -> u32 needs(fma) { return x; }\nfn v(x: u32) -> u32 needs(v3) { return x; }\ndispatch fn a(x: u32) -> u32 { _ => f, }\ndispatch fn b(x: u32) -> u32 needs(fma) { _ => f, }\ndispatch fn c(x: u32) -> u32 { _ => v, }\nfn main() -> i32 { return 0; }\n";
+    let v2 = run(src, "x86_64-linux");
+    debug.assert(count(v2.as_slice(), "E0706 the `_` arm of `dispatch` needs `fma`") == 1, "`fma` is neither the dispatch's nor the baseline's");
+    debug.assert(count(v2.as_slice(), "E0706 the `_` arm of `dispatch` needs `avx2`") == 1, "the first maximal feature of the excess");
+    debug.assert(count(v2.as_slice(), "E0") == 2, "a dispatch needing `fma` may end in a fn needing it");
+    let v3 = run(src, "x86_64-linux-v3");
+    debug.assert(v3.len() == 0, "the v3 baseline has them all");
+}
+
+test fn shadowed_on_every_target() {
+    let src = "fn b(x: u32) -> u32 { return x; }\nfn w(x: u32) -> u32 needs(avx2) { return x; }\nfn f(x: u32) -> u32 needs(avx512f) { return x; }\nfn s(x: u32) -> u32 needs(sve) { return x; }\nfn s2(x: u32) -> u32 needs(sve2) { return x; }\ndispatch fn d(x: u32) -> u32 { avx2 => w, avx512f => f, sve => s, sve2 => s2, _ => b, }\nfn main() -> i32 { return 0; }\n";
+    let x = run(src, "x86_64-linux");
+    let a = run(src, "aarch64-linux");
+    debug.assert(count(x.as_slice(), "E0718 ") == 2 && count(a.as_slice(), "E0718 ") == 2, "implied features count, on arms of either arch");
+    debug.assert(x.as_slice().eq(a.as_slice()), "the same on both arches");
+}
