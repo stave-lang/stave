@@ -672,8 +672,13 @@ impl tc_rows.Typeck {
             } else {
                 let ks = tree.kids.row(r);
                 let at = self.resolve_e_at(self.base + ks[1] as usize);
-                let bh = if at == UNK then UNK else if is_lit(at) || at == NONE || at == self.t_never || at == ERR then h else at;
-                self.set_hint_in(c, r, bh);
+                // a then arm not decided gives the else arm an undecided context, not the `if`'s
+                if at == UNK {
+                    self.set_hint(c, UNK);
+                } else {
+                    let bh = if is_lit(at) || at == NONE || at == self.t_never || at == ERR then h else at;
+                    self.set_hint_in(c, r, bh);
+                }
             }
             return true;
         }
