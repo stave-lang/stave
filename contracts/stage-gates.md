@@ -44,7 +44,8 @@ names them.
   `pipeline.rs`); the exit status (1 with any diagnostic, else 0) is compared where all of stage0's
   diagnostics are of those codes. E0005 counts as the bracket depth form (the item cut) and the
   expression form (the body checker); of its type form, each line stage1 writes (a written type,
-  a type a declaration reaches) is one of stage0's. No line holds the advisory `help` key that
+  a type a declaration reaches) is one of stage0's, and at least a minimum count of stage0's lines
+  over the corpus are stage1's (a ratchet of its own). No line holds the advisory `help` key that
   `--diagnostics json` may print: the gate does not compare it, and stage1 need not print it.
 - A program past the type budget (E0902 case `types`) stops after its signatures, in both
   compilers: `kinds`, `types`, and `mir` are not written (an old file is removed), since their

@@ -14,7 +14,7 @@
 # and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0210 E0214 E0412 E0413 E0418 E0707,
 # its `for` source rules E0219 E0601, its pattern checks E0300 E0301 E0302, its SIMD rules
 # E0602-E0605 E0607 E0608, generic vector spellings E0609 (signatures and bodies), its nesting
-# limit E0005 `expr` (`type` in part: S1_SOME), borrow checking's E0501-E0505 E0510 E0512 E0513,
+# limit E0005 `expr` (`type` in part: S1_E0005T), borrow checking's E0501-E0505 E0510 E0512 E0513,
 # missing `main` E0108, effects and contracts E0211 E0215-E0218 E1401 E1403, and lock ranks E1405
 # E1406) and the shapes of other
 # codes it has (S1_SHAPES). Every dump covers the whole program, so each root also compares std,
@@ -109,13 +109,11 @@
 # longer refuses (its line must go), a `lir.txt` without the mark or with a body, another exit
 # status, a refusal that wrote a `lir.txt`.
 #
-# The codes stage1 reports only where it decides them (S1_SOME): the recursion check's E1402
-# E1409 E1411, where its call graph over source items decides them (stage1 `recursion`), and
-# E0005 case `type`, for the written types and the types the declarations reach (not yet a type
-# a body's expression builds past the limit, nor the bodies' and instances' depth walk): each
-# such line of stage1 must be one of stage0's lines, and stage1's lines keep stage0's order and
-# count among the lines compared (those lines of stage0 stage1 has are kept, as the plain E0208
-# lines); stage0's lines it lacks are counted. A ratchet, moved only toward
+# The recursion check's codes (S1_SOME: E1402 E1409 E1411) stage1 reports only where its call
+# graph over source items decides them (stage1 `recursion`): each such line of stage1 must be one
+# of stage0's lines, and stage1's lines keep stage0's order and count among the lines compared
+# (those lines of stage0 stage1 has are kept, as the plain E0208 lines); stage0's lines it lacks
+# are counted. A ratchet, moved only toward
 # completion: at least REC_MATCH_MIN of stage0's lines of those codes, over the corpus, are
 # stage1's too. When stage1 decides every one, they move to S1_CODES.
 #
@@ -132,6 +130,11 @@
 # E0205 (S1_SHIFT) stage1 reports in fn and method bodies, not in const or static initializers:
 # the same rule, with its own ratchet: at least SHIFT_MATCH_MIN of stage0's E0205 lines, over the
 # corpus, are stage1's too.
+#
+# E0005 case `type` (S1_E0005T) the same way, on its own: stage1 reports it for the written types
+# and the types the declarations reach (stage1 `typedepth`), not yet for a type a body's
+# expression builds past the limit nor in the bodies' and instances' depth walk. At least
+# E0005T_MATCH_MIN of stage0's such lines, over the corpus, are stage1's too.
 #
 # Exit status: stage1 exits 1 exactly when it printed an error, else 0 (a root with an error of a
 # stage stage1 lacks still exits 0 there; a warning alone exits 0). Where stage0's diagnostics are
@@ -160,7 +163,7 @@ S1="$OUT/stage1"
 export STAVE_STD_DIR="$ROOT"
 # Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's
 # whole as the bracket depth form (the item cut) and the expression form (the body checker); its
-# type form is in S1_SOME.
+# type form is in S1_E0005T.
 TYPES_EXACT_MIN=1280
 TYPES_UNKNOWN_PPM=4
 MIR_EXACT_MIN=1217
@@ -175,14 +178,16 @@ LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
-REC_MATCH_MIN=55
+REC_MATCH_MIN=41
 SHIFT_MATCH_MIN=4
 MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
-S1_SOME='^\{"kind":"diagnostic","code":"(E14(02|09|11)"|E0005","severity":"error","message":"type )'
+E0005T_MATCH_MIN=14
+S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_SHIFT='^\{"kind":"diagnostic","code":"E0205"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
+S1_E0005T='^\{"kind":"diagnostic","code":"E0005","severity":"error","message":"type '
 # e0904_some FILE: its E0904 error lines but case `size`, selected by the case field
 e0904_some() {
   { grep -E '^\{"kind":"diagnostic","code":"E0904","severity":"error"' "$1" || true; } | { grep -vF '"case":"size",' || true; }
@@ -955,8 +960,9 @@ if [ "${1:-}" = "--one" ]; then
     grep -E "$S1_E0702" "$d/1/diags.txt" > "$d/1/diags.w702" || true
     e0904_some "$d/1/diags.txt" > "$d/1/diags.e0904"
     grep -E "$S1_SHIFT" "$d/1/diags.txt" > "$d/1/diags.shift" || true
+    grep -E "$S1_E0005T" "$d/1/diags.txt" > "$d/1/diags.e5t" || true
     # stage0's lines of stage1's codes and shapes, and its member lookup, recursion, E0702,
-    # E0904, and E0205 lines
+    # E0904, E0205, and E0005 `type` lines
     # stage1 also has, in stage0's order and count
     { grep -nE "^\{\"kind\":\"diagnostic\",(\"code\":\"(($S1_CODES)\"|E0005\",\"severity\":\"error\",\"message\":\"(brackets|expression))|$S1_SHAPES)" "$d/0/diags.txt" | grep -vE "$LATER" || true
       grep -nxFf "$d/1/diags.plain" "$d/0/diags.txt" || true
@@ -965,6 +971,7 @@ if [ "${1:-}" = "--one" ]; then
       grep -nxFf "$d/1/diags.w702" "$d/0/diags.txt" || true
       grep -nxFf "$d/1/diags.e0904" "$d/0/diags.txt" || true
       grep -nxFf "$d/1/diags.shift" "$d/0/diags.txt" || true
+      grep -nxFf "$d/1/diags.e5t" "$d/0/diags.txt" || true
     } | sort -t: -k1,1n | cut -d: -f2- > "$d/0/diags.in"
     errs=$(grep -c '"severity":"error"' "$d/1/diags.txt" || true)
     ours=$(wc -l < "$d/1/diags.txt")
@@ -987,6 +994,9 @@ if [ "${1:-}" = "--one" ]; then
     sh_extra=$(grep -cvxFf "$d/0/diags.txt" "$d/1/diags.shift" || true)
     sh_ours=$(wc -l < "$d/1/diags.shift")
     sh_all=$(grep -cE "$S1_SHIFT" "$d/0/diags.txt" || true)
+    e5t_extra=$(grep -cvxFf "$d/0/diags.txt" "$d/1/diags.e5t" || true)
+    e5t_ours=$(wc -l < "$d/1/diags.e5t")
+    e5t_all=$(grep -cE "$S1_E0005T" "$d/0/diags.txt" || true)
     # (grep prints no count for an empty pattern file)
     mem_ours=0
     if [ -s "$d/1/diags.plain" ]; then mem_ours=$(grep -cxFf "$d/1/diags.plain" "$d/0/diags.txt" || true); fi
@@ -1003,6 +1013,8 @@ if [ "${1:-}" = "--one" ]; then
       echo "DIFF diags E0904 of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.e0904" | head -1 | head -c 300))"
     elif [ "$sh_extra" -gt 0 ]; then
       echo "DIFF diags E0205 of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.shift" | head -1 | head -c 300))"
+    elif [ "$e5t_extra" -gt 0 ]; then
+      echo "DIFF diags E0005 type of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.e5t" | head -1 | head -c 300))"
     elif ! cmp -s "$d/0/diags.rest" "$d/1/diags.rest"; then
       echo "DIFF diags $root $* (first: $(cmp "$d/0/diags.rest" "$d/1/diags.rest" 2>&1 | head -1))"
     elif [ "$extra" -gt 0 ]; then
@@ -1012,7 +1024,7 @@ if [ "${1:-}" = "--one" ]; then
     elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
     else
-      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count") $w702_ours $w702_all $e0904_ours $e0904_all $sh_ours $sh_all"
+      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count") $w702_ours $w702_all $e0904_ours $e0904_all $sh_ours $sh_all $e5t_ours $e5t_all"
       [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/flow.txt" "$d/1/flow.txt" "$d/0/borrow.txt" "$d/1/borrow.txt" "$d/0/lir.txt" "$d/1/lir.txt"
     fi
   fi
@@ -1122,11 +1134,13 @@ ematch=$(awk '$1 == "SAME" { s += $34 } END { print s + 0 }' "$OUT/result.txt")
 eall=$(awk '$1 == "SAME" { s += $35 } END { print s + 0 }' "$OUT/result.txt")
 smatch=$(awk '$1 == "SAME" { s += $36 } END { print s + 0 }' "$OUT/result.txt")
 sall=$(awk '$1 == "SAME" { s += $37 } END { print s + 0 }' "$OUT/result.txt")
+tmatch=$(awk '$1 == "SAME" { s += $38 } END { print s + 0 }' "$OUT/result.txt")
+tall5=$(awk '$1 == "SAME" { s += $39 } END { print s + 0 }' "$OUT/result.txt")
 # the `?` records of stage1's `lir` by reason and word, and by reason alone
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
@@ -1152,10 +1166,11 @@ for r in $LIR_OPEN; do
     fail=1
   fi
 done
-if [ "$rmatch" -lt "$REC_MATCH_MIN" ]; then echo "stage1-gate: recursion and E0005 type: $rmatch of stage0's lines, fewer than $REC_MATCH_MIN"; fail=1; fi
+if [ "$rmatch" -lt "$REC_MATCH_MIN" ]; then echo "stage1-gate: recursion: $rmatch of stage0's lines, fewer than $REC_MATCH_MIN"; fail=1; fi
 if [ "$smatch" -lt "$SHIFT_MATCH_MIN" ]; then echo "stage1-gate: E0205: $smatch of stage0's lines, fewer than $SHIFT_MATCH_MIN"; fail=1; fi
 if [ "$wmatch" -lt "$E0702_MATCH_MIN" ]; then echo "stage1-gate: E0702: $wmatch of stage0's lines, fewer than $E0702_MATCH_MIN"; fail=1; fi
 if [ "$ematch" -lt "$E0904_MATCH_MIN" ]; then echo "stage1-gate: E0904: $ematch of stage0's lines, fewer than $E0904_MATCH_MIN"; fail=1; fi
+if [ "$tmatch" -lt "$E0005T_MATCH_MIN" ]; then echo "stage1-gate: E0005 type: $tmatch of stage0's lines, fewer than $E0005T_MATCH_MIN"; fail=1; fi
 if [ "$gmatch" -lt "$MEMBER_MATCH_MIN" ]; then echo "stage1-gate: member: $gmatch of stage0's lines, fewer than $MEMBER_MATCH_MIN"; fail=1; fi
 if [ "$fexact" -lt "$FLOW_EXACT_MIN" ]; then echo "stage1-gate: flow: $fexact roots exact, fewer than $FLOW_EXACT_MIN"; fail=1; fi
 if [ "$bexact" -lt "$BORROW_EXACT_MIN" ]; then echo "stage1-gate: borrow: $bexact roots exact, fewer than $BORROW_EXACT_MIN"; fail=1; fi
