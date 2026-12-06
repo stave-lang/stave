@@ -27,8 +27,9 @@
 # own (LATER) are cut from stage0's lines; a private field or method reached by a value has
 # E0106's plain message, so the E0106 lines of stage1 need only be among stage0's. The member
 # lookups (E0208, E0908) stage1 reports where it decides them (a field, element, method, or
-# type-relative step; a struct literal's field name; a pattern's field or path step), not
-# elsewhere (a struct literal's missing field, an f-string hole, a `for` source's `next`, a step
+# type-relative step; a struct literal's field name; a pattern's field or path step; a field
+# step of an f-string hole), not elsewhere (a struct literal's missing field, an f-string hole's
+# `Display`, a `for` source's `next`, a step
 # whose lookup it does not decide): of stage0's E0208 lines (but the pattern shape of S1_SHAPES)
 # and E0908 lines, those stage1 also has are kept, in stage0's order and count, and compared
 # with stage1's lines like the rest. A line stage1 drops is not seen there, so they are counted:

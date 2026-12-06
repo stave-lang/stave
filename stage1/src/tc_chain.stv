@@ -1529,7 +1529,16 @@ impl tc_rows.Typeck {
         }
         for p in k..n {
             if ty == UNK { return h; }
-            ty = self.field_sym(sg, ds, ty, syms.as_slice()[p]);
+            let recv = ty;
+            ty = self.field_sym(sg, ds, recv, syms.as_slice()[p]);
+            if self.fabsent {
+                // E0208 at the step's bytes: the value's type, a `Soa`'s for a column it lacks
+                let col = self.fcol;
+                let a = if col then peel_refs(&sg.cx.tab, recv) else recv;
+                self.report(208, if col then tc_rows.C_HOLE_COLUMN else tc_rows.C_HOLE_STEP, r as% u32, a, segs[2 * p], NONE);
+                let x = self.dg.x.len() - 1;
+                self.dg.x.as_mut_slice()[x] = segs[2 * p + 1];
+            }
         }
         let disp = self.tq.tr.lang.display;
         if ty == UNK || ty == NONE || ty == ERR || disp == NONE { return h; }
