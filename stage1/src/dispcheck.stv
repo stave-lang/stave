@@ -1,0 +1,343 @@
+// The arm checks of every `dispatch fn`, on the signatures (stage0's `dispatch` module):
+// - E0705: an arm target that is not a fn with a body (case `dispatch`: a `dispatch fn`; case
+//   `known`: a fn the compiler knows by path), or whose type is not the dispatch's signature with
+//   needs = the dispatch's needs plus the arm's features (the `_` arm: plus nothing);
+// - E0706 case `extra-needs`: a `_` target needing a feature neither the dispatch nor the target
+//   baseline has;
+// - E0718: an arm never picked, because its features (implied ones counted, with the dispatch's)
+//   include those of an earlier arm. Checked on every target, dropped arms included, so whether a
+//   program is valid does not depend on the arch.
+// Arms whose features (with the dispatch's) the target's arch does not own are not checked for
+// E0705 / E0706, and neither is any arm of a dispatch that needs such features itself. An arm
+// with an unknown feature name (E0708, reported with the signatures) is checked with its known
+// ones and takes no part in E0718.
+// A target no fn value may name (a `Drop` method, an `extern` export, an `unsafe` fn, a thread
+// fn whose calls check their closure arguments) is E0807 / E0909, codes this stage does not
+// report: that arm gets no diagnostic here.
+// The check reads the signatures' types: the caller runs it only when every const form of the
+// signatures is evaluated.
+import ast;
+import decls;
+import diag;
+import diag_sigs;
+import diag_tc;
+import files;
+import generated.node_kinds;
+import intern;
+import lex;
+import modules;
+import recursion;
+import resolve;
+import sigs;
+import source;
+import traits;
+import ir.known;
+import ir.types;
+import prims.perm;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const K_DISP_ARM: u8 = node_kinds.KIND_DISP_ARM;
+const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
+const K_NAME: u8 = node_kinds.KIND_NAME;
+
+// The thread fns whose calls check the captures of their closure arguments.
+const THREAD_FNS: &str = "std.thread.join std.thread.par_for std.thread.par_for_mut";
+
+// The arms of one dispatch in order, `_` last: the features (closed; 0 for `_`), whether the arm
+// is `_`, whether a feature name is unknown, the target's `Name` row and the arm's own row.
+pub struct Arms {
+    pub fs: vec.Vec<u64>,
+    pub wild: vec.Vec<bool>,
+    pub unk: vec.Vec<bool>,
+    pub name: vec.Vec<u32>,
+    pub node: vec.Vec<u32>,
+}
+
+impl Arms {
+    pub fn len(&self) -> usize {
+        return self.fs.len();
+    }
+
+    fn push(&mut self, fs: u64, wild: bool, unk: bool, name: u32, node: u32) {
+        self.fs.push(fs);
+        self.wild.push(wild);
+        self.unk.push(unk);
+        self.name.push(name);
+        self.node.push(node);
+    }
+}
+
+// The decls no arm may name for a reason another check reports, and those of the compiler-known
+// items (sorted).
+struct Refused {
+    known: vec.Vec<u32>,
+    threads: vec.Vec<u32>,
+    drop_tr: u32,
+}
+
+// The features of feature name token tok (closed), or false for a name no target owns.
+fn feature_at(nm: &intern.Interned, tok: u32) -> (bool, u64) {
+    let s = nm.tok_str.as_slice()[tok as usize];
+    if s == NONE { return (false, 0); }
+    return sigs.feature_of(nm.tab.text(s as usize));
+}
+
+// The arms of the dispatch at global row g of the item whose rows start at ib.
+pub fn arms_of(tree: &ast.Ast, nm: &intern.Interned, ib: usize, g: usize) -> Arms {
+    let mut a = Arms.{ fs: vec.Vec::<u64>.new(), wild: vec.Vec::<bool>.new(), unk: vec.Vec::<bool>.new(), name: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new() };
+    let ks = tree.kids.row(g);
+    for j in 0..ks.len() {
+        let c = ib + ks[j] as usize;
+        let k = tree.kind.as_slice()[c];
+        if k == K_NAME {
+            a.push(0, true, false, c as% u32, c as% u32);
+            continue;
+        }
+        if k != K_DISP_ARM { continue; }
+        let mut fs: u64 = 0;
+        let mut unk = false;
+        let mut name = NONE;
+        let cks = tree.kids.row(c);
+        for q in 0..cks.len() {
+            let y = ib + cks[q] as usize;
+            let yk = tree.kind.as_slice()[y];
+            if yk == K_FEATURE {
+                let (ok, f) = feature_at(nm, tree.tok.as_slice()[y]);
+                if ok { fs = fs | f; } else { unk = true; }
+            } else if yk == K_NAME {
+                name = y as% u32;
+            }
+        }
+        if name != NONE { a.push(fs, false, unk, name, c as% u32); }
+    }
+    return a;
+}
+
+fn refused_decls(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> Refused {
+    let kt = known.Table.new();
+    let mut kd = vec.Vec::<u32>.with_capacity(kt.len());
+    for k in 0..kt.len() {
+        let x = sigs.known_decl(fl, md, ds, nm, &kt, k);
+        if x != NONE { kd.push(x); }
+    }
+    let mut threads = vec.Vec::<u32>.new();
+    for k in 0..3usize {
+        let (a, b) = sigs.word(THREAD_FNS, k);
+        let r = kt.find(&mem.str_bytes(THREAD_FNS)[a..b]);
+        if r != NONE { threads.push(sigs.known_decl(fl, md, ds, nm, &kt, r as usize)); }
+    }
+    let known_sorted = perm.gather(kd.as_slice(), sort.sort_perm(kd.as_slice()).as_slice());
+    return Refused.{ known: known_sorted, threads: threads, drop_tr: traits.lang_items(fl, md, ds, nm).drop };
+}
+
+// Whether fn decl x may not be named as a value for a reason the dispatch's own signature does
+// not keep (stage0's `fnvalue::refusals` without `ParamFrom`, which the shape check covers).
+fn refused(sg: &sigs.Sigs, ds: &decls.Decls, rf: &Refused, x: u32) -> bool {
+    let par = ds.parent.as_slice()[x as usize];
+    if rf.drop_tr != NONE && par != NONE {
+        if par == rf.drop_tr { return true; }
+        let pu = par as usize;
+        if pu < sg.trait_ref.len() {
+            let r = sg.trait_ref.as_slice()[pu];
+            if r != NONE && sg.b_trait.as_slice()[r as usize] == rf.drop_tr { return true; }
+        }
+    }
+    if ds.flags.as_slice()[x as usize] & decls.F_EXTERN_EXPORT != 0 { return true; }
+    if sg.sflags.as_slice()[x as usize] & sigs.SF_UNSAFE != 0 { return true; }
+    for k in 0..rf.threads.len() {
+        if rf.threads.as_slice()[k] == x { return true; }
+    }
+    return false;
+}
+
+// Whether fn decl x has dispatch d's signature apart from the features: no generics, the same
+// params, return, `from` clauses, `unsafe`, and not variadic.
+fn same_shape(sg: &sigs.Sigs, ds: &decls.Decls, d: u32, x: u32) -> bool {
+    let sc = sigs.scope_of(&sg.cx, ds, x, NONE);
+    if sc.par_hi - sc.par_lo + sc.own_hi - sc.own_lo != 0 { return false; }
+    let du = d as usize;
+    let xu = x as usize;
+    if !sg.params.row(xu).eq(sg.params.row(du)) || sg.cx.ty.as_slice()[xu] != sg.cx.ty.as_slice()[du] { return false; }
+    if !sg.rfrom.row(xu).eq(sg.rfrom.row(du)) || !sg.pfrom.row(xu).eq(sg.pfrom.row(du)) { return false; }
+    let xf = sg.sflags.as_slice()[xu];
+    return (xf & sigs.SF_UNSAFE) == (sg.sflags.as_slice()[du] & sigs.SF_UNSAFE) && (xf & sigs.SF_VARIADIC) == 0;
+}
+
+// The spelling of the fn type of fn decl x's signature with features `feats` (its deny bits as a
+// fn type carries them), written piece by piece: a param or return of the error type is `_`.
+fn fn_type_text(out: &mut vec.Vec<u8>, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, x: u32, feats: u64) {
+    let sc = sigs.scope_of(&sg.cx, ds, x, NONE);
+    let w = [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi];
+    let mut ps = vec.Vec::<u32>.new();
+    ps.extend_from_slice(sg.params.row(x as usize));
+    out.extend_from_slice(mem.str_bytes("fn("));
+    for j in 0..ps.len() {
+        if j > 0 { out.extend_from_slice(mem.str_bytes(", ")); }
+        diag_sigs.display(out, sg, ds, nm, &w, ps.as_slice()[j]);
+    }
+    out.push(41);
+    let ret = sg.cx.ty.as_slice()[x as usize];
+    let unit = sg.cx.tab.unit();
+    if ret != unit {
+        out.extend_from_slice(mem.str_bytes(" -> "));
+        // a returned fn type's clauses would read as this one's: parenthesized
+        let paren = diag_sigs.ends_in_clause(&sg.cx.tab, ret);
+        if paren { out.push(40); }
+        diag_sigs.display(out, sg, ds, nm, &w, ret);
+        if paren { out.push(41); }
+    }
+    let deny = sg.deny.as_slice()[x as usize] & 127;
+    if feats == 0 && deny == 0 { return; }
+    // the clauses as a fn type without params writes them
+    sg.cx.tab.begin();
+    sg.cx.tab.push(unit);
+    sg.cx.tab.push((feats >> 32) as% u32);
+    sg.cx.tab.push(feats as% u32);
+    sg.cx.tab.push(deny as u32);
+    let c = sg.cx.tab.intern(types.TK_FN, 0, 0);
+    diag_sigs.fn_clauses(out, &sg.cx.tab, c);
+}
+
+// The facts of the program the arm checks read, and where the diagnostics go.
+pub view struct Src {
+    pub md: &modules.Modules,
+    pub ds: &decls.Decls,
+    pub nm: &intern.Interned,
+    pub lx: &lex.Lexer,
+    pub set: &source.SourceSet,
+    pub t: &lex.Tokens,
+    pub tree: &ast.Ast,
+}
+
+// The span of arm row a with target name row n (a == n: the `_` arm's name) as stage0 spans
+// these nodes: from the arm's first token to the first token of the name, whose node has no
+// children (`a.b.c` spans `a`).
+fn arm_span(s: &Src, a: u32, n: u32) -> (u32, u32, u32) {
+    return diag_tc.tok_range(s.lx, s.set, s.t, s.tree.tok.as_slice()[a as usize], s.tree.tok.as_slice()[n as usize]);
+}
+
+// E0718 for each feature arm whose features (with the dispatch's `own`) include an earlier arm's.
+fn shadowed(d: &mut diag.Diags, s: &Src, own: u64, arms: &Arms) {
+    for j in 0..arms.len() {
+        if arms.wild.as_slice()[j] || arms.unk.as_slice()[j] { continue; }
+        let sj = own | arms.fs.as_slice()[j];
+        for i in 0..j {
+            if arms.wild.as_slice()[i] || arms.unk.as_slice()[i] { continue; }
+            if (own | arms.fs.as_slice()[i]) & ~sj != 0 { continue; }
+            d.begin(718, "");
+            let (ef, es, ez) = arm_span(s, arms.node.as_slice()[i], arms.name.as_slice()[i]);
+            d.role("earlier", ef, es, ez);
+            let (f, at, z) = arm_span(s, arms.node.as_slice()[j], arms.name.as_slice()[j]);
+            d.end(f, at, z);
+            break;
+        }
+    }
+}
+
+// E0705 in its base shape at the arm name row n of dispatch dp: expected the fn type of dp with
+// features `want`, found `found`.
+fn wrong_type(d: &mut diag.Diags, sg: &mut sigs.Sigs, s: &Src, dp: u32, n: u32, want: u64, found: &[u8]) {
+    let mut exp = vec.Vec::<u8>.new();
+    fn_type_text(&mut exp, sg, s.ds, s.nm, dp, want);
+    d.begin(705, "");
+    d.arg("expected", exp.as_slice());
+    d.arg("found", found);
+    close_at_arm(d, s, dp, n);
+}
+
+// Closes an arm diagnostic of dispatch dp at arm name row n, the dispatch's name its role.
+fn close_at_arm(d: &mut diag.Diags, s: &Src, dp: u32, n: u32) {
+    let (df, dst, dz) = decls.span(s.ds, s.md, s.lx, s.set, s.t, dp);
+    d.role("dispatch", df, dst, dz);
+    let (f, at, z) = arm_span(s, n, n);
+    d.end(f, at, z);
+}
+
+// The checks of one arm of dispatch dp (item it, rows from ib) whose target is named at row n,
+// with the features `want` (the dispatch's and the arm's); `base`: the target baseline.
+fn check_arm(d: &mut diag.Diags, sg: &mut sigs.Sigs, s: &Src, rf: &Refused, base: u64, dp: u32, it: u32, ib: usize, n: u32, wild: bool, want: u64) {
+    let ds = s.ds;
+    let rel = n - ib as% u32;
+    // E0101 / E0103 are reported
+    if sg.cx.uses.unresolved(it, rel) { return; }
+    let u = sg.cx.uses.last(it, rel);
+    let mut buf = vec.Vec::<u8>.new();
+    if u == NONE || sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
+        let (f, at, z) = arm_span(s, n, n);
+        buf.extend_from_slice(&s.set.file(f as usize)[at as usize..(at + z) as usize]);
+        wrong_type(d, sg, s, dp, n, want, buf.as_slice());
+        return;
+    }
+    let x = sg.cx.uses.target.as_slice()[u as usize];
+    let xk = ds.kind.as_slice()[x as usize];
+    let xf = ds.flags.as_slice()[x as usize];
+    if xk == decls.DK_FN && xf & decls.F_DISPATCH != 0 {
+        decls.decl_path(&mut buf, ds, s.md, s.nm, x);
+        d.begin(705, "dispatch");
+        d.arg("target", buf.as_slice());
+        close_at_arm(d, s, dp, n);
+        return;
+    }
+    let is_fn = xk == decls.DK_FN || xk == decls.DK_METHOD || xk == decls.DK_TRAIT_METHOD;
+    // E0807 / E0909
+    if is_fn && refused(sg, ds, rf, x) { return; }
+    if search.contains(rf.known.as_slice(), x) {
+        if !recursion.fn_path(&mut buf, sg, ds, s.md, s.nm, x) { decls.decl_path(&mut buf, ds, s.md, s.nm, x); }
+        d.begin(705, "known");
+        d.arg("target", buf.as_slice());
+        close_at_arm(d, s, dp, n);
+        return;
+    }
+    let body = (xk == decls.DK_FN || xk == decls.DK_METHOD) && xf & decls.F_EXTERN_IMPORT == 0;
+    let have = if is_fn then sg.feats.as_slice()[x as usize] else 0u64;
+    if !body || !same_shape(sg, ds, dp, x) || (!wild && have != want) {
+        if is_fn { fn_type_text(&mut buf, sg, ds, s.nm, x, have); } else { decls.decl_path(&mut buf, ds, s.md, s.nm, x); }
+        wrong_type(d, sg, s, dp, n, want, buf.as_slice());
+        return;
+    }
+    let extra = sigs.feature_maximal(have & ~(want | base));
+    if !wild || extra == 0 { return; }
+    let mut f: usize = 0;
+    while (extra >> f as u64) & 1 == 0 {
+        f = f + 1;
+    }
+    sigs.push_feature(&mut buf, f);
+    d.begin(706, "extra-needs");
+    d.arg("feature", buf.as_slice());
+    let (nf, at, z) = arm_span(s, n, n);
+    d.end(nf, at, z);
+}
+
+// The arm checks of every `dispatch fn` for a target of arch `x86` (else AArch64) with baseline
+// features `base`.
+pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Src, x86: bool, base: u64) {
+    let ds = s.ds;
+    let mut rf = Refused.{ known: vec.Vec::<u32>.new(), threads: vec.Vec::<u32>.new(), drop_tr: NONE };
+    let mut ready = false;
+    for k in 0..ds.decls() {
+        if ds.kind.as_slice()[k] != decls.DK_FN || ds.flags.as_slice()[k] & decls.F_DISPATCH == 0 { continue; }
+        let it = ds.item.as_slice()[k];
+        let nd = ds.node.as_slice()[k];
+        if it == NONE || nd == NONE || !s.tree.ok(it as usize) { continue; }
+        if !ready {
+            rf = refused_decls(fl, s.md, ds, s.nm);
+            ready = true;
+        }
+        let ib = s.tree.item_node.as_slice()[it as usize] as usize;
+        let arms = arms_of(s.tree, s.nm, ib, ib + nd as usize);
+        let own = sg.feats.as_slice()[k];
+        shadowed(d, s, own, &arms);
+        if !sigs.built_on(own, x86) { continue; }
+        for j in 0..arms.len() {
+            let want = own | arms.fs.as_slice()[j];
+            if !sigs.built_on(want, x86) { continue; }
+            check_arm(d, sg, s, &rf, base, k as% u32, it, ib, arms.name.as_slice()[j], arms.wild.as_slice()[j], want);
+        }
+    }
+}
