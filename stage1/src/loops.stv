@@ -466,12 +466,8 @@ fn mark_written(cx: &lanecheck_sub.BodyCx, n0: usize, nodes_lo: usize, nodes_hi:
     }
 }
 
-fn root_key(rk: u8, rid: u32) -> u64 {
-    return ((rk as u64) << 32) | (rid as u64);
-}
-
 fn get_or_root(places: &mut Places, roots: &mut umap.Map, rk_list: &mut vec.Vec<u8>, rid_list: &mut vec.Vec<u32>, at_list: &mut vec.Vec<usize>, rk: u8, rid: u32) -> usize {
-    let key = root_key(rk, rid);
+    let key = search.pair(rk as u32, rid);
     let have = roots.get(key);
     if have != NONE { return have as usize; }
     let at = places.alloc();
