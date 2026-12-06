@@ -227,11 +227,13 @@ test fn silent_forms() {
 
 const DEFERRED: &str = "trait Tr {\n    fn mk() -> u32;\n}\ntrait GTr {\n    fn gmk<U>(x: U) -> u32;\n}\nstruct S<T> { x: T }\nimpl Tr for S<u8> {\n    fn mk() -> u32 { return 80; }\n}\nimpl Tr for S<u16> {\n    fn mk() -> u32 { return 160; }\n}\nstruct B { n: u32 }\nfn eat(b: B) -> u32 { return b.n; }\nfn uses() -> u32 {\n    let b = B.{ n: 1 };\n    let a: u32 = GTr.gmk::<u32>(1);\n    let c = eat(b);\n    return eat(b);\n}\nfn uses_decided() -> u32 {\n    let a: u32 = S::<u8>.mk();\n    return a;\n}\nfn main() {}\n";
 
-test fn deferred_step_leaves_the_body_undecided() {
+// A trait method named through its trait with its own generic arguments is checked as any call:
+// a `Self` nothing binds is E0202, an error of the body, which is decided.
+test fn trait_method_turbofish_call_is_checked() {
     let (o, _, tc) = check(DEFERRED);
     let fl = tc.fx.body.as_slice()[item(&o, "uses") as usize];
-    debug.assert(fl & tc_facts.B_UNKNOWN != 0, "an undecided call leaves the body undecided");
-    debug.assert(fl & tc_facts.B_ERROR == 0, "and no type error when the undecided call stays unknown");
+    debug.assert(fl & tc_facts.B_UNKNOWN == 0, "the call is decided");
+    debug.assert(fl & tc_facts.B_ERROR != 0, "its unbound `Self` is a type error");
     let fl2 = tc.fx.body.as_slice()[item(&o, "uses_decided") as usize];
     debug.assert(fl2 & tc_facts.B_UNKNOWN == 0 && fl2 & tc_facts.B_ERROR == 0, "a type-relative call resolved by instance is decided");
 }
@@ -381,6 +383,33 @@ test fn fstring_holes_naming_no_type() {
         }
         debug.assert(found, "E0201 at the f-string");
     }
+}
+
+const HOLE_STEPS: &str = "import std.string;\nstruct S {\n    a: u32,\n}\nfn run(s: S, r: &S) {\n    let a = f\"{s.nofield}\";\n    let b = f\"{r.a.inner} {s.a} {s.other.deeper}\";\n}\n";
+
+// A field step of a hole that the value's type lacks is E0208 at the step's bytes, with the
+// type as the step sees it; a later step is of the error type.
+test fn fstring_hole_step_absent_is_e0208() {
+    let (o, sg, tc) = check(HOLE_STEPS);
+    let mut d = diag.Diags.new();
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(d.len() == 3, "one E0208 per hole, none after it");
+    let steps = ["nofield", "inner", "other"];
+    for j in 0..steps.len() {
+        let at = o.at(0, steps[j], 0);
+        let mut found = false;
+        for i in 0..d.len() {
+            if d.code.as_slice()[i] == 208 && d.start.as_slice()[i] == at && d.size.as_slice()[i] as usize == steps[j].len() { found = true; }
+        }
+        debug.assert(found, "E0208 at the step");
+    }
+    let mut ms = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut ms);
+        ms.push(10);
+    }
+    debug.assert(test_kit.has(ms.as_slice(), "no method or field `inner` on type `u32`\n"), "the type of the value the step is on");
+    debug.assert(test_kit.has(ms.as_slice(), "no method or field `nofield` on type `S`\n"), "a struct");
 }
 
 const PATS: &str = "enum Sh { A(u32), B(u32), C }\nfn m(s: Sh, r: &Sh) -> u32 {\n    let (a, mut b) = (1u32, 2u32);\n    match s {\n        Sh.A(x) | Sh.B(x) => { b = x; }\n        Sh.C => {}\n    }\n    match r {\n        Sh.A(y) => { return *y; }\n        _ => {}\n    }\n    return a + b;\n}\n";

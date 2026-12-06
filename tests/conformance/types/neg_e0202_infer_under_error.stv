@@ -1,0 +1,55 @@
+//~ CHECK-ONLY
+// A context of the error type binds no generic param: a generic call, fn item, or unit variant
+// of a generic enum whose params nothing else binds is E0202 `infer` there as without a context
+// (an element after one of the error type, the right operand of an operator or comparison, an
+// assigned value, an annotation that names no type). An `if`'s else arm takes the then arm's
+// type, not that context: after a then arm of a type the else arm's value fits, no E0202.
+import std.vec;
+
+fn mk<T>() -> T {
+    loop { }
+}
+
+fn mkv<T>() -> vec.Vec<T> {
+    return vec.Vec.new();
+}
+
+fn id<T>(x: T) -> T {
+    return x;
+}
+
+fn holders() {
+    let q = mkv(); //~ ERROR E0202
+    let a = [q, mkv()]; //~ ERROR E0202
+    let b = q + mkv(); //~ ERROR E0202
+    let c = q == mkv(); //~ ERROR E0202
+    let n = mk(); //~ ERROR E0202
+    let d = [n, Option.None]; //~ ERROR E0202
+    let mut m = mkv(); //~ ERROR E0202
+    m = mkv(); //~ ERROR E0202
+}
+
+fn annotations() {
+    let a: Nope = mkv(); //~ ERROR E0101
+    //~^ ERROR E0202
+    let b: Nope = Option.None; //~ ERROR E0101
+    //~^ ERROR E0202
+    let f: Nope = id; //~ ERROR E0101
+    //~^ ERROR E0202
+}
+
+enum G<T> {
+    A,
+    B(T),
+}
+
+fn else_arms(c: bool, w: u32) {
+    let a: Nope = if c then (w, w) else mk(); //~ ERROR E0101
+    let b: Nope = if c then [w, w] else mk(); //~ ERROR E0101
+    let d: Nope = if c then Option.Some(w) else Option.None; //~ ERROR E0101
+    let e: Nope = if c then G.B(w) else G.A; //~ ERROR E0101
+}
+
+fn main() -> i32 {
+    return 0;
+}

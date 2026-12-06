@@ -598,7 +598,7 @@ impl tc_rows.Typeck {
         if pk == K_CONST_DECL || pk == K_STATIC_DECL {
             if !is_expr(ck) { return false; }
             let ct = self.acc.as_slice()[r];
-            self.set_hint(c, if ct == ERR then err_hint(t, tree, c) else ct);
+            if ct == ERR { self.set_err_hint(c, err_hint(t, tree, c)); } else { self.set_hint(c, ct); }
             return true;
         }
         if pk == K_STMT { return self.enter_stmt(sg, ds, nm, set, t, cut, tree, r, k, c); }
@@ -612,7 +612,9 @@ impl tc_rows.Typeck {
             // `a = b` and `a op= b`: b under a's type
             let lt = self.force_at(self.base + ks[0] as usize);
             self.acc.as_mut_slice()[r] = lt;
-            self.set_hint(c, lt);
+            // a place of the error type: an `UNK` context stands for it (`err_ctx`)
+            let le = self.resolve_e_at(self.base + ks[0] as usize) == ERR && lt == UNK && err_hint(t, tree, c) == UNK;
+            if le { self.set_err_hint(c, UNK); } else { self.set_hint(c, lt); }
             return true;
         }
         if pk == K_FOR_STMT { return self.enter_for(sg, ds, nm, set, t, cut, tree, r, c); }
@@ -635,7 +637,7 @@ impl tc_rows.Typeck {
         }
         if is_chain(pk) {
             if k == 0 {
-                self.set_hint(c, h);
+                self.set_hint_in(c, r, h);
                 return true;
             }
             let ks = tree.kids.row(r);
@@ -650,7 +652,11 @@ impl tc_rows.Typeck {
             // a left operand of the error type is the context (stage0's `binary_chain`)
             let av = self.acc.as_slice()[r];
             let a = self.resolve_e(av);
-            let ch = if a == ERR then err_hint(t, tree, c) else if a == UNK then UNK else if is_lit(a) || a == NONE || a == self.t_never then h else a;
+            if a == ERR {
+                self.set_err_hint(c, err_hint(t, tree, c));
+                return true;
+            }
+            let ch = if a == UNK then UNK else if is_lit(a) || a == NONE || a == self.t_never then h else a;
             self.set_hint(c, ch);
             return true;
         }
@@ -662,7 +668,7 @@ impl tc_rows.Typeck {
             }
             let ks = tree.kids.row(r);
             let l = self.resolve_e_at(self.base + ks[0] as usize);
-            self.set_hint(c, if l == ERR then err_hint(t, tree, c) else if is_lit(l) then NONE else l);
+            if l == ERR { self.set_err_hint(c, err_hint(t, tree, c)); } else { self.set_hint(c, if is_lit(l) then NONE else l); }
             return true;
         }
         if pk == K_MATCH { return self.enter_match(tree, r, k, c); }
@@ -671,12 +677,17 @@ impl tc_rows.Typeck {
             if k == 0 {
                 self.set_hint_bool(c);
             } else if k == 1 {
-                self.set_hint(c, h);
+                self.set_hint_in(c, r, h);
             } else {
                 let ks = tree.kids.row(r);
                 let at = self.resolve_e_at(self.base + ks[1] as usize);
-                let bh = if at == UNK then UNK else if is_lit(at) || at == NONE || at == self.t_never || at == ERR then h else at;
-                self.set_hint(c, bh);
+                // a then arm not decided gives the else arm an undecided context, not the `if`'s
+                if at == UNK {
+                    self.set_hint(c, UNK);
+                } else {
+                    let bh = if is_lit(at) || at == NONE || at == self.t_never || at == ERR then h else at;
+                    self.set_hint_in(c, r, bh);
+                }
             }
             return true;
         }
@@ -692,7 +703,11 @@ impl tc_rows.Typeck {
             }
             let ks = tree.kids.row(r);
             let l = self.resolve_e_at(self.base + ks[0] as usize);
-            let lh = if l == ERR then err_hint(t, tree, c) else if l == UNK then UNK else if is_lit(l) || l == self.t_never then eh else l;
+            if l == ERR {
+                self.set_err_hint(c, err_hint(t, tree, c));
+                return true;
+            }
+            let lh = if l == UNK then UNK else if is_lit(l) || l == self.t_never then eh else l;
             self.set_hint(c, lh);
             return true;
         }
@@ -748,8 +763,11 @@ impl tc_rows.Typeck {
                 let ks = tree.kids.row(r);
                 let typed = ks.len() >= 3;
                 let lt = self.acc.as_slice()[r];
-                let lh = if !typed then NONE else if lt == ERR then err_hint(t, tree, c) else lt;
-                self.set_hint(c, lh);
+                if typed && lt == ERR {
+                    self.set_err_hint(c, err_hint(t, tree, c));
+                } else {
+                    self.set_hint(c, if typed then lt else NONE);
+                }
                 return true;
             }
             return false;
@@ -764,6 +782,11 @@ impl tc_rows.Typeck {
         if a == terminals.T_KW_RETURN {
             if !is_expr(ck) { return false; }
             let ret = self.rets.as_slice()[self.rets.len() - 1];
+            // the body's own return type is the error type
+            if ret == UNK && self.rets.len() == 1 && sg.cx.ty.as_slice()[self.cur_d as usize] == ERR {
+                self.set_err_hint(c, err_hint(t, tree, c));
+                return true;
+            }
             self.set_hint(c, if ret == self.t_never then NONE else ret);
             return true;
         }
@@ -796,7 +819,7 @@ impl tc_rows.Typeck {
             let n = tree.kids.row(r).len();
             let close = tree.tok_end.as_slice()[r] - 1;
             if n == 1 && tk(t, close - 1) != terminals.T_COMMA {
-                self.set_hint(c, h);
+                self.set_hint_in(c, r, h);
                 return true;
             }
             let th = tuple_elem_hint(&sg.cx.tab, h, n, k);
@@ -829,7 +852,7 @@ impl tc_rows.Typeck {
             self.array_elem_after(tree, r, k - 1);
         }
         let et = self.acc.as_slice()[r];
-        self.set_hint(c, if et == ERR then err_hint(t, tree, c) else et);
+        if et == ERR { self.set_err_hint(c, err_hint(t, tree, c)); } else { self.set_hint(c, et); }
     }
 
     // Element j of array literal row r is checked: its value decides the element type if none
@@ -915,7 +938,7 @@ impl tc_rows.Typeck {
             let inner = if h == UNK then UNK else if h != NONE && tab.tag_of(h) == types.TK_REF then tab.b_of(h) else NONE;
             self.set_hint(c, inner);
         } else {
-            self.set_hint(c, h);
+            self.set_hint_in(c, r, h);
         }
         return true;
     }
@@ -1325,7 +1348,7 @@ impl tc_rows.Typeck {
             if ks.len() != 0 && ga == NONE { return UNK; }
             let b = if ga == NONE then NONE else self.targs_row(sg, ds, nm, set, t, cut, tree, target, ga, NONE);
             if b == UNK { return UNK; }
-            let h = self.hint.as_slice()[r];
+            let h = self.err_ctx(r as% u32, self.hint.as_slice()[r]);
             return self.fn_item_value(sg, tree, r, target, b, h);
         }
         if dk == decls.DK_TYPE_ALIAS && !head {
@@ -1633,7 +1656,7 @@ impl tc_rows.Typeck {
         let rr = if so_far == NONE then NONE else self.resolve_e(so_far);
         let typed = rr != NONE && rr != UNK && rr != ERR && !is_lit(rr) && rr != self.t_never;
         let h = if rr == UNK then UNK else if typed && hm == UNK then UNK else if typed && hm == NONE then rr else hm;
-        self.set_hint(c, h);
+        self.set_hint_in(c, m, h);
         return true;
     }
 
@@ -2120,6 +2143,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
     let mut tc = tc_rows.Typeck.{
         nty: col.filled(n, NONE),
         hint: col.filled(n, NONE),
+        hint_err: col.filled(n, false),
         acc: col.filled(n, NONE),
         loc: col.filled(n, UNK),
         lg_parent: vec.Vec::<u32>.new(),

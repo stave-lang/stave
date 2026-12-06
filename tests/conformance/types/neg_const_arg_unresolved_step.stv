@@ -1,0 +1,30 @@
+//~ CHECK-ONLY
+// A const argument written as a path whose first step resolves and a later one does not (a
+// variant or a name its enum or module lacks) is the resolver's E0101 alone: the argument is of
+// the error type, no E0201 `const-arg` beside it. A path that resolves to no const is `const-arg`.
+import std.vec;
+
+struct A<const N: usize> {
+    x: [u8; N],
+}
+
+enum E {
+    X,
+    Y(u8),
+}
+
+trait Has<const N: usize> {}
+
+fn variant(a: &A<E.X>) {} //~ ERROR E0101
+
+fn missing(a: &A<E.Zz>) {} //~ ERROR E0101
+
+fn module_member(a: &A<vec.Nope>) {} //~ ERROR E0101
+
+fn bound<T: Has<E.Q>>(t: T) {} //~ ERROR E0101
+
+fn resolved(a: &A<E>) {} //~ ERROR E0201
+
+fn main() -> i32 {
+    return 0;
+}

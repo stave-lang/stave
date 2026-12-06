@@ -43,6 +43,12 @@ pub fn node_span(tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, t: &lex
 // The span of a `why`: a node row's, or a decl's name (`WHY_DECL | d`).
 fn why_span(tree: &ast.Ast, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, w: u32) -> (u32, u32, u32) {
     if w & tc_rows.WHY_DECL != 0 { return decls.span(ds, md, lx, set, t, w & ~tc_rows.WHY_DECL); }
+    // a `self` param has no child node: its span is its first token (`&` of `&self`), as stage0's
+    // span of a node without children
+    if tree.kind.as_slice()[w as usize] == node_kinds.KIND_SELF_PARAM {
+        let a = tree.tok.as_slice()[w as usize];
+        return tok_range(lx, set, t, a, a);
+    }
     return node_span(tree, lx, set, t, w);
 }
 
@@ -164,10 +170,12 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             continue;
         }
         let (f, s1, z1) = if lo == NONE then node_span(tree, lx, set, t, n) else tok_range(lx, set, t, lo, g.hi.as_slice()[k]);
-        // an f-string hole's E0006: its bytes (braces included) inside the literal, in a and b
-        let s = if code == 6 then g.a.as_slice()[k] else s1;
-        let z = if code == 6 then g.b.as_slice()[k] - s else z1;
         let case = g.case.as_slice()[k];
+        // an f-string hole's E0006: its bytes (braces included) inside the literal, in a and b;
+        // E0208 at a hole's step: its bytes in b and x
+        let hole208 = code == 208 && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN);
+        let s = if code == 6 then g.a.as_slice()[k] else if hole208 then g.b.as_slice()[k] else s1;
+        let z = if code == 6 then g.b.as_slice()[k] - s else if hole208 then g.x.as_slice()[k] - s else z1;
         if code == 6 {
             d.begin(6, "");
             d.arg("hole", &set.file(f as usize)[(s + 1) as usize..(s + z - 1) as usize]);
@@ -335,7 +343,7 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("module", diag_names.module_text(md, ds.module.as_slice()[fd as usize]).as_slice());
             let (df, dsp, dz) = decls.span(ds, md, lx, set, t, fd);
             d.role("decl", df, dsp, dz);
-        } else if code == 208 && case == 0 {
+        } else if code == 208 && (case == 0 || case == tc_rows.C_HOLE_STEP) {
             d.begin(208, "");
             d.arg("name", &set.file(f as usize)[s as usize..(s + z) as usize]);
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
@@ -352,8 +360,8 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.begin(208, "");
             d.arg("name", &set.file(f as usize)[s as usize..(s + z) as usize]);
             d.arg("type", nm.tab.text(ds.name.as_slice()[g.b.as_slice()[k] as usize] as usize));
-        } else if code == 208 && (case == tc_rows.C_COLUMN || case == tc_rows.C_SCALAR_ORDER || case == tc_rows.C_DEPENDENCY) {
-            d.begin(208, if case == tc_rows.C_COLUMN then "column" else if case == tc_rows.C_SCALAR_ORDER then "scalar-order" else "dependency");
+        } else if code == 208 && (case == tc_rows.C_COLUMN || case == tc_rows.C_HOLE_COLUMN || case == tc_rows.C_SCALAR_ORDER || case == tc_rows.C_DEPENDENCY) {
+            d.begin(208, if case == tc_rows.C_COLUMN || case == tc_rows.C_HOLE_COLUMN then "column" else if case == tc_rows.C_SCALAR_ORDER then "scalar-order" else "dependency");
             d.arg("name", &set.file(f as usize)[s as usize..(s + z) as usize]);
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());

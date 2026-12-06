@@ -55,6 +55,8 @@ pub struct Typeck {
     pub nty: vec.Vec<u32>,
     // per node row: the context type its parent gave it (`NONE`: none, `UNK`: not known)
     pub hint: vec.Vec<u32>,
+    // per node row: its `hint` is `UNK` because stage0's context is the error type (`err_ctx`)
+    pub hint_err: vec.Vec<bool>,
     // per node row: a parent's running value (an operator chain's left operand, a `let` type)
     pub acc: vec.Vec<u32>,
     // per binding node row (`Param`, `SelfParam`, `Pattern`): its type (`UNK` until bound)
@@ -319,6 +321,10 @@ pub const C_DEPENDENCY: u8 = 6;
 // E0208 (case 0) at a struct literal's field name its struct or variant lacks: b = the struct or
 // enum, whose name is the type.
 pub const C_LIT_FIELD: u8 = 7;
+// E0208 at a field step of an f-string hole (`C_HOLE_COLUMN`: case `column`): a = the type, the
+// span the step's bytes in the literal, b..x (a hole step has no token of its own).
+pub const C_HOLE_STEP: u8 = 8;
+pub const C_HOLE_COLUMN: u8 = 9;
 pub const C_IMPLS: u8 = 1;
 pub const C_IMPLS_STATIC: u8 = 2;
 // E0201 case `arity`: a = the arguments taken, b = given, x = the call's first token.
@@ -683,6 +689,28 @@ impl Typeck {
 
     pub fn set_hint(&mut self, c: usize, h: u32) {
         self.hint.as_mut_slice()[c] = h;
+        self.hint_err.as_mut_slice()[c] = false;
+    }
+
+    // Context h of row c, a child of row p: p's `hint_err` too when h is p's own context.
+    pub fn set_hint_in(&mut self, c: usize, p: usize, h: u32) {
+        let e = h == self.hint.as_slice()[p] && self.hint_err.as_slice()[p];
+        self.hint.as_mut_slice()[c] = h;
+        self.hint_err.as_mut_slice()[c] = e;
+    }
+
+    // Context h of row c, h `err_hint`'s answer where stage0's context is the error type: `UNK`
+    // then stands for it (`err_ctx`).
+    pub fn set_err_hint(&mut self, c: usize, h: u32) {
+        self.hint.as_mut_slice()[c] = h;
+        self.hint_err.as_mut_slice()[c] = h == UNK;
+    }
+
+    // The context ch a generic call, unit variant, or fn item at the end of chain row r takes: the
+    // error type where stage0's is (no binding, so a param left unbound is E0202), else ch.
+    pub fn err_ctx(&self, r: u32, ch: u32) -> u32 {
+        if ch == UNK && r != NONE && self.hint_err.as_slice()[r as usize] { return ERR; }
+        return ch;
     }
 
     pub fn expr_kid(&self, tree: &ast.Ast, r: usize) -> u32 {

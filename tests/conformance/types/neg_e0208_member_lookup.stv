@@ -2,8 +2,9 @@
 // E0208 for a member no lookup finds, in every expression position: a field read, written, or
 // borrowed; a method call on a struct, enum, tuple, scalar, vector, slice, or generic param's
 // value; an element past a tuple; a method without `self` called on a value; `max` of a scalar
-// (case `scalar-order`); a type-relative call and value; a struct literal's field. A step after
-// one is of the error type: nothing more is reported along the chain.
+// (case `scalar-order`); a type-relative call and value; a struct literal's field; a field step
+// of an f-string hole. A step after one is of the error type: nothing more is reported along the
+// chain.
 struct S {
     a: u32,
     t: (u32, u32),
@@ -76,6 +77,14 @@ fn through_type(x: u32) -> u32 {
 
 fn literal() -> S {
     return S.{ a: 1, t: (1, 1), nofield: 2 }; //~ ERROR E0208
+}
+
+fn holes(s: S, r: &S, x: u32) -> u32 {
+    let a = f"{s.nofield}"; //~ ERROR E0208
+    let b = f"{r.t.nofield}"; //~ ERROR E0208
+    let c = f"{s.a} {x.nofield}"; //~ ERROR E0208
+    let d = f"{s.nofield.deeper}"; //~ ERROR E0208
+    return x;
 }
 
 fn main() -> i32 {
