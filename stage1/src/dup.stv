@@ -728,18 +728,25 @@ fn lower_checked_program(lo: &mut lw.Lower, module: &mut model.Module, sg: &sigs
     lo.static_list(&x);
     let mut ok = lo.end_assembly();
     let mut j: usize = 0;
-    while ok && j < lo.jobs.len() {
-        if !lo.lower_job(&x, module, j) {
-            ok = false;
-            break;
+    let mut reach_known = true;
+    while ok {
+        while ok && j < lo.jobs.len() {
+            if !lo.lower_job(&x, module, j) {
+                ok = false;
+                break;
+            }
+            lo.look_up(&x, j);
+            if lo.state == lw.S_INTERNAL {
+                ok = false;
+                break;
+            }
+            j = j + 1;
         }
-        lo.look_up(&x, j);
-        if lo.state == lw.S_INTERNAL {
-            ok = false;
-            break;
-        }
-        j = j + 1;
+        if !ok { break; }
+        if !lo.reach_jobs(&x) { reach_known = false; }
+        if j == lo.jobs.len() { break; }
     }
+    if ok && !reach_known && lo.run_why == 0 { lo.run_why = lw.U_INST_FEATURES; }
     if ok {
         lo.begin_assembly();
         lo.assemble(&x, module);
