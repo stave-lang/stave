@@ -487,6 +487,18 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             let y = r.y.as_slice()[k];
             text.push_u64(&mut buf, ((x as u64) << 32) | (y as u64));
             d.arg("bytes", buf.as_slice());
+        } else if code == consteval.EV_FORM {
+            d.begin(904, "");
+            d.arg("what", mem.str_bytes(if x == consteval.W_CALL then "a call" else if x == consteval.W_LOOP then "a loop" else "a non-const item"));
+        } else if code == consteval.EV_DEPTH {
+            d.begin(904, "depth");
+        } else if code == consteval.EV_GENERIC {
+            d.begin(904, "generic");
+            d.arg("name", mem.str_bytes(if x == 1 then "size_of" else "align_of"));
+            let ae = tok_end(lx, set, t, f, r.y.as_slice()[k]);
+            buf.clear();
+            diag.push_collapsed(&mut buf, &set.file(f)[t.start.as_slice()[ty as usize] as usize..ae as usize]);
+            d.arg("type", buf.as_slice());
         } else if code == consteval.EV_NO_LAYOUT {
             d.begin(911, "");
             buf.clear();
@@ -609,6 +621,27 @@ pub fn sigs_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
             buf.clear();
             display(&mut buf, sg, ds, nm, sc, r.ty.as_slice()[k]);
             d.arg("type", buf.as_slice());
+        } else if code == sigs.D_E0904_CYCLE || code == sigs.D_E0904_TOTAL {
+            let total = code == sigs.D_E0904_TOTAL;
+            let nb = r.b.as_slice()[k] as usize;
+            d.begin(904, if total then "total" else "cycle");
+            buf.clear();
+            tok_text(&mut buf, lx, set, t, f, lo);
+            d.arg("name", buf.as_slice());
+            if total {
+                let hw = r.pool.as_slice()[a as usize + 2 * nb] as u64;
+                let lw = r.pool.as_slice()[a as usize + 2 * nb + 1] as u64;
+                buf.clear();
+                text.push_u64(&mut buf, (hw << 32) | lw);
+                d.arg("bytes", buf.as_slice());
+            }
+            for q in 0..nb {
+                let qi = r.pool.as_slice()[a as usize + 2 * q];
+                let qt = r.pool.as_slice()[a as usize + 2 * q + 1];
+                let qf = cut.file.as_slice()[qi as usize] as usize;
+                let qs = t.start.as_slice()[qt as usize];
+                d.role(if total then "other" else "cycle", qf as% u32, qs, tok_end(lx, set, t, qf, qt) - qs);
+            }
         } else if code == sigs.D_E0410 {
             d.begin(410, "");
             buf.clear();

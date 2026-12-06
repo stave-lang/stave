@@ -109,13 +109,15 @@
 # longer refuses (its line must go), a `lir.txt` without the mark or with a body, another exit
 # status, a refusal that wrote a `lir.txt`.
 #
-# The recursion check's codes (S1_SOME: E1402 E1409 E1411) stage1 reports only where its call
-# graph over source items decides them (stage1 `recursion`): each such line of stage1 must be one
-# of stage0's lines, and stage1's lines keep stage0's order and count among the lines compared
-# (those lines of stage0 stage1 has are kept, as the plain E0208 lines); stage0's lines it lacks
-# are counted. A ratchet, moved only toward
-# completion: at least REC_MATCH_MIN of stage0's lines of those codes, over the corpus, are
-# stage1's too. When stage1 decides every one, they move to S1_CODES.
+# Codes stage1 reports only where it decides them (S1_SOME): the recursion check's E1402 E1409
+# E1411, where its call graph over source items decides them (stage1 `recursion`), and E0904 but
+# its case `size` (S1_SHAPES), where const evaluation meets the form, depth, type param, cycle, or
+# total (not a diagnostic a const's evaluation defers to the body checker): each such line of
+# stage1 must be one of stage0's lines, and stage1's lines keep stage0's order and count among the
+# lines compared (those lines of stage0 stage1 has are kept, as the plain E0208 lines); stage0's
+# lines it lacks are counted. A ratchet, moved only toward completion: at least REC_MATCH_MIN of
+# stage0's lines of those codes, over the corpus, are stage1's too. When stage1 decides every one,
+# they move to S1_CODES.
 #
 # Exit status: stage1 exits 1 exactly when it printed an error, else 0 (a root with an error of a
 # stage stage1 lacks still exits 0 there; a warning alone exits 0). Where stage0's diagnostics are
@@ -160,7 +162,7 @@ LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' '
 E0502_UNDECIDED_MAX=9
 REC_MATCH_MIN=36
 MEMBER_MATCH_MIN=83
-S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
+S1_SOME='^\{"kind":"diagnostic","code":"(E14(02|09|11)"|E0904","severity":"error","message":"([^c]|co[^m]))'
 S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0201|E0202|E0203|E0204|E0206|E0207|E0211|E0214|E0215|E0216|E0217|E0218|E0300|E0301|E0302|E0413|E0410|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0502|E0514|E0515|E0520|E0521|E0607|E0707|E0708|E0709|E0810|E0811|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1401|E1403|E1404|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type; it reports neither there.
@@ -562,7 +564,7 @@ if [ "${1:-}" = "--one" ]; then
     ours=$(wc -l < "$d/1/diags.txt")
     all=$(wc -l < "$d/0/diags.txt")
     if [ "$rec_extra" -gt 0 ]; then
-      echo "DIFF diags recursion of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.rec" | head -1 | head -c 300))"
+      echo "DIFF diags recursion or E0904 of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.rec" | head -1 | head -c 300))"
     elif ! cmp -s "$d/0/diags.rest" "$d/1/diags.rest"; then
       echo "DIFF diags $root $* (first: $(cmp "$d/0/diags.rest" "$d/1/diags.rest" 2>&1 | head -1))"
     elif [ "$extra" -gt 0 ]; then
@@ -678,7 +680,7 @@ lreftoo=$(awk '$1 == "SAME" { s += $29 } END { print s + 0 }' "$OUT/result.txt")
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, recursion $rmatch of $rall lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines, E0502 $ekept lines compared and $eexc undecided), $((end - start)) s"
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, recursion and E0904 $rmatch of $rall lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines, E0502 $ekept lines compared and $eexc undecided), $((end - start)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
@@ -705,7 +707,7 @@ for r in $LIR_OPEN; do
   fi
 done
 if [ "$eexc" -gt "$E0502_UNDECIDED_MAX" ]; then echo "stage1-gate: E0502: $eexc lines undecided, more than $E0502_UNDECIDED_MAX"; fail=1; fi
-if [ "$rmatch" -lt "$REC_MATCH_MIN" ]; then echo "stage1-gate: recursion: $rmatch of stage0's lines, fewer than $REC_MATCH_MIN"; fail=1; fi
+if [ "$rmatch" -lt "$REC_MATCH_MIN" ]; then echo "stage1-gate: recursion and E0904: $rmatch of stage0's lines, fewer than $REC_MATCH_MIN"; fail=1; fi
 if [ "$gmatch" -lt "$MEMBER_MATCH_MIN" ]; then echo "stage1-gate: member: $gmatch of stage0's lines, fewer than $MEMBER_MATCH_MIN"; fail=1; fi
 if [ "$fail" = 1 ]; then
   echo "stage1-gate: FAILED" >&2

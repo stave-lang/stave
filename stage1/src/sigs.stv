@@ -263,6 +263,10 @@ pub const D_E0521: u16 = 521;
 pub const D_E0708: u16 = 708;
 pub const D_E0709: u16 = 709;
 pub const D_E1404: u16 = 1404;
+// E0904 case `cycle`: `a`, `b` are the offset and count of its related consts' pairs in `pool`.
+pub const D_E0904_CYCLE: u16 = 904;
+// E0904 case `total`: `a`, `b` as for a cycle, the sum's two words after the pairs.
+pub const D_E0904_TOTAL: u16 = 0x8000 | 904;
 
 // E0709 `what`: the kinds of fn that may not declare `needs`.
 pub const W_MAIN: u32 = 0;
@@ -295,6 +299,7 @@ pub struct Rows {
     pub b: vec.Vec<u32>,
     pub ty: vec.Vec<u32>,
     pub gscope: vec.Vec<u32>,
+    pub pool: vec.Vec<u32>,
 }
 
 impl Rows {
@@ -1951,6 +1956,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
             for k in 0..carry.len() {
                 sg.cx.rep.copy_row(&carry, k);
             }
+            data_total(&mut sg, fl, md, ds, t, cut);
             return sg;
         }
         let n0 = sg.cx.rep.len();
@@ -2244,6 +2250,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         type_pos: false,
         sigs_done: false,
         stop: NONE,
+        held: vec.Vec::<u32>.new(),
         sf_lo: vec.Vec::<u32>.new(),
         sf_n: vec.Vec::<u32>.new(),
         sf_pool: vec.Vec::<u32>.new(),
@@ -2287,7 +2294,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         al_decl: vec.Vec::<u32>.new(),
         al_sargs: ragged.Ragged::<u32>.new(),
         al_mask: ragged.Ragged::<u8>.new(),
-        rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new() },
+        rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new() },
     };
     let mut lw = Lw.new();
     lw.counting = true;
@@ -2396,11 +2403,18 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         if !moved { break; }
     }
     // what a cycle leaves: no const value, an alias of the error type; the types of the consts
-    // and statics left are lowered with that
+    // and statics left are lowered with that, each recording the left consts it demands
+    let mut left = vec.Vec::<u32>.new();
     for j in 0..pend.len() {
         let d = pend.as_slice()[j] as usize;
-        if !done.as_slice()[d] && has_value(ds.kind.as_slice()[d]) { sg.cx.consts.state.as_mut_slice()[d] = consteval.CV_FAIL; }
+        if !done.as_slice()[d] && has_value(ds.kind.as_slice()[d]) {
+            sg.cx.consts.state.as_mut_slice()[d] = consteval.CV_HOLD;
+            left.push(d as% u32);
+        }
     }
+    let mut dep_lo = col.filled(n, 0u32);
+    let mut dep_hi = col.filled(n, 0u32);
+    let mut deps = vec.Vec::<u32>.new();
     for j in 0..pend.len() {
         let d = pend.as_slice()[j];
         let k = ds.kind.as_slice()[d as usize];
@@ -2408,10 +2422,19 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         let h0 = sg.cx.hits;
         stamp = stamp + 1;
         lw.cur = d;
+        sg.cx.held.clear();
         let _ = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, true);
+        dep_lo.as_mut_slice()[d as usize] = deps.len() as% u32;
+        deps.extend_from_slice(sg.cx.held.as_slice());
+        dep_hi.as_mut_slice()[d as usize] = deps.len() as% u32;
         if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
-        if has_value(ds.kind.as_slice()[d as usize]) { sg.cx.consts.state.as_mut_slice()[d as usize] = consteval.CV_FAIL; }
+        if has_value(ds.kind.as_slice()[d as usize]) { sg.cx.consts.state.as_mut_slice()[d as usize] = consteval.CV_HOLD; }
     }
+    for j in 0..left.len() {
+        sg.cx.consts.state.as_mut_slice()[left.as_slice()[j] as usize] = consteval.CV_FAIL;
+    }
+    sg.cx.held.clear();
+    const_cycles(&mut sg.rows, ds, t, cut, left.as_slice(), dep_lo.as_slice(), dep_hi.as_slice(), deps.as_slice());
     // 4. impl self types and traits
     for d in 0..n {
         if ds.kind.as_slice()[d] != decls.DK_IMPL { continue; }
@@ -3033,6 +3056,141 @@ fn waits_on_adt(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, done: &[bool], seen
             }
         }
     }
+}
+
+// E0904 case `cycle`: the const cycles among the decls `left` (decl order), as stage0's
+// demand-driven evaluation meets them. Each decl is built once, in decl order, demanding its
+// edges (`deps[dep_lo[d]..dep_hi[d]]`, in the order its type and initializer demand them); a
+// demand of a const still being built closes a cycle, reported from that const on, starting at
+// its smallest decl, its other consts as related spans. A demanded const that is built without a
+// value stops nothing here: every const left has none.
+fn const_cycles(rows: &mut Rows, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, left: &[u32], dep_lo: &[u32], dep_hi: &[u32], deps: &[u32]) {
+    // 0: not met, 1: being built, 2: built
+    let mut st = col.filled(ds.decls(), 0u8);
+    let mut path = vec.Vec::<u32>.new();
+    let mut next = vec.Vec::<u32>.new();
+    for j in 0..left.len() {
+        let root = left[j];
+        if st.as_slice()[root as usize] != 0 { continue; }
+        st.as_mut_slice()[root as usize] = 1;
+        path.push(root);
+        next.push(dep_lo[root as usize]);
+        while path.len() > 0 {
+            let top = path.len() - 1;
+            let d = path.as_slice()[top] as usize;
+            let k = next.as_slice()[top];
+            if k >= dep_hi[d] {
+                st.as_mut_slice()[d] = 2;
+                path.truncate(top);
+                next.truncate(top);
+                continue;
+            }
+            next.as_mut_slice()[top] = k + 1;
+            let c = deps[k as usize];
+            let sc = st.as_slice()[c as usize];
+            if sc == 1 {
+                let mut at = top;
+                while path.as_slice()[at] != c { at = at - 1; }
+                cycle_row(rows, ds, t, cut, &path.as_slice()[at..path.len()]);
+            } else if sc == 0 {
+                st.as_mut_slice()[c as usize] = 1;
+                path.push(c);
+                next.push(dep_lo[c as usize]);
+            }
+        }
+    }
+}
+
+// The E0904 `cycle` row of the consts `cyc` (in dependency order): at the smallest decl, its
+// name token; the others follow it in `rows.pool` as (item, name token) pairs.
+fn cycle_row(rows: &mut Rows, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, cyc: &[u32]) {
+    let mut s = 0usize;
+    for i in 1..cyc.len() {
+        if cyc[i] < cyc[s] { s = i; }
+    }
+    let first = cyc[s];
+    let p0 = rows.pool.len() as% u32;
+    for i in 1..cyc.len() {
+        let x = cyc[(s + i) % cyc.len()];
+        rows.pool.push(ds.item.as_slice()[x as usize]);
+        rows.pool.push(name_tok(ds, t, cut, x));
+    }
+    let it = ds.item.as_slice()[first as usize];
+    let tok = name_tok(ds, t, cut, first);
+    rows.add(D_E0904_CYCLE, it, tok, tok, p0, (cyc.len() - 1) as% u32, NONE, consteval.no_scope());
+}
+
+// E0904 case `total`: the consts and statics with a value take more than
+// `MAX_PROGRAM_DATA_BYTES` together (`consteval.data_bytes` each; every const counts, used or
+// not). One row, at the largest decl of the program's own packages (ties: file, then offset),
+// the next three largest of all others (`pool`: item, name token) as related spans.
+fn data_total(sg: &mut Sigs, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items) {
+    let mut sum: u64 = 0;
+    let mut ids = vec.Vec::<u32>.new();
+    let mut sizes = vec.Vec::<u64>.new();
+    for d in 0..ds.decls() {
+        if !has_value(ds.kind.as_slice()[d]) || sg.cx.consts.state.as_slice()[d] != consteval.CV_OK { continue; }
+        let ty = sg.cx.consts.ty.as_slice()[d];
+        let (ok, b) = consteval.data_bytes(&mut sg.cx, ds, ty);
+        if !ok { continue; }
+        sum = if b > 0xffff_ffff_ffff_ffffu64 - sum then 0xffff_ffff_ffff_ffffu64 else sum + b;
+        ids.push(d as% u32);
+        sizes.push(b);
+    }
+    if sum <= consteval.MAX_PROGRAM_DATA_BYTES || ids.len() == 0 { return; }
+    // a decl's rank: larger first, then file, then offset; the program's own before built-in
+    let mut first = NONE;
+    for pass in 0u32..2 {
+        if first != NONE { break; }
+        for k in 0..ids.len() {
+            let d = ids.as_slice()[k];
+            let pkg = md.mod_pkg.as_slice()[ds.module.as_slice()[d as usize] as usize] as usize;
+            if pass == 0 && pkg < fl.pkg_builtin.len() && fl.pkg_builtin.as_slice()[pkg] { continue; }
+            if first == NONE || before(ds, cut, sizes.as_slice(), ids.as_slice(), k, first as usize) { first = k as% u32; }
+        }
+    }
+    let mut taken = col.filled(ids.len(), false);
+    taken.as_mut_slice()[first as usize] = true;
+    let p0 = sg.rows.pool.len() as% u32;
+    let mut n_rel: u32 = 0;
+    while n_rel < 3 {
+        let mut best = NONE;
+        for k in 0..ids.len() {
+            if taken.as_slice()[k] { continue; }
+            if best == NONE || before(ds, cut, sizes.as_slice(), ids.as_slice(), k, best as usize) { best = k as% u32; }
+        }
+        if best == NONE { break; }
+        taken.as_mut_slice()[best as usize] = true;
+        let x = ids.as_slice()[best as usize];
+        sg.rows.pool.push(ds.item.as_slice()[x as usize]);
+        sg.rows.pool.push(name_tok(ds, t, cut, x));
+        n_rel = n_rel + 1;
+    }
+    let d = ids.as_slice()[first as usize];
+    let tok = name_tok(ds, t, cut, d);
+    sg.rows.add(D_E0904_TOTAL, ds.item.as_slice()[d as usize], tok, tok, p0, n_rel, NONE, consteval.no_scope());
+    sg.rows.pool.push((sum >> 32) as% u32);
+    sg.rows.pool.push(sum as% u32);
+}
+
+// Whether entry k of `ids` ranks before entry j: more bytes, else an earlier file, else an
+// earlier offset.
+fn before(ds: &decls.Decls, cut: &items.Items, sizes: &[u64], ids: &[u32], k: usize, j: usize) -> bool {
+    if sizes[k] != sizes[j] { return sizes[k] > sizes[j]; }
+    let a = ids[k] as usize;
+    let b = ids[j] as usize;
+    let fa = cut.file.as_slice()[ds.item.as_slice()[a] as usize];
+    let fb = cut.file.as_slice()[ds.item.as_slice()[b] as usize];
+    if fa != fb { return fa < fb; }
+    return ds.off.as_slice()[a] < ds.off.as_slice()[b];
+}
+
+// The token of decl d's name.
+fn name_tok(ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, d: u32) -> u32 {
+    let f = cut.file.as_slice()[ds.item.as_slice()[d as usize] as usize] as usize;
+    let lo = t.file_tok.as_slice()[f];
+    let hi = t.file_tok.as_slice()[f + 1];
+    return search.lower_bound(&t.start.as_slice()[lo as usize..hi as usize], ds.off.as_slice()[d as usize]) as% u32 + lo;
 }
 
 fn has_value(k: u8) -> bool {
