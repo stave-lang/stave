@@ -3,12 +3,14 @@
 // for byte what stage0 prints for the same source over the real std (the ADT decl ids as marks
 // `@X`, the init dataflow's answers left `?`): statics read, indexed, as fields, borrowed,
 // passed, as receivers and `for` sources, written and borrowed `&mut` (E0503); f-strings with
-// holes of locals, params, consts, statics, as arguments, `let` values, receivers, in value
-// `if`s, after escaped quotes and backslashes; `requires` checks with `&&` and temporaries with drop glue, `ensures` with `old` and
+// holes of locals, params, consts, statics, field paths (over a stand-in `core` with
+// `Display`), as arguments, `let` values, receivers, in value `if`s, after escaped quotes and
+// backslashes; `requires` checks with `&&` and temporaries with drop glue, `ensures` with `old` and
 // `result` at every return, the end of a unit body, and the error path of a `?`; and the forms
 // still refused.
 import bkinds;
 import captures;
+import decls;
 import dump;
 import dump_mir;
 import kinds;
@@ -53,6 +55,14 @@ const X_C_GLUE: &str = "t0 int u 32\nt1 bool\nt2 adt @D\nlocal l0 param0 2 t0 - 
 const X_C_OLD_PLACE: &str = "t0 int u 32\nt1 bool\nt2 adt @P\nlocal l0 param0 2 t2 - - - -\nlocal l1 temp 10 t2 10 old - -\nlocal l2 result 14 t0 - - - -\nlocal l3 temp 7 t0 13 clause - -\nlocal l4 temp 13 t1 13 clause - -\nblock b0 return\n  10 assign l1 init use copy l0 10\n  16 assign l2 init use copy l0.f0:t0 16\n  7 assign l3 init use copy l2 7\n  13 assign l4 init pure[copy l3 7, copy l1.f0:t0 12]\n  13 read copy l4 13\n  16 return copy l2 16\n";
 const X_C_TRY: &str = "t0 int u 32\nt1 adt @O t0\nlocal l0 param0 5 t1 - - - -\nlocal l1 temp 17 t1 18 stmt 945:946 -\nlocal l2 temp 17 t0 18 stmt 945:946 -\nlocal l3 bind 15 t0 - - - -\nlocal l4 temp 22 t1 23 stmt 949:954 -\nlocal l5 result 14 t1 - - - -\nblock b0 branch b1 b2\n  17 assign l1 init use copy l0 17\nblock b1 return\n  17 assign l2 init use copy l1 17\n  15 assign l3 init use copy l2 15\n  22 assign l4 init agg[copy l3 20]\n  22 assign l5 init use copy l4 22\n  22 return copy l5 22\nblock b2 return\n  17 assign l5 init use const 17\n  17 return copy l5 17\n";
 
+const FIELD_CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Write {\n    fn write_str(&mut self, s: &str);\n}\npub trait Display {\n    fn fmt<W: Write>(&self, w: &mut W);\n}\nimpl Display for u32 {\n    fn fmt<W: Write>(&self, w: &mut W) {}\n}\nimpl Display for u64 {\n    fn fmt<W: Write>(&self, w: &mut W) {}\n}\npub enum Option<T: view> { None, Some(T) }\n";
+const X_F_FIELD: &str = "t0 int u 32\nt1 int u size\nt2 ref t3\nt3 adt @S\nt4 adt @P\nlocal l0 param0 2 t4 - - - -\nlocal l1 temp 8 t3 11 stmt - -\nlocal l2 temp - t2 11 stmt - -\nlocal l3 temp 10 t1 11 stmt 97:100 -\nloan L0 8 l1 - -\nblock b0 return\n  8 read copy l0.f0:t0 8\n  8 assign l1 init pure[]\n  8 assign l2 init ref l1 L0\n  10 assign l3 init call[copy l2 8] tok 98 flows - stores[]\n  10 return copy l3 10\n  8 drop l1\n  8 dead l1\ndrop return 96 temp 11 99:99 @S always\n";
+const X_F_NESTED: &str = "t0 int u 32\nt1 int u size\nt2 ref t4\nt3 ref mut t5\nt4 adt @S\nt5 adt @W\nlocal l0 param0 4 t3 - - - -\nlocal l1 temp 10 t4 13 stmt - -\nlocal l2 temp - t2 13 stmt - -\nlocal l3 temp 12 t1 13 stmt 144:147 -\nloan L0 10 l1 - -\nblock b0 return\n  10 read copy l0.*m.f0.f0:t0 10\n  10 read copy l0.*m.f1:t0 10\n  10 assign l1 init pure[]\n  10 assign l2 init ref l1 L0\n  12 assign l3 init call[copy l2 10] tok 145 flows - stores[]\n  12 return copy l3 12\n  10 drop l1\n  10 dead l1\ndrop return 143 temp 13 146:146 @S always\n";
+const X_F_GENERIC: &str = "t0 int u 32\nt1 int u size\nt2 ref t3\nt3 adt @S\nt4 adt @G t0\nlocal l0 param0 5 t4 - - - -\nlocal l1 temp 11 t3 14 stmt - -\nlocal l2 temp - t2 14 stmt - -\nlocal l3 temp 13 t1 14 stmt 164:167 -\nloan L0 11 l1 - -\nblock b0 return\n  11 read copy l0.f0:t0 11\n  11 assign l1 init pure[]\n  11 assign l2 init ref l1 L0\n  13 assign l3 init call[copy l2 11] tok 165 flows - stores[]\n  13 return copy l3 13\n  11 drop l1\n  11 dead l1\ndrop return 163 temp 14 166:166 @S always\n";
+const X_F_REF_REF: &str = "t0 int u 32\nt1 int u 64\nt2 int u size\nt3 ref t5\nt4 ref t6\nt5 ref t7\nt6 adt @S\nt7 adt @P\nlocal l0 param0 4 t5 - - - -\nlocal l1 param1 7 t0 - - - -\nlocal l2 temp - t3 15 stmt - -\nlocal l3 bind 12 t3 - - - -\nlocal l4 temp 17 t6 20 stmt - -\nlocal l5 temp - t4 20 stmt - -\nlocal l6 temp 19 t2 20 stmt 125:128 -\nloan L0 14 l0 - -\nloan L1 17 l4 - -\nblock b0 return\n  14 assign l2 init ref l0 L0\n  12 assign l3 init use copy l2 12\n  17 read copy l1 17\n  17 read copy l3.*.*.f1:t1 17\n  17 assign l4 init pure[]\n  17 assign l5 init ref l4 L1\n  19 assign l6 init call[copy l5 17] tok 126 flows - stores[]\n  19 return copy l6 19\n  17 drop l4\n  17 dead l4\ndrop return 124 temp 20 127:127 @S always\n";
+const X_F_SELF: &str = "t0 int u 32\nt1 int u 64\nt2 int u size\nt3 ref t5\nt4 ref t6\nt5 adt @S\nt6 adt @W\nlocal l0 param0 3 t4 - - - -\nlocal l1 temp 9 t5 12 stmt - -\nlocal l2 temp - t3 12 stmt - -\nlocal l3 temp 11 t2 12 stmt 64:67 -\nloan L0 9 l1 - -\nblock b0 return\n  9 read copy l0.*.f1:t0 9\n  9 read copy l0.*.f0.f1:t1 9\n  9 assign l1 init pure[]\n  9 assign l2 init ref l1 L0\n  11 assign l3 init call[copy l2 9] tok 65 flows - stores[]\n  11 return copy l3 11\n  9 drop l1\n  9 dead l1\ndrop return 63 temp 12 66:66 @S always\n";
+const FIELD_SRC: &str = "import std.string;\n\nstruct P {\n    pub x: u32,\n    pub y: u64,\n}\n\nimpl Copy for P {}\n\nstruct W {\n    pub p: P,\n    pub n: u32,\n}\n\nstruct G<T> {\n    pub v: T,\n}\n\nimpl W {\n    fn show(&self) -> usize {\n        return sink(f\"{self.n} {self.p.y}\");\n    }\n}\n\nfn sink(s: &str) -> usize {\n    return 0;\n}\n\nfn f_field(p: P) -> usize {\n    return sink(f\"{p.x}\");\n}\n\nfn f_ref_ref(p: &P, n: u32) -> usize {\n    let q = &p;\n    return sink(f\"{n}:{q.y}\");\n}\n\nfn f_nested(w: &mut W) -> usize {\n    return sink(f\"{w.p.x} {w.n}\");\n}\n\nfn f_generic(g: G<u32>) -> usize {\n    return sink(f\"{g.v}\");\n}\n\nfn main() -> i32 {\n    return 0;\n}\n";
+
 struct Built {
     o: test_kit.Out,
     m: mir.Mir,
@@ -67,13 +77,18 @@ fn build_with(src: &str) -> Built {
 
 // As `build_with`, with module `cfg` of source cfg in package `main` when cfg is not empty.
 fn build_mods(src: &str, cfg: &str) -> Built {
+    return build_core(src, cfg, CORE);
+}
+
+// As `build_mods`, with `core` the stand-in `std.core`.
+fn build_core(src: &str, cfg: &str, core: &str) -> Built {
     let mut k = test_kit.kit();
     let pm = k.package("main", false, true, false);
     let pstd = k.package("std", true, false, false);
     k.dep(pm, "std", pstd);
     k.file(pm, "main", src);
     if mem.str_bytes(cfg).len() > 0 { k.file(pm, "cfg", cfg); }
-    k.file(pstd, "core", CORE);
+    k.file(pstd, "core", core);
     k.file(pstd, "string", STRING);
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -88,7 +103,7 @@ fn build_mods(src: &str, cfg: &str) -> Built {
     return Built.{ o: o, m: m, txt: txt };
 }
 
-// The decl named `name` in the program or its std.
+// The decl named `name` in the program or its std, else the first method of that name.
 fn decl_named(r: &Built, name: &str) -> u32 {
     let s = r.o.sym(name);
     let mut md: u32 = 0;
@@ -96,6 +111,9 @@ fn decl_named(r: &Built, name: &str) -> u32 {
         let (d, _) = r.o.ds.entry(md, s);
         if d != mir.NONE { return d; }
         md = md + 1;
+    }
+    for d in 0..r.o.ds.decls() {
+        if r.o.ds.kind.as_slice()[d] == decls.DK_METHOD && r.o.ds.name.as_slice()[d] == s { return d as% u32; }
     }
     return mir.NONE;
 }
@@ -139,7 +157,7 @@ fn built_as(r: &Built, name: &str, want: &str) -> bool {
     while i < b.len() {
         if b[i] == 64 {
             let c = b[i + 1];
-            let adt = if c == 68 then "D" else if c == 80 then "P" else if c == 79 then "Option" else "String";
+            let adt = if c == 68 then "D" else if c == 80 then "P" else if c == 79 then "Option" else if c == 87 then "W" else if c == 71 then "G" else "String";
             w.push(100);
             text.push_u32(&mut w, decl_named(r, adt));
             i = i + 2;
@@ -188,6 +206,17 @@ test fn fstrings() {
     debug.assert(built_as(&r, "f_escapes", X_F_ESCAPES), "an escaped quote or backslash ends no hole and no token");
 }
 
+// Holes with field paths, over a stand-in std whose `Display` the hole types have: each field
+// through the references before it, of a struct with generic arguments too, after `self`.
+test fn field_holes() {
+    let r = build_core(FIELD_SRC, "", FIELD_CORE);
+    debug.assert(built_as(&r, "f_field", X_F_FIELD), "a field of a param: a read of the field");
+    debug.assert(built_as(&r, "f_nested", X_F_NESTED), "fields of fields through `&mut`");
+    debug.assert(built_as(&r, "f_generic", X_F_GENERIC), "a field of a generic struct, its type substituted");
+    debug.assert(built_as(&r, "f_ref_ref", X_F_REF_REF), "a field through two references, after a name hole");
+    debug.assert(built_as(&r, "show", X_F_SELF), "fields of `self`");
+}
+
 const MOD_SRC: &str = "import std.string;\nimport cfg;\n\nfn sink(s: &str) -> usize {\n    return 0;\n}\n\nfn f_globals() -> usize {\n    return sink(f\"{K} {LIMIT}\");\n}\n\nfn f_mod_globals() -> usize {\n    return sink(f\"{cfg.K} {cfg.LIMIT}\");\n}\n\nconst K: u32 = 9;\n\nstatic LIMIT: u32 = 100;\n";
 
 const CFG_SRC: &str = "pub const K: u32 = 9;\n\npub static LIMIT: u32 = 100;\n";
@@ -217,6 +246,6 @@ test fn contracts() {
 
 test fn refused() {
     let r = build_with(SRC);
-    debug.assert(refused_as(&r, "r_field_hole", mir.Q_FSTRING), "a hole's field steps are not stored");
+    debug.assert(refused_as(&r, "r_field_hole", mir.Q_FSTRING), "a field path whose type the checker does not give (no `Display` here)");
     debug.assert(refused_as(&r, "r_static_move", mir.Q_FINDING), "a move out of a static is a finding");
 }

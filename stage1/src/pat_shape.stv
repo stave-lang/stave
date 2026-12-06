@@ -141,7 +141,12 @@ impl Parts {
 // The position among its fields of the field of struct or record variant `d` named by token
 // `tok`, or `NONE`.
 pub fn field_at(nm: &intern.Interned, ds: &decls.Decls, mem_k: &[u64], mem_d: &[u32], d: u32, tok: u32) -> u32 {
-    let s = nm.tok_str.as_slice()[tok as usize];
+    return field_sym(ds, mem_k, mem_d, d, nm.tok_str.as_slice()[tok as usize]);
+}
+
+// The position among its fields of the field of struct or record variant `d` named by string
+// `s` (NONE: no string), or `NONE`.
+pub fn field_sym(ds: &decls.Decls, mem_k: &[u64], mem_d: &[u32], d: u32, s: u32) -> u32 {
     if s == NONE { return NONE; }
     let key = search.pair(d, s);
     let k = search.lower_bound(ds.mem_key.as_slice(), key);
