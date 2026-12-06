@@ -1152,6 +1152,9 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
                 }
             }
         }
+        // anything else (a type, a type param, another decl) is no const: E0201 `const-arg`
+        let (lo, hi) = span_of(tree, t, cut, ga);
+        cx.rep.add(consteval.EV_CONST_ARG, it, lo, hi, NONE, NONE);
         lw.garg(types.GA_ERROR, 0, 0);
         return;
     }
