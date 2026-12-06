@@ -302,8 +302,13 @@ test fn spawn_edge_runstack_altstack_and_unchecked_clones() {
         keys: inst.Keys.new(0),
         ord: col.filled(3, false),
         lib: col.filled(3, false),
+        plain: col.filled(3, true),
+        sure_fn: col.filled(3, false),
+        e_spawn: col.filled(2, false),
+        x86: true,
         whole: false,
         why: callgraph.W_DEEP,
+        truncated: false,
     };
     for i in 0..3usize {
         g.decl.push(NONE);
@@ -611,4 +616,125 @@ test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks()
     syn_rem.unchecked_to.push(3u32);
     let ext_perm = lw_stack.extend_and_permute_nodes(&syn_nodes, &syn_rem, &[0u32, 2, 3, 1]);
     debug.assert(ext_perm.row(0).eq(&[10u32]) && ext_perm.row(1).eq(&[10u32]) && ext_perm.row(2).eq(&[20u32]) && ext_perm.row(3).eq(&[30u32]), "extend_and_permute_nodes clones and permutes non-identity remap");
+}
+
+test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
+    // Mixed direct and indirect calls to the same target emit `EDGE_CALL` with `e_calls == false`;
+    // `scope { spawn }` emits `EDGE_CALL` to `scope_spawn` and `EDGE_SPAWN` to the spawn body;
+    // `cg.truncated` propagates to `m.truncated` regardless of `cg.whole`.
+    let rt_cpu = "static mut WORD: u64 = 0;\npub fn features() -> u64 { return 0; }\npub fn init() {}\npub fn trace(line: &str) {}\n";
+    let rt_err = "pub struct Trace { origin: u32, count: u32 }\npub fn push(site: u32) {}\npub fn restart(site: u32) {}\npub fn save() -> Trace { return Trace.{ origin: 0, count: 0 }; }\npub fn restore(t: &Trace) {}\n";
+    let rt_panic = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
+    let rt_thread = "pub unsafe(\"ok\") fn entry(t: usize) {}\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\n";
+    let main_lines = [
+        "fn work() -> i32 { return 1; }",
+        "fn bar(x: i32) -> i32 { return x + 1; }",
+        "fn caller() -> i32 {",
+        "    let g = bar;",
+        "    let a = g(3);",
+        "    let b = bar(4);",
+        "    return a + b;",
+        "}",
+        "fn main() -> i32 {",
+        "    scope {",
+        "        spawn { let _ = work(); }",
+        "    }",
+        "    return caller();",
+        "}",
+    ];
+    let main_src = test_cg_scc.join_lines(&main_lines);
+
+    let mut k = test_kit.kit();
+    let mp = k.package("main", false, true, false);
+    let rp = k.package("runtime", true, false, true);
+    let sp = k.package("std", true, false, false);
+    k.dep(mp, "runtime", rp);
+    k.dep(mp, "std", sp);
+    k.dep(sp, "runtime", rp);
+    k.file(mp, "main", main_src.as_str());
+    k.file(rp, "cpu", rt_cpu);
+    k.file(rp, "errtrace", rt_err);
+    k.file(rp, "panic", rt_panic);
+    k.file(rp, "thread", rt_thread);
+    k.file(sp, "core", CORE_STD);
+    k.file(sp, "string", "pub struct String { n: usize }\n");
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mut cg = callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let ce = cg_ext.build_ext(&cg, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
+    let spare = tc_traits.new(&sg, &o.ds, &o.fl, &o.md, &o.nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, &o.ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    let mut m = model.Module.new();
+    let ok = lw.lower(&mut lo, &mut m, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &mr, &kn, true, 0, base);
+    lo.adopt(&mut sg.cx.tab);
+    debug.assert(ok, "lowering succeeds");
+    canon.canon(&mut m);
+    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &kn, false, 0);
+
+    let env = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m };
+    let n_caller = find_fn_node(&env, "caller");
+    let n_bar = find_fn_node(&env, "bar");
+    let n_main = find_fn_node(&env, "main");
+    let n_scope_spawn = find_fn_node(&env, "scope_spawn");
+    debug.assert(n_caller != NONE && n_bar != NONE && n_main != NONE && n_scope_spawn != NONE, "all expected nodes found");
+
+    // `caller -> bar` has both `g(3)` and `bar(4)`: `EDGE_CALL` wins while `e_calls` stays false.
+    let (has_cb, k_cb) = find_edge(&env.m, n_caller, n_bar);
+    debug.assert(has_cb && k_cb == model.EDGE_CALL, "caller -> bar uses EDGE_CALL over EDGE_INDIRECT");
+    let c_lo = env.cg.lo.as_slice()[n_caller as usize] as usize;
+    let c_hi = env.cg.lo.as_slice()[n_caller as usize + 1] as usize;
+    let mut e_idx = c_lo;
+    while e_idx < c_hi && env.cg.to.as_slice()[e_idx] != n_bar { e_idx = e_idx + 1; }
+    debug.assert(e_idx < c_hi && !env.ce.e_calls.as_slice()[e_idx], "caller -> bar keeps e_calls false when mixed with indirect");
+
+    // `main -> scope_spawn` (specialized for the spawn closure) is `EDGE_CALL` and `main -> spawn closure` is `EDGE_SPAWN`.
+    let ss_sym = env.o.sym("scope_spawn");
+    let mut found_ms = false;
+    let mut k_ms: u8 = 0;
+    for ei in 0..env.m.edge_from.len() {
+        if env.m.edge_from.as_slice()[ei] != n_main { continue; }
+        let dst = env.m.edge_to.as_slice()[ei] as usize;
+        if env.cg.kind.as_slice()[dst] != callgraph.NK_FN { continue; }
+        let dd = env.cg.decl.as_slice()[dst] as usize;
+        if env.o.ds.name.as_slice()[dd] == ss_sym {
+            found_ms = true;
+            k_ms = env.m.edge_kind.as_slice()[ei];
+            break;
+        }
+    }
+    debug.assert(found_ms && k_ms == model.EDGE_CALL, "main -> scope_spawn uses EDGE_CALL");
+    let mut n_sp = NONE;
+    for u in 0..env.cg.nodes() {
+        if env.cg.kind.as_slice()[u] == callgraph.NK_CLOSURE && env.cg.up.as_slice()[u] == n_main {
+            n_sp = u as% u32;
+        }
+    }
+    debug.assert(n_sp != NONE, "spawn closure node exists");
+    let (has_mc, k_mc) = find_edge(&env.m, n_main, n_sp);
+    debug.assert(has_mc && k_mc == model.EDGE_SPAWN, "main -> spawn closure uses EDGE_SPAWN");
+
+    // Explicit `cg.truncated` propagates to `m.truncated` even when `cg.whole` is true.
+    let StackEnv.{ o: o2, cg: cg2, ce: ce2, kn: kn2, m: m2 } = env;
+    let mut cg_tr = cg2;
+    cg_tr.whole = true;
+    cg_tr.truncated = true;
+    let mut m_tr = m2;
+    m_tr.edge_from.clear();
+    m_tr.edge_to.clear();
+    m_tr.edge_kind.clear();
+    m_tr.fn_nodes = ragged.Ragged::<u32>.new();
+    lw_stack.attach_from_lower(&mut m_tr, &lo, &cg_tr, &ce2, &o2.ds, &kn2, false, 0);
+    debug.assert(m_tr.truncated, "cg.truncated sets m.truncated");
 }

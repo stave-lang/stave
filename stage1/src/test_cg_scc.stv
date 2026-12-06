@@ -175,7 +175,7 @@ test fn direct_and_mixed_edges_set_e_calls_and_clear_deny() {
 
     let em = edge_idx(&b.g, mixed, leaf);
     debug.assert(em < b.g.to.len(), "mixed -> leaf exists");
-    debug.assert(b.ce.e_kind.as_slice()[em] == cg_ext.EK_INDIRECT, "first site is indirect");
+    debug.assert(b.ce.e_kind.as_slice()[em] == cg_ext.EK_CALL, "direct call keeps EK_CALL over earlier indirect");
     debug.assert(!b.ce.e_calls.as_slice()[em], "mixed direct + indirect sets e_calls == false");
     debug.assert(b.ce.e_deny.as_slice()[em] == 0, "direct call clears e_deny to 0");
 }
@@ -568,6 +568,7 @@ fn synthetic_graph(n: usize, kinds: &[u8], libs: &[bool], src_nodes: &[u32], to:
         gto.push(to[i]);
         gsite.push(i as% u32);
     }
+    let ne = gto.len();
     return callgraph.Graph.{
         decl: decl,
         tok: tok,
@@ -586,8 +587,13 @@ fn synthetic_graph(n: usize, kinds: &[u8], libs: &[bool], src_nodes: &[u32], to:
         keys: keys,
         ord: col.filled(n, false),
         lib: lib,
+        plain: col.filled(n, true),
+        sure_fn: col.filled(n, false),
+        e_spawn: col.filled(ne, false),
+        x86: true,
         whole: true,
         why: callgraph.W_NONE,
+        truncated: false,
     };
 }
 

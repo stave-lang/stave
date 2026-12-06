@@ -1,0 +1,274 @@
+// Shared whole-program call-graph helpers: reachable fn types of pointer casts, parameter
+// binding collection, String type lookup, and specialization-key hashing.
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import intern;
+import layout;
+import resolve;
+import sigs;
+import tc_rows;
+import ir.types;
+import ir.umap;
+import prims.search;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+pub fn is_fn_ty(tab: &types.Table, ty: u32) -> bool {
+    return ty != NONE && ty != UNK && ty != ERR && (ty as usize) < tab.len() && tab.tag_of(ty) == types.TK_FN;
+}
+
+pub const COVER_NONE: u8 = 0;
+pub const COVER_ARGS: u8 = 1;
+pub const COVER_ALL: u8 = 2;
+
+pub const SPEC_LIMIT: u32 = 16;
+
+// Appends the global AST row indices of `[KIND_SELF_PARAM, KIND_PARAM]` directly under AST node
+// `g` of item `base` in source order into `out`.
+pub fn ast_param_binds(tree: &ast.Ast, base: usize, g: usize, out: &mut vec.Vec<u32>, has_self: &mut bool) {
+    out.clear();
+    *has_self = false;
+    let ps = consteval.child(tree, base, g, node_kinds.KIND_PARAMS);
+    if ps == NONE { return; }
+    let ks = tree.kids.row(ps as usize);
+    for j in 0..ks.len() {
+        let pr = base + ks[j] as usize;
+        let pk = tree.kind.as_slice()[pr];
+        if pk == node_kinds.KIND_SELF_PARAM {
+            *has_self = true;
+            out.push(pr as% u32);
+        } else if pk == node_kinds.KIND_PARAM {
+            out.push(pr as% u32);
+        }
+    }
+}
+
+// Appends the global AST row indices of `[KIND_SELF_PARAM, KIND_PARAM]` of decl `d` in source
+// order into `out`.
+pub fn fn_param_binds(ds: &decls.Decls, tree: &ast.Ast, d: u32, out: &mut vec.Vec<u32>, has_self: &mut bool) {
+    out.clear();
+    *has_self = false;
+    if d == NONE || (d as usize) >= ds.decls() { return; }
+    let it = ds.item.as_slice()[d as usize];
+    let nd = ds.node.as_slice()[d as usize];
+    if it == NONE || nd == NONE || !tree.ok(it as usize) { return; }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    ast_param_binds(tree, base, base + nd as usize, out, has_self);
+}
+
+// Type id of `std.string.String` in `sg.cx.tab` read from `String.new`'s return type, or `NONE`.
+pub fn string_adt_ty(sg: &sigs.Sigs, string_new: u32) -> u32 {
+    if string_new == NONE || (string_new as usize) >= sg.cx.ty.len() { return NONE; }
+    let r = sg.cx.ty.as_slice()[string_new as usize];
+    if r == NONE || (r as usize) >= sg.cx.tab.len() { return NONE; }
+    return if sg.cx.tab.tag_of(r) == types.TK_ADT then r else NONE;
+}
+
+// Collects every `TK_FN` type id reachable from the pointees of a cast `from_ty -> to_ty` that
+// is not a pointee-preserving shared/const conversion. Both types must already be substituted.
+pub fn cast_poison_fn_types(
+    tab: &types.Table,
+    pa: &layout.Parts,
+    from_ty: u32,
+    to_ty: u32,
+    out_fn_tys: &mut vec.Vec<u32>,
+) {
+    out_fn_tys.clear();
+    if to_ty == NONE || to_ty == types.ERR || (to_ty as usize) >= tab.len() { return; }
+    if tab.tag_of(to_ty) != types.TK_PTR { return; }
+    let tm = tab.a_of(to_ty) != 0;
+    let ti = tab.b_of(to_ty);
+
+    let mut has_si = false;
+    let mut si = NONE;
+    let mut sm = false;
+    if from_ty != NONE && from_ty != types.ERR && (from_ty as usize) < tab.len() {
+        let ftag = tab.tag_of(from_ty);
+        if ftag == types.TK_REF || ftag == types.TK_PTR {
+            has_si = true;
+            sm = tab.a_of(from_ty) != 0;
+            si = tab.b_of(from_ty);
+        }
+    }
+    if has_si && si == ti && (sm || !tm) { return; }
+
+    let mut work = vec.Vec::<u32>.new();
+    let mut seen = umap.Map.new();
+    if ti != NONE { work.push(ti); }
+    if has_si && si != NONE { work.push(si); }
+    let mut sc: u32 = 0;
+    let mut kids = vec.Vec::<u32>.new();
+    while work.len() > 0 {
+        let t = work.as_slice()[work.len() - 1];
+        work.truncate(work.len() - 1);
+        if t == NONE || t == types.ERR || (t as usize) >= tab.len() { continue; }
+        if seen.insert(t as u64, sc) != sc { continue; }
+        sc = sc + 1;
+        let tag = tab.tag_of(t);
+        if tag == types.TK_FN {
+            out_fn_tys.push(t);
+            continue;
+        }
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            work.push(tab.b_of(t));
+        } else if tag == types.TK_ARRAY || tag == types.TK_SLICE {
+            work.push(tab.a_of(t));
+        } else if tag == types.TK_TUPLE {
+            tab.kids(t, &mut kids);
+            work.extend_from_slice(kids.as_slice());
+        } else if tag == types.TK_ADT {
+            if pa.made(t) {
+                work.extend_from_slice(pa.fields(t));
+            } else {
+                tab.kids(t, &mut kids);
+                work.extend_from_slice(kids.as_slice());
+            }
+        }
+    }
+}
+
+// Appends unique arm target decl ids of `dispatch fn` `d` owned by the build architecture in
+// source order into `out`.
+pub fn dispatch_arm_decls(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, nm: &intern.Interned, d: u32, x86: bool, out: &mut vec.Vec<u32>) {
+    out.clear();
+    if d == NONE || (d as usize) >= ds.decls() || (ds.flags.as_slice()[d as usize] & decls.F_DISPATCH) == 0 { return; }
+    let it = ds.item.as_slice()[d as usize];
+    let nd = ds.node.as_slice()[d as usize];
+    if it == NONE || nd == NONE || !tree.ok(it as usize) { return; }
+    let own = sg.feats.as_slice()[d as usize];
+    let uses = &sg.cx.uses;
+    let d_base = tree.item_node.as_slice()[it as usize] as usize;
+    let d_g = d_base + nd as usize;
+    let gks = tree.kids.row(d_g);
+    for j in 0..gks.len() {
+        let c = d_base + gks[j] as usize;
+        let ck = tree.kind.as_slice()[c];
+        let mut nm_node = NONE as usize;
+        let mut arm_fs: u64 = 0;
+        if ck == node_kinds.KIND_NAME {
+            nm_node = c;
+        } else if ck == node_kinds.KIND_DISP_ARM {
+            let cks = tree.kids.row(c);
+            for q in 0..cks.len() {
+                let y = d_base + cks[q] as usize;
+                let yk = tree.kind.as_slice()[y];
+                if yk == node_kinds.KIND_NAME {
+                    nm_node = y;
+                } else if yk == node_kinds.KIND_FEATURE {
+                    let ftok = tree.tok.as_slice()[y] as usize;
+                    if ftok < nm.tok_str.len() {
+                        let (ok, fb) = sigs.feature_of(nm.tab.text(nm.tok_str.as_slice()[ftok] as usize));
+                        if ok { arm_fs = arm_fs | fb; }
+                    }
+                }
+            }
+        }
+        if nm_node == NONE as usize || !sigs.built_on(own | arm_fs, x86) { continue; }
+        let u = uses.last(it, (nm_node - d_base) as% u32);
+        if u != NONE && uses.tag.as_slice()[u as usize] == resolve.TAG_DECL {
+            let td = uses.target.as_slice()[u as usize];
+            let mut seen = false;
+            for oi in 0..out.len() {
+                if out.as_slice()[oi] == td {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen { out.push(td); }
+        }
+    }
+}
+
+// Hash of generic instance key `(c, w)` for specialization accounting.
+pub fn inst_key_hash(c: u32, w: &[u32]) -> u64 {
+    let mut h: u64 = ((c as u64) ^ ((w.len() as u64) << 40)) *% 0x100000001b3;
+    for j in 0..w.len() {
+        h = (h ^ (w[j] as u64)) *% 0x100000001b3;
+    }
+    return h;
+}
+
+// Hash of `(c, w, spec)` where `spec` is encoded by per-param counts and node ids.
+pub fn spec_key_hash(c: u32, w: &[u32], p_lo: &[u32], p_n: &[u32], vals: &[u32]) -> u64 {
+    let mut h = inst_key_hash(c, w) ^ ((p_n.len() as u64) << 24);
+    for p in 0..p_n.len() {
+        let lo = p_lo[p] as usize;
+        let n = p_n[p] as usize;
+        h = (h ^ ((p as u64) << 16) ^ (n as u64)) *% 0x100000001b3;
+        for q in 0..n {
+            h = (h ^ (vals[lo + q] as u64)) *% 0x100000001b3;
+        }
+    }
+    return h;
+}
+
+// Closure/spawn ranges and dead constant-`if` arm ranges of the body being read.
+pub struct BodyRanges {
+    pub r_lo: vec.Vec<u32>,
+    pub r_hi: vec.Vec<u32>,
+    pub r_node: vec.Vec<u32>,
+    pub r_up: vec.Vec<u32>,
+    pub dead_o: vec.Vec<u32>,
+    pub dead_lo: vec.Vec<u32>,
+    pub dead_hi: vec.Vec<u32>,
+}
+
+// The node owning token tok of the body of fn node fnode: the innermost closure or `spawn`
+// range holding it, else the fn.
+pub fn owner_of(ranges: &BodyRanges, fnode: u32, tok: u32) -> u32 {
+    let p = search.upper_bound(ranges.r_lo.as_slice(), tok);
+    if p == 0 { return fnode; }
+    let mut j = (p - 1) as% u32;
+    while j != NONE && ranges.r_hi.as_slice()[j as usize] <= tok {
+        j = ranges.r_up.as_slice()[j as usize];
+    }
+    return if j == NONE then fnode else ranges.r_node.as_slice()[j as usize];
+}
+
+// Whether token tok of node o is in an arm the instance being read never runs.
+pub fn is_dead(ranges: &BodyRanges, o: u32, tok: u32) -> bool {
+    for j in 0..ranges.dead_o.len() {
+        if ranges.dead_o.as_slice()[j] == o && ranges.dead_lo.as_slice()[j] <= tok && tok < ranges.dead_hi.as_slice()[j] { return true; }
+    }
+    return false;
+}
+
+// The callee token of the call whose `(` is token lp, as stage0 records it: the name before a
+// turbofish `::<..>` there (its brackets balanced back from the `>`, a bracketed const argument
+// passed over whole), else the token before the `(`; NONE when not found.
+pub fn callee_name(ix: &inst.In, lp: u32) -> u32 {
+    if lp == 0 || ix.tk(lp) != terminals.T_L_PAREN { return NONE; }
+    let b = ix.tk(lp - 1);
+    if b != terminals.T_GT && b != terminals.T_GT_GT { return lp - 1; }
+    let mut depth: u32 = 0;
+    let mut p = lp - 1;
+    loop {
+        let k = ix.tk(p);
+        if k == terminals.T_GT {
+            depth = depth + 1;
+        } else if k == terminals.T_GT_GT {
+            depth = depth + 2;
+        } else if k == terminals.T_LT {
+            depth = depth - 1;
+            if depth == 0 { break; }
+        } else if k == terminals.T_R_PAREN || k == terminals.T_R_BRACKET || k == terminals.T_R_BRACE {
+            let m = ix.mate(p);
+            if m == p { return NONE; }
+            p = m;
+        } else if k == terminals.T_L_PAREN || k == terminals.T_L_BRACKET || k == terminals.T_L_BRACE || k == terminals.T_SEMI || k == terminals.T_EOF {
+            return NONE;
+        }
+        if p < 3 { return NONE; }
+        p = p - 1;
+    }
+    if ix.tk(p - 1) != terminals.T_COLON_COLON || ix.tk(p - 2) != terminals.T_IDENT { return NONE; }
+    return p - 2;
+}
