@@ -57,6 +57,11 @@ fn error_of(r: isize) -> Error {
     return Error.Os(e as% i32);
 }
 
+// The `Error` of a failed system call whose result is r (-errno), made as every io error is.
+pub fn os_error(r: isize) -> Error {
+    return made(error_of(r));
+}
+
 pub fn print(s: &str) {
     let _ = write_raw(os.STDOUT, mem.str_bytes(s));
 }

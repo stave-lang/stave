@@ -1,0 +1,316 @@
+// std.process: a program image run as a child process.
+//
+// `run_image(name, image, args, cwd, capture, limit_ms)` puts the ELF `image` in an anonymous
+// memory file (`memfd_create`, close-on-exec) and starts it in a child process (`fork`, then
+// `execve` of `/proc/self/fd/N`) with argv `name` then `args` and this process's environment.
+// `cwd` is the child's working directory ("": this process's). Without `capture` the child shares
+// this process's stdin, stdout, and stderr; with it, its stdin is `/dev/null` and its stdout and
+// stderr are collected into `Ran`. `limit_ms` (0: no limit) bounds the run: a child that has not
+// exited and closed its captured output by then is killed (SIGKILL), `timed_out` is set, and what
+// it writes in the next second is still collected. `exit` is the child's exit status, or 128 + n
+// when signal n ended it. An `Err` is a failure to start or wait for it (the memory file, a pipe,
+// the fork, the working directory, the execve, the wait), with its errno; a NUL byte in `name`,
+// an argument, or `cwd` is `InvalidInput`.
+//
+// Every descriptor made here is close-on-exec, so no other child inherits one. The waits have the
+// `block` effect: without a limit, the child may never end.
+
+import runtime.os;
+import runtime.start;
+import std.core;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+import std.vec;
+
+const READ_CHUNK: usize = 65536;
+const KILLED_OUTPUT_NS: u64 = 1_000_000_000;
+const POLL_STEP_NS: u64 = 5_000_000;
+const NS_PER_SEC: u64 = 1_000_000_000;
+const NS_PER_MS: u64 = 1_000_000;
+const NO_FD: i32 = 0 - 1;
+
+pub struct Ran {
+    pub exit: i32,
+    pub stdout: vec.Vec<u8>,
+    pub stderr: vec.Vec<u8>,
+    pub timed_out: bool,
+}
+
+// Appends b and a NUL byte; false (nothing appended) when b holds a NUL byte.
+fn push_c(out: &mut vec.Vec<u8>, b: &[u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] == 0 { return false; }
+    }
+    out.extend_from_slice(b);
+    out.push(0);
+    return true;
+}
+
+fn close_fd(fd: i32) {
+    if fd >= 0 { let _ = os.close(fd); }
+}
+
+// The exit status of a wait4 status word: the exit code, or 128 + the signal that ended it.
+fn exit_of(status: i32) -> i32 {
+    let sig = status & 0x7f;
+    if sig == 0 { return (status >> 8) & 0xff; }
+    return 128 + sig;
+}
+
+// The child's failure before or at execve: its errno to the report pipe, then exit 127.
+fn fail(report: i32, r: isize) -> never {
+    let e = (0 - r) as% u32;
+    let w: [u8; 4] = [e as% u8, (e >> 8) as% u8, (e >> 16) as% u8, (e >> 24) as% u8];
+    let _ = unsafe("w is a local of four bytes") os.write(report, &w as *const [u8; 4] as *const u8, 4);
+    os.exit_group(127);
+}
+
+// The child between fork and execve: system calls only. fds[k] (or NO_FD: keep) becomes fd k.
+unsafe("dir is 0 or the address of a NUL-terminated string; path, argv, envp as os.execve requires")
+fn child(fds: [i32; 3], dir: usize, path: *const u8, argv: *const usize, envp: *const usize, report: i32) -> never {
+    for k in 0usize..3 {
+        if fds[k] >= 0 {
+            let r = os.dup3(fds[k], k as% i32, 0);
+            if r < 0 { fail(report, r); }
+        }
+    }
+    if dir != 0 {
+        let r = unsafe("dir is a NUL-terminated string (this fn's obligation)") os.chdir(dir as *const u8);
+        if r < 0 { fail(report, r); }
+    }
+    let r = unsafe("path, argv, and envp are as execve requires (this fn's obligation)") os.execve(path, argv, envp);
+    fail(report, r);
+}
+
+// Reads what fd has into v: the byte count, 0 at its end, or -errno.
+fn read_some(fd: i32, v: &mut vec.Vec<u8>) -> isize {
+    loop {
+        v.reserve(READ_CHUNK);
+        let room = v.capacity() - v.len();
+        let r = unsafe("spare_ptr..spare_ptr+room is the vector's uninitialized capacity") os.read(fd, v.spare_ptr(), room);
+        if r == -os.EINTR { continue; }
+        if r > 0 {
+            let n = v.len() + (r as% usize);
+            unsafe("the kernel initialized r more bytes after len, within capacity") { v.set_len(n); }
+        }
+        return r;
+    }
+}
+
+// Waits for readiness of the n pollfd records in pf until deadline (ns of time.now_ns; 0: none).
+// Returns the ppoll result, 0 once the deadline has passed.
+fn poll_until(pf: &mut [u32; 4], n: usize, deadline: u64) -> isize {
+    loop {
+        let mut ts: [i64; 2] = [0; 2];
+        let mut tp: usize = 0;
+        if deadline != 0 {
+            let now = time.now_ns();
+            if now >= deadline { return 0; }
+            let left = deadline - now;
+            ts[0] = (left / NS_PER_SEC) as% i64;
+            ts[1] = (left % NS_PER_SEC) as% i64;
+            tp = &ts as *const [i64; 2] as usize;
+        }
+        let r = unsafe("pf holds n <= 2 records of 8 bytes; tp is 0 or ts, a local timespec") os.ppoll(pf as *mut [u32; 4] as *mut u8, n, tp as *const i64);
+        if r != -os.EINTR { return r; }
+    }
+}
+
+// Reads fd_out into out and fd_err into err until both end or deadline (0: none) passes; true
+// when it passed first.
+fn drain(fd_out: i32, fd_err: i32, deadline: u64, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> bool {
+    let mut open: [i32; 2] = [fd_out, fd_err];
+    loop {
+        let mut pf: [u32; 4] = [0; 4];
+        let mut which: [usize; 2] = [0; 2];
+        let mut n: usize = 0;
+        for k in 0usize..2 {
+            if open[k] >= 0 {
+                pf[2 * n] = open[k] as% u32;
+                pf[2 * n + 1] = os.POLLIN as u32;
+                which[n] = k;
+                n = n + 1;
+            }
+        }
+        if n == 0 { return false; }
+        let r = poll_until(&mut pf, n, deadline);
+        if r == 0 { return true; }
+        if r < 0 { return false; }
+        for j in 0..n {
+            if (pf[2 * j + 1] >> 16) != 0 {
+                let k = which[j];
+                let got = if k == 0 then read_some(open[k], out) else read_some(open[k], err);
+                if got <= 0 { open[k] = NO_FD; }
+            }
+        }
+    }
+}
+
+// Sleeps up to POLL_STEP_NS, never past deadline.
+fn pause_until(deadline: u64) {
+    let now = time.now_ns();
+    if now >= deadline { return; }
+    let left = deadline - now;
+    let step = if left < POLL_STEP_NS then left else POLL_STEP_NS;
+    let ts: [i64; 2] = [0, step as% i64];
+    let _ = unsafe("no records; ts is a local timespec") os.ppoll(0usize as *mut u8, 0, &ts as *const [i64; 2] as *const i64);
+}
+
+// Waits for pid until deadline (0: none): its status word, or None when the deadline passed.
+fn wait_until(pid: i32, deadline: u64) -> Result<Option<i32>, io.Error> {
+    let mut st: [i32; 1] = [0];
+    loop {
+        let r = os.wait4(pid, &mut st, if deadline == 0 then 0 else os.WNOHANG);
+        if r == -os.EINTR { continue; }
+        if r < 0 { return Result.Err(io.os_error(r)); }
+        if r > 0 { return Result.Ok(Option.Some(st[0])); }
+        if time.now_ns() >= deadline { return Result.Ok(Option.None); }
+        pause_until(deadline);
+    }
+}
+
+// The errno the child reported before its execve, 0 if it reached the new program.
+fn child_errno(report: i32) -> i32 {
+    let mut got = vec.Vec::<u8>.new();
+    loop {
+        let r = read_some(report, &mut got);
+        if r <= 0 { break; }
+    }
+    if got.len() < 4 { return 0; }
+    let b = got.as_slice();
+    return ((b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16) | ((b[3] as u32) << 24)) as% i32;
+}
+
+
+// The memory file holding image; name (no NUL byte) labels it.
+fn mem_file(name: &[u8], image: &[u8]) -> Result<i32, io.Error> {
+    let mut label = vec.Vec::<u8>.new();
+    let _ = push_c(&mut label, name);
+    let r = unsafe("label is NUL-terminated and alive during the call") os.memfd_create(mem.slice_ptr(label.as_slice()), os.MFD_CLOEXEC);
+    if r < 0 { return Result.Err(io.os_error(r)); }
+    let fd = r as% i32;
+    match io.write_all(fd, image) {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            close_fd(fd);
+            return Result.Err(e);
+        }
+    }
+    return Result.Ok(fd);
+}
+
+pub fn run_image(name: &str, image: &[u8], args: &[string.String], cwd: &str, capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
+    let mut words = vec.Vec::<u8>.new();
+    let mut offs = vec.Vec::<usize>.new();
+    offs.push(0);
+    let mut bad = !push_c(&mut words, mem.str_bytes(name));
+    for i in 0..args.len() {
+        offs.push(words.len());
+        if !push_c(&mut words, args[i].as_bytes()) { bad = true; }
+    }
+    let mut dir = vec.Vec::<u8>.new();
+    if mem.str_bytes(cwd).len() > 0 && !push_c(&mut dir, mem.str_bytes(cwd)) { bad = true; }
+    if bad { return Result.Err(io.Error.InvalidInput); }
+    let mfd = mem_file(mem.str_bytes(name), image)?;
+    let r = spawn_and_wait(mfd, words.as_slice(), offs.as_slice(), dir.as_slice(), capture, limit_ms);
+    close_fd(mfd);
+    return r;
+}
+
+// Opens /dev/null for reading: the fd or -errno.
+fn dev_null() -> isize {
+    let z = "/dev/null\0";
+    loop {
+        let r = unsafe("z is a NUL-terminated literal") os.openat(os.AT_FDCWD, mem.str_ptr(z), os.O_RDONLY | os.O_CLOEXEC, 0);
+        if r != -os.EINTR { return r; }
+    }
+}
+
+fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
+    let mut path = vec.Vec::<u8>.new();
+    let ps = f"/proc/self/fd/{mfd}";
+    let _ = push_c(&mut path, ps.as_bytes());
+    let base = mem.slice_ptr(words) as usize;
+    let mut argv = vec.Vec::<usize>.with_capacity(offs.len() + 1);
+    for i in 0..offs.len() { argv.push(base + offs[i]); }
+    argv.push(0);
+    let mut envp = vec.Vec::<usize>.new();
+    loop {
+        let e = start.env_at(envp.len());
+        envp.push(e);
+        if e == 0 { break; }
+    }
+    let dir_at = if dir.len() > 0 then mem.slice_ptr(dir) as usize else 0usize;
+    // fds: the child's stdin, stdout, stderr; ends: the read ends of its stdout and stderr pipes
+    let mut fds: [i32; 3] = [NO_FD; 3];
+    let mut ends: [i32; 2] = [NO_FD; 2];
+    let mut report: [i32; 2] = [NO_FD; 2];
+    let mut po: [i32; 2] = [NO_FD; 2];
+    let mut pe: [i32; 2] = [NO_FD; 2];
+    // the first failed call's -errno
+    let mut bad: isize = 0;
+    if capture {
+        let n = dev_null();
+        if n < 0 { bad = n; } else { fds[0] = n as% i32; }
+        if bad == 0 { bad = os.pipe2(&mut po, os.O_CLOEXEC); }
+        if bad == 0 { bad = os.pipe2(&mut pe, os.O_CLOEXEC); }
+        ends = [po[0], pe[0]];
+        fds[1] = po[1];
+        fds[2] = pe[1];
+    }
+    if bad == 0 { bad = os.pipe2(&mut report, os.O_CLOEXEC); }
+    let mut pid: isize = 0;
+    if bad == 0 {
+        pid = os.fork();
+        if pid == 0 {
+            unsafe("dir_at is 0 or dir, NUL-terminated; path, argv, and envp are NUL-terminated strings and NULL-terminated arrays, alive in the child's copy") {
+                child(fds, dir_at, mem.slice_ptr(path.as_slice()), mem.slice_ptr(argv.as_slice()), mem.slice_ptr(envp.as_slice()), report[1]);
+            }
+        }
+        if pid < 0 { bad = pid; }
+    }
+    for k in 0usize..3 { close_fd(fds[k]); }
+    close_fd(report[1]);
+    let mut res: Result<Ran, io.Error> = Result.Err(io.Error.InvalidInput);
+    if bad == 0 {
+        let e = child_errno(report[0]);
+        if e != 0 {
+            let _ = wait_until(pid as% i32, 0);
+            bad = 0 - (e as isize);
+        } else {
+            res = collect(pid as% i32, ends, capture, limit_ms);
+        }
+    }
+    close_fd(report[0]);
+    for k in 0usize..2 { close_fd(ends[k]); }
+    if bad != 0 { return Result.Err(io.os_error(bad)); }
+    return res;
+}
+
+// Longest limit kept (about 300 years); a longer one is no limit.
+const MAX_LIMIT_MS: u64 = 10_000_000_000_000;
+
+fn collect(pid: i32, ends: [i32; 2], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
+    let deadline = if limit_ms == 0 || limit_ms > MAX_LIMIT_MS then 0u64 else time.now_ns() + limit_ms * NS_PER_MS;
+    let mut ran = Ran.{ exit: 0, stdout: vec.Vec::<u8>.new(), stderr: vec.Vec::<u8>.new(), timed_out: false };
+    if capture && drain(ends[0], ends[1], deadline, &mut ran.stdout, &mut ran.stderr) { ran.timed_out = true; }
+    let mut status: i32 = 0;
+    if !ran.timed_out {
+        match wait_until(pid, deadline)? {
+            Option.Some(s) => { status = s; }
+            Option.None => { ran.timed_out = true; }
+        }
+    }
+    if ran.timed_out {
+        let _ = os.kill(pid, os.SIGKILL);
+        match wait_until(pid, 0)? {
+            Option.Some(s) => { status = s; }
+            Option.None => {}
+        }
+        if capture { let _ = drain(ends[0], ends[1], time.now_ns() + KILLED_OUTPUT_NS, &mut ran.stdout, &mut ran.stderr); }
+    }
+    ran.exit = exit_of(status);
+    return Result.Ok(ran);
+}
