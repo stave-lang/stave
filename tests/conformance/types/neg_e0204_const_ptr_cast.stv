@@ -1,0 +1,15 @@
+//~ CHECK-ONLY
+// A const-expr casts only scalars: a cast to or from a raw pointer in a const or static
+// initializer is E0204, though a body allows it, unless the initializer has another error.
+const P: *const u8 = 0u64 as *const u8; //~ ERROR E0204
+const Q: *mut u32 = 4096usize as *mut u32; //~ ERROR E0204
+const A: u64 = 8;
+const R: *const u8 = (A + 1) as *const u8; //~ ERROR E0204
+const N: usize = (0u64 as *const u8) as usize; //~ ERROR E0204
+const T: (u8, *const u8) = (1u8, 0u64 as *const u8); //~ ERROR E0204
+static S: u64 = (0u64 as *const u8) as u64; //~ ERROR E0204
+const E: *const u8 = 1u16 as *const u8; //~ ERROR E0204
+
+fn main() -> i32 {
+    return 0;
+}
