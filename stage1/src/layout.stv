@@ -12,15 +12,15 @@
 // - `closure`: every type the given roots reach through components and fields, the set every
 //   per-type pass of this module and of `kinds` / `traits` runs over.
 //
-// Passes, each a round loop over the closure (a type's answer from its parts' answers; never a
-// recursion over the types):
+// Passes, each a work list over the closure (a type's answer from its parts' answers; never a
+// recursion over the types): a type scans its parts until one is not decided, waits on it, and
+// goes on from there once it is (`Waits`), so each part is scanned once.
 // - `layouts`: a type scans its parts in layout order (variants, fields, elements) and is decided
-//   by the first part without a layout, else by combining them. A round decides every type whose
-//   scan reaches a decided part; what no round decides holds itself by value somewhere in its
-//   scan (`size none`). `h` is the recursion height of stage0's walk: a part needed `d` levels
-//   down has its layout only while `d + h < MAX_DEPTH`.
-// - `depths`: depth = max(the key height, one above each part held by value); a type no round
-//   decides reaches a type that holds itself by value (`depth -`).
+//   by the first part without a layout, else by combining them. What is never decided holds
+//   itself by value somewhere in its scan (`size none`). `h` is the recursion height of stage0's
+//   walk: a part needed `d` levels down has its layout only while `d + h < MAX_DEPTH`.
+// - `depths`: depth = max(the key height, one above each part held by value); a type never
+//   decided reaches a type that holds itself by value (`depth -`).
 // - `reach`: the types from which a marked type is reachable over given edges, as breadth-first
 //   rounds over the reversed edges (drop glue, held locks).
 import decls;
@@ -237,7 +237,13 @@ fn real(t: u32) -> bool {
 // Every type the roots reach through components and ADT fields (fields made on the way), in
 // the order found.
 pub fn closure(tab: &mut types.Table, sh: &Shapes, pa: &mut Parts, roots: &[u32]) -> vec.Vec<u32> {
-    let mut seen = col.filled(tab.len(), false);
+    let mut seen = vec.Vec::<bool>.new();
+    return closure_from(tab, sh, pa, roots, &mut seen);
+}
+
+// `closure` without the types already in `seen` (and what only they reach); the types found are
+// added to it.
+pub fn closure_from(tab: &mut types.Table, sh: &Shapes, pa: &mut Parts, roots: &[u32], seen: &mut vec.Vec<bool>) -> vec.Vec<u32> {
     let mut out = vec.Vec::<u32>.new();
     let mut stack = vec.Vec::<u32>.new();
     for k in 0..roots.len() {
@@ -419,91 +425,167 @@ fn grow_lay(ly: &mut Lay, n: usize) {
     }
 }
 
-// The layouts of the types of closure w (fields made), in rounds: a type waits at its first
-// part not decided yet; it is decided by the first part without a layout, or once every part
-// has one.
+// The layouts of the types of closure w (fields made): a type waits at its first part not
+// decided yet; it is decided by the first part without a layout, or once every part has one.
 pub fn layouts(tab: &types.Table, sh: &Shapes, pa: &Parts, w: &[u32]) -> Lay {
-    let n = tab.len();
-    let mut ly = Lay.{ st: vec.Vec::<u8>.new(), size: vec.Vec::<u64>.new(), aln: vec.Vec::<u64>.new(), h: vec.Vec::<u32>.new() };
-    grow_lay(&mut ly, n);
-    let mut done = col.filled(n, false);
-    let mut cur = col.filled(n, 0u32);
-    let mut hm = col.filled(n, 0u32);
-    let mut pend = vec.Vec::<u32>.new();
-    let mut ps = vec.Vec::<u32>.new();
-    for k in 0..w.len() {
-        let t = w[k];
-        let (st, s, a, has) = lay_parts(tab, sh, pa, t, &mut ps);
-        if has {
-            pend.push(t);
-        } else {
-            let i = t as usize;
-            ly.st.as_mut_slice()[i] = st;
-            ly.size.as_mut_slice()[i] = s;
-            ly.aln.as_mut_slice()[i] = a;
-            ly.h.as_mut_slice()[i] = 0;
-            done.as_mut_slice()[i] = true;
-        }
+    let mut lr = Layer.new();
+    lr.add(tab, sh, pa, w);
+    let Layer.{ ly, done: _, cur: _, hm: _, wt: _, ps: _ } = lr;
+    return ly;
+}
+
+// Layouts decided closure by closure (`layouts`), for many roots laid out one after another: a
+// closure of new types only (`closure_from`) is added; what an earlier one decided is final,
+// since a type's layout depends only on the types it reaches.
+pub struct Layer {
+    pub ly: Lay,
+    done: vec.Vec<bool>,
+    cur: vec.Vec<u32>,
+    hm: vec.Vec<u32>,
+    wt: Waits,
+    ps: vec.Vec<u32>,
+}
+
+impl Layer {
+    pub fn new() -> Layer {
+        return Layer.{ ly: Lay.{ st: vec.Vec::<u8>.new(), size: vec.Vec::<u64>.new(), aln: vec.Vec::<u64>.new(), h: vec.Vec::<u32>.new() }, done: vec.Vec::<bool>.new(), cur: vec.Vec::<u32>.new(), hm: vec.Vec::<u32>.new(), wt: Waits.new(), ps: vec.Vec::<u32>.new() };
     }
-    let mut ss = vec.Vec::<u64>.new();
-    let mut als = vec.Vec::<u64>.new();
-    let mut offs = vec.Vec::<u64>.new();
-    let mut next = vec.Vec::<u32>.new();
-    loop {
-        let mut progress = false;
-        next.clear();
-        for j in 0..pend.len() {
-            let t = pend.as_slice()[j];
+
+    // Decides the types of w, none of them in an earlier closure.
+    pub fn add(&mut self, tab: &types.Table, sh: &Shapes, pa: &Parts, w: &[u32]) {
+        let n = tab.len();
+        grow_lay(&mut self.ly, n);
+        while self.done.len() < n {
+            self.done.push(false);
+            self.cur.push(0);
+            self.hm.push(0);
+        }
+        self.wt.grow(n);
+        let mut pend = vec.Vec::<u32>.new();
+        for k in 0..w.len() {
+            let t = w[k];
+            let (st, s, a, has) = lay_parts(tab, sh, pa, t, &mut self.ps);
+            if has {
+                pend.push(t);
+            } else {
+                let i = t as usize;
+                self.ly.st.as_mut_slice()[i] = st;
+                self.ly.size.as_mut_slice()[i] = s;
+                self.ly.aln.as_mut_slice()[i] = a;
+                self.ly.h.as_mut_slice()[i] = 0;
+                self.done.as_mut_slice()[i] = true;
+            }
+        }
+        let mut ss = vec.Vec::<u64>.new();
+        let mut als = vec.Vec::<u64>.new();
+        let mut offs = vec.Vec::<u64>.new();
+        self.wt.start(pend.as_slice());
+        loop {
+            let t = self.wt.next();
+            if t == NONE { break; }
             let i = t as usize;
-            let _ = lay_parts(tab, sh, pa, t, &mut ps);
-            let mut c = cur.as_slice()[i] as usize;
-            let mut h = hm.as_slice()[i];
+            let _ = lay_parts(tab, sh, pa, t, &mut self.ps);
+            let mut c = self.cur.as_slice()[i] as usize;
+            let mut h = self.hm.as_slice()[i];
             let mut state: u8 = 0xff;
-            while c < ps.len() {
-                let p = ps.as_slice()[c];
+            while c < self.ps.len() {
+                let p = self.ps.as_slice()[c];
                 if !real(p) {
                     state = LS_UNK;
                     break;
                 }
-                if !done.as_slice()[p as usize] { break; }
-                let ph = ly.h.as_slice()[p as usize];
+                if !self.done.as_slice()[p as usize] { break; }
+                let ph = self.ly.h.as_slice()[p as usize];
                 if ph > h { h = ph; }
-                let pst = ly.st.as_slice()[p as usize];
+                let pst = self.ly.st.as_slice()[p as usize];
                 if pst != LS_OK {
                     state = pst;
                     break;
                 }
                 c = c + 1;
             }
-            cur.as_mut_slice()[i] = c as% u32;
-            hm.as_mut_slice()[i] = h;
-            if state == 0xff && c < ps.len() {
-                next.push(t);
+            self.cur.as_mut_slice()[i] = c as% u32;
+            self.hm.as_mut_slice()[i] = h;
+            if state == 0xff && c < self.ps.len() {
+                let p = self.ps.as_slice()[c];
+                self.wt.wait(t, p);
                 continue;
             }
-            progress = true;
-            done.as_mut_slice()[i] = true;
-            ly.h.as_mut_slice()[i] = h + 1;
+            self.done.as_mut_slice()[i] = true;
+            self.wt.wake(t);
+            self.ly.h.as_mut_slice()[i] = h + 1;
             if state != 0xff {
-                ly.st.as_mut_slice()[i] = state;
+                self.ly.st.as_mut_slice()[i] = state;
             } else {
-                let (st, s, a) = combine(tab, sh, pa, &ly, t, ps.as_slice(), &mut ss, &mut als, &mut offs);
-                ly.st.as_mut_slice()[i] = st;
-                ly.size.as_mut_slice()[i] = s;
-                ly.aln.as_mut_slice()[i] = a;
+                let (st, s, a) = combine(tab, sh, pa, &self.ly, t, self.ps.as_slice(), &mut ss, &mut als, &mut offs);
+                self.ly.st.as_mut_slice()[i] = st;
+                self.ly.size.as_mut_slice()[i] = s;
+                self.ly.aln.as_mut_slice()[i] = a;
             }
         }
-        pend.clear();
-        pend.extend_from_slice(next.as_slice());
-        if !progress || pend.len() == 0 { break; }
+        // what is never decided waits on itself: no layout at any depth
+        for j in 0..pend.len() {
+            let i = pend.as_slice()[j] as usize;
+            if self.done.as_slice()[i] { continue; }
+            self.ly.st.as_mut_slice()[i] = LS_UNK;
+            self.ly.h.as_mut_slice()[i] = INF;
+        }
     }
-    // what no round decides waits on itself: no layout at any depth
-    for j in 0..pend.len() {
-        let i = pend.as_slice()[j] as usize;
-        ly.st.as_mut_slice()[i] = LS_UNK;
-        ly.h.as_mut_slice()[i] = INF;
+}
+
+// The pending types of a pass and what each waits on: a type is visited when the pass starts and
+// again each time the part it waits on is decided, and its scan goes on where it stopped, so each
+// part of each type is scanned once. A type waits on one part at a time, so the waiters of a part
+// are a chain through `link`.
+struct Waits {
+    work: vec.Vec<u32>,
+    head: vec.Vec<u32>,
+    link: vec.Vec<u32>,
+}
+
+impl Waits {
+    fn new() -> Waits {
+        return Waits.{ work: vec.Vec::<u32>.new(), head: vec.Vec::<u32>.new(), link: vec.Vec::<u32>.new() };
     }
-    return ly;
+
+    // Room for types 0..n.
+    fn grow(&mut self, n: usize) {
+        while self.head.len() < n {
+            self.head.push(NONE);
+            self.link.push(NONE);
+        }
+    }
+
+    // The pending types, visited in reverse: the closure finds a type before its parts.
+    fn start(&mut self, pend: &[u32]) {
+        self.work.extend_from_slice(pend);
+    }
+
+    // The next type to visit (NONE: none left).
+    fn next(&mut self) -> u32 {
+        let k = self.work.len();
+        if k == 0 { return NONE; }
+        let t = self.work.as_slice()[k - 1];
+        self.work.truncate(k - 1);
+        return t;
+    }
+
+    // Type t waits until part p is decided.
+    fn wait(&mut self, t: u32, p: u32) {
+        let h = self.head.as_slice()[p as usize];
+        self.link.as_mut_slice()[t as usize] = h;
+        self.head.as_mut_slice()[p as usize] = t;
+    }
+
+    // Type p is decided: what waits on it is visited again.
+    fn wake(&mut self, p: u32) {
+        let mut w = self.head.as_slice()[p as usize];
+        self.head.as_mut_slice()[p as usize] = NONE;
+        while w != NONE {
+            self.work.push(w);
+            w = self.link.as_slice()[w as usize];
+        }
+    }
 }
 
 impl Lay {
@@ -604,45 +686,52 @@ pub fn depths(tab: &types.Table, sh: &Shapes, pa: &Parts, w: &[u32]) -> (vec.Vec
             pend.push(t);
         }
     }
-    let mut next = vec.Vec::<u32>.new();
+    // per pending type: the parts scanned so far and the depth they give
+    let mut cur = col.filled(n, 0u32);
+    let mut dm = vec.Vec::<u32>.new();
+    dm.extend_from_slice(dep.as_slice());
+    let mut wt = Waits.new();
+    wt.grow(n);
+    wt.start(pend.as_slice());
     loop {
-        let mut progress = false;
-        next.clear();
-        for j in 0..pend.len() {
-            let t = pend.as_slice()[j];
-            depth_parts(tab, sh, pa, t, &mut ps);
-            let mut d = dep.as_slice()[t as usize];
-            let mut ready = true;
-            for k in 0..ps.len() {
-                let p = ps.as_slice()[k];
-                if p == TALL {
-                    if d < MAX_DEPTH + 1 { d = MAX_DEPTH + 1; }
-                    continue;
-                }
-                // a field of the error type is one level deep
-                let pd = if p == ERR then 1u32 else if done.as_slice()[p as usize] then dep.as_slice()[p as usize] else NONE;
-                if pd == NONE {
-                    ready = false;
-                    break;
-                }
-                let up = if pd >= INF - 1 then pd else pd + 1;
-                if up > d { d = up; }
-            }
-            if !ready {
-                next.push(t);
+        let t = wt.next();
+        if t == NONE { break; }
+        let i = t as usize;
+        depth_parts(tab, sh, pa, t, &mut ps);
+        let mut c = cur.as_slice()[i] as usize;
+        let mut d = dm.as_slice()[i];
+        let mut wait_on = NONE;
+        while c < ps.len() {
+            let p = ps.as_slice()[c];
+            c = c + 1;
+            if p == TALL {
+                if d < MAX_DEPTH + 1 { d = MAX_DEPTH + 1; }
                 continue;
             }
-            progress = true;
-            dep.as_mut_slice()[t as usize] = d;
-            done.as_mut_slice()[t as usize] = true;
+            // a field of the error type is one level deep
+            let pd = if p == ERR then 1u32 else if done.as_slice()[p as usize] then dep.as_slice()[p as usize] else NONE;
+            if pd == NONE {
+                c = c - 1;
+                wait_on = p;
+                break;
+            }
+            let up = if pd >= INF - 1 then pd else pd + 1;
+            if up > d { d = up; }
         }
-        pend.clear();
-        pend.extend_from_slice(next.as_slice());
-        if !progress || pend.len() == 0 { break; }
+        cur.as_mut_slice()[i] = c as% u32;
+        dm.as_mut_slice()[i] = d;
+        if wait_on != NONE {
+            wt.wait(t, wait_on);
+            continue;
+        }
+        dep.as_mut_slice()[i] = d;
+        done.as_mut_slice()[i] = true;
+        wt.wake(t);
     }
     let mut cyclic = col.filled(n, false);
     for j in 0..pend.len() {
-        cyclic.as_mut_slice()[pend.as_slice()[j] as usize] = true;
+        let i = pend.as_slice()[j] as usize;
+        if !done.as_slice()[i] { cyclic.as_mut_slice()[i] = true; }
     }
     return (dep, cyclic);
 }

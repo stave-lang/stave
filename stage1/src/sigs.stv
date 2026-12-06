@@ -1972,6 +1972,11 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, sg.cx.wait.as_slice());
     let mut lw = Lw.new();
     let mut decided: u32 = 0;
+    // the requests share one closure and its layouts: each lays out only the types no earlier
+    // one reached
+    let mut pa = layout.Parts.new();
+    let mut seen = vec.Vec::<bool>.new();
+    let mut lr = layout.Layer.new();
     for r in 0..sg.cx.lay.len() {
         if sg.cx.lay.st.as_slice()[r] != consteval.CV_LAYOUT || !sg.cx.lay.met.as_slice()[r] { continue; }
         let it = sg.cx.lay.it.as_slice()[r];
@@ -1989,16 +1994,15 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
             let ty = lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, arg, sc);
             if sg.cx.hits > h0 { continue; }
             if !consteval.has_error(&sg.cx.tab, ty) && !has_params(&sg.cx.tab, ty) {
-                let mut pa = layout.Parts.new();
                 let roots = [ty];
-                let w = layout.closure(&mut sg.cx.tab, &sh, &mut pa, &roots);
-                let ly = layout.layouts(&sg.cx.tab, &sh, &pa, w.as_slice());
-                let ls = ly.at(ty, 0);
+                let w = layout.closure_from(&mut sg.cx.tab, &sh, &mut pa, &roots, &mut seen);
+                lr.add(&sg.cx.tab, &sh, &pa, w.as_slice());
+                let ls = lr.ly.at(ty, 0);
                 if ls == layout.LS_PEND { continue; }
                 if ls == layout.LS_OK {
                     st = consteval.CV_OK;
-                    size = ly.size.as_slice()[ty as usize];
-                    aln = ly.aln.as_slice()[ty as usize];
+                    size = lr.ly.size.as_slice()[ty as usize];
+                    aln = lr.ly.aln.as_slice()[ty as usize];
                 }
             }
         }
@@ -2960,8 +2964,16 @@ fn adt_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, s
     sg.cx.adt_vn.as_mut_slice()[d as usize] = nv;
 }
 
+// A struct or enum whose fields reach only built ones (`seen`): built decls stay built, so a later
+// walk does not enter it again.
+const ALL_BUILT: u32 = 0xffff_ffff;
+
+// Whether the initializer at row e (type ty) of item it reaches a struct or enum not built yet
+// (`done`), through the types it names and the fields of those built. `seen` per decl: the
+// `stamp` of the walk that entered it, or ALL_BUILT.
 fn waits_on_adt(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, done: &[bool], seen: &mut [u32], stamp: u32, it: u32, e: usize, ty: u32) -> bool {
     let cx = &sg.cx;
+    let mut entered = vec.Vec::<u32>.new();
     let base = tree.item_node.as_slice()[it as usize] as usize;
     let elo = (e - tree.size.as_slice()[e] as usize - base) as% u32;
     let ehi = (e - base) as% u32;
@@ -3016,12 +3028,17 @@ fn waits_on_adt(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, done: &[bool], seen
             }
             sd = cx.tab.a_of(x);
         } else {
+            // every struct or enum entered reached only built ones
+            for j in 0..entered.len() {
+                seen[entered.as_slice()[j] as usize] = ALL_BUILT;
+            }
             return false;
         }
         let sdk = ds.kind.as_slice()[sd as usize];
-        if (sdk != decls.DK_STRUCT && sdk != decls.DK_ENUM) || seen[sd as usize] == stamp { continue; }
+        if (sdk != decls.DK_STRUCT && sdk != decls.DK_ENUM) || seen[sd as usize] == stamp || seen[sd as usize] == ALL_BUILT { continue; }
         seen[sd as usize] = stamp;
         if !done[sd as usize] { return true; }
+        entered.push(sd);
         let vlo = cx.adt_vlo.as_slice()[sd as usize];
         if vlo == NONE { continue; }
         let vn = cx.adt_vn.as_slice()[sd as usize];
