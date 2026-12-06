@@ -55,6 +55,9 @@ const CV_CE_EXPR: u8 = 6;
 // A const a dependency cycle may hold: it has no value, and an evaluation that demands it
 // records it in `Cx.held`.
 pub const CV_HOLD: u8 = 7;
+// A layout request whose type argument was lowered without an error and holds a param: E0904
+// case `generic` at the call (a value per instance only).
+pub const CV_GENERIC: u8 = 8;
 
 // Value node kinds in `Consts`.
 pub const VK_NONE: u8 = 0;
@@ -2816,6 +2819,14 @@ fn is_chain(k: u8) -> bool {
     return k == K_ADD || k == K_MUL || k == K_SHIFT || k == K_BIT_AND || k == K_BIT_OR || k == K_BIT_XOR;
 }
 
+// E0904 case `generic` deferred at the `size_of` / `align_of` call `n` (head token `ha`, type
+// argument row `arg`): the argument was lowered without an error and holds a param.
+fn defer_generic(cx: &mut Cx, tree: &ast.Ast, nm: &intern.Interned, it: u32, n: usize, ha: u32, arg: usize) {
+    if cx.dfr.code != 0 { return; }
+    let is_size = nm.tab.text(name_of(nm, ha) as usize).eq(std_bytes("size_of"));
+    cx.dfr = Defer.{ code: EV_GENERIC, it: it, lo: tree.tok.as_slice()[n], hi: tree.tok_end.as_slice()[n] - 1, ty: tree.tok.as_slice()[arg], x: if is_size then 1u32 else 0u32, y: tree.tok_end.as_slice()[arg] - 1 };
+}
+
 // Whether row g names a generic param of its item (a type or const param; a value local is no
 // generic param, also one that shadows a generic param's name).
 fn names_generic(cx: &Cx, tree: &ast.Ast, it: u32, base: usize, g: usize) -> bool {
@@ -3966,32 +3977,9 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                             ev.fail(CV_FAIL);
                             continue;
                         }
-                        // An argument that names a generic param is lowered first, as stage0
-                        // does: the lengths and const args inside it are decided as nested
-                        // const-exprs, each reporting its own errors; only an argument without an
-                        // error that has a param is case `generic` (a value per instance only).
-                        if names_generic(cx, tree, it, base, ga as usize) {
-                            if cx.typing_only {
-                                ev.fail(CV_FAIL);
-                                continue;
-                            }
-                            let arg = base + tree.kids.row(ga as usize)[0] as usize;
-                            let sc = cx.sc;
-                            let mut out_g = vec.Vec::<u32>.new();
-                            let _ = ce_lower(cx, tree, t, nm, set, cut, ds, ce, it, sc, arg, true, NONE, &mut out_g);
-                            if ce.pend {
-                                ev.fail(CV_CE_EXPR);
-                                continue;
-                            }
-                            let q_ty = if out_g.len() >= 3 && out_g.as_slice()[0] == types.GA_TYPE then out_g.as_slice()[1] else types.ERR;
-                            if is_err(&cx.tab, q_ty) || !cx.tab.holds_param(q_ty) {
-                                ev.fail(CV_FAIL);
-                                continue;
-                            }
-                            let is_size = nm.tab.text(name_of(nm, ha) as usize).eq(std_bytes("size_of"));
-                            if cx.dfr.code == 0 {
-                                cx.dfr = Defer.{ code: EV_GENERIC, it: it, lo: a, hi: tree.tok_end.as_slice()[cur] - 1, ty: tree.tok.as_slice()[arg], x: if is_size then 1u32 else 0u32, y: tree.tok_end.as_slice()[arg] - 1 };
-                            }
+                        // A typing-only pass does not lower the argument; one that names a
+                        // generic param has no value there.
+                        if cx.typing_only && names_generic(cx, tree, it, base, ga as usize) {
                             ev.fail(CV_FAIL);
                             continue;
                         }
@@ -4015,7 +4003,12 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                     continue;
                                 }
                                 let q_ty = if out_g.len() >= 3 && out_g.as_slice()[0] == types.GA_TYPE then out_g.as_slice()[1] else types.ERR;
-                                if is_err(&cx.tab, q_ty) || cx.tab.holds_param(q_ty) {
+                                if is_err(&cx.tab, q_ty) {
+                                    ev.fail(CV_FAIL);
+                                    continue;
+                                }
+                                if cx.tab.holds_param(q_ty) {
+                                    defer_generic(cx, tree, nm, it, cur, ha, base + tree.kids.row(ga as usize)[0] as usize);
                                     ev.fail(CV_FAIL);
                                     continue;
                                 }
@@ -4044,6 +4037,11 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                             cx.lay.it.as_mut_slice()[r as usize] = it;
                             cx.lay.sc.as_mut_slice()[r as usize] = cx.sc;
                             cx.lay.met.as_mut_slice()[r as usize] = true;
+                        }
+                        if st == CV_GENERIC {
+                            defer_generic(cx, tree, nm, it, cur, ha, base + tree.kids.row(ga as usize)[0] as usize);
+                            ev.fail(CV_FAIL);
+                            continue;
                         }
                         if st != CV_OK {
                             ev.fail(st);

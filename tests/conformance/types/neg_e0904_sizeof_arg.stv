@@ -2,9 +2,12 @@
 // A `size_of` / `align_of` type argument is lowered before its params are asked for: each length
 // or const argument inside it reports its own error (a value local, which also shadows a type
 // param's name, a static, a call, a `match`: E0904 at that form; an overflow: E0203), also beside
-// a type param; only an argument without an error that has a type or const param is case
-// `generic`, the argument spelled as written, through its closing `]`.
+// a type param; so does the argument's own type lowering (a type given for a const param: E0201,
+// a const given for a type param: E0101), once also where the signature lowers the same type; only
+// an argument without an error that has a type or const param is case `generic`, the argument
+// spelled as written, through its closing `]`.
 struct G<const N: usize> { pub a: [u8; N] }
+struct W<T> { pub v: T }
 static S: usize = 2;
 const K: usize = 3;
 
@@ -72,6 +75,30 @@ fn overflow_and_t<T>(a: [u8; size_of::<([T; 1], [u8; (255u8 + 1u8) as usize])>()
 }
 
 fn consts_and_t<T>(a: [u8; size_of::<([T; K], [u8; K + 1], G<{K}>)>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn type_for_const_and_t<T>(a: [u8; size_of::<(T, G<[u8; 2]>)>()]) -> u8 { //~ ERROR E0201
+    return a[0];
+}
+
+fn two_type_for_const_and_t<T>(a: [u8; size_of::<(T, G<[u8; 2]>, G<u16>)>()]) -> u8 { //~ ERROR E0201
+    //~^ ERROR E0201
+    return a[0];
+}
+
+fn const_for_type_and_t<T>(a: [u8; size_of::<(T, W<3>)>()]) -> u8 { //~ ERROR E0101
+    return a[0];
+}
+
+fn type_for_const_in_ret<T>(x: T) -> G<{size_of::<(T, G<[u8; 2]>)>()}> { //~ ERROR E0201
+    loop { }
+}
+
+struct H<T> { pub a: [u8; size_of::<(T, G<[u8; 2]>, [u8; S])>()] } //~ ERROR E0201
+//~^ ERROR E0904
+
+fn legal_const_arg_and_t<T>(a: [u8; size_of::<(T, G<{K}>, W<u8>)>()]) -> u8 { //~ ERROR E0904
     return a[0];
 }
 

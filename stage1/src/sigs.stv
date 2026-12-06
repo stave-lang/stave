@@ -1947,8 +1947,8 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
 // requests that wait on themselves: they fail (no layout), and the next round sees that.
 pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, res: &resolve.Names) -> Sigs {
     let mut lay = consteval.Lay.new();
-    // what lowering a request's type argument reports (`consteval.from_lowering`): a later round
-    // does not lower it again
+    // what lowering a request's type argument reports (its own errors and those of the lengths
+    // and const args inside it): a later round does not lower it again
     let mut carry = consteval.Reports.new();
     loop {
         lay.new_round();
@@ -1964,7 +1964,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         let decided = settle(&mut sg, ds, nm, set, t, cut, tree);
         let r = &sg.cx.rep;
         for k in n0..r.len() {
-            if consteval.from_lowering(r.code.as_slice()[k]) { carry.copy_row(r, k); }
+            carry.copy_row(r, k);
         }
         lay = mem.replace(&mut sg.cx.lay, consteval.Lay.new());
         if decided == 0 { lay.fail_pending(); }
@@ -1972,19 +1972,24 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
 }
 
 // Decides the pending layout requests of a round from its table: the request's type argument
-// lowered in its scope; a type with params or the error type fails (E0904 `generic`, or an
-// error already reported), a type whose layout reaches a waiting struct or enum waits, any
-// other has its layout or fails (E0911). The number decided.
+// lowered in its scope, which reports the argument's own errors; the error type fails, a type
+// with params is `CV_GENERIC` (E0904 `generic` at the call), a type whose layout reaches a
+// waiting struct or enum waits, any other has its layout or fails (E0911). The number decided.
 fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> u32 {
     let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, sg.cx.wait.as_slice());
     let mut lw = Lw.new();
     let mut decided: u32 = 0;
-    for r in 0..sg.cx.lay.len() {
-        if sg.cx.lay.st.as_slice()[r] != consteval.CV_LAYOUT || !sg.cx.lay.met.as_slice()[r] { continue; }
-        let it = sg.cx.lay.it.as_slice()[r];
-        let sc = sg.cx.lay.sc.as_slice()[r];
+    // a request that lowering an argument here adds (a `size_of` in a length inside it) is
+    // decided in this pass too: no round meets it again
+    let mut r: usize = 0;
+    while r < sg.cx.lay.len() {
+        let q = r;
+        r = r + 1;
+        if sg.cx.lay.st.as_slice()[q] != consteval.CV_LAYOUT || !sg.cx.lay.met.as_slice()[q] { continue; }
+        let it = sg.cx.lay.it.as_slice()[q];
+        let sc = sg.cx.lay.sc.as_slice()[q];
         let base = tree.item_node.as_slice()[it as usize] as usize;
-        let call = sg.cx.lay.row.as_slice()[r] as usize;
+        let call = sg.cx.lay.row.as_slice()[q] as usize;
         let head = base + tree.kids.row(call)[0] as usize;
         let ga = child(tree, base, head, K_GENERIC_ARGS);
         let mut st = consteval.CV_FAIL;
@@ -1995,6 +2000,9 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
             let arg = base + tree.kids.row(ga as usize)[0] as usize;
             let ty = lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, arg, sc);
             if sg.cx.hits > h0 { continue; }
+            // the argument's own errors were reported by its lowering; without one, a param
+            // leaves the call no value where it is checked
+            if !consteval.has_error(&sg.cx.tab, ty) && has_params(&sg.cx.tab, ty) { st = consteval.CV_GENERIC; }
             if !consteval.has_error(&sg.cx.tab, ty) && !has_params(&sg.cx.tab, ty) {
                 let mut pa = layout.Parts.new();
                 let roots = [ty];
@@ -2009,9 +2017,9 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
                 }
             }
         }
-        sg.cx.lay.st.as_mut_slice()[r] = st;
-        sg.cx.lay.size.as_mut_slice()[r] = size;
-        sg.cx.lay.aln.as_mut_slice()[r] = aln;
+        sg.cx.lay.st.as_mut_slice()[q] = st;
+        sg.cx.lay.size.as_mut_slice()[q] = size;
+        sg.cx.lay.aln.as_mut_slice()[q] = aln;
         decided = decided + 1;
     }
     return decided;
