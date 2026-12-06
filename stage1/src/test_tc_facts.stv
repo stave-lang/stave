@@ -227,11 +227,13 @@ test fn silent_forms() {
 
 const DEFERRED: &str = "trait Tr {\n    fn mk() -> u32;\n}\ntrait GTr {\n    fn gmk<U>(x: U) -> u32;\n}\nstruct S<T> { x: T }\nimpl Tr for S<u8> {\n    fn mk() -> u32 { return 80; }\n}\nimpl Tr for S<u16> {\n    fn mk() -> u32 { return 160; }\n}\nstruct B { n: u32 }\nfn eat(b: B) -> u32 { return b.n; }\nfn uses() -> u32 {\n    let b = B.{ n: 1 };\n    let a: u32 = GTr.gmk::<u32>(1);\n    let c = eat(b);\n    return eat(b);\n}\nfn uses_decided() -> u32 {\n    let a: u32 = S::<u8>.mk();\n    return a;\n}\nfn main() {}\n";
 
-test fn deferred_step_leaves_the_body_undecided() {
+// A trait method named through its trait with its own generic arguments is checked as any call:
+// a `Self` nothing binds is E0202, an error of the body, which is decided.
+test fn trait_method_turbofish_call_is_checked() {
     let (o, _, tc) = check(DEFERRED);
     let fl = tc.fx.body.as_slice()[item(&o, "uses") as usize];
-    debug.assert(fl & tc_facts.B_UNKNOWN != 0, "an undecided call leaves the body undecided");
-    debug.assert(fl & tc_facts.B_ERROR == 0, "and no type error when the undecided call stays unknown");
+    debug.assert(fl & tc_facts.B_UNKNOWN == 0, "the call is decided");
+    debug.assert(fl & tc_facts.B_ERROR != 0, "its unbound `Self` is a type error");
     let fl2 = tc.fx.body.as_slice()[item(&o, "uses_decided") as usize];
     debug.assert(fl2 & tc_facts.B_UNKNOWN == 0 && fl2 & tc_facts.B_ERROR == 0, "a type-relative call resolved by instance is decided");
 }

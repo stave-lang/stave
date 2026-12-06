@@ -399,8 +399,8 @@ test fn calls_around_errors_are_typed() {
 
 test fn a_step_the_resolver_does_not_record_is_unknown() {
     let (d_u, _, ty_u) = run("trait GTr {\n    fn gmk<U>(x: U) -> u32;\n}\nfn f() {\n    let a: u32 = GTr.gmk::<u32>(1);\n}\nfn main() {}\n");
-    debug.assert(d_u.len() == 0, "an undecided trait method turbofish emits no diagnostic");
-    debug.assert(test_kit.has(ty_u.as_slice(), " ?\n"), "the undecided call stays unknown");
+    debug.assert(d_u.len() == 1 && occurrences(messages(&d_u).as_slice(), "the generic arguments of `GTr.gmk::<u32>(1)` cannot be inferred\n") == 1, "a trait method's turbofish binds its own params, `Self` stays unbound");
+    debug.assert(decided(ty_u.as_slice()), "the call is decided");
     let (d, _, ty) = run("trait Tr {\n    fn mk() -> u32;\n}\nstruct S<T> { x: T }\nimpl Tr for S<u8> {\n    fn mk() -> u32 { return 80; }\n}\nimpl Tr for S<u16> {\n    fn mk() -> u32 { return 160; }\n}\nfn f() {\n    let a = S::<u8>.mk();\n    let b: u8 = S::<u16>.mk();\n}\nfn main() {}\n");
     debug.assert(d.len() == 1 && occurrences(messages(&d).as_slice(), "expected `u8`, found `u32`\n") == 1, "type-relative lookup resolves impl instance and catches return mismatch");
     debug.assert(decided(ty.as_slice()), "type-relative impl lookup is decided");
