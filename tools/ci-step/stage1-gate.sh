@@ -162,7 +162,7 @@ LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
 E0502_UNDECIDED_MAX=9
 REC_MATCH_MIN=41
-E0904_MATCH_MIN=41
+E0904_MATCH_MIN=49
 MEMBER_MATCH_MIN=83
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 # e0904_some FILE: its E0904 error lines but case `size`, selected by the case field
