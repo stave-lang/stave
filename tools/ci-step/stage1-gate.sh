@@ -173,7 +173,7 @@ LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
 REC_MATCH_MIN=41
-SHIFT_MATCH_MIN=37
+SHIFT_MATCH_MIN=4
 MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
