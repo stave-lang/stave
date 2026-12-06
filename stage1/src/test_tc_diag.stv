@@ -517,6 +517,18 @@ test fn call_arity_const_arg_and_trait_turbofish() {
     debug.assert(test_kit.has(ms, "`Tz.y::<u8>` is not a value\n"), "a trait method with its arguments, not called");
 }
 
+// A context of the error type binds no param: a generic call or a generic enum's unit variant
+// is E0202 there as without one (an element after one of the error type, an assigned value, an
+// annotation that names no type).
+test fn infer_under_error_context() {
+    let (d, _) = check("struct P<T> {\n    v: T,\n}\nfn mkp<T>() -> P<T> {\n    loop {}\n}\nfn f() {\n    let q = mkp();\n    let a = [q, mkp()];\n    let mut m = mkp();\n    m = mkp();\n    let n: Nope = mkp();\n    let o: Nope = Option.None;\n}\nfn main() {}\n");
+    let mut n: u32 = 0;
+    for k in 0..d.len() {
+        if d.code.as_slice()[k] == 202 { n = n + 1; }
+    }
+    debug.assert(n == 6, "one E0202 per call or variant");
+}
+
 // The `self` param that requires an argument's type is its first token: `&` of `&self`, `self`.
 test fn self_param_requiring_is_its_first_token() {
     let (d, _) = check("struct S {\n    v: u32,\n}\nimpl S {\n    fn m(&self) -> u32 { return 0; }\n    fn n(self) -> u32 { return 0; }\n}\nfn f() {\n    let a = S.m(1u8);\n    let b = S.n(1u8);\n}\nfn main() {}\n");

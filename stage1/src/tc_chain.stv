@@ -120,6 +120,7 @@ impl tc_rows.Typeck {
         for r in lo..g + 1 {
             self.nty.as_mut_slice()[r] = NONE;
             self.hint.as_mut_slice()[r] = NONE;
+            self.hint_err.as_mut_slice()[r] = false;
             self.acc.as_mut_slice()[r] = NONE;
             self.loc.as_mut_slice()[r] = UNK;
             self.chain.as_mut_slice()[r] = S_ERR;
@@ -592,7 +593,7 @@ impl tc_rows.Typeck {
         if self.chain.as_slice()[r] == S_FN {
             let d = self.acc.as_slice()[r];
             let b = self.blo.as_slice()[r];
-            let h = self.hint.as_slice()[r];
+            let h = self.err_ctx(r as% u32, self.hint.as_slice()[r]);
             return self.fn_item_value(sg, tree, r, d, b, h);
         }
         // a trait method named through its trait or a bound, not called: E0201 case `not-value`
@@ -605,7 +606,7 @@ impl tc_rows.Typeck {
         if self.chain.as_slice()[r] != S_VAR { return self.chain_value(r); }
         let v = self.acc.as_slice()[r];
         let pre = self.blo.as_slice()[r];
-        let h = if pre != NONE then pre else self.hint.as_slice()[r];
+        let h = if pre != NONE then pre else self.err_ctx(r as% u32, self.hint.as_slice()[r]);
         let e = self.variant_value(sg, ds, v, h, r);
         if e != UNK && e != ERR {
             let x = self.fact(tree.tok_end.as_slice()[r] - 1, tc_facts.T_VARIANT, v, ds.index.as_slice()[v as usize], 0, 0, NONE, NONE);
@@ -2103,10 +2104,12 @@ impl tc_rows.Typeck {
     }
 
     // The value of a generic call of callee with bindings row b, the arguments of `Args` row args
-    // (NONE: none, the call's `(` token paren), the call's context ch, on a receiver whose `Self`
-    // is sf (NONE: a call without one). Another count of arguments is E0201 `arity`; a binding
-    // still missing is E0202 `infer` at chain row at (NONE: a form not checked for it, unknown).
-    fn gen_call(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, callee: u32, b: u32, args: u32, ch: u32, sf: u32, at: u32, paren: u32) -> u32 {
+    // (NONE: none, the call's `(` token paren), the call's context ch0 (`err_ctx`), on a receiver
+    // whose `Self` is sf (NONE: a call without one). Another count of arguments is E0201 `arity`;
+    // a binding still missing is E0202 `infer` at chain row at (NONE: a form not checked for it,
+    // unknown).
+    fn gen_call(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, callee: u32, b: u32, args: u32, ch0: u32, sf: u32, at: u32, paren: u32) -> u32 {
+        let ch = self.err_ctx(at, ch0);
         let nargs = if args == NONE then 0usize else tree.kids.row(args as usize).len();
         let want = self.gen_arity(sg, tree, args, callee, sf);
         if nargs != want { return self.arity(sg, tree, args, paren, at, want, nargs); }
@@ -2197,7 +2200,7 @@ impl tc_rows.Typeck {
         let adt = ds.parent.as_slice()[v as usize];
         if self.call_n(sg, ds, v) == 0 { return self.call_ret(sg, ds, v); }
         if ch == UNK { return UNK; }
-        if ch != NONE && sg.cx.tab.tag_of(ch) == types.TK_ADT && sg.cx.tab.a_of(ch) == adt { return ch; }
+        if ch != NONE && ch != ERR && sg.cx.tab.tag_of(ch) == types.TK_ADT && sg.cx.tab.a_of(ch) == adt { return ch; }
         self.report(202, tc_rows.C_INFER, r as% u32, NONE, NONE, NONE);
         return ERR;
     }
