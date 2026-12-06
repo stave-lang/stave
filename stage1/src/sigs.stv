@@ -514,13 +514,16 @@ pub struct Lw {
     td_it: vec.Vec<u32>,
     td_lo: vec.Vec<u32>,
     td_hi: vec.Vec<u32>,
-    // nesting of `lower` (the outermost reports the refusals made inside it)
+    // nesting of `lower` (the outermost reports the refusals made inside it); the table's
+    // refusal count when an owner last reported (a refusal is reported by the innermost owner
+    // around it: a written type, else the declaration whose signature is built)
     nest: u32,
+    claimed: u32,
 }
 
 impl Lw {
     pub fn new() -> Lw {
-        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), nest: 0 };
+        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), nest: 0, claimed: 0 };
     }
 
     pub fn push_dsc_al(&mut self, d: u32, args: &[u32]) {
@@ -870,7 +873,10 @@ pub fn lower(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens,
     lw.frame(OP_TY, g, if rp then 1u32 else 0u32, 0);
     run(cx, lw, tree, t, nm, set, cut, ds, it, f0, sc);
     lw.nest = lw.nest - 1;
-    if lw.nest == 0 && cx.tab.refused > r0 { lw.too_deep(tree, t, cut, it, g); }
+    if lw.nest == 0 && cx.tab.refused > r0 && cx.tab.refused > lw.claimed {
+        lw.claimed = cx.tab.refused;
+        lw.too_deep(tree, t, cut, it, g);
+    }
     let r = if lw.vals.len() > v0 then lw.vals.as_slice()[lw.vals.len() - 1] else ERR;
     lw.vals.truncate(v0);
     return r;
@@ -1357,7 +1363,10 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
     }
     if op == OP_CLAIM {
         lw.nest = 0;
-        if cx.tab.refused > x { lw.too_deep(tree, t, cut, it, g); }
+        if cx.tab.refused > x && cx.tab.refused > lw.claimed {
+            lw.claimed = cx.tab.refused;
+            lw.too_deep(tree, t, cut, it, g);
+        }
         return;
     }
     if op == OP_TUPLE {
@@ -1866,6 +1875,7 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
     let base = tree.item_node.as_slice()[it as usize] as usize;
     let g = base + ds.node.as_slice()[d as usize] as usize;
     let k = kind(tree, g);
+    let r0 = sg.cx.tab.refused;
     let st = self_of(&mut sg.cx, ds, d);
     let sc = scope_of(&sg.cx, ds, d, st);
     let mut ps = vec.Vec::<u32>.new();
@@ -2021,6 +2031,15 @@ fn build_fn(sg: &mut Sigs, lw: &mut Lw, fl: &files.FileList, md: &modules.Module
     sg.params.push_row(tys.as_slice());
     sg.rfrom.push_row(ro.as_slice());
     sg.pfrom.push_row(sorted.as_slice());
+    // the refusals no written type reported (a `self` param's reference): the declaration's
+    let r1 = sg.cx.tab.refused;
+    if r1 > r0 && r1 > lw.claimed {
+        lw.claimed = r1;
+        let a = decls.name_tok(ds, md, t, d);
+        lw.td_it.push(it);
+        lw.td_lo.push(a);
+        lw.td_hi.push(a);
+    }
 }
 
 // Builds every decl's signature facts (the passes of the module doc).

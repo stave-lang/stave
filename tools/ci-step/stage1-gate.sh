@@ -14,9 +14,9 @@
 # and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0210 E0214 E0412 E0413 E0418 E0707,
 # its `for` source rules E0219 E0601, its pattern checks E0300 E0301 E0302, its SIMD rules
 # E0602-E0605 E0607 E0608, generic vector spellings E0609 (signatures and bodies), its nesting
-# limit E0005 `expr`, borrow checking's E0501-E0505 E0510 E0512 E0513, missing `main` E0108,
-# effects and contracts E0211 E0215-E0218 E1401 E1403, and lock ranks E1405 E1406) and the
-# shapes of other
+# limit E0005 `expr` (`type` in part: S1_SOME), borrow checking's E0501-E0505 E0510 E0512 E0513,
+# missing `main` E0108, effects and contracts E0211 E0215-E0218 E1401 E1403, and lock ranks E1405
+# E1406) and the shapes of other
 # codes it has (S1_SHAPES). Every dump covers the whole program, so each root also compares std,
 # runtime, and the arch package.
 #
@@ -109,11 +109,13 @@
 # longer refuses (its line must go), a `lir.txt` without the mark or with a body, another exit
 # status, a refusal that wrote a `lir.txt`.
 #
-# The recursion check's codes (S1_SOME: E1402 E1409 E1411) stage1 reports only where its call
-# graph over source items decides them (stage1 `recursion`): each such line of stage1 must be one
-# of stage0's lines, and stage1's lines keep stage0's order and count among the lines compared
-# (those lines of stage0 stage1 has are kept, as the plain E0208 lines); stage0's lines it lacks
-# are counted. A ratchet, moved only toward
+# The codes stage1 reports only where it decides them (S1_SOME): the recursion check's E1402
+# E1409 E1411, where its call graph over source items decides them (stage1 `recursion`), and
+# E0005 case `type`, for the written types and the types the declarations reach (not yet a type
+# a body's expression builds past the limit, nor the bodies' and instances' depth walk): each
+# such line of stage1 must be one of stage0's lines, and stage1's lines keep stage0's order and
+# count among the lines compared (those lines of stage0 stage1 has are kept, as the plain E0208
+# lines); stage0's lines it lacks are counted. A ratchet, moved only toward
 # completion: at least REC_MATCH_MIN of stage0's lines of those codes, over the corpus, are
 # stage1's too. When stage1 decides every one, they move to S1_CODES.
 #
@@ -156,9 +158,9 @@ PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 S1="$OUT/stage1"
 export STAVE_STD_DIR="$ROOT"
-# Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's only
-# as the bracket depth form (the item cut) and the expression form (the body checker); its type
-# form is a later stage's.
+# Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's
+# whole as the bracket depth form (the item cut) and the expression form (the body checker); its
+# type form is in S1_SOME.
 TYPES_EXACT_MIN=1280
 TYPES_UNKNOWN_PPM=4
 MIR_EXACT_MIN=1217
@@ -178,7 +180,7 @@ SHIFT_MATCH_MIN=4
 MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
-S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
+S1_SOME='^\{"kind":"diagnostic","code":"(E14(02|09|11)"|E0005","severity":"error","message":"type )'
 S1_SHIFT='^\{"kind":"diagnostic","code":"E0205"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
 # e0904_some FILE: its E0904 error lines but case `size`, selected by the case field
@@ -1150,7 +1152,7 @@ for r in $LIR_OPEN; do
     fail=1
   fi
 done
-if [ "$rmatch" -lt "$REC_MATCH_MIN" ]; then echo "stage1-gate: recursion: $rmatch of stage0's lines, fewer than $REC_MATCH_MIN"; fail=1; fi
+if [ "$rmatch" -lt "$REC_MATCH_MIN" ]; then echo "stage1-gate: recursion and E0005 type: $rmatch of stage0's lines, fewer than $REC_MATCH_MIN"; fail=1; fi
 if [ "$smatch" -lt "$SHIFT_MATCH_MIN" ]; then echo "stage1-gate: E0205: $smatch of stage0's lines, fewer than $SHIFT_MATCH_MIN"; fail=1; fi
 if [ "$wmatch" -lt "$E0702_MATCH_MIN" ]; then echo "stage1-gate: E0702: $wmatch of stage0's lines, fewer than $E0702_MATCH_MIN"; fail=1; fi
 if [ "$ematch" -lt "$E0904_MATCH_MIN" ]; then echo "stage1-gate: E0904: $ematch of stage0's lines, fewer than $E0904_MATCH_MIN"; fail=1; fi
