@@ -252,8 +252,17 @@ test fn static_values() {
     let rep_v = consteval.const_val_id(&sg.cx, o.item(o.module("main"), "REP"));
     let (rep_el, rep_n) = sg.cx.consts.rep_parts(rep_v);
     debug.assert(rep_v != NONE && sg.cx.consts.kind_of(rep_v) == consteval.VK_REP && rep_n == 3 && sg.cx.consts.scalar_of(rep_el).1 == 5, "a repeat keeps one element");
-    // const and static overflows and out-of-bounds indices are reported
-    debug.assert(sg.cx.rep.len() == 3 && sg.cx.rep.code.as_slice()[0] == consteval.EV_RANGE && sg.cx.rep.code.as_slice()[1] == consteval.EV_RANGE && sg.cx.rep.code.as_slice()[2] == consteval.EV_INDEX, "const and static E0203 reported");
+    // const and static overflows and out-of-bounds indices are reported, and a static operand
+    let mut n_range: usize = 0;
+    let mut n_index: usize = 0;
+    let mut n_form: usize = 0;
+    for r in 0..sg.cx.rep.len() {
+        let c = sg.cx.rep.code.as_slice()[r];
+        if c == consteval.EV_RANGE { n_range = n_range + 1; }
+        if c == consteval.EV_INDEX { n_index = n_index + 1; }
+        if c == consteval.EV_FORM { n_form = n_form + 1; }
+    }
+    debug.assert(sg.cx.rep.len() == 4 && n_range == 2 && n_index == 1 && n_form == 1, "const and static E0203 and the static operand's E0904 reported");
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);

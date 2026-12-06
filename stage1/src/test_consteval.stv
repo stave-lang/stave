@@ -460,7 +460,8 @@ test fn type_pos_field_vis_duplicate_fields_and_ctor_projection() {
         d.message(i, &mut msg);
         msg.push(10);
     }
-    debug.assert(d.len() == 5 && n105 == 1 && n106 == 4, "exact 1 E0105 and 4 E0106 diagnostics");
+    debug.assert(d.len() == 6 && n105 == 1 && n106 == 4, "exact 1 E0105, 4 E0106, and the method call's E0904");
+    debug.assert(test_kit.has(msg.as_slice(), "const-expr contains a call\n"), "a method call in a length is E0904");
     debug.assert(test_kit.has(msg.as_slice(), "field `a` of `main.Pub` is given twice in one struct literal\n"), "E0105 literal-field message");
     debug.assert(test_kit.has(msg.as_slice(), "`priv_f` is private to module `dep`\n"), "E0106 dep module message");
     debug.assert(test_kit.has(msg.as_slice(), "`value` is private to module `std.cell`\n"), "E0106 std.cell module message");
