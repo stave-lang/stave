@@ -7,7 +7,7 @@
 // The image is cut into 64-byte blocks at offsets 0, 64, ..; one `data` row per block with a
 // nonzero byte, from its first to its last nonzero byte.
 import consteval;
-import diag_kinds;
+import decls;
 import layout;
 import lw;
 import text;
@@ -35,7 +35,7 @@ impl lw.Lower {
             return false;
         }
         let mut path = vec.Vec::<u8>.new();
-        diag_kinds.decl_path(&mut path, x.ds, x.md, x.nm, d);
+        decls.decl_path(&mut path, x.ds, x.md, x.nm, d);
         m.st_ty.push(mt);
         m.st_path.push_row(path.as_slice());
         m.st_data_lo.push(m.data_off.len() as% u32);

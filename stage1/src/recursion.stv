@@ -28,7 +28,6 @@
 import callgraph;
 import decls;
 import diag;
-import diag_kinds;
 import diag_sigs;
 import intern;
 import lex;
@@ -55,7 +54,7 @@ const NONE: u32 = idx.NONE;
 // with nothing written, when the self type is outside the type table.
 pub fn fn_path(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, d: u32) -> bool {
     if ds.kind.as_slice()[d as usize] != decls.DK_METHOD {
-        diag_kinds.decl_path(out, ds, md, nm, d);
+        decls.decl_path(out, ds, md, nm, d);
         return true;
     }
     let imp = ds.parent.as_slice()[d as usize];
@@ -65,7 +64,7 @@ pub fn fn_path(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &mod
     let h = traits.head(tab, t);
     let a = traits.head_decl(h);
     if a != NONE {
-        diag_kinds.decl_path(out, ds, md, nm, a);
+        decls.decl_path(out, ds, md, nm, a);
     } else {
         let m = ds.module.as_slice()[d as usize];
         let start = out.len();

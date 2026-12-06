@@ -1,0 +1,796 @@
+// `stage1 dup` detector (contracts/cli.md `stave dup`, `dup-gate`): lowers every fn instance with a
+// checked body to canonical `lowered` IR, groups functions by exact and up-to-`Self` duplicate
+// forms (`ir.form`), and adds the duplicate `const` declarations and `const` aliases
+// (`dup_consts`). `dup_out` writes the report (human, `--json`, `--write-baseline`) and checks
+// `--baseline`.
+import ast;
+import bkinds;
+import captures;
+import decls;
+import diag_out;
+import diag_sigs;
+import dup_consts;
+import files;
+import intern;
+import items;
+import lex;
+import lw;
+import lw_job_st;
+import lw_known;
+import lw_sub;
+import mir;
+import modules;
+import sigs;
+import source;
+import stmts;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import text;
+import typeck;
+import ir.bytes;
+import ir.canon;
+import ir.form;
+import ir.model;
+import ir.types;
+import ir.umap;
+import prims.col;
+import prims.hindex;
+import prims.ragged;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub const DEFAULT_MIN_SIZE: u32 = 5;
+
+pub const KIND_EXACT: u8 = 0;
+
+pub const KIND_SELF: u8 = 1;
+
+pub const MARK_PUB: u8 = 1;
+
+pub const MARK_TRAIT_IMPL: u8 = 2;
+
+pub const MARK_EXPORT: u8 = 4;
+
+pub const MARK_KNOWN: u8 = 8;
+
+pub const REP_OK: u8 = 0;
+
+pub const REP_UNSUPPORTED: u8 = 1;
+
+pub const REP_INTERNAL: u8 = 2;
+
+pub struct Options {
+    pub all: bool,
+    pub min_size: u32,
+}
+
+impl Copy for Options {}
+
+pub fn default_options() -> Options {
+    return Options.{ all: false, min_size: DEFAULT_MIN_SIZE };
+}
+
+pub struct Member {
+    pub path: vec.Vec<u8>,
+    pub instances: ragged.Ragged<u8>,
+    pub file: vec.Vec<u8>,
+    pub line: u32,
+    pub marks: u8,
+}
+
+impl Member {
+    pub fn callable(&self) -> bool {
+        return self.marks == MARK_PUB;
+    }
+}
+
+pub struct Class {
+    pub kind: u8,
+    pub size: u32,
+    pub members: vec.Vec<Member>,
+}
+
+impl Class {
+    pub fn saving(&self) -> u64 {
+        let n = self.members.len() as u64;
+        return (self.size as u64) * (if n > 0 then n - 1 else 0u64);
+    }
+}
+
+pub struct Report {
+    pub compared: usize,
+    pub min_size: u32,
+    pub classes: vec.Vec<Class>,
+    pub consts: vec.Vec<dup_consts.ConstGroup>,
+    pub aliases: vec.Vec<dup_consts.AliasGroup>,
+}
+
+pub struct Outcome {
+    pub status: u8,
+    pub msg: vec.Vec<u8>,
+    pub report: Report,
+}
+
+fn empty_report(min_size: u32) -> Report {
+    return Report.{
+        compared: 0,
+        min_size: min_size,
+        classes: vec.Vec::<Class>.new(),
+        consts: vec.Vec::<dup_consts.ConstGroup>.new(),
+        aliases: vec.Vec::<dup_consts.AliasGroup>.new(),
+    };
+}
+
+fn self_type(sg: &sigs.Sigs, ds: &decls.Decls, m: &model.Module, f: usize, decl: u32) -> u32 {
+    let du = decl as usize;
+    if du >= ds.decls() || ds.kind.as_slice()[du] != decls.DK_METHOD { return NONE; }
+    let sk = sg.sflags.as_slice()[du] & sigs.SF_SELF_MASK;
+    let ps = m.fn_params.row(f);
+    if sk == sigs.SF_SELF_VALUE {
+        return if ps.len() > 0 then ps[0] else NONE;
+    }
+    if sk == sigs.SF_SELF_REF || sk == sigs.SF_SELF_MUT {
+        if ps.len() == 0 { return NONE; }
+        let p0 = ps[0];
+        if (p0 as usize) >= m.types.len() || m.types.tag_of(p0) != types.TK_REF { return NONE; }
+        return m.types.b_of(p0);
+    }
+    let imp = ds.parent.as_slice()[du];
+    if imp == NONE || (imp as usize) >= ds.decls() || ds.kind.as_slice()[imp as usize] != decls.DK_IMPL {
+        return NONE;
+    }
+    if sg.cx.ty.as_slice()[du] == sg.cx.ty.as_slice()[imp as usize] {
+        return m.fn_ret.as_slice()[f];
+    }
+    return NONE;
+}
+
+fn method_label(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, decl: u32, out: &mut vec.Vec<u8>) -> bool {
+    out.clear();
+    let du = decl as usize;
+    if du >= ds.decls() { return false; }
+    let imp = ds.parent.as_slice()[du];
+    if imp == NONE || (imp as usize) >= ds.decls() || ds.kind.as_slice()[imp as usize] != decls.DK_IMPL {
+        return false;
+    }
+    let name = ds.name.as_slice()[du];
+    let tr = sg.trait_ref.as_slice()[imp as usize];
+    if tr == NONE {
+        out.push(45);
+        out.push(46);
+    } else {
+        if sg.b_args.row(tr as usize).len() > 0 { return false; }
+        let tr_d = sg.b_trait.as_slice()[tr as usize];
+        if tr_d == NONE { return false; }
+        decls.decl_path(out, ds, md, nm, tr_d);
+        out.push(46);
+    }
+    if name != NONE { out.extend_from_slice(nm.tab.text(name as usize)); }
+    return true;
+}
+
+fn same_targs(m: &model.Module, fa: usize, fb: usize) -> bool {
+    let a = m.fn_targ.row(fa);
+    let b = m.fn_targ.row(fb);
+    if a.len() != b.len() { return false; }
+    let mut k: usize = 0;
+    while k + 1 < a.len() {
+        if a[k] != b[k] { return false; }
+        if a[k] == model.GARG_TYPE {
+            if a[k + 1] != b[k + 1] { return false; }
+        } else {
+            let wa = a[k + 1] as usize;
+            let wb = b[k + 1] as usize;
+            if m.wide.hi.as_slice()[wa] != m.wide.hi.as_slice()[wb] || m.wide.lo.as_slice()[wa] != m.wide.lo.as_slice()[wb] {
+                return false;
+            }
+        }
+        k = k + 2;
+    }
+    return true;
+}
+
+pub fn mark_word(b: usize) -> &str {
+    return if b == 0 then "pub" else if b == 1 then "trait-impl" else if b == 2 then "export" else "known";
+}
+
+fn cmp_marks(a: u8, b: u8) -> i32 {
+    if a == b { return 0; }
+    let mut ia: usize = 0;
+    let mut ib: usize = 0;
+    loop {
+        while ia < 4 && ((a >> ia as% u8) & 1) == 0 { ia = ia + 1; }
+        while ib < 4 && ((b >> ib as% u8) & 1) == 0 { ib = ib + 1; }
+        if ia >= 4 && ib >= 4 { return 0; }
+        if ia >= 4 { return -1; }
+        if ib >= 4 { return 1; }
+        if ia != ib {
+            return text.cmp(mem.str_bytes(mark_word(ia)), mem.str_bytes(mark_word(ib)));
+        }
+        ia = ia + 1;
+        ib = ib + 1;
+    }
+}
+
+fn cmp_member(a: &Member, b: &Member) -> i32 {
+    let cp = text.cmp(a.path.as_slice(), b.path.as_slice());
+    if cp != 0 { return cp; }
+    let na = a.instances.rows();
+    let nb = b.instances.rows();
+    let nm = if na < nb then na else nb;
+    for k in 0..nm {
+        let ci = text.cmp(a.instances.row(k), b.instances.row(k));
+        if ci != 0 { return ci; }
+    }
+    if na != nb { return if na < nb then -1 else 1; }
+    let cf = text.cmp(a.file.as_slice(), b.file.as_slice());
+    if cf != 0 { return cf; }
+    if a.line != b.line { return if a.line < b.line then -1 else 1; }
+    return cmp_marks(a.marks, b.marks);
+}
+
+fn cmp_class(a: &Class, b: &Class) -> i32 {
+    let sa = a.saving();
+    let sb = b.saving();
+    if sa != sb { return if sb < sa then -1 else 1; }
+    if a.kind != b.kind { return if a.kind < b.kind then -1 else 1; }
+    let na = a.members.len();
+    let nb = b.members.len();
+    let nm = if na < nb then na else nb;
+    for k in 0..nm {
+        let cm = cmp_member(a.members.get_ref(k), b.members.get_ref(k));
+        if cm != 0 { return cm; }
+    }
+    return if na < nb then -1 else if na > nb then 1 else 0;
+}
+
+fn push_source_name(out: &mut vec.Vec<u8>, m: &model.Module, f: usize, gargs: &[u32], sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned) {
+    out.clear();
+    out.extend_from_slice(m.fn_path.row(f));
+    if gargs.len() == 0 { return; }
+    out.push(60);
+    let no_sc = [0u32, 0, 0, 0];
+    let mut k: usize = 0;
+    while k + 2 < gargs.len() {
+        if k > 0 { bytes.push_str(out, ", "); }
+        if gargs[k] == types.GA_TYPE {
+            diag_sigs.display(out, sg, ds, nm, &no_sc, gargs[k + 1]);
+        } else if gargs[k] == types.GA_VALUE {
+            bytes.push_u64(out, ((gargs[k + 1] as u64) << 32) | (gargs[k + 2] as u64));
+        } else {
+            out.push(95);
+        }
+        k = k + 3;
+    }
+    out.push(62);
+}
+
+fn lower_checked_program(lo: &mut lw.Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, mr: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64) -> (u8, vec.Vec<u8>) {
+    lw_sub.reset_run(lo, ds);
+    *module = model.Module.new();
+    let x = lw.In.{
+        tree: tree,
+        t: toks,
+        mate: cut.mate.as_slice(),
+        cut: cut,
+        set: set,
+        file: cut.file.as_slice(),
+        fl: fl,
+        md: md,
+        ds: ds,
+        nm: nm,
+        sg: sg,
+        nty: tc.nty.as_slice(),
+        loc: tc.loc.as_slice(),
+        fx: &tc.fx,
+        st: st,
+        cp: cp,
+        mr: mr,
+        kn: kn,
+        x86: x86,
+        target: target,
+        base: base,
+    };
+    module.target = target;
+    module.mode = model.MODE_DEBUG;
+    module.level = model.LEVEL_LOWERED;
+    lo.begin_assembly();
+    lo.any_requires = lo.has_checked_requires(&x);
+    let mut seeds = vec.Vec::<u32>.new();
+    {
+        let ii = lw.inst_in(&x, &lo.bk);
+        for d in 0..ds.decls() {
+            let dk = ds.kind.as_slice()[d];
+            if dk != decls.DK_FN && dk != decls.DK_METHOD { continue; }
+            if (ds.flags.as_slice()[d] & decls.F_DISPATCH) != 0 { continue; }
+            if (sg.sflags.as_slice()[d] & sigs.SF_ABI_INTRINSIC) != 0 { continue; }
+            let it = ds.item.as_slice()[d];
+            if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { continue; }
+            let bfl = tc.fx.body.as_slice()[d];
+            if (bfl & tc_facts.B_CHECKED) == 0 || (bfl & tc_facts.B_ERROR) != 0 { continue; }
+            if !typeck.is_body(sg, ds, tree, d, x86) { continue; }
+            let (par, own) = ii.gens(d as% u32);
+            if par + own == 0 { seeds.push(d as% u32); }
+        }
+    }
+    let none = vec.Vec::<u32>.new();
+    for i in 0..seeds.len() {
+        let _ = lo.inst_job(seeds.as_slice()[i], none.as_slice(), NONE);
+    }
+    lo.static_list(&x);
+    let mut ok = lo.end_assembly();
+    let mut j: usize = 0;
+    let mut reach_known = true;
+    while ok {
+        while ok && j < lo.jobs.len() {
+            if !lo.lower_job(&x, module, j) {
+                ok = false;
+                break;
+            }
+            lo.look_up(&x, j);
+            if lo.state == lw.S_INTERNAL {
+                ok = false;
+                break;
+            }
+            j = j + 1;
+        }
+        if !ok { break; }
+        if !lo.reach_jobs(&x) { reach_known = false; }
+        if j == lo.jobs.len() { break; }
+    }
+    if ok && !reach_known && lo.run_why == 0 { lo.run_why = lw.U_INST_FEATURES; }
+    if ok {
+        lo.begin_assembly();
+        lo.assemble(&x, module);
+        ok = lo.end_assembly();
+    }
+    let mut msg = vec.Vec::<u8>.new();
+    if !ok {
+        if lo.state == lw.S_INTERNAL {
+            msg.extend_from_slice(lo.err_msg.as_slice());
+            return (REP_INTERNAL, msg);
+        }
+        if lo.err_msg.len() > 0 {
+            msg.extend_from_slice(lo.err_msg.as_slice());
+        } else {
+            bytes.push_str(&mut msg, lw.why_text(if lo.run_why != 0 then lo.run_why else lw.U_FORM));
+        }
+        return (REP_UNSUPPORTED, msg);
+    }
+    if lo.run_why != 0 {
+        bytes.push_str(&mut msg, lw.why_text(lo.run_why));
+        return (REP_UNSUPPORTED, msg);
+    }
+    for k in 0..lo.jobs.len() {
+        if lo.jobs.done.as_slice()[k] == lw_job_st.D_REFUSED {
+            bytes.push_str(&mut msg, lw.why_text(lo.jobs.why.as_slice()[k]));
+            return (REP_UNSUPPORTED, msg);
+        }
+    }
+    for s in 0..lo.jobs.m_static.len() {
+        if lo.jobs.m_static.as_slice()[s] != 0 {
+            bytes.push_str(&mut msg, lw.why_text(lo.jobs.m_static.as_slice()[s]));
+            return (REP_UNSUPPORTED, msg);
+        }
+    }
+    return (REP_OK, msg);
+}
+
+// Sorts `xs` ascending and drops repeated values.
+fn sort_unique(xs: &mut vec.Vec<u32>) {
+    let ord = sort.sort_perm(xs.as_slice());
+    let mut out = vec.Vec::<u32>.with_capacity(xs.len());
+    for k in 0..ord.len() {
+        let v = xs.as_slice()[ord.as_slice()[k] as usize];
+        if out.len() == 0 || out.as_slice()[out.len() - 1] != v { out.push(v); }
+    }
+    *xs = out;
+}
+
+fn forms_differ(kind: u8, ex: &ragged.Ragged<u8>, up_has: &[bool], up: &ragged.Ragged<u8>, i: usize, j: usize) -> bool {
+    if kind == KIND_EXACT {
+        return !ex.row(i).eq(ex.row(j));
+    }
+    let ha = up_has[i];
+    let hb = up_has[j];
+    if ha != hb { return true; }
+    if !ha { return false; }
+    return !up.row(i).eq(up.row(j));
+}
+
+pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &diag_out.FileTable, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: bkinds.BKinds, mr: &mir.Mir, x86: bool, target: u32, base: u64, opts: Options) -> Outcome {
+    let kn = lw_known.build(fl, md, ds, nm, tc);
+    let spare = tc_traits.new(sg, ds, fl, md, nm);
+    let tq = mem.replace(&mut tc.tq, spare);
+    let mut lo = lw.new(tq, bk, ds, sg.cx.tab.len());
+    lo.adopt(&mut sg.cx.tab);
+    let mut m = model.Module.new();
+    let (status, msg) = lower_checked_program(&mut lo, &mut m, sg, ds, fl, md, nm, set, toks, cut, tree, tc, st, cp, mr, &kn, x86, target, base);
+    lo.adopt(&mut sg.cx.tab);
+    mem.swap(&mut tc.tq, &mut lo.tq);
+    if status != REP_OK {
+        return Outcome.{ status: status, msg: msg, report: empty_report(opts.min_size) };
+    }
+    let remap = canon.canon_remap(&mut m);
+    let nf = m.fns();
+    let mut fn_job = col.filled(nf, NONE);
+    let lim = if lo.jobs.m_job.len() < remap.len() then lo.jobs.m_job.len() else remap.len();
+    for old_f in 0..lim {
+        let new_f = remap.as_slice()[old_f] as usize;
+        if new_f < nf {
+            fn_job.as_mut_slice()[new_f] = lo.jobs.m_job.as_slice()[old_f];
+        }
+    }
+
+    let mut callees = form.empty_callees();
+    callees.self_ty = col.filled(nf, NONE);
+    callees.impl_args = col.filled(nf, 0u32);
+    let mut u_func = vec.Vec::<u32>.new();
+    let mut u_decl = vec.Vec::<u32>.new();
+    let mut u_job = vec.Vec::<u32>.new();
+    let mut u_builtin = vec.Vec::<bool>.new();
+    let mut u_test = vec.Vec::<bool>.new();
+    let mut u_self = vec.Vec::<u32>.new();
+    let mut lbuf = vec.Vec::<u8>.new();
+    for f in 0..nf {
+        lbuf.clear();
+        if m.fn_inst.row(f).len() != 1 || (m.fn_flags.as_slice()[f] & model.F_UNBUILT) != 0 {
+            callees.label.end_row();
+            continue;
+        }
+        let j = fn_job.as_slice()[f];
+        if j == NONE || lo.jobs.kind.as_slice()[j as usize] == lw_job_st.J_GLUE {
+            callees.label.end_row();
+            continue;
+        }
+        let decl = lo.jobs.decl.as_slice()[j as usize];
+        let du = decl as usize;
+        if du >= ds.decls() || (ds.flags.as_slice()[du] & decls.F_DISPATCH) != 0 {
+            callees.label.end_row();
+            continue;
+        }
+        let st_ty = self_type(sg, ds, &m, f, decl);
+        if st_ty != NONE && method_label(sg, ds, md, nm, decl, &mut lbuf) {
+            let imp = ds.parent.as_slice()[du];
+            let np = if imp != NONE && (imp as usize) + 1 < sg.cx.gens.lo.len() then sg.cx.gens.lo.as_slice()[imp as usize + 1] - sg.cx.gens.lo.as_slice()[imp as usize] else 0u32;
+            callees.self_ty.as_mut_slice()[f] = st_ty;
+            callees.impl_args.as_mut_slice()[f] = np;
+            callees.label.push_row(lbuf.as_slice());
+        } else {
+            callees.label.end_row();
+        }
+        if !m.has_body(f) { continue; }
+        u_func.push(f as% u32);
+        u_decl.push(decl);
+        u_job.push(j);
+        u_builtin.push(dup_consts.is_builtin_decl(ds, md, fl, decl));
+        u_test.push((ds.flags.as_slice()[du] & decls.F_TEST) != 0);
+        u_self.push(st_ty);
+    }
+
+    let fenv = form.env();
+    callees.same = form.same_code_in(&fenv, &m, u_func.as_slice());
+
+    let mut self_map = umap.Map.new();
+    let mut views = vec.Vec::<form.SelfTypes>.new();
+    for i in 0..u_self.len() {
+        let t = u_self.as_slice()[i];
+        if t != NONE && self_map.get(t as u64) == NONE {
+            let idx = views.len() as% u32;
+            let _ = self_map.insert(t as u64, idx);
+            views.push(form.SelfTypes.new(&m, t));
+        }
+    }
+
+    let nu = u_func.len();
+    let plain = form.no_self_types();
+    let mut ex_text = ragged.Ragged::<u8>.new();
+    let mut ex_size = vec.Vec::<u32>.with_capacity(nu);
+    let mut up_has = vec.Vec::<bool>.with_capacity(nu);
+    let mut up_text = ragged.Ragged::<u8>.new();
+    for i in 0..nu {
+        let f = u_func.as_slice()[i];
+        match form.form_in(&fenv, &m, f, &plain, &callees) {
+            Option.Some(fm) => {
+                ex_text.push_row(fm.text.as_slice());
+                ex_size.push(fm.size);
+            }
+            Option.None => {
+                ex_text.end_row();
+                ex_size.push(0);
+            }
+        }
+        let st_ty = u_self.as_slice()[i];
+        let v_idx = if st_ty != NONE then self_map.get(st_ty as u64) else NONE;
+        if v_idx != NONE {
+            match form.form_in(&fenv, &m, f, views.get_ref(v_idx as usize), &callees) {
+                Option.Some(uf) => {
+                    up_has.push(true);
+                    up_text.push_row(uf.text.as_slice());
+                }
+                Option.None => {
+                    up_has.push(false);
+                    up_text.end_row();
+                }
+            }
+        } else {
+            up_has.push(false);
+            up_text.end_row();
+        }
+    }
+
+    // Index generic unit instances by decl so conflict checks run over each decl's slice.
+    let mut gen_decls = vec.Vec::<u32>.new();
+    let mut gen_units = vec.Vec::<u32>.new();
+    for i in 0..nu {
+        if m.fn_targ.row(u_func.as_slice()[i] as usize).len() > 0 {
+            gen_decls.push(u_decl.as_slice()[i]);
+            gen_units.push(i as% u32);
+        }
+    }
+    let gp = sort.sort_perm(gen_decls.as_slice());
+    let mut g_decl_key = vec.Vec::<u32>.new();
+    let mut g_lo = vec.Vec::<u32>.new();
+    let mut g_hi = vec.Vec::<u32>.new();
+    let mut g_list = vec.Vec::<u32>.with_capacity(gp.len());
+    let mut gk: usize = 0;
+    while gk < gp.len() {
+        let d = gen_decls.as_slice()[gp.as_slice()[gk] as usize];
+        let start = g_list.len() as% u32;
+        while gk < gp.len() && gen_decls.as_slice()[gp.as_slice()[gk] as usize] == d {
+            g_list.push(gen_units.as_slice()[gp.as_slice()[gk] as usize]);
+            gk = gk + 1;
+        }
+        g_decl_key.push(d);
+        g_lo.push(start);
+        g_hi.push(g_list.len() as% u32);
+    }
+
+    let mut kept = vec.Vec::<u32>.new();
+    for i in 0..nu {
+        if !u_test.as_slice()[i] && ex_size.as_slice()[i] >= opts.min_size {
+            kept.push(i as% u32);
+        }
+    }
+
+    // Found classes keyed by `(kind, sorted decls)` -> `(max size, unit indices)`.
+    let mut f_kind = vec.Vec::<u8>.new();
+    let mut f_decls = ragged.Ragged::<u32>.new();
+    let mut f_size = vec.Vec::<u32>.new();
+    let mut f_units = vec.Vec::<vec.Vec<u32>>.new();
+    let mut grp_u = vec.Vec::<u32>.new();
+    let mut grp_d = vec.Vec::<u32>.new();
+    let mut drop_d = vec.Vec::<bool>.new();
+    let mut self_set = vec.Vec::<u32>.new();
+
+    for pass in 0..2usize {
+        let kind: u8 = if pass == 0 then KIND_EXACT else KIND_SELF;
+        let mut hashes = vec.Vec::<u64>.with_capacity(kept.len());
+        for p in 0..kept.len() {
+            let ui = kept.as_slice()[p] as usize;
+            if kind == KIND_EXACT {
+                hashes.push(form.hash_bytes(ex_text.row(ui)));
+            } else if up_has.as_slice()[ui] {
+                hashes.push(form.hash_bytes(up_text.row(ui)));
+            } else {
+                hashes.push(0);
+            }
+        }
+        let hidx = hindex.HashIndex.build(hashes.as_slice());
+        let mut used = col.filled(kept.len(), false);
+        for p in 0..kept.len() {
+            let ui = kept.as_slice()[p] as usize;
+            if used.as_slice()[p] || (kind == KIND_SELF && !up_has.as_slice()[ui]) { continue; }
+            grp_u.clear();
+            let h = hashes.as_slice()[p];
+            let target_row = if kind == KIND_EXACT then ex_text.row(ui) else up_text.row(ui);
+            let mut cand = hidx.probe(h);
+            while cand != NONE {
+                let cq = cand as usize;
+                let uj = kept.as_slice()[cq] as usize;
+                let ok_row = if kind == KIND_EXACT then ex_text.row(uj).eq(target_row) else (up_has.as_slice()[uj] && up_text.row(uj).eq(target_row));
+                if !used.as_slice()[cq] && ok_row {
+                    used.as_mut_slice()[cq] = true;
+                    grp_u.push(uj as% u32);
+                }
+                cand = hidx.probe_after(h, cand);
+            }
+            if grp_u.len() < 2 { continue; }
+
+            grp_d.clear();
+            for q in 0..grp_u.len() {
+                grp_d.push(u_decl.as_slice()[grp_u.as_slice()[q] as usize]);
+            }
+            sort_unique(&mut grp_d);
+            if grp_d.len() < 2 { continue; }
+
+            drop_d.clear();
+            for _ in 0..grp_d.len() { drop_d.push(false); }
+            for a in 0..grp_d.len() {
+                let da = grp_d.as_slice()[a];
+                let pa = search.lower_bound(g_decl_key.as_slice(), da);
+                if pa >= g_decl_key.len() || g_decl_key.as_slice()[pa] != da { continue; }
+                let alo = g_lo.as_slice()[pa] as usize;
+                let ahi = g_hi.as_slice()[pa] as usize;
+                for b in a + 1..grp_d.len() {
+                    let db = grp_d.as_slice()[b];
+                    let pb = search.lower_bound(g_decl_key.as_slice(), db);
+                    if pb >= g_decl_key.len() || g_decl_key.as_slice()[pb] != db { continue; }
+                    let blo = g_lo.as_slice()[pb] as usize;
+                    let bhi = g_hi.as_slice()[pb] as usize;
+                    let mut bad = false;
+                    let mut x = alo;
+                    while x < ahi && !bad {
+                        let ux = g_list.as_slice()[x] as usize;
+                        let fx = u_func.as_slice()[ux] as usize;
+                        let mut y = blo;
+                        while y < bhi {
+                            let uy = g_list.as_slice()[y] as usize;
+                            let fy = u_func.as_slice()[uy] as usize;
+                            if same_targs(&m, fx, fy) && forms_differ(kind, &ex_text, up_has.as_slice(), &up_text, ux, uy) {
+                                bad = true;
+                                break;
+                            }
+                            y = y + 1;
+                        }
+                        x = x + 1;
+                    }
+                    if bad {
+                        drop_d.as_mut_slice()[a] = true;
+                        drop_d.as_mut_slice()[b] = true;
+                    }
+                }
+            }
+
+            let mut uw: usize = 0;
+            for q in 0..grp_u.len() {
+                let uq = grp_u.as_slice()[q];
+                let d = u_decl.as_slice()[uq as usize];
+                let pos = search.lower_bound(grp_d.as_slice(), d);
+                if !drop_d.as_slice()[pos] {
+                    grp_u.as_mut_slice()[uw] = uq;
+                    uw = uw + 1;
+                }
+            }
+            grp_u.truncate(uw);
+
+            grp_d.clear();
+            for q in 0..grp_u.len() {
+                grp_d.push(u_decl.as_slice()[grp_u.as_slice()[q] as usize]);
+            }
+            sort_unique(&mut grp_d);
+            if grp_d.len() < 2 { continue; }
+
+            if kind == KIND_SELF {
+                self_set.clear();
+                for q in 0..grp_u.len() {
+                    let st_t = u_self.as_slice()[grp_u.as_slice()[q] as usize];
+                    if st_t != NONE { self_set.push(st_t); }
+                }
+                sort_unique(&mut self_set);
+                if self_set.len() < 2 { continue; }
+            }
+
+            let mut any_non_builtin = opts.all;
+            if !any_non_builtin {
+                for q in 0..grp_u.len() {
+                    if !u_builtin.as_slice()[grp_u.as_slice()[q] as usize] {
+                        any_non_builtin = true;
+                    }
+                }
+            }
+            if !any_non_builtin { continue; }
+
+            let sz = ex_size.as_slice()[grp_u.as_slice()[0] as usize];
+            let mut slot = f_kind.len();
+            for s in 0..f_kind.len() {
+                if f_kind.as_slice()[s] == kind && f_decls.row(s).eq(grp_d.as_slice()) {
+                    slot = s;
+                    break;
+                }
+            }
+            if slot == f_kind.len() {
+                f_kind.push(kind);
+                f_decls.push_row(grp_d.as_slice());
+                f_size.push(sz);
+                let mut uv = vec.Vec::<u32>.with_capacity(grp_u.len());
+                uv.extend_from_slice(grp_u.as_slice());
+                f_units.push(uv);
+            } else {
+                if sz > f_size.as_slice()[slot] { f_size.as_mut_slice()[slot] = sz; }
+                f_units.get_mut(slot).extend_from_slice(grp_u.as_slice());
+            }
+        }
+    }
+
+    let pl = dup_consts.Places.build(fl, ft, set);
+    let mut raw_classes = vec.Vec::<Class>.with_capacity(f_kind.len());
+    let mut sname = vec.Vec::<u8>.new();
+    for s in 0..f_kind.len() {
+        let us = f_units.get_ref(s).as_slice();
+        let decls_s = f_decls.row(s);
+        let mut raw_mems = vec.Vec::<Member>.with_capacity(decls_s.len());
+        for d_idx in 0..decls_s.len() {
+            let decl = decls_s[d_idx];
+            let du = decl as usize;
+            if du >= ds.decls() { continue; }
+            let mut first_u = NONE;
+            let mut inst_raw = ragged.Ragged::<u8>.new();
+            for q in 0..us.len() {
+                let uq = us[q] as usize;
+                if u_decl.as_slice()[uq] != decl { continue; }
+                if first_u == NONE { first_u = uq as% u32; }
+                let fq = u_func.as_slice()[uq] as usize;
+                if m.fn_targ.row(fq).len() > 0 {
+                    let jq = u_job.as_slice()[uq];
+                    push_source_name(&mut sname, &m, fq, lo.keys.args_of(jq), sg, ds, nm);
+                    inst_raw.push_row(sname.as_slice());
+                }
+            }
+            if first_u == NONE { continue; }
+            let f0 = u_func.as_slice()[first_u as usize] as usize;
+            let mut path = vec.Vec::<u8>.new();
+            path.extend_from_slice(m.fn_path.row(f0));
+            let iord = text.sorted(inst_raw.rows(), fn(a: u32, b: u32) -> bool {
+                return text.cmp(inst_raw.row(a as usize), inst_raw.row(b as usize)) < 0;
+            });
+            let mut inst_sorted = ragged.Ragged::<u8>.new();
+            for q in 0..iord.len() {
+                let row = inst_raw.row(iord.as_slice()[q] as usize);
+                if q == 0 || !inst_raw.row(iord.as_slice()[q - 1] as usize).eq(row) {
+                    inst_sorted.push_row(row);
+                }
+            }
+            let (file, line) = pl.locate(dup_consts.decl_file(ds, md, decl), ds.off.as_slice()[du]);
+            let df = ds.flags.as_slice()[du];
+            let mut marks: u8 = 0;
+            if (df & decls.F_PUB) != 0 { marks = marks | MARK_PUB; }
+            if (df & decls.F_TRAIT_IMPL) != 0 { marks = marks | MARK_TRAIT_IMPL; }
+            if (df & decls.F_EXTERN_EXPORT) != 0 { marks = marks | MARK_EXPORT; }
+            if (m.fn_flags.as_slice()[f0] & model.F_KNOWN) != 0 { marks = marks | MARK_KNOWN; }
+            raw_mems.push(Member.{ path: path, instances: inst_sorted, file: file, line: line, marks: marks });
+        }
+        let mord = text.sorted(raw_mems.len(), fn(a: u32, b: u32) -> bool {
+            return cmp_member(raw_mems.get_ref(a as usize), raw_mems.get_ref(b as usize)) < 0;
+        });
+        let mut members = vec.Vec::<Member>.with_capacity(raw_mems.len());
+        for q in 0..mord.len() {
+            members.push(mem.replace(raw_mems.get_mut(mord.as_slice()[q] as usize), Member.{
+                path: vec.Vec::<u8>.new(),
+                instances: ragged.Ragged::<u8>.new(),
+                file: vec.Vec::<u8>.new(),
+                line: 0,
+                marks: 0,
+            }));
+        }
+        raw_classes.push(Class.{ kind: f_kind.as_slice()[s], size: f_size.as_slice()[s], members: members });
+    }
+
+    let cord = text.sorted(raw_classes.len(), fn(a: u32, b: u32) -> bool {
+        return cmp_class(raw_classes.get_ref(a as usize), raw_classes.get_ref(b as usize)) < 0;
+    });
+    let mut classes = vec.Vec::<Class>.with_capacity(raw_classes.len());
+    for q in 0..cord.len() {
+        classes.push(mem.replace(raw_classes.get_mut(cord.as_slice()[q] as usize), Class.{
+            kind: 0,
+            size: 0,
+            members: vec.Vec::<Member>.new(),
+        }));
+    }
+
+    let (consts, aliases) = dup_consts.collect_consts(&pl, sg, ds, md, fl, nm, toks, tc, opts.all);
+    let rep = Report.{
+        compared: kept.len(),
+        min_size: opts.min_size,
+        classes: classes,
+        consts: consts,
+        aliases: aliases,
+    };
+    return Outcome.{ status: REP_OK, msg: vec.Vec::<u8>.new(), report: rep };
+}

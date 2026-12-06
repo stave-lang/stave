@@ -1,0 +1,187 @@
+// Unit tests for `dup` and `dup_cmd`: Stage0 golden parity (`expected.txt`, `baseline.txt`),
+// `--all` built-in filtering, `--min-size`, const value formatting and truncation, `--json`
+// rendering, baseline parsing and ratchet verdicts, and CLI flag parsing.
+import bkinds;
+import captures;
+import diag;
+import diag_kinds;
+import diag_out;
+import dump;
+import dup;
+import dup_cmd;
+import dup_out;
+import holds;
+import kinds;
+import mb;
+import sigs;
+import stmts;
+import test_ir_build;
+import test_kit;
+import testgen;
+import text;
+import typeck;
+import ir.bytes;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const LIB_EMPTY: &str = "// Stand-in runtime.\n\n\n";
+const LIB_CORE: &str = "pub enum Option<T> { None, Some(T) }\n\npub trait Copy {}\n\npub trait Write {\n    fn write_str(&mut self, s: &str);\n}\n\npub trait Display {\n    fn fmt<W: Write>(&self, w: &mut W);\n}\n\nimpl Display for i32 {\n    fn fmt<W: Write>(&self, w: &mut W) {\n    }\n}\n\nimpl Display for str {\n    fn fmt<W: Write>(&self, w: &mut W) {\n        w.write_str(self);\n    }\n}\n";
+const LIB_IO: &str = "pub fn print(s: &str) {\n}\n";
+const LIB_STRING: &str = "import std.core;\n\npub struct String { len: usize }\n\nimpl core.Write for String {\n    fn write_str(&mut self, s: &str) {\n    }\n}\n";
+
+const GOLDEN_GEO: &str = "// Two types with the same methods: the same code up to `Self`.\nimport util;\n\nconst NONE: u32 = util.NONE;\n\npub struct Meters {\n    pub v: u32,\n}\n\npub struct Feet {\n    pub v: u32,\n}\n\npub trait Score {\n    fn score(&self) -> u32;\n}\n\nimpl Meters {\n    pub fn grow(&mut self, by: u32) -> u32 {\n        if by > 100u32 {\n            self.v = self.v +% 100u32;\n        } else {\n            self.v = self.v +% by;\n        }\n        return self.v;\n    }\n\n    // Below the size threshold: a getter.\n    pub fn get(&self) -> u32 {\n        return self.v;\n    }\n\n    pub fn bumped(&mut self) -> u32 {\n        return self.grow(1u32) +% self.grow(2u32);\n    }\n}\n\nimpl Feet {\n    pub fn grow(&mut self, by: u32) -> u32 {\n        if by > 100u32 {\n            self.v = self.v +% 100u32;\n        } else {\n            self.v = self.v +% by;\n        }\n        return self.v;\n    }\n\n    pub fn get(&self) -> u32 {\n        return self.v;\n    }\n\n    pub fn bumped(&mut self) -> u32 {\n        return self.grow(1u32) +% self.grow(2u32);\n    }\n}\n\n// Trait impls must exist once per type: reported, and marked.\nimpl Score for Meters {\n    fn score(&self) -> u32 {\n        let w = self.v *% 3u32;\n        return if w > 50u32 then w -% 50u32 else w +% 1u32;\n    }\n}\n\nimpl Score for Feet {\n    fn score(&self) -> u32 {\n        let w = self.v *% 3u32;\n        return if w > 50u32 then w -% 50u32 else w +% 1u32;\n    }\n}\n";
+
+const GOLDEN_MAIN: &str = "// The `stave dup` golden.\n\nimport geo;\nimport util;\n\nconst NONE: u32 = util.NONE;\nconst LIMIT: u32 = 1000;\n\n// A copy of `util.sum_mix` with other local names.\nfn checksum(xs: &[u32]) -> u32 {\n    let mut h: u32 = 0;\n    for i in 0..xs.len() {\n        h = h *% 31u32 +% xs[i];\n    }\n    return h;\n}\n\npub fn last_or<U: Copy>(ys: &[U], fallback: U) -> U {\n    if ys.len() == 0 {\n        return fallback;\n    }\n    return ys[ys.len() - 1];\n}\n\n// Closures are part of their fn: equal closures, equal fns.\nfn apply_a(x: u32) -> u32 {\n    let f = fn(y: u32) -> u32 { return y *% 3u32 +% 1u32; };\n    return f(f(x)) +% f(x);\n}\n\nfn apply_b(x: u32) -> u32 {\n    let g = fn(z: u32) -> u32 { return z *% 3u32 +% 1u32; };\n    return g(g(x)) +% g(x);\n}\n\nfn apply_c(x: u32) -> u32 {\n    let g = fn(z: u32) -> u32 { return z *% 3u32 +% 2u32; };\n    return g(g(x)) +% g(x);\n}\n\n// A call of itself is the same code in both.\nrec fn fact_a(n: u64) -> u64 {\n    return if n == 0u64 then 1u64 else n *% fact_a(n -% 1u64);\n}\n\nrec fn fact_b(k: u64) -> u64 {\n    return if k == 0u64 then 1u64 else k *% fact_b(k -% 1u64);\n}\n\nfn main() {\n    let xs: [u32; 3] = [1u32, 2u32, 3u32];\n    let a = checksum(&xs);\n    let b = last_or(&xs, 0u32);\n    let c = util.first_or(&xs, 0u32);\n    let bs: [u8; 2] = [1u8, 2u8];\n    let d = last_or(&bs, 0u8);\n    let e = util.size_plus::<u32>() + util.align_plus::<u32>();\n    let f = util.size_plus::<[u8; 3]>() + util.align_plus::<[u8; 3]>();\n    let mut m = geo.Meters.{ v: 1u32 };\n    let mut ft = geo.Feet.{ v: 2u32 };\n    let g = m.bumped() +% ft.bumped() +% m.get() +% ft.get();\n}\n";
+
+const GOLDEN_UTIL: &str = "// Helpers that other modules copy.\n\npub const NONE: u32 = 0xFFFF_FFFF;\npub const LIMIT: u32 = 1000;\n\n// The original of `main.checksum`: other names, the same code.\npub fn sum_mix(values: &[u32]) -> u32 {\n    let mut acc: u32 = 0;\n    for k in 0..values.len() {\n        acc = acc *% 31u32 +% values[k];\n    }\n    return acc;\n}\n\n// Another literal: not the same code.\npub fn sum_mix7(values: &[u32]) -> u32 {\n    let mut acc: u32 = 0;\n    for k in 0..values.len() {\n        acc = acc *% 7u32 +% values[k];\n    }\n    return acc;\n}\n\nfn helper_a(x: u32) -> u32 {\n    return x *% 3u32 +% 1u32;\n}\n\nfn helper_b(x: u32) -> u32 {\n    return x *% 5u32 +% 1u32;\n}\n\n// The same code but for the callee, whose code differs: not the same code.\npub fn scaled_a(x: u32) -> u32 {\n    let y = helper_a(x);\n    return y *% y +% helper_a(y);\n}\n\npub fn scaled_b(x: u32) -> u32 {\n    let y = helper_b(x);\n    return y *% y +% helper_b(y);\n}\n\nfn dbl_a(x: u32) -> u32 {\n    return x *% 2u32 +% x / 3u32;\n}\n\nfn dbl_b(x: u32) -> u32 {\n    return x *% 2u32 +% x / 3u32;\n}\n\n// Callees with the same code (`dbl_a`, `dbl_b`): the same code.\npub fn twice_a(x: u32) -> u32 {\n    let y = dbl_a(x);\n    return y *% y +% dbl_a(y);\n}\n\npub fn twice_b(x: u32) -> u32 {\n    let y = dbl_b(x);\n    return y *% y +% dbl_b(y);\n}\n\n// Independent statements in another order: not the same code.\npub fn order_a(p: &mut [u32; 2]) {\n    p[0] = 7u32;\n    p[1] = 9u32;\n    p[0] = p[0] +% p[1];\n}\n\npub fn order_b(p: &mut [u32; 2]) {\n    p[1] = 9u32;\n    p[0] = 7u32;\n    p[0] = p[0] +% p[1];\n}\n\npub fn first_or<T: Copy>(xs: &[T], d: T) -> T {\n    if xs.len() == 0 {\n        return d;\n    }\n    return xs[xs.len() - 1];\n}\n\n// The layout queries agree at `u32` and differ at `[u8; 3]`: not the same source fn.\npub fn size_plus<T>() -> usize {\n    return size_of::<T>() * 3 + size_of::<T>() / 2 + 1;\n}\n\npub fn align_plus<T>() -> usize {\n    return align_of::<T>() * 3 + align_of::<T>() / 2 + 1;\n}\n\nextern \"C\" fn ex_a(x: i32) -> i32 {\n    return x *% 3i32 +% x / 5i32 +% 11i32;\n}\n\nextern \"C\" fn ex_b(x: i32) -> i32 {\n    return x *% 3i32 +% x / 5i32 +% 11i32;\n}\n\ntest fn t_a() {\n    let v: [u32; 3] = [1u32, 2u32, 3u32];\n    let s = sum_mix(&v);\n    let t = sum_mix7(&v);\n}\n\ntest fn t_b() {\n    let v: [u32; 3] = [1u32, 2u32, 3u32];\n    let s = sum_mix(&v);\n    let t = sum_mix7(&v);\n}\n";
+
+const GOLDEN_HUMAN: &str = "class 1: up to Self, size 17, 2 fns, saves 17\n  src/geo.stv:39: geo.Feet.grow (pub)\n  src/geo.stv:19: geo.Meters.grow (pub)\nclass 2: exact, size 13, 2 fns, saves 13\n  src/main.stv:10: main.checksum\n  src/util.stv:7: util.sum_mix (pub)\nclass 3: exact, size 11, 2 fns, saves 11\n  src/main.stv:18: main.last_or<u32> (pub)\n  src/util.stv:75: util.first_or<u32> (pub)\nclass 4: up to Self, size 10, 2 fns, saves 10\n  src/geo.stv:66: geo.Feet.score (trait-impl)\n  src/geo.stv:59: geo.Meters.score (trait-impl)\nclass 5: exact, size 8, 2 fns, saves 8\n  src/main.stv:26: main.apply_a\n  src/main.stv:31: main.apply_b\nclass 6: exact, size 8, 2 fns, saves 8\n  src/main.stv:42: main.fact_a\n  src/main.stv:46: main.fact_b\nclass 7: exact, size 5, 2 fns, saves 5\n  src/util.stv:91: util.ex_a (export)\n  src/util.stv:95: util.ex_b (export)\nclass 8: exact, size 5, 2 fns, saves 5\n  src/util.stv:52: util.twice_a (pub)\n  src/util.stv:57: util.twice_b (pub)\nconst NONE: u32 = 4294967295: 3 modules\n  src/geo.stv:4: geo.NONE\n  src/main.stv:6: main.NONE\n  src/util.stv:3: util.NONE\nconst LIMIT: u32 = 1000: 2 modules\n  src/main.stv:7: main.LIMIT\n  src/util.stv:4: util.LIMIT\nalias of util.NONE: 2\n  src/geo.stv:4: geo.NONE\n  src/main.stv:6: main.NONE\ndup: 8 classes (6 exact, 2 up to Self) over 28 fns of size >= 5; 2 const groups, 2 aliases\n";
+
+const GOLDEN_BASELINE: &str = "# stave dup baseline: one class per line, `<form> <fn path>...` (contracts/cli.md `dup-gate`)\nexact main.apply_a main.apply_b\nexact main.checksum util.sum_mix\nexact main.fact_a main.fact_b\nexact main.last_or util.first_or\nexact util.ex_a util.ex_b\nexact util.twice_a util.twice_b\nself geo.Feet.grow geo.Meters.grow\nself geo.Feet.score geo.Meters.score\n";
+
+fn add_file(k: &mut test_kit.Kit, pkg: u32, module: &str, rel: &str, abs: &str, src: &str) {
+    let idx = k.fl.abs_path.len();
+    k.file(pkg, module, src);
+    *k.fl.rel_path.get_mut(idx) = string.String.from_str(rel);
+    *k.fl.abs_path.get_mut(idx) = string.String.from_str(abs);
+}
+
+// The stand-in std and runtime, std a dependency of package app. The kit cuts the dependency rows
+// by package in package order, so app's (the first package) comes first.
+fn add_standin_lib(k: &mut test_kit.Kit, app: u32, rt_extra: &str) {
+    let rt = k.package("runtime", true, false, true);
+    let std_p = k.package("std", true, false, true);
+    k.dep(app, "std", std_p);
+    k.dep(std_p, "runtime", rt);
+    add_file(k, rt, "empty", "empty.stv", "/lib/runtime/empty.stv", if mem.str_bytes(rt_extra).len() > 0 then rt_extra else LIB_EMPTY);
+    add_file(k, std_p, "core", "core.stv", "/lib/std/core.stv", LIB_CORE);
+    add_file(k, std_p, "io", "io.stv", "/lib/std/io.stv", LIB_IO);
+    add_file(k, std_p, "string", "string.stv", "/lib/std/string.stv", LIB_STRING);
+}
+
+fn run_dup_kit(k: test_kit.Kit, opts: dup.Options) -> dup.Report {
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    let _ = holds.holds_itself(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux-v2"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    tc.fx.name_errors(&o.rows, &o.ds, &o.toks, &o.tree);
+    testgen.check_tests(&mut d, &mut tc, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let typing = holds.typing_errors(&tc, &o.ds, &o.tree);
+    holds.alias_and_layout(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, typing.as_slice());
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let ft = diag_out.file_table(&o.fl, "/app");
+    let outc = dup.report(&mut sg, &o.ds, &o.fl, &ft, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, bk, &mr, true, bytes.target_row(mem.str_bytes("x86_64-linux-v2")), base, opts);
+    debug.assert(outc.status == dup.REP_OK, "dup.report succeeded");
+    let dup.Outcome.{ status: _, msg: _, report } = outc;
+    return report;
+}
+
+fn golden_kit(extra_src: &str, main_src: &str) -> test_kit.Kit {
+    let mut k = test_kit.kit();
+    let app = k.package("report", false, true, false);
+    add_standin_lib(&mut k, app, "");
+    if mem.str_bytes(extra_src).len() > 0 {
+        add_file(&mut k, app, "extra", "src/extra.stv", "/app/src/extra.stv", extra_src);
+    }
+    add_file(&mut k, app, "geo", "src/geo.stv", "/app/src/geo.stv", GOLDEN_GEO);
+    add_file(&mut k, app, "main", "src/main.stv", "/app/src/main.stv", main_src);
+    add_file(&mut k, app, "util", "src/util.stv", "/app/src/util.stv", GOLDEN_UTIL);
+    return k;
+}
+
+test fn golden_report_json_and_baseline_parity() {
+    let r = run_dup_kit(golden_kit("", GOLDEN_MAIN), dup.default_options());
+    let human = dup_out.render_human(&r);
+    debug.assert(human.as_slice().eq(mem.str_bytes(GOLDEN_HUMAN)), "human report matches Stage0 expected.txt byte-for-byte");
+
+    let btxt = dup_out.baseline_text(&r);
+    debug.assert(btxt.as_slice().eq(mem.str_bytes(GOLDEN_BASELINE)), "baseline_text matches Stage0 baseline.txt byte-for-byte");
+
+    let json = dup_out.render_json(&r);
+    debug.assert(test_ir_build.contains_str(json.as_slice(), "{\"kind\":\"class\",\"form\":\"self\",\"size\":17,\"saving\":17,\"members\":[{\"fn\":\"geo.Feet.grow\",\"instances\":[],\"file\":\"src/geo.stv\",\"line\":39,\"marks\":[\"pub\"]},{\"fn\":\"geo.Meters.grow\",\"instances\":[],\"file\":\"src/geo.stv\",\"line\":19,\"marks\":[\"pub\"]}]}\n"), "json self class");
+    debug.assert(test_ir_build.contains_str(json.as_slice(), "{\"kind\":\"class\",\"form\":\"exact\",\"size\":11,\"saving\":11,\"members\":[{\"fn\":\"main.last_or\",\"instances\":[\"main.last_or<u32>\"],\"file\":\"src/main.stv\",\"line\":18,\"marks\":[\"pub\"]},{\"fn\":\"util.first_or\",\"instances\":[\"util.first_or<u32>\"],\"file\":\"src/util.stv\",\"line\":75,\"marks\":[\"pub\"]}]}\n"), "json generic class");
+    debug.assert(test_ir_build.contains_str(json.as_slice(), "{\"kind\":\"const\",\"name\":\"NONE\",\"type\":\"u32\",\"value\":\"4294967295\",\"members\":["), "json const group");
+    debug.assert(test_ir_build.contains_str(json.as_slice(), "{\"kind\":\"alias\",\"of\":\"util.NONE\",\"members\":["), "json alias group");
+
+    let parsed = dup_out.parse_baseline(btxt.as_slice()).unwrap();
+    let v_ok = dup_out.check(&r, &parsed);
+    debug.assert(v_ok.new.rows() == 0 && v_ok.stale == 0, "baseline from same report passes cleanly");
+
+    // Planted new duplicate names callable `util.sum_mix` rather than private `main.checksum`.
+    let extra = "pub fn fold31(ws: &[u32]) -> u32 {\n    let mut r: u32 = 0;\n    for j in 0..ws.len() {\n        r = r *% 31u32 +% ws[j];\n    }\n    return r;\n}\n";
+    let r_planted = run_dup_kit(golden_kit(extra, GOLDEN_MAIN), dup.default_options());
+    let v_new = dup_out.check(&r_planted, &parsed);
+    debug.assert(v_new.new.rows() == 1 && v_new.stale == 0, "planted duplicate flagged");
+    let want_new = "src/extra.stv:1: new duplicate (exact, size 13): `extra.fold31` is the same code as `util.sum_mix` (src/util.stv:7): call it instead";
+    debug.assert(v_new.new.row(0).eq(mem.str_bytes(want_new)), "planted duplicate message matches Stage0");
+
+    // Removing a duplicate class passes with stale = 1 (ratchet).
+    let r_min1 = run_dup_kit(golden_kit("", GOLDEN_MAIN), dup.Options.{ all: false, min_size: 1 });
+    let min1_human = dup_out.render_human(&r_min1);
+    debug.assert(test_ir_build.contains_str(min1_human.as_slice(), "geo.Meters.get"), "min_size 1 includes getters");
+    debug.assert(!test_ir_build.contains_str(min1_human.as_slice(), "util.t_a"), "test fns excluded");
+    debug.assert(!test_ir_build.contains_str(min1_human.as_slice(), "util.size_plus"), "conflicting generic fns excluded");
+
+    let mut extra_base = vec.Vec::<u8>.new();
+    extra_base.extend_from_slice(btxt.as_slice());
+    bytes.push_str(&mut extra_base, "exact gone.alpha gone.beta\n");
+    let parsed_stale = dup_out.parse_baseline(extra_base.as_slice()).unwrap();
+    let v_stale = dup_out.check(&r, &parsed_stale);
+    debug.assert(v_stale.new.rows() == 0 && v_stale.stale == 1, "stale baseline class counted");
+}
+
+test fn all_flag_const_values_and_cli_parsing() {
+    let rt_dup = "pub const MAGIC: u32 = 42;\npub fn rt_a(x: u32) -> u32 {\n    let y = x *% 7u32 +% 3u32;\n    return if y > 10u32 then y -% 2u32 else y +% 9u32;\n}\npub fn rt_b(x: u32) -> u32 {\n    let y = x *% 7u32 +% 3u32;\n    return if y > 10u32 then y -% 2u32 else y +% 9u32;\n}\n";
+    let app_a = "import b;\npub const LONG: &str = \"01234567890123456789012345678901234567890123456789012345678901234567890123456789012345\";\npub const CASTED: u64 = b.SMALL as u64;\nfn main() {}\n";
+    let app_b = "pub const SMALL: u32 = 9;\npub const LONG: &str = \"01234567890123456789012345678901234567890123456789012345678901234567890123456789012345\";\n";
+
+    let mut k1 = test_kit.kit();
+    let app1 = k1.package("app", false, true, false);
+    add_standin_lib(&mut k1, app1, rt_dup);
+    add_file(&mut k1, app1, "b", "src/b.stv", "/app/src/b.stv", app_b);
+    add_file(&mut k1, app1, "main", "src/main.stv", "/app/src/main.stv", app_a);
+    let r_user = run_dup_kit(k1, dup.default_options());
+    let h_user = dup_out.render_human(&r_user);
+    debug.assert(!test_ir_build.contains_str(h_user.as_slice(), "runtime.empty.rt_a"), "builtin dup hidden without --all");
+    debug.assert(test_ir_build.contains_str(h_user.as_slice(), "...: 2 modules\n"), "long const value truncated at 80 bytes");
+    debug.assert(test_ir_build.contains_str(h_user.as_slice(), "alias of b.SMALL: 1\n"), "casted const alias detected");
+
+    let mut k2 = test_kit.kit();
+    let app2 = k2.package("app", false, true, false);
+    add_standin_lib(&mut k2, app2, rt_dup);
+    add_file(&mut k2, app2, "b", "src/b.stv", "/app/src/b.stv", app_b);
+    add_file(&mut k2, app2, "main", "src/main.stv", "/app/src/main.stv", app_a);
+    let r_all = run_dup_kit(k2, dup.Options.{ all: true, min_size: 5 });
+    let h_all = dup_out.render_human(&r_all);
+    debug.assert(test_ir_build.contains_str(h_all.as_slice(), "runtime/empty.stv:2: runtime.empty.rt_a (pub)"), "builtin dup shown with --all and <pkg>/<rel> path");
+
+    debug.assert(dup_out.parse_baseline(mem.str_bytes("bogus a.f b.g\n")).is_err(), "invalid form name rejected");
+    debug.assert(dup_out.parse_baseline(mem.str_bytes("exact only.one\n")).is_err(), "single path class rejected");
+
+    let mut args = dup_cmd.default_args();
+    let ok_help = dup_cmd.parse_slice(test_ir_build.opt_args(&["stage1", "dup", "--help"]).as_slice(), &mut args);
+    debug.assert(ok_help.is_ok() && ok_help.unwrap(), "--help returns Ok(true)");
+
+    let mut a2 = dup_cmd.default_args();
+    let ok_full = dup_cmd.parse_slice(test_ir_build.opt_args(&["stage1", "dup", "pkg", "--all", "--target=aarch64-linux", "--min-size", "3", "--baseline", "b.txt", "--compiler", "cpu"]).as_slice(), &mut a2);
+    debug.assert(ok_full.is_ok() && !ok_full.unwrap() && a2.all && a2.min_size == 3 && a2.has_baseline, "valid flags parsed");
+
+    let mut a3 = dup_cmd.default_args();
+    debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stage1", "dup", "--json", "--write-baseline", "x"]).as_slice(), &mut a3).is_err(), "mutually exclusive flags rejected");
+    let mut a4 = dup_cmd.default_args();
+    debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stage1", "dup", "--wat"]).as_slice(), &mut a4).is_err(), "unknown flag rejected");
+    let mut a5 = dup_cmd.default_args();
+    debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stage1", "dup", "--release"]).as_slice(), &mut a5).is_err(), "disallowed flag rejected");
+    let mut a6 = dup_cmd.default_args();
+    debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stage1", "dup", "p1", "p2"]).as_slice(), &mut a6).is_err(), "extra positional arg rejected");
+}

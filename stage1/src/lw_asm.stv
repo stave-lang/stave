@@ -22,7 +22,6 @@
 // a header, an ADT's fields) is in: a part not written leaves the module unassembled.
 import consteval;
 import decls;
-import diag_kinds;
 import lw;
 import lw_job_st;
 import modules;
@@ -1005,7 +1004,7 @@ impl lw.Lower {
             let dk = self.adt_decl_kind(x, d);
             if !self.going() { return; }
             path.clear();
-            diag_kinds.decl_path(&mut path, x.ds, x.md, x.nm, d);
+            decls.decl_path(&mut path, x.ds, x.md, x.nm, d);
             m.decl_id.push(d);
             m.decl_kind.push(if dk == decls.DK_ENUM then model.KIND_ENUM else model.KIND_STRUCT);
             m.decl_path.push_row(path.as_slice());
@@ -1278,7 +1277,7 @@ fn main_fn(x: &lw.In, m: &model.Module) -> u32 {
         if md == NONE { continue; }
         let d = x.ds.module_item(md, sym);
         if d == NONE || x.ds.kind.as_slice()[d as usize] != decls.DK_FN { return NONE; }
-        diag_kinds.decl_path(&mut path, x.ds, x.md, x.nm, d);
+        decls.decl_path(&mut path, x.ds, x.md, x.nm, d);
         break;
     }
     if path.len() == 0 { return NONE; }

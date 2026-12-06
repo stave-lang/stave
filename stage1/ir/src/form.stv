@@ -1,0 +1,512 @@
+// The duplicate form of a function (`form`): the text two functions of one canonical module share
+// exactly when their code is the same (`stave dup`, contracts/cli.md).
+//
+// - Header: param and return types, `needs`, `variadic`, and `altstack`; instance id, path, type
+//   args, site, link symbol, and `known` / `unbuilt` marks are omitted.
+// - Body: printed as `print` writes it, without `!row` site suffixes and with the site row passed
+//   to a site-recording runtime helper (`known.site_param`) spelled `site`.
+// - Callees: `@self` for the function itself, `@self.<k>` for its closures (whose bodies follow in
+//   closure order), `@Self.<label><args>` for methods of the same `Self` type under `SelfTypes`,
+//   and `@<instance>` of `Callees.same[g]` otherwise.
+import bytes;
+import features;
+import grammar;
+import known;
+import model;
+import print;
+import generated.ir_text_terminals;
+import prims.col;
+import prims.hindex;
+import prims.ragged;
+import prims.xxhash;
+import std.idx;
+import std.mem;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+// Reusable tables for `form_in` and `same_code_in`.
+pub struct Env {
+    g: grammar.Grammar,
+    sites: known.SiteIds,
+}
+
+pub fn env() -> Env {
+    let kt = known.Table.new();
+    return Env.{ g: grammar.Grammar.new(), sites: known.site_ids(&kt) };
+}
+
+// Per-function method metadata (`self_ty[f] != NONE` marks a method) and equal-form class
+// representatives (`same`, empty when none).
+pub struct Callees {
+    pub self_ty: vec.Vec<u32>,
+    pub label: ragged.Ragged<u8>,
+    pub impl_args: vec.Vec<u32>,
+    pub same: vec.Vec<u32>,
+}
+
+pub fn empty_callees() -> Callees {
+    return Callees.{
+        self_ty: vec.Vec::<u32>.new(),
+        label: ragged.Ragged::<u8>.new(),
+        impl_args: vec.Vec::<u32>.new(),
+        same: vec.Vec::<u32>.new(),
+    };
+}
+
+// The form of one function and its instruction + block count (closures included).
+pub struct Form {
+    pub text: vec.Vec<u8>,
+    pub size: u32,
+}
+
+// The spelling of every type of a module that contains `self_ty` (`row[t] == NONE`: `t<t>`).
+pub struct SelfTypes {
+    pub self_ty: u32,
+    pub row: vec.Vec<u32>,
+    pub text: ragged.Ragged<u8>,
+}
+
+impl SelfTypes {
+    // Iterative postorder over the key components of `m.types`, building each type's text after
+    // its components'.
+    pub fn new(m: &model.Module, self_ty: u32) -> SelfTypes {
+        let n = m.types.len();
+        let mut state = col.filled(n, 0u8);
+        let mut row = col.filled(n, NONE);
+        let mut text = ragged.Ragged::<u8>.new();
+        let mut stk_t = vec.Vec::<u32>.new();
+        let mut stk_r = vec.Vec::<bool>.new();
+        let mut kids = vec.Vec::<u32>.new();
+        let mut buf = vec.Vec::<u8>.new();
+        for root in 0..n {
+            if state.as_slice()[root] != 0 { continue; }
+            stk_t.push(root as% u32);
+            stk_r.push(false);
+            while stk_t.len() > 0 {
+                let top = stk_t.len() - 1;
+                let t = stk_t.as_slice()[top];
+                let ready = stk_r.as_slice()[top];
+                stk_t.truncate(top);
+                stk_r.truncate(top);
+                let ti = t as usize;
+                if ti >= n || state.as_slice()[ti] == 2 { continue; }
+                if !ready {
+                    state.as_mut_slice()[ti] = 1;
+                    stk_t.push(t);
+                    stk_r.push(true);
+                    m.types.kids(t, &mut kids);
+                    for k in 0..kids.len() {
+                        let c = kids.as_slice()[k];
+                        if (c as usize) < n && state.as_slice()[c as usize] == 0 {
+                            stk_t.push(c);
+                            stk_r.push(false);
+                        }
+                    }
+                    continue;
+                }
+                state.as_mut_slice()[ti] = 2;
+                if t == self_ty {
+                    let r = text.rows() as% u32;
+                    text.push_row(mem.str_bytes("Self"));
+                    row.as_mut_slice()[ti] = r;
+                    continue;
+                }
+                m.types.kids(t, &mut kids);
+                let mut has = false;
+                for k in 0..kids.len() {
+                    let c = kids.as_slice()[k];
+                    if (c as usize) < n && row.as_slice()[c as usize] != NONE { has = true; }
+                }
+                if has {
+                    buf.clear();
+                    buf.push(40);
+                    print.key_text_with(m, t, row.as_slice(), &text, &mut buf);
+                    buf.push(41);
+                    let r = text.rows() as% u32;
+                    text.push_row(buf.as_slice());
+                    row.as_mut_slice()[ti] = r;
+                }
+            }
+        }
+        return SelfTypes.{ self_ty: self_ty, row: row, text: text };
+    }
+}
+
+pub fn no_self_types() -> SelfTypes {
+    return SelfTypes.{
+        self_ty: NONE,
+        row: vec.Vec::<u32>.new(),
+        text: ragged.Ragged::<u8>.new(),
+    };
+}
+
+fn spell_ty(selfs: &SelfTypes, t: u32, o: &mut vec.Vec<u8>) {
+    if selfs.self_ty != NONE {
+        print.spell_ty(selfs.row.as_slice(), &selfs.text, t, o);
+    } else {
+        o.push(116);
+        bytes.push_u32(o, t);
+    }
+}
+
+fn spell_func(m: &model.Module, own: u32, selfs: &SelfTypes, callees: &Callees, f: u32, o: &mut vec.Vec<u8>) {
+    let fu = f as usize;
+    if fu >= m.fns() {
+        bytes.push_str(o, "@?");
+        return;
+    }
+    if f == own {
+        bytes.push_str(o, "@self");
+        return;
+    }
+    let oi = m.fn_inst.row(own as usize);
+    let gi = m.fn_inst.row(fu);
+    if gi.len() > oi.len() && gi[0..oi.len()].eq(oi) {
+        bytes.push_str(o, "@self");
+        for k in oi.len()..gi.len() {
+            o.push(46);
+            bytes.push_u32(o, gi[k]);
+        }
+        return;
+    }
+    if selfs.self_ty != NONE && fu < callees.self_ty.len() && callees.self_ty.as_slice()[fu] == selfs.self_ty {
+        bytes.push_str(o, "@Self.");
+        o.extend_from_slice(callees.label.row(fu));
+        let start = (callees.impl_args.as_slice()[fu] as usize) * 2;
+        let ta = m.fn_targ.row(fu);
+        if start < ta.len() {
+            o.push(60);
+            let mut k = start;
+            while k + 1 < ta.len() {
+                if k > start { o.push(44); }
+                if ta[k] == model.GARG_TYPE {
+                    spell_ty(selfs, ta[k + 1], o);
+                } else {
+                    let w = ta[k + 1] as usize;
+                    bytes.push_i128(o, m.wide.hi.as_slice()[w], m.wide.lo.as_slice()[w]);
+                }
+                k = k + 2;
+            }
+            o.push(62);
+        }
+        return;
+    }
+    let mut r = fu;
+    if fu < callees.same.len() {
+        let s = callees.same.as_slice()[fu] as usize;
+        if s < m.fns() { r = s; }
+    }
+    o.push(64);
+    print.push_inst(o, m.fn_inst.row(r));
+}
+
+fn push_opnd(m: &model.Module, own: u32, selfs: &SelfTypes, callees: &Callees, vlo: usize, nvals: usize, clo: usize, nconsts: usize, k: usize, o: &mut vec.Vec<u8>) {
+    let kind = m.opnd_kind.as_slice()[k];
+    let id = m.opnd_id.as_slice()[k];
+    if kind == model.O_VALUE {
+        if (id as usize) < nvals {
+            o.push(37);
+            bytes.push_u32(o, id);
+        } else {
+            bytes.push_str(o, "%?");
+        }
+    } else if kind == model.O_CONST {
+        if (id as usize) >= nconsts {
+            o.push(63);
+            return;
+        }
+        let c = clo + id as usize;
+        let ck = m.const_kind.as_slice()[c];
+        let bits = m.const_bits.as_slice()[c];
+        if ck == model.C_INT {
+            let w = bits as usize;
+            bytes.push_i128(o, m.wide.hi.as_slice()[w], m.wide.lo.as_slice()[w]);
+        } else {
+            if ck == model.C_BF16 { bytes.push_str(o, "bf16 "); }
+            bytes.push_str(o, "0x");
+            bytes.push_hex(o, bits, if ck == model.C_F32 then 8usize else if ck == model.C_F64 then 16usize else 4usize);
+        }
+    } else if kind == model.O_STR {
+        o.push(115);
+        bytes.push_u32(o, id);
+    } else if kind == model.O_FUNC {
+        spell_func(m, own, selfs, callees, id, o);
+    } else {
+        let _ = vlo;
+        spell_ty(selfs, id, o);
+    }
+}
+
+fn push_target(m: &model.Module, own: u32, selfs: &SelfTypes, callees: &Callees, nb: usize, vlo: usize, nvals: usize, clo: usize, nconsts: usize, t: usize, o: &mut vec.Vec<u8>) {
+    let blk = m.tgt_blk.as_slice()[t];
+    if (blk as usize) < nb {
+        o.push(98);
+        bytes.push_u32(o, blk);
+        o.push(40);
+    } else {
+        bytes.push_str(o, "b?(");
+    }
+    let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+    let n = m.tgt_opnd_n.as_slice()[t] as usize;
+    for k in ol..ol + n {
+        if k > ol { bytes.push_str(o, ", "); }
+        push_opnd(m, own, selfs, callees, vlo, nvals, clo, nconsts, k, o);
+    }
+    o.push(41);
+}
+
+fn push_body(env: &Env, m: &model.Module, own: u32, selfs: &SelfTypes, callees: &Callees, f: usize, o: &mut vec.Vec<u8>) -> u32 {
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    let vlo = m.fn_val_lo.as_slice()[f] as usize;
+    let nvals = m.fn_val_n.as_slice()[f] as usize;
+    let clo = m.fn_const_lo.as_slice()[f] as usize;
+    let nconsts = m.fn_const_n.as_slice()[f] as usize;
+    let mut nins: usize = 0;
+    for bi in 0..nb {
+        let b = blo + bi;
+        o.push(98);
+        bytes.push_u32(o, bi as% u32);
+        o.push(40);
+        let pv = m.blk_val_lo.as_slice()[b];
+        for j in 0..m.blk_param_n.as_slice()[b] {
+            if j > 0 { bytes.push_str(o, ", "); }
+            let vi = (pv + j) as usize;
+            if vi < nvals {
+                o.push(37);
+                bytes.push_u32(o, pv + j);
+                bytes.push_str(o, ": ");
+                spell_ty(selfs, m.val_ty.as_slice()[vlo + vi], o);
+            } else {
+                bytes.push_str(o, "%?: ?");
+            }
+        }
+        bytes.push_str(o, "):\n");
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let bn = m.blk_ins_n.as_slice()[b] as usize;
+        nins = nins + bn;
+        for i in il..il + bn {
+            bytes.push_str(o, "  ");
+            let r = m.ins_res.as_slice()[i];
+            if r != NONE {
+                o.push(37);
+                bytes.push_u32(o, r);
+                bytes.push_str(o, " = ");
+            }
+            let op = m.ins_op.as_slice()[i];
+            if op == ir_text_terminals.IR_T_INTR {
+                bytes.push_str(o, "intrinsic.");
+                let intr = m.ins_intr.as_slice()[i] as usize;
+                if intr < m.intr.rows() {
+                    o.extend_from_slice(m.intr.row(intr));
+                } else {
+                    o.push(63);
+                }
+            } else {
+                o.extend_from_slice(env.g.spell(op as u32));
+            }
+            let ty = m.ins_ty.as_slice()[i];
+            if ty == NONE {
+                bytes.push_str(o, " ()");
+            } else {
+                o.push(32);
+                spell_ty(selfs, ty, o);
+            }
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            let mut sp = NONE;
+            if op == ir_text_terminals.IR_T_KW_CALL && on > 0 && m.opnd_kind.as_slice()[ol] == model.O_FUNC {
+                let cal = m.opnd_id.as_slice()[ol] as usize;
+                if cal < m.fns() && (m.fn_flags.as_slice()[cal] & model.F_KNOWN) != 0 {
+                    sp = known.site_param(env.sites, m.fn_known.as_slice()[cal]);
+                }
+            }
+            for j in 0..on {
+                o.push(32);
+                if sp != NONE && j == (sp as usize) + 1 && m.opnd_kind.as_slice()[ol + j] == model.O_CONST {
+                    bytes.push_str(o, "site");
+                } else {
+                    push_opnd(m, own, selfs, callees, vlo, nvals, clo, nconsts, ol + j, o);
+                }
+            }
+            o.push(10);
+        }
+        bytes.push_str(o, "  ");
+        let tk = m.blk_tkind.as_slice()[b];
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        let top = m.blk_topnd.as_slice()[b];
+        if tk == model.TM_BR {
+            bytes.push_str(o, "br ");
+            push_target(m, own, selfs, callees, nb, vlo, nvals, clo, nconsts, tl, o);
+        } else if tk == model.TM_CBR {
+            bytes.push_str(o, "cbr ");
+            push_opnd(m, own, selfs, callees, vlo, nvals, clo, nconsts, top as usize, o);
+            o.push(32);
+            push_target(m, own, selfs, callees, nb, vlo, nvals, clo, nconsts, tl, o);
+            o.push(32);
+            push_target(m, own, selfs, callees, nb, vlo, nvals, clo, nconsts, tl + 1, o);
+        } else if tk == model.TM_SWITCH {
+            bytes.push_str(o, "switch ");
+            push_opnd(m, own, selfs, callees, vlo, nvals, clo, nconsts, top as usize, o);
+            for t in tl..tl + tn - 1 {
+                o.push(32);
+                let w = m.tgt_case.as_slice()[t] as usize;
+                bytes.push_i128(o, m.wide.hi.as_slice()[w], m.wide.lo.as_slice()[w]);
+                o.push(58);
+                push_target(m, own, selfs, callees, nb, vlo, nvals, clo, nconsts, t, o);
+            }
+            bytes.push_str(o, " _:");
+            push_target(m, own, selfs, callees, nb, vlo, nvals, clo, nconsts, tl + tn - 1, o);
+        } else if tk == model.TM_RET {
+            bytes.push_str(o, "ret");
+            if top != NONE {
+                o.push(32);
+                push_opnd(m, own, selfs, callees, vlo, nvals, clo, nconsts, top as usize, o);
+            }
+        } else {
+            bytes.push_str(o, "unreachable");
+        }
+        o.push(10);
+    }
+    let total = (nins as u64) + (nb as u64);
+    return if total > 0xffff_ffff then 0xffff_ffffu32 else total as% u32;
+}
+
+// The closures of `f`: functions after it whose instance id extends `f`'s by one number.
+pub fn closures_of(m: &model.Module, f: u32) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let fu = f as usize;
+    if fu >= m.fns() { return out; }
+    let own = m.fn_inst.row(fu);
+    let mut i = fu + 1;
+    while i < m.fns() {
+        let gi = m.fn_inst.row(i);
+        if gi.len() <= own.len() || !gi[0..own.len()].eq(own) { break; }
+        if gi.len() == own.len() + 1 && gi[own.len()] != model.UNCHECKED_ENTRY {
+            out.push(i as% u32);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn push_sig(m: &model.Module, selfs: &SelfTypes, f: usize, o: &mut vec.Vec<u8>) {
+    o.push(40);
+    let ps = m.fn_params.row(f);
+    for i in 0..ps.len() {
+        if i > 0 { bytes.push_str(o, ", "); }
+        spell_ty(selfs, ps[i], o);
+    }
+    o.push(41);
+    let ret = m.fn_ret.as_slice()[f];
+    if ret != NONE {
+        bytes.push_str(o, " -> ");
+        spell_ty(selfs, ret, o);
+    }
+}
+
+// The form of function `f` of canonical module `m` (`Option.None`: no body).
+pub fn form_in(env: &Env, m: &model.Module, f: u32, selfs: &SelfTypes, callees: &Callees) -> Option<Form> {
+    let fu = f as usize;
+    if fu >= m.fns() || !m.has_body(fu) { return Option.None; }
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "fn");
+    push_sig(m, selfs, fu, &mut o);
+    let feat = m.fn_feat.as_slice()[fu];
+    if features.maximal(feat) != 0 {
+        bytes.push_str(&mut o, " needs(");
+        print.push_features(&mut o, feat, ", ");
+        o.push(41);
+    }
+    let flags = m.fn_flags.as_slice()[fu];
+    if flags & model.F_VARIADIC != 0 { bytes.push_str(&mut o, " variadic"); }
+    if flags & model.F_ALTSTACK != 0 { bytes.push_str(&mut o, " altstack"); }
+    o.push(10);
+    let mut size = push_body(env, m, f, selfs, callees, fu, &mut o);
+    let cls = closures_of(m, f);
+    for idx in 0..cls.len() {
+        let cu = cls.as_slice()[idx] as usize;
+        if cu >= m.fns() { continue; }
+        let ci = m.fn_inst.row(cu);
+        let k = if ci.len() > 0 then ci[ci.len() - 1] else 0u32;
+        bytes.push_str(&mut o, "closure ");
+        bytes.push_u32(&mut o, k);
+        push_sig(m, selfs, cu, &mut o);
+        o.push(10);
+        if m.has_body(cu) {
+            let cs = push_body(env, m, f, selfs, callees, cu, &mut o);
+            let sum = (size as u64) + (cs as u64);
+            size = if sum > 0xffff_ffff then 0xffff_ffffu32 else sum as% u32;
+        }
+    }
+    return Option.Some(Form.{ text: o, size: size });
+}
+
+pub fn form(m: &model.Module, f: u32, selfs: &SelfTypes, callees: &Callees) -> Option<Form> {
+    let e = env();
+    return form_in(&e, m, f, selfs, callees);
+}
+
+pub fn hash_bytes(b: &[u8]) -> u64 {
+    return ((xxhash.hash32(b, 0) as u64) << 32) | (xxhash.hash32(b, 0x9e37_79b9) as u64);
+}
+
+// Least fixpoint of equal plain forms among `funcs`, spelling each callee by its class's first fn.
+pub fn same_code_in(env: &Env, m: &model.Module, funcs: &[u32]) -> vec.Vec<u32> {
+    let mut cx = empty_callees();
+    cx.same = col.iota(m.fns());
+    let plain = no_self_types();
+    loop {
+        let mut texts = ragged.Ragged::<u8>.new();
+        let mut has = vec.Vec::<bool>.with_capacity(funcs.len());
+        let mut hashes = vec.Vec::<u64>.with_capacity(funcs.len());
+        for i in 0..funcs.len() {
+            match form_in(env, m, funcs[i], &plain, &cx) {
+                Option.Some(fm) => {
+                    let b = fm.text.as_slice();
+                    hashes.push(hash_bytes(b));
+                    texts.push_row(b);
+                    has.push(true);
+                }
+                Option.None => {
+                    hashes.push(0);
+                    texts.end_row();
+                    has.push(false);
+                }
+            }
+        }
+        let idx = hindex.HashIndex.build(hashes.as_slice());
+        let mut next = vec.Vec::<u32>.with_capacity(cx.same.len());
+        next.extend_from_slice(cx.same.as_slice());
+        let mut changed = false;
+        for i in 0..funcs.len() {
+            if !has.as_slice()[i] { continue; }
+            let h = hashes.as_slice()[i];
+            let row = texts.row(i);
+            let mut cand = idx.probe(h);
+            let mut rep = funcs[i];
+            while cand != NONE {
+                let cu = cand as usize;
+                if has.as_slice()[cu] && texts.row(cu).eq(row) {
+                    rep = funcs[cu];
+                    break;
+                }
+                cand = idx.probe_after(h, cand);
+            }
+            let fu = funcs[i] as usize;
+            if next.as_slice()[fu] != rep {
+                next.as_mut_slice()[fu] = rep;
+                changed = true;
+            }
+        }
+        if !changed { return next; }
+        cx.same = next;
+    }
+}
+
+pub fn same_code(m: &model.Module, funcs: &[u32]) -> vec.Vec<u32> {
+    let e = env();
+    return same_code_in(&e, m, funcs);
+}

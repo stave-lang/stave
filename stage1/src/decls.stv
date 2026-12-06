@@ -1076,6 +1076,33 @@ pub fn span(ds: &Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.Sourc
     return modules.tok_span(lx, set, t, g);
 }
 
+// The dotted path of decl d (`main.Area`, `std.core.Copy`, `main.S.impl`).
+pub fn decl_path(out: &mut vec.Vec<u8>, ds: &Decls, md: &modules.Modules, nm: &intern.Interned, d: u32) {
+    let mut chain = vec.Vec::<u32>.new();
+    let mut x = d;
+    while x != NONE {
+        chain.push(x);
+        if ds.kind.as_slice()[x as usize] == DK_MODULE { break; }
+        x = ds.parent.as_slice()[x as usize];
+    }
+    let top = chain.as_slice()[chain.len() - 1];
+    let m = ds.module.as_slice()[top as usize];
+    let start = out.len();
+    if m != NONE { out.extend_from_slice(md.text(m as usize)); }
+    let mut j = chain.len();
+    while j > 0 {
+        j = j - 1;
+        let e = chain.as_slice()[j];
+        if ds.kind.as_slice()[e as usize] == DK_MODULE { continue; }
+        if out.len() > start { out.push(46); }
+        if ds.kind.as_slice()[e as usize] == DK_IMPL {
+            out.extend_from_slice(mem.str_bytes("impl"));
+        } else {
+            out.extend_from_slice(nm.tab.text(ds.name.as_slice()[e as usize] as usize));
+        }
+    }
+}
+
 // The member table, the enums by variant name, and E0105 for members of one parent named alike.
 fn members(ds: &mut Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, rows: &mut resdiag.Rows) {
     let mut keys = vec.Vec::<u64>.new();

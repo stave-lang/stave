@@ -1,0 +1,414 @@
+// The texts of a `stage1 dup` report (`dup`): the human report, `--json`, and the baseline; and
+// the `--baseline` gate: a baseline read back and the verdict on a report against it.
+import diag_out;
+import dup;
+import dup_consts;
+import text;
+import ir.bytes;
+import prims.col;
+import prims.ragged;
+import std.mem;
+import std.string;
+import std.vec;
+
+const BASELINE_HEAD: &str = "# stave dup baseline: one class per line, `<form> <fn path>...` (contracts/cli.md `dup-gate`)";
+
+pub struct Baseline {
+    pub kind: vec.Vec<u8>,
+    pub cls_lo: vec.Vec<u32>,
+    pub paths: ragged.Ragged<u8>,
+}
+
+pub struct Verdict {
+    pub new: ragged.Ragged<u8>,
+    pub stale: usize,
+}
+
+fn push_member_name(out: &mut vec.Vec<u8>, m: &dup.Member) {
+    if m.instances.rows() == 0 {
+        out.extend_from_slice(m.path.as_slice());
+        return;
+    }
+    for i in 0..m.instances.rows() {
+        if i > 0 { bytes.push_str(out, ", "); }
+        out.extend_from_slice(m.instances.row(i));
+    }
+}
+
+pub fn render_human(r: &dup.Report) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..r.classes.len() {
+        let c = r.classes.get_ref(i);
+        bytes.push_str(&mut out, "class ");
+        bytes.push_u64(&mut out, (i + 1) as u64);
+        bytes.push_str(&mut out, if c.kind == dup.KIND_EXACT then ": exact, size " else ": up to Self, size ");
+        bytes.push_u32(&mut out, c.size);
+        bytes.push_str(&mut out, ", ");
+        bytes.push_u64(&mut out, c.members.len() as u64);
+        bytes.push_str(&mut out, " fns, saves ");
+        bytes.push_u64(&mut out, c.saving());
+        out.push(10);
+        for j in 0..c.members.len() {
+            let m = c.members.get_ref(j);
+            bytes.push_str(&mut out, "  ");
+            out.extend_from_slice(m.file.as_slice());
+            out.push(58);
+            bytes.push_u32(&mut out, m.line);
+            bytes.push_str(&mut out, ": ");
+            push_member_name(&mut out, m);
+            if m.marks != 0 {
+                bytes.push_str(&mut out, " (");
+                let mut first = true;
+                for b in 0..4usize {
+                    if ((m.marks >> b as% u8) & 1) == 0 { continue; }
+                    if !first { bytes.push_str(&mut out, ", "); }
+                    bytes.push_str(&mut out, dup.mark_word(b));
+                    first = false;
+                }
+                out.push(41);
+            }
+            out.push(10);
+        }
+    }
+    for i in 0..r.consts.len() {
+        let g = r.consts.get_ref(i);
+        bytes.push_str(&mut out, "const ");
+        out.extend_from_slice(g.name.as_slice());
+        bytes.push_str(&mut out, ": ");
+        out.extend_from_slice(g.ty.as_slice());
+        bytes.push_str(&mut out, " = ");
+        let vb = g.value.as_slice();
+        if vb.len() > 80 {
+            let mut cut: usize = 77;
+            while cut > 0 && (vb[cut] & 0xc0) == 0x80 {
+                cut = cut - 1;
+            }
+            out.extend_from_slice(&vb[0..cut]);
+            bytes.push_str(&mut out, "...");
+        } else {
+            out.extend_from_slice(vb);
+        }
+        bytes.push_str(&mut out, ": ");
+        bytes.push_u64(&mut out, g.members.len() as u64);
+        bytes.push_str(&mut out, " modules\n");
+        for j in 0..g.members.len() {
+            let m = g.members.get_ref(j);
+            bytes.push_str(&mut out, "  ");
+            out.extend_from_slice(m.file.as_slice());
+            out.push(58);
+            bytes.push_u32(&mut out, m.line);
+            bytes.push_str(&mut out, ": ");
+            out.extend_from_slice(m.path.as_slice());
+            out.push(10);
+        }
+    }
+    for i in 0..r.aliases.len() {
+        let a = r.aliases.get_ref(i);
+        bytes.push_str(&mut out, "alias of ");
+        out.extend_from_slice(a.of.as_slice());
+        bytes.push_str(&mut out, ": ");
+        bytes.push_u64(&mut out, a.members.len() as u64);
+        out.push(10);
+        for j in 0..a.members.len() {
+            let m = a.members.get_ref(j);
+            bytes.push_str(&mut out, "  ");
+            out.extend_from_slice(m.file.as_slice());
+            out.push(58);
+            bytes.push_u32(&mut out, m.line);
+            bytes.push_str(&mut out, ": ");
+            out.extend_from_slice(m.path.as_slice());
+            out.push(10);
+        }
+    }
+    let mut n_exact: usize = 0;
+    for i in 0..r.classes.len() {
+        if r.classes.get_ref(i).kind == dup.KIND_EXACT { n_exact = n_exact + 1; }
+    }
+    let mut n_alias: usize = 0;
+    for i in 0..r.aliases.len() {
+        n_alias = n_alias + r.aliases.get_ref(i).members.len();
+    }
+    bytes.push_str(&mut out, "dup: ");
+    bytes.push_u64(&mut out, r.classes.len() as u64);
+    bytes.push_str(&mut out, " classes (");
+    bytes.push_u64(&mut out, n_exact as u64);
+    bytes.push_str(&mut out, " exact, ");
+    bytes.push_u64(&mut out, (r.classes.len() - n_exact) as u64);
+    bytes.push_str(&mut out, " up to Self) over ");
+    bytes.push_u64(&mut out, r.compared as u64);
+    bytes.push_str(&mut out, " fns of size >= ");
+    bytes.push_u32(&mut out, r.min_size);
+    bytes.push_str(&mut out, "; ");
+    bytes.push_u64(&mut out, r.consts.len() as u64);
+    bytes.push_str(&mut out, " const groups, ");
+    bytes.push_u64(&mut out, n_alias as u64);
+    bytes.push_str(&mut out, " aliases\n");
+    return out;
+}
+
+fn push_json_sites(out: &mut vec.Vec<u8>, xs: &[dup_consts.ConstSite]) {
+    out.push(91);
+    for i in 0..xs.len() {
+        if i > 0 { out.push(44); }
+        bytes.push_str(out, "{\"const\":");
+        diag_out.push_json_string(out, xs[i].path.as_slice());
+        bytes.push_str(out, ",\"file\":");
+        diag_out.push_json_string(out, xs[i].file.as_slice());
+        bytes.push_str(out, ",\"line\":");
+        bytes.push_u32(out, xs[i].line);
+        out.push(125);
+    }
+    out.push(93);
+}
+
+pub fn render_json(r: &dup.Report) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..r.classes.len() {
+        let c = r.classes.get_ref(i);
+        bytes.push_str(&mut out, "{\"kind\":\"class\",\"form\":\"");
+        bytes.push_str(&mut out, if c.kind == dup.KIND_EXACT then "exact" else "self");
+        bytes.push_str(&mut out, "\",\"size\":");
+        bytes.push_u32(&mut out, c.size);
+        bytes.push_str(&mut out, ",\"saving\":");
+        bytes.push_u64(&mut out, c.saving());
+        bytes.push_str(&mut out, ",\"members\":[");
+        for j in 0..c.members.len() {
+            if j > 0 { out.push(44); }
+            let m = c.members.get_ref(j);
+            bytes.push_str(&mut out, "{\"fn\":");
+            diag_out.push_json_string(&mut out, m.path.as_slice());
+            bytes.push_str(&mut out, ",\"instances\":[");
+            for k in 0..m.instances.rows() {
+                if k > 0 { out.push(44); }
+                diag_out.push_json_string(&mut out, m.instances.row(k));
+            }
+            bytes.push_str(&mut out, "],\"file\":");
+            diag_out.push_json_string(&mut out, m.file.as_slice());
+            bytes.push_str(&mut out, ",\"line\":");
+            bytes.push_u32(&mut out, m.line);
+            bytes.push_str(&mut out, ",\"marks\":[");
+            let mut first = true;
+            for b in 0..4usize {
+                if ((m.marks >> b as% u8) & 1) == 0 { continue; }
+                if !first { out.push(44); }
+                diag_out.push_json_string(&mut out, mem.str_bytes(dup.mark_word(b)));
+                first = false;
+            }
+            bytes.push_str(&mut out, "]}");
+        }
+        bytes.push_str(&mut out, "]}\n");
+    }
+    for i in 0..r.consts.len() {
+        let g = r.consts.get_ref(i);
+        bytes.push_str(&mut out, "{\"kind\":\"const\",\"name\":");
+        diag_out.push_json_string(&mut out, g.name.as_slice());
+        bytes.push_str(&mut out, ",\"type\":");
+        diag_out.push_json_string(&mut out, g.ty.as_slice());
+        bytes.push_str(&mut out, ",\"value\":");
+        diag_out.push_json_string(&mut out, g.value.as_slice());
+        bytes.push_str(&mut out, ",\"members\":");
+        push_json_sites(&mut out, g.members.as_slice());
+        bytes.push_str(&mut out, "}\n");
+    }
+    for i in 0..r.aliases.len() {
+        let a = r.aliases.get_ref(i);
+        bytes.push_str(&mut out, "{\"kind\":\"alias\",\"of\":");
+        diag_out.push_json_string(&mut out, a.of.as_slice());
+        bytes.push_str(&mut out, ",\"members\":");
+        push_json_sites(&mut out, a.members.as_slice());
+        bytes.push_str(&mut out, "}\n");
+    }
+    return out;
+}
+
+pub fn baseline_text(r: &dup.Report) -> vec.Vec<u8> {
+    let mut lines = ragged.Ragged::<u8>.new();
+    let mut buf = vec.Vec::<u8>.new();
+    for i in 0..r.classes.len() {
+        let c = r.classes.get_ref(i);
+        let pord = text.sorted(c.members.len(), fn(a: u32, b: u32) -> bool {
+            return text.cmp(c.members.get_ref(a as usize).path.as_slice(), c.members.get_ref(b as usize).path.as_slice()) < 0;
+        });
+        buf.clear();
+        bytes.push_str(&mut buf, if c.kind == dup.KIND_EXACT then "exact" else "self");
+        for k in 0..pord.len() {
+            let p = c.members.get_ref(pord.as_slice()[k] as usize).path.as_slice();
+            if k == 0 || !c.members.get_ref(pord.as_slice()[k - 1] as usize).path.as_slice().eq(p) {
+                buf.push(32);
+                buf.extend_from_slice(p);
+            }
+        }
+        lines.push_row(buf.as_slice());
+    }
+    let lord = text.sorted(lines.rows(), fn(a: u32, b: u32) -> bool {
+        return text.cmp(lines.row(a as usize), lines.row(b as usize)) < 0;
+    });
+    let mut out = vec.Vec::<u8>.new();
+    bytes.push_str(&mut out, BASELINE_HEAD);
+    out.push(10);
+    for i in 0..lord.len() {
+        let l = lines.row(lord.as_slice()[i] as usize);
+        if i == 0 || !lines.row(lord.as_slice()[i - 1] as usize).eq(l) {
+            out.extend_from_slice(l);
+            out.push(10);
+        }
+    }
+    return out;
+}
+
+pub fn parse_baseline(src: &[u8]) -> Result<Baseline, string.String> {
+    let mut kind = vec.Vec::<u8>.new();
+    let mut cls_lo = vec.Vec::<u32>.new();
+    let mut paths = ragged.Ragged::<u8>.new();
+    let mut words = ragged.Ragged::<u8>.new();
+    let n = src.len();
+    let mut at: usize = 0;
+    let mut line_no: usize = 0;
+    while at < n {
+        let mut end = at;
+        while end < n && src[end] != 10 { end = end + 1; }
+        let mut hi = end;
+        if hi > at && src[hi - 1] == 13 { hi = hi - 1; }
+        line_no = line_no + 1;
+        let mut lo = at;
+        at = if end < n then end + 1 else n;
+        while lo < hi && (src[lo] == 32 || (src[lo] >= 9 && src[lo] <= 13)) { lo = lo + 1; }
+        while hi > lo && (src[hi - 1] == 32 || (src[hi - 1] >= 9 && src[hi - 1] <= 13)) { hi = hi - 1; }
+        if lo == hi || src[lo] == 35 { continue; }
+        words = ragged.Ragged::<u8>.new();
+        let mut p = lo;
+        while p < hi {
+            while p < hi && (src[p] == 32 || (src[p] >= 9 && src[p] <= 13)) { p = p + 1; }
+            let ws = p;
+            while p < hi && !(src[p] == 32 || (src[p] >= 9 && src[p] <= 13)) { p = p + 1; }
+            if ws < p { words.push_row(&src[ws..p]); }
+        }
+        let w0 = words.row(0);
+        let mut k: u8 = 255;
+        if text.eq_str(w0, "exact") {
+            k = dup.KIND_EXACT;
+        } else if text.eq_str(w0, "self") {
+            k = dup.KIND_SELF;
+        } else {
+            return Result.Err(f"line {line_no}: expected `exact` or `self`");
+        }
+        if words.rows() < 3 {
+            return Result.Err(f"line {line_no}: a class has at least two fn paths");
+        }
+        let np = words.rows() - 1;
+        let word_ord = text.sorted(np, fn(a: u32, b: u32) -> bool {
+            return text.cmp(words.row(a as usize + 1), words.row(b as usize + 1)) < 0;
+        });
+        cls_lo.push(paths.rows() as% u32);
+        for q in 0..word_ord.len() {
+            let w = words.row(word_ord.as_slice()[q] as usize + 1);
+            if q == 0 || !words.row(word_ord.as_slice()[q - 1] as usize + 1).eq(w) {
+                paths.push_row(w);
+            }
+        }
+        kind.push(k);
+    }
+    cls_lo.push(paths.rows() as% u32);
+    return Result.Ok(Baseline.{ kind: kind, cls_lo: cls_lo, paths: paths });
+}
+
+fn baseline_has(b: &Baseline, cls: usize, path: &[u8]) -> bool {
+    let mut lo = b.cls_lo.as_slice()[cls] as usize;
+    let mut hi = b.cls_lo.as_slice()[cls + 1] as usize;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = text.cmp(b.paths.row(mid), path);
+        if c == 0 { return true; }
+        if c < 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    return false;
+}
+
+pub fn check(r: &dup.Report, b: &Baseline) -> Verdict {
+    let nb = b.kind.len();
+    let mut used = col.filled(nb, false);
+    let mut new_out = ragged.Ragged::<u8>.new();
+    let mut uniq = ragged.Ragged::<u8>.new();
+    let mut msg = vec.Vec::<u8>.new();
+    for i in 0..r.classes.len() {
+        let c = r.classes.get_ref(i);
+        let pord = text.sorted(c.members.len(), fn(x: u32, y: u32) -> bool {
+            return text.cmp(c.members.get_ref(x as usize).path.as_slice(), c.members.get_ref(y as usize).path.as_slice()) < 0;
+        });
+        uniq = ragged.Ragged::<u8>.new();
+        for q in 0..pord.len() {
+            let p = c.members.get_ref(pord.as_slice()[q] as usize).path.as_slice();
+            if q == 0 || !c.members.get_ref(pord.as_slice()[q - 1] as usize).path.as_slice().eq(p) {
+                uniq.push_row(p);
+            }
+        }
+        let mut has_best = false;
+        let mut best_k: usize = 0;
+        let mut best_n: usize = 0;
+        let mut covered = false;
+        for k in 0..nb {
+            if b.kind.as_slice()[k] != c.kind { continue; }
+            let mut common: usize = 0;
+            for q in 0..uniq.rows() {
+                if baseline_has(b, k, uniq.row(q)) { common = common + 1; }
+            }
+            if common == uniq.rows() { covered = true; }
+            if common >= 2 { used.as_mut_slice()[k] = true; }
+            if common > 0 && (!has_best || common > best_n) {
+                has_best = true;
+                best_k = k;
+                best_n = common;
+            }
+        }
+        if covered { continue; }
+
+        let mut ex_idx: usize = c.members.len();
+        for pass in 0..3usize {
+            if ex_idx < c.members.len() { break; }
+            for q in 0..c.members.len() {
+                let m = c.members.get_ref(q);
+                let is_old = has_best && baseline_has(b, best_k, m.path.as_slice());
+                let hit = if pass == 0 then (is_old && m.callable()) else if pass == 1 then is_old else m.callable();
+                if hit {
+                    ex_idx = q;
+                    break;
+                }
+            }
+        }
+        if ex_idx >= c.members.len() { ex_idx = 0; }
+        let existing = c.members.get_ref(ex_idx);
+        let how = if c.kind == dup.KIND_EXACT then "is the same code as" else "is the same code up to `Self` as";
+        let advice = if c.kind == dup.KIND_EXACT then "call it instead" else "write it once, generic over a trait the types implement";
+        for q in 0..c.members.len() {
+            let m = c.members.get_ref(q);
+            let is_old = has_best && baseline_has(b, best_k, m.path.as_slice());
+            if m.path.as_slice().eq(existing.path.as_slice()) || is_old { continue; }
+            msg.clear();
+            msg.extend_from_slice(m.file.as_slice());
+            msg.push(58);
+            bytes.push_u32(&mut msg, m.line);
+            bytes.push_str(&mut msg, ": new duplicate (");
+            bytes.push_str(&mut msg, if c.kind == dup.KIND_EXACT then "exact" else "self");
+            bytes.push_str(&mut msg, ", size ");
+            bytes.push_u32(&mut msg, c.size);
+            bytes.push_str(&mut msg, "): `");
+            push_member_name(&mut msg, m);
+            bytes.push_str(&mut msg, "` ");
+            bytes.push_str(&mut msg, how);
+            bytes.push_str(&mut msg, " `");
+            push_member_name(&mut msg, existing);
+            bytes.push_str(&mut msg, "` (");
+            msg.extend_from_slice(existing.file.as_slice());
+            msg.push(58);
+            bytes.push_u32(&mut msg, existing.line);
+            bytes.push_str(&mut msg, "): ");
+            bytes.push_str(&mut msg, advice);
+            new_out.push_row(msg.as_slice());
+        }
+    }
+    let mut stale: usize = 0;
+    for k in 0..nb {
+        if !used.as_slice()[k] { stale = stale + 1; }
+    }
+    return Verdict.{ new: new_out, stale: stale };
+}
