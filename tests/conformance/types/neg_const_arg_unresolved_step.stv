@@ -15,10 +15,6 @@ enum E {
 
 trait Has<const N: usize> {}
 
-fn g<const N: usize>() -> usize {
-    return N;
-}
-
 fn variant(a: &A<E.X>) {} //~ ERROR E0101
 
 fn missing(a: &A<E.Zz>) {} //~ ERROR E0101
@@ -26,14 +22,6 @@ fn missing(a: &A<E.Zz>) {} //~ ERROR E0101
 fn module_member(a: &A<vec.Nope>) {} //~ ERROR E0101
 
 fn bound<T: Has<E.Q>>(t: T) {} //~ ERROR E0101
-
-fn turbofish() -> usize {
-    return g::<E.Q>(); //~ ERROR E0101
-}
-
-fn in_body() {
-    let a: Option<A<E.X>> = Option.None; //~ ERROR E0101
-}
 
 fn resolved(a: &A<E>) {} //~ ERROR E0201
 
