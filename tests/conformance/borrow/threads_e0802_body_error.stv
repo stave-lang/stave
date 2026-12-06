@@ -1,0 +1,31 @@
+//~ CHECK-ONLY
+// The thread-crossing captures of a body with another error are not checked (E0201 alone); a
+// capture by `&` of a generic param's value needs the param to be `Sync`.
+import std.thread;
+
+struct Raw {
+    p: *const u8,
+}
+
+fn other_error(r: Raw) {
+    let z: u32 = true; //~ ERROR E0201
+    scope {
+        spawn { let a = &r; }
+    }
+}
+
+fn unbounded<T>(v: &T) {
+    scope {
+        spawn { let r = v; } //~ ERROR E0802
+    }
+}
+
+fn bounded<T: Sync>(v: &T) {
+    scope {
+        spawn { let r = v; }
+    }
+}
+
+fn main() -> i32 {
+    return 0;
+}

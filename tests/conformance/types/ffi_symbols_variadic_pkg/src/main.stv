@@ -1,0 +1,14 @@
+//~ CHECK-ONLY
+// E0812 case `signature`: declarations of one C symbol that differ only in `...`, and an import
+// of a symbol the program exports with another signature (`a.stv` comes first). The same
+// signature declared again is fine.
+import ffi_symbols_variadic_pkg.a;
+
+unsafe("printf declared without its variadic part") extern "C" {
+    fn printf(f: *const u8) -> i32; //~ ERROR E0812
+    fn tick(n: u64) -> u32; //~ ERROR E0812
+}
+
+fn main() -> i32 {
+    return 0;
+}

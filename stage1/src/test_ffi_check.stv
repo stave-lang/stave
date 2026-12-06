@@ -1,0 +1,84 @@
+// The rules of `extern "C"` fns (`ffi_check`): E0804 per signature type that is not C-safe, by
+// case; E0812 for a reserved symbol, a second export, a second signature; E0813 per variadic
+// argument C cannot take, none for a call whose argument count the checker refused.
+import diag;
+import diag_tc;
+import dump;
+import ffi_check;
+import kinds;
+import sigs;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import text;
+import typeck;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+
+// The program `main` through the signatures, the checker, and both checks of `ffi_check`: the
+// diagnostics, the checker's state, and the source.
+fn run(main_src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    ffi_check.sig_diags(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    ffi_check.variadic_diags(&mut d, &mut tc, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    return (d, tc, o);
+}
+
+// Each row of d of code c as `case|message` lines, in order.
+pub fn rows_of(d: &diag.Diags, c: u16) -> vec.Vec<u8> {
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] != c { continue; }
+        out.extend_from_slice(d.reg.shape_case.get(d.shape.as_slice()[i] as usize));
+        out.push(124);
+        d.message(i, &mut out);
+        out.push(10);
+    }
+    return out;
+}
+
+fn count(d: &diag.Diags, c: u16) -> usize {
+    let mut n: usize = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == c { n = n + 1; }
+    }
+    return n;
+}
+
+test fn signature_types() {
+    let (d, _, _) = run("struct P { pub a: u32 }\nview struct V { pub s: &str }\nenum E { A, B }\nunsafe(\"t\") extern \"C\" {\n    fn ok(a: i8, b: usize, c: f32, d: f64, e: bool, f: *const u8, g: *mut P) -> never;\n    fn unit() -> ();\n    fn bad(a: char, b: E, c: *const [u8], d: V, e: P, f: f32x4, g: fn(u32), h: &u32, i: (u32,)) -> *mut str;\n}\nextern \"C\" fn ex(p: P) -> P {\n    return p;\n}\nfn main() {}\n");
+    let r = rows_of(&d, 804);
+    debug.assert(count(&d, 804) == 12, "ten params, two returns not C-safe");
+    debug.assert(text.eq_str(r.as_slice(), "struct|`P` cannot appear in an `extern \"C\"` signature\nstruct|`P` cannot appear in an `extern \"C\"` signature\n|`char` cannot appear in an `extern \"C\"` signature\n|`E` cannot appear in an `extern \"C\"` signature\n|`*const [u8]` cannot appear in an `extern \"C\"` signature\nvector-view|`V` cannot appear in an `extern \"C\"` signature\nstruct|`P` cannot appear in an `extern \"C\"` signature\nvector-view|`f32x4` cannot appear in an `extern \"C\"` signature\nvector-view|`fn(u32)` cannot appear in an `extern \"C\"` signature\nvector-view|`&u32` cannot appear in an `extern \"C\"` signature\n|`(u32,)` cannot appear in an `extern \"C\"` signature\n|`*mut str` cannot appear in an `extern \"C\"` signature\n"), "per type its case, in decl order");
+}
+
+test fn symbols() {
+    let (d, _, _) = run("unsafe(\"t\") extern \"C\" {\n    fn a(x: u32) -> u32;\n    fn b(x: u32, ...) -> u32;\n    fn __stave_x();\n}\nunsafe(\"t\") extern \"C\" {\n    fn a(x: u32) -> u32;\n    fn b(x: u32) -> u32;\n}\nextern \"C\" fn e() -> u32 {\n    return 1;\n}\nextern \"C\" fn e() -> u32 {\n    return 2;\n}\nextern \"C\" fn _start() {}\nfn main() {}\n");
+    debug.assert(text.eq_str(rows_of(&d, 812).as_slice(), "reserved|C symbol `_start` is reserved for the compiler\nsignature|C symbol `b` is declared with two different signatures\nreserved|C symbol `__stave_x` is reserved for the compiler\n|C symbol `e` is exported twice\n"), "a reserved name, a second signature (`...` differs), a second export; one signature twice is fine");
+}
+
+test fn variadic_arguments() {
+    let (d, tc, o) = run("struct P { pub a: u32 }\nunsafe(\"t\") extern \"C\" {\n    fn pf(f: *const u8, ...) -> i32;\n}\nfn f(p: *const u8, x: f32, s: &[u8]) -> i32 {\n    return unsafe(\"t\") pf(p, 1u32, 2i64, 3usize, x as f64, p, 4u8, x, true, s, P.{ a: 1 });\n}\nfn g(p: *const u8) -> i32 {\n    return unsafe(\"t\") pf();\n}\nfn h(p: *const u8) -> i32 {\n    return unsafe(\"t\") pf(p, 1u64);\n}\nfn main() {}\n");
+    debug.assert(text.eq_str(rows_of(&d, 813).as_slice(), "|`u8` cannot be passed as a variadic C argument\n|`f32` cannot be passed as a variadic C argument\n|`bool` cannot be passed as a variadic C argument\n|`&[u8]` cannot be passed as a variadic C argument\n|`P` cannot be passed as a variadic C argument\n"), "each argument C cannot take, in order");
+    debug.assert(count(&d, 201) == 1, "the refused count of `g`, no E0813 there");
+    let fd = o.item(o.module("main"), "f");
+    let hd = o.item(o.module("main"), "h");
+    debug.assert(tc.fx.body.as_slice()[fd as usize] & tc_facts.B_ERROR != 0, "a body with a report has an error");
+    debug.assert(tc.fx.body.as_slice()[hd as usize] & (tc_facts.B_ERROR | tc_facts.B_ERROR_UNK) == 0, "a body whose arguments pass: no error, a known state");
+}
