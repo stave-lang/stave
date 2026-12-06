@@ -1125,6 +1125,11 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
             }
             if ck == K_TYPE_BASE {
                 let (lo, hi) = cx.uses.range(it, (c as usize - base) as% u32);
+                if lo < hi && cx.uses.unresolved(it, (c as usize - base) as% u32) {
+                    // a later step the resolver did not resolve (its E0101): the error, no report
+                    lw.garg(types.GA_ERROR, 0, 0);
+                    return;
+                }
                 if lo < hi {
                     let r = hi - 1;
                     if cx.uses.tag.as_slice()[r] == resolve.TAG_LOCAL {
