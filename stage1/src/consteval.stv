@@ -2816,29 +2816,18 @@ fn is_chain(k: u8) -> bool {
     return k == K_ADD || k == K_MUL || k == K_SHIFT || k == K_BIT_AND || k == K_BIT_OR || k == K_BIT_XOR;
 }
 
-// What the type argument at row g names: `G_PARAM` if a generic param of its item (a type or
-// const param) and nothing that makes the argument an error, `G_ERROR` if a value local (a param,
-// a `let`, a closure param, one shadowing a generic param's name: decided where a path meets it,
-// `plan_head_path`) or an unresolved name, else `G_NONE`. The argument's own errors come first,
-// as stage0 lowers it before asking for params.
-fn names_generic(cx: &Cx, tree: &ast.Ast, it: u32, base: usize, g: usize) -> u8 {
+// Whether row g names a generic param of its item (a type or const param; a value local is no
+// generic param, also one that shadows a generic param's name).
+fn names_generic(cx: &Cx, tree: &ast.Ast, it: u32, base: usize, g: usize) -> bool {
     let lo = g - tree.size.as_slice()[g] as usize;
-    let mut r = G_NONE;
     for x in lo..g + 1 {
-        if cx.uses.unresolved(it, (x - base) as% u32) { return G_ERROR; }
         let (a, b) = cx.uses.range(it, (x - base) as% u32);
         for k in a..b {
-            if cx.uses.tag.as_slice()[k] != resolve.TAG_LOCAL { continue; }
-            if kind(tree, base + cx.uses.target.as_slice()[k] as usize) != K_GENERIC_PARAM { return G_ERROR; }
-            r = G_PARAM;
+            if cx.uses.tag.as_slice()[k] == resolve.TAG_LOCAL && kind(tree, base + cx.uses.target.as_slice()[k] as usize) == K_GENERIC_PARAM { return true; }
         }
     }
-    return r;
+    return false;
 }
-
-const G_NONE: u8 = 0;
-const G_PARAM: u8 = 1;
-const G_ERROR: u8 = 2;
 
 fn elem_hint(tab: &types.Table, h: u32) -> u32 {
     if h == NONE || h == types.ERR || tab.tag_of(h) != types.TK_ARRAY { return NONE; }
@@ -3523,20 +3512,19 @@ pub fn eval(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
     return r;
 }
 
-// Drops the reports from row n on, but E0904 of a form, a depth, or a type param when `keep`: a
-// const-expr nested in a type (a length, a const argument) reports those where it meets them, as
-// stage0's lowering does, whatever the evaluation around it does with its other reports.
-fn cut_reports(cx: &mut Cx, n: usize, keep: bool) {
-    let mut kept = Reports.new();
-    if keep {
-        for k in n..cx.rep.len() {
-            if is_e0904(cx.rep.code.as_slice()[k]) { kept.copy_row(&cx.rep, k); }
-        }
+// The reports of a const-expr nested in a type (an array length, a const argument) that a child
+// evaluation decided, from row `rep0` on, and the deferred diagnostic `dfr0` of the evaluation
+// around it: kept with the child's own deferred diagnostic when it reported none, as stage0's
+// lowering reports such an expression itself (`eval_u64`); all dropped when the evaluation
+// around it only types (`keep` false).
+fn child_reports(cx: &mut Cx, rep0: usize, dfr0: Defer, keep: bool) {
+    if !keep {
+        cx.rep.truncate(rep0);
+    } else if cx.rep.len() == rep0 && cx.dfr.code != 0 && cx.dfr.code != EV_SHIFT && (cx.dfr.code != dfr0.code || cx.dfr.it != dfr0.it || cx.dfr.lo != dfr0.lo) {
+        let d = cx.dfr;
+        cx.rep.add_wide(d.code, d.it, d.lo, d.hi, d.ty, d.x, d.y);
     }
-    cx.rep.truncate(n);
-    for k in 0..kept.len() {
-        cx.rep.copy_row(&kept, k);
-    }
+    cx.dfr = dfr0;
 }
 
 // Whether report code c is E0904 of a form, a depth, or a type param (not `size`, which the
@@ -3615,8 +3603,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
             let top = decide(cx, tree, t, nm, set, cut, ds, ce, &mut ev, g, want);
             if ev.out == CV_CE_EXPR {
                 ce.pend = false;
-                let keep = !cx.typing_only;
-                cut_reports(cx, ev.rep0, keep);
+                if cx.typing_only { cx.rep.truncate(ev.rep0); }
                 cx.dfr = ev.dfr0;
                 let req_it = ce.req_it;
                 let req_row = ce.req_row as usize;
@@ -3666,8 +3653,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                         return (CV_LAYOUT, types.ERR, false, 0);
                     }
                     if fail_st == CV_UNSUP { cx.note_skip(fail_st); }
-                    cut_reports(cx, ev.rep0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
-                    cx.dfr = ev.dfr0;
+                    child_reports(cx, ev.rep0, ev.dfr0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
                     ce.record(ev.it, ev.ce_row, types.GA_ERROR, 0, 0);
                     match stack.pop() {
                         Option.Some(pe) => {
@@ -3738,8 +3724,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                     return (CV_LAYOUT, types.ERR, false, 0);
                 }
                 if r == CV_UNSUP { cx.note_skip(r); }
-                cut_reports(cx, ev.rep0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
-                cx.dfr = ev.dfr0;
+                child_reports(cx, ev.rep0, ev.dfr0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
                 ce.record(ev.it, ev.ce_row, types.GA_ERROR, 0, 0);
                 match stack.pop() {
                     Option.Some(pe) => {
@@ -3759,8 +3744,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
         let rx = ev.hi - ev.lo;
         let r_vid = ev.vid.as_slice()[rx];
         if ev.ce_row != NONE {
-            cut_reports(cx, ev.rep0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
-            cx.dfr = ev.dfr0;
+            child_reports(cx, ev.rep0, ev.dfr0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
             let (neg, mag) = cx.consts.scalar_of(r_vid);
             let (gk, gx, gy) = if neg then (types.GA_ERROR, 0u32, 0u32) else (types.GA_VALUE, (mag >> 32) as% u32, mag as% u32);
             ce.record(ev.it, ev.ce_row, gk, gx, gy);
@@ -3982,9 +3966,28 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                             ev.fail(CV_FAIL);
                             continue;
                         }
-                        // a type with a param has a value per instance only
-                        if names_generic(cx, tree, it, base, ga as usize) == G_PARAM {
+                        // An argument that names a generic param is lowered first, as stage0
+                        // does: the lengths and const args inside it are decided as nested
+                        // const-exprs, each reporting its own errors; only an argument without an
+                        // error that has a param is case `generic` (a value per instance only).
+                        if names_generic(cx, tree, it, base, ga as usize) {
+                            if cx.typing_only {
+                                ev.fail(CV_FAIL);
+                                continue;
+                            }
                             let arg = base + tree.kids.row(ga as usize)[0] as usize;
+                            let sc = cx.sc;
+                            let mut out_g = vec.Vec::<u32>.new();
+                            let _ = ce_lower(cx, tree, t, nm, set, cut, ds, ce, it, sc, arg, true, NONE, &mut out_g);
+                            if ce.pend {
+                                ev.fail(CV_CE_EXPR);
+                                continue;
+                            }
+                            let q_ty = if out_g.len() >= 3 && out_g.as_slice()[0] == types.GA_TYPE then out_g.as_slice()[1] else types.ERR;
+                            if is_err(&cx.tab, q_ty) || !cx.tab.holds_param(q_ty) {
+                                ev.fail(CV_FAIL);
+                                continue;
+                            }
                             let is_size = nm.tab.text(name_of(nm, ha) as usize).eq(std_bytes("size_of"));
                             if cx.dfr.code == 0 {
                                 cx.dfr = Defer.{ code: EV_GENERIC, it: it, lo: a, hi: tree.tok_end.as_slice()[cur] - 1, ty: tree.tok.as_slice()[arg], x: if is_size then 1u32 else 0u32, y: tree.tok_end.as_slice()[arg] - 1 };

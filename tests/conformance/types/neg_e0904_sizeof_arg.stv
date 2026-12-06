@@ -1,9 +1,16 @@
 //~ CHECK-ONLY
-// A `size_of` / `align_of` type argument is lowered before its params are asked for: a value
-// local in a length inside it (a param, a `let`, one that shadows a type param's name) is E0904
-// at the local, a non-const item, also beside a type param; a type or const param alone is case
+// A `size_of` / `align_of` type argument is lowered before its params are asked for: each length
+// or const argument inside it reports its own error (a value local, which also shadows a type
+// param's name, a static, a call, a `match`: E0904 at that form; an overflow: E0203), also beside
+// a type param; only an argument without an error that has a type or const param is case
 // `generic`, the argument spelled as written, through its closing `]`.
 struct G<const N: usize> { pub a: [u8; N] }
+static S: usize = 2;
+const K: usize = 3;
+
+fn f() -> usize {
+    return 1;
+}
 
 fn arg_param(n: usize, g: G<{size_of::<[u8; n]>()}>) -> usize { //~ ERROR E0904
     return n;
@@ -36,6 +43,40 @@ fn body(n: usize) -> usize {
 
 fn shadow<T>(T: usize) -> usize {
     let a: [u8; size_of::<[u8; T]>()] = [0u8; 1]; //~ ERROR E0904
+    return a.len();
+}
+
+fn static_and_t<T>(a: [u8; size_of::<([T; 1], [u8; S])>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn call_and_t<T>(a: [u8; align_of::<([T; 1], [u8; f()])>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn match_and_t<T>(a: [u8; size_of::<([T; 1], [u8; match 1usize { _ => 2 }])>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn two_and_t<T>(a: [u8; size_of::<([T; 1], [u8; S], [u8; f()])>()]) -> u8 { //~ ERROR E0904
+    //~^ ERROR E0904
+    return a[0];
+}
+
+fn nested_arg_and_t<T>(a: [u8; size_of::<(T, G<{f()}>)>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn overflow_and_t<T>(a: [u8; size_of::<([T; 1], [u8; (255u8 + 1u8) as usize])>()]) -> u8 { //~ ERROR E0203
+    return a[0];
+}
+
+fn consts_and_t<T>(a: [u8; size_of::<([T; K], [u8; K + 1], G<{K}>)>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn static_and_t_body<T>() -> usize {
+    let a: [u8; size_of::<([T; 1], [u8; S])>()] = [0u8; 1]; //~ ERROR E0904
     return a.len();
 }
 
