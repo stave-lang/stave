@@ -1,0 +1,15 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux
+// `neg_alias_under_needs` with the aliases renamed: the declaration names do not change which
+// alias targets are gated.
+type V16 = f32x8; //~ ERROR E0702
+
+fn s(v: V16) needs(avx2) {}
+
+type A0 = fn(f32x8); //~ ERROR E0702
+
+fn t(c: A0) needs(sse42) {}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -1,0 +1,17 @@
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux
+// An alias's target is gated as written (E0702 outside `needs`), whichever signature needs the
+// alias first: a fn with `needs(avx2)` using it does not lift the alias's own width limit, and a
+// fn type in an alias is no signature of that fn (E0702, not E0703). The `_renamed` twin is this
+// file with the aliases renamed.
+type V8 = f32x8; //~ ERROR E0702
+
+fn s(v: V8) needs(avx2) {}
+
+type Cb = fn(f32x8); //~ ERROR E0702
+
+fn t(c: Cb) needs(sse42) {}
+
+fn main() -> i32 {
+    return 0;
+}
