@@ -1,0 +1,49 @@
+//~ CHECK-ONLY
+// A `size_of` / `align_of` type argument is lowered before its params are asked for: a value
+// local in a length inside it (a param, a `let`, one that shadows a type param's name) is E0904
+// at the local, a non-const item, also beside a type param; a type or const param alone is case
+// `generic`, the argument spelled as written, through its closing `]`.
+struct G<const N: usize> { pub a: [u8; N] }
+
+fn ret(n: usize) -> G<{size_of::<[u8; n]>()}> { //~ ERROR E0904
+    return G.{ a: [0; 2] };
+}
+
+fn len_param(n: usize, a: [u8; align_of::<[u16; n]>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn with_param<T>(n: usize, a: [u8; size_of::<([T; 1], [u8; n])>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn arr<T>(a: [u8; size_of::<[T; 2]>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn arr_arr<T>(a: [u8; align_of::<[[T; 2]; 3]>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn const_len<const N: usize>(a: [u8; size_of::<[u8; N]>()]) -> u8 { //~ ERROR E0904
+    return a[0];
+}
+
+fn body(n: usize) -> usize {
+    let a: [u8; size_of::<[u8; n]>()] = [0u8; 1]; //~ ERROR E0904
+    return a.len();
+}
+
+fn shadow<T>(T: usize) -> usize {
+    let a: [u8; size_of::<[u8; T]>()] = [0u8; 1]; //~ ERROR E0904
+    return a.len();
+}
+
+// Stays accepted: a concrete argument.
+fn fixed() -> G<{size_of::<[u8; 4]>()}> {
+    return G.{ a: [0; 4] };
+}
+
+fn main() -> i32 {
+    return 0;
+}

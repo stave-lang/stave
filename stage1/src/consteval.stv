@@ -2816,16 +2816,29 @@ fn is_chain(k: u8) -> bool {
     return k == K_ADD || k == K_MUL || k == K_SHIFT || k == K_BIT_AND || k == K_BIT_OR || k == K_BIT_XOR;
 }
 
-fn names_generic(cx: &Cx, tree: &ast.Ast, it: u32, base: usize, g: usize) -> bool {
+// What the type argument at row g names: `G_PARAM` if a generic param of its item (a type or
+// const param) and nothing that makes the argument an error, `G_ERROR` if a value local (a param,
+// a `let`, a closure param, one shadowing a generic param's name: decided where a path meets it,
+// `plan_head_path`) or an unresolved name, else `G_NONE`. The argument's own errors come first,
+// as stage0 lowers it before asking for params.
+fn names_generic(cx: &Cx, tree: &ast.Ast, it: u32, base: usize, g: usize) -> u8 {
     let lo = g - tree.size.as_slice()[g] as usize;
+    let mut r = G_NONE;
     for x in lo..g + 1 {
+        if cx.uses.unresolved(it, (x - base) as% u32) { return G_ERROR; }
         let (a, b) = cx.uses.range(it, (x - base) as% u32);
         for k in a..b {
-            if cx.uses.tag.as_slice()[k] == resolve.TAG_LOCAL { return true; }
+            if cx.uses.tag.as_slice()[k] != resolve.TAG_LOCAL { continue; }
+            if kind(tree, base + cx.uses.target.as_slice()[k] as usize) != K_GENERIC_PARAM { return G_ERROR; }
+            r = G_PARAM;
         }
     }
-    return false;
+    return r;
 }
+
+const G_NONE: u8 = 0;
+const G_PARAM: u8 = 1;
+const G_ERROR: u8 = 2;
 
 fn elem_hint(tab: &types.Table, h: u32) -> u32 {
     if h == NONE || h == types.ERR || tab.tag_of(h) != types.TK_ARRAY { return NONE; }
@@ -3510,6 +3523,22 @@ pub fn eval(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
     return r;
 }
 
+// Drops the reports from row n on, but E0904 of a form, a depth, or a type param when `keep`: a
+// const-expr nested in a type (a length, a const argument) reports those where it meets them, as
+// stage0's lowering does, whatever the evaluation around it does with its other reports.
+fn cut_reports(cx: &mut Cx, n: usize, keep: bool) {
+    let mut kept = Reports.new();
+    if keep {
+        for k in n..cx.rep.len() {
+            if is_e0904(cx.rep.code.as_slice()[k]) { kept.copy_row(&cx.rep, k); }
+        }
+    }
+    cx.rep.truncate(n);
+    for k in 0..kept.len() {
+        cx.rep.copy_row(&kept, k);
+    }
+}
+
 // Whether report code c is E0904 of a form, a depth, or a type param (not `size`, which the
 // caller decides).
 fn is_e0904(c: u8) -> bool {
@@ -3586,7 +3615,8 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
             let top = decide(cx, tree, t, nm, set, cut, ds, ce, &mut ev, g, want);
             if ev.out == CV_CE_EXPR {
                 ce.pend = false;
-                cx.rep.truncate(ev.rep0);
+                let keep = !cx.typing_only;
+                cut_reports(cx, ev.rep0, keep);
                 cx.dfr = ev.dfr0;
                 let req_it = ce.req_it;
                 let req_row = ce.req_row as usize;
@@ -3636,7 +3666,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                         return (CV_LAYOUT, types.ERR, false, 0);
                     }
                     if fail_st == CV_UNSUP { cx.note_skip(fail_st); }
-                    cx.rep.truncate(ev.rep0);
+                    cut_reports(cx, ev.rep0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
                     cx.dfr = ev.dfr0;
                     ce.record(ev.it, ev.ce_row, types.GA_ERROR, 0, 0);
                     match stack.pop() {
@@ -3708,7 +3738,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
                     return (CV_LAYOUT, types.ERR, false, 0);
                 }
                 if r == CV_UNSUP { cx.note_skip(r); }
-                cx.rep.truncate(ev.rep0);
+                cut_reports(cx, ev.rep0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
                 cx.dfr = ev.dfr0;
                 ce.record(ev.it, ev.ce_row, types.GA_ERROR, 0, 0);
                 match stack.pop() {
@@ -3729,7 +3759,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
         let rx = ev.hi - ev.lo;
         let r_vid = ev.vid.as_slice()[rx];
         if ev.ce_row != NONE {
-            cx.rep.truncate(ev.rep0);
+            cut_reports(cx, ev.rep0, stack.len() > 0 && !stack.as_slice()[stack.len() - 1].saved_typing);
             cx.dfr = ev.dfr0;
             let (neg, mag) = cx.consts.scalar_of(r_vid);
             let (gk, gx, gy) = if neg then (types.GA_ERROR, 0u32, 0u32) else (types.GA_VALUE, (mag >> 32) as% u32, mag as% u32);
@@ -3953,7 +3983,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                             continue;
                         }
                         // a type with a param has a value per instance only
-                        if names_generic(cx, tree, it, base, ga as usize) {
+                        if names_generic(cx, tree, it, base, ga as usize) == G_PARAM {
                             let arg = base + tree.kids.row(ga as usize)[0] as usize;
                             let is_size = nm.tab.text(name_of(nm, ha) as usize).eq(std_bytes("size_of"));
                             if cx.dfr.code == 0 {
