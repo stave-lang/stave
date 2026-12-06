@@ -198,6 +198,17 @@ test fn size_of_in_signatures() {
     debug.assert(g.cx.skip == consteval.CV_NONE, "size_of of a type with params fails without a layout");
 }
 
+// The requests of a round share the types they reach: each answer is the one it has alone.
+test fn size_of_requests_share_layouts() {
+    let src = "struct L0 { a: L1, b: u8 }\nstruct L1 { a: L2, b: u16 }\nstruct L2 { c: u32 }\nstruct R { r: R, n: u8 }\nconst X0: usize = size_of::<L0>();\nconst X1: usize = size_of::<L1>();\nconst XR: usize = size_of::<(L1, R)>();\nconst XA: usize = align_of::<L0>();\nconst X3: usize = size_of::<[L1; 3]>();\nconst XRL: usize = size_of::<(R, L2)>();\nstruct W { w: [u8; size_of::<L0>()], l: L1 }\nconst XW: usize = size_of::<W>();\nconst XT: usize = size_of::<(W, L0)>();\nfn main() -> i32 { return 0; }\n";
+    let (o, sg) = build(src);
+    debug.assert(sg.cx.skip == consteval.CV_NONE, "every layout decided");
+    debug.assert(value_is(&o, &sg, "X0", false, 12) && value_is(&o, &sg, "X1", false, 8) && value_is(&o, &sg, "XA", false, 4), "a chain laid out once serves the requests after it");
+    debug.assert(value_is(&o, &sg, "X3", false, 24), "an array of a type laid out before");
+    debug.assert(fails(&o, &sg, "XR") && fails(&o, &sg, "XRL"), "a type that holds itself has no layout, also where another request reaches it");
+    debug.assert(value_is(&o, &sg, "XW", false, 20) && value_is(&o, &sg, "XT", false, 32), "a struct that waits for a layout, then requests over it");
+}
+
 // stage0's line for `needs` on `std.string.String.new` in an edited copy of the shipped std
 // (the shape cannot arise from the shipped packages, which declare it on no such fn).
 const RUNTIME_ENTRY_LINE: &str = "{\"kind\":\"diagnostic\",\"code\":\"E0709\",\"severity\":\"error\",\"message\":\"a runtime entry fn cannot declare `needs`\",\"case\":\"\",\"primary\":{\"file\":\"/probe/lib709/std/string.stv\",\"line\":23,\"col\":28,\"len\":10,\"offset\":130},\"related\":[{\"span\":{\"file\":\"/probe/lib709/std/string.stv\",\"line\":23,\"col\":28,\"len\":10,\"offset\":130},\"label\":\"`needs` here\"}],\"fix\":{\"description\":\"remove `needs(...)` here, and call the feature-specific code through a `dispatch` function\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";
