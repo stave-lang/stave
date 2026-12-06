@@ -5,8 +5,8 @@
 // `generic`, the argument spelled as written, through its closing `]`.
 struct G<const N: usize> { pub a: [u8; N] }
 
-fn ret(n: usize) -> G<{size_of::<[u8; n]>()}> { //~ ERROR E0904
-    return G.{ a: [0; 2] };
+fn arg_param(n: usize, g: G<{size_of::<[u8; n]>()}>) -> usize { //~ ERROR E0904
+    return n;
 }
 
 fn len_param(n: usize, a: [u8; align_of::<[u16; n]>()]) -> u8 { //~ ERROR E0904
