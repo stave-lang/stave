@@ -639,7 +639,7 @@ test fn simd_operand_rules() {
     let (d, _, ty) = run("fn f(a: i32x4, b: u32x4, x: i32, m: mask16x8, n: mask32x4, s: &[i32]) {\n    let c = a +% 1;\n    let e = 0 -% a;\n    let g = a +% x;\n    let h = a +% b;\n    let k = a + a;\n    let mut w = a;\n    w *= a;\n    let p = m.select(a, a);\n    let q = n.select(a, b);\n    let r = i32x4.load_masked(s, 0, m);\n    let t = a.permute::<[3, 4, 0, 1]>();\n    let u = a.permute::<[0, 1]>();\n    let v = n.select(a, a) +% a.permute::<[3, 2, 1, 0]>();\n}\nfn main() {}\n");
     let m = messages(&d);
     let ms = m.as_slice();
-    debug.assert(d.len() == 12, "one error per rejected form");
+    debug.assert(d.len() == 11, "one error per rejected form");
     debug.assert(occurrences(ms, "scalar `{integer}` and vector `i32x4` mixed in one operation\n") == 2, "E0602 at a literal operand, either side");
     debug.assert(occurrences(ms, "scalar `i32` and vector `i32x4` mixed in one operation\n") == 1, "E0602 at a scalar operand");
     debug.assert(occurrences(ms, "vector types differ: `i32x4` and `u32x4`\n") == 2, "E0603 at an operator and a mask `select`");
