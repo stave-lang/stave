@@ -1,0 +1,91 @@
+//~ CHECK-ONLY
+// A call passes as many arguments as its callee takes, however the callee is reached: another
+// count is E0201 `arity` at the `(`, for a fn or a method called with `()`, a generic method
+// (with or without its own generic arguments), and a method through its type, its trait, a type
+// param bounded by the trait, or a built-in type (`self` counted). A type given for a const
+// param is E0201 `const-arg`; a trait method named through its trait with its own generic
+// arguments, not called, is no value.
+trait Tz {
+    fn z<T>(&self) -> u32;
+    fn y<T>(&self, x: T) -> T;
+}
+
+impl Tz for u32 {
+    fn z<T>(&self) -> u32 {
+        return 0;
+    }
+    fn y<T>(&self, x: T) -> T {
+        return x;
+    }
+}
+
+trait Tn {
+    fn n(&self) -> u32;
+}
+
+impl Tn for u32 {
+    fn n(&self) -> u32 {
+        return 0;
+    }
+}
+
+struct S {
+    v: u32,
+}
+
+impl S {
+    fn h<T>(&self, x: T) -> T {
+        return x;
+    }
+    fn m(&self, x: u32) -> u32 {
+        return x;
+    }
+    fn st<T>(x: T) -> T {
+        return x;
+    }
+    fn kc<const N: usize>(&self) -> usize {
+        return N;
+    }
+}
+
+fn g(x: u32) -> u32 {
+    return x;
+}
+
+fn gk<const N: usize>() -> usize {
+    return N;
+}
+
+fn values(s: S) {
+    let a = g(); //~ ERROR E0201
+    let b = s.m(); //~ ERROR E0201
+    let c: u8 = s.h(); //~ ERROR E0201
+    let d: u8 = s.h(1u8, 2u8); //~ ERROR E0201
+    let e = s.h::<u8>(); //~ ERROR E0201
+    let f = S.st::<u32>(); //~ ERROR E0201
+}
+
+fn traits<P: Tz + Tn>(p: &P, x: &u32) -> u8 {
+    let a = Tz.z(); //~ ERROR E0201
+    let b = Tn.n(x, x); //~ ERROR E0201
+    let c = P.z(); //~ ERROR E0201
+    let d = P.y::<u8>(p); //~ ERROR E0201
+    let e = P.y::<u8>(p, 1u8, 2u8); //~ ERROR E0201
+    let f = u32.n(); //~ ERROR E0201
+    let h = u32.z::<u8>(); //~ ERROR E0201
+    return Tz.y::<u8>(x, 1u8);
+}
+
+fn const_args(s: S) -> usize {
+    let a = s.kc::<u8>(); //~ ERROR E0201
+    let b = gk::<S>(); //~ ERROR E0201
+    return s.kc::<4>();
+}
+
+fn not_value() {
+    let f = Tz.y::<u8>; //~ ERROR E0201
+}
+
+fn main() -> i32 {
+    return 0;
+}

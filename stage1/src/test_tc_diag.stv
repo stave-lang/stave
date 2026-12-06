@@ -498,6 +498,36 @@ test fn absent_member_is_e0208() {
     debug.assert(n == 1, "`max` of an int is case `scalar-order`");
 }
 
+// A call of another count of arguments is E0201 `arity` in every form: a fn or a method called
+// with `()`, a generic method, a trait method through its trait, a param, or a built-in type; a
+// type for a const param is `const-arg`; `Tr.m::<A>` not called is no value.
+test fn call_arity_const_arg_and_trait_turbofish() {
+    let (d, _) = check("trait Tz {\n    fn z<T>(&self) -> u32;\n    fn y<T>(&self, x: T) -> T;\n}\nimpl Tz for u32 {\n    fn z<T>(&self) -> u32 { return 0; }\n    fn y<T>(&self, x: T) -> T { return x; }\n}\nstruct S {\n    v: u32,\n}\nimpl S {\n    fn h<T>(&self, x: T) -> T { return x; }\n    fn m(&self, x: u32) -> u32 { return x; }\n    fn kc<const N: usize>(&self) -> usize { return N; }\n}\nfn g(x: u32) -> u32 { return x; }\nfn f<P: Tz>(s: S, p: &P, x: &u32) {\n    let a = g();\n    let b = s.m();\n    let c: u8 = s.h(1u8, 2u8);\n    let e = s.h::<u8>();\n    let h = Tz.z();\n    let i = P.y::<u8>(p);\n    let j = u32.z::<u8>();\n    let k = s.kc::<u8>();\n    let l = Tz.y::<u8>;\n    let n: u8 = Tz.y::<u8>(x, 1u8);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 9, "one report per call, none for the right count");
+    debug.assert(test_kit.has(ms, "`g` takes 1 arguments, found 0\n"), "a fn called with `()`");
+    debug.assert(test_kit.has(ms, "`s.m` takes 1 arguments, found 0\n"), "a method called with `()`");
+    debug.assert(test_kit.has(ms, "`s.h` takes 1 arguments, found 2\n"), "a generic method");
+    debug.assert(test_kit.has(ms, "`s.h::<u8>` takes 1 arguments, found 0\n"), "a generic method with its arguments");
+    debug.assert(test_kit.has(ms, "`Tz.z` takes 1 arguments, found 0\n"), "through the trait, `self` counted");
+    debug.assert(test_kit.has(ms, "`P.y::<u8>` takes 2 arguments, found 1\n"), "through a param");
+    debug.assert(test_kit.has(ms, "`u32.z::<u8>` takes 1 arguments, found 0\n"), "through a built-in type");
+    debug.assert(test_kit.has(ms, "`u8` is not a const generic argument\n"), "a type for a const param");
+    debug.assert(test_kit.has(ms, "`Tz.y::<u8>` is not a value\n"), "a trait method with its arguments, not called");
+}
+
+// The `self` param that requires an argument's type is its first token: `&` of `&self`, `self`.
+test fn self_param_requiring_is_its_first_token() {
+    let (d, _) = check("struct S {\n    v: u32,\n}\nimpl S {\n    fn m(&self) -> u32 { return 0; }\n    fn n(self) -> u32 { return 0; }\n}\nfn f() {\n    let a = S.m(1u8);\n    let b = S.n(1u8);\n}\nfn main() {}\n");
+    debug.assert(d.len() == 2, "a mismatch per call");
+    let mut sizes = vec.Vec::<u32>.new();
+    for k in 0..d.rel_name.len() {
+        if d.rel_size.as_slice()[k] != 3 { sizes.push(d.rel_size.as_slice()[k]); }
+    }
+    debug.assert(sizes.len() == 2 && sizes.as_slice()[0] == 1 && sizes.as_slice()[1] == 4, "`&` and `self`");
+}
+
 // A method two traits, or two instances of one trait, supply is E0908 at its name: a call on a
 // value, a call and a value through the type, a pattern step, a param with two bounds; the
 // lookup that decides it is the one an expression and a pattern share. The body has an error.

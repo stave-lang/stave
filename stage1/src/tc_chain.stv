@@ -409,18 +409,17 @@ impl tc_rows.Typeck {
         }
         if dk == decls.DK_TRAIT_METHOD {
             // `Tr.m`: the trait's arguments (unless written on the trait) and `Self` are inferred
-            // from the call
-            if ga != NONE {
-                // `Tr.m::<A>`: its own written arguments are checked as stage0's turbofish checks
-                // them (their count, then each as the param it is for); the call is not decided,
-                // unless their count is wrong: they then count as not written
-                if self.targs_fit(tree, ga, own_count(sg, target)) {
+            // from the call. `Tr.m::<A>`: its own written arguments are checked as stage0's
+            // turbofish checks them (their count, then each as the param it is for) and bind its
+            // own params; of another count they count as not written.
+            let fit = ga != NONE && self.targs_fit(tree, ga, own_count(sg, target));
+            if prev != S_TRAIT {
+                if fit {
                     let mut out = vec.Vec::<u32>.new();
                     let _ = sigs.lower_gargs(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, ga, target, self.sc, &mut out);
-                    return;
                 }
+                return;
             }
-            if prev != S_TRAIT { return; }
             let b = self.binds.len();
             for _ in 0..self.call_n(sg, ds, target) + 1 {
                 self.binds.push(NONE);
@@ -433,6 +432,10 @@ impl tc_rows.Typeck {
                     let a = self.binds.as_slice()[pt as usize + i];
                     self.binds.as_mut_slice()[b + i] = a;
                 }
+            }
+            if fit {
+                let np = self.call_n(sg, ds, target) - own_count(sg, target);
+                if !self.own_targs(sg, ds, nm, set, t, cut, tree, target, ga, b + np) { return; }
             }
             self.set_chain(r, S_TCALL, target);
             self.blo.as_mut_slice()[r] = b as% u32;
@@ -874,7 +877,7 @@ impl tc_rows.Typeck {
                     let x = self.method_fact(sg, r, seg, q, m, inst, b);
                     self.set_chain(r, S_VAL, UNK);
                     if close == q + 1 {
-                        let v = if b == NONE then self.call_value(sg, ds, tree, m, inst, NONE) else self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32);
+                        let v = if b == NONE then self.call_value(sg, ds, tree, m, inst, NONE, q, r as% u32) else self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32, q);
                         self.call_done(sg, ds, r, x, v);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
@@ -984,7 +987,7 @@ impl tc_rows.Typeck {
                     let ch = if close + 1 == end then self.hint.as_slice()[r] else NONE;
                     let x = if inst == SELF_VAR then self.fact(p, tc_facts.T_TRAIT, m, 0, 0, 0, b, NONE) else self.fx.call.as_slice()[r];
                     if close == p + 1 {
-                        let v = self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32);
+                        let v = self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32, p);
                         self.call_done(sg, ds, r, x, v);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
@@ -1017,7 +1020,7 @@ impl tc_rows.Typeck {
                     // a call through a fn value: its type gives the params and the result
                     let x = if st == S_BIFN then self.fx.call.as_slice()[r] else self.fact(p, tc_facts.T_FN_VALUE, NONE, 0, 0, 0, NONE, fv);
                     if close == p + 1 {
-                        let v = self.call_value(sg, ds, tree, FN_VALUE, fv, NONE);
+                        let v = self.call_value(sg, ds, tree, FN_VALUE, fv, NONE, p, r as% u32);
                         self.call_done(sg, ds, r, x, v);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
@@ -1064,7 +1067,7 @@ impl tc_rows.Typeck {
                     x = self.fact(p, if var then tc_facts.T_VARIANT else tc_facts.T_FN, callee, if var then ds.index.as_slice()[callee as usize] else 0u32, 0, 0, b, NONE);
                 }
                 if close == p + 1 {
-                    let v = if b == NONE then self.call_value(sg, ds, tree, callee, NONE, NONE) else self.gen_call(sg, ds, tree, callee, b, NONE, ch, NONE, r as% u32);
+                    let v = if b == NONE then self.call_value(sg, ds, tree, callee, NONE, NONE, p, r as% u32) else self.gen_call(sg, ds, tree, callee, b, NONE, ch, NONE, r as% u32, p);
                     self.call_done(sg, ds, r, x, v);
                     self.set_chain(r, S_VAL, v);
                     p = close + 1;
@@ -1215,7 +1218,7 @@ impl tc_rows.Typeck {
                 // one argument, typed under the call's context; its type is the value's
                 self.old_depth = self.old_depth - 1;
                 let n = tree.kids.row(c).len();
-                let v = if n == 1 then self.nty.as_slice()[self.base + tree.kids.row(c)[0] as usize] else self.arity(sg, tree, c as% u32, 1, n);
+                let v = if n == 1 then self.nty.as_slice()[self.base + tree.kids.row(c)[0] as usize] else self.arity(sg, tree, c as% u32, NONE, r as% u32, 1, n);
                 let x = self.fx.call.as_slice()[c];
                 self.call_done(sg, ds, r, x, v);
                 self.set_chain(r, S_VAL, v);
@@ -1224,7 +1227,7 @@ impl tc_rows.Typeck {
             let inst = self.pos.as_slice()[c];
             let b = self.blo.as_slice()[c];
             let ch = self.hint.as_slice()[c];
-            let v = if b == NONE || callee == NONE then self.call_value(sg, ds, tree, callee, inst, c as% u32) else self.gen_call(sg, ds, tree, callee, b, c as% u32, ch, inst, r as% u32);
+            let v = if b == NONE || callee == NONE then self.call_value(sg, ds, tree, callee, inst, c as% u32, NONE, r as% u32) else self.gen_call(sg, ds, tree, callee, b, c as% u32, ch, inst, r as% u32, NONE);
             let x = self.fx.call.as_slice()[c];
             self.call_done(sg, ds, r, x, v);
             self.set_chain(r, S_VAL, v);
@@ -1267,9 +1270,9 @@ impl tc_rows.Typeck {
                 self.poison_kids(tree, c);
             } else if d == FN_VALUE {
                 let ft = self.pos.as_slice()[c];
-                v = self.call_value(sg, ds, tree, FN_VALUE, ft, c as% u32);
+                v = self.call_value(sg, ds, tree, FN_VALUE, ft, c as% u32, NONE, r as% u32);
             } else {
-                v = self.gen_call(sg, ds, tree, d, b, c as% u32, ch, NONE, NONE);
+                v = self.gen_call(sg, ds, tree, d, b, c as% u32, ch, NONE, NONE, NONE);
             }
             let x = self.fx.call.as_slice()[c];
             self.call_done(sg, ds, r, x, v);
@@ -1557,10 +1560,10 @@ impl tc_rows.Typeck {
     }
 
     // A call of `callee` (a fn or method without generics of its own; NONE: a callee not checked
-    // yet) with the arguments of `Args` row args (NONE: none), each checked against its
-    // parameter. A method's `self` is the receiver; `inst` (NONE: none) is the type whose
-    // generic arguments are the method's impl parameters.
-    fn call_value(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, callee: u32, inst: u32, args: u32) -> u32 {
+    // yet) with the arguments of `Args` row args (NONE: none, the call's `(` token paren on chain
+    // row at), each checked against its parameter. A method's `self` is the receiver; `inst`
+    // (NONE: none) is the type whose generic arguments are the method's impl parameters.
+    fn call_value(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, callee: u32, inst: u32, args: u32, paren: u32, at: u32) -> u32 {
         if callee == NONE {
             if args != NONE { self.poison_kids(tree, args as usize); }
             return UNK;
@@ -1568,7 +1571,7 @@ impl tc_rows.Typeck {
         if callee == FN_VALUE {
             let np = sg.cx.tab.a_of(inst) as usize;
             let n = if args == NONE then 0usize else tree.kids.row(args as usize).len();
-            if n != np { return self.arity(sg, tree, args, np, n); }
+            if n != np { return self.arity(sg, tree, args, paren, at, np, n); }
             for j in 0..n {
                 let a = self.base + tree.kids.row(args as usize)[j] as usize;
                 let p = sg.cx.tab.x(inst)[j];
@@ -1579,14 +1582,14 @@ impl tc_rows.Typeck {
         if tc_builtins.is_builtin(callee) {
             let np = self.bt.params(callee, inst);
             let n = if args == NONE then 0usize else tree.kids.row(args as usize).len();
-            if np != UNK && n != np as usize { return self.arity(sg, tree, args, np as usize, n); }
+            if np != UNK && n != np as usize { return self.arity(sg, tree, args, paren, at, np as usize, n); }
             return self.bi_call(&mut sg.cx.tab, tree, callee, inst, args);
         }
         let skip: usize = if ds.kind.as_slice()[callee as usize] == decls.DK_METHOD then 1 else 0;
         let ps_len = sg.params.row(callee as usize).len() - skip;
         let variadic = sg.sflags.as_slice()[callee as usize] & sigs.SF_VARIADIC != 0;
         let n = if args == NONE then 0usize else tree.kids.row(args as usize).len();
-        if n < ps_len || (n > ps_len && !variadic) { return self.arity(sg, tree, args, ps_len, n); }
+        if n < ps_len || (n > ps_len && !variadic) { return self.arity(sg, tree, args, paren, at, ps_len, n); }
         for j in 0..n {
             let a = self.base + tree.kids.row(args as usize)[j] as usize;
             if j < ps_len {
@@ -2003,18 +2006,22 @@ impl tc_rows.Typeck {
         return param_why(tree, ds, callee, j + skip);
     }
 
-    // E0201 case `arity`: the call at `Args` row args (NONE: `()`) passes got arguments where
-    // want are taken (an `Args` row starts at its first argument); the operand is the chain up
-    // to the `(`.
-    fn arity(&mut self, sg: &sigs.Sigs, tree: &ast.Ast, args: u32, want: usize, got: usize) -> u32 {
-        if args == NONE { return UNK; }
-        // the arguments are checked without a context, their literals the error type
-        self.poison_kids(tree, args as usize);
-        let paren = tree.tok.as_slice()[args as usize] - 1;
-        let p = sg.cx.parent.as_slice()[args as usize];
+    // E0201 case `arity`: the call at `Args` row args (NONE: `()`, its `(` token paren0 on chain
+    // row at) passes got arguments where want are taken (an `Args` row starts at its first
+    // argument); the operand is the chain up to the `(`.
+    fn arity(&mut self, sg: &sigs.Sigs, tree: &ast.Ast, args: u32, paren0: u32, at: u32, want: usize, got: usize) -> u32 {
+        let mut paren = paren0;
+        let mut head = if at == NONE then NONE else tree.tok.as_slice()[at as usize];
+        if args != NONE {
+            // the arguments are checked without a context, their literals the error type
+            self.poison_kids(tree, args as usize);
+            paren = tree.tok.as_slice()[args as usize] - 1;
+            head = tree.tok.as_slice()[sg.cx.parent.as_slice()[args as usize] as usize];
+        }
+        if paren == NONE || head == NONE { return UNK; }
         self.report_span(201, tc_rows.C_ARITY, paren, paren, NONE, want as% u32, got as% u32, NONE);
         let k = self.dg.x.len() - 1;
-        self.dg.x.as_mut_slice()[k] = tree.tok.as_slice()[p as usize];
+        self.dg.x.as_mut_slice()[k] = head;
         return UNK;
     }
 
@@ -2067,10 +2074,11 @@ impl tc_rows.Typeck {
 
     // The context of argument j of generic call `Args` row r (argument j - 1 is finished first).
     fn gen_hint(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, j: usize) -> u32 {
-        if j > 0 { self.gen_arg(sg, ds, tree, r, j - 1); }
         let callee = self.acc.as_slice()[r];
         let sf = self.pos.as_slice()[r];
-        if j >= self.gen_arity(sg, tree, r as% u32, callee, sf) { return NONE; }
+        // another count of arguments (E0201 `arity`): each is checked without a context
+        if tree.kids.row(r).len() != self.gen_arity(sg, tree, r as% u32, callee, sf) { return NONE; }
+        if j > 0 { self.gen_arg(sg, ds, tree, r, j - 1); }
         let b = self.blo.as_slice()[r] as usize;
         let n = self.gen_n(sg, ds, callee, sf);
         let p = self.gen_param(sg, ds, tree, r as% u32, callee, sf, j);
@@ -2095,12 +2103,13 @@ impl tc_rows.Typeck {
     }
 
     // The value of a generic call of callee with bindings row b, the arguments of `Args` row args
-    // (NONE: none), the call's context ch, on a receiver whose `Self` is sf (NONE: a call
-    // without one). A binding still missing is E0202 `infer` at chain row at (NONE: a form not
-    // checked for it, unknown).
-    fn gen_call(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, callee: u32, b: u32, args: u32, ch: u32, sf: u32, at: u32) -> u32 {
+    // (NONE: none, the call's `(` token paren), the call's context ch, on a receiver whose `Self`
+    // is sf (NONE: a call without one). Another count of arguments is E0201 `arity`; a binding
+    // still missing is E0202 `infer` at chain row at (NONE: a form not checked for it, unknown).
+    fn gen_call(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, callee: u32, b: u32, args: u32, ch: u32, sf: u32, at: u32, paren: u32) -> u32 {
         let nargs = if args == NONE then 0usize else tree.kids.row(args as usize).len();
-        if nargs != self.gen_arity(sg, tree, args, callee, sf) { return self.err(); }
+        let want = self.gen_arity(sg, tree, args, callee, sf);
+        if nargs != want { return self.arity(sg, tree, args, paren, at, want, nargs); }
         if b == UNK {
             if args != NONE { self.poison_kids(tree, args as usize); }
             return UNK;
