@@ -4,11 +4,13 @@
 import bkinds;
 import captures;
 import diag;
+import diag_kinds;
 import diag_out;
 import dump;
 import dup;
 import dup_cmd;
 import dup_out;
+import holds;
 import kinds;
 import mb;
 import sigs;
@@ -46,27 +48,33 @@ fn add_file(k: &mut test_kit.Kit, pkg: u32, module: &str, rel: &str, abs: &str, 
     *k.fl.abs_path.get_mut(idx) = string.String.from_str(abs);
 }
 
-fn add_standin_lib(k: &mut test_kit.Kit, rt_extra: &str) -> (u32, u32) {
+// The stand-in std and runtime, std a dependency of package app. The kit cuts the dependency rows
+// by package in package order, so app's (the first package) comes first.
+fn add_standin_lib(k: &mut test_kit.Kit, app: u32, rt_extra: &str) {
     let rt = k.package("runtime", true, false, true);
     let std_p = k.package("std", true, false, true);
+    k.dep(app, "std", std_p);
     k.dep(std_p, "runtime", rt);
     add_file(k, rt, "empty", "empty.stv", "/lib/runtime/empty.stv", if mem.str_bytes(rt_extra).len() > 0 then rt_extra else LIB_EMPTY);
     add_file(k, std_p, "core", "core.stv", "/lib/std/core.stv", LIB_CORE);
     add_file(k, std_p, "io", "io.stv", "/lib/std/io.stv", LIB_IO);
     add_file(k, std_p, "string", "string.stv", "/lib/std/string.stv", LIB_STRING);
-    return (rt, std_p);
 }
 
 fn run_dup_kit(k: test_kit.Kit, opts: dup.Options) -> dup.Report {
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    let _ = holds.holds_itself(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let base = sigs.baseline(mem.str_bytes("x86_64-linux-v2"));
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
     tc.fx.name_errors(&o.rows, &o.ds, &o.toks, &o.tree);
-    let mut d = diag.Diags.new();
     testgen.check_tests(&mut d, &mut tc, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let typing = holds.typing_errors(&tc, &o.ds, &o.tree);
+    holds.alias_and_layout(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, typing.as_slice());
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
@@ -81,8 +89,7 @@ fn run_dup_kit(k: test_kit.Kit, opts: dup.Options) -> dup.Report {
 fn golden_kit(extra_src: &str, main_src: &str) -> test_kit.Kit {
     let mut k = test_kit.kit();
     let app = k.package("report", false, true, false);
-    let (_, std_p) = add_standin_lib(&mut k, "");
-    k.dep(app, "std", std_p);
+    add_standin_lib(&mut k, app, "");
     if mem.str_bytes(extra_src).len() > 0 {
         add_file(&mut k, app, "extra", "src/extra.stv", "/app/src/extra.stv", extra_src);
     }
@@ -140,8 +147,7 @@ test fn all_flag_const_values_and_cli_parsing() {
 
     let mut k1 = test_kit.kit();
     let app1 = k1.package("app", false, true, false);
-    let (_, std1) = add_standin_lib(&mut k1, rt_dup);
-    k1.dep(app1, "std", std1);
+    add_standin_lib(&mut k1, app1, rt_dup);
     add_file(&mut k1, app1, "b", "src/b.stv", "/app/src/b.stv", app_b);
     add_file(&mut k1, app1, "main", "src/main.stv", "/app/src/main.stv", app_a);
     let r_user = run_dup_kit(k1, dup.default_options());
@@ -152,8 +158,7 @@ test fn all_flag_const_values_and_cli_parsing() {
 
     let mut k2 = test_kit.kit();
     let app2 = k2.package("app", false, true, false);
-    let (_, std2) = add_standin_lib(&mut k2, rt_dup);
-    k2.dep(app2, "std", std2);
+    add_standin_lib(&mut k2, app2, rt_dup);
     add_file(&mut k2, app2, "b", "src/b.stv", "/app/src/b.stv", app_b);
     add_file(&mut k2, app2, "main", "src/main.stv", "/app/src/main.stv", app_a);
     let r_all = run_dup_kit(k2, dup.Options.{ all: true, min_size: 5 });
