@@ -15,6 +15,7 @@ import lex;
 import modules;
 import sigs;
 import source;
+import tc_discard;
 import tc_rows;
 import text;
 import ir.types;
@@ -502,6 +503,11 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             text.push_u128(&mut buf, h, l);
             d.arg("index", buf.as_slice());
             num_arg(d, &mut buf, "lanes", g.a.as_slice()[k]);
+        } else if code == 210 {
+            d.begin(210, if case == tc_discard.C_RESULT then "result" else "");
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
+            d.role("start", f, s, 0);
         } else if code == 205 {
             d.begin(205, "");
             buf.clear();

@@ -9,7 +9,7 @@
 // - a `requires` / `ensures` clause (E0211, E0212, E0213);
 // - E0207: a body end or a `return` of a `-> never` body where the checker's path rule leaves
 //   unknown whether the path ends (`typeck.body_end`, `never_return`, marked there);
-// - E0210: an expression statement without assignment whose type is not `()` or `never`;
+// - E0210: an expression statement without assignment whose type is not decided (`tc_discard`);
 // - E0801 / E0808: a `spawn` with no `scope` around it in its fn, closure, or `spawn` body;
 // - E0219, E0503, E0601: a `for` loop of no decided kind, a chunk loop without a tail clause,
 //   or one that binds `&mut` lanes from a source that is not a `&mut` sequence;
@@ -111,7 +111,7 @@ impl tc_rows.Typeck {
             if k == K_EXPR_STMT {
                 let e = base + ks[ks.len() - 1] as usize;
                 let v = self.nty.as_slice()[e];
-                if ks.len() == 1 && v != self.t_unit && v != self.t_never { return true; }
+                if ks.len() == 1 && v == UNK { return true; }
             } else if k == K_STMT && tk(t, a) == terminals.T_KW_SPAWN {
                 if !in_scope(sg, t, tree, r) { return true; }
             } else if k == K_FOR_STMT {

@@ -1,0 +1,27 @@
+// The body checker's E0210 (types/check, see `typeck`): an expression statement without
+// assignment whose value is of a type other than `()` and `never`. A value of the error type, or
+// of a type that holds it, has its own diagnostic; one this stage does not decide (`UNK`) is left
+// to `tc_silent`.
+import consteval;
+import sigs;
+import tc_rows;
+import ir.types;
+
+const NONE: u32 = tc_rows.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+// E0210 case `result`: the value is a `std.core.Result` itself (a = the type).
+pub const C_RESULT: u8 = 1;
+
+impl tc_rows.Typeck {
+    // The expression statement whose expression is row e, of value v (forced, the error type
+    // kept).
+    pub fn discard(&mut self, sg: &sigs.Sigs, e: usize, v: u32) {
+        if v == NONE || v == UNK || v == ERR || v == self.t_unit || v == self.t_never || tc_rows.is_lit(v) { return; }
+        let tab = &sg.cx.tab;
+        if consteval.has_error(tab, v) { return; }
+        let res = self.res != NONE && tab.tag_of(v) == types.TK_ADT && tab.a_of(v) == self.res;
+        self.report(210, if res then C_RESULT else 0u8, e as% u32, v, NONE, NONE);
+    }
+}

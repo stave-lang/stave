@@ -68,6 +68,7 @@ import tc_builtins;
 import tc_chain;
 import tc_closure;
 import tc_diag;
+import tc_discard;
 import tc_facts;
 import tc_ops;
 import tc_pat;
@@ -1010,7 +1011,8 @@ impl tc_rows.Typeck {
                 // checked (stage0's `compound_assign`)
                 if op != terminals.T_EQ && self.dg.len() == n0 { self.compound(sg, op, lt, first_tok(tree, self.base + ks[1] as usize)); }
             } else {
-                let _ = self.force_at(lhs);
+                let v = self.force_e_at(lhs);
+                self.discard(sg, lhs, v);
             }
             return;
         }
