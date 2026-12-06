@@ -211,7 +211,7 @@ test fn pattern_step_two_traits_supply() {
 test fn silent_forms() {
     let (o, _, tc) = check(SILENT);
     let fx = &tc.fx;
-    let names = ["alone", "rep", "bad_bound"];
+    let names = ["alone", "bad_bound"];
     for i in 0..names.len() {
         let d = item(&o, names[i]) as usize;
         debug.assert(fx.body.as_slice()[d] & tc_facts.B_ERROR_UNK != 0, "a form where stage0 may report: error state unknown");
@@ -222,6 +222,8 @@ test fn silent_forms() {
     debug.assert(fx.body.as_slice()[far] == tc_facts.B_CHECKED | tc_facts.B_ERROR, "a shift by too much: the checker's E0205");
     let left = item(&o, "left") as usize;
     debug.assert(fx.body.as_slice()[left] == tc_facts.B_CHECKED | tc_facts.B_ERROR, "a discarded value: the checker's E0210");
+    let rep = item(&o, "rep") as usize;
+    debug.assert(fx.body.as_slice()[rep] == tc_facts.B_CHECKED | tc_facts.B_ERROR, "a repeat of a value that is not Copy: the checker's E0418");
     // (`raw`: an unsafe operation is `unsafety`'s, after the checker)
     let clean = ["all", "spin", "arms", "near", "inside", "raw", "raw_ok", "ok_bound"];
     for i in 0..clean.len() {

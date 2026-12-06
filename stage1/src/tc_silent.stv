@@ -14,8 +14,7 @@
 // - E0219, E0503, E0601: a `for` loop of no decided kind, a chunk loop without a tail clause,
 //   or one that binds `&mut` lanes from a source that is not a `&mut` sequence;
 // - E0205: a shift by a const or static this stage has no value of (`tc_shift`);
-// - E0418: an array repeat `[e; n]` of a length other than 1 whose element type is not Copy in
-//   the body's environment;
+// - E0418: an array repeat `[e; n]` whose element's Copy question is still open (`tc_repeat`);
 // - a fn item made a value that is `unsafe`, `extern`, has a param `from` clause or a fn-typed
 //   param (`thread.join`, `par_for`, `par_for_mut` among those: E0807); a step whose callee is
 //   a `Drop` method (E0909), or needs a target feature the body has not proven (E0704), or a
@@ -100,7 +99,6 @@ impl tc_rows.Typeck {
         let blk = consteval.child(tree, base, g, K_BLOCK);
         let (blo, bhi) = if blk == NONE then (0u32, 0u32) else (tree.tok.as_slice()[blk as usize], tree.tok_end.as_slice()[blk as usize]);
         if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 || (fl & decls.F_TEST != 0 && (sg.params.row(d as usize).len() > 0 || sg.feats.as_slice()[d as usize] != 0)) { return true; }
-        let mut hit = false;
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
             let a = tree.tok.as_slice()[r];
@@ -116,14 +114,9 @@ impl tc_rows.Typeck {
                 if !in_scope(sg, t, tree, r) { return true; }
             } else if k == K_FOR_STMT {
                 if self.silent_for(tab, tree, base, r) { return true; }
-            } else if k == K_PRIMARY && tk(t, a) == terminals.T_L_BRACKET && ks.len() == 2 && tk(t, tree.tok_end.as_slice()[base + ks[0] as usize]) == terminals.T_SEMI {
-                if self.silent_repeat(sg, r, base + ks[0] as usize) {
-                    if !self.tq.pending { return true; }
-                    hit = true;
-                }
             }
         }
-        return hit;
+        return false;
     }
 
     // `for` row r: no kind decided, or a chunk loop stage0 may refuse.
@@ -137,26 +130,6 @@ impl tc_rows.Typeck {
         let mb = b != NONE && b != UNK && b != ERR && tab.tag_of(b) == types.TK_REF && tab.a_of(b) == 1;
         let kk = fk & tc_facts.FK_KIND;
         return mb && kk != tc_facts.FK_SEQ_MUT && kk != tc_facts.FK_VEC_SEQ_MUT;
-    }
-
-    // Array repeat row r with element row e: stage0's E0418 unless the length is 1 or the
-    // element is Copy in the body's environment (a question not answered yet: the body is
-    // checked again; in the last round it stays marked).
-    fn silent_repeat(&mut self, sg: &sigs.Sigs, r: usize, e: usize) -> bool {
-        let tab = &sg.cx.tab;
-        let at = self.nty.as_slice()[r];
-        let et = self.nty.as_slice()[e];
-        if at == NONE || at == UNK || at == ERR || tab.tag_of(at) != types.TK_ARRAY { return false; }
-        let xs = tab.x(at);
-        if xs[0] == types.GA_VALUE && xs[1] == 0 && xs[2] == 1 { return false; }
-        if et == NONE || et == UNK || et == ERR { return false; }
-        let tag = tab.tag_of(et);
-        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_PTR { return false; }
-        if tag == types.TK_REF && tab.a_of(et) == 0 { return false; }
-        let cp = self.tq.tr.lang.copy_tr;
-        if cp == NONE { return true; }
-        let env = self.tq.env_of(sg, self.sc);
-        return self.tq.holds(sg, env, et, cp) != tc_traits.A_YES;
     }
 
     // The steps of the check: a callee stage0 refuses or gates at a call or as a value.

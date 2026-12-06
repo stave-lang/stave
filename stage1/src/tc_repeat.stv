@@ -1,0 +1,54 @@
+// The body checker's E0418 (types/check, see `typeck`): an array repeat `[e; n]` whose length is
+// not the value 1 (a const generic length is not known to be 1) and whose element type is not
+// Copy in the body's environment, at `e`. A question the trait solver has not answered yet
+// leaves the body to a later round; still open in the last round, the body is `stage0_only`.
+import ast;
+import consteval;
+import generated.node_kinds;
+import generated.terminals;
+import lex;
+import sigs;
+import tc_rows;
+import tc_traits;
+import ir.types;
+
+const NONE: u32 = tc_rows.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+impl tc_rows.Typeck {
+    // E0418 at each array repeat of rows lo..=g whose element is not Copy (a = the element type).
+    pub fn repeat_ends(&mut self, sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, lo: usize, g: usize) {
+        for r in lo..g + 1 {
+            if consteval.kind(tree, r) != node_kinds.KIND_PRIMARY || consteval.tk(t, tree.tok.as_slice()[r]) != terminals.T_L_BRACKET { continue; }
+            let ks = tree.kids.row(r);
+            if ks.len() != 2 || consteval.tk(t, tree.tok_end.as_slice()[self.base + ks[0] as usize]) != terminals.T_SEMI { continue; }
+            let e = self.base + ks[0] as usize;
+            let (a, et) = self.repeat_copy(sg, r);
+            if a == tc_traits.A_NO {
+                self.report(418, 0u8, e as% u32, et, NONE, NONE);
+            } else if a == tc_traits.A_WAIT {
+                self.stage0_only();
+            }
+        }
+    }
+
+    // Whether the element of array repeat row r is Copy where its length needs it (`A_YES` when
+    // the check does not apply), and the element type (the array type's).
+    fn repeat_copy(&mut self, sg: &sigs.Sigs, r: usize) -> (u8, u32) {
+        let tab = &sg.cx.tab;
+        let at = self.nty.as_slice()[r];
+        if at == NONE || at == UNK || at == ERR || tab.tag_of(at) != types.TK_ARRAY { return (tc_traits.A_YES, NONE); }
+        let xs = tab.x(at);
+        if xs[0] == types.GA_VALUE && xs[1] == 0 && xs[2] == 1 { return (tc_traits.A_YES, NONE); }
+        let et = tab.a_of(at);
+        if et == NONE || et == UNK || et == ERR || consteval.has_error(tab, et) { return (tc_traits.A_YES, NONE); }
+        let tag = tab.tag_of(et);
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_PTR { return (tc_traits.A_YES, et); }
+        if tag == types.TK_REF && tab.a_of(et) == 0 { return (tc_traits.A_YES, et); }
+        let cp = self.tq.tr.lang.copy_tr;
+        if cp == NONE { return (tc_traits.A_WAIT, et); }
+        let env = self.tq.env_of(sg, self.sc);
+        return (self.tq.holds(sg, env, et, cp), et);
+    }
+}
