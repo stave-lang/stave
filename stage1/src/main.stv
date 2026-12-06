@@ -39,6 +39,7 @@ import diag_tc;
 import dump;
 import dump_lir;
 import dump_mir;
+import dup_cmd;
 import effects_ir;
 import files;
 import fmt_cmd;
@@ -211,6 +212,7 @@ fn main() -> i32 {
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "ir") { return ir_cmd.run(); }
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "fmt") { return fmt_cmd.run(); }
     if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "loops") { return loops_cmd.run(); }
+    if env.count() > 1 && text.eq_str(arg(1).as_bytes(), "dup") { return dup_cmd.run(); }
     let mut cli = Cli.{ root: string.String.from_str("."), dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, want_tokens: false, want_items: false, want_ast: false, want_strings: false, want_names: false, want_sigs: false, want_kinds: false, want_types: false, want_mir: false, want_lir: false, want_diags: false };
     match parse_args(&mut cli) {
         Result.Ok(_) => {}

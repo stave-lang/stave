@@ -16,7 +16,6 @@
 import bkinds;
 import consteval;
 import decls;
-import diag_kinds;
 import inst;
 import layout;
 import lw;
@@ -585,6 +584,49 @@ impl lw.Lower {
         let more = self.s_mono.fg_feats.as_slice()[root as usize] & ~declared & ~x.base;
         if more == 0 { return (declared, true); }
         return (features.closure(declared | more), true);
+    }
+
+    // A job for each instance and drop glue the feature graph reaches from the instance jobs:
+    // the generic instances they call or make into fn values, the glue of the types of their
+    // locals and of the values they make (whether or not a path drops one), and a glue's `Drop`
+    // impl and parts, dead arms left out. Lowering asks only for what it emits; stage0's call
+    // graph holds all of these. False when a node of the graph is not known.
+    pub fn reach_jobs(&mut self, x: &lw.In) -> bool {
+        let mut saved = vec.Vec::<u32>.new();
+        saved.extend_from_slice(self.ix.current());
+        let mut args = vec.Vec::<u32>.new();
+        let mut known = true;
+        for j in 0..self.jobs.len() {
+            let d = self.jobs.decl.as_slice()[j];
+            if self.jobs.kind.as_slice()[j] == lw_job_st.J_GLUE || d == NONE { continue; }
+            args.clear();
+            args.extend_from_slice(self.keys.args_of(j as% u32));
+            let root = self.ensure_root_feat_node(x, d, args.as_slice());
+            if root == NONE {
+                known = false;
+            } else if !self.s_mono.fg_exp.as_slice()[root as usize] {
+                self.resolve_feat_graph(x, root);
+            }
+        }
+        if saved.len() > 0 {
+            self.ix.enter(saved.as_slice());
+        } else {
+            self.ix.leave();
+        }
+        while self.s_mono.fg_jobbed < self.s_mono.fg_decl.len() {
+            let v = self.s_mono.fg_jobbed;
+            self.s_mono.fg_jobbed = v + 1;
+            if self.s_mono.fg_unk.as_slice()[v] { known = false; }
+            let d = self.s_mono.fg_decl.as_slice()[v];
+            if d == NONE {
+                let _ = self.job_of_glue(x, self.s_mono.fg_ty.as_slice()[v]);
+            } else {
+                args.clear();
+                args.extend_from_slice(self.s_mono.fg_keys.args_of(v as% u32));
+                let _ = self.inst_job(d, args.as_slice(), NONE);
+            }
+        }
+        return known;
     }
 
     fn init_fg(&mut self, x: &lw.In) {
@@ -1266,7 +1308,7 @@ impl lw.Lower {
     // and the built-in type, else `impl`), then its name.
     pub fn fn_path(&mut self, x: &lw.In, out: &mut vec.Vec<u8>, d: u32) {
         if x.ds.kind.as_slice()[d as usize] != decls.DK_METHOD {
-            diag_kinds.decl_path(out, x.ds, x.md, x.nm, d);
+            decls.decl_path(out, x.ds, x.md, x.nm, d);
             return;
         }
         let imp = x.ds.parent.as_slice()[d as usize];
@@ -1274,7 +1316,7 @@ impl lw.Lower {
         let h = if st != ERR && st as usize >= self.tab.len() then traits.head(&self.tab, ERR) else traits.head(&self.tab, st);
         let a = traits.head_decl(h);
         if a != NONE {
-            diag_kinds.decl_path(out, x.ds, x.md, x.nm, a);
+            decls.decl_path(out, x.ds, x.md, x.nm, a);
         } else {
             let m = x.ds.module.as_slice()[d as usize];
             let start = out.len();

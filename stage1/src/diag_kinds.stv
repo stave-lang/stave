@@ -51,33 +51,6 @@ fn pkg_of(ds: &decls.Decls, md: &modules.Modules, d: u32) -> u32 {
     return traits.decl_pkg(ds, md.mod_pkg.as_slice(), d);
 }
 
-// The dotted path of decl d (`main.Area`, `std.core.Copy`, `main.S.impl`).
-pub fn decl_path(out: &mut vec.Vec<u8>, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, d: u32) {
-    let mut chain = vec.Vec::<u32>.new();
-    let mut x = d;
-    while x != NONE {
-        chain.push(x);
-        if ds.kind.as_slice()[x as usize] == decls.DK_MODULE { break; }
-        x = ds.parent.as_slice()[x as usize];
-    }
-    let top = chain.as_slice()[chain.len() - 1];
-    let m = ds.module.as_slice()[top as usize];
-    let start = out.len();
-    if m != NONE { out.extend_from_slice(md.text(m as usize)); }
-    let mut j = chain.len();
-    while j > 0 {
-        j = j - 1;
-        let e = chain.as_slice()[j];
-        if ds.kind.as_slice()[e as usize] == decls.DK_MODULE { continue; }
-        if out.len() > start { out.push(46); }
-        if ds.kind.as_slice()[e as usize] == decls.DK_IMPL {
-            out.extend_from_slice(mem.str_bytes("impl"));
-        } else {
-            out.extend_from_slice(nm.tab.text(ds.name.as_slice()[e as usize] as usize));
-        }
-    }
-}
-
 // The members of every decl sorted by (parent, D): keys and decls.
 fn by_parent(ds: &decls.Decls) -> (vec.Vec<u64>, vec.Vec<u32>) {
     let mut keys = vec.Vec::<u64>.new();
@@ -675,7 +648,7 @@ fn copy_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &mo
             let tr = tq.tr.lang.ops.as_slice()[k];
             d.begin(422, "");
             buf.clear();
-            decl_path(&mut buf, ds, md, nm, tr);
+            decls.decl_path(&mut buf, ds, md, nm, tr);
             d.arg("trait", buf.as_slice());
             d.arg("type", self_text);
             let mut call = vec.Vec::<u8>.new();
@@ -783,7 +756,7 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
         }
         if ds.kind.as_slice()[tr as usize] != decls.DK_TRAIT { continue; }
         buf.clear();
-        decl_path(&mut buf, ds, md, nm, tr);
+        decls.decl_path(&mut buf, ds, md, nm, tr);
         let tpath = buf.as_slice();
         if tr != lang.drop && incoherent(tab, sg, ds, md, &lang, i, tr) {
             d.begin(420, "");
@@ -952,7 +925,7 @@ fn drop_views(d: &mut diag.Diags, tab: &types.Table, sg: &sigs.Sigs, ds: &decls.
     }
     let it = ds.item.as_slice()[i as usize];
     let mut path = vec.Vec::<u8>.new();
-    decl_path(&mut path, ds, md, nm, def);
+    decls.decl_path(&mut path, ds, md, nm, def);
     for p in 0..named.len() {
         if !named.as_slice()[p] { continue; }
         d.begin(414, "drop");

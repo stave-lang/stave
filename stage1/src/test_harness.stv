@@ -1,7 +1,6 @@
 // `test fn` IR caller emission, zero-parameter `main` wiring, static deduplication, input
 // literal rendering, and `INPUT_MARKER` / `SKIP_MARKER` output parsing (`harness.rs`).
 import decls;
-import diag_kinds;
 import files;
 import intern;
 import modules;
@@ -251,7 +250,7 @@ pub fn root_test_fns(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls
         let pkg = md.mod_pkg.as_slice()[dm as usize] as usize;
         if pkg >= fl.pkg_root.len() || !fl.pkg_root.as_slice()[pkg] { continue; }
         pbuf.clear();
-        diag_kinds.decl_path(&mut pbuf, ds, md, nm, d as% u32);
+        decls.decl_path(&mut pbuf, ds, md, nm, d as% u32);
         let mut hit = NONE;
         for f in 0..m.fns() {
             if hit == NONE && m.has_body(f) && m.fn_path.row(f).eq(pbuf.as_slice()) { hit = f as% u32; }

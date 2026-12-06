@@ -10,7 +10,6 @@ import cg_scc;
 import consteval;
 import decls;
 import diag;
-import diag_kinds;
 import diag_sigs;
 import effects;
 import effects_ir;
@@ -576,7 +575,7 @@ pub fn shared_statics(
             source_name(&mut callee, cg, cl_idx.as_slice(), sg, ds, md, nm, to);
             source_name(&mut at, cg, cl_idx.as_slice(), sg, ds, md, nm, end_node);
             sname.clear();
-            diag_kinds.decl_path(&mut sname, ds, md, nm, st_d);
+            decls.decl_path(&mut sname, ds, md, nm, st_d);
             tname.clear();
             let sty = sg.cx.ty.as_slice()[st_d as usize];
             if sty != NONE { diag_sigs.display(&mut tname, sg, ds, nm, &sc, sty); }

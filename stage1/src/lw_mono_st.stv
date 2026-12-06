@@ -33,6 +33,8 @@ pub struct St {
     pub fg_elo: vec.Vec<u32>,
     pub fg_en: vec.Vec<u32>,
     pub fg_epool: vec.Vec<u32>,
+    // the feature graph's nodes below this one have a job (`reach_jobs`)
+    pub fg_jobbed: usize,
 }
 
 pub fn new() -> St {
@@ -59,6 +61,7 @@ pub fn new() -> St {
         fg_elo: vec.Vec::<u32>.new(),
         fg_en: vec.Vec::<u32>.new(),
         fg_epool: vec.Vec::<u32>.new(),
+        fg_jobbed: 0,
     };
 }
 
@@ -87,5 +90,6 @@ impl St {
         self.fg_elo.clear();
         self.fg_en.clear();
         self.fg_epool.clear();
+        self.fg_jobbed = 0;
     }
 }
