@@ -68,6 +68,7 @@ import tc_rows;
 import tc_traits;
 import testgen;
 import typeck;
+import unsafety;
 import ir.bytes;
 import ir.canon;
 import ir.model;
@@ -380,6 +381,8 @@ fn main() -> i32 {
             let st = stmts.build(&nm, &toks, &cut, &tree);
             let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
             let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
+            // stage0's checker reports these: every later pass reads the bodies' error flags
+            unsafety.check(&mut d, c, &sg, &ds, &md, &fl, &nm, &lx, &set, &toks, &cut, &tree, &bk);
             // the call graph reads the kinds of the bodies' types (drop glue)
             let cg = callgraph.build_all(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
             recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);
