@@ -142,6 +142,9 @@ pub const SIGKILL: i32 = 9;
 pub const SIGCHLD: usize = 17;
 pub const WNOHANG: i32 = 1;
 pub const MFD_CLOEXEC: u32 = 1;
+// an executable memory file where `vm.memfd_noexec` would make it non-executable (EINVAL before 6.3)
+pub const MFD_EXEC: u32 = 16;
+pub const EBADF: isize = 9;
 pub const POLLIN: u16 = 1;
 pub const POLLERR: u16 = 8;
 pub const POLLHUP: u16 = 16;
@@ -358,7 +361,8 @@ pub fn kill(pid: i32, sig: i32) -> isize {
 // SIGCHLD as the exit signal and no shared state: the child runs on its own copy of the memory
 // and the caller's stack. The child of a process with several threads holds only the calling one,
 // so up to its execve or exit_group it may only make system calls (no allocation, no lock).
-pub fn fork() -> isize {
+pub unsafe("in the child, up to its execve or exit_group, the caller makes system calls only: no allocation, no lock, no panic")
+fn fork() -> isize {
     return unsafe("a fork shares no memory with the parent: each process works on its own copy") sys.sc5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
 }
 
@@ -385,6 +389,12 @@ pub fn pipe2(fds: &mut [i32; 2], flags: u32) -> isize {
 // says so.
 pub fn dup3(oldfd: i32, newfd: i32, flags: u32) -> isize {
     return unsafe("dup3 takes no memory") sys.sc3(SYS_DUP3, fd_arg(oldfd), fd_arg(newfd), flags as usize);
+}
+
+// A close-on-exec copy of fd at the lowest free number >= min (`F_DUPFD_CLOEXEC`), or -errno
+// (EBADF: fd is not open).
+pub fn dup_min(fd: i32, min: i32) -> isize {
+    return unsafe("F_DUPFD_CLOEXEC takes a number, no memory") fcntl(fd, 1030, min as% usize);
 }
 
 pub unsafe("path points to a NUL-terminated byte string")

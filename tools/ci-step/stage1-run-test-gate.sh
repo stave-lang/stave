@@ -97,6 +97,12 @@ test fn inputs_fail(x: u32) requires(x < 1000) {
 test fn inputs_skipped(x: u32) requires(x % 1000 == 7) {
     debug.assert(x % 1000 == 7, "filtered");
 }
+
+test fn bad_utf8_stdout() {
+    let b: [u8; 4] = [104, 105, 255, 10];
+    let _ = io.write_all(1, &b);
+    debug.assert(false, "not UTF-8");
+}
 EOF
 pkg withdep bin '
 [dependencies]
@@ -118,7 +124,7 @@ import std.debug;
 import dep;
 
 fn main() -> i32 {
-    return dep.twice(0) as i32;
+    return dep.twice(0) as% i32;
 }
 
 test fn uses_dep() {
@@ -138,13 +144,20 @@ same() {
   mkdir -p "$d"
   r0=0
   r1=0
-  (cd "$dir" && timeout 600 "$S0" "$@" </dev/null >"$d/out0" 2>"$d/err0") || r0=$?
-  (cd "$dir" && PATH="/bin:/usr/bin" timeout 600 "$S1" "$@" </dev/null >"$d/out1" 2>"$d/err1") || r1=$?
+  if [ -n "${CLOSED_STDIN:-}" ]; then
+    (cd "$dir" && timeout 600 "$S0" "$@" 0<&- >"$d/out0" 2>"$d/err0raw") || r0=$?
+    (cd "$dir" && PATH="/bin:/usr/bin" timeout 600 "$S1" "$@" 0<&- >"$d/out1" 2>"$d/err1") || r1=$?
+  else
+    (cd "$dir" && timeout 600 "$S0" "$@" </dev/null >"$d/out0" 2>"$d/err0raw") || r0=$?
+    (cd "$dir" && PATH="/bin:/usr/bin" timeout 600 "$S1" "$@" </dev/null >"$d/out1" 2>"$d/err1") || r1=$?
+  fi
+  # stage0 alone prints the compiler selection, stack, and emulation lines; its prefix is `stave:`
+  grep -v -E "^(compiled on |stack: |emulated: )" "$d/err0raw" | sed "s/^stave: /stage1: /" >"$d/err0" || true
   n=$((n + 1))
-  if [ "$r0" != "$r1" ] || ! cmp -s "$d/out0" "$d/out1"; then
+  if [ "$r0" != "$r1" ] || ! cmp -s "$d/out0" "$d/out1" || ! cmp -s "$d/err0" "$d/err1"; then
     echo "stage1-run-test-gate: DIFF $label: $* (exit stage0=$r0 stage1=$r1)"
     diff "$d/out0" "$d/out1" | head -n 20 || true
-    tail -n 5 "$d/err1"
+    diff "$d/err0" "$d/err1" | head -n 10 || true
     fail=1
   fi
 }
@@ -162,6 +175,17 @@ same test-input "$P" test outcomes --filter main.inputs_fail --exact --input 24
 same test-input-past "$P" test outcomes --filter main.inputs_fail --exact --input 99999
 same test-input-several "$P" test outcomes --input 0
 same test-dep "$P" test withdep
+if ! grep -q '^ok        test main.uses_dep$' "$OUT/cmp/test-dep/out1"; then
+  echo "stage1-run-test-gate: test-dep ran no test fn of the root"
+  fail=1
+fi
+# fd 0 closed in the parent: the memory file and pipes must not take the child's standard fds
+CLOSED_STDIN=1 same test-closed-stdin "$P" test outcomes --filter main.passes --exact
+# a name longer than the kernel's memfd label limit
+long="$(printf 'a%.0s' $(seq 250))"
+printf 'import std.io;\n\nfn main() -> i32 {\n    io.print("long\\n");\n    return 0;\n}\n' >"$P/$long.stv"
+same run-long-name "$P" run "$long.stv"
+CLOSED_STDIN=1 same run-closed-stdin "$P" run "$long.stv"
 
 R="$ROOT/tests/conformance/run"
 for name in bounds_ok arena atomic_ops assign_target_roots bounds_empty arena_full; do

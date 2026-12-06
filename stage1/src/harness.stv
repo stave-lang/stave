@@ -116,7 +116,7 @@ pub fn tail_text(src: &[u8]) -> string.String {
         if end[k] == 10 { seen = seen + 1; }
         if end[k] == 10 && seen == TAIL_LINES { line_start = k + 1; }
     }
-    return text.string_of(&end[line_start..end.len()]);
+    return text.string_of(text.lossy(&end[line_start..end.len()]).as_slice());
 }
 fn push_rust_debug_float(out: &mut vec.Vec<u8>, b: &[u8]) {
     let neg = b.len() > 0 && b[0] == 45;

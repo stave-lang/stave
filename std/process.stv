@@ -52,6 +52,31 @@ fn close_fd(fd: i32) {
     if fd >= 0 { let _ = os.close(fd); }
 }
 
+// The memory file's label is cut to this many bytes (the kernel refuses more than 249).
+const MAX_LABEL: usize = 200;
+
+// r (an fd or -errno) moved to a number >= 3: with fd 0, 1, or 2 closed here the kernel hands out
+// that number, and the child's dup3 onto 0..2 would replace it before execve reads it.
+fn high(r: isize) -> isize {
+    if r < 0 || r > 2 { return r; }
+    let h = os.dup_min(r as% i32, 3);
+    close_fd(r as% i32);
+    return h;
+}
+
+// A close-on-exec pipe whose both ends are >= 3: 0 or -errno.
+fn high_pipe(p: &mut [i32; 2]) -> isize {
+    let r = os.pipe2(p, os.O_CLOEXEC);
+    if r < 0 { return r; }
+    let a = high(p[0] as isize);
+    let b = high(p[1] as isize);
+    p[0] = if a < 0 then NO_FD else a as% i32;
+    p[1] = if b < 0 then NO_FD else b as% i32;
+    if a < 0 { return a; }
+    if b < 0 { return b; }
+    return 0;
+}
+
 // The exit status of a wait4 status word: the exit code, or 128 + the signal that ended it.
 fn exit_of(status: i32) -> i32 {
     let sig = status & 0x7f;
@@ -185,9 +210,13 @@ fn child_errno(report: i32) -> i32 {
 
 // The memory file holding image; name (no NUL byte) labels it.
 fn mem_file(name: &[u8], image: &[u8]) -> Result<i32, io.Error> {
+    // the kernel takes labels of at most 249 bytes
     let mut label = vec.Vec::<u8>.new();
-    let _ = push_c(&mut label, name);
-    let r = unsafe("label is NUL-terminated and alive during the call") os.memfd_create(mem.slice_ptr(label.as_slice()), os.MFD_CLOEXEC);
+    let _ = push_c(&mut label, &name[0..(if name.len() > MAX_LABEL then MAX_LABEL else name.len())]);
+    let lp = mem.slice_ptr(label.as_slice());
+    let mut r = unsafe("label is NUL-terminated and alive during the call") os.memfd_create(lp, os.MFD_CLOEXEC | os.MFD_EXEC);
+    if r == -os.EINVAL { r = unsafe("label is NUL-terminated and alive during the call") os.memfd_create(lp, os.MFD_CLOEXEC); }
+    r = high(r);
     if r < 0 { return Result.Err(io.os_error(r)); }
     let fd = r as% i32;
     match io.write_all(fd, image) {
@@ -223,7 +252,7 @@ fn dev_null() -> isize {
     let z = "/dev/null\0";
     loop {
         let r = unsafe("z is a NUL-terminated literal") os.openat(os.AT_FDCWD, mem.str_ptr(z), os.O_RDONLY | os.O_CLOEXEC, 0);
-        if r != -os.EINTR { return r; }
+        if r != -os.EINTR { return high(r); }
     }
 }
 
@@ -253,16 +282,27 @@ fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], capture: b
     if capture {
         let n = dev_null();
         if n < 0 { bad = n; } else { fds[0] = n as% i32; }
-        if bad == 0 { bad = os.pipe2(&mut po, os.O_CLOEXEC); }
-        if bad == 0 { bad = os.pipe2(&mut pe, os.O_CLOEXEC); }
+        if bad == 0 { bad = high_pipe(&mut po); }
+        if bad == 0 { bad = high_pipe(&mut pe); }
         ends = [po[0], pe[0]];
         fds[1] = po[1];
         fds[2] = pe[1];
     }
-    if bad == 0 { bad = os.pipe2(&mut report, os.O_CLOEXEC); }
+    if !capture {
+        // a standard fd closed here is /dev/null in the child, as a Rust parent gives it
+        for k in 0i32..3 {
+            let probe = os.dup_min(k, 3);
+            if probe >= 0 { close_fd(probe as% i32); }
+            if probe == -os.EBADF && bad == 0 {
+                let n = dev_null();
+                if n < 0 { bad = n; } else { fds[k as% usize] = n as% i32; }
+            }
+        }
+    }
+    if bad == 0 { bad = high_pipe(&mut report); }
     let mut pid: isize = 0;
     if bad == 0 {
-        pid = os.fork();
+        pid = unsafe("the child below makes system calls only, up to its execve or exit_group") os.fork();
         if pid == 0 {
             unsafe("dir_at is 0 or dir, NUL-terminated; path, argv, and envp are NUL-terminated strings and NULL-terminated arrays, alive in the child's copy") {
                 child(fds, dir_at, mem.slice_ptr(path.as_slice()), mem.slice_ptr(argv.as_slice()), mem.slice_ptr(envp.as_slice()), report[1]);

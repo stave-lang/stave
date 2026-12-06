@@ -490,7 +490,7 @@ fn run_elf(p: &Plan, k: usize, name: &[u8], elf: &[u8]) -> Result<process.Ran, i
 // The failure row of a test process that ran as r.
 fn push_failed(rep: &mut harness.TestFnReport, p: &Plan, name: &[u8], r: &process.Ran, inputs: bool, total: usize, started: usize, skipped: usize, failing: usize, shown: &[u8], replay: &[u8]) {
     let so = harness.tail_text(harness.without_markers(r.stdout.as_slice()).as_slice());
-    let (kind, code, se) = if r.timed_out then (harness.OUT_FAILED_TIMEOUT, (match p.timeout_secs { Option.Some(s) => s, Option.None => 0 }) as% i64, harness.tail_text(text.lossy(r.stderr.as_slice()).as_slice())) else (harness.OUT_FAILED_EXIT, r.exit as i64, text.string_of(text.lossy(r.stderr.as_slice()).as_slice()));
+    let (kind, code, se) = if r.timed_out then (harness.OUT_FAILED_TIMEOUT, (match p.timeout_secs { Option.Some(s) => s, Option.None => 0 }) as% i64, harness.tail_text(r.stderr.as_slice())) else (harness.OUT_FAILED_EXIT, r.exit as i64, text.string_of(text.lossy(r.stderr.as_slice()).as_slice()));
     if !inputs {
         rep.push_simple(name, kind, code, so.as_bytes(), se.as_bytes(), &[0u8][0..0]);
         return;

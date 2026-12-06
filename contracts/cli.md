@@ -391,7 +391,7 @@ Planned commands (exit codes as above):
   this order, or `none`: `fs` (read write pread64 pwrite64 openat close fstat lseek fsync fdatasync
   ftruncate fcntl flock getdents64 unlinkat mkdirat renameat2 readlinkat fchmod memfd_create pipe2 dup3 chdir ppoll), `mem` (mmap munmap mremap mprotect
   madvise), `thread` (clone3 clone futex sched_getaffinity sched_yield), `proc` (exit_group exit
-  getpid kill execve wait4), `time` (clock_gettime), `random` (getrandom), `signal` (rt_sigaction
+  getpid kill wait4), `exec` (execve), `time` (clock_gettime), `random` (getrandom), `signal` (rt_sigaction
   rt_sigprocmask sigaltstack), `net` (none in v1; planned with `gpu-sm86` server ops). The classes are the
   `runtime/syscalls.list` entries a `runtime.os` fn issues; an `extern "C"` call adds `ffi`.
   `--json`: `{"package":"app","caps":["fs","time"]}` per line.

@@ -1,6 +1,7 @@
 // Unit tests of `stage1 run` and `stage1 test` (`run_cmd`, `test_cmd`) and of `std.process`:
 // argument parsing and refusals, and a child process's exit status, captured output, working
 // directory, and time limit (the test binary runs itself with an argument naming the child's part).
+import harness;
 import run_cmd;
 import test_cmd;
 import test_kit;
@@ -105,4 +106,16 @@ test fn run_image_reports_status_output_cwd_and_limit() {
     let junk: [u8; 4] = [1, 2, 3, 4];
     let not_elf = process.run_image("child", &junk, args.as_slice(), "", true, 60000);
     debug.assert(not_elf.is_err(), "an image the kernel cannot execute is an error");
+    let mut long = vec.Vec::<u8>.new();
+    for _ in 0usize..250 { long.push(97); }
+    let name = text.string_of(long.as_slice());
+    let l = process.run_image(name.as_str(), img.as_slice(), args.as_slice(), "/", true, 60000).unwrap();
+    debug.assert(l.exit == 0 && text.eq_str(l.stdout.as_slice(), "no manifest\n"), "a name past the kernel's label limit still runs");
+}
+
+test fn output_tails_decode_invalid_utf8_lossily() {
+    let b: [u8; 4] = [104, 105, 255, 10];
+    debug.assert(harness.tail_text(&b).as_bytes().eq(&[104u8, 105, 0xef, 0xbf, 0xbd, 10]), "one U+FFFD per invalid sequence");
+    let c: [u8; 3] = [0xe2, 0x82, 10];
+    debug.assert(harness.tail_text(&c).as_bytes().eq(&[0xefu8, 0xbf, 0xbd, 10]), "a cut sequence is one U+FFFD");
 }
