@@ -108,8 +108,9 @@ pub fn for_source(tab: &types.Table, t: u32, vec_item: u32) -> (u8, bool) {
 
 impl tc_rows.Typeck {
     // The source rules of a `for` loop over source row it (NONE: none) of type src, annotation b
-    // (NONE: none), tail clause row tc (NONE: none): reports them when they are decided; returns
-    // the source's class (`FS_UNKNOWN`: not decided) and whether it is a place.
+    // (NONE: none; `ERR`: of the error type, an element loop), tail clause row tc (NONE: none):
+    // reports them when they are decided; returns the source's class (`FS_UNKNOWN`: not decided)
+    // and whether it is a place.
     pub fn for_rules(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, it: u32, src: u32, b: u32, chunk: bool, tc: u32) -> (u8, bool) {
         if it == NONE || src == UNK || b == UNK { return (FS_UNKNOWN, false); }
         let tab0 = &sg.cx.tab;
@@ -141,8 +142,9 @@ impl tc_rows.Typeck {
         }
         if case != NONE { self.report(219, case as% u8, it, NONE, NONE, NONE); }
         if !chunk {
-            // stage0's span of a node without children (`tail exact;`) is its first token
-            if tc != NONE {
+            // stage0's span of a node without children (`tail exact;`) is its first token; an
+            // annotation of the error type checks no tail
+            if tc != NONE && b != ERR {
                 let a = tree.tok.as_slice()[tc as usize];
                 let one = tree.kids.row(tc as usize).len() == 0;
                 self.report_span(601, C_ELEMENT_LOOP, if one then a else NONE, if one then a else NONE, tc, NONE, NONE, NONE);

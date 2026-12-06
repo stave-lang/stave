@@ -1918,7 +1918,9 @@ impl tc_rows.Typeck {
             let ty = sigs.lower(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, c, false, self.sc);
             self.silent_adt_ty(sg, ds, ty);
             let b = self.known(ty);
-            self.acc.as_mut_slice()[r] = b;
+            // an annotation of the error type is the binding's (stage0's `for_stmt`): an element
+            // loop whose element is not looked at
+            self.acc.as_mut_slice()[r] = if ty == ERR then ERR else b;
             self.nty.as_mut_slice()[c] = b;
             return false;
         }
@@ -1926,7 +1928,7 @@ impl tc_rows.Typeck {
             let b = self.acc.as_slice()[r];
             let tag = if b == NONE || b == UNK then types.TK_NEVER else sg.cx.tab.tag_of(b);
             // a vector or reference binding gives its source no context
-            let h = if b == UNK then UNK else if b == NONE || tag == types.TK_VECTOR || tag == types.TK_REF then NONE else sg.cx.tab.key(types.TK_RANGE, b, 0);
+            let h = if b == UNK || b == ERR then UNK else if b == NONE || tag == types.TK_VECTOR || tag == types.TK_REF then NONE else sg.cx.tab.key(types.TK_RANGE, b, 0);
             self.set_hint(c, h);
             return true;
         }
@@ -1943,7 +1945,8 @@ impl tc_rows.Typeck {
             // a chunk loop binds its vector annotation whatever the source's element
             if !chunk {
                 // a source that is none binds the error type (its E0219 reported)
-                let e = if tc_for.no_source(cls) then ERR else self.element(sg, ds, nm, src, first_tok(tree, r), it);
+                // the rules not decided: no element is looked at (the loop is `stage0_only`)
+                let e = if tc_for.no_source(cls) || b == ERR then ERR else if cls == tc_for.FS_UNKNOWN then UNK else self.element(sg, ds, nm, src, first_tok(tree, r), it);
                 // an element not decided: an iterator whose `next` lookup is not (E0219, E0908,
                 // E0414 at the element), or an annotation's E0201
                 if e == UNK { self.stage0_only(); }

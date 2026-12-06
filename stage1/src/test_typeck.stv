@@ -15,6 +15,7 @@ import sigs;
 import tc_builtins;
 import tc_facts;
 import tc_rows;
+import test_ffi_check;
 import test_kit;
 import typeck;
 import ir.types;
@@ -245,4 +246,21 @@ test fn self_row_reset_step_recv_not_val_blanket_and_alias_bounds() {
         let fl = tc.fx.body.as_slice()[d as usize];
         debug.assert(fl & (tc_facts.B_ERROR | tc_facts.B_UNKNOWN | tc_facts.B_ERROR_UNK) == 0, "valid blanket, deep discarded, and arg-bearing trait bounds pass cleanly");
     }
+}
+
+// A `for` annotation of the error type is the binding's: the element is not looked at, so no
+// E0219 of the iterator's `next` (or of a source with no `next`) is added to the annotation's
+// own error.
+test fn for_error_annotation_skips_the_element() {
+    let (d1, _) = check_diags("struct It { n: u32 }\nimpl It {\n    fn next(&self) -> Option<u32> { return Option.None; }\n}\nfn f() {\n    for x: never in It.{ n: 1 } {\n        let _ = x;\n    }\n}\nfn main() {}\n");
+    debug.assert(test_ffi_check.count(&d1, 209) == 1 && test_ffi_check.count(&d1, 219) == 0, "E0209 alone, no next-shape");
+    let (d2, _) = check_diags("fn f<T>(it: T) {\n    for x: never in it {\n        let _ = x;\n    }\n}\nfn main() {}\n");
+    debug.assert(test_ffi_check.count(&d2, 209) == 1 && test_ffi_check.count(&d2, 219) == 0, "E0209 alone, no not-source");
+}
+
+// Under an annotation of the error type the source's own rules still apply: an array place is
+// E0219 beside the annotation's error.
+test fn for_error_annotation_keeps_the_source_rules() {
+    let (d, _) = check_diags("fn f() {\n    let a = [1u32];\n    for x: never in a {\n    }\n}\nfn main() {}\n");
+    debug.assert(test_ffi_check.count(&d, 209) == 1 && test_ffi_check.count(&d, 219) == 1, "E0209 and E0219 of the place");
 }
