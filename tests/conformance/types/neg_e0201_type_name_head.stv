@@ -1,0 +1,88 @@
+//~ CHECK-ONLY
+// A name of a type, a trait, or a module heads no value: a call of it is E0201 `not-callable` at
+// the name (its arguments checked without a context), an index, `?`, or tuple step after it is
+// E0201 `not-value` at the head, and so is the name alone (generic arguments after a built-in
+// type name, a type param, or a module are not read). A built-in fn is called, never a value.
+import std.mem;
+
+struct S {
+    a: u32,
+}
+
+struct P<T> {
+    a: T,
+}
+
+enum E {
+    A(u8),
+    B,
+}
+
+trait Tr {
+    fn k(self) -> u32;
+}
+
+impl Tr for u32 {
+    fn k(self) -> u32 {
+        return self;
+    }
+}
+
+fn builtin_calls(w: u32) {
+    let a = vec(w); //~ ERROR E0201
+    let b = u32(1); //~ ERROR E0201
+    let c = f32x4(w, w); //~ ERROR E0201
+    let d = f32x4::<u32>(w); //~ ERROR E0201
+    let e = u32(w).a; //~ ERROR E0201
+}
+
+fn builtin_steps() {
+    let a = vec[0]; //~ ERROR E0201
+    let b = u32[0]; //~ ERROR E0201
+    let c = never?; //~ ERROR E0201
+    let d = str.0; //~ ERROR E0201
+    let e = vec::<u32>[0]; //~ ERROR E0201
+    let f = u32::<u8>.a; //~ ERROR E0208
+    let g = vec::<u32>; //~ ERROR E0201
+}
+
+fn decl_names(w: u32) {
+    let a = S; //~ ERROR E0201
+    let b = P::<u8>; //~ ERROR E0201
+    let c = E; //~ ERROR E0201
+    let d = Tr; //~ ERROR E0201
+    let e = mem; //~ ERROR E0201
+    let f = S(w); //~ ERROR E0201
+    let g = P::<u8>(w); //~ ERROR E0201
+    let h = Tr(w); //~ ERROR E0201
+    let i = mem(w); //~ ERROR E0201
+}
+
+fn params<T>(x: T) {
+    let a = T; //~ ERROR E0201
+    let b = T(x); //~ ERROR E0201
+}
+
+impl S {
+    fn own(&self) {
+        let a = Self; //~ ERROR E0201
+        let b = Self(1u32); //~ ERROR E0201
+    }
+}
+
+fn builtin_fns() {
+    let a = size_of; //~ ERROR E0201
+    let b = align_of::<u32>; //~ ERROR E0201
+}
+
+fn found(w: u32) -> u32 {
+    let a = u32.k(w);
+    let b = u32::<u8>.k(w);
+    let c = f32x4::<u8>.splat(1.0);
+    let d = E; //~ ERROR E0201
+    return a + b;
+}
+
+fn main() -> i32 {
+    return 0;
+}

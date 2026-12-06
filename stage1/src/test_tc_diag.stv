@@ -540,6 +540,23 @@ test fn literal_then_arm_keeps_error_context() {
     debug.assert(n == 2, "E0202 after the two literals without a suffix");
 }
 
+// A type, trait, or module name heads no value: called, E0201 `not-callable` at the name; with
+// an index, `?`, or alone, `not-value`; a type-relative method of a scalar is still found.
+test fn type_name_heads_no_value() {
+    let (d, _) = check("struct S {\n    a: u32,\n}\ntrait Tr {\n    fn k(self) -> u32;\n}\nimpl Tr for u32 {\n    fn k(self) -> u32 { return self; }\n}\nfn f<T>(w: u32, x: T) -> u32 {\n    let a = vec(w);\n    let b = S::<u8>(w);\n    let c = u32[0];\n    let e = never?;\n    let g = S;\n    let h = T;\n    let i = size_of;\n    let j = vec::<u32>[0];\n    return u32::<u8>.k(w);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`vec(w)` of type `_` cannot be called\n"), "a built-in type called");
+    debug.assert(test_kit.has(ms, "`S::<u8>(w)` of type `_` cannot be called\n"), "a struct called, the call's whole text");
+    debug.assert(test_kit.has(ms, "`u32` is not a value\n"), "an index after a scalar type");
+    debug.assert(test_kit.has(ms, "`never` is not a value\n"), "`?` after `never`");
+    debug.assert(test_kit.has(ms, "`S` is not a value\n"), "a struct alone");
+    debug.assert(test_kit.has(ms, "`T` is not a value\n"), "a type param alone");
+    debug.assert(test_kit.has(ms, "`size_of` is not a value\n"), "a built-in fn alone");
+    debug.assert(test_kit.has(ms, "`vec::<u32>` is not a value\n"), "generic arguments after a built-in type name");
+    debug.assert(d.len() == 9, "one report each (with `S::<u8>`'s own count), none for the found method");
+}
+
 // A tuple variant called with `()` under a context of the error type is E0201 `arity`, as under
 // any other context.
 test fn variant_without_payload_under_error_context() {
