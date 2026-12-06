@@ -1,0 +1,41 @@
+//~ CHECK-ONLY
+// E0803 at each form of call of an `unsafe` method outside `unsafe(..)`: through a generic
+// param's bound, a turbofish, a type (`S.load(..)`), a trait (`Load.load(..)`). A call whose
+// argument count is wrong is E0201 alone: the count is checked first.
+trait Load {
+    unsafe("p is valid for reads") fn load(&self, p: *const u32) -> u32;
+}
+
+struct S { k: u32 }
+
+impl Load for S {
+    unsafe("p is valid for reads") fn load(&self, p: *const u32) -> u32 {
+        return unsafe("the caller guarantees p is valid") *p + self.k;
+    }
+}
+
+impl S {
+    pub unsafe("p is valid for reads") fn pick<const N: usize>(&self, p: *const u32) -> u32 {
+        return unsafe("the caller guarantees p is valid") *p;
+    }
+}
+
+fn via<T: Load>(t: &T, p: *const u32) -> u32 {
+    let a = t.load(p); //~ ERROR E0803
+    let b = unsafe("p points to a live u32") t.load(p);
+    return a + b;
+}
+
+fn main() -> i32 {
+    let x: u32 = 1;
+    let s = S.{ k: 2 };
+    let p = &x as *const u32;
+    let a = s.pick::<4>(p); //~ ERROR E0803
+    let b = unsafe("p points to x") s.pick::<4>(p);
+    let c = S.load(&s, p); //~ ERROR E0803
+    let d = Load.load(&s, p); //~ ERROR E0803
+    let e = s.load(p, p); //~ ERROR E0201
+    // `unsafe(..)` covers the operand it prefixes: here the parenthesized sum
+    let f = unsafe("p points to x") (S.load(&s, p) + Load.load(&s, p)) + via(&s, p);
+    return 0;
+}
