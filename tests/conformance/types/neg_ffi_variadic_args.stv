@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+// E0813 for a variadic argument of a generic param's type and of a reference; none for a call
+// whose argument count is wrong (E0201 alone: the count is checked first). Promoted ints, `f64`,
+// and thin raw pointers pass.
+unsafe("printf as declared in stdio.h") extern "C" {
+    fn printf(f: *const u8, ...) -> i32;
+}
+
+fn show<T>(f: *const u8, t: T, r: &u32, p: *const T) -> i32 {
+    let a = unsafe("fmt is an empty format") printf(f, p, *r, *r as f64);
+    let b = unsafe("fmt is an empty format") printf(f,
+        t, //~ ERROR E0813
+        r); //~ ERROR E0813
+    let c = unsafe("fmt is an empty format") printf(); //~ ERROR E0201
+    return a + b + c;
+}
+
+fn main() -> i32 {
+    return 0;
+}

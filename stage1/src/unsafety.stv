@@ -1,0 +1,266 @@
+// The unsafe-operation rule (E0803) over the checked bodies, read from the body checker's facts
+// (`tc_facts` rows, node types): each operation outside every `unsafe(..)` block or expression of
+// its body is reported where stage0 reports it, and its body has an error. The operations:
+// - `*` on a raw pointer (at the `*`);
+// - any use of a `static mut` (at its name);
+// - the built-in methods `read`, `write`, `write_stream` (at the name), and `fence_stream` (at
+//   its name), before their argument count is checked;
+// - `soa_read` and `soa_write` with their turbofish (at the name), and a call of an `unsafe` fn,
+//   method, or trait method, or of an `extern` import (at the callee's name), once the checker
+//   accepted the call's argument count (stage0 checks the count first: a call it refuses as E0201
+//   `arity` is not an unsafe operation);
+// - the `next` a `for` loop calls when it is `unsafe` (at the loop's source).
+// An `unsafe` fn's body is no unsafe context; a closure or `spawn` body is inside the contexts
+// around it. A form whose answer the checker left undecided (an operand it did not type, a
+// method call whose `(` is not found) reports nothing and leaves its body's error state unknown
+// (`tc_facts.B_ERROR_UNK`).
+import ast;
+import bkinds;
+import cg_whole;
+import consteval;
+import decls;
+import diag;
+import diag_tc;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import intern;
+import items;
+import lex;
+import modules;
+import resolve;
+import sigs;
+import source;
+import tc_builtins;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+const K_ARGS: u8 = node_kinds.KIND_ARGS;
+const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
+const K_STMT: u8 = node_kinds.KIND_STMT;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+
+// The sites found: per report its token and, for a span over a whole node, that node's row
+// (NONE: the token's span); the bodies with a report, and those whose state is left unknown.
+struct Found {
+    tok: vec.Vec<u32>,
+    node: vec.Vec<u32>,
+    err: vec.Vec<u32>,
+    unk: vec.Vec<u32>,
+}
+
+// A checked body: its decl, first node row, decl node row, and token range a..z.
+pub struct Body {
+    pub d: u32,
+    pub base: usize,
+    pub lo: usize,
+    pub g: usize,
+    pub a: u32,
+    pub z: u32,
+}
+
+impl Copy for Body {}
+
+// The body of decl d; its `d` is NONE when the checker did not check one.
+pub fn body_of(tc: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, d: u32) -> Body {
+    let none = Body.{ d: NONE, base: 0, lo: 0, g: 0, a: 0, z: 0 };
+    if tc.fx.body.as_slice()[d as usize] & tc_facts.B_CHECKED == 0 { return none; }
+    let it = ds.item.as_slice()[d as usize];
+    let n = ds.node.as_slice()[d as usize];
+    if it == NONE || n == NONE { return none; }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let g = base + n as usize;
+    let lo = g - tree.size.as_slice()[g] as usize;
+    return Body.{ d: d, base: base, lo: lo, g: g, a: tree.tok.as_slice()[g], z: tree.tok_end.as_slice()[g] };
+}
+
+// The target rows of body b: lo..hi of the checker's rows (sorted by token).
+pub fn steps(fx: &tc_facts.Facts, b: Body) -> (usize, usize) {
+    return (search.lower_bound(fx.tok.as_slice(), b.a), search.lower_bound(fx.tok.as_slice(), b.z));
+}
+
+// The `(` of every call whose argument count the checker refused (E0201 `arity` of a body's last
+// check), sorted.
+pub fn refused_calls(tc: &tc_rows.Typeck) -> vec.Vec<u32> {
+    let g = &tc.dg;
+    let mut out = vec.Vec::<u32>.new();
+    for k in 0..g.len() {
+        let d = g.d.as_slice()[k];
+        if d == NONE || g.code.as_slice()[k] != 201 || g.case.as_slice()[k] != tc_rows.C_ARITY { continue; }
+        if g.pass.as_slice()[k] != tc.last_pass.as_slice()[d as usize] { continue; }
+        out.push(g.lo.as_slice()[k]);
+    }
+    let p = sort.sort_perm(out.as_slice());
+    let mut s = vec.Vec::<u32>.with_capacity(p.len());
+    for i in 0..p.len() {
+        s.push(out.as_slice()[p.as_slice()[i] as usize]);
+    }
+    return s;
+}
+
+// The row of the `Args` node that opens after the `(` at token lp in body b (NONE: none, the
+// call has no argument).
+pub fn args_at(tree: &ast.Ast, b: Body, lp: u32) -> u32 {
+    for r in b.lo..b.g + 1 {
+        if tree.kind.as_slice()[r] == K_ARGS && tree.tok.as_slice()[r] == lp + 1 { return r as% u32; }
+    }
+    return NONE;
+}
+
+// Adds flag bit to the bodies of decls ds.
+pub fn mark(tc: &mut tc_rows.Typeck, ds: &[u32], bit: u8) {
+    for i in 0..ds.len() {
+        let d = ds[i] as usize;
+        let o = tc.fx.body.as_slice()[d];
+        tc.fx.body.as_mut_slice()[d] = o | bit;
+    }
+}
+
+// E0803 over every checked body; a body with a report gets the error flag.
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds) {
+    let f = find(tc, sg, ds, md, fl, nm, t, cut, tree, bk);
+    for i in 0..f.tok.len() {
+        let n = f.node.as_slice()[i];
+        let (fi, s, z) = if n == NONE then modules.tok_span(lx, set, t, f.tok.as_slice()[i]) else diag_tc.node_span(tree, lx, set, t, n);
+        d.begin(803, "");
+        d.end(fi, s, z);
+    }
+    mark(tc, f.err.as_slice(), tc_facts.B_ERROR);
+    mark(tc, f.unk.as_slice(), tc_facts.B_ERROR_UNK);
+}
+
+fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds) -> Found {
+    let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
+    let fx = &tc.fx;
+    let tab = &sg.cx.tab;
+    let refused = refused_calls(tc);
+    let fence = modules.lookup(&nm.tab, mem.str_bytes("fence_stream"));
+    let soa_read = modules.lookup(&nm.tab, mem.str_bytes("soa_read"));
+    let soa_write = modules.lookup(&nm.tab, mem.str_bytes("soa_write"));
+    let mut out = Found.{ tok: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), err: vec.Vec::<u32>.new(), unk: vec.Vec::<u32>.new() };
+    let mut depth = vec.Vec::<u32>.new();
+    for dd in 0..ds.decls() {
+        let b = body_of(tc, ds, tree, dd as% u32);
+        if b.d == NONE { continue; }
+        contexts(&mut depth, t, tree, b);
+        let before = out.tok.len();
+        let mut unk = false;
+        for r in b.lo..b.g + 1 {
+            let a = tree.tok.as_slice()[r];
+            let ks = tree.kids.row(r);
+            if tree.kind.as_slice()[r] != K_UNARY || consteval.tk(t, a) != terminals.T_STAR || ks.len() != 1 || inside(depth.as_slice(), b, a) { continue; }
+            let o = tc.nty.as_slice()[b.base + ks[0] as usize];
+            if o == NONE || o == UNK || tc_rows.is_lit(o) {
+                unk = true;
+            } else if o != ERR && tab.tag_of(o) == types.TK_PTR {
+                out.tok.push(a);
+                out.node.push(NONE);
+            }
+        }
+        let (rlo, rhi) = steps(fx, b);
+        for x in rlo..rhi {
+            let tok = fx.tok.as_slice()[x];
+            if fx.d.as_slice()[x] != b.d || inside(depth.as_slice(), b, tok) { continue; }
+            let k = fx.kind.as_slice()[x];
+            let c = fx.decl.as_slice()[x];
+            let mut at = NONE;
+            let mut node = NONE;
+            if k == tc_facts.T_GLOBAL {
+                if c != NONE && (c as usize) < ds.decls() && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && ds.flags.as_slice()[c as usize] & decls.F_MUT != 0 { at = tok; }
+            } else if k == tc_facts.T_BUILTIN {
+                if tc_builtins.is_unsafe_method(c) { at = tok; }
+            } else if k == tc_facts.T_BIFN {
+                let soa = c != NONE && (c == soa_read || c == soa_write) && fx.ty.as_slice()[x] != NONE && !search.contains(refused.as_slice(), tok);
+                if (c != NONE && c == fence) || soa {
+                    at = cg_whole.callee_name(&ix, tok);
+                    if at == NONE { unk = true; }
+                }
+            } else if (k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_METHOD || k == tc_facts.T_NEXT) && c != NONE && (c as usize) < ds.decls() && sg.sflags.as_slice()[c as usize] & sigs.SF_UNSAFE != 0 {
+                if k == tc_facts.T_NEXT {
+                    node = for_source(tree, t, b, tok);
+                    if node == NONE { unk = true; } else { at = tok; }
+                } else if k == tc_facts.T_METHOD {
+                    let lp = method_paren(t, tok);
+                    if lp == NONE {
+                        unk = true;
+                    } else if !search.contains(refused.as_slice(), lp) {
+                        at = tok;
+                    }
+                } else if consteval.tk(t, tok) == terminals.T_L_PAREN && !search.contains(refused.as_slice(), tok) {
+                    // (a `T_FN` row at another token makes a fn item a value: no call)
+                    at = cg_whole.callee_name(&ix, tok);
+                    if at == NONE { unk = true; }
+                }
+            }
+            if at != NONE {
+                out.tok.push(at);
+                out.node.push(node);
+            }
+        }
+        if out.tok.len() > before { out.err.push(b.d); }
+        if unk { out.unk.push(b.d); }
+    }
+    return out;
+}
+
+// For body b, per token a..=z: how many `unsafe(..)` blocks and expressions hold it (a
+// statement or a unary expression whose first token is `unsafe`), as starts and ends counted
+// then summed.
+fn contexts(depth: &mut vec.Vec<u32>, t: &lex.Tokens, tree: &ast.Ast, b: Body) {
+    let n = (b.z - b.a + 1) as usize;
+    let mut open = col.filled(n, 0u32);
+    let mut shut = col.filled(n, 0u32);
+    for r in b.lo..b.g + 1 {
+        let k = tree.kind.as_slice()[r];
+        let a = tree.tok.as_slice()[r];
+        if (k != K_STMT && k != K_UNARY) || consteval.tk(t, a) != terminals.T_KW_UNSAFE { continue; }
+        let i = (a - b.a) as usize;
+        let e = (tree.tok_end.as_slice()[r] - b.a) as usize;
+        let o = open.as_slice()[i] + 1;
+        open.as_mut_slice()[i] = o;
+        let c = shut.as_slice()[e] + 1;
+        shut.as_mut_slice()[e] = c;
+    }
+    depth.clear();
+    let mut run: u32 = 0;
+    for i in 0..n {
+        run = run + open.as_slice()[i] - shut.as_slice()[i];
+        depth.push(run);
+    }
+}
+
+// Whether token tok of body b is inside an `unsafe(..)` context (`contexts`).
+fn inside(depth: &[u32], b: Body, tok: u32) -> bool {
+    if tok < b.a || tok > b.z { return false; }
+    return depth[(tok - b.a) as usize] > 0;
+}
+
+// The `(` of the method call whose name is token seg, past a turbofish `::<..>` (NONE: none).
+fn method_paren(t: &lex.Tokens, seg: u32) -> u32 {
+    let k = consteval.tk(t, seg + 1);
+    if k == terminals.T_L_PAREN { return seg + 1; }
+    if k != terminals.T_COLON_COLON || consteval.tk(t, seg + 2) != terminals.T_LT { return NONE; }
+    let (e, partial) = resolve.angle_end(t.kind.as_slice(), (seg + 2) as usize);
+    let q = (if partial then e - 1 else e) as% u32;
+    return if consteval.tk(t, q) == terminals.T_L_PAREN then q else NONE;
+}
+
+// The source expression of the `for` loop of body b whose `for` is token tok (NONE: none).
+fn for_source(tree: &ast.Ast, t: &lex.Tokens, b: Body, tok: u32) -> u32 {
+    for r in b.lo..b.g + 1 {
+        if tree.kind.as_slice()[r] == K_FOR_STMT && tree.tok.as_slice()[r] == tok && consteval.tk(t, tok) == terminals.T_KW_FOR { return consteval.expr_child(tree, b.base, r); }
+    }
+    return NONE;
+}

@@ -26,6 +26,7 @@ import dump;
 import dump_lir;
 import dump_mir;
 import effects_ir;
+import ffi_check;
 import files;
 import fmt_cmd;
 import holds;
@@ -58,7 +59,9 @@ import tc_rows;
 import tc_traits;
 import testgen;
 import text;
+import threads;
 import typeck;
+import unsafety;
 import ir.bytes;
 import ir.canon;
 import ir.model;
@@ -544,6 +547,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if !over {
         diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, set, &toks, &cut);
         diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, fl, &lx, set, &toks, &tree);
+        ffi_check.sig_diags(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
     }
     let sigs_ok = sg.cx.skip == consteval.CV_NONE;
     let mut kd: Option<kinds.Kinds> = Option.None;
@@ -598,6 +602,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let st = stmts.build(&nm, &toks, &cut, &tree);
             let cp = captures.build(&sg, &ds, set, &toks, &cut, &tree, c);
             let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
+            // stage0's checker reports these: every later pass reads the bodies' error flags
+            unsafety.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk);
+            ffi_check.variadic_diags(&mut d, c, &sg, &ds, &nm, &lx, set, &toks, &tree);
+            threads.check(&mut d, c, &mut sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, &cp);
             let cg = callgraph.build_all(&sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
             recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
             let (mut m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, set);

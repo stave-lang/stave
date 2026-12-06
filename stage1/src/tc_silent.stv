@@ -20,8 +20,8 @@
 //   the body's environment;
 // - a fn item made a value that is `unsafe`, `extern`, has a param `from` clause or a fn-typed
 //   param (`thread.join`, `par_for`, `par_for_mut` among those: E0807); a step whose callee is
-//   variadic (E0813), a `Drop` method (E0909), or needs a target feature the body has not
-//   proven (E0704), or a call through a fn value whose type needs one (E0704).
+//   a `Drop` method (E0909), or needs a target feature the body has not proven (E0704), or a
+//   call through a fn value whose type needs one (E0704).
 // - a node, binding, param, or return whose type holds a vector, mask, aligned slice, or fn type
 //   that needs a feature (the SIMD rules and lowering gates of the checker: E0601 to E0609,
 //   E0701 to E0704);
@@ -31,9 +31,10 @@
 //   (E0106, which this stage reports for patterns only);
 // - a `from` clause or a feature name inside the block (a closure's or a fn type's: E0514,
 //   E0515, E0708);
-// - an `unsafe` fn or `extern` import called, a raw pointer dereferenced, or a built-in method
-//   on a raw pointer, outside an `unsafe` block or expression (E0803); a `static` named (E0809);
+// - a `static` named (E0809);
 // - a step binding generic params (`silent_bounds`).
+// The unsafe operations outside `unsafe(..)` (E0803) are `unsafety`'s, after the checker; the
+// arguments passed through `...` (E0813) are `ffi_check`'s.
 // Not covered (bodies that may still differ): see `tc_facts.B_ERROR_UNK`.
 import ast;
 import decls;
@@ -65,7 +66,6 @@ const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
 const K_SHIFT: u8 = node_kinds.KIND_SHIFT;
 const K_STMT: u8 = node_kinds.KIND_STMT;
 const K_TAIL_CLAUSE: u8 = node_kinds.KIND_TAIL_CLAUSE;
-const K_UNARY: u8 = node_kinds.KIND_UNARY;
 const K_TYPE: u8 = node_kinds.KIND_TYPE;
 const K_FROM: u8 = node_kinds.KIND_FROM;
 const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
@@ -80,27 +80,17 @@ impl tc_rows.Typeck {
     // After the check of body d (decl node g, rows lo..=g, item rows from base): its forms where
     // stage0 may report a code this stage does not.
     pub fn silent_scan(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) {
-        // the token ranges of `unsafe` blocks and expressions
-        let mut ua = vec.Vec::<u32>.new();
-        let mut ub = vec.Vec::<u32>.new();
-        for r in lo..g + 1 {
-            let a = tree.tok.as_slice()[r];
-            if tk(t, a) == terminals.T_KW_UNSAFE {
-                ua.push(a);
-                ub.push(tree.tok_end.as_slice()[r]);
-            }
-        }
         // while a question is not answered yet the scan goes on, so the body asks all its
         // questions in one round (`tc_traits`)
-        let f = self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g, ua.as_slice(), ub.as_slice());
+        let f = self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g);
         if f && !self.tq.pending {
             self.stage0_only();
             return;
         }
-        if self.silent_steps(sg, ds, t, ua.as_slice(), ub.as_slice()) || f { self.stage0_only(); }
+        if self.silent_steps(sg, ds, t) || f { self.stage0_only(); }
     }
 
-    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize, ua: &[u32], ub: &[u32]) -> bool {
+    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> bool {
         let dk = ds.kind.as_slice()[d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD { return true; }
         let tab = &sg.cx.tab;
@@ -121,10 +111,6 @@ impl tc_rows.Typeck {
             if k == K_REQUIRES || k == K_ENSURES { return true; }
             if simd_ty(tab, self.nty.as_slice()[r]) || simd_ty(tab, self.loc.as_slice()[r]) { return true; }
             if (k == K_FROM || k == K_PARAM_FROM || k == K_FEATURE) && a >= blo && a < bhi { return true; }
-            if k == K_UNARY && tk(t, a) == terminals.T_STAR && ks.len() == 1 {
-                let o = self.nty.as_slice()[base + ks[0] as usize];
-                if o != NONE && o != UNK && o != ERR && !tc_rows.is_lit(o) && tab.tag_of(o) == types.TK_PTR && !inside(ua, ub, a) { return true; }
-            }
             if k == K_EXPR_STMT {
                 let e = base + ks[ks.len() - 1] as usize;
                 let v = self.nty.as_slice()[e];
@@ -211,7 +197,7 @@ impl tc_rows.Typeck {
     }
 
     // The steps of the check: a callee stage0 refuses or gates at a call or as a value.
-    fn silent_steps(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, ua: &[u32], ub: &[u32]) -> bool {
+    fn silent_steps(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens) -> bool {
         let mut hit = false;
         for r in self.fx_lo..self.fx.rows() {
             let k = self.fx.kind.as_slice()[r];
@@ -220,11 +206,7 @@ impl tc_rows.Typeck {
                 if !self.tq.pending { return true; }
                 hit = true;
             }
-            if k == tc_facts.T_BUILTIN {
-                let rt = self.fx.ty.as_slice()[r];
-                if rt != NONE && rt != UNK && rt != ERR && sg.cx.tab.tag_of(rt) == types.TK_PTR && !inside(ua, ub, tok) { return true; }
-                continue;
-            }
+            if k == tc_facts.T_BUILTIN { continue; }
             if self.private_step(ds, r) { return true; }
             if k == tc_facts.T_GLOBAL {
                 let c = self.fx.decl.as_slice()[r];
@@ -246,10 +228,8 @@ impl tc_rows.Typeck {
             if c == NONE || c as usize >= ds.decls() { continue; }
             let ci = c as usize;
             let fl = sg.sflags.as_slice()[ci];
-            if (fl & sigs.SF_UNSAFE != 0 || ds.flags.as_slice()[ci] & decls.F_EXTERN_IMPORT != 0) && !inside(ua, ub, tok) { return true; }
             let value = k == tc_facts.T_FN && tk(t, tok) != terminals.T_L_PAREN;
             if value && (fl & (sigs.SF_UNSAFE | sigs.SF_ABI_C) != 0 || sg.pfrom.row(ci).len() > 0 || in_thread(sg, c)) { return true; }
-            if fl & sigs.SF_VARIADIC != 0 { return true; }
             if sg.feats.as_slice()[ci] & ~self.proven != 0 { return true; }
             let p = ds.parent.as_slice()[ci];
             let drop = self.tq.tr.lang.drop;
@@ -430,14 +410,6 @@ fn simd_ty(tab: &types.Table, x0: u32) -> bool {
             if xs[n + 1] != 0 || xs[n + 2] != 0 { return true; }
             st.extend_from_slice(&xs[0..n + 1]);
         }
-    }
-    return false;
-}
-
-// Whether token a is inside one of the ranges ua[i]..ub[i].
-fn inside(ua: &[u32], ub: &[u32], a: u32) -> bool {
-    for i in 0..ua.len() {
-        if a >= ua[i] && a < ub[i] { return true; }
     }
     return false;
 }

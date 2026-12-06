@@ -1,0 +1,74 @@
+// Thread-crossing captures (`threads`): E0802 per capture whose type lacks the trait its crossing
+// needs (by case and token), E0806 for an argument of `thread.join` / `par_for` that is no
+// closure literal or fn item, none in a body with another error.
+import captures;
+import diag;
+import diag_tc;
+import dump;
+import kinds;
+import sigs;
+import test_ffi_check;
+import test_kit;
+import text;
+import threads;
+import typeck;
+import std.debug;
+import std.mem;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub unsafe(\"s\") trait Send {}\npub unsafe(\"s\") trait Sync {}\n";
+
+const THREAD: &str = "import std.core;\npub fn join<A: core.Send, B: core.Send>(a: fn() -> A, b: fn() -> B) -> (A, B) {\n    return (a(), b());\n}\npub fn par_for(lo: usize, hi: usize, body: fn(usize)) {}\npub fn par_for_mut<T: core.Send>(xs: &mut [T], body: fn(usize, &mut T)) {}\n";
+
+// The program `main` through the checker, the captures, and `threads`: its diagnostics and
+// source.
+fn run(main_src: &str) -> (diag.Diags, test_kit.Out) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    k.file(s, "thread", THREAD);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    threads.check(&mut d, &mut tc, &mut sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.tree, &cp);
+    return (d, o);
+}
+
+// Whether d has a row of code c at byte offset off.
+fn has_at(d: &diag.Diags, c: u16, off: u32) -> bool {
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == c && d.start.as_slice()[i] == off { return true; }
+    }
+    return false;
+}
+
+test fn sent_captures() {
+    let (d, o) = run("import std.thread;\nstruct Raw { p: *const u8 }\nfn by_ref(r: Raw) {\n    scope {\n        spawn { let a = &r; }\n    }\n}\nfn by_mut(r: Raw) {\n    let mut q = r;\n    scope {\n        spawn { q = Raw.{ p: 0usize as *const u8 }; }\n    }\n}\nfn joined(r: Raw, n: u32) -> u32 {\n    let (a, b) = thread.join(fn() -> u32 { return n; }, fn() -> usize { return r.p as usize; });\n    return a;\n}\nfn main() {}\n");
+    // (rows in decl order)
+    let r = test_ffi_check.rows_of(&d, 802);
+    debug.assert(d.len() == 3, "three captures, nothing else");
+    debug.assert(test_kit.has(r.as_slice(), "sync|captured `&r` needs `Sync`, and `Raw` is not `Sync`\n") && test_kit.has(r.as_slice(), "|captured `q` of type `Raw` is not `Send`\n"), "a `&` capture needs Sync, a `&mut` one Send; a `u32` passes");
+    debug.assert(has_at(&d, 802, o.at(0, "r; }", 0)) && has_at(&d, 802, o.at(0, "q = Raw", 0)), "at the first use, at the first mutating use");
+}
+
+test fn shared_captures() {
+    let (d, _) = run("import std.thread;\nfn f(xs: &[u32]) -> u32 {\n    let mut n: u32 = 0;\n    thread.par_for(0, 2, fn(i: usize) { n = n + xs[i]; });\n    thread.par_for(0, 2, fn(i: usize) { let m = xs[i]; });\n    return n;\n}\nfn main() {}\n");
+    debug.assert(text.eq_str(test_ffi_check.rows_of(&d, 802).as_slice(), "par-mut|parallel loop body captures `n` by `&mut`\n"), "a `&mut` capture of a parallel body; `&[u32]` is Sync");
+}
+
+test fn fn_values() {
+    let (d, _) = run("import std.thread;\nfn sq(i: usize) {}\nfn f(g: fn(usize)) {\n    thread.par_for(0, 2, g);\n    thread.par_for(0, 2, sq);\n}\nfn main() {}\n");
+    debug.assert(text.eq_str(test_ffi_check.rows_of(&d, 806).as_slice(), "|argument of `thread.par_for` is a fn value whose captures are unknown\n"), "a fn-typed param passed on; a fn item is fine");
+}
+
+test fn body_with_error() {
+    let (d, _) = run("struct Raw { p: *const u8 }\nfn f(r: Raw) {\n    let z: u32 = true;\n    scope {\n        spawn { let a = &r; }\n    }\n}\nfn main() {}\n");
+    debug.assert(test_ffi_check.rows_of(&d, 802).len() == 0 && d.len() == 1, "a body with an error is not checked");
+}

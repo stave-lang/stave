@@ -1,0 +1,104 @@
+// The unsafe-operation rule (`unsafety`, E0803): each operation outside `unsafe(..)` at stage0's
+// token, none inside a block or expression (a closure in one included), an `unsafe` fn's body no
+// context, a call whose argument count the checker refused not reported, the error flag of a
+// body with a report.
+import bkinds;
+import diag;
+import diag_tc;
+import dump;
+import kinds;
+import sigs;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import typeck;
+import unsafety;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+
+const DECLS: &str = "unsafe(\"c\") extern \"C\" {\n    fn puts(s: *const u8) -> i32;\n}\nunsafe(\"p\") fn get(p: *const u32) -> u32 {\n    return unsafe(\"q\") *p;\n}\nstruct R { pub p: *mut u32 }\nimpl R {\n    pub unsafe(\"p\") fn set(&self, v: u32) {\n        unsafe(\"q\") { self.p.write(v); }\n    }\n}\nstatic mut N: u32 = 0;\n";
+
+// The program `main` (DECLS, then main_src) through the checker and `unsafety`: its diagnostics,
+// the checker's state, and the source.
+fn run(main_src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
+    let mut src = string.String.from_str(DECLS);
+    src.push_str(main_src);
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src.as_str());
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    unsafety.check(&mut d, &mut tc, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &bk);
+    return (d, tc, o);
+}
+
+// The byte offsets of the E0803 rows of d in their order.
+fn sites(d: &diag.Diags) -> vec.Vec<u32> {
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u32>.new();
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 803 { out.push(d.start.as_slice()[i]); }
+    }
+    return out;
+}
+
+// The body flags of fn `name` of module `main`.
+fn flags(tc: &tc_rows.Typeck, o: &test_kit.Out, name: &str) -> u8 {
+    let d = o.item(o.module("main"), name);
+    return tc.fx.body.as_slice()[d as usize];
+}
+
+test fn each_operation_outside() {
+    let (d, tc, o) = run("fn f(p: *mut u32, r: &R) -> u32 {\n    let a = *p;\n    let b = p.read();\n    p.write(a);\n    let c = get(p as *const u32);\n    r.set(b);\n    let e = puts(0usize as *const u8);\n    let n = N;\n    fence_stream();\n    return a + c;\n}\nfn main() {}\n");
+    let s = sites(&d);
+    debug.assert(s.len() == 8, "eight operations");
+    debug.assert(d.len() == 8, "nothing else");
+    debug.assert(s.as_slice()[0] == o.at(0, "*p;\n    let b", 0), "at the `*`");
+    debug.assert(s.as_slice()[1] == o.at(0, "read", 0), "at the built-in's name");
+    debug.assert(s.as_slice()[3] == o.at(0, "get(p as", 0), "at the callee's name");
+    debug.assert(s.as_slice()[4] == o.at(0, "set(b)", 0), "at the method's name");
+    debug.assert(s.as_slice()[6] == o.at(0, "N;", 0), "at the static's name");
+    debug.assert(s.as_slice()[7] == o.at(0, "fence_stream", 0), "at `fence_stream`");
+    debug.assert(flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "a body with a report has an error");
+}
+
+test fn inside_contexts() {
+    let (d, tc, o) = run("fn f(p: *mut u32, r: &R) -> u32 {\n    unsafe(\"x\") {\n        let a = *p + p.read() + get(p as *const u32);\n        r.set(a);\n        let g = fn(y: u32) -> u32 { return y + N; };\n    }\n    return unsafe(\"x\") *p + unsafe(\"x\") N;\n}\nfn main() {}\n");
+    debug.assert(d.len() == 0, "every operation inside `unsafe(..)`, a closure's too");
+    debug.assert(flags(&tc, &o, "f") & tc_facts.B_ERROR == 0, "no error");
+}
+
+test fn known_state() {
+    let (d, tc, o) = run("fn f(p: *mut u32) -> u32 {\n    let a = unsafe(\"x\") *p;\n    unsafe(\"x\") { p.write(a); }\n    return a;\n}\nfn g(p: *mut u32) {\n    p.write(1);\n}\nfn main() {}\n");
+    debug.assert(sites(&d).len() == 1, "the write of `g`");
+    debug.assert(flags(&tc, &o, "f") & (tc_facts.B_ERROR | tc_facts.B_ERROR_UNK) == 0, "no error, a known state");
+    let fl = flags(&tc, &o, "g");
+    debug.assert(fl & tc_facts.B_ERROR != 0 && fl & tc_facts.B_ERROR_UNK == 0, "an error, a known one");
+}
+
+test fn unsafe_fn_body_and_closure() {
+    let (d, _, o) = run("unsafe(\"p\") fn h(p: *const u32) -> u32 {\n    let c = fn() -> u32 { return *p; };\n    return *p + c();\n}\nfn main() {}\n");
+    let s = sites(&d);
+    debug.assert(s.len() == 2, "an `unsafe` fn's body is no context, nor a closure in it");
+    debug.assert(s.as_slice()[0] == o.at(0, "*p; }", 0) && s.as_slice()[1] == o.at(0, "*p + c", 0), "in source order");
+}
+
+test fn refused_arity_first() {
+    let (d, _, o) = run("fn f(p: *const u32, r: &R) {\n    let a = get(p, p);\n    r.set();\n    let b = p.read(1u32);\n}\nfn main() {}\n");
+    let s = sites(&d);
+    debug.assert(s.len() == 1, "a call refused for its count is no unsafe operation; a built-in is checked first");
+    debug.assert(s.as_slice()[0] == o.at(0, "read(1u32)", 0), "the built-in `read`");
+}
