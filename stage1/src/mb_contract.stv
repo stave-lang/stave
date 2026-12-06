@@ -12,8 +12,9 @@
 //
 // f-strings: the holes as stage0's `cfg` finds them in the token (`\` skips a byte, `{{` opens
 // none, a hole ends at the first `}`); a hole the resolver took (names `.`-separated, then `}`)
-// that names a local or is `self` is a read of it; then the value, a fresh `String`. A hole with
-// a field path is not built: the checker keeps no step of a hole.
+// that names a local or is `self` is a read of it, its field path the place's fields (each
+// through the references before it); then the value, a fresh `String`. A field path's place
+// must have the type the checker gave the hole (its `Display` row), else the body is refused.
 //
 // Statics: per use a local stands for the static's storage, made from a constant, ended by no
 // statement, never dropped; an immutable one is `static-root`. A `&` of an immutable static's
@@ -22,11 +23,15 @@ import consteval;
 import decls;
 import generated.node_kinds;
 import generated.terminals;
+import intern;
 import mb;
 import mb_core;
 import mir;
+import pat_shape;
 import resolve;
 import tc_facts;
+import ir.types;
+import std.vec;
 
 const NONE: u32 = mb.NONE;
 
@@ -262,6 +267,10 @@ impl mb.Builder {
         if e > src.len() { e = src.len(); }
         let text = &src[s0..e];
         let (ulo, uhi) = x.sg.cx.uses.range(self.it, (n - self.base) as% u32);
+        // the holes (start, its `}`), then the checker's `Display` rows at the token: one per
+        // hole of names, in order
+        let mut hs = vec.Vec::<u32>.new();
+        let mut named: usize = 0;
         let mut j: usize = 2;
         while j < text.len() {
             let b = text[j];
@@ -277,35 +286,37 @@ impl mb.Builder {
             while k < text.len() && text[k] != 125 {
                 k = k + 1;
             }
-            if !self.hole(x, m, n, text, j + 1, k, (s0 + j + 1) as% u32, ulo, uhi) { return; }
+            if k < text.len() && hole_names(text, j + 1, k) {
+                hs.push((j + 1) as% u32);
+                hs.push(k as% u32);
+                named = named + 1;
+            }
             j = k + 1;
+        }
+        let mut disp = vec.Vec::<u32>.new();
+        let (dlo, dhi) = x.fx.at(x.tree.tok.as_slice()[n]);
+        for r in dlo..dhi {
+            if x.fx.kind.as_slice()[r] == tc_facts.T_DISPLAY { disp.push(r as% u32); }
+        }
+        for h in 0..named {
+            let start = hs.as_slice()[2 * h] as usize;
+            let row = if disp.len() == named then disp.as_slice()[h] else NONE;
+            if !self.hole(x, m, n, text, start, hs.as_slice()[2 * h + 1] as usize, (s0 + start) as% u32, ulo, uhi, row) { return; }
         }
         let _ = self.put_temp(x, m, mir.RV_PURE, 0, x.nty[n], n);
     }
 
-    // The hole of the f-string at row n whose text is `text[start..k]` (`k`: its `}`), at byte
-    // offset off of the file; ulo..uhi: the uses keyed at n. False when refused.
-    fn hole(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, text: &[u8], start: usize, k: usize, off: u32, ulo: usize, uhi: usize) -> bool {
-        if k >= text.len() { return true; }
-        // names `.`-separated: else the resolver took no hole here and nothing is read
-        let mut segs: usize = 0;
+    // The hole of names of the f-string at row n whose text is `text[start..k]` (`k`: its `}`),
+    // at byte offset off of the file; ulo..uhi: the uses keyed at n; row: the checker's
+    // `Display` row of the hole (NONE: not known). False when refused.
+    fn hole(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, text: &[u8], start: usize, k: usize, off: u32, ulo: usize, uhi: usize, row: u32) -> bool {
         let mut head_end = start;
-        let mut p = start;
-        loop {
-            let q = p;
-            while p < k && ((text[p] >= 48 && text[p] <= 57) || (text[p] >= 65 && text[p] <= 90) || (text[p] >= 97 && text[p] <= 122) || text[p] == 95) {
-                p = p + 1;
-            }
-            if p == q { return true; }
-            if segs == 0 { head_end = p; }
-            segs = segs + 1;
-            if p == k { break; }
-            if text[p] != 46 { return true; }
-            p = p + 1;
+        while head_end < k && text[head_end] != 46 {
+            head_end = head_end + 1;
         }
         if head_end == start + 4 && text[start] == 115 && text[start + 1] == 101 && text[start + 2] == 108 && text[start + 3] == 102 {
             // `self`
-            if segs > 1 || self.self_row == NONE {
+            if self.self_row == NONE {
                 self.unknown(mir.Q_FSTRING);
                 return false;
             }
@@ -314,8 +325,7 @@ impl mb.Builder {
                 self.unknown(mir.Q_FSTRING);
                 return false;
             }
-            self.read_hole(x, m, n, l);
-            return true;
+            return self.read_hole(x, m, n, l, text, head_end, k, row);
         }
         let mut u = self.use_at(x, ulo, uhi, off);
         if u == NONE {
@@ -333,7 +343,6 @@ impl mb.Builder {
             while q < k && text[q] != 46 {
                 q = q + 1;
             }
-            segs = segs - 1;
         }
         // a const, a static, a const param: nothing is read; any other name that is no local
         // is refused
@@ -350,9 +359,8 @@ impl mb.Builder {
             self.unknown(mir.Q_FSTRING);
             return false;
         }
-        // a field path's steps are no fact; `result` is no hole of a clause; in a closure body
-        // an outer local is its capture
-        if segs > 1 || consteval.kind(x.tree, bg) == K_ENSURES || bg < self.lo || bg > self.g {
+        // `result` is no hole of a clause; in a closure body an outer local is its capture
+        if consteval.kind(x.tree, bg) == K_ENSURES || bg < self.lo || bg > self.g {
             self.unknown(mir.Q_FSTRING);
             return false;
         }
@@ -361,16 +369,55 @@ impl mb.Builder {
             self.unknown(mir.Q_FSTRING);
             return false;
         }
-        self.read_hole(x, m, n, l);
-        return true;
+        return self.read_hole(x, m, n, l, text, head_end, k, row);
     }
 
-    // A read of local l at row n, as it is (a copy, whatever its type). Its span is the hole's
-    // name inside the f-string's token, which no token range gives: the token with no end.
-    fn read_hole(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, l: u32) {
-        self.pending(mir.O_COPY, l, 0, 0, self.local_ty(m, l), n as% u32);
+    // A read at row n of local l with the fields `text[at..k]` names (each after a `.`; none
+    // when at == k), as it is (a copy, whatever its type). Before each field the place goes
+    // through every reference; a field is a struct's, found by its name. Its span is the hole's
+    // first name inside the f-string's token, which no token range gives: the token with no
+    // end. False when refused: a step that finds no field or no field type, or a place whose
+    // type is not the one the checker gave the hole (row).
+    fn read_hole(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, l: u32, text: &[u8], at: usize, k: usize, row: u32) -> bool {
+        let tab = &x.sg.cx.tab;
+        let mut ty = self.local_ty(m, l);
+        let mut plo: u32 = 0;
+        let mut pn: u32 = 0;
+        let mut p = at;
+        while p < k {
+            let q = p + 1;
+            p = q;
+            while p < k && text[p] != 46 {
+                p = p + 1;
+            }
+            while mb_core.is_ty(ty) && tab.tag_of(ty) == types.TK_REF {
+                let (dk, inner) = self.deref_of(x, ty);
+                plo = self.extend(m, plo, pn, dk as% u8, 0, 0, inner);
+                pn = pn + 1;
+                ty = inner;
+            }
+            let mut ft = NONE;
+            if mb_core.is_ty(ty) && tab.tag_of(ty) == types.TK_ADT && x.ds.kind.as_slice()[tab.a_of(ty) as usize] == decls.DK_STRUCT {
+                let d = tab.a_of(ty);
+                let fi = pat_shape.field_sym(x.ds, x.tq.mem_k.as_slice(), x.tq.mem_d.as_slice(), d, intern.find_str(&x.nm.tab, &text[q..p]));
+                ft = pat_shape.field_ty(tab, &x.tq.pa, ty, 0, fi);
+                if ft != NONE { plo = self.extend(m, plo, pn, mir.PJ_FIELD, fi, 0, ft); }
+            }
+            if ft == NONE {
+                self.unknown(mir.Q_FSTRING);
+                return false;
+            }
+            pn = pn + 1;
+            ty = ft;
+        }
+        if pn > 0 && (row == NONE || x.fx.val.as_slice()[row as usize] != ty) {
+            self.unknown(mir.Q_FSTRING);
+            return false;
+        }
+        self.pending(mir.O_COPY, l, plo, pn, ty, n as% u32);
         self.pending_span(x.tree.tok.as_slice()[n], NONE);
         self.use_stmt(m, mir.K_READ, n as% u32);
+        return true;
     }
 
     // The coercion of the f-string value on top of the value stack at row n to `&str`: a `&` of
@@ -433,5 +480,21 @@ impl mb.Builder {
         let _ = self.assign(m, n as% u32, t, 0, 0, rty, true, mir.RV_USE, 1);
         self.value(mb.V_PLACE, t, 0, 0, rty);
         return (NONE, NONE);
+    }
+}
+
+// Whether `text[start..k]` is names (letters, digits, `_`), `.`-separated: a hole the resolver
+// takes. Any other hole reads nothing.
+fn hole_names(text: &[u8], start: usize, k: usize) -> bool {
+    let mut p = start;
+    loop {
+        let q = p;
+        while p < k && ((text[p] >= 48 && text[p] <= 57) || (text[p] >= 65 && text[p] <= 90) || (text[p] >= 97 && text[p] <= 122) || text[p] == 95) {
+            p = p + 1;
+        }
+        if p == q { return false; }
+        if p == k { return true; }
+        if text[p] != 46 { return false; }
+        p = p + 1;
     }
 }
