@@ -324,8 +324,8 @@ impl Rows {
 
 // The first and last token of row g's span, as stage0's `node_span` takes them: a node ends
 // at the end of its last child (a node without one: at its first token), except a bracketed
-// array type, a parenthesized or fn type, a type path with its generic arguments, and a
-// generic argument list, which end at their closing token.
+// array type, a parenthesized or fn type, a type path with its generic arguments, a generic
+// argument list, and a bracketed generic argument, which end at their closing token.
 fn span_of(tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, g: usize) -> (u32, u32) {
     let a0 = tree.tok.as_slice()[g];
     let base = item_base(tree, g);
@@ -368,6 +368,7 @@ fn span_of(tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, g: usize) -> (u32,
             if ta == terminals.T_KW_SELF_TYPE { return (a0, a); }
         }
         if k == K_GENERIC_ARGS { return (a0, angle_end(t, a) - 1); }
+        if k == K_GENERIC_ARG && tk(t, a) == terminals.T_L_BRACKET { return (a0, close_of(cut, a)); }
         let ks = tree.kids.row(n);
         if ks.len() == 0 { return (a0, a); }
         n = base + ks[ks.len() - 1] as usize;
