@@ -2,7 +2,8 @@
 // A call passes as many arguments as its callee takes, however the callee is reached: another
 // count is E0201 `arity` at the `(`, for a fn or a method called with `()`, a generic method
 // (with or without its own generic arguments), and a method through its type, its trait, a type
-// param bounded by the trait, or a built-in type (`self` counted). A type given for a const
+// param bounded by the trait, or a built-in type (`self` counted), and a tuple variant also
+// under an annotation that names no type. A type given for a const
 // param is E0201 `const-arg`; a trait method named through its trait with its own generic
 // arguments, not called, is no value.
 trait Tz {
@@ -84,6 +85,20 @@ fn const_args(s: S) -> usize {
 
 fn not_value() {
     let f = Tz.y::<u8>; //~ ERROR E0201
+}
+
+enum F {
+    A(u8),
+    B,
+}
+
+fn variants_under_error() {
+    let a: Nope = Option.Some(); //~ ERROR E0101
+    //~^ ERROR E0201
+    let b: Option<Nope> = Option.Some(); //~ ERROR E0101
+    //~^ ERROR E0201
+    let c: Nope = F.A(); //~ ERROR E0101
+    //~^ ERROR E0201
 }
 
 fn main() -> i32 {

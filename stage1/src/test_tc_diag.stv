@@ -529,6 +529,21 @@ test fn infer_under_error_context() {
     debug.assert(n == 6, "one E0202 per call or variant");
 }
 
+// A tuple variant called with `()` under a context of the error type is E0201 `arity`, as under
+// any other context.
+test fn variant_without_payload_under_error_context() {
+    let (d, _) = check("enum F {\n    A(u8),\n    B,\n}\nfn f() {\n    let a: Nope = Option.Some();\n    let b: Option<Nope> = Option.Some();\n    let c: Nope = F.A();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`Option.Some` takes 1 arguments, found 0\n"), "a generic enum's variant");
+    debug.assert(test_kit.has(ms, "`F.A` takes 1 arguments, found 0\n"), "a variant of an enum without params");
+    let mut n: u32 = 0;
+    for k in 0..d.len() {
+        if d.code.as_slice()[k] == 201 { n = n + 1; }
+    }
+    debug.assert(n == 3, "one E0201 per call");
+}
+
 // The `self` param that requires an argument's type is its first token: `&` of `&self`, `self`.
 test fn self_param_requiring_is_its_first_token() {
     let (d, _) = check("struct S {\n    v: u32,\n}\nimpl S {\n    fn m(&self) -> u32 { return 0; }\n    fn n(self) -> u32 { return 0; }\n}\nfn f() {\n    let a = S.m(1u8);\n    let b = S.n(1u8);\n}\nfn main() {}\n");

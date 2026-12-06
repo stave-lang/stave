@@ -1052,7 +1052,7 @@ impl tc_rows.Typeck {
                     self.old_depth = self.old_depth + 1;
                     return true;
                 }
-                let mut callee = if st == S_FN || st == S_VAR || st == S_ASSOC then self.acc.as_slice()[r] else NONE;
+                let callee = if st == S_FN || st == S_VAR || st == S_ASSOC then self.acc.as_slice()[r] else NONE;
                 if st == S_NOVAL { return self.chain_lost(r); }
                 // a variant is called only with a payload
                 if st == S_VAR && ds.flags.as_slice()[callee as usize] & decls.F_TUPLE == 0 { return self.chain_lost(r); }
@@ -1061,7 +1061,6 @@ impl tc_rows.Typeck {
                 // a variant's enum written with arguments gives them, else the context
                 let vch = if st == S_VAR && self.blo.as_slice()[r] != NONE then self.blo.as_slice()[r] else ch;
                 let b = if callee == NONE then NONE else if pre != NONE then pre else self.call_binds(sg, ds, callee, vch);
-                if b == UNK && close == p + 1 { callee = NONE; }
                 let mut x = NONE;
                 if callee != NONE && b != UNK {
                     let var = st == S_VAR;
