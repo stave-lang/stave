@@ -36,6 +36,7 @@ import diag_sigs;
 import diag_out;
 import diag_syn;
 import diag_tc;
+import dispcheck;
 import dump;
 import dump_lir;
 import dump_mir;
@@ -298,6 +299,10 @@ fn main() -> i32 {
     if !over {
         holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree, typing.as_slice());
         diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, &set, &toks, &cut);
+        if sigs_ok {
+            let ds_src = dispcheck.Src.{ md: &md, ds: &ds, nm: &nm, lx: &lx, set: &set, t: &toks, tree: &tree };
+            dispcheck.check(&mut d, &mut sg, &fl, &ds_src, target.alias.as_bytes()[0] == 120, sigs.baseline(target.name.as_bytes()));
+        }
     }
     let ft = diag_out.file_table(&fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
     if cli.dump_dir.len() > 0 {
