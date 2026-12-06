@@ -486,9 +486,18 @@ impl tc_rows.Typeck {
             let tok = if neg then a + 1 else a;
             let tkt = tk(t, tok);
             if inner || !(neg || k == K_PRIMARY) || (tkt != terminals.T_FLOAT_LIT && tkt != terminals.T_INT_LIT) { continue; }
+            if self.nty.as_slice()[r] == NONE { continue; }
+            let b = consteval.tok_text(t, set, cut, self.it, tok, true);
+            // a float literal whose suffix names no float type is E0203 `malformed`
+            if tkt == terminals.T_FLOAT_LIT {
+                let sx = consteval.float_lit_suffix(b);
+                if sx.len() > 0 && consteval.float_suffix(sx) == NONE {
+                    self.report(203, tc_rows.C_MALFORMED, r as% u32, NONE, NONE, NONE);
+                    continue;
+                }
+            }
             let x = self.resolve_at(r);
             if x == NONE || x == UNK || is_lit(x) || tab.tag_of(x) != types.TK_FLOAT { continue; }
-            let b = consteval.tok_text(t, set, cut, self.it, tok, true);
             let fits = if tkt == terminals.T_INT_LIT then consteval.int_float_fits(b, tab.a_of(x)) else consteval.float_fits(b, tab.a_of(x));
             if !fits { self.report(203, tc_rows.C_FLOAT_RANGE, r as% u32, x, NONE, NONE); }
         }
@@ -1381,9 +1390,8 @@ impl tc_rows.Typeck {
         if tk(t, tok) == terminals.T_INT_LIT {
             let b = consteval.tok_text(t, set, cut, self.it, tok, false);
             let (_, _, suf) = consteval.parse_int(b);
-            if suf == 255 {
-                return UNK;
-            }
+            // malformed: E0203 from `int_ranges`
+            if suf == 255 { return ERR; }
             if suf >= 1 && suf <= 10 { return consteval.suffix_ty(tab, suf); }
             if suf == 100 {
                 let fs = consteval.float_suffix(consteval.float_lit_suffix(b));
@@ -1401,9 +1409,8 @@ impl tc_rows.Typeck {
         let suf = consteval.float_lit_suffix(b);
         if suf.len() > 0 {
             let f = consteval.float_suffix(suf);
-            if f == NONE {
-                return UNK;
-            }
+            // malformed: E0203 from `float_ranges`
+            if f == NONE { return ERR; }
             return tab.key(types.TK_FLOAT, f, 0);
         }
         if h == UNK { return UNK; }
@@ -2255,19 +2262,78 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         todo = next;
     }
     tc.facts_end(&sg.cx.tab, ds, tree);
+    // per decl: a step of its last check other than a const named
+    let mut stepped = col.filled(ds.decls(), false);
+    for r in 0..tc.fx.rows() {
+        let c = tc.fx.decl.as_slice()[r];
+        if tc.fx.kind.as_slice()[r] == tc_facts.T_GLOBAL && c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_CONST { continue; }
+        stepped.as_mut_slice()[tc.fx.d.as_slice()[r] as usize] = true;
+    }
     for d in 0..ds.decls() {
         let dk = ds.kind.as_slice()[d];
         if (dk != decls.DK_CONST && dk != decls.DK_STATIC) || tc.last_pass.as_slice()[d] == 0 { continue; }
         if sg.cx.consts.state.as_slice()[d] == consteval.CV_OK { continue; }
         if tc.fx.body.as_slice()[d] & tc_facts.B_ERROR != 0 { continue; }
         let df = sg.cx.consts.dfr.as_slice()[d];
-        if df.code == consteval.EV_DATA_SIZE {
+        let lossy = df.code == consteval.EV_LOSSY && !stepped.as_slice()[d] && plain_init(&sg.cx.tab, ds, tree, t, tc.nty.as_slice(), tc.fx.body.as_slice()[d], d, sg.cx.ty.as_slice()[d]);
+        if df.code == consteval.EV_DATA_SIZE || lossy {
             sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
             let o = tc.fx.body.as_slice()[d];
             tc.fx.body.as_mut_slice()[d] = o | tc_facts.B_ERROR;
         }
     }
     return tc;
+}
+
+// Whether the initializer of const or static d (body flags fl) is a form in which stage0's checker
+// reports nothing this stage does not, so that the evaluation's deferred diagnostic is stage0's:
+// its decided rows are operators, casts, literals, paths, and types only (no shift, block,
+// call, field, index, dereference, or SIMD value; a named const is the only step, checked by the
+// caller), and its type has no drop glue (scalars and thin pointers, in tuples; a static's a
+// scalar, which is Sync, and not `mut`).
+fn plain_init(tab: &types.Table, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, nty: &[u32], fl: u8, d: usize, ty: u32) -> bool {
+    if fl & tc_facts.B_UNKNOWN != 0 || ty == NONE || ty == ERR { return false; }
+    if ds.kind.as_slice()[d] == decls.DK_STATIC {
+        if !plain_ty(tab, ty, false) || ds.flags.as_slice()[d] & decls.F_MUT != 0 { return false; }
+    } else if !plain_ty(tab, ty, true) {
+        return false;
+    }
+    let it = ds.item.as_slice()[d] as usize;
+    let g = tree.item_node.as_slice()[it] as usize + ds.node.as_slice()[d] as usize;
+    let lo = g - tree.size.as_slice()[g] as usize;
+    for r in lo..g + 1 {
+        let k = kind(tree, r);
+        if k == K_UNARY {
+            let op = tk(t, first_tok(tree, r));
+            if op != terminals.T_MINUS && op != terminals.T_BANG && op != terminals.T_TILDE { return false; }
+        } else if !(k == K_ADD || k == K_MUL || k == K_BIT_AND || k == K_BIT_OR || k == K_BIT_XOR || k == K_AND || k == K_OR || k == K_CMP || k == K_CMP_OP || k == K_CAST || k == K_IF_EXPR || k == K_PRIMARY || k == K_POSTFIX || k == K_TYPE || k == node_kinds.KIND_TYPE_BASE || k == node_kinds.KIND_NAME || k == node_kinds.KIND_GENERIC_ARGS || k == node_kinds.KIND_GENERIC_ARG || k == node_kinds.KIND_EXPR || k == K_CONST_DECL || k == K_STATIC_DECL) {
+            return false;
+        }
+        let v = nty[r];
+        if v != NONE && v != UNK && v != ERR && !is_lit(v) {
+            let vt = tab.tag_of(v);
+            if vt == types.TK_VECTOR || vt == types.TK_MASK { return false; }
+        }
+    }
+    return true;
+}
+
+// Whether type ty is a scalar, or with `ptrs` a thin pointer or a tuple of such types.
+fn plain_ty(tab: &types.Table, ty: u32, ptrs: bool) -> bool {
+    let mut st = vec.Vec::<u32>.new();
+    st.push(ty);
+    while st.len() > 0 {
+        let x = st.as_slice()[st.len() - 1];
+        st.truncate(st.len() - 1);
+        if x == NONE || x == ERR || (x as usize) >= tab.len() { return false; }
+        let tag = tab.tag_of(x);
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { continue; }
+        if !ptrs { return false; }
+        if tag == types.TK_PTR { continue; }
+        if tag != types.TK_TUPLE { return false; }
+        st.extend_from_slice(tab.x(x));
+    }
+    return true;
 }
 
 // The bits of a vector lane type (an int or float type).

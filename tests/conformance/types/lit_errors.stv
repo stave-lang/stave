@@ -12,8 +12,14 @@ fn errors() {
     let big: u8 = 256; //~ ERROR E0203
     let fl: f32 = 1e39; //~ ERROR E0203
     let bad = 12abc; //~ ERROR E0203
+    let fs: f64 = 1.5f33; //~ ERROR E0203
+    let fu = 1.0u8; //~ ERROR E0203
+    let fneg: f64 = -2.5e3u16 + 1.0; //~ ERROR E0203
     5; //~ ERROR E0202
 }
+
+const BAD_SUFFIX: f64 = 1.0u8; //~ ERROR E0203
+const BAD_INT: u8 = 5u7; //~ ERROR E0203
 
 fn main() -> i32 {
     return 0;
