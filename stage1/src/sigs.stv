@@ -1218,7 +1218,7 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
         lw.garg(types.GA_ERROR, 0, 0);
         return;
     }
-    // an array or slice argument is no owner: its refusals go to the one around it
+    // a type path argument is an owner; an array or slice argument is not (its element is, below)
     if c != NONE && kind(tree, c as usize) == K_TYPE_BASE && lw.nest == 0 {
         lw.nest = 1;
         lw.frame(OP_CLAIM, c as usize, cx.tab.refused, 0);
@@ -1235,6 +1235,11 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
             return;
         }
         lw.frame(OP_GARG_ARR, c as usize, tree.tok.as_slice()[ga], 0);
+        // the element is a written type of its own (its owner); the array built from it is not
+        if lw.nest == 0 {
+            lw.nest = 1;
+            lw.frame(OP_CLAIM, e as usize, cx.tab.refused, 0);
+        }
         lw.frame(OP_TY, e as usize, 0, 0);
         return;
     }
