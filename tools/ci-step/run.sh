@@ -15,7 +15,7 @@ cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # One tree always tests the same random cases in `test` and `test-shard`: proptest draws them from
@@ -94,6 +94,8 @@ case "$step" in
   # stage1's back-end parts (object writer, layouts, plan, stack tables, encoders) against stage0's output for the
   # IR text corpus; `stage1-be-gate UNIT...` runs the named units only.
   stage1-be-gate) sh tools/ci-step/stage1-be-gate.sh "$@" ;;
+  # Self-host bootstrap gate: debug & --release 3-stage fixed point plus conformance spot checks.
+  stage1-selfhost-gate) sh tools/ci-step/stage1-selfhost-gate.sh ;;
   # The unit tests of the stage1 library packages and of stage1 itself.
   stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1/obj && cargo run -q --locked -p stave-cli -- test stage1/be && cargo run -q --locked -p stave-cli -- test stage1/x64 && cargo run -q --locked -p stave-cli -- test stage1/betool && cargo run -q --locked -p stave-cli -- test stage1 ;;
   lang-budget)
@@ -112,8 +114,8 @@ case "$step" in
            done ;;
   # `check` in parts that need nothing from each other, so each can run on its own machine:
   # `check-test` (whole, or shard 1 with the lints and shards 2 to 4), `check-gates-rest`,
-  # `stage1-test`, `stage1-ir-gate` (whole or in shards), `stage1-opt-gate`, and `stage1-be-gate`
-  # with the units that compare something.
+  # `stage1-test`, `stage1-ir-gate` (whole or in shards), `stage1-opt-gate`, `stage1-selfhost-gate`,
+  # and `stage1-be-gate` with the units that compare something.
   check-test)
            case "${1:-}" in
              ''|1) "$0" fmt; "$0" stave-fmt; "$0" clippy ;;
@@ -124,7 +126,7 @@ case "$step" in
   check-gates-rest)
            "$0" stage1-rules; "$0" interp-gate; "$0" stage1-gate; "$0" stage1-fmt-gate; "$0" gen-check; "$0" lang-budget; "$0" dup-gate ;;
   check-gates)
-           "$0" check-gates-rest; "$0" stage1-test; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-be-gate obj plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex ;;
+           "$0" check-gates-rest; "$0" stage1-test; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-selfhost-gate; "$0" stage1-be-gate obj plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex ;;
   check)   "$0" check-test; "$0" check-gates ;;
   unsafe-diff) sh tools/ci-step/unsafe-diff.sh ;;
   # Scores a directory of answers (`--answers DIR`, `DIR/<task>/answer.stv`) against

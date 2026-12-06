@@ -117,6 +117,41 @@ failure). The gate `tools/ci-step/run.sh stage1-be-gate irbuild` holds `stage1 i
 ir build`'s exit status and ELF bytes byte for byte across `lowered`, `checked`, and `opt` inputs,
 and `tools/ci-step/run.sh stage1-opt-gate` builds `stage1-fast` with it.
 
+**`stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]`**
+(the stage1 binary's package and single-file compiler drivers, run directly; `PATH` defaults to
+`.`): runs package/source discovery (reading `$STAVE_STD_DIR` or adjacent `std/` and `runtime/`),
+lexing, item cutting, parsing, name resolution, signatures, kinds, type checking, MIR building,
+borrow checking, call graph + recursion checks, `E0108` (`no_main` for non-library `build` roots
+with no prior errors, checked before unchecked body refusals), selective
+effects lowering + checks (`diag_effects`), and lock-rank checks (`ranks`) before full lowering
+(`lw.lower_mode`, omitting unreachable `own` roots under `--release`) so semantic errors always win
+over unsupported lowering refusals. Any body ending in `mir.S_INTERNAL` exits 3 unconditionally;
+without prior user errors, `mir.S_UNSUPPORTED` (on `check` or `build`) or `mir.S_UNKNOWN` (on
+`build`) or unevaluable signature const-eval (`!sigs_ok`) exits 2. A body the type checker
+marked bad without a diagnostic (a code stage1 does not report yet) is not lowered: `check`
+reports the diagnostics it has and suppresses `lir`, `ir`, `opt`; `build` exits 2. `--dump` writes requested stages
+(`tokens`, `items`, `ast`, `strings`, `names`, `sigs`, `kinds`, `types`, `mir`, `flow`, `borrow`,
+`lir`, `ir`, `opt` with `--release`, `diags`) after emitting rendered diagnostics; `ir` and `opt`
+omit the `stack` section, unavailable/suppressed files are removed, and an unsuppressed unrun stage
+reports exit 2. `check` dumping no stage past `lir` stops at canonical `lowered` IR. For
+`build` (and `check` dumping `ir` or `opt`): verifies `lowered` IR, promotes via proven-check removal
+(`bfindings.remove_proven_checks` with `whole = true`, updating `fn_nodes` for `@<inst>.u` clones
+and canonical order), verifies `checked` IR, runs full `--release` passes + post-opt bounds audit
+(`ir_cmd.full_pass` + `baudit`), refuses `aarch64-*` codegen targets after dumps/IR passes
+(exit 2), attaches stack bounds (`lw_stack`), and emits + links a static x86-64 ELF64 binary
+(`be.stack` + `x64.module` + `obj.elf.link`), written atomically with mode `0755`
+(`io.write_file_atomic`) to `OUT`, default `./<pkg.name>` (package) or `./<file stem>` (single
+`.stv` file). `build` refuses `kind = "lib"` packages, C-linking / called `extern "C"` imports, and
+invalid default output names without `-o` (exit 2); `check` skips codegen and allows `aarch64-*`
+targets and libraries, rejecting `-o` (exit 2). CLI accepts a trailing bare `--` (while `-- ARGS`
+remains exit 2), prints `run \`stage1 --help\` for usage` on usage errors, and uses exit codes:
+0 ok, 1 diagnostic errors, 2 CLI usage / I/O / refusal, 3 internal compiler error (`d.bad`,
+borrowck convergence failure, `mir.S_INTERNAL`, lowering fault, verifier/audit or
+backend/link failure). The self-host gate `tools/ci-step/run.sh stage1-selfhost-gate` builds
+`stage1_0` -> `stage1_1` -> `stage1_2` in both debug and `--release` modes (`timeout 1800`) and
+requires byte identity `cmp -s stage1_1 stage1_2`, matching stage0 dumps and runtime output plus
+matching `--release` `opt.txt` against `stage1 ir opt 0/ir.txt`.
+
 **Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
 run in stage0, whatever `--compiler` says. They compile no program and print no summary line.
 `stave fix` checks in stage0 too (its rounds check edits that are not written yet); it takes no

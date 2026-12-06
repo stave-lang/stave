@@ -8,6 +8,7 @@
 // guards across exit drops and joins.
 import bkinds;
 import bkinds_ext;
+import build_cmd;
 import captures;
 import decls;
 import diag;
@@ -20,7 +21,7 @@ import intern;
 import items;
 import kinds;
 import lex;
-import main;
+import loops_cmd;
 import mb;
 import mir;
 import mir_ext;
@@ -385,9 +386,22 @@ test fn dispatch_arch_unused_drops_spec_limit_cover_and_own_order() {
     debug.assert(r17.eq_json(exp17), "p17 cover_map overwrite + T_KW_SELF matches Stage0 JSON exactly");
 }
 
+// The whole `stage1 check` / `stage1 build` pipeline over loaded sources: (exit code, JSON
+// diagnostics and messages).
+fn full_pipeline(fl: &files.FileList, set: &source.SourceSet, root: &str, target: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
+    let mut cli = build_cmd.Cli.defaults(is_build);
+    cli.root = string.String.from_str(root);
+    cli.target = string.String.from_str(target);
+    cli.json = true;
+    let tgt = loops_cmd.target_of(target).unwrap();
+    let mut out = build_cmd.execute_set(&cli, fl, set, &tgt);
+    let err = mem.replace(&mut out.err, vec.Vec::<u8>.new());
+    return (out.code, err);
+}
+
 fn full_check_kit(src: &str, target: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
     let o = make_rank_kit(src);
-    return main.check_loaded(&o.fl, &o.set, "", target, is_build, true);
+    return full_pipeline(&o.fl, &o.set, "", target, is_build);
 }
 
 fn full_check_disk(prefix: &str, rel: &str, is_build: bool) -> (i32, vec.Vec<u8>) {
@@ -397,8 +411,7 @@ fn full_check_disk(prefix: &str, rel: &str, is_build: bool) -> (i32, vec.Vec<u8>
     let tgt = files.Target.{ name: string.String.from_str("x86_64-linux-v2"), alias: string.String.from_str("x86_64-linux") };
     let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
     let set = source.read_all(&fl);
-    let root = paths.parent(path.as_str());
-    return main.check_loaded(&fl, &set, root.as_str(), "x86_64-linux", is_build, true);
+    return full_pipeline(&fl, &set, path.as_str(), "x86_64-linux", is_build);
 }
 
 test fn end_to_end_pipeline_ranks_and_borrow_parity() {
@@ -432,7 +445,7 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
     let (c_vg_chk, j_vg_chk) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", false);
     let (c_vg_bld, j_vg_bld) = full_check_disk(prefix, "tests/conformance/borrow/rank_vec_guards.stv", true);
     debug.assert(c_vg_chk == 1 && test_kit.has(j_vg_chk.as_slice(), "\"code\":\"E1405\""), "check mode runs ranks without fn main");
-    debug.assert(c_vg_bld == 0 && j_vg_bld.len() == 0, "build mode skips ranks when root binary lacks fn main");
+    debug.assert(c_vg_bld == 1 && test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E0108\"") && !test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E1405\""), "build mode reports E0108 and skips ranks when root binary lacks fn main");
 
     let (c_once, j_once) = full_check_disk(prefix, "tests/conformance/effects/fn_value_writes/once_ptr_store.stv", true);
     debug.assert(c_once == 0 && !test_kit.has(j_once.as_slice(), "\"code\":\"E1405\""), "unmarked indirect Once cycle skips cascading E1405");

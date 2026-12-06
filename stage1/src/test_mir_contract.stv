@@ -120,11 +120,11 @@ fn decl_named(r: &Built, name: &str) -> u32 {
     return mir.NONE;
 }
 
-// The lines of fn `name`'s section from its header's state on.
-fn section_of(r: &Built, name: &str) -> vec.Vec<u8> {
+// The lines of decl d's section from its header's state on.
+fn section_of_decl(r: &Built, d: u32) -> vec.Vec<u8> {
     let mut head = vec.Vec::<u8>.new();
     head.extend_from_slice(mem.str_bytes("body d"));
-    text.push_u32(&mut head, decl_named(r, name));
+    text.push_u32(&mut head, d);
     head.push(32);
     let t = r.txt.as_slice();
     let mut out = vec.Vec::<u8>.new();
@@ -148,6 +148,11 @@ fn section_of(r: &Built, name: &str) -> vec.Vec<u8> {
         at = at + 1;
     }
     return out;
+}
+
+// The lines of fn `name`'s section from its header's state on.
+fn section_of(r: &Built, name: &str) -> vec.Vec<u8> {
+    return section_of_decl(r, decl_named(r, name));
 }
 
 // Whether fn `name` is built and its section is `want`, each mark `@X` the decl of its ADT.
@@ -244,6 +249,28 @@ test fn contracts() {
     debug.assert(built_as(&r, "c_glue", X_C_GLUE), "a `result` with drop glue moved out at the return");
     debug.assert(built_as(&r, "c_old_place", X_C_OLD_PLACE), "a step on `old(e)`");
     debug.assert(built_as(&r, "c_try", X_C_TRY), "a `?` error return through `result`: the checks, then the path after the `?`");
+}
+
+const PATH_SRC: &str = "import std.string;\n\nstruct Inner {\n    pub v: u32,\n}\n\nimpl Copy for Inner {}\n\nstruct Mid {\n    pub inner: Inner,\n    pub w: u32,\n}\n\nimpl Copy for Mid {}\n\nstruct Outer {\n    pub mid: Mid,\n}\n\nimpl Copy for Outer {}\n\nimpl Outer {\n    fn render(&self) -> usize {\n        return sink(f\"{self.mid.inner.v}\");\n    }\n}\n\nview struct RefOuter {\n    pub mid: &Inner,\n}\n\nfn sink(s: &str) -> usize {\n    return 0;\n}\n\nfn f_val_hole(r: Inner) -> usize {\n    return sink(f\"{r.v}\");\n}\n\nfn f_ref_hole(p: &Inner) -> usize {\n    return sink(f\"{p.v}\");\n}\n\nfn f_mut_hole(m: &mut Inner) -> usize {\n    return sink(f\"{m.v}\");\n}\n\nfn f_nested_hole(a: Outer) -> usize {\n    return sink(f\"{a.mid.inner.v}\");\n}\n\nfn f_ref_nested_hole(a: &RefOuter) -> usize {\n    return sink(f\"{a.mid.v}\");\n}\n\nfn f_tuple_local(t: (u32, u32)) -> usize {\n    let a = t.0;\n    return sink(f\"{a}\");\n}\n\nfn main() -> i32 {\n    return 0;\n}\n";
+
+// Field paths of value, reference, nested and `self` holes, over the stand-in core with `Display`.
+test fn fstring_field_paths() {
+    let r = build_core(PATH_SRC, "", FIELD_CORE);
+    let fv = section_of(&r, "f_val_hole");
+    debug.assert(text.starts_with(fv.as_slice(), mem.str_bytes("ok\n")) && test_kit.has(fv.as_slice(), "read copy l0.f0:"), "value struct field hole");
+    let fr = section_of(&r, "f_ref_hole");
+    debug.assert(text.starts_with(fr.as_slice(), mem.str_bytes("ok\n")) && test_kit.has(fr.as_slice(), "read copy l0.*.f0:"), "shared ref auto-deref field hole");
+    let fm = section_of(&r, "f_mut_hole");
+    debug.assert(text.starts_with(fm.as_slice(), mem.str_bytes("ok\n")) && test_kit.has(fm.as_slice(), "read copy l0.*m.f0:"), "mut ref auto-deref field hole");
+    let fnest = section_of(&r, "f_nested_hole");
+    debug.assert(text.starts_with(fnest.as_slice(), mem.str_bytes("ok\n")) && test_kit.has(fnest.as_slice(), "read copy l0.f0.f0.f0:"), "nested multi-segment field hole");
+    let frnest = section_of(&r, "f_ref_nested_hole");
+    debug.assert(text.starts_with(frnest.as_slice(), mem.str_bytes("ok\n")) && test_kit.has(frnest.as_slice(), "read copy l0.*.f0.*.f0:"), "nested ref field hole");
+    let (md_render, _) = r.o.ds.method(decl_named(&r, "Outer"), r.o.sym("render"));
+    let fs = section_of_decl(&r, md_render);
+    debug.assert(text.starts_with(fs.as_slice(), mem.str_bytes("ok\n")) && test_kit.has(fs.as_slice(), "read copy l0.*.f0.f0.f0:"), "`self` nested field hole");
+    let ft = section_of(&r, "f_tuple_local");
+    debug.assert(text.starts_with(ft.as_slice(), mem.str_bytes("ok\n")) && test_kit.has(ft.as_slice(), "read copy l1 "), "tuple field bound to local in f-string hole");
 }
 
 test fn refused() {

@@ -367,11 +367,13 @@ impl lw.Lower {
             let ii = lw.inst_in(x, &self.bk);
             let marked = marked_entries(x);
             let mut taken = col.filled(n, false);
-            for d in 0..n {
-                if x.ds.flags.as_slice()[d] & decls.F_TEST != 0 || !root_fn(x, &ii, d) { continue; }
-                if ii.pkg_kind(d as% u32) == inst.PK_BUILTIN { continue; }
-                own.push(d as% u32);
-                taken.as_mut_slice()[d] = true;
+            if !self.s_mono.release {
+                for d in 0..n {
+                    if x.ds.flags.as_slice()[d] & decls.F_TEST != 0 || !root_fn(x, &ii, d) { continue; }
+                    if ii.pkg_kind(d as% u32) == inst.PK_BUILTIN { continue; }
+                    own.push(d as% u32);
+                    taken.as_mut_slice()[d] = true;
+                }
             }
             // a `test fn` is the test harness's entry, whatever else it is
             for d in 0..n {

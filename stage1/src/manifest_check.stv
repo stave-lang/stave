@@ -175,7 +175,7 @@ fn deps(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
 
 // A size: decimal digits without a leading zero, then directly one of `B KiB MiB GiB TiB`; more
 // than 0 and within u64. Returns 0 for anything else.
-fn parse_size(s: &[u8]) -> u64 {
+pub fn parse_size(s: &[u8]) -> u64 {
     let mut digits: usize = 0;
     while digits < s.len() && s[digits] >= 48 && s[digits] <= 57 { digits = digits + 1; }
     if digits == 0 || s[0] == 48 { return 0; }
