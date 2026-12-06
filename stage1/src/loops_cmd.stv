@@ -154,6 +154,25 @@ pub fn check_root(root: &str) -> Result<(), string.String> {
     }
 }
 
+// Whether `$STAVE_THREADS` value v passes stage0's rule (`str::trim`, then a `usize` parse): blank,
+// or a count 1..=4096. stage1 runs on one thread whatever the count.
+fn threads_ok(v: &[u8]) -> bool {
+    let (lo, hi) = text.trim_range(v);
+    if lo == hi { return true; }
+    let mut i = lo;
+    if v[i] == 43 { i = i + 1; }
+    if i == hi { return false; }
+    let mut n: u64 = 0;
+    while i < hi {
+        let c = v[i];
+        if c < 48 || c > 57 { return false; }
+        n = n * 10 + ((c - 48) as u64);
+        if n > 4096 { return false; }
+        i = i + 1;
+    }
+    return n >= 1;
+}
+
 // The directory diagnostic paths are relative to: the root package's, or the parent of a root
 // `.stv` file.
 pub fn root_dir(root: &str) -> string.String {
@@ -393,6 +412,17 @@ pub fn run() -> i32 {
             io.eprint(f"stage1: {m}\n");
             return fmt_cmd.EXIT_USAGE;
         }
+    }
+    match env.var("STAVE_THREADS") {
+        Option.Some(v) => {
+            if !threads_ok(v.as_bytes()) {
+                let (lo, hi) = text.trim_range(v.as_bytes());
+                let s = text.string_of(&v.as_bytes()[lo..hi]);
+                let msg = f"STAVE_THREADS must be a thread count 1..=4096, not `{s}`";
+                return fmt_cmd.usage_error(msg.as_str());
+            }
+        }
+        Option.None => {}
     }
     let mut lib = string.String.new();
     match library_dir() {
