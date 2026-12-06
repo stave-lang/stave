@@ -486,9 +486,18 @@ impl tc_rows.Typeck {
             let tok = if neg then a + 1 else a;
             let tkt = tk(t, tok);
             if inner || !(neg || k == K_PRIMARY) || (tkt != terminals.T_FLOAT_LIT && tkt != terminals.T_INT_LIT) { continue; }
+            if self.nty.as_slice()[r] == NONE { continue; }
+            let b = consteval.tok_text(t, set, cut, self.it, tok, true);
+            // a float literal whose suffix names no float type is E0203 `malformed`
+            if tkt == terminals.T_FLOAT_LIT {
+                let sx = consteval.float_lit_suffix(b);
+                if sx.len() > 0 && consteval.float_suffix(sx) == NONE {
+                    self.report(203, tc_rows.C_MALFORMED, r as% u32, NONE, NONE, NONE);
+                    continue;
+                }
+            }
             let x = self.resolve_at(r);
             if x == NONE || x == UNK || is_lit(x) || tab.tag_of(x) != types.TK_FLOAT { continue; }
-            let b = consteval.tok_text(t, set, cut, self.it, tok, true);
             let fits = if tkt == terminals.T_INT_LIT then consteval.int_float_fits(b, tab.a_of(x)) else consteval.float_fits(b, tab.a_of(x));
             if !fits { self.report(203, tc_rows.C_FLOAT_RANGE, r as% u32, x, NONE, NONE); }
         }
@@ -1381,9 +1390,8 @@ impl tc_rows.Typeck {
         if tk(t, tok) == terminals.T_INT_LIT {
             let b = consteval.tok_text(t, set, cut, self.it, tok, false);
             let (_, _, suf) = consteval.parse_int(b);
-            if suf == 255 {
-                return UNK;
-            }
+            // malformed: E0203 from `int_ranges`
+            if suf == 255 { return ERR; }
             if suf >= 1 && suf <= 10 { return consteval.suffix_ty(tab, suf); }
             if suf == 100 {
                 let fs = consteval.float_suffix(consteval.float_lit_suffix(b));
@@ -1401,9 +1409,8 @@ impl tc_rows.Typeck {
         let suf = consteval.float_lit_suffix(b);
         if suf.len() > 0 {
             let f = consteval.float_suffix(suf);
-            if f == NONE {
-                return UNK;
-            }
+            // malformed: E0203 from `float_ranges`
+            if f == NONE { return ERR; }
             return tab.key(types.TK_FLOAT, f, 0);
         }
         if h == UNK { return UNK; }
