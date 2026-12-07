@@ -14,7 +14,7 @@
 // are left out (rule P3). The stage1 verifier checks the module printed and, with
 // `--verify-phases`, the canonical module after every phase of every round (a fault: exit 3).
 // `stage1 ir VERB` (contracts/cli-stage1.md): `check|fmt|elide FILE`, `opt ... FILE`, and
-// `build FILE [-o OUT]`.
+// `build FILE [-o OUT]`; `emit`, which compiles a program, is `ir_emit`'s.
 import ir_build;
 import ir.canon;
 import ir.load;
@@ -46,7 +46,7 @@ pub fn run() -> i32 {
     if n > 2 && text.eq_str(a[2].as_bytes(), "opt") { return opt_run(a); }
     if n > 2 && text.eq_str(a[2].as_bytes(), "build") { return ir_build.run(base_pass); }
     if n != 4 {
-        io.eprint("stage1: usage: stage1 ir check|fmt|elide FILE, stage1 ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE, stage1 ir build FILE [-o OUT]\n");
+        io.eprint("stage1: usage: stage1 ir check|fmt|elide FILE, stage1 ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE, stage1 ir build FILE [-o OUT], stage1 ir emit [ROOT] [--release] [--target T] [-o FILE]\n");
         return 2;
     }
     let verb = a[2].as_bytes();
@@ -54,7 +54,7 @@ pub fn run() -> i32 {
     let elide = text.eq_str(verb, "elide");
     if !fmt && !elide && !text.eq_str(verb, "check") {
         let v = &a[2];
-        io.eprint(f"stage1: unknown ir verb `{v}` (stage1 runs ir check, ir fmt, ir elide, ir opt, and ir build)\n");
+        io.eprint(f"stage1: unknown ir verb `{v}` (stage1 runs ir check, ir fmt, ir elide, ir opt, ir build, and ir emit)\n");
         return 2;
     }
     let file = &a[3];

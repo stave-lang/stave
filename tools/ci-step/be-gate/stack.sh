@@ -1,13 +1,15 @@
-# Gate of the stack bound (stage1/be/src/stack.stv), sourced by stage1-be-gate.sh.
+# Gate of the stack bound (stage1/be/src/stack.stv) and, on the same texts, of `stage1 ir emit`
+# (part `emit`, at the end), sourced by stage1-be-gate.sh.
 #
 # Inputs: the bound reads the stack section, which only emit-form texts hold (the corpus texts of
 # stage1-be-gate.sh are gate form, contracts/checked-ir.md). So this gate makes its own corpus
 # from the same roots (corpus_roots), per target in TARGETS, one job per (root, target, mode), in
 # parallel:
 #   $OUT/stack/w/N/TARGET-debug/ir.txt      `ir emit ROOT --target TARGET` (level checked)
-#   $OUT/stack/w/N/TARGET-release/opt.txt   `ir emit ROOT --release --target TARGET`, then
-#                                           `ir opt` (level opt: the module code generation
-#                                           compiles, as `ir build` of that text does)
+#   $OUT/stack/w/N/TARGET-release/opt.txt   `ir emit ROOT --release --target TARGET` (kept as
+#                                           emit.txt), then `ir opt` (level opt: the module code
+#                                           generation compiles, as `ir build` of that text does)
+# with the exit status of `ir emit` in emit.exit next to them.
 # A root `ir emit` refuses (exit 1 or 2) has no text; any other status of either command fails the
 # gate. STAVE_STACK_CORPUS=keep reuses the texts an earlier run left (they are stage0's: valid
 # until stage0, std, or a root changes).
@@ -65,14 +67,17 @@ else
     s=0
     if [ "$4" = debug ]; then
       timeout 300 "$s0" ir emit "$root" --target "$3" -o "$d/ir.txt" > /dev/null 2> "$d/emit.err" || s=$?
+      echo "$s" > "$d/emit.exit"
       [ "$s" = 0 ] || rm -f "$d/ir.txt"
     else
       timeout 300 "$s0" ir emit "$root" --release --target "$3" -o "$d/emit.txt" > /dev/null 2> "$d/emit.err" || s=$?
+      echo "$s" > "$d/emit.exit"
       if [ "$s" = 0 ]; then
         timeout 300 "$s0" ir opt "$d/emit.txt" > "$d/opt.txt" 2> "$d/opt.err" || s=$?
         [ "$s" = 0 ] || { rm -f "$d/opt.txt"; echo "OPT $3 $4 $root: ir opt exit $s ($(head -c 300 "$d/opt.err" | tr "\n" " "))"; }
+      else
+        rm -f "$d/emit.txt"
       fi
-      rm -f "$d/emit.txt"
     fi
     case "$s" in
       0 | 1 | 2) ;;
@@ -232,5 +237,97 @@ if [ "$stk_all_cg" -gt "$stk_max_unbuilt" ]; then
 fi
 if [ -n "$stk_short" ]; then
   echo "stage1-be-gate: stack: shapes below their floors (field: count < floor):$stk_short"
+  fail=1
+fi
+
+# Part `emit`: `stage1 ir emit` (stage1/src/ir_emit.stv; the stack section from lw_stack) against
+# stage0's `ir emit` texts of the corpus above, per job (root, target, mode): stage1 writes
+# TARGET-MODE/s1.txt next to stage0's text (debug ir.txt, release emit.txt). Both exit 0: the
+# texts are compared byte for byte, and apart the gate form (every line but the stack section's)
+# and the stack section (`runstack`, `truncated`, `node`, `edge`, `nodes` lines). A gate-form
+# difference fails; a stack-section difference is counted apart (its causes are in the call
+# graph's node set and numbering, `callgraph`), and the texts equal as a whole may not drop below
+# emt_min_equal. Stage0 exit 0 with stage1 exit 2 (a program stage1 does not lower yet) is counted
+# with its reason. Stage1 exit 0 where stage0 reports error diagnostics (a diagnostic stage1's
+# front end lacks) and stage1 exit 3 where stage0 exits 1 (a crash on a program stage0 rejects)
+# are counted, at most emt_max_silent and emt_max_crash; stage1 exit 3 on a program stage0
+# compiles, or any other pair of statuses, fails.
+emt_min_compared=2000
+emt_min_gate_equal=2000
+emt_min_equal=0
+emt_max_silent=200
+emt_max_crash=20
+be_stage1
+emt_t0=$(date +%s)
+xargs -P "$(nproc)" -L 1 sh -c '
+  s1="$0"; root_dir="$1"; d="$2/$3/$4-$5"; root="$6"
+  if [ "$5" = debug ]; then t0="$d/ir.txt"; r=""; else t0="$d/emit.txt"; r="--release"; fi
+  x0=$(cat "$d/emit.exit" 2>/dev/null || echo none)
+  rm -f "$d/s1.txt"
+  x1=0
+  timeout 300 "$s1" ir emit "$root" $r --target "$4" -o "$d/s1.txt" > /dev/null 2> "$d/s1.err" || x1=$?
+  rel="${root#"$root_dir"/}"
+  why=$(head -n 1 "$d/s1.err" | cut -c1-160)
+  c=OTHER
+  case "$x0:$x1" in
+    0:0)
+      if cmp -s "$t0" "$d/s1.txt"; then c=EQ; else
+        p="^(runstack |truncated$|node |edge |nodes )"
+        g=0; grep -Ev "$p" "$t0" > "$d/g0"; grep -Ev "$p" "$d/s1.txt" > "$d/g1"; cmp -s "$d/g0" "$d/g1" || g=1
+        k=0; grep -E "$p" "$t0" > "$d/k0"; grep -E "$p" "$d/s1.txt" > "$d/k1"; cmp -s "$d/k0" "$d/k1" || k=1
+        if [ "$g$k" = 01 ]; then c=STACK; elif [ "$g$k" = 10 ]; then c=GATE; else c=BOTH; fi
+        rm -f "$d/g0" "$d/g1" "$d/k0" "$d/k1"
+      fi ;;
+    0:2) c=UNLOWERED ;;
+    1:1 | 1:2 | 2:1 | 2:2) c=REFUSED ;;
+    1:0) c=SILENT; why=$(grep -m 1 -o "error\[E[0-9]*\]" "$d/emit.err" || echo error) ;;
+    1:3) c=CRASH ;;
+  esac
+  echo "$c $4 $5 $x0 $x1 $rel | $why"' "$STAGE1" "$ROOT" "$stk_w" < "$stk_dir/jobs.txt" > "$stk_dir/emit.txt"
+emt_t1=$(date +%s)
+emt_n() { grep -c "^$1 " "$stk_dir/emit.txt" || true; }
+emt_eq=$(emt_n EQ)
+emt_stack=$(emt_n STACK)
+emt_gate=$(emt_n GATE)
+emt_both=$(emt_n BOTH)
+emt_cmp=$((emt_eq + emt_stack + emt_gate + emt_both))
+emt_unl=$(emt_n UNLOWERED)
+emt_ref=$(emt_n REFUSED)
+emt_sil=$(emt_n SILENT)
+emt_cr=$(emt_n CRASH)
+emt_oth=$(emt_n OTHER)
+for emt_t in $TARGETS; do
+  for emt_m in debug release; do
+    emt_l=$(awk -v t="$emt_t" -v m="$emt_m" '$2 == t && $3 == m { n[$1]++ } END {
+      printf "%d compared, %d equal, %d differ in the stack section only, %d outside it only, %d in both", n["EQ"] + n["STACK"] + n["GATE"] + n["BOTH"], n["EQ"], n["STACK"], n["GATE"], n["BOTH"] }' "$stk_dir/emit.txt")
+    echo "stage1-be-gate: stack: emit: $emt_t $emt_m: $emt_l"
+  done
+done
+echo "stage1-be-gate: stack: emit: $emt_eq / $emt_cmp equal; $((emt_eq + emt_stack)) / $emt_cmp equal outside the stack section; $emt_stack differ in the stack section only, $emt_gate outside it only, $emt_both in both"
+echo "stage1-be-gate: stack: emit: $emt_unl not lowered by stage1 (exit 2), $emt_ref refused by both, $emt_sil without stage0's error diagnostics, $emt_cr stage1 crashes on a program stage0 rejects; $((emt_t1 - emt_t0)) s"
+if [ "$emt_unl" != 0 ]; then
+  echo "stage1-be-gate: stack: emit: not lowered by stage1, by reason:"
+  grep '^UNLOWERED ' "$stk_dir/emit.txt" | sed 's/^[^|]*| //' | sort | uniq -c | sort -rn | head -n 10
+fi
+if [ "$emt_sil" != 0 ]; then
+  echo "stage1-be-gate: stack: emit: stage0's error diagnostics stage1 does not report, by code:"
+  grep '^SILENT ' "$stk_dir/emit.txt" | sed 's/^[^|]*| //' | sort | uniq -c | sort -rn | head -n 10
+fi
+if [ "$emt_stack" != 0 ]; then
+  echo "stage1-be-gate: stack: emit: stack sections differ (first texts):"
+  grep '^STACK ' "$stk_dir/emit.txt" | head -n 3
+fi
+if [ "$((emt_gate + emt_both + emt_oth))" != 0 ]; then
+  echo "stage1-be-gate: stack: emit: texts that differ outside the stack section, or statuses no rule admits:"
+  grep '^GATE \|^BOTH \|^OTHER ' "$stk_dir/emit.txt" | head -n 30
+  fail=1
+fi
+if [ "$emt_cmp" -lt "$emt_min_compared" ] || [ "$((emt_eq + emt_stack))" -lt "$emt_min_gate_equal" ] || [ "$emt_eq" -lt "$emt_min_equal" ]; then
+  echo "stage1-be-gate: stack: emit: below a floor: $emt_cmp compared (floor $emt_min_compared), $((emt_eq + emt_stack)) equal outside the stack section (floor $emt_min_gate_equal), $emt_eq equal (floor $emt_min_equal)"
+  fail=1
+fi
+if [ "$emt_sil" -gt "$emt_max_silent" ] || [ "$emt_cr" -gt "$emt_max_crash" ]; then
+  echo "stage1-be-gate: stack: emit: above a ceiling: $emt_sil texts without stage0's diagnostics (ceiling $emt_max_silent), $emt_cr crashes (ceiling $emt_max_crash)"
+  grep '^SILENT \|^CRASH ' "$stk_dir/emit.txt" | head -n 30
   fail=1
 fi
