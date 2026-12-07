@@ -22,11 +22,7 @@ ib_dir="$OUT/irbuild"
 rm -rf "$ib_dir"
 mkdir -p "$ib_dir/extras" "$ib_dir/run" "$ib_dir/probes" "$ib_dir/probes/def/sub"
 
-STAGE1="$OUT/stage1"
-"$S0" build "$ROOT/stage1" -o "$STAGE1" > "$ib_dir/stage1-build.log" 2>&1 || {
-  cat "$ib_dir/stage1-build.log"
-  exit 1
-}
+be_stage1
 
 ib_t0=$(date +%s)
 {

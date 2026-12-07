@@ -1,10 +1,12 @@
-// Unit tests of `stage1 build` and `stage1 check` (`build_cmd`, `files`, `ir_build.promote_and_opt`):
+// Unit tests of `stage1 build`, `stage1 check`, and `stage1 ir emit` (`build_cmd`, `ir_emit`, `files`,
+// `ir_build.promote_and_opt`):
 // CLI argument parsing and validation, default output path rules, target/lib/C-import refusals,
 // `E0108` (`no main`), effects/rank/borrow error precedence before lowering, `[run] stack`
 // metadata extraction, and end-to-end debug and `--release` in-memory static ELF64 builds.
 import build_cmd;
 import files;
 import fmt_cmd;
+import ir_emit;
 import loops_cmd;
 import lw;
 import mir;
@@ -45,6 +47,11 @@ fn is_x64_elf(b: &[u8]) -> bool {
 }
 
 fn run_with_dir(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, main_src: &str, is_build: bool, release: bool, target_str: &str, out_opt: Option<&str>, dumps: u32, dump_dir: &str, json: bool) -> build_cmd.BuildOut {
+    return run_with(pkg_name, is_lib, manifest_txt, sub_src, main_src, is_build, false, release, target_str, out_opt, dumps, dump_dir, json);
+}
+
+// As `run_with_dir`, with `emit` (`stage1 ir emit`) given.
+fn run_with(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, main_src: &str, is_build: bool, emit: bool, release: bool, target_str: &str, out_opt: Option<&str>, dumps: u32, dump_dir: &str, json: bool) -> build_cmd.BuildOut {
     let mut k = test_kit.kit();
     let m = k.package(pkg_name, false, true, is_lib);
     let r = k.package("runtime", true, false, false);
@@ -71,6 +78,7 @@ fn run_with_dir(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str,
         o.fl.man_off.push(o.fl.man_bytes.len() as u64);
     }
     let mut cli = build_cmd.Cli.defaults(is_build);
+    cli.emit = emit;
     cli.root = string.String.from_str(pkg_name);
     cli.release = release;
     cli.target = string.String.from_str(target_str);
@@ -330,4 +338,91 @@ test fn undecided_rec_cycle_keeps_effect_codes() {
         let r = run_disk("tests/conformance/effects/alloc_neg_rec_vec.stv", k == 1u32);
         debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf && test_kit.has(r.err.as_slice(), "E1401") && !test_kit.has(r.err.as_slice(), "E1402"), "an undecided `rec fn` cycle keeps the effect codes");
     }
+}
+
+fn emit_pkg(src: &str, man: &str, is_lib: bool, release: bool, target_str: &str, dumps: u32) -> build_cmd.BuildOut {
+    return run_with("app", is_lib, man, "", src, true, true, release, target_str, Option.None, dumps, "", false);
+}
+
+// The text without its stack-section lines (contracts/checked-ir.md "Levels and forms").
+fn gate_form(t: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut lo: usize = 0;
+    for k in 0..t.len() {
+        if t[k] != 10 { continue; }
+        let l = &t[lo..k + 1];
+        let stack = text.starts_with(l, mem.str_bytes("runstack ")) || text.starts_with(l, mem.str_bytes("truncated\n")) || text.starts_with(l, mem.str_bytes("node ")) || text.starts_with(l, mem.str_bytes("edge ")) || text.starts_with(l, mem.str_bytes("nodes "));
+        if !stack { out.extend_from_slice(l); }
+        lo = k + 1;
+    }
+    return out;
+}
+
+fn bad_emit(xs: &[&str], msg_part: &str) {
+    let args = arg_vec(xs);
+    match ir_emit.parse_args(args.as_slice(), 2) {
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), msg_part), m.as_str()); }
+        Result.Ok(_) => { debug.assert(false, f"expected ir emit CLI error `{msg_part}`".as_str()); }
+    }
+}
+
+test fn ir_emit_cli_takes_stage0_flags_only() {
+    let a0 = arg_vec(&["emit"]);
+    let c0 = ir_emit.parse_args(a0.as_slice(), 2).unwrap();
+    debug.assert(c0.is_build && c0.emit && !c0.release && c0.out.is_none() && text.eq_str(c0.root.as_bytes(), ".") && text.eq_str(c0.target.as_bytes(), "x86_64-linux") && c0.dumps == 0 && !c0.json, "ir emit defaults");
+    let a1 = arg_vec(&["emit", "pkg", "--release", "--target=aarch64-linux", "-o", "out.ir", "--"]);
+    let mut c1 = ir_emit.parse_args(a1.as_slice(), 2).unwrap();
+    debug.assert(c1.emit && c1.release && text.eq_str(c1.root.as_bytes(), "pkg") && text.eq_str(c1.target.as_bytes(), "aarch64-linux") && text.eq_str(take(&mut c1.out).as_bytes(), "out.ir"), "ir emit flags parsed");
+    let a2 = arg_vec(&["emit", "-h", "--bogus"]);
+    debug.assert(ir_emit.parse_args(a2.as_slice(), 2).unwrap().help, "-h sets help");
+    let mut bad_utf8 = vec.Vec::<Option<string.String>>.new();
+    bad_utf8.push(Option.Some(string.String.from_str("emit")));
+    bad_utf8.push(Option.None);
+    match ir_emit.parse_args(bad_utf8.as_slice(), 2) {
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), "argument 3 is not valid UTF-8"), m.as_str()); }
+        Result.Ok(_) => { debug.assert(false, "non-UTF-8 arg must fail"); }
+    }
+    bad_emit(&["emit", "--bogus"], "unknown flag `--bogus`");
+    bad_emit(&["emit", "-o=x"], "unknown flag `-o=x`");
+    bad_emit(&["emit", "--dump=ir"], "`stave ir` does not take --dump");
+    bad_emit(&["emit", "--diagnostics", "json"], "`stave ir` does not take --diagnostics");
+    bad_emit(&["emit", "--release", "--release"], "--release given twice");
+    bad_emit(&["emit", "--release=1"], "--release takes no value");
+    bad_emit(&["emit", "--target", "x86_64-linux", "--target=aarch64-linux"], "--target given twice");
+    bad_emit(&["emit", "-o", "a", "-o", "b"], "-o given twice");
+    bad_emit(&["emit", "-o"], "-o needs a value");
+    bad_emit(&["emit", "--target="], "--target needs a non-empty value");
+    bad_emit(&["emit", "a", "b", "c"], "unexpected argument `b`");
+    bad_emit(&["emit", "--", "x"], "`--` is only accepted by `stave ir run`, not `stave ir emit`");
+}
+
+test fn ir_emit_prints_the_checked_module_with_its_stack_section() {
+    let man = "name = \"app\"\n\n[run]\nstack = \"16KiB\"\n";
+    let src = "rec fn down(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return down(n - 1);\n}\nfn twice(f: fn(u32) -> u32, x: u32) -> u32 {\n    return f(f(x));\n}\nfn main() -> i32 {\n    let a: [u8; 4] = [7, 8, 9, 10];\n    return (twice(down, a[0] as u32) as% i32) + (a[1] as i32) - 8;\n}\n";
+    let mut dbg = emit_pkg(src, man, false, false, "x86_64-linux", build_cmd.D_IR);
+    debug.assert(dbg.code == fmt_cmd.EXIT_OK && dbg.has_elf, text.string_of(dbg.err.as_slice()).as_str());
+    let t = dbg.elf.as_slice();
+    debug.assert(text.starts_with(t, mem.str_bytes("stave.ir 4 \"x86_64-linux-v2\" debug checked\n")), "emit header: debug checked");
+    debug.assert(test_kit.has(t, "\nrunstack 16384\n") && test_kit.has(t, " rec\n") && test_kit.has(t, " indirect\n") && test_kit.has(t, "\nnodes @"), "emit has the stack section: runstack, a rec node, an indirect edge, nodes");
+    let ir = take(&mut dbg.ir);
+    debug.assert(gate_form(t).as_slice().eq(ir.as_slice()), "emit form minus the stack section is the ir dump");
+    debug.assert(dbg.out_path.len() == 0, "emit resolves no output path");
+
+    let rel = emit_pkg(src, man, false, true, "x86_64-linux-v3", 0);
+    debug.assert(rel.code == fmt_cmd.EXIT_OK && rel.has_elf, "release ir emit succeeds");
+    debug.assert(text.starts_with(rel.elf.as_slice(), mem.str_bytes("stave.ir 4 \"x86_64-linux-v3\" release checked\n")), "release emit stops at level checked");
+    debug.assert(rel.opt.is_none(), "release emit runs no release pass");
+
+    let a64 = emit_pkg(src, "", false, false, "aarch64-linux", 0);
+    debug.assert(a64.code == fmt_cmd.EXIT_OK && text.starts_with(a64.elf.as_slice(), mem.str_bytes("stave.ir 4 \"aarch64-linux\" debug checked\n")), "aarch64 emit: lowering only, no codegen refusal");
+    debug.assert(!test_kit.has(a64.elf.as_slice(), "runstack "), "no [run] stack, no runstack line");
+}
+
+test fn ir_emit_refuses_as_build_and_prints_nothing() {
+    let no_main = emit_pkg("fn helper() -> i32 {\n    return 1;\n}\n", "", false, false, "x86_64-linux", 0);
+    debug.assert(no_main.code == fmt_cmd.EXIT_USER && !no_main.has_elf && test_kit.has(no_main.err.as_slice(), "E0108"), "emit needs main (E0108, exit 1)");
+    let bad = emit_pkg("fn main() -> i32 {\n    let k = 7;\n    return k;\n}\n", "", false, false, "x86_64-linux", 0);
+    debug.assert(bad.code == fmt_cmd.EXIT_USER && !bad.has_elf && bad.elf.len() == 0, "error program: exit 1, no text");
+    let lib = emit_pkg("pub fn f() -> i32 {\n    return 1;\n}\n", "", true, false, "x86_64-linux", 0);
+    debug.assert(lib.code == fmt_cmd.EXIT_USAGE && !lib.has_elf && test_kit.has(lib.err.as_slice(), "building a library"), "library root: exit 2");
 }

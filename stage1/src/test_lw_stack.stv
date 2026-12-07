@@ -45,6 +45,7 @@ struct StackEnv {
     ce: cg_ext.CgExt,
     kn: lw_known.Known,
     m: model.Module,
+    sg: sigs.Sigs,
 }
 
 fn build_with_std(main_src: &str, extra_std: &str, has_run: bool, run_stack: u64) -> StackEnv {
@@ -78,8 +79,8 @@ fn build_with_std(main_src: &str, extra_std: &str, has_run: bool, run_stack: u64
     lo.adopt(&mut sg.cx.tab);
     debug.assert(ok, "full lowering succeeds");
     canon.canon(&mut m);
-    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &kn, has_run, run_stack);
-    return StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m };
+    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &sg, &kn, has_run, run_stack);
+    return StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m, sg: sg };
 }
 
 fn find_fn_node(e: &StackEnv, name: &str) -> u32 {
@@ -375,7 +376,7 @@ test fn spawn_edge_runstack_altstack_and_unchecked_clones() {
     let ext = lw_stack.extend_unchecked(&m, &base_nodes);
     debug.assert(ext.rows() == 3 && ext.row(2).len() == 3, "extend_unchecked copies base row to @0.u clone");
 
-    lw_stack.attach_stack(&mut m, &g, &ce, &env.o.ds, &env.kn, &base_nodes, true, 0u64);
+    lw_stack.attach_stack(&mut m, &g, &ce, &env.o.ds, &env.sg, &env.kn, &base_nodes, true, 0u64);
 
     debug.assert(m.has_stack && m.has_runstack && m.runstack == 0u64, "runstack 0 preserved as has_runstack = true");
     debug.assert(m.truncated, "W_DEEP maps to m.truncated = true");
@@ -530,7 +531,7 @@ test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks()
     let ok_a = lw.lower(&mut lo, &mut m_a, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &mr, &kn, true, 0, base);
     lo.adopt(&mut sg.cx.tab);
     debug.assert(ok_a, "lowering package with requires succeeds");
-    let env_cg = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: model.Module.new() };
+    let env_cg = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: model.Module.new(), sg: sg };
     let n_guard = find_fn_node(&env_cg, "c_guard");
     let n_caller = find_fn_node(&env_cg, "b_caller");
     let n_after = find_fn_node(&env_cg, "a_tail");
@@ -569,7 +570,7 @@ test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks()
     debug.assert(post_nodes.row(fg_post).eq(&[n_guard]) && post_nodes.row(fg_u).eq(&[n_guard]), "extend_and_permute_nodes maps c_guard and inline @g.u");
     debug.assert(post_nodes.row(fc_post).eq(&[n_caller]) && post_nodes.row(fa_post).eq(&[n_after]), "extend_and_permute_nodes keeps b_caller and a_tail unshifted");
 
-    lw_stack.attach_stack(&mut m_a, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.kn, &post_nodes, false, 0);
+    lw_stack.attach_stack(&mut m_a, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.sg, &env_cg.kn, &post_nodes, false, 0);
     debug.assert(m_a.fn_nodes.row(fg_post).eq(&[n_guard]) && m_a.fn_nodes.row(fg_u).eq(&[n_guard]), "path (a) attach_stack maps c_guard and @g.u");
     debug.assert(m_a.fn_nodes.row(fc_post).eq(&[n_caller]) && m_a.fn_nodes.row(fa_post).eq(&[n_after]), "path (a) attach_stack maps b_caller and a_tail");
     let ld_a = load.load(print.print(&m_a).as_slice());
@@ -584,12 +585,12 @@ test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks()
     debug.assert(ext_b.row(fg_post).eq(&[n_guard]) && ext_b.row(fg_u).eq(&[n_guard]), "extend_unchecked maps c_guard and inline @g.u");
     debug.assert(ext_b.row(fc_post).eq(&[n_caller]) && ext_b.row(fa_post).eq(&[n_after]), "extend_unchecked keeps b_caller and a_tail unshifted");
 
-    lw_stack.attach_from_lower(&mut ld_b.m, &lo, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.kn, false, 0);
+    lw_stack.attach_from_lower(&mut ld_b.m, &lo, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.sg, &env_cg.kn, false, 0);
     debug.assert(ld_b.m.fn_nodes.row(fg_post).eq(&[n_guard]) && ld_b.m.fn_nodes.row(fg_u).eq(&[n_guard]), "attach_from_lower maps c_guard and inline @g.u");
     debug.assert(ld_b.m.fn_nodes.row(fc_post).eq(&[n_caller]) && ld_b.m.fn_nodes.row(fa_post).eq(&[n_after]), "attach_from_lower keeps b_caller and a_tail unshifted");
 
     ld_b.m.fn_nodes = ragged.Ragged::<u32>.new();
-    lw_stack.attach_stack(&mut ld_b.m, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.kn, &pre_nodes, false, 0);
+    lw_stack.attach_stack(&mut ld_b.m, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.sg, &env_cg.kn, &pre_nodes, false, 0);
     debug.assert(ld_b.m.fn_nodes.row(fg_post).eq(&[n_guard]) && ld_b.m.fn_nodes.row(fg_u).eq(&[n_guard]), "attach_stack(&pre_nodes) maps c_guard and inline @g.u");
     debug.assert(ld_b.m.fn_nodes.row(fc_post).eq(&[n_caller]) && ld_b.m.fn_nodes.row(fa_post).eq(&[n_after]), "attach_stack(&pre_nodes) keeps b_caller and a_tail unshifted");
     let ld_b_re = load.load(print.print(&ld_b.m).as_slice());
@@ -684,9 +685,9 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     lo.adopt(&mut sg.cx.tab);
     debug.assert(ok, "lowering succeeds");
     canon.canon(&mut m);
-    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &kn, false, 0);
+    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &sg, &kn, false, 0);
 
-    let env = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m };
+    let env = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m, sg: sg };
     let n_caller = find_fn_node(&env, "caller");
     let n_bar = find_fn_node(&env, "bar");
     let n_main = find_fn_node(&env, "main");
@@ -729,7 +730,7 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     debug.assert(has_mc && k_mc == model.EDGE_SPAWN, "main -> spawn closure uses EDGE_SPAWN");
 
     // Explicit `cg.truncated` propagates to `m.truncated` even when `cg.whole` is true.
-    let StackEnv.{ o: o2, cg: cg2, ce: ce2, kn: kn2, m: m2 } = env;
+    let StackEnv.{ o: o2, cg: cg2, ce: ce2, kn: kn2, m: m2, sg: sg2 } = env;
     let mut cg_tr = cg2;
     cg_tr.whole = true;
     cg_tr.truncated = true;
@@ -738,6 +739,6 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     m_tr.edge_to.clear();
     m_tr.edge_kind.clear();
     m_tr.fn_nodes = ragged.Ragged::<u32>.new();
-    lw_stack.attach_from_lower(&mut m_tr, &lo, &cg_tr, &ce2, &o2.ds, &kn2, false, 0);
+    lw_stack.attach_from_lower(&mut m_tr, &lo, &cg_tr, &ce2, &o2.ds, &sg2, &kn2, false, 0);
     debug.assert(m_tr.truncated, "cg.truncated sets m.truncated");
 }

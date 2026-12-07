@@ -117,6 +117,22 @@ failure). The gate `tools/ci-step/run.sh stage1-be-gate irbuild` holds `stage1 i
 ir build`'s exit status and ELF bytes byte for byte across `lowered`, `checked`, and `opt` inputs,
 and `tools/ci-step/run.sh stage1-opt-gate` builds `stage1-fast` with it.
 
+**`stage1 ir emit [ROOT] [--release] [--target T] [-o FILE]`** (the stage1 binary's emit verb, run
+directly; `stave ir emit` stays stage0's): [cli.md](cli.md) `stave ir emit` over stage1's
+pipeline. ROOT (default `.`) is compiled as `stage1 build` compiles it, with its diagnostics,
+refusals, and exit codes (`E0108` without `main`, exit 2 for a library root or a program stage1
+does not lower yet), through the removal of proven checks; no release pass runs (`--release` sets
+the mode). The module, the one `build` goes on to compile, is printed at level `checked` in the
+emit form ([checked-ir.md](checked-ir.md) "Levels and forms"), its stack section the one `build`
+attaches (`lw_stack`), to FILE (created or truncated) or stdout. A run that does not exit 0
+prints no text and writes no FILE. The command line is stage0's for `ir emit`: `--release`,
+`--target T`, `-o FILE`, each at most once; another flag of stage0's is `` `stave ir` does not take
+FLAG ``, any other `unknown flag`, a second ROOT `unexpected argument`, all exit 2, messages
+prefixed `stage1:`. The targets are those of `stage1 build`; an `aarch64-*` target is lowered as
+`stage1 check` lowers it (no code is generated). The gate `tools/ci-step/run.sh stage1-be-gate
+stack` compares the text with `stave ir emit`'s per corpus root, target, and mode: byte for byte,
+and apart the gate form and the stack section; a gate-form difference fails it.
+
 **`stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]`**
 (the stage1 binary's package and single-file compiler drivers, run directly; `PATH` defaults to
 `.`): runs package/source discovery (reading `$STAVE_STD_DIR` or adjacent `std/` and `runtime/`),

@@ -1,0 +1,146 @@
+// `stage1 ir emit [ROOT] [--release] [--target T] [-o FILE]` (contracts/cli-stage1.md): compiles
+// ROOT as `stage1 build` does, through the removal of proven checks, and prints the module at level
+// `checked` in the emit form (the gate form plus the stack section) to FILE, default stdout. The
+// module and its stack section are the ones the build compiles (`build_cmd`, emit set); a run that
+// fails prints no text.
+import build_cmd;
+import fmt_cmd;
+import loops_cmd;
+import text;
+import std.env;
+import std.io;
+import std.string;
+import std.vec;
+
+const USAGE: &str = "usage: stage1 ir emit [ROOT] [--release] [--target T] [-o FILE]\n";
+
+// The arguments from `emit` on (`base_idx`: the position of `emit` among the process's arguments)
+// as a `build` command line with `emit` set. Messages are stage0's.
+pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<build_cmd.Cli, string.String> {
+    for k in 0..args.len() {
+        if args[k].is_none() {
+            let idx_a = base_idx + k;
+            return Result.Err(f"argument {idx_a} is not valid UTF-8");
+        }
+    }
+    let mut cli = build_cmd.Cli.defaults(true);
+    cli.emit = true;
+    let mut root_set = false;
+    let mut extra: Option<string.String> = Option.None;
+    let mut seen_target = false;
+    let mut i: usize = 1;
+    while i < args.len() {
+        let a = match &args[i] {
+            Option.Some(s) => text.string_of(s.as_bytes()),
+            Option.None => string.String.new(),
+        };
+        i = i + 1;
+        let ab = a.as_bytes();
+        if text.eq_str(ab, "--") {
+            if i < args.len() { return Result.Err(string.String.from_str("`--` is only accepted by `stave ir run`, not `stave ir emit`")); }
+            break;
+        }
+        if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") {
+            cli.help = true;
+            return Result.Ok(cli);
+        }
+        if ab.len() == 0 || ab[0] != 45 || ab.len() == 1 {
+            if !root_set {
+                cli.root = a;
+                root_set = true;
+            } else if extra.is_none() {
+                extra = Option.Some(a);
+            }
+            continue;
+        }
+        let (flag, inline) = loops_cmd.split_long_flag(&a);
+        let fb = flag.as_bytes();
+        if !fmt_cmd.known_flag(fb) { return Result.Err(f"unknown flag `{flag}`"); }
+        let valued = text.eq_str(fb, "--target") || text.eq_str(fb, "-o");
+        if !valued && !text.eq_str(fb, "--release") { return Result.Err(f"`stave ir` does not take {flag}"); }
+        if !valued {
+            if inline.is_some() { return Result.Err(f"{flag} takes no value"); }
+            if cli.release { return Result.Err(f"{flag} given twice"); }
+            cli.release = true;
+            continue;
+        }
+        let mut value = string.String.new();
+        match inline {
+            Option.Some(v) => { value = v; }
+            Option.None => {
+                if i >= args.len() { return Result.Err(f"{flag} needs a value"); }
+                match &args[i] {
+                    Option.Some(s) => { value = text.string_of(s.as_bytes()); }
+                    Option.None => {}
+                }
+                i = i + 1;
+            }
+        }
+        if value.len() == 0 { return Result.Err(f"{flag} needs a non-empty value"); }
+        if text.eq_str(fb, "--target") {
+            if seen_target { return Result.Err(f"{flag} given twice"); }
+            seen_target = true;
+            cli.target = value;
+        } else {
+            if cli.out.is_some() { return Result.Err(f"{flag} given twice"); }
+            cli.out = Option.Some(value);
+        }
+    }
+    match extra {
+        Option.Some(x) => { return Result.Err(f"unexpected argument `{x}`"); }
+        Option.None => {}
+    }
+    return Result.Ok(cli);
+}
+
+pub fn run() -> i32 {
+    let n = env.count();
+    let mut args = vec.Vec::<Option<string.String>>.new();
+    for i in 2..n { args.push(env.arg(i)); }
+    let mut cli = build_cmd.Cli.defaults(true);
+    match parse_args(args.as_slice(), 2) {
+        Result.Ok(c) => { cli = c; }
+        Result.Err(m) => { return build_cmd.usage(m.as_str()); }
+    }
+    if cli.help {
+        io.print(USAGE);
+        return fmt_cmd.EXIT_OK;
+    }
+    match build_cmd.compile(&cli) {
+        Result.Err(code) => { return code; }
+        Result.Ok(res) => {
+            if res.code != fmt_cmd.EXIT_OK { return res.code; }
+            if !res.has_elf {
+                io.eprint("stage1: internal compiler error: ir emit: the run made no IR text\n");
+                return fmt_cmd.EXIT_BUG;
+            }
+            return write_text(&cli.out, res.elf.as_slice());
+        }
+    }
+}
+
+// The text to FILE (created or truncated) or, without one, to stdout.
+fn write_text(out: &Option<string.String>, t: &[u8]) -> i32 {
+    match out {
+        Option.Some(p) => {
+            match io.write_file(p.as_str(), t) {
+                Result.Ok(_) => { return fmt_cmd.EXIT_OK; }
+                Result.Err(e) => {
+                    let msg = fmt_cmd.os_message(e);
+                    io.eprint(f"stage1: cannot write {p}: {msg}\n");
+                    return fmt_cmd.EXIT_USAGE;
+                }
+            }
+        }
+        Option.None => {
+            match io.write_all(1, t) {
+                Result.Ok(_) => { return fmt_cmd.EXIT_OK; }
+                Result.Err(e) => {
+                    let msg = fmt_cmd.os_message(e);
+                    io.eprint(f"stage1: cannot write the output: {msg}\n");
+                    return fmt_cmd.EXIT_USAGE;
+                }
+            }
+        }
+    }
+}
