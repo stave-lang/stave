@@ -246,6 +246,24 @@ test fn value_use_deny_masks_its_edge() {
     debug.assert(count_code(&r.d, 1401) == 0, "a value of a type denying `trap` passed to a built-in method: its edge masks `trap`");
 }
 
+test fn call_and_value_use_intersect_their_denies() {
+    let lines = [
+        "fn mixed(c: bool) without(trap) {",
+        "    let a: [fn() -> i32 without(trap); 1] = [calm];",
+        "    let b: [fn() -> i32; 1] = [trapping];",
+        "    let k = a[0]();",
+        "    let y = c.select(b[0], b[0]);",
+        "}",
+        "fn main() {",
+        "    mixed(true);",
+        "}",
+    ];
+    let mut src = test_cg_scc.join_lines(&lines);
+    src.push_str(TRAPPING);
+    let r = run_fx(src.as_str());
+    debug.assert(count_code(&r.d, 1401) == 1 && test_kit.has(r.rendered.as_slice(), "`main.mixed` denies `trap`"), "a call through a denying value and a use of a plain one on one pair: `trap` flows");
+}
+
 test fn generic_e1401_shifts_primary_to_call_with_deny_role() {
     let lines = [
         "fn g<T>(x: u32) -> u32 without(trap) {",

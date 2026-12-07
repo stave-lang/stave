@@ -228,6 +228,43 @@ test fn value_use_deny_is_the_graphs_per_pair() {
     debug.assert(b.ce.e_deny.as_slice()[e4] == 0u8, "the fn's own clause is no deny of its value uses");
 }
 
+test fn call_and_value_use_share_pair_deny() {
+    let lines = [
+        "fn quiet() {}",
+        "fn loud() {}",
+        "fn call_and_use(c: bool) {",
+        "    let a: [fn() without(alloc, io); 1] = [quiet];",
+        "    let b: [fn(); 1] = [loud];",
+        "    a[0]();",
+        "    let y = c.select(b[0], b[0]);",
+        "}",
+        "fn use_and_call(c: bool) {",
+        "    let b: [fn() without(alloc); 1] = [loud];",
+        "    let y = c.select(b[0], b[0]);",
+        "    let a: [fn() without(alloc, io); 1] = [quiet];",
+        "    a[0]();",
+        "}",
+        "pub fn main() {",
+        "    call_and_use(true);",
+        "    use_and_call(true);",
+        "}",
+    ];
+    let src = join_lines(&lines);
+    let b = build_prog_in(src.as_str(), "", true);
+    let cu = fn_node_by_name(&b, "call_and_use");
+    let uc = fn_node_by_name(&b, "use_and_call");
+    debug.assert(cu != NONE && uc != NONE, "fn nodes exist");
+    let t1 = table_of(&b, cu);
+    debug.assert(t1 != NONE, "call and value use reach one table");
+    let e1 = edge_idx(&b.g, cu, t1);
+    debug.assert(b.g.e_deny.as_slice()[e1] == 0u8 && b.ce.e_deny.as_slice()[e1] == 0u8, "a call through a denying value and a use of a plain one: nothing masked");
+    debug.assert(b.ce.e_kind.as_slice()[e1] == cg_ext.EK_INDIRECT && !b.ce.e_calls.as_slice()[e1], "both indirect");
+    debug.assert(calls_between(&b, cu, t1) == 2, "the call's and the use's triples");
+    let t2 = table_of(&b, uc);
+    let e2 = edge_idx(&b.g, uc, t2);
+    debug.assert(t2 != NONE && b.ce.e_deny.as_slice()[e2] == 1u8, "a use first, then a call: the bits both deny");
+}
+
 test fn direct_and_mixed_edges_set_e_calls_and_clear_deny() {
     let lines = [
         "fn leaf() -> u32 { return 7; }",
