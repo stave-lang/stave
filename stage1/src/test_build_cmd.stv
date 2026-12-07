@@ -313,7 +313,7 @@ test fn release_roots_status_precedence_and_dump_errors() {
 const CYCLE_UNMARKED: &str = "import std.util;\nfn down(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let x = util.id(1u32);\n    return mk()(n - 1);\n}\nfn mk() -> fn(u64) -> u64 {\n    return down;\n}\nfn trapping() -> i32 {\n    let a = [1i32, 2];\n    return a[3];\n}\nfn guarded() -> i32 without(trap) {\n    return trapping();\n}\nfn main() {\n    let a = down(3u64);\n    let b = guarded();\n}\n";
 
 // The root rel of the repository, over the std and runtime on disk.
-fn run_disk(rel: &str, is_build: bool) -> build_cmd.BuildOut {
+fn run_root(rel: &str, is_build: bool) -> build_cmd.BuildOut {
     let prefix = if files.is_file("std/core.stv") then "" else "../";
     let std_p = f"{prefix}std";
     let rt_p = f"{prefix}runtime";
@@ -339,7 +339,7 @@ test fn recursion_error_never_accepted() {
 // A `rec fn` reaching a body with no answer here (`Vec.push`): its effect codes are reported.
 test fn undecided_rec_cycle_keeps_effect_codes() {
     for k in 0u32..2u32 {
-        let r = run_disk("tests/conformance/effects/alloc_neg_rec_vec.stv", k == 1u32);
+        let r = run_root("tests/conformance/effects/alloc_neg_rec_vec.stv", k == 1u32);
         debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf && test_kit.has(r.err.as_slice(), "E1401") && !test_kit.has(r.err.as_slice(), "E1402"), "an undecided `rec fn` cycle keeps the effect codes");
     }
 }
@@ -522,4 +522,58 @@ test fn stats_dump_names_the_line_it_leaves_out() {
     }
     debug.assert(n == 7 && b.len() >= last + 7 && b[last..last + 7].eq(mem.str_bytes("typeck ")), "the lines read .. typeck, no borrowck line");
     debug.assert(text.eq_str(r.err.as_slice(), dump_stats.NO_BORROWCK), "stderr has the one note naming the borrowck line and why");
+}
+
+// `check` (or `effects`) of single-file program src with the real std, written to a directory of
+// this run alone.
+fn run_disk(src: &str, effects: bool) -> build_cmd.BuildOut {
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let std_p = f"{prefix}std";
+    let rt_p = f"{prefix}runtime";
+    let dir = scratch_dir();
+    let _ = io.create_dir_all(dir.as_str());
+    let path = f"{dir}/main.stv";
+    let _ = io.write_file(path.as_str(), mem.str_bytes(src));
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let _ = io.remove_file(path.as_str());
+    let _ = io.remove_dir(dir.as_str());
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(path.as_str());
+    cli.effects = effects;
+    return build_cmd.execute_set(&cli, &fl, &set, &tgt);
+}
+
+// Where needle w first ends in b (past b.len(): it is not there).
+fn end_of(b: &[u8], w: &str) -> usize {
+    let n = mem.str_bytes(w);
+    let mut i: usize = 0;
+    while i + n.len() <= b.len() {
+        if b[i..i + n.len()].eq(n) { return i + n.len(); }
+        i = i + 1;
+    }
+    return b.len() + 1;
+}
+
+test fn an_unresolved_call_refuses_check_and_effects() {
+    // `mem.drop` of a guard whose rank comes from the instance: a call the graph does not resolve,
+    // below an unmarked recursion the recursion check cannot decide then
+    let src = "import std.sync;\nimport std.mem;\nfn take<const R: u32>(m: &sync.Mutex<u32, R>) { let g = m.lock(); mem.drop(g); }\nfn walk(m: &sync.Mutex<u32, 1>, n: u32) -> u32 {\n    if n == 0u32 { take::<1>(m); return 0u32; }\n    return walk(m, n -% 1u32);\n}\nfn main() {\n    let m = sync.Mutex::<u32, 1>.new(0u32);\n    let x = walk(&m, 3u32);\n}\n";
+    let line = "stage1: not supported: the call graph is not whole: a call whose callee is not resolved\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
+    let e = run_disk(src, true);
+    debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none() && text.eq_str(e.err.as_slice(), line), "effects refuses: no report");
+}
+
+test fn a_refused_report_follows_the_errors() {
+    // a user generic type: no report; the deny clause's error is still found and keeps exit 1
+    let src = "import std.vec;\nstruct Bag<T> { items: vec.Vec<T> }\nimpl<T> Bag<T> {\n    fn new() -> Bag<T> { return Bag::<T>.{ items: vec.Vec::<T>.new() }; }\n    fn put(&mut self, x: T) { self.items.push(x); }\n}\nfn fill() without(alloc) {\n    let mut a = Bag::<u32>.new();\n    a.put(1u32);\n}\nfn main() { fill(); }\n";
+    let e = run_disk(src, true);
+    let b = e.err.as_slice();
+    let at_err = end_of(b, "error[E1401]");
+    let at_line = end_of(b, "stage1: not supported: the call graph is not whole: a user generic type, impl, or method\n");
+    debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none(), "E1401 keeps exit 1, no report");
+    debug.assert(at_err < b.len() && at_line == b.len() && at_err < at_line, "the refusal line follows the errors, last");
 }

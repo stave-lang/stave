@@ -165,8 +165,8 @@ lexing, item cutting, parsing, name resolution, signatures, kinds, type checking
 borrow checking, call graph + recursion checks, `E0108` (`no_main` for non-library `build` roots
 with no prior errors, checked before unchecked body refusals), selective
 effects lowering + checks (`diag_effects`; a call graph with a call whose callee it does not
-resolve gives no answer for them: a program whose own packages write a deny clause or a contract
-then exits 2 `not supported` without errors), and lock-rank checks (`ranks`) before full lowering
+resolve gives no answer for them nor for the recursion checks: without errors, exit 2 `not
+supported`), and lock-rank checks (`ranks`) before full lowering
 (`lw.lower_mode`, omitting unreachable `own` roots under `--release`) so semantic errors always win
 over unsupported lowering refusals. Any body ending in `mir.S_INTERNAL` exits 3 unconditionally;
 without prior user errors, `mir.S_UNSUPPORTED` (on `check` or `build`) or `mir.S_UNKNOWN` (on
