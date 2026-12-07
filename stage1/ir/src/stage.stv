@@ -1306,6 +1306,12 @@ impl Stage {
         self.tm_t_n.push(self.tg_label.len() as% u32 - tlo);
         return true;
     }
+
+    // Whether staged instruction i names a result. Every u32 is a value name (`%4294967295`
+    // too), so `in_res` has no spare value for "none": a result has a column, none has column 0.
+    pub fn has_res(&self, i: usize) -> bool {
+        return self.in_res_col.as_slice()[i] != 0;
+    }
 }
 
 // A cursor over the tokens of one line.
