@@ -575,6 +575,13 @@ pub const EV_DEPTH: u8 = 20;
 // E0904 case `generic`: `ty` and `y` are the first and last token of the type argument, `x` is 1
 // for `size_of`, 0 for `align_of`.
 pub const EV_GENERIC: u8 = 21;
+// E0609, a generic vector or mask spelling: its plain shape (ty: the concrete type), case `lanes`
+// (a lane count or mask width that is no literal one), case `generic-lane`, case `lane-type`
+// (ty: the lane, x: the lanes).
+pub const EV_VEC_SPELLED: u8 = 22;
+pub const EV_VEC_LANES: u8 = 23;
+pub const EV_VEC_GENERIC_LANE: u8 = 24;
+pub const EV_VEC_LANE_TYPE: u8 = 25;
 
 // The `what` of an E0904 `EV_FORM`.
 pub const W_CALL: u32 = 0;
@@ -584,7 +591,21 @@ pub const W_NON_CONST: u32 = 2;
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC;
+    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || is_vec_spelling(c);
+}
+
+// Whether c is an E0609 row (`EV_VEC_*`).
+pub fn is_vec_spelling(c: u8) -> bool {
+    return c >= EV_VEC_SPELLED && c <= EV_VEC_LANE_TYPE;
+}
+
+// Scalar or mask type t as one word, `(tag << 16) | (a << 8) | b`, that names it without a type
+// table; NONE for any other type.
+pub fn vec_word(tab: &types.Table, t: u32) -> u32 {
+    if t == types.ERR { return NONE; }
+    let tag = tab.tag_of(t);
+    if tag != types.TK_INT && tag != types.TK_FLOAT && tag != types.TK_BOOL && tag != types.TK_CHAR && tag != types.TK_STR && tag != types.TK_MASK { return NONE; }
+    return ((tag as u32) << 16) | (tab.a_of(t) << 8) | tab.b_of(t);
 }
 pub const LIT_INT: u32 = 0xffff_fff0;
 pub const LIT_FLOAT: u32 = 0xffff_fff1;

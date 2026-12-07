@@ -1418,12 +1418,15 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
         let y1 = lw.gas.as_slice()[lo + 5];
         let x1 = lw.gas.as_slice()[lo + 4];
         lw.gas.truncate(lo);
+        // always E0609: the case says what to write instead
+        let ks = tree.kids.row(child(tree, base, g, K_GENERIC_ARGS) as usize);
         if k1 == types.GA_ERROR {
             lw.vals.push(ERR);
             return;
         }
         let lanes = lanes_value(k1, x1, y1);
         if lanes == NONE {
+            vec_spelling(cx, tree, t, cut, it, base + ks[1] as usize, consteval.EV_VEC_LANES, NONE, NONE);
             lw.vals.push(ERR);
             return;
         }
@@ -1434,19 +1437,44 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
             }
             let lt = cx.tab.tag_of(x0);
             if lt == types.TK_PARAM || lt == types.TK_SELF {
+                vec_spelling(cx, tree, t, cut, it, g, consteval.EV_VEC_GENERIC_LANE, NONE, NONE);
                 lw.vals.push(cx.tab.key(types.TK_VECTOR, x0, lanes));
                 return;
             }
             let ok = (lt == types.TK_INT && cx.tab.b_of(x0) != types.W_SIZE) || lt == types.TK_FLOAT;
-            lw.vals.push(if ok then cx.tab.key(types.TK_VECTOR, x0, lanes) else ERR);
+            if !ok {
+                vec_spelling(cx, tree, t, cut, it, g, consteval.EV_VEC_LANE_TYPE, x0, lanes);
+                lw.vals.push(ERR);
+                return;
+            }
+            let v = cx.tab.key(types.TK_VECTOR, x0, lanes);
+            vec_spelling(cx, tree, t, cut, it, g, consteval.EV_VEC_SPELLED, x0, lanes);
+            lw.vals.push(v);
             return;
         }
         if k0 == types.GA_VALUE && x0 == 0 && (y0 == 8 || y0 == 16 || y0 == 32 || y0 == 64) {
-            lw.vals.push(cx.tab.key(types.TK_MASK, y0, lanes));
+            let m = cx.tab.key(types.TK_MASK, y0, lanes);
+            vec_spelling(cx, tree, t, cut, it, g, consteval.EV_VEC_SPELLED, m, lanes);
+            lw.vals.push(m);
             return;
         }
+        if k0 != types.GA_ERROR { vec_spelling(cx, tree, t, cut, it, base + ks[0] as usize, consteval.EV_VEC_LANES, NONE, NONE); }
         lw.vals.push(ERR);
         return;
+    }
+}
+
+// E0609 (`consteval.EV_VEC_*` code c) at the span of row n of item it: the lanes x, and type ty
+// (the lane, or the mask of the plain shape). A row of a request's lowering outlives the round's
+// type table (`build`), so a scalar lane or a mask is kept as its words (`consteval.vec_word`,
+// y = 1); any other lane (case `lane-type`) is kept as the type (y = 0).
+fn vec_spelling(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, it: u32, n: usize, c: u8, ty: u32, x: u32) {
+    let (a, b) = span_of(tree, t, cut, n);
+    let w = if ty == NONE then NONE else consteval.vec_word(&cx.tab, ty);
+    if w != NONE {
+        cx.rep.add_wide(c, it, a, b, w, x, 1);
+    } else {
+        cx.rep.add_wide(c, it, a, b, ty, x, 0);
     }
 }
 
@@ -1964,7 +1992,10 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         let decided = settle(&mut sg, ds, nm, set, t, cut, tree);
         let r = &sg.cx.rep;
         for k in n0..r.len() {
-            carry.copy_row(r, k);
+            // a row naming a type of this round's table (an E0609 `lane-type` of a lane that is no
+            // scalar) is not kept: the next round's table does not hold it
+            let stale = r.code.as_slice()[k] == consteval.EV_VEC_LANE_TYPE && r.y.as_slice()[k] == 0;
+            if !stale { carry.copy_row(r, k); }
         }
         lay = mem.replace(&mut sg.cx.lay, consteval.Lay.new());
         if decided == 0 { lay.fail_pending(); }

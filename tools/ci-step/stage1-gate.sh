@@ -12,7 +12,8 @@
 # restricted to the codes of the stages stage1 has (S1_CODES: read, lex, item cut, parse, modules,
 # decls, resolve, manifests, signatures, impl checks, types that hold themselves by value (E0423),
 # and the body checker's E0201 E0202 E0203 E0204 E0206 E0207 E0214 E0413 E0707, its pattern checks
-# E0300 E0301 E0302, its nesting limit E0005 `expr`, borrow checking's E0501-E0505 E0510 E0512
+# E0300 E0301 E0302, its SIMD rules E0602-E0605 E0607 E0608, generic vector spellings E0609
+# (signatures and bodies), its nesting limit E0005 `expr`, borrow checking's E0501-E0505 E0510 E0512
 # E0513, missing `main` E0108, effects and contracts E0211 E0215-E0218 E1401 E1403, and lock ranks
 # E1405 E1406) and the shapes of other
 # codes it has (S1_SHAPES). Every dump covers the whole program, so each root also compares std,
@@ -153,15 +154,15 @@ export STAVE_STD_DIR="$ROOT"
 # Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's only
 # as the bracket depth form (the item cut) and the expression form (the body checker); its type
 # form is a later stage's.
-TYPES_EXACT_MIN=1274
+TYPES_EXACT_MIN=1277
 TYPES_UNKNOWN_PPM=4
-MIR_EXACT_MIN=1200
+MIR_EXACT_MIN=1204
 MIR_UNKNOWN_PPM=8
 MIR_RUNS_UNKNOWN_PPM=0
-FLOW_EXACT_MIN=1226
-BORROW_EXACT_MIN=1235
+FLOW_EXACT_MIN=1228
+BORROW_EXACT_MIN=1237
 LIR_UNMATCHED_PPM=12000
-LIR_EQUAL_MIN=84709
+LIR_EQUAL_MIN=84719
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
@@ -177,7 +178,7 @@ S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
 e0904_some() {
   { grep -E '^\{"kind":"diagnostic","code":"E0904","severity":"error"' "$1" || true; } | { grep -vF '"case":"size",' || true; }
 }
-S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0108|E0201|E0202|E0203|E0204|E0206|E0207|E0211|E0214|E0215|E0216|E0217|E0218|E0300|E0301|E0302|E0410|E0413|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0607|E0703|E0705|E0706|E0707|E0708|E0709|E0718|E0802|E0803|E0804|E0806|E0810|E0811|E0812|E0813|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1401|E1403|E1404|E1405|E1406|E1408'
+S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0108|E0201|E0202|E0203|E0204|E0206|E0207|E0211|E0214|E0215|E0216|E0217|E0218|E0300|E0301|E0302|E0410|E0413|E0414|E0415|E0416|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0602|E0603|E0604|E0605|E0607|E0608|E0609|E0703|E0705|E0706|E0707|E0708|E0709|E0718|E0802|E0803|E0804|E0806|E0810|E0811|E0812|E0813|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1401|E1403|E1404|E1405|E1406|E1408'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type; it reports neither there.
 # Shapes of codes outside S1_CODES that stage1 has (E0208's pattern that leaves fields out; its

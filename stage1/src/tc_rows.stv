@@ -329,6 +329,9 @@ pub const C_ARITY: u8 = 15;
 pub const C_TYPE_ARGS: u8 = 16;
 // E0201 case `not-value`: the chain at node row n names no value.
 pub const C_NOT_VALUE: u8 = 17;
+// E0201 case `const-arg` at a `permute` index list of another form than one int literal per
+// lane.
+pub const C_CONST_ARG: u8 = 40;
 // E0201 case `not-callable` at a call of a module, type, or trait: the operand is the chain at
 // node row n, its type `_`; the span the name token the `(` follows.
 pub const C_NOT_CALLABLE: u8 = 19;
@@ -844,7 +847,10 @@ impl Typeck {
             if lt == self.t_never { return rt; }
             if consteval.has_error(tab, lt) || consteval.has_error(tab, rt) { return ERR; }
             if lt == NONE || rt == NONE { return UNK; }
-            if tab.tag_of(lt) == types.TK_VECTOR || tab.tag_of(rt) == types.TK_VECTOR { return ERR; }
+            if tab.tag_of(lt) == types.TK_VECTOR || tab.tag_of(rt) == types.TK_VECTOR {
+                self.vector_operands(tab, lt, rt, rn);
+                return ERR;
+            }
             self.mismatch(rn as usize, rt, lt, NONE);
             return ERR;
         }
@@ -862,8 +868,7 @@ impl Typeck {
         let ty = if ll then rt else lt;
         if ty == self.t_never { return g; }
         if tab.tag_of(ty) == types.TK_VECTOR {
-            // E0602: the literal is the error type
-            self.fix_err(g);
+            self.literal_vector(g, ty, rn);
             return ERR;
         }
         if !self.fix(tab, g, ty) {
@@ -946,6 +951,7 @@ impl Typeck {
             // a mask of another shape where a mask is wanted: E0605
             let v = self.resolve_at(a);
             if tab.tag_of(want) == types.TK_MASK && v != want && v != UNK && v != NONE && !is_lit(v) && tab.tag_of(v) == types.TK_MASK {
+                self.mask_mismatch(tab, a, v, want);
                 continue;
             }
             self.coerce_arg(tab, a, want, NONE);
@@ -958,8 +964,8 @@ impl Typeck {
         if nb == 2 && self.bt.arg_kind(tab, callee, c, 0) == tc_builtins.A_SEL { return self.unify(tab, x, y, self.base as% u32 + tree.kids.row(args as usize)[1]); }
         if nb == 2 && self.bt.arg_kind(tab, callee, c, 0) == tc_builtins.A_FREE {
             if x == UNK || y == UNK { return UNK; }
-            let r = self.bt.select_ret(tab, c, x, y);
-            return if r == NONE then self.err() else r;
+            let ks = tree.kids.row(args as usize);
+            return self.mask_select(tab, c, x, y, self.base + ks[0] as usize, self.base + ks[1] as usize);
         }
         return self.bt.ret(tab, callee, c);
     }
@@ -985,7 +991,7 @@ impl Typeck {
 
     // A built-in method m on c called with generic arguments (`GenericArgs` row ga) and the `()`
     // right after them: its value; NONE when m is no built-in or the call is not that form (then
-    // an error if m is one).
+    // an error if m is one); `ERR` after an error in the indices of a `permute` call.
     pub fn bi_targs(&mut self, tab: &mut types.Table, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, tree: &ast.Ast, m: u32, c: u32, ga: u32, seg: u32, xs: &[u32]) -> u32 {
         if !tc_builtins.is_builtin(m) { return NONE; }
         let lo = tree.tok.as_slice()[ga as usize];
@@ -998,31 +1004,18 @@ impl Typeck {
             return NONE;
         }
         let q = hi + 1;
-        if consteval.tk(t, q) != terminals.T_L_PAREN || consteval.tk(t, q + 1) != terminals.T_R_PAREN {
-            return NONE;
-        }
+        let unit = consteval.tk(t, q) == terminals.T_L_PAREN && consteval.tk(t, q + 1) == terminals.T_R_PAREN;
         if self.bt.shaped_targs(m) {
+            if !unit { return NONE; }
             let v = self.bt.targs_ret(tab, m, c, xs);
             return v;
         }
-        // `permute::<[i0, ..]>`: one index per lane, each a plain int literal below the lanes
-        let n = tab.b_of(c);
-        let ks = tree.kids.row(ga as usize);
-        if ks.len() != 1 { return self.err(); }
-        let a = tree.tok.as_slice()[self.base + ks[0] as usize];
-        if consteval.tk(t, a) != terminals.T_L_BRACKET { return self.err(); }
-        let close = cut.mate.as_slice()[a as usize];
-        if close == NONE { return self.err(); }
-        let mut count: u32 = 0;
-        for tok in a + 1..close {
-            let k = consteval.tk(t, tok);
-            if k == terminals.T_COMMA { continue; }
-            if k != terminals.T_INT_LIT { return self.err(); }
-            let (v, big, suf) = consteval.parse_int(consteval.tok_text(t, set, cut, self.it, tok, false));
-            if big || suf != 0 || v >= n as u64 { return self.err(); }
-            count = count + 1;
-        }
-        if count != n { return self.err(); }
+        // `permute::<[i0, ..]>` on a vector called (a `(` follows, whatever its arguments): its
+        // lane indices are decided before the arguments (`permute_indices`); an error makes the
+        // call of the error type. Not followed by `(` it is no call: nothing is decided here.
+        if tab.tag_of(c) != types.TK_VECTOR { return if unit then self.err() else NONE; }
+        if consteval.tk(t, q) == terminals.T_L_PAREN && self.permute_indices(t, set, cut, tree, ga as usize, tab.b_of(c)) { return ERR; }
+        if !unit { return NONE; }
         return self.bt.ret(tab, m, c);
     }
 }
