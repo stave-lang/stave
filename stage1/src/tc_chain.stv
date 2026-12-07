@@ -29,6 +29,7 @@ import resolve;
 import sigs;
 import source;
 import tc_builtins;
+import tc_contract;
 import tc_facts;
 import tc_method;
 import tc_rows;
@@ -231,9 +232,9 @@ impl tc_rows.Typeck {
             // no decl, local, or generic param takes the name: it may be a built-in fn
             let s = nm.tok_str.as_slice()[first_tok(tree, head) as usize];
             if s == self.old_s && s != NONE && self.clause != tc_rows.CL_NONE && ga == NONE {
-                // `old` outside an `ensures` or inside `old(..)`: E0213 (not reported here), a
-                // value of the error type
+                // `old` outside an `ensures` or inside `old(..)`: E0213, a value of the error type
                 if self.clause != tc_rows.CL_ENSURES || self.old_depth > 0 {
+                    self.old_misplaced(t, tree, r, head);
                     self.set_chain(r, S_VAL, ERR);
                 } else {
                     self.set_chain(r, S_OLD, NONE);

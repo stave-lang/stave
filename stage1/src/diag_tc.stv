@@ -16,6 +16,7 @@ import lex;
 import modules;
 import sigs;
 import source;
+import tc_contract;
 import tc_discard;
 import tc_for;
 import tc_rows;
@@ -569,10 +570,12 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.begin(607, if case == tc_rows.C_ZERO then "zero" else "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
-        } else if code == 911 || code == 418 {
+        } else if code == 911 || code == 418 || (code == 213 && case == tc_contract.C_OLD_COPY) {
             d.begin(code, "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
+        } else if code == 212 || code == 213 {
+            d.begin(code, tc_contract.old_case(case));
         } else {
             debug.assert(false, "a type error row with no diagnostic");
             continue;
