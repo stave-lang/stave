@@ -1,0 +1,113 @@
+// Tests of `gates`: E0702 where a type is written, a path names one, and a built-in returns a
+// wider value, by target width; E0703 of fn signatures, fn types, and closures with features; the
+// neighbours accepted (features that hold the width, arguments lowering never visits, a local of
+// a vector's name); the width and feature rules.
+import diag;
+import dump;
+import gates;
+import kinds;
+import mono;
+import sigs;
+import test_kit;
+import typeck;
+import ir.features;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+
+// The number of the gates' diagnostics for program main_src on target `target`, and their
+// messages, one per line.
+fn gate_messages(main_src: &str, target: &str) -> (usize, vec.Vec<u8>) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let x86 = mem.str_bytes(target)[0] == 120;
+    let base = sigs.baseline(mem.str_bytes(target));
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
+    let c = Option.Some(tc);
+    gates.check(&mut d, &mut sg, &c, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut out);
+        out.push(10);
+    }
+    return (d.len(), out);
+}
+
+const WRITTEN: &str = "struct S {\n    v: f32x8,\n    ok: f32x4,\n}\ntype A = u8x32;\nfn f(a: i64x4, m: mask8x16) -> mask16x16 {\n    let x: f64x8 = f64x8.splat(0.0);\n    let w = m.rewiden::<16>();\n    let n = m.rewiden::<8>();\n    return w;\n}\nfn main() {}\n";
+
+test fn written_types_by_target_width() {
+    let (n, m) = gate_messages(WRITTEN, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(n == 7, "field, alias, param, return, annotation, path head, built-in result");
+    debug.assert(test_kit.has(ms, "`f32x8` is 256 bits wide, the target's vector registers have 128\n"), "a field");
+    debug.assert(test_kit.has(ms, "`u8x32` is 256 bits wide"), "an alias target");
+    debug.assert(test_kit.has(ms, "`mask16x16` is 256 bits wide"), "a return type and a built-in's result");
+    debug.assert(!test_kit.has(ms, "f32x4") && !test_kit.has(ms, "mask8x16"), "128 bits fit");
+    let (n3, v3) = gate_messages(WRITTEN, "x86_64-linux-v3");
+    debug.assert(n3 == 2, "on v3 the 512-bit annotation and path head only");
+    debug.assert(test_kit.has(v3.as_slice(), "`f64x8` is 512 bits wide, the target's vector registers have 256\n"), "v3 holds 256 bits");
+    let (n4, _) = gate_messages(WRITTEN, "x86_64-linux-v4");
+    debug.assert(n4 == 0, "v4 holds 512 bits");
+    let (na, _) = gate_messages(WRITTEN, "aarch64-linux");
+    debug.assert(na == 7, "AArch64 holds 128 bits");
+}
+
+const NEEDS: &str = "fn wide(a: f32x8, c: fn(f64x4) -> u8) -> u8x32 needs(avx2) {\n    let x: f32x8 = f32x8.splat(1.0);\n    let k = fn(p: f32x16) { };\n    return u8x32.splat(0);\n}\nfn narrow(v: f32x8) needs(fma) {\n    let g: fn(i32x8) = fn(q: i32x8) { };\n}\nfn only_f(v: f32x16) needs(avx512f) {\n}\nfn huge(v: f32x32) needs(v4) {\n}\nfn foreign(v: f32x8) needs(neon) {\n    let k = fn(p: f32x8) { };\n}\nfn main() {}\n";
+
+test fn signatures_with_features() {
+    let (n, m) = gate_messages(NEEDS, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`f32x16` in this signature needs `avx512bw, avx512vl, avx512dq, avx512cd`, which the function's `needs` does not list\n"), "a closure has its fn's features; `avx512f` is implied");
+    debug.assert(test_kit.has(ms, "`f64x4` in this signature needs `avx2`"), "a fn type in a signature has its own features");
+    debug.assert(test_kit.has(ms, "`f32x8` in this signature needs `avx2`"), "`fma` gives no 256-bit vectors");
+    debug.assert(test_kit.has(ms, "`i32x8` in this signature needs `avx2`"), "a fn type and a closure in a body with features");
+    debug.assert(test_kit.has(ms, "`f32x32` is 1024 bits wide, the target's vector registers have 128\n"), "no feature is that wide: E0702");
+    debug.assert(!test_kit.has(ms, "u8x32") && !test_kit.has(ms, "f64x8"), "a fn with `needs` holds its features' widths");
+    debug.assert(n == 7, "param of narrow, fn type and closure of narrow, closure of wide, fn type of wide, only_f, huge");
+}
+
+const NOT_LOWERED: &str = "struct G<T> {\n    x: T,\n}\nfn count(a: G<f32x8, u8>) {\n}\nfn param<T>(a: T) {\n    let x: T<f32x8> = a;\n}\nfn scalar(a: u32<u8x32>) {\n}\nfn shadow() {\n    let u8x32 = 3u32;\n    let z = u8x32 + 1;\n}\nfn main() {}\n";
+
+test fn arguments_lowering_never_visits() {
+    let (n, _) = gate_messages(NOT_LOWERED, "x86_64-linux");
+    debug.assert(n == 0, "a wrong argument count, a param's or scalar's arguments, a local");
+}
+
+const TURBOFISH: &str = "trait Tr {\n    fn m(&self) -> u32;\n}\nstruct S {\n    n: u32,\n}\nstruct A<const N: usize> {\n    n: u32,\n}\nimpl f32x8 for S {\n    fn m(&self) -> u32 {\n        return 0;\n    }\n}\nfn plain() -> u32 {\n    return 0;\n}\nfn id<T>(x: T) -> T {\n    return x;\n}\nfn bound<T: u8x32>(x: T) {\n}\nfn konst(a: A<f32x8>) {\n}\nfn f(a: f32x4) -> u32 {\n    let c = fn() -> u32 { return 0; };\n    let x = c::<f32x8>();\n    let y = plain::<f32x8>();\n    let z = id::<u32, f32x8>(1u32);\n    let s = a.split::<f32x8>();\n    let w = id::<i64x4>(i64x4.splat(1i64));\n    return x;\n}\nfn main() {}\n";
+
+test fn turbofish_where_the_callee_lowers_it() {
+    let (n, m) = gate_messages(TURBOFISH, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(n == 2, "only `id::<i64x4>` and the path `i64x4.splat`");
+    debug.assert(test_kit.has(ms, "`i64x4` is 256 bits wide") && !test_kit.has(ms, "f32x8") && !test_kit.has(ms, "u8x32"), "a closure local, a non-generic fn, a wrong count, a built-in without params, a const param, a vector as a bound or an impl's trait lower no type");
+}
+
+test fn width_and_feature_rules() {
+    debug.assert(features.index(mem.str_bytes("avx2")) == 2 && gates.AVX2 == 4, "`avx2` is bit 2");
+    let names = "avx512f avx512bw avx512vl avx512dq avx512cd";
+    let mut v4 = 0u64;
+    for k in 0..5usize {
+        let (a, b) = sigs.word(names, k);
+        v4 = v4 | (1u64 << features.index(&mem.str_bytes(names)[a..b]) as u64);
+    }
+    debug.assert(v4 == gates.AVX512, "the AVX-512 part of v4");
+    debug.assert(mono.max_vector_bits(sigs.baseline(mem.str_bytes("x86_64-linux"))) == 128, "v2: 128");
+    debug.assert(mono.max_vector_bits(sigs.baseline(mem.str_bytes("x86_64-linux-v3"))) == 256, "v3: 256");
+    debug.assert(mono.max_vector_bits(sigs.baseline(mem.str_bytes("x86_64-linux-v4"))) == 512, "v4: 512");
+    debug.assert(mono.max_vector_bits(sigs.feature_closure(1u64 << 6)) == 256, "`avx512f` alone implies `avx2`, not 512 bits");
+    debug.assert(gates.width_features(true, 256) == gates.AVX2 && gates.width_features(true, 512) == gates.AVX512 && gates.width_features(true, 1024) == 0, "x86-64");
+    debug.assert(gates.width_features(false, 256) == 0, "no AArch64 feature is wider than 128 bits");
+    debug.assert(gates.named_bits(mem.str_bytes("bf16x16")) == 256 && gates.named_bits(mem.str_bytes("mask64x8")) == 512 && gates.named_bits(mem.str_bytes("u32")) == 0, "named widths");
+}

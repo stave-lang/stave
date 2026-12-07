@@ -30,6 +30,7 @@ import effects_ir;
 import ffi_check;
 import files;
 import fmt_cmd;
+import gates;
 import holds;
 import intern;
 import ir_build;
@@ -579,6 +580,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let ds_src = dispcheck.Src.{ md: &md, ds: &ds, nm: &nm, lx: &lx, set: set, t: &toks, tree: &tree };
             dispcheck.check(&mut d, &mut sg, fl, &ds_src, x86, sigs.baseline(target.name.as_bytes()));
         }
+        gates.check(&mut d, &mut sg, &tc, &ds, &nm, &lx, set, &toks, &cut, &tree, x86, sigs.baseline(target.name.as_bytes()));
     }
     let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
     let mut err_buf = vec.Vec::<u8>.new();

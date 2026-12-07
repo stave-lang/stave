@@ -1919,6 +1919,9 @@ impl<'p> SigBuilder<'p> {
         let saved_alias_deferred = std::mem::take(&mut self.alias_deferred);
         let saved_scope = self.bound_scope.take();
         let saved_count = self.count_decl.replace(d);
+        // another declaration's signature is gated as written, whatever signature needed it
+        // first: the `needs` of the one being built do not reach it
+        let saved_ungated = std::mem::replace(&mut self.ungated, false);
         // another declaration's signature is never discarded with the argument that needed it
         let saved_discarded = DISCARDED.with(|c| c.replace(0));
         let start = self.tys.refusals();
@@ -1941,6 +1944,7 @@ impl<'p> SigBuilder<'p> {
         self.alias_deferred = saved_alias_deferred;
         self.bound_scope = saved_scope;
         self.count_decl = saved_count;
+        self.ungated = saved_ungated;
         DISCARDED.with(|c| c.set(saved_discarded));
         self.sigs[d.idx()] = sig;
         self.state[d.idx()] = State::Done;
