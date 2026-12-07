@@ -85,7 +85,7 @@ be_stage1() {
 }
 # corpus_texts TARGET MODE LEVEL
 corpus_texts() {
-  find "$OUT/w" -path "*/$1-$2/$3.txt" -size +0 | sort
+  find "$OUT/w" -path "*/$1-$2/$3.txt" -size +0 | LC_ALL=C sort
 }
 need_corpus=0
 for u in $run_units; do

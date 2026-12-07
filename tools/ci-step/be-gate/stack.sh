@@ -104,7 +104,7 @@ printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" release opt' 'main @0' 'fn @0 main.m
 # stk_texts TARGET MODE: the texts of one target and mode, sorted
 stk_texts() {
   if [ "$2" = debug ]; then stk_f=ir.txt; else stk_f=opt.txt; fi
-  find "$stk_w" -path "*/$1-$2/$stk_f" -size +0 | sort
+  find "$stk_w" -path "*/$1-$2/$stk_f" -size +0 | LC_ALL=C sort
 }
 : > "$stk_dir/texts.txt"
 for stk_t in $TARGETS; do
