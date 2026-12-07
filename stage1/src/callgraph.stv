@@ -182,6 +182,9 @@ pub struct Graph {
     // the first reason `whole` is false (`W_*`)
     pub why: u8,
     pub truncated: bool,
+    // a call of a live body has no edge to its callee (`W_CALL`): the effects of what reaches it
+    // are not known, whatever else made the graph not whole
+    pub unresolved: bool,
 }
 
 // Why no answer holds for a program: a user generic fn, method, or type, a type too tall or a
@@ -197,6 +200,8 @@ pub const W_STD: u8 = 5;
 // cannot make: stage0's instantiation depth check (E0902) or its graph's chain limit may cut the
 // graph short
 pub const W_DEEP: u8 = 6;
+// a call of a live body whose callee this graph does not resolve (`whole_builtins`)
+pub const W_CALL: u8 = 7;
 
 // The most instances of one generic on a single discovery chain (`whole_builtins`).
 const CHAIN_LIMIT: u32 = 256;
@@ -242,6 +247,7 @@ impl Graph {
             whole: true,
             why: W_NONE,
             truncated: false,
+            unresolved: false,
         };
     }
 
@@ -253,6 +259,7 @@ impl Graph {
     fn unknown(&mut self, w: u8) {
         if self.whole { self.why = w; }
         self.whole = false;
+        if w == W_CALL { self.unresolved = true; }
     }
 
     fn add(&mut self, d: u32, tok: u32) -> u32 {
@@ -1947,6 +1954,7 @@ fn read_row(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, it
     let name = cg_whole.callee_name(&x.ix, tok);
     if k == tc_facts.T_UNK {
         g.open.as_mut_slice()[o as usize] = true;
+        lost(x, g, dead);
     } else if k == tc_facts.T_BUILTIN {
         // with the built-in packages' bodies, the fn values it is passed are its only calls and
         // edges of the flow (`flow_edges`)
@@ -1964,6 +1972,7 @@ fn read_row(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, it
                     resolve_fn_item_nodes(x, g, st, r, &mut fns);
                     fw.cache_fn_item(r as% u32, fns.as_slice());
                 }
+                if fns.len() == 0 && !g.truncated { item_lost(x, g, c, dead); }
                 if !dead {
                     let is_tr = fw.thr_roots.get(tok as u64) != NONE;
                     for fi in 0..fns.len() {
@@ -2030,16 +2039,25 @@ fn read_row(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, it
                     g.exit.as_mut_slice()[o as usize] = true;
                 }
             }
-        } else if c != NONE && st.kn_tr_display != NONE && st.string_ty != NONE {
-            let self_t = x.ix.sub(&x.sg.cx.tab, &mut st.ix, x.fx.ty.as_slice()[r]);
-            if self_t != NONE && self_t != UNK && self_t != ERR {
-                let (found, m) = inst.trait_method_display(&x.ix, &x.sg.cx.tab, &mut st.ix, c, st.kn_tr_display, self_t, st.string_ty);
-                if found == inst.TM_FOUND {
-                    clear_hints(st);
-                    st.cur_cover = cg_whole.COVER_NONE;
-                    st.last_tos.clear();
-                    target(x, g, st, o, r, m, tok, dead);
+        } else {
+            let mut m = NONE;
+            let mut found = inst.TM_OPEN;
+            if c != NONE && st.kn_tr_display != NONE && st.string_ty != NONE {
+                let self_t = x.ix.sub(&x.sg.cx.tab, &mut st.ix, x.fx.ty.as_slice()[r]);
+                if self_t != NONE && self_t != UNK && self_t != ERR {
+                    let (f, fm) = inst.trait_method_display(&x.ix, &x.sg.cx.tab, &mut st.ix, c, st.kn_tr_display, self_t, st.string_ty);
+                    found = f;
+                    m = fm;
                 }
+            }
+            if found == inst.TM_SCALAR { return; }
+            if found == inst.TM_FOUND {
+                clear_hints(st);
+                st.cur_cover = cg_whole.COVER_NONE;
+                st.last_tos.clear();
+                target(x, g, st, o, r, m, tok, dead);
+            } else {
+                lost(x, g, dead);
             }
         }
     }
@@ -2051,6 +2069,7 @@ fn read_row(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, it
 fn call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u32, recv: bool, dead: bool) {
     if c == NONE || c as usize >= x.ds.decls() {
         g.open.as_mut_slice()[o as usize] = true;
+        lost(x, g, dead);
         return;
     }
     if x.ds.kind.as_slice()[c as usize] == decls.DK_TRAIT_METHOD {
@@ -2066,7 +2085,7 @@ fn call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u32,
     if par + own > 0 && !inst.callee_args(&x.ix, &x.sg.cx.tab, &mut st.ix, r, c, recv) {
         // an instance of a user generic not made here (its arguments are no type of the table,
         // as on a chain of growing types): stage0 may cut its graph short
-        if x.pkg_kind(c) == PK_USER { g.unknown(W_DEEP); }
+        if x.pkg_kind(c) == PK_USER { g.unknown(W_DEEP); } else { lost(x, g, dead); }
         g.open.as_mut_slice()[o as usize] = true;
         return;
     }
@@ -2081,6 +2100,7 @@ fn call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u32,
 fn trait_call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u32, dead: bool) {
     if c == NONE || c as usize >= x.ds.decls() {
         g.open.as_mut_slice()[o as usize] = true;
+        lost(x, g, dead);
         return;
     }
     let tr = x.ds.parent.as_slice()[c as usize];
@@ -2094,6 +2114,7 @@ fn trait_call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site
     // a trait with params of its own: the impl is not chosen here
     if !known || (!x.whole_builtins && par > 0) {
         g.open.as_mut_slice()[o as usize] = true;
+        lost(x, g, dead);
         return;
     }
     let (found, m) = if x.whole_builtins && par > 0 then inst.trait_method_with_args(&x.ix, &x.sg.cx.tab, &mut st.ix, r, c, tr, par, own, self_t) else inst.trait_method(&x.ix, &x.sg.cx.tab, &mut st.ix, r, c, tr, par, own, self_t);
@@ -2103,6 +2124,7 @@ fn trait_call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site
     }
     if found != inst.TM_FOUND {
         g.open.as_mut_slice()[o as usize] = true;
+        lost(x, g, dead);
         return;
     }
     target(x, g, st, o, r, m, site, dead);
@@ -2154,18 +2176,43 @@ fn target(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u3
     }
     if tos.len() == 0 {
         g.open.as_mut_slice()[o as usize] = true;
+        // an instance past the graph's limits is already a known cut (`W_DEEP`), a user generic
+        // without instances one too (`W_GENERIC`)
+        if !g.truncated && !(pk == PK_USER && generic) { lost(x, g, dead); }
         return;
     }
     if generic { st.modelled.as_mut_slice()[r] = true; }
     if dead { return; }
     if site == NONE {
         g.open.as_mut_slice()[o as usize] = true;
+        lost(x, g, dead);
         return;
     }
     let cov = st.cur_cover;
     for ti in 0..tos.len() {
         emit_edge(st, o, tos.as_slice()[ti], site, false, x.whole_builtins, cov);
     }
+}
+
+// A call of a body this graph does not follow to its callee: in the graph of the effect pass,
+// no effect set that reaches it is known (a call in an arm the instance never runs runs nothing).
+fn lost(x: &In, g: &mut Graph, dead: bool) {
+    if x.whole_builtins && !dead { g.unknown(W_CALL); }
+}
+
+// A fn item c made a value of no node: a `dispatch` fn without an arm for the target makes none
+// (its value is never called there); an instance of a user generic this graph cannot make is a
+// cut stage0 may make too (`W_DEEP`, as for a call).
+fn item_lost(x: &In, g: &mut Graph, c: u32, dead: bool) {
+    if c != NONE && (c as usize) < x.ds.decls() {
+        if (x.ds.flags.as_slice()[c as usize] & decls.F_DISPATCH) != 0 { return; }
+        let (par, own) = x.gens(c);
+        if par + own > 0 && x.pkg_kind(c) == PK_USER {
+            g.unknown(W_DEEP);
+            return;
+        }
+    }
+    lost(x, g, dead);
 }
 
 // Fn or method c made a value.

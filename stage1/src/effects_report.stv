@@ -53,7 +53,13 @@ pub fn refusal(cg: &callgraph.Graph) -> &str {
     if w == callgraph.W_BODY { return "the call graph is not whole: a body not decided"; }
     if w == callgraph.W_VALUE { return "the call graph is not whole: a fn value made of a generic or dispatch fn"; }
     if w == callgraph.W_STD { return "the call graph is not whole: a built-in Drop impl whose param bounds have methods"; }
+    if w == callgraph.W_CALL { return refusal_call(); }
     return "the call graph is not whole";
+}
+
+// Why the effect checks have no answer for a graph with a call it does not resolve.
+pub fn refusal_call() -> &str {
+    return "the call graph is not whole: a call whose callee is not resolved";
 }
 
 // The report text: human `<file>:<line>:<col>: <fn>: <effects>` or, with `json`, one object per

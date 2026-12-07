@@ -775,6 +775,12 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     }
                     Option.None => {}
                 }
+                // a call with no edge to its callee: the effect checks and the recursion check
+                // read a graph that may lack what that callee reaches
+                if !cli.effects && cg.unresolved && lir_state == lw.S_OK {
+                    lir_state = lw.S_REFUSED;
+                    lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
+                }
                 kn_opt = Option.Some(kn0);
                 if st_fx == effects_ir.ST_INTERNAL {
                     lir_state = lw.S_INTERNAL;
