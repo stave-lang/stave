@@ -192,12 +192,13 @@ pub fn bfs(n: usize) -> Bfs {
     return Bfs.{ dist: col.filled(n, NONE), cnt: col.filled(n, 0u8), prev: col.filled(n, NONE), q: vec.Vec::<u32>.new() };
 }
 
-// A shortest cycle from start within its component (`comp`): its nodes in order (start first),
-// or empty when there is none or more than one whose choice is not stage0's. Breadth first, out-
-// edges by node; the number of shortest paths to each node is counted up to 2. When every node
-// of the component is numbered as stage0 numbers it relative to the others (`Graph.ord`), the
-// search is stage0's and so is its pick of several: the first path that comes back to start.
-pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) -> vec.Vec<u32> {
+// A shortest cycle from start within its component (`comp`, its nodes `members`): its nodes in
+// order (start first), or empty when there is none or more than one whose choice is not
+// stage0's. Breadth first, out-edges by node; the number of shortest paths to each node is
+// counted up to 2. When every node of the component is numbered as stage0 numbers it relative to
+// the others (`Graph.ord`), the search is stage0's and so is its pick of several: the first path
+// that comes back to start.
+pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], members: &[u32], start: u32, s: &mut Bfs) -> vec.Vec<u32> {
     let mut out = vec.Vec::<u32>.new();
     let c = comp[start as usize];
     if g.site_of(start, start) != NONE {
@@ -205,8 +206,8 @@ pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) 
         return out;
     }
     let mut ordered = true;
-    for v in 0..g.nodes() {
-        if comp[v] == c && !g.ord.as_slice()[v] { ordered = false; }
+    for j in 0..members.len() {
+        if !g.ord.as_slice()[members[j] as usize] { ordered = false; }
     }
     s.q.clear();
     s.dist.as_mut_slice()[start as usize] = 0;
@@ -557,7 +558,7 @@ fn cycle_diag(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, nms: &
     let os = order.as_slice();
     if os.len() > 1 && text.eq(name_at(nb, eb, os[0] as usize), name_at(nb, eb, os[1] as usize)) { return (M_UNKNOWN, 0, NONE, NONE); }
     let start = um.as_slice()[os[0] as usize];
-    let path = unique_cycle(g, cx.comp.as_slice(), start, sc);
+    let path = unique_cycle(g, cx.comp.as_slice(), cx.members(cx.comp.as_slice()[start as usize] as usize), start, sc);
     if path.len() == 0 { return (M_UNKNOWN, 0, NONE, NONE); }
     let mut who = vec.Vec::<u8>.new();
     if !fn_path(&mut who, nms.sg, ds, md, nm, g.decl.as_slice()[start as usize]) { return (M_UNKNOWN, 0, NONE, NONE); }
@@ -636,7 +637,7 @@ fn shown_steps(g: &callgraph.Graph, path: &[u32], shown: &mut vec.Vec<u32>, site
 // the closure, the cycle listed from it along a shortest path, a `call` label at every call.
 // False when its path or a name is not fixed here.
 fn closure_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, start: u32, nms: &Names, buf: &mut vec.Vec<u8>, sc: &mut Bfs) -> bool {
-    let path = unique_cycle(g, cx.comp.as_slice(), start, sc);
+    let path = unique_cycle(g, cx.comp.as_slice(), cx.members(cx.comp.as_slice()[start as usize] as usize), start, sc);
     if path.len() == 0 { return false; }
     let mut shown = vec.Vec::<u32>.new();
     let mut sites = vec.Vec::<u32>.new();
