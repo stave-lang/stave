@@ -144,13 +144,12 @@ same() {
   mkdir -p "$d"
   r0=0
   r1=0
-  if [ -n "${CLOSED_STDIN:-}" ]; then
-    (cd "$dir" && timeout 600 "$S0" "$@" 0<&- >"$d/out0" 2>"$d/err0raw") || r0=$?
-    (cd "$dir" && PATH="/bin:/usr/bin" timeout 600 "$S1" "$@" 0<&- >"$d/out1" 2>"$d/err1") || r1=$?
-  else
-    (cd "$dir" && timeout 600 "$S0" "$@" </dev/null >"$d/out0" 2>"$d/err0raw") || r0=$?
-    (cd "$dir" && PATH="/bin:/usr/bin" timeout 600 "$S1" "$@" </dev/null >"$d/out1" 2>"$d/err1") || r1=$?
-  fi
+  # CLOSED_STDIN: fd 0 is closed. CLOSED_OUT: a redirection closing fd 1 and / or 2, placed last
+  # so the file redirections do not undo it.
+  in="</dev/null"
+  [ -z "${CLOSED_STDIN:-}" ] || in="0<&-"
+  (cd "$dir" && eval "timeout 600 \"\$S0\" \"\$@\" $in >\"\$d/out0\" 2>\"\$d/err0raw\" ${CLOSED_OUT:-}") || r0=$?
+  (cd "$dir" && eval "PATH=/bin:/usr/bin timeout 600 \"\$S1\" \"\$@\" $in >\"\$d/out1\" 2>\"\$d/err1\" ${CLOSED_OUT:-}") || r1=$?
   # stage0 alone prints the compiler selection, stack, and emulation lines; its prefix is `stave:`
   grep -v -E "^(compiled on |stack: |emulated: )" "$d/err0raw" | sed "s/^stave: /stage1: /" >"$d/err0" || true
   n=$((n + 1))
@@ -186,6 +185,22 @@ long="$(printf 'a%.0s' $(seq 250))"
 printf 'import std.io;\n\nfn main() -> i32 {\n    io.print("long\\n");\n    return 0;\n}\n' >"$P/$long.stv"
 same run-long-name "$P" run "$long.stv"
 CLOSED_STDIN=1 same run-closed-stdin "$P" run "$long.stv"
+# fd 1 and / or 2 closed in the parent: a child that shares stdio gets a writable /dev/null for
+# each (exit 10, plus 1 / 2 when a write to fd 1 / 2 fails)
+cat >"$P/wcheck.stv" <<'EOF'
+import std.io;
+
+fn main() -> i32 {
+    let mut code: i32 = 10;
+    let x: [u8; 2] = [120, 10];
+    if io.write_all(1, &x).is_err() { code = code + 1; }
+    if io.write_all(2, &x).is_err() { code = code + 2; }
+    return code;
+}
+EOF
+CLOSED_OUT="1>&-" same run-closed-stdout "$P" run wcheck.stv
+CLOSED_OUT="2>&-" same run-closed-stderr "$P" run wcheck.stv
+CLOSED_OUT="1>&- 2>&-" same run-closed-both "$P" run wcheck.stv
 
 R="$ROOT/tests/conformance/run"
 for name in bounds_ok arena atomic_ops assign_target_roots bounds_empty arena_full; do

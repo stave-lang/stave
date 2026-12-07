@@ -247,11 +247,12 @@ pub fn run_image(name: &str, image: &[u8], args: &[string.String], cwd: &str, ca
     return r;
 }
 
-// Opens /dev/null for reading: the fd or -errno.
+// Opens /dev/null for reading and writing: the fd or -errno. A child that shares stdio gets it for
+// a closed standard fd and must be able to write to it.
 fn dev_null() -> isize {
     let z = "/dev/null\0";
     loop {
-        let r = unsafe("z is a NUL-terminated literal") os.openat(os.AT_FDCWD, mem.str_ptr(z), os.O_RDONLY | os.O_CLOEXEC, 0);
+        let r = unsafe("z is a NUL-terminated literal") os.openat(os.AT_FDCWD, mem.str_ptr(z), os.O_RDWR | os.O_CLOEXEC, 0);
         if r != -os.EINTR { return high(r); }
     }
 }
@@ -289,7 +290,7 @@ fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], capture: b
         fds[2] = pe[1];
     }
     if !capture {
-        // a standard fd closed here is /dev/null in the child, as a Rust parent gives it
+        // a standard fd closed here is a read-write /dev/null in the child, as a Rust parent gives it
         for k in 0i32..3 {
             let probe = os.dup_min(k, 3);
             if probe >= 0 { close_fd(probe as% i32); }
