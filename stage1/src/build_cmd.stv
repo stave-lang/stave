@@ -33,6 +33,7 @@ import effects_report;
 import ffi_check;
 import files;
 import fmt_cmd;
+import generated.terminals;
 import gates;
 import harness;
 import holds;
@@ -625,6 +626,21 @@ fn observe(d: &diag.Diags, rows: &[u32], ft: &diag_out.FileTable, set: &source.S
     return ob;
 }
 
+// Whether a file of a package outside the built-in ones writes a deny clause or a contract: the
+// effect checks have nothing to decide in a program without one.
+fn has_effect_clauses(fl: &files.FileList, t: &lex.Tokens) -> bool {
+    for f in 0..fl.file_pkg.len() {
+        if f + 1 >= t.file_tok.len() { break; }
+        let p = fl.file_pkg.as_slice()[f] as usize;
+        if p < fl.pkg_builtin.len() && fl.pkg_builtin.as_slice()[p] { continue; }
+        for k in t.file_tok.as_slice()[f]..t.file_tok.as_slice()[f + 1] {
+            let kd = t.kind.as_slice()[k as usize];
+            if kd == terminals.T_KW_WITHOUT || kd == terminals.T_KW_REQUIRES || kd == terminals.T_KW_ENSURES { return true; }
+        }
+    }
+    return false;
+}
+
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
 pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &files.Target) -> BuildOut {
     let x86 = target.alias.as_bytes()[0] == 120;
@@ -783,9 +799,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     }
                     Option.None => {}
                 }
-                // a call with no edge to its callee: the effect checks and the recursion check
-                // read a graph that may lack what that callee reaches
-                if !cli.effects && cg.unresolved && lir_state == lw.S_OK {
+                // a call with no edge to its callee: the deny and contract checks read a graph
+                // that may lack what that callee reaches
+                if !cli.effects && cg.unresolved && lir_state == lw.S_OK && has_effect_clauses(fl, &toks) {
                     lir_state = lw.S_REFUSED;
                     lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
                 }
