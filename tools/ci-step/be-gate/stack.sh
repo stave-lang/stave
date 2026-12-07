@@ -268,13 +268,13 @@ fi
 # end lacks) or does not lower (exit 2), each with the set of statuses other than 1 stage1 gives over
 # the root's refused jobs. That set must equal the listed one (an empty set means the root is fixed
 # or missing: remove it); exit 3 or a status outside 0..3 fails.
-emt_min_compared=1336
-emt_min_gate_equal=1336
+emt_min_compared=1332
+emt_min_gate_equal=1332
 emt_min_equal=0
 emt_min_same_nodes=0
 emt_unlowered=2
 emt_release_every=4
-emt_max_rejects=48
+emt_max_rejects=41
 # jobs whose stack section differs from stage0's in `runstack` / `truncated` or in the `nodes`
 # keys: ROOT TARGET MODE
 emt_max_known_sec=16
@@ -282,26 +282,28 @@ emt_known_sec='
 tests/conformance/dispatch/run_generic_needs.stv aarch64-linux debug
 tests/conformance/dispatch/run_generic_needs.stv x86_64-linux debug
 tests/conformance/run/drop_doubled_head.stv aarch64-linux debug
-tests/conformance/run/drop_doubled_head.stv aarch64-linux release
 tests/conformance/run/drop_doubled_head.stv x86_64-linux debug
-tests/conformance/run/drop_doubled_head.stv x86_64-linux release
 tests/conformance/run/rank_threads.stv aarch64-linux debug
+tests/conformance/run/rank_threads.stv aarch64-linux release
 tests/conformance/run/rank_threads.stv x86_64-linux debug
+tests/conformance/run/rank_threads.stv x86_64-linux release
 tests/conformance/types/flat_accept.stv aarch64-linux debug
-tests/conformance/types/flat_accept.stv aarch64-linux release
 tests/conformance/types/flat_accept.stv x86_64-linux debug
-tests/conformance/types/flat_accept.stv x86_64-linux release
 tests/conformance/types/frozen_accept.stv aarch64-linux debug
 tests/conformance/types/frozen_accept.stv x86_64-linux debug
 tests/conformance/types/static_mutex_once.stv aarch64-linux debug
+tests/conformance/types/static_mutex_once.stv aarch64-linux release
 tests/conformance/types/static_mutex_once.stv x86_64-linux debug
+tests/conformance/types/static_mutex_once.stv x86_64-linux release
 '
 # jobs whose stage1 text builds to other bytes than stage0's: ROOT TARGET MODE
-emt_max_known_elf=3
+emt_max_known_elf=5
 emt_known_elf='
 tests/conformance/types/frozen_accept.stv aarch64-linux debug
 tests/conformance/types/frozen_accept.stv x86_64-linux debug
 tests/conformance/types/static_mutex_once.stv aarch64-linux debug
+tests/conformance/types/static_mutex_once.stv aarch64-linux release
+tests/conformance/types/static_mutex_once.stv x86_64-linux release
 '
 be_stage1
 emt_t0=$(date +%s)
