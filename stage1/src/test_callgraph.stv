@@ -551,7 +551,11 @@ test fn deep_paths() {
     let back = callgraph.reach(n, ilo.as_slice(), src.as_slice(), seed.as_slice());
     debug.assert(back.as_slice()[0], "every fn of the path reaches its end");
     let mut sc = recursion.bfs(n);
-    let path = recursion.unique_cycle(&closed, comp2.as_slice(), 0, &mut sc);
+    let mut all = vec.Vec::<u32>.new();
+    for i in 0..n {
+        all.push(i as% u32);
+    }
+    let path = recursion.unique_cycle(&closed, comp2.as_slice(), all.as_slice(), 0, &mut sc);
     debug.assert(path.len() == n && path.as_slice()[n - 1] == (n - 1) as% u32, "the one cycle, listed from its start");
 }
 
