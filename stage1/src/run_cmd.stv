@@ -1,0 +1,211 @@
+// `stage1 run [PATH [ARGS...]] [--release] [--target T] [--diagnostics human|json] [-- ARGS...]`:
+// builds PATH as `stage1 build` does (the executable stays in memory, no file is written), then
+// runs it as a child process with ARGS and this process's stdin, stdout, stderr, and
+// environment (`std.process`). argv[0] is the name `build` would write it to (refused the same
+// way); the exit status is the program's, or 128 + n when signal n ended it. ARGS are the words
+// after PATH that are not flags, then everything after `--`. stage0's other `run` flags are
+// refused (exit 2). A target this host cannot run is E1001 (exit 1), checked before anything is
+// built; an AArch64 target is refused (exit 2) as `stage1 build` refuses it.
+import build_cmd;
+import diag;
+import diag_out;
+import files;
+import fmt_cmd;
+import loops_cmd;
+import source;
+import text;
+import std.cpu;
+import std.env;
+import std.idx;
+import std.io;
+import std.mem;
+import std.process;
+import std.string;
+import std.vec;
+
+const USAGE: &str = "usage: stage1 run [PATH [ARGS...]] [--release] [--target T] [--diagnostics human|json] [-- ARGS...]\n";
+
+pub struct RunCli {
+    pub help: bool,
+    pub release: bool,
+    pub json: bool,
+    pub root: string.String,
+    pub target: string.String,
+    pub args: vec.Vec<string.String>,
+}
+
+// The flags of stage0's `run` and `test` that stage1 does not take: a usage error naming the
+// command that does.
+pub fn stage0_only(cmd: &str, flag: &[u8]) -> bool {
+    let fs = ["--features", "--compiler", "--dump", "--dump-dir", "--timings", "--cache", "--alloc-check", "--interp", "--runner", "--diagnostics"];
+    for k in 0..fs.len() {
+        if text.eq_str(flag, fs[k]) && !(text.eq_str(flag, "--diagnostics") && text.eq_str(mem.str_bytes(cmd), "run")) { return true; }
+    }
+    return false;
+}
+
+// Parses the arguments after `run`; argument i of `args` is process argument base_idx + i.
+pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<RunCli, string.String> {
+    for k in 0..args.len() {
+        if args[k].is_none() {
+            let idx_a = base_idx + k;
+            return Result.Err(f"argument {idx_a} is not valid UTF-8");
+        }
+    }
+    let mut cli = RunCli.{ help: false, release: false, json: false, root: string.String.from_str("."), target: string.String.from_str("x86_64-linux"), args: vec.Vec::<string.String>.new() };
+    let mut root_set = false;
+    let mut seen_target = false;
+    let mut seen_diag = false;
+    let mut after = vec.Vec::<string.String>.new();
+    let mut i: usize = 0;
+    while i < args.len() {
+        let a = build_cmd.opt_text(&args[i]);
+        i = i + 1;
+        let ab = a.as_bytes();
+        if text.eq_str(ab, "--") {
+            while i < args.len() {
+                after.push(build_cmd.opt_text(&args[i]));
+                i = i + 1;
+            }
+            break;
+        }
+        if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") {
+            cli.help = true;
+            return Result.Ok(cli);
+        }
+        if ab.len() == 0 || ab[0] != 45 || ab.len() == 1 {
+            if root_set {
+                cli.args.push(a);
+            } else {
+                cli.root = a;
+                root_set = true;
+            }
+            continue;
+        }
+        let (flag, inline) = loops_cmd.split_long_flag(&a);
+        let fb = flag.as_bytes();
+        if text.eq_str(fb, "--release") {
+            if inline.is_some() { return Result.Err(string.String.from_str("--release takes no value")); }
+            if cli.release { return Result.Err(string.String.from_str("--release given twice")); }
+            cli.release = true;
+            continue;
+        }
+        if stage0_only("run", fb) { return Result.Err(f"`stage1 run` does not take {flag} (`stave run` does)"); }
+        if !text.eq_str(fb, "--target") && !text.eq_str(fb, "--diagnostics") { return Result.Err(f"unknown flag `{flag}`"); }
+        let mut value = string.String.new();
+        match inline {
+            Option.Some(v) => { value = v; }
+            Option.None => {
+                if i >= args.len() { return Result.Err(f"{flag} needs a value"); }
+                value = build_cmd.opt_text(&args[i]);
+                i = i + 1;
+            }
+        }
+        if value.len() == 0 { return Result.Err(f"{flag} needs a non-empty value"); }
+        if text.eq_str(fb, "--target") {
+            if seen_target { return Result.Err(string.String.from_str("--target given twice")); }
+            seen_target = true;
+            cli.target = value;
+        } else {
+            if seen_diag { return Result.Err(string.String.from_str("--diagnostics given twice")); }
+            seen_diag = true;
+            if text.eq_str(value.as_bytes(), "json") {
+                cli.json = true;
+            } else if !text.eq_str(value.as_bytes(), "human") {
+                return Result.Err(f"--diagnostics takes human or json, not `{value}`");
+            }
+        }
+    }
+    for k in 0..after.len() { cli.args.push(text.string_of(after.as_slice()[k].as_bytes())); }
+    return Result.Ok(cli);
+}
+
+// Whether this CPU runs code built for target t (an x86-64 level's features; AArch64 never here).
+pub fn runnable(t: &files.Target) -> bool {
+    let n = t.name.as_bytes();
+    if n.len() == 0 || n[0] != 120 { return false; }
+    let f = cpu.features();
+    let v2 = cpu.SSE42;
+    let v3 = v2 | cpu.AVX2 | cpu.FMA | cpu.BMI2 | cpu.F16C;
+    let v4 = v3 | cpu.AVX512F | cpu.AVX512BW | cpu.AVX512VL | cpu.AVX512DQ | cpu.AVX512CD;
+    let need = if text.eq_str(n, "x86_64-linux-v4") then v4 else if text.eq_str(n, "x86_64-linux-v3") then v3 else v2;
+    return (f & need) == need;
+}
+
+// E1001 for target t on stderr (human or JSON); exit 1.
+pub fn not_runnable(t: &files.Target, json: bool) -> i32 {
+    let mut d = diag.Diags.new();
+    d.begin(1001, "");
+    d.arg("target", t.name.as_bytes());
+    d.end(idx.NONE, 0, 0);
+    let ft = diag_out.FileTable.sources();
+    let mut off = vec.Vec::<u64>.new();
+    off.push(0);
+    let set = source.SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: off, read_err: vec.Vec::<u8>.new() };
+    let rows = d.order(ft.rank.as_slice());
+    let shown = diag_out.render(&d, rows.as_slice(), &ft, &set, json);
+    if d.bad.get() { return fmt_cmd.internal_error("a diagnostic could not be built from its registry template"); }
+    let _ = io.write_all(2, shown.as_slice());
+    return fmt_cmd.EXIT_USER;
+}
+
+// The `codegen` refusal of a target stage1 builds no code for; exit 2.
+pub fn no_codegen(t: &files.Target) -> i32 {
+    let tn = t.name.as_str();
+    io.eprint(f"stage1: `codegen` is not implemented yet for this program: target `{tn}` is not supported for codegen by stage1\n");
+    return fmt_cmd.EXIT_USAGE;
+}
+
+pub fn run() -> i32 {
+    let n = env.count();
+    let mut args = vec.Vec::<Option<string.String>>.new();
+    for i in 2..n { args.push(env.arg(i)); }
+    let mut cli = RunCli.{ help: false, release: false, json: false, root: string.String.new(), target: string.String.new(), args: vec.Vec::<string.String>.new() };
+    match parse_args(args.as_slice(), 2) {
+        Result.Ok(c) => { cli = c; }
+        Result.Err(m) => { return build_cmd.usage(m.as_str()); }
+    }
+    if cli.help {
+        io.print(USAGE);
+        return fmt_cmd.EXIT_OK;
+    }
+    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    match loops_cmd.target_of(cli.target.as_str()) {
+        Option.Some(t) => { target = t; }
+        Option.None => {
+            let t = cli.target.as_str();
+            return build_cmd.usage(f"target {t} is not supported by stage1");
+        }
+    }
+    match loops_cmd.check_root(cli.root.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(m) => {
+            io.eprint(f"stage1: {m}\n");
+            return fmt_cmd.EXIT_USAGE;
+        }
+    }
+    if target.alias.as_bytes()[0] != 120 { return no_codegen(&target); }
+    if !runnable(&target) { return not_runnable(&target, cli.json); }
+    let mut b = build_cmd.Cli.defaults(true);
+    b.release = cli.release;
+    b.json = cli.json;
+    b.root = text.string_of(cli.root.as_bytes());
+    b.target = text.string_of(cli.target.as_bytes());
+    let built = build_cmd.build_root(&b, &target);
+    match &built {
+        Result.Err(m) => { return build_cmd.usage(m.as_str()); }
+        Result.Ok(_) => {}
+    }
+    let res = built.unwrap();
+    let _ = io.write_all(2, res.err.as_slice());
+    if res.code != fmt_cmd.EXIT_OK { return res.code; }
+    if !res.has_elf { return fmt_cmd.internal_error("run: the build made no executable"); }
+    match process.run_image(res.out_path.as_str(), res.elf.as_slice(), cli.args.as_slice(), "", false, 0) {
+        Result.Ok(r) => { return r.exit; }
+        Result.Err(e) => {
+            let m = fmt_cmd.os_message(e);
+            io.eprint(f"stage1: cannot run the program: {m}\n");
+            return fmt_cmd.EXIT_USAGE;
+        }
+    }
+}

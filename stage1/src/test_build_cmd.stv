@@ -29,16 +29,8 @@ fn take<T>(o: &mut Option<T>) -> T {
     return mem.replace(o, Option.None).unwrap();
 }
 
-fn arg_vec(xs: &[&str]) -> vec.Vec<Option<string.String>> {
-    let mut v = vec.Vec::<Option<string.String>>.with_capacity(xs.len());
-    for i in 0..xs.len() {
-        v.push(Option.Some(string.String.from_str(xs[i])));
-    }
-    return v;
-}
-
 fn bad_cli(xs: &[&str], msg_part: &str) {
-    let args = arg_vec(xs);
+    let args = test_kit.arg_vec(xs);
     match build_cmd.parse_args(args.as_slice(), 1) {
         Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), msg_part), m.as_str()); }
         Result.Ok(_) => { debug.assert(false, f"expected CLI error `{msg_part}`".as_str()); }
@@ -95,24 +87,24 @@ fn run_pkg(pkg_name: &str, is_lib: bool, manifest_txt: &str, main_src: &str, is_
 }
 
 test fn cli_parses_build_check_and_rejects_invalid_args() {
-    let a0 = arg_vec(&["build"]);
+    let a0 = test_kit.arg_vec(&["build"]);
     let c0 = build_cmd.parse_args(a0.as_slice(), 1).unwrap();
     debug.assert(c0.is_build && !c0.release && c0.out.is_none() && text.eq_str(c0.root.as_bytes(), ".") && text.eq_str(c0.target.as_bytes(), "x86_64-linux"), "build defaults");
 
-    let a1 = arg_vec(&["build", "pkg", "--release", "-o", "dir/out", "--target=x86_64-linux-v3", "--dump=lir,ir,opt", "--dump-dir", "tmp_d", "--diagnostics", "json"]);
+    let a1 = test_kit.arg_vec(&["build", "pkg", "--release", "-o", "dir/out", "--target=x86_64-linux-v3", "--dump=lir,ir,opt", "--dump-dir", "tmp_d", "--diagnostics", "json"]);
     let mut c1 = build_cmd.parse_args(a1.as_slice(), 1).unwrap();
     debug.assert(c1.is_build && c1.release && c1.json && text.eq_str(c1.root.as_bytes(), "pkg") && text.eq_str(take(&mut c1.out).as_bytes(), "dir/out") && text.eq_str(c1.target.as_bytes(), "x86_64-linux-v3") && c1.wants(build_cmd.D_LIR | build_cmd.D_IR | build_cmd.D_OPT), "build flags parsed");
 
-    let a2 = arg_vec(&["check", "app.stv", "--target", "aarch64-linux", "--dump=diags", "--dump-dir", "d"]);
+    let a2 = test_kit.arg_vec(&["check", "app.stv", "--target", "aarch64-linux", "--dump=diags", "--dump-dir", "d"]);
     let c2 = build_cmd.parse_args(a2.as_slice(), 1).unwrap();
     debug.assert(!c2.is_build && c2.wants(build_cmd.D_DIAGS) && !c2.wants_ir_pipeline(), "check flags parsed");
 
-    let a3 = arg_vec(&["--help"]);
+    let a3 = test_kit.arg_vec(&["--help"]);
     debug.assert(build_cmd.parse_args(a3.as_slice(), 1).unwrap().help, "--help sets help");
 
-    let a4 = arg_vec(&["build", "--"]);
+    let a4 = test_kit.arg_vec(&["build", "--"]);
     debug.assert(build_cmd.parse_args(a4.as_slice(), 1).unwrap().is_build, "trailing bare -- accepted for build");
-    let a5 = arg_vec(&["check", "app.stv", "--"]);
+    let a5 = test_kit.arg_vec(&["check", "app.stv", "--"]);
     let c5 = build_cmd.parse_args(a5.as_slice(), 1).unwrap();
     debug.assert(!c5.is_build && text.eq_str(c5.root.as_bytes(), "app.stv"), "trailing bare -- accepted for check");
 

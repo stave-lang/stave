@@ -152,6 +152,47 @@ backend/link failure). The self-host gate `tools/ci-step/run.sh stage1-selfhost-
 requires byte identity `cmp -s stage1_1 stage1_2`, matching stage0 dumps and runtime output plus
 matching `--release` `opt.txt` against `stage1 ir opt 0/ir.txt`.
 
+**`stage1 run [PATH [ARGS...]] [--release] [--target T] [--diagnostics human|json] [-- ARGS...]`**
+(the stage1 binary's build-and-run, run directly; `stave run` stays stage0's): builds PATH as
+`stage1 build` does (same diagnostics, refusals, and exit codes 1, 2, 3; the executable is named
+as `build` names it and refused the same way, but no file is written), then runs the image from
+memory (`std.process.run_image`: an anonymous memory file, `execve` of `/proc/self/fd/N`) with
+argv `NAME ARGS...`, this process's environment, working directory, stdin, stdout, and stderr,
+and no time limit, and exits with the program's status (`128 + n` when signal `n` ended it).
+`ARGS` are stage0's: the words after PATH that are not flags, then everything after `--`. A
+target this CPU cannot run is E1001 (exit 1) before anything is built; an `aarch64-*` target is
+refused with exit 2 as `build` refuses it. stage0's other `run` flags (`--interp`, `--features`,
+`--compiler`, `--dump`, `--dump-dir`, `--timings`, `--cache`, `--alloc-check`, `--runner`) are a
+usage error naming `stave run` (exit 2). No `compiled on`, `stack:`, or `emulated:` line is
+printed; a program that cannot be started is `stage1: cannot run the program: <OS error>`, exit 2.
+
+**`stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--input N] [--timeout S]`**
+(the stage1 binary's test runner for one package or one `.stv` file, run directly; `stave test`
+stays stage0's): stdout, the `test fn` report, and exit codes are [cli.md](cli.md) `stave test`'s,
+byte for byte. First the conformance view of PATH as one test: a positive test built as
+`stage1 build` builds it (as `stage1 check` under `CHECK-ONLY`), debug, for `--target` or the host
+baseline, passing iff the build exits 0 with no diagnostic (`ok`, or `FAILED` with the `compiler
+exit` and `unexpected:` lines; a stage1 refusal is `not run ...: needs <stage> (not implemented
+yet)`), then the `conformance:` summary line. Then, for a package, its `test fn`s: the package is
+lowered once with every `test fn` a root (the debug or `--release` root set, with the release passes
+under `--release`); each `test fn` of the root package that `--filter` selects, in canonical decl
+order, is linked as its own executable (with parameters: through its input caller, one process for
+its inputs, `--input N` alone) and run from memory with the package directory as working
+directory, stdin `/dev/null`, and its output captured, killed after `--timeout` seconds (default
+60, `0`: no limit). Result lines (`ok`, `FAILED ... (exit E)`, `TIMEOUT`, the stdout and stderr
+tails, `input N:` and `replay:` lines, `note:`), the `test fns:` summary, and the `--input`
+selection errors are stage0's; the exit status is the worse of the two parts (3 > 1 > 2 > 0).
+Diagnostics of the `test fn` build are reported only through the conformance line (exit 1).
+Refused with exit 2 (stage0 runs them): a directory of tests that is not a package, any annotation
+but `//~ CHECK-ONLY` in the root module (directives of nested packages are theirs), `expected.*`
+files, an `aarch64-*` target, `--` and stage0's flags `--runner`, `--features`, `--compiler`,
+`--dump`, `--dump-dir`, `--diagnostics`, `--timings`, `--cache`, `--alloc-check`. A target this CPU
+cannot run builds every test and reports it `not run` (E1001). Messages use the `stage1:` prefix;
+no `compiled on` line is printed. The gate `tools/ci-step/run.sh stage1-run-test-gate` holds
+`stage1 test` to `stave test`'s stdout and exit status on `stage1/prims/seq`, `stage1/obj`,
+`stage1/x64`, and the gate's own packages, and `stage1 run` to `stave run`'s stdout and exit
+status on conformance run programs.
+
 **Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
 run in stage0, whatever `--compiler` says. They compile no program and print no summary line.
 `stave fix` checks in stage0 too (its rounds check edits that are not written yet); it takes no

@@ -36,6 +36,8 @@ pub struct St {
     // the feature graph's nodes below this one have a job (`reach_jobs`)
     pub fg_jobbed: usize,
     pub release: bool,
+    // lowering for `stage1 test`: every `test fn` is a root too
+    pub tests: bool,
 }
 
 pub fn new() -> St {
@@ -64,6 +66,7 @@ pub fn new() -> St {
         fg_epool: vec.Vec::<u32>.new(),
         fg_jobbed: 0,
         release: false,
+        tests: false,
     };
 }
 
@@ -94,5 +97,6 @@ impl St {
         self.fg_epool.clear();
         self.fg_jobbed = 0;
         self.release = false;
+        self.tests = false;
     }
 }

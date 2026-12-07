@@ -38,6 +38,47 @@ pub const OUT_FAILED_TIMEOUT: u8 = 2;
 pub const OUT_NOT_RUN: u8 = 3;
 pub const OUT_INCOMPLETE: u8 = 4;
 
+// What a build for `stage1 test` hands the harness: the module lowered with every `test fn` a
+// root (level `checked`; after the release passes under `--release`), and the root package's
+// `test fn`s in canonical decl order: checked-IR path, fn, input domain (None: no parameters).
+pub struct TestSet {
+    pub module: Option<model.Module>,
+    pub names: ragged.Ragged<u8>,
+    pub fns: vec.Vec<u32>,
+    pub doms: vec.Vec<Option<testgen.Domain>>,
+}
+
+impl TestSet {
+    pub fn new() -> TestSet {
+        return TestSet.{ module: Option.None, names: ragged.Ragged::<u8>.new(), fns: vec.Vec::<u32>.new(), doms: vec.Vec::<Option<testgen.Domain>>.new() };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.fns.len();
+    }
+}
+
+// A build's diagnostics as the conformance runner compares them, in output order: severity (0
+// error, 1 warning), code, and the display path and 1-based line of the primary span
+// (`has_loc` false: none).
+pub struct Observed {
+    pub sev: vec.Vec<u8>,
+    pub code: vec.Vec<u16>,
+    pub has_loc: vec.Vec<bool>,
+    pub file: ragged.Ragged<u8>,
+    pub line: vec.Vec<u32>,
+}
+
+impl Observed {
+    pub fn new() -> Observed {
+        return Observed.{ sev: vec.Vec::<u8>.new(), code: vec.Vec::<u16>.new(), has_loc: vec.Vec::<bool>.new(), file: ragged.Ragged::<u8>.new(), line: vec.Vec::<u32>.new() };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.sev.len();
+    }
+}
+
 // Compiler bugs beat error diagnostics, which beat unsupported/usage failures (`3 > 1 > 2`).
 pub fn exit_precedence(has_errors: bool, failure_exit: i32) -> i32 {
     if failure_exit == EXIT_BUG { return EXIT_BUG; }
@@ -75,7 +116,7 @@ pub fn tail_text(src: &[u8]) -> string.String {
         if end[k] == 10 { seen = seen + 1; }
         if end[k] == 10 && seen == TAIL_LINES { line_start = k + 1; }
     }
-    return text.string_of(&end[line_start..end.len()]);
+    return text.string_of(text.lossy(&end[line_start..end.len()]).as_slice());
 }
 fn push_rust_debug_float(out: &mut vec.Vec<u8>, b: &[u8]) {
     let neg = b.len() > 0 && b[0] == 45;
@@ -296,6 +337,16 @@ impl TestFnReport {
         self.texts.push_row(why);
         self.texts.push_row(fail_shown);
         self.texts.push_row(replay);
+    }
+
+    // The tests that failed (a failed, timed-out, or incomplete run).
+    pub fn failed(&self) -> usize {
+        let mut n: usize = 0;
+        for i in 0..self.rows.len() {
+            let k = self.rows.as_slice()[i].kind;
+            if k != OUT_PASSED && k != OUT_NOT_RUN { n = n + 1; }
+        }
+        return n;
     }
 
     pub fn render(&self) -> string.String {

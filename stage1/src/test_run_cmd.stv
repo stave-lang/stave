@@ -1,0 +1,121 @@
+// Unit tests of `stage1 run` and `stage1 test` (`run_cmd`, `test_cmd`) and of `std.process`:
+// argument parsing and refusals, and a child process's exit status, captured output, working
+// directory, and time limit (the test binary runs itself with an argument naming the child's part).
+import harness;
+import run_cmd;
+import test_cmd;
+import test_kit;
+import text;
+import std.debug;
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.vec;
+
+fn run_err(xs: &[&str], part: &str) {
+    let a = test_kit.arg_vec(xs);
+    match run_cmd.parse_args(a.as_slice(), 2) {
+        Result.Ok(_) => { debug.assert(false, part); }
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), part), part); }
+    }
+}
+
+fn test_err(xs: &[&str], part: &str) {
+    let a = test_kit.arg_vec(xs);
+    match test_cmd.parse_args(a.as_slice(), 2) {
+        Result.Ok(_) => { debug.assert(false, part); }
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), part), part); }
+    }
+}
+
+test fn run_args_follow_the_path_and_the_dashes() {
+    let a = test_kit.arg_vec(&["prog.stv", "x", "y z", "--release", "--", "-w", "--target"]);
+    let c = run_cmd.parse_args(a.as_slice(), 2).unwrap();
+    debug.assert(text.eq_str(c.root.as_bytes(), "prog.stv") && c.release, "root and --release");
+    debug.assert(c.args.len() == 4, "two words, then everything after --");
+    debug.assert(text.eq_str(c.args.as_slice()[1].as_bytes(), "y z") && text.eq_str(c.args.as_slice()[2].as_bytes(), "-w"), "args kept as given");
+    let no_args: [&str; 0] = [];
+    let d = run_cmd.parse_args(test_kit.arg_vec(&no_args).as_slice(), 2).unwrap();
+    debug.assert(text.eq_str(d.root.as_bytes(), ".") && d.args.len() == 0, "the default root");
+    run_err(&["p.stv", "-x"], "unknown flag `-x`");
+    run_err(&["p.stv", "--interp"], "does not take --interp");
+    run_err(&["p.stv", "--runner", "q"], "does not take --runner");
+    run_err(&["p.stv", "--release", "--release"], "--release given twice");
+    run_err(&["p.stv", "--target"], "--target needs a value");
+    run_err(&["p.stv", "--diagnostics=xml"], "--diagnostics takes human or json");
+}
+
+test fn test_flags_are_stage0_s_or_refused() {
+    let a = test_kit.arg_vec(&["pkg", "--filter=main.t", "--exact", "--input", "+3", "--timeout", "0", "--release"]);
+    let c = test_cmd.parse_args(a.as_slice(), 2).unwrap();
+    debug.assert(c.whole && c.release && c.input.unwrap() == 3 && c.timeout.unwrap() == 0, "flags read");
+    let f = match &c.filter { Option.Some(s) => text.eq_str(s.as_bytes(), "main.t"), Option.None => false };
+    debug.assert(f, "filter value");
+    test_err(&["pkg", "--exact"], "--exact needs --filter NAME");
+    test_err(&["pkg", "--", "x"], "`--` is only accepted by `stave run`");
+    test_err(&["pkg", "other"], "unexpected argument `other`");
+    test_err(&["pkg", "--input", "x"], "--input takes an input number, not `x`");
+    test_err(&["pkg", "--timeout", "-1"], "--timeout takes a number of seconds");
+    test_err(&["pkg", "--runner", "qemu"], "does not take --runner");
+    test_err(&["pkg", "--diagnostics", "json"], "does not take --diagnostics");
+    test_err(&["pkg", "--filter", "a", "--filter", "b"], "--filter given twice");
+}
+
+// The child's part, chosen by argument 1 of a run of this test binary.
+fn child_part(what: &[u8]) {
+    if text.eq_str(what, "fail") {
+        io.print("to stdout\n");
+        io.eprint("to stderr\n");
+        debug.assert(false, "the child fails");
+    }
+    if text.eq_str(what, "spin") {
+        let mut n: u64 = 0;
+        loop { n = n +% 1; }
+    }
+    if text.eq_str(what, "cwd") {
+        io.print(if io.kind("stave.toml").is_ok() then "has manifest\n" else "no manifest\n");
+    }
+}
+
+test fn run_image_reports_status_output_cwd_and_limit() {
+    if env.count() > 1 {
+        let what = env.arg(1).unwrap();
+        child_part(what.as_bytes());
+        return;
+    }
+    let img = io.read_file("/proc/self/exe").unwrap();
+    let mut args = vec.Vec::<string.String>.new();
+    args.push(string.String.from_str("fail"));
+    let r = process.run_image("child", img.as_slice(), args.as_slice(), "", true, 60000).unwrap();
+    debug.assert(r.exit == 101 && !r.timed_out, "a panic is exit 101");
+    debug.assert(text.eq_str(r.stdout.as_slice(), "to stdout\n"), "stdout captured");
+    debug.assert(test_kit.has(r.stderr.as_slice(), "to stderr\n") && test_kit.has(r.stderr.as_slice(), "the child fails"), "stderr captured");
+    args.clear();
+    args.push(string.String.from_str("spin"));
+    let s = process.run_image("child", img.as_slice(), args.as_slice(), "", true, 200).unwrap();
+    debug.assert(s.timed_out && s.exit == 137, "killed at the limit: 128 + SIGKILL");
+    args.clear();
+    args.push(string.String.from_str("cwd"));
+    let c = process.run_image("child", img.as_slice(), args.as_slice(), "/", true, 60000).unwrap();
+    debug.assert(c.exit == 0 && text.eq_str(c.stdout.as_slice(), "no manifest\n"), "runs in cwd");
+    let bad = process.run_image("child", img.as_slice(), args.as_slice(), "/no/such/dir", true, 60000);
+    debug.assert(bad.is_err(), "a working directory that does not exist is an error");
+    let nul = process.run_image("ch\0ld", img.as_slice(), args.as_slice(), "", true, 60000);
+    debug.assert(nul.is_err(), "a NUL byte in the name is an error");
+    let junk: [u8; 4] = [1, 2, 3, 4];
+    let not_elf = process.run_image("child", &junk, args.as_slice(), "", true, 60000);
+    debug.assert(not_elf.is_err(), "an image the kernel cannot execute is an error");
+    let mut long = vec.Vec::<u8>.new();
+    for _ in 0usize..250 { long.push(97); }
+    let name = text.string_of(long.as_slice());
+    let l = process.run_image(name.as_str(), img.as_slice(), args.as_slice(), "/", true, 60000).unwrap();
+    debug.assert(l.exit == 0 && text.eq_str(l.stdout.as_slice(), "no manifest\n"), "a name past the kernel's label limit still runs");
+}
+
+test fn output_tails_decode_invalid_utf8_lossily() {
+    let b: [u8; 4] = [104, 105, 255, 10];
+    debug.assert(harness.tail_text(&b).as_bytes().eq(&[104u8, 105, 0xef, 0xbf, 0xbd, 10]), "one U+FFFD per invalid sequence");
+    let c: [u8; 3] = [0xe2, 0x82, 10];
+    debug.assert(harness.tail_text(&c).as_bytes().eq(&[0xefu8, 0xbf, 0xbd, 10]), "a cut sequence is one U+FFFD");
+}

@@ -49,6 +49,13 @@ pub const SYS_CLONE: usize = 34;
 pub const SYS_EXIT: usize = 35;
 pub const SYS_READLINKAT: usize = 36;
 pub const SYS_FCHMOD: usize = 37;
+pub const SYS_MEMFD_CREATE: usize = 38;
+pub const SYS_EXECVE: usize = 39;
+pub const SYS_WAIT4: usize = 40;
+pub const SYS_PIPE2: usize = 41;
+pub const SYS_DUP3: usize = 42;
+pub const SYS_CHDIR: usize = 43;
+pub const SYS_PPOLL: usize = 44;
 
 // ---- Linux ABI constants (identical on x86-64 and AArch64) ----
 pub const EPERM: isize = 1;
@@ -129,6 +136,18 @@ pub const CLONE_ARGS_SIZE: usize = 64;
 pub const FUTEX_WAIT: i32 = 0;
 pub const FUTEX_WAKE: i32 = 1;
 pub const FUTEX_PRIVATE: i32 = 128;
+
+// child processes: a fork is `clone` with only the exit signal; wait4 status words
+pub const SIGKILL: i32 = 9;
+pub const SIGCHLD: usize = 17;
+pub const WNOHANG: i32 = 1;
+pub const MFD_CLOEXEC: u32 = 1;
+// an executable memory file where `vm.memfd_noexec` would make it non-executable (EINVAL before 6.3)
+pub const MFD_EXEC: u32 = 16;
+pub const EBADF: isize = 9;
+pub const POLLIN: u16 = 1;
+pub const POLLERR: u16 = 8;
+pub const POLLHUP: u16 = 16;
 
 pub const CLOCK_REALTIME: i32 = 0;
 pub const CLOCK_MONOTONIC: i32 = 1;
@@ -336,6 +355,65 @@ pub fn getpid() -> i32 {
 
 pub fn kill(pid: i32, sig: i32) -> isize {
     return unsafe("kill takes no memory and changes none") sys.sc2(SYS_KILL, pid as% usize, sig as% usize);
+}
+
+// A copy of this process: 0 in the child, the child's id in the parent, or -errno. `clone` with
+// SIGCHLD as the exit signal and no shared state: the child runs on its own copy of the memory
+// and the caller's stack. The child of a process with several threads holds only the calling one,
+// so up to its execve or exit_group it may only make system calls (no allocation, no lock).
+pub unsafe("in the child, up to its execve or exit_group, the caller makes system calls only: no allocation, no lock, no panic")
+fn fork() -> isize {
+    return unsafe("a fork shares no memory with the parent: each process works on its own copy") sys.sc5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0);
+}
+
+// Replaces this process's program; returns only on failure (-errno).
+pub unsafe("path is a NUL-terminated byte string; argv and envp are NULL-terminated arrays of addresses of NUL-terminated byte strings, all alive during the call")
+fn execve(path: *const u8, argv: *const usize, envp: *const usize) -> isize {
+    return unsafe("execve reads only the NUL-terminated strings and NULL-terminated arrays of this fn's obligation") sys.sc3(SYS_EXECVE, ptr_arg(path), argv as usize, envp as usize);
+}
+
+// Waits for child pid (options: 0 or WNOHANG); its status word goes to status[0]. Returns the
+// child's id, 0 (WNOHANG, still running), or -errno.
+pub fn wait4(pid: i32, status: &mut [i32; 1], options: i32) -> isize {
+    let p = status as *mut [i32; 1];
+    return unsafe("p is status: one writable i32, the kernel's wstatus; no rusage") sys.sc4(SYS_WAIT4, pid as% usize, p as usize, options as% usize, 0);
+}
+
+// A pipe: fds[0] the read end, fds[1] the write end.
+pub fn pipe2(fds: &mut [i32; 2], flags: u32) -> isize {
+    let p = fds as *mut [i32; 2];
+    return unsafe("p is fds: two writable i32 words") sys.sc2(SYS_PIPE2, p as usize, flags as usize);
+}
+
+// Makes newfd a copy of oldfd (closing newfd first); the copy is not close-on-exec unless flags
+// says so.
+pub fn dup3(oldfd: i32, newfd: i32, flags: u32) -> isize {
+    return unsafe("dup3 takes no memory") sys.sc3(SYS_DUP3, fd_arg(oldfd), fd_arg(newfd), flags as usize);
+}
+
+// A close-on-exec copy of fd at the lowest free number >= min (`F_DUPFD_CLOEXEC`), or -errno
+// (EBADF: fd is not open).
+pub fn dup_min(fd: i32, min: i32) -> isize {
+    return unsafe("F_DUPFD_CLOEXEC takes a number, no memory") fcntl(fd, 1030, min as% usize);
+}
+
+pub unsafe("path points to a NUL-terminated byte string")
+fn chdir(path: *const u8) -> isize {
+    return unsafe("chdir reads the NUL-terminated string at path (this fn's obligation)") sys.sc1(SYS_CHDIR, ptr_arg(path));
+}
+
+// An anonymous file in memory; MFD_CLOEXEC closes it on execve.
+pub unsafe("name points to a NUL-terminated byte string")
+fn memfd_create(name: *const u8, flags: u32) -> isize {
+    return unsafe("memfd_create reads the NUL-terminated string at name (this fn's obligation)") sys.sc2(SYS_MEMFD_CREATE, ptr_arg(name), flags as usize);
+}
+
+// Waits until one of the n `struct pollfd` records at fds (8 bytes each: i32 fd, u16 events, u16
+// revents) is ready or the timeout passes (ts: null for none, else a `struct timespec`). Returns
+// the number of ready records, 0 on timeout, or -errno.
+pub unsafe("fds..fds+8n is writable; ts is null or two readable i64 words")
+fn ppoll(fds: *mut u8, n: usize, ts: *const i64) -> isize {
+    return unsafe("ppoll writes only the revents words of the n records at fds and reads ts, as this fn's obligation allows") sys.sc5(SYS_PPOLL, mut_arg(fds), n, ts as usize, 0, 8);
 }
 
 pub unsafe("buf..buf+len is writable")
