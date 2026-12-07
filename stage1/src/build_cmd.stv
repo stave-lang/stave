@@ -28,6 +28,7 @@ import dump;
 import dump_lir;
 import dump_mir;
 import effects_ir;
+import effects_report;
 import ffi_check;
 import files;
 import fmt_cmd;
@@ -113,11 +114,13 @@ pub struct Cli {
     pub target: string.String,
     pub json: bool,
     pub dumps: u32,
+    // `stage1 effects`: a check that also renders the effect report
+    pub effects: bool,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0 };
+        return Cli.{ is_build: is_build, tests: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -140,6 +143,7 @@ pub struct BuildOut {
     pub ir: Option<vec.Vec<u8>>,
     pub opt: Option<vec.Vec<u8>>,
     pub diags: Option<vec.Vec<u8>>,
+    pub effects: Option<vec.Vec<u8>>,
     // the bytes of `err` that are rendered diagnostics (its start)
     pub shown: usize,
     pub observed: harness.Observed,
@@ -686,6 +690,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut lir_out: Option<vec.Vec<u8>> = Option.None;
     let mut ir_out: Option<vec.Vec<u8>> = Option.None;
     let mut opt_out: Option<vec.Vec<u8>> = Option.None;
+    let mut effects_out: Option<vec.Vec<u8>> = Option.None;
     let mut lir_state = lw.S_OK;
     let mut lir_msg = vec.Vec::<u8>.new();
     let mut ir_err = vec.Vec::<u8>.new();
@@ -737,7 +742,21 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let base = sigs.baseline(target.name.as_bytes());
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
-                let (st_fx, msg_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, !rec_stop);
+                let (st_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, !rec_stop, cli.effects);
+                match &sets_fx {
+                    Option.Some(sx) => {
+                        if cli.effects {
+                            let why = mem.str_bytes(effects_report.refusal(&cg));
+                            if why.len() == 0 {
+                                effects_out = Option.Some(effects_report.render(&cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &ft, x86, cli.json));
+                            } else {
+                                lir_state = lw.S_REFUSED;
+                                lir_msg.extend_from_slice(why);
+                            }
+                        }
+                    }
+                    Option.None => {}
+                }
                 kn_opt = Option.Some(kn0);
                 if st_fx == effects_ir.ST_INTERNAL {
                     lir_state = lw.S_INTERNAL;
@@ -776,16 +795,20 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
     if d.bad.get() {
         bytes.push_str(&mut err_buf, "stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
     }
-    let n_shown = shown.len();
-    err_buf.extend_from_slice(shown.as_slice());
-    let observed = observe(&d, rows.as_slice(), &ft, set);
     let has_errs = d.has_errors(rows.as_slice());
+    // `stave effects` prints the diagnostics only when one of them is an error
+    let mut n_shown: usize = 0;
+    if !cli.effects || has_errs {
+        n_shown = shown.len();
+        err_buf.extend_from_slice(shown.as_slice());
+    }
+    let observed = observe(&d, rows.as_slice(), &ft, set);
     let diags_dump = if cli.wants(D_DIAGS) then Option.Some(dump.diags(&d, rows.as_slice(), &ft, set)) else Option.None;
     let mut not_run = string.String.new();
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_stop, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &mut not_run, &mut err_buf) {
-        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_out, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
     }
     let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, rec_stop, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     let mut tests = harness.TestSet.new();
@@ -803,7 +826,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             Option.None => {}
         }
     }
-    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, shown: n_shown, observed: observed, tests: tests };
+    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_out, shown: n_shown, observed: observed, tests: tests };
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's

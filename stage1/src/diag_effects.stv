@@ -630,7 +630,9 @@ pub fn emit_contracts(d: &mut diag.Diags, cg: &callgraph.Graph, ir: &effects_ir.
     }
 }
 
-// Runs the effects analysis and emits contract/effect diagnostics (none unless report).
+// Runs the effects analysis and emits contract/effect diagnostics; `all` computes `trap` from the
+// IR of every node (the report), not only of what the checks reach. Returns the effect sets.
+// Unless report: no diagnostic and no effect sets.
 pub fn run_pass(
     d: &mut diag.Diags,
     lo_opt: &mut Option<lw.Lower>,
@@ -655,7 +657,8 @@ pub fn run_pass(
     target_row: u32,
     baseline: u64,
     report: bool,
-) -> (u8, vec.Vec<u8>) {
+    all: bool,
+) -> (u8, vec.Vec<u8>, Option<effects.EffectSets>) {
     let mut has_ce = false;
     let mut ce = cg_ext.empty_for(cg);
     match bk_opt {
@@ -665,12 +668,12 @@ pub fn run_pass(
         }
         Option.None => {}
     }
-    if !has_ce { return (effects_ir.ST_INTERNAL, vec.Vec::<u8>.new()); }
+    if !has_ce { return (effects_ir.ST_INTERNAL, vec.Vec::<u8>.new(), Option.None); }
     let pl = effects_ir.plan(cg, &ce, sg, lx, set, t);
-    let ir_out = effects_ir.run(lo_opt, bk_opt, &pl, cg, &ce, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline, false);
+    let ir_out = effects_ir.run(lo_opt, bk_opt, &pl, cg, &ce, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline, all);
     if ir_out.status != effects_ir.ST_OK {
         let effects_ir.RunOut.{ status, err_msg, has_ir: _, ir: _, proved: _, cdiags: _ } = ir_out;
-        return (status, err_msg);
+        return (status, err_msg, Option.None);
     }
     let scc = cg_scc.condense(cg);
     let mut sets_opt: Option<effects.EffectSets> = Option.None;
@@ -689,13 +692,13 @@ pub fn run_pass(
     }
     match &sets_opt {
         Option.Some(sets) => {
-            if !report { return (effects_ir.ST_OK, vec.Vec::<u8>.new()); }
+            if !report { return (effects_ir.ST_OK, vec.Vec::<u8>.new(), Option.None); }
             emit_contracts(d, cg, &ir_out, sg, ds, md, nm);
             check(d, cg, &ce, &pl, sets, sg, ds, md, nm, lx, set, t, tree);
             purity(d, cg, &ce, sets, sg, ds, md, nm, lx, set, t, tree, st);
             shared_statics(d, cg, &ce, sg, ds, md, nm, lx, set, t, tree, st, tc);
-            return (effects_ir.ST_OK, vec.Vec::<u8>.new());
         }
-        Option.None => { return (effects_ir.ST_INTERNAL, vec.Vec::<u8>.new()); }
+        Option.None => { return (effects_ir.ST_INTERNAL, vec.Vec::<u8>.new(), Option.None); }
     }
+    return (effects_ir.ST_OK, vec.Vec::<u8>.new(), sets_opt);
 }

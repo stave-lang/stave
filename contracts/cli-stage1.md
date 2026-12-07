@@ -56,6 +56,18 @@ line and exits 0; messages start `stage1:` where stage0's start `stave:`; error 
 stderr (in `--json` or human form) with nothing on stdout and exit 1; bad arguments, missing or
 invalid root/library paths, or an unsupported signature const form exit 2; internal errors exit 3.
 
+**`stage1 effects [PKG_DIR] [--json]`** (the stage1 binary's effect report, run directly; `stave
+effects` stays stage0's): [cli.md](cli.md) `stave effects`, byte for byte. The program is checked
+as `stage1 check` does, with `trap` read from the checked IR of every node, and the report is
+printed from the effect sets the pass stored: the same rows (one per fn and closure of the root
+package and its dependencies outside `std` and `runtime`, a generic fn once per instance, a fn the
+call graph specializes on fn values once), order, text, and JSON form. `--compiler auto|cpu|gpu`
+is read as for stage0 and changes nothing. With error diagnostics before the effect pass they go
+to stderr and stdout stays empty (exit 1); deny-clause violations (E1401, E1403) and later errors
+follow the report on stderr (exit 1). Bad arguments, a missing or invalid root or library path,
+and a program stage1 cannot check yet exit 2; messages start `stage1:` where stage0's start
+`stave:`; internal errors exit 3. `-h`/`--help` prints a usage line and exits 0.
+
 **`stage1 dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE |
 --write-baseline FILE]`** (the stage1 binary's duplicate detector, run directly; `stave dup` stays
 stage0's): [cli.md](cli.md) `stave dup`, byte for byte. Checks the program as `stave check` does,

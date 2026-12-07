@@ -173,6 +173,22 @@ fn threads_ok(v: &[u8]) -> bool {
     return n >= 1;
 }
 
+// Reports a bad `$STAVE_THREADS` on stderr and returns the usage exit code, else `EXIT_OK`.
+pub fn check_threads() -> i32 {
+    match env.var("STAVE_THREADS") {
+        Option.Some(v) => {
+            if !threads_ok(v.as_bytes()) {
+                let (lo, hi) = text.trim_range(v.as_bytes());
+                let s = text.string_of(&v.as_bytes()[lo..hi]);
+                let msg = f"STAVE_THREADS must be a thread count 1..=4096, not `{s}`";
+                return fmt_cmd.usage_error(msg.as_str());
+            }
+        }
+        Option.None => {}
+    }
+    return fmt_cmd.EXIT_OK;
+}
+
 // The directory diagnostic paths are relative to: the root package's, or the parent of a root
 // `.stv` file.
 pub fn root_dir(root: &str) -> string.String {
@@ -255,7 +271,7 @@ fn classify(l: &loops.LoopInfo) -> (usize, &str) {
     return (CL_UNREAD, "");
 }
 
-fn push_report_file(out: &mut vec.Vec<u8>, fl: &files.FileList, ft: &diag_out.FileTable, f: usize) {
+pub fn push_report_file(out: &mut vec.Vec<u8>, fl: &files.FileList, ft: &diag_out.FileTable, f: usize) {
     let dp = ft.path.get(f);
     if dp.len() > 0 && dp[0] == 47 {
         out.extend_from_slice(fl.package.get_ref(f).as_bytes());
@@ -413,17 +429,7 @@ pub fn run() -> i32 {
             return fmt_cmd.EXIT_USAGE;
         }
     }
-    match env.var("STAVE_THREADS") {
-        Option.Some(v) => {
-            if !threads_ok(v.as_bytes()) {
-                let (lo, hi) = text.trim_range(v.as_bytes());
-                let s = text.string_of(&v.as_bytes()[lo..hi]);
-                let msg = f"STAVE_THREADS must be a thread count 1..=4096, not `{s}`";
-                return fmt_cmd.usage_error(msg.as_str());
-            }
-        }
-        Option.None => {}
-    }
+    if check_threads() != fmt_cmd.EXIT_OK { return fmt_cmd.EXIT_USAGE; }
     let mut lib = string.String.new();
     match library_dir() {
         Result.Ok(d) => { lib = d; }

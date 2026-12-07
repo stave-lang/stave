@@ -1,0 +1,188 @@
+// The report of `stage1 effects` (contracts/cli.md `stave effects`): one row per fn or closure of
+// the program's own packages, from the effect sets the effect pass stored. A generic fn is one row
+// per instance; a fn the call graph specializes on fn values is one row, the union over the nodes
+// the program uses. Rows are in (file, offset) order, then by name.
+import callgraph;
+import cg_flow;
+import decls;
+import diag_effects;
+import diag_out;
+import effects;
+import effects_ir;
+import files;
+import intern;
+import lex;
+import loops_cmd;
+import modules;
+import sigs;
+import source;
+import text;
+import ir.bytes;
+import ir.umap;
+import prims.col;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// Appends the names of the effects of mask `e` in the order `alloc trap rec lock unsafe io block
+// park`: space-separated (`none` for the empty set), or with `json` quoted and comma-separated.
+fn push_effects(out: &mut vec.Vec<u8>, e: u8, json: bool) {
+    if !json && e == effects.E_NONE {
+        bytes.push_str(out, "none");
+        return;
+    }
+    let bits = [1u8, 2, 4, 8, 16, 32, 64, 128];
+    let mut first = true;
+    for bit in 0..8usize {
+        if (e & bits[bit]) == 0 { continue; }
+        if !first { out.push(if json then 44 else 32); }
+        first = false;
+        if json { out.push(34); }
+        bytes.push_str(out, effects.effect_name(bit as% u8));
+        if json { out.push(34); }
+    }
+}
+
+// Why the call graph is not the one the effect sets are exact for, or "" when it is whole.
+pub fn refusal(cg: &callgraph.Graph) -> &str {
+    if cg.whole { return ""; }
+    let w = cg.why;
+    if w == callgraph.W_GENERIC { return "the call graph is not whole: a user generic type, impl, or method"; }
+    if w == callgraph.W_TALL { return "the call graph is not whole: a type too tall or a chain of parts too long"; }
+    if w == callgraph.W_BODY { return "the call graph is not whole: a body not decided"; }
+    if w == callgraph.W_VALUE { return "the call graph is not whole: a fn value made of a generic or dispatch fn"; }
+    if w == callgraph.W_STD { return "the call graph is not whole: a built-in Drop impl whose param bounds have methods"; }
+    return "the call graph is not whole";
+}
+
+// The report text: human `<file>:<line>:<col>: <fn>: <effects>` or, with `json`, one object per
+// line.
+pub fn render(
+    cg: &callgraph.Graph,
+    sets: &effects.EffectSets,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    t: &lex.Tokens,
+    ft: &diag_out.FileTable,
+    x86: bool,
+    json: bool,
+) -> vec.Vec<u8> {
+    let nn = cg.nodes();
+    let cl_idx = effects.cl_index_table(cg);
+    let (ilo, _) = callgraph.transpose(nn, cg.lo.as_slice(), cg.to.as_slice());
+    // One group per fn instance, and per closure of one: the first used node is the row's node.
+    let mut group_of = umap.Map.new();
+    let mut first = vec.Vec::<u32>.new();
+    let mut union = vec.Vec::<u8>.new();
+    for i in 0..nn {
+        let k = cg.kind.as_slice()[i];
+        let mut holder = NONE;
+        let mut which = NONE;
+        if k == callgraph.NK_FN {
+            holder = i as% u32;
+        } else if k == callgraph.NK_CLOSURE {
+            let p = cg.up.as_slice()[i];
+            if (p as usize) < nn && cg.kind.as_slice()[p as usize] == callgraph.NK_FN {
+                holder = p;
+                which = cl_idx.as_slice()[i];
+            }
+        }
+        if holder == NONE || !sets.used.as_slice()[i] { continue; }
+        let c = cg_flow.lookup_fn_node(cg, cg.decl.as_slice()[holder as usize], cg.args(holder));
+        let canon = if c != NONE && (c as usize) < nn then c else holder;
+        let key = ((canon as u64) << 32) | (which as u64);
+        let g = group_of.get(key);
+        if g == NONE {
+            let _ = group_of.insert(key, first.len() as% u32);
+            first.push(i as% u32);
+            union.push(sets.set.as_slice()[i]);
+        } else {
+            let u = union.as_mut_slice();
+            u[g as usize] = u[g as usize] | sets.set.as_slice()[i];
+        }
+    }
+    // Rows: the groups of the program's own packages.
+    let mut node = vec.Vec::<u32>.new();
+    let mut eff = vec.Vec::<u8>.new();
+    let mut rfile = vec.Vec::<u32>.new();
+    let mut roff = vec.Vec::<u32>.new();
+    let mut nbuf = vec.Vec::<u8>.new();
+    let mut nlo = vec.Vec::<u32>.new();
+    let mut tmp = vec.Vec::<u8>.new();
+    for g in 0..first.len() {
+        let n = first.as_slice()[g];
+        let f = cg_flow.fn_of_node(cg, n);
+        if f == NONE || cg.kind.as_slice()[f as usize] != callgraph.NK_FN { continue; }
+        let hd = cg.decl.as_slice()[f as usize];
+        if effects.decl_is_builtin(ds, fl, md, hd) { continue; }
+        // a fn with no checked body (one the target does not build, an `extern` import) is a row
+        // only where something refers to it: a call, or a fn value made of it
+        let bodiless = !sigs.built_on(sg.feats.as_slice()[hd as usize], x86) || (ds.flags.as_slice()[hd as usize] & decls.F_EXTERN_IMPORT) != 0;
+        if bodiless && ilo.as_slice()[f as usize + 1] == ilo.as_slice()[f as usize] && !cg.entry.as_slice()[f as usize] { continue; }
+        let (sf, ss, _) = effects_ir.node_span(cg, ds, md, lx, set, t, n);
+        node.push(n);
+        eff.push(union.as_slice()[g]);
+        rfile.push(sf);
+        roff.push(ss);
+        nlo.push(nbuf.len() as% u32);
+        diag_effects.source_name(&mut tmp, cg, cl_idx.as_slice(), sg, ds, md, nm, n);
+        nbuf.extend_from_slice(tmp.as_slice());
+    }
+    nlo.push(nbuf.len() as% u32);
+    let order = text.sorted(node.len(), fn(a: u32, b: u32) -> bool {
+        let fa = rfile.as_slice()[a as usize];
+        let fb = rfile.as_slice()[b as usize];
+        if fa != fb { return fa < fb; }
+        let oa = roff.as_slice()[a as usize];
+        let ob = roff.as_slice()[b as usize];
+        if oa != ob { return oa < ob; }
+        let na = &nbuf.as_slice()[(nlo.as_slice()[a as usize] as usize)..(nlo.as_slice()[a as usize + 1] as usize)];
+        let nb = &nbuf.as_slice()[(nlo.as_slice()[b as usize] as usize)..(nlo.as_slice()[b as usize + 1] as usize)];
+        return text.cmp(na, nb) < 0;
+    });
+    let mut need = col.filled(ft.rank.len(), false);
+    for i in 0..rfile.len() {
+        need.as_mut_slice()[rfile.as_slice()[i] as usize] = true;
+    }
+    let lines = diag_out.Lines.of_needed(set, ft, need.as_slice());
+    let mut out = vec.Vec::<u8>.new();
+    let mut fpath = vec.Vec::<u8>.new();
+    for k in 0..order.len() {
+        let r = order.as_slice()[k] as usize;
+        let (line, col_n) = lines.line_col(rfile.as_slice()[r] as usize, roff.as_slice()[r]);
+        fpath.clear();
+        loops_cmd.push_report_file(&mut fpath, fl, ft, rfile.as_slice()[r] as usize);
+        let name = &nbuf.as_slice()[(nlo.as_slice()[r] as usize)..(nlo.as_slice()[r + 1] as usize)];
+        if json {
+            bytes.push_str(&mut out, "{\"file\":");
+            diag_out.push_json_string(&mut out, fpath.as_slice());
+            bytes.push_str(&mut out, ",\"line\":");
+            text.push_u32(&mut out, line);
+            bytes.push_str(&mut out, ",\"col\":");
+            text.push_u32(&mut out, col_n);
+            bytes.push_str(&mut out, ",\"fn\":");
+            diag_out.push_json_string(&mut out, name);
+            bytes.push_str(&mut out, ",\"effects\":[");
+            push_effects(&mut out, eff.as_slice()[r], true);
+            bytes.push_str(&mut out, "]}\n");
+        } else {
+            out.extend_from_slice(fpath.as_slice());
+            out.push(58);
+            text.push_u32(&mut out, line);
+            out.push(58);
+            text.push_u32(&mut out, col_n);
+            bytes.push_str(&mut out, ": ");
+            out.extend_from_slice(name);
+            bytes.push_str(&mut out, ": ");
+            push_effects(&mut out, eff.as_slice()[r], false);
+            out.push(10);
+        }
+    }
+    return out;
+}
