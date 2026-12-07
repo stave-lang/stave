@@ -79,7 +79,7 @@ fn build_with_std(main_src: &str, extra_std: &str, has_run: bool, run_stack: u64
     lo.adopt(&mut sg.cx.tab);
     debug.assert(ok, "full lowering succeeds");
     canon.canon(&mut m);
-    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &sg, &kn, has_run, run_stack);
+    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &sg, true, &kn, has_run, run_stack);
     return StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m, sg: sg };
 }
 
@@ -376,7 +376,7 @@ test fn spawn_edge_runstack_altstack_and_unchecked_clones() {
     let ext = lw_stack.extend_unchecked(&m, &base_nodes);
     debug.assert(ext.rows() == 3 && ext.row(2).len() == 3, "extend_unchecked copies base row to @0.u clone");
 
-    lw_stack.attach_stack(&mut m, &g, &ce, &env.o.ds, &env.sg, &env.kn, &base_nodes, true, 0u64);
+    lw_stack.attach_stack(&mut m, &g, &ce, &env.o.ds, &env.sg, true, &env.kn, &base_nodes, true, 0u64);
 
     debug.assert(m.has_stack && m.has_runstack && m.runstack == 0u64, "runstack 0 preserved as has_runstack = true");
     debug.assert(m.truncated, "W_DEEP maps to m.truncated = true");
@@ -570,7 +570,7 @@ test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks()
     debug.assert(post_nodes.row(fg_post).eq(&[n_guard]) && post_nodes.row(fg_u).eq(&[n_guard]), "extend_and_permute_nodes maps c_guard and inline @g.u");
     debug.assert(post_nodes.row(fc_post).eq(&[n_caller]) && post_nodes.row(fa_post).eq(&[n_after]), "extend_and_permute_nodes keeps b_caller and a_tail unshifted");
 
-    lw_stack.attach_stack(&mut m_a, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.sg, &env_cg.kn, &post_nodes, false, 0);
+    lw_stack.attach_stack(&mut m_a, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.sg, true, &env_cg.kn, &post_nodes, false, 0);
     debug.assert(m_a.fn_nodes.row(fg_post).eq(&[n_guard]) && m_a.fn_nodes.row(fg_u).eq(&[n_guard]), "path (a) attach_stack maps c_guard and @g.u");
     debug.assert(m_a.fn_nodes.row(fc_post).eq(&[n_caller]) && m_a.fn_nodes.row(fa_post).eq(&[n_after]), "path (a) attach_stack maps b_caller and a_tail");
     let ld_a = load.load(print.print(&m_a).as_slice());
@@ -585,12 +585,12 @@ test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks()
     debug.assert(ext_b.row(fg_post).eq(&[n_guard]) && ext_b.row(fg_u).eq(&[n_guard]), "extend_unchecked maps c_guard and inline @g.u");
     debug.assert(ext_b.row(fc_post).eq(&[n_caller]) && ext_b.row(fa_post).eq(&[n_after]), "extend_unchecked keeps b_caller and a_tail unshifted");
 
-    lw_stack.attach_from_lower(&mut ld_b.m, &lo, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.sg, &env_cg.kn, false, 0);
+    lw_stack.attach_from_lower(&mut ld_b.m, &lo, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.sg, true, &env_cg.kn, false, 0);
     debug.assert(ld_b.m.fn_nodes.row(fg_post).eq(&[n_guard]) && ld_b.m.fn_nodes.row(fg_u).eq(&[n_guard]), "attach_from_lower maps c_guard and inline @g.u");
     debug.assert(ld_b.m.fn_nodes.row(fc_post).eq(&[n_caller]) && ld_b.m.fn_nodes.row(fa_post).eq(&[n_after]), "attach_from_lower keeps b_caller and a_tail unshifted");
 
     ld_b.m.fn_nodes = ragged.Ragged::<u32>.new();
-    lw_stack.attach_stack(&mut ld_b.m, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.sg, &env_cg.kn, &pre_nodes, false, 0);
+    lw_stack.attach_stack(&mut ld_b.m, &env_cg.cg, &env_cg.ce, &env_cg.o.ds, &env_cg.sg, true, &env_cg.kn, &pre_nodes, false, 0);
     debug.assert(ld_b.m.fn_nodes.row(fg_post).eq(&[n_guard]) && ld_b.m.fn_nodes.row(fg_u).eq(&[n_guard]), "attach_stack(&pre_nodes) maps c_guard and inline @g.u");
     debug.assert(ld_b.m.fn_nodes.row(fc_post).eq(&[n_caller]) && ld_b.m.fn_nodes.row(fa_post).eq(&[n_after]), "attach_stack(&pre_nodes) keeps b_caller and a_tail unshifted");
     let ld_b_re = load.load(print.print(&ld_b.m).as_slice());
@@ -685,7 +685,7 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     lo.adopt(&mut sg.cx.tab);
     debug.assert(ok, "lowering succeeds");
     canon.canon(&mut m);
-    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &sg, &kn, false, 0);
+    lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &sg, true, &kn, false, 0);
 
     let env = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m, sg: sg };
     let n_caller = find_fn_node(&env, "caller");
@@ -739,6 +739,32 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     m_tr.edge_to.clear();
     m_tr.edge_kind.clear();
     m_tr.fn_nodes = ragged.Ragged::<u32>.new();
-    lw_stack.attach_from_lower(&mut m_tr, &lo, &cg_tr, &ce2, &o2.ds, &sg2, &kn2, false, 0);
+    lw_stack.attach_from_lower(&mut m_tr, &lo, &cg_tr, &ce2, &o2.ds, &sg2, true, &kn2, false, 0);
     debug.assert(m_tr.truncated, "cg.truncated sets m.truncated");
+}
+
+test fn section_ids_leave_out_fns_of_another_arch_and_uncalled_imports() {
+    let src = "unsafe(\"libc\") extern \"C\" {\n    fn labs(x: i64) -> i64;\n    fn llabs(x: i64) -> i64;\n}\n\nfn wide() -> u32 needs(avx2) {\n    return 1;\n}\n\nfn arm() -> u32 needs(neon) {\n    return 2;\n}\n\nfn main() -> i32 {\n    return (unsafe(\"pure\") labs(0)) as% i32;\n}\n";
+    let env = build_with_std(src, "", false, 0);
+    let wide = find_fn_node(&env, "wide");
+    let arm = find_fn_node(&env, "arm");
+    let main = find_fn_node(&env, "main");
+    debug.assert(wide != NONE && arm != NONE && main != NONE, "the graph has a node for each fn");
+    let on_x86 = lw_stack.section_ids(&env.cg, &env.o.ds, &env.sg, true);
+    let labs = find_fn_node(&env, "labs");
+    let llabs = find_fn_node(&env, "llabs");
+    debug.assert(labs != NONE && on_x86.as_slice()[labs as usize] != NONE, "a called import keeps its node");
+    debug.assert(llabs == NONE || on_x86.as_slice()[llabs as usize] == NONE, "an import nothing calls has none");
+    debug.assert(on_x86.as_slice()[arm as usize] == NONE, "x86-64: a fn needing neon has no node");
+    debug.assert(on_x86.as_slice()[wide as usize] != NONE && on_x86.as_slice()[main as usize] != NONE, "x86-64: its own fns keep theirs");
+    let on_a64 = lw_stack.section_ids(&env.cg, &env.o.ds, &env.sg, false);
+    debug.assert(on_a64.as_slice()[wide as usize] == NONE && on_a64.as_slice()[arm as usize] != NONE, "AArch64: the avx2 fn is left out, the neon one kept");
+    let mut k: u32 = 0;
+    for u in 0..on_x86.len() {
+        let id = on_x86.as_slice()[u];
+        if id == NONE { continue; }
+        debug.assert(id == k, "the kept nodes are numbered densely, in graph order");
+        k = k + 1;
+    }
+    debug.assert(env.m.node_rec.len() == k as usize, "the section has one node per kept node");
 }

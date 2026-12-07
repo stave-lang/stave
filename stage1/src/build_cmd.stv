@@ -437,7 +437,7 @@ fn lower_and_emit(
     }
     if !cli.is_build && !cli.tests { return; }
     if cli.emit {
-        stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, has_run, run_stack);
+        stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, x86, has_run, run_stack);
         let t = print.print(&module);
         if !ir_build.verify_final(&module, t.as_slice(), false, ir_err) {
             *ir_err_code = fmt_cmd.EXIT_BUG;
@@ -467,7 +467,7 @@ fn lower_and_emit(
         }
         Result.Ok(op) => {
             *out_path = op;
-            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, has_run, run_stack);
+            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, x86, has_run, run_stack);
             match ir_build.emit_and_link(&module, ir_err) {
                 Result.Ok(eb) => {
                     *has_elf = true;
@@ -496,11 +496,12 @@ fn stack_section(
     c: &tc_rows.Typeck,
     lo: &lw.Lower,
     kn: &lw_known.Known,
+    x86: bool,
     has_run: bool,
     run_stack: u64,
 ) {
     let ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, toks, cut, tree, c, &lo.bk);
-    lw_stack.attach_stack(module, cg, &ce, ds, sg, kn, fn_nodes, has_run, run_stack);
+    lw_stack.attach_stack(module, cg, &ce, ds, sg, x86, kn, fn_nodes, has_run, run_stack);
 }
 
 // Resolves exit status after rendering diagnostics (`3 > 1 > 2`), appending non-diagnostic
