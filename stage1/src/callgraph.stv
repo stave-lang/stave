@@ -41,7 +41,9 @@
 // user node except through a fn value: a call into a built-in package's code that is no node
 // (also an f-string's and `as_str`'s implied ones, a `Drop` impl of built-in types), a built-in
 // method or operator, a call no row stands for that is passed a fn value. What such code calls
-// back is an entry.
+// back is an entry. With the built-in packages' bodies (`build_all`) a built-in method is no
+// exit: as in stage0, a built-in method or a call no row stands for calls only the fn values it
+// is passed, an edge to each value that reaches the argument (its table when untracked).
 //
 // Drop glue, as stage0's: one node per value type that needs dropping and that a node or a glue
 // may drop (named `drop of T`). A fn, instance, or closure has an edge to the glue of each type
@@ -1917,7 +1919,9 @@ fn read_row(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, it
     if k == tc_facts.T_UNK {
         g.open.as_mut_slice()[o as usize] = true;
     } else if k == tc_facts.T_BUILTIN {
-        if !dead { g.exit.as_mut_slice()[o as usize] = true; }
+        // with the built-in packages' bodies, the fn values it is passed are its only calls and
+        // edges of the flow (`flow_edges`)
+        if !dead && !x.whole_builtins { g.exit.as_mut_slice()[o as usize] = true; }
     } else if k == tc_facts.T_FN {
         if x.tk(tok) != terminals.T_L_PAREN {
             if !x.whole_builtins {
@@ -2288,11 +2292,12 @@ fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut cg_vflow.Fl) {
             }
         }
     }
-    // the sites in token order: each edge keeps its first site
+    // the sites in token order: each edge keeps its first site; a call passed a fn value (a
+    // built-in method, a call no row stands for) reaches what that value reaches, as a call
+    // through it does
     let sp = cg_vflow.sort_sites(fl);
     for j in 0..sp.len() {
         let i = sp.as_slice()[j] as usize;
-        if x.whole_builtins && !fl.s_full.as_slice()[i] { continue; }
         let o = fl.s_from.as_slice()[i];
         let site = fl.s_site.as_slice()[i];
         let k = fl.s_key.as_slice()[i];

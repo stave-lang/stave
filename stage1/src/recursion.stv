@@ -13,10 +13,11 @@
 // E1402, one per component with a fn not declared `rec fn` (on a cycle through glue, a built-in
 // package's fn needs no marker): at the call that leaves its unmarked fn with the smallest name
 // (an instance's with its arguments, `main.deep<u8>`), the cycle listed from there along a
-// shortest path (calls in order, the first fn again last), a `call` label at each later call,
-// an `unmarked` label at the name of every other unmarked fn's definition, once each by path. A
-// start whose name two fns share, two shortest cycles, or two other definitions of one path have
-// an order this graph does not fix: no diagnostic. A glue on the cycle is listed as `drop of T`,
+// shortest path (calls in order, the first fn again last; of several, stage0's breadth-first
+// pick, `unique_cycle`), a `call` label at each later call, an `unmarked` label at the name of
+// every other unmarked fn's definition, once each by path. A start whose name two fns share, two
+// shortest cycles through nodes stage0 may number in another order, or two other definitions of
+// one path have an order this graph does not fix: no diagnostic. A glue on the cycle is listed as `drop of T`,
 // its call at its own site; a glue whose site is not known (`callgraph.SITE_UNKNOWN`) on it, or a
 // call at such a site: no diagnostic. A component of glue only (dropping a recursive value)
 // needs no marker: it has no unmarked fn. One message per code and primary span (`check`).
@@ -192,14 +193,20 @@ pub fn bfs(n: usize) -> Bfs {
 }
 
 // A shortest cycle from start within its component (`comp`): its nodes in order (start first),
-// or empty when there is none or more than one. Breadth first; the number of shortest paths to
-// each node is counted up to 2.
+// or empty when there is none or more than one whose choice is not stage0's. Breadth first, out-
+// edges by node; the number of shortest paths to each node is counted up to 2. When every node
+// of the component is numbered as stage0 numbers it relative to the others (`Graph.ord`), the
+// search is stage0's and so is its pick of several: the first path that comes back to start.
 pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) -> vec.Vec<u32> {
     let mut out = vec.Vec::<u32>.new();
     let c = comp[start as usize];
     if g.site_of(start, start) != NONE {
         out.push(start);
         return out;
+    }
+    let mut ordered = true;
+    for v in 0..g.nodes() {
+        if comp[v] == c && !g.ord.as_slice()[v] { ordered = false; }
     }
     s.q.clear();
     s.dist.as_mut_slice()[start as usize] = 0;
@@ -223,7 +230,7 @@ pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) 
             if w == start {
                 best = dv + 1;
                 ways = ways + s.cnt.as_slice()[v as usize] as u32;
-                last = v;
+                if last == NONE { last = v; }
                 continue;
             }
             let dw = s.dist.as_slice()[w as usize];
@@ -239,7 +246,7 @@ pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) 
             }
         }
     }
-    if ways == 1 {
+    if ways == 1 || (ways > 1 && ordered) {
         let mut v = last;
         while v != start {
             out.push(v);

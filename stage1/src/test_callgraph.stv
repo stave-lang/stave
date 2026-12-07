@@ -403,7 +403,8 @@ const TWO_WAYS: &str = "fn a(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    
 
 test fn two_shortest() {
     let r = run(TWO_WAYS);
-    debug.assert(r.g.whole && r.count(1402) == 0, "two shortest cycles from the start: the listed one is not fixed here, no diagnostic");
+    let m = r.messages(1402);
+    debug.assert(r.g.whole && r.count(1402) == 1 && has(&m, "recursive call cycle `main.a -> main.b -> main.a`: `main.a` is not a `rec fn`"), "two shortest cycles from the start through fns numbered as stage0 numbers them: its breadth-first pick, the first back at the start");
 }
 
 const CONST_IF: &str = "fn up(n: u32) -> u32 {\n    if false { return up(n); }\n    return 0;\n}\nfn down(n: u32) -> u32 {\n    if !true { return 1; }\n    return down(n);\n}\nfn plain(n: u32) -> u32 {\n    if !(n == 0) { return plain(n - 1); }\n    return 0;\n}\nfn main() {\n    let a = up(1) + down(1) + plain(1);\n}\n";
