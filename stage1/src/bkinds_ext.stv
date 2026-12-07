@@ -35,6 +35,12 @@ pub const NF_FN_VALUE: u8 = 2;
 pub const NF_PARAM: u8 = 3;
 pub const NF_UNKNOWN: u8 = 4;
 pub const NF_DEPTH: u8 = 5;
+// (`Flat` only)
+pub const NF_REF: u8 = 6;
+pub const NF_PTR: u8 = 7;
+pub const NF_VIEW: u8 = 8;
+pub const NF_DROP: u8 = 9;
+pub const NF_UNSIZED: u8 = 10;
 
 // Lock-part entry kinds (`lp_kind`).
 pub const LP_GUARD_VAL: u8 = 0;
@@ -305,18 +311,26 @@ fn push_witness_seg(out: &mut vec.Vec<u8>, ds: &decls.Decls, sg: &sigs.Sigs, nm:
     }
 }
 
-// Inspects `t` for `Frozen` root outcome and pushes its structural child edges/segments.
-fn inspect_frozen(tq: &tc_traits.Tq, tab: &types.Table, ds: &decls.Decls, e: u32, t: u32, fp: &mut FParts) -> (u8, u8) {
+// Inspects `t` for the root outcome of `Frozen` (or with `flat` of `Flat`) and pushes its
+// structural child edges/segments. `Flat` has no pointee part: a reference, raw pointer, `str`,
+// or slice breaks it, as a view or a `Drop` ADT does.
+fn inspect_derived(tq: &tc_traits.Tq, tab: &types.Table, ds: &decls.Decls, e: u32, t: u32, fp: &mut FParts, flat: bool) -> (u8, u8) {
     fp.clear();
     if t == types.ERR || t == NONE || t >= tab.len() as% u32 { return (FRZ_OK, NF_NONE); }
     let tag = tab.tag_of(t);
     let a = tab.a_of(t);
-    if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_STR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_NEVER {
+    if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || (tag == types.TK_STR && !flat) || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_NEVER {
         return (FRZ_OK, NF_NONE);
     }
     if tag == types.TK_FN { return (FRZ_BAD, NF_FN_VALUE); }
     if tag == types.TK_CONSTPARAM || tag == types.TK_SELF { return (FRZ_BAD, NF_PARAM); }
-    if tag == types.TK_PARAM { return if tq.tr.env_frozen(e, a) then (FRZ_OK, NF_NONE) else (FRZ_BAD, NF_PARAM); }
+    if tag == types.TK_PARAM {
+        let holds = if flat then tq.tr.env_flat(e, a) else tq.tr.env_frozen(e, a);
+        return if holds then (FRZ_OK, NF_NONE) else (FRZ_BAD, NF_PARAM);
+    }
+    if flat && (tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_STR || tag == types.TK_SLICE) {
+        return (FRZ_BAD, if tag == types.TK_REF then NF_REF else if tag == types.TK_PTR then NF_PTR else NF_UNSIZED);
+    }
     if tag == types.TK_REF || tag == types.TK_PTR {
         fp.push(tab.b_of(t), SEG_DEREF, 0, 0, 0);
         return (FRZ_PARTS, NF_NONE);
@@ -336,6 +350,8 @@ fn inspect_frozen(tq: &tc_traits.Tq, tab: &types.Table, ds: &decls.Decls, e: u32
     }
     if tag != types.TK_ADT { return (FRZ_BAD, NF_UNKNOWN); }
     if tq.tr.lang.unsafe_cell != NONE && a == tq.tr.lang.unsafe_cell { return (FRZ_BAD, NF_UNSAFE_CELL); }
+    if flat && ds.flags.as_slice()[a as usize] & decls.F_VIEW != 0 { return (FRZ_BAD, NF_VIEW); }
+    if flat && tq.tr.adt_drop.as_slice()[a as usize] { return (FRZ_BAD, NF_DROP); }
     if tq.sh.kind_of(a) == layout.SK_NONE { return (FRZ_BAD, NF_UNKNOWN); }
     let sk = if ds.kind.as_slice()[a as usize] == decls.DK_ENUM then SEG_VFIELD else SEG_FIELD;
     if tq.pa.made(t) {
@@ -369,13 +385,14 @@ fn inspect_frozen(tq: &tc_traits.Tq, tab: &types.Table, ds: &decls.Decls, e: u32
     return (FRZ_PARTS, NF_NONE);
 }
 
-// Walks from `(e, start_t)` along the first non-Frozen child at each level (up to `MAX_DEPTH`).
-fn walk_witness(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, bk: &bkinds.BKinds, bad: &[bool], local_bad: &[bool], local_map: &umap.Map, e: u32, start_t: u32, fp: &mut FParts, path: &mut vec.Vec<u8>) -> (u8, u32) {
+// Walks from `(e, start_t)` along the first child that breaks the rule at each level (up to
+// `MAX_DEPTH`).
+fn walk_witness(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, bk: &bkinds.BKinds, bad: &[bool], local_bad: &[bool], local_map: &umap.Map, e: u32, start_t: u32, fp: &mut FParts, path: &mut vec.Vec<u8>, flat: bool) -> (u8, u32) {
     let tab = &sg.cx.tab;
     path.clear();
     let mut cur = start_t;
     for _step in 0..layout.MAX_DEPTH + 1 {
-        let (st, why) = inspect_frozen(tq, tab, ds, e, cur, fp);
+        let (st, why) = inspect_derived(tq, tab, ds, e, cur, fp, flat);
         if st == FRZ_BAD { return (why, cur); }
         let mut next = NONE;
         let mut pick: usize = 0;
@@ -405,9 +422,15 @@ fn walk_witness(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern
 
 // Standalone read-only check whether `t` satisfies `Frozen` in `e`: `(frozen, NF_*, part_ty, path)`.
 pub fn check_frozen_at(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, e: u32, start_t: u32) -> (bool, u8, u32, vec.Vec<u8>) {
+    return check_derived_at(tq, sg, ds, nm, e, start_t, false);
+}
+
+// `check_frozen_at` for `Frozen`, or with `flat` for `Flat`: `(holds, NF_*, part_ty, path)`.
+pub fn check_derived_at(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, e: u32, start_t: u32, flat: bool) -> (bool, u8, u32, vec.Vec<u8>) {
     let mut path = vec.Vec::<u8>.new();
     let tab = &sg.cx.tab;
-    if tq.tr.lang.frozen == NONE || start_t == NONE || start_t == types.ERR || start_t >= tab.len() as% u32 {
+    let tr = if flat then tq.tr.lang.flat else tq.tr.lang.frozen;
+    if tr == NONE || start_t == NONE || start_t == types.ERR || start_t >= tab.len() as% u32 {
         return (true, NF_NONE, start_t, path);
     }
     let mut map = umap.Map.new();
@@ -424,7 +447,7 @@ pub fn check_frozen_at(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: 
         let u = todo.as_slice()[todo.len() - 1];
         todo.truncate(todo.len() - 1);
         while marked.len() < tys.len() { marked.push(false); }
-        let (st, _) = inspect_frozen(tq, tab, ds, e, tys.as_slice()[u as usize], &mut fp);
+        let (st, _) = inspect_derived(tq, tab, ds, e, tys.as_slice()[u as usize], &mut fp, flat);
         if st == FRZ_BAD {
             marked.as_mut_slice()[u as usize] = true;
             continue;
@@ -446,7 +469,7 @@ pub fn check_frozen_at(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm: 
     if !bad.as_slice()[0] { return (true, NF_NONE, start_t, path); }
     let empty_bk = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
     let no_bools = vec.Vec::<bool>.new();
-    let (why, part) = walk_witness(tq, sg, ds, nm, &empty_bk, no_bools.as_slice(), bad.as_slice(), &map, e, start_t, &mut fp, &mut path);
+    let (why, part) = walk_witness(tq, sg, ds, nm, &empty_bk, no_bools.as_slice(), bad.as_slice(), &map, e, start_t, &mut fp, &mut path, flat);
     return (false, why, part, path);
 }
 
@@ -522,7 +545,7 @@ pub fn build_ext(bk: &bkinds.BKinds, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &dec
         for r in 0..n {
             let k = bk.key.as_slice()[r];
             let e = (k >> 32) as% u32;
-            let (st, _) = inspect_frozen(tq, tab, ds, e, k as% u32, &mut fp);
+            let (st, _) = inspect_derived(tq, tab, ds, e, k as% u32, &mut fp, false);
             if st == FRZ_BAD {
                 marked.as_mut_slice()[r] = true;
                 continue;
@@ -563,7 +586,7 @@ pub fn build_ext(bk: &bkinds.BKinds, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &dec
         if !bad.as_slice()[r] {
             eb = eb | BE_FROZEN;
         } else {
-            let (why, part) = walk_witness(tq, sg, ds, nm, bk, bad.as_slice(), no_bools.as_slice(), &empty_map, e, t, &mut fp, &mut wpath);
+            let (why, part) = walk_witness(tq, sg, ds, nm, bk, bad.as_slice(), no_bools.as_slice(), &empty_map, e, t, &mut fp, &mut wpath, false);
             wit_row.as_mut_slice()[r] = wit_why.len() as% u32;
             wit_why.push(why);
             wit_part.push(part);

@@ -268,7 +268,8 @@ pub fn subst_self(tab: &mut types.Table, ty: u32, s: u32) -> u32 {
     return memo(mk.as_slice(), mv.as_slice(), ty);
 }
 
-fn has_self(tab: &types.Table, ty: u32) -> bool {
+// Whether type ty holds `Self`.
+pub fn has_self(tab: &types.Table, ty: u32) -> bool {
     let mut stack = vec.Vec::<u32>.new();
     let mut kids = vec.Vec::<u32>.new();
     stack.push(ty);

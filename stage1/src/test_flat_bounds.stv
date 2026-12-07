@@ -1,0 +1,72 @@
+// The derived-trait bounds of steps (`flat_bounds`, E1407 / E1410 / E0910): a binding that breaks
+// a `Flat` or `Frozen` bound at the callee's name with the param's name as related span and the
+// component that breaks it; a bounded param of the caller holds; a view bound to a param without
+// `view` and without `Flat` left to stage0's view rule; the row rule of `std.soa` before the
+// bounds; the error flag of a body with a report.
+import diag;
+import diag_tc;
+import dump;
+import flat_bounds;
+import kinds;
+import sigs;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import test_spawn_scope;
+import test_unsafety;
+import typeck;
+import std.debug;
+import std.mem;
+
+const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Send {}\npub trait Sync {}\npub trait Flat {}\npub trait Frozen {}\n";
+
+const SOA: &str = "pub struct Soa<T: Flat> { n: usize }\nimpl<T: Flat> Soa<T> {\n    pub fn new() -> Soa<T> { return Soa.{ n: 0 }; }\n}\n";
+
+fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    k.file(s, "core", CORE);
+    k.file(s, "soa", SOA);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    flat_bounds.check(&mut d, &mut tc, &mut sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    return (d, tc, o);
+}
+
+test fn broken_bounds() {
+    let (d, tc, o) = run("struct Raw { pub p: *const u8 }\nfn need<T: Flat>(x: T) {}\nfn keep<T: Frozen>() {}\nfn f(r: Raw) {\n    need(r);\n    keep::<fn()>();\n}\nfn main() {}\n");
+    let r = test_spawn_scope.rows(&d);
+    debug.assert(r.len() == 4, "the `Flat` of `need`, the `Frozen` of `keep`");
+    debug.assert(r.as_slice()[0] == 1407 && r.as_slice()[1] == o.at(0, "need(r)", 0), "E1407 at the callee's name");
+    debug.assert(r.as_slice()[2] == 1410 && r.as_slice()[3] == o.at(0, "keep::<", 0), "E1410 at the callee's name");
+    debug.assert(d.rel_start.as_slice()[d.rel_hi.as_slice()[0] as usize - 1] == o.at(0, "T: Flat", 0), "the param's name as related span");
+    debug.assert(test_unsafety.flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "a body with a report has an error");
+}
+
+test fn holding_bounds() {
+    let (d, tc, o) = run("struct P { pub a: u32, pub b: (u8, [f32; 2]) }\nfn need<T: Flat>(x: T) {}\nfn g<U: Flat>(u: U, p: P) {\n    need(u);\n    need(p);\n}\nfn main() {}\n");
+    debug.assert(d.len() == 0, "a `Flat` param and a struct of scalars hold");
+    debug.assert(test_unsafety.flags(&tc, &o, "g") & tc_facts.B_ERROR == 0, "no error");
+}
+
+test fn view_left_to_view_rule() {
+    let (d, _, _) = run("fn plain<T>() {}\nfn need<T: view + Flat>() {}\nfn f() {\n    plain::<&u32>();\n    need::<&u32>();\n}\nfn main() {}\n");
+    let r = test_spawn_scope.rows(&d);
+    debug.assert(r.len() == 2 && r.as_slice()[0] == 1407, "only the `view + Flat` param: E1407");
+}
+
+test fn soa_row_first() {
+    let (d, _, o) = run("import std.soa;\nfn f() {\n    let a = soa.Soa::<u32>.new();\n    let b = soa.Soa::<&u32>.new();\n}\nfn main() {}\n");
+    let r = test_spawn_scope.rows(&d);
+    debug.assert(r.len() == 4 && r.as_slice()[0] == 910 && r.as_slice()[2] == 910, "two rows that are no struct: E0910 each, no E1407");
+    debug.assert(r.as_slice()[1] == o.at(0, "new();\n    let b", 0), "at the method's name");
+}
