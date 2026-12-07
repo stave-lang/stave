@@ -225,6 +225,27 @@ test fn why_value_vs_why_made_coercion_e1403() {
     debug.assert(test_kit.has(r.rendered.as_slice(), "`main.trapping` cannot be used as a fn value that denies `trap`"), "Why::Made emits E1403 made for body trap");
 }
 
+const TRAPPING: &str = "fn trapping() -> i32 {\n    let a = [1i32, 2];\n    return a[3];\n}\nfn calm() -> i32 {\n    return 0;\n}\n";
+
+test fn value_use_deny_masks_its_edge() {
+    let lines = [
+        "fn holder(c: bool) without(trap) {",
+        "    let a: [fn() -> i32 without(trap); 1] = [calm];",
+        "    let x = c.select(a[0], a[0]);",
+        "}",
+        "fn main() -> i32 {",
+        "    let n: fn() -> i32 = trapping;",
+        "    let k = n();",
+        "    holder(true);",
+        "    return k;",
+        "}",
+    ];
+    let mut src = test_cg_scc.join_lines(&lines);
+    src.push_str(TRAPPING);
+    let r = run_fx(src.as_str());
+    debug.assert(count_code(&r.d, 1401) == 0, "a value of a type denying `trap` passed to a built-in method: its edge masks `trap`");
+}
+
 test fn generic_e1401_shifts_primary_to_call_with_deny_role() {
     let lines = [
         "fn g<T>(x: u32) -> u32 without(trap) {",
