@@ -144,6 +144,17 @@
 # stage stage1 lacks still exits 0 there; a warning alone exits 0). Where stage0's diagnostics are
 # all stage1's and there is one, stage0's exit status must be stage1's.
 #
+# `stats.txt` (both runs dump it too): each line of stage1's, the `ms` column masked, is stage0's
+# line of that stage (stage1 writes a subset of stage0's lines, contracts/stage-gates.md). A
+# ratchet, moved only toward completion: at least STATS_EXACT_MIN roots have every line stage0
+# writes up to `borrowck`.
+#
+# The effect report (`effects ROOT`, both compilers, the roots below tests/conformance in the runs
+# for the default target): a root where both exit 0 with different reports fails, unless it is
+# named in EFFECTS_OPEN (relative to tests/conformance; a list that only shrinks). A ratchet,
+# moved only toward completion: at least EFFECTS_EXACT_MIN roots have stage0's report, stderr
+# (`stage1:` read as `stave:`), and exit status.
+#
 # Manifests the tree cannot hold are written below target/stage1-gate/gen and are roots too: one
 # without read permission (E1002 `unreadable`; read as the owner), and ones with invalid UTF-8, a
 # byte-order mark, and CRLF line ends in the text of an E1002 `syntax` row. So are the package
@@ -189,6 +200,10 @@ MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
 E0005T_MATCH_MIN=14
+STATS_EXACT_MIN=8
+EFFECTS_EXACT_MIN=1120
+# The roots where both compilers print an effect report and the reports differ.
+EFFECTS_OPEN=""
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_SHIFT='^\{"kind":"diagnostic","code":"E0205"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
@@ -861,23 +876,60 @@ body_dumps() {
   done
 }
 
+# stats_lines DIR: each line of DIR/1/stats.txt is DIR/0/stats.txt's line of its stage, `ms`
+# masked (DIR/K/stats.m); DIR/stats.count is 1 when stage1 has every line stage0 writes up to
+# `borrowck`, else 0.
+stats_lines() {
+  echo 0 > "$1/stats.count"
+  : > "$1/0/stats.m"
+  : > "$1/1/stats.m"
+  [ -f "$1/0/stats.txt" ] && awk '$1 != "lower" && $1 != "codegen" && $1 != "link" { $2 = "X"; print }' "$1/0/stats.txt" > "$1/0/stats.m"
+  [ -f "$1/1/stats.txt" ] && awk '{ $2 = "X"; print }' "$1/1/stats.txt" > "$1/1/stats.m"
+  awk 'NR == FNR { a[$1] = $0; next } !($1 in a) || a[$1] != $0 { bad = 1 } END { exit bad }' "$1/0/stats.m" "$1/1/stats.m" || return 1
+  if [ -s "$1/1/stats.m" ] && cmp -s "$1/0/stats.m" "$1/1/stats.m"; then echo 1 > "$1/stats.count"; fi
+}
+
+# effects_report DIR LIR ROOT REL: `effects ROOT` of both compilers for a root below
+# tests/conformance (REL its path there) in a run for the default target (LIR 1). Fails where both
+# print a report and the reports differ, unless REL is in EFFECTS_OPEN (DIR/eff.open). DIR/eff.count
+# is `EQUAL RUN`: 1 1 for the same report, stderr (`stage1:` read as `stave:`), and exit status.
+effects_report() {
+  echo "0 0" > "$1/eff.count"
+  rm -f "$1/eff.open"
+  if [ "$2" != 1 ] || [ "$4" = "$3" ]; then return 0; fi
+  fx0=0
+  fx1=0
+  "$S0" effects "$3" >"$1/eff.o0" 2>"$1/eff.e0" || fx0=$?
+  "$S1" effects "$3" >"$1/eff.o1" 2>"$1/eff.e1" || fx1=$?
+  sed 's/^stage1:/stave:/' "$1/eff.e1" > "$1/eff.e1n"
+  if [ "$fx0" = "$fx1" ] && cmp -s "$1/eff.o0" "$1/eff.o1" && cmp -s "$1/eff.e0" "$1/eff.e1n"; then
+    echo "1 1" > "$1/eff.count"
+  else
+    echo "0 1" > "$1/eff.count"
+  fi
+  if [ "$fx0" = 0 ] && [ "$fx1" = 0 ] && ! cmp -s "$1/eff.o0" "$1/eff.o1"; then
+    case " $EFFECTS_OPEN " in *" $4 "*) : > "$1/eff.open"; return 0 ;; esac
+    return 1
+  fi
+}
+
 if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   mkdir -p "$d"
   for k in 0 1; do
-    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/flow.txt" "$d/$k/borrow.txt" "$d/$k/lir.txt" "$d/$k/diags.txt"
+    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/flow.txt" "$d/$k/borrow.txt" "$d/$k/lir.txt" "$d/$k/diags.txt" "$d/$k/stats.txt"
   done
   if [ -n "${4:-}" ]; then set -- "$2" "$3" --target "$4"; else set -- "$2" "$3"; fi
   root="$2"
   shift 2
   s0=0
   s1=0
-  dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags
+  dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,stats
   # lowering is compared for the default target only
   lir=0
   if [ "$#" = 0 ]; then
     lir=1
-    dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,lir
+    dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,stats,lir
   fi
   echo "0 0 0 0 0 0" > "$d/lir.count"
   rm -f "$d/lir.open" "$d/rec.refused"
@@ -1031,9 +1083,13 @@ if [ "${1:-}" = "--one" ]; then
       echo "FAIL stage1 exit $s1 with $errs errors: $root $*"
     elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
+    elif ! stats_lines "$d"; then
+      echo "DIFF stats $root $* (stage1: $(tr '\n' ';' < "$d/1/stats.m" | head -c 200) stage0: $(tr '\n' ';' < "$d/0/stats.m" | head -c 200))"
+    elif ! effects_report "$d" "$lir" "$root" "$rel"; then
+      echo "DIFF effects $root $* (first: $(diff "$d/eff.o0" "$d/eff.o1" | head -3 | tr '\n' ' ' | head -c 300))"
     else
-      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count") $w702_ours $w702_all $e0904_ours $e0904_all $sh_ours $sh_all $e5t_ours $e5t_all"
-      [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/flow.txt" "$d/1/flow.txt" "$d/0/borrow.txt" "$d/1/borrow.txt" "$d/0/lir.txt" "$d/1/lir.txt"
+      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count") $w702_ours $w702_all $e0904_ours $e0904_all $sh_ours $sh_all $e5t_ours $e5t_all $(cat "$d/stats.count") $(cat "$d/eff.count")"
+      [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/eff.o0" "$d/eff.o1" "$d/eff.e0" "$d/eff.e1" "$d/eff.e1n" "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/flow.txt" "$d/1/flow.txt" "$d/0/borrow.txt" "$d/1/borrow.txt" "$d/0/lir.txt" "$d/1/lir.txt"
     fi
   fi
   exit 0
@@ -1144,12 +1200,15 @@ smatch=$(awk '$1 == "SAME" { s += $36 } END { print s + 0 }' "$OUT/result.txt")
 sall=$(awk '$1 == "SAME" { s += $37 } END { print s + 0 }' "$OUT/result.txt")
 tmatch=$(awk '$1 == "SAME" { s += $38 } END { print s + 0 }' "$OUT/result.txt")
 tall5=$(awk '$1 == "SAME" { s += $39 } END { print s + 0 }' "$OUT/result.txt")
+sexact=$(awk '$1 == "SAME" { s += $40 } END { print s + 0 }' "$OUT/result.txt")
+fxexact=$(awk '$1 == "SAME" { s += $41 } END { print s + 0 }' "$OUT/result.txt")
+fxroots=$(awk '$1 == "SAME" { s += $42 } END { print s + 0 }' "$OUT/result.txt")
 rrefused=$(awk '{ print $1 }' "$LIST" | while read -r n; do [ -f "$OUT/w/$n/rec.refused" ] && echo "$n"; done | wc -l)
 # the `?` records of stage1's `lir` by reason and word, and by reason alone
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, member $gmatch of $gall lines, stats $sexact roots exact, effects $fxexact of $fxroots roots exact, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
@@ -1184,6 +1243,16 @@ if [ "$tmatch" -lt "$E0005T_MATCH_MIN" ]; then echo "stage1-gate: E0005 type: $t
 if [ "$gmatch" -lt "$MEMBER_MATCH_MIN" ]; then echo "stage1-gate: member: $gmatch of stage0's lines, fewer than $MEMBER_MATCH_MIN"; fail=1; fi
 if [ "$fexact" -lt "$FLOW_EXACT_MIN" ]; then echo "stage1-gate: flow: $fexact roots exact, fewer than $FLOW_EXACT_MIN"; fail=1; fi
 if [ "$bexact" -lt "$BORROW_EXACT_MIN" ]; then echo "stage1-gate: borrow: $bexact roots exact, fewer than $BORROW_EXACT_MIN"; fail=1; fi
+if [ "$sexact" -lt "$STATS_EXACT_MIN" ]; then echo "stage1-gate: stats: $sexact roots exact, fewer than $STATS_EXACT_MIN"; fail=1; fi
+if [ "$fxexact" -lt "$EFFECTS_EXACT_MIN" ]; then echo "stage1-gate: effects: $fxexact roots exact, fewer than $EFFECTS_EXACT_MIN"; fail=1; fi
+# every root of EFFECTS_OPEN still differs: the list holds no line that is done
+for r in $EFFECTS_OPEN; do
+  n=$(awk -v r="$ROOT/tests/conformance/$r" '$2 == r && NF == 2 { print $1 }' "$LIST")
+  if [ -z "$n" ] || [ ! -f "$OUT/w/$n/eff.open" ]; then
+    echo "stage1-gate: effects: $r is in EFFECTS_OPEN and both reports are equal or one is missing: remove it"
+    fail=1
+  fi
+done
 if [ "$fail" = 1 ]; then
   echo "stage1-gate: FAILED" >&2
   exit 1
