@@ -191,7 +191,7 @@ pub fn run() -> i32 {
     b.json = cli.json;
     b.root = text.string_of(cli.root.as_bytes());
     b.target = text.string_of(cli.target.as_bytes());
-    let built = build_cmd.build_root(&b, &target);
+    let built = build_cmd.build_root(&mut b, &target);
     match &built {
         Result.Err(m) => { return build_cmd.usage(m.as_str()); }
         Result.Ok(_) => {}

@@ -366,7 +366,7 @@ fn conformance_case(root: &str, name: &str, target: &files.Target, check_only: b
     b.root = string.String.from_str(root);
     b.target = text.string_of(target.name.as_bytes());
     b.out = Option.Some(string.String.from_str("."));
-    let built = build_cmd.build_root(&b, target);
+    let built = build_cmd.build_root(&mut b, target);
     match &built {
         Result.Err(m) => {
             bytes.push_str(out, f"FAILED    {name}\n    harness: {m}\n".as_str());
@@ -592,7 +592,7 @@ fn test_fns(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64)
     b.release = cli.release;
     b.root = text.string_of(cli.root.as_bytes());
     b.target = text.string_of(target.name.as_bytes());
-    let built = build_cmd.build_root(&b, target);
+    let built = build_cmd.build_root(&mut b, target);
     match &built {
         Result.Err(m) => {
             io.eprint(f"stage1: {m}\n");

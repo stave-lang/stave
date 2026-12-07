@@ -1,0 +1,131 @@
+// The `stats` dump (contracts/stage-gates.md): one line `STAGE ms items rounds fallbacks
+// peak_bytes` per stage that ran, in pipeline order. `ms` is the stage's wall time, `items` what
+// the stage counts (lines for read, lex, and parse; items; interned strings; fns and methods for
+// resolve; checked bodies for typeck and borrowck). This binary has no parallel rounds,
+// fallbacks, or device arenas: those fields are `-`. A stage whose count this pass does not know
+// has no line.
+import ast;
+import decls;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import typeck;
+import ir.bytes;
+import std.time;
+import std.vec;
+
+pub const S_READ: usize = 0;
+pub const S_LEX: usize = 1;
+pub const S_ITEMS: usize = 2;
+pub const S_PARSE: usize = 3;
+pub const S_INTERN: usize = 4;
+pub const S_RESOLVE: usize = 5;
+pub const S_TYPECK: usize = 6;
+pub const S_BORROWCK: usize = 7;
+
+fn stage_name(s: usize) -> &str {
+    return match s {
+        0 => "read",
+        1 => "lex",
+        2 => "items",
+        3 => "parse",
+        4 => "intern",
+        5 => "resolve",
+        6 => "typeck",
+        _ => "borrowck",
+    };
+}
+
+pub struct Stats {
+    stage: vec.Vec<u8>,
+    ns: vec.Vec<u64>,
+    items: vec.Vec<u64>,
+}
+
+impl Stats {
+    pub fn new() -> Stats {
+        return Stats.{ stage: vec.Vec::<u8>.new(), ns: vec.Vec::<u64>.new(), items: vec.Vec::<u64>.new() };
+    }
+
+    // Adds a line for `s` that took `ns`.
+    pub fn add(&mut self, s: usize, ns: u64, items: u64) {
+        self.stage.push(s as% u8);
+        self.ns.push(ns);
+        self.items.push(items);
+    }
+
+    // Adds a line for `s` that took the time since `*t`, and restarts the clock at `*t`.
+    pub fn mark(&mut self, s: usize, t: &mut u64, items: u64) {
+        let now = time.now_ns();
+        self.add(s, now - *t, items);
+        *t = now;
+    }
+
+    // The dump text. A line is `STAGE ms items - - -`, `ms` in milliseconds with three decimals.
+    pub fn text(&self) -> vec.Vec<u8> {
+        let mut out = vec.Vec::<u8>.new();
+        for i in 0..self.stage.len() {
+            bytes.push_str(&mut out, stage_name(self.stage.as_slice()[i] as usize));
+            out.push(32);
+            let us = (self.ns.as_slice()[i] + 500) / 1000;
+            bytes.push_u64(&mut out, us / 1000);
+            out.push(46);
+            let frac = us % 1000;
+            if frac < 100 { out.push(48); }
+            if frac < 10 { out.push(48); }
+            bytes.push_u64(&mut out, frac);
+            out.push(32);
+            bytes.push_u64(&mut out, self.items.as_slice()[i]);
+            bytes.push_str(&mut out, " - - -\n");
+        }
+        return out;
+    }
+}
+
+// Lines of a text: newlines, plus one for a last line without one; summed over the files.
+pub fn lines(set: &source.SourceSet) -> u64 {
+    let mut n: u64 = 0;
+    for f in 0..set.files() {
+        let b = set.file(f);
+        for i in 0..b.len() {
+            if b[i] == 10 { n = n + 1; }
+        }
+        if b.len() > 0 && b[b.len() - 1] != 10 { n = n + 1; }
+    }
+    return n;
+}
+
+// The fns and methods the declarations name.
+pub fn fns(ds: &decls.Decls) -> u64 {
+    let mut n: u64 = 0;
+    for d in 0..ds.decls() {
+        let k = ds.kind.as_slice()[d];
+        if k == decls.DK_FN || k == decls.DK_METHOD { n = n + 1; }
+    }
+    return n;
+}
+
+// The bodies the checker visits.
+pub fn bodies(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x86: bool) -> u64 {
+    let mut n: u64 = 0;
+    for d in 0..ds.decls() {
+        if typeck.is_body(sg, ds, tree, d, x86) { n = n + 1; }
+    }
+    return n;
+}
+
+// The fn and method bodies the borrow checker checks: those the type checker found no error in.
+// `(count, known)`: `known` is false when a body's error state is not decided here.
+pub fn checked(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, x86: bool) -> (u64, bool) {
+    let mut n: u64 = 0;
+    for d in 0..ds.decls() {
+        let k = ds.kind.as_slice()[d];
+        if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+        if !typeck.is_body(sg, ds, tree, d, x86) { continue; }
+        let b = tc.fx.body.as_slice()[d];
+        if (b & (tc_facts.B_UNKNOWN | tc_facts.B_ERROR_UNK)) != 0 { return (0, false); }
+        if (b & tc_facts.B_ERROR) == 0 { n = n + 1; }
+    }
+    return (n, true);
+}

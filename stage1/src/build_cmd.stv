@@ -27,6 +27,7 @@ import dispcheck;
 import dump;
 import dump_lir;
 import dump_mir;
+import dump_stats;
 import effects_ir;
 import effects_report;
 import ffi_check;
@@ -78,6 +79,7 @@ import std.idx;
 import std.io;
 import std.mem;
 import std.string;
+import std.time;
 import std.vec;
 
 pub const D_TOKENS: u32 = dump.D_TOKENS;
@@ -95,6 +97,7 @@ pub const D_LIR: u32 = dump.D_LIR;
 pub const D_IR: u32 = dump.D_IR;
 pub const D_OPT: u32 = dump.D_OPT;
 pub const D_DIAGS: u32 = dump.D_DIAGS;
+pub const D_STATS: u32 = dump.D_STATS;
 
 const USAGE: &str = "usage: stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]\n";
 
@@ -116,11 +119,13 @@ pub struct Cli {
     pub dumps: u32,
     // `stage1 effects`: a check that also renders the effect report
     pub effects: bool,
+    // the time `files.discover` and `source.read_all` took, for the `stats` dump
+    pub read_ns: u64,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false };
+        return Cli.{ is_build: is_build, tests: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0 };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -624,22 +629,31 @@ fn observe(d: &diag.Diags, rows: &[u32], ft: &diag_out.FileTable, set: &source.S
 pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &files.Target) -> BuildOut {
     let x86 = target.alias.as_bytes()[0] == 120;
     let (is_lib, single, pkg_name, has_run, run_stack) = files.root_meta(fl, cli.root.as_str());
+    let mut stats = dump_stats.Stats.new();
+    let mut clock = time.now_ns();
+    let lines = dump_stats.lines(set);
+    stats.add(dump_stats.S_READ, cli.read_ns, lines);
     let lx = lex.Lexer.new();
     let mut toks = lex.Tokens.new();
     for f in 0..set.files() { lx.lex_file(set.file(f), &mut toks); }
+    stats.mark(dump_stats.S_LEX, &mut clock, lines);
     let mut d = diag.Diags.new();
     diag_lex.unreadable(&mut d, set);
     diag_manifest.manifests(&mut d, fl, set.files());
     diag_lex.lexical(&mut d, &toks, set);
     let cut = items.build(&lx, set, &toks);
+    stats.mark(dump_stats.S_ITEMS, &mut clock, cut.len() as u64);
     let tree = parse.build(set, &toks, &cut);
     diag_syn.syntactic(&mut d, &lx, set, &toks, &cut, &tree);
+    stats.mark(dump_stats.S_PARSE, &mut clock, lines);
     let nm = intern.build(set, &toks, fl);
+    stats.mark(dump_stats.S_INTERN, &mut clock, nm.tab.len() as u64);
     let mut rows = resdiag.Rows.new();
     let md = modules.build(fl, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
     let ds = decls.build(&md, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
     let res = resolve.build(&md, &ds, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
     diag_names.names(&mut d, &rows, &md, &ds, &nm, set);
+    stats.mark(dump_stats.S_RESOLVE, &mut clock, dump_stats.fns(&ds));
     let mut sg = sigs.build(fl, &md, &ds, &nm, set, &toks, &cut, &tree, &res);
     let past = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
     let over = past != holds.OVER_NONE;
@@ -671,8 +685,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         typedepth.body_types(&mut d, &c, &lx, set, &toks);
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
+        stats.mark(dump_stats.S_TYPECK, &mut clock, dump_stats.bodies(&sg, &ds, &tree, x86));
         tc = Option.Some(c);
     }
+    if over { stats.mark(dump_stats.S_TYPECK, &mut clock, 0); }
     if !over {
         holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree, typing.as_slice());
         diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
@@ -729,6 +745,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if cli.wants(D_MIR) { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
             let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
             borrow_unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, cli.wants(D_FLOW), cli.wants(D_BORROW), &mut flow_out, &mut borrow_out);
+            let (n_checked, checked_known) = dump_stats.checked(&sg, &ds, &tree, c, x86);
+            if checked_known { stats.mark(dump_stats.S_BORROWCK, &mut clock, n_checked); } else { clock = time.now_ns(); }
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &nm); }
             let so_far = d.order(ft.rank.as_slice());
@@ -786,6 +804,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         }
         Option.None => {
             if over {
+                stats.mark(dump_stats.S_BORROWCK, &mut clock, 0);
                 if cli.wants(D_FLOW) { flow_out = Option.Some(vec.Vec::<u8>.new()); }
                 if cli.wants(D_BORROW) { borrow_out = Option.Some(vec.Vec::<u8>.new()); }
             }
@@ -806,8 +825,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     }
     let observed = observe(&d, rows.as_slice(), &ft, set);
     let diags_dump = if cli.wants(D_DIAGS) then Option.Some(dump.diags(&d, rows.as_slice(), &ft, set)) else Option.None;
+    let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
-    if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_stop, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &mut not_run, &mut err_buf) {
+    if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_stop, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
         return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_out, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
     }
     let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, rec_stop, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
@@ -830,13 +850,16 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's
-// `std` and `runtime`, then runs `execute_set`. Err: the library directory is missing.
-pub fn build_root(cli: &Cli, target: &files.Target) -> Result<BuildOut, string.String> {
+// `std` and `runtime`, then runs `execute_set`. Err: the library directory is missing. Sets
+// `cli.read_ns`.
+pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, string.String> {
     let lib = loops_cmd.library_dir()?;
     let std_dir = paths.join(lib.as_str(), "std");
     let runtime_dir = paths.join(lib.as_str(), "runtime");
+    let t_read = time.now_ns();
     let fl = files.discover(cli.root.as_str(), std_dir.as_str(), runtime_dir.as_str(), target);
     let set = source.read_all(&fl);
+    cli.read_ns = time.now_ns() - t_read;
     return Result.Ok(execute_set(cli, &fl, &set, target));
 }
 
@@ -853,7 +876,7 @@ pub fn run() -> i32 {
         io.print(USAGE);
         return fmt_cmd.EXIT_OK;
     }
-    match compile(&cli) {
+    match compile(&mut cli) {
         Result.Err(code) => { return code; }
         Result.Ok(res) => {
             if res.code != fmt_cmd.EXIT_OK { return res.code; }
@@ -876,7 +899,7 @@ pub fn run() -> i32 {
 // Runs command line `cli` (`build`, `check`, or `ir emit`): the target, root, and library checks
 // (a failed one is a usage error, its exit status the `Err`), then the pipeline, whose stderr text
 // is written before this returns.
-pub fn compile(cli: &Cli) -> Result<BuildOut, i32> {
+pub fn compile(cli: &mut Cli) -> Result<BuildOut, i32> {
     let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
     match loops_cmd.target_of(cli.target.as_str()) {
         Option.Some(t) => { target = t; }

@@ -4,6 +4,7 @@
 // `E0108` (`no main`), effects/rank/borrow error precedence before lowering, `[run] stack`
 // metadata extraction, and end-to-end debug and `--release` in-memory static ELF64 builds.
 import build_cmd;
+import dump_stats;
 import files;
 import fmt_cmd;
 import ir_emit;
@@ -14,6 +15,7 @@ import source;
 import test_kit;
 import text;
 import std.debug;
+import std.io;
 import std.mem;
 import std.string;
 import std.vec;
@@ -435,4 +437,38 @@ test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && !e.has_elf && e.elf.len() == 0 && test_kit.has(e.err.as_slice(), want), "ir emit: exit 2, the not-lowered line, no text");
     let b = run_with("app", false, "", "", src, true, false, false, "x86_64-linux", Option.None, 0, "", false);
     debug.assert(b.code == fmt_cmd.EXIT_USAGE && !b.has_elf && test_kit.has(b.err.as_slice(), want), "build: exit 2, the not-lowered line, no ELF");
+}
+
+test fn stats_dump_counts_stages_and_formats_lines() {
+    let src = "fn add(a: u32, b: u32) -> u32 { return a +% b; }\nstruct S { n: u32 }\nimpl S {\n    fn get(&self) -> u32 { return self.n; }\n}\nfn main() { let x = add(1u32, 2u32); }";
+    let o = test_kit.single(src);
+    // six lines of `main`, the last without a line end, and the two of `std.core`
+    debug.assert(dump_stats.lines(&o.set) == 8u64, "a last line without a newline counts");
+    debug.assert(dump_stats.fns(&o.ds) == 3u64, "fns and methods are counted, structs and impls are not");
+
+    let mut st = dump_stats.Stats.new();
+    st.add(dump_stats.S_READ, 1234567u64, 5u64);
+    st.add(dump_stats.S_TYPECK, 1005000u64, 0u64);
+    st.add(dump_stats.S_BORROWCK, 12000000u64, 41u64);
+    let t = st.text();
+    debug.assert(text.eq_str(t.as_slice(), "read 1.235 5 - - -\ntypeck 1.005 0 - - -\nborrowck 12.000 41 - - -\n"), "STAGE ms items - - -");
+
+    let dir = "/tmp/stave-stage1-test-stats";
+    let r = run_with_dir("app", false, "", "", src, false, false, "x86_64-linux", Option.None, build_cmd.D_STATS, dir, false);
+    debug.assert(r.code == fmt_cmd.EXIT_OK, "check with --dump=stats succeeds");
+    let file = f"{dir}/stats.txt";
+    let got = io.read_file(file.as_str()).unwrap();
+    let _ = io.remove_file(file.as_str());
+    let names = ["read ", "lex ", "items ", "parse ", "intern ", "resolve ", "typeck ", "borrowck "];
+    let b = got.as_slice();
+    let mut at: usize = 0;
+    for k in 0..names.len() {
+        let w = mem.str_bytes(names[k]);
+        let nk = names[k];
+        debug.assert(b.len() >= at + w.len() && b[at..at + w.len()].eq(w), f"stage {k} is `{nk}` in pipeline order".as_str());
+        while at < b.len() && b[at] != 10 { at = at + 1; }
+        debug.assert(at >= 6 && b[at - 6..at].eq(mem.str_bytes(" - - -")), "rounds, fallbacks, and peak_bytes are `-`");
+        at = at + 1;
+    }
+    debug.assert(at == b.len(), "no line past borrowck");
 }
