@@ -160,7 +160,7 @@ reports the diagnostics it has and suppresses `lir`, `ir`, `opt`; `build` exits 
 omit the `stack` section, unavailable/suppressed files are removed, and an unsuppressed unrun stage
 reports exit 2. `check` dumping no stage past `lir` stops at canonical `lowered` IR. For
 `build` (and `check` dumping `ir` or `opt`): verifies `lowered` IR (a module the verifier
-rejects is a program stage1 does not lower yet: exit 2, `` stage1: `lower` is not implemented yet
+rejects is refused, not built: exit 2, `` stage1: `lower` is not implemented yet
 for this program: IR verifier: MSG ``), promotes via proven-check removal
 (`bfindings.remove_proven_checks` with `whole = true`, updating `fn_nodes` for `@<inst>.u` clones
 and canonical order), verifies `checked` IR, runs full `--release` passes + post-opt bounds audit

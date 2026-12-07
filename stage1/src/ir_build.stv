@@ -240,8 +240,9 @@ pub fn promote_and_opt(
     if release { m.mode = model.MODE_RELEASE; }
     canon.canon(m);
     let lir_txt = print.print(&*m);
-    // The lowered module of a program the verifier rejects is a program stage1 does not lower
-    // yet (a front-end check it lacks lets the program through), not a fault of a later stage.
+    // A lowered module the verifier rejects is refused, not built: the program counts as one
+    // stage1 does not lower yet, whether a front-end check it lacks let the program through or
+    // lowering itself is wrong.
     let lre = load.load_no_audit(lir_txt.as_slice());
     if !lre.ok() {
         bytes.push_str(err, "stage1: `lower` is not implemented yet for this program: IR verifier: ");
