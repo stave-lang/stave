@@ -338,13 +338,23 @@ struct Msg {
     start: vec.Vec<u32>,
 }
 
-// E1402, E1409, and E1411 of graph g into d. stage0 reports one message per code and primary
-// span: of the components that share one (instances of one generic repeating a cycle at the same
-// call), the first by (level, smallest node). One prints here when no other may share it, or
-// when each that may is decided and the order of all of them is known (`leads`).
-pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+// What the recursion answers leave the effect pass, which stage0 runs only on a program without
+// errors (so after no E1402 / E1409): its codes are reported (every cycle's answer is known and
+// none is an error), not reported (stage0 reports a recursion error, worded here or not), or not
+// known (a cycle's component is not decided here: no effect code, never one stage0 lacks). A
+// program this graph answers nothing for (`whole` false) knows no cycle: its codes are reported.
+pub const FX_REPORT: u8 = 0;
+pub const FX_STOP: u8 = 1;
+pub const FX_UNKNOWN: u8 = 2;
+
+// E1402, E1409, and E1411 of graph g into d, and what they leave the effect pass (`FX_*`).
+// stage0 reports one message per code and primary span: of the components that share one
+// (instances of one generic repeating a cycle at the same call), the first by (level, smallest
+// node). One prints here when no other may share it, or when each that may is decided and the
+// order of all of them is known (`leads`).
+pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> u8 {
     let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
-    if !g.whole { return; }
+    if !g.whole { return FX_REPORT; }
     let n = g.nodes();
     let cx = context(g);
     let count = cx.m_lo.len() - 1;
@@ -352,10 +362,13 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
     let mut sc = bfs(n);
     let mut msg = Msg.{ stat: col.filled(count, M_NONE), code: col.filled(count, 0u16), prim: col.filled(count, NONE), start: col.filled(count, NONE) };
     let mut scratch = diag.Diags.new();
+    let mut stop = false;
+    let mut unknown = false;
     for c in 0..count {
         if !cx.cyclic(g, c) { continue; }
         if !cx.decided(c) {
             msg.stat.as_mut_slice()[c] = M_UNKNOWN;
+            if surely_error(g, ds, cx.members(c)) { stop = true; } else { unknown = true; }
             continue;
         }
         let (s, code, prim, start) = cycle_diag(&mut scratch, g, &cx, c, &nms, &mut buf, &mut sc);
@@ -363,6 +376,7 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
         msg.code.as_mut_slice()[c] = code;
         msg.prim.as_mut_slice()[c] = prim;
         msg.start.as_mut_slice()[c] = start;
+        if s != M_NONE { stop = true; }
     }
     let rv = rivals(g);
     let lv = levels(g, &cx);
@@ -371,7 +385,8 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
         if !leads(g, &cx, &msg, &rv, lv.as_slice(), c) { continue; }
         let _ = cycle_diag(d, g, &cx, c, &nms, &mut buf, &mut sc);
     }
-    if g.truncated { return; }
+    let fx = if stop then FX_STOP else if unknown then FX_UNKNOWN else FX_REPORT;
+    if g.truncated { return fx; }
     // E1411 is per non-generic `rec fn` declaration: none if any instance node recurses or is undecided.
     let nd = ds.decls();
     let mut decl_cyc = col.filled(nd, false);
@@ -400,6 +415,20 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
         d.arg("name", buf.as_slice());
         d.end(f, s, z);
     }
+    return fx;
+}
+
+// Whether stage0 reports E1402 or E1409 for the component holding cycle members ms, whatever
+// else its component holds: a closure literal or `spawn` body, or a user fn not declared
+// `rec fn` (a built-in package's fn may be exempt on a cycle through glue).
+fn surely_error(g: &callgraph.Graph, ds: &decls.Decls, ms: &[u32]) -> bool {
+    for j in 0..ms.len() {
+        let v = ms[j];
+        let k = g.kind.as_slice()[v as usize];
+        if k == callgraph.NK_CLOSURE { return true; }
+        if k == callgraph.NK_FN && !g.lib.as_slice()[v as usize] && !is_rec(g, ds, v) { return true; }
+    }
+    return false;
 }
 
 // The nodes that may start a message at the primary of another of their kind: pair(decl, node)

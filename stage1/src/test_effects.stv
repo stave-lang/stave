@@ -95,10 +95,10 @@ fn run_fx_target(main_src: &str, x86: bool) -> FxRun {
         let ps = text.string_of(ptxt.as_slice());
         debug.assert(false, f"test harness setup error: {ps}".as_str());
     }
-    recursion.check(&mut d, &cg, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
+    let fx = recursion.check(&mut d, &cg, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut lo_opt: Option<lw.Lower> = Option.None;
     let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
-    let (status, emsg) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, x86, 0, base);
+    let (status, emsg) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, x86, 0, base, fx == recursion.FX_REPORT);
 
     let ft = diag_out.file_table(&o.fl, "");
     let rows = d.order(ft.rank.as_slice());
@@ -157,6 +157,22 @@ test fn recursion_sets_rec_and_trap() {
     debug.assert(test_kit.has(r.rendered.as_slice(), "denies `rec`"), "reports rec");
     debug.assert(test_kit.has(r.rendered.as_slice(), "denies `trap`"), "reports trap");
     debug.assert(test_kit.has(r.rendered.as_slice(), "is recursive"), "uses OpKind.Cycle");
+}
+
+test fn no_effect_code_after_a_recursion_error() {
+    let lines = [
+        "fn ping(n: u32) -> u32 without(trap) {",
+        "    if n == 0 { return 0; }",
+        "    return pong(n - 1);",
+        "}",
+        "fn pong(n: u32) -> u32 {",
+        "    let a = [1u32, 2];",
+        "    return a[3] + ping(n);",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let r = run_fx(src.as_str());
+    debug.assert(count_code(&r.d, 1402) == 1 && count_code(&r.d, 1401) == 0, "stage0 stops at the recursion error: no effect code");
 }
 
 test fn proved_entry_trap_elision_and_whole_false() {
