@@ -297,7 +297,7 @@ if grep -v '^SAME\|^EMPTY' "$OUT/result.txt"; then fail=1; fi
 
 # Lowered -> checked (`stage1 ir elide`): on every non-empty `lir.txt` of the round trip that has
 # stage0's `ir.txt` dump beside it, `stage1 ir elide` exits 0 and equals `ir.txt` byte for byte.
-find "$OUT/w" -name 'lir.txt' -size +0 | sort > "$OUT/elide-inputs.txt"
+find "$OUT/w" -name 'lir.txt' -size +0 | LC_ALL=C sort > "$OUT/elide-inputs.txt"
 elide_t0=$(date +%s)
 xargs -P "$(nproc)" -I '{}' sh -c '
   d="$(dirname "$2")"
@@ -334,7 +334,7 @@ if grep -v '^SAME' "$OUT/elide.txt"; then fail=1; fi
 # Base passes (opt-passes.md section 9 "Base"): `stage1 ir opt --passes=base` on every `release`
 # `ir` text of the round trip that has stage0's `opt` dump beside it equals that dump byte for
 # byte; on every tests/opt case with a `passes` file it equals the case's `output.ir`.
-find "$OUT/w" -path '*-release/ir.txt' -size +0 | sort > "$OUT/base-inputs.txt"
+find "$OUT/w" -path '*-release/ir.txt' -size +0 | LC_ALL=C sort > "$OUT/base-inputs.txt"
 xargs -P "$(nproc)" -I '{}' sh -c '
   o="$(dirname "$2")/opt.txt"
   [ -s "$o" ] || exit 0
@@ -418,7 +418,7 @@ fi
 # mutants
 MDIR="$OUT/mutants"
 mkdir -p "$MDIR"
-awk '$1 == "SAME" && $5 <= 65536 { print $6 }' "$OUT/result.txt" | sort > "$OUT/mutant-inputs.txt"
+awk '$1 == "SAME" && $5 <= 65536 { print $6 }' "$OUT/result.txt" | LC_ALL=C sort > "$OUT/mutant-inputs.txt"
 STAVE_IR_MUTANTS_LIST="$OUT/mutant-inputs.txt" STAVE_IR_MUTANTS_OUT="$MDIR" STAVE_IR_MUTANTS="$MUTANTS" \
   cargo test -q --locked -p stave-ir --test ir_text_mutants -- --ignored >"$OUT/mutants.log" 2>&1 \
   || { cat "$OUT/mutants.log"; exit 1; }
