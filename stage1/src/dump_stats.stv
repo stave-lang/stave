@@ -3,7 +3,7 @@
 // the stage counts (lines for read, lex, and parse; items; interned strings; fns and methods for
 // resolve; checked bodies for typeck and borrowck). This binary has no parallel rounds,
 // fallbacks, or device arenas: those fields are `-`. A stage whose count this pass does not know
-// has no line.
+// has no line, and the run says so on stderr (`NO_BORROWCK`, `NO_LOWER`).
 import ast;
 import decls;
 import sigs;
@@ -23,6 +23,10 @@ pub const S_INTERN: usize = 4;
 pub const S_RESOLVE: usize = 5;
 pub const S_TYPECK: usize = 6;
 pub const S_BORROWCK: usize = 7;
+
+// The stderr notes of a `stats` dump without a line stage0 writes.
+pub const NO_BORROWCK: &str = "stage1: dump `stats`: no `borrowck` line: the type error state of a body is not decided\n";
+pub const NO_LOWER: &str = "stage1: dump `stats`: no `lower`, `codegen`, `link` lines: their counts are not kept\n";
 
 fn stage_name(s: usize) -> &str {
     return match s {

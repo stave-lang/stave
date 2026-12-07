@@ -700,6 +700,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     }
     let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
     let mut err_buf = vec.Vec::<u8>.new();
+    // the `stats` lines stage0 writes and this run leaves out
+    let mut no_borrowck_line = false;
+    let mut no_lower_lines = false;
     let mut mir_out: Option<vec.Vec<u8>> = Option.None;
     let mut flow_out: Option<vec.Vec<u8>> = Option.None;
     let mut borrow_out: Option<vec.Vec<u8>> = Option.None;
@@ -746,7 +749,12 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
             borrow_unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, cli.wants(D_FLOW), cli.wants(D_BORROW), &mut flow_out, &mut borrow_out);
             let (n_checked, checked_known) = dump_stats.checked(&sg, &ds, &tree, c, x86);
-            if checked_known { stats.mark(dump_stats.S_BORROWCK, &mut clock, n_checked); } else { clock = time.now_ns(); }
+            if checked_known {
+                stats.mark(dump_stats.S_BORROWCK, &mut clock, n_checked);
+            } else {
+                clock = time.now_ns();
+                no_borrowck_line = true;
+            }
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &nm); }
             let so_far = d.order(ft.rank.as_slice());
@@ -805,6 +813,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let after_ranks = d.order(ft.rank.as_slice());
             let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !rec_stop && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {
+                no_lower_lines = cli.is_build;
                 lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept);
             }
         }
@@ -830,6 +839,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         err_buf.extend_from_slice(shown.as_slice());
     }
     let observed = observe(&d, rows.as_slice(), &ft, set);
+    if cli.wants(D_STATS) {
+        if no_borrowck_line { bytes.push_str(&mut err_buf, dump_stats.NO_BORROWCK); }
+        if no_lower_lines { bytes.push_str(&mut err_buf, dump_stats.NO_LOWER); }
+    }
     // a refused report is said after the errors, which keep their exit code
     if cli.effects && has_errs && lir_state == lw.S_REFUSED {
         let msg = text.string_of(lir_msg.as_slice());

@@ -15,9 +15,11 @@ import source;
 import test_kit;
 import text;
 import std.debug;
+import std.env;
 import std.io;
 import std.mem;
 import std.string;
+import std.time;
 import std.vec;
 
 const RT_START: &str = "pub fn entry(sp: *const usize) {}\n";
@@ -453,12 +455,11 @@ test fn stats_dump_counts_stages_and_formats_lines() {
     let t = st.text();
     debug.assert(text.eq_str(t.as_slice(), "read 1.235 5 - - -\ntypeck 1.005 0 - - -\nborrowck 12.000 41 - - -\n"), "STAGE ms items - - -");
 
-    let dir = "/tmp/stave-stage1-test-stats";
-    let r = run_with_dir("app", false, "", "", src, false, false, "x86_64-linux", Option.None, build_cmd.D_STATS, dir, false);
+    let dir = scratch_dir();
+    let r = run_with_dir("app", false, "", "", src, false, false, "x86_64-linux", Option.None, build_cmd.D_STATS, dir.as_str(), false);
     debug.assert(r.code == fmt_cmd.EXIT_OK, "check with --dump=stats succeeds");
-    let file = f"{dir}/stats.txt";
-    let got = io.read_file(file.as_str()).unwrap();
-    let _ = io.remove_file(file.as_str());
+    debug.assert(!test_kit.has(r.err.as_slice(), "dump `stats`"), "a dump with every line says nothing on stderr");
+    let got = take_stats(dir.as_str());
     let names = ["read ", "lex ", "items ", "parse ", "intern ", "resolve ", "typeck ", "borrowck "];
     let b = got.as_slice();
     let mut at: usize = 0;
@@ -471,4 +472,54 @@ test fn stats_dump_counts_stages_and_formats_lines() {
         at = at + 1;
     }
     debug.assert(at == b.len(), "no line past borrowck");
+}
+
+// A dump directory of this run alone.
+fn scratch_dir() -> string.String {
+    let base = match env.var("TMPDIR") {
+        Option.Some(t) => t,
+        Option.None => string.String.from_str("/tmp"),
+    };
+    let b = base.as_str();
+    let ns = time.now_ns();
+    return f"{b}/stave-stage1-stats-{ns}";
+}
+
+// The `stats.txt` of dump directory dir, which is removed.
+fn take_stats(dir: &str) -> vec.Vec<u8> {
+    let file = f"{dir}/stats.txt";
+    let got = io.read_file(file.as_str()).unwrap();
+    let _ = io.remove_file(file.as_str());
+    let _ = io.remove_dir(dir);
+    return got;
+}
+
+test fn stats_dump_names_the_line_it_leaves_out() {
+    // the real std: some of its bodies have a type error state this checker does not decide
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let std_p = f"{prefix}std";
+    let rt_p = f"{prefix}runtime";
+    let path = f"{prefix}tests/conformance/borrow/stack_trap_spawn";
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let dir = scratch_dir();
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(path.as_str());
+    cli.dumps = build_cmd.D_STATS;
+    cli.dump_dir = string.String.from_str(dir.as_str());
+    let r = build_cmd.execute_set(&cli, &fl, &set, &tgt);
+    debug.assert(r.code == fmt_cmd.EXIT_OK, "check of a program with std and --dump=stats succeeds");
+    let got = take_stats(dir.as_str());
+    let b = got.as_slice();
+    let mut n: usize = 0;
+    let mut last: usize = 0;
+    for i in 0..b.len() {
+        if b[i] == 10 {
+            n = n + 1;
+            if i + 1 < b.len() { last = i + 1; }
+        }
+    }
+    debug.assert(n == 7 && b.len() >= last + 7 && b[last..last + 7].eq(mem.str_bytes("typeck ")), "the lines read .. typeck, no borrowck line");
+    debug.assert(text.eq_str(r.err.as_slice(), dump_stats.NO_BORROWCK), "stderr has the one note naming the borrowck line and why");
 }
