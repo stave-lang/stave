@@ -46,9 +46,16 @@ struct StackEnv {
     kn: lw_known.Known,
     m: model.Module,
     sg: sigs.Sigs,
+    // per fn of `m` before the stack section, its call-graph nodes (`collect_fn_nodes`)
+    fnn: ragged.Ragged<u32>,
 }
 
 fn build_with_std(main_src: &str, extra_std: &str, has_run: bool, run_stack: u64) -> StackEnv {
+    return build_env(main_src, extra_std, has_run, run_stack, false);
+}
+
+// `whole`: the graph follows the built-in packages' bodies too, as the build's does.
+fn build_env(main_src: &str, extra_std: &str, has_run: bool, run_stack: u64, whole: bool) -> StackEnv {
     let mut k = test_kit.kit();
     let mp = k.package("main", false, true, false);
     let sp = k.package("std", true, false, false);
@@ -66,7 +73,7 @@ fn build_with_std(main_src: &str, extra_std: &str, has_run: bool, run_stack: u64
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let cg = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let cg = if whole then callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let ce = cg_ext.build_ext(&cg, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
     let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
     let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
@@ -79,8 +86,9 @@ fn build_with_std(main_src: &str, extra_std: &str, has_run: bool, run_stack: u64
     lo.adopt(&mut sg.cx.tab);
     debug.assert(ok, "full lowering succeeds");
     canon.canon(&mut m);
+    let fnn = lw_stack.collect_fn_nodes(&lo, &m, &cg);
     lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &sg, true, &kn, has_run, run_stack);
-    return StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m, sg: sg };
+    return StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m, sg: sg, fnn: fnn };
 }
 
 fn find_fn_node(e: &StackEnv, name: &str) -> u32 {
@@ -531,7 +539,7 @@ test fn inline_unchecked_clone_alignment_across_canon_and_remove_proven_checks()
     let ok_a = lw.lower(&mut lo, &mut m_a, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &mr, &kn, true, 0, base);
     lo.adopt(&mut sg.cx.tab);
     debug.assert(ok_a, "lowering package with requires succeeds");
-    let env_cg = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: model.Module.new(), sg: sg };
+    let env_cg = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: model.Module.new(), sg: sg, fnn: ragged.Ragged::<u32>.new() };
     let n_guard = find_fn_node(&env_cg, "c_guard");
     let n_caller = find_fn_node(&env_cg, "b_caller");
     let n_after = find_fn_node(&env_cg, "a_tail");
@@ -687,7 +695,7 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     canon.canon(&mut m);
     lw_stack.attach_from_lower(&mut m, &lo, &cg, &ce, &o.ds, &sg, true, &kn, false, 0);
 
-    let env = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m, sg: sg };
+    let env = StackEnv.{ o: o, cg: cg, ce: ce, kn: kn, m: m, sg: sg, fnn: ragged.Ragged::<u32>.new() };
     let n_caller = find_fn_node(&env, "caller");
     let n_bar = find_fn_node(&env, "bar");
     let n_main = find_fn_node(&env, "main");
@@ -730,7 +738,7 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     debug.assert(has_mc && k_mc == model.EDGE_SPAWN, "main -> spawn closure uses EDGE_SPAWN");
 
     // Explicit `cg.truncated` propagates to `m.truncated` even when `cg.whole` is true.
-    let StackEnv.{ o: o2, cg: cg2, ce: ce2, kn: kn2, m: m2, sg: sg2 } = env;
+    let StackEnv.{ o: o2, cg: cg2, ce: ce2, kn: kn2, m: m2, sg: sg2, fnn: _ } = env;
     let mut cg_tr = cg2;
     cg_tr.whole = true;
     cg_tr.truncated = true;
@@ -743,28 +751,55 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     debug.assert(m_tr.truncated, "cg.truncated sets m.truncated");
 }
 
-test fn section_ids_leave_out_fns_of_another_arch_and_uncalled_imports() {
-    let src = "unsafe(\"libc\") extern \"C\" {\n    fn labs(x: i64) -> i64;\n    fn llabs(x: i64) -> i64;\n}\n\nfn wide() -> u32 needs(avx2) {\n    return 1;\n}\n\nfn arm() -> u32 needs(neon) {\n    return 2;\n}\n\nfn main() -> i32 {\n    return (unsafe(\"pure\") labs(0)) as% i32;\n}\n";
-    let env = build_with_std(src, "", false, 0);
-    let wide = find_fn_node(&env, "wide");
-    let arm = find_fn_node(&env, "arm");
-    let main = find_fn_node(&env, "main");
-    debug.assert(wide != NONE && arm != NONE && main != NONE, "the graph has a node for each fn");
-    let on_x86 = lw_stack.section_ids(&env.cg, &env.o.ds, &env.sg, true);
-    let labs = find_fn_node(&env, "labs");
-    let llabs = find_fn_node(&env, "llabs");
-    debug.assert(labs != NONE && on_x86.as_slice()[labs as usize] != NONE, "a called import keeps its node");
-    debug.assert(llabs == NONE || on_x86.as_slice()[llabs as usize] == NONE, "an import nothing calls has none");
-    debug.assert(on_x86.as_slice()[arm as usize] == NONE, "x86-64: a fn needing neon has no node");
-    debug.assert(on_x86.as_slice()[wide as usize] != NONE && on_x86.as_slice()[main as usize] != NONE, "x86-64: its own fns keep theirs");
-    let on_a64 = lw_stack.section_ids(&env.cg, &env.o.ds, &env.sg, false);
-    debug.assert(on_a64.as_slice()[wide as usize] == NONE && on_a64.as_slice()[arm as usize] != NONE, "AArch64: the avx2 fn is left out, the neon one kept");
+// The stack-section number of fn `name`'s node (which the graph must have).
+fn sec_id(e: &StackEnv, ids: &[u32], name: &str) -> u32 {
+    let u = find_fn_node(e, name);
+    debug.assert(u != NONE, name);
+    return ids[u as usize];
+}
+
+test fn section_ids_keep_the_bodiless_fns_a_body_names() {
+    let intr = "extern \"stave-intrinsic\" {\n    pub fn cpu_baseline() -> u64;\n}\n\npub fn base() -> u64 {\n    return cpu_baseline();\n}\n";
+    let src = "import std.extra;\n\nunsafe(\"libc\") extern \"C\" {\n    fn labs(x: i64) -> i64;\n    fn llabs(x: i64) -> i64;\n    fn abs(x: i32) -> i32;\n}\n\nfn wide() -> u32 needs(avx2) {\n    return 1;\n}\n\nfn arm() -> u32 needs(neon) {\n    return 2;\n}\n\nfn arm_val() -> u32 needs(neon) {\n    let k = fn() -> u32 { return 3; };\n    return k();\n}\n\nfn take(f: fn() -> u32 needs(neon)) -> u32 {\n    return 4;\n}\n\nfn main() -> i32 {\n    if false {\n        let r = unsafe(\"pure\") abs(1);\n        return r;\n    }\n    let b = extra.base();\n    let l = unsafe(\"pure\") labs(0);\n    let t = take(arm_val) + wide();\n    if b == 0 && l == 0 && t == 0 {\n        return 1;\n    }\n    return 0;\n}\n";
+    let env = build_env(src, intr, false, 0, true);
+    let ids = lw_stack.section_ids(&env.cg, &env.o.ds, &env.sg, true, &env.fnn);
+    debug.assert(sec_id(&env, ids.as_slice(), "main") != NONE && sec_id(&env, ids.as_slice(), "wide") != NONE && sec_id(&env, ids.as_slice(), "take") != NONE, "fns with a body keep their nodes");
+    debug.assert(sec_id(&env, ids.as_slice(), "labs") != NONE, "a called import is a node");
+    debug.assert(sec_id(&env, ids.as_slice(), "abs") != NONE, "an import named only in an arm a constant condition never runs is a node");
+    debug.assert(sec_id(&env, ids.as_slice(), "arm_val") != NONE, "a fn of another arch used as a fn value is a node");
+    debug.assert(sec_id(&env, ids.as_slice(), "llabs") == NONE, "an import no body names is no node");
+    debug.assert(sec_id(&env, ids.as_slice(), "arm") == NONE, "a fn of another arch no body names is no node");
+    for u in 0..env.cg.nodes() {
+        let up = env.cg.up.as_slice()[u];
+        if up != NONE && up == find_fn_node(&env, "arm_val") {
+            debug.assert(ids.as_slice()[u] == NONE, "a closure of a fn of another arch is no node");
+        }
+    }
     let mut k: u32 = 0;
-    for u in 0..on_x86.len() {
-        let id = on_x86.as_slice()[u];
+    for u in 0..ids.len() {
+        let id = ids.as_slice()[u];
         if id == NONE { continue; }
         debug.assert(id == k, "the kept nodes are numbered densely, in graph order");
         k = k + 1;
     }
     debug.assert(env.m.node_rec.len() == k as usize, "the section has one node per kept node");
+}
+
+test fn section_ids_keep_an_intrinsic_only_as_a_fn_value() {
+    let src = "unsafe(\"libc\") extern \"C\" {\n    fn labs(x: i64) -> i64;\n}\n\nfn main() -> i32 {\n    let l = unsafe(\"pure\") labs(0);\n    if l == 0 {\n        return 1;\n    }\n    return 0;\n}\n";
+    let mut env = build_with_std(src, "", false, 0);
+    let u = find_fn_node(&env, "labs") as usize;
+    let d = env.cg.decl.as_slice()[u] as usize;
+    // the called import, taken as an intrinsic
+    let f = env.sg.sflags.as_slice()[d] | sigs.SF_ABI_INTRINSIC;
+    env.sg.sflags.as_mut_slice()[d] = f;
+    let mut unnamed = ragged.Ragged::<u32>.new();
+    for r in 0..env.fnn.rows() {
+        let row = env.fnn.row(r);
+        if row.len() == 1 && row[0] as usize == u { unnamed.push_row(&row[0..0]); } else { unnamed.push_row(row); }
+    }
+    let called = lw_stack.section_ids(&env.cg, &env.o.ds, &env.sg, true, &unnamed);
+    debug.assert(called.as_slice()[u] == NONE, "an intrinsic only called is no node, whatever calls it");
+    let held = lw_stack.section_ids(&env.cg, &env.o.ds, &env.sg, true, &env.fnn);
+    debug.assert(held.as_slice()[u] != NONE, "an intrinsic the module holds a fn for (a fn value) is a node");
 }

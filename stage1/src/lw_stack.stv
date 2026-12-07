@@ -326,48 +326,60 @@ fn map_edge_kind(ek: u8) -> u8 {
     return model.EDGE_CALL;
 }
 
-// Whether node u of `cg` is a fn the stack section leaves out: an `extern "stave-intrinsic"` fn
-// (its calls are no calls, code generation expands them in place), or a fn needing another
-// architecture's features (`x86`: the target's), which is not compiled; stage0's graph has no
-// node for either.
-fn left_out(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, u: usize) -> bool {
-    if cg.kind.as_slice()[u] != callgraph.NK_FN { return false; }
+const B_INTRINSIC: u8 = 1;
+const B_IMPORT: u8 = 2;
+const B_FOREIGN: u8 = 3;
+
+// Node u of `cg` as a fn without a body of its own in this build, 0 for any other node: an
+// `extern "stave-intrinsic"` fn (B_INTRINSIC), another imported fn (B_IMPORT), or a fn needing
+// another architecture's features (B_FOREIGN; `x86`: the target's), which is not compiled.
+fn bodiless(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, u: usize) -> u8 {
+    if cg.kind.as_slice()[u] != callgraph.NK_FN { return 0; }
     let d = cg.decl.as_slice()[u];
-    if d == NONE || (d as usize) >= ds.decls() || (d as usize) >= sg.sflags.len() || (d as usize) >= sg.feats.len() { return false; }
+    if d == NONE || (d as usize) >= ds.decls() || (d as usize) >= sg.sflags.len() || (d as usize) >= sg.feats.len() { return 0; }
     let du = d as usize;
-    if ds.flags.as_slice()[du] & decls.F_EXTERN_IMPORT != 0 && sg.sflags.as_slice()[du] & sigs.SF_ABI_INTRINSIC != 0 { return true; }
-    return !sigs.built_on(sg.feats.as_slice()[du], x86);
+    if ds.flags.as_slice()[du] & decls.F_EXTERN_IMPORT != 0 {
+        return if sg.sflags.as_slice()[du] & sigs.SF_ABI_INTRINSIC != 0 then B_INTRINSIC else B_IMPORT;
+    }
+    return if sigs.built_on(sg.feats.as_slice()[du], x86) then 0 else B_FOREIGN;
 }
 
-// Whether node u of `cg` is a fn the program imports (`extern`, not an intrinsic).
-fn is_import(cg: &callgraph.Graph, ds: &decls.Decls, u: usize) -> bool {
-    if cg.kind.as_slice()[u] != callgraph.NK_FN { return false; }
-    let d = cg.decl.as_slice()[u];
-    return d != NONE && (d as usize) < ds.decls() && ds.flags.as_slice()[d as usize] & decls.F_EXTERN_IMPORT != 0;
-}
-
-// Per node of `cg`, its number in the stack section, NONE for a node the section leaves out
-// (`left_out`, a closure or `spawn` body of such a fn, and an imported fn no kept node calls:
-// stage0 makes a node for an import only at a call). The others keep their order.
-pub fn section_ids(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool) -> vec.Vec<u32> {
+// Per node of `cg`, its number in the stack section, NONE for a node the section leaves out; the
+// others keep their order. A fn without a body of its own (`bodiless`) is a node only where a
+// body names it, as a callee or a fn value, in an arm a constant condition never runs too; a call
+// of an intrinsic names nothing (code generation expands it in place). Named means here: the
+// module holds a fn for it (`fn_nodes`: lowering declares each fn a body names), or, for an import,
+// a node the section keeps has an edge to it. A closure or `spawn` body of a fn needing another
+// architecture's features is no node (that fn has no body).
+pub fn section_ids(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, fn_nodes: &ragged.Ragged<u32>) -> vec.Vec<u32> {
     let nn = cg.nodes();
-    let mut out = vec.Vec::<bool>.with_capacity(nn);
+    let mut kind = vec.Vec::<u8>.with_capacity(nn);
     for u in 0..nn {
         let up = cg.up.as_slice()[u];
-        out.push(if up != NONE && (up as usize) < nn then left_out(cg, ds, sg, x86, up as usize) else left_out(cg, ds, sg, x86, u));
+        let b = bodiless(cg, ds, sg, x86, u);
+        let in_foreign = up != NONE && (up as usize) < nn && bodiless(cg, ds, sg, x86, up as usize) == B_FOREIGN;
+        kind.push(if in_foreign then B_FOREIGN else b);
     }
-    let mut called = col.filled(nn, false);
+    let mut named = col.filled(nn, false);
+    for f in 0..fn_nodes.rows() {
+        let r = fn_nodes.row(f);
+        for i in 0..r.len() {
+            if (r[i] as usize) < nn && cg.kind.as_slice()[r[i] as usize] == callgraph.NK_FN { named.as_mut_slice()[r[i] as usize] = true; }
+        }
+    }
     for u in 0..nn {
-        if out.as_slice()[u] { continue; }
+        if kind.as_slice()[u] != 0 { continue; }
         for ei in cg.lo.as_slice()[u] as usize..cg.lo.as_slice()[u + 1] as usize {
             let v = cg.to.as_slice()[ei] as usize;
-            if v < nn { called.as_mut_slice()[v] = true; }
+            if v < nn && kind.as_slice()[v] == B_IMPORT { named.as_mut_slice()[v] = true; }
         }
     }
     let mut ids = vec.Vec::<u32>.with_capacity(nn);
     let mut k: u32 = 0;
     for u in 0..nn {
-        if out.as_slice()[u] || (is_import(cg, ds, u) && !called.as_slice()[u]) {
+        let b = kind.as_slice()[u];
+        let closure_out = b == B_FOREIGN && cg.kind.as_slice()[u] != callgraph.NK_FN;
+        if b != 0 && (closure_out || !named.as_slice()[u]) {
             ids.push(NONE);
         } else {
             ids.push(k);
@@ -381,7 +393,7 @@ pub fn section_ids(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: 
 // numbers those of `section_ids` (`x86`: the target is x86-64, else AArch64).
 pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, kn: &lw_known.Known, fn_nodes: &ragged.Ragged<u32>, has_run: bool, run_stack: u64) {
     let nn = cg.nodes();
-    let ids = section_ids(cg, ds, sg, x86);
+    let ids = section_ids(cg, ds, sg, x86, fn_nodes);
     m.has_stack = true;
     m.has_runstack = has_run;
     m.runstack = if has_run then run_stack else 0u64;
