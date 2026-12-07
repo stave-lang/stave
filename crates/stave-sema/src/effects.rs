@@ -567,10 +567,20 @@ fn body_ops(prog: &Program, b: &TypedBody) -> BodyOps {
             out.ops.push((owner(t), t, Effects::BLOCK, Op { kind: OpKind::Join, span: icx.tok_span(t) }));
         }
     }
+    // the innermost closure strictly enclosing a `spawn` body at `lo` (the body itself starts
+    // at `lo`; a sibling ending just before it does not hold `lo`), else 0
+    let spawner = |lo: u32| -> u32 {
+        closures
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.0 < lo && lo <= c.1)
+            .max_by_key(|(_, c)| c.0)
+            .map_or(0, |(k, _)| k as u32 + 1)
+    };
     for &(lo, _, kind) in &closures {
         if kind == ClosureKind::Spawn {
             out.ops.push((
-                owner(lo.saturating_sub(1)),
+                spawner(lo),
                 lo,
                 SPAWN,
                 Op { kind: OpKind::Spawn, span: icx.tok_span(lo) },
