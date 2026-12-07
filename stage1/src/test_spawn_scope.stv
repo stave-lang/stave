@@ -1,0 +1,73 @@
+// The `spawn` placement rule (`spawn_scope`, E0801 / E0808): a `spawn` with no `scope` block
+// around it before a fn boundary, at the `spawn` token; one in a closure whose own enclosing
+// closures are all outside every `scope` reported as the closure's, with the closure's `fn` as
+// related span; the error flag of a body with a report.
+import diag;
+import diag_tc;
+import dump;
+import kinds;
+import sigs;
+import spawn_scope;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import test_unsafety;
+import typeck;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Send {}\npub trait Sync {}\n";
+
+fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    spawn_scope.check(&mut d, &mut tc, &sg, &o.ds, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    return (d, tc, o);
+}
+
+// The (code, offset) of every row of d in its order.
+pub fn rows(d: &diag.Diags) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for i in 0..d.len() {
+        out.push(d.code.as_slice()[i] as u32);
+        out.push(d.start.as_slice()[i]);
+    }
+    return out;
+}
+
+test fn outside_scope() {
+    let (d, tc, o) = run("fn f() {\n    loop {\n        spawn {}\n        break;\n    }\n}\nfn g() {\n    scope {\n        spawn {}\n        scope { spawn {} }\n    }\n}\nfn main() {}\n");
+    let r = rows(&d);
+    debug.assert(r.len() == 2, "one report: the spawn of `f`");
+    debug.assert(r.as_slice()[0] == 801 && r.as_slice()[1] == o.at(0, "spawn {}\n        break", 0), "E0801 at the `spawn` token");
+    debug.assert(test_unsafety.flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "a body with a report has an error");
+    debug.assert(test_unsafety.flags(&tc, &o, "g") & tc_facts.B_ERROR == 0, "spawns inside `scope` blocks are no error");
+}
+
+test fn closure_boundary() {
+    let (d, _, o) = run("fn f() {\n    scope {\n        let c = fn() { spawn {} };\n        c();\n    }\n}\nfn g() {\n    let c = fn() { spawn {} };\n    c();\n}\nfn h() {\n    let c = fn() { scope { spawn {} } };\n    c();\n}\nfn main() {}\n");
+    let r = rows(&d);
+    debug.assert(r.len() == 4, "the spawns of `f` and `g`");
+    debug.assert(r.as_slice()[0] == 808 && r.as_slice()[1] == o.at(0, "spawn {} };\n        c()", 0), "a closure inside a `scope`: E0808");
+    debug.assert(r.as_slice()[2] == 801 && r.as_slice()[3] == o.at(0, "spawn {} };\n    c();\n}\nfn h", 0), "a closure outside every `scope`: E0801");
+}
+
+test fn nested_closures() {
+    let (d, _, o) = run("fn f() {\n    scope {\n        spawn {\n            scope {\n                let a = fn() { let b = fn() { spawn {} }; b(); };\n                a();\n            }\n        }\n    }\n}\nfn main() {}\n");
+    let r = rows(&d);
+    debug.assert(r.len() == 2 && r.as_slice()[0] == 808, "a closure in a closure in a `scope`: E0808");
+    debug.assert(r.as_slice()[1] == o.at(0, "spawn {} }; b()", 0), "at the inner `spawn`");
+}

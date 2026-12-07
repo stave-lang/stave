@@ -10,7 +10,6 @@
 // - E0207: a body end or a `return` of a `-> never` body where the checker's path rule leaves
 //   unknown whether the path ends (`typeck.body_end`, `never_return`, marked there);
 // - E0210: an expression statement without assignment whose type is not decided (`tc_discard`);
-// - E0801 / E0808: a `spawn` with no `scope` around it in its fn, closure, or `spawn` body;
 // - E0219, E0503, E0601, E0201: a `for` loop whose source rules, iterator `next`, or annotated
 //   element is not decided (`tc_for`, marked at the loop);
 // - E0205: a shift by a const or static this stage has no value of (`tc_shift`);
@@ -55,10 +54,7 @@ const ERR: u32 = types.ERR;
 const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
 const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
 const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
-const K_FN_DECL: u8 = node_kinds.KIND_FN_DECL;
-const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
-const K_STMT: u8 = node_kinds.KIND_STMT;
 const K_FROM: u8 = node_kinds.KIND_FROM;
 const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
 const K_PARAM_FROM: u8 = node_kinds.KIND_PARAM_FROM;
@@ -106,8 +102,6 @@ impl tc_rows.Typeck {
                 let e = base + ks[ks.len() - 1] as usize;
                 let v = self.nty.as_slice()[e];
                 if ks.len() == 1 && v == UNK { return true; }
-            } else if k == K_STMT && tk(t, a) == terminals.T_KW_SPAWN {
-                if !in_scope(sg, t, tree, r) { return true; }
             }
         }
         return false;
@@ -337,20 +331,6 @@ fn in_thread(sg: &sigs.Sigs, c: u32) -> bool {
     let ps = sg.params.row(c as usize);
     for j in 0..ps.len() {
         if ps[j] != NONE && ps[j] != ERR && sg.cx.tab.tag_of(ps[j]) == types.TK_FN { return true; }
-    }
-    return false;
-}
-
-// Whether `spawn` statement row r has a `scope` statement around it before its fn, closure, or
-// an enclosing `spawn` body.
-fn in_scope(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> bool {
-    let mut p = sg.cx.parent.as_slice()[r];
-    while p != NONE {
-        let k = consteval.kind(tree, p as usize);
-        let a = tk(t, tree.tok.as_slice()[p as usize]);
-        if k == K_STMT && a == terminals.T_KW_SCOPE { return true; }
-        if (k == K_STMT && a == terminals.T_KW_SPAWN) || (k == K_PRIMARY && a == terminals.T_KW_FN) || k == K_FN_DECL { return false; }
-        p = sg.cx.parent.as_slice()[p as usize];
     }
     return false;
 }
