@@ -161,9 +161,12 @@
 # `stave:`), and exit status.
 #
 # A call stage1's call graph does not resolve leaves the effect, contract, and recursion checks
-# without an answer: stage1 refuses (exit 2, WCALL_LINE). Where stage0 exits 1 (an error stage1
-# does not report) that refusal is the right answer and is counted; at most WCALL_REFUSED_MAX such
-# roots. Anywhere else it fails as any other stage1 exit above 1.
+# without an answer: stage1 refuses (exit 2, WCALL_LINE); so it does for a call cycle that needs a
+# marker and that its recursion check gave no diagnostic (exit 2, CYCLE_LINE). Where stage0 exits
+# 1 (an error stage1 does not report) that refusal is the right answer and is counted: at most
+# WCALL_REFUSED_MAX and CYCLE_REFUSED_MAX such roots. Anywhere else it fails as any other stage1
+# exit above 1. At most EFFECTS_REFUSED_MAX roots whose run above equals stage0's have their
+# effect report refused by stage1.
 #
 # Manifests the tree cannot hold are written below target/stage1-gate/gen and are roots too: one
 # without read permission (E1002 `unreadable`; read as the owner), and ones with invalid UTF-8, a
@@ -217,6 +220,9 @@ EFFECTS_EXACT_MIN=1120
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
 WCALL_REFUSED_MAX=2
 WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose callee is not resolved'
+CYCLE_REFUSED_MAX=6
+CYCLE_LINE='stage1: not supported: the recursion check does not decide a call cycle'
+EFFECTS_REFUSED_MAX=44
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_SHIFT='^\{"kind":"diagnostic","code":"E0205"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
@@ -907,9 +913,10 @@ stats_lines() {
 # exit 0 and the reports differ, and where stage1's check is stage0's (CHECK 1) and stage1 does
 # not refuse the report (no report, a `stage1: not supported` or `not implemented` line) and the
 # report or the exit status differs, unless REL is in EFFECTS_OPEN (DIR/eff.open). DIR/eff.count
-# is `EQUAL RUN`: 1 1 for the same report, stderr (`stage1:` read as `stave:`), and exit status.
+# is `EQUAL RUN REFUSED`: 1 1 0 for the same report, stderr (`stage1:` read as `stave:`), and exit
+# status; REFUSED 1 where CHECK is 1 and stage1 refuses the report.
 effects_report() {
-  echo "0 0" > "$1/eff.count"
+  echo "0 0 0" > "$1/eff.count"
   rm -f "$1/eff.open"
   if [ "$2" != 1 ] || [ "$4" = "$3" ]; then return 0; fi
   fx0=0
@@ -917,13 +924,13 @@ effects_report() {
   "$S0" effects "$3" >"$1/eff.o0" 2>"$1/eff.e0" || fx0=$?
   "$S1" effects "$3" >"$1/eff.o1" 2>"$1/eff.e1" || fx1=$?
   sed 's/^stage1:/stave:/' "$1/eff.e1" > "$1/eff.e1n"
-  if [ "$fx0" = "$fx1" ] && cmp -s "$1/eff.o0" "$1/eff.o1" && cmp -s "$1/eff.e0" "$1/eff.e1n"; then
-    echo "1 1" > "$1/eff.count"
-  else
-    echo "0 1" > "$1/eff.count"
-  fi
   fxref=0
   if [ ! -s "$1/eff.o1" ] && grep -qE '^stage1: not (supported|implemented)' "$1/eff.e1"; then fxref=1; fi
+  if [ "$fx0" = "$fx1" ] && cmp -s "$1/eff.o0" "$1/eff.o1" && cmp -s "$1/eff.e0" "$1/eff.e1n"; then
+    echo "1 1 0" > "$1/eff.count"
+  else
+    echo "0 1 $([ "$5" = 1 ] && [ "$fxref" = 1 ] && echo 1 || echo 0)" > "$1/eff.count"
+  fi
   if { [ "$fx0" = 0 ] && [ "$fx1" = 0 ]; } || { [ "$5" = 1 ] && [ "$fxref" = 0 ]; }; then
     if [ "$fx0" != "$fx1" ] || ! cmp -s "$1/eff.o0" "$1/eff.o1"; then
       case " $EFFECTS_OPEN " in *" $4 "*) : > "$1/eff.open"; return 0 ;; esac
@@ -932,12 +939,11 @@ effects_report() {
   fi
 }
 
-# wcall_refused DIR S0 S1: stage1 refused for a call its graph does not resolve (exit 2, and its
-# only `stage1:` line but the `stats` notes is WCALL_LINE) where stage0 exits 1 with an error
-# stage1 does not report.
-wcall_refused() {
+# graph_refused DIR S0 S1 LINE: stage1 refused (exit 2, and its only `stage1:` line but the
+# `stats` notes is LINE) where stage0 exits 1 with an error stage1 does not report.
+graph_refused() {
   [ "$2" = 1 ] && [ "$3" = 2 ] || return 1
-  [ "$(grep '^stage1: ' "$1/stage1.err" | grep -v '^stage1: dump `stats`: ')" = "$WCALL_LINE" ]
+  [ "$(grep '^stage1: ' "$1/stage1.err" | grep -v '^stage1: dump `stats`: ')" = "$4" ]
 }
 
 if [ "${1:-}" = "--one" ]; then
@@ -986,10 +992,12 @@ if [ "${1:-}" = "--one" ]; then
   rec_refused=0
   if [ "$s1" = 2 ] && [ "$s0" = 1 ] && grep -q '^stage1: `recursion` is not implemented yet for this program:' "$d/stage1.err" && grep -qE '"code":"E14(02|09)"' "$d/0/diags.txt" 2>/dev/null && ! grep -qE '"code":"E14(02|09)"' "$d/1/diags.txt" 2>/dev/null; then rec_refused=1; : > "$d/rec.refused"; fi
   wcall=0
-  if wcall_refused "$d" "$s0" "$s1"; then wcall=1; fi
+  cyc=0
+  if graph_refused "$d" "$s0" "$s1" "$WCALL_LINE"; then wcall=1; fi
+  if graph_refused "$d" "$s0" "$s1" "$CYCLE_LINE"; then cyc=1; fi
   if [ "$s0" -gt 2 ] || { [ "$s0" = 2 ] && [ "$refused" = 0 ] && [ "$cg_refused" = 0 ]; }; then
     echo "FAIL stage0 exit $s0: $root $* ($(head -c 200 "$d/stage0.err"))"
-  elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
+  elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && [ "$cyc" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/flow.txt" ] || [ ! -f "$d/0/borrow.txt" ] || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
@@ -1117,7 +1125,7 @@ if [ "${1:-}" = "--one" ]; then
     elif ! effects_report "$d" "$lir" "$root" "$rel" "$([ "$s0" = "$s1" ] && [ "$ours" = "$all" ] && echo 1 || echo 0)"; then
       echo "DIFF effects $root $* (first: $(diff "$d/eff.o0" "$d/eff.o1" | head -3 | tr '\n' ' ' | head -c 300))"
     else
-      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count") $w702_ours $w702_all $e0904_ours $e0904_all $sh_ours $sh_all $e5t_ours $e5t_all $(cat "$d/stats.count") $(cat "$d/eff.count") $wcall"
+      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count") $w702_ours $w702_all $e0904_ours $e0904_all $sh_ours $sh_all $e5t_ours $e5t_all $(cat "$d/stats.count") $(cat "$d/eff.count") $wcall $cyc"
       [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/eff.o0" "$d/eff.o1" "$d/eff.e0" "$d/eff.e1" "$d/eff.e1n" "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/flow.txt" "$d/1/flow.txt" "$d/0/borrow.txt" "$d/1/borrow.txt" "$d/0/lir.txt" "$d/1/lir.txt"
     fi
   fi
@@ -1232,13 +1240,15 @@ tall5=$(awk '$1 == "SAME" { s += $39 } END { print s + 0 }' "$OUT/result.txt")
 sexact=$(awk '$1 == "SAME" { s += $40 } END { print s + 0 }' "$OUT/result.txt")
 fxexact=$(awk '$1 == "SAME" { s += $41 } END { print s + 0 }' "$OUT/result.txt")
 fxroots=$(awk '$1 == "SAME" { s += $42 } END { print s + 0 }' "$OUT/result.txt")
-wref=$(awk '$1 == "SAME" { s += $43 } END { print s + 0 }' "$OUT/result.txt")
+fxref=$(awk '$1 == "SAME" { s += $43 } END { print s + 0 }' "$OUT/result.txt")
+wref=$(awk '$1 == "SAME" { s += $44 } END { print s + 0 }' "$OUT/result.txt")
+cref=$(awk '$1 == "SAME" { s += $45 } END { print s + 0 }' "$OUT/result.txt")
 rrefused=$(awk '{ print $1 }' "$LIST" | while read -r n; do [ -f "$OUT/w/$n/rec.refused" ] && echo "$n"; done | wc -l)
 # the `?` records of stage1's `lir` by reason and word, and by reason alone
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, member $gmatch of $gall lines, stats $sexact roots exact, effects $fxexact of $fxroots roots exact, $wref refused for an unresolved call, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, member $gmatch of $gall lines, stats $sexact roots exact, effects $fxexact of $fxroots roots exact, $fxref refused where check is stage0's, $wref refused for an unresolved call, $cref for an undecided cycle, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
@@ -1275,6 +1285,8 @@ if [ "$fexact" -lt "$FLOW_EXACT_MIN" ]; then echo "stage1-gate: flow: $fexact ro
 if [ "$bexact" -lt "$BORROW_EXACT_MIN" ]; then echo "stage1-gate: borrow: $bexact roots exact, fewer than $BORROW_EXACT_MIN"; fail=1; fi
 if [ "$sexact" -lt "$STATS_EXACT_MIN" ]; then echo "stage1-gate: stats: $sexact roots exact, fewer than $STATS_EXACT_MIN"; fail=1; fi
 if [ "$wref" -gt "$WCALL_REFUSED_MAX" ]; then echo "stage1-gate: $wref roots refused for an unresolved call where stage0 reports an error stage1 lacks, more than $WCALL_REFUSED_MAX"; fail=1; fi
+if [ "$cref" -gt "$CYCLE_REFUSED_MAX" ]; then echo "stage1-gate: $cref roots refused for an undecided call cycle where stage0 reports an error stage1 lacks, more than $CYCLE_REFUSED_MAX"; fail=1; fi
+if [ "$fxref" -gt "$EFFECTS_REFUSED_MAX" ]; then echo "stage1-gate: effects: $fxref roots whose check is stage0's have their report refused, more than $EFFECTS_REFUSED_MAX"; fail=1; fi
 if [ "$fxexact" -lt "$EFFECTS_EXACT_MIN" ]; then echo "stage1-gate: effects: $fxexact roots exact, fewer than $EFFECTS_EXACT_MIN"; fail=1; fi
 # every root of EFFECTS_OPEN still differs: the list holds no line that is done
 for r in $EFFECTS_OPEN; do
