@@ -331,6 +331,16 @@ test fn a_canonical_text_is_unchanged() {
     canon_prints(src.as_slice(), src.as_slice(), "the contract example");
 }
 
+test fn a_result_may_be_named_with_the_largest_u32() {
+    let used = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int s 32", "type t1 bool", "site 0 \"src/app.stv\" 1 4 app.max", "fn @0 app.max(t0, t0) -> t0 site 0 {", "b0(%0: t0, %1: t0):", "  %4294967295 = gt t1 %0 %1", "  cbr %4294967295 b1() b2()", "b1():", "  ret %0", "b2():", "  ret %1", "}"];
+    canon_prints(text(&used).as_slice(), example().as_slice(), "a used result %4294967295");
+    let unused = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int s 32", "site 0 \"src/app.stv\" 1 4 app.max", "fn @0 app.max(t0, t0) -> t0 site 0 {", "b0(%0: t0, %1: t0):", "  %4294967295 = call t0 @1 %0 !0", "  ret %1", "}", "fn @1 a.g(t0) -> t0 site 0 {", "b0(%0: t0):", "  ret %0", "}"];
+    let want = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int s 32", "site 0 \"src/app.stv\" 1 4 app.max", "fn @0 app.max(t0, t0) -> t0 site 0 {", "b0(%0: t0, %1: t0):", "  %2 = call t0 @1 %0 !0", "  ret %1", "}", "fn @1 a.g(t0) -> t0 site 0 {", "b0(%0: t0):", "  ret %0", "}"];
+    canon_prints(text(&unused).as_slice(), text(&want).as_slice(), "an unused result %4294967295");
+    let twice = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int s 32", "type t1 bool", "fn @0 a.f(t0) {", "b0(%4294967295: t0):", "  %4294967295 = gt t1 %4294967295 %4294967295", "  ret", "}"];
+    debug.assert(first_has(&load.load(text(&twice).as_slice()), "value %4294967295 is defined twice"), "a param and a result of one name");
+}
+
 fn values_and_pool() -> vec.Vec<u8> {
     let lines = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u 64", "type t1 bool", "fn @0 a.g(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  %2 = add.wrap t0 %0 7", "  %3 = lt t1 %2 9", "  cbr %3 b1(%2) b2()", "b1(%4: t0):", "  %5 = add.wrap t0 %4 9", "  ret %5", "b2():", "  ret 7", "}"];
     return text(&lines);

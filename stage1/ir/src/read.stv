@@ -989,8 +989,7 @@ impl Bodies {
             let ilo = bg.ins_lo.as_slice()[b] as usize;
             let inn = bg.ins_n.as_slice()[b] as usize;
             for i in ilo..ilo + inn {
-                let r = st.in_res.as_slice()[i];
-                if r != NONE { self.define(ld, st, r, ins_line[i], st.in_res_col.as_slice()[i], st.in_ty.as_slice()[i], val_lo, inst, e); }
+                if st.has_res(i) { self.define(ld, st, st.in_res.as_slice()[i], ins_line[i], st.in_res_col.as_slice()[i], st.in_ty.as_slice()[i], val_lo, inst, e); }
             }
         }
         let mut next_val: u32 = 0;
@@ -1008,9 +1007,9 @@ impl Bodies {
                 let op = st.in_op.as_slice()[i];
                 let mut intr = NONE;
                 if op == ir_text_terminals.IR_T_INTR { intr = intrinsic_id(&ld.m, st.in_intr.row(i)); }
-                let r = st.in_res.as_slice()[i];
-                let res = if r == NONE then NONE else self.vals.get(r as u64);
-                if r != NONE { next_val = next_val + 1; }
+                let has = st.has_res(i);
+                let res = if has then self.vals.get(st.in_res.as_slice()[i] as u64) else NONE;
+                if has { next_val = next_val + 1; }
                 let olo = ld.m.opnd_kind.len() as% u32;
                 let so = st.in_o_lo.as_slice()[i] as usize;
                 let sn = st.in_o_n.as_slice()[i] as usize;
