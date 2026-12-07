@@ -65,8 +65,8 @@ be_objin x86_64-linux release opt
 {
   corpus_texts x86_64-linux debug ir | sed 's/^/debug /'
   corpus_texts x86_64-linux release opt | sed 's/^/release /'
-  find "$xm_fixed/accept" -name '*.ir' | sort | sed 's/^/accept /'
-  find "$xm_fixed/refuse" -name '*.ir' | sort | sed 's/^/refuse /'
+  find "$xm_fixed/accept" -name '*.ir' | LC_ALL=C sort | sed 's/^/accept /'
+  find "$xm_fixed/refuse" -name '*.ir' | LC_ALL=C sort | sed 's/^/refuse /'
 } > "$xm_dir/inputs.txt"
 grep -e '^accept ' -e '^refuse ' "$xm_dir/inputs.txt" | cut -d' ' -f2 | sed 's/\(.*\)\.ir$/\1.ir \1.objin/' > "$xm_dir/fixed-list.txt"
 if ! STAVE_OBJIN_LIST="$xm_dir/fixed-list.txt" cargo test -q --locked -p stave-driver --lib objin_dump -- --ignored \
