@@ -1086,12 +1086,12 @@ ln -sfn "$REAL" "$GEN/link_root"
 # The corpus: one line `N ROOT [TARGET]` per run.
 LIST="$OUT/roots.txt"
 CONF="$ROOT/tests/conformance"
-find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | sort > "$OUT/pkgs.txt"
+find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | LC_ALL=C sort > "$OUT/pkgs.txt"
 {
   # a package nested in another one is that package's path dependency, not a root
   awk '{ inside = 0; for (i = 1; i <= n; i++) if (index($0, roots[i] "/") == 1) { inside = 1; break }
          if (!inside) { print; roots[++n] = $0 } }' "$OUT/pkgs.txt"
-  find "$CONF" -name '*.stv' | sort | awk -v pk="$OUT/pkgs.txt" '
+  find "$CONF" -name '*.stv' | LC_ALL=C sort | awk -v pk="$OUT/pkgs.txt" '
     BEGIN { while ((getline p < pk) > 0) pkgs[++n] = p }
     { inside = 0; for (i = 1; i <= n; i++) if (index($0, pkgs[i] "/") == 1) { inside = 1; break }
       if (!inside) print }'
