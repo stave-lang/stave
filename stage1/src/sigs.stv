@@ -442,15 +442,17 @@ pub struct Sigs {
     pub rows: Rows,
 }
 
-// The struct and enum applications a lowering met (stage0's ADT sites of written types, whose
-// bounds are checked after the signatures or the bodies): per site its item, first and last
-// token, the ADT, the decl whose scope it was lowered in (`Lw.cur`), whether it is inside an alias
-// target, and its generic arguments (3 words each) from `a_lo` on.
+// The struct, enum, and alias applications a lowering met (stage0's ADT and alias sites of written
+// types, whose bounds are checked after the signatures or the bodies): per site its item, first
+// and last token, the ADT or alias, whether it is an alias, the decl whose scope it was lowered in
+// (`Lw.cur`), whether it is inside an alias target, and its generic arguments (3 words each) from
+// `a_lo` on.
 pub struct Sites {
     pub it: vec.Vec<u32>,
     pub lo: vec.Vec<u32>,
     pub hi: vec.Vec<u32>,
     pub decl: vec.Vec<u32>,
+    pub of_alias: vec.Vec<bool>,
     pub owner: vec.Vec<u32>,
     pub alias: vec.Vec<bool>,
     pub a_lo: vec.Vec<u32>,
@@ -459,11 +461,23 @@ pub struct Sites {
 
 impl Sites {
     pub fn new() -> Sites {
-        return Sites.{ it: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), owner: vec.Vec::<u32>.new(), alias: vec.Vec::<bool>.new(), a_lo: vec.Vec::<u32>.new(), args: vec.Vec::<u32>.new() };
+        return Sites.{ it: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), of_alias: vec.Vec::<bool>.new(), owner: vec.Vec::<u32>.new(), alias: vec.Vec::<bool>.new(), a_lo: vec.Vec::<u32>.new(), args: vec.Vec::<u32>.new() };
     }
 
     pub fn len(&self) -> usize {
         return self.lo.len();
+    }
+
+    pub fn add(&mut self, it: u32, lo: u32, hi: u32, decl: u32, of_alias: bool, owner: u32, alias: bool, args: &[u32]) {
+        self.it.push(it);
+        self.lo.push(lo);
+        self.hi.push(hi);
+        self.decl.push(decl);
+        self.of_alias.push(of_alias);
+        self.owner.push(owner);
+        self.alias.push(alias);
+        self.a_lo.push(self.args.len() as% u32);
+        self.args.extend_from_slice(args);
     }
 
     // The generic arguments of site k (3 words each).
@@ -1476,14 +1490,7 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
             let r = if err then ERR else cx.tab.intern(types.TK_ADT, x, 0);
             if lw.cur != NONE {
                 let (lo, hi) = span_of(tree, t, cut, g);
-                lw.sites.it.push(it);
-                lw.sites.lo.push(lo);
-                lw.sites.hi.push(hi);
-                lw.sites.decl.push(x);
-                lw.sites.owner.push(lw.cur);
-                lw.sites.alias.push(lw.rec_alias);
-                lw.sites.a_lo.push(lw.sites.args.len() as% u32);
-                lw.sites.args.extend_from_slice(lw.tmp.as_slice());
+                lw.sites.add(it, lo, hi, x, false, lw.cur, lw.rec_alias, lw.tmp.as_slice());
             }
             if !lw.counting && lw.discard > 0 && r != ERR && r != NONE { lw.dsc_tys.push(r); }
             if lw.rec_alias && lw.discard > 0 && args_has_params(&cx.tab, lw.tmp.as_slice()) { lw.push_raw_tmp(false, true, x); }
@@ -1525,6 +1532,10 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
         if !lw.counting && lw.discard > 0 && r != ERR && r != NONE { lw.dsc_tys.push(r); }
         let never = r != ERR && cx.tab.tag_of(r) == types.TK_NEVER;
         if never && !at_ret { never_misplaced(cx, tree, t, cut, it, g); }
+        if r != ERR && !(never && !at_ret) && lw.cur != NONE {
+            let (lo, hi) = span_of(tree, t, cut, g);
+            lw.sites.add(it, lo, hi, x, true, lw.cur, lw.rec_alias, args.as_slice());
+        }
         lw.vals.push(if never && !at_ret then ERR else r);
         return;
     }

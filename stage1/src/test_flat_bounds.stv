@@ -112,10 +112,13 @@ test fn depth_written_and_unit_variant() {
 }
 
 test fn soa_written_row() {
-    let (d, _, o) = run("import std.soa;\nfn f(s: &soa.Soa<u32>) {}\nfn main() {}\n");
+    let (d, _, o) = run("import std.soa;\ntype S<T> = soa.Soa<T>;\ntype Q<T> = (S<T>, S<(T, T)>);\nfn f(s: &soa.Soa<u32>, a: S<u8>, q: Q<u16>) {}\nfn main() {}\n");
     let r = test_spawn_scope.rows(&d);
-    debug.assert(r.len() == 2, "one E0910");
-    debug.assert(message_at(&d, 910, o.at(0, "soa.Soa<u32>", 0)).as_slice().eq(mem.str_bytes("`u32` cannot be the row type of `soa.Soa`: it is not a struct")), "at the written type, after its `&`");
+    debug.assert(r.len() == 10, "E0910 at the written `Soa`, the alias, twice at the alias whose target applies it twice, and in that target");
+    let m = "`u32` cannot be the row type of `soa.Soa`: it is not a struct";
+    debug.assert(message_at(&d, 910, o.at(0, "soa.Soa<u32>", 0)).as_slice().eq(mem.str_bytes(m)), "at the written type, after its `&`");
+    debug.assert(message_at(&d, 910, o.at(0, "S<u8>", 0)).as_slice().eq(mem.str_bytes("`u8` cannot be the row type of `soa.Soa`: it is not a struct")), "at the alias application");
+    debug.assert(test_spawn_scope.has(&r, 910, o.at(0, "Q<u16>", 0)), "an alias whose target applies `Soa` twice");
 }
 
 // 2^40 leaves, 41 distinct types: each binding's walks visit a distinct type once.

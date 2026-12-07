@@ -9,7 +9,13 @@
 // trait params with its own; a variant's enum params; a struct's params. A written application
 // (`sigs.Sites`: of the signatures, in the scope of the decl they belong to; of a body, in the
 // body's) fills its ADT's params; inside an alias target the bounds of a param bound to a type
-// holding a generic param are not checked (stage0 checks them where the alias is applied).
+// holding a generic param are not checked (stage0 checks them where the alias is applied). An
+// alias application is checked at its span as stage0's alias site: an argument that is a view for
+// a param without `view` stands for the error type, then each struct or enum application of the
+// alias target holding the alias's params, in preorder, once per distinct type, with its params
+// that hold them bound to the arguments substituted. An alias whose params have bounds or which
+// has deferred sites is not expanded (stage0 checks those bounds first, and a failure there
+// changes the arguments).
 //
 // Per param, in order:
 // - the first param of a group whose decl is of `std.soa` and which has a `Flat` bound, bound to
@@ -164,19 +170,101 @@ fn bind(tc: &tc_rows.Typeck, tab: &types.Table, r: usize, i: usize) -> (u32, u32
 pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
     let mut ps = Pass.{ flat: tc.tq.tr.lang.flat, frozen: tc.tq.tr.lang.frozen, soa_mod: tc.soa_mod, report: false, waited: false };
     let mut sites = mem.replace(&mut tc.lw.sites, sigs.Sites.new());
-    scan(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, &sites);
+    let sig = mem.replace(&mut sg.sites, sigs.Sites.new());
+    let mut sig_ex = sigs.Sites.new();
+    let mut body_ex = sigs.Sites.new();
+    expand(sg, ds, &sig, &mut sig_ex);
+    expand(sg, ds, &sites, &mut body_ex);
+    sg.sites = sig;
+    scan(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, &sites, &sig_ex, &body_ex);
     if ps.waited { tc.tq.solve(sg); }
     ps.report = true;
-    scan(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, &sites);
+    scan(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, &sites, &sig_ex, &body_ex);
     tc.lw.sites = mem.replace(&mut sites, sigs.Sites.new());
 }
 
-fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, body_sites: &sigs.Sites) {
+fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, body_sites: &sigs.Sites, sig_ex: &sigs.Sites, body_ex: &sigs.Sites) {
     let mut err = vec.Vec::<u32>.new();
     steps(d, tc, sg, ds, nm, lx, set, t, cut, tree, ps, &mut err);
     written(d, tc, sg, ds, nm, lx, set, t, tree, ps, &sg.sites, false, &mut err);
+    written(d, tc, sg, ds, nm, lx, set, t, tree, ps, sig_ex, false, &mut err);
     written(d, tc, sg, ds, nm, lx, set, t, tree, ps, body_sites, true, &mut err);
+    written(d, tc, sg, ds, nm, lx, set, t, tree, ps, body_ex, true, &mut err);
     unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+}
+
+// The struct and enum applications the alias applications of st stand for (module docs), at the
+// alias application's span, into out.
+fn expand(sg: &mut sigs.Sigs, ds: &decls.Decls, st: &sigs.Sites, out: &mut sigs.Sites) {
+    let mut eff = vec.Vec::<u32>.new();
+    let mut sub = vec.Vec::<u32>.new();
+    let mut stack = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    let mut seen = umap.Map.new();
+    for k in 0..st.len() {
+        if !st.of_alias.as_slice()[k] { continue; }
+        let a = st.decl.as_slice()[k];
+        let o = st.owner.as_slice()[k];
+        if a as usize >= ds.decls() || o == NONE || o as usize >= ds.decls() || sg.al_head.as_slice()[a as usize] != NONE { continue; }
+        let (glo, ghi) = gens_of(sg, a);
+        let mut bounded = false;
+        for gp in glo..ghi {
+            if sg.gp_bounds.row(gp).len() > 0 { bounded = true; }
+        }
+        if bounded { continue; }
+        let sc = sigs.scope_of(&sg.cx, ds, o, NONE);
+        eff.clear();
+        eff.extend_from_slice(st.args_of(k));
+        for gp in glo..ghi {
+            let j = 3 * (gp - glo);
+            if j + 1 >= eff.len() || eff.as_slice()[j] != types.GA_TYPE { continue; }
+            let v = eff.as_slice()[j + 1];
+            if v == types.ERR || consteval.has_error(&sg.cx.tab, v) { continue; }
+            if !sg.cx.gens.is_view.as_slice()[gp] && sigs.is_view_in(&sg.cx, ds, v, sc) { eff.as_mut_slice()[j + 1] = types.ERR; }
+        }
+        let target = sg.cx.ty.as_slice()[a as usize];
+        if target == NONE || target == types.ERR || !sg.cx.tab.holds_param(target) { continue; }
+        seen.reset();
+        stack.clear();
+        stack.push(target);
+        while stack.len() > 0 {
+            let n = stack.len() - 1;
+            let x = stack.as_slice()[n];
+            stack.truncate(n);
+            if x == types.ERR || x == NONE || !sg.cx.tab.holds_param(x) || seen.get(x as u64) != NONE { continue; }
+            let _ = seen.insert(x as u64, 0);
+            if sg.cx.tab.tag_of(x) == types.TK_ADT {
+                let def = sg.cx.tab.a_of(x);
+                let mut xs = vec.Vec::<u32>.new();
+                xs.extend_from_slice(sg.cx.tab.x(x));
+                sub.clear();
+                let mut any = false;
+                let mut q: usize = 0;
+                while q + 2 < xs.len() {
+                    let ga = xs.as_slice()[q];
+                    let ty = xs.as_slice()[q + 1];
+                    if ga == types.GA_TYPE && sg.cx.tab.holds_param(ty) {
+                        any = true;
+                        sub.push(types.GA_TYPE);
+                        sub.push(sg.cx.tab.subst(ty, eff.as_slice()));
+                        sub.push(0);
+                    } else {
+                        sub.push(types.GA_ERROR);
+                        sub.push(NONE);
+                        sub.push(NONE);
+                    }
+                    q = q + 3;
+                }
+                if any { out.add(st.it.as_slice()[k], st.lo.as_slice()[k], st.hi.as_slice()[k], def, false, o, st.alias.as_slice()[k], sub.as_slice()); }
+            }
+            sg.cx.tab.kids(x, &mut kids);
+            let mut i = kids.len();
+            while i > 0 {
+                i = i - 1;
+                stack.push(kids.as_slice()[i]);
+            }
+        }
+    }
 }
 
 // The environment of decl o's scope.
@@ -243,11 +331,18 @@ fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &dec
     let mut env: u32 = 0;
     let mut sc = consteval.no_scope();
     for k in 0..st.len() {
+        if st.of_alias.as_slice()[k] { continue; }
         let lo = st.lo.as_slice()[k];
-        if seen.get(lo as u64) != NONE { continue; }
-        let _ = seen.insert(lo as u64, 0);
-        let o = st.owner.as_slice()[k];
         let a = st.decl.as_slice()[k];
+        // one application per span, ADT, and arguments (an alias's target may apply one ADT twice)
+        let xs = st.args_of(k);
+        let mut key = ((lo as u64) << 32) ^ a as u64;
+        for q in 0..xs.len() {
+            key = (key ^ xs[q] as u64) *% 0x100000001b3;
+        }
+        if seen.get(key) != NONE { continue; }
+        let _ = seen.insert(key, 0);
+        let o = st.owner.as_slice()[k];
         if o == NONE || o as usize >= ds.decls() || a as usize >= ds.decls() { continue; }
         if body && tc.fx.body.as_slice()[o as usize] & tc_facts.B_CHECKED == 0 { continue; }
         if env_d != o {
