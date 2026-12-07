@@ -1,0 +1,72 @@
+// Tests of the call rules after the checker (`callrules`): E0704 for a call, method call, or fn
+// value call whose callee needs a feature the body has not proven, naming the callee's own
+// `needs` entries; none where the caller has them; E0909 for a call or value of a `Drop` method,
+// not for another method named `drop`; the error flag of a body with a report.
+import bkinds;
+import callrules;
+import diag;
+import diag_tc;
+import dump;
+import kinds;
+import sigs;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import typeck;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+
+// Program main_src through the checker and `callrules` on `x86_64-linux`: the codes and messages
+// of the rules' diagnostics, one per line, their number, and the checker's state.
+fn run(main_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut pre = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut pre, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mut d = diag.Diags.new();
+    callrules.check(&mut d, &mut tc, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &bk, true);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        out.extend_from_slice(mem.str_bytes(if d.code.as_slice()[i] == 704 then "E0704 " else "E0909 "));
+        d.message(i, &mut out);
+        out.push(10);
+    }
+    return (d.len(), out, tc, o);
+}
+
+const NEEDS: &str = "fn t(x: u32) -> u32 needs(avx2, fma) {\n    return x;\n}\nstruct S {\n    n: u32,\n}\nimpl S {\n    fn m(&self) -> u32 needs(avx2) {\n        return self.n;\n    }\n}\nfn ok(s: &S) -> u32 needs(avx2, fma) {\n    return t(1) + s.m();\n}\nfn base() needs(sse42) {\n}\nfn f(s: &S) -> u32 {\n    base();\n    let v = t;\n    return t(1) + s.m() + v(2);\n}\nfn main() {}\n";
+
+test fn callee_features_not_proven() {
+    let (n, m, tc, o) = run(NEEDS);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "E0704 "), "a call needs its callee's features");
+    debug.assert(test_kit.has(ms, "avx2, fma"), "the callee's own `needs` entries");
+    debug.assert(n == 3, "the call, the method call, the fn value call; not the baseline feature, not in `ok`");
+    let body = tc.fx.body.as_slice();
+    let f = o.item(o.module("main"), "f") as usize;
+    let ok = o.item(o.module("main"), "ok") as usize;
+    debug.assert(body[f] & tc_facts.B_ERROR != 0 && body[ok] & tc_facts.B_ERROR == 0, "a body with a report has an error");
+}
+
+const DROPS: &str = "struct D {\n    n: u32,\n}\nimpl Drop for D {\n    fn drop(&mut self) {\n    }\n}\nstruct E {\n    n: u32,\n}\nimpl E {\n    fn drop(&mut self) {\n    }\n}\nfn f(d: &mut D, e: &mut E) {\n    d.drop();\n    D.drop(d);\n    let g = D.drop;\n    e.drop();\n}\nfn main() {}\n";
+
+test fn drop_methods_named() {
+    let (n, m, _, _) = run(DROPS);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "E0909 "), "a `Drop` method called");
+    debug.assert(n == 3, "a method call, a path call, a value; not another method named `drop`");
+}
