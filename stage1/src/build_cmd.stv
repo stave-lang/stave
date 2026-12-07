@@ -735,8 +735,6 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             unsafety.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk);
             ffi_check.variadic_diags(&mut d, c, &sg, &ds, &nm, &lx, set, &toks, &tree);
             threads.check(&mut d, c, &mut sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, &cp);
-            let cg = callgraph.build_all(&sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
-            rec_stop = recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks) == recursion.FX_STOP;
             let (mut m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, set);
             let (ice_b, unsup_b, unk_b) = mir_scan(&m);
             mir_ice = ice_b != mir.NONE;
@@ -755,6 +753,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 clock = time.now_ns();
                 no_borrowck_line = true;
             }
+            // after the dumps of the checker's tables are taken: the graph may make types
+            let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+            rec_stop = recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks) == recursion.FX_STOP;
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &nm); }
             let so_far = d.order(ft.rank.as_slice());
@@ -811,6 +812,11 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if cg.unresolved && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
                 lir_state = lw.S_REFUSED;
                 lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
+            }
+            // a cycle that needs a marker is an error of stage0's: one left without a diagnostic
+            if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) && recursion.marker_cycle(&cg, &ds) {
+                lir_state = lw.S_REFUSED;
+                lir_msg.extend_from_slice(mem.str_bytes(recursion.UNDECIDED));
             }
             let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !rec_stop && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {

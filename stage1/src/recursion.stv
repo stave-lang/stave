@@ -172,6 +172,32 @@ impl Cx {
     }
 }
 
+// Why a program is refused whose graph has a cycle `check` gave no diagnostic.
+pub const UNDECIDED: &str = "the recursion check does not decide a call cycle";
+
+// Whether a cycle of g has a closure or `spawn` body on it (E1409) or an unmarked fn (E1402; on a
+// cycle through drop glue, not a built-in package's fn): stage0 reports every such cycle, so
+// one `check` left without a diagnostic is a cycle it did not decide.
+pub fn marker_cycle(g: &callgraph.Graph, ds: &decls.Decls) -> bool {
+    let cx = context(g);
+    let count = cx.m_lo.len() - 1;
+    for c in 0..count {
+        if !cx.cyclic(g, c) { continue; }
+        let ms = cx.members(c);
+        let mut glue = false;
+        for j in 0..ms.len() {
+            let k = g.kind.as_slice()[ms[j] as usize];
+            if k == callgraph.NK_CLOSURE { return true; }
+            if k == callgraph.NK_GLUE { glue = true; }
+        }
+        for j in 0..ms.len() {
+            let v = ms[j];
+            if g.kind.as_slice()[v as usize] == callgraph.NK_FN && !is_rec(g, ds, v) && !(glue && g.lib.as_slice()[v as usize]) { return true; }
+        }
+    }
+    return false;
+}
+
 // Whether node n is a fn declared `rec fn`.
 fn is_rec(g: &callgraph.Graph, ds: &decls.Decls, n: u32) -> bool {
     let d = g.decl.as_slice()[n as usize];

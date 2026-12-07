@@ -89,7 +89,7 @@ fn run_fx_with(main_src: &str, x86: bool, all: bool, json: bool) -> FxRun {
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let cg = callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+    let cg = callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), x86);
     let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, x86, &o.set);
     let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
 

@@ -556,15 +556,35 @@ fn end_of(b: &[u8], w: &str) -> usize {
     return b.len() + 1;
 }
 
-test fn an_unresolved_call_refuses_check_and_effects() {
-    // `mem.drop` of a guard whose rank comes from the instance: a call the graph does not resolve,
-    // below an unmarked recursion the recursion check cannot decide then
+test fn a_call_of_a_made_instance_is_followed() {
+    // `mem.drop` of a guard whose rank comes from the instance: its argument type is made
+    let src = "import std.sync;\nimport std.mem;\nfn take<const R: u32>(m: &sync.Mutex<u32, R>) { let g = m.lock(); mem.drop(g); }\nfn main() {\n    let m = sync.Mutex::<u32, 1>.new(0u32);\n    take::<1>(&m);\n}\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_OK && c.err.len() == 0, "check accepts");
+    let e = run_disk(src, true);
+    debug.assert(e.code == fmt_cmd.EXIT_OK && e.effects.is_some(), "effects reports");
+}
+
+test fn an_undecided_cycle_refuses_check_and_effects() {
+    // an unmarked recursion that reaches a generic instance: a cycle the recursion check does not
+    // decide, which stage0 reports
     let src = "import std.sync;\nimport std.mem;\nfn take<const R: u32>(m: &sync.Mutex<u32, R>) { let g = m.lock(); mem.drop(g); }\nfn walk(m: &sync.Mutex<u32, 1>, n: u32) -> u32 {\n    if n == 0u32 { take::<1>(m); return 0u32; }\n    return walk(m, n -% 1u32);\n}\nfn main() {\n    let m = sync.Mutex::<u32, 1>.new(0u32);\n    let x = walk(&m, 3u32);\n}\n";
-    let line = "stage1: not supported: the call graph is not whole: a call whose callee is not resolved\n";
+    let line = "stage1: not supported: the recursion check does not decide a call cycle\n";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
     let e = run_disk(src, true);
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none() && text.eq_str(e.err.as_slice(), line), "effects refuses: no report");
+}
+
+test fn an_unresolved_call_refuses_check() {
+    // a trait call whose impl no instance has (`Has<5>`, `Has<4>` of `A`): stage0's E0901, which
+    // stage1 does not report; its graph does not resolve the call and gives no answer
+    let src = "trait Has<const N: usize> {\n    fn get(&self) -> usize;\n}\nstruct A {}\nimpl Has<3> for A {\n    fn get(&self) -> usize {\n        return 3;\n    }\n}\nfn inner<const M: usize, U: Has<M>>(u: &U) -> usize {\n    return u.get();\n}\nfn outer<const N: usize, T: Has<N>>(t: &T) -> usize {\n    return inner::<5, T>(t);\n}\nfn main() -> i32 {\n    let a = A.{};\n    let k: usize = outer::<3, A>(&a);\n    let j: usize = inner::<4, A>(&a);\n    return 0;\n}\n";
+    let line = "stage1: not supported: the call graph is not whole: a call whose callee is not resolved\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
+    let e = run_disk(src, true);
+    debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none(), "effects refuses: no report");
 }
 
 test fn a_refused_report_follows_the_errors() {
