@@ -822,9 +822,9 @@ test fn effect_pass_by_recursion_answers() {
     debug.assert(run(VALUE_PRECISE).fx == recursion.FX_REPORT, "no cycle: the effect codes are reported");
     debug.assert(run(VALUE_LOCAL).fx == recursion.FX_STOP, "a decided cycle with an unmarked fn: stage0 stops at E1402");
     let r = run(VALUE_EXIT);
-    debug.assert(r.count(1402) == 0 && r.fx == recursion.FX_STOP, "not decided, but an unmarked user fn on the cycle: stage0 reports it whatever else its component holds");
+    debug.assert(r.count(1402) == 0 && r.fx == recursion.FX_STOP, "not decided, but an unmarked user fn on the cycle: stage0 reports it whatever else its component holds (refused unless worded)");
     let s = run(VALUE_EXIT_REC);
-    debug.assert(s.count(1402) == 0 && s.fx == recursion.FX_UNKNOWN, "not decided and every fn on it marked: the answer is not known, no effect code");
+    debug.assert(s.count(1402) == 0 && s.fx == recursion.FX_REPORT, "not decided and every fn on it marked: the answer is not known, its effect codes are reported");
 }
 
 const STD_MAKER: &str = "pub fn half(n: u64) -> u64 {\n    return n / 2;\n}\npub fn mk() -> fn(u64) -> u64 {\n    return half;\n}\n";

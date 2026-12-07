@@ -1,0 +1,25 @@
+//~ CHECK-ONLY
+// `without(alloc)` next to a `rec fn` that pushes to a `Vec`: the recursion is allowed, so the
+// effect error is reported as without it.
+import std.vec;
+
+fn h(v: &mut vec.Vec<u32>) {
+    v.push(1u32);
+}
+
+fn g(v: &mut vec.Vec<u32>) without(alloc) { //~ ERROR E1401
+    h(v);
+}
+
+fn main() {
+    let mut v = vec.Vec::<u32>.new();
+    g(&mut v);
+    let k = count(3);
+}
+
+rec fn count(n: u32) -> u32 {
+    let mut v = vec.Vec::<u32>.new();
+    v.push(n);
+    if n == 0 { return 0; }
+    return count(n - 1) + 1;
+}

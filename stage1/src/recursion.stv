@@ -339,14 +339,14 @@ struct Msg {
     start: vec.Vec<u32>,
 }
 
-// What the recursion answers leave the effect pass, which stage0 runs only on a program without
-// errors (so after no E1402 / E1409): its codes are reported (every cycle's answer is known and
-// none is an error), not reported (stage0 reports a recursion error, worded here or not), or not
-// known (a cycle's component is not decided here: no effect code, never one stage0 lacks). A
-// program this graph answers nothing for (`whole` false) knows no cycle: its codes are reported.
+// What the recursion answers leave the rest of the run. stage0 runs its effect pass only on a
+// program without errors, so after no E1402 / E1409. `FX_STOP`: stage0 surely reports a
+// recursion error: no effect code.
+// `FX_REPORT`: anything else, an answer not known included (its effect codes are reported: a
+// program is then at worst rejected with another code, never accepted). A program this graph
+// answers nothing for (`whole` false) knows no cycle.
 pub const FX_REPORT: u8 = 0;
 pub const FX_STOP: u8 = 1;
-pub const FX_UNKNOWN: u8 = 2;
 
 // E1402, E1409, and E1411 of graph g into d, and what they leave the effect pass (`FX_*`).
 // stage0 reports one message per code and primary span: of the components that share one
@@ -364,12 +364,11 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
     let mut msg = Msg.{ stat: col.filled(count, M_NONE), code: col.filled(count, 0u16), prim: col.filled(count, NONE), start: col.filled(count, NONE) };
     let mut scratch = diag.Diags.new();
     let mut stop = false;
-    let mut unknown = false;
     for c in 0..count {
         if !cx.cyclic(g, c) { continue; }
         if !cx.decided(c) {
             msg.stat.as_mut_slice()[c] = M_UNKNOWN;
-            if surely_error(g, ds, cx.members(c)) { stop = true; } else { unknown = true; }
+            if surely_error(g, ds, cx.members(c)) { stop = true; }
             continue;
         }
         let (s, code, prim, start) = cycle_diag(&mut scratch, g, &cx, c, &nms, &mut buf, &mut sc);
@@ -386,7 +385,7 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
         if !leads(g, &cx, &msg, &rv, lv.as_slice(), c) { continue; }
         let _ = cycle_diag(d, g, &cx, c, &nms, &mut buf, &mut sc);
     }
-    let fx = if stop then FX_STOP else if unknown then FX_UNKNOWN else FX_REPORT;
+    let fx = if stop then FX_STOP else FX_REPORT;
     if g.truncated { return fx; }
     // E1411 is per non-generic `rec fn` declaration: none if any instance node recurses or is undecided.
     let nd = ds.decls();
