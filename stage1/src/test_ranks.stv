@@ -448,7 +448,9 @@ test fn end_to_end_pipeline_ranks_and_borrow_parity() {
     debug.assert(c_vg_bld == 1 && test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E0108\"") && !test_kit.has(j_vg_bld.as_slice(), "\"code\":\"E1405\""), "build mode reports E0108 and skips ranks when root binary lacks fn main");
 
     let (c_once, j_once) = full_check_disk(prefix, "tests/conformance/effects/fn_value_writes/once_ptr_store.stv", true);
-    debug.assert(c_once == 0 && !test_kit.has(j_once.as_slice(), "\"code\":\"E1405\""), "unmarked indirect Once cycle skips cascading E1405");
+    let once_worded = c_once == 1 && test_kit.has(j_once.as_slice(), "\"code\":\"E1402\"");
+    let once_refused = c_once == 2 && test_kit.has(j_once.as_slice(), "`recursion` is not implemented yet");
+    debug.assert((once_worded || once_refused) && !test_kit.has(j_once.as_slice(), "\"code\":\"E1405\""), "unmarked indirect Once cycle: stage0's E1402, worded or refused, and no cascading E1405");
 
     let (c_ok, j_ok) = full_check_disk(prefix, "tests/conformance/borrow/rank_ok.stv", true);
     debug.assert(c_ok == 0 && j_ok.len() == 0, "clean rank_ok.stv exits 0 with zero diagnostics");
