@@ -43,12 +43,13 @@ fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
 }
 
 test fn broken_bounds() {
-    let (d, tc, o) = run("struct Raw { pub p: *const u8 }\nfn need<T: Flat>(x: T) {}\nfn keep<T: Frozen>() {}\nfn f(r: Raw) {\n    need(r);\n    keep::<fn()>();\n}\nfn main() {}\n");
+    let (d, tc, o) = run("struct Raw { pub p: *const u8 }\nfn need<T: Flat>(x: T) {}\nfn keep<T: Frozen>() {}\nfn f(r: Raw) {\n    need(r);\n}\nfn g<U>() {\n    keep::<U>();\n}\nfn main() {}\n");
     let r = test_spawn_scope.rows(&d);
-    debug.assert(r.len() == 4, "the `Flat` of `need`, the `Frozen` of `keep`");
-    debug.assert(r.as_slice()[0] == 1407 && r.as_slice()[1] == o.at(0, "need(r)", 0), "E1407 at the callee's name");
-    debug.assert(r.as_slice()[2] == 1410 && r.as_slice()[3] == o.at(0, "keep::<", 0), "E1410 at the callee's name");
-    debug.assert(d.rel_start.as_slice()[d.rel_hi.as_slice()[0] as usize - 1] == o.at(0, "T: Flat", 0), "the param's name as related span");
+    debug.assert(r.len() == 4, "the `Flat` of `need`, the `Frozen` of `keep` (a param without the bound)");
+    debug.assert(test_spawn_scope.has(&r, 1407, o.at(0, "need(r)", 0)), "E1407 at the callee's name");
+    debug.assert(test_spawn_scope.has(&r, 1410, o.at(0, "keep::<", 0)), "E1410 at the callee's name");
+    let i: usize = if d.code.as_slice()[0] == 1407 then 0 else 1;
+    debug.assert(d.rel_start.as_slice()[d.rel_hi.as_slice()[i] as usize - 1] == o.at(0, "T: Flat", 0), "the param's name as related span");
     debug.assert(test_unsafety.flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "a body with a report has an error");
 }
 

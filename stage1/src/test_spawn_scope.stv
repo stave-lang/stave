@@ -48,6 +48,16 @@ pub fn rows(d: &diag.Diags) -> vec.Vec<u32> {
     return out;
 }
 
+// Whether rows r (`rows`) hold code at offset off.
+pub fn has(r: &vec.Vec<u32>, code: u32, off: u32) -> bool {
+    let mut i: usize = 0;
+    while i + 1 < r.len() {
+        if r.as_slice()[i] == code && r.as_slice()[i + 1] == off { return true; }
+        i = i + 2;
+    }
+    return false;
+}
+
 test fn outside_scope() {
     let (d, tc, o) = run("fn f() {\n    loop {\n        spawn {}\n        break;\n    }\n}\nfn g() {\n    scope {\n        spawn {}\n        scope { spawn {} }\n    }\n}\nfn main() {}\n");
     let r = rows(&d);
@@ -61,8 +71,8 @@ test fn closure_boundary() {
     let (d, _, o) = run("fn f() {\n    scope {\n        let c = fn() { spawn {} };\n        c();\n    }\n}\nfn g() {\n    let c = fn() { spawn {} };\n    c();\n}\nfn h() {\n    let c = fn() { scope { spawn {} } };\n    c();\n}\nfn main() {}\n");
     let r = rows(&d);
     debug.assert(r.len() == 4, "the spawns of `f` and `g`");
-    debug.assert(r.as_slice()[0] == 808 && r.as_slice()[1] == o.at(0, "spawn {} };\n        c()", 0), "a closure inside a `scope`: E0808");
-    debug.assert(r.as_slice()[2] == 801 && r.as_slice()[3] == o.at(0, "spawn {} };\n    c();\n}\nfn h", 0), "a closure outside every `scope`: E0801");
+    debug.assert(has(&r, 808, o.at(0, "spawn {} };\n        c()", 0)), "a closure inside a `scope`: E0808");
+    debug.assert(has(&r, 801, o.at(0, "spawn {} };\n    c();\n}\nfn h", 0)), "a closure outside every `scope`: E0801");
 }
 
 test fn nested_closures() {
