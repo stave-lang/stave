@@ -130,12 +130,17 @@ prints no text and writes no FILE. The command line is stage0's for `ir emit`: `
 FLAG ``, any other `unknown flag`, a second ROOT `unexpected argument`, all exit 2, messages
 prefixed `stage1:`. The targets are those of `stage1 build`; an `aarch64-*` target is lowered as
 `stage1 check` lowers it (no code is generated). The gate `tools/ci-step/run.sh stage1-be-gate
-stack` compares the text with `stave ir emit`'s per corpus root and target in debug (release for
-every fourth root): byte for byte, and apart the gate form and the stack section. It fails on a
-gate-form difference, on a malformed stack section, and on a `runstack` / `truncated` line or a set
-of `nodes` keys unlike stage0's outside its list of known texts; it also runs the roots stage0
-rejects that stage1 accepts or does not lower (`be-gate/emit-rejects.txt`) and fails when their
-statuses change.
+stack` compares the text with `stave ir emit`'s per corpus root and target in debug, and in release
+for every fourth root in the corpus order (paths in byte order, whatever the locale): byte for
+byte, and apart the gate form and the stack section. It fails on a gate-form difference; on a stack
+section whose `node` lines are not numbered 0, 1, .. or whose `edge` ends or `nodes` row entries
+name no node; on a `runstack` / `truncated` line or a sequence of `nodes` keys (in fn order) unlike
+stage0's; and on a stack section from which `stave ir build` does not build the bytes it builds
+from stage0's text. Each of the last two admits a capped list of known jobs, and a listed job that
+became equal or is not compared fails. A program stage0 compiles that stage1 refuses because the
+IR verifier rejects its lowered module fails, and the count of other exit-2 jobs is exact. The gate
+also runs the roots stage0 rejects that stage1 accepts or does not lower
+(`be-gate/emit-rejects.txt`, capped) and fails when a root's set of statuses other than 1 changes.
 
 **`stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]`**
 (the stage1 binary's package and single-file compiler drivers, run directly; `PATH` defaults to

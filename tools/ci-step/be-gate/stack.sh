@@ -242,33 +242,42 @@ fi
 
 # Part `emit`: `stage1 ir emit` (stage1/src/ir_emit.stv; the stack section from lw_stack) against
 # stage0's `ir emit` texts of the corpus above. Jobs (root, target, mode) stage0 compiles (emit.exit
-# 0): every debug job, and the release job of every root whose index (jobs.txt, first field) is a
-# multiple of emt_release_every (release lowering differs from debug in few places). Stage1 writes
-# TARGET-MODE/s1.txt next to stage0's text (debug ir.txt, release emit.txt).
+# 0): every debug job, and the release job of every root whose index (jobs.txt, first field; the
+# order of corpus_roots, byte order whatever the locale) is a multiple of emt_release_every.
+# Stage1 writes TARGET-MODE/s1.txt next to stage0's text (debug ir.txt, release emit.txt).
 # Stage1 exit 0: the texts are compared byte for byte, and apart
 #   - the gate form (every line but the stack section's): a difference fails;
-#   - the stack section (`runstack`, `truncated`, `node`, `edge`, `nodes` lines), without a node
-#     mapping: stage1's must be well formed (`node` lines numbered 0, 1, ..; every `edge` end and
-#     `nodes` row entry a node), else the gate fails; its `runstack` / `truncated` lines and the
-#     keys of its `nodes` rows (the fns that have a row, in order) must equal stage0's, else the
-#     gate fails unless the job is on emt_known_sec (a listed job that became equal fails too:
-#     the list only shrinks); texts whose node count equals stage0's may not drop below
-#     emt_min_same_nodes, texts equal as a whole below emt_min_equal.
-# Stage1 exit 2 (a program stage1 does not lower yet) is counted with its reason, at most
-# emt_max_unlowered; any other status fails.
-# Jobs stage0 refuses (emit.exit 1 or 2) run only for the roots of be-gate/emit-rejects.txt: the
-# programs stage0 rejects that stage1 accepts (exit 0: a check stage1's front end lacks) or does not
-# lower (exit 2), each with the set of statuses other than 1 stage1 gives over the root's refused
-# jobs. That set must equal the listed one (an empty set means the root is fixed: remove it); exit
-# 3 or a status outside 0..3 fails.
+#   - the stack section (`runstack`, `truncated`, `node`, `edge`, `nodes` lines):
+#     - its meaning: stage0's `ir build` of stage1's text must succeed and give the bytes stage0's
+#       `ir build` gives for stage0's text (where stage0's own text does not build, stage1's must
+#       fail alike: same status and message); a difference fails unless the job is on
+#       emt_known_elf;
+#     - without a node mapping: `node` lines numbered 0, 1, .. and every `edge` end and `nodes`
+#       row entry below the node count (else "malformed", which fails); the `runstack` /
+#       `truncated` lines and the sequence of `nodes` row keys (the fns that have a row, in fn
+#       order) equal to stage0's, else the gate fails unless the job is on emt_known_sec;
+#     texts whose node count equals stage0's may not drop below emt_min_same_nodes, texts equal as
+#     a whole below emt_min_equal.
+#   The known lists only shrink: a listed job that became equal, a listed job the part does not
+#   compare (a missing root, an unsampled mode), or a list longer than its cap fails.
+# Stage1 exit 2 (a program stage1 does not lower yet) is counted with its reason, exactly
+# emt_unlowered of them; a refusal because the IR verifier rejects the lowered module fails (stage0
+# compiled the program, so nothing a front end checks is missing). Any other status fails.
+# Jobs stage0 refuses (emit.exit 1 or 2) run only for the roots of be-gate/emit-rejects.txt (at most
+# emt_max_rejects): the programs stage0 rejects that stage1 accepts (exit 0: a check stage1's front
+# end lacks) or does not lower (exit 2), each with the set of statuses other than 1 stage1 gives over
+# the root's refused jobs. That set must equal the listed one (an empty set means the root is fixed
+# or missing: remove it); exit 3 or a status outside 0..3 fails.
 emt_min_compared=1336
 emt_min_gate_equal=1336
 emt_min_equal=0
 emt_min_same_nodes=0
-emt_max_unlowered=2
+emt_unlowered=2
 emt_release_every=4
+emt_max_rejects=48
 # jobs whose stack section differs from stage0's in `runstack` / `truncated` or in the `nodes`
 # keys: ROOT TARGET MODE
+emt_max_known_sec=16
 emt_known_sec='
 tests/conformance/dispatch/run_generic_needs.stv aarch64-linux debug
 tests/conformance/dispatch/run_generic_needs.stv x86_64-linux debug
@@ -287,29 +296,36 @@ tests/conformance/types/frozen_accept.stv x86_64-linux debug
 tests/conformance/types/static_mutex_once.stv aarch64-linux debug
 tests/conformance/types/static_mutex_once.stv x86_64-linux debug
 '
+# jobs whose stage1 text builds to other bytes than stage0's: ROOT TARGET MODE
+emt_max_known_elf=3
+emt_known_elf='
+tests/conformance/types/frozen_accept.stv aarch64-linux debug
+tests/conformance/types/frozen_accept.stv x86_64-linux debug
+tests/conformance/types/static_mutex_once.stv aarch64-linux debug
+'
 be_stage1
 emt_t0=$(date +%s)
 # CPU seconds of the children this shell has waited for (`times` runs in this shell, not a subshell)
 emt_cpu() { awk 'END { s = 0; for (i = 1; i <= 2; i++) { split($i, a, "m"); s += a[1] * 60 + a[2] } printf "%d", s }' "$1"; }
 times > "$stk_dir/emit-times0.txt"
-# per job: STATUS TARGET MODE X0 X1 ROOT SEC SAME_NODES | first stderr line
+# per job: STATUS TARGET MODE X0 X1 ROOT SEC SAME_NODES ELF | first stderr line
 xargs -P "$(nproc)" -L 1 sh -c '
-  s1="$0"; root_dir="$1"; w="$2"; every="$3"; n="$4"; t="$5"; m="$6"; root="$7"
+  s1="$0"; root_dir="$1"; w="$2"; every="$3"; s0="$4"; n="$5"; t="$6"; m="$7"; root="$8"
   d="$w/$n/$t-$m"
   rel="${root#"$root_dir"/}"
   x0=$(cat "$d/emit.exit" 2>/dev/null || echo none)
   case "$x0" in
     0) ;;
-    1 | 2) echo "SKIP $t $m $x0 - $rel - - |"; exit 0 ;;
-    *) echo "OTHER $t $m $x0 - $rel - - | no stage0 status"; exit 0 ;;
+    1 | 2) echo "SKIP $t $m $x0 - $rel - - - |"; exit 0 ;;
+    *) echo "OTHER $t $m $x0 - $rel - - - | no stage0 status"; exit 0 ;;
   esac
-  if [ "$m" = release ] && [ $((n % every)) != 0 ]; then echo "SAMPLE $t $m $x0 - $rel - - |"; exit 0; fi
+  if [ "$m" = release ] && [ $((n % every)) != 0 ]; then echo "SAMPLE $t $m $x0 - $rel - - - |"; exit 0; fi
   if [ "$m" = debug ]; then t0="$d/ir.txt"; r=""; else t0="$d/emit.txt"; r="--release"; fi
   rm -f "$d/s1.txt"
   x1=0
   timeout 300 "$s1" ir emit "$root" $r --target "$t" -o "$d/s1.txt" > /dev/null 2> "$d/s1.err" || x1=$?
   why=$(head -n 1 "$d/s1.err" | cut -c1-160)
-  sec=-; same=-
+  sec=-; same=-; elf=-
   c=OTHER
   case "$x1" in
     0)
@@ -337,6 +353,20 @@ xargs -P "$(nproc)" -L 1 sh -c '
           sec=${f%,}; [ -n "$sec" ] || sec=-
           same=0; [ "$(sed -n 3p "$d/q0")" = "$(sed -n 3p "$d/q1")" ] && same=1
           rm -f "$d/q0" "$d/q1"
+          # the meaning of the section: what stage0 builds from each text
+          a=0; timeout 300 "$s0" ir build "$t0" -o "$d/e0.elf" > /dev/null 2> "$d/e0.err" || a=$?
+          b=0; timeout 300 "$s0" ir build "$d/s1.txt" -o "$d/e1.elf" > /dev/null 2> "$d/e1.err" || b=$?
+          if [ "$a$b" = 00 ]; then
+            if cmp -s "$d/e0.elf" "$d/e1.elf"; then elf=eq; else elf=diff; fi
+          elif [ "$a" = 0 ]; then elf=s1fail
+          elif [ "$b" = 0 ]; then elf=s1only
+          else
+            grep -v "^compiled " "$d/e0.err" | sed "s|$t0|TEXT|g" > "$d/e0.n"
+            grep -v "^compiled " "$d/e1.err" | sed "s|$d/s1.txt|TEXT|g" > "$d/e1.n"
+            if [ "$a" = "$b" ] && cmp -s "$d/e0.n" "$d/e1.n"; then elf=unbuilt; else elf=unbuiltdiff; fi
+            rm -f "$d/e0.n" "$d/e1.n"
+          fi
+          rm -f "$d/e0.elf" "$d/e1.elf"
         else
           same=1
         fi
@@ -344,7 +374,7 @@ xargs -P "$(nproc)" -L 1 sh -c '
       fi ;;
     2) c=UNLOWERED ;;
   esac
-  echo "$c $t $m $x0 $x1 $rel $sec $same | $why"' "$STAGE1" "$ROOT" "$stk_w" "$emt_release_every" < "$stk_dir/jobs.txt" > "$stk_dir/emit.txt"
+  echo "$c $t $m $x0 $x1 $rel $sec $same $elf | $why"' "$STAGE1" "$ROOT" "$stk_w" "$emt_release_every" "$S0" < "$stk_dir/jobs.txt" > "$stk_dir/emit.txt"
 # the listed roots' jobs stage0 refuses
 emt_rej_list="$ROOT/tools/ci-step/be-gate/emit-rejects.txt"
 grep -v '^#' "$emt_rej_list" | awk 'NF { print $1 }' > "$stk_dir/emit-rej-roots.txt"
@@ -392,22 +422,38 @@ if [ "$((emt_gate + emt_both + emt_oth))" != 0 ]; then
   grep '^GATE \|^BOTH \|^OTHER ' "$stk_dir/emit.txt" | head -n 30
   fail=1
 fi
-# the stack section, mapping-free
+# the stack section: lines without a node mapping, and the bytes stage0 builds from it. Each list
+# entry must name a compared job (else STALE).
 printf '%s\n' "$emt_known_sec" | awk 'NF == 3' > "$stk_dir/emit-known.txt"
+printf '%s\n' "$emt_known_elf" | awk 'NF == 3' > "$stk_dir/emit-known-elf.txt"
 awk 'FILENAME == ARGV[1] { known[$1 " " $2 " " $3] = 1; next }
-  ($1 == "STACK" || $1 == "BOTH") && $7 != "-" {
+  FILENAME == ARGV[2] { kelf[$1 " " $2 " " $3] = 1; next }
+  $1 == "EQ" || $1 == "STACK" || $1 == "BOTH" {
     key = $6 " " $2 " " $3
+    if (key in known) ran[key] = 1
+    if (key in kelf) ranelf[key] = 1
     if ($7 ~ /malformed/) print "MALFORMED " $0
-    else if (key in known) { print "KNOWN " $0; seen[key] = 1 }
-    else print "NEW " $0
+    else if ($7 != "-") { if (key in known) print "KNOWN " $0; else print "NEW " $0 }
+    else if (key in known) print "FIXED " $0
+    bad = $9 == "diff" || $9 == "s1fail" || $9 == "s1only" || $9 == "unbuiltdiff"
+    if (bad) { if (key in kelf) print "KNOWNELF " $0; else print "NEWELF " $0 }
+    else if (key in kelf) print "FIXEDELF " $0
   }
-  ($1 == "EQ" || $1 == "STACK" || $1 == "BOTH") && $7 == "-" { key = $6 " " $2 " " $3; if (key in known) print "FIXED " $0 }' \
-  "$stk_dir/emit-known.txt" "$stk_dir/emit.txt" > "$stk_dir/emit-sec.txt"
+  END {
+    for (k in known) if (!(k in ran)) print "STALE " k " (emt_known_sec: not compared)"
+    for (k in kelf) if (!(k in ranelf)) print "STALE " k " (emt_known_elf: not compared)"
+  }' "$stk_dir/emit-known.txt" "$stk_dir/emit-known-elf.txt" "$stk_dir/emit.txt" > "$stk_dir/emit-sec.txt"
 emt_sn() { grep -c "^$1 " "$stk_dir/emit-sec.txt" || true; }
-echo "stage1-be-gate: stack: emit: stack sections: $(emt_sn MALFORMED) malformed, $(emt_sn NEW) differ in runstack / truncated / nodes keys (not listed), $(emt_sn KNOWN) listed and still differ, $(emt_sn FIXED) listed and now equal ($(wc -l < "$stk_dir/emit-known.txt") listed)"
-if grep -q '^MALFORMED \|^NEW \|^FIXED ' "$stk_dir/emit-sec.txt"; then
-  echo "stage1-be-gate: stack: emit: stack sections malformed, newly different, or listed and now equal (remove from emt_known_sec):"
-  grep '^MALFORMED \|^NEW \|^FIXED ' "$stk_dir/emit-sec.txt" | head -n 30
+emt_elfn() { awk -v e="$1" '$9 == e' "$stk_dir/emit.txt" | wc -l; }
+echo "stage1-be-gate: stack: emit: stack sections: $(emt_sn MALFORMED) malformed, $(emt_sn NEW) differ in runstack / truncated / nodes keys (not listed), $(emt_sn KNOWN) listed and still differ, $(emt_sn FIXED) listed and now equal ($(wc -l < "$stk_dir/emit-known.txt") listed, cap $emt_max_known_sec)"
+echo "stage1-be-gate: stack: emit: stage0's ir build of each text: $(emt_elfn eq) same bytes, $(emt_elfn unbuilt) not built alike, $(emt_sn NEWELF) differ (not listed), $(emt_sn KNOWNELF) listed and still differ, $(emt_sn FIXEDELF) listed and now equal ($(wc -l < "$stk_dir/emit-known-elf.txt") listed, cap $emt_max_known_elf); $(emt_sn STALE) list entries not compared"
+if grep -q '^MALFORMED \|^NEW \|^FIXED \|^NEWELF \|^FIXEDELF \|^STALE ' "$stk_dir/emit-sec.txt"; then
+  echo "stage1-be-gate: stack: emit: stack sections malformed or newly different, list entries now equal or not compared (update emt_known_sec / emt_known_elf):"
+  grep '^MALFORMED \|^NEW \|^FIXED \|^NEWELF \|^FIXEDELF \|^STALE ' "$stk_dir/emit-sec.txt" | head -n 30
+  fail=1
+fi
+if [ "$(wc -l < "$stk_dir/emit-known.txt")" -gt "$emt_max_known_sec" ] || [ "$(wc -l < "$stk_dir/emit-known-elf.txt")" -gt "$emt_max_known_elf" ] || [ "$(wc -l < "$stk_dir/emit-rej-roots.txt")" -gt "$emt_max_rejects" ]; then
+  echo "stage1-be-gate: stack: emit: a known list is longer than its cap (emt_max_known_sec $emt_max_known_sec, emt_max_known_elf $emt_max_known_elf, emt_max_rejects $emt_max_rejects)"
   fail=1
 fi
 # the listed rejected roots
@@ -422,17 +468,23 @@ awk 'FILENAME == ARGV[1] { if ($0 !~ /^#/ && NF) { r = $1; $1 = ""; sub(/^ /, ""
       if (r in bad) print "REJBAD " r ":" bad[r]
     }
   }' "$emt_rej_list" "$stk_dir/emit-rej.txt" > "$stk_dir/emit-rej-check.txt"
-echo "stage1-be-gate: stack: emit: $(wc -l < "$stk_dir/emit-rej-roots.txt") listed roots stage0 rejects: $(wc -l < "$stk_dir/emit-rej.txt") jobs, $(awk '$5 == 0' "$stk_dir/emit-rej.txt" | wc -l) stage1 exit 0, $(awk '$5 == 2' "$stk_dir/emit-rej.txt" | wc -l) exit 2, $(awk '$5 == 3' "$stk_dir/emit-rej.txt" | wc -l) exit 3; $(wc -l < "$stk_dir/emit-rej-check.txt") roots off their listed statuses"
+echo "stage1-be-gate: stack: emit: $(wc -l < "$stk_dir/emit-rej-roots.txt") listed roots stage0 rejects (cap $emt_max_rejects): $(wc -l < "$stk_dir/emit-rej.txt") jobs, $(awk '$5 == 0' "$stk_dir/emit-rej.txt" | wc -l) stage1 exit 0, $(awk '$5 == 2' "$stk_dir/emit-rej.txt" | wc -l) exit 2, $(awk '$5 == 3' "$stk_dir/emit-rej.txt" | wc -l) exit 3; $(wc -l < "$stk_dir/emit-rej-check.txt") roots off their listed statuses"
 if [ -s "$stk_dir/emit-rej-check.txt" ]; then
-  cat "$stk_dir/emit-rej-check.txt" | head -n 30
+  head -n 30 "$stk_dir/emit-rej-check.txt"
   fail=1
 fi
 if [ "$emt_cmp" -lt "$emt_min_compared" ] || [ "$((emt_eq + emt_stack))" -lt "$emt_min_gate_equal" ] || [ "$emt_eq" -lt "$emt_min_equal" ] || [ "$emt_same" -lt "$emt_min_same_nodes" ]; then
   echo "stage1-be-gate: stack: emit: below a floor: $emt_cmp compared (floor $emt_min_compared), $((emt_eq + emt_stack)) equal outside the stack section (floor $emt_min_gate_equal), $emt_eq equal (floor $emt_min_equal), $emt_same with stage0's node count (floor $emt_min_same_nodes)"
   fail=1
 fi
-if [ "$emt_unl" -gt "$emt_max_unlowered" ]; then
-  echo "stage1-be-gate: stack: emit: $emt_unl programs stage1 does not lower, above the ceiling $emt_max_unlowered"
+emt_vrf=$(grep '^UNLOWERED ' "$stk_dir/emit.txt" | grep -c '| stage1: `lower` is not implemented yet for this program: IR verifier: ' || true)
+if [ "$emt_vrf" != 0 ]; then
+  echo "stage1-be-gate: stack: emit: $emt_vrf jobs stage0 compiles that stage1 refuses because the IR verifier rejects the lowered module:"
+  grep '^UNLOWERED ' "$stk_dir/emit.txt" | grep '| stage1: `lower` is not implemented yet for this program: IR verifier: ' | head -n 30
+  fail=1
+fi
+if [ "$emt_unl" != "$emt_unlowered" ]; then
+  echo "stage1-be-gate: stack: emit: $emt_unl programs stage1 does not lower, not the $emt_unlowered expected (emt_unlowered)"
   grep '^UNLOWERED ' "$stk_dir/emit.txt" | head -n 30
   fail=1
 fi
