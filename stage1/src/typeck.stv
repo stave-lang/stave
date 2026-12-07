@@ -64,6 +64,7 @@ import modules;
 import resolve;
 import sigs;
 import source;
+import static_mut;
 import tc_builtins;
 import tc_chain;
 import tc_closure;
@@ -2390,6 +2391,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         todo = next;
     }
     tc.facts_end(&sg.cx.tab, ds, tree);
+    static_mut.mark(&mut tc, ds, md, fl, tree);
     // per decl: a step of its last check other than a const named
     let mut stepped = col.filled(ds.decls(), false);
     for r in 0..tc.fx.rows() {
