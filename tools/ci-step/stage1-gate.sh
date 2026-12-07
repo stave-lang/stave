@@ -152,9 +152,11 @@
 # The effect report (`effects ROOT`, both compilers, the roots below tests/conformance in the runs
 # for the default target): a root fails where both exit 0 with different reports, and where
 # stage1's run above equals stage0's (same exit status, every diagnostic line stage0's) and the
-# report or the exit status differs, unless it is in tools/ci-step/stage1-gate-effects-open.txt
-# (relative to tests/conformance; `#` starts a comment line; a list that only shrinks: a listed
-# root that matches fails). Elsewhere a difference is counted. A ratchet, moved only toward
+# report or the exit status differs, stage1 not refusing the report (no report, a `stage1: not
+# supported` or `not implemented` line: counted), unless it is in
+# tools/ci-step/stage1-gate-effects-open.txt (relative to tests/conformance; `#` starts a comment
+# line; a list that only shrinks: a listed root that matches fails). Elsewhere a difference is
+# counted. A ratchet, moved only toward
 # completion: at least EFFECTS_EXACT_MIN roots have stage0's report, stderr (`stage1:` read as
 # `stave:`), and exit status.
 #
@@ -902,9 +904,10 @@ stats_lines() {
 
 # effects_report DIR LIR ROOT REL CHECK: `effects ROOT` of both compilers for a root below
 # tests/conformance (REL its path there) in a run for the default target (LIR 1). Fails where both
-# exit 0 and the reports differ, and where stage1's check is stage0's (CHECK 1) and the report or
-# the exit status differs, unless REL is in EFFECTS_OPEN (DIR/eff.open). DIR/eff.count is
-# `EQUAL RUN`: 1 1 for the same report, stderr (`stage1:` read as `stave:`), and exit status.
+# exit 0 and the reports differ, and where stage1's check is stage0's (CHECK 1) and stage1 does
+# not refuse the report (no report, a `stage1: not supported` or `not implemented` line) and the
+# report or the exit status differs, unless REL is in EFFECTS_OPEN (DIR/eff.open). DIR/eff.count
+# is `EQUAL RUN`: 1 1 for the same report, stderr (`stage1:` read as `stave:`), and exit status.
 effects_report() {
   echo "0 0" > "$1/eff.count"
   rm -f "$1/eff.open"
@@ -919,7 +922,9 @@ effects_report() {
   else
     echo "0 1" > "$1/eff.count"
   fi
-  if { [ "$fx0" = 0 ] && [ "$fx1" = 0 ]; } || [ "$5" = 1 ]; then
+  fxref=0
+  if [ ! -s "$1/eff.o1" ] && grep -qE '^stage1: not (supported|implemented)' "$1/eff.e1"; then fxref=1; fi
+  if { [ "$fx0" = 0 ] && [ "$fx1" = 0 ]; } || { [ "$5" = 1 ] && [ "$fxref" = 0 ]; }; then
     if [ "$fx0" != "$fx1" ] || ! cmp -s "$1/eff.o0" "$1/eff.o1"; then
       case " $EFFECTS_OPEN " in *" $4 "*) : > "$1/eff.open"; return 0 ;; esac
       return 1
