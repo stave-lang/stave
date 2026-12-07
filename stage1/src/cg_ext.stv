@@ -1,6 +1,7 @@
-// Effect-oriented metadata on top of `callgraph.Graph`: edge kinds, indirect deny-mask
-// intersections, pure-direct-call flags, sorted `(caller, tok, callee)` call triples,
-// per-instance constant-`if` decisions, fn-value coercions, and live-arm static uses.
+// Effect-oriented metadata on top of `callgraph.Graph`: edge kinds, each pair's deny (a value
+// site's is the graph's, `Graph.e_deny`; a call's none), pure-direct-call flags, sorted
+// `(caller, tok, callee)` call triples, per-instance constant-`if` decisions, fn-value
+// coercions, and live-arm static uses.
 import ast;
 import bkinds;
 import callgraph;
@@ -105,7 +106,7 @@ pub fn fn_of(g: &callgraph.Graph, n: u32) -> u32 {
 }
 
 pub fn fn_deny(tab: &types.Table, ty: u32) -> u8 {
-    return cg_flow.fn_ty_deny(tab, ty);
+    return cg_whole.fn_ty_deny(tab, ty);
 }
 
 pub fn find_fn_node(g: &callgraph.Graph, c: u32, cargs: &[u32]) -> u32 {
@@ -168,7 +169,7 @@ struct Acc {
     cl_stats: ragged.Ragged<u32>,
 }
 
-fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut inst.St, flow: &mut cg_flow.FlowState, kn: &lw_known.Known, string_ty: u32, rlo: &[u32], rows: &[u32], n: u32, acc: &mut Acc, ce: &mut CgExt) {
+fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut inst.St, kn: &lw_known.Known, string_ty: u32, rlo: &[u32], rows: &[u32], n: u32, acc: &mut Acc, ce: &mut CgExt) {
     let d = g.decl.as_slice()[n as usize] as usize;
     if d >= ix.ds.decls() { return; }
     let it = ix.ds.item.as_slice()[d];
@@ -246,19 +247,6 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
         d_owner.clear();
         d_lo.clear();
         d_hi.clear();
-    }
-
-    let mut own_params = vec.Vec::<u32>.new();
-    let mut own_self = false;
-    cg_flow.fn_param_rows(ix, g, n, &mut own_params, &mut own_self);
-    if g.entry.as_slice()[n as usize] {
-        for j in 0..own_params.len() {
-            let pr = own_params.as_slice()[j] as usize;
-            if cg_whole.is_fn_ty(tab, ix.sub(tab, st, tc.loc.as_slice()[pr])) {
-                let ps = flow.local_slot(n, pr as% u32);
-                flow.s_top.as_mut_slice()[ps as usize] = true;
-            }
-        }
     }
 
     let mut v_map = umap.Map.new();
@@ -357,12 +345,6 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
         }
     }
 
-    let mut pos = col.filled(top + 1 - lo, 0u8);
-    let mut ft_s = vec.Vec::<u32>.new();
-    let mut fr_s = vec.Vec::<u32>.new();
-    let mut fc_s = vec.Vec::<bool>.new();
-    cg_flow.scan_body_flow(g, ix, tc, st, flow, &c_map, r_lo.as_slice(), r_hi.as_slice(), r_node.as_slice(), r_up.as_slice(), d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), n, d, it, base, lo, top, pos.as_mut_slice(), &mut ft_s, &mut fr_s, &mut fc_s);
-
     let mut cl_vecs = vec.Vec::<vec.Vec<u32>>.new();
     let scope_spawn_d = kn.find("runtime.thread.scope_spawn");
     for j in 0..r_node.len() {
@@ -423,18 +405,6 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
         let dead = cg_flow.is_dead_at(d_owner.as_slice(), d_lo.as_slice(), d_hi.as_slice(), o, tok);
         let rk = ix.fx.kind.as_slice()[r];
         if rk == tc_facts.T_FIELD {
-            if !dead {
-                let (fvk, fslot) = cg_flow.classify_field(ix, flow, ix.fx.decl.as_slice()[r], ix.fx.idx.as_slice()[r]);
-                if fvk == cg_flow.VK_SLOT {
-                    let i = search.lower_bound(ft_s.as_slice(), tok);
-                    let mut harmless = false;
-                    if i < ft_s.len() && ft_s.as_slice()[i] == tok {
-                        let pr = fr_s.as_slice()[i] as usize;
-                        harmless = fc_s.as_slice()[i] || (tok + 1 == tree.tok_end.as_slice()[pr] && pos.as_slice()[pr - lo] != 0);
-                    }
-                    if !harmless { flow.s_top.as_mut_slice()[fslot as usize] = true; }
-                }
-            }
             continue;
         }
         if rk == tc_facts.T_GLOBAL {
@@ -456,6 +426,7 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
             }
             continue;
         }
+        // a call through a fn value: its edges are the graph's value-site edges
         if rk == tc_facts.T_FN_VALUE {
             continue;
         }
@@ -606,8 +577,6 @@ pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &fil
     let mut st = inst.St.new(sg.cx.tab.len(), ds);
     let kn = lw_known.build(fl, md, ds, nm, tc);
     let string_ty = cg_whole.string_adt_ty(sg, kn.string_new);
-    let ts = cg_flow.build_table_sigs(g, &ix, &mut st);
-    let mut flow = cg_flow.FlowState.new(ds);
 
     let nd = ds.decls();
     let mut rlo = col.filled(nd + 1, 0u32);
@@ -655,7 +624,7 @@ pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &fil
             acc.fn_stats.clear();
             acc.cl_nodes.clear();
             acc.cl_stats = ragged.Ragged::<u32>.new();
-            scan_fn_body(g, &ix, tc, &mut st, &mut flow, &kn, string_ty, rlo.as_slice(), rows.as_slice(), u as% u32, &mut acc, &mut ce);
+            scan_fn_body(g, &ix, tc, &mut st, &kn, string_ty, rlo.as_slice(), rows.as_slice(), u as% u32, &mut acc, &mut ce);
             stat_vecs.as_mut_slice()[u].extend_from_slice(acc.fn_stats.as_slice());
             for ci in 0..acc.cl_nodes.len() {
                 let cn = acc.cl_nodes.as_slice()[ci] as usize;
@@ -665,10 +634,15 @@ pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &fil
         taken_rows.push_row(acc.taken.as_slice());
     }
 
-    cg_flow.finish_flow_sites(g, &sg.cx.tab, &ts, &mut flow, &mut acc.calls);
-    for i in 0..flow.ie_src.len() {
-        acc.raw.push_at(flow.ie_src.as_slice()[i], flow.ie_to.as_slice()[i], EK_INDIRECT, NONE, flow.ie_deny.as_slice()[i], flow.ie_live.as_slice()[i], flow.ie_tok.as_slice()[i]);
+    // value-site edges, their deny and calls triples as the graph decided them
+    for u in 0..nn {
+        for ei in g.lo.as_slice()[u] as usize..g.lo.as_slice()[u + 1] as usize {
+            if g.e_value.as_slice()[ei] {
+                acc.raw.push_at(u as% u32, g.to.as_slice()[ei], EK_INDIRECT, NONE, g.e_deny.as_slice()[ei], true, g.site.as_slice()[ei]);
+            }
+        }
     }
+    acc.calls.extend_from_slice(g.value_calls.as_slice());
     let sorted_raw = sort_raw_by_tok(&acc.raw);
 
     let mut used = ragged.Ragged::<u32>.new();

@@ -490,6 +490,9 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         plain: vec.Vec::<bool>.new(),
         sure_fn: vec.Vec::<bool>.new(),
         e_spawn: vec.Vec::<bool>.new(),
+        e_value: vec.Vec::<bool>.new(),
+        e_deny: vec.Vec::<u8>.new(),
+        value_calls: vec.Vec::<(u32, u32, u32)>.new(),
         x86: true,
         whole: true,
         why: callgraph.W_NONE,
@@ -516,10 +519,14 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
             g.to.push((i + 1) as% u32);
             g.site.push(i as% u32);
             g.e_spawn.push(false);
+            g.e_value.push(false);
+            g.e_deny.push(0);
         } else if closed {
             g.to.push(0);
             g.site.push(i as% u32);
             g.e_spawn.push(false);
+            g.e_value.push(false);
+            g.e_deny.push(0);
         }
     }
     g.lo.push(g.to.len() as% u32);

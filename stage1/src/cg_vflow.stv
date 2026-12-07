@@ -69,13 +69,17 @@ pub struct Fl {
     pub c_node: vec.Vec<u32>,
     pub p_from: vec.Vec<u32>,
     pub p_to: vec.Vec<u32>,
-    // value-call sites: owner node, site token, key, callee source and its value
+    // value-call sites: owner node, site token, key, callee source and its value; a call through
+    // the value (else a value passed to a built-in method or a call no row stands for); the deny
+    // bits of the value's fn type; the token its calls triple names
     pub s_from: vec.Vec<u32>,
     pub s_site: vec.Vec<u32>,
     pub s_key: vec.Vec<u32>,
     pub s_src: vec.Vec<u8>,
     pub s_val: vec.Vec<u32>,
     pub s_full: vec.Vec<bool>,
+    pub s_deny: vec.Vec<u8>,
+    pub s_tok: vec.Vec<u32>,
     pub sa_lo: vec.Vec<u32>,
     pub sa_n: vec.Vec<u32>,
     pub sa_idx: vec.Vec<u32>,
@@ -134,6 +138,8 @@ pub fn flow_new() -> Fl {
         s_src: vec.Vec::<u8>.new(),
         s_val: vec.Vec::<u32>.new(),
         s_full: vec.Vec::<bool>.new(),
+        s_deny: vec.Vec::<u8>.new(),
+        s_tok: vec.Vec::<u32>.new(),
         sa_lo: vec.Vec::<u32>.new(),
         sa_n: vec.Vec::<u32>.new(),
         sa_idx: vec.Vec::<u32>.new(),
@@ -977,6 +983,8 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
             fl.s_src.push(s2);
             fl.s_val.push(v2);
             fl.s_full.push(true);
+            fl.s_deny.push(cg_whole.fn_ty_deny(tab, fty));
+            fl.s_tok.push(lp);
             fl.sa_lo.push(sa_lo);
             fl.sa_n.push(sa_n);
             continue;
@@ -1008,6 +1016,8 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
                 fl.s_src.push(as2);
                 fl.s_val.push(av2);
                 fl.s_full.push(false);
+                fl.s_deny.push(cg_whole.fn_ty_deny(tab, ft));
+                fl.s_tok.push(usite);
                 fl.sa_lo.push(0);
                 fl.sa_n.push(0);
             }
