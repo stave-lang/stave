@@ -830,6 +830,11 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         err_buf.extend_from_slice(shown.as_slice());
     }
     let observed = observe(&d, rows.as_slice(), &ft, set);
+    // a refused report is said after the errors, which keep their exit code
+    if cli.effects && has_errs && lir_state == lw.S_REFUSED {
+        let msg = text.string_of(lir_msg.as_slice());
+        err_buf.extend_from_slice(f"stage1: not supported: {msg}\n".as_bytes());
+    }
     let diags_dump = if cli.wants(D_DIAGS) then Option.Some(dump.diags(&d, rows.as_slice(), &ft, set)) else Option.None;
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();

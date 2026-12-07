@@ -2,6 +2,7 @@
 // stage1's checker: the program is checked as `stage1 check` does, and the effect sets the pass
 // stored are printed per fn and closure of the program's own packages (`effects_report`).
 import build_cmd;
+import dup_cmd;
 import effects_report;
 import files;
 import fmt_cmd;
@@ -123,7 +124,8 @@ pub fn run() -> i32 {
         }
     }
     let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
-    match loops_cmd.target_of("x86_64-linux") {
+    // stage0's `effects` checks for the host's baseline target
+    match loops_cmd.target_of(dup_cmd.host_target_name()) {
         Option.Some(t) => { target = t; }
         Option.None => { return fmt_cmd.internal_error("effects: no host target"); }
     }
