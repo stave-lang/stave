@@ -407,10 +407,12 @@ impl Builder {
 
     // ---------- kinds ----------
 
-    // The kind bits of type ty in the body's environment. A type without an answer refuses the
-    // body; no type at all answers as stage0 does (Copy, no drop glue, an origin set).
+    // The kind bits of type ty in the body's environment. The error type (a signature type the
+    // checker rejected) answers as stage0's unknown types do: Copy, no drop glue, an origin set.
+    // A type the checker left undecided, or none, refuses the body.
     pub fn bits(&mut self, x: &In, ty: u32) -> u16 {
-        if ty == NONE || ty == UNK || ty == ERR {
+        if ty == ERR { return bkinds.B_KNOWN | bkinds.B_COPY | bkinds.B_REF; }
+        if ty == NONE || ty == UNK {
             self.unknown(mir.Q_TYPE);
             return bkinds.B_KNOWN | bkinds.B_COPY | bkinds.B_REF;
         }
