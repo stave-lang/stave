@@ -172,7 +172,7 @@ MIR_RUNS_UNKNOWN_PPM=0
 FLOW_EXACT_MIN=1235
 BORROW_EXACT_MIN=1244
 LIR_UNMATCHED_PPM=12000
-LIR_EQUAL_MIN=84736
+LIR_EQUAL_MIN=84752
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
