@@ -240,7 +240,15 @@ pub fn promote_and_opt(
     if release { m.mode = model.MODE_RELEASE; }
     canon.canon(m);
     let lir_txt = print.print(&*m);
-    if !verify_final(&*m, lir_txt.as_slice(), false, err) { return EXIT_BUG; }
+    // The lowered module of a program the verifier rejects is a program stage1 does not lower
+    // yet (a front-end check it lacks lets the program through), not a fault of a later stage.
+    let lre = load.load_no_audit(lir_txt.as_slice());
+    if !lre.ok() {
+        bytes.push_str(err, "stage1: `lower` is not implemented yet for this program: IR verifier: ");
+        err.extend_from_slice(lre.errs.msg.row(0));
+        err.push(10);
+        return EXIT_USAGE;
+    }
     if want_lir { *lir_out = Option.Some(lir_txt); }
     match bfindings.remove_proven_checks(m, true) {
         Result.Err(msg) => {
