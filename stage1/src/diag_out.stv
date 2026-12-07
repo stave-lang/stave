@@ -6,7 +6,8 @@
 //     edit src/a.stv:3:5 (1 byte): ""
 //
 // and one JSON object per line (contracts/diagnostics.schema.json). Line and column count bytes
-// from 1; lines end at `\n` only. stage0's advisory `help` is not printed.
+// from 1; lines end at `\n` only. The advisory `help` (`diag.Diags.help`) ends a diagnostic, human
+// (`  help: ..`) or JSON (`"help":".."`); `render_plain` leaves it out, as the `diags` dump does.
 import diag;
 import diag_reg;
 import files;
@@ -165,6 +166,8 @@ struct Parts {
     has_fix: bool,
     fix_text: vec.Vec<u8>,
     applicability: u8,
+    has_help: bool,
+    help_text: vec.Vec<u8>,
     ed_file: vec.Vec<u32>,
     ed_start: vec.Vec<u32>,
     ed_size: vec.Vec<u32>,
@@ -182,6 +185,8 @@ impl Parts {
             has_fix: false,
             fix_text: vec.Vec::<u8>.new(),
             applicability: 0,
+            has_help: false,
+            help_text: vec.Vec::<u8>.new(),
             ed_file: vec.Vec::<u32>.new(),
             ed_start: vec.Vec::<u32>.new(),
             ed_size: vec.Vec::<u32>.new(),
@@ -196,6 +201,7 @@ impl Parts {
         self.rel_size.clear();
         self.rel_text = diag_reg.Strs.new();
         self.fix_text.clear();
+        self.help_text.clear();
         self.ed_file.clear();
         self.ed_start.clear();
         self.ed_size.clear();
@@ -204,8 +210,9 @@ impl Parts {
 
     // Expands diagnostic i. A template at "primary" prints at the primary span; at a role, once
     // per span supplied for it, in supply order.
-    fn fill(&mut self, d: &diag.Diags, i: usize) {
+    fn fill(&mut self, d: &diag.Diags, i: usize, with_help: bool) {
         self.clear();
+        self.has_help = with_help && d.help(i, &mut self.help_text);
         let reg = &d.reg;
         let shape = d.shape.as_slice()[i] as usize;
         d.message(i, &mut self.msg);
@@ -322,18 +329,24 @@ impl Printer {
             out.extend_from_slice(p.rel_text.get(k));
             out.push(10);
         }
-        if !p.has_fix { return; }
-        push_str(out, "  fix: ");
-        out.extend_from_slice(p.fix_text.as_slice());
-        out.push(10);
-        for k in 0..p.ed_file.len() {
-            push_str(out, "  edit ");
-            self.push_loc(out, ft, p.ed_file.as_slice()[k], p.ed_start.as_slice()[k]);
-            push_str(out, " (");
-            text.push_u32(out, p.ed_size.as_slice()[k]);
-            let unit = if p.ed_size.as_slice()[k] == 1 then " byte): " else " bytes): ";
-            push_str(out, unit);
-            push_json_string(out, p.ed_text.get(k));
+        if p.has_fix {
+            push_str(out, "  fix: ");
+            out.extend_from_slice(p.fix_text.as_slice());
+            out.push(10);
+            for k in 0..p.ed_file.len() {
+                push_str(out, "  edit ");
+                self.push_loc(out, ft, p.ed_file.as_slice()[k], p.ed_start.as_slice()[k]);
+                push_str(out, " (");
+                text.push_u32(out, p.ed_size.as_slice()[k]);
+                let unit = if p.ed_size.as_slice()[k] == 1 then " byte): " else " bytes): ";
+                push_str(out, unit);
+                push_json_string(out, p.ed_text.get(k));
+                out.push(10);
+            }
+        }
+        if p.has_help {
+            push_str(out, "  help: ");
+            out.extend_from_slice(p.help_text.as_slice());
             out.push(10);
         }
     }
@@ -382,18 +395,31 @@ impl Printer {
             }
             push_str(out, "]}");
         }
+        if p.has_help {
+            push_str(out, ",\"help\":");
+            push_json_string(out, p.help_text.as_slice());
+        }
         push_str(out, "}\n");
     }
 }
 
 // The listed rows of d (`d.order`) as human text, or as JSON lines.
 pub fn render(d: &diag.Diags, rows: &[u32], ft: &FileTable, set: &source.SourceSet, json: bool) -> vec.Vec<u8> {
+    return render_with(d, rows, ft, set, json, true);
+}
+
+// `render` without the advisory `help` line or key.
+pub fn render_plain(d: &diag.Diags, rows: &[u32], ft: &FileTable, set: &source.SourceSet, json: bool) -> vec.Vec<u8> {
+    return render_with(d, rows, ft, set, json, false);
+}
+
+fn render_with(d: &diag.Diags, rows: &[u32], ft: &FileTable, set: &source.SourceSet, json: bool, with_help: bool) -> vec.Vec<u8> {
     let pr = Printer.{ lines: Lines.build(d, set, ft) };
     let mut out = vec.Vec::<u8>.new();
     let mut p = Parts.new();
     for k in 0..rows.len() {
         let i = rows[k] as usize;
-        p.fill(d, i);
+        p.fill(d, i, with_help);
         if json {
             pr.json(&mut out, d, ft, i, &p);
         } else {

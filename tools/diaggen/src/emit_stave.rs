@@ -24,10 +24,10 @@ const LAYOUT: &str = "\
 //   SHAPE_*  the shapes of each code: the base (case \"\") first, then the cases by name, each
 //            complete. SHAPE_HAS_FIX false: no fix (SHAPE_FIX is then \"\").
 //            SHAPE_FIX_APPLICABILITY: 0 exact, 1 maybe, 2 placeholder (also without a fix).
+//            SHAPE_HELP: the advisory `help` template, \"\" for a shape without one (a help
+//            is never empty). It prints only when every hole it names is given.
 //   LABEL_*  labels of each shape, in print order; LABEL_AT is \"primary\" or a role.
 //   EDIT_*   fix edits of each shape.
-// The advisory `help` templates are stage0's alone and not here; the holes and cases they use
-// are listed like any other.
 // Templates: {hole} inserts a hole's value; {{ and }} are literal braces.
 ";
 
@@ -125,6 +125,7 @@ pub fn emit(reg: &Registry) -> String {
     let (mut hole_name, mut hole_kind, mut choice_first, mut choice_text) = (vec![], vec![], vec![], vec![]);
     let (mut shape_case, mut shape_message, mut shape_has_fix, mut shape_fix) =
         (vec![], vec![], vec![], vec![]);
+    let mut shape_help = vec![];
     let mut shape_applicability = vec![];
     let (mut label_first, mut label_at, mut label_text) = (vec![], vec![], vec![]);
     let (mut edit_first, mut edit_at, mut edit_replacement) = (vec![], vec![], vec![]);
@@ -160,6 +161,7 @@ pub fn emit(reg: &Registry) -> String {
             shape_fix.push((raw(desc), tag.clone()));
             let app = s.fix.as_ref().map_or(Applicability::Placeholder, |f| f.applicability);
             shape_applicability.push((applicability_id(app).to_string(), tag.clone()));
+            shape_help.push((raw(s.help.as_deref().unwrap_or("")), tag.clone()));
             label_first.push((label_at.len().to_string(), tag.clone()));
             for l in &s.labels {
                 label_at.push((raw(&l.at), tag.clone()));
@@ -203,6 +205,7 @@ pub fn emit(reg: &Registry) -> String {
     array(&mut o, "SHAPE_HAS_FIX", "bool", &shape_has_fix);
     strings(&mut o, "SHAPE_FIX", &shape_fix);
     array(&mut o, "SHAPE_FIX_APPLICABILITY", "u8", &shape_applicability);
+    strings(&mut o, "SHAPE_HELP", &shape_help);
     array(&mut o, "SHAPE_LABEL_FIRST", "u32", &label_first);
     strings(&mut o, "LABEL_AT", &label_at);
     strings(&mut o, "LABEL_TEXT", &label_text);

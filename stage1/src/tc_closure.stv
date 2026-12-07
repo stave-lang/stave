@@ -118,6 +118,7 @@ impl tc_rows.Typeck {
             let e = self.fc_node.as_slice()[i] as usize;
             let want = self.fc_want.as_slice()[i];
             let why = self.fc_why.as_slice()[i];
+            self.help_callee = self.fc_callee.as_slice()[i];
             i = i + 1;
             let v = self.resolve_at(e);
             if self.armed.as_slice()[e] && tab.tag_of(want) == types.TK_REF && v != NONE && v != UNK && !is_lit(v) && tab.tag_of(v) == types.TK_REF {
@@ -171,6 +172,8 @@ impl tc_rows.Typeck {
         self.fc_node.clear();
         self.fc_want.clear();
         self.fc_why.clear();
+        self.fc_callee.clear();
+        self.help_callee = NONE;
     }
 
     // stage0's `coerce_arms` for reference types: node row e, whose value is that of its arms,

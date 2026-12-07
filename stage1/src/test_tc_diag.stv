@@ -254,6 +254,30 @@ test fn mismatches_and_their_fixes() {
     debug.assert(fixes == 4, "`as%` for u32 to u16 and u64 to u32, unwrap for `Option<u32>` to u32, `Some` for u32 to `Option<u32>`");
 }
 
+// Every `help` of d, one per line.
+fn helps(d: &diag.Diags) -> vec.Vec<u8> {
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        if d.help(i, &mut out) { out.push(10); }
+    }
+    return out;
+}
+
+const HELP: &str = "struct S { a: u32 }\nimpl S {\n    fn get(&self) -> u8 { return 1; }\n    fn one(&self, x: u32) -> u32 { return x; }\n}\nfn mk() -> u8 { return 1; }\nfn pair() -> (u32, u32) { return (1, 2); }\nfn mks() -> S { return S.{ a: 1 }; }\nfn t(s: &S, a: u32, b: u32) {\n    let c: u32 = mk();\n    let d: u32 = (s.get());\n    let e = s.one(1, 2);\n    let (f, g) = mk();\n    let h = mks().nope;\n    let i: u32 = a.max(b);\n    let j = s.nope();\n}\nfn main() {}\n";
+
+test fn help_shows_the_declaration_of_the_call() {
+    let (d, _) = check(HELP);
+    let h = helps(&d);
+    let hs = h.as_slice();
+    debug.assert(occurrences(hs, "`main.mk` is declared `fn mk() -> u8`\n") == 2, "a value made by a call, and a pattern that does not fit it");
+    debug.assert(test_kit.has(hs, "`main.S.get` is declared `fn get(&self) -> u8`\n"), "a method named after its self type, a call in parentheses");
+    debug.assert(test_kit.has(hs, "`main.S.one` is declared `fn one(&self, x: u32) -> u32`\n"), "a miscounted call");
+    debug.assert(test_kit.has(hs, "`main.mks` is declared `fn mks() -> S`\n"), "a member of a call's result");
+    debug.assert(test_kit.has(hs, "scalars have no `max`: write `if a > b then a else b`, in parentheses where it is an operand\n"), "`max` on a scalar");
+    debug.assert(occurrences(hs, "\n") == 6, "a method that is not found on a local has none");
+}
+
 test fn break_in_a_tail_clause() {
     let (d, _) = check("fn f(xs: &[u32]) {\n    for v: u32x4 in xs {} tail scalar (z) {\n        break;\n    }\n}\nfn main() {}\n");
     let m = messages(&d);

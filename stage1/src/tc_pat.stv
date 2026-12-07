@@ -562,6 +562,7 @@ impl tc_rows.Typeck {
             }
             if found != NONE {
                 self.report(201, tc_rows.C_PENDING, lj as% u32, pt, found, NONE);
+                self.set_callee(self.help_callee);
                 self.rejected(slot);
                 return;
             }
@@ -630,6 +631,7 @@ impl tc_rows.Typeck {
     fn mismatch_pat(&mut self, tab: &types.Table, n: usize, found: u32, want: u32) {
         if want == ERR || consteval.has_error(tab, want) { return; }
         self.report(201, tc_rows.C_NO_CAST, n as% u32, want, found, NONE);
+        self.set_callee(self.help_callee);
     }
 
     // E0201 case `arity` at pattern n (want fields, got given): rejected.

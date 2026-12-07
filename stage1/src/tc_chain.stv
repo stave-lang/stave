@@ -139,10 +139,18 @@ impl tc_rows.Typeck {
         return self.fx.target(tok, self.cur_d, self.pass, kind, decl, idx, derefs, adj, blo, ty);
     }
 
-    // A call step of chain r (target row x, NONE: none) finished with value v; a trait method's
+    // A call step of chain r (target row x, NONE: none; its `)` token close) finished with value
+    // v; a declared fn or method is kept as the callee `call_of_expr` reads. A trait method's
     // `Self` is its call's last binding. A call of a `-> never` fn ends the chain's path, one
     // whose value is not decided may (`tc_rows.DV_*`).
-    fn call_done(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, r: usize, x: u32, v: u32) {
+    fn call_done(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, r: usize, x: u32, v: u32, close: u32) {
+        let mut callee = NONE;
+        if x != NONE {
+            let kd = self.fx.kind.as_slice()[x as usize];
+            if kd == tc_facts.T_FN || kd == tc_facts.T_METHOD || kd == tc_facts.T_TRAIT { callee = self.fx.decl.as_slice()[x as usize]; }
+        }
+        self.called.as_mut_slice()[r] = callee;
+        self.called_end.as_mut_slice()[r] = close;
         let w = self.resolve(v);
         let d = if w == self.t_never then tc_rows.DV_YES else if w == UNK then tc_rows.DV_UNK else tc_rows.DV_NO;
         let o = self.dv.as_slice()[r];
@@ -810,6 +818,7 @@ impl tc_rows.Typeck {
                             if v == NONE || tk(t, q) != terminals.T_L_PAREN {
                                 let bt = if self.chain.as_slice()[r] == S_TYPE then inst else recv;
                                 self.report_span(208, 0, seg, seg, r as% u32, bt, NONE, NONE);
+                                self.set_callee(self.call_ending(r as% u32, seg - 2));
                                 self.set_chain(r, S_VAL, ERR);
                                 self.pos.as_mut_slice()[r] = if tk(t, q) == terminals.T_L_PAREN && tk(t, q + 1) == terminals.T_R_PAREN then q + 2 else q;
                                 self.pend.as_mut_slice()[r] = P_TARGS;
@@ -897,7 +906,7 @@ impl tc_rows.Typeck {
                     self.set_chain(r, S_VAL, UNK);
                     if close == q + 1 {
                         let v = if b == NONE then self.call_value(sg, ds, tree, m, inst, NONE, q, r as% u32) else self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32, q);
-                        self.call_done(sg, ds, r, x, v);
+                        self.call_done(sg, ds, r, x, v, close);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
                         continue;
@@ -928,6 +937,7 @@ impl tc_rows.Typeck {
                     let col = self.fcol;
                     let a = if col then peel_refs(&sg.cx.tab, recv) else recv;
                     self.report_span(208, if col then tc_rows.C_COLUMN else 0u8, seg, seg, r as% u32, a, NONE, NONE);
+                    if !col { self.set_callee(self.call_ending(r as% u32, seg - 2)); }
                 }
                 let fd = self.fdecl;
                 if fd != NONE {
@@ -948,6 +958,7 @@ impl tc_rows.Typeck {
                 if e == ERR && recv != ERR && recv != UNK && recv != NONE && self.chain.as_slice()[r] == S_VAL && tuple_miss(&sg.cx.tab, recv) {
                     // E0208 at the index: no such element
                     self.report_span(208, 0, p + 1, p + 1, r as% u32, recv, NONE, NONE);
+                    self.set_callee(self.call_ending(r as% u32, p - 1));
                 }
                 if recv != ERR && recv != UNK && e != ERR && e != UNK {
                     let i = lit_index(consteval.tok_text(t, set, cut, self.it, p + 1, false)) as% u32;
@@ -1007,7 +1018,7 @@ impl tc_rows.Typeck {
                     let x = if inst == SELF_VAR then self.fact(p, tc_facts.T_TRAIT, m, 0, 0, 0, b, NONE) else self.fx.call.as_slice()[r];
                     if close == p + 1 {
                         let v = self.gen_call(sg, ds, tree, m, b, NONE, ch, inst, r as% u32, p);
-                        self.call_done(sg, ds, r, x, v);
+                        self.call_done(sg, ds, r, x, v, close);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
                         continue;
@@ -1040,7 +1051,7 @@ impl tc_rows.Typeck {
                     let x = if st == S_BIFN then self.fx.call.as_slice()[r] else self.fact(p, tc_facts.T_FN_VALUE, NONE, 0, 0, 0, NONE, fv);
                     if close == p + 1 {
                         let v = self.call_value(sg, ds, tree, FN_VALUE, fv, NONE, p, r as% u32);
-                        self.call_done(sg, ds, r, x, v);
+                        self.call_done(sg, ds, r, x, v, close);
                         self.set_chain(r, S_VAL, v);
                         p = close + 1;
                         continue;
@@ -1098,7 +1109,7 @@ impl tc_rows.Typeck {
                 }
                 if close == p + 1 {
                     let v = if b == NONE then self.call_value(sg, ds, tree, callee, NONE, NONE, p, r as% u32) else self.gen_call(sg, ds, tree, callee, b, NONE, ch, NONE, r as% u32, p);
-                    self.call_done(sg, ds, r, x, v);
+                    self.call_done(sg, ds, r, x, v, close);
                     self.set_chain(r, S_VAL, v);
                     p = close + 1;
                     continue;
@@ -1248,9 +1259,9 @@ impl tc_rows.Typeck {
                 // one argument, typed under the call's context; its type is the value's
                 self.old_depth = self.old_depth - 1;
                 let n = tree.kids.row(c).len();
-                let v = if n == 1 then self.nty.as_slice()[self.base + tree.kids.row(c)[0] as usize] else self.arity(sg, tree, c as% u32, NONE, r as% u32, 1, n);
+                let v = if n == 1 then self.nty.as_slice()[self.base + tree.kids.row(c)[0] as usize] else self.arity(sg, tree, c as% u32, NONE, r as% u32, 1, n, NONE);
                 let x = self.fx.call.as_slice()[c];
-                self.call_done(sg, ds, r, x, v);
+                self.call_done(sg, ds, r, x, v, self.pos.as_slice()[r] - 1);
                 self.set_chain(r, S_VAL, v);
                 return;
             }
@@ -1259,7 +1270,7 @@ impl tc_rows.Typeck {
             let ch = self.hint.as_slice()[c];
             let v = if b == NONE || callee == NONE then self.call_value(sg, ds, tree, callee, inst, c as% u32, NONE, r as% u32) else self.gen_call(sg, ds, tree, callee, b, c as% u32, ch, inst, r as% u32, NONE);
             let x = self.fx.call.as_slice()[c];
-            self.call_done(sg, ds, r, x, v);
+            self.call_done(sg, ds, r, x, v, self.pos.as_slice()[r] - 1);
             self.set_chain(r, S_VAL, v);
             return;
         }
@@ -1305,7 +1316,7 @@ impl tc_rows.Typeck {
                 v = self.gen_call(sg, ds, tree, d, b, c as% u32, ch, NONE, NONE, NONE);
             }
             let x = self.fx.call.as_slice()[c];
-            self.call_done(sg, ds, r, x, v);
+            self.call_done(sg, ds, r, x, v, NONE);
             self.set_chain(r, S_VAL, v);
         }
     }
@@ -1601,32 +1612,32 @@ impl tc_rows.Typeck {
         if callee == FN_VALUE {
             let np = sg.cx.tab.a_of(inst) as usize;
             let n = if args == NONE then 0usize else tree.kids.row(args as usize).len();
-            if n != np { return self.arity(sg, tree, args, paren, at, np, n); }
+            if n != np { return self.arity(sg, tree, args, paren, at, np, n, NONE); }
             for j in 0..n {
                 let a = self.base + tree.kids.row(args as usize)[j] as usize;
                 let p = sg.cx.tab.x(inst)[j];
-                self.coerce_arg(&sg.cx.tab, a, p, NONE);
+                self.coerce_arg(&sg.cx.tab, a, p, NONE, NONE);
             }
             return sg.cx.tab.x(inst)[np];
         }
         if tc_builtins.is_builtin(callee) {
             let np = self.bt.params(callee, inst);
             let n = if args == NONE then 0usize else tree.kids.row(args as usize).len();
-            if np != UNK && n != np as usize { return self.arity(sg, tree, args, paren, at, np as usize, n); }
+            if np != UNK && n != np as usize { return self.arity(sg, tree, args, paren, at, np as usize, n, NONE); }
             return self.bi_call(&mut sg.cx.tab, tree, callee, inst, args);
         }
         let skip: usize = if ds.kind.as_slice()[callee as usize] == decls.DK_METHOD then 1 else 0;
         let ps_len = sg.params.row(callee as usize).len() - skip;
         let variadic = sg.sflags.as_slice()[callee as usize] & sigs.SF_VARIADIC != 0;
         let n = if args == NONE then 0usize else tree.kids.row(args as usize).len();
-        if n < ps_len || (n > ps_len && !variadic) { return self.arity(sg, tree, args, paren, at, ps_len, n); }
+        if n < ps_len || (n > ps_len && !variadic) { return self.arity(sg, tree, args, paren, at, ps_len, n, callee); }
         for j in 0..n {
             let a = self.base + tree.kids.row(args as usize)[j] as usize;
             if j < ps_len {
                 let p = self.param_of(sg, callee, inst, j + skip);
                 if p == NONE { return self.err(); }
                 let why = param_why(tree, ds, callee, j + skip);
-                self.coerce_arg(&sg.cx.tab, a, p, why);
+                self.coerce_arg(&sg.cx.tab, a, p, why, callee);
             } else {
                 let _ = self.force_at(a);
             }
@@ -2038,8 +2049,9 @@ impl tc_rows.Typeck {
 
     // E0201 case `arity`: the call at `Args` row args (NONE: `()`, its `(` token paren0 on chain
     // row at) passes got arguments where want are taken (an `Args` row starts at its first
-    // argument); the operand is the chain up to the `(`.
-    fn arity(&mut self, sg: &sigs.Sigs, tree: &ast.Ast, args: u32, paren0: u32, at: u32, want: usize, got: usize) -> u32 {
+    // argument); the operand is the chain up to the `(`. The call's callee (a decl, or any other
+    // id for a call that has none) is the declaration its `help` shows.
+    fn arity(&mut self, sg: &sigs.Sigs, tree: &ast.Ast, args: u32, paren0: u32, at: u32, want: usize, got: usize, callee: u32) -> u32 {
         let mut paren = paren0;
         let mut head = if at == NONE then NONE else tree.tok.as_slice()[at as usize];
         if args != NONE {
@@ -2052,6 +2064,7 @@ impl tc_rows.Typeck {
         self.report_span(201, tc_rows.C_ARITY, paren, paren, NONE, want as% u32, got as% u32, NONE);
         let k = self.dg.x.len() - 1;
         self.dg.x.as_mut_slice()[k] = head;
+        self.set_callee(callee);
         return UNK;
     }
 
@@ -2088,7 +2101,7 @@ impl tc_rows.Typeck {
         if !self.unresolved(&sg.cx.tab, p, b, n) {
             let want = self.subst_binds(sg, p, b, n);
             let why = self.arg_why(sg, ds, tree, r as% u32, callee, sf, j);
-            self.coerce_arg(&sg.cx.tab, a, want, why);
+            self.coerce_arg(&sg.cx.tab, a, want, why, callee);
             return;
         }
         self.waits.as_mut_slice()[a] = true;
@@ -2141,7 +2154,7 @@ impl tc_rows.Typeck {
         let ch = self.err_ctx(at, ch0);
         let nargs = if args == NONE then 0usize else tree.kids.row(args as usize).len();
         let want = self.gen_arity(sg, tree, args, callee, sf);
-        if nargs != want { return self.arity(sg, tree, args, paren, at, want, nargs); }
+        if nargs != want { return self.arity(sg, tree, args, paren, at, want, nargs, callee); }
         if b == UNK {
             if args != NONE { self.poison_kids(tree, args as usize); }
             return UNK;
@@ -2188,7 +2201,7 @@ impl tc_rows.Typeck {
                 }
                 let want = self.subst_binds(sg, p, bs, n);
                 let why = self.arg_why(sg, ds, tree, args, callee, sf, j);
-                self.coerce_arg(&sg.cx.tab, a, want, why);
+                self.coerce_arg(&sg.cx.tab, a, want, why, callee);
             }
         }
         if lit_err { return UNK; }
@@ -2475,6 +2488,7 @@ impl tc_rows.Typeck {
         if val {
             if self.lk != tc_rows.LK_NOSELF || recv == UNK { return false; }
             self.report_span(208, 0, seg, seg, r as% u32, recv, NONE, NONE);
+            self.set_callee(self.nsm);
             return true;
         }
         let base = self.rel_base(sg, set, t, cut, tree, r, head, seg);

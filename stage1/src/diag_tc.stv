@@ -6,6 +6,7 @@ import ast;
 import consteval;
 import decls;
 import diag;
+import diag_help;
 import diag_names;
 import diag_sigs;
 import generated.node_kinds;
@@ -230,6 +231,7 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("operand", &set.file(f as usize)[s0 as usize..(s0 + z0) as usize]);
             num_arg(d, &mut buf, "count", g.a.as_slice()[k]);
             num_arg(d, &mut buf, "given", g.b.as_slice()[k]);
+            diag_help.holes(d, sg, ds, md, nm, lx, set, t, tree, g.callee.as_slice()[k]);
         } else if code == 201 && case == tc_rows.C_ARITY_PAT {
             d.begin(201, "arity");
             d.arg("operand", &set.file(f as usize)[s as usize..(s + z) as usize]);
@@ -256,6 +258,7 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("found", buf.as_slice());
             d.arg("operand", &set.file(f as usize)[s as usize..(s + z) as usize]);
             if cast.len() > 0 { d.arg("cast", mem.str_bytes(cast)); }
+            diag_help.holes(d, sg, ds, md, nm, lx, set, t, tree, g.callee.as_slice()[k]);
             let w = g.why.as_slice()[k];
             if w != NONE {
                 let (wf, ws, wz) = why_span(tree, ds, md, lx, set, t, w);
@@ -379,6 +382,7 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("name", &set.file(f as usize)[s as usize..(s + z) as usize]);
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
+            diag_help.holes(d, sg, ds, md, nm, lx, set, t, tree, g.callee.as_slice()[k]);
         } else if code == 208 && case == tc_rows.C_RESERVED {
             d.begin(208, "reserved");
             d.arg("name", &set.file(f as usize)[s as usize..(s + z) as usize]);
@@ -398,6 +402,11 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("type", buf.as_slice());
             if case == tc_rows.C_DEPENDENCY {
                 d.arg("package", nm.tab.text(md.pkg_sym.as_slice()[g.b.as_slice()[k] as usize] as usize));
+            }
+            if case == tc_rows.C_SCALAR_ORDER {
+                // `max` is written `a > b`, `min` `a < b`
+                let max = (&set.file(f as usize)[s as usize..(s + z) as usize]).eq(mem.str_bytes("max"));
+                d.arg("cmp", mem.str_bytes(if max then ">" else "<"));
             }
         } else if code == 908 {
             let x = g.x.as_slice()[k] as usize;

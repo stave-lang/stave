@@ -542,6 +542,7 @@ impl tc_rows.Typeck {
             self.report_amb(seg, n);
         } else if lk == tc_rows.LK_NOSELF {
             self.report_span(208, 0, seg, seg, n, recv, NONE, NONE);
+            self.set_callee(self.nsm);
         } else if lk == tc_rows.LK_ABSENT {
             self.absent_call(sg, ds, nm, recv, seg, n);
         }
@@ -618,6 +619,7 @@ impl tc_rows.Typeck {
             return;
         }
         self.report_span(208, 0, seg, seg, n, recv, NONE, NONE);
+        self.set_callee(self.call_ending(n, seg - 2));
     }
 
     // The reference accessors of type c for E0206 case `deref*` (stage0's `ref_accessors`): of the
