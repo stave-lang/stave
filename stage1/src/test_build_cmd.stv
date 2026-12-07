@@ -426,3 +426,13 @@ test fn ir_emit_refuses_as_build_and_prints_nothing() {
     let lib = emit_pkg("pub fn f() -> i32 {\n    return 1;\n}\n", "", true, false, "x86_64-linux", 0);
     debug.assert(lib.code == fmt_cmd.EXIT_USAGE && !lib.has_elf && test_kit.has(lib.err.as_slice(), "building a library"), "library root: exit 2");
 }
+
+test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {
+    // a size past u64 that stage1's front end lets through: the IR verifier rejects the type
+    let src = "fn local<const N: usize>() -> u64 {\n    let a = [1u64; N];\n    return a[0];\n}\n\nfn main() -> i32 {\n    return local::<4611686018427387904>() as% i32;\n}\n";
+    let want = "stage1: `lower` is not implemented yet for this program: IR verifier: ";
+    let e = emit_pkg(src, "", false, false, "x86_64-linux", 0);
+    debug.assert(e.code == fmt_cmd.EXIT_USAGE && !e.has_elf && e.elf.len() == 0 && test_kit.has(e.err.as_slice(), want), "ir emit: exit 2, the not-lowered line, no text");
+    let b = run_with("app", false, "", "", src, true, false, false, "x86_64-linux", Option.None, 0, "", false);
+    debug.assert(b.code == fmt_cmd.EXIT_USAGE && !b.has_elf && test_kit.has(b.err.as_slice(), want), "build: exit 2, the not-lowered line, no ELF");
+}
