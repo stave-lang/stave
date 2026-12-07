@@ -247,12 +247,13 @@ pub fn run_image(name: &str, image: &[u8], args: &[string.String], cwd: &str, ca
     return r;
 }
 
-// Opens /dev/null for reading and writing: the fd or -errno. A child that shares stdio gets it for
-// a closed standard fd and must be able to write to it.
-fn dev_null() -> isize {
+// Opens /dev/null, read-write with `write` and read-only without: the fd or -errno. The stdin of a
+// capturing child is read-only; the substitute for a closed standard fd is read-write.
+fn dev_null(write: bool) -> isize {
     let z = "/dev/null\0";
+    let mode = if write then os.O_RDWR else os.O_RDONLY;
     loop {
-        let r = unsafe("z is a NUL-terminated literal") os.openat(os.AT_FDCWD, mem.str_ptr(z), os.O_RDWR | os.O_CLOEXEC, 0);
+        let r = unsafe("z is a NUL-terminated literal") os.openat(os.AT_FDCWD, mem.str_ptr(z), mode | os.O_CLOEXEC, 0);
         if r != -os.EINTR { return high(r); }
     }
 }
@@ -281,7 +282,7 @@ fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], capture: b
     // the first failed call's -errno
     let mut bad: isize = 0;
     if capture {
-        let n = dev_null();
+        let n = dev_null(false);
         if n < 0 { bad = n; } else { fds[0] = n as% i32; }
         if bad == 0 { bad = high_pipe(&mut po); }
         if bad == 0 { bad = high_pipe(&mut pe); }
@@ -295,7 +296,7 @@ fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], capture: b
             let probe = os.dup_min(k, 3);
             if probe >= 0 { close_fd(probe as% i32); }
             if probe == -os.EBADF && bad == 0 {
-                let n = dev_null();
+                let n = dev_null(true);
                 if n < 0 { bad = n; } else { fds[k as% usize] = n as% i32; }
             }
         }

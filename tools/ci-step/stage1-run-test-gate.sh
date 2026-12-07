@@ -180,6 +180,30 @@ if ! grep -q '^ok        test main.uses_dep$' "$OUT/cmp/test-dep/out1"; then
 fi
 # fd 0 closed in the parent: the memory file and pipes must not take the child's standard fds
 CLOSED_STDIN=1 same test-closed-stdin "$P" test outcomes --filter main.passes --exact
+# a test child's stdin is a read-only /dev/null: reading ends at once, writing fails
+pkg stdinfd bin ""
+cat >"$OUT/pkg/stdinfd/src/main.stv" <<'EOF'
+import std.debug;
+import std.io;
+
+fn main() -> i32 {
+    return 0;
+}
+
+test fn stdin_reads_eof() {
+    debug.assert(io.read_all(0).unwrap().len() == 0, "stdin is empty");
+}
+
+test fn stdin_write_fails() {
+    let x: [u8; 2] = [120, 10];
+    debug.assert(io.write_all(0, &x).is_err(), "fd 0 is not writable");
+}
+EOF
+same test-stdin-fd "$P" test stdinfd
+if ! grep -q '^ok        test main.stdin_write_fails$' "$OUT/cmp/test-stdin-fd/out0"; then
+  echo "stage1-run-test-gate: test-stdin-fd: stage0 did not pass stdin_write_fails"
+  fail=1
+fi
 # a name longer than the kernel's memfd label limit
 long="$(printf 'a%.0s' $(seq 250))"
 printf 'import std.io;\n\nfn main() -> i32 {\n    io.print("long\\n");\n    return 0;\n}\n' >"$P/$long.stv"
