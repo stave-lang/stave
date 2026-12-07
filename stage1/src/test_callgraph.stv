@@ -43,6 +43,8 @@ struct Run {
     o: test_kit.Out,
     g: callgraph.Graph,
     d: diag.Diags,
+    // what the recursion answers leave the effect pass (`recursion.FX_*`)
+    fx: u8,
     // per node: the name of the struct or enum a glue drops (NONE)
     gname: vec.Vec<u32>,
 }
@@ -72,14 +74,14 @@ fn run_std(main_src: &str, extra: &str) -> Run {
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let mut d = diag.Diags.new();
-    recursion.check(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
+    let fx = recursion.check(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut gname = vec.Vec::<u32>.new();
     for n in 0..g.nodes() {
         let t = g.gty.as_slice()[n];
         let adt = t != NONE && sg.cx.tab.tag_of(t) == types.TK_ADT;
         gname.push(if adt then o.ds.name.as_slice()[sg.cx.tab.a_of(t) as usize] else NONE);
     }
-    return Run.{ o: o, g: g, d: d, gname: gname };
+    return Run.{ o: o, g: g, d: d, fx: fx, gname: gname };
 }
 
 impl Run {
@@ -808,6 +810,17 @@ test fn value_cycle_with_std_call() {
     let r = run(VALUE_EXIT);
     debug.assert(r.g.exit.as_slice()[r.node("down") as usize], "a call into std's code: an exit (std may call a fn value back)");
     debug.assert(r.count(1402) == 0, "a component reached from an entry (a fn made a value) that reaches an exit: not decided");
+}
+
+const VALUE_EXIT_REC: &str = "import std.util;\nrec fn down(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let x = util.id(1u32);\n    return mk()(n - 1);\n}\nfn mk() -> fn(u64) -> u64 {\n    return down;\n}\nfn main() {\n    let a = down(3u64);\n}\n";
+
+test fn effect_pass_by_recursion_answers() {
+    debug.assert(run(VALUE_PRECISE).fx == recursion.FX_REPORT, "no cycle: the effect codes are reported");
+    debug.assert(run(VALUE_LOCAL).fx == recursion.FX_STOP, "a decided cycle with an unmarked fn: stage0 stops at E1402");
+    let r = run(VALUE_EXIT);
+    debug.assert(r.count(1402) == 0 && r.fx == recursion.FX_STOP, "not decided, but an unmarked user fn on the cycle: stage0 reports it whatever else its component holds");
+    let s = run(VALUE_EXIT_REC);
+    debug.assert(s.count(1402) == 0 && s.fx == recursion.FX_UNKNOWN, "not decided and every fn on it marked: the answer is not known, no effect code");
 }
 
 const STD_MAKER: &str = "pub fn half(n: u64) -> u64 {\n    return n / 2;\n}\npub fn mk() -> fn(u64) -> u64 {\n    return half;\n}\n";

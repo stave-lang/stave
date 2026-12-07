@@ -630,7 +630,7 @@ pub fn emit_contracts(d: &mut diag.Diags, cg: &callgraph.Graph, ir: &effects_ir.
     }
 }
 
-// Runs the effects analysis and emits contract/effect diagnostics.
+// Runs the effects analysis and emits contract/effect diagnostics (none unless report).
 pub fn run_pass(
     d: &mut diag.Diags,
     lo_opt: &mut Option<lw.Lower>,
@@ -654,6 +654,7 @@ pub fn run_pass(
     x86: bool,
     target_row: u32,
     baseline: u64,
+    report: bool,
 ) -> (u8, vec.Vec<u8>) {
     let mut has_ce = false;
     let mut ce = cg_ext.empty_for(cg);
@@ -688,6 +689,7 @@ pub fn run_pass(
     }
     match &sets_opt {
         Option.Some(sets) => {
+            if !report { return (effects_ir.ST_OK, vec.Vec::<u8>.new()); }
             emit_contracts(d, cg, &ir_out, sg, ds, md, nm);
             check(d, cg, &ce, &pl, sets, sg, ds, md, nm, lx, set, t, tree);
             purity(d, cg, &ce, sets, sg, ds, md, nm, lx, set, t, tree, st);
