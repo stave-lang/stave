@@ -1,0 +1,83 @@
+// Tests of the lowering gates of the checker (`tc_gates`): E0700 for a class U op outside
+// `emulate`, case `needs` naming the fn's features; E0701 for a class M or U op inside `strict`,
+// an `emulate` inside not lifting it, a closure inside it; native ops and features that make a
+// cell native accepted; the arch's column on each target.
+import diag;
+import diag_tc;
+import dump;
+import kinds;
+import sigs;
+import tc_gates;
+import test_kit;
+import typeck;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+
+// The number of the E0700 / E0701 diagnostics of program main_src on target `target`, and their
+// codes and messages, one per line.
+fn gate_messages(main_src: &str, target: &str) -> (usize, vec.Vec<u8>) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let x86 = mem.str_bytes(target)[0] == 120;
+    let base = sigs.baseline(mem.str_bytes(target));
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
+    let mut pre = diag.Diags.new();
+    diag_tc.typeck_diags(&mut pre, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let name = if x86 && mem.str_bytes(target).len() == 12 then "x86_64-linux-v2" else target;
+    let mut d = diag.Diags.new();
+    tc_gates.diags(&mut d, &tc, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, mem.str_bytes(name));
+    debug.assert(!d.bad.get() && !pre.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        out.extend_from_slice(mem.str_bytes(if d.code.as_slice()[i] == 700 then "E0700 " else "E0701 "));
+        d.message(i, &mut out);
+        out.push(10);
+    }
+    return (d.len(), out);
+}
+
+const UNAVAILABLE: &str = "fn f(a: f32x4, s: &[u32], d: &mut [u32], k: u32x4, j: u16x8, h: &[u16]) -> f32x4 {\n    let x = a.fma(a, a);\n    let g = u32x4.gather(s, k);\n    g.scatter(d, k);\n    let q = k.div_lanes(k);\n    let n = u16x8.gather(h, j);\n    emulate {\n        let y = a.fma(a, a);\n    }\n    return a + a;\n}\nfn main() {}\n";
+
+test fn class_u_outside_emulate() {
+    let (n, m) = gate_messages(UNAVAILABLE, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "E0700 `vec.fma` on `f32x4` is not available on target `x86_64-linux-v2`\n"), "fma on v2");
+    debug.assert(test_kit.has(ms, "`vec.gather` on `u32x4`") && test_kit.has(ms, "`vec.scatter` on `u32x4`") && test_kit.has(ms, "`vec.div_lanes` on `u32x4`"), "gather, scatter, div_lanes on v2");
+    debug.assert(test_kit.has(ms, "`vec.gather` on `u16x8`"), "16-bit lanes");
+    debug.assert(n == 5, "the `emulate` block and the native add are not reported");
+    let (na, a) = gate_messages(UNAVAILABLE, "aarch64-linux");
+    debug.assert(!test_kit.has(a.as_slice(), "vec.fma") && na < n, "neon has fma");
+}
+
+const NEEDS: &str = "fn f(a: f32x8, h: f16x8) -> f32x8 needs(avx2) {\n    let x = a.fma(a, a);\n    let w = h as f32x8;\n    let c = fn(v: f32x4) -> f32x4 { return v.fma(v, v); };\n    return x;\n}\nfn g(a: f32x8, h: f16x8) -> f32x8 needs(avx2, fma, f16c) {\n    strict {\n        let x = a.fma(a, a);\n        let w = h as f32x8;\n    }\n    return a;\n}\nfn main() {}\n";
+
+test fn features_pick_the_cell() {
+    let (n, m) = gate_messages(NEEDS, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "E0700 `vec.fma` on `f32x8` is not available with `needs(avx2)` on target `x86_64-linux-v2`\n"), "case `needs`");
+    debug.assert(test_kit.has(ms, "`vec.cast` on `f16x8`") && test_kit.has(ms, "`vec.fma` on `f32x4`"), "a cast; a closure has its fn's features");
+    debug.assert(n == 3, "`fma` and `f16c` make the cells native");
+}
+
+const STRICT: &str = "fn f(a: f32x4, b: i8x16, c: i64x2, s: &[u32], k: u32x4) -> i8x16 {\n    let mut r = b;\n    strict {\n        let x = a * a + a;\n        r = b *% b;\n        r *%= b;\n        emulate {\n            let g = u32x4.gather(s, k);\n        }\n        let h = fn(v: i64x2) -> i64x2 { return v *% v; };\n    }\n    emulate {\n        strict {\n            let z = c *% c;\n        }\n    }\n    return r;\n}\nfn main() {}\n";
+
+test fn class_m_or_u_inside_strict() {
+    let (n, m) = gate_messages(STRICT, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "E0701 `vec.mul.wrap` on `i8x16` is class "), "class M or U");
+    debug.assert(test_kit.has(ms, "E0701 `vec.gather` on `u32x4` is class U on this target"), "an `emulate` inside does not lift it");
+    debug.assert(test_kit.has(ms, "`vec.mul.wrap` on `i64x2`"), "a closure inside; a `strict` inside `emulate`");
+    debug.assert(!test_kit.has(ms, "vec.add") && !test_kit.has(ms, "`vec.mul` "), "class N ops");
+    debug.assert(n == 5, "the operator, the compound assignment, the gather, the closure, the inner block");
+}

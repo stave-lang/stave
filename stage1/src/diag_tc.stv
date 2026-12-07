@@ -56,7 +56,7 @@ fn why_span(tree: &ast.Ast, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lex
     return node_span(tree, lx, set, t, w);
 }
 
-fn ty_text(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], ty: u32) {
+pub fn ty_text(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], ty: u32) {
     out.clear();
     if ty == tc_rows.LIT_INT {
         out.extend_from_slice(mem.str_bytes("{integer}"));
@@ -576,6 +576,9 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("type", buf.as_slice());
         } else if code == 212 || code == 213 {
             d.begin(code, tc_contract.old_case(case));
+        } else if code == 700 || code == 701 {
+            // the lowering gates name the target (`tc_gates.diags`)
+            continue;
         } else {
             debug.assert(false, "a type error row with no diagnostic");
             continue;

@@ -64,6 +64,7 @@ import source;
 import spawn_scope;
 import static_mut;
 import stmts;
+import tc_gates;
 import tc_rows;
 import tc_traits;
 import testgen;
@@ -687,6 +688,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         let mut c = typeck.build(&mut sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, x86, base);
         c.fx.name_errors(&rows, &ds, &toks, &tree);
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
+        tc_gates.diags(&mut d, &c, &sg, &ds, &nm, &lx, set, &toks, target.name.as_bytes());
         spawn_scope.check(&mut d, &mut c, &sg, &ds, &lx, set, &toks, &tree);
         static_mut.report(&mut d, &c, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
         flat_bounds.check(&mut d, &mut c, &mut sg, &ds, &nm, &lx, set, &toks, &cut, &tree);

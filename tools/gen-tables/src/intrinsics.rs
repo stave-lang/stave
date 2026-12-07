@@ -137,13 +137,13 @@ fn pack(xs: &[String]) -> String {
     out
 }
 
-fn array(o: &mut String, name: &str, ty: &str, xs: &[String]) {
+pub(crate) fn array(o: &mut String, name: &str, ty: &str, xs: &[String]) {
     let _ = writeln!(o, "pub const {name}: [{ty}; {}] = [", xs.len());
     *o += &pack(xs);
     *o += "];\n";
 }
 
-fn strings(o: &mut String, name: &str, ss: &[String]) {
+pub(crate) fn strings(o: &mut String, name: &str, ss: &[String]) {
     let mut off = vec!["0".to_string()];
     let mut bytes = Vec::new();
     for s in ss {

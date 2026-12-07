@@ -1625,7 +1625,9 @@ impl tc_rows.Typeck {
             let np = self.bt.params(callee, inst);
             let n = if args == NONE then 0usize else tree.kids.row(args as usize).len();
             if np != UNK && n != np as usize { return self.arity(sg, tree, args, paren, at, np as usize, n, NONE); }
-            return self.bi_call(&mut sg.cx.tab, tree, callee, inst, args);
+            let v = self.bi_call(&mut sg.cx.tab, tree, callee, inst, args);
+            self.gate_builtin(&sg.cx.tab, tree, callee, inst, args, paren, v);
+            return v;
         }
         let skip: usize = if ds.kind.as_slice()[callee as usize] == decls.DK_METHOD then 1 else 0;
         let ps_len = sg.params.row(callee as usize).len() - skip;

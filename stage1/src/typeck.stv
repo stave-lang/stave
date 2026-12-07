@@ -69,6 +69,7 @@ import tc_builtins;
 import tc_chain;
 import tc_closure;
 import tc_contract;
+import tc_gates;
 import tc_diag;
 import tc_discard;
 import tc_facts;
@@ -539,6 +540,7 @@ impl tc_rows.Typeck {
     fn walk(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, g: usize) {
         self.st_row.clear();
         self.st_kid.clear();
+        self.blk.clear();
         self.st_row.push(g as% u32);
         self.st_kid.push(0);
         self.depth = 0;
@@ -555,6 +557,7 @@ impl tc_rows.Typeck {
                 if ent && is_level(kind(tree, c)) && self.depth == tc_rows.MAX_DEPTH {
                     self.past_depth(tree, c);
                 } else if ent {
+                    self.gate_enter(t, tree, c);
                     self.st_row.push(c as% u32);
                     self.st_kid.push(0);
                     if is_level(kind(tree, c)) { self.depth = self.depth + 1; }
@@ -568,6 +571,7 @@ impl tc_rows.Typeck {
             self.st_kid.truncate(top);
             if is_level(kind(tree, r)) { self.depth = self.depth - 1; }
             self.finish(sg, ds, nm, set, t, cut, tree, r);
+            self.gate_leave(tree, r);
             self.diverge(sg, t, tree, r);
             if self.fc_node.len() > 0 { self.node_coercions(&sg.cx.tab, t, tree); }
         }
@@ -1565,18 +1569,22 @@ impl tc_rows.Typeck {
         if op == terminals.T_MINUS {
             if tag == types.TK_FLOAT || (tag == types.TK_INT && tab.a_of(ct) == 1) { return ct; }
             if tag == types.TK_VECTOR {
-                if tab.tag_of(tab.a_of(ct)) == types.TK_FLOAT { return ct; }
+                if tab.tag_of(tab.a_of(ct)) == types.TK_FLOAT {
+                    self.gate_unary(tab, a, true, ct);
+                    return ct;
+                }
                 return self.e0206(tab, a, ct);
             }
             if tag == types.TK_INT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.e0206(tab, a, ct); }
             if consteval.has_error(tab, ct) { return ERR; }
             return self.user_op(sg, tc_ops.OP_NEG, ct, a);
         }
-        if tag == types.TK_INT || tag == types.TK_MASK { return ct; }
-        if tag == types.TK_VECTOR {
-            if tab.tag_of(tab.a_of(ct)) == types.TK_INT { return ct; }
-            return self.e0206(tab, a, ct);
+        if tag == types.TK_INT { return ct; }
+        if tag == types.TK_MASK || (tag == types.TK_VECTOR && tab.tag_of(tab.a_of(ct)) == types.TK_INT) {
+            self.gate_unary(tab, a, false, ct);
+            return ct;
         }
+        if tag == types.TK_VECTOR { return self.e0206(tab, a, ct); }
         if tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.e0206(tab, a, ct); }
         if consteval.has_error(tab, ct) { return ERR; }
         return self.user_op(sg, tc_ops.OP_NOT, ct, a);
@@ -1605,7 +1613,7 @@ impl tc_rows.Typeck {
         if is_shift(op) && is_lit(rt) && !is_lit(lt) && lt != NONE && tab.tag_of(lt) == types.TK_VECTOR {
             if !self.fix(tab, rt, tab.a_of(lt)) { return ERR; }
             if op != terminals.T_LT_LT_PERCENT { self.note_shift(c, lt); }
-            return self.op_on(tab, op, lt, optok);
+            return self.op_gated(tab, op, lt, optok, tc_gates.F_CONST);
         }
         let u = self.unify(tab, lt, rt, c as% u32);
         if u == UNK || u == ERR { return u; }
@@ -1620,7 +1628,7 @@ impl tc_rows.Typeck {
         }
         if consteval.has_error(tab, u) { return ERR; }
         if tc_ops.user_ty(tab, u) { return self.user_op(sg, tc_ops.binop_trait(op), u, optok); }
-        return self.op_on(tab, op, u, optok);
+        return self.op_gated(tab, op, u, optok, if is_shift(op) then tc_gates.F_VECTOR else tc_gates.F_NONE);
     }
 
     // `a op= b` with a of type lt, b checked against it (stage0 `compound_assign`): the binary
@@ -1632,7 +1640,7 @@ impl tc_rows.Typeck {
             let _ = self.user_op(sg, tc_ops.binop_trait(bin), lt, optok);
             return;
         }
-        let _ = self.op_on(&sg.cx.tab, bin, lt, optok);
+        let _ = self.op_gated(&sg.cx.tab, bin, lt, optok, if is_shift(bin) then tc_gates.F_VECTOR else tc_gates.F_NONE);
     }
 
     // stage0's `op_on`: the type of a binary operator (token optok) on two operands of type ty.
@@ -1667,6 +1675,13 @@ impl tc_rows.Typeck {
         }
         // a user type: its operator trait (not checked yet)
         return UNK;
+    }
+
+    // `op_on`, then the lowering gate of a vector or mask operator of shift form `form`.
+    fn op_gated(&mut self, tab: &types.Table, op: u8, ty: u32, optok: u32, form: u8) -> u32 {
+        let v = self.op_on(tab, op, ty, optok);
+        if v == ty { self.gate_binop(tab, optok, op, ty, form); }
+        return v;
     }
 
     // E0206: operator token tok on a value of type ty (`LIT_FLOAT`: a float literal), which has
@@ -1855,11 +1870,15 @@ impl tc_rows.Typeck {
         if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.t_bool; }
         if eq_only && (tag == types.TK_PTR || tag == types.TK_FN) { return self.t_bool; }
         if tag == types.TK_VECTOR {
+            self.gate_compare(tab, first_tok(tree, opn), op, u);
             let lane = tab.a_of(u);
             let w = tc_builtins.lane_bits(tab, lane);
             return tab.key(types.TK_MASK, w, tab.b_of(u));
         }
-        if tag == types.TK_MASK && eq_only { return u; }
+        if tag == types.TK_MASK && eq_only {
+            self.gate_compare(tab, first_tok(tree, opn), op, u);
+            return u;
+        }
         let _ = self.e0206(tab, first_tok(tree, opn), u);
         return self.t_bool;
     }
@@ -1907,6 +1926,7 @@ impl tc_rows.Typeck {
                 acc = ERR;
                 continue;
             }
+            if op != terminals.T_KW_AS || acc != to { self.gate_cast(&sg.cx.tab, first_tok(tree, tn) - 1, op, acc, to); }
             acc = if op == terminals.T_AS_QUESTION then self.option_of(&mut sg.cx.tab, to) else to;
             if acc == UNK { return UNK; }
         }
@@ -2341,6 +2361,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         string: string,
         proven: 0,
         base_feats: base_feats,
+        blk: vec.Vec::<u32>.new(),
         fn_item: col.filled(n, false),
         armed: col.filled(n, false),
         fc_node: vec.Vec::<u32>.new(),

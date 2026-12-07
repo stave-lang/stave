@@ -23,9 +23,10 @@
 // an unresolved name, a struct as a bound) lowers no argument. A value path names a type only in
 // an expression of a body the checker visits (not in an array length or a const argument).
 //
-// Not here: E0700 and E0701 (they take an op's class from the lowering table); the E0702 of a
-// value a body holds that is not written as a type (`inherit`: in any body, with or without
-// `needs(...)`, and in generic instances); the E0702 of an f-string hole naming a vector type.
+// Not here: E0700 and E0701 (`tc_gates`: they take an op's class from the lowering table); the
+// E0702 of a value a body holds that is not written as a type (`inherit`: in any body, with or
+// without `needs(...)`, and in generic instances); the E0702 of an f-string hole naming a vector
+// type.
 import ast;
 import consteval;
 import decls;
@@ -42,6 +43,7 @@ import resolve;
 import sigs;
 import source;
 import tc_facts;
+import tc_gates;
 import tc_rows;
 import text;
 import typeck;
@@ -56,8 +58,8 @@ const NONE: u32 = idx.NONE;
 
 // Feature bits: `avx2`; the AVX-512 part of `v4` (`avx512f/bw/vl/dq/cd`), which 512-bit vectors
 // and masks take (`avx512f` alone does not).
-pub const AVX2: u64 = 0x4;
-pub const AVX512: u64 = 0x7c0;
+pub const AVX2: u64 = tc_gates.V3_FLOOR;
+pub const AVX512: u64 = tc_gates.V4_FLOOR;
 
 // Where a node is (`M_WHERE` bits): gated by width, in the signature of a fn with `needs(...)`,
 // in a body with features; and whether a path there may name a trait.
