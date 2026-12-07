@@ -1,8 +1,11 @@
-// The derived-trait bounds of steps (`flat_bounds`, E1407 / E1410 / E0910): a binding that breaks
-// a `Flat` or `Frozen` bound at the callee's name with the param's name as related span and the
-// component that breaks it; a bounded param of the caller holds; a view bound to a param without
-// `view` and without `Flat` left to stage0's view rule; the row rule of `std.soa` before the
-// bounds; the error flag of a body with a report.
+// The derived-trait bounds (`flat_bounds`, E1407 / E1410 / E0910) of steps and written types: a
+// binding that breaks a `Flat` or `Frozen` bound at the callee's name with the param's name as
+// related span and stage0's message (the component that breaks it, its path, the reason; case
+// `self`; case `depth` past the type depth limit); a written application in a signature or a
+// `let` annotation; a unit variant value; a bounded param of the caller holds; a view bound to a
+// param without `view` and without `Flat` left to stage0's view rule; the row rule of `std.soa`
+// before the bounds; the error flag of a body with a report; a type sharing its parts walked once
+// per distinct part.
 import diag;
 import diag_tc;
 import dump;
@@ -17,6 +20,7 @@ import test_unsafety;
 import typeck;
 import std.debug;
 import std.mem;
+import std.vec;
 
 const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Send {}\npub trait Sync {}\npub trait Flat {}\npub trait Frozen {}\n";
 
@@ -42,14 +46,36 @@ fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     return (d, tc, o);
 }
 
+// The message of the row of d at offset off with code c (empty: none).
+fn message_at(d: &diag.Diags, c: u16, off: u32) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == c && d.start.as_slice()[i] == off {
+            d.message(i, &mut out);
+            return out;
+        }
+    }
+    return out;
+}
+
+// Whether the row of d at offset off with code c has message m and its param's name at p.
+fn says(d: &diag.Diags, c: u16, off: u32, m: &str, p: u32) -> bool {
+    let got = message_at(d, c, off);
+    if !got.as_slice().eq(mem.str_bytes(m)) { return false; }
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == c && d.start.as_slice()[i] == off { return d.rel_start.as_slice()[d.rel_hi.as_slice()[i] as usize - 1] == p; }
+    }
+    return false;
+}
+
 test fn broken_bounds() {
     let (d, tc, o) = run("struct Raw { pub p: *const u8 }\nfn need<T: Flat>(x: T) {}\nfn keep<T: Frozen>() {}\nfn f(r: Raw) {\n    need(r);\n}\nfn g<U>() {\n    keep::<U>();\n}\nfn main() {}\n");
     let r = test_spawn_scope.rows(&d);
     debug.assert(r.len() == 4, "the `Flat` of `need`, the `Frozen` of `keep` (a param without the bound)");
     debug.assert(test_spawn_scope.has(&r, 1407, o.at(0, "need(r)", 0)), "E1407 at the callee's name");
     debug.assert(test_spawn_scope.has(&r, 1410, o.at(0, "keep::<", 0)), "E1410 at the callee's name");
-    let i: usize = if d.code.as_slice()[0] == 1407 then 0 else 1;
-    debug.assert(d.rel_start.as_slice()[d.rel_hi.as_slice()[i] as usize - 1] == o.at(0, "T: Flat", 0), "the param's name as related span");
+    debug.assert(says(&d, 1407, o.at(0, "need(r)", 0), "`Raw` is not `Flat`: component `p` has type `*const u8`, a raw pointer", o.at(0, "T: Flat", 0)), "the component, its path and reason; the param's name as related span");
+    debug.assert(says(&d, 1410, o.at(0, "keep::<", 0), "`U` is not `Frozen`: it is a generic parameter without a `Frozen` bound", o.at(0, "T: Frozen", 0)), "case `self`");
     debug.assert(test_unsafety.flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "a body with a report has an error");
 }
 
@@ -70,4 +96,32 @@ test fn soa_row_first() {
     let r = test_spawn_scope.rows(&d);
     debug.assert(r.len() == 4 && r.as_slice()[0] == 910 && r.as_slice()[2] == 910, "two rows that are no struct: E0910 each, no E1407");
     debug.assert(r.as_slice()[1] == o.at(0, "new();\n    let b", 0), "at the method's name");
+}
+
+test fn depth_written_and_unit_variant() {
+    let (d, tc, o) = run("fn keep<T: Frozen>() {}\nstruct N { pub next: *const N, pub f: fn() }\nfn h() {\n    keep::<N>();\n}\nstruct W<T: Flat> { pub v: T }\nfn s<T>(w: W<T>) {}\nenum E<T: Flat> { A(T), B }\nfn u() {\n    let e = E::<&u32>.B;\n    let w: W<(u8, [&u8; 2])> = W.{ v: (1, [&1, &2]) };\n}\nfn main() {}\n");
+    let r = test_spawn_scope.rows(&d);
+    debug.assert(r.len() == 10, "depth, a signature, a unit variant, an annotation, a literal");
+    debug.assert(says(&d, 1410, o.at(0, "keep::<N>", 0), "`N` is not `Frozen`: it nests deeper than 1000 levels, the limit of the `Frozen` check", o.at(0, "T: Frozen", 0)), "case `depth` through the pointer");
+    let wt = o.at(0, "T: Flat> { pub v", 0);
+    debug.assert(says(&d, 1407, o.at(0, "W<T>) {}", 0), "`T` is not `Flat`: it is a generic parameter without a `Flat` bound", wt), "a signature's written type");
+    debug.assert(says(&d, 1407, o.at(0, "B;", 0), "`&u32` is not `Flat`: it is a reference", o.at(0, "T: Flat> { A", 0)), "a unit variant value at its name");
+    debug.assert(says(&d, 1407, o.at(0, "W<(u8", 0), "`(u8, [&u8; 2])` is not `Flat`: component `1[_]` has type `&u8`, a reference", wt), "a `let` annotation");
+    debug.assert(says(&d, 1407, o.at(0, ".{ v: (1", 0), "`(u8, [&u8; 2])` is not `Flat`: component `1[_]` has type `&u8`, a reference", wt), "the literal");
+    debug.assert(test_unsafety.flags(&tc, &o, "u") & tc_facts.B_ERROR != 0, "a body with a report has an error");
+}
+
+test fn soa_written_row() {
+    let (d, _, o) = run("import std.soa;\nfn f(s: &soa.Soa<u32>) {}\nfn main() {}\n");
+    let r = test_spawn_scope.rows(&d);
+    debug.assert(r.len() == 2, "one E0910");
+    debug.assert(message_at(&d, 910, o.at(0, "soa.Soa<u32>", 0)).as_slice().eq(mem.str_bytes("`u32` cannot be the row type of `soa.Soa`: it is not a struct")), "at the written type, after its `&`");
+}
+
+// 2^40 leaves, 41 distinct types: each binding's walks visit a distinct type once.
+const SHARED: &str = "fn need<T: Flat>() {}\ntype P0<T> = (T, T);\ntype P1<T> = (P0<T>, P0<T>);\ntype P2<T> = (P1<T>, P1<T>);\ntype P3<T> = (P2<T>, P2<T>);\ntype P4<T> = (P3<T>, P3<T>);\ntype P5<T> = (P4<T>, P4<T>);\ntype P6<T> = (P5<T>, P5<T>);\ntype P7<T> = (P6<T>, P6<T>);\ntype P8<T> = (P7<T>, P7<T>);\ntype P9<T> = (P8<T>, P8<T>);\ntype P10<T> = (P9<T>, P9<T>);\ntype P11<T> = (P10<T>, P10<T>);\ntype P12<T> = (P11<T>, P11<T>);\ntype P13<T> = (P12<T>, P12<T>);\ntype P14<T> = (P13<T>, P13<T>);\ntype P15<T> = (P14<T>, P14<T>);\ntype P16<T> = (P15<T>, P15<T>);\ntype P17<T> = (P16<T>, P16<T>);\ntype P18<T> = (P17<T>, P17<T>);\ntype P19<T> = (P18<T>, P18<T>);\ntype P20<T> = (P19<T>, P19<T>);\ntype P21<T> = (P20<T>, P20<T>);\ntype P22<T> = (P21<T>, P21<T>);\ntype P23<T> = (P22<T>, P22<T>);\ntype P24<T> = (P23<T>, P23<T>);\ntype P25<T> = (P24<T>, P24<T>);\ntype P26<T> = (P25<T>, P25<T>);\ntype P27<T> = (P26<T>, P26<T>);\ntype P28<T> = (P27<T>, P27<T>);\ntype P29<T> = (P28<T>, P28<T>);\ntype P30<T> = (P29<T>, P29<T>);\ntype P31<T> = (P30<T>, P30<T>);\ntype P32<T> = (P31<T>, P31<T>);\ntype P33<T> = (P32<T>, P32<T>);\ntype P34<T> = (P33<T>, P33<T>);\ntype P35<T> = (P34<T>, P34<T>);\ntype P36<T> = (P35<T>, P35<T>);\ntype P37<T> = (P36<T>, P36<T>);\ntype P38<T> = (P37<T>, P37<T>);\ntype P39<T> = (P38<T>, P38<T>);\ntype P40<T> = (P39<T>, P39<T>);\nfn f<T: Flat>() {\n    need::<P40<T>>();\n    need::<(P40<T>, P40<T>)>();\n}\nfn main() {}\n";
+
+test fn shared_parts_once() {
+    let (d, _, _) = run(SHARED);
+    debug.assert(d.len() == 0, "a `Flat` param's tuples hold");
 }

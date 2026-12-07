@@ -80,4 +80,8 @@ test fn nested_closures() {
     let r = rows(&d);
     debug.assert(r.len() == 2 && r.as_slice()[0] == 808, "a closure in a closure in a `scope`: E0808");
     debug.assert(r.as_slice()[1] == o.at(0, "spawn {} }; b()", 0), "at the inner `spawn`");
+    debug.assert(d.rel_start.as_slice()[d.rel_hi.as_slice()[0] as usize - 1] == o.at(0, "fn() { let b", 0), "the closure the `scope` holds: the outer one");
+    let mut m = vec.Vec::<u8>.new();
+    d.message(0, &mut m);
+    debug.assert(m.as_slice().eq(mem.str_bytes("`spawn` inside a closure is not part of the enclosing `scope` block")), "stage0's message");
 }

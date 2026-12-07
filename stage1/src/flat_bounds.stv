@@ -1,21 +1,30 @@
-// The derived-trait bounds of a body's steps (`Flat`: E1407, `Frozen`: E1410) and the row rule
-// of `std.soa` (E0910), read from the body checker's facts after its last round. A step is a
-// call of a fn, method, or trait method (by path, on a receiver, or type-relative), a fn item
-// made a value, a payload variant called, or a struct literal; its bindings fill the generic
-// params of the decls it instantiates, in stage0's groups: an impl method's impl params, then its
-// own (behind as many unbounded places as the impl has params); a trait method's trait params
-// with its own; a variant's enum params; a struct's params. Per param, in order:
+// The derived-trait bounds (`Flat`: E1407, `Frozen`: E1410) and the row rule of `std.soa`
+// (E0910) where stage0 checks a generic decl's params against their arguments: the steps of the
+// bodies' last checks and the struct and enum applications the written types make.
+//
+// A step is a call of a fn, method, or trait method (by path, on a receiver, or type-relative), a
+// fn item made a value, a variant (unit, payload, or record), or a struct literal; its bindings
+// fill the generic params of the decls it instantiates, in stage0's groups: an impl method's impl
+// params, then its own (behind as many unbounded places as the impl has params); a trait method's
+// trait params with its own; a variant's enum params; a struct's params. A written application
+// (`sigs.Sites`: of the signatures, in the scope of the decl they belong to; of a body, in the
+// body's) fills its ADT's params; inside an alias target the bounds of a param bound to a type
+// holding a generic param are not checked (stage0 checks them where the alias is applied).
+//
+// Per param, in order:
 // - the first param of a group whose decl is of `std.soa` and which has a `Flat` bound, bound to
 //   a type that is no struct and no generic param: E0910, its other rules skipped;
 // - a param without `view` and without a `Flat` bound bound to a view: its rules skipped (stage0
 //   reports the view);
-// - each `Flat` or `Frozen` bound the binding breaks in the body's environment: E1407 / E1410
-//   naming the first component that breaks it and its path (`bkinds_ext.check_derived_at`).
-// Spans: a call's callee name, a fn item value's path, a method's name, a struct literal's `.{`;
-// the param's name as related span. A step whose bindings are not all decided, a call whose
-// argument count the checker refused, a binding of the error type, a literal, or `Self`, and a
-// component this stage does not take apart report nothing: the checker's scan (`tc_silent`) has
-// left such a body's error state unknown. A body with a report has an error.
+// - each `Flat` or `Frozen` bound the binding breaks in the environment: E1407 / E1410 naming the
+//   first component that breaks it and its path (`bkinds_ext.check_derived_at`), or case `depth`
+//   when that walk passes the type depth limit.
+// Spans: a call's callee name, a fn item value's path, a method's or unit variant's name, a
+// struct or record literal's `.{`, a written application's type; the param's name as related
+// span. A step whose bindings are not all decided, a call whose argument count the checker
+// refused, a binding of the error type, a literal, or `Self`, and a component this stage does not
+// take apart report nothing: the checker's scan (`tc_silent`) has left such a body's error state
+// unknown. A body with a report has an error.
 import ast;
 import bkinds_ext;
 import consteval;
@@ -27,6 +36,7 @@ import diag_tc;
 import generated.terminals;
 import intern;
 import items;
+import layout;
 import lex;
 import modules;
 import sigs;
@@ -35,7 +45,9 @@ import tc_facts;
 import tc_rows;
 import tc_traits;
 import unsafety;
+import ir.bytes;
 import ir.types;
+import ir.umap;
 import prims.search;
 import std.idx;
 import std.mem;
@@ -54,6 +66,30 @@ struct Group {
 }
 
 impl Copy for Group {}
+
+// What a pass carries: the lang traits, whether it reports or only asks, and whether a question
+// was not answered yet.
+struct Pass {
+    flat: u32,
+    frozen: u32,
+    soa_mod: u32,
+    report: bool,
+    waited: bool,
+}
+
+// Where one param's rules are checked: the environment and scope, the span, whether the param is
+// the first of its group in `std.soa`, and whether a binding holding a param skips the bounds.
+struct At {
+    env: u32,
+    sc: consteval.Scope,
+    f: u32,
+    s: u32,
+    z: u32,
+    soa_first: bool,
+    skip_params: bool,
+}
+
+impl Copy for At {}
 
 fn gens_of(sg: &sigs.Sigs, d: u32) -> (usize, usize) {
     return (sg.cx.gens.lo.as_slice()[d as usize] as usize, sg.cx.gens.lo.as_slice()[d as usize + 1] as usize);
@@ -96,44 +132,72 @@ fn groups(sg: &sigs.Sigs, ds: &decls.Decls, k: u8, c: u32, out: &mut vec.Vec<Gro
 
 // The span of the step at target row r (kind k, token x): NONE file when the form is not ported.
 fn step_span(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, k: u8, x: u32) -> (u32, u32, u32) {
-    let call = consteval.tk(t, x) == terminals.T_L_PAREN;
+    let tx = consteval.tk(t, x);
+    let call = tx == terminals.T_L_PAREN;
     if k == tc_facts.T_METHOD { return modules.tok_span(lx, set, t, x); }
     if k == tc_facts.T_STRUCT {
-        if consteval.tk(t, x) != terminals.T_DOT_L_BRACE { return (NONE, 0, 0); }
+        if tx != terminals.T_DOT_L_BRACE { return (NONE, 0, 0); }
         return modules.tok_span(lx, set, t, x);
     }
-    if k == tc_facts.T_VARIANT && consteval.tk(t, x) == terminals.T_DOT_L_BRACE { return modules.tok_span(lx, set, t, x); }
+    if k == tc_facts.T_VARIANT && (tx == terminals.T_DOT_L_BRACE || tx == terminals.T_IDENT) { return modules.tok_span(lx, set, t, x); }
     if (k == tc_facts.T_TRAIT || k == tc_facts.T_VARIANT) && !call { return (NONE, 0, 0); }
     return diag_forget.site_span(lx, set, t, cut, x);
 }
 
-// E0910, E1407, E1410 over the steps of every checked body's last check. The `Flat` and
-// `Frozen` questions the checker's scan did not ask are asked first and decided in one round,
-// which takes apart every component the witness walk reads.
-pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
-    if scan(d, tc, sg, ds, nm, lx, set, t, cut, tree, false) { tc.tq.solve(sg); }
-    let _ = scan(d, tc, sg, ds, nm, lx, set, t, cut, tree, true);
+// Binding i of target row r: its kind and type. A unit variant value without bindings takes
+// them from the enum type it makes.
+fn bind(tc: &tc_rows.Typeck, tab: &types.Table, r: usize, i: usize) -> (u32, u32) {
+    if tc.fx.blo.as_slice()[r] != NONE {
+        let (bk, v, _) = tc.fx.binding(r, i);
+        return (bk, v);
+    }
+    let e = tc.fx.val.as_slice()[r];
+    if tc.fx.kind.as_slice()[r] != tc_facts.T_VARIANT || e == NONE || e == tc_rows.UNK || e == types.ERR || tc_rows.is_lit(e) || tab.tag_of(e) != types.TK_ADT { return (types.GA_ERROR, NONE); }
+    let xs = tab.x(e);
+    if 3 * i + 1 >= xs.len() { return (types.GA_ERROR, NONE); }
+    return (xs[3 * i], xs[3 * i + 1]);
 }
 
-// One pass over the steps: with `report` the diagnostics, else the questions (whether one is
-// not answered yet).
-fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, report: bool) -> bool {
-    let mut waited = false;
-    let refused = unsafety.refused_calls(tc);
-    let flat = tc.tq.tr.lang.flat;
-    let frozen = tc.tq.tr.lang.frozen;
-    let soa_mod = tc.soa_mod;
-    let mut gs = vec.Vec::<Group>.new();
+// E0910, E1407, E1410 over the steps of every checked body's last check and the written
+// applications. The `Flat` and `Frozen` questions the checker did not ask are asked first and
+// decided in one round, which takes apart every component the witness walk reads.
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+    let mut ps = Pass.{ flat: tc.tq.tr.lang.flat, frozen: tc.tq.tr.lang.frozen, soa_mod: tc.soa_mod, report: false, waited: false };
+    let mut sites = mem.replace(&mut tc.lw.sites, sigs.Sites.new());
+    scan(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, &sites);
+    if ps.waited { tc.tq.solve(sg); }
+    ps.report = true;
+    scan(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, &sites);
+    tc.lw.sites = mem.replace(&mut sites, sigs.Sites.new());
+}
+
+fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, body_sites: &sigs.Sites) {
     let mut err = vec.Vec::<u32>.new();
-    let mut buf = vec.Vec::<u8>.new();
+    steps(d, tc, sg, ds, nm, lx, set, t, cut, tree, ps, &mut err);
+    written(d, tc, sg, ds, nm, lx, set, t, tree, ps, &sg.sites, false, &mut err);
+    written(d, tc, sg, ds, nm, lx, set, t, tree, ps, body_sites, true, &mut err);
+    unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+}
+
+// The environment of decl o's scope.
+fn env_of(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, o: u32) -> (u32, consteval.Scope) {
+    let sc = sigs.scope_of(&sg.cx, ds, o, NONE);
+    return (tc.tq.tr.env_of(sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi), sc);
+}
+
+fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, err: &mut vec.Vec<u32>) {
+    let refused = unsafety.refused_calls(tc);
+    let mut gs = vec.Vec::<Group>.new();
     let mut env_d = NONE;
     let mut env: u32 = 0;
+    let mut sc = consteval.no_scope();
     for r in 0..tc.fx.rows() {
         let k = tc.fx.kind.as_slice()[r];
         if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_VARIANT && k != tc_facts.T_STRUCT { continue; }
         let c = tc.fx.decl.as_slice()[r];
         let body = tc.fx.d.as_slice()[r];
-        if c == NONE || c as usize >= ds.decls() || tc.fx.blo.as_slice()[r] == NONE { continue; }
+        if c == NONE || c as usize >= ds.decls() { continue; }
+        if tc.fx.blo.as_slice()[r] == NONE && k != tc_facts.T_VARIANT { continue; }
         if tc.fx.body.as_slice()[body as usize] & tc_facts.B_CHECKED == 0 { continue; }
         let x = tc.fx.tok.as_slice()[r];
         if consteval.tk(t, x) == terminals.T_L_PAREN && search.contains(refused.as_slice(), x) { continue; }
@@ -146,79 +210,134 @@ fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.
         let total = last.b0 + (last.gp_hi - last.gp_lo);
         let mut open = false;
         for i in 0..total {
-            let (bk, v, _) = tc.fx.binding(r, i);
+            let (bk, v) = bind(tc, &sg.cx.tab, r, i);
             if bk == types.GA_ERROR || (bk == types.GA_TYPE && (v == NONE || v == tc_rows.UNK)) { open = true; }
         }
         if open { continue; }
-        let sc = sigs.scope_of(&sg.cx, ds, body, NONE);
         if env_d != body {
-            env = tc.tq.tr.env_of(sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi);
+            let (e, s2) = env_of(tc, sg, ds, body);
+            env = e;
+            sc = s2;
             env_d = body;
         }
-        let scw = [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi];
         let mut hit = false;
         for gi in 0..gs.len() {
             let g = gs.as_slice()[gi];
-            let in_soa = soa_mod != NONE && ds.module.as_slice()[g.decl as usize] == soa_mod;
+            let in_soa = ps.soa_mod != NONE && ds.module.as_slice()[g.decl as usize] == ps.soa_mod;
             for gp in g.gp_lo..g.gp_hi {
                 let j = gp - g.gp_lo;
-                let (bk, v, _) = tc.fx.binding(r, g.b0 + j);
-                if bk != types.GA_TYPE || v == types.ERR || tc_rows.is_lit(v) || consteval.has_error(&sg.cx.tab, v) { continue; }
-                if tc_traits.has_self(&sg.cx.tab, v) { continue; }
-                let nbs = sg.gp_bounds.row(gp).len();
-                let mut flat_bound = false;
-                for q in 0..nbs {
-                    if flat != NONE && sg.b_trait.as_slice()[sg.gp_bounds.row(gp)[q] as usize] == flat { flat_bound = true; }
-                }
-                let it = ds.item.as_slice()[ds_owner(sg, ds, g.decl, gp) as usize];
-                let (pf, ps, pz) = diag_tc.gparam_span(sg, tree, lx, set, t, it, gp);
-                if g.i0 + j == 0 && in_soa && flat_bound {
-                    let tag = sg.cx.tab.tag_of(v);
-                    let row = tag == types.TK_PARAM || (tag == types.TK_ADT && ds.kind.as_slice()[sg.cx.tab.a_of(v) as usize] == decls.DK_STRUCT);
-                    if !row {
-                        if !report { continue; }
-                        buf.clear();
-                        diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
-                        d.begin(910, "");
-                        d.arg("type", buf.as_slice());
-                        d.end(f, s, z);
-                        hit = true;
-                        continue;
-                    }
-                }
-                if !sg.cx.gens.is_view.as_slice()[gp] && !flat_bound && sigs.is_view_in(&sg.cx, ds, v, sc) { continue; }
-                for q in 0..nbs {
-                    let tr = sg.b_trait.as_slice()[sg.gp_bounds.row(gp)[q] as usize];
-                    if tr == NONE || (tr != flat && tr != frozen) { continue; }
-                    let is_flat = tr == flat;
-                    let h = tc.tq.holds(sg, env, v, tr);
-                    if h == tc_traits.A_WAIT { waited = true; }
-                    if !report || h != tc_traits.A_NO { continue; }
-                    let (ok, why, part, path) = bkinds_ext.check_derived_at(&tc.tq, sg, ds, nm, env, v, is_flat);
-                    if ok || why == bkinds_ext.NF_UNKNOWN || why == bkinds_ext.NF_DEPTH || why == bkinds_ext.NF_NONE { continue; }
-                    if tc_traits.has_self(&sg.cx.tab, part) { continue; }
-                    let code: u16 = if is_flat then 1407 else 1410;
-                    d.begin(code, if path.len() == 0 then "self" else "");
-                    buf.clear();
-                    diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
-                    d.arg("type", buf.as_slice());
-                    if path.len() > 0 {
-                        d.arg("path", path.as_slice());
-                        buf.clear();
-                        diag_sigs.display(&mut buf, sg, ds, nm, &scw, part);
-                        d.arg("part", buf.as_slice());
-                    }
-                    d.arg("reason", mem.str_bytes(reason(why, is_flat)));
-                    d.role("param", pf, ps, pz);
-                    d.end(f, s, z);
-                    hit = true;
-                }
+                let (bk, v) = bind(tc, &sg.cx.tab, r, g.b0 + j);
+                if bk != types.GA_TYPE { continue; }
+                let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && g.i0 + j == 0, skip_params: false };
+                if param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, ds_owner(sg, ds, g.decl, gp), gp, v) { hit = true; }
             }
         }
         if hit { err.push(body); }
     }
-    unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
-    return waited;
+}
+
+// The written applications of sites (`body`: the bodies', checked ones only), each once.
+fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, st: &sigs.Sites, body: bool, err: &mut vec.Vec<u32>) {
+    let mut seen = umap.Map.new();
+    let mut env_d = NONE;
+    let mut env: u32 = 0;
+    let mut sc = consteval.no_scope();
+    for k in 0..st.len() {
+        let lo = st.lo.as_slice()[k];
+        if seen.get(lo as u64) != NONE { continue; }
+        let _ = seen.insert(lo as u64, 0);
+        let o = st.owner.as_slice()[k];
+        let a = st.decl.as_slice()[k];
+        if o == NONE || o as usize >= ds.decls() || a as usize >= ds.decls() { continue; }
+        if body && tc.fx.body.as_slice()[o as usize] & tc_facts.B_CHECKED == 0 { continue; }
+        if env_d != o {
+            let (e, s2) = env_of(tc, sg, ds, o);
+            env = e;
+            sc = s2;
+            env_d = o;
+        }
+        let (f, s, z) = diag_tc.tok_range(lx, set, t, lo, st.hi.as_slice()[k]);
+        let args = st.args_of(k);
+        let (glo, ghi) = gens_of(sg, a);
+        let in_soa = ps.soa_mod != NONE && ds.module.as_slice()[a as usize] == ps.soa_mod;
+        let mut hit = false;
+        for gp in glo..ghi {
+            let j = gp - glo;
+            if 3 * j + 1 >= args.len() || args[3 * j] != types.GA_TYPE { continue; }
+            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && j == 0, skip_params: st.alias.as_slice()[k] };
+            if param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, a, gp, args[3 * j + 1]) { hit = true; }
+        }
+        if hit && body { err.push(o); }
+    }
+}
+
+// The rules of generic param gp (of decl gd) bound to type v at `at`: whether one reported.
+fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, at: At, gd: u32, gp: usize, v: u32) -> bool {
+    if v == NONE || v == tc_rows.UNK || v == types.ERR || tc_rows.is_lit(v) || consteval.has_error(&sg.cx.tab, v) { return false; }
+    let bs = sg.gp_bounds.row(gp);
+    let mut flat_bound = false;
+    let mut derived = false;
+    for q in 0..bs.len() {
+        let tr = sg.b_trait.as_slice()[bs[q] as usize];
+        if tr == NONE { continue; }
+        if tr == ps.flat { flat_bound = true; }
+        if tr == ps.flat || tr == ps.frozen { derived = true; }
+    }
+    let soa_rule = at.soa_first && flat_bound;
+    if !derived && !soa_rule { return false; }
+    if tc_traits.has_self(&sg.cx.tab, v) { return false; }
+    let scw = [at.sc.par_lo, at.sc.par_hi, at.sc.own_lo, at.sc.own_hi];
+    let mut buf = vec.Vec::<u8>.new();
+    if soa_rule {
+        let tag = sg.cx.tab.tag_of(v);
+        let row = tag == types.TK_PARAM || (tag == types.TK_ADT && ds.kind.as_slice()[sg.cx.tab.a_of(v) as usize] == decls.DK_STRUCT);
+        if !row {
+            if !ps.report { return false; }
+            diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
+            d.begin(910, "");
+            d.arg("type", buf.as_slice());
+            d.end(at.f, at.s, at.z);
+            return true;
+        }
+    }
+    if !sg.cx.gens.is_view.as_slice()[gp] && !flat_bound && sigs.is_view_in(&sg.cx, ds, v, at.sc) { return false; }
+    if at.skip_params && sg.cx.tab.holds_param(v) { return false; }
+    let mut hit = false;
+    for q in 0..bs.len() {
+        let tr = sg.b_trait.as_slice()[bs[q] as usize];
+        if tr == NONE || (tr != ps.flat && tr != ps.frozen) { continue; }
+        let is_flat = tr == ps.flat;
+        let h = tc.tq.holds(sg, at.env, v, tr);
+        if h == tc_traits.A_WAIT { ps.waited = true; }
+        if !ps.report || h != tc_traits.A_NO { continue; }
+        let (ok, why, part, path) = bkinds_ext.check_derived_at(&tc.tq, sg, ds, nm, at.env, v, is_flat);
+        if ok || why == bkinds_ext.NF_UNKNOWN || why == bkinds_ext.NF_NONE { continue; }
+        if why != bkinds_ext.NF_DEPTH && tc_traits.has_self(&sg.cx.tab, part) { continue; }
+        let code: u16 = if is_flat then 1407 else 1410;
+        d.begin(code, if why == bkinds_ext.NF_DEPTH then "depth" else if path.len() == 0 then "self" else "");
+        buf.clear();
+        diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
+        d.arg("type", buf.as_slice());
+        if why == bkinds_ext.NF_DEPTH {
+            buf.clear();
+            bytes.push_u32(&mut buf, layout.MAX_DEPTH);
+            d.arg("limit", buf.as_slice());
+        } else {
+            if path.len() > 0 {
+                d.arg("path", path.as_slice());
+                buf.clear();
+                diag_sigs.display(&mut buf, sg, ds, nm, &scw, part);
+                d.arg("part", buf.as_slice());
+            }
+            d.arg("reason", mem.str_bytes(reason(why, is_flat)));
+        }
+        let it = ds.item.as_slice()[gd as usize];
+        let (pf, pz0, pz) = diag_tc.gparam_span(sg, tree, lx, set, t, it, gp);
+        d.role("param", pf, pz0, pz);
+        d.end(at.f, at.s, at.z);
+        hit = true;
+    }
+    return hit;
 }
 
 // The decl whose generic params hold row gp: g, or (a trait method's group) its trait.

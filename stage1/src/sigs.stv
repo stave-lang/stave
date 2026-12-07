@@ -437,7 +437,41 @@ pub struct Sigs {
     pub al_decl: vec.Vec<u32>,
     pub al_sargs: ragged.Ragged<u32>,
     pub al_mask: ragged.Ragged<u8>,
+    // the struct and enum applications the signatures wrote
+    pub sites: Sites,
     pub rows: Rows,
+}
+
+// The struct and enum applications a lowering met (stage0's ADT sites of written types, whose
+// bounds are checked after the signatures or the bodies): per site its item, first and last
+// token, the ADT, the decl whose scope it was lowered in (`Lw.cur`), whether it is inside an alias
+// target, and its generic arguments (3 words each) from `a_lo` on.
+pub struct Sites {
+    pub it: vec.Vec<u32>,
+    pub lo: vec.Vec<u32>,
+    pub hi: vec.Vec<u32>,
+    pub decl: vec.Vec<u32>,
+    pub owner: vec.Vec<u32>,
+    pub alias: vec.Vec<bool>,
+    pub a_lo: vec.Vec<u32>,
+    pub args: vec.Vec<u32>,
+}
+
+impl Sites {
+    pub fn new() -> Sites {
+        return Sites.{ it: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), owner: vec.Vec::<u32>.new(), alias: vec.Vec::<bool>.new(), a_lo: vec.Vec::<u32>.new(), args: vec.Vec::<u32>.new() };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.lo.len();
+    }
+
+    // The generic arguments of site k (3 words each).
+    pub fn args_of(&self, k: usize) -> &[u32] from self {
+        let a = self.a_lo.as_slice()[k] as usize;
+        let b = if k + 1 < self.a_lo.len() then self.a_lo.as_slice()[k + 1] as usize else self.args.len();
+        return &self.args.as_slice()[a..b];
+    }
 }
 
 // The lowering's stacks: frames (op, row, x, y), the types and generic arguments made.
@@ -514,6 +548,7 @@ pub struct Lw {
     td_it: vec.Vec<u32>,
     td_lo: vec.Vec<u32>,
     td_hi: vec.Vec<u32>,
+    pub sites: Sites,
     // nesting of `lower` (the outermost reports the refusals made inside it); the table's
     // refusal count when an owner last reported (a refusal is reported by the innermost owner
     // around it: a written type, else the declaration whose signature is built)
@@ -523,7 +558,7 @@ pub struct Lw {
 
 impl Lw {
     pub fn new() -> Lw {
-        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), nest: 0, claimed: 0 };
+        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), sites: Sites.new(), nest: 0, claimed: 0 };
     }
 
     pub fn push_dsc_al(&mut self, d: u32, args: &[u32]) {
@@ -1439,6 +1474,17 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
                 cx.tab.push(w);
             }
             let r = if err then ERR else cx.tab.intern(types.TK_ADT, x, 0);
+            if lw.cur != NONE {
+                let (lo, hi) = span_of(tree, t, cut, g);
+                lw.sites.it.push(it);
+                lw.sites.lo.push(lo);
+                lw.sites.hi.push(hi);
+                lw.sites.decl.push(x);
+                lw.sites.owner.push(lw.cur);
+                lw.sites.alias.push(lw.rec_alias);
+                lw.sites.a_lo.push(lw.sites.args.len() as% u32);
+                lw.sites.args.extend_from_slice(lw.tmp.as_slice());
+            }
             if !lw.counting && lw.discard > 0 && r != ERR && r != NONE { lw.dsc_tys.push(r); }
             if lw.rec_alias && lw.discard > 0 && args_has_params(&cx.tab, lw.tmp.as_slice()) { lw.push_raw_tmp(false, true, x); }
             lw.vals.push(r);
@@ -2426,6 +2472,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         al_decl: vec.Vec::<u32>.new(),
         al_sargs: ragged.Ragged::<u32>.new(),
         al_mask: ragged.Ragged::<u8>.new(),
+        sites: Sites.new(),
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new() },
     };
     let mut lw = Lw.new();
@@ -2683,6 +2730,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         dlast = a;
         sg.rows.add(D_E0005, lw.td_it.as_slice()[x], a, lw.td_hi.as_slice()[x], NONE, NONE, ERR, consteval.no_scope());
     }
+    sg.sites = mem.replace(&mut lw.sites, Sites.new());
     return sg;
 }
 
