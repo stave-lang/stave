@@ -15,15 +15,49 @@ import ir.types;
 const NONE: u32 = tc_rows.NONE;
 
 impl tc_rows.Typeck {
-    // The fix of every E0201 row the current check of the body made.
-    pub fn fixes(&mut self, sg: &sigs.Sigs) {
+    // The fix of every E0201 row the current check of the body made, and its `help` callee: the
+    // call that made the value (parentheses and `unsafe(..)` around it aside) says more than the
+    // call the value is an argument of.
+    pub fn fixes(&mut self, sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast) {
         for k in 0..self.dg.len() {
             if self.dg.pass.as_slice()[k] != self.pass || self.dg.case.as_slice()[k] != tc_rows.C_PENDING { continue; }
             let want = self.dg.a.as_slice()[k];
             let found = self.dg.b.as_slice()[k];
             let c = self.fix_of(sg, want, found);
             self.dg.case.as_mut_slice()[k] = c;
+            let made = self.call_of_expr(tree, t, self.dg.n.as_slice()[k]);
+            if made != NONE { self.dg.callee.as_mut_slice()[k] = made; }
         }
+    }
+
+    // The declared fn or method whose call is the whole of expression node n, parentheses and
+    // `unsafe(..)` around it aside (NONE: none).
+    pub fn call_of_expr(&self, tree: &ast.Ast, t: &lex.Tokens, n0: u32) -> u32 {
+        let mut n = n0;
+        while n != NONE {
+            let k = tree.kind.as_slice()[n as usize];
+            let a = tree.tok.as_slice()[n as usize];
+            if k == node_kinds.KIND_POSTFIX {
+                let e = tree.tok_end.as_slice()[n as usize];
+                let ce = self.called_end.as_slice()[n as usize];
+                if ce != NONE && ce + 1 == e { return self.called.as_slice()[n as usize]; }
+                return NONE;
+            }
+            let ks = tree.kids.row(n as usize);
+            if k == node_kinds.KIND_PRIMARY && t.kind.as_slice()[a as usize] == terminals.T_L_PAREN {
+                // `(e)`, not the tuple `(e,)`
+                if ks.len() != 1 { return NONE; }
+                let c = self.base + ks[0] as usize;
+                if t.kind.as_slice()[tree.tok_end.as_slice()[c] as usize] == terminals.T_COMMA { return NONE; }
+                n = c as% u32;
+            } else if k == node_kinds.KIND_UNARY && t.kind.as_slice()[a as usize] == terminals.T_KW_UNSAFE {
+                if ks.len() == 0 { return NONE; }
+                n = (self.base + ks[ks.len() - 1] as usize) as% u32;
+            } else {
+                return NONE;
+            }
+        }
+        return NONE;
     }
 
     // The literal of every E0202 row of the current check (its group in `a`): the group's first

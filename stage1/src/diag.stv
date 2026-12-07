@@ -191,16 +191,21 @@ impl Diags {
         return &self.arg_bytes.as_slice()[lo..(self.arg_end.as_slice()[k] as usize)];
     }
 
-    // The argument entry of diagnostic i that fills the hole `name`.
-    fn find_arg(&self, i: usize, name: &[u8]) -> usize {
+    // The argument entry of diagnostic i that fills the hole `name`, `NO_ARG` for none.
+    fn lookup_arg(&self, i: usize, name: &[u8]) -> usize {
         let lo = self.arg_lo.as_slice()[i] as usize;
         let hi = self.arg_hi.as_slice()[i] as usize;
         for k in lo..hi {
             let h = self.arg_hole.as_slice()[k];
             if h != idx.NONE && self.reg.hole_name.get(h as usize).eq(name) { return k; }
         }
-        self.bad.set(true);
         return NO_ARG;
+    }
+
+    fn find_arg(&self, i: usize, name: &[u8]) -> usize {
+        let k = self.lookup_arg(i, name);
+        if k == NO_ARG { self.bad.set(true); }
+        return k;
     }
 
     // 0 error, 1 warning.
@@ -251,6 +256,29 @@ impl Diags {
         self.expand(i, self.reg.shape_message.get(self.shape.as_slice()[i] as usize), true, out);
     }
 
+    // The advisory `help` of diagnostic i into `out`: false, `out` untouched, for a shape without
+    // one or one that names a hole the diagnostic was not given.
+    pub fn help(&self, i: usize, out: &mut vec.Vec<u8>) -> bool {
+        let t = self.reg.shape_help.get(self.shape.as_slice()[i] as usize);
+        let n = t.len();
+        if n == 0 { return false; }
+        let mut p: usize = 0;
+        while p < n {
+            if t[p] == 123 && p + 1 < n && t[p + 1] == 123 {
+                p = p + 2;
+            } else if t[p] == 123 {
+                let mut e = p + 1;
+                while e < n && t[e] != 125 { e = e + 1; }
+                if self.lookup_arg(i, &t[(p + 1)..e]) == NO_ARG { return false; }
+                p = e + 1;
+            } else {
+                p = p + 1;
+            }
+        }
+        self.expand(i, t, true, out);
+        return true;
+    }
+
     // The rows in canonical order, duplicates dropped. `rank[f]` is file f's rank by (package
     // name, display path).
     pub fn order(&self, rank: &[u32]) -> vec.Vec<u32> {
@@ -281,15 +309,23 @@ impl Diags {
     fn order_ties(&self, fk: &[u32], off: &[u32], code: &[u32]) -> vec.Vec<u32> {
         let n = self.len();
         let mut msg = diag_reg.Strs.new();
+        let mut hlp = diag_reg.Strs.new();
         let mut sev = vec.Vec::<u32>.with_capacity(n);
         let mut buf = vec.Vec::<u8>.new();
         for i in 0..n {
             buf.clear();
             self.message(i, &mut buf);
             msg.push(buf.as_slice());
+            buf.clear();
+            let _ = self.help(i, &mut buf);
+            hlp.push(buf.as_slice());
             sev.push(self.severity(i) as u32);
         }
-        let mut p = refine(refine(col.iota(n), sev.as_slice()), self.size.as_slice());
+        // of two rows equal in the rest, the one with the greater `help` (none is least) is kept
+        let hr = ranks(&hlp);
+        let mut hk = vec.Vec::<u32>.with_capacity(n);
+        for i in 0..n { hk.push((n - 1) as% u32 - hr.as_slice()[i]); }
+        let mut p = refine(refine(refine(col.iota(n), hk.as_slice()), sev.as_slice()), self.size.as_slice());
         p = refine(p, ranks(&msg).as_slice());
         p = refine(refine(refine(p, code), off), fk);
         let mut out = vec.Vec::<u32>.with_capacity(n);

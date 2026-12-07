@@ -218,6 +218,16 @@ pub struct Typeck {
     pub fc_node: vec.Vec<u32>,
     pub fc_want: vec.Vec<u32>,
     pub fc_why: vec.Vec<u32>,
+    pub fc_callee: vec.Vec<u32>,
+    // per `Postfix` row: the declared fn or method of its last call step (NONE: another callee)
+    // and that call's `)` token. A value that is a call ending at a node's last token has that
+    // callee (`call_of_expr`).
+    pub called: vec.Vec<u32>,
+    pub called_end: vec.Vec<u32>,
+    // the declared fn or method whose call the argument being coerced, or the `let` or `match`
+    // value whose pattern is being checked, is (NONE: none or not a declared one): the callee a
+    // type error row names in its `help`
+    pub help_callee: u32,
     // the type errors found (`report`), one row each: code, case (`C_*` of the code), the decl
     // whose body found it and the check of that body (`pass`: a body checked again in a later
     // round keeps only its last check's rows), the primary span (first and last global token),
@@ -383,10 +393,12 @@ pub struct Rows {
     pub why: vec.Vec<u32>,
     pub x: vec.Vec<u32>,
     pub sc: vec.Vec<u32>,
+    // the declared fn or method a row's `help` shows (NONE: none)
+    pub callee: vec.Vec<u32>,
 }
 
 pub fn rows() -> Rows {
-    return Rows.{ code: vec.Vec::<u16>.new(), case: vec.Vec::<u8>.new(), d: vec.Vec::<u32>.new(), pass: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), n: vec.Vec::<u32>.new(), why: vec.Vec::<u32>.new(), x: vec.Vec::<u32>.new(), sc: vec.Vec::<u32>.new() };
+    return Rows.{ code: vec.Vec::<u16>.new(), case: vec.Vec::<u8>.new(), d: vec.Vec::<u32>.new(), pass: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), n: vec.Vec::<u32>.new(), why: vec.Vec::<u32>.new(), x: vec.Vec::<u32>.new(), sc: vec.Vec::<u32>.new(), callee: vec.Vec::<u32>.new() };
 }
 
 impl Rows {
@@ -663,10 +675,25 @@ impl Typeck {
         g.n.push(n);
         g.why.push(why);
         g.x.push(NONE);
+        g.callee.push(NONE);
         g.sc.push(self.sc.par_lo);
         g.sc.push(self.sc.par_hi);
         g.sc.push(self.sc.own_lo);
         g.sc.push(self.sc.own_hi);
+    }
+
+    // The declared fn or method c (a decl, or any other callee: none is shown) the last row's `help`
+    // shows.
+    pub fn set_callee(&mut self, c: u32) {
+        let k = self.dg.callee.len() - 1;
+        self.dg.callee.as_mut_slice()[k] = c;
+    }
+
+    // The declared fn or method of the call that is chain row r's last step and ends at token tok
+    // (NONE: none, or another end).
+    pub fn call_ending(&self, r: u32, tok: u32) -> u32 {
+        if r == NONE || self.called_end.as_slice()[r as usize] != tok { return NONE; }
+        return self.called.as_slice()[r as usize];
     }
 
     // The root of literal group value v.
@@ -685,6 +712,7 @@ impl Typeck {
     pub fn mismatch(&mut self, e: usize, v: u32, want: u32, why: u32) {
         let found = if is_lit(v) then self.lit_kind(v) else v;
         self.report(201, C_PENDING, e as% u32, want, found, why);
+        self.set_callee(self.help_callee);
     }
 
     // A type read from the signatures: the error type is not modeled after an error.
@@ -778,6 +806,7 @@ impl Typeck {
             self.fc_node.push(e as% u32);
             self.fc_want.push(want);
             self.fc_why.push(why);
+            self.fc_callee.push(self.help_callee);
             return;
         }
         if self.coercible(tab, v, want) {
@@ -791,6 +820,7 @@ impl Typeck {
             self.fc_node.push(e as% u32);
             self.fc_want.push(want);
             self.fc_why.push(why);
+            self.fc_callee.push(self.help_callee);
             return;
         }
         // a node without a value (a module, type, or fn path) is no mismatch
@@ -798,10 +828,13 @@ impl Typeck {
         self.mismatch(e, v, want, why);
     }
 
-    // `coerce` of argument node a against its parameter type want: a `&mut` one is reborrowed
-    // (stage0's `note_reborrow`), a `never` one has no value to reborrow.
-    pub fn coerce_arg(&mut self, tab: &types.Table, a: usize, want: u32, why: u32) {
+    // `coerce` of argument node a against its parameter type want of a call of callee (a decl, or
+    // a sentinel for a call that has none): a `&mut` one is reborrowed (stage0's `note_reborrow`),
+    // a `never` one has no value to reborrow.
+    pub fn coerce_arg(&mut self, tab: &types.Table, a: usize, want: u32, why: u32, callee: u32) {
+        self.help_callee = callee;
         self.coerce(tab, a, want, why);
+        self.help_callee = NONE;
         if is_mut_ref(tab, want) && self.fx.co.as_slice()[a] & tc_facts.C_KIND != tc_facts.C_NEVER { self.fx.reborrow(a); }
     }
 
@@ -960,7 +993,7 @@ impl Typeck {
                 self.mask_mismatch(tab, a, v, want);
                 continue;
             }
-            self.coerce_arg(tab, a, want, NONE);
+            self.coerce_arg(tab, a, want, NONE, NONE);
             if tc_builtins.is_div_const(callee) {
                 self.dc_row.push(a as% u32);
                 self.dc_ty.push(want);
