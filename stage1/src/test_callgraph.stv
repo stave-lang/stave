@@ -745,6 +745,17 @@ test fn instances_end_at_stage0s_limits() {
     debug.assert(!c.g.capped && c.node("f100") != NONE && c.d.len() == 0 && c.fx == recursion.FX_REPORT, "a chain of 100 distinct generics: every instance made, no cut (stage0 accepts it)");
 }
 
+const GENERIC_ITEM_VALUE: &str = "fn d<T>(x: T, n: u32) -> u32 {\n    let f: fn(T, u32) -> u32 = d::<T>;\n    if n == 0 { return 0; }\n    return f(x, n - 1);\n}\nfn main() {\n    let r = d(1u8, 3);\n}\n";
+
+const GENERIC_ITEM_ARG: &str = "fn ap<T>(f: fn(T, u32) -> u32, x: T, n: u32) -> u32 {\n    return f(x, n);\n}\nfn d<T>(x: T, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return ap(d::<T>, x, n - 1);\n}\nfn main() {\n    let r = d(1u8, 3);\n}\n";
+
+test fn generic_item_values() {
+    let r = run_all(GENERIC_ITEM_VALUE);
+    debug.assert(r.g.whole && r.edge(r.node("d"), r.node("d")) && r.count(1402) == 1, "a fn value of an instance's generic named with its own params: its fn type made, the call through it an edge");
+    let s = run_all(GENERIC_ITEM_ARG);
+    debug.assert(s.g.whole && s.edge(s.node("ap"), s.node("d")) && s.count(1402) == 1, "passed to another instance: its param's fn type made, the cycle through it found");
+}
+
 test fn partial_graph_answers() {
     let r = run_all(GENERIC_STRUCT);
     debug.assert(!r.g.whole && r.fx == recursion.FX_STOP, "a graph that answers nothing with an unmarked fn's cycle: stage0 surely reports it, no effect code");

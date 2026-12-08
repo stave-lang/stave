@@ -1377,6 +1377,7 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
         return;
     }
     let sure = fl0 & tc_facts.B_ERROR_UNK == 0 && ds.flags.as_slice()[d as usize] & decls.F_KERNEL == 0 && cg_drops.within_limits(x.sg, ds, x.tree, &x.ix, &mut st.ix, x.loc, x.nty, ub, d);
+    if x.whole_builtins && inst { want_fn_types(x, g, st, d, rows); }
     st.cur = n;
     st.sure_ctx = sure;
     fw.clear_fn_items();
@@ -1412,6 +1413,36 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
         cg_vflow.body_flow(&vx, &st.ranges, &mut st.ix, fw, g.of_decl.as_slice(), g.open.as_mut_slice(), g.exit.as_mut_slice(), n, d, rows, follow, pos.as_mut_slice(), f_tok.as_slice(), f_row.as_slice(), f_called.as_slice());
     }
     st.sure_ctx = true;
+}
+
+// Asks `build_all` to make the fn types of an instance's body (decl d, target rows `rows`) the
+// table lacks: the fn-value flow reads each binding, expression, fn item, and value call in the
+// instance, and a value whose type has no substitution in the table is in no slot or table, so a
+// call through it would have no edge. A type the table cannot hold leaves those calls unresolved.
+fn want_fn_types(x: &In, g: &mut Graph, st: &mut St, d: u32, rows: &[u32]) {
+    let it = x.ds.item.as_slice()[d as usize];
+    let base = x.tree.item_node.as_slice()[it as usize] as usize;
+    let top = base + x.ds.node.as_slice()[d as usize] as usize;
+    let lo = top - x.tree.size.as_slice()[top] as usize;
+    let mut lack = false;
+    for r in lo..top + 1 {
+        if want_fn_type(x, st, x.loc[r]) { lack = true; }
+        if want_fn_type(x, st, x.nty[r]) { lack = true; }
+    }
+    for j in 0..rows.len() {
+        let r = rows[j] as usize;
+        let k = x.fx.kind.as_slice()[r];
+        if k == tc_facts.T_FN && want_fn_type(x, st, x.fx.val.as_slice()[r]) { lack = true; }
+        if k == tc_facts.T_FN_VALUE && want_fn_type(x, st, x.fx.ty.as_slice()[r]) { lack = true; }
+    }
+    if lack { g.unknown(W_CALL); }
+}
+
+// Whether fn type t of the body being read has no substitution in the table (then asked for).
+fn want_fn_type(x: &In, st: &mut St, t: u32) -> bool {
+    if !cg_whole.is_fn_ty(&x.sg.cx.tab, t) || x.ix.sub(&x.sg.cx.tab, &mut st.ix, t) != NONE { return false; }
+    want(st, t as usize, NONE, false);
+    return true;
 }
 
 // Marks non-`TK_FN` declared parameters of node `n` whose substituted type is `TK_FN` as `SRC_TOP`.
