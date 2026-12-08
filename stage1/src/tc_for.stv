@@ -1,0 +1,297 @@
+// The body checker's source rules of a `for` loop (types/check, see `typeck`), stage0's
+// `for_stmt`: the source's class by its type (`for_source`), whether an array or `[T]` source is
+// a place (`for_place`), and from them E0219 (a source that is none, or a chunk loop over a range
+// or an iterator), E0601 (a chunk loop over an array or sequence without a tail clause, whose
+// length is not a multiple of the lanes; case `element-loop`: a tail clause on a loop that is no
+// chunk loop), and, for a `&mut` chunk binding, E0503 case `shared-ref` (a `&` sequence) or E0219
+// case `mut-chunk` (an array value), and E0201 when the lanes' type is not the source's element.
+// Decided once, at the loop's body; the place answer is the loop's kind's too (`for_fact`). A loop
+// whose rules are not decided here (a source or annotation not known, a place not told from a
+// value, a method lookup still open) is `stage0_only` (`typeck.enter_for`), and so is an iterator
+// whose `next` (E0219 `next-shape`, `not-source`, `as-slice` at the element) `element` does not
+// find.
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import lex;
+import modules;
+import resolve;
+import sigs;
+import tc_rows;
+import ir.types;
+import std.mem;
+
+const NONE: u32 = tc_rows.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+// Source classes (stage0's `ForSource`).
+pub const FS_ERROR: u8 = 0;
+pub const FS_RANGE: u8 = 1;
+pub const FS_ARRAY: u8 = 2;
+pub const FS_SLICE_PLACE: u8 = 3;
+pub const FS_SEQ: u8 = 4;
+pub const FS_VEC_SEQ: u8 = 5;
+pub const FS_VEC_VALUE: u8 = 6;
+pub const FS_ITER: u8 = 7;
+pub const FS_ITER_MUT: u8 = 8;
+pub const FS_SHARED_ITER: u8 = 9;
+pub const FS_REF_REF: u8 = 10;
+pub const FS_NOT_SOURCE: u8 = 11;
+// a type this stage does not take apart
+pub const FS_UNKNOWN: u8 = 12;
+
+// A three-way answer: no, yes, not decided here.
+const A_NO: u8 = 0;
+const A_YES: u8 = 1;
+const A_OPEN: u8 = 2;
+
+// E0219 cases (`tc_rows` rows: n = the source row).
+pub const C_PLACE: u8 = 0;
+pub const C_MUT_BINDING: u8 = 1;
+pub const C_MUT_CHUNK: u8 = 2;
+pub const C_SHARED_ITER: u8 = 3;
+pub const C_REF_REF: u8 = 4;
+pub const C_VEC_VALUE: u8 = 5;
+pub const C_AS_SLICE: u8 = 6;
+pub const C_NOT_SOURCE: u8 = 7;
+// case `next-shape`: a = why (`W_*`), why = `WHY_DECL |` the `next` decl
+pub const C_NEXT_SHAPE: u8 = 8;
+// Why a `next` is not the loop's (the registry's `why` choices, in order).
+pub const W_RECEIVER: u32 = 0;
+pub const W_PARAMS: u32 = 1;
+pub const W_GENERICS: u32 = 2;
+pub const W_RESULT: u32 = 3;
+// the shape is the loop's; not decided from the declaration (a result of a param type)
+pub const W_OK: u32 = 4;
+pub const W_OPEN: u32 = 5;
+// E0601 case `element-loop` (n = the tail clause row); E0503 case `shared-ref` (n = the source
+// row).
+pub const C_ELEMENT_LOOP: u8 = 1;
+pub const C_SHARED_REF: u8 = 1;
+
+// The class of a source of type t (decided, not `UNK`), with its mutability for a sequence;
+// vec_item: `std.vec.Vec` (NONE without one).
+pub fn for_source(tab: &types.Table, t: u32, vec_item: u32) -> (u8, bool) {
+    if t == NONE || t == ERR { return (FS_ERROR, false); }
+    let tag = tab.tag_of(t);
+    if tag == types.TK_RANGE {
+        let el = tab.a_of(t);
+        if el == NONE || el == ERR { return (FS_ERROR, false); }
+        if el == UNK { return (FS_UNKNOWN, false); }
+        return (if tab.tag_of(el) == types.TK_INT then FS_RANGE else FS_NOT_SOURCE, false);
+    }
+    if tag == types.TK_ARRAY { return (FS_ARRAY, false); }
+    if tag == types.TK_SLICE { return (FS_SLICE_PLACE, false); }
+    if tag == types.TK_ADT { return (if vec_item != NONE && tab.a_of(t) == vec_item then FS_VEC_VALUE else FS_ITER, false); }
+    if tag == types.TK_PARAM { return (FS_ITER, false); }
+    if tag == types.TK_SELF { return (FS_UNKNOWN, false); }
+    if tag != types.TK_REF { return (FS_NOT_SOURCE, false); }
+    let m = tab.a_of(t) == 1;
+    let inner = tab.b_of(t);
+    if inner == ERR || inner == NONE { return (FS_ERROR, m); }
+    if inner == UNK { return (FS_UNKNOWN, m); }
+    let it = tab.tag_of(inner);
+    if it == types.TK_ARRAY || it == types.TK_SLICE { return (FS_SEQ, m); }
+    if it == types.TK_ADT && vec_item != NONE && tab.a_of(inner) == vec_item {
+        let xs = tab.x(inner);
+        return (if xs.len() >= 3 && xs[0] == types.GA_TYPE then FS_VEC_SEQ else FS_ERROR, m);
+    }
+    if it == types.TK_REF { return (FS_REF_REF, m); }
+    if it == types.TK_ADT || it == types.TK_PARAM { return (if m then FS_ITER_MUT else FS_SHARED_ITER, m); }
+    if it == types.TK_SELF { return (FS_UNKNOWN, m); }
+    return (FS_NOT_SOURCE, m);
+}
+
+impl tc_rows.Typeck {
+    // The source rules of a `for` loop over source row it (NONE: none) of type src, annotation b
+    // (NONE: none; `ERR`: of the error type, an element loop), tail clause row tc (NONE: none):
+    // reports them when they are decided; returns the source's class (`FS_UNKNOWN`: not decided)
+    // and whether it is a place.
+    pub fn for_rules(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, it: u32, src: u32, b: u32, chunk: bool, tc: u32) -> (u8, bool) {
+        if it == NONE || src == UNK || b == UNK { return (FS_UNKNOWN, false); }
+        let tab0 = &sg.cx.tab;
+        let (cls, smut) = for_source(tab0, src, self.vec_item);
+        if cls == FS_UNKNOWN { return (FS_UNKNOWN, false); }
+        let n = it as usize;
+        let mb = b != NONE && b != ERR && tab0.tag_of(b) == types.TK_REF && tab0.a_of(b) == 1;
+        let mut place = false;
+        if cls == FS_ARRAY || cls == FS_SLICE_PLACE {
+            let p = self.for_place(sg, ds, t, tree, n);
+            if p == A_OPEN { return (FS_UNKNOWN, false); }
+            place = p == A_YES;
+        }
+        let mut case = NONE;
+        if cls == FS_SHARED_ITER {
+            let inner = sg.cx.tab.b_of(src);
+            let a = self.has_as_slice(sg, ds, nm, inner);
+            if a == A_OPEN { return (FS_UNKNOWN, false); }
+            case = if a == A_YES then C_AS_SLICE as u32 else C_SHARED_ITER as u32;
+        }
+        if place {
+            case = if mb then C_MUT_BINDING as u32 else C_PLACE as u32;
+        } else if cls == FS_VEC_VALUE {
+            case = C_VEC_VALUE as u32;
+        } else if cls == FS_REF_REF {
+            case = C_REF_REF as u32;
+        } else if cls == FS_NOT_SOURCE || cls == FS_SLICE_PLACE || (chunk && (cls == FS_RANGE || cls == FS_ITER || cls == FS_ITER_MUT)) {
+            case = C_NOT_SOURCE as u32;
+        }
+        if case != NONE { self.report(219, case as% u8, it, NONE, NONE, NONE); }
+        if !chunk {
+            // stage0's span of a node without children (`tail exact;`) is its first token; an
+            // annotation of the error type checks no tail
+            if tc != NONE && b != ERR {
+                let a = tree.tok.as_slice()[tc as usize];
+                let one = tree.kids.row(tc as usize).len() == 0;
+                self.report_span(601, C_ELEMENT_LOOP, if one then a else NONE, if one then a else NONE, tc, NONE, NONE, NONE);
+            }
+            return (cls, place);
+        }
+        if src == ERR { return (cls, place); }
+        let tab = &mut sg.cx.tab;
+        let v = if tab.tag_of(b) == types.TK_REF then tab.b_of(b) else b;
+        let lane = tab.a_of(v);
+        // the source's element: the lanes' type (E0201 against `&[lane]`)
+        let el = if cls == FS_ARRAY || cls == FS_SLICE_PLACE then tab.a_of(src) else if cls == FS_SEQ then tab.a_of(tab.b_of(src)) else if cls == FS_VEC_SEQ then tab.x(tab.b_of(src))[1] else NONE;
+        if el != NONE && el != lane {
+            let s = tab.key(types.TK_SLICE, lane, 0);
+            let want = tab.mk_ref(false, s);
+            self.mismatch(n, src, want, NONE);
+        }
+        if tc == NONE && (cls == FS_ARRAY || cls == FS_SEQ || cls == FS_VEC_SEQ) && !lanes_divide(&sg.cx.tab, src, v) {
+            self.report(601, 0u8, it, src, NONE, NONE);
+        }
+        if mb {
+            if (cls == FS_SEQ || cls == FS_VEC_SEQ) && !smut {
+                self.report(503, C_SHARED_REF, it, NONE, NONE, NONE);
+            } else if cls == FS_ARRAY && !place {
+                self.report(219, C_MUT_CHUNK, it, NONE, NONE, NONE);
+            }
+        }
+        return (cls, place);
+    }
+
+    // Whether source row n is a place (stage0's `is_place` of a `for` source): `*e`, `unsafe(..)
+    // e` of a place, a place in parentheses, a local, `self`, or a `static` by a plain path, a
+    // chain whose last step is a field, tuple field, or element.
+    fn for_place(&self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, n0: usize) -> u8 {
+        let mut n = n0;
+        loop {
+            let k = consteval.kind(tree, n);
+            let a = tree.tok.as_slice()[n];
+            let ta = consteval.tk(t, a);
+            let ks = tree.kids.row(n);
+            if k == node_kinds.KIND_UNARY {
+                if ta == terminals.T_STAR { return A_YES; }
+                if ta != terminals.T_KW_UNSAFE || ks.len() == 0 { return A_NO; }
+                n = self.base + ks[ks.len() - 1] as usize;
+                continue;
+            }
+            if k == node_kinds.KIND_PRIMARY {
+                if ta == terminals.T_L_PAREN {
+                    if ks.len() != 1 || consteval.tk(t, tree.tok_end.as_slice()[n] - 2) == terminals.T_COMMA { return A_NO; }
+                    n = self.base + ks[0] as usize;
+                    continue;
+                }
+                if ta == terminals.T_KW_SELF { return A_YES; }
+                if ta != terminals.T_IDENT { return A_NO; }
+                return self.names_place(sg, ds, n);
+            }
+            if k != node_kinds.KIND_POSTFIX || ks.len() == 0 { return A_NO; }
+            let last = tree.tok_end.as_slice()[n] - 1;
+            let tl = consteval.tk(t, last);
+            if tl == terminals.T_R_BRACKET || tl == terminals.T_INT_LIT || tl == terminals.T_FLOAT_LIT { return A_YES; }
+            if tl != terminals.T_IDENT { return if tl == terminals.T_GT then A_OPEN else A_NO; }
+            // a field step, or a path step of a head that names one (`m.TABLE`)
+            let prim = self.base + ks[0] as usize;
+            let ph = consteval.tk(t, tree.tok.as_slice()[prim]);
+            if ph != terminals.T_IDENT && ph != terminals.T_KW_SELF_TYPE { return A_YES; }
+            let (lo, hi) = sg.cx.uses.range(self.it, (prim - self.base) as% u32);
+            let off = t.start.as_slice()[last as usize];
+            for u in lo..hi {
+                if sg.cx.uses.off.as_slice()[u] == off { return self.names_place(sg, ds, prim); }
+            }
+            return A_YES;
+        }
+    }
+
+    // Whether the path headed by row p names a local or a `static` (its last use).
+    fn names_place(&self, sg: &sigs.Sigs, ds: &decls.Decls, p: usize) -> u8 {
+        let (lo, hi) = sg.cx.uses.range(self.it, (p - self.base) as% u32);
+        if lo == hi { return A_NO; }
+        let u = hi - 1;
+        if sg.cx.uses.tag.as_slice()[u] == resolve.TAG_LOCAL { return A_YES; }
+        let d = sg.cx.uses.target.as_slice()[u];
+        if d == NONE || d as usize >= ds.decls() { return A_NO; }
+        return if ds.kind.as_slice()[d as usize] == decls.DK_STATIC then A_YES else A_NO;
+    }
+
+    // E0219 case `next-shape` at source row it: method m, the `next` its lookup found, is not
+    // the loop's for reason w (`W_*`). The element is of the error type.
+    pub fn next_shape(&mut self, it: u32, m: u32, w: u32) -> u32 {
+        self.report(219, C_NEXT_SHAPE, it, w, NONE, tc_rows.WHY_DECL | m);
+        return ERR;
+    }
+
+    // Why method decl m, as declared, is not the loop's `next` (`W_*` in stage0's order of the
+    // checks): `W_OK` when it is, `W_OPEN` when its result is a type an instance decides.
+    pub fn next_why_of(&self, sg: &sigs.Sigs, m: u32) -> u32 {
+        if m == NONE { return W_OPEN; }
+        if sg.sflags.as_slice()[m as usize] & sigs.SF_SELF_MASK != sigs.SF_SELF_MUT { return W_RECEIVER; }
+        if sg.params.row(m as usize).len() != 1 { return W_PARAMS; }
+        if sg.cx.gens.lo.as_slice()[m as usize] != sg.cx.gens.lo.as_slice()[m as usize + 1] { return W_GENERICS; }
+        let tab = &sg.cx.tab;
+        let ret = sg.cx.ty.as_slice()[m as usize];
+        if ret == NONE || ret == ERR || ret == UNK { return W_OPEN; }
+        let tag = tab.tag_of(ret);
+        if tag == types.TK_PARAM || tag == types.TK_SELF { return W_OPEN; }
+        if tag == types.TK_ADT && self.opt != NONE && tab.a_of(ret) == self.opt {
+            let xs = tab.x(ret);
+            return if xs.len() >= 3 && xs[0] == types.GA_TYPE then W_OK else W_RESULT;
+        }
+        return W_RESULT;
+    }
+
+    // E0219 at source row it of type src, a generic param (or `&mut` one) no bound of which has
+    // a `next`: case `as-slice` when one has an `as_slice`, else `not-source`. `UNK`: that lookup
+    // is not decided.
+    pub fn no_next(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, it: u32, src: u32) -> u32 {
+        let x = if sg.cx.tab.tag_of(src) == types.TK_REF then sg.cx.tab.b_of(src) else src;
+        let a = self.has_as_slice(sg, ds, nm, x);
+        if a == A_OPEN { return UNK; }
+        self.report(219, if a == A_YES then C_AS_SLICE else C_NOT_SOURCE, it, NONE, NONE, NONE);
+        return ERR;
+    }
+
+    // Whether a value of type x has an `as_slice` method (stage0's `has_as_slice` of a `&` source
+    // that is no iterator).
+    fn has_as_slice(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, x: u32) -> u8 {
+        let s = modules.lookup(&nm.tab, mem.str_bytes("as_slice"));
+        if s == NONE { return A_NO; }
+        let (m, _, _) = self.recv_method(sg, ds, x, s);
+        if self.lk == tc_rows.LK_FOUND && m != NONE && m != tc_rows.NOT_FOUND { return A_YES; }
+        if self.lk == tc_rows.LK_OPEN { return A_OPEN; }
+        return A_NO;
+    }
+}
+
+// Whether class c is no source: the loop binds the error type.
+pub fn no_source(c: u8) -> bool {
+    return c == FS_ERROR || c == FS_SLICE_PLACE || c == FS_VEC_VALUE || c == FS_SHARED_ITER || c == FS_REF_REF || c == FS_NOT_SOURCE;
+}
+
+// Whether the array length of chunk source type src (an array, or a reference to one) is known
+// and a multiple of the lanes of vector type v.
+fn lanes_divide(tab: &types.Table, src: u32, v: u32) -> bool {
+    let arr = if tab.tag_of(src) == types.TK_REF then tab.b_of(src) else src;
+    if tab.tag_of(arr) != types.TK_ARRAY { return false; }
+    let xs = tab.x(arr);
+    if xs[0] != types.GA_VALUE { return false; }
+    let len = ((xs[1] as u64) << 32) | xs[2] as u64;
+    let lanes = tab.b_of(v) as u64;
+    return lanes != 0 && len % lanes == 0;
+}

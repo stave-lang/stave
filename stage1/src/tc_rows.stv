@@ -188,6 +188,10 @@ pub struct Typeck {
     pub dc_row: vec.Vec<u32>,
     pub dc_ty: vec.Vec<u32>,
     pub dc_vec: vec.Vec<u32>,
+    // the amount row of each shift step of the body and the type (or literal group) it shifts
+    // there (`tc_shift`), decided when the body's check ends
+    pub sh_row: vec.Vec<u32>,
+    pub sh_ty: vec.Vec<u32>,
     // the trait questions, asked in rounds (`tc_traits`)
     pub tq: tc_traits.Tq,
     // `std.core.Option`, `std.core.Result` (NONE: none in this program)
@@ -240,6 +244,8 @@ pub struct Typeck {
     // the value has no field of the name (its E0208 is the caller's)
     pub lk: u8,
     pub fabsent: bool,
+    // the method without `self` the last lookup that answered `LK_NOSELF` found
+    pub nsm: u32,
     // E0908: the pair of the last lookup that answered `LK_AMBIG` (`AMB_W` words, `tc_method`),
     // and the pairs the rows of the code name (`x` of a row: the start of its words)
     pub amb_c: vec.Vec<u32>,

@@ -56,6 +56,7 @@ impl tc_rows.Typeck {
         let na = self.tq.bm.as_slice()[3] as usize;
         if sg.sflags.as_slice()[m as usize] & sigs.SF_SELF_MASK == 0 {
             self.lk = tc_rows.LK_NOSELF;
+            self.nsm = m;
             return (NONE, NONE, NONE);
         }
         let gl = sg.cx.gens.lo.as_slice();
@@ -661,6 +662,7 @@ impl tc_rows.Typeck {
     fn impl_method_in(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, m: u32, c: u32, noself: bool) -> (u32, u32, u32) {
         if !noself && sg.sflags.as_slice()[m as usize] & sigs.SF_SELF_MASK == 0 {
             self.lk = tc_rows.LK_NOSELF;
+            self.nsm = m;
             return (NONE, NONE, NONE);
         }
         self.lk = tc_rows.LK_OPEN;

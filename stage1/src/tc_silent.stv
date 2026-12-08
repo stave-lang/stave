@@ -9,15 +9,12 @@
 // - a `requires` / `ensures` clause (E0211, E0212, E0213);
 // - E0207: a body end or a `return` of a `-> never` body where the checker's path rule leaves
 //   unknown whether the path ends (`typeck.body_end`, `never_return`, marked there);
-// - E0210: an expression statement without assignment whose type is not `()` or `never`;
+// - E0210: an expression statement without assignment whose type is not decided (`tc_discard`);
 // - E0801 / E0808: a `spawn` with no `scope` around it in its fn, closure, or `spawn` body;
-// - E0219, E0503, E0601: a `for` loop of no decided kind, a chunk loop without a tail clause,
-//   or one that binds `&mut` lanes from a source that is not a `&mut` sequence;
-// - E0205: a shift `<<` / `>>` (also `<<=` / `>>=`) by an int literal (through parentheses) no
-//   smaller than the bits of its left operand's int or lane type, or by anything that names a
-//   const;
-// - E0418: an array repeat `[e; n]` of a length other than 1 whose element type is not Copy in
-//   the body's environment;
+// - E0219, E0503, E0601, E0201: a `for` loop whose source rules, iterator `next`, or annotated
+//   element is not decided (`tc_for`, marked at the loop);
+// - E0205: a shift by a const or static this stage has no value of (`tc_shift`);
+// - E0418: an array repeat `[e; n]` whose element's Copy question is still open (`tc_repeat`);
 // - a fn item made a value that is `unsafe`, `extern`, has a param `from` clause or a fn-typed
 //   param (`thread.join`, `par_for`, `par_for_mut` among those: E0807); a step whose callee is
 //   a `Drop` method (E0909), or needs a target feature the body has not proven (E0704), or a
@@ -25,8 +22,6 @@
 // - a node, binding, param, or return whose type holds a vector, mask, aligned slice, or fn type
 //   that needs a feature (the SIMD rule of the checker this stage does not report, E0606 at an
 //   aligned access, and its lowering gates E0700 to E0704);
-//   a `for` loop with a type annotation that is no chunk loop, or with a tail clause (E0601,
-//   E0609);
 // - a field, column, struct literal, or inherent method without `pub` of another module
 //   (E0106, which this stage reports for patterns only);
 // - a `from` clause or a feature name inside the block (a closure's or a fn type's: E0514,
@@ -60,13 +55,9 @@ const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
 const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
 const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
 const K_FN_DECL: u8 = node_kinds.KIND_FN_DECL;
-const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
 const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
-const K_SHIFT: u8 = node_kinds.KIND_SHIFT;
 const K_STMT: u8 = node_kinds.KIND_STMT;
-const K_TAIL_CLAUSE: u8 = node_kinds.KIND_TAIL_CLAUSE;
-const K_TYPE: u8 = node_kinds.KIND_TYPE;
 const K_FROM: u8 = node_kinds.KIND_FROM;
 const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
 const K_PARAM_FROM: u8 = node_kinds.KIND_PARAM_FROM;
@@ -103,7 +94,6 @@ impl tc_rows.Typeck {
         let blk = consteval.child(tree, base, g, K_BLOCK);
         let (blo, bhi) = if blk == NONE then (0u32, 0u32) else (tree.tok.as_slice()[blk as usize], tree.tok_end.as_slice()[blk as usize]);
         if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 || (fl & decls.F_TEST != 0 && (sg.params.row(d as usize).len() > 0 || sg.feats.as_slice()[d as usize] != 0)) { return true; }
-        let mut hit = false;
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
             let a = tree.tok.as_slice()[r];
@@ -114,86 +104,12 @@ impl tc_rows.Typeck {
             if k == K_EXPR_STMT {
                 let e = base + ks[ks.len() - 1] as usize;
                 let v = self.nty.as_slice()[e];
-                if ks.len() == 1 && v != self.t_unit && v != self.t_never { return true; }
-                if ks.len() == 3 {
-                    let op = tk(t, tree.tok.as_slice()[base + ks[1] as usize]);
-                    let lt = self.nty.as_slice()[base + ks[0] as usize];
-                    if (op == terminals.T_LT_LT_EQ || op == terminals.T_GT_GT_EQ) && self.big_shift(tab, set, t, cut, tree, base, lt, e) { return true; }
-                }
+                if ks.len() == 1 && v == UNK { return true; }
             } else if k == K_STMT && tk(t, a) == terminals.T_KW_SPAWN {
                 if !in_scope(sg, t, tree, r) { return true; }
-            } else if k == K_FOR_STMT {
-                if self.silent_for(tab, tree, base, r) { return true; }
-            } else if k == K_SHIFT {
-                let lt = self.nty.as_slice()[r];
-                for j in 1..ks.len() {
-                    let c = base + ks[j] as usize;
-                    let op = tk(t, tree.tok.as_slice()[c] - 1);
-                    if (op == terminals.T_LT_LT || op == terminals.T_GT_GT) && self.big_shift(tab, set, t, cut, tree, base, lt, c) { return true; }
-                }
-            } else if k == K_PRIMARY && tk(t, a) == terminals.T_L_BRACKET && ks.len() == 2 && tk(t, tree.tok_end.as_slice()[base + ks[0] as usize]) == terminals.T_SEMI {
-                if self.silent_repeat(sg, r, base + ks[0] as usize) {
-                    if !self.tq.pending { return true; }
-                    hit = true;
-                }
             }
         }
-        return hit;
-    }
-
-    // `for` row r: no kind decided, or a chunk loop stage0 may refuse.
-    fn silent_for(&self, tab: &types.Table, tree: &ast.Ast, base: usize, r: usize) -> bool {
-        let fk = self.fx.fk.as_slice()[r];
-        if fk & tc_facts.FK_KIND == tc_facts.FK_NONE { return true; }
-        let tl = consteval.child(tree, base, r, K_TAIL_CLAUSE) != NONE;
-        if fk & tc_facts.FK_CHUNK == 0 { return tl || consteval.child(tree, base, r, K_TYPE) != NONE; }
-        if !tl { return true; }
-        let b = self.acc.as_slice()[r];
-        let mb = b != NONE && b != UNK && b != ERR && tab.tag_of(b) == types.TK_REF && tab.a_of(b) == 1;
-        let kk = fk & tc_facts.FK_KIND;
-        return mb && kk != tc_facts.FK_SEQ_MUT && kk != tc_facts.FK_VEC_SEQ_MUT;
-    }
-
-    // Whether amount row c of a shift of a value of type lt may be stage0's E0205: an int literal
-    // (through parentheses) no smaller than lt's bits, or a form that names a const.
-    fn big_shift(&self, tab: &types.Table, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, base: usize, lt: u32, c: usize) -> bool {
-        let mut x = c;
-        while consteval.kind(tree, x) == K_PRIMARY && tk(t, tree.tok.as_slice()[x]) == terminals.T_L_PAREN && tree.kids.row(x).len() == 1 {
-            x = base + tree.kids.row(x)[0] as usize;
-        }
-        let a = tree.tok.as_slice()[x];
-        if consteval.kind(tree, x) == K_PRIMARY && tk(t, a) == terminals.T_INT_LIT && tree.tok_end.as_slice()[x] == a + 1 {
-            if lt == NONE || lt == UNK || lt == ERR { return false; }
-            let el = if tab.tag_of(lt) == types.TK_VECTOR then tab.a_of(lt) else lt;
-            if tab.tag_of(el) != types.TK_INT { return false; }
-            let (mag, big, _) = consteval.parse_int(consteval.tok_text(t, set, cut, self.it, a, false));
-            return big || mag >= tab.int_bits(el) as u64;
-        }
-        for r in self.fx_lo..self.fx.rows() {
-            let tok = self.fx.tok.as_slice()[r];
-            if tok >= tree.tok.as_slice()[c] && tok < tree.tok_end.as_slice()[c] && self.fx.kind.as_slice()[r] == tc_facts.T_GLOBAL { return true; }
-        }
         return false;
-    }
-
-    // Array repeat row r with element row e: stage0's E0418 unless the length is 1 or the
-    // element is Copy in the body's environment (a question not answered yet: the body is
-    // checked again; in the last round it stays marked).
-    fn silent_repeat(&mut self, sg: &sigs.Sigs, r: usize, e: usize) -> bool {
-        let tab = &sg.cx.tab;
-        let at = self.nty.as_slice()[r];
-        let et = self.nty.as_slice()[e];
-        if at == NONE || at == UNK || at == ERR || tab.tag_of(at) != types.TK_ARRAY { return false; }
-        let xs = tab.x(at);
-        if xs[0] == types.GA_VALUE && xs[1] == 0 && xs[2] == 1 { return false; }
-        if et == NONE || et == UNK || et == ERR { return false; }
-        let tag = tab.tag_of(et);
-        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_PTR { return false; }
-        if tag == types.TK_REF && tab.a_of(et) == 0 { return false; }
-        let cp = self.tq.tr.lang.copy_tr;
-        if cp == NONE { return true; }
-        let env = self.tq.env_of(sg, self.sc);
-        return self.tq.holds(sg, env, et, cp) != tc_traits.A_YES;
     }
 
     // The steps of the check: a callee stage0 refuses or gates at a call or as a value.
@@ -332,7 +248,7 @@ impl tc_rows.Typeck {
     // Whether a value of type v may be a view: it holds a reference, a fn value, a view struct or
     // enum, or a generic param of the body's with `view`, at any depth; any type this does not
     // take apart.
-    fn may_view(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> bool {
+    pub fn may_view(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> bool {
         let tab = &sg.cx.tab;
         // each distinct type once: components are shared, so a type of n distinct parts may
         // hold 2^n leaves

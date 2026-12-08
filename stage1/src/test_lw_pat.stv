@@ -761,17 +761,14 @@ test fn pat_cv_fail_const_and_invalid_chunk_loops_refuse_cleanly() {
     let bad_names = ["bad_mut_chunk", "bad_arr_mut_chunk", "bad_no_tail", "bad_lane_mismatch"];
     for ni in 0..bad_names.len() {
         let d = decl_of(&cb, bad_names[ni], decls.DK_FN);
-        let mut found = false;
+        // the checker reports each loop: its body is never lowered
+        let fl = cb.tc.fx.body.as_slice()[d as usize];
+        debug.assert(fl & tc_facts.B_ERROR != 0, "the checker reports the invalid chunk loop");
         for j in 0..clo.jobs.len() {
             if clo.jobs.decl.as_slice()[j] == d {
                 debug.assert(clo.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED && clo.jobs.why.as_slice()[j] == lw.U_ERROR, "invalid chunk loop refuses with U_ERROR");
-                let wlo = clo.jobs.what_lo.as_slice()[j] as usize;
-                let wn = clo.jobs.what_n.as_slice()[j] as usize;
-                debug.assert(clo.jobs.what.as_slice()[wlo..wlo + wn].eq(mem.str_bytes("chunk")), "invalid chunk loop refusal detail is chunk");
-                found = true;
             }
         }
-        debug.assert(found, "found invalid chunk loop job");
     }
 }
 

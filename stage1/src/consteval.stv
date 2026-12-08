@@ -582,6 +582,8 @@ pub const EV_VEC_SPELLED: u8 = 22;
 pub const EV_VEC_LANES: u8 = 23;
 pub const EV_VEC_GENERIC_LANE: u8 = 24;
 pub const EV_VEC_LANE_TYPE: u8 = 25;
+// E0209: `never` written where a type is not a return type.
+pub const EV_NEVER: u8 = 26;
 
 // The `what` of an E0904 `EV_FORM`.
 pub const W_CALL: u32 = 0;
@@ -591,7 +593,7 @@ pub const W_NON_CONST: u32 = 2;
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || is_vec_spelling(c);
+    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || is_vec_spelling(c);
 }
 
 // Whether c is an E0609 row (`EV_VEC_*`).

@@ -1019,6 +1019,7 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
             return;
         }
         if pk == 6 {
+            if !rp { never_misplaced(cx, tree, t, cut, it, g); }
             lw.vals.push(if rp then cx.tab.key(types.TK_NEVER, 0, 0) else ERR);
             return;
         }
@@ -1079,6 +1080,13 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
 fn not_type(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, it: u32, g: usize) {
     let (a, b) = span_of(tree, t, cut, g);
     cx.rep.add(consteval.EV_NOT_TYPE, it, a, b, NONE, NONE);
+}
+
+// E0209 (a `consteval.Reports` row): row g of item it, `never` or an alias of it, is a type
+// that is not right after `->`.
+fn never_misplaced(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, it: u32, g: usize) {
+    let (a, b) = span_of(tree, t, cut, g);
+    cx.rep.add(consteval.EV_NEVER, it, a, b, NONE, NONE);
 }
 
 // One generic argument at row ga: a type (`is_const` 0), or a const of type `want`.
@@ -1406,6 +1414,7 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
         let r = if discarded then cx.tab.subst_capped(target, args.as_slice(), 4000) else lw.subst_alias(&mut cx.tab, target, args.as_slice());
         if !lw.counting && lw.discard > 0 && r != ERR && r != NONE { lw.dsc_tys.push(r); }
         let never = r != ERR && cx.tab.tag_of(r) == types.TK_NEVER;
+        if never && !at_ret { never_misplaced(cx, tree, t, cut, it, g); }
         lw.vals.push(if never && !at_ret then ERR else r);
         return;
     }

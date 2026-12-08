@@ -68,10 +68,14 @@ import tc_builtins;
 import tc_chain;
 import tc_closure;
 import tc_diag;
+import tc_discard;
 import tc_facts;
+import tc_for;
 import tc_ops;
 import tc_pat;
+import tc_repeat;
 import tc_rows;
+import tc_shift;
 import tc_silent;
 import tc_traits;
 import tc_useful;
@@ -157,6 +161,8 @@ impl tc_rows.Typeck {
         self.dc_row.clear();
         self.dc_ty.clear();
         self.dc_vec.clear();
+        self.sh_row.clear();
+        self.sh_ty.clear();
         self.pats.truncate(1);
         self.mr_pat.clear();
         self.mr_node.clear();
@@ -220,6 +226,7 @@ impl tc_rows.Typeck {
         self.lit_sites(tree, t, lo, g);
         self.int_ranges(&sg.cx.tab, sg.cx.parent.as_slice(), set, t, cut, tree, lo, g);
         self.float_ranges(&sg.cx.tab, sg.cx.parent.as_slice(), set, t, cut, tree, lo, g);
+        self.shift_ends(sg, ds, set, t, cut, tree);
         // literal values take their group's type
         for r in lo..g + 1 {
             let v = self.nty.as_slice()[r];
@@ -228,6 +235,7 @@ impl tc_rows.Typeck {
                 self.nty.as_mut_slice()[r] = if is_lit(x) then UNK else x;
             }
         }
+        self.repeat_ends(sg, t, tree, lo, g);
         self.silent_scan(sg, ds, set, t, cut, tree, d, base, lo, g);
         if !(self.tq.pending && !self.tq.last) {
             // a `div_const` divisor is a const-expr of its lane type (E0607, case `zero` for 0)
@@ -1001,11 +1009,13 @@ impl tc_rows.Typeck {
                 let n0 = self.dg.len();
                 self.coerce_acc(&sg.cx.tab, rhs, r, lhs as% u32);
                 let lt = self.acc.as_slice()[r];
+                if op == terminals.T_LT_LT_EQ || op == terminals.T_GT_GT_EQ { self.note_shift(rhs, lt); }
                 // a right side that does not convert is of the error type: the operator is not
                 // checked (stage0's `compound_assign`)
                 if op != terminals.T_EQ && self.dg.len() == n0 { self.compound(sg, op, lt, first_tok(tree, self.base + ks[1] as usize)); }
             } else {
-                let _ = self.force_at(lhs);
+                let v = self.force_e_at(lhs);
+                self.discard(sg, lhs, v);
             }
             return;
         }
@@ -1584,10 +1594,12 @@ impl tc_rows.Typeck {
         }
         if is_shift(op) && is_lit(rt) && !is_lit(lt) && lt != NONE && tab.tag_of(lt) == types.TK_VECTOR {
             if !self.fix(tab, rt, tab.a_of(lt)) { return ERR; }
+            if op != terminals.T_LT_LT_PERCENT { self.note_shift(c, lt); }
             return self.op_on(tab, op, lt, optok);
         }
         let u = self.unify(tab, lt, rt, c as% u32);
         if u == UNK || u == ERR { return u; }
+        if op == terminals.T_LT_LT || op == terminals.T_GT_GT { self.note_shift(c, u); }
         if is_lit(u) {
             let float = self.lit_kind(u) == tc_rows.LIT_FLOAT;
             if float && !is_shift(op) && (is_wrap_sat(op) || is_bit(op)) {
@@ -1906,7 +1918,9 @@ impl tc_rows.Typeck {
             let ty = sigs.lower(&mut sg.cx, &mut self.lw, tree, t, nm, set, cut, ds, self.it, c, false, self.sc);
             self.silent_adt_ty(sg, ds, ty);
             let b = self.known(ty);
-            self.acc.as_mut_slice()[r] = b;
+            // an annotation of the error type is the binding's (stage0's `for_stmt`): an element
+            // loop whose element is not looked at
+            self.acc.as_mut_slice()[r] = if ty == ERR then ERR else b;
             self.nty.as_mut_slice()[c] = b;
             return false;
         }
@@ -1914,7 +1928,7 @@ impl tc_rows.Typeck {
             let b = self.acc.as_slice()[r];
             let tag = if b == NONE || b == UNK then types.TK_NEVER else sg.cx.tab.tag_of(b);
             // a vector or reference binding gives its source no context
-            let h = if b == UNK then UNK else if b == NONE || tag == types.TK_VECTOR || tag == types.TK_REF then NONE else sg.cx.tab.key(types.TK_RANGE, b, 0);
+            let h = if b == UNK || b == ERR then UNK else if b == NONE || tag == types.TK_VECTOR || tag == types.TK_REF then NONE else sg.cx.tab.key(types.TK_RANGE, b, 0);
             self.set_hint(c, h);
             return true;
         }
@@ -1923,15 +1937,29 @@ impl tc_rows.Typeck {
             let src = if it == NONE then UNK else self.force_at(it as usize);
             let mut b = self.acc.as_slice()[r];
             let chunk = chunk_vec(&sg.cx.tab, b) != NONE;
+            let src_e = if it == NONE then UNK else self.resolve_e_at(it as usize);
+            let tcl = consteval.child(tree, self.base, r, node_kinds.KIND_TAIL_CLAUSE);
+            let (cls, place) = self.for_rules(sg, ds, nm, t, tree, it, src_e, b, chunk, tcl);
+            if cls == tc_for.FS_UNKNOWN { self.stage0_only(); }
             let n0 = self.fx.rows();
             // a chunk loop binds its vector annotation whatever the source's element
             if !chunk {
-                let e = self.element(sg, ds, nm, src, first_tok(tree, r));
-                // an annotation the element does not match is the binding's type (an E0201 of a
-                // later stage)
-                if b == NONE { b = e; }
+                // a source that is none binds the error type (its E0219 reported)
+                // the rules not decided: no element is looked at (the loop is `stage0_only`)
+                let e = if tc_for.no_source(cls) || b == ERR then ERR else if cls == tc_for.FS_UNKNOWN then UNK else self.element(sg, ds, nm, src, first_tok(tree, r), it);
+                // an element not decided: an iterator whose `next` lookup is not (E0219, E0908,
+                // E0414 at the element), or an annotation's E0201
+                if e == UNK { self.stage0_only(); }
+                if b == NONE {
+                    b = e;
+                } else if b != ERR && b != UNK && e != UNK && e != ERR && e != b && !consteval.has_error(&sg.cx.tab, e) {
+                    // an annotation that is not the element's type (it stays the binding's)
+                    let want = sg.cx.tab.key(types.TK_RANGE, b, 0);
+                    self.mismatch(it as usize, src, want, NONE);
+                }
             }
-            self.for_fact(&sg.cx.tab, t, tree, r, it, src, chunk, self.fx.rows() > n0);
+            let value = cls != tc_for.FS_UNKNOWN && !place;
+            self.for_fact(&sg.cx.tab, tree, r, it, src, chunk, self.fx.rows() > n0, value);
             let pat = self.base + tree.kids.row(r)[0] as usize;
             self.let_pattern(sg, ds, nm, set, t, cut, tree, pat, b);
             return true;
@@ -1974,15 +2002,11 @@ impl tc_rows.Typeck {
     }
 
     // The kind of `for` row r (`tc_facts.FK_*`) over source row it of type src, a chunk loop or
-    // not; next: the loop's `next` was found (a target row at the `for`).
-    fn for_fact(&mut self, tab: &types.Table, t: &lex.Tokens, tree: &ast.Ast, r: usize, it: u32, src: u32, chunk: bool, next: bool) {
+    // not; next: the loop's `next` was found (a target row at the `for`); value: the source rules
+    // decided that an array source is no place (`tc_for`).
+    fn for_fact(&mut self, tab: &types.Table, tree: &ast.Ast, r: usize, it: u32, src: u32, chunk: bool, next: bool, value: bool) {
         let b = self.acc.as_slice()[r];
         if it == NONE || src == UNK || src == NONE || src == ERR || consteval.has_error(tab, src) || b == UNK { return; }
-        // an array source is a value no place can be: an array literal, a chain ending in a call
-        let n = it as usize;
-        let k = kind(tree, n);
-        let last = tree.tok_end.as_slice()[n] - 1;
-        let value = (k == K_PRIMARY && tk(t, first_tok(tree, n)) == terminals.T_L_BRACKET) || (k == K_POSTFIX && tk(t, last) == terminals.T_R_PAREN);
         let mut fk = tc_facts.for_kind(tab, src, chunk, value, self.vec_item);
         if next {
             fk = if tab.tag_of(src) == types.TK_REF then tc_facts.FK_ITER_MUT else tc_facts.FK_ITER;
@@ -1993,8 +2017,10 @@ impl tc_rows.Typeck {
     // The element a `for` loop over a source of type src binds (stage0 `element_type`): an int
     // range's int, an array's element, `&T` / `&mut T` over a referenced array or slice, and over
     // an iterator (a struct, enum, or generic param, or `&mut` one) X of its `next(&mut self) ->
-    // Option<X>`, the method a call `src.next()` finds (its target at the loop's token tok).
-    fn element(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, src: u32, tok: u32) -> u32 {
+    // Option<X>`, the method a call `src.next()` finds (its target at the loop's token tok). An
+    // iterator whose `next` has another shape, or a generic param no bound of which has one, is
+    // E0219 at source row it (`tc_for`), of the error type.
+    fn element(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, src: u32, tok: u32, it: u32) -> u32 {
         if src == UNK { return UNK; }
         if src == NONE || src == ERR || consteval.has_error(&sg.cx.tab, src) { return self.err(); }
         let tab = &mut sg.cx.tab;
@@ -2021,16 +2047,31 @@ impl tc_rows.Typeck {
         if !iter { return self.err(); }
         let next = modules.lookup(&nm.tab, mem.str_bytes("next"));
         let (m, inst, b) = self.recv_method(sg, ds, src, next);
+        // none found: stage0's E0414 when only the view rule refused an impl's, which a receiver
+        // that holds no view cannot meet
+        let rcv = if sg.cx.tab.tag_of(src) == types.TK_REF then sg.cx.tab.b_of(src) else src;
+        if m == tc_rows.NOT_FOUND && (self.lk == tc_rows.LK_NOBOUND || (self.lk == tc_rows.LK_ABSENT && !self.may_view(sg, ds, rcv))) { return self.no_next(sg, ds, nm, it, src); }
+        if m == NONE && self.lk == tc_rows.LK_NOSELF && self.nsm != NONE { return self.next_shape(it, self.nsm, tc_for.W_RECEIVER); }
+        // two `next`s: stage0's E0908 when one has the loop's shape, else the first's shape
+        if m == tc_rows.NOT_FOUND && self.lk == tc_rows.LK_AMBIG {
+            let m0 = self.amb_c.as_slice()[2];
+            let w0 = self.next_why_of(sg, m0);
+            let w1 = self.next_why_of(sg, self.amb_c.as_slice()[3]);
+            if w0 >= tc_for.W_OK || w1 >= tc_for.W_OK { return UNK; }
+            return self.next_shape(it, m0, w0);
+        }
         if m == NONE || m == tc_rows.NOT_FOUND || tc_builtins.is_builtin(m) { return UNK; }
         let lo = sg.cx.gens.lo.as_slice()[m as usize];
         let hi = sg.cx.gens.lo.as_slice()[m as usize + 1];
-        if sg.sflags.as_slice()[m as usize] & sigs.SF_SELF_MASK != sigs.SF_SELF_MUT || sg.params.row(m as usize).len() != 1 || lo != hi { return self.err(); }
+        if sg.sflags.as_slice()[m as usize] & sigs.SF_SELF_MASK != sigs.SF_SELF_MUT { return self.next_shape(it, m, tc_for.W_RECEIVER); }
+        if sg.params.row(m as usize).len() != 1 { return self.next_shape(it, m, tc_for.W_PARAMS); }
+        if lo != hi { return self.next_shape(it, m, tc_for.W_GENERICS); }
         let ret = self.method_ret(sg, ds, m, inst, b);
         if ret == UNK { return UNK; }
         let tab2 = &sg.cx.tab;
-        if tab2.tag_of(ret) != types.TK_ADT || tab2.a_of(ret) != self.opt || self.opt == NONE { return self.err(); }
+        if tab2.tag_of(ret) != types.TK_ADT || tab2.a_of(ret) != self.opt || self.opt == NONE { return self.next_shape(it, m, tc_for.W_RESULT); }
         let xs = tab2.x(ret);
-        if xs.len() < 3 || xs[0] != types.GA_TYPE { return self.err(); }
+        if xs.len() < 3 || xs[0] != types.GA_TYPE { return self.next_shape(it, m, tc_for.W_RESULT); }
         let el = self.known(xs[1]);
         if el != UNK {
             let x = self.fact(tok, tc_facts.T_NEXT, m, 0, 0, 0, b, inst);
@@ -2275,6 +2316,8 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         dc_row: vec.Vec::<u32>.new(),
         dc_ty: vec.Vec::<u32>.new(),
         dc_vec: vec.Vec::<u32>.new(),
+        sh_row: vec.Vec::<u32>.new(),
+        sh_ty: vec.Vec::<u32>.new(),
         tq: tc_traits.new(sg, ds, fl, md, nm),
         opt: opt,
         res: res,
@@ -2302,6 +2345,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         fcol: false,
         lk: tc_rows.LK_OPEN,
         fabsent: false,
+        nsm: NONE,
         amb_c: vec.Vec::<u32>.new(),
         amb: vec.Vec::<u32>.new(),
     };

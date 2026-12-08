@@ -15,6 +15,8 @@ import lex;
 import modules;
 import sigs;
 import source;
+import tc_discard;
+import tc_for;
 import tc_rows;
 import text;
 import ir.types;
@@ -151,6 +153,27 @@ fn fix_case(c: u8) -> (&str, &str) {
     if c == tc_rows.C_DEREF { return ("deref", ""); }
     debug.assert(c == tc_rows.C_NO_CAST, "an E0201 row whose fix was never decided");
     return ("no-cast", "");
+}
+
+// The registry case of an E0219 row's case (`tc_for.C_*`).
+fn for_case(c: u8) -> &str {
+    if c == tc_for.C_MUT_BINDING { return "mut-binding"; }
+    if c == tc_for.C_MUT_CHUNK { return "mut-chunk"; }
+    if c == tc_for.C_SHARED_ITER { return "shared-iter"; }
+    if c == tc_for.C_REF_REF { return "ref-ref"; }
+    if c == tc_for.C_VEC_VALUE { return "vec-value"; }
+    if c == tc_for.C_AS_SLICE { return "as-slice"; }
+    if c == tc_for.C_NOT_SOURCE { return "not-source"; }
+    if c == tc_for.C_NEXT_SHAPE { return "next-shape"; }
+    return "";
+}
+
+// The `why` of an E0219 `next-shape` row (`tc_for.W_*`).
+fn next_why(w: u32) -> &str {
+    if w == tc_for.W_RECEIVER { return "it does not take `&mut self`"; }
+    if w == tc_for.W_PARAMS { return "it takes params besides `&mut self`"; }
+    if w == tc_for.W_GENERICS { return "it has generic params of its own"; }
+    return "it does not return an `Option`";
 }
 
 // Each row of the body checker's last check of its body as a diagnostic.
@@ -502,12 +525,43 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             text.push_u128(&mut buf, h, l);
             d.arg("index", buf.as_slice());
             num_arg(d, &mut buf, "lanes", g.a.as_slice()[k]);
+        } else if code == 219 || (code == 503 && case == tc_for.C_SHARED_REF) {
+            d.begin(code, if code == 503 then "shared-ref" else for_case(case));
+            buf.clear();
+            diag.push_collapsed(&mut buf, &set.file(f as usize)[s as usize..(s + z) as usize]);
+            d.arg("place", buf.as_slice());
+            if code == 219 && case == tc_for.C_NEXT_SHAPE {
+                d.arg("why", mem.str_bytes(next_why(g.a.as_slice()[k])));
+                let (nf, ns, nz) = why_span(tree, ds, md, lx, set, t, g.why.as_slice()[k]);
+                d.role("next", nf, ns, nz);
+            }
+        } else if code == 601 {
+            if case == tc_for.C_ELEMENT_LOOP {
+                d.begin(601, "element-loop");
+            } else {
+                d.begin(601, "");
+                ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+                d.arg("type", buf.as_slice());
+            }
+        } else if code == 210 {
+            d.begin(210, if case == tc_discard.C_RESULT then "result" else "");
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
+            d.role("start", f, s, 0);
+        } else if code == 205 {
+            d.begin(205, "");
+            buf.clear();
+            text.push_u64(&mut buf, ((g.b.as_slice()[k] as u64) << 32) | g.x.as_slice()[k] as u64);
+            d.arg("amount", buf.as_slice());
+            num_arg(d, &mut buf, "bits", sg.cx.tab.int_bits(g.a.as_slice()[k]));
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
         } else if code == 607 {
             d.begin(607, if case == tc_rows.C_ZERO then "zero" else "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
-        } else if code == 911 {
-            d.begin(911, "");
+        } else if code == 911 || code == 418 {
+            d.begin(code, "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
         } else {
