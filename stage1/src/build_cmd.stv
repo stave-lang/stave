@@ -285,45 +285,67 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
     return Result.Ok(cli);
 }
 
-// Scans built/refused MIR bodies, returning first `(S_INTERNAL, S_UNSUPPORTED, S_UNKNOWN)`
-// indices (`mir.NONE` if absent).
-// Whether a body the type checker marked bad (`B_ERROR`) has no error among rows in its source:
-// stage0 reports an error there that stage1 does not word yet. With no error at all, any bad body.
+// The source bytes `(file, lo, hi)` of decl k's node, as the type checker finds it (its item's
+// base plus its own offset); None when it has none.
+fn decl_bytes(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> Option<(u32, u32, u32)> {
+    let it = if k < ds.item.len() then ds.item.as_slice()[k] else idx.NONE;
+    let rel = if k < ds.node.len() then ds.node.as_slice()[k] else idx.NONE;
+    if it == idx.NONE || rel == idx.NONE { return Option.None; }
+    let g = tree.item_node.as_slice()[it as usize] as usize + rel as usize;
+    if g >= tree.tok.len() { return Option.None; }
+    let t0 = tree.tok.as_slice()[g - tree.size.as_slice()[g] as usize];
+    let t1 = tree.tok_end.as_slice()[g];
+    if t1 <= t0 { return Option.None; }
+    let (f, lo, _) = modules.tok_span(lx, set, toks, t0);
+    let (_, s1, z1) = modules.tok_span(lx, set, toks, t1 - 1);
+    return Option.Some((f, lo, s1 + z1));
+}
+
+// Whether the type checker marked a body bad (`B_ERROR`) for an error stage1 does not word yet:
+// some bad body holds no error diagnostic of rows in its source, while every error of rows lies
+// in a bad body's source. An error elsewhere (a syntax error, an import, a signature) can leave
+// bodies bad with no diagnostic of their own, as in stage0; with no error at all any bad body
+// is unworded.
 fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> bool {
     let mut ef = vec.Vec::<u32>.new();
     let mut es = vec.Vec::<u32>.new();
+    let mut inside = vec.Vec::<bool>.new();
     for k in 0..rows.len() {
         let i = rows[k] as usize;
-        if d.severity(i) == 0 && d.file.as_slice()[i] != idx.NONE {
-            ef.push(d.file.as_slice()[i]);
-            es.push(d.start.as_slice()[i]);
-        }
+        if d.severity(i) != 0 { continue; }
+        // an error with no place is in no body
+        if d.file.as_slice()[i] == idx.NONE { return false; }
+        ef.push(d.file.as_slice()[i]);
+        es.push(d.start.as_slice()[i]);
+        inside.push(false);
     }
-    let nb = c.fx.body.len();
-    for k in 0..nb {
+    let mut unworded = false;
+    for k in 0..c.fx.body.len() {
         if !effects_ir.decl_has_error(c, k as% u32) { continue; }
-        // the decl's node, as the type checker finds it: its item's base plus its own offset
-        let it = if k < ds.item.len() then ds.item.as_slice()[k] else idx.NONE;
-        let rel = if k < ds.node.len() then ds.node.as_slice()[k] else idx.NONE;
-        if it == idx.NONE || rel == idx.NONE { return true; }
-        let g = tree.item_node.as_slice()[it as usize] as usize + rel as usize;
-        if g >= tree.tok.len() { return true; }
-        let first = g - tree.size.as_slice()[g] as usize;
-        let t0 = tree.tok.as_slice()[first];
-        let t1 = tree.tok_end.as_slice()[g];
-        if t1 <= t0 { return true; }
-        let (f, lo, _) = modules.tok_span(lx, set, toks, t0);
-        let (_, s1, z1) = modules.tok_span(lx, set, toks, t1 - 1);
-        let hi = s1 + z1;
-        let mut said = false;
-        for j in 0..ef.len() {
-            if ef.as_slice()[j] == f && es.as_slice()[j] >= lo && es.as_slice()[j] < hi { said = true; }
+        match decl_bytes(k, ds, tree, lx, set, toks) {
+            Option.None => { unworded = true; }
+            Option.Some(b) => {
+                let (f, lo, hi) = b;
+                let mut said = false;
+                for j in 0..ef.len() {
+                    if ef.as_slice()[j] == f && es.as_slice()[j] >= lo && es.as_slice()[j] < hi {
+                        said = true;
+                        inside.as_mut_slice()[j] = true;
+                    }
+                }
+                if !said { unworded = true; }
+            }
         }
-        if !said { return true; }
     }
-    return false;
+    if !unworded { return false; }
+    for j in 0..inside.len() {
+        if !inside.as_slice()[j] { return false; }
+    }
+    return true;
 }
 
+// Scans built/refused MIR bodies, returning first `(S_INTERNAL, S_UNSUPPORTED, S_UNKNOWN)`
+// indices (`mir.NONE` if absent).
 pub fn mir_scan(m: &mir.Mir) -> (u32, u32, u32) {
     let mut ice = mir.NONE;
     let mut unsup = mir.NONE;
