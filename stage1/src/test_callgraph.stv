@@ -17,6 +17,7 @@ import callgraph;
 import decls;
 import diag;
 import dump;
+import effects_report;
 import inst;
 import kinds;
 import layout;
@@ -67,6 +68,11 @@ fn run_all(main_src: &str) -> Run {
 
 // As `run_std`, the graph of `build_all` when whole.
 fn run_in(main_src: &str, extra: &str, whole: bool) -> Run {
+    return run_within(main_src, extra, whole, callgraph.NODE_BUDGET);
+}
+
+// As `run_in`, the graph of `build_all` with at most budget nodes when whole.
+fn run_within(main_src: &str, extra: &str, whole: bool, budget: usize) -> Run {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -82,7 +88,7 @@ fn run_in(main_src: &str, extra: &str, whole: bool) -> Run {
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let g = if whole then callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let g = if whole then callgraph.build_all_within(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, budget) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let mut d = diag.Diags.new();
     let fx = recursion.check(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut gname = vec.Vec::<u32>.new();
@@ -511,6 +517,7 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         truncated: false,
         unresolved: false,
         capped: false,
+        budget: callgraph.NODE_BUDGET,
     };
     for i in 0..n {
         g.keys.add_node();
@@ -711,6 +718,14 @@ test fn alias_drop_impls() {
 }
 
 const GROWING: &str = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
+
+test fn node_budget_cuts() {
+    let r = run_within(MADE_ARGS, "", true, 3);
+    debug.assert(!r.g.whole && r.g.capped && r.g.nodes() >= r.g.budget && r.fx == recursion.FX_REPORT && r.d.len() == 0, "an instance past the graph's node budget: cut, nothing worded");
+    debug.assert(mem.str_bytes(effects_report.refusal_capped(&r.g)).eq(mem.str_bytes("the call graph is not whole: past its node budget")), "the refusal names the budget, not stage0's limits");
+    let s = run_all(GROWING);
+    debug.assert(mem.str_bytes(effects_report.refusal_capped(&s.g)).eq(mem.str_bytes("the call graph is not whole: an instance past stage0's instantiation limits")), "a cut at stage0's limits");
+}
 
 test fn instances_end_at_stage0s_limits() {
     let r = run_all(GROWING);

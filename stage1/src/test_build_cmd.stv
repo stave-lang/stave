@@ -290,27 +290,28 @@ test fn release_roots_status_precedence_and_dump_errors() {
 
     let empty_u8: [u8; 0] = [];
     let mut eb = vec.Vec::<u8>.new();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, true, false, false, "tmp", "", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
+    let none = build_cmd.Short.new();
+    let mut rec_short = build_cmd.Short.new();
+    rec_short.add(mem.str_bytes("`recursion` is not implemented yet for this program: a call cycle"));
+    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, true, false, false, "tmp", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, true, false, "nested", "", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, true, false, "nested", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, true, "", "match", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, true, "", "match", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_OK, "mir S_UNKNOWN stays 0 on check");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_OK, "mir S_UNKNOWN stays 0 on check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, "", "", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
+    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, "", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error stage0 reports and this run does not word: check exits 2");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, &rec_short, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error stage0 reports and this run does not word: check exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, false, "", "", false, false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "the same on build");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, false, "", "", false, &rec_short, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "the same on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, false, false, false, "", "", false, false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, false, false, false, "", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, true, false, false, false, false, "", "", false, true, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`inherited` is not implemented yet"), "a refused caller of the inherited-feature rule refuses check, whatever errors were printed");
-    eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, false, "", "", true, true, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`inherited` is not implemented yet"), "the same on build, before the body-error refusal");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, false, false, false, "", "", false, &rec_short, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error not worded next to a printed error: refused all the same");
 }
 
 // A cycle through a fn value made by another fn, on an unmarked fn: stage0 reports E1402.
@@ -665,6 +666,17 @@ test fn a_chain_of_distinct_generics_is_checked() {
     src.push_str("fn f70<T>(x: T, c: u32) -> u32 {\n    return c;\n}\nfn main() {\n    let r = f1(1u16, 0u32);\n}\n");
     let c = run_disk(src.as_str(), false);
     debug.assert(c.code == fmt_cmd.EXIT_OK && c.err.len() == 0, "check accepts it");
+    // its types are taller than any bound on heights: the graph is whole, and a `rec fn` on no
+    // cycle has stage0's warning
+    let mut wsrc = string.String.new();
+    for k in 1..n {
+        let j = k + 1;
+        let line = f"fn f{k}<T>(x: T, c: u32) -> u32 \{ return f{j}((x, 1u8), c + 1u32); \}\n";
+        wsrc.push_str(line.as_str());
+    }
+    wsrc.push_str("fn f70<T>(x: T, c: u32) -> u32 {\n    return c;\n}\nrec fn lone(n: u32) -> u32 {\n    return n;\n}\nfn main() {\n    let r = f1(1u16, 0u32) + lone(1u32);\n}\n");
+    let w = run_disk(wsrc.as_str(), false);
+    debug.assert(w.code == fmt_cmd.EXIT_OK && test_kit.has(w.err.as_slice(), "warning[E1411]"), "check warns as stage0");
     // the same through drops: each type's `drop` makes the next type
     let mut dsrc = string.String.new();
     for k in 1..n {
@@ -684,6 +696,18 @@ test fn a_rank_note_at_an_unknown_site_refuses() {
     let line = "stage1: not supported: a lock-rank path through a call or drop whose site is not known\n";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses: no E1405 with a note stage0 does not print");
+}
+
+test fn a_left_out_diagnostic_refuses_next_to_printed_ones() {
+    // a rank path with a note at a site not known, and a direct inversion stage1 words: the
+    // printed E1405 is not all of stage0's
+    let ranks_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let g = LO.lock();\n    }\n}\nfn hold<T>(x: T) {\n    let b: Option<(T, u8)> = Option.Some((x, 1u8));\n    let a: Option<(N, u8)> = Option.None;\n}\nfn direct() {\n    let h = HI.lock();\n    let g = LO.lock();\n}\nfn main() {\n    let h = HI.lock();\n    hold::<N>(N.{ k: 0u32 });\n    direct();\n}\n";
+    let c = run_disk(ranks_src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && test_kit.has(c.err.as_slice(), "error[E1405]") && test_kit.has(c.err.as_slice(), "stage1: not supported: a lock-rank path through a call or drop whose site is not known\n"), "check refuses after the E1405 it words");
+    // the same with a deny path and a direct E1401
+    let deny_src = "import std.vec;\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let mut v = vec.Vec::<u32>.new();\n        v.push(self.k);\n    }\n}\nfn hold<T>() {\n    let b: Option<(T, u8)> = Option.None;\n    let a: Option<(N, u8)> = Option.None;\n}\nfn hot() without(alloc) {\n    hold::<N>();\n}\nfn hot2() without(alloc) {\n    let mut v = vec.Vec::<u32>.new();\n    v.push(1u32);\n}\nfn main() {\n    hot();\n    hot2();\n}\n";
+    let e = run_disk(deny_src, false);
+    debug.assert(e.code == fmt_cmd.EXIT_USAGE && test_kit.has(e.err.as_slice(), "error[E1401]") && test_kit.has(e.err.as_slice(), "stage1: not supported: a deny-clause path through a call or drop whose site is not known\n"), "check refuses after the E1401 it words");
 }
 
 test fn a_deny_path_through_an_unknown_site_refuses() {
