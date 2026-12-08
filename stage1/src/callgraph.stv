@@ -186,9 +186,11 @@ pub struct Graph {
     // are not known, whatever else made the graph not whole
     pub unresolved: bool,
     // `build_all` cut an instance: one more instance of a generic on a discovery chain than
-    // stage0's graph holds (stage0 rejects the program, E0902), or past `NODE_BUDGET` nodes (a
-    // budget of this graph only); no answer holds
+    // stage0's graph holds (stage0 rejects the program, E0902), or past `budget` nodes (a budget
+    // of this graph only); no answer holds
     pub capped: bool,
+    // the most nodes the graph makes (`NODE_BUDGET`; a test's own)
+    pub budget: usize,
 }
 
 // Why no answer holds for a program: a user generic fn, method, or type, a type too tall or a
@@ -260,6 +262,7 @@ impl Graph {
             truncated: false,
             unresolved: false,
             capped: false,
+            budget: NODE_BUDGET,
         };
     }
 
@@ -540,7 +543,7 @@ fn inst_node(x: &In, g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -
             request(st, made);
             return made;
         }
-        if g.nodes() >= NODE_BUDGET || g.keys.count_of(c) >= INST_MAX {
+        if g.nodes() >= g.budget || g.keys.count_of(c) >= INST_MAX {
             g.unknown(W_DEEP);
             g.truncated = true;
             return NONE;
@@ -590,7 +593,7 @@ fn inst_node(x: &In, g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -
             }
         }
     }
-    if g.nodes() >= NODE_BUDGET || (w.len() > 0 && chain_count(st, g.decl.as_slice(), st.cur, c) >= CHAIN_LIMIT) {
+    if g.nodes() >= g.budget || (w.len() > 0 && chain_count(st, g.decl.as_slice(), st.cur, c) >= CHAIN_LIMIT) {
         g.unknown(W_DEEP);
         g.truncated = true;
         g.capped = true;
@@ -690,7 +693,7 @@ fn std_words(x: &In, st: &mut St, w: &[u32]) -> bool {
 // kinds); `sizes`, `aligns`: the bytes and alignment of each type `kinds` laid out (`NO_SIZE`
 // for the rest).
 pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool) -> Graph {
-    let (g, _) = build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, x86, false);
+    let (g, _) = build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, x86, false, NODE_BUDGET);
     return g;
 }
 
@@ -703,15 +706,20 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
 // `CHAIN_LIMIT` instances of one generic on a chain or `NODE_BUDGET` nodes (`Graph.capped`). Called
 // once the checker's tables have been read for its dumps.
 pub fn build_all(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool) -> Graph {
+    return build_all_within(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, x86, NODE_BUDGET);
+}
+
+// `build_all` with at most budget nodes.
+pub fn build_all_within(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, budget: usize) -> Graph {
     let mut last: usize = 0;
     loop {
-        let (g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, true);
+        let (g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, true, budget);
         // a read with no node more than the last one: what it asks for is not made by asking
         if mk.r.len() == 0 || g.nodes() <= last { return g; }
         last = g.nodes();
         let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
         let n0 = tab.len();
-        make_wanted(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, &mut tab, &mk);
+        make_wanted(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, &mut tab, &mk, budget);
         let mut made = vec.Vec::<u32>.new();
         for k in n0..tab.len() {
             made.push(k as% u32);
@@ -755,15 +763,15 @@ fn rows_by_decl(fx: &tc_facts.Facts, nd: usize) -> (vec.Vec<u32>, vec.Vec<u32>) 
 // Makes in tab the arguments of each call of mk and each type of mk, read in its instance, then
 // in turn, in the body of each instance so made, the arguments of each call of a generic fn or
 // method and the types it may drop, with the instance of a user `Drop` impl's `drop` each such
-// type's glue calls: up to `MAKE_DEPTH` instances of one generic on a chain and `NODE_BUDGET`
+// type's glue calls: up to `MAKE_DEPTH` instances of one generic on a chain and budget
 // instances in all. A chain of instances whose types grow is made for one read, not one read per
 // instance; what the graph resolves otherwise (a trait method's call, the glue of a type's parts)
 // is made when a read asks for it. sg's own table is not read: tab is the program's, taken out of
 // it meanwhile.
-fn make_wanted(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, tab: &mut types.Table, mk: &Wants) {
+fn make_wanted(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, tab: &mut types.Table, mk: &Wants, budget: usize) {
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
     let mut st = inst.St.new(tab.len(), ds);
-    let mut ms = Made.{ keys: inst.Keys.new(ds.decls()), decl: vec.Vec::<u32>.new(), by: vec.Vec::<u32>.new() };
+    let mut ms = Made.{ keys: inst.Keys.new(ds.decls()), decl: vec.Vec::<u32>.new(), by: vec.Vec::<u32>.new(), budget: budget };
     for i in 0..mk.r.len() {
         let lo = mk.lo.as_slice()[i] as usize;
         let hi = mk.lo.as_slice()[i + 1] as usize;
@@ -816,13 +824,14 @@ struct Made {
     keys: inst.Keys,
     decl: vec.Vec<u32>,
     by: vec.Vec<u32>,
+    budget: usize,
 }
 
 impl Made {
     // Notes the instance of c with arguments w (3 words each) called by instance `by`, unless
     // made already or past the bounds of `make_wanted`.
     fn add(&mut self, c: u32, w: &[u32], by: u32) {
-        if self.decl.len() >= NODE_BUDGET || self.keys.find(self.decl.as_slice(), c, w) != NONE { return; }
+        if self.decl.len() >= self.budget || self.keys.find(self.decl.as_slice(), c, w) != NONE { return; }
         let mut n: u32 = 0;
         let mut v = by;
         while v != NONE {
@@ -866,12 +875,13 @@ fn row_callee(ix: &inst.In, fx: &tc_facts.Facts, r: usize) -> (u32, bool) {
     return (c, recv);
 }
 
-fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, whole_builtins: bool) -> (Graph, Wants) {
+fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, whole_builtins: bool, budget: usize) -> (Graph, Wants) {
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
     let x = In.{ sg: sg, ds: ds, tree: tree, t: t, fx: &tc.fx, loc: tc.loc.as_slice(), nty: tc.nty.as_slice(), bk: bk, pa: &tc.tq.pa, nm: nm, ix: ix, x86: x86, whole_builtins: whole_builtins };
     let nd = ds.decls();
     let nt = sg.cx.tab.len();
     let mut g = Graph.empty(nd, x86);
+    g.budget = budget;
     let mut st = St.{
         e_from: vec.Vec::<u32>.new(),
         e_to: vec.Vec::<u32>.new(),
