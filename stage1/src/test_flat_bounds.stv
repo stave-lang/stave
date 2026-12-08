@@ -172,6 +172,19 @@ test fn alias_applications_in_expressions() {
     debug.assert(test_unsafety.flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "the body has an error");
 }
 
+test fn receiver_self_is_the_type_found() {
+    // `t.m(v)` through `T: Tr`: `Self` is `T`, not a binding of the step after it
+    let (d, tc, o) = run("trait Conv<T> {\n    fn conv(&self) -> u8;\n}\ntrait Tr {\n    fn m<U: Conv<Self>>(&self, u: U) -> u8;\n}\nimpl Conv<u8> for u16 {\n    fn conv(&self) -> u8 {\n        return 1;\n    }\n}\nimpl Tr for u8 {\n    fn m<U: Conv<u8>>(&self, u: U) -> u8 {\n        return u.conv();\n    }\n}\nfn idt<X>(x: &X) -> u8 {\n    return 0;\n}\nfn g<T: Tr, V: Conv<T>>(t: &T, v: V) -> u8 {\n    return t.m(v);\n}\nfn main() {}\n");
+    debug.assert(d.len() == 0 && test_unsafety.flags(&tc, &o, "g") & tc_facts.B_ERROR == 0, "the env's `V: Conv<T>` holds");
+    let (d1, _, _) = run("trait Conv<T> {\n    fn conv(&self) -> u8;\n}\ntrait Tr {\n    fn m<U: Conv<Self>>(&self, u: U) -> u8;\n}\nimpl Conv<u8> for u16 {\n    fn conv(&self) -> u8 {\n        return 1;\n    }\n}\nimpl Tr for u8 {\n    fn m<U: Conv<u8>>(&self, u: U) -> u8 {\n        return u.conv();\n    }\n}\nfn idt<X>(x: &X) -> u8 {\n    return 0;\n}\nfn g<T: Tr, V: Conv<T>>(t: &T, v: V) -> u8 {\n    let a = t.m(v);\n    let b = idt::<T>(t);\n    return a;\n}\nfn main() {}\n");
+    debug.assert(d1.len() == 0, "a next step binding `T`");
+    let (d2, tc2, o2) = run("trait Conv<T> {\n    fn conv(&self) -> u8;\n}\ntrait Tr {\n    fn m<U: Conv<Self>>(&self, u: U) -> u8;\n}\nimpl Conv<u8> for u16 {\n    fn conv(&self) -> u8 {\n        return 1;\n    }\n}\nimpl Tr for u8 {\n    fn m<U: Conv<u8>>(&self, u: U) -> u8 {\n        return u.conv();\n    }\n}\nfn idt<X>(x: &X) -> u8 {\n    return 0;\n}\nfn g<T: Tr, V: Conv<T>>(t: &T, v: V) -> u8 {\n    let a = t.m(v);\n    let k = 1u8;\n    let b = idt::<u8>(&k);\n    return a;\n}\nfn main() {}\n");
+    debug.assert(d2.len() == 0 && test_unsafety.flags(&tc2, &o2, "g") & tc_facts.B_ERROR == 0, "a next step binding `u8`");
+    let (d3, tc3, o3) = run("trait Conv<T> {\n    fn conv(&self) -> u8;\n}\ntrait Tr {\n    fn m<U: Conv<Self>>(&self, u: U) -> u8;\n}\nimpl Conv<u8> for u16 {\n    fn conv(&self) -> u8 {\n        return 1;\n    }\n}\nimpl Tr for u8 {\n    fn m<U: Conv<u8>>(&self, u: U) -> u8 {\n        return u.conv();\n    }\n}\nfn idt<X>(x: &X) -> u8 {\n    return 0;\n}\nfn g<T: Tr>(t: &T) -> u8 {\n    let a = t.m(5u16);\n    let k = 1u8;\n    let b = idt::<u8>(&k);\n    return a;\n}\nfn main() {}\n");
+    debug.assert(d3.len() == 1 && says(&d3, 901, o3.at(0, "m(5u16)", 0), "`u16` does not implement `Conv`", o3.at(0, "U: Conv<Self>", 0)), "`u16: Conv<T>` breaks whatever the next step binds");
+    debug.assert(test_unsafety.flags(&tc3, &o3, "g") & tc_facts.B_ERROR != 0, "the body has an error");
+}
+
 test fn unworded_rules_refuse() {
     let (d, _, _, gap) = run_gap("struct P<T> { pub v: T }\nfn g(x: Option<P<&u8>>) {}\nfn main() {}\n");
     debug.assert(d.len() == 0 && gap, "a view for a param without `view` in a signature: no report, `build` refuses");

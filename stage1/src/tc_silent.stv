@@ -217,7 +217,17 @@ impl tc_rows.Typeck {
             }
         }
         sub_args.extend_from_slice(self.args.as_slice());
-        let sf = if ck == decls.DK_TRAIT_METHOD && (b as usize + total_p < self.binds.len()) then self.binds.as_slice()[b as usize + total_p] else NONE;
+        // a trait method's `Self`: the type a receiver call found it at, else (a call or value
+        // through the trait or a generic param) the binding after the others
+        let mut sf = NONE;
+        if ck == decls.DK_TRAIT_METHOD {
+            if k == tc_facts.T_METHOD {
+                sf = self.resolve(self.fx.ty.as_slice()[r]);
+            } else if (k == tc_facts.T_TRAIT || k == tc_facts.T_FN) && b as usize + total_p < self.binds.len() {
+                sf = self.resolve(self.binds.as_slice()[b as usize + total_p]);
+            }
+            if sf == UNK || sf == ERR || tc_rows.is_lit(sf) { sf = NONE; }
+        }
         let mut i = b as usize;
         let mut wait = false;
         for j in 0..owners.len() {
@@ -234,7 +244,7 @@ impl tc_rows.Typeck {
                 for q in 0..nbs {
                     let x = sg.gp_bounds.row(gp)[q] as usize;
                     let h = self.tq.bound_holds(sg, env, v, x, sub_args.as_slice(), sf);
-                    if h == tc_traits.A_NO { return true; }
+                    if h == tc_traits.A_NO || h == tc_traits.A_UNK { return true; }
                     if h == tc_traits.A_WAIT { wait = true; }
                 }
             }

@@ -31,7 +31,8 @@
 // span. A step whose bindings are not all decided, a call whose argument count the checker
 // refused, a binding of the error type, a literal, or `Self` (but at a written site of a trait,
 // whose `Self` no derived trait holds), and a component this stage does not take apart report
-// nothing: the checker's scan (`tc_silent`) has left such a body's error state unknown. A body
+// nothing: the checker's scan (`tc_silent`) has left such a body's error state unknown. A trait
+// method's `Self` no type was found for leaves its bounds that take `Self` not answered. A body
 // with a report has an error.
 import ast;
 import bkinds_ext;
@@ -418,7 +419,9 @@ fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
             sc = s2;
             env_d = body;
         }
-        // the bounds' trait arguments take every binding, a trait method's `Self` the one after
+        // the bounds' trait arguments take every binding; a trait method's `Self`: the type a
+        // receiver call found it at, else (a call or value through the trait or a generic param)
+        // the binding after the others
         args.clear();
         for i in 0..total {
             let (bk, v, w) = bind3(tc, &sg.cx.tab, r, i);
@@ -428,8 +431,13 @@ fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
         }
         let mut sf = NONE;
         if ds.kind.as_slice()[c as usize] == decls.DK_TRAIT_METHOD {
-            let (bk, v) = bind(tc, &sg.cx.tab, r, total);
-            if bk == types.GA_TYPE { sf = v; }
+            if k == tc_facts.T_METHOD {
+                sf = tc.fx.ty.as_slice()[r];
+            } else if k == tc_facts.T_TRAIT || k == tc_facts.T_FN {
+                let (bk, v) = bind(tc, &sg.cx.tab, r, total);
+                if bk == types.GA_TYPE { sf = v; }
+            }
+            if sf == tc_rows.UNK || sf == types.ERR || tc_rows.is_lit(sf) { sf = NONE; }
         }
         let mut hit = false;
         for gi in 0..gs.len() {
