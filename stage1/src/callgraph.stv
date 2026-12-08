@@ -714,8 +714,9 @@ pub fn build_all_within(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileLis
     let mut last: usize = 0;
     loop {
         let (g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, true, budget);
-        // a read with no node more than the last one: what it asks for is not made by asking
-        if mk.r.len() == 0 || g.nodes() <= last { return g; }
+        // a cut graph has no answer, however much more is made; a read with no node more than the
+        // last one: what it asks for is not made by asking
+        if g.capped || mk.r.len() == 0 || g.nodes() <= last { return g; }
         last = g.nodes();
         let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
         let n0 = tab.len();
@@ -1011,6 +1012,8 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     let ub = byte_bounds(&sg.cx.tab, sizes, aligns, &tc.tq.pa);
     let fns = g.nodes();
     for n in 0..fns {
+        // a cut graph is not read further: no check of it has an answer
+        if g.capped { break; }
         let d = g.decl.as_slice()[n] as usize;
         let a = rlo.as_slice()[d] as usize;
         let b = rlo.as_slice()[d + 1] as usize;
@@ -1020,7 +1023,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     // them): glue, instances. With no answer for the program, no instance body is read.
     st.phase2 = true;
     let mut i = fns;
-    while i < g.nodes() {
+    while i < g.nodes() && !g.capped {
         let k = g.kind.as_slice()[i];
         if k == NK_GLUE {
             expand_glue(&x, &mut g, &mut st, i as% u32);
@@ -1042,8 +1045,10 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         cg_vflow.std_flow(&vx, &mut fw, rlo.as_slice(), rows.as_slice());
     }
     let dx = x.drops_in();
-    cg_drops.held_entries(&dx, &mut st.drops, g.open.as_slice(), g.gty.as_slice(), &g.keys, g.entry.as_mut_slice(), st.modelled.as_slice(), rows.as_slice());
-    flow_edges(&x, &mut g, &mut st, &mut fw);
+    if !g.capped {
+        cg_drops.held_entries(&dx, &mut st.drops, g.open.as_slice(), g.gty.as_slice(), &g.keys, g.entry.as_mut_slice(), st.modelled.as_slice(), rows.as_slice());
+        flow_edges(&x, &mut g, &mut st, &mut fw);
+    }
     finish(&mut g, &mut st);
     let mk = mem.replace(&mut st.mk, Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: vec.Vec::<u32>.new(), w: vec.Vec::<u32>.new() });
     return (g, mk);

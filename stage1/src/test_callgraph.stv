@@ -722,6 +722,7 @@ const GROWING: &str = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return
 test fn node_budget_cuts() {
     let r = run_within(MADE_ARGS, "", true, 3);
     debug.assert(!r.g.whole && r.g.capped && r.g.nodes() >= r.g.budget && r.fx == recursion.FX_REPORT && r.d.len() == 0, "an instance past the graph's node budget: cut, nothing worded");
+    debug.assert(r.g.nodes() == r.g.budget, "the cut ends the graph: no node past the budget");
     debug.assert(mem.str_bytes(effects_report.refusal_capped(&r.g)).eq(mem.str_bytes("the call graph is not whole: past its node budget")), "the refusal names the budget, not stage0's limits");
     let s = run_all(GROWING);
     debug.assert(mem.str_bytes(effects_report.refusal_capped(&s.g)).eq(mem.str_bytes("the call graph is not whole: an instance past stage0's instantiation limits")), "a cut at stage0's limits");
