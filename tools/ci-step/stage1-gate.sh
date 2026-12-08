@@ -197,13 +197,13 @@ export STAVE_STD_DIR="$ROOT"
 # Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's
 # whole as the bracket depth form (the item cut) and the expression form (the body checker); its
 # type form is in S1_E0005T.
-TYPES_EXACT_MIN=1281
+TYPES_EXACT_MIN=1282
 TYPES_UNKNOWN_PPM=4
-MIR_EXACT_MIN=1218
+MIR_EXACT_MIN=1219
 MIR_UNKNOWN_PPM=8
 MIR_RUNS_UNKNOWN_PPM=0
-FLOW_EXACT_MIN=1236
-BORROW_EXACT_MIN=1245
+FLOW_EXACT_MIN=1237
+BORROW_EXACT_MIN=1246
 LIR_UNMATCHED_PPM=12000
 LIR_EQUAL_MIN=84756
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
@@ -211,7 +211,7 @@ LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
-REC_MATCH_MIN=42
+REC_MATCH_MIN=44
 REC_REFUSED_MAX=7
 SHIFT_MATCH_MIN=4
 MEMBER_MATCH_MIN=93
@@ -219,7 +219,7 @@ E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
 E0005T_MATCH_MIN=14
 STATS_EXACT_MIN=8
-EFFECTS_EXACT_MIN=1162
+EFFECTS_EXACT_MIN=1163
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
