@@ -148,3 +148,16 @@ test fn arguments_no_context_decides() {
     debug.assert(with_message(&d, text) == 2 && at == 3, "at the call in each initializer");
     debug.assert(test_static_sync.has_error(&tc, &o, "L") && test_static_sync.has_error(&tc, &o, "f"), "the mismatch and the untyped count keep their errors");
 }
+
+// An initializer naming a `static` (not `static mut`) beside a pointer cast reports the cast's
+// E0204 as stage0's checker finds nothing else there.
+test fn a_static_named_beside_a_cast() {
+    let (d, tc, o) = run("static S: u64 = 1;\nconst P: (*const u8, u64) = (0u64 as *const u8, S);\nstatic mut M: u64 = 1;\nconst Q: (*const u8, u64) = (0u64 as *const u8, M);\nfn main() {}\n");
+    let mut seen = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 204 && d.start.as_slice()[i] == o.at(0, "as *const u8, S", 0) { seen = seen | 1; }
+        if d.code.as_slice()[i] == 204 && d.start.as_slice()[i] == o.at(0, "as *const u8, M", 0) { seen = seen | 2; }
+    }
+    debug.assert(seen == 1, "beside a `static`, not beside a `static mut`");
+    debug.assert(test_static_sync.has_error(&tc, &o, "Q"), "the other keeps its error");
+}
