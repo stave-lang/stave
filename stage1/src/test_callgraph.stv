@@ -81,8 +81,8 @@ fn run_in(main_src: &str, extra: &str, whole: bool) -> Run {
     let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let g = if whole then callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let g = if whole then callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let mut d = diag.Diags.new();
     let fx = recursion.check(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut gname = vec.Vec::<u32>.new();
@@ -663,6 +663,21 @@ test fn mixed_drop_impls() {
     debug.assert(s.d.len() == 0 && s.fx == recursion.FX_STOP, "the cycle through the plain impl's `drop` is in the graph");
     let t = run_all(MIXED_NO_CYCLE);
     debug.assert(t.d.len() == 0 && t.fx == recursion.FX_REPORT, "the generic impl's instance glue does not call the plain impl's `drop`: no cycle, the effect codes are reported");
+}
+
+const MADE_ARGS: &str = "fn f<T>(x: T, n: u32) -> u32 {\n    return g((x, 1u16, true), n);\n}\nfn g<U>(y: U, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return h(n - 1);\n}\nfn h(n: u32) -> u32 {\n    return f(1u8, n);\n}\nfn main() {\n    let r = h(3u32);\n}\n";
+
+const MADE_ARGS_NO_CYCLE: &str = "fn f<T>(x: T, n: u32) -> u32 {\n    return g((x, 1u16, true), n);\n}\nfn g<U>(y: U, n: u32) -> u32 {\n    return n;\n}\nfn h(n: u32) -> u32 {\n    return f(1u8, n);\n}\nfn main() {\n    let r = h(3u32);\n}\n";
+
+const MADE_LOCAL: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\nimpl<T> Drop for W<T> {\n    fn drop(&mut self) {\n        if self.k > 0 { mkg::<u8>(1u8, self.k - 1); }\n    }\n}\nfn mkg<U>(g: U, k: u32) {\n    let w = W::<U>.{ g: g, k: k };\n}\nfn main() {\n    mkg::<u8>(1u8, 2u32);\n}\n";
+
+test fn made_instance_types() {
+    let r = run_all(MADE_ARGS);
+    debug.assert(r.g.whole && r.count(1402) == 1, "a user generic called with arguments no type of the checker's table names: made, its instance read, the cycle through it reported");
+    let s = run_all(MADE_ARGS_NO_CYCLE);
+    debug.assert(s.g.whole && s.d.len() == 0, "no cycle through it: no error");
+    let t = run_all(MADE_LOCAL);
+    debug.assert(t.d.len() == 0 && t.fx == recursion.FX_STOP, "a local of an instance whose type no type of the table names: made with its kinds and parts, its glue calls the `drop` instance, the cycle through it is in the graph");
 }
 
 test fn partial_graph_answers() {

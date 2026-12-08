@@ -79,6 +79,9 @@ pub struct DropSt {
     pub grp_site: vec.Vec<u32>,
     pub grp_first: vec.Vec<u32>,
     pub part_tys: vec.Vec<u32>,
+    // the types as written a drop of the instance being read names that are no type of the
+    // table once substituted
+    pub missing: vec.Vec<u32>,
 }
 
 impl DropSt {
@@ -103,6 +106,7 @@ impl DropSt {
             grp_site: vec.Vec::<u32>.new(),
             grp_first: vec.Vec::<u32>.new(),
             part_tys: vec.Vec::<u32>.new(),
+            missing: vec.Vec::<u32>.new(),
         };
     }
 }
@@ -321,6 +325,7 @@ fn owned(x: &In, ds: &mut DropSt, st_ix: &mut inst.St, open: &mut [bool], o: u32
     if (gty as usize) < tab.len() && gtag != types.TK_ADT && gtag != types.TK_TUPLE && gtag != types.TK_ARRAY && gtag != types.TK_PARAM { return true; }
     let ty = x.ix.sub(&x.sg.cx.tab, st_ix, gty);
     if ty == UNK || ty == ERR || ty == NONE || ty as usize >= tab.len() {
+        if ty == NONE { ds.missing.push(gty); }
         open[o as usize] = true;
         return false;
     }
