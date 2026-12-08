@@ -569,7 +569,7 @@ test fn an_undecided_cycle_refuses_check_and_effects() {
     // an unmarked recursion that reaches a generic instance: a cycle the recursion check does not
     // decide, which stage0 reports
     let src = "import std.sync;\nimport std.mem;\nfn take<const R: u32>(m: &sync.Mutex<u32, R>) { let g = m.lock(); mem.drop(g); }\nfn walk(m: &sync.Mutex<u32, 1>, n: u32) -> u32 {\n    if n == 0u32 { take::<1>(m); return 0u32; }\n    return walk(m, n -% 1u32);\n}\nfn main() {\n    let m = sync.Mutex::<u32, 1>.new(0u32);\n    let x = walk(&m, 3u32);\n}\n";
-    let line = "stage1: not supported: the recursion check does not decide a call cycle\n";
+    let line = "stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
     let e = run_disk(src, true);

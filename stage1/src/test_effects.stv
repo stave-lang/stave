@@ -108,7 +108,7 @@ fn run_fx_with(main_src: &str, x86: bool, all: bool, json: bool) -> FxRun {
     let fx = recursion.check(&mut d, &cg, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut lo_opt: Option<lw.Lower> = Option.None;
     let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
-    let (status, emsg, sets) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, x86, 0, base, fx == recursion.FX_REPORT, all);
+    let (status, emsg, sets) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, x86, 0, base, fx != recursion.FX_STOP, all);
 
     let ft = diag_out.file_table(&o.fl, "");
     let rows = d.order(ft.rank.as_slice());

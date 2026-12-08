@@ -172,28 +172,38 @@ impl Cx {
     }
 }
 
-// Why a program is refused whose graph has a cycle `check` gave no diagnostic.
-pub const UNDECIDED: &str = "the recursion check does not decide a call cycle";
+// Whether cycle component members ms need a marker by stage0's rule: a closure or `spawn` body
+// (E1409), or an unmarked fn (E1402, `unmarked`).
+fn needs_marker(g: &callgraph.Graph, ds: &decls.Decls, ms: &[u32]) -> bool {
+    let glue = has_glue(g, ms);
+    for j in 0..ms.len() {
+        if g.kind.as_slice()[ms[j] as usize] == callgraph.NK_CLOSURE || unmarked(g, ds, ms[j], glue) { return true; }
+    }
+    return false;
+}
 
-// Whether a cycle of g has a closure or `spawn` body on it (E1409) or an unmarked fn (E1402; on a
-// cycle through drop glue, not a built-in package's fn): stage0 reports every such cycle, so
-// one `check` left without a diagnostic is a cycle it did not decide.
-pub fn marker_cycle(g: &callgraph.Graph, ds: &decls.Decls) -> bool {
+// Whether a drop glue is among cycle component members ms.
+fn has_glue(g: &callgraph.Graph, ms: &[u32]) -> bool {
+    for j in 0..ms.len() {
+        if g.kind.as_slice()[ms[j] as usize] == callgraph.NK_GLUE { return true; }
+    }
+    return false;
+}
+
+// Whether node v of a cycle component (`glue`: one with a drop glue) is a fn that needs the
+// `rec fn` marker: on a cycle through drop glue a built-in package's fn is there only because a
+// user type's drop reaches it again, and carries no marker.
+fn unmarked(g: &callgraph.Graph, ds: &decls.Decls, v: u32, glue: bool) -> bool {
+    return g.kind.as_slice()[v as usize] == callgraph.NK_FN && !is_rec(g, ds, v) && !(glue && g.lib.as_slice()[v as usize]);
+}
+
+// Whether a cycle component of g needs a marker (`needs_marker`), for a graph `check` answers
+// nothing for (`whole` false).
+fn marker_cycle(g: &callgraph.Graph, ds: &decls.Decls) -> bool {
     let cx = context(g);
     let count = cx.m_lo.len() - 1;
     for c in 0..count {
-        if !cx.cyclic(g, c) { continue; }
-        let ms = cx.members(c);
-        let mut glue = false;
-        for j in 0..ms.len() {
-            let k = g.kind.as_slice()[ms[j] as usize];
-            if k == callgraph.NK_CLOSURE { return true; }
-            if k == callgraph.NK_GLUE { glue = true; }
-        }
-        for j in 0..ms.len() {
-            let v = ms[j];
-            if g.kind.as_slice()[v as usize] == callgraph.NK_FN && !is_rec(g, ds, v) && !(glue && g.lib.as_slice()[v as usize]) { return true; }
-        }
+        if cx.cyclic(g, c) && needs_marker(g, ds, cx.members(c)) { return true; }
     }
     return false;
 }
@@ -365,14 +375,24 @@ struct Msg {
     start: vec.Vec<u32>,
 }
 
-// What the recursion answers leave the rest of the run. stage0 runs its effect pass only on a
-// program without errors, so after no E1402 / E1409. `FX_STOP`: stage0 surely reports a
-// recursion error; where none is worded here the program is refused, with no effect code.
-// `FX_REPORT`: anything else, an answer not known included (its effect codes are reported: a
-// program is then at worst rejected with another code, never accepted). A program this graph
-// answers nothing for (`whole` false) knows no cycle.
+// What the recursion answers leave the rest of the run, decided here once: whether stage0 may
+// report a recursion error (E1402 / E1409). stage0 runs its effect pass only on a program without
+// errors, so after no such error.
+// `FX_STOP`: stage0 surely reports one (a decided cycle with a message, worded here or not; a
+// cycle not decided with a closure, a `spawn` body, or a user fn not marked): no effect code.
+// `FX_UNDECIDED`: else a cycle that needs a marker (`needs_marker`) is not decided (or the graph
+// answers nothing, `whole` false, and has one): stage0 may report one; its effect codes are
+// reported (a program is then at worst rejected with another code).
+// Either, where no error is worded here, refuses the program (`REFUSAL`): never accepted.
+// `FX_REPORT`: anything else, a cycle of `rec fn`s whose answer is not known included. A graph
+// with a call it does not resolve (`unresolved`) answers nothing here: the program is refused for
+// that call.
 pub const FX_REPORT: u8 = 0;
 pub const FX_STOP: u8 = 1;
+pub const FX_UNDECIDED: u8 = 2;
+
+// Why a program whose answer is `FX_STOP` or `FX_UNDECIDED` is refused.
+pub const REFUSAL: &str = "a call cycle stage0 may reject, without its diagnostic";
 
 // E1402, E1409, and E1411 of graph g into d, and what they leave the effect pass (`FX_*`).
 // stage0 reports one message per code and primary span: of the components that share one
@@ -381,7 +401,7 @@ pub const FX_STOP: u8 = 1;
 // order of all of them is known (`leads`).
 pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> u8 {
     let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
-    if !g.whole { return FX_REPORT; }
+    if !g.whole { return if !g.unresolved && marker_cycle(g, ds) then FX_UNDECIDED else FX_REPORT; }
     let n = g.nodes();
     let cx = context(g);
     let count = cx.m_lo.len() - 1;
@@ -390,11 +410,16 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
     let mut msg = Msg.{ stat: col.filled(count, M_NONE), code: col.filled(count, 0u16), prim: col.filled(count, NONE), start: col.filled(count, NONE) };
     let mut scratch = diag.Diags.new();
     let mut stop = false;
+    let mut undecided = false;
     for c in 0..count {
         if !cx.cyclic(g, c) { continue; }
         if !cx.decided(c) {
             msg.stat.as_mut_slice()[c] = M_UNKNOWN;
-            if surely_error(g, ds, cx.members(c)) { stop = true; }
+            if surely_error(g, ds, cx.members(c)) {
+                stop = true;
+            } else if needs_marker(g, ds, cx.members(c)) {
+                undecided = true;
+            }
             continue;
         }
         let (s, code, prim, start) = cycle_diag(&mut scratch, g, &cx, c, &nms, &mut buf, &mut sc);
@@ -411,7 +436,7 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
         if !leads(g, &cx, &msg, &rv, lv.as_slice(), c) { continue; }
         let _ = cycle_diag(d, g, &cx, c, &nms, &mut buf, &mut sc);
     }
-    let fx = if stop then FX_STOP else FX_REPORT;
+    let fx = if stop then FX_STOP else if undecided then FX_UNDECIDED else FX_REPORT;
     if g.truncated { return fx; }
     // E1411 is per non-generic `rec fn` declaration: none if any instance node recurses or is undecided.
     let nd = ds.decls();
@@ -545,30 +570,28 @@ fn ordered(g: &callgraph.Graph, cx: &Cx, c: usize) -> bool {
 }
 
 // E1409 for cycle component c with a closure literal or `spawn` body (at its first one), else
-// E1402 if it has an unmarked fn (on a cycle through drop glue, a fn of a built-in package is
-// there only because a user type's drop reaches it again: it carries no marker); when its order
-// and sites are fixed. Its message (`M_*`), code, primary token, and start node.
+// E1402 if it has an unmarked fn (`unmarked`); when its order and sites are fixed. Its message
+// (`M_*`, `M_NONE` exactly when the component does not `needs_marker`), code, primary token, and
+// start node.
 fn cycle_diag(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, nms: &Names, buf: &mut vec.Vec<u8>, sc: &mut Bfs) -> (u8, u16, u32, u32) {
     let ds = nms.ds;
     let md = nms.md;
     let nm = nms.nm;
     let ms = cx.members(c);
-    let mut glue = false;
     for j in 0..ms.len() {
-        let k = g.kind.as_slice()[ms[j] as usize];
-        if k == callgraph.NK_CLOSURE {
+        if g.kind.as_slice()[ms[j] as usize] == callgraph.NK_CLOSURE {
             let ok = closure_cycle(d, g, cx, ms[j], nms, buf, sc);
             return (if ok then M_KNOWN else M_UNKNOWN, 1409u16, g.tok.as_slice()[ms[j] as usize], ms[j]);
         }
-        if k == callgraph.NK_GLUE { glue = true; }
     }
+    let glue = has_glue(g, ms);
     // the unmarked fns, their names in `names` (ends in `ends`)
     let mut um = vec.Vec::<u32>.new();
     let mut names = vec.Vec::<u8>.new();
     let mut ends = vec.Vec::<u32>.new();
     for j in 0..ms.len() {
         let v = ms[j];
-        if g.kind.as_slice()[v as usize] != callgraph.NK_FN || is_rec(g, ds, v) || (glue && g.lib.as_slice()[v as usize]) { continue; }
+        if !unmarked(g, ds, v, glue) { continue; }
         um.push(v);
         if !nms.node(&mut names, g, v) { return (M_UNKNOWN, 0, NONE, NONE); }
         ends.push(names.len() as% u32);

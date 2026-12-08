@@ -66,9 +66,10 @@ call graph specializes on fn values once), order, text, and JSON form. `--compil
 is read as for stage0 and changes nothing. With error diagnostics before the effect pass they go
 to stderr and stdout stays empty (exit 1); deny-clause violations (E1401, E1403) and later errors
 follow the report on stderr (exit 1). A report stage1 cannot give (a call graph that is not whole:
-a user generic type, impl, or method, a call whose callee it does not resolve, ...) is refused:
-nothing on stdout, `stage1: not supported: REASON` on stderr after any error diagnostics, exit 2,
-or exit 1 when there are errors. Bad arguments, a missing or invalid root or library path,
+a user generic type, impl, or method, a call whose callee it does not resolve, ...; a call cycle
+stage0 may reject that the recursion checks do not word) is refused: nothing on stdout,
+`stage1: not supported: REASON` on stderr after any error diagnostics, exit 2 (the recursion
+refusal line of `stage1 build|check` for such a cycle), or exit 1 when there are errors. Bad arguments, a missing or invalid root or library path,
 and a program stage1 cannot check yet exit 2; messages start `stage1:` where stage0's start
 `stave:`; internal errors exit 3. `-h`/`--help` prints a usage line and exits 0.
 
@@ -165,9 +166,14 @@ lexing, item cutting, parsing, name resolution, signatures, kinds, type checking
 borrow checking, call graph + recursion checks, `E0108` (`no_main` for non-library `build` roots
 with no prior errors, checked before unchecked body refusals), selective
 effects lowering + checks (`diag_effects`; a call graph with a call whose callee it does not
-resolve gives no answer for them nor for the recursion checks, and a call cycle with an unmarked fn,
-closure, or `spawn` body that the recursion checks give no diagnostic is not decided: either,
-without errors, exit 2 `not supported`), and lock-rank checks (`ranks`) before full lowering
+resolve gives no answer for them nor for the recursion checks: without errors, exit 2 `not
+supported`). The recursion checks decide once whether stage0 may report E1402 / E1409 that they
+do not word: a call cycle with an unmarked fn, closure, or `spawn` body they give no diagnostic
+for. Where stage0 surely reports one (a decided cycle, or one holding a closure, a `spawn` body,
+or a user fn not marked `rec fn`) no effect or contract code is reported and the rank check does
+not run; either way, without errors, the program is refused, never accepted (exit 2,
+`` stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject,
+without its diagnostic ``). Lock-rank checks (`ranks`) run before full lowering
 (`lw.lower_mode`, omitting unreachable `own` roots under `--release`) so semantic errors always win
 over unsupported lowering refusals. Any body ending in `mir.S_INTERNAL` exits 3 unconditionally;
 without prior user errors, `mir.S_UNSUPPORTED` (on `check` or `build`) or `mir.S_UNKNOWN` (on
