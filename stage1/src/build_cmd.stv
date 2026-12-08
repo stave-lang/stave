@@ -513,7 +513,45 @@ fn stack_section(
     lw_stack.attach_stack(module, cg, &ce, ds, sg, x86, kn, fn_nodes, has_run, run_stack);
 }
 
-// Resolves exit status after rendering diagnostics (`3 > 1 > 2`), appending non-diagnostic
+// Why the diagnostics of a run may be short of stage0's: a set of reasons, each the refusal line
+// it says (without `stage1: ` and the newline), in the order the run found them. A pass that
+// leaves out a diagnostic stage0 may print adds its reason (`add`); `resolve_status` refuses a run
+// with any, whatever else it printed: exit 1 says the set of diagnostics is complete.
+pub struct Short {
+    lines: vec.Vec<string.String>,
+}
+
+impl Short {
+    pub fn new() -> Short {
+        return Short.{ lines: vec.Vec::<string.String>.new() };
+    }
+
+    pub fn add(&mut self, line: &[u8]) {
+        self.lines.push(text.string_of(line));
+    }
+
+    // Adds the reason `not supported: why`.
+    pub fn add_unsupported(&mut self, why: &[u8]) {
+        let mut line = vec.Vec::<u8>.new();
+        bytes.push_str(&mut line, "not supported: ");
+        line.extend_from_slice(why);
+        self.add(line.as_slice());
+    }
+
+    pub fn any(&self) -> bool {
+        return self.lines.len() > 0;
+    }
+
+    // The refusal of the first reason, as `resolve_status` says it.
+    fn say(&self, err_buf: &mut vec.Vec<u8>) {
+        bytes.push_str(err_buf, "stage1: ");
+        err_buf.extend_from_slice(self.lines.as_slice()[0].as_bytes());
+        bytes.push_str(err_buf, "\n");
+    }
+}
+
+// Resolves exit status after rendering diagnostics (`3 > 2 > 1`): a run whose diagnostics may be
+// short of stage0's (`short`) is refused after the diagnostics it printed; appends non-diagnostic
 // errors to `err_buf`.
 pub fn resolve_status(
     is_build: bool,
@@ -528,7 +566,7 @@ pub fn resolve_status(
     mir_why: &str,
     unk_why: &str,
     typeck_gap: bool,
-    rec_refused: bool,
+    short: &Short,
     lir_state: u8,
     lir_msg: &[u8],
     ir_err_code: i32,
@@ -553,15 +591,11 @@ pub fn resolve_status(
         err_buf.extend_from_slice(ir_err);
         return fmt_cmd.EXIT_BUG;
     }
-    if has_errs { return fmt_cmd.EXIT_USER; }
-    // stage0 may report a recursion error this run does not word (`recursion.check`): refused,
-    // never accepted.
-    if rec_refused {
-        bytes.push_str(err_buf, "stage1: `recursion` is not implemented yet for this program: ");
-        bytes.push_str(err_buf, recursion.REFUSAL);
-        bytes.push_str(err_buf, "\n");
+    if short.any() {
+        short.say(err_buf);
         return fmt_cmd.EXIT_USAGE;
     }
+    if has_errs { return fmt_cmd.EXIT_USER; }
     // A body the type checker marked bad with no diagnostic: stage0 reports a code stage1 does
     // not have yet. `check` reports the diagnostics it has; `build` refuses.
     if is_build && typeck_gap {
@@ -726,6 +760,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut typeck_gap = false;
     // what the recursion answers leave the run (`recursion.FX_*`)
     let mut rec_fx = recursion.FX_REPORT;
+    let mut short = Short.new();
     let mut has_elf = false;
     let mut elf_bytes = vec.Vec::<u8>.new();
     let mut out_path = string.String.new();
@@ -759,7 +794,15 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
             // after the dumps of the checker's tables are taken: the graph may make types
             let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
-            rec_fx = recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
+            let (fx, rec_short) = recursion.check_all(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
+            rec_fx = fx;
+            // stage0 may report a recursion error this run does not word
+            if rec_short {
+                let mut line = vec.Vec::<u8>.new();
+                bytes.push_str(&mut line, "`recursion` is not implemented yet for this program: ");
+                bytes.push_str(&mut line, recursion.REFUSAL);
+                short.add(line.as_slice());
+            }
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &nm); }
             let so_far = d.order(ft.rank.as_slice());
@@ -796,6 +839,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     lir_state = lw.S_INTERNAL;
                     lir_msg = msg_fx;
                 } else if st_fx == effects_ir.ST_UNSUPPORTED {
+                    short.add_unsupported(msg_fx.as_slice());
                     lir_state = lw.S_REFUSED;
                     lir_msg = msg_fx;
                 }
@@ -814,24 +858,33 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 }
             }
             let after_ranks = d.order(ft.rank.as_slice());
-            // a lock-rank diagnostic left out for a note at a site not known: no answer
-            if rank_lost && lir_state == lw.S_OK {
-                lir_state = lw.S_REFUSED;
-                lir_msg.extend_from_slice(mem.str_bytes(ranks.UNKNOWN_SITE));
+            // a lock-rank diagnostic left out for a note at a site not known
+            if rank_lost {
+                short.add_unsupported(mem.str_bytes(ranks.UNKNOWN_SITE));
+                if lir_state == lw.S_OK {
+                    lir_state = lw.S_REFUSED;
+                    lir_msg.extend_from_slice(mem.str_bytes(ranks.UNKNOWN_SITE));
+                }
             }
             // a call with no edge to its callee: the deny, contract, and recursion checks read a
-            // graph that may lack what that callee reaches, so no answer without an error (the
-            // rank check resolves calls itself and has run)
-            if cg.unresolved && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
-                lir_state = lw.S_REFUSED;
-                lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
+            // graph that may lack what that callee reaches (the rank check resolves calls itself
+            // and has run)
+            if cg.unresolved {
+                short.add_unsupported(mem.str_bytes(effects_report.refusal_call()));
+                if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
+                    lir_state = lw.S_REFUSED;
+                    lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
+                }
             }
-            // a graph that cut an instance: no deny, contract, or recursion answer, never accepted
-            if cg.capped && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
-                lir_state = lw.S_REFUSED;
-                lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_capped(&cg)));
+            // a graph that cut an instance: no deny, contract, or recursion answer
+            if cg.capped {
+                short.add_unsupported(mem.str_bytes(effects_report.refusal_capped(&cg)));
+                if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
+                    lir_state = lw.S_REFUSED;
+                    lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_capped(&cg)));
+                }
             }
-            let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
+            let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {
                 no_lower_lines = cli.is_build;
                 lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept);
@@ -874,7 +927,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
         return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_out, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
     }
-    let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, rec_fx != recursion.FX_REPORT, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    // `stave effects` keeps the errors' exit code, the refused report said after them
+    let no_short = Short.new();
+    let short_said = if cli.effects && has_errs then &no_short else &short;
+    let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, short_said, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     let mut tests = harness.TestSet.new();
     if final_code == fmt_cmd.EXIT_OK {
         match kept {
