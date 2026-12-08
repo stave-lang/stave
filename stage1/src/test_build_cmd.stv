@@ -331,6 +331,11 @@ const CYCLE_UNMARKED: &str = "import std.util;\nfn down(n: u64) -> u64 {\n    if
 
 // The root rel of the repository, over the std and runtime on disk.
 fn run_root(rel: &str, is_build: bool) -> build_cmd.BuildOut {
+    return run_root_in(rel, is_build, false);
+}
+
+// As `run_root`; effects: `stage1 effects`.
+fn run_root_in(rel: &str, is_build: bool, effects: bool) -> build_cmd.BuildOut {
     let prefix = if files.is_file("std/core.stv") then "" else "../";
     let std_p = f"{prefix}std";
     let rt_p = f"{prefix}runtime";
@@ -340,6 +345,7 @@ fn run_root(rel: &str, is_build: bool) -> build_cmd.BuildOut {
     let set = source.read_all(&fl);
     let mut cli = build_cmd.Cli.defaults(is_build);
     cli.root = string.String.from_str(path.as_str());
+    cli.effects = effects;
     return build_cmd.execute_set(&cli, &fl, &set, &tgt);
 }
 
@@ -593,11 +599,62 @@ test fn an_undecided_cycle_refuses_check_and_effects() {
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none() && text.eq_str(e.err.as_slice(), line), "effects refuses: no report");
 }
 
+// b with each line's leading path up to and including `main.stv` left out.
+fn without_path(b: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        let mut e = i;
+        while e < b.len() && b[e] != 10 { e = e + 1; }
+        let line = &b[i..e];
+        let cut = end_of(line, "main.stv");
+        let mut s: usize = 0;
+        while s < line.len() && line[s] == 32 { s = s + 1; }
+        out.extend_from_slice(&line[0..s]);
+        out.extend_from_slice(if cut <= line.len() then &line[cut..line.len()] else &line[s..line.len()]);
+        out.push(10);
+        i = e + 1;
+    }
+    return out;
+}
+
 test fn a_cycle_through_a_made_instance_is_reported() {
     // an unmarked recursion that reaches a generic instance whose guard type the graph makes
     let src = "import std.sync;\nimport std.mem;\nfn take<const R: u32>(m: &sync.Mutex<u32, R>) { let g = m.lock(); mem.drop(g); }\nfn walk(m: &sync.Mutex<u32, 1>, n: u32) -> u32 {\n    if n == 0u32 { take::<1>(m); return 0u32; }\n    return walk(m, n -% 1u32);\n}\nfn main() {\n    let m = sync.Mutex::<u32, 1>.new(0u32);\n    let x = walk(&m, 3u32);\n}\n";
+    let want = ":6:12: error[E1402]: recursive call cycle `main.walk -> main.walk`: `main.walk` is not a `rec fn`\n  :6:12: `main.walk` calls the next fn of the cycle here\n  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop\n";
     let c = run_disk(src, false);
-    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "E1402"), "check reports stage0's E1402");
+    debug.assert(c.code == fmt_cmd.EXIT_USER && text.eq_str(without_path(c.err.as_slice()).as_slice(), want), "check prints stage0's E1402");
+    let e = run_disk(src, true);
+    debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none() && text.eq_str(without_path(e.err.as_slice()).as_slice(), want), "effects prints it too, no report");
+}
+
+test fn an_undecided_cycle_of_a_whole_graph_refuses() {
+    // a cycle through a fn value a `Once` calls: the graph is whole, the cycle not decided, and
+    // it has an unmarked fn stage0 reports
+    let line = "stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
+    for k in 0u32..2u32 {
+        let r = run_root_in("tests/conformance/effects/fn_value_writes/once_ptr_store.stv", false, k == 1u32);
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && r.effects.is_none() && text.eq_str(r.err.as_slice(), line), "check and effects refuse, never exit 0");
+    }
+}
+
+test fn instances_past_the_rounds_refuse() {
+    // a call whose argument type grows with each instance: the graph's rounds end with types
+    // still to make (stage0: E0902)
+    let src = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
+    let line = "stage1: not supported: the call graph is not whole: instances whose types are made past the graph's rounds\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
+    let e = run_disk(src, true);
+    debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none() && text.starts_with(e.err.as_slice(), mem.str_bytes("stage1: not supported: ")), "effects refuses: no report");
+}
+
+test fn a_deny_path_through_an_unknown_site_refuses() {
+    // two types as written that the instance makes one: the glue's site is stage0's numbering
+    let src = "import std.vec;\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let mut v = vec.Vec::<u32>.new();\n        v.push(self.k);\n    }\n}\nfn hold<T>() {\n    let b: Option<(T, u8)> = Option.None;\n    let a: Option<(N, u8)> = Option.None;\n}\nfn take() -> u32 without(alloc) {\n    hold::<N>();\n    return 1u32;\n}\nfn main() {\n    let r = take();\n}\n";
+    let line = "stage1: not supported: a deny-clause path through a call or drop whose site is not known\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses: no E1401 with notes stage0 does not print");
 }
 
 test fn a_call_no_impl_answers_is_reported() {

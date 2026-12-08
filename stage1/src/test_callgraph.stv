@@ -510,6 +510,7 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         why: callgraph.W_NONE,
         truncated: false,
         unresolved: false,
+        capped: false,
     };
     for i in 0..n {
         g.keys.add_node();
@@ -679,6 +680,43 @@ test fn made_instance_types() {
     let t = run_all(MADE_LOCAL);
     debug.assert(t.d.len() == 0 && t.fx == recursion.FX_STOP, "a local of an instance whose type no type of the table names: made with its kinds and parts, its glue calls the `drop` instance, the cycle through it is in the graph");
     debug.assert(t.site(t.glue("W")) == t.o.at(0, "w = W::<U>", 0), "a glue an instance body asks for first: its site the drop's in that body");
+}
+
+const MERGED: &str = "struct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        if self.k > 0u32 { mk(self.k - 1u32); }\n    }\n}\nenum O<T> {\n    S(T),\n    E,\n}\nfn hold<T>() {\n    let b: O<(T, u8)> = O.E;\n    let a: O<(N, u8)> = O.E;\n}\nfn hold2<T>() {\n    let c: O<(T, u8)> = O.E;\n}\nfn pre() {\n    hold::<N>();\n}\nfn mk(k: u32) {\n    hold2::<N>();\n}\nfn main() {\n    pre();\n    mk(2u32);\n}\n";
+
+test fn merged_written_types_glue_site() {
+    let r = run_all(MERGED);
+    let s = r.o.sym("O");
+    let mut unknown = false;
+    for v in 0..r.g.nodes() {
+        if r.gname.as_slice()[v] == s && r.g.tok.as_slice()[v] == callgraph.SITE_UNKNOWN { unknown = true; }
+    }
+    debug.assert(unknown, "two types as written an instance makes one, first asked for there: the glue's site is not known");
+    debug.assert(r.count(1402) == 0 && r.fx == recursion.FX_STOP, "a cycle through it: no diagnostic, refused");
+}
+
+const ALIAS_GENERIC_CYCLE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\ntype WP<T> = W<(T, u16)>;\nimpl Drop for W<u8> {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nimpl<T> Drop for WP<T> {\n    fn drop(&mut self) {\n        if self.k > 0u32 { mk(self.k - 1u32); }\n    }\n}\nfn mk(k: u32) {\n    let c = W::<(u32, u16)>.{ g: (1u32, 2u16), k: k };\n}\nfn main() {\n    let a = W::<u8>.{ g: 1u8, k: 0u32 };\n    mk(2u32);\n}\n";
+
+const ALIAS_PLAIN_CYCLE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\ntype WU = W<u8>;\nimpl Drop for WU {\n    fn drop(&mut self) {\n        if self.k > 0u32 { mk(self.k - 1u32); }\n    }\n}\nimpl Drop for W<u16> {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nfn mk(k: u32) {\n    let c = W::<u8>.{ g: 1u8, k: k };\n}\nfn main() {\n    let a = W::<u16>.{ g: 1u16, k: 0u32 };\n    mk(2u32);\n}\n";
+
+const ALIAS_NO_CYCLE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\ntype WP<T> = W<(T, u16)>;\nimpl Drop for W<u8> {\n    fn drop(&mut self) {\n        mk2(self.k);\n    }\n}\nimpl<T> Drop for WP<T> {\n    fn drop(&mut self) {\n        let k = self.k;\n    }\n}\nfn mk2(k: u32) {\n    let c = W::<(u64, u16)>.{ g: (1u64, 2u16), k: k };\n}\nfn main() {\n    let a = W::<u8>.{ g: 1u8, k: 1u32 };\n}\n";
+
+test fn alias_drop_impls() {
+    let r = run_all(ALIAS_GENERIC_CYCLE);
+    debug.assert(r.d.len() == 0 && r.fx == recursion.FX_STOP, "a generic impl written on an alias next to a plain impl: its instance's glue calls its own `drop`, the cycle through it is in the graph");
+    let s = run_all(ALIAS_PLAIN_CYCLE);
+    debug.assert(s.d.len() == 0 && s.fx == recursion.FX_STOP, "a plain impl written on an alias next to one written on the type: each instance's glue calls its own");
+    let t = run_all(ALIAS_NO_CYCLE);
+    debug.assert(t.d.len() == 0 && t.fx == recursion.FX_REPORT, "no edge to the other impl's `drop`: no cycle");
+}
+
+const GROWING: &str = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
+
+test fn rounds_end_with_types_to_make() {
+    let r = run_all(GROWING);
+    debug.assert(!r.g.whole && r.g.capped && r.fx == recursion.FX_REPORT && r.d.len() == 0, "an argument type that grows with each instance: no answer, nothing worded (the program is refused for it)");
+    let s = run_all(MADE_ARGS);
+    debug.assert(!s.g.capped, "types made in a few rounds: not capped");
 }
 
 test fn partial_graph_answers() {
