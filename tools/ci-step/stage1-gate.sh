@@ -216,13 +216,13 @@ export STAVE_STD_DIR="$ROOT"
 # type form is in S1_E0005T.
 TYPES_EXACT_MIN=1283
 TYPES_UNKNOWN_PPM=4
-MIR_EXACT_MIN=1253
+MIR_EXACT_MIN=1258
 MIR_UNKNOWN_PPM=8
 MIR_RUNS_UNKNOWN_PPM=0
-FLOW_EXACT_MIN=1269
-BORROW_EXACT_MIN=1275
+FLOW_EXACT_MIN=1274
+BORROW_EXACT_MIN=1279
 LIR_UNMATCHED_PPM=12000
-LIR_EQUAL_MIN=85089
+LIR_EQUAL_MIN=85139
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
@@ -236,14 +236,14 @@ E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
 E0005T_MATCH_MIN=14
 STATS_EXACT_MIN=8
-EFFECTS_EXACT_MIN=1193
+EFFECTS_EXACT_MIN=1198
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
 WCALL_REFUSED_MAX=3
 WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose callee is not resolved'
 LIMIT_REFUSED_MAX=3
-INH_REFUSED_MAX=14
+INH_REFUSED_MAX=12
 INH_LINE="stage1: \`inherited\` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic"
 LIMIT_LINE="stage1: not supported: the call graph is not whole: an instance past stage0's instantiation limits"
 EFFECTS_REFUSED_MAX=42
@@ -1313,7 +1313,7 @@ irefused=$(awk '{ print $1 }' "$LIST" | while read -r n; do [ -f "$OUT/w/$n/inh.
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, E0910 $fmatch of $fall lines, member $gmatch of $gall lines, stats $sexact roots exact, effects $fxexact of $fxroots roots exact, $fxref refused where check is stage0's, $wref refused for an unresolved call, $lref_cut refused for an instance past stage0's limits, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s; aarch64 diags $a64same of $a64runs roots equal, $((a64end - end)) s"
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, E0910 $fmatch of $fall lines, member $gmatch of $gall lines, stats $sexact roots exact, effects $fxexact of $fxroots roots exact, $fxref refused where check is stage0's, $wref refused for an unresolved call, $lref_cut refused for an instance past stage0's limits, $irefused refused by the inherited-feature check, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s; aarch64 diags $a64same of $a64runs roots equal, $((a64end - end)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if grep '^DIFF' "$OUT/a64.txt"; then fail=1; fi
