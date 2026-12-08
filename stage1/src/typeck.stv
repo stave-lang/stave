@@ -258,9 +258,7 @@ impl tc_rows.Typeck {
                     let dc = sg.cx.dfr.code;
                     if dc != 0 && dc != consteval.EV_DATA_SIZE {
                         failed = true;
-                        if dc == consteval.EV_SHIFT {
-                            self.stage0_only();
-                        } else if !self.span_reported(tree, sg.cx.dfr.lo, sg.cx.dfr.hi) {
+                        if !self.span_reported(tree, sg.cx.dfr.lo, sg.cx.dfr.hi) {
                             let df = sg.cx.dfr;
                             sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
                         }
@@ -2366,6 +2364,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         al_row: NONE,
         amb_c: vec.Vec::<u32>.new(),
         amb: vec.Vec::<u32>.new(),
+        init_quiet: col.filled(ds.decls(), false),
     };
     let (op_tm, op_imp, op_im) = tc_ops.op_methods(ds, tc.tq.tr.lang.ops.as_slice());
     tc.op_tm = op_tm;
@@ -2406,20 +2405,35 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         if tc.fx.kind.as_slice()[r] == tc_facts.T_GLOBAL && c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_CONST { continue; }
         stepped.as_mut_slice()[tc.fx.d.as_slice()[r] as usize] = true;
     }
-    for d in 0..ds.decls() {
-        let dk = ds.kind.as_slice()[d];
-        if (dk != decls.DK_CONST && dk != decls.DK_STATIC) || tc.last_pass.as_slice()[d] == 0 { continue; }
-        if sg.cx.consts.state.as_slice()[d] == consteval.CV_OK { continue; }
-        if tc.fx.body.as_slice()[d] & tc_facts.B_ERROR != 0 { continue; }
-        let df = sg.cx.consts.dfr.as_slice()[d];
-        let lossy = df.code == consteval.EV_LOSSY && !stepped.as_slice()[d] && plain_init(&sg.cx.tab, ds, tree, t, tc.nty.as_slice(), tc.fx.body.as_slice()[d], d, sg.cx.ty.as_slice()[d]);
-        if df.code == consteval.EV_DATA_SIZE || lossy {
-            sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
-            let o = tc.fx.body.as_slice()[d];
-            tc.fx.body.as_mut_slice()[d] = o | tc_facts.B_ERROR;
+    tc.const_ends(sg, ds, t, tree, stepped.as_slice());
+    return tc;
+}
+
+impl tc_rows.Typeck {
+    // Every checked const or static initializer without a value has an error, as stage0's checker
+    // gives one: the evaluation's deferred diagnostic is reported unless the body has an error,
+    // where this stage decides that stage0's checker reports nothing else there (its check met
+    // no form of `tc_silent`, its type has no drop glue for E0413 case `drop`: a const's is a
+    // scalar, thin pointer, or tuple of them; a static's `Sync` and `mut` rules set the error);
+    // any other such body keeps its error without a diagnostic, so `build` refuses it
+    // (`typeck_gap`).
+    fn const_ends(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, stepped: &[bool]) {
+        for d in 0..ds.decls() {
+            let dk = ds.kind.as_slice()[d];
+            if (dk != decls.DK_CONST && dk != decls.DK_STATIC) || self.last_pass.as_slice()[d] == 0 { continue; }
+            if sg.cx.consts.state.as_slice()[d] != consteval.CV_FAIL { continue; }
+            let fl = self.fx.body.as_slice()[d];
+            if fl & tc_facts.B_ERROR != 0 { continue; }
+            let df = sg.cx.consts.dfr.as_slice()[d];
+            let ty = sg.cx.ty.as_slice()[d];
+            let quiet = self.init_quiet.as_slice()[d] && fl & tc_facts.B_UNKNOWN == 0 && ty != ERR && (dk == decls.DK_STATIC || plain_ty(&sg.cx.tab, ty, true));
+            let lossy = df.code == consteval.EV_LOSSY && !stepped[d] && plain_init(&sg.cx.tab, ds, tree, t, self.nty.as_slice(), fl, d, ty);
+            if df.code == consteval.EV_DATA_SIZE || lossy || (quiet && df.code == consteval.EV_SHIFT) {
+                sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
+            }
+            self.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR;
         }
     }
-    return tc;
 }
 
 // Whether the initializer of const or static d (body flags fl) is a form in which stage0's checker

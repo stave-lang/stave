@@ -563,6 +563,8 @@ pub const EV_NO_OP: u8 = 11;
 pub const EV_MALFORMED: u8 = 12;
 pub const EV_DATA_SIZE: u8 = 13;
 pub const EV_NO_LAYOUT: u8 = 14;
+// E0205 (case `negative` for a negative amount): at the amount, `ty` the shifted int type, `x`
+// and `y` the high and low words of the amount in two's complement.
 pub const EV_SHIFT: u8 = 15;
 pub const EV_DUP_FIELD: u8 = 16;
 pub const EV_PRIVATE: u8 = 17;
@@ -4948,7 +4950,8 @@ rec fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet
                     }
                     if st == A_SHIFT {
                         if cx.dfr.code == 0 {
-                            cx.dfr = Defer.{ code: EV_SHIFT, it: ev.it, lo: tree.tok.as_slice()[c0], hi: tree.tok_end.as_slice()[cr] - 1, ty: tt, x: NONE, y: 0 };
+                            let w = word(bn, bm);
+                            cx.dfr = Defer.{ code: EV_SHIFT, it: ev.it, lo: tree.tok.as_slice()[cr], hi: tree.tok_end.as_slice()[cr] - 1, ty: tt, x: (w >> 32) as% u32, y: w as% u32 };
                         }
                         return CV_FAIL;
                     }

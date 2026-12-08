@@ -3,7 +3,7 @@
 // later pass treats it as stage0 treats a body with an error (it is not built). The bit is set at
 // a site the checker passes over without reporting (`stage0_only`), and after a body's check by
 // its forms (`silent_scan`), each form a superset of where stage0 reports the code:
-// - not a fn or method (a const or static initializer: E0205, E0809, E0904 of the evaluator);
+// - not a fn or method (a const or static initializer: E0809, E0904 of the evaluator);
 // - a `kernel` or `dispatch` fn, a `test fn` with params (E0214 and the rules of those forms);
 // - a `requires` / `ensures` clause (E0211, E0212, E0213);
 // - E0207: a body end or a `return` of a `-> never` body where the checker's path rule leaves
@@ -72,6 +72,15 @@ impl tc_rows.Typeck {
         // while a question is not answered yet the scan goes on, so the body asks all its
         // questions in one round (`tc_traits`)
         let f = self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g);
+        let dk = ds.kind.as_slice()[d as usize];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD {
+            // an initializer: its evaluation's E0904 is not this check's, so its state stays
+            // unknown here; `init_quiet` holds whether the check met a form of the list
+            let quiet = !f && !self.silent_steps(sg, ds, t);
+            self.init_quiet.as_mut_slice()[d as usize] = quiet;
+            self.stage0_only();
+            return;
+        }
         if f && !self.tq.pending {
             self.stage0_only();
             return;
@@ -81,7 +90,7 @@ impl tc_rows.Typeck {
 
     fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> bool {
         let dk = ds.kind.as_slice()[d as usize];
-        if dk != decls.DK_FN && dk != decls.DK_METHOD { return true; }
+        if dk != decls.DK_FN && dk != decls.DK_METHOD && dk != decls.DK_CONST && dk != decls.DK_STATIC { return true; }
         let tab = &sg.cx.tab;
         let fl = ds.flags.as_slice()[d as usize];
         let ps = sg.params.row(d as usize);

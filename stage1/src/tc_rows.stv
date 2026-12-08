@@ -266,6 +266,10 @@ pub struct Typeck {
     // and the pairs the rows of the code name (`x` of a row: the start of its words)
     pub amb_c: vec.Vec<u32>,
     pub amb: vec.Vec<u32>,
+    // Per const or static: its last check met no form where stage0's checker may report a code
+    // this stage does not (`tc_silent`), so its checker diagnostics are stage0's but the
+    // evaluation's (`typeck.const_ends`).
+    pub init_quiet: vec.Vec<bool>,
 }
 
 pub const LIT_INT: u32 = 0xffff_fff0;

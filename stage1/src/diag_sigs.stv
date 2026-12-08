@@ -480,6 +480,28 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
                 text.push_u64(&mut buf, ((ty as u64) << 32) | (x as u64));
             }
             d.arg("align", buf.as_slice());
+        } else if code == consteval.EV_SHIFT {
+            let w = ((x as u64) << 32) | (r.y.as_slice()[k] as u64);
+            let neg = sg.cx.tab.is_signed(ty) && (w as% i64) < 0;
+            d.begin(205, if neg then "negative" else "");
+            buf.clear();
+            if neg {
+                buf.push(45);
+                text.push_u64(&mut buf, 0u64 -% w);
+            } else {
+                text.push_u64(&mut buf, w);
+            }
+            d.arg("amount", buf.as_slice());
+            let bits = sg.cx.tab.int_bits(ty);
+            buf.clear();
+            text.push_u32(&mut buf, bits);
+            d.arg("bits", buf.as_slice());
+            buf.clear();
+            display(&mut buf, sg, ds, nm, &sc, ty);
+            d.arg("type", buf.as_slice());
+            buf.clear();
+            text.push_u32(&mut buf, bits - 1);
+            d.arg("last", buf.as_slice());
         } else if code == consteval.EV_DATA_SIZE {
             d.begin(904, "size");
             buf.clear();
