@@ -495,6 +495,26 @@ test fn with_errors_a_bad_body_without_its_diagnostic_is_still_a_gap() {
     debug.assert(kp.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(kp.err.as_slice()).is_none(), "check: exit 1, no refusal");
 }
 
+test fn with_errors_the_runner_still_refuses_every_gap() {
+    // a cycle stage1 words (E1402) next to a type error: no gap
+    let src = "import std.util;\nfn down(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let x = util.id(1u32);\n    return mk()(n - 1);\n}\nfn mk() -> fn(u64) -> u64 {\n    return down;\n}\nfn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return down(3u64) as% i32;\n}\n";
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str("app");
+    cli.conformance = true;
+    let w = run_cli("app", false, "", "", src, &cli);
+    debug.assert(w.code == fmt_cmd.EXIT_USER && test_kit.has(w.err.as_slice(), "E1402") && fmt_cmd.refused_stage(w.err.as_slice()).is_none(), "a worded cycle: exit 1, no refusal");
+    // an unworded cycle, the mir and the sigs gap, each with errors: refused under the runner only
+    let empty_u8: [u8; 0] = [];
+    let mut e0 = vec.Vec::<u8>.new();
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e0) == fmt_cmd.EXIT_USAGE && test_kit.has(e0.as_slice(), "`recursion`"), "recursion gap with errors");
+    let mut e = vec.Vec::<u8>.new();
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, true, "", "w", false, false, lw.S_OK, &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e) == fmt_cmd.EXIT_USAGE && test_kit.has(e.as_slice(), "`mir`"), "mir gap with errors");
+    let mut e2 = vec.Vec::<u8>.new();
+    debug.assert(build_cmd.resolve_status(false, true, false, false, false, true, false, false, false, false, "", "", false, false, lw.S_OK, &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e2) == fmt_cmd.EXIT_USAGE && test_kit.has(e2.as_slice(), "`sigs`"), "sigs gap with errors");
+    let mut e3 = vec.Vec::<u8>.new();
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, true, "", "w", true, true, lw.S_OK, &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e3) == fmt_cmd.EXIT_USER && e3.len() == 0, "the command line: exit 1, no refusal");
+}
+
 test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {
     // a size past u64 that stage1's front end lets through: the IR verifier rejects the type
     let src = "fn local<const N: usize>() -> u64 {\n    let a = [1u64; N];\n    return a[0];\n}\n\nfn main() -> i32 {\n    return local::<4611686018427387904>() as% i32;\n}\n";

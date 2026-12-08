@@ -216,8 +216,9 @@ everything stage0's verdict rests on, and `not run` only for a gap of stage1 its
 diagnostic (`typeck`) or one MIR building cannot judge (`mir`). A body marked bad with no error
 diagnostic in its source is a `typeck` gap whatever other errors the run has (a body stage0
 leaves silent for using an item dropped for a syntax error or a failed import looks the same to
-stage1, and counts too): the runner's build or check then refuses even with errors (its
-diagnostics still observed), where the command line exits 1. A build stage1
+stage1, and counts too). Every refusal reason (`recursion`, `typeck`, `sigs`, `borrowck`, `mir`,
+`lower`) is checked before the errors exit: the runner's build or check refuses even with errors
+(its diagnostics still observed), where the command line exits 1. A build stage1
 refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this program: ... ``
 (exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage
 and is judged as stage0 judges its own refused builds: the codes of the stages before it
