@@ -15,10 +15,10 @@
 //   SHAPE_*  the shapes of each code: the base (case "") first, then the cases by name, each
 //            complete. SHAPE_HAS_FIX false: no fix (SHAPE_FIX is then "").
 //            SHAPE_FIX_APPLICABILITY: 0 exact, 1 maybe, 2 placeholder (also without a fix).
+//            SHAPE_HELP: the advisory `help` template, "" for a shape without one (a help
+//            is never empty). It prints only when every hole it names is given.
 //   LABEL_*  labels of each shape, in print order; LABEL_AT is "primary" or a role.
 //   EDIT_*   fix edits of each shape.
-// The advisory `help` templates are stage0's alone and not here; the holes and cases they use
-// are listed like any other.
 // Templates: {hole} inserts a hole's value; {{ and }} are literal braces.
 
 pub const DIAG_COUNT: usize = 171;
@@ -10894,6 +10894,798 @@ pub const SHAPE_FIX_APPLICABILITY: [u8; 371] = [
     2, // E1410 depth
     2, // E1410 self
     2, // E1411
+];
+
+pub const SHAPE_HELP: [u8; 531] = [
+    // 0 E0001: ""
+    // 1 E0002: ""
+    // 2 E0003: ""
+    // 3 E0004: ""
+    // 4 E0005: ""
+    // 5 E0005 expr: ""
+    // 6 E0005 type: ""
+    // 7 E0006: ""
+    // 8 E0006 brace: ""
+    // 9 E0011: ""
+    // 10 E0012: ""
+    // 11 E0013: ""
+    // 12 E0013 empty: ""
+    // 13 E0014: ""
+    // 14 E0015: ""
+    // 15 E0016: ""
+    // 16 E0016 mismatched: ""
+    // 17 E0016 unclosed: ""
+    // 18 E0016 unmatched: ""
+    // 19 E0017: ""
+    // 20 E0018: ""
+    // 21 E0019: ""
+    // 22 E0020: ""
+    // 23 E0021: ""
+    // 24 E0022: ""
+    // 25 E0023: ""
+    // 26 E0024: ""
+    // 27 E0024 ref: ""
+    // 28 E0025: ""
+    // 29 E0026: ""
+    // 30 E0026 unit: ""
+    // 31 E0027: ""
+    // 32 E0027 ret: ""
+    // 33 E0028: ""
+    // 34 E0029: ""
+    // 35 E0030: ""
+    // 36 E0101: ""
+    // 37 E0101 not-trait: ""
+    // 38 E0101 not-type: ""
+    // 39 E0101 unimported: ""
+    // 40 E0102: ""
+    // 41 E0103: ""
+    // 42 E0104: ""
+    // 43 E0105: ""
+    // 44 E0105 literal-field: ""
+    // 45 E0105 pattern-field: ""
+    // 46 E0106: ""
+    // 47 E0106 column: ""
+    // 48 E0106 pattern: ""
+    // 49 E0107: ""
+    // 50 E0107 builtin: ""
+    // 51 E0107 dotted: ""
+    // 52 E0108: ""
+    // 53 E0201: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 54 E0201 arity: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 55 E0201 borrow: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 56 E0201 borrow-mut: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 57 E0201 cast-marked: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 58 E0201 const-arg: ""
+    // 59 E0201 const-param-type: ""
+    // 60 E0201 deref: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 61 E0201 fn-arms: ""
+    // 62 E0201 fn-arms-wanted: ""
+    // 63 E0201 no-cast: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 64 E0201 not-callable: ""
+    // 65 E0201 not-in-loop: ""
+    // 66 E0201 not-value: ""
+    // 67 E0201 ok: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 68 E0201 some: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 69 E0201 type-args: ""
+    // 70 E0201 unwrap-option: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 71 E0201 unwrap-result: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 72 E0202: ""
+    // 73 E0202 float: ""
+    // 74 E0202 infer: ""
+    // 75 E0203: ""
+    // 76 E0203 float: ""
+    // 77 E0203 index: ""
+    // 78 E0203 index-empty: ""
+    // 79 E0203 malformed: ""
+    // 80 E0204: ""
+    // 81 E0205: ""
+    // 82 E0205 negative: ""
+    // 83 E0206: ""
+    // 84 E0206 deref: ""
+    // 85 E0206 deref-accessors: ""
+    // 86 E0206 deref-read: ""
+    // 87 E0206 deref-write: ""
+    // 88 E0206 index: ""
+    // 89 E0206 pattern: ""
+    // 90 E0206 pattern-str: ""
+    // 91 E0206 ref-operand: ""
+    // 92 E0207: ""
+    // 93 E0207 never: ""
+    // 94 E0208: "`{callee}` is declared `{signature}`"
+    96, 123, 99, 97, 108, 108, 101, 101, 125, 96, 32, 105, 115, 32, 100, 101,
+    99, 108, 97, 114, 101, 100, 32, 96, 123, 115, 105, 103, 110, 97, 116, 117,
+    114, 101, 125, 96,
+    // 95 E0208 column: ""
+    // 96 E0208 dependency: ""
+    // 97 E0208 missing-field: ""
+    // 98 E0208 pattern-missing-field: ""
+    // 99 E0208 reserved: ""
+    // 100 E0208 scalar-order: "scalars have no `{name}`: write `if a {cmp} b then a else b`, in parentheses where it is an operand"
+    115, 99, 97, 108, 97, 114, 115, 32, 104, 97, 118, 101, 32, 110, 111, 32,
+    96, 123, 110, 97, 109, 101, 125, 96, 58, 32, 119, 114, 105, 116, 101, 32,
+    96, 105, 102, 32, 97, 32, 123, 99, 109, 112, 125, 32, 98, 32, 116, 104,
+    101, 110, 32, 97, 32, 101, 108, 115, 101, 32, 98, 96, 44, 32, 105, 110,
+    32, 112, 97, 114, 101, 110, 116, 104, 101, 115, 101, 115, 32, 119, 104, 101,
+    114, 101, 32, 105, 116, 32, 105, 115, 32, 97, 110, 32, 111, 112, 101, 114,
+    97, 110, 100,
+    // 101 E0209: ""
+    // 102 E0210: ""
+    // 103 E0210 result: ""
+    // 104 E0211: ""
+    // 105 E0211 frozen: ""
+    // 106 E0211 frozen-self: ""
+    // 107 E0211 impure-call: ""
+    // 108 E0211 mut-result: ""
+    // 109 E0211 static: ""
+    // 110 E0211 trait-impl: ""
+    // 111 E0212: ""
+    // 112 E0213: ""
+    // 113 E0213 entry: ""
+    // 114 E0213 outside: ""
+    // 115 E0213 param: ""
+    // 116 E0214: ""
+    // 117 E0214 field: ""
+    // 118 E0214 private: ""
+    // 119 E0214 ret: ""
+    // 120 E0214 size: ""
+    // 121 E0214 unbounded: ""
+    // 122 E0215: ""
+    // 123 E0216: ""
+    // 124 E0217: ""
+    // 125 E0218: ""
+    // 126 E0219: ""
+    // 127 E0219 as-slice: ""
+    // 128 E0219 mut-binding: ""
+    // 129 E0219 mut-chunk: ""
+    // 130 E0219 next-shape: ""
+    // 131 E0219 not-source: ""
+    // 132 E0219 ref-ref: ""
+    // 133 E0219 shared-iter: ""
+    // 134 E0219 vec-value: ""
+    // 135 E0300: ""
+    // 136 E0300 let: ""
+    // 137 E0300 limit: ""
+    // 138 E0300 limit-split: ""
+    // 139 E0301: ""
+    // 140 E0301 alternative: ""
+    // 141 E0302: ""
+    // 142 E0410: ""
+    // 143 E0412: ""
+    // 144 E0413: ""
+    // 145 E0413 drop: ""
+    // 146 E0413 static: ""
+    // 147 E0414: ""
+    // 148 E0414 container: ""
+    // 149 E0414 drop: ""
+    // 150 E0415: ""
+    // 151 E0416: ""
+    // 152 E0417: ""
+    // 153 E0418: ""
+    // 154 E0419: ""
+    // 155 E0420: ""
+    // 156 E0420 inherent: ""
+    // 157 E0421: ""
+    // 158 E0422: ""
+    // 159 E0422 operand: ""
+    // 160 E0422 operand-args: ""
+    // 161 E0422 operand-type: ""
+    // 162 E0423: ""
+    // 163 E0423 alias: ""
+    // 164 E0501: ""
+    // 165 E0501 exit-local: ""
+    // 166 E0501 exit-local-binding: ""
+    // 167 E0501 exit-temp: ""
+    // 168 E0501 exit-temp-binding: ""
+    // 169 E0501 place: ""
+    // 170 E0501 temporary: ""
+    // 171 E0501 temporary-arm: ""
+    // 172 E0501 temporary-branch: ""
+    // 173 E0501 temporary-clause: ""
+    // 174 E0501 temporary-loop: ""
+    // 175 E0501 temporary-old: ""
+    // 176 E0501 thread: ""
+    // 177 E0502: ""
+    // 178 E0502 operand: ""
+    // 179 E0503: ""
+    // 180 E0503 shared-ref: ""
+    // 181 E0503 shared-ref-cast: ""
+    // 182 E0503 static: ""
+    // 183 E0503 temporary: ""
+    // 184 E0504: ""
+    // 185 E0504 capture: ""
+    // 186 E0504 drop: ""
+    // 187 E0504 part: ""
+    // 188 E0504 part-reborrow: ""
+    // 189 E0504 part-replace: ""
+    // 190 E0504 static: ""
+    // 191 E0505: ""
+    // 192 E0505 assign: ""
+    // 193 E0505 binding: ""
+    // 194 E0505 binding-self: ""
+    // 195 E0505 move: ""
+    // 196 E0505 mut-borrow: ""
+    // 197 E0505 try: ""
+    // 198 E0510: ""
+    // 199 E0510 copy: ""
+    // 200 E0510 no-from: ""
+    // 201 E0512: ""
+    // 202 E0512 env: ""
+    // 203 E0512 mut-capture: ""
+    // 204 E0513: ""
+    // 205 E0513 param: ""
+    // 206 E0513 several: ""
+    // 207 E0514: ""
+    // 208 E0515: ""
+    // 209 E0520: ""
+    // 210 E0521: ""
+    // 211 E0601: ""
+    // 212 E0601 element-loop: ""
+    // 213 E0602: ""
+    // 214 E0603: ""
+    // 215 E0604: ""
+    // 216 E0605: ""
+    // 217 E0606: ""
+    // 218 E0606 max: ""
+    // 219 E0606 power: ""
+    // 220 E0607: ""
+    // 221 E0607 zero: ""
+    // 222 E0608: ""
+    // 223 E0609: ""
+    // 224 E0609 generic-lane: ""
+    // 225 E0609 lane-type: ""
+    // 226 E0609 lanes: ""
+    // 227 E0700: ""
+    // 228 E0700 needs: ""
+    // 229 E0701: ""
+    // 230 E0702: ""
+    // 231 E0702 inherited: ""
+    // 232 E0703: ""
+    // 233 E0704: ""
+    // 234 E0704 drops: ""
+    // 235 E0704 inherited: ""
+    // 236 E0704 value: ""
+    // 237 E0705: ""
+    // 238 E0705 dispatch: ""
+    // 239 E0705 known: ""
+    // 240 E0706: ""
+    // 241 E0706 extra-needs: ""
+    // 242 E0707: ""
+    // 243 E0708: ""
+    // 244 E0709: ""
+    // 245 E0709 test: ""
+    // 246 E0718: ""
+    // 247 E0801: ""
+    // 248 E0802: ""
+    // 249 E0802 par-mut: ""
+    // 250 E0802 sync: ""
+    // 251 E0803: ""
+    // 252 E0804: ""
+    // 253 E0804 struct: ""
+    // 254 E0804 vector-view: ""
+    // 255 E0805: ""
+    // 256 E0805 unknown: ""
+    // 257 E0806: ""
+    // 258 E0807: ""
+    // 259 E0807 extern: ""
+    // 260 E0807 param-from: ""
+    // 261 E0807 thread: ""
+    // 262 E0808: ""
+    // 263 E0809: ""
+    // 264 E0810: ""
+    // 265 E0811: ""
+    // 266 E0811 intrinsic: ""
+    // 267 E0811 obligation: ""
+    // 268 E0812: ""
+    // 269 E0812 reserved: ""
+    // 270 E0812 signature: ""
+    // 271 E0813: ""
+    // 272 E0901: ""
+    // 273 E0901 unsatisfied: ""
+    // 274 E0902: ""
+    // 275 E0902 graph: ""
+    // 276 E0902 types: ""
+    // 277 E0903: ""
+    // 278 E0904: ""
+    // 279 E0904 cycle: ""
+    // 280 E0904 depth: ""
+    // 281 E0904 generic: ""
+    // 282 E0904 size: ""
+    // 283 E0904 total: ""
+    // 284 E0905: ""
+    // 285 E0906: ""
+    // 286 E0906 extra: ""
+    // 287 E0907: ""
+    // 288 E0908: ""
+    // 289 E0908 for: ""
+    // 290 E0908 for-mut: ""
+    // 291 E0908 impls: ""
+    // 292 E0908 impls-static: ""
+    // 293 E0909: ""
+    // 294 E0910: ""
+    // 295 E0911: ""
+    // 296 E0911 frame: ""
+    // 297 E0911 instance: ""
+    // 298 E0911 instance-layout: ""
+    // 299 E0911 overflow: ""
+    // 300 E0911 size: ""
+    // 301 E1001: ""
+    // 302 E1002: ""
+    // 303 E1002 bad-kind: ""
+    // 304 E1002 bad-name: ""
+    // 305 E1002 builtin-dependency: ""
+    // 306 E1002 builtin-name: ""
+    // 307 E1002 duplicate-key: ""
+    // 308 E1002 missing-dependency: ""
+    // 309 E1002 missing-name: ""
+    // 310 E1002 missing-root: ""
+    // 311 E1002 non-path-dependency: ""
+    // 312 E1002 syntax: ""
+    // 313 E1002 unknown-target: ""
+    // 314 E1002 unreadable: ""
+    // 315 E1002 wrong-type: ""
+    // 316 E1003: ""
+    // 317 E1101: ""
+    // 318 E1102: ""
+    // 319 E1102 indirect: ""
+    // 320 E1103: ""
+    // 321 E1104: ""
+    // 322 E1105: ""
+    // 323 E1106: ""
+    // 324 E1107: ""
+    // 325 E1108: ""
+    // 326 E1108 generic: ""
+    // 327 E1108 needs: ""
+    // 328 E1108 param: ""
+    // 329 E1108 return: ""
+    // 330 E1109: ""
+    // 331 E1109 shared: ""
+    // 332 E1110: ""
+    // 333 E1111: ""
+    // 334 E1112: ""
+    // 335 E1201: ""
+    // 336 E1201 declared: ""
+    // 337 E1202: ""
+    // 338 E1203: ""
+    // 339 E1203 block: ""
+    // 340 E1203 heap-max: ""
+    // 341 E1203 poll: ""
+    // 342 E1203 stack: ""
+    // 343 E1204: ""
+    // 344 E1205: ""
+    // 345 E1206: ""
+    // 346 E1301: ""
+    // 347 E1302: ""
+    // 348 E1302 cc: ""
+    // 349 E1303: ""
+    // 350 E1304: ""
+    // 351 E1401: ""
+    // 352 E1401 self: ""
+    // 353 E1402: ""
+    // 354 E1403: ""
+    // 355 E1403 made: ""
+    // 356 E1404: ""
+    // 357 E1405: ""
+    // 358 E1405 drop: ""
+    // 359 E1405 opaque: ""
+    // 360 E1405 own: ""
+    // 361 E1406: ""
+    // 362 E1407: ""
+    // 363 E1407 depth: ""
+    // 364 E1407 self: ""
+    // 365 E1408: ""
+    // 366 E1409: ""
+    // 367 E1410: ""
+    // 368 E1410 depth: ""
+    // 369 E1410 self: ""
+    // 370 E1411: ""
+];
+
+pub const SHAPE_HELP_OFF: [u32; 372] = [
+    0,   // E0001
+    0,   // E0002
+    0,   // E0003
+    0,   // E0004
+    0,   // E0005
+    0,   // E0005 expr
+    0,   // E0005 type
+    0,   // E0006
+    0,   // E0006 brace
+    0,   // E0011
+    0,   // E0012
+    0,   // E0013
+    0,   // E0013 empty
+    0,   // E0014
+    0,   // E0015
+    0,   // E0016
+    0,   // E0016 mismatched
+    0,   // E0016 unclosed
+    0,   // E0016 unmatched
+    0,   // E0017
+    0,   // E0018
+    0,   // E0019
+    0,   // E0020
+    0,   // E0021
+    0,   // E0022
+    0,   // E0023
+    0,   // E0024
+    0,   // E0024 ref
+    0,   // E0025
+    0,   // E0026
+    0,   // E0026 unit
+    0,   // E0027
+    0,   // E0027 ret
+    0,   // E0028
+    0,   // E0029
+    0,   // E0030
+    0,   // E0101
+    0,   // E0101 not-trait
+    0,   // E0101 not-type
+    0,   // E0101 unimported
+    0,   // E0102
+    0,   // E0103
+    0,   // E0104
+    0,   // E0105
+    0,   // E0105 literal-field
+    0,   // E0105 pattern-field
+    0,   // E0106
+    0,   // E0106 column
+    0,   // E0106 pattern
+    0,   // E0107
+    0,   // E0107 builtin
+    0,   // E0107 dotted
+    0,   // E0108
+    0,   // E0201
+    36,  // E0201 arity
+    72,  // E0201 borrow
+    108, // E0201 borrow-mut
+    144, // E0201 cast-marked
+    180, // E0201 const-arg
+    180, // E0201 const-param-type
+    180, // E0201 deref
+    216, // E0201 fn-arms
+    216, // E0201 fn-arms-wanted
+    216, // E0201 no-cast
+    252, // E0201 not-callable
+    252, // E0201 not-in-loop
+    252, // E0201 not-value
+    252, // E0201 ok
+    288, // E0201 some
+    324, // E0201 type-args
+    324, // E0201 unwrap-option
+    360, // E0201 unwrap-result
+    396, // E0202
+    396, // E0202 float
+    396, // E0202 infer
+    396, // E0203
+    396, // E0203 float
+    396, // E0203 index
+    396, // E0203 index-empty
+    396, // E0203 malformed
+    396, // E0204
+    396, // E0205
+    396, // E0205 negative
+    396, // E0206
+    396, // E0206 deref
+    396, // E0206 deref-accessors
+    396, // E0206 deref-read
+    396, // E0206 deref-write
+    396, // E0206 index
+    396, // E0206 pattern
+    396, // E0206 pattern-str
+    396, // E0206 ref-operand
+    396, // E0207
+    396, // E0207 never
+    396, // E0208
+    432, // E0208 column
+    432, // E0208 dependency
+    432, // E0208 missing-field
+    432, // E0208 pattern-missing-field
+    432, // E0208 reserved
+    432, // E0208 scalar-order
+    531, // E0209
+    531, // E0210
+    531, // E0210 result
+    531, // E0211
+    531, // E0211 frozen
+    531, // E0211 frozen-self
+    531, // E0211 impure-call
+    531, // E0211 mut-result
+    531, // E0211 static
+    531, // E0211 trait-impl
+    531, // E0212
+    531, // E0213
+    531, // E0213 entry
+    531, // E0213 outside
+    531, // E0213 param
+    531, // E0214
+    531, // E0214 field
+    531, // E0214 private
+    531, // E0214 ret
+    531, // E0214 size
+    531, // E0214 unbounded
+    531, // E0215
+    531, // E0216
+    531, // E0217
+    531, // E0218
+    531, // E0219
+    531, // E0219 as-slice
+    531, // E0219 mut-binding
+    531, // E0219 mut-chunk
+    531, // E0219 next-shape
+    531, // E0219 not-source
+    531, // E0219 ref-ref
+    531, // E0219 shared-iter
+    531, // E0219 vec-value
+    531, // E0300
+    531, // E0300 let
+    531, // E0300 limit
+    531, // E0300 limit-split
+    531, // E0301
+    531, // E0301 alternative
+    531, // E0302
+    531, // E0410
+    531, // E0412
+    531, // E0413
+    531, // E0413 drop
+    531, // E0413 static
+    531, // E0414
+    531, // E0414 container
+    531, // E0414 drop
+    531, // E0415
+    531, // E0416
+    531, // E0417
+    531, // E0418
+    531, // E0419
+    531, // E0420
+    531, // E0420 inherent
+    531, // E0421
+    531, // E0422
+    531, // E0422 operand
+    531, // E0422 operand-args
+    531, // E0422 operand-type
+    531, // E0423
+    531, // E0423 alias
+    531, // E0501
+    531, // E0501 exit-local
+    531, // E0501 exit-local-binding
+    531, // E0501 exit-temp
+    531, // E0501 exit-temp-binding
+    531, // E0501 place
+    531, // E0501 temporary
+    531, // E0501 temporary-arm
+    531, // E0501 temporary-branch
+    531, // E0501 temporary-clause
+    531, // E0501 temporary-loop
+    531, // E0501 temporary-old
+    531, // E0501 thread
+    531, // E0502
+    531, // E0502 operand
+    531, // E0503
+    531, // E0503 shared-ref
+    531, // E0503 shared-ref-cast
+    531, // E0503 static
+    531, // E0503 temporary
+    531, // E0504
+    531, // E0504 capture
+    531, // E0504 drop
+    531, // E0504 part
+    531, // E0504 part-reborrow
+    531, // E0504 part-replace
+    531, // E0504 static
+    531, // E0505
+    531, // E0505 assign
+    531, // E0505 binding
+    531, // E0505 binding-self
+    531, // E0505 move
+    531, // E0505 mut-borrow
+    531, // E0505 try
+    531, // E0510
+    531, // E0510 copy
+    531, // E0510 no-from
+    531, // E0512
+    531, // E0512 env
+    531, // E0512 mut-capture
+    531, // E0513
+    531, // E0513 param
+    531, // E0513 several
+    531, // E0514
+    531, // E0515
+    531, // E0520
+    531, // E0521
+    531, // E0601
+    531, // E0601 element-loop
+    531, // E0602
+    531, // E0603
+    531, // E0604
+    531, // E0605
+    531, // E0606
+    531, // E0606 max
+    531, // E0606 power
+    531, // E0607
+    531, // E0607 zero
+    531, // E0608
+    531, // E0609
+    531, // E0609 generic-lane
+    531, // E0609 lane-type
+    531, // E0609 lanes
+    531, // E0700
+    531, // E0700 needs
+    531, // E0701
+    531, // E0702
+    531, // E0702 inherited
+    531, // E0703
+    531, // E0704
+    531, // E0704 drops
+    531, // E0704 inherited
+    531, // E0704 value
+    531, // E0705
+    531, // E0705 dispatch
+    531, // E0705 known
+    531, // E0706
+    531, // E0706 extra-needs
+    531, // E0707
+    531, // E0708
+    531, // E0709
+    531, // E0709 test
+    531, // E0718
+    531, // E0801
+    531, // E0802
+    531, // E0802 par-mut
+    531, // E0802 sync
+    531, // E0803
+    531, // E0804
+    531, // E0804 struct
+    531, // E0804 vector-view
+    531, // E0805
+    531, // E0805 unknown
+    531, // E0806
+    531, // E0807
+    531, // E0807 extern
+    531, // E0807 param-from
+    531, // E0807 thread
+    531, // E0808
+    531, // E0809
+    531, // E0810
+    531, // E0811
+    531, // E0811 intrinsic
+    531, // E0811 obligation
+    531, // E0812
+    531, // E0812 reserved
+    531, // E0812 signature
+    531, // E0813
+    531, // E0901
+    531, // E0901 unsatisfied
+    531, // E0902
+    531, // E0902 graph
+    531, // E0902 types
+    531, // E0903
+    531, // E0904
+    531, // E0904 cycle
+    531, // E0904 depth
+    531, // E0904 generic
+    531, // E0904 size
+    531, // E0904 total
+    531, // E0905
+    531, // E0906
+    531, // E0906 extra
+    531, // E0907
+    531, // E0908
+    531, // E0908 for
+    531, // E0908 for-mut
+    531, // E0908 impls
+    531, // E0908 impls-static
+    531, // E0909
+    531, // E0910
+    531, // E0911
+    531, // E0911 frame
+    531, // E0911 instance
+    531, // E0911 instance-layout
+    531, // E0911 overflow
+    531, // E0911 size
+    531, // E1001
+    531, // E1002
+    531, // E1002 bad-kind
+    531, // E1002 bad-name
+    531, // E1002 builtin-dependency
+    531, // E1002 builtin-name
+    531, // E1002 duplicate-key
+    531, // E1002 missing-dependency
+    531, // E1002 missing-name
+    531, // E1002 missing-root
+    531, // E1002 non-path-dependency
+    531, // E1002 syntax
+    531, // E1002 unknown-target
+    531, // E1002 unreadable
+    531, // E1002 wrong-type
+    531, // E1003
+    531, // E1101
+    531, // E1102
+    531, // E1102 indirect
+    531, // E1103
+    531, // E1104
+    531, // E1105
+    531, // E1106
+    531, // E1107
+    531, // E1108
+    531, // E1108 generic
+    531, // E1108 needs
+    531, // E1108 param
+    531, // E1108 return
+    531, // E1109
+    531, // E1109 shared
+    531, // E1110
+    531, // E1111
+    531, // E1112
+    531, // E1201
+    531, // E1201 declared
+    531, // E1202
+    531, // E1203
+    531, // E1203 block
+    531, // E1203 heap-max
+    531, // E1203 poll
+    531, // E1203 stack
+    531, // E1204
+    531, // E1205
+    531, // E1206
+    531, // E1301
+    531, // E1302
+    531, // E1302 cc
+    531, // E1303
+    531, // E1304
+    531, // E1401
+    531, // E1401 self
+    531, // E1402
+    531, // E1403
+    531, // E1403 made
+    531, // E1404
+    531, // E1405
+    531, // E1405 drop
+    531, // E1405 opaque
+    531, // E1405 own
+    531, // E1406
+    531, // E1407
+    531, // E1407 depth
+    531, // E1407 self
+    531, // E1408
+    531, // E1409
+    531, // E1410
+    531, // E1410 depth
+    531, // E1410 self
+    531, // E1411
+    531, // end
 ];
 
 pub const SHAPE_LABEL_FIRST: [u32; 372] = [

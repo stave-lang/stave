@@ -158,6 +158,7 @@ impl tc_rows.Typeck {
         self.fc_node.clear();
         self.fc_want.clear();
         self.fc_why.clear();
+        self.fc_callee.clear();
         self.dc_row.clear();
         self.dc_ty.clear();
         self.dc_vec.clear();
@@ -217,7 +218,7 @@ impl tc_rows.Typeck {
             let (tlo, thi, count, given) = self.lw.type_args_at(j);
             self.report_span(201, tc_rows.C_TYPE_ARGS, tlo, thi, NONE, count, given, NONE);
         }
-        self.fixes(sg);
+        self.fixes(sg, t, tree);
         // a group no context fixed is E0202
         for r in lo..g + 1 {
             let v = self.nty.as_slice()[r];
@@ -1046,7 +1047,11 @@ impl tc_rows.Typeck {
             } else if init != NONE {
                 ty = self.force_e_at(init as usize);
             }
+            // a value without a written type that is a declared call: its callee is the help of a
+            // pattern that does not fit it
+            if !typed && init != NONE { self.help_callee = self.call_of_expr(tree, t, init); }
             self.let_pattern(sg, ds, nm, set, t, cut, tree, pat, ty);
+            self.help_callee = NONE;
             return;
         }
         if a == terminals.T_KW_WHILE {
@@ -1703,7 +1708,9 @@ impl tc_rows.Typeck {
         let ck = kind(tree, c);
         if ck == K_ARM_PATTERN {
             let st = self.acc.as_slice()[m];
+            self.help_callee = self.call_of_expr(tree, t, self.base as% u32 + tree.kids.row(m)[0]);
             self.arm_patterns(sg, ds, nm, set, t, cut, tree, r, c, st);
+            self.help_callee = NONE;
             return false;
         }
         let ks = tree.kids.row(r);
@@ -2334,6 +2341,10 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         fc_node: vec.Vec::<u32>.new(),
         fc_want: vec.Vec::<u32>.new(),
         fc_why: vec.Vec::<u32>.new(),
+        fc_callee: vec.Vec::<u32>.new(),
+        called: col.filled(n, NONE),
+        called_end: col.filled(n, NONE),
+        help_callee: NONE,
         dg: tc_rows.rows(),
         cur_d: NONE,
         fx_lo: 0,

@@ -1,0 +1,98 @@
+// The holes of the advisory `help` line that shows the declaration of the fn or method whose
+// signature decides a type (stage0 `help.rs`): `callee`, its name, and `signature`, its
+// declaration as written, on one line. The body checker names the callee (a declared fn or
+// method; any other id shows nothing); the text is made here, once, when the diagnostic is built.
+import ast;
+import consteval;
+import decls;
+import diag;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import lex;
+import modules;
+import sigs;
+import source;
+import ir.types;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// A declaration is cut (and ends in ` ..`) past this many bytes: any number of diagnostics may
+// show the same one.
+const MAX_SIGNATURE: usize = 400;
+
+// The signature of fn or method d as written, on one line, into out: the tokens of its syntax up
+// to the body or the closing `;` (a `dispatch fn`: up to the `{` of its arms). Line breaks and
+// comments between two tokens read as one space, none after an opening or before a closing
+// bracket. False for no text.
+fn signature(out: &mut vec.Vec<u8>, ds: &decls.Decls, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, d: u32) -> bool {
+    let base = tree.item_node.as_slice()[ds.item.as_slice()[d as usize] as usize] as usize;
+    let g = base + ds.node.as_slice()[d as usize] as usize;
+    let first = tree.tok.as_slice()[g];
+    let body = consteval.child(tree, base, g, node_kinds.KIND_BLOCK);
+    let stop = if body == NONE then tree.tok_end.as_slice()[g] else tree.tok.as_slice()[body as usize];
+    let arms = tree.kind.as_slice()[g] == node_kinds.KIND_DISPATCH_DECL;
+    let (f, _, _) = modules.tok_span(lx, set, t, first);
+    let src = set.file(f as usize);
+    let mut depth: usize = 0;
+    let mut end: u32 = 0;
+    let mut tok = first;
+    while tok < stop {
+        let k = t.kind.as_slice()[tok as usize];
+        // a `;` inside brackets is an array type's
+        if depth == 0 && (k == terminals.T_SEMI || (arms && k == terminals.T_L_BRACE)) { break; }
+        if out.len() >= MAX_SIGNATURE {
+            out.extend_from_slice(mem.str_bytes(" .."));
+            break;
+        }
+        if k == terminals.T_L_PAREN || k == terminals.T_L_BRACKET || k == terminals.T_L_BRACE || k == terminals.T_DOT_L_BRACE {
+            depth = depth + 1;
+        } else if (k == terminals.T_R_PAREN || k == terminals.T_R_BRACKET || k == terminals.T_R_BRACE) && depth > 0 {
+            depth = depth - 1;
+        }
+        let start = t.start.as_slice()[tok as usize];
+        let (_, _, size) = modules.tok_span(lx, set, t, tok);
+        let word = &src[start as usize..(start + size) as usize];
+        let n = out.len();
+        let closing = size == 1 && (word[0] == 41 || word[0] == 93 || word[0] == 44);
+        if n > 0 && start > end && out.as_slice()[n - 1] != 40 && out.as_slice()[n - 1] != 91 && !closing { out.push(32); }
+        out.extend_from_slice(word);
+        end = start + size;
+        tok = tok + 1;
+    }
+    return out.len() > 0;
+}
+
+// The name of callee c in a `help`: an impl's method is named after its self type when that is a
+// struct or enum (`app.Counter.count`), else by the bare name; any other decl by its path.
+fn callee_name(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, c: u32) {
+    let p = ds.parent.as_slice()[c as usize];
+    if p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_IMPL {
+        let st = sg.cx.ty.as_slice()[p as usize];
+        let tab = &sg.cx.tab;
+        if st != NONE && st != types.ERR && tab.tag_of(st) == types.TK_ADT {
+            decls.decl_path(out, ds, md, nm, tab.a_of(st));
+            out.push(46);
+        }
+        out.extend_from_slice(nm.tab.text(ds.name.as_slice()[c as usize] as usize));
+        return;
+    }
+    decls.decl_path(out, ds, md, nm, c);
+}
+
+// The `callee` and `signature` holes of the open diagnostic, for the fn or method c; none for
+// another decl or id (NONE: no callee).
+pub fn holes(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, c: u32) {
+    if c == NONE || c as usize >= ds.decls() { return; }
+    let k = ds.kind.as_slice()[c as usize];
+    if k != decls.DK_FN && k != decls.DK_METHOD && k != decls.DK_TRAIT_METHOD { return; }
+    let mut sig = vec.Vec::<u8>.new();
+    if !signature(&mut sig, ds, lx, set, t, tree, c) { return; }
+    let mut name = vec.Vec::<u8>.new();
+    callee_name(&mut name, sg, ds, md, nm, c);
+    d.arg("callee", name.as_slice());
+    d.arg("signature", sig.as_slice());
+}

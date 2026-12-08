@@ -444,7 +444,7 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
   implements every stage.
 - `--diagnostics human|json`: JSON emits one object per line, following
   `diagnostics.schema.json`. A diagnostic may add one advisory line (human `help:`, JSON key
-  `help`), which only stage0 prints and no dump holds. E0201 shows the declaration of the fn or
+  `help`), which no dump holds. E0201 shows the declaration of the fn or
   method whose call made the mismatched value, takes the mismatched or miscounted arguments, or
   made the value a pattern takes apart. E0208 shows it for a member of a call's result and for a
   method that takes no receiver; for `max` / `min` on a scalar it writes the comparison. Built-in
