@@ -290,10 +290,13 @@ pub fn collect_body_drops(x: &In, ds: &mut DropSt, st_ix: &mut inst.St, ranges: 
         let mut site = NONE;
         let mut gty = NONE;
         let mut first = ds.d_site.as_slice()[i0];
+        let gty0 = ds.d_gty.as_slice()[i0];
         let mut k = j;
         while k < m && keys.as_slice()[p2.as_slice()[k] as usize] == key {
             let i = p1.as_slice()[p2.as_slice()[k] as usize] as usize;
-            if ds.d_site.as_slice()[i] == SITE_UNKNOWN { first = SITE_UNKNOWN; }
+            // two types as written that the instance makes one: stage0's first site is that of
+            // the written type it numbers first, an order not known here
+            if ds.d_site.as_slice()[i] == SITE_UNKNOWN || ds.d_gty.as_slice()[i] != gty0 { first = SITE_UNKNOWN; }
             if !ds.d_dead.as_slice()[i] {
                 let s = ds.d_site.as_slice()[i];
                 let gt = ds.d_gty.as_slice()[i];

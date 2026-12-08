@@ -926,8 +926,9 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
 // this one; an instance's types substituted): an edge from each owner to the glue of each type it
 // may drop, at its first site outside the arms the instance never runs (a type dropped only there
 // still has its glue), and the first site of each glue no earlier body or glue asked for. A drop
-// of a type not known leaves its owner open and every later first site unknown. Two types as written that an instance makes one: stage0 takes the
-// site of the one it numbers first, not known here.
+// of a type not known leaves its owner open and every later first site unknown. Two types as
+// written that an instance makes one: stage0 takes the site of the one it numbers first, not
+// known here (the glue's site is unknown).
 fn body_drops(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32], sure: bool) {
     let d = g.decl.as_slice()[n as usize];
     let dx = x.drops_in();
