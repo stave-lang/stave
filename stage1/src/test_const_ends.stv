@@ -161,3 +161,21 @@ test fn a_static_named_beside_a_cast() {
     debug.assert(seen == 1, "beside a `static`, not beside a `static mut`");
     debug.assert(test_static_sync.has_error(&tc, &o, "Q"), "the other keeps its error");
 }
+
+// An array length of a declared type whose shift amount is out of range: E0205 at the amount,
+// as stage0's lowering reports it.
+test fn shift_in_a_type_length() {
+    let (d, _, o) = run("const A: [u8; 1 << (32 + 32)] = [0; 0];\nfn f(a: [u8; 1 << (60 + 4)]) {}\nfn main() {}\n");
+    let mut seen = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] != 205 { continue; }
+        if d.start.as_slice()[i] == o.at(0, "(32 + 32)", 0) { seen = seen | 1; }
+        if d.start.as_slice()[i] == o.at(0, "(60 + 4)", 0) { seen = seen | 2; }
+    }
+    debug.assert(seen == 3, "at each amount, once");
+    let mut n = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 205 { n = n + 1; }
+    }
+    debug.assert(n == 2, "one each");
+}

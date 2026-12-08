@@ -3586,7 +3586,7 @@ pub fn eval(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
 fn child_reports(cx: &mut Cx, rep0: usize, dfr0: Defer, keep: bool) {
     if !keep {
         cx.rep.truncate(rep0);
-    } else if cx.rep.len() == rep0 && cx.dfr.code != 0 && cx.dfr.code != EV_SHIFT && (cx.dfr.code != dfr0.code || cx.dfr.it != dfr0.it || cx.dfr.lo != dfr0.lo) {
+    } else if cx.rep.len() == rep0 && cx.dfr.code != 0 && (cx.dfr.code != dfr0.code || cx.dfr.it != dfr0.it || cx.dfr.lo != dfr0.lo) {
         let d = cx.dfr;
         cx.rep.add_wide(d.code, d.it, d.lo, d.hi, d.ty, d.x, d.y);
     }
@@ -5404,7 +5404,7 @@ pub fn eval_u64(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
         if neg { return (types.GA_ERROR, 0, 0); }
         return (types.GA_VALUE, (mag >> 32) as% u32, mag as% u32);
     }
-    if st == CV_FAIL && !typed && cx.rep.len() == rep0 && cx.dfr.code != 0 && cx.dfr.code != EV_SHIFT {
+    if st == CV_FAIL && !typed && cx.rep.len() == rep0 && cx.dfr.code != 0 {
         let d = cx.dfr;
         cx.rep.add_wide(d.code, d.it, d.lo, d.hi, d.ty, d.x, d.y);
     }
