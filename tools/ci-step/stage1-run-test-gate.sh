@@ -452,7 +452,9 @@ same conf-corpus-input "$C" test . --filter neg_ --input 0
 # `./`: stage0 runs a bare file name's binary in an empty working directory, which fails
 same conf-corpus-file "$C" test ./run_fail.stv
 same conf-corpus-pkg "$C" test pkg_run
-for t in driver dumps langmd std syntax; do
+# Only directories stage1 runs exactly as stage0 does, every test included: a directory with a
+# declared gap (`not run ...: needs <stage>`) is held by the known list of mode `corpus` instead.
+for t in driver dumps langmd std; do
   same "conf-$t" "$ROOT" test "tests/conformance/$t"
 done
 
