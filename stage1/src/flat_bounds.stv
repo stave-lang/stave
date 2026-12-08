@@ -23,9 +23,10 @@
 // Spans: a call's callee name, a fn item value's path, a method's or unit variant's name, a
 // struct or record literal's `.{`, a written application's type; the param's name as related
 // span. A step whose bindings are not all decided, a call whose argument count the checker
-// refused, a binding of the error type, a literal, or `Self`, and a component this stage does not
-// take apart report nothing: the checker's scan (`tc_silent`) has left such a body's error state
-// unknown. A body with a report has an error.
+// refused, a binding of the error type, a literal, or `Self` (but at a written site of a trait,
+// whose `Self` no derived trait holds), and a component this stage does not take apart report
+// nothing: the checker's scan (`tc_silent`) has left such a body's error state unknown. A body
+// with a report has an error.
 import ast;
 import bkinds_ext;
 import consteval;
@@ -79,7 +80,9 @@ struct Pass {
 }
 
 // Where one param's rules are checked: the environment and scope, the span, whether the param is
-// the first of its group in `std.soa`, and whether a binding holding a param skips the bounds.
+// the first of its group in `std.soa`, whether a binding holding a param skips the bounds, and
+// whether a `Self` in the binding is a trait's own (checked as stage0 does: no derived trait holds
+// it) or one this stage does not decide (nothing reported).
 struct At {
     env: u32,
     sc: consteval.Scope,
@@ -88,6 +91,7 @@ struct At {
     z: u32,
     soa_first: bool,
     skip_params: bool,
+    trait_self: bool,
 }
 
 impl Copy for At {}
@@ -214,6 +218,12 @@ fn all_hold_params(tab: &types.Table, xs: &[u32]) -> bool {
     return true;
 }
 
+// Whether `Self` at a site owned by decl o is a trait's own `Self` (no derived trait holds it).
+fn trait_self(ds: &decls.Decls, o: u32) -> bool {
+    let k = ds.kind.as_slice()[o as usize];
+    return k == decls.DK_TRAIT || k == decls.DK_TRAIT_METHOD;
+}
+
 // The alias applications of st (`body`: the bodies', checked ones only), as stage0's alias site:
 // first the alias's own params, each checked alone; an argument that breaks one (a view for a
 // param without `view`, or a bound) stands for the error type from then on. Then, into out at the
@@ -267,7 +277,7 @@ fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
                 if ps.report { gap = true; }
                 continue;
             }
-            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa(ps, ds, a) && gp == glo, skip_params: skip };
+            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa(ps, ds, a) && gp == glo, skip_params: skip, trait_self: trait_self(ds, o) };
             let mut failed = param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, a, gp, v);
             if failed { hit = true; }
             if !failed && !(skip && sg.cx.tab.holds_param(v)) {
@@ -409,7 +419,7 @@ fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls
                 let j = gp - g.gp_lo;
                 let (bk, v) = bind(tc, &sg.cx.tab, r, g.b0 + j);
                 if bk != types.GA_TYPE { continue; }
-                let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && g.i0 + j == 0, skip_params: false };
+                let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && g.i0 + j == 0, skip_params: false, trait_self: false };
                 if param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, ds_owner(sg, ds, g.decl, gp), gp, v) { hit = true; }
             }
         }
@@ -452,7 +462,7 @@ fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &dec
         for gp in glo..ghi {
             let j = gp - glo;
             if 3 * j + 1 >= args.len() || args[3 * j] != types.GA_TYPE { continue; }
-            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && j == 0, skip_params: st.alias.as_slice()[k] };
+            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && j == 0, skip_params: st.alias.as_slice()[k], trait_self: trait_self(ds, o) };
             if param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, a, gp, args[3 * j + 1]) { hit = true; }
         }
         if hit && body { err.push(o); }
@@ -474,7 +484,7 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls
     let soa_rule = at.soa_first && flat_bound;
     if !derived && !soa_rule { return false; }
     if at.skip_params && !soa_rule && sg.cx.tab.holds_param(v) { return false; }
-    if tc_traits.has_self(&sg.cx.tab, v) { return false; }
+    if !at.trait_self && tc_traits.has_self(&sg.cx.tab, v) { return false; }
     let scw = [at.sc.par_lo, at.sc.par_hi, at.sc.own_lo, at.sc.own_hi];
     let mut buf = vec.Vec::<u8>.new();
     if soa_rule {
@@ -501,7 +511,7 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls
         if !ps.report || h != tc_traits.A_NO { continue; }
         let (ok, why, part, path) = bkinds_ext.check_derived_at(&tc.tq, sg, ds, nm, at.env, v, is_flat);
         if ok || why == bkinds_ext.NF_UNKNOWN || why == bkinds_ext.NF_NONE { continue; }
-        if why != bkinds_ext.NF_DEPTH && tc_traits.has_self(&sg.cx.tab, part) { continue; }
+        if why != bkinds_ext.NF_DEPTH && !at.trait_self && tc_traits.has_self(&sg.cx.tab, part) { continue; }
         let code: u16 = if is_flat then 1407 else 1410;
         d.begin(code, if why == bkinds_ext.NF_DEPTH then "depth" else if path.len() == 0 then "self" else "");
         buf.clear();
