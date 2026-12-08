@@ -54,8 +54,8 @@ fn build_prog_in(main_src: &str, extra_std: &str, whole: bool) -> Built {
     let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let g = if whole then callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let g = if whole then callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let ce = cg_ext.build_ext(&g, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
     let sd = cg_scc.condense(&g);
     return Built.{ o: o, sg: sg, tc: tc, bk: bk, g: g, ce: ce, sd: sd };

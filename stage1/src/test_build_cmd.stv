@@ -566,14 +566,21 @@ test fn a_call_of_a_made_instance_is_followed() {
 }
 
 test fn an_undecided_cycle_refuses_check_and_effects() {
-    // an unmarked recursion that reaches a generic instance: a cycle the recursion check does not
-    // decide, which stage0 reports
-    let src = "import std.sync;\nimport std.mem;\nfn take<const R: u32>(m: &sync.Mutex<u32, R>) { let g = m.lock(); mem.drop(g); }\nfn walk(m: &sync.Mutex<u32, 1>, n: u32) -> u32 {\n    if n == 0u32 { take::<1>(m); return 0u32; }\n    return walk(m, n -% 1u32);\n}\nfn main() {\n    let m = sync.Mutex::<u32, 1>.new(0u32);\n    let x = walk(&m, 3u32);\n}\n";
+    // an unmarked recursion in a program with a user generic type: a graph without an answer,
+    // where the cycle stage0 reports gets no diagnostic of its own
+    let src = "struct W<T> {\n    v: T,\n}\nfn walk(n: u32) -> u32 {\n    let w = W::<u32>.{ v: n };\n    if n == 0u32 { return 0u32; }\n    return walk(n -% 1u32);\n}\nfn main() {\n    let x = walk(3u32);\n}\n";
     let line = "stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
     let e = run_disk(src, true);
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none() && text.eq_str(e.err.as_slice(), line), "effects refuses: no report");
+}
+
+test fn a_cycle_through_a_made_instance_is_reported() {
+    // an unmarked recursion that reaches a generic instance whose guard type the graph makes
+    let src = "import std.sync;\nimport std.mem;\nfn take<const R: u32>(m: &sync.Mutex<u32, R>) { let g = m.lock(); mem.drop(g); }\nfn walk(m: &sync.Mutex<u32, 1>, n: u32) -> u32 {\n    if n == 0u32 { take::<1>(m); return 0u32; }\n    return walk(m, n -% 1u32);\n}\nfn main() {\n    let m = sync.Mutex::<u32, 1>.new(0u32);\n    let x = walk(&m, 3u32);\n}\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "E1402"), "check reports stage0's E1402");
 }
 
 test fn an_unresolved_call_refuses_check() {
