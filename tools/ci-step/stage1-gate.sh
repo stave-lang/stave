@@ -3,8 +3,7 @@
 # `lir`, and `diags` equivalence gate (contracts/stage-gates.md): builds stage0 (the debug build
 # `test` leaves, or STAVE_GATE_PROFILE=release), builds stage1 with it, then runs both once per
 # root of the corpus with
-# `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,lir`
-# (`lir` only in the runs for the default target) and
+# `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,lir` and
 # `tokens.txt`, `items.txt`, `ast.txt`, `strings.txt`, `names.txt`, `sigs.txt`, and `kinds.txt`
 # of the two byte for byte, `types.txt` by key, `mir.txt`, `flow.txt`, and `borrow.txt`
 # (comparing non-`error`/non-`?` bodies), `lir.txt` by fn (below), and stage1's `diags.txt` with
@@ -74,7 +73,7 @@
 # stage1's held. A root's `mir.txt` files are removed once it passes (about 4.8 times the bytes of
 # `types.txt` in stage0), unless STAVE_GATE_KEEP=1.
 #
-# `lir.txt` (x86_64-linux, debug; the aarch64 run of the stage1 package has no `lir`): compared
+# `lir.txt` (debug; every run: x86_64-linux, and aarch64-linux for the stage1 package): compared
 # where stage0 wrote one that is not empty (a program without error diagnostics that it lowers);
 # stage1 must then have written one too. A `lir.txt` of stage1 whose first line does not end in
 # ` ?` must be stage0's bytes. Otherwise stage1 marked what its lowering did not make (contracts/stage-gates.md
@@ -92,7 +91,8 @@
 # reached, and one of a root whose module it did not assemble all count, so a fn that falls
 # back to `?` and takes its callees out of the job set raises the share; and at least
 # LIR_EQUAL_MIN fns have an equal body (a count, which a new root never lowers, where the share
-# moves with every root added). The `?` records are
+# moves with every root added). The runs for aarch64-linux are counted apart, with their own pair
+# LIR_A64_UNMATCHED_PPM and LIR_A64_EQUAL_MIN. The `?` records of every run are
 # counted by reason into target/stage1-gate/lir-reasons.txt. With no `?` left the keyed compare,
 # the forms lists, and the counts go: every `lir.txt` must be stage0's bytes. A root's `lir.txt`
 # files are removed once it passes, unless STAVE_GATE_KEEP=1.
@@ -216,6 +216,8 @@ FLOW_EXACT_MIN=1242
 BORROW_EXACT_MIN=1248
 LIR_UNMATCHED_PPM=12000
 LIR_EQUAL_MIN=84985
+LIR_A64_UNMATCHED_PPM=0
+LIR_A64_EQUAL_MIN=9425
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
@@ -976,15 +978,12 @@ if [ "${1:-}" = "--one" ]; then
   shift 2
   s0=0
   s1=0
-  dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,stats
-  # lowering is compared for the default target only
-  lir=0
-  if [ "$#" = 0 ]; then
-    lir=1
-    dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,stats,lir
-  fi
+  dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,stats,lir
+  # 1 in a run for the default target, 0 in one for aarch64-linux
+  deftgt=1
+  [ "$#" = 0 ] || deftgt=0
   echo "0 0 0 0 0 0" > "$d/lir.count"
-  rm -f "$d/lir.open" "$d/rec.refused"
+  rm -f "$d/lir.open" "$d/rec.refused" "$d/lir-a64.count"
   # the root as refused-open.txt names it
   rel="${root#"$ROOT/tests/conformance/"}"
   listed=0
@@ -1004,7 +1003,7 @@ if [ "${1:-}" = "--one" ]; then
   # stage0's lowering refused the program: its refusal status, no `lir.txt`, and `lower`/`mono`
   # named as the unimplemented stage
   refused=0
-  if [ "$lir" = 1 ] && [ "$s0" -ge 2 ] && [ ! -f "$d/0/lir.txt" ] && grep -qE '^stave: `(lower|mono)` is not implemented yet for this program:' "$d/stage0.err"; then refused=1; fi
+  if [ "$s0" -ge 2 ] && [ ! -f "$d/0/lir.txt" ] && grep -qE '^stave: `(lower|mono)` is not implemented yet for this program:' "$d/stage0.err"; then refused=1; fi
   cg_refused=0
   if [ "$s0" = 2 ] && grep -qE '^stave: `(codegen|link)` is not implemented yet for this program:' "$d/stage0.err"; then cg_refused=1; fi
   # stage1 refused a recursion error stage0 reports and stage1 does not word
@@ -1054,7 +1053,7 @@ if [ "${1:-}" = "--one" ]; then
     echo "DIFF borrow $root $* (first: $(head -c 300 "$d/borrow.diff"))"
   elif [ "$refused" = 1 ] && ! lir_refused "$d" "$s0" "$s1" "$listed"; then
     echo "DIFF lir $root $* (first: $(head -c 300 "$d/lir.diff"))"
-  elif [ "$lir" = 1 ] && [ "$refused" = 0 ] && ! grep -q '"severity":"error"' "$d/0/diags.txt" && [ ! -s "$d/0/lir.txt" ]; then
+  elif [ "$refused" = 0 ] && ! grep -q '"severity":"error"' "$d/0/diags.txt" && [ ! -s "$d/0/lir.txt" ]; then
     echo "FAIL no stage0 lir: $root $* ($(head -c 200 "$d/stage0.err"))"
   elif [ -s "$d/0/lir.txt" ] && [ ! -f "$d/1/lir.txt" ]; then
     echo "FAIL no stage1 lir: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
@@ -1155,9 +1154,12 @@ if [ "${1:-}" = "--one" ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
     elif ! stats_lines "$d"; then
       echo "DIFF stats $root $* (stage1: $(tr '\n' ';' < "$d/1/stats.m" | head -c 200) stage0: $(tr '\n' ';' < "$d/0/stats.m" | head -c 200))"
-    elif ! effects_report "$d" "$lir" "$root" "$rel" "$([ "$s0" = "$s1" ] && [ "$ours" = "$all" ] && echo 1 || echo 0)"; then
+    elif ! effects_report "$d" "$deftgt" "$root" "$rel" "$([ "$s0" = "$s1" ] && [ "$ours" = "$all" ] && echo 1 || echo 0)"; then
       echo "DIFF effects $root $* (first: $(diff "$d/eff.o0" "$d/eff.o1" | head -3 | tr '\n' ' ' | head -c 300))"
     else
+      # an aarch64 run's `lir` counts go to their own ratchets (DIR/lir-a64.count), not to the
+      # default target's columns
+      if [ "$deftgt" = 0 ]; then mv "$d/lir.count" "$d/lir-a64.count"; echo "0 0 0 0 0 0" > "$d/lir.count"; fi
       echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count") $w702_ours $w702_all $e0904_ours $e0904_all $sh_ours $sh_all $e5t_ours $e5t_all $(cat "$d/stats.count") $(cat "$d/eff.count") $wcall $limit $e910_ours $e910_all $e901_ours $e901_all"
       [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/eff.o0" "$d/eff.o1" "$d/eff.e0" "$d/eff.e1" "$d/eff.e1n" "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/flow.txt" "$d/1/flow.txt" "$d/0/borrow.txt" "$d/1/borrow.txt" "$d/0/lir.txt" "$d/1/lir.txt"
     fi
@@ -1286,6 +1288,12 @@ awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
 echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, E0910 $fmatch of $fall lines, E0901 $umatch of $uall lines, member $gmatch of $gall lines, stats $sexact roots exact, effects $fxexact of $fxroots roots exact, $fxref refused where check is stage0's, $wref refused for an unresolved call, $lref_cut refused for an instance past stage0's limits, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
+# the `lir` counts of the runs for aarch64-linux (`FNS EQUAL ? EXACT`, and the roots with a fn)
+read -r afns asame aunk aexact aroots <<EOF
+$(awk '$3 == "aarch64-linux" { print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir-a64.count" 2>/dev/null || true; done |
+  awk '{ f += $1; s += $2; u += $3; e += $4; if ($1 > 0) r++ } END { print f + 0, s + 0, u + 0, e + 0, r + 0 }')
+EOF
+echo "stage1-gate: lir aarch64-linux: $aexact of $aroots roots exact, $asame of $afns fns equal, $aunk ?"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
@@ -1303,6 +1311,10 @@ lppm=0
 if [ "$lfns" -gt 0 ]; then lppm=$(( ((lfns - lsame) * 1000000 + lfns - 1) / lfns )); fi
 if [ "$lppm" -gt "$LIR_UNMATCHED_PPM" ]; then echo "stage1-gate: lir: $((lfns - lsame)) of $lfns fns without an equal stage1 body = $lppm per million, more than $LIR_UNMATCHED_PPM"; fail=1; fi
 if [ "$lsame" -lt "$LIR_EQUAL_MIN" ]; then echo "stage1-gate: lir: $lsame fns with an equal stage1 body, fewer than $LIR_EQUAL_MIN"; fail=1; fi
+appm=0
+if [ "$afns" -gt 0 ]; then appm=$(( ((afns - asame) * 1000000 + afns - 1) / afns )); fi
+if [ "$appm" -gt "$LIR_A64_UNMATCHED_PPM" ]; then echo "stage1-gate: lir aarch64-linux: $((afns - asame)) of $afns fns without an equal stage1 body = $appm per million, more than $LIR_A64_UNMATCHED_PPM"; fail=1; fi
+if [ "$asame" -lt "$LIR_A64_EQUAL_MIN" ]; then echo "stage1-gate: lir aarch64-linux: $asame fns with an equal stage1 body, fewer than $LIR_A64_EQUAL_MIN"; fail=1; fi
 # every root of refused-open.txt was open in this run: the list holds no line that is done
 for r in $LIR_OPEN; do
   n=$(awk -v r="$ROOT/tests/conformance/$r" '$2 == r && NF == 2 { print $1 }' "$LIST")
