@@ -10,6 +10,7 @@ import lay;
 import be.layout;
 import ir.bytes;
 import ir.generated.intrinsic_table;
+import ir.intrinsics;
 import ir.known;
 import std.mem;
 import std.vec;
@@ -28,32 +29,6 @@ fn find_intr(name: &[u8]) -> u32 {
         if names[off[r] as usize..off[r + 1] as usize].eq(name) { return r as% u32; }
     }
     return cg.NONE;
-}
-
-fn is_ptx_name(name: &[u8]) -> bool {
-    let off = intrinsic_table.PTX_NAME_OFF;
-    let ptx = intrinsic_table.PTX_NAME;
-    for r in 0..off.len() - 1 {
-        if ptx[off[r] as usize..off[r + 1] as usize].eq(name) { return true; }
-    }
-    let po = intrinsic_table.PTX_PREFIX_OFF;
-    let pre = intrinsic_table.PTX_PREFIX;
-    let mut has_pre = false;
-    for r in 0..po.len() - 1 {
-        let p = &pre[po[r] as usize..po[r + 1] as usize];
-        if name.len() >= p.len() && name[0..p.len()].eq(p) {
-            has_pre = true;
-            break;
-        }
-    }
-    if !has_pre { return false; }
-    let so = intrinsic_table.PTX_SUFFIX_OFF;
-    let suf = intrinsic_table.PTX_SUFFIX;
-    for r in 0..so.len() - 1 {
-        let s = &suf[so[r] as usize..so[r + 1] as usize];
-        if name.len() >= s.len() && name[name.len() - s.len()..name.len()].eq(s) { return true; }
-    }
-    return false;
 }
 
 // Parses `<prefix><digits>` when the suffix is a canonical unsigned decimal integer <= `max`.
@@ -162,7 +137,7 @@ impl cg.Cg {
         let nbytes = name.as_slice();
         let row = find_intr(nbytes);
         if row == cg.NONE {
-            if is_ptx_name(nbytes) { return Result.Err(unsup_intr(mem.str_bytes("(PTX intrinsic)"), " on x86-64", "")); }
+            if intrinsics.is_ptx(nbytes) { return Result.Err(unsup_intr(mem.str_bytes("(PTX intrinsic)"), " on x86-64", "")); }
             return Result.Err(cg.bad("unknown intrinsic"));
         }
         let args = self.args(i);
