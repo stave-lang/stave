@@ -252,7 +252,10 @@ stage1-run-test-gate` holds `stage1 test` to `stave test`'s stdout and exit stat
 `stage1/prims/seq`, `stage1/obj`, `stage1/x64`, the gate's own packages, a corpus of its own that
 uses every annotation and `expected.*` file, and conformance directories, and `stage1 run` to
 `stave run`'s stdout and exit status on conformance run programs; `tools/ci-step/run.sh
-stage1-corpus-diff` compares the two on every directory of `tests/conformance`.
+stage1-corpus-diff` compares the two on every directory of `tests/conformance` by result line: a
+test whose result line differs from stage0's must be listed, with stage1's line, in
+`tools/ci-step/stage1-corpus-known.txt`, and every listed one must still differ; the list only
+shrinks (`STAVE_BLESS=1` rewrites it, never past its `cap`).
 
 **Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
 run in stage0, whatever `--compiler` says. They compile no program and print no summary line.

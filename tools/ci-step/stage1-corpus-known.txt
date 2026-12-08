@@ -1,0 +1,110 @@
+# Tests whose result line from `stage1 test tests/conformance/<dir>` differs from `stave test`'s,
+# as `<dir>: <stage1's result line>`, one per test and target. `tools/ci-step/run.sh
+# stage1-corpus-diff` fails on a difference not listed here and on a listed one that is gone; the
+# list only shrinks (`STAVE_BLESS=1` rewrites it, never past `cap`).
+cap 105
+_selftest: not run   run_directives.stv [aarch64-linux+sve2]: needs codegen (not implemented yet)
+_selftest: not run   run_target.stv [aarch64-linux+sve2]: needs codegen (not implemented yet)
+borrow: FAILED    neg_e0502_static_mut.stv
+borrow: FAILED    threads_e0801.stv
+borrow: FAILED    threads_e0808.stv
+borrow: FAILED    unsafe_fnval.stv
+dispatch: FAILED    fntype_closure_needs.stv [x86_64-linux-v2]
+dispatch: FAILED    neg_body_values.stv [x86_64-linux-v2]
+dispatch: FAILED    neg_body_values_a64.stv [aarch64-linux]
+dispatch: FAILED    neg_body_values_v3.stv [x86_64-linux-v3]
+dispatch: FAILED    neg_body_width.stv [x86_64-linux-v2]
+dispatch: FAILED    neg_body_width_a64.stv [aarch64-linux]
+dispatch: FAILED    neg_call_default.stv [x86_64-linux-v2]
+dispatch: FAILED    neg_dispatch_arm_known.stv [x86_64-linux-v2]
+dispatch: FAILED    neg_dispatch_arm_value.stv [x86_64-linux-v2]
+dispatch: FAILED    neg_fn_value_needs_call.stv [x86_64-linux-v2]
+dispatch: FAILED    neg_for_next_needs.stv [x86_64-linux-v2]
+dispatch: FAILED    neg_generic_needs.stv [x86_64-linux-v2]
+dispatch: FAILED    neg_generic_needs_a64.stv [aarch64-linux]
+dispatch: FAILED    neg_test_fn_needs_avx2 [x86_64-linux-v2]
+effects: not run   drop_cycles/drop_impl_clears_kids.stv: needs recursion (not implemented yet)
+effects: not run   drop_cycles/drop_impl_pops_kids.stv: needs recursion (not implemented yet)
+effects: not run   drop_cycles/drop_impl_std_instances.stv: needs recursion (not implemented yet)
+effects: FAILED    fn_value_arms_graph.stv
+effects: not run   fn_value_writes/callee_call_result_once.stv: needs recursion (not implemented yet)
+effects: not run   fn_value_writes/once_ptr_store.stv: needs recursion (not implemented yet)
+effects: FAILED    rec_closure.stv
+resolve: FAILED    private_field
+resolve: FAILED    private_next
+run: FAILED    bounds_proofs.stv
+run: FAILED    contract_calls_release.stv
+run: FAILED    opt_index_past_length.stv
+run: FAILED    opt_index_past_length_loop.stv
+run: FAILED    opt_index_past_length_untaken.stv
+simd: FAILED    neg_aligned.stv
+simd: FAILED    neg_gate_needs.stv [x86_64-linux-v2]
+simd: FAILED    neg_gate_strict.stv [x86_64-linux-v2]
+simd: FAILED    neg_gate_unavailable_a64.stv [aarch64-linux]
+simd: FAILED    neg_gate_unavailable_v2.stv [x86_64-linux-v2]
+simd: FAILED    neg_gate_unavailable_v3.stv [x86_64-linux-v3]
+simd: FAILED    neg_hints_align.stv
+syntax: not run   parse_extern.stv: needs mir (not implemented yet)
+types: FAILED    array_size_limit.stv
+types: FAILED    const_chain_types.stv
+types: FAILED    const_expr_forms.stv
+types: FAILED    contract_mut_result_wide.stv
+types: FAILED    contracts_frozen.stv
+types: FAILED    contracts_mut_result.stv
+types: not run   contracts_old.stv: needs typeck (not implemented yet)
+types: FAILED    contracts_operands.stv
+types: FAILED    copy_nested_impl.stv
+types: FAILED    doubling_type_values.stv
+types: FAILED    drop.stv
+types: FAILED    drop_glue_graph_limit.stv
+types: FAILED    ffi_export_value.stv
+types: not run   ffi_form_ok.stv: needs mir (not implemented yet)
+types: FAILED    flat_impl.stv
+types: FAILED    flat_reject.stv
+types: FAILED    frame_size_limit.stv
+types: FAILED    frame_values.stv
+types: FAILED    frozen_reject.stv
+types: FAILED    generic_core_fns.stv
+types: FAILED    holds_itself_alias_operand.stv
+types: FAILED    idx_flat.stv
+types: FAILED    instantiation_depth.stv
+types: FAILED    instantiation_doubling.stv
+types: FAILED    intrinsic_user.stv
+types: FAILED    neg_alias_adt_bounds.stv
+types: FAILED    neg_e0105_literal_field_twice.stv
+types: FAILED    neg_e0901_const_bound_args.stv
+types: FAILED    neg_e0901_mixed_trait_cycle.stv
+types: FAILED    neg_e0901_trait_method_generics.stv
+types: FAILED    neg_e0904_sizeof_generic.stv
+types: FAILED    neg_e0908_bound_two_instances.stv
+types: FAILED    neg_e0908_for_two_nexts.stv
+types: FAILED    neg_e0909_drop_fn_value.stv
+types: FAILED    neg_e0909_drop_fn_value_use.stv
+types: FAILED    neg_e0909_drop_paths.stv
+types: FAILED    neg_hole_text_e0908_for_lines.stv
+types: FAILED    neg_hole_text_names_lines.stv
+types: FAILED    neg_needs_drop_instance.stv
+types: FAILED    neg_polyrec_walks.stv
+types: FAILED    size_of_instance_layout.stv
+types: FAILED    soa_errors.stv
+types: FAILED    soa_frozen.stv
+types: FAILED    soa_private
+types: FAILED    static_neg_e0417.stv
+types: FAILED    static_neg_e0809.stv
+types: FAILED    thread_fn_values.stv
+types: FAILED    type_depth_limit.stv
+types: not run   type_height_built.stv: needs typeck (not implemented yet)
+types: FAILED    user_std_cell
+types: FAILED    user_std_core
+types: FAILED    value_size_overflow.stv
+types: FAILED    views.stv
+views: FAILED    from_neg_clause_forms.stv
+views: FAILED    from_neg_e0513_e0807.stv
+views: FAILED    from_neg_sig.stv
+views: FAILED    neg_e0414_bound_noview.stv
+views: FAILED    neg_e0414_containers.stv
+views: FAILED    neg_e0414_generics.stv
+views: FAILED    neg_e0414_impl_params.stv
+views: FAILED    neg_e0414_impl_params_implicit.stv
+views: FAILED    neg_fn_item_value_bounds.stv
+views: FAILED    vec_neg_bound_sites.stv

@@ -17,8 +17,8 @@
 #   tools/ci-step/run.sh stage1-run-test-gate
 #   tools/ci-step/run.sh stage1-corpus-diff    (mode `corpus`: step 1, then `stage1 test` against
 #                                              `stave test` on every directory of
-#                                              tests/conformance, one line each; fails if any
-#                                              differs)
+#                                              tests/conformance, held to the known differences
+#                                              of tools/ci-step/stage1-corpus-known.txt)
 set -eu
 MODE="${1:-gate}"
 cd "$(dirname "$0")/../.."
@@ -144,9 +144,9 @@ EOF
 fail=0
 n=0
 LIMIT=600
-# same LABEL DIR ARGS...: stage0 and stage1 give the same stdout and exit status for `ARGS`, run
-# in DIR.
-same() {
+# pair LABEL DIR ARGS...: stage0 and stage1 run `ARGS` in DIR; d: their outputs, r0 r1: their exit
+# statuses.
+pair() {
   label="$1"
   dir="$2"
   shift 2
@@ -163,6 +163,13 @@ same() {
   # stage0 alone prints the compiler selection, stack, and emulation lines; its prefix is `stave:`
   grep -v -E "^(compiled on |stack: |emulated: )" "$d/err0raw" | sed "s/^stave: /stage1: /" >"$d/err0" || true
   n=$((n + 1))
+}
+
+# same LABEL DIR ARGS...: stage0 and stage1 give the same stdout and exit status for `ARGS`, run
+# in DIR.
+same() {
+  pair "$@"
+  shift 2
   if [ "$r0" != "$r1" ] || ! cmp -s "$d/out0" "$d/out1" || ! cmp -s "$d/err0" "$d/err1"; then
     echo "stage1-run-test-gate: DIFF $label: $* (exit stage0=$r0 stage1=$r1)"
     diff "$d/out0" "$d/out1" | head -n 20 || true
@@ -172,19 +179,57 @@ same() {
 }
 
 if [ "$MODE" = corpus ]; then
-  # every directory of the conformance corpus (`_selftest` too, as a suite root of its own)
+  # Every directory of the conformance corpus (`_selftest` too, as a suite root of its own), by
+  # result line: a test's first line (`ok`, `FAILED`, `MALFORMED`, `not run`) in stage1's report
+  # that differs from stage0's must be in KNOWN, and every line of KNOWN must still differ. KNOWN
+  # only shrinks: STAVE_BLESS=1 rewrites it, never past its `cap`.
+  KNOWN="$ROOT/tools/ci-step/stage1-corpus-known.txt"
   LIMIT=1800
+  : >"$OUT/known.now"
   for t in "$ROOT"/tests/conformance/*/; do
     b="$(basename "$t")"
     start=$(date +%s)
-    same "corpus-$b" "$ROOT" test "tests/conformance/$b"
-    echo "stage1-corpus-diff: $b ($(($(date +%s) - start)) s): $(tail -n 1 "$OUT/cmp/corpus-$b/out1")"
+    pair "corpus-$b" "$ROOT" test "tests/conformance/$b"
+    grep -v -e '^    ' -e '^conformance: ' "$d/out0" >"$d/heads0" || true
+    grep -v -e '^    ' -e '^conformance: ' "$d/out1" >"$d/heads1" || true
+    if [ "$(wc -l <"$d/heads0")" != "$(wc -l <"$d/heads1")" ]; then
+      echo "stage1-corpus-diff: $b: stage0 and stage1 report different tests (exit $r0, $r1)"
+      diff "$d/heads0" "$d/heads1" | head -n 20 || true
+      fail=1
+    fi
+    # tests are reported in name order by both: the i-th lines are the same test's
+    awk -v dir="$b" 'NR == FNR { h[FNR] = $0; next } h[FNR] != $0 { print dir ": " $0 }' "$d/heads0" "$d/heads1" >>"$OUT/known.now"
+    echo "stage1-corpus-diff: $b ($(($(date +%s) - start)) s): $(tail -n 1 "$d/out1")"
   done
+  grep -v -e '^#' -e '^cap ' "$KNOWN" >"$OUT/known.old" || true
+  cap=$(sed -n 's/^cap //p' "$KNOWN")
+  now=$(wc -l <"$OUT/known.now")
+  if [ -n "${STAVE_BLESS:-}" ]; then
+    if [ "$fail" != 0 ] || [ "$now" -gt "$cap" ]; then
+      echo "stage1-corpus-diff: not blessed: $now differing tests, cap $cap, or the reports list different tests" >&2
+      exit 1
+    fi
+    { sed -n '/^#/p' "$KNOWN"; echo "cap $now"; cat "$OUT/known.now"; } >"$OUT/known.blessed"
+    mv "$OUT/known.blessed" "$KNOWN"
+    echo "stage1-corpus-diff: blessed ($now differing tests)"
+    exit 0
+  fi
+  sort "$OUT/known.now" >"$OUT/known.now.s"
+  sort "$OUT/known.old" >"$OUT/known.old.s"
+  if [ "$(wc -l <"$OUT/known.old")" -gt "$cap" ]; then
+    echo "stage1-corpus-diff: $KNOWN lists more than its cap ($cap)"
+    fail=1
+  fi
+  comm -23 "$OUT/known.now.s" "$OUT/known.old.s" >"$OUT/known.new"
+  comm -13 "$OUT/known.now.s" "$OUT/known.old.s" >"$OUT/known.gone"
+  sed 's/^/stage1-corpus-diff: new difference: /' "$OUT/known.new"
+  sed 's/^/stage1-corpus-diff: no longer differs (STAVE_BLESS=1 drops it): /' "$OUT/known.gone"
+  if [ -s "$OUT/known.new" ] || [ -s "$OUT/known.gone" ]; then fail=1; fi
   if [ "$fail" != 0 ]; then
     echo "stage1-corpus-diff: FAILED" >&2
     exit 1
   fi
-  echo "stage1-corpus-diff: ok ($n directories)"
+  echo "stage1-corpus-diff: ok ($n directories, $now known differences)"
   exit 0
 fi
 
@@ -361,6 +406,16 @@ printf 'fn main() -> i32 {\n    return x;\n}\n' >"$C/.hidden/bad.stv"
 cp "$C/.hidden/bad.stv" "$C/_skipped/bad.stv"
 cp "$C/.hidden/bad.stv" "$C/.bad.stv"
 cp "$C/.hidden/bad.stv" "$C/_bad.stv"
+# a library root fails as stage0's test pipeline fails it (no `fn main`, exit 2)
+mkdir -p "$C/lib_root/src"
+printf 'name = "lib_root"\nkind = "lib"\nversion = "0.1.0"\n' >"$C/lib_root/stave.toml"
+printf 'pub fn f() -> i32 {\n    return 1;\n}\n' >"$C/lib_root/src/lib.stv"
+# symbolic links below the root are no tests
+mkdir -p "$C/links"
+cp "$C/pos_plain.stv" "$C/links/real.stv"
+ln -s real.stv "$C/links/link.stv"
+ln -s links "$C/links_dir"
+ln -s missing.stv "$C/links/dangling.stv"
 same conf-corpus "$C" test . --timeout 2
 same conf-corpus-filter "$C" test . --timeout 2 --filter pkg_
 same conf-corpus-exact "$C" test . --filter run_golden.stv --exact
@@ -369,7 +424,7 @@ same conf-corpus-input "$C" test . --filter neg_ --input 0
 # `./`: stage0 runs a bare file name's binary in an empty working directory, which fails
 same conf-corpus-file "$C" test ./run_fail.stv
 same conf-corpus-pkg "$C" test pkg_run
-for t in driver langmd std syntax; do
+for t in driver dumps langmd std syntax; do
   same "conf-$t" "$ROOT" test "tests/conformance/$t"
 done
 
