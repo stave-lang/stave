@@ -407,7 +407,7 @@ pub const REFUSAL: &str = "a call cycle stage0 may reject, without its diagnosti
 // order of all of them is known (`leads`).
 pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> u8 {
     let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
-    if !g.whole { return if g.unresolved then FX_REPORT else partial_fx(g, ds); }
+    if !g.whole { return if g.unresolved || g.capped then FX_REPORT else partial_fx(g, ds); }
     let n = g.nodes();
     let cx = context(g);
     let count = cx.m_lo.len() - 1;

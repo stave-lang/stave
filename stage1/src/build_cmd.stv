@@ -773,7 +773,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let base = sigs.baseline(target.name.as_bytes());
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
-                let (st_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects);
+                let (st_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP && !cg.capped, cli.effects);
                 match &sets_fx {
                     Option.Some(sx) => {
                         if cli.effects {
@@ -819,6 +819,12 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if cg.unresolved && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
                 lir_state = lw.S_REFUSED;
                 lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
+            }
+            // a graph whose instances were still growing at its last read: no deny, contract, or
+            // recursion answer, never accepted
+            if cg.capped && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
+                lir_state = lw.S_REFUSED;
+                lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_made()));
             }
             let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {
