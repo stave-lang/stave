@@ -678,6 +678,7 @@ test fn made_instance_types() {
     debug.assert(s.g.whole && s.d.len() == 0, "no cycle through it: no error");
     let t = run_all(MADE_LOCAL);
     debug.assert(t.d.len() == 0 && t.fx == recursion.FX_STOP, "a local of an instance whose type no type of the table names: made with its kinds and parts, its glue calls the `drop` instance, the cycle through it is in the graph");
+    debug.assert(t.site(t.glue("W")) == t.o.at(0, "w = W::<U>", 0), "a glue an instance body asks for first: its site the drop's in that body");
 }
 
 test fn partial_graph_answers() {
@@ -723,10 +724,10 @@ const PARTS_ONLY: &str = "struct N {\n    k: u64,\n}\nenum E {\n    A(N),\n    B
 
 const BIG_FIRST: &str = "fn aaa() {\n    let big: [u8; 300000000] = [0u8; 300000000];\n    let a = N.{ k: 8u64 };\n}\n";
 
-test fn glue_site_not_known() {
+test fn glue_site_of_parts() {
     let r = run(PARTS_ONLY);
     let n = r.glue("N");
-    debug.assert(n != NONE && r.g.tok.as_slice()[n as usize] == callgraph.SITE_UNKNOWN && r.count(1402) == 0, "a glue only another glue asks for: no known site, a cycle through it is not reported");
+    debug.assert(n != NONE && r.site(n) == r.o.at(0, "e = E.B;\n}\n", 0) && r.count(1402) == 1, "a glue only another glue asks for: that glue's site, a cycle through it is reported");
     let mut src = string.String.new();
     src.push_str(REMAKE);
     src.push_str(BIG_FIRST);
