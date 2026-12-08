@@ -160,6 +160,8 @@ pub fn build_dead_sites(sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, 
 }
 
 pub struct Seen {
+    // a diagnostic was left out: a note of its chain is at a site not known
+    pub lost: bool,
     map: umap.Map,
     heads: vec.Vec<u32>,
     next: vec.Vec<u32>,
@@ -172,6 +174,7 @@ pub struct Seen {
 impl Seen {
     pub fn new() -> Seen {
         return Seen.{
+            lost: false,
             map: umap.Map.new(), heads: vec.Vec::<u32>.new(), next: vec.Vec::<u32>.new(),
             file: vec.Vec::<u32>.new(), off: vec.Vec::<u32>.new(),
             r1: vec.Vec::<u64>.new(), r2: vec.Vec::<u64>.new(),
@@ -378,6 +381,15 @@ fn held_text(out: &mut vec.Vec<u8>, lp: &mir_locks.LockProg, sg: &sigs.Sigs, ds:
         let b = lp.part_text_lo.as_slice()[pi + 1] as usize;
         out.extend_from_slice(&lp.part_text_bytes.as_slice()[a..b]);
     }
+}
+
+// Whether a note of the chain `edges` (each called by `callers`) would be at a site not known
+// (`callgraph.SITE_UNKNOWN`): stage0 knows it, so no note stands for it.
+pub fn site_lost(g: &cg_meta_st.RankGraph, edges: &[u32], callers: &[u32]) -> bool {
+    for j in 0..edges.len() {
+        if has_non_builtin_decl(g, callers[j]) && g.ag.site.as_slice()[edges[j] as usize] == callgraph.SITE_UNKNOWN { return true; }
+    }
+    return false;
 }
 
 pub fn emit_report(d: &mut diag.Diags, g: &cg_meta_st.RankGraph, lp: &mir_locks.LockProg, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, at_node: u32, primary: (u32, u32, u32), has_inner: bool, lock_ty: u32, rank: u64, held: &HeldLock, edges: &[u32], callers: &[u32], join: bool, case_name: &str) {

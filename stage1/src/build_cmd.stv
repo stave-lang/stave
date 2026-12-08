@@ -801,18 +801,24 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 }
             }
             let after_fx = d.order(ft.rank.as_slice());
+            let mut rank_lost = false;
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx != recursion.FX_STOP && lir_state == lw.S_OK && !d.has_errors(after_fx.as_slice()) && !body_err {
                 match &mut bk_opt {
-                    Option.Some(b) => { ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, b, &ek, &m, &dg, x86); }
+                    Option.Some(b) => { rank_lost = ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, b, &ek, &m, &dg, x86); }
                     Option.None => {
                         match &mut lo_opt {
-                            Option.Some(lo) => { ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &mut lo.bk, &ek, &m, &dg, x86); }
+                            Option.Some(lo) => { rank_lost = ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &mut lo.bk, &ek, &m, &dg, x86); }
                             Option.None => {}
                         }
                     }
                 }
             }
             let after_ranks = d.order(ft.rank.as_slice());
+            // a lock-rank diagnostic left out for a note at a site not known: no answer
+            if rank_lost && lir_state == lw.S_OK {
+                lir_state = lw.S_REFUSED;
+                lir_msg.extend_from_slice(mem.str_bytes(ranks.UNKNOWN_SITE));
+            }
             // a call with no edge to its callee: the deny, contract, and recursion checks read a
             // graph that may lack what that callee reaches, so no answer without an error (the
             // rank check resolves calls itself and has run)

@@ -662,6 +662,15 @@ test fn a_chain_of_distinct_generics_is_checked() {
     debug.assert(dc.code == fmt_cmd.EXIT_OK && dc.err.len() == 0, "a chain of 70 distinct drops: check accepts it");
 }
 
+test fn a_rank_note_at_an_unknown_site_refuses() {
+    // two types as written that the instance makes one: the drop's site on the lock-rank path is
+    // stage0's numbering
+    let src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let g = LO.lock();\n    }\n}\nfn hold<T>(x: T) {\n    let b: Option<(T, u8)> = Option.Some((x, 1u8));\n    let a: Option<(N, u8)> = Option.None;\n}\nfn main() {\n    let h = HI.lock();\n    hold::<N>(N.{ k: 0u32 });\n}\n";
+    let line = "stage1: not supported: a lock-rank path through a call or drop whose site is not known\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses: no E1405 with a note stage0 does not print");
+}
+
 test fn a_deny_path_through_an_unknown_site_refuses() {
     // two types as written that the instance makes one: the glue's site is stage0's numbering
     let src = "import std.vec;\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let mut v = vec.Vec::<u32>.new();\n        v.push(self.k);\n    }\n}\nfn hold<T>() {\n    let b: Option<(T, u8)> = Option.None;\n    let a: Option<(N, u8)> = Option.None;\n}\nfn take() -> u32 without(alloc) {\n    hold::<N>();\n    return 1u32;\n}\nfn main() {\n    let r = take();\n}\n";
