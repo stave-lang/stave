@@ -1075,6 +1075,18 @@ impl tc_rows.Typeck {
                     self.fx.call.as_mut_slice()[c as usize] = x;
                     return true;
                 }
+                if st == S_VAL && fv != UNK && fv != NONE && !is_lit(fv) {
+                    // a value of another type called: E0201 `not-callable` with its type, at the
+                    // name the `(` follows, the arguments checked without a context
+                    let ctok = self.callee_tok(t, tree, r, head, p);
+                    self.report_span(201, tc_rows.C_NOT_CALLABLE, ctok, ctok, r as% u32, fv, NONE, NONE);
+                    self.set_chain(r, S_VAL, ERR);
+                    if close == p + 1 {
+                        p = close + 1;
+                        continue;
+                    }
+                    return self.err_args(tree, r, c, close);
+                }
                 if st == S_OLD {
                     if close == p + 1 || c == NONE || kind(tree, c as usize) != K_ARGS { return self.chain_lost(r); }
                     self.set_chain(r, S_VAL, UNK);

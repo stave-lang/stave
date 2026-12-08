@@ -213,7 +213,13 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.begin(201, "not-callable");
             let (_, s0, z0) = node_span(tree, lx, set, t, n);
             d.arg("operand", &set.file(f as usize)[s0 as usize..(s0 + z0) as usize]);
-            d.arg("found", mem.str_bytes("_"));
+            let a = g.a.as_slice()[k];
+            if a == NONE {
+                d.arg("found", mem.str_bytes("_"));
+            } else {
+                ty_text(&mut buf, sg, ds, nm, sc, a);
+                d.arg("found", buf.as_slice());
+            }
         } else if code == 201 && case == tc_rows.C_TYPE_ARGS {
             // the operand: a built-in method's name (its token in x), else the span's text
             d.begin(201, "type-args");

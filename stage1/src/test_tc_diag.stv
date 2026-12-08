@@ -581,6 +581,19 @@ test fn type_name_heads_no_value() {
     debug.assert(d.len() == 9, "one report each (with `S::<u8>`'s own count), none for the found method");
 }
 
+// A value of a type other than a fn type called: E0201 `not-callable` with the value's type, at
+// the name the `(` follows; the call is of the error type, so nothing more follows from it.
+test fn value_of_another_type_called() {
+    let (d, _) = check("const K: u32 = 1;\nfn f<T>(w: u32, x: T, p: (u8, u8)) -> u32 {\n    let a = w(2u32);\n    let b = K(w);\n    let c = x(1u32);\n    let e = p(w) + 1;\n    return 0;\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`w(2u32)` of type `u32` cannot be called\n"), "a local");
+    debug.assert(test_kit.has(ms, "`K(w)` of type `u32` cannot be called\n"), "a const");
+    debug.assert(test_kit.has(ms, "`x(1u32)` of type `T` cannot be called\n"), "a type param's value");
+    debug.assert(test_kit.has(ms, "`p(w)` of type `(u8, u8)` cannot be called\n"), "a tuple");
+    debug.assert(d.len() == 4, "one report each");
+}
+
 // A tuple variant called with `()` under a context of the error type is E0201 `arity`, as under
 // any other context.
 test fn variant_without_payload_under_error_context() {
