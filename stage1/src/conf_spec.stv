@@ -80,7 +80,7 @@ fn name_of(p: &str) -> string.String {
 }
 
 // The entries of a directory in name (byte) order: names, and whether each is a directory or a
-// file (symlinks followed).
+// file (symlinks followed: `walk` drops links itself).
 struct Entries {
     names: ragged.Ragged<u8>,
     dir: vec.Vec<bool>,
@@ -120,6 +120,17 @@ pub fn discover(root: &str) -> Result<vec.Vec<Case>, io.Error> {
     return Result.Ok(sorted);
 }
 
+fn is_link(path: &str) -> bool {
+    return match io.read_link(path) {
+        Result.Ok(t) => t.is_some(),
+        // only a link has a target that is not UTF-8
+        Result.Err(e) => match e {
+            io.Error.InvalidData => true,
+            _ => false,
+        },
+    };
+}
+
 rec fn walk(dir: &str, rel: &str, out: &mut vec.Vec<Case>) -> Result<(), io.Error> {
     let es = sorted_entries(dir)?;
     for k in 0..es.names.rows() {
@@ -128,6 +139,9 @@ rec fn walk(dir: &str, rel: &str, out: &mut vec.Vec<Case>) -> Result<(), io.Erro
         let name = text.string_of(nb);
         let path = paths.join(dir, name.as_str());
         let r = if mem.str_bytes(rel).len() == 0 then text.string_of(nb) else paths.join(rel, name.as_str());
+        // a symbolic link below the root is no test, as in stage0's walk (a package's own files
+        // are read through links)
+        if is_link(path.as_str()) { continue; }
         if es.dir.as_slice()[k] {
             let m = paths.join(path.as_str(), "stave.toml");
             if files.is_file(m.as_str()) {

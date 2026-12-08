@@ -202,7 +202,7 @@ directly; `stave test` stays stage0's): stdout, the conformance and `test fn` re
 codes are [cli.md](cli.md) `stave test`'s, byte for byte, wherever stage1 compiles a test as stage0
 does. First the conformance runner over PATH
 ([conformance-annotations.md](conformance-annotations.md), every annotation and `expected.*`
-file): stage0's discovery, malformed rules and messages, pass rules, and report lines, with
+file): stage0's discovery (a symbolic link below the root is no test), malformed rules and messages, pass rules, and report lines, with
 stage1 building each test (`stage1 build`, `stage1 check` under `CHECK-ONLY`, lexing and parsing
 alone under `PARSE-ONLY`), debug unless `ARGS --release`, for its `TARGET`s or else `--target` or
 the host baseline, and running a run test's binary from memory in the test's base directory.
