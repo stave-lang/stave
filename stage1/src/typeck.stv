@@ -284,8 +284,8 @@ impl tc_rows.Typeck {
     }
 
     // An `[e; n]` count without a value: the evaluation's deferred diagnostic, unless the check
-    // reported a diagnostic inside the count or met a form where stage0 may report one there;
-    // the body has an error either way.
+    // reported a diagnostic inside the count, left a node of it without a type, or met a form
+    // where stage0 may report one there; the body has an error either way.
     fn count_ends(&mut self, sg: &mut sigs.Sigs, tree: &ast.Ast, d: u32) {
         for j in 0..self.rc_row.len() {
             let c = self.rc_row.as_slice()[j] as usize;
@@ -293,6 +293,9 @@ impl tc_rows.Typeck {
             let lo = tree.tok.as_slice()[c];
             let hi = tree.tok_end.as_slice()[c];
             let mut typed = !self.fx.is_silent(d, self.pass);
+            for x in c - tree.size.as_slice()[c] as usize..c + 1 {
+                if self.nty.as_slice()[x] == UNK { typed = false; }
+            }
             for i in 0..self.dg.len() {
                 if !typed { break; }
                 if self.dg.d.as_slice()[i] != d || self.dg.pass.as_slice()[i] != self.pass { continue; }

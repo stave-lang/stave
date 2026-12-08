@@ -131,3 +131,20 @@ test fn a_called_value_at_its_callee_token() {
     debug.assert(seen == 63, "a name head at its name; a parenthesized, field, or `if` head at its `)`; the initializer's E0904 first");
     debug.assert(d.len() == 6, "one report each");
 }
+
+// A generic variant called or struct literal whose arguments neither the wanted type nor a
+// turbofish decide: E0904 "an expression outside the const-expr forms" deferred at it, reported
+// where the checker found nothing (`?` after the call); a body count with a node the check left
+// without a type keeps its error without it.
+test fn arguments_no_context_decides() {
+    let (d, tc, o) = run("const K: u32 = Option.Some(1u32)?;\nstatic S: u32 = (Option.Some(2u32)?, 1u32).1;\nconst L: u32 = Option.Some(3u32);\nfn f() -> u32 {\n    let a = [0u8; 1usize + Option.Some(1usize)?];\n    return 0;\n}\nfn main() {}\n");
+    let text = "const-expr contains an expression outside the const-expr forms";
+    let mut at = 0u32;
+    for i in 0..d.len() {
+        let s = d.start.as_slice()[i];
+        if s == o.at(0, "Option.Some(1u32)?", 0) { at = at | 1; }
+        if s == o.at(0, "Option.Some(2u32)?", 0) { at = at | 2; }
+    }
+    debug.assert(with_message(&d, text) == 2 && at == 3, "at the call in each initializer");
+    debug.assert(test_static_sync.has_error(&tc, &o, "L") && test_static_sync.has_error(&tc, &o, "f"), "the mismatch and the untyped count keep their errors");
+}

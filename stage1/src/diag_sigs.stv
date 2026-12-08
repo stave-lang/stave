@@ -533,7 +533,7 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             d.arg("bytes", buf.as_slice());
         } else if code == consteval.EV_FORM {
             d.begin(eval_code(code), "");
-            d.arg("what", mem.str_bytes(if x == consteval.W_CALL then "a call" else if x == consteval.W_LOOP then "a loop" else "a non-const item"));
+            d.arg("what", mem.str_bytes(if x == consteval.W_CALL then "a call" else if x == consteval.W_LOOP then "a loop" else if x == consteval.W_OUTSIDE then "an expression outside the const-expr forms" else "a non-const item"));
         } else if code == consteval.EV_DEPTH {
             d.begin(eval_code(code), "depth");
         } else if code == consteval.EV_GENERIC {
