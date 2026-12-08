@@ -685,17 +685,24 @@ pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules
 }
 
 // Builds the whole-program call graph including built-in package bodies for the effect pass.
-// A call of a built-in generic whose arguments are types the table lacks has them made in sg's
-// table (appended: no type the checker gave changes), and the program is read again, until no
-// such call makes a type. Called once the checker's tables have been read for its dumps.
-pub fn build_all(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool) -> Graph {
+// A call of a generic whose arguments are types the table lacks, or a drop in an instance of a
+// type the table lacks, has them made in sg's table (appended: no type the checker gave changes)
+// with their kinds and parts in bk and tc, and the program is read again, until no such call or
+// drop makes a type or `MAKE_ROUNDS` reads. Called once the checker's tables have been read for
+// its dumps.
+pub fn build_all(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool) -> Graph {
     let mut round: u32 = 0;
     loop {
-        let (g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, x86, true);
+        let (g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, true);
         if mk.r.len() == 0 || round == MAKE_ROUNDS { return g; }
         let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
         let n0 = tab.len();
-        make_wanted(sg, ds, fl, md, nm, t, cut, tree, tc, bk, &mut tab, &mk);
+        make_wanted(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, &mut tab, &mk);
+        let mut made = vec.Vec::<u32>.new();
+        for k in n0..tab.len() {
+            made.push(k as% u32);
+        }
+        bkinds.extend(bk, &mut tc.tq, sg, &mut tab, ds, md, made.as_slice());
         let grew = tab.len() > n0;
         mem.swap(&mut sg.cx.tab, &mut tab);
         if !grew { return g; }
@@ -703,8 +710,8 @@ pub fn build_all(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: 
     }
 }
 
-// Makes in tab the arguments of each call of mk, read in its instance (sg's own table is not
-// read: tab is the program's, taken out of it meanwhile).
+// Makes in tab the arguments of each call of mk and each type of mk, read in its instance (sg's
+// own table is not read: tab is the program's, taken out of it meanwhile).
 fn make_wanted(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, tab: &mut types.Table, mk: &Wants) {
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
     let mut st = inst.St.new(tab.len(), ds);
@@ -712,7 +719,12 @@ fn make_wanted(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modul
         let lo = mk.lo.as_slice()[i] as usize;
         let hi = mk.lo.as_slice()[i + 1] as usize;
         st.enter(&mk.w.as_slice()[lo..hi]);
-        let _ = inst.callee_args_in(&ix, tab, &mut st, mk.r.as_slice()[i] as usize, mk.c.as_slice()[i], mk.recv.as_slice()[i]);
+        let c = mk.c.as_slice()[i];
+        if c == NONE {
+            let _ = ix.sub_in(tab, &mut st, mk.r.as_slice()[i]);
+        } else {
+            let _ = inst.callee_args_in(&ix, tab, &mut st, mk.r.as_slice()[i] as usize, c, mk.recv.as_slice()[i]);
+        }
     }
 }
 
@@ -848,6 +860,14 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         let was = st.drops.drop_of.as_slice()[h as usize];
         st.drops.drop_of.as_mut_slice()[h as usize] = if was == NONE then n as% u32 else TWO;
     }
+    // a generic impl's `drop` has no node: a type with one resolves every instance's impl, also
+    // when a plain impl of another instance has a node
+    for d in 0..nd {
+        if drop_tr == NONE || ds.kind.as_slice()[d] != decls.DK_IMPL || ds.impl_trait.as_slice()[d] != drop_tr { continue; }
+        let h = ds.impl_head.as_slice()[d];
+        let (_, own) = x.gens(d as% u32);
+        if h != NONE && own > 0 { st.drops.drop_of.as_mut_slice()[h as usize] = TWO; }
+    }
     if !cg_drops.std_drops_plain(ds, sg, &x.ix, drop_tr) { g.unknown(W_STD); }
     // the target rows of each decl, in token order
     let nr = tc.fx.rows();
@@ -924,14 +944,20 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
 // The drops of fn node n's body (target rows `rows`; `sure`: stage0's answer for the body is
 // this one; an instance's types substituted): an edge from each owner to the glue of each type it
 // may drop, at its first site outside the arms the instance never runs (a type dropped only there
-// still has its glue), and the first site of each glue no earlier body asked for (an instance's,
-// read after every fn: not known). A drop of a type not known leaves its owner open and every
-// later first site unknown. Two types as written that an instance makes one: stage0 takes the
+// still has its glue), and the first site of each glue no earlier body or glue asked for. A drop
+// of a type not known leaves its owner open and every later first site unknown. Two types as written that an instance makes one: stage0 takes the
 // site of the one it numbers first, not known here.
 fn body_drops(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32], sure: bool) {
     let d = g.decl.as_slice()[n as usize];
     let dx = x.drops_in();
+    st.drops.missing.clear();
     let unk = cg_drops.collect_body_drops(&dx, &mut st.drops, &mut st.ix, &st.ranges, g.open.as_mut_slice(), d, n, rows);
+    if x.whole_builtins {
+        for i in 0..st.drops.missing.len() {
+            let gty = st.drops.missing.as_slice()[i];
+            want(st, gty as usize, NONE, false);
+        }
+    }
     for i in 0..st.drops.grp_own.len() {
         let o = st.drops.grp_own.as_slice()[i];
         let ty = st.drops.grp_ty.as_slice()[i];
@@ -942,7 +968,7 @@ fn body_drops(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32], sure: bo
             push_edge(st, o, gn, site, false);
         }
         if st.drops.gsite.as_slice()[ty as usize] == NONE {
-            st.drops.gsite.as_mut_slice()[ty as usize] = if sure && !st.drops.poison && !st.phase2 then first else SITE_UNKNOWN;
+            st.drops.gsite.as_mut_slice()[ty as usize] = if sure && !st.drops.poison then first else SITE_UNKNOWN;
         }
     }
     if unk { st.drops.poison = true; }
@@ -999,6 +1025,8 @@ fn expand_glue(x: &In, g: &mut Graph, st: &mut St, gn: u32) {
     for k in 0..nparts {
         let p = st.drops.part_tys.as_slice()[k];
         let pg = glue_node(g, st, p);
+        // a part's glue first asked for here has this glue's site
+        if st.drops.gsite.as_slice()[p as usize] == NONE { st.drops.gsite.as_mut_slice()[p as usize] = site; }
         push_edge(st, gn, pg, site, false);
     }
     g.open.as_mut_slice()[i] = !plan.ok || plan.std_code;
@@ -1016,8 +1044,8 @@ fn drop_inst(x: &In, g: &mut Graph, st: &mut St, ty: u32) -> u32 {
 }
 
 // The node of the `drop` method of the user `Drop` impl user type ty is an instance of, for a
-// type whose impl has no node of its own (`DropSt.drop_of`): a generic impl's instance for ty's
-// arguments, or of two impls of one type the one ty is an instance of. NONE when not known.
+// type with a generic impl or two impls (`DropSt.drop_of`): a generic impl's instance for ty's
+// arguments, or a plain impl's node. NONE when not known.
 fn user_drop_inst(x: &In, g: &mut Graph, st: &mut St, ty: u32) -> u32 {
     let mut out = vec.Vec::<u32>.new();
     let m = inst.drop_method_of(&x.ix, &x.sg.cx.tab, &mut st.ix, ty, PK_USER, &mut out);
@@ -2148,8 +2176,10 @@ fn call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u32,
     let (par, own) = x.gens(c);
     if par + own > 0 && !inst.callee_args(&x.ix, &x.sg.cx.tab, &mut st.ix, r, c, recv) {
         // an instance of a user generic not made here (its arguments are no type of the table,
-        // as on a chain of growing types): stage0 may cut its graph short
+        // as on a chain of growing types): stage0 may cut its graph short; `build_all` makes the
+        // arguments for the next read, within its rounds
         if x.pkg_kind(c) == PK_USER {
+            if x.whole_builtins && !dead { want(st, r, c, recv); }
             g.unknown(W_DEEP);
         } else {
             if x.whole_builtins && !dead { want(st, r, c, recv); }
@@ -2264,7 +2294,7 @@ fn target(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u3
 }
 
 // Notes call target row r of callee c for `build_all` to make its arguments, read in the
-// instance being read.
+// instance being read; c NONE: type r as written.
 fn want(st: &mut St, r: usize, c: u32, recv: bool) {
     st.mk.r.push(r as% u32);
     st.mk.c.push(c);

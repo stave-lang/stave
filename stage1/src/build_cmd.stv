@@ -747,7 +747,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         Option.Some(c) => {
             let st = stmts.build(&nm, &toks, &cut, &tree);
             let cp = captures.build(&sg, &ds, set, &toks, &cut, &tree, c);
-            let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
+            let mut bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
             // stage0's checker reports these: every later pass reads the bodies' error flags
             unsafety.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk);
             callrules.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk, x86);
@@ -772,7 +772,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 no_borrowck_line = true;
             }
             // after the dumps of the checker's tables are taken: the graph may make types
-            let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+            let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
             rec_fx = recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
             let mut lo_opt: Option<lw.Lower> = Option.None;
             let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
