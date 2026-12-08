@@ -1,4 +1,4 @@
-// The derived-trait bounds (`flat_bounds`, E1407 / E1410 / E0910) of steps and written types: a
+// The bounds (`flat_bounds`, E1407 / E1410 / E0901 / E0910) of steps and written types: a
 // binding that breaks a `Flat` or `Frozen` bound at the callee's name with the param's name as
 // related span and stage0's message (the component that breaks it, its path, the reason; case
 // `self`; case `depth` past the type depth limit); a written application in a signature or a
@@ -6,7 +6,9 @@
 // param without `view` and without `Flat` left to stage0's view rule; the row rule of `std.soa`
 // before the bounds; an alias with bounded params, its own params checked first, and an alias
 // applying it; a trait's own `Self` in a signature; the error flag of a body with a report; a type
-// sharing its parts walked once per distinct part.
+// sharing its parts walked once per distinct part; any other bound (E0901 `unsatisfied`); a rule
+// the pass does not word (a view for a param without `view`): a signature's makes `build` refuse,
+// a body's leaves an error without a report.
 import diag;
 import diag_tc;
 import dump;
@@ -28,6 +30,12 @@ const CORE: &str = "pub enum Option<T: view> { Some(T), None }\npub trait Copy {
 const SOA: &str = "pub struct Soa<T: Flat> { n: usize }\nimpl<T: Flat> Soa<T> {\n    pub fn new() -> Soa<T> { return Soa.{ n: 0 }; }\n}\n";
 
 fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
+    let (d, tc, o, _) = run_gap(src);
+    return (d, tc, o);
+}
+
+// As `run`, with whether a signature breaks a rule the pass does not word (`build` refuses).
+fn run_gap(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out, bool) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -42,9 +50,9 @@ fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    let _ = flat_bounds.check(&mut d, &mut tc, &mut sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let gap = flat_bounds.check(&mut d, &mut tc, &mut sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
     debug.assert(!d.bad.get(), "every row builds from its template");
-    return (d, tc, o);
+    return (d, tc, o, gap);
 }
 
 // The message of the row of d at offset off with code c (empty: none).
@@ -132,6 +140,32 @@ test fn bounded_alias_and_trait_self() {
     debug.assert(says(&d, 1407, o.at(0, "N<Raw>", 0), raw, wt), "through an alias applying the bounded one");
     debug.assert(says(&d, 1407, o.at(0, "F<Raw>", 0), raw, o.at(0, "T: Flat> = (T", 0)), "the alias's own param as related span");
     debug.assert(says(&d, 1407, o.at(0, "W<Self>", 0), "`Self` is not `Flat`: it is a generic parameter without a `Flat` bound", wt), "a trait's own `Self`");
+}
+
+test fn unsatisfied_bounds() {
+    let (d, tc, o, gap) = run_gap("trait K {}\nimpl K for u32 {}\nstruct W<T: K> { pub v: T }\nfn need<T: Copy + K>(x: T) {}\ntype M<T: K> = Option<T>;\ntype N<T> = M<T>;\nstruct S { pub a: u8 }\nfn f(a: W<u8>, b: N<S>, c: W<u32>) {\n    need(S.{ a: 1 });\n    need(2u32);\n}\nfn main() {}\n");
+    let r = test_spawn_scope.rows(&d);
+    debug.assert(r.len() == 8 && !gap, "a written type, an alias applying a bounded one, both bounds of a call; all worded");
+    let wk = o.at(0, "T: K> { pub v", 0);
+    debug.assert(says(&d, 901, o.at(0, "W<u8>", 0), "`u8` does not implement `K`", wk), "the trait without a path, the param's name as related span");
+    debug.assert(says(&d, 901, o.at(0, "N<S>", 0), "`S` does not implement `K`", o.at(0, "T: K> = Option", 0)), "the deferred site of the alias the target applies");
+    let at = o.at(0, "need(S", 0);
+    let mut both: u32 = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 901 && d.start.as_slice()[i] == at { both = both + 1; }
+    }
+    debug.assert(both == 2 && says(&d, 901, at, "`S` does not implement `Copy`", o.at(0, "T: Copy + K", 0)), "each bound the binding breaks, at the callee's name");
+    debug.assert(test_unsafety.flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "a body with a report has an error");
+}
+
+test fn unworded_rules_refuse() {
+    let (d, _, _, gap) = run_gap("struct P<T> { pub v: T }\nfn g(x: Option<P<&u8>>) {}\nfn main() {}\n");
+    debug.assert(d.len() == 0 && gap, "a view for a param without `view` in a signature: no report, `build` refuses");
+    let (d2, tc2, o2, gap2) = run_gap("struct P<T> { pub v: T }\nfn h() {\n    let x: Option<P<&u8>> = Option.None;\n}\nfn main() {}\n");
+    debug.assert(d2.len() == 0 && !gap2, "in a body: no report and no signature gap");
+    debug.assert(test_unsafety.flags(&tc2, &o2, "h") & tc_facts.B_ERROR != 0, "the body has an error without a report");
+    let (d3, _, _, gap3) = run_gap("struct P<T: view> { pub v: T }\nfn g(x: Option<P<&u8>>) {}\nfn main() {}\n");
+    debug.assert(d3.len() == 0 && !gap3, "a `view` param takes the view");
 }
 
 // 2^40 leaves, 41 distinct types: each binding's walks visit a distinct type once.
