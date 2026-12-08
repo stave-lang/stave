@@ -213,9 +213,10 @@ compiler); any other flag fails the test (`harness: ARGS ...`). `RESOURCE-LIMIT`
 `INTERP-REPORT` have no effect, as in `stave test`. A test is `ok` only when stage1 has checked
 everything stage0's verdict rests on, and `not run` only for a gap of stage1 itself. The runner's
 `check` (`CHECK-ONLY`) refuses where `build` does: a body the type checker marked bad without its
-diagnostic (`typeck`) or one MIR building cannot judge (`mir`). stage1 knows such a gap only in a
-run without errors; a run with errors is judged on its diagnostics, a code stage1 lacks failing
-the test (`missing: ...`). A build stage1
+diagnostic (`typeck`) or one MIR building cannot judge (`mir`). A body marked bad with no error
+diagnostic in its source is a `typeck` gap whether or not the run has other errors: the runner's
+build or check then refuses even with errors (its diagnostics still observed), where the command
+line exits 1. A build stage1
 refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this program: ... ``
 (exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage
 and is judged as stage0 judges its own refused builds: the codes of the stages before it

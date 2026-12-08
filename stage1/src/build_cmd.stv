@@ -287,6 +287,43 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
 
 // Scans built/refused MIR bodies, returning first `(S_INTERNAL, S_UNSUPPORTED, S_UNKNOWN)`
 // indices (`mir.NONE` if absent).
+// Whether a body the type checker marked bad (`B_ERROR`) has no error among rows in its source:
+// stage0 reports an error there that stage1 does not word yet. With no error at all, any bad body.
+fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> bool {
+    let mut ef = vec.Vec::<u32>.new();
+    let mut es = vec.Vec::<u32>.new();
+    for k in 0..rows.len() {
+        let i = rows[k] as usize;
+        if d.severity(i) == 0 && d.file.as_slice()[i] != idx.NONE {
+            ef.push(d.file.as_slice()[i]);
+            es.push(d.start.as_slice()[i]);
+        }
+    }
+    let nb = c.fx.body.len();
+    for k in 0..nb {
+        if !effects_ir.decl_has_error(c, k as% u32) { continue; }
+        // the decl's node, as the type checker finds it: its item's base plus its own offset
+        let it = if k < ds.item.len() then ds.item.as_slice()[k] else idx.NONE;
+        let rel = if k < ds.node.len() then ds.node.as_slice()[k] else idx.NONE;
+        if it == idx.NONE || rel == idx.NONE { return true; }
+        let g = tree.item_node.as_slice()[it as usize] as usize + rel as usize;
+        if g >= tree.tok.len() { return true; }
+        let first = g - tree.size.as_slice()[g] as usize;
+        let t0 = tree.tok.as_slice()[first];
+        let t1 = tree.tok_end.as_slice()[g];
+        if t1 <= t0 { return true; }
+        let (f, lo, _) = modules.tok_span(lx, set, toks, t0);
+        let (_, s1, z1) = modules.tok_span(lx, set, toks, t1 - 1);
+        let hi = s1 + z1;
+        let mut said = false;
+        for j in 0..ef.len() {
+            if ef.as_slice()[j] == f && es.as_slice()[j] >= lo && es.as_slice()[j] < hi { said = true; }
+        }
+        if !said { return true; }
+    }
+    return false;
+}
+
 pub fn mir_scan(m: &mir.Mir) -> (u32, u32, u32) {
     let mut ice = mir.NONE;
     let mut unsup = mir.NONE;
@@ -569,7 +606,15 @@ pub fn resolve_status(
         err_buf.extend_from_slice(ir_err);
         return fmt_cmd.EXIT_BUG;
     }
-    if has_errs { return fmt_cmd.EXIT_USER; }
+    if has_errs {
+        // with errors only the conformance runner, whose `ok` must rest on a complete check, is
+        // told of a bad body without its diagnostic
+        if conformance && typeck_gap {
+            fmt_cmd.push_refusal(err_buf, "typeck", mem.str_bytes("a body error without its diagnostic"));
+            return fmt_cmd.EXIT_USAGE;
+        }
+        return fmt_cmd.EXIT_USER;
+    }
     // stage0 surely reports a recursion error this run does not word: refused, never accepted.
     if rec_stop {
         fmt_cmd.push_refusal(err_buf, "recursion", mem.str_bytes("a call cycle stage0 rejects, without its diagnostic"));
@@ -776,7 +821,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
-            if !borrow_unsolved && !mir_ice && !err_now && body_err { typeck_gap = true; }
+            if !borrow_unsolved && !mir_ice && body_err && unworded_body_error(&d, so_far.as_slice(), c, &ds, &tree, &lx, set, &toks) { typeck_gap = true; }
             let mut kn_opt: Option<lw_known.Known> = Option.None;
             let mut lo_opt: Option<lw.Lower> = Option.None;
             let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);

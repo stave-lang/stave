@@ -459,7 +459,26 @@ test fn the_conformance_check_refuses_the_gaps_build_refuses() {
     let mut eb = vec.Vec::<u8>.new();
     debug.assert(build_cmd.resolve_status(false, true, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "mir"), "mir S_UNKNOWN: the runner's check refuses");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, true, "", "match", true, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "with errors the diagnostics are judged");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, true, "", "match", true, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "typeck"), "with errors an unworded bad body still refuses the runner's check");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, false, false, false, true, "", "match", true, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the command line exits 1 on its errors");
+}
+
+test fn with_errors_a_bad_body_without_its_diagnostic_is_still_a_gap() {
+    // `twice` is bad with no diagnostic of its own; `main` has a worded error
+    let hidden = "struct P { pub x: u32, pub y: u32 }\nfn twice() -> P {\n    return P.{ x: 1, y: 2, x: 3 };\n}\nfn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return twice().y as% i32 - 2;\n}\n";
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str("app");
+    let plain = run_cli("app", false, "", "", hidden, &cli);
+    debug.assert(plain.code == fmt_cmd.EXIT_USER && test_kit.has(plain.err.as_slice(), "E0201"), "check: exit 1 on the errors it words");
+    cli.conformance = true;
+    let conf = run_cli("app", false, "", "", hidden, &cli);
+    let st = fmt_cmd.refused_stage(conf.err.as_slice());
+    debug.assert(conf.code == fmt_cmd.EXIT_USAGE && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck") && conf.observed.len() == 1, "the runner's check: its errors observed, refused for the unworded body");
+    // every bad body has its own error: no gap
+    let worded = "fn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return 0;\n}\n";
+    let w = run_cli("app", false, "", "", worded, &cli);
+    debug.assert(w.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(w.err.as_slice()).is_none(), "worded errors: exit 1, no refusal");
 }
 
 test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {
