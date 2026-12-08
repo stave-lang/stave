@@ -46,7 +46,8 @@ pub fn emit(arches: &[(&Arch, &[Entry])]) -> Result<String, String> {
             key_off.push(e_key.len().to_string());
             for c in &e.cells {
                 let tier = arch.tiers.iter().position(|t| *t == c.tier);
-                let tier = tier.ok_or_else(|| format!("{}: {}: unknown tier `{}`", arch.table, e.op, c.tier))?;
+                let tier =
+                    tier.ok_or_else(|| format!("{}: {}: unknown tier `{}`", arch.table, e.op, c.tier))?;
                 c_tier.push((tier + tier_base).to_string());
                 c_feat.push(match &c.feature {
                     Some(f) => id(&mut feats, f).to_string(),
@@ -72,9 +73,14 @@ pub fn emit(arches: &[(&Arch, &[Entry])]) -> Result<String, String> {
     o += "// The SIMD lowering classes (stave-target `lowering`), entries in table order, x86 first: entry\n";
     o += "// i is op CL_OP name CL_E_OP[i], form CL_E_FORM[i] (0 none, 1 `const`, 2 `vector`), keys CL_KEY\n";
     o += "// names CL_E_KEY[CL_E_KEY_OFF[i]..CL_E_KEY_OFF[i + 1]], cells CL_E_CELL_OFF[i]..CL_E_CELL_OFF[i + 1].\n";
-    let tiers: Vec<String> =
-        arches.iter().flat_map(|(a, _)| a.tiers.iter()).enumerate().map(|(i, t)| format!("{i} {t}")).collect();
-    let _ = writeln!(o, "// A cell: its tier CL_C_TIER ({}), the feature it needs beyond the", tiers.join(", "));
+    let tiers: Vec<String> = arches
+        .iter()
+        .flat_map(|(a, _)| a.tiers.iter())
+        .enumerate()
+        .map(|(i, t)| format!("{i} {t}"))
+        .collect();
+    let _ =
+        writeln!(o, "// A cell: its tier CL_C_TIER ({}), the feature it needs beyond the", tiers.join(", "));
     o += "// tier's floor CL_C_FEAT (a CL_FEAT name; 255: none, the tier's baseline cell), its class\n";
     o += "// CL_C_CLASS (0 N, 1 M, 2 U); per tier the baseline cell first, then the others in order.\n\n";
     let _ = writeln!(o, "pub const CL_X86_START: usize = {};", starts.first().copied().unwrap_or(0));
@@ -133,11 +139,12 @@ mod tests {
     fn rows_in_table_order() {
         let x = [
             entry("vec.add", "", &["i8", "f32"], vec![cell("v2", None, 'N'), cell("v3", None, 'N')]),
-            entry("vec.shl", "const", &["i16"], vec![
-                cell("v2", None, 'M'),
-                cell("v3", None, 'U'),
-                cell("v3", Some("fma"), 'N'),
-            ]),
+            entry(
+                "vec.shl",
+                "const",
+                &["i16"],
+                vec![cell("v2", None, 'M'), cell("v3", None, 'U'), cell("v3", Some("fma"), 'N')],
+            ),
         ];
         let a = [entry("vec.add", "vector", &["f32"], vec![cell("neon", Some("sve"), 'M')])];
         let out = emit(&[(&X, &x), (&A, &a)]).unwrap();
