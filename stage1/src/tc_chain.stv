@@ -989,6 +989,18 @@ impl tc_rows.Typeck {
                     self.acc.as_mut_slice()[c as usize] = ERR_CALL;
                     return true;
                 }
+                let st0 = self.chain.as_slice()[r];
+                let av = if st0 == S_VAL then self.resolve_acc_e(r) else UNK;
+                if st0 == S_FN || (av != UNK && av != NONE && !is_lit(av)) {
+                    // a literal of a fn item or of a value: E0201 `not-value` at the chain, its
+                    // fields checked without a context
+                    self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
+                    self.set_chain(r, S_VAL, ERR);
+                    self.pos.as_mut_slice()[r] = close + 1;
+                    self.pend.as_mut_slice()[r] = P_STRUCT;
+                    self.acc.as_mut_slice()[c as usize] = ERR_CALL;
+                    return true;
+                }
                 let ch = if close + 1 == end then self.hint.as_slice()[r] else NONE;
                 let (d0, b0, closed) = self.lit_binds(sg, ds, nm, t, tree, r, c as usize, ch);
                 let mut x = NONE;

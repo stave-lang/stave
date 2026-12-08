@@ -611,6 +611,18 @@ test fn field_given_twice_in_a_literal() {
     debug.assert(n == 3 && u == 1, "one E0105 per repeated name, the unknown name E0208");
 }
 
+// A struct literal after a fn item or a value is E0201 `not-value` at the chain, its fields
+// checked without a context.
+test fn literal_of_no_type() {
+    let (d, _) = check("const C: u32 = 1;\nfn g() -> u32 { return 1; }\nfn f(y: u32) {\n    let a = g.{ a: 1 };\n    let b = C.{ a: 1 };\n    let c = y.{ a: 1 };\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`g.{ a: 1 }` is not a value\n"), "a fn item");
+    debug.assert(test_kit.has(ms, "`C.{ a: 1 }` is not a value\n"), "a const");
+    debug.assert(test_kit.has(ms, "`y.{ a: 1 }` is not a value\n"), "a local");
+    debug.assert(d.len() == 3, "one report each");
+}
+
 // A tuple variant called with `()` under a context of the error type is E0201 `arity`, as under
 // any other context.
 test fn variant_without_payload_under_error_context() {
