@@ -19,8 +19,36 @@
 #                                              `stave test` on every directory of
 #                                              tests/conformance, held to the known differences
 #                                              of tools/ci-step/stage1-corpus-known.txt)
+#   sh tools/ci-step/stage1-run-test-gate.sh known-of DIR OUT0 EXIT0 OUT1 EXIT1
+#                                             (the known-difference lines of one directory's two
+#                                             reports, as mode `corpus` makes them)
 set -eu
 MODE="${1:-gate}"
+
+# known_of DIR OUT0 EXIT0 OUT1 EXIT1: the known-difference lines of directory DIR, whose reports
+# by stage0 and stage1 are OUT0 and OUT1 with exit statuses EXIT0 and EXIT1: `DIR: <result>` for
+# each test whose whole result (its first line and every detail line, joined by ` | `) differs,
+# and `DIR: summary: <stage1's conformance line> (exit EXIT1)` when the summary line or the exit
+# status differs. Both report tests in name order, so the i-th results are the same test's.
+# Status 1: the two reports list a different number of tests.
+known_of() {
+  # one line per result: its first line, then each detail line without its indent
+  blocks='/^conformance: / { next } /^    / { b = b " | " substr($0, 5); next } { if (b != "") print b; b = $0 } END { if (b != "") print b }'
+  awk "$blocks" "$2" >"$2.blocks"
+  awk "$blocks" "$4" >"$4.blocks"
+  awk -v dir="$1" 'NR == FNR { h[FNR] = $0; next } h[FNR] != $0 { print dir ": " $0 }' "$2.blocks" "$4.blocks"
+  s0=$(grep '^conformance: ' "$2" || true)
+  s1=$(grep '^conformance: ' "$4" || true)
+  if [ "$s0" != "$s1" ] || [ "$3" != "$5" ]; then echo "$1: summary: $s1 (exit $5)"; fi
+  [ "$(wc -l <"$2.blocks")" = "$(wc -l <"$4.blocks")" ]
+}
+
+if [ "$MODE" = known-of ]; then
+  shift
+  known_of "$@"
+  exit
+fi
+
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 OUT="$ROOT/target/stage1-run-test-gate"
@@ -180,38 +208,38 @@ same() {
 
 if [ "$MODE" = corpus ]; then
   # Every directory of the conformance corpus (`_selftest` too, as a suite root of its own), by
-  # result line: a test's first line (`ok`, `FAILED`, `MALFORMED`, `not run`) in stage1's report
-  # that differs from stage0's must be in KNOWN, and every line of KNOWN must still differ. KNOWN
-  # only shrinks: STAVE_BLESS=1 rewrites it, never past its `cap`.
+  # test: each line `known_of` gives must be in KNOWN, and every line of KNOWN must still be given.
+  # KNOWN only shrinks: STAVE_BLESS=1 rewrites it, never past its `cap`, which it must have.
   KNOWN="$ROOT/tools/ci-step/stage1-corpus-known.txt"
+  cap=$(sed -n 's/^cap //p' "$KNOWN")
+  case "$cap" in
+    '' | *[!0-9]*)
+      echo "stage1-corpus-diff: $KNOWN has no \`cap N\` line" >&2
+      exit 1
+      ;;
+  esac
   LIMIT=1800
   : >"$OUT/known.now"
   for t in "$ROOT"/tests/conformance/*/; do
     b="$(basename "$t")"
     start=$(date +%s)
     pair "corpus-$b" "$ROOT" test "tests/conformance/$b"
-    grep -v -e '^    ' -e '^conformance: ' "$d/out0" >"$d/heads0" || true
-    grep -v -e '^    ' -e '^conformance: ' "$d/out1" >"$d/heads1" || true
-    if [ "$(wc -l <"$d/heads0")" != "$(wc -l <"$d/heads1")" ]; then
+    if ! known_of "$b" "$d/out0" "$r0" "$d/out1" "$r1" >>"$OUT/known.now"; then
       echo "stage1-corpus-diff: $b: stage0 and stage1 report different tests (exit $r0, $r1)"
-      diff "$d/heads0" "$d/heads1" | head -n 20 || true
       fail=1
     fi
-    # tests are reported in name order by both: the i-th lines are the same test's
-    awk -v dir="$b" 'NR == FNR { h[FNR] = $0; next } h[FNR] != $0 { print dir ": " $0 }' "$d/heads0" "$d/heads1" >>"$OUT/known.now"
     echo "stage1-corpus-diff: $b ($(($(date +%s) - start)) s): $(tail -n 1 "$d/out1")"
   done
   grep -v -e '^#' -e '^cap ' "$KNOWN" >"$OUT/known.old" || true
-  cap=$(sed -n 's/^cap //p' "$KNOWN")
   now=$(wc -l <"$OUT/known.now")
   if [ -n "${STAVE_BLESS:-}" ]; then
     if [ "$fail" != 0 ] || [ "$now" -gt "$cap" ]; then
-      echo "stage1-corpus-diff: not blessed: $now differing tests, cap $cap, or the reports list different tests" >&2
+      echo "stage1-corpus-diff: not blessed: $now known lines, cap $cap, or the reports list different tests" >&2
       exit 1
     fi
     { sed -n '/^#/p' "$KNOWN"; echo "cap $now"; cat "$OUT/known.now"; } >"$OUT/known.blessed"
     mv "$OUT/known.blessed" "$KNOWN"
-    echo "stage1-corpus-diff: blessed ($now differing tests)"
+    echo "stage1-corpus-diff: blessed ($now known lines)"
     exit 0
   fi
   sort "$OUT/known.now" >"$OUT/known.now.s"
@@ -229,7 +257,7 @@ if [ "$MODE" = corpus ]; then
     echo "stage1-corpus-diff: FAILED" >&2
     exit 1
   fi
-  echo "stage1-corpus-diff: ok ($n directories, $now known differences)"
+  echo "stage1-corpus-diff: ok ($n directories, $now known lines)"
   exit 0
 fi
 
