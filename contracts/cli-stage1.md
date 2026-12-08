@@ -228,7 +228,7 @@ library root has no `fn main` there, as in stage0's test pipeline. For a target 
 code for, all that stage1 can run runs first: an AArch64 `TARGET` test is checked and built as any
 other, so only one that needs code is `needs codegen`; a `gpu-sm86` test, for which stage1 has no
 front end, is lexed and parsed (a `PARSE-ONLY` test is judged in full) and judged as a build
-refused before `resolve`. A directory that is no package runs each of its tests in a child
+refused before `resolve`, never passed: a code that differs fails it, else it is `needs resolve`. A directory that is no package runs each of its tests in a child
 process, sequentially in name order: the stage1 executable itself (`/proc/self/exe`, started with
 this argv[0], environment, and working directory) as `stage1 test PATH --case NAME [--target T]
 [--timeout S]`, which runs PATH (a package or a `.stv` file) as the one test NAME, with no `test

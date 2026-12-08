@@ -15,7 +15,8 @@
 // diagnostics of the stages before it are final and compared exactly (a mismatch fails); a
 // negative test whose every annotated code is final is judged on them; any other test is `not
 // run ...: needs <stage> (not implemented yet)`. Every other exit 2 fails, as in stage0. A target
-// stage1 has no front end for is lexed and parsed, then judged as refused before `resolve`.
+// stage1 has no front end for is lexed and parsed, then judged as refused before `resolve`
+// (never passed unless `PARSE-ONLY`).
 // `ARGS` takes `--release` and `--compiler cpu|auto` (the runner is the compiler, so it selects
 // none); another flag fails the test.
 //
@@ -328,8 +329,9 @@ pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[
     return verdict(O_NEEDS, st);
 }
 
-// The verdict of a test for target tname, which stage1 has no front end for, from lexing and
-// parsing it (exit status `code`): a build refused before `resolve`.
+// The verdict of a test that is not `PARSE-ONLY` for target tname, which stage1 has no front end
+// for, from lexing and parsing it (exit status `code`): a build refused before `resolve`, never
+// passed, since stage0's verdict rests on the stages after parsing too.
 pub fn judge_parsed_only(ts: &conf_spec.Spec, tname: &str, code: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
     let mut why = vec.Vec::<u8>.new();
     bytes.push_str(&mut why, "target `");
@@ -338,7 +340,9 @@ pub fn judge_parsed_only(ts: &conf_spec.Spec, tname: &str, code: i32, status: &[
     let mut line = vec.Vec::<u8>.new();
     line.extend_from_slice(status);
     fmt_cmd.push_refusal(&mut line, "resolve", why.as_slice());
-    return judge_incomplete(ts, mem.str_bytes("resolve"), code, line.as_slice(), obs);
+    let v = judge_incomplete(ts, mem.str_bytes("resolve"), code, line.as_slice(), obs);
+    if v.o == O_PASSED { return verdict(O_NEEDS, string.String.from_str("resolve")); }
+    return v;
 }
 
 // The verdict of a test's build: exit status `code`, `status` the non-diagnostic text after the
