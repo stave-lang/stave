@@ -157,6 +157,11 @@ fn is_dead_tok(dead_o: &[u32], dead_lo: &[u32], dead_hi: &[u32], o: u32, tok: u3
     return false;
 }
 
+// Whether no feature of the target holds a vector or mask of bits (on x86, wider than 512).
+pub fn beyond_features(x: &lw.In, bits: u32) -> bool {
+    return x.x86 && x.target != TARGET_GPU && bits > 512;
+}
+
 pub fn need_of(x: &lw.In, bits: u32) -> u64 {
     if bits <= max_vector_bits(x.base) { return 0; }
     if !x.x86 || x.target == TARGET_GPU { return 0; }
@@ -654,6 +659,7 @@ impl lw.Lower {
         self.s_mono.fg_parent.push(parent);
         self.s_mono.fg_declared.push(declared);
         self.s_mono.fg_own.push(0);
+        self.s_mono.fg_wide.push(false);
         self.s_mono.fg_feats.push(0);
         self.s_mono.fg_unk.push(false);
         self.s_mono.fg_exp.push(false);
@@ -1135,6 +1141,7 @@ impl lw.Lower {
             let (ok_w, bits) = self.held_wide_of(x, t);
             let own = need_of(x, bits);
             self.s_mono.fg_own.as_mut_slice()[vu] = own;
+            self.s_mono.fg_wide.as_mut_slice()[vu] = beyond_features(x, bits);
             self.s_mono.fg_feats.as_mut_slice()[vu] = own;
             if !ok_w || t == NONE || t == ERR || t == tc_rows.UNK || (t as usize) >= self.tab.len() {
                 self.s_mono.fg_unk.as_mut_slice()[vu] = true;
@@ -1202,6 +1209,7 @@ impl lw.Lower {
                 unk = true;
             } else if bits_s > bits_t {
                 own = own | need_of(x, bits_s);
+                if beyond_features(x, bits_s) { self.s_mono.fg_wide.as_mut_slice()[vu] = true; }
             }
         }
         self.s_mono.fg_own.as_mut_slice()[vu] = own;
