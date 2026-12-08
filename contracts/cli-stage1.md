@@ -170,7 +170,10 @@ and canonical order), verifies `checked` IR, runs full `--release` passes + post
 (`io.write_file_atomic`) to `OUT`, default `./<pkg.name>` (package) or `./<file stem>` (single
 `.stv` file). `build` refuses `kind = "lib"` packages, C-linking / called `extern "C"` imports, and
 invalid default output names without `-o` (exit 2); `check` skips codegen and allows `aarch64-*`
-targets and libraries, rejecting `-o` (exit 2). CLI accepts a trailing bare `--` (while `-- ARGS`
+targets and libraries, rejecting `-o` (exit 2). stage0's other `build` flags (`--features`,
+`--compiler`, `--timings`, `--cache`, `--alloc-check`, and `--watch` for `build`) are a usage
+error naming `stave build` / `stave check` (exit 2); any other flag is an `unknown or unsupported
+flag`. CLI accepts a trailing bare `--` (while `-- ARGS`
 remains exit 2), prints `run \`stage1 --help\` for usage` on usage errors, and uses exit codes:
 0 ok, 1 diagnostic errors, 2 CLI usage / I/O / refusal, 3 internal compiler error (`d.bad`,
 borrowck convergence failure, `mir.S_INTERNAL`, lowering fault, post-removal verifier/audit or

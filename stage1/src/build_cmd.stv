@@ -158,6 +158,24 @@ pub fn opt_text(o: &Option<string.String>) -> string.String {
     };
 }
 
+// The flags of stage0's `build`, `check`, `run`, and `test` that stage1 does not take: a usage
+// error naming the command that does. `--watch` is `build`'s alone; `--diagnostics` is refused for
+// `test` only, since `run`, `build`, and `check` take it.
+pub fn stage0_only(cmd: &str, flag: &[u8]) -> bool {
+    let both = ["--features", "--compiler", "--timings", "--cache", "--alloc-check"];
+    for k in 0..both.len() {
+        if text.eq_str(flag, both[k]) { return true; }
+    }
+    let c = mem.str_bytes(cmd);
+    if text.eq_str(c, "build") { return text.eq_str(flag, "--watch"); }
+    if text.eq_str(c, "check") { return false; }
+    let more = ["--dump", "--dump-dir", "--interp", "--runner"];
+    for k in 0..more.len() {
+        if text.eq_str(flag, more[k]) { return true; }
+    }
+    return text.eq_str(flag, "--diagnostics") && text.eq_str(c, "test");
+}
+
 // Parses arguments starting with `build` or `check` (`base_idx = 1` for process argv).
 pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli, string.String> {
     if args.len() == 0 { return Result.Err(string.String.from_str("usage: stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]")); }
@@ -209,6 +227,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             cli.release = true;
             continue;
         }
+        if stage0_only(cmd.as_str(), fb) { return Result.Err(f"`stage1 {cmd}` does not take {flag} (`stave {cmd}` does)"); }
         let known = text.eq_str(fb, "--dump") || text.eq_str(fb, "--dump-dir") || text.eq_str(fb, "--target") || text.eq_str(fb, "-o") || text.eq_str(fb, "--diagnostics");
         if !known { return Result.Err(f"unknown or unsupported flag `{flag}`"); }
         if text.eq_str(fb, "-o") && !cli.is_build { return Result.Err(string.String.from_str("`stage1 check` does not take -o")); }
