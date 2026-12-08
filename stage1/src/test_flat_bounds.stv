@@ -42,7 +42,7 @@ fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    flat_bounds.check(&mut d, &mut tc, &mut sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let _ = flat_bounds.check(&mut d, &mut tc, &mut sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
     debug.assert(!d.bad.get(), "every row builds from its template");
     return (d, tc, o);
 }

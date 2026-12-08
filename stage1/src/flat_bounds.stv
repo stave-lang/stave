@@ -69,14 +69,15 @@ struct Group {
 
 impl Copy for Group {}
 
-// What a pass carries: the lang traits, whether it reports or only asks, and whether a question
-// was not answered yet.
+// What a pass carries: the lang traits, whether it reports or only asks, whether a question was
+// not answered yet, and whether a signature breaks a rule this stage does not word.
 struct Pass {
     flat: u32,
     frozen: u32,
     soa_mod: u32,
     report: bool,
     waited: bool,
+    gap: bool,
 }
 
 // Where one param's rules are checked: the environment and scope, the span, whether the param is
@@ -167,9 +168,10 @@ fn bind(tc: &tc_rows.Typeck, tab: &types.Table, r: usize, i: usize) -> (u32, u32
 // applications. The `Flat` and `Frozen` questions the checker did not ask are asked first and
 // decided in one round, which takes apart every component the witness walk reads; the alias
 // applications are expanded again once they are decided, as a failed alias param changes the
-// sites its alias stands for.
-pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
-    let mut ps = Pass.{ flat: tc.tq.tr.lang.flat, frozen: tc.tq.tr.lang.frozen, soa_mod: tc.soa_mod, report: false, waited: false };
+// sites its alias stands for. Whether a signature breaks a rule stage0 reports and this stage
+// does not word (`build` refuses then).
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
+    let mut ps = Pass.{ flat: tc.tq.tr.lang.flat, frozen: tc.tq.tr.lang.frozen, soa_mod: tc.soa_mod, report: false, waited: false, gap: false };
     let mut sites = mem.replace(&mut tc.lw.sites, sigs.Sites.new());
     let sig = mem.replace(&mut sg.sites, sigs.Sites.new());
     for round in 0usize..2 {
@@ -184,6 +186,7 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds
     }
     sg.sites = sig;
     tc.lw.sites = mem.replace(&mut sites, sigs.Sites.new());
+    return ps.gap;
 }
 
 fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, sig_sites: &sigs.Sites, body_sites: &sigs.Sites, sig_ex: &sigs.Sites, body_ex: &sigs.Sites, err: &mut vec.Vec<u32>) {
@@ -299,9 +302,10 @@ fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
             }
             if failed { eff.as_mut_slice()[j + 1] = types.ERR; }
         }
-        // a rule stage0 reports and this stage does not word: the owner has an error without a
-        // report, which `build` refuses
-        if (hit && body) || gap { err.push(o); }
+        // a rule stage0 reports and this stage does not word: a body has an error without a
+        // report, a signature makes `build` refuse
+        if body && (hit || gap) { err.push(o); }
+        if !body && gap { ps.gap = true; }
         let target = sg.cx.ty.as_slice()[a as usize];
         if target != NONE && target != types.ERR && sg.cx.tab.holds_param(target) {
             seen.reset();

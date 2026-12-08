@@ -565,8 +565,9 @@ pub fn resolve_status(
         bytes.push_str(err_buf, "\n");
         return fmt_cmd.EXIT_USAGE;
     }
-    // A body the type checker marked bad with no diagnostic: stage0 reports a code stage1 does
-    // not have yet. `check` reports the diagnostics it has; `build` refuses.
+    // A body the type checker marked bad, or a signature breaking a rule, with no diagnostic:
+    // stage0 reports a code stage1 does not have yet. `check` reports the diagnostics it has;
+    // `build` refuses.
     if is_build && typeck_gap {
         bytes.push_str(err_buf, "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n");
         return fmt_cmd.EXIT_USAGE;
@@ -675,6 +676,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut sizes = vec.Vec::<u64>.new();
     let mut aligns = vec.Vec::<u64>.new();
     let mut doms = vec.Vec::<Option<testgen.Domain>>.new();
+    // a signature breaks a rule stage0 reports and this run does not word
+    let mut sig_gap = false;
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
@@ -689,7 +692,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
         spawn_scope.check(&mut d, &mut c, &sg, &ds, &lx, set, &toks, &tree);
         static_mut.report(&mut d, &c, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
-        flat_bounds.check(&mut d, &mut c, &mut sg, &ds, &nm, &lx, set, &toks, &cut, &tree);
+        sig_gap = flat_bounds.check(&mut d, &mut c, &mut sg, &ds, &nm, &lx, set, &toks, &cut, &tree);
         diag_forget.forget_views(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
         typedepth.body_types(&mut d, &c, &lx, set, &toks);
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
@@ -771,7 +774,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
-            if !borrow_unsolved && !mir_ice && !err_now && body_err { typeck_gap = true; }
+            if !borrow_unsolved && !mir_ice && !err_now && (body_err || sig_gap) { typeck_gap = true; }
             let mut kn_opt: Option<lw_known.Known> = Option.None;
             let mut lo_opt: Option<lw.Lower> = Option.None;
             let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
