@@ -2441,10 +2441,9 @@ impl tc_rows.Typeck {
     // Every checked const or static initializer without a value has an error, as stage0's checker
     // gives one: the evaluation's deferred diagnostic is reported unless the body has an error,
     // where this stage decides that stage0's checker reports nothing else there (its check met
-    // no form of `tc_silent`, its type has no drop glue for E0413 case `drop`: a const's is a
-    // scalar, thin pointer, or tuple of them, or the kinds answered it has none; a static's
-    // `Sync` and `mut` rules set the error); any other such body keeps its error without a
-    // diagnostic, so `build` refuses it (`typeck_gap`).
+    // no form of `tc_silent`, its type has no drop glue for E0413 case `drop`: a const's by the
+    // kinds' answer (`Sigs.const_drop`); a static's `Sync` and `mut` rules set the error); any
+    // other such body keeps its error without a diagnostic, so `build` refuses it (`typeck_gap`).
     fn const_ends(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls) {
         for d in 0..ds.decls() {
             let dk = ds.kind.as_slice()[d];
@@ -2454,7 +2453,7 @@ impl tc_rows.Typeck {
             if fl & tc_facts.B_ERROR != 0 { continue; }
             let df = sg.cx.consts.dfr.as_slice()[d];
             let ty = sg.cx.ty.as_slice()[d];
-            let no_drop = dk == decls.DK_STATIC || plain_ty(&sg.cx.tab, ty, true) || (d < sg.const_drop.len() && sg.const_drop.as_slice()[d] == sigs.DROP_NONE);
+            let no_drop = dk == decls.DK_STATIC || (d < sg.const_drop.len() && sg.const_drop.as_slice()[d] == sigs.DROP_NONE);
             let quiet = self.init_quiet.as_slice()[d] && fl & tc_facts.B_UNKNOWN == 0 && ty != ERR && no_drop;
             if df.code == consteval.EV_DATA_SIZE || (quiet && (df.code == consteval.EV_LOSSY || df.code == consteval.EV_SHIFT || df.code == consteval.EV_FORM)) {
                 sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
@@ -2462,24 +2461,6 @@ impl tc_rows.Typeck {
             self.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR;
         }
     }
-}
-
-// Whether type ty is a scalar, or with `ptrs` a thin pointer or a tuple of such types.
-fn plain_ty(tab: &types.Table, ty: u32, ptrs: bool) -> bool {
-    let mut st = vec.Vec::<u32>.new();
-    st.push(ty);
-    while st.len() > 0 {
-        let x = st.as_slice()[st.len() - 1];
-        st.truncate(st.len() - 1);
-        if x == NONE || x == ERR || (x as usize) >= tab.len() { return false; }
-        let tag = tab.tag_of(x);
-        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { continue; }
-        if !ptrs { return false; }
-        if tag == types.TK_PTR { continue; }
-        if tag != types.TK_TUPLE { return false; }
-        st.extend_from_slice(tab.x(x));
-    }
-    return true;
 }
 
 // Whether `Unary` row u is `-` folded into the number literal (token kind lit) it negates (its
