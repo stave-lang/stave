@@ -10,9 +10,9 @@ import diag_sigs;
 import dump;
 import kinds;
 import sigs;
-import tc_facts;
 import tc_rows;
 import test_kit;
+import test_static_sync;
 import typeck;
 import std.debug;
 import std.mem;
@@ -40,11 +40,6 @@ pub fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     return (d, tc, o);
 }
 
-pub fn has_error(tc: &tc_rows.Typeck, o: &test_kit.Out, name: &str) -> bool {
-    let x = o.item(o.module("main"), name);
-    return tc.fx.body.as_slice()[x as usize] & tc_facts.B_ERROR != 0;
-}
-
 test fn unused_initializer_shifts() {
     let (d, tc, o) = run("const A: u32 = 1 << (20 + 20);\nstatic B: i32 = 8 >> (0 - 1);\nconst C: u32 = 1 << 40;\nconst D: u64 = (1 << 33) >> 1;\nfn main() {}\n");
     debug.assert(d.len() == 3 && d.code.as_slice()[0] == 205 && d.code.as_slice()[1] == 205 && d.code.as_slice()[2] == 205, "one E0205 for each of A, B, C");
@@ -59,13 +54,13 @@ test fn unused_initializer_shifts() {
         if s == o.at(0, "40;", 0) && d.size.as_slice()[i] == 2 { seen = seen | 4; }
     }
     debug.assert(seen == 7, "at each amount: the deferred value, a negative one, the checker's literal");
-    debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B") && has_error(&tc, &o, "C") && !has_error(&tc, &o, "D"), "each failed initializer has an error, a valid one none");
+    debug.assert(test_static_sync.has_error(&tc, &o, "A") && test_static_sync.has_error(&tc, &o, "B") && test_static_sync.has_error(&tc, &o, "C") && !test_static_sync.has_error(&tc, &o, "D"), "each failed initializer has an error, a valid one none");
 }
 
 test fn a_failed_initializer_without_its_diagnostic_keeps_its_error() {
     let (d, tc, o) = run("const A: u32 = 1 << (20 + 20);\nconst B: u32 = A + 1;\nfn main() {}\n");
     debug.assert(d.len() == 1 && d.code.as_slice()[0] == 205, "E0205 for A only: B fails on A");
-    debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B"), "both initializers have an error");
+    debug.assert(test_static_sync.has_error(&tc, &o, "A") && test_static_sync.has_error(&tc, &o, "B"), "both initializers have an error");
 }
 
 test fn a_const_type_with_drop_glue_is_not_decided() {
@@ -76,7 +71,7 @@ test fn a_const_type_with_drop_glue_is_not_decided() {
     }
     debug.assert(n205 == 2 && with_message(&d, "shift amount 60 is not less than the bit width 32 of `u32`") == 1, "E0205 for A and B, whose types have no drop glue");
     debug.assert(d.len() == 3 && with_message(&d, "const `C` has type `D`, which has drop glue") == 1, "E0413 for C, no E0205");
-    debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B") && has_error(&tc, &o, "C"), "each initializer has an error");
+    debug.assert(test_static_sync.has_error(&tc, &o, "A") && test_static_sync.has_error(&tc, &o, "B") && test_static_sync.has_error(&tc, &o, "C"), "each initializer has an error");
 }
 
 test fn pointer_casts_of_initializers() {
@@ -106,12 +101,12 @@ test fn deferred_forms_of_initializers() {
         if d.start.as_slice()[i] == o.at(0, "P.{ x: 1 } + P", 0) && d.code.as_slice()[i] == 904 { at_b = true; }
     }
     debug.assert(at_b, "a user operator at its expression");
-    debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B") && has_error(&tc, &o, "C") && has_error(&tc, &o, "E"), "each has an error");
+    debug.assert(test_static_sync.has_error(&tc, &o, "A") && test_static_sync.has_error(&tc, &o, "B") && test_static_sync.has_error(&tc, &o, "C") && test_static_sync.has_error(&tc, &o, "E"), "each has an error");
 }
 
 test fn a_repeat_count_of_a_type_param() {
     let (d, tc, o) = run("fn f<T>() -> usize {\n    let a = [0u8; size_of::<T>()];\n    return a.len();\n}\nfn g<T>() -> usize {\n    let b = [0u8; align_of::<T>() + true];\n    return b.len();\n}\nfn main() {}\n");
     debug.assert(with_message(&d, "`size_of::<T>()` depends on a type parameter: it has no value where the const-expr is checked") == 1, "the count's deferred E0904");
     debug.assert(d.len() == 2 && d.code.as_slice()[0] != d.code.as_slice()[1], "none where the checker reported inside the count");
-    debug.assert(has_error(&tc, &o, "f") && has_error(&tc, &o, "g"), "both bodies have an error");
+    debug.assert(test_static_sync.has_error(&tc, &o, "f") && test_static_sync.has_error(&tc, &o, "g"), "both bodies have an error");
 }

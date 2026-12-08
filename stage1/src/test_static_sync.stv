@@ -42,7 +42,7 @@ fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     return (d, tc, o);
 }
 
-fn has_error(tc: &tc_rows.Typeck, o: &test_kit.Out, name: &str) -> bool {
+pub fn has_error(tc: &tc_rows.Typeck, o: &test_kit.Out, name: &str) -> bool {
     let x = o.item(o.module("main"), name);
     return tc.fx.body.as_slice()[x as usize] & tc_facts.B_ERROR != 0;
 }
