@@ -2170,10 +2170,11 @@ fn call(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u32,
     if par + own > 0 && !inst.callee_args(&x.ix, &x.sg.cx.tab, &mut st.ix, r, c, recv) {
         // an instance of a user generic not made here (its arguments are no type of the table,
         // as on a chain of growing types): stage0 may cut its graph short; `build_all` makes the
-        // arguments for the next read, within its rounds
+        // arguments for the next read, within its rounds. A call in an arm the instance never
+        // runs has its callee's node too (no edge): no cut stage0 makes.
         if x.pkg_kind(c) == PK_USER {
-            if x.whole_builtins && !dead { want(st, r, c, recv); }
-            g.unknown(W_DEEP);
+            if x.whole_builtins { want(st, r, c, recv); }
+            if !dead { g.unknown(W_DEEP); }
         } else {
             if x.whole_builtins && !dead { want(st, r, c, recv); }
             lost(x, g, dead);
