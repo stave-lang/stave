@@ -122,7 +122,6 @@ pub const NO_SIZE: u64 = 0xffff_ffff_ffff_ffff;
 // The site of an edge out of a glue whose own site is not known.
 pub const SITE_UNKNOWN: u32 = 0xffff_fffe;
 // Two user `Drop` impls name one type.
-const TWO: u32 = inst.TWO;
 
 // Package kinds of a decl.
 const PK_USER: u8 = inst.PK_USER;
@@ -751,7 +750,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
             dead_lo: vec.Vec::<u32>.new(),
             dead_hi: vec.Vec::<u32>.new(),
         },
-        drops: cg_drops.DropSt.new(nd, nt),
+        drops: cg_drops.DropSt.new(nt),
         consts: false,
         ix: inst.St.new(nt, ds),
         phase2: false,
@@ -849,25 +848,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
             }
         }
     }
-    // a user `Drop` impl's `drop` runs from the glue of the struct or enum it names
     let drop_tr = x.ix.lang_drop;
-    for n in 0..g.nodes() {
-        let d = g.decl.as_slice()[n] as usize;
-        let p = ds.parent.as_slice()[d];
-        if drop_tr == NONE || p == NONE || ds.kind.as_slice()[p as usize] != decls.DK_IMPL || ds.impl_trait.as_slice()[p as usize] != drop_tr { continue; }
-        let h = ds.impl_head.as_slice()[p as usize];
-        if h == NONE { continue; }
-        let was = st.drops.drop_of.as_slice()[h as usize];
-        st.drops.drop_of.as_mut_slice()[h as usize] = if was == NONE then n as% u32 else TWO;
-    }
-    // a generic impl's `drop` has no node: a type with one resolves every instance's impl, also
-    // when a plain impl of another instance has a node
-    for d in 0..nd {
-        if drop_tr == NONE || ds.kind.as_slice()[d] != decls.DK_IMPL || ds.impl_trait.as_slice()[d] != drop_tr { continue; }
-        let h = ds.impl_head.as_slice()[d];
-        let (_, own) = x.gens(d as% u32);
-        if h != NONE && own > 0 { st.drops.drop_of.as_mut_slice()[h as usize] = TWO; }
-    }
     if !cg_drops.std_drops_plain(ds, sg, &x.ix, drop_tr) { g.unknown(W_STD); }
     // the target rows of each decl, in token order
     let nr = tc.fx.rows();
@@ -1003,7 +984,6 @@ fn expand_glue(x: &In, g: &mut Graph, st: &mut St, gn: u32) {
     st.sure_ctx = true;
     let dx = x.drops_in();
     let mut plan = cg_drops.plan_glue(&dx, &mut st.drops, ty);
-    if plan.impl_node != NONE { push_edge(st, gn, plan.impl_node, site, false); }
     if plan.user_inst {
         let m = user_drop_inst(x, g, st, ty);
         if m == NONE {
@@ -1043,9 +1023,9 @@ fn drop_inst(x: &In, g: &mut Graph, st: &mut St, ty: u32) -> u32 {
     return inst_node(x, g, st, m, out.as_slice(), true);
 }
 
-// The node of the `drop` method of the user `Drop` impl user type ty is an instance of, for a
-// type with a generic impl or two impls (`DropSt.drop_of`): a generic impl's instance for ty's
-// arguments, or a plain impl's node. NONE when not known.
+// The node of the `drop` method of the user `Drop` impl user type ty is an instance of (by
+// unification with each impl's self type, an alias seen through): a generic impl's instance for
+// ty's arguments, or a plain impl's node. NONE when not known.
 fn user_drop_inst(x: &In, g: &mut Graph, st: &mut St, ty: u32) -> u32 {
     let mut out = vec.Vec::<u32>.new();
     let m = inst.drop_method_of(&x.ix, &x.sg.cx.tab, &mut st.ix, ty, PK_USER, &mut out);

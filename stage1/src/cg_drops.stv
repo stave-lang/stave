@@ -30,7 +30,6 @@ const MAX_VALUE_BYTES: u64 = 268435456;
 const MAX_FRAME_BYTES: u64 = 704643072;
 const NO_SIZE: u64 = 0xffff_ffff_ffff_ffff;
 const SITE_UNKNOWN: u32 = 0xffff_fffe;
-const TWO: u32 = inst.TWO;
 const PK_USER: u8 = inst.PK_USER;
 pub const PK_BUILTIN: u8 = inst.PK_BUILTIN;
 
@@ -53,10 +52,8 @@ pub struct GluePlan {
     pub std_code: bool,
     pub set_exit: bool,
     pub need_drop_inst: bool,
-    // a user type with a generic `Drop` impl or two impls: the edge goes to the `drop` of the
-    // impl the type is an instance of
+    // a user type: the edge goes to the `drop` of the impl the type is an instance of
     pub user_inst: bool,
-    pub impl_node: u32,
 }
 
 pub struct DropSt {
@@ -65,7 +62,6 @@ pub struct DropSt {
     pub stamp: u32,
     pub stk: vec.Vec<u32>,
     pub kids: vec.Vec<u32>,
-    pub drop_of: vec.Vec<u32>,
     pub d_own: vec.Vec<u32>,
     pub d_ty: vec.Vec<u32>,
     pub d_site: vec.Vec<u32>,
@@ -85,14 +81,13 @@ pub struct DropSt {
 }
 
 impl DropSt {
-    pub fn new(nd: usize, nt: usize) -> DropSt {
+    pub fn new(nt: usize) -> DropSt {
         return DropSt.{
             memo: col.filled(nt, 0u8),
             seen: col.filled(nt, 0u32),
             stamp: 0,
             stk: vec.Vec::<u32>.new(),
             kids: vec.Vec::<u32>.new(),
-            drop_of: col.filled(nd, NONE),
             d_own: vec.Vec::<u32>.new(),
             d_ty: vec.Vec::<u32>.new(),
             d_site: vec.Vec::<u32>.new(),
@@ -356,19 +351,13 @@ pub fn plan_glue(x: &In, ds: &mut DropSt, ty: u32) -> GluePlan {
     let mut set_exit = false;
     let mut need_drop_inst = false;
     let mut user_inst = false;
-    let mut impl_node = NONE;
     ds.part_tys.clear();
     if ok && tag == types.TK_ADT {
         let a = tab.a_of(ty);
         if b & bkinds.B_DROP_IMPL != 0 {
             let pk = x.ix.pkg_kind(a);
             if pk == PK_USER {
-                let m = ds.drop_of.as_slice()[a as usize];
-                if m == NONE || m == TWO {
-                    user_inst = true;
-                } else {
-                    impl_node = m;
-                }
+                user_inst = true;
             } else if pk != PK_BUILTIN {
                 ok = false;
             } else if x.whole_builtins || user_drop(x.sg, x.bk, x.ix, ds, ty) {
@@ -396,7 +385,7 @@ pub fn plan_glue(x: &In, ds: &mut DropSt, ty: u32) -> GluePlan {
             ds.part_tys.push(p);
         }
     }
-    return GluePlan.{ ok: ok, std_code: false, set_exit: set_exit, need_drop_inst: need_drop_inst, user_inst: user_inst, impl_node: impl_node };
+    return GluePlan.{ ok: ok, std_code: false, set_exit: set_exit, need_drop_inst: need_drop_inst, user_inst: user_inst };
 }
 
 // Marks entries the glue of every type a built-in package's generic code may hold.
