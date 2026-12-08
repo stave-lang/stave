@@ -1,6 +1,10 @@
-// The rules of `extern "C"` fns: their signature types and symbols (E0804, E0812), checked once
-// the signatures are built, and the arguments a call passes through `...` (E0813), read from the
-// body checker's facts.
+// The rules of `extern` fns: the intrinsic imports (E0805) and the signature types and symbols of
+// `extern "C"` fns (E0804, E0812), checked once the signatures are built, and the arguments a call
+// passes through `...` (E0813), read from the body checker's facts.
+// - E0805: an `extern "stave-intrinsic"` import outside the shipped packages, once per `extern`
+//   item, at its ABI string; in a shipped package, an import whose name is neither a row of the
+//   intrinsic table nor of the PTX set, or whose params, return, or `...` differ from the row's
+//   (case `unknown`, at the fn name).
 // - E0804: a param or written return type of a C import or export that is not C-safe. C-safe:
 //   ints, `bool`, `f32`, `f64`, a raw pointer whose pointee is not `[T]` or `str` (those are two
 //   words), and as a return also `()` and `never`. Case `vector-view`: a vector, mask,
@@ -23,10 +27,12 @@ import decls;
 import diag;
 import diag_sigs;
 import diag_tc;
+import files;
 import generated.node_kinds;
 import generated.terminals;
 import intern;
 import lex;
+import lw_callx;
 import modules;
 import sigs;
 import source;
@@ -34,6 +40,9 @@ import tc_facts;
 import tc_rows;
 import text;
 import unsafety;
+import ir.generated.intrinsic_table;
+import ir.generated.known_items;
+import ir.intrinsics;
 import ir.types;
 import ir.umap;
 import prims.search;
@@ -50,6 +59,7 @@ const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
 const K_X_PARAMS: u8 = node_kinds.KIND_X_PARAMS;
 const K_RET_CLAUSE: u8 = node_kinds.KIND_RET_CLAUSE;
 const K_TYPE: u8 = node_kinds.KIND_TYPE;
+const K_EXTERN_ITEM: u8 = node_kinds.KIND_EXTERN_ITEM;
 
 // E0804 verdicts: C-safe, and the cases.
 const CS_OK: u8 = 0;
@@ -104,6 +114,95 @@ pub fn sig_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modu
             d.end(nf, ns, nz);
         }
     }
+}
+
+// E0805 over every `extern "stave-intrinsic"` import of the program, decls in order.
+pub fn intrinsic_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    // the `extern` items reported, a set
+    let mut blocks = umap.Map.new();
+    for k in 0..ds.decls() {
+        let c = k as% u32;
+        if ds.kind.as_slice()[k] != decls.DK_FN || ds.flags.as_slice()[k] & decls.F_EXTERN_IMPORT == 0 || sg.sflags.as_slice()[k] & sigs.SF_ABI_INTRINSIC == 0 { continue; }
+        let it = ds.item.as_slice()[k];
+        let n = ds.node.as_slice()[k];
+        if it == NONE || n == NONE { continue; }
+        let name = nm.tab.text(ds.name.as_slice()[k] as usize);
+        let m = ds.module.as_slice()[k];
+        let p = if m == NONE then NONE else md.mod_pkg.as_slice()[m as usize];
+        let shipped = p != NONE && (p as usize) < fl.pkg_builtin.len() && fl.pkg_builtin.as_slice()[p as usize];
+        if !shipped {
+            let b = extern_item(sg, tree, (tree.item_node.as_slice()[it as usize] + n) as usize);
+            if b == NONE || blocks.get(b as u64) != NONE { continue; }
+            let _ = blocks.insert(b as u64, 0);
+            d.begin(805, "");
+            d.arg("name", name);
+            let (f, s, z) = modules.tok_span(lx, set, t, tree.tok.as_slice()[b as usize] + 1);
+            d.end(f, s, z);
+            continue;
+        }
+        if !in_table(sg, c, name) {
+            d.begin(805, "unknown");
+            d.arg("name", name);
+            let (f, s, z) = decls.span(ds, md, lx, set, t, c);
+            d.end(f, s, z);
+        }
+    }
+}
+
+// The `extern` item node holding node g, or NONE.
+fn extern_item(sg: &sigs.Sigs, tree: &ast.Ast, g: usize) -> u32 {
+    let mut x = g;
+    loop {
+        if tree.kind.as_slice()[x] == K_EXTERN_ITEM { return x as% u32; }
+        let p = sg.cx.parent.as_slice()[x];
+        if p == NONE { return NONE; }
+        x = p as usize;
+    }
+}
+
+// Whether intrinsic import c is a row of the intrinsic table with its signature, or a name of
+// the PTX set (no checked signature). The lowering-only `static_addr` is no row.
+fn in_table(sg: &sigs.Sigs, c: u32, name: &[u8]) -> bool {
+    let r = lw_callx.find_intrinsic(name);
+    if r == NONE { return intrinsics.is_ptx(name); }
+    if r == intrinsic_table.INTR_STATIC_ADDR || sg.sflags.as_slice()[c as usize] & sigs.SF_VARIADIC != 0 { return false; }
+    let tab = &sg.cx.tab;
+    let lo = intrinsic_table.INTR_PARAM_OFF[r as usize] as usize;
+    let hi = intrinsic_table.INTR_PARAM_OFF[r as usize + 1] as usize;
+    let ps = sg.params.row(c as usize);
+    if ps.len() != hi - lo { return false; }
+    for j in 0..ps.len() {
+        if !is_ity(tab, ps[j], intrinsic_table.INTR_PARAM[lo + j]) { return false; }
+    }
+    return is_ity(tab, sg.cx.ty.as_slice()[c as usize], intrinsic_table.INTR_RET[r as usize]);
+}
+
+// Whether type t is the intrinsic table type w (`known_items.ITY_*`).
+fn is_ity(tab: &types.Table, t: u32, w: u8) -> bool {
+    if w == known_items.ITY_USIZE { return is_int(tab, t, 0, types.W_SIZE); }
+    if w == known_items.ITY_ISIZE { return is_int(tab, t, 1, types.W_SIZE); }
+    if w == known_items.ITY_U32 { return is_int(tab, t, 0, types.W_32); }
+    if w == known_items.ITY_U64 { return is_int(tab, t, 0, types.W_64); }
+    if w == known_items.ITY_UNIT { return tab.tag_of(t) == types.TK_TUPLE && tab.x(t).len() == 0; }
+    if w == known_items.ITY_U32X4 {
+        if tab.tag_of(t) != types.TK_TUPLE { return false; }
+        let es = tab.x(t);
+        if es.len() != 4 { return false; }
+        for j in 0..es.len() {
+            if !is_int(tab, es[j], 0, types.W_32) { return false; }
+        }
+        return true;
+    }
+    if tab.tag_of(t) != types.TK_PTR { return false; }
+    if w == known_items.ITY_MUT_PTR_U8 { return tab.a_of(t) == 1 && is_int(tab, tab.b_of(t), 0, types.W_8); }
+    if w == known_items.ITY_CONST_PTR_U8 { return tab.a_of(t) == 0 && is_int(tab, tab.b_of(t), 0, types.W_8); }
+    if w == known_items.ITY_CONST_PTR_USIZE { return tab.a_of(t) == 0 && is_int(tab, tab.b_of(t), 0, types.W_SIZE); }
+    return false;
+}
+
+// Whether type t is the int of signedness s and width w.
+fn is_int(tab: &types.Table, t: u32, s: u32, w: u32) -> bool {
+    return tab.tag_of(t) == types.TK_INT && tab.a_of(t) == s && tab.b_of(t) == w;
 }
 
 // Whether C fns a and b have one signature: params, return, and `...`.

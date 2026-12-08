@@ -1,0 +1,31 @@
+// The names of `generated.intrinsic_table` outside its rows: the PTX set, whose signatures are
+// not checked and which no back end builds.
+import generated.intrinsic_table;
+
+// Whether name is in the PTX set: a PTX_NAME row, or a PTX_PREFIX row as prefix and a PTX_SUFFIX
+// row as suffix.
+pub fn is_ptx(name: &[u8]) -> bool {
+    let off = intrinsic_table.PTX_NAME_OFF;
+    let ptx = intrinsic_table.PTX_NAME;
+    for r in 0..off.len() - 1 {
+        if ptx[off[r] as usize..off[r + 1] as usize].eq(name) { return true; }
+    }
+    let po = intrinsic_table.PTX_PREFIX_OFF;
+    let pre = intrinsic_table.PTX_PREFIX;
+    let mut has_pre = false;
+    for r in 0..po.len() - 1 {
+        let p = &pre[po[r] as usize..po[r + 1] as usize];
+        if name.len() >= p.len() && name[0..p.len()].eq(p) {
+            has_pre = true;
+            break;
+        }
+    }
+    if !has_pre { return false; }
+    let so = intrinsic_table.PTX_SUFFIX_OFF;
+    let suf = intrinsic_table.PTX_SUFFIX;
+    for r in 0..so.len() - 1 {
+        let s = &suf[so[r] as usize..so[r + 1] as usize];
+        if name.len() >= s.len() && name[name.len() - s.len()..name.len()].eq(s) { return true; }
+    }
+    return false;
+}
