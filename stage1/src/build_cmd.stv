@@ -716,6 +716,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut doms = vec.Vec::<Option<testgen.Domain>>.new();
     // a signature breaks a rule stage0 reports and this run does not word
     let mut sig_gap = false;
+    // a contract clause without an answer (`clauses.check`)
+    let mut clause_open = false;
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
@@ -732,8 +734,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         spawn_scope.check(&mut d, &mut c, &sg, &ds, &lx, set, &toks, &tree);
         static_mut.report(&mut d, &c, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
         sig_gap = flat_bounds.check(&mut d, &mut c, &mut sg, &ds, &nm, &lx, set, &toks, &cut, &tree);
-        let clause_gap = clauses.check(&mut d, &mut c, &mut sg, &ds, &nm, &lx, set, &toks, &cut, &tree);
-        sig_gap = sig_gap || clause_gap;
+        clause_open = clauses.check(&mut d, &mut c, &mut sg, &ds, &nm, &lx, set, &toks, &cut, &tree);
         diag_forget.forget_views(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
         typedepth.body_types(&mut d, &c, &lx, set, &toks);
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
@@ -777,6 +778,12 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     // what the recursion answers leave the run (`recursion.FX_*`)
     let mut rec_fx = recursion.FX_REPORT;
     let mut short = Short.new();
+    if clause_open {
+        let mut line = vec.Vec::<u8>.new();
+        bytes.push_str(&mut line, "`typeck` is not implemented yet for this program: ");
+        bytes.push_str(&mut line, clauses.REFUSAL);
+        short.add(line.as_slice());
+    }
     let mut has_elf = false;
     let mut elf_bytes = vec.Vec::<u8>.new();
     let mut out_path = string.String.new();

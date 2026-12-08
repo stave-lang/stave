@@ -177,7 +177,9 @@ without its diagnostic ``). On x86 targets, where the inherited-feature check (E
 `inherited` and `drops`) refuses a caller (stage0 may reject it by a code stage1 does not word
 there), the run's diagnostics may be short of stage0's: the program is refused whatever else was
 printed, exit 2 on `check` and `build`, the diagnostics stage1 has, then one refusal line for the
-first reason found (a recursion message not worded, an effects pass with no answer, a lock-rank
+first reason found (a contract clause whose E0211 answer is not decided, `` stage1: `typeck` is not
+implemented yet for this program: a contract clause stage0 may reject, without its diagnostic ``;
+a recursion message not worded, an effects pass with no answer, a lock-rank
 note at a site not known, an unresolved call, a cut graph, then this check: `` stage1: `inherited`
 is not implemented yet for this program: a call whose instance's features stage0 may reject,
 without its diagnostic ``). Lock-rank checks (`ranks`) run before full lowering

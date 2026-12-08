@@ -16,7 +16,8 @@
 //   touches, by source position (the innermost first; a call's result and a built-in's receiver
 //   before the expressions starting at its token), whose type is not `Frozen`.
 // A clause whose answer depends on a step, type, or trait question not decided here is no answer:
-// its body's error state is not known (`tc_facts.B_ERROR_UNK`) and the program is not built.
+// its body's error state is not known (`tc_facts.B_ERROR_UNK`), and the run's diagnostics may be
+// short of stage0's (`REFUSAL`).
 import ast;
 import bkinds_ext;
 import consteval;
@@ -48,6 +49,9 @@ import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
+
+// Why a run with a clause without an answer is refused.
+pub const REFUSAL: &str = "a contract clause stage0 may reject, without its diagnostic";
 const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
 
@@ -106,8 +110,7 @@ impl First {
 }
 
 // E0211 over every checked fn body with a clause. The Copy and `Frozen` questions are asked in a
-// first round and decided in one solve, then read. Whether a clause has no answer (`build`
-// refuses then).
+// first round and decided in one solve, then read. Whether a clause has no answer.
 pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
     let mut ps = Pass.{ copy_tr: tc.tq.tr.lang.copy_tr, frozen: tc.tq.tr.lang.frozen, report: false, waited: false, gap: false };
     for round in 0usize..2 {
