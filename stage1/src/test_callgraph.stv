@@ -632,6 +632,24 @@ test fn drop_cycle() {
     debug.assert(s.d.len() == 0, "the `drop` marked: no E1402, and on a cycle: no E1411");
 }
 
+const GENERIC_REMAKE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\nimpl<T> Drop for W<T> {\n    fn drop(&mut self) {\n        if self.k > 0 { mk(self.k - 1); }\n    }\n}\nfn mk(k: u32) {\n    let w = W::<u8>.{ g: 1u8, k: k };\n}\nfn main() {\n    mk(2u32);\n}\n";
+
+const GENERIC_REMAKE_REC: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\nimpl<T> Drop for W<T> {\n    rec fn drop(&mut self) {\n        if self.k > 0 { mk(self.k - 1); }\n    }\n}\nrec fn mk(k: u32) {\n    let w = W::<u8>.{ g: 1u8, k: k };\n}\nfn main() {\n    mk(2u32);\n}\n";
+
+const INSTANCE_IMPLS: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\nimpl Drop for W<u8> {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nimpl Drop for W<u16> {\n    fn drop(&mut self) {\n        if self.k > 0 { mk(self.k - 1); }\n    }\n}\nfn mk(k: u32) {\n    let w = W::<u16>.{ g: 1u16, k: k };\n}\nfn main() {\n    mk(2u32);\n}\n";
+
+test fn generic_drop_cycle() {
+    let r = run_all(GENERIC_REMAKE);
+    let w = r.glue("W");
+    let dr = r.node("drop");
+    debug.assert(!r.g.whole && w != NONE && dr != NONE && r.g.args(dr).len() > 0 && r.edge(w, dr) && !r.g.open.as_slice()[w as usize], "a user generic `Drop` impl: an instance's glue calls the impl's `drop` instance for its arguments");
+    debug.assert(r.d.len() == 0 && r.fx == recursion.FX_STOP, "a cycle through it with an unmarked fn in a graph that answers nothing: stage0 surely reports it, no effect code (refused unless worded)");
+    let s = run_all(GENERIC_REMAKE_REC);
+    debug.assert(s.d.len() == 0 && s.fx == recursion.FX_REPORT, "every fn on it marked: no recursion error, the effect codes are reported");
+    let t = run_all(INSTANCE_IMPLS);
+    debug.assert(t.fx == recursion.FX_STOP, "two impls for instances of one type: the glue calls the one its type is an instance of");
+}
+
 test fn partial_graph_answers() {
     let r = run_all(GENERIC_STRUCT);
     debug.assert(!r.g.whole && r.fx == recursion.FX_STOP, "a graph that answers nothing with an unmarked fn's cycle: stage0 surely reports it, no effect code");

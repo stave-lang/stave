@@ -921,11 +921,16 @@ fn drop_of_impl(x: &In, tb: &Tables, imp: u32, out: &vec.Vec<u32>) -> u32 {
 // (its one impl ty is an instance of), its arguments into out; NONE when not known. The caller
 // has read in the kinds that ty has a `Drop` impl of its own.
 pub fn drop_method(x: &In, tab: &types.Table, st: &mut St, ty: u32, out: &mut vec.Vec<u32>) -> u32 {
+    return drop_method_of(x, tab, st, ty, PK_BUILTIN, out);
+}
+
+// As `drop_method`, for an impl of package kind pk (`PK_*`).
+pub fn drop_method_of(x: &In, tab: &types.Table, st: &mut St, ty: u32, pk: u8, out: &mut vec.Vec<u32>) -> u32 {
     let drop_tr = x.lang_drop;
     if drop_tr == NONE { return NONE; }
     let none = vec.Vec::<u32>.new();
     let imp = impl_of(x, tab, &mut st.tb, drop_tr, none.as_slice(), ty, out);
-    if imp == NONE || imp == TWO || x.pkg_kind(imp) != PK_BUILTIN { return NONE; }
+    if imp == NONE || imp == TWO || x.pkg_kind(imp) != pk { return NONE; }
     return drop_of_impl(x, &st.tb, imp, out);
 }
 
