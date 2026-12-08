@@ -54,6 +54,7 @@
 import ast;
 import consteval;
 import decls;
+import diag_sigs;
 import files;
 import generated.node_kinds;
 import generated.terminals;
@@ -260,7 +261,7 @@ impl tc_rows.Typeck {
                     let dc = sg.cx.dfr.code;
                     if dc != 0 && dc != consteval.EV_DATA_SIZE {
                         failed = true;
-                        if !self.span_reported(tree, sg.cx.dfr.lo, sg.cx.dfr.hi) {
+                        if !self.span_reported(tree, diag_sigs.eval_code(dc), sg.cx.dfr.lo, sg.cx.dfr.hi) {
                             let df = sg.cx.dfr;
                             sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
                         }
@@ -437,9 +438,11 @@ impl tc_rows.Typeck {
         return hit;
     }
 
-    fn span_reported(&self, tree: &ast.Ast, lo: u32, hi: u32) -> bool {
+    // Whether this check of the current body reported a diagnostic of code `code` at tokens
+    // lo..=hi: a deferred diagnostic of the same code and span is reported once.
+    fn span_reported(&self, tree: &ast.Ast, code: u16, lo: u32, hi: u32) -> bool {
         for i in 0..self.dg.len() {
-            if self.dg.d.as_slice()[i] != self.cur_d || self.dg.pass.as_slice()[i] != self.pass { continue; }
+            if self.dg.d.as_slice()[i] != self.cur_d || self.dg.pass.as_slice()[i] != self.pass || self.dg.code.as_slice()[i] != code { continue; }
             let dlo = self.dg.lo.as_slice()[i];
             let dn = self.dg.n.as_slice()[i];
             if dlo == NONE && dn == NONE { continue; }
