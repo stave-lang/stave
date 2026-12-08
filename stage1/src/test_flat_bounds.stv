@@ -4,8 +4,9 @@
 // `self`; case `depth` past the type depth limit); a written application in a signature or a
 // `let` annotation; a unit variant value; a bounded param of the caller holds; a view bound to a
 // param without `view` and without `Flat` left to stage0's view rule; the row rule of `std.soa`
-// before the bounds; the error flag of a body with a report; a type sharing its parts walked once
-// per distinct part.
+// before the bounds; an alias with bounded params, its own params checked first, and an alias
+// applying it; a trait's own `Self` in a signature; the error flag of a body with a report; a type
+// sharing its parts walked once per distinct part.
 import diag;
 import diag_tc;
 import dump;
@@ -41,7 +42,7 @@ fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    flat_bounds.check(&mut d, &mut tc, &mut sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let _ = flat_bounds.check(&mut d, &mut tc, &mut sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
     debug.assert(!d.bad.get(), "every row builds from its template");
     return (d, tc, o);
 }
@@ -119,6 +120,18 @@ test fn soa_written_row() {
     debug.assert(message_at(&d, 910, o.at(0, "soa.Soa<u32>", 0)).as_slice().eq(mem.str_bytes(m)), "at the written type, after its `&`");
     debug.assert(message_at(&d, 910, o.at(0, "S<u8>", 0)).as_slice().eq(mem.str_bytes("`u8` cannot be the row type of `soa.Soa`: it is not a struct")), "at the alias application");
     debug.assert(test_spawn_scope.has(&r, 910, o.at(0, "Q<u16>", 0)), "an alias whose target applies `Soa` twice");
+}
+
+test fn bounded_alias_and_trait_self() {
+    let (d, _, o) = run("struct W<T: Flat> { pub v: T }\nstruct Raw { pub p: *const u8 }\ntrait K {}\nimpl K for Raw {}\ntype M<T: K> = W<T>;\ntype N<T> = M<T>;\ntype F<T: Flat> = (T, u8);\nfn g(x: M<Raw>, y: N<Raw>, z: F<Raw>) {}\ntrait Tr {\n    fn m(x: W<Self>);\n}\nfn main() {}\n");
+    let r = test_spawn_scope.rows(&d);
+    debug.assert(r.len() == 8, "the alias with a bound, the alias applying it, the alias's own `Flat` param, `Self`");
+    let raw = "`Raw` is not `Flat`: component `p` has type `*const u8`, a raw pointer";
+    let wt = o.at(0, "T: Flat> { pub v", 0);
+    debug.assert(says(&d, 1407, o.at(0, "M<Raw>", 0), raw, wt), "the target's `W` at the bounded alias");
+    debug.assert(says(&d, 1407, o.at(0, "N<Raw>", 0), raw, wt), "through an alias applying the bounded one");
+    debug.assert(says(&d, 1407, o.at(0, "F<Raw>", 0), raw, o.at(0, "T: Flat> = (T", 0)), "the alias's own param as related span");
+    debug.assert(says(&d, 1407, o.at(0, "W<Self>", 0), "`Self` is not `Flat`: it is a generic parameter without a `Flat` bound", wt), "a trait's own `Self`");
 }
 
 // 2^40 leaves, 41 distinct types: each binding's walks visit a distinct type once.
