@@ -97,7 +97,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
             if text.eq_str(fb, "--release") { cli.release = true; } else { cli.whole = true; }
             continue;
         }
-        if run_cmd.stage0_only("test", fb) { return Result.Err(f"`stage1 test` does not take {flag} (`stave test` does)"); }
+        if build_cmd.stage0_only("test", fb) { return Result.Err(f"`stage1 test` does not take {flag} (`stave test` does)"); }
         let valued = text.eq_str(fb, "--target") || text.eq_str(fb, "--filter") || text.eq_str(fb, "--input") || text.eq_str(fb, "--timeout");
         if !valued { return Result.Err(f"unknown flag `{flag}`"); }
         let mut value = string.String.new();

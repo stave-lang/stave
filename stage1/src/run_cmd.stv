@@ -18,7 +18,6 @@ import std.cpu;
 import std.env;
 import std.idx;
 import std.io;
-import std.mem;
 import std.process;
 import std.string;
 import std.vec;
@@ -32,16 +31,6 @@ pub struct RunCli {
     pub root: string.String,
     pub target: string.String,
     pub args: vec.Vec<string.String>,
-}
-
-// The flags of stage0's `run` and `test` that stage1 does not take: a usage error naming the
-// command that does.
-pub fn stage0_only(cmd: &str, flag: &[u8]) -> bool {
-    let fs = ["--features", "--compiler", "--dump", "--dump-dir", "--timings", "--cache", "--alloc-check", "--interp", "--runner", "--diagnostics"];
-    for k in 0..fs.len() {
-        if text.eq_str(flag, fs[k]) && !(text.eq_str(flag, "--diagnostics") && text.eq_str(mem.str_bytes(cmd), "run")) { return true; }
-    }
-    return false;
 }
 
 // Parses the arguments after `run`; argument i of `args` is process argument base_idx + i.
@@ -90,7 +79,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Run
             cli.release = true;
             continue;
         }
-        if stage0_only("run", fb) { return Result.Err(f"`stage1 run` does not take {flag} (`stave run` does)"); }
+        if build_cmd.stage0_only("run", fb) { return Result.Err(f"`stage1 run` does not take {flag} (`stave run` does)"); }
         if !text.eq_str(fb, "--target") && !text.eq_str(fb, "--diagnostics") { return Result.Err(f"unknown flag `{flag}`"); }
         let mut value = string.String.new();
         match inline {

@@ -135,6 +135,17 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     bad_cli(&["build", "--release=1"], "--release takes no value");
     bad_cli(&["build", "--release", "--release"], "--release given twice");
     bad_cli(&["check", "-o", "bin"], "`stage1 check` does not take -o");
+    bad_cli(&["build", "--features", "a,b"], "`stage1 build` does not take --features (`stave build` does)");
+    bad_cli(&["check", "--features=a"], "`stage1 check` does not take --features (`stave check` does)");
+    bad_cli(&["build", "--compiler", "stage1"], "does not take --compiler");
+    bad_cli(&["check", "--timings"], "`stage1 check` does not take --timings");
+    bad_cli(&["build", "--cache", "d"], "does not take --cache");
+    bad_cli(&["check", "--alloc-check"], "does not take --alloc-check");
+    bad_cli(&["build", "--watch"], "`stage1 build` does not take --watch");
+    bad_cli(&["check", "--watch"], "unknown or unsupported flag `--watch`");
+    bad_cli(&["build", "--interp"], "unknown or unsupported flag `--interp`");
+    bad_cli(&["check", "--json"], "unknown or unsupported flag `--json`");
+    bad_cli(&["build", "p", "--features"], "does not take --features");
     bad_cli(&["build", "-o", "a", "-o", "b"], "-o given twice");
     bad_cli(&["build", "-o"], "-o needs a value");
     bad_cli(&["build", "-o", ""], "-o needs a non-empty value");
