@@ -140,7 +140,7 @@ pub fn lossy(b: &[u8]) -> vec.Vec<u8> {
 }
 
 // The length of the Unicode white-space character (`char::is_whitespace`) at b[i], 0 if none.
-fn white_len(b: &[u8], i: usize) -> usize {
+pub fn white_len(b: &[u8], i: usize) -> usize {
     let c = b[i];
     if (c >= 9 && c <= 13) || c == 32 { return 1; }
     let n = b.len();
@@ -156,13 +156,25 @@ fn white_len(b: &[u8], i: usize) -> usize {
 
 // The range of valid UTF-8 `b` without its leading and trailing Unicode white space (`str::trim`).
 pub fn trim_range(b: &[u8]) -> (usize, usize) {
+    let lo = trim_start(b);
+    return (lo, trim_end(b, lo));
+}
+
+// Where valid UTF-8 `b` starts without its leading Unicode white space (`str::trim_start`).
+pub fn trim_start(b: &[u8]) -> usize {
     let mut lo: usize = 0;
-    let mut hi = b.len();
-    while lo < hi {
+    while lo < b.len() {
         let w = white_len(b, lo);
         if w == 0 { break; }
         lo = lo + w;
     }
+    return lo;
+}
+
+// Where valid UTF-8 `b` ends without its trailing Unicode white space (`str::trim_end`), not
+// below lo.
+pub fn trim_end(b: &[u8], lo: usize) -> usize {
+    let mut hi = b.len();
     while hi > lo {
         let mut cut: usize = 0;
         for k in 1..4usize {
@@ -171,7 +183,7 @@ pub fn trim_range(b: &[u8]) -> (usize, usize) {
         if cut == 0 { break; }
         hi = hi - cut;
     }
-    return (lo, hi);
+    return hi;
 }
 
 // Stable merge sort of the indices 0..n by `less`.
