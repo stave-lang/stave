@@ -272,7 +272,7 @@ emt_min_compared=1332
 emt_min_gate_equal=1332
 emt_min_equal=0
 emt_min_same_nodes=0
-emt_unlowered=2
+emt_unlowered=0
 emt_release_every=4
 emt_max_rejects=25
 # jobs whose stack section differs from stage0's in `runstack` / `truncated` or in the `nodes`

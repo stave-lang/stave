@@ -215,7 +215,7 @@ MIR_RUNS_UNKNOWN_PPM=0
 FLOW_EXACT_MIN=1269
 BORROW_EXACT_MIN=1275
 LIR_UNMATCHED_PPM=12000
-LIR_EQUAL_MIN=85079
+LIR_EQUAL_MIN=85089
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
@@ -229,7 +229,7 @@ E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
 E0005T_MATCH_MIN=14
 STATS_EXACT_MIN=8
-EFFECTS_EXACT_MIN=1192
+EFFECTS_EXACT_MIN=1193
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
@@ -237,7 +237,7 @@ WCALL_REFUSED_MAX=2
 WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose callee is not resolved'
 MADE_REFUSED_MAX=3
 MADE_LINE="stage1: not supported: the call graph is not whole: instances whose types are made past the graph's rounds"
-EFFECTS_REFUSED_MAX=43
+EFFECTS_REFUSED_MAX=42
 E0910_MATCH_MIN=5
 A64_DIAGS_EQUAL_MIN=123
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
