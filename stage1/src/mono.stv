@@ -1178,7 +1178,8 @@ impl lw.Lower {
             return;
         }
 
-        if !is_checked_fn(x, d) { return; }
+        // a body with an error is a node without edges, as in stage0's call graph
+        if !is_checked_fn(x, d) || x.fx.body.as_slice()[d as usize] & tc_facts.B_ERROR != 0 { return; }
         let mut node_args = vec.Vec::<u32>.new();
         node_args.extend_from_slice(self.s_mono.fg_keys.args_of(v));
         let mut unk = false;
