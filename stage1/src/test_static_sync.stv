@@ -1,7 +1,8 @@
 // The `Sync` rule of statics (`static_sync`, E0417), through the checker's shared report
 // (`checker_diags`): a `static` whose type is not `Sync`, at its type, with the type's text; the
-// error flag of the static; none for a `Sync` type (structural or an `unsafe(..) impl`), a view
-// type, or a `static mut` (E0809 only).
+// error flag of the static, which hides the deferred data-size E0904; none for a `Sync` type
+// (structural, an `unsafe(..) impl`, a generic impl whose bound holds), a view type, a type with
+// an error, or a `static mut` (E0809 only).
 import checker_diags;
 import diag;
 import diag_sigs;
@@ -10,6 +11,7 @@ import kinds;
 import sigs;
 import tc_facts;
 import tc_rows;
+import test_ffi_check;
 import test_kit;
 import typeck;
 import std.debug;
@@ -64,4 +66,24 @@ test fn sync_and_view_statics() {
 test fn a_static_mut_is_e0809_only() {
     let (d, _, _) = run("import std.cell;\nstatic mut M: cell.UnsafeCell<u32> = cell.UnsafeCell::<u32>.{ v: 0 };\nfn main() {}\n");
     debug.assert(d.len() == 1 && d.code.as_slice()[0] == 809, "E0809, no E0417");
+}
+
+test fn a_generic_impl_whose_bound_fails() {
+    let (d, tc, o) = run("import std.cell;\nstruct W<T> { pub v: T }\nunsafe(\"copies only\") impl<T: Copy> Sync for W<T> {}\nstatic A: W<cell.UnsafeCell<u32>> = W::<cell.UnsafeCell<u32>>.{ v: cell.UnsafeCell::<u32>.{ v: 0 } };\nstatic B: W<u32> = W::<u32>.{ v: 1 };\nfn main() {}\n");
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 417, "E0417 for `A` only: the impl is the only answer for `W`");
+    debug.assert(d.start.as_slice()[0] == o.at(0, "W<cell.UnsafeCell<u32>> =", 0), "at `A`'s type");
+    debug.assert(d.arg_value(0).eq(mem.str_bytes("W<UnsafeCell<u32>>")), "the type's text");
+    debug.assert(has_error(&tc, &o, "A") && !has_error(&tc, &o, "B"), "only `A` has an error");
+}
+
+test fn a_type_with_an_error_is_not_asked() {
+    let (d, _, _) = run("import std.cell;\nstruct W<T> { pub v: T }\nstatic A: W<Nope> = W::<Nope>.{ v: cell.UnsafeCell::<u32>.{ v: 0 } };\nstatic B: Nope = 1;\nfn main() {}\n");
+    debug.assert(test_ffi_check.count(&d, 417) == 0, "no E0417 for a type holding the error type");
+}
+
+test fn the_error_flag_hides_the_deferred_size() {
+    let (d, tc, o) = run("import std.cell;\nstatic A: ([u8; 1099511627776], cell.UnsafeCell<u8>) = ([0; 1099511627776], cell.UnsafeCell::<u8>.{ v: 0 });\nfn main() {}\n");
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 417 && has_error(&tc, &o, "A"), "E0417 only: the data size is not reported");
+    let (d2, tc2, o2) = run("static A: ([u8; 1099511627776], u8) = ([0; 1099511627776], 0);\nfn main() {}\n");
+    debug.assert(test_ffi_check.count(&d2, 417) == 0 && test_ffi_check.count(&d2, 904) == 1 && has_error(&tc2, &o2, "A"), "a Sync twin: the deferred E0904");
 }
