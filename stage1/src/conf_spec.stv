@@ -112,7 +112,7 @@ pub fn discover(root: &str) -> Result<vec.Vec<Case>, io.Error> {
         out.push(Case.{ path: string.String.from_str(root), name: name_of(root), package: !k.is_file(), utf8: true });
         return Result.Ok(out);
     }
-    walk(root, "", &mut out)?;
+    walk(root, &mut out)?;
     let order = text.sorted(out.len(), fn(a: u32, b: u32) -> bool { return text.cmp(out.as_slice()[a as usize].name.as_bytes(), out.as_slice()[b as usize].name.as_bytes()) < 0; });
     let mut sorted = vec.Vec::<Case>.with_capacity(out.len());
     for i in 0..order.len() {
@@ -139,38 +139,72 @@ fn is_link(path: &str) -> bool {
     };
 }
 
-rec fn walk(dir: &str, rel: &str, out: &mut vec.Vec<Case>) -> Result<(), io.Error> {
-    let es = sorted_entries(dir)?;
-    for k in 0..es.names.rows() {
-        let nb = es.names.row(k);
-        if nb.len() == 0 || nb[0] == 46 || nb[0] == 95 { continue; }
-        if !is_utf8(nb) {
-            // stage0 runs it under its lossy name; stage1's paths are UTF-8
-            if es.dir.as_slice()[k] || (es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv"))) {
-                let mut r = text.string_of(text.lossy(nb).as_slice());
-                if mem.str_bytes(rel).len() > 0 { r = paths.join(rel, r.as_str()); }
-                out.push(Case.{ path: string.String.new(), name: r, package: false, utf8: false });
-            }
+// A directory being walked: its entries and the next one to visit.
+struct Frame {
+    dir: string.String,
+    rel: string.String,
+    es: Entries,
+    k: usize,
+    depth: usize,
+    nested: bool,
+}
+
+// Every test below root, depth first in name order (an explicit stack).
+fn walk(root: &str, out: &mut vec.Vec<Case>) -> Result<(), io.Error> {
+    let mut stack = vec.Vec::<Frame>.new();
+    let es = sorted_entries(root)?;
+    stack.push(Frame.{ dir: string.String.from_str(root), rel: string.String.new(), es: es, k: 0, depth: 0, nested: false });
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        if stack.as_slice()[top].k >= stack.as_slice()[top].es.names.rows() {
+            stack.truncate(top);
             continue;
         }
-        let name = text.string_of(nb);
-        let path = paths.join(dir, name.as_str());
-        let r = if mem.str_bytes(rel).len() == 0 then text.string_of(nb) else paths.join(rel, name.as_str());
-        // a symbolic link below the root is no test, as in stage0's walk (a package's own files
-        // are read through links)
-        if is_link(path.as_str()) { continue; }
-        if es.dir.as_slice()[k] {
-            let m = paths.join(path.as_str(), "stave.toml");
-            if files.is_file(m.as_str()) {
-                out.push(Case.{ path: path, name: r, package: true, utf8: true });
-            } else {
-                walk(path.as_str(), r.as_str(), out)?;
+        let next = walk_entry(&mut stack.as_mut_slice()[top], out);
+        match next {
+            Option.Some(sub) => {
+                let (p, r) = sub;
+                let es = sorted_entries(p.as_str())?;
+                stack.push(Frame.{ dir: p, rel: r, es: es, k: 0, depth: 0, nested: false });
             }
-        } else if es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv")) {
-            out.push(Case.{ path: path, name: r, package: false, utf8: true });
+            Option.None => {}
         }
     }
     return Result.Ok(());
+}
+
+// Visits f's next entry, pushing its test to out; the directory to walk next `(path, rel)`, if
+// it is one that is no package.
+fn walk_entry(f: &mut Frame, out: &mut vec.Vec<Case>) -> Option<(string.String, string.String)> {
+    let k = f.k;
+    f.k = k + 1;
+    let dir = f.dir.as_str();
+    let rel = f.rel.as_str();
+    let nb = f.es.names.row(k);
+    if nb.len() == 0 || nb[0] == 46 || nb[0] == 95 { return Option.None; }
+    if !is_utf8(nb) {
+        // stage0 runs it under its lossy name; stage1's paths are UTF-8
+        if f.es.dir.as_slice()[k] || (f.es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv"))) {
+            let mut r = text.string_of(text.lossy(nb).as_slice());
+            if mem.str_bytes(rel).len() > 0 { r = paths.join(rel, r.as_str()); }
+            out.push(Case.{ path: string.String.new(), name: r, package: false, utf8: false });
+        }
+        return Option.None;
+    }
+    let name = text.string_of(nb);
+    let path = paths.join(dir, name.as_str());
+    let r = if mem.str_bytes(rel).len() == 0 then text.string_of(nb) else paths.join(rel, name.as_str());
+    // a symbolic link below the root is no test, as in stage0's walk (a package's own files
+    // are read through links)
+    if is_link(path.as_str()) { return Option.None; }
+    if f.es.dir.as_slice()[k] {
+        let m = paths.join(path.as_str(), "stave.toml");
+        if !files.is_file(m.as_str()) { return Option.Some((path, r)); }
+        out.push(Case.{ path: path, name: r, package: true, utf8: true });
+    } else if f.es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv")) {
+        out.push(Case.{ path: path, name: r, package: false, utf8: true });
+    }
+    return Option.None;
 }
 
 // The files of a package test: key (relative to the package, `/`-separated), whether it is a
@@ -184,34 +218,64 @@ pub struct PackageFiles {
 pub fn package_files(dir: &str) -> Result<PackageFiles, io.Error> {
     let _ = io.read_dir(dir)?;
     let mut pf = PackageFiles.{ keys: ragged.Ragged::<u8>.new(), manifest: vec.Vec::<bool>.new(), nested: vec.Vec::<bool>.new() };
-    tree(dir, "", 0, false, &mut pf);
+    tree(dir, &mut pf);
     return Result.Ok(pf);
 }
 
-// Hidden names are skipped: the files below them are excluded.
-rec fn tree(dir: &str, rel: &str, depth: usize, nested: bool, pf: &mut PackageFiles) {
-    if depth > MAX_DIR_DEPTH { return; }
-    let got = sorted_entries(dir);
-    if got.is_err() { return; }
-    let es = got.unwrap();
-    for k in 0..es.names.rows() {
-        let nb = es.names.row(k);
-        if nb.len() == 0 || nb[0] == 46 { continue; }
-        let name = text.string_of(nb);
-        let path = paths.join(dir, name.as_str());
-        let r = if mem.str_bytes(rel).len() == 0 then text.string_of(nb) else paths.join(rel, name.as_str());
-        if es.dir.as_slice()[k] {
-            let m = paths.join(path.as_str(), "stave.toml");
-            tree(path.as_str(), r.as_str(), depth + 1, nested || files.is_file(m.as_str()), pf);
-        } else {
-            let manifest = text.eq_str(nb, "stave.toml");
-            if (manifest || text.ends_with(nb, mem.str_bytes(".stv"))) && es.file.as_slice()[k] {
-                pf.keys.push_row(r.as_bytes());
-                pf.manifest.push(manifest);
-                pf.nested.push(nested);
+// The files below root, depth first in name order (an explicit stack). Hidden names are
+// skipped: the files below them are excluded.
+fn tree(root: &str, pf: &mut PackageFiles) {
+    let mut stack = vec.Vec::<Frame>.new();
+    push_tree(&mut stack, string.String.from_str(root), string.String.new(), 0, false);
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        if stack.as_slice()[top].k >= stack.as_slice()[top].es.names.rows() {
+            stack.truncate(top);
+            continue;
+        }
+        let depth = stack.as_slice()[top].depth + 1;
+        let next = tree_entry(&mut stack.as_mut_slice()[top], pf);
+        match next {
+            Option.Some(sub) => {
+                let (p, r, nested) = sub;
+                push_tree(&mut stack, p, r, depth, nested);
             }
+            Option.None => {}
         }
     }
+}
+
+// Pushes the frame of dir, unless it lies too deep or cannot be listed.
+fn push_tree(stack: &mut vec.Vec<Frame>, dir: string.String, rel: string.String, depth: usize, nested: bool) {
+    if depth > MAX_DIR_DEPTH { return; }
+    match sorted_entries(dir.as_str()) {
+        Result.Ok(es) => { stack.push(Frame.{ dir: dir, rel: rel, es: es, k: 0, depth: depth, nested: nested }); }
+        Result.Err(_) => {}
+    }
+}
+
+// Visits f's next entry, pushing its file to pf; the directory to list next `(path, rel,
+// nested)`, if it is one.
+fn tree_entry(f: &mut Frame, pf: &mut PackageFiles) -> Option<(string.String, string.String, bool)> {
+    let k = f.k;
+    f.k = k + 1;
+    let nb = f.es.names.row(k);
+    if nb.len() == 0 || nb[0] == 46 { return Option.None; }
+    let name = text.string_of(nb);
+    let path = paths.join(f.dir.as_str(), name.as_str());
+    let r = if f.rel.len() == 0 then text.string_of(nb) else paths.join(f.rel.as_str(), name.as_str());
+    if f.es.dir.as_slice()[k] {
+        let m = paths.join(path.as_str(), "stave.toml");
+        let nested = f.nested || files.is_file(m.as_str());
+        return Option.Some((path, r, nested));
+    }
+    let manifest = text.eq_str(nb, "stave.toml");
+    if (manifest || text.ends_with(nb, mem.str_bytes(".stv"))) && f.es.file.as_slice()[k] {
+        pf.keys.push_row(r.as_bytes());
+        pf.manifest.push(manifest);
+        pf.nested.push(f.nested);
+    }
+    return Option.None;
 }
 
 // Whether code has a row in the diagnostic registry (retired codes included).
