@@ -213,13 +213,13 @@ E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
 E0005T_MATCH_MIN=14
 STATS_EXACT_MIN=8
-EFFECTS_EXACT_MIN=1161
+EFFECTS_EXACT_MIN=1162
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
 WCALL_REFUSED_MAX=2
 WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose callee is not resolved'
-EFFECTS_REFUSED_MAX=44
+EFFECTS_REFUSED_MAX=43
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_SHIFT='^\{"kind":"diagnostic","code":"E0205"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
