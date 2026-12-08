@@ -198,34 +198,34 @@ export STAVE_STD_DIR="$ROOT"
 # type form is in S1_E0005T.
 TYPES_EXACT_MIN=1281
 TYPES_UNKNOWN_PPM=4
-MIR_EXACT_MIN=1218
+MIR_EXACT_MIN=1226
 MIR_UNKNOWN_PPM=8
 MIR_RUNS_UNKNOWN_PPM=0
-FLOW_EXACT_MIN=1236
-BORROW_EXACT_MIN=1245
+FLOW_EXACT_MIN=1242
+BORROW_EXACT_MIN=1248
 LIR_UNMATCHED_PPM=12000
-LIR_EQUAL_MIN=84756
+LIR_EQUAL_MIN=84985
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
 REC_MATCH_MIN=42
-REC_REFUSED_MAX=6
+REC_REFUSED_MAX=5
 SHIFT_MATCH_MIN=4
 MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
 E0904_MATCH_MIN=59
 E0005T_MATCH_MIN=14
 STATS_EXACT_MIN=8
-EFFECTS_EXACT_MIN=1120
+EFFECTS_EXACT_MIN=1173
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
 WCALL_REFUSED_MAX=2
 WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose callee is not resolved'
 EFFECTS_REFUSED_MAX=44
-E0910_MATCH_MIN=3
+E0910_MATCH_MIN=5
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_SHIFT='^\{"kind":"diagnostic","code":"E0205"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
