@@ -41,6 +41,7 @@ test fn run_args_follow_the_path_and_the_dashes() {
     run_err(&["p.stv", "-x"], "unknown flag `-x`");
     run_err(&["p.stv", "--interp"], "does not take --interp");
     run_err(&["p.stv", "--runner", "q"], "does not take --runner");
+    run_err(&["p.stv", "--features", "a"], "`stage1 run` does not take --features (`stave run` does)");
     run_err(&["p.stv", "--release", "--release"], "--release given twice");
     run_err(&["p.stv", "--target"], "--target needs a value");
     run_err(&["p.stv", "--diagnostics=xml"], "--diagnostics takes human or json");
