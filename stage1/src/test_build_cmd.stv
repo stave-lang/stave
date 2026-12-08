@@ -527,6 +527,11 @@ test fn stats_dump_names_the_line_it_leaves_out() {
 // `check` (or `effects`) of single-file program src with the real std, written to a directory of
 // this run alone.
 fn run_disk(src: &str, effects: bool) -> build_cmd.BuildOut {
+    return run_disk_with(src, effects, false);
+}
+
+// `run_disk` with the diagnostics as JSON lines when json.
+fn run_disk_with(src: &str, effects: bool, json: bool) -> build_cmd.BuildOut {
     let prefix = if files.is_file("std/core.stv") then "" else "../";
     let std_p = f"{prefix}std";
     let rt_p = f"{prefix}runtime";
@@ -542,6 +547,7 @@ fn run_disk(src: &str, effects: bool) -> build_cmd.BuildOut {
     let mut cli = build_cmd.Cli.defaults(false);
     cli.root = string.String.from_str(path.as_str());
     cli.effects = effects;
+    cli.json = json;
     return build_cmd.execute_set(&cli, &fl, &set, &tgt);
 }
 
@@ -603,7 +609,7 @@ const INHERITS: &str = "import std.vec;\nfn id<T>(x: T) -> T {\n    return x;\n}
 // E0704 cases `inherited` and `drops`: a non-generic fn without `avx2` reaching instances at
 // `f32x8` that hold or drop it; not one that only borrows it, not a caller with `avx2`.
 test fn inherited_features_of_instances() {
-    let r = run_pkg("app", false, "", INHERITS, false, false, "x86_64-linux", Option.None, 0, true);
+    let r = run_disk_with(INHERITS, false, true);
     let e = r.err.as_slice();
     debug.assert(r.code == fmt_cmd.EXIT_USER, "the caller lacks what the instances inherit");
     debug.assert(test_kit.has(e, "\"message\":\"`main.id` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"inherited\""), "a fn value of an instance that holds the vector");
