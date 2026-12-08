@@ -9,12 +9,16 @@
 //   neither Copy nor a shared reference where it is consumed other than by a call (a `match`
 //   scrutinee, an `if` / `match` value, an aggregate or variant payload element); in an `ensures`
 //   a read of a param whose type is neither a reference nor Copy;
+// - case `mut-result`, when the clause has none of those: an `ensures` reading, outside `old(..)`,
+//   a param a `&mut` in the return type borrows from (`from v`), at the first such read;
 // A clause whose answer depends on a step, type, or trait question not decided here is no answer:
 // its body's error state is not known (`tc_facts.B_ERROR_UNK`) and the program is not built.
 import ast;
 import consteval;
+import layout;
 import decls;
 import diag;
+import diag_tc;
 import generated.node_kinds;
 import generated.terminals;
 import intern;
@@ -29,6 +33,8 @@ import tc_rows;
 import tc_traits;
 import unsafety;
 import ir.types;
+import ir.umap;
+import prims.col;
 import prims.search;
 import std.idx;
 import std.vec;
@@ -146,7 +152,7 @@ fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
     tokens(t, lo, hi, &mut fs);
     steps(tc, sg, ds, t, ps, cx, lo, hi, &mut fs);
     consumed(tc, sg, tree, t, ps, cx, cl, &mut fs);
-    if is_ens { param_reads(tc, sg, ds, tree, t, cut, ps, cx, cl, &mut fs); }
+    let (mut_read, mut_param) = if is_ens then param_reads(tc, sg, ds, tree, t, cut, ps, cx, cl, &mut fs) else (NONE, NONE);
     if !ps.report { return OK; }
     if fs.bad != NONE && (fs.open == NONE || fs.bad < fs.open) {
         if ps.report {
@@ -157,6 +163,26 @@ fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
         return BAD;
     }
     if fs.open != NONE { return OPEN; }
+    if mut_read != NONE {
+        let ret = sg.cx.ty.as_slice()[cx.b.d as usize];
+        let nopend = col.filled(ds.decls(), false);
+        let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
+        let m = mut_ref_in(&mut sg.cx.tab, &sh, ret);
+        if m == OPEN { return OPEN; }
+        if m == BAD {
+            if ps.report {
+                let (f, s, z) = modules.tok_span(lx, set, t, mut_read);
+                // a `self` param's span is its first token, as stage0's span of a node without
+                // children
+                let (pf, pst, pz) = if consteval.kind(tree, mut_param as usize) == K_SELF_PARAM then modules.tok_span(lx, set, t, tree.tok.as_slice()[mut_param as usize]) else diag_tc.node_span(tree, lx, set, t, mut_param);
+                d.begin(211, "mut-result");
+                d.arg("name", tok_text(lx, set, t, mut_read));
+                d.role("param", pf, pst, pz);
+                d.end(f, s, z);
+            }
+            return BAD;
+        }
+    }
     return OK;
 }
 
@@ -341,12 +367,25 @@ fn expr_kids(tree: &ast.Ast, base: usize, m: usize, out: &mut vec.Vec<u32>) {
 }
 
 // The reads of params in an `ensures` clause: each of a type neither a reference nor Copy is a
-// violation.
-fn param_reads(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, ps: &mut Pass, cx: Cx, cl: usize, fs: &mut First) {
+// violation; the first read outside `old(..)` of a param the return's origins name, and that
+// param's node (NONE, NONE: none).
+fn param_reads(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, ps: &mut Pass, cx: Cx, cl: usize, fs: &mut First) -> (u32, u32) {
     let base = cx.b.base;
     let pnodes = params_of(tree, base, cx.b.g);
     let mut pts = vec.Vec::<u32>.new();
     pts.extend_from_slice(sg.params.row(cx.b.d as usize));
+    let origins = sg.rfrom.row(cx.b.d as usize);
+    // the token ranges of the body's `old(..)` arguments
+    let mut olds = vec.Vec::<u32>.new();
+    let (rlo, rhi) = rows_in(tc, cx.b.a, cx.b.z);
+    for x in rlo..rhi {
+        if tc.fx.d.as_slice()[x] != cx.b.d || tc.fx.kind.as_slice()[x] != tc_facts.T_OLD { continue; }
+        let p = tc.fx.tok.as_slice()[x];
+        olds.push(p + 1);
+        olds.push(consteval.close_of(cut, p));
+    }
+    let mut read = NONE;
+    let mut read_p = NONE;
     for r in cl - tree.size.as_slice()[cl] as usize..cl {
         if consteval.kind(tree, r) != K_PRIMARY { continue; }
         let a = tree.tok.as_slice()[r];
@@ -363,7 +402,24 @@ fn param_reads(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: 
         }
         if i == NONE || i as usize >= pts.len() { continue; }
         fs.flag(a, value_ok(tc, sg, ps, cx, pts.as_slice()[i as usize], true));
+        let mut in_old = false;
+        let mut q: usize = 0;
+        while q + 1 < olds.len() {
+            if olds.as_slice()[q] <= a && a < olds.as_slice()[q + 1] { in_old = true; }
+            q = q + 2;
+        }
+        let mut origin = false;
+        for j in 0..origins.len() {
+            if origins[j] & 0xffff_ffffu64 == i as u64 { origin = true; }
+        }
+        if origin && !in_old && (read == NONE || a < read) {
+            read = a;
+            let pn = pnodes.as_slice()[i as usize];
+            let sp = consteval.child(tree, base, pn as usize, K_SELF_PARAM);
+            read_p = if sp != NONE then sp else pn;
+        }
     }
+    return (read, read_p);
 }
 
 // The param nodes of fn row g, in signature order.
@@ -384,4 +440,44 @@ fn params_of(tree: &ast.Ast, base: usize, g: usize) -> vec.Vec<u32> {
         xp = consteval.child(tree, base, xp as usize, K_X_PARAMS);
     }
     return ps;
+}
+
+// Whether a `&mut` is reachable in type v through references, elements, fields, and type
+// arguments (`BAD`: one is); each distinct type is visited once, so the answer is exact.
+fn mut_ref_in(tab: &mut types.Table, sh: &layout.Shapes, v: u32) -> u8 {
+    let mut work = vec.Vec::<u32>.new();
+    let mut kids = vec.Vec::<u32>.new();
+    let mut args = vec.Vec::<u32>.new();
+    let mut seen = umap.Map.new();
+    work.push(v);
+    while work.len() > 0 {
+        let u = work.as_slice()[work.len() - 1];
+        work.truncate(work.len() - 1);
+        if u == NONE || u == ERR || u as usize >= tab.len() || seen.get(u as u64) != NONE { continue; }
+        let _ = seen.insert(u as u64, 0);
+        let tag = tab.tag_of(u);
+        if tag == types.TK_REF && tab.a_of(u) != 0 { return BAD; }
+        kids.clear();
+        tab.kids(u, &mut kids);
+        work.extend_from_slice(kids.as_slice());
+        if tag != types.TK_ADT { continue; }
+        let def = tab.a_of(u) as usize;
+        if def + 1 >= sh.v_lo.len() { continue; }
+        args.clear();
+        args.extend_from_slice(tab.x(u));
+        for w in sh.v_lo.as_slice()[def] as usize..sh.v_lo.as_slice()[def + 1] as usize {
+            let fs = sh.fields.row(w);
+            for k in 0..fs.len() {
+                let f = tab.subst(fs[k], args.as_slice());
+                work.push(f);
+            }
+        }
+    }
+    return OK;
+}
+
+// The source text of token x.
+fn tok_text(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, x: u32) -> &[u8] from set {
+    let (f, s, z) = modules.tok_span(lx, set, t, x);
+    return &set.file(f as usize)[s as usize..(s + z) as usize];
 }

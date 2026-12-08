@@ -841,6 +841,13 @@ test fn contract_operands_worded() {
     }
 }
 
+// E0211 case `mut-result`: an `ensures` reading a param the returned `&mut` borrows from.
+test fn contract_mut_result_worded() {
+    let src = "fn pick(a: &mut u32, b: &mut u32, first: bool) -> &mut u32 from a + b ensures(first || *b > 0) {\n    return if first then a else b;\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let r = run_disk_as(src, false, true, false);
+    debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "\"message\":\"`ensures` cannot read `b`: `result` holds a `&mut` borrowed from it\",\"case\":\"mut-result\""), "the read of `b`");
+}
+
 // Operands stage0 allows: a `&&mut` (no `&mut` borrow token), shared borrows of a param, of
 // `result`, and of a field, a `&mut` param read: built, and run as stage0's.
 test fn contract_operands_allowed_build() {
