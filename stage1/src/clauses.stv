@@ -35,6 +35,7 @@ import resolve;
 import sigs;
 import source;
 import tc_facts;
+import tc_chain;
 import tc_rows;
 import tc_traits;
 import unsafety;
@@ -298,10 +299,10 @@ fn call_ok(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, ps: &m
 // own; 3 words each) into out; false when one is not decided.
 fn bindings(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, x: usize, c: u32, out: &mut vec.Vec<u32>) -> bool {
     let p = ds.parent.as_slice()[c as usize];
-    let mut n = gens(sg, c);
+    let mut n = tc_chain.own_count(sg, c);
     if p != NONE {
         let pk = ds.kind.as_slice()[p as usize];
-        if pk == decls.DK_IMPL || pk == decls.DK_TRAIT { n = n + gens(sg, p); }
+        if pk == decls.DK_IMPL || pk == decls.DK_TRAIT { n = n + tc_chain.own_count(sg, p); }
     }
     out.clear();
     for i in 0..n {
@@ -312,11 +313,6 @@ fn bindings(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, x: usize, c: 
         out.push(w);
     }
     return true;
-}
-
-fn gens(sg: &sigs.Sigs, d: u32) -> usize {
-    let lo = sg.cx.gens.lo.as_slice();
-    return (lo[d as usize + 1] - lo[d as usize]) as usize;
 }
 
 // Whether a value of type v may be passed or read in a clause of body cx: a shared reference (with
@@ -498,52 +494,41 @@ fn mut_ref_in(tab: &mut types.Table, sh: &layout.Shapes, v: u32) -> u8 {
 }
 
 // One value a clause touches: its first token, its last token (NONE for a step's call result or
-// receiver), its text (a node, or a step's callee token), and its type.
+// receiver), its node (a step's: NONE), its form, and its type.
 struct Touched {
-    tok: vec.Vec<u32>,
-    end: vec.Vec<u32>,
-    node: vec.Vec<u32>,
-    form: vec.Vec<u8>,
-    ty: vec.Vec<u32>,
+    tok: u32,
+    end: u32,
+    node: u32,
+    form: u8,
+    ty: u32,
 }
+
+impl Copy for Touched {}
 
 // Touched forms: an expression, a call's result, a built-in's receiver.
 const F_NODE: u8 = 0;
 const F_CALL: u8 = 1;
 const F_RECV: u8 = 2;
 
-impl Touched {
-    fn add(&mut self, tok: u32, end: u32, node: u32, form: u8, ty: u32) {
-        self.tok.push(tok);
-        self.end.push(end);
-        self.node.push(node);
-        self.form.push(form);
-        self.ty.push(ty);
-    }
-
-    // Whether entry i comes before entry j: by first token, then by extent (a step first).
-    fn before(&self, i: usize, j: usize) -> bool {
-        let (ti, tj) = (self.tok.as_slice()[i], self.tok.as_slice()[j]);
-        if ti != tj { return ti < tj; }
-        let ei = self.end.as_slice()[i];
-        let ej = self.end.as_slice()[j];
-        let ki = if ei == NONE then 0u32 else ei - ti + 1;
-        let kj = if ej == NONE then 0u32 else ej - tj + 1;
-        return ki < kj;
-    }
+// Whether touched value a comes before b: by first token, then by extent (a step first).
+fn before(a: Touched, b: Touched) -> bool {
+    if a.tok != b.tok { return a.tok < b.tok; }
+    let ka = if a.end == NONE then 0u32 else a.end - a.tok + 1;
+    let kb = if b.end == NONE then 0u32 else b.end - b.tok + 1;
+    return ka < kb;
 }
 
 // E0211 cases `frozen` / `frozen-self` of clause row cl (tokens lo..=hi).
 fn frozen(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, cx: Cx, cl: usize, lo: u32, hi: u32) -> u8 {
     if ps.frozen == NONE { return OPEN; }
-    let mut tv = Touched.{ tok: vec.Vec::<u32>.new(), end: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), form: vec.Vec::<u8>.new(), ty: vec.Vec::<u32>.new() };
+    let mut tv = vec.Vec::<Touched>.new();
     for e in cl - tree.size.as_slice()[cl] as usize..cl {
         if !consteval.is_expr_kind(consteval.kind(tree, e)) { continue; }
         let v = tc.nty.as_slice()[e];
         if v == NONE { continue; }
         let a = tree.tok.as_slice()[e];
         let z = tree.tok_end.as_slice()[e];
-        tv.add(a, if z > a then z - 1 else a, e as% u32, F_NODE, v);
+        tv.push(Touched.{ tok: a, end: if z > a then z - 1 else a, node: e as% u32, form: F_NODE, ty: v });
     }
     let (rlo, rhi) = rows_in(tc, lo, hi);
     for x in rlo..rhi {
@@ -553,21 +538,21 @@ fn frozen(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
         let call = consteval.tk(t, tok) == terminals.T_L_PAREN;
         let c = tc.fx.decl.as_slice()[x];
         if k == tc_facts.T_FN_VALUE {
-            tv.add(tok, NONE, NONE, F_CALL, tc.fx.ty.as_slice()[x]);
+            tv.push(Touched.{ tok: tok, end: NONE, node: NONE, form: F_CALL, ty: tc.fx.ty.as_slice()[x] });
         } else if k == tc_facts.T_BUILTIN {
-            tv.add(tok, NONE, NONE, F_RECV, tc.fx.ty.as_slice()[x]);
-            tv.add(tok, NONE, NONE, F_CALL, tc.fx.val.as_slice()[x]);
+            tv.push(Touched.{ tok: tok, end: NONE, node: NONE, form: F_RECV, ty: tc.fx.ty.as_slice()[x] });
+            tv.push(Touched.{ tok: tok, end: NONE, node: NONE, form: F_CALL, ty: tc.fx.val.as_slice()[x] });
         } else if (k == tc_facts.T_FN && call && c != NONE && (c as usize) < ds.decls() && sg.sflags.as_slice()[c as usize] & sigs.SF_ABI_INTRINSIC == 0) || k == tc_facts.T_METHOD || k == tc_facts.T_OP || k == tc_facts.T_TRAIT {
-            tv.add(tok, NONE, NONE, F_CALL, tc.fx.val.as_slice()[x]);
+            tv.push(Touched.{ tok: tok, end: NONE, node: NONE, form: F_CALL, ty: tc.fx.val.as_slice()[x] });
         }
     }
     // stable order: by first token, the shorter first
-    let n = tv.tok.len();
+    let n = tv.len();
     let mut ord = vec.Vec::<u32>.new();
     for i in 0..n {
         ord.push(i as% u32);
         let mut at = ord.len() - 1;
-        while at > 0 && tv.before(i, ord.as_slice()[at - 1] as usize) {
+        while at > 0 && before(tv.as_slice()[i], tv.as_slice()[ord.as_slice()[at - 1] as usize]) {
             let w = ord.as_slice()[at - 1];
             ord.as_mut_slice()[at] = w;
             at = at - 1;
@@ -577,14 +562,14 @@ fn frozen(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
     let fz = ps.frozen;
     if !ps.report {
         for i in 0..n {
-            let v = tv.ty.as_slice()[i];
+            let v = tv.as_slice()[i].ty;
             if v != NONE && v != UNK && v != ERR && !tc_rows.is_lit(v) && !consteval.has_error(&sg.cx.tab, v) { let _ = answer(tc, sg, ps, cx, v, fz); }
         }
         return OK;
     }
     for q in 0..n {
         let i = ord.as_slice()[q] as usize;
-        let v = tv.ty.as_slice()[i];
+        let v = tv.as_slice()[i].ty;
         if v == NONE { continue; }
         if v == UNK || tc_rows.is_lit(v) { return OPEN; }
         if v == ERR || consteval.has_error(&sg.cx.tab, v) { continue; }
@@ -593,11 +578,11 @@ fn frozen(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
         if a == OPEN { return OPEN; }
         let (ok, why, part, path) = bkinds_ext.check_frozen_at(&tc.tq, sg, ds, nm, cx.env, v);
         if ok || why == bkinds_ext.NF_UNKNOWN || why == bkinds_ext.NF_NONE { return OPEN; }
-        let tok = tv.tok.as_slice()[i];
+        let tok = tv.as_slice()[i].tok;
         let mut text = vec.Vec::<u8>.new();
-        let form = tv.form.as_slice()[i];
+        let form = tv.as_slice()[i].form;
         if form == F_NODE {
-            let (f, s, z) = diag_tc.node_span(tree, lx, set, t, tv.node.as_slice()[i]);
+            let (f, s, z) = diag_tc.node_span(tree, lx, set, t, tv.as_slice()[i].node);
             clause_line(&set.file(f as usize)[s as usize..(s + z) as usize], &mut text);
         } else {
             if form == F_RECV { text.extend_from_slice(mem.str_bytes("receiver of ")); }
