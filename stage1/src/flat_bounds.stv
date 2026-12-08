@@ -28,12 +28,12 @@
 //   a signature makes `build` refuse.
 // Spans: a call's callee name, a fn item value's path, a method's or unit variant's name, a
 // struct or record literal's `.{`, a written application's type; the param's name as related
-// span. A step whose bindings are not all decided, a call whose argument count the checker
-// refused, a binding of the error type, a literal, or `Self` (but at a written site of a trait,
-// whose `Self` no derived trait holds), and a component this stage does not take apart report
-// nothing: the checker's scan (`tc_silent`) has left such a body's error state unknown. A trait
-// method's `Self` no type was found for leaves its bounds that take `Self` not answered. A body
-// with a report has an error.
+// span. A binding not decided (and, at a step with one, any bound with trait arguments), a call
+// whose argument count the checker refused, a binding of the error type, a literal, or `Self`
+// (but at a written site of a trait, whose `Self` no derived trait holds), and a component this
+// stage does not take apart report nothing: the checker's scan (`tc_silent`) has left such a
+// body's error state unknown. A trait method's `Self` no type was found for leaves its bounds
+// that take `Self` not answered. A body with a report has an error.
 import ast;
 import bkinds_ext;
 import consteval;
@@ -94,7 +94,8 @@ struct Pass {
 // Where one param's rules are checked: the environment and scope, the span, whether the param is
 // the first of its group in `std.soa`, whether a binding holding a param skips the bounds, and
 // whether a `Self` in the binding is a trait's own (checked as stage0 does: no derived trait holds
-// it) or one this stage does not decide (nothing reported).
+// it) or one this stage does not decide (nothing reported), and whether another binding of the
+// step is not decided (a bound with trait arguments is not asked then).
 struct At {
     env: u32,
     sc: consteval.Scope,
@@ -104,6 +105,7 @@ struct At {
     soa_first: bool,
     skip_params: bool,
     trait_self: bool,
+    partial: bool,
 }
 
 impl Copy for At {}
@@ -297,7 +299,7 @@ fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
                 if ps.report { gap = true; }
                 continue;
             }
-            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa(ps, ds, a) && gp == glo, skip_params: skip, trait_self: trait_self(ds, o) };
+            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa(ps, ds, a) && gp == glo, skip_params: skip, trait_self: trait_self(ds, o), partial: false };
             raw.clear();
             raw.extend_from_slice(st.args_of(k));
             let res = param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, a, gp, v, raw.as_slice(), NONE);
@@ -404,15 +406,21 @@ fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
         if gs.len() == 0 { continue; }
         let (f, s, z) = step_span(lx, set, t, cut, k, x);
         if f == NONE { continue; }
-        // every binding decided, or the step is left to the scan's mark
+        // a binding not decided is left to the scan's mark, the others are checked (stage0 checks
+        // each argument it has)
         let last = gs.as_slice()[gs.len() - 1];
         let total = last.b0 + (last.gp_hi - last.gp_lo);
         let mut open = false;
+        let mut decided = false;
         for i in 0..total {
             let (bk, v) = bind(tc, &sg.cx.tab, r, i);
-            if bk == types.GA_ERROR || (bk == types.GA_TYPE && (v == NONE || v == tc_rows.UNK)) { open = true; }
+            if bk == types.GA_ERROR || (bk == types.GA_TYPE && (v == NONE || v == tc_rows.UNK)) {
+                open = true;
+            } else {
+                decided = true;
+            }
         }
-        if open { continue; }
+        if !decided { continue; }
         if env_d != body {
             let (e, s2) = env_of(tc, sg, ds, body);
             env = e;
@@ -447,7 +455,7 @@ fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
                 let j = gp - g.gp_lo;
                 let (bk, v) = bind(tc, &sg.cx.tab, r, g.b0 + j);
                 if bk != types.GA_TYPE { continue; }
-                let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && g.i0 + j == 0, skip_params: false, trait_self: false };
+                let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && g.i0 + j == 0, skip_params: false, trait_self: false, partial: open };
                 let o = ds_owner(sg, ds, g.decl, gp);
                 if param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, o, gp, v, args.as_slice(), sf) != 0 { hit = true; }
             }
@@ -491,7 +499,7 @@ fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: 
         for gp in glo..ghi {
             let j = gp - glo;
             if 3 * j + 1 >= args.len() || args[3 * j] != types.GA_TYPE { continue; }
-            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && j == 0, skip_params: st.alias.as_slice()[k], trait_self: trait_self(ds, o) };
+            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && j == 0, skip_params: st.alias.as_slice()[k], trait_self: trait_self(ds, o), partial: false };
             res = res | param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, a, gp, args[3 * j + 1], args, NONE);
         }
         // a bound not decided: a body has an error without a report, a signature makes `build`
@@ -544,6 +552,7 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
         let tr = sg.b_trait.as_slice()[bx];
         if tr == NONE { continue; }
         if tr != ps.flat && tr != ps.frozen {
+            if at.partial && sg.b_args.row(bx).len() > 0 { continue; }
             let h = tc.tq.bound_holds(sg, at.env, v, bx, args, sf);
             if h == tc_traits.A_WAIT { ps.waited = true; }
             if !ps.report || h == tc_traits.A_YES { continue; }

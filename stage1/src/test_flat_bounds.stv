@@ -185,6 +185,12 @@ test fn receiver_self_is_the_type_found() {
     debug.assert(test_unsafety.flags(&tc3, &o3, "g") & tc_facts.B_ERROR != 0, "the body has an error");
 }
 
+test fn decided_bindings_of_a_step_with_an_open_one() {
+    // `U` is not inferred (E0202): `T`'s bound is still checked, as stage0 checks each argument
+    let (d, _, o) = run("trait A {\n    fn a(&self) -> u8;\n}\nfn need<T: A, U>(x: T) -> Option<U> {\n    return Option.None;\n}\nfn main() {\n    let _ = need(1u8);\n}\n");
+    debug.assert(says(&d, 901, o.at(0, "need(1u8", 0), "`u8` does not implement `A`", o.at(0, "T: A, U", 0)), "the decided binding's bound");
+}
+
 test fn unworded_rules_refuse() {
     let (d, _, _, gap) = run_gap("struct P<T> { pub v: T }\nfn g(x: Option<P<&u8>>) {}\nfn main() {}\n");
     debug.assert(d.len() == 0 && gap, "a view for a param without `view` in a signature: no report, `build` refuses");
