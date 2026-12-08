@@ -655,6 +655,17 @@ test fn a_chain_of_distinct_generics_is_checked() {
     src.push_str("fn f70<T>(x: T, c: u32) -> u32 {\n    return c;\n}\nfn main() {\n    let r = f1(1u16, 0u32);\n}\n");
     let c = run_disk(src.as_str(), false);
     debug.assert(c.code == fmt_cmd.EXIT_OK && c.err.len() == 0, "check accepts it");
+    // its types are taller than any bound on heights: the graph is whole, and a `rec fn` on no
+    // cycle has stage0's warning
+    let mut wsrc = string.String.new();
+    for k in 1..n {
+        let j = k + 1;
+        let line = f"fn f{k}<T>(x: T, c: u32) -> u32 \{ return f{j}((x, 1u8), c + 1u32); \}\n";
+        wsrc.push_str(line.as_str());
+    }
+    wsrc.push_str("fn f70<T>(x: T, c: u32) -> u32 {\n    return c;\n}\nrec fn lone(n: u32) -> u32 {\n    return n;\n}\nfn main() {\n    let r = f1(1u16, 0u32) + lone(1u32);\n}\n");
+    let w = run_disk(wsrc.as_str(), false);
+    debug.assert(w.code == fmt_cmd.EXIT_OK && test_kit.has(w.err.as_slice(), "warning[E1411]"), "check warns as stage0");
     // the same through drops: each type's `drop` makes the next type
     let mut dsrc = string.String.new();
     for k in 1..n {

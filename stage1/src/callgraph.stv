@@ -78,11 +78,12 @@
 // instantiation chain may cut the graph short), more than `INST_MAX` instances of one generic or
 // an instance of a user generic this graph cannot make (stage0's depth check or chain limit may
 // cut the graph), a type taller than `HEIGHT_MAX` or a chain of parts longer (drop glue chains of
-// one generic: stage0 cuts its whole graph at 256 instances of one generic on a chain), a body not
-// decided (its fn values are not known), a fn value made of a generic or `dispatch` fn or one an
-// instance's argument holds, or a `Drop` impl of a built-in package whose param bounds have
-// methods. Code of a built-in package recurses through no chain of growing types: its instances
-// asked for here are bounded as the user ones.
+// one generic: stage0 cuts its whole graph at 256 instances of one generic on a chain; a graph of
+// `build_all` follows those chains itself and cuts where stage0 does, so no height bounds it), a
+// body not decided (its fn values are not known), a fn value made of a generic or `dispatch` fn
+// or one an instance's argument holds, or a `Drop` impl of a built-in package whose param bounds
+// have methods. Code of a built-in package recurses through no chain of growing types: its
+// instances asked for here are bounded as the user ones.
 import ast;
 import bkinds;
 import cg_drops;
@@ -942,9 +943,11 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         st.kn_tr_display = kn.tr_display;
         st.string_ty = cg_whole.string_adt_ty(sg, kn.string_new);
     }
-    let mut hs = vec.Vec::<u32>.new();
-    let (tall, _) = sg.cx.tab.heights(HEIGHT_MAX, &mut hs);
-    if tall != NONE || cg_drops.std_hold_depth(ds, sg, &x.ix, &sg.cx.tab) > 3 || part_depth(&x, &sg.cx.tab) > HEIGHT_MAX { g.unknown(W_TALL); }
+    if !whole_builtins {
+        let mut hs = vec.Vec::<u32>.new();
+        let (tall, _) = sg.cx.tab.heights(HEIGHT_MAX, &mut hs);
+        if tall != NONE || cg_drops.std_hold_depth(ds, sg, &x.ix, &sg.cx.tab) > 3 || part_depth(&x, &sg.cx.tab) > HEIGHT_MAX { g.unknown(W_TALL); }
+    }
     // a user generic type: its instances' fields are not in the table
     for d in 0..nd {
         let k = ds.kind.as_slice()[d];
