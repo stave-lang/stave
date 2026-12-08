@@ -168,4 +168,5 @@ test fn report_lines_and_counts_are_stage0_s() {
     debug.assert(c[2] == 1 && c[3] == 1 && c[4] == 1 && c[6] == 1, "the summary parses back");
     debug.assert(conf_run.counts_of(mem.str_bytes("conformance: 1 negative")).is_none(), "a short line is no report");
     debug.assert(text.eq_str(conf_run.debug_text(mem.str_bytes("a\"b\\\n\t\x01")).as_bytes(), "\"a\\\"b\\\\\\n\\t\\u{1}\""), "Rust's {:?}");
+    debug.assert(text.eq_str(conf_run.debug_text(mem.str_bytes("a\u{200b}b\u{e9}\u{1}\u{a0}\u{301}\u{7f}\u{9f}\u{feff}\u{e000}\u{4e2d}")).as_bytes(), "\"a\\u{200b}b\u{e9}\\u{1}\\u{a0}\\u{301}\\u{7f}\\u{9f}\\u{feff}\\u{e000}\u{4e2d}\""), "Rust's {:?} of non-ASCII: format, space, mark, control, private use escaped; letters kept");
 }

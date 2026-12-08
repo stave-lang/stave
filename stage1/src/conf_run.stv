@@ -364,12 +364,61 @@ pub fn judge_build(ts: &conf_spec.Spec, code: i32, status: &[u8], obs: &harness.
     return Verdict.{ o: O_PASSED, details: fails };
 }
 
-// Rust's `{:?}` of a string.
+// Whether Rust's `{:?}` writes non-ASCII code point cp as `\u{...}`: C1 controls, white
+// space, format and default-ignorable code points, the common combining-mark blocks, private use,
+// and noncharacters. Rust also escapes every unassigned code point and every other grapheme
+// extender; its full Unicode tables are not kept here.
+fn escaped(cp: u32) -> bool {
+    let r: [u32; 82] = [
+        0x80, 0x9F, 0xA0, 0xA0, 0xAD, 0xAD, 0x300, 0x36F, 0x483, 0x489, 0x591, 0x5BD, 0x600,
+        0x605, 0x61C, 0x61C, 0x6DD, 0x6DD, 0x70F, 0x70F, 0x890, 0x891, 0x8E2, 0x8E2, 0x115F,
+        0x1160, 0x1680, 0x1680, 0x17B4, 0x17B5, 0x180B, 0x180F, 0x1AB0, 0x1AFF, 0x1DC0, 0x1DFF,
+        0x2000, 0x200F, 0x2028, 0x202F, 0x205F, 0x206F, 0x20D0, 0x20F0, 0x3000, 0x3000, 0x302A,
+        0x302F, 0x3099, 0x309A, 0x3164, 0x3164, 0xE000, 0xF8FF, 0xFDD0, 0xFDEF, 0xFE00, 0xFE0F,
+        0xFE20, 0xFE2F, 0xFEFF, 0xFEFF, 0xFFA0, 0xFFA0, 0xFFF0, 0xFFFB, 0xFFFE, 0xFFFF, 0x110BD,
+        0x110BD, 0x110CD, 0x110CD, 0x13430, 0x1343F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0000,
+        0xE0FFF, 0xF0000, 0x10FFFF
+    ];
+    let mut k: usize = 0;
+    while k < r.len() {
+        if cp >= r[k] && cp <= r[k + 1] { return true; }
+        k = k + 2;
+    }
+    return false;
+}
+
+fn push_unicode(o: &mut vec.Vec<u8>, cp: u32) {
+    let mut digits: u32 = 1;
+    while digits < 8 && (cp >> (digits * 4)) != 0 { digits = digits + 1; }
+    bytes.push_str(o, "\\u{");
+    bytes.push_hex(o, cp as u64, digits as usize);
+    o.push(125);
+}
+
+// Rust's `{:?}` of a string (UTF-8).
 pub fn debug_text(b: &[u8]) -> string.String {
     let mut o = vec.Vec::<u8>.new();
     o.push(34);
-    for i in 0..b.len() {
+    let mut i: usize = 0;
+    while i < b.len() {
         let c = b[i];
+        if c >= 128 {
+            let n: usize = if c >= 240 then 4 else if c >= 224 then 3 else if c >= 192 then 2 else 1;
+            if n == 1 || i + n > b.len() {
+                o.push(c);
+                i = i + 1;
+                continue;
+            }
+            let mut cp: u32 = (c as u32) & (if n == 2 then 31u32 else if n == 3 then 15u32 else 7u32);
+            for k in 1..n { cp = (cp << 6) | ((b[i + k] as u32) & 63); }
+            if escaped(cp) {
+                push_unicode(&mut o, cp);
+            } else {
+                o.extend_from_slice(&b[i..i + n]);
+            }
+            i = i + n;
+            continue;
+        }
         if c == 34 || c == 92 {
             o.push(92);
             o.push(c);
@@ -382,12 +431,11 @@ pub fn debug_text(b: &[u8]) -> string.String {
         } else if c == 0 {
             bytes.push_str(&mut o, "\\0");
         } else if c < 32 || c == 127 {
-            bytes.push_str(&mut o, "\\u{");
-            bytes.push_hex(&mut o, c as u64, if c < 16 then 1usize else 2usize);
-            o.push(125);
+            push_unicode(&mut o, c as u32);
         } else {
             o.push(c);
         }
+        i = i + 1;
     }
     o.push(34);
     return text.string_of(text.lossy(o.as_slice()).as_slice());
