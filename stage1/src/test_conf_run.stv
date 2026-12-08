@@ -113,6 +113,22 @@ test fn only_a_refusal_is_a_gap_every_other_exit_2_fails() {
     debug.assert(conf_run.judge_build(&neg, 1, mem.str_bytes(""), &rows(&[0u8], &[201u16], &["a.stv"], &[3u32])).o == conf_run.O_PASSED, "negative, exactly its errors");
 }
 
+test fn a_target_without_front_end_is_judged_on_its_parse() {
+    let none = harness.Observed.new();
+    // a typeck code: not final after parsing
+    let neg = spec_of(rows(&[0u8], &[202u16], &["a.stv"], &[5u32]));
+    let v1 = conf_run.judge_parsed_only(&neg, "gpu-sm86", 0, mem.str_bytes(""), &none);
+    debug.assert(v1.o == conf_run.O_NEEDS && lines_are(&v1.details, &["resolve"]), "needs resolve");
+    // a parse code is final: present, the test is judged; absent, it fails
+    let p = spec_of(rows(&[0u8], &[4u16], &["a.stv"], &[2u32]));
+    debug.assert(conf_run.judge_parsed_only(&p, "gpu-sm86", 1, mem.str_bytes(""), &rows(&[0u8], &[4u16], &["a.stv"], &[2u32])).o == conf_run.O_PASSED, "parse error found");
+    let v3 = conf_run.judge_parsed_only(&p, "gpu-sm86", 0, mem.str_bytes(""), &none);
+    debug.assert(v3.o == conf_run.O_FAILED && lines_are(&v3.details, &["missing: error E0004 at a.stv:2", "(stopped before `resolve`, not implemented yet; these codes are final)", "compiler: `resolve` is not implemented yet for this program: target `gpu-sm86` has no stage1 front end"]), "parse error missing");
+    // a positive test with nothing final to compare: not run
+    let pos = spec_of(harness.Observed.new());
+    debug.assert(conf_run.judge_parsed_only(&pos, "gpu-sm86", 0, mem.str_bytes(""), &none).o == conf_run.O_NEEDS, "positive: needs resolve");
+}
+
 test fn args_take_release_and_compiler_choices() {
     let mut a = vec.Vec::<string.String>.new();
     debug.assert(!conf_run.release_from_args(a.as_slice()).unwrap(), "none");

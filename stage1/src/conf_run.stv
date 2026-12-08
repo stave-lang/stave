@@ -9,11 +9,15 @@
 // `EXIT` expectation. A target this CPU cannot run is `not run` (E1001). `RESOURCE-LIMIT` and
 // `INTERP-REPORT` have no effect here, as in `stave test` (other tools read them).
 //
-// A build stage1 refuses (exit 2) stopped before the stage it names: the diagnostics of the
-// stages before it are final and compared exactly (a mismatch fails); a negative test whose
-// every annotated code is final is judged on them; any other test is `not run ...: needs <stage>
-// (not implemented yet)`. `ARGS` takes `--release` and `--compiler cpu|auto` (the runner is the
-// compiler, so it selects none); another flag fails the test.
+// A test is `ok` only when stage1 checked everything stage0's verdict rests on, and `not run`
+// only for a gap of stage1 itself. A build stage1 refuses (its last line `fmt_cmd.push_refusal`'s;
+// the runner's `check` refuses where `build` does) stopped before the stage it names: the
+// diagnostics of the stages before it are final and compared exactly (a mismatch fails); a
+// negative test whose every annotated code is final is judged on them; any other test is `not
+// run ...: needs <stage> (not implemented yet)`. Every other exit 2 fails, as in stage0. A target
+// stage1 has no front end for is lexed and parsed, then judged as refused before `resolve`.
+// `ARGS` takes `--release` and `--compiler cpu|auto` (the runner is the compiler, so it selects
+// none); another flag fails the test.
 //
 // A directory of tests runs one child process per test, sequentially in name order: this
 // executable (read from `/proc/self/exe`, started with this process's argv[0], environment,
@@ -324,6 +328,19 @@ pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[
     return verdict(O_NEEDS, st);
 }
 
+// The verdict of a test for target tname, which stage1 has no front end for, from lexing and
+// parsing it (exit status `code`): a build refused before `resolve`.
+pub fn judge_parsed_only(ts: &conf_spec.Spec, tname: &str, code: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
+    let mut why = vec.Vec::<u8>.new();
+    bytes.push_str(&mut why, "target `");
+    bytes.push_str(&mut why, tname);
+    bytes.push_str(&mut why, "` has no stage1 front end");
+    let mut line = vec.Vec::<u8>.new();
+    line.extend_from_slice(status);
+    fmt_cmd.push_refusal(&mut line, "resolve", why.as_slice());
+    return judge_incomplete(ts, mem.str_bytes("resolve"), code, line.as_slice(), obs);
+}
+
 // The verdict of a test's build: exit status `code`, `status` the non-diagnostic text after the
 // rendered diagnostics, `obs` what they were. A refusal (`fmt_cmd.refused_stage`) is judged
 // incomplete; any other exit is compared as stage0 compares it. O_PASSED: the build part passed.
@@ -454,8 +471,10 @@ fn judge_run(c: &conf_spec.Case, ts: &conf_spec.Spec, elf: &[u8], limit_ms: u64)
 fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) -> Verdict {
     let tb = mem.str_bytes(tname);
     let to = loops_cmd.target_of(if tb.len() == 0 then "x86_64-linux-v2" else tname);
-    if to.is_none() { return verdict(O_NEEDS, string.String.from_str("codegen")); }
-    let target = to.unwrap();
+    // A target stage1 has no front end for (`gpu-sm86`): the test is lexed and parsed, which no
+    // target changes, and judged as a build refused before `resolve`.
+    let front = to.is_some();
+    let target = if front then to.unwrap() else loops_cmd.target_of("x86_64-linux-v2").unwrap();
     let mut release = false;
     match release_from_args(ts.args.as_slice()) {
         Result.Ok(r) => { release = r; }
@@ -463,7 +482,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) 
     }
     let mut b = build_cmd.Cli.defaults(!ts.check_only && !ts.parse_only);
     b.conformance = true;
-    b.parse_only = ts.parse_only;
+    b.parse_only = ts.parse_only || !front;
     b.release = release;
     b.root = text.string_of(c.path.as_bytes());
     b.target = text.string_of(target.name.as_bytes());
@@ -476,6 +495,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) 
     let res = built.unwrap();
     let status = &res.err.as_slice()[res.shown..res.err.len()];
     let obs = pick(&res.observed, ST_NONE);
+    if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
     let v = judge_build(ts, res.code, status, &obs);
     if v.o != O_PASSED || ts.negative() || ts.check_only || ts.parse_only || !ts.is_run() { return v; }
     if !run_cmd.runnable(&target) {

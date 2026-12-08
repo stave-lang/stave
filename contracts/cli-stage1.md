@@ -219,11 +219,14 @@ refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this
 and is judged as stage0 judges its own refused builds: the codes of the stages before it
 (stage0's code-to-stage table, at most through `borrowck`) are final and compared exactly, a
 mismatch failing the test with stage0's `(stopped before ...)` line; a negative test whose every
-annotated code is final is judged on them and the exit status; any other such test, and every
-test for a target stage1 builds no code for (AArch64 `TARGET`s, `gpu-sm86`) that needs one, is
-`not run ...: needs <stage> (not implemented yet)`, never passed. Every other exit 2 is a failure,
-judged as stage0 judges a compiler exit 2 (`compiler: <message>`, `compiler exit 2, expected N`);
-a library root has no `fn main` there, as in stage0's test pipeline. A directory that is no package runs each of its tests in a child
+annotated code is final is judged on them and the exit status; any other such test is `not run
+...: needs <stage> (not implemented yet)`, never passed. Every other exit 2 is a failure, judged
+as stage0 judges a compiler exit 2 (`compiler: <message>`, `compiler exit 2, expected N`); a
+library root has no `fn main` there, as in stage0's test pipeline. For a target stage1 builds no
+code for, all that stage1 can run runs first: an AArch64 `TARGET` test is checked and built as any
+other, so only one that needs code is `needs codegen`; a `gpu-sm86` test, for which stage1 has no
+front end, is lexed and parsed (a `PARSE-ONLY` test is judged in full) and judged as a build
+refused before `resolve`. A directory that is no package runs each of its tests in a child
 process, sequentially in name order: the stage1 executable itself (`/proc/self/exe`, started with
 this argv[0], environment, and working directory) as `stage1 test PATH --case NAME [--target T]
 [--timeout S]`, which runs PATH (a package or a `.stv` file) as the one test NAME, with no `test
