@@ -28,6 +28,7 @@ import source;
 import tc_builtins;
 import tc_facts;
 import tc_rows;
+import text;
 import ir.features;
 import ir.types;
 import std.idx;
@@ -121,24 +122,13 @@ fn op_text(out: &mut vec.Vec<u8>, tab: &types.Table, b: u32, ty: u32) {
     out.extend_from_slice(&mem.str_bytes(OPS)[a..z]);
 }
 
-fn push_num(out: &mut vec.Vec<u8>, v: u32) {
-    let mut p: u32 = 1;
-    while p * 10 <= v {
-        p = p * 10;
-    }
-    while p > 0 {
-        out.push((48 + v / p % 10) as% u8);
-        p = p / 10;
-    }
-}
-
 // The table key of vector or mask type ty into out (appended); false for another type or a
 // vector with a generic lane.
 fn key_of(out: &mut vec.Vec<u8>, tab: &types.Table, ty: u32) -> bool {
     let tag = tab.tag_of(ty);
     if tag == types.TK_MASK {
         out.push(109);
-        push_num(out, tab.a_of(ty));
+        text.push_u32(out, tab.a_of(ty));
         return true;
     }
     if tag != types.TK_VECTOR { return false; }
@@ -146,7 +136,7 @@ fn key_of(out: &mut vec.Vec<u8>, tab: &types.Table, ty: u32) -> bool {
     let lt = tab.tag_of(lane);
     if lt == types.TK_INT {
         out.push(if tab.is_signed(lane) then 105u8 else 117u8);
-        push_num(out, tab.int_bits(lane));
+        text.push_u32(out, tab.int_bits(lane));
         return true;
     }
     if lt != types.TK_FLOAT { return false; }
