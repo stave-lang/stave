@@ -815,17 +815,44 @@ test fn inherited_wide_edge_next_to_a_report_refuses() {
     }
 }
 
-// A contract clause holding a closure, an f-string, or a `&mut` borrow (stage0's E0211, not
-// worded here) refuses the build.
-test fn contract_operand_forms_refused() {
+// E0211 of a clause's operands, one shape per rule, as stage0 words it: the program is rejected
+// (exit 1), never built.
+test fn contract_operands_worded() {
+    let plain = "\"message\":\"this expression is not allowed in a contract\"";
     let srcs = [
+        // a closure in an `extern` export's `ensures`, an f-string, a `&mut` borrow
         "extern \"C\" fn f(a: i32) -> i32 ensures(fn(x: i32) -> bool { return x > 0; }(result)) {\n    return a;\n}\nfn main() -> i32 {\n    return 0;\n}\n",
         "fn f(a: i32) -> i32 requires(f\"{a}\".len() > 0) {\n    return a;\n}\nfn main() -> i32 {\n    return f(1) - 1;\n}\n",
         "fn bump(x: &mut i32) -> bool {\n    *x = *x + 1;\n    return true;\n}\nfn f(a: i32) -> i32 ensures(bump(&mut 1i32)) {\n    return a;\n}\nfn main() -> i32 {\n    return f(0);\n}\n",
+        // `unsafe`, `?`, a fn type
+        "fn g(p: *const i32) -> i32 requires(unsafe(\"p is valid\") p.read() > 0) {\n    return 1;\n}\nfn main() -> i32 {\n    return 0;\n}\n",
+        "fn h(a: i32) -> Option<i32> {\n    return Option.Some(a);\n}\nfn g(a: i32) -> Option<i32> ensures(h(a)? > 0) {\n    return Option.Some(a);\n}\nfn main() -> i32 {\n    return 0;\n}\n",
+        "fn g(a: i32) -> i32 requires(size_of::<fn(i32) -> i32>() == 16) {\n    return a;\n}\nfn main() -> i32 {\n    return g(0);\n}\n",
+        // a method that takes `&mut self` through autoref, a `static`, a param taken by value
+        "import std.vec;\nfn g(v: &mut vec.Vec<u32>) -> usize requires(v.pop().is_some()) {\n    return v.len();\n}\nfn main() -> i32 {\n    return 0;\n}\n",
+        "static LIMIT: u32 = 4;\nfn g(x: u32) -> u32 requires(LIMIT > x) {\n    return x;\n}\nfn main() -> i32 {\n    return 0;\n}\n",
+        "import std.vec;\nfn take(v: vec.Vec<u32>) -> u32 {\n    return 0;\n}\nfn g(x: u32) -> u32 requires(take(vec.Vec::<u32>.new()) <= x) {\n    return x;\n}\nfn main() -> i32 {\n    return 0;\n}\n",
     ];
-    for i in 0..3usize {
+    for i in 0..9usize {
+        let r = run_disk_as(srcs[i], false, true, false);
+        let b = run_disk_as(srcs[i], false, true, true);
+        debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), plain), "E0211 without a case");
+        debug.assert(b.code == fmt_cmd.EXIT_USER && !b.has_elf, "not built");
+    }
+}
+
+// Operands stage0 allows: a `&&mut` (no `&mut` borrow token), shared borrows of a param, of
+// `result`, and of a field, a `&mut` param read: built, and run as stage0's.
+test fn contract_operands_allowed_build() {
+    let srcs = [
+        "fn peek(r: &&mut i32) -> bool {\n    return **r > 0;\n}\nfn g(p: &mut i32) -> i32 requires(peek(&&mut *p)) {\n    return *p;\n}\nfn main() -> i32 {\n    let mut k: i32 = 1;\n    return g(&mut k) - 1;\n}\n",
+        "fn peek(r: &i32) -> bool {\n    return *r > 0;\n}\nfn g(a: i32) -> i32 requires(peek(&a)) ensures(peek(&result)) {\n    return a;\n}\nfn main() -> i32 {\n    return g(1) - 1;\n}\n",
+        "struct P {\n    x: i32,\n}\nfn peek(r: &i32) -> bool {\n    return *r > 0;\n}\nfn g(p: &P) -> i32 requires(peek(&p.x)) {\n    return p.x;\n}\nfn main() -> i32 {\n    let p = P.{ x: 1 };\n    return g(&p) - 1;\n}\n",
+        "fn g(p: &mut i32) -> i32 requires(*p > 0) ensures(result == *p) {\n    return *p;\n}\nfn main() -> i32 {\n    let mut k: i32 = 1;\n    return g(&mut k) - 1;\n}\n",
+    ];
+    for i in 0..4usize {
         let r = run_disk_as(srcs[i], false, true, true);
-        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "`typeck` is not implemented yet"), "refused with exit 2, no ELF");
+        debug.assert(r.code == fmt_cmd.EXIT_OK && r.has_elf, "built");
     }
 }
 

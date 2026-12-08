@@ -267,7 +267,7 @@ S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E001
 # compile-time data past 64 MiB; E0911's plain shape, a concrete type query without a layout).
 S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment |"code":"E0902".*"message":"type instance limit |"code":"E0904".*"message":"compile-time data of type |"code":"E0911".*"message":"`[^"]*` has no layout for '
 # Messages of the shapes of those codes that later stages raise.
-LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0211".*"message":"(this expression is not allowed in a contract"|a trait impl method cannot have contracts"|`[^"]*` cannot be used in a contract: |`ensures` cannot read )|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
+LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0211".*"message":"(a trait impl method cannot have contracts"|`[^"]*` cannot be used in a contract: |`ensures` cannot read )|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
 
 # types_keyed DIR: compares DIR/0/types.txt and DIR/1/types.txt by key (above); writes
 # DIR/types.count (`LINES UNKNOWN EXACT`) and, on a difference, DIR/types.diff (its first line).

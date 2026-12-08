@@ -8,6 +8,7 @@ import bkinds;
 import bkinds_ext;
 import callgraph;
 import callrules;
+import clauses;
 import captures;
 import cg_ext;
 import consteval;
@@ -707,6 +708,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         spawn_scope.check(&mut d, &mut c, &sg, &ds, &lx, set, &toks, &tree);
         static_mut.report(&mut d, &c, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
         sig_gap = flat_bounds.check(&mut d, &mut c, &mut sg, &ds, &nm, &lx, set, &toks, &cut, &tree);
+        let clause_gap = clauses.check(&mut d, &mut c, &mut sg, &ds, &nm, &lx, set, &toks, &cut, &tree);
+        sig_gap = sig_gap || clause_gap;
         diag_forget.forget_views(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
         typedepth.body_types(&mut d, &c, &lx, set, &toks);
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);

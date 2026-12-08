@@ -64,8 +64,6 @@ const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
 const K_FROM: u8 = node_kinds.KIND_FROM;
 const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
 const K_PARAM_FROM: u8 = node_kinds.KIND_PARAM_FROM;
-const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
-const K_UNARY: u8 = node_kinds.KIND_UNARY;
 
 impl tc_rows.Typeck {
     // The body being checked may have a stage0 diagnostic this stage does not report.
@@ -79,10 +77,6 @@ impl tc_rows.Typeck {
         // while a question is not answered yet the scan goes on, so the body asks all its
         // questions in one round (`tc_traits`)
         let f = self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g);
-        if clause_operand_refused(t, tree, lo, g) {
-            let o = self.fx.body.as_slice()[d as usize];
-            self.fx.body.as_mut_slice()[d as usize] = o | tc_facts.B_ERROR;
-        }
         if f == F_OTHER && !self.tq.pending {
             self.stage0_only();
             return;
@@ -364,23 +358,4 @@ fn in_thread(sg: &sigs.Sigs, c: u32) -> bool {
 
 fn tk(t: &lex.Tokens, tok: u32) -> u8 {
     return consteval.tk(t, tok);
-}
-
-// Whether a `requires` / `ensures` clause among rows lo..=g holds a closure literal, an f-string,
-// or a `&mut` borrow: operands stage0 rejects there (E0211), which this stage does not word, so
-// the body counts as one with an error (a build is refused).
-fn clause_operand_refused(t: &lex.Tokens, tree: &ast.Ast, lo: usize, g: usize) -> bool {
-    for r in lo..g + 1 {
-        let k = consteval.kind(tree, r);
-        if k != K_REQUIRES && k != K_ENSURES { continue; }
-        let a = tree.size.as_slice()[r] as usize;
-        for q in r - a..r {
-            let qk = consteval.kind(tree, q);
-            let qa = tree.tok.as_slice()[q];
-            let tk = consteval.tk(t, qa);
-            if qk == K_PRIMARY && (tk == terminals.T_KW_FN || tk == terminals.T_FMT_LIT) { return true; }
-            if qk == K_UNARY && (tk == terminals.T_AMP || tk == terminals.T_AMP_AMP) && consteval.tk(t, qa + 1) == terminals.T_KW_MUT { return true; }
-        }
-    }
-    return false;
 }

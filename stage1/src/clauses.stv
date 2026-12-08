@@ -1,0 +1,387 @@
+// The operand rules of `requires` / `ensures` clauses stage0's checker applies once a fn body is
+// typed (E0211), over the checked bodies and the checker's facts (`tc_facts` rows); a body with a
+// report has an error.
+// - no case, at most one per clause, at its first violation in source order: a token `unsafe`,
+//   `fn`, `spawn`, an f-string, `?`, or `&` followed by `mut`; a `static` named; an intrinsic
+//   called (at its name); a call of an `unsafe` fn or method or one with a param that takes
+//   neither a shared reference nor a Copy value (at the callee's name; a user operator at its
+//   token); a built-in method that borrows its receiver `&mut` or reborrows it; a value that is
+//   neither Copy nor a shared reference where it is consumed other than by a call (a `match`
+//   scrutinee, an `if` / `match` value, an aggregate or variant payload element); in an `ensures`
+//   a read of a param whose type is neither a reference nor Copy;
+// A clause whose answer depends on a step, type, or trait question not decided here is no answer:
+// its body's error state is not known (`tc_facts.B_ERROR_UNK`) and the program is not built.
+import ast;
+import consteval;
+import decls;
+import diag;
+import generated.node_kinds;
+import generated.terminals;
+import intern;
+import items;
+import lex;
+import modules;
+import resolve;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import unsafety;
+import ir.types;
+import prims.search;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+const K_ARGS: u8 = node_kinds.KIND_ARGS;
+const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
+const K_IF: u8 = node_kinds.KIND_IF_EXPR;
+const K_MATCH: u8 = node_kinds.KIND_MATCH_EXPR;
+const K_PARAM: u8 = node_kinds.KIND_PARAM;
+const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
+const K_SELF_PARAM: u8 = node_kinds.KIND_SELF_PARAM;
+const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
+const K_X_PARAMS: u8 = node_kinds.KIND_X_PARAMS;
+
+// What a rule decides of a value or step: allowed, not allowed, not decided here.
+const OK: u8 = 0;
+const BAD: u8 = 1;
+const OPEN: u8 = 2;
+
+// A pass over the bodies: the lang traits, whether it reports (else it only asks the trait
+// questions it will read), whether a question was not decided yet, and whether a clause has no
+// answer.
+struct Pass {
+    copy_tr: u32,
+    report: bool,
+    waited: bool,
+    gap: bool,
+}
+
+// The body a clause is checked in: its decl, rows, item rows from base, item, environment, and
+// scope (for type names).
+struct Cx {
+    b: unsafety.Body,
+    it: u32,
+    env: u32,
+    scw: [u32; 4],
+}
+
+impl Copy for Cx {}
+
+// The first violation of a clause: the earliest token not allowed, the earliest token whose rule
+// is not decided.
+struct First {
+    bad: u32,
+    open: u32,
+}
+
+impl First {
+    fn flag(&mut self, tok: u32, a: u8) {
+        if a == BAD && (self.bad == NONE || tok < self.bad) { self.bad = tok; }
+        if a == OPEN && (self.open == NONE || tok < self.open) { self.open = tok; }
+    }
+}
+
+// E0211 over every checked fn body with a clause. The Copy questions are asked in a first
+// round and decided in one solve, then read. Whether a clause has no answer (`build`
+// refuses then).
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
+    let mut ps = Pass.{ copy_tr: tc.tq.tr.lang.copy_tr, report: false, waited: false, gap: false };
+    for round in 0usize..2 {
+        ps.report = round == 1;
+        if ps.report && ps.waited { tc.tq.solve(sg); }
+        let mut err = vec.Vec::<u32>.new();
+        let mut unk = vec.Vec::<u32>.new();
+        for dd in 0..ds.decls() {
+            let k = ds.kind.as_slice()[dd];
+            if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+            let b = unsafety.body_of(tc, ds, tree, dd as% u32);
+            if b.d == NONE { continue; }
+            let mut cls = vec.Vec::<u32>.new();
+            let ks = tree.kids.row(b.g);
+            for j in 0..ks.len() {
+                let c = b.base + ks[j] as usize;
+                let ck = consteval.kind(tree, c);
+                if ck == K_REQUIRES || ck == K_ENSURES { cls.push(c as% u32); }
+            }
+            if cls.len() == 0 { continue; }
+            let sc = sigs.scope_of(&sg.cx, ds, b.d, NONE);
+            let env = tc.tq.tr.env_of(sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi);
+            let cx = Cx.{ b: b, it: ds.item.as_slice()[dd], env: env, scw: [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi] };
+            let mut hit = false;
+            let mut open = false;
+            for j in 0..cls.len() {
+                let a = clause(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, cx, cls.as_slice()[j] as usize);
+                if a == BAD { hit = true; }
+                if a == OPEN { open = true; }
+            }
+            if hit { err.push(b.d); }
+            if open { unk.push(b.d); }
+        }
+        if ps.report {
+            unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+            unsafety.mark(tc, unk.as_slice(), tc_facts.B_ERROR_UNK);
+            if unk.len() > 0 { ps.gap = true; }
+        }
+    }
+    return ps.gap;
+}
+
+// The rules of clause row cl: `BAD` when it reports, `OPEN` when it has no answer.
+fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, cx: Cx, cl: usize) -> u8 {
+    let open_tok = tree.tok.as_slice()[cl] + 1;
+    let close = consteval.close_of(cut, open_tok);
+    if consteval.tk(t, open_tok) != terminals.T_L_PAREN || close <= open_tok + 1 { return OPEN; }
+    let (lo, hi) = (open_tok + 1, close - 1);
+    let is_ens = consteval.kind(tree, cl) == K_ENSURES;
+    let mut fs = First.{ bad: NONE, open: NONE };
+    tokens(t, lo, hi, &mut fs);
+    steps(tc, sg, ds, t, ps, cx, lo, hi, &mut fs);
+    consumed(tc, sg, tree, t, ps, cx, cl, &mut fs);
+    if is_ens { param_reads(tc, sg, ds, tree, t, cut, ps, cx, cl, &mut fs); }
+    if !ps.report { return OK; }
+    if fs.bad != NONE && (fs.open == NONE || fs.bad < fs.open) {
+        if ps.report {
+            let (f, s, z) = modules.tok_span(lx, set, t, fs.bad);
+            d.begin(211, "");
+            d.end(f, s, z);
+        }
+        return BAD;
+    }
+    if fs.open != NONE { return OPEN; }
+    return OK;
+}
+
+// The tokens not allowed in a clause (lo..=hi).
+fn tokens(t: &lex.Tokens, lo: u32, hi: u32, fs: &mut First) {
+    for x in lo..hi + 1 {
+        let k = consteval.tk(t, x);
+        let banned = k == terminals.T_KW_UNSAFE || k == terminals.T_KW_FN || k == terminals.T_KW_SPAWN || k == terminals.T_FMT_LIT || k == terminals.T_QUESTION;
+        if banned || (k == terminals.T_AMP && x < hi && consteval.tk(t, x + 1) == terminals.T_KW_MUT) { fs.flag(x, BAD); }
+    }
+}
+
+// The target rows of body cx in tokens lo..=hi.
+fn rows_in(tc: &tc_rows.Typeck, lo: u32, hi: u32) -> (usize, usize) {
+    return (search.lower_bound(tc.fx.tok.as_slice(), lo), search.lower_bound(tc.fx.tok.as_slice(), hi + 1));
+}
+
+// The steps a clause takes: a `static`, an intrinsic, the calls and their callees' params, the
+// built-in methods' receivers.
+fn steps(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, ps: &mut Pass, cx: Cx, lo: u32, hi: u32, fs: &mut First) {
+    let (rlo, rhi) = rows_in(tc, lo, hi);
+    for x in rlo..rhi {
+        if tc.fx.d.as_slice()[x] != cx.b.d { continue; }
+        let tok = tc.fx.tok.as_slice()[x];
+        let k = tc.fx.kind.as_slice()[x];
+        let c = tc.fx.decl.as_slice()[x];
+        let call = consteval.tk(t, tok) == terminals.T_L_PAREN;
+        let at = if call && tok > 0 then tok - 1 else tok;
+        if k == tc_facts.T_UNK {
+            fs.flag(tok, OPEN);
+        } else if k == tc_facts.T_GLOBAL {
+            if c == NONE || c as usize >= ds.decls() { fs.flag(tok, OPEN); } else if ds.kind.as_slice()[c as usize] == decls.DK_STATIC { fs.flag(tok, BAD); }
+        } else if k == tc_facts.T_FN && call {
+            if c == NONE || c as usize >= ds.decls() {
+                fs.flag(at, OPEN);
+            } else if sg.sflags.as_slice()[c as usize] & sigs.SF_ABI_INTRINSIC != 0 {
+                fs.flag(at, BAD);
+            } else {
+                fs.flag(at, call_ok(tc, sg, ds, ps, cx, x, c, NONE));
+            }
+        } else if k == tc_facts.T_METHOD || k == tc_facts.T_TRAIT {
+            let st = tc.fx.ty.as_slice()[x];
+            if c == NONE || c as usize >= ds.decls() { fs.flag(at, OPEN); } else { fs.flag(at, call_ok(tc, sg, ds, ps, cx, x, c, st)); }
+        } else if k == tc_facts.T_OP {
+            let m = tc.fx.meth.as_slice()[x];
+            let st = tc.fx.ty.as_slice()[x];
+            if m == NONE || m as usize >= ds.decls() { fs.flag(tok, OPEN); } else { fs.flag(tok, call_ok(tc, sg, ds, ps, cx, x, m, st)); }
+        } else if k == tc_facts.T_BUILTIN {
+            let a = tc.fx.adj.as_slice()[x];
+            if (a & tc_facts.A_AUTOREF != 0 && a & tc_facts.A_MUT != 0) || a & tc_facts.A_REBORROW != 0 { fs.flag(tok, BAD); }
+        }
+    }
+}
+
+// Whether callee c of target row x is safe and every param of it (with the row's bindings, `Self`
+// the type self_ty) takes a shared reference or a Copy value.
+fn call_ok(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, ps: &mut Pass, cx: Cx, x: usize, c: u32, self_ty: u32) -> u8 {
+    if sg.sflags.as_slice()[c as usize] & sigs.SF_UNSAFE != 0 { return BAD; }
+    let mut pts = vec.Vec::<u32>.new();
+    pts.extend_from_slice(sg.params.row(c as usize));
+    let mut args = vec.Vec::<u32>.new();
+    let mut bound = false;
+    let mut bad = false;
+    let mut open = false;
+    for j in 0..pts.len() {
+        let mut p = pts.as_slice()[j];
+        if p == ERR || p == NONE { continue; }
+        if sg.cx.tab.tag_of(p) == types.TK_REF {
+            if sg.cx.tab.a_of(p) != 0 { bad = true; }
+            continue;
+        }
+        if sg.cx.tab.holds_param(p) {
+            if !bound {
+                bound = true;
+                if !bindings(tc, sg, ds, x, c, &mut args) { args.clear(); }
+            }
+            if args.len() == 0 {
+                open = true;
+                continue;
+            }
+            p = sg.cx.tab.subst(p, args.as_slice());
+        }
+        if self_ty != NONE && self_ty != UNK && !tc_rows.is_lit(self_ty) { p = tc_traits.subst_self(&mut sg.cx.tab, p, self_ty); }
+        let a = value_ok(tc, sg, ps, cx, p, false);
+        if a == BAD { bad = true; }
+        if a == OPEN { open = true; }
+    }
+    return if bad then BAD else if open then OPEN else OK;
+}
+
+// The bindings of target row x for the generic params of callee c (its container's, then its
+// own; 3 words each) into out; false when one is not decided.
+fn bindings(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, x: usize, c: u32, out: &mut vec.Vec<u32>) -> bool {
+    let p = ds.parent.as_slice()[c as usize];
+    let mut n = gens(sg, c);
+    if p != NONE {
+        let pk = ds.kind.as_slice()[p as usize];
+        if pk == decls.DK_IMPL || pk == decls.DK_TRAIT { n = n + gens(sg, p); }
+    }
+    out.clear();
+    for i in 0..n {
+        let (bk, v, w) = tc.fx.binding(x, i);
+        if bk == types.GA_ERROR || (bk == types.GA_TYPE && (v == NONE || v == UNK || tc_rows.is_lit(v))) { return false; }
+        out.push(bk);
+        out.push(v);
+        out.push(w);
+    }
+    return true;
+}
+
+fn gens(sg: &sigs.Sigs, d: u32) -> usize {
+    let lo = sg.cx.gens.lo.as_slice();
+    return (lo[d as usize + 1] - lo[d as usize]) as usize;
+}
+
+// Whether a value of type v may be passed or read in a clause of body cx: a shared reference (with
+// mut_ref, any reference), `never`, or a Copy type; the error type passes.
+fn value_ok(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ps: &mut Pass, cx: Cx, v: u32, mut_ref: bool) -> u8 {
+    if v == NONE || v == UNK || tc_rows.is_lit(v) { return OPEN; }
+    let tab = &sg.cx.tab;
+    if v == ERR || consteval.has_error(tab, v) { return OK; }
+    let tag = tab.tag_of(v);
+    if tag == types.TK_REF { return if mut_ref || tab.a_of(v) == 0 then OK else BAD; }
+    if tag == types.TK_NEVER || tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_VECTOR || tag == types.TK_MASK || tag == types.TK_PTR { return OK; }
+    if ps.copy_tr == NONE { return OPEN; }
+    let cp = ps.copy_tr;
+    return answer(tc, sg, ps, cx, v, cp);
+}
+
+// Trait question tr of type v in body cx's environment.
+fn answer(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ps: &mut Pass, cx: Cx, v: u32, tr: u32) -> u8 {
+    let a = tc.tq.holds(sg, cx.env, v, tr);
+    if a == tc_traits.A_YES { return OK; }
+    if a == tc_traits.A_NO { return BAD; }
+    ps.waited = true;
+    return OPEN;
+}
+
+// The values consumed by value other than by a call: a `match` scrutinee, an `if` / `match`
+// value, the elements of a struct literal, a tuple, a parenthesized expression, an array, and a
+// variant's payload.
+fn consumed(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, tree: &ast.Ast, t: &lex.Tokens, ps: &mut Pass, cx: Cx, cl: usize, fs: &mut First) {
+    let base = cx.b.base;
+    let mut es = vec.Vec::<u32>.new();
+    for m in cl - tree.size.as_slice()[cl] as usize..cl {
+        let k = consteval.kind(tree, m);
+        let ks = tree.kids.row(m);
+        es.clear();
+        if k == K_MATCH {
+            if ks.len() > 0 && consteval.is_expr_kind(consteval.kind(tree, base + ks[0] as usize)) { es.push((base + ks[0] as usize) as% u32); }
+            es.push(m as% u32);
+        } else if k == K_IF {
+            es.push(m as% u32);
+        } else if k == K_STRUCT_LIT || (k == K_PRIMARY && (consteval.tk(t, tree.tok.as_slice()[m]) == terminals.T_L_PAREN || consteval.tk(t, tree.tok.as_slice()[m]) == terminals.T_L_BRACKET)) {
+            expr_kids(tree, base, m, &mut es);
+        } else if k == K_POSTFIX {
+            for j in 1..ks.len() {
+                let s = base + ks[j] as usize;
+                let lp = tree.tok.as_slice()[s];
+                if lp == 0 || consteval.tk(t, lp - 1) != terminals.T_L_PAREN { continue; }
+                let r = tc.fx.find(lp - 1);
+                if r == NONE || tc.fx.kind.as_slice()[r as usize] != tc_facts.T_VARIANT { continue; }
+                expr_kids(tree, base, s, &mut es);
+            }
+        } else {
+            continue;
+        }
+        for q in 0..es.len() {
+            let e = es.as_slice()[q] as usize;
+            let v = tc.nty.as_slice()[e];
+            fs.flag(tree.tok.as_slice()[e], value_ok(tc, sg, ps, cx, v, false));
+        }
+    }
+}
+
+fn expr_kids(tree: &ast.Ast, base: usize, m: usize, out: &mut vec.Vec<u32>) {
+    let ks = tree.kids.row(m);
+    for j in 0..ks.len() {
+        let c = base + ks[j] as usize;
+        if consteval.is_expr_kind(consteval.kind(tree, c)) { out.push(c as% u32); }
+    }
+}
+
+// The reads of params in an `ensures` clause: each of a type neither a reference nor Copy is a
+// violation.
+fn param_reads(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, ps: &mut Pass, cx: Cx, cl: usize, fs: &mut First) {
+    let base = cx.b.base;
+    let pnodes = params_of(tree, base, cx.b.g);
+    let mut pts = vec.Vec::<u32>.new();
+    pts.extend_from_slice(sg.params.row(cx.b.d as usize));
+    for r in cl - tree.size.as_slice()[cl] as usize..cl {
+        if consteval.kind(tree, r) != K_PRIMARY { continue; }
+        let a = tree.tok.as_slice()[r];
+        let mut bn = NONE as usize;
+        let (ulo, uhi) = sg.cx.uses.range(cx.it, (r - base) as% u32);
+        if ulo < uhi && sg.cx.uses.off.as_slice()[ulo] == t.start.as_slice()[a as usize] && sg.cx.uses.tag.as_slice()[ulo] == resolve.TAG_LOCAL { bn = base + sg.cx.uses.target.as_slice()[ulo] as usize; }
+        let is_self = consteval.tk(t, a) == terminals.T_KW_SELF;
+        if bn == NONE as usize && !is_self { continue; }
+        let mut i = NONE;
+        for j in 0..pnodes.len() {
+            let pn = pnodes.as_slice()[j] as usize;
+            let sp = consteval.child(tree, base, pn, K_SELF_PARAM);
+            if pn == bn || (sp != NONE && (sp as usize == bn || is_self)) { i = j as% u32; }
+        }
+        if i == NONE || i as usize >= pts.len() { continue; }
+        fs.flag(a, value_ok(tc, sg, ps, cx, pts.as_slice()[i as usize], true));
+    }
+}
+
+// The param nodes of fn row g, in signature order.
+fn params_of(tree: &ast.Ast, base: usize, g: usize) -> vec.Vec<u32> {
+    let mut ps = vec.Vec::<u32>.new();
+    let pn = consteval.child(tree, base, g, K_PARAMS);
+    if pn != NONE {
+        let ks = tree.kids.row(pn as usize);
+        for j in 0..ks.len() {
+            let c = base + ks[j] as usize;
+            if consteval.kind(tree, c) == K_PARAM { ps.push(c as% u32); }
+        }
+    }
+    let mut xp = consteval.child(tree, base, g, K_X_PARAMS);
+    while xp != NONE {
+        let p = consteval.child(tree, base, xp as usize, K_PARAM);
+        if p != NONE { ps.push(p); }
+        xp = consteval.child(tree, base, xp as usize, K_X_PARAMS);
+    }
+    return ps;
+}
