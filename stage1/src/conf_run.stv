@@ -526,6 +526,10 @@ pub fn run_case(c: &conf_spec.Case, ts: &conf_spec.Spec, cli_target: &str, limit
 
 // Loads and runs test c in this process into rep.
 pub fn run_here(c: &conf_spec.Case, cli_target: &str, limit_ms: u64, rep: &mut Report) {
+    if !c.utf8 {
+        rep.push(c.name.as_bytes(), O_NOT_RUN, &[string.String.from_str("its path is not UTF-8, and stage1 opens UTF-8 paths only")]);
+        return;
+    }
     match conf_spec.load_spec(c) {
         Result.Ok(ts) => { run_case(c, &ts, cli_target, limit_ms, rep); }
         Result.Err(errs) => { rep.push(c.name.as_bytes(), O_MALFORMED, errs.as_slice()); }
@@ -597,6 +601,10 @@ pub fn run_children(cases: &vec.Vec<conf_spec.Case>, filter: &Option<string.Stri
     for k in 0..cases.len() {
         let c = &cases.as_slice()[k];
         if !selects(filter, whole, c.name.as_bytes()) { continue; }
+        if !c.utf8 {
+            run_here(c, "", 0, rep);
+            continue;
+        }
         let loaded = conf_spec.load_spec(c);
         match &loaded {
             Result.Ok(_) => {}

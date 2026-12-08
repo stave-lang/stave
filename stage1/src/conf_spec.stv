@@ -25,6 +25,8 @@ pub struct Case {
     pub path: string.String,
     pub name: string.String,
     pub package: bool,
+    // false: the path is not UTF-8, so stage1 cannot open it (`path` is empty, `name` lossy)
+    pub utf8: bool,
 }
 
 impl Case {
@@ -107,7 +109,7 @@ pub fn discover(root: &str) -> Result<vec.Vec<Case>, io.Error> {
     let mut out = vec.Vec::<Case>.new();
     let m = paths.join(root, "stave.toml");
     if k.is_file() || files.is_file(m.as_str()) {
-        out.push(Case.{ path: string.String.from_str(root), name: name_of(root), package: !k.is_file() });
+        out.push(Case.{ path: string.String.from_str(root), name: name_of(root), package: !k.is_file(), utf8: true });
         return Result.Ok(out);
     }
     walk(root, "", &mut out)?;
@@ -115,9 +117,15 @@ pub fn discover(root: &str) -> Result<vec.Vec<Case>, io.Error> {
     let mut sorted = vec.Vec::<Case>.with_capacity(out.len());
     for i in 0..order.len() {
         let c = &out.as_slice()[order.as_slice()[i] as usize];
-        sorted.push(Case.{ path: text.string_of(c.path.as_bytes()), name: text.string_of(c.name.as_bytes()), package: c.package });
+        sorted.push(Case.{ path: text.string_of(c.path.as_bytes()), name: text.string_of(c.name.as_bytes()), package: c.package, utf8: c.utf8 });
     }
     return Result.Ok(sorted);
+}
+
+fn is_utf8(b: &[u8]) -> bool {
+    let mut v = vec.Vec::<u8>.with_capacity(b.len());
+    v.extend_from_slice(b);
+    return string.String.from_utf8(v).is_ok();
 }
 
 fn is_link(path: &str) -> bool {
@@ -136,6 +144,15 @@ rec fn walk(dir: &str, rel: &str, out: &mut vec.Vec<Case>) -> Result<(), io.Erro
     for k in 0..es.names.rows() {
         let nb = es.names.row(k);
         if nb.len() == 0 || nb[0] == 46 || nb[0] == 95 { continue; }
+        if !is_utf8(nb) {
+            // stage0 runs it under its lossy name; stage1's paths are UTF-8
+            if es.dir.as_slice()[k] || (es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv"))) {
+                let mut r = text.string_of(text.lossy(nb).as_slice());
+                if mem.str_bytes(rel).len() > 0 { r = paths.join(rel, r.as_str()); }
+                out.push(Case.{ path: string.String.new(), name: r, package: false, utf8: false });
+            }
+            continue;
+        }
         let name = text.string_of(nb);
         let path = paths.join(dir, name.as_str());
         let r = if mem.str_bytes(rel).len() == 0 then text.string_of(nb) else paths.join(rel, name.as_str());
@@ -145,12 +162,12 @@ rec fn walk(dir: &str, rel: &str, out: &mut vec.Vec<Case>) -> Result<(), io.Erro
         if es.dir.as_slice()[k] {
             let m = paths.join(path.as_str(), "stave.toml");
             if files.is_file(m.as_str()) {
-                out.push(Case.{ path: path, name: r, package: true });
+                out.push(Case.{ path: path, name: r, package: true, utf8: true });
             } else {
                 walk(path.as_str(), r.as_str(), out)?;
             }
         } else if es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv")) {
-            out.push(Case.{ path: path, name: r, package: false });
+            out.push(Case.{ path: path, name: r, package: false, utf8: true });
         }
     }
     return Result.Ok(());
