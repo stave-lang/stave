@@ -52,6 +52,24 @@ fn run_with_dir(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str,
 
 // As `run_with_dir`, with `emit` (`stage1 ir emit`) given.
 fn run_with(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, main_src: &str, is_build: bool, emit: bool, release: bool, target_str: &str, out_opt: Option<&str>, dumps: u32, dump_dir: &str, json: bool) -> build_cmd.BuildOut {
+    let mut cli = build_cmd.Cli.defaults(is_build);
+    cli.emit = emit;
+    cli.root = string.String.from_str(pkg_name);
+    cli.release = release;
+    cli.target = string.String.from_str(target_str);
+    cli.dumps = dumps;
+    cli.dump_dir = string.String.from_str(dump_dir);
+    cli.json = json;
+    match out_opt {
+        Option.Some(p) => { cli.out = Option.Some(string.String.from_str(p)); }
+        Option.None => {}
+    }
+    return run_cli(pkg_name, is_lib, manifest_txt, sub_src, main_src, &cli);
+}
+
+// Package pkg_name (main_src its root module, sub_src its `sub` module if any) with a small
+// runtime and std, built as cli says.
+fn run_cli(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, main_src: &str, cli: &build_cmd.Cli) -> build_cmd.BuildOut {
     let mut k = test_kit.kit();
     let m = k.package(pkg_name, false, true, is_lib);
     let r = k.package("runtime", true, false, false);
@@ -77,20 +95,8 @@ fn run_with(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str, mai
         o.fl.man_bytes.extend_from_slice(mem.str_bytes(manifest_txt));
         o.fl.man_off.push(o.fl.man_bytes.len() as u64);
     }
-    let mut cli = build_cmd.Cli.defaults(is_build);
-    cli.emit = emit;
-    cli.root = string.String.from_str(pkg_name);
-    cli.release = release;
-    cli.target = string.String.from_str(target_str);
-    cli.dumps = dumps;
-    cli.dump_dir = string.String.from_str(dump_dir);
-    cli.json = json;
-    match out_opt {
-        Option.Some(p) => { cli.out = Option.Some(string.String.from_str(p)); }
-        Option.None => {}
-    }
-    let tgt = loops_cmd.target_of(target_str).unwrap();
-    return build_cmd.execute_set(&cli, &o.fl, &o.set, &tgt);
+    let tgt = loops_cmd.target_of(cli.target.as_str()).unwrap();
+    return build_cmd.execute_set(cli, &o.fl, &o.set, &tgt);
 }
 
 fn run_pkg(pkg_name: &str, is_lib: bool, manifest_txt: &str, main_src: &str, is_build: bool, release: bool, target_str: &str, out_opt: Option<&str>, dumps: u32, json: bool) -> build_cmd.BuildOut {
@@ -436,6 +442,24 @@ test fn ir_emit_refuses_as_build_and_prints_nothing() {
     debug.assert(bad.code == fmt_cmd.EXIT_USER && !bad.has_elf && bad.elf.len() == 0, "error program: exit 1, no text");
     let lib = emit_pkg("pub fn f() -> i32 {\n    return 1;\n}\n", "", true, false, "x86_64-linux", 0);
     debug.assert(lib.code == fmt_cmd.EXIT_USAGE && !lib.has_elf && test_kit.has(lib.err.as_slice(), "building a library"), "library root: exit 2");
+}
+
+test fn the_conformance_check_refuses_the_gaps_build_refuses() {
+    // a field given twice: stage1's type checker marks the body bad without a diagnostic yet
+    let src = "struct P { pub x: u32, pub y: u32 }\nfn twice() -> P {\n    return P.{ x: 1, y: 2, x: 3 };\n}\nfn main() -> i32 { return twice().y as% i32 - 2; }\n";
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str("app");
+    let plain = run_cli("app", false, "", "", src, &cli);
+    debug.assert(plain.code == fmt_cmd.EXIT_OK, "check reports the diagnostics it has");
+    cli.conformance = true;
+    let conf = run_cli("app", false, "", "", src, &cli);
+    let st = fmt_cmd.refused_stage(conf.err.as_slice());
+    debug.assert(conf.code == fmt_cmd.EXIT_USAGE && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck"), "the runner's check refuses: needs typeck");
+    let empty_u8: [u8; 0] = [];
+    let mut eb = vec.Vec::<u8>.new();
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "mir"), "mir S_UNKNOWN: the runner's check refuses");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, true, "", "match", true, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "with errors the diagnostics are judged");
 }
 
 test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {

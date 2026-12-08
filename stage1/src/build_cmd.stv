@@ -104,7 +104,7 @@ pub struct Cli {
     // `stage1 test`: lowered with every `test fn` a root, built per test by the harness
     pub tests: bool,
     // built for the conformance runner, as stage0's test pipeline builds: a library root has no
-    // `fn main`
+    // `fn main`, and `check` refuses the gaps `build` refuses (`typeck`, `mir`)
     pub conformance: bool,
     // a conformance `PARSE-ONLY` test: lex and parse only, exit 1 iff there is an error
     pub parse_only: bool,
@@ -576,8 +576,9 @@ pub fn resolve_status(
         return fmt_cmd.EXIT_USAGE;
     }
     // A body the type checker marked bad with no diagnostic: stage0 reports a code stage1 does
-    // not have yet. `check` reports the diagnostics it has; `build` refuses.
-    if is_build && typeck_gap {
+    // not have yet. `check` reports the diagnostics it has; `build` refuses, and so does the
+    // conformance runner's `check`, whose `ok` must rest on a complete check.
+    if (is_build || conformance) && typeck_gap {
         fmt_cmd.push_refusal(err_buf, "typeck", mem.str_bytes("a body error without its diagnostic"));
         return fmt_cmd.EXIT_USAGE;
     }
@@ -589,7 +590,7 @@ pub fn resolve_status(
         fmt_cmd.push_refusal(err_buf, "borrowck", mem.str_bytes(mir_why));
         return fmt_cmd.EXIT_USAGE;
     }
-    if is_build && mir_unk {
+    if (is_build || conformance) && mir_unk {
         fmt_cmd.push_refusal(err_buf, "mir", mem.str_bytes(unk_why));
         return fmt_cmd.EXIT_USAGE;
     }

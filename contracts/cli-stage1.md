@@ -209,7 +209,11 @@ the host baseline, and running a run test's binary from memory in the test's bas
 `ARGS` takes `--release` and `--compiler cpu|auto` (selecting no compiler: the runner is the
 compiler); any other flag fails the test (`harness: ARGS ...`). `RESOURCE-LIMIT` and
 `INTERP-REPORT` have no effect, as in `stave test`. A test is `ok` only when stage1 has checked
-everything stage0's verdict rests on, and `not run` only for a gap of stage1 itself. A build stage1
+everything stage0's verdict rests on, and `not run` only for a gap of stage1 itself. The runner's
+`check` (`CHECK-ONLY`) refuses where `build` does: a body the type checker marked bad without its
+diagnostic (`typeck`) or one MIR building cannot judge (`mir`). stage1 knows such a gap only in a
+run without errors; a run with errors is judged on its diagnostics, a code stage1 lacks failing
+the test (`missing: ...`). A build stage1
 refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this program: ... ``
 (exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage
 and is judged as stage0 judges its own refused builds: the codes of the stages before it
