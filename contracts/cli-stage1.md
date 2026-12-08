@@ -197,31 +197,47 @@ usage error naming `stave run` (exit 2). No `compiled on`, `stack:`, or `emulate
 printed; a program that cannot be started is `stage1: cannot run the program: <OS error>`, exit 2.
 
 **`stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--input N] [--timeout S]`**
-(the stage1 binary's test runner for one package or one `.stv` file, run directly; `stave test`
-stays stage0's): stdout, the `test fn` report, and exit codes are [cli.md](cli.md) `stave test`'s,
-byte for byte. First the conformance view of PATH as one test: a positive test built as
-`stage1 build` builds it (as `stage1 check` under `CHECK-ONLY`), debug, for `--target` or the host
-baseline, passing iff the build exits 0 with no diagnostic (`ok`, or `FAILED` with the `compiler
-exit` and `unexpected:` lines; a stage1 refusal is `not run ...: needs <stage> (not implemented
-yet)`), then the `conformance:` summary line. Then, for a package, its `test fn`s: the package is
-lowered once with every `test fn` a root (the debug or `--release` root set, with the release passes
-under `--release`); each `test fn` of the root package that `--filter` selects, in canonical decl
-order, is linked as its own executable (with parameters: through its input caller, one process for
-its inputs, `--input N` alone) and run from memory with the package directory as working
-directory, stdin `/dev/null`, and its output captured, killed after `--timeout` seconds (default
-60, `0`: no limit). Result lines (`ok`, `FAILED ... (exit E)`, `TIMEOUT`, the stdout and stderr
-tails, `input N:` and `replay:` lines, `note:`), the `test fns:` summary, and the `--input`
-selection errors are stage0's; the exit status is the worse of the two parts (3 > 1 > 2 > 0).
-Diagnostics of the `test fn` build are reported only through the conformance line (exit 1).
-Refused with exit 2 (stage0 runs them): a directory of tests that is not a package, any annotation
-but `//~ CHECK-ONLY` in the root module (directives of nested packages are theirs), `expected.*`
-files, an `aarch64-*` target, `--` and stage0's flags `--runner`, `--features`, `--compiler`,
-`--dump`, `--dump-dir`, `--diagnostics`, `--timings`, `--cache`, `--alloc-check`. A target this CPU
-cannot run builds every test and reports it `not run` (E1001). Messages use the `stage1:` prefix;
-no `compiled on` line is printed. The gate `tools/ci-step/run.sh stage1-run-test-gate` holds
-`stage1 test` to `stave test`'s stdout and exit status on `stage1/prims/seq`, `stage1/obj`,
-`stage1/x64`, and the gate's own packages, and `stage1 run` to `stave run`'s stdout and exit
-status on conformance run programs.
+(the stage1 binary's test runner for a directory of tests, one package, or one `.stv` file, run
+directly; `stave test` stays stage0's): stdout, the conformance and `test fn` reports, and exit
+codes are [cli.md](cli.md) `stave test`'s, byte for byte, wherever stage1 compiles a test as stage0
+does. First the conformance runner over PATH
+([conformance-annotations.md](conformance-annotations.md), every annotation and `expected.*`
+file): stage0's discovery, malformed rules and messages, pass rules, and report lines, with
+stage1 building each test (`stage1 build`, `stage1 check` under `CHECK-ONLY`, lexing and parsing
+alone under `PARSE-ONLY`), debug unless `ARGS --release`, for its `TARGET`s or else `--target` or
+the host baseline, and running a run test's binary from memory in the test's base directory.
+`ARGS` takes `--release` and `--compiler cpu|auto` (selecting no compiler: the runner is the
+compiler); any other flag fails the test (`harness: ARGS ...`). `RESOURCE-LIMIT` and
+`INTERP-REPORT` have no effect, as in `stave test`. A build stage1 refuses (exit 2) stopped before
+the stage its message names: the codes of the stages before it (stage0's code-to-stage table, at
+most through `borrowck`) are final and compared exactly, a mismatch failing the test with stage0's
+`(stopped before ...)` line; any other such test, and every test for a target stage1 builds no
+code for (AArch64 `TARGET`s, `gpu-sm86`) that needs one, is `not run ...: needs <stage> (not
+implemented yet)`, never passed. A directory that is no package runs each of its tests in a child
+process, sequentially in name order: the stage1 executable itself (`/proc/self/exe`, started with
+this argv[0], environment, and working directory) as `stage1 test PATH --case NAME [--target T]
+[--timeout S]`, which runs PATH (a package or a `.stv` file) as the one test NAME, with no `test
+fn`s and no filter, and prints its result lines and `conformance:` line; a child that ends without
+that line fails its test (`harness: stage1 exited with status N without a report`). Builds are not
+time-limited. Then, for a package, its `test fn`s: the package is lowered once with every `test
+fn` a root (the debug or `--release` root set, with the release passes under `--release`); each
+`test fn` of the root package that `--filter` selects, in canonical decl order, is linked as its
+own executable (with parameters: through its input caller, one process for its inputs, `--input
+N` alone) and run from memory with the package directory as working directory, stdin `/dev/null`,
+and its output captured, killed after `--timeout` seconds (default 60, `0`: no limit). Result
+lines (`ok`, `FAILED ... (exit E)`, `TIMEOUT`, the stdout and stderr tails, `input N:` and
+`replay:` lines, `note:`), the `test fns:` summary, and the `--input` selection errors are
+stage0's; the exit status is the worse of the two parts (3 > 1 > 2 > 0). Diagnostics of the `test
+fn` build are reported only through the conformance line (exit 1). Refused with exit 2 (stage0
+runs them): an `aarch64-*` `--target`, `--` and stage0's flags `--runner`, `--features`,
+`--compiler`, `--dump`, `--dump-dir`, `--diagnostics`, `--timings`, `--cache`, `--alloc-check`. A
+target this CPU cannot run builds every test and reports it `not run` (E1001). Messages use the
+`stage1:` prefix; no `compiled on` line is printed. The gate `tools/ci-step/run.sh
+stage1-run-test-gate` holds `stage1 test` to `stave test`'s stdout and exit status on
+`stage1/prims/seq`, `stage1/obj`, `stage1/x64`, the gate's own packages, a corpus of its own that
+uses every annotation and `expected.*` file, and conformance directories, and `stage1 run` to
+`stave run`'s stdout and exit status on conformance run programs; `tools/ci-step/run.sh
+stage1-corpus-diff` compares the two on every directory of `tests/conformance`.
 
 **Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
 run in stage0, whatever `--compiler` says. They compile no program and print no summary line.
