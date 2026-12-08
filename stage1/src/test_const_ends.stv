@@ -110,3 +110,24 @@ test fn a_repeat_count_of_a_type_param() {
     debug.assert(d.len() == 2 && d.code.as_slice()[0] != d.code.as_slice()[1], "none where the checker reported inside the count");
     debug.assert(test_static_sync.has_error(&tc, &o, "f") && test_static_sync.has_error(&tc, &o, "g"), "both bodies have an error");
 }
+
+// E0201 `not-callable` at the callee token, as stage0's: the name the `(` follows, else the token
+// before the `(`; so in an initializer it follows the call's E0904.
+test fn a_called_value_at_its_callee_token() {
+    let (d, _, o) = run("const K: u32 = 1;\nconst J: u32 = (K)(5u32);\nstruct S { pub a: u32 }\nfn f(x: u32, s: S, c: bool) -> u32 {\n    let a = x(1u32);\n    let b = (x)(2u32);\n    let e = (s.a)(3u32);\n    let g = (if c then 1u32 else 2u32)(4u32);\n    return 0;\n}\nfn main() {}\n");
+    let mut seen = 0u32;
+    for i in 0..d.len() {
+        let s = d.start.as_slice()[i];
+        let one = d.size.as_slice()[i] == 1;
+        if d.code.as_slice()[i] == 201 && one {
+            if s == o.at(0, "x(1u32)", 0) { seen = seen | 1; }
+            if s == o.at(0, ")(2u32)", 0) { seen = seen | 2; }
+            if s == o.at(0, ")(3u32)", 0) { seen = seen | 4; }
+            if s == o.at(0, ")(4u32)", 0) { seen = seen | 8; }
+            if s == o.at(0, ")(5u32)", 0) { seen = seen | 16; }
+        }
+        if d.code.as_slice()[i] == 904 && s == o.at(0, "(K)(5u32)", 0) { seen = seen | 32; }
+    }
+    debug.assert(seen == 63, "a name head at its name; a parenthesized, field, or `if` head at its `)`; the initializer's E0904 first");
+    debug.assert(d.len() == 6, "one report each");
+}

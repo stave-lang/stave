@@ -1077,7 +1077,7 @@ impl tc_rows.Typeck {
                 }
                 if st == S_VAL && fv != UNK && fv != NONE && !is_lit(fv) {
                     // a value of another type called: E0201 `not-callable` with its type, at the
-                    // name the `(` follows, the arguments checked without a context
+                    // callee token, the arguments checked without a context
                     let ctok = self.callee_tok(t, tree, r, head, p);
                     self.report_span(201, tc_rows.C_NOT_CALLABLE, ctok, ctok, r as% u32, fv, NONE, NONE);
                     self.set_chain(r, S_VAL, ERR);
@@ -1103,8 +1103,8 @@ impl tc_rows.Typeck {
                     return true;
                 }
                 if self.names_type(ds, nm, tree, r, head) {
-                    // a module, type, or trait called: E0201 `not-callable` at the name the `(`
-                    // follows, the arguments checked without a context
+                    // a module, type, or trait called: E0201 `not-callable` at the callee
+                    // token, the arguments checked without a context
                     let ctok = self.callee_tok(t, tree, r, head, p);
                     self.report_span(201, tc_rows.C_NOT_CALLABLE, ctok, ctok, r as% u32, NONE, NONE, NONE);
                     self.set_chain(r, S_VAL, ERR);
@@ -2320,11 +2320,14 @@ impl tc_rows.Typeck {
         return self.prim_head(ds, nm, tree, r, head);
     }
 
-    // The name token a call's `(` at token p of chain r (head row head) follows, as stage0's
-    // callee token: the head's identifier, else the step name before the `(` or before the
-    // generic arguments that end there.
+    // The callee token of a call whose `(` is token p of chain r (head row head), as stage0's:
+    // a name the `(` follows (the head's identifier, else the step name before the `(` or before
+    // the generic arguments that end there), else the token before the `(`.
     fn callee_tok(&self, t: &lex.Tokens, tree: &ast.Ast, r: usize, head: usize, p: u32) -> u32 {
-        if p == tree.tok_end.as_slice()[head] { return first_tok(tree, head); }
+        if p == tree.tok_end.as_slice()[head] {
+            let a = first_tok(tree, head);
+            return if tk(t, a) == terminals.T_IDENT then a else p - 1;
+        }
         if tk(t, p - 1) == terminals.T_IDENT { return p - 1; }
         return self.step_name_tok(tree, r, p);
     }
