@@ -1,0 +1,125 @@
+// Unit tests of the conformance annotation scanner (`conf_annot`): every annotation form and
+// stage0's message for each malformed one, comments inside literals, `stave.toml` annotations,
+// and codes.
+import conf_annot;
+import text;
+import std.debug;
+import std.mem;
+
+fn ok1(src: &str, what: u8, code: u16, line: u32, arg: &str) {
+    let s = conf_annot.scan(mem.str_bytes(src), false);
+    debug.assert(s.len() == 1 && s.bad_line.len() == 0, src);
+    debug.assert(s.what.as_slice()[0] == what && s.code.as_slice()[0] == code && s.line.as_slice()[0] == line, src);
+    debug.assert(text.eq_str(s.arg.row(0), arg), src);
+}
+
+fn bad1(src: &str, msg: &str) {
+    let s = conf_annot.scan(mem.str_bytes(src), false);
+    debug.assert(s.len() == 0 && s.bad_line.len() == 1, src);
+    debug.assert(text.eq_str(s.bad.row(0), msg), msg);
+}
+
+test fn diagnostic_annotations_locate_their_line() {
+    ok1("let x = a + b; //~ ERROR E0201", conf_annot.A_DIAG, 201, 1, "");
+    ok1("\n\n//~^^ ERROR E0015", conf_annot.A_DIAG, 15, 1, "");
+    ok1("//~ NOLOC ERROR E1302", conf_annot.A_DIAG, 1302, 0, "");
+    ok1("//~ WARNING E1205  ", conf_annot.A_DIAG, 1205, 1, "");
+    let w = conf_annot.scan(mem.str_bytes("//~ NOLOC WARNING E1205"), false);
+    debug.assert(w.len() == 1 && w.sev.as_slice()[0] == conf_annot.SEV_WARNING && w.line.as_slice()[0] == 0, "NOLOC WARNING");
+}
+
+test fn directives_keep_their_arguments() {
+    ok1("//~ STDOUT out.txt", conf_annot.A_STDOUT, 0, 0, "out.txt");
+    ok1("//~ STDERR-CONTAINS \"a \\\"b\\\"\\n\\t\\\\\"", conf_annot.A_STDERR, 0, 0, "a \"b\"\n\t\\");
+    ok1("//~ TARGET x86_64-linux", conf_annot.A_TARGET, 0, 0, "x86_64-linux-v2");
+    ok1("//~ ARGS --release  --compiler cpu", conf_annot.A_ARGS, 0, 0, "--release --compiler cpu");
+    ok1("//~ CHECK-ONLY", conf_annot.A_CHECK, 0, 0, "");
+    ok1("//~ PARSE-ONLY", conf_annot.A_PARSE, 0, 0, "");
+    ok1("//~ RESOURCE-LIMIT", conf_annot.A_RESOURCE, 0, 0, "");
+    ok1("//~ INTERP-REPORT write-under-shared", conf_annot.A_INTERP, 0, 0, "write-under-shared");
+    let e = conf_annot.scan(mem.str_bytes("//~ EXIT 101"), false);
+    debug.assert(e.len() == 1 && e.what.as_slice()[0] == conf_annot.A_EXIT && e.exit.as_slice()[0] == 101, "EXIT 101");
+    let z = conf_annot.scan(mem.str_bytes("//~ EXIT 0007"), false);
+    debug.assert(z.len() == 1 && z.exit.as_slice()[0] == 7, "leading zeros");
+}
+
+test fn malformed_annotations_carry_stage0_s_message() {
+    let one_space = "an annotation is `//~ KEYWORD ...` (one space after `~` or `^`)";
+    let quoted = "STDERR-CONTAINS takes one \"quoted\" string (escapes \\\\ \\\" \\n \\t), found `";
+    bad1("//~ EROR E0201", "unknown annotation `EROR`");
+    bad1("//~ERROR E0201", one_space);
+    bad1("//~", one_space);
+    bad1("//~ ", "missing annotation keyword");
+    bad1("//~ ERROR", "expected one diagnostic code `EXXXX`, found ``");
+    bad1("//~ ERROR 0201", "`0201` is not a diagnostic code `EXXXX`");
+    bad1("//~ ERROR E201", "`E201` is not a diagnostic code `EXXXX`");
+    bad1("//~ ERROR E02011", "`E02011` is not a diagnostic code `EXXXX`");
+    bad1("//~ ERROR E0201 E0202", "expected one diagnostic code `EXXXX`, found `E0201 E0202`");
+    bad1("//~ ERROR E0201 trailing words", "expected one diagnostic code `EXXXX`, found `E0201 trailing words`");
+    bad1("//~^ ERROR E0201", "`^` shifts above line 1");
+    bad1("//~ NOLOC E0201", "NOLOC takes ERROR or WARNING, found `E0201`");
+    bad1("//~^ NOLOC ERROR E1302", "`^` applies only to located annotations, not NOLOC");
+    bad1("//~ EXIT", "EXIT takes a decimal exit status 0..=255, found ``");
+    bad1("//~ EXIT 256", "EXIT takes a decimal exit status 0..=255, found `256`");
+    bad1("//~ EXIT -1", "EXIT takes a decimal exit status 0..=255, found `-1`");
+    bad1("//~ EXIT +1", "EXIT takes a decimal exit status 0..=255, found `+1`");
+    bad1("//~ EXIT 7 8", "EXIT takes a decimal exit status 0..=255, found `7 8`");
+    bad1("//~ STDOUT", "STDOUT takes one file path, found ``");
+    bad1("//~ STDOUT a b", "STDOUT takes one file path, found `a b`");
+    bad1("//~ STDOUT /abs/path", "STDOUT path `/abs/path` must be relative to the test file's directory");
+    let q1 = f"{quoted}unquoted`";
+    bad1("//~ STDERR-CONTAINS unquoted", q1.as_str());
+    let q2 = f"{quoted}\"open`";
+    bad1("//~ STDERR-CONTAINS \"open", q2.as_str());
+    let q3 = f"{quoted}\"x\" extra`";
+    bad1("//~ STDERR-CONTAINS \"x\" extra", q3.as_str());
+    let q4 = f"{quoted}\"bad \\q escape\"`";
+    bad1("//~ STDERR-CONTAINS \"bad \\q escape\"", q4.as_str());
+    bad1("//~ TARGET x86_64-linux-v5", "TARGET: unknown target `x86_64-linux-v5` (known: x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86)");
+    bad1("//~ ARGS", "ARGS takes at least one flag");
+    bad1("//~ CHECK-ONLY now", "CHECK-ONLY takes no arguments, found `now`");
+    bad1("//~ PARSE-ONLY yes", "PARSE-ONLY takes no arguments, found `yes`");
+    bad1("//~^ PARSE-ONLY", "`^` applies only to located annotations, not PARSE-ONLY");
+    bad1("//~ RESOURCE-LIMIT x", "RESOURCE-LIMIT takes no arguments, found `x`");
+    bad1("//~ INTERP-REPORT", "INTERP-REPORT takes one report class (`use-after-free`), found ``");
+    bad1("//~ INTERP-REPORT two-exclusive x", "INTERP-REPORT takes one report class (`use-after-free`), found `two-exclusive x`");
+    bad1("//~ INTERP-REPORT Use_After_Free", "INTERP-REPORT takes one report class (`use-after-free`), found `Use_After_Free`");
+    bad1("//~^ INTERP-REPORT two-exclusive", "`^` applies only to located annotations, not INTERP-REPORT");
+    bad1("//~^ EXIT 1", "`^` applies only to located annotations, not EXIT");
+    bad1("//~ error E0201", "unknown annotation `error`");
+}
+
+test fn comments_inside_literals_are_not_annotations() {
+    let a = conf_annot.scan(mem.str_bytes("let s = \"//~ ERROR E0201\";"), false);
+    debug.assert(a.len() == 0 && a.bad_line.len() == 0, "in a string");
+    let b = conf_annot.scan(mem.str_bytes("let s = \"a\\\"//~ x\"; //~ ERROR E0201"), false);
+    debug.assert(b.len() == 1, "after an escaped quote");
+    let c = conf_annot.scan(mem.str_bytes("let c = '\"'; //~ ERROR E0201"), false);
+    debug.assert(c.len() == 1, "after a char literal");
+    let d = conf_annot.scan(mem.str_bytes("let s = \"unterminated //~ ERROR E0015\n//~^ ERROR E0015"), false);
+    debug.assert(d.len() == 1 && d.bad_line.len() == 0 && d.at.as_slice()[0] == 2 && d.line.as_slice()[0] == 1, "an unclosed literal ends at its line");
+    let e = conf_annot.scan(mem.str_bytes("// see //~ ERROR E0201"), false);
+    debug.assert(e.len() == 0 && e.bad_line.len() == 0, "a later `//~` in a plain comment");
+    let f = conf_annot.scan(mem.str_bytes("x //~ ERROR E0201\r\ny"), false);
+    debug.assert(f.len() == 1 && f.bad_line.len() == 0, "a trailing carriage return is dropped");
+}
+
+test fn toml_takes_located_diagnostics_only() {
+    let s = conf_annot.scan(mem.str_bytes("name = \"a#~ ERROR E1002\"\nbogus = 1 #~ ERROR E1002\nx = 'lit\\' #~ WARNING E1205\n#~^ ERROR E1002\n"), true);
+    debug.assert(s.len() == 3 && s.bad_line.len() == 0, "three located annotations");
+    debug.assert(s.at.as_slice()[0] == 2 && s.line.as_slice()[0] == 2 && s.sev.as_slice()[0] == conf_annot.SEV_ERROR, "line 2");
+    debug.assert(s.at.as_slice()[1] == 3 && s.line.as_slice()[1] == 3 && s.sev.as_slice()[1] == conf_annot.SEV_WARNING, "a literal string has no escapes");
+    debug.assert(s.at.as_slice()[2] == 4 && s.line.as_slice()[2] == 3, "shifted");
+    let bads = ["#~ NOLOC ERROR E1002", "#~ EXIT 1", "#~ STDOUT x"];
+    for k in 0..bads.len() {
+        let b = conf_annot.scan(mem.str_bytes(bads[k]), true);
+        debug.assert(b.len() == 0 && b.bad_line.len() == 1 && text.eq_str(b.bad.row(0), "stave.toml takes only `#~ ERROR EXXXX` and `#~ WARNING EXXXX`"), bads[k]);
+    }
+    debug.assert(conf_annot.scan(mem.str_bytes("//~ ERROR E1002"), true).len() == 0, "`//~` means nothing in TOML");
+    debug.assert(conf_annot.scan(mem.str_bytes("#~ ERROR E1002"), false).len() == 0, "`#~` means nothing in Stave");
+}
+
+test fn codes_are_e_and_four_digits() {
+    debug.assert(conf_annot.code_of(mem.str_bytes("E0001")).unwrap() == 1, "E0001");
+    debug.assert(conf_annot.code_of(mem.str_bytes("e0001")).is_none() && conf_annot.code_of(mem.str_bytes("E00a1")).is_none() && conf_annot.code_of(mem.str_bytes("E+001")).is_none(), "bad codes");
+}
