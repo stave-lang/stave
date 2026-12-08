@@ -1,0 +1,38 @@
+// The diagnostics of the body checker's stage, after `typeck.build`: every command that checks
+// bodies reports them through `report`, so each command has the same rules. Output is sorted
+// later (`diag.Diags.order`), so the order of the calls does not show.
+import ast;
+import decls;
+import diag;
+import diag_forget;
+import diag_tc;
+import files;
+import flat_bounds;
+import intern;
+import items;
+import lex;
+import modules;
+import resdiag;
+import sigs;
+import source;
+import spawn_scope;
+import static_mut;
+import static_sync;
+import tc_rows;
+import typedepth;
+
+// The checker's diagnostics into d: the names it rejects, its own rows, `spawn` placement,
+// `static mut` packages, `Sync` statics, the bounds of steps, views given to `forget`, and the
+// nesting of body types. True when a signature breaks a bound rule this stage does not word
+// (`flat_bounds.check`).
+pub fn report(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, rows: &resdiag.Rows, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
+    c.fx.name_errors(rows, ds, t, tree);
+    diag_tc.typeck_diags(d, c, sg, ds, md, nm, lx, set, t, tree);
+    spawn_scope.check(d, c, sg, ds, lx, set, t, tree);
+    static_mut.report(d, c, ds, md, fl, nm, lx, set, t, tree);
+    static_sync.report(d, c, sg, ds, nm, lx, set, t, tree);
+    let gap = flat_bounds.check(d, c, sg, ds, nm, lx, set, t, cut, tree);
+    diag_forget.forget_views(d, c, sg, ds, md, nm, lx, set, t, cut);
+    typedepth.body_types(d, c, lx, set, t);
+    return gap;
+}

@@ -4,11 +4,11 @@
 // package filtering, the fns each target builds (`x86_64-linux`, `x86_64-linux-v3`,
 // `aarch64-linux`), and CLI argument parsing. Expected values are stage0's output on the same
 // sources and stand-in std.
+import checker_diags;
 import diag;
 import diag_kinds;
 import diag_out;
 import diag_sigs;
-import diag_tc;
 import dump;
 import files;
 import kinds;
@@ -78,8 +78,8 @@ fn check_loops_for(fname: &str, src: &str, target_s: &str, all: bool, json: bool
     diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
-    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
-    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
+    let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
     diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     let ft = diag_out.file_table(&o.fl, ".");
     let rows = loops.report(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &tc, all);
@@ -235,4 +235,9 @@ test fn cli_arg_parsing_and_targets() {
     let mut a3 = false;
     debug.assert(loops_cmd.parse_loops_args(vec_strs(&["--json", "--json"]).as_slice(), &mut r2, &mut t2, &mut j3, &mut a3).is_err(), "rejects duplicate --json");
     debug.assert(loops_cmd.target_of("x86_64-linux").is_some() && loops_cmd.target_of("x86_64-linux-v3").is_some() && loops_cmd.target_of("aarch64-linux").is_some() && loops_cmd.target_of("riscv64-linux").is_none(), "supported and unsupported targets");
+}
+
+test fn the_checker_rules_of_statics() {
+    let r = check_loops_for("statics.stv", "static mut M: u32 = 0u32;\nfn main() {}\n", "x86_64-linux", false, false);
+    debug.assert(r.d.len() == 1 && r.d.code.as_slice()[0] == 809, "E0809 from the checker's shared report, as `loops` reports it");
 }

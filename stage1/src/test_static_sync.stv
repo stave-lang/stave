@@ -1,13 +1,13 @@
-// The `Sync` rule of statics (`static_sync`, E0417): a `static` whose type is not `Sync`, at its
-// type, with the type's text; the error flag of the static; none for a `Sync` type (structural or
-// an `unsafe(..) impl`), a view type, or a `static mut` (E0809 only).
+// The `Sync` rule of statics (`static_sync`, E0417), through the checker's shared report
+// (`checker_diags`): a `static` whose type is not `Sync`, at its type, with the type's text; the
+// error flag of the static; none for a `Sync` type (structural or an `unsafe(..) impl`), a view
+// type, or a `static mut` (E0809 only).
+import checker_diags;
 import diag;
-import diag_tc;
+import diag_sigs;
 import dump;
 import kinds;
 import sigs;
-import static_mut;
-import static_sync;
 import tc_facts;
 import tc_rows;
 import test_kit;
@@ -33,9 +33,9 @@ fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
-    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    static_mut.report(&mut d, &tc, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
-    static_sync.report(&mut d, &mut tc, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let gap = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    debug.assert(!gap, "no signature gap");
+    diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     debug.assert(!d.bad.get(), "every row builds from its template");
     return (d, tc, o);
 }

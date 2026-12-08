@@ -4,6 +4,7 @@
 import bkinds;
 import callgraph;
 import captures;
+import checker_diags;
 import consteval;
 import decls;
 import diag;
@@ -15,7 +16,6 @@ import diag_names;
 import diag_out;
 import diag_sigs;
 import diag_syn;
-import diag_tc;
 import dump;
 import files;
 import fmt_cmd;
@@ -478,8 +478,7 @@ pub fn run() -> i32 {
         let x86 = target.alias.as_bytes()[0] == 120;
         let base = sigs.baseline(target.name.as_bytes());
         let mut c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
-        c.fx.name_errors(&rows, &ds, &toks, &tree);
-        diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
+        let _ = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, &fl, &nm, &lx, &set, &toks, &cut, &tree);
         testgen.check_tests(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         let st = stmts.build(&nm, &toks, &cut, &tree);

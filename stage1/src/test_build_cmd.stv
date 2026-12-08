@@ -729,3 +729,11 @@ test fn a_refused_report_follows_the_errors() {
     debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none(), "E1401 keeps exit 1, no report");
     debug.assert(at_err < b.len() && at_line == b.len() && at_err < at_line, "the refusal line follows the errors, last");
 }
+
+test fn the_checker_rules_of_statics() {
+    let src = "import std.cell;\nstatic A: cell.UnsafeCell<u32> = cell.UnsafeCell::<u32>.new(0);\nstatic mut M: u32 = 0;\nfn main() {}\n";
+    let c = run_pkg("statics", false, "", src, false, false, "x86_64-linux", Option.None, 0, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "error[E0417]") && test_kit.has(c.err.as_slice(), "error[E0809]"), "check: E0417 and E0809, exit 1");
+    let b = run_pkg("statics", false, "", src, true, false, "x86_64-linux", Option.Some("statics.out"), 0, false);
+    debug.assert(b.code == fmt_cmd.EXIT_USER && !b.has_elf, "build: exit 1, no ELF");
+}
