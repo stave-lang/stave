@@ -642,6 +642,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if !over {
         diag_sigs.sigs_diags(&mut d, &sg, &ds, &nm, &lx, set, &toks, &cut);
         diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, fl, &lx, set, &toks, &tree);
+        ffi_check.intrinsic_diags(&mut d, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
         ffi_check.sig_diags(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
     }
     let sigs_ok = sg.cx.skip == consteval.CV_NONE;

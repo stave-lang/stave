@@ -1,6 +1,7 @@
-// The rules of `extern "C"` fns (`ffi_check`): E0804 per signature type that is not C-safe, by
-// case; E0812 for a reserved symbol, a second export, a second signature; E0813 per variadic
-// argument C cannot take, none for a call whose argument count the checker refused.
+// The rules of `extern` fns (`ffi_check`): E0805 once per intrinsic `extern` item outside the
+// shipped packages and per shipped intrinsic import the table lacks; E0804 per signature type that
+// is not C-safe, by case; E0812 for a reserved symbol, a second export, a second signature; E0813
+// per variadic argument C cannot take, none for a call whose argument count the checker refused.
 import diag;
 import diag_tc;
 import dump;
@@ -39,16 +40,53 @@ fn run(main_src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     return (d, tc, o);
 }
 
+// The E0805 rows of `main` (module `main`) and `sys` (a module of the shipped `std`) as
+// `start|case|message` lines.
+fn intrinsic_rows(main_src: &str, sys_src: &str) -> vec.Vec<u8> {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", CORE);
+    k.file(s, "sys", sys_src);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    ffi_check.intrinsic_diags(&mut d, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    // by start: the printed order (decl order is not the source order)
+    let mut out = vec.Vec::<u8>.new();
+    let mut done = vec.Vec::<bool>.new();
+    for _ in 0..d.len() { done.push(false); }
+    for _ in 0..d.len() {
+        let mut i = d.len();
+        for j in 0..d.len() {
+            if !done.as_slice()[j] && (i == d.len() || d.start.as_slice()[j] < d.start.as_slice()[i]) { i = j; }
+        }
+        done.as_mut_slice()[i] = true;
+        text.push_u32(&mut out, d.start.as_slice()[i]);
+        out.push(124);
+        push_row(&mut out, &d, i);
+    }
+    debug.assert(count(&d, 805) == d.len(), "E0805 only");
+    return out;
+}
+
+// Row i of d as a `case|message` line.
+fn push_row(out: &mut vec.Vec<u8>, d: &diag.Diags, i: usize) {
+    out.extend_from_slice(d.reg.shape_case.get(d.shape.as_slice()[i] as usize));
+    out.push(124);
+    d.message(i, out);
+    out.push(10);
+}
+
 // Each row of d of code c as `case|message` lines, in order.
 pub fn rows_of(d: &diag.Diags, c: u16) -> vec.Vec<u8> {
     debug.assert(!d.bad.get(), "every row builds from its template");
     let mut out = vec.Vec::<u8>.new();
     for i in 0..d.len() {
         if d.code.as_slice()[i] != c { continue; }
-        out.extend_from_slice(d.reg.shape_case.get(d.shape.as_slice()[i] as usize));
-        out.push(124);
-        d.message(i, &mut out);
-        out.push(10);
+        push_row(&mut out, d, i);
     }
     return out;
 }
@@ -81,4 +119,14 @@ test fn variadic_arguments() {
     let hd = o.item(o.module("main"), "h");
     debug.assert(tc.fx.body.as_slice()[fd as usize] & tc_facts.B_ERROR != 0, "a body with a report has an error");
     debug.assert(tc.fx.body.as_slice()[hd as usize] & (tc_facts.B_ERROR | tc_facts.B_ERROR_UNK) == 0, "a body whose arguments pass: no error, a known state");
+}
+
+test fn intrinsics_outside_shipped() {
+    let r = intrinsic_rows("extern \"stave-intrinsic\" {\n    fn syscall0(nr: usize) -> isize;\n    fn cpuid(a: u32, b: u32) -> (u32, u32, u32, u32);\n}\nextern \"stave-intrinsic\" {\n}\nextern \"stave-intrinsic\" {\n    fn nope();\n}\nunsafe(\"t\") extern \"C\" {\n    fn c(x: u32);\n}\nfn main() {}\n", "");
+    debug.assert(text.eq_str(r.as_slice(), "7||`extern \"stave-intrinsic\"` is only allowed in the `std`, `runtime`, and `runtime-gpu` packages\n156||`extern \"stave-intrinsic\"` is only allowed in the `std`, `runtime`, and `runtime-gpu` packages\n"), "once per item with an import, at its ABI string; names unchecked; an empty item and a C item none");
+}
+
+test fn intrinsics_in_shipped() {
+    let r = intrinsic_rows("fn main() {}\n", "extern \"stave-intrinsic\" {\n    fn syscall3(nr: usize, a: usize, b: usize, c: usize) -> isize;\n    fn syscall1(nr: usize, a: u64) -> isize;\n    fn cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32);\n    fn xgetbv(x: u32) -> u32;\n    fn copy_bytes(d: *mut u8, s: *const u8, n: usize);\n    fn cpu_init() -> ();\n    fn thread_block(...) -> usize;\n    fn static_addr() -> usize;\n    fn tid_x() -> u32;\n    fn ld_acquire_u32(p: u8);\n    fn ld_acquire_x() -> u32;\n    fn syscall00(nr: usize) -> isize;\n    fn atomic_load_u32(p: *const u8) -> u32;\n    fn ccall1(f: usize, a: isize) -> usize;\n}\n");
+    debug.assert(text.eq_str(r.as_slice(), "101|unknown|`syscall1` is not a Stave intrinsic with this signature\n205|unknown|`xgetbv` is not a Stave intrinsic with this signature\n315|unknown|`thread_block` is not a Stave intrinsic with this signature\n350|unknown|`static_addr` is not a Stave intrinsic with this signature\n434|unknown|`ld_acquire_x` is not a Stave intrinsic with this signature\n464|unknown|`syscall00` is not a Stave intrinsic with this signature\n502|unknown|`atomic_load_u32` is not a Stave intrinsic with this signature\n547|unknown|`ccall1` is not a Stave intrinsic with this signature\n"), "per import the table lacks (a param, the return, `...`, the lowering-only name, a name), at its name; a PTX name has no checked signature");
 }
