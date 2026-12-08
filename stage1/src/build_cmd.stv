@@ -63,6 +63,7 @@ import sigs;
 import source;
 import spawn_scope;
 import static_mut;
+import static_sync;
 import stmts;
 import tc_rows;
 import tc_traits;
@@ -692,6 +693,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
         spawn_scope.check(&mut d, &mut c, &sg, &ds, &lx, set, &toks, &tree);
         static_mut.report(&mut d, &c, &ds, &md, fl, &nm, &lx, set, &toks, &tree);
+        static_sync.report(&mut d, &mut c, &sg, &ds, &nm, &lx, set, &toks, &tree);
         sig_gap = flat_bounds.check(&mut d, &mut c, &mut sg, &ds, &nm, &lx, set, &toks, &cut, &tree);
         diag_forget.forget_views(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
         typedepth.body_types(&mut d, &c, &lx, set, &toks);

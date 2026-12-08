@@ -1,0 +1,67 @@
+// The `Sync` rule of statics (`static_sync`, E0417): a `static` whose type is not `Sync`, at its
+// type, with the type's text; the error flag of the static; none for a `Sync` type (structural or
+// an `unsafe(..) impl`), a view type, or a `static mut` (E0809 only).
+import diag;
+import diag_tc;
+import dump;
+import kinds;
+import sigs;
+import static_mut;
+import static_sync;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import typeck;
+import std.debug;
+import std.mem;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub unsafe(\"sent\") trait Send {}\npub unsafe(\"shared\") trait Sync {}\n";
+
+const CELL: &str = "pub struct UnsafeCell<T> { pub v: T }\n";
+
+fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    k.file(s, "core", CORE);
+    k.file(s, "cell", CELL);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    static_mut.report(&mut d, &tc, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    static_sync.report(&mut d, &mut tc, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    return (d, tc, o);
+}
+
+fn has_error(tc: &tc_rows.Typeck, o: &test_kit.Out, name: &str) -> bool {
+    let x = o.item(o.module("main"), name);
+    return tc.fx.body.as_slice()[x as usize] & tc_facts.B_ERROR != 0;
+}
+
+test fn a_static_not_sync() {
+    let (d, tc, o) = run("import std.cell;\nstruct Slot { pub c: cell.UnsafeCell<u32> }\nstatic A: Slot = Slot.{ c: cell.UnsafeCell::<u32>.{ v: 0 } };\nstatic B: (u32, cell.UnsafeCell<u8>) = (1, cell.UnsafeCell::<u8>.{ v: 2 });\nfn main() {}\n");
+    debug.assert(d.len() == 2 && d.code.as_slice()[0] == 417 && d.code.as_slice()[1] == 417, "E0417 for `A` and `B`");
+    debug.assert(d.start.as_slice()[0] == o.at(0, "Slot =", 0) && d.size.as_slice()[0] == 4, "at `A`'s type");
+    debug.assert(d.start.as_slice()[1] == o.at(0, "(u32, cell", 0), "at `B`'s type, from its `(`");
+    debug.assert(d.start.as_slice()[1] + d.size.as_slice()[1] == o.at(0, " = (1,", 0), "through its `)`");
+    debug.assert(d.arg_value(0).eq(mem.str_bytes("Slot")) && d.arg_value(1).eq(mem.str_bytes("(u32, UnsafeCell<u8>)")), "the types' text");
+    debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B"), "both statics have an error");
+}
+
+test fn sync_and_view_statics() {
+    let (d, tc, o) = run("import std.cell;\nstruct Shared { pub c: cell.UnsafeCell<u32> }\nunsafe(\"never written\") impl Sync for Shared {}\nstruct P { pub x: u32 }\nstatic A: Shared = Shared.{ c: cell.UnsafeCell::<u32>.{ v: 0 } };\nstatic B: P = P.{ x: 1 };\nstatic C: &str = \"c\";\nfn main() {}\n");
+    debug.assert(d.len() == 0, "an impl of Sync, a structural Sync type, and a view are accepted");
+    debug.assert(!has_error(&tc, &o, "A") && !has_error(&tc, &o, "B") && !has_error(&tc, &o, "C"), "no static has an error");
+}
+
+test fn a_static_mut_is_e0809_only() {
+    let (d, _, _) = run("import std.cell;\nstatic mut M: cell.UnsafeCell<u32> = cell.UnsafeCell::<u32>.{ v: 0 };\nfn main() {}\n");
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 809, "E0809, no E0417");
+}

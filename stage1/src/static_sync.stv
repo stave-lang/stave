@@ -1,0 +1,97 @@
+// An immutable `static` is shared by every thread, so its type must be `Sync`. A `static` without
+// `mut` whose initializer the checker checked, of a type that holds no error and is no reference
+// or view (those are E0413 of the signatures), is asked whether its type implements `Sync`, in the
+// empty environment: no is E0417, at the static's type (else its name), after the initializer's
+// own diagnostics. Its body has an error then, so the diagnostic a failed evaluation deferred to
+// the body is not reported. A question the solver leaves open gives the body the error flag too,
+// without a diagnostic, so `build` refuses the program.
+import ast;
+import consteval;
+import decls;
+import diag;
+import diag_sigs;
+import generated.node_kinds;
+import intern;
+import lex;
+import modules;
+import sigs;
+import source;
+import static_mut;
+import tc_facts;
+import tc_rows;
+import tc_traits;
+import ir.types;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// The static decls whose type the rule asks about, in decl order.
+fn asked(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    if tc.tq.tr.lang.sync == NONE { return out; }
+    for d in 0..ds.decls() {
+        if ds.kind.as_slice()[d] != decls.DK_STATIC || ds.flags.as_slice()[d] & decls.F_MUT != 0 { continue; }
+        let g = sigs.decl_row(tree, ds, d);
+        if g == NONE || tc.fx.body.as_slice()[d] & tc_facts.B_CHECKED == 0 { continue; }
+        if !static_mut.has_init(tree, tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize, g as usize) { continue; }
+        let ty = sg.cx.ty.as_slice()[d];
+        if ty == NONE || ty == types.ERR || consteval.has_error(&sg.cx.tab, ty) { continue; }
+        if sigs.is_view_in(&sg.cx, ds, ty, consteval.no_scope()) { continue; }
+        out.push(d as% u32);
+    }
+    return out;
+}
+
+// Whether the type of static d implements `Sync`: `tc_traits.A_YES`, `A_NO`, or `A_WAIT`.
+fn sync_of(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, d: u32) -> u8 {
+    let sync = tc.tq.tr.lang.sync;
+    return tc.tq.holds(sg, 0, sg.cx.ty.as_slice()[d as usize], sync);
+}
+
+// Gives each asked static whose type is not answered `Sync` the error flag; the checker calls it
+// before it reports the evaluations' deferred diagnostics.
+pub fn mark(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast) {
+    let xs = asked(tc, sg, ds, tree);
+    let mut open = false;
+    for i in 0..xs.len() {
+        if sync_of(tc, sg, xs.as_slice()[i]) == tc_traits.A_WAIT { open = true; }
+    }
+    if open { tc.tq.solve(sg); }
+    for i in 0..xs.len() {
+        let x = xs.as_slice()[i] as usize;
+        if sync_of(tc, sg, x as% u32) == tc_traits.A_YES { continue; }
+        let o = tc.fx.body.as_slice()[x];
+        tc.fx.body.as_mut_slice()[x] = o | tc_facts.B_ERROR;
+    }
+}
+
+// E0417 for each asked static whose type the solver answered is not `Sync`.
+pub fn report(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    let xs = asked(tc, sg, ds, tree);
+    let ns = consteval.no_scope();
+    let mut buf = vec.Vec::<u8>.new();
+    for i in 0..xs.len() {
+        let x = xs.as_slice()[i] as usize;
+        if sync_of(tc, sg, x as% u32) != tc_traits.A_NO { continue; }
+        let g = sigs.decl_row(tree, ds, x) as usize;
+        let base = tree.item_node.as_slice()[ds.item.as_slice()[x] as usize] as usize;
+        let tn = consteval.child(tree, base, g, node_kinds.KIND_TYPE);
+        let (f, _, _) = modules.tok_span(lx, set, t, tree.tok.as_slice()[g]);
+        let mut s = ds.off.as_slice()[x];
+        let mut z = nm.tab.text(ds.name.as_slice()[x] as usize).len() as% u32;
+        if tn != NONE {
+            let a = tree.tok.as_slice()[tn as usize];
+            let e = tree.tok_end.as_slice()[tn as usize];
+            let (_, sa, _) = modules.tok_span(lx, set, t, a);
+            let (_, se, ze) = modules.tok_span(lx, set, t, if e > a then e - 1 else a);
+            s = sa;
+            z = se + ze - sa;
+        }
+        d.begin(417, "");
+        buf.clear();
+        diag_sigs.display(&mut buf, sg, ds, nm, &[ns.par_lo, ns.par_hi, ns.own_lo, ns.own_hi], sg.cx.ty.as_slice()[x]);
+        d.arg("type", buf.as_slice());
+        d.end(f, s, z);
+    }
+}

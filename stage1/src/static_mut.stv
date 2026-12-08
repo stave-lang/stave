@@ -37,7 +37,7 @@ fn refused(tc: &tc_rows.Typeck, ds: &decls.Decls, md: &modules.Modules, fl: &fil
 }
 
 // Whether decl node row g (its item's rows from base) has an initializer expression.
-fn has_init(tree: &ast.Ast, base: usize, g: usize) -> bool {
+pub fn has_init(tree: &ast.Ast, base: usize, g: usize) -> bool {
     let ks = tree.kids.row(g);
     for j in 0..ks.len() {
         if consteval.is_expr_kind(consteval.kind(tree, base + ks[j] as usize)) { return true; }
