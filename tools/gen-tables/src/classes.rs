@@ -37,14 +37,17 @@ pub fn emit(arches: &[(&Arch, &[Entry])]) -> Result<String, String> {
         starts.push(e_op.len());
         for e in entries.iter() {
             e_op.push(id(&mut ops, &e.op).to_string());
-            e_form.push(FORMS.iter().position(|f| *f == e.form).unwrap_or(0).to_string());
+            let form = FORMS.iter().position(|f| *f == e.form);
+            let form = form.ok_or_else(|| format!("{}: {}: unknown form `{}`", arch.table, e.op, e.form))?;
+            e_form.push(form.to_string());
             for k in &e.keys {
                 e_key.push(id(&mut keys, k).to_string());
             }
             key_off.push(e_key.len().to_string());
             for c in &e.cells {
-                let tier = arch.tiers.iter().position(|t| *t == c.tier).unwrap_or(0) + tier_base;
-                c_tier.push(tier.to_string());
+                let tier = arch.tiers.iter().position(|t| *t == c.tier);
+                let tier = tier.ok_or_else(|| format!("{}: {}: unknown tier `{}`", arch.table, e.op, c.tier))?;
+                c_tier.push((tier + tier_base).to_string());
                 c_feat.push(match &c.feature {
                     Some(f) => id(&mut feats, f).to_string(),
                     None => "255".to_string(),
@@ -52,7 +55,8 @@ pub fn emit(arches: &[(&Arch, &[Entry])]) -> Result<String, String> {
                 c_class.push(match c.class {
                     'N' => "0",
                     'M' => "1",
-                    _ => "2",
+                    'U' => "2",
+                    other => return Err(format!("{}: {}: class `{other}`", arch.table, e.op)),
                 });
                 ncell += 1;
             }
@@ -68,7 +72,9 @@ pub fn emit(arches: &[(&Arch, &[Entry])]) -> Result<String, String> {
     o += "// The SIMD lowering classes (stave-target `lowering`), entries in table order, x86 first: entry\n";
     o += "// i is op CL_OP name CL_E_OP[i], form CL_E_FORM[i] (0 none, 1 `const`, 2 `vector`), keys CL_KEY\n";
     o += "// names CL_E_KEY[CL_E_KEY_OFF[i]..CL_E_KEY_OFF[i + 1]], cells CL_E_CELL_OFF[i]..CL_E_CELL_OFF[i + 1].\n";
-    o += "// A cell: its tier CL_C_TIER (0 v2, 1 v3, 2 v4, 3 neon, 4 sve), the feature it needs beyond the\n";
+    let tiers: Vec<String> =
+        arches.iter().flat_map(|(a, _)| a.tiers.iter()).enumerate().map(|(i, t)| format!("{i} {t}")).collect();
+    let _ = writeln!(o, "// A cell: its tier CL_C_TIER ({}), the feature it needs beyond the", tiers.join(", "));
     o += "// tier's floor CL_C_FEAT (a CL_FEAT name; 255: none, the tier's baseline cell), its class\n";
     o += "// CL_C_CLASS (0 N, 1 M, 2 U); per tier the baseline cell first, then the others in order.\n\n";
     let _ = writeln!(o, "pub const CL_X86_START: usize = {};", starts.first().copied().unwrap_or(0));
@@ -90,4 +96,76 @@ pub fn emit(arches: &[(&Arch, &[Entry])]) -> Result<String, String> {
     let classes: Vec<String> = c_class.iter().map(|s| s.to_string()).collect();
     array(&mut o, "CL_C_CLASS", "u8", &classes);
     Ok(o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Cell;
+
+    fn cell(tier: &str, feature: Option<&str>, class: char) -> Cell {
+        Cell {
+            tier: tier.into(),
+            feature: feature.map(String::from),
+            class,
+            cost: 0,
+            recipe: String::new(),
+            recipes: Vec::new(),
+            note: String::new(),
+            unverified: false,
+        }
+    }
+
+    fn entry(op: &str, form: &str, keys: &[&str], cells: Vec<Cell>) -> Entry {
+        Entry {
+            op: op.into(),
+            ty: String::new(),
+            form: form.into(),
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            cells,
+        }
+    }
+
+    const X: Arch = Arch { table: "x.toml", out: "x.rs", tiers: &["v2", "v3"], sizes: ["b", "w", "d", "q"] };
+    const A: Arch = Arch { table: "a.toml", out: "a.rs", tiers: &["neon"], sizes: ["b", "h", "s", "d"] };
+
+    #[test]
+    fn rows_in_table_order() {
+        let x = [
+            entry("vec.add", "", &["i8", "f32"], vec![cell("v2", None, 'N'), cell("v3", None, 'N')]),
+            entry("vec.shl", "const", &["i16"], vec![
+                cell("v2", None, 'M'),
+                cell("v3", None, 'U'),
+                cell("v3", Some("fma"), 'N'),
+            ]),
+        ];
+        let a = [entry("vec.add", "vector", &["f32"], vec![cell("neon", Some("sve"), 'M')])];
+        let out = emit(&[(&X, &x), (&A, &a)]).unwrap();
+        for line in [
+            "pub const CL_A64_START: usize = 2;",
+            "pub const CL_N: usize = 3;",
+            "pub const CL_OPS: usize = 2;",
+            "pub const CL_KEYS: usize = 3;",
+            "pub const CL_FEATS: usize = 2;",
+            "pub const CL_E_OP: [u16; 3] = [\n    0, 1, 0,\n];",
+            "pub const CL_E_FORM: [u8; 3] = [\n    0, 1, 2,\n];",
+            "pub const CL_E_KEY: [u16; 4] = [\n    0, 1, 2, 1,\n];",
+            "pub const CL_E_CELL_OFF: [u32; 4] = [\n    0, 2, 5, 6,\n];",
+            "pub const CL_C_TIER: [u8; 6] = [\n    0, 1, 0, 1, 1, 2,\n];",
+            "pub const CL_C_FEAT: [u8; 6] = [\n    255, 255, 255, 255, 0, 1,\n];",
+            "pub const CL_C_CLASS: [u8; 6] = [\n    0, 0, 1, 2, 0, 1,\n];",
+        ] {
+            assert!(out.contains(line), "{line}\n{out}");
+        }
+    }
+
+    #[test]
+    fn unmapped_rows_fail() {
+        let bad_form = [entry("vec.add", "wide", &["i8"], vec![cell("v2", None, 'N')])];
+        assert!(emit(&[(&X, &bad_form)]).is_err());
+        let bad_tier = [entry("vec.add", "", &["i8"], vec![cell("v9", None, 'N')])];
+        assert!(emit(&[(&X, &bad_tier)]).is_err());
+        let bad_class = [entry("vec.add", "", &["i8"], vec![cell("v2", None, 'Q')])];
+        assert!(emit(&[(&X, &bad_class)]).is_err());
+    }
 }

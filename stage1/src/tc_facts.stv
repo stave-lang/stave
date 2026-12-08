@@ -189,6 +189,15 @@ pub const B_UNKNOWN: u8 = 4;
 // E0911 cases `size`, `overflow`, `frame` (a value or frame past the byte limits, sizes this
 // stage does not compute) and E0902 (an unbounded instantiation).
 pub const B_ERROR_UNK: u8 = 8;
+// With `B_ERROR_UNK`: the only form of the body `tc_silent` marks is a SIMD type (a vector, a
+// mask, a fn type with features), and no pass after the checker marks it. Every other mark of
+// `B_ERROR_UNK` clears it (`mark_unk`).
+pub const B_SIMD_UNK: u8 = 16;
+
+// Flags o with `B_ERROR_UNK` set by any mark but the SIMD form's.
+pub fn mark_unk(o: u8) -> u8 {
+    return (o & ~B_SIMD_UNK) | B_ERROR_UNK;
+}
 
 pub struct Facts {
     pub tok: vec.Vec<u32>,
@@ -221,6 +230,9 @@ pub struct Facts {
     // the checks (decl, pass) that met a form `tc_silent` marks
     pub su_d: vec.Vec<u32>,
     pub su_pass: vec.Vec<u32>,
+    // the bodies (and passes) whose only `tc_silent` form is a SIMD type
+    pub ss_d: vec.Vec<u32>,
+    pub ss_pass: vec.Vec<u32>,
 }
 
 // The facts of a program of n node rows and nd decls, none recorded.
@@ -253,6 +265,8 @@ pub fn new(n: usize, nd: usize) -> Facts {
         body: col.filled(nd, 0u8),
         su_d: vec.Vec::<u32>.new(),
         su_pass: vec.Vec::<u32>.new(),
+        ss_d: vec.Vec::<u32>.new(),
+        ss_pass: vec.Vec::<u32>.new(),
     };
 }
 
@@ -320,6 +334,11 @@ impl Facts {
     }
 
     // Check pass of body d met a form where stage0 may report a code this stage does not.
+    pub fn silent_simd(&mut self, d: u32, pass: u32) {
+        self.ss_d.push(d);
+        self.ss_pass.push(pass);
+    }
+
     pub fn silent(&mut self, d: u32, pass: u32) {
         let n = self.su_d.len();
         if n > 0 && self.su_d.as_slice()[n - 1] == d && self.su_pass.as_slice()[n - 1] == pass { return; }
@@ -367,7 +386,7 @@ impl Facts {
             let d = dd.as_slice()[j] as usize;
             let c = rows.code.as_slice()[i];
             let o = self.body.as_slice()[d];
-            self.body.as_mut_slice()[d] = o | (if c == resdiag.E0101 || c == resdiag.E0103 then B_ERROR else B_ERROR_UNK);
+            self.body.as_mut_slice()[d] = if c == resdiag.E0101 || c == resdiag.E0103 then o | B_ERROR else mark_unk(o);
         }
     }
 

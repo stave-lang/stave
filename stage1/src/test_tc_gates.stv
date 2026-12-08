@@ -1,7 +1,8 @@
 // Tests of the lowering gates of the checker (`tc_gates`): E0700 for a class U op outside
 // `emulate`, case `needs` naming the fn's features; E0701 for a class M or U op inside `strict`,
-// an `emulate` inside not lifting it, a closure inside it; native ops and features that make a
-// cell native accepted; the arch's column on each target.
+// an `emulate` inside not lifting it, a closure inside it, a chunk loop and its tail, a built-in
+// called with a turbofish; native ops and features that make a cell native accepted; the arch's
+// column on each target.
 import diag;
 import diag_tc;
 import dump;
@@ -80,4 +81,16 @@ test fn class_m_or_u_inside_strict() {
     debug.assert(test_kit.has(ms, "`vec.mul.wrap` on `i64x2`"), "a closure inside; a `strict` inside `emulate`");
     debug.assert(!test_kit.has(ms, "vec.add") && !test_kit.has(ms, "`vec.mul` "), "class N ops");
     debug.assert(n == 5, "the operator, the compound assignment, the gather, the closure, the inner block");
+}
+
+const LOOPS: &str = "fn f(xs: &[f32], ys: &mut [i16], a: i8x16) -> f32 needs(avx2) {\n    let mut s = f32x4.splat(0.0);\n    strict {\n        for v: f32x4 in xs { s = s + v; } tail masked (v, m) { s = s + v; }\n        for w: &mut i16x8 in ys { *w = *w +% *w; } tail masked (w, m) { *w = *w +% *w; }\n        let p = a.permute::<[15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]>();\n    }\n    return s.reduce_add();\n}\nfn main() {}\n";
+
+test fn loops_and_turbofish_inside_strict() {
+    let (n, m) = gate_messages(LOOPS, "x86_64-linux");
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "E0701 `loop.tail_masked` on `f32x4` is class M"), "a masked tail, keyed by the binding's vector");
+    debug.assert(test_kit.has(ms, "E0701 `loop.tail_masked_mut` on `i16x8` is class M"), "a masked tail of a `&mut` binding");
+    debug.assert(test_kit.has(ms, "E0701 `vec.permute` on `i8x16` is class M"), "a built-in called with a turbofish");
+    debug.assert(!test_kit.has(ms, "loop.chunk"), "the chunk loops are native");
+    debug.assert(n == 3, "two tails and the permute");
 }

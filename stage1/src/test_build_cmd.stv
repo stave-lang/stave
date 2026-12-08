@@ -597,3 +597,24 @@ test fn a_refused_report_follows_the_errors() {
     debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none(), "E1401 keeps exit 1, no report");
     debug.assert(at_err < b.len() && at_line == b.len() && at_err < at_line, "the refusal line follows the errors, last");
 }
+
+const INHERITS: &str = "import std.vec;\nfn id<T>(x: T) -> T {\n    return x;\n}\nfn first<T>(xs: &[T]) -> usize {\n    return xs.len();\n}\nfn c1() -> usize needs(fma) {\n    let f = id::<f32x8>;\n    let g = first::<f32x8>;\n    let w = vec.Vec::<f32x8>.new();\n    return w.len();\n}\nfn c2() -> usize needs(avx2) {\n    let f = id::<f32x8>;\n    let w = vec.Vec::<f32x8>.new();\n    return w.len();\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+
+// E0704 cases `inherited` and `drops`: a non-generic fn without `avx2` reaching instances at
+// `f32x8` that hold or drop it; not one that only borrows it, not a caller with `avx2`.
+test fn inherited_features_of_instances() {
+    let r = run_pkg("app", false, "", INHERITS, false, false, "x86_64-linux", Option.None, 0, true);
+    let e = r.err.as_slice();
+    debug.assert(r.code == fmt_cmd.EXIT_USER, "the caller lacks what the instances inherit");
+    debug.assert(test_kit.has(e, "\"message\":\"`main.id` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"inherited\""), "a fn value of an instance that holds the vector");
+    debug.assert(test_kit.has(e, "\"message\":\"`std.vec.Vec.new` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"drops\""), "an instance that makes a value it may drop");
+    debug.assert(!test_kit.has(e, "main.first"), "an instance that only borrows the vector");
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i + 6 <= e.len() {
+        let w = &e[i..i + 6];
+        if w.eq(mem.str_bytes("E0704\"")) { n = n + 1; }
+        i = i + 1;
+    }
+    debug.assert(n == 2, "one report per use in `c1`, the drop of `Vec` stands with `Vec.new`; none in `c2`");
+}

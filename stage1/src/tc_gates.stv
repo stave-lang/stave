@@ -9,12 +9,11 @@
 //   (shown as M), with the innermost `strict` keyword.
 // The blocks are lexical (`blk`, the `strict` and `emulate` statements around the walk's row): a
 // closure inside one is inside it, with its fn's features. The ops gated: a vector or mask binary
-// operator (a compound assignment's too), comparison, `-`, `~` and cast, and a built-in method or
-// type-relative built-in on a vector or mask (a gather or scatter is class U with 8- or 16-bit
-// data or index lanes, else the worse of its data and index lane cells). A vector with a generic
-// lane is not gated. Not here (stage0 gates them; their body holds a SIMD type, which `tc_silent`
-// marks): a `for` chunk loop and its tail, a built-in called with a turbofish or whose name the
-// checker keeps no fact of.
+// operator (a compound assignment's too), comparison, `-`, `~` and cast; a built-in method or
+// type-relative built-in on a vector or mask, with or without a turbofish (a gather or scatter is
+// class U with 8- or 16-bit data or index lanes, else the worse of its data and index lane
+// cells); a chunk loop (`loop.chunk` at the `for`) and its tail clause (`loop.tail_*` at
+// `tail`), keyed by the binding's vector. A vector with a generic lane is not gated.
 import ast;
 import decls;
 import diag;
@@ -51,7 +50,7 @@ const C_NONE: u8 = 3;
 
 // The ops of operators, gathers and scatters, by index; a built-in's op is its callee id
 // (`vec.<name>` on a vector, `mask.<name>` on a mask).
-const OPS: &str = "vec.add vec.sub vec.mul vec.div vec.add.wrap vec.sub.wrap vec.mul.wrap vec.add.sat vec.sub.sat vec.mul.sat vec.shl vec.shr vec.shl.wrap vec.and vec.or vec.xor mask.and mask.or mask.xor vec.eq vec.ne vec.lt vec.le vec.gt vec.ge vec.cast vec.cast.wrap vec.cast.sat vec.cast.round vec.cast.try vec.neg vec.not mask.not mask.select vec.scatter vec.gather";
+const OPS: &str = "vec.add vec.sub vec.mul vec.div vec.add.wrap vec.sub.wrap vec.mul.wrap vec.add.sat vec.sub.sat vec.mul.sat vec.shl vec.shr vec.shl.wrap vec.and vec.or vec.xor mask.and mask.or mask.xor vec.eq vec.ne vec.lt vec.le vec.gt vec.ge vec.cast vec.cast.wrap vec.cast.sat vec.cast.round vec.cast.try vec.neg vec.not mask.not mask.select vec.scatter vec.gather loop.chunk loop.tail_masked loop.tail_masked_mut loop.tail_scalar loop.tail_exact";
 const OP_MASK_AND: u32 = 16;
 const OP_MASK_XOR: u32 = 18;
 const OP_EQ: u32 = 19;
@@ -62,6 +61,11 @@ const OP_MASK_NOT: u32 = 32;
 const OP_MASK_SELECT: u32 = 33;
 const OP_SCATTER: u32 = 34;
 const OP_GATHER: u32 = 35;
+const OP_CHUNK: u32 = 36;
+const OP_TAIL_MASKED: u32 = 37;
+const OP_TAIL_MASKED_MUT: u32 = 38;
+const OP_TAIL_SCALAR: u32 = 39;
+const OP_TAIL_EXACT: u32 = 40;
 
 // A `blk` entry of an `emulate` statement (its keyword token, this bit set).
 const EMULATE: u32 = 0x8000_0000;
@@ -313,13 +317,24 @@ impl tc_rows.Typeck {
         self.gate_class(tok, b, class, ty);
     }
 
+    // A chunk loop (its `for` token f) whose binding has type b (a vector, or a reference to
+    // one), with tail clause row tcl (NONE: none).
+    pub fn gate_chunk(&mut self, tab: &types.Table, t: &lex.Tokens, tree: &ast.Ast, f: u32, b: u32, tcl: u32) {
+        let mutable = tab.tag_of(b) == types.TK_REF && tab.a_of(b) == 1;
+        let v = if tab.tag_of(b) == types.TK_REF then tab.b_of(b) else b;
+        if tab.tag_of(v) != types.TK_VECTOR { return; }
+        self.gate(tab, f, OP_CHUNK, v, F_NONE);
+        if tcl == NONE { return; }
+        let a = tree.tok.as_slice()[tcl as usize];
+        let k = t.kind.as_slice()[a as usize + 1];
+        let op = if k == terminals.T_KW_MASKED then (if mutable then OP_TAIL_MASKED_MUT else OP_TAIL_MASKED) else if k == terminals.T_KW_SCALAR then OP_TAIL_SCALAR else OP_TAIL_EXACT;
+        self.gate(tab, a, op, v, F_NONE);
+    }
+
     // The call of built-in callee on c (its receiver, or the type named) with the arguments of
     // `Args` row args (NONE: none, the `(` at paren), of value v: its name is the token of its
     // `T_BUILTIN` fact (for a call without arguments, the last fact of the pass).
     pub fn gate_builtin(&mut self, tab: &types.Table, tree: &ast.Ast, callee: u32, c: u32, args: u32, paren: u32, v: u32) {
-        if v == UNK || c == UNK || c == NONE || tc_rows.is_lit(c) { return; }
-        let tag = tab.tag_of(c);
-        if tag != types.TK_VECTOR && tag != types.TK_MASK { return; }
         let n = self.fx.rows();
         let x = if args != NONE then self.fx.call.as_slice()[args as usize] else if n > self.fx_lo then (n - 1) as% u32 else NONE;
         if x == NONE { return; }
@@ -327,6 +342,15 @@ impl tc_rows.Typeck {
         if self.fx.kind.as_slice()[xi] != tc_facts.T_BUILTIN || self.fx.decl.as_slice()[xi] != callee || self.fx.pass.as_slice()[xi] != self.pass { return; }
         let tok = self.fx.tok.as_slice()[xi];
         if args == NONE && tok >= paren { return; }
+        self.gate_named(tab, tree, tok, callee, c, args, v);
+    }
+
+    // The call of built-in callee (name token tok) on c with the arguments of `Args` row args
+    // (NONE: none), of value v.
+    pub fn gate_named(&mut self, tab: &types.Table, tree: &ast.Ast, tok: u32, callee: u32, c: u32, args: u32, v: u32) {
+        if v == UNK || c == UNK || c == NONE || tc_rows.is_lit(c) { return; }
+        let tag = tab.tag_of(c);
+        if tag != types.TK_VECTOR && tag != types.TK_MASK { return; }
         let name = tc_builtins.name(callee);
         let scatter = name.eq(mem.str_bytes("scatter"));
         if tag == types.TK_VECTOR && (scatter || name.eq(mem.str_bytes("gather"))) {

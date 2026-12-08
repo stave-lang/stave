@@ -1,0 +1,450 @@
+// E0704 cases `inherited` and `drops` (stage0's call rule on the features generic instances
+// inherit), over lowering's feature graph (`mono.feat_node`): a non-generic fn (its closures
+// included) that calls, drops, or makes a fn value of a generic instance or a drop glue whose
+// inherited features neither its `needs` nor the target baseline has, once per such instance at
+// the first site (a call or a drop of the fn before one of its closures, in source order; a fn
+// value made after every call and drop), naming the instance (or `drop` for a glue that loads the
+// vector itself) and its first type argument wide at the caller's features. A drop is reported
+// only where no use is for the same caller, type argument, and features (the earliest drop
+// stands for the others); a use whose type argument is built from the one of a use written
+// inside its argument list is left out. A caller that holds such vectors itself (by its
+// signature or its body) gets stage0's E0702 instead for the features those cover.
+//
+// The callers are the fns of the user's packages: those of the built-in packages reach no such
+// instance (stage0 would reject every program). Decided only on x86 targets for a program whose
+// type table has a vector or mask wider than the baseline's registers and none wider than 512
+// bits (else every instance's features are the
+// declared ones, or stage0 reports E0702 here), for a caller whose body has no error (stage0's
+// graph gives such a body no edges) and is known: either not marked, or marked only for its SIMD
+// types (`tc_facts.B_SIMD_UNK`) in a fn with `needs(..)`, whose written types are not gated by
+// width. A caller with an undecided node, request, or site is left alone.
+import ast;
+import bkinds;
+import callgraph;
+import captures;
+import decls;
+import diag;
+import diag_sigs;
+import files;
+import gates;
+import inst;
+import generated.terminals;
+import intern;
+import items;
+import lex;
+import lw;
+import lw_known;
+import mir;
+import modules;
+import mono;
+import recursion;
+import sigs;
+import source;
+import stmts;
+import tc_facts;
+import tc_gates;
+import tc_rows;
+import tc_traits;
+import unsafety;
+import ir.types;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+
+// The reports found: caller, callee decl (NONE: a glue's `drop`), whether case `drops`, the type
+// argument named (NONE: none), the missing features, the site and the `)` closing the call
+// written there (0: none), whether a drop.
+struct Found {
+    caller: vec.Vec<u32>,
+    callee: vec.Vec<u32>,
+    drops: vec.Vec<bool>,
+    arg: vec.Vec<u32>,
+    miss: vec.Vec<u64>,
+    site: vec.Vec<u32>,
+    end: vec.Vec<u32>,
+    drop: vec.Vec<bool>,
+}
+
+impl Found {
+    fn truncate(&mut self, n: usize) {
+        self.caller.truncate(n);
+        self.callee.truncate(n);
+        self.drops.truncate(n);
+        self.arg.truncate(n);
+        self.miss.truncate(n);
+        self.site.truncate(n);
+        self.end.truncate(n);
+        self.drop.truncate(n);
+    }
+}
+
+// The check, run after the borrow pass, on a lowering state of its own around bk_opt's kinds
+// (given back, with the rows the instances asked for).
+pub fn check(
+    d: &mut diag.Diags,
+    bk_opt: &mut Option<bkinds.BKinds>,
+    cg: &callgraph.Graph,
+    sg: &mut sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    tc: &mut tc_rows.Typeck,
+    st: &stmts.Stmts,
+    cp: &captures.Captures,
+    mr: &mir.Mir,
+    x86: bool,
+    target: u32,
+    base: u64,
+) {
+    if !x86 || cg.truncated || !wide_types(&sg.cx.tab, mono.max_vector_bits(base)) { return; }
+    let mut callers = vec.Vec::<u32>.new();
+    for c in 0..ds.decls() {
+        let k = ds.kind.as_slice()[c];
+        if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+        let f = tc.fx.body.as_slice()[c];
+        if f & tc_facts.B_CHECKED == 0 || f & (tc_facts.B_ERROR | tc_facts.B_UNKNOWN) != 0 { continue; }
+        if f & tc_facts.B_ERROR_UNK != 0 && (f & tc_facts.B_SIMD_UNK == 0 || sg.feats.as_slice()[c] == 0) { continue; }
+        callers.push(c as% u32);
+    }
+    if callers.len() == 0 { return; }
+    let taken = mem.replace(bk_opt, Option.None);
+    if taken.is_none() { return; }
+    let b = taken.unwrap();
+    let mut lo = lw.new(tc_traits.new(&*sg, ds, fl, md, nm), b, ds, sg.cx.tab.len());
+    let kn = lw_known.build(fl, md, ds, nm, tc);
+    let mut f = Found.{ caller: vec.Vec::<u32>.new(), callee: vec.Vec::<u32>.new(), drops: vec.Vec::<bool>.new(), arg: vec.Vec::<u32>.new(), miss: vec.Vec::<u64>.new(), site: vec.Vec::<u32>.new(), end: vec.Vec::<u32>.new(), drop: vec.Vec::<bool>.new() };
+    lo.adopt(&mut sg.cx.tab);
+    lo.s_mono.ev_on = true;
+    find_all(&mut lo, &lw.In.{ tree: tree, t: t, mate: cut.mate.as_slice(), cut: cut, set: set, file: cut.file.as_slice(), fl: fl, md: md, ds: ds, nm: nm, sg: &*sg, nty: tc.nty.as_slice(), loc: tc.loc.as_slice(), fx: &tc.fx, st: st, cp: cp, mr: mr, kn: &kn, x86: x86, target: target, base: base }, callers.as_slice(), &mut f);
+    lo.adopt(&mut sg.cx.tab);
+    let none = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    *bk_opt = Option.Some(mem.replace(&mut lo.bk, none));
+    // a type the instances made that no feature holds: stage0's E0702 may stand for a report
+    if wide_types(&sg.cx.tab, 512) { return; }
+    report(d, &f, sg, ds, md, nm, lx, set, t, tc);
+}
+
+// Whether type table tab has a vector or mask wider than max bits.
+fn wide_types(tab: &types.Table, max: u32) -> bool {
+    for i in 0..tab.len() {
+        if gates.type_bits(tab, i as% u32) > max { return true; }
+    }
+    return false;
+}
+
+fn find_all(lo: &mut lw.Lower, x: &lw.In, callers: &[u32], f: &mut Found) {
+    for i in 0..callers.len() {
+        find(lo, x, callers[i], f);
+    }
+}
+
+// What the call rule finds at non-generic fn c, into f (nothing where a part is not decided).
+fn find(lo: &mut lw.Lower, x: &lw.In, c: u32, f: &mut Found) {
+    if !mono.is_checked_fn(x, c) || lw.inst_in(x, &lo.bk).pkg_kind(c) != inst.PK_USER { return; }
+    let (par, own) = lw.inst_in(x, &lo.bk).gens(c);
+    if par + own > 0 { return; }
+    let e0 = lo.s_mono.ev_v.len();
+    let none = vec.Vec::<u32>.new();
+    let v = lo.feat_node(x, c, none.as_slice());
+    if v == NONE || lo.s_mono.fg_unk.as_slice()[v as usize] { return; }
+    let have = x.sg.feats.as_slice()[c as usize] | x.base;
+    let width = mono.max_vector_bits(have);
+    let (g_ok, g_on, g_need) = held_need(lo, x, c, have, width);
+    if !g_ok { return; }
+    let n0 = f.caller.len();
+    let elo = lo.s_mono.fg_elo.as_slice()[v as usize] as usize;
+    let en = lo.s_mono.fg_en.as_slice()[v as usize] as usize;
+    for k in elo..elo + en {
+        let m = lo.s_mono.fg_epool.as_slice()[k];
+        let missing = passes(lo, x, m) & ~have;
+        if missing == 0 || (g_on && missing & ~g_need == 0) { continue; }
+        let (b_ok, b, drops) = blame(lo, x, m);
+        let (site, end) = first_site(lo, x, e0, v, m);
+        if !b_ok || site == NONE {
+            f.truncate(n0);
+            return;
+        }
+        let glue = lo.s_mono.fg_decl.as_slice()[m as usize] == NONE;
+        let mut callee = NONE;
+        let mut arg = NONE;
+        if b != NONE && lo.s_mono.fg_decl.as_slice()[b as usize] == NONE {
+            arg = lo.s_mono.fg_ty.as_slice()[b as usize];
+        } else if b != NONE {
+            callee = lo.s_mono.fg_decl.as_slice()[b as usize];
+            let args = lo.s_mono.fg_keys.args_of(b);
+            let mut j: usize = 0;
+            while j + 2 < args.len() {
+                if args[j] == types.GA_TYPE {
+                    let a = args[j + 1];
+                    if arg == NONE { arg = a; }
+                    let (w, _) = gates.wide_part(&lo.tab, a, width);
+                    if w != NONE {
+                        arg = a;
+                        break;
+                    }
+                }
+                j = j + 3;
+            }
+        }
+        f.caller.push(c);
+        f.callee.push(callee);
+        f.drops.push(drops);
+        f.arg.push(arg);
+        f.miss.push(missing);
+        f.site.push(site);
+        f.end.push(end);
+        f.drop.push(glue);
+    }
+}
+
+// What node m passes on to whoever reaches it: an instance's or a glue's features beyond the
+// target baseline, an instance's own declared ones left out (none for a fn without params).
+fn passes(lo: &lw.Lower, x: &lw.In, m: u32) -> u64 {
+    let mu = m as usize;
+    let d = lo.s_mono.fg_decl.as_slice()[mu];
+    if d != NONE && lo.s_mono.fg_keys.args_of(m).len() == 0 { return 0; }
+    let mut p = lo.s_mono.fg_feats.as_slice()[mu] & ~x.base;
+    if d != NONE { p = p & ~lo.s_mono.fg_declared.as_slice()[mu]; }
+    return p;
+}
+
+// The features fn c's own values need beyond `have` (stage0's body gate, width bits): whether
+// known, whether it has such a value, and the features.
+fn held_need(lo: &mut lw.Lower, x: &lw.In, c: u32, have: u64, width: u32) -> (bool, bool, u64) {
+    let cu = c as usize;
+    let ps = x.sg.params.row(cu);
+    let mut bits: u32 = 0;
+    for j in 0..ps.len() + 1 {
+        let ty = if j < ps.len() then ps[j] else x.sg.cx.ty.as_slice()[cu];
+        if ty == NONE || ty == ERR { continue; }
+        let (w, b) = gates.wide_part(&lo.tab, ty, width);
+        if w != NONE && b > bits { bits = b; }
+    }
+    if bits == 0 {
+        let (ok, b) = lo.held_bits(x, c);
+        if !ok { return (false, false, 0); }
+        if b > width { bits = b; }
+    }
+    if bits == 0 { return (true, false, 0); }
+    return (true, true, mono.need_of(x, bits) & ~have);
+}
+
+// What brings a caller the features through node m: m itself when an instance (and whether its
+// own values need none, so that only a drop it reaches does: case `drops`), else the first glue
+// below that loads such a vector itself or instance that passes features on. False when more
+// than one part of a glue does (stage0's order between them is not decided here).
+fn blame(lo: &lw.Lower, x: &lw.In, m0: u32) -> (bool, u32, bool) {
+    let mut m = m0;
+    let mut seen = col.filled(lo.s_mono.fg_decl.len(), false);
+    loop {
+        let mu = m as usize;
+        if seen.as_slice()[mu] { return (true, NONE, false); }
+        seen.as_mut_slice()[mu] = true;
+        let elo = lo.s_mono.fg_elo.as_slice()[mu] as usize;
+        let en = lo.s_mono.fg_en.as_slice()[mu] as usize;
+        if lo.s_mono.fg_decl.as_slice()[mu] != NONE {
+            if lo.s_mono.fg_own.as_slice()[mu] != 0 { return (true, m, false); }
+            let mut drops = false;
+            for k in elo..elo + en {
+                let w = lo.s_mono.fg_epool.as_slice()[k];
+                if lo.s_mono.fg_decl.as_slice()[w as usize] == NONE && passes(lo, x, w) != 0 { drops = true; }
+            }
+            return (true, m, drops);
+        }
+        if lo.s_mono.fg_own.as_slice()[mu] != 0 { return (true, m, false); }
+        let mut next = NONE;
+        for k in elo..elo + en {
+            let w = lo.s_mono.fg_epool.as_slice()[k];
+            if passes(lo, x, w) == 0 { continue; }
+            if next != NONE { return (false, NONE, false); }
+            next = w;
+        }
+        if next == NONE { return (true, NONE, false); }
+        m = next;
+    }
+}
+
+// The site of root v's first request of node m among the requests noted from e0 (NONE: none),
+// and the `)` closing the call written there (0: none).
+fn first_site(lo: &lw.Lower, x: &lw.In, e0: usize, v: u32, m: u32) -> (u32, u32) {
+    let s = &lo.s_mono;
+    let mut best: usize = 0;
+    let mut any = false;
+    for i in e0..s.ev_v.len() {
+        if s.ev_v.as_slice()[i] != v || s.ev_m.as_slice()[i] != m { continue; }
+        if !any {
+            best = i;
+            any = true;
+            continue;
+        }
+        let mb = s.ev_k.as_slice()[best] == mono.EV_MADE;
+        let mi = s.ev_k.as_slice()[i] == mono.EV_MADE;
+        let rb = s.ev_rank.as_slice()[best];
+        let ri = s.ev_rank.as_slice()[i];
+        let tb = s.ev_at.as_slice()[best];
+        let ti = s.ev_at.as_slice()[i];
+        if (!mi && mb) || (mi == mb && (ri < rb || (ri == rb && ti < tb))) { best = i; }
+    }
+    if !any { return (NONE, 0); }
+    let raw = s.ev_at.as_slice()[best];
+    let site = if s.ev_k.as_slice()[best] != mono.EV_MADE && x.t.kind.as_slice()[raw as usize] == terminals.T_L_PAREN then callee_name(x, raw) else raw;
+    if site == NONE { return (NONE, 0); }
+    return (site, call_end(x, site));
+}
+
+// The name token of the callee of the call whose `(` is lp (before a turbofish), NONE: none.
+fn callee_name(x: &lw.In, lp: u32) -> u32 {
+    let k = x.t.kind.as_slice();
+    let mut p = lp - 1;
+    if k[p as usize] == terminals.T_GT || k[p as usize] == terminals.T_GT_GT {
+        let lt = angle_open(x, p);
+        if lt == NONE || lt < 2 || k[lt as usize - 1] != terminals.T_COLON_COLON { return NONE; }
+        p = lt - 2;
+    }
+    return if k[p as usize] == terminals.T_IDENT || k[p as usize] == terminals.T_KW_SELF then p else NONE;
+}
+
+// The `<` that the `>` (or `>>`) at gt closes, NONE: none.
+fn angle_open(x: &lw.In, gt: u32) -> u32 {
+    let k = x.t.kind.as_slice();
+    let mut depth: u32 = 0;
+    let mut p = gt;
+    loop {
+        let q = k[p as usize];
+        if q == terminals.T_GT || q == terminals.T_GT_GT {
+            depth = depth + (if q == terminals.T_GT_GT then 2u32 else 1u32);
+        } else if q == terminals.T_LT {
+            depth = depth - 1;
+            if depth == 0 { return p; }
+        } else if q == terminals.T_R_PAREN || q == terminals.T_R_BRACKET {
+            let o = x.mate[p as usize];
+            if o == NONE || o >= p { return NONE; }
+            p = o;
+        } else if q == terminals.T_SEMI || q == terminals.T_L_BRACE || q == terminals.T_R_BRACE || q == terminals.T_L_PAREN {
+            return NONE;
+        }
+        if p == 0 { return NONE; }
+        p = p - 1;
+    }
+}
+
+// The `)` closing the argument list of the call whose callee name is site (0: none follows).
+fn call_end(x: &lw.In, site: u32) -> u32 {
+    let k = x.t.kind.as_slice();
+    let n = k.len() as% u32;
+    let mut open = site + 1;
+    if open + 1 < n && k[open as usize] == terminals.T_COLON_COLON && k[open as usize + 1] == terminals.T_LT {
+        let mut depth: u32 = 0;
+        let mut p = open + 1;
+        while p < n {
+            let q = k[p as usize];
+            if q == terminals.T_LT {
+                depth = depth + 1;
+            } else if q == terminals.T_GT || q == terminals.T_GT_GT {
+                let s = if q == terminals.T_GT_GT then 2u32 else 1u32;
+                if s >= depth { break; }
+                depth = depth - s;
+            } else if q == terminals.T_L_PAREN || q == terminals.T_L_BRACKET {
+                let c = x.mate[p as usize];
+                if c == NONE || c <= p { return 0; }
+                p = c;
+            } else if q == terminals.T_SEMI || q == terminals.T_L_BRACE || q == terminals.T_EOF {
+                return 0;
+            }
+            p = p + 1;
+        }
+        if p >= n { return 0; }
+        open = p + 1;
+    }
+    if open >= n || k[open as usize] != terminals.T_L_PAREN { return 0; }
+    let c = x.mate[open as usize];
+    return if c == NONE then 0u32 else c;
+}
+
+// Whether type b is a, or occurs in it.
+fn mentions(tab: &types.Table, a: u32, b: u32) -> bool {
+    let mut seen = col.filled(tab.len(), false);
+    let mut stack = vec.Vec::<u32>.new();
+    let mut parts = vec.Vec::<u32>.new();
+    stack.push(a);
+    while stack.len() > 0 {
+        let u = stack.as_slice()[stack.len() - 1];
+        stack.truncate(stack.len() - 1);
+        if u == b { return true; }
+        if u == NONE || u as usize >= tab.len() || seen.as_slice()[u as usize] { continue; }
+        seen.as_mut_slice()[u as usize] = true;
+        parts.clear();
+        tab.kids(u, &mut parts);
+        stack.extend_from_slice(parts.as_slice());
+    }
+    return false;
+}
+
+// The reports of f stage0 keeps, each with its body marked as one with an error.
+fn report(d: &mut diag.Diags, f: &Found, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tc: &mut tc_rows.Typeck) {
+    let n = f.caller.len();
+    let tab = &sg.cx.tab;
+    let mut keep = col.filled(n, true);
+    for i in 0..n {
+        if f.drop.as_slice()[i] {
+            // the earliest drop of its key, and only where no use has it
+            for j in 0..n {
+                if j == i || f.caller.as_slice()[j] != f.caller.as_slice()[i] || f.arg.as_slice()[j] != f.arg.as_slice()[i] || f.miss.as_slice()[j] != f.miss.as_slice()[i] { continue; }
+                let sj = f.site.as_slice()[j];
+                let si = f.site.as_slice()[i];
+                if !f.drop.as_slice()[j] || sj < si || (sj == si && j < i) { keep.as_mut_slice()[i] = false; }
+            }
+            continue;
+        }
+        let a = f.arg.as_slice()[i];
+        if a == NONE { continue; }
+        for j in 0..n {
+            if j == i || f.drop.as_slice()[j] || f.caller.as_slice()[j] != f.caller.as_slice()[i] || f.miss.as_slice()[j] != f.miss.as_slice()[i] { continue; }
+            let s = f.site.as_slice()[j];
+            let b = f.arg.as_slice()[j];
+            if f.site.as_slice()[i] < s && s < f.end.as_slice()[i] && b != NONE && a != b && mentions(tab, a, b) { keep.as_mut_slice()[i] = false; }
+        }
+    }
+    let mut buf = vec.Vec::<u8>.new();
+    let mut marked = vec.Vec::<u32>.new();
+    for i in 0..n {
+        if !keep.as_slice()[i] { continue; }
+        let callee = f.callee.as_slice()[i];
+        buf.clear();
+        if callee == NONE {
+            buf.extend_from_slice(mem.str_bytes("drop"));
+        } else if !recursion.fn_path(&mut buf, sg, ds, md, nm, callee) {
+            decls.decl_path(&mut buf, ds, md, nm, callee);
+        }
+        d.begin(704, if f.drops.as_slice()[i] then "drops" else "inherited");
+        d.arg("callee", buf.as_slice());
+        buf.clear();
+        tc_gates.maximal_names(&mut buf, f.miss.as_slice()[i]);
+        d.arg("feature", buf.as_slice());
+        buf.clear();
+        let a = f.arg.as_slice()[i];
+        if a != NONE {
+            let sc = [NONE, NONE, NONE, NONE];
+            diag_sigs.display(&mut buf, sg, ds, nm, &sc, a);
+        }
+        d.arg("arg", buf.as_slice());
+        if callee != NONE {
+            let (cf, cs, cz) = decls.span(ds, md, lx, set, t, callee);
+            d.role("callee", cf, cs, cz);
+        }
+        let (fi, s, z) = modules.tok_span(lx, set, t, f.site.as_slice()[i]);
+        d.end(fi, s, z);
+        marked.push(f.caller.as_slice()[i]);
+    }
+    unsafety.mark(tc, marked.as_slice(), tc_facts.B_ERROR);
+}

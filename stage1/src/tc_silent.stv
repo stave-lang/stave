@@ -49,6 +49,10 @@ import ir.types;
 import ir.umap;
 import std.vec;
 
+// What `silent_forms` finds: no form, only a SIMD type, another form.
+const F_NONE: u8 = 0;
+const F_SIMD: u8 = 1;
+const F_OTHER: u8 = 2;
 const NONE: u32 = tc_rows.NONE;
 const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
@@ -73,40 +77,52 @@ impl tc_rows.Typeck {
         // while a question is not answered yet the scan goes on, so the body asks all its
         // questions in one round (`tc_traits`)
         let f = self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g);
-        if f && !self.tq.pending {
+        if f == F_OTHER && !self.tq.pending {
             self.stage0_only();
             return;
         }
-        if self.silent_steps(sg, ds, t) || f { self.stage0_only(); }
+        if self.silent_steps(sg, ds, t) || f == F_OTHER {
+            self.stage0_only();
+        } else if f == F_SIMD {
+            self.fx.silent_simd(self.cur_d, self.pass);
+        }
     }
 
-    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> bool {
+    // `F_OTHER` when body d has a form of the list above other than a SIMD type (an aligned slice
+    // is other: E0606), else `F_SIMD` when it has a SIMD type, else `F_NONE`.
+    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> u8 {
         let dk = ds.kind.as_slice()[d as usize];
-        if dk != decls.DK_FN && dk != decls.DK_METHOD { return true; }
+        if dk != decls.DK_FN && dk != decls.DK_METHOD { return F_OTHER; }
         let tab = &sg.cx.tab;
         let fl = ds.flags.as_slice()[d as usize];
         let ps = sg.params.row(d as usize);
+        let mut f = F_NONE;
         for j in 0..ps.len() + 1 {
             let x = if j < ps.len() then ps[j] else sg.cx.ty.as_slice()[d as usize];
-            if simd_ty(tab, x) { return true; }
+            let k = simd_ty(tab, x);
+            if k == F_OTHER { return F_OTHER; }
+            if k == F_SIMD { f = F_SIMD; }
         }
         let blk = consteval.child(tree, base, g, K_BLOCK);
         let (blo, bhi) = if blk == NONE then (0u32, 0u32) else (tree.tok.as_slice()[blk as usize], tree.tok_end.as_slice()[blk as usize]);
-        if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 || (fl & decls.F_TEST != 0 && (sg.params.row(d as usize).len() > 0 || sg.feats.as_slice()[d as usize] != 0)) { return true; }
+        if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 || (fl & decls.F_TEST != 0 && (sg.params.row(d as usize).len() > 0 || sg.feats.as_slice()[d as usize] != 0)) { return F_OTHER; }
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
             let a = tree.tok.as_slice()[r];
             let ks = tree.kids.row(r);
-            if k == K_REQUIRES || k == K_ENSURES { return true; }
-            if simd_ty(tab, self.nty.as_slice()[r]) || simd_ty(tab, self.loc.as_slice()[r]) { return true; }
-            if (k == K_FROM || k == K_PARAM_FROM || k == K_FEATURE) && a >= blo && a < bhi { return true; }
+            if k == K_REQUIRES || k == K_ENSURES { return F_OTHER; }
+            let kn = simd_ty(tab, self.nty.as_slice()[r]);
+            let kl = simd_ty(tab, self.loc.as_slice()[r]);
+            if kn == F_OTHER || kl == F_OTHER { return F_OTHER; }
+            if kn == F_SIMD || kl == F_SIMD { f = F_SIMD; }
+            if (k == K_FROM || k == K_PARAM_FROM || k == K_FEATURE) && a >= blo && a < bhi { return F_OTHER; }
             if k == K_EXPR_STMT {
                 let e = base + ks[ks.len() - 1] as usize;
                 let v = self.nty.as_slice()[e];
-                if ks.len() == 1 && v == UNK { return true; }
+                if ks.len() == 1 && v == UNK { return F_OTHER; }
             }
         }
-        return false;
+        return f;
     }
 
     // The steps of the check: a callee stage0 refuses or gates at a call or as a value.
@@ -289,9 +305,11 @@ impl tc_rows.Typeck {
     }
 }
 
-// Whether type x0 holds, at any depth, a vector, a mask, a slice with an alignment, or a fn type
-// that needs a target feature (the SIMD rules of the checker and its lowering gates).
-fn simd_ty(tab: &types.Table, x0: u32) -> bool {
+// Whether type x0 holds, at any depth, a slice with an alignment (`F_OTHER`), else a vector, a
+// mask, or a fn type that needs a target feature (`F_SIMD`; the SIMD rules of the checker and its
+// lowering gates), else `F_NONE`.
+fn simd_ty(tab: &types.Table, x0: u32) -> u8 {
+    let mut f = F_NONE;
     // each distinct type once, as in `may_view`
     let mut seen = umap.Map.new();
     let mut st = vec.Vec::<u32>.new();
@@ -303,7 +321,8 @@ fn simd_ty(tab: &types.Table, x0: u32) -> bool {
         if seen.get(x as u64) != NONE { continue; }
         let _ = seen.insert(x as u64, 0);
         let tag = tab.tag_of(x);
-        if tag == types.TK_VECTOR || tag == types.TK_MASK || (tag == types.TK_SLICE && tab.b_of(x) != 0) { return true; }
+        if tag == types.TK_SLICE && tab.b_of(x) != 0 { return F_OTHER; }
+        if tag == types.TK_VECTOR || tag == types.TK_MASK { f = F_SIMD; }
         if tag == types.TK_REF || tag == types.TK_PTR {
             st.push(tab.b_of(x));
         } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
@@ -320,11 +339,11 @@ fn simd_ty(tab: &types.Table, x0: u32) -> bool {
         } else if tag == types.TK_FN {
             let n = tab.a_of(x) as usize;
             let xs = tab.x(x);
-            if xs[n + 1] != 0 || xs[n + 2] != 0 { return true; }
+            if xs[n + 1] != 0 || xs[n + 2] != 0 { f = F_SIMD; }
             st.extend_from_slice(&xs[0..n + 1]);
         }
     }
-    return false;
+    return f;
 }
 
 // Whether fn decl c has a fn-typed param: every one of std's thread fns (`thread.join`,

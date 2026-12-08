@@ -35,6 +35,18 @@ pub struct St {
     pub fg_epool: vec.Vec<u32>,
     // the feature graph's nodes below this one have a job (`reach_jobs`)
     pub fg_jobbed: usize,
+    // with `ev_on`, each request of a fn's expansion: (node, node asked for, token, `EV_*` kind,
+    // closure rank: 0 the fn itself, k the k-th closure literal or `spawn` body in source
+    // order); `ev_tok` NONE: no request being made
+    pub ev_on: bool,
+    pub ev_tok: u32,
+    pub ev_kind: u8,
+    pub ev_own: u32,
+    pub ev_v: vec.Vec<u32>,
+    pub ev_m: vec.Vec<u32>,
+    pub ev_at: vec.Vec<u32>,
+    pub ev_k: vec.Vec<u8>,
+    pub ev_rank: vec.Vec<u32>,
     pub release: bool,
     // lowering for `stage1 test`: every `test fn` is a root too
     pub tests: bool,
@@ -65,6 +77,15 @@ pub fn new() -> St {
         fg_en: vec.Vec::<u32>.new(),
         fg_epool: vec.Vec::<u32>.new(),
         fg_jobbed: 0,
+        ev_on: false,
+        ev_tok: 0xffff_ffff,
+        ev_kind: 0,
+        ev_own: 0,
+        ev_v: vec.Vec::<u32>.new(),
+        ev_m: vec.Vec::<u32>.new(),
+        ev_at: vec.Vec::<u32>.new(),
+        ev_k: vec.Vec::<u8>.new(),
+        ev_rank: vec.Vec::<u32>.new(),
         release: false,
         tests: false,
     };
@@ -96,6 +117,13 @@ impl St {
         self.fg_en.clear();
         self.fg_epool.clear();
         self.fg_jobbed = 0;
+        self.ev_on = false;
+        self.ev_tok = 0xffff_ffff;
+        self.ev_v.clear();
+        self.ev_m.clear();
+        self.ev_at.clear();
+        self.ev_k.clear();
+        self.ev_rank.clear();
         self.release = false;
         self.tests = false;
     }

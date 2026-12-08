@@ -153,6 +153,11 @@
 # from its callees. At least E0704_MATCH_MIN of stage0's E0704 lines, over the corpus, are
 # stage1's too.
 #
+# The target-dependent roots (tests/conformance/simd and dispatch) are also checked for
+# aarch64-linux, diagnostics only (`check --diagnostics json`, no dumps): the S1_CODES lines of
+# stage1 there are all stage0's, and at least A64_DIAGS_EQUAL_MIN of those roots have stage0's
+# S1_CODES lines exactly (stage0's LATER shapes left out).
+#
 # Exit status: stage1 exits 1 exactly when it printed an error, else 0 (a root with an error of a
 # stage stage1 lacks still exits 0 there; a warning alone exits 0). Where stage0's diagnostics are
 # all stage1's and there is one, stage0's exit status must be stage1's.
@@ -234,6 +239,7 @@ WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose cal
 EFFECTS_REFUSED_MAX=44
 E0910_MATCH_MIN=3
 E0704_MATCH_MIN=20
+A64_DIAGS_EQUAL_MIN=0
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_SHIFT='^\{"kind":"diagnostic","code":"E0205"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
@@ -958,6 +964,27 @@ graph_refused() {
   [ "$2" = 1 ] && [ "$3" = 2 ] || return 1
   [ "$(grep '^stage1: ' "$1/stage1.err" | grep -v '^stage1: dump `stats`: ')" = "$4" ]
 }
+# Internal: stage1-gate.sh --a64 N ROOT compares the S1_CODES lines of one root on aarch64-linux:
+# SAME (equal), PART (stage1 has some of them), or a DIFF line (one stage0 lacks).
+if [ "${1:-}" = "--a64" ]; then
+  d="$OUT/a64/$2"
+  mkdir -p "$d"
+  root="$3"
+  "$S0" check "$root" --target aarch64-linux --diagnostics json > "$d/0.txt" 2>&1 || true
+  "$S1" check "$root" --target aarch64-linux --diagnostics json > "$d/1.txt" 2>&1 || true
+  pat="^\{\"kind\":\"diagnostic\",\"code\":\"($S1_CODES)\""
+  { grep -E "$pat" "$d/0.txt" || true; } | { grep -vE "$LATER" || true; } | sort > "$d/0.in"
+  { grep -E "$pat" "$d/1.txt" || true; } | sort > "$d/1.in"
+  comm -13 "$d/0.in" "$d/1.in" > "$d/extra"
+  if [ -s "$d/extra" ]; then
+    echo "DIFF a64 diags of stage1 not among stage0's: $root ($(head -1 "$d/extra" | head -c 300))"
+  elif cmp -s "$d/0.in" "$d/1.in"; then
+    echo "SAME $root"
+  else
+    echo "PART $root"
+  fi
+  exit 0
+fi
 
 if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
@@ -1221,6 +1248,11 @@ find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | LC_ALL=C sort > "$OUT/p
 start=$(date +%s)
 xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
 end=$(date +%s)
+awk -v c="$CONF" 'NF == 2 && (index($2, c "/simd/") == 1 || index($2, c "/dispatch/") == 1)' "$LIST" > "$OUT/a64-roots.txt"
+xargs -P "$(nproc)" -L 1 sh "$0" --a64 < "$OUT/a64-roots.txt" > "$OUT/a64.txt"
+a64end=$(date +%s)
+a64same=$(grep -c '^SAME' "$OUT/a64.txt" || true)
+a64runs=$(wc -l < "$OUT/a64-roots.txt")
 runs=$(wc -l < "$LIST")
 same=$(grep -c '^SAME' "$OUT/result.txt" || true)
 tlines=$(awk '$1 == "SAME" { s += $2 } END { print s + 0 }' "$OUT/result.txt")
@@ -1276,9 +1308,11 @@ rrefused=$(awk '{ print $1 }' "$LIST" | while read -r n; do [ -f "$OUT/w/$n/rec.
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, E0704 $nmatch of $nall lines, E0910 $fmatch of $fall lines, member $gmatch of $gall lines, stats $sexact roots exact, effects $fxexact of $fxroots roots exact, $fxref refused where check is stage0's, $wref refused for an unresolved call, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, E0704 $nmatch of $nall lines, E0910 $fmatch of $fall lines, member $gmatch of $gall lines, stats $sexact roots exact, effects $fxexact of $fxroots roots exact, $fxref refused where check is stage0's, $wref refused for an unresolved call, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s; aarch64 diags $a64same of $a64runs roots equal, $((a64end - end)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
+if grep '^DIFF' "$OUT/a64.txt"; then fail=1; fi
+if [ "$a64same" -lt "$A64_DIAGS_EQUAL_MIN" ]; then echo "stage1-gate: aarch64 diags: $a64same roots equal, fewer than $A64_DIAGS_EQUAL_MIN"; fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
 yppm=0
 if [ "$ylines" -gt 0 ]; then yppm=$(( (yunk * 1000000 + ylines - 1) / ylines )); fi

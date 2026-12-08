@@ -38,6 +38,7 @@ import fmt_cmd;
 import gates;
 import harness;
 import holds;
+import inherited;
 import intern;
 import ir_build;
 import ir_cmd;
@@ -770,6 +771,11 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             // after the dumps of the checker's tables are taken: the graph may make types
             let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
             rec_fx = recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
+            let mut lo_opt: Option<lw.Lower> = Option.None;
+            let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
+            let target_row = bytes.target_row(target.name.as_bytes());
+            let base = sigs.baseline(target.name.as_bytes());
+            inherited.check(&mut d, &mut bk_opt, &cg, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &nm); }
             let so_far = d.order(ft.rank.as_slice());
@@ -777,10 +783,6 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let body_err = effects_ir.any_body_error(c);
             if !borrow_unsolved && !mir_ice && !err_now && body_err { typeck_gap = true; }
             let mut kn_opt: Option<lw_known.Known> = Option.None;
-            let mut lo_opt: Option<lw.Lower> = Option.None;
-            let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
-            let target_row = bytes.target_row(target.name.as_bytes());
-            let base = sigs.baseline(target.name.as_bytes());
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
                 let (st_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects);

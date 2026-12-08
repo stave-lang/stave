@@ -68,10 +68,12 @@ impl tc_rows.Typeck {
         self.report_span(213, case, p - 1, p - 1, NONE, NONE, NONE, NONE);
     }
 
-    // After the check of the fn body at decl row g (rows lo..=g, item rows from base): E0212 and
-    // E0213 of its parameters, its `old(..)` arguments, and `result` inside them.
+    // After the check of the fn body at decl row g (a fn or an `extern` export; rows lo..=g, item
+    // rows from base): E0212 and E0213 of its parameters, its `old(..)` arguments, and `result`
+    // inside them.
     pub fn contract_ends(&mut self, sg: &sigs.Sigs, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, base: usize, lo: usize, g: usize) {
-        if consteval.kind(tree, g) != K_FN_DECL || consteval.child(tree, base, g, K_BLOCK) == NONE { return; }
+        let gk = consteval.kind(tree, g);
+        if (gk != K_FN_DECL && gk != node_kinds.KIND_EXTERN_ITEM) || consteval.child(tree, base, g, K_BLOCK) == NONE { return; }
         let ens = consteval.child(tree, base, g, K_ENSURES);
         if ens == NONE { return; }
         let ps = consteval.child(tree, base, g, K_PARAMS);

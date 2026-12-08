@@ -442,7 +442,13 @@ impl tc_rows.Typeck {
             let d = self.fx.su_d.as_slice()[i] as usize;
             if self.fx.su_pass.as_slice()[i] != self.last_pass.as_slice()[d] { continue; }
             let o = self.fx.body.as_slice()[d];
-            self.fx.body.as_mut_slice()[d] = o | tc_facts.B_ERROR_UNK;
+            self.fx.body.as_mut_slice()[d] = tc_facts.mark_unk(o);
+        }
+        for i in 0..self.fx.ss_d.len() {
+            let d = self.fx.ss_d.as_slice()[i] as usize;
+            if self.fx.ss_pass.as_slice()[i] != self.last_pass.as_slice()[d] { continue; }
+            let o = self.fx.body.as_slice()[d];
+            if o & tc_facts.B_ERROR_UNK == 0 { self.fx.body.as_mut_slice()[d] = o | tc_facts.B_ERROR_UNK | tc_facts.B_SIMD_UNK; }
         }
         for d in 0..ds.decls() {
             if self.last_pass.as_slice()[d] == 0 { continue; }
@@ -1971,6 +1977,7 @@ impl tc_rows.Typeck {
             let chunk = chunk_vec(&sg.cx.tab, b) != NONE;
             let src_e = if it == NONE then UNK else self.resolve_e_at(it as usize);
             let tcl = consteval.child(tree, self.base, r, node_kinds.KIND_TAIL_CLAUSE);
+            if chunk { self.gate_chunk(&sg.cx.tab, t, tree, first_tok(tree, r), b, tcl); }
             let (cls, place) = self.for_rules(sg, ds, nm, t, tree, it, src_e, b, chunk, tcl);
             if cls == tc_for.FS_UNKNOWN { self.stage0_only(); }
             let n0 = self.fx.rows();

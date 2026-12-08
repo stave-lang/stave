@@ -1057,7 +1057,9 @@ impl Typeck {
         if tab.tag_of(c) != types.TK_VECTOR { return if unit then self.err() else NONE; }
         if consteval.tk(t, q) == terminals.T_L_PAREN && self.permute_indices(t, set, cut, tree, ga as usize, tab.b_of(c)) { return ERR; }
         if !unit { return NONE; }
-        return self.bt.ret(tab, m, c);
+        let v = self.bt.ret(tab, m, c);
+        self.gate_named(tab, tree, seg, m, c, NONE, v);
+        return v;
     }
 }
 

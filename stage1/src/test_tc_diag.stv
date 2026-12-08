@@ -117,15 +117,18 @@ test fn contract_clauses() {
 }
 
 test fn contract_names() {
-    let (d, _, _) = run("struct P {\n    a: u32,\n}\nfn b1(result: u32) -> u32 ensures(result > 0) {\n    return 1;\n}\nfn b2(old: u32) -> u32 ensures(result > old) {\n    return old;\n}\nfn b3(x: u32) requires(old(x) > 0) {\n}\nfn b4(x: u32) -> u32 ensures(old(result) > 0) {\n    return x;\n}\nfn b5(p: P) -> u32 ensures(old(p).a == 0) {\n    return 0;\n}\nfn c1(result: u32, old: u32) -> u32 requires(result > old) {\n    return result;\n}\nfn main() {}\n");
+    let (d, _, _) = run("struct P {\n    a: u32,\n}\nfn b1(result: u32) -> u32 ensures(result > 0) {\n    return 1;\n}\nfn b2(old: u32) -> u32 ensures(result > old) {\n    return old;\n}\nfn b3(x: u32) requires(old(x) > 0) {\n}\nfn b4(x: u32) -> u32 ensures(old(result) > 0) {\n    return x;\n}\nfn b5(p: P) -> u32 ensures(old(p).a == 0) {\n    return 0;\n}\nfn c1(result: u32, old: u32) -> u32 requires(result > old) {\n    return result;\n}\nextern \"C\" fn e1(result: i32) -> i32 ensures(result == 0) {\n    return 0;\n}\nfn main() {}\n");
     let m = messages(&d);
     let ms = m.as_slice();
     debug.assert(d.code.as_slice()[0] == 212, "a param `result` with `ensures` first");
     debug.assert(test_kit.has(ms, "`old(..)` needs a Copy value, found `P`"), "a value of `P`, which is not Copy");
     let mut n213: usize = 0;
+    let mut n212: usize = 0;
     for i in 0..d.len() {
         if d.code.as_slice()[i] == 213 { n213 = n213 + 1; }
+        if d.code.as_slice()[i] == 212 { n212 = n212 + 1; }
     }
+    debug.assert(n212 == 2, "a param `result` of a fn and of an `extern` export with `ensures`");
     debug.assert(n213 == 4, "a param `old`, `old` in `requires`, `old(result)`, a value that is not Copy; not without `ensures`");
 }
 

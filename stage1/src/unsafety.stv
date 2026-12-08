@@ -124,7 +124,7 @@ pub fn mark(tc: &mut tc_rows.Typeck, ds: &[u32], bit: u8) {
     for i in 0..ds.len() {
         let d = ds[i] as usize;
         let o = tc.fx.body.as_slice()[d];
-        tc.fx.body.as_mut_slice()[d] = o | bit;
+        tc.fx.body.as_mut_slice()[d] = if bit == tc_facts.B_ERROR_UNK then tc_facts.mark_unk(o) else o | bit;
     }
 }
 

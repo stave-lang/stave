@@ -70,7 +70,12 @@ const USE_READ: u8 = 0;
 const USE_PLACE: u8 = 1;
 const USE_MATCH: u8 = 2;
 
-fn is_checked_fn(x: &lw.In, d: u32) -> bool {
+// The requests a fn's expansion notes (`feat_node`): a call, a drop, a fn value made.
+pub const EV_CALL: u8 = 0;
+pub const EV_DROP: u8 = 1;
+pub const EV_MADE: u8 = 2;
+
+pub fn is_checked_fn(x: &lw.In, d: u32) -> bool {
     let du = d as usize;
     if du >= x.ds.decls() { return false; }
     let k = x.ds.kind.as_slice()[du];
@@ -152,7 +157,7 @@ fn is_dead_tok(dead_o: &[u32], dead_lo: &[u32], dead_hi: &[u32], o: u32, tok: u3
     return false;
 }
 
-fn need_of(x: &lw.In, bits: u32) -> u64 {
+pub fn need_of(x: &lw.In, bits: u32) -> u64 {
     if bits <= max_vector_bits(x.base) { return 0; }
     if !x.x86 || x.target == TARGET_GPU { return 0; }
     let raw = if bits <= 256 then F_AVX2 else if bits <= 512 then V4_OWN else 0u64;
@@ -678,11 +683,59 @@ impl lw.Lower {
         return nv;
     }
 
+    // The feature node of fn d at generic arguments args (3 words each; none for a fn that has
+    // no params), its graph resolved (NONE: past the node budget). With `ev_on` its expansion
+    // notes its requests (`ev_*`).
+    pub fn feat_node(&mut self, x: &lw.In, d: u32, args: &[u32]) -> u32 {
+        let mut saved = vec.Vec::<u32>.new();
+        saved.extend_from_slice(self.ix.current());
+        let v = self.ensure_root_feat_node(x, d, args);
+        if v != NONE && !self.s_mono.fg_exp.as_slice()[v as usize] { self.resolve_feat_graph(x, v); }
+        if saved.len() > 0 {
+            self.ix.enter(saved.as_slice());
+        } else {
+            self.ix.leave();
+        }
+        return v;
+    }
+
+    // The widest vector or mask (bits) that a value fn d's body holds by value has, its closures
+    // included (`inherit::held_values` of every type), and whether each such type is known.
+    pub fn held_bits(&mut self, x: &lw.In, d: u32) -> (bool, u32) {
+        let mut unk = false;
+        let mut vals = vec.Vec::<u32>.new();
+        self.walk_body_values(x, d, true, &mut unk, &mut vals);
+        let mut best: u32 = 0;
+        for i in 0..vals.len() {
+            let (ok, bits) = self.held_wide_of(x, vals.as_slice()[i]);
+            if !ok { unk = true; }
+            if bits > best { best = bits; }
+        }
+        return (!unk, best);
+    }
+
+    // Notes the request of node w by node parent at the request being made (`ev_tok`).
+    fn note_req(&mut self, parent: u32, w: u32) {
+        if !self.s_mono.ev_on || self.s_mono.ev_tok == NONE { return; }
+        self.s_mono.ev_v.push(parent);
+        self.s_mono.ev_m.push(w);
+        self.s_mono.ev_at.push(self.s_mono.ev_tok);
+        self.s_mono.ev_k.push(self.s_mono.ev_kind);
+        self.s_mono.ev_rank.push(self.s_mono.ev_own);
+    }
+
+    fn req_at(&mut self, tok: u32, kind: u8, rank: u32) {
+        self.s_mono.ev_tok = tok;
+        self.s_mono.ev_kind = kind;
+        self.s_mono.ev_own = rank;
+    }
+
     fn req_inst_feat_node(&mut self, x: &lw.In, parent: u32, d: u32, args: &[u32], unk: &mut bool, deps: &mut vec.Vec<u32>) {
         self.init_fg(x);
         let v = self.s_mono.fg_keys.find(self.s_mono.fg_decl.as_slice(), d, args);
         if v != NONE {
             push_unique_u32(deps, v);
+            self.note_req(parent, v);
             return;
         }
         if self.s_mono.fg_decl.len() >= FG_NODE_BUDGET || (args.len() > 0 && self.fg_same_decl_depth(parent, d) >= LOWER_INST_DEPTH) {
@@ -693,6 +746,7 @@ impl lw.Lower {
         let nv = self.add_feat_node(d, NONE, declared, parent);
         self.s_mono.fg_keys.insert(nv, d, args);
         push_unique_u32(deps, nv);
+        self.note_req(parent, nv);
     }
 
     fn req_glue_feat_node(&mut self, x: &lw.In, parent: u32, t: u32, unk: &mut bool, deps: &mut vec.Vec<u32>) {
@@ -700,6 +754,7 @@ impl lw.Lower {
         let v = self.s_mono.fg_glue.get(t as u64);
         if v != NONE {
             push_unique_u32(deps, v);
+            self.note_req(parent, v);
             return;
         }
         if self.s_mono.fg_decl.len() >= FG_NODE_BUDGET {
@@ -709,6 +764,7 @@ impl lw.Lower {
         let nv = self.add_feat_node(NONE, t, 0, parent);
         let _ = self.s_mono.fg_glue.insert(t as u64, nv);
         push_unique_u32(deps, nv);
+        self.note_req(parent, nv);
     }
 
     fn resolve_feat_graph(&mut self, x: &lw.In, root: u32) {
@@ -891,16 +947,106 @@ impl lw.Lower {
         }
     }
 
-    fn keep_body_val(&self, t: u32, unk: &mut bool, vals: &mut vec.Vec<u32>) {
+    fn keep_body_val(&self, t: u32, all: bool, unk: &mut bool, vals: &mut vec.Vec<u32>) {
         if t == NONE || t == ERR { return; }
         if t == tc_rows.UNK || (t as usize) >= self.tab.len() {
             *unk = true;
             return;
         }
-        if !self.tab.holds_param(t) { return; }
+        if !all && !self.tab.holds_param(t) { return; }
         let tag = self.tab.tag_of(t);
         if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN { return; }
         push_unique_u32(vals, t);
+    }
+
+    // The types fn decl's body holds by value (`inherit::held_values`) into vals, each once: all
+    // of them, or (not `all`) those that hold a generic param and are no reference, pointer, or
+    // fn type.
+    fn walk_body_values(&mut self, x: &lw.In, decl: u32, all: bool, unk: &mut bool, vals: &mut vec.Vec<u32>) {
+        let du = decl as usize;
+        if is_checked_fn(x, decl) {
+            let ps = x.sg.params.row(du);
+            for j in 0..ps.len() {
+                self.keep_body_val(ps[j], all, unk, vals);
+            }
+            self.keep_body_val(x.sg.cx.ty.as_slice()[du], all, unk, vals);
+            let it = x.ds.item.as_slice()[du] as usize;
+            let base = x.tree.item_node.as_slice()[it] as usize;
+            let g = base + x.ds.node.as_slice()[du] as usize;
+            let lo = g - x.tree.size.as_slice()[g] as usize;
+            let kind = x.tree.kind.as_slice();
+            let tok = x.tree.tok.as_slice();
+
+            let mut up = col.filled(g + 1 - lo, NONE);
+            for r in lo..g + 1 {
+                let ks = x.tree.kids.row(r);
+                for q in 0..ks.len() {
+                    let c = base + ks[q] as usize;
+                    if c >= lo && c <= g { up.as_mut_slice()[c - lo] = r as% u32; }
+                }
+            }
+
+            let mut ml = vec.Vec::<u32>.new();
+            for r in lo..g + 1 {
+                if is_local_bind(x, r) {
+                    self.keep_body_val(x.loc[r], all, unk, vals);
+                }
+                if !consteval.is_expr_kind(kind[r]) { continue; }
+                let u = use_of_expr(x, up.as_slice(), lo, base, r);
+                if u == USE_PLACE { continue; }
+                let nt = x.nty[r];
+                if u == USE_READ {
+                    self.keep_body_val(nt, all, unk, vals);
+                } else if nt == tc_rows.UNK {
+                    *unk = true;
+                } else if nt != NONE && nt != ERR {
+                    self.match_loads_of(x, nt, unk, &mut ml);
+                    for j in 0..ml.len() {
+                        self.keep_body_val(ml.as_slice()[j], all, unk, vals);
+                    }
+                }
+            }
+
+            let f0 = search.lower_bound(x.fx.tok.as_slice(), tok[lo]);
+            let f1 = search.lower_bound(x.fx.tok.as_slice(), x.tree.tok_end.as_slice()[g]);
+            for r in f0..f1 {
+                if x.fx.d.as_slice()[r] != decl { continue; }
+                let fk = x.fx.kind.as_slice()[r];
+                if fk == tc_facts.T_UNK {
+                    *unk = true;
+                } else if fk == tc_facts.T_BUILTIN {
+                    let recv = x.fx.ty.as_slice()[r];
+                    if recv == tc_rows.UNK {
+                        *unk = true;
+                    } else if recv != NONE && recv != ERR && (recv as usize) < self.tab.len() {
+                        let rt = self.tab.tag_of(recv);
+                        if rt == types.TK_VECTOR || rt == types.TK_MASK { self.keep_body_val(recv, all, unk, vals); }
+                    }
+                    self.keep_body_val(x.fx.val.as_slice()[r], all, unk, vals);
+                } else if fk == tc_facts.T_STRUCT || fk == tc_facts.T_VARIANT {
+                    self.keep_body_val(x.fx.val.as_slice()[r], all, unk, vals);
+                } else if fk == tc_facts.T_FN_VALUE {
+                    let ft = x.fx.ty.as_slice()[r];
+                    if ft == tc_rows.UNK {
+                        *unk = true;
+                    } else if ft != NONE && ft != ERR && (ft as usize) < self.tab.len() {
+                        if self.tab.tag_of(ft) == types.TK_FN {
+                            let np = self.tab.a_of(ft) as usize;
+                            let fxs = self.tab.x(ft);
+                            if np < fxs.len() {
+                                self.keep_body_val(fxs[np], all, unk, vals);
+                            } else {
+                                *unk = true;
+                            }
+                        } else {
+                            self.keep_body_val(ft, all, unk, vals);
+                        }
+                    }
+                } else if fk == tc_facts.T_TRY {
+                    self.keep_body_val(x.fx.ty.as_slice()[r], all, unk, vals);
+                }
+            }
+        }
     }
 
     // Distinct param-holding non-ref/ptr/fn types held by value in fn d (`inherit::body_values`),
@@ -920,89 +1066,7 @@ impl lw.Lower {
         }
         let mut unk = false;
         let mut vals = vec.Vec::<u32>.new();
-        if is_checked_fn(x, decl) {
-            let ps = x.sg.params.row(di);
-            for j in 0..ps.len() {
-                self.keep_body_val(ps[j], &mut unk, &mut vals);
-            }
-            self.keep_body_val(x.sg.cx.ty.as_slice()[di], &mut unk, &mut vals);
-            let it = x.ds.item.as_slice()[di] as usize;
-            let base = x.tree.item_node.as_slice()[it] as usize;
-            let g = base + x.ds.node.as_slice()[di] as usize;
-            let lo = g - x.tree.size.as_slice()[g] as usize;
-            let kind = x.tree.kind.as_slice();
-            let tok = x.tree.tok.as_slice();
-
-            let mut up = col.filled(g + 1 - lo, NONE);
-            for r in lo..g + 1 {
-                let ks = x.tree.kids.row(r);
-                for q in 0..ks.len() {
-                    let c = base + ks[q] as usize;
-                    if c >= lo && c <= g { up.as_mut_slice()[c - lo] = r as% u32; }
-                }
-            }
-
-            let mut ml = vec.Vec::<u32>.new();
-            for r in lo..g + 1 {
-                if is_local_bind(x, r) {
-                    self.keep_body_val(x.loc[r], &mut unk, &mut vals);
-                }
-                if !consteval.is_expr_kind(kind[r]) { continue; }
-                let u = use_of_expr(x, up.as_slice(), lo, base, r);
-                if u == USE_PLACE { continue; }
-                let nt = x.nty[r];
-                if u == USE_READ {
-                    self.keep_body_val(nt, &mut unk, &mut vals);
-                } else if nt == tc_rows.UNK {
-                    unk = true;
-                } else if nt != NONE && nt != ERR {
-                    self.match_loads_of(x, nt, &mut unk, &mut ml);
-                    for j in 0..ml.len() {
-                        self.keep_body_val(ml.as_slice()[j], &mut unk, &mut vals);
-                    }
-                }
-            }
-
-            let f0 = search.lower_bound(x.fx.tok.as_slice(), tok[lo]);
-            let f1 = search.lower_bound(x.fx.tok.as_slice(), x.tree.tok_end.as_slice()[g]);
-            for r in f0..f1 {
-                if x.fx.d.as_slice()[r] != decl { continue; }
-                let fk = x.fx.kind.as_slice()[r];
-                if fk == tc_facts.T_UNK {
-                    unk = true;
-                } else if fk == tc_facts.T_BUILTIN {
-                    let recv = x.fx.ty.as_slice()[r];
-                    if recv == tc_rows.UNK {
-                        unk = true;
-                    } else if recv != NONE && recv != ERR && (recv as usize) < self.tab.len() {
-                        let rt = self.tab.tag_of(recv);
-                        if rt == types.TK_VECTOR || rt == types.TK_MASK { self.keep_body_val(recv, &mut unk, &mut vals); }
-                    }
-                    self.keep_body_val(x.fx.val.as_slice()[r], &mut unk, &mut vals);
-                } else if fk == tc_facts.T_STRUCT || fk == tc_facts.T_VARIANT {
-                    self.keep_body_val(x.fx.val.as_slice()[r], &mut unk, &mut vals);
-                } else if fk == tc_facts.T_FN_VALUE {
-                    let ft = x.fx.ty.as_slice()[r];
-                    if ft == tc_rows.UNK {
-                        unk = true;
-                    } else if ft != NONE && ft != ERR && (ft as usize) < self.tab.len() {
-                        if self.tab.tag_of(ft) == types.TK_FN {
-                            let np = self.tab.a_of(ft) as usize;
-                            let fxs = self.tab.x(ft);
-                            if np < fxs.len() {
-                                self.keep_body_val(fxs[np], &mut unk, &mut vals);
-                            } else {
-                                unk = true;
-                            }
-                        } else {
-                            self.keep_body_val(ft, &mut unk, &mut vals);
-                        }
-                    }
-                } else if fk == tc_facts.T_TRY {
-                    self.keep_body_val(x.fx.ty.as_slice()[r], &mut unk, &mut vals);
-                }
-            }
-        }
+        self.walk_body_values(x, decl, false, &mut unk, &mut vals);
         let lo_p = self.s_mono.bv_pool.len() as% u32;
         let n_p = vals.len() as% u32;
         self.s_mono.bv_pool.extend_from_slice(vals.as_slice());
@@ -1029,7 +1093,11 @@ impl lw.Lower {
             return;
         }
         if dt == ERR || (dt as usize) >= self.tab.len() { return; }
-        if seen_drop.get(dt as u64) != NONE { return; }
+        if seen_drop.get(dt as u64) != NONE {
+            let w = self.s_mono.fg_glue.get(dt as u64);
+            if w != NONE { self.note_req(parent, w); }
+            return;
+        }
         let _ = seen_drop.insert(dt as u64, 1);
         let tag = self.tab.tag_of(dt);
         if tag == types.TK_PARAM || tag == types.TK_SELF {
@@ -1059,6 +1127,7 @@ impl lw.Lower {
     }
 
     fn expand_feat_node(&mut self, x: &lw.In, v: u32, deps: &mut vec.Vec<u32>) {
+        self.s_mono.ev_tok = NONE;
         let vu = v as usize;
         let d = self.s_mono.fg_decl.as_slice()[vu];
         if d == NONE {
@@ -1219,8 +1288,11 @@ impl lw.Lower {
             if x.fx.d.as_slice()[r] != d { continue; }
             let fx_tok = x.fx.tok.as_slice()[r];
             let fk = x.fx.kind.as_slice()[r];
-            let dead = is_dead_tok(dead_o.as_slice(), dead_lo.as_slice(), dead_hi.as_slice(), feat_owner(r_lo.as_slice(), r_hi.as_slice(), r_up.as_slice(), fx_tok), fx_tok);
+            let rank = feat_owner(r_lo.as_slice(), r_hi.as_slice(), r_up.as_slice(), fx_tok);
+            let dead = is_dead_tok(dead_o.as_slice(), dead_lo.as_slice(), dead_hi.as_slice(), rank, fx_tok);
             if dead { continue; }
+            let made = fk == tc_facts.T_FN && consteval.tk(x.t, fx_tok) != terminals.T_L_PAREN;
+            self.req_at(fx_tok, if made then EV_MADE else EV_CALL, rank);
             if fk == tc_facts.T_UNK {
                 unk = true;
             } else if fk == tc_facts.T_FN || fk == tc_facts.T_METHOD || fk == tc_facts.T_NEXT || fk == tc_facts.T_OP || fk == tc_facts.T_TRAIT {
@@ -1277,6 +1349,7 @@ impl lw.Lower {
                 if val_t == NONE || val_t == tc_rows.UNK {
                     unk = true;
                 } else if val_t != ERR {
+                    self.req_at(fx_tok, EV_DROP, rank);
                     self.add_drop_dep(x, v, val_t, &mut drop_seen, &mut unk, deps);
                 }
             }
@@ -1285,9 +1358,12 @@ impl lw.Lower {
         for r in lo..g {
             if !is_local_bind(x, r) { continue; }
             let lt = tok[r];
-            if is_dead_tok(dead_o.as_slice(), dead_lo.as_slice(), dead_hi.as_slice(), feat_owner(r_lo.as_slice(), r_hi.as_slice(), r_up.as_slice(), lt), lt) { continue; }
+            let rank = feat_owner(r_lo.as_slice(), r_hi.as_slice(), r_up.as_slice(), lt);
+            if is_dead_tok(dead_o.as_slice(), dead_lo.as_slice(), dead_hi.as_slice(), rank, lt) { continue; }
+            self.req_at(lt, EV_DROP, rank);
             self.add_drop_dep(x, v, x.loc[r], &mut drop_seen, &mut unk, deps);
         }
+        self.s_mono.ev_tok = NONE;
 
         if unk { self.s_mono.fg_unk.as_mut_slice()[vu] = true; }
     }
