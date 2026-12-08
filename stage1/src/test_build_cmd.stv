@@ -669,6 +669,17 @@ test fn a_call_no_impl_answers_is_reported() {
     debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none(), "effects reports them: no report");
 }
 
+test fn an_unresolved_call_refuses_check() {
+    // an f-string hole of a struct without `Display` (stage0's E0208, not reported here): its
+    // `fmt` call has no callee, so the graph gives no answer
+    let src = "import std.io;\nstruct S { a: u8 }\nfn h(s: S) {\n    io.print(f\"{s}\\n\");\n}\nfn main() {}\n";
+    let line = "stage1: not supported: the call graph is not whole: a call whose callee is not resolved\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
+    let e = run_disk(src, true);
+    debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none(), "effects refuses: no report");
+}
+
 test fn a_refused_report_follows_the_errors() {
     // a user generic type: no report; the deny clause's error is still found and keeps exit 1
     let src = "import std.vec;\nstruct Bag<T> { items: vec.Vec<T> }\nimpl<T> Bag<T> {\n    fn new() -> Bag<T> { return Bag::<T>.{ items: vec.Vec::<T>.new() }; }\n    fn put(&mut self, x: T) { self.items.push(x); }\n}\nfn fill() without(alloc) {\n    let mut a = Bag::<u32>.new();\n    a.put(1u32);\n}\nfn main() { fill(); }\n";
