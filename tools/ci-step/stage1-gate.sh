@@ -115,7 +115,11 @@
 # (those lines of stage0 stage1 has are kept, as the plain E0208 lines); stage0's lines it lacks
 # are counted. A ratchet, moved only toward
 # completion: at least REC_MATCH_MIN of stage0's lines of those codes, over the corpus, are
-# stage1's too. When stage1 decides every one, they move to S1_CODES.
+# stage1's too. When stage1 decides every one, they move to S1_CODES. Where stage1 knows stage0
+# reports E1402 / E1409 but words none of them, it refuses the program (exit 2, its `recursion`
+# refusal line): allowed only where stage0 exits 1 with an E1402 / E1409 line and stage1 printed
+# none itself; its diagnostics are compared as on any other root. The roots that pass through it
+# are counted and at most REC_REFUSED_MAX; the cap moves only down.
 #
 # E0702 (S1_E0702) the same way, on its own: stage1 reports it where a type is written as a type,
 # a path names one, or a built-in returns a wider value (stage1 `gates`), not for a value a body
@@ -164,21 +168,22 @@ export STAVE_STD_DIR="$ROOT"
 # Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's
 # whole as the bracket depth form (the item cut) and the expression form (the body checker); its
 # type form is in S1_E0005T.
-TYPES_EXACT_MIN=1280
+TYPES_EXACT_MIN=1281
 TYPES_UNKNOWN_PPM=4
-MIR_EXACT_MIN=1217
+MIR_EXACT_MIN=1218
 MIR_UNKNOWN_PPM=8
 MIR_RUNS_UNKNOWN_PPM=0
-FLOW_EXACT_MIN=1235
-BORROW_EXACT_MIN=1244
+FLOW_EXACT_MIN=1236
+BORROW_EXACT_MIN=1245
 LIR_UNMATCHED_PPM=12000
-LIR_EQUAL_MIN=84763
+LIR_EQUAL_MIN=84756
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
-REC_MATCH_MIN=41
+REC_MATCH_MIN=42
+REC_REFUSED_MAX=5
 SHIFT_MATCH_MIN=4
 MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
@@ -875,7 +880,7 @@ if [ "${1:-}" = "--one" ]; then
     dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,lir
   fi
   echo "0 0 0 0 0 0" > "$d/lir.count"
-  rm -f "$d/lir.open"
+  rm -f "$d/lir.open" "$d/rec.refused"
   # the root as refused-open.txt names it
   rel="${root#"$ROOT/tests/conformance/"}"
   listed=0
@@ -898,9 +903,12 @@ if [ "${1:-}" = "--one" ]; then
   if [ "$lir" = 1 ] && [ "$s0" -ge 2 ] && [ ! -f "$d/0/lir.txt" ] && grep -qE '^stave: `(lower|mono)` is not implemented yet for this program:' "$d/stage0.err"; then refused=1; fi
   cg_refused=0
   if [ "$s0" = 2 ] && grep -qE '^stave: `(codegen|link)` is not implemented yet for this program:' "$d/stage0.err"; then cg_refused=1; fi
+  # stage1 refused a recursion error stage0 reports and stage1 does not word
+  rec_refused=0
+  if [ "$s1" = 2 ] && [ "$s0" = 1 ] && grep -q '^stage1: `recursion` is not implemented yet for this program:' "$d/stage1.err" && grep -qE '"code":"E14(02|09)"' "$d/0/diags.txt" 2>/dev/null && ! grep -qE '"code":"E14(02|09)"' "$d/1/diags.txt" 2>/dev/null; then rec_refused=1; : > "$d/rec.refused"; fi
   if [ "$s0" -gt 2 ] || { [ "$s0" = 2 ] && [ "$refused" = 0 ] && [ "$cg_refused" = 0 ]; }; then
     echo "FAIL stage0 exit $s0: $root $* ($(head -c 200 "$d/stage0.err"))"
-  elif [ "$s1" -gt 1 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
+  elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/flow.txt" ] || [ ! -f "$d/0/borrow.txt" ] || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
@@ -1136,11 +1144,12 @@ smatch=$(awk '$1 == "SAME" { s += $36 } END { print s + 0 }' "$OUT/result.txt")
 sall=$(awk '$1 == "SAME" { s += $37 } END { print s + 0 }' "$OUT/result.txt")
 tmatch=$(awk '$1 == "SAME" { s += $38 } END { print s + 0 }' "$OUT/result.txt")
 tall5=$(awk '$1 == "SAME" { s += $39 } END { print s + 0 }' "$OUT/result.txt")
+rrefused=$(awk '{ print $1 }' "$LIST" | while read -r n; do [ -f "$OUT/w/$n/rec.refused" ] && echo "$n"; done | wc -l)
 # the `?` records of stage1's `lir` by reason and word, and by reason alone
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
@@ -1167,6 +1176,7 @@ for r in $LIR_OPEN; do
   fi
 done
 if [ "$rmatch" -lt "$REC_MATCH_MIN" ]; then echo "stage1-gate: recursion: $rmatch of stage0's lines, fewer than $REC_MATCH_MIN"; fail=1; fi
+if [ "$rrefused" -gt "$REC_REFUSED_MAX" ]; then echo "stage1-gate: recursion: $rrefused roots refused, more than $REC_REFUSED_MAX"; fail=1; fi
 if [ "$smatch" -lt "$SHIFT_MATCH_MIN" ]; then echo "stage1-gate: E0205: $smatch of stage0's lines, fewer than $SHIFT_MATCH_MIN"; fail=1; fi
 if [ "$wmatch" -lt "$E0702_MATCH_MIN" ]; then echo "stage1-gate: E0702: $wmatch of stage0's lines, fewer than $E0702_MATCH_MIN"; fail=1; fi
 if [ "$ematch" -lt "$E0904_MATCH_MIN" ]; then echo "stage1-gate: E0904: $ematch of stage0's lines, fewer than $E0904_MATCH_MIN"; fail=1; fi

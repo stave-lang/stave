@@ -25,6 +25,14 @@ pub fn is_fn_ty(tab: &types.Table, ty: u32) -> bool {
     return ty != NONE && ty != UNK && ty != ERR && (ty as usize) < tab.len() && tab.tag_of(ty) == types.TK_FN;
 }
 
+// The `without(..)` bits of fn type ty (0 for any other type).
+pub fn fn_ty_deny(tab: &types.Table, ty: u32) -> u8 {
+    if !is_fn_ty(tab, ty) { return 0; }
+    let np = tab.a_of(ty) as usize;
+    let xs = tab.x(ty);
+    return if xs.len() <= np + 3 then 0u8 else xs[np + 3] as% u8;
+}
+
 pub const COVER_NONE: u8 = 0;
 pub const COVER_ARGS: u8 = 1;
 pub const COVER_ALL: u8 = 2;

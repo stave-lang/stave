@@ -13,10 +13,11 @@
 // E1402, one per component with a fn not declared `rec fn` (on a cycle through glue, a built-in
 // package's fn needs no marker): at the call that leaves its unmarked fn with the smallest name
 // (an instance's with its arguments, `main.deep<u8>`), the cycle listed from there along a
-// shortest path (calls in order, the first fn again last), a `call` label at each later call,
-// an `unmarked` label at the name of every other unmarked fn's definition, once each by path. A
-// start whose name two fns share, two shortest cycles, or two other definitions of one path have
-// an order this graph does not fix: no diagnostic. A glue on the cycle is listed as `drop of T`,
+// shortest path (calls in order, the first fn again last; of several, stage0's breadth-first
+// pick, `unique_cycle`), a `call` label at each later call, an `unmarked` label at the name of
+// every other unmarked fn's definition, once each by path. A start whose name two fns share, two
+// shortest cycles through nodes stage0 may number in another order, or two other definitions of
+// one path have an order this graph does not fix: no diagnostic. A glue on the cycle is listed as `drop of T`,
 // its call at its own site; a glue whose site is not known (`callgraph.SITE_UNKNOWN`) on it, or a
 // call at such a site: no diagnostic. A component of glue only (dropping a recursive value)
 // needs no marker: it has no unmarked fn. One message per code and primary span (`check`).
@@ -191,15 +192,22 @@ pub fn bfs(n: usize) -> Bfs {
     return Bfs.{ dist: col.filled(n, NONE), cnt: col.filled(n, 0u8), prev: col.filled(n, NONE), q: vec.Vec::<u32>.new() };
 }
 
-// A shortest cycle from start within its component (`comp`): its nodes in order (start first),
-// or empty when there is none or more than one. Breadth first; the number of shortest paths to
-// each node is counted up to 2.
-pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) -> vec.Vec<u32> {
+// A shortest cycle from start within its component (`comp`, its nodes `members`): its nodes in
+// order (start first), or empty when there is none or more than one whose choice is not
+// stage0's. Breadth first, out-edges by node; the number of shortest paths to each node is
+// counted up to 2. When every node of the component is numbered as stage0 numbers it relative to
+// the others (`Graph.ord`), the search is stage0's and so is its pick of several: the first path
+// that comes back to start.
+pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], members: &[u32], start: u32, s: &mut Bfs) -> vec.Vec<u32> {
     let mut out = vec.Vec::<u32>.new();
     let c = comp[start as usize];
     if g.site_of(start, start) != NONE {
         out.push(start);
         return out;
+    }
+    let mut ordered = true;
+    for j in 0..members.len() {
+        if !g.ord.as_slice()[members[j] as usize] { ordered = false; }
     }
     s.q.clear();
     s.dist.as_mut_slice()[start as usize] = 0;
@@ -223,7 +231,7 @@ pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) 
             if w == start {
                 best = dv + 1;
                 ways = ways + s.cnt.as_slice()[v as usize] as u32;
-                last = v;
+                if last == NONE { last = v; }
                 continue;
             }
             let dw = s.dist.as_slice()[w as usize];
@@ -239,7 +247,7 @@ pub fn unique_cycle(g: &callgraph.Graph, comp: &[u32], start: u32, s: &mut Bfs) 
             }
         }
     }
-    if ways == 1 {
+    if ways == 1 || (ways > 1 && ordered) {
         let mut v = last;
         while v != start {
             out.push(v);
@@ -331,13 +339,23 @@ struct Msg {
     start: vec.Vec<u32>,
 }
 
-// E1402, E1409, and E1411 of graph g into d. stage0 reports one message per code and primary
-// span: of the components that share one (instances of one generic repeating a cycle at the same
-// call), the first by (level, smallest node). One prints here when no other may share it, or
-// when each that may is decided and the order of all of them is known (`leads`).
-pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+// What the recursion answers leave the rest of the run. stage0 runs its effect pass only on a
+// program without errors, so after no E1402 / E1409. `FX_STOP`: stage0 surely reports a
+// recursion error; where none is worded here the program is refused, with no effect code.
+// `FX_REPORT`: anything else, an answer not known included (its effect codes are reported: a
+// program is then at worst rejected with another code, never accepted). A program this graph
+// answers nothing for (`whole` false) knows no cycle.
+pub const FX_REPORT: u8 = 0;
+pub const FX_STOP: u8 = 1;
+
+// E1402, E1409, and E1411 of graph g into d, and what they leave the effect pass (`FX_*`).
+// stage0 reports one message per code and primary span: of the components that share one
+// (instances of one generic repeating a cycle at the same call), the first by (level, smallest
+// node). One prints here when no other may share it, or when each that may is decided and the
+// order of all of them is known (`leads`).
+pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> u8 {
     let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
-    if !g.whole { return; }
+    if !g.whole { return FX_REPORT; }
     let n = g.nodes();
     let cx = context(g);
     let count = cx.m_lo.len() - 1;
@@ -345,10 +363,12 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
     let mut sc = bfs(n);
     let mut msg = Msg.{ stat: col.filled(count, M_NONE), code: col.filled(count, 0u16), prim: col.filled(count, NONE), start: col.filled(count, NONE) };
     let mut scratch = diag.Diags.new();
+    let mut stop = false;
     for c in 0..count {
         if !cx.cyclic(g, c) { continue; }
         if !cx.decided(c) {
             msg.stat.as_mut_slice()[c] = M_UNKNOWN;
+            if surely_error(g, ds, cx.members(c)) { stop = true; }
             continue;
         }
         let (s, code, prim, start) = cycle_diag(&mut scratch, g, &cx, c, &nms, &mut buf, &mut sc);
@@ -356,6 +376,7 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
         msg.code.as_mut_slice()[c] = code;
         msg.prim.as_mut_slice()[c] = prim;
         msg.start.as_mut_slice()[c] = start;
+        if s != M_NONE { stop = true; }
     }
     let rv = rivals(g);
     let lv = levels(g, &cx);
@@ -364,7 +385,8 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
         if !leads(g, &cx, &msg, &rv, lv.as_slice(), c) { continue; }
         let _ = cycle_diag(d, g, &cx, c, &nms, &mut buf, &mut sc);
     }
-    if g.truncated { return; }
+    let fx = if stop then FX_STOP else FX_REPORT;
+    if g.truncated { return fx; }
     // E1411 is per non-generic `rec fn` declaration: none if any instance node recurses or is undecided.
     let nd = ds.decls();
     let mut decl_cyc = col.filled(nd, false);
@@ -393,6 +415,20 @@ pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls
         d.arg("name", buf.as_slice());
         d.end(f, s, z);
     }
+    return fx;
+}
+
+// Whether stage0 reports E1402 or E1409 for the component holding cycle members ms, whatever
+// else its component holds: a closure literal or `spawn` body, or a user fn not declared
+// `rec fn` (a built-in package's fn may be exempt on a cycle through glue).
+fn surely_error(g: &callgraph.Graph, ds: &decls.Decls, ms: &[u32]) -> bool {
+    for j in 0..ms.len() {
+        let v = ms[j];
+        let k = g.kind.as_slice()[v as usize];
+        if k == callgraph.NK_CLOSURE { return true; }
+        if k == callgraph.NK_FN && !g.lib.as_slice()[v as usize] && !is_rec(g, ds, v) { return true; }
+    }
+    return false;
 }
 
 // The nodes that may start a message at the primary of another of their kind: pair(decl, node)
@@ -521,7 +557,7 @@ fn cycle_diag(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, c: usize, nms: &
     let os = order.as_slice();
     if os.len() > 1 && text.eq(name_at(nb, eb, os[0] as usize), name_at(nb, eb, os[1] as usize)) { return (M_UNKNOWN, 0, NONE, NONE); }
     let start = um.as_slice()[os[0] as usize];
-    let path = unique_cycle(g, cx.comp.as_slice(), start, sc);
+    let path = unique_cycle(g, cx.comp.as_slice(), cx.members(cx.comp.as_slice()[start as usize] as usize), start, sc);
     if path.len() == 0 { return (M_UNKNOWN, 0, NONE, NONE); }
     let mut who = vec.Vec::<u8>.new();
     if !fn_path(&mut who, nms.sg, ds, md, nm, g.decl.as_slice()[start as usize]) { return (M_UNKNOWN, 0, NONE, NONE); }
@@ -600,7 +636,7 @@ fn shown_steps(g: &callgraph.Graph, path: &[u32], shown: &mut vec.Vec<u32>, site
 // the closure, the cycle listed from it along a shortest path, a `call` label at every call.
 // False when its path or a name is not fixed here.
 fn closure_cycle(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, start: u32, nms: &Names, buf: &mut vec.Vec<u8>, sc: &mut Bfs) -> bool {
-    let path = unique_cycle(g, cx.comp.as_slice(), start, sc);
+    let path = unique_cycle(g, cx.comp.as_slice(), cx.members(cx.comp.as_slice()[start as usize] as usize), start, sc);
     if path.len() == 0 { return false; }
     let mut shown = vec.Vec::<u32>.new();
     let mut sites = vec.Vec::<u32>.new();

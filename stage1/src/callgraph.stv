@@ -41,7 +41,12 @@
 // user node except through a fn value: a call into a built-in package's code that is no node
 // (also an f-string's and `as_str`'s implied ones, a `Drop` impl of built-in types), a built-in
 // method or operator, a call no row stands for that is passed a fn value. What such code calls
-// back is an entry.
+// back is an entry. With the built-in packages' bodies (`build_all`) a built-in method is no
+// exit: as in stage0, a built-in method or a call no row stands for calls only the fn values it
+// is passed, an edge to each value that reaches the argument (its table when untracked). Such an
+// edge, as one of a call through a fn value, carries the `without(..)` bits of the value's fn
+// type, intersected over the sites of its pair (`e_deny`), and a calls triple per site: the
+// effect pass reads them, as decided here.
 //
 // Drop glue, as stage0's: one node per value type that needs dropping and that a node or a glue
 // may drop (named `drop of T`). A fn, instance, or closure has an edge to the glue of each type
@@ -165,6 +170,13 @@ pub struct Graph {
     pub sure_fn: vec.Vec<bool>,
     // per CSR edge in `to`: true for `spawn` / `thread.start` spawn edges
     pub e_spawn: vec.Vec<bool>,
+    // per CSR edge: a value site made it (a call through a fn value, a fn value passed to a
+    // built-in method or a call no row stands for), and the `without(..)` bits every such site
+    // of the pair shares (the deny of each site's fn type, intersected; 0 when no site made it)
+    pub e_value: vec.Vec<bool>,
+    pub e_deny: vec.Vec<u8>,
+    // per value site and node it reaches: (caller, token, callee), unsorted
+    pub value_calls: vec.Vec<(u32, u32, u32)>,
     pub x86: bool,
     pub whole: bool,
     // the first reason `whole` is false (`W_*`)
@@ -223,6 +235,9 @@ impl Graph {
             plain: vec.Vec::<bool>.new(),
             sure_fn: vec.Vec::<bool>.new(),
             e_spawn: vec.Vec::<bool>.new(),
+            e_value: vec.Vec::<bool>.new(),
+            e_deny: vec.Vec::<u8>.new(),
+            value_calls: vec.Vec::<(u32, u32, u32)>.new(),
             x86: x86,
             whole: true,
             why: W_NONE,
@@ -298,6 +313,8 @@ struct St {
     e_to: vec.Vec<u32>,
     e_site: vec.Vec<u32>,
     e_spawn: vec.Vec<bool>,
+    e_value: vec.Vec<bool>,
+    e_deny: vec.Vec<u8>,
     node_from: vec.Vec<u32>,
     ranges: cg_whole.BodyRanges,
     drops: cg_drops.DropSt,
@@ -660,6 +677,8 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         e_to: vec.Vec::<u32>.new(),
         e_site: vec.Vec::<u32>.new(),
         e_spawn: vec.Vec::<bool>.new(),
+        e_value: vec.Vec::<bool>.new(),
+        e_deny: vec.Vec::<u8>.new(),
         node_from: vec.Vec::<u32>.new(),
         ranges: cg_whole.BodyRanges.{
             r_lo: vec.Vec::<u32>.new(),
@@ -972,6 +991,18 @@ fn push_edge(st: &mut St, src_n: u32, to: u32, site: u32, is_spawn: bool) {
     st.e_to.push(to);
     st.e_site.push(site);
     st.e_spawn.push(is_spawn);
+    st.e_value.push(false);
+    st.e_deny.push(0);
+}
+
+// The edge value site i of the flow makes to node to, with the site's deny and calls triple.
+fn push_value_edge(g: &mut Graph, st: &mut St, fl: &cg_vflow.Fl, i: usize, to: u32) {
+    let o = fl.s_from.as_slice()[i];
+    push_edge(st, o, to, fl.s_site.as_slice()[i], false);
+    let last = st.e_value.len() - 1;
+    st.e_value.as_mut_slice()[last] = true;
+    st.e_deny.as_mut_slice()[last] = fl.s_deny.as_slice()[i];
+    g.value_calls.push((o, fl.s_tok.as_slice()[i], to));
 }
 
 fn emit_edge(st: &mut St, src_n: u32, to: u32, site: u32, is_spawn: bool, is_whole: bool, cov: u8) {
@@ -1917,7 +1948,9 @@ fn read_row(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, it
     if k == tc_facts.T_UNK {
         g.open.as_mut_slice()[o as usize] = true;
     } else if k == tc_facts.T_BUILTIN {
-        if !dead { g.exit.as_mut_slice()[o as usize] = true; }
+        // with the built-in packages' bodies, the fn values it is passed are its only calls and
+        // edges of the flow (`flow_edges`)
+        if !dead && !x.whole_builtins { g.exit.as_mut_slice()[o as usize] = true; }
     } else if k == tc_facts.T_FN {
         if x.tk(tok) != terminals.T_L_PAREN {
             if !x.whole_builtins {
@@ -2288,13 +2321,13 @@ fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut cg_vflow.Fl) {
             }
         }
     }
-    // the sites in token order: each edge keeps its first site
+    // the sites in token order: each edge keeps its first site; a call passed a fn value (a
+    // built-in method, a call no row stands for) reaches what that value reaches, as a call
+    // through it does
     let sp = cg_vflow.sort_sites(fl);
     for j in 0..sp.len() {
         let i = sp.as_slice()[j] as usize;
-        if x.whole_builtins && !fl.s_full.as_slice()[i] { continue; }
         let o = fl.s_from.as_slice()[i];
-        let site = fl.s_site.as_slice()[i];
         let k = fl.s_key.as_slice()[i];
         let src = fl.s_src.as_slice()[i];
         let val = fl.s_val.as_slice()[i];
@@ -2312,7 +2345,7 @@ fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut cg_vflow.Fl) {
             }
             if x.whole_builtins && k == NONE { continue; }
             let tn = table_node(x, g, st, fl, sorted.as_slice(), k);
-            push_edge(st, o, tn, site, false);
+            push_value_edge(g, st, fl, i, tn);
             continue;
         }
         // a cast may have made stage0's site call the table
@@ -2321,20 +2354,20 @@ fn flow_edges(x: &In, g: &mut Graph, st: &mut St, fl: &mut cg_vflow.Fl) {
             continue;
         }
         if src == cg_vflow.SRC_NODE {
-            push_edge(st, o, val, site, false);
+            push_value_edge(g, st, fl, i, val);
             continue;
         }
         if src == cg_vflow.SRC_NODES {
             let lo = fl.cn_lo.as_slice()[val as usize] as usize;
             let cn = fl.cn_n.as_slice()[val as usize] as usize;
             for q in 0..cn {
-                push_edge(st, o, fl.cn_vals.as_slice()[lo + q], site, false);
+                push_value_edge(g, st, fl, i, fl.cn_vals.as_slice()[lo + q]);
             }
             continue;
         }
         let vs = sets.as_slice()[val as usize].as_slice();
         for q in 0..vs.len() {
-            push_edge(st, o, vs[q], site, false);
+            push_value_edge(g, st, fl, i, vs[q]);
         }
     }
 }
@@ -2368,12 +2401,25 @@ fn finish(g: &mut Graph, st: &mut St) {
     for j in 0..perm.len() {
         let i = perm.as_slice()[j] as usize;
         let key = keys.as_slice()[i];
-        if key == last { continue; }
+        let is_value = st.e_value.as_slice()[i];
+        let deny = st.e_deny.as_slice()[i];
+        if key == last {
+            // the pair's deny is what all its value sites deny
+            let e = g.e_value.len() - 1;
+            if is_value {
+                let d = if g.e_value.as_slice()[e] then g.e_deny.as_slice()[e] & deny else deny;
+                g.e_deny.as_mut_slice()[e] = d;
+                g.e_value.as_mut_slice()[e] = true;
+            }
+            continue;
+        }
         last = key;
         let f = st.e_from.as_slice()[i] as usize;
         g.to.push(st.e_to.as_slice()[i]);
         g.site.push(st.e_site.as_slice()[i]);
         g.e_spawn.push(st.e_spawn.as_slice()[i]);
+        g.e_value.push(is_value);
+        g.e_deny.push(if is_value then deny else 0u8);
         let c = g.lo.as_slice()[f + 1] + 1;
         g.lo.as_mut_slice()[f + 1] = c;
     }

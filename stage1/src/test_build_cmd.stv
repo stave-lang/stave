@@ -8,6 +8,7 @@ import fmt_cmd;
 import loops_cmd;
 import lw;
 import mir;
+import source;
 import test_kit;
 import text;
 import std.debug;
@@ -22,6 +23,7 @@ const STD_CORE: &str = "pub trait Copy {}\npub trait Drop { fn drop(&mut self); 
 const STD_CELL: &str = "pub struct UnsafeCell<T> { value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n    pub fn get(&self) -> *mut T { return self as *const UnsafeCell<T> as *mut T; }\n}\n";
 const STD_STRING: &str = "import std.core;\npub struct String { n: usize }\nimpl String {\n    pub fn new() -> String { return String.{ n: 0 }; }\n    pub fn as_str(&self) -> &str from self { return \"\"; }\n    pub fn push_str(&mut self, s: &str) {}\n}\n";
 const STD_SYNC: &str = "import std.cell;\nimport std.core;\npub struct Mutex<T, const R: u32> { v: cell.UnsafeCell<T> }\nunsafe(\"s\") impl<T: core.Send, const R: u32> core.Send for Mutex<T, R> {}\nunsafe(\"s\") impl<T: core.Send, const R: u32> core.Sync for Mutex<T, R> {}\nimpl<T, const R: u32> Mutex<T, R> {\n    pub fn new(v: T) -> Mutex<T, R> { return Mutex::<T, R>.{ v: cell.UnsafeCell::<T>.new(v) }; }\n    pub fn lock(&self) -> MutexGuard<T, R> from self { return MutexGuard::<T, R>.{ m: self, marker: 0usize as *const u8 }; }\n}\npub fn lock_pair<A, B, const R: u32>(a: &Mutex<A, R>, b: &Mutex<B, R>) -> (MutexGuard<A, R>, MutexGuard<B, R>) from a + b {\n    return (MutexGuard::<A, R>.{ m: a, marker: 0usize as *const u8 }, MutexGuard::<B, R>.{ m: b, marker: 0usize as *const u8 });\n}\npub view struct MutexGuard<T, const R: u32> { m: &Mutex<T, R>, marker: *const u8 }\nunsafe(\"s\") impl<T: core.Sync, const R: u32> core.Sync for MutexGuard<T, R> {}\nimpl<T, const R: u32> core.Drop for MutexGuard<T, R> { fn drop(&mut self) {} }\npub struct Once<T, const R: u32> { v: cell.UnsafeCell<Option<T>> }\nimpl<T, const R: u32> Once<T, R> {\n    pub fn get_or_init(&self, f: fn() -> T) -> &T from self { loop {} }\n}\n";
+const STD_UTIL: &str = "pub fn id<T>(x: T) -> T {\n    return x;\n}\n";
 const STD_THREAD: &str = "import std.core;\npub fn join<A: core.Send, B: core.Send>(a: fn() -> A, b: fn() -> B) -> (A, B) { return (a(), b()); }\npub fn par_for(lo: usize, hi: usize, body: fn(usize)) { body(lo); }\npub fn par_for_mut<T: core.Send>(xs: &mut [T], body: fn(usize, &mut T)) { body(0, &mut xs[0]); }\n";
 
 // Moves the value out of o, leaving `None` (a field of a result is not moved out alone).
@@ -60,6 +62,7 @@ fn run_with_dir(pkg_name: &str, is_lib: bool, manifest_txt: &str, sub_src: &str,
     k.file(s, "string", STD_STRING);
     k.file(s, "sync", STD_SYNC);
     k.file(s, "thread", STD_THREAD);
+    k.file(s, "util", STD_UTIL);
     let mut o = k.run();
     if mem.str_bytes(manifest_txt).len() > 0 {
         o.fl.man_pkg.push(string.String.from_str(pkg_name));
@@ -275,15 +278,56 @@ test fn release_roots_status_precedence_and_dump_errors() {
 
     let empty_u8: [u8; 0] = [];
     let mut eb = vec.Vec::<u8>.new();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, true, false, false, "tmp", "", false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, true, false, false, "tmp", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, true, false, "nested", "", false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, true, false, "nested", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, true, "", "match", false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, true, "", "match", false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_OK, "mir S_UNKNOWN stays 0 on check");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_OK, "mir S_UNKNOWN stays 0 on check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, "", "", false, lw.S_OK, &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
+    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, "", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, lw.S_OK, &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error stage0 reports and this run does not word: check exits 2");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "the same on build");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
+}
+
+// A cycle through a fn value made by another fn, on an unmarked fn: stage0 reports E1402.
+const CYCLE_UNMARKED: &str = "import std.util;\nfn down(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let x = util.id(1u32);\n    return mk()(n - 1);\n}\nfn mk() -> fn(u64) -> u64 {\n    return down;\n}\nfn trapping() -> i32 {\n    let a = [1i32, 2];\n    return a[3];\n}\nfn guarded() -> i32 without(trap) {\n    return trapping();\n}\nfn main() {\n    let a = down(3u64);\n    let b = guarded();\n}\n";
+
+// The root rel of the repository, over the std and runtime on disk.
+fn run_disk(rel: &str, is_build: bool) -> build_cmd.BuildOut {
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let std_p = f"{prefix}std";
+    let rt_p = f"{prefix}runtime";
+    let path = f"{prefix}{rel}";
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(is_build);
+    cli.root = string.String.from_str(path.as_str());
+    return build_cmd.execute_set(&cli, &fl, &set, &tgt);
+}
+
+test fn recursion_error_never_accepted() {
+    for k in 0u32..2u32 {
+        let r = run_pkg("app", false, "", CYCLE_UNMARKED, k == 1u32, false, "x86_64-linux", Option.None, 0, false);
+        let worded = r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "E1402");
+        let refused = r.code == fmt_cmd.EXIT_USAGE && test_kit.has(r.err.as_slice(), "`recursion` is not implemented yet");
+        debug.assert(worded || refused, "stage0 stops at a recursion error: worded (exit 1) or refused (exit 2), never accepted");
+        debug.assert(!r.has_elf && !test_kit.has(r.err.as_slice(), "E1401"), "no effect code and no executable after a recursion error");
+    }
+}
+
+// A `rec fn` reaching a body with no answer here (`Vec.push`): its effect codes are reported.
+test fn undecided_rec_cycle_keeps_effect_codes() {
+    for k in 0u32..2u32 {
+        let r = run_disk("tests/conformance/effects/alloc_neg_rec_vec.stv", k == 1u32);
+        debug.assert(r.code == fmt_cmd.EXIT_USER && !r.has_elf && test_kit.has(r.err.as_slice(), "E1401") && !test_kit.has(r.err.as_slice(), "E1402"), "an undecided `rec fn` cycle keeps the effect codes");
+    }
 }

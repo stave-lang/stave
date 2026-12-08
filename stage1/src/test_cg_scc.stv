@@ -33,6 +33,12 @@ struct Built {
 }
 
 fn build_prog(main_src: &str, extra_std: &str) -> Built {
+    return build_prog_in(main_src, extra_std, false);
+}
+
+// As `build_prog`, the graph with the built-in packages' bodies (`callgraph.build_all`) when
+// whole.
+fn build_prog_in(main_src: &str, extra_std: &str, whole: bool) -> Built {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -49,7 +55,7 @@ fn build_prog(main_src: &str, extra_std: &str) -> Built {
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let g = if whole then callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let ce = cg_ext.build_ext(&g, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
     let sd = cg_scc.condense(&g);
     return Built.{ o: o, sg: sg, tc: tc, bk: bk, g: g, ce: ce, sd: sd };
@@ -148,6 +154,115 @@ test fn indirect_table_deny_intersects_across_sites_and_tracks_members() {
 
     // `pick_a` and `pick_b` made `target_a` and `target_b` into fn values.
     debug.assert(b.ce.made.len() == 4, "four (maker, target) fn-item coercions recorded");
+}
+
+// The table node caller has an edge to (NONE).
+fn table_of(b: &Built, caller: u32) -> u32 {
+    for u in 0..b.g.nodes() {
+        if b.g.kind.as_slice()[u] == callgraph.NK_TABLE && edge_idx(&b.g, caller, u as% u32) < b.g.to.len() { return u as% u32; }
+    }
+    return NONE;
+}
+
+fn calls_between(b: &Built, caller: u32, to: u32) -> usize {
+    let mut n: usize = 0;
+    for i in 0..b.ce.calls.len() {
+        let c = b.ce.calls.as_slice()[i];
+        if c.0 == caller && c.2 == to { n = n + 1; }
+    }
+    return n;
+}
+
+test fn value_use_deny_is_the_graphs_per_pair() {
+    let lines = [
+        "fn quiet() {}",
+        "fn loud() {}",
+        "fn two_uses(c: bool) {",
+        "    let a: [fn() without(alloc, io); 1] = [quiet];",
+        "    let b: [fn() without(alloc, trap); 1] = [loud];",
+        "    let x = c.select(a[0], a[0]);",
+        "    let y = c.select(b[0], b[0]);",
+        "}",
+        "fn param_deny(c: bool, f: fn() without(io)) {",
+        "    let x = c.select(f, f);",
+        "}",
+        "fn own_clause(c: bool) without(trap) {",
+        "    let a: [fn(); 1] = [quiet];",
+        "    let x = c.select(a[0], a[0]);",
+        "}",
+        "pub fn main() {",
+        "    two_uses(true);",
+        "    let p: [fn() without(io); 1] = [quiet];",
+        "    param_deny(true, p[0]);",
+        "    own_clause(true);",
+        "}",
+    ];
+    let src = join_lines(&lines);
+    let b = build_prog_in(src.as_str(), "", true);
+    let tu = fn_node_by_name(&b, "two_uses");
+    let pd = fn_node_by_name(&b, "param_deny");
+    let oc = fn_node_by_name(&b, "own_clause");
+    let q = fn_node_by_name(&b, "quiet");
+    debug.assert(tu != NONE && pd != NONE && oc != NONE && q != NONE, "fn nodes exist");
+
+    // `alloc` is bit 0 (1), `trap` bit 1 (2), `io` bit 5 (32)
+    let t1 = table_of(&b, tu);
+    debug.assert(t1 != NONE, "an untracked value passed to a built-in method: an edge to its table");
+    let e1 = edge_idx(&b.g, tu, t1);
+    debug.assert(b.g.e_value.as_slice()[e1] && b.g.e_deny.as_slice()[e1] == 1u8, "the graph intersects the denies of the pair's value uses");
+    debug.assert(b.ce.e_kind.as_slice()[e1] == cg_ext.EK_INDIRECT && b.ce.e_deny.as_slice()[e1] == 1u8 && !b.ce.e_calls.as_slice()[e1], "the effect metadata reads the graph's deny");
+    debug.assert(calls_between(&b, tu, t1) == 2, "a calls triple per value use (one per call token)");
+
+    // an untracked value reaches the param: its uses reach the table, with the param type's deny
+    let mut uses: usize = 0;
+    for ei in b.g.lo.as_slice()[pd as usize] as usize..b.g.lo.as_slice()[pd as usize + 1] as usize {
+        if !b.g.e_value.as_slice()[ei] { continue; }
+        uses = uses + 1;
+        debug.assert(b.ce.e_deny.as_slice()[ei] == 32u8, "the deny of the param's fn type");
+    }
+    debug.assert(uses > 0, "a value use of the param makes an edge");
+
+    let t4 = table_of(&b, oc);
+    debug.assert(t4 != NONE, "own_clause reaches its table");
+    let e4 = edge_idx(&b.g, oc, t4);
+    debug.assert(b.ce.e_deny.as_slice()[e4] == 0u8, "the fn's own clause is no deny of its value uses");
+}
+
+test fn call_and_value_use_share_pair_deny() {
+    let lines = [
+        "fn quiet() {}",
+        "fn loud() {}",
+        "fn call_and_use(c: bool) {",
+        "    let a: [fn() without(alloc, io); 1] = [quiet];",
+        "    let b: [fn(); 1] = [loud];",
+        "    a[0]();",
+        "    let y = c.select(b[0], b[0]);",
+        "}",
+        "fn use_and_call(c: bool) {",
+        "    let b: [fn() without(alloc); 1] = [loud];",
+        "    let y = c.select(b[0], b[0]);",
+        "    let a: [fn() without(alloc, io); 1] = [quiet];",
+        "    a[0]();",
+        "}",
+        "pub fn main() {",
+        "    call_and_use(true);",
+        "    use_and_call(true);",
+        "}",
+    ];
+    let src = join_lines(&lines);
+    let b = build_prog_in(src.as_str(), "", true);
+    let cu = fn_node_by_name(&b, "call_and_use");
+    let uc = fn_node_by_name(&b, "use_and_call");
+    debug.assert(cu != NONE && uc != NONE, "fn nodes exist");
+    let t1 = table_of(&b, cu);
+    debug.assert(t1 != NONE, "call and value use reach one table");
+    let e1 = edge_idx(&b.g, cu, t1);
+    debug.assert(b.g.e_deny.as_slice()[e1] == 0u8 && b.ce.e_deny.as_slice()[e1] == 0u8, "a call through a denying value and a use of a plain one: nothing masked");
+    debug.assert(b.ce.e_kind.as_slice()[e1] == cg_ext.EK_INDIRECT && !b.ce.e_calls.as_slice()[e1], "both indirect");
+    debug.assert(calls_between(&b, cu, t1) == 2, "the call's and the use's triples");
+    let t2 = table_of(&b, uc);
+    let e2 = edge_idx(&b.g, uc, t2);
+    debug.assert(t2 != NONE && b.ce.e_deny.as_slice()[e2] == 1u8, "a use first, then a call: the bits both deny");
 }
 
 test fn direct_and_mixed_edges_set_e_calls_and_clear_deny() {
@@ -590,6 +705,9 @@ fn synthetic_graph(n: usize, kinds: &[u8], libs: &[bool], src_nodes: &[u32], to:
         plain: col.filled(n, true),
         sure_fn: col.filled(n, false),
         e_spawn: col.filled(ne, false),
+        e_value: col.filled(ne, false),
+        e_deny: col.filled(ne, 0u8),
+        value_calls: vec.Vec::<(u32, u32, u32)>.new(),
         x86: true,
         whole: true,
         why: callgraph.W_NONE,
