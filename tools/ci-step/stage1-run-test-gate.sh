@@ -8,10 +8,19 @@
 #    result line in order, the `test fns:` summary) and the same exit status.
 # 3. `stage1 run` and `stave run` on conformance run programs (also `--release` and with ARGS):
 #    stdout byte-equal and the same exit status.
+# 4. `stage1 test` and `stave test` on directories of conformance tests: a corpus written here
+#    that uses every annotation, `expected.*` file, malformed form, and failing outcome, run whole,
+#    with `--filter`, `--exact`, `--target`, `--timeout`, and `--input`; and conformance
+#    directories stage1 compiles as stage0 does. Stdout byte-equal and the same exit status.
 # Every compiler and program run is under `timeout`.
 #
 #   tools/ci-step/run.sh stage1-run-test-gate
+#   tools/ci-step/run.sh stage1-corpus-diff    (mode `corpus`: step 1, then `stage1 test` against
+#                                              `stave test` on every directory of
+#                                              tests/conformance, one line each; fails if any
+#                                              differs)
 set -eu
+MODE="${1:-gate}"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 OUT="$ROOT/target/stage1-run-test-gate"
@@ -134,6 +143,7 @@ EOF
 
 fail=0
 n=0
+LIMIT=600
 # same LABEL DIR ARGS...: stage0 and stage1 give the same stdout and exit status for `ARGS`, run
 # in DIR.
 same() {
@@ -148,8 +158,8 @@ same() {
   # so the file redirections do not undo it.
   in="</dev/null"
   [ -z "${CLOSED_STDIN:-}" ] || in="0<&-"
-  (cd "$dir" && eval "timeout 600 \"\$S0\" \"\$@\" $in >\"\$d/out0\" 2>\"\$d/err0raw\" ${CLOSED_OUT:-}") || r0=$?
-  (cd "$dir" && eval "PATH=/bin:/usr/bin timeout 600 \"\$S1\" \"\$@\" $in >\"\$d/out1\" 2>\"\$d/err1\" ${CLOSED_OUT:-}") || r1=$?
+  (cd "$dir" && eval "timeout $LIMIT \"\$S0\" \"\$@\" $in >\"\$d/out0\" 2>\"\$d/err0raw\" ${CLOSED_OUT:-}") || r0=$?
+  (cd "$dir" && eval "PATH=/bin:/usr/bin timeout $LIMIT \"\$S1\" \"\$@\" $in >\"\$d/out1\" 2>\"\$d/err1\" ${CLOSED_OUT:-}") || r1=$?
   # stage0 alone prints the compiler selection, stack, and emulation lines; its prefix is `stave:`
   grep -v -E "^(compiled on |stack: |emulated: )" "$d/err0raw" | sed "s/^stave: /stage1: /" >"$d/err0" || true
   n=$((n + 1))
@@ -160,6 +170,23 @@ same() {
     fail=1
   fi
 }
+
+if [ "$MODE" = corpus ]; then
+  # every directory of the conformance corpus (`_selftest` too, as a suite root of its own)
+  LIMIT=1800
+  for t in "$ROOT"/tests/conformance/*/; do
+    b="$(basename "$t")"
+    start=$(date +%s)
+    same "corpus-$b" "$ROOT" test "tests/conformance/$b"
+    echo "stage1-corpus-diff: $b ($(($(date +%s) - start)) s): $(tail -n 1 "$OUT/cmp/corpus-$b/out1")"
+  done
+  if [ "$fail" != 0 ]; then
+    echo "stage1-corpus-diff: FAILED" >&2
+    exit 1
+  fi
+  echo "stage1-corpus-diff: ok ($n directories)"
+  exit 0
+fi
 
 for t in prims/seq obj x64; do
   same "test-$(echo "$t" | tr / _)" "$ROOT" test "stage1/$t"
@@ -232,6 +259,119 @@ for name in bounds_ok arena atomic_ops assign_target_roots bounds_empty arena_fu
   same "run-$name-release" "$R" run "$name.stv" --release
 done
 same run-args "$R" run bounds_ok.stv one "two words" -- --three
+
+# A directory of conformance tests: the runner's own fixtures (without their AArch64 targets,
+# for which stage1 builds no code: its `needs codegen` verdict where stage0 has E1001) and tests
+# of every malformed form, failing outcome, and the time limit.
+C="$OUT/corpus"
+cp -R "$ROOT/tests/conformance/_selftest" "$C"
+sed -i '/TARGET aarch64/d' "$C/run_directives.stv" "$C/run_target.stv"
+cat >"$C/malformed_forms.stv" <<'EOF'
+//~ CHECK-ONLY
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux
+//~ TARGET x86_64-linux-v2
+//~ EXIT 256
+//~ STDERR-CONTAINS "bad \q"
+//~ STDOUT /abs/path
+//~ NOLOC E0201
+//~^ PARSE-ONLY
+//~ INTERP-REPORT Bad
+//~ ARGS
+//~ error E0201
+//~ERROR E0201
+fn main() -> i32 {
+    return 0; //~ ERROR E9999
+}
+EOF
+cat >"$C/malformed_mix.stv" <<'EOF'
+//~ PARSE-ONLY
+//~ CHECK-ONLY
+//~ STDOUT out.txt
+//~ INTERP-REPORT use-after-free
+fn main() -> i32 {
+    return 0; //~ ERROR E0201
+}
+EOF
+mkdir -p "$C/malformed_pkg/src"
+printf 'name = "malformed_pkg"\nkind = "bin"\nversion = "0.1.0"\n' >"$C/malformed_pkg/stave.toml"
+printf '//~ STDOUT out.txt\nfn main() -> i32 {\n    return 0;\n}\n' >"$C/malformed_pkg/src/main.stv"
+printf 'x\n' >"$C/malformed_pkg/expected.stdout"
+printf ' two \n' >"$C/malformed_pkg/expected.exit"
+cat >"$C/run_fail.stv" <<'EOF'
+//~ STDOUT run_fail.stdout
+//~ STDERR-CONTAINS "never \"said\"\t"
+//~ STDERR-CONTAINS "said"
+//~ EXIT 0
+import std.io;
+
+fn main() -> i32 {
+    io.print("help\n");
+    io.eprint("said\n");
+    return 2;
+}
+EOF
+printf 'hello\n' >"$C/run_fail.stdout"
+cat >"$C/run_all.stv" <<'EOF'
+//~ STDOUT run_all.stdout
+//~ STDERR-CONTAINS "to \"stderr\"\t"
+//~ STDERR-CONTAINS "stderr"
+//~ EXIT 3
+//~ TARGET x86_64-linux
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release --compiler auto
+//~ RESOURCE-LIMIT
+//~ INTERP-REPORT use-after-free
+import std.io;
+
+fn main() -> i32 {
+    io.print("hello\n");
+    io.eprint("to \"stderr\"\t\n");
+    return 3;
+}
+EOF
+printf 'hello\n' >"$C/run_all.stdout"
+cat >"$C/run_spin.stv" <<'EOF'
+//~ EXIT 0
+fn main() -> i32 {
+    let mut n: u64 = 0;
+    loop { n = n +% 1; }
+}
+EOF
+cat >"$C/check_a64.stv" <<'EOF'
+//~ CHECK-ONLY
+//~ TARGET aarch64-linux
+fn main() -> i32 {
+    let a: i32 = 1;
+    let b: i64 = 2;
+    let c = a + b; //~ ERROR E0201
+    return 0;
+}
+EOF
+cat >"$C/build_fail.stv" <<'EOF'
+fn main() -> i32 {
+    let a: i32 = 1;
+    let b: i64 = 2;
+    let c = a + b;
+    return 0;
+}
+EOF
+mkdir -p "$C/.hidden" "$C/_skipped"
+printf 'fn main() -> i32 {\n    return x;\n}\n' >"$C/.hidden/bad.stv"
+cp "$C/.hidden/bad.stv" "$C/_skipped/bad.stv"
+cp "$C/.hidden/bad.stv" "$C/.bad.stv"
+cp "$C/.hidden/bad.stv" "$C/_bad.stv"
+same conf-corpus "$C" test . --timeout 2
+same conf-corpus-filter "$C" test . --timeout 2 --filter pkg_
+same conf-corpus-exact "$C" test . --filter run_golden.stv --exact
+same conf-corpus-target "$C" test . --timeout 2 --target x86_64-linux-v3
+same conf-corpus-input "$C" test . --filter neg_ --input 0
+# `./`: stage0 runs a bare file name's binary in an empty working directory, which fails
+same conf-corpus-file "$C" test ./run_fail.stv
+same conf-corpus-pkg "$C" test pkg_run
+for t in driver langmd std syntax; do
+  same "conf-$t" "$ROOT" test "tests/conformance/$t"
+done
 
 if [ "$fail" != 0 ]; then
   echo "stage1-run-test-gate: FAILED" >&2
