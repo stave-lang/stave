@@ -769,9 +769,17 @@ test fn bkinds_extend_preserves_deep_across_existing_rows() {
     let tup_vd = lo.tab.intern(types.TK_TUPLE, 0, 0);
     debug.assert(lo.bk.row(0, wrap_vd) == NONE && lo.bk.row(0, tup_vd) == NONE, "Wrap<VD> and (VD, u32) are not yet in bkinds");
     let roots = [wrap_vd, tup_vd];
+    let n0 = lo.bk.rows();
     bkinds.extend(&mut lo.bk, &mut lo.tq, &p.sg, &mut lo.tab, &p.o.ds, &p.o.md, &roots);
     let wb = lo.bk.at(0, wrap_vd);
     let tb = lo.bk.at(0, tup_vd);
+    debug.assert(lo.bk.rows() == n0 + 2 && lo.bk.row(0, wrap_vd) as usize >= n0 && lo.bk.bits_of(lo.bk.row(0, tup_vd) as usize) == tb, "rows extend adds are numbered after the rows there were");
+    let cp = lo.bk.cloned();
+    debug.assert(cp.rows() == lo.bk.rows() && cp.row(0, tup_vd) == lo.bk.row(0, tup_vd) && cp.at(0, wrap_vd) == wb, "a copy keeps the added rows and their numbers");
+    let wrap_tup = adt_ty(&mut lo.tab, wrap_d, &[tup_vd]);
+    let roots2 = [wrap_tup];
+    bkinds.extend(&mut lo.bk, &mut lo.tq, &p.sg, &mut lo.tab, &p.o.ds, &p.o.md, &roots2);
+    debug.assert(lo.bk.rows() == n0 + 3 && lo.bk.at(0, wrap_tup) == wb, "an added row is one bk has: Wrap<(VD, u32)> reads it, adds only its own");
     debug.assert((wb & bkinds.B_KNOWN) != 0 && (wb & bkinds.B_DROP) != 0 && (wb & bkinds.B_REF) != 0 && (wb & bkinds.B_DEEP) != 0 && (wb & bkinds.B_DROP_IMPL) == 0, "Wrap<VD> keeps B_DEEP through existing VD row");
     debug.assert((tb & bkinds.B_KNOWN) != 0 && (tb & bkinds.B_DROP) != 0 && (tb & bkinds.B_REF) != 0 && (tb & bkinds.B_DEEP) != 0 && (tb & bkinds.B_DROP_IMPL) == 0, "(VD, u32) keeps B_DEEP through existing VD row");
     lo.adopt(&mut p.sg.cx.tab);

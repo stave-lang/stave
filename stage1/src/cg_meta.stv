@@ -965,7 +965,7 @@ fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.
 pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> cg_meta_st.RankGraph {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     let mut tq = mem.replace(&mut tc.tq, tc_traits.new(sg, ds, fl, md, nm));
-    let bk_ro = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    let bk_ro = bkinds.BKinds.empty();
     let (lang_drop, drop_name) = inst.drop_words(ds, tc);
     let rg = build_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, &bk_ro, &mut tab, &mut tq, lang_drop, drop_name, x86);
     mem.swap(&mut sg.cx.tab, &mut tab);

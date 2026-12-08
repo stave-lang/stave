@@ -1,7 +1,7 @@
 // Extended borrow-checker type queries built over `bkinds.BKinds`: deep mutability
 // reachability (`holds_mut`, `holds_inner_mut`), reference/clause param classification,
 // coinductive `Frozen` truth with `FlatWitness` paths, and `MutexGuard`/view-param lock parts.
-// All rows align 1-to-1 with `bk.key` (`search.pair(env, T)`), with environment-independent rows
+// All rows align 1-to-1 with the rows of `bk` (`search.pair(env, T)`), with environment-independent rows
 // inheriting `(0, T)` when `B_FREE` is set.
 import bkinds;
 import decls;
@@ -171,14 +171,14 @@ pub fn bk_row_or_free(bk: &bkinds.BKinds, e: u32, t: u32) -> u32 {
     if i != NONE { return i; }
     if e == 0 { return NONE; }
     let j = bk.row(0, t);
-    if j != NONE && bk.bits.as_slice()[j as usize] & bkinds.B_FREE != 0 { return j; }
+    if j != NONE && bk.bits_of(j as usize) & bkinds.B_FREE != 0 { return j; }
     return NONE;
 }
 
 fn row_ref_like(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
     let r = bk_row_or_free(bk, e, t);
     if r == NONE { return true; }
-    let b = bk.bits.as_slice()[r as usize];
+    let b = bk.bits_of(r as usize);
     return b & bkinds.B_KNOWN == 0 || b & bkinds.B_REF != 0;
 }
 
@@ -211,10 +211,10 @@ fn compute_reaches_mut(bk: &bkinds.BKinds, tr: &traits.Traits, pa: &layout.Parts
     let mut dst = vec.Vec::<u32>.new();
     let mut kids = vec.Vec::<u32>.new();
     for r in 0..n {
-        let k = bk.key.as_slice()[r];
+        let k = bk.key_of(r);
         let e = (k >> 32) as% u32;
         let t = k as% u32;
-        let b = bk.bits.as_slice()[r];
+        let b = bk.bits_of(r);
         let v0 = (2 * r) as% u32;
         if b & bkinds.B_KNOWN == 0 {
             mark_both(marked.as_mut_slice(), r);
@@ -467,7 +467,7 @@ pub fn check_derived_at(tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &decls.Decls, nm:
     }
     let bad = layout.reach(tys.len(), src.as_slice(), dst.as_slice(), marked.as_slice());
     if !bad.as_slice()[0] { return (true, NF_NONE, start_t, path); }
-    let empty_bk = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    let empty_bk = bkinds.BKinds.empty();
     let no_bools = vec.Vec::<bool>.new();
     let (why, part) = walk_witness(tq, sg, ds, nm, &empty_bk, no_bools.as_slice(), bad.as_slice(), &map, e, start_t, &mut fp, &mut path, flat);
     return (false, why, part, path);
@@ -484,8 +484,8 @@ fn fill_lock_parts(bk: &bkinds.BKinds, tr: &traits.Traits, sh: &layout.Shapes, p
     let mut work = vec.Vec::<u32>.new();
     for r in 0..n {
         lp_lo.push(lp_kind.len() as% u32);
-        if guard == NONE || bk.bits.as_slice()[r] & bkinds.B_KNOWN == 0 { continue; }
-        let k = bk.key.as_slice()[r];
+        if guard == NONE || bk.bits_of(r) & bkinds.B_KNOWN == 0 { continue; }
+        let k = bk.key_of(r);
         let e = (k >> 32) as% u32;
         let mark = (r + 1) as% u32;
         work.clear();
@@ -543,7 +543,7 @@ pub fn build_ext(bk: &bkinds.BKinds, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &dec
     let no_frozen = tq.tr.lang.frozen == NONE;
     if !no_frozen {
         for r in 0..n {
-            let k = bk.key.as_slice()[r];
+            let k = bk.key_of(r);
             let e = (k >> 32) as% u32;
             let (st, _) = inspect_derived(tq, tab, ds, e, k as% u32, &mut fp, false);
             if st == FRZ_BAD {
@@ -571,10 +571,10 @@ pub fn build_ext(bk: &bkinds.BKinds, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &dec
     let no_bools = vec.Vec::<bool>.new();
     let mut wpath = vec.Vec::<u8>.new();
     for r in 0..n {
-        let k = bk.key.as_slice()[r];
+        let k = bk.key_of(r);
         let e = (k >> 32) as% u32;
         let t = k as% u32;
-        let known = bk.bits.as_slice()[r] & bkinds.B_KNOWN != 0;
+        let known = bk.bits_of(r) & bkinds.B_KNOWN != 0;
         let mut eb: u16 = if known then BE_KNOWN else 0u16;
         if rm.as_slice()[2 * r + 1] { eb = eb | BE_HOLDS_MUT; }
         if rm.as_slice()[2 * r] { eb = eb | BE_HOLDS_INNER_MUT; }
@@ -596,15 +596,9 @@ pub fn build_ext(bk: &bkinds.BKinds, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &dec
         b_ext.as_mut_slice()[r] = eb;
     }
 
-    let mut env = vec.Vec::<u32>.new();
-    env.extend_from_slice(bk.env.as_slice());
-    let mut key = vec.Vec::<u64>.new();
-    key.extend_from_slice(bk.key.as_slice());
-    let mut obits = vec.Vec::<u16>.new();
-    obits.extend_from_slice(bk.bits.as_slice());
     let (lp_lo, lp_kind, lp_data, lp_ty) = fill_lock_parts(bk, &tq.tr, &tq.sh, &tq.pa, tab);
     return ExtKinds.{
-        bk: bkinds.BKinds.{ env: env, key: key, bits: obits }, b_ext: b_ext, wit_row: wit_row,
+        bk: bk.cloned(), b_ext: b_ext, wit_row: wit_row,
         wit_why: wit_why, wit_part: wit_part, wit_off: wit_off, wit_bytes: wit_bytes,
         lp_lo: lp_lo, lp_kind: lp_kind, lp_data: lp_data, lp_ty: lp_ty,
     };
