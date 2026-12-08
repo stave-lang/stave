@@ -1,0 +1,115 @@
+// E0412: a view given to `std.mem.forget` (kinds), from the body checker's facts. Every target
+// row of the last check of its body that calls `forget`, or makes it a fn value, binds its one
+// param, which has no `view`: a binding that is a view in its body's scope (a reference, a fn
+// type, a `view` struct or enum, a `T: view` param, or a tuple, array, or instance holding one;
+// never through a raw pointer) is E0412, the type spelled as the body checker spells it. A
+// binding holding the error type, or not decided, is not reported. The span is stage0's: a
+// call's callee name (before a turbofish), a fn item value's path from its first segment.
+import consteval;
+import decls;
+import diag;
+import diag_sigs;
+import generated.terminals;
+import intern;
+import items;
+import lex;
+import modules;
+import sigs;
+import source;
+import tc_builtins;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// The decl of `std.mem.forget` (NONE without one): the fn `forget` of module `mem` of the
+// built-in `std`, the package of `std.core`.
+fn forget_decl(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> u32 {
+    if md.core_mod == NONE { return NONE; }
+    let pkg = md.mod_pkg.as_slice()[md.core_mod as usize];
+    let n = md.child(pkg, modules.lookup(&nm.tab, mem.str_bytes("mem")));
+    if n == NONE { return NONE; }
+    let m = md.node_mod.as_slice()[n as usize];
+    if m == NONE { return NONE; }
+    let f = modules.lookup(&nm.tab, mem.str_bytes("forget"));
+    if f == NONE { return NONE; }
+    let d = ds.module_item(m, f);
+    if d == NONE || ds.kind.as_slice()[d as usize] != decls.DK_FN { return NONE; }
+    return d;
+}
+
+// The first token of the turbofish `::<..>` whose `>` (or `>>`) is token e: the `::` (NONE when
+// the brackets do not close there).
+fn turbofish_start(t: &lex.Tokens, cut: &items.Items, e: u32) -> u32 {
+    let mut depth: u32 = 0;
+    let mut p = e;
+    loop {
+        let k = consteval.tk(t, p);
+        if k == terminals.T_GT {
+            depth = depth + 1;
+        } else if k == terminals.T_GT_GT {
+            depth = depth + 2;
+        } else if k == terminals.T_LT {
+            if depth == 0 { return NONE; }
+            depth = depth - 1;
+            if depth == 0 { break; }
+        } else if k == terminals.T_R_PAREN || k == terminals.T_R_BRACKET || k == terminals.T_R_BRACE {
+            let m = cut.mate.as_slice()[p as usize];
+            if m == NONE || m >= p { return NONE; }
+            p = m;
+        } else if k == terminals.T_L_PAREN || k == terminals.T_L_BRACKET || k == terminals.T_L_BRACE || k == terminals.T_SEMI || k == terminals.T_EOF {
+            return NONE;
+        }
+        if p == 0 { return NONE; }
+        p = p - 1;
+    }
+    if p == 0 || consteval.tk(t, p - 1) != terminals.T_COLON_COLON { return NONE; }
+    return p - 1;
+}
+
+// The span of target row token x: for a call (`(`), its callee name; for a fn item value (its
+// last token), its path from the first segment.
+fn site_span(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, x: u32) -> (u32, u32, u32) {
+    let k = consteval.tk(t, x);
+    let call = k == terminals.T_L_PAREN;
+    let mut name = if call then x - 1 else x;
+    let nk = consteval.tk(t, name);
+    if nk == terminals.T_GT || nk == terminals.T_GT_GT {
+        let c = turbofish_start(t, cut, name);
+        if c != NONE && c > 0 { name = c - 1; }
+    }
+    if call { return modules.tok_span(lx, set, t, name); }
+    let mut a = name;
+    while a >= 2 && consteval.tk(t, a - 1) == terminals.T_DOT && consteval.tk(t, a - 2) == terminals.T_IDENT {
+        a = a - 2;
+    }
+    let (f, s, _) = modules.tok_span(lx, set, t, a);
+    let (_, s2, z2) = modules.tok_span(lx, set, t, x);
+    return (f, s, s2 + z2 - s);
+}
+
+pub fn forget_views(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items) {
+    let fd = forget_decl(md, ds, nm);
+    if fd == NONE { return; }
+    let fx = &tc.fx;
+    let tab = &sg.cx.tab;
+    let mut buf = vec.Vec::<u8>.new();
+    for r in 0..fx.rows() {
+        if fx.kind.as_slice()[r] != tc_facts.T_FN || fx.decl.as_slice()[r] != fd { continue; }
+        let (k, ty, _) = fx.binding(r, 0);
+        if k != types.GA_TYPE || ty == tc_builtins.UNK || tc_rows.is_lit(ty) || tab.has_err(ty) { continue; }
+        let body = fx.d.as_slice()[r];
+        let sc = sigs.scope_of(&sg.cx, ds, body, NONE);
+        if !sigs.is_view_in(&sg.cx, ds, ty, sc) { continue; }
+        buf.clear();
+        diag_sigs.display(&mut buf, sg, ds, nm, &[sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi], ty);
+        let (f, s, z) = site_span(lx, set, t, cut, fx.tok.as_slice()[r]);
+        d.begin(412, "");
+        d.arg("type", buf.as_slice());
+        d.end(f, s, z);
+    }
+}

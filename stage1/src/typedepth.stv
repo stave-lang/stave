@@ -1,0 +1,102 @@
+// Type nesting depth (E0005 case `type`): a type nested deeper than `layout.MAX_DEPTH` levels (a
+// struct or enum one level above its type arguments and its fields after substitution; a pointee
+// behind a reference, pointer, slice, or fn type is measured on its own).
+//
+// Where it is reported:
+// - a written type the type table cannot hold (`sigs.lower` records it: the outermost written
+//   type when an intern was refused inside it, the node a run of `&` / `*` prefixes reaches at
+//   the limit, an alias application whose target would be past it), in a signature (`sigs`
+//   rows) or a body (`body_types`, the body checker's records: a body checked more than once
+//   records a type once per check, and equal rows are one diagnostic);
+// - a type too deep through fields, reached from a declaration (`holds`: the walk over the types
+//   the declarations write measures each type's depth; a type too deep whose parts and
+//   components are not is a cause, reported once per declaration, at the first root of it in
+//   source order that reaches a cause no root before reached: `root_span`).
+import ast;
+import consteval;
+import decls;
+import diag;
+import diag_tc;
+import generated.node_kinds;
+import lex;
+import modules;
+import source;
+import tc_rows;
+import std.idx;
+
+const NONE: u32 = idx.NONE;
+
+// The root of a declaration a type comes from: the kind in the top bits, an index below.
+pub const S_KIND: u32 = 0xf000_0000;
+// a fn's param (its index)
+pub const S_PARAM: u32 = 0x1000_0000;
+// a fn's return type
+pub const S_RET: u32 = 0x2000_0000;
+// a struct's or enum's flat field (its index)
+pub const S_FIELD: u32 = 0x3000_0000;
+// the declaration itself: a struct's or enum's own type, an alias target, an impl's self type, a
+// const's or static's type
+pub const S_NAME: u32 = 0x4000_0000;
+
+pub fn report(d: &mut diag.Diags, f: u32, s: u32, z: u32) {
+    d.begin(5, "type");
+    d.end(f, s, z);
+}
+
+// The span of root `site` of decl dj but a field's: a param's type (a `self` param's whole), the
+// return type written (else the name), the name.
+pub fn root_span(ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, dj: u32, site: u32) -> (u32, u32, u32) {
+    let k = site & S_KIND;
+    let it = ds.item.as_slice()[dj as usize];
+    let n = ds.node.as_slice()[dj as usize];
+    if (k != S_PARAM && k != S_RET) || it == NONE || n == NONE { return decls.span(ds, md, lx, set, t, dj); }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let g = base + n as usize;
+    if k == S_RET {
+        let rc = consteval.child(tree, base, g, node_kinds.KIND_RET_CLAUSE);
+        let nk = tree.kind.as_slice()[g];
+        let rt = if rc != NONE then consteval.child(tree, base, rc as usize, node_kinds.KIND_TYPE) else if nk == node_kinds.KIND_EXTERN_FN || nk == node_kinds.KIND_EXTERN_ITEM then consteval.child(tree, base, g, node_kinds.KIND_TYPE) else NONE;
+        if rt == NONE { return decls.span(ds, md, lx, set, t, dj); }
+        return diag_tc.node_span(tree, lx, set, t, rt);
+    }
+    // the params in order: those of `Params`, then the chain of `XParams`
+    let want = site & ~S_KIND;
+    let mut at: u32 = 0;
+    let mut p = NONE;
+    let pn = consteval.child(tree, base, g, node_kinds.KIND_PARAMS);
+    if pn != NONE {
+        let ks = tree.kids.row(pn as usize);
+        for j in 0..ks.len() {
+            let c = base + ks[j] as usize;
+            if tree.kind.as_slice()[c] != node_kinds.KIND_PARAM { continue; }
+            if at == want {
+                p = c as% u32;
+                break;
+            }
+            at = at + 1;
+        }
+    }
+    let mut xp = consteval.child(tree, base, g, node_kinds.KIND_X_PARAMS);
+    while p == NONE && xp != NONE {
+        let q = consteval.child(tree, base, xp as usize, node_kinds.KIND_PARAM);
+        if q != NONE {
+            if at == want { p = q; }
+            at = at + 1;
+        }
+        xp = consteval.child(tree, base, xp as usize, node_kinds.KIND_X_PARAMS);
+    }
+    if p == NONE { return decls.span(ds, md, lx, set, t, dj); }
+    let sp = consteval.child(tree, base, p as usize, node_kinds.KIND_SELF_PARAM);
+    if sp != NONE { return diag_tc.node_span(tree, lx, set, t, sp); }
+    let tn = consteval.child(tree, base, p as usize, node_kinds.KIND_TYPE);
+    return diag_tc.node_span(tree, lx, set, t, if tn == NONE then p else tn);
+}
+
+// The written types of the bodies past the limit (module docs).
+pub fn body_types(d: &mut diag.Diags, tc: &tc_rows.Typeck, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+    for k in 0..tc.lw.too_deep_len() {
+        let (_, lo, hi) = tc.lw.too_deep_at(k);
+        let (f, s, z) = diag_tc.tok_range(lx, set, t, lo, hi);
+        report(d, f, s, z);
+    }
+}

@@ -364,3 +364,30 @@ test fn target_baselines_match_ir_table() {
     }
     debug.assert(sigs.baseline(mem.str_bytes("unknown-target")) == 0, "unknown target baseline is 0");
 }
+
+// E0005 case `type` of a signature whose generic argument `[ELEM; 1]` holds an element past the
+// limit: one row, at the element (an array argument is no owner of its own).
+test fn too_deep_array_argument_element() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("struct W<T> { v: T }\ntrait Tr<X> {}\nimpl Tr<[("));
+    let at = src.len() - 1;
+    for _ in 0..999u32 {
+        src.extend_from_slice(mem.str_bytes("W<"));
+    }
+    src.extend_from_slice(mem.str_bytes("u8"));
+    for _ in 0..999u32 {
+        src.push(62);
+    }
+    src.extend_from_slice(mem.str_bytes(",); 1]> for u8 {}\nfn main() -> i32 {\n    return 0;\n}\n"));
+    let (o, sg) = build(text.string_of(src.as_slice()).as_str());
+    let mut n: u32 = 0;
+    let mut lo = idx.NONE;
+    for k in 0..sg.rows.len() {
+        if sg.rows.code.as_slice()[k] == sigs.D_E0005 {
+            n = n + 1;
+            lo = sg.rows.lo.as_slice()[k];
+        }
+    }
+    debug.assert(n == 1, "one E0005 row");
+    debug.assert(o.toks.start.as_slice()[lo as usize] as usize == at, "at the element, not the impl");
+}
