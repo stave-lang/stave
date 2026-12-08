@@ -54,7 +54,14 @@ pub fn refusal(cg: &callgraph.Graph) -> &str {
     if w == callgraph.W_VALUE { return "the call graph is not whole: a fn value made of a generic or dispatch fn"; }
     if w == callgraph.W_STD { return "the call graph is not whole: a built-in Drop impl whose param bounds have methods"; }
     if w == callgraph.W_CALL { return refusal_call(); }
+    if w == callgraph.W_MADE { return refusal_made(); }
     return "the call graph is not whole";
+}
+
+// Why no check of the call graph has an answer when its instances' types were still being made
+// at the last read.
+pub fn refusal_made() -> &str {
+    return "the call graph is not whole: instances whose types are made past the graph's rounds";
 }
 
 // Why the effect checks have no answer for a graph with a call it does not resolve.

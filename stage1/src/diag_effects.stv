@@ -40,6 +40,9 @@ import std.vec;
 
 const NONE: u32 = idx.NONE;
 
+// Why the deny checks give no answer for a program: a path whose notes this graph cannot place.
+pub const UNKNOWN_SITE: &str = "a deny-clause path through a call or drop whose site is not known";
+
 fn safe_tok_span(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tok: u32) -> (u32, u32, u32) {
     if tok == NONE || tok == callgraph.SITE_UNKNOWN || (tok as usize) >= t.start.len() {
         return (0, 0, 0);
@@ -144,8 +147,14 @@ fn check_seen_has(paths: &ragged.Ragged<u8>, masks: &[u8], has_s: &[bool], sfs: 
     return false;
 }
 
+// Whether call or drop site tok is a token (an edge's site may be unknown).
+fn site_known(tok: u32) -> bool {
+    return tok != NONE && tok != callgraph.SITE_UNKNOWN;
+}
+
 // Emits `E1401` (`base`/`self`, plus generic caller primary shift + `"deny"` role) and
-// `E1403` (`made`) into `d`.
+// `E1403` (`made`) into `d`; returns whether one was left out because a site on its path is not
+// known (its notes would not be stage0's).
 pub fn check(
     d: &mut diag.Diags,
     cg: &callgraph.Graph,
@@ -160,9 +169,10 @@ pub fn check(
     set: &source.SourceSet,
     t: &lex.Tokens,
     tree: &ast.Ast,
-) {
+) -> bool {
     let nn = cg.nodes();
     let cl_idx = effects.cl_index_table(cg);
+    let mut lost = false;
     let (ilo, src) = callgraph.transpose(nn, cg.lo.as_slice(), cg.to.as_slice());
 
     let mut seen_path = ragged.Ragged::<u8>.new();
@@ -228,6 +238,7 @@ pub fn check(
             let mut pf = 0u32;
             let mut ps = 0u32;
             let mut pz = 0u32;
+            let mut unknown = false;
 
             if why == effects_ir.WHY_CLAUSE {
                 if cg.kind.as_slice()[node as usize] != callgraph.NK_FN { continue; }
@@ -241,6 +252,7 @@ pub fn check(
                         let caller = src.as_slice()[pi];
                         let (eok, ei) = cg_flow.edge_slot(cg, caller, node);
                         if eok && ce.e_kind.as_slice()[ei] != cg_ext.EK_MEMBER {
+                            if !site_known(cg.site.as_slice()[ei]) { unknown = true; }
                             let (ef, es, ez) = safe_tok_span(lx, set, t, cg.site.as_slice()[ei]);
                             pf = ef;
                             ps = es;
@@ -262,6 +274,7 @@ pub fn check(
             for k in 0..edges.len() {
                 let ei = edges.as_slice()[k] as usize;
                 let rk = if ce.e_kind.as_slice()[ei] == cg_ext.EK_DROP then 2u8 else 3u8;
+                if !site_known(cg.site.as_slice()[ei]) { unknown = true; }
                 let (rf, rs, rz) = safe_tok_span(lx, set, t, cg.site.as_slice()[ei]);
                 role_k.push(rk);
                 role_f.push(rf);
@@ -277,6 +290,10 @@ pub fn check(
                 role_z.push(op_z);
             }
 
+            if unknown {
+                lost = true;
+                continue;
+            }
             if why == effects_ir.WHY_CLAUSE {
                 d.begin(1401, if edges.len() == 0 then "self" else "");
             } else {
@@ -294,6 +311,7 @@ pub fn check(
             d.end(pf, ps, pz);
         }
     }
+    return lost;
 }
 
 fn contract_clauses_of(ds: &decls.Decls, st: &stmts.Stmts, tree: &ast.Ast, d: u32) -> u32 {
@@ -694,9 +712,14 @@ pub fn run_pass(
         Option.Some(sets) => {
             if !report { return (effects_ir.ST_OK, vec.Vec::<u8>.new(), Option.None); }
             emit_contracts(d, cg, &ir_out, sg, ds, md, nm);
-            check(d, cg, &ce, &pl, sets, sg, ds, md, nm, lx, set, t, tree);
+            let lost = check(d, cg, &ce, &pl, sets, sg, ds, md, nm, lx, set, t, tree);
             purity(d, cg, &ce, sets, sg, ds, md, nm, lx, set, t, tree, st);
             shared_statics(d, cg, &ce, sg, ds, md, nm, lx, set, t, tree, st, tc);
+            if lost {
+                let mut why = vec.Vec::<u8>.new();
+                why.extend_from_slice(mem.str_bytes(UNKNOWN_SITE));
+                return (effects_ir.ST_UNSUPPORTED, why, Option.None);
+            }
         }
         Option.None => { return (effects_ir.ST_INTERNAL, vec.Vec::<u8>.new(), Option.None); }
     }
