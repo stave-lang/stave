@@ -53,6 +53,9 @@ pub struct GluePlan {
     pub std_code: bool,
     pub set_exit: bool,
     pub need_drop_inst: bool,
+    // a user `Drop` impl with no node of its own (a generic one, or two impls name the type): the
+    // edge goes to the `drop` of the impl the type is an instance of
+    pub user_inst: bool,
     pub impl_node: u32,
 }
 
@@ -347,6 +350,7 @@ pub fn plan_glue(x: &In, ds: &mut DropSt, ty: u32) -> GluePlan {
     let mut ok = b & bkinds.B_KNOWN != 0;
     let mut set_exit = false;
     let mut need_drop_inst = false;
+    let mut user_inst = false;
     let mut impl_node = NONE;
     ds.part_tys.clear();
     if ok && tag == types.TK_ADT {
@@ -356,7 +360,7 @@ pub fn plan_glue(x: &In, ds: &mut DropSt, ty: u32) -> GluePlan {
             if pk == PK_USER {
                 let m = ds.drop_of.as_slice()[a as usize];
                 if m == NONE || m == TWO {
-                    ok = false;
+                    user_inst = true;
                 } else {
                     impl_node = m;
                 }
@@ -387,7 +391,7 @@ pub fn plan_glue(x: &In, ds: &mut DropSt, ty: u32) -> GluePlan {
             ds.part_tys.push(p);
         }
     }
-    return GluePlan.{ ok: ok, std_code: false, set_exit: set_exit, need_drop_inst: need_drop_inst, impl_node: impl_node };
+    return GluePlan.{ ok: ok, std_code: false, set_exit: set_exit, need_drop_inst: need_drop_inst, user_inst: user_inst, impl_node: impl_node };
 }
 
 // Marks entries the glue of every type a built-in package's generic code may hold.

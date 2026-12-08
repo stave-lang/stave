@@ -963,8 +963,8 @@ fn glue_node(g: &mut Graph, st: &mut St, ty: u32) -> u32 {
     return gn;
 }
 
-// The edges of glue node gn: to its type's `Drop` impl (a user one's node, a built-in generic
-// one's instance) and to the glue of each part that needs dropping, at the glue's site. A glue
+// The edges of glue node gn: to its type's `Drop` impl (a user one's node, a generic one's
+// instance) and to the glue of each part that needs dropping, at the glue's site. A glue
 // whose `Drop` impl instance is not known, or of a type whose kinds or parts are not known, is
 // open.
 fn expand_glue(x: &In, g: &mut Graph, st: &mut St, gn: u32) {
@@ -978,6 +978,14 @@ fn expand_glue(x: &In, g: &mut Graph, st: &mut St, gn: u32) {
     let dx = x.drops_in();
     let mut plan = cg_drops.plan_glue(&dx, &mut st.drops, ty);
     if plan.impl_node != NONE { push_edge(st, gn, plan.impl_node, site, false); }
+    if plan.user_inst {
+        let m = user_drop_inst(x, g, st, ty);
+        if m == NONE {
+            plan.ok = false;
+        } else {
+            push_edge(st, gn, m, site, false);
+        }
+    }
     if plan.need_drop_inst {
         let m = drop_inst(x, g, st, ty);
         if m == NONE {
@@ -1005,6 +1013,17 @@ fn drop_inst(x: &In, g: &mut Graph, st: &mut St, ty: u32) -> u32 {
     let m = inst.drop_method(&x.ix, &x.sg.cx.tab, &mut st.ix, ty, &mut out);
     if m == NONE { return NONE; }
     return inst_node(x, g, st, m, out.as_slice(), true);
+}
+
+// The node of the `drop` method of the user `Drop` impl user type ty is an instance of, for a
+// type whose impl has no node of its own (`DropSt.drop_of`): a generic impl's instance for ty's
+// arguments, or of two impls of one type the one ty is an instance of. NONE when not known.
+fn user_drop_inst(x: &In, g: &mut Graph, st: &mut St, ty: u32) -> u32 {
+    let mut out = vec.Vec::<u32>.new();
+    let m = inst.drop_method_of(&x.ix, &x.sg.cx.tab, &mut st.ix, ty, PK_USER, &mut out);
+    if m == NONE { return NONE; }
+    if out.len() == 0 { return g.of_decl.as_slice()[m as usize]; }
+    return inst_node(x, g, st, m, out.as_slice(), false);
 }
 
 fn part_depth(x: &In, tab: &types.Table) -> u32 {

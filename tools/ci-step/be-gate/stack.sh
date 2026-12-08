@@ -277,12 +277,8 @@ emt_release_every=4
 emt_max_rejects=38
 # jobs whose stack section differs from stage0's in `runstack` / `truncated` or in the `nodes`
 # keys: ROOT TARGET MODE
-emt_max_known_sec=16
+emt_max_known_sec=12
 emt_known_sec='
-tests/conformance/dispatch/run_generic_needs.stv aarch64-linux debug
-tests/conformance/dispatch/run_generic_needs.stv x86_64-linux debug
-tests/conformance/run/drop_doubled_head.stv aarch64-linux debug
-tests/conformance/run/drop_doubled_head.stv x86_64-linux debug
 tests/conformance/run/rank_threads.stv aarch64-linux debug
 tests/conformance/run/rank_threads.stv aarch64-linux release
 tests/conformance/run/rank_threads.stv x86_64-linux debug
