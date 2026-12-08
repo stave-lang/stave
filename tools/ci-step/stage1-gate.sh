@@ -233,7 +233,7 @@ EFFECTS_EXACT_MIN=1174
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
-WCALL_REFUSED_MAX=2
+WCALL_REFUSED_MAX=0
 WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose callee is not resolved'
 MADE_REFUSED_MAX=3
 MADE_LINE="stage1: not supported: the call graph is not whole: instances whose types are made past the graph's rounds"
