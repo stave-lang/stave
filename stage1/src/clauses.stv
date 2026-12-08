@@ -11,13 +11,18 @@
 //   a read of a param whose type is neither a reference nor Copy;
 // - case `mut-result`, when the clause has none of those: an `ensures` reading, outside `old(..)`,
 //   a param a `&mut` in the return type borrows from (`from v`), at the first such read;
+// - cases `frozen` / `frozen-self`, when the clause has none of those: the first value the clause
+//   touches, by source position (the innermost first; a call's result and a built-in's receiver
+//   before the expressions starting at its token), whose type is not `Frozen`.
 // A clause whose answer depends on a step, type, or trait question not decided here is no answer:
 // its body's error state is not known (`tc_facts.B_ERROR_UNK`) and the program is not built.
 import ast;
+import bkinds_ext;
 import consteval;
 import layout;
 import decls;
 import diag;
+import diag_sigs;
 import diag_tc;
 import generated.node_kinds;
 import generated.terminals;
@@ -37,6 +42,7 @@ import ir.umap;
 import prims.col;
 import prims.search;
 import std.idx;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -66,6 +72,7 @@ const OPEN: u8 = 2;
 // answer.
 struct Pass {
     copy_tr: u32,
+    frozen: u32,
     report: bool,
     waited: bool,
     gap: bool,
@@ -96,11 +103,11 @@ impl First {
     }
 }
 
-// E0211 over every checked fn body with a clause. The Copy questions are asked in a first
-// round and decided in one solve, then read. Whether a clause has no answer (`build`
+// E0211 over every checked fn body with a clause. The Copy and `Frozen` questions are asked in a
+// first round and decided in one solve, then read. Whether a clause has no answer (`build`
 // refuses then).
 pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
-    let mut ps = Pass.{ copy_tr: tc.tq.tr.lang.copy_tr, report: false, waited: false, gap: false };
+    let mut ps = Pass.{ copy_tr: tc.tq.tr.lang.copy_tr, frozen: tc.tq.tr.lang.frozen, report: false, waited: false, gap: false };
     for round in 0usize..2 {
         ps.report = round == 1;
         if ps.report && ps.waited { tc.tq.solve(sg); }
@@ -153,7 +160,11 @@ fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
     steps(tc, sg, ds, t, ps, cx, lo, hi, &mut fs);
     consumed(tc, sg, tree, t, ps, cx, cl, &mut fs);
     let (mut_read, mut_param) = if is_ens then param_reads(tc, sg, ds, tree, t, cut, ps, cx, cl, &mut fs) else (NONE, NONE);
-    if !ps.report { return OK; }
+    if !ps.report {
+        // every question a report may read is asked in this round
+        let _ = frozen(d, tc, sg, ds, nm, lx, set, t, tree, ps, cx, cl, lo, hi);
+        return OK;
+    }
     if fs.bad != NONE && (fs.open == NONE || fs.bad < fs.open) {
         if ps.report {
             let (f, s, z) = modules.tok_span(lx, set, t, fs.bad);
@@ -183,7 +194,7 @@ fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
             return BAD;
         }
     }
-    return OK;
+    return frozen(d, tc, sg, ds, nm, lx, set, t, tree, ps, cx, cl, lo, hi);
 }
 
 // The tokens not allowed in a clause (lo..=hi).
@@ -476,8 +487,159 @@ fn mut_ref_in(tab: &mut types.Table, sh: &layout.Shapes, v: u32) -> u8 {
     return OK;
 }
 
+// One value a clause touches: its first token, its last token (NONE for a step's call result or
+// receiver), its text (a node, or a step's callee token), and its type.
+struct Touched {
+    tok: vec.Vec<u32>,
+    end: vec.Vec<u32>,
+    node: vec.Vec<u32>,
+    form: vec.Vec<u8>,
+    ty: vec.Vec<u32>,
+}
+
+// Touched forms: an expression, a call's result, a built-in's receiver.
+const F_NODE: u8 = 0;
+const F_CALL: u8 = 1;
+const F_RECV: u8 = 2;
+
+impl Touched {
+    fn add(&mut self, tok: u32, end: u32, node: u32, form: u8, ty: u32) {
+        self.tok.push(tok);
+        self.end.push(end);
+        self.node.push(node);
+        self.form.push(form);
+        self.ty.push(ty);
+    }
+
+    // Whether entry i comes before entry j: by first token, then by extent (a step first).
+    fn before(&self, i: usize, j: usize) -> bool {
+        let (ti, tj) = (self.tok.as_slice()[i], self.tok.as_slice()[j]);
+        if ti != tj { return ti < tj; }
+        let ei = self.end.as_slice()[i];
+        let ej = self.end.as_slice()[j];
+        let ki = if ei == NONE then 0u32 else ei - ti + 1;
+        let kj = if ej == NONE then 0u32 else ej - tj + 1;
+        return ki < kj;
+    }
+}
+
+// E0211 cases `frozen` / `frozen-self` of clause row cl (tokens lo..=hi).
+fn frozen(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, cx: Cx, cl: usize, lo: u32, hi: u32) -> u8 {
+    if ps.frozen == NONE { return OPEN; }
+    let mut tv = Touched.{ tok: vec.Vec::<u32>.new(), end: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), form: vec.Vec::<u8>.new(), ty: vec.Vec::<u32>.new() };
+    for e in cl - tree.size.as_slice()[cl] as usize..cl {
+        if !consteval.is_expr_kind(consteval.kind(tree, e)) { continue; }
+        let v = tc.nty.as_slice()[e];
+        if v == NONE { continue; }
+        let a = tree.tok.as_slice()[e];
+        let z = tree.tok_end.as_slice()[e];
+        tv.add(a, if z > a then z - 1 else a, e as% u32, F_NODE, v);
+    }
+    let (rlo, rhi) = rows_in(tc, lo, hi);
+    for x in rlo..rhi {
+        if tc.fx.d.as_slice()[x] != cx.b.d { continue; }
+        let tok = tc.fx.tok.as_slice()[x];
+        let k = tc.fx.kind.as_slice()[x];
+        let call = consteval.tk(t, tok) == terminals.T_L_PAREN;
+        let c = tc.fx.decl.as_slice()[x];
+        if k == tc_facts.T_FN_VALUE {
+            tv.add(tok, NONE, NONE, F_CALL, tc.fx.ty.as_slice()[x]);
+        } else if k == tc_facts.T_BUILTIN {
+            tv.add(tok, NONE, NONE, F_RECV, tc.fx.ty.as_slice()[x]);
+            tv.add(tok, NONE, NONE, F_CALL, tc.fx.val.as_slice()[x]);
+        } else if (k == tc_facts.T_FN && call && c != NONE && (c as usize) < ds.decls() && sg.sflags.as_slice()[c as usize] & sigs.SF_ABI_INTRINSIC == 0) || k == tc_facts.T_METHOD || k == tc_facts.T_OP || k == tc_facts.T_TRAIT {
+            tv.add(tok, NONE, NONE, F_CALL, tc.fx.val.as_slice()[x]);
+        }
+    }
+    // stable order: by first token, the shorter first
+    let n = tv.tok.len();
+    let mut ord = vec.Vec::<u32>.new();
+    for i in 0..n {
+        ord.push(i as% u32);
+        let mut at = ord.len() - 1;
+        while at > 0 && tv.before(i, ord.as_slice()[at - 1] as usize) {
+            let w = ord.as_slice()[at - 1];
+            ord.as_mut_slice()[at] = w;
+            at = at - 1;
+        }
+        ord.as_mut_slice()[at] = i as% u32;
+    }
+    let fz = ps.frozen;
+    if !ps.report {
+        for i in 0..n {
+            let v = tv.ty.as_slice()[i];
+            if v != NONE && v != UNK && v != ERR && !tc_rows.is_lit(v) && !consteval.has_error(&sg.cx.tab, v) { let _ = answer(tc, sg, ps, cx, v, fz); }
+        }
+        return OK;
+    }
+    for q in 0..n {
+        let i = ord.as_slice()[q] as usize;
+        let v = tv.ty.as_slice()[i];
+        if v == NONE { continue; }
+        if v == UNK || tc_rows.is_lit(v) { return OPEN; }
+        if v == ERR || consteval.has_error(&sg.cx.tab, v) { continue; }
+        let a = answer(tc, sg, ps, cx, v, fz);
+        if a == OK { continue; }
+        if a == OPEN { return OPEN; }
+        let (ok, why, part, path) = bkinds_ext.check_frozen_at(&tc.tq, sg, ds, nm, cx.env, v);
+        if ok || why == bkinds_ext.NF_UNKNOWN || why == bkinds_ext.NF_NONE { return OPEN; }
+        let tok = tv.tok.as_slice()[i];
+        let mut text = vec.Vec::<u8>.new();
+        let form = tv.form.as_slice()[i];
+        if form == F_NODE {
+            let (f, s, z) = diag_tc.node_span(tree, lx, set, t, tv.node.as_slice()[i]);
+            clause_line(&set.file(f as usize)[s as usize..(s + z) as usize], &mut text);
+        } else {
+            if form == F_RECV { text.extend_from_slice(mem.str_bytes("receiver of ")); }
+            let named = if consteval.tk(t, tok) == terminals.T_L_PAREN && tok > 0 then tok - 1 else tok;
+            text.extend_from_slice(tok_text(lx, set, t, named));
+            text.extend_from_slice(mem.str_bytes("(..)"));
+        }
+        let mut tn = vec.Vec::<u8>.new();
+        diag_sigs.display(&mut tn, sg, ds, nm, &cx.scw, v);
+        let reason = if why == bkinds_ext.NF_DEPTH then "nested deeper than the limit of the `Frozen` check" else if why == bkinds_ext.NF_UNSAFE_CELL then "`UnsafeCell` (interior mutability)" else if why == bkinds_ext.NF_FN_VALUE then "a fn value (its captures are not in its type)" else "a generic parameter without a `Frozen` bound";
+        let (f, s, z) = modules.tok_span(lx, set, t, tok);
+        if why == bkinds_ext.NF_DEPTH || path.len() == 0 {
+            d.begin(211, "frozen-self");
+        } else {
+            d.begin(211, "frozen");
+            d.arg("path", path.as_slice());
+            let mut pn = vec.Vec::<u8>.new();
+            diag_sigs.display(&mut pn, sg, ds, nm, &cx.scw, part);
+            d.arg("part", pn.as_slice());
+        }
+        d.arg("value", text.as_slice());
+        d.arg("type", tn.as_slice());
+        d.arg("reason", mem.str_bytes(reason));
+        d.end(f, s, z);
+        return BAD;
+    }
+    return OK;
+}
+
 // The source text of token x.
 fn tok_text(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, x: u32) -> &[u8] from set {
     let (f, s, z) = modules.tok_span(lx, set, t, x);
     return &set.file(f as usize)[s as usize..(s + z) as usize];
+}
+
+// src as one line: a run of white space holding a line break becomes one space.
+pub fn clause_line(src: &[u8], out: &mut vec.Vec<u8>) {
+    let mut i: usize = 0;
+    while i < src.len() {
+        let c = src[i];
+        if c != 32 && c != 9 && c != 10 && c != 12 && c != 13 {
+            out.push(c);
+            i = i + 1;
+            continue;
+        }
+        let mut j = i;
+        let mut brk = false;
+        while j < src.len() && (src[j] == 32 || src[j] == 9 || src[j] == 10 || src[j] == 12 || src[j] == 13) {
+            if src[j] == 10 || src[j] == 13 { brk = true; }
+            j = j + 1;
+        }
+        if brk { out.push(32); } else { out.extend_from_slice(&src[i..j]); }
+        i = j;
+    }
 }

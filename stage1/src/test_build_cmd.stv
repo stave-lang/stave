@@ -848,6 +848,22 @@ test fn contract_mut_result_worded() {
     debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "\"message\":\"`ensures` cannot read `b`: `result` holds a `&mut` borrowed from it\",\"case\":\"mut-result\""), "the read of `b`");
 }
 
+// E0211 cases `frozen-self` (a fn item given as a value) and `frozen` (a param reaching a `Cell`).
+test fn contract_frozen_worded() {
+    let srcs = [
+        "fn pos(x: i32) -> bool {\n    return x > 0;\n}\nfn apply(f: fn(i32) -> bool, a: i32) -> bool {\n    return f(a);\n}\nfn g(a: i32) -> i32 requires(apply(pos, a)) {\n    return a;\n}\nfn main() -> i32 {\n    return g(1) - 1;\n}\n",
+        "import std.cell;\nstruct Mixed {\n    pub n: u32,\n    pub hits: cell.Cell<u32>,\n}\nfn mixed(m: &Mixed) -> u32 requires(m.n > 0) {\n    return m.n;\n}\nfn main() -> i32 {\n    return 0;\n}\n",
+    ];
+    let cases = [
+        "\"message\":\"`pos` cannot be used in a contract: `fn(i32) -> bool` is not `Frozen`: it is a fn value (its captures are not in its type)\",\"case\":\"frozen-self\"",
+        "\"case\":\"frozen\"",
+    ];
+    for i in 0..2usize {
+        let r = run_disk_as(srcs[i], false, true, false);
+        debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), cases[i]), "the case stage0 words");
+    }
+}
+
 // Operands stage0 allows: a `&&mut` (no `&mut` borrow token), shared borrows of a param, of
 // `result`, and of a field, a `&mut` param read: built, and run as stage0's.
 test fn contract_operands_allowed_build() {
