@@ -97,6 +97,35 @@ test fn a_refused_build_compares_only_final_codes() {
     debug.assert(v4.o == conf_run.O_NEEDS && lines_are(&v4.details, &["codegen"]), "needs codegen");
 }
 
+test fn a_refused_build_fails_on_any_code_it_printed_unexpected() {
+    let ty = mem.str_bytes("stage1: `typeck` is not implemented yet for this program: x\n");
+    let stop_ty = "(stopped before `typeck`, not implemented yet; these codes are final)";
+    let cmp_ty = "compiler: `typeck` is not implemented yet for this program: x";
+    // a code of the refused stage on the wrong line: unexpected; its expected line is not final
+    let s1 = spec_of(rows(&[0u8], &[201u16], &["a.stv"], &[7u32]));
+    let o1 = rows(&[0u8], &[201u16], &["a.stv"], &[8u32]);
+    let v1 = conf_run.judge_incomplete(&s1, mem.str_bytes("typeck"), 2, ty, &o1);
+    debug.assert(v1.o == conf_run.O_FAILED && lines_are(&v1.details, &["unexpected: error E0201 at a.stv:8", stop_ty, cmp_ty]), "wrong line");
+    // an extra code of the refused stage next to the expected final one
+    let s2 = spec_of(rows(&[0u8], &[101u16], &["a.stv"], &[3u32]));
+    let o2 = rows(&[0u8, 0u8], &[101u16, 201u16], &["a.stv", "a.stv"], &[3u32, 11u32]);
+    let v2 = conf_run.judge_incomplete(&s2, mem.str_bytes("typeck"), 2, ty, &o2);
+    debug.assert(v2.o == conf_run.O_FAILED && lines_are(&v2.details, &["unexpected: error E0201 at a.stv:11", stop_ty, cmp_ty]), "unexpected at the refused stage");
+    // a code of a stage after the refused one
+    let o3 = rows(&[0u8, 0u8], &[101u16, 501u16], &["a.stv", "a.stv"], &[3u32, 9u32]);
+    let v3 = conf_run.judge_incomplete(&s2, mem.str_bytes("typeck"), 2, ty, &o3);
+    debug.assert(v3.o == conf_run.O_FAILED && lines_are(&v3.details, &["unexpected: error E0501 at a.stv:9", stop_ty, cmp_ty]), "unexpected at a later stage");
+    // expected and printed at the refused stage: the stage may still add one, not run
+    let s4 = spec_of(rows(&[0u8], &[201u16], &["a.stv"], &[8u32]));
+    let v4 = conf_run.judge_incomplete(&s4, mem.str_bytes("typeck"), 2, ty, &o1);
+    debug.assert(v4.o == conf_run.O_NEEDS && lines_are(&v4.details, &["typeck"]), "expected and printed");
+    // a positive test refused at `mir` that printed a borrow error
+    let mi = mem.str_bytes("stage1: `mir` is not implemented yet for this program: x\n");
+    let o5 = rows(&[0u8], &[501u16], &["mir2_alone.stv"], &[24u32]);
+    let v5 = conf_run.judge_incomplete(&spec_of(harness.Observed.new()), mem.str_bytes("mir"), 2, mi, &o5);
+    debug.assert(v5.o == conf_run.O_FAILED && lines_are(&v5.details, &["unexpected: error E0501 at mir2_alone.stv:24", "(stopped before `mir`, not implemented yet; these codes are final)", "compiler: `mir` is not implemented yet for this program: x"]), "mir2_alone");
+}
+
 test fn only_a_refusal_is_a_gap_every_other_exit_2_fails() {
     let none = harness.Observed.new();
     let pos = spec_of(harness.Observed.new());

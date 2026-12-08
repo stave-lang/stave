@@ -220,12 +220,14 @@ stage1, and counts too). Every refusal reason (`recursion`, `typeck`, `sigs`, `b
 `lower`) is checked before the errors exit: the runner's build or check refuses even with errors
 (its diagnostics still observed), where the command line exits 1. A build stage1
 refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this program: ... ``
-(exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage
-and is judged as stage0 judges its own refused builds: the codes of the stages before it
-(stage0's code-to-stage table, at most through `borrowck`) are final and compared exactly, a
-mismatch failing the test with stage0's `(stopped before ...)` line; with them matched the test
-is `not run ...: needs <stage> (not implemented yet)`, never passed, even a negative test whose
-every annotated code is final (the refused stage may still report a code stage0 has). Every other exit 2 is a failure, judged
+(exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage,
+and fails only where the failure is certain, with stage0's `(stopped before ...)` line: a
+diagnostic stage1 printed that the test does not expect is `unexpected:` at any stage (stage1
+prints none stage0 does not, and the refused stage only adds codes); an expected one stage1 did
+not print is `missing:` only for a code of a stage before it (stage0's code-to-stage table, at
+most through `borrowck`: final, as in stage0's rule for its own refused builds). Otherwise the
+test is `not run ...: needs <stage> (not implemented yet)`, never passed, even a negative test
+whose every annotated code is final. Every other exit 2 is a failure, judged
 as stage0 judges a compiler exit 2 (`compiler: <message>`, `compiler exit 2, expected N`); a
 library root has no `fn main` there, as in stage0's test pipeline. For a target stage1 builds no
 code for, all that stage1 can run runs first: an AArch64 `TARGET` test is checked and built as any

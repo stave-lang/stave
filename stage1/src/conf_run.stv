@@ -227,9 +227,16 @@ fn sorted_rows(ob: &harness.Observed) -> vec.Vec<u32> {
 // The multiset difference of exp and obs as `missing: ...` then `unexpected: ...` lines, each
 // in key order, appended to fails.
 pub fn diff(exp: &harness.Observed, obs: &harness.Observed, fails: &mut vec.Vec<string.String>) {
+    let mut extra = vec.Vec::<string.String>.new();
+    diff_into(exp, obs, fails, &mut extra);
+    for k in 0..extra.len() { fails.push(text.string_of(extra.as_slice()[k].as_bytes())); }
+}
+
+// The multiset difference of exp and obs: `missing: ...` lines (in exp only) to missing,
+// `unexpected: ...` lines (in obs only) to extra, each in key order.
+fn diff_into(exp: &harness.Observed, obs: &harness.Observed, missing: &mut vec.Vec<string.String>, extra: &mut vec.Vec<string.String>) {
     let ea = sorted_rows(exp);
     let oa = sorted_rows(obs);
-    let mut extra = vec.Vec::<string.String>.new();
     let (mut i, mut j) = (0usize, 0usize);
     while i < ea.len() || j < oa.len() {
         let c = if i >= ea.len() then 1i32 else if j >= oa.len() then -1i32 else key_cmp(exp, ea.as_slice()[i] as usize, obs, oa.as_slice()[j] as usize);
@@ -238,7 +245,7 @@ pub fn diff(exp: &harness.Observed, obs: &harness.Observed, fails: &mut vec.Vec<
             j = j + 1;
         } else if c < 0 {
             let k = key_text(exp, ea.as_slice()[i] as usize);
-            fails.push(f"missing: {k}");
+            missing.push(f"missing: {k}");
             i = i + 1;
         } else {
             let k = key_text(obs, oa.as_slice()[j] as usize);
@@ -246,7 +253,6 @@ pub fn diff(exp: &harness.Observed, obs: &harness.Observed, fails: &mut vec.Vec<
             j = j + 1;
         }
     }
-    for k in 0..extra.len() { fails.push(text.string_of(extra.as_slice()[k].as_bytes())); }
 }
 
 // The message of a build that failed without diagnostics: its last line, `stage1: ` cut.
@@ -297,10 +303,11 @@ pub fn release_from_args(args: &[string.String]) -> Result<bool, string.String> 
 }
 
 // The verdict of a build that stopped before `stage`, a stage stage1 lacks for this program,
-// with exit status `exit`: as in stage0's rule for its own refused builds, the codes of the
-// stages before it are final and compared exactly; with them matched the test needs the stage,
-// never passed (a refusal may come with errors, so stage0's verdict on a negative test whose
-// every code is final may still rest on a code of that stage).
+// with exit status `exit`. Each failure is certain, else the test needs the stage (never passed):
+// a diagnostic stage1 printed that the test does not expect is `unexpected:` at any stage, since
+// stage1 prints none stage0 does not and the missing stage only adds codes; an expected one
+// stage1 did not print is `missing:` only for a code of a stage before `stage` (final, as in
+// stage0's rule for its own refused builds), since the missing stage may report the others.
 pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
     let mut fails = vec.Vec::<string.String>.new();
     let e = compiler_error(status);
@@ -310,17 +317,19 @@ pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[
         return Verdict.{ o: O_FAILED, details: fails };
     }
     let lim = final_below(stage);
-    let exp_f = pick(&ts.expected, lim);
-    let obs_f = pick(obs, lim);
-    diff(&exp_f, &obs_f, &mut fails);
+    let (exp_f, obs_f) = (pick(&ts.expected, lim), pick(obs, lim));
+    let (exp_all, obs_all) = (pick(&ts.expected, ST_NONE), pick(obs, ST_NONE));
+    let mut unexpected = vec.Vec::<string.String>.new();
+    let mut ignored = vec.Vec::<string.String>.new();
+    diff_into(&exp_f, &obs_f, &mut fails, &mut ignored);
+    diff_into(&exp_all, &obs_all, &mut ignored, &mut unexpected);
+    for k in 0..unexpected.len() { fails.push(text.string_of(unexpected.as_slice()[k].as_bytes())); }
     let st = text.string_of(stage);
     if fails.len() > 0 {
         fails.push(f"(stopped before `{st}`, not implemented yet; these codes are final)");
         fails.push(f"compiler: {e}");
         return Verdict.{ o: O_FAILED, details: fails };
     }
-    // the final codes match: the stage stage1 lacks may still report a code stage0 has, even
-    // where every annotated code is final, so no exit status settles the test
     return verdict(O_NEEDS, st);
 }
 
