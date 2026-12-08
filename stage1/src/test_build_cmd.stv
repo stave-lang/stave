@@ -676,3 +676,9 @@ test fn inherited_refused_where_not_worded() {
         debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "`typeck` is not implemented yet"), "refused with exit 2, no ELF");
     }
 }
+
+test fn inherited_extern_export_with_result_clause_builds() {
+    let src = "extern \"C\" fn add_pos(a: i32, b: i32) -> i32 ensures(result >= b) {\n    return a + b;\n}\nfn main() -> i32 {\n    return add_pos(1, 2) - 3;\n}\n";
+    let r = run_disk_as(src, false, true, true);
+    debug.assert(r.code == 0 && r.has_elf, "`result` in an extern export's `ensures` has the return type: the walk knows the body, nothing is refused");
+}

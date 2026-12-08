@@ -599,7 +599,8 @@ impl tc_rows.Typeck {
         let pk = kind(tree, r);
         let ck = kind(tree, c);
         let h = self.hint.as_slice()[r];
-        if pk == K_FN_DECL {
+        // a fn, or an `extern` export (its own row holds the clauses and the body)
+        if pk == K_FN_DECL || pk == node_kinds.KIND_EXTERN_ITEM {
             if ck == K_BLOCK { return true; }
             if ck != K_REQUIRES && ck != K_ENSURES { return false; }
             // a contract clause, checked before the body: `result` (bound at the first `ensures`
