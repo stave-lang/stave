@@ -214,18 +214,17 @@ compiler); any other flag fails the test (`harness: ARGS ...`). `RESOURCE-LIMIT`
 everything stage0's verdict rests on, and `not run` only for a gap of stage1 itself. The runner's
 `check` (`CHECK-ONLY`) refuses where `build` does: a body the type checker marked bad without its
 diagnostic (`typeck`) or one MIR building cannot judge (`mir`). A body marked bad with no error
-diagnostic in its source is a `typeck` gap whether or not the run has other errors, as long as
-every error lies in a bad body (an error elsewhere, in a syntax error's dropped item, an import,
-or a signature, leaves bodies bad without their own diagnostic, as in stage0): the runner's build
-or check then refuses even with errors (its diagnostics still observed), where the command line
-exits 1. A build stage1
+diagnostic in its source is a `typeck` gap whatever other errors the run has (a body stage0
+leaves silent for using an item dropped for a syntax error or a failed import looks the same to
+stage1, and counts too): the runner's build or check then refuses even with errors (its
+diagnostics still observed), where the command line exits 1. A build stage1
 refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this program: ... ``
 (exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage
 and is judged as stage0 judges its own refused builds: the codes of the stages before it
 (stage0's code-to-stage table, at most through `borrowck`) are final and compared exactly, a
-mismatch failing the test with stage0's `(stopped before ...)` line; a negative test whose every
-annotated code is final is judged on them and the exit status; any other such test is `not run
-...: needs <stage> (not implemented yet)`, never passed. Every other exit 2 is a failure, judged
+mismatch failing the test with stage0's `(stopped before ...)` line; with them matched the test
+is `not run ...: needs <stage> (not implemented yet)`, never passed, even a negative test whose
+every annotated code is final (the refused stage may still report a code stage0 has). Every other exit 2 is a failure, judged
 as stage0 judges a compiler exit 2 (`compiler: <message>`, `compiler exit 2, expected N`); a
 library root has no `fn main` there, as in stage0's test pipeline. For a target stage1 builds no
 code for, all that stage1 can run runs first: an AArch64 `TARGET` test is checked and built as any

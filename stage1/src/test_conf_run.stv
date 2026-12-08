@@ -82,11 +82,11 @@ test fn a_refused_build_compares_only_final_codes() {
     let s2 = spec_of(rows(&[0u8], &[106u16], &["a.stv"], &[3u32]));
     let v2 = conf_run.judge_incomplete(&s2, mem.str_bytes("typeck"), 2, ty, &none);
     debug.assert(v2.o == conf_run.O_FAILED && lines_are(&v2.details, &["missing: error E0106 at a.stv:3", "(stopped before `typeck`, not implemented yet; these codes are final)", "compiler: `typeck` is not implemented yet for this program: x"]), "final code missing");
-    // the final codes all there, a negative test is judged on its exit status
+    // the final codes all there, the stage stage1 lacks may still add one: not run, whatever exit
     let o2 = rows(&[0u8], &[106u16], &["a.stv"], &[3u32]);
     let v2b = conf_run.judge_incomplete(&s2, mem.str_bytes("typeck"), 2, ty, &o2);
-    debug.assert(v2b.o == conf_run.O_FAILED && lines_are(&v2b.details, &["compiler exit 2, expected 1", "compiler: `typeck` is not implemented yet for this program: x"]), "negative, all final, exit 2");
-    debug.assert(conf_run.judge_incomplete(&s2, mem.str_bytes("typeck"), 1, ty, &o2).o == conf_run.O_PASSED, "negative, all final, exit 1");
+    debug.assert(v2b.o == conf_run.O_NEEDS && lines_are(&v2b.details, &["typeck"]), "negative, all final, exit 2");
+    debug.assert(conf_run.judge_incomplete(&s2, mem.str_bytes("typeck"), 1, ty, &o2).o == conf_run.O_NEEDS, "negative, all final, exit 1");
     // stopped at lowering: borrowck codes are final, an unexpected one fails
     let s3 = spec_of(harness.Observed.new());
     let o3 = rows(&[0u8], &[501u16], &["a.stv"], &[4u32]);

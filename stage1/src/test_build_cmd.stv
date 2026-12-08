@@ -479,10 +479,20 @@ test fn with_errors_a_bad_body_without_its_diagnostic_is_still_a_gap() {
     let worded = "fn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return 0;\n}\n";
     let w = run_cli("app", false, "", "", worded, &cli);
     debug.assert(w.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(w.err.as_slice()).is_none(), "worded errors: exit 1, no refusal");
-    // an item dropped for a syntax error leaves its users bad with no diagnostic, as in stage0
+    // an error outside every body leaves the unworded `twice` a gap
+    let outside = "struct Broken { a: i32 b: i32 }\nstruct P { pub x: u32, pub y: u32 }\nfn twice() -> P {\n    return P.{ x: 1, y: 2, x: 3 };\n}\nfn main() -> i32 {\n    return twice().y as% i32 - 2;\n}\n";
+    let o = run_cli("app", false, "", "", outside, &cli);
+    let so = fmt_cmd.refused_stage(o.err.as_slice());
+    debug.assert(o.code == fmt_cmd.EXIT_USAGE && so.is_some() && text.eq_str(so.unwrap().as_bytes(), "typeck"), "an error outside the body: still refused");
+    // a user of an item dropped for a syntax error is bad with no diagnostic, as in stage0, and
+    // looks the same as an unworded body: refused too
     let cascade = "struct Broken { a: i32 b: i32 }\nfn main() -> i32 {\n    let s: Broken = Broken.{ a: 1, b: 2 };\n    return 0;\n}\n";
     let k = run_cli("app", false, "", "", cascade, &cli);
-    debug.assert(k.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(k.err.as_slice()).is_none(), "an error outside every bad body: exit 1, no refusal");
+    let sk = fmt_cmd.refused_stage(k.err.as_slice());
+    debug.assert(k.code == fmt_cmd.EXIT_USAGE && sk.is_some() && text.eq_str(sk.unwrap().as_bytes(), "typeck"), "the cascade: refused");
+    cli.conformance = false;
+    let kp = run_cli("app", false, "", "", cascade, &cli);
+    debug.assert(kp.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(kp.err.as_slice()).is_none(), "check: exit 1, no refusal");
 }
 
 test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {

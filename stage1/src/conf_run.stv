@@ -297,9 +297,10 @@ pub fn release_from_args(args: &[string.String]) -> Result<bool, string.String> 
 }
 
 // The verdict of a build that stopped before `stage`, a stage stage1 lacks for this program,
-// with exit status `exit` (stage0's rule for its own refused builds): the codes of the stages
-// before it are final and compared exactly; a negative test whose every annotated code is final
-// is judged on them; any other test needs the stage.
+// with exit status `exit`: as in stage0's rule for its own refused builds, the codes of the
+// stages before it are final and compared exactly; with them matched the test needs the stage,
+// never passed (a refusal may come with errors, so stage0's verdict on a negative test whose
+// every code is final may still rest on a code of that stage).
 pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
     let mut fails = vec.Vec::<string.String>.new();
     let e = compiler_error(status);
@@ -318,14 +319,8 @@ pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[
         fails.push(f"compiler: {e}");
         return Verdict.{ o: O_FAILED, details: fails };
     }
-    if ts.negative() && exp_f.len() == ts.expected.len() {
-        if exit != fmt_cmd.EXIT_USER {
-            fails.push(f"compiler exit {exit}, expected 1");
-            fails.push(f"compiler: {e}");
-            return Verdict.{ o: O_FAILED, details: fails };
-        }
-        return Verdict.{ o: O_PASSED, details: fails };
-    }
+    // the final codes match: the stage stage1 lacks may still report a code stage0 has, even
+    // where every annotated code is final, so no exit status settles the test
     return verdict(O_NEEDS, st);
 }
 
@@ -340,9 +335,7 @@ pub fn judge_parsed_only(ts: &conf_spec.Spec, tname: &str, code: i32, status: &[
     let mut line = vec.Vec::<u8>.new();
     line.extend_from_slice(status);
     fmt_cmd.push_refusal(&mut line, "resolve", why.as_slice());
-    let v = judge_incomplete(ts, mem.str_bytes("resolve"), code, line.as_slice(), obs);
-    if v.o == O_PASSED { return verdict(O_NEEDS, string.String.from_str("resolve")); }
-    return v;
+    return judge_incomplete(ts, mem.str_bytes("resolve"), code, line.as_slice(), obs);
 }
 
 // The verdict of a test's build: exit status `code`, `status` the non-diagnostic text after the

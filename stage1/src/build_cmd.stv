@@ -301,47 +301,34 @@ fn decl_bytes(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &
     return Option.Some((f, lo, s1 + z1));
 }
 
-// Whether the type checker marked a body bad (`B_ERROR`) for an error stage1 does not word yet:
-// some bad body holds no error diagnostic of rows in its source, while every error of rows lies
-// in a bad body's source. An error elsewhere (a syntax error, an import, a signature) can leave
-// bodies bad with no diagnostic of their own, as in stage0; with no error at all any bad body
-// is unworded.
+// Whether the type checker marked a body bad (`B_ERROR`) with no error diagnostic of rows in its
+// source: stage0 reports a code there stage1 does not word yet. A body stage0 leaves silent for
+// using an error declaration (an item dropped for a syntax error, a failed import) looks the
+// same, so it counts too, whatever other errors the run has.
 fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> bool {
     let mut ef = vec.Vec::<u32>.new();
     let mut es = vec.Vec::<u32>.new();
-    let mut inside = vec.Vec::<bool>.new();
     for k in 0..rows.len() {
         let i = rows[k] as usize;
-        if d.severity(i) != 0 { continue; }
-        // an error with no place is in no body
-        if d.file.as_slice()[i] == idx.NONE { return false; }
+        if d.severity(i) != 0 || d.file.as_slice()[i] == idx.NONE { continue; }
         ef.push(d.file.as_slice()[i]);
         es.push(d.start.as_slice()[i]);
-        inside.push(false);
     }
-    let mut unworded = false;
     for k in 0..c.fx.body.len() {
         if !effects_ir.decl_has_error(c, k as% u32) { continue; }
         match decl_bytes(k, ds, tree, lx, set, toks) {
-            Option.None => { unworded = true; }
+            Option.None => { return true; }
             Option.Some(b) => {
                 let (f, lo, hi) = b;
                 let mut said = false;
                 for j in 0..ef.len() {
-                    if ef.as_slice()[j] == f && es.as_slice()[j] >= lo && es.as_slice()[j] < hi {
-                        said = true;
-                        inside.as_mut_slice()[j] = true;
-                    }
+                    if ef.as_slice()[j] == f && es.as_slice()[j] >= lo && es.as_slice()[j] < hi { said = true; }
                 }
-                if !said { unworded = true; }
+                if !said { return true; }
             }
         }
     }
-    if !unworded { return false; }
-    for j in 0..inside.len() {
-        if !inside.as_slice()[j] { return false; }
-    }
-    return true;
+    return false;
 }
 
 // Scans built/refused MIR bodies, returning first `(S_INTERNAL, S_UNSUPPORTED, S_UNKNOWN)`
