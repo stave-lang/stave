@@ -579,12 +579,7 @@ fn body_ops(prog: &Program, b: &TypedBody) -> BodyOps {
     };
     for &(lo, _, kind) in &closures {
         if kind == ClosureKind::Spawn {
-            out.ops.push((
-                spawner(lo),
-                lo,
-                SPAWN,
-                Op { kind: OpKind::Spawn, span: icx.tok_span(lo) },
-            ));
+            out.ops.push((spawner(lo), lo, SPAWN, Op { kind: OpKind::Spawn, span: icx.tok_span(lo) }));
         }
     }
     for (tok, e, kind) in intrinsics {
