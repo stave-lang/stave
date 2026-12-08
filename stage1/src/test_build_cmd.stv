@@ -864,6 +864,13 @@ test fn contract_frozen_worded() {
     }
 }
 
+// E0211 case `trait-impl`: a clause on a trait impl's method.
+test fn contract_trait_impl_worded() {
+    let src = "trait T {\n    fn size(&self) -> u32;\n}\nstruct S {}\nimpl T for S {\n    fn size(&self) -> u32 ensures(result > 0) {\n        return 1;\n    }\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let r = run_disk_as(src, false, true, false);
+    debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(r.err.as_slice(), "\"message\":\"a trait impl method cannot have contracts\",\"case\":\"trait-impl\""), "at the clause");
+}
+
 // Operands stage0 allows: a `&&mut` (no `&mut` borrow token), shared borrows of a param, of
 // `result`, and of a field, a `&mut` param read: built, and run as stage0's.
 test fn contract_operands_allowed_build() {

@@ -1,6 +1,7 @@
 // The operand rules of `requires` / `ensures` clauses stage0's checker applies once a fn body is
 // typed (E0211), over the checked bodies and the checker's facts (`tc_facts` rows); a body with a
 // report has an error.
+// - case `trait-impl`: a clause on a method of a trait impl, at the first clause's keyword;
 // - no case, at most one per clause, at its first violation in source order: a token `unsafe`,
 //   `fn`, `spawn`, an f-string, `?`, or `&` followed by `mut`; a `static` named; an intrinsic
 //   called (at its name); a call of an `unsafe` fn or method or one with a param that takes
@@ -131,6 +132,15 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds
             let cx = Cx.{ b: b, it: ds.item.as_slice()[dd], env: env, scw: [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi] };
             let mut hit = false;
             let mut open = false;
+            let par = ds.parent.as_slice()[dd];
+            if k == decls.DK_METHOD && par != NONE && ds.kind.as_slice()[par as usize] == decls.DK_IMPL && ds.flags.as_slice()[par as usize] & decls.F_TRAIT_IMPL != 0 {
+                if ps.report {
+                    let (f, s, z) = modules.tok_span(lx, set, t, tree.tok.as_slice()[cls.as_slice()[0] as usize]);
+                    d.begin(211, "trait-impl");
+                    d.end(f, s, z);
+                }
+                hit = true;
+            }
             for j in 0..cls.len() {
                 let a = clause(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, cx, cls.as_slice()[j] as usize);
                 if a == BAD { hit = true; }
