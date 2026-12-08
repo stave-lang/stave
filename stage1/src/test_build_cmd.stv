@@ -727,6 +727,46 @@ test fn inherited_glue_of_two_parts() {
     debug.assert(test_kit.has(e, "\"message\":\"`main.Two.new` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"drops\""), "the call of `Two.new`");
 }
 
+// A part's glue another fn made first has the lower node id in stage0's graph, so the drop of
+// `t` blames the other part, whose type argument the use of `Two.new` already names: one report.
+test fn inherited_glue_parts_in_node_order() {
+    let src = "import std.vec;\nstruct Two<A, B> {\n    a: vec.Vec<A>,\n    b: vec.Vec<B>,\n}\nimpl<A, B> Two<A, B> {\n    fn new() -> Two<A, B> {\n        return Two.{ a: vec.Vec::<A>.new(), b: vec.Vec::<B>.new() };\n    }\n}\nfn early() -> usize needs(avx2) {\n    let v = vec.Vec::<i32x8>.new();\n    return v.len();\n}\nfn c() -> usize needs(fma) {\n    let t = Two::<f32x8, i32x8>.new();\n    return 0;\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let r = run_disk_with(src, false, true);
+    let e = r.err.as_slice();
+    debug.assert(r.code == fmt_cmd.EXIT_USER && e0704_lines(e) == 1, "one report");
+    debug.assert(test_kit.has(e, "\"message\":\"`main.Two.new` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"drops\""), "the call of `Two.new`, case `drops`");
+}
+
+// A vector no feature holds, written where nothing holds it by value (a `size_of` argument, a
+// reference's target) in a fn with `needs`, is no reason to refuse: the program builds.
+test fn inherited_wide_type_not_held_builds() {
+    let src = "fn w() -> usize needs(avx2) {\n    let p: Option<&f32x32> = Option.None;\n    return size_of::<f32x32>();\n}\nfn b() -> usize {\n    return 128;\n}\ndispatch fn p() -> usize {\n    avx2 => w,\n    _ => b,\n}\nfn main() -> i32 {\n    return (p() - 128) as% i32;\n}\n";
+    let r = run_disk_as(src, false, true, true);
+    debug.assert(r.code == 0 && r.has_elf, "built");
+}
+
+// One caller refused next to one with a worded report: no part of the rule's lines is printed,
+// and the build is refused.
+test fn inherited_refusal_withholds_the_other_reports() {
+    let src = with_holds("fn c1(n: u32) -> usize needs(fma) requires(n > 1) {\n    return holds::<f32x8>();\n}\nfn c2() -> usize needs(fma) {\n    return holds::<i32x8>();\n}\nfn main() -> i32 {\n    return 0;\n}\n");
+    let r = run_disk_as(src.as_str(), false, true, true);
+    debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && e0704_lines(r.err.as_slice()) == 0, "refused, no E0704 line");
+}
+
+// A contract clause holding a closure, an f-string, or a `&mut` borrow (stage0's E0211, not
+// worded here) refuses the build.
+test fn contract_operand_forms_refused() {
+    let srcs = [
+        "extern \"C\" fn f(a: i32) -> i32 ensures(fn(x: i32) -> bool { return x > 0; }(result)) {\n    return a;\n}\nfn main() -> i32 {\n    return 0;\n}\n",
+        "fn f(a: i32) -> i32 requires(f\"{a}\".len() > 0) {\n    return a;\n}\nfn main() -> i32 {\n    return f(1) - 1;\n}\n",
+        "fn bump(x: &mut i32) -> bool {\n    *x = *x + 1;\n    return true;\n}\nfn f(a: i32) -> i32 ensures(bump(&mut 1i32)) {\n    return a;\n}\nfn main() -> i32 {\n    return f(0);\n}\n",
+    ];
+    for i in 0..3usize {
+        let r = run_disk_as(srcs[i], false, true, true);
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "`typeck` is not implemented yet"), "refused with exit 2, no ELF");
+    }
+}
+
 // Where stage0 rejects by a diagnostic stage1 does not word (a caller whose error state is not
 // known: a `requires` clause, a fn type with `needs` written in the body; a value the body holds
 // wider than its features), the build is refused, never built.
