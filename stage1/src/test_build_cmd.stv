@@ -532,6 +532,11 @@ fn run_disk(src: &str, effects: bool) -> build_cmd.BuildOut {
 
 // `run_disk` with the diagnostics as JSON lines when json.
 fn run_disk_with(src: &str, effects: bool, json: bool) -> build_cmd.BuildOut {
+    return run_disk_as(src, effects, json, false);
+}
+
+// `run_disk_with`, a build when is_build.
+fn run_disk_as(src: &str, effects: bool, json: bool, is_build: bool) -> build_cmd.BuildOut {
     let prefix = if files.is_file("std/core.stv") then "" else "../";
     let std_p = f"{prefix}std";
     let rt_p = f"{prefix}runtime";
@@ -544,7 +549,7 @@ fn run_disk_with(src: &str, effects: bool, json: bool) -> build_cmd.BuildOut {
     let set = source.read_all(&fl);
     let _ = io.remove_file(path.as_str());
     let _ = io.remove_dir(dir.as_str());
-    let mut cli = build_cmd.Cli.defaults(false);
+    let mut cli = build_cmd.Cli.defaults(is_build);
     cli.root = string.String.from_str(path.as_str());
     cli.effects = effects;
     cli.json = json;
@@ -615,6 +620,11 @@ test fn inherited_features_of_instances() {
     debug.assert(test_kit.has(e, "\"message\":\"`main.id` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"inherited\""), "a fn value of an instance that holds the vector");
     debug.assert(test_kit.has(e, "\"message\":\"`std.vec.Vec.new` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"drops\""), "an instance that makes a value it may drop");
     debug.assert(!test_kit.has(e, "main.first"), "an instance that only borrows the vector");
+    debug.assert(e0704_lines(e) == 2, "one report per use in `c1`, the drop of `Vec` stands with `Vec.new`; none in `c2`");
+}
+
+// The number of E0704 lines in JSON output e.
+fn e0704_lines(e: &[u8]) -> usize {
     let mut n: usize = 0;
     let mut i: usize = 0;
     while i + 6 <= e.len() {
@@ -622,5 +632,47 @@ test fn inherited_features_of_instances() {
         if w.eq(mem.str_bytes("E0704\"")) { n = n + 1; }
         i = i + 1;
     }
-    debug.assert(n == 2, "one report per use in `c1`, the drop of `Vec` stands with `Vec.new`; none in `c2`");
+    return n;
+}
+
+// Generic `holds`, whose instance at a vector holds it by value, then rest.
+fn with_holds(rest: &str) -> string.String {
+    let mut s = string.String.from_str("fn holds<T>() -> usize {\n    let o: Option<T> = Option.None;\n    return 1;\n}\n");
+    s.push_str(rest);
+    return s;
+}
+
+// A body with the checker's E0702 at a written type has no edges in stage0's graph: no E0704 of
+// the instances it reaches.
+test fn inherited_not_from_a_body_with_an_error() {
+    let src = with_holds("fn c() -> usize {\n    return holds::<f32x8>();\n}\nfn main() -> i32 {\n    return 0;\n}\n");
+    let r = run_disk_with(src.as_str(), false, true);
+    let e = r.err.as_slice();
+    debug.assert(r.code == fmt_cmd.EXIT_USER && test_kit.has(e, "\"code\":\"E0702\""), "the written `f32x8` is too wide");
+    debug.assert(e0704_lines(e) == 0, "no E0704 for the instance the body reaches");
+}
+
+// A glue with two parts that pass features on blames the last part first (stage0's walk), and
+// the use of `Two.new` stands apart from the drop of its value (another type argument).
+test fn inherited_glue_of_two_parts() {
+    let src = "import std.vec;\nstruct Two<A, B> {\n    a: vec.Vec<A>,\n    b: vec.Vec<B>,\n}\nimpl<A, B> Two<A, B> {\n    fn new() -> Two<A, B> {\n        return Two.{ a: vec.Vec::<A>.new(), b: vec.Vec::<B>.new() };\n    }\n}\nfn c() -> usize needs(fma) {\n    let t = Two::<f32x8, i32x8>.new();\n    return t.a.len();\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let r = run_disk_with(src, false, true);
+    let e = r.err.as_slice();
+    debug.assert(r.code == fmt_cmd.EXIT_USER && e0704_lines(e) == 2, "two reports");
+    debug.assert(test_kit.has(e, "\"message\":\"`std.vec.Vec.drop` at type argument `i32x8` needs `avx2`, which the caller does not have\",\"case\":\"inherited\""), "the drop of `t` blames the second part's `Vec.drop`");
+    debug.assert(test_kit.has(e, "\"message\":\"`main.Two.new` at type argument `f32x8` needs `avx2`, which the caller does not have\",\"case\":\"drops\""), "the call of `Two.new`");
+}
+
+// Where stage0 rejects by a diagnostic stage1 does not word (a caller whose error state is not
+// known: a `requires` clause, a fn type with `needs` written in the body; a value the body holds
+// wider than its features), the build is refused, never built.
+test fn inherited_refused_where_not_worded() {
+    let req = with_holds("fn c(n: u32) -> usize needs(fma) requires(n > 0) {\n    return holds::<f32x8>();\n}\nfn main() -> i32 {\n    return 0;\n}\n");
+    let fnty = with_holds("fn w(x: u32) -> u32 needs(fma) {\n    return x;\n}\nfn c() -> usize needs(fma) {\n    let g: fn(u32) -> u32 needs(fma) = w;\n    return holds::<f32x8>() + g(1) as usize;\n}\nfn main() -> i32 {\n    return 0;\n}\n");
+    let held = "fn none<T>() -> Option<T> {\n    return Option.None;\n}\nfn cnt<T>(o: Option<T>) -> usize {\n    return if o.is_some() then 1 else 0;\n}\nfn c() -> usize needs(fma) {\n    return cnt::<f32x8>(none::<f32x8>());\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let srcs = [req.as_str(), fnty.as_str(), held];
+    for i in 0..3usize {
+        let r = run_disk_as(srcs[i], false, true, true);
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "`typeck` is not implemented yet"), "refused with exit 2, no ELF");
+    }
 }
