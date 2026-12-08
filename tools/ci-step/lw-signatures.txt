@@ -815,12 +815,13 @@ lw_simd.stv: pub fn vec_cast(&mut self, x: &lw.In, tok: u32, kind: u8, v: u64, r
 lw_simd.stv: pub fn vec_compare(&mut self, x: &lw.In, tok: u32, op: u16, a: u64, b: u64, ot: u32, rt: u32)
 lw_simd.stv: pub fn vec_unop(&mut self, x: &lw.In, tok: u32, op: u16, v: u64, t: u32)
 lw_simd.stv: pub fn vop(&mut self, x: &lw.In, tok: u32, v: u16, t: u32, args: &[u64]) -> u64
-lw_stack.stv: pub fn attach_from_lower(m: &mut model.Module, lo: &lw.Lower, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, kn: &lw_known.Known, has_run: bool, run_stack: u64)
-lw_stack.stv: pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, kn: &lw_known.Known, fn_nodes: &ragged.Ragged<u32>, has_run: bool, run_stack: u64)
+lw_stack.stv: pub fn attach_from_lower(m: &mut model.Module, lo: &lw.Lower, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, kn: &lw_known.Known, has_run: bool, run_stack: u64)
+lw_stack.stv: pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, kn: &lw_known.Known, fn_nodes: &ragged.Ragged<u32>, has_run: bool, run_stack: u64)
 lw_stack.stv: pub fn collect_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragged.Ragged<u32>
 lw_stack.stv: pub fn extend_and_permute_nodes(fn_nodes: &ragged.Ragged<u32>, removal: &witness.Removal, remap: &[u32]) -> ragged.Ragged<u32>
 lw_stack.stv: pub fn extend_unchecked(m: &model.Module, fn_nodes: &ragged.Ragged<u32>) -> ragged.Ragged<u32>
 lw_stack.stv: pub fn permute_fn_nodes(fn_nodes: &ragged.Ragged<u32>, remap: &[u32]) -> ragged.Ragged<u32>
+lw_stack.stv: pub fn section_ids(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, fn_nodes: &ragged.Ragged<u32>) -> vec.Vec<u32>
 lw_static.stv: pub fn static_image(&mut self, x: &lw.In, m: &mut model.Module, d: u32) -> bool
 lw_sub.stv: pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.Graph, nodes: &[u32], sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, mr: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64) -> SubLower
 lw_sub.stv: pub fn node_has_body(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, x86: bool) -> bool

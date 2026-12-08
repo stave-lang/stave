@@ -22,11 +22,7 @@ ib_dir="$OUT/irbuild"
 rm -rf "$ib_dir"
 mkdir -p "$ib_dir/extras" "$ib_dir/run" "$ib_dir/probes" "$ib_dir/probes/def/sub"
 
-STAGE1="$OUT/stage1"
-"$S0" build "$ROOT/stage1" -o "$STAGE1" > "$ib_dir/stage1-build.log" 2>&1 || {
-  cat "$ib_dir/stage1-build.log"
-  exit 1
-}
+be_stage1
 
 ib_t0=$(date +%s)
 {
@@ -61,11 +57,11 @@ IB_S0="$S0" IB_S1="$STAGE1" IB_EDIR="$ib_dir/extras" xargs -P "$(nproc)" -L 1 sh
 {
   corpus_texts x86_64-linux debug ir | sed 's/^/debug /'
   corpus_texts x86_64-linux release opt | sed 's/^/release /'
-  find "$ib_dir/extras" -name 'debug.lir' -o -name 'rel.lir' | sort | sed 's/^/lowered /'
-  find "$ib_dir/extras" -name 'rel.checked.ir' | sort | sed 's/^/rchecked /'
-  find "$ib_dir/extras" \( -name 'emit.debug.ir' -o -name 'emit.rel.ir' -o -name 'emit.opt.ir' \) | sort | sed 's/^/stack /'
-  find "$ROOT/tools/ci-step/be-gate/x64mod-texts/accept" -name '*.ir' | sort | sed 's/^/accept /'
-  find "$ROOT/tools/ci-step/be-gate/x64mod-texts/refuse" -name '*.ir' | sort | sed 's/^/refuse /'
+  find "$ib_dir/extras" -name 'debug.lir' -o -name 'rel.lir' | LC_ALL=C sort | sed 's/^/lowered /'
+  find "$ib_dir/extras" -name 'rel.checked.ir' | LC_ALL=C sort | sed 's/^/rchecked /'
+  find "$ib_dir/extras" \( -name 'emit.debug.ir' -o -name 'emit.rel.ir' -o -name 'emit.opt.ir' \) | LC_ALL=C sort | sed 's/^/stack /'
+  find "$ROOT/tools/ci-step/be-gate/x64mod-texts/accept" -name '*.ir' | LC_ALL=C sort | sed 's/^/accept /'
+  find "$ROOT/tools/ci-step/be-gate/x64mod-texts/refuse" -name '*.ir' | LC_ALL=C sort | sed 's/^/refuse /'
 } | awk '{ print NR, $0 }' > "$ib_dir/inputs.txt"
 
 ib_t1=$(date +%s)

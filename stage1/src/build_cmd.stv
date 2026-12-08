@@ -70,6 +70,8 @@ import unsafety;
 import ir.bytes;
 import ir.canon;
 import ir.model;
+import ir.print;
+import prims.ragged;
 import std.env;
 import std.idx;
 import std.io;
@@ -95,10 +97,13 @@ pub const D_DIAGS: u32 = dump.D_DIAGS;
 
 const USAGE: &str = "usage: stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]\n";
 
+// `emit` (with `is_build`): `stage1 ir emit`, a build that stops at the checked module and keeps
+// it, stack section attached, as the emit-form IR text in place of the ELF image.
 pub struct Cli {
     pub is_build: bool,
     // `stage1 test`: lowered with every `test fn` a root, built per test by the harness
     pub tests: bool,
+    pub emit: bool,
     pub help: bool,
     pub release: bool,
     pub root: string.String,
@@ -112,7 +117,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0 };
+        return Cli.{ is_build: is_build, tests: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0 };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -124,6 +129,7 @@ impl Cli {
     }
 }
 
+// `elf`: the artifact, the ELF image or (`emit`) the emit-form IR text; `has_elf` only on success.
 pub struct BuildOut {
     pub code: i32,
     pub err: vec.Vec<u8>,
@@ -423,12 +429,24 @@ fn lower_and_emit(
         return;
     }
     let mut fn_nodes = lw_stack.collect_fn_nodes(&lo, &module, cg);
-    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, cli.is_build || cli.tests || cli.wants(D_OPT), ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, ir_err);
+    let run_opt = (cli.is_build && !cli.emit) || cli.tests || cli.wants(D_OPT);
+    let rc = ir_build.promote_and_opt(&cli.root, &mut module, &mut fn_nodes, cli.release, run_opt, ir_cmd.full_pass, cli.wants(D_LIR), lir_out, cli.wants(D_IR), ir_out, cli.wants(D_OPT), opt_out, ir_err);
     if rc != fmt_cmd.EXIT_OK {
         *ir_err_code = rc;
         return;
     }
     if !cli.is_build && !cli.tests { return; }
+    if cli.emit {
+        stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, x86, has_run, run_stack);
+        let t = print.print(&module);
+        if !ir_build.verify_final(&module, t.as_slice(), false, ir_err) {
+            *ir_err_code = fmt_cmd.EXIT_BUG;
+            return;
+        }
+        *has_elf = true;
+        *elf_bytes = t;
+        return;
+    }
     if !x86 {
         let tn = cli.target.as_str();
         let s = f"stage1: `codegen` is not implemented yet for this program: target `{tn}` is not supported for codegen by stage1\n";
@@ -449,8 +467,7 @@ fn lower_and_emit(
         }
         Result.Ok(op) => {
             *out_path = op;
-            let ce = cg_ext.build_ext(cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo.bk);
-            lw_stack.attach_stack(&mut module, cg, &ce, ds, &kn, &fn_nodes, has_run, run_stack);
+            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, x86, has_run, run_stack);
             match ir_build.emit_and_link(&module, ir_err) {
                 Result.Ok(eb) => {
                     *has_elf = true;
@@ -460,6 +477,31 @@ fn lower_and_emit(
             }
         }
     }
+}
+
+// Attaches the stack section to `module`, the one place it is made: `ir emit` prints it, the
+// build's stack bound reads it.
+fn stack_section(
+    module: &mut model.Module,
+    fn_nodes: &ragged.Ragged<u32>,
+    cg: &callgraph.Graph,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    toks: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    c: &tc_rows.Typeck,
+    lo: &lw.Lower,
+    kn: &lw_known.Known,
+    x86: bool,
+    has_run: bool,
+    run_stack: u64,
+) {
+    let ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, toks, cut, tree, c, &lo.bk);
+    lw_stack.attach_stack(module, cg, &ce, ds, sg, x86, kn, fn_nodes, has_run, run_stack);
 }
 
 // Resolves exit status after rendering diagnostics (`3 > 1 > 2`), appending non-diagnostic
@@ -788,35 +830,47 @@ pub fn run() -> i32 {
         io.print(USAGE);
         return fmt_cmd.EXIT_OK;
     }
+    match compile(&cli) {
+        Result.Err(code) => { return code; }
+        Result.Ok(res) => {
+            if res.code != fmt_cmd.EXIT_OK { return res.code; }
+            if res.has_elf {
+                match io.write_file_atomic(res.out_path.as_str(), res.elf.as_slice(), 493) {
+                    Result.Ok(_) => {}
+                    Result.Err(e) => {
+                        let msg = fmt_cmd.os_message(e);
+                        let outp = res.out_path.as_str();
+                        io.eprint(f"stage1: cannot write {outp}: {msg}\n");
+                        return fmt_cmd.EXIT_USAGE;
+                    }
+                }
+            }
+            return fmt_cmd.EXIT_OK;
+        }
+    }
+}
+
+// Runs command line `cli` (`build`, `check`, or `ir emit`): the target, root, and library checks
+// (a failed one is a usage error, its exit status the `Err`), then the pipeline, whose stderr text
+// is written before this returns.
+pub fn compile(cli: &Cli) -> Result<BuildOut, i32> {
     let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
     match loops_cmd.target_of(cli.target.as_str()) {
         Option.Some(t) => { target = t; }
         Option.None => {
             let t = cli.target.as_str();
-            return usage(f"target {t} is not supported by stage1");
+            return Result.Err(usage(f"target {t} is not supported by stage1"));
         }
     }
     match loops_cmd.check_root(cli.root.as_str()) {
         Result.Ok(_) => {}
-        Result.Err(m) => { return usage(m.as_str()); }
+        Result.Err(m) => { return Result.Err(usage(m.as_str())); }
     }
-    let mut res = BuildOut.{ code: fmt_cmd.EXIT_OK, err: vec.Vec::<u8>.new(), has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
-    match build_root(&cli, &target) {
-        Result.Ok(r) => { res = r; }
-        Result.Err(m) => { return usage(m.as_str()); }
-    }
-    let _ = io.write_all(2, res.err.as_slice());
-    if res.code != fmt_cmd.EXIT_OK { return res.code; }
-    if res.has_elf {
-        match io.write_file_atomic(res.out_path.as_str(), res.elf.as_slice(), 493) {
-            Result.Ok(_) => {}
-            Result.Err(e) => {
-                let msg = fmt_cmd.os_message(e);
-                let outp = res.out_path.as_str();
-                io.eprint(f"stage1: cannot write {outp}: {msg}\n");
-                return fmt_cmd.EXIT_USAGE;
-            }
+    match build_root(cli, &target) {
+        Result.Ok(res) => {
+            let _ = io.write_all(2, res.err.as_slice());
+            return Result.Ok(res);
         }
+        Result.Err(m) => { return Result.Err(usage(m.as_str())); }
     }
-    return fmt_cmd.EXIT_OK;
 }

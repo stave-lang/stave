@@ -117,6 +117,31 @@ failure). The gate `tools/ci-step/run.sh stage1-be-gate irbuild` holds `stage1 i
 ir build`'s exit status and ELF bytes byte for byte across `lowered`, `checked`, and `opt` inputs,
 and `tools/ci-step/run.sh stage1-opt-gate` builds `stage1-fast` with it.
 
+**`stage1 ir emit [ROOT] [--release] [--target T] [-o FILE]`** (the stage1 binary's emit verb, run
+directly; `stave ir emit` stays stage0's): [cli.md](cli.md) `stave ir emit` over stage1's
+pipeline. ROOT (default `.`) is compiled as `stage1 build` compiles it, with its diagnostics,
+refusals, and exit codes (`E0108` without `main`, exit 2 for a library root or a program stage1
+does not lower yet), through the removal of proven checks; no release pass runs (`--release` sets
+the mode). The module, the one `build` goes on to compile, is printed at level `checked` in the
+emit form ([checked-ir.md](checked-ir.md) "Levels and forms"), its stack section the one `build`
+attaches (`lw_stack`), to FILE (created or truncated) or stdout. A run that does not exit 0
+prints no text and writes no FILE. The command line is stage0's for `ir emit`: `--release`,
+`--target T`, `-o FILE`, each at most once; another flag of stage0's is `` `stave ir` does not take
+FLAG ``, any other `unknown flag`, a second ROOT `unexpected argument`, all exit 2, messages
+prefixed `stage1:`. The targets are those of `stage1 build`; an `aarch64-*` target is lowered as
+`stage1 check` lowers it (no code is generated). The gate `tools/ci-step/run.sh stage1-be-gate
+stack` compares the text with `stave ir emit`'s per corpus root and target in debug, and in release
+for every fourth root in the corpus order (paths in byte order, whatever the locale): byte for
+byte, and apart the gate form and the stack section. It fails on a gate-form difference; on a stack
+section whose `node` lines are not numbered 0, 1, .. or whose `edge` ends or `nodes` row entries
+name no node; on a `runstack` / `truncated` line or a sequence of `nodes` keys (in fn order) unlike
+stage0's; and on a stack section from which `stave ir build` does not build the bytes it builds
+from stage0's text. Each of the last two admits a capped list of known jobs, and a listed job that
+became equal or is not compared fails. A program stage0 compiles that stage1 refuses because the
+IR verifier rejects its lowered module fails, and the count of other exit-2 jobs is exact. The gate
+also runs the roots stage0 rejects that stage1 accepts or does not lower
+(`be-gate/emit-rejects.txt`, capped) and fails when a root's set of statuses other than 1 changes.
+
 **`stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]`**
 (the stage1 binary's package and single-file compiler drivers, run directly; `PATH` defaults to
 `.`): runs package/source discovery (reading `$STAVE_STD_DIR` or adjacent `std/` and `runtime/`),
@@ -134,7 +159,9 @@ reports the diagnostics it has and suppresses `lir`, `ir`, `opt`; `build` exits 
 `lir`, `ir`, `opt` with `--release`, `diags`) after emitting rendered diagnostics; `ir` and `opt`
 omit the `stack` section, unavailable/suppressed files are removed, and an unsuppressed unrun stage
 reports exit 2. `check` dumping no stage past `lir` stops at canonical `lowered` IR. For
-`build` (and `check` dumping `ir` or `opt`): verifies `lowered` IR, promotes via proven-check removal
+`build` (and `check` dumping `ir` or `opt`): verifies `lowered` IR (a module the verifier
+rejects is refused, not built: exit 2, `` stage1: `lower` is not implemented yet
+for this program: IR verifier: MSG ``), promotes via proven-check removal
 (`bfindings.remove_proven_checks` with `whole = true`, updating `fn_nodes` for `@<inst>.u` clones
 and canonical order), verifies `checked` IR, runs full `--release` passes + post-opt bounds audit
 (`ir_cmd.full_pass` + `baudit`), refuses `aarch64-*` codegen targets after dumps/IR passes
@@ -146,7 +173,7 @@ invalid default output names without `-o` (exit 2); `check` skips codegen and al
 targets and libraries, rejecting `-o` (exit 2). CLI accepts a trailing bare `--` (while `-- ARGS`
 remains exit 2), prints `run \`stage1 --help\` for usage` on usage errors, and uses exit codes:
 0 ok, 1 diagnostic errors, 2 CLI usage / I/O / refusal, 3 internal compiler error (`d.bad`,
-borrowck convergence failure, `mir.S_INTERNAL`, lowering fault, verifier/audit or
+borrowck convergence failure, `mir.S_INTERNAL`, lowering fault, post-removal verifier/audit or
 backend/link failure). The self-host gate `tools/ci-step/run.sh stage1-selfhost-gate` builds
 `stage1_0` -> `stage1_1` -> `stage1_2` in both debug and `--release` modes (`timeout 1800`) and
 requires byte identity `cmp -s stage1_1 stage1_2`, matching stage0 dumps and runtime output plus

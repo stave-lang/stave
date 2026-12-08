@@ -210,7 +210,7 @@ fi
 
 # Behaviour.
 CONF="$ROOT/tests/conformance"
-find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | sort > "$OUT/pkgs.txt"
+find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | LC_ALL=C sort > "$OUT/pkgs.txt"
 : > "$OUT/skips.txt"
 : > "$OUT/list.txt"
 # todo KIND SRC ANNOTATED_FILE WANT: one program, or a skip with its reason.
@@ -236,7 +236,7 @@ todo() {
   done
 }
 QEMU=$(command -v qemu-aarch64 || true)
-find "$CONF" -name '*.stv' | sort | while read -r f; do
+find "$CONF" -name '*.stv' | LC_ALL=C sort | while read -r f; do
   # a file of a package is that package's, not a program of its own
   if awk -v f="$f" '{ if (index(f, $0 "/") == 1) found = 1 } END { exit !found }' "$OUT/pkgs.txt"; then continue; fi
   w=$(sed -n 's|^//~ STDOUT ||p' "$f" | head -1)

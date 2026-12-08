@@ -7,15 +7,16 @@
 # corpus_roots DIR: the roots, one per line (stage1 last). DIR gets `pkgs.txt`, the packages found.
 corpus_roots() {
   _conf="$ROOT/tests/conformance"
-  find "$_conf" -name stave.toml | sed 's|/stave.toml$||' | sort > "$1/pkgs.txt"
+  find "$_conf" -name stave.toml | sed 's|/stave.toml$||' | LC_ALL=C sort > "$1/pkgs.txt"
   # a package nested in another one is that package's path dependency, not a root
   awk '{ inside = 0; for (i = 1; i <= n; i++) if (index($0, roots[i] "/") == 1) { inside = 1; break }
          if (!inside) { print; roots[++n] = $0 } }' "$1/pkgs.txt"
-  find "$_conf" -name '*.stv' | sort | awk -v pk="$1/pkgs.txt" '
+  find "$_conf" -name '*.stv' | LC_ALL=C sort | awk -v pk="$1/pkgs.txt" '
     BEGIN { while ((getline p < pk) > 0) pkgs[++n] = p }
     { inside = 0; for (i = 1; i <= n; i++) if (index($0, pkgs[i] "/") == 1) { inside = 1; break }
       if (!inside) print }'
-  for _b in "$ROOT"/bench/kernels/* "$ROOT"/bench/simd/*; do
+  # byte order whatever the locale: the order numbers the roots (stack.sh samples by that number)
+  for _b in $(printf '%s\n' "$ROOT"/bench/kernels/* "$ROOT"/bench/simd/* | LC_ALL=C sort); do
     if [ -f "$_b/stave.toml" ] || { [ -f "$_b" ] && [ "${_b%.stv}" != "$_b" ]; }; then echo "$_b"; fi
   done
   echo "$ROOT/stage1"

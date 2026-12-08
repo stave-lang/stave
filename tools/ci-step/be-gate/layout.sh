@@ -43,7 +43,7 @@ for lay_t in $TARGETS; do
   corpus_texts "$lay_t" debug ir >> "$lay_dir/texts.txt"
   corpus_texts "$lay_t" release opt >> "$lay_dir/texts.txt"
 done
-find "$lay_fixed" -name '*.ir' | sort > "$lay_dir/fixed.txt"
+find "$lay_fixed" -name '*.ir' | LC_ALL=C sort > "$lay_dir/fixed.txt"
 cat "$lay_dir/texts.txt" "$lay_dir/fixed.txt" > "$lay_dir/inputs.txt"
 while read -r lay_f; do
   lay_b="${lay_f%.*}"

@@ -18,7 +18,8 @@
 # S0 (stage0's `stave`), BETOOL (the built tool), TARGETS, `fail` (set it to 1 to fail the gate).
 # `corpus_texts TARGET MODE LEVEL` lists the corpus texts (`MODE` debug|release, `LEVEL` ir|opt),
 # the non-empty ones, sorted. It prints one line `stage1-be-gate: UNIT: N compared, M equal` (or
-# the unit's own counts) and prints each difference.
+# the unit's own counts) and prints each difference. `be_stage1` builds the stage1 binary as
+# $STAGE1 (once per run).
 #
 # Units: obj layout plan stack x64enc x64vex x64evex x64mod x64fn irbuild. The corpus is made only when a named unit
 # reads it (every unit but those in NO_CORPUS). The units of the code generator share
@@ -71,9 +72,20 @@ mkdir -p "$OUT"
 "$S0" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 
 fail=0
+# be_stage1: builds `stage1` with stage0 as $STAGE1, once per run (units `irbuild` and `stack`).
+STAGE1="$OUT/stage1"
+be_stage1_built=0
+be_stage1() {
+  if [ "$be_stage1_built" = 1 ]; then return 0; fi
+  "$S0" build "$ROOT/stage1" -o "$STAGE1" > "$OUT/stage1-build.log" 2>&1 || {
+    cat "$OUT/stage1-build.log"
+    exit 1
+  }
+  be_stage1_built=1
+}
 # corpus_texts TARGET MODE LEVEL
 corpus_texts() {
-  find "$OUT/w" -path "*/$1-$2/$3.txt" -size +0 | sort
+  find "$OUT/w" -path "*/$1-$2/$3.txt" -size +0 | LC_ALL=C sort
 }
 need_corpus=0
 for u in $run_units; do

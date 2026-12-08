@@ -13,6 +13,7 @@ import lw;
 import lw_job_st;
 import lw_known;
 import lw_sub;
+import sigs;
 import ir.model;
 import ir.umap;
 import ir.witness;
@@ -325,9 +326,74 @@ fn map_edge_kind(ek: u8) -> u8 {
     return model.EDGE_CALL;
 }
 
-// Attaches the IR stack section (`stack` lines and `F_ALTSTACK` fn flags) to `m`.
-pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, kn: &lw_known.Known, fn_nodes: &ragged.Ragged<u32>, has_run: bool, run_stack: u64) {
+const B_INTRINSIC: u8 = 1;
+const B_IMPORT: u8 = 2;
+const B_FOREIGN: u8 = 3;
+
+// Node u of `cg` as a fn without a body of its own in this build, 0 for any other node: an
+// `extern "stave-intrinsic"` fn (B_INTRINSIC), another imported fn (B_IMPORT), or a fn needing
+// another architecture's features (B_FOREIGN; `x86`: the target's), which is not compiled.
+fn bodiless(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, u: usize) -> u8 {
+    if cg.kind.as_slice()[u] != callgraph.NK_FN { return 0; }
+    let d = cg.decl.as_slice()[u];
+    if d == NONE || (d as usize) >= ds.decls() || (d as usize) >= sg.sflags.len() || (d as usize) >= sg.feats.len() { return 0; }
+    let du = d as usize;
+    if ds.flags.as_slice()[du] & decls.F_EXTERN_IMPORT != 0 {
+        return if sg.sflags.as_slice()[du] & sigs.SF_ABI_INTRINSIC != 0 then B_INTRINSIC else B_IMPORT;
+    }
+    return if sigs.built_on(sg.feats.as_slice()[du], x86) then 0 else B_FOREIGN;
+}
+
+// Per node of `cg`, its number in the stack section, NONE for a node the section leaves out; the
+// others keep their order. A fn without a body of its own (`bodiless`) is a node only where a
+// body names it, as a callee or a fn value, in an arm a constant condition never runs too; a call
+// of an intrinsic names nothing (code generation expands it in place). Named means here: the
+// module holds a fn for it (`fn_nodes`: lowering declares each fn a body names), or, for an import,
+// a node the section keeps has an edge to it. A closure or `spawn` body of a fn needing another
+// architecture's features is no node (that fn has no body).
+pub fn section_ids(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, fn_nodes: &ragged.Ragged<u32>) -> vec.Vec<u32> {
     let nn = cg.nodes();
+    let mut kind = vec.Vec::<u8>.with_capacity(nn);
+    for u in 0..nn {
+        let up = cg.up.as_slice()[u];
+        let b = bodiless(cg, ds, sg, x86, u);
+        let in_foreign = up != NONE && (up as usize) < nn && bodiless(cg, ds, sg, x86, up as usize) == B_FOREIGN;
+        kind.push(if in_foreign then B_FOREIGN else b);
+    }
+    let mut named = col.filled(nn, false);
+    for f in 0..fn_nodes.rows() {
+        let r = fn_nodes.row(f);
+        for i in 0..r.len() {
+            if (r[i] as usize) < nn && cg.kind.as_slice()[r[i] as usize] == callgraph.NK_FN { named.as_mut_slice()[r[i] as usize] = true; }
+        }
+    }
+    for u in 0..nn {
+        if kind.as_slice()[u] != 0 { continue; }
+        for ei in cg.lo.as_slice()[u] as usize..cg.lo.as_slice()[u + 1] as usize {
+            let v = cg.to.as_slice()[ei] as usize;
+            if v < nn && kind.as_slice()[v] == B_IMPORT { named.as_mut_slice()[v] = true; }
+        }
+    }
+    let mut ids = vec.Vec::<u32>.with_capacity(nn);
+    let mut k: u32 = 0;
+    for u in 0..nn {
+        let b = kind.as_slice()[u];
+        let closure_out = b == B_FOREIGN && cg.kind.as_slice()[u] != callgraph.NK_FN;
+        if b != 0 && (closure_out || !named.as_slice()[u]) {
+            ids.push(NONE);
+        } else {
+            ids.push(k);
+            k = k + 1;
+        }
+    }
+    return ids;
+}
+
+// Attaches the IR stack section (`stack` lines and `F_ALTSTACK` fn flags) to `m`, its node
+// numbers those of `section_ids` (`x86`: the target is x86-64, else AArch64).
+pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, kn: &lw_known.Known, fn_nodes: &ragged.Ragged<u32>, has_run: bool, run_stack: u64) {
+    let nn = cg.nodes();
+    let ids = section_ids(cg, ds, sg, x86, fn_nodes);
     m.has_stack = true;
     m.has_runstack = has_run;
     m.runstack = if has_run then run_stack else 0u64;
@@ -335,6 +401,7 @@ pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgEx
 
     m.node_rec.clear();
     for u in 0..nn {
+        if ids.as_slice()[u] == NONE { continue; }
         let mut is_rec = false;
         if cg.kind.as_slice()[u] == callgraph.NK_FN {
             let d = cg.decl.as_slice()[u];
@@ -344,6 +411,7 @@ pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgEx
         }
         m.node_rec.push(is_rec);
     }
+    let ns = m.node_rec.len();
 
     let mut live = umap.Map.new();
     for i in 0..ce.calls.len() {
@@ -360,13 +428,13 @@ pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgEx
         let b = cg.lo.as_slice()[u + 1] as usize;
         for ei in a..b {
             let v = cg.to.as_slice()[ei];
-            if (v as usize) >= nn { continue; }
+            if (v as usize) >= nn || ids.as_slice()[u] == NONE || ids.as_slice()[v as usize] == NONE { continue; }
             let ek = if ei < ce.e_kind.len() then ce.e_kind.as_slice()[ei] else cg_ext.EK_CALL;
             // Non-generic `callgraph` keeps edges inside dead constant-`if` arms; `ce.calls` omits them.
             if has_const && (ek == cg_ext.EK_CALL || ek == cg_ext.EK_DISPATCH || ek == cg_ext.EK_INDIRECT) {
                 if live.get(search.pair(un, v)) == NONE { continue; }
             }
-            pairs.push(search.pair(un, v));
+            pairs.push(search.pair(ids.as_slice()[u], ids.as_slice()[v as usize]));
             kinds.push(map_edge_kind(ek));
         }
     }
@@ -392,8 +460,11 @@ pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgEx
     let mut row = vec.Vec::<u32>.new();
     for f in 0..nf {
         row.clear();
-        row.extend_from_slice(ext.row(f));
-        normalize_nodes(&mut row, nn);
+        let r = ext.row(f);
+        for i in 0..r.len() {
+            row.push(if (r[i] as usize) < nn then ids.as_slice()[r[i] as usize] else NONE);
+        }
+        normalize_nodes(&mut row, ns);
         out_nodes.push_row(row.as_slice());
     }
     m.fn_nodes = out_nodes;
@@ -416,7 +487,7 @@ pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgEx
 }
 
 // Collects `fn_nodes` from `lo` and attaches the stack section to `m`.
-pub fn attach_from_lower(m: &mut model.Module, lo: &lw.Lower, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, kn: &lw_known.Known, has_run: bool, run_stack: u64) {
+pub fn attach_from_lower(m: &mut model.Module, lo: &lw.Lower, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, kn: &lw_known.Known, has_run: bool, run_stack: u64) {
     let fn_nodes = collect_fn_nodes(lo, m, cg);
-    attach_stack(m, cg, ce, ds, kn, &fn_nodes, has_run, run_stack);
+    attach_stack(m, cg, ce, ds, sg, x86, kn, &fn_nodes, has_run, run_stack);
 }
