@@ -848,6 +848,14 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         let was = st.drops.drop_of.as_slice()[h as usize];
         st.drops.drop_of.as_mut_slice()[h as usize] = if was == NONE then n as% u32 else TWO;
     }
+    // a generic impl's `drop` has no node: a type with one resolves every instance's impl, also
+    // when a plain impl of another instance has a node
+    for d in 0..nd {
+        if drop_tr == NONE || ds.kind.as_slice()[d] != decls.DK_IMPL || ds.impl_trait.as_slice()[d] != drop_tr { continue; }
+        let h = ds.impl_head.as_slice()[d];
+        let (_, own) = x.gens(d as% u32);
+        if h != NONE && own > 0 { st.drops.drop_of.as_mut_slice()[h as usize] = TWO; }
+    }
     if !cg_drops.std_drops_plain(ds, sg, &x.ix, drop_tr) { g.unknown(W_STD); }
     // the target rows of each decl, in token order
     let nr = tc.fx.rows();
@@ -1016,8 +1024,8 @@ fn drop_inst(x: &In, g: &mut Graph, st: &mut St, ty: u32) -> u32 {
 }
 
 // The node of the `drop` method of the user `Drop` impl user type ty is an instance of, for a
-// type whose impl has no node of its own (`DropSt.drop_of`): a generic impl's instance for ty's
-// arguments, or of two impls of one type the one ty is an instance of. NONE when not known.
+// type with a generic impl or two impls (`DropSt.drop_of`): a generic impl's instance for ty's
+// arguments, or a plain impl's node. NONE when not known.
 fn user_drop_inst(x: &In, g: &mut Graph, st: &mut St, ty: u32) -> u32 {
     let mut out = vec.Vec::<u32>.new();
     let m = inst.drop_method_of(&x.ix, &x.sg.cx.tab, &mut st.ix, ty, PK_USER, &mut out);

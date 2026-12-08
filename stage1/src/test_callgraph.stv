@@ -650,6 +650,21 @@ test fn generic_drop_cycle() {
     debug.assert(t.fx == recursion.FX_STOP, "two impls for instances of one type: the glue calls the one its type is an instance of");
 }
 
+const MIXED_GENERIC_CYCLE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\nimpl Drop for W<u8> {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nimpl<T> Drop for W<(T, u16)> {\n    fn drop(&mut self) {\n        if self.k > 0 { mk(self.k - 1); }\n    }\n}\nfn mk(k: u32) {\n    let c = W::<(u32, u16)>.{ g: (1u32, 2u16), k: k };\n}\nfn main() {\n    let a = W::<u8>.{ g: 1u8, k: 0u32 };\n    mk(2u32);\n}\n";
+
+const MIXED_PLAIN_CYCLE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\nimpl Drop for W<u8> {\n    fn drop(&mut self) {\n        if self.k > 0 { mk(self.k - 1); }\n    }\n}\nimpl<T> Drop for W<(T, u16)> {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nfn mk(k: u32) {\n    let c = W::<u8>.{ g: 1u8, k: k };\n}\nfn main() {\n    let a = W::<(u32, u16)>.{ g: (1u32, 2u16), k: 0u32 };\n    mk(2u32);\n}\n";
+
+const MIXED_NO_CYCLE: &str = "struct W<T> {\n    g: T,\n    k: u32,\n}\nimpl Drop for W<u8> {\n    fn drop(&mut self) {\n        mk(self.k);\n    }\n}\nimpl<T> Drop for W<(T, u16)> {\n    fn drop(&mut self) {\n        let j = self.k;\n    }\n}\nfn mk(k: u32) {\n    let c = W::<(u32, u16)>.{ g: (1u32, 2u16), k: k };\n}\nfn main() {\n    let a = W::<u8>.{ g: 1u8, k: 1u32 };\n}\n";
+
+test fn mixed_drop_impls() {
+    let r = run_all(MIXED_GENERIC_CYCLE);
+    debug.assert(r.d.len() == 0 && r.fx == recursion.FX_STOP, "a plain impl next to a generic one: the generic impl's instance glue calls its own `drop`, the cycle through it is in the graph");
+    let s = run_all(MIXED_PLAIN_CYCLE);
+    debug.assert(s.d.len() == 0 && s.fx == recursion.FX_STOP, "the cycle through the plain impl's `drop` is in the graph");
+    let t = run_all(MIXED_NO_CYCLE);
+    debug.assert(t.d.len() == 0 && t.fx == recursion.FX_REPORT, "the generic impl's instance glue does not call the plain impl's `drop`: no cycle, the effect codes are reported");
+}
+
 test fn partial_graph_answers() {
     let r = run_all(GENERIC_STRUCT);
     debug.assert(!r.g.whole && r.fx == recursion.FX_STOP, "a graph that answers nothing with an unmarked fn's cycle: stage0 surely reports it, no effect code");
