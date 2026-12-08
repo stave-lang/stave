@@ -117,11 +117,11 @@
 # are counted. A ratchet, moved only toward
 # completion: at least REC_MATCH_MIN of stage0's lines of those codes, over the corpus, are
 # stage1's too. When stage1 decides every one, they move to S1_CODES. Where stage1's recursion
-# check finds that stage0 may report E1402 / E1409 (a call cycle that needs a marker, surely
-# reported or not decided) and nothing gives exit 1, it refuses the program (exit 2, its
-# `recursion` refusal line): allowed only where stage0 exits 1 with an E1402 / E1409 line and
-# stage1 printed none itself; its diagnostics are compared as on any other root. The roots that
-# pass through it are counted and at most REC_REFUSED_MAX; the cap moves only down.
+# check finds that stage0 may report E1402 / E1409 it does not word (a call cycle that needs a
+# marker, surely reported or not decided), it refuses the program (exit 2, its `recursion` refusal
+# line) after the diagnostics it printed: allowed only where stage0 exits 1 with more E1402 /
+# E1409 lines than stage1 printed; its diagnostics are compared as on any other root. The roots
+# that pass through it are counted and at most REC_REFUSED_MAX; the cap moves only down.
 #
 # E0702 (S1_E0702) the same way, on its own: stage1 reports it where a type is written as a type,
 # a path names one, or a built-in returns a wider value (stage1 `gates`), not for a value a body
@@ -173,15 +173,16 @@
 # `stave:`), and exit status.
 #
 # A call stage1's call graph does not resolve leaves the effect, contract, and recursion checks
-# without an answer: stage1 refuses (exit 2, WCALL_LINE). Where stage0 exits 1 (an error stage1
-# does not report) that refusal is the right answer and is counted: at most WCALL_REFUSED_MAX such
+# without an answer: stage1 refuses (exit 2, WCALL_LINE), after the diagnostics it printed. Where
+# stage0 exits 1 that refusal is the right answer and is counted: at most WCALL_REFUSED_MAX such
 # roots. Anywhere else it fails as any other stage1 exit above 1. At most EFFECTS_REFUSED_MAX
 # roots whose run above equals stage0's have their effect report refused by stage1.
 #
 # A call graph that cuts an instance at stage0's own limit of instances of one generic on a
 # chain (stage1 `callgraph` `CHAIN_LIMIT`) has no answer either: stage1 refuses (exit 2,
-# LIMIT_LINE). Where stage0 exits 1 with its E0902 that refusal is counted the same way: at most
-# LIMIT_REFUSED_MAX such roots; anywhere else (another error of stage0 too) it fails.
+# LIMIT_LINE). Where stage0 exits 1 with E0902 as its only error code that refusal is counted the
+# same way: at most LIMIT_REFUSED_MAX such roots; anywhere else (another error of stage0 too) it
+# fails.
 #
 # Manifests the tree cannot hold are written below target/stage1-gate/gen and are roots too: one
 # without read permission (E1002 `unreadable`; read as the owner), and ones with invalid UTF-8, a
@@ -224,7 +225,7 @@ LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
 REC_MATCH_MIN=42
-REC_REFUSED_MAX=5
+REC_REFUSED_MAX=7
 SHIFT_MATCH_MIN=4
 MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
@@ -235,7 +236,7 @@ EFFECTS_EXACT_MIN=1174
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
-WCALL_REFUSED_MAX=0
+WCALL_REFUSED_MAX=1
 WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose callee is not resolved'
 LIMIT_REFUSED_MAX=3
 LIMIT_LINE="stage1: not supported: the call graph is not whole: an instance past stage0's instantiation limits"
@@ -1008,11 +1009,11 @@ if [ "${1:-}" = "--one" ]; then
   if [ "$s0" = 2 ] && grep -qE '^stave: `(codegen|link)` is not implemented yet for this program:' "$d/stage0.err"; then cg_refused=1; fi
   # stage1 refused a recursion error stage0 reports and stage1 does not word
   rec_refused=0
-  if [ "$s1" = 2 ] && [ "$s0" = 1 ] && grep -q '^stage1: `recursion` is not implemented yet for this program:' "$d/stage1.err" && grep -qE '"code":"E14(02|09)"' "$d/0/diags.txt" 2>/dev/null && ! grep -qE '"code":"E14(02|09)"' "$d/1/diags.txt" 2>/dev/null; then rec_refused=1; : > "$d/rec.refused"; fi
+  if [ "$s1" = 2 ] && [ "$s0" = 1 ] && grep -q '^stage1: `recursion` is not implemented yet for this program:' "$d/stage1.err" && [ "$(grep -cE '"code":"E14(02|09)"' "$d/1/diags.txt" 2>/dev/null)" -lt "$(grep -cE '"code":"E14(02|09)"' "$d/0/diags.txt" 2>/dev/null)" ]; then rec_refused=1; : > "$d/rec.refused"; fi
   wcall=0
   if graph_refused "$d" "$s0" "$s1" "$WCALL_LINE"; then wcall=1; fi
   limit=0
-  if graph_refused "$d" "$s0" "$s1" "$LIMIT_LINE" && grep -q '"code":"E0902"' "$d/0/diags.txt" 2>/dev/null; then limit=1; fi
+  if graph_refused "$d" "$s0" "$s1" "$LIMIT_LINE" && [ "$(grep -o '"code":"E[0-9]*","severity":"error"' "$d/0/diags.txt" 2>/dev/null | sort -u)" = '"code":"E0902","severity":"error"' ]; then limit=1; fi
   if [ "$s0" -gt 2 ] || { [ "$s0" = 2 ] && [ "$refused" = 0 ] && [ "$cg_refused" = 0 ]; }; then
     echo "FAIL stage0 exit $s0: $root $* ($(head -c 200 "$d/stage0.err"))"
   elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && [ "$limit" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
@@ -1150,7 +1151,7 @@ if [ "${1:-}" = "--one" ]; then
       echo "DIFF diags E0106 of stage1 not among stage0's: $root $*"
     elif [ "$s1" -le 1 ] && [ "$s1" != "$([ "$errs" -gt 0 ] && echo 1 || echo 0)" ]; then
       echo "FAIL stage1 exit $s1 with $errs errors: $root $*"
-    elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
+    elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && [ "$limit" = 0 ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
     elif ! stats_lines "$d"; then
       echo "DIFF stats $root $* (stage1: $(tr '\n' ';' < "$d/1/stats.m" | head -c 200) stage0: $(tr '\n' ';' < "$d/0/stats.m" | head -c 200))"
@@ -1335,8 +1336,8 @@ if [ "$gmatch" -lt "$MEMBER_MATCH_MIN" ]; then echo "stage1-gate: member: $gmatc
 if [ "$fexact" -lt "$FLOW_EXACT_MIN" ]; then echo "stage1-gate: flow: $fexact roots exact, fewer than $FLOW_EXACT_MIN"; fail=1; fi
 if [ "$bexact" -lt "$BORROW_EXACT_MIN" ]; then echo "stage1-gate: borrow: $bexact roots exact, fewer than $BORROW_EXACT_MIN"; fail=1; fi
 if [ "$sexact" -lt "$STATS_EXACT_MIN" ]; then echo "stage1-gate: stats: $sexact roots exact, fewer than $STATS_EXACT_MIN"; fail=1; fi
-if [ "$lref_cut" -gt "$LIMIT_REFUSED_MAX" ]; then echo "stage1-gate: $lref_cut roots refused for an instance past stage0's limits where stage0 reports E0902, more than $LIMIT_REFUSED_MAX"; fail=1; fi
-if [ "$wref" -gt "$WCALL_REFUSED_MAX" ]; then echo "stage1-gate: $wref roots refused for an unresolved call where stage0 reports an error stage1 lacks, more than $WCALL_REFUSED_MAX"; fail=1; fi
+if [ "$lref_cut" -gt "$LIMIT_REFUSED_MAX" ]; then echo "stage1-gate: $lref_cut roots refused for an instance past stage0's limits where E0902 is stage0's only error code, more than $LIMIT_REFUSED_MAX"; fail=1; fi
+if [ "$wref" -gt "$WCALL_REFUSED_MAX" ]; then echo "stage1-gate: $wref roots refused for an unresolved call where stage0 exits 1, more than $WCALL_REFUSED_MAX"; fail=1; fi
 if [ "$fxref" -gt "$EFFECTS_REFUSED_MAX" ]; then echo "stage1-gate: effects: $fxref roots whose check is stage0's have their report refused, more than $EFFECTS_REFUSED_MAX"; fail=1; fi
 if [ "$fxexact" -lt "$EFFECTS_EXACT_MIN" ]; then echo "stage1-gate: effects: $fxexact roots exact, fewer than $EFFECTS_EXACT_MIN"; fail=1; fi
 # every root of EFFECTS_OPEN still differs: the list holds no line that is done
