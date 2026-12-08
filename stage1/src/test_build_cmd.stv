@@ -359,7 +359,7 @@ fn gate_form(t: &[u8]) -> vec.Vec<u8> {
 }
 
 fn bad_emit(xs: &[&str], msg_part: &str) {
-    let args = arg_vec(xs);
+    let args = test_kit.arg_vec(xs);
     match ir_emit.parse_args(args.as_slice(), 2) {
         Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), msg_part), m.as_str()); }
         Result.Ok(_) => { debug.assert(false, f"expected ir emit CLI error `{msg_part}`".as_str()); }
@@ -367,13 +367,13 @@ fn bad_emit(xs: &[&str], msg_part: &str) {
 }
 
 test fn ir_emit_cli_takes_stage0_flags_only() {
-    let a0 = arg_vec(&["emit"]);
+    let a0 = test_kit.arg_vec(&["emit"]);
     let c0 = ir_emit.parse_args(a0.as_slice(), 2).unwrap();
     debug.assert(c0.is_build && c0.emit && !c0.release && c0.out.is_none() && text.eq_str(c0.root.as_bytes(), ".") && text.eq_str(c0.target.as_bytes(), "x86_64-linux") && c0.dumps == 0 && !c0.json, "ir emit defaults");
-    let a1 = arg_vec(&["emit", "pkg", "--release", "--target=aarch64-linux", "-o", "out.ir", "--"]);
+    let a1 = test_kit.arg_vec(&["emit", "pkg", "--release", "--target=aarch64-linux", "-o", "out.ir", "--"]);
     let mut c1 = ir_emit.parse_args(a1.as_slice(), 2).unwrap();
     debug.assert(c1.emit && c1.release && text.eq_str(c1.root.as_bytes(), "pkg") && text.eq_str(c1.target.as_bytes(), "aarch64-linux") && text.eq_str(take(&mut c1.out).as_bytes(), "out.ir"), "ir emit flags parsed");
-    let a2 = arg_vec(&["emit", "-h", "--bogus"]);
+    let a2 = test_kit.arg_vec(&["emit", "-h", "--bogus"]);
     debug.assert(ir_emit.parse_args(a2.as_slice(), 2).unwrap().help, "-h sets help");
     let mut bad_utf8 = vec.Vec::<Option<string.String>>.new();
     bad_utf8.push(Option.Some(string.String.from_str("emit")));
