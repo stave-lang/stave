@@ -2885,7 +2885,14 @@ fn arr_len(tab: &types.Table, t: u32) -> u64 {
 
 fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, n: usize, u: u32, want: u32, targs: u32) -> u32 {
     if u == NONE {
-        ev.fail(CV_FAIL);
+        // a built-in type named alone is no const (an unresolved name has its own error)
+        let a = tree.tok.as_slice()[n];
+        let s = nm.tok_str.as_slice()[a as usize];
+        if tree.tok_end.as_slice()[n] == a + 1 && s != NONE && ds.is_prim.as_slice()[s as usize] && !cx.uses.unresolved(ev.it, (n - ev.base) as% u32) {
+            ev.form(cx, tree, n, W_NON_CONST);
+        } else {
+            ev.fail(CV_FAIL);
+        }
         return NONE;
     }
     let tag = cx.uses.tag.as_slice()[u as usize];
@@ -3515,7 +3522,12 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             p = close + 1;
             continue;
         }
-        ev.fail(CV_FAIL);
+        // `?` on a value the steps reached is no const form
+        if tok_k == terminals.T_QUESTION {
+            ev.form(cx, tree, g, W_NON_CONST);
+        } else {
+            ev.fail(CV_FAIL);
+        }
         return (NONE, 0, 0);
     }
     if cur == NONE {
@@ -4727,7 +4739,11 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
         if bad != NONE {
             // stage0's E0206 at the operator (a user type's operator is a call, E0904; the error
             // type's was reported where it was made)
-            if cx.dfr.code == 0 && !is_err(&cx.tab, bt) && cx.tab.tag_of(bt) != types.TK_ADT { cx.dfr = Defer.{ code: EV_NO_OP, it: ev.it, lo: bad, hi: bad, ty: bt, x: NONE, y: 0 }; }
+            if cx.dfr.code == 0 && !is_err(&cx.tab, bt) {
+                let adt = cx.tab.tag_of(bt) == types.TK_ADT;
+                let (lo, hi) = if adt then (tree.tok.as_slice()[row], tree.tok_end.as_slice()[row] - 1) else (bad, bad);
+                cx.dfr = Defer.{ code: if adt then EV_FORM else EV_NO_OP, it: ev.it, lo: lo, hi: hi, ty: if adt then NONE else bt, x: if adt then W_CALL else NONE, y: 0 };
+            }
             ev.fail(CV_FAIL);
             return false;
         }

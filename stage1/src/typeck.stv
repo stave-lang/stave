@@ -164,6 +164,8 @@ impl tc_rows.Typeck {
         self.dc_row.clear();
         self.dc_ty.clear();
         self.dc_vec.clear();
+        self.rc_row.clear();
+        self.rc_dfr.clear();
         self.sh_row.clear();
         self.sh_ty.clear();
         self.pats.truncate(1);
@@ -275,8 +277,33 @@ impl tc_rows.Typeck {
                 }
             }
         }
+        if !(self.tq.pending && !self.tq.last) { self.count_ends(sg, tree, d); }
         self.silent_adt_types(sg, ds, lo, g);
         self.fx.keep_binds(d, self.binds.as_slice(), self.cargs.as_slice());
+    }
+
+    // An `[e; n]` count without a value: the evaluation's deferred diagnostic, unless the check
+    // reported a diagnostic inside the count or met a form where stage0 may report one there;
+    // the body has an error either way.
+    fn count_ends(&mut self, sg: &mut sigs.Sigs, tree: &ast.Ast, d: u32) {
+        for j in 0..self.rc_row.len() {
+            let c = self.rc_row.as_slice()[j] as usize;
+            let df = self.rc_dfr.as_slice()[j];
+            let lo = tree.tok.as_slice()[c];
+            let hi = tree.tok_end.as_slice()[c];
+            let mut typed = !self.fx.is_silent(d, self.pass);
+            for i in 0..self.dg.len() {
+                if !typed { break; }
+                if self.dg.d.as_slice()[i] != d || self.dg.pass.as_slice()[i] != self.pass { continue; }
+                let dlo = self.dg.lo.as_slice()[i];
+                let dn = self.dg.n.as_slice()[i];
+                let at = if dlo != NONE then dlo else if dn != NONE then tree.tok.as_slice()[dn as usize] else NONE;
+                if at == NONE || (at >= lo && at < hi) { typed = false; }
+            }
+            if typed { sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y); }
+            let o = self.fx.body.as_slice()[d as usize];
+            self.fx.body.as_mut_slice()[d as usize] = o | tc_facts.B_ERROR;
+        }
     }
 
     // Marks the body `stage0_only` when any type or type alias reached by its nodes,
@@ -910,7 +937,13 @@ impl tc_rows.Typeck {
             let us = sg.cx.tab.usize_t();
             self.coerce(&sg.cx.tab, cnt, us, NONE);
             // a count stage1 does not evaluate, or one stage0 rejects, is not modeled
+            sg.cx.dfr = consteval.no_defer();
+            let rep0 = sg.cx.rep.len();
             let (gk, gx, gy) = consteval.eval_u64(&mut sg.cx, tree, t, nm, set, cut, ds, self.it, cnt, us, self.sc, true);
+            if gk == types.GA_ERROR && sg.cx.rep.len() == rep0 && sg.cx.dfr.code != 0 {
+                self.rc_row.push(cnt as% u32);
+                self.rc_dfr.push(sg.cx.dfr);
+            }
             if et == NONE { return self.err(); }
             if et == UNK || gk == types.GA_ERROR { return UNK; }
             return array_ty(&mut sg.cx.tab, et, gk, gx, gy);
@@ -2325,6 +2358,8 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         dc_row: vec.Vec::<u32>.new(),
         dc_ty: vec.Vec::<u32>.new(),
         dc_vec: vec.Vec::<u32>.new(),
+        rc_row: vec.Vec::<u32>.new(),
+        rc_dfr: vec.Vec::<consteval.Defer>.new(),
         sh_row: vec.Vec::<u32>.new(),
         sh_ty: vec.Vec::<u32>.new(),
         tq: tc_traits.new(sg, ds, fl, md, nm),
@@ -2428,7 +2463,7 @@ impl tc_rows.Typeck {
             let ty = sg.cx.ty.as_slice()[d];
             let quiet = self.init_quiet.as_slice()[d] && fl & tc_facts.B_UNKNOWN == 0 && ty != ERR && (dk == decls.DK_STATIC || plain_ty(&sg.cx.tab, ty, true));
             let lossy = df.code == consteval.EV_LOSSY && !stepped[d] && plain_init(&sg.cx.tab, ds, tree, t, self.nty.as_slice(), fl, d, ty);
-            if df.code == consteval.EV_DATA_SIZE || lossy || (quiet && df.code == consteval.EV_SHIFT) {
+            if df.code == consteval.EV_DATA_SIZE || lossy || (quiet && (df.code == consteval.EV_SHIFT || df.code == consteval.EV_FORM)) {
                 sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
             }
             self.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR;

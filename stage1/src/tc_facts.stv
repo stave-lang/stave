@@ -319,6 +319,12 @@ impl Facts {
         self.co.as_mut_slice()[e] = o | C_REBORROW;
     }
 
+    // Whether check pass `pass` of body d met such a form (`silent`) so far.
+    pub fn is_silent(&self, d: u32, pass: u32) -> bool {
+        let n = self.su_d.len();
+        return n > 0 && self.su_d.as_slice()[n - 1] == d && self.su_pass.as_slice()[n - 1] == pass;
+    }
+
     // Check pass of body d met a form where stage0 may report a code this stage does not.
     pub fn silent(&mut self, d: u32, pass: u32) {
         let n = self.su_d.len();

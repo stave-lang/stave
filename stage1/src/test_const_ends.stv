@@ -17,7 +17,7 @@ import std.debug;
 import std.mem;
 import std.vec;
 
-const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub unsafe(\"sent\") trait Send {}\npub unsafe(\"shared\") trait Sync {}\n";
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub unsafe(\"sent\") trait Send {}\npub unsafe(\"shared\") trait Sync {}\npub trait Add {\n    fn add(self, rhs: Self) -> Self;\n}\n";
 
 pub fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     let mut k = test_kit.kit();
@@ -70,4 +70,36 @@ test fn a_const_of_a_struct_type_is_not_decided() {
     let (d, tc, o) = run("struct S { pub a: u8, pub b: u32 }\nstatic A: S = S.{ a: 0, b: 1 << (20 + 20) };\nconst B: S = S.{ a: 0, b: 1 << (30 + 30) };\nfn main() {}\n");
     debug.assert(d.len() == 1 && d.code.as_slice()[0] == 205 && d.start.as_slice()[0] == o.at(0, "(20 + 20)", 0), "E0205 for the static only: a const's struct type may have drop glue");
     debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B"), "both initializers have an error");
+}
+
+// The diagnostics of d whose message is `text`.
+fn with_message(d: &diag.Diags, text: &str) -> usize {
+    let mut n: usize = 0;
+    let mut m = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        m.clear();
+        d.message(i, &mut m);
+        if m.as_slice().eq(mem.str_bytes(text)) { n = n + 1; }
+    }
+    return n;
+}
+
+test fn deferred_forms_of_initializers() {
+    let (d, tc, o) = run("struct P { pub x: u32 }\nimpl Copy for P {}\nimpl P {\n    pub fn get(&self) -> u32 { return self.x; }\n}\nimpl Add for P {\n    fn add(self, rhs: Self) -> Self { return P.{ x: self.x + rhs.x }; }\n}\nconst A: u32 = P.{ x: 1 }.get();\nstatic B: P = P.{ x: 1 } + P.{ x: 2 };\nconst O: Option<u32> = Option.Some(1u32);\nconst C: u32 = O?;\nconst D: u32 = u32;\nconst E: u32 = if true then 1 else P.{ x: 1 }.get();\nfn main() {}\n");
+    debug.assert(with_message(&d, "const-expr contains a call") == 3, "a method call, a user operator, one in an arm not taken");
+    debug.assert(with_message(&d, "const-expr contains a non-const item") == 2 && with_message(&d, "`u32` is not a value") == 1, "`?` at its chain; a built-in type: E0201 and E0904");
+    debug.assert(d.len() == 6, "nothing else");
+    let mut at_b = false;
+    for i in 0..d.len() {
+        if d.start.as_slice()[i] == o.at(0, "P.{ x: 1 } + P", 0) && d.code.as_slice()[i] == 904 { at_b = true; }
+    }
+    debug.assert(at_b, "a user operator at its expression");
+    debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B") && has_error(&tc, &o, "C") && has_error(&tc, &o, "E"), "each has an error");
+}
+
+test fn a_repeat_count_of_a_type_param() {
+    let (d, tc, o) = run("fn f<T>() -> usize {\n    let a = [0u8; size_of::<T>()];\n    return a.len();\n}\nfn g<T>() -> usize {\n    let b = [0u8; align_of::<T>() + true];\n    return b.len();\n}\nfn main() {}\n");
+    debug.assert(with_message(&d, "`size_of::<T>()` depends on a type parameter: it has no value where the const-expr is checked") == 1, "the count's deferred E0904");
+    debug.assert(d.len() == 2 && d.code.as_slice()[0] != d.code.as_slice()[1], "none where the checker reported inside the count");
+    debug.assert(has_error(&tc, &o, "f") && has_error(&tc, &o, "g"), "both bodies have an error");
 }

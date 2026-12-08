@@ -188,6 +188,10 @@ pub struct Typeck {
     pub dc_row: vec.Vec<u32>,
     pub dc_ty: vec.Vec<u32>,
     pub dc_vec: vec.Vec<u32>,
+    // The `[e; n]` counts of the body whose evaluation failed without a report: the count row and
+    // the evaluation's deferred diagnostic (`typeck.count_ends`).
+    pub rc_row: vec.Vec<u32>,
+    pub rc_dfr: vec.Vec<consteval.Defer>,
     // the amount row of each shift step of the body and the type (or literal group) it shifts
     // there (`tc_shift`), decided when the body's check ends
     pub sh_row: vec.Vec<u32>,

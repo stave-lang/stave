@@ -3460,7 +3460,7 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
     if st == consteval.CV_LAYOUT {
         sg.cx.hits = sg.cx.hits + 1;
     }
-    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && (sg.cx.dfr.code == consteval.EV_DATA_SIZE || sg.cx.dfr.code == consteval.EV_LOSSY || sg.cx.dfr.code == consteval.EV_SHIFT) then sg.cx.dfr else consteval.no_defer();
+    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && (sg.cx.dfr.code == consteval.EV_DATA_SIZE || sg.cx.dfr.code == consteval.EV_LOSSY || sg.cx.dfr.code == consteval.EV_SHIFT || sg.cx.dfr.code == consteval.EV_FORM) then sg.cx.dfr else consteval.no_defer();
     let c = &mut sg.cx.consts;
     c.state.as_mut_slice()[du] = st;
     c.neg.as_mut_slice()[du] = neg;
