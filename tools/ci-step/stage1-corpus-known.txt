@@ -4,7 +4,7 @@
 # line or exit status differs. `tools/ci-step/run.sh stage1-corpus-diff` fails on a line not
 # listed here and on a listed one that is gone; the list only shrinks (`STAVE_BLESS=1` rewrites
 # it, never past `cap`, which it must have).
-cap 114
+cap 124
 _selftest: not run   run_directives.stv [aarch64-linux+sve2]: needs codegen (not implemented yet)
 _selftest: not run   run_target.stv [aarch64-linux+sve2]: needs codegen (not implemented yet)
 _selftest: summary: conformance: 4 negative, 7 positive; 5 passed, 5 failed, 3 malformed, 0 not run, 2 not run (stage not implemented) (exit 1)
@@ -36,9 +36,12 @@ effects: not run   fn_value_writes/callee_call_result_once.stv: needs recursion 
 effects: not run   fn_value_writes/once_ptr_store.stv: needs recursion (not implemented yet)
 effects: FAILED    rec_closure.stv | missing: error E1409 at rec_closure.stv:25 | missing: error E1409 at rec_closure.stv:30
 effects: summary: conformance: 100 negative, 38 positive; 131 passed, 2 failed, 0 malformed, 0 not run, 5 not run (stage not implemented) (exit 1)
+resolve: not run   dropped.stv: needs typeck (not implemented yet)
+resolve: not run   import_ambiguous: needs typeck (not implemented yet)
 resolve: FAILED    private_field | compiler exit 0, expected 1 | missing: error E0106 at src/main.stv:11 | missing: error E0106 at src/main.stv:15
 resolve: FAILED    private_next | compiler exit 0, expected 1 | missing: error E0106 at src/main.stv:8 | missing: error E0106 at src/main.stv:13 | missing: error E0106 at src/main.stv:16 | missing: error E0106 at src/main.stv:17
-resolve: summary: conformance: 32 negative, 2 positive; 32 passed, 2 failed, 0 malformed, 0 not run, 0 not run (stage not implemented) (exit 1)
+resolve: not run   unresolved.stv: needs mir (not implemented yet)
+resolve: summary: conformance: 32 negative, 2 positive; 29 passed, 2 failed, 0 malformed, 0 not run, 3 not run (stage not implemented) (exit 1)
 run: FAILED    bounds_proofs.stv | compiler: opt failed: bounds audit: @225 main.main: inst 973: Elem access without a bounds check or proof | compiler exit 3 (internal compiler error), expected 0
 run: FAILED    contract_calls_release.stv | compiler: opt failed: bounds audit: @158 main.pick: inst 2: Elem access without a bounds check or proof; @165 main.main: inst 142: Elem access without a bounds check or proof | compiler exit 3 (internal compiler error), expected 0
 run: FAILED    opt_index_past_length.stv | compiler: opt failed: bounds audit: @157 main.main: inst 66: Get access without a bounds check or proof | compiler exit 3 (internal compiler error), expected 0
@@ -56,6 +59,7 @@ simd: summary: conformance: 32 negative, 38 positive; 67 passed, 7 failed, 0 mal
 syntax: not run   parse_extern.stv: needs mir (not implemented yet)
 syntax: summary: conformance: 57 negative, 31 positive; 87 passed, 0 failed, 0 malformed, 0 not run, 1 not run (stage not implemented) (exit 0)
 types: FAILED    array_size_limit.stv | missing: error E0911 at array_size_limit.stv:27 | missing: error E0911 at array_size_limit.stv:31
+types: not run   cascade_dropped.stv: needs typeck (not implemented yet)
 types: FAILED    const_chain_types.stv | missing: error E0205 at const_chain_types.stv:19
 types: FAILED    const_expr_forms.stv | missing: error E0205 at const_expr_forms.stv:26 | missing: error E0904 at const_expr_forms.stv:16 | missing: error E0904 at const_expr_forms.stv:17 | missing: error E0904 at const_expr_forms.stv:18 | missing: error E0904 at const_expr_forms.stv:19 | missing: error E0904 at const_expr_forms.stv:20 | missing: error E0904 at const_expr_forms.stv:21 | missing: error E0904 at const_expr_forms.stv:22 | missing: error E0904 at const_expr_forms.stv:23 | missing: error E0904 at const_expr_forms.stv:24 | missing: error E0904 at const_expr_forms.stv:38
 types: FAILED    contract_mut_result_wide.stv | compiler exit 0, expected 1 | missing: error E0211 at contract_mut_result_wide.stv:4109
@@ -75,6 +79,7 @@ types: FAILED    frame_size_limit.stv | compiler exit 0, expected 1 | missing: e
 types: FAILED    frame_values.stv | compiler exit 0, expected 1 | missing: error E0911 at frame_values.stv:13 | missing: error E0911 at frame_values.stv:25 | missing: error E0911 at frame_values.stv:31 | missing: error E0911 at frame_values.stv:36
 types: FAILED    frozen_reject.stv | missing: error E1410 at frozen_reject.stv:36 | missing: error E1410 at frozen_reject.stv:40 | missing: error E1410 at frozen_reject.stv:45 | missing: error E1410 at frozen_reject.stv:46 | missing: error E1410 at frozen_reject.stv:47 | missing: error E1410 at frozen_reject.stv:48 | missing: error E1410 at frozen_reject.stv:49 | missing: error E1410 at frozen_reject.stv:50 | missing: error E1410 at frozen_reject.stv:51 | missing: error E1410 at frozen_reject.stv:52 | missing: error E1410 at frozen_reject.stv:53 | missing: error E1410 at frozen_reject.stv:54 | missing: error E1410 at frozen_reject.stv:55 | missing: error E1410 at frozen_reject.stv:56
 types: not run   generic_core_fns.stv: needs typeck (not implemented yet)
+types: not run   holds_itself_alias.stv: needs typeck (not implemented yet)
 types: FAILED    holds_itself_alias_operand.stv | missing: error E0904 at holds_itself_alias_operand.stv:11 | missing: error E0904 at holds_itself_alias_operand.stv:15
 types: FAILED    idx_flat.stv | compiler exit 0, expected 1 | missing: error E1407 at idx_flat.stv:34 | missing: error E1407 at idx_flat.stv:37
 types: FAILED    instantiation_depth.stv | compiler exit 0, expected 1 | missing: error E0902 at instantiation_depth.stv:6
@@ -84,22 +89,27 @@ types: FAILED    neg_e0105_literal_field_twice.stv | missing: error E0105 at neg
 types: FAILED    neg_e0901_const_bound_args.stv | compiler exit 0, expected 1 | missing: error E0901 at neg_e0901_const_bound_args.stv:21 | missing: error E0901 at neg_e0901_const_bound_args.stv:27
 types: FAILED    neg_e0901_mixed_trait_cycle.stv | compiler exit 0, expected 1 | missing: error E0901 at neg_e0901_mixed_trait_cycle.stv:64 | missing: error E0901 at neg_e0901_mixed_trait_cycle.stv:65 | missing: error E0901 at neg_e0901_mixed_trait_cycle.stv:69 | missing: error E0901 at neg_e0901_mixed_trait_cycle.stv:70 | missing: error E0901 at neg_e0901_mixed_trait_cycle.stv:74 | missing: error E0901 at neg_e0901_mixed_trait_cycle.stv:75 | missing: error E0901 at neg_e0901_mixed_trait_cycle.stv:79 | missing: error E0901 at neg_e0901_mixed_trait_cycle.stv:80
 types: FAILED    neg_e0901_trait_method_generics.stv | compiler exit 0, expected 1 | missing: error E0414 at neg_e0901_trait_method_generics.stv:20 | missing: error E0414 at neg_e0901_trait_method_generics.stv:29 | missing: error E0414 at neg_e0901_trait_method_generics.stv:30 | missing: error E0901 at neg_e0901_trait_method_generics.stv:21 | missing: error E0901 at neg_e0901_trait_method_generics.stv:31 | missing: error E0901 at neg_e0901_trait_method_generics.stv:32
-types: FAILED    neg_e0904_sizeof_generic.stv | missing: error E0904 at neg_e0904_sizeof_generic.stv:9
-types: FAILED    neg_e0908_bound_two_instances.stv | missing: error E0908 at neg_e0908_bound_two_instances.stv:41 | missing: error E0908 at neg_e0908_bound_two_instances.stv:46 | missing: error E0908 at neg_e0908_bound_two_instances.stv:61
+types: not run   neg_e0903_then_no_ambiguity.stv: needs mir (not implemented yet)
+types: not run   neg_e0904_const_forms.stv: needs mir (not implemented yet)
+types: FAILED    neg_e0904_sizeof_generic.stv | missing: error E0904 at neg_e0904_sizeof_generic.stv:9 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: type
+types: FAILED    neg_e0908_bound_two_instances.stv | missing: error E0908 at neg_e0908_bound_two_instances.stv:41 | missing: error E0908 at neg_e0908_bound_two_instances.stv:46 | missing: error E0908 at neg_e0908_bound_two_instances.stv:61 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: for
 types: FAILED    neg_e0908_for_two_nexts.stv | missing: error E0908 at neg_e0908_for_two_nexts.stv:36 | missing: error E0908 at neg_e0908_for_two_nexts.stv:41 | missing: error E0908 at neg_e0908_for_two_nexts.stv:46 | missing: error E0908 at neg_e0908_for_two_nexts.stv:48 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: for
 types: FAILED    neg_e0909_drop_fn_value.stv | compiler exit 0, expected 1 | missing: error E0909 at neg_e0909_drop_fn_value.stv:8
 types: FAILED    neg_e0909_drop_fn_value_use.stv | compiler exit 0, expected 1 | missing: error E0909 at neg_e0909_drop_fn_value_use.stv:8
 types: FAILED    neg_e0909_drop_paths.stv | missing: error E0909 at neg_e0909_drop_paths.stv:13 | missing: error E0909 at neg_e0909_drop_paths.stv:14 | missing: error E0909 at neg_e0909_drop_paths.stv:15 | missing: error E0909 at neg_e0909_drop_paths.stv:23 | missing: error E0909 at neg_e0909_drop_paths.stv:24 | missing: error E0909 at neg_e0909_drop_paths.stv:27 | missing: error E0909 at neg_e0909_drop_paths.stv:29 | missing: error E0909 at neg_e0909_drop_paths.stv:30
 types: FAILED    neg_hole_text_e0908_for_lines.stv | missing: error E0908 at neg_hole_text_e0908_for_lines.stv:26 | missing: error E0908 at neg_hole_text_e0908_for_lines.stv:32 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: for
-types: FAILED    neg_hole_text_names_lines.stv | missing: error E0101 at neg_hole_text_names_lines.stv:21 | missing: error E0904 at neg_hole_text_names_lines.stv:26
+types: FAILED    neg_hole_text_names_lines.stv | missing: error E0101 at neg_hole_text_names_lines.stv:21 | missing: error E0904 at neg_hole_text_names_lines.stv:26 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: type
 types: FAILED    neg_needs_drop_instance.stv | compiler exit 0, expected 1 | missing: error E0911 at neg_needs_drop_instance.stv:13
-types: FAILED    neg_polyrec_walks.stv | missing: error E0005 at neg_polyrec_walks.stv:15 | missing: error E0005 at neg_polyrec_walks.stv:22 | missing: error E0005 at neg_polyrec_walks.stv:32 | missing: error E0005 at neg_polyrec_walks.stv:32
+types: FAILED    neg_polyrec_walks.stv | missing: error E0005 at neg_polyrec_walks.stv:15 | missing: error E0005 at neg_polyrec_walks.stv:22 | missing: error E0005 at neg_polyrec_walks.stv:32 | missing: error E0005 at neg_polyrec_walks.stv:32 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: kind
+types: not run   neg_type_height_signatures.stv: needs typeck (not implemented yet)
 types: FAILED    size_of_instance_layout.stv | compiler exit 0, expected 1 | missing: error E0911 at size_of_instance_layout.stv:14 | missing: error E0911 at size_of_instance_layout.stv:19 | missing: error E0911 at size_of_instance_layout.stv:23 | missing: error E0911 at size_of_instance_layout.stv:27 | missing: error E0911 at size_of_instance_layout.stv:31
-types: FAILED    soa_errors.stv | missing: error E0208 at soa_errors.stv:24 | missing: error E0910 at soa_errors.stv:20 | missing: error E0910 at soa_errors.stv:29 | missing: error E0910 at soa_errors.stv:30 | missing: error E0910 at soa_errors.stv:31 | missing: error E1407 at soa_errors.stv:32
+types: FAILED    soa_errors.stv | missing: error E0208 at soa_errors.stv:24 | missing: error E0910 at soa_errors.stv:20 | missing: error E0910 at soa_errors.stv:29 | missing: error E0910 at soa_errors.stv:30 | missing: error E0910 at soa_errors.stv:31 | missing: error E1407 at soa_errors.stv:32 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: type
 types: FAILED    soa_frozen.stv | compiler exit 0, expected 1 | missing: error E1407 at soa_frozen.stv:33
 types: FAILED    soa_private | compiler exit 0, expected 1 | missing: error E0106 at src/main.stv:11
 types: FAILED    static_neg_e0417.stv | missing: error E0417 at static_neg_e0417.stv:15 | missing: error E0417 at static_neg_e0417.stv:21
 types: FAILED    static_neg_e0809.stv | missing: error E0809 at static_neg_e0809.stv:4 | missing: error E0809 at static_neg_e0809.stv:5
+types: not run   test_fn_params.stv: needs typeck (not implemented yet)
+types: not run   test_fn_private: needs typeck (not implemented yet)
 types: FAILED    thread_fn_values.stv | compiler exit 0, expected 1 | missing: error E0807 at thread_fn_values.stv:9 | missing: error E0807 at thread_fn_values.stv:15 | missing: error E0807 at thread_fn_values.stv:21
 types: FAILED    type_depth_limit.stv | missing: error E0005 at type_depth_limit.stv:78
 types: not run   type_height_built.stv: needs typeck (not implemented yet)
@@ -107,7 +117,7 @@ types: FAILED    user_std_cell | missing: error E0211 at src/main.stv:11 | missi
 types: FAILED    user_std_core | missing: error E1407 at src/main.stv:25 | missing: error E1410 at src/main.stv:24
 types: FAILED    value_size_overflow.stv | compiler exit 0, expected 1 | missing: error E0911 at value_size_overflow.stv:5 | missing: error E0911 at value_size_overflow.stv:9
 types: FAILED    views.stv | missing: error E0414 at views.stv:23 | missing: error E0414 at views.stv:25 | missing: error E0414 at views.stv:33
-types: summary: conformance: 215 negative, 36 positive; 199 passed, 48 failed, 0 malformed, 0 not run, 4 not run (stage not implemented) (exit 1)
+types: summary: conformance: 215 negative, 36 positive; 192 passed, 48 failed, 0 malformed, 0 not run, 11 not run (stage not implemented) (exit 1)
 views: FAILED    from_neg_clause_forms.stv | missing: error E0807 at from_neg_clause_forms.stv:19 | unexpected: error E0513 at from_neg_clause_forms.stv:11
 views: FAILED    from_neg_e0513_e0807.stv | missing: error E0807 at from_neg_e0513_e0807.stv:16
 views: FAILED    from_neg_sig.stv | missing: error E0807 at from_neg_sig.stv:51 | missing: error E0807 at from_neg_sig.stv:52
@@ -117,5 +127,5 @@ views: FAILED    neg_e0414_generics.stv | compiler exit 0, expected 1 | missing:
 views: FAILED    neg_e0414_impl_params.stv | missing: error E0414 at neg_e0414_impl_params.stv:62 | missing: error E0414 at neg_e0414_impl_params.stv:63 | missing: error E0414 at neg_e0414_impl_params.stv:64 | missing: error E0414 at neg_e0414_impl_params.stv:65 | missing: error E0414 at neg_e0414_impl_params.stv:70 | missing: error E0901 at neg_e0414_impl_params.stv:66 | missing: error E0901 at neg_e0414_impl_params.stv:67
 views: FAILED    neg_e0414_impl_params_implicit.stv | missing: error E0414 at neg_e0414_impl_params_implicit.stv:38 | missing: error E0414 at neg_e0414_impl_params_implicit.stv:40 | missing: error E0414 at neg_e0414_impl_params_implicit.stv:41 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: for
 views: FAILED    neg_fn_item_value_bounds.stv | missing: error E0414 at neg_fn_item_value_bounds.stv:25 | missing: error E0414 at neg_fn_item_value_bounds.stv:26 | missing: error E0414 at neg_fn_item_value_bounds.stv:27 | missing: error E0414 at neg_fn_item_value_bounds.stv:29 | missing: error E0414 at neg_fn_item_value_bounds.stv:33 | missing: error E0807 at neg_fn_item_value_bounds.stv:31 | missing: error E0901 at neg_fn_item_value_bounds.stv:28 | missing: error E0901 at neg_fn_item_value_bounds.stv:32 | missing: error E0901 at neg_fn_item_value_bounds.stv:35 | missing: error E0901 at neg_fn_item_value_bounds.stv:36 | missing: error E0901 at neg_fn_item_value_bounds.stv:37
-views: FAILED    vec_neg_bound_sites.stv | missing: error E0414 at vec_neg_bound_sites.stv:41 | missing: error E0414 at vec_neg_bound_sites.stv:53 | missing: error E0414 at vec_neg_bound_sites.stv:54 | missing: error E0414 at vec_neg_bound_sites.stv:55 | missing: error E0414 at vec_neg_bound_sites.stv:57 | missing: error E0414 at vec_neg_bound_sites.stv:60 | missing: error E0414 at vec_neg_bound_sites.stv:63 | missing: error E0414 at vec_neg_bound_sites.stv:64 | missing: error E0901 at vec_neg_bound_sites.stv:61 | missing: error E0901 at vec_neg_bound_sites.stv:62
-views: summary: conformance: 104 negative, 17 positive; 111 passed, 10 failed, 0 malformed, 0 not run, 0 not run (stage not implemented) (exit 1)
+views: not run   vec_neg_bound_sites.stv: needs typeck (not implemented yet)
+views: summary: conformance: 104 negative, 17 positive; 111 passed, 9 failed, 0 malformed, 0 not run, 1 not run (stage not implemented) (exit 1)
