@@ -676,7 +676,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
-        diag_kinds.const_drops(&mut d, &k, order.as_slice(), &sg, &ds, &nm, &lx, set, &toks, &tree);
+        diag_kinds.const_drops(&mut d, &sg, &ds, &nm, &lx, set, &toks, &tree);
         let (sz, al) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
         sizes = sz;
         aligns = al;

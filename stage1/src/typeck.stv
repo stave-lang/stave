@@ -2433,14 +2433,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
     tc.facts_end(&sg.cx.tab, ds, tree);
     static_mut.mark(&mut tc, ds, md, fl, tree);
     static_sync.mark(&mut tc, sg, ds, tree);
-    // per decl: a step of its last check other than a const named
-    let mut stepped = col.filled(ds.decls(), false);
-    for r in 0..tc.fx.rows() {
-        let c = tc.fx.decl.as_slice()[r];
-        if tc.fx.kind.as_slice()[r] == tc_facts.T_GLOBAL && c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_CONST { continue; }
-        stepped.as_mut_slice()[tc.fx.d.as_slice()[r] as usize] = true;
-    }
-    tc.const_ends(sg, ds, t, tree, stepped.as_slice());
+    tc.const_ends(sg, ds);
     return tc;
 }
 
@@ -2449,10 +2442,10 @@ impl tc_rows.Typeck {
     // gives one: the evaluation's deferred diagnostic is reported unless the body has an error,
     // where this stage decides that stage0's checker reports nothing else there (its check met
     // no form of `tc_silent`, its type has no drop glue for E0413 case `drop`: a const's is a
-    // scalar, thin pointer, or tuple of them; a static's `Sync` and `mut` rules set the error);
-    // any other such body keeps its error without a diagnostic, so `build` refuses it
-    // (`typeck_gap`).
-    fn const_ends(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, stepped: &[bool]) {
+    // scalar, thin pointer, or tuple of them, or the kinds answered it has none; a static's
+    // `Sync` and `mut` rules set the error); any other such body keeps its error without a
+    // diagnostic, so `build` refuses it (`typeck_gap`).
+    fn const_ends(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls) {
         for d in 0..ds.decls() {
             let dk = ds.kind.as_slice()[d];
             if (dk != decls.DK_CONST && dk != decls.DK_STATIC) || self.last_pass.as_slice()[d] == 0 { continue; }
@@ -2461,47 +2454,14 @@ impl tc_rows.Typeck {
             if fl & tc_facts.B_ERROR != 0 { continue; }
             let df = sg.cx.consts.dfr.as_slice()[d];
             let ty = sg.cx.ty.as_slice()[d];
-            let quiet = self.init_quiet.as_slice()[d] && fl & tc_facts.B_UNKNOWN == 0 && ty != ERR && (dk == decls.DK_STATIC || plain_ty(&sg.cx.tab, ty, true));
-            let lossy = df.code == consteval.EV_LOSSY && !stepped[d] && plain_init(&sg.cx.tab, ds, tree, t, self.nty.as_slice(), fl, d, ty);
-            if df.code == consteval.EV_DATA_SIZE || lossy || (quiet && (df.code == consteval.EV_SHIFT || df.code == consteval.EV_FORM)) {
+            let no_drop = dk == decls.DK_STATIC || plain_ty(&sg.cx.tab, ty, true) || (d < sg.const_drop.len() && sg.const_drop.as_slice()[d] == sigs.DROP_NONE);
+            let quiet = self.init_quiet.as_slice()[d] && fl & tc_facts.B_UNKNOWN == 0 && ty != ERR && no_drop;
+            if df.code == consteval.EV_DATA_SIZE || (quiet && (df.code == consteval.EV_LOSSY || df.code == consteval.EV_SHIFT || df.code == consteval.EV_FORM)) {
                 sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
             }
             self.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR;
         }
     }
-}
-
-// Whether the initializer of const or static d (body flags fl) is a form in which stage0's checker
-// reports nothing this stage does not, so that the evaluation's deferred diagnostic is stage0's:
-// its decided rows are operators, casts, literals, paths, and types only (no shift, block,
-// call, field, index, dereference, or SIMD value; a named const is the only step, checked by the
-// caller), and its type has no drop glue (scalars and thin pointers, in tuples; a static's a
-// scalar, which is Sync, and not `mut`).
-fn plain_init(tab: &types.Table, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, nty: &[u32], fl: u8, d: usize, ty: u32) -> bool {
-    if fl & tc_facts.B_UNKNOWN != 0 || ty == NONE || ty == ERR { return false; }
-    if ds.kind.as_slice()[d] == decls.DK_STATIC {
-        if !plain_ty(tab, ty, false) || ds.flags.as_slice()[d] & decls.F_MUT != 0 { return false; }
-    } else if !plain_ty(tab, ty, true) {
-        return false;
-    }
-    let it = ds.item.as_slice()[d] as usize;
-    let g = tree.item_node.as_slice()[it] as usize + ds.node.as_slice()[d] as usize;
-    let lo = g - tree.size.as_slice()[g] as usize;
-    for r in lo..g + 1 {
-        let k = kind(tree, r);
-        if k == K_UNARY {
-            let op = tk(t, first_tok(tree, r));
-            if op != terminals.T_MINUS && op != terminals.T_BANG && op != terminals.T_TILDE { return false; }
-        } else if !(k == K_ADD || k == K_MUL || k == K_BIT_AND || k == K_BIT_OR || k == K_BIT_XOR || k == K_AND || k == K_OR || k == K_CMP || k == K_CMP_OP || k == K_CAST || k == K_IF_EXPR || k == K_PRIMARY || k == K_POSTFIX || k == K_TYPE || k == node_kinds.KIND_TYPE_BASE || k == node_kinds.KIND_NAME || k == node_kinds.KIND_GENERIC_ARGS || k == node_kinds.KIND_GENERIC_ARG || k == node_kinds.KIND_EXPR || k == K_CONST_DECL || k == K_STATIC_DECL) {
-            return false;
-        }
-        let v = nty[r];
-        if v != NONE && v != UNK && v != ERR && !is_lit(v) {
-            let vt = tab.tag_of(v);
-            if vt == types.TK_VECTOR || vt == types.TK_MASK { return false; }
-        }
-    }
-    return true;
 }
 
 // Whether type ty is a scalar, or with `ptrs` a thin pointer or a tuple of such types.

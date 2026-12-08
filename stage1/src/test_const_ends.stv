@@ -1,10 +1,11 @@
 // The end of the checker for const and static initializers (`typeck.const_ends`), through the
 // checker's shared report (`checker_diags`): every checked initializer without a value has an
-// error whether or not a body names it; the evaluation's deferred E0205 is reported at the shift
-// amount (case `negative` for a negative one) unless the checker's own E0205 of a literal amount
-// stands there.
+// error whether or not a body names it; the evaluation's deferred diagnostic (E0205 at the shift
+// amount, E0904 a call, E0204 a pointer cast) is reported unless the checker reported one there
+// or the const's type has drop glue (E0413); a `[e; n]` count's likewise.
 import checker_diags;
 import diag;
+import diag_kinds;
 import diag_sigs;
 import dump;
 import kinds;
@@ -31,6 +32,7 @@ pub fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    diag_kinds.const_drops(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
     diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
@@ -66,10 +68,20 @@ test fn a_failed_initializer_without_its_diagnostic_keeps_its_error() {
     debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B"), "both initializers have an error");
 }
 
-test fn a_const_of_a_struct_type_is_not_decided() {
-    let (d, tc, o) = run("struct S { pub a: u8, pub b: u32 }\nstatic A: S = S.{ a: 0, b: 1 << (20 + 20) };\nconst B: S = S.{ a: 0, b: 1 << (30 + 30) };\nfn main() {}\n");
-    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 205 && d.start.as_slice()[0] == o.at(0, "(20 + 20)", 0), "E0205 for the static only: a const's struct type may have drop glue");
-    debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B"), "both initializers have an error");
+test fn a_const_type_with_drop_glue_is_not_decided() {
+    let (d, tc, o) = run("struct S { pub a: u8, pub b: u32 }\nstruct D { pub b: u32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nstatic A: S = S.{ a: 0, b: 1 << (20 + 20) };\nconst B: S = S.{ a: 0, b: 1 << (30 + 30) };\nconst C: D = D.{ b: 1 << (40 + 40) };\nfn main() {}\n");
+    let mut n205 = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 205 { n205 = n205 + 1; }
+    }
+    debug.assert(n205 == 2 && with_message(&d, "shift amount 60 is not less than the bit width 32 of `u32`") == 1, "E0205 for A and B, whose types have no drop glue");
+    debug.assert(d.len() == 3 && with_message(&d, "const `C` has type `D`, which has drop glue") == 1, "E0413 for C, no E0205");
+    debug.assert(has_error(&tc, &o, "A") && has_error(&tc, &o, "B") && has_error(&tc, &o, "C"), "each initializer has an error");
+}
+
+test fn pointer_casts_of_initializers() {
+    let (d, _, _) = run("fn f() -> u64 { return 1; }\nstruct P { pub p: *const u8, pub n: u32 }\nconst A: (*const u8, u64) = (0u64 as *const u8, f());\nconst B: P = P.{ p: 0u64 as *const u8, n: 1 };\nconst C: [*const u8; 2] = [0u64 as *const u8, 8u64 as *const u8];\nconst E: u64 = if true then (0u64 as *const u8) as u64 else f();\nfn main() {}\n");
+    debug.assert(d.len() == 4 && with_message(&d, "`as` from `u64` to `*const u8` can lose information") == 4, "E0204 beside a call, in a struct, an array, before an arm not typed");
 }
 
 // The diagnostics of d whose message is `text`.

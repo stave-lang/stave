@@ -440,7 +440,15 @@ pub struct Sigs {
     // the struct and enum applications the signatures wrote
     pub sites: Sites,
     pub rows: Rows,
+    // per decl, set by `kinds.build`: for a const of a type other than the error type or a view,
+    // whether that type has drop glue (`DROP_GLUE`, E0413 case `drop`) or not (`DROP_NONE`); else
+    // `DROP_UNKNOWN`
+    pub const_drop: vec.Vec<u8>,
 }
+
+pub const DROP_UNKNOWN: u8 = 0;
+pub const DROP_NONE: u8 = 1;
+pub const DROP_GLUE: u8 = 2;
 
 // The struct, enum, and alias applications a lowering met (stage0's ADT and alias sites of written
 // types, whose bounds are checked after the signatures or the bodies): per site its item, first
@@ -2492,6 +2500,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         al_sargs: ragged.Ragged::<u32>.new(),
         al_mask: ragged.Ragged::<u8>.new(),
         sites: Sites.new(),
+        const_drop: vec.Vec::<u8>.new(),
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new() },
     };
     let mut lw = Lw.new();
