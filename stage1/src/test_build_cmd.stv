@@ -632,15 +632,54 @@ test fn an_undecided_cycle_of_a_whole_graph_refuses() {
     }
 }
 
-test fn instances_past_the_rounds_refuse() {
-    // a call whose argument type grows with each instance: the graph's rounds end with types
-    // still to make (stage0: E0902)
+test fn an_instance_past_stage0s_limits_refuses() {
+    // a call whose argument type grows with each instance of one generic: the graph cuts it where
+    // stage0 does (stage0: E0902)
     let src = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
-    let line = "stage1: not supported: the call graph is not whole: instances whose types are made past the graph's rounds\n";
+    let line = "stage1: not supported: the call graph is not whole: an instance past stage0's instantiation limits\n";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
     let e = run_disk(src, true);
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none() && text.starts_with(e.err.as_slice(), mem.str_bytes("stage1: not supported: ")), "effects refuses: no report");
+    // a drop whose glue drops a type that grows with each instance of the `drop`: the chain goes
+    // through the glue, as stage0's
+    let dsrc = "struct W<T> {\n    pub v: T,\n}\nimpl<T> Drop for W<T> {\n    fn drop(&mut self) {\n        let w = W::<Option<T>>.{ v: Option.None };\n    }\n}\nfn main() -> i32 {\n    let w = W::<u32>.{ v: 1u32 };\n    return 0;\n}\n";
+    let dc = run_disk(dsrc, false);
+    debug.assert(dc.code == fmt_cmd.EXIT_USAGE && text.eq_str(dc.err.as_slice(), line), "a chain through drops: check refuses");
+}
+
+test fn a_chain_of_distinct_generics_is_checked() {
+    // each generic instanced once on a chain longer than stage0's instantiation depth: stage0
+    // accepts it
+    let n: u32 = 70;
+    let mut src = string.String.new();
+    for k in 1..n {
+        let j = k + 1;
+        let line = f"fn f{k}<T>(x: T, c: u32) -> u32 \{ return f{j}((x, 1u8), c + 1u32); \}\n";
+        src.push_str(line.as_str());
+    }
+    src.push_str("fn f70<T>(x: T, c: u32) -> u32 {\n    return c;\n}\nfn main() {\n    let r = f1(1u16, 0u32);\n}\n");
+    let c = run_disk(src.as_str(), false);
+    debug.assert(c.code == fmt_cmd.EXIT_OK && c.err.len() == 0, "check accepts it");
+    // the same through drops: each type's `drop` makes the next type
+    let mut dsrc = string.String.new();
+    for k in 1..n {
+        let j = k + 1;
+        let line = f"struct D{k}<T> \{\n    pub v: T,\n\}\nimpl<T> Drop for D{k}<T> \{\n    fn drop(&mut self) \{\n        let w = D{j}::<Option<(T, u8)>>.\{ v: Option.None \};\n    \}\n\}\n";
+        dsrc.push_str(line.as_str());
+    }
+    dsrc.push_str("struct D70<T> {\n    pub v: T,\n}\nfn main() {\n    let w = D1::<u32>.{ v: 1u32 };\n}\n");
+    let dc = run_disk(dsrc.as_str(), false);
+    debug.assert(dc.code == fmt_cmd.EXIT_OK && dc.err.len() == 0, "a chain of 70 distinct drops: check accepts it");
+}
+
+test fn a_rank_note_at_an_unknown_site_refuses() {
+    // two types as written that the instance makes one: the drop's site on the lock-rank path is
+    // stage0's numbering
+    let src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let g = LO.lock();\n    }\n}\nfn hold<T>(x: T) {\n    let b: Option<(T, u8)> = Option.Some((x, 1u8));\n    let a: Option<(N, u8)> = Option.None;\n}\nfn main() {\n    let h = HI.lock();\n    hold::<N>(N.{ k: 0u32 });\n}\n";
+    let line = "stage1: not supported: a lock-rank path through a call or drop whose site is not known\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses: no E1405 with a note stage0 does not print");
 }
 
 test fn a_deny_path_through_an_unknown_site_refuses() {
