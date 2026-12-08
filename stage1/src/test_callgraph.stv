@@ -712,11 +712,22 @@ test fn alias_drop_impls() {
 
 const GROWING: &str = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
 
-test fn rounds_end_with_types_to_make() {
+test fn instances_end_at_stage0s_limits() {
     let r = run_all(GROWING);
-    debug.assert(!r.g.whole && r.g.capped && r.fx == recursion.FX_REPORT && r.d.len() == 0, "an argument type that grows with each instance: no answer, nothing worded (the program is refused for it)");
+    debug.assert(!r.g.whole && r.g.capped && r.fx == recursion.FX_REPORT && r.d.len() == 0, "an argument type that grows with each instance of one generic: cut where stage0 cuts (E0902), nothing worded (the program is refused for it)");
     let s = run_all(MADE_ARGS);
-    debug.assert(!s.g.capped, "types made in a few rounds: not capped");
+    debug.assert(!s.g.capped, "types made for a few instances: not cut");
+    // each generic instanced once on a chain longer than stage0's instantiation depth
+    let n: u32 = 100;
+    let mut src = string.String.new();
+    for k in 1..n {
+        let j = k + 1;
+        let line = f"fn f{k}<T>(x: T, c: u32) -> u32 \{ return f{j}((x, 1u8), c + 1u32); \}\n";
+        src.push_str(line.as_str());
+    }
+    src.push_str("fn f100<T>(x: T, c: u32) -> u32 {\n    return c;\n}\nfn main() {\n    let r = f1(1u16, 0u32);\n}\n");
+    let c = run_all(src.as_str());
+    debug.assert(!c.g.capped && c.node("f100") != NONE && c.d.len() == 0 && c.fx == recursion.FX_REPORT, "a chain of 100 distinct generics: every instance made, no cut (stage0 accepts it)");
 }
 
 test fn partial_graph_answers() {
