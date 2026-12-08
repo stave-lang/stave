@@ -72,6 +72,11 @@ test fn closure_boundary() {
     let r = rows(&d);
     debug.assert(r.len() == 4, "the spawns of `f` and `g`");
     debug.assert(has(&r, 808, o.at(0, "spawn {} };\n        c()", 0)), "a closure inside a `scope`: E0808");
+    let mut i808 = d.len();
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 808 { i808 = i; }
+    }
+    debug.assert(i808 < d.len() && d.rel_start.as_slice()[d.rel_hi.as_slice()[i808] as usize - 1] == o.at(0, "fn() { spawn {} };\n        c()", 0), "E0808's related span: the closure's `fn`");
     debug.assert(has(&r, 801, o.at(0, "spawn {} };\n    c();\n}\nfn h", 0)), "a closure outside every `scope`: E0801");
 }
 
