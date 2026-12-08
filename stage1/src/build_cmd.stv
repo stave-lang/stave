@@ -824,7 +824,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
             let target_row = bytes.target_row(target.name.as_bytes());
             let base = sigs.baseline(target.name.as_bytes());
-            let _ = inherited.check(&mut d, &mut bk_opt, &cg, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
+            let inh_short = inherited.check(&mut d, &mut bk_opt, &cg, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &nm); }
             let so_far = d.order(ft.rank.as_slice());
@@ -901,6 +901,15 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     lir_state = lw.S_REFUSED;
                     lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_capped(&cg)));
                 }
+            }
+            // stage0 may reject a call by the features its instance inherits where this run does not
+            // word it (`inherited.check`); said after the graph's reasons, which leave the walk's
+            // graph short themselves
+            if inh_short {
+                let mut line = vec.Vec::<u8>.new();
+                bytes.push_str(&mut line, "`inherited` is not implemented yet for this program: ");
+                bytes.push_str(&mut line, inherited.REFUSAL);
+                short.add(line.as_slice());
             }
             let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {

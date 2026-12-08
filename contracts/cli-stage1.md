@@ -175,10 +175,12 @@ not run; either way, without errors, the program is refused, never accepted (exi
 `` stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject,
 without its diagnostic ``). On x86 targets, where the inherited-feature check (E0704 cases
 `inherited` and `drops`) refuses a caller (stage0 may reject it by a code stage1 does not word
-there, so the diagnostics printed are a part of stage0's), the program is refused whatever else was
-printed: the diagnostics stage1 has, then `` stage1: `inherited` is not implemented yet for this
-program: a call whose instance's features stage0 may reject, without its diagnostic ``, exit 2 on
-`check` and `build`. Lock-rank checks (`ranks`) run before full lowering
+there), the run's diagnostics may be short of stage0's: the program is refused whatever else was
+printed, exit 2 on `check` and `build`, the diagnostics stage1 has, then one refusal line for the
+first reason found (a recursion message not worded, an effects pass with no answer, a lock-rank
+note at a site not known, an unresolved call, a cut graph, then this check: `` stage1: `inherited`
+is not implemented yet for this program: a call whose instance's features stage0 may reject,
+without its diagnostic ``). Lock-rank checks (`ranks`) run before full lowering
 (`lw.lower_mode`, omitting unreachable `own` roots under `--release`) so semantic errors always win
 over unsupported lowering refusals. Any body ending in `mir.S_INTERNAL` exits 3 unconditionally;
 without prior user errors, `mir.S_UNSUPPORTED` (on `check` or `build`) or `mir.S_UNKNOWN` (on

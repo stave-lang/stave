@@ -312,6 +312,11 @@ test fn release_roots_status_precedence_and_dump_errors() {
     debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, false, false, false, "", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
     eb.clear();
     debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, false, false, false, "", "", false, &rec_short, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error not worded next to a printed error: refused all the same");
+    eb.clear();
+    let mut two = build_cmd.Short.new();
+    two.add_unsupported(mem.str_bytes("the call graph is not whole: a call whose callee is not resolved"));
+    two.add(mem.str_bytes("`inherited` is not implemented yet for this program: a call"));
+    debug.assert(build_cmd.resolve_status(false, false, true, false, true, false, false, false, false, "", "", false, &two, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "not supported: the call graph is not whole") && !test_kit.has(eb.as_slice(), "`inherited`"), "several reasons: the first found is said, once");
 }
 
 // A cycle through a fn value made by another fn, on an unmarked fn: stage0 reports E1402.
@@ -817,9 +822,12 @@ test fn inherited_wide_type_not_held_builds() {
 // program (exit 2, no ELF), never exit 1 with a part of stage0's lines.
 test fn inherited_refusal_whatever_else_is_printed() {
     let src = with_holds("fn w(x: u32) -> u32 needs(fma) {\n    return x;\n}\nfn c1() -> usize needs(fma) {\n    let g: fn(u32) -> u32 needs(fma) = w;\n    return holds::<f32x8>() + g(1) as usize;\n}\nfn c2() -> usize needs(fma) {\n    return holds::<i32x8>();\n}\nfn bad() -> u32 {\n    let x: u32 = 1u64;\n    return x;\n}\nfn main() -> i32 {\n    return 0;\n}\n");
+    // the same with a caller whose `requires` leaves its error state not known
+    let req = with_holds("fn c1(n: u32) -> usize needs(fma) requires(n > 1) {\n    return holds::<f32x8>();\n}\nfn c2() -> usize needs(fma) {\n    return holds::<i32x8>();\n}\nfn bad() -> u32 {\n    let x: u32 = 1u64;\n    return x;\n}\nfn main() -> i32 {\n    return 0;\n}\n");
+    let srcs = [src.as_str(), req.as_str()];
     let line = "stage1: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic\n";
-    for i in 0..2usize {
-        let r = run_disk_as(src.as_str(), false, true, i == 1);
+    for i in 0..4usize {
+        let r = run_disk_as(srcs[i / 2], false, true, i % 2 == 1);
         let e = r.err.as_slice();
         debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf, "refused, exit 2");
         debug.assert(test_kit.has(e, "\"code\":\"E0201\"") && e0704_lines(e) == 1, "the mismatch and `c2`'s report are printed");
