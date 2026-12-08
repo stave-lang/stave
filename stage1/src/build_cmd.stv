@@ -820,11 +820,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 lir_state = lw.S_REFUSED;
                 lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
             }
-            // a graph whose instances were still growing at its last read: no deny, contract, or
-            // recursion answer, never accepted
+            // a graph that cut an instance: no deny, contract, or recursion answer, never accepted
             if cg.capped && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
                 lir_state = lw.S_REFUSED;
-                lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_made()));
+                lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_capped(&cg)));
             }
             let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {

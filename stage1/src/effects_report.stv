@@ -54,14 +54,15 @@ pub fn refusal(cg: &callgraph.Graph) -> &str {
     if w == callgraph.W_VALUE { return "the call graph is not whole: a fn value made of a generic or dispatch fn"; }
     if w == callgraph.W_STD { return "the call graph is not whole: a built-in Drop impl whose param bounds have methods"; }
     if w == callgraph.W_CALL { return refusal_call(); }
-    if w == callgraph.W_MADE { return refusal_made(); }
     return "the call graph is not whole";
 }
 
-// Why no check of the call graph has an answer when its instances' types were still being made
-// at the last read.
-pub fn refusal_made() -> &str {
-    return "the call graph is not whole: instances whose types are made past the graph's rounds";
+// Why no check of the call graph has an answer when it cut an instance (`Graph.capped`): past its
+// node budget, which stage0's graph does not have, else at stage0's own limit of instances of one
+// generic on a chain, where stage0 rejects the program (E0902).
+pub fn refusal_capped(cg: &callgraph.Graph) -> &str {
+    if cg.nodes() >= callgraph.NODE_BUDGET { return "the call graph is not whole: past its node budget of 200000 nodes"; }
+    return "the call graph is not whole: an instance past stage0's instantiation limits";
 }
 
 // Why the effect checks have no answer for a graph with a call it does not resolve.
