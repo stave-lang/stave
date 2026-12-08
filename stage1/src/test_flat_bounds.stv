@@ -158,6 +158,20 @@ test fn unsatisfied_bounds() {
     debug.assert(test_unsafety.flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "a body with a report has an error");
 }
 
+test fn alias_applications_in_expressions() {
+    let (d, tc, o) = run("trait K {}\nimpl K for u32 {}\nstruct C<T: K> { pub v: T }\nimpl<T: K> C<T> {\n    fn mk() -> u8 {\n        return 1;\n    }\n}\ntype N<T> = C<T>;\ntype O<T: K> = Option<T>;\nfn f() {\n    let a = N::<u8>.mk();\n    let b = N::<u32>.mk();\n    let c = O::<u8>.None;\n    let e = N::<u8>.{ v: 1u8 };\n}\nfn main() {}\n");
+    let ck = o.at(0, "T: K> { pub v", 0);
+    debug.assert(says(&d, 901, o.at(0, "N::<u8>.mk", 0), "`u8` does not implement `K`", ck), "the target's root at the alias when no impl of its head has the method");
+    debug.assert(says(&d, 901, o.at(0, "O::<u8>", 0), "`u8` does not implement `K`", o.at(0, "T: K> = Option", 0)), "the alias's own param");
+    let (lit, mid) = (o.at(0, "N::<u8>.{", 0), o.at(0, "N::<u32>", 0));
+    for i in 0..d.len() {
+        let s = d.start.as_slice()[i];
+        debug.assert(d.code.as_slice()[i] != 901 || (s != lit && s != mid), "a root the literal checks, and a root that holds, are not reported at the alias");
+    }
+    debug.assert(says(&d, 901, o.at(0, ".{ v: 1u8", 0), "`u8` does not implement `K`", ck), "the literal checks the root");
+    debug.assert(test_unsafety.flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "the body has an error");
+}
+
 test fn unworded_rules_refuse() {
     let (d, _, _, gap) = run_gap("struct P<T> { pub v: T }\nfn g(x: Option<P<&u8>>) {}\nfn main() {}\n");
     debug.assert(d.len() == 0 && gap, "a view for a param without `view` in a signature: no report, `build` refuses");

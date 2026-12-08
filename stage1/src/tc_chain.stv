@@ -34,6 +34,7 @@ import tc_method;
 import tc_rows;
 import tc_silent;
 import tc_traits;
+import traits;
 import ir.types;
 import ir.umap;
 import prims.search;
@@ -387,6 +388,7 @@ impl tc_rows.Typeck {
         if dk == decls.DK_TYPE_ALIAS {
             let (st, ty) = self.alias_type(sg, ds, nm, set, t, cut, tree, target, ga, tok);
             self.set_chain(r, st, ty);
+            self.al_row = if self.al_site != NONE then r as% u32 else NONE;
             return;
         }
         if dk == decls.DK_VARIANT {
@@ -552,8 +554,10 @@ impl tc_rows.Typeck {
     // (NONE: none; tok: the segment token for missing-turbofish E0201, NONE in an f-string hole):
     // `(S_ERR, UNK)` when d or an argument is not ready, `(S_VAL, ERR)` on a `type-args` or
     // argument error, `(S_TYPE, ty)` otherwise (including `ty == ERR` when the alias body errored,
-    // so `alias_value` reports `E0201` `not-value` matching stage0).
+    // so `alias_value` reports `E0201` `not-value` matching stage0). A turbofish application is
+    // an alias site of the body (`flat_bounds`), its root left to the step after it (`al_site`).
     fn alias_type(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, ga: u32, tok: u32) -> (u8, u32) {
+        self.al_site = NONE;
         if !sg.cx.ready.as_slice()[d as usize] { return (S_ERR, UNK); }
         let target_ty = sg.cx.ty.as_slice()[d as usize];
         let n = own_count(sg, d);
@@ -582,6 +586,11 @@ impl tc_rows.Typeck {
             return (S_VAL, ERR);
         }
         let ty = sg.cx.tab.subst(target_ty, out.as_slice());
+        if tok != NONE {
+            self.al_site = self.lw.sites.len() as% u32;
+            self.lw.sites.add(self.it, tok, tok, d, true, self.cur_d, false, out.as_slice());
+            self.lw.sites.set_defer(self.al_site as usize, true);
+        }
         self.lw.push_dsc_al(d, out.as_slice());
         self.silent_adt_ty(sg, ds, ty);
         return (S_TYPE, ty);
@@ -2409,6 +2418,8 @@ impl tc_rows.Typeck {
     // Resolves type-relative step `.seg` (generic args `ga`, next token `q`) on `r`. Returns false
     // only when `bt.type_rel` takes over for a direct built-in call (`ga == NONE && '('`).
     fn rel_step(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, head: usize, seg: u32, ga: u32, q: u32) -> bool {
+        let al = if self.al_row == r as% u32 then self.al_site else NONE;
+        self.al_row = NONE;
         let st = self.chain.as_slice()[r];
         let mut base = NONE;
         if st == S_TYPE {
@@ -2474,6 +2485,7 @@ impl tc_rows.Typeck {
             return true;
         }
         let (m, inst, b) = self.rel_method(sg, ds, base, s);
+        if al != NONE && m != NONE && !self.root_covered(sg, ds, m, base) { self.lw.sites.set_defer(al as usize, false); }
         if m == NOT_FOUND {
             if self.lk == tc_rows.LK_ABSENT {
                 self.report_span(208, 0, seg, seg, r as% u32, base, NONE, NONE);
@@ -2504,6 +2516,25 @@ impl tc_rows.Typeck {
         }
         self.blo.as_mut_slice()[r] = b;
         return true;
+    }
+
+    // Whether method m (or NOT_FOUND) that type-relative step on struct or enum type base found
+    // checks base's bounds itself, as stage0 leaves an alias's root to it: a method of an impl
+    // with base's head (of `std.soa.Soa` from outside its module only for a row that is a struct
+    // or a generic param).
+    fn root_covered(&self, sg: &sigs.Sigs, ds: &decls.Decls, m: u32, base: u32) -> bool {
+        if m == NOT_FOUND || sg.cx.tab.tag_of(base) != types.TK_ADT { return false; }
+        let def = sg.cx.tab.a_of(base);
+        let imp = ds.parent.as_slice()[m as usize];
+        if imp == NONE || ds.kind.as_slice()[imp as usize] != decls.DK_IMPL { return false; }
+        if self.tq.tr.im.head_of.as_slice()[imp as usize] != traits.head(&sg.cx.tab, base) { return false; }
+        if def != self.soa || ds.module.as_slice()[imp as usize] == ds.module.as_slice()[def as usize] { return true; }
+        let xs = sg.cx.tab.x(base);
+        if xs.len() < 2 || xs[0] != types.GA_TYPE { return false; }
+        let a0 = xs[1];
+        if a0 == ERR || a0 == NONE { return false; }
+        let tg = sg.cx.tab.tag_of(a0);
+        return tg == types.TK_PARAM || (tg == types.TK_ADT && ds.kind.as_slice()[sg.cx.tab.a_of(a0) as usize] == decls.DK_STRUCT);
     }
 
     // Method `seg` on a receiver of type recv, as stage0's lookup finds it: (callee, the type

@@ -247,7 +247,9 @@ fn trait_self(ds: &decls.Decls, o: u32) -> bool {
 // params, in preorder, once per distinct type, with its params that hold them bound to the
 // arguments substituted, and the alias's deferred sites (`sigs.Sigs.al_head`) at their masked
 // params. Inside an alias target, arguments that all hold a param make every such site hold one,
-// so only the sites of `std.soa` decls (whose row rule reads them) are made.
+// so only the sites of `std.soa` decls (whose row rule reads them) are made. An application in a
+// body's expression leaves the target's own application, when the target is one, to the step
+// after it (`sigs.Sites.defer`).
 fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, st: &sigs.Sites, body: bool, out: &mut sigs.Sites, err: &mut vec.Vec<u32>) {
     let mut eff = vec.Vec::<u32>.new();
     let mut sub = vec.Vec::<u32>.new();
@@ -274,6 +276,7 @@ fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
         let lo = st.lo.as_slice()[k];
         let hi = st.hi.as_slice()[k];
         let skip = st.alias.as_slice()[k];
+        let defer = st.defer.as_slice()[k];
         let rows_only = skip && all_hold_params(&sg.cx.tab, st.args_of(k));
         eff.clear();
         eff.extend_from_slice(st.args_of(k));
@@ -316,7 +319,7 @@ fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
                 stack.truncate(n);
                 if x == types.ERR || x == NONE || !sg.cx.tab.holds_param(x) || seen.get(x as u64) != NONE { continue; }
                 let _ = seen.insert(x as u64, 0);
-                if sg.cx.tab.tag_of(x) == types.TK_ADT && (!rows_only || in_soa(ps, ds, sg.cx.tab.a_of(x))) {
+                if sg.cx.tab.tag_of(x) == types.TK_ADT && !(defer && x == target) && (!rows_only || in_soa(ps, ds, sg.cx.tab.a_of(x))) {
                     let def = sg.cx.tab.a_of(x);
                     raw.clear();
                     raw.extend_from_slice(sg.cx.tab.x(x));

@@ -445,8 +445,9 @@ pub struct Sigs {
 // The struct, enum, and alias applications a lowering met (stage0's ADT and alias sites of written
 // types, whose bounds are checked after the signatures or the bodies): per site its item, first
 // and last token, the ADT or alias, whether it is an alias, the decl whose scope it was lowered in
-// (`Lw.cur`), whether it is inside an alias target, and its generic arguments (3 words each) from
-// `a_lo` on.
+// (`Lw.cur`), whether it is inside an alias target, its generic arguments (3 words each) from
+// `a_lo` on, and for an alias whether the struct or enum application its target is (its root) is
+// left to the step after it.
 pub struct Sites {
     pub it: vec.Vec<u32>,
     pub lo: vec.Vec<u32>,
@@ -457,11 +458,12 @@ pub struct Sites {
     pub alias: vec.Vec<bool>,
     pub a_lo: vec.Vec<u32>,
     pub args: vec.Vec<u32>,
+    pub defer: vec.Vec<bool>,
 }
 
 impl Sites {
     pub fn new() -> Sites {
-        return Sites.{ it: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), of_alias: vec.Vec::<bool>.new(), owner: vec.Vec::<u32>.new(), alias: vec.Vec::<bool>.new(), a_lo: vec.Vec::<u32>.new(), args: vec.Vec::<u32>.new() };
+        return Sites.{ it: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), of_alias: vec.Vec::<bool>.new(), owner: vec.Vec::<u32>.new(), alias: vec.Vec::<bool>.new(), a_lo: vec.Vec::<u32>.new(), args: vec.Vec::<u32>.new(), defer: vec.Vec::<bool>.new() };
     }
 
     pub fn len(&self) -> usize {
@@ -478,6 +480,12 @@ impl Sites {
         self.alias.push(alias);
         self.a_lo.push(self.args.len() as% u32);
         self.args.extend_from_slice(args);
+        self.defer.push(false);
+    }
+
+    // Site k's root left to the step after it (`on`) or checked at the site.
+    pub fn set_defer(&mut self, k: usize, on: bool) {
+        self.defer.as_mut_slice()[k] = on;
     }
 
     // The generic arguments of site k (3 words each).
