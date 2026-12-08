@@ -623,6 +623,18 @@ test fn literal_of_no_type() {
     debug.assert(d.len() == 3, "one report each");
 }
 
+// A unit or record variant called is E0201 `not-callable` with its enum's type (`_` for a
+// generic enum), at the variant's name.
+test fn variant_without_payload_called() {
+    let (d, _) = check("enum E { A, R { x: u8 }, B(u8) }\nenum G<T> { A, B(T) }\nfn f() {\n    let e = E.A(1u8);\n    let h = E.R(1u8);\n    let i = G.A(1u8);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`E.A(1u8)` of type `E` cannot be called\n"), "a unit variant");
+    debug.assert(test_kit.has(ms, "`E.R(1u8)` of type `E` cannot be called\n"), "a record variant");
+    debug.assert(test_kit.has(ms, "`G.A(1u8)` of type `_` cannot be called\n"), "a generic enum's unit variant");
+    debug.assert(d.len() == 3, "one report each");
+}
+
 // A tuple variant called with `()` under a context of the error type is E0201 `arity`, as under
 // any other context.
 test fn variant_without_payload_under_error_context() {

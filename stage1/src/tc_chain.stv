@@ -1128,8 +1128,26 @@ impl tc_rows.Typeck {
                 }
                 let callee = if st == S_FN || st == S_VAR || st == S_ASSOC then self.acc.as_slice()[r] else NONE;
                 if st == S_NOVAL { return self.chain_lost(r); }
-                // a variant is called only with a payload
-                if st == S_VAR && ds.flags.as_slice()[callee as usize] & decls.F_TUPLE == 0 { return self.chain_lost(r); }
+                // a variant is called only with a payload: a unit or record variant called is
+                // E0201 `not-callable` with the type of its enum (`_` for a generic one), at the
+                // callee token, the arguments checked without a context
+                if st == S_VAR && ds.flags.as_slice()[callee as usize] & decls.F_TUPLE == 0 {
+                    let en = ds.parent.as_slice()[callee as usize];
+                    let mut et = NONE;
+                    if own_count(sg, en) == 0 {
+                        let tab = &mut sg.cx.tab;
+                        tab.begin();
+                        et = tab.intern(types.TK_ADT, en, 0);
+                    }
+                    let ctok = self.callee_tok(t, tree, r, head, p);
+                    self.report_span(201, tc_rows.C_NOT_CALLABLE, ctok, ctok, r as% u32, et, NONE, NONE);
+                    self.set_chain(r, S_VAL, ERR);
+                    if close == p + 1 {
+                        p = close + 1;
+                        continue;
+                    }
+                    return self.err_args(tree, r, c, close);
+                }
                 let ch = if close + 1 == end then self.hint.as_slice()[r] else NONE;
                 let pre = if st == S_FN || st == S_ASSOC then self.blo.as_slice()[r] else NONE;
                 // a variant's enum written with arguments gives them, else the context
