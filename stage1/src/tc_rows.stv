@@ -256,6 +256,8 @@ pub struct Typeck {
     pub fabsent: bool,
     // the method without `self` the last lookup that answered `LK_NOSELF` found
     pub nsm: u32,
+    // the generic param type of the last lookup that answered `LK_NOBOUND`
+    pub nbp: u32,
     // E0908: the pair of the last lookup that answered `LK_AMBIG` (`AMB_W` words, `tc_method`),
     // and the pairs the rows of the code name (`x` of a row: the start of its words)
     pub amb_c: vec.Vec<u32>,
@@ -264,13 +266,13 @@ pub struct Typeck {
 
 pub const LIT_INT: u32 = 0xffff_fff0;
 // A method lookup's callee when stage0's lookup finds no method or two (its E0208, E0901, or
-// E0908, not reported here): the call is of the error type.
+// E0908, reported by the caller): the call is of the error type.
 pub const NOT_FOUND: u32 = 0xffff_fefa;
 // The answer of a member lookup, as stage0's `lookup_method` gives it: found; found, a method
 // without `self` (a call on a value is E0208, a type names it as any other); absent (E0208); two
 // traits, or two instances of one trait, supply it (E0908, the pair in `amb_c`); a generic param
-// no bound of which has it (E0901, not reported here); not decided here (an answer not given yet,
-// a form this stage does not take).
+// no bound of which has it (E0901, the param type in `nbp`); not decided here (an answer not
+// given yet, a form this stage does not take).
 pub const LK_FOUND: u8 = 0;
 pub const LK_NOSELF: u8 = 1;
 pub const LK_ABSENT: u8 = 2;
@@ -377,6 +379,13 @@ pub const C_NEVER_END: u8 = 1;
 pub const C_NEVER_RETURN: u8 = 2;
 // E0607 case `zero` (a = the vector type): `div_const` by 0.
 pub const C_ZERO: u8 = 1;
+// E0901 (case 0) at a name token or an operator, a member or operator no bound of a generic
+// param provides: a = the param type, why = its row of `Gens`; `C_HOLE_FMT` at an f-string hole
+// whose value is of such a param without `Display` (name `fmt`): the span the hole's bytes in the
+// literal, b..x. Case `unsatisfied` at a trait call's callee name: a = the `Self` type, b = the
+// trait, which it does not implement.
+pub const C_HOLE_FMT: u8 = 8;
+pub const C_UNSATISFIED: u8 = 1;
 // An E0201 whose fix is decided at the body's end (`tc_diag.fixes`).
 pub const C_PENDING: u8 = 255;
 

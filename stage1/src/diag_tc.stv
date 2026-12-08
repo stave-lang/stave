@@ -196,8 +196,8 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
         let (f, s1, z1) = if lo == NONE then node_span(tree, lx, set, t, n) else tok_range(lx, set, t, lo, g.hi.as_slice()[k]);
         let case = g.case.as_slice()[k];
         // an f-string hole's E0006: its bytes (braces included) inside the literal, in a and b;
-        // E0208 at a hole's step: its bytes in b and x
-        let hole208 = code == 208 && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN);
+        // E0208 at a hole's step and E0901 at a hole: its bytes in b and x
+        let hole208 = (code == 208 && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN)) || (code == 901 && case == tc_rows.C_HOLE_FMT);
         let s = if code == 6 then g.a.as_slice()[k] else if hole208 then g.b.as_slice()[k] else s1;
         let z = if code == 6 then g.b.as_slice()[k] - s else if hole208 then g.x.as_slice()[k] - s else z1;
         if code == 6 {
@@ -407,6 +407,22 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
                 // `max` is written `a > b`, `min` `a < b`
                 let max = (&set.file(f as usize)[s as usize..(s + z) as usize]).eq(mem.str_bytes("max"));
                 d.arg("cmp", mem.str_bytes(if max then ">" else "<"));
+            }
+        } else if code == 901 && case == tc_rows.C_UNSATISFIED {
+            d.begin(901, "unsatisfied");
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("name", buf.as_slice());
+            d.arg("param", nm.tab.text(ds.name.as_slice()[g.b.as_slice()[k] as usize] as usize));
+        } else if code == 901 {
+            d.begin(901, "");
+            let name = if case == tc_rows.C_HOLE_FMT then mem.str_bytes("fmt") else &set.file(f as usize)[s as usize..(s + z) as usize];
+            d.arg("name", name);
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("param", buf.as_slice());
+            let x = g.why.as_slice()[k];
+            if x != NONE {
+                let (pf, ps, pz) = gparam_span(sg, tree, lx, set, t, ds.item.as_slice()[dd as usize], x as usize);
+                d.role("param", pf, ps, pz);
             }
         } else if code == 908 {
             let x = g.x.as_slice()[k] as usize;

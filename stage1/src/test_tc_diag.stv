@@ -631,6 +631,41 @@ test fn method_two_traits_supply_is_e0908() {
     debug.assert(tc.amb.len() >= (x as usize) + tc_rows.AMB_W, "the pair of a report is kept");
 }
 
+// Where token text needle first starts in src.
+fn pos(src: &str, needle: &str) -> u32 {
+    let h = mem.str_bytes(src);
+    let n = mem.str_bytes(needle);
+    let mut i: usize = 0;
+    while i + n.len() <= h.len() {
+        if h[i..i + n.len()].eq(n) { return i as% u32; }
+        i = i + 1;
+    }
+    return 0xffff_ffff;
+}
+
+// A member or operator no bound of a generic param provides is E0901 at its name or operator,
+// the param's name as related span: a method on a value, a method through the type, an operator.
+// A trait call whose `Self` does not implement the trait is case `unsatisfied` at the callee's
+// name; through a bound it holds.
+test fn members_no_bound_provides_are_e0901() {
+    let src = "trait K {\n    fn k(&self) -> u32;\n}\nstruct S {\n    a: u32,\n}\nfn a<T>(x: &T) -> u32 {\n    return x.k();\n}\nfn b<T>() -> u32 {\n    return T.mk();\n}\nfn c<T: Copy>(x: T, y: T) -> T {\n    return x + y;\n}\nfn e(s: &S) -> u32 {\n    return K.k(s);\n}\nfn g<T: K>(x: &T) -> u32 {\n    return K.k(x) + x.k();\n}\nfn main() {}\n";
+    let (d, _, _) = run_with(src, CORE_OPS);
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 4, "one report per site, none through a bound");
+    debug.assert(test_kit.has(ms, "`k` is not provided by the bounds of `T`\n"), "a method on a value");
+    debug.assert(test_kit.has(ms, "`mk` is not provided by the bounds of `T`\n"), "a method through the type");
+    debug.assert(test_kit.has(ms, "`+` is not provided by the bounds of `T`\n"), "an operator");
+    debug.assert(test_kit.has(ms, "`S` does not implement `K`\n"), "a trait call");
+    for i in 0..d.len() {
+        if d.start.as_slice()[i] == pos(src, "k();\n}\nfn b") {
+            debug.assert(d.rel_start.as_slice()[d.rel_hi.as_slice()[i] as usize - 1] == pos(src, "T>(x: &T)"), "the param's name as related span");
+        }
+        if d.start.as_slice()[i] == pos(src, "k(s)") { debug.assert(d.rel_hi.as_slice()[i] == d.rel_lo.as_slice()[i], "a trait call names no param"); }
+    }
+    debug.assert(occurrences(ms, "provided") == 3, "at the method's name, the name through the type, and the operator");
+}
+
 // An impl whose self type is the error type supplies nothing: the step that only it could take
 // is E0208 (beside the resolver's E0101 at the impl). An impl the `view` rule refuses for the
 // receiver is stage0's E0414 there, not reported here, and no E0208 is.
