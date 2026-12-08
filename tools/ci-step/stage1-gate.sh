@@ -169,8 +169,9 @@
 #
 # A call graph that cuts an instance at stage0's own limit of instances of one generic on a
 # chain (stage1 `callgraph` `CHAIN_LIMIT`) has no answer either: stage1 refuses (exit 2,
-# LIMIT_LINE). Where stage0 exits 1 with its E0902 that refusal is counted the same way: at most
-# LIMIT_REFUSED_MAX such roots; anywhere else (another error of stage0 too) it fails.
+# LIMIT_LINE). Where stage0 exits 1 with E0902 as its only error code that refusal is counted the
+# same way: at most LIMIT_REFUSED_MAX such roots; anywhere else (another error of stage0 too) it
+# fails.
 #
 # Manifests the tree cannot hold are written below target/stage1-gate/gen and are roots too: one
 # without read permission (E1002 `unreadable`; read as the owner), and ones with invalid UTF-8, a
@@ -998,7 +999,7 @@ if [ "${1:-}" = "--one" ]; then
   wcall=0
   if graph_refused "$d" "$s0" "$s1" "$WCALL_LINE"; then wcall=1; fi
   limit=0
-  if graph_refused "$d" "$s0" "$s1" "$LIMIT_LINE" && grep -q '"code":"E0902"' "$d/0/diags.txt" 2>/dev/null; then limit=1; fi
+  if graph_refused "$d" "$s0" "$s1" "$LIMIT_LINE" && [ "$(grep -o '"code":"E[0-9]*","severity":"error"' "$d/0/diags.txt" 2>/dev/null | sort -u)" = '"code":"E0902","severity":"error"' ]; then limit=1; fi
   if [ "$s0" -gt 2 ] || { [ "$s0" = 2 ] && [ "$refused" = 0 ] && [ "$cg_refused" = 0 ]; }; then
     echo "FAIL stage0 exit $s0: $root $* ($(head -c 200 "$d/stage0.err"))"
   elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && [ "$limit" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
@@ -1288,7 +1289,7 @@ if [ "$gmatch" -lt "$MEMBER_MATCH_MIN" ]; then echo "stage1-gate: member: $gmatc
 if [ "$fexact" -lt "$FLOW_EXACT_MIN" ]; then echo "stage1-gate: flow: $fexact roots exact, fewer than $FLOW_EXACT_MIN"; fail=1; fi
 if [ "$bexact" -lt "$BORROW_EXACT_MIN" ]; then echo "stage1-gate: borrow: $bexact roots exact, fewer than $BORROW_EXACT_MIN"; fail=1; fi
 if [ "$sexact" -lt "$STATS_EXACT_MIN" ]; then echo "stage1-gate: stats: $sexact roots exact, fewer than $STATS_EXACT_MIN"; fail=1; fi
-if [ "$lref_cut" -gt "$LIMIT_REFUSED_MAX" ]; then echo "stage1-gate: $lref_cut roots refused for an instance past stage0's limits where stage0 reports E0902, more than $LIMIT_REFUSED_MAX"; fail=1; fi
+if [ "$lref_cut" -gt "$LIMIT_REFUSED_MAX" ]; then echo "stage1-gate: $lref_cut roots refused for an instance past stage0's limits where E0902 is stage0's only error code, more than $LIMIT_REFUSED_MAX"; fail=1; fi
 if [ "$wref" -gt "$WCALL_REFUSED_MAX" ]; then echo "stage1-gate: $wref roots refused for an unresolved call where stage0 exits 1, more than $WCALL_REFUSED_MAX"; fail=1; fi
 if [ "$fxref" -gt "$EFFECTS_REFUSED_MAX" ]; then echo "stage1-gate: effects: $fxref roots whose check is stage0's have their report refused, more than $EFFECTS_REFUSED_MAX"; fail=1; fi
 if [ "$fxexact" -lt "$EFFECTS_EXACT_MIN" ]; then echo "stage1-gate: effects: $fxexact roots exact, fewer than $EFFECTS_EXACT_MIN"; fail=1; fi
