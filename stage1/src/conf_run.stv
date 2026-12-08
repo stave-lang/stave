@@ -255,25 +255,6 @@ fn compiler_error(err: &[u8]) -> string.String {
     return text.string_of(if text.starts_with(line, p) then &line[p.len()..line.len()] else line);
 }
 
-// The stage a refusal names: the word before ` is not implemented yet` (`` `typeck` ``,
-// `borrowck`), `lower` when there is none.
-pub fn needed_stage(err: &[u8]) -> string.String {
-    let pat = mem.str_bytes(" is not implemented yet");
-    let mut at = err.len();
-    for i in 0..err.len() {
-        if at == err.len() && text.starts_with(&err[i..err.len()], pat) { at = i; }
-    }
-    let mut lo = at;
-    while lo > 0 && err[lo - 1] != 32 && err[lo - 1] != 10 { lo = lo - 1; }
-    let mut w = &err[lo..at];
-    if w.len() >= 2 && w[0] == 96 && w[w.len() - 1] == 96 { w = &w[1..w.len() - 1]; }
-    let mut word = w.len() > 0;
-    for k in 0..w.len() {
-        if w[k] < 97 || w[k] > 122 { word = false; }
-    }
-    return text.string_of(if word then w else mem.str_bytes("lower"));
-}
-
 // Whether `ARGS` asks for a release build; Err: a flag this runner does not take.
 pub fn release_from_args(args: &[string.String]) -> Result<bool, string.String> {
     let mut release = false;
@@ -310,26 +291,60 @@ pub fn release_from_args(args: &[string.String]) -> Result<bool, string.String> 
     return Result.Ok(release);
 }
 
-// The verdict of a build stage1 refused (exit 2) before the stage its message names.
-pub fn judge_incomplete(ts: &conf_spec.Spec, status: &[u8], obs: &harness.Observed) -> Verdict {
-    let stage = needed_stage(status);
-    let lim = final_below(stage.as_bytes());
+// The verdict of a build that stopped before `stage`, a stage stage1 lacks for this program,
+// with exit status `exit` (stage0's rule for its own refused builds): the codes of the stages
+// before it are final and compared exactly; a negative test whose every annotated code is final
+// is judged on them; any other test needs the stage.
+pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
+    let mut fails = vec.Vec::<string.String>.new();
+    let e = compiler_error(status);
+    if exit == fmt_cmd.EXIT_BUG {
+        fails.push(string.String.from_str("compiler exit 3 (internal compiler error)"));
+        fails.push(f"compiler: {e}");
+        return Verdict.{ o: O_FAILED, details: fails };
+    }
+    let lim = final_below(stage);
     let exp_f = pick(&ts.expected, lim);
     let obs_f = pick(obs, lim);
-    let mut fails = vec.Vec::<string.String>.new();
     diff(&exp_f, &obs_f, &mut fails);
-    let e = compiler_error(status);
+    let st = text.string_of(stage);
     if fails.len() > 0 {
-        fails.push(f"(stopped before `{stage}`, not implemented yet; these codes are final)");
+        fails.push(f"(stopped before `{st}`, not implemented yet; these codes are final)");
         fails.push(f"compiler: {e}");
         return Verdict.{ o: O_FAILED, details: fails };
     }
     if ts.negative() && exp_f.len() == ts.expected.len() {
-        fails.push(string.String.from_str("compiler exit 2, expected 1"));
-        fails.push(f"compiler: {e}");
-        return Verdict.{ o: O_FAILED, details: fails };
+        if exit != fmt_cmd.EXIT_USER {
+            fails.push(f"compiler exit {exit}, expected 1");
+            fails.push(f"compiler: {e}");
+            return Verdict.{ o: O_FAILED, details: fails };
+        }
+        return Verdict.{ o: O_PASSED, details: fails };
     }
-    return verdict(O_NEEDS, stage);
+    return verdict(O_NEEDS, st);
+}
+
+// The verdict of a test's build: exit status `code`, `status` the non-diagnostic text after the
+// rendered diagnostics, `obs` what they were. A refusal (`fmt_cmd.refused_stage`) is judged
+// incomplete; any other exit is compared as stage0 compares it. O_PASSED: the build part passed.
+pub fn judge_build(ts: &conf_spec.Spec, code: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
+    match fmt_cmd.refused_stage(status) {
+        Option.Some(stage) => { return judge_incomplete(ts, stage.as_bytes(), code, status, obs); }
+        Option.None => {}
+    }
+    let mut fails = vec.Vec::<string.String>.new();
+    if code == fmt_cmd.EXIT_BUG || code == fmt_cmd.EXIT_USAGE {
+        let e = compiler_error(status);
+        fails.push(f"compiler: {e}");
+    }
+    let want: i32 = if ts.negative() then 1 else 0;
+    if code != want {
+        let what = if code == fmt_cmd.EXIT_BUG then " (internal compiler error)" else "";
+        fails.push(f"compiler exit {code}{what}, expected {want}");
+    }
+    diff(&ts.expected, obs, &mut fails);
+    if fails.len() > 0 { return Verdict.{ o: O_FAILED, details: fails }; }
+    return Verdict.{ o: O_PASSED, details: fails };
 }
 
 // Rust's `{:?}` of a string.
@@ -447,6 +462,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) 
         Result.Err(m) => { return verdict(O_FAILED, f"harness: {m}"); }
     }
     let mut b = build_cmd.Cli.defaults(!ts.check_only && !ts.parse_only);
+    b.conformance = true;
     b.parse_only = ts.parse_only;
     b.release = release;
     b.root = text.string_of(c.path.as_bytes());
@@ -460,20 +476,8 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) 
     let res = built.unwrap();
     let status = &res.err.as_slice()[res.shown..res.err.len()];
     let obs = pick(&res.observed, ST_NONE);
-    if res.code == fmt_cmd.EXIT_USAGE { return judge_incomplete(ts, status, &obs); }
-    let mut fails = vec.Vec::<string.String>.new();
-    if res.code == fmt_cmd.EXIT_BUG {
-        let e = compiler_error(status);
-        fails.push(f"compiler: {e}");
-    }
-    let want: i32 = if ts.negative() then 1 else 0;
-    if res.code != want {
-        let (x, what) = (res.code, if res.code == fmt_cmd.EXIT_BUG then " (internal compiler error)" else "");
-        fails.push(f"compiler exit {x}{what}, expected {want}");
-    }
-    diff(&ts.expected, &obs, &mut fails);
-    if fails.len() > 0 { return Verdict.{ o: O_FAILED, details: fails }; }
-    if ts.negative() || ts.check_only || ts.parse_only || !ts.is_run() { return Verdict.{ o: O_PASSED, details: fails }; }
+    let v = judge_build(ts, res.code, status, &obs);
+    if v.o != O_PASSED || ts.negative() || ts.check_only || ts.parse_only || !ts.is_run() { return v; }
     if !run_cmd.runnable(&target) {
         let tn = target.name.as_str();
         return verdict(O_NOT_RUN, f"E1001: target {tn} is not runnable on this host (binary built; pass --runner to run it)");

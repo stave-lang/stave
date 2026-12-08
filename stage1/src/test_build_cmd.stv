@@ -297,23 +297,23 @@ test fn release_roots_status_precedence_and_dump_errors() {
 
     let empty_u8: [u8; 0] = [];
     let mut eb = vec.Vec::<u8>.new();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, true, false, false, "tmp", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, true, false, false, "tmp", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, true, false, "nested", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, true, false, "nested", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_OK, "mir S_UNKNOWN stays 0 on check");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_OK, "mir S_UNKNOWN stays 0 on check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, "", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
+    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, false, "", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, false, "", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error stage0 reports and this run does not word: check exits 2");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error stage0 reports and this run does not word: check exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "the same on build");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "the same on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
 }
 
 // A cycle through a fn value made by another fn, on an unmarked fn: stage0 reports E1402.

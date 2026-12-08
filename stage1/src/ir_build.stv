@@ -245,9 +245,10 @@ pub fn promote_and_opt(
     // lowering itself is wrong.
     let lre = load.load_no_audit(lir_txt.as_slice());
     if !lre.ok() {
-        bytes.push_str(err, "stage1: `lower` is not implemented yet for this program: IR verifier: ");
-        err.extend_from_slice(lre.errs.msg.row(0));
-        err.push(10);
+        let mut why = vec.Vec::<u8>.new();
+        bytes.push_str(&mut why, "IR verifier: ");
+        why.extend_from_slice(lre.errs.msg.row(0));
+        fmt_cmd.push_refusal(err, "lower", why.as_slice());
         return EXIT_USAGE;
     }
     if want_lir { *lir_out = Option.Some(lir_txt); }
@@ -466,14 +467,14 @@ pub fn default_out(file: &str) -> Result<string.String, string.String> {
 
 fn push_fault_line(f: &cg.Fault, stage: &str, err: &mut vec.Vec<u8>) {
     if f.kind == cg.FK_UNSUPPORTED {
-        bytes.push_str(err, "stage1: `");
-        bytes.push_str(err, stage);
-        bytes.push_str(err, "` is not implemented yet for this program: ");
-    } else {
-        bytes.push_str(err, "stage1: internal compiler error: ");
-        bytes.push_str(err, stage);
-        bytes.push_str(err, " failed: ");
+        let mut why = vec.Vec::<u8>.new();
+        cg.push_fault(&mut why, f, cg.NONE);
+        fmt_cmd.push_refusal(err, stage, why.as_slice());
+        return;
     }
+    bytes.push_str(err, "stage1: internal compiler error: ");
+    bytes.push_str(err, stage);
+    bytes.push_str(err, " failed: ");
     cg.push_fault(err, f, cg.NONE);
     err.push(10);
 }

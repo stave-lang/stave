@@ -208,12 +208,18 @@ alone under `PARSE-ONLY`), debug unless `ARGS --release`, for its `TARGET`s or e
 the host baseline, and running a run test's binary from memory in the test's base directory.
 `ARGS` takes `--release` and `--compiler cpu|auto` (selecting no compiler: the runner is the
 compiler); any other flag fails the test (`harness: ARGS ...`). `RESOURCE-LIMIT` and
-`INTERP-REPORT` have no effect, as in `stave test`. A build stage1 refuses (exit 2) stopped before
-the stage its message names: the codes of the stages before it (stage0's code-to-stage table, at
-most through `borrowck`) are final and compared exactly, a mismatch failing the test with stage0's
-`(stopped before ...)` line; any other such test, and every test for a target stage1 builds no
-code for (AArch64 `TARGET`s, `gpu-sm86`) that needs one, is `not run ...: needs <stage> (not
-implemented yet)`, never passed. A directory that is no package runs each of its tests in a child
+`INTERP-REPORT` have no effect, as in `stave test`. A test is `ok` only when stage1 has checked
+everything stage0's verdict rests on, and `not run` only for a gap of stage1 itself. A build stage1
+refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this program: ... ``
+(exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage
+and is judged as stage0 judges its own refused builds: the codes of the stages before it
+(stage0's code-to-stage table, at most through `borrowck`) are final and compared exactly, a
+mismatch failing the test with stage0's `(stopped before ...)` line; a negative test whose every
+annotated code is final is judged on them and the exit status; any other such test, and every
+test for a target stage1 builds no code for (AArch64 `TARGET`s, `gpu-sm86`) that needs one, is
+`not run ...: needs <stage> (not implemented yet)`, never passed. Every other exit 2 is a failure,
+judged as stage0 judges a compiler exit 2 (`compiler: <message>`, `compiler exit 2, expected N`);
+a library root has no `fn main` there, as in stage0's test pipeline. A directory that is no package runs each of its tests in a child
 process, sequentially in name order: the stage1 executable itself (`/proc/self/exe`, started with
 this argv[0], environment, and working directory) as `stage1 test PATH --case NAME [--target T]
 [--timeout S]`, which runs PATH (a package or a `.stv` file) as the one test NAME, with no `test

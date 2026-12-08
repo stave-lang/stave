@@ -141,7 +141,10 @@ pub fn not_runnable(t: &files.Target, json: bool) -> i32 {
 // The `codegen` refusal of a target stage1 builds no code for; exit 2.
 pub fn no_codegen(t: &files.Target) -> i32 {
     let tn = t.name.as_str();
-    io.eprint(f"stage1: `codegen` is not implemented yet for this program: target `{tn}` is not supported for codegen by stage1\n");
+    let why = f"target `{tn}` is not supported for codegen by stage1";
+    let mut line = vec.Vec::<u8>.new();
+    fmt_cmd.push_refusal(&mut line, "codegen", why.as_bytes());
+    let _ = io.write_all(2, line.as_slice());
     return fmt_cmd.EXIT_USAGE;
 }
 
