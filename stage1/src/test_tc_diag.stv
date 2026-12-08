@@ -594,6 +594,23 @@ test fn value_of_another_type_called() {
     debug.assert(d.len() == 4, "one report each");
 }
 
+// A field named twice in a struct literal is E0105 `literal-field` at the second name, in a fn
+// body and in an initializer; a name no field has stays E0208.
+test fn field_given_twice_in_a_literal() {
+    let (d, _) = check("struct P { pub a: u32, pub b: u32 }\nenum E { V { x: u8 } }\nconst K: P = P.{ a: 1, a: 2, b: 3 };\nfn f() {\n    let p = P.{ a: 1, b: 2, a: 3, c: 4 };\n    let e = E.V.{ x: 1, x: 2 };\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "field `a` of `main.P` is given twice in one struct literal\n"), "a struct's field");
+    debug.assert(test_kit.has(ms, "field `x` of `main.E.V` is given twice in one struct literal\n"), "a record variant's field");
+    let mut n: u32 = 0;
+    let mut u: u32 = 0;
+    for k in 0..d.len() {
+        if d.code.as_slice()[k] == 105 { n = n + 1; }
+        if d.code.as_slice()[k] == 208 { u = u + 1; }
+    }
+    debug.assert(n == 3 && u == 1, "one E0105 per repeated name, the unknown name E0208");
+}
+
 // A tuple variant called with `()` under a context of the error type is E0201 `arity`, as under
 // any other context.
 test fn variant_without_payload_under_error_context() {

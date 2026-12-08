@@ -1375,13 +1375,26 @@ impl tc_rows.Typeck {
         }
         if ds.kind.as_slice()[d as usize] == decls.DK_ENUM { return (NONE, self.err(), NONE); }
         let owner = if ds.kind.as_slice()[d as usize] == decls.DK_VARIANT then ds.parent.as_slice()[d as usize] else d;
-        // a name no field of d has: E0208 at it (the struct's or enum's name its type), whatever
+        // a name no field of d has: E0208 at it (the struct's or enum's name its type); a field
+        // named again: E0105 `literal-field` at it, its first naming token related; whatever
         // else the literal gives
         let kk = tree.kids.row(sl);
         for j in 0..kk.len() {
             let nt = first_tok(tree, self.base + kk[j] as usize) - 2;
-            if tk(t, nt) == terminals.T_IDENT && tk(t, nt + 1) == terminals.T_COLON && member(ds, d, nm.tok_str.as_slice()[nt as usize]) == NONE {
+            if tk(t, nt) != terminals.T_IDENT || tk(t, nt + 1) != terminals.T_COLON { continue; }
+            let f = member(ds, d, nm.tok_str.as_slice()[nt as usize]);
+            if f == NONE {
                 self.report_span(208, tc_rows.C_LIT_FIELD, nt, nt, r as% u32, NONE, owner, NONE);
+                continue;
+            }
+            for k in 0..j {
+                let ft = first_tok(tree, self.base + kk[k] as usize) - 2;
+                if tk(t, ft) == terminals.T_IDENT && nm.tok_str.as_slice()[ft as usize] == nm.tok_str.as_slice()[nt as usize] {
+                    self.report_span(105, tc_rows.C_LIT_FIELD, nt, nt, r as% u32, NONE, d, NONE);
+                    let last = self.dg.x.len() - 1;
+                    self.dg.x.as_mut_slice()[last] = ft;
+                    break;
+                }
             }
         }
         let gl = sg.cx.gens.lo.as_slice();
