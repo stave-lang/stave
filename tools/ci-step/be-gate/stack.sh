@@ -277,29 +277,12 @@ emt_release_every=4
 emt_max_rejects=41
 # jobs whose stack section differs from stage0's in `runstack` / `truncated` or in the `nodes`
 # keys: ROOT TARGET MODE
-emt_max_known_sec=12
+emt_max_known_sec=0
 emt_known_sec='
-tests/conformance/run/rank_threads.stv aarch64-linux debug
-tests/conformance/run/rank_threads.stv aarch64-linux release
-tests/conformance/run/rank_threads.stv x86_64-linux debug
-tests/conformance/run/rank_threads.stv x86_64-linux release
-tests/conformance/types/flat_accept.stv aarch64-linux debug
-tests/conformance/types/flat_accept.stv x86_64-linux debug
-tests/conformance/types/frozen_accept.stv aarch64-linux debug
-tests/conformance/types/frozen_accept.stv x86_64-linux debug
-tests/conformance/types/static_mutex_once.stv aarch64-linux debug
-tests/conformance/types/static_mutex_once.stv aarch64-linux release
-tests/conformance/types/static_mutex_once.stv x86_64-linux debug
-tests/conformance/types/static_mutex_once.stv x86_64-linux release
 '
 # jobs whose stage1 text builds to other bytes than stage0's: ROOT TARGET MODE
-emt_max_known_elf=5
+emt_max_known_elf=0
 emt_known_elf='
-tests/conformance/types/frozen_accept.stv aarch64-linux debug
-tests/conformance/types/frozen_accept.stv x86_64-linux debug
-tests/conformance/types/static_mutex_once.stv aarch64-linux debug
-tests/conformance/types/static_mutex_once.stv aarch64-linux release
-tests/conformance/types/static_mutex_once.stv x86_64-linux release
 '
 be_stage1
 emt_t0=$(date +%s)
