@@ -57,6 +57,16 @@ fn run(main_src: &str) -> Run {
 
 // As `run`, with module `std.extra` of source extra (none when empty).
 fn run_std(main_src: &str, extra: &str) -> Run {
+    return run_in(main_src, extra, false);
+}
+
+// As `run`, the graph with the built-in packages' bodies and the instances' (`build_all`).
+fn run_all(main_src: &str) -> Run {
+    return run_in(main_src, "", true);
+}
+
+// As `run_std`, the graph of `build_all` when whole.
+fn run_in(main_src: &str, extra: &str, whole: bool) -> Run {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -72,7 +82,7 @@ fn run_std(main_src: &str, extra: &str) -> Run {
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let g = callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let g = if whole then callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let mut d = diag.Diags.new();
     let fx = recursion.check(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut gname = vec.Vec::<u32>.new();
@@ -622,6 +632,13 @@ test fn drop_cycle() {
     debug.assert(s.d.len() == 0, "the `drop` marked: no E1402, and on a cycle: no E1411");
 }
 
+test fn partial_graph_answers() {
+    let r = run_all(GENERIC_STRUCT);
+    debug.assert(!r.g.whole && r.fx == recursion.FX_STOP, "a graph that answers nothing with an unmarked fn's cycle: stage0 surely reports it, no effect code");
+    let s = run_all(GENERIC_TYPE);
+    debug.assert(!s.g.whole && s.fx == recursion.FX_REPORT, "no cycle: the effect codes are reported");
+}
+
 const MOVED: &str = "struct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        if self.k == 7 {\n            let n = N.{ k: 0u64 };\n            take(n);\n            return;\n        }\n    }\n}\nfn take(n: N) {\n    let j = n.k;\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";
 
 test fn drops_do_not_follow_flow() {
@@ -743,6 +760,16 @@ test fn std_drop_bounds() {
     debug.assert(!r.g.whole && r.g.why == callgraph.W_STD && r.d.len() == 0, "a std `Drop` impl bounded by a trait with methods may call user code: no answer");
     let s = run_std(STALE, BAG);
     debug.assert(s.g.whole && s.count(1411) == 1, "bounds without methods: answered");
+}
+
+const HOOK_MAKER: &str = "import std.core;\npub trait Hook {\n    fn hook(&self);\n}\npub struct Bag<T> {\n    v: T,\n}\nimpl<T: Hook> core.Drop for Bag<T> {\n    fn drop(&mut self) {\n        self.v.hook();\n    }\n}\npub fn bag<T: Hook>(v: T) -> Bag<T> {\n    return Bag.{ v: v };\n}\n";
+
+const HOOK_USE: &str = "import std.extra;\nstruct D {\n    k: u64,\n}\nimpl extra.Hook for D {\n    fn hook(&self) {\n        if self.k > 0 { let b = extra.bag(D.{ k: self.k - 1 }); }\n    }\n}\nfn main() {\n    let b = extra.bag(D.{ k: 2u64 });\n}\n";
+
+test fn std_drop_hook_cycle() {
+    let r = run_in(HOOK_USE, HOOK_MAKER, true);
+    debug.assert(!r.g.whole && r.g.why == callgraph.W_STD, "a std `Drop` impl bounded by a trait with methods: no answer");
+    debug.assert(r.d.len() == 0 && r.fx == recursion.FX_STOP, "its instance read: the cycle through the user method it calls is in the graph, stage0 surely reports it");
 }
 
 const POISON_FIRST: &str = "struct Bad {\n    x: Nope,\n}\nstruct N {\n    k: u64,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let n = N.{ k: 0u64 };\n    }\n}\nfn aaa(b: Bad) {\n}\nfn main() {\n    let m = N.{ k: 3u64 };\n}\n";

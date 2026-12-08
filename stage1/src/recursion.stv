@@ -197,15 +197,20 @@ fn unmarked(g: &callgraph.Graph, ds: &decls.Decls, v: u32, glue: bool) -> bool {
     return g.kind.as_slice()[v as usize] == callgraph.NK_FN && !is_rec(g, ds, v) && !(glue && g.lib.as_slice()[v as usize]);
 }
 
-// Whether a cycle component of g needs a marker (`needs_marker`), for a graph `check` answers
-// nothing for (`whole` false).
-fn marker_cycle(g: &callgraph.Graph, ds: &decls.Decls) -> bool {
+// What a graph `check` words nothing for (`whole` false) leaves the effect pass: each cycle it
+// has is a cycle of stage0's (it lacks calls, it adds none), its component maybe larger there.
+// `FX_STOP` when stage0 surely reports one (`surely_error`), else `FX_UNDECIDED` when one needs a
+// marker (`needs_marker`), else `FX_REPORT`.
+fn partial_fx(g: &callgraph.Graph, ds: &decls.Decls) -> u8 {
     let cx = context(g);
     let count = cx.m_lo.len() - 1;
+    let mut fx = FX_REPORT;
     for c in 0..count {
-        if cx.cyclic(g, c) && needs_marker(g, ds, cx.members(c)) { return true; }
+        if !cx.cyclic(g, c) { continue; }
+        if surely_error(g, ds, cx.members(c)) { return FX_STOP; }
+        if needs_marker(g, ds, cx.members(c)) { fx = FX_UNDECIDED; }
     }
-    return false;
+    return fx;
 }
 
 // Whether node n is a fn declared `rec fn`.
@@ -379,10 +384,11 @@ struct Msg {
 // report a recursion error (E1402 / E1409). stage0 runs its effect pass only on a program without
 // errors, so after no such error.
 // `FX_STOP`: stage0 surely reports one (a decided cycle with a message, worded here or not; a
-// cycle not decided with a closure, a `spawn` body, or a user fn not marked): no effect code.
+// cycle not decided, or of a graph that answers nothing, `whole` false, with a closure, a `spawn`
+// body, or a user fn not marked): no effect code.
 // `FX_UNDECIDED`: else a cycle that needs a marker (`needs_marker`) is not decided (or the graph
-// answers nothing, `whole` false, and has one): stage0 may report one; its effect codes are
-// reported (a program is then at worst rejected with another code).
+// answers nothing and has one): stage0 may report one; its effect codes are reported (a program
+// is then at worst rejected with another code).
 // Either, where no error is worded here, refuses the program (`REFUSAL`): never accepted.
 // `FX_REPORT`: anything else, a cycle of `rec fn`s whose answer is not known included. A graph
 // with a call it does not resolve (`unresolved`) answers nothing here: the program is refused for
@@ -401,7 +407,7 @@ pub const REFUSAL: &str = "a call cycle stage0 may reject, without its diagnosti
 // order of all of them is known (`leads`).
 pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> u8 {
     let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
-    if !g.whole { return if !g.unresolved && marker_cycle(g, ds) then FX_UNDECIDED else FX_REPORT; }
+    if !g.whole { return if g.unresolved then FX_REPORT else partial_fx(g, ds); }
     let n = g.nodes();
     let cx = context(g);
     let count = cx.m_lo.len() - 1;
