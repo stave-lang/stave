@@ -290,23 +290,27 @@ test fn release_roots_status_precedence_and_dump_errors() {
 
     let empty_u8: [u8; 0] = [];
     let mut eb = vec.Vec::<u8>.new();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, true, false, false, "tmp", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, true, false, false, "tmp", "", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, true, false, "nested", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, true, false, "nested", "", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, true, "", "match", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, true, "", "match", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_OK, "mir S_UNKNOWN stays 0 on check");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, true, "", "match", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_OK, "mir S_UNKNOWN stays 0 on check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, "", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
+    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, "", "", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, false, false, lw.S_OK, &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error stage0 reports and this run does not word: check exits 2");
+    debug.assert(build_cmd.resolve_status(false, false, true, false, false, false, false, false, false, "", "", false, false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error stage0 reports and this run does not word: check exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "the same on build");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, false, "", "", false, false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "the same on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, false, false, false, "", "", false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
+    debug.assert(build_cmd.resolve_status(true, false, true, false, true, false, false, false, false, "", "", false, false, true, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(false, false, true, false, true, false, false, false, false, "", "", false, true, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`inherited` is not implemented yet"), "a refused caller of the inherited-feature rule refuses check, whatever errors were printed");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(true, false, true, false, false, false, false, false, false, "", "", true, true, false, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`inherited` is not implemented yet"), "the same on build, before the body-error refusal");
 }
 
 // A cycle through a fn value made by another fn, on an unmarked fn: stage0 reports E1402.
@@ -784,12 +788,31 @@ test fn inherited_wide_type_not_held_builds() {
     debug.assert(r.code == 0 && r.has_elf, "built");
 }
 
-// One caller refused next to one with a worded report: no part of the rule's lines is printed,
-// and the build is refused.
-test fn inherited_refusal_withholds_the_other_reports() {
-    let src = with_holds("fn c1(n: u32) -> usize needs(fma) requires(n > 1) {\n    return holds::<f32x8>();\n}\nfn c2() -> usize needs(fma) {\n    return holds::<i32x8>();\n}\nfn main() -> i32 {\n    return 0;\n}\n");
-    let r = run_disk_as(src.as_str(), false, true, true);
-    debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && e0704_lines(r.err.as_slice()) == 0, "refused, no E0704 line");
+// A caller refused (a fn type with `needs` written in its body) next to one with a worded report
+// and an error elsewhere: the lines known are printed, and `check` and `build` both refuse the
+// program (exit 2, no ELF), never exit 1 with a part of stage0's lines.
+test fn inherited_refusal_whatever_else_is_printed() {
+    let src = with_holds("fn w(x: u32) -> u32 needs(fma) {\n    return x;\n}\nfn c1() -> usize needs(fma) {\n    let g: fn(u32) -> u32 needs(fma) = w;\n    return holds::<f32x8>() + g(1) as usize;\n}\nfn c2() -> usize needs(fma) {\n    return holds::<i32x8>();\n}\nfn bad() -> u32 {\n    let x: u32 = 1u64;\n    return x;\n}\nfn main() -> i32 {\n    return 0;\n}\n");
+    let line = "stage1: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic\n";
+    for i in 0..2usize {
+        let r = run_disk_as(src.as_str(), false, true, i == 1);
+        let e = r.err.as_slice();
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf, "refused, exit 2");
+        debug.assert(test_kit.has(e, "\"code\":\"E0201\"") && e0704_lines(e) == 1, "the mismatch and `c2`'s report are printed");
+        debug.assert(text.ends_with(e, mem.str_bytes(line)), "the refusal line follows the diagnostics");
+    }
+}
+
+// A caller with an edge to an instance holding a vector no feature holds (stage0's E0702 case
+// `inherited`, not worded here) and a worded report: refused, not exit 1 with the report alone.
+test fn inherited_wide_edge_next_to_a_report_refuses() {
+    let src = with_holds("fn c() -> usize needs(fma) {\n    return holds::<f32x32>() + holds::<f32x8>();\n}\nfn main() -> i32 {\n    return 0;\n}\n");
+    for i in 0..2usize {
+        let r = run_disk_as(src.as_str(), false, true, i == 1);
+        let e = r.err.as_slice();
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && e0704_lines(e) == 1, "the `f32x8` report, then the refusal");
+        debug.assert(test_kit.has(e, "`inherited` is not implemented yet"), "the rule's refusal");
+    }
 }
 
 // A contract clause holding a closure, an f-string, or a `&mut` borrow (stage0's E0211, not
@@ -808,15 +831,15 @@ test fn contract_operand_forms_refused() {
 
 // Where stage0 rejects by a diagnostic stage1 does not word (a caller whose error state is not
 // known: a `requires` clause, a fn type with `needs` written in the body; a value the body holds
-// wider than its features), the build is refused, never built.
+// wider than its features), the program is refused, never built.
 test fn inherited_refused_where_not_worded() {
     let req = with_holds("fn c(n: u32) -> usize needs(fma) requires(n > 0) {\n    return holds::<f32x8>();\n}\nfn main() -> i32 {\n    return 0;\n}\n");
     let fnty = with_holds("fn w(x: u32) -> u32 needs(fma) {\n    return x;\n}\nfn c() -> usize needs(fma) {\n    let g: fn(u32) -> u32 needs(fma) = w;\n    return holds::<f32x8>() + g(1) as usize;\n}\nfn main() -> i32 {\n    return 0;\n}\n");
     let held = "fn none<T>() -> Option<T> {\n    return Option.None;\n}\nfn cnt<T>(o: Option<T>) -> usize {\n    return if o.is_some() then 1 else 0;\n}\nfn c() -> usize needs(fma) {\n    return cnt::<f32x8>(none::<f32x8>());\n}\nfn main() -> i32 {\n    return 0;\n}\n";
     let srcs = [req.as_str(), fnty.as_str(), held];
-    for i in 0..3usize {
-        let r = run_disk_as(srcs[i], false, true, true);
-        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "`typeck` is not implemented yet"), "refused with exit 2, no ELF");
+    for i in 0..6usize {
+        let r = run_disk_as(srcs[i / 2], false, true, i % 2 == 1);
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "`inherited` is not implemented yet"), "refused with exit 2, no ELF");
     }
 }
 

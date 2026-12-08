@@ -534,6 +534,7 @@ pub fn resolve_status(
     mir_why: &str,
     unk_why: &str,
     typeck_gap: bool,
+    inh_refused: bool,
     rec_refused: bool,
     lir_state: u8,
     lir_msg: &[u8],
@@ -558,6 +559,15 @@ pub fn resolve_status(
     if ir_err_code == fmt_cmd.EXIT_BUG {
         err_buf.extend_from_slice(ir_err);
         return fmt_cmd.EXIT_BUG;
+    }
+    // stage0 may reject a call by the features its instance inherits where this run does not word
+    // it (`inherited.check`): the diagnostics printed are a part of stage0's, no answer, so the
+    // program is refused whatever else was printed
+    if inh_refused {
+        bytes.push_str(err_buf, "stage1: `inherited` is not implemented yet for this program: ");
+        bytes.push_str(err_buf, inherited.REFUSAL);
+        bytes.push_str(err_buf, "\n");
+        return fmt_cmd.EXIT_USAGE;
     }
     if has_errs { return fmt_cmd.EXIT_USER; }
     // stage0 may report a recursion error this run does not word (`recursion.check`): refused,
@@ -737,6 +747,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut mir_why = string.String.new();
     let mut unk_why = string.String.new();
     let mut typeck_gap = false;
+    let mut inh_refused = false;
     // what the recursion answers leave the run (`recursion.FX_*`)
     let mut rec_fx = recursion.FX_REPORT;
     let mut has_elf = false;
@@ -778,7 +789,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
             let target_row = bytes.target_row(target.name.as_bytes());
             let base = sigs.baseline(target.name.as_bytes());
-            inherited.check(&mut d, &mut bk_opt, &cg, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
+            inh_refused = inherited.check(&mut d, &mut bk_opt, &cg, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &nm); }
             let so_far = d.order(ft.rank.as_slice());
@@ -889,7 +900,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
         return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_out, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
     }
-    let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, rec_fx != recursion.FX_REPORT, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, inh_refused, rec_fx != recursion.FX_REPORT, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     let mut tests = harness.TestSet.new();
     if final_code == fmt_cmd.EXIT_OK {
         match kept {

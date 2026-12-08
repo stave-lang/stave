@@ -178,6 +178,12 @@
 # roots. Anywhere else it fails as any other stage1 exit above 1. At most EFFECTS_REFUSED_MAX
 # roots whose run above equals stage0's have their effect report refused by stage1.
 #
+# Where the inherited-feature check (stage1 `inherited`, x86 targets) refuses a caller (stage0 may
+# reject it by a code stage1 does not word there), stage1's diagnostics are a part of stage0's
+# whatever else it printed: it refuses the program (exit 2, INH_LINE after its diagnostics). Where
+# stage0 exits 1 that refusal is the right answer and is counted: at most INH_REFUSED_MAX such
+# roots; its diagnostics are compared as on any other root. Anywhere else it fails.
+#
 # A call graph that cuts an instance at stage0's own limit of instances of one generic on a
 # chain (stage1 `callgraph` `CHAIN_LIMIT`) has no answer either: stage1 refuses (exit 2,
 # LIMIT_LINE). Where stage0 exits 1 with its E0902 that refusal is counted the same way: at most
@@ -236,6 +242,8 @@ EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" |
 WCALL_REFUSED_MAX=2
 WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose callee is not resolved'
 LIMIT_REFUSED_MAX=3
+INH_REFUSED_MAX=14
+INH_LINE="stage1: \`inherited\` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic"
 LIMIT_LINE="stage1: not supported: the call graph is not whole: an instance past stage0's instantiation limits"
 EFFECTS_REFUSED_MAX=42
 E0910_MATCH_MIN=5
@@ -1004,7 +1012,7 @@ if [ "${1:-}" = "--one" ]; then
     dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,stats,lir
   fi
   echo "0 0 0 0 0 0" > "$d/lir.count"
-  rm -f "$d/lir.open" "$d/rec.refused"
+  rm -f "$d/lir.open" "$d/rec.refused" "$d/inh.refused"
   # the root as refused-open.txt names it
   rel="${root#"$ROOT/tests/conformance/"}"
   listed=0
@@ -1034,9 +1042,11 @@ if [ "${1:-}" = "--one" ]; then
   if graph_refused "$d" "$s0" "$s1" "$WCALL_LINE"; then wcall=1; fi
   limit=0
   if graph_refused "$d" "$s0" "$s1" "$LIMIT_LINE" && grep -q '"code":"E0902"' "$d/0/diags.txt" 2>/dev/null; then limit=1; fi
+  inh=0
+  if graph_refused "$d" "$s0" "$s1" "$INH_LINE"; then inh=1; : > "$d/inh.refused"; fi
   if [ "$s0" -gt 2 ] || { [ "$s0" = 2 ] && [ "$refused" = 0 ] && [ "$cg_refused" = 0 ]; }; then
     echo "FAIL stage0 exit $s0: $root $* ($(head -c 200 "$d/stage0.err"))"
-  elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && [ "$limit" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
+  elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && [ "$limit" = 0 ] && [ "$inh" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/flow.txt" ] || [ ! -f "$d/0/borrow.txt" ] || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
@@ -1164,7 +1174,7 @@ if [ "${1:-}" = "--one" ]; then
       echo "DIFF diags E0106 of stage1 not among stage0's: $root $*"
     elif [ "$s1" -le 1 ] && [ "$s1" != "$([ "$errs" -gt 0 ] && echo 1 || echo 0)" ]; then
       echo "FAIL stage1 exit $s1 with $errs errors: $root $*"
-    elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
+    elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ] && [ "$inh" = 0 ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
     elif ! stats_lines "$d"; then
       echo "DIFF stats $root $* (stage1: $(tr '\n' ';' < "$d/1/stats.m" | head -c 200) stage0: $(tr '\n' ';' < "$d/0/stats.m" | head -c 200))"
@@ -1297,6 +1307,7 @@ lref_cut=$(awk '$1 == "SAME" { s += $45 } END { print s + 0 }' "$OUT/result.txt"
 fmatch=$(awk '$1 == "SAME" { s += $46 } END { print s + 0 }' "$OUT/result.txt")
 fall=$(awk '$1 == "SAME" { s += $47 } END { print s + 0 }' "$OUT/result.txt")
 rrefused=$(awk '{ print $1 }' "$LIST" | while read -r n; do [ -f "$OUT/w/$n/rec.refused" ] && echo "$n"; done | wc -l)
+irefused=$(awk '{ print $1 }' "$LIST" | while read -r n; do [ -f "$OUT/w/$n/inh.refused" ] && echo "$n"; done | wc -l)
 # the `?` records of stage1's `lir` by reason and word, and by reason alone
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
@@ -1341,6 +1352,7 @@ if [ "$fexact" -lt "$FLOW_EXACT_MIN" ]; then echo "stage1-gate: flow: $fexact ro
 if [ "$bexact" -lt "$BORROW_EXACT_MIN" ]; then echo "stage1-gate: borrow: $bexact roots exact, fewer than $BORROW_EXACT_MIN"; fail=1; fi
 if [ "$sexact" -lt "$STATS_EXACT_MIN" ]; then echo "stage1-gate: stats: $sexact roots exact, fewer than $STATS_EXACT_MIN"; fail=1; fi
 if [ "$lref_cut" -gt "$LIMIT_REFUSED_MAX" ]; then echo "stage1-gate: $lref_cut roots refused for an instance past stage0's limits where stage0 reports E0902, more than $LIMIT_REFUSED_MAX"; fail=1; fi
+if [ "$irefused" -gt "$INH_REFUSED_MAX" ]; then echo "stage1-gate: $irefused roots refused by the inherited-feature check where stage0 reports an error, more than $INH_REFUSED_MAX"; fail=1; fi
 if [ "$wref" -gt "$WCALL_REFUSED_MAX" ]; then echo "stage1-gate: $wref roots refused for an unresolved call where stage0 reports an error stage1 lacks, more than $WCALL_REFUSED_MAX"; fail=1; fi
 if [ "$fxref" -gt "$EFFECTS_REFUSED_MAX" ]; then echo "stage1-gate: effects: $fxref roots whose check is stage0's have their report refused, more than $EFFECTS_REFUSED_MAX"; fail=1; fi
 if [ "$fxexact" -lt "$EFFECTS_EXACT_MIN" ]; then echo "stage1-gate: effects: $fxexact roots exact, fewer than $EFFECTS_EXACT_MIN"; fail=1; fi

@@ -15,8 +15,8 @@
 // type table has a vector or mask wider than the baseline's registers (else every instance's
 // features are the declared ones). A caller whose body has an error is left out (stage0's graph
 // gives such a body no edges). Stage0 rejects the program, by a diagnostic stage1 does not word,
-// at a caller (the caller is refused: its body is marked as one with an error, so a build stops
-// with "not implemented"):
+// at a caller (the caller is refused: its body is marked as one with an error, and the program
+// is refused, `REFUSAL`):
 // - whose error state is not known (`tc_facts.B_ERROR_UNK`, unless marked only for its SIMD
 //   types in a fn with `needs(..)`, whose written types are not gated by width; `B_UNKNOWN`) and
 //   that reaches such an instance: stage0 reports its body's error or this call rule;
@@ -26,8 +26,9 @@
 //   state is not known (stage0's graph gives it no edges where it has an error);
 // - that reaches an instance or glue holding a vector no feature holds (stage0's E0702 case
 //   `inherited` at that edge; its other reports stand).
-// Where the reports of a refused caller are not known, no line of the rule is printed: a part of
-// stage0's lines is no answer.
+// The reports of the other callers are printed, each one of stage0's; a refused caller's are
+// where they are known. The run's diagnostics are then a part of stage0's, so its answer is the
+// refusal, whatever else it printed.
 import ast;
 import bkinds;
 import callgraph;
@@ -166,8 +167,11 @@ impl Scratch {
     }
 }
 
+// Why a program with a refused caller is refused.
+pub const REFUSAL: &str = "a call whose instance's features stage0 may reject, without its diagnostic";
+
 // The check, run after the borrow pass, on a lowering state of its own around bk_opt's kinds
-// (given back, with the rows the instances asked for).
+// (given back, with the rows the instances asked for). True when a caller is refused.
 pub fn check(
     d: &mut diag.Diags,
     bk_opt: &mut Option<bkinds.BKinds>,
@@ -189,8 +193,8 @@ pub fn check(
     x86: bool,
     target: u32,
     base: u64,
-) {
-    if !x86 || cg.truncated || !wide_types(&sg.cx.tab, mono.max_vector_bits(base)) { return; }
+) -> bool {
+    if !x86 || cg.truncated || !wide_types(&sg.cx.tab, mono.max_vector_bits(base)) { return false; }
     let mut callers = vec.Vec::<u32>.new();
     let mut known = vec.Vec::<bool>.new();
     for c in 0..ds.decls() {
@@ -201,9 +205,9 @@ pub fn check(
         callers.push(c as% u32);
         known.push(f & tc_facts.B_UNKNOWN == 0 && (f & tc_facts.B_ERROR_UNK == 0 || (f & tc_facts.B_SIMD_UNK != 0 && sg.feats.as_slice()[c] != 0)));
     }
-    if callers.len() == 0 { return; }
+    if callers.len() == 0 { return false; }
     let taken = mem.replace(bk_opt, Option.None);
-    if taken.is_none() { return; }
+    if taken.is_none() { return false; }
     let b = taken.unwrap();
     let mut lo = lw.new(tc_traits.new(&*sg, ds, fl, md, nm), b, ds, sg.cx.tab.len());
     let kn = lw_known.build(fl, md, ds, nm, tc);
@@ -220,17 +224,10 @@ pub fn check(
     lo.adopt(&mut sg.cx.tab);
     let none = bkinds.BKinds.empty();
     *bk_opt = Option.Some(mem.replace(&mut lo.bk, none));
-    if refused.len() > 0 {
-        // stage0's lines of a refused caller are not known: a part of the rule's lines is no
-        // answer, so the program gets none of them and is refused as a whole
-        for i in 0..f.caller.len() {
-            refused.push(f.caller.as_slice()[i]);
-        }
-        f.truncate(0);
-    }
     report(d, &f, sg, ds, md, nm, lx, set, t, tc);
     unsafety.mark(tc, unworded.as_slice(), tc_facts.B_ERROR);
     unsafety.mark(tc, refused.as_slice(), tc_facts.B_ERROR);
+    return refused.len() > 0 || unworded.len() > 0;
 }
 
 // Refuses each caller of f that reaches a generic body whose error state is not known (as for a
