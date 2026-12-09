@@ -255,10 +255,13 @@ compiler); any other flag fails the test (`harness: ARGS ...`). `RESOURCE-LIMIT`
 everything stage0's verdict rests on, and `not run` only for a gap of stage1 itself. The runner's
 `check` (`CHECK-ONLY`) refuses where `build` does: a body the type checker marked bad without its
 diagnostic (`typeck`) or one MIR building cannot judge (`mir`). A body marked bad with no error
-diagnostic in its source (of a `const` or `static`: its whole item) is a `typeck` gap whatever
-other errors the run has (a body stage0 leaves silent for using an item dropped for a syntax
-error or a failed import looks the same to stage1, and counts too). Every refusal reason (`recursion`, `typeck`, `sigs`, `borrowck`, `mir`,
-`lower`) is checked before the errors exit: the runner's build or check refuses even with errors
+diagnostic in its source is a `typeck` gap whatever other errors the run has (a body stage0
+leaves silent for using an item dropped for a syntax error or a failed import looks the same to
+stage1, and counts too). So is a `const` or `static` marked bad that reaches, through the names
+its item and the items it reaches use, another declaration that failed (marked bad, or a const,
+static, type alias, or field whose type has an error): its mark may stand for that one's error,
+which no diagnostic in its own source words. Every refusal reason (`recursion`, `typeck`, `sigs`,
+`borrowck`, `mir`, `lower`) is checked before the errors exit: the runner's build or check refuses even with errors
 (its diagnostics still observed), where the command line exits 1 unless the run's diagnostics
 may be short of stage0's (refused on every command, above); of several reasons the runner's
 build or check says the one naming the earliest stage (`recursion`, `inherited`, and `sigs` rank
@@ -272,11 +275,13 @@ implemented yet) ``, which adds stage0's `; these codes are final` when a final 
 diagnostic stage1 printed that the test does not expect is `unexpected:` at any stage (stage1
 prints none stage0 does not, and the refused stage only adds codes); an expected one stage1 did
 not print is `missing:` only for a code of a stage before it (stage0's code-to-stage table, at
-most through `borrowck`: final, as in stage0's rule for its own refused builds). Otherwise the
-test is `not run ...: needs <stage> (not implemented yet)`, never passed, even a negative test
-whose every annotated code is final, followed by one indented `missing, not final: <severity>
-<code> at <file>:<line>` line per expected diagnostic stage1 did not print (in key order).
-Every other exit 2 is a failure, judged
+most through `borrowck`: final, as in stage0's rule for its own refused builds; under
+`inherited`, which runs after borrowck, borrowck's codes are final too). Otherwise the test is
+`not run ...: needs <stage> (not implemented yet)`, never passed, even a negative test whose
+every annotated code is final. Either result then has one indented `missing, not final:
+<severity> <code> at <file>:<line>` line per expected diagnostic not final that stage1 did not
+print (in key order), and last the refusal's reason, `compiler: <message>`. Every other exit 2 is
+a failure, judged
 as stage0 judges a compiler exit 2 (`compiler: <message>`, `compiler exit 2, expected N`); a
 library root has no `fn main` there, as in stage0's test pipeline. For a target stage1 builds no
 code for, all that stage1 can run runs first: an AArch64 `TARGET` test is checked and built as any

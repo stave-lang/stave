@@ -14,10 +14,10 @@
 // the runner's `check` refuses where `build` does, naming the earliest stage of its reasons)
 // stopped before the stage it names: the diagnostics of the stages before it are final and
 // compared exactly, and any code it printed unexpected fails (`judge_incomplete`); otherwise the
-// test is `not run ...: needs <stage> (not implemented yet)`, never passed, with a `missing, not
-// final:` line per expected code stage1 did not print. Every other exit 2 fails, as in stage0. A
-// target stage1 has no front end for is lexed and parsed, then judged as refused before
-// `resolve` (never passed unless `PARSE-ONLY`).
+// test is `not run ...: needs <stage> (not implemented yet)`, never passed. Both list a `missing,
+// not final:` line per expected code not final that stage1 did not print, then the refusal's
+// reason. Every other exit 2 fails, as in stage0. A target stage1 has no front end for is lexed
+// and parsed, then judged as refused before `resolve` (never passed unless `PARSE-ONLY`).
 // `ARGS` takes `--release` and `--compiler cpu|auto` (the runner is the compiler, so it selects
 // none); another flag fails the test.
 //
@@ -154,14 +154,20 @@ fn stage_of(code: u16) -> u8 {
     return fmt_cmd.ST_NONE;
 }
 
-// The rows of ob that count (errors and warnings) whose stage is below lim (`fmt_cmd.ST_NONE`: all).
-fn pick(ob: &harness.Observed, lim: u8) -> harness.Observed {
+// Which rows `pick` keeps: all, or those final, or those not final after a refusal.
+const P_ALL: u8 = 0;
+const P_FINAL: u8 = 1;
+const P_OPEN: u8 = 2;
+
+// The rows of ob that count (errors and warnings), of those `which` names after a refusal naming
+// stage (`fmt_cmd.is_final`).
+fn pick(ob: &harness.Observed, stage: &[u8], which: u8) -> harness.Observed {
     let mut out = harness.Observed.new();
     for i in 0..ob.len() {
         let sev = ob.sev.as_slice()[i];
         let code = ob.code.as_slice()[i];
         if sev > conf_annot.SEV_WARNING { continue; }
-        if lim != fmt_cmd.ST_NONE && stage_of(code) >= lim { continue; }
+        if which != P_ALL && fmt_cmd.is_final(stage, stage_of(code)) != (which == P_FINAL) { continue; }
         out.sev.push(sev);
         out.code.push(code);
         out.has_loc.push(ob.has_loc.as_slice()[i]);
@@ -290,10 +296,11 @@ pub fn release_from_args(args: &[string.String]) -> Result<bool, string.String> 
 // stage1 prints none stage0 does not and the missing stage only adds codes; an expected one
 // stage1 did not print is `missing:` only for a code of a stage before `stage` (final, as in
 // stage0's rule for its own refused builds), since the missing stage may report the others.
-// Stage0's `(stopped before ...)` line, which calls the codes compared final, heads failures
+// Stage0's `(stopped before ...)` line, which calls the codes compared final, follows failures
 // with a final code missing; failures by unexpected codes alone get the line without that claim.
-// A needed stage comes with a `missing, not final:` detail per expected code stage1 did not
-// print, so the report pins what stage1 printed of the codes it is not judged on.
+// Either verdict lists a `missing, not final:` line per expected code not final that stage1 did
+// not print, and ends with the refusal's reason (`compiler:`), so the report pins what stage1
+// printed of the codes it is not judged on and why it stopped.
 pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
     let mut fails = vec.Vec::<string.String>.new();
     let e = compiler_error(status);
@@ -302,31 +309,32 @@ pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[
         fails.push(f"compiler: {e}");
         return Verdict.{ o: O_FAILED, details: fails };
     }
-    let lim = fmt_cmd.final_below(stage);
-    let (exp_f, obs_f) = (pick(&ts.expected, lim), pick(obs, lim));
-    let (exp_all, obs_all) = (pick(&ts.expected, fmt_cmd.ST_NONE), pick(obs, fmt_cmd.ST_NONE));
+    let (exp_f, obs_f) = (pick(&ts.expected, stage, P_FINAL), pick(obs, stage, P_FINAL));
+    let (exp_o, obs_o) = (pick(&ts.expected, stage, P_OPEN), pick(obs, stage, P_OPEN));
+    let (exp_all, obs_all) = (pick(&ts.expected, stage, P_ALL), pick(obs, stage, P_ALL));
     let mut unexpected = vec.Vec::<string.String>.new();
     let mut ignored = vec.Vec::<string.String>.new();
-    let mut missing_all = vec.Vec::<string.String>.new();
+    let mut open = vec.Vec::<string.String>.new();
     diff_into(&exp_f, &obs_f, &mut fails, &mut ignored);
     let final_missing = fails.len() > 0;
-    diff_into(&exp_all, &obs_all, &mut missing_all, &mut unexpected);
+    diff_into(&exp_o, &obs_o, &mut open, &mut ignored);
+    diff_into(&exp_all, &obs_all, &mut ignored, &mut unexpected);
     for k in 0..unexpected.len() { fails.push(text.string_of(unexpected.as_slice()[k].as_bytes())); }
     let st = text.string_of(stage);
-    if fails.len() > 0 {
+    let failed = fails.len() > 0;
+    if failed {
         fails.push(if final_missing then f"(stopped before `{st}`, not implemented yet; these codes are final)" else f"(stopped before `{st}`, not implemented yet)");
-        fails.push(f"compiler: {e}");
-        return Verdict.{ o: O_FAILED, details: fails };
+    } else {
+        fails.push(st);
     }
-    let mut gap = vec.Vec::<string.String>.new();
-    gap.push(st);
     let head = mem.str_bytes("missing: ").len();
-    for k in 0..missing_all.len() {
-        let m = missing_all.as_slice()[k].as_bytes();
+    for k in 0..open.len() {
+        let m = open.as_slice()[k].as_bytes();
         let key = text.string_of(&m[head..m.len()]);
-        gap.push(f"missing, not final: {key}");
+        fails.push(f"missing, not final: {key}");
     }
-    return Verdict.{ o: O_NEEDS, details: gap };
+    fails.push(f"compiler: {e}");
+    return Verdict.{ o: if failed then O_FAILED else O_NEEDS, details: fails };
 }
 
 // The verdict of a test that is not `PARSE-ONLY` for target tname, which stage1 has no front end
@@ -544,7 +552,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) 
     }
     let res = built.unwrap();
     let status = &res.err.as_slice()[res.shown..res.err.len()];
-    let obs = pick(&res.observed, fmt_cmd.ST_NONE);
+    let obs = pick(&res.observed, &[0u8][0..0], P_ALL);
     if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
     let v = judge_build(ts, res.code, status, &obs);
     if v.o != O_PASSED || ts.negative() || ts.check_only || ts.parse_only || !ts.is_run() { return v; }

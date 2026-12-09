@@ -104,6 +104,13 @@ pub fn final_below(stage: &[u8]) -> u8 {
     return ST_LOWER;
 }
 
+// Whether a code of stage cs is final after a refusal naming stage: a stage before the one
+// `final_below` gives; for `inherited`, borrowck's too, which runs before it and stays complete.
+pub fn is_final(stage: &[u8], cs: u8) -> bool {
+    if cs < final_below(stage) { return true; }
+    return cs == ST_BORROWCK && text.eq_str(stage, "inherited");
+}
+
 // The text of an OS error as Rust's `io::Error` prints it: the C library's message and the
 // error number.
 pub fn os_message(e: io.Error) -> string.String {
