@@ -1195,6 +1195,12 @@ test fn private_fields_columns_literals() {
     debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
 }
 
+test fn error_step_ends_private_field_reports() {
+    let (d, _, _) = run_mods("import shapes;\nfn read(p: &shapes.P) -> u32 {\n    return p.b + p.nope().b.c;\n}\nfn main() {}\n", CORE, SHAPES);
+    let m = messages(&d);
+    debug.assert(occurrences(m.as_slice(), "is private to module `shapes`\n") == 1, "the resolved step only, none for the steps after the unknown method");
+}
+
 test fn for_two_nexts_ambiguous() {
     let (d, tc) = check("struct It { i: u64 }\ntrait Next {\n    fn next(&mut self) -> Option<u64>;\n}\ntrait Back {\n    fn next(&mut self) -> Option<u64>;\n}\ntrait Odd {\n    fn next(&self) -> Option<u64>;\n}\nimpl Next for It {\n    fn next(&mut self) -> Option<u64> {\n        return Option.None;\n    }\n}\nimpl Back for It {\n    fn next(&mut self) -> Option<u64> {\n        return Option.None;\n    }\n}\nfn bounds<T: Next + Back>(t: T) {\n    for x in t {\n    }\n}\nfn impls(a: It, b: &mut It) {\n    for x in a {\n    }\n    for x in b {\n    }\n}\nfn second<T: Odd + Next>(t: T) {\n    for x in t {\n    }\n}\nfn main() {}\n");
     let m = messages(&d);

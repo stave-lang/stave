@@ -954,7 +954,8 @@ impl tc_rows.Typeck {
                     self.report_span(208, if col then tc_rows.C_COLUMN else 0u8, seg, seg, r as% u32, a, NONE, NONE);
                     if !col { self.set_callee(self.call_ending(r as% u32, seg - 2)); }
                 }
-                let fd = self.fdecl;
+                // a step of the error type resolved no field: the last one's must not answer for it
+                let fd = if r_err then NONE else self.fdecl;
                 if fd != NONE {
                     // a field without `pub` of another module's struct: E0106 at the name, the
                     // step still typed
