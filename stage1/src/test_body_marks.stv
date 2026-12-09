@@ -1,0 +1,55 @@
+// The error flag of bodies where stage0's checker reports what an earlier stage of this one
+// words (`body_marks`, through `checker_diags`), and of a pattern whose private struct is
+// reported at its path (`tc_pat`): a `needs` name or a slice alignment written in the block, a
+// private method called through its type's path, such a pattern; not the same forms in a
+// signature, nor the method named as a value.
+import checker_diags;
+import diag;
+import dump;
+import kinds;
+import sigs;
+import tc_rows;
+import test_kit;
+import test_static_sync;
+import typeck;
+import std.debug;
+import std.mem;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
+const SHAPES: &str = "pub struct Square { pub s: u32 }\n\nimpl Square {\n    fn hidden_new() -> u32 {\n        return 1;\n    }\n\n    pub fn open() -> u32 {\n        return 2;\n    }\n}\n\nstruct Veiled { v: u32 }\n\npub fn veiled() -> Veiled {\n    return Veiled.{ v: 8 };\n}\n";
+const MAIN: &str = "import shapes;\n\nfn base() {\n}\n\nfn fn_type_name() {\n    let h: fn() needs(AVX2) = base;\n}\n\nfn sig_name() needs(avx3) {\n}\n\nfn body_align() -> u32 {\n    let a: Option<&[u8 align 48]> = Option.None;\n    return 0;\n}\n\nfn sig_align(s: &[u8 align 24]) -> u8 {\n    return 0;\n}\n\nfn calls() -> u32 {\n    return shapes.Square.hidden_new();\n}\n\nfn names() -> u32 {\n    let f = shapes.Square.hidden_new;\n    return 0;\n}\n\nfn open() -> u32 {\n    return shapes.Square.open();\n}\n\nfn private_type() -> u32 {\n    let shapes.Veiled.{ v } = shapes.veiled();\n    return v;\n}\n\nfn main() -> i32 {\n    return 0;\n}\n";
+
+fn run() -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", MAIN);
+    k.file(m, "shapes", SHAPES);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, mem.str_bytes("x86_64-linux"));
+    return (d, tc, o);
+}
+
+test fn reports_of_earlier_stages_in_a_block() {
+    let (_, tc, o) = run();
+    debug.assert(test_static_sync.has_error(&tc, &o, "fn_type_name"), "a `needs` name of a fn type in the block");
+    debug.assert(test_static_sync.has_error(&tc, &o, "body_align"), "a slice alignment in the block");
+    debug.assert(!test_static_sync.has_error(&tc, &o, "sig_name"), "a `needs` name of the signature");
+    debug.assert(!test_static_sync.has_error(&tc, &o, "sig_align"), "a slice alignment of the signature");
+    debug.assert(!test_static_sync.has_error(&tc, &o, "base"), "a body with no report");
+}
+
+test fn private_members_reached_through_paths() {
+    let (_, tc, o) = run();
+    debug.assert(test_static_sync.has_error(&tc, &o, "calls"), "a private method called through its type's path");
+    debug.assert(!test_static_sync.has_error(&tc, &o, "names"), "the method named as a value");
+    debug.assert(!test_static_sync.has_error(&tc, &o, "open"), "a public method");
+    debug.assert(test_static_sync.has_error(&tc, &o, "private_type"), "a pattern whose private struct is reported at its path");
+}
