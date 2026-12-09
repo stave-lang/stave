@@ -24,11 +24,10 @@
 #
 #
 # Stage0 raises some of those codes in other stages too (a trait expected: E0101; a field
-# given twice in a struct literal: E0105; a private field or column: E0106; a view argument for a
-# param without `view`: E0414 outside its `drop` case). The shapes with a message of their
-# own (LATER) are cut from stage0's lines; a private field or method reached by a value has
-# E0106's plain message, so the E0106 lines of stage1 need only be among stage0's. The member
-# lookups (E0208, E0908) stage1 reports where it decides them (a field, element, method, or
+# given twice in a struct literal: E0105; a private field or column: E0106). The shapes with a
+# message of their own (LATER) are cut from stage0's lines; a private field or method reached by a
+# value has E0106's plain message, so the E0106 lines of stage1 need only be among stage0's. The
+# member lookups (E0208, E0908) stage1 reports where it decides them (a field, element, method, or
 # type-relative step; a struct literal's field name; a pattern's field or path step; a field
 # step of an f-string hole), not elsewhere (a struct literal's missing field, an f-string hole's
 # `Display`, a `for` source's `next`, a step
@@ -279,7 +278,7 @@ S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E001
 # compile-time data past 64 MiB; E0911's plain shape, a concrete type query without a layout).
 S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment |"code":"E0902".*"message":"type instance limit |"code":"E0904".*"message":"compile-time data of type |"code":"E0911".*"message":"`[^"]*` has no layout for '
 # Messages of the shapes of those codes that later stages raise.
-LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
+LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `'
 
 # types_keyed DIR: compares DIR/0/types.txt and DIR/1/types.txt by key (above); writes
 # DIR/types.count (`LINES UNKNOWN EXACT`) and, on a difference, DIR/types.diff (its first line).

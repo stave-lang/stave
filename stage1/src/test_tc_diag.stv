@@ -743,14 +743,26 @@ test fn members_no_bound_provides_are_e0901() {
 }
 
 // An impl whose self type is the error type supplies nothing: the step that only it could take
-// is E0208 (beside the resolver's E0101 at the impl). An impl the `view` rule refuses for the
-// receiver is stage0's E0414 there, not reported here, and no E0208 is.
+// is E0208 (beside the resolver's E0101 at the impl). An impl the `view` rule alone refuses for
+// the receiver is E0414 at the method's name, naming the impl (it has no struct or enum head),
+// and no E0208 is.
 test fn impl_in_error_and_view_refused() {
     let (d, _) = check("trait Kx {\n    fn kx(self) -> u32;\n}\nimpl Kx for Nope {\n    fn kx(self) -> u32 { return 1; }\n}\ntrait Bk {\n    fn bk(&self) -> u32;\n}\nimpl<T: Copy> Bk for T {\n    fn bk(&self) -> u32 { return 1; }\n}\nstruct NoCopy {\n    v: u32,\n}\nfn f(x: u32, s: &NoCopy) -> u32 {\n    let a = match x { u32.kx => 0, _ => 1 };\n    let b = x.kx();\n    return s.bk();\n}\nfn main() {}\n");
     let m = messages(&d);
     let ms = m.as_slice();
     debug.assert(occurrences(ms, "no method or field `kx` on type `u32`\n") == 2, "the pattern step and the call");
     debug.assert(!test_kit.has(ms, "`bk`"), "a view refused: no E0208");
+    debug.assert(occurrences(ms, "`&NoCopy` is a view, but parameter `T` of `main.impl` has no `view` bound\n") == 1, "a view refused: E0414");
+}
+
+// A `for` source whose only `next` is in an impl the `view` rule refuses: E0414 at the source,
+// naming the struct the impl is for, and no E0219.
+test fn view_refused_loop_source() {
+    let src = "struct It<T: view> { n: u32, p: *const T }\nimpl<T: Copy> It<T> {\n    fn next(&mut self) -> Option<u32> { return Option.None; }\n}\nfn f(it: It<&u32>) {\n    for x in it { }\n}\nfn main() {}\n";
+    let (d, _) = check(src);
+    let m = messages(&d);
+    debug.assert(d.len() == 1 && occurrences(m.as_slice(), "`&u32` is a view, but parameter `T` of `main.It` has no `view` bound\n") == 1, "E0414 alone");
+    debug.assert(d.start.as_slice()[0] == pos(src, "it { }"), "at the source");
 }
 
 // An impl whose trait path names no trait (an unknown name, a struct, a trait given arguments it

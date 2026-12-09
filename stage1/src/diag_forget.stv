@@ -28,7 +28,7 @@ const NONE: u32 = idx.NONE;
 
 // The decl of `std.mem.forget` (NONE without one): the fn `forget` of module `mem` of the
 // built-in `std`, the package of `std.core`.
-fn forget_decl(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> u32 {
+pub fn forget_decl(md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> u32 {
     if md.core_mod == NONE { return NONE; }
     let pkg = md.mod_pkg.as_slice()[md.core_mod as usize];
     let n = md.child(pkg, modules.lookup(&nm.tab, mem.str_bytes("mem")));

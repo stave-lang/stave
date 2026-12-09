@@ -487,6 +487,10 @@ pub struct Traits {
     // whether the last `applies` refused the impl by the `view` rule alone so far (a param
     // without `view` matched a type that is a view)
     pub view_refused: bool,
+    // whether `applies` passes over the `view` rule (it still sets `view_refused`)
+    pub any_view: bool,
+    // whether the last `applies` matched the impl's self type
+    pub matched: bool,
 }
 
 pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned) -> Traits {
@@ -536,6 +540,8 @@ pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileL
         s_stack: vec.Vec::<u32>.new(),
         s_bargs: vec.Vec::<u32>.new(),
         view_refused: false,
+        any_view: false,
+        matched: false,
     };
 }
 
@@ -797,7 +803,7 @@ impl Traits {
     }
 
     // Whether impl i applies to t: its self type matches and no param without `view` takes a
-    // view. The goals of its params' bounds into ms, its generic args into args (an unbound
+    // view (with `any_view`: whatever its params take). The goals of its params' bounds into ms, its generic args into args (an unbound
     // param: the error type, or `_`).
     fn applies(&mut self, tab: &mut types.Table, sg: &sigs.Sigs, i: u32, t: u32, ms: &mut vec.Vec<u32>, args: &mut vec.Vec<u32>) -> bool {
         let mut stack = mem.replace(&mut self.s_stack, vec.Vec::<u32>.new());
@@ -811,6 +817,7 @@ impl Traits {
     fn applies_in(&mut self, tab: &mut types.Table, sg: &sigs.Sigs, i: u32, t: u32, ms: &mut vec.Vec<u32>, args: &mut vec.Vec<u32>, stack: &mut vec.Vec<u32>, bargs: &mut vec.Vec<u32>) -> bool {
         args.clear();
         self.view_refused = false;
+        self.matched = false;
         let st = sg.cx.ty.as_slice()[i as usize];
         if !real(st) { return false; }
         let lo = sg.cx.gens.lo.as_slice()[i as usize] as usize;
@@ -822,6 +829,7 @@ impl Traits {
         }
         self.comp.ensure(tab, self.adt_view.as_slice());
         if !match_ty(tab, &self.comp, st, t, args, stack) { return false; }
+        self.matched = true;
         for k in 0..hi - lo {
             if args.as_slice()[3 * k] == NONE {
                 let c = sg.cx.gens.is_const.as_slice()[lo + k];
@@ -834,7 +842,7 @@ impl Traits {
             let a = args.as_slice()[3 * k + 1];
             if real(a) && !sg.cx.gens.is_view.as_slice()[lo + k] && self.view_in(tab, a) {
                 self.view_refused = true;
-                return false;
+                if !self.any_view { return false; }
             }
         }
         for k in 0..hi - lo {
