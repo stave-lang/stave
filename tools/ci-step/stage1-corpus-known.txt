@@ -1,0 +1,108 @@
+# The results of `stage1 test tests/conformance/<dir>` that differ from `stave test`'s, as
+# `<dir>: <stage1's result>` (its first line and every detail line, joined by ` | `), one per
+# test and target, and `<dir>: summary: <stage1's conformance line> (exit N)` where the summary
+# line or exit status differs. `tools/ci-step/run.sh stage1-corpus-diff` fails on a line not
+# listed here and on a listed one that is gone; the list only shrinks (`STAVE_BLESS=1` rewrites
+# it, never past `cap`, which it must have).
+cap 101
+_selftest: not run   run_directives.stv [aarch64-linux+sve2]: needs codegen (not implemented yet)
+_selftest: not run   run_target.stv [aarch64-linux+sve2]: needs codegen (not implemented yet)
+_selftest: summary: conformance: 4 negative, 7 positive; 5 passed, 5 failed, 3 malformed, 0 not run, 2 not run (stage not implemented) (exit 1)
+borrow: not run   neg_e0502_static_mut.stv: needs typeck (not implemented yet)
+borrow: FAILED    unsafe_fnval.stv | compiler exit 0, expected 1 | missing: error E0807 at unsafe_fnval.stv:14 | missing: error E0807 at unsafe_fnval.stv:18
+borrow: summary: conformance: 139 negative, 61 positive; 198 passed, 1 failed, 0 malformed, 0 not run, 1 not run (stage not implemented) (exit 1)
+dispatch: FAILED    neg_body_values.stv [x86_64-linux-v2] | missing: error E0702 at neg_body_values.stv:47 | missing: error E0702 at neg_body_values.stv:62 | (stopped before `inherited`, not implemented yet; these codes are final) | compiler: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic
+dispatch: FAILED    neg_body_values_a64.stv [aarch64-linux] | missing: error E0702 at neg_body_values_a64.stv:22 | missing: error E0702 at neg_body_values_a64.stv:40
+dispatch: FAILED    neg_body_values_v3.stv [x86_64-linux-v3] | missing: error E0702 at neg_body_values_v3.stv:34 | missing: error E0702 at neg_body_values_v3.stv:54 | (stopped before `inherited`, not implemented yet; these codes are final) | compiler: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic
+dispatch: FAILED    neg_body_width.stv [x86_64-linux-v2] | missing: error E0702 at neg_body_width.stv:13 | missing: error E0702 at neg_body_width.stv:18 | missing: error E0702 at neg_body_width.stv:23 | missing: error E0702 at neg_body_width.stv:27 | missing: error E0702 at neg_body_width.stv:32 | missing: error E0702 at neg_body_width.stv:37 | missing: error E0702 at neg_body_width.stv:41 | missing: error E0702 at neg_body_width.stv:46 | missing: error E0702 at neg_body_width.stv:56 | (stopped before `inherited`, not implemented yet; these codes are final) | compiler: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic
+dispatch: FAILED    neg_body_width_a64.stv [aarch64-linux] | compiler exit 0, expected 1 | missing: error E0702 at neg_body_width_a64.stv:11 | missing: error E0702 at neg_body_width_a64.stv:17 | missing: error E0702 at neg_body_width_a64.stv:22
+dispatch: not run   neg_dispatch_arm_dispatch.stv [x86_64-linux-v2]: needs lower (not implemented yet)
+dispatch: FAILED    neg_dispatch_arm_known.stv [x86_64-linux-v2] | missing: error E0807 at neg_dispatch_arm_known.stv:20 | missing: error E0807 at neg_dispatch_arm_known.stv:24 | missing: error E0807 at neg_dispatch_arm_known.stv:29
+dispatch: FAILED    neg_dispatch_arm_value.stv [x86_64-linux-v2] | missing: error E0807 at neg_dispatch_arm_value.stv:48 | missing: error E0807 at neg_dispatch_arm_value.stv:52 | missing: error E0807 at neg_dispatch_arm_value.stv:56 | missing: error E0807 at neg_dispatch_arm_value.stv:70 | missing: error E0807 at neg_dispatch_arm_value.stv:71 | missing: error E0807 at neg_dispatch_arm_value.stv:72 | missing: error E0807 at neg_dispatch_arm_value.stv:73
+dispatch: FAILED    neg_generic_needs_a64.stv [aarch64-linux] | compiler exit 0, expected 1 | missing: error E0702 at neg_generic_needs_a64.stv:11
+dispatch: summary: conformance: 29 negative, 24 positive; 49 passed, 8 failed, 0 malformed, 0 not run, 1 not run (stage not implemented) (exit 1)
+effects: not run   drop_cycles/drop_impl_clears_kids.stv: needs recursion (not implemented yet)
+effects: not run   drop_cycles/drop_impl_pops_kids.stv: needs recursion (not implemented yet)
+effects: not run   drop_cycles/drop_impl_std_instances.stv: needs recursion (not implemented yet)
+effects: not run   fn_value_arms_graph.stv: needs recursion (not implemented yet)
+effects: not run   fn_value_writes/callee_call_result_once.stv: needs recursion (not implemented yet)
+effects: not run   fn_value_writes/once_ptr_store.stv: needs recursion (not implemented yet)
+effects: not run   rec_closure.stv: needs recursion (not implemented yet)
+effects: summary: conformance: 101 negative, 38 positive; 132 passed, 0 failed, 0 malformed, 0 not run, 7 not run (stage not implemented) (exit 0)
+resolve: not run   dropped.stv: needs typeck (not implemented yet)
+resolve: not run   import_ambiguous: needs typeck (not implemented yet)
+resolve: FAILED    private_field | compiler exit 0, expected 1 | missing: error E0106 at src/main.stv:11 | missing: error E0106 at src/main.stv:15
+resolve: FAILED    private_next | compiler exit 0, expected 1 | missing: error E0106 at src/main.stv:8 | missing: error E0106 at src/main.stv:13 | missing: error E0106 at src/main.stv:16 | missing: error E0106 at src/main.stv:17
+resolve: not run   unresolved.stv: needs inherited (not implemented yet)
+resolve: summary: conformance: 32 negative, 2 positive; 29 passed, 2 failed, 0 malformed, 0 not run, 3 not run (stage not implemented) (exit 1)
+run: FAILED    bounds_proofs.stv | compiler: opt failed: bounds audit: @225 main.main: inst 973: Elem access without a bounds check or proof | compiler exit 3 (internal compiler error), expected 0
+run: FAILED    contract_calls_release.stv | compiler: opt failed: bounds audit: @158 main.pick: inst 2: Elem access without a bounds check or proof; @165 main.main: inst 142: Elem access without a bounds check or proof | compiler exit 3 (internal compiler error), expected 0
+run: FAILED    opt_index_past_length.stv | compiler: opt failed: bounds audit: @157 main.main: inst 66: Get access without a bounds check or proof | compiler exit 3 (internal compiler error), expected 0
+run: FAILED    opt_index_past_length_loop.stv | compiler: opt failed: bounds audit: @71 main.f: inst 0: Get access without a bounds check or proof; @72 main.main: inst 31: Get access without a bounds check or proof | compiler exit 3 (internal compiler error), expected 0
+run: FAILED    opt_index_past_length_untaken.stv | compiler: opt failed: bounds audit: @157 main.main: inst 9: Get access without a bounds check or proof | compiler exit 3 (internal compiler error), expected 0
+run: summary: conformance: 0 negative, 259 positive; 254 passed, 5 failed, 0 malformed, 0 not run, 0 not run (stage not implemented) (exit 1)
+simd: FAILED    neg_aligned.stv | compiler exit 0, expected 1 | missing: error E0606 at neg_aligned.stv:4 | missing: error E0606 at neg_aligned.stv:5 | missing: error E0606 at neg_aligned.stv:7 | missing: error E0606 at neg_aligned.stv:8
+simd: FAILED    neg_hints_align.stv | compiler exit 0, expected 1 | missing: error E0606 at neg_hints_align.stv:6 | missing: error E0606 at neg_hints_align.stv:7 | missing: error E0606 at neg_hints_align.stv:9
+simd: summary: conformance: 32 negative, 38 positive; 72 passed, 2 failed, 0 malformed, 0 not run, 0 not run (stage not implemented) (exit 1)
+types: FAILED    array_size_limit.stv | missing: error E0911 at array_size_limit.stv:27 | missing: error E0911 at array_size_limit.stv:31
+types: not run   cascade_dropped.stv: needs typeck (not implemented yet)
+types: not run   const_cycle_type.stv: needs typeck (not implemented yet)
+types: not run   const_expr_forms.stv: needs typeck (not implemented yet)
+types: not run   consts.stv: needs typeck (not implemented yet)
+types: not run   contracts_old.stv: needs typeck (not implemented yet)
+types: not run   copy_nested_impl.stv: needs mir (not implemented yet)
+types: FAILED    doubling_type_values.stv | compiler exit 0, expected 1 | missing: error E0911 at doubling_type_values.stv:125
+types: FAILED    drop_glue_graph_limit.stv | missing: error E0902 at drop_glue_graph_limit.stv:11 | (stopped before `lower`, not implemented yet; these codes are final) | compiler: `lower` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits
+types: FAILED    ffi_export_value.stv | compiler exit 0, expected 1 | missing: error E0807 at ffi_export_value.stv:14 | missing: error E0807 at ffi_export_value.stv:15
+types: not run   flat_depth.stv: needs inherited (not implemented yet)
+types: FAILED    frame_size_limit.stv | compiler exit 0, expected 1 | missing: error E0911 at frame_size_limit.stv:27 | missing: error E0911 at frame_size_limit.stv:48 | missing: error E0911 at frame_size_limit.stv:54
+types: FAILED    frame_values.stv | compiler exit 0, expected 1 | missing: error E0911 at frame_values.stv:13 | missing: error E0911 at frame_values.stv:25 | missing: error E0911 at frame_values.stv:31 | missing: error E0911 at frame_values.stv:36
+types: not run   holds_itself_alias.stv: needs typeck (not implemented yet)
+types: not run   holds_itself_alias_fn_root.stv: needs typeck (not implemented yet)
+types: FAILED    holds_itself_alias_operand.stv | missing: error E0904 at holds_itself_alias_operand.stv:11 | missing: error E0904 at holds_itself_alias_operand.stv:15
+types: not run   holds_itself_alias_static.stv: needs typeck (not implemented yet)
+types: FAILED    instantiation_depth.stv | missing: error E0902 at instantiation_depth.stv:6 | (stopped before `lower`, not implemented yet; these codes are final) | compiler: `lower` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits
+types: FAILED    instantiation_doubling.stv | missing: error E0902 at instantiation_doubling.stv:9 | missing: error E0902 at instantiation_doubling.stv:13 | missing: error E0902 at instantiation_doubling.stv:24 | (stopped before `lower`, not implemented yet; these codes are final) | compiler: `lower` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits
+types: not run   neg_alias_adt_bounds.stv: needs typeck (not implemented yet)
+types: not run   neg_e0201_call_arity_forms.stv: needs inherited (not implemented yet)
+types: not run   neg_e0201_const_param_type.stv: needs inherited (not implemented yet)
+types: FAILED    neg_e0901_trait_method_generics.stv | missing: error E0414 at neg_e0901_trait_method_generics.stv:20 | missing: error E0414 at neg_e0901_trait_method_generics.stv:29 | missing: error E0414 at neg_e0901_trait_method_generics.stv:30
+types: not run   neg_e0903_then_no_ambiguity.stv: needs inherited (not implemented yet)
+types: not run   neg_e0904_const_forms.stv: needs mir (not implemented yet)
+types: not run   neg_e0904_cycle_order.stv: needs typeck (not implemented yet)
+types: not run   neg_e0904_sizeof_generic.stv: needs inherited (not implemented yet)
+types: FAILED    neg_e0908_bound_two_instances.stv | missing: error E0908 at neg_e0908_bound_two_instances.stv:41 | missing: error E0908 at neg_e0908_bound_two_instances.stv:46 | missing: error E0908 at neg_e0908_bound_two_instances.stv:61 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: for
+types: FAILED    neg_e0908_for_two_nexts.stv | missing: error E0908 at neg_e0908_for_two_nexts.stv:36 | missing: error E0908 at neg_e0908_for_two_nexts.stv:41 | missing: error E0908 at neg_e0908_for_two_nexts.stv:46 | missing: error E0908 at neg_e0908_for_two_nexts.stv:48 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: for
+types: FAILED    neg_hole_text_e0908_for_lines.stv | missing: error E0908 at neg_hole_text_e0908_for_lines.stv:26 | missing: error E0908 at neg_hole_text_e0908_for_lines.stv:32 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: for
+types: FAILED    neg_hole_text_names_lines.stv | missing: error E0101 at neg_hole_text_names_lines.stv:21
+types: FAILED    neg_needs_drop_instance.stv | compiler exit 0, expected 1 | missing: error E0911 at neg_needs_drop_instance.stv:13
+types: FAILED    neg_polyrec_walks.stv | missing: error E0005 at neg_polyrec_walks.stv:15 | missing: error E0005 at neg_polyrec_walks.stv:22 | missing: error E0005 at neg_polyrec_walks.stv:32 | missing: error E0005 at neg_polyrec_walks.stv:32 | (stopped before `inherited`, not implemented yet; these codes are final) | compiler: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic
+types: not run   neg_type_height_signatures.stv: needs typeck (not implemented yet)
+types: FAILED    size_of_instance_layout.stv | compiler exit 0, expected 1 | missing: error E0911 at size_of_instance_layout.stv:14 | missing: error E0911 at size_of_instance_layout.stv:19 | missing: error E0911 at size_of_instance_layout.stv:23 | missing: error E0911 at size_of_instance_layout.stv:27 | missing: error E0911 at size_of_instance_layout.stv:31
+types: FAILED    soa_errors.stv | missing: error E0208 at soa_errors.stv:24 | (stopped before `mir`, not implemented yet; these codes are final) | compiler: `mir` is not implemented yet for this program: type
+types: FAILED    soa_private | compiler exit 0, expected 1 | missing: error E0106 at src/main.stv:11
+types: not run   static_neg_e0413_refs.stv: needs typeck (not implemented yet)
+types: not run   static_neg_e0809.stv: needs typeck (not implemented yet)
+types: not run   test_fn_params.stv: needs typeck (not implemented yet)
+types: not run   test_fn_private: needs typeck (not implemented yet)
+types: FAILED    thread_fn_values.stv | compiler exit 0, expected 1 | missing: error E0807 at thread_fn_values.stv:9 | missing: error E0807 at thread_fn_values.stv:15 | missing: error E0807 at thread_fn_values.stv:21
+types: FAILED    type_depth_limit.stv | missing: error E0005 at type_depth_limit.stv:78
+types: FAILED    type_height_built.stv | missing: error E0005 at type_height_built.stv:29 | missing: error E0005 at type_height_built.stv:34 | missing: error E0005 at type_height_built.stv:39 | missing: error E0005 at type_height_built.stv:44 | missing: error E0005 at type_height_built.stv:52 | (stopped before `inherited`, not implemented yet; these codes are final) | compiler: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic
+types: FAILED    value_size_overflow.stv | compiler exit 0, expected 1 | missing: error E0911 at value_size_overflow.stv:5 | missing: error E0911 at value_size_overflow.stv:9
+types: not run   views.stv: needs typeck (not implemented yet)
+types: summary: conformance: 215 negative, 36 positive; 205 passed, 23 failed, 0 malformed, 0 not run, 23 not run (stage not implemented) (exit 1)
+views: not run   closure_neg_e0413.stv: needs typeck (not implemented yet)
+views: FAILED    from_neg_clause_forms.stv | missing: error E0807 at from_neg_clause_forms.stv:19 | unexpected: error E0513 at from_neg_clause_forms.stv:11
+views: FAILED    from_neg_e0513_e0807.stv | missing: error E0807 at from_neg_e0513_e0807.stv:16
+views: FAILED    from_neg_sig.stv | missing: error E0807 at from_neg_sig.stv:51 | missing: error E0807 at from_neg_sig.stv:52
+views: not run   neg_e0413_globals.stv: needs typeck (not implemented yet)
+views: not run   neg_e0414_bound_noview.stv: needs typeck (not implemented yet)
+views: not run   neg_e0414_containers.stv: needs typeck (not implemented yet)
+views: not run   neg_e0414_generics.stv: needs typeck (not implemented yet)
+views: FAILED    neg_e0414_impl_params.stv | missing: error E0414 at neg_e0414_impl_params.stv:62 | missing: error E0414 at neg_e0414_impl_params.stv:63 | missing: error E0414 at neg_e0414_impl_params.stv:64 | missing: error E0414 at neg_e0414_impl_params.stv:65 | missing: error E0414 at neg_e0414_impl_params.stv:70
+views: not run   neg_e0414_impl_params_implicit.stv: needs typeck (not implemented yet)
+views: FAILED    neg_fn_item_value_bounds.stv | missing: error E0414 at neg_fn_item_value_bounds.stv:25 | missing: error E0414 at neg_fn_item_value_bounds.stv:26 | missing: error E0414 at neg_fn_item_value_bounds.stv:27 | missing: error E0414 at neg_fn_item_value_bounds.stv:29 | missing: error E0414 at neg_fn_item_value_bounds.stv:33 | missing: error E0807 at neg_fn_item_value_bounds.stv:31
+views: not run   safecpp_guard_escape.stv: needs typeck (not implemented yet)
+views: not run   vec_neg_bound_sites.stv: needs typeck (not implemented yet)
+views: not run   vec_neg_escape.stv: needs typeck (not implemented yet)
+views: summary: conformance: 104 negative, 17 positive; 107 passed, 5 failed, 0 malformed, 0 not run, 9 not run (stage not implemented) (exit 1)

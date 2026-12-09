@@ -45,8 +45,9 @@ impl tc_rows.Typeck {
         let e = self.tq.env_of(sg, self.sc);
         let p = sg.cx.tab.a_of(c);
         self.tq.tr.bound_methods(ds, e, p, s, &mut self.tq.bm);
-        // no bound has the method (stage0's E0901), or two do (E0908)
+        // no bound has the method (E0901), or two do (E0908)
         if self.tq.bm.len() != 4 {
+            self.nbp = c;
             self.lk = if self.tq.bm.len() == 0 then tc_rows.LK_NOBOUND else self.bound_pair(sg, e, c);
             return (tc_rows.NOT_FOUND, NONE, NONE);
         }
@@ -89,6 +90,7 @@ impl tc_rows.Typeck {
         let p = sg.cx.tab.a_of(c);
         self.tq.tr.bound_methods(ds, e, p, s, &mut self.tq.bm);
         if self.tq.bm.len() != 4 {
+            self.nbp = c;
             self.lk = if self.tq.bm.len() == 0 then tc_rows.LK_NOBOUND else self.bound_pair(sg, e, c);
             return (NONE, NONE, NONE);
         }
@@ -532,13 +534,21 @@ impl tc_rows.Typeck {
         self.dg.x.as_mut_slice()[k] = at;
     }
 
+    // E0901 at name or operator token tok (node row n; NONE: none) for generic param type c, no
+    // bound of which provides the member or operator; the param's name as related span.
+    pub fn report_nobound(&mut self, sg: &sigs.Sigs, tok: u32, n: u32, c: u32) {
+        self.report_span(901, 0, tok, tok, n, c, NONE, self.sc.row(sg.cx.tab.a_of(c)));
+    }
+
     // The report of a method call at name token seg on a value of type recv that the lookup
     // (`recv_method`, its answer in `lk`) did not take, as stage0's `method_call` gives it: E0908
-    // for two; E0208 for a method without `self`, or for none (`absent_call`); none for a param
-    // no bound of which has it (stage0's E0901).
+    // for two; E0208 for a method without `self`, or for none (`absent_call`); E0901 for a param
+    // no bound of which has it.
     pub fn call_miss(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, recv: u32, seg: u32, n: u32) {
         let lk = self.lk;
-        if lk == tc_rows.LK_AMBIG {
+        if lk == tc_rows.LK_NOBOUND {
+            self.report_nobound(sg, seg, n, self.nbp);
+        } else if lk == tc_rows.LK_AMBIG {
             self.report_amb(seg, n);
         } else if lk == tc_rows.LK_NOSELF {
             self.report_span(208, 0, seg, seg, n, recv, NONE, NONE);

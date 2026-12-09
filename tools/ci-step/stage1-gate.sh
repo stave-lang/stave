@@ -3,8 +3,7 @@
 # `lir`, and `diags` equivalence gate (contracts/stage-gates.md): builds stage0 (the debug build
 # `test` leaves, or STAVE_GATE_PROFILE=release), builds stage1 with it, then runs both once per
 # root of the corpus with
-# `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,lir`
-# (`lir` only in the runs for the default target) and
+# `build --dump=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,lir` and
 # `tokens.txt`, `items.txt`, `ast.txt`, `strings.txt`, `names.txt`, `sigs.txt`, and `kinds.txt`
 # of the two byte for byte, `types.txt` by key, `mir.txt`, `flow.txt`, and `borrow.txt`
 # (comparing non-`error`/non-`?` bodies), `lir.txt` by fn (below), and stage1's `diags.txt` with
@@ -15,8 +14,11 @@
 # its `for` source rules E0219 E0601, its pattern checks E0300 E0301 E0302, its SIMD rules
 # E0602-E0605 E0607 E0608, generic vector spellings E0609 (signatures and bodies), its nesting
 # limit E0005 `expr` (`type` in part: S1_E0005T), borrow checking's E0501-E0505 E0510 E0512 E0513,
-# missing `main` E0108, effects and contracts E0211 E0215-E0218 E1401 E1403, and lock ranks E1405
-# E1406) and the shapes of other
+# missing `main` E0108, effects and contracts E0211-E0213 E0215-E0218 E1401 E1403, lowering gates
+# E0700 E0701, features a callee needs E0704, explicit `drop` E0909, and lock ranks E1405 E1406,
+# `spawn` placement E0801 E0808, `static mut` packages E0809, `Sync` statics E0417, and the
+# derived-trait bounds of steps E1407 E1410 (E0910 in part: S1_E0910, E0901 in part: S1_E0901))
+# and the shapes of other
 # codes it has (S1_SHAPES). Every dump covers the whole program, so each root also compares std,
 # runtime, and the arch package.
 #
@@ -73,7 +75,7 @@
 # stage1's held. A root's `mir.txt` files are removed once it passes (about 4.8 times the bytes of
 # `types.txt` in stage0), unless STAVE_GATE_KEEP=1.
 #
-# `lir.txt` (x86_64-linux, debug; the aarch64 run of the stage1 package has no `lir`): compared
+# `lir.txt` (debug; every run: x86_64-linux, and aarch64-linux for the stage1 package): compared
 # where stage0 wrote one that is not empty (a program without error diagnostics that it lowers);
 # stage1 must then have written one too. A `lir.txt` of stage1 whose first line does not end in
 # ` ?` must be stage0's bytes. Otherwise stage1 marked what its lowering did not make (contracts/stage-gates.md
@@ -91,7 +93,8 @@
 # reached, and one of a root whose module it did not assemble all count, so a fn that falls
 # back to `?` and takes its callees out of the job set raises the share; and at least
 # LIR_EQUAL_MIN fns have an equal body (a count, which a new root never lowers, where the share
-# moves with every root added). The `?` records are
+# moves with every root added). The runs for aarch64-linux are counted apart, with their own pair
+# LIR_A64_UNMATCHED_PPM and LIR_A64_EQUAL_MIN. The `?` records of every run are
 # counted by reason into target/stage1-gate/lir-reasons.txt. With no `?` left the keyed compare,
 # the forms lists, and the counts go: every `lir.txt` must be stage0's bytes. A root's `lir.txt`
 # files are removed once it passes, unless STAVE_GATE_KEEP=1.
@@ -115,11 +118,12 @@
 # (those lines of stage0 stage1 has are kept, as the plain E0208 lines); stage0's lines it lacks
 # are counted. A ratchet, moved only toward
 # completion: at least REC_MATCH_MIN of stage0's lines of those codes, over the corpus, are
-# stage1's too. When stage1 decides every one, they move to S1_CODES. Where stage1 knows stage0
-# reports E1402 / E1409 but words none of them, it refuses the program (exit 2, its `recursion`
-# refusal line): allowed only where stage0 exits 1 with an E1402 / E1409 line and stage1 printed
-# none itself; its diagnostics are compared as on any other root. The roots that pass through it
-# are counted and at most REC_REFUSED_MAX; the cap moves only down.
+# stage1's too. When stage1 decides every one, they move to S1_CODES. Where stage1's recursion
+# check finds that stage0 may report E1402 / E1409 it does not word (a call cycle that needs a
+# marker, surely reported or not decided), it refuses the program (exit 2, its `recursion` refusal
+# line) after the diagnostics it printed: allowed only where stage0 exits 1 with more E1402 /
+# E1409 lines than stage1 printed; its diagnostics are compared as on any other root. The roots
+# that pass through it are counted and at most REC_REFUSED_MAX; the cap moves only down.
 #
 # E0702 (S1_E0702) the same way, on its own: stage1 reports it where a type is written as a type,
 # a path names one, or a built-in returns a wider value (stage1 `gates`), not for a value a body
@@ -140,9 +144,58 @@
 # expression builds past the limit nor in the bodies' and instances' depth walk. At least
 # E0005T_MATCH_MIN of stage0's such lines, over the corpus, are stage1's too.
 #
+# E0910 (S1_E0910) the same way, on its own: stage1 reports it for the steps of bodies (calls,
+# fn item values, struct literals), not for written types (signatures, `let` annotations). At
+# least E0910_MATCH_MIN of stage0's E0910 lines, over the corpus, are stage1's too.
+#
+# E0901 (S1_E0901) the same way, on its own: stage1 reports it for the bounds of steps, written
+# types, and alias applications, a member a generic param's bounds do not provide, and a trait
+# call whose `Self` does not implement the trait; not where a body's error state is left unknown
+# (a binding not decided). At least E0901_MATCH_MIN of stage0's E0901 lines, over the corpus, are
+# stage1's too.
+#
+# The target-dependent roots (tests/conformance/simd and dispatch) are also checked for
+# aarch64-linux, diagnostics only (`check --diagnostics json`, no dumps): the S1_CODES lines of
+# stage1 there are all stage0's, and at least A64_DIAGS_EQUAL_MIN of those roots have stage0's
+# S1_CODES lines exactly (stage0's LATER shapes left out).
+#
 # Exit status: stage1 exits 1 exactly when it printed an error, else 0 (a root with an error of a
 # stage stage1 lacks still exits 0 there; a warning alone exits 0). Where stage0's diagnostics are
 # all stage1's and there is one, stage0's exit status must be stage1's.
+#
+# `stats.txt` (both runs dump it too): stage1's lines, the `ms` column masked, are stage0's lines
+# in stage0's order (stage1 writes a subset of stage0's lines, contracts/stage-gates.md). A
+# ratchet, moved only toward completion: at least STATS_EXACT_MIN roots have every line stage0
+# writes up to `borrowck`.
+#
+# The effect report (`effects ROOT`, both compilers, the roots below tests/conformance in the runs
+# for the default target): a root fails where both exit 0 with different reports, and where
+# stage1's run above equals stage0's (same exit status, every diagnostic line stage0's) and the
+# report or the exit status differs, stage1 not refusing the report (no report, a `lower` refusal
+# or a `stage1: not implemented` line: counted), unless it is in
+# tools/ci-step/stage1-gate-effects-open.txt (relative to tests/conformance; `#` starts a comment
+# line; a list that only shrinks: a listed root that matches fails). Elsewhere a difference is
+# counted. A ratchet, moved only toward
+# completion: at least EFFECTS_EXACT_MIN roots have stage0's report, stderr (`stage1:` read as
+# `stave:`), and exit status.
+#
+# A call stage1's call graph does not resolve leaves the effect, contract, and recursion checks
+# without an answer: stage1 refuses (exit 2, WCALL_LINE), after the diagnostics it printed. Where
+# stage0 exits 1 that refusal is the right answer and is counted: at most WCALL_REFUSED_MAX such
+# roots. Anywhere else it fails as any other stage1 exit above 1. At most EFFECTS_REFUSED_MAX
+# roots whose run above equals stage0's have their effect report refused by stage1.
+#
+# Where the inherited-feature check (stage1 `inherited`, x86 targets) refuses a caller (stage0 may
+# reject it by a code stage1 does not word there), stage1's diagnostics are a part of stage0's
+# whatever else it printed: it refuses the program (exit 2, INH_LINE after its diagnostics). Where
+# stage0 exits 1 that refusal is the right answer and is counted: at most INH_REFUSED_MAX such
+# roots; its diagnostics are compared as on any other root. Anywhere else it fails.
+#
+# A call graph that cuts an instance at stage0's own limit of instances of one generic on a
+# chain (stage1 `callgraph` `CHAIN_LIMIT`) has no answer either: stage1 refuses (exit 2,
+# LIMIT_LINE). Where stage0 exits 1 with E0902 as its only error code that refusal is counted the
+# same way: at most LIMIT_REFUSED_MAX such roots; anywhere else (another error of stage0 too) it
+# fails.
 #
 # Manifests the tree cannot hold are written below target/stage1-gate/gen and are roots too: one
 # without read permission (E1002 `unreadable`; read as the owner), and ones with invalid UTF-8, a
@@ -168,36 +221,55 @@ export STAVE_STD_DIR="$ROOT"
 # Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's
 # whole as the bracket depth form (the item cut) and the expression form (the body checker); its
 # type form is in S1_E0005T.
-TYPES_EXACT_MIN=1281
-TYPES_UNKNOWN_PPM=4
-MIR_EXACT_MIN=1218
-MIR_UNKNOWN_PPM=8
+TYPES_EXACT_MIN=1284
+TYPES_UNKNOWN_PPM=3
+MIR_EXACT_MIN=1273
+MIR_UNKNOWN_PPM=4
 MIR_RUNS_UNKNOWN_PPM=0
-FLOW_EXACT_MIN=1236
-BORROW_EXACT_MIN=1245
-LIR_UNMATCHED_PPM=12000
-LIR_EQUAL_MIN=84756
+FLOW_EXACT_MIN=1287
+BORROW_EXACT_MIN=1291
+LIR_UNMATCHED_PPM=0
+LIR_EQUAL_MIN=85307
+LIR_A64_UNMATCHED_PPM=0
+LIR_A64_EQUAL_MIN=9709
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
-REC_MATCH_MIN=42
-REC_REFUSED_MAX=5
-SHIFT_MATCH_MIN=4
+REC_MATCH_MIN=44
+REC_REFUSED_MAX=7
+SHIFT_MATCH_MIN=6
 MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
-E0904_MATCH_MIN=59
+E0904_MATCH_MIN=71
 E0005T_MATCH_MIN=14
+STATS_EXACT_MIN=8
+EFFECTS_EXACT_MIN=1202
+# The roots whose effect report or exit status differs from stage0's where stage1's check is
+# stage0's (tools/ci-step/stage1-gate-effects-open.txt).
+EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
+WCALL_REFUSED_MAX=1
+WCALL_LINE='stage1: `lower` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved'
+LIMIT_REFUSED_MAX=3
+INH_REFUSED_MAX=12
+INH_LINE="stage1: \`inherited\` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic"
+LIMIT_LINE="stage1: \`lower\` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits"
+EFFECTS_REFUSED_MAX=42
+E0910_MATCH_MIN=6
+E0901_MATCH_MIN=31
+A64_DIAGS_EQUAL_MIN=123
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_SHIFT='^\{"kind":"diagnostic","code":"E0205"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'
 S1_E0005T='^\{"kind":"diagnostic","code":"E0005","severity":"error","message":"type '
+S1_E0910='^\{"kind":"diagnostic","code":"E0910"'
+S1_E0901='^\{"kind":"diagnostic","code":"E0901"'
 # e0904_some FILE: its E0904 error lines but case `size`, selected by the case field
 e0904_some() {
   { grep -E '^\{"kind":"diagnostic","code":"E0904","severity":"error"' "$1" || true; } | { grep -vF '"case":"size",' || true; }
 }
-S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0108|E0201|E0202|E0203|E0204|E0206|E0207|E0209|E0210|E0211|E0214|E0215|E0216|E0217|E0218|E0219|E0300|E0301|E0302|E0410|E0412|E0413|E0414|E0415|E0416|E0418|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0601|E0602|E0603|E0604|E0605|E0607|E0608|E0609|E0703|E0705|E0706|E0707|E0708|E0709|E0718|E0802|E0803|E0804|E0805|E0806|E0810|E0811|E0812|E0813|E0903|E0905|E0906|E0907|E1002|E1003|E1203|E1401|E1403|E1404|E1405|E1406|E1408'
+S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0108|E0201|E0202|E0203|E0204|E0206|E0207|E0209|E0210|E0211|E0212|E0213|E0214|E0215|E0216|E0217|E0218|E0219|E0300|E0301|E0302|E0410|E0412|E0413|E0414|E0415|E0416|E0417|E0418|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0601|E0602|E0603|E0604|E0605|E0607|E0608|E0609|E0700|E0701|E0703|E0704|E0705|E0706|E0707|E0708|E0709|E0718|E0801|E0802|E0803|E0804|E0805|E0806|E0808|E0809|E0810|E0811|E0812|E0813|E0903|E0905|E0906|E0907|E0909|E1002|E1003|E1203|E1401|E1403|E1404|E1405|E1406|E1407|E1408|E1410'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type; it reports neither there.
 # Shapes of codes outside S1_CODES that stage1 has (E0208's pattern that leaves fields out; its
@@ -207,7 +279,7 @@ S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E001
 # compile-time data past 64 MiB; E0911's plain shape, a concrete type query without a layout).
 S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment |"code":"E0902".*"message":"type instance limit |"code":"E0904".*"message":"compile-time data of type |"code":"E0911".*"message":"`[^"]*` has no layout for '
 # Messages of the shapes of those codes that later stages raise.
-LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0211".*"message":"(this expression is not allowed in a contract"|a trait impl method cannot have contracts"|`[^"]*` cannot be used in a contract: |`ensures` cannot read )|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
+LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
 
 # types_keyed DIR: compares DIR/0/types.txt and DIR/1/types.txt by key (above); writes
 # DIR/types.count (`LINES UNKNOWN EXACT`) and, on a difference, DIR/types.diff (its first line).
@@ -861,26 +933,95 @@ body_dumps() {
   done
 }
 
+# stats_lines DIR: the lines of DIR/1/stats.txt are lines of DIR/0/stats.txt in its order, `ms`
+# masked (DIR/K/stats.m); DIR/stats.count is 1 when stage1 has every line stage0 writes up to
+# `borrowck`, else 0.
+stats_lines() {
+  echo 0 > "$1/stats.count"
+  : > "$1/0/stats.m"
+  : > "$1/1/stats.m"
+  [ -f "$1/0/stats.txt" ] && awk '$1 != "lower" && $1 != "codegen" && $1 != "link" { $2 = "X"; print }' "$1/0/stats.txt" > "$1/0/stats.m"
+  [ -f "$1/1/stats.txt" ] && awk '{ $2 = "X"; print }' "$1/1/stats.txt" > "$1/1/stats.m"
+  awk 'NR == FNR { a[++n] = $0; next } { f = 0; while (j < n) { j++; if (a[j] == $0) { f = 1; break } } if (!f) bad = 1 } END { exit bad }' "$1/0/stats.m" "$1/1/stats.m" || return 1
+  if [ -s "$1/1/stats.m" ] && cmp -s "$1/0/stats.m" "$1/1/stats.m"; then echo 1 > "$1/stats.count"; fi
+}
+
+# effects_report DIR LIR ROOT REL CHECK: `effects ROOT` of both compilers for a root below
+# tests/conformance (REL its path there) in a run for the default target (LIR 1). Fails where both
+# exit 0 and the reports differ, and where stage1's check is stage0's (CHECK 1) and stage1 does
+# not refuse the report (no report, a `lower` refusal or `not implemented` line) and the
+# report or the exit status differs, unless REL is in EFFECTS_OPEN (DIR/eff.open). DIR/eff.count
+# is `EQUAL RUN REFUSED`: 1 1 0 for the same report, stderr (`stage1:` read as `stave:`), and exit
+# status; REFUSED 1 where CHECK is 1 and stage1 refuses the report.
+effects_report() {
+  echo "0 0 0" > "$1/eff.count"
+  rm -f "$1/eff.open"
+  if [ "$2" != 1 ] || [ "$4" = "$3" ]; then return 0; fi
+  fx0=0
+  fx1=0
+  "$S0" effects "$3" >"$1/eff.o0" 2>"$1/eff.e0" || fx0=$?
+  "$S1" effects "$3" >"$1/eff.o1" 2>"$1/eff.e1" || fx1=$?
+  sed 's/^stage1:/stave:/' "$1/eff.e1" > "$1/eff.e1n"
+  fxref=0
+  if [ ! -s "$1/eff.o1" ] && grep -qE '^stage1: (not implemented|`lower` is not implemented yet for this program:)' "$1/eff.e1"; then fxref=1; fi
+  if [ "$fx0" = "$fx1" ] && cmp -s "$1/eff.o0" "$1/eff.o1" && cmp -s "$1/eff.e0" "$1/eff.e1n"; then
+    echo "1 1 0" > "$1/eff.count"
+  else
+    echo "0 1 $([ "$5" = 1 ] && [ "$fxref" = 1 ] && echo 1 || echo 0)" > "$1/eff.count"
+  fi
+  if { [ "$fx0" = 0 ] && [ "$fx1" = 0 ]; } || { [ "$5" = 1 ] && [ "$fxref" = 0 ]; }; then
+    if [ "$fx0" != "$fx1" ] || ! cmp -s "$1/eff.o0" "$1/eff.o1"; then
+      case " $EFFECTS_OPEN " in *" $4 "*) : > "$1/eff.open"; return 0 ;; esac
+      return 1
+    fi
+  fi
+}
+
+# graph_refused DIR S0 S1 LINE: stage1 refused (exit 2, and its only `stage1:` line but the
+# `stats` notes is LINE) where stage0 exits 1 with an error stage1 does not report.
+graph_refused() {
+  [ "$2" = 1 ] && [ "$3" = 2 ] || return 1
+  [ "$(grep '^stage1: ' "$1/stage1.err" | grep -v '^stage1: dump `stats`: ')" = "$4" ]
+}
+# Internal: stage1-gate.sh --a64 N ROOT compares the S1_CODES lines of one root on aarch64-linux:
+# SAME (equal), PART (stage1 has some of them), or a DIFF line (one stage0 lacks).
+if [ "${1:-}" = "--a64" ]; then
+  d="$OUT/a64/$2"
+  mkdir -p "$d"
+  root="$3"
+  "$S0" check "$root" --target aarch64-linux --diagnostics json > "$d/0.txt" 2>&1 || true
+  "$S1" check "$root" --target aarch64-linux --diagnostics json > "$d/1.txt" 2>&1 || true
+  pat="^\{\"kind\":\"diagnostic\",\"code\":\"($S1_CODES)\""
+  { grep -E "$pat" "$d/0.txt" || true; } | { grep -vE "$LATER" || true; } | sort > "$d/0.in"
+  { grep -E "$pat" "$d/1.txt" || true; } | sort > "$d/1.in"
+  comm -13 "$d/0.in" "$d/1.in" > "$d/extra"
+  if [ -s "$d/extra" ]; then
+    echo "DIFF a64 diags of stage1 not among stage0's: $root ($(head -1 "$d/extra" | head -c 300))"
+  elif cmp -s "$d/0.in" "$d/1.in"; then
+    echo "SAME $root"
+  else
+    echo "PART $root"
+  fi
+  exit 0
+fi
+
 if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   mkdir -p "$d"
   for k in 0 1; do
-    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/flow.txt" "$d/$k/borrow.txt" "$d/$k/lir.txt" "$d/$k/diags.txt"
+    rm -f "$d/$k/tokens.txt" "$d/$k/items.txt" "$d/$k/ast.txt" "$d/$k/strings.txt" "$d/$k/names.txt" "$d/$k/sigs.txt" "$d/$k/kinds.txt" "$d/$k/types.txt" "$d/$k/mir.txt" "$d/$k/flow.txt" "$d/$k/borrow.txt" "$d/$k/lir.txt" "$d/$k/diags.txt" "$d/$k/stats.txt"
   done
   if [ -n "${4:-}" ]; then set -- "$2" "$3" --target "$4"; else set -- "$2" "$3"; fi
   root="$2"
   shift 2
   s0=0
   s1=0
-  dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags
-  # lowering is compared for the default target only
-  lir=0
-  if [ "$#" = 0 ]; then
-    lir=1
-    dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,lir
-  fi
+  dumps=tokens,items,ast,strings,names,sigs,kinds,types,mir,flow,borrow,diags,stats,lir
+  # 1 in a run for the default target, 0 in one for aarch64-linux
+  deftgt=1
+  [ "$#" = 0 ] || deftgt=0
   echo "0 0 0 0 0 0" > "$d/lir.count"
-  rm -f "$d/lir.open" "$d/rec.refused"
+  rm -f "$d/lir.open" "$d/rec.refused" "$d/lir-a64.count" "$d/inh.refused"
   # the root as refused-open.txt names it
   rel="${root#"$ROOT/tests/conformance/"}"
   listed=0
@@ -900,15 +1041,21 @@ if [ "${1:-}" = "--one" ]; then
   # stage0's lowering refused the program: its refusal status, no `lir.txt`, and `lower`/`mono`
   # named as the unimplemented stage
   refused=0
-  if [ "$lir" = 1 ] && [ "$s0" -ge 2 ] && [ ! -f "$d/0/lir.txt" ] && grep -qE '^stave: `(lower|mono)` is not implemented yet for this program:' "$d/stage0.err"; then refused=1; fi
+  if [ "$s0" -ge 2 ] && [ ! -f "$d/0/lir.txt" ] && grep -qE '^stave: `(lower|mono)` is not implemented yet for this program:' "$d/stage0.err"; then refused=1; fi
   cg_refused=0
   if [ "$s0" = 2 ] && grep -qE '^stave: `(codegen|link)` is not implemented yet for this program:' "$d/stage0.err"; then cg_refused=1; fi
   # stage1 refused a recursion error stage0 reports and stage1 does not word
   rec_refused=0
-  if [ "$s1" = 2 ] && [ "$s0" = 1 ] && grep -q '^stage1: `recursion` is not implemented yet for this program:' "$d/stage1.err" && grep -qE '"code":"E14(02|09)"' "$d/0/diags.txt" 2>/dev/null && ! grep -qE '"code":"E14(02|09)"' "$d/1/diags.txt" 2>/dev/null; then rec_refused=1; : > "$d/rec.refused"; fi
+  if [ "$s1" = 2 ] && [ "$s0" = 1 ] && grep -q '^stage1: `recursion` is not implemented yet for this program:' "$d/stage1.err" && [ "$(grep -cE '"code":"E14(02|09)"' "$d/1/diags.txt" 2>/dev/null)" -lt "$(grep -cE '"code":"E14(02|09)"' "$d/0/diags.txt" 2>/dev/null)" ]; then rec_refused=1; : > "$d/rec.refused"; fi
+  wcall=0
+  if graph_refused "$d" "$s0" "$s1" "$WCALL_LINE"; then wcall=1; fi
+  limit=0
+  if graph_refused "$d" "$s0" "$s1" "$LIMIT_LINE" && [ "$(grep -o '"code":"E[0-9]*","severity":"error"' "$d/0/diags.txt" 2>/dev/null | sort -u)" = '"code":"E0902","severity":"error"' ]; then limit=1; fi
+  inh=0
+  if graph_refused "$d" "$s0" "$s1" "$INH_LINE"; then inh=1; : > "$d/inh.refused"; fi
   if [ "$s0" -gt 2 ] || { [ "$s0" = 2 ] && [ "$refused" = 0 ] && [ "$cg_refused" = 0 ]; }; then
     echo "FAIL stage0 exit $s0: $root $* ($(head -c 200 "$d/stage0.err"))"
-  elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
+  elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && [ "$limit" = 0 ] && [ "$inh" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then
     echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
   elif [ ! -f "$d/0/tokens.txt" ] || [ ! -f "$d/0/items.txt" ] || [ ! -f "$d/0/ast.txt" ] || [ ! -f "$d/0/strings.txt" ] || [ ! -f "$d/0/names.txt" ] || ! body_dumps 0 || [ ! -f "$d/0/flow.txt" ] || [ ! -f "$d/0/borrow.txt" ] || [ ! -f "$d/0/diags.txt" ]; then
     echo "FAIL no stage0 dump: $root $*"
@@ -946,7 +1093,7 @@ if [ "${1:-}" = "--one" ]; then
     echo "DIFF borrow $root $* (first: $(head -c 300 "$d/borrow.diff"))"
   elif [ "$refused" = 1 ] && ! lir_refused "$d" "$s0" "$s1" "$listed"; then
     echo "DIFF lir $root $* (first: $(head -c 300 "$d/lir.diff"))"
-  elif [ "$lir" = 1 ] && [ "$refused" = 0 ] && ! grep -q '"severity":"error"' "$d/0/diags.txt" && [ ! -s "$d/0/lir.txt" ]; then
+  elif [ "$refused" = 0 ] && ! grep -q '"severity":"error"' "$d/0/diags.txt" && [ ! -s "$d/0/lir.txt" ]; then
     echo "FAIL no stage0 lir: $root $* ($(head -c 200 "$d/stage0.err"))"
   elif [ -s "$d/0/lir.txt" ] && [ ! -f "$d/1/lir.txt" ]; then
     echo "FAIL no stage1 lir: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
@@ -969,8 +1116,10 @@ if [ "${1:-}" = "--one" ]; then
     e0904_some "$d/1/diags.txt" > "$d/1/diags.e0904"
     grep -E "$S1_SHIFT" "$d/1/diags.txt" > "$d/1/diags.shift" || true
     grep -E "$S1_E0005T" "$d/1/diags.txt" > "$d/1/diags.e5t" || true
+    grep -E "$S1_E0910" "$d/1/diags.txt" > "$d/1/diags.e910" || true
+    grep -E "$S1_E0901" "$d/1/diags.txt" > "$d/1/diags.e901" || true
     # stage0's lines of stage1's codes and shapes, and its member lookup, recursion, E0702,
-    # E0904, E0205, and E0005 `type` lines
+    # E0904, E0205, E0005 `type`, E0910, and E0901 lines
     # stage1 also has, in stage0's order and count
     { grep -nE "^\{\"kind\":\"diagnostic\",(\"code\":\"(($S1_CODES)\"|E0005\",\"severity\":\"error\",\"message\":\"(brackets|expression))|$S1_SHAPES)" "$d/0/diags.txt" | grep -vE "$LATER" || true
       grep -nxFf "$d/1/diags.plain" "$d/0/diags.txt" || true
@@ -980,6 +1129,8 @@ if [ "${1:-}" = "--one" ]; then
       grep -nxFf "$d/1/diags.e0904" "$d/0/diags.txt" || true
       grep -nxFf "$d/1/diags.shift" "$d/0/diags.txt" || true
       grep -nxFf "$d/1/diags.e5t" "$d/0/diags.txt" || true
+      grep -nxFf "$d/1/diags.e910" "$d/0/diags.txt" || true
+      grep -nxFf "$d/1/diags.e901" "$d/0/diags.txt" || true
     } | sort -t: -k1,1n | cut -d: -f2- > "$d/0/diags.in"
     errs=$(grep -c '"severity":"error"' "$d/1/diags.txt" || true)
     ours=$(wc -l < "$d/1/diags.txt")
@@ -1005,6 +1156,12 @@ if [ "${1:-}" = "--one" ]; then
     e5t_extra=$(grep -cvxFf "$d/0/diags.txt" "$d/1/diags.e5t" || true)
     e5t_ours=$(wc -l < "$d/1/diags.e5t")
     e5t_all=$(grep -cE "$S1_E0005T" "$d/0/diags.txt" || true)
+    e910_extra=$(grep -cvxFf "$d/0/diags.txt" "$d/1/diags.e910" || true)
+    e910_ours=$(wc -l < "$d/1/diags.e910")
+    e910_all=$(grep -cE "$S1_E0910" "$d/0/diags.txt" || true)
+    e901_extra=$(grep -cvxFf "$d/0/diags.txt" "$d/1/diags.e901" || true)
+    e901_ours=$(wc -l < "$d/1/diags.e901")
+    e901_all=$(grep -cE "$S1_E0901" "$d/0/diags.txt" || true)
     # (grep prints no count for an empty pattern file)
     mem_ours=0
     if [ -s "$d/1/diags.plain" ]; then mem_ours=$(grep -cxFf "$d/1/diags.plain" "$d/0/diags.txt" || true); fi
@@ -1023,17 +1180,28 @@ if [ "${1:-}" = "--one" ]; then
       echo "DIFF diags E0205 of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.shift" | head -1 | head -c 300))"
     elif [ "$e5t_extra" -gt 0 ]; then
       echo "DIFF diags E0005 type of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.e5t" | head -1 | head -c 300))"
+    elif [ "$e910_extra" -gt 0 ]; then
+      echo "DIFF diags E0910 of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.e910" | head -1 | head -c 300))"
+    elif [ "$e901_extra" -gt 0 ]; then
+      echo "DIFF diags E0901 of stage1 not among stage0's: $root $* ($(grep -vxFf "$d/0/diags.txt" "$d/1/diags.e901" | head -1 | head -c 300))"
     elif ! cmp -s "$d/0/diags.rest" "$d/1/diags.rest"; then
       echo "DIFF diags $root $* (first: $(cmp "$d/0/diags.rest" "$d/1/diags.rest" 2>&1 | head -1))"
     elif [ "$extra" -gt 0 ]; then
       echo "DIFF diags E0106 of stage1 not among stage0's: $root $*"
     elif [ "$s1" -le 1 ] && [ "$s1" != "$([ "$errs" -gt 0 ] && echo 1 || echo 0)" ]; then
       echo "FAIL stage1 exit $s1 with $errs errors: $root $*"
-    elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ]; then
+    elif [ "$ours" -gt 0 ] && [ "$ours" = "$all" ] && [ "$s0" != "$s1" ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && [ "$limit" = 0 ] && [ "$inh" = 0 ]; then
       echo "FAIL exit stage0 $s0 stage1 $s1: $root $*"
+    elif ! stats_lines "$d"; then
+      echo "DIFF stats $root $* (stage1: $(tr '\n' ';' < "$d/1/stats.m" | head -c 200) stage0: $(tr '\n' ';' < "$d/0/stats.m" | head -c 200))"
+    elif ! effects_report "$d" "$deftgt" "$root" "$rel" "$([ "$s0" = "$s1" ] && [ "$ours" = "$all" ] && echo 1 || echo 0)"; then
+      echo "DIFF effects $root $* (first: $(diff "$d/eff.o0" "$d/eff.o1" | head -3 | tr '\n' ' ' | head -c 300))"
     else
-      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count") $w702_ours $w702_all $e0904_ours $e0904_all $sh_ours $sh_all $e5t_ours $e5t_all"
-      [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/flow.txt" "$d/1/flow.txt" "$d/0/borrow.txt" "$d/1/borrow.txt" "$d/0/lir.txt" "$d/1/lir.txt"
+      # an aarch64 run's `lir` counts go to their own ratchets (DIR/lir-a64.count), not to the
+      # default target's columns
+      if [ "$deftgt" = 0 ]; then mv "$d/lir.count" "$d/lir-a64.count"; echo "0 0 0 0 0 0" > "$d/lir.count"; fi
+      echo "SAME $(wc -l < "$d/0/tokens.txt") $(wc -l < "$d/0/items.txt") $(wc -l < "$d/0/ast.txt") $(wc -l < "$d/0/strings.txt") $(wc -l < "$d/0/names.txt") $ours $sigs $(cat "$d/types.count") $(cat "$d/mir.count") $rec_ours $rec_all $mem_ours $mem_all $(cat "$d/lir.count") $(cat "$d/flow.count") $(cat "$d/borrow.count") $w702_ours $w702_all $e0904_ours $e0904_all $sh_ours $sh_all $e5t_ours $e5t_all $(cat "$d/stats.count") $(cat "$d/eff.count") $wcall $limit $e910_ours $e910_all $e901_ours $e901_all"
+      [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/eff.o0" "$d/eff.o1" "$d/eff.e0" "$d/eff.e1" "$d/eff.e1n" "$d/0/mir.txt" "$d/1/mir.txt" "$d/0/flow.txt" "$d/1/flow.txt" "$d/0/borrow.txt" "$d/1/borrow.txt" "$d/0/lir.txt" "$d/1/lir.txt"
     fi
   fi
   exit 0
@@ -1103,6 +1271,11 @@ find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | LC_ALL=C sort > "$OUT/p
 start=$(date +%s)
 xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
 end=$(date +%s)
+awk -v c="$CONF" 'NF == 2 && (index($2, c "/simd/") == 1 || index($2, c "/dispatch/") == 1)' "$LIST" > "$OUT/a64-roots.txt"
+xargs -P "$(nproc)" -L 1 sh "$0" --a64 < "$OUT/a64-roots.txt" > "$OUT/a64.txt"
+a64end=$(date +%s)
+a64same=$(grep -c '^SAME' "$OUT/a64.txt" || true)
+a64runs=$(wc -l < "$OUT/a64-roots.txt")
 runs=$(wc -l < "$LIST")
 same=$(grep -c '^SAME' "$OUT/result.txt" || true)
 tlines=$(awk '$1 == "SAME" { s += $2 } END { print s + 0 }' "$OUT/result.txt")
@@ -1144,14 +1317,33 @@ smatch=$(awk '$1 == "SAME" { s += $36 } END { print s + 0 }' "$OUT/result.txt")
 sall=$(awk '$1 == "SAME" { s += $37 } END { print s + 0 }' "$OUT/result.txt")
 tmatch=$(awk '$1 == "SAME" { s += $38 } END { print s + 0 }' "$OUT/result.txt")
 tall5=$(awk '$1 == "SAME" { s += $39 } END { print s + 0 }' "$OUT/result.txt")
+sexact=$(awk '$1 == "SAME" { s += $40 } END { print s + 0 }' "$OUT/result.txt")
+fxexact=$(awk '$1 == "SAME" { s += $41 } END { print s + 0 }' "$OUT/result.txt")
+fxroots=$(awk '$1 == "SAME" { s += $42 } END { print s + 0 }' "$OUT/result.txt")
+fxref=$(awk '$1 == "SAME" { s += $43 } END { print s + 0 }' "$OUT/result.txt")
+wref=$(awk '$1 == "SAME" { s += $44 } END { print s + 0 }' "$OUT/result.txt")
+lref_cut=$(awk '$1 == "SAME" { s += $45 } END { print s + 0 }' "$OUT/result.txt")
+fmatch=$(awk '$1 == "SAME" { s += $46 } END { print s + 0 }' "$OUT/result.txt")
+fall=$(awk '$1 == "SAME" { s += $47 } END { print s + 0 }' "$OUT/result.txt")
+umatch=$(awk '$1 == "SAME" { s += $48 } END { print s + 0 }' "$OUT/result.txt")
+uall=$(awk '$1 == "SAME" { s += $49 } END { print s + 0 }' "$OUT/result.txt")
 rrefused=$(awk '{ print $1 }' "$LIST" | while read -r n; do [ -f "$OUT/w/$n/rec.refused" ] && echo "$n"; done | wc -l)
+irefused=$(awk '{ print $1 }' "$LIST" | while read -r n; do [ -f "$OUT/w/$n/inh.refused" ] && echo "$n"; done | wc -l)
 # the `?` records of stage1's `lir` by reason and word, and by reason alone
 awk '{ print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir.reasons" 2>/dev/null || true; done |
   sort | uniq -c | sort -k1,1nr -k2 > "$OUT/lir-reasons.txt"
 lwhy=$(awk '$2 != "run" { c[$2] += $1 } END { for (r in c) print c[r], r }' "$OUT/lir-reasons.txt" | sort -k1,1nr -k2 | awk '{ printf "%s%s %s", (NR == 1 ? "" : ", "), $2, $1 }')
-echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, member $gmatch of $gall lines, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s"
+echo "stage1-gate: $same of $runs roots equal (tokens $tlines lines, items $ilines lines, ast $alines lines, strings $slines lines, names $nlines lines, sigs $same roots $glines lines, kinds $same roots $klines lines, types $yexact roots exact, $yunk ? of $ylines lines, mir $mexact roots exact, $munk ? of $msec sections, $mrunk runs ? of $mdrops drops, flow $fexact roots exact $fsecs secs, borrow $bexact roots exact $blines lines, recursion $rmatch of $rall lines, $rrefused refused, E0205 $smatch of $sall lines, E0702 $wmatch of $wall lines, E0904 $ematch of $eall lines, E0005 type $tmatch of $tall5 lines, E0910 $fmatch of $fall lines, E0901 $umatch of $uall lines, member $gmatch of $gall lines, stats $sexact roots exact, effects $fxexact of $fxroots roots exact, $fxref refused where check is stage0's, $wref refused for an unresolved call, $lref_cut refused for an instance past stage0's limits, $irefused refused by the inherited-feature check, lir $lexact of $lroots roots exact, $lsame of $lfns fns equal, $lunk ? (${lwhy:-none}), $lref refused by stage0 and $lreftoo of them by stage1, diags $dlines lines), $((end - start)) s; aarch64 diags $a64same of $a64runs roots equal, $((a64end - end)) s"
+# the `lir` counts of the runs for aarch64-linux (`FNS EQUAL ? EXACT`, and the roots with a fn)
+read -r afns asame aunk aexact aroots <<EOF
+$(awk '$3 == "aarch64-linux" { print $1 }' "$LIST" | while read -r n; do cat "$OUT/w/$n/lir-a64.count" 2>/dev/null || true; done |
+  awk '{ f += $1; s += $2; u += $3; e += $4; if ($1 > 0) r++ } END { print f + 0, s + 0, u + 0, e + 0, r + 0 }')
+EOF
+echo "stage1-gate: lir aarch64-linux: $aexact of $aroots roots exact, $asame of $afns fns equal, $aunk ?"
 fail=0
 if grep -v '^SAME' "$OUT/result.txt"; then fail=1; fi
+if grep '^DIFF' "$OUT/a64.txt"; then fail=1; fi
+if [ "$a64same" -lt "$A64_DIAGS_EQUAL_MIN" ]; then echo "stage1-gate: aarch64 diags: $a64same roots equal, fewer than $A64_DIAGS_EQUAL_MIN"; fail=1; fi
 if [ "$yexact" -lt "$TYPES_EXACT_MIN" ]; then echo "stage1-gate: types: $yexact roots exact, fewer than $TYPES_EXACT_MIN"; fail=1; fi
 yppm=0
 if [ "$ylines" -gt 0 ]; then yppm=$(( (yunk * 1000000 + ylines - 1) / ylines )); fi
@@ -1167,6 +1359,10 @@ lppm=0
 if [ "$lfns" -gt 0 ]; then lppm=$(( ((lfns - lsame) * 1000000 + lfns - 1) / lfns )); fi
 if [ "$lppm" -gt "$LIR_UNMATCHED_PPM" ]; then echo "stage1-gate: lir: $((lfns - lsame)) of $lfns fns without an equal stage1 body = $lppm per million, more than $LIR_UNMATCHED_PPM"; fail=1; fi
 if [ "$lsame" -lt "$LIR_EQUAL_MIN" ]; then echo "stage1-gate: lir: $lsame fns with an equal stage1 body, fewer than $LIR_EQUAL_MIN"; fail=1; fi
+appm=0
+if [ "$afns" -gt 0 ]; then appm=$(( ((afns - asame) * 1000000 + afns - 1) / afns )); fi
+if [ "$appm" -gt "$LIR_A64_UNMATCHED_PPM" ]; then echo "stage1-gate: lir aarch64-linux: $((afns - asame)) of $afns fns without an equal stage1 body = $appm per million, more than $LIR_A64_UNMATCHED_PPM"; fail=1; fi
+if [ "$asame" -lt "$LIR_A64_EQUAL_MIN" ]; then echo "stage1-gate: lir aarch64-linux: $asame fns with an equal stage1 body, fewer than $LIR_A64_EQUAL_MIN"; fail=1; fi
 # every root of refused-open.txt was open in this run: the list holds no line that is done
 for r in $LIR_OPEN; do
   n=$(awk -v r="$ROOT/tests/conformance/$r" '$2 == r && NF == 2 { print $1 }' "$LIST")
@@ -1181,9 +1377,25 @@ if [ "$smatch" -lt "$SHIFT_MATCH_MIN" ]; then echo "stage1-gate: E0205: $smatch 
 if [ "$wmatch" -lt "$E0702_MATCH_MIN" ]; then echo "stage1-gate: E0702: $wmatch of stage0's lines, fewer than $E0702_MATCH_MIN"; fail=1; fi
 if [ "$ematch" -lt "$E0904_MATCH_MIN" ]; then echo "stage1-gate: E0904: $ematch of stage0's lines, fewer than $E0904_MATCH_MIN"; fail=1; fi
 if [ "$tmatch" -lt "$E0005T_MATCH_MIN" ]; then echo "stage1-gate: E0005 type: $tmatch of stage0's lines, fewer than $E0005T_MATCH_MIN"; fail=1; fi
+if [ "$fmatch" -lt "$E0910_MATCH_MIN" ]; then echo "stage1-gate: E0910: $fmatch of stage0's lines, fewer than $E0910_MATCH_MIN"; fail=1; fi
+if [ "$umatch" -lt "$E0901_MATCH_MIN" ]; then echo "stage1-gate: E0901: $umatch of stage0's lines, fewer than $E0901_MATCH_MIN"; fail=1; fi
 if [ "$gmatch" -lt "$MEMBER_MATCH_MIN" ]; then echo "stage1-gate: member: $gmatch of stage0's lines, fewer than $MEMBER_MATCH_MIN"; fail=1; fi
 if [ "$fexact" -lt "$FLOW_EXACT_MIN" ]; then echo "stage1-gate: flow: $fexact roots exact, fewer than $FLOW_EXACT_MIN"; fail=1; fi
 if [ "$bexact" -lt "$BORROW_EXACT_MIN" ]; then echo "stage1-gate: borrow: $bexact roots exact, fewer than $BORROW_EXACT_MIN"; fail=1; fi
+if [ "$sexact" -lt "$STATS_EXACT_MIN" ]; then echo "stage1-gate: stats: $sexact roots exact, fewer than $STATS_EXACT_MIN"; fail=1; fi
+if [ "$lref_cut" -gt "$LIMIT_REFUSED_MAX" ]; then echo "stage1-gate: $lref_cut roots refused for an instance past stage0's limits where E0902 is stage0's only error code, more than $LIMIT_REFUSED_MAX"; fail=1; fi
+if [ "$irefused" -gt "$INH_REFUSED_MAX" ]; then echo "stage1-gate: $irefused roots refused by the inherited-feature check where stage0 exits 1, more than $INH_REFUSED_MAX"; fail=1; fi
+if [ "$wref" -gt "$WCALL_REFUSED_MAX" ]; then echo "stage1-gate: $wref roots refused for an unresolved call where stage0 exits 1, more than $WCALL_REFUSED_MAX"; fail=1; fi
+if [ "$fxref" -gt "$EFFECTS_REFUSED_MAX" ]; then echo "stage1-gate: effects: $fxref roots whose check is stage0's have their report refused, more than $EFFECTS_REFUSED_MAX"; fail=1; fi
+if [ "$fxexact" -lt "$EFFECTS_EXACT_MIN" ]; then echo "stage1-gate: effects: $fxexact roots exact, fewer than $EFFECTS_EXACT_MIN"; fail=1; fi
+# every root of EFFECTS_OPEN still differs: the list holds no line that is done
+for r in $EFFECTS_OPEN; do
+  n=$(awk -v r="$ROOT/tests/conformance/$r" '$2 == r && NF == 2 { print $1 }' "$LIST")
+  if [ -z "$n" ] || [ ! -f "$OUT/w/$n/eff.open" ]; then
+    echo "stage1-gate: effects: $r is in tools/ci-step/stage1-gate-effects-open.txt and its report and exit status are stage0's (or it was not compared): remove its line"
+    fail=1
+  fi
+done
 if [ "$fail" = 1 ]; then
   echo "stage1-gate: FAILED" >&2
   exit 1

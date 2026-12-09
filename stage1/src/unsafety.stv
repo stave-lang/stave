@@ -124,7 +124,7 @@ pub fn mark(tc: &mut tc_rows.Typeck, ds: &[u32], bit: u8) {
     for i in 0..ds.len() {
         let d = ds[i] as usize;
         let o = tc.fx.body.as_slice()[d];
-        tc.fx.body.as_mut_slice()[d] = o | bit;
+        tc.fx.body.as_mut_slice()[d] = if bit == tc_facts.B_ERROR_UNK then tc_facts.mark_unk(o) else o | bit;
     }
 }
 
@@ -248,7 +248,7 @@ fn inside(depth: &[u32], b: Body, tok: u32) -> bool {
 }
 
 // The `(` of the method call whose name is token seg, past a turbofish `::<..>` (NONE: none).
-fn method_paren(t: &lex.Tokens, seg: u32) -> u32 {
+pub fn method_paren(t: &lex.Tokens, seg: u32) -> u32 {
     let k = consteval.tk(t, seg + 1);
     if k == terminals.T_L_PAREN { return seg + 1; }
     if k != terminals.T_COLON_COLON || consteval.tk(t, seg + 2) != terminals.T_LT { return NONE; }
@@ -258,7 +258,7 @@ fn method_paren(t: &lex.Tokens, seg: u32) -> u32 {
 }
 
 // The source expression of the `for` loop of body b whose `for` is token tok (NONE: none).
-fn for_source(tree: &ast.Ast, t: &lex.Tokens, b: Body, tok: u32) -> u32 {
+pub fn for_source(tree: &ast.Ast, t: &lex.Tokens, b: Body, tok: u32) -> u32 {
     for r in b.lo..b.g + 1 {
         if tree.kind.as_slice()[r] == K_FOR_STMT && tree.tok.as_slice()[r] == tok && consteval.tk(t, tok) == terminals.T_KW_FOR { return consteval.expr_child(tree, b.base, r); }
     }

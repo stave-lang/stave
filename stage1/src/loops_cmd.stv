@@ -4,6 +4,7 @@
 import bkinds;
 import callgraph;
 import captures;
+import checker_diags;
 import consteval;
 import decls;
 import diag;
@@ -15,7 +16,6 @@ import diag_names;
 import diag_out;
 import diag_sigs;
 import diag_syn;
-import diag_tc;
 import dump;
 import files;
 import fmt_cmd;
@@ -173,6 +173,22 @@ fn threads_ok(v: &[u8]) -> bool {
     return n >= 1;
 }
 
+// Reports a bad `$STAVE_THREADS` on stderr and returns the usage exit code, else `EXIT_OK`.
+pub fn check_threads() -> i32 {
+    match env.var("STAVE_THREADS") {
+        Option.Some(v) => {
+            if !threads_ok(v.as_bytes()) {
+                let (lo, hi) = text.trim_range(v.as_bytes());
+                let s = text.string_of(&v.as_bytes()[lo..hi]);
+                let msg = f"STAVE_THREADS must be a thread count 1..=4096, not `{s}`";
+                return fmt_cmd.usage_error(msg.as_str());
+            }
+        }
+        Option.None => {}
+    }
+    return fmt_cmd.EXIT_OK;
+}
+
 // The directory diagnostic paths are relative to: the root package's, or the parent of a root
 // `.stv` file.
 pub fn root_dir(root: &str) -> string.String {
@@ -255,7 +271,7 @@ fn classify(l: &loops.LoopInfo) -> (usize, &str) {
     return (CL_UNREAD, "");
 }
 
-fn push_report_file(out: &mut vec.Vec<u8>, fl: &files.FileList, ft: &diag_out.FileTable, f: usize) {
+pub fn push_report_file(out: &mut vec.Vec<u8>, fl: &files.FileList, ft: &diag_out.FileTable, f: usize) {
     let dp = ft.path.get(f);
     if dp.len() > 0 && dp[0] == 47 {
         out.extend_from_slice(fl.package.get_ref(f).as_bytes());
@@ -413,17 +429,7 @@ pub fn run() -> i32 {
             return fmt_cmd.EXIT_USAGE;
         }
     }
-    match env.var("STAVE_THREADS") {
-        Option.Some(v) => {
-            if !threads_ok(v.as_bytes()) {
-                let (lo, hi) = text.trim_range(v.as_bytes());
-                let s = text.string_of(&v.as_bytes()[lo..hi]);
-                let msg = f"STAVE_THREADS must be a thread count 1..=4096, not `{s}`";
-                return fmt_cmd.usage_error(msg.as_str());
-            }
-        }
-        Option.None => {}
-    }
+    if check_threads() != fmt_cmd.EXIT_OK { return fmt_cmd.EXIT_USAGE; }
     let mut lib = string.String.new();
     match library_dir() {
         Result.Ok(d) => { lib = d; }
@@ -467,13 +473,12 @@ pub fn run() -> i32 {
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, &fl, &md, &nm, order.as_slice());
-        diag_kinds.const_drops(&mut d, &k, order.as_slice(), &sg, &ds, &nm, &lx, &set, &toks, &tree);
+        diag_kinds.const_drops(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &tree);
         let (sizes, aligns) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
         let x86 = target.alias.as_bytes()[0] == 120;
         let base = sigs.baseline(target.name.as_bytes());
         let mut c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
-        c.fx.name_errors(&rows, &ds, &toks, &tree);
-        diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, &set, &toks, &tree);
+        let _ = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, &fl, &nm, &lx, &set, &toks, &cut, &tree, target.name.as_bytes());
         testgen.check_tests(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         let st = stmts.build(&nm, &toks, &cut, &tree);

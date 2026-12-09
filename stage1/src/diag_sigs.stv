@@ -392,6 +392,26 @@ fn lit_or_type(buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
     }
 }
 
+// The diagnostic code of a const evaluation report of code `code` (a `consteval.EV_*`), 0 for
+// none.
+pub fn eval_code(code: u8) -> u16 {
+    if code == consteval.EV_NO_TYPE || code == consteval.EV_INFER { return 202; }
+    if code == consteval.EV_MISMATCH || code == consteval.EV_CONST_ARG { return 201; }
+    if code == consteval.EV_NO_OP { return 206; }
+    if code == consteval.EV_MALFORMED || code == consteval.EV_FLOAT || code == consteval.EV_RANGE || code == consteval.EV_INDEX { return 203; }
+    if code == consteval.EV_LOSSY { return 204; }
+    if code == consteval.EV_ALIGN_POWER || code == consteval.EV_ALIGN_MAX { return 606; }
+    if code == consteval.EV_SHIFT { return 205; }
+    if code == consteval.EV_DATA_SIZE || code == consteval.EV_FORM || code == consteval.EV_DEPTH || code == consteval.EV_GENERIC { return 904; }
+    if code == consteval.EV_NO_LAYOUT { return 911; }
+    if code == consteval.EV_NOT_TYPE { return 101; }
+    if code == consteval.EV_NEVER { return 209; }
+    if consteval.is_vec_spelling(code) { return 609; }
+    if code == consteval.EV_DUP_FIELD { return 105; }
+    if code == consteval.EV_PRIVATE { return 106; }
+    return 0;
+}
+
 // Each row const evaluation reported (`consteval.Reports`) as a diagnostic; an operand is its
 // span's text as written. `md` supplies module paths and declaration spans for visibility and
 // duplicate-field diagnostics when available.
@@ -421,10 +441,10 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
         let ty = r.ty.as_slice()[k];
         let x = r.x.as_slice()[k];
         if code == consteval.EV_NO_TYPE || code == consteval.EV_INFER {
-            d.begin(202, if code == consteval.EV_INFER then "infer" else if x == consteval.LIT_FLOAT then "float" else "");
+            d.begin(eval_code(code), if code == consteval.EV_INFER then "infer" else if x == consteval.LIT_FLOAT then "float" else "");
             d.arg("literal", src);
         } else if code == consteval.EV_MISMATCH {
-            d.begin(201, "no-cast");
+            d.begin(eval_code(code), "no-cast");
             buf.clear();
             lit_or_type(&mut buf, sg, ds, nm, ty);
             d.arg("expected", buf.as_slice());
@@ -433,22 +453,22 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             d.arg("found", buf.as_slice());
             d.arg("operand", src);
         } else if code == consteval.EV_NO_OP {
-            d.begin(206, "");
+            d.begin(eval_code(code), "");
             d.arg("op", src);
             buf.clear();
             display(&mut buf, sg, ds, nm, &sc, ty);
             d.arg("type", buf.as_slice());
         } else if code == consteval.EV_MALFORMED {
-            d.begin(203, "malformed");
+            d.begin(eval_code(code), "malformed");
             d.arg("literal", src);
         } else if code == consteval.EV_FLOAT {
-            d.begin(203, "float");
+            d.begin(eval_code(code), "float");
             d.arg("literal", src);
             buf.clear();
             display(&mut buf, sg, ds, nm, &sc, ty);
             d.arg("type", buf.as_slice());
         } else if code == consteval.EV_LOSSY {
-            d.begin(204, "");
+            d.begin(eval_code(code), "");
             buf.clear();
             display(&mut buf, sg, ds, nm, &sc, ty);
             d.arg("from", buf.as_slice());
@@ -456,7 +476,7 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             display(&mut buf, sg, ds, nm, &sc, x);
             d.arg("to", buf.as_slice());
         } else if code == consteval.EV_RANGE || code == consteval.EV_INDEX {
-            d.begin(203, if code == consteval.EV_RANGE then "" else if x == 0 then "index-empty" else "index");
+            d.begin(eval_code(code), if code == consteval.EV_RANGE then "" else if x == 0 then "index-empty" else "index");
             d.arg("literal", src);
             buf.clear();
             display(&mut buf, sg, ds, nm, &sc, ty);
@@ -470,7 +490,7 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
                 d.arg("max", buf.as_slice());
             }
         } else if code == consteval.EV_ALIGN_POWER || code == consteval.EV_ALIGN_MAX {
-            d.begin(606, if code == consteval.EV_ALIGN_POWER then "power" else "max");
+            d.begin(eval_code(code), if code == consteval.EV_ALIGN_POWER then "power" else "max");
             buf.clear();
             let lo = r.lo.as_slice()[k];
             if lo == r.hi.as_slice()[k] && consteval.tk(t, lo) == terminals.T_INT_LIT {
@@ -480,8 +500,30 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
                 text.push_u64(&mut buf, ((ty as u64) << 32) | (x as u64));
             }
             d.arg("align", buf.as_slice());
+        } else if code == consteval.EV_SHIFT {
+            let w = ((x as u64) << 32) | (r.y.as_slice()[k] as u64);
+            let neg = sg.cx.tab.is_signed(ty) && (w as% i64) < 0;
+            d.begin(eval_code(code), if neg then "negative" else "");
+            buf.clear();
+            if neg {
+                buf.push(45);
+                text.push_u64(&mut buf, 0u64 -% w);
+            } else {
+                text.push_u64(&mut buf, w);
+            }
+            d.arg("amount", buf.as_slice());
+            let bits = sg.cx.tab.int_bits(ty);
+            buf.clear();
+            text.push_u32(&mut buf, bits);
+            d.arg("bits", buf.as_slice());
+            buf.clear();
+            display(&mut buf, sg, ds, nm, &sc, ty);
+            d.arg("type", buf.as_slice());
+            buf.clear();
+            text.push_u32(&mut buf, bits - 1);
+            d.arg("last", buf.as_slice());
         } else if code == consteval.EV_DATA_SIZE {
-            d.begin(904, "size");
+            d.begin(eval_code(code), "size");
             buf.clear();
             display(&mut buf, sg, ds, nm, &sc, ty);
             d.arg("type", buf.as_slice());
@@ -490,35 +532,35 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             text.push_u64(&mut buf, ((x as u64) << 32) | (y as u64));
             d.arg("bytes", buf.as_slice());
         } else if code == consteval.EV_FORM {
-            d.begin(904, "");
-            d.arg("what", mem.str_bytes(if x == consteval.W_CALL then "a call" else if x == consteval.W_LOOP then "a loop" else "a non-const item"));
+            d.begin(eval_code(code), "");
+            d.arg("what", mem.str_bytes(if x == consteval.W_CALL then "a call" else if x == consteval.W_LOOP then "a loop" else if x == consteval.W_OUTSIDE then "an expression outside the const-expr forms" else "a non-const item"));
         } else if code == consteval.EV_DEPTH {
-            d.begin(904, "depth");
+            d.begin(eval_code(code), "depth");
         } else if code == consteval.EV_GENERIC {
-            d.begin(904, "generic");
+            d.begin(eval_code(code), "generic");
             d.arg("name", mem.str_bytes(if x == 1 then "size_of" else "align_of"));
             let ae = tok_end(lx, set, t, f, r.y.as_slice()[k]);
             buf.clear();
             diag.push_collapsed(&mut buf, &set.file(f)[t.start.as_slice()[ty as usize] as usize..ae as usize]);
             d.arg("type", buf.as_slice());
         } else if code == consteval.EV_NO_LAYOUT {
-            d.begin(911, "");
+            d.begin(eval_code(code), "");
             buf.clear();
             display(&mut buf, sg, ds, nm, &sc, ty);
             d.arg("type", buf.as_slice());
         } else if code == consteval.EV_NOT_TYPE {
-            d.begin(101, "not-type");
+            d.begin(eval_code(code), "not-type");
             buf.clear();
             diag.push_collapsed(&mut buf, src);
             if buf.len() == 0 { buf.push(95); }
             d.arg("name", buf.as_slice());
         } else if code == consteval.EV_NEVER {
-            d.begin(209, "");
+            d.begin(eval_code(code), "");
         } else if code == consteval.EV_CONST_ARG {
-            d.begin(201, "const-arg");
+            d.begin(eval_code(code), "const-arg");
             d.arg("operand", src);
         } else if consteval.is_vec_spelling(code) {
-            d.begin(609, if code == consteval.EV_VEC_LANES then "lanes" else if code == consteval.EV_VEC_GENERIC_LANE then "generic-lane" else if code == consteval.EV_VEC_LANE_TYPE then "lane-type" else "");
+            d.begin(eval_code(code), if code == consteval.EV_VEC_LANES then "lanes" else if code == consteval.EV_VEC_GENERIC_LANE then "generic-lane" else if code == consteval.EV_VEC_LANE_TYPE then "lane-type" else "");
             d.arg("spelled", src);
             if code == consteval.EV_VEC_SPELLED || code == consteval.EV_VEC_LANE_TYPE {
                 // ty a `consteval.vec_word` (y = 1) or a type of this table (`sigs.vec_spelling`)
@@ -547,7 +589,7 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
                 d.arg("n", buf.as_slice());
             }
         } else if code == consteval.EV_DUP_FIELD {
-            d.begin(105, "literal-field");
+            d.begin(eval_code(code), "literal-field");
             let sym = r.y.as_slice()[k];
             d.arg("name", if sym != NONE then nm.tab.text(sym as usize) else src);
             match md {
@@ -561,7 +603,7 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             let fe = tok_end(lx, set, t, f, x);
             d.role("first", f as% u32, fs, fe - fs);
         } else if code == consteval.EV_PRIVATE {
-            d.begin(106, "");
+            d.begin(eval_code(code), "");
             d.arg("name", if x != NONE then nm.tab.text(x as usize) else src);
             match md {
                 Option.Some(m) => {

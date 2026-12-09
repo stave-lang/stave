@@ -1312,6 +1312,12 @@ impl Traits {
         return self.env_holds_in(e, p, self.lang.frozen, empty.as_slice());
     }
 
+    // Whether param p has a `Flat` bound in environment e.
+    pub fn env_flat(&self, e: u32, p: u32) -> bool {
+        let empty = vec.Vec::<u32>.new();
+        return self.env_holds_in(e, p, self.lang.flat, empty.as_slice());
+    }
+
     // Whether param p implements tr with targs in environment e (a bound names them, or tr is
     // Frozen and a bound is Flat).
     fn env_holds_in(&self, e: u32, p: u32, tr: u32, targs: &[u32]) -> bool {

@@ -24,7 +24,6 @@ import generated.node_kinds;
 import generated.terminals;
 import intern;
 import items;
-import kinds;
 import lex;
 import modules;
 import source;
@@ -938,31 +937,18 @@ fn drop_views(d: &mut diag.Diags, tab: &types.Table, sg: &sigs.Sigs, ds: &decls.
     }
 }
 
-// E0413 case `drop`: a `const` whose type has drop glue (the kinds' `drop` flag) and holds no
-// reference or view, of a checked item (a const is a new copy at each use, so a destructor
-// would run at each use). `order` is the printed types the kinds are of.
-pub fn const_drops(d: &mut diag.Diags, kd: &kinds.Kinds, order: &[u32], sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
-    let mut keys = vec.Vec::<u64>.new();
-    for k in 0..order.len() {
-        keys.push(search.pair(order[k], k as% u32));
-    }
-    let perm = sort.sort_perm(keys.as_slice());
-    let mut sk = vec.Vec::<u64>.new();
-    for j in 0..perm.len() {
-        sk.push(keys.as_slice()[perm.as_slice()[j] as usize]);
-    }
+// E0413 case `drop`: a `const` whose type has drop glue (`sigs.Sigs.const_drop`, from the kinds'
+// `drop` flag) and holds no reference or view, of a checked item (a const is a new copy at each
+// use, so a destructor would run at each use).
+pub fn const_drops(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
     let mut buf = vec.Vec::<u8>.new();
     for c in 0..ds.decls() {
         if ds.kind.as_slice()[c] != decls.DK_CONST { continue; }
         let it = ds.item.as_slice()[c];
         let n = ds.node.as_slice()[c];
         if it == NONE || n == NONE || !tree.ok(it as usize) { continue; }
+        if c >= sg.const_drop.len() || sg.const_drop.as_slice()[c] != sigs.DROP_GLUE { continue; }
         let ty = sg.cx.ty.as_slice()[c];
-        if ty == ERR || sigs.is_view_in(&sg.cx, ds, ty, consteval.no_scope()) { continue; }
-        let x = search.lower_bound(sk.as_slice(), search.pair(ty, 0));
-        if x == sk.len() || (sk.as_slice()[x] >> 32) as% u32 != ty { continue; }
-        let k = (sk.as_slice()[x] & 0xffff_ffff) as usize;
-        if kd.bits.as_slice()[k] & kinds.K_DROP == 0 { continue; }
         let base = tree.item_node.as_slice()[it as usize] as usize;
         let tn = consteval.child(tree, base, base + n as usize, node_kinds.KIND_TYPE);
         if tn == NONE { continue; }

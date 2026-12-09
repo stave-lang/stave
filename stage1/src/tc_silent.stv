@@ -3,14 +3,12 @@
 // later pass treats it as stage0 treats a body with an error (it is not built). The bit is set at
 // a site the checker passes over without reporting (`stage0_only`), and after a body's check by
 // its forms (`silent_scan`), each form a superset of where stage0 reports the code:
-// - not a fn or method (a const or static initializer: E0205, E0417, E0809, E0904 of the
-//   evaluator);
+// - not a fn or method (a const or static initializer: E0809, E0904 of the evaluator);
 // - a `kernel` or `dispatch` fn, a `test fn` with params (E0214 and the rules of those forms);
 // - a `requires` / `ensures` clause (E0211, E0212, E0213);
 // - E0207: a body end or a `return` of a `-> never` body where the checker's path rule leaves
 //   unknown whether the path ends (`typeck.body_end`, `never_return`, marked there);
 // - E0210: an expression statement without assignment whose type is not decided (`tc_discard`);
-// - E0801 / E0808: a `spawn` with no `scope` around it in its fn, closure, or `spawn` body;
 // - E0219, E0503, E0601, E0201: a `for` loop whose source rules, iterator `next`, or annotated
 //   element is not decided (`tc_for`, marked at the loop);
 // - E0205: a shift by a const or static this stage has no value of (`tc_shift`);
@@ -21,14 +19,16 @@
 //   call through a fn value whose type needs one (E0704).
 // - a node, binding, param, or return whose type holds a vector, mask, aligned slice, or fn type
 //   that needs a feature (the SIMD rule of the checker this stage does not report, E0606 at an
-//   aligned access, and its lowering gates E0700 to E0704);
+//   aligned access, and its lowering gates E0700 to E0704 where they are not decided here);
 // - a field, column, struct literal, or inherent method without `pub` of another module
 //   (E0106, which this stage reports for patterns only);
 // - a `from` clause or a feature name inside the block (a closure's or a fn type's: E0514,
 //   E0515, E0708);
-// - a `static` named (E0809);
+// - a `static` named (E0809, which `static_mut` reports after the checker: the body stays
+//   marked); in an initializer only a `static mut` (its use is unsafe, E0803);
 // - a step binding generic params (`silent_bounds`; E0412 among them is reported after the
-//   checker, by `diag_forget`, from the facts: the body stays marked).
+//   checker, by `diag_forget`, and E0901 `unsatisfied` E1407 E1410 E0910 by `flat_bounds`, from
+//   the facts: the body stays marked).
 // The unsafe operations outside `unsafe(..)` (E0803) are `unsafety`'s, after the checker; the
 // arguments passed through `...` (E0813) are `ffi_check`'s.
 // Not covered (bodies that may still differ): see `tc_facts.B_ERROR_UNK`.
@@ -48,6 +48,10 @@ import ir.types;
 import ir.umap;
 import std.vec;
 
+// What `silent_forms` finds: no form, only a SIMD type, another form.
+const F_NONE: u8 = 0;
+const F_SIMD: u8 = 1;
+const F_OTHER: u8 = 2;
 const NONE: u32 = tc_rows.NONE;
 const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
@@ -55,10 +59,7 @@ const ERR: u32 = types.ERR;
 const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
 const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
 const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
-const K_FN_DECL: u8 = node_kinds.KIND_FN_DECL;
-const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
-const K_STMT: u8 = node_kinds.KIND_STMT;
 const K_FROM: u8 = node_kinds.KIND_FROM;
 const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
 const K_PARAM_FROM: u8 = node_kinds.KIND_PARAM_FROM;
@@ -75,46 +76,66 @@ impl tc_rows.Typeck {
         // while a question is not answered yet the scan goes on, so the body asks all its
         // questions in one round (`tc_traits`)
         let f = self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g);
-        if f && !self.tq.pending {
+        let dk = ds.kind.as_slice()[d as usize];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD {
+            // an initializer: its evaluation's E0904 is not this check's, so its state stays
+            // unknown here; `init_quiet` holds whether the check met a form of the list
+            let quiet = f == F_NONE && !self.silent_steps(sg, ds, t, true);
+            self.init_quiet.as_mut_slice()[d as usize] = quiet;
             self.stage0_only();
             return;
         }
-        if self.silent_steps(sg, ds, t) || f { self.stage0_only(); }
+        if f == F_OTHER && !self.tq.pending {
+            self.stage0_only();
+            return;
+        }
+        if self.silent_steps(sg, ds, t, false) || f == F_OTHER {
+            self.stage0_only();
+        } else if f == F_SIMD {
+            self.fx.silent_simd(self.cur_d, self.pass);
+        }
     }
 
-    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> bool {
+    // `F_OTHER` when body d has a form of the list above other than a SIMD type (an aligned slice
+    // is other: E0606), else `F_SIMD` when it has a SIMD type, else `F_NONE`.
+    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> u8 {
         let dk = ds.kind.as_slice()[d as usize];
-        if dk != decls.DK_FN && dk != decls.DK_METHOD { return true; }
+        if dk != decls.DK_FN && dk != decls.DK_METHOD && dk != decls.DK_CONST && dk != decls.DK_STATIC { return F_OTHER; }
         let tab = &sg.cx.tab;
         let fl = ds.flags.as_slice()[d as usize];
         let ps = sg.params.row(d as usize);
+        let mut f = F_NONE;
         for j in 0..ps.len() + 1 {
             let x = if j < ps.len() then ps[j] else sg.cx.ty.as_slice()[d as usize];
-            if simd_ty(tab, x) { return true; }
+            let k = simd_ty(tab, x);
+            if k == F_OTHER { return F_OTHER; }
+            if k == F_SIMD { f = F_SIMD; }
         }
         let blk = consteval.child(tree, base, g, K_BLOCK);
         let (blo, bhi) = if blk == NONE then (0u32, 0u32) else (tree.tok.as_slice()[blk as usize], tree.tok_end.as_slice()[blk as usize]);
-        if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 || (fl & decls.F_TEST != 0 && (sg.params.row(d as usize).len() > 0 || sg.feats.as_slice()[d as usize] != 0)) { return true; }
+        if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 || (fl & decls.F_TEST != 0 && (sg.params.row(d as usize).len() > 0 || sg.feats.as_slice()[d as usize] != 0)) { return F_OTHER; }
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
             let a = tree.tok.as_slice()[r];
             let ks = tree.kids.row(r);
-            if k == K_REQUIRES || k == K_ENSURES { return true; }
-            if simd_ty(tab, self.nty.as_slice()[r]) || simd_ty(tab, self.loc.as_slice()[r]) { return true; }
-            if (k == K_FROM || k == K_PARAM_FROM || k == K_FEATURE) && a >= blo && a < bhi { return true; }
+            if k == K_REQUIRES || k == K_ENSURES { return F_OTHER; }
+            let kn = simd_ty(tab, self.nty.as_slice()[r]);
+            let kl = simd_ty(tab, self.loc.as_slice()[r]);
+            if kn == F_OTHER || kl == F_OTHER { return F_OTHER; }
+            if kn == F_SIMD || kl == F_SIMD { f = F_SIMD; }
+            if (k == K_FROM || k == K_PARAM_FROM || k == K_FEATURE) && a >= blo && a < bhi { return F_OTHER; }
             if k == K_EXPR_STMT {
                 let e = base + ks[ks.len() - 1] as usize;
                 let v = self.nty.as_slice()[e];
-                if ks.len() == 1 && v == UNK { return true; }
-            } else if k == K_STMT && tk(t, a) == terminals.T_KW_SPAWN {
-                if !in_scope(sg, t, tree, r) { return true; }
+                if ks.len() == 1 && v == UNK { return F_OTHER; }
             }
         }
-        return false;
+        return f;
     }
 
-    // The steps of the check: a callee stage0 refuses or gates at a call or as a value.
-    fn silent_steps(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens) -> bool {
+    // The steps of the check (of an initializer: `init`): a callee stage0 refuses or gates at a
+    // call or as a value.
+    fn silent_steps(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, init: bool) -> bool {
         let mut hit = false;
         for r in self.fx_lo..self.fx.rows() {
             let k = self.fx.kind.as_slice()[r];
@@ -127,7 +148,7 @@ impl tc_rows.Typeck {
             if self.private_step(ds, r) { return true; }
             if k == tc_facts.T_GLOBAL {
                 let c = self.fx.decl.as_slice()[r];
-                if c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_STATIC { return true; }
+                if c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && (!init || ds.flags.as_slice()[c as usize] & decls.F_MUT != 0) { return true; }
                 continue;
             }
             if k == tc_facts.T_FN_VALUE {
@@ -221,7 +242,17 @@ impl tc_rows.Typeck {
             }
         }
         sub_args.extend_from_slice(self.args.as_slice());
-        let sf = if ck == decls.DK_TRAIT_METHOD && (b as usize + total_p < self.binds.len()) then self.binds.as_slice()[b as usize + total_p] else NONE;
+        // a trait method's `Self`: the type a receiver call found it at, else (a call or value
+        // through the trait or a generic param) the binding after the others
+        let mut sf = NONE;
+        if ck == decls.DK_TRAIT_METHOD {
+            if k == tc_facts.T_METHOD {
+                sf = self.resolve(self.fx.ty.as_slice()[r]);
+            } else if (k == tc_facts.T_TRAIT || k == tc_facts.T_FN) && b as usize + total_p < self.binds.len() {
+                sf = self.resolve(self.binds.as_slice()[b as usize + total_p]);
+            }
+            if sf == UNK || sf == ERR || tc_rows.is_lit(sf) { sf = NONE; }
+        }
         let mut i = b as usize;
         let mut wait = false;
         for j in 0..owners.len() {
@@ -238,7 +269,7 @@ impl tc_rows.Typeck {
                 for q in 0..nbs {
                     let x = sg.gp_bounds.row(gp)[q] as usize;
                     let h = self.tq.bound_holds(sg, env, v, x, sub_args.as_slice(), sf);
-                    if h == tc_traits.A_NO { return true; }
+                    if h == tc_traits.A_NO || h == tc_traits.A_UNK { return true; }
                     if h == tc_traits.A_WAIT { wait = true; }
                 }
             }
@@ -293,9 +324,11 @@ impl tc_rows.Typeck {
     }
 }
 
-// Whether type x0 holds, at any depth, a vector, a mask, a slice with an alignment, or a fn type
-// that needs a target feature (the SIMD rules of the checker and its lowering gates).
-fn simd_ty(tab: &types.Table, x0: u32) -> bool {
+// Whether type x0 holds, at any depth, a slice with an alignment (`F_OTHER`), else a vector, a
+// mask, or a fn type that needs a target feature (`F_SIMD`; the SIMD rules of the checker and its
+// lowering gates), else `F_NONE`.
+fn simd_ty(tab: &types.Table, x0: u32) -> u8 {
+    let mut f = F_NONE;
     // each distinct type once, as in `may_view`
     let mut seen = umap.Map.new();
     let mut st = vec.Vec::<u32>.new();
@@ -307,7 +340,8 @@ fn simd_ty(tab: &types.Table, x0: u32) -> bool {
         if seen.get(x as u64) != NONE { continue; }
         let _ = seen.insert(x as u64, 0);
         let tag = tab.tag_of(x);
-        if tag == types.TK_VECTOR || tag == types.TK_MASK || (tag == types.TK_SLICE && tab.b_of(x) != 0) { return true; }
+        if tag == types.TK_SLICE && tab.b_of(x) != 0 { return F_OTHER; }
+        if tag == types.TK_VECTOR || tag == types.TK_MASK { f = F_SIMD; }
         if tag == types.TK_REF || tag == types.TK_PTR {
             st.push(tab.b_of(x));
         } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
@@ -324,11 +358,11 @@ fn simd_ty(tab: &types.Table, x0: u32) -> bool {
         } else if tag == types.TK_FN {
             let n = tab.a_of(x) as usize;
             let xs = tab.x(x);
-            if xs[n + 1] != 0 || xs[n + 2] != 0 { return true; }
+            if xs[n + 1] != 0 || xs[n + 2] != 0 { f = F_SIMD; }
             st.extend_from_slice(&xs[0..n + 1]);
         }
     }
-    return false;
+    return f;
 }
 
 // Whether fn decl c has a fn-typed param: every one of std's thread fns (`thread.join`,
@@ -337,20 +371,6 @@ fn in_thread(sg: &sigs.Sigs, c: u32) -> bool {
     let ps = sg.params.row(c as usize);
     for j in 0..ps.len() {
         if ps[j] != NONE && ps[j] != ERR && sg.cx.tab.tag_of(ps[j]) == types.TK_FN { return true; }
-    }
-    return false;
-}
-
-// Whether `spawn` statement row r has a `scope` statement around it before its fn, closure, or
-// an enclosing `spawn` body.
-fn in_scope(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: usize) -> bool {
-    let mut p = sg.cx.parent.as_slice()[r];
-    while p != NONE {
-        let k = consteval.kind(tree, p as usize);
-        let a = tk(t, tree.tok.as_slice()[p as usize]);
-        if k == K_STMT && a == terminals.T_KW_SCOPE { return true; }
-        if (k == K_STMT && a == terminals.T_KW_SPAWN) || (k == K_PRIMARY && a == terminals.T_KW_FN) || k == K_FN_DECL { return false; }
-        p = sg.cx.parent.as_slice()[p as usize];
     }
     return false;
 }

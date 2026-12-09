@@ -390,6 +390,16 @@ names them.
   stage0's, byte for byte.
 - `stats` `peak_bytes`: the stage's device-memory high-water mark from stage1's own arena counters.
   stage0 writes `-`.
+- `stats` of the stage1 binary run on the CPU (`stage1 build|check`): a line for each of `read`,
+  `lex`, `items`, `parse`, `intern`, `resolve`, `typeck`, and `borrowck` with the counts stage0
+  prints (lines of every source file for `read`, `lex`, and `parse`; items; interned strings; fns
+  and methods; bodies the checker visits; fn and method bodies without a type error), and `-` for
+  `rounds`, `fallbacks`, and `peak_bytes`. A stage after `borrowck` (`lower`, `codegen`, `link`) has
+  no line, and nor has `borrowck` where the error state of a body is not decided: a line is never
+  an estimate. Each line left out that stage0 writes is named on stderr, one line per cause:
+  ``stage1: dump `stats`: no `borrowck` line: the type error state of a body is not decided`` and
+  (a `build` that lowers) ``stage1: dump `stats`: no `lower`, `codegen`, `link` lines: their
+  counts are not kept``. The stage1 gate holds every line stage1 writes to stage0's (`ms` aside).
 
 **Behavior gate (valid programs)**: the executables produced by both compilers are run on
 the conformance inputs (CPU language, GPU kernels, `gpu-sm86` programs) and the randomized

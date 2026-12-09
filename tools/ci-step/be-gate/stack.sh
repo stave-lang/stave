@@ -44,12 +44,12 @@
 # in them, texts refused by both, and the shapes the compared dumps hold), above the ceiling of
 # texts not built, when stage0's dump did not build, run, or write a file for a text, and on each
 # difference.
-stk_min_compared=2036
-stk_min_fns=293716
+stk_min_compared=2112
+stk_min_fns=323070
 stk_min_refused=4
 stk_max_unbuilt=30
 # texts with members, slots, threads, table rows, unbounded mains, mains with an acyclic bound
-stk_min_shapes="76 154 186 186 78 76"
+stk_min_shapes="84 162 230 230 82 80"
 stk_dir="$OUT/stack"
 stk_w="$stk_dir/w"
 mkdir -p "$stk_dir"
@@ -260,50 +260,31 @@ fi
 #     a whole below emt_min_equal.
 #   The known lists only shrink: a listed job that became equal, a listed job the part does not
 #   compare (a missing root, an unsampled mode), or a list longer than its cap fails.
-# Stage1 exit 2 (a program stage1 does not lower yet) is counted with its reason, exactly
-# emt_unlowered of them; a refusal because the IR verifier rejects the lowered module fails (stage0
-# compiled the program, so nothing a front end checks is missing). Any other status fails.
+# Stage1 exit 2 (a program stage1 does not lower yet) is listed with its reason, and the roots it
+# happens on are counted, exactly emt_unlowered of them (roots, not jobs: which roots get their
+# release jobs depends on the corpus order, so a job count moves when a root is added); a refusal
+# because the IR verifier rejects the lowered module fails (stage0 compiled the program, so nothing
+# a front end checks is missing). Any other status fails.
 # Jobs stage0 refuses (emit.exit 1 or 2) run only for the roots of be-gate/emit-rejects.txt (at most
 # emt_max_rejects): the programs stage0 rejects that stage1 accepts (exit 0: a check stage1's front
 # end lacks) or does not lower (exit 2), each with the set of statuses other than 1 stage1 gives over
 # the root's refused jobs. That set must equal the listed one (an empty set means the root is fixed
 # or missing: remove it); exit 3 or a status outside 0..3 fails.
-emt_min_compared=1332
-emt_min_gate_equal=1332
+emt_min_compared=1336
+emt_min_gate_equal=1336
 emt_min_equal=0
 emt_min_same_nodes=0
-emt_unlowered=2
+emt_unlowered=0
 emt_release_every=4
-emt_max_rejects=40
+emt_max_rejects=20
 # jobs whose stack section differs from stage0's in `runstack` / `truncated` or in the `nodes`
 # keys: ROOT TARGET MODE
-emt_max_known_sec=16
+emt_max_known_sec=0
 emt_known_sec='
-tests/conformance/dispatch/run_generic_needs.stv aarch64-linux debug
-tests/conformance/dispatch/run_generic_needs.stv x86_64-linux debug
-tests/conformance/run/drop_doubled_head.stv aarch64-linux debug
-tests/conformance/run/drop_doubled_head.stv x86_64-linux debug
-tests/conformance/run/rank_threads.stv aarch64-linux debug
-tests/conformance/run/rank_threads.stv aarch64-linux release
-tests/conformance/run/rank_threads.stv x86_64-linux debug
-tests/conformance/run/rank_threads.stv x86_64-linux release
-tests/conformance/types/flat_accept.stv aarch64-linux debug
-tests/conformance/types/flat_accept.stv x86_64-linux debug
-tests/conformance/types/frozen_accept.stv aarch64-linux debug
-tests/conformance/types/frozen_accept.stv x86_64-linux debug
-tests/conformance/types/static_mutex_once.stv aarch64-linux debug
-tests/conformance/types/static_mutex_once.stv aarch64-linux release
-tests/conformance/types/static_mutex_once.stv x86_64-linux debug
-tests/conformance/types/static_mutex_once.stv x86_64-linux release
 '
 # jobs whose stage1 text builds to other bytes than stage0's: ROOT TARGET MODE
-emt_max_known_elf=5
+emt_max_known_elf=0
 emt_known_elf='
-tests/conformance/types/frozen_accept.stv aarch64-linux debug
-tests/conformance/types/frozen_accept.stv x86_64-linux debug
-tests/conformance/types/static_mutex_once.stv aarch64-linux debug
-tests/conformance/types/static_mutex_once.stv aarch64-linux release
-tests/conformance/types/static_mutex_once.stv x86_64-linux release
 '
 be_stage1
 emt_t0=$(date +%s)
@@ -402,6 +383,7 @@ emt_gate=$(emt_n GATE)
 emt_both=$(emt_n BOTH)
 emt_cmp=$((emt_eq + emt_stack + emt_gate + emt_both))
 emt_unl=$(emt_n UNLOWERED)
+emt_unl_roots=$(awk '$1 == "UNLOWERED" && !($6 in r) { r[$6] = 1; n++ } END { print n + 0 }' "$stk_dir/emit.txt")
 emt_skip=$(emt_n SKIP)
 emt_samp=$(emt_n SAMPLE)
 emt_oth=$(emt_n OTHER)
@@ -414,7 +396,7 @@ for emt_t in $TARGETS; do
   done
 done
 echo "stage1-be-gate: stack: emit: $emt_eq / $emt_cmp equal; $((emt_eq + emt_stack)) / $emt_cmp equal outside the stack section; $emt_stack differ in the stack section only, $emt_gate outside it only, $emt_both in both; $emt_same with stage0's node count"
-echo "stage1-be-gate: stack: emit: $emt_unl not lowered by stage1 (exit 2), $emt_skip refused by stage0, $emt_samp release jobs not sampled; $((emt_t1 - emt_t0)) s, $emt_cpu_s CPU-s"
+echo "stage1-be-gate: stack: emit: $emt_unl jobs of $emt_unl_roots programs not lowered by stage1 (exit 2), $emt_skip refused by stage0, $emt_samp release jobs not sampled; $((emt_t1 - emt_t0)) s, $emt_cpu_s CPU-s"
 if [ "$emt_unl" != 0 ]; then
   echo "stage1-be-gate: stack: emit: not lowered by stage1, by reason:"
   grep '^UNLOWERED ' "$stk_dir/emit.txt" | sed 's/^[^|]*| //' | sort | uniq -c | sort -rn | head -n 10
@@ -485,8 +467,8 @@ if [ "$emt_vrf" != 0 ]; then
   grep '^UNLOWERED ' "$stk_dir/emit.txt" | grep '| stage1: `lower` is not implemented yet for this program: IR verifier: ' | head -n 30
   fail=1
 fi
-if [ "$emt_unl" != "$emt_unlowered" ]; then
-  echo "stage1-be-gate: stack: emit: $emt_unl programs stage1 does not lower, not the $emt_unlowered expected (emt_unlowered)"
+if [ "$emt_unl_roots" != "$emt_unlowered" ]; then
+  echo "stage1-be-gate: stack: emit: $emt_unl_roots programs stage1 does not lower, not the $emt_unlowered expected (emt_unlowered)"
   grep '^UNLOWERED ' "$stk_dir/emit.txt" | head -n 30
   fail=1
 fi

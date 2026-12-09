@@ -7,14 +7,16 @@ import ast;
 import bkinds;
 import bkinds_ext;
 import callgraph;
+import callrules;
 import captures;
 import cg_ext;
+import checker_diags;
+import clauses;
 import consteval;
 import decls;
 import diag;
 import diag_borrow;
 import diag_effects;
-import diag_forget;
 import diag_kinds;
 import diag_lex;
 import diag_manifest;
@@ -22,18 +24,20 @@ import diag_names;
 import diag_out;
 import diag_sigs;
 import diag_syn;
-import diag_tc;
 import dispcheck;
 import dump;
 import dump_lir;
 import dump_mir;
+import dump_stats;
 import effects_ir;
+import effects_report;
 import ffi_check;
 import files;
 import fmt_cmd;
 import gates;
 import harness;
 import holds;
+import inherited;
 import intern;
 import ir_build;
 import ir_cmd;
@@ -64,7 +68,6 @@ import tc_traits;
 import testgen;
 import text;
 import threads;
-import typedepth;
 import typeck;
 import unsafety;
 import ir.bytes;
@@ -77,6 +80,7 @@ import std.idx;
 import std.io;
 import std.mem;
 import std.string;
+import std.time;
 import std.vec;
 
 pub const D_TOKENS: u32 = dump.D_TOKENS;
@@ -94,6 +98,7 @@ pub const D_LIR: u32 = dump.D_LIR;
 pub const D_IR: u32 = dump.D_IR;
 pub const D_OPT: u32 = dump.D_OPT;
 pub const D_DIAGS: u32 = dump.D_DIAGS;
+pub const D_STATS: u32 = dump.D_STATS;
 
 const USAGE: &str = "usage: stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]\n";
 
@@ -103,6 +108,11 @@ pub struct Cli {
     pub is_build: bool,
     // `stage1 test`: lowered with every `test fn` a root, built per test by the harness
     pub tests: bool,
+    // built for the conformance runner, as stage0's test pipeline builds: a library root has no
+    // `fn main`, and `check` refuses the gaps `build` refuses (`typeck`, `mir`)
+    pub conformance: bool,
+    // a conformance `PARSE-ONLY` test: lex and parse only, exit 1 iff there is an error
+    pub parse_only: bool,
     pub emit: bool,
     pub help: bool,
     pub release: bool,
@@ -113,11 +123,15 @@ pub struct Cli {
     pub target: string.String,
     pub json: bool,
     pub dumps: u32,
+    // `stage1 effects`: a check that also renders the effect report
+    pub effects: bool,
+    // the time `files.discover` and `source.read_all` took, for the `stats` dump
+    pub read_ns: u64,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0 };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0 };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -140,6 +154,7 @@ pub struct BuildOut {
     pub ir: Option<vec.Vec<u8>>,
     pub opt: Option<vec.Vec<u8>>,
     pub diags: Option<vec.Vec<u8>>,
+    pub effects: Option<vec.Vec<u8>>,
     // the bytes of `err` that are rendered diagnostics (its start)
     pub shown: usize,
     pub observed: harness.Observed,
@@ -278,6 +293,52 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
     }
     if cli.wants(D_OPT) && !cli.release { return Result.Err(string.String.from_str("--dump=opt needs --release")); }
     return Result.Ok(cli);
+}
+
+// The source bytes `(file, lo, hi)` of decl k's node, as the type checker finds it (its item's
+// base plus its own offset); None when it has none.
+fn decl_bytes(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> Option<(u32, u32, u32)> {
+    let it = if k < ds.item.len() then ds.item.as_slice()[k] else idx.NONE;
+    let rel = if k < ds.node.len() then ds.node.as_slice()[k] else idx.NONE;
+    if it == idx.NONE || rel == idx.NONE { return Option.None; }
+    let g = tree.item_node.as_slice()[it as usize] as usize + rel as usize;
+    if g >= tree.tok.len() { return Option.None; }
+    let t0 = tree.tok.as_slice()[g - tree.size.as_slice()[g] as usize];
+    let t1 = tree.tok_end.as_slice()[g];
+    if t1 <= t0 { return Option.None; }
+    let (f, lo, _) = modules.tok_span(lx, set, toks, t0);
+    let (_, s1, z1) = modules.tok_span(lx, set, toks, t1 - 1);
+    return Option.Some((f, lo, s1 + z1));
+}
+
+// Whether the type checker marked a body bad (`B_ERROR`) with no error diagnostic of rows in its
+// source: stage0 reports a code there stage1 does not word yet. A body stage0 leaves silent for
+// using an error declaration (an item dropped for a syntax error, a failed import) looks the
+// same, so it counts too, whatever other errors the run has.
+fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> bool {
+    let mut ef = vec.Vec::<u32>.new();
+    let mut es = vec.Vec::<u32>.new();
+    for k in 0..rows.len() {
+        let i = rows[k] as usize;
+        if d.severity(i) != 0 || d.file.as_slice()[i] == idx.NONE { continue; }
+        ef.push(d.file.as_slice()[i]);
+        es.push(d.start.as_slice()[i]);
+    }
+    for k in 0..c.fx.body.len() {
+        if !effects_ir.decl_has_error(c, k as% u32) { continue; }
+        match decl_bytes(k, ds, tree, lx, set, toks) {
+            Option.None => { return true; }
+            Option.Some(b) => {
+                let (f, lo, hi) = b;
+                let mut said = false;
+                for j in 0..ef.len() {
+                    if ef.as_slice()[j] == f && es.as_slice()[j] >= lo && es.as_slice()[j] < hi { said = true; }
+                }
+                if !said { return true; }
+            }
+        }
+    }
+    return false;
 }
 
 // Scans built/refused MIR bodies, returning first `(S_INTERNAL, S_UNSUPPORTED, S_UNKNOWN)`
@@ -468,8 +529,8 @@ fn lower_and_emit(
     }
     if !x86 {
         let tn = cli.target.as_str();
-        let s = f"stage1: `codegen` is not implemented yet for this program: target `{tn}` is not supported for codegen by stage1\n";
-        ir_err.extend_from_slice(s.as_bytes());
+        let why = f"target `{tn}` is not supported for codegen by stage1";
+        fmt_cmd.push_refusal(ir_err, "codegen", why.as_bytes());
         *ir_err_code = fmt_cmd.EXIT_USAGE;
         return;
     }
@@ -523,10 +584,99 @@ fn stack_section(
     lw_stack.attach_stack(module, cg, &ce, ds, sg, x86, kn, fn_nodes, has_run, run_stack);
 }
 
-// Resolves exit status after rendering diagnostics (`3 > 1 > 2`), appending non-diagnostic
+// Why the diagnostics of a run may be short of stage0's: a set of reasons, each the refusal line
+// it says (`fmt_cmd.push_refusal`), in the order the run found them. A pass that leaves out a
+// diagnostic stage0 may print adds its reason (`add`); `resolve_status` refuses a run with any,
+// whatever else it printed: exit 1 says the set of diagnostics is complete.
+pub struct Short {
+    lines: vec.Vec<string.String>,
+}
+
+impl Short {
+    pub fn new() -> Short {
+        return Short.{ lines: vec.Vec::<string.String>.new() };
+    }
+
+    // Adds the reason: `stage` is not implemented for this program, for `why`.
+    pub fn add(&mut self, stage: &str, why: &[u8]) {
+        let mut line = vec.Vec::<u8>.new();
+        fmt_cmd.push_refusal(&mut line, stage, why);
+        self.lines.push(text.string_of(line.as_slice()));
+    }
+
+    pub fn any(&self) -> bool {
+        return self.lines.len() > 0;
+    }
+
+    // The refusal of the first reason, as `resolve_status` says it.
+    fn say(&self, err_buf: &mut vec.Vec<u8>) {
+        err_buf.extend_from_slice(self.lines.as_slice()[0].as_bytes());
+    }
+}
+
+// Whether the run stops at a stage stage1 lacks for this program (pushing its line to err_buf),
+// every such reason past `Short` checked here, in this order. With errors only the conformance runner is
+// refused: its `ok` and its matched codes must rest on a complete check, where the command line
+// exits 1 on the errors it words.
+fn refused(
+    is_build: bool,
+    conformance: bool,
+    is_lib: bool,
+    sigs_ok: bool,
+    over: bool,
+    has_errs: bool,
+    mir_unsup: bool,
+    mir_unk: bool,
+    mir_why: &str,
+    unk_why: &str,
+    typeck_gap: bool,
+    lir_state: u8,
+    lir_msg: &[u8],
+    err_buf: &mut vec.Vec<u8>,
+) -> bool {
+    if has_errs && !conformance { return false; }
+    // A body the type checker marked bad, or a signature breaking a rule, with no diagnostic:
+    // stage0 reports a code stage1 does not have yet. `check` reports the diagnostics it has;
+    // `build` refuses, and so does the conformance runner's `check`.
+    if (is_build || conformance) && typeck_gap {
+        fmt_cmd.push_refusal(err_buf, "typeck", mem.str_bytes("a body error without its diagnostic"));
+        return true;
+    }
+    if !sigs_ok && !over {
+        fmt_cmd.push_refusal(err_buf, "sigs", mem.str_bytes("const evaluation in signatures"));
+        return true;
+    }
+    if mir_unsup {
+        fmt_cmd.push_refusal(err_buf, "borrowck", mem.str_bytes(mir_why));
+        return true;
+    }
+    if (is_build || conformance) && mir_unk {
+        fmt_cmd.push_refusal(err_buf, "mir", mem.str_bytes(unk_why));
+        return true;
+    }
+    // stage0's `build` command refuses a library; its test pipeline finds no `fn main` in it,
+    // after the errors it reports
+    if is_build && is_lib && !has_errs {
+        if conformance {
+            bytes.push_str(err_buf, "stage1: the program has no `fn main` in its root module: nothing to build\n");
+        } else {
+            bytes.push_str(err_buf, "stage1: building a library (`kind = \"lib\"`) is not implemented yet\n");
+        }
+        return true;
+    }
+    if lir_state != lw.S_OK {
+        fmt_cmd.push_refusal(err_buf, "lower", lir_msg);
+        return true;
+    }
+    return false;
+}
+
+// Resolves exit status after rendering diagnostics (`3 > 2 > 1`): a run whose diagnostics may be
+// short of stage0's (`short`) is refused after the diagnostics it printed; appends non-diagnostic
 // errors to `err_buf`.
 pub fn resolve_status(
     is_build: bool,
+    conformance: bool,
     is_lib: bool,
     sigs_ok: bool,
     over: bool,
@@ -538,7 +688,7 @@ pub fn resolve_status(
     mir_why: &str,
     unk_why: &str,
     typeck_gap: bool,
-    rec_stop: bool,
+    short: &Short,
     lir_state: u8,
     lir_msg: &[u8],
     ir_err_code: i32,
@@ -563,39 +713,12 @@ pub fn resolve_status(
         err_buf.extend_from_slice(ir_err);
         return fmt_cmd.EXIT_BUG;
     }
+    if short.any() {
+        short.say(err_buf);
+        return fmt_cmd.EXIT_USAGE;
+    }
+    if refused(is_build, conformance, is_lib, sigs_ok, over, has_errs, mir_unsup, mir_unk, mir_why, unk_why, typeck_gap, lir_state, lir_msg, err_buf) { return fmt_cmd.EXIT_USAGE; }
     if has_errs { return fmt_cmd.EXIT_USER; }
-    // stage0 surely reports a recursion error this run does not word: refused, never accepted.
-    if rec_stop {
-        bytes.push_str(err_buf, "stage1: `recursion` is not implemented yet for this program: a call cycle stage0 rejects, without its diagnostic\n");
-        return fmt_cmd.EXIT_USAGE;
-    }
-    // A body the type checker marked bad with no diagnostic: stage0 reports a code stage1 does
-    // not have yet. `check` reports the diagnostics it has; `build` refuses.
-    if is_build && typeck_gap {
-        bytes.push_str(err_buf, "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n");
-        return fmt_cmd.EXIT_USAGE;
-    }
-    if !sigs_ok && !over {
-        bytes.push_str(err_buf, "stage1: `sigs` is not implemented yet for this program: const evaluation in signatures\n");
-        return fmt_cmd.EXIT_USAGE;
-    }
-    if mir_unsup {
-        err_buf.extend_from_slice(f"stage1: borrowck is not implemented yet for this program: {mir_why}\n".as_bytes());
-        return fmt_cmd.EXIT_USAGE;
-    }
-    if is_build && mir_unk {
-        err_buf.extend_from_slice(f"stage1: `mir` is not implemented yet for this program: {unk_why}\n".as_bytes());
-        return fmt_cmd.EXIT_USAGE;
-    }
-    if is_build && is_lib {
-        bytes.push_str(err_buf, "stage1: building a library (`kind = \"lib\"`) is not implemented yet\n");
-        return fmt_cmd.EXIT_USAGE;
-    }
-    if lir_state != lw.S_OK {
-        let msg = text.string_of(lir_msg);
-        err_buf.extend_from_slice(f"stage1: not supported: {msg}\n".as_bytes());
-        return fmt_cmd.EXIT_USAGE;
-    }
     if ir_err_code != fmt_cmd.EXIT_OK {
         err_buf.extend_from_slice(ir_err);
         return ir_err_code;
@@ -635,26 +758,51 @@ fn observe(d: &diag.Diags, rows: &[u32], ft: &diag_out.FileTable, set: &source.S
     return ob;
 }
 
+// The result of a run that stops after lexing and parsing: the diagnostics of the read, lex,
+// items, and parse passes; exit 1 iff one is an error.
+fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags) -> BuildOut {
+    let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
+    let rows = d.order(ft.rank.as_slice());
+    let mut err_buf = diag_out.render(d, rows.as_slice(), &ft, set, cli.json);
+    let n_shown = err_buf.len();
+    let mut code = if d.has_errors(rows.as_slice()) then fmt_cmd.EXIT_USER else fmt_cmd.EXIT_OK;
+    if d.bad.get() {
+        bytes.push_str(&mut err_buf, "stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
+        code = fmt_cmd.EXIT_BUG;
+    }
+    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new() };
+}
+
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
 pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &files.Target) -> BuildOut {
     let x86 = target.alias.as_bytes()[0] == 120;
     let (is_lib, single, pkg_name, has_run, run_stack) = files.root_meta(fl, cli.root.as_str());
+    let mut stats = dump_stats.Stats.new();
+    let mut clock = time.now_ns();
+    let lines = dump_stats.lines(set);
+    stats.add(dump_stats.S_READ, cli.read_ns, lines);
     let lx = lex.Lexer.new();
     let mut toks = lex.Tokens.new();
     for f in 0..set.files() { lx.lex_file(set.file(f), &mut toks); }
+    stats.mark(dump_stats.S_LEX, &mut clock, lines);
     let mut d = diag.Diags.new();
     diag_lex.unreadable(&mut d, set);
     diag_manifest.manifests(&mut d, fl, set.files());
     diag_lex.lexical(&mut d, &toks, set);
     let cut = items.build(&lx, set, &toks);
+    stats.mark(dump_stats.S_ITEMS, &mut clock, cut.len() as u64);
     let tree = parse.build(set, &toks, &cut);
     diag_syn.syntactic(&mut d, &lx, set, &toks, &cut, &tree);
+    if cli.parse_only { return parsed(cli, fl, set, &d); }
+    stats.mark(dump_stats.S_PARSE, &mut clock, lines);
     let nm = intern.build(set, &toks, fl);
+    stats.mark(dump_stats.S_INTERN, &mut clock, nm.tab.len() as u64);
     let mut rows = resdiag.Rows.new();
     let md = modules.build(fl, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
     let ds = decls.build(&md, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
     let res = resolve.build(&md, &ds, &nm, &lx, set, &toks, &cut, &tree, &mut rows);
     diag_names.names(&mut d, &rows, &md, &ds, &nm, set);
+    stats.mark(dump_stats.S_RESOLVE, &mut clock, dump_stats.fns(&ds));
     let mut sg = sigs.build(fl, &md, &ds, &nm, set, &toks, &cut, &tree, &res);
     let past = holds.holds_itself(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
     let over = past != holds.OVER_NONE;
@@ -671,24 +819,29 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut sizes = vec.Vec::<u64>.new();
     let mut aligns = vec.Vec::<u64>.new();
     let mut doms = vec.Vec::<Option<testgen.Domain>>.new();
+    // a signature breaks a rule stage0 reports and this run does not word
+    let mut sig_gap = false;
+    // a contract clause without an answer (`clauses.check`)
+    let mut clause_open = false;
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
-        diag_kinds.const_drops(&mut d, &k, order.as_slice(), &sg, &ds, &nm, &lx, set, &toks, &tree);
+        diag_kinds.const_drops(&mut d, &sg, &ds, &nm, &lx, set, &toks, &tree);
         let (sz, al) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
         sizes = sz;
         aligns = al;
         kd = Option.Some(k);
         let base = sigs.baseline(target.name.as_bytes());
         let mut c = typeck.build(&mut sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, x86, base);
-        c.fx.name_errors(&rows, &ds, &toks, &tree);
-        diag_tc.typeck_diags(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &tree);
-        diag_forget.forget_views(&mut d, &c, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
-        typedepth.body_types(&mut d, &c, &lx, set, &toks);
+        let (gap, open) = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, target.name.as_bytes());
+        sig_gap = gap;
+        clause_open = open;
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
+        stats.mark(dump_stats.S_TYPECK, &mut clock, dump_stats.bodies(&sg, &ds, &tree, x86));
         tc = Option.Some(c);
     }
+    if over { stats.mark(dump_stats.S_TYPECK, &mut clock, 0); }
     if !over {
         holds.alias_and_layout(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree, typing.as_slice());
         diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
@@ -696,16 +849,20 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let ds_src = dispcheck.Src.{ md: &md, ds: &ds, nm: &nm, lx: &lx, set: set, t: &toks, tree: &tree };
             dispcheck.check(&mut d, &mut sg, fl, &ds_src, x86, sigs.baseline(target.name.as_bytes()));
         }
-        gates.check(&mut d, &mut sg, &tc, &ds, &nm, &lx, set, &toks, &cut, &tree, x86, sigs.baseline(target.name.as_bytes()));
+        gates.check(&mut d, &mut sg, &mut tc, &ds, &nm, &lx, set, &toks, &cut, &tree, x86, sigs.baseline(target.name.as_bytes()));
     }
     let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
     let mut err_buf = vec.Vec::<u8>.new();
+    // the `stats` lines stage0 writes and this run leaves out
+    let mut no_borrowck_line = false;
+    let mut no_lower_lines = false;
     let mut mir_out: Option<vec.Vec<u8>> = Option.None;
     let mut flow_out: Option<vec.Vec<u8>> = Option.None;
     let mut borrow_out: Option<vec.Vec<u8>> = Option.None;
     let mut lir_out: Option<vec.Vec<u8>> = Option.None;
     let mut ir_out: Option<vec.Vec<u8>> = Option.None;
     let mut opt_out: Option<vec.Vec<u8>> = Option.None;
+    let mut effects_out: Option<vec.Vec<u8>> = Option.None;
     let mut lir_state = lw.S_OK;
     let mut lir_msg = vec.Vec::<u8>.new();
     let mut ir_err = vec.Vec::<u8>.new();
@@ -717,7 +874,12 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut mir_why = string.String.new();
     let mut unk_why = string.String.new();
     let mut typeck_gap = false;
-    let mut rec_stop = false;
+    // what the recursion answers leave the run (`recursion.FX_*`)
+    let mut rec_fx = recursion.FX_REPORT;
+    let mut short = Short.new();
+    if clause_open {
+        short.add("typeck", mem.str_bytes(clauses.REFUSAL));
+    }
     let mut has_elf = false;
     let mut elf_bytes = vec.Vec::<u8>.new();
     let mut out_path = string.String.new();
@@ -726,13 +888,12 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         Option.Some(c) => {
             let st = stmts.build(&nm, &toks, &cut, &tree);
             let cp = captures.build(&sg, &ds, set, &toks, &cut, &tree, c);
-            let bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
+            let mut bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
             // stage0's checker reports these: every later pass reads the bodies' error flags
             unsafety.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk);
+            callrules.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk, x86);
             ffi_check.variadic_diags(&mut d, c, &sg, &ds, &nm, &lx, set, &toks, &tree);
             threads.check(&mut d, c, &mut sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, &cp);
-            let cg = callgraph.build_all(&sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
-            rec_stop = recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks) == recursion.FX_STOP;
             let (mut m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, set);
             let (ice_b, unsup_b, unk_b) = mir_scan(&m);
             mir_ice = ice_b != mir.NONE;
@@ -744,49 +905,125 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if cli.wants(D_MIR) { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
             let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
             borrow_unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, cli.wants(D_FLOW), cli.wants(D_BORROW), &mut flow_out, &mut borrow_out);
+            let (n_checked, checked_known) = dump_stats.checked(&sg, &ds, &tree, c, x86);
+            if checked_known {
+                stats.mark(dump_stats.S_BORROWCK, &mut clock, n_checked);
+            } else {
+                clock = time.now_ns();
+                no_borrowck_line = true;
+            }
+            // after the dumps of the checker's tables are taken: the graph may make types
+            let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
+            // a graph that cut an instance: no check of it has an answer, and none runs on it
+            if cg.capped { short.add("lower", mem.str_bytes(effects_report.refusal_capped(&cg))); }
+            let (fx, rec_short, lone_short) = recursion.check_all(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
+            rec_fx = fx;
+            // stage0 may report a recursion error this run does not word
+            if rec_short {
+                short.add("recursion", mem.str_bytes(recursion.REFUSAL));
+            }
+            let mut lo_opt: Option<lw.Lower> = Option.None;
+            let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
+            let target_row = bytes.target_row(target.name.as_bytes());
+            let base = sigs.baseline(target.name.as_bytes());
+            let inh_short = inherited.check(&mut d, &mut bk_opt, &cg, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
             let pre_main = d.order(ft.rank.as_slice());
             if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &nm); }
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
-            if !borrow_unsolved && !mir_ice && !err_now && body_err { typeck_gap = true; }
+            if !borrow_unsolved && !mir_ice && ((body_err && unworded_body_error(&d, so_far.as_slice(), c, &ds, &tree, &lx, set, &toks)) || sig_gap) { typeck_gap = true; }
             let mut kn_opt: Option<lw_known.Known> = Option.None;
-            let mut lo_opt: Option<lw.Lower> = Option.None;
-            let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
-            let target_row = bytes.target_row(target.name.as_bytes());
-            let base = sigs.baseline(target.name.as_bytes());
-            if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err {
+            if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err && !cg.capped {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
-                let (st_fx, msg_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, !rec_stop);
+                let (st_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects);
+                match &sets_fx {
+                    Option.Some(sx) => {
+                        if cli.effects {
+                            let why = mem.str_bytes(effects_report.refusal(&cg));
+                            if why.len() > 0 {
+                                lir_state = lw.S_REFUSED;
+                                lir_msg.extend_from_slice(why);
+                            } else if rec_fx != recursion.FX_REPORT {
+                                lir_state = lw.S_REFUSED;
+                                lir_msg.extend_from_slice(mem.str_bytes(recursion.REFUSAL));
+                            } else {
+                                effects_out = Option.Some(effects_report.render(&cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &ft, x86, cli.json));
+                            }
+                        }
+                    }
+                    Option.None => {}
+                }
                 kn_opt = Option.Some(kn0);
                 if st_fx == effects_ir.ST_INTERNAL {
                     lir_state = lw.S_INTERNAL;
                     lir_msg = msg_fx;
                 } else if st_fx == effects_ir.ST_UNSUPPORTED {
+                    short.add("lower", msg_fx.as_slice());
                     lir_state = lw.S_REFUSED;
                     lir_msg = msg_fx;
                 }
             }
             let after_fx = d.order(ft.rank.as_slice());
-            if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !rec_stop && lir_state == lw.S_OK && !d.has_errors(after_fx.as_slice()) && !body_err {
+            let mut rank_lost = ranks.LOST_NONE;
+            if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx != recursion.FX_STOP && lir_state == lw.S_OK && !d.has_errors(after_fx.as_slice()) && !body_err && !cg.capped {
                 match &mut bk_opt {
-                    Option.Some(b) => { ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, b, &ek, &m, &dg, x86); }
+                    Option.Some(b) => { rank_lost = ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, b, &ek, &m, &dg, x86); }
                     Option.None => {
                         match &mut lo_opt {
-                            Option.Some(lo) => { ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &mut lo.bk, &ek, &m, &dg, x86); }
+                            Option.Some(lo) => { rank_lost = ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &mut lo.bk, &ek, &m, &dg, x86); }
                             Option.None => {}
                         }
                     }
                 }
             }
             let after_ranks = d.order(ft.rank.as_slice());
-            let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !rec_stop && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
+            // a lock-rank diagnostic left out for a note at a site not known, or every one
+            if rank_lost != ranks.LOST_NONE {
+                let why = if rank_lost == ranks.LOST_SITE then ranks.UNKNOWN_SITE else ranks.BUDGET_CUT;
+                short.add("lower", mem.str_bytes(why));
+                if lir_state == lw.S_OK {
+                    lir_state = lw.S_REFUSED;
+                    lir_msg.extend_from_slice(mem.str_bytes(why));
+                }
+            }
+            // a call with no edge to its callee: the deny, contract, and recursion checks read a
+            // graph that may lack what that callee reaches (the rank check resolves calls itself
+            // and has run)
+            if cg.unresolved {
+                short.add("lower", mem.str_bytes(effects_report.refusal_call()));
+                if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
+                    lir_state = lw.S_REFUSED;
+                    lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
+                }
+            }
+            // a graph that cut an instance: no deny, contract, or recursion answer
+            if cg.capped {
+                if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
+                    lir_state = lw.S_REFUSED;
+                    lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_capped(&cg)));
+                }
+            }
+            // stage0 may reject a call by the features its instance inherits where this run does not
+            // word it (`inherited.check`); said after the graph's reasons, which leave the walk's
+            // graph short themselves
+            if inh_short {
+                short.add("inherited", mem.str_bytes(inherited.REFUSAL));
+            }
+            // an E1411 stage0 may print and this run does not: a warning, which `stave effects`
+            // prints only next to an error
+            if lone_short && (!cli.effects || d.has_errors(after_ranks.as_slice())) {
+                short.add("recursion", mem.str_bytes(recursion.LONE_REFUSAL));
+            }
+            let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {
+                no_lower_lines = cli.is_build;
                 lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept);
             }
         }
         Option.None => {
             if over {
+                stats.mark(dump_stats.S_BORROWCK, &mut clock, 0);
                 if cli.wants(D_FLOW) { flow_out = Option.Some(vec.Vec::<u8>.new()); }
                 if cli.wants(D_BORROW) { borrow_out = Option.Some(vec.Vec::<u8>.new()); }
             }
@@ -796,18 +1033,32 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
     if d.bad.get() {
         bytes.push_str(&mut err_buf, "stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
     }
-    let n_shown = shown.len();
-    err_buf.extend_from_slice(shown.as_slice());
-    let observed = observe(&d, rows.as_slice(), &ft, set);
     let has_errs = d.has_errors(rows.as_slice());
-    let diags_dump = if cli.wants(D_DIAGS) then Option.Some(dump.diags(&d, rows.as_slice(), &ft, set)) else Option.None;
-    let mut not_run = string.String.new();
-    if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_stop, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &mut not_run, &mut err_buf) {
-        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
+    // `stave effects` prints the diagnostics only when one of them is an error
+    let mut n_shown: usize = 0;
+    if !cli.effects || has_errs {
+        n_shown = shown.len();
+        err_buf.extend_from_slice(shown.as_slice());
     }
-    let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, rec_stop, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    let observed = observe(&d, rows.as_slice(), &ft, set);
+    if cli.wants(D_STATS) {
+        if no_borrowck_line { bytes.push_str(&mut err_buf, dump_stats.NO_BORROWCK); }
+        if no_lower_lines { bytes.push_str(&mut err_buf, dump_stats.NO_LOWER); }
+    }
+    // a refused report is said after the errors, which keep their exit code; a run whose
+    // diagnostics may be short of stage0's says its first reason instead (`resolve_status`)
+    if cli.effects && has_errs && !short.any() && lir_state == lw.S_REFUSED {
+        fmt_cmd.push_refusal(&mut err_buf, "lower", lir_msg.as_slice());
+    }
+    let diags_dump = if cli.wants(D_DIAGS) then Option.Some(dump.diags(&d, rows.as_slice(), &ft, set)) else Option.None;
+    let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
+    let mut not_run = string.String.new();
+    if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
+        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
+    }
+    let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     let mut tests = harness.TestSet.new();
     if final_code == fmt_cmd.EXIT_OK {
         match kept {
@@ -823,17 +1074,22 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             Option.None => {}
         }
     }
-    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, shown: n_shown, observed: observed, tests: tests };
+    // a refused run (or one that stopped on a bug) gives no report
+    let effects_said = if final_code == fmt_cmd.EXIT_OK || final_code == fmt_cmd.EXIT_USER then effects_out else Option.None;
+    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, shown: n_shown, observed: observed, tests: tests };
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's
-// `std` and `runtime`, then runs `execute_set`. Err: the library directory is missing.
-pub fn build_root(cli: &Cli, target: &files.Target) -> Result<BuildOut, string.String> {
+// `std` and `runtime`, then runs `execute_set`. Err: the library directory is missing. Sets
+// `cli.read_ns`.
+pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, string.String> {
     let lib = loops_cmd.library_dir()?;
     let std_dir = paths.join(lib.as_str(), "std");
     let runtime_dir = paths.join(lib.as_str(), "runtime");
+    let t_read = time.now_ns();
     let fl = files.discover(cli.root.as_str(), std_dir.as_str(), runtime_dir.as_str(), target);
     let set = source.read_all(&fl);
+    cli.read_ns = time.now_ns() - t_read;
     return Result.Ok(execute_set(cli, &fl, &set, target));
 }
 
@@ -850,7 +1106,7 @@ pub fn run() -> i32 {
         io.print(USAGE);
         return fmt_cmd.EXIT_OK;
     }
-    match compile(&cli) {
+    match compile(&mut cli) {
         Result.Err(code) => { return code; }
         Result.Ok(res) => {
             if res.code != fmt_cmd.EXIT_OK { return res.code; }
@@ -873,7 +1129,7 @@ pub fn run() -> i32 {
 // Runs command line `cli` (`build`, `check`, or `ir emit`): the target, root, and library checks
 // (a failed one is a usage error, its exit status the `Err`), then the pipeline, whose stderr text
 // is written before this returns.
-pub fn compile(cli: &Cli) -> Result<BuildOut, i32> {
+pub fn compile(cli: &mut Cli) -> Result<BuildOut, i32> {
     let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
     match loops_cmd.target_of(cli.target.as_str()) {
         Option.Some(t) => { target = t; }

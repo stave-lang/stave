@@ -54,6 +54,7 @@
 import ast;
 import consteval;
 import decls;
+import diag_sigs;
 import files;
 import generated.node_kinds;
 import generated.terminals;
@@ -64,9 +65,13 @@ import modules;
 import resolve;
 import sigs;
 import source;
+import static_mut;
+import static_sync;
 import tc_builtins;
 import tc_chain;
 import tc_closure;
+import tc_contract;
+import tc_gates;
 import tc_diag;
 import tc_discard;
 import tc_facts;
@@ -162,6 +167,8 @@ impl tc_rows.Typeck {
         self.dc_row.clear();
         self.dc_ty.clear();
         self.dc_vec.clear();
+        self.rc_row.clear();
+        self.rc_dfr.clear();
         self.sh_row.clear();
         self.sh_ty.clear();
         self.pats.truncate(1);
@@ -175,6 +182,8 @@ impl tc_rows.Typeck {
             self.dv.as_mut_slice()[r] = tc_rows.DV_NO;
         }
         self.cur_d = d;
+        // the struct and enum applications its written types make are this body's
+        self.lw.cur = d;
         self.fx_lo = self.fx.rows();
         self.pass = self.pass + 1;
         self.last_pass.as_mut_slice()[d as usize] = self.pass;
@@ -237,6 +246,7 @@ impl tc_rows.Typeck {
             }
         }
         self.repeat_ends(sg, t, tree, lo, g);
+        self.contract_ends(sg, nm, t, cut, tree, base, lo, g);
         self.silent_scan(sg, ds, set, t, cut, tree, d, base, lo, g);
         if !(self.tq.pending && !self.tq.last) {
             // a `div_const` divisor is a const-expr of its lane type (E0607, case `zero` for 0)
@@ -254,9 +264,7 @@ impl tc_rows.Typeck {
                     let dc = sg.cx.dfr.code;
                     if dc != 0 && dc != consteval.EV_DATA_SIZE {
                         failed = true;
-                        if dc == consteval.EV_SHIFT {
-                            self.stage0_only();
-                        } else if !self.span_reported(tree, sg.cx.dfr.lo, sg.cx.dfr.hi) {
+                        if !self.span_reported(tree, diag_sigs.eval_code(dc), sg.cx.dfr.lo, sg.cx.dfr.hi) {
                             let df = sg.cx.dfr;
                             sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
                         }
@@ -273,8 +281,36 @@ impl tc_rows.Typeck {
                 }
             }
         }
+        if !(self.tq.pending && !self.tq.last) { self.count_ends(sg, tree, d); }
         self.silent_adt_types(sg, ds, lo, g);
         self.fx.keep_binds(d, self.binds.as_slice(), self.cargs.as_slice());
+    }
+
+    // An `[e; n]` count without a value: the evaluation's deferred diagnostic, unless the check
+    // reported a diagnostic inside the count, left a node of it without a type, or met a form
+    // where stage0 may report one there; the body has an error either way.
+    fn count_ends(&mut self, sg: &mut sigs.Sigs, tree: &ast.Ast, d: u32) {
+        for j in 0..self.rc_row.len() {
+            let c = self.rc_row.as_slice()[j] as usize;
+            let df = self.rc_dfr.as_slice()[j];
+            let lo = tree.tok.as_slice()[c];
+            let hi = tree.tok_end.as_slice()[c];
+            let mut typed = !self.fx.is_silent(d, self.pass);
+            for x in c - tree.size.as_slice()[c] as usize..c + 1 {
+                if self.nty.as_slice()[x] == UNK { typed = false; }
+            }
+            for i in 0..self.dg.len() {
+                if !typed { break; }
+                if self.dg.d.as_slice()[i] != d || self.dg.pass.as_slice()[i] != self.pass { continue; }
+                let dlo = self.dg.lo.as_slice()[i];
+                let dn = self.dg.n.as_slice()[i];
+                let at = if dlo != NONE then dlo else if dn != NONE then tree.tok.as_slice()[dn as usize] else NONE;
+                if at == NONE || (at >= lo && at < hi) { typed = false; }
+            }
+            if typed { sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y); }
+            let o = self.fx.body.as_slice()[d as usize];
+            self.fx.body.as_mut_slice()[d as usize] = o | tc_facts.B_ERROR;
+        }
     }
 
     // Marks the body `stage0_only` when any type or type alias reached by its nodes,
@@ -408,9 +444,11 @@ impl tc_rows.Typeck {
         return hit;
     }
 
-    fn span_reported(&self, tree: &ast.Ast, lo: u32, hi: u32) -> bool {
+    // Whether this check of the current body reported a diagnostic of code `code` at tokens
+    // lo..=hi: a deferred diagnostic of the same code and span is reported once.
+    fn span_reported(&self, tree: &ast.Ast, code: u16, lo: u32, hi: u32) -> bool {
         for i in 0..self.dg.len() {
-            if self.dg.d.as_slice()[i] != self.cur_d || self.dg.pass.as_slice()[i] != self.pass { continue; }
+            if self.dg.d.as_slice()[i] != self.cur_d || self.dg.pass.as_slice()[i] != self.pass || self.dg.code.as_slice()[i] != code { continue; }
             let dlo = self.dg.lo.as_slice()[i];
             let dn = self.dg.n.as_slice()[i];
             if dlo == NONE && dn == NONE { continue; }
@@ -436,7 +474,13 @@ impl tc_rows.Typeck {
             let d = self.fx.su_d.as_slice()[i] as usize;
             if self.fx.su_pass.as_slice()[i] != self.last_pass.as_slice()[d] { continue; }
             let o = self.fx.body.as_slice()[d];
-            self.fx.body.as_mut_slice()[d] = o | tc_facts.B_ERROR_UNK;
+            self.fx.body.as_mut_slice()[d] = tc_facts.mark_unk(o);
+        }
+        for i in 0..self.fx.ss_d.len() {
+            let d = self.fx.ss_d.as_slice()[i] as usize;
+            if self.fx.ss_pass.as_slice()[i] != self.last_pass.as_slice()[d] { continue; }
+            let o = self.fx.body.as_slice()[d];
+            if o & tc_facts.B_ERROR_UNK == 0 { self.fx.body.as_mut_slice()[d] = o | tc_facts.B_ERROR_UNK | tc_facts.B_SIMD_UNK; }
         }
         for d in 0..ds.decls() {
             if self.last_pass.as_slice()[d] == 0 { continue; }
@@ -534,6 +578,7 @@ impl tc_rows.Typeck {
     fn walk(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, g: usize) {
         self.st_row.clear();
         self.st_kid.clear();
+        self.blk.clear();
         self.st_row.push(g as% u32);
         self.st_kid.push(0);
         self.depth = 0;
@@ -550,6 +595,7 @@ impl tc_rows.Typeck {
                 if ent && is_level(kind(tree, c)) && self.depth == tc_rows.MAX_DEPTH {
                     self.past_depth(tree, c);
                 } else if ent {
+                    self.gate_enter(t, tree, c);
                     self.st_row.push(c as% u32);
                     self.st_kid.push(0);
                     if is_level(kind(tree, c)) { self.depth = self.depth + 1; }
@@ -563,6 +609,7 @@ impl tc_rows.Typeck {
             self.st_kid.truncate(top);
             if is_level(kind(tree, r)) { self.depth = self.depth - 1; }
             self.finish(sg, ds, nm, set, t, cut, tree, r);
+            self.gate_leave(tree, r);
             self.diverge(sg, t, tree, r);
             if self.fc_node.len() > 0 { self.node_coercions(&sg.cx.tab, t, tree); }
         }
@@ -584,7 +631,8 @@ impl tc_rows.Typeck {
         let pk = kind(tree, r);
         let ck = kind(tree, c);
         let h = self.hint.as_slice()[r];
-        if pk == K_FN_DECL {
+        // a fn, or an `extern` export (its own row holds the clauses and the body)
+        if pk == K_FN_DECL || pk == node_kinds.KIND_EXTERN_ITEM {
             if ck == K_BLOCK { return true; }
             if ck != K_REQUIRES && ck != K_ENSURES { return false; }
             // a contract clause, checked before the body: `result` (bound at the first `ensures`
@@ -908,7 +956,13 @@ impl tc_rows.Typeck {
             let us = sg.cx.tab.usize_t();
             self.coerce(&sg.cx.tab, cnt, us, NONE);
             // a count stage1 does not evaluate, or one stage0 rejects, is not modeled
+            sg.cx.dfr = consteval.no_defer();
+            let rep0 = sg.cx.rep.len();
             let (gk, gx, gy) = consteval.eval_u64(&mut sg.cx, tree, t, nm, set, cut, ds, self.it, cnt, us, self.sc, true);
+            if gk == types.GA_ERROR && sg.cx.rep.len() == rep0 && sg.cx.dfr.code != 0 {
+                self.rc_row.push(cnt as% u32);
+                self.rc_dfr.push(sg.cx.dfr);
+            }
             if et == NONE { return self.err(); }
             if et == UNK || gk == types.GA_ERROR { return UNK; }
             return array_ty(&mut sg.cx.tab, et, gk, gx, gy);
@@ -1560,18 +1614,22 @@ impl tc_rows.Typeck {
         if op == terminals.T_MINUS {
             if tag == types.TK_FLOAT || (tag == types.TK_INT && tab.a_of(ct) == 1) { return ct; }
             if tag == types.TK_VECTOR {
-                if tab.tag_of(tab.a_of(ct)) == types.TK_FLOAT { return ct; }
+                if tab.tag_of(tab.a_of(ct)) == types.TK_FLOAT {
+                    self.gate_unary(tab, a, true, ct);
+                    return ct;
+                }
                 return self.e0206(tab, a, ct);
             }
             if tag == types.TK_INT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.e0206(tab, a, ct); }
             if consteval.has_error(tab, ct) { return ERR; }
             return self.user_op(sg, tc_ops.OP_NEG, ct, a);
         }
-        if tag == types.TK_INT || tag == types.TK_MASK { return ct; }
-        if tag == types.TK_VECTOR {
-            if tab.tag_of(tab.a_of(ct)) == types.TK_INT { return ct; }
-            return self.e0206(tab, a, ct);
+        if tag == types.TK_INT { return ct; }
+        if tag == types.TK_MASK || (tag == types.TK_VECTOR && tab.tag_of(tab.a_of(ct)) == types.TK_INT) {
+            self.gate_unary(tab, a, false, ct);
+            return ct;
         }
+        if tag == types.TK_VECTOR { return self.e0206(tab, a, ct); }
         if tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.e0206(tab, a, ct); }
         if consteval.has_error(tab, ct) { return ERR; }
         return self.user_op(sg, tc_ops.OP_NOT, ct, a);
@@ -1600,7 +1658,7 @@ impl tc_rows.Typeck {
         if is_shift(op) && is_lit(rt) && !is_lit(lt) && lt != NONE && tab.tag_of(lt) == types.TK_VECTOR {
             if !self.fix(tab, rt, tab.a_of(lt)) { return ERR; }
             if op != terminals.T_LT_LT_PERCENT { self.note_shift(c, lt); }
-            return self.op_on(tab, op, lt, optok);
+            return self.op_gated(tab, op, lt, optok, tc_gates.F_CONST);
         }
         let u = self.unify(tab, lt, rt, c as% u32);
         if u == UNK || u == ERR { return u; }
@@ -1615,7 +1673,7 @@ impl tc_rows.Typeck {
         }
         if consteval.has_error(tab, u) { return ERR; }
         if tc_ops.user_ty(tab, u) { return self.user_op(sg, tc_ops.binop_trait(op), u, optok); }
-        return self.op_on(tab, op, u, optok);
+        return self.op_gated(tab, op, u, optok, if is_shift(op) then tc_gates.F_VECTOR else tc_gates.F_NONE);
     }
 
     // `a op= b` with a of type lt, b checked against it (stage0 `compound_assign`): the binary
@@ -1627,7 +1685,7 @@ impl tc_rows.Typeck {
             let _ = self.user_op(sg, tc_ops.binop_trait(bin), lt, optok);
             return;
         }
-        let _ = self.op_on(&sg.cx.tab, bin, lt, optok);
+        let _ = self.op_gated(&sg.cx.tab, bin, lt, optok, if is_shift(bin) then tc_gates.F_VECTOR else tc_gates.F_NONE);
     }
 
     // stage0's `op_on`: the type of a binary operator (token optok) on two operands of type ty.
@@ -1662,6 +1720,13 @@ impl tc_rows.Typeck {
         }
         // a user type: its operator trait (not checked yet)
         return UNK;
+    }
+
+    // `op_on`, then the lowering gate of a vector or mask operator of shift form `form`.
+    fn op_gated(&mut self, tab: &types.Table, op: u8, ty: u32, optok: u32, form: u8) -> u32 {
+        let v = self.op_on(tab, op, ty, optok);
+        if v == ty { self.gate_binop(tab, optok, op, ty, form); }
+        return v;
     }
 
     // E0206: operator token tok on a value of type ty (`LIT_FLOAT`: a float literal), which has
@@ -1850,11 +1915,15 @@ impl tc_rows.Typeck {
         if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { return self.t_bool; }
         if eq_only && (tag == types.TK_PTR || tag == types.TK_FN) { return self.t_bool; }
         if tag == types.TK_VECTOR {
+            self.gate_compare(tab, first_tok(tree, opn), op, u);
             let lane = tab.a_of(u);
             let w = tc_builtins.lane_bits(tab, lane);
             return tab.key(types.TK_MASK, w, tab.b_of(u));
         }
-        if tag == types.TK_MASK && eq_only { return u; }
+        if tag == types.TK_MASK && eq_only {
+            self.gate_compare(tab, first_tok(tree, opn), op, u);
+            return u;
+        }
         let _ = self.e0206(tab, first_tok(tree, opn), u);
         return self.t_bool;
     }
@@ -1902,6 +1971,7 @@ impl tc_rows.Typeck {
                 acc = ERR;
                 continue;
             }
+            if op != terminals.T_KW_AS || acc != to { self.gate_cast(&sg.cx.tab, first_tok(tree, tn) - 1, op, acc, to); }
             acc = if op == terminals.T_AS_QUESTION then self.option_of(&mut sg.cx.tab, to) else to;
             if acc == UNK { return UNK; }
         }
@@ -1946,6 +2016,7 @@ impl tc_rows.Typeck {
             let chunk = chunk_vec(&sg.cx.tab, b) != NONE;
             let src_e = if it == NONE then UNK else self.resolve_e_at(it as usize);
             let tcl = consteval.child(tree, self.base, r, node_kinds.KIND_TAIL_CLAUSE);
+            if chunk { self.gate_chunk(&sg.cx.tab, t, tree, first_tok(tree, r), b, tcl); }
             let (cls, place) = self.for_rules(sg, ds, nm, t, tree, it, src_e, b, chunk, tcl);
             if cls == tc_for.FS_UNKNOWN { self.stage0_only(); }
             let n0 = self.fx.rows();
@@ -2323,6 +2394,8 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         dc_row: vec.Vec::<u32>.new(),
         dc_ty: vec.Vec::<u32>.new(),
         dc_vec: vec.Vec::<u32>.new(),
+        rc_row: vec.Vec::<u32>.new(),
+        rc_dfr: vec.Vec::<consteval.Defer>.new(),
         sh_row: vec.Vec::<u32>.new(),
         sh_ty: vec.Vec::<u32>.new(),
         tq: tc_traits.new(sg, ds, fl, md, nm),
@@ -2336,6 +2409,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         string: string,
         proven: 0,
         base_feats: base_feats,
+        blk: vec.Vec::<u32>.new(),
         fn_item: col.filled(n, false),
         armed: col.filled(n, false),
         fc_node: vec.Vec::<u32>.new(),
@@ -2357,8 +2431,12 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         lk: tc_rows.LK_OPEN,
         fabsent: false,
         nsm: NONE,
+        nbp: NONE,
+        al_site: NONE,
+        al_row: NONE,
         amb_c: vec.Vec::<u32>.new(),
         amb: vec.Vec::<u32>.new(),
+        init_quiet: col.filled(ds.decls(), false),
     };
     let (op_tm, op_imp, op_im) = tc_ops.op_methods(ds, tc.tq.tr.lang.ops.as_slice());
     tc.op_tm = op_tm;
@@ -2390,78 +2468,36 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         todo = next;
     }
     tc.facts_end(&sg.cx.tab, ds, tree);
-    // per decl: a step of its last check other than a const named
-    let mut stepped = col.filled(ds.decls(), false);
-    for r in 0..tc.fx.rows() {
-        let c = tc.fx.decl.as_slice()[r];
-        if tc.fx.kind.as_slice()[r] == tc_facts.T_GLOBAL && c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_CONST { continue; }
-        stepped.as_mut_slice()[tc.fx.d.as_slice()[r] as usize] = true;
-    }
-    for d in 0..ds.decls() {
-        let dk = ds.kind.as_slice()[d];
-        if (dk != decls.DK_CONST && dk != decls.DK_STATIC) || tc.last_pass.as_slice()[d] == 0 { continue; }
-        if sg.cx.consts.state.as_slice()[d] == consteval.CV_OK { continue; }
-        if tc.fx.body.as_slice()[d] & tc_facts.B_ERROR != 0 { continue; }
-        let df = sg.cx.consts.dfr.as_slice()[d];
-        let lossy = df.code == consteval.EV_LOSSY && !stepped.as_slice()[d] && plain_init(&sg.cx.tab, ds, tree, t, tc.nty.as_slice(), tc.fx.body.as_slice()[d], d, sg.cx.ty.as_slice()[d]);
-        if df.code == consteval.EV_DATA_SIZE || lossy {
-            sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
-            let o = tc.fx.body.as_slice()[d];
-            tc.fx.body.as_mut_slice()[d] = o | tc_facts.B_ERROR;
-        }
-    }
+    static_mut.mark(&mut tc, ds, md, fl, tree);
+    static_sync.mark(&mut tc, sg, ds, tree);
+    tc.const_ends(sg, ds);
     return tc;
 }
 
-// Whether the initializer of const or static d (body flags fl) is a form in which stage0's checker
-// reports nothing this stage does not, so that the evaluation's deferred diagnostic is stage0's:
-// its decided rows are operators, casts, literals, paths, and types only (no shift, block,
-// call, field, index, dereference, or SIMD value; a named const is the only step, checked by the
-// caller), and its type has no drop glue (scalars and thin pointers, in tuples; a static's a
-// scalar, which is Sync, and not `mut`).
-fn plain_init(tab: &types.Table, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, nty: &[u32], fl: u8, d: usize, ty: u32) -> bool {
-    if fl & tc_facts.B_UNKNOWN != 0 || ty == NONE || ty == ERR { return false; }
-    if ds.kind.as_slice()[d] == decls.DK_STATIC {
-        if !plain_ty(tab, ty, false) || ds.flags.as_slice()[d] & decls.F_MUT != 0 { return false; }
-    } else if !plain_ty(tab, ty, true) {
-        return false;
-    }
-    let it = ds.item.as_slice()[d] as usize;
-    let g = tree.item_node.as_slice()[it] as usize + ds.node.as_slice()[d] as usize;
-    let lo = g - tree.size.as_slice()[g] as usize;
-    for r in lo..g + 1 {
-        let k = kind(tree, r);
-        if k == K_UNARY {
-            let op = tk(t, first_tok(tree, r));
-            if op != terminals.T_MINUS && op != terminals.T_BANG && op != terminals.T_TILDE { return false; }
-        } else if !(k == K_ADD || k == K_MUL || k == K_BIT_AND || k == K_BIT_OR || k == K_BIT_XOR || k == K_AND || k == K_OR || k == K_CMP || k == K_CMP_OP || k == K_CAST || k == K_IF_EXPR || k == K_PRIMARY || k == K_POSTFIX || k == K_TYPE || k == node_kinds.KIND_TYPE_BASE || k == node_kinds.KIND_NAME || k == node_kinds.KIND_GENERIC_ARGS || k == node_kinds.KIND_GENERIC_ARG || k == node_kinds.KIND_EXPR || k == K_CONST_DECL || k == K_STATIC_DECL) {
-            return false;
-        }
-        let v = nty[r];
-        if v != NONE && v != UNK && v != ERR && !is_lit(v) {
-            let vt = tab.tag_of(v);
-            if vt == types.TK_VECTOR || vt == types.TK_MASK { return false; }
+impl tc_rows.Typeck {
+    // Every checked const or static initializer without a value has an error, as stage0's checker
+    // gives one: the evaluation's deferred diagnostic is reported unless the body has an error,
+    // where this stage decides that stage0's checker reports nothing else there (its check met
+    // no form of `tc_silent`, its type has no drop glue for E0413 case `drop`: a const's by the
+    // kinds' answer (`Sigs.const_drop`); a static's `Sync` and `mut` rules set the error); any
+    // other such body keeps its error without a diagnostic, so `build` refuses it (`typeck_gap`).
+    fn const_ends(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls) {
+        for d in 0..ds.decls() {
+            let dk = ds.kind.as_slice()[d];
+            if (dk != decls.DK_CONST && dk != decls.DK_STATIC) || self.last_pass.as_slice()[d] == 0 { continue; }
+            if sg.cx.consts.state.as_slice()[d] != consteval.CV_FAIL { continue; }
+            let fl = self.fx.body.as_slice()[d];
+            if fl & tc_facts.B_ERROR != 0 { continue; }
+            let df = sg.cx.consts.dfr.as_slice()[d];
+            let ty = sg.cx.ty.as_slice()[d];
+            let no_drop = dk == decls.DK_STATIC || (d < sg.const_drop.len() && sg.const_drop.as_slice()[d] == sigs.DROP_NONE);
+            let quiet = self.init_quiet.as_slice()[d] && fl & tc_facts.B_UNKNOWN == 0 && ty != ERR && no_drop;
+            if df.code == consteval.EV_DATA_SIZE || (quiet && (df.code == consteval.EV_LOSSY || df.code == consteval.EV_SHIFT || df.code == consteval.EV_FORM)) {
+                sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
+            }
+            self.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR;
         }
     }
-    return true;
-}
-
-// Whether type ty is a scalar, or with `ptrs` a thin pointer or a tuple of such types.
-fn plain_ty(tab: &types.Table, ty: u32, ptrs: bool) -> bool {
-    let mut st = vec.Vec::<u32>.new();
-    st.push(ty);
-    while st.len() > 0 {
-        let x = st.as_slice()[st.len() - 1];
-        st.truncate(st.len() - 1);
-        if x == NONE || x == ERR || (x as usize) >= tab.len() { return false; }
-        let tag = tab.tag_of(x);
-        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR { continue; }
-        if !ptrs { return false; }
-        if tag == types.TK_PTR { continue; }
-        if tag != types.TK_TUPLE { return false; }
-        st.extend_from_slice(tab.x(x));
-    }
-    return true;
 }
 
 // Whether `Unary` row u is `-` folded into the number literal (token kind lit) it negates (its

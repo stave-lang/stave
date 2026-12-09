@@ -76,11 +76,53 @@ pub struct BKinds {
     // rows: key `search.pair(environment, T)`, sorted, each once; their bits
     pub key: vec.Vec<u64>,
     pub bits: vec.Vec<u16>,
+    // the rows `extend` adds to a bk that has rows, unsorted, found by key through `more`; they
+    // are numbered after the sorted rows. Merging each into the sorted rows would move every
+    // row above it, once per new type.
+    more_key: vec.Vec<u64>,
+    more_bits: vec.Vec<u16>,
+    more: umap.Map,
 }
 
 impl BKinds {
+    // The rows env, key and bits (key sorted, each once).
+    pub fn of(env: vec.Vec<u32>, key: vec.Vec<u64>, bits: vec.Vec<u16>) -> BKinds {
+        return BKinds.{ env: env, key: key, bits: bits, more_key: vec.Vec::<u64>.new(), more_bits: vec.Vec::<u16>.new(), more: umap.Map.new() };
+    }
+
+    pub fn empty() -> BKinds {
+        return BKinds.of(vec.Vec::<u32>.new(), vec.Vec::<u64>.new(), vec.Vec::<u16>.new());
+    }
+
+    // A copy with the same rows and row numbers.
+    pub fn cloned(&self) -> BKinds {
+        let mut env = vec.Vec::<u32>.new();
+        env.extend_from_slice(self.env.as_slice());
+        let mut key = vec.Vec::<u64>.new();
+        key.extend_from_slice(self.key.as_slice());
+        let mut bits = vec.Vec::<u16>.new();
+        bits.extend_from_slice(self.bits.as_slice());
+        let mut c = BKinds.of(env, key, bits);
+        for j in 0..self.more_key.len() {
+            c.push_more(self.more_key.as_slice()[j], self.more_bits.as_slice()[j]);
+        }
+        return c;
+    }
+
     pub fn rows(&self) -> usize {
-        return self.key.len();
+        return self.key.len() + self.more_key.len();
+    }
+
+    // The key of row r.
+    pub fn key_of(&self, r: usize) -> u64 {
+        if r < self.key.len() { return self.key.as_slice()[r]; }
+        return self.more_key.as_slice()[r - self.key.len()];
+    }
+
+    // The bits of row r.
+    pub fn bits_of(&self, r: usize) -> u16 {
+        if r < self.key.len() { return self.bits.as_slice()[r]; }
+        return self.more_bits.as_slice()[r - self.key.len()];
     }
 
     // The row of (e, t), or NONE.
@@ -88,17 +130,26 @@ impl BKinds {
         let k = search.pair(e, t);
         let i = search.lower_bound(self.key.as_slice(), k);
         if i < self.key.len() && self.key.as_slice()[i] == k { return i as% u32; }
-        return NONE;
+        if self.more_key.len() == 0 { return NONE; }
+        let j = self.more.get(k);
+        if j == NONE { return NONE; }
+        return (self.key.len() as% u32) + j;
     }
 
     // The bits of type t in environment e; without `B_KNOWN`: unknown.
     pub fn at(&self, e: u32, t: u32) -> u16 {
         let i = self.row(e, t);
-        if i != NONE { return self.bits.as_slice()[i as usize]; }
+        if i != NONE { return self.bits_of(i as usize); }
         if e == 0 { return 0; }
         let j = self.row(0, t);
-        if j != NONE && self.bits.as_slice()[j as usize] & B_FREE != 0 { return self.bits.as_slice()[j as usize]; }
+        if j != NONE && self.bits_of(j as usize) & B_FREE != 0 { return self.bits_of(j as usize); }
         return 0;
+    }
+
+    fn push_more(&mut self, k: u64, b: u16) {
+        let _ = self.more.insert(k, self.more_key.len() as% u32);
+        self.more_key.push(k);
+        self.more_bits.push(b);
     }
 }
 
@@ -260,7 +311,7 @@ pub fn build(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: 
 // they reach, `env` left empty.
 pub fn build_roots(tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, root_e: &[u32], root_t: &[u32]) -> BKinds {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
-    let mut bk = BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    let mut bk = BKinds.empty();
     add_rows(&mut bk, &mut tc.tq, sg, &mut tab, ds, md, root_e, root_t, true);
     sg.cx.tab = tab;
     return bk;
@@ -388,7 +439,7 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
         let tag = tab.tag_of(t);
         let hr = ps.have.as_slice()[i];
         if hr != NONE {
-            let b = bk.bits.as_slice()[hr as usize];
+            let b = bk.bits_of(hr as usize);
             ps.bad.as_mut_slice()[i] = b & B_KNOWN == 0;
             m_ref.as_mut_slice()[i] = b & B_REF != 0;
             m_drop.as_mut_slice()[i] = b & B_DROP != 0;
@@ -458,6 +509,13 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
         made.push(b);
     }
     let perm = sort.sort_perm(keys.as_slice());
+    if bk.rows() > 0 {
+        for j in 0..perm.len() {
+            let i = perm.as_slice()[j] as usize;
+            bk.push_more(keys.as_slice()[i], made.as_slice()[i]);
+        }
+        return;
+    }
     // merged with the rows there are, by key (no new key is one of them)
     let mut key = vec.Vec::<u64>.with_capacity(bk.key.len() + keys.len());
     let mut bits = vec.Vec::<u16>.with_capacity(bk.key.len() + keys.len());

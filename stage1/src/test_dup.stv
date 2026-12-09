@@ -3,6 +3,7 @@
 // rendering, baseline parsing and ratchet verdicts, and CLI flag parsing.
 import bkinds;
 import captures;
+import checker_diags;
 import diag;
 import diag_kinds;
 import diag_out;
@@ -184,4 +185,16 @@ test fn all_flag_const_values_and_cli_parsing() {
     debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stage1", "dup", "--release"]).as_slice(), &mut a5).is_err(), "disallowed flag rejected");
     let mut a6 = dup_cmd.default_args();
     debug.assert(dup_cmd.parse_slice(test_ir_build.opt_args(&["stage1", "dup", "p1", "p2"]).as_slice(), &mut a6).is_err(), "extra positional arg rejected");
+}
+
+test fn the_checker_rules_of_statics() {
+    let o = golden_kit("", "static mut M: u32 = 0;\nfn main() {}\n").run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let base = sigs.baseline(mem.str_bytes("x86_64-linux-v2"));
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, mem.str_bytes("x86_64-linux-v2"));
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 809, "E0809 from the checker's shared report, as `dup` reports it");
 }

@@ -72,8 +72,8 @@ fn build_env(main_src: &str, extra_std: &str, has_run: bool, run_stack: u64, who
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
-    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let cg = if whole then callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cg = if whole then callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let ce = cg_ext.build_ext(&cg, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
     let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
     let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
@@ -317,10 +317,15 @@ test fn spawn_edge_runstack_altstack_and_unchecked_clones() {
         e_value: col.filled(2, false),
         e_deny: col.filled(2, 0u8),
         value_calls: vec.Vec::<(u32, u32, u32)>.new(),
+        rec_generic: vec.Vec::<u32>.new(),
         x86: true,
         whole: false,
         why: callgraph.W_DEEP,
         truncated: false,
+        unresolved: false,
+        capped: false,
+        budget: callgraph.NODE_BUDGET,
+        unplaced: false,
     };
     for i in 0..3usize {
         g.decl.push(NONE);
@@ -679,8 +684,8 @@ test fn direct_call_beats_indirect_spawn_edges_and_truncated() {
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
-    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let mut cg = callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mut cg = callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true);
     let ce = cg_ext.build_ext(&cg, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
     let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
     let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);

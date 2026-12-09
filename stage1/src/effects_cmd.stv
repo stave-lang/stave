@@ -1,0 +1,151 @@
+// `stage1 effects [PKG_DIR] [--json]` (contracts/cli-stage1.md): stage0's `stave effects` over
+// stage1's checker: the program is checked as `stage1 check` does, and the effect sets the pass
+// stored are printed per fn and closure of the program's own packages (`effects_report`).
+import build_cmd;
+import dup_cmd;
+import effects_report;
+import files;
+import fmt_cmd;
+import loops_cmd;
+import paths;
+import source;
+import text;
+import std.env;
+import std.io;
+import std.string;
+import std.vec;
+
+fn compiler_ok(v: &[u8]) -> bool {
+    return text.eq_str(v, "auto") || text.eq_str(v, "cpu") || text.eq_str(v, "gpu");
+}
+
+// Parses the arguments after `effects`. `Ok(true)` requests the usage line. Stage0's order of
+// checks: a flag is known, then allowed, then its value; an extra positional is reported once
+// every flag has been read.
+pub fn parse_effects_args(args: &[string.String], root_out: &mut string.String, json_out: &mut bool) -> Result<bool, string.String> {
+    let mut root_set = false;
+    let mut extra = string.String.new();
+    let mut has_extra = false;
+    let mut compiler_set = false;
+    let mut i: usize = 0;
+    while i < args.len() {
+        let a = &args[i];
+        i = i + 1;
+        let ab = a.as_bytes();
+        if text.eq_str(ab, "--") {
+            return Result.Err(string.String.from_str("`--` is only accepted by `stave run`, not `stave effects`"));
+        }
+        if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") {
+            return Result.Ok(true);
+        }
+        if ab.len() == 0 || ab[0] != 45 || ab.len() == 1 {
+            if root_set {
+                if !has_extra {
+                    extra = string.String.from_str(a.as_str());
+                    has_extra = true;
+                }
+            } else {
+                *root_out = string.String.from_str(a.as_str());
+                root_set = true;
+            }
+            continue;
+        }
+        let (flag, inline) = loops_cmd.split_long_flag(a);
+        let fb = flag.as_bytes();
+        if !fmt_cmd.known_flag(fb) {
+            return Result.Err(f"unknown flag `{flag}`");
+        }
+        let is_json = text.eq_str(fb, "--json");
+        let is_compiler = text.eq_str(fb, "--compiler");
+        if !is_json && !is_compiler {
+            return Result.Err(f"`stave effects` does not take {flag}");
+        }
+        if is_compiler {
+            let mut val = string.String.new();
+            match inline {
+                Option.Some(v) => { val = v; }
+                Option.None => {
+                    if i >= args.len() { return Result.Err(f"{flag} needs a value"); }
+                    val = string.String.from_str(args[i].as_str());
+                    i = i + 1;
+                }
+            }
+            if val.len() == 0 { return Result.Err(f"{flag} needs a non-empty value"); }
+            if !compiler_ok(val.as_bytes()) { return Result.Err(f"--compiler takes auto, cpu, or gpu, not `{val}`"); }
+            if compiler_set { return Result.Err(f"{flag} given twice"); }
+            compiler_set = true;
+        } else {
+            if inline.is_some() { return Result.Err(f"{flag} takes no value"); }
+            if *json_out { return Result.Err(f"{flag} given twice"); }
+            *json_out = true;
+        }
+    }
+    if has_extra { return Result.Err(f"unexpected argument `{extra}`"); }
+    return Result.Ok(false);
+}
+
+pub fn run() -> i32 {
+    let n = env.count();
+    let mut args = vec.Vec::<string.String>.new();
+    for k in 2..n {
+        match env.arg(k) {
+            Option.Some(s) => { args.push(s); }
+            Option.None => {
+                let msg = f"argument {k} is not valid UTF-8";
+                return fmt_cmd.usage_error(msg.as_str());
+            }
+        }
+    }
+    let mut root = string.String.from_str(".");
+    let mut json = false;
+    match parse_effects_args(args.as_slice(), &mut root, &mut json) {
+        Result.Ok(help) => {
+            if help {
+                io.print("usage: stage1 effects [PKG_DIR] [--json]\n");
+                return fmt_cmd.EXIT_OK;
+            }
+        }
+        Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
+    }
+    match loops_cmd.check_root(root.as_str()) {
+        Result.Ok(_) => {}
+        Result.Err(m) => {
+            io.eprint(f"stage1: {m}\n");
+            return fmt_cmd.EXIT_USAGE;
+        }
+    }
+    if loops_cmd.check_threads() != fmt_cmd.EXIT_OK { return fmt_cmd.EXIT_USAGE; }
+    let mut lib = string.String.new();
+    match loops_cmd.library_dir() {
+        Result.Ok(d) => { lib = d; }
+        Result.Err(m) => {
+            io.eprint(f"stage1: {m}\n");
+            return fmt_cmd.EXIT_USAGE;
+        }
+    }
+    let mut target = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    // stage0's `effects` checks for the host's baseline target
+    match loops_cmd.target_of(dup_cmd.host_target_name()) {
+        Option.Some(t) => { target = t; }
+        Option.None => { return fmt_cmd.internal_error("effects: no host target"); }
+    }
+    let std_dir = paths.join(lib.as_str(), "std");
+    let runtime_dir = paths.join(lib.as_str(), "runtime");
+    let fl = files.discover(root.as_str(), std_dir.as_str(), runtime_dir.as_str(), &target);
+    let set = source.read_all(&fl);
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = root;
+    cli.json = json;
+    cli.effects = true;
+    let res = build_cmd.execute_set(&cli, &fl, &set, &target);
+    match &res.effects {
+        Option.Some(r) => { let _ = io.write_all(1, r.as_slice()); }
+        Option.None => {}
+    }
+    let _ = io.write_all(2, res.err.as_slice());
+    if res.code == fmt_cmd.EXIT_OK && res.effects.is_none() {
+        io.eprint("stage1: `effects` is not implemented yet for this program: no effect sets\n");
+        return fmt_cmd.EXIT_USAGE;
+    }
+    return res.code;
+}

@@ -1,0 +1,71 @@
+// `static mut` belongs to the built-in packages (`std`, `runtime`, the arch packages) only: a
+// `static mut` of any other package whose initializer the checker checked is E0809, at its first
+// two tokens, after the initializer's own diagnostics; its body has an error, so the diagnostic a
+// failed evaluation deferred to the body is not reported.
+import ast;
+import consteval;
+import decls;
+import diag;
+import files;
+import intern;
+import lex;
+import modules;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// The `static mut` decls of packages that are not built in, checked with an initializer.
+fn refused(tc: &tc_rows.Typeck, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, tree: &ast.Ast) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    for d in 0..ds.decls() {
+        if ds.kind.as_slice()[d] != decls.DK_STATIC || ds.flags.as_slice()[d] & decls.F_MUT == 0 { continue; }
+        let m = ds.module.as_slice()[d];
+        if m == NONE || m as usize >= md.mod_pkg.len() { continue; }
+        let p = md.mod_pkg.as_slice()[m as usize] as usize;
+        if p >= fl.pkg_builtin.len() || fl.pkg_builtin.as_slice()[p] { continue; }
+        let g = sigs.decl_row(tree, ds, d);
+        if tc.fx.body.as_slice()[d] & tc_facts.B_CHECKED == 0 || g == NONE { continue; }
+        if !has_init(tree, tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize, g as usize) { continue; }
+        out.push(d as% u32);
+    }
+    return out;
+}
+
+// Whether decl node row g (its item's rows from base) has an initializer expression.
+pub fn has_init(tree: &ast.Ast, base: usize, g: usize) -> bool {
+    let ks = tree.kids.row(g);
+    for j in 0..ks.len() {
+        if consteval.is_expr_kind(consteval.kind(tree, base + ks[j] as usize)) { return true; }
+    }
+    return false;
+}
+
+// Gives each refused `static mut` the error flag; the checker calls it before it reports the
+// evaluations' deferred diagnostics.
+pub fn mark(tc: &mut tc_rows.Typeck, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, tree: &ast.Ast) {
+    let r = refused(tc, ds, md, fl, tree);
+    for i in 0..r.len() {
+        let x = r.as_slice()[i] as usize;
+        let o = tc.fx.body.as_slice()[x];
+        tc.fx.body.as_mut_slice()[x] = o | tc_facts.B_ERROR;
+    }
+}
+
+// E0809 for each refused `static mut`.
+pub fn report(d: &mut diag.Diags, tc: &tc_rows.Typeck, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    let r = refused(tc, ds, md, fl, tree);
+    for i in 0..r.len() {
+        let x = r.as_slice()[i] as usize;
+        let a = tree.tok.as_slice()[sigs.decl_row(tree, ds, x) as usize];
+        let (f, s, _) = modules.tok_span(lx, set, t, a);
+        let (_, s2, z2) = modules.tok_span(lx, set, t, a + 1);
+        d.begin(809, "");
+        d.arg("name", nm.tab.text(ds.name.as_slice()[x] as usize));
+        d.end(f, s, s2 + z2 - s);
+    }
+}

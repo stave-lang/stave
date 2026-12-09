@@ -1,0 +1,204 @@
+// The end of the checker for const and static initializers (`typeck.const_ends`), through the
+// checker's shared report (`checker_diags`): every checked initializer without a value has an
+// error whether or not a body names it; the evaluation's deferred diagnostic (E0205 at the shift
+// amount, E0904 a call, E0204 a pointer cast) is reported unless the checker reported one there
+// or the const's type has drop glue (E0413); a `[e; n]` count's likewise.
+import checker_diags;
+import diag;
+import diag_kinds;
+import diag_sigs;
+import dump;
+import kinds;
+import sigs;
+import tc_rows;
+import test_kit;
+import test_static_sync;
+import typeck;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub unsafe(\"sent\") trait Send {}\npub unsafe(\"shared\") trait Sync {}\npub trait Add {\n    fn add(self, rhs: Self) -> Self;\n}\n";
+
+pub fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    diag_kinds.const_drops(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, mem.str_bytes("x86_64-linux"));
+    diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    return (d, tc, o);
+}
+
+test fn unused_initializer_shifts() {
+    let (d, tc, o) = run("const A: u32 = 1 << (20 + 20);\nstatic B: i32 = 8 >> (0 - 1);\nconst C: u32 = 1 << 40;\nconst D: u64 = (1 << 33) >> 1;\nfn main() {}\n");
+    debug.assert(d.len() == 3 && d.code.as_slice()[0] == 205 && d.code.as_slice()[1] == 205 && d.code.as_slice()[2] == 205, "one E0205 for each of A, B, C");
+    let mut seen = 0u32;
+    let mut m = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        let s = d.start.as_slice()[i];
+        m.clear();
+        d.message(i, &mut m);
+        if s == o.at(0, "(20 + 20)", 0) && d.size.as_slice()[i] == 9 && m.as_slice().eq(mem.str_bytes("shift amount 40 is not less than the bit width 32 of `u32`")) { seen = seen | 1; }
+        if s == o.at(0, "(0 - 1)", 0) && m.as_slice().eq(mem.str_bytes("shift amount -1 is negative")) { seen = seen | 2; }
+        if s == o.at(0, "40;", 0) && d.size.as_slice()[i] == 2 { seen = seen | 4; }
+    }
+    debug.assert(seen == 7, "at each amount: the deferred value, a negative one, the checker's literal");
+    debug.assert(test_static_sync.has_error(&tc, &o, "A") && test_static_sync.has_error(&tc, &o, "B") && test_static_sync.has_error(&tc, &o, "C") && !test_static_sync.has_error(&tc, &o, "D"), "each failed initializer has an error, a valid one none");
+}
+
+test fn a_failed_initializer_without_its_diagnostic_keeps_its_error() {
+    let (d, tc, o) = run("const A: u32 = 1 << (20 + 20);\nconst B: u32 = A + 1;\nfn main() {}\n");
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 205, "E0205 for A only: B fails on A");
+    debug.assert(test_static_sync.has_error(&tc, &o, "A") && test_static_sync.has_error(&tc, &o, "B"), "both initializers have an error");
+}
+
+test fn a_const_type_with_drop_glue_is_not_decided() {
+    let (d, tc, o) = run("struct S { pub a: u8, pub b: u32 }\nstruct D { pub b: u32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nstatic A: S = S.{ a: 0, b: 1 << (20 + 20) };\nconst B: S = S.{ a: 0, b: 1 << (30 + 30) };\nconst C: D = D.{ b: 1 << (40 + 40) };\nfn main() {}\n");
+    let mut n205 = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 205 { n205 = n205 + 1; }
+    }
+    debug.assert(n205 == 2 && with_message(&d, "shift amount 60 is not less than the bit width 32 of `u32`") == 1, "E0205 for A and B, whose types have no drop glue");
+    debug.assert(d.len() == 3 && with_message(&d, "const `C` has type `D`, which has drop glue") == 1, "E0413 for C, no E0205");
+    debug.assert(test_static_sync.has_error(&tc, &o, "A") && test_static_sync.has_error(&tc, &o, "B") && test_static_sync.has_error(&tc, &o, "C"), "each initializer has an error");
+}
+
+test fn pointer_casts_of_initializers() {
+    let (d, _, _) = run("fn f() -> u64 { return 1; }\nstruct P { pub p: *const u8, pub n: u32 }\nconst A: (*const u8, u64) = (0u64 as *const u8, f());\nconst B: P = P.{ p: 0u64 as *const u8, n: 1 };\nconst C: [*const u8; 2] = [0u64 as *const u8, 8u64 as *const u8];\nconst E: u64 = if true then (0u64 as *const u8) as u64 else f();\nfn main() {}\n");
+    debug.assert(d.len() == 4 && with_message(&d, "`as` from `u64` to `*const u8` can lose information") == 4, "E0204 beside a call, in a struct, an array, before an arm not typed");
+}
+
+// The diagnostics of d whose message is `text`.
+fn with_message(d: &diag.Diags, text: &str) -> usize {
+    let mut n: usize = 0;
+    let mut m = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        m.clear();
+        d.message(i, &mut m);
+        if m.as_slice().eq(mem.str_bytes(text)) { n = n + 1; }
+    }
+    return n;
+}
+
+test fn deferred_forms_of_initializers() {
+    let (d, tc, o) = run("struct P { pub x: u32 }\nimpl Copy for P {}\nimpl P {\n    pub fn get(&self) -> u32 { return self.x; }\n}\nimpl Add for P {\n    fn add(self, rhs: Self) -> Self { return P.{ x: self.x + rhs.x }; }\n}\nconst A: u32 = P.{ x: 1 }.get();\nstatic B: P = P.{ x: 1 } + P.{ x: 2 };\nconst O: Option<u32> = Option.Some(1u32);\nconst C: u32 = O?;\nconst D: u32 = u32;\nconst E: u32 = if true then 1 else P.{ x: 1 }.get();\nfn main() {}\n");
+    debug.assert(with_message(&d, "const-expr contains a call") == 3, "a method call, a user operator, one in an arm not taken");
+    debug.assert(with_message(&d, "const-expr contains a non-const item") == 2 && with_message(&d, "`u32` is not a value") == 1, "`?` at its chain; a built-in type: E0201 and E0904");
+    debug.assert(d.len() == 6, "nothing else");
+    let mut at_b = false;
+    for i in 0..d.len() {
+        if d.start.as_slice()[i] == o.at(0, "P.{ x: 1 } + P", 0) && d.code.as_slice()[i] == 904 { at_b = true; }
+    }
+    debug.assert(at_b, "a user operator at its expression");
+    debug.assert(test_static_sync.has_error(&tc, &o, "A") && test_static_sync.has_error(&tc, &o, "B") && test_static_sync.has_error(&tc, &o, "C") && test_static_sync.has_error(&tc, &o, "E"), "each has an error");
+}
+
+test fn a_repeat_count_of_a_type_param() {
+    let (d, tc, o) = run("fn f<T>() -> usize {\n    let a = [0u8; size_of::<T>()];\n    return a.len();\n}\nfn g<T>() -> usize {\n    let b = [0u8; align_of::<T>() + true];\n    return b.len();\n}\nfn main() {}\n");
+    debug.assert(with_message(&d, "`size_of::<T>()` depends on a type parameter: it has no value where the const-expr is checked") == 1, "the count's deferred E0904");
+    debug.assert(d.len() == 2 && d.code.as_slice()[0] != d.code.as_slice()[1], "none where the checker reported inside the count");
+    debug.assert(test_static_sync.has_error(&tc, &o, "f") && test_static_sync.has_error(&tc, &o, "g"), "both bodies have an error");
+}
+
+// E0201 `not-callable` at the callee token, as stage0's: the name the `(` follows, else the token
+// before the `(`; so in an initializer it follows the call's E0904.
+test fn a_called_value_at_its_callee_token() {
+    let (d, _, o) = run("const K: u32 = 1;\nconst J: u32 = (K)(5u32);\nstruct S { pub a: u32 }\nfn f(x: u32, s: S, c: bool) -> u32 {\n    let a = x(1u32);\n    let b = (x)(2u32);\n    let e = (s.a)(3u32);\n    let g = (if c then 1u32 else 2u32)(4u32);\n    return 0;\n}\nfn main() {}\n");
+    let mut seen = 0u32;
+    for i in 0..d.len() {
+        let s = d.start.as_slice()[i];
+        let one = d.size.as_slice()[i] == 1;
+        if d.code.as_slice()[i] == 201 && one {
+            if s == o.at(0, "x(1u32)", 0) { seen = seen | 1; }
+            if s == o.at(0, ")(2u32)", 0) { seen = seen | 2; }
+            if s == o.at(0, ")(3u32)", 0) { seen = seen | 4; }
+            if s == o.at(0, ")(4u32)", 0) { seen = seen | 8; }
+            if s == o.at(0, ")(5u32)", 0) { seen = seen | 16; }
+        }
+        if d.code.as_slice()[i] == 904 && s == o.at(0, "(K)(5u32)", 0) { seen = seen | 32; }
+    }
+    debug.assert(seen == 63, "a name head at its name; a parenthesized, field, or `if` head at its `)`; the initializer's E0904 first");
+    debug.assert(d.len() == 6, "one report each");
+}
+
+// A generic variant called or struct literal whose arguments neither the wanted type nor a
+// turbofish decide: E0904 "an expression outside the const-expr forms" deferred at it, reported
+// where the checker found nothing (`?` after the call); a body count with a node the check left
+// without a type keeps its error without it.
+test fn arguments_no_context_decides() {
+    let (d, tc, o) = run("const K: u32 = Option.Some(1u32)?;\nstatic S: u32 = (Option.Some(2u32)?, 1u32).1;\nconst L: u32 = Option.Some(3u32);\nfn f() -> u32 {\n    let a = [0u8; 1usize + Option.Some(1usize)?];\n    return 0;\n}\nfn main() {}\n");
+    let text = "const-expr contains an expression outside the const-expr forms";
+    let mut at = 0u32;
+    for i in 0..d.len() {
+        let s = d.start.as_slice()[i];
+        if s == o.at(0, "Option.Some(1u32)?", 0) { at = at | 1; }
+        if s == o.at(0, "Option.Some(2u32)?", 0) { at = at | 2; }
+    }
+    debug.assert(with_message(&d, text) == 2 && at == 3, "at the call in each initializer");
+    debug.assert(test_static_sync.has_error(&tc, &o, "L") && test_static_sync.has_error(&tc, &o, "f"), "the mismatch and the untyped count keep their errors");
+}
+
+// An initializer naming a `static` (not `static mut`) beside a pointer cast reports the cast's
+// E0204 as stage0's checker finds nothing else there.
+test fn a_static_named_beside_a_cast() {
+    let (d, tc, o) = run("static S: u64 = 1;\nconst P: (*const u8, u64) = (0u64 as *const u8, S);\nstatic mut M: u64 = 1;\nconst Q: (*const u8, u64) = (0u64 as *const u8, M);\nfn main() {}\n");
+    let mut seen = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 204 && d.start.as_slice()[i] == o.at(0, "as *const u8, S", 0) { seen = seen | 1; }
+        if d.code.as_slice()[i] == 204 && d.start.as_slice()[i] == o.at(0, "as *const u8, M", 0) { seen = seen | 2; }
+    }
+    debug.assert(seen == 1, "beside a `static`, not beside a `static mut`");
+    debug.assert(test_static_sync.has_error(&tc, &o, "Q"), "the other keeps its error");
+}
+
+// An array length of a declared type whose shift amount is out of range: E0205 at the amount,
+// as stage0's lowering reports it.
+test fn shift_in_a_type_length() {
+    let (d, _, o) = run("const A: [u8; 1 << (32 + 32)] = [0; 0];\nfn f(a: [u8; 1 << (60 + 4)]) {}\nfn main() {}\n");
+    let mut seen = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] != 205 { continue; }
+        if d.start.as_slice()[i] == o.at(0, "(32 + 32)", 0) { seen = seen | 1; }
+        if d.start.as_slice()[i] == o.at(0, "(60 + 4)", 0) { seen = seen | 2; }
+    }
+    debug.assert(seen == 3, "at each amount, once");
+    let mut n = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 205 { n = n + 1; }
+    }
+    debug.assert(n == 2, "one each");
+}
+
+// A type length in a body the checker runs again after its trait questions are solved: its
+// E0205 once, as stage0's.
+test fn shift_in_a_body_checked_again() {
+    let (d, tc, o) = run("struct S { pub a: u32 }\nimpl Copy for S {}\nfn h<T: Copy>(x: T) -> T { return x; }\nfn f() {\n    let s = S.{ a: 1 };\n    let t = h(s);\n    let p: *const [u8; 1 << (32 + 32)] = 0u64 as *const [u8; 0];\n}\nfn main() {}\n");
+    debug.assert(tc.tq.round > 0, "the body is checked again");
+    let mut n = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 205 && d.start.as_slice()[i] == o.at(0, "(32 + 32)", 0) { n = n + 1; }
+    }
+    debug.assert(n == 1 && d.len() == 1, "once");
+}
+
+// Generic variants and struct literals nested in a tuple, an array, a field, a payload, or an
+// `if` arm take their arguments from the wanted type: no E0904.
+test fn nested_generic_values_decided() {
+    let (d, tc, o) = run("struct W<T> { pub v: T }\nimpl<T: Copy> Copy for W<T> {}\nconst A: (Option<u32>, u8) = (Option.Some(1), 2);\nconst B: [Option<u16>; 2] = [Option.None, Option.Some(3)];\nconst C: W<Option<u8>> = W.{ v: Option.Some(4) };\nconst D: Option<Option<u32>> = Option.Some(Option.None);\nconst E: Option<W<u32>> = Option.Some(W.{ v: 5 });\nconst H: (u32, Option<u32>) = (1, if true then Option.Some(2) else Option.None);\nfn main() {}\n");
+    debug.assert(d.len() == 0, "no diagnostic");
+    let names = ["A", "B", "C", "D", "E", "H"];
+    for k in 0..names.len() {
+        debug.assert(!test_static_sync.has_error(&tc, &o, names[k]), "each has a value");
+    }
+}

@@ -188,6 +188,10 @@ pub struct Typeck {
     pub dc_row: vec.Vec<u32>,
     pub dc_ty: vec.Vec<u32>,
     pub dc_vec: vec.Vec<u32>,
+    // The `[e; n]` counts of the body whose evaluation failed without a report: the count row and
+    // the evaluation's deferred diagnostic (`typeck.count_ends`).
+    pub rc_row: vec.Vec<u32>,
+    pub rc_dfr: vec.Vec<consteval.Defer>,
     // the amount row of each shift step of the body and the type (or literal group) it shifts
     // there (`tc_shift`), decided when the body's check ends
     pub sh_row: vec.Vec<u32>,
@@ -208,6 +212,8 @@ pub struct Typeck {
     // (`base_feats`)
     pub proven: u64,
     pub base_feats: u64,
+    // the `strict` and `emulate` statements around the walk's row, outermost first (`tc_gates`)
+    pub blk: vec.Vec<u32>,
     // per node row: it made a fn item a value (`tc_closure`)
     pub fn_item: vec.Vec<bool>,
     // per node row: its value is that of its arms (a value `if` / `match`, parentheses:
@@ -256,21 +262,31 @@ pub struct Typeck {
     pub fabsent: bool,
     // the method without `self` the last lookup that answered `LK_NOSELF` found
     pub nsm: u32,
+    // the generic param type of the last lookup that answered `LK_NOBOUND`
+    pub nbp: u32,
+    // the alias application (`lw.sites` index) the last alias step of chain row `al_row` made, its
+    // root left to the step after it (NONE: none)
+    pub al_site: u32,
+    pub al_row: u32,
     // E0908: the pair of the last lookup that answered `LK_AMBIG` (`AMB_W` words, `tc_method`),
     // and the pairs the rows of the code name (`x` of a row: the start of its words)
     pub amb_c: vec.Vec<u32>,
     pub amb: vec.Vec<u32>,
+    // Per const or static: its last check met no form where stage0's checker may report a code
+    // this stage does not (`tc_silent`), so its checker diagnostics are stage0's but the
+    // evaluation's (`typeck.const_ends`).
+    pub init_quiet: vec.Vec<bool>,
 }
 
 pub const LIT_INT: u32 = 0xffff_fff0;
 // A method lookup's callee when stage0's lookup finds no method or two (its E0208, E0901, or
-// E0908, not reported here): the call is of the error type.
+// E0908, reported by the caller): the call is of the error type.
 pub const NOT_FOUND: u32 = 0xffff_fefa;
 // The answer of a member lookup, as stage0's `lookup_method` gives it: found; found, a method
 // without `self` (a call on a value is E0208, a type names it as any other); absent (E0208); two
 // traits, or two instances of one trait, supply it (E0908, the pair in `amb_c`); a generic param
-// no bound of which has it (E0901, not reported here); not decided here (an answer not given yet,
-// a form this stage does not take).
+// no bound of which has it (E0901, the param type in `nbp`); not decided here (an answer not
+// given yet, a form this stage does not take).
 pub const LK_FOUND: u8 = 0;
 pub const LK_NOSELF: u8 = 1;
 pub const LK_ABSENT: u8 = 2;
@@ -331,7 +347,8 @@ pub const C_COLUMN: u8 = 4;
 pub const C_SCALAR_ORDER: u8 = 5;
 pub const C_DEPENDENCY: u8 = 6;
 // E0208 (case 0) at a struct literal's field name its struct or variant lacks: b = the struct or
-// enum, whose name is the type.
+// enum, whose name is the type. E0105 case `literal-field` at a field named again: b = the struct
+// or variant, x = the first naming token.
 pub const C_LIT_FIELD: u8 = 7;
 // E0208 at a field step of an f-string hole (`C_HOLE_COLUMN`: case `column`): a = the type, the
 // span the step's bytes in the literal, b..x (a hole step has no token of its own).
@@ -348,8 +365,9 @@ pub const C_NOT_VALUE: u8 = 17;
 // E0201 case `const-arg` at a `permute` index list of another form than one int literal per
 // lane.
 pub const C_CONST_ARG: u8 = 40;
-// E0201 case `not-callable` at a call of a module, type, or trait: the operand is the chain at
-// node row n, its type `_`; the span the name token the `(` follows.
+// E0201 case `not-callable` at a call of a module, type, or trait (its type `_`), or of a value of
+// type a that is no fn type: the operand is the chain at node row n; the span the name token
+// the `(` follows.
 pub const C_NOT_CALLABLE: u8 = 19;
 // E0422 cases (an operator on an operand type a that is not Copy where it is used; b the
 // operator trait's position in `traits.OPS`): `operand` (a generic param, x its row of `Gens`),
@@ -377,6 +395,13 @@ pub const C_NEVER_END: u8 = 1;
 pub const C_NEVER_RETURN: u8 = 2;
 // E0607 case `zero` (a = the vector type): `div_const` by 0.
 pub const C_ZERO: u8 = 1;
+// E0901 (case 0) at a name token or an operator, a member or operator no bound of a generic
+// param provides: a = the param type, why = its row of `Gens`; `C_HOLE_FMT` at an f-string hole
+// whose value is of such a param without `Display` (name `fmt`): the span the hole's bytes in the
+// literal, b..x. Case `unsatisfied` at a trait call's callee name: a = the `Self` type, b = the
+// trait, which it does not implement.
+pub const C_HOLE_FMT: u8 = 8;
+pub const C_UNSATISFIED: u8 = 1;
 // An E0201 whose fix is decided at the body's end (`tc_diag.fixes`).
 pub const C_PENDING: u8 = 255;
 
@@ -1055,7 +1080,9 @@ impl Typeck {
         if tab.tag_of(c) != types.TK_VECTOR { return if unit then self.err() else NONE; }
         if consteval.tk(t, q) == terminals.T_L_PAREN && self.permute_indices(t, set, cut, tree, ga as usize, tab.b_of(c)) { return ERR; }
         if !unit { return NONE; }
-        return self.bt.ret(tab, m, c);
+        let v = self.bt.ret(tab, m, c);
+        self.gate_named(tab, tree, seg, m, c, NONE, v);
+        return v;
     }
 }
 

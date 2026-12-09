@@ -13,7 +13,9 @@ import diag_sigs;
 import diag_tc;
 import dump;
 import effects;
+import effects_cmd;
 import effects_ir;
+import effects_report;
 import kinds;
 import lw;
 import lw_known;
@@ -29,6 +31,7 @@ import typeck;
 import std.debug;
 import std.io;
 import std.mem;
+import std.string;
 import std.vec;
 
 const STD_CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Frozen {}\n";
@@ -37,7 +40,7 @@ const RT_ALLOC: &str = "import runtime.atomic;\nimport runtime.os;\npub fn alloc
 const RT_ATOMIC: &str = "import runtime.os;\npub fn lock() {}\nrec fn try_helper(n: usize) -> bool { if n > 10 { let _ = os.read(); } if n == 0 { return true; } return try_lock(); }\npub rec fn try_lock() -> bool { return try_helper(0); }\n";
 const RT_OS: &str = "pub fn read() -> i32 { return 0; }\npub fn write() -> i32 { return 0; }\n";
 const RT_PANIC: &str = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\n";
-const RT_THREAD: &str = "pub unsafe(\"ok\") fn entry(t: usize) {}\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\npub fn start() {}\npub fn join() {}\n";
+const RT_THREAD: &str = "pub unsafe(\"ok\") fn entry(t: usize) -> usize { return t; }\npub unsafe(\"ok\") fn scope_spawn(list: &mut usize, f: fn()) {}\npub unsafe(\"ok\") fn scope_join(list: &mut usize) {}\npub fn start() {}\npub fn join() {}\n";
 
 struct FxRun {
     o: test_kit.Out,
@@ -45,6 +48,7 @@ struct FxRun {
     st: u8,
     has_err: bool,
     rendered: vec.Vec<u8>,
+    report: vec.Vec<u8>,
 }
 
 fn run_fx(main_src: &str) -> FxRun {
@@ -52,6 +56,12 @@ fn run_fx(main_src: &str) -> FxRun {
 }
 
 fn run_fx_target(main_src: &str, x86: bool) -> FxRun {
+    return run_fx_with(main_src, x86, false, false);
+}
+
+// `all`: the pass computes `trap` of every node and the effect report (`json`: its JSON form) is
+// rendered from the sets.
+fn run_fx_with(main_src: &str, x86: bool, all: bool, json: bool) -> FxRun {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let r = k.package("runtime", true, false, false);
@@ -78,8 +88,8 @@ fn run_fx_target(main_src: &str, x86: bool) -> FxRun {
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
     let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
     let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
-    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let cg = callgraph.build_all(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), x86);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cg = callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
     let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, x86, &o.set);
     let kn = lw_known.build(&o.fl, &o.md, &o.ds, &o.nm, &tc);
 
@@ -98,17 +108,22 @@ fn run_fx_target(main_src: &str, x86: bool) -> FxRun {
     let fx = recursion.check(&mut d, &cg, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut lo_opt: Option<lw.Lower> = Option.None;
     let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
-    let (status, emsg) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, x86, 0, base, fx == recursion.FX_REPORT);
+    let (status, emsg, sets) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn, &cg, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.lx, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, &mr, x86, 0, base, fx != recursion.FX_STOP, all);
 
     let ft = diag_out.file_table(&o.fl, "");
     let rows = d.order(ft.rank.as_slice());
     let has_err = d.has_errors(rows.as_slice());
     let rendered = diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
+    let mut report = vec.Vec::<u8>.new();
+    match &sets {
+        Option.Some(sx) => { report = effects_report.render(&cg, sx, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &ft, x86, json); }
+        Option.None => {}
+    }
     if status != effects_ir.ST_OK {
         let es = text.string_of(emsg.as_slice());
         debug.assert(false, f"run_pass status={status}: {es}".as_str());
     }
-    return FxRun.{ o: o, d: d, st: status, has_err: has_err, rendered: rendered };
+    return FxRun.{ o: o, d: d, st: status, has_err: has_err, rendered: rendered, report: report };
 }
 
 fn count_code(d: &diag.Diags, code: u16) -> usize {
@@ -514,4 +529,77 @@ test fn dispatch_skips_foreign_arch_arms_and_stale_rec_per_decl() {
     let rr = run_fx(test_cg_scc.join_lines(&rec_lines).as_str());
     debug.assert(count_code(&rr.d, 1409) == 1 && count_code(&rr.d, 1411) == 1, "E1411 checked per decl: leaf warns, specialized call_rec does not");
     debug.assert(!test_kit.has(rr.rendered.as_slice(), "`rec fn main.call_rec`"), "call_rec plain node does not emit false E1411");
+}
+
+test fn report_lists_own_fns_with_their_effect_sets() {
+    let lines = [
+        "import runtime.os;",
+        "fn add_wrap(a: u32, b: u32) -> u32 without(trap) { return a +% b; }",
+        "fn first(xs: &[u32]) -> u32 { return xs[0]; }",
+        "rec fn depth(n: u32) -> u32 { return if n == 0u32 then 0u32 else depth(n -% 1u32) +% 1u32; }",
+        "fn run(f: fn(u32) -> u32, x: u32) -> u32 { return f(x); }",
+        "fn reads() -> i32 { return os.read(); }",
+        "fn id<T>(x: T) -> T { return x; }",
+        "fn main() {",
+        "    let a = add_wrap(1u32, 2u32);",
+        "    let xs: [u32; 1] = [1u32];",
+        "    let b = first(&xs);",
+        "    let c = depth(2u32);",
+        "    let d = run(fn(x: u32) -> u32 { return x +% 1u32; }, 1u32);",
+        "    let e = reads();",
+        "    let f = id(1u32);",
+        "    let g = id(true);",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let r = run_fx_with(src.as_str(), true, true, false);
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds");
+    let t = r.report.as_slice();
+    debug.assert(test_kit.has(t, ": main.add_wrap: none\n"), "a fn without effects is `none`");
+    debug.assert(test_kit.has(t, ": main.first: trap\n"), "an index with no proof traps");
+    debug.assert(test_kit.has(t, ": main.depth: trap rec\n"), "a recursive fn: trap rec, in the fixed order");
+    debug.assert(test_kit.has(t, ": main.main.0: none\n"), "a closure is `<fn>.<k>`");
+    debug.assert(test_kit.has(t, ": main.reads: block\n"), "a runtime read may wait on a descriptor");
+    debug.assert(test_kit.has(t, ": main.id<u32>: none\n") && test_kit.has(t, ": main.id<bool>: none\n"), "a generic fn is one row per instance");
+    debug.assert(!test_kit.has(t, "runtime."), "built-in packages have no rows");
+    let j = run_fx_with(src.as_str(), true, true, true);
+    let u = j.report.as_slice();
+    debug.assert(test_kit.has(u, "\"fn\":\"main.first\",\"effects\":[\"trap\"]}\n"), "JSON: one object per line");
+    debug.assert(test_kit.has(u, "\"fn\":\"main.add_wrap\",\"effects\":[]}\n"), "JSON: an empty set is `[]`");
+    debug.assert(test_kit.has(u, "\"fn\":\"main.depth\",\"effects\":[\"trap\",\"rec\"]}\n"), "JSON: effect names in the fixed order");
+}
+
+fn effects_args(xs: &[&str]) -> (Result<bool, string.String>, string.String, bool) {
+    let mut v = vec.Vec::<string.String>.new();
+    for i in 0..xs.len() { v.push(string.String.from_str(xs[i])); }
+    let mut root = string.String.from_str(".");
+    let mut json = false;
+    let r = effects_cmd.parse_effects_args(v.as_slice(), &mut root, &mut json);
+    return (r, root, json);
+}
+
+fn effects_args_err(xs: &[&str], want: &str) {
+    let (r, _, _) = effects_args(xs);
+    match r {
+        Result.Err(m) => { debug.assert(text.eq_str(m.as_bytes(), want), m.as_str()); }
+        Result.Ok(_) => { debug.assert(false, f"expected `{want}`".as_str()); }
+    }
+}
+
+test fn effects_command_line_follows_stage0() {
+    let (r0, root0, json0) = effects_args(&["pkg", "--json"]);
+    debug.assert(r0.unwrap() == false && text.eq_str(root0.as_bytes(), "pkg") && json0, "root and --json");
+    let (r1, root1, json1) = effects_args(&["--compiler=cpu"]);
+    debug.assert(r1.unwrap() == false && text.eq_str(root1.as_bytes(), ".") && !json1, "--compiler is read and changes nothing");
+    let (r2, _, _) = effects_args(&["a", "--help"]);
+    debug.assert(r2.unwrap(), "--help asks for the usage line");
+    effects_args_err(&["--release"], "`stave effects` does not take --release");
+    effects_args_err(&["--bogus"], "unknown flag `--bogus`");
+    effects_args_err(&["--json", "--json"], "--json given twice");
+    effects_args_err(&["--json=1"], "--json takes no value");
+    effects_args_err(&["--compiler"], "--compiler needs a value");
+    effects_args_err(&["--compiler", "fast"], "--compiler takes auto, cpu, or gpu, not `fast`");
+    effects_args_err(&["a", "b"], "unexpected argument `b`");
+    effects_args_err(&["a", "b", "--bogus"], "unknown flag `--bogus`");
+    effects_args_err(&["--"], "`--` is only accepted by `stave run`, not `stave effects`");
 }

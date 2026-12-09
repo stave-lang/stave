@@ -15,6 +15,7 @@ import modules;
 import sigs;
 import traits;
 import ir.types;
+import ir.umap;
 import prims.col;
 import std.mem;
 import std.vec;
@@ -24,10 +25,13 @@ const ERR: u32 = types.ERR;
 
 pub const MAX_ROUNDS: u32 = 64;
 
-// An impl-applies answer: no, yes (its generic arguments in `qargs`), not answered yet.
+// An impl-applies answer: no, yes (its generic arguments in `qargs`), not answered yet; and
+// for a bound (`bound_holds`) one not asked here: its arguments hold a `Self` no type was given
+// for.
 pub const A_NO: u8 = 0;
 pub const A_YES: u8 = 1;
 pub const A_WAIT: u8 = 2;
+pub const A_UNK: u8 = 3;
 
 pub struct Tq {
     pub tr: traits.Traits,
@@ -133,7 +137,8 @@ impl Tq {
     }
 
     // Whether type v implements bound row bx (`sg`) with `sub_args` substituted for params
-    // (`sf` substituted for `Self` when not NONE) in environment e.
+    // (`sf` substituted for `Self` when not NONE) in environment e; `A_UNK` when an argument
+    // still holds `Self`.
     pub fn bound_holds(&mut self, sg: &mut sigs.Sigs, e: u32, v: u32, bx: usize, sub_args: &[u32], sf: u32) -> u8 {
         let tr = sg.b_trait.as_slice()[bx];
         let ba = sg.b_args.row(bx);
@@ -148,7 +153,7 @@ impl Tq {
                 let mut gx = bargs.as_slice()[k + 1];
                 if sf != NONE && sf != ERR && sg.cx.tab.tag_of(sf) != types.TK_SELF { gx = subst_self(&mut sg.cx.tab, gx, sf); }
                 if gx == NONE || gx == ERR || consteval.has_error(&sg.cx.tab, gx) { return A_NO; }
-                if sg.cx.tab.holds_param(gx) && has_self(&sg.cx.tab, gx) { return A_NO; }
+                if has_self(&sg.cx.tab, gx) { return A_UNK; }
                 bargs.as_mut_slice()[k + 1] = gx;
             } else if bargs.as_slice()[k] == types.GA_ERROR {
                 return A_NO;
@@ -268,15 +273,19 @@ pub fn subst_self(tab: &mut types.Table, ty: u32, s: u32) -> u32 {
     return memo(mk.as_slice(), mv.as_slice(), ty);
 }
 
-fn has_self(tab: &types.Table, ty: u32) -> bool {
+// Whether type ty holds `Self`. Each distinct type is visited once (types share their parts).
+pub fn has_self(tab: &types.Table, ty: u32) -> bool {
     let mut stack = vec.Vec::<u32>.new();
     let mut kids = vec.Vec::<u32>.new();
+    let mut seen = umap.Map.new();
     stack.push(ty);
     while stack.len() > 0 {
         let n = stack.len() - 1;
         let u = stack.as_slice()[n];
         stack.truncate(n);
         if u == ERR || u == NONE || !tab.holds_param(u) { continue; }
+        if seen.get(u as u64) != NONE { continue; }
+        let _ = seen.insert(u as u64, 0);
         if tab.tag_of(u) == types.TK_SELF { return true; }
         tab.kids(u, &mut kids);
         stack.extend_from_slice(kids.as_slice());

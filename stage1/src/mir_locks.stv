@@ -402,7 +402,7 @@ fn bk_needs_drop(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
     if t == NONE || t == types.ERR { return false; }
     let r = bkinds_ext.bk_row_or_free(bk, e, t);
     if r == NONE { return false; }
-    let bits = bk.bits.as_slice()[r as usize];
+    let bits = bk.bits_of(r as usize);
     return (bits & bkinds.B_KNOWN) != 0 && (bits & bkinds.B_DROP) != 0;
 }
 
@@ -410,7 +410,7 @@ fn bk_ref_like(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
     if t == NONE || t == types.ERR { return false; }
     let r = bkinds_ext.bk_row_or_free(bk, e, t);
     if r == NONE { return true; }
-    let bits = bk.bits.as_slice()[r as usize];
+    let bits = bk.bits_of(r as usize);
     return (bits & bkinds.B_KNOWN) == 0 || (bits & bkinds.B_REF) != 0;
 }
 

@@ -1,0 +1,696 @@
+// The conformance runner of `stage1 test` (contracts/conformance-annotations.md "Test kinds and
+// pass rules"), with stage0's verdicts and report lines. A test builds once per `TARGET` (else
+// for `--target` or the host baseline), debug unless `ARGS --release`: `stage1 build`, `stage1
+// check` under `CHECK-ONLY`, lexing and parsing alone under `PARSE-ONLY` (exit 1 iff an error).
+// A negative test passes iff the build exits 1 with exactly the annotated (severity, code, file,
+// line) multiset; a positive one iff it exits 0 with exactly the annotated warnings, and, as a
+// run test, its binary then runs from memory in the test's base directory (stdin `/dev/null`,
+// output captured, killed at the time limit) and meets every `STDOUT`, `STDERR-CONTAINS`, and
+// `EXIT` expectation. A target this CPU cannot run is `not run` (E1001). `RESOURCE-LIMIT` and
+// `INTERP-REPORT` have no effect here, as in `stave test` (other tools read them).
+//
+// A test is `ok` only when stage1 checked everything stage0's verdict rests on, and `not run`
+// only for a gap of stage1 itself. A build stage1 refuses (its last line `fmt_cmd.push_refusal`'s;
+// the runner's `check` refuses where `build` does) stopped before the stage it names: the
+// diagnostics of the stages before it are final and compared exactly (a mismatch fails); a
+// negative test whose every annotated code is final is judged on them; any other test is `not
+// run ...: needs <stage> (not implemented yet)`. Every other exit 2 fails, as in stage0. A target
+// stage1 has no front end for is lexed and parsed, then judged as refused before `resolve`
+// (never passed unless `PARSE-ONLY`).
+// `ARGS` takes `--release` and `--compiler cpu|auto` (the runner is the compiler, so it selects
+// none); another flag fails the test.
+//
+// A directory of tests runs one child process per test, sequentially in name order: this
+// executable (read from `/proc/self/exe`, started with this process's argv[0], environment,
+// and working directory) as `stage1 test PATH --case NAME`, which runs that one test and prints
+// its result lines and a `conformance:` line; the runner keeps the lines and adds up the counts.
+import build_cmd;
+import conf_annot;
+import conf_spec;
+import files;
+import fmt_cmd;
+import harness;
+import loops_cmd;
+import run_cmd;
+import text;
+import ir.bytes;
+import std.io;
+import std.mem;
+import std.process;
+import std.string;
+import std.vec;
+
+pub const O_PASSED: u8 = 0;
+pub const O_FAILED: u8 = 1;
+pub const O_MALFORMED: u8 = 2;
+// E1001: the reason is the one detail
+pub const O_NOT_RUN: u8 = 3;
+// a stage stage1 does not implement for this test: the stage is the one detail
+pub const O_NEEDS: u8 = 4;
+
+// Stages in pipeline order, as stage0 assigns diagnostic codes to them.
+const ST_READ: u8 = 0;
+const ST_LEX: u8 = 1;
+const ST_ITEMS: u8 = 2;
+const ST_PARSE: u8 = 3;
+const ST_RESOLVE: u8 = 4;
+const ST_TYPECK: u8 = 5;
+const ST_BORROWCK: u8 = 6;
+const ST_LOWER: u8 = 7;
+// no stage: a code from outside the pipeline, or retired
+const ST_NONE: u8 = 255;
+
+// The report: result lines in run order and the counts of the `conformance:` line.
+pub struct Report {
+    pub out: vec.Vec<u8>,
+    pub negative: u32,
+    pub positive: u32,
+    pub passed: u32,
+    pub failed: u32,
+    pub malformed: u32,
+    pub not_run: u32,
+    pub gaps: u32,
+}
+
+impl Report {
+    pub fn new() -> Report {
+        return Report.{ out: vec.Vec::<u8>.new(), negative: 0, positive: 0, passed: 0, failed: 0, malformed: 0, not_run: 0, gaps: 0 };
+    }
+
+    // The result o of the test shown as name, with its detail lines.
+    pub fn push(&mut self, name: &[u8], o: u8, details: &[string.String]) {
+        let first = if details.len() > 0 then details[0].as_bytes() else mem.str_bytes("");
+        if o == O_NOT_RUN || o == O_NEEDS {
+            bytes.push_str(&mut self.out, "not run   ");
+            self.out.extend_from_slice(name);
+            bytes.push_str(&mut self.out, if o == O_NEEDS then ": needs " else ": ");
+            self.out.extend_from_slice(first);
+            if o == O_NEEDS { bytes.push_str(&mut self.out, " (not implemented yet)"); }
+            self.out.push(10);
+            if o == O_NEEDS { self.gaps = self.gaps + 1; } else { self.not_run = self.not_run + 1; }
+            return;
+        }
+        bytes.push_str(&mut self.out, if o == O_PASSED then "ok        " else if o == O_FAILED then "FAILED    " else "MALFORMED ");
+        self.out.extend_from_slice(name);
+        self.out.push(10);
+        for k in 0..details.len() {
+            bytes.push_str(&mut self.out, "    ");
+            self.out.extend_from_slice(details[k].as_bytes());
+            self.out.push(10);
+        }
+        if o == O_PASSED { self.passed = self.passed + 1; }
+        if o == O_FAILED { self.failed = self.failed + 1; }
+        if o == O_MALFORMED { self.malformed = self.malformed + 1; }
+    }
+
+    pub fn summary(&self) -> string.String {
+        let (ng, ps, p, f, m, nr, ns) = (self.negative, self.positive, self.passed, self.failed, self.malformed, self.not_run, self.gaps);
+        return f"conformance: {ng} negative, {ps} positive; {p} passed, {f} failed, {m} malformed, {nr} not run, {ns} not run (stage not implemented)\n";
+    }
+
+    // No test failed or is malformed.
+    pub fn success(&self) -> bool {
+        return self.failed == 0 && self.malformed == 0;
+    }
+}
+
+pub struct Verdict {
+    pub o: u8,
+    pub details: vec.Vec<string.String>,
+}
+
+fn verdict(o: u8, d: string.String) -> Verdict {
+    let mut v = vec.Vec::<string.String>.new();
+    v.push(d);
+    return Verdict.{ o: o, details: v };
+}
+
+// Whether the test or `test fn` named name is selected by `--filter` (`--exact`: equal to it).
+pub fn selects(filter: &Option<string.String>, whole: bool, name: &[u8]) -> bool {
+    return match filter {
+        Option.None => true,
+        Option.Some(f) => if whole then text.eq(name, f.as_bytes()) else contains(name, f.as_bytes()),
+    };
+}
+
+fn contains(hay: &[u8], pat: &[u8]) -> bool {
+    if pat.len() == 0 { return true; }
+    if pat.len() > hay.len() { return false; }
+    for i in 0..hay.len() - pat.len() + 1 {
+        if hay[i..i + pat.len()].eq(pat) { return true; }
+    }
+    return false;
+}
+
+// The stage whose run makes the set of diagnostics with this code final (stage0's table).
+fn stage_of(code: u16) -> u8 {
+    if code == 1 || code == 2 || code == 3 || code == 15 || code == 17 || code == 18 || code == 24 || code == 29 { return ST_LEX; }
+    if code == 16 { return ST_ITEMS; }
+    if code == 5 || code == 6 { return ST_TYPECK; }
+    if code == 4 || (code >= 11 && code <= 14) || code == 30 || (code >= 19 && code <= 23) || (code >= 25 && code <= 28) { return ST_PARSE; }
+    if code == 1002 || code == 1003 { return ST_READ; }
+    if code == 108 || code == 211 || (code >= 215 && code <= 218) || code == 1401 || code == 1403 || code == 1405 || code == 1406 { return ST_LOWER; }
+    if code == 1402 || code == 1404 || (code >= 1407 && code <= 1411) { return ST_TYPECK; }
+    if code == 514 || code == 515 || code == 520 || code == 521 { return ST_TYPECK; }
+    if code == 411 || code == 511 || (code >= 710 && code <= 717) { return ST_NONE; }
+    if code >= 101 && code <= 199 { return ST_RESOLVE; }
+    if code >= 501 && code <= 599 { return ST_BORROWCK; }
+    if code >= 200 && code <= 999 { return ST_TYPECK; }
+    return ST_NONE;
+}
+
+// The codes final after a refusal naming stage: those of the stages before it, at most through
+// borrowck (stage0 judges a build stopped at lowering or later on those).
+fn final_below(stage: &[u8]) -> u8 {
+    if text.eq_str(stage, "read") { return ST_READ; }
+    if text.eq_str(stage, "lex") { return ST_LEX; }
+    if text.eq_str(stage, "items") { return ST_ITEMS; }
+    if text.eq_str(stage, "parse") { return ST_PARSE; }
+    if text.eq_str(stage, "resolve") { return ST_RESOLVE; }
+    if text.eq_str(stage, "typeck") || text.eq_str(stage, "sigs") || text.eq_str(stage, "recursion") { return ST_TYPECK; }
+    if text.eq_str(stage, "borrowck") || text.eq_str(stage, "mir") { return ST_BORROWCK; }
+    return ST_LOWER;
+}
+
+// The rows of ob that count (errors and warnings) whose stage is below lim (ST_NONE: all).
+fn pick(ob: &harness.Observed, lim: u8) -> harness.Observed {
+    let mut out = harness.Observed.new();
+    for i in 0..ob.len() {
+        let sev = ob.sev.as_slice()[i];
+        let code = ob.code.as_slice()[i];
+        if sev > conf_annot.SEV_WARNING { continue; }
+        if lim != ST_NONE && stage_of(code) >= lim { continue; }
+        out.sev.push(sev);
+        out.code.push(code);
+        out.has_loc.push(ob.has_loc.as_slice()[i]);
+        out.file.push_row(ob.file.row(i));
+        out.line.push(ob.line.as_slice()[i]);
+    }
+    return out;
+}
+
+// The order of diagnostic keys: severity, code, no location before a location, file, line.
+fn key_cmp(a: &harness.Observed, i: usize, b: &harness.Observed, j: usize) -> i32 {
+    let (sa, sb) = (a.sev.as_slice()[i], b.sev.as_slice()[j]);
+    if sa != sb { return if sa < sb then -1 else 1; }
+    let (ca, cb) = (a.code.as_slice()[i], b.code.as_slice()[j]);
+    if ca != cb { return if ca < cb then -1 else 1; }
+    let (la, lb) = (a.has_loc.as_slice()[i], b.has_loc.as_slice()[j]);
+    if la != lb { return if la then 1 else -1; }
+    let c = text.cmp(a.file.row(i), b.file.row(j));
+    if c != 0 { return c; }
+    let (na, nb) = (a.line.as_slice()[i], b.line.as_slice()[j]);
+    return if na == nb then 0 else if na < nb then -1 else 1;
+}
+
+// `SEV CODE at FILE:LINE` / `SEV CODE (no location)` of row i.
+fn key_text(ob: &harness.Observed, i: usize) -> string.String {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, if ob.sev.as_slice()[i] == conf_annot.SEV_ERROR then "error " else "warning ");
+    let c = conf_spec.code_text(ob.code.as_slice()[i]);
+    o.extend_from_slice(c.as_bytes());
+    if ob.has_loc.as_slice()[i] {
+        bytes.push_str(&mut o, " at ");
+        o.extend_from_slice(ob.file.row(i));
+        o.push(58);
+        bytes.push_u32(&mut o, ob.line.as_slice()[i]);
+    } else {
+        bytes.push_str(&mut o, " (no location)");
+    }
+    return text.string_of(o.as_slice());
+}
+
+fn sorted_rows(ob: &harness.Observed) -> vec.Vec<u32> {
+    return text.sorted(ob.len(), fn(a: u32, b: u32) -> bool { return key_cmp(ob, a as usize, ob, b as usize) < 0; });
+}
+
+// The multiset difference of exp and obs as `missing: ...` then `unexpected: ...` lines, each
+// in key order, appended to fails.
+pub fn diff(exp: &harness.Observed, obs: &harness.Observed, fails: &mut vec.Vec<string.String>) {
+    let mut extra = vec.Vec::<string.String>.new();
+    diff_into(exp, obs, fails, &mut extra);
+    for k in 0..extra.len() { fails.push(text.string_of(extra.as_slice()[k].as_bytes())); }
+}
+
+// The multiset difference of exp and obs: `missing: ...` lines (in exp only) to missing,
+// `unexpected: ...` lines (in obs only) to extra, each in key order.
+fn diff_into(exp: &harness.Observed, obs: &harness.Observed, missing: &mut vec.Vec<string.String>, extra: &mut vec.Vec<string.String>) {
+    let ea = sorted_rows(exp);
+    let oa = sorted_rows(obs);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < ea.len() || j < oa.len() {
+        let c = if i >= ea.len() then 1i32 else if j >= oa.len() then -1i32 else key_cmp(exp, ea.as_slice()[i] as usize, obs, oa.as_slice()[j] as usize);
+        if c == 0 {
+            i = i + 1;
+            j = j + 1;
+        } else if c < 0 {
+            let k = key_text(exp, ea.as_slice()[i] as usize);
+            missing.push(f"missing: {k}");
+            i = i + 1;
+        } else {
+            let k = key_text(obs, oa.as_slice()[j] as usize);
+            extra.push(f"unexpected: {k}");
+            j = j + 1;
+        }
+    }
+}
+
+// The message of a build that failed without diagnostics: its last line, `stage1: ` cut.
+fn compiler_error(err: &[u8]) -> string.String {
+    let mut end = err.len();
+    while end > 0 && err[end - 1] == 10 { end = end - 1; }
+    let mut lo = end;
+    while lo > 0 && err[lo - 1] != 10 { lo = lo - 1; }
+    let line = &err[lo..end];
+    let p = mem.str_bytes("stage1: ");
+    return text.string_of(if text.starts_with(line, p) then &line[p.len()..line.len()] else line);
+}
+
+// Whether `ARGS` asks for a release build; Err: a flag this runner does not take.
+pub fn release_from_args(args: &[string.String]) -> Result<bool, string.String> {
+    let mut release = false;
+    let mut i: usize = 0;
+    while i < args.len() {
+        let a = args[i].as_bytes();
+        i = i + 1;
+        if text.eq_str(a, "--release") {
+            release = true;
+            continue;
+        }
+        let mut val = &a[0..0];
+        let mut ok = false;
+        if text.eq_str(a, "--compiler") {
+            if i < args.len() {
+                val = args[i].as_bytes();
+                ok = true;
+            }
+            i = i + 1;
+        } else if text.starts_with(a, mem.str_bytes("--compiler=")) {
+            val = &a[11..a.len()];
+            ok = true;
+        }
+        if !ok || !(text.eq_str(val, "cpu") || text.eq_str(val, "auto")) {
+            let mut all = vec.Vec::<u8>.new();
+            for k in 0..args.len() {
+                if k > 0 { all.push(32); }
+                all.extend_from_slice(args[k].as_bytes());
+            }
+            let s = text.string_of(all.as_slice());
+            return Result.Err(f"ARGS `{s}`: not supported by the stage1 test compiler");
+        }
+    }
+    return Result.Ok(release);
+}
+
+// The verdict of a build that stopped before `stage`, a stage stage1 lacks for this program,
+// with exit status `exit`. Each failure is certain, else the test needs the stage (never passed):
+// a diagnostic stage1 printed that the test does not expect is `unexpected:` at any stage, since
+// stage1 prints none stage0 does not and the missing stage only adds codes; an expected one
+// stage1 did not print is `missing:` only for a code of a stage before `stage` (final, as in
+// stage0's rule for its own refused builds), since the missing stage may report the others.
+pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
+    let mut fails = vec.Vec::<string.String>.new();
+    let e = compiler_error(status);
+    if exit == fmt_cmd.EXIT_BUG {
+        fails.push(string.String.from_str("compiler exit 3 (internal compiler error)"));
+        fails.push(f"compiler: {e}");
+        return Verdict.{ o: O_FAILED, details: fails };
+    }
+    let lim = final_below(stage);
+    let (exp_f, obs_f) = (pick(&ts.expected, lim), pick(obs, lim));
+    let (exp_all, obs_all) = (pick(&ts.expected, ST_NONE), pick(obs, ST_NONE));
+    let mut unexpected = vec.Vec::<string.String>.new();
+    let mut ignored = vec.Vec::<string.String>.new();
+    diff_into(&exp_f, &obs_f, &mut fails, &mut ignored);
+    diff_into(&exp_all, &obs_all, &mut ignored, &mut unexpected);
+    for k in 0..unexpected.len() { fails.push(text.string_of(unexpected.as_slice()[k].as_bytes())); }
+    let st = text.string_of(stage);
+    if fails.len() > 0 {
+        fails.push(f"(stopped before `{st}`, not implemented yet; these codes are final)");
+        fails.push(f"compiler: {e}");
+        return Verdict.{ o: O_FAILED, details: fails };
+    }
+    return verdict(O_NEEDS, st);
+}
+
+// The verdict of a test that is not `PARSE-ONLY` for target tname, which stage1 has no front end
+// for, from lexing and parsing it (exit status `code`): a build refused before `resolve`, never
+// passed, since stage0's verdict rests on the stages after parsing too.
+pub fn judge_parsed_only(ts: &conf_spec.Spec, tname: &str, code: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
+    let mut why = vec.Vec::<u8>.new();
+    bytes.push_str(&mut why, "target `");
+    bytes.push_str(&mut why, tname);
+    bytes.push_str(&mut why, "` has no stage1 front end");
+    let mut line = vec.Vec::<u8>.new();
+    line.extend_from_slice(status);
+    fmt_cmd.push_refusal(&mut line, "resolve", why.as_slice());
+    return judge_incomplete(ts, mem.str_bytes("resolve"), code, line.as_slice(), obs);
+}
+
+// The verdict of a test's build: exit status `code`, `status` the non-diagnostic text after the
+// rendered diagnostics, `obs` what they were. A refusal (`fmt_cmd.refused_stage`) is judged
+// incomplete; any other exit is compared as stage0 compares it. O_PASSED: the build part passed.
+pub fn judge_build(ts: &conf_spec.Spec, code: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
+    match fmt_cmd.refused_stage(status) {
+        Option.Some(stage) => { return judge_incomplete(ts, stage.as_bytes(), code, status, obs); }
+        Option.None => {}
+    }
+    let mut fails = vec.Vec::<string.String>.new();
+    if code == fmt_cmd.EXIT_BUG || code == fmt_cmd.EXIT_USAGE {
+        let e = compiler_error(status);
+        fails.push(f"compiler: {e}");
+    }
+    let want: i32 = if ts.negative() then 1 else 0;
+    if code != want {
+        let what = if code == fmt_cmd.EXIT_BUG then " (internal compiler error)" else "";
+        fails.push(f"compiler exit {code}{what}, expected {want}");
+    }
+    diff(&ts.expected, obs, &mut fails);
+    if fails.len() > 0 { return Verdict.{ o: O_FAILED, details: fails }; }
+    return Verdict.{ o: O_PASSED, details: fails };
+}
+
+// Whether Rust's `{:?}` writes non-ASCII code point cp as `\u{...}`: C1 controls, white
+// space, format and default-ignorable code points, the common combining-mark blocks, private use,
+// and noncharacters. Rust also escapes every unassigned code point and every other grapheme
+// extender; its full Unicode tables are not kept here.
+fn escaped(cp: u32) -> bool {
+    let r: [u32; 82] = [
+        0x80, 0x9F, 0xA0, 0xA0, 0xAD, 0xAD, 0x300, 0x36F, 0x483, 0x489, 0x591, 0x5BD, 0x600,
+        0x605, 0x61C, 0x61C, 0x6DD, 0x6DD, 0x70F, 0x70F, 0x890, 0x891, 0x8E2, 0x8E2, 0x115F,
+        0x1160, 0x1680, 0x1680, 0x17B4, 0x17B5, 0x180B, 0x180F, 0x1AB0, 0x1AFF, 0x1DC0, 0x1DFF,
+        0x2000, 0x200F, 0x2028, 0x202F, 0x205F, 0x206F, 0x20D0, 0x20F0, 0x3000, 0x3000, 0x302A,
+        0x302F, 0x3099, 0x309A, 0x3164, 0x3164, 0xE000, 0xF8FF, 0xFDD0, 0xFDEF, 0xFE00, 0xFE0F,
+        0xFE20, 0xFE2F, 0xFEFF, 0xFEFF, 0xFFA0, 0xFFA0, 0xFFF0, 0xFFFB, 0xFFFE, 0xFFFF, 0x110BD,
+        0x110BD, 0x110CD, 0x110CD, 0x13430, 0x1343F, 0x1BCA0, 0x1BCA3, 0x1D173, 0x1D17A, 0xE0000,
+        0xE0FFF, 0xF0000, 0x10FFFF
+    ];
+    let mut k: usize = 0;
+    while k < r.len() {
+        if cp >= r[k] && cp <= r[k + 1] { return true; }
+        k = k + 2;
+    }
+    return false;
+}
+
+fn push_unicode(o: &mut vec.Vec<u8>, cp: u32) {
+    let mut digits: u32 = 1;
+    while digits < 8 && (cp >> (digits * 4)) != 0 { digits = digits + 1; }
+    bytes.push_str(o, "\\u{");
+    bytes.push_hex(o, cp as u64, digits as usize);
+    o.push(125);
+}
+
+// Rust's `{:?}` of a string (UTF-8).
+pub fn debug_text(b: &[u8]) -> string.String {
+    let mut o = vec.Vec::<u8>.new();
+    o.push(34);
+    let mut i: usize = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c >= 128 {
+            let n: usize = if c >= 240 then 4 else if c >= 224 then 3 else if c >= 192 then 2 else 1;
+            if n == 1 || i + n > b.len() {
+                o.push(c);
+                i = i + 1;
+                continue;
+            }
+            let mut cp: u32 = (c as u32) & (if n == 2 then 31u32 else if n == 3 then 15u32 else 7u32);
+            for k in 1..n { cp = (cp << 6) | ((b[i + k] as u32) & 63); }
+            if escaped(cp) {
+                push_unicode(&mut o, cp);
+            } else {
+                o.extend_from_slice(&b[i..i + n]);
+            }
+            i = i + n;
+            continue;
+        }
+        if c == 34 || c == 92 {
+            o.push(92);
+            o.push(c);
+        } else if c == 10 {
+            bytes.push_str(&mut o, "\\n");
+        } else if c == 9 {
+            bytes.push_str(&mut o, "\\t");
+        } else if c == 13 {
+            bytes.push_str(&mut o, "\\r");
+        } else if c == 0 {
+            bytes.push_str(&mut o, "\\0");
+        } else if c < 32 || c == 127 {
+            push_unicode(&mut o, c as u32);
+        } else {
+            o.push(c);
+        }
+        i = i + 1;
+    }
+    o.push(34);
+    return text.string_of(text.lossy(o.as_slice()).as_slice());
+}
+
+// The run part of a positive run test whose build passed.
+fn judge_run(c: &conf_spec.Case, ts: &conf_spec.Spec, elf: &[u8], limit_ms: u64) -> Verdict {
+    let mut safe = vec.Vec::<u8>.new();
+    bytes.push_str(&mut safe, "s1-");
+    let nb = c.name.as_bytes();
+    for i in 0..nb.len() {
+        let ch = nb[i];
+        let alnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+        safe.push(if alnum then ch else 95u8);
+    }
+    let argv0 = text.string_of(safe.as_slice());
+    let none = vec.Vec::<string.String>.new();
+    let base = c.base_dir();
+    let mut ran: Option<process.Ran> = Option.None;
+    match process.run_image(argv0.as_str(), elf, none.as_slice(), base.as_str(), true, limit_ms) {
+        Result.Ok(x) => { ran = Option.Some(x); }
+        Result.Err(e) => {
+            let m = fmt_cmd.os_message(e);
+            return verdict(O_FAILED, f"harness: cannot run {argv0}: {m}");
+        }
+    }
+    let r = ran.unwrap();
+    // a killed run has no status or output to compare
+    if r.timed_out {
+        let secs = limit_ms / 1000;
+        return verdict(O_FAILED, f"timed out: killed after {secs} s");
+    }
+    let mut fails = vec.Vec::<string.String>.new();
+    let want: i32 = match ts.exit {
+        Option.Some(n) => n as i32,
+        Option.None => 0,
+    };
+    if r.exit != want {
+        let x = r.exit;
+        fails.push(f"exit status {x}, expected {want}");
+    }
+    match &ts.stdout {
+        Option.Some(golden) => {
+            match io.read_file(golden.as_str()) {
+                Result.Ok(g) => {
+                    if !g.as_slice().eq(r.stdout.as_slice()) {
+                        let key = text.string_of(ts.stdout_key.as_bytes());
+                        let (gl, rl) = (g.len(), r.stdout.len());
+                        let n = if gl < rl then gl else rl;
+                        let mut first = string.String.new();
+                        let mut found = false;
+                        for i in 0..n {
+                            if !found && g.as_slice()[i] != r.stdout.as_slice()[i] {
+                                first = f", first difference at byte {i}";
+                                found = true;
+                            }
+                        }
+                        fails.push(f"stdout differs from {key} ({gl} bytes expected, {rl} bytes got{first})");
+                    }
+                }
+                Result.Err(e) => {
+                    let m = fmt_cmd.os_message(e);
+                    return verdict(O_MALFORMED, f"{golden}: cannot read: {m}");
+                }
+            }
+        }
+        Option.None => {}
+    }
+    for k in 0..ts.stderr_contains.len() {
+        let t = ts.stderr_contains.as_slice()[k].as_bytes();
+        if !contains(r.stderr.as_slice(), t) {
+            let d = debug_text(t);
+            fails.push(f"stderr does not contain {d}");
+        }
+    }
+    if fails.len() == 0 { return Verdict.{ o: O_PASSED, details: fails }; }
+    return Verdict.{ o: O_FAILED, details: fails };
+}
+
+// Builds test c for target tname ("": the host baseline) and judges it.
+fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) -> Verdict {
+    let tb = mem.str_bytes(tname);
+    let to = loops_cmd.target_of(if tb.len() == 0 then "x86_64-linux-v2" else tname);
+    // A target stage1 has no front end for (`gpu-sm86`): the test is lexed and parsed, which no
+    // target changes, and judged as a build refused before `resolve`.
+    let front = to.is_some();
+    let target = if front then to.unwrap() else loops_cmd.target_of("x86_64-linux-v2").unwrap();
+    let mut release = false;
+    match release_from_args(ts.args.as_slice()) {
+        Result.Ok(r) => { release = r; }
+        Result.Err(m) => { return verdict(O_FAILED, f"harness: {m}"); }
+    }
+    let mut b = build_cmd.Cli.defaults(!ts.check_only && !ts.parse_only);
+    b.conformance = true;
+    b.parse_only = ts.parse_only || !front;
+    b.release = release;
+    b.root = text.string_of(c.path.as_bytes());
+    b.target = text.string_of(target.name.as_bytes());
+    b.out = Option.Some(string.String.from_str("."));
+    let built = build_cmd.build_root(&mut b, &target);
+    match &built {
+        Result.Ok(_) => {}
+        Result.Err(m) => { return verdict(O_FAILED, f"harness: {m}"); }
+    }
+    let res = built.unwrap();
+    let status = &res.err.as_slice()[res.shown..res.err.len()];
+    let obs = pick(&res.observed, ST_NONE);
+    if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
+    let v = judge_build(ts, res.code, status, &obs);
+    if v.o != O_PASSED || ts.negative() || ts.check_only || ts.parse_only || !ts.is_run() { return v; }
+    if !run_cmd.runnable(&target) {
+        let tn = target.name.as_str();
+        return verdict(O_NOT_RUN, f"E1001: target {tn} is not runnable on this host (binary built; pass --runner to run it)");
+    }
+    if !res.has_elf { return verdict(O_FAILED, string.String.from_str("harness: no binary was built")); }
+    return judge_run(c, ts, res.elf.as_slice(), limit_ms);
+}
+
+// Runs test c of expectations spec once per target into rep. cli_target: `--target` ("": none);
+// the result lines of a run name its target when the test or `--target` names one.
+pub fn run_case(c: &conf_spec.Case, ts: &conf_spec.Spec, cli_target: &str, limit_ms: u64, rep: &mut Report) {
+    if ts.negative() { rep.negative = rep.negative + 1; } else { rep.positive = rep.positive + 1; }
+    let n = if ts.targets.len() == 0 then 1usize else ts.targets.len();
+    for k in 0..n {
+        let t = if ts.targets.len() == 0 then cli_target else ts.targets.as_slice()[k].as_str();
+        let mut shown = text.string_of(c.name.as_bytes());
+        if mem.str_bytes(t).len() > 0 {
+            shown.push_str(" [");
+            shown.push_str(t);
+            shown.push_str("]");
+        }
+        let v = run_one(c, ts, t, limit_ms);
+        rep.push(shown.as_bytes(), v.o, v.details.as_slice());
+    }
+}
+
+// Loads and runs test c in this process into rep.
+pub fn run_here(c: &conf_spec.Case, cli_target: &str, limit_ms: u64, rep: &mut Report) {
+    if !c.utf8 {
+        rep.push(c.name.as_bytes(), O_NOT_RUN, &[string.String.from_str("its path is not UTF-8, and stage1 opens UTF-8 paths only")]);
+        return;
+    }
+    match conf_spec.load_spec(c) {
+        Result.Ok(ts) => { run_case(c, &ts, cli_target, limit_ms, rep); }
+        Result.Err(errs) => { rep.push(c.name.as_bytes(), O_MALFORMED, errs.as_slice()); }
+    }
+}
+
+// The seven counts of a `conformance:` line, in order.
+pub fn counts_of(line: &[u8]) -> Option<[u32; 7]> {
+    let mut v: [u32; 7] = [0; 7];
+    let mut n: usize = 0;
+    let mut i: usize = 0;
+    while i < line.len() {
+        if line[i] < 48 || line[i] > 57 {
+            i = i + 1;
+            continue;
+        }
+        let mut x: u32 = 0;
+        while i < line.len() && line[i] >= 48 && line[i] <= 57 {
+            x = x *| 10 +| ((line[i] - 48) as u32);
+            i = i + 1;
+        }
+        if n >= 7 { return Option.None; }
+        v[n] = x;
+        n = n + 1;
+    }
+    return if n == 7 then Option.Some(v) else Option.None;
+}
+
+// Adds the report of the child that ran test name (counted in rep already as negative or
+// positive) to rep.
+fn absorb(name: &[u8], r: &process.Ran, rep: &mut Report) {
+    let out = r.stdout.as_slice();
+    let tag = mem.str_bytes("conformance: ");
+    let mut at = out.len();
+    let mut lo: usize = 0;
+    while lo < out.len() {
+        let mut hi = lo;
+        while hi < out.len() && out[hi] != 10 { hi = hi + 1; }
+        if text.starts_with(&out[lo..hi], tag) { at = lo; }
+        lo = hi + 1;
+    }
+    let counts = if at < out.len() && (r.exit == 0 || r.exit == 1) then counts_of(&out[at..out.len()]) else Option.None;
+    match counts {
+        Option.Some(v) => {
+            rep.out.extend_from_slice(&out[0..at]);
+            rep.passed = rep.passed + v[2];
+            rep.failed = rep.failed + v[3];
+            rep.malformed = rep.malformed + v[4];
+            rep.not_run = rep.not_run + v[5];
+            rep.gaps = rep.gaps + v[6];
+        }
+        Option.None => {
+            let mut d = vec.Vec::<string.String>.new();
+            let x = r.exit;
+            d.push(f"harness: stage1 exited with status {x} without a report");
+            let err = text.lossy(r.stderr.as_slice());
+            let last = compiler_error(err.as_slice());
+            if last.len() > 0 { d.push(last); }
+            rep.push(name, O_FAILED, d.as_slice());
+        }
+    }
+}
+
+// Runs the selected tests of cases, each in a child process (`stage1 test PATH --case NAME`
+// followed by extra), into rep. Err: this executable cannot be read.
+pub fn run_children(cases: &vec.Vec<conf_spec.Case>, filter: &Option<string.String>, whole: bool, extra: &[string.String], rep: &mut Report) -> Result<(), string.String> {
+    let argv0 = loops_cmd.arg_or_empty(0);
+    let mut image = vec.Vec::<u8>.new();
+    for k in 0..cases.len() {
+        let c = &cases.as_slice()[k];
+        if !selects(filter, whole, c.name.as_bytes()) { continue; }
+        if !c.utf8 {
+            run_here(c, "", 0, rep);
+            continue;
+        }
+        let loaded = conf_spec.load_spec(c);
+        match &loaded {
+            Result.Ok(_) => {}
+            Result.Err(errs) => {
+                rep.push(c.name.as_bytes(), O_MALFORMED, errs.as_slice());
+                continue;
+            }
+        }
+        let ts = loaded.unwrap();
+        if ts.negative() { rep.negative = rep.negative + 1; } else { rep.positive = rep.positive + 1; }
+        if image.len() == 0 {
+            match io.read_file("/proc/self/exe") {
+                Result.Ok(b) => { image = b; }
+                Result.Err(e) => {
+                    let m = fmt_cmd.os_message(e);
+                    return Result.Err(f"cannot read its own executable /proc/self/exe: {m}");
+                }
+            }
+        }
+        let mut args = vec.Vec::<string.String>.new();
+        args.push(string.String.from_str("test"));
+        args.push(text.string_of(c.path.as_bytes()));
+        args.push(string.String.from_str("--case"));
+        args.push(text.string_of(c.name.as_bytes()));
+        for j in 0..extra.len() { args.push(text.string_of(extra[j].as_bytes())); }
+        match process.run_image(argv0.as_str(), image.as_slice(), args.as_slice(), "", true, 0) {
+            Result.Ok(r) => { absorb(c.name.as_bytes(), &r, rep); }
+            Result.Err(e) => {
+                let m = fmt_cmd.os_message(e);
+                rep.push(c.name.as_bytes(), O_FAILED, &[f"harness: cannot start stage1: {m}"]);
+            }
+        }
+    }
+    return Result.Ok(());
+}

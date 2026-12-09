@@ -1,0 +1,360 @@
+// Conformance annotations (contracts/conformance-annotations.md "Syntax"): a line comment
+// `//~ KEYWORD args` in a `.stv` file or `#~ KEYWORD args` in a `stave.toml`; `//~^` (`#~^`)
+// moves a located annotation up one line per `^`. A per-line lexer finds the comment (string and
+// char literals span no line in either syntax), so `//~` inside a literal is no annotation. The
+// text is read as stage0 reads it: invalid UTF-8 decoded lossily, lines split at `\n` with a
+// trailing `\r` dropped, white space as `str` defines it. A malformed annotation is kept with its
+// line and stage0's message; the test that holds it is malformed.
+import text;
+import prims.ragged;
+import std.mem;
+import std.string;
+import std.vec;
+
+const NO_IDX: usize = 0xffff_ffff_ffff_ffff;
+
+pub const SEV_ERROR: u8 = 0;
+pub const SEV_WARNING: u8 = 1;
+
+// What an annotation is: a diagnostic, or a directive.
+pub const A_DIAG: u8 = 0;
+pub const A_STDOUT: u8 = 1;
+pub const A_STDERR: u8 = 2;
+pub const A_EXIT: u8 = 3;
+pub const A_TARGET: u8 = 4;
+pub const A_ARGS: u8 = 5;
+pub const A_CHECK: u8 = 6;
+pub const A_PARSE: u8 = 7;
+pub const A_RESOURCE: u8 = 8;
+pub const A_INTERP: u8 = 9;
+
+// The annotations of one file, in line order, and its malformed ones. `line` is the located
+// line after `^` shifts, 0 for `NOLOC` and directives. `arg`: the `STDOUT` path, the
+// `STDERR-CONTAINS` text (escapes resolved), the `TARGET` name (`x86_64-linux` as
+// `x86_64-linux-v2`), the `ARGS` words joined by one space, the `INTERP-REPORT` class.
+pub struct Scan {
+    pub at: vec.Vec<u32>,
+    pub what: vec.Vec<u8>,
+    pub sev: vec.Vec<u8>,
+    pub code: vec.Vec<u16>,
+    pub line: vec.Vec<u32>,
+    pub exit: vec.Vec<u8>,
+    pub arg: ragged.Ragged<u8>,
+    pub bad_line: vec.Vec<u32>,
+    pub bad: ragged.Ragged<u8>,
+}
+
+impl Scan {
+    pub fn new() -> Scan {
+        return Scan.{ at: vec.Vec::<u32>.new(), what: vec.Vec::<u8>.new(), sev: vec.Vec::<u8>.new(), code: vec.Vec::<u16>.new(), line: vec.Vec::<u32>.new(), exit: vec.Vec::<u8>.new(), arg: ragged.Ragged::<u8>.new(), bad_line: vec.Vec::<u32>.new(), bad: ragged.Ragged::<u8>.new() };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.at.len();
+    }
+}
+
+// One parsed annotation.
+struct One {
+    what: u8,
+    sev: u8,
+    code: u16,
+    line: u32,
+    exit: u8,
+    arg: vec.Vec<u8>,
+}
+
+fn one(what: u8) -> One {
+    return One.{ what: what, sev: SEV_ERROR, code: 0, line: 0, exit: 0, arg: vec.Vec::<u8>.new() };
+}
+
+// The keyword of directive kind w.
+pub fn keyword(w: u8) -> &str {
+    return match w {
+        1 => "STDOUT",
+        2 => "STDERR-CONTAINS",
+        3 => "EXIT",
+        4 => "TARGET",
+        5 => "ARGS",
+        6 => "CHECK-ONLY",
+        7 => "PARSE-ONLY",
+        8 => "RESOURCE-LIMIT",
+        9 => "INTERP-REPORT",
+        _ => "",
+    };
+}
+
+fn directive_of(kw: &[u8]) -> u8 {
+    for w in 1u8..10 {
+        if text.eq_str(kw, keyword(w)) { return w; }
+    }
+    return A_DIAG;
+}
+
+// Where the first comment of line starts its text: after `//` (Stave) or `#` (TOML), outside
+// string and char literals; NO_IDX without one. TOML `'...'` strings have no escapes.
+fn comment_at(line: &[u8], toml: bool) -> usize {
+    // 0 code, 1 string, 2 char
+    let mut st: u8 = 0;
+    let mut i: usize = 0;
+    while i < line.len() {
+        let c = line[i];
+        if st == 0 {
+            if !toml && c == 47 && i + 1 < line.len() && line[i + 1] == 47 { return i + 2; }
+            if toml && c == 35 { return i + 1; }
+            if c == 34 { st = 1; }
+            if c == 39 { st = 2; }
+        } else if st == 1 {
+            if c == 92 { i = i + 1; } else if c == 34 { st = 0; }
+        } else {
+            if c == 92 && !toml { i = i + 1; } else if c == 39 { st = 0; }
+        }
+        i = i + 1;
+    }
+    return NO_IDX;
+}
+
+// The words of b, split at Unicode white space (`str::split_whitespace`).
+fn words(b: &[u8]) -> ragged.Ragged<u8> {
+    let mut out = ragged.Ragged::<u8>.new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        let w = text.white_len(b, i);
+        if w > 0 {
+            i = i + w;
+            continue;
+        }
+        let lo = i;
+        while i < b.len() && text.white_len(b, i) == 0 { i = i + 1; }
+        out.push_row(&b[lo..i]);
+    }
+    return out;
+}
+
+// `EXXXX`: `E` and exactly four ASCII digits.
+pub fn code_of(c: &[u8]) -> Option<u16> {
+    if c.len() != 5 || c[0] != 69 { return Option.None; }
+    let mut n: u16 = 0;
+    for i in 1..5usize {
+        if c[i] < 48 || c[i] > 57 { return Option.None; }
+        n = n * 10 + ((c[i] - 48) as u16);
+    }
+    return Option.Some(n);
+}
+
+// A decimal exit status 0..=255 (digits only, leading zeros allowed).
+pub fn exit_status(b: &[u8]) -> Option<u8> {
+    if b.len() == 0 { return Option.None; }
+    let mut v: u32 = 0;
+    for i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { return Option.None; }
+        if v <= 255 { v = v * 10 + ((b[i] - 48) as u32); }
+    }
+    return if v <= 255 then Option.Some(v as% u8) else Option.None;
+}
+
+// A `--target` name as stage0 parses it (`x86_64-linux` is `x86_64-linux-v2`); "" if unknown.
+pub fn target_name(t: &[u8]) -> &str {
+    if text.eq_str(t, "x86_64-linux") || text.eq_str(t, "x86_64-linux-v2") { return "x86_64-linux-v2"; }
+    if text.eq_str(t, "x86_64-linux-v3") { return "x86_64-linux-v3"; }
+    if text.eq_str(t, "x86_64-linux-v4") { return "x86_64-linux-v4"; }
+    if text.eq_str(t, "aarch64-linux") { return "aarch64-linux"; }
+    if text.eq_str(t, "aarch64-linux+sve") { return "aarch64-linux+sve"; }
+    if text.eq_str(t, "aarch64-linux+sve2") { return "aarch64-linux+sve2"; }
+    if text.eq_str(t, "gpu-sm86") { return "gpu-sm86"; }
+    return "";
+}
+
+fn one_code(args: &[u8]) -> Result<u16, string.String> {
+    let ws = words(args);
+    if ws.rows() != 1 {
+        let a = text.string_of(args);
+        return Result.Err(f"expected one diagnostic code `EXXXX`, found `{a}`");
+    }
+    match code_of(ws.row(0)) {
+        Option.Some(n) => { return Result.Ok(n); }
+        Option.None => {
+            let c = text.string_of(ws.row(0));
+            return Result.Err(f"`{c}` is not a diagnostic code `EXXXX`");
+        }
+    }
+}
+
+fn quoted_error(args: &[u8]) -> string.String {
+    let a = text.string_of(args);
+    return f"STDERR-CONTAINS takes one \"quoted\" string (escapes \\\\ \\\" \\n \\t), found `{a}`";
+}
+
+// `"<text>"` with escapes `\\ \" \n \t`, and nothing after the closing quote.
+fn quoted(args: &[u8]) -> Result<vec.Vec<u8>, string.String> {
+    if args.len() == 0 || args[0] != 34 { return Result.Err(quoted_error(args)); }
+    let mut out = vec.Vec::<u8>.new();
+    let mut i: usize = 1;
+    loop {
+        if i >= args.len() { return Result.Err(quoted_error(args)); }
+        let c = args[i];
+        i = i + 1;
+        if c == 34 { break; }
+        if c != 92 {
+            out.push(c);
+            continue;
+        }
+        let e = if i < args.len() then args[i] else 0u8;
+        i = i + 1;
+        if e == 92 || e == 34 {
+            out.push(e);
+        } else if e == 110 {
+            out.push(10);
+        } else if e == 116 {
+            out.push(9);
+        } else {
+            return Result.Err(quoted_error(args));
+        }
+    }
+    if i != args.len() { return Result.Err(quoted_error(args)); }
+    return Result.Ok(out);
+}
+
+fn no_args(kw: &[u8], args: &[u8]) -> Result<(), string.String> {
+    if args.len() == 0 { return Result.Ok(()); }
+    let k = text.string_of(kw);
+    let a = text.string_of(args);
+    return Result.Err(f"{k} takes no arguments, found `{a}`");
+}
+
+fn has_white(b: &[u8]) -> bool {
+    for i in 0..b.len() {
+        if text.white_len(b, i) > 0 { return true; }
+    }
+    return false;
+}
+
+fn directive(w: u8, kw: &[u8], args: &[u8]) -> Result<One, string.String> {
+    let mut o = one(w);
+    let a = text.string_of(args);
+    if w == A_STDOUT {
+        if args.len() == 0 || has_white(args) { return Result.Err(f"STDOUT takes one file path, found `{a}`"); }
+        if args[0] == 47 { return Result.Err(f"STDOUT path `{a}` must be relative to the test file's directory"); }
+        o.arg.extend_from_slice(args);
+    } else if w == A_STDERR {
+        o.arg = quoted(args)?;
+    } else if w == A_EXIT {
+        match exit_status(args) {
+            Option.Some(n) => { o.exit = n; }
+            Option.None => { return Result.Err(f"EXIT takes a decimal exit status 0..=255, found `{a}`"); }
+        }
+    } else if w == A_TARGET {
+        let t = target_name(args);
+        if mem.str_bytes(t).len() == 0 { return Result.Err(f"TARGET: unknown target `{a}` (known: x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86)"); }
+        o.arg.extend_from_slice(mem.str_bytes(t));
+    } else if w == A_ARGS {
+        let ws = words(args);
+        if ws.rows() == 0 { return Result.Err(string.String.from_str("ARGS takes at least one flag")); }
+        for k in 0..ws.rows() {
+            if k > 0 { o.arg.push(32); }
+            o.arg.extend_from_slice(ws.row(k));
+        }
+    } else if w == A_INTERP {
+        let mut class = args.len() > 0;
+        for i in 0..args.len() {
+            if !((args[i] >= 97 && args[i] <= 122) || args[i] == 45) { class = false; }
+        }
+        if !class { return Result.Err(f"INTERP-REPORT takes one report class (`use-after-free`), found `{a}`"); }
+        o.arg.extend_from_slice(args);
+    } else {
+        no_args(kw, args)?;
+    }
+    return Result.Ok(o);
+}
+
+// Parses what follows `//~` / `#~` on line line_no.
+fn parse(rest: &[u8], line_no: u32, toml: bool) -> Result<One, string.String> {
+    let mut carets: usize = 0;
+    while carets < rest.len() && rest[carets] == 94 { carets = carets + 1; }
+    let after = &rest[carets..rest.len()];
+    if after.len() == 0 || after[0] != 32 { return Result.Err(string.String.from_str("an annotation is `//~ KEYWORD ...` (one space after `~` or `^`)")); }
+    let raw = &after[1..after.len()];
+    let body = &raw[0..text.trim_end(raw, 0)];
+    let mut sp = NO_IDX;
+    for i in 0..body.len() {
+        if sp == NO_IDX && body[i] == 32 { sp = i; }
+    }
+    let kw = if sp == NO_IDX then body else &body[0..sp];
+    let after_kw = if sp == NO_IDX then &body[0..0] else &body[sp + 1..body.len()];
+    let args = &after_kw[text.trim_start(after_kw)..after_kw.len()];
+    let shifted = if (carets as u64) < (line_no as u64) then line_no - (carets as% u32) else 0u32;
+    let mut hats = vec.Vec::<u8>.new();
+    for _ in 0..carets { hats.push(94); }
+    let hs = text.string_of(hats.as_slice());
+    let k = text.string_of(kw);
+    let mut o = one(A_DIAG);
+    if text.eq_str(kw, "ERROR") || text.eq_str(kw, "WARNING") {
+        o.sev = if text.eq_str(kw, "ERROR") then SEV_ERROR else SEV_WARNING;
+        o.code = one_code(args)?;
+        if shifted == 0 { return Result.Err(f"`{hs}` shifts above line 1"); }
+        o.line = shifted;
+    } else if text.eq_str(kw, "NOLOC") {
+        if carets > 0 { return Result.Err(string.String.from_str("`^` applies only to located annotations, not NOLOC")); }
+        let mut cut = args.len();
+        for i in 0..args.len() {
+            if cut == args.len() && args[i] == 32 { cut = i; }
+        }
+        let sev = &args[0..cut];
+        let code = if cut == args.len() then &args[0..0] else &args[cut + 1..args.len()];
+        if text.eq_str(sev, "ERROR") {
+            o.sev = SEV_ERROR;
+        } else if text.eq_str(sev, "WARNING") {
+            o.sev = SEV_WARNING;
+        } else {
+            let s = text.string_of(sev);
+            return Result.Err(f"NOLOC takes ERROR or WARNING, found `{s}`");
+        }
+        o.code = one_code(&code[text.trim_start(code)..code.len()])?;
+    } else if kw.len() == 0 {
+        return Result.Err(string.String.from_str("missing annotation keyword"));
+    } else {
+        let w = directive_of(kw);
+        if w == A_DIAG { return Result.Err(f"unknown annotation `{k}`"); }
+        if carets > 0 { return Result.Err(f"`^` applies only to located annotations, not {k}"); }
+        o = directive(w, kw, args)?;
+    }
+    if toml && (o.what != A_DIAG || o.line == 0) { return Result.Err(string.String.from_str("stave.toml takes only `#~ ERROR EXXXX` and `#~ WARNING EXXXX`")); }
+    return Result.Ok(o);
+}
+
+// The annotations of src, a `stave.toml` when toml, else a `.stv` file.
+pub fn scan(src: &[u8], toml: bool) -> Scan {
+    let t = text.lossy(src);
+    let b = t.as_slice();
+    let mut out = Scan.new();
+    let mut lo: usize = 0;
+    let mut line_no: u32 = 1;
+    loop {
+        let mut hi = lo;
+        while hi < b.len() && b[hi] != 10 { hi = hi + 1; }
+        let end = if hi > lo && b[hi - 1] == 13 then hi - 1 else hi;
+        let line = &b[lo..end];
+        let at = comment_at(line, toml);
+        if at != NO_IDX && at < line.len() && line[at] == 126 {
+            match parse(&line[at + 1..line.len()], line_no, toml) {
+                Result.Ok(o) => {
+                    out.at.push(line_no);
+                    out.what.push(o.what);
+                    out.sev.push(o.sev);
+                    out.code.push(o.code);
+                    out.line.push(o.line);
+                    out.exit.push(o.exit);
+                    out.arg.push_row(o.arg.as_slice());
+                }
+                Result.Err(m) => {
+                    out.bad_line.push(line_no);
+                    out.bad.push_row(m.as_bytes());
+                }
+            }
+        }
+        if hi >= b.len() { break; }
+        lo = hi + 1;
+        line_no = line_no + 1;
+    }
+    return out;
+}

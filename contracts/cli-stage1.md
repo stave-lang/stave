@@ -56,6 +56,27 @@ line and exits 0; messages start `stage1:` where stage0's start `stave:`; error 
 stderr (in `--json` or human form) with nothing on stdout and exit 1; bad arguments, missing or
 invalid root/library paths, or an unsupported signature const form exit 2; internal errors exit 3.
 
+**`stage1 effects [PKG_DIR] [--json]`** (the stage1 binary's effect report, run directly; `stave
+effects` stays stage0's): [cli.md](cli.md) `stave effects`, byte for byte. The program is checked
+as `stage1 check` does for the host's baseline target (`x86_64-linux` or `aarch64-linux`, as
+stage0), with `trap` read from the checked IR of every node, and the report is
+printed from the effect sets the pass stored: the same rows (one per fn and closure of the root
+package and its dependencies outside `std` and `runtime`, a generic fn once per instance, a fn the
+call graph specializes on fn values once), order, text, and JSON form. `--compiler auto|cpu|gpu`
+is read as for stage0 and changes nothing. With error diagnostics before the effect pass they go
+to stderr and stdout stays empty (exit 1); deny-clause violations (E1401, E1403) and later errors
+follow the report on stderr (exit 1). A report stage1 cannot give (a call graph that is not whole:
+a user generic type, impl, or method, ...) is refused: nothing on stdout, `` stage1: `lower` is not implemented yet
+for this program: REASON `` on stderr after any error diagnostics, exit 2, or exit 1 when there are errors. A run whose
+diagnostics may be short of stage0's (a call cycle stage0 may reject that the recursion checks do
+not word, a call whose callee it does not resolve, a graph cut, ...) is refused as `stage1
+build|check` refuses it: its first reason's line after any error diagnostics, exit 2 with or
+without errors. A possibly missing warning (E1411) is such a reason only next to an error: like
+stage0's, `effects` prints warnings only then. A refused run (exit 2 or 3) prints no report on
+stdout, whatever the reason. Bad arguments, a missing or invalid root or library path,
+and a program stage1 cannot check yet exit 2; messages start `stage1:` where stage0's start
+`stave:`; internal errors exit 3. `-h`/`--help` prints a usage line and exits 0.
+
 **`stage1 dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE |
 --write-baseline FILE]`** (the stage1 binary's duplicate detector, run directly; `stave dup` stays
 stage0's): [cli.md](cli.md) `stave dup`, byte for byte. Checks the program as `stave check` does,
@@ -148,7 +169,27 @@ also runs the roots stage0 rejects that stage1 accepts or does not lower
 lexing, item cutting, parsing, name resolution, signatures, kinds, type checking, MIR building,
 borrow checking, call graph + recursion checks, `E0108` (`no_main` for non-library `build` roots
 with no prior errors, checked before unchecked body refusals), selective
-effects lowering + checks (`diag_effects`), and lock-rank checks (`ranks`) before full lowering
+effects lowering + checks (`diag_effects`; a call graph with a call whose callee it does not
+resolve gives no answer for them nor for the recursion checks: exit 2, a `lower` refusal). The recursion checks decide once whether stage0 may report E1402 / E1409 that they
+do not word: a call cycle with an unmarked fn, closure, or `spawn` body they give no diagnostic
+for. Where stage0 surely reports one (a decided cycle, or one holding a closure, a `spawn` body,
+or a user fn not marked `rec fn`) no effect or contract code is reported and the rank check does
+not run; either way, without errors, the program is refused, never accepted (exit 2,
+`` stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject,
+without its diagnostic ``). Where E1411 (a `rec fn`, generic or not, on no call cycle) may be due
+and the recursion checks do not word it, the program is refused too (exit 2, `` stage1:
+`recursion` is not implemented yet for this program: a `rec fn` stage0 may warn is on no call
+cycle, without its warning ``). On x86 targets, where the inherited-feature check (E0704 cases
+`inherited` and `drops`) refuses a caller (stage0 may reject it by a code stage1 does not word
+there), the run's diagnostics may be short of stage0's: the program is refused whatever else was
+printed, exit 2 on `check` and `build`, the diagnostics stage1 has, then one refusal line for the
+first reason found (a contract clause whose E0211 answer is not decided, `` stage1: `typeck` is not
+implemented yet for this program: a contract clause stage0 may reject, without its diagnostic ``;
+a recursion message not worded, an effects pass with no answer, a lock-rank
+note at a site not known, an unresolved call, a cut graph, this check: `` stage1: `inherited`
+is not implemented yet for this program: a call whose instance's features stage0 may reject,
+without its diagnostic ``, then the E1411 warning not worded). Lock-rank checks (`ranks`) run
+before full lowering
 (`lw.lower_mode`, omitting unreachable `own` roots under `--release`) so semantic errors always win
 over unsupported lowering refusals. Any body ending in `mir.S_INTERNAL` exits 3 unconditionally;
 without prior user errors, `mir.S_UNSUPPORTED` (on `check` or `build`) or `mir.S_UNKNOWN` (on
@@ -197,31 +238,72 @@ usage error naming `stave run` (exit 2). No `compiled on`, `stack:`, or `emulate
 printed; a program that cannot be started is `stage1: cannot run the program: <OS error>`, exit 2.
 
 **`stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--input N] [--timeout S]`**
-(the stage1 binary's test runner for one package or one `.stv` file, run directly; `stave test`
-stays stage0's): stdout, the `test fn` report, and exit codes are [cli.md](cli.md) `stave test`'s,
-byte for byte. First the conformance view of PATH as one test: a positive test built as
-`stage1 build` builds it (as `stage1 check` under `CHECK-ONLY`), debug, for `--target` or the host
-baseline, passing iff the build exits 0 with no diagnostic (`ok`, or `FAILED` with the `compiler
-exit` and `unexpected:` lines; a stage1 refusal is `not run ...: needs <stage> (not implemented
-yet)`), then the `conformance:` summary line. Then, for a package, its `test fn`s: the package is
-lowered once with every `test fn` a root (the debug or `--release` root set, with the release passes
-under `--release`); each `test fn` of the root package that `--filter` selects, in canonical decl
-order, is linked as its own executable (with parameters: through its input caller, one process for
-its inputs, `--input N` alone) and run from memory with the package directory as working
-directory, stdin `/dev/null`, and its output captured, killed after `--timeout` seconds (default
-60, `0`: no limit). Result lines (`ok`, `FAILED ... (exit E)`, `TIMEOUT`, the stdout and stderr
-tails, `input N:` and `replay:` lines, `note:`), the `test fns:` summary, and the `--input`
-selection errors are stage0's; the exit status is the worse of the two parts (3 > 1 > 2 > 0).
-Diagnostics of the `test fn` build are reported only through the conformance line (exit 1).
-Refused with exit 2 (stage0 runs them): a directory of tests that is not a package, any annotation
-but `//~ CHECK-ONLY` in the root module (directives of nested packages are theirs), `expected.*`
-files, an `aarch64-*` target, `--` and stage0's flags `--runner`, `--features`, `--compiler`,
-`--dump`, `--dump-dir`, `--diagnostics`, `--timings`, `--cache`, `--alloc-check`. A target this CPU
-cannot run builds every test and reports it `not run` (E1001). Messages use the `stage1:` prefix;
-no `compiled on` line is printed. The gate `tools/ci-step/run.sh stage1-run-test-gate` holds
-`stage1 test` to `stave test`'s stdout and exit status on `stage1/prims/seq`, `stage1/obj`,
-`stage1/x64`, and the gate's own packages, and `stage1 run` to `stave run`'s stdout and exit
-status on conformance run programs.
+(the stage1 binary's test runner for a directory of tests, one package, or one `.stv` file, run
+directly; `stave test` stays stage0's): stdout, the conformance and `test fn` reports, and exit
+codes are [cli.md](cli.md) `stave test`'s, byte for byte, wherever stage1 compiles a test as stage0
+does. First the conformance runner over PATH
+([conformance-annotations.md](conformance-annotations.md), every annotation and `expected.*`
+file): stage0's discovery (a symbolic link below the root is no test; a test whose path is not
+UTF-8, which stage1 cannot open, is `not run` under its lossy name, counted neither negative nor
+positive), malformed rules and messages, pass rules, and report lines, with
+stage1 building each test (`stage1 build`, `stage1 check` under `CHECK-ONLY`, lexing and parsing
+alone under `PARSE-ONLY`), debug unless `ARGS --release`, for its `TARGET`s or else `--target` or
+the host baseline, and running a run test's binary from memory in the test's base directory.
+`ARGS` takes `--release` and `--compiler cpu|auto` (selecting no compiler: the runner is the
+compiler); any other flag fails the test (`harness: ARGS ...`). `RESOURCE-LIMIT` and
+`INTERP-REPORT` have no effect, as in `stave test`. A test is `ok` only when stage1 has checked
+everything stage0's verdict rests on, and `not run` only for a gap of stage1 itself. The runner's
+`check` (`CHECK-ONLY`) refuses where `build` does: a body the type checker marked bad without its
+diagnostic (`typeck`) or one MIR building cannot judge (`mir`). A body marked bad with no error
+diagnostic in its source is a `typeck` gap whatever other errors the run has (a body stage0
+leaves silent for using an item dropped for a syntax error or a failed import looks the same to
+stage1, and counts too). Every refusal reason (`recursion`, `typeck`, `sigs`, `borrowck`, `mir`,
+`lower`) is checked before the errors exit: the runner's build or check refuses even with errors
+(its diagnostics still observed), where the command line exits 1 unless the run's diagnostics
+may be short of stage0's (refused on every command, above). A build stage1
+refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this program: ... ``
+(exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage,
+and fails only where the failure is certain, with stage0's `(stopped before ...)` line: a
+diagnostic stage1 printed that the test does not expect is `unexpected:` at any stage (stage1
+prints none stage0 does not, and the refused stage only adds codes); an expected one stage1 did
+not print is `missing:` only for a code of a stage before it (stage0's code-to-stage table, at
+most through `borrowck`: final, as in stage0's rule for its own refused builds). Otherwise the
+test is `not run ...: needs <stage> (not implemented yet)`, never passed, even a negative test
+whose every annotated code is final. Every other exit 2 is a failure, judged
+as stage0 judges a compiler exit 2 (`compiler: <message>`, `compiler exit 2, expected N`); a
+library root has no `fn main` there, as in stage0's test pipeline. For a target stage1 builds no
+code for, all that stage1 can run runs first: an AArch64 `TARGET` test is checked and built as any
+other, so only one that needs code is `needs codegen`; a `gpu-sm86` test, for which stage1 has no
+front end, is lexed and parsed (a `PARSE-ONLY` test is judged in full) and judged as a build
+refused before `resolve`, never passed: a code that differs fails it, else it is `needs resolve`. A directory that is no package runs each of its tests in a child
+process, sequentially in name order: the stage1 executable itself (`/proc/self/exe`, started with
+this argv[0], environment, and working directory) as `stage1 test PATH --case NAME [--target T]
+[--timeout S]`, which runs PATH (a package or a `.stv` file) as the one test NAME, with no `test
+fn`s and no filter, and prints its result lines and `conformance:` line; a child that ends without
+that line fails its test (`harness: stage1 exited with status N without a report`). Builds are not
+time-limited. Then, for a package, its `test fn`s: the package is lowered once with every `test
+fn` a root (the debug or `--release` root set, with the release passes under `--release`); each
+`test fn` of the root package that `--filter` selects, in canonical decl order, is linked as its
+own executable (with parameters: through its input caller, one process for its inputs, `--input
+N` alone) and run from memory with the package directory as working directory, stdin `/dev/null`,
+and its output captured, killed after `--timeout` seconds (default 60, `0`: no limit). Result
+lines (`ok`, `FAILED ... (exit E)`, `TIMEOUT`, the stdout and stderr tails, `input N:` and
+`replay:` lines, `note:`), the `test fns:` summary, and the `--input` selection errors are
+stage0's; the exit status is the worse of the two parts (3 > 1 > 2 > 0). Diagnostics of the `test
+fn` build are reported only through the conformance line (exit 1). Refused with exit 2 (stage0
+runs them): an `aarch64-*` `--target`, `--` and stage0's flags `--runner`, `--features`,
+`--compiler`, `--dump`, `--dump-dir`, `--diagnostics`, `--timings`, `--cache`, `--alloc-check`. A
+target this CPU cannot run builds every test and reports it `not run` (E1001). Messages use the
+`stage1:` prefix; no `compiled on` line is printed. The gate `tools/ci-step/run.sh
+stage1-run-test-gate` holds `stage1 test` to `stave test`'s stdout and exit status on
+`stage1/prims/seq`, `stage1/obj`, `stage1/x64`, the gate's own packages, a corpus of its own that
+uses every annotation and `expected.*` file, and conformance directories, and `stage1 run` to
+`stave run`'s stdout and exit status on conformance run programs; `tools/ci-step/run.sh
+stage1-corpus-diff` compares the two on every directory of `tests/conformance` by test: a test
+whose whole result (its result line and every detail line) differs from stage0's, and a directory
+whose summary line or exit status differs, must be listed, with stage1's, in
+`tools/ci-step/stage1-corpus-known.txt`, and every listed one must still differ; the list only
+shrinks (`STAVE_BLESS=1` rewrites it, never past its `cap`, which it must have).
 
 **Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
 run in stage0, whatever `--compiler` says. They compile no program and print no summary line.

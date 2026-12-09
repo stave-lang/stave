@@ -191,6 +191,40 @@ fn main() {}
     assert_eq!(outside, ["runtime.start.entry"]);
 }
 
+/// A `spawn` statement's own effects belong to the body holding the statement, never to a
+/// sibling `spawn` body ending just before it.
+#[test]
+fn a_spawn_belongs_to_the_body_holding_it() {
+    let (p, tc) = load(
+        "fn go() {
+    scope {
+        spawn { let a = 1u32; }
+        spawn { }
+    }
+}
+fn nested() {
+    scope {
+        spawn {
+            scope {
+                spawn { }
+                spawn { }
+            }
+        }
+    }
+}
+fn main() { go(); nested(); }
+",
+    );
+    let m = sets(&p, &tc);
+    is(&m, "main.go", &["alloc", "trap", "io", "block"]);
+    is(&m, "main.go.0", &[]);
+    is(&m, "main.go.1", &[]);
+    is(&m, "main.nested", &["alloc", "trap", "io", "block"]);
+    is(&m, "main.nested.0", &["alloc", "trap", "io", "block"]);
+    is(&m, "main.nested.1", &[]);
+    is(&m, "main.nested.2", &[]);
+}
+
 /// Effects of a spawned body count for the fn that spawns it: `std.thread.join` runs `b` in a
 /// closure passed to `runtime.thread.start`, which has a spawn edge.
 #[test]

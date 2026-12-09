@@ -14,6 +14,7 @@
 // and the impl-applies queries of every printed type (`traits`), expanded and solved; the
 // `drop-impl` impl of each ADT instance (the first applying `Drop` impl); `drop` and `lock` as
 // reachability rounds over the reversed containment edges.
+import consteval;
 import decls;
 import files;
 import intern;
@@ -127,7 +128,33 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     let kd = build_in(&mut tab, sg, ds, fl, md, nm, order);
     sg.cx.tab = tab;
+    sg.const_drop = const_drops(&kd, sg, ds, order);
     return kd;
+}
+
+// Per decl: for a const of a printed type other than the error type or a view, whether the type has drop
+// glue (`sigs.DROP_GLUE` / `DROP_NONE`); `DROP_UNKNOWN` for any other decl.
+fn const_drops(kd: &Kinds, sg: &sigs.Sigs, ds: &decls.Decls, order: &[u32]) -> vec.Vec<u8> {
+    let mut keys = vec.Vec::<u64>.new();
+    for k in 0..order.len() {
+        keys.push(search.pair(order[k], k as% u32));
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut sk = vec.Vec::<u64>.new();
+    for j in 0..perm.len() {
+        sk.push(keys.as_slice()[perm.as_slice()[j] as usize]);
+    }
+    let mut out = col.filled(ds.decls(), sigs.DROP_UNKNOWN);
+    for c in 0..ds.decls() {
+        if ds.kind.as_slice()[c] != decls.DK_CONST { continue; }
+        let ty = sg.cx.ty.as_slice()[c];
+        if ty == types.ERR || sigs.is_view_in(&sg.cx, ds, ty, consteval.no_scope()) { continue; }
+        let x = search.lower_bound(sk.as_slice(), search.pair(ty, 0));
+        if x == sk.len() || (sk.as_slice()[x] >> 32) as% u32 != ty { continue; }
+        let k = (sk.as_slice()[x] & 0xffff_ffff) as usize;
+        out.as_mut_slice()[c] = if kd.bits.as_slice()[k] & K_DROP != 0 then sigs.DROP_GLUE else sigs.DROP_NONE;
+    }
+    return out;
 }
 
 fn build_in(tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, order: &[u32]) -> Kinds {
