@@ -66,10 +66,12 @@ call graph specializes on fn values once), order, text, and JSON form. `--compil
 is read as for stage0 and changes nothing. With error diagnostics before the effect pass they go
 to stderr and stdout stays empty (exit 1); deny-clause violations (E1401, E1403) and later errors
 follow the report on stderr (exit 1). A report stage1 cannot give (a call graph that is not whole:
-a user generic type, impl, or method, a call whose callee it does not resolve, ...; a call cycle
-stage0 may reject that the recursion checks do not word) is refused: nothing on stdout,
-`stage1: not supported: REASON` on stderr after any error diagnostics, exit 2 (the recursion
-refusal line of `stage1 build|check` for such a cycle), or exit 1 when there are errors. Bad arguments, a missing or invalid root or library path,
+a user generic type, impl, or method, ...) is refused: nothing on stdout, `stage1: not supported:
+REASON` on stderr after any error diagnostics, exit 2, or exit 1 when there are errors. A run whose
+diagnostics may be short of stage0's (a call cycle stage0 may reject that the recursion checks do
+not word, a call whose callee it does not resolve, a graph cut, ...) is refused as `stage1
+build|check` refuses it: its first reason's line after any error diagnostics, exit 2 with or
+without errors. Bad arguments, a missing or invalid root or library path,
 and a program stage1 cannot check yet exit 2; messages start `stage1:` where stage0's start
 `stave:`; internal errors exit 3. `-h`/`--help` prints a usage line and exits 0.
 

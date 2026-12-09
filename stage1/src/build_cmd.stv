@@ -918,8 +918,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         if no_borrowck_line { bytes.push_str(&mut err_buf, dump_stats.NO_BORROWCK); }
         if no_lower_lines { bytes.push_str(&mut err_buf, dump_stats.NO_LOWER); }
     }
-    // a refused report is said after the errors, which keep their exit code
-    if cli.effects && has_errs && lir_state == lw.S_REFUSED {
+    // a refused report is said after the errors, which keep their exit code; a run whose
+    // diagnostics may be short of stage0's says its first reason instead (`resolve_status`)
+    if cli.effects && has_errs && !short.any() && lir_state == lw.S_REFUSED {
         let msg = text.string_of(lir_msg.as_slice());
         err_buf.extend_from_slice(f"stage1: not supported: {msg}\n".as_bytes());
     }
@@ -929,10 +930,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
         return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_out, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
     }
-    // `stave effects` keeps the errors' exit code, the refused report said after them
-    let no_short = Short.new();
-    let short_said = if cli.effects && has_errs then &no_short else &short;
-    let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, short_said, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     let mut tests = harness.TestSet.new();
     if final_code == fmt_cmd.EXIT_OK {
         match kept {
