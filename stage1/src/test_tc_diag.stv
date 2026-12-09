@@ -611,6 +611,48 @@ test fn value_of_another_type_called() {
     debug.assert(d.len() == 4, "one report each");
 }
 
+// `?` on a type that is no `Option` or `Result` is E0206 at the `?`; on one the return type does
+// not take (another enum, another error type, a closure's `()`) E0201 `no-cast` at the `?`, the
+// return type related; in an initializer only the E0206. A generic enum's unit variant without
+// arguments before `?`, `[`, `.0`, or a member is E0202 `infer` at the head. Matching return
+// types and an operand holding the error type report nothing.
+test fn try_operand_and_return_type() {
+    let src = "enum R<T> { A(T), B }\nconst K: u32 = 1u32?;\nfn g() -> Option<u32> { return Option.None; }\nfn a() -> Option<u32> { let x = R.A(1u32)?; let y = (1u32, 2u32)?; let w = (x, x)?; return Option.Some(g()?); }\nfn b() -> u32 { return g()?; }\nfn c(r: Result<u32, u16>) -> Result<u32, u8> { let x = r?; let f = fn() { let y = g()?; }; return Result.Ok(x); }\nfn d() -> Option<u32> { let x: u32 = Option.None?; let y = Option.None[0]; let z = Option.None.0; return Option.Some(x); }\nfn e(r: Result<u32, u8>) -> Result<u32, u8> { let x = r?; return Result.Ok(x); }\nfn h() -> Option<u32> { let x: u32 = Option::<u32>.None?; return Option.Some(x); }\nfn main() {}\n";
+    let (d, _) = check(src);
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "operator `?` is not defined for `u32`\n"), "an initializer's operand");
+    debug.assert(test_kit.has(ms, "operator `?` is not defined for `R<u32>`\n"), "a user enum");
+    debug.assert(test_kit.has(ms, "operator `?` is not defined for `(u32, u32)`\n"), "a tuple");
+    debug.assert(test_kit.has(ms, "mismatched types: expected `u32`, found `Option<u32>`\n"), "a plain return type");
+    debug.assert(test_kit.has(ms, "mismatched types: expected `Result<u32, u8>`, found `Result<u32, u16>`\n"), "another error type");
+    debug.assert(test_kit.has(ms, "mismatched types: expected `()`, found `Option<u32>`\n"), "a closure without a return type");
+    debug.assert(occurrences(ms, "the generic arguments of `Option` cannot be inferred") == 3, "a unit variant before `?`, `[`, `.0`");
+    let mut n206: u32 = 0;
+    let mut n201: u32 = 0;
+    let mut n202: u32 = 0;
+    for i in 0..d.len() {
+        let code = d.code.as_slice()[i];
+        if code == 206 {
+            n206 = n206 + 1;
+            debug.assert(d.size.as_slice()[i] == 1, "E0206 at the `?`");
+        }
+        if code == 201 {
+            n201 = n201 + 1;
+            debug.assert(d.size.as_slice()[i] == 1, "E0201 at the `?`");
+        }
+        if code == 201 && d.start.as_slice()[i] == pos(src, "?; }\nfn c") {
+            debug.assert(d.rel_hi.as_slice()[i] > d.rel_lo.as_slice()[i] && d.rel_start.as_slice()[d.rel_lo.as_slice()[i] as usize] == pos(src, "u32 { return g()?"), "the return type related");
+        }
+        if code == 202 {
+            n202 = n202 + 1;
+            debug.assert(d.size.as_slice()[i] == 6, "E0202 at the enum's name");
+        }
+        debug.assert(code == 201 || code == 202 || code == 206 || code == 904, "no other report");
+    }
+    debug.assert(n206 == 3 && n201 == 3 && n202 == 3, "one report per site, none where the types match");
+}
+
 // A field named twice in a struct literal is E0105 `literal-field` at the second name, in a fn
 // body and in an initializer; a name no field has stays E0208.
 test fn field_given_twice_in_a_literal() {
