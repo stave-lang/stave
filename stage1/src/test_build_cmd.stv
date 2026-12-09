@@ -205,7 +205,7 @@ test fn refuses_non_x86_lib_invalid_default_out_and_extern_c() {
     // `?` inside a repeat count is a type error stage1 reports no diagnostic for yet.
     let gap_src = "fn main() -> i32 {\n    let a = [0u8; Option.Some(1usize)?];\n    return 0;\n}\n";
     let gap_c = run_pkg("app", false, "", gap_src, false, false, "x86_64-linux", Option.None, build_cmd.D_LIR, false);
-    debug.assert(gap_c.code == fmt_cmd.EXIT_OK && gap_c.lir.is_none(), "check of an undiagnosed body error lowers nothing and exits 0");
+    debug.assert(gap_c.code == fmt_cmd.EXIT_USAGE && gap_c.lir.is_none() && test_kit.has(gap_c.err.as_slice(), "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n"), "check of an undiagnosed body error lowers nothing and refuses");
     let gap_b = run_pkg("app", false, "", gap_src, true, false, "x86_64-linux", Option.None, 0, false);
     debug.assert(gap_b.code == fmt_cmd.EXIT_USAGE && !gap_b.has_elf && test_kit.has(gap_b.err.as_slice(), "`typeck` is not implemented yet"), "build of an undiagnosed body error refuses with exit 2");
 }
@@ -1013,14 +1013,14 @@ test fn a_call_no_impl_answers_is_reported() {
 }
 
 test fn an_unresolved_call_refuses_check() {
-    // an f-string hole of a struct without `Display` (stage0's E0208, not reported here): its
-    // `fmt` call has no callee, so the graph gives no answer
-    let src = "import std.io;\nstruct S { a: u8 }\nfn h(s: S) {\n    io.print(f\"{s}\\n\");\n}\nfn main() {}\n";
+    // dispatch arms naming fns with bodies: the dispatch call has no callee, so the graph gives
+    // no answer; the refusal follows the errors, on every command
     let line = "stage1: `typeck` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved\n";
-    let c = run_disk(src, false);
-    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
-    let e = run_disk(src, true);
-    debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none(), "effects refuses: no report");
+    for k in 0u32..3u32 {
+        let r = run_root_in("tests/conformance/dispatch/neg_dispatch_arm_dispatch.stv", k == 1u32, k == 2u32);
+        let err = r.err.as_slice();
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && test_kit.has(err, "error[E0705]") && text.ends_with(err, mem.str_bytes(line)) && times(err, "stage1: ") == 1, "check, build, effects: the errors, then the one refusal, exit 2");
+    }
 }
 
 test fn a_refused_report_follows_the_errors() {
@@ -1216,6 +1216,15 @@ test fn contract_operands_allowed_build() {
     }
 }
 
+// Whether err's refusal names a stage that ranks with `typeck`: the inherited-feature check's
+// reason, or the body it marks bad without a diagnostic, said first on a tie.
+fn typeck_ranked(err: &[u8]) -> bool {
+    return match fmt_cmd.refused_stage(err) {
+        Option.Some(st) => fmt_cmd.final_below(st.as_bytes()) == fmt_cmd.ST_TYPECK,
+        Option.None => false,
+    };
+}
+
 // Where stage0 rejects by a diagnostic stage1 does not word (a caller whose error state is not
 // known: a `requires` clause, a fn type with `needs` written in the body; a value the body holds
 // wider than its features), the program is refused, never built.
@@ -1226,7 +1235,7 @@ test fn inherited_refused_where_not_worded() {
     let srcs = [req.as_str(), fnty.as_str(), held];
     for i in 0..6usize {
         let r = run_disk_as(srcs[i / 2], false, true, i % 2 == 1);
-        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "`inherited` is not implemented yet"), "refused with exit 2, no ELF");
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && typeck_ranked(r.err.as_slice()), "refused with exit 2, no ELF");
     }
 }
 
