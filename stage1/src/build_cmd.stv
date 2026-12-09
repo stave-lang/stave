@@ -769,22 +769,37 @@ impl Short {
     // the stages before the named one as final, so a later reason said first would make final a
     // code an earlier gap leaves out. A tie goes to other when it names a stage before `lower` (a
     // gap of a body or signature), else to these in their order: a `lower` refusal of the run
-    // comes with or after the reason here that caused it.
+    // comes with or after the reason here that caused it. An `inherited` reason leaves the
+    // borrow checker's codes final (`fmt_cmd.is_final`) only where no other reason has a body
+    // the borrow checker did not judge (`mir`, `borrowck`): next to one it is said as `typeck`.
     fn say_earliest(&self, other: &[u8], err_buf: &mut vec.Vec<u8>) {
         let mut best = other;
         let mut rank: u32 = if other.len() > 0 then refusal_rank(other) else 256;
         let mut own = false;
+        let mut unjudged = rank == fmt_cmd.ST_BORROWCK as u32;
         for k in 0..self.lines.len() {
             let line = self.lines.as_slice()[k].as_bytes();
             let r = refusal_rank(line);
+            if r == fmt_cmd.ST_BORROWCK as u32 { unjudged = true; }
             if r < rank || (r == rank && !own && rank >= fmt_cmd.ST_LOWER as u32) {
                 best = line;
                 rank = r;
                 own = true;
             }
         }
+        if unjudged && is_stage(best, "inherited") {
+            fmt_cmd.push_restaged(err_buf, best, "typeck");
+            return;
+        }
         err_buf.extend_from_slice(best);
     }
+}
+
+fn is_stage(line: &[u8], stage: &str) -> bool {
+    return match fmt_cmd.refused_stage(line) {
+        Option.Some(st) => text.eq_str(st.as_bytes(), stage),
+        Option.None => false,
+    };
 }
 
 fn refusal_rank(line: &[u8]) -> u32 {

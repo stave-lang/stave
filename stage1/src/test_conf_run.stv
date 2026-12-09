@@ -184,6 +184,13 @@ test fn the_inherited_and_recursion_reasons_leave_type_check_codes_open() {
     debug.assert(tyb.o == conf_run.O_NEEDS, "typeck: a borrowck code is not final");
     debug.assert(fmt_cmd.is_final(mem.str_bytes("inherited"), fmt_cmd.ST_BORROWCK) && !fmt_cmd.is_final(mem.str_bytes("inherited"), fmt_cmd.ST_TYPECK) && !fmt_cmd.is_final(mem.str_bytes("inherited"), fmt_cmd.ST_LOWER) && !fmt_cmd.is_final(mem.str_bytes("recursion"), fmt_cmd.ST_BORROWCK), "finality");
     debug.assert(fmt_cmd.final_below(mem.str_bytes("inherited")) == fmt_cmd.ST_TYPECK && fmt_cmd.final_below(mem.str_bytes("mir")) == fmt_cmd.ST_BORROWCK && fmt_cmd.final_below(mem.str_bytes("lower")) == fmt_cmd.ST_LOWER, "stage ranks");
+    debug.assert(fmt_cmd.final_below(mem.str_bytes("callgraph")) == fmt_cmd.ST_TYPECK && fmt_cmd.final_below(mem.str_bytes("effects")) == fmt_cmd.ST_LOWER && fmt_cmd.final_below(mem.str_bytes("codegen")) == fmt_cmd.ST_LOWER, "the graph's budget ranks with typeck, the report with lower");
+    // a name not in the closed list: no rank, nothing final, and no refusal for the runner
+    debug.assert(fmt_cmd.final_below(mem.str_bytes("mono")) == fmt_cmd.ST_NONE && !fmt_cmd.is_final(mem.str_bytes("mono"), fmt_cmd.ST_LEX), "an unknown stage makes nothing final");
+    debug.assert(fmt_cmd.refused_stage(mem.str_bytes("stage1: `mono` is not implemented yet for this program: x\n")).is_none(), "an unknown stage is no refusal");
+    let mut re = vec.Vec::<u8>.new();
+    fmt_cmd.push_restaged(&mut re, mem.str_bytes("stage1: `inherited` is not implemented yet for this program: a call\n"), "typeck");
+    debug.assert(text.eq_str(re.as_slice(), "stage1: `typeck` is not implemented yet for this program: a call\n"), "a line said again under another stage");
 }
 
 test fn only_a_refusal_is_a_gap_every_other_exit_2_fails() {
