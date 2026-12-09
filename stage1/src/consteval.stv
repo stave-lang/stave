@@ -678,6 +678,16 @@ impl Lay {
         self.met.push(true);
     }
 
+    pub fn truncate(&mut self, n: usize) {
+        self.row.truncate(n);
+        self.st.truncate(n);
+        self.size.truncate(n);
+        self.aln.truncate(n);
+        self.it.truncate(n);
+        self.sc.truncate(n);
+        self.met.truncate(n);
+    }
+
     pub fn pending(&self) -> usize {
         let mut n: usize = 0;
         for k in 0..self.st.len() {
@@ -720,6 +730,10 @@ pub struct Cx {
     pub stop: u32,
     // The `CV_HOLD` consts the evaluations demanded, in order.
     pub held: vec.Vec<u32>,
+    // While `rec_req`: the layout requests (`lay` rows) an evaluation met without a layout, in
+    // order; a const that holds a cycle demands what lowering their type arguments demands.
+    pub rec_req: bool,
+    pub held_req: vec.Vec<u32>,
     // Struct declaration fields (`fields_of`).
     pub sf_lo: vec.Vec<u32>,
     pub sf_n: vec.Vec<u32>,
@@ -4084,10 +4098,12 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                 continue;
                             }
                             cx.lay.add(cur as% u32, it, cx.sc);
+                            if cx.rec_req { cx.held_req.push((cx.lay.len() - 1) as% u32); }
                             ev.fail(CV_LAYOUT);
                             continue;
                         }
                         let st = cx.lay.st.as_slice()[r as usize];
+                        if cx.rec_req && st != CV_OK { cx.held_req.push(r); }
                         if st == CV_LAYOUT {
                             cx.lay.it.as_mut_slice()[r as usize] = it;
                             cx.lay.sc.as_mut_slice()[r as usize] = cx.sc;
