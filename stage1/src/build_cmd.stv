@@ -76,7 +76,9 @@ import ir.bytes;
 import ir.canon;
 import ir.model;
 import ir.print;
+import ir.types;
 import prims.ragged;
+import prims.search;
 import std.env;
 import std.idx;
 import std.io;
@@ -314,34 +316,104 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
 }
 
 // The source bytes `(file, lo, hi)` of decl k's node, as the type checker finds it (its item's
-// base plus its own offset); of a `const` or `static`, its whole item, since the checker's error
-// flag on its value also stands for an error at its type; None when it has none.
+// base plus its own offset); None when it has none.
 fn decl_bytes(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> Option<(u32, u32, u32)> {
     let it = if k < ds.item.len() then ds.item.as_slice()[k] else idx.NONE;
     let rel = if k < ds.node.len() then ds.node.as_slice()[k] else idx.NONE;
     if it == idx.NONE || rel == idx.NONE { return Option.None; }
     let g = tree.item_node.as_slice()[it as usize] as usize + rel as usize;
     if g >= tree.tok.len() { return Option.None; }
-    let mut t0 = tree.tok.as_slice()[g - tree.size.as_slice()[g] as usize];
-    let mut t1 = tree.tok_end.as_slice()[g];
-    let dk = ds.kind.as_slice()[k];
-    if dk == decls.DK_CONST || dk == decls.DK_STATIC {
-        // the item's root, its last node in postorder
-        let root = tree.item_node.as_slice()[it as usize + 1] as usize - 1;
-        t0 = tree.tok.as_slice()[root];
-        t1 = tree.tok_end.as_slice()[root];
-    }
+    let t0 = tree.tok.as_slice()[g - tree.size.as_slice()[g] as usize];
+    let t1 = tree.tok_end.as_slice()[g];
     if t1 <= t0 { return Option.None; }
     let (f, lo, _) = modules.tok_span(lx, set, toks, t0);
     let (_, s1, z1) = modules.tok_span(lx, set, toks, t1 - 1);
     return Option.Some((f, lo, s1 + z1));
 }
 
+// The declarations of each item, for `reaches_failed`: those of item I are
+// `decl[at[I]..at[I + 1]]`.
+struct Reach {
+    at: vec.Vec<u32>,
+    decl: vec.Vec<u32>,
+}
+
+impl Reach {
+    fn new(ds: &decls.Decls, n_items: usize) -> Reach {
+        let mut at = vec.Vec::<u32>.with_capacity(n_items + 1);
+        for _ in 0..n_items + 1 { at.push(0); }
+        for k in 0..ds.decls() {
+            let it = ds.item.as_slice()[k];
+            if it != idx.NONE && (it as usize) < n_items {
+                let n = at.as_slice()[it as usize + 1] + 1;
+                at.as_mut_slice()[it as usize + 1] = n;
+            }
+        }
+        for i in 0..n_items {
+            let n = at.as_slice()[i + 1] + at.as_slice()[i];
+            at.as_mut_slice()[i + 1] = n;
+        }
+        let mut fill = vec.Vec::<u32>.with_capacity(n_items);
+        for i in 0..n_items { fill.push(at.as_slice()[i]); }
+        let mut decl = vec.Vec::<u32>.with_capacity(ds.decls());
+        for _ in 0..ds.decls() { decl.push(idx.NONE); }
+        for k in 0..ds.decls() {
+            let it = ds.item.as_slice()[k];
+            if it == idx.NONE || (it as usize) >= n_items { continue; }
+            let f = fill.as_slice()[it as usize];
+            decl.as_mut_slice()[f as usize] = k as% u32;
+            fill.as_mut_slice()[it as usize] = f + 1;
+        }
+        return Reach.{ at: at, decl: decl };
+    }
+}
+
+// Whether decl k reaches a failed declaration other than itself: one the type checker marked bad,
+// or a const, static, type alias, or field whose type has an error. Reached are the items whose
+// declarations the names of k's item use (resolution rows), and theirs, transitively. The error
+// flag of a const or static also stands for such a declaration's error, which no diagnostic in
+// k's own source can be taken to word.
+fn reaches_failed(k: u32, rc: &Reach, c: &tc_rows.Typeck, ds: &decls.Decls, names: &resolve.Names, ty: &[u32]) -> bool {
+    let n_items = rc.at.len() - 1;
+    let start = ds.item.as_slice()[k as usize];
+    if start == idx.NONE || (start as usize) >= n_items { return true; }
+    let mut seen = vec.Vec::<bool>.with_capacity(n_items);
+    for _ in 0..n_items { seen.push(false); }
+    let mut work = vec.Vec::<u32>.new();
+    seen.as_mut_slice()[start as usize] = true;
+    work.push(start);
+    while work.len() > 0 {
+        let it = work.pop().unwrap();
+        for j in rc.at.as_slice()[it as usize]..rc.at.as_slice()[it as usize + 1] {
+            let r = rc.decl.as_slice()[j as usize];
+            if r == k { continue; }
+            if effects_ir.decl_has_error(c, r) { return true; }
+            let rk = ds.kind.as_slice()[r as usize];
+            let typed = rk == decls.DK_CONST || rk == decls.DK_STATIC || rk == decls.DK_TYPE_ALIAS || rk == decls.DK_FIELD;
+            if typed && ((r as usize) >= ty.len() || ty[r as usize] == types.ERR) { return true; }
+        }
+        let mut x = search.lower_bound(names.item.as_slice(), it);
+        while x < names.item.len() && names.item.as_slice()[x] == it {
+            let t = names.target.as_slice()[x];
+            if names.tag.as_slice()[x] == resolve.TAG_DECL && t != idx.NONE && (t as usize) < ds.decls() {
+                let ti = ds.item.as_slice()[t as usize];
+                if ti != idx.NONE && (ti as usize) < n_items && !seen.as_slice()[ti as usize] {
+                    seen.as_mut_slice()[ti as usize] = true;
+                    work.push(ti);
+                }
+            }
+            x = x + 1;
+        }
+    }
+    return false;
+}
+
 // Whether the type checker marked a body bad (`B_ERROR`) with no error diagnostic of rows in its
 // source: stage0 reports a code there stage1 does not word yet. A body stage0 leaves silent for
 // using an error declaration (an item dropped for a syntax error, a failed import) looks the
-// same, so it counts too, whatever other errors the run has.
-fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> bool {
+// same, so it counts too, whatever other errors the run has. A const or static counts too when
+// it reaches a failed declaration (`reaches_failed`): its flag may stand for that one's error.
+fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, names: &resolve.Names, ty: &[u32]) -> bool {
     let mut ef = vec.Vec::<u32>.new();
     let mut es = vec.Vec::<u32>.new();
     for k in 0..rows.len() {
@@ -350,6 +422,8 @@ fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &de
         ef.push(d.file.as_slice()[i]);
         es.push(d.start.as_slice()[i]);
     }
+    // built at the first const or static with an error
+    let mut reach = vec.Vec::<Reach>.new();
     for k in 0..c.fx.body.len() {
         if !effects_ir.decl_has_error(c, k as% u32) { continue; }
         match decl_bytes(k, ds, tree, lx, set, toks) {
@@ -362,6 +436,11 @@ fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &de
                 }
                 if !said { return true; }
             }
+        }
+        let dk = ds.kind.as_slice()[k];
+        if dk == decls.DK_CONST || dk == decls.DK_STATIC {
+            if reach.len() == 0 { reach.push(Reach.new(ds, tree.item_node.len() - 1)); }
+            if reaches_failed(k as% u32, &reach.as_slice()[0], c, ds, names, ty) { return true; }
         }
     }
     return false;
@@ -1049,7 +1128,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
-            if !borrow_unsolved && !mir_ice && ((body_err && unworded_body_error(&d, so_far.as_slice(), c, &ds, &tree, &lx, set, &toks)) || sig_gap) { typeck_gap = true; }
+            if !borrow_unsolved && !mir_ice && ((body_err && unworded_body_error(&d, so_far.as_slice(), c, &ds, &tree, &lx, set, &toks, &res, sg.cx.ty.as_slice())) || sig_gap) { typeck_gap = true; }
             let mut kn_opt: Option<lw_known.Known> = Option.None;
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err && !cg.capped {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);

@@ -522,6 +522,37 @@ test fn the_conformance_check_refuses_the_gaps_build_refuses() {
     debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, false, false, false, true, "", "match", true, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the command line exits 1 on its errors");
 }
 
+// A const or static whose flag may stand for an alias's error stage1 does not word (stage0:
+// E0904 at the alias): its own worded error, at its type, its name, or in its value, words only
+// itself, so the runner's check refuses.
+const ALIAS_HEAD: &str = "static M: usize = 1;\ntype A = [u8; M + size_of::<B>()];\ntype B = (u8, A);\n";
+const MAIN_ZERO: &str = "fn main() -> i32 {\n    return 0;\n}\n";
+
+test fn a_const_reaching_a_failed_declaration_is_a_gap() {
+    let tails = [
+        "static K: (usize, &u32) = (size_of::<A>(), &1u32);\n",
+        "static K: usize = size_of::<A>() + nope;\n",
+        "const K: usize = 1;\nconst K: usize = size_of::<A>();\n",
+        "const K: (usize, &u32) = (\n    size_of::<A>(),\n    &1u32,\n);\n",
+        "const K: usize = size_of::<A>();\n",
+    ];
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str("app");
+    cli.conformance = true;
+    for k in 0..tails.len() {
+        let mut src = string.String.from_str(ALIAS_HEAD);
+        src.push_str(tails[k]);
+        src.push_str(MAIN_ZERO);
+        let w = run_cli("app", false, "", "", src.as_str(), &cli);
+        let st = fmt_cmd.refused_stage(w.err.as_slice());
+        debug.assert(w.code == fmt_cmd.EXIT_USAGE && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck"), tails[k]);
+    }
+    // its own error and nothing failed it reaches: worded, judged in full
+    let own = "const N: usize = 4;\nconst K: u8 = 255 + 1;\nconst L: [u8; N] = [0u8; 4];\nfn main() -> i32 {\n    return 0;\n}\n";
+    let w = run_cli("app", false, "", "", own, &cli);
+    debug.assert(w.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(w.err.as_slice()).is_none() && test_kit.has(w.err.as_slice(), "E0203"), "a const's own worded error");
+}
+
 test fn with_errors_a_bad_body_without_its_diagnostic_is_still_a_gap() {
     // `twice` is bad with no diagnostic of its own; `main` has a worded error
     let hidden = "fn twice() -> u32 {\n    let a = [0u32; Option.Some(1usize)?];\n    return a[0];\n}\nfn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return twice() as% i32 - 2;\n}\n";
