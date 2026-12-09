@@ -485,6 +485,18 @@ test fn e0904_forms_and_cycles() {
     debug.assert(int_is(&o, &sg, "G", false, 7), "a const beside them keeps its value");
 }
 
+// A type length whose innermost node has no value and reports nothing (a generic unit variant
+// without arguments, `[]` on a value that is no array) is E0904 "outside the const-expr forms"
+// there.
+test fn length_without_a_value_is_outside_the_forms() {
+    let (_, _, d, msg) = eval_src("struct S { pub a: [u8; Option.None] }\nfn f(a: [u8; Option::<usize>.None[0]]) {}\nfn g(a: [u8; 5usize[0]]) {}\nfn main() -> i32 { return 0; }\n");
+    let mut n: usize = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 904 { n = n + 1; }
+    }
+    debug.assert(n == 3 && d.len() == 3 && test_kit.has(msg.as_slice(), "const-expr contains an expression outside the const-expr forms\n"), "one E0904 per length");
+}
+
 // The E0904 `cycle` rows of src, one message per line, and their count.
 fn cycle_rows(src: &str) -> (usize, vec.Vec<u8>) {
     let (_, _, d, _) = eval_src(src);

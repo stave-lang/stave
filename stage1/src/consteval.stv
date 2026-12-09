@@ -2943,7 +2943,7 @@ fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
     }
     if dk == decls.DK_VARIANT {
         let empty = vec.Vec::<u32>.new();
-        return plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, target, empty.as_slice(), want, targs, NONE as usize);
+        return plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, target, empty.as_slice(), want, targs, NONE as usize, n);
     }
     // an erroneous decl has its own error
     if dk == decls.DK_ERROR {
@@ -2956,8 +2956,8 @@ fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
 
 // The arguments of a generic ADT that neither the wanted type nor a turbofish decide (since
 // report r0 nothing reported): E0904 "an expression outside the const-expr forms" deferred at
-// the call or struct literal `at`, as stage0's evaluator leaves its innermost node without a
-// value; a unit variant (`at` NONE) just fails.
+// the call, struct literal, or unit variant path `at`, as stage0's evaluator leaves its innermost
+// node without a value (`at` NONE: it just fails).
 fn args_undecided(cx: &mut Cx, tree: &ast.Ast, ce: &CeCache, ev: &mut Ev, r0: usize, at: usize) {
     if ce.pend {
         ev.fail(CV_CE_EXPR);
@@ -2968,7 +2968,7 @@ fn args_undecided(cx: &mut Cx, tree: &ast.Ast, ce: &CeCache, ev: &mut Ev, r0: us
     }
 }
 
-fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, var_d: u32, args: &[u32], want: u32, targs: u32, at: usize) -> u32 {
+fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, var_d: u32, args: &[u32], want: u32, targs: u32, at: usize, unit: usize) -> u32 {
     let from_call = at != NONE as usize;
     let adt_d = ds.parent.as_slice()[var_d as usize];
     if adt_d == NONE || (adt_d as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[adt_d as usize] == NONE {
@@ -2996,7 +2996,7 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     let sc = cx.sc;
     let r0 = cx.rep.len();
     if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
-        args_undecided(cx, tree, ce, ev, r0, at);
+        args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit);
         return NONE;
     }
     let klo = ev.s_kids.len() as% u32;
@@ -3452,7 +3452,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 targs = NONE;
                 if ds.kind.as_slice()[d as usize] == decls.DK_VARIANT {
                     let s0 = ev.sub_node.len();
-                    let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, call_targs, g);
+                    let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, call_targs, g, NONE as usize);
                     if vt == NONE { return (NONE, 0, 0); }
                     if ev.sub_node.len() > s0 {
                         let last_s = ev.sub_node.len() - 1;
@@ -3541,7 +3541,13 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 if cur == NONE { return (NONE, 0, 0); }
             }
             if cx.tab.tag_of(cur) != types.TK_ARRAY {
-                ev.fail(CV_FAIL);
+                // a value of another type indexed: no value, nothing reported (stage0's
+                // evaluator leaves the chain as its innermost node without one)
+                if has_error(&cx.tab, cur) {
+                    ev.fail(CV_FAIL);
+                } else {
+                    ev.defer(cx, tree, EV_FORM, g, NONE, W_OUTSIDE);
+                }
                 return (NONE, 0, 0);
             }
             for y in ie - tree.size.as_slice()[ie] as usize..ie + 1 {
