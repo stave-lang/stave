@@ -108,6 +108,15 @@ pub fn ref_ty(x: &mb.In, mutable: bool, inner: u32) -> u32 {
     return x.sg.cx.tab.find(types.TK_REF, if mutable then 1u32 else 0u32, inner, none.as_slice());
 }
 
+// The type of the autoref of a receiver of type inner: `ref_ty`, but the error type when that
+// reference is taller than `types.MAX_HEIGHT` and the callee is a built-in method (stage0's
+// table makes it the error type; the checker made no such type, while a declared method's
+// `self` type past the limit is the checker's E0005 and its body an error).
+fn recv_ref_ty(x: &mb.In, mutable: bool, inner: u32, builtin: bool) -> u32 {
+    if builtin && mb_core.is_ty(inner) && x.sg.cx.tab.height.as_slice()[inner as usize] >= types.MAX_HEIGHT { return types.ERR; }
+    return ref_ty(x, mutable, inner);
+}
+
 // The type `[elem]` when the table has it, else NONE.
 pub fn slice_ty(x: &mb.In, elem: u32) -> u32 {
     if !mb_core.is_ty(elem) { return NONE; }
@@ -954,7 +963,8 @@ impl mb.Builder {
             }
             let r_sa = x.tree.tok.as_slice()[n];
             let r_sb = seg - 2;
-            let (res, act) = self.borrow_span(x, m, n, mutable, mutable, r_sa, r_sb);
+            let rty = recv_ref_ty(x, mutable, self.v_ty.as_slice()[self.v_tag.len() - 1], rk == tc_facts.T_BUILTIN);
+            let (res, act) = self.borrow_as(x, m, n, mutable, mutable, r_sa, r_sb, rty);
             if self.state == mir.S_UNKNOWN { return false; }
             let i = self.v_tag.len() - 1;
             if self.v_tag.as_slice()[i] != mb.V_PLACE {

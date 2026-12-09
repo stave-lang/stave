@@ -2,6 +2,7 @@
 // bodies reports them through `report`, so each command has the same rules. Output is sorted
 // later (`diag.Diags.order`), so the order of the calls does not show.
 import ast;
+import body_marks;
 import decls;
 import clauses;
 import diag;
@@ -23,7 +24,8 @@ import tc_gates;
 import tc_rows;
 import typedepth;
 
-// The checker's diagnostics into d: the names it rejects, its own rows, the lowering gates of
+// The checker's diagnostics into d: the names it rejects (and the bodies where stage0's checker
+// reports one an earlier stage of this one words: `body_marks`), its own rows, the lowering gates of
 // `target` (the target's name), `spawn` placement, `static mut` packages, `Sync` statics, the
 // bounds and view rule of steps, contract clauses, views given to `forget`, and the nesting of
 // body types.
@@ -31,6 +33,7 @@ import typedepth;
 // whether a contract clause has no answer (`clauses.check`).
 pub fn report(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, rows: &resdiag.Rows, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, target: &[u8]) -> (bool, bool) {
     c.fx.name_errors(rows, ds, t, tree);
+    body_marks.mark(c, sg, rows, ds, t, tree);
     diag_tc.typeck_diags(d, c, sg, ds, md, nm, lx, set, t, tree);
     tc_gates.diags(d, c, sg, ds, nm, lx, set, t, target);
     spawn_scope.check(d, c, sg, ds, lx, set, t, tree);
