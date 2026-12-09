@@ -747,17 +747,27 @@ fn has_cycle_error(g: &cg_meta_st.RankGraph, ds: &decls.Decls) -> bool {
     return false;
 }
 
-// Runs module-wide lock-rank checking over pre-scanned `lp` (`mir_locks.scan_program`); true when
-// a diagnostic was left out for a note at a site not known (`ranks_diag.site_lost`).
-pub fn check_locks(d: &mut diag.Diags, lp: &mir_locks.LockProg, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> bool {
+// What a rank check left out: nothing, a diagnostic for a note at a site not known
+// (`ranks_diag.site_lost`), or every answer (its graph cut at the node budget).
+pub const LOST_NONE: u8 = 0;
+pub const LOST_SITE: u8 = 1;
+pub const LOST_BUDGET: u8 = 2;
+
+// Why a rank check whose graph was cut at the node budget has no answer.
+pub const BUDGET_CUT: &str = "the lock-rank graph is not whole: past its node budget";
+
+// Runs module-wide lock-rank checking over pre-scanned `lp` (`mir_locks.scan_program`); what it
+// left out (`LOST_*`).
+pub fn check_locks(d: &mut diag.Diags, lp: &mir_locks.LockProg, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> u8 {
     let g = cg_meta.build(sg, ds, fl, md, nm, t, cut, tree, tc, bk, x86);
-    if has_cycle_error(&g, ds) { return false; }
-    return check_with(d, lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk);
+    if g.ag.capped { return LOST_BUDGET; }
+    if has_cycle_error(&g, ds) { return LOST_NONE; }
+    return if check_with(d, lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk) then LOST_SITE else LOST_NONE;
 }
 
 // Runs whole-program lock-rank checking over built MIR (`m`, `dg`) and borrow-checker `bk`/`ek`;
-// true as `check_locks`.
-pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, ek: &bkinds_ext.ExtKinds, m: &mir.Mir, dg: &mir_ext.MirDiag, x86: bool) -> bool {
+// what it left out, as `check_locks`.
+pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, ek: &bkinds_ext.ExtKinds, m: &mir.Mir, dg: &mir_ext.MirDiag, x86: bool) -> u8 {
     let kt = known_guard(fl, md, ds, nm);
     let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, kt);
     return check_locks(d, &lp, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk, x86);
