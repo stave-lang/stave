@@ -1118,3 +1118,19 @@ test fn fn_value_feature_drop_is_e0707() {
     debug.assert(occurrences(ms, "`fn(usize) needs(avx2)` cannot be used as `fn(usize) needs(fma)`: its required features would be dropped\n") == 1, "avx2 -> fma");
     debug.assert(occurrences(ms, "`fn(usize) needs(avx512f)` cannot be used as `fn(usize) needs(avx2)`: its required features would be dropped\n") == 1, "avx512f -> avx2");
 }
+
+test fn aligned_access_slices() {
+    let (d, tc) = check("fn f(s: &[f32], t: &[f32 align 8], u: &mut [f32 align 16], w: &mut [f32], q: &[u32 align 16], r: &[f32 align 32]) {\n    let a = f32x4.load_aligned(s, 0);\n    let b = f32x4.load_aligned(t, 0);\n    let c = f32x4.load_aligned(u, 0);\n    let e = f32x4.load_aligned(r, 0);\n    c.store_aligned(u, 0);\n    c.store_aligned(w, 4);\n    c.store_stream(w, 0);\n    c.store_aligned(r, 0);\n    let g = f32x4.load_aligned(q, 0);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "aligned access needs a slice aligned to 16 bytes, found `&[f32]`\n") == 1, "a slice without an alignment");
+    debug.assert(occurrences(ms, "aligned access needs a slice aligned to 16 bytes, found `&[f32 align 8]`\n") == 1, "an alignment below the vector's bytes");
+    debug.assert(occurrences(ms, "aligned access needs a slice aligned to 16 bytes, found `&mut [f32]`\n") == 2, "a store and a streaming store");
+    debug.assert(d.len() == 6, "four E0606 and two E0201: a shared slice to a store, another lane type");
+    let mut n606: usize = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 606 { n606 = n606 + 1; }
+    }
+    debug.assert(n606 == 4, "E0606 at the slice argument only");
+    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+}

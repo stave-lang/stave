@@ -1018,10 +1018,10 @@ impl Typeck {
             }
             let want = self.bt.param(tab, callee, c, j);
             if kd == tc_builtins.A_ALIGNED {
-                // E0606 or a mismatch (later stages'): the call's value is its return type; a
-                // `&mut` one is reborrowed
+                // the call's value is its return type, whatever the argument; a `&mut` one taken
+                // is reborrowed
                 let v = self.force_at(a);
-                if is_mut_ref(tab, v) { self.fx.reborrow(a); }
+                if self.aligned_arg(tab, a, v, want) && is_mut_ref(tab, v) { self.fx.reborrow(a); }
                 continue;
             }
             if kd == tc_builtins.A_INDEX {
@@ -1048,6 +1048,25 @@ impl Typeck {
             return self.mask_select(tab, c, x, y, self.base + ks[0] as usize, self.base + ks[1] as usize);
         }
         return self.bt.ret(tab, callee, c);
+    }
+
+    // The slice argument at row a, of type v, of an aligned load or store whose least slice is
+    // want (`&[lane align bytes]`, `&mut` for a store): a slice of the lane type aligned below
+    // bytes is E0606 (a = v, b = bytes), any other type than such a slice E0201; whether it is
+    // taken. A value of the error type, or not decided, is not checked.
+    fn aligned_arg(&mut self, tab: &types.Table, a: usize, v: u32, want: u32) -> bool {
+        if tab.has_err(v) || tab.has_err(want) { return false; }
+        let ws = tab.b_of(want);
+        if tab.tag_of(v) == types.TK_REF && (tab.a_of(v) == 1 || tab.a_of(want) == 0) {
+            let s = tab.b_of(v);
+            if tab.tag_of(s) == types.TK_SLICE && tab.a_of(s) == tab.a_of(ws) {
+                if tab.b_of(s) >= tab.b_of(ws) { return true; }
+                self.report(606, 0, a as% u32, v, tab.b_of(ws), NONE);
+                return false;
+            }
+        }
+        self.mismatch(a, v, want, NONE);
+        return false;
     }
 
     // The context of argument j of the call of a built-in at `Args` row r (its callee in `acc`,
