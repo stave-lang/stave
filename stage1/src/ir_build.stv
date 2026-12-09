@@ -12,6 +12,7 @@
 // target or op, 3 internal compiler error (witness/audit/verifier bug, unbuilt lowering,
 // codegen/link failure).
 import fmt_cmd;
+import lw;
 import lw_stack;
 import paths;
 import text;
@@ -241,15 +242,13 @@ pub fn promote_and_opt(
     if release { m.mode = model.MODE_RELEASE; }
     canon.canon(m);
     let lir_txt = print.print(&*m);
-    // A lowered module the verifier rejects is refused, not built: the program counts as one
-    // stage1 does not lower yet, whether a front-end check it lacks let the program through or
-    // lowering itself is wrong.
+    // A lowered module the verifier rejects is refused, not built (`lw.VERIFY_STAGE`).
     let lre = load.load_no_audit(lir_txt.as_slice());
     if !lre.ok() {
         let mut why = vec.Vec::<u8>.new();
         bytes.push_str(&mut why, "IR verifier: ");
         why.extend_from_slice(lre.errs.msg.row(0));
-        fmt_cmd.push_refusal(err, "lower", why.as_slice());
+        fmt_cmd.push_refusal(err, lw.VERIFY_STAGE, why.as_slice());
         return EXIT_USAGE;
     }
     if want_lir { *lir_out = Option.Some(lir_txt); }

@@ -505,8 +505,11 @@ pub fn run() -> i32 {
         let _ = io.write_all(2, shown.as_slice());
         return fmt_cmd.EXIT_USER;
     }
+    // the checker did not run: refused as `build` refuses it
     if !sigs_ok {
-        io.eprint("stage1: not supported: a signature needs a const form stage1 does not evaluate\n");
+        let mut line = vec.Vec::<u8>.new();
+        fmt_cmd.push_refusal(&mut line, "sigs", mem.str_bytes(fmt_cmd.SIGS_REFUSAL));
+        let _ = io.write_all(2, line.as_slice());
         return fmt_cmd.EXIT_USAGE;
     }
     match &tc {

@@ -28,6 +28,7 @@ import items;
 import kinds;
 import lex;
 import loops_cmd;
+import lw;
 import manifest;
 import mb;
 import modules;
@@ -47,6 +48,7 @@ import ir.bytes;
 import std.cpu;
 import std.env;
 import std.io;
+import std.mem;
 import std.num;
 import std.string;
 import std.vec;
@@ -340,8 +342,11 @@ pub fn run() -> i32 {
         let _ = io.write_all(2, shown.as_slice());
         return fmt_cmd.EXIT_USER;
     }
+    // no report without the checker: refused as `build` refuses it
     if out_rep.is_none() {
-        io.eprint("stage1: not supported: const evaluation\n");
+        let mut line = vec.Vec::<u8>.new();
+        fmt_cmd.push_refusal(&mut line, "sigs", mem.str_bytes(fmt_cmd.SIGS_REFUSAL));
+        let _ = io.write_all(2, line.as_slice());
         return fmt_cmd.EXIT_USAGE;
     }
     let outc = out_rep.unwrap();
@@ -350,8 +355,9 @@ pub fn run() -> i32 {
         return fmt_cmd.internal_error(f"lowering: {m}");
     }
     if outc.status != dup.REP_OK {
-        let m = text.string_of(outc.msg.as_slice());
-        io.eprint(f"stage1: not supported: {m}\n");
+        let mut line = vec.Vec::<u8>.new();
+        fmt_cmd.push_refusal(&mut line, lw.why_stage(outc.why), outc.msg.as_slice());
+        let _ = io.write_all(2, line.as_slice());
         return fmt_cmd.EXIT_USAGE;
     }
     if a.has_write_baseline {

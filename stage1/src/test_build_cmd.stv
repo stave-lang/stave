@@ -206,7 +206,7 @@ test fn refuses_non_x86_lib_invalid_default_out_and_extern_c() {
     // no diagnostic for yet.
     let gap_src = "const K: usize = size_of::<[u8; size_of::<[u8; K]>()]>();\nfn main() -> i32 {\n    return 0;\n}\n";
     let gap_c = run_pkg("app", false, "", gap_src, false, false, "x86_64-linux", Option.None, build_cmd.D_LIR, false);
-    debug.assert(gap_c.code == fmt_cmd.EXIT_OK && gap_c.lir.is_none(), "check of an undiagnosed body error lowers nothing and exits 0");
+    debug.assert(gap_c.code == fmt_cmd.EXIT_USAGE && gap_c.lir.is_none() && test_kit.has(gap_c.err.as_slice(), "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n"), "check of an undiagnosed body error lowers nothing and refuses");
     let gap_b = run_pkg("app", false, "", gap_src, true, false, "x86_64-linux", Option.None, 0, false);
     debug.assert(gap_b.code == fmt_cmd.EXIT_USAGE && !gap_b.has_elf && test_kit.has(gap_b.err.as_slice(), "`typeck` is not implemented yet"), "build of an undiagnosed body error refuses with exit 2");
 }
@@ -335,43 +335,60 @@ test fn release_roots_status_precedence_and_dump_errors() {
     let none = build_cmd.Short.new();
     let mut rec_short = build_cmd.Short.new();
     rec_short.add("recursion", mem.str_bytes("a call cycle"));
-    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, true, false, false, "tmp", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, true, false, true, false, false, "tmp", "", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_BUG, "mir S_INTERNAL exits 3 even with user errors");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, true, false, "nested", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, true, false, "nested", "", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNSUPPORTED exits 2 on check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_OK, "mir S_UNKNOWN stays 0 on check");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "stage1: `mir` is not implemented yet for this program: match\n"), "mir S_UNKNOWN exits 2 on check too");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, false, "", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
+    debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, false, false, "", "", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, false, "", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, false, false, "", "", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "ir", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "dump `ir`: the run stopped before its stage"), "unmasked NotRun exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, false, "", "", false, &rec_short, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error stage0 reports and this run does not word: check exits 2");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, false, false, "", "", false, &rec_short, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error stage0 reports and this run does not word: check exits 2");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, false, "", "", false, &rec_short, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "the same on build");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, false, false, "", "", false, &rec_short, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "the same on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, false, "", "", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, true, false, false, false, false, "", "", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the recursion error worded: exit 1, no refusal");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, false, "", "", false, &rec_short, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error not worded next to a printed error: refused all the same");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, true, false, false, false, false, "", "", false, &rec_short, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`recursion` is not implemented yet"), "a recursion error not worded next to a printed error: refused all the same");
     eb.clear();
     let mut two = build_cmd.Short.new();
-    two.add("lower", mem.str_bytes("the call graph is not whole: a call whose callee is not resolved"));
+    two.add("lower", mem.str_bytes("a lock-rank path"));
     two.add("inherited", mem.str_bytes("a call"));
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, false, false, false, false, "", "", false, &two, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "stage1: `lower` is not implemented yet for this program: the call graph is not whole") && !test_kit.has(eb.as_slice(), "`inherited`"), "several reasons: the first found is said, once");
-    // the runner: the reason naming the earliest stage, of `Short` and the refusals after it
+    // every command: the reason naming the earliest stage, of `Short` and the refusals after it
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, false, "", "", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `inherited` is not implemented yet for this program: a call\n"), "several reasons: the earliest stage is said, once");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, false, "", "", false, &two, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "inherited") && !test_kit.has(eb.as_slice(), "`lower`"), "runner: `inherited` before `lower`");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, false, "", "", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "inherited") && !test_kit.has(eb.as_slice(), "`lower`"), "runner: `inherited` before `lower`");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, false, "", "", true, &two, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "typeck") && !test_kit.has(eb.as_slice(), "`inherited`"), "runner: a typeck gap before a later `Short` reason");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, false, "", "", true, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "typeck") && !test_kit.has(eb.as_slice(), "`inherited`"), "runner: a typeck gap before a later `Short` reason");
+    eb.clear();
+    let mut tie = build_cmd.Short.new();
+    tie.add("typeck", mem.str_bytes("a call whose callee is not resolved"));
+    tie.add("inherited", mem.str_bytes("a call"));
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, false, false, "", "", false, &tie, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`typeck` is not implemented yet for this program: a call whose callee") && !test_kit.has(eb.as_slice(), "`inherited`"), "a tie of `Short` reasons: the first found");
+    eb.clear();
+    // `inherited` next to a body MIR building did not judge: borrowck's codes are not final either
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, true, "", "type", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `typeck` is not implemented yet for this program: a call\n"), "runner: `inherited` beside `mir` said as `typeck`");
     eb.clear();
     let mut lower_only = build_cmd.Short.new();
     lower_only.add("lower", mem.str_bytes("a cut graph"));
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, true, "", "w", false, &lower_only, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "mir"), "runner: `mir` before `lower`");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, true, "", "w", false, &lower_only, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "mir"), "runner: `mir` before `lower`");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, false, "", "", false, &lower_only, lw.S_REFUSED, mem.str_bytes("a call"), 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "a cut graph") && !test_kit.has(eb.as_slice(), "a call"), "runner: a `lower` tie goes to the reason found first");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, false, "", "", false, &lower_only, lw.S_REFUSED, "lower", mem.str_bytes("a call"), 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "a cut graph") && !test_kit.has(eb.as_slice(), "a call"), "runner: a `lower` tie goes to the reason found first");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, false, false, false, false, "", "", true, &two, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "lower"), "the command line: the first `Short` reason");
+    // the command line with worded errors leaves a body's gap to them, not `Short`'s reasons
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, false, "", "", true, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "inherited"), "the command line with errors: `Short`'s reason");
+    eb.clear();
+    // E0108 alone: every gap refuses past it
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, false, false, "", "", true, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "typeck"), "E0108 alone: the body's gap refuses");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, false, true, "", "for", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `mir` is not implemented yet for this program: for\n"), "E0108 alone: the mir gap refuses");
+    eb.clear();
+    // a refused report or lowered program is said after worded errors, with exit 2
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, false, "", "", false, &none, lw.S_REFUSED, "effects", mem.str_bytes("the call graph is not whole"), 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `effects` is not implemented yet for this program: the call graph is not whole\n"), "a refused report after errors: exit 2");
 }
 
 // A cycle through a fn value made by another fn, on an unmarked fn: stage0 reports E1402.
@@ -502,14 +519,15 @@ test fn ir_emit_refuses_as_build_and_prints_nothing() {
     debug.assert(lib.code == fmt_cmd.EXIT_USAGE && !lib.has_elf && test_kit.has(lib.err.as_slice(), "building a library"), "library root: exit 2");
 }
 
-test fn the_conformance_check_refuses_the_gaps_build_refuses() {
+test fn check_refuses_the_gaps_build_refuses() {
     // a const cycle through a `size_of` nested in a layout argument: stage1 marks the
     // initializer bad without a diagnostic yet
     let src = "const K: usize = size_of::<[u8; size_of::<[u8; K]>()]>();\nfn main() -> i32 { return 0; }\n";
     let mut cli = build_cmd.Cli.defaults(false);
     cli.root = string.String.from_str("app");
     let plain = run_cli("app", false, "", "", src, &cli);
-    debug.assert(plain.code == fmt_cmd.EXIT_OK, "check reports the diagnostics it has");
+    let sp = fmt_cmd.refused_stage(plain.err.as_slice());
+    debug.assert(plain.code == fmt_cmd.EXIT_USAGE && sp.is_some() && text.eq_str(sp.unwrap().as_bytes(), "typeck"), "check refuses as build does: never exit 0");
     cli.conformance = true;
     let conf = run_cli("app", false, "", "", src, &cli);
     let st = fmt_cmd.refused_stage(conf.err.as_slice());
@@ -517,11 +535,11 @@ test fn the_conformance_check_refuses_the_gaps_build_refuses() {
     let empty_u8: [u8; 0] = [];
     let none = build_cmd.Short.new();
     let mut eb = vec.Vec::<u8>.new();
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "mir"), "mir S_UNKNOWN: the runner's check refuses");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "mir"), "mir S_UNKNOWN: the runner's check refuses");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, true, "", "match", true, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "typeck"), "with errors an unworded bad body still refuses the runner's check");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, true, "", "match", true, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "typeck"), "with errors an unworded bad body still refuses the runner's check");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, false, false, false, true, "", "match", true, &none, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the command line exits 1 on its errors");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, true, "", "match", true, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the command line exits 1 on its errors");
 }
 
 // A const or static whose flag may stand for an alias's error stage1 does not word (stage0:
@@ -601,19 +619,19 @@ test fn with_errors_the_runner_still_refuses_every_gap() {
     let mut rec_short = build_cmd.Short.new();
     rec_short.add("recursion", mem.str_bytes("a call cycle"));
     let mut e0 = vec.Vec::<u8>.new();
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, false, "", "", false, &rec_short, lw.S_OK, &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e0) == fmt_cmd.EXIT_USAGE && test_kit.has(e0.as_slice(), "`recursion`"), "recursion gap with errors");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, false, "", "", false, &rec_short, lw.S_OK, "lower", &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e0) == fmt_cmd.EXIT_USAGE && test_kit.has(e0.as_slice(), "`recursion`"), "recursion gap with errors");
     let mut e = vec.Vec::<u8>.new();
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, true, "", "w", false, &none, lw.S_OK, &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e) == fmt_cmd.EXIT_USAGE && test_kit.has(e.as_slice(), "`mir`"), "mir gap with errors");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, true, "", "w", false, &none, lw.S_OK, "lower", &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e) == fmt_cmd.EXIT_USAGE && test_kit.has(e.as_slice(), "`mir`"), "mir gap with errors");
     let mut e2 = vec.Vec::<u8>.new();
-    debug.assert(build_cmd.resolve_status(false, true, false, false, false, true, false, false, false, false, "", "", false, &none, lw.S_OK, &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e2) == fmt_cmd.EXIT_USAGE && test_kit.has(e2.as_slice(), "`sigs`"), "sigs gap with errors");
+    debug.assert(build_cmd.resolve_status(false, true, false, false, false, true, true, false, false, false, false, "", "", false, &none, lw.S_OK, "lower", &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e2) == fmt_cmd.EXIT_USAGE && test_kit.has(e2.as_slice(), "`sigs`"), "sigs gap with errors");
     let mut e3 = vec.Vec::<u8>.new();
-    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, true, "", "w", true, &none, lw.S_OK, &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e3) == fmt_cmd.EXIT_USER && e3.len() == 0, "the command line: exit 1, no refusal");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, true, false, false, false, true, "", "w", true, &none, lw.S_OK, "lower", &empty_u8, fmt_cmd.EXIT_OK, &empty_u8, "", &mut e3) == fmt_cmd.EXIT_USER && e3.len() == 0, "the command line: exit 1, no refusal");
 }
 
 test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {
     // a size past u64 that stage1's front end lets through: the IR verifier rejects the type
     let src = "fn local<const N: usize>() -> u64 {\n    let a = [1u64; N];\n    return a[0];\n}\n\nfn main() -> i32 {\n    return local::<4611686018427387904>() as% i32;\n}\n";
-    let want = "stage1: `lower` is not implemented yet for this program: IR verifier: ";
+    let want = "stage1: `typeck` is not implemented yet for this program: IR verifier: ";
     let e = emit_pkg(src, "", false, false, "x86_64-linux", 0);
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && !e.has_elf && e.elf.len() == 0 && test_kit.has(e.err.as_slice(), want), "ir emit: exit 2, the not-lowered line, no text");
     let b = run_with("app", false, "", "", src, true, false, false, "x86_64-linux", Option.None, 0, "", false);
@@ -828,19 +846,17 @@ fn times(b: &[u8], w: &str) -> usize {
 
 test fn the_clause_and_cut_reasons_are_said_once_after_the_errors() {
     // a clause calling a generic with an argument of no type: an error, and a clause with no
-    // answer; beside it, a graph cut at stage0's limits. Each command prints the error, then the
-    // first reason the run found, once: the clause's, found before the graph is built
+    // answer; beside it, an instance past stage0's depth. Each command prints the errors, then the
+    // clause's reason, once
     let clause_src = "fn id<T: Copy>(x: T) -> T { return x; }\nfn f(n: u32) -> u32 requires(id(nope) > 0u32) { return n; }\nfn main() {\n    let r = f(1u32);\n}\n";
     let both_src = "fn id<T: Copy>(x: T) -> T { return x; }\nfn f(n: u32) -> u32 requires(id(nope) > 0u32) { return n; }\nfn g<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return g((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u32) + g(1u8, 3u32);\n}\n";
-    let cut_src = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
     let clause_line = "stage1: `typeck` is not implemented yet for this program: a contract clause stage0 may reject, without its diagnostic\n";
-    let cut_line = "stage1: `lower` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits\n";
-    for k in 0u32..6u32 {
-        let (src, code, line) = if k < 2u32 then (clause_src, "error[E0101]", clause_line) else if k < 4u32 then (both_src, "error[E0101]", clause_line) else (cut_src, "error[E0201]", cut_line);
+    for k in 0u32..4u32 {
+        let src = if k < 2u32 then clause_src else both_src;
         let r = run_disk(src, k % 2u32 == 1u32);
         let err = r.err.as_slice();
         debug.assert(r.code == fmt_cmd.EXIT_USAGE && r.effects.is_none(), "refused: exit 2, no report");
-        debug.assert(times(err, code) == 1 && text.ends_with(err, mem.str_bytes(line)), "the error printed, the reason said after it");
+        debug.assert(times(err, "error[E0101]") == 1 && text.ends_with(err, mem.str_bytes(clause_line)), "the error printed, the reason said after it");
         debug.assert(times(err, "stage1: ") == 1, "one reason, once");
     }
 }
@@ -1010,14 +1026,26 @@ test fn a_hole_without_display_is_reported() {
     debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none(), "effects: E0208, no report");
 }
 
+test fn an_unresolved_call_refuses_check() {
+    // dispatch arms naming fns with bodies: the dispatch call has no callee, so the graph gives
+    // no answer; the refusal follows the errors, on every command
+    let line = "stage1: `typeck` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved\n";
+    for k in 0u32..3u32 {
+        let r = run_root_in("tests/conformance/dispatch/neg_dispatch_arm_dispatch.stv", k == 1u32, k == 2u32);
+        let err = r.err.as_slice();
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && test_kit.has(err, "error[E0705]") && text.ends_with(err, mem.str_bytes(line)) && times(err, "stage1: ") == 1, "check, build, effects: the errors, then the one refusal, exit 2");
+    }
+}
+
 test fn a_refused_report_follows_the_errors() {
-    // a user generic type: no report; the deny clause's error is still found and keeps exit 1
+    // a user generic type: no report; the deny clause's error is still found, the refusal said
+    // after it with exit 2
     let src = "import std.vec;\nstruct Bag<T> { items: vec.Vec<T> }\nimpl<T> Bag<T> {\n    fn new() -> Bag<T> { return Bag::<T>.{ items: vec.Vec::<T>.new() }; }\n    fn put(&mut self, x: T) { self.items.push(x); }\n}\nfn fill() without(alloc) {\n    let mut a = Bag::<u32>.new();\n    a.put(1u32);\n}\nfn main() { fill(); }\n";
     let e = run_disk(src, true);
     let b = e.err.as_slice();
     let at_err = end_of(b, "error[E1401]");
-    let at_line = end_of(b, "stage1: `lower` is not implemented yet for this program: the call graph is not whole: a user generic type, impl, or method\n");
-    debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none(), "E1401 keeps exit 1, no report");
+    let at_line = end_of(b, "stage1: `effects` is not implemented yet for this program: the call graph is not whole: a user generic type, impl, or method\n");
+    debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none(), "a refusal: exit 2 next to the E1401, no report");
     debug.assert(at_err < b.len() && at_line == b.len() && at_err < at_line, "the refusal line follows the errors, last");
 }
 
@@ -1202,6 +1230,15 @@ test fn contract_operands_allowed_build() {
     }
 }
 
+// Whether err's refusal names a stage that ranks with `typeck`: the inherited-feature check's
+// reason, or the body it marks bad without a diagnostic, said first on a tie.
+fn typeck_ranked(err: &[u8]) -> bool {
+    return match fmt_cmd.refused_stage(err) {
+        Option.Some(st) => fmt_cmd.final_below(st.as_bytes()) == fmt_cmd.ST_TYPECK,
+        Option.None => false,
+    };
+}
+
 // Where stage0 rejects by a diagnostic stage1 does not word (a caller whose error state is not
 // known: a `requires` clause, a fn type with `needs` written in the body; a value the body holds
 // wider than its features), the program is refused, never built.
@@ -1212,7 +1249,7 @@ test fn inherited_refused_where_not_worded() {
     let srcs = [req.as_str(), fnty.as_str(), held];
     for i in 0..6usize {
         let r = run_disk_as(srcs[i / 2], false, true, i % 2 == 1);
-        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && test_kit.has(r.err.as_slice(), "`inherited` is not implemented yet"), "refused with exit 2, no ELF");
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && !r.has_elf && typeck_ranked(r.err.as_slice()), "refused with exit 2, no ELF");
     }
 }
 
