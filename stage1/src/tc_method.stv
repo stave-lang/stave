@@ -28,7 +28,7 @@ import intern;
 import sigs;
 import tc_builtins;
 import tc_rows;
-import tc_silent;
+import tc_facts;
 import tc_traits;
 import traits;
 import ir.types;
@@ -569,14 +569,15 @@ impl tc_rows.Typeck {
     // E0208 at name token seg for a method call on a value of type recv no impl or built-in
     // supplies, as stage0 words it after its lookup: E0414 instead when an impl the `view` rule
     // alone refused has the method (`refused_view`; the call is of the error type either way);
-    // none when that is not decided (the body is stage0's), when an impl with the method may
-    // apply at a level but for the `view` rule, or when an answer is not given yet; case `dependency` when a trait impl of a package the caller sees but that takes no part
-    // in the call has it and applies at a level (none when two packages do: stage0 names the first
-    // of its impl lists); `scalar-order` for `max` / `min` on an int or float; else the base.
+    // none when that or an impl's answer is not decided, or when two packages' trait impls apply
+    // (stage0 names the first of its impl lists): the check is open (`O_LOOKUP`); case
+    // `dependency` when a trait impl of a package the caller sees but that takes no part in the
+    // call has it and applies at a level; `scalar-order` for `max` / `min` on an int or float;
+    // else the base.
     fn absent_call(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, recv: u32, seg: u32, n: u32) {
         let s = nm.tok_str.as_slice()[seg as usize];
         let rv = self.refused_view(sg, ds, recv, s, seg, seg, n, NONE, NONE);
-        if rv == RV_OPEN { self.stage0_only(); }
+        if rv == RV_OPEN { self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP); }
         if rv != RV_NONE { return; }
         let e = self.tq.env_of(sg, self.sc);
         let caller = if self.module == NONE then NONE else self.tq.tr.pk.mod_pkg.as_slice()[self.module as usize];
@@ -584,7 +585,6 @@ impl tc_rows.Typeck {
         let mut dep = NONE;
         let mut c = recv;
         loop {
-            let vw = self.tq.tr.holds_view(&sg.cx.tab, e, c);
             // the impls with the method that may be at level c: those of its struct or enum head
             // (inherent, then trait impls), then those without one
             let mut ms = vec.Vec::<u32>.new();
@@ -612,10 +612,9 @@ impl tc_rows.Typeck {
                 let st = sg.cx.ty.as_slice()[imp as usize];
                 if st == NONE { unsure = true; }
                 if st == NONE || st == ERR { continue; }
-                let gl = sg.cx.gens.lo.as_slice();
-                let generic = gl[imp as usize + 1] != gl[imp as usize];
+                // an impl the `view` rule refuses is `refused_view`'s, decided above
                 let a = self.tq.applies(sg, e, imp, c);
-                if a == tc_traits.A_WAIT || self.tq.tr.view_refused || (a == tc_traits.A_NO && generic && vw) { unsure = true; }
+                if a == tc_traits.A_WAIT { unsure = true; }
                 if a != tc_traits.A_YES || !self.trait_impl(imp) { continue; }
                 let p = traits.decl_pkg(ds, self.tq.tr.pk.mod_pkg.as_slice(), imp);
                 let tp = self.takes_part(ds, imp, owner);
@@ -627,7 +626,10 @@ impl tc_rows.Typeck {
             if sg.cx.tab.tag_of(c) != types.TK_REF { break; }
             c = sg.cx.tab.b_of(c);
         }
-        if unsure { return; }
+        if unsure {
+            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+            return;
+        }
         if dep != NONE {
             self.report_span(208, tc_rows.C_DEPENDENCY, seg, seg, n, recv, dep, NONE);
             return;
@@ -647,12 +649,12 @@ impl tc_rows.Typeck {
     // through its references, the impls with a method s whose head is the level's in item order,
     // then those without a head in item order; the first that applies once the `view` rule is
     // passed over decides. When that rule refused it, each of its params without `view` bound to
-    // a view is E0414 at tokens lo..=hi (NONE: node row n's span; hb != NONE: an f-string hole's
-    // bytes hb..hx, `C_HOLE_FMT`): `RV_HIT`. When it applies as it is, or none does: `RV_NONE`.
-    // `RV_OPEN`: an answer not given yet, an impl whose self type is not built, a refused param
-    // with a `Flat` bound (stage0's E1407 there), or a matched impl that fails a bound at a level
-    // holding a view (stage0 asks its bounds with views allowed throughout, which this stage does
-    // not).
+    // a view (and without a `Flat` bound, which then holds it) is E0414 at tokens lo..=hi (NONE:
+    // node row n's span; hb != NONE: an f-string hole's bytes hb..hx, `C_HOLE_FMT`): `RV_HIT`.
+    // When it applies as it is, none does, or it has no such param: `RV_NONE` (stage0 goes on).
+    // `RV_OPEN`: an answer not given yet, an impl whose self type is not built, or a matched impl
+    // that fails a bound `view_bounds` says may hold with views allowed inside it (stage0 asks so;
+    // this stage does not).
     pub fn refused_view(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, recv: u32, s: u32, lo: u32, hi: u32, n: u32, hb: u32, hx: u32) -> u8 {
         let e = self.tq.env_of(sg, self.sc);
         let mut imps = vec.Vec::<u32>.new();
@@ -661,7 +663,6 @@ impl tc_rows.Typeck {
             if c == NONE || c == tc_rows.UNK || tc_rows.is_lit(c) { return RV_OPEN; }
             if c == ERR { return RV_NONE; }
             self.view_cands(sg, ds, c, s, &mut imps);
-            let vw = self.tq.tr.holds_view(&sg.cx.tab, e, c);
             for j in 0..imps.len() {
                 let imp = imps.as_slice()[j];
                 let st = sg.cx.ty.as_slice()[imp as usize];
@@ -673,7 +674,7 @@ impl tc_rows.Typeck {
                     if !self.tq.tr.view_refused { return RV_NONE; }
                     return self.view_rows(sg, e, imp, lo, hi, n, hb, hx);
                 }
-                if self.tq.tr.matched && vw { return RV_OPEN; }
+                if self.tq.tr.matched && self.view_bounds(sg, e, imp) { return RV_OPEN; }
             }
             if sg.cx.tab.tag_of(c) != types.TK_REF { return RV_NONE; }
             c = sg.cx.tab.b_of(c);
@@ -720,6 +721,47 @@ impl tc_rows.Typeck {
         }
     }
 
+    // Whether a bound of impl imp, its arguments in `tq.qargs`, may be answered otherwise with
+    // the `view` rule passed over inside it (an impl it reaches refused for a view): one on a type
+    // holding a view, or with trait arguments, but `Flat` and `Frozen` (derived from the type, no
+    // impl takes part) and `Copy` of a type whose views are only references, fn types, and
+    // generic params (each Copy or not by itself or its bounds).
+    fn view_bounds(&mut self, sg: &sigs.Sigs, e: u32, imp: u32) -> bool {
+        let glo = sg.cx.gens.lo.as_slice()[imp as usize] as usize;
+        let ghi = sg.cx.gens.lo.as_slice()[imp as usize + 1] as usize;
+        let lang_copy = self.tq.tr.lang.copy_tr;
+        let mut st = vec.Vec::<u32>.new();
+        let mut kids = vec.Vec::<u32>.new();
+        for gp in glo..ghi {
+            let k = gp - glo;
+            if 3 * k + 1 >= self.tq.qargs.len() || self.tq.qargs.as_slice()[3 * k] != types.GA_TYPE { continue; }
+            let a = self.tq.qargs.as_slice()[3 * k + 1];
+            if a == ERR || a == NONE { continue; }
+            let bs = sg.gp_bounds.row(gp);
+            for q in 0..bs.len() {
+                let tr = sg.b_trait.as_slice()[bs[q] as usize];
+                if tr == NONE || tr == self.tq.tr.lang.flat || tr == self.tq.tr.lang.frozen { continue; }
+                if sg.b_args.row(bs[q] as usize).len() > 0 { return true; }
+                if !self.tq.tr.holds_view(&sg.cx.tab, e, a) { continue; }
+                if tr != lang_copy { return true; }
+                // `Copy`: a struct or enum instance holding a view is answered by its impls
+                st.clear();
+                st.push(a);
+                while st.len() > 0 {
+                    let x = st.as_slice()[st.len() - 1];
+                    st.truncate(st.len() - 1);
+                    let tag = sg.cx.tab.tag_of(x);
+                    if tag == types.TK_ADT && self.tq.tr.holds_view(&sg.cx.tab, e, x) { return true; }
+                    if tag == types.TK_TUPLE || tag == types.TK_ARRAY {
+                        sg.cx.tab.kids(x, &mut kids);
+                        st.extend_from_slice(kids.as_slice());
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     // The E0414 rows of impl imp, which applies but for the `view` rule with its arguments in
     // `tq.qargs` (`refused_view`).
     fn view_rows(&mut self, sg: &sigs.Sigs, e: u32, imp: u32, lo: u32, hi: u32, n: u32, hb: u32, hx: u32) -> u8 {
@@ -731,14 +773,17 @@ impl tc_rows.Typeck {
             if 3 * k + 1 >= self.tq.qargs.len() || self.tq.qargs.as_slice()[3 * k] != types.GA_TYPE { continue; }
             let a = self.tq.qargs.as_slice()[3 * k + 1];
             if a == ERR || a == NONE || sg.cx.gens.is_view.as_slice()[gp] || !self.tq.tr.holds_view(&sg.cx.tab, e, a) { continue; }
+            // a `Flat` bound holds it (the impl applies): stage0 checks that bound, not the view
             let bs = sg.gp_bounds.row(gp);
+            let mut flat = false;
             for q in 0..bs.len() {
-                if sg.b_trait.as_slice()[bs[q] as usize] == self.tq.tr.lang.flat { return RV_OPEN; }
+                if sg.b_trait.as_slice()[bs[q] as usize] == self.tq.tr.lang.flat { flat = true; }
             }
+            if flat { continue; }
             rows.push(a);
             rows.push(gp as% u32);
         }
-        if rows.len() == 0 { return RV_OPEN; }
+        if rows.len() == 0 { return RV_NONE; }
         let mut j: usize = 0;
         while j < rows.len() {
             if hb != NONE {

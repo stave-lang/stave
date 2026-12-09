@@ -221,8 +221,8 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
         let (f, s1, z1) = if lo == NONE then node_span(tree, lx, set, t, n) else tok_range(lx, set, t, lo, g.hi.as_slice()[k]);
         let case = g.case.as_slice()[k];
         // an f-string hole's E0006: its bytes (braces included) inside the literal, in a and b;
-        // E0208 at a hole's step, E0901 and E0414 at a hole: its bytes in b and x
-        let hole208 = (code == 208 && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN)) || ((code == 901 || code == 414) && case == tc_rows.C_HOLE_FMT);
+        // E0208 at a hole's step or `fmt`, E0901 and E0414 at a hole: its bytes in b and x
+        let hole208 = (code == 208 && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN || case == tc_rows.C_HOLE_NO_FMT)) || ((code == 901 || code == 414) && case == tc_rows.C_HOLE_FMT);
         let s = if code == 6 then g.a.as_slice()[k] else if hole208 then g.b.as_slice()[k] else s1;
         let z = if code == 6 then g.b.as_slice()[k] - s else if hole208 then g.x.as_slice()[k] - s else z1;
         if code == 6 {
@@ -408,9 +408,9 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("module", diag_names.module_text(md, ds.module.as_slice()[fd as usize]).as_slice());
             let (df, dsp, dz) = decls.span(ds, md, lx, set, t, fd);
             d.role("decl", df, dsp, dz);
-        } else if code == 208 && (case == 0 || case == tc_rows.C_HOLE_STEP) {
+        } else if code == 208 && (case == 0 || case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_NO_FMT) {
             d.begin(208, "");
-            d.arg("name", &set.file(f as usize)[s as usize..(s + z) as usize]);
+            d.arg("name", if case == tc_rows.C_HOLE_NO_FMT then mem.str_bytes("fmt") else &set.file(f as usize)[s as usize..(s + z) as usize]);
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
             diag_help.holes(d, sg, ds, md, nm, lx, set, t, tree, g.callee.as_slice()[k]);
