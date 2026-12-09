@@ -179,3 +179,15 @@ test fn shift_in_a_type_length() {
     }
     debug.assert(n == 2, "one each");
 }
+
+// A type length in a body the checker runs again after its trait questions are solved: its
+// E0205 once, as stage0's.
+test fn shift_in_a_body_checked_again() {
+    let (d, tc, o) = run("struct S { pub a: u32 }\nimpl Copy for S {}\nfn h<T: Copy>(x: T) -> T { return x; }\nfn f() {\n    let s = S.{ a: 1 };\n    let t = h(s);\n    let p: *const [u8; 1 << (32 + 32)] = 0u64 as *const [u8; 0];\n}\nfn main() {}\n");
+    debug.assert(tc.tq.round > 0, "the body is checked again");
+    let mut n = 0u32;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 205 && d.start.as_slice()[i] == o.at(0, "(32 + 32)", 0) { n = n + 1; }
+    }
+    debug.assert(n == 1 && d.len() == 1, "once");
+}
