@@ -39,6 +39,9 @@ pub const PK_CHUNK_LOOP: u8 = 5;
 pub const PK_LEN_EQ: u8 = 6;
 pub const PK_OFFSET: u8 = 7;
 pub const PK_CLAUSE: u8 = 8;
+pub const PK_RELOAD: u8 = 9;
+pub const PK_PARAM_JOIN: u8 = 10;
+const PK_NONE: u8 = 255;
 
 const EB_OBJECT: u8 = 0;
 const EB_RAW: u8 = 1;
@@ -656,6 +659,202 @@ pub fn inst_dominates(bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, a: u32, b: u32) -> 
     return if ba == bb then a < b else g.dominates(ba as usize, bb as usize);
 }
 
+// The rules from here to `opt_proof` hold at level `opt` only. The release passes inline calls
+// and substitute arguments for params (opt-passes.md), so the callee summaries and `&` param
+// fields the facts read may be gone from the body that indexes; each rule proves `idx < n` from
+// that body alone, and where none applies the access stays unguarded.
+
+// Whether `op` never writes memory: int arithmetic, compares, casts, address arithmetic, `load`,
+// slice and SSA aggregate ops, `slot`, and `check.bounds` (its trap ends the run). Any other op
+// (a store, a call, an intrinsic, a vector or stream memory op, ...) may write.
+fn never_writes(op: u16) -> bool {
+    if vtypes.cast_kind(op) != 255 { return true; }
+    return op == ops.IR_T_KW_ADD || op == ops.IR_T_ADD_DOT_SAT || op == ops.IR_T_ADD_DOT_WRAP
+        || op == ops.IR_T_KW_SUB || op == ops.IR_T_SUB_DOT_SAT || op == ops.IR_T_SUB_DOT_WRAP
+        || op == ops.IR_T_KW_MUL || op == ops.IR_T_MUL_DOT_SAT || op == ops.IR_T_MUL_DOT_WRAP || op == ops.IR_T_MUL_DOT_WIDE
+        || op == ops.IR_T_KW_DIV || op == ops.IR_T_KW_REM || op == ops.IR_T_KW_NEG
+        || op == ops.IR_T_KW_AND || op == ops.IR_T_KW_OR || op == ops.IR_T_KW_XOR || op == ops.IR_T_KW_NOT
+        || op == ops.IR_T_KW_SHL || op == ops.IR_T_SHL_DOT_WRAP || op == ops.IR_T_KW_SHR
+        || op == ops.IR_T_KW_EQ || op == ops.IR_T_KW_NE || op == ops.IR_T_KW_LT || op == ops.IR_T_KW_LE
+        || op == ops.IR_T_KW_GT || op == ops.IR_T_KW_GE || op == ops.IR_T_KW_SELECT
+        || op == ops.IR_T_ADDR_DOT_ELEM || op == ops.IR_T_ADDR_DOT_FIELD || op == ops.IR_T_KW_LOAD
+        || op == ops.IR_T_SLICE_DOT_LEN || op == ops.IR_T_SLICE_DOT_MAKE || op == ops.IR_T_SLICE_DOT_PTR
+        || op == ops.IR_T_KW_GET || op == ops.IR_T_KW_SET || op == ops.IR_T_KW_MAKE
+        || op == ops.IR_T_KW_SLOT || op == ops.IR_T_CHECK_DOT_BOUNDS;
+}
+
+// The pointee of reference or pointer value `v` when it is not the `UnsafeCell` of a module that
+// names one (what a cell holds, another thread may write meanwhile); NONE otherwise.
+fn plain_pointee(m: &model.Module, bm: &bfacts_fold.BodyMap, v: u32) -> u32 {
+    if m.cell == NONE || (v as usize) >= bm.nv { return NONE; }
+    let t = m.val_ty.as_slice()[bm.vlo + v as usize];
+    if !vtypes.in_range(m, t) { return NONE; }
+    let tag = m.types.tag_of(t);
+    if tag != types.TK_REF && tag != types.TK_PTR { return NONE; }
+    let inner = m.types.b_of(t);
+    if !vtypes.in_range(m, inner) { return NONE; }
+    if m.types.tag_of(inner) == types.TK_ADT && m.types.a_of(inner) == m.cell { return NONE; }
+    return inner;
+}
+
+// Whether values `x` and `y` are one address whose contents change only by this thread's
+// writes: the same root, or `addr.field` with one field of such addresses. A root is a `slot`,
+// a `slot` cast to a reference or pointer of the same pointee, or a `&T` param of the entry
+// block; no step points to an `UnsafeCell`. A write by another thread to such memory while this
+// one reads it is a data race, as for the field facts of a `&T` param.
+fn same_plain_addr(m: &model.Module, bm: &bfacts_fold.BodyMap, x_in: u32, y_in: u32) -> bool {
+    let mut x = x_in;
+    let mut y = y_in;
+    for _ in 0..bfacts_fold.DEPTH {
+        if plain_pointee(m, bm, x) == NONE || plain_pointee(m, bm, y) == NONE { return false; }
+        if x == y && bfacts_fold.shared_param(m, bm, x) != NONE { return true; }
+        let dx = bm.def_inst.as_slice()[x as usize];
+        let dy = bm.def_inst.as_slice()[y as usize];
+        if dx == NONE || dy == NONE { return false; }
+        let rx = bm.inst_row.as_slice()[dx as usize] as usize;
+        let ry = bm.inst_row.as_slice()[dy as usize] as usize;
+        let op = m.ins_op.as_slice()[rx];
+        let olx = m.ins_opnd_lo.as_slice()[rx] as usize;
+        if x == y && op == ops.IR_T_KW_SLOT { return true; }
+        if x == y && vtypes.cast_kind(op) != 255 && m.ins_opnd_n.as_slice()[rx] == 1 {
+            let s = bfacts_fold.opnd_at(m, olx);
+            if s.kind != model.O_VALUE || (s.id as usize) >= bm.nv { return false; }
+            let ds = bm.def_inst.as_slice()[s.id as usize];
+            if ds == NONE || m.ins_op.as_slice()[bm.inst_row.as_slice()[ds as usize] as usize] != ops.IR_T_KW_SLOT { return false; }
+            return plain_pointee(m, bm, s.id) == plain_pointee(m, bm, x);
+        }
+        if op != ops.IR_T_ADDR_DOT_FIELD || m.ins_op.as_slice()[ry] != ops.IR_T_ADDR_DOT_FIELD { return false; }
+        if m.ins_opnd_n.as_slice()[rx] != 2 || m.ins_opnd_n.as_slice()[ry] != 2 || m.ins_ty.as_slice()[rx] != m.ins_ty.as_slice()[ry] { return false; }
+        let oly = m.ins_opnd_lo.as_slice()[ry] as usize;
+        let (okx, kx) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, olx + 1));
+        let (oky, ky) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, oly + 1));
+        if !okx || !oky || !arith.i128_eq(kx, ky) { return false; }
+        let bx = bfacts_fold.opnd_at(m, olx);
+        let by = bfacts_fold.opnd_at(m, oly);
+        if bx.kind != model.O_VALUE || by.kind != model.O_VALUE || (bx.id as usize) >= bm.nv || (by.id as usize) >= bm.nv { return false; }
+        x = bx.id;
+        y = by.id;
+    }
+    return false;
+}
+
+// The blocks reached from block `b` over one or more edges (`fwd`), or that reach `b` so.
+fn reached(g: &cfg.Cfg, b: u32, fwd: bool) -> vec.Vec<bool> {
+    let mut seen = col.filled(g.nb, false);
+    let mut work = vec.Vec::<u32>.new();
+    work.push(b);
+    let mut head: usize = 0;
+    while head < work.len() {
+        let u = work.as_slice()[head] as usize;
+        head = head + 1;
+        let next = if fwd then g.succs(u) else g.preds(u);
+        for x in next {
+            if !seen.as_slice()[*x as usize] {
+                seen.as_mut_slice()[*x as usize] = true;
+                work.push(*x);
+            }
+        }
+    }
+    return seen;
+}
+
+// Whether no instruction on any path from instruction `a` to instruction `b` may write memory.
+fn no_write_between(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, a: u32, b: u32) -> bool {
+    let ba = bm.block_of.as_slice()[a as usize];
+    let bb = bm.block_of.as_slice()[b as usize];
+    let from_a = reached(g, ba, true);
+    let to_b = reached(g, bb, false);
+    for q in 0..bm.ni {
+        let bq = bm.block_of.as_slice()[q];
+        let qi = q as% u32;
+        let after_a = (bq == ba && qi > a) || from_a.as_slice()[bq as usize];
+        let before_b = (bq == bb && qi < b) || to_b.as_slice()[bq as usize];
+        if after_a && before_b && !never_writes(m.ins_op.as_slice()[bm.inst_row.as_slice()[q] as usize]) { return false; }
+    }
+    return true;
+}
+
+// `t` with its node, the value of an int `load`, replaced by the value of an earlier `load` of the
+// same plain address that dominates it with no possible write on any path between: both reads
+// see one value.
+fn reload_term(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, t: bfacts_fold.Term) -> bfacts_fold.Term {
+    let (nk, v, _) = bfacts_fold.node_of(t.node);
+    if nk != witness.ND_VAL || (v as usize) >= bm.nv { return t; }
+    let l2 = bm.def_inst.as_slice()[v as usize];
+    if l2 == NONE { return t; }
+    let r2 = bm.inst_row.as_slice()[l2 as usize] as usize;
+    if m.ins_op.as_slice()[r2] != ops.IR_T_KW_LOAD || m.ins_opnd_n.as_slice()[r2] != 1 { return t; }
+    let a2 = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[r2] as usize);
+    if a2.kind != model.O_VALUE || (a2.id as usize) >= bm.nv { return t; }
+    for q in 0..bm.ni {
+        let l1 = q as% u32;
+        let r1 = bm.inst_row.as_slice()[q] as usize;
+        let res1 = m.ins_res.as_slice()[r1];
+        if l1 == l2 || m.ins_op.as_slice()[r1] != ops.IR_T_KW_LOAD || m.ins_opnd_n.as_slice()[r1] != 1 || res1 == NONE { continue; }
+        if m.ins_ty.as_slice()[r1] != m.ins_ty.as_slice()[r2] { continue; }
+        let a1 = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[r1] as usize);
+        if a1.kind != model.O_VALUE || (a1.id as usize) >= bm.nv { continue; }
+        if !inst_dominates(bm, g, l1, l2) || !same_plain_addr(m, bm, a1.id, a2.id) { continue; }
+        if !no_write_between(m, bm, g, l1, l2) { continue; }
+        return bfacts_fold.Term.{ node: bfacts_fold.val_node(res1), khi: t.khi, klo: t.klo, root: t.root };
+    }
+    return t;
+}
+
+// Whether term `n` is one value from before block `b` on: a constant, a field node (one value
+// while the fn runs), or a value or slice length defined in a block that strictly dominates `b`.
+fn fixed_above(bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, n: bfacts_fold.Term, b: u32) -> bool {
+    let (nk, a, _) = bfacts_fold.node_of(n.node);
+    if nk == witness.ND_ZERO || nk == witness.ND_FIELD { return true; }
+    if (a as usize) >= bm.nv { return false; }
+    let d = bm.def_inst.as_slice()[a as usize];
+    let db = if d != NONE then bm.block_of.as_slice()[d as usize] else bm.def_blk.as_slice()[a as usize];
+    return db != NONE && db != b && g.dominates(db as usize, b as usize);
+}
+
+// Whether `t`, a param `v` of a block `b` other than the entry plus a constant, is below `n`
+// wherever `b` dominates: `n` is fixed above `b`, and every edge into `b` passes an argument that,
+// plus that constant, the facts prove below `n` at the end of the edge's source. `v` holds the
+// argument of the edge last taken into `b`. The facts at each source are those of the body; no
+// edge query uses this rule again.
+fn param_join(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, t: bfacts_fold.Term, n: bfacts_fold.Term) -> bool {
+    let (tk, v, _) = bfacts_fold.node_of(t.node);
+    if tk != witness.ND_VAL || (v as usize) >= bm.nv || bm.def_inst.as_slice()[v as usize] != NONE { return false; }
+    let b = bm.def_blk.as_slice()[v as usize];
+    if b == NONE || b == 0 || !fixed_above(bm, g, n, b) { return false; }
+    let j = (v - m.blk_val_lo.as_slice()[bm.blo + b as usize]) as usize;
+    let ps = g.preds(b as usize);
+    if ps.len() == 0 { return false; }
+    let mut dummy = vec.Vec::<u32>.new();
+    for s in ps {
+        let sb = bm.blo + *s as usize;
+        let tk_s = m.blk_tkind.as_slice()[sb];
+        let tl = m.blk_tgt_lo.as_slice()[sb] as usize;
+        let tn = m.blk_tgt_n.as_slice()[sb] as usize;
+        let n_tgt = if tk_s == model.TM_BR then (if tn >= 1 then 1usize else 0usize) else if tk_s == model.TM_CBR then (if tn >= 2 then 2usize else tn) else if tk_s == model.TM_SWITCH then tn else 0usize;
+        for e in tl..tl + n_tgt {
+            if m.tgt_blk.as_slice()[e] != b { continue; }
+            if (m.tgt_opnd_n.as_slice()[e] as usize) <= j { return false; }
+            let (ok_a, ta) = bfacts_fold.fold_no_emit(m, bm, bfacts_fold.opnd_at(m, m.tgt_opnd_lo.as_slice()[e] as usize + j));
+            if !ok_a { return false; }
+            let (ok_e, te) = bfacts_fold.term_plus(ta, bfacts_fold.term_k(t));
+            if !ok_e || bfacts.prove_at(fg, g, *s, NONE, te, n, false, &mut dummy).kind == bfacts.PR_NONE { return false; }
+        }
+    }
+    return true;
+}
+
+// The level-`opt` proof of `t < n` right before access `i`, by a reload or a block param join.
+fn opt_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> u8 {
+    let t2 = reload_term(m, bm, g, t);
+    let n2 = reload_term(m, bm, g, n);
+    if t2.node != t.node || n2.node != n.node {
+        let mut dummy = vec.Vec::<u32>.new();
+        if bfacts.prove_lt(bm, fg, g, i, t2, n2, false, &mut dummy).kind != bfacts.PR_NONE { return PK_RELOAD; }
+    }
+    return if param_join(m, bm, g, fg, t, n) then PK_PARAM_JOIN else PK_NONE;
+}
+
 fn target_ok(m: &model.Module, bm: &bfacts_fold.BodyMap, n: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> bool {
     return if is_vec then is_vec_lim(m, bm, n, p, has_len, arr_len, lanes) else is_len_of(m, bm, n, p, has_len, arr_len);
 }
@@ -677,7 +876,9 @@ fn dominating_check(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, che
 }
 
 fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
-    if !unsigned_op(m, bm, idx) { return NONE; }
+    // At level `opt` the index may be a constant a param was replaced by: one a `u64` holds is
+    // non-negative, and the `lt` against a length compares unsigned.
+    if !unsigned_op(m, bm, idx) && !(m.level == model.LEVEL_OPT && konst(m, bm, idx).0) { return NONE; }
     let mut t = bm.block_of.as_slice()[i as usize] as usize;
     while t < g.nb {
         let (ok_e, top, pol) = g.edge_cond(m, bm.blo, t);
@@ -778,7 +979,10 @@ fn guard_of(
         let len = vtypes.array_len(m, at);
         let (ok_k, k) = konst(m, bm, idx);
         if ok_k {
-            return if k < len then (true, GK_PROOF, NONE, Proof.{ kind: PK_CONST, a: k, b: len, has_base: false, base: NONE }) else (false, 0, NONE, PROOF_ZERO);
+            if k < len { return (true, GK_PROOF, NONE, Proof.{ kind: PK_CONST, a: k, b: len, has_base: false, base: NONE }); }
+            // A constant at or past the length is legal at level `opt` only, where a release pass
+            // substituted it (opt-passes.md P4); every back end checks it and traps `Bounds`.
+            return if m.level == model.LEVEL_OPT then (true, GK_SELF, NONE, PROOF_ZERO) else (false, 0, NONE, PROOF_ZERO);
         }
         return (true, GK_SELF, NONE, PROOF_ZERO);
     }
@@ -829,6 +1033,10 @@ fn guard_of(
     let mut dummy = vec.Vec::<u32>.new();
     let pr = bfacts.prove_lt(bm, fg, g, i, query_t, n_term, false, &mut dummy);
     if pr.kind != bfacts.PR_NONE { return (true, GK_PROOF, NONE, proof_from_bfacts(pr)); }
+    if m.level == model.LEVEL_OPT {
+        let pk = opt_proof(m, bm, g, fg, i, query_t, n_term);
+        if pk != PK_NONE { return (true, GK_PROOF, NONE, Proof.{ kind: pk, a: 0, b: 0, has_base: false, base: NONE }); }
+    }
     if !is_vec && only_slice_base(m, bm, i) && bfacts.prove_le(bm, fg, g, i, t, n_term).kind != bfacts.PR_NONE {
         return (true, GK_PROOF, NONE, Proof.{ kind: PK_SLICE_START, a: 0, b: 0, has_base: false, base: NONE });
     }

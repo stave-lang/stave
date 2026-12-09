@@ -223,6 +223,17 @@ backend/link failure). The self-host gate `tools/ci-step/run.sh stage1-selfhost-
 requires byte identity `cmp -s stage1_1 stage1_2`, matching stage0 dumps and runtime output plus
 matching `--release` `opt.txt` against `stage1 ir opt 0/ir.txt`.
 
+The post-opt bounds audit is the audit of checked-ir.md "Loading" step 5 on the module at level
+`opt`, which the full passes reach by inlining calls and substituting arguments for params: the
+call summaries and `&` param fields its facts read may be gone there. At level `opt` only it also
+accepts, each from the body alone: a `get` / `set` index constant at or past the array length (it
+traps `Bounds` where it stands, opt-passes.md P4); a loop bound (`cbr (lt k n)`) whose index is a
+`u64` constant `k`; an index that is an int `load` read again, when an earlier `load` of the same
+address dominates it and no op on any path between may write memory (the address a field path,
+through no `UnsafeCell`, from a `slot` or a `&T` param); and an index that is a block param plus
+a constant, when the length is fixed above the block and every edge into it passes an argument
+that plus that constant the facts prove below the length at the end of the edge's source.
+
 `build` and `check` print stage0's summary on stderr after the diagnostics, in stage0's order, also
 when the run found errors: with `--timings` the timings text (`compiler: cpu (stage1)`, one line
 per stage that ran, `total`; with `--diagnostics json` one `{"kind":"timings",...}` line instead,
