@@ -274,10 +274,11 @@ S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E001
 # value of unknown type; it reports neither there.
 # Shapes of codes outside S1_CODES that stage1 has (E0208's pattern that leaves fields out; its
 # plain shape, shared with member lookups, is kept where stage1 has the same line, below; E0606's
-# cases `power` and `max`, a slice alignment out of range, not an aligned access; E0902's case
-# `types`, the type budget, decided by the walk over the declarations' types; E0904's case `size`,
+# cases `power` and `max`, a slice alignment out of range, not an aligned access; E0902: case
+# `types`, the type budget, decided by the walk over the declarations' types, the plain shape, the
+# instantiation depth check, and case `graph`, the call graph's first cut; E0904's case `size`,
 # compile-time data past 64 MiB; E0911's plain shape, a concrete type query without a layout).
-S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment |"code":"E0902".*"message":"type instance limit |"code":"E0904".*"message":"compile-time data of type |"code":"E0911".*"message":"`[^"]*` has no layout for '
+S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment |"code":"E0902".*"message":"(type instance limit|instantiation depth limit \(64\) exceeded|call graph limit exceeded) |"code":"E0904".*"message":"compile-time data of type |"code":"E0911".*"message":"`[^"]*` has no layout for '
 # Messages of the shapes of those codes that later stages raise.
 LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
 

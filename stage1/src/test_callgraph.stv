@@ -11,7 +11,9 @@
 // type; drop glue: a `Drop` impl on a cycle through its type's glue, edges that do not follow
 // control flow, the glue of parts, the glue's site (the first fn by declaration order, or not
 // known), std's `Drop` code over a user type (its instance), the glue of types code not followed
-// may hold (entries), and std `Drop` impls whose bounds have methods.
+// may hold (entries), and std `Drop` impls whose bounds have methods. E0902: the instantiation
+// depth check (the 65th instance of a generic on a chain, once per generic) and the graph's first
+// cut (case `graph`, the 257th instance on a chain; none worded at the graph's own node budget).
 import bkinds;
 import callgraph;
 import decls;
@@ -19,6 +21,7 @@ import diag;
 import dump;
 import effects_report;
 import inst;
+import inst_depth;
 import kinds;
 import layout;
 import modules;
@@ -77,6 +80,18 @@ fn run_in(main_src: &str, extra: &str, whole: bool) -> Run {
 
 // As `run_in`, the graph of `build_all` with at most budget nodes when whole.
 fn run_within(main_src: &str, extra: &str, whole: bool, budget: usize) -> Run {
+    return run_with(main_src, extra, whole, budget, false);
+}
+
+// As `run_all` with at most budget nodes, after stage0's checker end: the instantiation depth
+// check (its E0902s in `d`, its being short in `short`), the graph of `build_all` only when it
+// found none, and the graph's first cut (E0902 case `graph`) when it is stage0's.
+fn run_deep(main_src: &str, budget: usize) -> Run {
+    return run_with(main_src, "", true, budget, true);
+}
+
+// As `run_within`; deep: as `run_deep`.
+fn run_with(main_src: &str, extra: &str, whole: bool, budget: usize, deep: bool) -> Run {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -92,9 +107,19 @@ fn run_within(main_src: &str, extra: &str, whole: bool, budget: usize) -> Run {
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
-    let g = if whole then callgraph.build_all_within(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, budget) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let mut d = diag.Diags.new();
-    let (fx, short, lone) = recursion.check_all(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
+    let mut fired = false;
+    let mut deep_short = false;
+    if deep {
+        let dp = inst_depth.check(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, true);
+        inst_depth.report(&mut d, &dp, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
+        fired = dp.fired();
+        deep_short = dp.unknown;
+    }
+    let g = if fired then callgraph.Graph.deep(o.ds.decls(), true) else if whole then callgraph.build_all_within(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, budget) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
+    if deep && g.cut_is_stage0s() { inst_depth.report_cut(&mut d, &g, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks); }
+    let (fx, rec_short, lone) = recursion.check_all(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
+    let short = if deep then deep_short else rec_short;
     let mut gname = vec.Vec::<u32>.new();
     for n in 0..g.nodes() {
         let t = g.gty.as_slice()[n];
@@ -524,6 +549,9 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         unresolved: false,
         capped: false,
         budget: callgraph.NODE_BUDGET,
+        cut_from: NONE,
+        cut_decl: NONE,
+        cut_exact: true,
         unplaced: false,
     };
     for i in 0..n {
@@ -1134,4 +1162,89 @@ test fn paren_rec() {
     let r = run(PAREN_REC);
     let w = r.messages(1411);
     debug.assert(r.count(1402) == 0 && r.count(1411) == 1 && has(&w, "`rec fn main.f` is on no call cycle"), "a `rec fn` that calls through a parenthesized local on no cycle: E1411");
+}
+
+// `grow` asks for an instance of itself whose argument grows on each level, without end.
+const GROW: &str = "fn grow<T>(x: T) {\n    if false {\n        grow::<[T; 1]>([x]);\n    }\n}\nfn main() {\n    grow::<u8>(1u8);\n}\n";
+
+// A fn value of `val` that grows it, walked first, and two sites of `twin` that grow it (each
+// instance asks for two: the walk stops at its budget of instances, past the depth).
+const TWIN: &str = "fn twin<T: Copy>(x: T, y: T) {\n    if false {\n        twin::<(T, u8)>((x, 1u8), (y, 2u8));\n        twin::<(T, u16)>((x, 1u16), (y, 2u16));\n    }\n}\nfn val<T>(x: T) {\n    let f: fn((T, T)) = val::<(T, T)>;\n}\nfn main() {\n    val::<u8>(1u8);\n    twin::<u8>(1u8, 2u8);\n}\n";
+
+// k instances of the impl method `go` of `W<T>` on one chain from `run::<A{k}>`, each asking for
+// the next through a trait method named through a generic param.
+fn steps(k: u32) -> string.String {
+    let mut s = string.String.new();
+    s.push_str("trait Step {\n    fn go() -> u32;\n}\nstruct Z {}\nstruct W<T> {\n    v: T,\n}\nimpl Step for Z {\n    fn go() -> u32 {\n        return 0;\n    }\n}\nimpl<T: Step> Step for W<T> {\n    fn go() -> u32 {\n        return T.go();\n    }\n}\nfn run<X: Step>() -> u32 {\n    return X.go();\n}\ntype A0 = Z;\n");
+    for i in 1..k + 1 {
+        let j = i - 1;
+        let line = f"type A{i} = W<A{j}>;\n";
+        s.push_str(line.as_str());
+    }
+    let last = f"fn main() \{\n    let r = run::<A{k}>();\n\}\n";
+    s.push_str(last.as_str());
+    return s;
+}
+
+test fn depth_limit() {
+    let r = run_deep(GROW, callgraph.NODE_BUDGET);
+    let m = r.messages(902);
+    debug.assert(r.count(902) == 1 && has(&m, "instantiation depth limit (64) exceeded at `main.grow`"), "an instance that would be the 65th of its generic on one chain: E0902");
+    debug.assert(r.primary(902, "main.grow") == r.o.at(0, "([x])", 0), "at the call that asks for it");
+    debug.assert(r.g.capped && !r.g.cut_is_stage0s() && r.fx == recursion.FX_REPORT, "no graph (stage0 builds none), and no case `graph` after it");
+    let s = run_deep(TWIN, callgraph.NODE_BUDGET);
+    let n = s.messages(902);
+    debug.assert(s.count(902) == 2 && has(&n, "instantiation depth limit (64) exceeded at `main.twin`") && has(&n, "instantiation depth limit (64) exceeded at `main.val`"), "once per generic, two sites growing it; a fn value made of an instance too");
+    debug.assert(s.primary(902, "main.val") == s.o.at(0, ">;\n}\nfn main", 0), "a fn value's at its last token");
+}
+
+test fn depth_edge() {
+    let a = steps(64);
+    let r = run_deep(a.as_str(), callgraph.NODE_BUDGET);
+    debug.assert(r.count(902) == 0 && !r.short && !r.g.capped, "64 instances of one generic on a chain: accepted, the check answered");
+    let b = steps(65);
+    let s = run_deep(b.as_str(), callgraph.NODE_BUDGET);
+    debug.assert(s.count(902) == 1 && s.primary(902, "main.impl.go") == s.o.at(0, "();\n    }\n}\nfn run", 0), "the 65th: E0902 at the trait method's call through the param");
+}
+
+// A value of `O<A{k}>`: the glue of each `W` calls its `drop`, whose local makes the next glue:
+// k instances of `drop` on one chain, through drops only.
+fn drops(k: u32) -> string.String {
+    let mut s = string.String.new();
+    s.push_str("enum O<T> {\n    N,\n    S(T),\n}\nstruct W<T> {\n    p: *const T,\n}\nimpl<T> Drop for W<T> {\n    fn drop(&mut self) {\n        let o: O<T> = O.N;\n    }\n}\ntype A0 = u8;\n");
+    for i in 1..k + 1 {
+        let j = i - 1;
+        let line = f"type A{i} = W<A{j}>;\n";
+        s.push_str(line.as_str());
+    }
+    let last = f"fn main() \{\n    let o: O<A{k}> = O.N;\n\}\n";
+    s.push_str(last.as_str());
+    return s;
+}
+
+// The drop of `W<T>` makes a `W<O<T>>`: drop glue without end.
+const DROP_GROWS: &str = "enum O<T> {\n    N,\n    S(T),\n}\nstruct W<T> {\n    v: T,\n}\nimpl<T> Drop for W<T> {\n    fn drop(&mut self) {\n        let w = W::<O<T>>.{ v: O.N };\n    }\n}\nfn main() {\n    let w = W::<u32>.{ v: 1u32 };\n}\n";
+
+test fn graph_limit() {
+    let r = run_deep(DROP_GROWS, callgraph.NODE_BUDGET);
+    debug.assert(!r.short, "drops without end: the depth check answered");
+    debug.assert(r.g.capped && r.g.cut_from != NONE && r.g.cut_decl != NONE, "the graph cut, its first cut noted");
+    debug.assert(r.g.cut_exact, "the first cut is stage0's first");
+    debug.assert(!r.g.unresolved, "no call left unresolved");
+    debug.assert(r.g.cut_is_stage0s(), "the cut's span is known");
+    let m = r.messages(902);
+    debug.assert(r.count(902) == 1 && has(&m, "call graph limit exceeded at `main.impl.drop`"), "E0902 case `graph`, naming the generic cut");
+    debug.assert(r.primary(902, "main.impl.drop") == r.o.at(0, "w = W::<O<T>>", 0), "at the site of the glue that asked for it");
+    let a = drops(256);
+    let s = run_deep(a.as_str(), callgraph.NODE_BUDGET);
+    debug.assert(s.count(902) == 0 && !s.g.capped, "256 instances of one generic on a chain: no cut");
+    let b = drops(257);
+    let t = run_deep(b.as_str(), callgraph.NODE_BUDGET);
+    debug.assert(t.count(902) == 1 && t.g.cut_is_stage0s() && t.primary(902, "main.impl.drop") == t.o.at(0, "o: O<T>", 0), "the 257th: cut, E0902 case `graph` at the site of the glue asking for it");
+}
+
+test fn graph_budget_cut() {
+    let r = run_deep(MADE_ARGS, 3);
+    debug.assert(r.g.capped && r.g.cut_decl != NONE && r.g.cut_from != NONE, "an instance past the node budget: the first cut noted with the node asking and its generic");
+    debug.assert(!r.g.cut_is_stage0s() && r.count(902) == 0, "a cut at this graph's own node budget, below stage0's: no E0902 (the program is refused)");
 }

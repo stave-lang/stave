@@ -198,6 +198,13 @@ pub struct Graph {
     pub capped: bool,
     // the most nodes the graph makes (`NODE_BUDGET`; a test's own)
     pub budget: usize,
+    // the first instance the graph cut (`capped`): the node whose expansion asked for it (NONE:
+    // none) and its generic (NONE: a drop glue past the node budget)
+    pub cut_from: u32,
+    pub cut_decl: u32,
+    // no reason found that the first cut is not stage0's first (`cut_is_stage0s`): every cut of
+    // the read is at its span and of its generic, and the graph lacks no node but the cut ones
+    pub cut_exact: bool,
 }
 
 // Why no answer holds for a program: a user generic fn, method, or type, a type too tall or a
@@ -219,7 +226,8 @@ pub const W_CALL: u8 = 7;
 // The most instances of one generic on a single discovery chain (`whole_builtins`): stage0's
 // graph cuts there too and rejects the program (E0902).
 const CHAIN_LIMIT: u32 = 256;
-// The most nodes of a graph; stage0's graph holds more.
+// The most nodes of a graph; stage0's graph holds more (2,097,152). A graph that reaches it is
+// cut where stage0's may not be: the program is refused, its cut never worded (`cut_is_stage0s`).
 pub const NODE_BUDGET: usize = 200000;
 // The most instances of one generic on a chain `make_wanted` follows from what one read asks for:
 // stage0's instantiation depth, past which a chain of calls is rejected (E0902). A longer chain
@@ -272,7 +280,42 @@ impl Graph {
             unresolved: false,
             capped: false,
             budget: NODE_BUDGET,
+            cut_from: NONE,
+            cut_decl: NONE,
+            cut_exact: true,
         };
+    }
+
+    // The graph of a program whose instantiation depth check found an instance past its depth
+    // (E0902): stage0 builds none, and no check of it has an answer.
+    pub fn deep(nd: usize, x86: bool) -> Graph {
+        let mut g = Graph.empty(nd, x86);
+        g.unknown(W_DEEP);
+        g.truncated = true;
+        g.capped = true;
+        g.cut_exact = false;
+        return g;
+    }
+
+    // Whether the graph's first cut is the one stage0's graph makes first (E0902 case `graph` at
+    // the span of `cut_from`): `cut_exact`, no call left unresolved, that span known (a fn's
+    // name, a glue's site), and the node budget not reached (stage0's is larger: past this one
+    // it may hold every instance, and a cut at its own depends on the order nodes are made in).
+    pub fn cut_is_stage0s(&self) -> bool {
+        if !self.capped || !self.cut_exact || self.unresolved || self.cut_from == NONE || self.nodes() >= self.budget { return false; }
+        let k = self.kind.as_slice()[self.cut_from as usize];
+        if k == NK_FN { return true; }
+        return k == NK_GLUE && self.tok.as_slice()[self.cut_from as usize] != SITE_UNKNOWN;
+    }
+
+    // The most instance nodes of one decl.
+    pub fn max_instances(&self) -> u32 {
+        let mut m: u32 = 0;
+        for c in 0..self.of_decl.len() {
+            let k = self.keys.count_of(c as% u32);
+            if k > m { m = k; }
+        }
+        return m;
     }
 
     pub fn nodes(&self) -> usize {
@@ -290,6 +333,8 @@ impl Graph {
         if self.whole { self.why = w; }
         self.whole = false;
         if w == W_CALL { self.unresolved = true; }
+        // a node may lack: another cut may come first in stage0's graph
+        if w == W_BODY || w == W_VALUE || w == W_CALL { self.cut_exact = false; }
     }
 
     fn add(&mut self, d: u32, tok: u32) -> u32 {
@@ -609,9 +654,7 @@ fn inst_node(x: &In, g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -
         }
     }
     if g.nodes() >= g.budget || (w.len() > 0 && chain_count(st, g.decl.as_slice(), st.cur, c) >= CHAIN_LIMIT) {
-        g.unknown(W_DEEP);
-        g.truncated = true;
-        g.capped = true;
+        cut_at(g, st.cur, c);
         return NONE;
     }
     let v = g.add(c, NONE);
@@ -649,6 +692,32 @@ fn inst_node(x: &In, g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: bool) -
     }
     request(st, v);
     return v;
+}
+
+// Notes a cut of an instance of c (NONE: a drop glue) that node by asked for: the first is
+// the graph's; a later one at another span or of another generic may come first in stage0's.
+fn cut_at(g: &mut Graph, by: u32, c: u32) {
+    g.unknown(W_DEEP);
+    g.truncated = true;
+    if !g.capped {
+        g.capped = true;
+        g.cut_from = by;
+        g.cut_decl = c;
+        return;
+    }
+    if c != g.cut_decl || !same_span(g, by, g.cut_from) { g.cut_exact = false; }
+}
+
+// Whether nodes a and b have one span in stage0's graph: a fn's name, a glue's or closure's
+// first token.
+fn same_span(g: &Graph, a: u32, b: u32) -> bool {
+    if a == b { return true; }
+    if a == NONE || b == NONE { return false; }
+    let k = g.kind.as_slice()[a as usize];
+    if k != g.kind.as_slice()[b as usize] { return false; }
+    if k == NK_FN { return g.decl.as_slice()[a as usize] == g.decl.as_slice()[b as usize]; }
+    let t = g.tok.as_slice()[a as usize];
+    return t != SITE_UNKNOWN && t == g.tok.as_slice()[b as usize];
 }
 
 // Notes that the node being expanded asks for node v, when stage0 expands it as read here.
@@ -728,10 +797,11 @@ pub fn build_all(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: 
 pub fn build_all_within(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, budget: usize) -> Graph {
     let mut last: usize = 0;
     loop {
-        let (g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, true, budget);
-        // a cut graph has no answer, however much more is made; a read with no node more than the
-        // last one: what it asks for is not made by asking
-        if g.capped || mk.r.len() == 0 || g.nodes() <= last { return g; }
+        let (mut g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, true, budget);
+        // a read that asks for types the table lacks may lack nodes before its first cut; a read
+        // with no node more than the last one: what it asks for is not made by asking
+        if mk.r.len() > 0 { g.cut_exact = false; }
+        if mk.r.len() == 0 || g.nodes() <= last { return g; }
         last = g.nodes();
         let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
         let n0 = tab.len();
@@ -748,7 +818,7 @@ pub fn build_all_within(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileLis
 }
 
 // The target rows of each decl in token order: decl d's are `rows[rlo[d]..rlo[d + 1]]`.
-fn rows_by_decl(fx: &tc_facts.Facts, nd: usize) -> (vec.Vec<u32>, vec.Vec<u32>) {
+pub fn rows_by_decl(fx: &tc_facts.Facts, nd: usize) -> (vec.Vec<u32>, vec.Vec<u32>) {
     let nr = fx.rows();
     let mut rlo = col.filled(nd + 1, 0u32);
     for r in 0..nr {
@@ -1034,9 +1104,9 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     }
     let ub = byte_bounds(&sg.cx.tab, sizes, aligns, &tc.tq.pa);
     let fns = g.nodes();
+    // a cut graph is read on, as stage0's: whether its first cut is stage0's first depends on the
+    // cuts after it (`cut_at`); no check of it has an answer
     for n in 0..fns {
-        // a cut graph is not read further: no check of it has an answer
-        if g.capped { break; }
         let d = g.decl.as_slice()[n] as usize;
         let a = rlo.as_slice()[d] as usize;
         let b = rlo.as_slice()[d + 1] as usize;
@@ -1046,7 +1116,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     // them): glue, instances. With no answer for the program, no instance body is read.
     st.phase2 = true;
     let mut i = fns;
-    while i < g.nodes() && !g.capped {
+    while i < g.nodes() {
         let k = g.kind.as_slice()[i];
         if k == NK_GLUE {
             expand_glue(&x, &mut g, &mut st, i as% u32);
@@ -1131,6 +1201,7 @@ fn body_drops(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32], sure: bo
         let site = st.drops.grp_site.as_slice()[i];
         let first = st.drops.grp_first.as_slice()[i];
         let gn = glue_node(g, st, ty);
+        if gn == NONE { continue; }
         if site != NONE {
             push_edge(st, o, gn, site, false);
         }
@@ -1141,12 +1212,16 @@ fn body_drops(x: &In, g: &mut Graph, st: &mut St, n: u32, rows: &[u32], sure: bo
     if unk { st.drops.poison = true; }
 }
 
-// The glue node of type ty, made when new.
+// The glue node of type ty, made when new (NONE: past the node budget, a cut).
 fn glue_node(g: &mut Graph, st: &mut St, ty: u32) -> u32 {
     let was = st.drops.glue.as_slice()[ty as usize];
     if was != NONE {
         request(st, was);
         return was;
+    }
+    if g.nodes() >= g.budget {
+        cut_at(g, st.cur, NONE);
+        return NONE;
     }
     let gn = g.add(NONE, NONE);
     g.gty.as_mut_slice()[gn as usize] = ty;
@@ -1195,6 +1270,7 @@ fn expand_glue(x: &In, g: &mut Graph, st: &mut St, gn: u32) {
     for k in 0..nparts {
         let p = st.drops.part_tys.as_slice()[k];
         let pg = glue_node(g, st, p);
+        if pg == NONE { continue; }
         // a part's glue first asked for here has this glue's site
         if st.drops.gsite.as_slice()[p as usize] == NONE { st.drops.gsite.as_mut_slice()[p as usize] = site; }
         push_edge(st, gn, pg, site, false);
