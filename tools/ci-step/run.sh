@@ -102,8 +102,8 @@ case "$step" in
   stage1-corpus-diff) sh tools/ci-step/stage1-run-test-gate.sh corpus ;;
   # The unit tests of the stage1 library packages and of stage1 itself.
   stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1/obj && cargo run -q --locked -p stave-cli -- test stage1/be && cargo run -q --locked -p stave-cli -- test stage1/x64 && cargo run -q --locked -p stave-cli -- test stage1/betool && cargo run -q --locked -p stave-cli -- test stage1 ;;
-  lang-budget)
-           cargo run -q --locked -p lang-budget -- LANG.md --limit 15000 ;;
+  # LANG.md is at most 15000 tokens, ceil(bytes / 4) (no build).
+  lang-budget) sh tools/ci-step/lang-budget.sh LANG.md 15000 ;;
   # No new class of fns with the same code in the shipped trees (stage1 with ir, prims, std, runtime
   # for x86_64-linux) beyond tools/ci-step/dup-baseline.txt, and the same for the back-end tool
   # `stage1/betool` (with `be`, `obj`, `x64`) beyond tools/ci-step/dup-baseline-be.txt;
