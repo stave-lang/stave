@@ -1221,7 +1221,6 @@ impl tc_rows.Typeck {
     // type not known here does not change the value.
     fn try_value(&mut self, tab: &types.Table, base: u32, r: usize, tok: u32) -> u32 {
         if base == UNK || base == NONE || is_lit(base) { return UNK; }
-        if self.opt == NONE || self.res == NONE { return UNK; }
         let def = if tab.tag_of(base) == types.TK_ADT then tab.a_of(base) else NONE;
         if def == NONE || def != self.opt && def != self.res {
             self.report_span(206, 0u8, tok, tok, NONE, base, NONE, NONE);

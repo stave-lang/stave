@@ -193,8 +193,9 @@ test fn refuses_non_x86_lib_invalid_default_out_and_extern_c() {
     let ffi_c = run_pkg("app", false, "", ffi_src, false, false, "x86_64-linux", Option.None, 0, false);
     debug.assert(ffi_c.code == fmt_cmd.EXIT_OK, "extern C check succeeds");
 
-    // `?` inside a repeat count is a type error stage1 reports no diagnostic for yet.
-    let gap_src = "fn main() -> i32 {\n    let a = [0u8; Option.Some(1usize)?];\n    return 0;\n}\n";
+    // a const cycle through a `size_of` nested in a layout argument is an error stage1 reports
+    // no diagnostic for yet.
+    let gap_src = "const K: usize = size_of::<[u8; size_of::<[u8; K]>()]>();\nfn main() -> i32 {\n    return 0;\n}\n";
     let gap_c = run_pkg("app", false, "", gap_src, false, false, "x86_64-linux", Option.None, build_cmd.D_LIR, false);
     debug.assert(gap_c.code == fmt_cmd.EXIT_OK && gap_c.lir.is_none(), "check of an undiagnosed body error lowers nothing and exits 0");
     let gap_b = run_pkg("app", false, "", gap_src, true, false, "x86_64-linux", Option.None, 0, false);
@@ -482,8 +483,9 @@ test fn ir_emit_refuses_as_build_and_prints_nothing() {
 }
 
 test fn the_conformance_check_refuses_the_gaps_build_refuses() {
-    // `?` inside a repeat count: stage1's type checker marks the body bad without a diagnostic yet
-    let src = "fn twice() -> u32 {\n    let a = [0u32; Option.Some(1usize)?];\n    return a[0];\n}\nfn main() -> i32 { return twice() as% i32 - 2; }\n";
+    // a const cycle through a `size_of` nested in a layout argument: stage1 marks the
+    // initializer bad without a diagnostic yet
+    let src = "const K: usize = size_of::<[u8; size_of::<[u8; K]>()]>();\nfn main() -> i32 { return 0; }\n";
     let mut cli = build_cmd.Cli.defaults(false);
     cli.root = string.String.from_str("app");
     let plain = run_cli("app", false, "", "", src, &cli);
@@ -503,8 +505,8 @@ test fn the_conformance_check_refuses_the_gaps_build_refuses() {
 }
 
 test fn with_errors_a_bad_body_without_its_diagnostic_is_still_a_gap() {
-    // `twice` is bad with no diagnostic of its own; `main` has a worded error
-    let hidden = "fn twice() -> u32 {\n    let a = [0u32; Option.Some(1usize)?];\n    return a[0];\n}\nfn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return twice() as% i32 - 2;\n}\n";
+    // `K` is bad with no diagnostic of its own; `main` has a worded error
+    let hidden = "const K: usize = size_of::<[u8; size_of::<[u8; K]>()]>();\nfn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return 0;\n}\n";
     let mut cli = build_cmd.Cli.defaults(false);
     cli.root = string.String.from_str("app");
     let plain = run_cli("app", false, "", "", hidden, &cli);
@@ -517,8 +519,8 @@ test fn with_errors_a_bad_body_without_its_diagnostic_is_still_a_gap() {
     let worded = "fn main() -> i32 {\n    let a: i32 = 1;\n    let b: i64 = 2;\n    let c = a + b;\n    return 0;\n}\n";
     let w = run_cli("app", false, "", "", worded, &cli);
     debug.assert(w.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(w.err.as_slice()).is_none(), "worded errors: exit 1, no refusal");
-    // an error outside every body leaves the unworded `twice` a gap
-    let outside = "struct Broken { a: i32 b: i32 }\nfn twice() -> u32 {\n    let a = [0u32; Option.Some(1usize)?];\n    return a[0];\n}\nfn main() -> i32 {\n    return twice() as% i32 - 2;\n}\n";
+    // an error outside every body leaves the unworded `K` a gap
+    let outside = "struct Broken { a: i32 b: i32 }\nconst K: usize = size_of::<[u8; size_of::<[u8; K]>()]>();\nfn main() -> i32 {\n    return 0;\n}\n";
     let o = run_cli("app", false, "", "", outside, &cli);
     let so = fmt_cmd.refused_stage(o.err.as_slice());
     debug.assert(o.code == fmt_cmd.EXIT_USAGE && so.is_some() && text.eq_str(so.unwrap().as_bytes(), "typeck"), "an error outside the body: still refused");
