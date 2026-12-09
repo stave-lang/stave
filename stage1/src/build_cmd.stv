@@ -796,7 +796,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
             // a graph that cut an instance: no check of it has an answer, and none runs on it
             if cg.capped { short.add_unsupported(mem.str_bytes(effects_report.refusal_capped(&cg))); }
-            let (fx, rec_short) = recursion.check_all(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
+            let (fx, rec_short, lone_short) = recursion.check_all(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
             rec_fx = fx;
             // stage0 may report a recursion error this run does not word
             if rec_short {
@@ -886,6 +886,14 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_capped(&cg)));
                 }
             }
+            // an E1411 stage0 may print and this run does not: a warning, which `stave effects`
+            // prints only next to an error
+            if lone_short && (!cli.effects || d.has_errors(after_ranks.as_slice())) {
+                let mut line = vec.Vec::<u8>.new();
+                bytes.push_str(&mut line, "`recursion` is not implemented yet for this program: ");
+                bytes.push_str(&mut line, recursion.LONE_REFUSAL);
+                short.add(line.as_slice());
+            }
             let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {
                 no_lower_lines = cli.is_build;
@@ -928,7 +936,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
-        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_out, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
     }
     let final_code = resolve_status(cli.is_build || cli.tests, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     let mut tests = harness.TestSet.new();
@@ -946,7 +954,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             Option.None => {}
         }
     }
-    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_out, shown: n_shown, observed: observed, tests: tests };
+    // a refused run (or one that stopped on a bug) gives no report
+    let effects_said = if final_code == fmt_cmd.EXIT_OK || final_code == fmt_cmd.EXIT_USER then effects_out else Option.None;
+    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, shown: n_shown, observed: observed, tests: tests };
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's

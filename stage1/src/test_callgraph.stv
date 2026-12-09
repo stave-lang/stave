@@ -46,8 +46,10 @@ struct Run {
     d: diag.Diags,
     // what the recursion answers leave the effect pass (`recursion.FX_*`)
     fx: u8,
-    // a message stage0 may print is not printed: the run is refused
+    // an error stage0 may print is not printed: the run is refused
     short: bool,
+    // an E1411 stage0 may print is not printed
+    lone: bool,
     // per node: the name of the struct or enum a glue drops (NONE)
     gname: vec.Vec<u32>,
 }
@@ -92,14 +94,14 @@ fn run_within(main_src: &str, extra: &str, whole: bool, budget: usize) -> Run {
     let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let g = if whole then callgraph.build_all_within(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, budget) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let mut d = diag.Diags.new();
-    let (fx, short) = recursion.check_all(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
+    let (fx, short, lone) = recursion.check_all(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut gname = vec.Vec::<u32>.new();
     for n in 0..g.nodes() {
         let t = g.gty.as_slice()[n];
         let adt = t != NONE && sg.cx.tab.tag_of(t) == types.TK_ADT;
         gname.push(if adt then o.ds.name.as_slice()[sg.cx.tab.a_of(t) as usize] else NONE);
     }
-    return Run.{ o: o, g: g, d: d, fx: fx, short: short, gname: gname };
+    return Run.{ o: o, g: g, d: d, fx: fx, short: short, lone: lone, gname: gname };
 }
 
 impl Run {
@@ -445,7 +447,8 @@ test fn error_bodies() {
     let hi = r.g.lo.as_slice()[b as usize + 1];
     debug.assert(lo == hi && !r.g.root.as_slice()[b as usize] && !r.g.open.as_slice()[b as usize], "a body with an error: a node without out-edges");
     debug.assert(r.g.site_of(r.node("calls"), b) != NONE, "a call of it is an edge");
-    debug.assert(r.d.len() == 0, "no cycle, and no warning for a fn whose body is not checked");
+    let w = r.messages(1411);
+    debug.assert(r.d.len() == 1 && has(&w, "`rec fn main.broken` is on no call cycle"), "no cycle: the `rec fn` with the body error gets stage0's warning");
 }
 
 const BIG: &str = "fn big(n: u32) -> u32 {\n    let a: [u8; 300000000] = [0u8; 300000000];\n    if n == 0 { return a[0] as u32; }\n    return big(n - 1);\n}\nrec fn wide(n: u32) -> u32 {\n    let a: [u8; 250000000] = [0u8; 250000000];\n    let b: [u8; 250000000] = [0u8; 250000000];\n    let c: [u8; 250000000] = [0u8; 250000000];\n    return a[0] as u32 + b[0] as u32 + c[0] as u32 + n;\n}\nfn small(n: u32) -> u32 {\n    let a: [u32; 4096] = [0u32; 4096];\n    if n == 0 { return a[0]; }\n    return small(n - 1);\n}\nfn main() {\n    let x = big(1) + wide(1) + small(1);\n}\n";
@@ -513,6 +516,7 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         e_value: vec.Vec::<bool>.new(),
         e_deny: vec.Vec::<u8>.new(),
         value_calls: vec.Vec::<(u32, u32, u32)>.new(),
+        rec_generic: vec.Vec::<u32>.new(),
         x86: true,
         whole: true,
         why: callgraph.W_NONE,
@@ -766,12 +770,43 @@ const REC_THROUGH_GENERIC_DROP: &str = "struct N<T> {\n    v: T,\n}\nimpl<T> Dro
 
 test fn lone_rec_beside_generic_type() {
     let r = run_all(LONE_REC_GENERIC);
-    debug.assert(!r.g.whole && !r.g.unplaced && r.count(1411) == 1 && !r.short, "a user generic type leaves open nodes only: a `rec fn` that reaches none is on no cycle (E1411)");
+    debug.assert(!r.g.whole && !r.g.unplaced && r.count(1411) == 1 && !r.short && !r.lone, "a user generic type leaves open nodes only: a `rec fn` that reaches none is on no cycle (E1411)");
     let s = run(LONE_REC_GENERIC);
-    debug.assert(s.g.unplaced && s.count(1411) == 0 && s.short, "without the instances' types an edge may lack anywhere: no E1411, the run is short");
+    debug.assert(s.g.unplaced && s.count(1411) == 0 && !s.short && s.lone, "without the instances' types an edge may lack anywhere: no E1411, the run is short");
     let u = run_all(REC_THROUGH_GENERIC_DROP);
     let w = u.messages(1411);
     debug.assert(!u.g.unplaced && u.count(1411) == 1 && has(&w, "`rec fn main.lone` is on no call cycle"), "a `rec fn` on a cycle through a generic type's drop: no E1411; one on none beside it: E1411");
+}
+
+const LONE_REACHES_OPEN: &str = "fn far() -> u32 {\n    let a: [u8; 300000000] = [0u8; 300000000];\n    return a[0] as u32;\n}\nrec fn lone(n: u32) -> u32 {\n    return far() + n;\n}\nfn main() {\n    let x = lone(1);\n}\n";
+
+test fn lone_rec_reaching_an_open_node() {
+    let r = run_all(LONE_REACHES_OPEN);
+    debug.assert(r.g.whole && r.count(1411) == 0 && r.lone && !r.short, "a whole graph, a `rec fn` that reaches an open node: its cycle may lack, so no E1411 and the run is short of a warning");
+}
+
+const GENERIC_REC_LONE: &str = "rec fn deep<X>(x: X, n: u32) -> u32 {\n    return n;\n}\nrec fn down<X>(x: X, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return down(x, n - 1);\n}\nstruct W<T> {\n    v: T,\n}\nimpl<T> W<T> {\n    rec fn get(&self, n: u32) -> u32 {\n        return n;\n    }\n}\nfn main() {\n    let r = deep(1u8, 3) + deep(1u16, 3) + down(1u8, 2);\n    let w = W.{ v: 1u8 };\n    let k = w.get(1);\n}\n";
+
+const GENERIC_REC_UNSEEN: &str = "struct G<T> {\n    o: T,\n}\nrec fn deep<X>(x: X) -> u32 {\n    return 1u32;\n}\nfn main() {\n    let p: G<u8> = G.{ o: 1u8 };\n}\n";
+
+test fn generic_rec_on_no_cycle() {
+    let r = run_all(GENERIC_REC_LONE);
+    let w = r.messages(1411);
+    debug.assert(r.count(1411) == 2 && has(&w, "`rec fn main.deep` is on no call cycle") && has(&w, "`rec fn main.W.get` is on no call cycle") && !r.lone, "a generic `rec fn` whose instances are on no cycle: one E1411 for its declaration; one on a cycle: none");
+    let s = run_all(GENERIC_REC_UNSEEN);
+    let mut open = false;
+    for v in 0..s.g.nodes() {
+        open = open || s.g.open.as_slice()[v];
+    }
+    debug.assert(!s.g.whole && s.count(1411) == 0 && s.lone == open, "no instance in a graph that may lack one behind an open node: short; with no open node, none lacks");
+}
+
+const REC_BODY_ERROR: &str = "rec fn lone(n: u32) -> u32 {\n    let b: u32 = 1u8;\n    if n == 0 { return 0; }\n    return lone(n - 1);\n}\nfn main() {\n    let r = lone(1);\n}\n";
+
+test fn rec_with_a_body_error() {
+    let r = run_all(REC_BODY_ERROR);
+    let w = r.messages(1411);
+    debug.assert(r.count(1411) == 1 && has(&w, "`rec fn main.lone` is on no call cycle") && !r.lone, "a body with an error has no out-edges in stage0's graph either: its `rec fn` is on no cycle");
 }
 
 test fn partial_graph_answers() {

@@ -166,7 +166,8 @@ pub struct Graph {
     pub lib: vec.Vec<bool>,
     // per node: an unspecialized fn node (or non-generic/closure/glue/table node)
     pub plain: vec.Vec<bool>,
-    // per node: non-generic user fn whose body was checked cleanly within limits
+    // per node: a non-generic user fn whose out-edges are stage0's: its body checked cleanly within
+    // limits, or checked with an error (no out-edges in either graph)
     pub sure_fn: vec.Vec<bool>,
     // per CSR edge in `to`: true for `spawn` / `thread.start` spawn edges
     pub e_spawn: vec.Vec<bool>,
@@ -177,6 +178,8 @@ pub struct Graph {
     pub e_deny: vec.Vec<u8>,
     // per value site and node it reaches: (caller, token, callee), unsorted
     pub value_calls: vec.Vec<(u32, u32, u32)>,
+    // the user generic fns and methods declared `rec fn`, by decl
+    pub rec_generic: vec.Vec<u32>,
     pub x86: bool,
     pub whole: bool,
     // the first reason `whole` is false (`W_*`)
@@ -259,6 +262,7 @@ impl Graph {
             e_value: vec.Vec::<bool>.new(),
             e_deny: vec.Vec::<u8>.new(),
             value_calls: vec.Vec::<(u32, u32, u32)>.new(),
+            rec_generic: vec.Vec::<u32>.new(),
             x86: x86,
             whole: true,
             why: W_NONE,
@@ -993,6 +997,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         let (par, own) = x.gens(d as% u32);
         if par + own > 0 {
             if !x.instanced(d as% u32) { g.unknown(W_GENERIC); }
+            if x.pkg_kind(d as% u32) == PK_USER && ds.flags.as_slice()[d] & decls.F_REC != 0 { g.rec_generic.push(d as% u32); }
             continue;
         }
         if ds.flags.as_slice()[d] & decls.F_DISPATCH != 0 { continue; }
@@ -1387,7 +1392,10 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
         return;
     }
     let fl0 = tc.fx.body.as_slice()[d as usize];
-    if fl0 & tc_facts.B_CHECKED != 0 && fl0 & tc_facts.B_ERROR != 0 { return; }
+    if fl0 & tc_facts.B_CHECKED != 0 && fl0 & tc_facts.B_ERROR != 0 {
+        if !inst && x.pkg_kind(d) == PK_USER { g.sure_fn.as_mut_slice()[n as usize] = true; }
+        return;
+    }
     if fl0 & tc_facts.B_CHECKED == 0 || fl0 & tc_facts.B_UNKNOWN != 0 {
         g.open.as_mut_slice()[n as usize] = true;
         if x.pkg_kind(d) == PK_USER { g.unknown(W_BODY); }
