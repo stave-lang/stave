@@ -54,6 +54,29 @@ pub const KIND_SOURCE: u8 = 6;
 // Fix applicability (`SHAPE_FIX_APPLICABILITY`).
 pub const APPLICABILITY_PLACEHOLDER: u8 = 2;
 
+// What `explain` prints besides the shapes: the area and the rule of each code, whether it is
+// retired, and the allowed values of the text-literal holes. Read apart from `Registry` so a
+// diagnostics run does not copy them.
+pub struct Explain {
+    pub area: Strs,
+    pub rule: Strs,
+    pub retired: vec.Vec<bool>,
+    pub choice_first: vec.Vec<u32>,
+    pub choice_text: Strs,
+}
+
+impl Explain {
+    pub fn load() -> Explain {
+        return Explain.{
+            area: strs(&diag_templates.DIAG_AREA, &diag_templates.DIAG_AREA_OFF),
+            rule: strs(&diag_templates.DIAG_RULE, &diag_templates.DIAG_RULE_OFF),
+            retired: column(&diag_templates.DIAG_RETIRED),
+            choice_first: column(&diag_templates.HOLE_CHOICE_FIRST),
+            choice_text: strs(&diag_templates.CHOICE_TEXT, &diag_templates.CHOICE_TEXT_OFF),
+        };
+    }
+}
+
 pub struct Registry {
     pub number: vec.Vec<u16>,
     pub code: Strs,

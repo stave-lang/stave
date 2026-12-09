@@ -89,6 +89,20 @@ line; messages use the `stage1:` prefix as `stage1 fmt` does; exit codes are 0 o
 written, 1 compile diagnostics or new duplicates not in `FILE`, 2 bad command line / I/O /
 unsupported target or construct, 3 internal compiler error.
 
+**`stage1 explain EXXXX [--json]`** (the stage1 binary's registry lookup, run directly; `stave
+explain` stays stage0's): [cli.md](cli.md) `stave explain`, byte for byte, for every code of the
+registry (live and retired), in both forms. It reads no package and needs no library; the text is
+built from the tables of `generated/diag_templates` (the rule and area of each code included). The
+command line is stage0's for `explain`: `--json` and `--compiler auto|cpu|gpu` (read, changes
+nothing) are the only flags, `-h`/`--help` prints stage0's usage text on stdout and exits 0, a
+missing, malformed (not `E` and four digits, so also lower case), or extra code, an unknown or
+other flag, a repeated flag, and `--` are exit 2 with stage0's message. A well-formed code the
+registry does not hold is exit 2, `stage1: `EXXXX` is not a registered diagnostic code` on stderr.
+Messages start `stage1:` where stage0's start `stave:`; an argument that is not UTF-8 is exit 2
+(`argument N is not valid UTF-8`, N its position). The explain gate (`tools/ci-step/run.sh
+stage1-explain-gate`) holds stdout, stderr (`stage1:` read as `stave:`), and exit status to
+stage0's over every code of the registry in both forms, and over the negative command lines.
+
 **`stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
 [--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer, run directly; `stave ir opt` stays
 stage0's base passes): loads FILE with stage1's IR library (checked-ir.md "Loading" steps 1–3 and step 5, the bounds audit below level `opt`);
@@ -341,8 +355,8 @@ whose summary line or exit status differs, must be listed, with stage1's, in
 `tools/ci-step/stage1-corpus-known.txt`, and every listed one must still differ; the list only
 shrinks (`STAVE_BLESS=1` rewrites it, never past its `cap`, which it must have).
 
-**Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
-run in stage0, whatever `--compiler` says. They compile no program and print no summary line.
+**Commands that stage1 does not provide**: `stave unsafe-report`, `stave lowering`, and `stave daemon`
+always run in stage0, whatever `--compiler` says. They compile no program and print no summary line.
 `stave fix` checks in stage0 too (its rounds check edits that are not written yet); it takes no
 `--compiler` and prints no summary line. So does `stave run --interp` (the interpreter runs a
 module with the borrow side table, which stage0 lowers).
