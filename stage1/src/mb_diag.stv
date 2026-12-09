@@ -655,6 +655,12 @@ impl mb.Builder {
 
     // `&place` / `&mut place` with optional span override `sa..=sb`.
     pub fn borrow_span(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, mutable: bool, two: bool, sa: u32, sb: u32) -> (u32, u32) {
+        let rty = mb_place.ref_ty(x, mutable, self.v_ty.as_slice()[self.v_tag.len() - 1]);
+        return self.borrow_as(x, m, n, mutable, two, sa, sb, rty);
+    }
+
+    // `borrow_span` with the reference's type rty (NONE: not known, the body is refused).
+    pub fn borrow_as(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, mutable: bool, two: bool, sa: u32, sb: u32, rty: u32) -> (u32, u32) {
         let i = self.v_tag.len() - 1;
         let local = self.v_local.as_slice()[i];
         let plo = self.v_plo.as_slice()[i];
@@ -665,7 +671,6 @@ impl mb.Builder {
             self.value(mb.V_NEVER, 0, 0, 0, NONE);
             return (NONE, NONE);
         }
-        let rty = mb_place.ref_ty(x, mutable, ty);
         if rty == NONE {
             self.unknown(mir.Q_TYPE);
             self.value(mb.V_NEVER, 0, 0, 0, NONE);
