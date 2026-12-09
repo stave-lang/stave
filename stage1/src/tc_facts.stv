@@ -199,6 +199,10 @@ pub fn mark_unk(o: u8) -> u8 {
     return (o & ~B_SIMD_UNK) | B_ERROR_UNK;
 }
 
+// The refusal of a run whose last checks left a value undecided where stage0 reports
+// (`Facts.open`).
+pub const OPEN_REFUSAL: &str = "a method named through its type made a fn value with a generic parameter not bound, typed by stage0's checker as this stage does not";
+
 pub struct Facts {
     pub tok: vec.Vec<u32>,
     pub d: vec.Vec<u32>,
@@ -233,6 +237,9 @@ pub struct Facts {
     // the bodies (and passes) whose only `tc_silent` form is a SIMD type
     pub ss_d: vec.Vec<u32>,
     pub ss_pass: vec.Vec<u32>,
+    // the checks (decl, pass) that left a value undecided where stage0 reports (`open`)
+    pub op_d: vec.Vec<u32>,
+    pub op_pass: vec.Vec<u32>,
 }
 
 // The facts of a program of n node rows and nd decls, none recorded.
@@ -267,6 +274,8 @@ pub fn new(n: usize, nd: usize) -> Facts {
         su_pass: vec.Vec::<u32>.new(),
         ss_d: vec.Vec::<u32>.new(),
         ss_pass: vec.Vec::<u32>.new(),
+        op_d: vec.Vec::<u32>.new(),
+        op_pass: vec.Vec::<u32>.new(),
     };
 }
 
@@ -337,6 +346,22 @@ impl Facts {
     pub fn is_silent(&self, d: u32, pass: u32) -> bool {
         let n = self.su_d.len();
         return n > 0 && self.su_d.as_slice()[n - 1] == d && self.su_pass.as_slice()[n - 1] == pass;
+    }
+
+    // Check pass `pass` of body d left a value undecided where stage0's checker reports a
+    // diagnostic this stage does not word.
+    pub fn open(&mut self, d: u32, pass: u32) {
+        self.op_d.push(d);
+        self.op_pass.push(pass);
+    }
+
+    // Whether the last check (`last_pass`, per decl) of a body left such a value: the run's
+    // diagnostics may be short of stage0's whatever else the body reports (`OPEN_REFUSAL`).
+    pub fn any_open(&self, last_pass: &[u32]) -> bool {
+        for i in 0..self.op_d.len() {
+            if self.op_pass.as_slice()[i] == last_pass[self.op_d.as_slice()[i] as usize] { return true; }
+        }
+        return false;
     }
 
     // Check pass of body d met a form where stage0 may report a code this stage does not.

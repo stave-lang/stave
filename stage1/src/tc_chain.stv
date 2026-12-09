@@ -689,15 +689,19 @@ impl tc_rows.Typeck {
 
     // A method named through its type (chain r at `S_ASSOC`) made a value at `node`: its
     // signature's fn type with its impl's params bound from the type and its own from the
-    // written arguments, as stage0's `value_of`. UNK while a param is unbound (an impl param
-    // stage0 reports as E0202 `infer`, an own param it leaves as it is).
+    // written arguments, as stage0's `value_of`. UNK while a param is unbound: stage0 reports an
+    // impl param as E0202 `infer` and leaves an own param in the fn type (E0201 where a type is
+    // expected), which this stage does not word, so the check is open (`Facts.open`).
     fn assoc_value_at(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, node: usize) -> u32 {
         let m = self.acc.as_slice()[r];
         let b = self.blo.as_slice()[r];
         if b == NONE { return UNK; }
         let n = self.call_n(sg, ds, m);
         for i in 0..n {
-            if self.binds.as_slice()[b as usize + i] == NONE { return UNK; }
+            if self.binds.as_slice()[b as usize + i] == NONE {
+                self.fx.open(self.cur_d, self.pass);
+                return UNK;
+            }
         }
         let ft = self.sig_fn_type(sg, m);
         if ft == UNK { return UNK; }
