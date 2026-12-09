@@ -791,18 +791,22 @@ fn without_path(b: &[u8]) -> vec.Vec<u8> {
 }
 
 test fn a_short_run_with_errors_is_refused_by_check_and_effects() {
-    // a type error beside a recursion reason, and beside a graph cut at stage0's limits: each
-    // command prints the errors, then the first reason, and exits 2
+    // a type error beside a recursion reason: each command prints the error, then the reason,
+    // and exits 2; beside an instance past stage0's depth: both errors, exit 1 (stage0's)
     let rec_src = "struct W<T> {\n    v: T,\n}\nfn walk(n: u32) -> u32 {\n    let w = W::<u32>.{ v: n };\n    if n == 0u32 { return 0u32; }\n    return walk(n -% 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let x = walk(3u32);\n}\n";
     let rec_line = "stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
     let cut_src = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
-    let cut_line = "stage1: `lower` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits\n";
     for k in 0u32..4u32 {
-        let (src, line) = if k < 2u32 then (rec_src, rec_line) else (cut_src, cut_line);
+        let src = if k < 2u32 then rec_src else cut_src;
         let r = run_disk(src, k % 2u32 == 1u32);
         let err = r.err.as_slice();
-        debug.assert(r.code == fmt_cmd.EXIT_USAGE && r.effects.is_none(), "refused: exit 2, no report");
-        debug.assert(end_of(err, "error[E0201]") <= err.len() && text.ends_with(err, mem.str_bytes(line)), "the error printed, the reason said after it");
+        if k < 2u32 {
+            debug.assert(r.code == fmt_cmd.EXIT_USAGE && r.effects.is_none(), "refused: exit 2, no report");
+            debug.assert(end_of(err, "error[E0201]") <= err.len() && text.ends_with(err, mem.str_bytes(rec_line)), "the error printed, the reason said after it");
+        } else {
+            debug.assert(r.code == fmt_cmd.EXIT_USER && r.effects.is_none(), "rejected: exit 1, no report");
+            debug.assert(end_of(err, "error[E0201]") <= err.len() && end_of(err, "error[E0902]") <= err.len() && end_of(err, "stage1:") > err.len(), "both errors printed, no reason");
+        }
     }
 }
 
@@ -903,20 +907,21 @@ test fn an_undecided_cycle_of_a_whole_graph_refuses() {
     }
 }
 
-test fn an_instance_past_stage0s_limits_refuses() {
-    // a call whose argument type grows with each instance of one generic: the graph cuts it where
-    // stage0 does (stage0: E0902)
+test fn an_instance_past_stage0s_limits_is_rejected() {
+    // a call whose argument type grows with each instance of one generic: the depth check's
+    // E0902 at the call asking for the 65th instance, and no graph
     let src = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
-    let line = "stage1: `lower` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits\n";
+    let want = ":3:13: error[E0902]: instantiation depth limit (64) exceeded at `main.f`\n  :3:13: instantiated here\n  fix: stop the recursive instantiation of `main.f`: its type arguments must not grow on each level\n";
     let c = run_disk(src, false);
-    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
+    debug.assert(c.code == fmt_cmd.EXIT_USER && text.eq_str(without_path(c.err.as_slice()).as_slice(), want), "check prints stage0's E0902, exit 1");
     let e = run_disk(src, true);
-    debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none() && text.starts_with(e.err.as_slice(), mem.str_bytes("stage1: `lower` is not implemented yet for this program: ")), "effects refuses: no report");
+    debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none() && text.eq_str(without_path(e.err.as_slice()).as_slice(), want), "effects prints it too, no report");
     // a drop whose glue drops a type that grows with each instance of the `drop`: the chain goes
-    // through the glue, as stage0's
+    // through the glue, as stage0's, and the graph's first cut is E0902 case `graph`
     let dsrc = "struct W<T> {\n    pub v: T,\n}\nimpl<T> Drop for W<T> {\n    fn drop(&mut self) {\n        let w = W::<Option<T>>.{ v: Option.None };\n    }\n}\nfn main() -> i32 {\n    let w = W::<u32>.{ v: 1u32 };\n    return 0;\n}\n";
+    let dwant = ":6:13: error[E0902]: call graph limit exceeded at `main.impl.drop`\n  :6:13: this body requests instances without end\n  fix: stop the recursive instantiation of `main.impl.drop` through calls, fn values, or drops: its type arguments must not grow on each level\n";
     let dc = run_disk(dsrc, false);
-    debug.assert(dc.code == fmt_cmd.EXIT_USAGE && text.eq_str(dc.err.as_slice(), line), "a chain through drops: check refuses");
+    debug.assert(dc.code == fmt_cmd.EXIT_USER && text.eq_str(without_path(dc.err.as_slice()).as_slice(), dwant), "a chain through drops: check prints stage0's E0902 case `graph`");
 }
 
 test fn a_chain_of_distinct_generics_is_checked() {

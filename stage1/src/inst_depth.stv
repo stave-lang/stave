@@ -1,0 +1,260 @@
+// The instantiation depth check (E0902), stage0's `mono::depth_check`, run where the checker's
+// tables are complete and before the call graph: from every non-generic fn and method with a
+// checked body without error, in decl order, the generic instances its call sites ask for, depth
+// first, each instance's arguments put into its own body's sites (a trait method's site reaches
+// the method of the impl its `Self` has). A site is a call of a fn or method, a fn item made a
+// value, a trait method named through its trait or a bound, a user operator, and a `for` loop's
+// `next`, each with generic arguments; an f-string hole's `Display.fmt` is none. The sites of a
+// body are read in token order. An instance is expanded once (the first time any chain reaches
+// it); one that would be the 65th instance of its generic on the current chain is E0902 at the
+// site that asks for it, once per generic, and is not expanded. Past 1,048,576 distinct
+// instances the check stops as stage0's does.
+//
+// A site whose instance this stage does not make (its arguments or impl not known, a target row
+// not decided) or a body not decided leaves the answer short (`Deep.unknown`):
+// stage0 may follow a chain there that this check does not. Not under a root of a built-in
+// package: its instances are of built-in code over built-in types only (that code names no user
+// fn, and no user impl is of a built-in trait for a built-in type), the same in every program,
+// and stage0 finds none past the depth there; it is walked for the instances it marks expanded.
+import ast;
+import bkinds;
+import callgraph;
+import decls;
+import diag;
+import files;
+import inst;
+import intern;
+import items;
+import lex;
+import modules;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import typeck;
+import ir.types;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// The most instances of one generic on one chain.
+pub const INST_DEPTH: u32 = 64;
+// The most distinct instances the check visits.
+const INST_BUDGET: usize = 1048576;
+
+// Why a program is refused whose depth check is short (`Deep.unknown`) and whose call graph
+// has more instances of one generic than the depth.
+pub const REFUSAL: &str = "an instantiation chain the depth check does not follow";
+
+// What a target row asks for (`site`): no instance, the instance of a callee with the arguments
+// in `inst.St.cargs`, or an instance not known here.
+const S_NONE: u8 = 0;
+const S_INST: u8 = 1;
+const S_UNKNOWN: u8 = 2;
+
+// What a decl's body is to the check (`body_state`): none (or one with an error), a checked body
+// without error, or not known.
+const BODY_NONE: u8 = 0;
+const BODY_OK: u8 = 1;
+const BODY_UNKNOWN: u8 = 2;
+
+// The E0902 diagnostics of a program, in the order the check finds them: the token of the site
+// that asks for the instance past the depth, and the instance's generic.
+pub struct Deep {
+    pub tok: vec.Vec<u32>,
+    pub decl: vec.Vec<u32>,
+    // a chain stage0 may follow and this check does not: no E0902 found is not an answer
+    pub unknown: bool,
+}
+
+impl Deep {
+    // Whether the check found an instance past the depth: stage0 builds no call graph then.
+    pub fn fired(&self) -> bool {
+        return self.tok.len() > 0;
+    }
+}
+
+// The check over a checked program (`tc` after its rounds and every pass that flags bodies with
+// an error). The instances' types are made in sg's table (appended: no type the checker gave
+// changes) with their kinds in bk.
+pub fn check(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> Deep {
+    let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
+    let n0 = tab.len();
+    let dp = walk(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, &mut tab, x86);
+    let mut made = vec.Vec::<u32>.new();
+    for k in n0..tab.len() {
+        made.push(k as% u32);
+    }
+    if made.len() > 0 { bkinds.extend(bk, &mut tc.tq, sg, &mut tab, ds, md, made.as_slice()); }
+    mem.swap(&mut sg.cx.tab, &mut tab);
+    return dp;
+}
+
+// E0902 for each instance of dp, at its site.
+pub fn report(d: &mut diag.Diags, dp: &Deep, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+    let mut path = vec.Vec::<u8>.new();
+    for i in 0..dp.tok.len() {
+        path.clear();
+        decls.decl_path(&mut path, ds, md, nm, dp.decl.as_slice()[i]);
+        let (f, s, z) = modules.tok_span(lx, set, t, dp.tok.as_slice()[i]);
+        d.begin(902, "");
+        d.arg("generic", path.as_slice());
+        d.end(f, s, z);
+    }
+}
+
+// E0902 case `graph` at the span of the node whose expansion asked for g's first cut instance
+// (a fn's name, a glue's site), with that instance's generic, or "drop glue" for a glue past the
+// node budget. Only for a cut that is stage0's (`callgraph.Graph.cut_is_stage0s`).
+pub fn report_cut(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+    let by = g.cut_from as usize;
+    let (f, s, z) = if g.kind.as_slice()[by] == callgraph.NK_FN then decls.span(ds, md, lx, set, t, g.decl.as_slice()[by]) else modules.tok_span(lx, set, t, g.tok.as_slice()[by]);
+    let mut path = vec.Vec::<u8>.new();
+    if g.cut_decl == NONE {
+        path.extend_from_slice(mem.str_bytes("drop glue"));
+    } else {
+        decls.decl_path(&mut path, ds, md, nm, g.cut_decl);
+    }
+    d.begin(902, "graph");
+    d.arg("generic", path.as_slice());
+    d.end(f, s, z);
+}
+
+// The check, with the types it makes in tab (sg's own is not read).
+fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, tab: &mut types.Table, x86: bool) -> Deep {
+    let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
+    let mut st = inst.St.new(tab.len(), ds);
+    let ops = tc.tq.tr.lang.ops.as_slice();
+    let nd = ds.decls();
+    let (rlo, rows) = callgraph.rows_by_decl(&tc.fx, nd);
+    let mut out = Deep.{ tok: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), unknown: false };
+    let mut seen = inst.Keys.new(nd);
+    let mut seen_decl = vec.Vec::<u32>.new();
+    let mut on_chain = col.filled(nd, 0u32);
+    let mut reported = col.filled(nd, false);
+    // the frames of the current chain: decl, next row (an index into rows), end of its rows,
+    // and where its arguments start in args
+    let mut f_decl = vec.Vec::<u32>.new();
+    let mut f_next = vec.Vec::<u32>.new();
+    let mut f_hi = vec.Vec::<u32>.new();
+    let mut f_alo = vec.Vec::<u32>.new();
+    let mut args = vec.Vec::<u32>.new();
+    let mut w = vec.Vec::<u32>.new();
+    for root in 0..nd {
+        let k = ds.kind.as_slice()[root];
+        if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+        let (par, own) = ix.gens(root as% u32);
+        if par + own > 0 { continue; }
+        let user = ix.pkg_kind(root as% u32) != inst.PK_BUILTIN;
+        let bs = body_state(sg, ds, tree, tc, root as% u32, x86);
+        if bs == BODY_UNKNOWN && user { out.unknown = true; }
+        if bs != BODY_OK { continue; }
+        f_decl.push(root as% u32);
+        f_next.push(rlo.as_slice()[root]);
+        f_hi.push(rlo.as_slice()[root + 1]);
+        f_alo.push(0);
+        // the frame whose arguments `st` has entered
+        let mut entered = NONE;
+        while f_decl.len() > 0 {
+            let top = f_decl.len() - 1;
+            let q = f_next.as_slice()[top];
+            if q >= f_hi.as_slice()[top] {
+                let lo = f_alo.as_slice()[top] as usize;
+                if args.len() > lo {
+                    let dd = f_decl.as_slice()[top] as usize;
+                    let c = on_chain.as_slice()[dd] - 1;
+                    on_chain.as_mut_slice()[dd] = c;
+                }
+                args.truncate(lo);
+                f_decl.truncate(top);
+                f_next.truncate(top);
+                f_hi.truncate(top);
+                f_alo.truncate(top);
+                entered = NONE;
+                continue;
+            }
+            f_next.as_mut_slice()[top] = q + 1;
+            if entered != top as% u32 {
+                st.enter(&args.as_slice()[f_alo.as_slice()[top] as usize..args.len()]);
+                entered = top as% u32;
+            }
+            let r = rows.as_slice()[q as usize] as usize;
+            let (s, c) = site(&ix, tab, &mut st, ops, r);
+            if s == S_UNKNOWN && user { out.unknown = true; }
+            if s != S_INST || st.cargs.len() == 0 { continue; }
+            let cb = body_state(sg, ds, tree, tc, c, x86);
+            if cb == BODY_UNKNOWN && user { out.unknown = true; }
+            if cb != BODY_OK { continue; }
+            if seen_decl.len() >= INST_BUDGET { return out; }
+            w.clear();
+            w.extend_from_slice(st.cargs.as_slice());
+            if seen.find(seen_decl.as_slice(), c, w.as_slice()) != NONE { continue; }
+            let v = seen_decl.len() as% u32;
+            seen.add_node();
+            seen_decl.push(c);
+            seen.insert(v, c, w.as_slice());
+            let n = on_chain.as_slice()[c as usize];
+            if n >= INST_DEPTH {
+                if !reported.as_slice()[c as usize] {
+                    reported.as_mut_slice()[c as usize] = true;
+                    out.tok.push(tc.fx.tok.as_slice()[r]);
+                    out.decl.push(c);
+                }
+                continue;
+            }
+            on_chain.as_mut_slice()[c as usize] = n + 1;
+            f_decl.push(c);
+            f_next.push(rlo.as_slice()[c as usize]);
+            f_hi.push(rlo.as_slice()[c as usize + 1]);
+            f_alo.push(args.len() as% u32);
+            args.extend_from_slice(w.as_slice());
+        }
+    }
+    return out;
+}
+
+// What target row r of the body being read asks for (`S_*`), with its callee: a fn or method
+// with generics (its arguments in `st.cargs`), or the impl method a trait method reaches.
+fn site(ix: &inst.In, tab: &mut types.Table, st: &mut inst.St, ops: &[u32], r: usize) -> (u8, u32) {
+    let k = ix.fx.kind.as_slice()[r];
+    if k == tc_facts.T_UNK { return (S_UNKNOWN, NONE); }
+    let mut recv = false;
+    let mut c = NONE;
+    if k == tc_facts.T_FN || k == tc_facts.T_TRAIT {
+        c = ix.fx.decl.as_slice()[r];
+    } else if k == tc_facts.T_METHOD || k == tc_facts.T_NEXT {
+        c = ix.fx.decl.as_slice()[r];
+        recv = true;
+    } else if k == tc_facts.T_OP {
+        c = ix.fx.meth.as_slice()[r];
+        recv = true;
+    } else {
+        return (S_NONE, NONE);
+    }
+    if c == NONE || c as usize >= ix.ds.decls() { return (S_UNKNOWN, NONE); }
+    if ix.ds.kind.as_slice()[c as usize] == decls.DK_TRAIT_METHOD {
+        let (found, m) = inst.trait_method_in(ix, tab, st, ops, r, c, true);
+        if found == inst.TM_OP || found == inst.TM_SCALAR { return (S_NONE, NONE); }
+        if found != inst.TM_FOUND { return (S_UNKNOWN, NONE); }
+        return (S_INST, m);
+    }
+    let (par, own) = ix.gens(c);
+    if par + own == 0 { return (S_NONE, NONE); }
+    if !inst.callee_args_in(ix, tab, st, r, c, recv) { return (S_UNKNOWN, NONE); }
+    return (S_INST, c);
+}
+
+// What decl d's body is to the check (`BODY_*`): stage0 reads only a checked body without error.
+// One stage0 may report an error in that this stage does not word (`tc_facts.B_ERROR_UNK`) is
+// read: where stage0 has none, this is its walk; where it has one, stage0 rejects the program for
+// it whatever this check finds.
+fn body_state(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, d: u32, x86: bool) -> u8 {
+    if !typeck.is_body(sg, ds, tree, d as usize, x86) { return BODY_NONE; }
+    let f = tc.fx.body.as_slice()[d as usize];
+    if f & tc_facts.B_CHECKED != 0 && f & tc_facts.B_ERROR != 0 { return BODY_NONE; }
+    if f & tc_facts.B_CHECKED == 0 || f & tc_facts.B_UNKNOWN != 0 { return BODY_UNKNOWN; }
+    return BODY_OK;
+}

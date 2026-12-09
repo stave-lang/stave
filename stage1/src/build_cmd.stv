@@ -39,6 +39,7 @@ import gates;
 import harness;
 import holds;
 import inherited;
+import inst_depth;
 import intern;
 import ir_build;
 import ir_cmd;
@@ -1110,9 +1111,27 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 no_borrowck_line = true;
             }
             // after the dumps of the checker's tables are taken: the graph may make types
-            let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
-            // a graph that cut an instance: no check of it has an answer, and none runs on it
-            if cg.capped { short.add("lower", mem.str_bytes(effects_report.refusal_capped(&cg))); }
+            // stage0's checker ends in the instantiation depth check, then builds the call graph
+            // only when it found no instance past the depth
+            let dp = inst_depth.check(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, x86);
+            inst_depth.report(&mut d, &dp, &ds, &md, &nm, &lx, set, &toks);
+            let cg = if dp.fired() then callgraph.Graph.deep(ds.decls(), x86) else callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
+            // a graph that cut an instance: no check of it has an answer, and none runs on it;
+            // stage0 rejects the program at its first cut (E0902 case `graph`), worded when this
+            // cut is stage0's first and the depth check answered (else stage0 may have found an
+            // instance past the depth instead)
+            if cg.capped && !dp.fired() {
+                if !dp.unknown && cg.cut_is_stage0s() {
+                    inst_depth.report_cut(&mut d, &cg, &ds, &md, &nm, &lx, set, &toks);
+                } else {
+                    short.add("lower", mem.str_bytes(effects_report.refusal_capped(&cg)));
+                }
+            }
+            // a chain the depth check did not follow may hold an instance past the depth where
+            // the graph has more instances of one generic than the depth
+            if !cg.capped && dp.unknown && cg.max_instances() > inst_depth.INST_DEPTH {
+                short.add("typeck", mem.str_bytes(inst_depth.REFUSAL));
+            }
             let (fx, rec_short, lone_short) = recursion.check_all(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
             rec_fx = fx;
             // stage0 may report a recursion error this run does not word
