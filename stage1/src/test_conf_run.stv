@@ -77,7 +77,7 @@ test fn a_refused_build_compares_only_final_codes() {
     // a typeck code is not final before typeck: not run
     let s1 = spec_of(rows(&[0u8], &[201u16], &["a.stv"], &[3u32]));
     let v1 = conf_run.judge_incomplete(&s1, mem.str_bytes("typeck"), 2, ty, &none);
-    debug.assert(v1.o == conf_run.O_NEEDS && lines_are(&v1.details, &["typeck"]), "needs typeck");
+    debug.assert(v1.o == conf_run.O_NEEDS && lines_are(&v1.details, &["typeck", "missing, not final: error E0201 at a.stv:3"]), "needs typeck, the code not printed listed");
     // a resolve code is final before typeck: its absence fails
     let s2 = spec_of(rows(&[0u8], &[106u16], &["a.stv"], &[3u32]));
     let v2 = conf_run.judge_incomplete(&s2, mem.str_bytes("typeck"), 2, ty, &none);
@@ -99,7 +99,7 @@ test fn a_refused_build_compares_only_final_codes() {
 
 test fn a_refused_build_fails_on_any_code_it_printed_unexpected() {
     let ty = mem.str_bytes("stage1: `typeck` is not implemented yet for this program: x\n");
-    let stop_ty = "(stopped before `typeck`, not implemented yet; these codes are final)";
+    let stop_ty = "(stopped before `typeck`, not implemented yet)";
     let cmp_ty = "compiler: `typeck` is not implemented yet for this program: x";
     // a code of the refused stage on the wrong line: unexpected; its expected line is not final
     let s1 = spec_of(rows(&[0u8], &[201u16], &["a.stv"], &[7u32]));
@@ -123,7 +123,46 @@ test fn a_refused_build_fails_on_any_code_it_printed_unexpected() {
     let mi = mem.str_bytes("stage1: `mir` is not implemented yet for this program: x\n");
     let o5 = rows(&[0u8], &[501u16], &["mir2_alone.stv"], &[24u32]);
     let v5 = conf_run.judge_incomplete(&spec_of(harness.Observed.new()), mem.str_bytes("mir"), 2, mi, &o5);
-    debug.assert(v5.o == conf_run.O_FAILED && lines_are(&v5.details, &["unexpected: error E0501 at mir2_alone.stv:24", "(stopped before `mir`, not implemented yet; these codes are final)", "compiler: `mir` is not implemented yet for this program: x"]), "mir2_alone");
+    debug.assert(v5.o == conf_run.O_FAILED && lines_are(&v5.details, &["unexpected: error E0501 at mir2_alone.stv:24", "(stopped before `mir`, not implemented yet)", "compiler: `mir` is not implemented yet for this program: x"]), "mir2_alone");
+    // a final code missing next to an unexpected one: stage0's line, the codes compared final
+    let s6 = spec_of(rows(&[0u8], &[106u16], &["a.stv"], &[3u32]));
+    let v6 = conf_run.judge_incomplete(&s6, mem.str_bytes("typeck"), 2, ty, &rows(&[0u8], &[201u16], &["a.stv"], &[5u32]));
+    debug.assert(v6.o == conf_run.O_FAILED && lines_are(&v6.details, &["missing: error E0106 at a.stv:3", "unexpected: error E0201 at a.stv:5", "(stopped before `typeck`, not implemented yet; these codes are final)", cmp_ty]), "final missing and unexpected");
+}
+
+test fn a_refused_build_counts_each_code_and_warning() {
+    let ty = mem.str_bytes("stage1: `typeck` is not implemented yet for this program: x\n");
+    let cmp_ty = "compiler: `typeck` is not implemented yet for this program: x";
+    let once = rows(&[0u8], &[201u16], &["a.stv"], &[3u32]);
+    let twice = rows(&[0u8, 0u8], &[201u16, 201u16], &["a.stv", "a.stv"], &[3u32, 3u32]);
+    // expected twice, printed once: the second is not final
+    let v1 = conf_run.judge_incomplete(&spec_of(twice), mem.str_bytes("typeck"), 2, ty, &once);
+    debug.assert(v1.o == conf_run.O_NEEDS && lines_are(&v1.details, &["typeck", "missing, not final: error E0201 at a.stv:3"]), "expected twice, printed once");
+    // expected once, printed twice: one is unexpected
+    let twice2 = rows(&[0u8, 0u8], &[201u16, 201u16], &["a.stv", "a.stv"], &[3u32, 3u32]);
+    let v2 = conf_run.judge_incomplete(&spec_of(rows(&[0u8], &[201u16], &["a.stv"], &[3u32])), mem.str_bytes("typeck"), 2, ty, &twice2);
+    debug.assert(v2.o == conf_run.O_FAILED && lines_are(&v2.details, &["unexpected: error E0201 at a.stv:3", "(stopped before `typeck`, not implemented yet)", cmp_ty]), "expected once, printed twice");
+    // a warning of a stage not final, not expected
+    let w = rows(&[1u8], &[1411u16], &["a.stv"], &[2u32]);
+    let v3 = conf_run.judge_incomplete(&spec_of(harness.Observed.new()), mem.str_bytes("typeck"), 2, ty, &w);
+    debug.assert(v3.o == conf_run.O_FAILED && lines_are(&v3.details, &["unexpected: warning E1411 at a.stv:2", "(stopped before `typeck`, not implemented yet)", cmp_ty]), "an unexpected warning, not final");
+    // an expected warning not printed: not final either
+    let none = harness.Observed.new();
+    let v4 = conf_run.judge_incomplete(&spec_of(rows(&[1u8], &[1411u16], &["a.stv"], &[2u32])), mem.str_bytes("typeck"), 2, ty, &none);
+    debug.assert(v4.o == conf_run.O_NEEDS && lines_are(&v4.details, &["typeck", "missing, not final: warning E1411 at a.stv:2"]), "an expected warning not printed");
+}
+
+test fn the_inherited_and_recursion_reasons_leave_type_check_codes_open() {
+    let s = spec_of(rows(&[0u8], &[704u16], &["a.stv"], &[4u32]));
+    let none = harness.Observed.new();
+    let names = ["inherited", "recursion", "typeck", "sigs"];
+    for k in 0..names.len() {
+        let st = names[k];
+        let line = f"stage1: `{st}` is not implemented yet for this program: x\n";
+        let v = conf_run.judge_incomplete(&s, mem.str_bytes(st), 2, line.as_bytes(), &none);
+        debug.assert(v.o == conf_run.O_NEEDS && v.details.len() == 2, st);
+    }
+    debug.assert(fmt_cmd.final_below(mem.str_bytes("inherited")) == fmt_cmd.ST_TYPECK && fmt_cmd.final_below(mem.str_bytes("mir")) == fmt_cmd.ST_BORROWCK && fmt_cmd.final_below(mem.str_bytes("lower")) == fmt_cmd.ST_LOWER, "stage ranks");
 }
 
 test fn only_a_refusal_is_a_gap_every_other_exit_2_fails() {
@@ -147,7 +186,7 @@ test fn a_target_without_front_end_is_judged_on_its_parse() {
     // a typeck code: not final after parsing
     let neg = spec_of(rows(&[0u8], &[202u16], &["a.stv"], &[5u32]));
     let v1 = conf_run.judge_parsed_only(&neg, "gpu-sm86", 0, mem.str_bytes(""), &none);
-    debug.assert(v1.o == conf_run.O_NEEDS && lines_are(&v1.details, &["resolve"]), "needs resolve");
+    debug.assert(v1.o == conf_run.O_NEEDS && lines_are(&v1.details, &["resolve", "missing, not final: error E0202 at a.stv:5"]), "needs resolve");
     // a parse code is final: present, the test still needs the stages after parsing; absent, it
     // fails
     let p = spec_of(rows(&[0u8], &[4u16], &["a.stv"], &[2u32]));
@@ -191,12 +230,14 @@ test fn report_lines_and_counts_are_stage0_s() {
     let mut n = vec.Vec::<string.String>.new();
     n.push(string.String.from_str("codegen"));
     r.push(mem.str_bytes("d.stv"), conf_run.O_NEEDS, n.as_slice());
-    let want = "ok        a.stv\nFAILED    b.stv [x86_64-linux-v3]\n    compiler exit 0, expected 1\nMALFORMED c\n    compiler exit 0, expected 1\nnot run   d.stv: needs codegen (not implemented yet)\n";
+    n.push(string.String.from_str("missing, not final: error E0201 at e.stv:3"));
+    r.push(mem.str_bytes("e.stv"), conf_run.O_NEEDS, n.as_slice());
+    let want = "ok        a.stv\nFAILED    b.stv [x86_64-linux-v3]\n    compiler exit 0, expected 1\nMALFORMED c\n    compiler exit 0, expected 1\nnot run   d.stv: needs codegen (not implemented yet)\nnot run   e.stv: needs codegen (not implemented yet)\n    missing, not final: error E0201 at e.stv:3\n";
     debug.assert(text.eq_str(r.out.as_slice(), want), "lines");
     let sm = r.summary();
-    debug.assert(text.eq_str(sm.as_bytes(), "conformance: 0 negative, 0 positive; 1 passed, 1 failed, 1 malformed, 0 not run, 1 not run (stage not implemented)\n"), "summary");
+    debug.assert(text.eq_str(sm.as_bytes(), "conformance: 0 negative, 0 positive; 1 passed, 1 failed, 1 malformed, 0 not run, 2 not run (stage not implemented)\n"), "summary");
     let c = conf_run.counts_of(sm.as_bytes()).unwrap();
-    debug.assert(c[2] == 1 && c[3] == 1 && c[4] == 1 && c[6] == 1, "the summary parses back");
+    debug.assert(c[2] == 1 && c[3] == 1 && c[4] == 1 && c[6] == 2, "the summary parses back");
     debug.assert(conf_run.counts_of(mem.str_bytes("conformance: 1 negative")).is_none(), "a short line is no report");
     debug.assert(text.eq_str(conf_run.debug_text(mem.str_bytes("a\"b\\\n\t\x01")).as_bytes(), "\"a\\\"b\\\\\\n\\t\\u{1}\""), "Rust's {:?}");
     debug.assert(text.eq_str(conf_run.debug_text(mem.str_bytes("a\u{200b}b\u{e9}\u{1}\u{a0}\u{301}\u{7f}\u{9f}\u{feff}\u{e000}\u{4e2d}")).as_bytes(), "\"a\\u{200b}b\u{e9}\\u{1}\\u{a0}\\u{301}\\u{7f}\\u{9f}\\u{feff}\\u{e000}\u{4e2d}\""), "Rust's {:?} of non-ASCII: format, space, mark, control, private use escaped; letters kept");

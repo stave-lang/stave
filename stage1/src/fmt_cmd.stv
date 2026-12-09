@@ -77,6 +77,33 @@ pub fn refused_stage(err: &[u8]) -> Option<string.String> {
     return Option.Some(text.string_of(&line[head.len()..at]));
 }
 
+// Stages in pipeline order, as stage0 assigns diagnostic codes to them.
+pub const ST_READ: u8 = 0;
+pub const ST_LEX: u8 = 1;
+pub const ST_ITEMS: u8 = 2;
+pub const ST_PARSE: u8 = 3;
+pub const ST_RESOLVE: u8 = 4;
+pub const ST_TYPECK: u8 = 5;
+pub const ST_BORROWCK: u8 = 6;
+pub const ST_LOWER: u8 = 7;
+// no stage: a code from outside the pipeline, or retired
+pub const ST_NONE: u8 = 255;
+
+// The codes final after a refusal naming stage: those of the stages before the returned one, at
+// most through borrowck (stage0 judges a build stopped at lowering or later on those). The
+// `recursion` and `inherited` reasons may leave out type-check codes (E1402, E1409; E0702,
+// E0704, or the error of a body they refuse).
+pub fn final_below(stage: &[u8]) -> u8 {
+    if text.eq_str(stage, "read") { return ST_READ; }
+    if text.eq_str(stage, "lex") { return ST_LEX; }
+    if text.eq_str(stage, "items") { return ST_ITEMS; }
+    if text.eq_str(stage, "parse") { return ST_PARSE; }
+    if text.eq_str(stage, "resolve") { return ST_RESOLVE; }
+    if text.eq_str(stage, "typeck") || text.eq_str(stage, "sigs") || text.eq_str(stage, "recursion") || text.eq_str(stage, "inherited") { return ST_TYPECK; }
+    if text.eq_str(stage, "borrowck") || text.eq_str(stage, "mir") { return ST_BORROWCK; }
+    return ST_LOWER;
+}
+
 // The text of an OS error as Rust's `io::Error` prints it: the C library's message and the
 // error number.
 pub fn os_message(e: io.Error) -> string.String {
