@@ -166,7 +166,8 @@ pub struct Graph {
     pub lib: vec.Vec<bool>,
     // per node: an unspecialized fn node (or non-generic/closure/glue/table node)
     pub plain: vec.Vec<bool>,
-    // per node: non-generic user fn whose body was checked cleanly within limits
+    // per node: a non-generic user fn whose out-edges are stage0's: its body checked cleanly within
+    // limits, or checked with an error (no out-edges in either graph)
     pub sure_fn: vec.Vec<bool>,
     // per CSR edge in `to`: true for `spawn` / `thread.start` spawn edges
     pub e_spawn: vec.Vec<bool>,
@@ -177,10 +178,16 @@ pub struct Graph {
     pub e_deny: vec.Vec<u8>,
     // per value site and node it reaches: (caller, token, callee), unsorted
     pub value_calls: vec.Vec<(u32, u32, u32)>,
+    // the user generic fns and methods declared `rec fn` that may have an instance
+    // (`may_instance`), by decl
+    pub rec_generic: vec.Vec<u32>,
     pub x86: bool,
     pub whole: bool,
     // the first reason `whole` is false (`W_*`)
     pub why: u8,
+    // a reason `whole` is false that no open node shows: an edge may lack anywhere (else each
+    // edge that lacks leaves an open node, and what reaches no open node has all its edges)
+    pub unplaced: bool,
     pub truncated: bool,
     // a call of a live body has no edge to its callee (`W_CALL`): the effects of what reaches it
     // are not known, whatever else made the graph not whole
@@ -256,9 +263,11 @@ impl Graph {
             e_value: vec.Vec::<bool>.new(),
             e_deny: vec.Vec::<u8>.new(),
             value_calls: vec.Vec::<(u32, u32, u32)>.new(),
+            rec_generic: vec.Vec::<u32>.new(),
             x86: x86,
             whole: true,
             why: W_NONE,
+            unplaced: false,
             truncated: false,
             unresolved: false,
             capped: false,
@@ -272,6 +281,12 @@ impl Graph {
 
     // No answer holds for the program, for reason w.
     fn unknown(&mut self, w: u8) {
+        self.unknown_open(w);
+        self.unplaced = true;
+    }
+
+    // `unknown`, for a reason an open node shows: the node whose edges it leaves out is open.
+    fn unknown_open(&mut self, w: u8) {
         if self.whole { self.why = w; }
         self.whole = false;
         if w == W_CALL { self.unresolved = true; }
@@ -959,12 +974,19 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         let (tall, _) = sg.cx.tab.heights(HEIGHT_MAX, &mut hs);
         if tall != NONE || cg_drops.std_hold_depth(ds, sg, &x.ix, &sg.cx.tab) > 3 || part_depth(&x, &sg.cx.tab) > HEIGHT_MAX { g.unknown(W_TALL); }
     }
-    // a user generic type: its instances' fields are not in the table
+    // a user generic type: its instances' fields are not in the table; with the instances' types
+    // made (`whole_builtins`), a field or kind not known is an open glue or owner
     for d in 0..nd {
         let k = ds.kind.as_slice()[d];
         if k != decls.DK_STRUCT && k != decls.DK_ENUM { continue; }
         let (_, own) = x.gens(d as% u32);
-        if own > 0 && x.pkg_kind(d as% u32) == PK_USER { g.unknown(W_GENERIC); }
+        if own > 0 && x.pkg_kind(d as% u32) == PK_USER {
+            if whole_builtins {
+                g.unknown_open(W_GENERIC);
+            } else {
+                g.unknown(W_GENERIC);
+            }
+        }
     }
     // the fn nodes
     for d in 0..nd {
@@ -976,6 +998,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         let (par, own) = x.gens(d as% u32);
         if par + own > 0 {
             if !x.instanced(d as% u32) { g.unknown(W_GENERIC); }
+            if x.pkg_kind(d as% u32) == PK_USER && ds.flags.as_slice()[d] & decls.F_REC != 0 && may_instance(ds, fl, nm, t, tree, d as% u32) { g.rec_generic.push(d as% u32); }
             continue;
         }
         if ds.flags.as_slice()[d] & decls.F_DISPATCH != 0 { continue; }
@@ -1052,6 +1075,36 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     finish(&mut g, &mut st);
     let mk = mem.replace(&mut st.mk, Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: vec.Vec::<u32>.new(), w: vec.Vec::<u32>.new() });
     return (g, mk);
+}
+
+// Whether generic fn or method d may have an instance: it is a method of a trait impl (called
+// through the trait, also where no name is written: drops, f-strings, operators, loops), or an
+// identifier of a user package's file, or an f-string hole, outside its own declaration has its
+// name. A fn or inherent method is called or taken as a value only by its name, and a built-in
+// package's code never names a user one.
+fn may_instance(ds: &decls.Decls, fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, d: u32) -> bool {
+    let p = ds.parent.as_slice()[d as usize];
+    if ds.kind.as_slice()[d as usize] == decls.DK_METHOD && (p == NONE || ds.flags.as_slice()[p as usize] & decls.F_TRAIT_IMPL != 0) { return true; }
+    let it = ds.item.as_slice()[d as usize];
+    let nd = ds.node.as_slice()[d as usize];
+    let name = ds.name.as_slice()[d as usize];
+    let nf = fl.file_pkg.len();
+    if it == NONE || nd == NONE || name == NONE || t.file_tok.len() != nf + 1 { return true; }
+    let v = tree.item_node.as_slice()[it as usize] as usize + nd as usize;
+    let lo = tree.tok.as_slice()[v];
+    let hi = tree.tok_end.as_slice()[v];
+    let ts = nm.tok_str.as_slice();
+    for f in 0..nf {
+        if fl.pkg_builtin.as_slice()[fl.file_pkg.as_slice()[f] as usize] { continue; }
+        for k in t.file_tok.as_slice()[f]..t.file_tok.as_slice()[f + 1] {
+            if ts[k as usize] == name && (k < lo || k >= hi) { return true; }
+        }
+    }
+    for h in 0..nm.hole_str.len() {
+        let at = nm.hole_tok.as_slice()[h];
+        if nm.hole_str.as_slice()[h] == name && (at < lo || at >= hi) { return true; }
+    }
+    return false;
 }
 
 // The drops of fn node n's body (target rows `rows`; `sure`: stage0's answer for the body is
@@ -1370,7 +1423,10 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
         return;
     }
     let fl0 = tc.fx.body.as_slice()[d as usize];
-    if fl0 & tc_facts.B_CHECKED != 0 && fl0 & tc_facts.B_ERROR != 0 { return; }
+    if fl0 & tc_facts.B_CHECKED != 0 && fl0 & tc_facts.B_ERROR != 0 {
+        if !inst && x.pkg_kind(d) == PK_USER { g.sure_fn.as_mut_slice()[n as usize] = true; }
+        return;
+    }
     if fl0 & tc_facts.B_CHECKED == 0 || fl0 & tc_facts.B_UNKNOWN != 0 {
         g.open.as_mut_slice()[n as usize] = true;
         if x.pkg_kind(d) == PK_USER { g.unknown(W_BODY); }
