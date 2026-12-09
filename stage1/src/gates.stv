@@ -23,9 +23,10 @@
 // an unresolved name, a struct as a bound) lowers no argument. A value path names a type only in
 // an expression of a body the checker visits (not in an array length or a const argument).
 //
-// Not here: E0700 and E0701 (they take an op's class from the lowering table); the E0702 of a
-// value a body holds that is not written as a type (`inherit`: in any body, with or without
-// `needs(...)`, and in generic instances); the E0702 of an f-string hole naming a vector type.
+// Not here: E0700 and E0701 (`tc_gates`: they take an op's class from the lowering table); the
+// E0702 of a value a body holds that is not written as a type (`inherit`: in any body, with or
+// without `needs(...)`, and in generic instances); the E0702 of an f-string hole naming a vector
+// type.
 import ast;
 import consteval;
 import decls;
@@ -42,6 +43,7 @@ import resolve;
 import sigs;
 import source;
 import tc_facts;
+import tc_gates;
 import tc_rows;
 import text;
 import typeck;
@@ -56,8 +58,8 @@ const NONE: u32 = idx.NONE;
 
 // Feature bits: `avx2`; the AVX-512 part of `v4` (`avx512f/bw/vl/dq/cd`), which 512-bit vectors
 // and masks take (`avx512f` alone does not).
-pub const AVX2: u64 = 0x4;
-pub const AVX512: u64 = 0x7c0;
+pub const AVX2: u64 = tc_gates.V3_FLOOR;
+pub const AVX512: u64 = tc_gates.V4_FLOOR;
 
 // Where a node is (`M_WHERE` bits): gated by width, in the signature of a fn with `needs(...)`,
 // in a body with features; and whether a path there may name a trait.
@@ -166,7 +168,8 @@ pub fn wide_part(tab: &types.Table, t0: u32, max: u32) -> (u32, u32) {
 }
 
 // The gates' state: the target, the spans reported (a type node may be lowered more than once),
-// the lowering of the types read again, scratch text.
+// the lowering of the types read again, scratch text; the fn decl around the node walked (NONE:
+// none), and per report made there that fn and the report's first token (`at_fn`, `at_tok`).
 struct Gate {
     x86: bool,
     base: u64,
@@ -175,6 +178,9 @@ struct Gate {
     lw: sigs.Lw,
     buf: vec.Vec<u8>,
     num: vec.Vec<u8>,
+    fd: u32,
+    at_fn: vec.Vec<u32>,
+    at_tok: vec.Vec<u32>,
 }
 
 // What lowering a written type again records, kept to be dropped after: the checker has it.
@@ -214,10 +220,18 @@ impl Gate {
         return true;
     }
 
+    // A report at token lo, in the item of fn `fd` when one is around.
+    fn note(&mut self, lo: u32) {
+        if self.fd == NONE { return; }
+        self.at_fn.push(self.fd);
+        self.at_tok.push(lo);
+    }
+
     // E0702 at tokens lo..=hi for the `bits`-wide vector or mask spelled `ty`, if wider than the
     // target's registers.
     fn too_wide(&mut self, d: &mut diag.Diags, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, lo: u32, hi: u32, ty: &[u8], bits: u32) {
         if bits <= self.max || !self.first(lo, hi) { return; }
+        self.note(lo);
         d.begin(702, "");
         d.arg("type", ty);
         self.num.clear();
@@ -245,6 +259,7 @@ impl Gate {
             return;
         }
         if !self.first(lo, hi) { return; }
+        self.note(lo);
         self.buf.clear();
         for f in 0..64usize {
             if (missing >> f as u64) & 1 == 0 { continue; }
@@ -288,13 +303,39 @@ fn node_toks(tree: &ast.Ast, g: usize) -> (u32, u32) {
 }
 
 // The gates of the program (after the body checker, when it ran: `tc`) for target `x86` with the
-// closed baseline features `base`.
-pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, base: u64) {
-    let mut g = Gate.{ x86: x86, base: base, max: mono.max_vector_bits(base), seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new() };
+// closed baseline features `base`. A report inside a fn's body or contract clauses (where the body
+// checker visits) is the checker's, as in stage0: that body gets the error flag.
+pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, base: u64) {
+    let mut g = Gate.{ x86: x86, base: base, max: mono.max_vector_bits(base), seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new(), fd: NONE, at_fn: vec.Vec::<u32>.new(), at_tok: vec.Vec::<u32>.new() };
     written(d, &mut g, sg, tc, ds, nm, lx, set, t, cut, tree);
     match tc {
-        Option.Some(c) => { results(d, &mut g, sg, c, ds, nm, lx, set, t); }
+        Option.Some(c) => {
+            results(d, &mut g, sg, c, ds, nm, lx, set, t);
+            mark_bodies(&g, c, sg, ds, tree, x86);
+        }
         Option.None => {}
+    }
+}
+
+// The error flag on each fn whose body or contract clauses hold a report of g.
+fn mark_bodies(g: &Gate, c: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x86: bool) {
+    for i in 0..g.at_fn.len() {
+        let x = g.at_fn.as_slice()[i] as usize;
+        let k = ds.kind.as_slice()[x];
+        if (k != decls.DK_FN && k != decls.DK_METHOD) || !typeck.is_body(sg, ds, tree, x, x86) { continue; }
+        let base = tree.item_node.as_slice()[ds.item.as_slice()[x] as usize] as usize;
+        let r = base + ds.node.as_slice()[x] as usize;
+        let tok = g.at_tok.as_slice()[i];
+        let ks = tree.kids.row(r);
+        for j in 0..ks.len() {
+            let q = base + ks[j] as usize;
+            let qk = tree.kind.as_slice()[q];
+            if qk != K_BLOCK && qk != K_REQUIRES && qk != K_ENSURES { continue; }
+            if tree.tok.as_slice()[q] <= tok && tok < tree.tok_end.as_slice()[q] {
+                let o = c.fx.body.as_slice()[x];
+                c.fx.body.as_mut_slice()[x] = o | tc_facts.B_ERROR;
+            }
+        }
     }
 }
 
@@ -317,6 +358,7 @@ fn results(d: &mut diag.Diags, g: &mut Gate, sg: &sigs.Sigs, c: &tc_rows.Typeck,
         name.clear();
         diag_sigs.display(&mut name, sg, ds, nm, none.as_slice(), v);
         let tok = fx.tok.as_slice()[r];
+        g.fd = x as% u32;
         g.too_wide(d, lx, set, t, tok, tok, name.as_slice(), vb);
     }
 }
@@ -428,6 +470,7 @@ fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, tc: &Option<tc_
             w.row.truncate(top);
             w.mode.truncate(top);
             w.fd.truncate(top);
+            g.fd = fd;
             let x = at.get(r as u64);
             if x != NONE {
                 let xk = ds.kind.as_slice()[x as usize];

@@ -563,6 +563,8 @@ pub const EV_NO_OP: u8 = 11;
 pub const EV_MALFORMED: u8 = 12;
 pub const EV_DATA_SIZE: u8 = 13;
 pub const EV_NO_LAYOUT: u8 = 14;
+// E0205 (case `negative` for a negative amount): at the amount, `ty` the shifted int type, `x`
+// and `y` the high and low words of the amount in two's complement.
 pub const EV_SHIFT: u8 = 15;
 pub const EV_DUP_FIELD: u8 = 16;
 pub const EV_PRIVATE: u8 = 17;
@@ -589,11 +591,12 @@ pub const EV_NEVER: u8 = 26;
 pub const W_CALL: u32 = 0;
 pub const W_LOOP: u32 = 1;
 pub const W_NON_CONST: u32 = 2;
+pub const W_OUTSIDE: u32 = 3;
 
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || is_vec_spelling(c);
+    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || is_vec_spelling(c);
 }
 
 // Whether c is an E0609 row (`EV_VEC_*`).
@@ -2883,7 +2886,14 @@ fn arr_len(tab: &types.Table, t: u32) -> u64 {
 
 fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, n: usize, u: u32, want: u32, targs: u32) -> u32 {
     if u == NONE {
-        ev.fail(CV_FAIL);
+        // a built-in type named alone is no const (an unresolved name has its own error)
+        let a = tree.tok.as_slice()[n];
+        let s = nm.tok_str.as_slice()[a as usize];
+        if tree.tok_end.as_slice()[n] == a + 1 && s != NONE && ds.is_prim.as_slice()[s as usize] && !cx.uses.unresolved(ev.it, (n - ev.base) as% u32) {
+            ev.form(cx, tree, n, W_NON_CONST);
+        } else {
+            ev.fail(CV_FAIL);
+        }
         return NONE;
     }
     let tag = cx.uses.tag.as_slice()[u as usize];
@@ -2919,7 +2929,7 @@ fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
     }
     if dk == decls.DK_VARIANT {
         let empty = vec.Vec::<u32>.new();
-        return plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, target, empty.as_slice(), want, targs, false);
+        return plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, target, empty.as_slice(), want, targs, NONE as usize);
     }
     // an erroneous decl has its own error
     if dk == decls.DK_ERROR {
@@ -2930,7 +2940,22 @@ fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
     return NONE;
 }
 
-fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, var_d: u32, args: &[u32], want: u32, targs: u32, from_call: bool) -> u32 {
+// The arguments of a generic ADT that neither the wanted type nor a turbofish decide (since
+// report r0 nothing reported): E0904 "an expression outside the const-expr forms" deferred at
+// the call or struct literal `at`, as stage0's evaluator leaves its innermost node without a
+// value; a unit variant (`at` NONE) just fails.
+fn args_undecided(cx: &mut Cx, tree: &ast.Ast, ce: &CeCache, ev: &mut Ev, r0: usize, at: usize) {
+    if ce.pend {
+        ev.fail(CV_CE_EXPR);
+    } else if at != NONE as usize && cx.rep.len() == r0 {
+        ev.defer(cx, tree, EV_FORM, at, NONE, W_OUTSIDE);
+    } else {
+        ev.fail(CV_FAIL);
+    }
+}
+
+fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, var_d: u32, args: &[u32], want: u32, targs: u32, at: usize) -> u32 {
+    let from_call = at != NONE as usize;
     let adt_d = ds.parent.as_slice()[var_d as usize];
     if adt_d == NONE || (adt_d as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[adt_d as usize] == NONE {
         ev.fail(CV_FAIL);
@@ -2955,8 +2980,9 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     }
     let mut gargs = vec.Vec::<u32>.new();
     let sc = cx.sc;
+    let r0 = cx.rep.len();
     if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
-        ev.fail(if ce.pend then CV_CE_EXPR else CV_FAIL);
+        args_undecided(cx, tree, ce, ev, r0, at);
         return NONE;
     }
     let klo = ev.s_kids.len() as% u32;
@@ -2991,7 +3017,7 @@ fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev
     return false;
 }
 
-fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, d: u32, sl: usize, want: u32, targs: u32) -> u32 {
+fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, d: u32, sl: usize, want: u32, targs: u32, at: usize) -> u32 {
     let dk = ds.kind.as_slice()[d as usize];
     let mut adt_d = d;
     let mut vi: u32 = 0;
@@ -3023,8 +3049,9 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     let fn_ = cx.var_fn.as_slice()[vrow] as usize;
     let mut gargs = vec.Vec::<u32>.new();
     let sc = cx.sc;
+    let r0 = cx.rep.len();
     if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
-        ev.fail(if ce.pend then CV_CE_EXPR else CV_FAIL);
+        args_undecided(cx, tree, ce, ev, r0, at);
         return NONE;
     }
     let s0 = ev.sub_node.len();
@@ -3411,7 +3438,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 targs = NONE;
                 if ds.kind.as_slice()[d as usize] == decls.DK_VARIANT {
                     let s0 = ev.sub_node.len();
-                    let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, call_targs, true);
+                    let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, call_targs, g);
                     if vt == NONE { return (NONE, 0, 0); }
                     if ev.sub_node.len() > s0 {
                         let last_s = ev.sub_node.len() - 1;
@@ -3463,7 +3490,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             let lit_targs = targs;
             targs = NONE;
             let s0 = ev.sub_node.len();
-            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, want, lit_targs);
+            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, want, lit_targs, g);
             if st == NONE {
                 if ev.post_faulty {
                     ev.post_faulty = false;
@@ -3513,7 +3540,12 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             p = close + 1;
             continue;
         }
-        ev.fail(CV_FAIL);
+        // `?` on a value the steps reached is no const form
+        if tok_k == terminals.T_QUESTION {
+            ev.form(cx, tree, g, W_NON_CONST);
+        } else {
+            ev.fail(CV_FAIL);
+        }
         return (NONE, 0, 0);
     }
     if cur == NONE {
@@ -3554,7 +3586,7 @@ pub fn eval(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
 fn child_reports(cx: &mut Cx, rep0: usize, dfr0: Defer, keep: bool) {
     if !keep {
         cx.rep.truncate(rep0);
-    } else if cx.rep.len() == rep0 && cx.dfr.code != 0 && cx.dfr.code != EV_SHIFT && (cx.dfr.code != dfr0.code || cx.dfr.it != dfr0.it || cx.dfr.lo != dfr0.lo) {
+    } else if cx.rep.len() == rep0 && cx.dfr.code != 0 && (cx.dfr.code != dfr0.code || cx.dfr.it != dfr0.it || cx.dfr.lo != dfr0.lo) {
         let d = cx.dfr;
         cx.rep.add_wide(d.code, d.it, d.lo, d.hi, d.ty, d.x, d.y);
     }
@@ -4725,7 +4757,11 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
         if bad != NONE {
             // stage0's E0206 at the operator (a user type's operator is a call, E0904; the error
             // type's was reported where it was made)
-            if cx.dfr.code == 0 && !is_err(&cx.tab, bt) && cx.tab.tag_of(bt) != types.TK_ADT { cx.dfr = Defer.{ code: EV_NO_OP, it: ev.it, lo: bad, hi: bad, ty: bt, x: NONE, y: 0 }; }
+            if cx.dfr.code == 0 && !is_err(&cx.tab, bt) {
+                let adt = cx.tab.tag_of(bt) == types.TK_ADT;
+                let (lo, hi) = if adt then (tree.tok.as_slice()[row], tree.tok_end.as_slice()[row] - 1) else (bad, bad);
+                cx.dfr = Defer.{ code: if adt then EV_FORM else EV_NO_OP, it: ev.it, lo: lo, hi: hi, ty: if adt then NONE else bt, x: if adt then W_CALL else NONE, y: 0 };
+            }
             ev.fail(CV_FAIL);
             return false;
         }
@@ -4948,7 +4984,8 @@ rec fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet
                     }
                     if st == A_SHIFT {
                         if cx.dfr.code == 0 {
-                            cx.dfr = Defer.{ code: EV_SHIFT, it: ev.it, lo: tree.tok.as_slice()[c0], hi: tree.tok_end.as_slice()[cr] - 1, ty: tt, x: NONE, y: 0 };
+                            let w = word(bn, bm);
+                            cx.dfr = Defer.{ code: EV_SHIFT, it: ev.it, lo: tree.tok.as_slice()[cr], hi: tree.tok_end.as_slice()[cr] - 1, ty: tt, x: (w >> 32) as% u32, y: w as% u32 };
                         }
                         return CV_FAIL;
                     }
@@ -5367,7 +5404,7 @@ pub fn eval_u64(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
         if neg { return (types.GA_ERROR, 0, 0); }
         return (types.GA_VALUE, (mag >> 32) as% u32, mag as% u32);
     }
-    if st == CV_FAIL && !typed && cx.rep.len() == rep0 && cx.dfr.code != 0 && cx.dfr.code != EV_SHIFT {
+    if st == CV_FAIL && !typed && cx.rep.len() == rep0 && cx.dfr.code != 0 {
         let d = cx.dfr;
         cx.rep.add_wide(d.code, d.it, d.lo, d.hi, d.ty, d.x, d.y);
     }

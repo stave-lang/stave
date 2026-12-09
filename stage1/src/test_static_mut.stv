@@ -1,0 +1,45 @@
+// The `static mut` package rule (`static_mut`, E0809): a `static mut` with an initializer in a
+// package other than `std` and `runtime`, at its first two tokens, with its name; none in `std`;
+// the error flag of the static.
+import diag;
+import diag_tc;
+import dump;
+import kinds;
+import sigs;
+import static_mut;
+import tc_facts;
+import tc_rows;
+import test_kit;
+import typeck;
+import std.debug;
+import std.mem;
+
+const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub static mut LIB_N: u32 = 0;\n";
+
+fn run(src: &str) -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    k.file(s, "core", CORE);
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    static_mut.report(&mut d, &tc, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    return (d, tc, o);
+}
+
+test fn user_package() {
+    let (d, tc, o) = run("static mut N: u32 = 0;\nstatic K: u32 = 1;\nfn main() {}\n");
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 809, "one E0809: `N`, not `K`, none of `std`");
+    debug.assert(d.start.as_slice()[0] == o.at(0, "static mut N", 0), "from `static`");
+    debug.assert(d.start.as_slice()[0] + d.size.as_slice()[0] == o.at(0, " N:", 0), "through `mut`");
+    let n = o.item(o.module("main"), "N");
+    debug.assert(tc.fx.body.as_slice()[n as usize] & tc_facts.B_ERROR != 0, "the static has an error");
+}

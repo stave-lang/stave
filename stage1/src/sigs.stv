@@ -437,7 +437,71 @@ pub struct Sigs {
     pub al_decl: vec.Vec<u32>,
     pub al_sargs: ragged.Ragged<u32>,
     pub al_mask: ragged.Ragged<u8>,
+    // the struct and enum applications the signatures wrote
+    pub sites: Sites,
     pub rows: Rows,
+    // per decl, set by `kinds.build`: for a const of a type other than the error type or a view,
+    // whether that type has drop glue (`DROP_GLUE`, E0413 case `drop`) or not (`DROP_NONE`); else
+    // `DROP_UNKNOWN`
+    pub const_drop: vec.Vec<u8>,
+}
+
+pub const DROP_UNKNOWN: u8 = 0;
+pub const DROP_NONE: u8 = 1;
+pub const DROP_GLUE: u8 = 2;
+
+// The struct, enum, and alias applications a lowering met (stage0's ADT and alias sites of written
+// types, whose bounds are checked after the signatures or the bodies): per site its item, first
+// and last token, the ADT or alias, whether it is an alias, the decl whose scope it was lowered in
+// (`Lw.cur`), whether it is inside an alias target, its generic arguments (3 words each) from
+// `a_lo` on, and for an alias whether the struct or enum application its target is (its root) is
+// left to the step after it.
+pub struct Sites {
+    pub it: vec.Vec<u32>,
+    pub lo: vec.Vec<u32>,
+    pub hi: vec.Vec<u32>,
+    pub decl: vec.Vec<u32>,
+    pub of_alias: vec.Vec<bool>,
+    pub owner: vec.Vec<u32>,
+    pub alias: vec.Vec<bool>,
+    pub a_lo: vec.Vec<u32>,
+    pub args: vec.Vec<u32>,
+    pub defer: vec.Vec<bool>,
+}
+
+impl Sites {
+    pub fn new() -> Sites {
+        return Sites.{ it: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), of_alias: vec.Vec::<bool>.new(), owner: vec.Vec::<u32>.new(), alias: vec.Vec::<bool>.new(), a_lo: vec.Vec::<u32>.new(), args: vec.Vec::<u32>.new(), defer: vec.Vec::<bool>.new() };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.lo.len();
+    }
+
+    pub fn add(&mut self, it: u32, lo: u32, hi: u32, decl: u32, of_alias: bool, owner: u32, alias: bool, args: &[u32]) {
+        self.it.push(it);
+        self.lo.push(lo);
+        self.hi.push(hi);
+        self.decl.push(decl);
+        self.of_alias.push(of_alias);
+        self.owner.push(owner);
+        self.alias.push(alias);
+        self.a_lo.push(self.args.len() as% u32);
+        self.args.extend_from_slice(args);
+        self.defer.push(false);
+    }
+
+    // Site k's root left to the step after it (`on`) or checked at the site.
+    pub fn set_defer(&mut self, k: usize, on: bool) {
+        self.defer.as_mut_slice()[k] = on;
+    }
+
+    // The generic arguments of site k (3 words each).
+    pub fn args_of(&self, k: usize) -> &[u32] from self {
+        let a = self.a_lo.as_slice()[k] as usize;
+        let b = if k + 1 < self.a_lo.len() then self.a_lo.as_slice()[k + 1] as usize else self.args.len();
+        return &self.args.as_slice()[a..b];
+    }
 }
 
 // The lowering's stacks: frames (op, row, x, y), the types and generic arguments made.
@@ -514,6 +578,7 @@ pub struct Lw {
     td_it: vec.Vec<u32>,
     td_lo: vec.Vec<u32>,
     td_hi: vec.Vec<u32>,
+    pub sites: Sites,
     // nesting of `lower` (the outermost reports the refusals made inside it); the table's
     // refusal count when an owner last reported (a refusal is reported by the innermost owner
     // around it: a written type, else the declaration whose signature is built)
@@ -523,7 +588,7 @@ pub struct Lw {
 
 impl Lw {
     pub fn new() -> Lw {
-        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), nest: 0, claimed: 0 };
+        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), sites: Sites.new(), nest: 0, claimed: 0 };
     }
 
     pub fn push_dsc_al(&mut self, d: u32, args: &[u32]) {
@@ -1439,6 +1504,10 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
                 cx.tab.push(w);
             }
             let r = if err then ERR else cx.tab.intern(types.TK_ADT, x, 0);
+            if lw.cur != NONE {
+                let (lo, hi) = span_of(tree, t, cut, g);
+                lw.sites.add(it, lo, hi, x, false, lw.cur, lw.rec_alias, lw.tmp.as_slice());
+            }
             if !lw.counting && lw.discard > 0 && r != ERR && r != NONE { lw.dsc_tys.push(r); }
             if lw.rec_alias && lw.discard > 0 && args_has_params(&cx.tab, lw.tmp.as_slice()) { lw.push_raw_tmp(false, true, x); }
             lw.vals.push(r);
@@ -1479,6 +1548,10 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
         if !lw.counting && lw.discard > 0 && r != ERR && r != NONE { lw.dsc_tys.push(r); }
         let never = r != ERR && cx.tab.tag_of(r) == types.TK_NEVER;
         if never && !at_ret { never_misplaced(cx, tree, t, cut, it, g); }
+        if r != ERR && !(never && !at_ret) && lw.cur != NONE {
+            let (lo, hi) = span_of(tree, t, cut, g);
+            lw.sites.add(it, lo, hi, x, true, lw.cur, lw.rec_alias, args.as_slice());
+        }
         lw.vals.push(if never && !at_ret then ERR else r);
         return;
     }
@@ -1680,7 +1753,7 @@ fn has_generics(k: u8) -> bool {
 }
 
 // The row of decl d's node, or NONE.
-fn decl_row(tree: &ast.Ast, ds: &decls.Decls, d: usize) -> u32 {
+pub fn decl_row(tree: &ast.Ast, ds: &decls.Decls, d: usize) -> u32 {
     let i = ds.item.as_slice()[d];
     let n = ds.node.as_slice()[d];
     if i == NONE || n == NONE { return NONE; }
@@ -2426,6 +2499,8 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         al_decl: vec.Vec::<u32>.new(),
         al_sargs: ragged.Ragged::<u32>.new(),
         al_mask: ragged.Ragged::<u8>.new(),
+        sites: Sites.new(),
+        const_drop: vec.Vec::<u8>.new(),
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new() },
     };
     let mut lw = Lw.new();
@@ -2683,6 +2758,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         dlast = a;
         sg.rows.add(D_E0005, lw.td_it.as_slice()[x], a, lw.td_hi.as_slice()[x], NONE, NONE, ERR, consteval.no_scope());
     }
+    sg.sites = mem.replace(&mut lw.sites, Sites.new());
     return sg;
 }
 
@@ -3393,7 +3469,7 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
     if st == consteval.CV_LAYOUT {
         sg.cx.hits = sg.cx.hits + 1;
     }
-    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && (sg.cx.dfr.code == consteval.EV_DATA_SIZE || sg.cx.dfr.code == consteval.EV_LOSSY) then sg.cx.dfr else consteval.no_defer();
+    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && (sg.cx.dfr.code == consteval.EV_DATA_SIZE || sg.cx.dfr.code == consteval.EV_LOSSY || sg.cx.dfr.code == consteval.EV_SHIFT || sg.cx.dfr.code == consteval.EV_FORM) then sg.cx.dfr else consteval.no_defer();
     let c = &mut sg.cx.consts;
     c.state.as_mut_slice()[du] = st;
     c.neg.as_mut_slice()[du] = neg;

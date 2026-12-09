@@ -69,8 +69,8 @@ fn run_with(main_src: &str, core_src: &str) -> (diag.Diags, tc_rows.Typeck, vec.
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
-    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
-    diag_kinds.const_drops(&mut d, &kd, order.as_slice(), &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    diag_kinds.const_drops(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
@@ -114,6 +114,22 @@ test fn contract_clauses() {
     let (d, _, ty) = run("fn f(x: u32) -> u32 requires(x < 10) ensures(result > x) ensures(result == old(x) + 1) {\n    return x + 1;\n}\nfn main() {}\n");
     debug.assert(d.len() == 0, "no error");
     debug.assert(decided(ty.as_slice()), "the clauses are typed: `result`, `old(x)`");
+}
+
+test fn contract_names() {
+    let (d, _, _) = run("struct P {\n    a: u32,\n}\nfn b1(result: u32) -> u32 ensures(result > 0) {\n    return 1;\n}\nfn b2(old: u32) -> u32 ensures(result > old) {\n    return old;\n}\nfn b3(x: u32) requires(old(x) > 0) {\n}\nfn b4(x: u32) -> u32 ensures(old(result) > 0) {\n    return x;\n}\nfn b5(p: P) -> u32 ensures(old(p).a == 0) {\n    return 0;\n}\nfn c1(result: u32, old: u32) -> u32 requires(result > old) {\n    return result;\n}\nextern \"C\" fn e1(result: i32) -> i32 ensures(result == 0) {\n    return 0;\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.code.as_slice()[0] == 212, "a param `result` with `ensures` first");
+    debug.assert(test_kit.has(ms, "`old(..)` needs a Copy value, found `P`"), "a value of `P`, which is not Copy");
+    let mut n213: usize = 0;
+    let mut n212: usize = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 213 { n213 = n213 + 1; }
+        if d.code.as_slice()[i] == 212 { n212 = n212 + 1; }
+    }
+    debug.assert(n212 == 2, "a param `result` of a fn and of an `extern` export with `ensures`");
+    debug.assert(n213 == 4, "a param `old`, `old` in `requires`, `old(result)`, a value that is not Copy; not without `ensures`");
 }
 
 test fn written_generic_arguments() {
@@ -581,6 +597,66 @@ test fn type_name_heads_no_value() {
     debug.assert(d.len() == 9, "one report each (with `S::<u8>`'s own count), none for the found method");
 }
 
+// A value of a type other than a fn type called: E0201 `not-callable` with the value's type, at
+// the name the `(` follows; the call is of the error type, so nothing more follows from it.
+test fn value_of_another_type_called() {
+    let (d, _) = check("const K: u32 = 1;\nfn f<T>(w: u32, x: T, p: (u8, u8)) -> u32 {\n    let a = w(2u32);\n    let b = K(w);\n    let c = x(1u32);\n    let e = p(w) + 1;\n    return 0;\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`w(2u32)` of type `u32` cannot be called\n"), "a local");
+    debug.assert(test_kit.has(ms, "`K(w)` of type `u32` cannot be called\n"), "a const");
+    debug.assert(test_kit.has(ms, "`x(1u32)` of type `T` cannot be called\n"), "a type param's value");
+    debug.assert(test_kit.has(ms, "`p(w)` of type `(u8, u8)` cannot be called\n"), "a tuple");
+    debug.assert(d.len() == 4, "one report each");
+}
+
+// A field named twice in a struct literal is E0105 `literal-field` at the second name, in a fn
+// body and in an initializer; a name no field has stays E0208.
+test fn field_given_twice_in_a_literal() {
+    let (d, _) = check("struct P { pub a: u32, pub b: u32 }\nenum E { V { x: u8 } }\nconst K: P = P.{ a: 1, a: 2, b: 3 };\nfn f() {\n    let p = P.{ a: 1, b: 2, a: 3, c: 4 };\n    let e = E.V.{ x: 1, x: 2 };\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "field `a` of `main.P` is given twice in one struct literal\n"), "a struct's field");
+    debug.assert(test_kit.has(ms, "field `x` of `main.E.V` is given twice in one struct literal\n"), "a record variant's field");
+    let mut n: u32 = 0;
+    let mut u: u32 = 0;
+    for k in 0..d.len() {
+        if d.code.as_slice()[k] == 105 { n = n + 1; }
+        if d.code.as_slice()[k] == 208 { u = u + 1; }
+    }
+    debug.assert(n == 3 && u == 1, "one E0105 per repeated name, the unknown name E0208");
+}
+
+// A struct literal after a fn item or a value is E0201 `not-value` at the chain, its fields
+// checked without a context.
+test fn literal_of_no_type() {
+    let (d, _) = check("const C: u32 = 1;\nfn g() -> u32 { return 1; }\nfn f(y: u32) {\n    let a = g.{ a: 1 };\n    let b = C.{ a: 1 };\n    let c = y.{ a: 1 };\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`g.{ a: 1 }` is not a value\n"), "a fn item");
+    debug.assert(test_kit.has(ms, "`C.{ a: 1 }` is not a value\n"), "a const");
+    debug.assert(test_kit.has(ms, "`y.{ a: 1 }` is not a value\n"), "a local");
+    debug.assert(d.len() == 3, "one report each");
+}
+
+// A unit or record variant called is E0201 `not-callable` with its enum's type (`_` for a
+// generic enum), at the variant's name.
+test fn variant_without_payload_called() {
+    let (d, _) = check("enum E { A, R { x: u8 }, B(u8) }\nenum G<T> { A, B(T) }\nfn f() {\n    let e = E.A(1u8);\n    let h = E.R(1u8);\n    let i = G.A(1u8);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "`E.A(1u8)` of type `E` cannot be called\n"), "a unit variant");
+    debug.assert(test_kit.has(ms, "`E.R(1u8)` of type `E` cannot be called\n"), "a record variant");
+    debug.assert(test_kit.has(ms, "`G.A(1u8)` of type `_` cannot be called\n"), "a generic enum's unit variant");
+    debug.assert(d.len() == 3, "one report each");
+}
+
+// A tuple variant called, and a struct literal after an alias, `Self`, or a turbofish: no E0201.
+test fn tuple_variant_called_and_literal_heads() {
+    let (d, _) = check("enum E { A, B(u8) }\nenum G<T> { A, B(T) }\nstruct P { pub a: u32 }\ntype Q = P;\nstruct W<T> { pub v: T }\nimpl P {\n    pub fn mk() -> Self { return Self.{ a: 1 }; }\n}\nfn f() {\n    let e = E.B(1u8);\n    let g = G.B(2u8);\n    let q = Q.{ a: 1 };\n    let w = W::<u32>.{ v: 1 };\n    let p = P.mk();\n}\nfn main() {}\n");
+    debug.assert(d.len() == 0, "no diagnostic");
+}
+
 // A tuple variant called with `()` under a context of the error type is E0201 `arity`, as under
 // any other context.
 test fn variant_without_payload_under_error_context() {
@@ -629,6 +705,41 @@ test fn method_two_traits_supply_is_e0908() {
         if tc.dg.code.as_slice()[k] == 908 { x = tc.dg.x.as_slice()[k]; }
     }
     debug.assert(tc.amb.len() >= (x as usize) + tc_rows.AMB_W, "the pair of a report is kept");
+}
+
+// Where token text needle first starts in src.
+fn pos(src: &str, needle: &str) -> u32 {
+    let h = mem.str_bytes(src);
+    let n = mem.str_bytes(needle);
+    let mut i: usize = 0;
+    while i + n.len() <= h.len() {
+        if h[i..i + n.len()].eq(n) { return i as% u32; }
+        i = i + 1;
+    }
+    return 0xffff_ffff;
+}
+
+// A member or operator no bound of a generic param provides is E0901 at its name or operator,
+// the param's name as related span: a method on a value, a method through the type, an operator.
+// A trait call whose `Self` does not implement the trait is case `unsatisfied` at the callee's
+// name; through a bound it holds.
+test fn members_no_bound_provides_are_e0901() {
+    let src = "trait K {\n    fn k(&self) -> u32;\n}\nstruct S {\n    a: u32,\n}\nfn a<T>(x: &T) -> u32 {\n    return x.k();\n}\nfn b<T>() -> u32 {\n    return T.mk();\n}\nfn c<T: Copy>(x: T, y: T) -> T {\n    return x + y;\n}\nfn e(s: &S) -> u32 {\n    return K.k(s);\n}\nfn g<T: K>(x: &T) -> u32 {\n    return K.k(x) + x.k();\n}\nfn main() {}\n";
+    let (d, _, _) = run_with(src, CORE_OPS);
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(d.len() == 4, "one report per site, none through a bound");
+    debug.assert(test_kit.has(ms, "`k` is not provided by the bounds of `T`\n"), "a method on a value");
+    debug.assert(test_kit.has(ms, "`mk` is not provided by the bounds of `T`\n"), "a method through the type");
+    debug.assert(test_kit.has(ms, "`+` is not provided by the bounds of `T`\n"), "an operator");
+    debug.assert(test_kit.has(ms, "`S` does not implement `K`\n"), "a trait call");
+    for i in 0..d.len() {
+        if d.start.as_slice()[i] == pos(src, "k();\n}\nfn b") {
+            debug.assert(d.rel_start.as_slice()[d.rel_hi.as_slice()[i] as usize - 1] == pos(src, "T>(x: &T)"), "the param's name as related span");
+        }
+        if d.start.as_slice()[i] == pos(src, "k(s)") { debug.assert(d.rel_hi.as_slice()[i] == d.rel_lo.as_slice()[i], "a trait call names no param"); }
+    }
+    debug.assert(occurrences(ms, "provided") == 3, "at the method's name, the name through the type, and the operator");
 }
 
 // An impl whose self type is the error type supplies nothing: the step that only it could take

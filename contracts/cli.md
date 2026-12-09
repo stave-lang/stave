@@ -166,8 +166,9 @@ Outputs and statuses of the code-generating commands:
   head; `extern`: the module's path); strings are JSON-escaped in both forms. The package set follows `--target` selection of
   dependencies (the host baseline: no `--target` flag).
 
-- `stave effects [PKG_DIR] [--json]`: checks the program as `stave check` does (always stage0,
-  host baseline), computing `trap` from the checked IR of every fn (LANG.md §2, deny clause).
+- `stave effects [PKG_DIR] [--json]`: checks the program as `stave check` does (`stave effects`
+  runs stage0 whatever `--compiler` says; `stage1 effects` is stage1's own run of it, host
+  baseline, [cli-stage1.md](cli-stage1.md)), computing `trap` from the checked IR of every fn (LANG.md §2, deny clause).
   With error diagnostics before the effect pass they go to stderr (`--json`: as JSON lines),
   nothing to stdout, exit 1. Otherwise stdout has one line per fn and closure of the root package
   and its dependencies outside `std` and `runtime` (a generic fn once per instance the program

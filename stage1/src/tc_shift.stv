@@ -3,8 +3,8 @@
 // plain path naming an int const or static, of a value no smaller than the bits of the int type,
 // or vector lane type, the amount has there. Each shift step records its amount row and that
 // type (`note_shift`); a literal group is read when the body's check ends, so a group its
-// context fixes later is decided as one fixed at once. Reported in fn and method bodies; a const
-// or static initializer is the evaluator's.
+// context fixes later is decided as one fixed at once. Reported in every body, a const or static
+// initializer's too: there it stands for the evaluator's deferred E0205 (`typeck.const_ends`).
 import ast;
 import consteval;
 import decls;
@@ -38,8 +38,6 @@ impl tc_rows.Typeck {
     // E0205 at each recorded amount out of range (a = the int or lane type, b and x the amount's
     // high and low words).
     pub fn shift_ends(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
-        let dk = ds.kind.as_slice()[self.cur_d as usize];
-        if dk != decls.DK_FN && dk != decls.DK_METHOD { return; }
         let tab = &sg.cx.tab;
         for j in 0..self.sh_row.len() {
             let c = self.sh_row.as_slice()[j] as usize;

@@ -239,6 +239,11 @@ impl St {
         self.sv.clear();
     }
 
+    // The arguments of the instance being read (3 words each).
+    pub fn entered(&self) -> &[u32] from self {
+        return self.args.as_slice();
+    }
+
     // Leaves the instance: no arguments, no substitutions.
     pub fn leave(&mut self) {
         self.args.clear();
@@ -726,7 +731,9 @@ fn callee_args_at(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, recv
     if !from_recv { return true; }
     let imp = x.ds.parent.as_slice()[c as usize];
     if imp == NONE || x.ds.kind.as_slice()[imp as usize] != decls.DK_IMPL { return false; }
-    let self_t = x.sub(tab, st, x.fx.ty.as_slice()[r]);
+    let t0 = x.fx.ty.as_slice()[r];
+    let self_t = x.sub(tab, st, t0);
+    if self_t == NONE && impl_key { return key_words(x, tab, st, t0, imp, par); }
     if self_t == NONE || self_t == UNK || self_t == ERR { return false; }
     let mut out = col.filled(3 * par as usize, NONE);
     if impl_key && tab.tag_of(self_t) == types.TK_ADT && tab.a_of(self_t) == imp {
@@ -743,6 +750,30 @@ fn callee_args_at(x: &In, tab: &types.Table, st: &mut St, r: usize, c: u32, recv
         if out.as_slice()[3 * i] == NONE { return false; }
         for j in 0..3usize {
             st.cargs.as_mut_slice()[3 * i + j] = out.as_slice()[3 * i + j];
+        }
+    }
+    return true;
+}
+
+// The receiver's params of `St.cargs` from impl key t (impl imp, par params) word by word in the
+// instance being read: the key with its arguments substituted need not be a type of the table
+// (no call outside the instance names it), its words are.
+fn key_words(x: &In, tab: &types.Table, st: &mut St, t: u32, imp: u32, par: u32) -> bool {
+    if t == NONE || t == UNK || t == ERR || t as usize >= tab.len() { return false; }
+    if tab.tag_of(t) != types.TK_ADT || tab.a_of(t) != imp || tab.x(t).len() != 3 * par as usize { return false; }
+    for i in 0..par as usize {
+        if st.cargs.as_slice()[3 * i] != NONE { continue; }
+        let xs = tab.x(t);
+        let mut ws = [xs[3 * i], xs[3 * i + 1], xs[3 * i + 2]];
+        if ws[0] == types.GA_TYPE {
+            let s = x.sub(tab, st, ws[1]);
+            if s == NONE || s == UNK || s == ERR { return false; }
+            ws[1] = s;
+        } else if !x.sub_const(st, &mut ws, 0) {
+            return false;
+        }
+        for j in 0..3usize {
+            st.cargs.as_mut_slice()[3 * i + j] = ws[j];
         }
     }
     return true;
@@ -890,11 +921,16 @@ fn drop_of_impl(x: &In, tb: &Tables, imp: u32, out: &vec.Vec<u32>) -> u32 {
 // (its one impl ty is an instance of), its arguments into out; NONE when not known. The caller
 // has read in the kinds that ty has a `Drop` impl of its own.
 pub fn drop_method(x: &In, tab: &types.Table, st: &mut St, ty: u32, out: &mut vec.Vec<u32>) -> u32 {
+    return drop_method_of(x, tab, st, ty, PK_BUILTIN, out);
+}
+
+// As `drop_method`, for an impl of package kind pk (`PK_*`).
+pub fn drop_method_of(x: &In, tab: &types.Table, st: &mut St, ty: u32, pk: u8, out: &mut vec.Vec<u32>) -> u32 {
     let drop_tr = x.lang_drop;
     if drop_tr == NONE { return NONE; }
     let none = vec.Vec::<u32>.new();
     let imp = impl_of(x, tab, &mut st.tb, drop_tr, none.as_slice(), ty, out);
-    if imp == NONE || imp == TWO || x.pkg_kind(imp) != PK_BUILTIN { return NONE; }
+    if imp == NONE || imp == TWO || x.pkg_kind(imp) != pk { return NONE; }
     return drop_of_impl(x, &st.tb, imp, out);
 }
 

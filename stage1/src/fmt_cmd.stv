@@ -47,6 +47,36 @@ pub fn internal_error(msg: &str) -> i32 {
     return EXIT_BUG;
 }
 
+// A refusal (exit 2): stage1 lacks `stage` for this program where stage0 goes on. This is the one
+// form of its line; `refused_stage` reads it back, so the conformance runner can tell this
+// compiler's own gap (`needs <stage>`) from every other exit 2 (a failure).
+const REFUSAL_HEAD: &str = "stage1: `";
+const REFUSAL_TAIL: &str = "` is not implemented yet for this program: ";
+
+pub fn push_refusal(err: &mut vec.Vec<u8>, stage: &str, why: &[u8]) {
+    err.extend_from_slice(mem.str_bytes(REFUSAL_HEAD));
+    err.extend_from_slice(mem.str_bytes(stage));
+    err.extend_from_slice(mem.str_bytes(REFUSAL_TAIL));
+    err.extend_from_slice(why);
+    err.push(10);
+}
+
+// The stage of err's last line when that line is a refusal (`push_refusal`).
+pub fn refused_stage(err: &[u8]) -> Option<string.String> {
+    let mut end = err.len();
+    while end > 0 && err[end - 1] == 10 { end = end - 1; }
+    let mut lo = end;
+    while lo > 0 && err[lo - 1] != 10 { lo = lo - 1; }
+    let line = &err[lo..end];
+    let head = mem.str_bytes(REFUSAL_HEAD);
+    let rest = mem.str_bytes(REFUSAL_TAIL);
+    if !text.starts_with(line, head) { return Option.None; }
+    let mut at = head.len();
+    while at < line.len() && line[at] >= 97 && line[at] <= 122 { at = at + 1; }
+    if at == head.len() || !text.starts_with(&line[at..line.len()], rest) { return Option.None; }
+    return Option.Some(text.string_of(&line[head.len()..at]));
+}
+
 // The text of an OS error as Rust's `io::Error` prints it: the C library's message and the
 // error number.
 pub fn os_message(e: io.Error) -> string.String {

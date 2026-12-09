@@ -1,0 +1,480 @@
+// Conformance test discovery and expectations (contracts/conformance-annotations.md "Runner
+// conventions"), stage0's rules and messages. A test is a `.stv` file or a package directory (a
+// directory with a `stave.toml`); below the suite root, names starting with `.` or `_` are
+// skipped and a package is never descended into. Tests run in name order (the path relative to
+// the root, `/`-separated). A package test reads every `.stv` file and `stave.toml` below it,
+// hidden names excluded; the files of a nested package (a subdirectory with its own
+// `stave.toml`) count only for located `ERROR` and `WARNING` annotations.
+import conf_annot;
+import files;
+import fmt_cmd;
+import harness;
+import paths;
+import text;
+import generated.diag_templates;
+import prims.ragged;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+// Directory depth below a package that its file walk reads.
+const MAX_DIR_DEPTH: usize = 64;
+
+pub struct Case {
+    pub path: string.String,
+    pub name: string.String,
+    pub package: bool,
+    // false: the path is not UTF-8, so stage1 cannot open it (`path` is empty, `name` lossy)
+    pub utf8: bool,
+}
+
+impl Case {
+    // The directory diagnostic paths and `STDOUT` paths are relative to, and the test's run
+    // directory: the package directory, or the directory holding the file.
+    pub fn base_dir(&self) -> string.String {
+        return if self.package then text.string_of(self.path.as_bytes()) else paths.parent(self.path.as_str());
+    }
+}
+
+// Everything a test's annotations and `expected.*` files say. `expected`: the diagnostics it
+// expects, keyed as the runner compares them. `stdout`: the golden file to read, `stdout_key`
+// its path relative to the base directory (as failures name it). `targets`: in annotation order,
+// empty for the default target.
+pub struct Spec {
+    pub expected: harness.Observed,
+    pub stdout: Option<string.String>,
+    pub stdout_key: string.String,
+    pub stderr_contains: vec.Vec<string.String>,
+    pub exit: Option<u8>,
+    pub targets: vec.Vec<string.String>,
+    pub args: vec.Vec<string.String>,
+    pub check_only: bool,
+    pub parse_only: bool,
+    pub resource_limit: bool,
+    pub interp_report: Option<string.String>,
+}
+
+impl Spec {
+    pub fn new() -> Spec {
+        return Spec.{ expected: harness.Observed.new(), stdout: Option.None, stdout_key: string.String.new(), stderr_contains: vec.Vec::<string.String>.new(), exit: Option.None, targets: vec.Vec::<string.String>.new(), args: vec.Vec::<string.String>.new(), check_only: false, parse_only: false, resource_limit: false, interp_report: Option.None };
+    }
+
+    // At least one `ERROR` annotation.
+    pub fn negative(&self) -> bool {
+        for i in 0..self.expected.len() {
+            if self.expected.sev.as_slice()[i] == conf_annot.SEV_ERROR { return true; }
+        }
+        return false;
+    }
+
+    // A test whose binary runs: a `STDOUT`, `STDERR-CONTAINS`, or `EXIT` expectation.
+    pub fn is_run(&self) -> bool {
+        return self.stdout.is_some() || self.stderr_contains.len() > 0 || self.exit.is_some();
+    }
+}
+
+fn name_of(p: &str) -> string.String {
+    return match paths.file_name(p) {
+        Option.Some(s) => s,
+        Option.None => string.String.new(),
+    };
+}
+
+// The entries of a directory in name (byte) order: names, and whether each is a directory or a
+// file (symlinks followed: `walk` drops links itself).
+struct Entries {
+    names: ragged.Ragged<u8>,
+    dir: vec.Vec<bool>,
+    file: vec.Vec<bool>,
+}
+
+fn sorted_entries(dir: &str) -> Result<Entries, io.Error> {
+    let es = io.read_dir(dir)?;
+    let order = text.sorted(es.len(), fn(a: u32, b: u32) -> bool { return text.cmp(es.as_slice()[a as usize].name.as_slice(), es.as_slice()[b as usize].name.as_slice()) < 0; });
+    let mut out = Entries.{ names: ragged.Ragged::<u8>.new(), dir: vec.Vec::<bool>.new(), file: vec.Vec::<bool>.new() };
+    for k in 0..order.len() {
+        let e = &es.as_slice()[order.as_slice()[k] as usize];
+        out.names.push_row(e.name.as_slice());
+        out.dir.push(e.kind.is_dir());
+        out.file.push(e.kind.is_file());
+    }
+    return Result.Ok(out);
+}
+
+// Every test under root, in name order. A `.stv` file or a package directory as root is the one
+// test, named by its last path component.
+pub fn discover(root: &str) -> Result<vec.Vec<Case>, io.Error> {
+    let k = io.kind(root)?;
+    let mut out = vec.Vec::<Case>.new();
+    let m = paths.join(root, "stave.toml");
+    if k.is_file() || files.is_file(m.as_str()) {
+        out.push(Case.{ path: string.String.from_str(root), name: name_of(root), package: !k.is_file(), utf8: true });
+        return Result.Ok(out);
+    }
+    walk(root, &mut out)?;
+    let order = text.sorted(out.len(), fn(a: u32, b: u32) -> bool { return text.cmp(out.as_slice()[a as usize].name.as_bytes(), out.as_slice()[b as usize].name.as_bytes()) < 0; });
+    let mut sorted = vec.Vec::<Case>.with_capacity(out.len());
+    for i in 0..order.len() {
+        let c = &out.as_slice()[order.as_slice()[i] as usize];
+        sorted.push(Case.{ path: text.string_of(c.path.as_bytes()), name: text.string_of(c.name.as_bytes()), package: c.package, utf8: c.utf8 });
+    }
+    return Result.Ok(sorted);
+}
+
+fn is_utf8(b: &[u8]) -> bool {
+    let mut v = vec.Vec::<u8>.with_capacity(b.len());
+    v.extend_from_slice(b);
+    return string.String.from_utf8(v).is_ok();
+}
+
+fn is_link(path: &str) -> bool {
+    return match io.read_link(path) {
+        Result.Ok(t) => t.is_some(),
+        // only a link has a target that is not UTF-8
+        Result.Err(e) => match e {
+            io.Error.InvalidData => true,
+            _ => false,
+        },
+    };
+}
+
+// A directory being walked: its entries and the next one to visit.
+struct Frame {
+    dir: string.String,
+    rel: string.String,
+    es: Entries,
+    k: usize,
+    depth: usize,
+    nested: bool,
+}
+
+// Every test below root, depth first in name order (an explicit stack).
+fn walk(root: &str, out: &mut vec.Vec<Case>) -> Result<(), io.Error> {
+    let mut stack = vec.Vec::<Frame>.new();
+    let es = sorted_entries(root)?;
+    stack.push(Frame.{ dir: string.String.from_str(root), rel: string.String.new(), es: es, k: 0, depth: 0, nested: false });
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        if stack.as_slice()[top].k >= stack.as_slice()[top].es.names.rows() {
+            stack.truncate(top);
+            continue;
+        }
+        let next = walk_entry(&mut stack.as_mut_slice()[top], out);
+        match next {
+            Option.Some(sub) => {
+                let (p, r) = sub;
+                let es = sorted_entries(p.as_str())?;
+                stack.push(Frame.{ dir: p, rel: r, es: es, k: 0, depth: 0, nested: false });
+            }
+            Option.None => {}
+        }
+    }
+    return Result.Ok(());
+}
+
+// Visits f's next entry, pushing its test to out; the directory to walk next `(path, rel)`, if
+// it is one that is no package.
+fn walk_entry(f: &mut Frame, out: &mut vec.Vec<Case>) -> Option<(string.String, string.String)> {
+    let k = f.k;
+    f.k = k + 1;
+    let dir = f.dir.as_str();
+    let rel = f.rel.as_str();
+    let nb = f.es.names.row(k);
+    if nb.len() == 0 || nb[0] == 46 || nb[0] == 95 { return Option.None; }
+    if !is_utf8(nb) {
+        // stage0 runs it under its lossy name; stage1's paths are UTF-8
+        if f.es.dir.as_slice()[k] || (f.es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv"))) {
+            let mut r = text.string_of(text.lossy(nb).as_slice());
+            if mem.str_bytes(rel).len() > 0 { r = paths.join(rel, r.as_str()); }
+            out.push(Case.{ path: string.String.new(), name: r, package: false, utf8: false });
+        }
+        return Option.None;
+    }
+    let name = text.string_of(nb);
+    let path = paths.join(dir, name.as_str());
+    let r = if mem.str_bytes(rel).len() == 0 then text.string_of(nb) else paths.join(rel, name.as_str());
+    // a symbolic link below the root is no test, as in stage0's walk (a package's own files
+    // are read through links)
+    if is_link(path.as_str()) { return Option.None; }
+    if f.es.dir.as_slice()[k] {
+        let m = paths.join(path.as_str(), "stave.toml");
+        if !files.is_file(m.as_str()) { return Option.Some((path, r)); }
+        out.push(Case.{ path: path, name: r, package: true, utf8: true });
+    } else if f.es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv")) {
+        out.push(Case.{ path: path, name: r, package: false, utf8: true });
+    }
+    return Option.None;
+}
+
+// The files of a package test: key (relative to the package, `/`-separated), whether it is a
+// manifest, whether it belongs to a nested package.
+pub struct PackageFiles {
+    pub keys: ragged.Ragged<u8>,
+    pub manifest: vec.Vec<bool>,
+    pub nested: vec.Vec<bool>,
+}
+
+pub fn package_files(dir: &str) -> Result<PackageFiles, io.Error> {
+    let _ = io.read_dir(dir)?;
+    let mut pf = PackageFiles.{ keys: ragged.Ragged::<u8>.new(), manifest: vec.Vec::<bool>.new(), nested: vec.Vec::<bool>.new() };
+    tree(dir, &mut pf);
+    return Result.Ok(pf);
+}
+
+// The files below root, depth first in name order (an explicit stack). Hidden names are
+// skipped: the files below them are excluded.
+fn tree(root: &str, pf: &mut PackageFiles) {
+    let mut stack = vec.Vec::<Frame>.new();
+    push_tree(&mut stack, string.String.from_str(root), string.String.new(), 0, false);
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        if stack.as_slice()[top].k >= stack.as_slice()[top].es.names.rows() {
+            stack.truncate(top);
+            continue;
+        }
+        let depth = stack.as_slice()[top].depth + 1;
+        let next = tree_entry(&mut stack.as_mut_slice()[top], pf);
+        match next {
+            Option.Some(sub) => {
+                let (p, r, nested) = sub;
+                push_tree(&mut stack, p, r, depth, nested);
+            }
+            Option.None => {}
+        }
+    }
+}
+
+// Pushes the frame of dir, unless it lies too deep or cannot be listed.
+fn push_tree(stack: &mut vec.Vec<Frame>, dir: string.String, rel: string.String, depth: usize, nested: bool) {
+    if depth > MAX_DIR_DEPTH { return; }
+    match sorted_entries(dir.as_str()) {
+        Result.Ok(es) => { stack.push(Frame.{ dir: dir, rel: rel, es: es, k: 0, depth: depth, nested: nested }); }
+        Result.Err(_) => {}
+    }
+}
+
+// Visits f's next entry, pushing its file to pf; the directory to list next `(path, rel,
+// nested)`, if it is one.
+fn tree_entry(f: &mut Frame, pf: &mut PackageFiles) -> Option<(string.String, string.String, bool)> {
+    let k = f.k;
+    f.k = k + 1;
+    let nb = f.es.names.row(k);
+    if nb.len() == 0 || nb[0] == 46 { return Option.None; }
+    let name = text.string_of(nb);
+    let path = paths.join(f.dir.as_str(), name.as_str());
+    let r = if f.rel.len() == 0 then text.string_of(nb) else paths.join(f.rel.as_str(), name.as_str());
+    if f.es.dir.as_slice()[k] {
+        let m = paths.join(path.as_str(), "stave.toml");
+        let nested = f.nested || files.is_file(m.as_str());
+        return Option.Some((path, r, nested));
+    }
+    let manifest = text.eq_str(nb, "stave.toml");
+    if (manifest || text.ends_with(nb, mem.str_bytes(".stv"))) && f.es.file.as_slice()[k] {
+        pf.keys.push_row(r.as_bytes());
+        pf.manifest.push(manifest);
+        pf.nested.push(f.nested);
+    }
+    return Option.None;
+}
+
+// Whether code has a row in the diagnostic registry (retired codes included).
+pub fn registered(code: u16) -> bool {
+    let t = diag_templates.DIAG_NUMBER;
+    for i in 0..t.len() {
+        if t[i] == code { return true; }
+    }
+    return false;
+}
+
+// `EXXXX` of code.
+pub fn code_text(code: u16) -> string.String {
+    let mut o = vec.Vec::<u8>.new();
+    o.push(69);
+    if code < 1000 { o.push(48); }
+    if code < 100 { o.push(48); }
+    if code < 10 { o.push(48); }
+    text.push_u32(&mut o, code as u32);
+    return text.string_of(o.as_slice());
+}
+
+// p relative to its base with `.` and empty components dropped, as stage0 names it.
+pub fn rel_key(p: &str) -> string.String {
+    let b = mem.str_bytes(p);
+    let mut out = vec.Vec::<u8>.new();
+    let mut lo: usize = 0;
+    while lo <= b.len() {
+        let mut hi = lo;
+        while hi < b.len() && b[hi] != 47 { hi = hi + 1; }
+        let c = &b[lo..hi];
+        if c.len() > 0 && !text.eq_str(c, ".") {
+            if out.len() > 0 { out.push(47); }
+            out.extend_from_slice(c);
+        }
+        lo = hi + 1;
+    }
+    return text.string_of(out.as_slice());
+}
+
+fn read_text(p: &str, errs: &mut vec.Vec<string.String>) -> Option<vec.Vec<u8>> {
+    match io.read_file(p) {
+        Result.Ok(b) => { return Option.Some(b); }
+        Result.Err(e) => {
+            let m = fmt_cmd.os_message(e);
+            errs.push(f"{p}: cannot read: {m}");
+            return Option.None;
+        }
+    }
+}
+
+// The annotations of one file (path to read, key in the test) into spec; seen: the bit of each
+// non-repeatable directive given so far.
+fn spec_file(path: &str, key: &str, toml: bool, nested: bool, is_root: bool, single: bool, ts: &mut Spec, seen: &mut u32, errs: &mut vec.Vec<string.String>) {
+    let got = read_text(path, errs);
+    if got.is_none() { return; }
+    let src = got.unwrap();
+    // an empty file cannot hold an annotation: it is a PARSE-ONLY positive
+    if single && src.len() == 0 { ts.parse_only = true; }
+    let s = conf_annot.scan(src.as_slice(), toml);
+    if !nested {
+        for k in 0..s.bad_line.len() {
+            let ln = s.bad_line.as_slice()[k];
+            let m = text.string_of(s.bad.row(k));
+            errs.push(f"{key}:{ln}: malformed annotation: {m}");
+        }
+    }
+    for i in 0..s.len() {
+        let cl = s.at.as_slice()[i];
+        let at = f"{key}:{cl}";
+        let w = s.what.as_slice()[i];
+        let arg = s.arg.row(i);
+        if w == conf_annot.A_DIAG {
+            let code = s.code.as_slice()[i];
+            if !registered(code) {
+                let ct = code_text(code);
+                errs.push(f"{at}: {ct} is not in the diagnostic registry");
+            }
+            let line = s.line.as_slice()[i];
+            ts.expected.sev.push(s.sev.as_slice()[i]);
+            ts.expected.code.push(code);
+            ts.expected.has_loc.push(line != 0);
+            ts.expected.file.push_row(if line != 0 then mem.str_bytes(key) else mem.str_bytes(""));
+            ts.expected.line.push(line);
+            continue;
+        }
+        if nested { continue; }
+        let kw = conf_annot.keyword(w);
+        if !is_root {
+            errs.push(f"{at}: {kw} is allowed only in the root module (src/main.stv or src/lib.stv)");
+            continue;
+        }
+        let bit = 1u32 << (w as u32);
+        if w != conf_annot.A_TARGET && w != conf_annot.A_STDERR {
+            if (*seen & bit) != 0 {
+                errs.push(f"{at}: {kw} given twice");
+                continue;
+            }
+            *seen = *seen | bit;
+        }
+        let a = text.string_of(arg);
+        if w == conf_annot.A_STDOUT {
+            let dir = paths.parent(path);
+            ts.stdout = Option.Some(paths.join(dir.as_str(), a.as_str()));
+            let kd = paths.parent(key);
+            let joined = paths.join(kd.as_str(), a.as_str());
+            ts.stdout_key = rel_key(joined.as_str());
+        } else if w == conf_annot.A_STDERR {
+            ts.stderr_contains.push(a);
+        } else if w == conf_annot.A_EXIT {
+            ts.exit = Option.Some(s.exit.as_slice()[i]);
+        } else if w == conf_annot.A_TARGET {
+            for t in 0..ts.targets.len() {
+                if text.eq(ts.targets.as_slice()[t].as_bytes(), arg) { errs.push(f"{at}: TARGET {a} given twice"); }
+            }
+            ts.targets.push(a);
+        } else if w == conf_annot.A_ARGS {
+            ts.args.clear();
+            let ab = a.as_bytes();
+            let mut lo: usize = 0;
+            for j in 0..ab.len() + 1 {
+                if j == ab.len() || ab[j] == 32 {
+                    ts.args.push(text.string_of(&ab[lo..j]));
+                    lo = j + 1;
+                }
+            }
+        } else if w == conf_annot.A_CHECK {
+            ts.check_only = true;
+        } else if w == conf_annot.A_PARSE {
+            ts.parse_only = true;
+        } else if w == conf_annot.A_RESOURCE {
+            ts.resource_limit = true;
+        } else {
+            ts.interp_report = Option.Some(a);
+        }
+    }
+}
+
+// The `expected.stdout` and `expected.exit` files of a package test.
+fn expected_files(base: &str, ts: &mut Spec, errs: &mut vec.Vec<string.String>) {
+    let golden = paths.join(base, "expected.stdout");
+    if files.is_file(golden.as_str()) {
+        if ts.stdout.is_some() { errs.push(string.String.from_str("both expected.stdout and a STDOUT annotation")); }
+        ts.stdout = Option.Some(golden);
+        ts.stdout_key = string.String.from_str("expected.stdout");
+    }
+    let exit_file = paths.join(base, "expected.exit");
+    if !files.is_file(exit_file.as_str()) { return; }
+    let got = read_text(exit_file.as_str(), errs);
+    if got.is_none() { return; }
+    let raw = text.lossy(got.unwrap().as_slice());
+    let (lo, hi) = text.trim_range(raw.as_slice());
+    let t = &raw.as_slice()[lo..hi];
+    match conf_annot.exit_status(t) {
+        Option.Some(n) => {
+            if ts.exit.is_some() { errs.push(string.String.from_str("both expected.exit and an EXIT annotation")); }
+            ts.exit = Option.Some(n);
+        }
+        Option.None => {
+            let ts = text.string_of(t);
+            errs.push(f"expected.exit: one decimal exit status 0..=255, found `{ts}`");
+        }
+    }
+}
+
+// The expectations of test c; Err: why it is malformed, in stage0's order.
+pub fn load_spec(c: &Case) -> Result<Spec, vec.Vec<string.String>> {
+    let mut errs = vec.Vec::<string.String>.new();
+    let mut ts = Spec.new();
+    let mut seen: u32 = 0;
+    let base = c.base_dir();
+    if !c.package {
+        let key = name_of(c.path.as_str());
+        spec_file(c.path.as_str(), key.as_str(), false, false, true, true, &mut ts, &mut seen, &mut errs);
+    } else {
+        match package_files(c.path.as_str()) {
+            Result.Ok(pf) => {
+                for k in 0..pf.keys.rows() {
+                    let key = text.string_of(pf.keys.row(k));
+                    let path = paths.join(c.path.as_str(), key.as_str());
+                    let root = text.eq_str(key.as_bytes(), "src/main.stv") || text.eq_str(key.as_bytes(), "src/lib.stv");
+                    spec_file(path.as_str(), key.as_str(), pf.manifest.as_slice()[k], pf.nested.as_slice()[k], root, false, &mut ts, &mut seen, &mut errs);
+                }
+            }
+            Result.Err(e) => {
+                let m = fmt_cmd.os_message(e);
+                let p = c.path.as_str();
+                errs.push(f"{p}: cannot list: {m}");
+                return Result.Err(errs);
+            }
+        }
+        expected_files(base.as_str(), &mut ts, &mut errs);
+    }
+    let run = ts.is_run();
+    if ts.negative() && run { errs.push(string.String.from_str("a negative test (ERROR annotations) cannot have run expectations")); }
+    if ts.check_only && run { errs.push(string.String.from_str("CHECK-ONLY cannot be combined with run expectations")); }
+    if ts.parse_only && run { errs.push(string.String.from_str("PARSE-ONLY cannot be combined with run expectations")); }
+    if ts.interp_report.is_some() && !(!ts.negative() && run) { errs.push(string.String.from_str("INTERP-REPORT needs a positive run test")); }
+    if ts.parse_only && ts.check_only { errs.push(string.String.from_str("PARSE-ONLY and CHECK-ONLY cannot be combined")); }
+    if errs.len() > 0 { return Result.Err(errs); }
+    return Result.Ok(ts);
+}

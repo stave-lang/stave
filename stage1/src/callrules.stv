@@ -1,0 +1,272 @@
+// The rules of a call stage0's checker applies once it accepted the call's argument count, over
+// the checked bodies, read from the body checker's facts (`tc_facts` rows): each report is where
+// stage0 makes it, and its body has an error.
+// - E0704: a call of a fn, a method, or a trait method (by path, as `recv.m(..)`, or the `next` a
+//   `for` loop calls) that needs a feature neither the body's fn (a closure has its fn's) nor the
+//   target baseline has, at the callee's name (the loop's source). It names the entries of the
+//   callee's own `needs` list the caller lacks, in that order, each once; else the missing
+//   features no other missing one implies. Also a call of an intrinsic the target's arch does not
+//   build, naming that arch. Case `value`: a call through a fn value whose type needs such a
+//   feature, naming the missing features no other missing one implies.
+// - E0909: such a call (not through a fn value) of `Drop.drop` or of a `Drop` impl's method, and
+//   a fn value made of one, at the value's expression.
+// Not here: E0704's cases `inherited` and `drops` (what a generic instance inherits from its type
+// arguments, decided on the instances: `inherited`).
+import ast;
+import bkinds;
+import cg_whole;
+import consteval;
+import decls;
+import diag;
+import diag_sigs;
+import diag_tc;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import intern;
+import items;
+import lex;
+import lw_callx;
+import modules;
+import recursion;
+import sigs;
+import source;
+import tc_facts;
+import tc_gates;
+import tc_rows;
+import unsafety;
+import ir.generated.intrinsic_table;
+import ir.types;
+import ir.wremove;
+import prims.search;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+
+const K_NEEDS: u8 = node_kinds.KIND_NEEDS;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+
+// What a found site reports.
+const R_NEEDS: u8 = 0;
+const R_VALUE: u8 = 1;
+const R_ARCH: u8 = 2;
+const R_DROP: u8 = 3;
+
+// The reports found, in body order: the rule, the span (a token, or a node row when `node` is
+// not NONE), the callee (a decl; for `R_VALUE` the fn type), the missing feature bits (for
+// `R_ARCH` the intrinsic's `intrinsic_table.ARCH_*`), and the body's decl.
+struct Found {
+    rule: vec.Vec<u8>,
+    tok: vec.Vec<u32>,
+    node: vec.Vec<u32>,
+    callee: vec.Vec<u32>,
+    bits: vec.Vec<u64>,
+    body: vec.Vec<u32>,
+    err: vec.Vec<u32>,
+    unk: vec.Vec<u32>,
+}
+
+impl Found {
+    fn add(&mut self, rule: u8, tok: u32, node: u32, callee: u32, bits: u64, body: u32) {
+        self.rule.push(rule);
+        self.tok.push(tok);
+        self.node.push(node);
+        self.callee.push(callee);
+        self.bits.push(bits);
+        self.body.push(body);
+    }
+}
+
+// E0704 and E0909 over every checked body (`x86`: the target's arch); a body with a report gets
+// the error flag.
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds, x86: bool) {
+    let f = find(tc, sg, ds, md, fl, nm, t, cut, tree, bk, x86);
+    let mut buf = vec.Vec::<u8>.new();
+    for i in 0..f.tok.len() {
+        let rule = f.rule.as_slice()[i];
+        let c = f.callee.as_slice()[i];
+        let bits = f.bits.as_slice()[i];
+        let n = f.node.as_slice()[i];
+        let (fi, s, z) = if n == NONE then modules.tok_span(lx, set, t, f.tok.as_slice()[i]) else diag_tc.node_span(tree, lx, set, t, n);
+        if rule == R_DROP {
+            d.begin(909, "");
+            d.end(fi, s, z);
+            continue;
+        }
+        if rule == R_VALUE {
+            let b = f.body.as_slice()[i];
+            let sc = sigs.scope_of(&sg.cx, ds, b, NONE);
+            let scw = [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi];
+            buf.clear();
+            diag_sigs.display(&mut buf, sg, ds, nm, &scw, c);
+            d.begin(704, "value");
+            d.arg("fn_type", buf.as_slice());
+            buf.clear();
+            tc_gates.maximal_names(&mut buf, bits);
+            d.arg("feature", buf.as_slice());
+            d.end(fi, s, z);
+            continue;
+        }
+        buf.clear();
+        if !recursion.fn_path(&mut buf, sg, ds, md, nm, c) { decls.decl_path(&mut buf, ds, md, nm, c); }
+        d.begin(704, "");
+        d.arg("callee", buf.as_slice());
+        buf.clear();
+        if rule == R_ARCH {
+            buf.extend_from_slice(mem.str_bytes(if bits == intrinsic_table.ARCH_X86 as u64 then "x86_64" else "aarch64"));
+        } else {
+            need_names(&mut buf, nm, tree, ds, c, bits);
+        }
+        d.arg("feature", buf.as_slice());
+        let (cf, cs, cz) = decls.span(ds, md, lx, set, t, c);
+        d.role("callee", cf, cs, cz);
+        d.end(fi, s, z);
+    }
+    unsafety.mark(tc, f.err.as_slice(), tc_facts.B_ERROR);
+    unsafety.mark(tc, f.unk.as_slice(), tc_facts.B_ERROR_UNK);
+}
+
+fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds, x86: bool) -> Found {
+    let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
+    let fx = &tc.fx;
+    let tab = &sg.cx.tab;
+    let refused = unsafety.refused_calls(tc);
+    let drop = tc.tq.tr.lang.drop;
+    let mut out = Found.{ rule: vec.Vec::<u8>.new(), tok: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), callee: vec.Vec::<u32>.new(), bits: vec.Vec::<u64>.new(), body: vec.Vec::<u32>.new(), err: vec.Vec::<u32>.new(), unk: vec.Vec::<u32>.new() };
+    for dd in 0..ds.decls() {
+        let b = unsafety.body_of(tc, ds, tree, dd as% u32);
+        if b.d == NONE { continue; }
+        let dk = ds.kind.as_slice()[dd];
+        let own = if dk == decls.DK_FN || dk == decls.DK_METHOD then sg.feats.as_slice()[dd] else 0u64;
+        let proven = tc.base_feats | own;
+        let before = out.tok.len();
+        let mut unk = false;
+        let (rlo, rhi) = unsafety.steps(fx, b);
+        for x in rlo..rhi {
+            if fx.d.as_slice()[x] != b.d { continue; }
+            let tok = fx.tok.as_slice()[x];
+            let k = fx.kind.as_slice()[x];
+            if k == tc_facts.T_FN_VALUE {
+                if consteval.tk(t, tok) != terminals.T_L_PAREN || search.contains(refused.as_slice(), tok) { continue; }
+                let ft = fx.ty.as_slice()[x];
+                if ft == NONE || ft == UNK || ft == ERR || tab.tag_of(ft) != types.TK_FN || consteval.has_error(tab, ft) { continue; }
+                let n = tab.a_of(ft) as usize;
+                let xs = tab.x(ft);
+                let need = (xs[n + 1] as u64) << 32 | xs[n + 2] as u64;
+                let missing = need & ~proven;
+                if sigs.feature_maximal(missing) == 0 { continue; }
+                let at = cg_whole.callee_name(&ix, tok);
+                if at == NONE {
+                    unk = true;
+                } else {
+                    out.add(R_VALUE, at, NONE, ft, missing, b.d);
+                }
+                continue;
+            }
+            if k != tc_facts.T_FN && k != tc_facts.T_TRAIT && k != tc_facts.T_METHOD && k != tc_facts.T_NEXT { continue; }
+            let c = fx.decl.as_slice()[x];
+            if c == NONE || c as usize >= ds.decls() { continue; }
+            let is_drop = is_drop_method(ds, drop, c);
+            if k == tc_facts.T_FN && consteval.tk(t, tok) != terminals.T_L_PAREN {
+                // a fn item made a value: only a destructor is refused here
+                if !is_drop { continue; }
+                let v = value_node(tree, t, b, tok);
+                if v == NONE { unk = true; } else { out.add(R_DROP, tok, v, c, 0, b.d); }
+                continue;
+            }
+            // the call's span: the callee's name, or the loop's source; NONE: not found
+            let mut at = NONE;
+            let mut node = NONE;
+            if k == tc_facts.T_NEXT {
+                node = unsafety.for_source(tree, t, b, tok);
+                if node != NONE { at = tok; }
+            } else if k == tc_facts.T_METHOD {
+                let lp = unsafety.method_paren(t, tok);
+                if lp == NONE {
+                    unk = true;
+                    continue;
+                }
+                if search.contains(refused.as_slice(), lp) { continue; }
+                at = tok;
+            } else {
+                if search.contains(refused.as_slice(), tok) { continue; }
+                at = cg_whole.callee_name(&ix, tok);
+            }
+            let missing = sg.feats.as_slice()[c as usize] & ~proven;
+            let mut arch: u8 = intrinsic_table.ARCH_BOTH;
+            if k == tc_facts.T_FN && sg.sflags.as_slice()[c as usize] & sigs.SF_ABI_INTRINSIC != 0 {
+                let r = lw_callx.find_intrinsic(nm.tab.text(ds.name.as_slice()[c as usize] as usize));
+                if r == NONE {
+                    // a PTX intrinsic or none: not decided here
+                    unk = true;
+                    continue;
+                }
+                arch = intrinsic_table.INTR_ARCH[r as usize];
+                if arch == (if x86 then intrinsic_table.ARCH_X86 else intrinsic_table.ARCH_A64) { arch = intrinsic_table.ARCH_BOTH; }
+            }
+            if missing == 0 && arch == intrinsic_table.ARCH_BOTH && !is_drop { continue; }
+            if at == NONE {
+                unk = true;
+                continue;
+            }
+            if missing != 0 { out.add(R_NEEDS, at, node, c, missing, b.d); }
+            if arch != intrinsic_table.ARCH_BOTH { out.add(R_ARCH, at, node, c, arch as u64, b.d); }
+            if is_drop && k != tc_facts.T_NEXT { out.add(R_DROP, at, node, c, 0, b.d); }
+        }
+        if out.tok.len() > before { out.err.push(b.d); }
+        if unk { out.unk.push(b.d); }
+    }
+    return out;
+}
+
+// Whether decl c is `Drop.drop` or a method of a `Drop` impl (trait decl `drop`, NONE: none).
+fn is_drop_method(ds: &decls.Decls, drop: u32, c: u32) -> bool {
+    if drop == NONE { return false; }
+    let p = ds.parent.as_slice()[c as usize];
+    if p == NONE { return false; }
+    return p == drop || (ds.kind.as_slice()[p as usize] == decls.DK_IMPL && ds.impl_trait.as_slice()[p as usize] == drop);
+}
+
+// The expression a fn item made a value is, whose last token is tok: the widest chain (a
+// postfix chain, or a path alone) of body b ending there (NONE: none).
+fn value_node(tree: &ast.Ast, t: &lex.Tokens, b: unsafety.Body, tok: u32) -> u32 {
+    let mut best = NONE;
+    for r in b.lo..b.g + 1 {
+        let k = tree.kind.as_slice()[r];
+        if (k != K_POSTFIX && k != K_PRIMARY) || tree.tok_end.as_slice()[r] != tok + 1 { continue; }
+        if best == NONE || tree.tok.as_slice()[r] < tree.tok.as_slice()[best as usize] { best = r as% u32; }
+    }
+    return best;
+}
+
+// The names E0704 gives for the feature bits `missing` of callee c: the entries of its `needs`
+// list with a feature in `missing`, in order, each once; else the missing features no other
+// implies, comma-separated.
+fn need_names(out: &mut vec.Vec<u8>, nm: &intern.Interned, tree: &ast.Ast, ds: &decls.Decls, c: u32, missing: u64) {
+    let it = ds.item.as_slice()[c as usize];
+    let n = ds.node.as_slice()[c as usize];
+    if it != NONE && n != NONE {
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let nd = consteval.child(tree, base, base + n as usize, K_NEEDS);
+        if nd != NONE {
+            let ks = tree.kids.row(nd as usize);
+            let mut seen = vec.Vec::<u32>.new();
+            for j in 0..ks.len() {
+                let s = nm.tok_str.as_slice()[tree.tok.as_slice()[base + ks[j] as usize] as usize];
+                if s == NONE || wremove.contains_u32(seen.as_slice(), s) { continue; }
+                let (ok, bits) = sigs.feature_of(nm.tab.text(s as usize));
+                if !ok || bits & missing == 0 { continue; }
+                seen.push(s);
+                if out.len() > 0 { out.extend_from_slice(mem.str_bytes(", ")); }
+                out.extend_from_slice(nm.tab.text(s as usize));
+            }
+        }
+    }
+    if out.len() == 0 { tc_gates.maximal_names(out, missing); }
+}

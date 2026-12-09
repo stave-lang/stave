@@ -1,0 +1,407 @@
+// The lowering gates of the body checker (stage0's `gates`, contracts/simd-ops.md). The class of
+// a vector or mask op is its cell of the lowering table (`generated.simd_classes`) for the body's
+// features (`proven`: the target baseline and its fn's `needs`): the column is the widest tier of
+// the target's arch whose floor they hold (else the lowest), the cell the first of that tier whose
+// extra feature they hold (else the tier's baseline cell); the entry the first of the op and form
+// that lists the key (the lane type, `m<width>` for a mask, `<from>><to>` for a cast).
+// - E0700: a class U op outside every `emulate { }` block (case `needs` in a fn with `needs(..)`);
+// - E0701: an op inside a `strict { }` block that is class M or U, or that the table does not list
+//   (shown as M), with the innermost `strict` keyword.
+// The blocks are lexical (`blk`, the `strict` and `emulate` statements around the walk's row): a
+// closure inside one is inside it, with its fn's features. The ops gated: a vector or mask binary
+// operator (a compound assignment's too), comparison, `-`, `~` and cast; a built-in method or
+// type-relative built-in on a vector or mask, with or without a turbofish (a gather or scatter is
+// class U with 8- or 16-bit data or index lanes, else the worse of its data and index lane
+// cells); a chunk loop (`loop.chunk` at the `for`) and its tail clause (`loop.tail_*` at
+// `tail`), keyed by the binding's vector. A vector with a generic lane is not gated.
+import ast;
+import decls;
+import diag;
+import diag_tc;
+import generated.node_kinds;
+import generated.simd_classes;
+import generated.terminals;
+import intern;
+import lex;
+import sigs;
+import source;
+import tc_builtins;
+import tc_facts;
+import tc_rows;
+import text;
+import ir.features;
+import ir.types;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const UNK: u32 = tc_rows.UNK;
+
+// Shift amount forms (`CL_E_FORM`).
+pub const F_NONE: u8 = 0;
+pub const F_CONST: u8 = 1;
+pub const F_VECTOR: u8 = 2;
+
+// Classes (`CL_C_CLASS`); `C_NONE`: the table lists no cell.
+const C_N: u8 = 0;
+const C_M: u8 = 1;
+const C_U: u8 = 2;
+const C_NONE: u8 = 3;
+
+// The ops of operators, gathers and scatters, by index; a built-in's op is its callee id
+// (`vec.<name>` on a vector, `mask.<name>` on a mask).
+const OPS: &str = "vec.add vec.sub vec.mul vec.div vec.add.wrap vec.sub.wrap vec.mul.wrap vec.add.sat vec.sub.sat vec.mul.sat vec.shl vec.shr vec.shl.wrap vec.and vec.or vec.xor mask.and mask.or mask.xor vec.eq vec.ne vec.lt vec.le vec.gt vec.ge vec.cast vec.cast.wrap vec.cast.sat vec.cast.round vec.cast.try vec.neg vec.not mask.not mask.select vec.scatter vec.gather loop.chunk loop.tail_masked loop.tail_masked_mut loop.tail_scalar loop.tail_exact";
+const OP_MASK_AND: u32 = 16;
+const OP_MASK_XOR: u32 = 18;
+const OP_EQ: u32 = 19;
+const OP_CAST: u32 = 25;
+const OP_NEG: u32 = 30;
+const OP_NOT: u32 = 31;
+const OP_MASK_NOT: u32 = 32;
+const OP_MASK_SELECT: u32 = 33;
+const OP_SCATTER: u32 = 34;
+const OP_GATHER: u32 = 35;
+const OP_CHUNK: u32 = 36;
+const OP_TAIL_MASKED: u32 = 37;
+const OP_TAIL_MASKED_MUT: u32 = 38;
+const OP_TAIL_SCALAR: u32 = 39;
+const OP_TAIL_EXACT: u32 = 40;
+
+// A `blk` entry of an `emulate` statement (its keyword token, this bit set).
+const EMULATE: u32 = 0x8000_0000;
+
+// The tier floors (feature bits): x86-64 v3 `avx2`, v4 the AVX-512 members of `v4` (`avx512f`,
+// `avx512bw`, `avx512vl`, `avx512dq`, `avx512cd`), the register widths 256 and 512 bits; AArch64
+// sve `sve`. An x86-64 baseline holds `sse42`, an AArch64 one `neon`.
+const X86_BASE: u64 = 0x1;
+const A64_BASE: u64 = 0x2_0000;
+pub const V3_FLOOR: u64 = 0x4;
+pub const V4_FLOOR: u64 = 0x7c0;
+const SVE_FLOOR: u64 = 0x20_0000;
+
+// The binary operator token op's op on a vector (mask false) or mask, or NONE.
+fn binop_op(op: u8, mask: bool) -> u32 {
+    if op == terminals.T_AMP { return if mask then OP_MASK_AND else 13u32; }
+    if op == terminals.T_PIPE { return if mask then OP_MASK_AND + 1 else 14u32; }
+    if op == terminals.T_CARET { return if mask then OP_MASK_XOR else 15u32; }
+    if mask { return NONE; }
+    let ts = [terminals.T_PLUS, terminals.T_MINUS, terminals.T_STAR, terminals.T_SLASH, terminals.T_PLUS_PERCENT, terminals.T_MINUS_PERCENT, terminals.T_STAR_PERCENT, terminals.T_PLUS_PIPE, terminals.T_MINUS_PIPE, terminals.T_STAR_PIPE, terminals.T_LT_LT, terminals.T_GT_GT, terminals.T_LT_LT_PERCENT];
+    for i in 0..ts.len() {
+        if ts[i] == op { return i as% u32; }
+    }
+    return NONE;
+}
+
+fn compare_op(op: u8) -> u32 {
+    let ts = [terminals.T_EQ_EQ, terminals.T_BANG_EQ, terminals.T_LT, terminals.T_LT_EQ, terminals.T_GT, terminals.T_GT_EQ];
+    for i in 0..ts.len() {
+        if ts[i] == op { return OP_EQ + i as% u32; }
+    }
+    return NONE;
+}
+
+fn cast_op(op: u8) -> u32 {
+    let ts = [terminals.T_KW_AS, terminals.T_AS_PERCENT, terminals.T_AS_PIPE, terminals.T_AS_TILDE, terminals.T_AS_QUESTION];
+    for i in 0..ts.len() {
+        if ts[i] == op { return OP_CAST + i as% u32; }
+    }
+    return NONE;
+}
+
+// The op text of op code b on a value of type ty, into out.
+fn op_text(out: &mut vec.Vec<u8>, tab: &types.Table, b: u32, ty: u32) {
+    out.clear();
+    if tc_builtins.is_builtin(b) {
+        let pre = if tab.tag_of(ty) == types.TK_MASK then "mask." else "vec.";
+        out.extend_from_slice(mem.str_bytes(pre));
+        out.extend_from_slice(tc_builtins.name(b));
+        return;
+    }
+    let (a, z) = sigs.word(OPS, b as usize);
+    out.extend_from_slice(&mem.str_bytes(OPS)[a..z]);
+}
+
+// The table key of vector or mask type ty into out (appended); false for another type or a
+// vector with a generic lane.
+fn key_of(out: &mut vec.Vec<u8>, tab: &types.Table, ty: u32) -> bool {
+    let tag = tab.tag_of(ty);
+    if tag == types.TK_MASK {
+        out.push(109);
+        text.push_u32(out, tab.a_of(ty));
+        return true;
+    }
+    if tag != types.TK_VECTOR { return false; }
+    let lane = tab.a_of(ty);
+    let lt = tab.tag_of(lane);
+    if lt == types.TK_INT {
+        out.push(if tab.is_signed(lane) then 105u8 else 117u8);
+        text.push_u32(out, tab.int_bits(lane));
+        return true;
+    }
+    if lt != types.TK_FLOAT { return false; }
+    let f = tab.a_of(lane);
+    out.extend_from_slice(mem.str_bytes(if f == 0 then "f16" else if f == 1 then "f32" else if f == 2 then "f64" else "bf16"));
+    return true;
+}
+
+// The index of name b among the names of a generated string table (offsets off, bytes pool),
+// or NONE.
+fn find_name(off: &[u32], pool: &[u8], b: &[u8]) -> u32 {
+    for i in 0..off.len() - 1 {
+        if (&pool[off[i] as usize..off[i + 1] as usize]).eq(b) { return i as% u32; }
+    }
+    return NONE;
+}
+
+// The class of op (text op) on key with shift form `form` in tier `tier` for features fs: of the
+// first entry of the tier's arch (entries lo..hi) that lists the key.
+fn class_of(op: &[u8], key: &[u8], form: u8, lo: usize, hi: usize, tier: u8, fs: u64) -> u8 {
+    let o = find_name(&simd_classes.CL_OP_OFF[0..simd_classes.CL_OPS + 1], &simd_classes.CL_OP[0..simd_classes.CL_OP.len()], op);
+    let k = find_name(&simd_classes.CL_KEY_OFF[0..simd_classes.CL_KEYS + 1], &simd_classes.CL_KEY[0..simd_classes.CL_KEY.len()], key);
+    if o == NONE || k == NONE { return C_NONE; }
+    for e in lo..hi {
+        if simd_classes.CL_E_OP[e] as u32 != o || simd_classes.CL_E_FORM[e] != form { continue; }
+        let mut listed = false;
+        for j in simd_classes.CL_E_KEY_OFF[e] as usize..simd_classes.CL_E_KEY_OFF[e + 1] as usize {
+            if simd_classes.CL_E_KEY[j] as u32 == k { listed = true; }
+        }
+        if !listed { continue; }
+        let pool = simd_classes.CL_FEAT;
+        let a = simd_classes.CL_E_CELL_OFF[e] as usize;
+        let z = simd_classes.CL_E_CELL_OFF[e + 1] as usize;
+        for c in a..z {
+            let f = simd_classes.CL_C_FEAT[c];
+            if simd_classes.CL_C_TIER[c] != tier || f == 255 { continue; }
+            let fb = &pool[simd_classes.CL_FEAT_OFF[f as usize] as usize..simd_classes.CL_FEAT_OFF[f as usize + 1] as usize];
+            let bit = features.index(fb);
+            if bit != NONE && (fs >> bit as u64) & 1 == 1 { return simd_classes.CL_C_CLASS[c]; }
+        }
+        for c in a..z {
+            if simd_classes.CL_C_TIER[c] == tier && simd_classes.CL_C_FEAT[c] == 255 { return simd_classes.CL_C_CLASS[c]; }
+        }
+        return C_NONE;
+    }
+    return C_NONE;
+}
+
+// The worse of two classes (no cell ranks as M; a tie keeps the first).
+fn worse(a: u8, b: u8) -> u8 {
+    let ra = if a == C_NONE then C_M else a;
+    let rb = if b == C_NONE then C_M else b;
+    return if ra >= rb then a else b;
+}
+
+impl tc_rows.Typeck {
+    // Before the walk enters row r: a `strict` or `emulate` statement opens its block.
+    pub fn gate_enter(&mut self, t: &lex.Tokens, tree: &ast.Ast, r: usize) {
+        if tree.kind.as_slice()[r] != node_kinds.KIND_STMT { return; }
+        let a = tree.tok.as_slice()[r];
+        let k = t.kind.as_slice()[a as usize];
+        if k == terminals.T_KW_STRICT { self.blk.push(a); }
+        if k == terminals.T_KW_EMULATE { self.blk.push(a | EMULATE); }
+    }
+
+    // After the walk finishes row r: the block it opened closes.
+    pub fn gate_leave(&mut self, tree: &ast.Ast, r: usize) {
+        let n = self.blk.len();
+        if n == 0 || tree.kind.as_slice()[r] != node_kinds.KIND_STMT { return; }
+        if self.blk.as_slice()[n - 1] & ~EMULATE == tree.tok.as_slice()[r] { self.blk.truncate(n - 1); }
+    }
+
+    // The column of the body's features: (entries lo, hi, tier); hi 0 on a target without one.
+    fn gate_column(&self) -> (usize, usize, u8) {
+        let fs = self.proven;
+        if self.base_feats & X86_BASE != 0 {
+            let tier = if fs & V4_FLOOR == V4_FLOOR then 2u8 else if fs & V3_FLOOR != 0 then 1u8 else 0u8;
+            return (simd_classes.CL_X86_START, simd_classes.CL_A64_START, tier);
+        }
+        if self.base_feats & A64_BASE != 0 { return (simd_classes.CL_A64_START, simd_classes.CL_N, if fs & SVE_FLOOR != 0 then 4u8 else 3u8); }
+        return (0, 0, 0u8);
+    }
+
+    // The class of op code b (on a value of type ty) on table key `key` with form `form`.
+    fn gate_cell(&self, tab: &types.Table, b: u32, ty: u32, key: &[u8], form: u8) -> u8 {
+        let (lo, hi, tier) = self.gate_column();
+        let mut op = vec.Vec::<u8>.new();
+        op_text(&mut op, tab, b, ty);
+        return class_of(op.as_slice(), key, form, lo, hi, tier, self.proven);
+    }
+
+    // Op code b at token tok of class `class`, shown on type ty: E0701 inside `strict` unless
+    // class N; else E0700 for class U outside `emulate`.
+    fn gate_class(&mut self, tok: u32, b: u32, class: u8, ty: u32) {
+        let mut st = NONE;
+        let mut em = false;
+        for i in 0..self.blk.len() {
+            let w = self.blk.as_slice()[i];
+            if w & EMULATE != 0 { em = true; } else { st = w; }
+        }
+        if st != NONE {
+            if class == C_N { return; }
+            self.report_span(701, 0u8, tok, tok, NONE, ty, b, if class == C_U then 1u32 else 0u32);
+            let k = self.dg.x.len() - 1;
+            self.dg.x.as_mut_slice()[k] = st;
+            return;
+        }
+        if class == C_U && !em { self.report_span(700, 0u8, tok, tok, NONE, ty, b, NONE); }
+    }
+
+    // Op code b at token tok on vector or mask type ty, keyed by it, with shift form `form`.
+    fn gate(&mut self, tab: &types.Table, tok: u32, b: u32, ty: u32, form: u8) {
+        let mut key = vec.Vec::<u8>.new();
+        if !key_of(&mut key, tab, ty) { return; }
+        let (_, hi, _) = self.gate_column();
+        if hi == 0 { return; }
+        let class = self.gate_cell(tab, b, ty, key.as_slice(), form);
+        self.gate_class(tok, b, class, ty);
+    }
+
+    // Binary operator op (token tok) on operands of vector or mask type ty, shift form `form`.
+    pub fn gate_binop(&mut self, tab: &types.Table, tok: u32, op: u8, ty: u32, form: u8) {
+        let tag = tab.tag_of(ty);
+        if tag != types.TK_VECTOR && tag != types.TK_MASK { return; }
+        let b = binop_op(op, tag == types.TK_MASK);
+        if b != NONE { self.gate(tab, tok, b, ty, form); }
+    }
+
+    // Comparison op (token tok) on operands of vector or mask type ty.
+    pub fn gate_compare(&mut self, tab: &types.Table, tok: u32, op: u8, ty: u32) {
+        let tag = tab.tag_of(ty);
+        let b = if tag == types.TK_VECTOR then compare_op(op) else if tag == types.TK_MASK then OP_MASK_XOR else NONE;
+        if b != NONE { self.gate(tab, tok, b, ty, F_NONE); }
+    }
+
+    // `-` (neg) or `~` at token tok on a float vector, an int vector, or a mask ty.
+    pub fn gate_unary(&mut self, tab: &types.Table, tok: u32, neg: bool, ty: u32) {
+        let b = if neg then OP_NEG else if tab.tag_of(ty) == types.TK_MASK then OP_MASK_NOT else OP_NOT;
+        self.gate(tab, tok, b, ty, F_NONE);
+    }
+
+    // Cast operator op (token tok) from type src to type dst (not `as` to its own type).
+    pub fn gate_cast(&mut self, tab: &types.Table, tok: u32, op: u8, src: u32, dst: u32) {
+        let b = cast_op(op);
+        let mut key = vec.Vec::<u8>.new();
+        if b == NONE || !key_of(&mut key, tab, src) { return; }
+        key.push(62);
+        if !key_of(&mut key, tab, dst) { return; }
+        let (_, hi, _) = self.gate_column();
+        if hi == 0 { return; }
+        let class = self.gate_cell(tab, b, src, key.as_slice(), F_NONE);
+        self.gate_class(tok, b, class, src);
+    }
+
+    // A gather or scatter (op code b, token tok) of data vector ty with index type idx: gated
+    // when idx is a vector of unsigned lanes, as many as ty's.
+    fn gate_indexed(&mut self, tab: &types.Table, tok: u32, b: u32, ty: u32, idx: u32) {
+        if idx == UNK || idx == NONE || tc_rows.is_lit(idx) || tab.tag_of(idx) != types.TK_VECTOR { return; }
+        let il = tab.a_of(idx);
+        if tab.b_of(idx) != tab.b_of(ty) || tab.tag_of(il) != types.TK_INT || tab.is_signed(il) { return; }
+        let mut k = vec.Vec::<u8>.new();
+        let mut ik = vec.Vec::<u8>.new();
+        if !key_of(&mut k, tab, ty) || !key_of(&mut ik, tab, idx) { return; }
+        let (_, hi, _) = self.gate_column();
+        if hi == 0 { return; }
+        let narrow = tc_builtins.lane_bits(tab, tab.a_of(ty)) < 32 || tab.int_bits(il) < 32;
+        let class = if narrow then C_U else worse(self.gate_cell(tab, b, ty, k.as_slice(), F_NONE), self.gate_cell(tab, b, ty, ik.as_slice(), F_NONE));
+        self.gate_class(tok, b, class, ty);
+    }
+
+    // A chunk loop (its `for` token f) whose binding has type b (a vector, or a reference to
+    // one), with tail clause row tcl (NONE: none).
+    pub fn gate_chunk(&mut self, tab: &types.Table, t: &lex.Tokens, tree: &ast.Ast, f: u32, b: u32, tcl: u32) {
+        let mutable = tab.tag_of(b) == types.TK_REF && tab.a_of(b) == 1;
+        let v = if tab.tag_of(b) == types.TK_REF then tab.b_of(b) else b;
+        if tab.tag_of(v) != types.TK_VECTOR { return; }
+        self.gate(tab, f, OP_CHUNK, v, F_NONE);
+        if tcl == NONE { return; }
+        let a = tree.tok.as_slice()[tcl as usize];
+        let k = t.kind.as_slice()[a as usize + 1];
+        let op = if k == terminals.T_KW_MASKED then (if mutable then OP_TAIL_MASKED_MUT else OP_TAIL_MASKED) else if k == terminals.T_KW_SCALAR then OP_TAIL_SCALAR else OP_TAIL_EXACT;
+        self.gate(tab, a, op, v, F_NONE);
+    }
+
+    // The call of built-in callee on c (its receiver, or the type named) with the arguments of
+    // `Args` row args (NONE: none, the `(` at paren), of value v: its name is the token of its
+    // `T_BUILTIN` fact (for a call without arguments, the last fact of the pass).
+    pub fn gate_builtin(&mut self, tab: &types.Table, tree: &ast.Ast, callee: u32, c: u32, args: u32, paren: u32, v: u32) {
+        let n = self.fx.rows();
+        let x = if args != NONE then self.fx.call.as_slice()[args as usize] else if n > self.fx_lo then (n - 1) as% u32 else NONE;
+        if x == NONE { return; }
+        let xi = x as usize;
+        if self.fx.kind.as_slice()[xi] != tc_facts.T_BUILTIN || self.fx.decl.as_slice()[xi] != callee || self.fx.pass.as_slice()[xi] != self.pass { return; }
+        let tok = self.fx.tok.as_slice()[xi];
+        if args == NONE && tok >= paren { return; }
+        self.gate_named(tab, tree, tok, callee, c, args, v);
+    }
+
+    // The call of built-in callee (name token tok) on c with the arguments of `Args` row args
+    // (NONE: none), of value v.
+    pub fn gate_named(&mut self, tab: &types.Table, tree: &ast.Ast, tok: u32, callee: u32, c: u32, args: u32, v: u32) {
+        if v == UNK || c == UNK || c == NONE || tc_rows.is_lit(c) { return; }
+        let tag = tab.tag_of(c);
+        if tag != types.TK_VECTOR && tag != types.TK_MASK { return; }
+        let name = tc_builtins.name(callee);
+        let scatter = name.eq(mem.str_bytes("scatter"));
+        if tag == types.TK_VECTOR && (scatter || name.eq(mem.str_bytes("gather"))) {
+            if args == NONE || tree.kids.row(args as usize).len() < 2 { return; }
+            let idx = self.resolve_e_at(self.base + tree.kids.row(args as usize)[1] as usize);
+            self.gate_indexed(tab, tok, if scatter then OP_SCATTER else OP_GATHER, c, idx);
+            return;
+        }
+        if tag == types.TK_MASK && name.eq(mem.str_bytes("select")) {
+            if v == NONE || tc_rows.is_lit(v) { return; }
+            self.gate(tab, tok, OP_MASK_SELECT, v, F_NONE);
+            return;
+        }
+        self.gate(tab, tok, callee, c, F_NONE);
+    }
+}
+
+// The names of the features of set bits no other one of it implies, `, `-separated, into out
+// (appended): what stage0 prints for a `needs` list.
+pub fn maximal_names(out: &mut vec.Vec<u8>, bits: u64) {
+    let m = sigs.feature_maximal(bits);
+    for f in 0..64usize {
+        if (m >> f as u64) & 1 == 0 { continue; }
+        if out.len() > 0 { out.extend_from_slice(mem.str_bytes(", ")); }
+        sigs.push_feature(out, f);
+    }
+}
+
+// The E0700 and E0701 rows of the body checker's last checks (`target`: the target's name).
+pub fn diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, target: &[u8]) {
+    let g = &tc.dg;
+    let mut buf = vec.Vec::<u8>.new();
+    let mut op = vec.Vec::<u8>.new();
+    for k in 0..g.len() {
+        let dd = g.d.as_slice()[k];
+        let code = g.code.as_slice()[k];
+        if (code != 700 && code != 701) || g.pass.as_slice()[k] != tc.last_pass.as_slice()[dd as usize] { continue; }
+        let ty = g.a.as_slice()[k];
+        let tok = g.lo.as_slice()[k];
+        op_text(&mut op, &sg.cx.tab, g.b.as_slice()[k], ty);
+        diag_tc.ty_text(&mut buf, sg, ds, nm, &g.sc.as_slice()[4 * k..4 * k + 4], ty);
+        let (f, s, z) = diag_tc.tok_range(lx, set, t, tok, tok);
+        if code == 701 {
+            d.begin(701, "");
+            d.arg("op", op.as_slice());
+            d.arg("type", buf.as_slice());
+            d.arg("class", mem.str_bytes(if g.why.as_slice()[k] == 1 then "U" else "M"));
+            let (sf, ss, sz) = diag_tc.tok_range(lx, set, t, g.x.as_slice()[k], g.x.as_slice()[k]);
+            d.role("strict", sf, ss, sz);
+            d.end(f, s, z);
+            continue;
+        }
+        let kd = ds.kind.as_slice()[dd as usize];
+        let own = if kd == decls.DK_FN || kd == decls.DK_METHOD then sg.feats.as_slice()[dd as usize] else 0u64;
+        let mut names = vec.Vec::<u8>.new();
+        maximal_names(&mut names, own);
+        d.begin(700, if names.len() > 0 then "needs" else "");
+        d.arg("op", op.as_slice());
+        d.arg("type", buf.as_slice());
+        d.arg("target", target);
+        if names.len() > 0 { d.arg("features", names.as_slice()); }
+        d.end(f, s, z);
+    }
+}

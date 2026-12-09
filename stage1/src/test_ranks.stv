@@ -103,7 +103,7 @@ fn compile_and_check_target(src: &str, x86: bool) -> Run {
     diag_sigs.sigs_diags(&mut pre, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     diag_tc.typeck_diags(&mut pre, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
-    ranks.check(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, &ek, &m, &dg, x86);
+    let _ = ranks.check(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, &ek, &m, &dg, x86);
     let ft = diag_out.file_table(&o.fl, "");
     if pre.len() > 0 {
         let prows = pre.order(ft.rank.as_slice());
@@ -276,7 +276,7 @@ fn check_disk(prefix: &str, rel: &str) -> (usize, vec.Vec<u8>, vec.Vec<u8>) {
     let (m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, &tc, &st, &cp, &bk, true, &set);
     let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &ds, &nm);
     let mut d = diag.Diags.new();
-    ranks.check(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, &mut tc, &mut bk, &ek, &m, &dg, true);
+    let _ = ranks.check(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, &mut tc, &mut bk, &ek, &m, &dg, true);
     debug.assert(!d.bad.get(), f"registry valid on {rel}");
     let root = paths.parent(path.as_str());
     let ft = diag_out.file_table(&fl, root.as_str());

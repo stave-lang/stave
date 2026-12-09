@@ -1,0 +1,99 @@
+// The `scope` rule of `spawn` over the checked bodies: a `spawn` statement needs a `scope`
+// statement around it inside its own fn, closure, or `spawn` body (a closure and a `spawn` body
+// each start with no `scope` around them). Without one it is E0801 at the `spawn`, or E0808 with
+// the closure as related span when it is inside a closure that is itself inside a `scope` block:
+// the closure literal nearest the `spawn` with a `scope` around it in its own body, reached
+// through closures only (a `spawn` body between them ends the search). A body with a report has
+// an error.
+import ast;
+import consteval;
+import decls;
+import diag;
+import generated.node_kinds;
+import generated.terminals;
+import lex;
+import modules;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import unsafety;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const K_FN_DECL: u8 = node_kinds.KIND_FN_DECL;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
+const K_STMT: u8 = node_kinds.KIND_STMT;
+
+// What a node row is for the rule: a `scope` statement, a boundary (a `spawn` statement or a fn
+// declaration), a closure literal, or none of those.
+const P_OTHER: u8 = 0;
+const P_SCOPE: u8 = 1;
+const P_BOUNDARY: u8 = 2;
+const P_CLOSURE: u8 = 3;
+
+fn part(t: &lex.Tokens, tree: &ast.Ast, r: u32) -> u8 {
+    let k = consteval.kind(tree, r as usize);
+    let a = consteval.tk(t, tree.tok.as_slice()[r as usize]);
+    if k == K_STMT && a == terminals.T_KW_SCOPE { return P_SCOPE; }
+    if (k == K_STMT && a == terminals.T_KW_SPAWN) || k == K_FN_DECL { return P_BOUNDARY; }
+    if k == K_PRIMARY && a == terminals.T_KW_FN { return P_CLOSURE; }
+    return P_OTHER;
+}
+
+// From node row r up to its fn, closure, or `spawn` body: (true, NONE) when a `scope` statement
+// is around r there, else (false, the closure literal row whose body holds r, NONE: none).
+fn around(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, r: u32) -> (bool, u32) {
+    let mut p = sg.cx.parent.as_slice()[r as usize];
+    while p != NONE {
+        let w = part(t, tree, p);
+        if w == P_SCOPE { return (true, NONE); }
+        if w == P_BOUNDARY { return (false, NONE); }
+        if w == P_CLOSURE { return (false, p); }
+        p = sg.cx.parent.as_slice()[p as usize];
+    }
+    return (false, NONE);
+}
+
+// The closure literal a `spawn` directly inside closure c reports (NONE: none, E0801): c when a
+// `scope` statement is around c in its own body, else the one of the closure around c.
+fn scoped_closure(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, c0: u32) -> u32 {
+    let mut c = c0;
+    while c != NONE {
+        let (scoped, outer) = around(sg, t, tree, c);
+        if scoped { return c; }
+        c = outer;
+    }
+    return NONE;
+}
+
+// E0801 / E0808 over every checked body; a body with a report gets the error flag.
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast) {
+    let mut err = vec.Vec::<u32>.new();
+    for dd in 0..ds.decls() {
+        let b = unsafety.body_of(tc, ds, tree, dd as% u32);
+        if b.d == NONE { continue; }
+        let mut hit = false;
+        for r in b.lo..b.g + 1 {
+            let a = tree.tok.as_slice()[r];
+            if consteval.kind(tree, r) != K_STMT || consteval.tk(t, a) != terminals.T_KW_SPAWN { continue; }
+            let (scoped, c) = around(sg, t, tree, r as% u32);
+            if scoped { continue; }
+            let f = if c == NONE then NONE else scoped_closure(sg, t, tree, c);
+            let (fi, s, z) = modules.tok_span(lx, set, t, a);
+            if f == NONE {
+                d.begin(801, "");
+            } else {
+                d.begin(808, "");
+                let (cf, cs, cz) = modules.tok_span(lx, set, t, tree.tok.as_slice()[f as usize]);
+                d.role("closure", cf, cs, cz);
+            }
+            d.end(fi, s, z);
+            hit = true;
+        }
+        if hit { err.push(dd as% u32); }
+    }
+    unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+}

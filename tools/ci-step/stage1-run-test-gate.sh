@@ -8,10 +8,47 @@
 #    result line in order, the `test fns:` summary) and the same exit status.
 # 3. `stage1 run` and `stave run` on conformance run programs (also `--release` and with ARGS):
 #    stdout byte-equal and the same exit status.
+# 4. `stage1 test` and `stave test` on directories of conformance tests: a corpus written here
+#    that uses every annotation, `expected.*` file, malformed form, and failing outcome, run whole,
+#    with `--filter`, `--exact`, `--target`, `--timeout`, and `--input`; and conformance
+#    directories stage1 compiles as stage0 does. Stdout byte-equal and the same exit status.
 # Every compiler and program run is under `timeout`.
 #
 #   tools/ci-step/run.sh stage1-run-test-gate
+#   tools/ci-step/run.sh stage1-corpus-diff    (mode `corpus`: step 1, then `stage1 test` against
+#                                              `stave test` on every directory of
+#                                              tests/conformance, held to the known differences
+#                                              of tools/ci-step/stage1-corpus-known.txt)
+#   sh tools/ci-step/stage1-run-test-gate.sh known-of DIR OUT0 EXIT0 OUT1 EXIT1
+#                                             (the known-difference lines of one directory's two
+#                                             reports, as mode `corpus` makes them)
 set -eu
+MODE="${1:-gate}"
+
+# known_of DIR OUT0 EXIT0 OUT1 EXIT1: the known-difference lines of directory DIR, whose reports
+# by stage0 and stage1 are OUT0 and OUT1 with exit statuses EXIT0 and EXIT1: `DIR: <result>` for
+# each test whose whole result (its first line and every detail line, joined by ` | `) differs,
+# and `DIR: summary: <stage1's conformance line> (exit EXIT1)` when the summary line or the exit
+# status differs. Both report tests in name order, so the i-th results are the same test's.
+# Status 1: the two reports list a different number of tests.
+known_of() {
+  # one line per result: its first line, then each detail line without its indent
+  blocks='/^conformance: / { next } /^    / { b = b " | " substr($0, 5); next } { if (b != "") print b; b = $0 } END { if (b != "") print b }'
+  awk "$blocks" "$2" >"$2.blocks"
+  awk "$blocks" "$4" >"$4.blocks"
+  awk -v dir="$1" 'NR == FNR { h[FNR] = $0; next } h[FNR] != $0 { print dir ": " $0 }' "$2.blocks" "$4.blocks"
+  s0=$(grep '^conformance: ' "$2" || true)
+  s1=$(grep '^conformance: ' "$4" || true)
+  if [ "$s0" != "$s1" ] || [ "$3" != "$5" ]; then echo "$1: summary: $s1 (exit $5)"; fi
+  [ "$(wc -l <"$2.blocks")" = "$(wc -l <"$4.blocks")" ]
+}
+
+if [ "$MODE" = known-of ]; then
+  shift
+  known_of "$@"
+  exit
+fi
+
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 OUT="$ROOT/target/stage1-run-test-gate"
@@ -134,9 +171,10 @@ EOF
 
 fail=0
 n=0
-# same LABEL DIR ARGS...: stage0 and stage1 give the same stdout and exit status for `ARGS`, run
-# in DIR.
-same() {
+LIMIT=600
+# pair LABEL DIR ARGS...: stage0 and stage1 run `ARGS` in DIR; d: their outputs, r0 r1: their exit
+# statuses.
+pair() {
   label="$1"
   dir="$2"
   shift 2
@@ -148,11 +186,18 @@ same() {
   # so the file redirections do not undo it.
   in="</dev/null"
   [ -z "${CLOSED_STDIN:-}" ] || in="0<&-"
-  (cd "$dir" && eval "timeout 600 \"\$S0\" \"\$@\" $in >\"\$d/out0\" 2>\"\$d/err0raw\" ${CLOSED_OUT:-}") || r0=$?
-  (cd "$dir" && eval "PATH=/bin:/usr/bin timeout 600 \"\$S1\" \"\$@\" $in >\"\$d/out1\" 2>\"\$d/err1\" ${CLOSED_OUT:-}") || r1=$?
+  (cd "$dir" && eval "timeout $LIMIT \"\$S0\" \"\$@\" $in >\"\$d/out0\" 2>\"\$d/err0raw\" ${CLOSED_OUT:-}") || r0=$?
+  (cd "$dir" && eval "PATH=/bin:/usr/bin timeout $LIMIT \"\$S1\" \"\$@\" $in >\"\$d/out1\" 2>\"\$d/err1\" ${CLOSED_OUT:-}") || r1=$?
   # stage0 alone prints the compiler selection, stack, and emulation lines; its prefix is `stave:`
   grep -v -E "^(compiled on |stack: |emulated: )" "$d/err0raw" | sed "s/^stave: /stage1: /" >"$d/err0" || true
   n=$((n + 1))
+}
+
+# same LABEL DIR ARGS...: stage0 and stage1 give the same stdout and exit status for `ARGS`, run
+# in DIR.
+same() {
+  pair "$@"
+  shift 2
   if [ "$r0" != "$r1" ] || ! cmp -s "$d/out0" "$d/out1" || ! cmp -s "$d/err0" "$d/err1"; then
     echo "stage1-run-test-gate: DIFF $label: $* (exit stage0=$r0 stage1=$r1)"
     diff "$d/out0" "$d/out1" | head -n 20 || true
@@ -160,6 +205,61 @@ same() {
     fail=1
   fi
 }
+
+if [ "$MODE" = corpus ]; then
+  # Every directory of the conformance corpus (`_selftest` too, as a suite root of its own), by
+  # test: each line `known_of` gives must be in KNOWN, and every line of KNOWN must still be given.
+  # KNOWN only shrinks: STAVE_BLESS=1 rewrites it, never past its `cap`, which it must have.
+  KNOWN="$ROOT/tools/ci-step/stage1-corpus-known.txt"
+  cap=$(sed -n 's/^cap //p' "$KNOWN")
+  case "$cap" in
+    '' | *[!0-9]*)
+      echo "stage1-corpus-diff: $KNOWN has no \`cap N\` line" >&2
+      exit 1
+      ;;
+  esac
+  LIMIT=1800
+  : >"$OUT/known.now"
+  for t in "$ROOT"/tests/conformance/*/; do
+    b="$(basename "$t")"
+    start=$(date +%s)
+    pair "corpus-$b" "$ROOT" test "tests/conformance/$b"
+    if ! known_of "$b" "$d/out0" "$r0" "$d/out1" "$r1" >>"$OUT/known.now"; then
+      echo "stage1-corpus-diff: $b: stage0 and stage1 report different tests (exit $r0, $r1)"
+      fail=1
+    fi
+    echo "stage1-corpus-diff: $b ($(($(date +%s) - start)) s): $(tail -n 1 "$d/out1")"
+  done
+  grep -v -e '^#' -e '^cap ' "$KNOWN" >"$OUT/known.old" || true
+  now=$(wc -l <"$OUT/known.now")
+  if [ -n "${STAVE_BLESS:-}" ]; then
+    if [ "$fail" != 0 ] || [ "$now" -gt "$cap" ]; then
+      echo "stage1-corpus-diff: not blessed: $now known lines, cap $cap, or the reports list different tests" >&2
+      exit 1
+    fi
+    { sed -n '/^#/p' "$KNOWN"; echo "cap $now"; cat "$OUT/known.now"; } >"$OUT/known.blessed"
+    mv "$OUT/known.blessed" "$KNOWN"
+    echo "stage1-corpus-diff: blessed ($now known lines)"
+    exit 0
+  fi
+  sort "$OUT/known.now" >"$OUT/known.now.s"
+  sort "$OUT/known.old" >"$OUT/known.old.s"
+  if [ "$(wc -l <"$OUT/known.old")" -gt "$cap" ]; then
+    echo "stage1-corpus-diff: $KNOWN lists more than its cap ($cap)"
+    fail=1
+  fi
+  comm -23 "$OUT/known.now.s" "$OUT/known.old.s" >"$OUT/known.new"
+  comm -13 "$OUT/known.now.s" "$OUT/known.old.s" >"$OUT/known.gone"
+  sed 's/^/stage1-corpus-diff: new difference: /' "$OUT/known.new"
+  sed 's/^/stage1-corpus-diff: no longer differs (STAVE_BLESS=1 drops it): /' "$OUT/known.gone"
+  if [ -s "$OUT/known.new" ] || [ -s "$OUT/known.gone" ]; then fail=1; fi
+  if [ "$fail" != 0 ]; then
+    echo "stage1-corpus-diff: FAILED" >&2
+    exit 1
+  fi
+  echo "stage1-corpus-diff: ok ($n directories, $now known lines)"
+  exit 0
+fi
 
 for t in prims/seq obj x64; do
   same "test-$(echo "$t" | tr / _)" "$ROOT" test "stage1/$t"
@@ -232,6 +332,131 @@ for name in bounds_ok arena atomic_ops assign_target_roots bounds_empty arena_fu
   same "run-$name-release" "$R" run "$name.stv" --release
 done
 same run-args "$R" run bounds_ok.stv one "two words" -- --three
+
+# A directory of conformance tests: the runner's own fixtures (without their AArch64 targets,
+# for which stage1 builds no code: its `needs codegen` verdict where stage0 has E1001) and tests
+# of every malformed form, failing outcome, and the time limit.
+C="$OUT/corpus"
+cp -R "$ROOT/tests/conformance/_selftest" "$C"
+sed -i '/TARGET aarch64/d' "$C/run_directives.stv" "$C/run_target.stv"
+cat >"$C/malformed_forms.stv" <<'EOF'
+//~ CHECK-ONLY
+//~ CHECK-ONLY
+//~ TARGET x86_64-linux
+//~ TARGET x86_64-linux-v2
+//~ EXIT 256
+//~ STDERR-CONTAINS "bad \q"
+//~ STDOUT /abs/path
+//~ NOLOC E0201
+//~^ PARSE-ONLY
+//~ INTERP-REPORT Bad
+//~ ARGS
+//~ error E0201
+//~ERROR E0201
+fn main() -> i32 {
+    return 0; //~ ERROR E9999
+}
+EOF
+cat >"$C/malformed_mix.stv" <<'EOF'
+//~ PARSE-ONLY
+//~ CHECK-ONLY
+//~ STDOUT out.txt
+//~ INTERP-REPORT use-after-free
+fn main() -> i32 {
+    return 0; //~ ERROR E0201
+}
+EOF
+mkdir -p "$C/malformed_pkg/src"
+printf 'name = "malformed_pkg"\nkind = "bin"\nversion = "0.1.0"\n' >"$C/malformed_pkg/stave.toml"
+printf '//~ STDOUT out.txt\nfn main() -> i32 {\n    return 0;\n}\n' >"$C/malformed_pkg/src/main.stv"
+printf 'x\n' >"$C/malformed_pkg/expected.stdout"
+printf ' two \n' >"$C/malformed_pkg/expected.exit"
+cat >"$C/run_fail.stv" <<'EOF'
+//~ STDOUT run_fail.stdout
+//~ STDERR-CONTAINS "never \"said\"\t"
+//~ STDERR-CONTAINS "said"
+//~ EXIT 0
+import std.io;
+
+fn main() -> i32 {
+    io.print("help\n");
+    io.eprint("said\n");
+    return 2;
+}
+EOF
+printf 'hello\n' >"$C/run_fail.stdout"
+cat >"$C/run_all.stv" <<'EOF'
+//~ STDOUT run_all.stdout
+//~ STDERR-CONTAINS "to \"stderr\"\t"
+//~ STDERR-CONTAINS "stderr"
+//~ EXIT 3
+//~ TARGET x86_64-linux
+//~ TARGET x86_64-linux-v3
+//~ ARGS --release --compiler auto
+//~ RESOURCE-LIMIT
+//~ INTERP-REPORT use-after-free
+import std.io;
+
+fn main() -> i32 {
+    io.print("hello\n");
+    io.eprint("to \"stderr\"\t\n");
+    return 3;
+}
+EOF
+printf 'hello\n' >"$C/run_all.stdout"
+cat >"$C/run_spin.stv" <<'EOF'
+//~ EXIT 0
+fn main() -> i32 {
+    let mut n: u64 = 0;
+    loop { n = n +% 1; }
+}
+EOF
+cat >"$C/check_a64.stv" <<'EOF'
+//~ CHECK-ONLY
+//~ TARGET aarch64-linux
+fn main() -> i32 {
+    let a: i32 = 1;
+    let b: i64 = 2;
+    let c = a + b; //~ ERROR E0201
+    return 0;
+}
+EOF
+cat >"$C/build_fail.stv" <<'EOF'
+fn main() -> i32 {
+    let a: i32 = 1;
+    let b: i64 = 2;
+    let c = a + b;
+    return 0;
+}
+EOF
+mkdir -p "$C/.hidden" "$C/_skipped"
+printf 'fn main() -> i32 {\n    return x;\n}\n' >"$C/.hidden/bad.stv"
+cp "$C/.hidden/bad.stv" "$C/_skipped/bad.stv"
+cp "$C/.hidden/bad.stv" "$C/.bad.stv"
+cp "$C/.hidden/bad.stv" "$C/_bad.stv"
+# a library root fails as stage0's test pipeline fails it (no `fn main`, exit 2)
+mkdir -p "$C/lib_root/src"
+printf 'name = "lib_root"\nkind = "lib"\nversion = "0.1.0"\n' >"$C/lib_root/stave.toml"
+printf 'pub fn f() -> i32 {\n    return 1;\n}\n' >"$C/lib_root/src/lib.stv"
+# symbolic links below the root are no tests
+mkdir -p "$C/links"
+cp "$C/pos_plain.stv" "$C/links/real.stv"
+ln -s real.stv "$C/links/link.stv"
+ln -s links "$C/links_dir"
+ln -s missing.stv "$C/links/dangling.stv"
+same conf-corpus "$C" test . --timeout 2
+same conf-corpus-filter "$C" test . --timeout 2 --filter pkg_
+same conf-corpus-exact "$C" test . --filter run_golden.stv --exact
+same conf-corpus-target "$C" test . --timeout 2 --target x86_64-linux-v3
+same conf-corpus-input "$C" test . --filter neg_ --input 0
+# `./`: stage0 runs a bare file name's binary in an empty working directory, which fails
+same conf-corpus-file "$C" test ./run_fail.stv
+same conf-corpus-pkg "$C" test pkg_run
+# Only directories stage1 runs exactly as stage0 does, every test included: a directory with a
+# declared gap (`not run ...: needs <stage>`) is held by the known list of mode `corpus` instead.
+for t in driver dumps langmd std; do
+  same "conf-$t" "$ROOT" test "tests/conformance/$t"
+done
 
 if [ "$fail" != 0 ]; then
   echo "stage1-run-test-gate: FAILED" >&2

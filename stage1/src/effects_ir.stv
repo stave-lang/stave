@@ -863,7 +863,7 @@ pub fn run(
     all: bool,
 ) -> RunOut {
     let nn = cg.nodes();
-    let traps_need = pl.needs_ir();
+    let traps_need = all || pl.needs_ir();
     let contracts = contract_nodes(cg, ce, ds, st, tree, tc);
     if !traps_need && contracts.len() == 0 {
         return empty_run(nn);

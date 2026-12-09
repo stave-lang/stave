@@ -10,6 +10,8 @@
 //! [`known`] and [`intrinsics`]: the compiler-known items and the intrinsic table of stave-ir and
 //! stage1, from `crates/stave-ir/tables/known.toml` and `intrinsics.toml`.
 //!
+//! [`classes`]: stage1's form of the SIMD lowering tables (classes only).
+//!
 //! [`opt`]: the release optimizer's table (`crates/stave-ir/tables/opt.toml`).
 
 use std::collections::BTreeMap;
@@ -18,6 +20,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+pub mod classes;
 pub mod intrinsics;
 pub mod known;
 pub mod opt;
@@ -409,6 +412,7 @@ pub fn emit(arch: &Arch, entries: &[Entry]) -> String {
 pub fn generate(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
     let mut out = Vec::new();
     let mut errors = Vec::new();
+    let mut parsed: Vec<(&Arch, Vec<Entry>)> = Vec::new();
     for arch in &ARCHES {
         let text = match std::fs::read_to_string(root.join(arch.table)) {
             Ok(t) => t,
@@ -418,7 +422,17 @@ pub fn generate(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
             }
         };
         match parse(arch, &text) {
-            Ok(entries) => out.push((arch.out, emit(arch, &entries))),
+            Ok(entries) => {
+                out.push((arch.out, emit(arch, &entries)));
+                parsed.push((arch, entries));
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    if parsed.len() == ARCHES.len() {
+        let tables: Vec<(&Arch, &[Entry])> = parsed.iter().map(|(a, e)| (*a, e.as_slice())).collect();
+        match classes::emit(&tables) {
+            Ok(text) => out.push((classes::STAVE_OUT, text)),
             Err(e) => errors.push(e),
         }
     }

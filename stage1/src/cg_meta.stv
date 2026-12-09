@@ -3,6 +3,7 @@
 import ast;
 import bkinds;
 import callgraph;
+import cg_drops;
 import cg_ext;
 import cg_flow;
 import cg_meta_flow;
@@ -197,7 +198,7 @@ fn made_drop_row(ix: &inst.In, r: usize) -> (u32, u32) {
     return (if v == NONE then UNK else v, if paren then cg_meta_st.callee_tok(ix, tok) else tok);
 }
 
-fn record_drop_cand(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, o: u32, gty: u32, site: u32, dead: bool, d_own: &mut vec.Vec<u32>, d_ty: &mut vec.Vec<u32>, d_site: &mut vec.Vec<u32>, d_dead: &mut vec.Vec<bool>) {
+fn record_drop_cand(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, tab: &mut types.Table, tq: &mut tc_traits.Tq, bk: &mut bkinds.BKinds, o: u32, gty: u32, site: u32, dead: bool, d_own: &mut vec.Vec<u32>, d_ty: &mut vec.Vec<u32>, d_site: &mut vec.Vec<u32>, d_gty: &mut vec.Vec<u32>, d_dead: &mut vec.Vec<bool>) {
     if gty == NONE || gty == UNK || gty == ERR { return; }
     let gtag = tab.tag_of(gty);
     if (gty as usize) < tab.len() && gtag != types.TK_ADT && gtag != types.TK_TUPLE && gtag != types.TK_ARRAY && gtag != types.TK_PARAM { return; }
@@ -210,6 +211,7 @@ fn record_drop_cand(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules
     d_own.push(o);
     d_ty.push(ty);
     d_site.push(site);
+    d_gty.push(gty);
     d_dead.push(dead);
 }
 
@@ -832,12 +834,13 @@ fn finish_fn_body(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, 
     let mut dr_own = vec.Vec::<u32>.new();
     let mut dr_ty = vec.Vec::<u32>.new();
     let mut dr_site = vec.Vec::<u32>.new();
+    let mut dr_gty = vec.Vec::<u32>.new();
     let mut dr_dead = vec.Vec::<bool>.new();
     for r in lo..top {
         let a = ix.tree.tok.as_slice()[r];
         if !is_binds_drop(ix, ix.tree.kind.as_slice()[r], a) { continue; }
         let o = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, a);
-        record_drop_cand(s, ix, md, tab, tq, bk, o, loc[r], a, cg_flow.is_dead_at(d_own, d_lo, d_hi, o, a), &mut dr_own, &mut dr_ty, &mut dr_site, &mut dr_dead);
+        record_drop_cand(s, ix, md, tab, tq, bk, o, loc[r], a, cg_flow.is_dead_at(d_own, d_lo, d_hi, o, a), &mut dr_own, &mut dr_ty, &mut dr_site, &mut dr_gty, &mut dr_dead);
     }
     for j in s.rlo.as_slice()[d] as usize..s.rlo.as_slice()[d + 1] as usize {
         let r = s.rows.as_slice()[j] as usize;
@@ -846,31 +849,17 @@ fn finish_fn_body(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, 
         let tok = ix.fx.tok.as_slice()[r];
         let o = cg_flow.owner_at(cl_lo, cl_hi, cl_node, cl_up, n, tok);
         let dead = cg_flow.is_dead_at(d_own, d_lo, d_hi, o, if vsite == callgraph.SITE_UNKNOWN then tok else vsite);
-        record_drop_cand(s, ix, md, tab, tq, bk, o, vty, vsite, dead, &mut dr_own, &mut dr_ty, &mut dr_site, &mut dr_dead);
+        record_drop_cand(s, ix, md, tab, tq, bk, o, vty, vsite, dead, &mut dr_own, &mut dr_ty, &mut dr_site, &mut dr_gty, &mut dr_dead);
     }
-    let dm = dr_own.len();
-    let mut dkeys = vec.Vec::<u64>.with_capacity(dm);
-    for i in 0..dm { dkeys.push(dr_site.as_slice()[i] as u64); }
-    let dp1 = sort.sort_perm(dkeys.as_slice());
-    dkeys.clear();
-    for j in 0..dm { dkeys.push(search.pair(dr_own.as_slice()[dp1.as_slice()[j] as usize], dr_ty.as_slice()[dp1.as_slice()[j] as usize])); }
-    let dp2 = sort.sort_perm(dkeys.as_slice());
-    let mut j: usize = 0;
-    while j < dm {
-        let i0 = dp1.as_slice()[dp2.as_slice()[j] as usize] as usize;
-        let key = dkeys.as_slice()[dp2.as_slice()[j] as usize];
-        let mut live_site = NONE;
-        let mut first = dr_site.as_slice()[i0];
-        let mut k = j;
-        while k < dm && dkeys.as_slice()[dp2.as_slice()[k] as usize] == key {
-            let i = dp1.as_slice()[dp2.as_slice()[k] as usize] as usize;
-            if dr_site.as_slice()[i] == callgraph.SITE_UNKNOWN { first = callgraph.SITE_UNKNOWN; }
-            if !dr_dead.as_slice()[i] && live_site == NONE { live_site = dr_site.as_slice()[i]; }
-            k = k + 1;
-        }
-        let gn = cg_meta_st.glue_node(s, dr_ty.as_slice()[i0], n, first);
-        if gn != NONE && live_site != NONE { cg_meta_st.push_edge(s, dr_own.as_slice()[i0], gn, cg_ext.EK_DROP, live_site); }
-        j = k;
+    let mut g_own = vec.Vec::<u32>.new();
+    let mut g_ty = vec.Vec::<u32>.new();
+    let mut g_site = vec.Vec::<u32>.new();
+    let mut g_first = vec.Vec::<u32>.new();
+    cg_drops.group_drops(dr_own.as_slice(), dr_ty.as_slice(), dr_site.as_slice(), dr_gty.as_slice(), dr_dead.as_slice(), &mut g_own, &mut g_ty, &mut g_site, &mut g_first);
+    for i in 0..g_own.len() {
+        let gn = cg_meta_st.glue_node(s, g_ty.as_slice()[i], n, g_first.as_slice()[i]);
+        let live = g_site.as_slice()[i];
+        if gn != NONE && live != NONE { cg_meta_st.push_edge(s, g_own.as_slice()[i], gn, cg_ext.EK_DROP, live); }
     }
 }
 
@@ -965,7 +954,7 @@ fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.
 pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> cg_meta_st.RankGraph {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     let mut tq = mem.replace(&mut tc.tq, tc_traits.new(sg, ds, fl, md, nm));
-    let bk_ro = bkinds.BKinds.{ env: vec.Vec::<u32>.new(), key: vec.Vec::<u64>.new(), bits: vec.Vec::<u16>.new() };
+    let bk_ro = bkinds.BKinds.empty();
     let (lang_drop, drop_name) = inst.drop_words(ds, tc);
     let rg = build_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, &bk_ro, &mut tab, &mut tq, lang_drop, drop_name, x86);
     mem.swap(&mut sg.cx.tab, &mut tab);

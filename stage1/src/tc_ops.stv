@@ -3,9 +3,9 @@
 // `char`, ..) goes through its operator trait (`traits.OPS`). Its value is the operand type when
 // that type implements the trait and is Copy where the operator is used, both goals of the one
 // solver in the body's environment (a generic param: its bounds); else the error type, as
-// stage0's: E0206 without an impl, E0422 when the operand is not Copy (a generic param without
-// the operator's bound is stage0's E0901, not reported here). A goal not answered yet leaves the
-// operator unknown for this round (`tc_traits`). An operator through its trait has a target
+// stage0's: E0206 without an impl, E0422 when the operand is not Copy, E0901 for a generic param
+// without the operator's bound. A goal not answered yet leaves the operator unknown for this
+// round (`tc_traits`). An operator through its trait has a target
 // (`tc_facts.T_OP`): the trait, the operand type, and the method it calls, as stage0's `Op`: for a
 // generic param the trait's method, else the method of the impl stage0's `find_impl` takes (the
 // first candidate that applies) with the impl's arguments as its bindings.
@@ -75,10 +75,13 @@ impl tc_rows.Typeck {
         let e = self.tq.env_of(sg, self.sc);
         let a = self.tq.holds(sg, e, t, tr);
         let c = self.tq.holds(sg, e, t, cp);
-        // stage0's E0206 (E0901 for a generic param, not reported here) / E0422: the operator's
-        // value is the error type, the rest of the body is typed as without it
+        // E0206 (E0901 for a generic param without the operator's bound) / E0422: the
+        // operator's value is the error type, the rest of the body is typed as without it
         if a == tc_traits.A_NO {
-            if param { return ERR; }
+            if param {
+                self.report_nobound(sg, tok, NONE, t);
+                return ERR;
+            }
             let r = sg.cx.tab.tag_of(t) == types.TK_REF;
             self.report_span(206, if r then tc_rows.C_REF_OPERAND else 0u8, tok, tok, NONE, t, NONE, NONE);
             return ERR;

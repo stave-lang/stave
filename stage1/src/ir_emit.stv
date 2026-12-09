@@ -106,7 +106,7 @@ pub fn run() -> i32 {
         io.print(USAGE);
         return fmt_cmd.EXIT_OK;
     }
-    match build_cmd.compile(&cli) {
+    match build_cmd.compile(&mut cli) {
         Result.Err(code) => { return code; }
         Result.Ok(res) => {
             if res.code != fmt_cmd.EXIT_OK { return res.code; }
