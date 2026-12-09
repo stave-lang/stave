@@ -956,6 +956,9 @@ impl tc_rows.Typeck {
                 }
                 let fd = self.fdecl;
                 if fd != NONE {
+                    // a field without `pub` of another module's struct: E0106 at the name, the
+                    // step still typed
+                    if self.hidden_field(ds, fd) { self.report_span(106, if self.fcol then tc_rows.C_COLUMN else 0u8, seg, seg, r as% u32, fd, fd, NONE); }
                     let kd = if self.fcol then tc_facts.T_COLUMN else tc_facts.T_FIELD;
                     let x = self.fact(seg, kd, ds.parent.as_slice()[fd as usize], ds.index.as_slice()[fd as usize], tc_facts.ref_depth(&sg.cx.tab, recv), 0, NONE, NONE);
                     self.fx.set_val(x, f);
@@ -1423,15 +1426,19 @@ impl tc_rows.Typeck {
                 self.report_span(208, tc_rows.C_LIT_FIELD, nt, nt, r as% u32, NONE, owner, NONE);
                 continue;
             }
+            let mut again = false;
             for k in 0..j {
                 let ft = first_tok(tree, self.base + kk[k] as usize) - 2;
                 if tk(t, ft) == terminals.T_IDENT && nm.tok_str.as_slice()[ft as usize] == nm.tok_str.as_slice()[nt as usize] {
                     self.report_span(105, tc_rows.C_LIT_FIELD, nt, nt, r as% u32, NONE, d, NONE);
                     let last = self.dg.x.len() - 1;
                     self.dg.x.as_mut_slice()[last] = ft;
+                    again = true;
                     break;
                 }
             }
+            // a field without `pub` of another module's struct, named the first time: E0106
+            if !again && self.hidden_field(ds, f) { self.report_span(106, 0u8, nt, nt, r as% u32, f, f, NONE); }
         }
         let gl = sg.cx.gens.lo.as_slice();
         let lo = gl[owner as usize] as usize;
@@ -1650,6 +1657,13 @@ impl tc_rows.Typeck {
                 let col = self.fcol;
                 let a = if col then peel_refs(&sg.cx.tab, recv) else recv;
                 self.report(208, if col then tc_rows.C_HOLE_COLUMN else tc_rows.C_HOLE_STEP, r as% u32, a, segs[2 * p], NONE);
+                let x = self.dg.x.len() - 1;
+                self.dg.x.as_mut_slice()[x] = segs[2 * p + 1];
+            }
+            let fd = self.fdecl;
+            if fd != NONE && self.hidden_field(ds, fd) {
+                // E0106 at the step's bytes, as at a field step
+                self.report(106, if self.fcol then tc_rows.C_HOLE_COLUMN else tc_rows.C_HOLE_STEP, r as% u32, fd, segs[2 * p], NONE);
                 let x = self.dg.x.len() - 1;
                 self.dg.x.as_mut_slice()[x] = segs[2 * p + 1];
             }
@@ -2863,6 +2877,13 @@ impl tc_rows.Typeck {
         self.fdecl = f;
         self.fcol = column;
         return if column && v != ERR then sg.cx.tab.key(types.TK_SLICE, v, 0) else v;
+    }
+
+    // Whether field decl f is a field without `pub` of a struct of another module than the
+    // body's (a variant's fields have no privacy).
+    fn hidden_field(&self, ds: &decls.Decls, f: u32) -> bool {
+        let p = ds.parent.as_slice()[f as usize];
+        return ds.flags.as_slice()[f as usize] & decls.F_PUB == 0 && p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_STRUCT && ds.module.as_slice()[f as usize] != self.module;
     }
 
     // Element `.N` (the IntLit token at tok) of a tuple (through references); none is stage0's

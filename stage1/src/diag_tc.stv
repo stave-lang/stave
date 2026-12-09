@@ -222,7 +222,7 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
         let case = g.case.as_slice()[k];
         // an f-string hole's E0006: its bytes (braces included) inside the literal, in a and b;
         // E0208 at a hole's step or `fmt`, E0901 and E0414 at a hole: its bytes in b and x
-        let hole208 = (code == 208 && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN || case == tc_rows.C_HOLE_NO_FMT)) || ((code == 901 || code == 414) && case == tc_rows.C_HOLE_FMT);
+        let hole208 = ((code == 208 || code == 106) && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN || case == tc_rows.C_HOLE_NO_FMT)) || ((code == 901 || code == 414) && case == tc_rows.C_HOLE_FMT);
         let s = if code == 6 then g.a.as_slice()[k] else if hole208 then g.b.as_slice()[k] else s1;
         let z = if code == 6 then g.b.as_slice()[k] - s else if hole208 then g.x.as_slice()[k] - s else z1;
         if code == 6 {
@@ -402,8 +402,11 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             let (xf, xs, xz) = tok_range(lx, set, t, x, x);
             d.role("first", xf, xs, xz);
         } else if code == 106 {
-            d.begin(106, "pattern");
-            let fd = g.b.as_slice()[k];
+            let pat = case == tc_rows.C_PATTERN;
+            let col = case == tc_rows.C_COLUMN || case == tc_rows.C_HOLE_COLUMN;
+            d.begin(106, if pat then "pattern" else if col then "column" else "");
+            // the private decl: a pattern's first private field, a hole step's field (a), else b
+            let fd = if hole208 then g.a.as_slice()[k] else g.b.as_slice()[k];
             d.arg("name", nm.tab.text(ds.name.as_slice()[g.a.as_slice()[k] as usize] as usize));
             d.arg("module", diag_names.module_text(md, ds.module.as_slice()[fd as usize]).as_slice());
             let (df, dsp, dz) = decls.span(ds, md, lx, set, t, fd);

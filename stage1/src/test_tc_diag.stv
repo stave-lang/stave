@@ -58,11 +58,17 @@ fn run(main_src: &str) -> (diag.Diags, tc_rows.Typeck, vec.Vec<u8>) {
 
 // As `run`, over the stand-in std core core_src.
 fn run_with(main_src: &str, core_src: &str) -> (diag.Diags, tc_rows.Typeck, vec.Vec<u8>) {
+    return run_mods(main_src, core_src, "");
+}
+
+// As `run_with`, with module `shapes` of the main package from shapes_src (none when empty).
+fn run_mods(main_src: &str, core_src: &str, shapes_src: &str) -> (diag.Diags, tc_rows.Typeck, vec.Vec<u8>) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
     k.file(m, "main", main_src);
+    if shapes_src.len() > 0 { k.file(m, "shapes", shapes_src); }
     k.file(s, "core", core_src);
     k.file(s, "soa", SOA);
     let o = k.run();
@@ -1132,5 +1138,17 @@ test fn aligned_access_slices() {
         if d.code.as_slice()[i] == 606 { n606 = n606 + 1; }
     }
     debug.assert(n606 == 4, "E0606 at the slice argument only");
+    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+}
+
+const SHAPES: &str = "pub struct P {\n    pub a: u32,\n    b: u32,\n}\npub enum E {\n    V { x: u32 },\n}\npub fn own(p: &P) -> u32 {\n    return p.b;\n}\n";
+
+test fn private_fields_columns_literals() {
+    let (d, tc, _) = run_mods("import shapes;\nimport std.soa;\nfn read(p: &shapes.P) -> u32 {\n    return p.a + p.b;\n}\nfn lit() -> shapes.P {\n    return shapes.P.{ a: 1, b: 2, b: 3 };\n}\nfn col(ps: &soa.Soa<shapes.P>) -> u32 {\n    return ps.a[0] + ps.b[0];\n}\nfn var() -> shapes.E {\n    return shapes.E.V.{ x: 1 };\n}\nfn main() {}\n", CORE, SHAPES);
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "`b` is private to module `shapes`\n") == 2, "a field step and a literal's first naming of the field");
+    debug.assert(occurrences(ms, "column `b` is private to module `shapes`: its field of the row struct is not `pub`\n") == 1, "a column");
+    debug.assert(d.len() == 4, "and E0105 at the field named again; none in the struct's module, none for a variant's field");
     debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
 }

@@ -9,6 +9,8 @@
 //   build, naming that arch. Case `value`: a call through a fn value whose type needs such a
 //   feature, naming the missing features no other missing one implies.
 // - E0909: such a call (not through a fn value) of `Drop.drop` or of a `Drop` impl's method.
+// - E0106: such a call of a method private to another module than the body's: an inherent
+//   method without `pub`, or a trait impl method of a trait without `pub` (the decl named).
 // - A fn item made a value that `fnvalue` refuses: its first refusal (E0909, E0807), at the
 //   value's expression.
 // Not here: E0704's cases `inherited` and `drops` (what a generic instance inherits from its type
@@ -19,6 +21,7 @@ import cg_whole;
 import consteval;
 import decls;
 import diag;
+import diag_names;
 import diag_sigs;
 import diag_tc;
 import files;
@@ -60,11 +63,12 @@ const R_VALUE: u8 = 1;
 const R_ARCH: u8 = 2;
 const R_DROP: u8 = 3;
 const R_NO_VALUE: u8 = 4;
+const R_PRIVATE: u8 = 5;
 
 // The reports found, in body order: the rule, the span (a token, or a node row when `node` is
 // not NONE), the callee (a decl; for `R_VALUE` the fn type), the missing feature bits (for
-// `R_ARCH` the intrinsic's `intrinsic_table.ARCH_*`, for `R_NO_VALUE` the `fnvalue` refusal), and
-// the body's decl.
+// `R_ARCH` the intrinsic's `intrinsic_table.ARCH_*`, for `R_NO_VALUE` the `fnvalue` refusal, for
+// `R_PRIVATE` the decl whose visibility applies), and the body's decl.
 struct Found {
     rule: vec.Vec<u8>,
     tok: vec.Vec<u32>,
@@ -87,7 +91,7 @@ impl Found {
     }
 }
 
-// E0704, E0909, and the refused fn values (E0807) over every checked body (`x86`: the target's arch); a body with a report gets
+// E0704, E0909, E0106, and the refused fn values (E0807) over every checked body (`x86`: the target's arch); a body with a report gets
 // the error flag.
 pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds, x86: bool) {
     let f = find(tc, sg, ds, md, fl, nm, t, cut, tree, bk, x86);
@@ -100,6 +104,16 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &d
         let (fi, s, z) = if n == NONE then modules.tok_span(lx, set, t, f.tok.as_slice()[i]) else diag_tc.node_span(tree, lx, set, t, n);
         if rule == R_DROP {
             d.begin(909, "");
+            d.end(fi, s, z);
+            continue;
+        }
+        if rule == R_PRIVATE {
+            let o = bits as% u32;
+            d.begin(106, "");
+            d.arg("name", nm.tab.text(ds.name.as_slice()[c as usize] as usize));
+            d.arg("module", diag_names.module_text(md, ds.module.as_slice()[o as usize]).as_slice());
+            let (df, dsp, dz) = decls.span(ds, md, lx, set, t, o);
+            d.role("decl", df, dsp, dz);
             d.end(fi, s, z);
             continue;
         }
@@ -223,7 +237,8 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
                 arch = intrinsic_table.INTR_ARCH[r as usize];
                 if arch == (if x86 then intrinsic_table.ARCH_X86 else intrinsic_table.ARCH_A64) { arch = intrinsic_table.ARCH_BOTH; }
             }
-            if missing == 0 && arch == intrinsic_table.ARCH_BOTH && !is_drop { continue; }
+            let private = private_owner(ds, c, ds.module.as_slice()[b.d as usize]);
+            if missing == 0 && arch == intrinsic_table.ARCH_BOTH && !is_drop && private == NONE { continue; }
             if at == NONE {
                 unk = true;
                 continue;
@@ -231,11 +246,25 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
             if missing != 0 { out.add(R_NEEDS, at, node, c, missing, b.d); }
             if arch != intrinsic_table.ARCH_BOTH { out.add(R_ARCH, at, node, c, arch as u64, b.d); }
             if is_drop && k != tc_facts.T_NEXT { out.add(R_DROP, at, node, c, 0, b.d); }
+            if private != NONE { out.add(R_PRIVATE, at, node, c, private as u64, b.d); }
         }
         if out.tok.len() > before { out.err.push(b.d); }
         if unk { out.unk.push(b.d); }
     }
     return out;
+}
+
+// The decl whose visibility a call of method c takes, when it is not visible from module m: an
+// inherent method's own, a trait impl method's trait's (no trait: its own); NONE: visible, or c
+// is no method of an impl.
+fn private_owner(ds: &decls.Decls, c: u32, m: u32) -> u32 {
+    if ds.kind.as_slice()[c as usize] != decls.DK_METHOD { return NONE; }
+    let p = ds.parent.as_slice()[c as usize];
+    if p == NONE { return NONE; }
+    let tr = ds.impl_trait.as_slice()[p as usize];
+    let o = if tr == NONE then c else tr;
+    if ds.flags.as_slice()[o as usize] & decls.F_PUB != 0 || ds.module.as_slice()[o as usize] == m { return NONE; }
+    return o;
 }
 
 // The expression a fn item made a value is, whose last token is tok: the widest chain (a

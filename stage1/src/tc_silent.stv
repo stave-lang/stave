@@ -20,8 +20,6 @@
 // - a node, binding, param, or return whose type holds a vector, mask, or fn type that needs a
 //   feature (the SIMD rule of the checker this stage does not report, and its lowering gates
 //   E0700 to E0704 where they are not decided here);
-// - a field, column, struct literal, or inherent method without `pub` of another module
-//   (E0106, which this stage reports for patterns only);
 // - a `from` clause or a feature name inside the block (a closure's or a fn type's: E0514,
 //   E0515, E0708);
 // - a `static` named (E0809, which `static_mut` reports after the checker: the body stays
@@ -146,7 +144,6 @@ impl tc_rows.Typeck {
                 hit = true;
             }
             if k == tc_facts.T_BUILTIN { continue; }
-            if self.private_step(ds, r) { return true; }
             if k == tc_facts.T_GLOBAL {
                 let c = self.fx.decl.as_slice()[r];
                 if c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && (!init || ds.flags.as_slice()[c as usize] & decls.F_MUT != 0) { return true; }
@@ -176,32 +173,6 @@ impl tc_rows.Typeck {
 }
 
 impl tc_rows.Typeck {
-    // Whether target row r of the check names a member stage0 refuses as private here (E0106): a
-    // field or column without `pub` of a struct of another module, a struct literal of one with
-    // such a field, an inherent method without `pub` of another module.
-    fn private_step(&self, ds: &decls.Decls, r: usize) -> bool {
-        let k = self.fx.kind.as_slice()[r];
-        let c = self.fx.decl.as_slice()[r];
-        if c == NONE || c as usize >= ds.decls() || ds.module.as_slice()[c as usize] == self.module { return false; }
-        let n = ds.decls();
-        if k == tc_facts.T_FIELD || k == tc_facts.T_COLUMN || k == tc_facts.T_STRUCT {
-            // the fields follow their struct, in order
-            let ix = self.fx.idx.as_slice()[r];
-            let mut f = c as usize + 1;
-            while f < n && ds.parent.as_slice()[f] == c && ds.kind.as_slice()[f] == decls.DK_FIELD {
-                let private = ds.flags.as_slice()[f] & decls.F_PUB == 0;
-                if private && (k == tc_facts.T_STRUCT || ds.index.as_slice()[f] == ix) { return true; }
-                f = f + 1;
-            }
-            return false;
-        }
-        if k != tc_facts.T_METHOD && k != tc_facts.T_NEXT && k != tc_facts.T_FN { return false; }
-        if ds.kind.as_slice()[c as usize] != decls.DK_METHOD { return false; }
-        let p = ds.parent.as_slice()[c as usize];
-        let inherent = p != NONE && ds.impl_trait.as_slice()[p as usize] == NONE;
-        return inherent && ds.flags.as_slice()[c as usize] & decls.F_PUB == 0;
-    }
-
     // Whether target row r of the check binds generic params whose bounds stage0 checks at the
     // step (E0901 `unsatisfied`, E1407, E1410, E0910) or a view to a param without `view`
     // (E0412, E0414): a binding a bound of which does not hold in the body's environment (a
