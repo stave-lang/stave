@@ -351,6 +351,19 @@ test fn release_roots_status_precedence_and_dump_errors() {
     two.add("lower", mem.str_bytes("the call graph is not whole: a call whose callee is not resolved"));
     two.add("inherited", mem.str_bytes("a call"));
     debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, false, false, false, false, "", "", false, &two, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "stage1: `lower` is not implemented yet for this program: the call graph is not whole") && !test_kit.has(eb.as_slice(), "`inherited`"), "several reasons: the first found is said, once");
+    // the runner: the reason naming the earliest stage, of `Short` and the refusals after it
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, false, "", "", false, &two, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "inherited") && !test_kit.has(eb.as_slice(), "`lower`"), "runner: `inherited` before `lower`");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, false, "", "", true, &two, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "typeck") && !test_kit.has(eb.as_slice(), "`inherited`"), "runner: a typeck gap before a later `Short` reason");
+    eb.clear();
+    let mut lower_only = build_cmd.Short.new();
+    lower_only.add("lower", mem.str_bytes("a cut graph"));
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, true, "", "w", false, &lower_only, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "mir"), "runner: `mir` before `lower`");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, false, false, false, false, "", "", false, &lower_only, lw.S_REFUSED, mem.str_bytes("a call"), 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "a cut graph") && !test_kit.has(eb.as_slice(), "a call"), "runner: a `lower` tie goes to the reason found first");
+    eb.clear();
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, false, false, false, false, "", "", true, &two, lw.S_OK, &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "lower"), "the command line: the first `Short` reason");
 }
 
 // A cycle through a fn value made by another fn, on an unmarked fn: stage0 reports E1402.

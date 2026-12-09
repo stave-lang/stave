@@ -255,21 +255,28 @@ compiler); any other flag fails the test (`harness: ARGS ...`). `RESOURCE-LIMIT`
 everything stage0's verdict rests on, and `not run` only for a gap of stage1 itself. The runner's
 `check` (`CHECK-ONLY`) refuses where `build` does: a body the type checker marked bad without its
 diagnostic (`typeck`) or one MIR building cannot judge (`mir`). A body marked bad with no error
-diagnostic in its source is a `typeck` gap whatever other errors the run has (a body stage0
-leaves silent for using an item dropped for a syntax error or a failed import looks the same to
-stage1, and counts too). Every refusal reason (`recursion`, `typeck`, `sigs`, `borrowck`, `mir`,
+diagnostic in its source (of a `const` or `static`: its whole item) is a `typeck` gap whatever
+other errors the run has (a body stage0 leaves silent for using an item dropped for a syntax
+error or a failed import looks the same to stage1, and counts too). Every refusal reason (`recursion`, `typeck`, `sigs`, `borrowck`, `mir`,
 `lower`) is checked before the errors exit: the runner's build or check refuses even with errors
 (its diagnostics still observed), where the command line exits 1 unless the run's diagnostics
-may be short of stage0's (refused on every command, above). A build stage1
+may be short of stage0's (refused on every command, above); of several reasons the runner's
+build or check says the one naming the earliest stage (`recursion`, `inherited`, and `sigs` rank
+with `typeck`, `mir` with `borrowck`); on a tie a `typeck`, `sigs`, `borrowck`, or `mir`
+reason of a body or signature before the reasons of the run's diagnostics being short (above),
+those before a `lower` refusal of the run, each list in the order found. A build stage1
 refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this program: ... ``
 (exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage,
-and fails only where the failure is certain, with stage0's `(stopped before ...)` line: a
+and fails only where the failure is certain, with the line `` (stopped before `<stage>`, not
+implemented yet) ``, which adds stage0's `; these codes are final` when a final code is missing: a
 diagnostic stage1 printed that the test does not expect is `unexpected:` at any stage (stage1
 prints none stage0 does not, and the refused stage only adds codes); an expected one stage1 did
 not print is `missing:` only for a code of a stage before it (stage0's code-to-stage table, at
 most through `borrowck`: final, as in stage0's rule for its own refused builds). Otherwise the
 test is `not run ...: needs <stage> (not implemented yet)`, never passed, even a negative test
-whose every annotated code is final. Every other exit 2 is a failure, judged
+whose every annotated code is final, followed by one indented `missing, not final: <severity>
+<code> at <file>:<line>` line per expected diagnostic stage1 did not print (in key order).
+Every other exit 2 is a failure, judged
 as stage0 judges a compiler exit 2 (`compiler: <message>`, `compiler exit 2, expected N`); a
 library root has no `fn main` there, as in stage0's test pipeline. For a target stage1 builds no
 code for, all that stage1 can run runs first: an AArch64 `TARGET` test is checked and built as any

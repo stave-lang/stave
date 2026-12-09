@@ -11,12 +11,13 @@
 //
 // A test is `ok` only when stage1 checked everything stage0's verdict rests on, and `not run`
 // only for a gap of stage1 itself. A build stage1 refuses (its last line `fmt_cmd.push_refusal`'s;
-// the runner's `check` refuses where `build` does) stopped before the stage it names: the
-// diagnostics of the stages before it are final and compared exactly (a mismatch fails); a
-// negative test whose every annotated code is final is judged on them; any other test is `not
-// run ...: needs <stage> (not implemented yet)`. Every other exit 2 fails, as in stage0. A target
-// stage1 has no front end for is lexed and parsed, then judged as refused before `resolve`
-// (never passed unless `PARSE-ONLY`).
+// the runner's `check` refuses where `build` does, naming the earliest stage of its reasons)
+// stopped before the stage it names: the diagnostics of the stages before it are final and
+// compared exactly, and any code it printed unexpected fails (`judge_incomplete`); otherwise the
+// test is `not run ...: needs <stage> (not implemented yet)`, never passed, with a `missing, not
+// final:` line per expected code stage1 did not print. Every other exit 2 fails, as in stage0. A
+// target stage1 has no front end for is lexed and parsed, then judged as refused before
+// `resolve` (never passed unless `PARSE-ONLY`).
 // `ARGS` takes `--release` and `--compiler cpu|auto` (the runner is the compiler, so it selects
 // none); another flag fails the test.
 //
@@ -45,20 +46,9 @@ pub const O_FAILED: u8 = 1;
 pub const O_MALFORMED: u8 = 2;
 // E1001: the reason is the one detail
 pub const O_NOT_RUN: u8 = 3;
-// a stage stage1 does not implement for this test: the stage is the one detail
+// a stage stage1 does not implement for this test: the stage is the first detail, the others
+// lines under it
 pub const O_NEEDS: u8 = 4;
-
-// Stages in pipeline order, as stage0 assigns diagnostic codes to them.
-const ST_READ: u8 = 0;
-const ST_LEX: u8 = 1;
-const ST_ITEMS: u8 = 2;
-const ST_PARSE: u8 = 3;
-const ST_RESOLVE: u8 = 4;
-const ST_TYPECK: u8 = 5;
-const ST_BORROWCK: u8 = 6;
-const ST_LOWER: u8 = 7;
-// no stage: a code from outside the pipeline, or retired
-const ST_NONE: u8 = 255;
 
 // The report: result lines in run order and the counts of the `conformance:` line.
 pub struct Report {
@@ -87,6 +77,11 @@ impl Report {
             self.out.extend_from_slice(first);
             if o == O_NEEDS { bytes.push_str(&mut self.out, " (not implemented yet)"); }
             self.out.push(10);
+            for k in 1..details.len() {
+                bytes.push_str(&mut self.out, "    ");
+                self.out.extend_from_slice(details[k].as_bytes());
+                self.out.push(10);
+            }
             if o == O_NEEDS { self.gaps = self.gaps + 1; } else { self.not_run = self.not_run + 1; }
             return;
         }
@@ -144,42 +139,29 @@ fn contains(hay: &[u8], pat: &[u8]) -> bool {
 
 // The stage whose run makes the set of diagnostics with this code final (stage0's table).
 fn stage_of(code: u16) -> u8 {
-    if code == 1 || code == 2 || code == 3 || code == 15 || code == 17 || code == 18 || code == 24 || code == 29 { return ST_LEX; }
-    if code == 16 { return ST_ITEMS; }
-    if code == 5 || code == 6 { return ST_TYPECK; }
-    if code == 4 || (code >= 11 && code <= 14) || code == 30 || (code >= 19 && code <= 23) || (code >= 25 && code <= 28) { return ST_PARSE; }
-    if code == 1002 || code == 1003 { return ST_READ; }
-    if code == 108 || code == 211 || (code >= 215 && code <= 218) || code == 1401 || code == 1403 || code == 1405 || code == 1406 { return ST_LOWER; }
-    if code == 1402 || code == 1404 || (code >= 1407 && code <= 1411) { return ST_TYPECK; }
-    if code == 514 || code == 515 || code == 520 || code == 521 { return ST_TYPECK; }
-    if code == 411 || code == 511 || (code >= 710 && code <= 717) { return ST_NONE; }
-    if code >= 101 && code <= 199 { return ST_RESOLVE; }
-    if code >= 501 && code <= 599 { return ST_BORROWCK; }
-    if code >= 200 && code <= 999 { return ST_TYPECK; }
-    return ST_NONE;
+    if code == 1 || code == 2 || code == 3 || code == 15 || code == 17 || code == 18 || code == 24 || code == 29 { return fmt_cmd.ST_LEX; }
+    if code == 16 { return fmt_cmd.ST_ITEMS; }
+    if code == 5 || code == 6 { return fmt_cmd.ST_TYPECK; }
+    if code == 4 || (code >= 11 && code <= 14) || code == 30 || (code >= 19 && code <= 23) || (code >= 25 && code <= 28) { return fmt_cmd.ST_PARSE; }
+    if code == 1002 || code == 1003 { return fmt_cmd.ST_READ; }
+    if code == 108 || code == 211 || (code >= 215 && code <= 218) || code == 1401 || code == 1403 || code == 1405 || code == 1406 { return fmt_cmd.ST_LOWER; }
+    if code == 1402 || code == 1404 || (code >= 1407 && code <= 1411) { return fmt_cmd.ST_TYPECK; }
+    if code == 514 || code == 515 || code == 520 || code == 521 { return fmt_cmd.ST_TYPECK; }
+    if code == 411 || code == 511 || (code >= 710 && code <= 717) { return fmt_cmd.ST_NONE; }
+    if code >= 101 && code <= 199 { return fmt_cmd.ST_RESOLVE; }
+    if code >= 501 && code <= 599 { return fmt_cmd.ST_BORROWCK; }
+    if code >= 200 && code <= 999 { return fmt_cmd.ST_TYPECK; }
+    return fmt_cmd.ST_NONE;
 }
 
-// The codes final after a refusal naming stage: those of the stages before it, at most through
-// borrowck (stage0 judges a build stopped at lowering or later on those).
-fn final_below(stage: &[u8]) -> u8 {
-    if text.eq_str(stage, "read") { return ST_READ; }
-    if text.eq_str(stage, "lex") { return ST_LEX; }
-    if text.eq_str(stage, "items") { return ST_ITEMS; }
-    if text.eq_str(stage, "parse") { return ST_PARSE; }
-    if text.eq_str(stage, "resolve") { return ST_RESOLVE; }
-    if text.eq_str(stage, "typeck") || text.eq_str(stage, "sigs") || text.eq_str(stage, "recursion") { return ST_TYPECK; }
-    if text.eq_str(stage, "borrowck") || text.eq_str(stage, "mir") { return ST_BORROWCK; }
-    return ST_LOWER;
-}
-
-// The rows of ob that count (errors and warnings) whose stage is below lim (ST_NONE: all).
+// The rows of ob that count (errors and warnings) whose stage is below lim (`fmt_cmd.ST_NONE`: all).
 fn pick(ob: &harness.Observed, lim: u8) -> harness.Observed {
     let mut out = harness.Observed.new();
     for i in 0..ob.len() {
         let sev = ob.sev.as_slice()[i];
         let code = ob.code.as_slice()[i];
         if sev > conf_annot.SEV_WARNING { continue; }
-        if lim != ST_NONE && stage_of(code) >= lim { continue; }
+        if lim != fmt_cmd.ST_NONE && stage_of(code) >= lim { continue; }
         out.sev.push(sev);
         out.code.push(code);
         out.has_loc.push(ob.has_loc.as_slice()[i]);
@@ -308,6 +290,10 @@ pub fn release_from_args(args: &[string.String]) -> Result<bool, string.String> 
 // stage1 prints none stage0 does not and the missing stage only adds codes; an expected one
 // stage1 did not print is `missing:` only for a code of a stage before `stage` (final, as in
 // stage0's rule for its own refused builds), since the missing stage may report the others.
+// Stage0's `(stopped before ...)` line, which calls the codes compared final, heads failures
+// with a final code missing; failures by unexpected codes alone get the line without that claim.
+// A needed stage comes with a `missing, not final:` detail per expected code stage1 did not
+// print, so the report pins what stage1 printed of the codes it is not judged on.
 pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[u8], obs: &harness.Observed) -> Verdict {
     let mut fails = vec.Vec::<string.String>.new();
     let e = compiler_error(status);
@@ -316,21 +302,31 @@ pub fn judge_incomplete(ts: &conf_spec.Spec, stage: &[u8], exit: i32, status: &[
         fails.push(f"compiler: {e}");
         return Verdict.{ o: O_FAILED, details: fails };
     }
-    let lim = final_below(stage);
+    let lim = fmt_cmd.final_below(stage);
     let (exp_f, obs_f) = (pick(&ts.expected, lim), pick(obs, lim));
-    let (exp_all, obs_all) = (pick(&ts.expected, ST_NONE), pick(obs, ST_NONE));
+    let (exp_all, obs_all) = (pick(&ts.expected, fmt_cmd.ST_NONE), pick(obs, fmt_cmd.ST_NONE));
     let mut unexpected = vec.Vec::<string.String>.new();
     let mut ignored = vec.Vec::<string.String>.new();
+    let mut missing_all = vec.Vec::<string.String>.new();
     diff_into(&exp_f, &obs_f, &mut fails, &mut ignored);
-    diff_into(&exp_all, &obs_all, &mut ignored, &mut unexpected);
+    let final_missing = fails.len() > 0;
+    diff_into(&exp_all, &obs_all, &mut missing_all, &mut unexpected);
     for k in 0..unexpected.len() { fails.push(text.string_of(unexpected.as_slice()[k].as_bytes())); }
     let st = text.string_of(stage);
     if fails.len() > 0 {
-        fails.push(f"(stopped before `{st}`, not implemented yet; these codes are final)");
+        fails.push(if final_missing then f"(stopped before `{st}`, not implemented yet; these codes are final)" else f"(stopped before `{st}`, not implemented yet)");
         fails.push(f"compiler: {e}");
         return Verdict.{ o: O_FAILED, details: fails };
     }
-    return verdict(O_NEEDS, st);
+    let mut gap = vec.Vec::<string.String>.new();
+    gap.push(st);
+    let head = mem.str_bytes("missing: ").len();
+    for k in 0..missing_all.len() {
+        let m = missing_all.as_slice()[k].as_bytes();
+        let key = text.string_of(&m[head..m.len()]);
+        gap.push(f"missing, not final: {key}");
+    }
+    return Verdict.{ o: O_NEEDS, details: gap };
 }
 
 // The verdict of a test that is not `PARSE-ONLY` for target tname, which stage1 has no front end
@@ -548,7 +544,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) 
     }
     let res = built.unwrap();
     let status = &res.err.as_slice()[res.shown..res.err.len()];
-    let obs = pick(&res.observed, ST_NONE);
+    let obs = pick(&res.observed, fmt_cmd.ST_NONE);
     if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
     let v = judge_build(ts, res.code, status, &obs);
     if v.o != O_PASSED || ts.negative() || ts.check_only || ts.parse_only || !ts.is_run() { return v; }

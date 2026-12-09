@@ -296,15 +296,23 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
 }
 
 // The source bytes `(file, lo, hi)` of decl k's node, as the type checker finds it (its item's
-// base plus its own offset); None when it has none.
+// base plus its own offset); of a `const` or `static`, its whole item, since the checker's error
+// flag on its value also stands for an error at its type; None when it has none.
 fn decl_bytes(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> Option<(u32, u32, u32)> {
     let it = if k < ds.item.len() then ds.item.as_slice()[k] else idx.NONE;
     let rel = if k < ds.node.len() then ds.node.as_slice()[k] else idx.NONE;
     if it == idx.NONE || rel == idx.NONE { return Option.None; }
     let g = tree.item_node.as_slice()[it as usize] as usize + rel as usize;
     if g >= tree.tok.len() { return Option.None; }
-    let t0 = tree.tok.as_slice()[g - tree.size.as_slice()[g] as usize];
-    let t1 = tree.tok_end.as_slice()[g];
+    let mut t0 = tree.tok.as_slice()[g - tree.size.as_slice()[g] as usize];
+    let mut t1 = tree.tok_end.as_slice()[g];
+    let dk = ds.kind.as_slice()[k];
+    if dk == decls.DK_CONST || dk == decls.DK_STATIC {
+        // the item's root, its last node in postorder
+        let root = tree.item_node.as_slice()[it as usize + 1] as usize - 1;
+        t0 = tree.tok.as_slice()[root];
+        t1 = tree.tok_end.as_slice()[root];
+    }
     if t1 <= t0 { return Option.None; }
     let (f, lo, _) = modules.tok_span(lx, set, toks, t0);
     let (_, s1, z1) = modules.tok_span(lx, set, toks, t1 - 1);
@@ -612,6 +620,35 @@ impl Short {
     fn say(&self, err_buf: &mut vec.Vec<u8>) {
         err_buf.extend_from_slice(self.lines.as_slice()[0].as_bytes());
     }
+
+    // Of these reasons and other (`refused`'s line; empty, or no refusal, ranked last), the one
+    // naming the earliest stage (`fmt_cmd.final_below`): the conformance runner takes the codes of
+    // the stages before the named one as final, so a later reason said first would make final a
+    // code an earlier gap leaves out. A tie goes to other when it names a stage before `lower` (a
+    // checker's gap), else to these in their order: a `lower` refusal of the run comes with or
+    // after the reason here that caused it.
+    fn say_earliest(&self, other: &[u8], err_buf: &mut vec.Vec<u8>) {
+        let mut best = other;
+        let mut rank: u32 = if other.len() > 0 then refusal_rank(other) else 256;
+        let mut own = false;
+        for k in 0..self.lines.len() {
+            let line = self.lines.as_slice()[k].as_bytes();
+            let r = refusal_rank(line);
+            if r < rank || (r == rank && !own && rank >= fmt_cmd.ST_LOWER as u32) {
+                best = line;
+                rank = r;
+                own = true;
+            }
+        }
+        err_buf.extend_from_slice(best);
+    }
+}
+
+fn refusal_rank(line: &[u8]) -> u32 {
+    return match fmt_cmd.refused_stage(line) {
+        Option.Some(st) => fmt_cmd.final_below(st.as_bytes()) as u32,
+        Option.None => fmt_cmd.ST_NONE as u32,
+    };
 }
 
 // Whether the run stops at a stage stage1 lacks for this program (pushing its line to err_buf),
@@ -672,8 +709,9 @@ fn refused(
 }
 
 // Resolves exit status after rendering diagnostics (`3 > 2 > 1`): a run whose diagnostics may be
-// short of stage0's (`short`) is refused after the diagnostics it printed; appends non-diagnostic
-// errors to `err_buf`.
+// short of stage0's (`short`) is refused after the diagnostics it printed, by its first reason,
+// or for the conformance runner by the reason of `short` or `refused` naming the earliest stage;
+// appends non-diagnostic errors to `err_buf`.
 pub fn resolve_status(
     is_build: bool,
     conformance: bool,
@@ -713,11 +751,20 @@ pub fn resolve_status(
         err_buf.extend_from_slice(ir_err);
         return fmt_cmd.EXIT_BUG;
     }
+    let mut own = vec.Vec::<u8>.new();
+    let stop = refused(is_build, conformance, is_lib, sigs_ok, over, has_errs, mir_unsup, mir_unk, mir_why, unk_why, typeck_gap, lir_state, lir_msg, &mut own);
+    if conformance && (short.any() || stop) {
+        short.say_earliest(own.as_slice(), err_buf);
+        return fmt_cmd.EXIT_USAGE;
+    }
     if short.any() {
         short.say(err_buf);
         return fmt_cmd.EXIT_USAGE;
     }
-    if refused(is_build, conformance, is_lib, sigs_ok, over, has_errs, mir_unsup, mir_unk, mir_why, unk_why, typeck_gap, lir_state, lir_msg, err_buf) { return fmt_cmd.EXIT_USAGE; }
+    if stop {
+        err_buf.extend_from_slice(own.as_slice());
+        return fmt_cmd.EXIT_USAGE;
+    }
     if has_errs { return fmt_cmd.EXIT_USER; }
     if ir_err_code != fmt_cmd.EXIT_OK {
         err_buf.extend_from_slice(ir_err);
