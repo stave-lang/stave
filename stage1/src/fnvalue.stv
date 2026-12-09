@@ -1,0 +1,62 @@
+// Which fns may be named where no call names them: as a fn value (`let f = g;`), and as a
+// `dispatch` arm target, which a call of the dispatch runs without naming it. Each refusal is a
+// rule the checks apply at a call of the fn itself, or a property its fn type cannot carry; both
+// uses ask `first`, so a refusal added here holds for both. The refusals, in the order the
+// diagnostics prefer:
+// - `NV_DROP`: `Drop.drop` or a `Drop` impl's method: a call through the name would run the
+//   destructor of a value that is still owned (E0909);
+// - `NV_EXTERN`: an `extern "C"` export: it has the C convention, a fn value the Stave one (E0807
+//   case `extern`);
+// - `NV_UNSAFE`: an `unsafe` fn: fn types carry no `unsafe` marker, so a call through the value
+//   would skip E0803 (E0807);
+// - `NV_THREAD`: `thread.join`, `par_for`, `par_for_mut`: their calls check the captures of their
+//   closure arguments (E0807 case `thread`);
+// - `NV_PARAM_FROM`: a fn with a parameter `from` clause: fn types carry none, so the caller would
+//   not learn what the fn stores into its `&mut` view arguments (E0807 case `param-from`). A
+//   `dispatch` arm keeps it: the arm check requires the dispatch's own signature to have the
+//   target's parameter clauses. Every other refusal holds for an arm.
+import decls;
+import diag;
+import sigs;
+import traits;
+import std.idx;
+
+const NONE: u32 = idx.NONE;
+
+pub const NV_NONE: u8 = 0;
+pub const NV_DROP: u8 = 1;
+pub const NV_EXTERN: u8 = 2;
+pub const NV_UNSAFE: u8 = 3;
+pub const NV_THREAD: u8 = 4;
+pub const NV_PARAM_FROM: u8 = 5;
+
+// The first refusal of naming fn decl x as a value (`arm`: as a `dispatch` arm target); `NV_NONE`
+// when it may be named.
+pub fn first(sg: &sigs.Sigs, ds: &decls.Decls, lang: &traits.Lang, x: u32, arm: bool) -> u8 {
+    let xu = x as usize;
+    if is_drop_method(ds, lang.drop, x) { return NV_DROP; }
+    if ds.flags.as_slice()[xu] & decls.F_EXTERN_EXPORT != 0 { return NV_EXTERN; }
+    if sg.sflags.as_slice()[xu] & sigs.SF_UNSAFE != 0 { return NV_UNSAFE; }
+    if x == lang.thread_join || x == lang.par_for || x == lang.par_for_mut { return NV_THREAD; }
+    if !arm && sg.pfrom.row(xu).len() > 0 { return NV_PARAM_FROM; }
+    return NV_NONE;
+}
+
+// Whether decl c is `Drop.drop` or a method of a `Drop` impl (trait decl `drop`, NONE: none).
+pub fn is_drop_method(ds: &decls.Decls, drop: u32, c: u32) -> bool {
+    if drop == NONE { return false; }
+    let p = ds.parent.as_slice()[c as usize];
+    if p == NONE { return false; }
+    return p == drop || (ds.kind.as_slice()[p as usize] == decls.DK_IMPL && ds.impl_trait.as_slice()[p as usize] == drop);
+}
+
+// Begins the diagnostic of refusal r (not `NV_NONE`) of naming the fn whose path is `path`; the
+// caller ends it at the name.
+pub fn begin(d: &mut diag.Diags, r: u8, path: &[u8]) {
+    if r == NV_DROP {
+        d.begin(909, "");
+        return;
+    }
+    d.begin(807, if r == NV_EXTERN then "extern" else if r == NV_THREAD then "thread" else if r == NV_PARAM_FROM then "param-from" else "");
+    d.arg("name", path);
+}

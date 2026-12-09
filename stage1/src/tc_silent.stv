@@ -13,10 +13,10 @@
 //   element is not decided (`tc_for`, marked at the loop);
 // - E0205: a shift by a const or static this stage has no value of (`tc_shift`);
 // - E0418: an array repeat `[e; n]` whose element's Copy question is still open (`tc_repeat`);
-// - a fn item made a value that is `unsafe`, `extern`, has a param `from` clause or a fn-typed
-//   param (`thread.join`, `par_for`, `par_for_mut` among those: E0807); a step whose callee is
-//   a `Drop` method (E0909), or needs a target feature the body has not proven (E0704), or a
-//   call through a fn value whose type needs one (E0704).
+// - in an initializer, a fn item made a value that `fnvalue` refuses (E0807, E0909: reported
+//   after the checker, by `callrules`); a step whose callee is a `Drop` method (E0909), or needs
+//   a target feature the body has not proven (E0704), or a call through a fn value whose type
+//   needs one (E0704).
 // - a node, binding, param, or return whose type holds a vector, mask, aligned slice, or fn type
 //   that needs a feature (the SIMD rule of the checker this stage does not report, E0606 at an
 //   aligned access, and its lowering gates E0700 to E0704 where they are not decided here);
@@ -35,6 +35,7 @@
 // Not covered (bodies that may still differ): see `tc_facts.B_ERROR_UNK`.
 import ast;
 import decls;
+import fnvalue;
 import generated.node_kinds;
 import generated.terminals;
 import items;
@@ -170,13 +171,10 @@ impl tc_rows.Typeck {
             if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_OP && k != tc_facts.T_NEXT { continue; }
             if c == NONE || c as usize >= ds.decls() { continue; }
             let ci = c as usize;
-            let fl = sg.sflags.as_slice()[ci];
             let value = k == tc_facts.T_FN && tk(t, tok) != terminals.T_L_PAREN;
-            if value && (fl & (sigs.SF_UNSAFE | sigs.SF_ABI_C) != 0 || sg.pfrom.row(ci).len() > 0 || in_thread(sg, c)) { return true; }
+            if value && init && fnvalue.first(sg, ds, &self.tq.tr.lang, c, false) != fnvalue.NV_NONE { return true; }
             if sg.feats.as_slice()[ci] & ~self.proven != 0 { return true; }
-            let p = ds.parent.as_slice()[ci];
-            let drop = self.tq.tr.lang.drop;
-            if drop != NONE && (p == drop || p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_IMPL && ds.impl_trait.as_slice()[p as usize] == drop) { return true; }
+            if fnvalue.is_drop_method(ds, self.tq.tr.lang.drop, c) { return true; }
         }
         return hit;
     }
@@ -383,16 +381,6 @@ fn simd_ty(tab: &types.Table, x0: u32) -> u8 {
         }
     }
     return f;
-}
-
-// Whether fn decl c has a fn-typed param: every one of std's thread fns (`thread.join`,
-// `par_for`, `par_for_mut`), which are never fn values, has one.
-fn in_thread(sg: &sigs.Sigs, c: u32) -> bool {
-    let ps = sg.params.row(c as usize);
-    for j in 0..ps.len() {
-        if ps[j] != NONE && ps[j] != ERR && sg.cx.tab.tag_of(ps[j]) == types.TK_FN { return true; }
-    }
-    return false;
 }
 
 fn tk(t: &lex.Tokens, tok: u32) -> u8 {

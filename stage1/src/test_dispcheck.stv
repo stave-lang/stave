@@ -1,7 +1,7 @@
 // Tests of `dispcheck`: the arms of a dispatch (closed features, unknown names, `_`), E0705 in its
 // three shapes, E0706 against the dispatch's needs and the target baseline, E0718 with implied
-// features and on arms the target drops, and no diagnostic for a valid dispatch or an
-// unresolved target.
+// features and on arms the target drops, E0807 for a target no fn value may name (a parameter
+// `from` clause excepted), and no diagnostic for a valid dispatch or an unresolved target.
 import decls;
 import diag;
 import dispcheck;
@@ -95,4 +95,12 @@ test fn shadowed_on_every_target() {
     let a = run(src, "aarch64-linux");
     debug.assert(count(x.as_slice(), "E0718 ") == 2 && count(a.as_slice(), "E0718 ") == 2, "implied features count, on arms of either arch");
     debug.assert(x.as_slice().eq(a.as_slice()), "the same on both arches");
+}
+
+test fn targets_no_value_may_name() {
+    let src = "view struct Pick { best: &u32, count: usize }\nunsafe(\"x is small\") fn below(x: u32) -> u32 { return x; }\nextern \"C\" fn exported(x: u64) -> u64 { return x; }\nfn put(dst: &mut Pick from x, x: &u32) { dst.best = x; }\ndispatch fn a(x: u32) -> u32 { _ => below, }\ndispatch fn b(x: u64) -> u64 { _ => exported, }\ndispatch fn c(dst: &mut Pick from x, x: &u32) { _ => put, }\nfn main() -> i32 { return 0; }\n";
+    let out = run(src, "x86_64-linux");
+    debug.assert(test_kit.has(out.as_slice(), "E0807 unsafe fn `main.below` cannot become a fn value"), "an `unsafe` target");
+    debug.assert(test_kit.has(out.as_slice(), "E0807 `extern \"C\"` export `main.exported` cannot become a fn value"), "case `extern`");
+    debug.assert(count(out.as_slice(), "E0") == 2, "the dispatch keeps a parameter `from` clause; no E0705 after E0807");
 }

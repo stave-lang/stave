@@ -8,8 +8,9 @@
 //   features no other missing one implies. Also a call of an intrinsic the target's arch does not
 //   build, naming that arch. Case `value`: a call through a fn value whose type needs such a
 //   feature, naming the missing features no other missing one implies.
-// - E0909: such a call (not through a fn value) of `Drop.drop` or of a `Drop` impl's method, and
-//   a fn value made of one, at the value's expression.
+// - E0909: such a call (not through a fn value) of `Drop.drop` or of a `Drop` impl's method.
+// - A fn item made a value that `fnvalue` refuses: its first refusal (E0909, E0807), at the
+//   value's expression.
 // Not here: E0704's cases `inherited` and `drops` (what a generic instance inherits from its type
 // arguments, decided on the instances: `inherited`).
 import ast;
@@ -21,6 +22,7 @@ import diag;
 import diag_sigs;
 import diag_tc;
 import files;
+import fnvalue;
 import generated.node_kinds;
 import generated.terminals;
 import inst;
@@ -57,10 +59,12 @@ const R_NEEDS: u8 = 0;
 const R_VALUE: u8 = 1;
 const R_ARCH: u8 = 2;
 const R_DROP: u8 = 3;
+const R_NO_VALUE: u8 = 4;
 
 // The reports found, in body order: the rule, the span (a token, or a node row when `node` is
 // not NONE), the callee (a decl; for `R_VALUE` the fn type), the missing feature bits (for
-// `R_ARCH` the intrinsic's `intrinsic_table.ARCH_*`), and the body's decl.
+// `R_ARCH` the intrinsic's `intrinsic_table.ARCH_*`, for `R_NO_VALUE` the `fnvalue` refusal), and
+// the body's decl.
 struct Found {
     rule: vec.Vec<u8>,
     tok: vec.Vec<u32>,
@@ -83,7 +87,7 @@ impl Found {
     }
 }
 
-// E0704 and E0909 over every checked body (`x86`: the target's arch); a body with a report gets
+// E0704, E0909, and the refused fn values (E0807) over every checked body (`x86`: the target's arch); a body with a report gets
 // the error flag.
 pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds, x86: bool) {
     let f = find(tc, sg, ds, md, fl, nm, t, cut, tree, bk, x86);
@@ -96,6 +100,13 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &d
         let (fi, s, z) = if n == NONE then modules.tok_span(lx, set, t, f.tok.as_slice()[i]) else diag_tc.node_span(tree, lx, set, t, n);
         if rule == R_DROP {
             d.begin(909, "");
+            d.end(fi, s, z);
+            continue;
+        }
+        if rule == R_NO_VALUE {
+            buf.clear();
+            if !recursion.fn_path(&mut buf, sg, ds, md, nm, c) { decls.decl_path(&mut buf, ds, md, nm, c); }
+            fnvalue.begin(d, bits as% u8, buf.as_slice());
             d.end(fi, s, z);
             continue;
         }
@@ -137,7 +148,8 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
     let fx = &tc.fx;
     let tab = &sg.cx.tab;
     let refused = unsafety.refused_calls(tc);
-    let drop = tc.tq.tr.lang.drop;
+    let lang = &tc.tq.tr.lang;
+    let drop = lang.drop;
     let mut out = Found.{ rule: vec.Vec::<u8>.new(), tok: vec.Vec::<u32>.new(), node: vec.Vec::<u32>.new(), callee: vec.Vec::<u32>.new(), bits: vec.Vec::<u64>.new(), body: vec.Vec::<u32>.new(), err: vec.Vec::<u32>.new(), unk: vec.Vec::<u32>.new() };
     for dd in 0..ds.decls() {
         let b = unsafety.body_of(tc, ds, tree, dd as% u32);
@@ -172,12 +184,13 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
             if k != tc_facts.T_FN && k != tc_facts.T_TRAIT && k != tc_facts.T_METHOD && k != tc_facts.T_NEXT { continue; }
             let c = fx.decl.as_slice()[x];
             if c == NONE || c as usize >= ds.decls() { continue; }
-            let is_drop = is_drop_method(ds, drop, c);
+            let is_drop = fnvalue.is_drop_method(ds, drop, c);
             if k == tc_facts.T_FN && consteval.tk(t, tok) != terminals.T_L_PAREN {
-                // a fn item made a value: only a destructor is refused here
-                if !is_drop { continue; }
+                // a fn item made a value
+                let r = fnvalue.first(sg, ds, lang, c, false);
+                if r == fnvalue.NV_NONE { continue; }
                 let v = value_node(tree, t, b, tok);
-                if v == NONE { unk = true; } else { out.add(R_DROP, tok, v, c, 0, b.d); }
+                if v == NONE { unk = true; } else { out.add(R_NO_VALUE, tok, v, c, r as u64, b.d); }
                 continue;
             }
             // the call's span: the callee's name, or the loop's source; NONE: not found
@@ -223,14 +236,6 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
         if unk { out.unk.push(b.d); }
     }
     return out;
-}
-
-// Whether decl c is `Drop.drop` or a method of a `Drop` impl (trait decl `drop`, NONE: none).
-fn is_drop_method(ds: &decls.Decls, drop: u32, c: u32) -> bool {
-    if drop == NONE { return false; }
-    let p = ds.parent.as_slice()[c as usize];
-    if p == NONE { return false; }
-    return p == drop || (ds.kind.as_slice()[p as usize] == decls.DK_IMPL && ds.impl_trait.as_slice()[p as usize] == drop);
 }
 
 // The expression a fn item made a value is, whose last token is tok: the widest chain (a
