@@ -300,13 +300,13 @@ pub fn get_node(s: &mut State, ix: &inst.In, decl: u32, cargs: &[u32], sp_arg: &
     }
     let ex2 = find_spec_in(&s.ag, &s.ss, &s.smap, s.snext.as_slice(), decl, cargs, sp);
     if ex2 != NONE { return ex2; }
-    // the call graph's node budget (`Graph.budget`) bounds this graph too; a cut there leaves the
-    // rank check without an answer (`Graph.capped`)
-    if s.ag.nodes() >= s.ag.budget {
+    // the call graph's node budget (`Graph.budget`) and its limit of instances of one generic on
+    // a chain bound this graph too; a cut at either leaves the rank check without an answer
+    // (`Graph.capped`)
+    if s.ag.nodes() >= s.ag.budget || (cargs.len() > 0 && chain_cnt(s, src, decl) >= CHAIN_LIMIT) {
         s.ag.capped = true;
         return NONE;
     }
-    if cargs.len() > 0 && chain_cnt(s, src, decl) >= CHAIN_LIMIT { return NONE; }
     let mut pbinds = vec.Vec::<u32>.new();
     let it = ix.ds.item.as_slice()[decl as usize];
     let nd = ix.ds.node.as_slice()[decl as usize];

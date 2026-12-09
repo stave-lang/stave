@@ -759,6 +759,41 @@ test fn a_short_run_with_errors_is_refused_by_check_and_effects() {
     }
 }
 
+// How many times w is in b.
+fn times(b: &[u8], w: &str) -> usize {
+    let n = mem.str_bytes(w);
+    let mut k: usize = 0;
+    let mut i: usize = 0;
+    while i + n.len() <= b.len() {
+        if b[i..i + n.len()].eq(n) {
+            k = k + 1;
+            i = i + n.len();
+        } else {
+            i = i + 1;
+        }
+    }
+    return k;
+}
+
+test fn the_clause_and_cut_reasons_are_said_once_after_the_errors() {
+    // a clause calling a generic with an argument of no type: an error, and a clause with no
+    // answer; beside it, a graph cut at stage0's limits. Each command prints the error, then the
+    // first reason the run found, once: the clause's, found before the graph is built
+    let clause_src = "fn id<T: Copy>(x: T) -> T { return x; }\nfn f(n: u32) -> u32 requires(id(nope) > 0u32) { return n; }\nfn main() {\n    let r = f(1u32);\n}\n";
+    let both_src = "fn id<T: Copy>(x: T) -> T { return x; }\nfn f(n: u32) -> u32 requires(id(nope) > 0u32) { return n; }\nfn g<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return g((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u32) + g(1u8, 3u32);\n}\n";
+    let cut_src = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
+    let clause_line = "stage1: `typeck` is not implemented yet for this program: a contract clause stage0 may reject, without its diagnostic\n";
+    let cut_line = "stage1: `lower` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits\n";
+    for k in 0u32..6u32 {
+        let (src, code, line) = if k < 2u32 then (clause_src, "error[E0101]", clause_line) else if k < 4u32 then (both_src, "error[E0101]", clause_line) else (cut_src, "error[E0201]", cut_line);
+        let r = run_disk(src, k % 2u32 == 1u32);
+        let err = r.err.as_slice();
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && r.effects.is_none(), "refused: exit 2, no report");
+        debug.assert(times(err, code) == 1 && text.ends_with(err, mem.str_bytes(line)), "the error printed, the reason said after it");
+        debug.assert(times(err, "stage1: ") == 1, "one reason, once");
+    }
+}
+
 test fn a_possibly_missing_warning_refuses_only_where_stage0_prints_it() {
     // a `rec fn` on no cycle that reaches an open node (the f-string's formatting): its E1411 is
     // not worded. `check` refuses; `effects` prints warnings only next to an error, so without one
@@ -781,6 +816,17 @@ test fn a_cycle_through_a_made_instance_is_reported() {
     let want = ":6:12: error[E1402]: recursive call cycle `main.walk -> main.walk`: `main.walk` is not a `rec fn`\n  :6:12: `main.walk` calls the next fn of the cycle here\n  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop\n";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_USER && text.eq_str(without_path(c.err.as_slice()).as_slice(), want), "check prints stage0's E1402");
+    let e = run_disk(src, true);
+    debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none() && text.eq_str(without_path(e.err.as_slice()).as_slice(), want), "effects prints it too, no report");
+}
+
+test fn instances_repeating_a_cycle_through_a_table_give_one_error() {
+    // two instances of one generic, each on a cycle through the table of its fn type: one E1402
+    // at the call they share, for the first instance stage0 numbers
+    let src = "fn s<T: Copy>(x: T, n: u32) -> u32 { return n; }\nfn d<T: Copy>(x: T, n: u32) -> u32 {\n    let f: fn(T, u32) -> u32 = if n > 0u32 then d::<T> else s::<T>;\n    if n == 0u32 { return 0u32; }\n    return f(x, n - 1u32);\n}\nfn main() { let r = d(1u8, 3u32) + d(1u16, 3u32); }\n";
+    let want = ":5:12: error[E1402]: recursive call cycle `main.d<u8> -> main.d<u8>`: `main.d` is not a `rec fn`\n  :5:12: `main.d` calls the next fn of the cycle here\n  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USER && text.eq_str(without_path(c.err.as_slice()).as_slice(), want), "check prints stage0's one E1402");
     let e = run_disk(src, true);
     debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none() && text.eq_str(without_path(e.err.as_slice()).as_slice(), want), "effects prints it too, no report");
 }
