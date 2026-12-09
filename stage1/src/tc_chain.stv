@@ -1377,6 +1377,7 @@ impl tc_rows.Typeck {
             }
             let x = self.fx.call.as_slice()[c];
             self.call_done(sg, ds, r, x, v, NONE);
+            if x != NONE { self.lit_short(sg, ds, tree, r, c, x, v); }
             self.set_chain(r, S_VAL, v);
         }
     }
@@ -1387,10 +1388,12 @@ impl tc_rows.Typeck {
     // and after them the field decl each field expression names (read by `gen_param`). The row
     // is UNK for a literal not checked yet (a head state not modeled, a const generic param whose
     // argument is neither written nor in the context, an unknown context that may give the
-    // arguments) and for a literal with a type error (a type or enum with no fields, a field left
-    // out). A field named twice (stage0's E0105) or not a field (E0208) names no field decl
-    // (NONE): its expression is typed without a context, a literal of it of the error type, and
-    // the literal is typed without it. With a const generic param the third value is the
+    // arguments; with a field left out the check is open, `lit_open`) and for a literal with a
+    // type error (a type or enum with no fields). A literal that leaves a field out is typed as
+    // stage0 types it (`lit_short` reports the field). A field named twice (stage0's E0105) or
+    // not a field (E0208) names no field decl (NONE): its expression is typed without a context,
+    // a literal of it of the error type, and the literal is typed without it. With a const
+    // generic param the third value is the
     // literal's type (all its arguments given: nothing to infer), else NONE.
     fn lit_binds(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, r: usize, sl: usize, ch: u32) -> (u32, u32, u32) {
         let st = self.chain.as_slice()[r];
@@ -1418,6 +1421,7 @@ impl tc_rows.Typeck {
         // named again: E0105 `literal-field` at it, its first naming token related; whatever
         // else the literal gives
         let kk = tree.kids.row(sl);
+        let mut given: usize = 0;
         for j in 0..kk.len() {
             let nt = first_tok(tree, self.base + kk[j] as usize) - 2;
             if tk(t, nt) != terminals.T_IDENT || tk(t, nt + 1) != terminals.T_COLON { continue; }
@@ -1439,7 +1443,10 @@ impl tc_rows.Typeck {
             }
             // a field without `pub` of another module's struct, named the first time: E0106
             if !again && self.hidden_field(ds, f) { self.report_span(106, 0u8, nt, nt, r as% u32, f, f, NONE); }
+            if !again { given = given + 1; }
         }
+        // a field left out: stage0's E0208 `missing-field` once the literal is typed (`lit_short`)
+        let short = given < field_count(ds, d);
         let gl = sg.cx.gens.lo.as_slice();
         let lo = gl[owner as usize] as usize;
         let n = gl[owner as usize + 1] as usize - lo;
@@ -1447,19 +1454,19 @@ impl tc_rows.Typeck {
         for i in lo..lo + n {
             if sg.cx.gens.is_const.as_slice()[i] { consts = true; }
         }
-        if preset == NONE && n > 0 && ch == UNK { return (NONE, UNK, NONE); }
+        if preset == NONE && n > 0 && ch == UNK { return self.lit_open(short); }
         if preset == NONE && ch != NONE && ch != UNK && tab.tag_of(ch) == types.TK_ADT && tab.a_of(ch) == owner { preset = ch; }
-        if consts && preset == NONE { return (NONE, UNK, NONE); }
+        if consts && preset == NONE { return self.lit_open(short); }
         let b = self.binds.len();
         for _ in 0..n {
             self.binds.push(NONE);
         }
         if preset != NONE {
             let xs = tab.x(preset);
-            if xs.len() != 3 * n { return (NONE, UNK, NONE); }
+            if xs.len() != 3 * n { return self.lit_open(short); }
             for i in 0..n {
                 let k = xs[3 * i];
-                if !consts && k != types.GA_TYPE { return (NONE, UNK, NONE); }
+                if !consts && k != types.GA_TYPE { return self.lit_open(short); }
                 if k == types.GA_TYPE { self.binds.as_mut_slice()[b + i] = xs[3 * i + 1]; }
             }
         }
@@ -1468,7 +1475,7 @@ impl tc_rows.Typeck {
         for j in 0..ks.len() {
             let e = self.base + ks[j] as usize;
             let nt = first_tok(tree, e) - 2;
-            if tk(t, nt) != terminals.T_IDENT || tk(t, nt + 1) != terminals.T_COLON { return (NONE, UNK, NONE); }
+            if tk(t, nt) != terminals.T_IDENT || tk(t, nt + 1) != terminals.T_COLON { return self.lit_open(short); }
             let mut f = member(ds, d, nm.tok_str.as_slice()[nt as usize]);
             for k in 0..j {
                 if self.binds.as_slice()[b + n + k] == f { f = NONE; }
@@ -1476,9 +1483,47 @@ impl tc_rows.Typeck {
             if f != NONE { named = named + 1; }
             self.binds.push(f);
         }
-        if field_count(ds, d) != named { return (NONE, self.err(), NONE); }
-        if consts && named != ks.len() { return (NONE, UNK, NONE); }
+        if consts && named != ks.len() { return self.lit_open(short); }
         return (d, b as% u32, if consts then preset else NONE);
+    }
+
+    // A struct literal not checked here: one that leaves a field out (`short`) is stage0's E0208
+    // `missing-field` with its type, not decided here: the check is open.
+    fn lit_open(&mut self, short: bool) -> (u32, u32, u32) {
+        if short { self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LITERAL); }
+        return (NONE, UNK, NONE);
+    }
+
+    // The fields struct literal `StructLit` row sl (its target row x, of the struct or record
+    // variant and its bindings row) leaves out, in declaration order, once it is typed v: E0208
+    // `missing-field` at its `.{` for each (a = the type, the error type for one holding it; b =
+    // the field). Not typed here: the check is open.
+    fn lit_short(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, sl: usize, x: u32, v: u32) {
+        let d = self.fx.decl.as_slice()[x as usize];
+        let b = self.fx.blo.as_slice()[x as usize] as usize;
+        let owner = if ds.kind.as_slice()[d as usize] == decls.DK_VARIANT then ds.parent.as_slice()[d as usize] else d;
+        let gl = sg.cx.gens.lo.as_slice();
+        let n = (gl[owner as usize + 1] - gl[owner as usize]) as usize;
+        let nk = tree.kids.row(sl).len();
+        let p = self.fx.tok.as_slice()[x as usize];
+        let ty = if consteval.has_error(&sg.cx.tab, v) then ERR else v;
+        let mk = self.tq.mem_k.as_slice();
+        let lo = search.lower_bound(mk, search.pair(d, 0));
+        let hi = search.lower_bound(mk, search.pair(d + 1, 0));
+        for q in lo..hi {
+            let f = self.tq.mem_d.as_slice()[q];
+            if ds.kind.as_slice()[f as usize] != decls.DK_FIELD { continue; }
+            let mut named = false;
+            for j in 0..nk {
+                if self.binds.as_slice()[b + n + j] == f { named = true; }
+            }
+            if named { continue; }
+            if v == UNK {
+                self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LITERAL);
+                return;
+            }
+            self.report_span(208, tc_rows.C_MISSING_FIELD, p, p, r as% u32, ty, f, NONE);
+        }
     }
 
     // The fn type of a struct literal of struct or record variant d whose generic arguments are
@@ -2859,7 +2904,14 @@ impl tc_rows.Typeck {
             if xs.len() != 3 || xs[0] != types.GA_TYPE { return UNK; }
             inner = xs[1];
             if inner == ERR || consteval.has_error(tab, inner) { return ERR; }
-            if tab.tag_of(inner) != types.TK_ADT { return self.err(); }
+            let rt = tab.tag_of(inner);
+            if rt != types.TK_ADT {
+                // a row type with no fields (a generic param's too) has no column
+                if rt == types.TK_SELF || rt == types.TK_NEVER { return self.err(); }
+                self.fabsent = true;
+                self.fcol = true;
+                return ERR;
+            }
         }
         let d = tab.a_of(inner);
         let f = if ds.kind.as_slice()[d as usize] != decls.DK_STRUCT then NONE else member(ds, d, s);

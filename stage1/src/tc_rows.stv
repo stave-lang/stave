@@ -353,6 +353,9 @@ pub const C_DEPENDENCY: u8 = 6;
 // enum, whose name is the type. E0105 case `literal-field` at a field named again: b = the struct
 // or variant, x = the first naming token.
 pub const C_LIT_FIELD: u8 = 7;
+// E0208 case `missing-field` at a struct literal's `.{`: a = the literal's type, b = the field
+// left out.
+pub const C_MISSING_FIELD: u8 = 11;
 // E0208 at a field step of an f-string hole (`C_HOLE_COLUMN`: case `column`): a = the type, the
 // span the step's bytes in the literal, b..x (a hole step has no token of its own).
 pub const C_HOLE_STEP: u8 = 8;
@@ -362,6 +365,10 @@ pub const C_HOLE_COLUMN: u8 = 9;
 pub const C_HOLE_NO_FMT: u8 = 10;
 pub const C_IMPLS: u8 = 1;
 pub const C_IMPLS_STATIC: u8 = 2;
+// E0908 cases `for` and `for-mut` (a `&mut` source) at a `for` source (node row n) whose two
+// `next`s are ambiguous: x = the pair's start in `amb`, b = the one (0, 1) the fix names first.
+pub const C_FOR: u8 = 3;
+pub const C_FOR_MUT: u8 = 4;
 // E0201 case `arity`: a = the arguments taken, b = given, x = the call's first token.
 pub const C_ARITY: u8 = 15;
 // E0201 case `type-args`: a = the generic arguments taken, b = given; the span is the list.

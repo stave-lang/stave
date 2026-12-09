@@ -979,15 +979,13 @@ test fn a_call_no_impl_answers_is_reported() {
     debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none(), "effects reports them: no report");
 }
 
-test fn an_unresolved_call_refuses_check() {
-    // an f-string hole of a struct without `Display` (stage0's E0208, not reported here): its
-    // `fmt` call has no callee, so the graph gives no answer
+test fn a_hole_without_display_is_reported() {
+    // an f-string hole of a struct without `Display`: stage0's E0208, exit 1, no refusal
     let src = "import std.io;\nstruct S { a: u8 }\nfn h(s: S) {\n    io.print(f\"{s}\\n\");\n}\nfn main() {}\n";
-    let line = "stage1: `lower` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved\n";
     let c = run_disk(src, false);
-    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
+    debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(c.err.as_slice(), "error[E0208]") && !test_kit.has(c.err.as_slice(), "not implemented yet"), "check: E0208, exit 1");
     let e = run_disk(src, true);
-    debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none(), "effects refuses: no report");
+    debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none(), "effects: E0208, no report");
 }
 
 test fn a_refused_report_follows_the_errors() {

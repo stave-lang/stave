@@ -417,6 +417,11 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
             diag_help.holes(d, sg, ds, md, nm, lx, set, t, tree, g.callee.as_slice()[k]);
+        } else if code == 208 && case == tc_rows.C_MISSING_FIELD {
+            d.begin(208, "missing-field");
+            d.arg("name", nm.tab.text(ds.name.as_slice()[g.b.as_slice()[k] as usize] as usize));
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
         } else if code == 208 && case == tc_rows.C_RESERVED {
             d.begin(208, "reserved");
             d.arg("name", &set.file(f as usize)[s as usize..(s + z) as usize]);
@@ -461,12 +466,14 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
         } else if code == 908 {
             let x = g.x.as_slice()[k] as usize;
             let w = &tc.amb.as_slice()[x..x + tc_rows.AMB_W];
-            d.begin(908, if case == tc_rows.C_IMPLS then "impls" else if case == tc_rows.C_IMPLS_STATIC then "impls-static" else "");
-            d.arg("name", &set.file(f as usize)[s as usize..(s + z) as usize]);
+            // a `for` loop's `next`: the span is the source's; the fix advances it through trait
+            // `pick` (b), named first
+            let fl = case == tc_rows.C_FOR || case == tc_rows.C_FOR_MUT;
+            let pick: usize = if fl then g.b.as_slice()[k] as usize else 0;
+            d.begin(908, if case == tc_rows.C_IMPLS then "impls" else if case == tc_rows.C_IMPLS_STATIC then "impls-static" else if case == tc_rows.C_FOR then "for" else if case == tc_rows.C_FOR_MUT then "for-mut" else "");
+            d.arg("name", if fl then mem.str_bytes("next") else &set.file(f as usize)[s as usize..(s + z) as usize]);
             ty_text(&mut buf, sg, ds, nm, sc, w[8]);
             d.arg("type", buf.as_slice());
-            d.arg("first", diag_names.decl_scope(ds, md, nm, w[0]).as_slice());
-            d.arg("second", diag_names.decl_scope(ds, md, nm, w[1]).as_slice());
             // each trait as the body's module names it, with the import that takes, and the
             // arguments of its instance
             let home = ds.module.as_slice()[dd as usize];
@@ -486,6 +493,15 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
                 last.extend_from_slice(imp.as_slice());
                 let mut args = vec.Vec::<u8>.new();
                 inst_text(&mut args, sg, ds, nm, sc, w[4 + j]);
+                // the suppliers: a loop's two instances of one trait with their arguments
+                buf.clear();
+                buf.extend_from_slice(diag_names.decl_scope(ds, md, nm, w[j]).as_slice());
+                if fl && w[0] == w[1] && args.len() > 0 {
+                    buf.push(60);
+                    buf.extend_from_slice(args.as_slice());
+                    buf.push(62);
+                }
+                d.arg(if j == 0 then "first" else "second", buf.as_slice());
                 buf.clear();
                 buf.extend_from_slice(path.as_slice());
                 if args.len() > 0 {
@@ -493,7 +509,7 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
                     buf.extend_from_slice(args.as_slice());
                     buf.push(62);
                 }
-                d.arg(if j == 0 then "qual" else "qual2", buf.as_slice());
+                d.arg(if j == pick then "qual" else "qual2", buf.as_slice());
                 if j == 0 {
                     path1.extend_from_slice(path.as_slice());
                     args1.extend_from_slice(args.as_slice());
@@ -506,6 +522,11 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
                 buf.extend_from_slice(mem.str_bytes("` to the imports"));
             }
             d.arg("imports", buf.as_slice());
+            if fl {
+                buf.clear();
+                diag.push_collapsed(&mut buf, &set.file(f as usize)[s as usize..(s + z) as usize]);
+                d.arg("place", buf.as_slice());
+            }
             if case == tc_rows.C_IMPLS_STATIC {
                 buf.clear();
                 buf.extend_from_slice(path1.as_slice());
