@@ -37,6 +37,7 @@ import std.env;
 import std.io;
 import std.mem;
 import std.string;
+import std.time;
 import std.vec;
 import x64.cg;
 import x64.module;
@@ -479,9 +480,31 @@ fn push_fault_line(f: &cg.Fault, stage: &str, err: &mut vec.Vec<u8>) {
     err.push(10);
 }
 
+// What `emit_and_link_ex` reports besides the image: the time of code generation and of the rest
+// (stack tables, link), and with a stack section the stack bounds and the graph they were found on.
+pub struct Emit {
+    pub codegen_ns: u64,
+    pub link_ns: u64,
+    pub rep: Option<stack.Report>,
+    pub graph: Option<stack.Graph>,
+}
+
+impl Emit {
+    pub fn new() -> Emit {
+        return Emit.{ codegen_ns: 0, link_ns: 0, rep: Option.None, graph: Option.None };
+    }
+}
+
 // Emits x86-64 machine code for canonical module `rm`, computes stack tables if `rm.has_stack`,
 // and links a static ELF64 executable image, writing diagnostics into `err`.
 pub fn emit_and_link(rm: &model.Module, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    let mut unused = Emit.new();
+    return emit_and_link_ex(rm, err, &mut unused);
+}
+
+// `emit_and_link`, filling `out`.
+pub fn emit_and_link_ex(rm: &model.Module, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
+    let t_start = time.now_ns();
     let release = rm.mode == model.MODE_RELEASE;
     let mut graph: Option<stack.Graph> = Option.None;
     let mut reserve_slots = vec.Vec::<u32>.new();
@@ -512,6 +535,8 @@ pub fn emit_and_link(rm: &model.Module, err: &mut vec.Vec<u8>) -> Result<vec.Vec
             return Result.Err(code);
         }
     }
+    let t_emitted = time.now_ns();
+    out.codegen_ns = t_emitted - t_start;
     if emitted.pending.len() > 0 {
         bytes.push_str(err, "stage1: internal compiler error: x86-64 backend: not built in fn #");
         bytes.push_u32(err, emitted.pending.as_slice()[0]);
@@ -560,9 +585,11 @@ pub fn emit_and_link(rm: &model.Module, err: &mut vec.Vec<u8>) -> Result<vec.Vec
                     return Result.Err(EXIT_BUG);
                 }
             }
+            out.rep = Option.Some(rep);
         }
         Option.None => {}
     }
+    out.graph = graph;
     match module.finish(&mut img, &emitted) {
         Result.Ok(_) => {}
         Result.Err(f) => {
@@ -572,7 +599,10 @@ pub fn emit_and_link(rm: &model.Module, err: &mut vec.Vec<u8>) -> Result<vec.Vec
         }
     }
     match elf.link(&img) {
-        Result.Ok(b) => { return Result.Ok(b); }
+        Result.Ok(b) => {
+            out.link_ns = time.now_ns() - t_emitted;
+            return Result.Ok(b);
+        }
         Result.Err(msg) => {
             bytes.push_str(err, "stage1: internal compiler error: link failed: ");
             err.extend_from_slice(msg.as_slice());

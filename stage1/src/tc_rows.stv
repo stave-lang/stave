@@ -243,6 +243,9 @@ pub struct Typeck {
     // scope naming generic params (4 words: par_lo, par_hi, own_lo,
     // own_hi)
     pub dg: Rows,
+    // the class U ops inside `emulate` blocks, one row each (`note_emulated`): the decl, the check,
+    // the token, the op code (`b`) and the type (`a`), as `dg` rows of no code
+    pub em: Rows,
     // the body being checked: its decl and its check's number; per decl its last check's number
     pub cur_d: u32,
     pub pass: u32,
@@ -420,6 +423,25 @@ pub struct Rows {
     pub sc: vec.Vec<u32>,
     // the declared fn or method a row's `help` shows (NONE: none)
     pub callee: vec.Vec<u32>,
+}
+
+fn push_row(g: &mut Rows, d: u32, pass: u32, sc: &consteval.Scope, code: u16, case: u8, lo: u32, hi: u32, n: u32, a: u32, b: u32, why: u32) {
+    g.code.push(code);
+    g.case.push(case);
+    g.d.push(d);
+    g.pass.push(pass);
+    g.lo.push(lo);
+    g.hi.push(hi);
+    g.a.push(a);
+    g.b.push(b);
+    g.n.push(n);
+    g.why.push(why);
+    g.x.push(NONE);
+    g.callee.push(NONE);
+    g.sc.push(sc.par_lo);
+    g.sc.push(sc.par_hi);
+    g.sc.push(sc.own_lo);
+    g.sc.push(sc.own_hi);
 }
 
 pub fn rows() -> Rows {
@@ -688,23 +710,12 @@ impl Typeck {
 
     // A type error whose primary span is global tokens lo..=hi (`NONE`: node row n's span).
     pub fn report_span(&mut self, code: u16, case: u8, lo: u32, hi: u32, n: u32, a: u32, b: u32, why: u32) {
-        let g = &mut self.dg;
-        g.code.push(code);
-        g.case.push(case);
-        g.d.push(self.cur_d);
-        g.pass.push(self.pass);
-        g.lo.push(lo);
-        g.hi.push(hi);
-        g.a.push(a);
-        g.b.push(b);
-        g.n.push(n);
-        g.why.push(why);
-        g.x.push(NONE);
-        g.callee.push(NONE);
-        g.sc.push(self.sc.par_lo);
-        g.sc.push(self.sc.par_hi);
-        g.sc.push(self.sc.own_lo);
-        g.sc.push(self.sc.own_hi);
+        push_row(&mut self.dg, self.cur_d, self.pass, &self.sc, code, case, lo, hi, n, a, b, why);
+    }
+
+    // A class U op at token tok, op code b on type ty, inside an `emulate` block (`em`).
+    pub fn note_emulated(&mut self, tok: u32, b: u32, ty: u32) {
+        push_row(&mut self.em, self.cur_d, self.pass, &self.sc, 0u16, 0u8, tok, tok, NONE, ty, b, NONE);
     }
 
     // The declared fn or method c (a decl, or any other callee: none is shown) the last row's `help`

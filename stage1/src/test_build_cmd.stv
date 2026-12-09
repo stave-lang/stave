@@ -125,6 +125,14 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
 
     let a4 = test_kit.arg_vec(&["build", "--"]);
     debug.assert(build_cmd.parse_args(a4.as_slice(), 1).unwrap().is_build, "trailing bare -- accepted for build");
+    let at = test_kit.arg_vec(&["build", "--timings", "app.stv"]);
+    let ct = build_cmd.parse_args(at.as_slice(), 1).unwrap();
+    debug.assert(ct.is_build && ct.timings && !ct.summary && text.eq_str(ct.root.as_bytes(), "app.stv"), "build --timings");
+    let ak = test_kit.arg_vec(&["check", "--diagnostics=json", "--timings"]);
+    debug.assert(build_cmd.parse_args(ak.as_slice(), 1).unwrap().timings, "check --timings");
+    debug.assert(!build_cmd.parse_args(a0.as_slice(), 1).unwrap().timings, "no --timings by default");
+    debug.assert(build_cmd.stage0_only("run", mem.str_bytes("--timings")) && build_cmd.stage0_only("test", mem.str_bytes("--timings")), "run and test refuse --timings");
+    debug.assert(!build_cmd.stage0_only("build", mem.str_bytes("--timings")) && !build_cmd.stage0_only("check", mem.str_bytes("--timings")), "build and check take --timings");
     let a5 = test_kit.arg_vec(&["check", "app.stv", "--"]);
     let c5 = build_cmd.parse_args(a5.as_slice(), 1).unwrap();
     debug.assert(!c5.is_build && text.eq_str(c5.root.as_bytes(), "app.stv"), "trailing bare -- accepted for check");
@@ -148,7 +156,8 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     bad_cli(&["build", "--features", "a,b"], "`stage1 build` does not take --features (`stave build` does)");
     bad_cli(&["check", "--features=a"], "`stage1 check` does not take --features (`stave check` does)");
     bad_cli(&["build", "--compiler", "stage1"], "does not take --compiler");
-    bad_cli(&["check", "--timings"], "`stage1 check` does not take --timings");
+    bad_cli(&["check", "--timings=1"], "--timings takes no value");
+    bad_cli(&["build", "--timings", "--timings"], "--timings given twice");
     bad_cli(&["build", "--cache", "d"], "does not take --cache");
     bad_cli(&["check", "--alloc-check"], "does not take --alloc-check");
     bad_cli(&["build", "--watch"], "`stage1 build` does not take --watch");
@@ -663,6 +672,14 @@ fn run_disk_with(src: &str, effects: bool, json: bool) -> build_cmd.BuildOut {
 
 // `run_disk_with`, a build when is_build.
 fn run_disk_as(src: &str, effects: bool, json: bool, is_build: bool) -> build_cmd.BuildOut {
+    let mut cli = build_cmd.Cli.defaults(is_build);
+    cli.effects = effects;
+    cli.json = json;
+    return run_disk_cli(src, &mut cli);
+}
+
+// `src` as the root file of an on-disk run of `cli` (its root is set).
+fn run_disk_cli(src: &str, cli: &mut build_cmd.Cli) -> build_cmd.BuildOut {
     let prefix = if files.is_file("std/core.stv") then "" else "../";
     let std_p = f"{prefix}std";
     let rt_p = f"{prefix}runtime";
@@ -670,16 +687,13 @@ fn run_disk_as(src: &str, effects: bool, json: bool, is_build: bool) -> build_cm
     let _ = io.create_dir_all(dir.as_str());
     let path = f"{dir}/main.stv";
     let _ = io.write_file(path.as_str(), mem.str_bytes(src));
-    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let tgt = loops_cmd.target_of(cli.target.as_str()).unwrap();
     let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
     let set = source.read_all(&fl);
     let _ = io.remove_file(path.as_str());
     let _ = io.remove_dir(dir.as_str());
-    let mut cli = build_cmd.Cli.defaults(is_build);
     cli.root = string.String.from_str(path.as_str());
-    cli.effects = effects;
-    cli.json = json;
-    return build_cmd.execute_set(&cli, &fl, &set, &tgt);
+    return build_cmd.execute_set(&*cli, &fl, &set, &tgt);
 }
 
 // Where needle w first ends in b (past b.len(): it is not there).
@@ -1098,4 +1112,50 @@ test fn inherited_extern_export_with_result_clause_builds() {
     let src = "extern \"C\" fn add_pos(a: i32, b: i32) -> i32 ensures(result >= b) {\n    return a + b;\n}\nfn main() -> i32 {\n    return add_pos(1, 2) - 3;\n}\n";
     let r = run_disk_as(src, false, true, true);
     debug.assert(r.code == 0 && r.has_elf, "`result` in an extern export's `ensures` has the return type: the walk knows the body, nothing is refused");
+}
+
+test fn timings_text_has_stage0_forms() {
+    let mut st = dump_stats.Stats.new();
+    st.add(dump_stats.S_READ, 1500000u64, 10u64);
+    st.add(dump_stats.S_ITEMS, 250000u64, 3u64);
+    st.add_timed(dump_stats.S_LOWER, 7000u64, 65u64);
+    debug.assert(text.eq_str(st.text().as_slice(), "read 1.500 10 - - -\nitems 0.250 3 - - -\n"), "a timing-only line is not in the `stats` dump");
+    let h = st.timings(2000000u64, false, "cpu (stage1)");
+    let want = "compiler: cpu (stage1)\n  read            1.500 ms         10 lines\n  items           0.250 ms          3 items\n  lower           0.007 ms         65 fns\n  total           2.000 ms\n";
+    debug.assert(text.eq_str(h.as_slice(), want), "the human text");
+    let j = st.timings(2000000u64, true, "cpu (stage1)");
+    let want_j = "{\"kind\":\"timings\",\"stages\":[{\"stage\":\"read\",\"ms\":1.500,\"items\":10},{\"stage\":\"items\",\"ms\":0.250,\"items\":3},{\"stage\":\"lower\",\"ms\":0.007,\"items\":65}],\"compiler\":\"cpu (stage1)\"}\n";
+    debug.assert(text.eq_str(j.as_slice(), want_j), "the json line");
+}
+
+// What `build` and `check` print after the diagnostics: the stages that ran (`lower`, `codegen`,
+// `link` only for a build), the `emulated:` and `stack:` lines, and the `compiled on` line, none
+// of the last two as JSON.
+test fn summary_lists_stages_emulated_and_stack_lines() {
+    let src = "fn dl(a: i32x4, b: i32x4) -> i32x4 {\n    emulate { return a.div_lanes(b); }\n}\nfn main() -> i32 {\n    let a = i32x4.splat(8);\n    let r = dl(a, a);\n    return 0;\n}\n";
+    let mut c = build_cmd.Cli.defaults(true);
+    c.summary = true;
+    c.timings = true;
+    let b = run_disk_cli(src, &mut c);
+    debug.assert(b.code == fmt_cmd.EXIT_OK && b.has_elf, "builds");
+    let t = build_cmd.summary_text(&c, &b, 3000000u64);
+    let s = t.as_slice();
+    debug.assert(text.eq_str(&s[0..23], "compiler: cpu (stage1)\n"), "the compiler line comes first");
+    let words = ["  read ", "  lex ", "  items ", "  parse ", "  intern ", "  resolve ", "  typeck ", "  borrowck ", "  lower ", "  codegen ", "  link ", "  total           3.000 ms\n", "emulated: ", "main.stv:2:24: vec.div_lanes on i32x4 (x86_64-linux", "stack: main: ", "compiled on CPU (stage1) in 3 ms\n"];
+    for k in 0..words.len() {
+        let w = words[k];
+        debug.assert(test_kit.has(s, w), f"summary has `{w}`".as_str());
+    }
+    debug.assert(!test_kit.has(s, "  total           3.000 ms\nstack"), "total ends the timings");
+    let mut k = build_cmd.Cli.defaults(false);
+    k.summary = true;
+    let ck = run_disk_cli(src, &mut k);
+    let tk = build_cmd.summary_text(&k, &ck, 3000000u64);
+    debug.assert(!test_kit.has(tk.as_slice(), "compiler:") && !test_kit.has(tk.as_slice(), "stack:") && test_kit.has(tk.as_slice(), "emulated: "), "check without --timings: emulated lines, no stack");
+    k.json = true;
+    k.timings = true;
+    let cj = run_disk_cli(src, &mut k);
+    let tj = build_cmd.summary_text(&k, &cj, 3000000u64);
+    debug.assert(test_kit.has(tj.as_slice(), "{\"kind\":\"timings\"") && !test_kit.has(tj.as_slice(), "emulated:") && !test_kit.has(tj.as_slice(), "compiled on"), "json: the timings line alone");
+    debug.assert(!test_kit.has(tj.as_slice(), "\"stage\":\"lower\""), "a check lowers nothing");
 }
