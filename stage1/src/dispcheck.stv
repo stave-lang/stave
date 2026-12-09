@@ -11,9 +11,8 @@
 // E0705 / E0706, and neither is any arm of a dispatch that needs such features itself. An arm
 // with an unknown feature name (E0708, reported with the signatures) is checked with its known
 // ones and takes no part in E0718.
-// A target no fn value may name: a `Drop` method is E0909; an `extern` export, an `unsafe` fn,
-// a thread fn whose calls check their closure arguments are E0807, a code this stage does not
-// report: that arm gets no diagnostic here.
+// A target `fnvalue` refuses as an arm is reported with its first refusal (E0909, E0807) at the
+// arm's name, before E0705.
 // The check reads the signatures' types: the caller runs it only when every const form of the
 // signatures is evaluated.
 import ast;
@@ -22,6 +21,7 @@ import diag;
 import diag_sigs;
 import diag_tc;
 import files;
+import fnvalue;
 import generated.node_kinds;
 import intern;
 import lex;
@@ -47,7 +47,6 @@ const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
 const K_NAME: u8 = node_kinds.KIND_NAME;
 
 // The thread fns whose calls check the captures of their closure arguments.
-const THREAD_FNS: &str = "std.thread.join std.thread.par_for std.thread.par_for_mut";
 
 // The arms of one dispatch in order, `_` last: the features (closed; 0 for `_`), whether the arm
 // is `_`, whether a feature name is unknown, the target's `Name` row and the arm's own row.
@@ -73,12 +72,10 @@ impl Arms {
     }
 }
 
-// The decls no arm may name for a reason another check reports, and those of the compiler-known
-// items (sorted).
+// The decls of the compiler-known items (sorted), and the items `fnvalue` asks for.
 struct Refused {
     known: vec.Vec<u32>,
-    threads: vec.Vec<u32>,
-    drop_tr: u32,
+    lang: traits.Lang,
 }
 
 // The features of feature name token tok (closed), or false for a name no target owns.
@@ -119,44 +116,14 @@ pub fn arms_of(tree: &ast.Ast, nm: &intern.Interned, ib: usize, g: usize) -> Arm
     return a;
 }
 
-fn refused_decls(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> Refused {
+fn known_decls(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> vec.Vec<u32> {
     let kt = known.Table.new();
     let mut kd = vec.Vec::<u32>.with_capacity(kt.len());
     for k in 0..kt.len() {
         let x = sigs.known_decl(fl, md, ds, nm, &kt, k);
         if x != NONE { kd.push(x); }
     }
-    let mut threads = vec.Vec::<u32>.new();
-    for k in 0..3usize {
-        let (a, b) = sigs.word(THREAD_FNS, k);
-        let r = kt.find(&mem.str_bytes(THREAD_FNS)[a..b]);
-        if r != NONE { threads.push(sigs.known_decl(fl, md, ds, nm, &kt, r as usize)); }
-    }
-    let known_sorted = perm.gather(kd.as_slice(), sort.sort_perm(kd.as_slice()).as_slice());
-    return Refused.{ known: known_sorted, threads: threads, drop_tr: traits.lang_items(fl, md, ds, nm).drop };
-}
-
-// Whether fn decl x may not be named as a value for a reason the dispatch's own signature does
-// not keep (stage0's `fnvalue::refusals` without `ParamFrom`, which the shape check covers).
-fn refused(sg: &sigs.Sigs, ds: &decls.Decls, rf: &Refused, x: u32) -> bool {
-    if drop_method(sg, ds, rf, x) { return true; }
-    if ds.flags.as_slice()[x as usize] & decls.F_EXTERN_EXPORT != 0 { return true; }
-    if sg.sflags.as_slice()[x as usize] & sigs.SF_UNSAFE != 0 { return true; }
-    for k in 0..rf.threads.len() {
-        if rf.threads.as_slice()[k] == x { return true; }
-    }
-    return false;
-}
-
-// Whether fn decl x is `Drop.drop` or a method of a `Drop` impl (E0909, the first refusal).
-fn drop_method(sg: &sigs.Sigs, ds: &decls.Decls, rf: &Refused, x: u32) -> bool {
-    let par = ds.parent.as_slice()[x as usize];
-    if rf.drop_tr == NONE || par == NONE { return false; }
-    if par == rf.drop_tr { return true; }
-    let pu = par as usize;
-    if pu >= sg.trait_ref.len() { return false; }
-    let r = sg.trait_ref.as_slice()[pu];
-    return r != NONE && sg.b_trait.as_slice()[r as usize] == rf.drop_tr;
+    return perm.gather(kd.as_slice(), sort.sort_perm(kd.as_slice()).as_slice());
 }
 
 // Whether fn decl x has dispatch d's signature apart from the features: no generics, the same
@@ -288,14 +255,14 @@ fn check_arm(d: &mut diag.Diags, sg: &mut sigs.Sigs, s: &Src, rf: &Refused, base
         return;
     }
     let is_fn = xk == decls.DK_FN || xk == decls.DK_METHOD || xk == decls.DK_TRAIT_METHOD;
-    if is_fn && drop_method(sg, ds, rf, x) {
-        d.begin(909, "");
+    let r = if is_fn then fnvalue.first(sg, ds, &rf.lang, x, true) else fnvalue.NV_NONE;
+    if r != fnvalue.NV_NONE {
+        if !recursion.fn_path(&mut buf, sg, ds, s.md, s.nm, x) { decls.decl_path(&mut buf, ds, s.md, s.nm, x); }
+        fnvalue.begin(d, r, buf.as_slice());
         let (f, at, z) = arm_span(s, n, n);
         d.end(f, at, z);
         return;
     }
-    // E0807
-    if is_fn && refused(sg, ds, rf, x) { return; }
     if search.contains(rf.known.as_slice(), x) {
         if !recursion.fn_path(&mut buf, sg, ds, s.md, s.nm, x) { decls.decl_path(&mut buf, ds, s.md, s.nm, x); }
         d.begin(705, "known");
@@ -327,7 +294,7 @@ fn check_arm(d: &mut diag.Diags, sg: &mut sigs.Sigs, s: &Src, rf: &Refused, base
 // features `base`.
 pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Src, x86: bool, base: u64) {
     let ds = s.ds;
-    let mut rf = Refused.{ known: vec.Vec::<u32>.new(), threads: vec.Vec::<u32>.new(), drop_tr: NONE };
+    let mut rf = Refused.{ known: vec.Vec::<u32>.new(), lang: traits.lang_items(fl, s.md, ds, s.nm) };
     let mut ready = false;
     for k in 0..ds.decls() {
         if ds.kind.as_slice()[k] != decls.DK_FN || ds.flags.as_slice()[k] & decls.F_DISPATCH == 0 { continue; }
@@ -335,7 +302,7 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Sr
         let nd = ds.node.as_slice()[k];
         if it == NONE || nd == NONE || !s.tree.ok(it as usize) { continue; }
         if !ready {
-            rf = refused_decls(fl, s.md, ds, s.nm);
+            rf.known = known_decls(fl, s.md, ds, s.nm);
             ready = true;
         }
         let ib = s.tree.item_node.as_slice()[it as usize] as usize;
