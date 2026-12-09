@@ -198,6 +198,9 @@ pub struct Graph {
     pub capped: bool,
     // the most nodes the graph makes (`NODE_BUDGET`; a test's own)
     pub budget: usize,
+    // the first node made after the fns' expansion (`NODE_BUDGET`: none known): stage0 numbers
+    // every such node after every node made before it, as here, though not always in this order
+    pub late: usize,
 }
 
 // Why no answer holds for a program: a user generic fn, method, or type, a type too tall or a
@@ -272,6 +275,7 @@ impl Graph {
             unresolved: false,
             capped: false,
             budget: NODE_BUDGET,
+            late: NODE_BUDGET,
         };
     }
 
@@ -1046,6 +1050,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     // the nodes the fns asked for, in the order they were made (stage0 expands every fn before
     // them): glue, instances. With no answer for the program, no instance body is read.
     st.phase2 = true;
+    g.late = g.nodes();
     let mut i = fns;
     while i < g.nodes() && !g.capped {
         let k = g.kind.as_slice()[i];

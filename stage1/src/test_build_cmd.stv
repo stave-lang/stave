@@ -820,6 +820,21 @@ test fn instances_repeating_a_cycle_through_a_table_give_one_error() {
     debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none() && text.eq_str(without_path(e.err.as_slice()).as_slice(), want), "effects prints it too, no report");
 }
 
+test fn copies_of_one_fn_repeating_a_cycle_give_one_error() {
+    // a non-generic `ap` called with a different fn value from each of two fns, or from two
+    // instances of one generic: one copy of `ap` per value, each on its own cycle, all at the same
+    // call; one E1402, for the copy stage0 numbers first
+    let two = "fn ap(f: fn(u32) -> u32, n: u32) -> u32 { return f(n); }\nfn x(n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return ap(x, n - 1u32);\n}\nfn y(n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return ap(y, n - 1u32);\n}\nfn main() { let r = x(3u32) + y(3u32); }\n";
+    let two_want = ":1:50: error[E1402]: recursive call cycle `main.ap -> main.x -> main.ap`: `main.ap` is not a `rec fn`\n  :1:50: `main.ap` calls the next fn of the cycle here\n  :4:12: next call of the cycle\n  :2:4: also in this recursion, not a `rec fn`\n  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop\n";
+    let inst = "fn ap(f: fn(u32) -> u32, n: u32) -> u32 { return f(n); }\nfn d<T>(n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return ap(d::<T>, n - 1u32);\n}\nfn main() { let r = d::<u8>(3u32) + d::<u16>(3u32) + d::<u32>(3u32); }\n";
+    let inst_want = ":1:50: error[E1402]: recursive call cycle `main.ap -> main.d<u8> -> main.ap`: `main.ap` is not a `rec fn`\n  :1:50: `main.ap` calls the next fn of the cycle here\n  :4:12: next call of the cycle\n  :2:4: also in this recursion, not a `rec fn`\n  fix: mark every fn of the recursion `rec fn` (its depth then has no static bound), or rewrite it as a loop\n";
+    for k in 0u32..4u32 {
+        let (src, want) = if k < 2u32 then (two, two_want) else (inst, inst_want);
+        let r = run_disk(src, k % 2u32 == 1u32);
+        debug.assert(r.code == fmt_cmd.EXIT_USER && r.effects.is_none() && text.eq_str(without_path(r.err.as_slice()).as_slice(), want), "stage0's one E1402, no report");
+    }
+}
+
 test fn an_undecided_cycle_of_a_whole_graph_refuses() {
     // a cycle through a fn value a `Once` calls: the graph is whole, the cycle not decided, and
     // it has an unmarked fn stage0 reports
