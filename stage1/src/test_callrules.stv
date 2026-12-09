@@ -2,8 +2,8 @@
 // value call whose callee needs a feature the body has not proven, naming the callee's own
 // `needs` entries; none where the caller has them; E0909 for a call or value of a `Drop` method,
 // not for another method named `drop`; E0807 for a value of an `unsafe` fn, an `extern "C"`
-// export, or a fn with a parameter `from` clause, not for a call of one; the error flag of a body
-// with a report.
+// export, or a fn with a parameter `from` clause, not for a call of one; E0106 for a call of a
+// method private to another module; the error flag of a body with a report.
 import bkinds;
 import callrules;
 import diag;
@@ -24,11 +24,17 @@ const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub
 // Program main_src through the checker and `callrules` on `x86_64-linux`: the codes and messages
 // of the rules' diagnostics, one per line, their number, and the checker's state.
 fn run(main_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
+    return run_mods(main_src, "");
+}
+
+// As `run`, with module `iters` of the main package from iters_src (none when empty).
+fn run_mods(main_src: &str, iters_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
     k.file(m, "main", main_src);
+    if iters_src.len() > 0 { k.file(m, "iters", iters_src); }
     k.file(s, "core", CORE);
     let o = k.run();
     let mut pre = diag.Diags.new();
@@ -44,7 +50,7 @@ fn run(main_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
     let mut out = vec.Vec::<u8>.new();
     for i in 0..d.len() {
         let c = d.code.as_slice()[i];
-        out.extend_from_slice(mem.str_bytes(if c == 704 then "E0704 " else if c == 807 then "E0807 " else "E0909 "));
+        out.extend_from_slice(mem.str_bytes(if c == 704 then "E0704 " else if c == 807 then "E0807 " else if c == 106 then "E0106 " else "E0909 "));
         d.message(i, &mut out);
         out.push(10);
     }
@@ -87,4 +93,17 @@ test fn fns_no_value_may_name() {
     let f = o.item(o.module("main"), "f") as usize;
     let g = o.item(o.module("main"), "g") as usize;
     debug.assert(body[f] & tc_facts.B_ERROR != 0 && body[g] & tc_facts.B_ERROR == 0, "a body with a report has an error");
+}
+
+const ITERS: &str = "pub struct Hidden {\n    pub i: u32,\n}\npub struct Open {\n    pub i: u32,\n}\ntrait Secret {\n    fn next(&mut self) -> Option<u32>;\n}\npub struct ViaTrait {\n    pub i: u32,\n}\nimpl Hidden {\n    fn next(&mut self) -> Option<u32> {\n        return Option.None;\n    }\n}\nimpl Open {\n    pub fn next(&mut self) -> Option<u32> {\n        return Option.None;\n    }\n}\nimpl Secret for ViaTrait {\n    fn next(&mut self) -> Option<u32> {\n        return Option.None;\n    }\n}\npub fn own() {\n    for x in Hidden.{ i: 0 } {\n    }\n}\n";
+
+test fn private_methods_called() {
+    let (n, m, tc, o) = run_mods("import iters;\nfn by_mut(h: &mut iters.Hidden) {\n    for x in h {\n    }\n}\nfn f() {\n    for x in iters.Hidden.{ i: 0 } {\n    }\n    let mut h = iters.Hidden.{ i: 0 };\n    let a = h.next();\n    let b = h.next(1u32);\n    for x in iters.ViaTrait.{ i: 0 } {\n    }\n    for x in iters.Open.{ i: 0 } {\n    }\n}\nfn main() {}\n", ITERS);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "E0106 `next` is private to module `iters`\n"), "a private `next` called");
+    debug.assert(n == 4, "two loops over an inherent `next`, a method call, a loop over a private trait's; not a call of another argument count, not a `pub` `next`, not in its own module");
+    let body = tc.fx.body.as_slice();
+    let own = o.item(o.module("iters"), "own") as usize;
+    let f = o.item(o.module("main"), "f") as usize;
+    debug.assert(body[f] & tc_facts.B_ERROR != 0 && body[own] & tc_facts.B_ERROR == 0, "a body with a report has an error");
 }

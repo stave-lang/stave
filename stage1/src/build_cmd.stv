@@ -1070,7 +1070,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if clause_open {
         short.add("typeck", mem.str_bytes(clauses.REFUSAL));
     }
-    let reasons = [tc_facts.O_VALUE, tc_facts.O_LOOKUP, tc_facts.O_VIEW_ARG];
+    let reasons = [tc_facts.O_VALUE, tc_facts.O_LOOKUP, tc_facts.O_VIEW_ARG, tc_facts.O_LITERAL];
     for k in 0..reasons.len() {
         if value_open & reasons[k] != 0 { short.add("typeck", mem.str_bytes(tc_facts.open_refusal(reasons[k]))); }
     }

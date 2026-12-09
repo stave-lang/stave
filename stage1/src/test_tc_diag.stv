@@ -58,11 +58,17 @@ fn run(main_src: &str) -> (diag.Diags, tc_rows.Typeck, vec.Vec<u8>) {
 
 // As `run`, over the stand-in std core core_src.
 fn run_with(main_src: &str, core_src: &str) -> (diag.Diags, tc_rows.Typeck, vec.Vec<u8>) {
+    return run_mods(main_src, core_src, "");
+}
+
+// As `run_with`, with module `shapes` of the main package from shapes_src (none when empty).
+fn run_mods(main_src: &str, core_src: &str, shapes_src: &str) -> (diag.Diags, tc_rows.Typeck, vec.Vec<u8>) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
     k.file(m, "main", main_src);
+    if shapes_src.len() > 0 { k.file(m, "shapes", shapes_src); }
     k.file(s, "core", core_src);
     k.file(s, "soa", SOA);
     let o = k.run();
@@ -1159,4 +1165,56 @@ test fn fn_value_feature_drop_is_e0707() {
     debug.assert(occurrences(ms, "`fn(usize) needs(avx2)` cannot be used as `fn(usize)`: its required features would be dropped\n") == 9, "every avx2 -> plain site and arm");
     debug.assert(occurrences(ms, "`fn(usize) needs(avx2)` cannot be used as `fn(usize) needs(fma)`: its required features would be dropped\n") == 1, "avx2 -> fma");
     debug.assert(occurrences(ms, "`fn(usize) needs(avx512f)` cannot be used as `fn(usize) needs(avx2)`: its required features would be dropped\n") == 1, "avx512f -> avx2");
+}
+
+test fn aligned_access_slices() {
+    let (d, tc) = check("fn f(s: &[f32], t: &[f32 align 8], u: &mut [f32 align 16], w: &mut [f32], q: &[u32 align 16], r: &[f32 align 32]) {\n    let a = f32x4.load_aligned(s, 0);\n    let b = f32x4.load_aligned(t, 0);\n    let c = f32x4.load_aligned(u, 0);\n    let e = f32x4.load_aligned(r, 0);\n    c.store_aligned(u, 0);\n    c.store_aligned(w, 4);\n    c.store_stream(w, 0);\n    c.store_aligned(r, 0);\n    let g = f32x4.load_aligned(q, 0);\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "aligned access needs a slice aligned to 16 bytes, found `&[f32]`\n") == 1, "a slice without an alignment");
+    debug.assert(occurrences(ms, "aligned access needs a slice aligned to 16 bytes, found `&[f32 align 8]`\n") == 1, "an alignment below the vector's bytes");
+    debug.assert(occurrences(ms, "aligned access needs a slice aligned to 16 bytes, found `&mut [f32]`\n") == 2, "a store and a streaming store");
+    debug.assert(d.len() == 6, "four E0606 and two E0201: a shared slice to a store, another lane type");
+    let mut n606: usize = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 606 { n606 = n606 + 1; }
+    }
+    debug.assert(n606 == 4, "E0606 at the slice argument only");
+    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+}
+
+const SHAPES: &str = "pub struct P {\n    pub a: u32,\n    b: u32,\n}\npub enum E {\n    V { x: u32 },\n}\npub fn own(p: &P) -> u32 {\n    return p.b;\n}\n";
+
+test fn private_fields_columns_literals() {
+    let (d, tc, _) = run_mods("import shapes;\nimport std.soa;\nfn read(p: &shapes.P) -> u32 {\n    return p.a + p.b;\n}\nfn lit() -> shapes.P {\n    return shapes.P.{ a: 1, b: 2, b: 3 };\n}\nfn col(ps: &soa.Soa<shapes.P>) -> u32 {\n    return ps.a[0] + ps.b[0];\n}\nfn var() -> shapes.E {\n    return shapes.E.V.{ x: 1 };\n}\nfn main() {}\n", CORE, SHAPES);
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "`b` is private to module `shapes`\n") == 2, "a field step and a literal's first naming of the field");
+    debug.assert(occurrences(ms, "column `b` is private to module `shapes`: its field of the row struct is not `pub`\n") == 1, "a column");
+    debug.assert(d.len() == 4, "and E0105 at the field named again; none in the struct's module, none for a variant's field");
+    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+}
+
+test fn for_two_nexts_ambiguous() {
+    let (d, tc) = check("struct It { i: u64 }\ntrait Next {\n    fn next(&mut self) -> Option<u64>;\n}\ntrait Back {\n    fn next(&mut self) -> Option<u64>;\n}\ntrait Odd {\n    fn next(&self) -> Option<u64>;\n}\nimpl Next for It {\n    fn next(&mut self) -> Option<u64> {\n        return Option.None;\n    }\n}\nimpl Back for It {\n    fn next(&mut self) -> Option<u64> {\n        return Option.None;\n    }\n}\nfn bounds<T: Next + Back>(t: T) {\n    for x in t {\n    }\n}\nfn impls(a: It, b: &mut It) {\n    for x in a {\n    }\n    for x in b {\n    }\n}\nfn second<T: Odd + Next>(t: T) {\n    for x in t {\n    }\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "`for` over `T` is ambiguous: both `main.Next` and `main.Back` supply `next`\n") == 1, "two bounds");
+    debug.assert(occurrences(ms, "`for` over `It` is ambiguous: both `main.Next` and `main.Back` supply `next`\n") == 2, "two impls, by value and through `&mut`");
+    debug.assert(occurrences(ms, "`for` over `T` is ambiguous: both `main.Odd` and `main.Next` supply `next`\n") == 1, "the second of the iterator shape");
+    debug.assert(d.len() == 4, "one E0908 per loop");
+    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+}
+
+test fn literal_missing_fields_and_generic_columns() {
+    let (d, tc) = check("import std.soa;\nstruct P { a: u32, b: u32 }\nstruct G<T> { v: T, w: u32 }\nenum E { V { x: u32, y: u32 } }\nfn plain() -> P {\n    return P.{ a: 1 };\n}\nfn none() -> P {\n    return P.{};\n}\nfn generic() -> G<u8> {\n    return G.{ w: 1 };\n}\nfn variant() -> E {\n    return E.V.{ y: 1 };\n}\nfn twice() -> P {\n    return P.{ a: 1, a: 2 };\n}\nfn col<T>(s: &soa.Soa<T>) -> usize {\n    return s.x.len();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    let ms = m.as_slice();
+    debug.assert(occurrences(ms, "missing field `b` in a literal of `P`\n") == 3, "one left out, both left out, one named twice");
+    debug.assert(occurrences(ms, "missing field `a` in a literal of `P`\n") == 1, "both left out");
+    debug.assert(occurrences(ms, "missing field `v` in a literal of `G<u8>`\n") == 1, "a generic struct of its context");
+    debug.assert(occurrences(ms, "missing field `x` in a literal of `E`\n") == 1, "a record variant: its enum");
+    debug.assert(occurrences(ms, "`Soa<T>` has no column `x`: its columns are the fields of its row struct\n") == 1, "a generic row type has no fields");
+    debug.assert(d.len() == 8, "and E0105 at the field named again");
+    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
 }

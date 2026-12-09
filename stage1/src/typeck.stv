@@ -2145,12 +2145,21 @@ impl tc_rows.Typeck {
         // stage0 asks before it reports the source
         if m == tc_rows.NOT_FOUND && (self.lk == tc_rows.LK_NOBOUND || self.lk == tc_rows.LK_ABSENT) { return self.next_refused(sg, ds, nm, src, next, it, NONE, tc_for.W_OK); }
         if m == NONE && self.lk == tc_rows.LK_NOSELF && self.nsm != NONE { return self.next_refused(sg, ds, nm, src, next, it, self.nsm, tc_for.W_RECEIVER); }
-        // two `next`s: stage0's E0908 when one has the loop's shape, else the first's shape
+        // two `next`s: stage0's E0908 when one has the loop's shape (its fix advances the source
+        // through the first such), else the first's shape; a shape not decided where it picks:
+        // the check is open
         if m == tc_rows.NOT_FOUND && self.lk == tc_rows.LK_AMBIG {
             let m0 = self.amb_c.as_slice()[2];
             let w0 = self.next_why_of(sg, m0);
             let w1 = self.next_why_of(sg, self.amb_c.as_slice()[3]);
-            if w0 >= tc_for.W_OK || w1 >= tc_for.W_OK { return UNK; }
+            if it == NONE || w0 == tc_for.W_OPEN || (w0 != tc_for.W_OK && w1 == tc_for.W_OPEN) {
+                self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+                return UNK;
+            }
+            if w0 == tc_for.W_OK || w1 == tc_for.W_OK {
+                self.report_amb_for(it, if w0 == tc_for.W_OK then 0u32 else 1u32, sg.cx.tab.tag_of(src) == types.TK_REF);
+                return ERR;
+            }
             return self.next_refused(sg, ds, nm, src, next, it, m0, w0);
         }
         if m == NONE || m == tc_rows.NOT_FOUND || tc_builtins.is_builtin(m) { return UNK; }

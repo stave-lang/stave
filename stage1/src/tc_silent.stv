@@ -17,11 +17,9 @@
 //   after the checker, by `callrules`); a step whose callee is a `Drop` method (E0909), or needs
 //   a target feature the body has not proven (E0704), or a call through a fn value whose type
 //   needs one (E0704).
-// - a node, binding, param, or return whose type holds a vector, mask, aligned slice, or fn type
-//   that needs a feature (the SIMD rule of the checker this stage does not report, E0606 at an
-//   aligned access, and its lowering gates E0700 to E0704 where they are not decided here);
-// - a field, column, struct literal, or inherent method without `pub` of another module
-//   (E0106, which this stage reports for patterns only);
+// - a node, binding, param, or return whose type holds a vector, mask, or fn type that needs a
+//   feature (the SIMD rule of the checker this stage does not report, and its lowering gates
+//   E0700 to E0704 where they are not decided here);
 // - a `from` clause or a feature name inside the block (a closure's or a fn type's: E0514,
 //   E0515, E0708);
 // - a `static` named (E0809, which `static_mut` reports after the checker: the body stays
@@ -102,8 +100,8 @@ impl tc_rows.Typeck {
         }
     }
 
-    // `F_OTHER` when body d has a form of the list above other than a SIMD type (an aligned slice
-    // is other: E0606), else `F_SIMD` when it has a SIMD type, else `F_NONE`.
+    // `F_OTHER` when body d has a form of the list above other than a SIMD type, else `F_SIMD`
+    // when it has a SIMD type, else `F_NONE`.
     fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> u8 {
         let dk = ds.kind.as_slice()[d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD && dk != decls.DK_CONST && dk != decls.DK_STATIC { return F_OTHER; }
@@ -113,9 +111,7 @@ impl tc_rows.Typeck {
         let mut f = F_NONE;
         for j in 0..ps.len() + 1 {
             let x = if j < ps.len() then ps[j] else sg.cx.ty.as_slice()[d as usize];
-            let k = simd_ty(tab, x);
-            if k == F_OTHER { return F_OTHER; }
-            if k == F_SIMD { f = F_SIMD; }
+            if simd_ty(tab, x) == F_SIMD { f = F_SIMD; }
         }
         let blk = consteval.child(tree, base, g, K_BLOCK);
         let (blo, bhi) = if blk == NONE then (0u32, 0u32) else (tree.tok.as_slice()[blk as usize], tree.tok_end.as_slice()[blk as usize]);
@@ -125,10 +121,7 @@ impl tc_rows.Typeck {
             let a = tree.tok.as_slice()[r];
             let ks = tree.kids.row(r);
             if k == K_REQUIRES || k == K_ENSURES { return F_OTHER; }
-            let kn = simd_ty(tab, self.nty.as_slice()[r]);
-            let kl = simd_ty(tab, self.loc.as_slice()[r]);
-            if kn == F_OTHER || kl == F_OTHER { return F_OTHER; }
-            if kn == F_SIMD || kl == F_SIMD { f = F_SIMD; }
+            if simd_ty(tab, self.nty.as_slice()[r]) == F_SIMD || simd_ty(tab, self.loc.as_slice()[r]) == F_SIMD { f = F_SIMD; }
             if (k == K_FROM || k == K_PARAM_FROM || k == K_FEATURE) && a >= blo && a < bhi { return F_OTHER; }
             if k == K_EXPR_STMT {
                 let e = base + ks[ks.len() - 1] as usize;
@@ -151,7 +144,6 @@ impl tc_rows.Typeck {
                 hit = true;
             }
             if k == tc_facts.T_BUILTIN { continue; }
-            if self.private_step(ds, r) { return true; }
             if k == tc_facts.T_GLOBAL {
                 let c = self.fx.decl.as_slice()[r];
                 if c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && (!init || ds.flags.as_slice()[c as usize] & decls.F_MUT != 0) { return true; }
@@ -175,38 +167,18 @@ impl tc_rows.Typeck {
             if value && init && fnvalue.first(sg, ds, &self.tq.tr.lang, c, false) != fnvalue.NV_NONE { return true; }
             if sg.feats.as_slice()[ci] & ~self.proven != 0 { return true; }
             if fnvalue.is_drop_method(ds, self.tq.tr.lang.drop, c) { return true; }
+            // a private method of another module: E0106 is the initializer's error, after the check
+            if init && ds.kind.as_slice()[ci] == decls.DK_METHOD && ds.parent.as_slice()[ci] != NONE {
+                let tr = ds.impl_trait.as_slice()[ds.parent.as_slice()[ci] as usize];
+                let o = if tr == NONE then ci else tr as usize;
+                if ds.flags.as_slice()[o] & decls.F_PUB == 0 && ds.module.as_slice()[o] != self.module { return true; }
+            }
         }
         return hit;
     }
 }
 
 impl tc_rows.Typeck {
-    // Whether target row r of the check names a member stage0 refuses as private here (E0106): a
-    // field or column without `pub` of a struct of another module, a struct literal of one with
-    // such a field, an inherent method without `pub` of another module.
-    fn private_step(&self, ds: &decls.Decls, r: usize) -> bool {
-        let k = self.fx.kind.as_slice()[r];
-        let c = self.fx.decl.as_slice()[r];
-        if c == NONE || c as usize >= ds.decls() || ds.module.as_slice()[c as usize] == self.module { return false; }
-        let n = ds.decls();
-        if k == tc_facts.T_FIELD || k == tc_facts.T_COLUMN || k == tc_facts.T_STRUCT {
-            // the fields follow their struct, in order
-            let ix = self.fx.idx.as_slice()[r];
-            let mut f = c as usize + 1;
-            while f < n && ds.parent.as_slice()[f] == c && ds.kind.as_slice()[f] == decls.DK_FIELD {
-                let private = ds.flags.as_slice()[f] & decls.F_PUB == 0;
-                if private && (k == tc_facts.T_STRUCT || ds.index.as_slice()[f] == ix) { return true; }
-                f = f + 1;
-            }
-            return false;
-        }
-        if k != tc_facts.T_METHOD && k != tc_facts.T_NEXT && k != tc_facts.T_FN { return false; }
-        if ds.kind.as_slice()[c as usize] != decls.DK_METHOD { return false; }
-        let p = ds.parent.as_slice()[c as usize];
-        let inherent = p != NONE && ds.impl_trait.as_slice()[p as usize] == NONE;
-        return inherent && ds.flags.as_slice()[c as usize] & decls.F_PUB == 0;
-    }
-
     // Whether target row r of the check binds generic params whose bounds stage0 checks at the
     // step (E0901 `unsatisfied`, E1407, E1410, E0910) or a view to a param without `view`
     // (E0412, E0414): a binding a bound of which does not hold in the body's environment (a
@@ -346,9 +318,8 @@ impl tc_rows.Typeck {
     }
 }
 
-// Whether type x0 holds, at any depth, a slice with an alignment (`F_OTHER`), else a vector, a
-// mask, or a fn type that needs a target feature (`F_SIMD`; the SIMD rules of the checker and its
-// lowering gates), else `F_NONE`.
+// Whether type x0 holds, at any depth, a vector, a mask, or a fn type that needs a target feature
+// (`F_SIMD`; the SIMD rules of the checker and its lowering gates), else `F_NONE`.
 fn simd_ty(tab: &types.Table, x0: u32) -> u8 {
     let mut f = F_NONE;
     // each distinct type once, as in `view_of`
@@ -362,7 +333,6 @@ fn simd_ty(tab: &types.Table, x0: u32) -> u8 {
         if seen.get(x as u64) != NONE { continue; }
         let _ = seen.insert(x as u64, 0);
         let tag = tab.tag_of(x);
-        if tag == types.TK_SLICE && tab.b_of(x) != 0 { return F_OTHER; }
         if tag == types.TK_VECTOR || tag == types.TK_MASK { f = F_SIMD; }
         if tag == types.TK_REF || tag == types.TK_PTR {
             st.push(tab.b_of(x));

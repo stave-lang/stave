@@ -542,6 +542,18 @@ impl tc_rows.Typeck {
         self.dg.x.as_mut_slice()[k] = at;
     }
 
+    // E0908 `for` (`for-mut` for a `&mut` source) at `for` source row it for the pair of `next`s
+    // in `amb_c`, the fix advancing it through `next` pick (0, 1).
+    pub fn report_amb_for(&mut self, it: u32, pick: u32, by_mut: bool) {
+        let at = self.amb.len() as% u32;
+        let c = self.amb_c.as_slice();
+        let ty = c[8];
+        self.amb.extend_from_slice(c);
+        self.report(908, if by_mut then tc_rows.C_FOR_MUT else tc_rows.C_FOR, it, ty, pick, NONE);
+        let k = self.dg.x.len() - 1;
+        self.dg.x.as_mut_slice()[k] = at;
+    }
+
     // E0901 at name or operator token tok (node row n; NONE: none) for generic param type c, no
     // bound of which provides the member or operator; the param's name as related span.
     pub fn report_nobound(&mut self, sg: &sigs.Sigs, tok: u32, n: u32, c: u32) {
