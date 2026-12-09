@@ -354,6 +354,9 @@ pub const C_LIT_FIELD: u8 = 7;
 // span the step's bytes in the literal, b..x (a hole step has no token of its own).
 pub const C_HOLE_STEP: u8 = 8;
 pub const C_HOLE_COLUMN: u8 = 9;
+// E0208 at an f-string hole whose value of type a (no generic param) has no `fmt`: name `fmt`, the
+// span the hole's bytes in the literal, b..x.
+pub const C_HOLE_NO_FMT: u8 = 10;
 pub const C_IMPLS: u8 = 1;
 pub const C_IMPLS_STATIC: u8 = 2;
 // E0201 case `arity`: a = the arguments taken, b = given, x = the call's first token.
@@ -399,9 +402,9 @@ pub const C_ZERO: u8 = 1;
 // param provides: a = the param type, why = its row of `Gens`; `C_HOLE_FMT` at an f-string hole
 // whose value is of such a param without `Display` (name `fmt`): the span the hole's bytes in the
 // literal, b..x. Case `unsatisfied` at a trait call's callee name: a = the `Self` type, b = the
-// trait, which it does not implement. E0414 (case 0, or `C_HOLE_FMT` at a hole as above) where an
-// impl the `view` rule alone refused has the method (`tc_method.refused_view`): a = the view
-// type, why = the impl param's row of `Gens`.
+// trait, which it does not implement. E0414 (case 0, or `C_HOLE_FMT` at a hole as above) where
+// an impl the `view` rule alone refused has the method (`tc_method.refused_view`): a = the
+// view type, why = the impl param's row of `Gens`.
 pub const C_HOLE_FMT: u8 = 8;
 pub const C_UNSATISFIED: u8 = 1;
 // An E0201 whose fix is decided at the body's end (`tc_diag.fixes`).

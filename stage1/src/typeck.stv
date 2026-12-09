@@ -2095,12 +2095,15 @@ impl tc_rows.Typeck {
 
     // A source without a `next` of the loop's shape (stage0 `element_type`): first the impls the
     // `view` rule alone refused (`refused_view` with `next`: E0414 at source row it, of the error
-    // type; not decided: UNK), then E0219 at it: m NONE for none (`no_next`), else method m's
+    // type; not decided: UNK, the check open), then E0219 at it: m NONE for none (`no_next`), else method m's
     // shape w (`next_shape`).
     fn next_refused(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, src: u32, next: u32, it: u32, m: u32, w: u32) -> u32 {
         let rv = self.refused_view(sg, ds, src, next, NONE, NONE, it, NONE, NONE);
         if rv == tc_method.RV_HIT { return ERR; }
-        if rv == tc_method.RV_OPEN { return UNK; }
+        if rv == tc_method.RV_OPEN {
+            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+            return UNK;
+        }
         if m == NONE { return self.no_next(sg, ds, nm, it, src); }
         return self.next_shape(it, m, w);
     }

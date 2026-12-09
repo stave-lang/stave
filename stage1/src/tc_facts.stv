@@ -210,9 +210,25 @@ pub fn mark_unk(o: u8) -> u8 {
     return (o & ~B_SIMD_UNK) | B_ERROR_UNK;
 }
 
-// The refusal of a run whose last checks left a value undecided where stage0 reports
-// (`Facts.open`).
+// Why a check is open (`Facts.open_why`), one bit each, and the refusal each says: a method named
+// through its type made a value with a generic param not bound (`O_VALUE`); a method lookup, a
+// `for` loop's `next`, or an f-string hole's `fmt` this stage does not decide (`O_LOOKUP`: an impl
+// the `view` rule refuses whose bounds stage0 asks with views allowed inside them, or an answer
+// not given); a generic param bound to a type not decided where stage0 checks the `view` rule
+// (`O_VIEW_ARG`).
+pub const O_VALUE: u8 = 1;
+pub const O_LOOKUP: u8 = 2;
+pub const O_VIEW_ARG: u8 = 4;
 pub const OPEN_REFUSAL: &str = "a method named through its type made a fn value with a generic parameter not bound, typed by stage0's checker as this stage does not";
+pub const LOOKUP_REFUSAL: &str = "a method lookup whose impls the `view` rule refuses, decided by stage0's checker as this stage does not";
+pub const VIEW_ARG_REFUSAL: &str = "a generic parameter without `view` bound to a type not decided, checked by stage0's `view` rule";
+
+// The refusal of open reason bit o (`O_*`).
+pub fn open_refusal(o: u8) -> &str {
+    if o == O_LOOKUP { return LOOKUP_REFUSAL; }
+    if o == O_VIEW_ARG { return VIEW_ARG_REFUSAL; }
+    return OPEN_REFUSAL;
+}
 
 pub struct Facts {
     pub tok: vec.Vec<u32>,
@@ -251,6 +267,7 @@ pub struct Facts {
     // the checks (decl, pass) that left a value undecided where stage0 reports (`open`)
     pub op_d: vec.Vec<u32>,
     pub op_pass: vec.Vec<u32>,
+    pub op_why: vec.Vec<u8>,
 }
 
 // The facts of a program of n node rows and nd decls, none recorded.
@@ -287,6 +304,7 @@ pub fn new(n: usize, nd: usize) -> Facts {
         ss_pass: vec.Vec::<u32>.new(),
         op_d: vec.Vec::<u32>.new(),
         op_pass: vec.Vec::<u32>.new(),
+        op_why: vec.Vec::<u8>.new(),
     };
 }
 
@@ -362,17 +380,29 @@ impl Facts {
     // Check pass `pass` of body d left a value undecided where stage0's checker reports a
     // diagnostic this stage does not word.
     pub fn open(&mut self, d: u32, pass: u32) {
+        self.open_why(d, pass, O_VALUE);
+    }
+
+    // As `open`, for reason `why` (`O_*`).
+    pub fn open_why(&mut self, d: u32, pass: u32, why: u8) {
         self.op_d.push(d);
         self.op_pass.push(pass);
+        self.op_why.push(why);
     }
 
     // Whether the last check (`last_pass`, per decl) of a body left such a value: the run's
     // diagnostics may be short of stage0's whatever else the body reports (`OPEN_REFUSAL`).
     pub fn any_open(&self, last_pass: &[u32]) -> bool {
+        return self.open_reasons(last_pass) != 0;
+    }
+
+    // The reasons (`O_*` bits) the last checks are open for.
+    pub fn open_reasons(&self, last_pass: &[u32]) -> u8 {
+        let mut o: u8 = 0;
         for i in 0..self.op_d.len() {
-            if self.op_pass.as_slice()[i] == last_pass[self.op_d.as_slice()[i] as usize] { return true; }
+            if self.op_pass.as_slice()[i] == last_pass[self.op_d.as_slice()[i] as usize] { o = o | self.op_why.as_slice()[i]; }
         }
-        return false;
+        return o;
     }
 
     // Check pass of body d met a form where stage0 may report a code this stage does not.

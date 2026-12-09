@@ -211,8 +211,9 @@ impl tc_rows.Typeck {
     // step (E0901 `unsatisfied`, E1407, E1410, E0910) or a view to a param without `view`
     // (E0412, E0414): a binding a bound of which does not hold in the body's environment (a
     // question not answered yet: the body is checked again; in the last round it stays marked),
-    // or a type that may be a view for a param without `view` but at a step `flat_bounds` reports
-    // a decided view at (E0414; that param's bounds are not asked, as stage0 does not).
+    // or a type that may be a view for a param without `view` (the check open, `O_VIEW_ARG`) but
+    // a decided view at a step `flat_bounds` reports it at (E0414; that param's bounds are not
+    // asked, as stage0 does not).
     fn silent_bounds(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, r: usize) -> bool {
         let k = self.fx.kind.as_slice()[r];
         let b = self.fx.blo.as_slice()[r];
@@ -269,7 +270,13 @@ impl tc_rows.Typeck {
                 if v == NONE || v == ERR || v == UNK || v & 0xc000_0000 == 0x4000_0000 { continue; }
                 if !sg.cx.gens.is_view.as_slice()[gp] {
                     let w = self.view_of(sg, ds, v);
-                    if w == VW_OPEN || (w == VW_YES && !tc_facts.view_step(k, consteval.tk(t, self.fx.tok.as_slice()[r]))) { return true; }
+                    // not decided, or a view at a step `flat_bounds` does not word: stage0 may
+                    // report E0414 there, the check is open
+                    let worded = w == VW_YES && tc_facts.view_step(k, consteval.tk(t, self.fx.tok.as_slice()[r]));
+                    if w == VW_OPEN || (w == VW_YES && !worded) {
+                        self.fx.open_why(self.cur_d, self.pass, tc_facts.O_VIEW_ARG);
+                        return true;
+                    }
                     if w == VW_YES { continue; }
                 }
                 let env = self.tq.env_of(sg, self.sc);
@@ -285,9 +292,11 @@ impl tc_rows.Typeck {
         return wait;
     }
 
-    // Whether a value of type v is a view (`VW_YES`: it holds a reference, a fn value, a view
-    // struct or enum, or a generic param of the body's with `view`, at any depth), is not
-    // (`VW_NO`), or holds a type this does not take apart (`VW_OPEN`).
+    // Whether stage0's view rule finds a value of type v a view, as `sigs.is_view_in` decides it
+    // (`VW_YES`: it holds a reference, a fn type, a view struct or enum, or a generic param of the
+    // body's with `view`, at any depth, not through a raw pointer, `Self` as the impl's self
+    // type; `VW_NO`), or this stage cannot say (`VW_OPEN`: a part not decided, or a view holding
+    // `Self`, which `flat_bounds` does not word). A type holding the error type is `VW_NO`: stage0 checks no rule of such an argument.
     pub fn view_of(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> u8 {
         let tab = &sg.cx.tab;
         // each distinct type once: components are shared, so a type of n distinct parts may
@@ -296,48 +305,43 @@ impl tc_rows.Typeck {
         let mut st = vec.Vec::<u32>.new();
         let mut kids = vec.Vec::<u32>.new();
         let mut yes = false;
+        let mut open = false;
+        let mut slf = false;
         st.push(v);
         while st.len() > 0 {
             let x = st.as_slice()[st.len() - 1];
             st.truncate(st.len() - 1);
-            if x == NONE || x == ERR || x == UNK { return VW_OPEN; }
-            if seen.get(x as u64) != NONE { continue; }
+            if x == ERR { return VW_NO; }
+            if x == NONE || x == UNK {
+                open = true;
+                continue;
+            }
+            if tc_rows.is_lit(x) || seen.get(x as u64) != NONE { continue; }
             let _ = seen.insert(x as u64, 0);
             let tag = tab.tag_of(x);
-            if tag == types.TK_SELF { return VW_OPEN; }
-            if tag == types.TK_REF || tag == types.TK_FN {
-                // a view; its parts are still walked for one not taken apart
-                yes = true;
-                tab.kids(x, &mut kids);
-                st.extend_from_slice(kids.as_slice());
-                continue;
-            }
-            if tag == types.TK_PARAM {
-                let gp = self.sc.row(tab.a_of(x));
-                if gp == NONE { return VW_OPEN; }
-                if sg.cx.gens.is_view.as_slice()[gp as usize] { yes = true; }
-                continue;
-            }
-            if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
-                st.push(tab.a_of(x));
-                continue;
-            }
-            if tag == types.TK_TUPLE {
-                st.extend_from_slice(tab.x(x));
-                continue;
-            }
-            if tag == types.TK_ADT {
-                if ds.flags.as_slice()[tab.a_of(x) as usize] & decls.F_VIEW != 0 { yes = true; }
-                let xs = tab.x(x);
-                let mut j: usize = 0;
-                while j + 2 < xs.len() {
-                    if xs[j] == types.GA_TYPE { st.push(xs[j + 1]); }
-                    j = j + 3;
+            if tag == types.TK_SELF {
+                // the impl's self type (none known: not decided)
+                slf = true;
+                let st0 = self.sc.self_ty;
+                if st0 == NONE || st0 == ERR {
+                    open = true;
+                } else {
+                    st.push(st0);
                 }
                 continue;
             }
-            if tag != types.TK_INT && tag != types.TK_FLOAT && tag != types.TK_BOOL && tag != types.TK_CHAR && tag != types.TK_STR && tag != types.TK_PTR && tag != types.TK_VECTOR && tag != types.TK_MASK && tag != types.TK_NEVER { return VW_OPEN; }
+            if tag == types.TK_PTR { continue; }
+            if tag == types.TK_REF || tag == types.TK_FN { yes = true; }
+            if tag == types.TK_PARAM {
+                let gp = self.sc.row(tab.a_of(x));
+                if gp != NONE && sg.cx.gens.is_view.as_slice()[gp as usize] { yes = true; }
+                continue;
+            }
+            if tag == types.TK_ADT && ds.flags.as_slice()[tab.a_of(x) as usize] & decls.F_VIEW != 0 { yes = true; }
+            tab.kids(x, &mut kids);
+            st.extend_from_slice(kids.as_slice());
         }
+        if open || (yes && slf) { return VW_OPEN; }
         return if yes then VW_YES else VW_NO;
     }
 }

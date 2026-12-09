@@ -11,6 +11,7 @@ import diag_tc;
 import dump;
 import kinds;
 import sigs;
+import tc_facts;
 import tc_rows;
 import test_kit;
 import text;
@@ -763,6 +764,49 @@ test fn view_refused_loop_source() {
     let m = messages(&d);
     debug.assert(d.len() == 1 && occurrences(m.as_slice(), "`&u32` is a view, but parameter `T` of `main.It` has no `view` bound\n") == 1, "E0414 alone");
     debug.assert(d.start.as_slice()[0] == pos(src, "it { }"), "at the source");
+}
+
+// An impl matched at a level holding a view whose `Copy` bound fails on a part no impl the `view`
+// rule refuses decides (a struct without views): stage0's answer with views allowed is the same,
+// so the call is E0208, not open.
+test fn view_level_copy_bound_fails() {
+    let (d, tc) = check("struct S<T: view> { v: T }\nimpl<T: Copy> S<T> {\n    fn m(&self) -> u32 { return 0; }\n}\nstruct NC { n: u32 }\nfn f(b: S<(&u32, NC)>) -> u32 {\n    return b.m();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    debug.assert(d.len() == 1 && occurrences(m.as_slice(), "no method or field `m` on type `S<(&u32, NC)>`\n") == 1, "E0208");
+    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+}
+
+// The same bound behind a raw pointer: the level holds no view, the impl's argument does; E0208.
+test fn pointer_level_bound_fails() {
+    let (d, tc) = check("struct S<T> { p: T }\nimpl<T: Copy> S<*const T> {\n    fn m(&self) -> u32 { return 0; }\n}\nstruct NC { n: u32 }\nfn f(s: S<*const (&u32, NC)>) -> u32 {\n    return s.m();\n}\nfn main() {}\n");
+    let m = messages(&d);
+    debug.assert(d.len() == 1 && occurrences(m.as_slice(), "no method or field `m` on type `S<*const (&u32, NC)>`\n") == 1, "E0208");
+    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
+}
+
+// A bound another impl the `view` rule refuses may answer (stage0 asks it with views allowed
+// inside): the method call and a `for` source are open checks, with no row.
+const NESTED: &str = "trait Show {\n    fn show(&self) -> u32;\n}\nstruct B<U: view> { u: U }\nimpl<U> Show for B<U> {\n    fn show(&self) -> u32 { return 0; }\n}\nstruct S<T: view> { v: T }\nimpl<T: Show> S<T> {\n    fn m(&self) -> u32 { return 0; }\n    fn next(&mut self) -> Option<u32> { return Option.None; }\n}\n";
+
+test fn nested_view_bound_is_open() {
+    let mut src = string.String.from_str(NESTED);
+    src.push_str("fn f(s: &S<B<&u32>>) -> u32 {\n    return s.m();\n}\nfn main() {}\n");
+    let (d, tc) = check(src.as_str());
+    debug.assert(d.len() == 0 && tc.fx.open_reasons(tc.last_pass.as_slice()) == tc_facts.O_LOOKUP, "method call: open, no row");
+}
+
+test fn nested_view_bound_loop_is_open() {
+    let mut src = string.String.from_str(NESTED);
+    src.push_str("fn f(s: S<B<&u32>>) {\n    for x in s { }\n}\nfn main() {}\n");
+    let (d, tc) = check(src.as_str());
+    debug.assert(d.len() == 0 && tc.fx.open_reasons(tc.last_pass.as_slice()) == tc_facts.O_LOOKUP, "`for` source: open, no row");
+}
+
+// `self` bound to a param without `view` is typed as the impl's self type: `&P` is a view (its
+// E0414 is `flat_bounds`'s, the check decided), `P` of a struct without views is none.
+test fn self_binding_is_decided() {
+    let (_, tc) = check("fn keep<T>(x: T) -> u32 { return 0; }\nstruct P { n: u32 }\nimpl P {\n    fn d(&self) -> u32 { return keep(self); }\n    fn e(self) -> u32 { return keep(self); }\n}\nfn main() {}\n");
+    debug.assert(tc.fx.open_reasons(tc.last_pass.as_slice()) == 0, "decided");
 }
 
 // An impl whose trait path names no trait (an unknown name, a struct, a trait given arguments it
