@@ -224,11 +224,11 @@ export STAVE_STD_DIR="$ROOT"
 # type form is in S1_E0005T.
 TYPES_EXACT_MIN=1284
 TYPES_UNKNOWN_PPM=3
-MIR_EXACT_MIN=1297
-MIR_UNKNOWN_PPM=4
+MIR_EXACT_MIN=1299
+MIR_UNKNOWN_PPM=3
 MIR_RUNS_UNKNOWN_PPM=0
-FLOW_EXACT_MIN=1305
-BORROW_EXACT_MIN=1309
+FLOW_EXACT_MIN=1308
+BORROW_EXACT_MIN=1312
 LIR_UNMATCHED_PPM=0
 LIR_EQUAL_MIN=85461
 LIR_A64_UNMATCHED_PPM=0
@@ -246,7 +246,7 @@ E0702_MATCH_MIN=38
 E0904_MATCH_MIN=71
 E0005T_MATCH_MIN=14
 STATS_EXACT_MIN=8
-EFFECTS_EXACT_MIN=1234
+EFFECTS_EXACT_MIN=1235
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
