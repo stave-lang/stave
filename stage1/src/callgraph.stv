@@ -181,6 +181,9 @@ pub struct Graph {
     pub whole: bool,
     // the first reason `whole` is false (`W_*`)
     pub why: u8,
+    // a reason `whole` is false that no open node shows: an edge may lack anywhere (else each
+    // edge that lacks leaves an open node, and what reaches no open node has all its edges)
+    pub unplaced: bool,
     pub truncated: bool,
     // a call of a live body has no edge to its callee (`W_CALL`): the effects of what reaches it
     // are not known, whatever else made the graph not whole
@@ -259,6 +262,7 @@ impl Graph {
             x86: x86,
             whole: true,
             why: W_NONE,
+            unplaced: false,
             truncated: false,
             unresolved: false,
             capped: false,
@@ -272,6 +276,12 @@ impl Graph {
 
     // No answer holds for the program, for reason w.
     fn unknown(&mut self, w: u8) {
+        self.unknown_open(w);
+        self.unplaced = true;
+    }
+
+    // `unknown`, for a reason an open node shows: the node whose edges it leaves out is open.
+    fn unknown_open(&mut self, w: u8) {
         if self.whole { self.why = w; }
         self.whole = false;
         if w == W_CALL { self.unresolved = true; }
@@ -959,12 +969,19 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         let (tall, _) = sg.cx.tab.heights(HEIGHT_MAX, &mut hs);
         if tall != NONE || cg_drops.std_hold_depth(ds, sg, &x.ix, &sg.cx.tab) > 3 || part_depth(&x, &sg.cx.tab) > HEIGHT_MAX { g.unknown(W_TALL); }
     }
-    // a user generic type: its instances' fields are not in the table
+    // a user generic type: its instances' fields are not in the table; with the instances' types
+    // made (`whole_builtins`), a field or kind not known is an open glue or owner
     for d in 0..nd {
         let k = ds.kind.as_slice()[d];
         if k != decls.DK_STRUCT && k != decls.DK_ENUM { continue; }
         let (_, own) = x.gens(d as% u32);
-        if own > 0 && x.pkg_kind(d as% u32) == PK_USER { g.unknown(W_GENERIC); }
+        if own > 0 && x.pkg_kind(d as% u32) == PK_USER {
+            if whole_builtins {
+                g.unknown_open(W_GENERIC);
+            } else {
+                g.unknown(W_GENERIC);
+            }
+        }
     }
     // the fn nodes
     for d in 0..nd {

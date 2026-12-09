@@ -46,6 +46,8 @@ struct Run {
     d: diag.Diags,
     // what the recursion answers leave the effect pass (`recursion.FX_*`)
     fx: u8,
+    // a message stage0 may print is not printed: the run is refused
+    short: bool,
     // per node: the name of the struct or enum a glue drops (NONE)
     gname: vec.Vec<u32>,
 }
@@ -90,14 +92,14 @@ fn run_within(main_src: &str, extra: &str, whole: bool, budget: usize) -> Run {
     let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let g = if whole then callgraph.build_all_within(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, budget) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     let mut d = diag.Diags.new();
-    let fx = recursion.check(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
+    let (fx, short) = recursion.check_all(&mut d, &g, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
     let mut gname = vec.Vec::<u32>.new();
     for n in 0..g.nodes() {
         let t = g.gty.as_slice()[n];
         let adt = t != NONE && sg.cx.tab.tag_of(t) == types.TK_ADT;
         gname.push(if adt then o.ds.name.as_slice()[sg.cx.tab.a_of(t) as usize] else NONE);
     }
-    return Run.{ o: o, g: g, d: d, fx: fx, gname: gname };
+    return Run.{ o: o, g: g, d: d, fx: fx, short: short, gname: gname };
 }
 
 impl Run {
@@ -518,6 +520,7 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         unresolved: false,
         capped: false,
         budget: callgraph.NODE_BUDGET,
+        unplaced: false,
     };
     for i in 0..n {
         g.keys.add_node();
@@ -755,6 +758,20 @@ test fn generic_item_values() {
     debug.assert(r.g.whole && r.edge(r.node("d"), r.node("d")) && r.count(1402) == 1, "a fn value of an instance's generic named with its own params: its fn type made, the call through it an edge");
     let s = run_all(GENERIC_ITEM_ARG);
     debug.assert(s.g.whole && s.edge(s.node("ap"), s.node("d")) && s.count(1402) == 1, "passed to another instance: its param's fn type made, the cycle through it found");
+}
+
+const LONE_REC_GENERIC: &str = "struct G<T> {\n    o: T,\n}\nrec fn lone(n: u32) -> u32 {\n    return n;\n}\nfn main() {\n    let p: G<u8> = G.{ o: 1u8 };\n    let r = lone(1);\n}\n";
+
+const REC_THROUGH_GENERIC_DROP: &str = "struct N<T> {\n    v: T,\n}\nimpl<T> Drop for N<T> {\n    fn drop(&mut self) {\n        let k = r(0u32);\n    }\n}\nrec fn r(n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    let x = N.{ v: 1u8 };\n    return n;\n}\nrec fn lone(n: u32) -> u32 {\n    return n;\n}\nfn main() {\n    let k = r(1u32) + lone(1u32);\n}\n";
+
+test fn lone_rec_beside_generic_type() {
+    let r = run_all(LONE_REC_GENERIC);
+    debug.assert(!r.g.whole && !r.g.unplaced && r.count(1411) == 1 && !r.short, "a user generic type leaves open nodes only: a `rec fn` that reaches none is on no cycle (E1411)");
+    let s = run(LONE_REC_GENERIC);
+    debug.assert(s.g.unplaced && s.count(1411) == 0 && s.short, "without the instances' types an edge may lack anywhere: no E1411, the run is short");
+    let u = run_all(REC_THROUGH_GENERIC_DROP);
+    let w = u.messages(1411);
+    debug.assert(!u.g.unplaced && u.count(1411) == 1 && has(&w, "`rec fn main.lone` is on no call cycle"), "a `rec fn` on a cycle through a generic type's drop: no E1411; one on none beside it: E1411");
 }
 
 test fn partial_graph_answers() {
