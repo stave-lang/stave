@@ -112,9 +112,9 @@ fn run_with(main_src: &str, extra: &str, whole: bool, budget: usize, deep: bool)
     let mut deep_short = false;
     if deep {
         let dp = inst_depth.check(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, true);
-        inst_depth.report(&mut d, &dp, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks);
+        if dp.answered() { inst_depth.report(&mut d, &dp, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks); }
         fired = dp.fired();
-        deep_short = dp.unknown;
+        deep_short = !dp.answered();
     }
     let g = if fired then callgraph.Graph.deep(o.ds.decls(), true) else if whole then callgraph.build_all_within(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, budget) else callgraph.build(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk, sizes.as_slice(), aligns.as_slice(), true);
     if deep && g.cut_is_stage0s() { inst_depth.report_cut(&mut d, &g, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks); }
@@ -1205,6 +1205,42 @@ test fn depth_edge() {
     let b = steps(65);
     let s = run_deep(b.as_str(), callgraph.NODE_BUDGET);
     debug.assert(s.count(902) == 1 && s.primary(902, "main.impl.go") == s.o.at(0, "();\n    }\n}\nfn run", 0), "the 65th: E0902 at the trait method's call through the param");
+}
+
+// `go` of `W<T>` calls `go` of T: on a `W` nested k deep, k instances of `go` on one chain.
+// main calls `top` on the one nested `big` deep with an argument calling `go` on the one `small`
+// deep: stage0 reads the argument first, so which chain reaches the 65th instance depends on the
+// order sites are read in.
+fn seen_pair(big: u32, small: u32) -> string.String {
+    let mut s = string.String.new();
+    s.push_str("trait Go {\n    fn go(&self) -> u32;\n}\nimpl Go for u8 {\n    fn go(&self) -> u32 {\n        return 0u32;\n    }\n}\nstruct W<T> {\n    pub v: T,\n}\nimpl<T: Go> Go for W<T> {\n    fn go(&self) -> u32 {\n        return self.v.go() + 1u32;\n    }\n}\nfn top<T: Go>(t: &T, x: u32) -> u32 {\n    return t.go() + x;\n}\nfn wrap<T>(x: T) -> W<T> {\n    return W::<T>.{ v: x };\n}\n");
+    for k in [big, small] {
+        let head = f"fn w{k}() -> ";
+        s.push_str(head.as_str());
+        for _ in 0..k { s.push_str("W<"); }
+        s.push_str("u8");
+        for _ in 0..k { s.push_str(">"); }
+        s.push_str(" {\n    return ");
+        for _ in 0..k { s.push_str("wrap("); }
+        s.push_str("1u8");
+        for _ in 0..k { s.push_str(")"); }
+        s.push_str(";\n}\n");
+    }
+    let last = f"fn main() \{\n    let b = w{big}();\n    let s = w{small}();\n    let r = top(&b, s.go());\n\}\n";
+    s.push_str(last.as_str());
+    return s;
+}
+
+test fn depth_order() {
+    let a = seen_pair(70, 35);
+    let r = run_deep(a.as_str(), callgraph.NODE_BUDGET);
+    debug.assert(r.short && r.count(902) == 0, "stage0 reads the argument's chain first and accepts: refused, no E0902");
+    let b = seen_pair(35, 70);
+    let s = run_deep(b.as_str(), callgraph.NODE_BUDGET);
+    debug.assert(s.short && s.count(902) == 0, "stage0 reads the argument's 70 deep chain first and rejects: refused, never accepted");
+    let c = seen_pair(40, 30);
+    let t = run_deep(c.as_str(), callgraph.NODE_BUDGET);
+    debug.assert(!t.short && t.count(902) == 0, "no generic past the depth in all: no order reaches a 65th instance");
 }
 
 // A value of `O<A{k}>`: the glue of each `W` calls its `drop`, whose local makes the next glue:
