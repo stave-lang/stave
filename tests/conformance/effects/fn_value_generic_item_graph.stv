@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+// E1402 on cycles through a fn value of a generic fn named with the instance's own params: the
+// value is the instance's, and a call through it, or through the param it is passed to, is an
+// edge to that instance.
+
+fn d<T: Copy>(x: T, n: u32) -> u32 {
+    let f: fn(T, u32) -> u32 = d::<T>;
+    if n == 0u32 { return 0u32; }
+    return f(x, n - 1u32); //~ ERROR E1402
+}
+
+fn ap<T: Copy>(f: fn(T, u32) -> u32, x: T, n: u32) -> u32 {
+    return f(x, n); //~ ERROR E1402
+}
+
+fn e<T: Copy>(x: T, n: u32) -> u32 {
+    if n == 0u32 { return 0u32; }
+    return ap(e::<T>, x, n - 1u32);
+}
+
+fn main() {
+    let r = d(1u8, 3u32) + e(1u16, 3u32);
+}

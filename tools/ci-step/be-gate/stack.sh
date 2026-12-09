@@ -260,9 +260,11 @@ fi
 #     a whole below emt_min_equal.
 #   The known lists only shrink: a listed job that became equal, a listed job the part does not
 #   compare (a missing root, an unsampled mode), or a list longer than its cap fails.
-# Stage1 exit 2 (a program stage1 does not lower yet) is counted with its reason, exactly
-# emt_unlowered of them; a refusal because the IR verifier rejects the lowered module fails (stage0
-# compiled the program, so nothing a front end checks is missing). Any other status fails.
+# Stage1 exit 2 (a program stage1 does not lower yet) is listed with its reason, and the roots it
+# happens on are counted, exactly emt_unlowered of them (roots, not jobs: which roots get their
+# release jobs depends on the corpus order, so a job count moves when a root is added); a refusal
+# because the IR verifier rejects the lowered module fails (stage0 compiled the program, so nothing
+# a front end checks is missing). Any other status fails.
 # Jobs stage0 refuses (emit.exit 1 or 2) run only for the roots of be-gate/emit-rejects.txt (at most
 # emt_max_rejects): the programs stage0 rejects that stage1 accepts (exit 0: a check stage1's front
 # end lacks) or does not lower (exit 2), each with the set of statuses other than 1 stage1 gives over
@@ -272,7 +274,7 @@ emt_min_compared=1332
 emt_min_gate_equal=1332
 emt_min_equal=0
 emt_min_same_nodes=0
-emt_unlowered=2
+emt_unlowered=1
 emt_release_every=4
 emt_max_rejects=38
 # jobs whose stack section differs from stage0's in `runstack` / `truncated` or in the `nodes`
@@ -381,6 +383,7 @@ emt_gate=$(emt_n GATE)
 emt_both=$(emt_n BOTH)
 emt_cmp=$((emt_eq + emt_stack + emt_gate + emt_both))
 emt_unl=$(emt_n UNLOWERED)
+emt_unl_roots=$(awk '$1 == "UNLOWERED" && !($6 in r) { r[$6] = 1; n++ } END { print n + 0 }' "$stk_dir/emit.txt")
 emt_skip=$(emt_n SKIP)
 emt_samp=$(emt_n SAMPLE)
 emt_oth=$(emt_n OTHER)
@@ -393,7 +396,7 @@ for emt_t in $TARGETS; do
   done
 done
 echo "stage1-be-gate: stack: emit: $emt_eq / $emt_cmp equal; $((emt_eq + emt_stack)) / $emt_cmp equal outside the stack section; $emt_stack differ in the stack section only, $emt_gate outside it only, $emt_both in both; $emt_same with stage0's node count"
-echo "stage1-be-gate: stack: emit: $emt_unl not lowered by stage1 (exit 2), $emt_skip refused by stage0, $emt_samp release jobs not sampled; $((emt_t1 - emt_t0)) s, $emt_cpu_s CPU-s"
+echo "stage1-be-gate: stack: emit: $emt_unl jobs of $emt_unl_roots programs not lowered by stage1 (exit 2), $emt_skip refused by stage0, $emt_samp release jobs not sampled; $((emt_t1 - emt_t0)) s, $emt_cpu_s CPU-s"
 if [ "$emt_unl" != 0 ]; then
   echo "stage1-be-gate: stack: emit: not lowered by stage1, by reason:"
   grep '^UNLOWERED ' "$stk_dir/emit.txt" | sed 's/^[^|]*| //' | sort | uniq -c | sort -rn | head -n 10
@@ -464,8 +467,8 @@ if [ "$emt_vrf" != 0 ]; then
   grep '^UNLOWERED ' "$stk_dir/emit.txt" | grep '| stage1: `lower` is not implemented yet for this program: IR verifier: ' | head -n 30
   fail=1
 fi
-if [ "$emt_unl" != "$emt_unlowered" ]; then
-  echo "stage1-be-gate: stack: emit: $emt_unl programs stage1 does not lower, not the $emt_unlowered expected (emt_unlowered)"
+if [ "$emt_unl_roots" != "$emt_unlowered" ]; then
+  echo "stage1-be-gate: stack: emit: $emt_unl_roots programs stage1 does not lower, not the $emt_unlowered expected (emt_unlowered)"
   grep '^UNLOWERED ' "$stk_dir/emit.txt" | head -n 30
   fail=1
 fi

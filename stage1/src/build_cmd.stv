@@ -803,6 +803,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
             // after the dumps of the checker's tables are taken: the graph may make types
             let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
+            // a graph that cut an instance: no check of it has an answer, and none runs on it
+            if cg.capped { short.add_unsupported(mem.str_bytes(effects_report.refusal_capped(&cg))); }
             let (fx, rec_short) = recursion.check_all(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
             rec_fx = fx;
             // stage0 may report a recursion error this run does not word
@@ -823,9 +825,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
             let target_row = bytes.target_row(target.name.as_bytes());
             let base = sigs.baseline(target.name.as_bytes());
-            if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err {
+            if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err && !cg.capped {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
-                let (st_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP && !cg.capped, cli.effects);
+                let (st_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects);
                 match &sets_fx {
                     Option.Some(sx) => {
                         if cli.effects {
@@ -854,8 +856,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 }
             }
             let after_fx = d.order(ft.rank.as_slice());
-            let mut rank_lost = false;
-            if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx != recursion.FX_STOP && lir_state == lw.S_OK && !d.has_errors(after_fx.as_slice()) && !body_err {
+            let mut rank_lost = ranks.LOST_NONE;
+            if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx != recursion.FX_STOP && lir_state == lw.S_OK && !d.has_errors(after_fx.as_slice()) && !body_err && !cg.capped {
                 match &mut bk_opt {
                     Option.Some(b) => { rank_lost = ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, b, &ek, &m, &dg, x86); }
                     Option.None => {
@@ -867,12 +869,13 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 }
             }
             let after_ranks = d.order(ft.rank.as_slice());
-            // a lock-rank diagnostic left out for a note at a site not known
-            if rank_lost {
-                short.add_unsupported(mem.str_bytes(ranks.UNKNOWN_SITE));
+            // a lock-rank diagnostic left out for a note at a site not known, or every one
+            if rank_lost != ranks.LOST_NONE {
+                let why = if rank_lost == ranks.LOST_SITE then ranks.UNKNOWN_SITE else ranks.BUDGET_CUT;
+                short.add_unsupported(mem.str_bytes(why));
                 if lir_state == lw.S_OK {
                     lir_state = lw.S_REFUSED;
-                    lir_msg.extend_from_slice(mem.str_bytes(ranks.UNKNOWN_SITE));
+                    lir_msg.extend_from_slice(mem.str_bytes(why));
                 }
             }
             // a call with no edge to its callee: the deny, contract, and recursion checks read a
@@ -887,7 +890,6 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
             // a graph that cut an instance: no deny, contract, or recursion answer
             if cg.capped {
-                short.add_unsupported(mem.str_bytes(effects_report.refusal_capped(&cg)));
                 if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
                     lir_state = lw.S_REFUSED;
                     lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_capped(&cg)));

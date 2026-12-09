@@ -33,7 +33,6 @@ pub const NONE: u32 = idx.NONE;
 pub const UNK: u32 = tc_rows.UNK;
 pub const ERR: u32 = types.ERR;
 
-pub const NODE_BUDGET: usize = 1048576;
 pub const CHAIN_LIMIT: u32 = 256;
 pub const SPEC_LIMIT: u32 = 16;
 pub const TABLE_BIT: u32 = 0x8000_0000;
@@ -301,7 +300,13 @@ pub fn get_node(s: &mut State, ix: &inst.In, decl: u32, cargs: &[u32], sp_arg: &
     }
     let ex2 = find_spec_in(&s.ag, &s.ss, &s.smap, s.snext.as_slice(), decl, cargs, sp);
     if ex2 != NONE { return ex2; }
-    if s.ag.nodes() >= NODE_BUDGET || (cargs.len() > 0 && chain_cnt(s, src, decl) >= CHAIN_LIMIT) { return NONE; }
+    // the call graph's node budget (`Graph.budget`) bounds this graph too; a cut there leaves the
+    // rank check without an answer (`Graph.capped`)
+    if s.ag.nodes() >= s.ag.budget {
+        s.ag.capped = true;
+        return NONE;
+    }
+    if cargs.len() > 0 && chain_cnt(s, src, decl) >= CHAIN_LIMIT { return NONE; }
     let mut pbinds = vec.Vec::<u32>.new();
     let it = ix.ds.item.as_slice()[decl as usize];
     let nd = ix.ds.node.as_slice()[decl as usize];
@@ -392,7 +397,10 @@ pub fn table_for(s: &mut State, tab: &mut types.Table, t: u32) -> u32 {
 pub fn glue_node(s: &mut State, ty: u32, src: u32, site: u32) -> u32 {
     let was = s.glue_of.get(ty as u64);
     if was != NONE { return was; }
-    if s.ag.nodes() >= NODE_BUDGET { return NONE; }
+    if s.ag.nodes() >= s.ag.budget {
+        s.ag.capped = true;
+        return NONE;
+    }
     let id = push_node(s, NONE, site, callgraph.NK_GLUE, NONE, ty, src, false, &EMPTY_U32, NONE, &EMPTY_U32);
     let _ = s.glue_of.insert(ty as u64, id);
     let _ = s.gsite.insert(ty as u64, site);
