@@ -209,16 +209,16 @@ export STAVE_STD_DIR="$ROOT"
 # whole as the bracket depth form (the item cut) and the expression form (the body checker); its
 # type form is in S1_E0005T.
 TYPES_EXACT_MIN=1282
-TYPES_UNKNOWN_PPM=4
-MIR_EXACT_MIN=1226
-MIR_UNKNOWN_PPM=8
+TYPES_UNKNOWN_PPM=3
+MIR_EXACT_MIN=1241
+MIR_UNKNOWN_PPM=6
 MIR_RUNS_UNKNOWN_PPM=0
-FLOW_EXACT_MIN=1242
-BORROW_EXACT_MIN=1248
-LIR_UNMATCHED_PPM=12000
-LIR_EQUAL_MIN=84985
+FLOW_EXACT_MIN=1255
+BORROW_EXACT_MIN=1260
+LIR_UNMATCHED_PPM=48
+LIR_EQUAL_MIN=85037
 LIR_A64_UNMATCHED_PPM=0
-LIR_A64_EQUAL_MIN=9425
+LIR_A64_EQUAL_MIN=9443
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
@@ -226,13 +226,13 @@ LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
 REC_MATCH_MIN=44
 REC_REFUSED_MAX=7
-SHIFT_MATCH_MIN=4
+SHIFT_MATCH_MIN=6
 MEMBER_MATCH_MIN=93
 E0702_MATCH_MIN=38
-E0904_MATCH_MIN=59
+E0904_MATCH_MIN=71
 E0005T_MATCH_MIN=14
 STATS_EXACT_MIN=8
-EFFECTS_EXACT_MIN=1174
+EFFECTS_EXACT_MIN=1184
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
@@ -241,7 +241,7 @@ WCALL_LINE='stage1: not supported: the call graph is not whole: a call whose cal
 LIMIT_REFUSED_MAX=3
 LIMIT_LINE="stage1: not supported: the call graph is not whole: an instance past stage0's instantiation limits"
 EFFECTS_REFUSED_MAX=43
-E0910_MATCH_MIN=5
+E0910_MATCH_MIN=6
 E0901_MATCH_MIN=31
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_SHIFT='^\{"kind":"diagnostic","code":"E0205"'
