@@ -52,8 +52,8 @@ fn every_table_code_has_an_entry() {
 fn generated_files_are_current_and_deterministic() {
     let r = root();
     let reg = load(&r).unwrap_or_else(|e| panic!("{e}"));
-    let a = generate(&reg);
-    let b = generate(&load(&r).unwrap_or_else(|e| panic!("{e}")));
+    let a = generate(&r, &reg).unwrap();
+    let b = generate(&r, &load(&r).unwrap_or_else(|e| panic!("{e}"))).unwrap();
     assert_eq!(a, b);
     for (rel, content) in &a {
         let on_disk = std::fs::read_to_string(r.join(rel)).unwrap_or_default();
@@ -70,7 +70,7 @@ fn generated_files_are_current_and_deterministic() {
 #[test]
 fn stave_table_is_const_items_only() {
     let reg = load(&root()).unwrap_or_else(|e| panic!("{e}"));
-    let stave = &generate(&reg)[1].1;
+    let stave = &generate(&root(), &reg).unwrap()[1].1;
     let mut in_array = false;
     for line in stave.lines() {
         let t = line.trim();
