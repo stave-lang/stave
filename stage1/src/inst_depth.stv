@@ -22,6 +22,7 @@ import callgraph;
 import decls;
 import diag;
 import files;
+import generated.terminals;
 import inst;
 import intern;
 import items;
@@ -68,12 +69,27 @@ pub struct Deep {
     pub decl: vec.Vec<u32>,
     // a chain stage0 may follow and this check does not: no E0902 found is not an answer
     pub unknown: bool,
+    // a body the walk read has a site inside another site's arguments, operands, or loop head:
+    // stage0 reads it first, this walk in token order, and the shared `seen` set makes the
+    // answer depend on that order
+    pub nested: bool,
+    // the walk stopped at its budget of instances, or a generic has more instances than the
+    // depth: which chain reaches an instance first may decide the answer
+    pub crowded: bool,
 }
 
 impl Deep {
     // Whether the check found an instance past the depth: stage0 builds no call graph then.
     pub fn fired(&self) -> bool {
         return self.tok.len() > 0;
+    }
+
+    // Whether the answer (E0902s found, or none) is stage0's: no chain left unfollowed, and the
+    // order sites are read in decides nothing (no nested site, or every generic within the depth
+    // in all and none found: then no order reaches a 65th instance).
+    pub fn answered(&self) -> bool {
+        if self.unknown { return false; }
+        return !self.nested || (!self.crowded && !self.fired());
     }
 }
 
@@ -130,17 +146,21 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
     let ops = tc.tq.tr.lang.ops.as_slice();
     let nd = ds.decls();
     let (rlo, rows) = callgraph.rows_by_decl(&tc.fx, nd);
-    let mut out = Deep.{ tok: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), unknown: false };
+    let mut out = Deep.{ tok: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), unknown: false, nested: false, crowded: false };
     let mut seen = inst.Keys.new(nd);
     let mut seen_decl = vec.Vec::<u32>.new();
     let mut on_chain = col.filled(nd, 0u32);
     let mut reported = col.filled(nd, false);
+    // per decl: two of its instances were on one chain at once
+    let mut recur = col.filled(nd, false);
     // the frames of the current chain: decl, next row (an index into rows), end of its rows,
     // and where its arguments start in args
     let mut f_decl = vec.Vec::<u32>.new();
     let mut f_next = vec.Vec::<u32>.new();
     let mut f_hi = vec.Vec::<u32>.new();
     let mut f_alo = vec.Vec::<u32>.new();
+    // per frame: the last token of the sites read so far that enclose later rows (NONE: none)
+    let mut f_end = vec.Vec::<u32>.new();
     let mut args = vec.Vec::<u32>.new();
     let mut w = vec.Vec::<u32>.new();
     for root in 0..nd {
@@ -156,6 +176,7 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
         f_next.push(rlo.as_slice()[root]);
         f_hi.push(rlo.as_slice()[root + 1]);
         f_alo.push(0);
+        f_end.push(NONE);
         // the frame whose arguments `st` has entered
         let mut entered = NONE;
         while f_decl.len() > 0 {
@@ -173,6 +194,7 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
                 f_next.truncate(top);
                 f_hi.truncate(top);
                 f_alo.truncate(top);
+                f_end.truncate(top);
                 entered = NONE;
                 continue;
             }
@@ -184,11 +206,23 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
             let r = rows.as_slice()[q as usize] as usize;
             let (s, c) = site(&ix, tab, &mut st, ops, r);
             if s == S_UNKNOWN && user { out.unknown = true; }
+            // a built-in root's instances are of built-in generics and types: the order its sites are
+            // read in moves no chain of a user type
+            if user && (s == S_UNKNOWN || (s == S_INST && st.cargs.len() > 0)) {
+                let tok = tc.fx.tok.as_slice()[r];
+                let e = f_end.as_slice()[top];
+                if e != NONE && tok <= e { out.nested = true; }
+                let m = reach(&ix, tc.fx.kind.as_slice()[r], tok);
+                if m != NONE && (e == NONE || m > e) { f_end.as_mut_slice()[top] = m; }
+            }
             if s != S_INST || st.cargs.len() == 0 { continue; }
             let cb = body_state(sg, ds, tree, tc, c, x86);
             if cb == BODY_UNKNOWN && user { out.unknown = true; }
             if cb != BODY_OK { continue; }
-            if seen_decl.len() >= INST_BUDGET { return out; }
+            if seen_decl.len() >= INST_BUDGET {
+                out.crowded = true;
+                return out;
+            }
             w.clear();
             w.extend_from_slice(st.cargs.as_slice());
             if seen.find(seen_decl.as_slice(), c, w.as_slice()) != NONE { continue; }
@@ -206,14 +240,32 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
                 continue;
             }
             on_chain.as_mut_slice()[c as usize] = n + 1;
+            if n > 0 { recur.as_mut_slice()[c as usize] = true; }
             f_decl.push(c);
             f_next.push(rlo.as_slice()[c as usize]);
             f_hi.push(rlo.as_slice()[c as usize + 1]);
             f_alo.push(args.len() as% u32);
+            f_end.push(NONE);
             args.extend_from_slice(w.as_slice());
         }
     }
+    // a generic that never nests in itself here (a leaf such as a container's method made for many
+    // types) gets no longer chain in another order unless the sites that would nest it are each
+    // read after their callee's own instance: left to the walk in stage0's order
+    for c in 0..nd {
+        if recur.as_slice()[c] && seen.count_of(c as% u32) > INST_DEPTH { out.crowded = true; }
+    }
     return out;
+}
+
+// The last token of what follows site row r (kind k, at tok) and stage0 checks before it: a
+// call's or method call's arguments up to its `)`; a method without its `(` next, a user
+// operator, or a `for` loop's `next` (right operand, loop head): every later token. NONE: none.
+fn reach(ix: &inst.In, k: u8, tok: u32) -> u32 {
+    if (k == tc_facts.T_FN || k == tc_facts.T_TRAIT) && ix.tk(tok) == terminals.T_L_PAREN { return ix.mate(tok); }
+    if k == tc_facts.T_METHOD && ix.tk(tok + 1) == terminals.T_L_PAREN { return ix.mate(tok + 1); }
+    if k == tc_facts.T_METHOD || k == tc_facts.T_OP || k == tc_facts.T_NEXT { return NONE - 1; }
+    return NONE;
 }
 
 // What target row r of the body being read asks for (`S_*`), with its callee: a fn or method
