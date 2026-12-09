@@ -167,6 +167,12 @@ impl tc_rows.Typeck {
             if value && init && fnvalue.first(sg, ds, &self.tq.tr.lang, c, false) != fnvalue.NV_NONE { return true; }
             if sg.feats.as_slice()[ci] & ~self.proven != 0 { return true; }
             if fnvalue.is_drop_method(ds, self.tq.tr.lang.drop, c) { return true; }
+            // a private method of another module: E0106 is the initializer's error, after the check
+            if init && ds.kind.as_slice()[ci] == decls.DK_METHOD && ds.parent.as_slice()[ci] != NONE {
+                let tr = ds.impl_trait.as_slice()[ds.parent.as_slice()[ci] as usize];
+                let o = if tr == NONE then ci else tr as usize;
+                if ds.flags.as_slice()[o] & decls.F_PUB == 0 && ds.module.as_slice()[o] != self.module { return true; }
+            }
         }
         return hit;
     }
