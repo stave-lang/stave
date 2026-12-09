@@ -249,11 +249,11 @@ EFFECTS_EXACT_MIN=1202
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
 WCALL_REFUSED_MAX=1
-WCALL_LINE='stage1: `lower` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved'
+WCALL_LINE='stage1: `typeck` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved'
 LIMIT_REFUSED_MAX=3
 INH_REFUSED_MAX=12
 INH_LINE="stage1: \`inherited\` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic"
-LIMIT_LINE="stage1: \`lower\` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits"
+LIMIT_LINE="stage1: \`typeck\` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits"
 EFFECTS_REFUSED_MAX=42
 E0910_MATCH_MIN=6
 E0901_MATCH_MIN=31
