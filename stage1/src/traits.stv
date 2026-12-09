@@ -5,7 +5,7 @@
 // ignores the environment, so it is one goal for every body.
 //
 // Data:
-// - `Lang`: the compiler-known traits and types (fixed paths of the built-in packages).
+// - `Lang`: the compiler-known traits, types, and fns (fixed paths of the built-in packages).
 // - `Impls`: per impl decl its trait (NONE: inherent, or an unresolved trait) and the head of its
 //   self type; the impl lines in dump order (trait, head, item); per trait (by D) its impls in
 //   item order, the order impl selection tries them.
@@ -68,6 +68,10 @@ pub struct Lang {
     pub guard: u32,
     pub display: u32,
     pub ops: vec.Vec<u32>,
+    // `std.thread.join`, `par_for`, `par_for_mut`: their calls check their closure arguments
+    pub thread_join: u32,
+    pub par_for: u32,
+    pub par_for_mut: u32,
 }
 
 fn known(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, m: &str, name: &[u8]) -> u32 {
@@ -96,6 +100,9 @@ pub fn lang_items(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, n
         guard: known(fl, md, ds, nm, "std.sync", mem.str_bytes("MutexGuard")),
         display: known(fl, md, ds, nm, "std.core", mem.str_bytes("Display")),
         ops: ops,
+        thread_join: known(fl, md, ds, nm, "std.thread", mem.str_bytes("join")),
+        par_for: known(fl, md, ds, nm, "std.thread", mem.str_bytes("par_for")),
+        par_for_mut: known(fl, md, ds, nm, "std.thread", mem.str_bytes("par_for_mut")),
     };
 }
 
