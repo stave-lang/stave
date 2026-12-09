@@ -63,6 +63,7 @@ import resolve;
 import sigs;
 import source;
 import stmts;
+import tc_facts;
 import tc_rows;
 import tc_traits;
 import testgen;
@@ -870,6 +871,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut sig_gap = false;
     // a contract clause without an answer (`clauses.check`)
     let mut clause_open = false;
+    // a value the checker left undecided where stage0 reports (`tc_facts.Facts.open`)
+    let mut value_open = false;
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
@@ -883,6 +886,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         let (gap, open) = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, target.name.as_bytes());
         sig_gap = gap;
         clause_open = open;
+        value_open = c.fx.any_open(c.last_pass.as_slice());
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         stats.mark(dump_stats.S_TYPECK, &mut clock, dump_stats.bodies(&sg, &ds, &tree, x86));
@@ -926,6 +930,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut short = Short.new();
     if clause_open {
         short.add("typeck", mem.str_bytes(clauses.REFUSAL));
+    }
+    if value_open {
+        short.add("typeck", mem.str_bytes(tc_facts.OPEN_REFUSAL));
     }
     let mut has_elf = false;
     let mut elf_bytes = vec.Vec::<u8>.new();

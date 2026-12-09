@@ -3,7 +3,7 @@
 // auto-derefs, variant and field positions, values after the step), the bindings kept per body
 // across bodies and rounds, the coercion at each site with its wanted type, binding modes and
 // or-pattern bindings, `for` loop kinds with their `next`, f-string holes (E0006 for one that
-// names no value), and body flags.
+// names no value), body flags, and the open checks (a method value with a param not bound).
 import decls;
 import diag;
 import diag_tc;
@@ -525,4 +525,16 @@ test fn unknown_and_duplicates() {
     let (lo3, hi3) = f.at(12);
     debug.assert(hi3 == lo3 + 2, "the holes of an f-string: one row each");
     debug.assert(tc_facts.for_kind(&types.Table.new(), types.ERR, false, false, tc_facts.NONE) == tc_facts.FK_NONE, "no source: no kind");
+}
+
+const ASSOC_VALUES: &str = "struct S {\n    n: u32,\n}\nimpl S {\n    pub fn h<T>(x: T) -> T {\n        return x;\n    }\n}\nfn f() {\n    let c: fn(u32) -> u32 = S.h;\n    let z: u32 = true;\n}\nfn main() {}\n";
+
+// A method named through its type made a value with its own param not bound: stage0 keeps the
+// param in the fn type, this stage leaves the value undecided, and the check is open whatever
+// else the body reports; bound by its written arguments, it is decided.
+test fn assoc_value_unbound_is_open() {
+    let (_, _, tc) = check(ASSOC_VALUES);
+    debug.assert(tc.fx.any_open(tc.last_pass.as_slice()), "an own param not bound: open, next to another error");
+    let (_, _, tb) = check("struct S {\n    n: u32,\n}\nimpl S {\n    pub fn h<T>(x: T) -> T {\n        return x;\n    }\n}\nfn f() {\n    let c: fn(u32) -> u32 = S.h::<u32>;\n    let z: u32 = true;\n}\nfn main() {}\n");
+    debug.assert(!tb.fx.any_open(tb.last_pass.as_slice()), "bound by its written arguments: decided");
 }
