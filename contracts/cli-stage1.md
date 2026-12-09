@@ -66,10 +66,14 @@ call graph specializes on fn values once), order, text, and JSON form. `--compil
 is read as for stage0 and changes nothing. With error diagnostics before the effect pass they go
 to stderr and stdout stays empty (exit 1); deny-clause violations (E1401, E1403) and later errors
 follow the report on stderr (exit 1). A report stage1 cannot give (a call graph that is not whole:
-a user generic type, impl, or method, a call whose callee it does not resolve, ...; a call cycle
-stage0 may reject that the recursion checks do not word) is refused: nothing on stdout,
-`stage1: not supported: REASON` on stderr after any error diagnostics, exit 2 (the recursion
-refusal line of `stage1 build|check` for such a cycle), or exit 1 when there are errors. Bad arguments, a missing or invalid root or library path,
+a user generic type, impl, or method, ...) is refused: nothing on stdout, `stage1: not supported:
+REASON` on stderr after any error diagnostics, exit 2, or exit 1 when there are errors. A run whose
+diagnostics may be short of stage0's (a call cycle stage0 may reject that the recursion checks do
+not word, a call whose callee it does not resolve, a graph cut, ...) is refused as `stage1
+build|check` refuses it: its first reason's line after any error diagnostics, exit 2 with or
+without errors. A possibly missing warning (E1411) is such a reason only next to an error: like
+stage0's, `effects` prints warnings only then. A refused run (exit 2 or 3) prints no report on
+stdout, whatever the reason. Bad arguments, a missing or invalid root or library path,
 and a program stage1 cannot check yet exit 2; messages start `stage1:` where stage0's start
 `stave:`; internal errors exit 3. `-h`/`--help` prints a usage line and exits 0.
 
@@ -173,7 +177,10 @@ for. Where stage0 surely reports one (a decided cycle, or one holding a closure,
 or a user fn not marked `rec fn`) no effect or contract code is reported and the rank check does
 not run; either way, without errors, the program is refused, never accepted (exit 2,
 `` stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject,
-without its diagnostic ``). Lock-rank checks (`ranks`) run before full lowering
+without its diagnostic ``). Where E1411 (a `rec fn`, generic or not, on no call cycle) may be due
+and the recursion checks do not word it, the program is refused too (exit 2, `` stage1:
+`recursion` is not implemented yet for this program: a `rec fn` stage0 may warn is on no call
+cycle, without its warning ``). Lock-rank checks (`ranks`) run before full lowering
 (`lw.lower_mode`, omitting unreachable `own` roots under `--release`) so semantic errors always win
 over unsupported lowering refusals. Any body ending in `mir.S_INTERNAL` exits 3 unconditionally;
 without prior user errors, `mir.S_UNSUPPORTED` (on `check` or `build`) or `mir.S_UNKNOWN` (on

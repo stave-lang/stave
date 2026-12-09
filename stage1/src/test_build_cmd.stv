@@ -606,6 +606,38 @@ fn without_path(b: &[u8]) -> vec.Vec<u8> {
     return out;
 }
 
+test fn a_short_run_with_errors_is_refused_by_check_and_effects() {
+    // a type error beside a recursion reason, and beside a graph cut at stage0's limits: each
+    // command prints the errors, then the first reason, and exits 2
+    let rec_src = "struct W<T> {\n    v: T,\n}\nfn walk(n: u32) -> u32 {\n    let w = W::<u32>.{ v: n };\n    if n == 0u32 { return 0u32; }\n    return walk(n -% 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let x = walk(3u32);\n}\n";
+    let rec_line = "stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
+    let cut_src = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
+    let cut_line = "stage1: not supported: the call graph is not whole: an instance past stage0's instantiation limits\n";
+    for k in 0u32..4u32 {
+        let (src, line) = if k < 2u32 then (rec_src, rec_line) else (cut_src, cut_line);
+        let r = run_disk(src, k % 2u32 == 1u32);
+        let err = r.err.as_slice();
+        debug.assert(r.code == fmt_cmd.EXIT_USAGE && r.effects.is_none(), "refused: exit 2, no report");
+        debug.assert(end_of(err, "error[E0201]") <= err.len() && text.ends_with(err, mem.str_bytes(line)), "the error printed, the reason said after it");
+    }
+}
+
+test fn a_possibly_missing_warning_refuses_only_where_stage0_prints_it() {
+    // a `rec fn` on no cycle that reaches an open node (the f-string's formatting): its E1411 is
+    // not worded. `check` refuses; `effects` prints warnings only next to an error, so without one
+    // it reports as stage0 does, and with one it refuses with no report
+    let src = "import std.io;\nrec fn lone(n: u32) -> u32 {\n    io.print(f\"{n}\\n\");\n    return n;\n}\nfn main() {\n    let r = lone(2u32);\n}\n";
+    let bad = "import std.io;\nrec fn lone(n: u32) -> u32 {\n    io.print(f\"{n}\\n\");\n    return n;\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let r = lone(2u32);\n}\n";
+    let line = "stage1: `recursion` is not implemented yet for this program: a `rec fn` stage0 may warn is on no call cycle, without its warning\n";
+    let c = run_disk(src, false);
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses with the warning's own reason");
+    let e = run_disk(src, true);
+    debug.assert(e.code == fmt_cmd.EXIT_OK && e.effects.is_some() && e.err.len() == 0, "effects without an error: stage0's report, nothing on stderr");
+    let f = run_disk(bad, true);
+    let err = f.err.as_slice();
+    debug.assert(f.code == fmt_cmd.EXIT_USAGE && f.effects.is_none() && end_of(err, "error[E0201]") <= err.len() && text.ends_with(err, mem.str_bytes(line)), "effects with an error: refused after it, no report");
+}
+
 test fn a_cycle_through_a_made_instance_is_reported() {
     // an unmarked recursion that reaches a generic instance whose guard type the graph makes
     let src = "import std.sync;\nimport std.mem;\nfn take<const R: u32>(m: &sync.Mutex<u32, R>) { let g = m.lock(); mem.drop(g); }\nfn walk(m: &sync.Mutex<u32, 1>, n: u32) -> u32 {\n    if n == 0u32 { take::<1>(m); return 0u32; }\n    return walk(m, n -% 1u32);\n}\nfn main() {\n    let m = sync.Mutex::<u32, 1>.new(0u32);\n    let x = walk(&m, 3u32);\n}\n";

@@ -201,8 +201,7 @@ fn unmarked(g: &callgraph.Graph, ds: &decls.Decls, v: u32, glue: bool) -> bool {
 // has is a cycle of stage0's (it lacks calls, it adds none), its component maybe larger there.
 // `FX_STOP` when stage0 surely reports one (`surely_error`), else `FX_UNDECIDED` when one needs a
 // marker (`needs_marker`), else `FX_REPORT`.
-fn partial_fx(g: &callgraph.Graph, ds: &decls.Decls) -> u8 {
-    let cx = context(g);
+fn partial_fx(g: &callgraph.Graph, ds: &decls.Decls, cx: &Cx) -> u8 {
     let count = cx.m_lo.len() - 1;
     let mut fx = FX_REPORT;
     for c in 0..count {
@@ -406,21 +405,28 @@ pub const REFUSAL: &str = "a call cycle stage0 may reject, without its diagnosti
 // node). One prints here when no other may share it, or when each that may is decided and the
 // order of all of them is known (`leads`).
 pub fn check(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> u8 {
-    let (fx, _) = check_all(d, g, sg, ds, md, nm, lx, set, t);
+    let (fx, _, _) = check_all(d, g, sg, ds, md, nm, lx, set, t);
     return fx;
 }
 
-// `check`, and whether a message stage0 may print for a cycle of g is not printed here (a cycle
-// not decided that stage0 may reject, or a decided one whose message no component prints): the
-// run's diagnostics may then be short of stage0's.
-pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> (u8, bool) {
+// Why a program whose E1411 may be due and is not worded is refused (a warning: `stave effects`
+// prints it only next to an error).
+pub const LONE_REFUSAL: &str = "a `rec fn` stage0 may warn is on no call cycle, without its warning";
+
+// `check`; whether an error stage0 may print is not printed here (a cycle not decided that stage0
+// may reject, or a decided one whose message no component prints); and whether an E1411 stage0
+// may print is not (it depends on what the graph does not know). Either way the run's
+// diagnostics may be short of stage0's.
+pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> (u8, bool, bool) {
     let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
-    if !g.whole {
-        let fx = if g.unresolved || g.capped then FX_REPORT else partial_fx(g, ds);
-        return (fx, fx != FX_REPORT);
-    }
+    if !g.whole && (g.unresolved || g.capped) { return (FX_REPORT, false, false); }
     let n = g.nodes();
     let cx = context(g);
+    if !g.whole {
+        let fx = partial_fx(g, ds, &cx);
+        let lone_short = lone_recs(d, g, &cx, &nms);
+        return (fx, fx != FX_REPORT, lone_short);
+    }
     let count = cx.m_lo.len() - 1;
     let mut buf = vec.Vec::<u8>.new();
     let mut sc = bfs(n);
@@ -468,8 +474,20 @@ pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &d
         if !search.contains(said_sorted.as_slice(), search.pair(msg.code.as_slice()[c] as u32, msg.prim.as_slice()[c])) { short = true; }
     }
     let fx = if stop then FX_STOP else if undecided then FX_UNDECIDED else FX_REPORT;
-    if g.truncated { return (fx, short); }
-    // E1411 is per non-generic `rec fn` declaration: none if any instance node recurses or is undecided.
+    let lone_short = lone_recs(d, g, &cx, &nms);
+    return (fx, short, lone_short);
+}
+
+// E1411 into d for each user `rec fn` declaration with a node stage0 has, its out-edges stage0's
+// where it is decided (a checked fn, `sure_fn`, or an instance of a generic one) none of whose nodes is on a cycle of g: a cycle g has is one of
+// stage0's. True when one may be due that is not worded: an edge may lack anywhere in g
+// (`unplaced`); a node of the declaration is in a component not decided (it reaches an open node,
+// whose missing edge may lead back to it, or leaves the graph where a path may come back); or g
+// is not whole, has an open node, and has no instance of a generic one (stage0's may, behind a
+// missing edge).
+fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names) -> bool {
+    let ds = nms.ds;
+    let n = g.nodes();
     let nd = ds.decls();
     let mut decl_cyc = col.filled(nd, false);
     let mut decl_unk = col.filled(nd, false);
@@ -483,21 +501,45 @@ pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &d
             decl_unk.as_mut_slice()[d_i as usize] = true;
         }
     }
+    let mut short = false;
     let mut emitted_rec = col.filled(nd, false);
+    let mut buf = vec.Vec::<u8>.new();
+    let mut has_node = col.filled(nd, false);
+    for i in 0..n {
+        let d_i = g.decl.as_slice()[i];
+        if d_i != NONE && g.kind.as_slice()[i] == callgraph.NK_FN { has_node.as_mut_slice()[d_i as usize] = true; }
+    }
+    let mut any_open = false;
+    for i in 0..n {
+        any_open = any_open || g.open.as_slice()[i];
+    }
+    if g.unplaced || (!g.whole && any_open) {
+        for j in 0..g.rec_generic.len() {
+            if !has_node.as_slice()[g.rec_generic.as_slice()[j] as usize] { short = true; }
+        }
+    }
     for i in 0..n {
         let v = i as% u32;
-        if !g.sure_fn.as_slice()[i] || !is_rec(g, ds, v) { continue; }
+        let inst = g.kind.as_slice()[i] == callgraph.NK_FN && g.args(v).len() > 0 && !g.lib.as_slice()[i];
+        if !(g.sure_fn.as_slice()[i] || inst) || !is_rec(g, ds, v) { continue; }
         let dd = g.decl.as_slice()[i];
-        if decl_cyc.as_slice()[dd as usize] || decl_unk.as_slice()[dd as usize] || emitted_rec.as_slice()[dd as usize] { continue; }
+        if decl_cyc.as_slice()[dd as usize] || emitted_rec.as_slice()[dd as usize] { continue; }
         emitted_rec.as_mut_slice()[dd as usize] = true;
+        if g.unplaced || decl_unk.as_slice()[dd as usize] {
+            short = true;
+            continue;
+        }
         buf.clear();
-        if !fn_path(&mut buf, sg, ds, md, nm, dd) { continue; }
-        let (f, s, z) = decls.span(ds, md, lx, set, t, dd);
+        if !fn_path(&mut buf, nms.sg, ds, nms.md, nms.nm, dd) {
+            short = true;
+            continue;
+        }
+        let (f, s, z) = decls.span(ds, nms.md, nms.lx, nms.set, nms.t, dd);
         d.begin(1411, "");
         d.arg("name", buf.as_slice());
         d.end(f, s, z);
     }
-    return (fx, short);
+    return short;
 }
 
 // Whether stage0 reports E1402 or E1409 for the component holding cycle members ms, whatever
