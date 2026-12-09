@@ -1199,7 +1199,7 @@ impl tc_rows.Typeck {
                 let b0 = self.chain_value(r);
                 let base = self.force_e(b0);
                 let b_err = base == ERR || consteval.has_error(&sg.cx.tab, base);
-                let v = if b_err then ERR else self.try_value(&sg.cx.tab, base);
+                let v = if b_err then ERR else self.try_value(&sg.cx.tab, base, r, p);
                 if !b_err && base != UNK && v != UNK && v != ERR {
                     let x = self.fact(p, tc_facts.T_TRY, NONE, 0, 0, 0, NONE, base);
                     self.fx.set_val(x, v);
@@ -1214,15 +1214,19 @@ impl tc_rows.Typeck {
         return false;
     }
 
-    // `base?`, as stage0's `try_op`: the first argument of an `Option` or `Result`; an error for
-    // any other type, and when the return type (the innermost fn or closure's) is not of the
-    // same enum or, for `Result`, has another error type. A return type not known here does
-    // not change the value.
-    fn try_value(&mut self, tab: &types.Table, base: u32) -> u32 {
-        if base == UNK { return UNK; }
-        if base == NONE || is_lit(base) || tab.tag_of(base) != types.TK_ADT { return self.err(); }
-        let def = tab.a_of(base);
-        if def == NONE || def != self.opt && def != self.res { return self.err(); }
+    // `base?` (chain r, the `?` at token tok), as stage0's `try_op`: the first argument of an
+    // `Option` or `Result`. Any other type is E0206 at the `?` (the value: the error type). A
+    // return type (the innermost fn or closure's) not of the same enum or, for `Result`, with
+    // another error type is E0201 `no-cast` at the `?`, the value still the argument. A return
+    // type not known here does not change the value.
+    fn try_value(&mut self, tab: &types.Table, base: u32, r: usize, tok: u32) -> u32 {
+        if base == UNK || base == NONE || is_lit(base) { return UNK; }
+        if self.opt == NONE || self.res == NONE { return UNK; }
+        let def = if tab.tag_of(base) == types.TK_ADT then tab.a_of(base) else NONE;
+        if def == NONE || def != self.opt && def != self.res {
+            self.report_span(206, 0u8, tok, tok, NONE, base, NONE, NONE);
+            return ERR;
+        }
         let xs = tab.x(base);
         if xs.len() < 3 || xs[0] != types.GA_TYPE { return UNK; }
         let inner = xs[1];
@@ -1230,13 +1234,18 @@ impl tc_rows.Typeck {
         if self.rets.len() == 0 { return inner; }
         let ret = self.rets.as_slice()[self.rets.len() - 1];
         if ret == UNK { return inner; }
-        if ret == NONE || ret == ERR || tab.tag_of(ret) != types.TK_ADT || tab.a_of(ret) != def { return self.err(); }
-        if def == self.res {
+        if ret == NONE || ret == ERR { return UNK; }
+        let mut ok = tab.tag_of(ret) == types.TK_ADT && tab.a_of(ret) == def;
+        if ok && def == self.res {
             let ra = tab.x(ret);
-            if ra.len() < 6 || xs.len() < 6 { return self.err(); }
+            if ra.len() < 6 || xs.len() < 6 { return UNK; }
             let re = &ra[3..6];
-            let be = &xs[3..6];
-            if !re.eq(be) { return self.err(); }
+            ok = re.eq(&xs[3..6]);
+        }
+        if !ok {
+            let why = self.ret_why.as_slice()[self.ret_why.len() - 1];
+            self.report_span(201, tc_rows.C_NO_CAST, tok, tok, NONE, ret, base, why);
+            self.set_callee(self.call_ending(r as% u32, tok - 1));
         }
         return inner;
     }
@@ -1256,8 +1265,7 @@ impl tc_rows.Typeck {
 
     // Chain r at a unit variant, before a member step: the variant is the receiver's value, its
     // target at the head's last token (stage0's `value_of` with no context). A generic enum
-    // whose arguments are not written has no value here (its E0202 is not reported from a member
-    // step).
+    // whose arguments are not written has no value here (`step_recv_val` reports its E0202).
     fn variant_recv(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, head: usize) {
         if self.chain.as_slice()[r] != S_VAR { return; }
         let v = self.acc.as_slice()[r];
@@ -2458,11 +2466,16 @@ impl tc_rows.Typeck {
             return;
         }
         if st == S_VAR {
+            // `variant_recv` left it: a tuple or record variant, or a generic enum's unit variant
+            // whose arguments are not written (stage0's `value_of` without a context: E0202
+            // `infer` at the head)
             let v = self.acc.as_slice()[r];
             if ds.flags.as_slice()[v as usize] & (decls.F_TUPLE | decls.F_RECORD) != 0 {
                 self.report(201, tc_rows.C_NOT_VALUE, head as% u32, NONE, NONE, NONE);
-                self.set_chain(r, S_VAL, ERR);
+            } else {
+                self.report(202, tc_rows.C_INFER, head as% u32, NONE, NONE, NONE);
             }
+            self.set_chain(r, S_VAL, ERR);
             return;
         }
         if st == S_TCALL || st == S_BOUND_M {
