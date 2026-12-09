@@ -28,8 +28,15 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let files = match diaggen::generate(&root, &reg) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("diaggen: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let mut stale = false;
-    for (rel, content) in diaggen::generate(&reg) {
+    for (rel, content) in files {
         let path = root.join(rel);
         let current = std::fs::read(&path).ok();
         if current.as_deref() == Some(content.as_bytes()) {

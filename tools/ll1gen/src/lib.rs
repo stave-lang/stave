@@ -699,10 +699,13 @@ pub fn render(t: &Tables, grammar: &str, prof: &Profile) -> Result<Vec<Output>, 
     Ok(out)
 }
 
-/// Builds and renders in one step.
+/// Builds and renders in one step; every file carries the inputs line of `src` (`gen_hash`).
 pub fn generate(src: &str, grammar: &str, prof: &Profile) -> Result<(Tables, Vec<Output>), Vec<Error>> {
     let t = build_tables(src, &prof.config)?;
-    let out = render(&t, grammar, prof).map_err(|e| vec![e])?;
+    let mut out = render(&t, grammar, prof).map_err(|e| vec![e])?;
+    for o in &mut out {
+        o.content = gen_hash::stamp(&o.content, &[(grammar, src.as_bytes())]);
+    }
     Ok((t, out))
 }
 

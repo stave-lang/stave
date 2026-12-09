@@ -15,7 +15,7 @@ cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-test|gen|gen-check|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # One tree always tests the same random cases in `test` and `test-shard`: proptest draws them from
@@ -73,6 +73,8 @@ case "$step" in
            exit "$rc" ;;
   # The house rules of stage1 source, by search (no build).
   stage1-rules) sh tools/ci-step/stage1-rules.sh ;;
+  # Each generated file's inputs line (line 2) against `sha256sum` of the input files (no build).
+  gen-stale) sh tools/ci-step/gen-stale.sh ;;
   gen-check)
            cargo run -q --locked -p ll1gen -- --check
            cargo run -q --locked -p diaggen -- --check
@@ -129,7 +131,7 @@ case "$step" in
            esac
            if [ -n "${1:-}" ]; then "$0" test-shard "$1"; else "$0" test; fi ;;
   check-gates-rest)
-           "$0" stage1-rules; "$0" interp-gate; "$0" stage1-fmt-gate; "$0" gen-check; "$0" lang-budget; "$0" dup-gate ;;
+           "$0" stage1-rules; "$0" interp-gate; "$0" stage1-fmt-gate; "$0" gen-check; "$0" gen-stale; "$0" lang-budget; "$0" dup-gate ;;
   check-gates)
            "$0" check-gates-rest; "$0" stage1-gate; "$0" stage1-test; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-selfhost-gate; "$0" stage1-run-test-gate; "$0" stage1-be-gate obj plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex ;;
   check)   "$0" check-test; "$0" check-gates ;;

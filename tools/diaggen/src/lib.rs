@@ -42,7 +42,10 @@ pub fn load(root: &Path) -> Result<Registry, String> {
     check(&toml_text, &refs).map_err(|e| e.to_string())
 }
 
-/// The generated files, as (path relative to root, content).
-pub fn generate(reg: &Registry) -> [(&'static str, String); 2] {
-    [(RUST_OUT, emit_rust::emit(reg)), (STAVE_OUT, emit_stave::emit(reg))]
+/// The generated files, as (path relative to root, content), each with the inputs line of the
+/// registry (the human tables are only checked against it, they do not change the output).
+pub fn generate(root: &Path, reg: &Registry) -> Result<[(&'static str, String); 2], String> {
+    let toml_text = std::fs::read(root.join(REGISTRY)).map_err(|e| format!("{REGISTRY}: {e}"))?;
+    let stamp = |s: String| gen_hash::stamp(&s, &[(REGISTRY, toml_text.as_slice())]);
+    Ok([(RUST_OUT, stamp(emit_rust::emit(reg))), (STAVE_OUT, stamp(emit_stave::emit(reg)))])
 }
