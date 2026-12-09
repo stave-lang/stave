@@ -228,9 +228,11 @@ The post-opt bounds audit is the audit of checked-ir.md "Loading" step 5 on the 
 call summaries and `&` param fields its facts read may be gone there. At level `opt` only it also
 accepts, each from the body alone: a `get` / `set` index constant at or past the array length (it
 traps `Bounds` where it stands, opt-passes.md P4); a loop bound (`cbr (lt k n)`) whose index is a
-`u64` constant `k`; an index that is an int `load` read again, when an earlier `load` of the same
-address dominates it and no op on any path between may write memory (the address a field path,
-through no `UnsafeCell`, from a `slot` or a `&T` param); and an index that is a block param plus
+`u64` constant `k` and `n` a slice's length; an index that is an int `load` read again, when an
+earlier `load` of the same address dominates it and no op on any path between may write memory
+(the address a field path, through no `UnsafeCell`, from a `slot` or a `&T` param; like the field
+facts of a `&T` param, this assumes no other thread writes there meanwhile: such a write, which
+only `unsafe` code can make, is a data race and outside the proof); and an index that is a block param plus
 a constant, when the length is fixed above the block and every edge into it passes an argument
 that plus that constant the facts prove below the length at the end of the edge's source.
 
