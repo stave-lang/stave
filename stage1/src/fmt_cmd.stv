@@ -64,12 +64,12 @@ pub fn push_refusal(err: &mut vec.Vec<u8>, stage: &str, why: &[u8]) {
 // Pushes refusal line (`push_refusal`'s, its stage in the list) again, naming stage instead.
 pub fn push_restaged(err: &mut vec.Vec<u8>, line: &[u8], stage: &str) {
     let head = mem.str_bytes(REFUSAL_HEAD);
-    let tail = mem.str_bytes(REFUSAL_TAIL);
+    let rest = mem.str_bytes(REFUSAL_TAIL);
     let mut at = head.len();
     while at < line.len() && line[at] >= 97 && line[at] <= 122 { at = at + 1; }
     let mut end = line.len();
-    while end > at + tail.len() && line[end - 1] == 10 { end = end - 1; }
-    push_refusal(err, stage, &line[at + tail.len()..end]);
+    while end > at + rest.len() && line[end - 1] == 10 { end = end - 1; }
+    push_refusal(err, stage, &line[at + rest.len()..end]);
 }
 
 // The reason of the `sigs` refusal, the same on every command: a signature needs a const form

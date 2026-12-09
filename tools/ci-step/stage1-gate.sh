@@ -962,7 +962,7 @@ effects_report() {
   "$S1" effects "$3" >"$1/eff.o1" 2>"$1/eff.e1" || fx1=$?
   sed 's/^stage1:/stave:/' "$1/eff.e1" > "$1/eff.e1n"
   fxref=0
-  if [ ! -s "$1/eff.o1" ] && grep -qE '^stage1: (not implemented|`lower` is not implemented yet for this program:)' "$1/eff.e1"; then fxref=1; fi
+  if [ ! -s "$1/eff.o1" ] && grep -qE '^stage1: `[a-z]+` is not implemented yet for this program:' "$1/eff.e1"; then fxref=1; fi
   if [ "$fx0" = "$fx1" ] && cmp -s "$1/eff.o0" "$1/eff.o1" && cmp -s "$1/eff.e0" "$1/eff.e1n"; then
     echo "1 1 0" > "$1/eff.count"
   else
