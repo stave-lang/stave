@@ -28,15 +28,23 @@ import intern;
 import sigs;
 import tc_builtins;
 import tc_rows;
+import tc_silent;
 import tc_traits;
 import traits;
 import ir.types;
 import prims.search;
+import prims.sort;
 import std.mem;
 import std.vec;
 
 const NONE: u32 = tc_rows.NONE;
 const ERR: u32 = types.ERR;
+
+// What `refused_view` found: no impl the `view` rule alone refuses (stage0 goes on), one (its
+// E0414 rows written), or an answer not given or not decided here.
+pub const RV_NONE: u8 = 0;
+pub const RV_HIT: u8 = 1;
+pub const RV_OPEN: u8 = 2;
 
 impl tc_rows.Typeck {
     // Method s on a receiver whose level is generic param c: (method, `Self`, bindings row), or
@@ -559,14 +567,17 @@ impl tc_rows.Typeck {
     }
 
     // E0208 at name token seg for a method call on a value of type recv no impl or built-in
-    // supplies, as stage0 words it after its lookup: none when an impl with the method may apply
-    // at a level but for the `view` rule (stage0 then reports E0414 where that impl's param
-    // refuses the view; the call is of the error type either way) or when an answer is not given
-    // yet; case `dependency` when a trait impl of a package the caller sees but that takes no part
+    // supplies, as stage0 words it after its lookup: E0414 instead when an impl the `view` rule
+    // alone refused has the method (`refused_view`; the call is of the error type either way);
+    // none when that is not decided (the body is stage0's), when an impl with the method may
+    // apply at a level but for the `view` rule, or when an answer is not given yet; case `dependency` when a trait impl of a package the caller sees but that takes no part
     // in the call has it and applies at a level (none when two packages do: stage0 names the first
     // of its impl lists); `scalar-order` for `max` / `min` on an int or float; else the base.
     fn absent_call(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, recv: u32, seg: u32, n: u32) {
         let s = nm.tok_str.as_slice()[seg as usize];
+        let rv = self.refused_view(sg, ds, recv, s, seg, seg, n, NONE, NONE);
+        if rv == RV_OPEN { self.stage0_only(); }
+        if rv != RV_NONE { return; }
         let e = self.tq.env_of(sg, self.sc);
         let caller = if self.module == NONE then NONE else self.tq.tr.pk.mod_pkg.as_slice()[self.module as usize];
         let mut unsure = false;
@@ -630,6 +641,116 @@ impl tc_rows.Typeck {
         }
         self.report_span(208, 0, seg, seg, n, recv, NONE, NONE);
         self.set_callee(self.call_ending(n, seg - 2));
+    }
+
+    // Stage0's `refused_view` for method s on a value of type recv: level by level from recv
+    // through its references, the impls with a method s whose head is the level's in item order,
+    // then those without a head in item order; the first that applies once the `view` rule is
+    // passed over decides. When that rule refused it, each of its params without `view` bound to
+    // a view is E0414 at tokens lo..=hi (NONE: node row n's span; hb != NONE: an f-string hole's
+    // bytes hb..hx, `C_HOLE_FMT`): `RV_HIT`. When it applies as it is, or none does: `RV_NONE`.
+    // `RV_OPEN`: an answer not given yet, an impl whose self type is not built, a refused param
+    // with a `Flat` bound (stage0's E1407 there), or a matched impl that fails a bound at a level
+    // holding a view (stage0 asks its bounds with views allowed throughout, which this stage does
+    // not).
+    pub fn refused_view(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, recv: u32, s: u32, lo: u32, hi: u32, n: u32, hb: u32, hx: u32) -> u8 {
+        let e = self.tq.env_of(sg, self.sc);
+        let mut imps = vec.Vec::<u32>.new();
+        let mut c = recv;
+        loop {
+            if c == NONE || c == tc_rows.UNK || tc_rows.is_lit(c) { return RV_OPEN; }
+            if c == ERR { return RV_NONE; }
+            self.view_cands(sg, ds, c, s, &mut imps);
+            let vw = self.tq.tr.holds_view(&sg.cx.tab, e, c);
+            for j in 0..imps.len() {
+                let imp = imps.as_slice()[j];
+                let st = sg.cx.ty.as_slice()[imp as usize];
+                if st == NONE { return RV_OPEN; }
+                if st == ERR { continue; }
+                let a = self.tq.applies_any_view(sg, e, imp, c);
+                if a == tc_traits.A_WAIT { return RV_OPEN; }
+                if a == tc_traits.A_YES {
+                    if !self.tq.tr.view_refused { return RV_NONE; }
+                    return self.view_rows(sg, e, imp, lo, hi, n, hb, hx);
+                }
+                if self.tq.tr.matched && vw { return RV_OPEN; }
+            }
+            if sg.cx.tab.tag_of(c) != types.TK_REF { return RV_NONE; }
+            c = sg.cx.tab.b_of(c);
+        }
+    }
+
+    // The impls with a method s that may apply at level c, in `refused_view`'s order, into out.
+    fn view_cands(&self, sg: &sigs.Sigs, ds: &decls.Decls, c: u32, s: u32, out: &mut vec.Vec<u32>) {
+        let h = traits.head(&sg.cx.tab, c);
+        let mut headed = vec.Vec::<u32>.new();
+        let mut free = vec.Vec::<u32>.new();
+        if sg.cx.tab.tag_of(c) == types.TK_ADT {
+            let key = search.pair(sg.cx.tab.a_of(c), s);
+            let mut k = search.lower_bound(self.ai_key.as_slice(), key);
+            while k < self.ai_key.len() && self.ai_key.as_slice()[k] == key {
+                headed.push(ds.parent.as_slice()[self.ai_m.as_slice()[k] as usize]);
+                k = k + 1;
+            }
+            k = search.lower_bound(self.at_key.as_slice(), key);
+            while k < self.at_key.len() && self.at_key.as_slice()[k] == key {
+                headed.push(ds.parent.as_slice()[self.at_m.as_slice()[k] as usize]);
+                k = k + 1;
+            }
+        }
+        let mut k = search.lower_bound(self.hl_name.as_slice(), s);
+        while k < self.hl_name.len() && self.hl_name.as_slice()[k] == s {
+            let imp = ds.parent.as_slice()[self.hl_m.as_slice()[k] as usize];
+            let ih = self.tq.tr.im.head_of.as_slice()[imp as usize];
+            if ih == traits.H_NONE {
+                free.push(imp);
+            } else if ih == h {
+                headed.push(imp);
+            }
+            k = k + 1;
+        }
+        out.clear();
+        let q = sort.sort_perm(headed.as_slice());
+        for j in 0..q.len() {
+            out.push(headed.as_slice()[q.as_slice()[j] as usize]);
+        }
+        let q2 = sort.sort_perm(free.as_slice());
+        for j in 0..q2.len() {
+            out.push(free.as_slice()[q2.as_slice()[j] as usize]);
+        }
+    }
+
+    // The E0414 rows of impl imp, which applies but for the `view` rule with its arguments in
+    // `tq.qargs` (`refused_view`).
+    fn view_rows(&mut self, sg: &sigs.Sigs, e: u32, imp: u32, lo: u32, hi: u32, n: u32, hb: u32, hx: u32) -> u8 {
+        let glo = sg.cx.gens.lo.as_slice()[imp as usize] as usize;
+        let ghi = sg.cx.gens.lo.as_slice()[imp as usize + 1] as usize;
+        let mut rows = vec.Vec::<u32>.new();
+        for gp in glo..ghi {
+            let k = gp - glo;
+            if 3 * k + 1 >= self.tq.qargs.len() || self.tq.qargs.as_slice()[3 * k] != types.GA_TYPE { continue; }
+            let a = self.tq.qargs.as_slice()[3 * k + 1];
+            if a == ERR || a == NONE || sg.cx.gens.is_view.as_slice()[gp] || !self.tq.tr.holds_view(&sg.cx.tab, e, a) { continue; }
+            let bs = sg.gp_bounds.row(gp);
+            for q in 0..bs.len() {
+                if sg.b_trait.as_slice()[bs[q] as usize] == self.tq.tr.lang.flat { return RV_OPEN; }
+            }
+            rows.push(a);
+            rows.push(gp as% u32);
+        }
+        if rows.len() == 0 { return RV_OPEN; }
+        let mut j: usize = 0;
+        while j < rows.len() {
+            if hb != NONE {
+                self.report(414, tc_rows.C_HOLE_FMT, n, rows.as_slice()[j], hb, rows.as_slice()[j + 1]);
+                let x = self.dg.x.len() - 1;
+                self.dg.x.as_mut_slice()[x] = hx;
+            } else {
+                self.report_span(414, 0, lo, hi, n, rows.as_slice()[j], NONE, rows.as_slice()[j + 1]);
+            }
+            j = j + 2;
+        }
+        return RV_HIT;
     }
 
     // The reference accessors of type c for E0206 case `deref*` (stage0's `ref_accessors`): of the

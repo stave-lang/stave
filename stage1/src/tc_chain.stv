@@ -1655,12 +1655,15 @@ impl tc_rows.Typeck {
         let inner = peel_refs(&sg.cx.tab, ty);
         let e = self.tq.env_of(sg, self.sc);
         // the value is a `String` whatever the answer: a generic param without `Display` is
-        // E0901 over the hole's names (stage0's E0208 for any other type is not reported here)
+        // E0901 over the hole's names; any other type with an impl the `view` rule alone refused
+        // a `fmt` of is E0414 there (stage0's E0208 for the rest is not reported here)
         let a = self.tq.holds(sg, e, inner, disp);
         if a == tc_traits.A_NO && sg.cx.tab.tag_of(inner) == types.TK_PARAM {
             self.report(901, tc_rows.C_HOLE_FMT, r as% u32, inner, segs[0], self.sc.row(sg.cx.tab.a_of(inner)));
             let x = self.dg.x.len() - 1;
             self.dg.x.as_mut_slice()[x] = segs[2 * n - 1];
+        } else if a == tc_traits.A_NO {
+            if self.refused_view(sg, ds, inner, self.fmt_s, NONE, NONE, r as% u32, segs[0], segs[2 * n - 1]) != tc_method.RV_HIT { self.stage0_only(); }
         } else if a != tc_traits.A_YES {
             self.stage0_only();
         }

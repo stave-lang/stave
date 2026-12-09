@@ -28,7 +28,8 @@
 //   marked); in an initializer only a `static mut` (its use is unsafe, E0803);
 // - a step binding generic params (`silent_bounds`; E0412 among them is reported after the
 //   checker, by `diag_forget`, and E0901 `unsatisfied` E1407 E1410 E0910 by `flat_bounds`, from
-//   the facts: the body stays marked).
+//   the facts: the body stays marked; a decided view at a step `flat_bounds` reports it at, its
+//   E0414, leaves the body unmarked).
 // The unsafe operations outside `unsafe(..)` (E0803) are `unsafety`'s, after the checker; the
 // arguments passed through `...` (E0813) are `ffi_check`'s.
 // Not covered (bodies that may still differ): see `tc_facts.B_ERROR_UNK`.
@@ -53,6 +54,10 @@ import std.vec;
 const F_NONE: u8 = 0;
 const F_SIMD: u8 = 1;
 const F_OTHER: u8 = 2;
+// `view_of`
+const VW_NO: u8 = 0;
+const VW_YES: u8 = 1;
+const VW_OPEN: u8 = 2;
 const NONE: u32 = tc_rows.NONE;
 const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
@@ -141,7 +146,7 @@ impl tc_rows.Typeck {
         for r in self.fx_lo..self.fx.rows() {
             let k = self.fx.kind.as_slice()[r];
             let tok = self.fx.tok.as_slice()[r];
-            if self.silent_bounds(sg, ds, r) {
+            if self.silent_bounds(sg, ds, t, r) {
                 if !self.tq.pending { return true; }
                 hit = true;
             }
@@ -206,8 +211,9 @@ impl tc_rows.Typeck {
     // step (E0901 `unsatisfied`, E1407, E1410, E0910) or a view to a param without `view`
     // (E0412, E0414): a binding a bound of which does not hold in the body's environment (a
     // question not answered yet: the body is checked again; in the last round it stays marked),
-    // or a type that may be a view for a param without `view`.
-    fn silent_bounds(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, r: usize) -> bool {
+    // or a type that may be a view for a param without `view` but at a step `flat_bounds` reports
+    // a decided view at (E0414; that param's bounds are not asked, as stage0 does not).
+    fn silent_bounds(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, r: usize) -> bool {
         let k = self.fx.kind.as_slice()[r];
         let b = self.fx.blo.as_slice()[r];
         if b == NONE { return false; }
@@ -261,7 +267,11 @@ impl tc_rows.Typeck {
                 let v = self.binds.as_slice()[i];
                 i = i + 1;
                 if v == NONE || v == ERR || v == UNK || v & 0xc000_0000 == 0x4000_0000 { continue; }
-                if !sg.cx.gens.is_view.as_slice()[gp] && self.may_view(sg, ds, v) { return true; }
+                if !sg.cx.gens.is_view.as_slice()[gp] {
+                    let w = self.view_of(sg, ds, v);
+                    if w == VW_OPEN || (w == VW_YES && !tc_facts.view_step(k, consteval.tk(t, self.fx.tok.as_slice()[r]))) { return true; }
+                    if w == VW_YES { continue; }
+                }
                 let env = self.tq.env_of(sg, self.sc);
                 let nbs = sg.gp_bounds.row(gp).len();
                 for q in 0..nbs {
@@ -275,27 +285,37 @@ impl tc_rows.Typeck {
         return wait;
     }
 
-    // Whether a value of type v may be a view: it holds a reference, a fn value, a view struct or
-    // enum, or a generic param of the body's with `view`, at any depth; any type this does not
-    // take apart.
-    pub fn may_view(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> bool {
+    // Whether a value of type v is a view (`VW_YES`: it holds a reference, a fn value, a view
+    // struct or enum, or a generic param of the body's with `view`, at any depth), is not
+    // (`VW_NO`), or holds a type this does not take apart (`VW_OPEN`).
+    pub fn view_of(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> u8 {
         let tab = &sg.cx.tab;
         // each distinct type once: components are shared, so a type of n distinct parts may
         // hold 2^n leaves
         let mut seen = umap.Map.new();
         let mut st = vec.Vec::<u32>.new();
+        let mut kids = vec.Vec::<u32>.new();
+        let mut yes = false;
         st.push(v);
         while st.len() > 0 {
             let x = st.as_slice()[st.len() - 1];
             st.truncate(st.len() - 1);
-            if x == NONE || x == ERR || x == UNK { return true; }
+            if x == NONE || x == ERR || x == UNK { return VW_OPEN; }
             if seen.get(x as u64) != NONE { continue; }
             let _ = seen.insert(x as u64, 0);
             let tag = tab.tag_of(x);
-            if tag == types.TK_REF || tag == types.TK_FN || tag == types.TK_SELF { return true; }
+            if tag == types.TK_SELF { return VW_OPEN; }
+            if tag == types.TK_REF || tag == types.TK_FN {
+                // a view; its parts are still walked for one not taken apart
+                yes = true;
+                tab.kids(x, &mut kids);
+                st.extend_from_slice(kids.as_slice());
+                continue;
+            }
             if tag == types.TK_PARAM {
                 let gp = self.sc.row(tab.a_of(x));
-                if gp == NONE || sg.cx.gens.is_view.as_slice()[gp as usize] { return true; }
+                if gp == NONE { return VW_OPEN; }
+                if sg.cx.gens.is_view.as_slice()[gp as usize] { yes = true; }
                 continue;
             }
             if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
@@ -307,7 +327,7 @@ impl tc_rows.Typeck {
                 continue;
             }
             if tag == types.TK_ADT {
-                if ds.flags.as_slice()[tab.a_of(x) as usize] & decls.F_VIEW != 0 { return true; }
+                if ds.flags.as_slice()[tab.a_of(x) as usize] & decls.F_VIEW != 0 { yes = true; }
                 let xs = tab.x(x);
                 let mut j: usize = 0;
                 while j + 2 < xs.len() {
@@ -316,9 +336,9 @@ impl tc_rows.Typeck {
                 }
                 continue;
             }
-            if tag != types.TK_INT && tag != types.TK_FLOAT && tag != types.TK_BOOL && tag != types.TK_CHAR && tag != types.TK_STR && tag != types.TK_PTR && tag != types.TK_VECTOR && tag != types.TK_MASK && tag != types.TK_NEVER { return true; }
+            if tag != types.TK_INT && tag != types.TK_FLOAT && tag != types.TK_BOOL && tag != types.TK_CHAR && tag != types.TK_STR && tag != types.TK_PTR && tag != types.TK_VECTOR && tag != types.TK_MASK && tag != types.TK_NEVER { return VW_OPEN; }
         }
-        return false;
+        return if yes then VW_YES else VW_NO;
     }
 }
 
@@ -327,7 +347,7 @@ impl tc_rows.Typeck {
 // lowering gates), else `F_NONE`.
 fn simd_ty(tab: &types.Table, x0: u32) -> u8 {
     let mut f = F_NONE;
-    // each distinct type once, as in `may_view`
+    // each distinct type once, as in `view_of`
     let mut seen = umap.Map.new();
     let mut st = vec.Vec::<u32>.new();
     st.push(x0);

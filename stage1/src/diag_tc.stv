@@ -67,6 +67,30 @@ pub fn ty_text(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
     }
 }
 
+// E0414 at (f, s, z): view type `ty` (its text) bound to generic param row gp of item it, a param
+// without `view`, of generic decl g. It names the struct or enum an impl is for (an impl of
+// another self type: the impl itself), else g; case `container` when that is a struct or enum of
+// the built-in std package.
+pub fn view_arg(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, g: u32, it: u32, gp: usize, ty: &[u8], f: u32, s: u32, z: u32) {
+    let mut named = g;
+    if ds.kind.as_slice()[g as usize] == decls.DK_IMPL {
+        let st = sg.cx.ty.as_slice()[g as usize];
+        if st != NONE && st != types.ERR && sg.cx.tab.tag_of(st) == types.TK_ADT { named = sg.cx.tab.a_of(st); }
+    }
+    let nk = ds.kind.as_slice()[named as usize];
+    let m = ds.module.as_slice()[named as usize];
+    let in_std = md.core_mod != NONE && m != NONE && md.mod_pkg.as_slice()[m as usize] == md.mod_pkg.as_slice()[md.core_mod as usize];
+    d.begin(414, if (nk == decls.DK_STRUCT || nk == decls.DK_ENUM) && in_std then "container" else "");
+    d.arg("param", nm.tab.text(sg.cx.gens.name.as_slice()[gp] as usize));
+    d.arg("type", ty);
+    let mut path = vec.Vec::<u8>.new();
+    decls.decl_path(&mut path, ds, md, nm, named);
+    d.arg("generic", path.as_slice());
+    let (pf, ps, pz) = gparam_span(sg, tree, lx, set, t, it, gp);
+    d.role("param", pf, ps, pz);
+    d.end(f, s, z);
+}
+
 // The span (file, start, size) of the name of generic param row r of a decl in item it.
 pub fn gparam_span(sg: &sigs.Sigs, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, it: u32, r: usize) -> (u32, u32, u32) {
     let g = tree.item_node.as_slice()[it as usize] as usize + sg.cx.gens.node.as_slice()[r] as usize;
@@ -197,8 +221,8 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
         let (f, s1, z1) = if lo == NONE then node_span(tree, lx, set, t, n) else tok_range(lx, set, t, lo, g.hi.as_slice()[k]);
         let case = g.case.as_slice()[k];
         // an f-string hole's E0006: its bytes (braces included) inside the literal, in a and b;
-        // E0208 at a hole's step and E0901 at a hole: its bytes in b and x
-        let hole208 = (code == 208 && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN)) || (code == 901 && case == tc_rows.C_HOLE_FMT);
+        // E0208 at a hole's step, E0901 and E0414 at a hole: its bytes in b and x
+        let hole208 = (code == 208 && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN)) || ((code == 901 || code == 414) && case == tc_rows.C_HOLE_FMT);
         let s = if code == 6 then g.a.as_slice()[k] else if hole208 then g.b.as_slice()[k] else s1;
         let z = if code == 6 then g.b.as_slice()[k] - s else if hole208 then g.x.as_slice()[k] - s else z1;
         if code == 6 {
@@ -598,6 +622,13 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.arg("type", buf.as_slice());
         } else if code == 212 || code == 213 {
             d.begin(code, tc_contract.old_case(case));
+        } else if code == 414 {
+            // the impl the param is of: the decl whose generic param rows hold it
+            let gp = g.why.as_slice()[k];
+            let imp = search.upper_bound(sg.cx.gens.lo.as_slice(), gp) - 1;
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            view_arg(d, sg, ds, md, nm, lx, set, t, tree, imp as% u32, ds.item.as_slice()[imp], gp as usize, buf.as_slice(), f, s, z);
+            continue;
         } else if code == 700 || code == 701 {
             // the lowering gates name the target (`tc_gates.diags`)
             continue;

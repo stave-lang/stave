@@ -208,14 +208,12 @@ test fn signature_bounds_report_or_refuse() {
     debug.assert(bad_c.code == fmt_cmd.EXIT_USER && test_kit.has(bad_c.err.as_slice(), "\"code\":\"E0901\""), "check reports the bound");
     let bad_b = run_pkg("app", false, "", bad_src, true, false, "x86_64-linux", Option.None, 0, true);
     debug.assert(bad_b.code == fmt_cmd.EXIT_USER && !bad_b.has_elf, "build reports it and writes nothing");
-    // a view for a param without `view` in a signature: stage0's E0414, not worded here; `check`
-    // reports what it has, `build` refuses
+    // a view for a param without `view` in a signature: E0414, exit 1 for both commands
     let view_src = "struct P<T> { pub v: T }\nfn g(x: Option<P<&u8>>) {}\nfn main() {}\n";
-    let view_c = run_pkg("app", false, "", view_src, false, false, "x86_64-linux", Option.None, 0, false);
-    debug.assert(view_c.code == fmt_cmd.EXIT_OK && view_c.err.len() == 0, "check exits 0 without a line");
-    let view_b = run_pkg("app", false, "", view_src, true, false, "x86_64-linux", Option.None, 0, false);
-    let line = "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n";
-    debug.assert(view_b.code == fmt_cmd.EXIT_USAGE && !view_b.has_elf && text.eq_str(view_b.err.as_slice(), line), "build refuses with exit 2");
+    let view_c = run_pkg("app", false, "", view_src, false, false, "x86_64-linux", Option.None, 0, true);
+    debug.assert(view_c.code == fmt_cmd.EXIT_USER && test_kit.has(view_c.err.as_slice(), "\"code\":\"E0414\""), "check reports the view");
+    let view_b = run_pkg("app", false, "", view_src, true, false, "x86_64-linux", Option.None, 0, true);
+    debug.assert(view_b.code == fmt_cmd.EXIT_USER && !view_b.has_elf, "build reports it and writes nothing");
 }
 
 test fn no_main_and_semantic_errors_precede_lowering() {

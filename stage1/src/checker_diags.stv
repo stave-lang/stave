@@ -25,8 +25,9 @@ import typedepth;
 
 // The checker's diagnostics into d: the names it rejects, its own rows, the lowering gates of
 // `target` (the target's name), `spawn` placement, `static mut` packages, `Sync` statics, the
-// bounds of steps, contract clauses, views given to `forget`, and the nesting of body types.
-// Whether a signature breaks a bound rule this stage does not word (`flat_bounds.check`), and
+// bounds and view rule of steps, contract clauses, views given to `forget`, and the nesting of
+// body types.
+// Whether a signature has a bound whose answer is not given (`flat_bounds.check`), and
 // whether a contract clause has no answer (`clauses.check`).
 pub fn report(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, rows: &resdiag.Rows, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, target: &[u8]) -> (bool, bool) {
     c.fx.name_errors(rows, ds, t, tree);
@@ -35,7 +36,7 @@ pub fn report(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ro
     spawn_scope.check(d, c, sg, ds, lx, set, t, tree);
     static_mut.report(d, c, ds, md, fl, nm, lx, set, t, tree);
     static_sync.report(d, c, sg, ds, nm, lx, set, t, tree);
-    let gap = flat_bounds.check(d, c, sg, ds, nm, lx, set, t, cut, tree);
+    let gap = flat_bounds.check(d, c, sg, ds, md, nm, lx, set, t, cut, tree);
     let open = clauses.check(d, c, sg, ds, nm, lx, set, t, cut, tree);
     diag_forget.forget_views(d, c, sg, ds, md, nm, lx, set, t, cut);
     typedepth.body_types(d, c, lx, set, t);
