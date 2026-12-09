@@ -980,7 +980,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let after_ranks = d.order(ft.rank.as_slice());
             // a lock-rank diagnostic left out for a note at a site not known, or every one
             if rank_lost != ranks.LOST_NONE {
-                let why = if rank_lost == ranks.LOST_SITE then ranks.UNKNOWN_SITE else ranks.BUDGET_CUT;
+                let why = ranks.refusal(rank_lost);
                 short.add("lower", mem.str_bytes(why));
                 if lir_state == lw.S_OK {
                     lir_state = lw.S_REFUSED;

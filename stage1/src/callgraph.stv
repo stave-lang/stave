@@ -777,8 +777,8 @@ fn rows_by_decl(fx: &tc_facts.Facts, nd: usize) -> (vec.Vec<u32>, vec.Vec<u32>) 
 }
 
 // Makes in tab the arguments of each call of mk and each type of mk, read in its instance, then
-// in turn, in the body of each instance so made, the arguments of each call of a generic fn or
-// method and the types it may drop, with the instance of a user `Drop` impl's `drop` each such
+// in turn, in the body of each instance so made, the arguments of each call or fn item value of a
+// generic fn or method and the types it may drop, with the instance of a user `Drop` impl's `drop` each such
 // type's glue calls: up to `MAKE_DEPTH` instances of one generic on a chain and budget
 // instances in all. A chain of instances whose types grow is made for one read, not one read per
 // instance; what the graph resolves otherwise (a trait method's call, the glue of a type's parts)
@@ -872,13 +872,14 @@ impl Made {
     }
 }
 
-// The fn or method a target row calls as `call` reads it, and whether the row's type is the
-// receiver's; NONE: no such call (a trait method's, a `dispatch` fn's, a value's).
+// The fn or method a target row calls as `call` reads it, or makes a value of as
+// `resolve_fn_item_nodes` reads it, and whether the row's type is the receiver's; NONE: no such
+// call or value (a trait method's, a `dispatch` fn's, a value's call).
 fn row_callee(ix: &inst.In, fx: &tc_facts.Facts, r: usize) -> (u32, bool) {
     let k = fx.kind.as_slice()[r];
     let mut c = NONE;
     let mut recv = true;
-    if k == tc_facts.T_FN && ix.tk(fx.tok.as_slice()[r]) == terminals.T_L_PAREN {
+    if k == tc_facts.T_FN {
         c = fx.decl.as_slice()[r];
         recv = false;
     } else if k == tc_facts.T_METHOD || k == tc_facts.T_NEXT {
@@ -1342,6 +1343,10 @@ fn resolve_fn_item_nodes(x: &In, g: &mut Graph, st: &mut St, r: usize, out: &mut
             let mut w = vec.Vec::<u32>.new();
             w.extend_from_slice(st.ix.cargs.as_slice());
             node_for_call(x, g, st, c, w.as_slice(), x.pkg_kind(c) == PK_BUILTIN, out);
+        } else if x.whole_builtins {
+            // as for a call: `build_all` makes the arguments, and the chain of instances the
+            // value's body asks for in turn, for the next read
+            want(st, r, c, false);
         }
     } else {
         node_for_call(x, g, st, c, empty_w.as_slice(), x.pkg_kind(c) == PK_BUILTIN, out);

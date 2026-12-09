@@ -632,12 +632,15 @@ fn leads(g: &callgraph.Graph, cx: &Cx, msg: &Msg, rv: &Rivals, lv: &[u32], c: us
     return true;
 }
 
-// Whether every node of component c has stage0's relative numbering and none reaches an exit.
+// Whether every node of component c has stage0's relative numbering and none reaches an exit. A
+// table needs no order of its own: both graphs number the tables after every other node, so a
+// cycle's smallest node is never one.
 fn ordered(g: &callgraph.Graph, cx: &Cx, c: usize) -> bool {
     let ms = cx.members(c);
     for j in 0..ms.len() {
         let v = ms[j] as usize;
-        if !g.ord.as_slice()[v] || cx.ex.as_slice()[v] { return false; }
+        if cx.ex.as_slice()[v] { return false; }
+        if !g.ord.as_slice()[v] && g.kind.as_slice()[v] != callgraph.NK_TABLE { return false; }
     }
     return true;
 }
