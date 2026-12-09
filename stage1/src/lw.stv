@@ -369,6 +369,20 @@ pub fn why_text(u: u8) -> &str {
     return names[u as usize];
 }
 
+// The stage a lowering refusal for reason u names (`fmt_cmd.push_refusal`): a body or layout the
+// checker marked bad (`U_ERROR`) stands for a type-check code stage1 does not word, a body
+// without MIR (`U_MIR`) for the MIR builder's gap; any other reason is lowering's own.
+pub fn why_stage(u: u8) -> &str {
+    if u == U_ERROR { return "typeck"; }
+    if u == U_MIR { return "mir"; }
+    return "lower";
+}
+
+// The stage a refusal of a lowered module the IR verifier rejects names: the verifier cannot tell
+// a front-end check stage1 lacks from a lowering fault, and the earlier stage claims no
+// type-check code final.
+pub const VERIFY_STAGE: &str = "typeck";
+
 // ---------- operands ----------
 
 // The operand of kind k (`ir.model.O_*`) and id i.

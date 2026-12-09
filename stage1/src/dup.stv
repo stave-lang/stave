@@ -113,6 +113,8 @@ pub struct Report {
 
 pub struct Outcome {
     pub status: u8,
+    // the lowering reason of a `REP_UNSUPPORTED` (`lw.U_*`, 0: lowering's own refusal)
+    pub why: u8,
     pub msg: vec.Vec<u8>,
     pub report: Report,
 }
@@ -271,7 +273,7 @@ fn push_source_name(out: &mut vec.Vec<u8>, m: &model.Module, f: usize, gargs: &[
     out.push(62);
 }
 
-fn lower_checked_program(lo: &mut lw.Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, mr: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64) -> (u8, vec.Vec<u8>) {
+fn lower_checked_program(lo: &mut lw.Lower, module: &mut model.Module, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, toks: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, mr: &mir.Mir, kn: &lw_known.Known, x86: bool, target: u32, base: u64) -> (u8, u8, vec.Vec<u8>) {
     lw_sub.reset_run(lo, ds);
     *module = model.Module.new();
     let x = lw.In.{
@@ -354,32 +356,35 @@ fn lower_checked_program(lo: &mut lw.Lower, module: &mut model.Module, sg: &sigs
     if !ok {
         if lo.state == lw.S_INTERNAL {
             msg.extend_from_slice(lo.err_msg.as_slice());
-            return (REP_INTERNAL, msg);
+            return (REP_INTERNAL, 0, msg);
         }
         if lo.err_msg.len() > 0 {
             msg.extend_from_slice(lo.err_msg.as_slice());
-        } else {
-            bytes.push_str(&mut msg, lw.why_text(if lo.run_why != 0 then lo.run_why else lw.U_FORM));
+            return (REP_UNSUPPORTED, 0, msg);
         }
-        return (REP_UNSUPPORTED, msg);
+        let why = if lo.run_why != 0 then lo.run_why else lw.U_FORM;
+        bytes.push_str(&mut msg, lw.why_text(why));
+        return (REP_UNSUPPORTED, why, msg);
     }
     if lo.run_why != 0 {
         bytes.push_str(&mut msg, lw.why_text(lo.run_why));
-        return (REP_UNSUPPORTED, msg);
+        return (REP_UNSUPPORTED, lo.run_why, msg);
     }
     for k in 0..lo.jobs.len() {
         if lo.jobs.done.as_slice()[k] == lw_job_st.D_REFUSED {
-            bytes.push_str(&mut msg, lw.why_text(lo.jobs.why.as_slice()[k]));
-            return (REP_UNSUPPORTED, msg);
+            let why = lo.jobs.why.as_slice()[k];
+            bytes.push_str(&mut msg, lw.why_text(why));
+            return (REP_UNSUPPORTED, why, msg);
         }
     }
     for s in 0..lo.jobs.m_static.len() {
         if lo.jobs.m_static.as_slice()[s] != 0 {
-            bytes.push_str(&mut msg, lw.why_text(lo.jobs.m_static.as_slice()[s]));
-            return (REP_UNSUPPORTED, msg);
+            let why = lo.jobs.m_static.as_slice()[s];
+            bytes.push_str(&mut msg, lw.why_text(why));
+            return (REP_UNSUPPORTED, why, msg);
         }
     }
-    return (REP_OK, msg);
+    return (REP_OK, 0, msg);
 }
 
 // Sorts `xs` ascending and drops repeated values.
@@ -411,11 +416,11 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
     let mut lo = lw.new(tq, bk, ds, sg.cx.tab.len());
     lo.adopt(&mut sg.cx.tab);
     let mut m = model.Module.new();
-    let (status, msg) = lower_checked_program(&mut lo, &mut m, sg, ds, fl, md, nm, set, toks, cut, tree, tc, st, cp, mr, &kn, x86, target, base);
+    let (status, why, msg) = lower_checked_program(&mut lo, &mut m, sg, ds, fl, md, nm, set, toks, cut, tree, tc, st, cp, mr, &kn, x86, target, base);
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut tc.tq, &mut lo.tq);
     if status != REP_OK {
-        return Outcome.{ status: status, msg: msg, report: empty_report(opts.min_size) };
+        return Outcome.{ status: status, why: why, msg: msg, report: empty_report(opts.min_size) };
     }
     let remap = canon.canon_remap(&mut m);
     let nf = m.fns();
@@ -792,5 +797,5 @@ pub fn report(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, ft: &di
         consts: consts,
         aliases: aliases,
     };
-    return Outcome.{ status: REP_OK, msg: vec.Vec::<u8>.new(), report: rep };
+    return Outcome.{ status: REP_OK, why: 0, msg: vec.Vec::<u8>.new(), report: rep };
 }
