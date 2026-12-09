@@ -1,0 +1,222 @@
+// The `emulated:` and `stack:` lines of the build summary (contracts/cli.md). The stack lines
+// come from the bounds `be.stack` computed on the module's stack section: `main` first, then one
+// line per fn a thread starts with. A node of the section is named by the call-graph node it
+// stands for (`inv`), as stage0 names it.
+import callgraph;
+import decls;
+import diag_effects;
+import diag_out;
+import diag_tc;
+import effects;
+import files;
+import generated.terminals;
+import intern;
+import lex;
+import loops_cmd;
+import modules;
+import sigs;
+import source;
+import tc_gates;
+import tc_rows;
+import text;
+import be.stack;
+import ir.bytes;
+import ir.model;
+import prims.col;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// The program facts the names are read from.
+pub view struct Env {
+    pub g: &stack.Graph,
+    pub m: &model.Module,
+    pub inv: &vec.Vec<u32>,
+    pub cg: &callgraph.Graph,
+    pub cl: &vec.Vec<u32>,
+    pub sg: &sigs.Sigs,
+    pub ds: &decls.Decls,
+    pub md: &modules.Modules,
+    pub nm: &intern.Interned,
+}
+
+// Per node of the stack section, the call-graph node it stands for: the inverse of
+// `lw_stack.section_ids`, whose numbers rise with the call-graph node.
+pub fn nodes_of_section(ids: &[u32]) -> vec.Vec<u32> {
+    let mut inv = vec.Vec::<u32>.new();
+    for u in 0..ids.len() {
+        if ids[u] != NONE { inv.push(u as% u32); }
+    }
+    return inv;
+}
+
+pub fn closure_index(cg: &callgraph.Graph) -> vec.Vec<u32> {
+    return effects.cl_index_table(cg);
+}
+
+// Node x of the bound's graph: a call-graph node by its source name, else the module fn.
+fn push_name(out: &mut vec.Vec<u8>, e: &Env, x: u32) {
+    if (x as usize) < e.g.n {
+        let mut tmp = vec.Vec::<u8>.new();
+        diag_effects.source_name(&mut tmp, e.cg, e.cl.as_slice(), e.sg, e.ds, e.md, e.nm, e.inv.as_slice()[x as usize]);
+        out.extend_from_slice(tmp.as_slice());
+    } else {
+        out.extend_from_slice(e.m.fn_path.row(e.g.pseudo.as_slice()[x as usize - e.g.n] as usize));
+    }
+}
+
+fn push_why(out: &mut vec.Vec<u8>, e: &Env, d: stack.Depth) {
+    let at = d.at;
+    if d.why == stack.W_INCOMPLETE {
+        bytes.push_str(out, "the call graph is incomplete");
+        return;
+    }
+    if d.why == stack.W_REC {
+        bytes.push_str(out, "reaches rec fn `");
+    } else if d.why == stack.W_CYCLE {
+        bytes.push_str(out, "reaches a call cycle through `");
+    } else if d.why == stack.W_FN_VALUE {
+        bytes.push_str(out, "calls a fn value with unknown targets in `");
+    } else {
+        bytes.push_str(out, "calls C code in `");
+    }
+    push_name(out, e, at);
+    out.push(96);
+}
+
+fn push_line(out: &mut vec.Vec<u8>, e: &Env, r: &stack.Report, what: &[u8], d: stack.Depth, has_acyclic: bool, acyclic: u64) {
+    bytes.push_str(out, "stack: ");
+    out.extend_from_slice(what);
+    bytes.push_str(out, ": ");
+    if d.why == stack.W_OK {
+        text.push_u64(out, d.bytes);
+    } else {
+        bytes.push_str(out, "unbounded (");
+        push_why(out, e, d);
+        bytes.push_str(out, "), [run] stack ");
+        text.push_u64(out, r.run_stack());
+        if has_acyclic {
+            bytes.push_str(out, " + ");
+            text.push_u64(out, acyclic);
+        }
+    }
+    bytes.push_str(out, " bytes\n");
+}
+
+// Whether call-graph node u is the body of a `spawn`.
+fn is_spawn(cg: &callgraph.Graph, t: &lex.Tokens, u: u32) -> bool {
+    if cg.kind.as_slice()[u as usize] != callgraph.NK_CLOSURE { return false; }
+    let tok = cg.tok.as_slice()[u as usize];
+    return tok != NONE && tok != callgraph.SITE_UNKNOWN && (tok as usize) < t.kind.len() && t.kind.as_slice()[tok as usize] == terminals.T_KW_SPAWN;
+}
+
+// The first start of thread k that is a `spawn` body, else NONE.
+fn spawn_start(e: &Env, r: &stack.Report, t: &lex.Tokens, k: usize) -> u32 {
+    let st = r.th_starts.row(k);
+    for j in 0..st.len() {
+        if (st[j] as usize) < e.g.n && is_spawn(e.cg, t, e.inv.as_slice()[st[j] as usize]) { return st[j]; }
+    }
+    return NONE;
+}
+
+// The lines of report `r`, appended to `out`.
+pub fn render(out: &mut vec.Vec<u8>, e: &Env, r: &stack.Report, fl: &files.FileList, root: &str, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) {
+    push_line(out, e, r, mem.str_bytes("main"), r.main, r.main_has_acyclic, r.main_acyclic);
+    let nt = r.th_func.len();
+    let mut sp_at = vec.Vec::<u32>.new();
+    for k in 0..nt { sp_at.push(spawn_start(e, r, t, k)); }
+    let ft = diag_out.file_table(fl, loops_cmd.root_dir(root).as_str());
+    let mut need = col.filled(ft.rank.len(), false);
+    let mut spans = vec.Vec::<u32>.new();
+    for k in 0..nt {
+        let s = sp_at.as_slice()[k];
+        if s == NONE {
+            spans.push(NONE);
+            spans.push(0);
+            continue;
+        }
+        let tok = e.cg.tok.as_slice()[e.inv.as_slice()[s as usize] as usize];
+        let (f, off, _) = modules.tok_span(lx, set, t, tok);
+        need.as_mut_slice()[f as usize] = true;
+        spans.push(f);
+        spans.push(off);
+    }
+    let lines = diag_out.Lines.of_needed(set, &ft, need.as_slice());
+    let mut what = vec.Vec::<u8>.new();
+    let mut path = vec.Vec::<u8>.new();
+    for k in 0..nt {
+        what.clear();
+        if sp_at.as_slice()[k] != NONE {
+            let f = spans.as_slice()[2 * k] as usize;
+            let (line, c) = lines.line_col(f, spans.as_slice()[2 * k + 1]);
+            path.clear();
+            loops_cmd.push_report_file(&mut path, fl, &ft, f);
+            bytes.push_str(&mut what, "spawn at ");
+            what.extend_from_slice(path.as_slice());
+            what.push(58);
+            text.push_u64(&mut what, line as u64);
+            what.push(58);
+            text.push_u64(&mut what, c as u64);
+        } else {
+            bytes.push_str(&mut what, "thread `");
+            let st = r.th_starts.row(k);
+            if st.len() > 0 && (st[0] as usize) < e.g.n {
+                push_name(&mut what, e, st[0]);
+            } else {
+                what.extend_from_slice(e.m.fn_path.row(r.th_func.as_slice()[k] as usize));
+            }
+            what.push(96);
+        }
+        push_line(out, e, r, what.as_slice(), r.th_depth.as_slice()[k], r.th_has_acyclic.as_slice()[k], r.th_acyclic.as_slice()[k]);
+    }
+}
+
+// The `emulated:` lines of the build summary: one per class U op inside an `emulate` block of the
+// last check of its body, in source order, for `target` (the target's name).
+pub fn emulated(out: &mut vec.Vec<u8>, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, fl: &files.FileList, root: &str, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, target: &[u8]) {
+    let g = &tc.em;
+    let mut rows = vec.Vec::<u32>.new();
+    for k in 0..g.len() {
+        let dd = g.d.as_slice()[k];
+        if g.pass.as_slice()[k] == tc.last_pass.as_slice()[dd as usize] { rows.push(k as% u32); }
+    }
+    if rows.len() == 0 { return; }
+    let order = text.sorted(rows.len(), fn(a: u32, b: u32) -> bool {
+        return g.lo.as_slice()[rows.as_slice()[a as usize] as usize] < g.lo.as_slice()[rows.as_slice()[b as usize] as usize];
+    });
+    let ft = diag_out.file_table(fl, loops_cmd.root_dir(root).as_str());
+    let mut need = col.filled(ft.rank.len(), false);
+    for i in 0..rows.len() {
+        let (f, _, _) = modules.tok_span(lx, set, t, g.lo.as_slice()[rows.as_slice()[i] as usize]);
+        need.as_mut_slice()[f as usize] = true;
+    }
+    let lines = diag_out.Lines.of_needed(set, &ft, need.as_slice());
+    let mut op = vec.Vec::<u8>.new();
+    let mut ty = vec.Vec::<u8>.new();
+    let mut path = vec.Vec::<u8>.new();
+    for i in 0..order.len() {
+        let k = rows.as_slice()[order.as_slice()[i] as usize] as usize;
+        let tok = g.lo.as_slice()[k];
+        let (f, s, _) = modules.tok_span(lx, set, t, tok);
+        let (line, c) = lines.line_col(f as usize, s);
+        tc_gates.op_text(&mut op, &sg.cx.tab, g.b.as_slice()[k], g.a.as_slice()[k]);
+        diag_tc.ty_text(&mut ty, sg, ds, nm, &g.sc.as_slice()[4 * k..4 * k + 4], g.a.as_slice()[k]);
+        path.clear();
+        loops_cmd.push_report_file(&mut path, fl, &ft, f as usize);
+        bytes.push_str(out, "emulated: ");
+        out.extend_from_slice(path.as_slice());
+        out.push(58);
+        text.push_u64(out, line as u64);
+        out.push(58);
+        text.push_u64(out, c as u64);
+        bytes.push_str(out, ": ");
+        out.extend_from_slice(op.as_slice());
+        bytes.push_str(out, " on ");
+        out.extend_from_slice(ty.as_slice());
+        bytes.push_str(out, " (");
+        out.extend_from_slice(target);
+        bytes.push_str(out, ")\n");
+    }
+}

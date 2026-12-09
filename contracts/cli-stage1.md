@@ -5,7 +5,7 @@
 | `--compiler auto\|cpu\|gpu` | `auto` (default): stage1 if a usable GPU and a matching stage1 image exist, otherwise stage0. `gpu` without a usable GPU → E1302, exit 1. `cpu` always runs stage0 |
 | `--dump=STAGE,...` `--dump-dir DIR` | Stage dumps ([stage-gates.md](stage-gates.md)), implemented identically by both compilers |
 | `stave daemon status\|stop\|evict [PKG_DIR]` | Show or stop the resident stage1 daemon, or drop its sessions for one package root ([resident-protocol.md](resident-protocol.md)). Run `stave daemon stop` before GPU benchmarks: an idle daemon still holds device memory |
-| `--timings` | Adds `compiler: gpu (stage1, <device>)` or `compiler: cpu (stage0)`, and per stage `ms`, `items`, `rounds`, `fallbacks`. Fallbacks are the number of times a stage left its parallel path for a slower one, always on the device (dense lexer rerun, chunk-local error re-parse, forward-backward SCC, warp worklist, match-task split) |
+| `--timings` | Adds `compiler: gpu (stage1, <device>)`, `compiler: cpu (stage0)`, or `compiler: cpu (stage1)` (the stage1 binary run directly), and per stage `ms`, `items`, `rounds`, `fallbacks`. Fallbacks are the number of times a stage left its parallel path for a slower one, always on the device (dense lexer rerun, chunk-local error re-parse, forward-backward SCC, warp worklist, match-task split) |
 
 **`stage1 ir check|fmt|elide FILE`** (the stage1 binary's IR text verbs, run directly; `stave ir`
 stays stage0's): load FILE as `stave ir` does ([checked-ir.md](checked-ir.md) "Loading" steps 1–5:
@@ -163,7 +163,7 @@ IR verifier rejects its lowered module fails, and the count of other exit-2 jobs
 also runs the roots stage0 rejects that stage1 accepts or does not lower
 (`be-gate/emit-rejects.txt`, capped) and fails when a root's set of statuses other than 1 changes.
 
-**`stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]`**
+**`stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]`**
 (the stage1 binary's package and single-file compiler drivers, run directly; `PATH` defaults to
 `.`): runs package/source discovery (reading `$STAVE_STD_DIR` or adjacent `std/` and `runtime/`),
 lexing, item cutting, parsing, name resolution, signatures, kinds, type checking, MIR building,
@@ -212,7 +212,7 @@ and canonical order), verifies `checked` IR, runs full `--release` passes + post
 `.stv` file). `build` refuses `kind = "lib"` packages, C-linking / called `extern "C"` imports, and
 invalid default output names without `-o` (exit 2); `check` skips codegen and allows `aarch64-*`
 targets and libraries, rejecting `-o` (exit 2). stage0's other `build` flags (`--features`,
-`--compiler`, `--timings`, `--cache`, `--alloc-check`, and `--watch` for `build`) are a usage
+`--compiler`, `--cache`, `--alloc-check`, and `--watch` for `build`) are a usage
 error naming `stave build` / `stave check` (exit 2); any other flag is an `unknown or unsupported
 flag`. CLI accepts a trailing bare `--` (while `-- ARGS`
 remains exit 2), prints `run \`stage1 --help\` for usage` on usage errors, and uses exit codes:
@@ -222,6 +222,19 @@ backend/link failure). The self-host gate `tools/ci-step/run.sh stage1-selfhost-
 `stage1_0` -> `stage1_1` -> `stage1_2` in both debug and `--release` modes (`timeout 1800`) and
 requires byte identity `cmp -s stage1_1 stage1_2`, matching stage0 dumps and runtime output plus
 matching `--release` `opt.txt` against `stage1 ir opt 0/ir.txt`.
+
+`build` and `check` print stage0's summary on stderr after the diagnostics, in stage0's order, also
+when the run found errors: with `--timings` the timings text (`compiler: cpu (stage1)`, one line
+per stage that ran, `total`; with `--diagnostics json` one `{"kind":"timings",...}` line instead,
+with `"compiler":"cpu (stage1)"`), then the `emulated:` lines, the `stack:` lines of a build that
+produced an executable, and `compiled on CPU (stage1) in <n> ms`; with `--diagnostics json` only
+the JSON timings line. The `emulated:` and `stack:` lines are stage0's for the same program and
+target. The stages are stage0's, in this order: `read lex items parse intern resolve typeck
+borrowck`, and for a build or a `check` that lowers (`--dump=lir|ir|opt`) `lower`; for a build
+`codegen link`. A stage is printed only if it ran: `lower` times the lowering, `codegen` the
+emission, `link` the stack tables and the link; `borrowck` has the bodies the type checker found
+no error in, or, where a body's error state is not decided, the bodies the checker visits. `rounds`
+and `fallbacks` are left out (this binary has no parallel rounds).
 
 **`stage1 run [PATH [ARGS...]] [--release] [--target T] [--diagnostics human|json] [-- ARGS...]`**
 (the stage1 binary's build-and-run, run directly; `stave run` stays stage0's): builds PATH as
@@ -320,6 +333,7 @@ module with the borrow side table, which stage0 lowers).
 
 **Summary line** (always printed by a compiling command, except under `--diagnostics json`):
 - `compiled on GPU (stage1, NVIDIA RTX A6000) in 412 ms`
+- `compiled on CPU (stage1) in 412 ms`: the stage1 binary run directly (`stage1 build`, `stage1 check`)
 - `compiled on CPU (no usable GPU: <reason>)`, where `<reason>` is one of `stage1 image missing`,
   `no NVIDIA driver`, `no device`, `compute capability 7.5 < 8.6`, `daemon not reachable`, or
   `out of device memory`
