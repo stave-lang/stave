@@ -208,7 +208,7 @@ export STAVE_STD_DIR="$ROOT"
 # Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's
 # whole as the bracket depth form (the item cut) and the expression form (the body checker); its
 # type form is in S1_E0005T.
-TYPES_EXACT_MIN=1281
+TYPES_EXACT_MIN=1282
 TYPES_UNKNOWN_PPM=4
 MIR_EXACT_MIN=1226
 MIR_UNKNOWN_PPM=8
@@ -222,7 +222,7 @@ LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
 # lines are).
 LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' ')"
-REC_MATCH_MIN=42
+REC_MATCH_MIN=44
 REC_REFUSED_MAX=7
 SHIFT_MATCH_MIN=4
 MEMBER_MATCH_MIN=93

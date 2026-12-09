@@ -714,8 +714,9 @@ pub fn build_all_within(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileLis
     let mut last: usize = 0;
     loop {
         let (g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, true, budget);
-        // a read with no node more than the last one: what it asks for is not made by asking
-        if mk.r.len() == 0 || g.nodes() <= last { return g; }
+        // a cut graph has no answer, however much more is made; a read with no node more than the
+        // last one: what it asks for is not made by asking
+        if g.capped || mk.r.len() == 0 || g.nodes() <= last { return g; }
         last = g.nodes();
         let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
         let n0 = tab.len();
@@ -1011,6 +1012,8 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     let ub = byte_bounds(&sg.cx.tab, sizes, aligns, &tc.tq.pa);
     let fns = g.nodes();
     for n in 0..fns {
+        // a cut graph is not read further: no check of it has an answer
+        if g.capped { break; }
         let d = g.decl.as_slice()[n] as usize;
         let a = rlo.as_slice()[d] as usize;
         let b = rlo.as_slice()[d + 1] as usize;
@@ -1020,7 +1023,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     // them): glue, instances. With no answer for the program, no instance body is read.
     st.phase2 = true;
     let mut i = fns;
-    while i < g.nodes() {
+    while i < g.nodes() && !g.capped {
         let k = g.kind.as_slice()[i];
         if k == NK_GLUE {
             expand_glue(&x, &mut g, &mut st, i as% u32);
@@ -1042,8 +1045,10 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         cg_vflow.std_flow(&vx, &mut fw, rlo.as_slice(), rows.as_slice());
     }
     let dx = x.drops_in();
-    cg_drops.held_entries(&dx, &mut st.drops, g.open.as_slice(), g.gty.as_slice(), &g.keys, g.entry.as_mut_slice(), st.modelled.as_slice(), rows.as_slice());
-    flow_edges(&x, &mut g, &mut st, &mut fw);
+    if !g.capped {
+        cg_drops.held_entries(&dx, &mut st.drops, g.open.as_slice(), g.gty.as_slice(), &g.keys, g.entry.as_mut_slice(), st.modelled.as_slice(), rows.as_slice());
+        flow_edges(&x, &mut g, &mut st, &mut fw);
+    }
     finish(&mut g, &mut st);
     let mk = mem.replace(&mut st.mk, Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: vec.Vec::<u32>.new(), w: vec.Vec::<u32>.new() });
     return (g, mk);
@@ -1377,6 +1382,7 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
         return;
     }
     let sure = fl0 & tc_facts.B_ERROR_UNK == 0 && ds.flags.as_slice()[d as usize] & decls.F_KERNEL == 0 && cg_drops.within_limits(x.sg, ds, x.tree, &x.ix, &mut st.ix, x.loc, x.nty, ub, d);
+    if x.whole_builtins && inst { want_fn_types(x, g, st, d, rows); }
     st.cur = n;
     st.sure_ctx = sure;
     fw.clear_fn_items();
@@ -1412,6 +1418,36 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
         cg_vflow.body_flow(&vx, &st.ranges, &mut st.ix, fw, g.of_decl.as_slice(), g.open.as_mut_slice(), g.exit.as_mut_slice(), n, d, rows, follow, pos.as_mut_slice(), f_tok.as_slice(), f_row.as_slice(), f_called.as_slice());
     }
     st.sure_ctx = true;
+}
+
+// Asks `build_all` to make the fn types of an instance's body (decl d, target rows `rows`) the
+// table lacks: the fn-value flow reads each binding, expression, fn item, and value call in the
+// instance, and a value whose type has no substitution in the table is in no slot or table, so a
+// call through it would have no edge. A type the table cannot hold leaves those calls unresolved.
+fn want_fn_types(x: &In, g: &mut Graph, st: &mut St, d: u32, rows: &[u32]) {
+    let it = x.ds.item.as_slice()[d as usize];
+    let base = x.tree.item_node.as_slice()[it as usize] as usize;
+    let top = base + x.ds.node.as_slice()[d as usize] as usize;
+    let lo = top - x.tree.size.as_slice()[top] as usize;
+    let mut lack = false;
+    for r in lo..top + 1 {
+        if want_fn_type(x, st, x.loc[r]) { lack = true; }
+        if want_fn_type(x, st, x.nty[r]) { lack = true; }
+    }
+    for j in 0..rows.len() {
+        let r = rows[j] as usize;
+        let k = x.fx.kind.as_slice()[r];
+        if k == tc_facts.T_FN && want_fn_type(x, st, x.fx.val.as_slice()[r]) { lack = true; }
+        if k == tc_facts.T_FN_VALUE && want_fn_type(x, st, x.fx.ty.as_slice()[r]) { lack = true; }
+    }
+    if lack { g.unknown(W_CALL); }
+}
+
+// Whether fn type t of the body being read has no substitution in the table (then asked for).
+fn want_fn_type(x: &In, st: &mut St, t: u32) -> bool {
+    if !cg_whole.is_fn_ty(&x.sg.cx.tab, t) || x.ix.sub(&x.sg.cx.tab, &mut st.ix, t) != NONE { return false; }
+    want(st, t as usize, NONE, false);
+    return true;
 }
 
 // Marks non-`TK_FN` declared parameters of node `n` whose substituted type is `TK_FN` as `SRC_TOP`.
