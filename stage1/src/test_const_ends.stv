@@ -191,3 +191,14 @@ test fn shift_in_a_body_checked_again() {
     }
     debug.assert(n == 1 && d.len() == 1, "once");
 }
+
+// Generic variants and struct literals nested in a tuple, an array, a field, a payload, or an
+// `if` arm take their arguments from the wanted type: no E0904.
+test fn nested_generic_values_decided() {
+    let (d, tc, o) = run("struct W<T> { pub v: T }\nimpl<T: Copy> Copy for W<T> {}\nconst A: (Option<u32>, u8) = (Option.Some(1), 2);\nconst B: [Option<u16>; 2] = [Option.None, Option.Some(3)];\nconst C: W<Option<u8>> = W.{ v: Option.Some(4) };\nconst D: Option<Option<u32>> = Option.Some(Option.None);\nconst E: Option<W<u32>> = Option.Some(W.{ v: 5 });\nconst H: (u32, Option<u32>) = (1, if true then Option.Some(2) else Option.None);\nfn main() {}\n");
+    debug.assert(d.len() == 0, "no diagnostic");
+    let names = ["A", "B", "C", "D", "E", "H"];
+    for k in 0..names.len() {
+        debug.assert(!test_static_sync.has_error(&tc, &o, names[k]), "each has a value");
+    }
+}

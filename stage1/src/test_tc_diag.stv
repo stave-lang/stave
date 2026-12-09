@@ -635,6 +635,12 @@ test fn variant_without_payload_called() {
     debug.assert(d.len() == 3, "one report each");
 }
 
+// A tuple variant called, and a struct literal after an alias, `Self`, or a turbofish: no E0201.
+test fn tuple_variant_called_and_literal_heads() {
+    let (d, _) = check("enum E { A, B(u8) }\nenum G<T> { A, B(T) }\nstruct P { pub a: u32 }\ntype Q = P;\nstruct W<T> { pub v: T }\nimpl P {\n    pub fn mk() -> Self { return Self.{ a: 1 }; }\n}\nfn f() {\n    let e = E.B(1u8);\n    let g = G.B(2u8);\n    let q = Q.{ a: 1 };\n    let w = W::<u32>.{ v: 1 };\n    let p = P.mk();\n}\nfn main() {}\n");
+    debug.assert(d.len() == 0, "no diagnostic");
+}
+
 // A tuple variant called with `()` under a context of the error type is E0201 `arity`, as under
 // any other context.
 test fn variant_without_payload_under_error_context() {
