@@ -876,9 +876,11 @@ fn dominating_check(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, che
 }
 
 fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
-    // At level `opt` the index may be a constant a param was replaced by: one a `u64` holds is
-    // non-negative, and the `lt` against a length compares unsigned.
-    if !unsigned_op(m, bm, idx) && !(m.level == model.LEVEL_OPT && konst(m, bm, idx).0) { return NONE; }
+    // At level `opt` the index may be a constant a param was replaced by, against a slice's length:
+    // one a `u64` holds is non-negative, and the `lt` against that `usize` length compares
+    // unsigned. Against an array's constant length the `lt` would compare two untyped constants,
+    // and a constant below that length has its proof already, so there it is refused.
+    if !unsigned_op(m, bm, idx) && !(m.level == model.LEVEL_OPT && !has_len && konst(m, bm, idx).0) { return NONE; }
     let mut t = bm.block_of.as_slice()[i as usize] as usize;
     while t < g.nb {
         let (ok_e, top, pol) = g.edge_cond(m, bm.blo, t);

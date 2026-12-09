@@ -918,6 +918,8 @@ test fn opt_level_get_and_constant_loop_bound() {
     debug.assert(opt_unguarded(CHECKED_LEVEL, ok.as_slice()) == 1, "below opt a constant index has no loop bound");
     debug.assert(opt_unguarded(OPT_LEVEL, const_body("lt", "%1").as_slice()) == 1, "a constant tested against another slice's length");
     debug.assert(opt_unguarded(OPT_LEVEL, const_body("le", "%2").as_slice()) == 1, "a constant at most the length");
+    let two_consts = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = lt t2 9223372036854775808 4", "  cbr %1 b1() b2()", "b1():", "  %2 = addr.elem t5 %0 9223372036854775808", "  %3 = load t1 %2", "  ret %3", "b2():", "  ret 0", "}"]);
+    debug.assert(opt_unguarded(OPT_LEVEL, two_consts.as_slice()) == 1, "a constant past an array's length behind a test of two constants");
 }
 
 // `pick` once its callee `small` (`ensures(result < 4)`) is inlined: the test `cond` on `%1`,
