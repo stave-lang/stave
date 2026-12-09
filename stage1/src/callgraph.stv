@@ -178,7 +178,8 @@ pub struct Graph {
     pub e_deny: vec.Vec<u8>,
     // per value site and node it reaches: (caller, token, callee), unsorted
     pub value_calls: vec.Vec<(u32, u32, u32)>,
-    // the user generic fns and methods declared `rec fn`, by decl
+    // the user generic fns and methods declared `rec fn` that may have an instance
+    // (`may_instance`), by decl
     pub rec_generic: vec.Vec<u32>,
     pub x86: bool,
     pub whole: bool,
@@ -997,7 +998,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         let (par, own) = x.gens(d as% u32);
         if par + own > 0 {
             if !x.instanced(d as% u32) { g.unknown(W_GENERIC); }
-            if x.pkg_kind(d as% u32) == PK_USER && ds.flags.as_slice()[d] & decls.F_REC != 0 { g.rec_generic.push(d as% u32); }
+            if x.pkg_kind(d as% u32) == PK_USER && ds.flags.as_slice()[d] & decls.F_REC != 0 && may_instance(ds, fl, nm, t, tree, d as% u32) { g.rec_generic.push(d as% u32); }
             continue;
         }
         if ds.flags.as_slice()[d] & decls.F_DISPATCH != 0 { continue; }
@@ -1074,6 +1075,36 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
     finish(&mut g, &mut st);
     let mk = mem.replace(&mut st.mk, Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: vec.Vec::<u32>.new(), w: vec.Vec::<u32>.new() });
     return (g, mk);
+}
+
+// Whether generic fn or method d may have an instance: it is a method of a trait impl (called
+// through the trait, also where no name is written: drops, f-strings, operators, loops), or an
+// identifier of a user package's file, or an f-string hole, outside its own declaration has its
+// name. A fn or inherent method is called or taken as a value only by its name, and a built-in
+// package's code never names a user one.
+fn may_instance(ds: &decls.Decls, fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, d: u32) -> bool {
+    let p = ds.parent.as_slice()[d as usize];
+    if ds.kind.as_slice()[d as usize] == decls.DK_METHOD && (p == NONE || ds.flags.as_slice()[p as usize] & decls.F_TRAIT_IMPL != 0) { return true; }
+    let it = ds.item.as_slice()[d as usize];
+    let nd = ds.node.as_slice()[d as usize];
+    let name = ds.name.as_slice()[d as usize];
+    let nf = fl.file_pkg.len();
+    if it == NONE || nd == NONE || name == NONE || t.file_tok.len() != nf + 1 { return true; }
+    let v = tree.item_node.as_slice()[it as usize] as usize + nd as usize;
+    let lo = tree.tok.as_slice()[v];
+    let hi = tree.tok_end.as_slice()[v];
+    let ts = nm.tok_str.as_slice();
+    for f in 0..nf {
+        if fl.pkg_builtin.as_slice()[fl.file_pkg.as_slice()[f] as usize] { continue; }
+        for k in t.file_tok.as_slice()[f]..t.file_tok.as_slice()[f + 1] {
+            if ts[k as usize] == name && (k < lo || k >= hi) { return true; }
+        }
+    }
+    for h in 0..nm.hole_str.len() {
+        let at = nm.hole_tok.as_slice()[h];
+        if nm.hole_str.as_slice()[h] == name && (at < lo || at >= hi) { return true; }
+    }
+    return false;
 }
 
 // The drops of fn node n's body (target rows `rows`; `sure`: stage0's answer for the body is

@@ -787,18 +787,43 @@ test fn lone_rec_reaching_an_open_node() {
 
 const GENERIC_REC_LONE: &str = "rec fn deep<X>(x: X, n: u32) -> u32 {\n    return n;\n}\nrec fn down<X>(x: X, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return down(x, n - 1);\n}\nstruct W<T> {\n    v: T,\n}\nimpl<T> W<T> {\n    rec fn get(&self, n: u32) -> u32 {\n        return n;\n    }\n}\nfn main() {\n    let r = deep(1u8, 3) + deep(1u16, 3) + down(1u8, 2);\n    let w = W.{ v: 1u8 };\n    let k = w.get(1);\n}\n";
 
-const GENERIC_REC_UNSEEN: &str = "struct G<T> {\n    o: T,\n}\nrec fn deep<X>(x: X) -> u32 {\n    return 1u32;\n}\nfn main() {\n    let p: G<u8> = G.{ o: 1u8 };\n}\n";
+// a partial graph (a user generic type) with an open node (`far`, past the byte limits)
+const UNSEEN_BASE: &str = "struct G<T> {\n    o: T,\n}\nfn far() -> u32 {\n    let a: [u8; 300000000] = [0u8; 300000000];\n    return a[0] as u32;\n}\nfn main() {\n    let p: G<u8> = G.{ o: 1u8 };\n    let f = far();\n}\n";
+
+const UNSEEN_UNNAMED: &str = "rec fn deep<X>(x: X, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return deep(x, n - 1);\n}\nimpl<T> G<T> {\n    rec fn size(&self, n: u32) -> u32 {\n        if n == 0 { return 0; }\n        return self.size(n - 1);\n    }\n}\n";
+
+const UNSEEN_NAMED: &str = "rec fn deep<X>(x: X) -> u32 {\n    return 1u32;\n}\nfn other() -> u32 {\n    let deep = 1u32;\n    return deep;\n}\n";
+
+const UNSEEN_TRAIT: &str = "trait Sz {\n    fn sz(&self) -> u32;\n}\nimpl<T> Sz for G<T> {\n    rec fn sz(&self) -> u32 {\n        return 1u32;\n    }\n}\n";
+
+fn with(base: &str, more: &str) -> string.String {
+    let mut s = string.String.from_str(base);
+    s.push_str(more);
+    return s;
+}
 
 test fn generic_rec_on_no_cycle() {
     let r = run_all(GENERIC_REC_LONE);
     let w = r.messages(1411);
     debug.assert(r.count(1411) == 2 && has(&w, "`rec fn main.deep` is on no call cycle") && has(&w, "`rec fn main.W.get` is on no call cycle") && !r.lone, "a generic `rec fn` whose instances are on no cycle: one E1411 for its declaration; one on a cycle: none");
-    let s = run_all(GENERIC_REC_UNSEEN);
+}
+
+test fn generic_rec_without_an_instance() {
+    let b = run_all(UNSEEN_BASE);
     let mut open = false;
-    for v in 0..s.g.nodes() {
-        open = open || s.g.open.as_slice()[v];
+    for v in 0..b.g.nodes() {
+        open = open || b.g.open.as_slice()[v];
     }
-    debug.assert(!s.g.whole && s.count(1411) == 0 && s.lone == open, "no instance in a graph that may lack one behind an open node: short; with no open node, none lacks");
+    debug.assert(!b.g.whole && open && !b.lone, "the base: a partial graph with an open node");
+    let u_src = with(UNSEEN_BASE, UNSEEN_UNNAMED);
+    let u = run_all(u_src.as_str());
+    debug.assert(u.count(1411) == 0 && !u.lone, "a generic fn and an inherent method named only in their own bodies have no instance: no E1411, not short");
+    let n_src = with(UNSEEN_BASE, UNSEEN_NAMED);
+    let n = run_all(n_src.as_str());
+    debug.assert(n.count(1411) == 0 && n.lone, "its name written elsewhere: an instance may be behind the open node, short");
+    let t_src = with(UNSEEN_BASE, UNSEEN_TRAIT);
+    let t = run_all(t_src.as_str());
+    debug.assert(t.count(1411) == 0 && t.lone, "a method of a trait impl may be called with no name written: short");
 }
 
 const REC_BODY_ERROR: &str = "rec fn lone(n: u32) -> u32 {\n    let b: u32 = 1u8;\n    if n == 0 { return 0; }\n    return lone(n - 1);\n}\nfn main() {\n    let r = lone(1);\n}\n";
