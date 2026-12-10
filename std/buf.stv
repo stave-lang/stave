@@ -293,8 +293,8 @@ impl ByteWriter {
     }
 
     pub fn into_vec(self) -> vec.Vec<u8> {
-        let ByteWriter.{ buf } = self;
-        return buf;
+        let mut w = self;
+        return mem.replace(&mut w.buf, vec.Vec::<u8>.new());
     }
 
     pub fn write_bytes(&mut self, bytes: &[u8]) {
