@@ -454,7 +454,7 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
         "  %33 = addr.enum_field t10 %13 1 1",
         "  %34 = addr.elem t23 %14 %2",
         "  %35 = addr.elem t11 %16 %2",
-        "  %36 = addr.elem t23 %14 3",
+        "  %36 = addr.elem t23 %14 2",
         "  %37 = slice.len t2 %6",
         "  check.bounds () %2 %37 !0",
         "  %38 = addr.elem t10 %6 %2",
@@ -501,7 +501,7 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
 
     // Constant out-of-range array `get` is legal at IR level `opt` and lowers to a bounds trap.
     let ld_opt = parse_ir(&[
-        "stave.ir 4 \"aarch64-linux\" opt checked",
+        "stave.ir 4 \"aarch64-linux\" release opt",
         "site 0 \"src/a.stv\" 20 2 t.oob_get",
         "type t0 int u 8",
         "type t1 array t0 3",
