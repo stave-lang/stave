@@ -1,0 +1,77 @@
+// Tests for `betool emit` and `betool fns` dispatch across x86-64, AArch64, and unsupported
+// targets.
+import cmd_emit;
+import cmd_fns;
+import ir.test_wcheck;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn has(hay: &[u8], needle: &str) -> bool {
+    return test_wcheck.contains_bytes(hay, mem.str_bytes(needle));
+}
+
+const A64_SAMPLE: &str = "stave.ir 4 \"aarch64-linux\" debug checked\ntype t0 int u size\ntype t1 ptr const t0\ntype t2 int s 32\ntype t3 int u 64\ntype t4 bool\nstr s0 \"hi\"\nstatic 0 t3 app.ZERO\nmain @2\nfn @0 runtime.start.entry(t1) known {\nb0(%0: t1):\n  %1 = call t2 @2\n  unreachable\n}\nfn @1 app.helper() -> t2 {\nb0():\n  ret 7\n}\nfn @2 app.main() -> t2 {\nb0():\n  %0 = call t2 @1\n  ret %0\n}\nfn @3 app.trap_fn(t4) {\nb0(%0: t4):\n  cbr %0 b1() b2()\nb1():\n  ret\nb2():\n  panic.bounds ()\n  unreachable\n}\nfn @4 app.pending(t2, t2) -> t2 {\nb0(%0: t2, %1: t2):\n  %2 = add t2 %0 %1\n  ret %2\n}\n";
+
+test fn a64_emit_emits_aarch64_objin_and_masks_unbuilt() {
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let code = cmd_emit.emit_src(mem.str_bytes("a64.ir"), mem.str_bytes(A64_SAMPLE), &mut out, &mut err);
+    debug.assert(code == 0 && err.len() == 0, "a64 emit succeeds");
+    let s = out.as_slice();
+    debug.assert(has(s, "machine aarch64\npage_size 65536\n"), "aarch64 machine and page size");
+    debug.assert(has(s, "func \"app.helper\" "), "built fn emitted");
+    debug.assert(has(s, "rodata \"__stave_strings\" "), "single strings blob emitted");
+    debug.assert(has(s, "bss \"app.ZERO\" 8 8\n"), "bss static emitted");
+    debug.assert(has(s, "func \"__stave_fmod\" "), "fmod stub emitted");
+    debug.assert(has(s, "unsupported \"app.pending\" \"isel.inst\"\n"), "pending fn masked");
+    debug.assert(has(s, "entry \"_start\"\nend\n"), "entry and end emitted");
+}
+
+test fn a64_fns_emits_per_fn_code_roles_and_relocs() {
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let code = cmd_fns.fns_src(mem.str_bytes("a64.ir"), mem.str_bytes(A64_SAMPLE), &mut out, &mut err, -1);
+    debug.assert(code == 0 && err.len() == 0, "a64 fns succeeds");
+    let s = out.as_slice();
+    debug.assert(has(s, "fns 1\nfn 0 "), "fns header and fn 0");
+    debug.assert(has(s, "reloc ") && has(s, " a64_branch26 fn.1 0\n"), "a64_branch26 role reloc");
+    debug.assert(!has(s, " trap "), "no trap role on aarch64");
+    debug.assert(has(s, "fn 4 unsupported \"isel.inst\"\n"), "unbuilt fn marked unsupported");
+    debug.assert(has(s, "end\n"), "fns footer");
+}
+
+test fn sve_and_non_cpu_targets_dispatch_cleanly() {
+    let sve = "stave.ir 4 \"aarch64-linux+sve\" debug checked\ntype t0 int s 32\nmain @0\nfn @0 app.main() -> t0 {\nb0():\n  ret 0\n}\n";
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let c1 = cmd_emit.emit_src(mem.str_bytes("sve.ir"), mem.str_bytes(sve), &mut out, &mut err);
+    debug.assert(c1 == 0 && has(out.as_slice(), "machine aarch64\n"), "sve target emits aarch64");
+
+    out.clear();
+    err.clear();
+    let c2 = cmd_fns.fns_src(mem.str_bytes("sve.ir"), mem.str_bytes(sve), &mut out, &mut err, -1);
+    debug.assert(c2 == 0 && has(out.as_slice(), "fn 0 "), "sve target compiles fns");
+
+    let gpu = "stave.ir 4 \"gpu-sm86\" debug checked\ntype t0 int s 32\nmain @0\nfn @0 app.main() -> t0 {\nb0():\n  ret 0\n}\n";
+    out.clear();
+    err.clear();
+    let g1 = cmd_emit.emit_src(mem.str_bytes("gpu.ir"), mem.str_bytes(gpu), &mut out, &mut err);
+    debug.assert(g1 == 2 && has(err.as_slice(), "betool: emit: not built: a target of another arch\n"), "gpu emit exits 2");
+
+    out.clear();
+    err.clear();
+    let g2 = cmd_fns.fns_src(mem.str_bytes("gpu.ir"), mem.str_bytes(gpu), &mut out, &mut err, -1);
+    debug.assert(g2 == 2 && has(err.as_slice(), "betool: fns: not built: a target of another arch\n"), "gpu fns exits 2");
+
+    let x64 = "stave.ir 4 \"x86_64-linux-v2\" debug checked\ntype t0 int s 32\nmain @1\nfn @0 app.h() -> t0 {\nb0():\n  ret 1\n}\nfn @1 app.main() -> t0 {\nb0():\n  %0 = call t0 @0\n  ret %0\n}\n";
+    out.clear();
+    err.clear();
+    let x1 = cmd_emit.emit_src(mem.str_bytes("x64.ir"), mem.str_bytes(x64), &mut out, &mut err);
+    debug.assert(x1 == 0 && has(out.as_slice(), "machine x86_64\n"), "x64 emit intact");
+
+    out.clear();
+    err.clear();
+    let x2 = cmd_fns.fns_src(mem.str_bytes("x64.ir"), mem.str_bytes(x64), &mut out, &mut err, -1);
+    debug.assert(x2 == 0 && has(out.as_slice(), " x86_pc32 fn.0 "), "x64 fns intact");
+}

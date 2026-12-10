@@ -21,7 +21,8 @@
 # the unit's own counts) and prints each difference. `be_stage1` builds the stage1 binary as
 # $STAGE1 (once per run).
 #
-# Units: obj objdyn layout plan stack x64enc x64vex x64evex x64mod x64fn irbuild. The corpus is made only when a named unit
+# Units: obj objdyn layout plan stack x64enc x64vex x64evex a64enc a64simd x64mod x64fn irbuild (plus
+# staged AArch64 lowering units a64mod and a64fn when named explicitly). The corpus is made only when a named unit
 # reads it (every unit but those in NO_CORPUS). The units of the code generator share
 # tools/ci-step/be-gate/lib.sh (stage0's link input texts, the landed lowerings of
 # be-gate/ops-UNIT.txt); `x64fn` compares a fn once every lowering it needs is landed
@@ -42,9 +43,13 @@ S0="$ROOT/target/$PROFILE/stave"
 STAGE1="$OUT/stage1"
 BETOOL="$OUT/betool"
 TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
-UNITS="obj objdyn layout plan stack x64enc x64vex x64evex x64mod x64fn irbuild"
+UNITS="obj objdyn layout plan stack x64enc x64vex x64evex a64enc a64simd x64mod x64fn irbuild"
+# Staged AArch64 lowering units accepted when named explicitly; kept out of default UNITS until
+# all AArch64 lowering families are wired into stage1/a64/src/func.stv and reach non-zero floors.
+OPTIONAL_UNITS="a64mod a64fn"
+ALL_UNITS="$UNITS $OPTIONAL_UNITS"
 # units whose gate reads no text of this corpus (`stack` makes texts of its own)
-NO_CORPUS="x64enc x64vex x64evex stack objdyn"
+NO_CORPUS="x64enc x64vex x64evex a64enc a64simd stack objdyn"
 CORPUS_SRC="${STAVE_BE_CORPUS_SRC:-stage0}"
 case "$CORPUS_SRC" in
   stage0 | stage1) ;;
@@ -76,10 +81,10 @@ fi
 
 run_units="${*:-$UNITS}"
 for u in $run_units; do
-  case " $UNITS " in
+  case " $ALL_UNITS " in
     *" $u "*) ;;
     *)
-      echo "stage1-be-gate: unknown unit \`$u\` (units: $UNITS)" >&2
+      echo "stage1-be-gate: unknown unit \`$u\` (units: $ALL_UNITS)" >&2
       exit 2
       ;;
   esac
