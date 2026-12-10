@@ -1,0 +1,347 @@
+// CPU unit tests for `gpu_opt.live` and `gpu_opt.regalloc` over real IR loaded via `ir.load`.
+import live;
+import regalloc;
+import ir.bytes;
+import ir.load;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.vec;
+
+fn build_ir(target: &str, types_src: &str, body_src: &str) -> read.Loaded {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"");
+    bytes.push_str(&mut src, target);
+    bytes.push_str(&mut src, "\" release opt\n");
+    bytes.push_str(&mut src, types_src);
+    bytes.push_str(&mut src, body_src);
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "test IR module failed to load");
+    return ld;
+}
+
+fn graph_has_edge(ig: &regalloc.InterferenceGraph, u: usize, v: u32) -> bool {
+    let nbrs = ig.neighbors(u);
+    for i in 0..nbrs.len() {
+        if nbrs[i] == v { return true; }
+    }
+    return false;
+}
+
+fn point_disjoint(live_vals: &[u32], alloc: &regalloc.Allocation) -> bool {
+    let vc = alloc.val_class.as_slice();
+    let reg = alloc.reg.as_slice();
+    let spill = alloc.spill_slot.as_slice();
+    for i in 0..live_vals.len() {
+        let u = live_vals[i] as usize;
+        if vc[u] == regalloc.RC_NONE { continue; }
+        for j in i + 1..live_vals.len() {
+            let v = live_vals[j] as usize;
+            if vc[v] == regalloc.RC_NONE || u == v { continue; }
+            if reg[u] != regalloc.NO_REG && reg[v] != regalloc.NO_REG && vc[u] == vc[v] && reg[u] == reg[v] {
+                return false;
+            }
+            if spill[u] != regalloc.NO_SPILL && spill[v] != regalloc.NO_SPILL && spill[u] == spill[v] {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Independent instruction-level verification directly from `Liveness` without reading CSR edges.
+fn verify_ir_points(m: &model.Module, lv: &live.Liveness, alloc: &regalloc.Allocation) -> bool {
+    let mut active = vec.Vec::<u32>.new();
+    for gb in 0..lv.num_blks {
+        if !lv.blk_reach.as_slice()[gb] { continue; }
+        let f = lv.blk_func.as_slice()[gb];
+        if f == model.NONE { continue; }
+        let vlo = m.fn_val_lo.as_slice()[f as usize];
+        let nv = m.fn_val_n.as_slice()[f as usize];
+        active.clear();
+        active.extend_from_slice(lv.live_out_of(gb));
+        if !point_disjoint(active.as_slice(), alloc) { return false; }
+
+        let top = m.blk_topnd.as_slice()[gb];
+        if top != model.NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
+            let id = m.opnd_id.as_slice()[top as usize];
+            if id < nv { regalloc.insert_sorted(&mut active, vlo + id); }
+        }
+        let tl = m.blk_tgt_lo.as_slice()[gb] as usize;
+        let tn = m.blk_tgt_n.as_slice()[gb] as usize;
+        for t in tl..tl + tn {
+            let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            let on = m.tgt_opnd_n.as_slice()[t] as usize;
+            for o in ol..ol + on {
+                if m.opnd_kind.as_slice()[o] == model.O_VALUE {
+                    let id = m.opnd_id.as_slice()[o];
+                    if id < nv { regalloc.insert_sorted(&mut active, vlo + id); }
+                }
+            }
+        }
+        if !point_disjoint(active.as_slice(), alloc) { return false; }
+
+        let il = m.blk_ins_lo.as_slice()[gb] as usize;
+        let inum = m.blk_ins_n.as_slice()[gb] as usize;
+        let mut k = inum;
+        while k > 0 {
+            k = k - 1;
+            let ins = il + k;
+            let res = m.ins_res.as_slice()[ins];
+            if res != model.NONE && res < nv {
+                regalloc.insert_sorted(&mut active, vlo + res);
+                if !point_disjoint(active.as_slice(), alloc) { return false; }
+                regalloc.remove_sorted(&mut active, vlo + res);
+            }
+            let ol = m.ins_opnd_lo.as_slice()[ins] as usize;
+            let on = m.ins_opnd_n.as_slice()[ins] as usize;
+            for o in ol..ol + on {
+                if m.opnd_kind.as_slice()[o] == model.O_VALUE {
+                    let id = m.opnd_id.as_slice()[o];
+                    if id < nv { regalloc.insert_sorted(&mut active, vlo + id); }
+                }
+            }
+        }
+
+        let pv = m.blk_val_lo.as_slice()[gb];
+        let pn = m.blk_param_n.as_slice()[gb];
+        for j in 0..pn {
+            regalloc.insert_sorted(&mut active, vlo + pv + j);
+        }
+        if !point_disjoint(active.as_slice(), alloc) { return false; }
+    }
+    return true;
+}
+
+fn check_pair_set_canonical(blk: &[u32], val: &[u32]) -> bool {
+    if blk.len() != val.len() { return false; }
+    for i in 1..blk.len() {
+        let prev_b = blk[i - 1];
+        let cur_b = blk[i];
+        if cur_b < prev_b { return false; }
+        if cur_b == prev_b && val[i] <= val[i - 1] { return false; }
+    }
+    return true;
+}
+
+test fn diamond_cfg_liveness_and_coloring() {
+    let ld = build_ir(
+        "x86_64-linux-v2",
+        "type t0 int u 64\ntype t1 bool\n",
+        "fn @0 t.diamond(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 10\n  cbr %2 b1() b2()\nb1():\n  %3 = add.wrap t0 %0 1\n  br b3(%3)\nb2():\n  %4 = sub.wrap t0 %0 1\n  br b3(%4)\nb3(%5: t0):\n  %6 = add.wrap t0 %5 %1\n  ret %6\n}\n",
+    );
+    let m = &ld.m;
+    let lv = live.compute(m);
+    debug.assert(check_pair_set_canonical(lv.live_in_blk.as_slice(), lv.live_in_val.as_slice()), "diamond live_in canonical");
+    debug.assert(check_pair_set_canonical(lv.live_out_blk.as_slice(), lv.live_out_val.as_slice()), "diamond live_out canonical");
+    debug.assert(lv.live_in_of(0).len() == 0, "b0 live_in empty");
+    debug.assert(lv.live_out_of(0).eq(&[0u32, 1]), "b0 live_out");
+    debug.assert(lv.live_in_of(1).eq(&[0u32, 1]), "b1 live_in");
+    debug.assert(lv.live_out_of(1).eq(&[1u32]), "b1 live_out");
+    debug.assert(lv.live_in_of(2).eq(&[0u32, 1]), "b2 live_in");
+    debug.assert(lv.live_out_of(2).eq(&[1u32]), "b2 live_out");
+    debug.assert(lv.live_in_of(3).eq(&[1u32]), "b3 live_in");
+    debug.assert(lv.live_out_of(3).len() == 0, "b3 live_out empty");
+
+    let ig = regalloc.build_interference(m, &lv, regalloc.TARGET_X64);
+    debug.assert(graph_has_edge(&ig, 0, 1), "%0 and %1 interfere");
+    debug.assert(graph_has_edge(&ig, 1, 2), "%1 and %2 interfere");
+    debug.assert(graph_has_edge(&ig, 1, 3), "%1 and %3 interfere");
+    debug.assert(graph_has_edge(&ig, 1, 4), "%1 and %4 interfere");
+    debug.assert(graph_has_edge(&ig, 1, 5), "%1 and %5 interfere");
+    debug.assert(!graph_has_edge(&ig, 3, 4), "%3 and %4 in opposite diamond arms do not interfere");
+
+    let alloc = regalloc.color_graph(m, &lv, &ig, regalloc.TargetRegs.x64());
+    debug.assert(regalloc.verify_allocation(m, &lv, &ig, &alloc), "diamond verify_allocation");
+    debug.assert(verify_ir_points(m, &lv, &alloc), "diamond instruction-level verify");
+    debug.assert(alloc.fn_spills.as_slice()[0] == 0, "diamond zero spills");
+
+    let tight = regalloc.color_graph(m, &lv, &ig, regalloc.TargetRegs.x64_with(2, 2));
+    debug.assert(regalloc.verify_allocation(m, &lv, &ig, &tight), "diamond tight verify_allocation");
+    debug.assert(verify_ir_points(m, &lv, &tight), "diamond tight instruction-level verify");
+}
+
+test fn loop_with_induction_phi_and_multi_block_body() {
+    let ld = build_ir(
+        "x86_64-linux-v2",
+        "type t0 int u 64\ntype t1 bool\n",
+        "fn @0 t.loop_sum(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  br b1(0, 0)\nb1(%2: t0, %3: t0):\n  %4 = lt t1 %2 %0\n  cbr %4 b2() b4()\nb2():\n  %5 = add.wrap t0 %2 1\n  br b3()\nb3():\n  %6 = add.wrap t0 %3 %1\n  %7 = add.wrap t0 %6 %2\n  br b1(%5, %7)\nb4():\n  ret %3\n}\n",
+    );
+    let m = &ld.m;
+    let lv = live.compute(m);
+    debug.assert(lv.live_in_of(0).len() == 0, "loop b0 live_in");
+    debug.assert(lv.live_out_of(0).eq(&[0u32, 1]), "loop b0 live_out");
+    debug.assert(lv.live_in_of(1).eq(&[0u32, 1]), "loop header live_in excludes header params");
+    debug.assert(lv.live_out_of(1).eq(&[0u32, 1, 2, 3]), "loop header live_out");
+    debug.assert(lv.live_in_of(2).eq(&[0u32, 1, 2, 3]), "loop b2 live_in");
+    debug.assert(lv.live_out_of(2).eq(&[0u32, 1, 2, 3, 5]), "loop b2 live_out carries %5 into b3 terminator");
+    debug.assert(lv.live_in_of(3).eq(&[0u32, 1, 2, 3, 5]), "loop b3 live_in");
+    debug.assert(lv.live_out_of(3).eq(&[0u32, 1]), "loop backedge live_out");
+    debug.assert(lv.live_in_of(4).eq(&[3u32]), "loop exit live_in");
+    debug.assert(lv.live_out_of(4).len() == 0, "loop exit live_out");
+
+    let ig = regalloc.build_interference(m, &lv, regalloc.TARGET_X64);
+    debug.assert(graph_has_edge(&ig, 2, 3), "header params %2 and %3 interfere");
+    debug.assert(graph_has_edge(&ig, 5, 1), "%5 interferes with loop-invariant %1");
+    debug.assert(graph_has_edge(&ig, 5, 2), "%5 interferes with %2 across b3");
+    debug.assert(graph_has_edge(&ig, 5, 3), "%5 interferes with %3 across b3");
+
+    let alloc = regalloc.color_graph(m, &lv, &ig, regalloc.TargetRegs.x64());
+    debug.assert(regalloc.verify_allocation(m, &lv, &ig, &alloc), "loop verify_allocation");
+    debug.assert(verify_ir_points(m, &lv, &alloc), "loop instruction-level verify");
+    debug.assert(alloc.fn_spills.as_slice()[0] == 0, "loop zero spills");
+
+    let forced = regalloc.color_graph(m, &lv, &ig, regalloc.TargetRegs.x64_with(2, 2));
+    debug.assert(regalloc.verify_allocation(m, &lv, &ig, &forced), "loop tight verify_allocation");
+    debug.assert(verify_ir_points(m, &lv, &forced), "loop tight instruction-level verify");
+    debug.assert(forced.fn_spills.as_slice()[0] >= 3, "loop k=2 forces spills");
+}
+
+test fn switch_terminator_operands_and_bodiless_fn() {
+    let ld = build_ir(
+        "x86_64-linux-v2",
+        "type t0 int u 64\n",
+        "fn @0 ext.noop(t0) -> t0\nfn @1 t.sw(t0, t0, t0, t0) -> t0 {\nb0(%0: t0, %1: t0, %2: t0, %3: t0):\n  switch %0 0:b1(%1) 1:b2(%2) _:b3(%3)\nb1(%4: t0):\n  %5 = add.wrap t0 %4 10\n  ret %5\nb2(%6: t0):\n  %7 = add.wrap t0 %6 20\n  ret %7\nb3(%8: t0):\n  %9 = add.wrap t0 %8 30\n  ret %9\n}\n",
+    );
+    let m = &ld.m;
+    let lv = live.compute(m);
+    debug.assert(lv.live_in_blk.len() == 0 && lv.live_out_blk.len() == 0, "switch args die on outgoing edges");
+
+    let ig = regalloc.build_interference(m, &lv, regalloc.TARGET_X64);
+    debug.assert(graph_has_edge(&ig, 0, 1) && graph_has_edge(&ig, 1, 2) && graph_has_edge(&ig, 2, 3), "switch operands form 4-clique");
+    debug.assert(!graph_has_edge(&ig, 4, 6) && !graph_has_edge(&ig, 6, 8), "switch arm params are disjoint");
+
+    let alloc = regalloc.color_graph(m, &lv, &ig, regalloc.TargetRegs.x64_with(2, 2));
+    debug.assert(alloc.fn_spills.len() == 2 && alloc.fn_spills.as_slice()[0] == 0, "bodiless fn has 0 spills");
+    debug.assert(alloc.fn_spills.as_slice()[1] >= 2, "4-clique with k=2 spills at least 2");
+    debug.assert(regalloc.verify_allocation(m, &lv, &ig, &alloc), "switch verify_allocation");
+    debug.assert(verify_ir_points(m, &lv, &alloc), "switch instruction-level verify");
+}
+
+fn pressure_body() -> &str {
+    return "fn @0 t.press(t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t2, t2, t2, t2) -> t0 {\nb0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0, %9: t0, %10: t0, %11: t0, %12: t0, %13: t0, %14: t2, %15: t2, %16: t2, %17: t2):\n  br b1()\nb1():\n  %18 = add t2 %14 %15\n  %19 = add t2 %16 %17\n  %20 = add t2 %18 %19\n  %21 = cast.sat t0 %20\n  %22 = add.wrap t0 %0 %1\n  %23 = add.wrap t0 %22 %2\n  %24 = add.wrap t0 %23 %3\n  %25 = add.wrap t0 %24 %4\n  %26 = add.wrap t0 %25 %5\n  %27 = add.wrap t0 %26 %6\n  %28 = add.wrap t0 %27 %7\n  %29 = add.wrap t0 %28 %8\n  %30 = add.wrap t0 %29 %9\n  %31 = add.wrap t0 %30 %10\n  %32 = add.wrap t0 %31 %11\n  %33 = add.wrap t0 %32 %12\n  %34 = add.wrap t0 %33 %13\n  %35 = add.wrap t0 %34 %21\n  ret %35\n}\n";
+}
+
+test fn high_register_pressure_forces_spills_x64_and_a64() {
+    let types_src = "type t0 int u 64\ntype t1 bool\ntype t2 float 64\n";
+    let ld_x64 = build_ir("x86_64-linux-v2", types_src, pressure_body());
+    let mx = &ld_x64.m;
+    let lvx = live.compute(mx);
+    let igx = regalloc.build_interference(mx, &lvx, regalloc.TARGET_X64);
+
+    // 14 live GPRs exceed x86-64 GPR budget (12); 4 floats fit XMM (14).
+    let ax_full = regalloc.color_graph(mx, &lvx, &igx, regalloc.TargetRegs.x64());
+    debug.assert(ax_full.fn_spills.as_slice()[0] >= 2, "14 live GPRs force spills on x86-64 (12 GPRs)");
+    debug.assert(regalloc.verify_allocation(mx, &lvx, &igx, &ax_full), "x64 full pressure valid");
+    debug.assert(verify_ir_points(mx, &lvx, &ax_full), "x64 full pressure points valid");
+
+    // k_regs = 2 for both GPR and XMM forces heavy spills in both classes.
+    let ax_k2 = regalloc.color_graph(mx, &lvx, &igx, regalloc.TargetRegs.x64_with(2, 2));
+    debug.assert(ax_k2.fn_spills.as_slice()[0] >= 14, "k=2 spills >= 12 GPRs + >= 2 XMMs");
+    debug.assert(regalloc.verify_allocation(mx, &lvx, &igx, &ax_k2), "x64 k=2 valid");
+    debug.assert(verify_ir_points(mx, &lvx, &ax_k2), "x64 k=2 points valid");
+
+    // k_regs = 0 forces every active value to a unique deterministic spill slot.
+    let ax_k0 = regalloc.color_graph(mx, &lvx, &igx, regalloc.TargetRegs.x64_with(0, 0));
+    debug.assert(ax_k0.fn_spills.as_slice()[0] == 36, "k=0 spills all 36 values");
+    debug.assert(regalloc.verify_allocation(mx, &lvx, &igx, &ax_k0), "x64 k=0 valid");
+
+    // On AArch64 (14 X, 22 V), all 14 GPRs and 4 floats fit without spilling.
+    let ld_a64 = build_ir("aarch64-linux", types_src, pressure_body());
+    let ma = &ld_a64.m;
+    let lva = live.compute(ma);
+    let iga = regalloc.build_interference(ma, &lva, regalloc.TARGET_A64);
+    let aa_full = regalloc.color_graph(ma, &lva, &iga, regalloc.TargetRegs.for_module(ma));
+    debug.assert(aa_full.fn_spills.as_slice()[0] == 0, "14 X + 4 V fit on AArch64 without spills");
+    debug.assert(regalloc.verify_allocation(ma, &lva, &iga, &aa_full), "a64 full valid");
+    debug.assert(verify_ir_points(ma, &lva, &aa_full), "a64 full points valid");
+
+    let aa_k2 = regalloc.color_graph(ma, &lva, &iga, regalloc.TargetRegs.a64_with(2, 2));
+    debug.assert(aa_k2.fn_spills.as_slice()[0] >= 14, "a64 k=2 forces >= 14 spills");
+    debug.assert(regalloc.verify_allocation(ma, &lva, &iga, &aa_k2), "a64 k=2 valid");
+}
+
+test fn register_classes_x64_gpr_xmm_and_a64_xv() {
+    let types_src = "type t0 int u 64\ntype t1 bool\ntype t2 float 64\ntype t3 vec t2 2\ntype t4 float 16\ntype t5 ref mut t0\ntype t6 tuple t0 t0\ntype t7 str\ntype t8 ref t7\n";
+    let body_src = "fn @0 t.classes(t0, t1, t2, t3, t4, t5, t8) -> t0 {\nb0(%0: t0, %1: t1, %2: t2, %3: t3, %4: t4, %5: t5, %6: t8):\n  %7 = make t6 %0 %0\n  store () %5 %0\n  %8 = load t0 %5\n  %9 = vec.add t3 %3 %3\n  %10 = add t2 %2 %2\n  %11 = select t0 %1 %8 %0\n  ret %11\n}\n";
+
+    let ld_x = build_ir("x86_64-linux-v2", types_src, body_src);
+    let mx = &ld_x.m;
+    let lvx = live.compute(mx);
+    let ax = regalloc.allocate(mx, &lvx, regalloc.TargetRegs.x64());
+    let igx = regalloc.build_interference(mx, &lvx, regalloc.TARGET_X64);
+    debug.assert(ax.val_class.as_slice()[0] == regalloc.RC_GPR, "u64 is GPR");
+    debug.assert(ax.val_class.as_slice()[1] == regalloc.RC_GPR, "bool is GPR");
+    debug.assert(ax.val_class.as_slice()[2] == regalloc.RC_VEC, "f64 is XMM");
+    debug.assert(ax.val_class.as_slice()[3] == regalloc.RC_VEC, "f64x2 is XMM");
+    debug.assert(ax.val_class.as_slice()[4] == regalloc.RC_GPR, "f16 is GPR on x86-64");
+    debug.assert(ax.val_class.as_slice()[5] == regalloc.RC_GPR, "thin ref is GPR");
+    debug.assert(ax.val_class.as_slice()[6] == regalloc.RC_NONE, "fat ref str is NONE");
+    debug.assert(ax.val_class.as_slice()[7] == regalloc.RC_NONE, "tuple aggregate is NONE");
+    debug.assert(!graph_has_edge(&igx, 0, 2) && !graph_has_edge(&igx, 0, 3), "GPR does not interfere with XMM");
+    debug.assert(regalloc.verify_allocation(mx, &lvx, &igx, &ax), "x64 class allocation valid");
+
+    let ld_a = build_ir("aarch64-linux", types_src, body_src);
+    let ma = &ld_a.m;
+    let lva = live.compute(ma);
+    let aa = regalloc.allocate(ma, &lva, regalloc.TargetRegs.for_module(ma));
+    let iga = regalloc.build_interference(ma, &lva, regalloc.TARGET_A64);
+    debug.assert(aa.regs.arch == regalloc.TARGET_A64 && aa.regs.gpr_k == 14 && aa.regs.vec_k == 22, "a64 pool sizes");
+    debug.assert(aa.val_class.as_slice()[4] == regalloc.RC_VEC, "f16 is V on AArch64");
+    debug.assert(aa.val_class.as_slice()[2] == regalloc.RC_VEC && aa.val_class.as_slice()[3] == regalloc.RC_VEC, "f64 and vec are V");
+    debug.assert(!graph_has_edge(&iga, 0, 2) && !graph_has_edge(&iga, 0, 4), "X does not interfere with V on AArch64");
+    debug.assert(regalloc.verify_allocation(ma, &lva, &iga, &aa), "a64 class allocation valid");
+}
+
+test fn sequential_chain_reuses_single_register() {
+    let ld = build_ir(
+        "x86_64-linux-v2",
+        "type t0 int u 64\n",
+        "fn @0 t.seq(t0) -> t0 {\nb0(%0: t0):\n  %1 = add.wrap t0 %0 1\n  %2 = add.wrap t0 %1 2\n  %3 = add.wrap t0 %2 3\n  %4 = add.wrap t0 %3 4\n  ret %4\n}\n",
+    );
+    let m = &ld.m;
+    let lv = live.compute(m);
+    let ig = regalloc.build_interference(m, &lv, regalloc.TARGET_X64);
+    debug.assert(ig.adj_to.len() == 0, "disjoint live ranges have zero interference edges");
+    let alloc = regalloc.color_graph(m, &lv, &ig, regalloc.TargetRegs.x64_with(1, 1));
+    debug.assert(alloc.fn_spills.as_slice()[0] == 0, "single register suffices without spills");
+    for v in 0..5usize {
+        debug.assert(alloc.reg.as_slice()[v] == 0, "every sequential value gets r0");
+    }
+    debug.assert(regalloc.verify_allocation(m, &lv, &ig, &alloc), "sequential reuse valid");
+    debug.assert(verify_ir_points(m, &lv, &alloc), "sequential reuse instruction-level verify");
+}
+
+test fn multi_run_and_chunk_determinism() {
+    let types_src = "type t0 int u 64\ntype t1 bool\ntype t2 float 64\n";
+    let body_src = "fn @0 t.diamond(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 10\n  cbr %2 b1() b2()\nb1():\n  %3 = add.wrap t0 %0 1\n  br b3(%3)\nb2():\n  %4 = sub.wrap t0 %0 1\n  br b3(%4)\nb3(%5: t0):\n  %6 = add.wrap t0 %5 %1\n  ret %6\n}\nfn @1 t.loop_sum(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  br b1(0, 0)\nb1(%2: t0, %3: t0):\n  %4 = lt t1 %2 %0\n  cbr %4 b2() b4()\nb2():\n  %5 = add.wrap t0 %2 1\n  br b3()\nb3():\n  %6 = add.wrap t0 %3 %1\n  %7 = add.wrap t0 %6 %2\n  br b1(%5, %7)\nb4():\n  ret %3\n}\nfn @2 t.press(t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t2, t2, t2, t2) -> t0 {\nb0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0, %9: t0, %10: t0, %11: t0, %12: t0, %13: t0, %14: t2, %15: t2, %16: t2, %17: t2):\n  br b1()\nb1():\n  %18 = add t2 %14 %15\n  %19 = add t2 %16 %17\n  %20 = add t2 %18 %19\n  %21 = cast.sat t0 %20\n  %22 = add.wrap t0 %0 %1\n  %23 = add.wrap t0 %22 %2\n  %24 = add.wrap t0 %23 %3\n  %25 = add.wrap t0 %24 %4\n  %26 = add.wrap t0 %25 %5\n  %27 = add.wrap t0 %26 %6\n  %28 = add.wrap t0 %27 %7\n  %29 = add.wrap t0 %28 %8\n  %30 = add.wrap t0 %29 %9\n  %31 = add.wrap t0 %30 %10\n  %32 = add.wrap t0 %31 %11\n  %33 = add.wrap t0 %32 %12\n  %34 = add.wrap t0 %33 %13\n  %35 = add.wrap t0 %34 %21\n  ret %35\n}\n";
+    let ld = build_ir("x86_64-linux-v2", types_src, body_src);
+    let m = &ld.m;
+    let regs = regalloc.TargetRegs.x64_with(3, 2);
+
+    let lv0 = live.compute_with_chunk(m, 64);
+    let ig0 = regalloc.build_interference_with_chunk(m, &lv0, regs.arch, 64);
+    let a0 = regalloc.color_graph_with_chunk(m, &lv0, &ig0, regs, 64);
+    debug.assert(regalloc.verify_allocation(m, &lv0, &ig0, &a0), "baseline multi-fn alloc valid");
+    debug.assert(verify_ir_points(m, &lv0, &a0), "baseline multi-fn points valid");
+
+    let chunk_sizes: [usize; 8] = [1, 2, 3, 4, 8, 16, 32, 1];
+    for r in 0..chunk_sizes.len() {
+        let cs = chunk_sizes[r];
+        let lv = live.compute_with_chunk(m, cs);
+        let ig = regalloc.build_interference_with_chunk(m, &lv, regs.arch, cs);
+        let al = regalloc.color_graph_with_chunk(m, &lv, &ig, regs, cs);
+        debug.assert(lv.live_in_off.as_slice().eq(lv0.live_in_off.as_slice()), "live_in_off deterministic");
+        debug.assert(lv.live_in_blk.as_slice().eq(lv0.live_in_blk.as_slice()), "live_in_blk deterministic");
+        debug.assert(lv.live_in_val.as_slice().eq(lv0.live_in_val.as_slice()), "live_in_val deterministic");
+        debug.assert(lv.live_out_off.as_slice().eq(lv0.live_out_off.as_slice()), "live_out_off deterministic");
+        debug.assert(lv.live_out_blk.as_slice().eq(lv0.live_out_blk.as_slice()), "live_out_blk deterministic");
+        debug.assert(lv.live_out_val.as_slice().eq(lv0.live_out_val.as_slice()), "live_out_val deterministic");
+        debug.assert(ig.adj_off.as_slice().eq(ig0.adj_off.as_slice()), "adj_off deterministic");
+        debug.assert(ig.adj_to.as_slice().eq(ig0.adj_to.as_slice()), "adj_to deterministic");
+        debug.assert(al.reg.as_slice().eq(a0.reg.as_slice()), "reg deterministic");
+        debug.assert(al.spill_slot.as_slice().eq(a0.spill_slot.as_slice()), "spill_slot deterministic");
+        debug.assert(al.fn_spills.as_slice().eq(a0.fn_spills.as_slice()), "fn_spills deterministic");
+        debug.assert(al.rounds == a0.rounds, "rounds deterministic");
+    }
+}
