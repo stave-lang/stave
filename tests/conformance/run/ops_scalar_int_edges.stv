@@ -1,0 +1,140 @@
+//~ STDOUT ops_scalar_int_edges.stdout
+//~ EXIT 0
+// Scalar integer, bool, and char edge values across extreme boundaries, truncating div/rem,
+// wrapping/saturating widths, bitwise/bit-count ops, arithmetic/logical shifts, mul_wide/mul_hi,
+// and signed/unsigned comparisons.
+import std.io;
+
+fn id_i8(x: i8) -> i8 { return x; }
+fn id_u8(x: u8) -> u8 { return x; }
+fn id_i16(x: i16) -> i16 { return x; }
+fn id_u16(x: u16) -> u16 { return x; }
+fn id_i32(x: i32) -> i32 { return x; }
+fn id_u32(x: u32) -> u32 { return x; }
+fn id_i64(x: i64) -> i64 { return x; }
+fn id_u64(x: u64) -> u64 { return x; }
+fn id_usize(x: usize) -> usize { return x; }
+fn id_bool(x: bool) -> bool { return x; }
+fn id_char(x: char) -> char { return x; }
+
+fn main() -> i32 {
+    // non-trapping extreme boundaries of +, -, *
+    let a0 = id_i8(100) + id_i8(27);
+    let a1 = id_i8(-128) + id_i8(1);
+    let a2 = id_usize(1) + id_usize(2);
+    let a3 = id_i16(-32768) - id_i16(-1);
+    let a4 = id_i32(-65536) * id_i32(32768);
+    let a5 = id_u64(1u64 << 32) * id_u64((1u64 << 32) - 1);
+    io.print(f"arith {a0} {a1} {a2} {a3} {a4} {a5}\n");
+
+    // truncating div and rem edges
+    let d0 = id_i32(-7) / id_i32(2);
+    let d1 = id_i32(-7) % id_i32(2);
+    let d2 = id_i32(7) % id_i32(-2);
+    let d3 = id_i32(-7) % id_i32(-2);
+    let d4 = id_i32(-2147483648) / id_i32(1);
+    let d5 = id_i32(-2147483648) % id_i32(1);
+    let d6 = id_u64(0xffff_ffff_ffff_ffff) / id_u64(3);
+    let d7 = id_u64(0xffff_ffff_ffff_ffff) % id_u64(3);
+    let d8 = id_u8(255) % id_u8(16);
+    let d9 = id_i8(-128) / id_i8(1);
+    let d10 = id_i8(-128) % id_i8(1);
+    io.print(f"divrem {d0} {d1} {d2} {d3} {d4} {d5} {d6} {d7} {d8} {d9} {d10}\n");
+
+    // wrapping across i64, u16, i32, i8, u64
+    let w0 = id_i64(-9223372036854775808) *% id_i64(-1);
+    let w1 = id_i64(9223372036854775807) +% id_i64(1);
+    let w2 = id_i64(-9223372036854775808) -% id_i64(1);
+    let w3 = id_u16(300) *% id_u16(300);
+    let w4 = id_u16(0) -% id_u16(1);
+    let w5 = id_i32(65536) *% id_i32(32768);
+    let w6 = id_i8(1) <<% id_i8(-1);
+    let w7 = id_u64(1) <<% id_u64(69);
+    io.print(f"wrap {w0} {w1} {w2} {w3} {w4} {w5} {w6} {w7}\n");
+
+    // saturating across i32, i64, u64, i16
+    let s0 = id_i32(-2147483648) -| id_i32(1);
+    let s1 = id_i32(2147483647) -| id_i32(-1);
+    let s2 = id_i32(-2147483648) *| id_i32(-1);
+    let s3 = id_i64(-9223372036854775808) *| id_i64(-9223372036854775808);
+    let s4 = id_i64(-9223372036854775808) *| id_i64(2);
+    let s5 = id_i64(9223372036854775807) *| id_i64(-2);
+    let s6 = id_u64(0xffff_ffff_ffff_ffff) *| id_u64(0xffff_ffff_ffff_ffff);
+    let s7 = id_u64(0xffff_ffff_ffff_ffff) +| id_u64(1);
+    let s8 = id_i16(1) +| id_i16(2);
+    let s9 = id_i16(-32768) -| id_i16(1);
+    let s10 = id_i16(32767) +| id_i16(1);
+    io.print(f"sat {s0} {s1} {s2} {s3} {s4} {s5} {s6} {s7} {s8} {s9} {s10}\n");
+
+    // unary neg (non-MIN) and bitwise/bool/bit-count ops
+    let n0 = -id_i8(5);
+    let n1 = -id_i8(-127);
+    let b0 = id_i8(-1) & id_i8(15);
+    let b1 = id_u8(240) | id_u8(15);
+    let b2 = id_i16(-1) ^ id_i16(1);
+    let b3 = ~id_i8(0);
+    let b4 = ~id_u8(0);
+    let b5 = !id_bool(true);
+    let b6 = id_bool(true) & id_bool(false);
+    let b7 = id_bool(true) | id_bool(false);
+    let b8 = id_bool(true) ^ id_bool(true);
+    io.print(f"negbit {n0} {n1} {b0} {b1} {b2} {b3} {b4} {b5} {b6} {b7} {b8}\n");
+
+    let c0 = id_u16(1).clz();
+    let c1 = id_u16(0).clz();
+    let c2 = id_i8(-1).clz();
+    let c3 = id_i8(0).ctz();
+    let c4 = id_u64(1u64 << 40).ctz();
+    let c5 = id_i8(-1).popcount();
+    let c6 = id_u32(0xf0f0).popcount();
+    io.print(f"cnt {c0} {c1} {c2} {c3} {c4} {c5} {c6}\n");
+
+    // arithmetic and logical shifts at width - 1
+    let sh0 = id_u32(1) << id_u32(31);
+    let sh1 = id_i8(1) << id_i8(7);
+    let sh2 = id_i8(3) << id_i8(7);
+    let sh3 = id_u64(1) << id_u64(63);
+    let sh4 = id_i8(-128) >> id_i8(7);
+    let sh5 = id_u8(128) >> id_u8(7);
+    let sh6 = id_i64(-1) >> id_i64(63);
+    let sh7 = id_u64(0xffff_ffff_ffff_ffff) >> id_u64(63);
+    let sh8 = id_i32(-8) >> id_i32(1);
+    io.print(f"shift {sh0} {sh1} {sh2} {sh3} {sh4} {sh5} {sh6} {sh7} {sh8}\n");
+
+    // mul_wide and mul_hi
+    let (m0h, m0l) = id_u64(0xffff_ffff_ffff_ffff).mul_wide(id_u64(0xffff_ffff_ffff_ffff));
+    let (m1h, m1l) = id_u32(0xffff_ffff).mul_wide(id_u32(2));
+    let (m2h, m2l) = id_i64(-9223372036854775808).mul_wide(id_i64(-9223372036854775808));
+    let (m3h, m3l) = id_i64(-1).mul_wide(id_i64(1));
+    let (m4h, m4l) = id_i64(-9223372036854775808).mul_wide(id_i64(-1));
+    let (m5h, m5l) = id_i32(-2147483648).mul_wide(id_i32(-2147483648));
+    let (m6h, m6l) = id_i32(-1).mul_wide(id_i32(1));
+    let (m7h, m7l) = id_i32(-3).mul_wide(id_i32(7));
+    io.print(f"mulw {m0h} {m0l} {m1h} {m1l} {m2h} {m2l} {m3h} {m3l} {m4h} {m4l} {m5h} {m5l} {m6h} {m6l} {m7h} {m7l}\n");
+
+    let h0 = id_i8(-128).mul_hi(id_i8(-128));
+    let h1 = id_u8(255).mul_hi(id_u8(255));
+    let h2 = id_i16(-32768).mul_hi(id_i16(-32768));
+    let h3 = id_u16(65535).mul_hi(id_u16(2));
+    let h4 = id_i32(-2147483648).mul_hi(id_i32(-2147483648));
+    let h5 = id_u32(0xffff_ffff).mul_hi(id_u32(0xffff_ffff));
+    let h6 = id_i64(-9223372036854775808).mul_hi(id_i64(-9223372036854775808));
+    let h7 = id_u64(0xffff_ffff_ffff_ffff).mul_hi(id_u64(0xffff_ffff_ffff_ffff));
+    io.print(f"mulh {h0} {h1} {h2} {h3} {h4} {h5} {h6} {h7}\n");
+
+    // comparisons across signed, unsigned, char, bool, and negative constant
+    let k0 = id_i8(-1) < id_i8(0);
+    let k1 = id_u8(255) < id_u8(0);
+    let k2 = id_u8(255) > id_u8(0);
+    let k3 = id_i64(-9223372036854775808) >= id_i64(-9223372036854775808);
+    let k4 = id_u64(1) <= id_u64(0xffff_ffff_ffff_ffff);
+    let k5 = id_i32(1) != id_i32(2);
+    let k6 = id_char('a') == (97u8 as char);
+    let k7 = id_char('a') < id_char('\u{00e9}');
+    let k8 = id_bool(false) < id_bool(true);
+    let k9 = -1i8 < id_i8(0);
+    let k10 = -1i8 < id_i8(-2);
+    io.print(f"cmp {k0} {k1} {k2} {k3} {k4} {k5} {k6} {k7} {k8} {k9} {k10}\n");
+
+    return 0;
+}

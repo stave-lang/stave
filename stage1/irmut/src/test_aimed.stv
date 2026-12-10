@@ -1,0 +1,77 @@
+// `aimed.retype` and `aimed.remut` on small texts, every draw scripted, each fallback included.
+import aimed;
+import test_util;
+import std.mem;
+
+const RT: &str = "type t0 i32\ntype t1 ref t0\nfn f\n  %0 = add t0 %1, %2";
+
+// Lines: 0-3 types (t1 ref mut t0, t2 its shared twin, t3 a raw pointer without a twin), 4 the
+// fn, 5 its block (%2: t1, %4: t2), 6-8 the body lines.
+const RM: &str = "type t0 i32\ntype t1 ref mut t0\ntype t2 ref t0\ntype t3 ptr const t0\nfn f\nb0(%2: t1, %4: t2):\n  %3 = load t0 %2\n  %5 = copy t2, t1)\n  store () %2 %3";
+
+fn retype(vals: &[u64], base: &str, want: &str, what: &str) {
+    let mut s = test_util.Script.new(vals);
+    let got = aimed.retype(&mut s, mem.str_bytes(base));
+    test_util.check(&s, &got, want, what);
+}
+
+fn remut(vals: &[u64], base: &str, want: &str, what: &str) {
+    let mut s = test_util.Script.new(vals);
+    let got = aimed.remut(&mut s, mem.str_bytes(base));
+    test_util.check(&s, &got, want, what);
+}
+
+test fn retype_type_id() {
+    // slots of the body line: %0, t0, %1 (before `,`), %2; slot 1, then t1 of two types
+    let v: [u64; 3] = [0, 1, 1];
+    retype(&v, RT, "type t0 i32\ntype t1 ref t0\nfn f\n  %0 = add t1 %1, %2", "t0 to t1");
+}
+
+test fn retype_value_keeps_the_tail() {
+    let v: [u64; 3] = [0, 2, 0];
+    retype(&v, RT, "type t0 i32\ntype t1 ref t0\nfn f\n  %0 = add t0 %0, %2", "%1 + 0 - 2, at least 0");
+    let w: [u64; 3] = [0, 3, 4];
+    retype(&w, RT, "type t0 i32\ntype t1 ref t0\nfn f\n  %0 = add t0 %1, %4", "%2 + 4 - 2");
+}
+
+test fn retype_falls_back_to_mutate() {
+    // no body line: no draw of its own, then a one-change mutant deleting byte 0
+    let v: [u64; 3] = [0, 1, 0];
+    retype(&v, "type t0 i32", "ype t0 i32", "no body line");
+    // a body line without a slot: its draw, then the mutant
+    let w: [u64; 4] = [0, 0, 1, 0];
+    retype(&w, "fn f\n  ret", "n f\n  ret", "no slot");
+}
+
+test fn remut_store_pointer() {
+    // line 8; the store; %2 is t1, its shared twin t2 types %4 and %5: the second
+    let v: [u64; 3] = [2, 0, 1];
+    remut(&v, RM, "type t0 i32\ntype t1 ref mut t0\ntype t2 ref t0\ntype t3 ptr const t0\nfn f\nb0(%2: t1, %4: t2):\n  %3 = load t0 %2\n  %5 = copy t2, t1)\n  store () %5 %3", "store through a shared value");
+}
+
+test fn remut_type_twin() {
+    // line 7, the type branch, slot 1 (`t1)`) becomes `t2)`
+    let v: [u64; 3] = [1, 1, 1];
+    remut(&v, RM, "type t0 i32\ntype t1 ref mut t0\ntype t2 ref t0\ntype t3 ptr const t0\nfn f\nb0(%2: t1, %4: t2):\n  %3 = load t0 %2\n  %5 = copy t2, t2)\n  store () %2 %3", "t1 to t2");
+}
+
+test fn remut_retries() {
+    // line 6 has no type with a twin; then line 7 with a 0 that is no store: slot 0, `t2,` to `t1,`
+    let v: [u64; 5] = [0, 1, 1, 0, 0];
+    remut(&v, RM, "type t0 i32\ntype t1 ref mut t0\ntype t2 ref t0\ntype t3 ptr const t0\nfn f\nb0(%2: t1, %4: t2):\n  %3 = load t0 %2\n  %5 = copy t1, t1)\n  store () %2 %3", "second try");
+}
+
+test fn remut_raw_pointer() {
+    let v: [u64; 3] = [0, 1, 0];
+    remut(&v, "type t3 ptr const t0\ntype t4 ptr mut t0\nfn f\n  %0 = cast t3", "type t3 ptr const t0\ntype t4 ptr mut t0\nfn f\n  %0 = cast t4", "ptr const to ptr mut");
+}
+
+test fn remut_falls_back_to_retype() {
+    // no pointer type: a retype mutant, %1 + 3 - 2
+    let v: [u64; 3] = [0, 2, 3];
+    remut(&v, "type t0 i32\n  %0 = add t0 %1", "type t0 i32\n  %0 = add t0 %2", "no pointer type");
+    // 32 tries find nothing (t0 has no twin), then a retype mutant: %0 + 4 - 2
+    let mut w: [u64; 67] = [0; 67];
+    w[66] = 4;
+    remut(&w, "type t1 ref t0\n  %0 = add t0 %1", "type t1 ref t0\n  %2 = add t0 %1", "32 tries");
+}

@@ -1,0 +1,16 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at ops_trap_shift_neg.stv:6:"
+//~ STDERR-CONTAINS "in main.shl (thread 0)"
+// `<<` with a negative signed amount traps with Overflow.
+fn shl(x: i32, n: i32) -> i32 {
+    return x << n;
+}
+
+fn main() -> i32 {
+    let mut n: i32 = 2;
+    for i in 0u32..5 {
+        let y = shl(1, n);
+        n = n - 1;
+    }
+    return 0;
+}

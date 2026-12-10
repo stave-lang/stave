@@ -1,0 +1,18 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: DivByZero at ops_simd_trap_div_zero.stv:8:"
+//~ STDERR-CONTAINS "in main.vdiv (thread 0)"
+// `div_lanes` traps with DivByZero when any lane divisor is zero.
+fn vdiv(a: i32x4, b: i32x4) -> i32x4 {
+    let mut r = i32x4.splat(0);
+    emulate {
+        r = a.div_lanes(b);
+    }
+    return r;
+}
+
+fn main() -> i32 {
+    let a = i32x4.splat(1);
+    let b = i32x4.load(&[1i32, 1, 0, 1], 0);
+    let r = vdiv(a, b);
+    return r.reduce_add_wrap();
+}

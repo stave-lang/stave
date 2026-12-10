@@ -1,0 +1,14 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at ops_simd_trap_store_masked_bounds.stv:6:"
+//~ STDERR-CONTAINS "in main.vstore (thread 0)"
+// `v.store_masked` traps with Bounds when any active lane is out of range.
+fn vstore(xs: &mut [u32], i: usize, v: u32x4, m: mask32x4) {
+    v.store_masked(xs, i, m);
+}
+
+fn main() -> i32 {
+    let mut xs: [u32; 6] = [0, 1, 2, 3, 4, 5];
+    let m = u32x4.load(&[1u32, 0, 0, 1], 0) == u32x4.splat(1);
+    vstore(&mut xs, 3, u32x4.splat(100), m);
+    return 0;
+}

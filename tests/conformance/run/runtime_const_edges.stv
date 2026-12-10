@@ -1,0 +1,110 @@
+//~ STDOUT runtime_const_edges.stdout
+//~ EXIT 0
+// Const expressions over `i16`, `u16`, `i64`, `u64`, `isize`, `usize`, cross-type integer casts,
+// and lazy `&&` / `if then else` match their non-folded runtime twin values.
+import std.io;
+
+const C_I16_MIN: i16 = (-32767i16) - 1i16;
+const C_I16_WRAP: i16 = (-32768i16) -% 1i16;
+const C_I16_SAT_MUL: i16 = (-300i16) *| 200i16;
+const C_I16_ASHR: i16 = (-16i16) >> 2i16;
+const C_I16_BIT: i16 = ((~0i16) & 255i16) ^ 15i16 | 1i16;
+
+const C_U16_LSHR: u16 = 65535u16 >> 12u16;
+const C_U16_WSHL: u16 = 3u16 <<% 18u16;
+const C_U16_NOT: u16 = (~0u16) -% 5u16;
+
+const C_I64_ASHR: i64 = (-1024i64) >> 5i64;
+const C_U64_LSHR: u64 = (~0u64) >> 60u64;
+const C_ISIZE_REM: isize = (-17isize) % 5isize;
+const C_USIZE_WSHL: usize = 5usize <<% 66usize;
+
+const C_CAST_EXT: i16 = 255u8 as i16;
+const C_CAST_SEXT: i32 = (-42i8) as i32;
+const C_CAST_WRAP_U: u16 = (-1i8) as% u16;
+const C_CAST_WRAP_S: i8 = 200u16 as% i8;
+const C_CAST_SAT_U: u16 = (-5i32) as| u16;
+const C_CAST_SAT_HI: i8 = 300i32 as| i8;
+const C_CAST_SAT_LO: i8 = (-300i32) as| i8;
+
+const C_LAZY_AND: bool = false && (1u32 / 0u32 == 0u32);
+const C_LAZY_IF: i16 = if false then (-32768i16) / (-1i16) else 42i16;
+
+fn id_i8(x: i8) -> i8 {
+    return x;
+}
+
+fn id_u8(x: u8) -> u8 {
+    return x;
+}
+
+fn id_i16(x: i16) -> i16 {
+    return x;
+}
+
+fn id_u16(x: u16) -> u16 {
+    return x;
+}
+
+fn id_i32(x: i32) -> i32 {
+    return x;
+}
+
+fn id_u32(x: u32) -> u32 {
+    return x;
+}
+
+fn id_i64(x: i64) -> i64 {
+    return x;
+}
+
+fn id_u64(x: u64) -> u64 {
+    return x;
+}
+
+fn id_isize(x: isize) -> isize {
+    return x;
+}
+
+fn id_usize(x: usize) -> usize {
+    return x;
+}
+
+fn main() -> i32 {
+    let r_i16_min = id_i16(-32767i16) - id_i16(1i16);
+    let r_i16_wrap = id_i16(-32768i16) -% id_i16(1i16);
+    let r_i16_sat_mul = id_i16(-300i16) *| id_i16(200i16);
+    let r_i16_ashr = id_i16(-16i16) >> id_i16(2i16);
+    let r_i16_bit = ((~id_i16(0i16)) & id_i16(255i16)) ^ id_i16(15i16) | id_i16(1i16);
+    io.print(f"{C_I16_MIN} {C_I16_WRAP} {C_I16_SAT_MUL} {C_I16_ASHR} {C_I16_BIT}\n");
+    io.print(f"{r_i16_min} {r_i16_wrap} {r_i16_sat_mul} {r_i16_ashr} {r_i16_bit}\n");
+
+    let r_u16_lshr = id_u16(65535u16) >> id_u16(12u16);
+    let r_u16_wshl = id_u16(3u16) <<% id_u16(18u16);
+    let r_u16_not = (~id_u16(0u16)) -% id_u16(5u16);
+    io.print(f"{C_U16_LSHR} {C_U16_WSHL} {C_U16_NOT}\n");
+    io.print(f"{r_u16_lshr} {r_u16_wshl} {r_u16_not}\n");
+
+    let r_i64_ashr = id_i64(-1024i64) >> id_i64(5i64);
+    let r_u64_lshr = (~id_u64(0u64)) >> id_u64(60u64);
+    let r_isize_rem = id_isize(-17isize) % id_isize(5isize);
+    let r_usize_wshl = id_usize(5usize) <<% id_usize(66usize);
+    io.print(f"{C_I64_ASHR} {C_U64_LSHR} {C_ISIZE_REM} {C_USIZE_WSHL}\n");
+    io.print(f"{r_i64_ashr} {r_u64_lshr} {r_isize_rem} {r_usize_wshl}\n");
+
+    let r_cast_ext = id_u8(255u8) as i16;
+    let r_cast_sext = id_i8(-42i8) as i32;
+    let r_cast_wrap_u = id_i8(-1i8) as% u16;
+    let r_cast_wrap_s = id_u16(200u16) as% i8;
+    let r_cast_sat_u = id_i32(-5i32) as| u16;
+    let r_cast_sat_hi = id_i32(300i32) as| i8;
+    let r_cast_sat_lo = id_i32(-300i32) as| i8;
+    io.print(f"{C_CAST_EXT} {C_CAST_SEXT} {C_CAST_WRAP_U} {C_CAST_WRAP_S} {C_CAST_SAT_U} {C_CAST_SAT_HI} {C_CAST_SAT_LO}\n");
+    io.print(f"{r_cast_ext} {r_cast_sext} {r_cast_wrap_u} {r_cast_wrap_s} {r_cast_sat_u} {r_cast_sat_hi} {r_cast_sat_lo}\n");
+
+    let r_lazy_and = (id_u32(0u32) == 1u32) && (id_u32(1u32) / id_u32(0u32) == 0u32);
+    let r_lazy_if = if id_u32(0u32) == 1u32 then id_i16(-32768i16) / id_i16(-1i16) else id_i16(42i16);
+    io.print(f"{C_LAZY_AND} {C_LAZY_IF}\n");
+    io.print(f"{r_lazy_and} {r_lazy_if}\n");
+    return 0;
+}

@@ -53,6 +53,42 @@ jobs:
             fuzz-out/summary.txt
             fuzz-out/programs.tsv
           if-no-files-found: ignore
+  # Differential fuzzing of stage1 against stage0 on generated borrow-checker programs.
+  fuzz-classes-diff:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CI: "1"
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      STAVE_INTERP_CHECK: borrow
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked --release -p stave-cli -p fuzz-classes
+      - name: Build stage1 binary
+        run: >
+          STAVE_STD_DIR="$PWD" timeout 1800
+          target/release/stave build --release stage1 -o target/release/stage1
+      - name: Run differential fuzz-classes
+        run: |
+          stage1_bin="${STAVE_STAGE1:-target/release/stage1}"
+          if [ ! -x "$stage1_bin" ]; then
+            echo "stage1 binary not available at $stage1_bin; skipping differential fuzzing"
+            exit 0
+          fi
+          target/release/fuzz-classes \
+            --seed "${{ github.event.inputs.seed || format('{0}00000', github.run_number) }}" \
+            --time-budget "${{ github.event.inputs.budget || '600' }}" \
+            --jobs "$(nproc)" --release --stage1 "$stage1_bin" --out fuzz-diff-out
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-classes-diff-${{ github.run_number }}
+          path: |
+            fuzz-diff-out/findings/
+            fuzz-diff-out/summary.txt
+            fuzz-diff-out/programs.tsv
+          if-no-files-found: ignore
   # The randomized tests of `check` with many more cases, from a new seed per run (`check` always
   # uses one seed).
   random:

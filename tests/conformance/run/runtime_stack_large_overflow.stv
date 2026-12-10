@@ -1,0 +1,18 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: StackOverflow at runtime_stack_large_overflow.stv:5:8 in main.down (thread 0)"
+//~ RESOURCE-LIMIT
+// Unbounded recursion with a frame larger than the 64 KiB guard traps StackOverflow cleanly.
+rec fn down(n: u64) -> u64 {
+    let mut buf: [u64; 12800] = [0u64; 12800];
+    let i = (n % 12800u64) as usize;
+    buf[i] = n;
+    if n == 0u64 {
+        return buf[i];
+    }
+    return down(n - 1u64) +% buf[i];
+}
+
+fn main() -> i32 {
+    let r = down(1000000000u64);
+    return r as% i32;
+}

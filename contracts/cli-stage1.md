@@ -451,3 +451,38 @@ location" means the diagnostic has no `primary` span and sorts first ([diagnosti
 
 A device-side panic of the compiler is exit code 3 with the device panic report, and no artifact is
 written ([resident-protocol.md](resident-protocol.md) "Errors").
+
+## Bootstrap and pinned seed
+
+Once stage0 is absent, every build of `stage1` starts from a pinned `x86_64-linux` `release`
+binary named by `tools/seed/SEED` (never a binary checked into git), managed through
+`tools/ci-step/run.sh seed` (`tools/ci-step/seed.sh`):
+
+- **`tools/seed/SEED` format**: plain text `KEY VALUE` lines (`#` comments and other lines ignored),
+  with required keys:
+  - `format 1`
+  - `target x86_64-linux`
+  - `mode release`
+  - `sha256 HEX64`, `bytes N`: SHA-256 and byte length of the uncompressed ELF binary
+  - `xz-sha256 HEX64`, `url URL`: SHA-256 and `https:` or `file:` URL of the `.xz`-compressed asset
+  - `source HEX40`: commit whose `stage1/`, `std/`, and `runtime/` the binary was built from
+  - `parent HEX64|none`: SHA-256 of the seed that built this seed (`none` when built from stage0)
+  - `ddc HEX40|none`, `ddc-seed HEX64|none`: stage0 commit of a matching diverse double-compile
+    cross-check (`stage0 -> D0 -> D1 -> D2`, `D1 == D2 == B`) and the seed SHA-256 it verified
+- **`seed fetch`**: prints the verified seed path on stdout (all other output on stderr). Reads
+  `$STAVE_SEED` when set, else caches under `$XDG_CACHE_HOME/stave/seed/<sha256>` (fallback
+  `$HOME/.cache/stave/seed/<sha256>`), checking `xz-sha256` on download and `sha256` and `bytes`
+  on the executable ELF.
+- **`seed verify [release] [debug]`**: runs `seed -> A -> B -> C` in a bare `PATH=/bin:/usr/bin`
+  environment for each named mode (default: both) and requires `B` and `C` to be byte-equal.
+- **`seed make --tag TAG [--from stage0|FILE] [--ddc]`**: requires `stage1/`, `std/`, and
+  `runtime/` to be clean in git, builds `start -> A -> B -> C` in `release` mode (`B == C`),
+  optionally verifies `--ddc` against stage0 (otherwise inherits `ddc` and `ddc-seed` from the
+  previous pin), writes `target/seed/make/stave-seed-x86_64-linux-<sha8>.xz` (URL under
+  `STAVE_SEED_REPO`, default `stave-lang/stave`), and writes `tools/seed/SEED`.
+- **`seed verify-rotation`**: compares `tools/seed/SEED` against `$STAVE_SEED_BASE` (default
+  `origin/main`). If unchanged, exits 0; if no pin exists at the base, requires `parent none`;
+  otherwise requires `parent` to equal the base pin's `sha256`, `stage1/`, `std/`, and `runtime/`
+  to match `source`, and `old_seed -> A -> B` to produce `B` byte-equal to the new seed.
+
+Exit codes for `seed`: `0` ok, `1` verification or build failure, `2` bad command line.

@@ -1,0 +1,19 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at ops_simd_trap_div_overflow.stv:8:"
+//~ STDERR-CONTAINS "in main.vdiv (thread 0)"
+// `div_lanes` traps with Overflow when any lane computes `MIN / -1`.
+fn vdiv(a: i32x4, b: i32x4) -> i32x4 {
+    let mut r = i32x4.splat(0);
+    emulate {
+        r = a.div_lanes(b);
+    }
+    return r;
+}
+
+fn main() -> i32 {
+    let min32: i32 = -2147483648;
+    let a = i32x4.load(&[1, min32, 1, 1], 0);
+    let b = i32x4.load(&[1i32, -1, 1, 1], 0);
+    let r = vdiv(a, b);
+    return r.reduce_add_wrap();
+}

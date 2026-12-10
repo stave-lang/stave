@@ -28,7 +28,10 @@
 # (be-gate/x64fn.sh).
 #   tools/ci-step/run.sh stage1-be-gate [UNIT...]
 # STAVE_BE_CORPUS=keep reuses the corpus an earlier run left (for work on one unit: the texts
-# are stage0's, so they stay valid until stage0, std, or a root changes). A gate run leaves it unset.
+# stay valid until their source compiler, std, or a root changes). A gate run leaves it unset.
+# STAVE_BE_CORPUS_SRC=stage0|stage1 (default stage0) selects which compiler dumps `$OUT/w`
+# (`stage1` builds `$STAGE1` first when needed; `$OUT/corpus.src` records the source so `keep`
+# never mixes corpora).
 # Internal: stage1-be-gate.sh --one N ROOT makes the texts of one root (run in parallel by xargs).
 set -eu
 cd "$(dirname "$0")/../.."
@@ -36,22 +39,37 @@ ROOT="$PWD"
 OUT="$ROOT/target/stage1-be-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
+STAGE1="$OUT/stage1"
 BETOOL="$OUT/betool"
 TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
 UNITS="obj layout plan stack x64enc x64vex x64evex x64mod x64fn irbuild"
 # units whose gate reads no text of this corpus (`stack` makes texts of its own)
 NO_CORPUS="x64enc x64vex x64evex stack"
+CORPUS_SRC="${STAVE_BE_CORPUS_SRC:-stage0}"
+case "$CORPUS_SRC" in
+  stage0 | stage1) ;;
+  *)
+    echo "stage1-be-gate: unknown STAVE_BE_CORPUS_SRC \`$CORPUS_SRC\` (expected: stage0 or stage1)" >&2
+    exit 2
+    ;;
+esac
+export STAVE_BE_CORPUS_SRC="$CORPUS_SRC"
 export STAVE_STD_DIR="$ROOT"
 . "$ROOT/tools/ci-step/corpus-lib.sh"
 
 if [ "${1:-}" = "--one" ]; then
   d="$OUT/w/$2"
   root="$3"
+  if [ "$CORPUS_SRC" = stage1 ]; then
+    corpus_bin="$STAGE1"
+  else
+    corpus_bin="$S0"
+  fi
   for t in $TARGETS; do
     mkdir -p "$d/$t-debug" "$d/$t-release"
     rm -f "$d/$t-debug/ir.txt" "$d/$t-release/opt.txt"
-    corpus_dump "$S0" "$root" "$d/$t-debug" "$t" debug --dump=ir
-    corpus_dump "$S0" "$root" "$d/$t-release" "$t" release --release --dump=opt
+    corpus_dump_as "$CORPUS_SRC" "$corpus_bin" "$root" "$d/$t-debug" "$t" debug --dump=ir
+    corpus_dump_as "$CORPUS_SRC" "$corpus_bin" "$root" "$d/$t-release" "$t" release --release --dump=opt
   done
   exit 0
 fi
@@ -72,8 +90,8 @@ mkdir -p "$OUT"
 "$S0" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 
 fail=0
-# be_stage1: builds `stage1` with stage0 as $STAGE1, once per run (units `irbuild` and `stack`).
-STAGE1="$OUT/stage1"
+# be_stage1: builds `stage1` with stage0 as $STAGE1, once per run (units `irbuild` and `stack`, and
+# corpus generation when STAVE_BE_CORPUS_SRC=stage1).
 be_stage1_built=0
 be_stage1() {
   if [ "$be_stage1_built" = 1 ]; then return 0; fi
@@ -96,18 +114,30 @@ if [ "$need_corpus" = 1 ]; then
   corpus_roots "$OUT" | awk '{ print NR, $0 }' > "$LIST"
   start=$(date +%s)
   if [ "${STAVE_BE_CORPUS:-}" = keep ] && [ -d "$OUT/w" ] && [ -f "$OUT/result.txt" ]; then
-    echo "stage1-be-gate: corpus of an earlier run kept"
+    kept_src=missing
+    if [ -f "$OUT/corpus.src" ]; then
+      kept_src=$(cat "$OUT/corpus.src")
+    fi
+    if [ "$kept_src" != "$CORPUS_SRC" ]; then
+      echo "stage1-be-gate: kept corpus in $OUT/w is from \`$kept_src\`, cannot reuse for STAVE_BE_CORPUS_SRC=\`$CORPUS_SRC\`" >&2
+      exit 2
+    fi
+    echo "stage1-be-gate: corpus of an earlier run kept (source: $CORPUS_SRC)"
   else
+    if [ "$CORPUS_SRC" = stage1 ]; then
+      be_stage1
+    fi
     # the units find their inputs below w/: nothing of an earlier run may be left there
-    rm -rf "$OUT/w"
+    rm -rf "$OUT/w" "$OUT/corpus.src"
     xargs -P "$(nproc)" -L 1 sh "$0" --one < "$LIST" > "$OUT/result.txt"
+    printf '%s\n' "$CORPUS_SRC" > "$OUT/corpus.src"
   fi
   end=$(date +%s)
   ices=$(grep -c '^ICE' "$OUT/result.txt" || true)
   for t in $TARGETS; do
     echo "stage1-be-gate: $t: $(corpus_texts "$t" debug ir | wc -l) ir texts (debug), $(corpus_texts "$t" release opt | wc -l) opt texts (release)"
   done
-  echo "stage1-be-gate: corpus from $(wc -l < "$LIST") roots, $((end - start)) s; $ices stage0 runs ended in a compiler bug"
+  echo "stage1-be-gate: corpus from $(wc -l < "$LIST") roots, $((end - start)) s; $ices $CORPUS_SRC runs ended in a compiler bug"
   if [ "$ices" != 0 ]; then
     cat "$OUT/result.txt"
     fail=1

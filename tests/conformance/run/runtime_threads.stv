@@ -1,0 +1,98 @@
+//~ ARGS --release
+//~ STDOUT runtime_threads.stdout
+//~ EXIT 0
+// Release builds preserve `runtime.thread.entry` and run `scope` / `spawn`, `thread.join`,
+// `thread.par_for`, `thread.par_for_mut`, `sync.Mutex`, and `sync.Once` across threads.
+import std.atomic;
+import std.io;
+import std.sync;
+import std.thread;
+
+static HITS: atomic.U64 = atomic.U64.new(0);
+static CFG: sync.Once<u32, 2> = sync.Once::<u32, 2>.new();
+
+fn init_cfg() -> u32 {
+    let _ = HITS.fetch_add(10);
+    return 42;
+}
+
+fn sum_slice(xs: &[u64]) -> u64 {
+    let mut s: u64 = 0;
+    for i in 0..xs.len() {
+        s = s + xs[i];
+    }
+    return s;
+}
+
+fn early_scope(xs: &[u64], stop: bool) -> u64 {
+    let mut r: u64 = 0;
+    scope {
+        spawn {
+            r = sum_slice(xs);
+        }
+        if stop {
+            return 7;
+        }
+    }
+    return r + 1000;
+}
+
+fn main() -> i32 {
+    scope {
+        for t in 0..4usize {
+            spawn {
+                let c = *CFG.get_or_init(init_cfg);
+                let _ = HITS.fetch_add(c as u64);
+            }
+        }
+    }
+    let cfg_again = *CFG.get_or_init(fn() -> u32 { return 99; });
+    let hits = HITS.load();
+
+    let m = sync.Mutex::<u64, 1>.new(0);
+    let (ja, jb) = thread.join(
+        fn() -> u64 {
+            return m.with_lock(fn(v: &mut u64) -> u64 {
+                *v = *v + 10;
+                return 1;
+            });
+        },
+        fn() -> u64 {
+            return m.with_lock(fn(v: &mut u64) -> u64 {
+                *v = *v + 20;
+                return 2;
+            });
+        },
+    );
+    let m_total = m.into_inner();
+
+    let acc = sync.Mutex::<u64, 1>.new(0);
+    let calls = sync.Mutex::<u64, 2>.new(0);
+    thread.par_for(0, 100, fn(i: usize) {
+        let mut g = acc.lock();
+        let v = g.get_mut();
+        *v = *v + (i as u64);
+        let _ = calls.with_lock(fn(c: &mut u64) -> u64 {
+            *c = *c + 1;
+            return *c;
+        });
+    });
+    thread.par_for(5, 5, fn(i: usize) {
+        let mut g = calls.lock();
+        let v = g.get_mut();
+        *v = *v + 999;
+    });
+    let sum_100 = acc.into_inner();
+    let call_cnt = calls.into_inner();
+
+    let mut buf: [u64; 64] = [3; 64];
+    thread.par_for_mut(&mut buf, fn(i: usize, x: &mut u64) {
+        *x = *x + (i as u64);
+    });
+    let buf_sum = sum_slice(&buf);
+    let e1 = early_scope(&buf, false);
+    let e2 = early_scope(&buf, true);
+
+    io.print(f"{cfg_again} {hits} {ja} {jb} {m_total} {sum_100} {call_cnt} {buf_sum} {e1} {e2}\n");
+    return 0;
+}

@@ -1,0 +1,1361 @@
+//~ STDOUT dispatch_simd_casts.stdout
+// Vector lane casts (`as`, `as%`, `as|`, `as~`, `as?`), `widen_lo` / `widen_hi`, and
+// `narrow_wrap` / `narrow_sat` across 512-bit (`v4`), 256-bit (`avx2`), and 128-bit (`_`)
+// dispatch arms, verified lane by lane against scalar casts on NaN, infinities, -0.0, ties,
+// and bounds.
+import std.io;
+import std.mem;
+
+fn same_f32(a: f32, b: f32) -> bool {
+    if a != a && b != b {
+        return true;
+    }
+    return mem.f32_bits(a) == mem.f32_bits(b);
+}
+
+fn same_f64(a: f64, b: f64) -> bool {
+    if a != a && b != b {
+        return true;
+    }
+    return mem.f64_bits(a) == mem.f64_bits(b);
+}
+
+fn f32_inputs() -> [u32; 16] {
+    return [
+        0x7fc00000, 0xffc00001, 0x7f800000, 0xff800000, 0x4f000000, 0xcf000001, 0x4effffff,
+        0xbf000000, 0x3f000000, 0xbf800000, 0x3fc00000, 0x40200000, 0xc0200000, 0x4f32d05e,
+        0x80000000, 0x477fffe6,
+    ];
+}
+
+fn f64_inputs() -> [u64; 8] {
+    return [
+        0x7ff8000000000000, 0xfff0000000000000, 0x43e0000000000000, 0xc3e0000000000000,
+        0x43f0000000000000, 0xbfe0000000000000, 0x41efffffffe00000, 0x4004000000000000,
+    ];
+}
+
+fn f64_round_inputs() -> [u64; 8] {
+    return [
+        0x7e37e43c8800759c, 0x3ff0000010000000, 0x3ff0000018000000, 0x3690000000000000,
+        0x7ff8000000000001, 0xfff0000000000000, 0x47effffff0000000, 0x8000000000000000,
+    ];
+}
+
+fn f64_exact_inputs() -> [u64; 8] {
+    return [
+        0x3ff8000000000000, 0x7ff8000000000000, 0x7ff0000000000000, 0x8000000000000000,
+        0x3fb99999a0000000, 0x47efffffe0000000, 0x36a0000000000000, 0xc004000000000000,
+    ];
+}
+
+fn f32_exact_i32_inputs() -> [u32; 16] {
+    return [
+        0x00000000, 0x80000000, 0x3f800000, 0xbf800000, 0x4effffff, 0xcf000000, 0x42c80000,
+        0x4b800001, 0xcb800001, 0x40400000, 0xc0e00000, 0x477fff00, 0x437f0000, 0x44800000,
+        0xc4800000, 0x4640e400,
+    ];
+}
+
+fn f32_exact_u32_inputs() -> [u32; 16] {
+    return [
+        0x00000000, 0x80000000, 0x3f800000, 0x4f7fffff, 0x4f000000, 0x4effffff, 0x42c80000,
+        0x4b800001, 0x477fff00, 0x40400000, 0x437f0000, 0x44800000, 0x4640e400, 0x4f7ffffe,
+        0x4f400000, 0x3f800000,
+    ];
+}
+
+fn f32_exact_u8_inputs() -> [u32; 16] {
+    return [
+        0x00000000, 0x80000000, 0x3f800000, 0x437f0000, 0x42fe0000, 0x43000000, 0x40400000,
+        0x41200000, 0x42c80000, 0x43480000, 0x437e0000, 0x40000000, 0x40a00000, 0x41000000,
+        0x41800000, 0x42000000,
+    ];
+}
+
+fn f64_exact_u64_inputs() -> [u64; 8] {
+    return [
+        0x0000000000000000, 0x43e0000000000000, 0x43efffffffffffff, 0x3ff0000000000000,
+        0x4340000000000000, 0x40c81c8000000000, 0x8000000000000000, 0x41efffffffe00000,
+    ];
+}
+
+fn f64_exact_i16_inputs() -> [u64; 8] {
+    return [
+        0x0000000000000000, 0x40dfffc000000000, 0xc0e0000000000000, 0x3ff0000000000000,
+        0x8000000000000000, 0x40c81c8000000000, 0xbff0000000000000, 0x4000000000000000,
+    ];
+}
+
+// ---- float_to_int ----
+
+fn float_to_int_v4() -> bool needs(v4) {
+    let fbits = f32_inputs();
+    let dbits = f64_inputs();
+    let mut ok = true;
+
+    let f = u32x16.load(&fbits, 0).bitcast::<f32x16>();
+    let mut od: [i32; 16] = [0; 16];
+    let mut oud: [u32; 16] = [0; 16];
+    let mut ow: [i16; 16] = [0; 16];
+    let mut oub: [u8; 16] = [0; 16];
+    (f as| i32x16).store(&mut od, 0);
+    (f as| u32x16).store(&mut oud, 0);
+    (f as| i16x16).store(&mut ow, 0);
+    (f as| u8x16).store(&mut oub, 0);
+    for i in 0usize..16 {
+        let s = mem.f32_from_bits(fbits[i]);
+        ok = ok && od[i] == (s as| i32) && oud[i] == (s as| u32)
+            && ow[i] == (s as| i16) && oub[i] == (s as| u8);
+    }
+
+    let mut oq: [i64; 8] = [0; 8];
+    let mut ouq: [u64; 8] = [0; 8];
+    let mut ouw: [u16; 8] = [0; 8];
+    let flo = u32x8.load(&fbits, 0).bitcast::<f32x8>();
+    let fhi = u32x8.load(&fbits, 8).bitcast::<f32x8>();
+    (flo as| i64x8).store(&mut oq, 0);
+    (flo as| u64x8).store(&mut ouq, 0);
+    (flo as| u16x8).store(&mut ouw, 0);
+    for i in 0usize..8 {
+        let s = mem.f32_from_bits(fbits[i]);
+        ok = ok && oq[i] == (s as| i64) && ouq[i] == (s as| u64) && ouw[i] == (s as| u16);
+    }
+    (fhi as| i64x8).store(&mut oq, 0);
+    (fhi as| u64x8).store(&mut ouq, 0);
+    for i in 0usize..8 {
+        let s = mem.f32_from_bits(fbits[i + 8]);
+        ok = ok && oq[i] == (s as| i64) && ouq[i] == (s as| u64);
+    }
+
+    let d = u64x8.load(&dbits, 0).bitcast::<f64x8>();
+    let mut ob: [i8; 8] = [0; 8];
+    (d as| i64x8).store(&mut oq, 0);
+    (d as| u64x8).store(&mut ouq, 0);
+    (d as| i32x8).store(&mut od, 0);
+    (d as| u32x8).store(&mut oud, 0);
+    (d as| i8x8).store(&mut ob, 0);
+    (d as| u16x8).store(&mut ouw, 0);
+    for i in 0usize..8 {
+        let s = mem.f64_from_bits(dbits[i]);
+        ok = ok && oq[i] == (s as| i64) && ouq[i] == (s as| u64)
+            && od[i] == (s as| i32) && oud[i] == (s as| u32)
+            && ob[i] == (s as| i8) && ouw[i] == (s as| u16);
+    }
+
+    let mut g = f32_exact_i32_inputs();
+    match u32x16.load(&g, 0).bitcast::<f32x16>() as? i32x16 {
+        Option.Some(r) => {
+            r.store(&mut od, 0);
+            for i in 0usize..16 {
+                let s = mem.f32_from_bits(g[i]);
+                ok = ok && od[i] == (s as? i32).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    g[15] = 0x4f000000;
+    if (u32x16.load(&g, 0).bitcast::<f32x16>() as? i32x16).is_some() { ok = false; }
+    g[15] = 0x4640e400;
+    g[0] = 0x3f000000;
+    if (u32x16.load(&g, 0).bitcast::<f32x16>() as? i32x16).is_some() { ok = false; }
+    g[0] = 0x00000000;
+    g[7] = 0x7fc00000;
+    if (u32x16.load(&g, 0).bitcast::<f32x16>() as? i32x16).is_some() { ok = false; }
+
+    let mut gu = f32_exact_u32_inputs();
+    match u32x16.load(&gu, 0).bitcast::<f32x16>() as? u32x16 {
+        Option.Some(r) => {
+            r.store(&mut oud, 0);
+            for i in 0usize..16 {
+                let s = mem.f32_from_bits(gu[i]);
+                ok = ok && oud[i] == (s as? u32).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    gu[3] = 0x4f800000;
+    if (u32x16.load(&gu, 0).bitcast::<f32x16>() as? u32x16).is_some() { ok = false; }
+    gu[3] = 0x4f7fffff;
+    gu[14] = 0xbf800000;
+    if (u32x16.load(&gu, 0).bitcast::<f32x16>() as? u32x16).is_some() { ok = false; }
+
+    let mut gb = f32_exact_u8_inputs();
+    match u32x16.load(&gb, 0).bitcast::<f32x16>() as? u8x16 {
+        Option.Some(r) => {
+            r.store(&mut oub, 0);
+            for i in 0usize..16 {
+                let s = mem.f32_from_bits(gb[i]);
+                ok = ok && oub[i] == (s as? u8).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    gb[2] = 0x43800000;
+    if (u32x16.load(&gb, 0).bitcast::<f32x16>() as? u8x16).is_some() { ok = false; }
+
+    let mut gq = f64_exact_u64_inputs();
+    match u64x8.load(&gq, 0).bitcast::<f64x8>() as? u64x8 {
+        Option.Some(r) => {
+            r.store(&mut ouq, 0);
+            for i in 0usize..8 {
+                let s = mem.f64_from_bits(gq[i]);
+                ok = ok && ouq[i] == (s as? u64).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    if (u64x8.load(&gq, 0).bitcast::<f64x8>() as? u32x8).is_some() { ok = false; }
+    gq[1] = 0x41e0000000000000;
+    gq[2] = 0x4000000000000000;
+    gq[4] = 0x4130000000000000;
+    match u64x8.load(&gq, 0).bitcast::<f64x8>() as? u32x8 {
+        Option.Some(r) => {
+            r.store(&mut oud, 0);
+            for i in 0usize..8 {
+                let s = mem.f64_from_bits(gq[i]);
+                ok = ok && oud[i] == (s as? u32).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    if (u64x8.load(&gq, 0).bitcast::<f64x8>() as? i16x8).is_some() { ok = false; }
+    gq[1] = 0x43f0000000000000;
+    if (u64x8.load(&gq, 0).bitcast::<f64x8>() as? u64x8).is_some() { ok = false; }
+
+    let mut gw = f64_exact_i16_inputs();
+    match u64x8.load(&gw, 0).bitcast::<f64x8>() as? i16x8 {
+        Option.Some(r) => {
+            r.store(&mut ow, 0);
+            for i in 0usize..8 {
+                let s = mem.f64_from_bits(gw[i]);
+                ok = ok && ow[i] == (s as? i16).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    gw[7] = 0x4004000000000000;
+    if (u64x8.load(&gw, 0).bitcast::<f64x8>() as? i16x8).is_some() { ok = false; }
+    gw[7] = 0x40e0000000000000;
+    if (u64x8.load(&gw, 0).bitcast::<f64x8>() as? i16x8).is_some() { ok = false; }
+
+    return ok;
+}
+
+fn float_to_int_v3() -> bool needs(avx2) {
+    let fbits = f32_inputs();
+    let dbits = f64_inputs();
+    let mut ok = true;
+
+    for off in 0usize..2 {
+        let base = off * 8;
+        let f = u32x8.load(&fbits, base).bitcast::<f32x8>();
+        let mut od: [i32; 8] = [0; 8];
+        let mut oud: [u32; 8] = [0; 8];
+        let mut ow: [i16; 8] = [0; 8];
+        let mut oub: [u8; 8] = [0; 8];
+        (f as| i32x8).store(&mut od, 0);
+        (f as| u32x8).store(&mut oud, 0);
+        (f as| i16x8).store(&mut ow, 0);
+        (f as| u8x8).store(&mut oub, 0);
+        for i in 0usize..8 {
+            let s = mem.f32_from_bits(fbits[base + i]);
+            ok = ok && od[i] == (s as| i32) && oud[i] == (s as| u32)
+                && ow[i] == (s as| i16) && oub[i] == (s as| u8);
+        }
+    }
+
+    for off in 0usize..4 {
+        let base = off * 4;
+        let f = u32x4.load(&fbits, base).bitcast::<f32x4>();
+        let mut oq: [i64; 4] = [0; 4];
+        let mut ouq: [u64; 4] = [0; 4];
+        (f as| i64x4).store(&mut oq, 0);
+        (f as| u64x4).store(&mut ouq, 0);
+        for i in 0usize..4 {
+            let s = mem.f32_from_bits(fbits[base + i]);
+            ok = ok && oq[i] == (s as| i64) && ouq[i] == (s as| u64);
+        }
+    }
+
+    for off in 0usize..2 {
+        let base = off * 4;
+        let d = u64x4.load(&dbits, base).bitcast::<f64x4>();
+        let mut oq: [i64; 4] = [0; 4];
+        let mut ouq: [u64; 4] = [0; 4];
+        let mut od: [i32; 4] = [0; 4];
+        let mut oud: [u32; 4] = [0; 4];
+        (d as| i64x4).store(&mut oq, 0);
+        (d as| u64x4).store(&mut ouq, 0);
+        (d as| i32x4).store(&mut od, 0);
+        (d as| u32x4).store(&mut oud, 0);
+        for i in 0usize..4 {
+            let s = mem.f64_from_bits(dbits[base + i]);
+            ok = ok && oq[i] == (s as| i64) && ouq[i] == (s as| u64)
+                && od[i] == (s as| i32) && oud[i] == (s as| u32);
+        }
+    }
+
+    let mut g = f32_exact_i32_inputs();
+    let mut od: [i32; 8] = [0; 8];
+    match u32x8.load(&g, 0).bitcast::<f32x8>() as? i32x8 {
+        Option.Some(r) => {
+            r.store(&mut od, 0);
+            for i in 0usize..8 {
+                ok = ok && od[i] == (mem.f32_from_bits(g[i]) as? i32).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    g[0] = 0x3f000000;
+    if (u32x8.load(&g, 0).bitcast::<f32x8>() as? i32x8).is_some() { ok = false; }
+
+    let mut gq = f64_exact_u64_inputs();
+    let mut ouq: [u64; 4] = [0; 4];
+    match u64x4.load(&gq, 0).bitcast::<f64x4>() as? u64x4 {
+        Option.Some(r) => {
+            r.store(&mut ouq, 0);
+            for i in 0usize..4 {
+                ok = ok && ouq[i] == (mem.f64_from_bits(gq[i]) as? u64).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    gq[1] = 0x43f0000000000000;
+    if (u64x4.load(&gq, 0).bitcast::<f64x4>() as? u64x4).is_some() { ok = false; }
+
+    return ok;
+}
+
+fn float_to_int_base() -> bool {
+    let fbits = f32_inputs();
+    let dbits = f64_inputs();
+    let mut ok = true;
+
+    for off in 0usize..4 {
+        let base = off * 4;
+        let f = u32x4.load(&fbits, base).bitcast::<f32x4>();
+        let mut od: [i32; 4] = [0; 4];
+        let mut oud: [u32; 4] = [0; 4];
+        let mut ow: [i16; 4] = [0; 4];
+        let mut oub: [u8; 4] = [0; 4];
+        (f as| i32x4).store(&mut od, 0);
+        (f as| u32x4).store(&mut oud, 0);
+        (f as| i16x4).store(&mut ow, 0);
+        (f as| u8x4).store(&mut oub, 0);
+        for i in 0usize..4 {
+            let s = mem.f32_from_bits(fbits[base + i]);
+            ok = ok && od[i] == (s as| i32) && oud[i] == (s as| u32)
+                && ow[i] == (s as| i16) && oub[i] == (s as| u8);
+        }
+    }
+
+    for off in 0usize..4 {
+        let base = off * 2;
+        let d = u64x2.load(&dbits, base).bitcast::<f64x2>();
+        let mut oq: [i64; 2] = [0; 2];
+        let mut ouq: [u64; 2] = [0; 2];
+        let mut od: [i32; 2] = [0; 2];
+        let mut oud: [u32; 2] = [0; 2];
+        (d as| i64x2).store(&mut oq, 0);
+        (d as| u64x2).store(&mut ouq, 0);
+        (d as| i32x2).store(&mut od, 0);
+        (d as| u32x2).store(&mut oud, 0);
+        for i in 0usize..2 {
+            let s = mem.f64_from_bits(dbits[base + i]);
+            ok = ok && oq[i] == (s as| i64) && ouq[i] == (s as| u64)
+                && od[i] == (s as| i32) && oud[i] == (s as| u32);
+        }
+    }
+
+    let mut g = f32_exact_i32_inputs();
+    let mut od: [i32; 4] = [0; 4];
+    match u32x4.load(&g, 0).bitcast::<f32x4>() as? i32x4 {
+        Option.Some(r) => {
+            r.store(&mut od, 0);
+            for i in 0usize..4 {
+                ok = ok && od[i] == (mem.f32_from_bits(g[i]) as? i32).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    g[0] = 0x3f000000;
+    if (u32x4.load(&g, 0).bitcast::<f32x4>() as? i32x4).is_some() { ok = false; }
+
+    let mut gq = f64_exact_u64_inputs();
+    let mut ouq: [u64; 2] = [0; 2];
+    match u64x2.load(&gq, 0).bitcast::<f64x2>() as? u64x2 {
+        Option.Some(r) => {
+            r.store(&mut ouq, 0);
+            for i in 0usize..2 {
+                ok = ok && ouq[i] == (mem.f64_from_bits(gq[i]) as? u64).unwrap();
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    gq[1] = 0x43f0000000000000;
+    if (u64x2.load(&gq, 0).bitcast::<f64x2>() as? u64x2).is_some() { ok = false; }
+
+    return ok;
+}
+
+dispatch fn check_float_to_int() -> bool {
+    v4 => float_to_int_v4,
+    avx2 => float_to_int_v3,
+    _ => float_to_int_base,
+}
+
+// ---- float_to_float ----
+
+fn float_to_float_v4() -> bool needs(v4) {
+    let fbits = f32_inputs();
+    let rbits = f64_round_inputs();
+    let mut xbits = f64_exact_inputs();
+    let mut ok = true;
+
+    let fhi = u32x8.load(&fbits, 8).bitcast::<f32x8>();
+    let mut ofd: [f64; 8] = [0.0; 8];
+    (fhi as f64x8).store(&mut ofd, 0);
+    for i in 0usize..8 {
+        let s = mem.f32_from_bits(fbits[i + 8]);
+        ok = ok && same_f64(ofd[i], s as f64);
+    }
+
+    let r = u64x8.load(&rbits, 0).bitcast::<f64x8>();
+    let mut ofs: [f32; 8] = [0.0; 8];
+    (r as~ f32x8).store(&mut ofs, 0);
+    for i in 0usize..8 {
+        let s = mem.f64_from_bits(rbits[i]);
+        ok = ok && same_f32(ofs[i], s as~ f32);
+    }
+    if (r as? f32x8).is_some() { ok = false; }
+
+    match u64x8.load(&xbits, 0).bitcast::<f64x8>() as? f32x8 {
+        Option.Some(v) => {
+            v.store(&mut ofs, 0);
+            for i in 0usize..8 {
+                let s = mem.f64_from_bits(xbits[i]);
+                ok = ok && same_f32(ofs[i], (s as? f32).unwrap());
+            }
+        }
+        Option.None => { ok = false; }
+    }
+    xbits[4] = 0x3fb999999999999a;
+    if (u64x8.load(&xbits, 0).bitcast::<f64x8>() as? f32x8).is_some() { ok = false; }
+    return ok;
+}
+
+fn float_to_float_v3() -> bool needs(avx2) {
+    let fbits = f32_inputs();
+    let rbits = f64_round_inputs();
+    let mut xbits = f64_exact_inputs();
+    let mut ok = true;
+
+    for off in 0usize..2 {
+        let base = off * 4;
+        let f = u32x4.load(&fbits, base + 8).bitcast::<f32x4>();
+        let mut ofd: [f64; 4] = [0.0; 4];
+        (f as f64x4).store(&mut ofd, 0);
+        for i in 0usize..4 {
+            ok = ok && same_f64(ofd[i], mem.f32_from_bits(fbits[base + 8 + i]) as f64);
+        }
+
+        let r = u64x4.load(&rbits, base).bitcast::<f64x4>();
+        let mut ofs: [f32; 4] = [0.0; 4];
+        (r as~ f32x4).store(&mut ofs, 0);
+        for i in 0usize..4 {
+            ok = ok && same_f32(ofs[i], mem.f64_from_bits(rbits[base + i]) as~ f32);
+        }
+    }
+    if (u64x4.load(&rbits, 0).bitcast::<f64x4>() as? f32x4).is_some() { ok = false; }
+
+    for off in 0usize..2 {
+        let base = off * 4;
+        let mut ofs: [f32; 4] = [0.0; 4];
+        match u64x4.load(&xbits, base).bitcast::<f64x4>() as? f32x4 {
+            Option.Some(v) => {
+                v.store(&mut ofs, 0);
+                for i in 0usize..4 {
+                    ok = ok && same_f32(ofs[i], (mem.f64_from_bits(xbits[base + i]) as? f32).unwrap());
+                }
+            }
+            Option.None => { ok = false; }
+        }
+    }
+    xbits[4] = 0x3fb999999999999a;
+    if (u64x4.load(&xbits, 4).bitcast::<f64x4>() as? f32x4).is_some() { ok = false; }
+    return ok;
+}
+
+fn float_to_float_base() -> bool {
+    let fbits = f32_inputs();
+    let rbits = f64_round_inputs();
+    let mut xbits = f64_exact_inputs();
+    let mut ok = true;
+
+    for off in 0usize..4 {
+        let base = off * 2;
+        let f = u32x2.load(&fbits, base + 8).bitcast::<f32x2>();
+        let mut ofd: [f64; 2] = [0.0; 2];
+        (f as f64x2).store(&mut ofd, 0);
+        for i in 0usize..2 {
+            ok = ok && same_f64(ofd[i], mem.f32_from_bits(fbits[base + 8 + i]) as f64);
+        }
+
+        let r = u64x2.load(&rbits, base).bitcast::<f64x2>();
+        let mut ofs: [f32; 2] = [0.0; 2];
+        (r as~ f32x2).store(&mut ofs, 0);
+        for i in 0usize..2 {
+            ok = ok && same_f32(ofs[i], mem.f64_from_bits(rbits[base + i]) as~ f32);
+        }
+    }
+    if (u64x2.load(&rbits, 0).bitcast::<f64x2>() as? f32x2).is_some() { ok = false; }
+
+    for off in 0usize..4 {
+        let base = off * 2;
+        let mut ofs: [f32; 2] = [0.0; 2];
+        match u64x2.load(&xbits, base).bitcast::<f64x2>() as? f32x2 {
+            Option.Some(v) => {
+                v.store(&mut ofs, 0);
+                for i in 0usize..2 {
+                    ok = ok && same_f32(ofs[i], (mem.f64_from_bits(xbits[base + i]) as? f32).unwrap());
+                }
+            }
+            Option.None => { ok = false; }
+        }
+    }
+    xbits[4] = 0x3fb999999999999a;
+    if (u64x2.load(&xbits, 4).bitcast::<f64x2>() as? f32x2).is_some() { ok = false; }
+    return ok;
+}
+
+dispatch fn check_float_to_float() -> bool {
+    v4 => float_to_float_v4,
+    avx2 => float_to_float_v3,
+    _ => float_to_float_base,
+}
+
+// ---- int_to_float ----
+
+fn i32_round_inputs() -> [i32; 16] {
+    return [
+        16777217, -16777217, 2147483647, -2147483648, 0x7fffffbf, 0x7fffffc0, 33554435,
+        -33554435, 16777219, 0, 1, -1, 0x01000003, 0x0001ffff, 0x7fffff80, 123456789,
+    ];
+}
+
+fn u32_round_inputs() -> [u32; 16] {
+    return [
+        0xffffffff, 0xffffff80, 0xffffff7f, 0x80000080, 0x80000081, 0x80000180, 0x80000000, 0,
+        1, 16777217, 0x7fffffbf, 0xfffffe80, 0x01000003, 0xfffffffe, 0x7fffffff, 4294967040,
+    ];
+}
+
+fn i64_round_inputs() -> [i64; 8] {
+    return [
+        9223372036854775807, -9223372036854775808, 9007199254740993, -9007199254740993,
+        4611686018427387905, 1, -1, 27021597764222977,
+    ];
+}
+
+fn u64_round_inputs() -> [u64; 8] {
+    return [
+        18446744073709551615, 9223372036854776833, 9223372036854775808, 9007199254740993,
+        0, 1, 18446744073709549568, 9223372586610589697,
+    ];
+}
+
+fn int_to_float_v4() -> bool needs(v4) {
+    let mut di = i32_round_inputs();
+    let mut du = u32_round_inputs();
+    let mut dq = i64_round_inputs();
+    let mut duq = u64_round_inputs();
+    let mut ok = true;
+
+    let mut ofs: [f32; 16] = [0.0; 16];
+    let mut ofd: [f64; 8] = [0.0; 8];
+    (i32x16.load(&di, 0) as~ f32x16).store(&mut ofs, 0);
+    for i in 0usize..16 { ok = ok && same_f32(ofs[i], di[i] as~ f32); }
+    (i32x8.load(&di, 0) as f64x8).store(&mut ofd, 0);
+    for i in 0usize..8 { ok = ok && same_f64(ofd[i], di[i] as f64); }
+    if (i32x16.load(&di, 0) as? f32x16).is_some() { ok = false; }
+    di[0] = 16777216;
+    di[1] = -16777216;
+    di[2] = 2147483520;
+    di[4] = 0x7fffff80;
+    di[5] = 2;
+    di[6] = 33554436;
+    di[7] = -33554436;
+    di[8] = 16777220;
+    di[12] = 0x01000004;
+    di[15] = 123456784;
+    match i32x16.load(&di, 0) as? f32x16 {
+        Option.Some(v) => {
+            v.store(&mut ofs, 0);
+            for i in 0usize..16 { ok = ok && same_f32(ofs[i], (di[i] as? f32).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+
+    (u32x16.load(&du, 0) as~ f32x16).store(&mut ofs, 0);
+    for i in 0usize..16 { ok = ok && same_f32(ofs[i], du[i] as~ f32); }
+    (u32x8.load(&du, 0) as f64x8).store(&mut ofd, 0);
+    for i in 0usize..8 { ok = ok && same_f64(ofd[i], du[i] as f64); }
+    if (u32x16.load(&du, 0) as? f32x16).is_some() { ok = false; }
+    du[0] = 0xffffff00;
+    du[1] = 0xfffffe00;
+    du[2] = 0x80000100;
+    du[3] = 0x80000000;
+    du[4] = 0x00ffffff;
+    du[5] = 0x40000000;
+    du[9] = 16777216;
+    du[10] = 0x7fffff80;
+    du[11] = 0xfffffd00;
+    du[12] = 0x01000004;
+    du[13] = 3;
+    du[14] = 0x7fffff00;
+    match u32x16.load(&du, 0) as? f32x16 {
+        Option.Some(v) => {
+            v.store(&mut ofs, 0);
+            for i in 0usize..16 { ok = ok && same_f32(ofs[i], (du[i] as? f32).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+    du[0] = 0xffffffff;
+    if (u32x16.load(&du, 0) as? f32x16).is_some() { ok = false; }
+
+    (i64x8.load(&dq, 0) as~ f64x8).store(&mut ofd, 0);
+    for i in 0usize..8 { ok = ok && same_f64(ofd[i], dq[i] as~ f64); }
+    (i64x8.load(&dq, 0) as~ f32x8).store(&mut ofs, 0);
+    for i in 0usize..8 { ok = ok && same_f32(ofs[i], dq[i] as~ f32); }
+    if (i64x8.load(&dq, 0) as? f32x8).is_some() { ok = false; }
+    dq[0] = 4611686018427387904;
+    dq[2] = 16777216;
+    dq[3] = -16777216;
+    dq[4] = 1099511627776;
+    dq[7] = -1099511627776;
+    match i64x8.load(&dq, 0) as? f32x8 {
+        Option.Some(v) => {
+            v.store(&mut ofs, 0);
+            for i in 0usize..8 { ok = ok && same_f32(ofs[i], (dq[i] as? f32).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+
+    (u64x8.load(&duq, 0) as~ f64x8).store(&mut ofd, 0);
+    for i in 0usize..8 { ok = ok && same_f64(ofd[i], duq[i] as~ f64); }
+    (u64x8.load(&duq, 0) as~ f32x8).store(&mut ofs, 0);
+    for i in 0usize..8 { ok = ok && same_f32(ofs[i], duq[i] as~ f32); }
+    if (u64x8.load(&duq, 0) as? f64x8).is_some() { ok = false; }
+    duq[0] = 18446744073709549568;
+    duq[1] = 9223372036854777856;
+    duq[3] = 9007199254740992;
+    duq[7] = 9223372586610589696;
+    match u64x8.load(&duq, 0) as? f64x8 {
+        Option.Some(v) => {
+            v.store(&mut ofd, 0);
+            for i in 0usize..8 { ok = ok && same_f64(ofd[i], (duq[i] as? f64).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+
+    let mut bs: [i8; 16] = [0; 16];
+    let mut us: [u8; 16] = [0; 16];
+    let mut ws: [i16; 16] = [0; 16];
+    let mut uws: [u16; 8] = [0; 8];
+    for i in 0usize..16 {
+        let k = (i as% i32) *% 37 -% 100;
+        bs[i] = k as% i8;
+        us[i] = k as% u8;
+        ws[i] = (k *% 211) as% i16;
+    }
+    bs[0] = -128;
+    bs[1] = 127;
+    us[0] = 255;
+    ws[0] = -32768;
+    ws[1] = 32767;
+    for i in 0usize..8 { uws[i] = ((i as% u16) *% 8191) +% 127; }
+    uws[0] = 65535;
+    (i8x16.load(&bs, 0) as f32x16).store(&mut ofs, 0);
+    for i in 0usize..16 { ok = ok && same_f32(ofs[i], bs[i] as f32); }
+    (u8x16.load(&us, 0) as f32x16).store(&mut ofs, 0);
+    for i in 0usize..16 { ok = ok && same_f32(ofs[i], us[i] as f32); }
+    (i8x8.load(&bs, 0) as~ f64x8).store(&mut ofd, 0);
+    for i in 0usize..8 { ok = ok && same_f64(ofd[i], bs[i] as~ f64); }
+    (i16x16.load(&ws, 0) as f32x16).store(&mut ofs, 0);
+    for i in 0usize..16 { ok = ok && same_f32(ofs[i], ws[i] as f32); }
+    (u16x8.load(&uws, 0) as f64x8).store(&mut ofd, 0);
+    for i in 0usize..8 { ok = ok && same_f64(ofd[i], uws[i] as f64); }
+    return ok;
+}
+
+fn int_to_float_v3() -> bool needs(avx2) {
+    let mut di = i32_round_inputs();
+    let du = u32_round_inputs();
+    let mut dq = i64_round_inputs();
+    let mut duq = u64_round_inputs();
+    let mut ok = true;
+
+    for off in 0usize..2 {
+        let base = off * 8;
+        let mut ofs: [f32; 8] = [0.0; 8];
+        (i32x8.load(&di, base) as~ f32x8).store(&mut ofs, 0);
+        for i in 0usize..8 { ok = ok && same_f32(ofs[i], di[base + i] as~ f32); }
+        (u32x8.load(&du, base) as~ f32x8).store(&mut ofs, 0);
+        for i in 0usize..8 { ok = ok && same_f32(ofs[i], du[base + i] as~ f32); }
+    }
+    for off in 0usize..2 {
+        let base = off * 4;
+        let mut ofd: [f64; 4] = [0.0; 4];
+        let mut ofs: [f32; 4] = [0.0; 4];
+        (i32x4.load(&di, base) as f64x4).store(&mut ofd, 0);
+        for i in 0usize..4 { ok = ok && same_f64(ofd[i], di[base + i] as f64); }
+        (u32x4.load(&du, base) as f64x4).store(&mut ofd, 0);
+        for i in 0usize..4 { ok = ok && same_f64(ofd[i], du[base + i] as f64); }
+        (i64x4.load(&dq, base) as~ f64x4).store(&mut ofd, 0);
+        for i in 0usize..4 { ok = ok && same_f64(ofd[i], dq[base + i] as~ f64); }
+        (u64x4.load(&duq, base) as~ f64x4).store(&mut ofd, 0);
+        for i in 0usize..4 { ok = ok && same_f64(ofd[i], duq[base + i] as~ f64); }
+        (i64x4.load(&dq, base) as~ f32x4).store(&mut ofs, 0);
+        for i in 0usize..4 { ok = ok && same_f32(ofs[i], dq[base + i] as~ f32); }
+        (u64x4.load(&duq, base) as~ f32x4).store(&mut ofs, 0);
+        for i in 0usize..4 { ok = ok && same_f32(ofs[i], duq[base + i] as~ f32); }
+    }
+    if (i32x8.load(&di, 0) as? f32x8).is_some() { ok = false; }
+    di[0] = 16777216;
+    di[1] = -16777216;
+    di[2] = 2147483520;
+    di[4] = 0x7fffff80;
+    di[5] = 2;
+    di[6] = 33554436;
+    di[7] = -33554436;
+    let mut ofs: [f32; 8] = [0.0; 8];
+    match i32x8.load(&di, 0) as? f32x8 {
+        Option.Some(v) => {
+            v.store(&mut ofs, 0);
+            for i in 0usize..8 { ok = ok && same_f32(ofs[i], (di[i] as? f32).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+    dq[0] = 4611686018427387904;
+    dq[2] = 16777216;
+    dq[3] = -16777216;
+    let mut ofs4: [f32; 4] = [0.0; 4];
+    match i64x4.load(&dq, 0) as? f32x4 {
+        Option.Some(v) => {
+            v.store(&mut ofs4, 0);
+            for i in 0usize..4 { ok = ok && same_f32(ofs4[i], (dq[i] as? f32).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+    duq[0] = 18446744073709549568;
+    duq[1] = 9223372036854777856;
+    duq[3] = 9007199254740992;
+    let mut ofd4: [f64; 4] = [0.0; 4];
+    match u64x4.load(&duq, 0) as? f64x4 {
+        Option.Some(v) => {
+            v.store(&mut ofd4, 0);
+            for i in 0usize..4 { ok = ok && same_f64(ofd4[i], (duq[i] as? f64).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+    return ok;
+}
+
+fn int_to_float_base() -> bool {
+    let mut di = i32_round_inputs();
+    let du = u32_round_inputs();
+    let mut dq = i64_round_inputs();
+    let mut duq = u64_round_inputs();
+    let mut ok = true;
+
+    for off in 0usize..4 {
+        let base = off * 4;
+        let mut ofs: [f32; 4] = [0.0; 4];
+        (i32x4.load(&di, base) as~ f32x4).store(&mut ofs, 0);
+        for i in 0usize..4 { ok = ok && same_f32(ofs[i], di[base + i] as~ f32); }
+        (u32x4.load(&du, base) as~ f32x4).store(&mut ofs, 0);
+        for i in 0usize..4 { ok = ok && same_f32(ofs[i], du[base + i] as~ f32); }
+    }
+    for off in 0usize..4 {
+        let base = off * 2;
+        let mut ofd: [f64; 2] = [0.0; 2];
+        let mut ofs: [f32; 2] = [0.0; 2];
+        (i32x2.load(&di, base) as f64x2).store(&mut ofd, 0);
+        for i in 0usize..2 { ok = ok && same_f64(ofd[i], di[base + i] as f64); }
+        (u32x2.load(&du, base) as f64x2).store(&mut ofd, 0);
+        for i in 0usize..2 { ok = ok && same_f64(ofd[i], du[base + i] as f64); }
+        (i64x2.load(&dq, base) as~ f64x2).store(&mut ofd, 0);
+        for i in 0usize..2 { ok = ok && same_f64(ofd[i], dq[base + i] as~ f64); }
+        (u64x2.load(&duq, base) as~ f64x2).store(&mut ofd, 0);
+        for i in 0usize..2 { ok = ok && same_f64(ofd[i], duq[base + i] as~ f64); }
+        (i64x2.load(&dq, base) as~ f32x2).store(&mut ofs, 0);
+        for i in 0usize..2 { ok = ok && same_f32(ofs[i], dq[base + i] as~ f32); }
+        (u64x2.load(&duq, base) as~ f32x2).store(&mut ofs, 0);
+        for i in 0usize..2 { ok = ok && same_f32(ofs[i], duq[base + i] as~ f32); }
+    }
+    if (i32x4.load(&di, 0) as? f32x4).is_some() { ok = false; }
+    di[0] = 16777216;
+    di[1] = -16777216;
+    di[2] = 2147483520;
+    let mut ofs: [f32; 4] = [0.0; 4];
+    match i32x4.load(&di, 0) as? f32x4 {
+        Option.Some(v) => {
+            v.store(&mut ofs, 0);
+            for i in 0usize..4 { ok = ok && same_f32(ofs[i], (di[i] as? f32).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+    dq[0] = 4611686018427387904;
+    dq[2] = 16777216;
+    dq[3] = -16777216;
+    let mut ofs2: [f32; 2] = [0.0; 2];
+    match i64x2.load(&dq, 0) as? f32x2 {
+        Option.Some(v) => {
+            v.store(&mut ofs2, 0);
+            for i in 0usize..2 { ok = ok && same_f32(ofs2[i], (dq[i] as? f32).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+    duq[0] = 18446744073709549568;
+    duq[1] = 9223372036854777856;
+    let mut ofd2: [f64; 2] = [0.0; 2];
+    match u64x2.load(&duq, 0) as? f64x2 {
+        Option.Some(v) => {
+            v.store(&mut ofd2, 0);
+            for i in 0usize..2 { ok = ok && same_f64(ofd2[i], (duq[i] as? f64).unwrap()); }
+        }
+        Option.None => { ok = false; }
+    }
+    return ok;
+}
+
+dispatch fn check_int_to_float() -> bool {
+    v4 => int_to_float_v4,
+    avx2 => int_to_float_v3,
+    _ => int_to_float_base,
+}
+
+// ---- int_to_int ----
+
+fn e32_inputs() -> [i32; 16] {
+    return [
+        -2147483648, -32769, -32768, -129, -128, -1, 0, 1, 127, 128, 255, 256, 32767, 32768,
+        65535, 2147483647,
+    ];
+}
+
+fn ue32_inputs() -> [u32; 16] {
+    return [
+        0x80000000, 0xffffffff, 0x7fffffff, 0, 1, 127, 128, 255, 256, 32767, 32768, 65535,
+        65536, 0x7fff0000, 0xffff8000, 2147483647,
+    ];
+}
+
+fn e64_inputs() -> [i64; 8] {
+    return [
+        -9223372036854775808, -2147483649, -2147483648, -1, 0, 4294967295, 4294967296,
+        9223372036854775807,
+    ];
+}
+
+fn int_to_int_v4() -> bool needs(v4) {
+    let e32 = e32_inputs();
+    let ue = ue32_inputs();
+    let e64 = e64_inputs();
+    let mut ok = true;
+
+    let mut ob: [i8; 64] = [0; 64];
+    let mut oub: [u8; 64] = [0; 64];
+    let mut ow: [i16; 32] = [0; 32];
+    let mut ouw: [u16; 32] = [0; 32];
+    let mut od: [i32; 16] = [0; 16];
+    let mut oud: [u32; 16] = [0; 16];
+    let mut oq: [i64; 8] = [0; 8];
+    let mut ouq: [u64; 8] = [0; 8];
+
+    let a = i32x16.load(&e32, 0);
+    (a as% i8x16).store(&mut ob, 0);
+    for i in 0usize..16 { ok = ok && ob[i] == (e32[i] as% i8); }
+    (a as% u16x16).store(&mut ouw, 0);
+    for i in 0usize..16 { ok = ok && ouw[i] == (e32[i] as% u16); }
+    (a as| u8x16).store(&mut oub, 0);
+    for i in 0usize..16 { ok = ok && oub[i] == (e32[i] as| u8); }
+    (a as| i8x16).store(&mut ob, 0);
+    for i in 0usize..16 { ok = ok && ob[i] == (e32[i] as| i8); }
+    (a as| i16x16).store(&mut ow, 0);
+    for i in 0usize..16 { ok = ok && ow[i] == (e32[i] as| i16); }
+    (a as| u16x16).store(&mut ouw, 0);
+    for i in 0usize..16 { ok = ok && ouw[i] == (e32[i] as| u16); }
+    (a as| u32x16).store(&mut oud, 0);
+    for i in 0usize..16 { ok = ok && oud[i] == (e32[i] as| u32); }
+    (i32x8.load(&e32, 0) as| u64x8).store(&mut ouq, 0);
+    for i in 0usize..8 { ok = ok && ouq[i] == (e32[i] as| u64); }
+    (i32x8.load(&e32, 8) as i64x8).store(&mut oq, 0);
+    for i in 0usize..8 { ok = ok && oq[i] == (e32[i + 8] as i64); }
+    if (a as? i16x16).is_some() { ok = false; }
+    let mut e16: [i32; 16] = [0; 16];
+    for i in 0usize..16 {
+        let x = e32[i];
+        e16[i] = if x < -32768 then -32768 else if x > 32767 then 32767 else x;
+    }
+    match i32x16.load(&e16, 0) as? i16x16 {
+        Option.Some(v) => {
+            v.store(&mut ow, 0);
+            for i in 0usize..16 { ok = ok && ow[i] == (e16[i] as? i16).unwrap(); }
+        }
+        Option.None => { ok = false; }
+    }
+
+    let b = u32x16.load(&ue, 0);
+    (b as| i32x16).store(&mut od, 0);
+    for i in 0usize..16 { ok = ok && od[i] == (ue[i] as| i32); }
+    (b as| i8x16).store(&mut ob, 0);
+    for i in 0usize..16 { ok = ok && ob[i] == (ue[i] as| i8); }
+    (b as| u16x16).store(&mut ouw, 0);
+    for i in 0usize..16 { ok = ok && ouw[i] == (ue[i] as| u16); }
+    (u32x8.load(&ue, 0) as u64x8).store(&mut ouq, 0);
+    for i in 0usize..8 { ok = ok && ouq[i] == (ue[i] as u64); }
+    if (b as? i32x16).is_some() { ok = false; }
+    let mut ui: [u32; 16] = [0; 16];
+    for i in 0usize..16 {
+        let x = ue[i];
+        ui[i] = if x > 2147483647 then 2147483647 else x;
+    }
+    match u32x16.load(&ui, 0) as? i32x16 {
+        Option.Some(v) => {
+            v.store(&mut od, 0);
+            for i in 0usize..16 { ok = ok && od[i] == (ui[i] as? i32).unwrap(); }
+        }
+        Option.None => { ok = false; }
+    }
+
+    let mut bs: [i8; 64] = [0; 64];
+    let mut us: [u8; 64] = [0; 64];
+    let mut ws: [i16; 32] = [0; 32];
+    let mut uws: [u16; 32] = [0; 32];
+    for i in 0usize..64 {
+        let k = (i as% i32) *% 37 -% 1000;
+        bs[i] = k as% i8;
+        us[i] = k as% u8;
+    }
+    bs[0] = -128;
+    bs[1] = 127;
+    us[0] = 255;
+    for i in 0usize..32 {
+        let k = (i as% i32) *% 2111 -% 30000;
+        ws[i] = k as% i16;
+        uws[i] = (k *% 3) as% u16;
+    }
+    ws[0] = -32768;
+    ws[1] = 32767;
+    uws[0] = 65535;
+    let w = u16x32.load(&uws, 0);
+    (w as| i8x32).store(&mut ob, 0);
+    for i in 0usize..32 { ok = ok && ob[i] == (uws[i] as| i8); }
+    (w as| u8x32).store(&mut oub, 0);
+    for i in 0usize..32 { ok = ok && oub[i] == (uws[i] as| u8); }
+    (w as% i8x32).store(&mut ob, 0);
+    for i in 0usize..32 { ok = ok && ob[i] == (uws[i] as% i8); }
+    (w as| i16x32).store(&mut ow, 0);
+    for i in 0usize..32 { ok = ok && ow[i] == (uws[i] as| i16); }
+
+    let s16 = i16x32.load(&ws, 0);
+    (s16 as| u8x32).store(&mut oub, 0);
+    for i in 0usize..32 { ok = ok && oub[i] == (ws[i] as| u8); }
+    (s16 as| u16x32).store(&mut ouw, 0);
+    for i in 0usize..32 { ok = ok && ouw[i] == (ws[i] as| u16); }
+
+    let q = i64x8.load(&e64, 0);
+    (q as| i32x8).store(&mut od, 0);
+    for i in 0usize..8 { ok = ok && od[i] == (e64[i] as| i32); }
+    (q as| u32x8).store(&mut oud, 0);
+    for i in 0usize..8 { ok = ok && oud[i] == (e64[i] as| u32); }
+    (q as% i16x8).store(&mut ow, 0);
+    for i in 0usize..8 { ok = ok && ow[i] == (e64[i] as% i16); }
+    (q as| u8x8).store(&mut oub, 0);
+    for i in 0usize..8 { ok = ok && oub[i] == (e64[i] as| u8); }
+    (q as| u64x8).store(&mut ouq, 0);
+    for i in 0usize..8 { ok = ok && ouq[i] == (e64[i] as| u64); }
+    if (q as? u16x8).is_some() { ok = false; }
+    let small: [i64; 8] = [0, 1, 65535, 32768, 255, 256, 12345, 65534];
+    match i64x8.load(&small, 0) as? u16x8 {
+        Option.Some(v) => {
+            v.store(&mut ouw, 0);
+            for i in 0usize..8 { ok = ok && ouw[i] == (small[i] as? u16).unwrap(); }
+        }
+        Option.None => { ok = false; }
+    }
+    let uq = q.bitcast::<u64x8>();
+    (uq as| i64x8).store(&mut oq, 0);
+    (uq as| u16x8).store(&mut ouw, 0);
+    (uq as| i32x8).store(&mut od, 0);
+    for i in 0usize..8 {
+        let x = e64[i] as% u64;
+        ok = ok && oq[i] == (x as| i64) && ouw[i] == (x as| u16) && od[i] == (x as| i32);
+    }
+
+    let sb = i8x32.load(&bs, 0);
+    (sb as i16x32).store(&mut ow, 0);
+    for i in 0usize..32 { ok = ok && ow[i] == (bs[i] as i16); }
+    (sb as| u16x32).store(&mut ouw, 0);
+    for i in 0usize..32 { ok = ok && ouw[i] == (bs[i] as| u16); }
+    (sb as% u16x32).store(&mut ouw, 0);
+    for i in 0usize..32 { ok = ok && ouw[i] == (bs[i] as% u16); }
+    (i8x16.load(&bs, 0) as i32x16).store(&mut od, 0);
+    for i in 0usize..16 { ok = ok && od[i] == (bs[i] as i32); }
+    (i8x8.load(&bs, 0) as| u64x8).store(&mut ouq, 0);
+    for i in 0usize..8 { ok = ok && ouq[i] == (bs[i] as| u64); }
+    (u8x64.load(&us, 0) as| i8x64).store(&mut ob, 0);
+    (i8x64.load(&bs, 0) as| u8x64).store(&mut oub, 0);
+    for i in 0usize..64 { ok = ok && ob[i] == (us[i] as| i8) && oub[i] == (bs[i] as| u8); }
+    if (sb as? u16x32).is_some() { ok = false; }
+    let mut pos: [i8; 32] = [0; 32];
+    for i in 0usize..32 {
+        let x = bs[i];
+        pos[i] = if x < 0 then 0 else x;
+    }
+    match i8x32.load(&pos, 0) as? u16x32 {
+        Option.Some(v) => {
+            v.store(&mut ouw, 0);
+            for i in 0usize..32 { ok = ok && ouw[i] == (pos[i] as? u16).unwrap(); }
+        }
+        Option.None => { ok = false; }
+    }
+    return ok;
+}
+
+fn int_to_int_v3() -> bool needs(avx2) {
+    let e32 = e32_inputs();
+    let ue = ue32_inputs();
+    let e64 = e64_inputs();
+    let mut ok = true;
+
+    for off in 0usize..2 {
+        let base = off * 8;
+        let a = i32x8.load(&e32, base);
+        let mut ob: [i8; 8] = [0; 8];
+        let mut oub: [u8; 8] = [0; 8];
+        let mut ow: [i16; 8] = [0; 8];
+        let mut ouw: [u16; 8] = [0; 8];
+        let mut oud: [u32; 8] = [0; 8];
+        (a as% i8x8).store(&mut ob, 0);
+        (a as% u16x8).store(&mut ouw, 0);
+        (a as| u8x8).store(&mut oub, 0);
+        (a as| i16x8).store(&mut ow, 0);
+        (a as| u32x8).store(&mut oud, 0);
+        for i in 0usize..8 {
+            let x = e32[base + i];
+            ok = ok && ob[i] == (x as% i8) && ouw[i] == (x as% u16)
+                && oub[i] == (x as| u8) && ow[i] == (x as| i16) && oud[i] == (x as| u32);
+        }
+
+        let b = u32x8.load(&ue, base);
+        let mut od: [i32; 8] = [0; 8];
+        (b as| i32x8).store(&mut od, 0);
+        (b as| i8x8).store(&mut ob, 0);
+        (b as| u16x8).store(&mut ouw, 0);
+        for i in 0usize..8 {
+            let x = ue[base + i];
+            ok = ok && od[i] == (x as| i32) && ob[i] == (x as| i8) && ouw[i] == (x as| u16);
+        }
+    }
+    if (i32x8.load(&e32, 0) as? i16x8).is_some() { ok = false; }
+    let e16: [i32; 8] = [-32768, -128, -1, 0, 1, 127, 255, 32767];
+    let mut ow8: [i16; 8] = [0; 8];
+    match i32x8.load(&e16, 0) as? i16x8 {
+        Option.Some(v) => {
+            v.store(&mut ow8, 0);
+            for i in 0usize..8 { ok = ok && ow8[i] == (e16[i] as? i16).unwrap(); }
+        }
+        Option.None => { ok = false; }
+    }
+
+    for off in 0usize..2 {
+        let base = off * 4;
+        let q = i64x4.load(&e64, base);
+        let mut od: [i32; 4] = [0; 4];
+        let mut oud: [u32; 4] = [0; 4];
+        let mut ouq: [u64; 4] = [0; 4];
+        (q as| i32x4).store(&mut od, 0);
+        (q as| u32x4).store(&mut oud, 0);
+        (q as| u64x4).store(&mut ouq, 0);
+        for i in 0usize..4 {
+            let x = e64[base + i];
+            ok = ok && od[i] == (x as| i32) && oud[i] == (x as| u32) && ouq[i] == (x as| u64);
+        }
+    }
+    if (i64x4.load(&e64, 0) as? u16x4).is_some() { ok = false; }
+    let small: [i64; 4] = [0, 1, 65535, 32768];
+    let mut ouw4: [u16; 4] = [0; 4];
+    match i64x4.load(&small, 0) as? u16x4 {
+        Option.Some(v) => {
+            v.store(&mut ouw4, 0);
+            for i in 0usize..4 { ok = ok && ouw4[i] == (small[i] as? u16).unwrap(); }
+        }
+        Option.None => { ok = false; }
+    }
+    return ok;
+}
+
+fn int_to_int_base() -> bool {
+    let e32 = e32_inputs();
+    let ue = ue32_inputs();
+    let e64 = e64_inputs();
+    let mut ok = true;
+
+    for off in 0usize..4 {
+        let base = off * 4;
+        let a = i32x4.load(&e32, base);
+        let mut ob: [i8; 4] = [0; 4];
+        let mut oub: [u8; 4] = [0; 4];
+        let mut ow: [i16; 4] = [0; 4];
+        let mut ouw: [u16; 4] = [0; 4];
+        let mut oud: [u32; 4] = [0; 4];
+        (a as% i8x4).store(&mut ob, 0);
+        (a as% u16x4).store(&mut ouw, 0);
+        (a as| u8x4).store(&mut oub, 0);
+        (a as| i16x4).store(&mut ow, 0);
+        (a as| u32x4).store(&mut oud, 0);
+        for i in 0usize..4 {
+            let x = e32[base + i];
+            ok = ok && ob[i] == (x as% i8) && ouw[i] == (x as% u16)
+                && oub[i] == (x as| u8) && ow[i] == (x as| i16) && oud[i] == (x as| u32);
+        }
+
+        let b = u32x4.load(&ue, base);
+        let mut od: [i32; 4] = [0; 4];
+        (b as| i32x4).store(&mut od, 0);
+        (b as| i8x4).store(&mut ob, 0);
+        (b as| u16x4).store(&mut ouw, 0);
+        for i in 0usize..4 {
+            let x = ue[base + i];
+            ok = ok && od[i] == (x as| i32) && ob[i] == (x as| i8) && ouw[i] == (x as| u16);
+        }
+    }
+    if (i32x4.load(&e32, 0) as? i16x4).is_some() { ok = false; }
+    let e16: [i32; 4] = [-32768, -1, 0, 32767];
+    let mut ow4: [i16; 4] = [0; 4];
+    match i32x4.load(&e16, 0) as? i16x4 {
+        Option.Some(v) => {
+            v.store(&mut ow4, 0);
+            for i in 0usize..4 { ok = ok && ow4[i] == (e16[i] as? i16).unwrap(); }
+        }
+        Option.None => { ok = false; }
+    }
+
+    for off in 0usize..4 {
+        let base = off * 2;
+        let q = i64x2.load(&e64, base);
+        let mut od: [i32; 2] = [0; 2];
+        let mut oud: [u32; 2] = [0; 2];
+        let mut ouq: [u64; 2] = [0; 2];
+        (q as| i32x2).store(&mut od, 0);
+        (q as| u32x2).store(&mut oud, 0);
+        (q as| u64x2).store(&mut ouq, 0);
+        for i in 0usize..2 {
+            let x = e64[base + i];
+            ok = ok && od[i] == (x as| i32) && oud[i] == (x as| u32) && ouq[i] == (x as| u64);
+        }
+    }
+    if (i64x2.load(&e64, 0) as? u16x2).is_some() { ok = false; }
+    let small: [i64; 2] = [0, 65535];
+    let mut ouw2: [u16; 2] = [0; 2];
+    match i64x2.load(&small, 0) as? u16x2 {
+        Option.Some(v) => {
+            v.store(&mut ouw2, 0);
+            for i in 0usize..2 { ok = ok && ouw2[i] == (small[i] as? u16).unwrap(); }
+        }
+        Option.None => { ok = false; }
+    }
+    return ok;
+}
+
+dispatch fn check_int_to_int() -> bool {
+    v4 => int_to_int_v4,
+    avx2 => int_to_int_v3,
+    _ => int_to_int_base,
+}
+
+// ---- widen_narrow ----
+
+fn widen_narrow_v4() -> bool needs(v4) {
+    let fbits = f32_inputs();
+    let e32 = e32_inputs();
+    let di = i32_round_inputs();
+    let ue = ue32_inputs();
+    let du = u32_round_inputs();
+    let e64 = e64_inputs();
+    let dq = i64_round_inputs();
+    let duq = u64_round_inputs();
+    let mut ok = true;
+
+    let mut bs: [i8; 64] = [0; 64];
+    let mut us: [u8; 64] = [0; 64];
+    let mut ws: [i16; 32] = [0; 32];
+    let mut uws: [u16; 32] = [0; 32];
+    for i in 0usize..64 {
+        let k = (i as% i32) *% 37 -% 1000;
+        bs[i] = k as% i8;
+        us[i] = k as% u8;
+    }
+    for i in 0usize..32 {
+        let k = (i as% i32) *% 2111 -% 30000;
+        ws[i] = k as% i16;
+        uws[i] = (k *% 3) as% u16;
+    }
+
+    let mut ofd: [f64; 8] = [0.0; 8];
+    let f = u32x16.load(&fbits, 0).bitcast::<f32x16>();
+    f.widen_lo().store(&mut ofd, 0);
+    for i in 0usize..8 { ok = ok && same_f64(ofd[i], mem.f32_from_bits(fbits[i]) as f64); }
+    f.widen_hi().store(&mut ofd, 0);
+    for i in 0usize..8 { ok = ok && same_f64(ofd[i], mem.f32_from_bits(fbits[i + 8]) as f64); }
+
+    let mut ow: [i16; 32] = [0; 32];
+    let mut ouw: [u16; 32] = [0; 32];
+    let mut od: [i32; 16] = [0; 16];
+    let mut oud: [u32; 16] = [0; 16];
+    let mut ouq: [u64; 8] = [0; 8];
+    let mut ob: [i8; 64] = [0; 64];
+    let mut oub: [u8; 64] = [0; 64];
+
+    let v8 = i8x64.load(&bs, 0);
+    v8.widen_lo().store(&mut ow, 0);
+    for i in 0usize..32 { ok = ok && ow[i] == (bs[i] as i16); }
+    v8.widen_hi().store(&mut ow, 0);
+    for i in 0usize..32 { ok = ok && ow[i] == (bs[i + 32] as i16); }
+    u8x64.load(&us, 0).widen_hi().store(&mut ouw, 0);
+    for i in 0usize..32 { ok = ok && ouw[i] == (us[i + 32] as u16); }
+    i16x32.load(&ws, 0).widen_hi().store(&mut od, 0);
+    for i in 0usize..16 { ok = ok && od[i] == (ws[i + 16] as i32); }
+    u32x16.load(&ue, 0).widen_lo().store(&mut ouq, 0);
+    for i in 0usize..8 { ok = ok && ouq[i] == (ue[i] as u64); }
+    i8x16.load(&bs, 0).widen_hi().store(&mut ow, 0);
+    for i in 0usize..8 { ok = ok && ow[i] == (bs[i + 8] as i16); }
+
+    let a = i32x16.load(&e32, 0);
+    let c = i32x16.load(&di, 0);
+    a.narrow_sat(c).store(&mut ow, 0);
+    for i in 0usize..16 { ok = ok && ow[i] == (e32[i] as| i16) && ow[i + 16] == (di[i] as| i16); }
+    a.narrow_wrap(c).store(&mut ow, 0);
+    for i in 0usize..16 { ok = ok && ow[i] == (e32[i] as% i16) && ow[i + 16] == (di[i] as% i16); }
+
+    let b = u32x16.load(&ue, 0);
+    b.narrow_sat(u32x16.load(&du, 0)).store(&mut ouw, 0);
+    for i in 0usize..16 { ok = ok && ouw[i] == (ue[i] as| u16) && ouw[i + 16] == (du[i] as| u16); }
+
+    let s16 = i16x32.load(&ws, 0);
+    let w = u16x32.load(&uws, 0);
+    s16.narrow_sat(w.bitcast::<i16x32>()).store(&mut ob, 0);
+    for i in 0usize..32 { ok = ok && ob[i] == (ws[i] as| i8) && ob[i + 32] == ((uws[i] as% i16) as| i8); }
+    s16.narrow_wrap(s16).store(&mut ob, 0);
+    for i in 0usize..32 { ok = ok && ob[i] == (ws[i] as% i8) && ob[i + 32] == (ws[i] as% i8); }
+    w.narrow_sat(w).store(&mut oub, 0);
+    for i in 0usize..32 { ok = ok && oub[i] == (uws[i] as| u8) && oub[i + 32] == (uws[i] as| u8); }
+
+    let q = i64x8.load(&e64, 0);
+    q.narrow_sat(i64x8.load(&dq, 0)).store(&mut od, 0);
+    for i in 0usize..8 { ok = ok && od[i] == (e64[i] as| i32) && od[i + 8] == (dq[i] as| i32); }
+    q.narrow_wrap(q).store(&mut od, 0);
+    for i in 0usize..8 { ok = ok && od[i] == (e64[i] as% i32) && od[i + 8] == (e64[i] as% i32); }
+    let uq = q.bitcast::<u64x8>();
+    uq.narrow_sat(u64x8.load(&duq, 0)).store(&mut oud, 0);
+    for i in 0usize..8 { ok = ok && oud[i] == ((e64[i] as% u64) as| u32) && oud[i + 8] == (duq[i] as| u32); }
+
+    u16x8.load(&uws, 0).narrow_sat(u16x8.load(&uws, 8)).store(&mut oub, 0);
+    for i in 0usize..16 { ok = ok && oub[i] == (uws[i] as| u8); }
+    i32x4.load(&e32, 0).narrow_wrap(i32x4.load(&e32, 12)).store(&mut ow, 0);
+    for i in 0usize..4 { ok = ok && ow[i] == (e32[i] as% i16) && ow[i + 4] == (e32[i + 12] as% i16); }
+    i64x2.load(&e64, 0).narrow_sat(i64x2.load(&e64, 6)).store(&mut od, 0);
+    for i in 0usize..2 { ok = ok && od[i] == (e64[i] as| i32) && od[i + 2] == (e64[i + 6] as| i32); }
+    return ok;
+}
+
+fn widen_narrow_v3() -> bool needs(avx2) {
+    let fbits = f32_inputs();
+    let e32 = e32_inputs();
+    let di = i32_round_inputs();
+    let e64 = e64_inputs();
+    let dq = i64_round_inputs();
+    let mut ok = true;
+
+    let mut ofd: [f64; 4] = [0.0; 4];
+    let f = u32x8.load(&fbits, 0).bitcast::<f32x8>();
+    f.widen_lo().store(&mut ofd, 0);
+    for i in 0usize..4 { ok = ok && same_f64(ofd[i], mem.f32_from_bits(fbits[i]) as f64); }
+    f.widen_hi().store(&mut ofd, 0);
+    for i in 0usize..4 { ok = ok && same_f64(ofd[i], mem.f32_from_bits(fbits[i + 4]) as f64); }
+
+    let mut bs: [i8; 32] = [0; 32];
+    for i in 0usize..32 { bs[i] = ((i as% i32) *% 37 -% 100) as% i8; }
+    let mut ow: [i16; 16] = [0; 16];
+    i8x32.load(&bs, 0).widen_lo().store(&mut ow, 0);
+    for i in 0usize..16 { ok = ok && ow[i] == (bs[i] as i16); }
+    i8x32.load(&bs, 0).widen_hi().store(&mut ow, 0);
+    for i in 0usize..16 { ok = ok && ow[i] == (bs[i + 16] as i16); }
+
+    i32x8.load(&e32, 0).narrow_sat(i32x8.load(&di, 0)).store(&mut ow, 0);
+    for i in 0usize..8 { ok = ok && ow[i] == (e32[i] as| i16) && ow[i + 8] == (di[i] as| i16); }
+    i32x8.load(&e32, 0).narrow_wrap(i32x8.load(&di, 0)).store(&mut ow, 0);
+    for i in 0usize..8 { ok = ok && ow[i] == (e32[i] as% i16) && ow[i + 8] == (di[i] as% i16); }
+
+    let mut od: [i32; 8] = [0; 8];
+    i64x4.load(&e64, 0).narrow_sat(i64x4.load(&dq, 0)).store(&mut od, 0);
+    for i in 0usize..4 { ok = ok && od[i] == (e64[i] as| i32) && od[i + 4] == (dq[i] as| i32); }
+    return ok;
+}
+
+fn widen_narrow_base() -> bool {
+    let fbits = f32_inputs();
+    let e32 = e32_inputs();
+    let di = i32_round_inputs();
+    let e64 = e64_inputs();
+    let dq = i64_round_inputs();
+    let mut ok = true;
+
+    let mut ofd: [f64; 2] = [0.0; 2];
+    let f = u32x4.load(&fbits, 0).bitcast::<f32x4>();
+    f.widen_lo().store(&mut ofd, 0);
+    for i in 0usize..2 { ok = ok && same_f64(ofd[i], mem.f32_from_bits(fbits[i]) as f64); }
+    f.widen_hi().store(&mut ofd, 0);
+    for i in 0usize..2 { ok = ok && same_f64(ofd[i], mem.f32_from_bits(fbits[i + 2]) as f64); }
+
+    let mut bs: [i8; 16] = [0; 16];
+    for i in 0usize..16 { bs[i] = ((i as% i32) *% 37 -% 100) as% i8; }
+    let mut ow: [i16; 8] = [0; 8];
+    i8x16.load(&bs, 0).widen_lo().store(&mut ow, 0);
+    for i in 0usize..8 { ok = ok && ow[i] == (bs[i] as i16); }
+    i8x16.load(&bs, 0).widen_hi().store(&mut ow, 0);
+    for i in 0usize..8 { ok = ok && ow[i] == (bs[i + 8] as i16); }
+
+    i32x4.load(&e32, 0).narrow_sat(i32x4.load(&di, 0)).store(&mut ow, 0);
+    for i in 0usize..4 { ok = ok && ow[i] == (e32[i] as| i16) && ow[i + 4] == (di[i] as| i16); }
+    i32x4.load(&e32, 0).narrow_wrap(i32x4.load(&di, 0)).store(&mut ow, 0);
+    for i in 0usize..4 { ok = ok && ow[i] == (e32[i] as% i16) && ow[i + 4] == (di[i] as% i16); }
+
+    let mut od: [i32; 4] = [0; 4];
+    i64x2.load(&e64, 0).narrow_sat(i64x2.load(&dq, 0)).store(&mut od, 0);
+    for i in 0usize..2 { ok = ok && od[i] == (e64[i] as| i32) && od[i + 2] == (dq[i] as| i32); }
+    return ok;
+}
+
+dispatch fn check_widen_narrow() -> bool {
+    v4 => widen_narrow_v4,
+    avx2 => widen_narrow_v3,
+    _ => widen_narrow_base,
+}
+
+fn line(name: &str, ok: bool) {
+    io.print(name);
+    if ok { io.print(" ok\n"); } else { io.print(" MISMATCH\n"); }
+}
+
+fn main() -> i32 {
+    line("float_to_int", check_float_to_int());
+    line("float_to_float", check_float_to_float());
+    line("int_to_float", check_int_to_float());
+    line("int_to_int", check_int_to_int());
+    line("widen_narrow", check_widen_narrow());
+    return 0;
+}

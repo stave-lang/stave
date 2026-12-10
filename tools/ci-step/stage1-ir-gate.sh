@@ -13,9 +13,10 @@
 # and fails the gate, whether the run wrote a text or not.
 #
 # Mutants: STAVE_IR_MUTANTS (default 4000) mutants of the round trip's texts of at most 64 KiB,
-# written with stage0's verdicts by the ignored stave-ir test `ir_text_mutants` (the reader fuzz
-# test's mutator); `stage1 ir check` on each must agree: accepted, refused in lines or structure
-# (an `error:` line), or refused by the verifier or the bounds audit (a `verify:` line).
+# written by `stage1/irmut` and, with stage0's verdicts, by the ignored stave-ir test
+# `ir_text_mutants` (the reader fuzz test's mutator): the two sets are equal byte for byte, and
+# `stage1 ir check` on each of irmut's must agree: accepted, refused in lines or structure (an
+# `error:` line), or refused by the verifier or the bounds audit (a `verify:` line).
 #
 # Optimizer goldens, each run under the case's `limits` (one `--limit` per line), on `input.ir`
 # and on its `stage1 ir fmt` text, both byte-equal to the expected file: `--dump=inline` against
@@ -104,6 +105,7 @@ fi
 if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
 mkdir -p "$OUT"
 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+"$S0" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
 
 # Optimizer goldens (opt-passes.md "Gates").
 fail=0
@@ -422,12 +424,15 @@ awk '$1 == "SAME" && $5 <= 65536 { print $6 }' "$OUT/result.txt" | LC_ALL=C sort
 STAVE_IR_MUTANTS_LIST="$OUT/mutant-inputs.txt" STAVE_IR_MUTANTS_OUT="$MDIR" STAVE_IR_MUTANTS="$MUTANTS" \
   cargo test -q --locked -p stave-ir --test ir_text_mutants -- --ignored >"$OUT/mutants.log" 2>&1 \
   || { cat "$OUT/mutants.log"; exit 1; }
+M1="$OUT/mutants-s1"
+"$OUT/irmut" "$OUT/mutant-inputs.txt" "$M1" "$MUTANTS" 2>"$OUT/irmut.log" || { cat "$OUT/irmut.log"; exit 1; }
+sh "$ROOT/tools/ci-step/stage1-irmut.sh" --same "$MDIR" "$M1" "$MUTANTS" || fail=1
 seq 0 $((MUTANTS - 1)) | xargs -P "$(nproc)" -I K sh -c '
   if "$1" ir check "$2/K.ir" >/dev/null 2>"$2/K.err"; then v=accept
   elif grep -q ": verify: " "$2/K.err"; then v=verify
   elif grep -q ": error: " "$2/K.err"; then v=error
   else v="crash"; fi
-  echo "K $v"' sh "$S1" "$MDIR" | sort > "$MDIR/stage1.txt"
+  echo "K $v"' sh "$S1" "$M1" | sort > "$MDIR/stage1.txt"
 awk '{ v = $2; if (v == "audit") v = "verify"; if (v == "syntax" || v == "structure") v = "error"; print $1, v }' \
   "$MDIR/verdicts.txt" | sort > "$MDIR/stage0.txt"
 agree=$(join "$MDIR/stage0.txt" "$MDIR/stage1.txt" | awk '$2 == $3' | wc -l)
