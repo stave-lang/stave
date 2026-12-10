@@ -1,7 +1,8 @@
 // `betool emit FILE`: loads IR text FILE and prints the link input text (contracts/obj-input.md)
-// of its x86-64 image, for the target, mode, and level the text names: what `x64.module.emit`
-// and `finish` leave in the image, the image `stave ir build FILE` links. A fn the code generator
-// does not lower yet has, in place of its record, the one line
+// of its x86-64 or AArch64 image, for the target, mode, and level the text names: what
+// `x64.module.emit` / `a64.module.emit` and `finish` leave in the image, the image
+// `stave ir build FILE` links. A fn the code generator does not lower yet has, in place of its
+// record, the one line
 //   unsupported NAME ENTRY
 // with NAME the fn's symbol and ENTRY the entry that is not built (`ops.int_bin`), both quoted
 // as the text quotes names; such a text is no link input, and `betool link` refuses it.
@@ -11,8 +12,9 @@
 // section, an entry not built outside a fn body): `betool: emit: not built: ..`; 3 a broken
 // invariant (a fn without code whose symbol holds a definition).
 import cmd_objin;
-import x64.cg;
-import x64.module;
+import a64.cg as a64_cg;
+import a64.module as a64_module;
+import a64.profile as a64_profile;
 import ir.bytes;
 import ir.canon;
 import ir.features;
@@ -25,29 +27,141 @@ import std.io;
 import std.mem;
 import std.string;
 import std.vec;
+import x64.cg as x64_cg;
+import x64.module as x64_module;
 
-fn not_built(what: &str) -> i32 {
-    io.eprint(f"betool: emit: not built: {what}\n");
+struct Pending {
+    func_syms: vec.Vec<u32>,
+    pending: vec.Vec<u32>,
+    pending_entry: ragged.Ragged<u8>,
+}
+
+fn push_not_built(err: &mut vec.Vec<u8>, what: &[u8]) -> i32 {
+    bytes.push_str(err, "betool: emit: not built: ");
+    err.extend_from_slice(what);
+    err.push(10);
     return 2;
 }
 
 // The fault on stderr as stage0's `stave ir build` prints it after `stave: `, for a fault of
 // stage `stage` (`codegen`: `emit`; `link`: `finish`).
-fn refuse(e: &cg.Fault, stage: &str) -> i32 {
-    let mut b = vec.Vec::<u8>.new();
-    bytes.push_str(&mut b, "betool: ");
-    if e.kind == cg.FK_UNSUPPORTED {
-        b.push(96);
-        bytes.push_str(&mut b, stage);
-        bytes.push_str(&mut b, "` is not implemented yet for this program: ");
+fn emit_fault(kind: u8, msg: &[u8], detail: &[u8], stage: &str, err: &mut vec.Vec<u8>) -> i32 {
+    if kind == x64_cg.FK_NOT_BUILT { return push_not_built(err, msg); }
+    bytes.push_str(err, "betool: ");
+    if kind == x64_cg.FK_UNSUPPORTED {
+        err.push(96);
+        bytes.push_str(err, stage);
+        bytes.push_str(err, "` is not implemented yet for this program: ");
     } else {
-        bytes.push_str(&mut b, stage);
-        bytes.push_str(&mut b, " failed: ");
+        bytes.push_str(err, stage);
+        bytes.push_str(err, " failed: ");
     }
-    cg.push_fault(&mut b, e, cg.NONE);
-    b.push(10);
-    let _ = io.write_all(2, b.as_slice());
+    err.extend_from_slice(detail);
+    err.push(10);
     return 1;
+}
+
+fn emit_x64(m: &model.Module, release: bool, base: u64, img: &mut image.Image, err: &mut vec.Vec<u8>) -> Result<Pending, i32> {
+    let none = [0u32; 0];
+    match x64_module.emit(m, release, base, &none, img) {
+        Result.Ok(e) => {
+            match x64_module.finish(img, &e) {
+                Result.Ok(_) => {
+                    let x64_module.Emitted.{ func_syms, pc_table: _, pc_row_sym: _, pc_row_site: _, stack: _, stack_table: _, reserve_table: _, reserve_count: _, pending, pending_entry } = e;
+                    return Result.Ok(Pending.{ func_syms: func_syms, pending: pending, pending_entry: pending_entry });
+                }
+                Result.Err(f) => {
+                    let mut d = vec.Vec::<u8>.new();
+                    if f.kind != x64_cg.FK_NOT_BUILT { x64_cg.push_fault(&mut d, &f, x64_cg.NONE); }
+                    return Result.Err(emit_fault(f.kind, f.msg.as_slice(), d.as_slice(), "link", err));
+                }
+            }
+        }
+        Result.Err(f) => {
+            let mut d = vec.Vec::<u8>.new();
+            if f.kind != x64_cg.FK_NOT_BUILT { x64_cg.push_fault(&mut d, &f, x64_cg.NONE); }
+            return Result.Err(emit_fault(f.kind, f.msg.as_slice(), d.as_slice(), "codegen", err));
+        }
+    }
+}
+
+fn emit_a64(m: &model.Module, release: bool, base: u64, img: &mut image.Image, err: &mut vec.Vec<u8>) -> Result<Pending, i32> {
+    let none = [0u32; 0];
+    match a64_module.emit(m, release, base, &none, img) {
+        Result.Ok(e) => {
+            match a64_module.finish(img, &e) {
+                Result.Ok(_) => {
+                    let a64_module.Emitted.{ func_syms, pc_table: _, pc_row_sym: _, pc_row_site: _, stack: _, stack_table: _, reserve_table: _, reserve_count: _, pending, pending_entry } = e;
+                    return Result.Ok(Pending.{ func_syms: func_syms, pending: pending, pending_entry: pending_entry });
+                }
+                Result.Err(f) => {
+                    let mut d = vec.Vec::<u8>.new();
+                    if f.kind != a64_cg.FK_NOT_BUILT { a64_cg.push_fault(&mut d, &f, a64_cg.NONE); }
+                    return Result.Err(emit_fault(f.kind, f.msg.as_slice(), d.as_slice(), "link", err));
+                }
+            }
+        }
+        Result.Err(f) => {
+            let mut d = vec.Vec::<u8>.new();
+            if f.kind != a64_cg.FK_NOT_BUILT { a64_cg.push_fault(&mut d, &f, a64_cg.NONE); }
+            return Result.Err(emit_fault(f.kind, f.msg.as_slice(), d.as_slice(), "codegen", err));
+        }
+    }
+}
+
+pub fn emit_src(file: &[u8], src: &[u8], out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
+    let mut ld = load.load(src);
+    if !ld.ok() {
+        let msg = ld.errs.render(file);
+        err.extend_from_slice(msg.as_slice());
+        return 1;
+    }
+    // the canonical module, as stage0 builds from: ids of a text that is not canonical differ
+    canon.canon(&mut ld.m);
+    let m = &ld.m;
+    // stage0 checks `main` before it looks at the level, the stack section, or the arch
+    if m.main == model.NONE {
+        err.extend_from_slice(file);
+        bytes.push_str(err, ":1: error: the file has no `main` line: nothing to build\n");
+        return 1;
+    }
+    // rows 0 .. 2 of `bytes.TARGETS` are x86-64; rows 3 .. 5 are AArch64 (`a64.profile`)
+    let is_a64 = a64_profile.is_a64_target(m.target);
+    if m.target > 2 && !is_a64 { return push_not_built(err, mem.str_bytes("a target of another arch")); }
+    if m.level == model.LEVEL_LOWERED { return push_not_built(err, mem.str_bytes("level `lowered` (the removal of proven checks)")); }
+    if m.mode == model.MODE_RELEASE && m.level != model.LEVEL_OPT { return push_not_built(err, mem.str_bytes("a release text before the release passes")); }
+    if m.has_stack { return push_not_built(err, mem.str_bytes("a stack section (the stack and reserve tables)")); }
+    let mach = if is_a64 then image.M_AARCH64 else image.M_X86_64;
+    let release = m.mode == model.MODE_RELEASE;
+    let opts = if release then image.Options.release(mach) else image.Options.debug(mach);
+    let mut img = image.Image.new(mach, opts);
+    let base = features.baseline(m.target);
+    let mut pend = Pending.{ func_syms: vec.Vec::<u32>.new(), pending: vec.Vec::<u32>.new(), pending_entry: ragged.Ragged::<u8>.new() };
+    if is_a64 {
+        match emit_a64(m, release, base, &mut img, err) {
+            Result.Ok(p) => { pend = p; }
+            Result.Err(code) => { return code; }
+        }
+    } else {
+        match emit_x64(m, release, base, &mut img, err) {
+            Result.Ok(p) => { pend = p; }
+            Result.Err(code) => { return code; }
+        }
+    }
+    // only an undefined symbol's record is replaced: never another record's bytes under the line
+    let ps = pend.pending.as_slice();
+    for k in 0..ps.len() {
+        let s = pend.func_syms.as_slice()[ps[k] as usize] as usize;
+        if img.kind(s) != image.S_UNDEF {
+            bytes.push_str(err, "betool: emit: a fn without code has a defined symbol: ");
+            bytes.quote(err, img.name(s));
+            err.push(10);
+            return 3;
+        }
+    }
+    let text = objin.write(&img);
+    mark_pending(&img, text.as_slice(), &pend, out);
+    return 0;
 }
 
 pub fn run(args: &[string.String]) -> i32 {
@@ -58,92 +172,28 @@ pub fn run(args: &[string.String]) -> i32 {
     let file = &args[2];
     let mut src = vec.Vec::<u8>.new();
     if !cmd_objin.read_input(file, &mut src) { return 2; }
-    let mut ld = load.load(src.as_slice());
-    if !ld.ok() {
-        let msg = ld.errs.render(file.as_bytes());
-        let _ = io.write_all(2, msg.as_slice());
-        return 1;
-    }
-    // the canonical module, as stage0 builds from: ids of a text that is not canonical differ
-    canon.canon(&mut ld.m);
-    let m = &ld.m;
-    // stage0 checks `main` before it looks at the level, the stack section, or the arch
-    if m.main == model.NONE {
-        io.eprint(f"{file}:1: error: the file has no `main` line: nothing to build\n");
-        return 1;
-    }
-    // rows 0 .. 2 of `bytes.TARGETS` are the x86-64 targets
-    if m.target > 2 { return not_built("a target of another arch"); }
-    if m.level == model.LEVEL_LOWERED { return not_built("level `lowered` (the removal of proven checks)"); }
-    if m.mode == model.MODE_RELEASE && m.level != model.LEVEL_OPT { return not_built("a release text before the release passes"); }
-    if m.has_stack { return not_built("a stack section (the stack and reserve tables)"); }
-    let release = m.mode == model.MODE_RELEASE;
-    let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
-    let mut img = image.Image.new(image.M_X86_64, opts);
-    let none = [0u32; 0];
-    let mut e = module.Emitted.{
-        func_syms: vec.Vec::<u32>.new(),
-        pc_table: cg.NONE,
-        pc_row_sym: vec.Vec::<u32>.new(),
-        pc_row_site: vec.Vec::<u32>.new(),
-        stack: vec.Vec::<cg.StackUse>.new(),
-        stack_table: cg.NONE,
-        reserve_table: cg.NONE,
-        reserve_count: 0,
-        pending: vec.Vec::<u32>.new(),
-        pending_entry: ragged.Ragged::<u8>.new(),
-    };
-    match module.emit(m, release, features.baseline(m.target), &none, &mut img) {
-        Result.Ok(x) => { e = x; }
-        Result.Err(f) => {
-            if f.kind == cg.FK_NOT_BUILT {
-                let mut b = vec.Vec::<u8>.new();
-                bytes.push_str(&mut b, "betool: emit: not built: ");
-                b.extend_from_slice(f.msg.as_slice());
-                b.push(10);
-                let _ = io.write_all(2, b.as_slice());
-                return 2;
-            }
-            return refuse(&f, "codegen");
-        }
-    }
-    match module.finish(&mut img, &e) {
-        Result.Ok(u) => {}
-        Result.Err(f) => { return refuse(&f, "link"); }
-    }
-    // only an undefined symbol's record is replaced: never another record's bytes under the line
-    let ps = e.pending.as_slice();
-    for k in 0..ps.len() {
-        let s = e.func_syms.as_slice()[ps[k] as usize] as usize;
-        if img.kind(s) != image.S_UNDEF {
-            let mut b = vec.Vec::<u8>.new();
-            bytes.push_str(&mut b, "betool: emit: a fn without code has a defined symbol: ");
-            bytes.quote(&mut b, img.name(s));
-            b.push(10);
-            let _ = io.write_all(2, b.as_slice());
-            return 3;
-        }
-    }
-    let text = objin.write(&img);
-    let out = mark_pending(&img, text.as_slice(), &e);
-    let _ = io.write_all(1, out.as_slice());
-    return 0;
+    let mut out = vec.Vec::<u8>.new();
+    let mut err = vec.Vec::<u8>.new();
+    let code = emit_src(file.as_bytes(), src.as_slice(), &mut out, &mut err);
+    if err.len() > 0 { let _ = io.write_all(2, err.as_slice()); }
+    if code == 0 { let _ = io.write_all(1, out.as_slice()); }
+    return code;
 }
 
-// The text with the record of each pending fn, the `undef` line of its symbol, replaced by
+// Appends `t` with the record of each pending fn, the `undef` line of its symbol, replaced by
 // `unsupported NAME ENTRY`. Symbol records are the lines that start with a symbol kind, in id
 // order.
-fn mark_pending(img: &image.Image, t: &[u8], e: &module.Emitted) -> vec.Vec<u8> {
+fn mark_pending(img: &image.Image, t: &[u8], pend: &Pending, out: &mut vec.Vec<u8>) {
     let mut entry_of = vec.Vec::<u32>.with_capacity(img.len());
     for i in 0..img.len() {
-        entry_of.push(cg.NONE);
+        entry_of.push(model.NONE);
     }
-    let ps = e.pending.as_slice();
+    let ps = pend.pending.as_slice();
     for k in 0..ps.len() {
-        let s = e.func_syms.as_slice()[ps[k] as usize];
+        let s = pend.func_syms.as_slice()[ps[k] as usize];
         entry_of.as_mut_slice()[s as usize] = k as% u32;
     }
-    let mut out = vec.Vec::<u8>.with_capacity(t.len());
+    out.reserve(t.len());
     let mut sym: usize = 0;
     let mut at: usize = 0;
     while at < t.len() {
@@ -155,11 +205,11 @@ fn mark_pending(img: &image.Image, t: &[u8], e: &module.Emitted) -> vec.Vec<u8> 
         let mut kept = true;
         if word_is(line, "undef") || word_is(line, "func") || word_is(line, "rodata") || word_is(line, "data") || word_is(line, "bss") {
             let k = entry_of.as_slice()[sym];
-            if k != cg.NONE {
-                bytes.push_str(&mut out, "unsupported ");
-                bytes.quote(&mut out, img.name(sym));
+            if k != model.NONE {
+                bytes.push_str(out, "unsupported ");
+                bytes.quote(out, img.name(sym));
                 out.push(32);
-                bytes.quote(&mut out, e.pending_entry.row(k as usize));
+                bytes.quote(out, pend.pending_entry.row(k as usize));
                 out.push(10);
                 kept = false;
             }
@@ -171,7 +221,6 @@ fn mark_pending(img: &image.Image, t: &[u8], e: &module.Emitted) -> vec.Vec<u8> 
         }
         at = stop + 1;
     }
-    return out;
 }
 
 // Whether the first word of `line` is `w`.
