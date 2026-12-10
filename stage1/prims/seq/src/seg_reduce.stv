@@ -1,0 +1,358 @@
+// Segmented reductions (sum, min, max, bitwise or, argmin, argmax, keyed min) with
+// deterministic tie-breaking. Supports contiguous segments by `head_flags`, CSR ranges by
+// `offsets`, and arbitrary dense bucket `seg_ids` in `0..num_segs`.
+//
+// Argmin/argmax ties always resolve to the smallest element index; keyed min resolves ties to
+// the smallest `(key, val, index)` so outputs depend strictly on input values, never visit order.
+import col;
+import perm;
+import select;
+import word;
+import std.debug;
+import std.idx;
+import std.vec;
+
+fn check_offsets(offsets: &[u32], data_len: usize) {
+    debug.assert(offsets.len() >= 1, "seg_reduce: offsets must not be empty");
+    for s in 0..offsets.len() - 1 {
+        debug.assert(offsets[s] <= offsets[s + 1], "seg_reduce: offsets must be non-decreasing");
+    }
+    debug.assert((offsets[offsets.len() - 1] as usize) <= data_len, "seg_reduce: offset out of range");
+}
+
+fn gather_or_default<T: Copy>(xs: &[T], indices: &[u32], empty_val: T) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(indices.len());
+    for s in 0..indices.len() {
+        let k = indices[s];
+        out.push(if k == idx.NONE then empty_val else xs[k as usize]);
+    }
+    return out;
+}
+
+// Number of segments defined by `head_flags` (0 when empty; position 0 starts segment 0).
+pub fn segment_count(head_flags: &[bool]) -> usize {
+    let n = head_flags.len();
+    if n == 0 { return 0; }
+    return 1 + select.count(&head_flags[1..n]);
+}
+
+// ---- Reductions by head_flags ----
+
+pub fn sum_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    debug.assert(xs.len() == head_flags.len(), "seg_reduce: xs and head_flags differ in length");
+    let n = xs.len();
+    let mut out = vec.Vec::<T>.new();
+    if n == 0 { return out; }
+    let mut acc = xs[0];
+    for i in 1..n {
+        if head_flags[i] {
+            out.push(acc);
+            acc = xs[i];
+        } else {
+            acc = acc.plus(xs[i]);
+        }
+    }
+    out.push(acc);
+    return out;
+}
+
+pub fn or_by_flags<T: word.Word + BitOr + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    debug.assert(xs.len() == head_flags.len(), "seg_reduce: xs and head_flags differ in length");
+    let n = xs.len();
+    let mut out = vec.Vec::<T>.new();
+    if n == 0 { return out; }
+    let mut acc = xs[0];
+    for i in 1..n {
+        if head_flags[i] {
+            out.push(acc);
+            acc = xs[i];
+        } else {
+            acc = acc | xs[i];
+        }
+    }
+    out.push(acc);
+    return out;
+}
+
+pub fn argmin_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<u32> {
+    debug.assert(xs.len() == head_flags.len(), "seg_reduce: xs and head_flags differ in length");
+    let n = xs.len();
+    debug.assert(n < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    let mut out = vec.Vec::<u32>.new();
+    if n == 0 { return out; }
+    let mut best: usize = 0;
+    for i in 1..n {
+        if head_flags[i] {
+            out.push(best as% u32);
+            best = i;
+        } else if xs[i].less(xs[best]) {
+            best = i;
+        }
+    }
+    out.push(best as% u32);
+    return out;
+}
+
+pub fn argmax_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<u32> {
+    debug.assert(xs.len() == head_flags.len(), "seg_reduce: xs and head_flags differ in length");
+    let n = xs.len();
+    debug.assert(n < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    let mut out = vec.Vec::<u32>.new();
+    if n == 0 { return out; }
+    let mut best: usize = 0;
+    for i in 1..n {
+        if head_flags[i] {
+            out.push(best as% u32);
+            best = i;
+        } else if xs[best].less(xs[i]) {
+            best = i;
+        }
+    }
+    out.push(best as% u32);
+    return out;
+}
+
+pub fn min_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    let idx_out = argmin_by_flags(xs, head_flags);
+    return perm.gather(xs, idx_out.as_slice());
+}
+
+pub fn max_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    let idx_out = argmax_by_flags(xs, head_flags);
+    return perm.gather(xs, idx_out.as_slice());
+}
+
+pub fn argmin_keyed_by_flags<K: word.Word + Copy, V: word.Word + Copy>(keys: &[K], vals: &[V], head_flags: &[bool]) -> vec.Vec<u32> {
+    debug.assert(keys.len() == vals.len() && keys.len() == head_flags.len(), "seg_reduce: input lengths differ");
+    let n = keys.len();
+    debug.assert(n < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    let mut out = vec.Vec::<u32>.new();
+    if n == 0 { return out; }
+    let mut best: usize = 0;
+    for i in 1..n {
+        if head_flags[i] {
+            out.push(best as% u32);
+            best = i;
+        } else if keys[i].less(keys[best]) || (keys[i].same(keys[best]) && vals[i].less(vals[best])) {
+            best = i;
+        }
+    }
+    out.push(best as% u32);
+    return out;
+}
+
+pub fn min_keyed_by_flags<K: word.Word + Copy, V: word.Word + Copy>(keys: &[K], vals: &[V], head_flags: &[bool]) -> vec.Vec<V> {
+    let idx_out = argmin_keyed_by_flags(keys, vals, head_flags);
+    return perm.gather(vals, idx_out.as_slice());
+}
+
+// ---- Reductions by CSR offsets ----
+
+pub fn sum_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32]) -> vec.Vec<T> {
+    check_offsets(offsets, xs.len());
+    let m = offsets.len() - 1;
+    let mut out = vec.Vec::<T>.with_capacity(m);
+    for s in 0..m {
+        let a = offsets[s] as usize;
+        let b = offsets[s + 1] as usize;
+        let mut acc = T.zero();
+        for i in a..b {
+            acc = acc.plus(xs[i]);
+        }
+        out.push(acc);
+    }
+    return out;
+}
+
+pub fn or_by_offsets<T: word.Word + BitOr + Copy>(xs: &[T], offsets: &[u32]) -> vec.Vec<T> {
+    check_offsets(offsets, xs.len());
+    let m = offsets.len() - 1;
+    let mut out = vec.Vec::<T>.with_capacity(m);
+    for s in 0..m {
+        let a = offsets[s] as usize;
+        let b = offsets[s + 1] as usize;
+        let mut acc = T.zero();
+        for i in a..b {
+            acc = acc | xs[i];
+        }
+        out.push(acc);
+    }
+    return out;
+}
+
+pub fn argmin_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32]) -> vec.Vec<u32> {
+    debug.assert(xs.len() < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    check_offsets(offsets, xs.len());
+    let m = offsets.len() - 1;
+    let mut out = vec.Vec::<u32>.with_capacity(m);
+    for s in 0..m {
+        let a = offsets[s] as usize;
+        let b = offsets[s + 1] as usize;
+        if a == b {
+            out.push(idx.NONE);
+            continue;
+        }
+        let mut best = a;
+        for i in a + 1..b {
+            if xs[i].less(xs[best]) { best = i; }
+        }
+        out.push(best as% u32);
+    }
+    return out;
+}
+
+pub fn argmax_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32]) -> vec.Vec<u32> {
+    debug.assert(xs.len() < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    check_offsets(offsets, xs.len());
+    let m = offsets.len() - 1;
+    let mut out = vec.Vec::<u32>.with_capacity(m);
+    for s in 0..m {
+        let a = offsets[s] as usize;
+        let b = offsets[s + 1] as usize;
+        if a == b {
+            out.push(idx.NONE);
+            continue;
+        }
+        let mut best = a;
+        for i in a + 1..b {
+            if xs[best].less(xs[i]) { best = i; }
+        }
+        out.push(best as% u32);
+    }
+    return out;
+}
+
+pub fn min_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32], empty_val: T) -> vec.Vec<T> {
+    let idx_out = argmin_by_offsets(xs, offsets);
+    return gather_or_default(xs, idx_out.as_slice(), empty_val);
+}
+
+pub fn max_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32], empty_val: T) -> vec.Vec<T> {
+    let idx_out = argmax_by_offsets(xs, offsets);
+    return gather_or_default(xs, idx_out.as_slice(), empty_val);
+}
+
+pub fn argmin_keyed_by_offsets<K: word.Word + Copy, V: word.Word + Copy>(keys: &[K], vals: &[V], offsets: &[u32]) -> vec.Vec<u32> {
+    debug.assert(keys.len() == vals.len(), "seg_reduce: keys and vals differ in length");
+    debug.assert(keys.len() < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    check_offsets(offsets, keys.len());
+    let m = offsets.len() - 1;
+    let mut out = vec.Vec::<u32>.with_capacity(m);
+    for s in 0..m {
+        let a = offsets[s] as usize;
+        let b = offsets[s + 1] as usize;
+        if a == b {
+            out.push(idx.NONE);
+            continue;
+        }
+        let mut best = a;
+        for i in a + 1..b {
+            if keys[i].less(keys[best]) || (keys[i].same(keys[best]) && vals[i].less(vals[best])) {
+                best = i;
+            }
+        }
+        out.push(best as% u32);
+    }
+    return out;
+}
+
+pub fn min_keyed_by_offsets<K: word.Word + Copy, V: word.Word + Copy>(keys: &[K], vals: &[V], offsets: &[u32], empty_val: V) -> vec.Vec<V> {
+    let idx_out = argmin_keyed_by_offsets(keys, vals, offsets);
+    return gather_or_default(vals, idx_out.as_slice(), empty_val);
+}
+
+// ---- Reductions by arbitrary bucket seg_ids in 0..num_segs ----
+
+pub fn sum_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32]) -> vec.Vec<T> {
+    debug.assert(xs.len() == seg_ids.len(), "seg_reduce: xs and seg_ids differ in length");
+    let mut out = col.filled(num_segs, T.zero());
+    let os = out.as_mut_slice();
+    for i in 0..xs.len() {
+        let s = seg_ids[i] as usize;
+        debug.assert(s < num_segs, "seg_reduce: seg_id out of range");
+        let cur = os[s];
+        os[s] = cur.plus(xs[i]);
+    }
+    return out;
+}
+
+pub fn or_by_id<T: word.Word + BitOr + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32]) -> vec.Vec<T> {
+    debug.assert(xs.len() == seg_ids.len(), "seg_reduce: xs and seg_ids differ in length");
+    let mut out = col.filled(num_segs, T.zero());
+    let os = out.as_mut_slice();
+    for i in 0..xs.len() {
+        let s = seg_ids[i] as usize;
+        debug.assert(s < num_segs, "seg_reduce: seg_id out of range");
+        let cur = os[s];
+        os[s] = cur | xs[i];
+    }
+    return out;
+}
+
+pub fn argmin_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32]) -> vec.Vec<u32> {
+    debug.assert(xs.len() == seg_ids.len(), "seg_reduce: xs and seg_ids differ in length");
+    debug.assert(xs.len() < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    let mut out = col.filled(num_segs, idx.NONE);
+    let os = out.as_mut_slice();
+    for i in 0..xs.len() {
+        let s = seg_ids[i] as usize;
+        debug.assert(s < num_segs, "seg_reduce: seg_id out of range");
+        let best = os[s];
+        if best == idx.NONE || xs[i].less(xs[best as usize]) {
+            os[s] = i as% u32;
+        }
+    }
+    return out;
+}
+
+pub fn argmax_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32]) -> vec.Vec<u32> {
+    debug.assert(xs.len() == seg_ids.len(), "seg_reduce: xs and seg_ids differ in length");
+    debug.assert(xs.len() < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    let mut out = col.filled(num_segs, idx.NONE);
+    let os = out.as_mut_slice();
+    for i in 0..xs.len() {
+        let s = seg_ids[i] as usize;
+        debug.assert(s < num_segs, "seg_reduce: seg_id out of range");
+        let best = os[s];
+        if best == idx.NONE || xs[best as usize].less(xs[i]) {
+            os[s] = i as% u32;
+        }
+    }
+    return out;
+}
+
+pub fn min_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32], empty_val: T) -> vec.Vec<T> {
+    let idx_out = argmin_by_id(num_segs, xs, seg_ids);
+    return gather_or_default(xs, idx_out.as_slice(), empty_val);
+}
+
+pub fn max_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32], empty_val: T) -> vec.Vec<T> {
+    let idx_out = argmax_by_id(num_segs, xs, seg_ids);
+    return gather_or_default(xs, idx_out.as_slice(), empty_val);
+}
+
+pub fn argmin_keyed_by_id<K: word.Word + Copy, V: word.Word + Copy>(num_segs: usize, keys: &[K], vals: &[V], seg_ids: &[u32]) -> vec.Vec<u32> {
+    debug.assert(keys.len() == vals.len() && keys.len() == seg_ids.len(), "seg_reduce: input lengths differ");
+    debug.assert(keys.len() < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    let mut out = col.filled(num_segs, idx.NONE);
+    let os = out.as_mut_slice();
+    for i in 0..keys.len() {
+        let s = seg_ids[i] as usize;
+        debug.assert(s < num_segs, "seg_reduce: seg_id out of range");
+        let best = os[s];
+        if best == idx.NONE {
+            os[s] = i as% u32;
+        } else {
+            let b = best as usize;
+            if keys[i].less(keys[b]) || (keys[i].same(keys[b]) && vals[i].less(vals[b])) {
+                os[s] = i as% u32;
+            }
+        }
+    }
+    return out;
+}
+
+pub fn min_keyed_by_id<K: word.Word + Copy, V: word.Word + Copy>(num_segs: usize, keys: &[K], vals: &[V], seg_ids: &[u32], empty_val: V) -> vec.Vec<V> {
+    let idx_out = argmin_keyed_by_id(num_segs, keys, vals, seg_ids);
+    return gather_or_default(vals, idx_out.as_slice(), empty_val);
+}

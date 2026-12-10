@@ -146,3 +146,43 @@ test fn random_walks() {
         }
     }
 }
+
+test fn depth_of_edges_and_negative_pairing() {
+    let empty_steps = [0i8; 0];
+    debug.assert(bracket.depth_of(&empty_steps).len() == 0, "depth_of empty");
+    debug.assert(bracket.depth_of(&[1i8]).as_slice().eq(&[1i32]), "depth_of single open");
+    debug.assert(bracket.depth_of(&[-1i8]).as_slice().eq(&[-1i32]), "depth_of single close");
+    debug.assert(bracket.depth_of(&[0i8]).as_slice().eq(&[0i32]), "depth_of single zero");
+    debug.assert(bracket.depth_of(&[-1i8, -1, 1, 0, 1, -1]).as_slice().eq(&[-1i32, -2, -1, -1, 0, -1]), "depth_of negative dive");
+
+    debug.assert(mates_of(")()(").as_slice().eq(&[NONE, 2, 1, NONE]), ")()(");
+    debug.assert(mates_of(")(()))").as_slice().eq(&[NONE, 4, 3, 2, 1, NONE]), ")(()))");
+    debug.assert(mates_of("))))((()))").as_slice().eq(&[NONE, NONE, NONE, NONE, 9, 8, 7, 6, 5, 4]), "deep negative then balanced");
+    debug.assert(mates_of("((()))()((()))").as_slice().eq(&[5u32, 4, 3, 2, 1, 0, 7, 6, 13, 12, 11, 10, 9, 8]), "adjacent nested groups");
+    check(steps_of(mem.str_bytes("))((()(()))(")).as_slice(), "mixed negative and positive edges");
+    check(steps_of(mem.str_bytes("(()(((")).as_slice(), "opener heavy");
+}
+
+test fn skewed_random_walks() {
+    let mut r = test_util.Rng.new(8817);
+    for k in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[k];
+        for q in 0..10usize {
+            let mut steps = vec.Vec::<i8>.with_capacity(n);
+            for _ in 0..n {
+                let c = r.below(10);
+                if q % 3 == 0 {
+                    // Closer-heavy walk probing negative edges.
+                    steps.push(if c < 6 then -1 else if c < 8 then 1 else 0);
+                } else if q % 3 == 1 {
+                    // Opener-heavy walk.
+                    steps.push(if c < 6 then 1 else if c < 8 then -1 else 0);
+                } else {
+                    // Sparse brackets in non-bracket tokens.
+                    steps.push(if c == 0 then 1 else if c == 1 then -1 else 0);
+                }
+            }
+            check(steps.as_slice(), "skewed walk");
+        }
+    }
+}

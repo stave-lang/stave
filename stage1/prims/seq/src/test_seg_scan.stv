@@ -1,0 +1,142 @@
+// Segmented prefix sums against a scratch definition per segment and helper round trips.
+import seg_scan;
+import test_util;
+import word;
+import std.debug;
+import std.vec;
+
+fn ref_sum<T: word.Word + Copy>(xs: &[T], flags: &[bool], pos: usize, inclusive: bool) -> T {
+    let mut start = pos;
+    while start > 0 && !flags[start] {
+        start = start - 1;
+    }
+    let end = if inclusive then pos + 1 else pos;
+    let mut acc = T.zero();
+    for i in start..end {
+        acc = acc.plus(xs[i]);
+    }
+    return acc;
+}
+
+fn check_flags<T: word.Word + Copy>(xs: &[T], flags: &[bool], what: &str) {
+    let ex = seg_scan.exclusive(xs, flags);
+    let inc = seg_scan.inclusive(xs, flags);
+    debug.assert(ex.len() == xs.len() && inc.len() == xs.len(), what);
+    for i in 0..xs.len() {
+        debug.assert(ex.as_slice()[i].same(ref_sum(xs, flags, i, false)), what);
+        debug.assert(inc.as_slice()[i].same(ref_sum(xs, flags, i, true)), what);
+    }
+
+    let mut a = vec.Vec::<T>.new();
+    a.extend_from_slice(xs);
+    seg_scan.exclusive_in_place(a.as_mut_slice(), flags);
+    let mut b = vec.Vec::<T>.new();
+    b.extend_from_slice(xs);
+    seg_scan.inclusive_in_place(b.as_mut_slice(), flags);
+    for i in 0..xs.len() {
+        debug.assert(a.as_slice()[i].same(ex.as_slice()[i]), what);
+        debug.assert(b.as_slice()[i].same(inc.as_slice()[i]), what);
+    }
+
+    let ids = seg_scan.seg_ids_from_flags(flags);
+    let ex_id = seg_scan.exclusive_by_id(xs, ids.as_slice());
+    let inc_id = seg_scan.inclusive_by_id(xs, ids.as_slice());
+    let mut c = vec.Vec::<T>.new();
+    c.extend_from_slice(xs);
+    seg_scan.exclusive_by_id_in_place(c.as_mut_slice(), ids.as_slice());
+    let mut d = vec.Vec::<T>.new();
+    d.extend_from_slice(xs);
+    seg_scan.inclusive_by_id_in_place(d.as_mut_slice(), ids.as_slice());
+    for i in 0..xs.len() {
+        debug.assert(ex_id.as_slice()[i].same(ex.as_slice()[i]), what);
+        debug.assert(inc_id.as_slice()[i].same(inc.as_slice()[i]), what);
+        debug.assert(c.as_slice()[i].same(ex.as_slice()[i]), what);
+        debug.assert(d.as_slice()[i].same(inc.as_slice()[i]), what);
+    }
+}
+
+test fn empty_and_single() {
+    let e = [0u32; 0];
+    let ef = [false; 0];
+    check_flags(&e, &ef, "empty u32");
+    debug.assert(seg_scan.exclusive_by_id(&e, &e).len() == 0, "empty by_id");
+    debug.assert(seg_scan.head_flags_from_ids(&e).len() == 0, "empty head_flags_from_ids");
+    debug.assert(seg_scan.seg_ids_from_flags(&ef).len() == 0, "empty seg_ids_from_flags");
+
+    let one = [9u64];
+    check_flags(&one, &[true], "single true");
+    check_flags(&one, &[false], "single false");
+    debug.assert(seg_scan.exclusive_by_id(&one, &[7u32]).as_slice().eq(&[0u64]), "single ex by_id");
+    debug.assert(seg_scan.inclusive_by_id(&one, &[7u32]).as_slice().eq(&[9u64]), "single inc by_id");
+}
+
+test fn known_segments() {
+    let xs = [3u32, 1, 4, 1, 5, 9, 2];
+    let f1 = [true, false, false, true, false, true, false];
+    debug.assert(seg_scan.exclusive(&xs, &f1).as_slice().eq(&[0u32, 3, 4, 0, 1, 0, 9]), "ex flags");
+    debug.assert(seg_scan.inclusive(&xs, &f1).as_slice().eq(&[3u32, 4, 8, 1, 6, 9, 11]), "inc flags");
+
+    // Position 0 always starts segment 0 even when head_flags[0] is false.
+    let f0 = [false, false, false, true, false, true, false];
+    debug.assert(seg_scan.exclusive(&xs, &f0).as_slice().eq(&[0u32, 3, 4, 0, 1, 0, 9]), "ex head[0]=false");
+    debug.assert(seg_scan.inclusive(&xs, &f0).as_slice().eq(&[3u32, 4, 8, 1, 6, 9, 11]), "inc head[0]=false");
+
+    // Non-monotonic / non-contiguous seg_ids partition consecutive equal-id runs.
+    let ids = [5u32, 5, 5, 2, 2, 9, 9];
+    debug.assert(seg_scan.exclusive_by_id(&xs, &ids).as_slice().eq(&[0u32, 3, 4, 0, 1, 0, 9]), "ex non-zero ids");
+    debug.assert(seg_scan.inclusive_by_id(&xs, &ids).as_slice().eq(&[3u32, 4, 8, 1, 6, 9, 11]), "inc non-zero ids");
+
+    let alt_ids = [0u32, 1, 0, 1, 0, 1, 0];
+    debug.assert(seg_scan.exclusive_by_id(&xs, &alt_ids).as_slice().eq(&[0u32, 0, 0, 0, 0, 0, 0]), "singleton runs ex");
+    debug.assert(seg_scan.inclusive_by_id(&xs, &alt_ids).as_slice().eq(&xs), "singleton runs inc");
+}
+
+test fn helpers_roundtrip() {
+    debug.assert(seg_scan.head_flags_from_offsets(&[0u32]).len() == 0, "empty offsets");
+    debug.assert(seg_scan.head_flags_from_offsets(&[0u32, 0, 0]).len() == 0, "all-empty segments");
+    let off = [0u32, 0, 3, 3, 5, 5];
+    let hf = seg_scan.head_flags_from_offsets(&off);
+    debug.assert(hf.as_slice().eq(&[true, false, false, true, false]), "flags from offsets with empty rows");
+
+    let ids = seg_scan.seg_ids_from_flags(hf.as_slice());
+    debug.assert(ids.as_slice().eq(&[0u32, 0, 0, 1, 1]), "seg_ids_from_flags");
+    debug.assert(seg_scan.head_flags_from_ids(ids.as_slice()).as_slice().eq(hf.as_slice()), "head_flags_from_ids roundtrip");
+
+    let keys64 = [10u64 << 40, 10u64 << 40, 20u64 << 40, 10u64 << 40];
+    debug.assert(seg_scan.head_flags_from_keys(&keys64).as_slice().eq(&[true, false, true, true]), "head_flags_from_keys u64");
+}
+
+test fn limit_values() {
+    // Exclusive scan never adds a segment's last element, so [255u8, 10] fits without overflowing.
+    let xs = [255u8, 10, 200, 55, 0];
+    let flags = [true, false, true, false, false];
+    debug.assert(seg_scan.exclusive(&xs, &flags).as_slice().eq(&[0u8, 255, 0, 200, 255]), "u8 exclusive at limit");
+    let ys = [250u8, 5, 0, 255];
+    let fy = [true, false, false, true];
+    debug.assert(seg_scan.inclusive(&ys, &fy).as_slice().eq(&[250u8, 255, 255, 255]), "u8 inclusive at limit");
+
+    let big = [0xffff_fffau32, 5, 0, 0xffff_ffff];
+    let fb = [false, false, false, true];
+    check_flags(&big, &fb, "u32 at limit");
+}
+
+test fn random_segments() {
+    let mut r = test_util.Rng.new(4096);
+    let rates = [50u64, 500, 950];
+    for k in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[k];
+        for q in 0..rates.len() {
+            let mut flags = vec.Vec::<bool>.with_capacity(n);
+            let mut u8s = vec.Vec::<u8>.with_capacity(n);
+            for i in 0..n {
+                flags.push(if i == 0 then (r.below(2) == 0) else (r.below(1000) < rates[q]));
+                u8s.push(r.below(2) as% u8);
+            }
+            check_flags(u8s.as_slice(), flags.as_slice(), "random u8");
+            let u32s = test_util.keys_u32(&mut r, n, 1000);
+            check_flags(u32s.as_slice(), flags.as_slice(), "random u32");
+            let u64s = test_util.keys_u64(&mut r, n, 1000, 40);
+            check_flags(u64s.as_slice(), flags.as_slice(), "random u64");
+        }
+    }
+}

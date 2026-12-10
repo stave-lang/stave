@@ -1,0 +1,292 @@
+// Segmented reductions (sum, min, max, or, argmin, argmax, keyed min) against scratch
+// per-segment reference checks, empty-segment boundaries, tie-breaking, and permutation
+// invariance.
+import perm;
+import seg_reduce;
+import test_util;
+import word;
+import std.debug;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+fn ref_by_flags<T: word.Word + BitOr + Copy>(xs: &[T], vals: &[u32], flags: &[bool], what: &str) {
+    let n = xs.len();
+    let got_sum = seg_reduce.sum_by_flags(xs, flags);
+    let got_or = seg_reduce.or_by_flags(xs, flags);
+    let got_min = seg_reduce.min_by_flags(xs, flags);
+    let got_max = seg_reduce.max_by_flags(xs, flags);
+    let got_amin = seg_reduce.argmin_by_flags(xs, flags);
+    let got_amax = seg_reduce.argmax_by_flags(xs, flags);
+    let got_ak = seg_reduce.argmin_keyed_by_flags(xs, vals, flags);
+    let got_mk = seg_reduce.min_keyed_by_flags(xs, vals, flags);
+
+    let sc = seg_reduce.segment_count(flags);
+    debug.assert(got_sum.len() == sc && got_or.len() == sc && got_min.len() == sc && got_max.len() == sc, what);
+    debug.assert(got_amin.len() == sc && got_amax.len() == sc && got_ak.len() == sc && got_mk.len() == sc, what);
+    if n == 0 { return; }
+
+    let mut seg: usize = 0;
+    let mut start: usize = 0;
+    while start < n {
+        let mut end = start + 1;
+        while end < n && !flags[end] {
+            end = end + 1;
+        }
+        let mut w_sum = T.zero();
+        let mut w_or = T.zero();
+        let mut w_amin = start;
+        let mut w_amax = start;
+        let mut w_ak = start;
+        for i in start..end {
+            w_sum = w_sum.plus(xs[i]);
+            w_or = w_or | xs[i];
+            if xs[i].less(xs[w_amin]) { w_amin = i; }
+            if xs[w_amax].less(xs[i]) { w_amax = i; }
+            if xs[i].less(xs[w_ak]) || (xs[i].same(xs[w_ak]) && vals[i] < vals[w_ak]) { w_ak = i; }
+        }
+        debug.assert(got_sum.as_slice()[seg].same(w_sum), what);
+        debug.assert(got_or.as_slice()[seg].same(w_or), what);
+        debug.assert(got_amin.as_slice()[seg] as usize == w_amin, what);
+        debug.assert(got_amax.as_slice()[seg] as usize == w_amax, what);
+        debug.assert(got_min.as_slice()[seg].same(xs[w_amin]), what);
+        debug.assert(got_max.as_slice()[seg].same(xs[w_amax]), what);
+        debug.assert(got_ak.as_slice()[seg] as usize == w_ak, what);
+        debug.assert(got_mk.as_slice()[seg] == vals[w_ak], what);
+        seg = seg + 1;
+        start = end;
+    }
+    debug.assert(seg == sc, what);
+}
+
+fn ref_by_offsets<T: word.Word + BitOr + Copy>(xs: &[T], vals: &[u32], offsets: &[u32], empty_t: T, empty_v: u32, what: &str) {
+    let m = offsets.len() - 1;
+    let got_sum = seg_reduce.sum_by_offsets(xs, offsets);
+    let got_or = seg_reduce.or_by_offsets(xs, offsets);
+    let got_min = seg_reduce.min_by_offsets(xs, offsets, empty_t);
+    let got_max = seg_reduce.max_by_offsets(xs, offsets, empty_t);
+    let got_amin = seg_reduce.argmin_by_offsets(xs, offsets);
+    let got_amax = seg_reduce.argmax_by_offsets(xs, offsets);
+    let got_ak = seg_reduce.argmin_keyed_by_offsets(xs, vals, offsets);
+    let got_mk = seg_reduce.min_keyed_by_offsets(xs, vals, offsets, empty_v);
+
+    debug.assert(got_sum.len() == m && got_or.len() == m && got_min.len() == m && got_max.len() == m, what);
+    debug.assert(got_amin.len() == m && got_amax.len() == m && got_ak.len() == m && got_mk.len() == m, what);
+    for s in 0..m {
+        let a = offsets[s] as usize;
+        let b = offsets[s + 1] as usize;
+        if a == b {
+            debug.assert(got_sum.as_slice()[s].same(T.zero()), what);
+            debug.assert(got_or.as_slice()[s].same(T.zero()), what);
+            debug.assert(got_min.as_slice()[s].same(empty_t), what);
+            debug.assert(got_max.as_slice()[s].same(empty_t), what);
+            debug.assert(got_amin.as_slice()[s] == NONE, what);
+            debug.assert(got_amax.as_slice()[s] == NONE, what);
+            debug.assert(got_ak.as_slice()[s] == NONE, what);
+            debug.assert(got_mk.as_slice()[s] == empty_v, what);
+            continue;
+        }
+        let mut w_sum = T.zero();
+        let mut w_or = T.zero();
+        let mut w_amin = a;
+        let mut w_amax = a;
+        let mut w_ak = a;
+        for i in a..b {
+            w_sum = w_sum.plus(xs[i]);
+            w_or = w_or | xs[i];
+            if xs[i].less(xs[w_amin]) { w_amin = i; }
+            if xs[w_amax].less(xs[i]) { w_amax = i; }
+            if xs[i].less(xs[w_ak]) || (xs[i].same(xs[w_ak]) && vals[i] < vals[w_ak]) { w_ak = i; }
+        }
+        debug.assert(got_sum.as_slice()[s].same(w_sum), what);
+        debug.assert(got_or.as_slice()[s].same(w_or), what);
+        debug.assert(got_amin.as_slice()[s] as usize == w_amin, what);
+        debug.assert(got_amax.as_slice()[s] as usize == w_amax, what);
+        debug.assert(got_min.as_slice()[s].same(xs[w_amin]), what);
+        debug.assert(got_max.as_slice()[s].same(xs[w_amax]), what);
+        debug.assert(got_ak.as_slice()[s] as usize == w_ak, what);
+        debug.assert(got_mk.as_slice()[s] == vals[w_ak], what);
+    }
+}
+
+fn ref_by_id<T: word.Word + BitOr + Copy>(num_segs: usize, xs: &[T], vals: &[u32], seg_ids: &[u32], empty_t: T, empty_v: u32, what: &str) {
+    let got_sum = seg_reduce.sum_by_id(num_segs, xs, seg_ids);
+    let got_or = seg_reduce.or_by_id(num_segs, xs, seg_ids);
+    let got_min = seg_reduce.min_by_id(num_segs, xs, seg_ids, empty_t);
+    let got_max = seg_reduce.max_by_id(num_segs, xs, seg_ids, empty_t);
+    let got_amin = seg_reduce.argmin_by_id(num_segs, xs, seg_ids);
+    let got_amax = seg_reduce.argmax_by_id(num_segs, xs, seg_ids);
+    let got_ak = seg_reduce.argmin_keyed_by_id(num_segs, xs, vals, seg_ids);
+    let got_mk = seg_reduce.min_keyed_by_id(num_segs, xs, vals, seg_ids, empty_v);
+
+    for s in 0..num_segs {
+        let mut any = false;
+        let mut w_sum = T.zero();
+        let mut w_or = T.zero();
+        let mut w_amin: usize = 0;
+        let mut w_amax: usize = 0;
+        let mut w_ak: usize = 0;
+        for i in 0..xs.len() {
+            if seg_ids[i] as usize != s { continue; }
+            w_sum = w_sum.plus(xs[i]);
+            w_or = w_or | xs[i];
+            if !any {
+                any = true;
+                w_amin = i;
+                w_amax = i;
+                w_ak = i;
+            } else {
+                if xs[i].less(xs[w_amin]) { w_amin = i; }
+                if xs[w_amax].less(xs[i]) { w_amax = i; }
+                if xs[i].less(xs[w_ak]) || (xs[i].same(xs[w_ak]) && vals[i] < vals[w_ak]) { w_ak = i; }
+            }
+        }
+        if !any {
+            debug.assert(got_sum.as_slice()[s].same(T.zero()), what);
+            debug.assert(got_or.as_slice()[s].same(T.zero()), what);
+            debug.assert(got_min.as_slice()[s].same(empty_t), what);
+            debug.assert(got_max.as_slice()[s].same(empty_t), what);
+            debug.assert(got_amin.as_slice()[s] == NONE, what);
+            debug.assert(got_amax.as_slice()[s] == NONE, what);
+            debug.assert(got_ak.as_slice()[s] == NONE, what);
+            debug.assert(got_mk.as_slice()[s] == empty_v, what);
+        } else {
+            debug.assert(got_sum.as_slice()[s].same(w_sum), what);
+            debug.assert(got_or.as_slice()[s].same(w_or), what);
+            debug.assert(got_amin.as_slice()[s] as usize == w_amin, what);
+            debug.assert(got_amax.as_slice()[s] as usize == w_amax, what);
+            debug.assert(got_min.as_slice()[s].same(xs[w_amin]), what);
+            debug.assert(got_max.as_slice()[s].same(xs[w_amax]), what);
+            debug.assert(got_ak.as_slice()[s] as usize == w_ak, what);
+            debug.assert(got_mk.as_slice()[s] == vals[w_ak], what);
+        }
+    }
+}
+
+test fn empty_and_single() {
+    let e = [0u32; 0];
+    let ef = [false; 0];
+    ref_by_flags(&e, &e, &ef, "empty flags");
+    ref_by_offsets(&e, &e, &[0u32], 77u32, 88u32, "empty offsets");
+    ref_by_id(0, &e, &e, &e, 77u32, 88u32, "empty 0 segs");
+    ref_by_id(4, &e, &e, &e, 77u32, 88u32, "empty 4 buckets");
+
+    let one = [42u64];
+    let one_v = [9u32];
+    ref_by_flags(&one, &one_v, &[true], "single true");
+    ref_by_flags(&one, &one_v, &[false], "single false");
+    ref_by_offsets(&one, &one_v, &[0u32, 0, 1, 1], ~0u64, NONE, "single with empty flanking offsets");
+    ref_by_id(3, &one, &one_v, &[1u32], ~0u64, NONE, "single in middle bucket");
+}
+
+test fn empty_segments_and_extremes() {
+    // Non-empty segments holding 0 and u32::MAX must never be confused with empty_val.
+    let xs_max = [0xffff_ffffu32, 0, 0xffff_ffff, 0x8000_0000];
+    let vals = [10u32, 20, 5, 1];
+    let off = [0u32, 0, 2, 2, 4, 4];
+    debug.assert(seg_reduce.min_by_offsets(&xs_max, &off, 0xffff_ffff).as_slice().eq(&[0xffff_ffffu32, 0, 0xffff_ffff, 0x8000_0000, 0xffff_ffff]), "min with max sentinel");
+    debug.assert(seg_reduce.max_by_offsets(&xs_max, &off, 0u32).as_slice().eq(&[0u32, 0xffff_ffff, 0, 0xffff_ffff, 0]), "max with 0 sentinel");
+    debug.assert(seg_reduce.or_by_offsets(&xs_max, &off).as_slice().eq(&[0u32, 0xffff_ffff, 0, 0xffff_ffff, 0]), "or with max sentinel");
+    debug.assert(seg_reduce.argmin_by_offsets(&xs_max, &off).as_slice().eq(&[NONE, 1, NONE, 3, NONE]), "argmin empty vs populated");
+    let xs = [0x7fff_ffffu32, 1, 0x8000_0000, 0];
+    ref_by_offsets(&xs, &vals, &off, 123u32, 456u32, "extremes offsets");
+
+    let sids = [3u32, 1, 3, 1];
+    debug.assert(seg_reduce.min_by_id(5, &xs_max, &sids, 0xffff_ffffu32).as_slice().eq(&[0xffff_ffffu32, 0, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]), "id min with max sentinel");
+    ref_by_id(5, &xs, &vals, &sids, 0u32, NONE, "extremes by_id with empty buckets");
+    ref_by_id(5, &xs, &vals, &sids, 0xffff_ffffu32, 0u32, "extremes by_id with max sentinel");
+}
+
+test fn deterministic_tie_breaking_and_pick_loan() {
+    // Equal values select the earliest index; keyed min selects lowest (key, val) regardless of order.
+    let xs = [5u32, 5, 5, 2, 2, 9, 9];
+    let flags = [true, false, false, false, false, true, false];
+    debug.assert(seg_reduce.argmin_by_flags(&xs, &flags).as_slice().eq(&[3u32, 5]), "argmin tie picks lowest idx");
+    debug.assert(seg_reduce.argmax_by_flags(&xs, &flags).as_slice().eq(&[0u32, 5]), "argmax tie picks lowest idx");
+
+    // Simulate pick_loan: packed (rule_priority << 32) | offset keys with loan_id values, in two orders.
+    let keys_a = [0x0001_0000_0020u64, 0x0001_0000_0010, 0x0001_0000_0010, 0x0002_0000_0005, 0x0001_0000_0050];
+    let loans_a = [9u32, 14, 7, 3, 11];
+    let stmt_a = [1u32, 1, 1, 0, 0];
+
+    let keys_b = [0x0001_0000_0050u64, 0x0001_0000_0010, 0x0002_0000_0005, 0x0001_0000_0020, 0x0001_0000_0010];
+    let loans_b = [11u32, 7, 3, 9, 14];
+    let stmt_b = [0u32, 1, 0, 1, 1];
+
+    let picked_a = seg_reduce.min_keyed_by_id(3, &keys_a, &loans_a, &stmt_a, NONE);
+    let picked_b = seg_reduce.min_keyed_by_id(3, &keys_b, &loans_b, &stmt_b, NONE);
+    debug.assert(picked_a.as_slice().eq(&[11u32, 7, NONE]), "pick_loan order A");
+    debug.assert(picked_b.as_slice().eq(picked_a.as_slice()), "pick_loan order invariant");
+}
+
+test fn permutation_invariance_by_id() {
+    let xs = [10u64, 1u64 << 62, 7, 1u64 << 62, 7, 25, 3];
+    let vals = [8u32, 4, 2, 1, 9, 5, 0];
+    let sids = [2u32, 0, 2, 0, 2, 4, 2];
+    let rev = [6u32, 5, 4, 3, 2, 1, 0];
+    let xs_r = perm.gather(&xs, &rev);
+    let vals_r = perm.gather(&vals, &rev);
+    let sids_r = perm.gather(&sids, &rev);
+
+    debug.assert(seg_reduce.sum_by_id(5, &xs, &sids).as_slice().eq(seg_reduce.sum_by_id(5, xs_r.as_slice(), sids_r.as_slice()).as_slice()), "sum perm invariant");
+    debug.assert(seg_reduce.or_by_id(5, &xs, &sids).as_slice().eq(seg_reduce.or_by_id(5, xs_r.as_slice(), sids_r.as_slice()).as_slice()), "or perm invariant");
+    debug.assert(seg_reduce.min_by_id(5, &xs, &sids, ~0u64).as_slice().eq(seg_reduce.min_by_id(5, xs_r.as_slice(), sids_r.as_slice(), ~0u64).as_slice()), "min perm invariant");
+    debug.assert(seg_reduce.max_by_id(5, &xs, &sids, 0u64).as_slice().eq(seg_reduce.max_by_id(5, xs_r.as_slice(), sids_r.as_slice(), 0u64).as_slice()), "max perm invariant");
+    debug.assert(seg_reduce.min_keyed_by_id(5, &xs, &vals, &sids, NONE).as_slice().eq(seg_reduce.min_keyed_by_id(5, xs_r.as_slice(), vals_r.as_slice(), sids_r.as_slice(), NONE).as_slice()), "min_keyed perm invariant");
+
+    let hi = [~0u64, 1u64 << 63, 7, ~0u64];
+    let hi_v = [2u32, 1, 0, 3];
+    let hi_s = [1u32, 0, 1, 0];
+    let hi_rev = [3u32, 2, 1, 0];
+    let hi_r = perm.gather(&hi, &hi_rev);
+    let hi_vr = perm.gather(&hi_v, &hi_rev);
+    let hi_sr = perm.gather(&hi_s, &hi_rev);
+    debug.assert(seg_reduce.or_by_id(2, &hi, &hi_s).as_slice().eq(seg_reduce.or_by_id(2, hi_r.as_slice(), hi_sr.as_slice()).as_slice()), "or hi perm invariant");
+    debug.assert(seg_reduce.min_by_id(2, &hi, &hi_s, ~0u64).as_slice().eq(seg_reduce.min_by_id(2, hi_r.as_slice(), hi_sr.as_slice(), ~0u64).as_slice()), "min hi perm invariant");
+    debug.assert(seg_reduce.max_by_id(2, &hi, &hi_s, 0u64).as_slice().eq(seg_reduce.max_by_id(2, hi_r.as_slice(), hi_sr.as_slice(), 0u64).as_slice()), "max hi perm invariant");
+    debug.assert(seg_reduce.min_keyed_by_id(2, &hi, &hi_v, &hi_s, NONE).as_slice().eq(seg_reduce.min_keyed_by_id(2, hi_r.as_slice(), hi_vr.as_slice(), hi_sr.as_slice(), NONE).as_slice()), "min_keyed hi perm invariant");
+}
+
+test fn random_reductions() {
+    let mut r = test_util.Rng.new(7777);
+    for k in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[k];
+        let mut flags = vec.Vec::<bool>.with_capacity(n);
+        let mut vals = vec.Vec::<u32>.with_capacity(n);
+        let mut u8s = vec.Vec::<u8>.with_capacity(n);
+        let mut sids = vec.Vec::<u32>.with_capacity(n);
+        let num_segs = (n / 3) + 2;
+        for i in 0..n {
+            flags.push(if i == 0 then (r.below(2) == 0) else (r.below(4) == 0));
+            vals.push(r.below(12) as% u32);
+            u8s.push(r.below(3) as% u8);
+            sids.push(r.below(num_segs as u64) as% u32);
+        }
+        let u32s = test_util.keys_u32(&mut r, n, 20);
+        let u64s = test_util.keys_u64(&mut r, n, 25, 39);
+
+        ref_by_flags(u8s.as_slice(), vals.as_slice(), flags.as_slice(), "random flags u8");
+        ref_by_flags(u32s.as_slice(), vals.as_slice(), flags.as_slice(), "random flags u32");
+        ref_by_flags(u64s.as_slice(), vals.as_slice(), flags.as_slice(), "random flags u64");
+
+        // Build offsets with occasional empty segments covering 0..n.
+        let mut off = vec.Vec::<u32>.new();
+        off.push(0);
+        let mut cur: usize = 0;
+        while cur < n {
+            off.push(cur as% u32);
+            let step = r.below(5) as usize;
+            let nxt = if cur + step > n then n else cur + step;
+            cur = nxt;
+            off.push(cur as% u32);
+        }
+        off.push(n as% u32);
+        ref_by_offsets(u32s.as_slice(), vals.as_slice(), off.as_slice(), 0xffff_ffffu32, NONE, "random offsets u32");
+        ref_by_offsets(u64s.as_slice(), vals.as_slice(), off.as_slice(), ~0u64, NONE, "random offsets u64");
+
+        ref_by_id(num_segs, u8s.as_slice(), vals.as_slice(), sids.as_slice(), 255u8, NONE, "random id u8");
+        ref_by_id(num_segs, u32s.as_slice(), vals.as_slice(), sids.as_slice(), 0xffff_ffffu32, NONE, "random id u32");
+        ref_by_id(num_segs, u64s.as_slice(), vals.as_slice(), sids.as_slice(), ~0u64, NONE, "random id u64");
+    }
+}
