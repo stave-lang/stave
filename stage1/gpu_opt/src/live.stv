@@ -1,0 +1,520 @@
+// Parallel SSA path-exploration liveness over `ir.model.Module`.
+//
+// Each upward-exposed value use walks CFG predecessors backward to the value's defining block
+// using an atomic open-addressed visited set, emitting `(block_id, val_id)` `live_in` and
+// `live_out` entries without dense per-function bitmatrices. Outputs are sorted and deduplicated
+// deterministically via `prims.sort` and `prims.rle`.
+import ir.canon;
+import ir.model;
+import prims.col;
+import prims.perm;
+import prims.rle;
+import prims.scan;
+import prims.search;
+import prims.sort;
+import prims.xxhash;
+import std.atomic;
+import std.thread;
+import std.vec;
+
+const LIVE_HASH_EMPTY: u64 = 0xffff_ffff_ffff_ffff;
+const LIVE_DEFAULT_CHUNK: usize = 64;
+const CLAIM_NEW: u8 = 0;
+const CLAIM_SEEN: u8 = 1;
+const CLAIM_FULL: u8 = 2;
+
+pub struct ChunkRange {
+    pub lo: usize,
+    pub hi: usize,
+}
+
+impl Copy for ChunkRange {}
+
+pub struct Liveness {
+    pub num_blks: usize,
+    pub num_vals: usize,
+    pub blk_func: vec.Vec<u32>,
+    pub blk_reach: vec.Vec<bool>,
+    pub pred_off: vec.Vec<u32>,
+    pub pred_blk: vec.Vec<u32>,
+    pub val_func: vec.Vec<u32>,
+    pub val_def_blk: vec.Vec<u32>,
+    pub live_in_off: vec.Vec<u32>,
+    pub live_in_blk: vec.Vec<u32>,
+    pub live_in_val: vec.Vec<u32>,
+    pub live_out_off: vec.Vec<u32>,
+    pub live_out_blk: vec.Vec<u32>,
+    pub live_out_val: vec.Vec<u32>,
+}
+
+pub fn csr_row(off: &[u32], data: &[u32], i: usize) -> &[u32] from data {
+    return &data[off[i] as usize..off[i + 1] as usize];
+}
+
+impl Liveness {
+    pub fn preds_of(&self, gb: usize) -> &[u32] from self {
+        return csr_row(self.pred_off.as_slice(), self.pred_blk.as_slice(), gb);
+    }
+
+    pub fn live_in_of(&self, gb: usize) -> &[u32] from self {
+        return csr_row(self.live_in_off.as_slice(), self.live_in_val.as_slice(), gb);
+    }
+
+    pub fn live_out_of(&self, gb: usize) -> &[u32] from self {
+        return csr_row(self.live_out_off.as_slice(), self.live_out_val.as_slice(), gb);
+    }
+
+    pub fn has_live_in(&self, gb: usize, gv: u32) -> bool {
+        return search.contains(self.live_in_of(gb), gv);
+    }
+
+    pub fn has_live_out(&self, gb: usize, gv: u32) -> bool {
+        return search.contains(self.live_out_of(gb), gv);
+    }
+
+    pub fn fn_live_in(&self, m: &model.Module, f: usize, local_blk: usize) -> &[u32] from self {
+        let gb = (m.fn_blk_lo.as_slice()[f] as usize) + local_blk;
+        return self.live_in_of(gb);
+    }
+
+    pub fn fn_live_out(&self, m: &model.Module, f: usize, local_blk: usize) -> &[u32] from self {
+        let gb = (m.fn_blk_lo.as_slice()[f] as usize) + local_blk;
+        return self.live_out_of(gb);
+    }
+
+    pub fn has_fn_live_in(&self, m: &model.Module, f: usize, local_blk: usize, local_val: u32) -> bool {
+        let gb = (m.fn_blk_lo.as_slice()[f] as usize) + local_blk;
+        let gv = m.fn_val_lo.as_slice()[f] + local_val;
+        return self.has_live_in(gb, gv);
+    }
+
+    pub fn has_fn_live_out(&self, m: &model.Module, f: usize, local_blk: usize, local_val: u32) -> bool {
+        let gb = (m.fn_blk_lo.as_slice()[f] as usize) + local_blk;
+        let gv = m.fn_val_lo.as_slice()[f] + local_val;
+        return self.has_live_out(gb, gv);
+    }
+}
+
+pub fn make_chunks(n: usize, chunk_size: usize) -> vec.Vec<ChunkRange> {
+    let mut out = vec.Vec::<ChunkRange>.new();
+    if n == 0 { return out; }
+    let step = if chunk_size == 0 then 1usize else chunk_size;
+    let mut i: usize = 0;
+    while i < n {
+        let hi = if n - i < step then n else i + step;
+        out.push(ChunkRange.{ lo: i, hi: hi });
+        i = hi;
+    }
+    return out;
+}
+
+pub fn hash_u64(k: u64, seed: u32) -> u32 {
+    let buf: [u8; 8] = [
+        (k & 0xff) as% u8,
+        ((k >> 8) & 0xff) as% u8,
+        ((k >> 16) & 0xff) as% u8,
+        ((k >> 24) & 0xff) as% u8,
+        ((k >> 32) & 0xff) as% u8,
+        ((k >> 40) & 0xff) as% u8,
+        ((k >> 48) & 0xff) as% u8,
+        ((k >> 56) & 0xff) as% u8,
+    ];
+    return xxhash.hash32(&buf, seed);
+}
+
+pub fn dedup_u64(xs: &[u64]) -> vec.Vec<u64> {
+    if xs.len() == 0 { return vec.Vec::<u64>.new(); }
+    let order = sort.sort_perm(xs);
+    let sorted = perm.gather(xs, order.as_slice());
+    let rle.Runs.{ value, start: _ } = rle.encode(sorted.as_slice());
+    return value;
+}
+
+// Sorts, deduplicates, and splits packed `(hi << 32) | lo` pairs into CSR `(off, hi, lo)`.
+pub fn dedup_pairs_csr(n: usize, pairs: &[u64]) -> (vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u32>) {
+    if pairs.len() == 0 {
+        return (col.filled(n + 1, 0u32), vec.Vec::<u32>.new(), vec.Vec::<u32>.new());
+    }
+    let uniq = dedup_u64(pairs);
+    let m = uniq.len();
+    let mut hi_out = vec.Vec::<u32>.with_capacity(m);
+    let mut lo_out = vec.Vec::<u32>.with_capacity(m);
+    let vs = uniq.as_slice();
+    for k in 0..m {
+        let p = vs[k];
+        hi_out.push((p >> 32) as% u32);
+        lo_out.push((p & 0xffff_ffff) as% u32);
+    }
+    let hi_runs = rle.encode(hi_out.as_slice());
+    let mut counts = col.filled(n, 0u32);
+    let cs = counts.as_mut_slice();
+    let rvals = hi_runs.value.as_slice();
+    for r in 0..hi_runs.len() {
+        cs[rvals[r] as usize] = col.ids(hi_runs.run_len(r));
+    }
+    let off = scan.offsets(counts.as_slice());
+    return (off, hi_out, lo_out);
+}
+
+struct PairChunk {
+    pub lo: usize,
+    pub hi: usize,
+    pub pairs: vec.Vec<u64>,
+}
+
+struct WalkChunk {
+    pub lo: usize,
+    pub hi: usize,
+    pub live_in: vec.Vec<u64>,
+    pub live_out: vec.Vec<u64>,
+    pub overflow: vec.Vec<u64>,
+}
+
+fn build_pair_chunks(n: usize, chunk_size: usize) -> vec.Vec<PairChunk> {
+    let ranges = make_chunks(n, chunk_size);
+    let mut out = vec.Vec::<PairChunk>.with_capacity(ranges.len());
+    for i in 0..ranges.len() {
+        let r = ranges.as_slice()[i];
+        out.push(PairChunk.{ lo: r.lo, hi: r.hi, pairs: vec.Vec::<u64>.new() });
+    }
+    return out;
+}
+
+fn build_walk_chunks(n: usize, chunk_size: usize) -> vec.Vec<WalkChunk> {
+    let ranges = make_chunks(n, chunk_size);
+    let mut out = vec.Vec::<WalkChunk>.with_capacity(ranges.len());
+    for i in 0..ranges.len() {
+        let r = ranges.as_slice()[i];
+        out.push(WalkChunk.{
+            lo: r.lo,
+            hi: r.hi,
+            live_in: vec.Vec::<u64>.new(),
+            live_out: vec.Vec::<u64>.new(),
+            overflow: vec.Vec::<u64>.new(),
+        });
+    }
+    return out;
+}
+
+fn flatten_pair_chunks(chunks: &[PairChunk]) -> vec.Vec<u64> {
+    let mut total: usize = 0;
+    for i in 0..chunks.len() {
+        total = total + chunks[i].pairs.len();
+    }
+    let mut out = vec.Vec::<u64>.with_capacity(total);
+    for i in 0..chunks.len() {
+        out.extend_from_slice(chunks[i].pairs.as_slice());
+    }
+    return out;
+}
+
+fn next_pow2(n: usize) -> usize {
+    let mut cap: usize = 256;
+    while cap < n {
+        cap = cap * 2;
+    }
+    return cap;
+}
+
+fn alloc_empty_table(cap: usize) -> vec.Vec<atomic.U64> {
+    let mut slots = vec.Vec::<atomic.U64>.with_capacity(cap);
+    for _ in 0..cap {
+        slots.push(atomic.U64.new(LIVE_HASH_EMPTY));
+    }
+    return slots;
+}
+
+fn try_claim(slots: &[atomic.U64], mask: usize, max_probes: usize, key: u64) -> u8 {
+    let mut at = (hash_u64(key, 0) as usize) & mask;
+    let mut probes: usize = 0;
+    while probes < max_probes {
+        let cur = slots[at].load();
+        if cur == key { return CLAIM_SEEN; }
+        if cur == LIVE_HASH_EMPTY {
+            match slots[at].compare_exchange(LIVE_HASH_EMPTY, key) {
+                Result.Ok(_) => { return CLAIM_NEW; }
+                Result.Err(obs) => {
+                    if obs == key { return CLAIM_SEEN; }
+                }
+            }
+        }
+        at = (at + 1) & mask;
+        probes = probes + 1;
+    }
+    return CLAIM_FULL;
+}
+
+fn repopulate_visited(keys: &[u64], slots: &[atomic.U64], mask: usize) {
+    let limit = slots.len();
+    thread.par_for(0, keys.len(), fn(i: usize) {
+        let _ = try_claim(slots, mask, limit, keys[i]);
+    });
+}
+
+fn collect_pred_chunks(m: &model.Module, blk_func: &[u32], blk_reach: &[bool], chunks: &mut [PairChunk]) {
+    thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut PairChunk) {
+        for gb in ch.lo..ch.hi {
+            if !blk_reach[gb] { continue; }
+            let f = blk_func[gb];
+            if f == model.NONE { continue; }
+            let blo = m.fn_blk_lo.as_slice()[f as usize];
+            let nb = m.fn_blk_n.as_slice()[f as usize];
+            let tl = m.blk_tgt_lo.as_slice()[gb] as usize;
+            let tn = m.blk_tgt_n.as_slice()[gb] as usize;
+            for t in tl..tl + tn {
+                let ltgt = m.tgt_blk.as_slice()[t];
+                if ltgt < nb {
+                    let gtgt = blo + ltgt;
+                    if blk_reach[gtgt as usize] {
+                        ch.pairs.push(search.pair(gtgt, gb as% u32));
+                    }
+                }
+            }
+        }
+    });
+}
+
+fn note_upward_use(m: &model.Module, o: usize, gb: u32, vlo: u32, nv: u32, val_def_blk: &[u32], out: &mut vec.Vec<u64>) {
+    if m.opnd_kind.as_slice()[o] != model.O_VALUE { return; }
+    let lv = m.opnd_id.as_slice()[o];
+    if lv >= nv { return; }
+    let gv = vlo + lv;
+    let db = val_def_blk[gv as usize];
+    if db != model.NONE && db != gb {
+        out.push(search.pair(gv, gb));
+    }
+}
+
+fn collect_use_chunks(m: &model.Module, blk_func: &[u32], blk_reach: &[bool], val_def_blk: &[u32], chunks: &mut [PairChunk]) {
+    thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut PairChunk) {
+        for gb in ch.lo..ch.hi {
+            if !blk_reach[gb] { continue; }
+            let f = blk_func[gb];
+            if f == model.NONE { continue; }
+            let vlo = m.fn_val_lo.as_slice()[f as usize];
+            let nv = m.fn_val_n.as_slice()[f as usize];
+            let gbu = gb as% u32;
+            let il = m.blk_ins_lo.as_slice()[gb] as usize;
+            let inum = m.blk_ins_n.as_slice()[gb] as usize;
+            for ins in il..il + inum {
+                let ol = m.ins_opnd_lo.as_slice()[ins] as usize;
+                let on = m.ins_opnd_n.as_slice()[ins] as usize;
+                for o in ol..ol + on {
+                    note_upward_use(m, o, gbu, vlo, nv, val_def_blk, &mut ch.pairs);
+                }
+            }
+            let top = m.blk_topnd.as_slice()[gb];
+            if top != model.NONE {
+                note_upward_use(m, top as usize, gbu, vlo, nv, val_def_blk, &mut ch.pairs);
+            }
+            let tl = m.blk_tgt_lo.as_slice()[gb] as usize;
+            let tn = m.blk_tgt_n.as_slice()[gb] as usize;
+            for t in tl..tl + tn {
+                let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+                let on = m.tgt_opnd_n.as_slice()[t] as usize;
+                for o in ol..ol + on {
+                    note_upward_use(m, o, gbu, vlo, nv, val_def_blk, &mut ch.pairs);
+                }
+            }
+        }
+    });
+}
+
+fn walk_frontier_round(
+    frontier: &[u64],
+    pred_off: &[u32],
+    pred_blk: &[u32],
+    val_def_blk: &[u32],
+    slots: &[atomic.U64],
+    mask: usize,
+    max_probes: usize,
+    chunks: &mut [WalkChunk],
+) {
+    thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut WalkChunk) {
+        let mut stack = vec.Vec::<u32>.new();
+        for idx in ch.lo..ch.hi {
+            let item = frontier[idx];
+            let gv = (item >> 32) as% u32;
+            let ub = (item & 0xffff_ffff) as% u32;
+            let db = val_def_blk[gv as usize];
+            if db == model.NONE || ub == db { continue; }
+            let uk = search.pair(ub, gv);
+            let st = try_claim(slots, mask, max_probes, uk);
+            if st == CLAIM_SEEN { continue; }
+            if st == CLAIM_FULL {
+                ch.overflow.push(item);
+                continue;
+            }
+            ch.live_in.push(uk);
+            stack.clear();
+            stack.push(ub);
+            while stack.len() > 0 {
+                let top = stack.len() - 1;
+                let b = stack.as_slice()[top] as usize;
+                stack.truncate(top);
+                let pa = pred_off[b] as usize;
+                let pb = pred_off[b + 1] as usize;
+                for e in pa..pb {
+                    let p = pred_blk[e];
+                    ch.live_out.push(search.pair(p, gv));
+                    if p != db {
+                        let pk = search.pair(p, gv);
+                        let pst = try_claim(slots, mask, max_probes, pk);
+                        if pst == CLAIM_NEW {
+                            ch.live_in.push(pk);
+                            stack.push(p);
+                        } else if pst == CLAIM_FULL {
+                            ch.overflow.push(search.pair(gv, p));
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn compute_with_chunk(m: &model.Module, chunk_size: usize) -> Liveness {
+    let num_blks = m.blk_tkind.len();
+    let num_vals = m.val_ty.len();
+    let _ = col.ids(num_blks);
+    let _ = col.ids(num_vals);
+    let mut blk_func = col.filled(num_blks, model.NONE);
+    let mut blk_reach = col.filled(num_blks, false);
+    let mut val_func = col.filled(num_vals, model.NONE);
+    let mut val_def_blk = col.filled(num_vals, model.NONE);
+    if num_blks == 0 {
+        return Liveness.{
+            num_blks: 0,
+            num_vals: num_vals,
+            blk_func: blk_func,
+            blk_reach: blk_reach,
+            pred_off: col.filled(1, 0u32),
+            pred_blk: vec.Vec::<u32>.new(),
+            val_func: val_func,
+            val_def_blk: val_def_blk,
+            live_in_off: col.filled(1, 0u32),
+            live_in_blk: vec.Vec::<u32>.new(),
+            live_in_val: vec.Vec::<u32>.new(),
+            live_out_off: col.filled(1, 0u32),
+            live_out_blk: vec.Vec::<u32>.new(),
+            live_out_val: vec.Vec::<u32>.new(),
+        };
+    }
+
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let nv = m.fn_val_n.as_slice()[f] as usize;
+        let reach = canon.reached(m, blo, nb);
+        let rs = reach.as_slice();
+        let bfs = blk_func.as_mut_slice();
+        let brs = blk_reach.as_mut_slice();
+        for lb in 0..nb {
+            let gb = blo + lb;
+            bfs[gb] = f as% u32;
+            brs[gb] = rs[lb];
+        }
+        let vfs = val_func.as_mut_slice();
+        for lv in 0..nv {
+            vfs[vlo + lv] = f as% u32;
+        }
+    }
+
+    {
+        let dbs = val_def_blk.as_mut_slice();
+        for gb in 0..num_blks {
+            if !blk_reach.as_slice()[gb] { continue; }
+            let f = blk_func.as_slice()[gb];
+            if f == model.NONE { continue; }
+            let vlo = m.fn_val_lo.as_slice()[f as usize] as usize;
+            let nv = m.fn_val_n.as_slice()[f as usize] as usize;
+            let pv = m.blk_val_lo.as_slice()[gb] as usize;
+            let pn = m.blk_param_n.as_slice()[gb] as usize;
+            let gbu = gb as% u32;
+            for j in 0..pn {
+                if pv + j < nv { dbs[vlo + pv + j] = gbu; }
+            }
+            let il = m.blk_ins_lo.as_slice()[gb] as usize;
+            let inum = m.blk_ins_n.as_slice()[gb] as usize;
+            for ins in il..il + inum {
+                let r = m.ins_res.as_slice()[ins];
+                if r != model.NONE && (r as usize) < nv {
+                    dbs[vlo + (r as usize)] = gbu;
+                }
+            }
+        }
+    }
+
+    let mut p_chunks = build_pair_chunks(num_blks, chunk_size);
+    collect_pred_chunks(m, blk_func.as_slice(), blk_reach.as_slice(), p_chunks.as_mut_slice());
+    let raw_preds = flatten_pair_chunks(p_chunks.as_slice());
+    let (pred_off, _, pred_blk) = dedup_pairs_csr(num_blks, raw_preds.as_slice());
+
+    let mut u_chunks = build_pair_chunks(num_blks, chunk_size);
+    collect_use_chunks(m, blk_func.as_slice(), blk_reach.as_slice(), val_def_blk.as_slice(), u_chunks.as_mut_slice());
+    let raw_uses = flatten_pair_chunks(u_chunks.as_slice());
+    let mut frontier = dedup_u64(raw_uses.as_slice());
+
+    let mut all_in = vec.Vec::<u64>.new();
+    let mut all_out = vec.Vec::<u64>.new();
+    if frontier.len() > 0 {
+        let mut cap = next_pow2(frontier.len() * 4);
+        let mut visited = alloc_empty_table(cap);
+        while frontier.len() > 0 {
+            let mask = cap - 1;
+            let max_probes = if cap < 256 then cap else 256usize;
+            let mut w_chunks = build_walk_chunks(frontier.len(), chunk_size);
+            walk_frontier_round(
+                frontier.as_slice(),
+                pred_off.as_slice(),
+                pred_blk.as_slice(),
+                val_def_blk.as_slice(),
+                visited.as_slice(),
+                mask,
+                max_probes,
+                w_chunks.as_mut_slice(),
+            );
+            let mut next_frontier = vec.Vec::<u64>.new();
+            for c in 0..w_chunks.len() {
+                let wc = w_chunks.get_ref(c);
+                all_in.extend_from_slice(wc.live_in.as_slice());
+                all_out.extend_from_slice(wc.live_out.as_slice());
+                next_frontier.extend_from_slice(wc.overflow.as_slice());
+            }
+            if next_frontier.len() == 0 { break; }
+            frontier = dedup_u64(next_frontier.as_slice());
+            let mut want = cap * 2;
+            let min_need = (all_in.len() + frontier.len()) * 4;
+            if want < min_need { want = min_need; }
+            cap = next_pow2(want);
+            visited = alloc_empty_table(cap);
+            repopulate_visited(all_in.as_slice(), visited.as_slice(), cap - 1);
+        }
+    }
+
+    let (live_in_off, live_in_blk, live_in_val) = dedup_pairs_csr(num_blks, all_in.as_slice());
+    let (live_out_off, live_out_blk, live_out_val) = dedup_pairs_csr(num_blks, all_out.as_slice());
+
+    return Liveness.{
+        num_blks: num_blks,
+        num_vals: num_vals,
+        blk_func: blk_func,
+        blk_reach: blk_reach,
+        pred_off: pred_off,
+        pred_blk: pred_blk,
+        val_func: val_func,
+        val_def_blk: val_def_blk,
+        live_in_off: live_in_off,
+        live_in_blk: live_in_blk,
+        live_in_val: live_in_val,
+        live_out_off: live_out_off,
+        live_out_blk: live_out_blk,
+        live_out_val: live_out_val,
+    };
+}
+
+pub fn compute(m: &model.Module) -> Liveness {
+    return compute_with_chunk(m, LIVE_DEFAULT_CHUNK);
+}

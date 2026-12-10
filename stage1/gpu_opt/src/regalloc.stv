@@ -1,0 +1,633 @@
+// Parallel interference graph construction and deterministic Jones-Plassmann register
+// allocation over `live.Liveness` and `ir.model.Module`.
+//
+// Interference edges are extracted per reachable block in parallel (CSR adjacency over global
+// values within each register class) and colored via speculative independent-set rounds driven by
+// `prims.xxhash` deterministic priorities, followed by deterministic per-function spill-slot
+// assignment via `prims.seg_scan`.
+import live;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import prims.col;
+import prims.perm;
+import prims.search;
+import prims.seg_reduce;
+import prims.seg_scan;
+import prims.select;
+import prims.sort;
+import std.thread;
+import std.vec;
+
+pub const TARGET_X64: u8 = 0;
+pub const TARGET_A64: u8 = 1;
+
+pub const RC_NONE: u8 = 0;
+pub const RC_GPR: u8 = 1;
+pub const RC_VEC: u8 = 2;
+
+pub const NO_REG: u32 = 0xffff_ffff;
+pub const NO_SPILL: u32 = 0xffff_ffff;
+
+const COLOR_UNCOLORED: u32 = 0xffff_ffff;
+const COLOR_SPILLED: u32 = 0xffff_fffe;
+const COLOR_INACTIVE: u32 = 0xffff_fffd;
+const REG_DEFAULT_CHUNK: usize = 64;
+
+fn clamp_k(k: u32) -> u32 {
+    if k >= COLOR_INACTIVE { return COLOR_INACTIVE - 1; }
+    return k;
+}
+
+pub struct TargetRegs {
+    pub arch: u8,
+    pub gpr_k: u32,
+    pub vec_k: u32,
+}
+
+impl Copy for TargetRegs {}
+
+impl TargetRegs {
+    pub fn x64() -> TargetRegs {
+        return TargetRegs.{ arch: TARGET_X64, gpr_k: 12, vec_k: 14 };
+    }
+
+    pub fn x64_with(gpr_k: u32, vec_k: u32) -> TargetRegs {
+        return TargetRegs.{ arch: TARGET_X64, gpr_k: clamp_k(gpr_k), vec_k: clamp_k(vec_k) };
+    }
+
+    pub fn a64() -> TargetRegs {
+        return TargetRegs.{ arch: TARGET_A64, gpr_k: 14, vec_k: 22 };
+    }
+
+    pub fn a64_with(gpr_k: u32, vec_k: u32) -> TargetRegs {
+        return TargetRegs.{ arch: TARGET_A64, gpr_k: clamp_k(gpr_k), vec_k: clamp_k(vec_k) };
+    }
+
+    pub fn for_module(m: &model.Module) -> TargetRegs {
+        if m.target >= 3 && m.target <= 5 { return TargetRegs.a64(); }
+        return TargetRegs.x64();
+    }
+}
+
+pub struct InterferenceGraph {
+    pub num_vals: usize,
+    pub val_class: vec.Vec<u8>,
+    pub adj_off: vec.Vec<u32>,
+    pub adj_to: vec.Vec<u32>,
+}
+
+impl InterferenceGraph {
+    pub fn neighbors(&self, v: usize) -> &[u32] from self {
+        return live.csr_row(self.adj_off.as_slice(), self.adj_to.as_slice(), v);
+    }
+}
+
+pub struct Allocation {
+    pub num_vals: usize,
+    pub regs: TargetRegs,
+    pub val_class: vec.Vec<u8>,
+    pub reg: vec.Vec<u32>,
+    pub spill_slot: vec.Vec<u32>,
+    pub fn_spills: vec.Vec<u32>,
+    pub rounds: u32,
+}
+
+pub fn classify_type(m: &model.Module, ty: u32, arch: u8) -> u8 {
+    if ty == model.NONE || (ty as usize) >= m.types.len() { return RC_NONE; }
+    let tag = m.types.tag_of(ty);
+    if tag == types.TK_INT || tag == types.TK_BOOL || tag == types.TK_CHAR { return RC_GPR; }
+    if tag == types.TK_REF || tag == types.TK_PTR {
+        if vtypes.is_unsized_pointee(m, m.types.b_of(ty)) { return RC_NONE; }
+        return RC_GPR;
+    }
+    if tag == types.TK_FLOAT {
+        let fmt = m.types.a_of(ty);
+        if arch == TARGET_X64 && (fmt == vtypes.F16 || fmt == vtypes.BF16) { return RC_GPR; }
+        return RC_VEC;
+    }
+    if tag == types.TK_VECTOR || tag == types.TK_MASK { return RC_VEC; }
+    return RC_NONE;
+}
+
+struct EdgeChunk {
+    pub lo: usize,
+    pub hi: usize,
+    pub edges: vec.Vec<u64>,
+}
+
+struct IndepChunk {
+    pub lo: usize,
+    pub hi: usize,
+    pub flags: vec.Vec<bool>,
+}
+
+struct ColorChunk {
+    pub lo: usize,
+    pub hi: usize,
+    pub colors: vec.Vec<u32>,
+}
+
+fn classify_values(m: &model.Module, val_func: &[u32], arch: u8, dst: &mut [u8]) {
+    thread.par_for_mut(dst, fn(gv: usize, out: &mut u8) {
+        if val_func[gv] != model.NONE {
+            *out = classify_type(m, m.val_ty.as_slice()[gv], arch);
+        }
+    });
+}
+
+pub fn insert_sorted(set: &mut vec.Vec<u32>, v: u32) {
+    let k = search.lower_bound(set.as_slice(), v);
+    let n = set.len();
+    if k < n && set.as_slice()[k] == v { return; }
+    set.push(0);
+    let s = set.as_mut_slice();
+    let mut i = n;
+    while i > k {
+        s[i] = s[i - 1];
+        i = i - 1;
+    }
+    s[k] = v;
+}
+
+pub fn remove_sorted(set: &mut vec.Vec<u32>, v: u32) {
+    let k = search.lower_bound(set.as_slice(), v);
+    let n = set.len();
+    if k >= n || set.as_slice()[k] != v { return; }
+    {
+        let s = set.as_mut_slice();
+        for i in k..n - 1 {
+            s[i] = s[i + 1];
+        }
+    }
+    set.truncate(n - 1);
+}
+
+fn add_opnd_live(m: &model.Module, o: usize, vlo: u32, nv: u32, val_class: &[u8], cur_live: &mut vec.Vec<u32>) {
+    if m.opnd_kind.as_slice()[o] != model.O_VALUE { return; }
+    let lv = m.opnd_id.as_slice()[o];
+    if lv >= nv { return; }
+    let gv = vlo + lv;
+    if val_class[gv as usize] != RC_NONE {
+        insert_sorted(cur_live, gv);
+    }
+}
+
+fn emit_clique_edges(v: u32, vc: u8, live_set: &[u32], val_class: &[u8], out: &mut vec.Vec<u64>) {
+    for i in 0..live_set.len() {
+        let u = live_set[i];
+        if u != v && val_class[u as usize] == vc {
+            out.push(search.pair(v, u));
+            out.push(search.pair(u, v));
+        }
+    }
+}
+
+fn collect_edge_chunks(m: &model.Module, lv: &live.Liveness, val_class: &[u8], chunks: &mut [EdgeChunk]) {
+    thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut EdgeChunk) {
+        let mut cur_live = vec.Vec::<u32>.new();
+        for gb in ch.lo..ch.hi {
+            if !lv.blk_reach.as_slice()[gb] { continue; }
+            let f = lv.blk_func.as_slice()[gb];
+            if f == model.NONE { continue; }
+            let vlo = m.fn_val_lo.as_slice()[f as usize];
+            let nv = m.fn_val_n.as_slice()[f as usize];
+            cur_live.clear();
+            let lout = lv.live_out_of(gb);
+            for k in 0..lout.len() {
+                let u = lout[k];
+                if val_class[u as usize] != RC_NONE { cur_live.push(u); }
+            }
+            let top = m.blk_topnd.as_slice()[gb];
+            if top != model.NONE {
+                add_opnd_live(m, top as usize, vlo, nv, val_class, &mut cur_live);
+            }
+            let tl = m.blk_tgt_lo.as_slice()[gb] as usize;
+            let tn = m.blk_tgt_n.as_slice()[gb] as usize;
+            for t in tl..tl + tn {
+                let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+                let on = m.tgt_opnd_n.as_slice()[t] as usize;
+                for o in ol..ol + on {
+                    add_opnd_live(m, o, vlo, nv, val_class, &mut cur_live);
+                }
+            }
+            let il = m.blk_ins_lo.as_slice()[gb] as usize;
+            let inum = m.blk_ins_n.as_slice()[gb] as usize;
+            let mut k = inum;
+            while k > 0 {
+                k = k - 1;
+                let ins = il + k;
+                let res = m.ins_res.as_slice()[ins];
+                if res != model.NONE && res < nv {
+                    let gr = vlo + res;
+                    let rc = val_class[gr as usize];
+                    if rc != RC_NONE {
+                        emit_clique_edges(gr, rc, cur_live.as_slice(), val_class, &mut ch.edges);
+                        remove_sorted(&mut cur_live, gr);
+                    }
+                }
+                let ol = m.ins_opnd_lo.as_slice()[ins] as usize;
+                let on = m.ins_opnd_n.as_slice()[ins] as usize;
+                for o in ol..ol + on {
+                    add_opnd_live(m, o, vlo, nv, val_class, &mut cur_live);
+                }
+            }
+            let pv = m.blk_val_lo.as_slice()[gb];
+            let pn = m.blk_param_n.as_slice()[gb];
+            for j in 0..pn {
+                if pv < nv && j < nv - pv { remove_sorted(&mut cur_live, vlo + pv + j); }
+            }
+            for j in 0..pn {
+                if pv >= nv || j >= nv - pv { continue; }
+                let gp = vlo + pv + j;
+                let pc = val_class[gp as usize];
+                if pc == RC_NONE { continue; }
+                emit_clique_edges(gp, pc, cur_live.as_slice(), val_class, &mut ch.edges);
+                for j2 in j + 1..pn {
+                    if j2 >= nv - pv { continue; }
+                    let gq = vlo + pv + j2;
+                    if val_class[gq as usize] == pc && gp != gq {
+                        ch.edges.push(search.pair(gp, gq));
+                        ch.edges.push(search.pair(gq, gp));
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn build_interference_with_chunk(m: &model.Module, lv: &live.Liveness, arch: u8, chunk_size: usize) -> InterferenceGraph {
+    let nv = lv.num_vals;
+    let mut val_class = col.filled(nv, RC_NONE);
+    if nv == 0 {
+        return InterferenceGraph.{
+            num_vals: 0,
+            val_class: val_class,
+            adj_off: col.filled(1, 0u32),
+            adj_to: vec.Vec::<u32>.new(),
+        };
+    }
+    classify_values(m, lv.val_func.as_slice(), arch, val_class.as_mut_slice());
+    let ranges = live.make_chunks(lv.num_blks, chunk_size);
+    let mut chunks = vec.Vec::<EdgeChunk>.with_capacity(ranges.len());
+    for i in 0..ranges.len() {
+        let r = ranges.as_slice()[i];
+        chunks.push(EdgeChunk.{ lo: r.lo, hi: r.hi, edges: vec.Vec::<u64>.new() });
+    }
+    collect_edge_chunks(m, lv, val_class.as_slice(), chunks.as_mut_slice());
+    let mut total: usize = 0;
+    for i in 0..chunks.len() {
+        total = total + chunks.get_ref(i).edges.len();
+    }
+    let mut raw_edges = vec.Vec::<u64>.with_capacity(total);
+    for i in 0..chunks.len() {
+        raw_edges.extend_from_slice(chunks.get_ref(i).edges.as_slice());
+    }
+    let (adj_off, _, adj_to) = live.dedup_pairs_csr(nv, raw_edges.as_slice());
+    return InterferenceGraph.{
+        num_vals: nv,
+        val_class: val_class,
+        adj_off: adj_off,
+        adj_to: adj_to,
+    };
+}
+
+pub fn build_interference(m: &model.Module, lv: &live.Liveness, arch: u8) -> InterferenceGraph {
+    return build_interference_with_chunk(m, lv, arch, REG_DEFAULT_CHUNK);
+}
+
+fn hash_values(val_f: &[u32], val_lv: &[u32], hashes: &mut [u32]) {
+    thread.par_for_mut(hashes, fn(gv: usize, dst: &mut u32) {
+        *dst = live.hash_u64(search.pair(val_lv[gv], val_f[gv]), 0);
+    });
+}
+
+// Strict rank of every global value by `(xxhash32(func_id_le || local_val_id_le), func_id, local_val_id)`.
+fn compute_priorities(m: &model.Module, lv: &live.Liveness) -> vec.Vec<u32> {
+    let nv = lv.num_vals;
+    if nv == 0 { return vec.Vec::<u32>.new(); }
+    let mut val_lv = col.filled(nv, 0u32);
+    let mut val_f = col.filled(nv, model.NONE);
+    {
+        let lvs = val_lv.as_mut_slice();
+        let vfs = val_f.as_mut_slice();
+        let vf_in = lv.val_func.as_slice();
+        let vlo_in = m.fn_val_lo.as_slice();
+        for gv in 0..nv {
+            let f = vf_in[gv];
+            if f != model.NONE {
+                vfs[gv] = f;
+                lvs[gv] = (gv as% u32) - vlo_in[f as usize];
+            } else {
+                lvs[gv] = gv as% u32;
+            }
+        }
+    }
+    let mut hashes = col.filled(nv, 0u32);
+    hash_values(val_f.as_slice(), val_lv.as_slice(), hashes.as_mut_slice());
+    let p1 = sort.sort_perm(val_lv.as_slice());
+    let f1 = perm.gather(val_f.as_slice(), p1.as_slice());
+    let p2 = sort.sort_perm(f1.as_slice());
+    let ord_fl = perm.gather(p1.as_slice(), p2.as_slice());
+    let h2 = perm.gather(hashes.as_slice(), ord_fl.as_slice());
+    let p3 = sort.sort_perm(h2.as_slice());
+    let ord = perm.gather(ord_fl.as_slice(), p3.as_slice());
+    return perm.invert(ord.as_slice());
+}
+
+fn select_indep_chunks(
+    uncolored: &[u32],
+    adj_off: &[u32],
+    adj_to: &[u32],
+    prio: &[u32],
+    color: &[u32],
+    chunks: &mut [IndepChunk],
+) {
+    thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut IndepChunk) {
+        for idx in ch.lo..ch.hi {
+            let u = uncolored[idx] as usize;
+            let pu = prio[u];
+            let ea = adj_off[u] as usize;
+            let eb = adj_off[u + 1] as usize;
+            let mut is_max = true;
+            for e in ea..eb {
+                let w = adj_to[e] as usize;
+                if color[w] == COLOR_UNCOLORED && prio[w] > pu {
+                    is_max = false;
+                    break;
+                }
+            }
+            ch.flags.push(is_max);
+        }
+    });
+}
+
+fn pick_color(u: u32, k_in: u32, adj_off: &[u32], adj_to: &[u32], color: &[u32], scratch: &mut vec.Vec<u64>) -> u32 {
+    let k = clamp_k(k_in);
+    if k == 0 { return COLOR_SPILLED; }
+    let ea = adj_off[u as usize] as usize;
+    let eb = adj_off[u as usize + 1] as usize;
+    let bound = (eb - ea) + 1;
+    let limit = if (k as usize) < bound then (k as usize) else bound;
+    let limit_u = limit as% u32;
+    if limit <= 64 {
+        let mut used: u64 = 0;
+        for e in ea..eb {
+            let cw = color[adj_to[e] as usize];
+            if cw < limit_u { used = used | (1u64 << (cw as u64)); }
+        }
+        let mask = if limit == 64 then 0xffff_ffff_ffff_ffff else (1u64 << (limit as u64)) - 1;
+        let avail = (~used) & mask;
+        if avail == 0 { return COLOR_SPILLED; }
+        return avail.ctz() as% u32;
+    }
+    let words = (limit + 63) / 64;
+    scratch.clear();
+    for _ in 0..words {
+        scratch.push(0);
+    }
+    let sw = scratch.as_mut_slice();
+    for e in ea..eb {
+        let cw = color[adj_to[e] as usize];
+        if cw < limit_u {
+            let wi = (cw as usize) / 64;
+            let bi = (cw as u64) % 64;
+            sw[wi] = sw[wi] | (1u64 << bi);
+        }
+    }
+    for wi in 0..words {
+        let rem = limit - wi * 64;
+        let mask = if rem >= 64 then 0xffff_ffff_ffff_ffff else (1u64 << (rem as u64)) - 1;
+        let avail = (~sw[wi]) & mask;
+        if avail != 0 { return ((wi * 64) as% u32) + (avail.ctz() as% u32); }
+    }
+    return COLOR_SPILLED;
+}
+
+fn assign_color_chunks(
+    batch: &[u32],
+    val_class: &[u8],
+    regs: TargetRegs,
+    adj_off: &[u32],
+    adj_to: &[u32],
+    color: &[u32],
+    chunks: &mut [ColorChunk],
+) {
+    thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut ColorChunk) {
+        let mut scratch = vec.Vec::<u64>.new();
+        for idx in ch.lo..ch.hi {
+            let u = batch[idx];
+            let cls = val_class[u as usize];
+            let k = if cls == RC_GPR then regs.gpr_k else regs.vec_k;
+            ch.colors.push(pick_color(u, k, adj_off, adj_to, color, &mut scratch));
+        }
+    });
+}
+
+pub fn color_graph_with_chunk(m: &model.Module, lv: &live.Liveness, ig: &InterferenceGraph, regs: TargetRegs, chunk_size: usize) -> Allocation {
+    let eff_regs = TargetRegs.{
+        arch: regs.arch,
+        gpr_k: clamp_k(regs.gpr_k),
+        vec_k: clamp_k(regs.vec_k),
+    };
+    let nv = ig.num_vals;
+    let nf = m.fns();
+    let mut val_class = vec.Vec::<u8>.with_capacity(nv);
+    val_class.extend_from_slice(ig.val_class.as_slice());
+    if nv == 0 {
+        return Allocation.{
+            num_vals: 0,
+            regs: eff_regs,
+            val_class: val_class,
+            reg: vec.Vec::<u32>.new(),
+            spill_slot: vec.Vec::<u32>.new(),
+            fn_spills: col.filled(nf, 0u32),
+            rounds: 0,
+        };
+    }
+
+    let mut color = col.filled(nv, COLOR_INACTIVE);
+    let mut uncolored = vec.Vec::<u32>.new();
+    {
+        let cs = color.as_mut_slice();
+        let vc = val_class.as_slice();
+        let db = lv.val_def_blk.as_slice();
+        for gv in 0..nv {
+            if vc[gv] != RC_NONE && db[gv] != model.NONE {
+                cs[gv] = COLOR_UNCOLORED;
+                uncolored.push(gv as% u32);
+            }
+        }
+    }
+
+    let prio = compute_priorities(m, lv);
+    let mut rounds: u32 = 0;
+    while uncolored.len() > 0 {
+        rounds = rounds + 1;
+        let un_n = uncolored.len();
+        let ranges = live.make_chunks(un_n, chunk_size);
+        let mut ichunks = vec.Vec::<IndepChunk>.with_capacity(ranges.len());
+        for i in 0..ranges.len() {
+            let r = ranges.as_slice()[i];
+            ichunks.push(IndepChunk.{ lo: r.lo, hi: r.hi, flags: vec.Vec::<bool>.new() });
+        }
+        select_indep_chunks(
+            uncolored.as_slice(),
+            ig.adj_off.as_slice(),
+            ig.adj_to.as_slice(),
+            prio.as_slice(),
+            color.as_slice(),
+            ichunks.as_mut_slice(),
+        );
+        let mut is_indep = vec.Vec::<bool>.with_capacity(un_n);
+        let mut keep_rem = vec.Vec::<bool>.with_capacity(un_n);
+        for c in 0..ichunks.len() {
+            let fs = ichunks.get_ref(c).flags.as_slice();
+            for j in 0..fs.len() {
+                let f = fs[j];
+                is_indep.push(f);
+                keep_rem.push(!f);
+            }
+        }
+        let batch = select.select(uncolored.as_slice(), is_indep.as_slice());
+        uncolored = select.select(uncolored.as_slice(), keep_rem.as_slice());
+
+        let bn = batch.len();
+        let branges = live.make_chunks(bn, chunk_size);
+        let mut cchunks = vec.Vec::<ColorChunk>.with_capacity(branges.len());
+        for i in 0..branges.len() {
+            let r = branges.as_slice()[i];
+            cchunks.push(ColorChunk.{ lo: r.lo, hi: r.hi, colors: vec.Vec::<u32>.new() });
+        }
+        assign_color_chunks(
+            batch.as_slice(),
+            val_class.as_slice(),
+            eff_regs,
+            ig.adj_off.as_slice(),
+            ig.adj_to.as_slice(),
+            color.as_slice(),
+            cchunks.as_mut_slice(),
+        );
+        let mut batch_colors = vec.Vec::<u32>.with_capacity(bn);
+        for c in 0..cchunks.len() {
+            batch_colors.extend_from_slice(cchunks.get_ref(c).colors.as_slice());
+        }
+        perm.scatter(color.as_mut_slice(), batch.as_slice(), batch_colors.as_slice());
+    }
+
+    let mut reg = col.filled(nv, NO_REG);
+    let mut spilled_flag = col.filled(nv, 0u32);
+    let mut seg_ids = col.filled(nv, 0u32);
+    {
+        let cs = color.as_slice();
+        let rs = reg.as_mut_slice();
+        let sfs = spilled_flag.as_mut_slice();
+        let sgs = seg_ids.as_mut_slice();
+        let vfs = lv.val_func.as_slice();
+        for gv in 0..nv {
+            let c = cs[gv];
+            if c < COLOR_INACTIVE {
+                rs[gv] = c;
+            } else if c == COLOR_SPILLED {
+                sfs[gv] = 1;
+            }
+            let vf = vfs[gv];
+            sgs[gv] = if vf != model.NONE then vf else 0u32;
+        }
+    }
+    let raw_slots = seg_scan.exclusive_by_id(spilled_flag.as_slice(), seg_ids.as_slice());
+    let mut spill_slot = col.filled(nv, NO_SPILL);
+    {
+        let sfs = spilled_flag.as_slice();
+        let rsl = raw_slots.as_slice();
+        let sso = spill_slot.as_mut_slice();
+        for gv in 0..nv {
+            if sfs[gv] == 1 { sso[gv] = rsl[gv]; }
+        }
+    }
+    let fn_spills = if nf == 0 then vec.Vec::<u32>.new() else seg_reduce.sum_by_id(nf, spilled_flag.as_slice(), seg_ids.as_slice());
+    return Allocation.{
+        num_vals: nv,
+        regs: eff_regs,
+        val_class: val_class,
+        reg: reg,
+        spill_slot: spill_slot,
+        fn_spills: fn_spills,
+        rounds: rounds,
+    };
+}
+
+pub fn color_graph(m: &model.Module, lv: &live.Liveness, ig: &InterferenceGraph, regs: TargetRegs) -> Allocation {
+    return color_graph_with_chunk(m, lv, ig, regs, REG_DEFAULT_CHUNK);
+}
+
+pub fn allocate_with_chunk(m: &model.Module, lv: &live.Liveness, regs: TargetRegs, chunk_size: usize) -> Allocation {
+    let ig = build_interference_with_chunk(m, lv, regs.arch, chunk_size);
+    return color_graph_with_chunk(m, lv, &ig, regs, chunk_size);
+}
+
+pub fn allocate(m: &model.Module, lv: &live.Liveness, regs: TargetRegs) -> Allocation {
+    return allocate_with_chunk(m, lv, regs, REG_DEFAULT_CHUNK);
+}
+
+fn live_slice_valid(vals: &[u32], vc: &[u8], reg: &[u32], spill: &[u32], vf: &[u32]) -> bool {
+    for i in 0..vals.len() {
+        let u = vals[i] as usize;
+        for j in i + 1..vals.len() {
+            let v = vals[j] as usize;
+            if u == v { return false; }
+            if reg[u] != NO_REG && reg[v] != NO_REG && vc[u] == vc[v] && reg[u] == reg[v] {
+                return false;
+            }
+            if spill[u] != NO_SPILL && spill[v] != NO_SPILL && vf[u] == vf[v] && spill[u] == spill[v] {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+pub fn verify_allocation(m: &model.Module, lv: &live.Liveness, ig: &InterferenceGraph, alloc: &Allocation) -> bool {
+    let nv = ig.num_vals;
+    if alloc.num_vals != nv || alloc.reg.len() != nv || alloc.spill_slot.len() != nv || alloc.val_class.len() != nv {
+        return false;
+    }
+    if alloc.fn_spills.len() != m.fns() { return false; }
+    let vc = ig.val_class.as_slice();
+    let reg = alloc.reg.as_slice();
+    let spill = alloc.spill_slot.as_slice();
+    let db = lv.val_def_blk.as_slice();
+    let vf = lv.val_func.as_slice();
+    let fsp = alloc.fn_spills.as_slice();
+    for u in 0..nv {
+        let c = vc[u];
+        if c == RC_NONE || db[u] == model.NONE {
+            if reg[u] != NO_REG || spill[u] != NO_SPILL { return false; }
+            continue;
+        }
+        let k = clamp_k(if c == RC_GPR then alloc.regs.gpr_k else alloc.regs.vec_k);
+        if reg[u] != NO_REG {
+            if reg[u] >= k || spill[u] != NO_SPILL { return false; }
+        } else {
+            let f = vf[u] as usize;
+            if f >= fsp.len() || spill[u] == NO_SPILL || spill[u] >= fsp[f] { return false; }
+        }
+        let nbrs = ig.neighbors(u);
+        for e in 0..nbrs.len() {
+            let v = nbrs[e] as usize;
+            if v == u { return false; }
+            if reg[u] != NO_REG && reg[v] != NO_REG && vc[u] == vc[v] && reg[u] == reg[v] {
+                return false;
+            }
+            if spill[u] != NO_SPILL && spill[v] != NO_SPILL && vf[u] == vf[v] && spill[u] == spill[v] {
+                return false;
+            }
+        }
+    }
+    for gb in 0..lv.num_blks {
+        if !lv.blk_reach.as_slice()[gb] { continue; }
+        if !live_slice_valid(lv.live_in_of(gb), vc, reg, spill, vf) { return false; }
+        if !live_slice_valid(lv.live_out_of(gb), vc, reg, spill, vf) { return false; }
+    }
+    return true;
+}
