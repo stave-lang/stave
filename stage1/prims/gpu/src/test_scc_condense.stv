@@ -42,7 +42,8 @@ fn tarjan_scc(n: usize, lo: &[u32], to: &[u32]) -> (vec.Vec<u32>, usize) {
             if ei < end {
                 dfs_edge.as_mut_slice()[depth] = ei + 1;
                 let w = to[ei] as usize;
-                if index.as_slice()[w] == idx.NONE {
+                let iw = index.as_slice()[w];
+                if iw == idx.NONE {
                     index.as_mut_slice()[w] = tick;
                     low.as_mut_slice()[w] = tick;
                     tick = tick + 1;
@@ -51,16 +52,18 @@ fn tarjan_scc(n: usize, lo: &[u32], to: &[u32]) -> (vec.Vec<u32>, usize) {
                     dfs_node.push(w);
                     dfs_edge.push(lo[w] as usize);
                 } else if on_stack.as_slice()[w] {
-                    let iw = index.as_slice()[w];
-                    if iw < low.as_slice()[u] { low.as_mut_slice()[u] = iw; }
+                    let cur_low = low.as_slice()[u];
+                    if iw < cur_low { low.as_mut_slice()[u] = iw; }
                 }
             } else {
                 let _ = dfs_node.pop();
                 let _ = dfs_edge.pop();
                 if dfs_node.len() > 0 {
                     let p = dfs_node.as_slice()[dfs_node.len() - 1];
-                    if low.as_slice()[u] < low.as_slice()[p] {
-                        low.as_mut_slice()[p] = low.as_slice()[u];
+                    let lu = low.as_slice()[u];
+                    let lp = low.as_slice()[p];
+                    if lu < lp {
+                        low.as_mut_slice()[p] = lu;
                     }
                 }
                 if low.as_slice()[u] == index.as_slice()[u] {
@@ -113,10 +116,11 @@ fn check_dag(n: usize, lo: &[u32], to: &[u32], what: &str) {
             debug.assert(d.scc_of.as_slice()[u as usize] == (s as% u32), what);
             if j > 0 { debug.assert(nodes[j - 1] < u, what); }
             let tc = tcomp.as_slice()[u as usize] as usize;
-            if tarjan_to_got.as_slice()[tc] == idx.NONE {
+            let cur_tarjan = tarjan_to_got.as_slice()[tc];
+            if cur_tarjan == idx.NONE {
                 tarjan_to_got.as_mut_slice()[tc] = s as% u32;
             } else {
-                debug.assert(tarjan_to_got.as_slice()[tc] == (s as% u32), what);
+                debug.assert(cur_tarjan == (s as% u32), what);
             }
             for e in (lo[u as usize] as usize)..(lo[(u as usize) + 1] as usize) {
                 if to[e] == u { has_sl = true; }
@@ -186,7 +190,9 @@ fn graph_from_edges(n: usize, edges: &[(u32, u32)]) -> (vec.Vec<u32>, vec.Vec<u3
     let mut deg = vec.Vec::<u32>.with_capacity(n);
     for _ in 0..n { deg.push(0); }
     for i in 0..edges.len() {
-        deg.as_mut_slice()[edges[i].0 as usize] = deg.as_slice()[edges[i].0 as usize] + 1;
+        let u = edges[i].0 as usize;
+        let d = deg.as_slice()[u];
+        deg.as_mut_slice()[u] = d + 1;
     }
     let mut lo = vec.Vec::<u32>.with_capacity(n + 1);
     let mut off: u32 = 0;
@@ -201,8 +207,9 @@ fn graph_from_edges(n: usize, edges: &[(u32, u32)]) -> (vec.Vec<u32>, vec.Vec<u3
     for _ in 0..n { fill.push(0); }
     for i in 0..edges.len() {
         let u = edges[i].0 as usize;
-        let at = (lo.as_slice()[u] + fill.as_slice()[u]) as usize;
-        fill.as_mut_slice()[u] = fill.as_slice()[u] + 1;
+        let fv = fill.as_slice()[u];
+        let at = (lo.as_slice()[u] + fv) as usize;
+        fill.as_mut_slice()[u] = fv + 1;
         to.as_mut_slice()[at] = edges[i].1;
     }
     return (lo, to);
@@ -284,4 +291,27 @@ test fn large_parallel_condensation() {
     }
     let (lo, to) = graph_from_edges(n, edges.as_slice());
     check_dag(n, lo.as_slice(), to.as_slice(), "large parallel condensation");
+}
+
+test fn wide_parallel_waves_and_edges() {
+    // Wide star + fanout/fanin graph hitting >= 2048 branches in color_bfs, trim, retire,
+    // pack_unique_csr, build_reverse, and Kahn level peeling.
+    let fan: usize = 2600;
+    let hub: u32 = 0;
+    let sink: u32 = (fan + 1) as% u32;
+    let mid_base: usize = fan + 2;
+    let n = mid_base + fan;
+    let mut edges = vec.Vec::<(u32, u32)>.with_capacity(fan * 4);
+    for i in 1usize..=fan {
+        let v = i as% u32;
+        edges.push((hub, v));
+        edges.push((v, hub));
+    }
+    for j in 0..fan {
+        let m = (mid_base + j) as% u32;
+        edges.push((hub, m));
+        edges.push((m, sink));
+    }
+    let (lo, to) = graph_from_edges(n, edges.as_slice());
+    check_dag(n, lo.as_slice(), to.as_slice(), "wide parallel waves and edges");
 }

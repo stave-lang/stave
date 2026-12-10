@@ -20,8 +20,8 @@ fn check_row_against_model(br: &bits.BitRows, r: usize, model: &[bool], what: &s
     debug.assert(br.any(r) == (exp_cnt > 0), what);
     debug.assert(br.count(r) == exp_cnt, what);
     match br.next_set(r, 0) {
-        Option.Some(pos) => debug.assert(pos == first_set, what),
-        Option.None => debug.assert(first_set == n, what),
+        Option.Some(pos) => { debug.assert(pos == first_set, what); }
+        Option.None => { debug.assert(first_set == n, what); }
     }
     let mems = br.members(r);
     debug.assert(mems.len() == exp_cnt, what);
@@ -167,16 +167,23 @@ test fn wide_parallel_rows() {
     let exp = [0u32, 65536, (nb - 1) as% u32];
     debug.assert(mems.as_slice().eq(&exp), "wide members");
 
+    debug.assert(!br.or_row(0, 0) && !br.and_row(0, 0), "wide self or and and unchanged");
+    debug.assert(br.next_set(1, nb - 1).unwrap() == nb - 1, "wide next_set at exact last bit");
+    br.clear(1, nb - 1);
+    debug.assert(br.next_set(1, 65537).is_none(), "wide next_set none across >= 2048 words");
+
     br.copy_row(2, 0);
     debug.assert(br.same_rows(2, 0), "wide copy_row");
-    debug.assert(!br.or_row(2, 1), "wide or subset unchanged");
+    debug.assert(br.or_row(2, 1) == false, "wide or subset unchanged");
     debug.assert(br.and_row(2, 1), "wide and narrows");
     debug.assert(br.same_rows(2, 1), "wide and equals row 1");
     debug.assert(br.andnot_row(0, 1), "wide andnot removes row 1");
-    debug.assert(br.count(0) == nb - 3, "wide andnot count");
+    debug.assert(br.count(0) == nb - 2, "wide andnot count");
     debug.assert(br.and_row(2, 0), "wide disjoint rows intersection clears row 2");
     debug.assert(!br.and_row(2, 0), "wide empty row and_row stays unchanged");
     debug.assert(br.count(2) == 0 && !br.any(2), "wide disjoint intersection empty");
+    br.clear_row(1);
+    debug.assert(!br.any(1) && br.count(1) == 0 && br.next_set(1, 0).is_none(), "wide clear_row empties and next_set is None");
     debug.assert(br.andnot_row(0, 0), "wide self andnot clears");
     debug.assert(br.count(0) == 0, "wide cleared empty");
 }

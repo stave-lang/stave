@@ -130,6 +130,22 @@ test fn helpers_roundtrip() {
         if i > 0 && fl.as_slice()[i] { cur_id = cur_id + 1; }
         debug.assert(sids.as_slice()[i] == cur_id, "par seg_ids_from_flags");
     }
+    // Parallel head_flags_from_offsets with m >= 2048 rows (mix of empty and non-empty rows).
+    let rows: usize = 4097;
+    let mut roffs = vec.Vec::<u32>.with_capacity(rows + 1);
+    let mut exp_ro = vec.Vec::<bool>.new();
+    let mut cur_off: u32 = 0;
+    roffs.push(0);
+    for s in 0..rows {
+        let len = s % 4;
+        for j in 0..len {
+            exp_ro.push(j == 0);
+        }
+        cur_off = cur_off + (len as% u32);
+        roffs.push(cur_off);
+    }
+    let got_ro = seg_scan.head_flags_from_offsets(roffs.as_slice());
+    debug.assert(got_ro.as_slice().eq(exp_ro.as_slice()), "par head_flags_from_offsets");
 }
 
 test fn limit_values() {

@@ -143,8 +143,10 @@ fn ref_by_id<T: word.Word + BitOr + Copy>(num_segs: usize, xs: &[T], vals: &[u32
 
     for i in 0..xs.len() {
         let s = seg_ids[i] as usize;
-        exp_sum.as_mut_slice()[s] = exp_sum.as_slice()[s].plus(xs[i]);
-        exp_or.as_mut_slice()[s] = exp_or.as_slice()[s] | xs[i];
+        let prev_sum = exp_sum.as_slice()[s];
+        exp_sum.as_mut_slice()[s] = prev_sum.plus(xs[i]);
+        let prev_or = exp_or.as_slice()[s];
+        exp_or.as_mut_slice()[s] = prev_or | xs[i];
         let cur_min = exp_amin.as_slice()[s];
         if cur_min == idx.NONE || xs[i].less(xs[cur_min as usize]) {
             exp_amin.as_mut_slice()[s] = i as% u32;
@@ -233,7 +235,7 @@ test fn permutation_invariance_by_id() {
 
 test fn random_reductions() {
     let mut r = test_util.Rng.new(0x5e6e_d001_0001_0002);
-    let par_n = [0usize, 1, 31, 32, 33, 1024, 4096, 4097];
+    let par_n = [0usize, 1, 31, 32, 33, 1024, 2047, 2048, 4096, 4097];
     for si in 0..par_n.len() {
         let n = par_n[si];
         let xs = test_util.keys_u32(&mut r, n, 200);
