@@ -1,0 +1,960 @@
+// Scalar casts, constant cast folding, integer range/clamp helpers, and half-float conversions.
+import abi;
+import asm;
+import cg;
+import inst;
+import be.layout;
+import ir.arith;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.vtypes;
+import std.mem;
+import std.vec;
+
+// A scalar operand or cast target in a live register.
+pub enum Payload {
+    G(asm.Reg),
+    F(asm.VReg, asm.Fp),
+}
+
+impl Copy for Payload {}
+
+pub fn is_op(op: u16) -> bool {
+    return op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_SAT || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_TRY;
+}
+
+// IEEE-754 half-precision (`f16` or `bf16`) round-to-nearest-even from `f64`.
+fn f64_to_small(x: f64, is_bf16: bool) -> u64 {
+    let b = mem.f64_bits(x);
+    let sign = (b >> 63) & 1;
+    let abs = b & 0x7fff_ffff_ffff_ffffu64;
+    let exp64 = (abs >> 52) as% i32;
+    let frac = abs & 0x000f_ffff_ffff_ffffu64;
+    let inf_code: u64 = if is_bf16 then 0x7f80u64 else 0x7c00u64;
+    let qnan_code: u64 = if is_bf16 then 0x7fc0u64 else 0x7e00u64;
+    if exp64 == 0x7ff {
+        return (sign << 15) | (if frac != 0 then qnan_code else inf_code);
+    }
+    if exp64 == 0 { return sign << 15; }
+    let e = exp64 - 1023;
+    let mbits: i32 = if is_bf16 then 7 else 10;
+    let bias: i32 = if is_bf16 then 127 else 15;
+    let min_norm: i32 = 1 - bias;
+    let sig53: u64 = (1u64 << 52) | frac;
+    if e >= min_norm {
+        let shift = (52 - mbits) as% u64;
+        let mut m = sig53 >> shift;
+        let rem = sig53 & ((1u64 << shift) - 1);
+        let half = 1u64 << (shift - 1);
+        if rem > half || (rem == half && (m & 1) != 0) { m = m + 1; }
+        let mut eo = e;
+        if m >= (1u64 << ((mbits + 1) as% u64)) {
+            m = m >> 1;
+            eo = eo + 1;
+        }
+        if eo > bias { return (sign << 15) | inf_code; }
+        let efield = (eo + bias) as% u64;
+        let mfield = m & ((1u64 << (mbits as% u64)) - 1);
+        return (sign << 15) | (efield << (mbits as% u64)) | mfield;
+    }
+    let shift_i = (52 - mbits) + (min_norm - e);
+    if shift_i > 53 { return sign << 15; }
+    if shift_i == 53 { return (sign << 15) | (if frac != 0 then 1u64 else 0u64); }
+    let shift = shift_i as% u64;
+    let mut sub = sig53 >> shift;
+    let rem = sig53 & ((1u64 << shift) - 1);
+    let half = 1u64 << (shift - 1);
+    if rem > half || (rem == half && (sub & 1) != 0) { sub = sub + 1; }
+    return (sign << 15) | sub;
+}
+
+fn const_to_f64(fmt: u32, bits: u64) -> f64 {
+    if fmt == vtypes.F16 { return cg.half_to_f64(bits as% u16, false); }
+    if fmt == vtypes.BF16 { return cg.half_to_f64(bits as% u16, true); }
+    if fmt == vtypes.F32 { return (mem.f32_from_bits(bits as% u32)) as f64; }
+    return mem.f64_from_bits(bits);
+}
+
+fn int_to_bf16_const(neg: bool, lo: u64) -> (u64, bool) {
+    let mag: u64 = if neg then (0u64 -% lo) else lo;
+    if mag == 0 { return (0u64, true); }
+    let mut v = mag;
+    let mut lz: u32 = 0;
+    if (v >> 32) == 0 {
+        lz = lz + 32;
+        v = v << 32;
+    }
+    if (v >> 48) == 0 {
+        lz = lz + 16;
+        v = v << 16;
+    }
+    if (v >> 56) == 0 {
+        lz = lz + 8;
+        v = v << 8;
+    }
+    if (v >> 60) == 0 {
+        lz = lz + 4;
+        v = v << 4;
+    }
+    if (v >> 62) == 0 {
+        lz = lz + 2;
+        v = v << 2;
+    }
+    if (v >> 63) == 0 { lz = lz + 1; }
+    let low = mag <<% (lz as u64);
+    let exact = (low <<% 8) == 0;
+    let rem = low <<% 8;
+    let mut rd = low >> 56;
+    let round_up = rem > 0x8000_0000_0000_0000u64 || (rem == 0x8000_0000_0000_0000u64 && (rd & 1) != 0);
+    let exp_off = (189u64 - (lz as u64)) << 7;
+    rd = rd +% exp_off +% (if round_up then 1u64 else 0u64);
+    if neg { rd = rd | 0x8000u64; }
+    return (rd, exact);
+}
+
+fn float_to_int_sat(x: f64, bits: u8, signed: bool) -> u64 {
+    if x != x { return 0; }
+    let dst = arith.IntTy.new(bits, signed);
+    if signed { return dst.clamp(arith.i128_from_i64(x as| i64)); }
+    return dst.clamp(arith.i128_from_u64(x as| u64));
+}
+
+fn float_to_int_exact(x: f64, bits: u8, signed: bool) -> Option<u64> {
+    if x != x { return Option.None; }
+    let pow63: f64 = 9_223_372_036_854_775_808.0;
+    let pow64: f64 = pow63 * 2.0;
+    if x < -pow63 || x >= pow64 { return Option.None; }
+    let dst = arith.IntTy.new(bits, signed);
+    if x < 0.0 {
+        let iv = x as| i64;
+        if (iv as~ f64) != x { return Option.None; }
+        return dst.fit(arith.i128_from_i64(iv));
+    }
+    let uv = x as| u64;
+    if (uv as~ f64) != x { return Option.None; }
+    return dst.fit(arith.i128_from_u64(uv));
+}
+
+fn convert_int_const(kind: u8, val: arith.I128, to: abi.Sc) -> Option<u64> {
+    match to {
+        abi.Sc.Int.{ bits, signed } => {
+            let dst = arith.IntTy.new(bits, signed);
+            if kind == vtypes.C_EXACT || kind == vtypes.C_TRY { return dst.fit(val); }
+            if kind == vtypes.C_SAT { return Option.Some(dst.clamp(val)); }
+            return Option.Some(dst.wrap(val));
+        }
+        abi.Sc.Ptr => {
+            let u = arith.IntTy.new(64, false);
+            if kind == vtypes.C_SAT { return Option.Some(u.clamp(val)); }
+            if kind == vtypes.C_TRY { return u.fit(val); }
+            return Option.Some(val.lo);
+        }
+        abi.Sc.Bool => {
+            if kind == vtypes.C_SAT { return Option.Some(arith.IntTy.new(1, false).clamp(val)); }
+            if kind == vtypes.C_WRAP || kind == vtypes.C_ROUND { return Option.Some(val.lo & 1); }
+            if val.hi == 0 && val.lo <= 1 { return Option.Some(val.lo); }
+            return Option.None;
+        }
+        abi.Sc.Char => {
+            if kind == vtypes.C_WRAP || kind == vtypes.C_ROUND { return Option.Some(val.lo & 0xffff_ffffu64); }
+            if kind == vtypes.C_SAT { return Option.Some(arith.IntTy.new(32, false).clamp(val)); }
+            if vtypes.is_char(val.hi, val.lo) { return Option.Some(val.lo); }
+            return Option.None;
+        }
+        _ => {}
+    }
+    let neg = arith.i128_is_neg(val);
+    let tf = match to.float_fmt() {
+        Option.Some(f) => f,
+        Option.None => { return Option.None; }
+    };
+    if tf == vtypes.BF16 {
+        let (bits, exact) = int_to_bf16_const(neg, val.lo);
+        if (kind == vtypes.C_EXACT || kind == vtypes.C_TRY) && !exact { return Option.None; }
+        return Option.Some(bits);
+    }
+    if tf == vtypes.F16 {
+        let fv: f64 = if neg then (val.lo as% i64) as~ f64 else val.lo as~ f64;
+        let bits = f64_to_small(fv, false);
+        if kind == vtypes.C_EXACT || kind == vtypes.C_TRY {
+            if (bits & 0x7c00u64) == 0x7c00u64 { return Option.None; }
+            let back = cg.half_to_f64(bits as% u16, false);
+            if back != fv { return Option.None; }
+        }
+        return Option.Some(bits);
+    }
+    if tf == vtypes.F32 {
+        let f32v: f32 = if neg then (val.lo as% i64) as~ f32 else val.lo as~ f32;
+        let bits = (mem.f32_bits(f32v)) as u64;
+        if kind == vtypes.C_EXACT || kind == vtypes.C_TRY {
+            let pow63: f64 = 9_223_372_036_854_775_808.0;
+            let lim: f64 = if neg then pow63 else pow63 * 2.0;
+            let back = f32v as f64;
+            if back >= lim { return Option.None; }
+            if neg {
+                if (back as| i64) != (val.lo as% i64) { return Option.None; }
+            } else {
+                if (back as| u64) != val.lo { return Option.None; }
+            }
+        }
+        return Option.Some(bits);
+    }
+    let f64v: f64 = if neg then (val.lo as% i64) as~ f64 else val.lo as~ f64;
+    let bits = mem.f64_bits(f64v);
+    if kind == vtypes.C_EXACT || kind == vtypes.C_TRY {
+        let pow63: f64 = 9_223_372_036_854_775_808.0;
+        let lim: f64 = if neg then pow63 else pow63 * 2.0;
+        if f64v >= lim { return Option.None; }
+        if neg {
+            if (f64v as| i64) != (val.lo as% i64) { return Option.None; }
+        } else {
+            if (f64v as| u64) != val.lo { return Option.None; }
+        }
+    }
+    return Option.Some(bits);
+}
+
+fn convert_float_const(kind: u8, from_fmt: u32, bits: u64, to: abi.Sc) -> Option<u64> {
+    match to.float_fmt() {
+        Option.Some(tf) => {
+            if from_fmt == tf { return Option.Some(bits); }
+            let x = const_to_f64(from_fmt, bits);
+            if tf == vtypes.F64 { return Option.Some(mem.f64_bits(x)); }
+            if tf == vtypes.F32 {
+                let r = x as~ f32;
+                let rb = (mem.f32_bits(r)) as u64;
+                if (kind == vtypes.C_EXACT || kind == vtypes.C_TRY) && x == x && (r as f64) != x {
+                    return Option.None;
+                }
+                return Option.Some(rb);
+            }
+            let is_bf16 = tf == vtypes.BF16;
+            let rb = f64_to_small(x, is_bf16);
+            if (kind == vtypes.C_EXACT || kind == vtypes.C_TRY) && x == x && cg.half_to_f64(rb as% u16, is_bf16) != x {
+                return Option.None;
+            }
+            return Option.Some(rb);
+        }
+        Option.None => {}
+    }
+    match to {
+        abi.Sc.Int.{ bits: dbits, signed } => {
+            let x = const_to_f64(from_fmt, bits);
+            if kind == vtypes.C_EXACT || kind == vtypes.C_TRY { return float_to_int_exact(x, dbits, signed); }
+            return Option.Some(float_to_int_sat(x, dbits, signed));
+        }
+        _ => { return Option.None; }
+    }
+}
+
+pub fn norm(g: &mut cg.Cg, r: asm.Reg, s: abi.Sc) -> Result<(), cg.Fault> {
+    let bits = s.bits();
+    let signed = s.signed();
+    if bits == 32 && signed { return cg.ck(g.a.sxt(cg.X, r, r, inst.Ext.W)); }
+    if bits == 32 && !signed { return cg.ck(g.a.mov(cg.W, r, r)); }
+    if bits == 16 && signed { return cg.ck(g.a.sxt(cg.X, r, r, inst.Ext.H)); }
+    if bits == 16 && !signed { return cg.ck(g.a.uxt(r, r, inst.Ext.H)); }
+    if bits == 8 && signed { return cg.ck(g.a.sxt(cg.X, r, r, inst.Ext.B)); }
+    if bits == 8 && !signed { return cg.ck(g.a.uxt(r, r, inst.Ext.B)); }
+    if bits == 1 { return cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, r, r, 1)); }
+    return Result.Ok(());
+}
+
+// Traps to `l` unless the exact 64-bit value in `r` fits `s` (8/16/32-bit integer types).
+pub fn range_check(g: &mut cg.Cg, r: asm.Reg, s: abi.Sc, l: asm.Label) -> Result<(), cg.Fault> {
+    let bits = s.bits();
+    let ext = if bits == 8 then inst.Ext.B else if bits == 16 then inst.Ext.H else if bits == 32 then inst.Ext.W else inst.Ext.W;
+    if bits != 8 && bits != 16 && bits != 32 { return Result.Ok(()); }
+    if s.signed() {
+        let t = g.tmp_g()?;
+        cg.ck(g.a.sxt(cg.X, t, r, ext))?;
+        cg.ck(g.a.cmp(cg.X, t, r))?;
+    } else {
+        let mask = (1u64 << (bits as u64)) - 1;
+        cg.ck(g.a.tst_imm(cg.X, r, ~mask))?;
+    }
+    return cg.ck(g.a.b_cond(asm.Cond.Ne, l));
+}
+
+// Clamps the exact 64-bit value in `r` to the range of `to` (`vs`: signedness of value in `r`).
+pub fn clamp(g: &mut cg.Cg, r: asm.Reg, fmin: arith.I128, fmax: arith.I128, vs: bool, to: abi.Sc) -> Result<(), cg.Fault> {
+    let (tmin, tmax) = to.range();
+    if arith.i128_lt(tmax, fmax) {
+        let t = g.tmp_g()?;
+        cg.ck(g.a.mov_imm(cg.X, t, tmax.lo))?;
+        cg.ck(g.a.cmp(cg.X, r, t))?;
+        cg.ck(g.a.csel(cg.X, r, t, r, if vs then asm.Cond.Gt else asm.Cond.Hi))?;
+    }
+    if arith.i128_lt(fmin, tmin) {
+        let t = g.tmp_g()?;
+        cg.ck(g.a.mov_imm(cg.X, t, tmin.lo))?;
+        cg.ck(g.a.cmp(cg.X, r, t))?;
+        cg.ck(g.a.csel(cg.X, r, t, r, asm.Cond.Lt))?;
+    }
+    return Result.Ok(());
+}
+
+// Converts `bf16` bits in low 16 bits of `ra` to `f32` bits in `rd`, canonicalizing NaN (clobbers `x15-x17`).
+pub fn bf16_bits_to_f32(g: &mut cg.Cg, ra: asm.Reg, rd: asm.Reg) -> Result<(), cg.Fault> {
+    cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.W, cg.s15(), ra, 16))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, cg.s16(), cg.s15(), 0x7fff_ffffu64))?;
+    cg.ck(g.a.mov_imm(cg.W, cg.s17(), 0x7f80_0000u64))?;
+    cg.ck(g.a.cmp(cg.W, cg.s16(), cg.s17()))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, cg.s16(), cg.s15(), 0x8000_0000u64))?;
+    cg.ck(g.a.logic_imm(inst.Logic.Orr, cg.W, cg.s16(), cg.s16(), 0x7fc0_0000u64))?;
+    return cg.ck(g.a.csel(cg.W, rd, cg.s16(), cg.s15(), asm.Cond.Hi));
+}
+
+// Widens the 16-bit float in low 16 bits of `ra` to `f32` in `rd` (clobbers `x15-x17`).
+pub fn half_to_f32(g: &mut cg.Cg, ra: asm.Reg, rd: asm.VReg, is_bf16: bool) -> Result<(), cg.Fault> {
+    if is_bf16 {
+        bf16_bits_to_f32(g, ra, cg.s15())?;
+        return cg.ck(g.a.fmov_from_gpr(asm.Fp.S, rd, cg.s15()));
+    }
+    cg.ck(g.a.fmov_from_gpr(asm.Fp.S, rd, ra))?;
+    g.a.fcvt_from_f16(asm.Fp.S, rd, rd);
+    return Result.Ok(());
+}
+
+// Float operand `o` of class `s` in an FP register (`f16` / `bf16` widen exactly to `f32`).
+pub fn float_in(g: &mut cg.Cg, o: cg.Opnd, s: abi.Sc) -> Result<(asm.VReg, asm.Fp), cg.Fault> {
+    match s {
+        abi.Sc.F32 | abi.Sc.F64 => {
+            let r = g.use_f(o, s)?;
+            return Result.Ok((r, s.fp()));
+        }
+        abi.Sc.F16 | abi.Sc.BF16 => {
+            let rd = g.tmp_f()?;
+            let is_bf16 = match s {
+                abi.Sc.BF16 => true,
+                _ => false,
+            };
+            match g.half_bits(o) {
+                Option.Some(bits) => {
+                    let fv = cg.half_to_f64(bits as% u16, is_bf16);
+                    let bits32 = (mem.f32_bits(fv as~ f32)) as u64;
+                    g.mat_f(rd, asm.Fp.S, bits32)?;
+                }
+                Option.None => {
+                    let ra = g.use_g(o)?;
+                    half_to_f32(g, ra, rd, is_bf16)?;
+                }
+            }
+            return Result.Ok((rd, asm.Fp.S));
+        }
+        _ => { return Result.Err(cg.bad("float operand expected")); }
+    }
+}
+
+pub fn fbits(x: f64, fp: asm.Fp) -> u64 {
+    return match fp {
+        asm.Fp.S => (mem.f32_bits(x as~ f32)) as u64,
+        asm.Fp.D => mem.f64_bits(x),
+    };
+}
+
+pub fn check_layout(g: &cg.Cg, t: u32) -> Result<(), cg.Fault> {
+    if abi.lay_ok(&g.cx.layouts, t) { return Result.Ok(()); }
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "layout: ");
+    if (t as usize) < g.cx.layouts.len() {
+        bytes.push_str(&mut msg, layout.error_msg(g.cx.layouts.err(t)));
+    } else {
+        bytes.push_str(&mut msg, "unknown type");
+    }
+    return Result.Err(cg.fault_bytes(cg.FK_UNSUPPORTED, msg));
+}
+
+pub fn option_shape(m: &model.Module, t: u32) -> Option<(u32, u32, u32)> {
+    let n = m.shape_ty.len();
+    for s in 0..n {
+        if m.shape_ty.as_slice()[s] != t { continue; }
+        if m.shape_kind.as_slice()[s] != model.KIND_ENUM { return Option.None; }
+        let vars = m.shape_vars.row(s);
+        if vars.len() != 2 { return Option.None; }
+        let a = m.var_fields.row(vars[0] as usize);
+        let b = m.var_fields.row(vars[1] as usize);
+        if a.len() == 0 && b.len() == 1 { return Option.Some((0u32, 1u32, b[0])); }
+        if a.len() == 1 && b.len() == 0 { return Option.Some((1u32, 0u32, a[0])); }
+        return Option.None;
+    }
+    return Option.None;
+}
+
+pub fn option_layout(g: &cg.Cg, t: u32, some: u32) -> Result<(u32, i64), cg.Fault> {
+    check_layout(g, t)?;
+    let (ok, off, _) = abi.variant_field(&g.cx.layouts, t, some, 0);
+    if !ok { return Result.Err(cg.bad("option payload")); }
+    return Result.Ok((g.cx.layouts.size(t) as% u32, off as% i64));
+}
+
+pub fn fits_check(g: &mut cg.Cg, ok: asm.Reg, ra: asm.Reg, from: abi.Sc, to: abi.Sc) -> Result<(), cg.Fault> {
+    let (fmin, fmax) = from.range();
+    let (tmin, tmax) = to.range();
+    cg.ck(g.a.mov_imm(cg.W, ok, 1))?;
+    if arith.i128_lt(tmax, fmax) {
+        let t = g.tmp_g()?;
+        cg.ck(g.a.mov_imm(cg.X, t, tmax.lo))?;
+        cg.ck(g.a.cmp(cg.X, ra, t))?;
+        cg.ck(g.a.cset(cg.W, ok, if from.signed() then asm.Cond.Le else asm.Cond.Ls))?;
+    }
+    if arith.i128_lt(fmin, tmin) {
+        let t = g.tmp_g()?;
+        cg.ck(g.a.mov_imm(cg.X, t, tmin.lo))?;
+        cg.ck(g.a.cmp(cg.X, ra, t))?;
+        cg.ck(g.a.cset(cg.W, t, asm.Cond.Ge))?;
+        cg.ck(g.a.logic_reg(inst.Logic.And, cg.W, ok, ok, t, inst.Shift.Lsl, 0))?;
+    }
+    return Result.Ok(());
+}
+
+fn fp_eq(a: asm.Fp, b: asm.Fp) -> bool {
+    return match (a, b) {
+        (asm.Fp.S, asm.Fp.S) => true,
+        (asm.Fp.D, asm.Fp.D) => true,
+        _ => false,
+    };
+}
+
+fn i128_to_f64_bound(v: arith.I128) -> f64 {
+    if arith.i128_is_neg(v) { return (v.lo as% i64) as~ f64; }
+    return v.lo as~ f64;
+}
+
+pub fn float_to_int(g: &mut cg.Cg, kind: u8, fx: asm.VReg, fp: asm.Fp, rd: asm.Reg, to: abi.Sc) -> Result<Option<asm.Reg>, cg.Fault> {
+    if kind == vtypes.C_TRY {
+        let t1 = g.tmp_f()?;
+        g.a.fp_un(inst.FpUn.RintZ, fp, t1, fx);
+        g.a.fcmp(fp, t1, fx);
+        let ok = g.tmp_g()?;
+        cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq))?;
+        let (tmin, tmax) = to.range();
+        let c2 = g.tmp_g()?;
+        g.mat_f(t1, fp, fbits(i128_to_f64_bound(tmin), fp))?;
+        g.a.fcmp(fp, fx, t1);
+        cg.ck(g.a.cset(cg.W, c2, asm.Cond.Ge))?;
+        cg.ck(g.a.logic_reg(inst.Logic.And, cg.W, ok, ok, c2, inst.Shift.Lsl, 0))?;
+        let upper_f: f64 = if tmax.lo == 0xffff_ffff_ffff_ffffu64 then 9_223_372_036_854_775_808.0 * 2.0 else (tmax.lo + 1) as~ f64;
+        g.mat_f(t1, fp, fbits(upper_f, fp))?;
+        g.a.fcmp(fp, fx, t1);
+        cg.ck(g.a.cset(cg.W, c2, asm.Cond.Mi))?;
+        cg.ck(g.a.logic_reg(inst.Logic.And, cg.W, ok, ok, c2, inst.Shift.Lsl, 0))?;
+        if to.signed() {
+            cg.ck(g.a.fcvtzs(cg.X, rd, fp, fx))?;
+        } else {
+            cg.ck(g.a.fcvtzu(cg.X, rd, fp, fx))?;
+        }
+        return Result.Ok(Option.Some(ok));
+    }
+    let bits = to.bits();
+    let signed = to.signed();
+    if bits == 64 && signed {
+        cg.ck(g.a.fcvtzs(cg.X, rd, fp, fx))?;
+    } else if bits == 64 && !signed {
+        cg.ck(g.a.fcvtzu(cg.X, rd, fp, fx))?;
+    } else if bits == 32 && signed {
+        cg.ck(g.a.fcvtzs(cg.W, rd, fp, fx))?;
+        cg.ck(g.a.sxt(cg.X, rd, rd, inst.Ext.W))?;
+    } else if bits == 32 && !signed {
+        cg.ck(g.a.fcvtzu(cg.W, rd, fp, fx))?;
+    } else if signed {
+        cg.ck(g.a.fcvtzs(cg.W, rd, fp, fx))?;
+        cg.ck(g.a.sxt(cg.X, rd, rd, inst.Ext.W))?;
+        let (rmin, rmax) = abi.Sc.Int.{ bits: 32, signed: true }.range();
+        clamp(g, rd, rmin, rmax, true, to)?;
+    } else {
+        cg.ck(g.a.fcvtzu(cg.W, rd, fp, fx))?;
+        let (rmin, rmax) = abi.Sc.u32_t().range();
+        clamp(g, rd, rmin, rmax, false, to)?;
+    }
+    return Result.Ok(Option.None);
+}
+
+pub fn f_to_f16(g: &mut cg.Cg, fx: asm.VReg, ff: asm.Fp, rd: asm.Reg, want_ok: bool) -> Result<Option<asm.Reg>, cg.Fault> {
+    let t = g.tmp_f()?;
+    g.a.fcvt_to_f16(t, ff, fx);
+    cg.ck(g.a.fmov_to_gpr(asm.Fp.S, rd, t))?;
+    cg.ck(g.a.uxt(rd, rd, inst.Ext.H))?;
+    if !want_ok { return Result.Ok(Option.None); }
+    let ok = g.tmp_g()?;
+    let back = g.tmp_f()?;
+    g.a.fcvt_from_f16(ff, back, t);
+    g.a.fcmp(ff, back, fx);
+    cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq))?;
+    let c2 = g.tmp_g()?;
+    cg.ck(g.a.cset(cg.W, c2, asm.Cond.Vs))?;
+    cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, ok, ok, c2, inst.Shift.Lsl, 0))?;
+    return Result.Ok(Option.Some(ok));
+}
+
+pub fn int_to_f16(g: &mut cg.Cg, ra: asm.Reg, signed: bool, rd: asm.Reg, want_ok: bool) -> Result<Option<asm.Reg>, cg.Fault> {
+    let t = g.tmp_f()?;
+    if signed {
+        cg.ck(g.a.scvtf(asm.Fp.D, t, cg.X, ra))?;
+    } else {
+        cg.ck(g.a.ucvtf(asm.Fp.D, t, cg.X, ra))?;
+    }
+    g.a.fcvt_to_f16(t, asm.Fp.D, t);
+    cg.ck(g.a.fmov_to_gpr(asm.Fp.S, rd, t))?;
+    cg.ck(g.a.uxt(rd, rd, inst.Ext.H))?;
+    if !want_ok { return Result.Ok(Option.None); }
+    let ok = g.tmp_g()?;
+    let back = g.tmp_f()?;
+    let back_g = g.tmp_g()?;
+    // Reject infinities before converting back, since `fcvtzs`/`fcvtzu` saturate them into int bounds.
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, ok, rd, 0x7c00))?;
+    cg.ck(g.a.mov_imm(cg.W, cg.s15(), 0x7c00))?;
+    cg.ck(g.a.cmp(cg.W, ok, cg.s15()))?;
+    cg.ck(g.a.cset(cg.W, ok, asm.Cond.Ne))?;
+    g.a.fcvt_from_f16(asm.Fp.D, back, t);
+    if signed {
+        cg.ck(g.a.fcvtzs(cg.X, back_g, asm.Fp.D, back))?;
+    } else {
+        cg.ck(g.a.fcvtzu(cg.X, back_g, asm.Fp.D, back))?;
+    }
+    cg.ck(g.a.cmp(cg.X, back_g, ra))?;
+    cg.ck(g.a.cset(cg.W, back_g, asm.Cond.Eq))?;
+    cg.ck(g.a.logic_reg(inst.Logic.And, cg.W, ok, ok, back_g, inst.Shift.Lsl, 0))?;
+    return Result.Ok(Option.Some(ok));
+}
+
+pub fn f32_to_bf16(g: &mut cg.Cg, fx: asm.VReg, rd: asm.Reg, want_ok: bool) -> Result<Option<asm.Reg>, cg.Fault> {
+    cg.ck(g.a.fmov_to_gpr(asm.Fp.S, rd, fx))?;
+    let mut ok: Option<asm.Reg> = Option.None;
+    if want_ok {
+        let ok_r = g.tmp_g()?;
+        cg.ck(g.a.tst_imm(cg.X, rd, 0xffff))?;
+        cg.ck(g.a.cset(cg.W, ok_r, asm.Cond.Eq))?;
+        ok = Option.Some(ok_r);
+    }
+    // NaN: quiet with sign preserved; finite/inf: RNE via `0x7fff + lsb` then shift right 16.
+    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, cg.s16(), rd, 16))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, cg.s16(), cg.s16(), 0x8000))?;
+    cg.ck(g.a.logic_imm(inst.Logic.Orr, cg.W, cg.s16(), cg.s16(), 0x7fc0))?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, cg.s17(), rd, 16))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, cg.s17(), cg.s17(), 1))?;
+    cg.ck(g.a.mov_imm(cg.W, cg.s15(), 0x7fff))?;
+    cg.ck(g.a.add(cg.X, cg.s17(), cg.s17(), cg.s15()))?;
+    cg.ck(g.a.add(cg.X, cg.s17(), rd, cg.s17()))?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, cg.s17(), cg.s17(), 16))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, cg.s15(), rd, 0x7fff_ffffu64))?;
+    cg.ck(g.a.mov_imm(cg.W, rd, 0x7f80_0000u64))?;
+    cg.ck(g.a.cmp(cg.W, cg.s15(), rd))?;
+    cg.ck(g.a.csel(cg.W, rd, cg.s16(), cg.s17(), asm.Cond.Hi))?;
+    match ok {
+        Option.Some(ok_r) => {
+            cg.ck(g.a.cset(cg.W, cg.s15(), asm.Cond.Hi))?;
+            cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, ok_r, ok_r, cg.s15(), inst.Shift.Lsl, 0))?;
+        }
+        Option.None => {}
+    }
+    return Result.Ok(ok);
+}
+
+pub fn f64_to_bf16(g: &mut cg.Cg, fx: asm.VReg, rd: asm.Reg, want_ok: bool) -> Result<Option<asm.Reg>, cg.Fault> {
+    let bits = g.tmp_g()?;
+    let exp = g.tmp_g()?;
+    let l_special = g.a.new_label();
+    let l_sub = g.a.new_label();
+    let l_zero = g.a.new_label();
+    let l_round = g.a.new_label();
+    let l_done = g.a.new_label();
+    cg.ck(g.a.fmov_to_gpr(asm.Fp.D, bits, fx))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), bits, 0x7fff_ffff_ffff_ffffu64))?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, exp, cg.s15(), 52))?;
+    cg.ck(g.a.cmp_imm(cg.X, exp, 1151))?;
+    cg.ck(g.a.b_cond(asm.Cond.Hs, l_special))?;
+    cg.ck(g.a.cmp_imm(cg.X, exp, 889))?;
+    cg.ck(g.a.b_cond(asm.Cond.Lo, l_zero))?;
+    cg.ck(g.a.cmp_imm(cg.X, exp, 897))?;
+    cg.ck(g.a.b_cond(asm.Cond.Lo, l_sub))?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s16(), 896u64 << 52))?;
+    cg.ck(g.a.sub(cg.X, cg.s15(), cg.s15(), cg.s16()))?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rd, cg.s15(), 45))?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.X, cg.s15(), cg.s15(), 19))?;
+    cg.ck(g.a.b(l_round))?;
+    cg.ck(g.a.bind(l_sub))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), cg.s15(), 0x000f_ffff_ffff_ffffu64))?;
+    cg.ck(g.a.logic_imm(inst.Logic.Orr, cg.X, cg.s15(), cg.s15(), 1u64 << 52))?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s16(), 942))?;
+    cg.ck(g.a.sub(cg.X, cg.s16(), cg.s16(), exp))?;
+    cg.ck(g.a.shift_reg(inst.Shift.Lsr, cg.X, rd, cg.s15(), cg.s16()))?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s17(), 64))?;
+    cg.ck(g.a.sub(cg.X, cg.s16(), cg.s17(), cg.s16()))?;
+    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.X, cg.s15(), cg.s15(), cg.s16()))?;
+    cg.ck(g.a.bind(l_round))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s16(), rd, 1))?;
+    cg.ck(g.a.add(cg.X, cg.s15(), cg.s15(), cg.s16()))?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s16(), 0x8000_0000_0000_0000u64))?;
+    cg.ck(g.a.cmp(cg.X, cg.s15(), cg.s16()))?;
+    cg.ck(g.a.cset(cg.W, cg.s16(), asm.Cond.Hi))?;
+    cg.ck(g.a.add(cg.X, rd, rd, cg.s16()))?;
+    cg.ck(g.a.b(l_done))?;
+    cg.ck(g.a.bind(l_zero))?;
+    cg.ck(g.a.mov(cg.X, rd, cg.ZR))?;
+    cg.ck(g.a.b(l_done))?;
+    cg.ck(g.a.bind(l_special))?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s16(), 0x7ff0_0000_0000_0000u64))?;
+    cg.ck(g.a.cmp(cg.X, cg.s15(), cg.s16()))?;
+    cg.ck(g.a.mov_imm(cg.X, rd, 0x7f80))?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s16(), 0x7fc0))?;
+    cg.ck(g.a.csel(cg.X, rd, cg.s16(), rd, asm.Cond.Hi))?;
+    cg.ck(g.a.bind(l_done))?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, cg.s15(), bits, 48))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), cg.s15(), 0x8000))?;
+    cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, rd, rd, cg.s15(), inst.Shift.Lsl, 0))?;
+    if !want_ok { return Result.Ok(Option.None); }
+    let ok = g.tmp_g()?;
+    let back = g.tmp_f()?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.W, cg.s15(), rd, 16))?;
+    cg.ck(g.a.fmov_from_gpr(asm.Fp.S, back, cg.s15()))?;
+    cg.ck(g.a.fcvt(asm.Fp.D, back, asm.Fp.S, back))?;
+    g.a.fcmp(asm.Fp.D, back, fx);
+    cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq))?;
+    cg.ck(g.a.cset(cg.W, cg.s15(), asm.Cond.Vs))?;
+    cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, ok, ok, cg.s15(), inst.Shift.Lsl, 0))?;
+    return Result.Ok(Option.Some(ok));
+}
+
+pub fn int_to_bf16(g: &mut cg.Cg, ra: asm.Reg, signed: bool, rd: asm.Reg, want_ok: bool) -> Result<Option<asm.Reg>, cg.Fault> {
+    let abs_v = g.tmp_g()?;
+    let lz = g.tmp_g()?;
+    let low = g.tmp_g()?;
+    if signed {
+        cg.ck(g.a.cmp_imm(cg.X, ra, 0))?;
+        cg.ck(g.a.csneg(cg.X, abs_v, ra, ra, asm.Cond.Ge))?;
+    } else {
+        cg.ck(g.a.mov(cg.X, abs_v, ra))?;
+    }
+    cg.ck(g.a.clz(cg.X, lz, abs_v))?;
+    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.X, low, abs_v, lz))?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rd, low, 56))?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.X, low, low, 8))?;
+    let mut ok: Option<asm.Reg> = Option.None;
+    if want_ok {
+        let ok_r = g.tmp_g()?;
+        cg.ck(g.a.cmp_imm(cg.X, low, 0))?;
+        cg.ck(g.a.cset(cg.W, ok_r, asm.Cond.Eq))?;
+        ok = Option.Some(ok_r);
+    }
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), rd, 1))?;
+    cg.ck(g.a.add(cg.X, low, low, cg.s15()))?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s15(), 0x8000_0000_0000_0000u64))?;
+    cg.ck(g.a.cmp(cg.X, low, cg.s15()))?;
+    cg.ck(g.a.cset(cg.W, cg.s15(), asm.Cond.Hi))?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s16(), 189))?;
+    cg.ck(g.a.sub(cg.X, cg.s16(), cg.s16(), lz))?;
+    cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, rd, rd, cg.s16(), inst.Shift.Lsl, 7))?;
+    cg.ck(g.a.add(cg.X, rd, rd, cg.s15()))?;
+    cg.ck(g.a.cmp_imm(cg.X, abs_v, 0))?;
+    cg.ck(g.a.csel(cg.X, rd, rd, cg.ZR, asm.Cond.Ne))?;
+    if signed {
+        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), ra, 0x8000_0000_0000_0000u64))?;
+        cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, rd, rd, cg.s15(), inst.Shift.Lsr, 48))?;
+    }
+    return Result.Ok(ok);
+}
+
+pub fn cast_core(g: &mut cg.Cg, kind: u8, from: abi.Sc, to: abi.Sc, src: Payload, dst: Payload) -> Result<Option<asm.Reg>, cg.Fault> {
+    let want_ok = kind == vtypes.C_TRY;
+    match (src, dst) {
+        (Payload.G(ra), Payload.G(rd)) => {
+            if from.is_half() && to.is_half() {
+                if from.eq(to) {
+                    cg.ck(g.a.uxt(rd, ra, inst.Ext.H))?;
+                    if !want_ok { return Result.Ok(Option.None); }
+                    let ok = g.tmp_g()?;
+                    cg.ck(g.a.mov_imm(cg.W, ok, 1))?;
+                    return Result.Ok(Option.Some(ok));
+                }
+                let fx = g.tmp_f()?;
+                let from_bf16 = match from {
+                    abi.Sc.BF16 => true,
+                    _ => false,
+                };
+                half_to_f32(g, ra, fx, from_bf16)?;
+                let to_bf16 = match to {
+                    abi.Sc.BF16 => true,
+                    _ => false,
+                };
+                if to_bf16 { return f32_to_bf16(g, fx, rd, want_ok); }
+                return f_to_f16(g, fx, asm.Fp.S, rd, want_ok);
+            }
+            if from.is_half() {
+                let fx = g.tmp_f()?;
+                let from_bf16 = match from {
+                    abi.Sc.BF16 => true,
+                    _ => false,
+                };
+                half_to_f32(g, ra, fx, from_bf16)?;
+                return float_to_int(g, kind, fx, asm.Fp.S, rd, to);
+            }
+            if to.is_half() {
+                let to_f16 = match to {
+                    abi.Sc.F16 => true,
+                    _ => false,
+                };
+                if to_f16 { return int_to_f16(g, ra, from.signed(), rd, want_ok); }
+                return int_to_bf16(g, ra, from.signed(), rd, want_ok);
+            }
+            if kind == vtypes.C_SAT {
+                cg.ck(g.a.mov(cg.X, rd, ra))?;
+                let (fmin, fmax) = from.range();
+                clamp(g, rd, fmin, fmax, from.signed(), to)?;
+                return Result.Ok(Option.None);
+            }
+            if kind == vtypes.C_TRY {
+                let ok = g.tmp_g()?;
+                let to_char = match to {
+                    abi.Sc.Char => true,
+                    _ => false,
+                };
+                if to_char {
+                    let t1 = g.tmp_g()?;
+                    cg.ck(g.a.mov_imm(cg.X, t1, 0x10_ffffu64))?;
+                    cg.ck(g.a.cmp(cg.X, ra, t1))?;
+                    cg.ck(g.a.cset(cg.W, ok, asm.Cond.Ls))?;
+                    cg.ck(g.a.mov_imm(cg.X, t1, 0xd800u64))?;
+                    cg.ck(g.a.sub(cg.X, t1, ra, t1))?;
+                    cg.ck(g.a.cmp_imm(cg.X, t1, 0x7ffu64))?;
+                    cg.ck(g.a.cset(cg.W, t1, asm.Cond.Hi))?;
+                    cg.ck(g.a.logic_reg(inst.Logic.And, cg.W, ok, ok, t1, inst.Shift.Lsl, 0))?;
+                } else {
+                    fits_check(g, ok, ra, from, to)?;
+                }
+                cg.ck(g.a.mov(cg.X, rd, ra))?;
+                return Result.Ok(Option.Some(ok));
+            }
+            cg.ck(g.a.mov(cg.X, rd, ra))?;
+            let skip_norm = match to {
+                abi.Sc.Ptr | abi.Sc.Char => true,
+                _ => false,
+            };
+            if !skip_norm { norm(g, rd, to)?; }
+            return Result.Ok(Option.None);
+        }
+        (Payload.G(ra), Payload.F(rd, tf)) => {
+            if from.is_half() {
+                let from_f16 = match from {
+                    abi.Sc.F16 => true,
+                    _ => false,
+                };
+                if from_f16 {
+                    cg.ck(g.a.fmov_from_gpr(asm.Fp.S, rd, ra))?;
+                    g.a.fcvt_from_f16(tf, rd, rd);
+                } else {
+                    half_to_f32(g, ra, rd, true)?;
+                    match tf {
+                        asm.Fp.D => { cg.ck(g.a.fcvt(asm.Fp.D, rd, asm.Fp.S, rd))?; }
+                        _ => {}
+                    }
+                }
+                if !want_ok { return Result.Ok(Option.None); }
+                let ok = g.tmp_g()?;
+                cg.ck(g.a.mov_imm(cg.W, ok, 1))?;
+                return Result.Ok(Option.Some(ok));
+            }
+            if from.signed() {
+                cg.ck(g.a.scvtf(tf, rd, cg.X, ra))?;
+            } else {
+                cg.ck(g.a.ucvtf(tf, rd, cg.X, ra))?;
+            }
+            if kind != vtypes.C_TRY { return Result.Ok(Option.None); }
+            let lim = g.tmp_f()?;
+            let pow63: f64 = 9_223_372_036_854_775_808.0;
+            let l: f64 = if from.signed() then pow63 else pow63 * 2.0;
+            g.mat_f(lim, tf, fbits(l, tf))?;
+            g.a.fcmp(tf, rd, lim);
+            let ok = g.tmp_g()?;
+            cg.ck(g.a.cset(cg.W, ok, asm.Cond.Mi))?;
+            let back = g.tmp_g()?;
+            if from.signed() {
+                cg.ck(g.a.fcvtzs(cg.X, back, tf, rd))?;
+            } else {
+                cg.ck(g.a.fcvtzu(cg.X, back, tf, rd))?;
+            }
+            cg.ck(g.a.cmp(cg.X, back, ra))?;
+            cg.ck(g.a.cset(cg.W, back, asm.Cond.Eq))?;
+            cg.ck(g.a.logic_reg(inst.Logic.And, cg.W, ok, ok, back, inst.Shift.Lsl, 0))?;
+            return Result.Ok(Option.Some(ok));
+        }
+        (Payload.F(fx, fp), Payload.G(rd)) => {
+            match to {
+                abi.Sc.F16 => { return f_to_f16(g, fx, fp, rd, want_ok); }
+                abi.Sc.BF16 => {
+                    return match fp {
+                        asm.Fp.S => f32_to_bf16(g, fx, rd, want_ok),
+                        asm.Fp.D => f64_to_bf16(g, fx, rd, want_ok),
+                    };
+                }
+                _ => { return float_to_int(g, kind, fx, fp, rd, to); }
+            }
+        }
+        (Payload.F(fx, ff), Payload.F(rd, tf)) => {
+            if kind == vtypes.C_TRY && fp_eq(ff, asm.Fp.D) && fp_eq(tf, asm.Fp.S) {
+                let ok = g.tmp_g()?;
+                cg.ck(g.a.fcvt(asm.Fp.S, rd, asm.Fp.D, fx))?;
+                let back = g.tmp_f()?;
+                cg.ck(g.a.fcvt(asm.Fp.D, back, asm.Fp.S, rd))?;
+                g.a.fcmp(asm.Fp.D, back, fx);
+                cg.ck(g.a.cset(cg.W, ok, asm.Cond.Eq))?;
+                let c2 = g.tmp_g()?;
+                cg.ck(g.a.cset(cg.W, c2, asm.Cond.Vs))?;
+                cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, ok, ok, c2, inst.Shift.Lsl, 0))?;
+                return Result.Ok(Option.Some(ok));
+            }
+            if fp_eq(ff, tf) {
+                g.a.fmov(tf, rd, fx);
+            } else {
+                cg.ck(g.a.fcvt(tf, rd, ff, fx))?;
+            }
+            if kind != vtypes.C_TRY { return Result.Ok(Option.None); }
+            let ok = g.tmp_g()?;
+            cg.ck(g.a.mov_imm(cg.W, ok, 1))?;
+            return Result.Ok(Option.Some(ok));
+        }
+    }
+}
+
+pub fn def_const(g: &mut cg.Cg, v: u32, to: abi.Sc, bits: u64) -> Result<(), cg.Fault> {
+    if to.is_fp() {
+        let rd = g.def_f(v)?;
+        return g.mat_f(rd, to.fp(), bits);
+    }
+    let rd = g.def_g(v)?;
+    return cg.ck(g.a.mov_imm(cg.X, rd, bits));
+}
+
+pub fn option_const(g: &mut cg.Cg, v: u32, t: u32, none: u32, some: u32, payload_tid: u32, r: Option<u64>) -> Result<(), cg.Fault> {
+    let (size, off) = option_layout(g, t, some)?;
+    let h = g.home(v);
+    g.memzero(cg.SP, h, size)?;
+    let tag: u32 = if r.is_some() then some else none;
+    if tag != 0 {
+        cg.ck(g.a.mov_imm(cg.W, cg.s15(), tag as u64))?;
+        g.st(inst.MemSize.W, cg.s15(), cg.SP, h)?;
+    }
+    match r {
+        Option.Some(bits) => {
+            let ps = match g.cx.ty(payload_tid) {
+                abi.Ty.Sc(s) => s,
+                _ => { return Result.Err(cg.bad("option payload")); }
+            };
+            if bits != 0 {
+                cg.ck(g.a.mov_imm(cg.X, cg.s15(), bits))?;
+                g.st(cg.mem_size(ps.msize_code()), cg.s15(), cg.SP, h + off)?;
+            }
+        }
+        Option.None => {}
+    }
+    return Result.Ok(());
+}
+
+// Writes `Option` value `v`: `Some(payload)` if `ok` (0/1 in a W register), else `None` with payload zeroed.
+pub fn option_write(g: &mut cg.Cg, v: u32, t: u32, some: u32, ok: asm.Reg, p: Payload, ps: abi.Sc) -> Result<(), cg.Fault> {
+    let (size, off) = option_layout(g, t, some)?;
+    let h = g.home(v);
+    let pv = match p {
+        Payload.G(r) => r,
+        Payload.F(f, fp) => {
+            let r = g.tmp_g()?;
+            cg.ck(g.a.fmov_to_gpr(fp, r, f))?;
+            r
+        }
+    };
+    let tag = g.tmp_g()?;
+    if some == 1 {
+        cg.ck(g.a.mov(cg.W, tag, ok))?;
+    } else {
+        cg.ck(g.a.logic_imm(inst.Logic.Eor, cg.W, tag, ok, 1))?;
+    }
+    g.memzero(cg.SP, h, size)?;
+    g.st(inst.MemSize.W, tag, cg.SP, h)?;
+    cg.ck(g.a.cmp_imm(cg.W, ok, 0))?;
+    cg.ck(g.a.csel(cg.X, tag, pv, cg.ZR, asm.Cond.Ne))?;
+    return g.st(cg.mem_size(ps.msize_code()), tag, cg.SP, h + off);
+}
+
+pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let kind = vtypes.cast_kind(g.op(i));
+    if kind == 255 { return Result.Err(cg.bad("not a cast op")); }
+    let v = g.ins_res(i);
+    if v == cg.NONE { return Result.Err(cg.bad("missing result")); }
+    let t = g.ins_ty(i);
+    if t == cg.NONE { return Result.Err(cg.bad("cast type")); }
+    let args = g.args(i);
+    let x = g.arg(args, 0)?;
+    let mut has_opt = false;
+    let mut none: u32 = 0;
+    let mut some: u32 = 0;
+    let mut to_t: u32 = t;
+    if kind == vtypes.C_TRY {
+        match option_shape(g.m, t) {
+            Option.Some((n, s, p)) => {
+                has_opt = true;
+                none = n;
+                some = s;
+                to_t = p;
+            }
+            Option.None => { return Result.Err(cg.bad("cast.try result")); }
+        }
+    }
+    let to = match g.cx.ty(to_t) {
+        abi.Ty.Sc(s) => s,
+        abi.Ty.Bad(why) => { return Result.Err(abi.ty_fault(why)); }
+        _ => { return Result.Err(cg.bad("cast to a non-scalar")); }
+    };
+    if x.kind == model.O_CONST {
+        let mut r: Option<u64> = Option.None;
+        let (ck, bits) = g.konst(x);
+        if ck == model.C_INT {
+            let val = match g.int_const(x) {
+                Option.Some(c) => {
+                    let neg = vtypes.is_neg(c.hi);
+                    arith.IntTy.new(64, neg).value(c.lo)
+                }
+                Option.None => { return Result.Err(cg.bad("constant out of range")); }
+            };
+            r = convert_int_const(kind, val, to);
+        } else if ck == model.C_F16 {
+            r = convert_float_const(kind, vtypes.F16, bits & 0xffffu64, to);
+        } else if ck == model.C_BF16 {
+            r = convert_float_const(kind, vtypes.BF16, bits & 0xffffu64, to);
+        } else if ck == model.C_F32 {
+            r = convert_float_const(kind, vtypes.F32, bits & 0xffff_ffffu64, to);
+        } else if ck == model.C_F64 {
+            r = convert_float_const(kind, vtypes.F64, bits, to);
+        } else {
+            return Result.Err(cg.bad("constant out of range"));
+        }
+        if !has_opt {
+            return match r {
+                Option.Some(out) => def_const(g, v, to, out),
+                Option.None => Result.Err(cg.bad("constant cast")),
+            };
+        }
+        return option_const(g, v, t, none, some, to_t, r);
+    }
+    let mut from = abi.Sc.Ptr;
+    if x.kind == model.O_VALUE {
+        match g.vty(x.id) {
+            abi.Ty.Sc(s) => { from = s; }
+            _ => { return Result.Err(cg.bad("cast of a non-scalar")); }
+        }
+    } else if x.kind != model.O_FUNC {
+        return Result.Err(cg.bad("cast operand"));
+    }
+    let src = if from.is_fp() then Payload.F(g.use_f(x, from)?, from.fp()) else Payload.G(g.use_g(x)?);
+    if !has_opt {
+        let dst = if to.is_fp() then Payload.F(g.def_f(v)?, to.fp()) else Payload.G(g.def_g(v)?);
+        cast_core(g, kind, from, to, src, dst)?;
+        return Result.Ok(());
+    }
+    let dst = if to.is_fp() then Payload.F(g.tmp_f()?, to.fp()) else Payload.G(g.tmp_g()?);
+    let ok = match cast_core(g, kind, from, to, src, dst)? {
+        Option.Some(r) => r,
+        Option.None => { return Result.Err(cg.bad("cast.try")); }
+    };
+    return option_write(g, v, t, some, ok, dst, to);
+}
