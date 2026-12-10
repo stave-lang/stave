@@ -167,11 +167,8 @@ fn parse_hex_u64(t: &[u8]) -> Option<u64> {
     return Option.Some(v);
 }
 
-fn parse_u64_tok(t: &[u8]) -> Option<u64> {
+fn parse_dec_u64(t: &[u8]) -> Option<u64> {
     if t.len() == 0 { return Option.None; }
-    if t.len() > 2 && t[0] == 48 && t[1] == 120 {
-        return parse_hex_u64(&t[2..t.len()]);
-    }
     let mut v: u64 = 0;
     for i in 0..t.len() {
         let c = t[i];
@@ -181,6 +178,13 @@ fn parse_u64_tok(t: &[u8]) -> Option<u64> {
         v = v * 10 + d;
     }
     return Option.Some(v);
+}
+
+fn parse_u64_tok(t: &[u8]) -> Option<u64> {
+    if t.len() > 2 && t[0] == 48 && t[1] == 120 {
+        return parse_hex_u64(&t[2..t.len()]);
+    }
+    return parse_dec_u64(t);
 }
 
 fn parse_i64_tok(t: &[u8]) -> Option<i64> {
@@ -307,18 +311,27 @@ impl Parse {
         return self.reg_span(self.tok(i));
     }
 
-    pub fn vreg(&mut self, i: usize) -> asm.VReg {
+    fn pref_dec(&mut self, i: usize, pfx: u8, max_val: u64) -> Option<u64> {
         let t = self.tok(i);
-        if t.b - t.a < 2 || self.s[t.a] != 118 {
+        if t.b - t.a < 2 || self.s[t.a] != pfx {
             self.bad = true;
-            return asm.VReg.vn(0);
+            return Option.None;
         }
-        let n = self.int_at(t.a + 1, t.b);
-        if n < 0 || n > 31 {
-            self.bad = true;
-            return asm.VReg.vn(0);
+        match parse_dec_u64(&self.s[t.a + 1..t.b]) {
+            Option.Some(n) => {
+                if n <= max_val { return Option.Some(n); }
+            }
+            Option.None => {}
         }
-        return asm.VReg.vn(n as% u8);
+        self.bad = true;
+        return Option.None;
+    }
+
+    pub fn vreg(&mut self, i: usize) -> asm.VReg {
+        match self.pref_dec(i, 118, 31) {
+            Option.Some(n) => { return asm.VReg.vn(n as% u8); }
+            Option.None => { return asm.VReg.vn(0); }
+        }
     }
 
     pub fn width(&mut self, i: usize) -> asm.Width {
@@ -459,28 +472,17 @@ impl Parse {
     }
 
     pub fn label(&mut self, i: usize) -> asm.Label {
-        let t = self.tok(i);
-        if t.b - t.a < 2 || self.s[t.a] != 76 {
-            self.bad = true;
-            return self.foreign.as_slice()[0];
+        match self.pref_dec(i, 76, 0xffff_ffff_ffff_ffffu64) {
+            Option.Some(n) => { return self.label_n(n); }
+            Option.None => { return self.foreign.as_slice()[0]; }
         }
-        let n = self.int_at(t.a + 1, t.b);
-        if n < 0 {
-            self.bad = true;
-            return self.foreign.as_slice()[0];
-        }
-        return self.label_n(n as% u64);
     }
 
     pub fn sym(&mut self, i: usize) -> u32 {
-        let t = self.tok(i);
-        if t.b - t.a < 2 || self.s[t.a] != 115 {
-            self.bad = true;
-            return 0u32;
+        match self.pref_dec(i, 115, 0xffff_ffffu64) {
+            Option.Some(n) => { return n as% u32; }
+            Option.None => { return 0u32; }
         }
-        let n = self.int_at(t.a + 1, t.b);
-        if n < 0 || n > 0xffff_ffff { self.bad = true; }
-        return n as% u32;
     }
 
     fn part(&self, k: usize) -> Span {
@@ -1332,6 +1334,14 @@ test fn compare_counts_every_difference() {
     let mut plain = vec.Vec::<u8>.new();
     let (n2, same2) = compare(t.as_slice(), &mut plain, &NoSteps.{});
     debug.assert(n2 == 10 && same2 == 2, "without extension step word is malformed");
+
+    let mut bad_tok = vec.Vec::<u8>.new();
+    sample_line(&mut bad_tok, "fmov d v0x0 v1 => ?malformed step");
+    sample_line(&mut bad_tok, "b L0x0 => ?malformed step");
+    sample_line(&mut bad_tok, "bl_sym s0x0 => ?malformed step");
+    let mut bad_rep = vec.Vec::<u8>.new();
+    let (n3, same3) = compare(bad_tok.as_slice(), &mut bad_rep, &NoSteps.{});
+    debug.assert(n3 == 3 && same3 == 3, "hex prefix rejected in vreg/label/sym");
 }
 
 // ---- helpers for word inspection ----
@@ -2051,7 +2061,7 @@ fn scalar_rejections(a: &mut asm.Asm, bad_reg_zr: asm.Reg, bad_reg_sp: asm.Reg, 
     n = n + rejected(a.movn(asm.Width.X, bad_reg_sp, 1, 0));
     n = n + rejected(a.movk(asm.Width.X, bad_reg_sp, 1, 0));
     n = n + rejected(a.mov_imm(asm.Width.W, x(0), 0x1_0000_0000));
-    n = n + rejected(a.mov(asm.Width.X, bad_reg_sp, x(0)));
+    n = n + rejected(a.mov(asm.Width.X, bad_reg_sp, bad_reg_zr));
     n = n + rejected(a.addsub_imm(inst.AddSub.Add, asm.Width.X, bad_reg_zr, x(0), 1));
     n = n + rejected(a.addsub_reg(inst.AddSub.Adds, asm.Width.X, bad_reg_sp, x(0), x(1), inst.Shift.Lsl, 0));
     n = n + rejected(a.add(asm.Width.X, x(0), x(1), bad_reg_sp));
@@ -2104,6 +2114,7 @@ fn scalar_rejections(a: &mut asm.Asm, bad_reg_zr: asm.Reg, bad_reg_sp: asm.Reg, 
     n = n + rejected(a.add_lo12_sym(bad_reg_zr, x(0), 0, 0));
     n = n + rejected(a.addr_of_sym(bad_reg_sp, 0, 0));
     n = n + rejected(a.ldr_lo12_sym(inst.MemSize.X, bad_reg_sp, x(0), 0, 0));
+    n = n + rejected(a.ls(inst.Ls.{ size: 3, v: 0, opc: 1, scale: 3 }, 0, Option.Some(x(0)), bad_addr));
     n = n + rejected(a.ldr(inst.MemSize.X, x(0), bad_addr));
     n = n + rejected(a.ldrs(inst.MemSize.X, asm.Width.X, x(0), bad_addr));
     n = n + rejected(a.str(inst.MemSize.W, x(0), bad_addr));
@@ -2111,6 +2122,9 @@ fn scalar_rejections(a: &mut asm.Asm, bad_reg_zr: asm.Reg, bad_reg_sp: asm.Reg, 
     n = n + rejected(a.str_fp(inst.VecSize.Q, vr(0), bad_addr));
     n = n + rejected(a.ldr_lit(asm.Width.X, bad_reg_sp, foreign_l));
     n = n + rejected(a.ldr_fp_lit(inst.VecSize.S, vr(0), foreign_l));
+    if asm.Asm.pair_word(2, 0, 3, false, 0, 1, Option.Some((x(0), x(1))), bad_addr).is_err() {
+        n = n + 1;
+    }
     n = n + rejected(a.ldp(asm.Width.X, x(0), x(0), inst.Addr.Off(x(1), 0)));
     n = n + rejected(a.stp(asm.Width.X, x(0), x(1), bad_addr));
     n = n + rejected(a.ldp_fp(inst.VecSize.Q, vr(0), vr(0), inst.Addr.Off(x(1), 0)));
@@ -2138,10 +2152,10 @@ test fn rejected_forms_write_nothing() {
     let mut a = asm.Asm.new();
     let mut other = asm.Asm.new();
     let fl = other.new_label();
-    let bad_addr = inst.Addr.Off(x(1), 32768);
+    let bad_addr = inst.Addr.Off(x(1), 65536);
     let n = scalar_rejections(&mut a, asm.ZR, asm.SP, bad_addr, fl);
     let n_idx = scalar_rejections(&mut a, asm.ZR, asm.SP, inst.Addr.Idx.{ base: asm.ZR, index: x(0), ext: inst.IdxExt.Lsl, scaled: false }, fl);
-    debug.assert(n == 84 && n_idx == 84, "every fallible scalar encoder rejects");
+    debug.assert(n == 86 && n_idx == 86, "every fallible scalar encoder rejects");
     debug.assert(a.offset() == 0 && a.relocs().len() == 0 && a.features() == 0, "a rejected instruction writes nothing");
 }
 
