@@ -14,7 +14,7 @@ fn assert_resolve_eq(a: &presolve.ResolveResult, b: &presolve.ResolveResult, sam
     debug.assert(a.diags.code.as_slice().eq(b.diags.code.as_slice()), what);
     debug.assert(a.diags.file.as_slice().eq(b.diags.file.as_slice()), what);
     debug.assert(a.diags.off.as_slice().eq(b.diags.off.as_slice()), what);
-    debug.assert(a.diags.scope.as_slice().eq(b.diags.scope.as_slice()), what);
+    debug.assert(a.diags.scope_id.as_slice().eq(b.diags.scope_id.as_slice()), what);
     debug.assert(a.diags.sym.as_slice().eq(b.diags.sym.as_slice()), what);
     debug.assert(a.diags.extra.as_slice().eq(b.diags.extra.as_slice()), what);
 }
@@ -200,13 +200,13 @@ test fn presolve_determinism_across_splits_and_shuffles() {
     let num_decls: usize = 350;
     for i in 0..num_decls {
         state = state *% 6364136223846793005 +% 1442695040888963407;
-        let scope = ((state >> 32) % (num_scopes as u64)) as% u32;
+        let scope_id = ((state >> 32) % (num_scopes as u64)) as% u32;
         state = state *% 6364136223846793005 +% 1442695040888963407;
         let sym = ((state >> 32) % 60) as% u32;
         state = state *% 6364136223846793005 +% 1442695040888963407;
         let file = ((state >> 32) % 4) as% u32;
         let off = ((i * 17) % 997) as% u32;
-        dc.push(scope, sym, (1000 + i) as% u32, file, off);
+        dc.push(scope_id, sym, (1000 + i) as% u32, file, off);
     }
 
     // Also build a reversed insertion copy to test input-order invariance.
@@ -214,18 +214,18 @@ test fn presolve_determinism_across_splits_and_shuffles() {
     let mut r = num_decls;
     while r > 0 {
         r = r - 1;
-        dc_rev.push(dc.scope.as_slice()[r], dc.sym.as_slice()[r], dc.decl.as_slice()[r], dc.file.as_slice()[r], dc.off.as_slice()[r]);
+        dc_rev.push(dc.scope_id.as_slice()[r], dc.sym.as_slice()[r], dc.decl.as_slice()[r], dc.file.as_slice()[r], dc.off.as_slice()[r]);
     }
 
     let mut qs = presolve.Queries.new();
     for i in 0..500usize {
         state = state *% 6364136223846793005 +% 1442695040888963407;
-        let scope = ((state >> 32) % (num_scopes as u64)) as% u32;
+        let scope_id = ((state >> 32) % (num_scopes as u64)) as% u32;
         state = state *% 6364136223846793005 +% 1442695040888963407;
         let sym = ((state >> 32) % 75) as% u32;
         let file = (i % 4) as% u32;
         let off = ((499 - i) * 7) as% u32;
-        qs.push(scope, sym, file, off);
+        qs.push(scope_id, sym, file, off);
     }
 
     let base = presolve.resolve_chunked(&sc, &dc, &qs, 1, 1);

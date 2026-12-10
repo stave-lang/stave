@@ -967,20 +967,20 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
     return true;
 }
 
-fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &Cands, spec: &TaskSpec, stmt_stride: usize, out: &mut TaskOut) {
-    let lo = spec.tok_lo as usize;
-    let hi = spec.tok_hi as usize;
-    if spec.kind == TK_BLOCK && spec.allow_split && stmt_stride > 0 && hi >= lo + 2 {
+fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &Cands, task: &TaskSpec, stmt_stride: usize, out: &mut TaskOut) {
+    let lo = task.tok_lo as usize;
+    let hi = task.tok_hi as usize;
+    if task.kind == TK_BLOCK && task.allow_split && stmt_stride > 0 && hi >= lo + 2 {
         let d_body = depth[lo] as% u32;
-        let (ca, cb) = find_cands_range(cands, d_body, spec.tok_lo + 1, spec.tok_hi - 1);
+        let (ca, cb) = find_cands_range(cands, d_body, task.tok_lo + 1, task.tok_hi - 1);
         if cb - ca > 2 * stmt_stride {
             let nch = (cb - ca) / stmt_stride + 1;
             let cps = cands.pos.as_slice();
-            let mut cs = spec.tok_lo + 1;
+            let mut cs = task.tok_lo + 1;
             for j in 0..nch {
-                let ce = if j + 1 < nch then cps[ca + (j + 1) * stmt_stride - 1] + 1 else spec.tok_hi - 1;
+                let ce = if j + 1 < nch then cps[ca + (j + 1) * stmt_stride - 1] + 1 else task.tok_hi - 1;
                 out.child_tasks.push(TaskSpec.{
-                    item: spec.item,
+                    item: task.item,
                     tok_lo: cs,
                     tok_hi: ce,
                     parent_task: NONE,
@@ -995,15 +995,15 @@ fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &C
         }
     }
 
-    if spec.kind == TK_ITEM_IMPORT {
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, tables.KIND_IMPORT as u32, EOF, EOF, spec.allow_split, false, spec.item, out);
-    } else if spec.kind == TK_ITEM {
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, tables.KIND_ITEM as u32, EOF, EOF, spec.allow_split, false, spec.item, out);
-    } else if spec.kind == TK_BLOCK {
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_nt, EOF, EOF, spec.allow_split, true, spec.item, out);
+    if task.kind == TK_ITEM_IMPORT {
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, tables.KIND_IMPORT as u32, EOF, EOF, task.allow_split, false, task.item, out);
+    } else if task.kind == TK_ITEM {
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, tables.KIND_ITEM as u32, EOF, EOF, task.allow_split, false, task.item, out);
+    } else if task.kind == TK_BLOCK {
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_nt, EOF, EOF, task.allow_split, true, task.item, out);
     } else {
         let rb = tables.T_R_BRACE as u32;
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_star, rb, rb, spec.allow_split, false, spec.item, out);
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_star, rb, rb, task.allow_split, false, task.item, out);
     }
 }
 
@@ -1601,9 +1601,9 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
     let mut fb_done = col.filled(ntasks, false);
     let mut superseded = col.filled(ntasks, false);
     for tid in 0..ntasks {
-        let spec = all_specs.as_slice()[tid];
-        if spec.kind != TK_CHUNK || all_outs.get_ref(tid).ok { continue; }
-        let pid = spec.parent_task as usize;
+        let tspec = all_specs.as_slice()[tid];
+        if tspec.kind != TK_CHUNK || all_outs.get_ref(tid).ok { continue; }
+        let pid = tspec.parent_task as usize;
         if pid >= ntasks || fb_done.as_slice()[pid] { continue; }
         let mut anc = all_specs.as_slice()[pid].parent_task;
         let mut skip = false;

@@ -47,7 +47,7 @@ impl ScopeTree {
 
 // Unsorted declarations before canonicalization (`vis_lo..=vis_hi` supports intra-scope shadowing).
 pub struct RawDecls {
-    pub scope: vec.Vec<u32>,
+    pub scope_id: vec.Vec<u32>,
     pub sym: vec.Vec<u32>,
     pub decl: vec.Vec<u32>,
     pub vis_lo: vec.Vec<u32>,
@@ -59,7 +59,7 @@ pub struct RawDecls {
 impl RawDecls {
     pub fn new() -> RawDecls {
         return RawDecls.{
-            scope: vec.Vec::<u32>.new(),
+            scope_id: vec.Vec::<u32>.new(),
             sym: vec.Vec::<u32>.new(),
             decl: vec.Vec::<u32>.new(),
             vis_lo: vec.Vec::<u32>.new(),
@@ -69,12 +69,12 @@ impl RawDecls {
         };
     }
 
-    pub fn push(&mut self, scope: u32, sym: u32, decl: u32, file: u32, off: u32) {
-        self.push_range(scope, sym, decl, 0, NONE, file, off);
+    pub fn push(&mut self, scope_id: u32, sym: u32, decl: u32, file: u32, off: u32) {
+        self.push_range(scope_id, sym, decl, 0, NONE, file, off);
     }
 
-    pub fn push_range(&mut self, scope: u32, sym: u32, decl: u32, vis_lo: u32, vis_hi: u32, file: u32, off: u32) {
-        self.scope.push(scope);
+    pub fn push_range(&mut self, scope_id: u32, sym: u32, decl: u32, vis_lo: u32, vis_hi: u32, file: u32, off: u32) {
+        self.scope_id.push(scope_id);
         self.sym.push(sym);
         self.decl.push(decl);
         self.vis_lo.push(vis_lo);
@@ -84,13 +84,13 @@ impl RawDecls {
     }
 
     pub fn len(&self) -> usize {
-        return self.scope.len();
+        return self.scope_id.len();
     }
 }
 
-// Symbol resolution queries keyed by `(scope, sym, pos)` and source location `(file, off)`.
+// Symbol resolution queries keyed by `(scope_id, sym, pos)` and source location `(file, off)`.
 pub struct Queries {
-    pub scope: vec.Vec<u32>,
+    pub scope_id: vec.Vec<u32>,
     pub sym: vec.Vec<u32>,
     pub pos: vec.Vec<u32>,
     pub file: vec.Vec<u32>,
@@ -100,7 +100,7 @@ pub struct Queries {
 impl Queries {
     pub fn new() -> Queries {
         return Queries.{
-            scope: vec.Vec::<u32>.new(),
+            scope_id: vec.Vec::<u32>.new(),
             sym: vec.Vec::<u32>.new(),
             pos: vec.Vec::<u32>.new(),
             file: vec.Vec::<u32>.new(),
@@ -108,12 +108,12 @@ impl Queries {
         };
     }
 
-    pub fn push(&mut self, scope: u32, sym: u32, file: u32, off: u32) {
-        self.push_at(scope, sym, 0, file, off);
+    pub fn push(&mut self, scope_id: u32, sym: u32, file: u32, off: u32) {
+        self.push_at(scope_id, sym, 0, file, off);
     }
 
-    pub fn push_at(&mut self, scope: u32, sym: u32, pos: u32, file: u32, off: u32) {
-        self.scope.push(scope);
+    pub fn push_at(&mut self, scope_id: u32, sym: u32, pos: u32, file: u32, off: u32) {
+        self.scope_id.push(scope_id);
         self.sym.push(sym);
         self.pos.push(pos);
         self.file.push(file);
@@ -121,7 +121,7 @@ impl Queries {
     }
 
     pub fn len(&self) -> usize {
-        return self.scope.len();
+        return self.scope_id.len();
     }
 }
 
@@ -130,7 +130,7 @@ pub struct ResolveDiag {
     pub code: vec.Vec<u16>,
     pub file: vec.Vec<u32>,
     pub off: vec.Vec<u32>,
-    pub scope: vec.Vec<u32>,
+    pub scope_id: vec.Vec<u32>,
     pub sym: vec.Vec<u32>,
     pub extra: vec.Vec<u32>,
 }
@@ -141,7 +141,7 @@ impl ResolveDiag {
             code: vec.Vec::<u16>.new(),
             file: vec.Vec::<u32>.new(),
             off: vec.Vec::<u32>.new(),
-            scope: vec.Vec::<u32>.new(),
+            scope_id: vec.Vec::<u32>.new(),
             sym: vec.Vec::<u32>.new(),
             extra: vec.Vec::<u32>.new(),
         };
@@ -165,11 +165,11 @@ impl ResolveDiag {
         return (unres, dups);
     }
 
-    fn append_row(&mut self, code: u16, file: u32, off: u32, scope: u32, sym: u32, extra: u32) {
+    fn append_row(&mut self, code: u16, file: u32, off: u32, scope_id: u32, sym: u32, extra: u32) {
         self.code.push(code);
         self.file.push(file);
         self.off.push(off);
-        self.scope.push(scope);
+        self.scope_id.push(scope_id);
         self.sym.push(sym);
         self.extra.push(extra);
     }
@@ -178,7 +178,7 @@ impl ResolveDiag {
         self.code.extend_from_slice(other.code.as_slice());
         self.file.extend_from_slice(other.file.as_slice());
         self.off.extend_from_slice(other.off.as_slice());
-        self.scope.extend_from_slice(other.scope.as_slice());
+        self.scope_id.extend_from_slice(other.scope_id.as_slice());
         self.sym.extend_from_slice(other.sym.as_slice());
         self.extra.extend_from_slice(other.extra.as_slice());
     }
@@ -208,7 +208,7 @@ pub fn sort_resolve_diags(d: &ResolveDiag) -> ResolveDiag {
         fo.push(search.pair(fs[i], os[i]));
     }
     let mut p = sort.sort_perm(d.extra.as_slice());
-    let k_scope = perm.gather(d.scope.as_slice(), p.as_slice());
+    let k_scope = perm.gather(d.scope_id.as_slice(), p.as_slice());
     p = perm.gather(p.as_slice(), sort.sort_perm(k_scope.as_slice()).as_slice());
     let k_sym = perm.gather(d.sym.as_slice(), p.as_slice());
     p = perm.gather(p.as_slice(), sort.sort_perm(k_sym.as_slice()).as_slice());
@@ -221,16 +221,16 @@ pub fn sort_resolve_diags(d: &ResolveDiag) -> ResolveDiag {
         code: perm.gather(d.code.as_slice(), ps),
         file: perm.gather(d.file.as_slice(), ps),
         off: perm.gather(d.off.as_slice(), ps),
-        scope: perm.gather(d.scope.as_slice(), ps),
+        scope_id: perm.gather(d.scope_id.as_slice(), ps),
         sym: perm.gather(d.sym.as_slice(), ps),
         extra: perm.gather(d.extra.as_slice(), ps),
     };
 }
 
-// Sorted deduplicated declaration table keyed by `search.pair(scope, sym)` and `vis_lo`.
+// Sorted deduplicated declaration table keyed by `search.pair(scope_id, sym)` and `vis_lo`.
 pub struct ScopeTable {
     pub keys: vec.Vec<u64>,
-    pub scope: vec.Vec<u32>,
+    pub scope_id: vec.Vec<u32>,
     pub sym: vec.Vec<u32>,
     pub decl: vec.Vec<u32>,
     pub vis_lo: vec.Vec<u32>,
@@ -244,7 +244,7 @@ impl ScopeTable {
     pub fn empty() -> ScopeTable {
         return ScopeTable.{
             keys: vec.Vec::<u64>.new(),
-            scope: vec.Vec::<u32>.new(),
+            scope_id: vec.Vec::<u32>.new(),
             sym: vec.Vec::<u32>.new(),
             decl: vec.Vec::<u32>.new(),
             vis_lo: vec.Vec::<u32>.new(),
@@ -270,7 +270,7 @@ impl ScopeTable {
         let _ = col.ids(n);
 
         let mut raw_keys = vec.Vec::<u64>.with_capacity(n);
-        let rs = raw.scope.as_slice();
+        let rs = raw.scope_id.as_slice();
         let rm = raw.sym.as_slice();
         for i in 0..n {
             raw_keys.push(search.pair(rs[i], rm[i]));
@@ -291,7 +291,7 @@ impl ScopeTable {
 
         let ps = p.as_slice();
         let s_keys = perm.gather(raw_keys.as_slice(), ps);
-        let s_scope = perm.gather(raw.scope.as_slice(), ps);
+        let s_scope = perm.gather(raw.scope_id.as_slice(), ps);
         let s_sym = perm.gather(raw.sym.as_slice(), ps);
         let s_decl = perm.gather(raw.decl.as_slice(), ps);
         let s_lo = perm.gather(raw.vis_lo.as_slice(), ps);
@@ -391,7 +391,7 @@ impl ScopeTable {
 
         let tbl = ScopeTable.{
             keys: u_keys,
-            scope: u_scope,
+            scope_id: u_scope,
             sym: u_sym,
             decl: u_decl,
             vis_lo: u_lo,
@@ -411,10 +411,10 @@ impl ScopeTable {
         return search.contains(self.active_syms.as_slice(), s);
     }
 
-    // Binary search for `(scope, sym)` active at `pos` (`vis_lo <= pos <= vis_hi`).
-    pub fn lookup(&self, scope: u32, sym: u32, pos: u32) -> (u32, bool) {
+    // Binary search for `(scope_id, sym)` active at `pos` (`vis_lo <= pos <= vis_hi`).
+    pub fn lookup(&self, scope_id: u32, sym: u32, pos: u32) -> (u32, bool) {
         let ks = self.keys.as_slice();
-        let key = search.pair(scope, sym);
+        let key = search.pair(scope_id, sym);
         let lo = search.lower_bound(ks, key);
         if lo >= ks.len() || ks[lo] != key { return (NONE, false); }
         let hi = search.upper_bound(ks, key);
@@ -620,7 +620,7 @@ pub fn resolve_with_table(scopes: &ScopeTree, table: &ScopeTable, jumps: &ScopeJ
 
     // Round 0: check immediate scope (if active) and filter absent symbols via binary search.
     {
-        let qs = queries.scope.as_slice();
+        let qs = queries.scope_id.as_slice();
         let qm = queries.sym.as_slice();
         let qp = queries.pos.as_slice();
         let ne = jumps.nonempty.as_slice();
@@ -747,7 +747,7 @@ pub fn resolve_with_table(scopes: &ScopeTree, table: &ScopeTable, jumps: &ScopeJ
         let ms = miss_ids.as_slice();
         let qf = queries.file.as_slice();
         let qo = queries.off.as_slice();
-        let qs = queries.scope.as_slice();
+        let qs = queries.scope_id.as_slice();
         let qm = queries.sym.as_slice();
         for j in 0..ms.len() {
             let q = ms[j] as usize;

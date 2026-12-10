@@ -896,13 +896,13 @@ fn classify_fmt(d: &Dfa, src: &[u8], s: usize, e: usize, eof_lim: usize, at_eof:
     }
 }
 
-fn sort_chunk_errs(out: &mut ChunkOut, from: usize) {
+fn sort_chunk_errs(out: &mut ChunkOut, start_idx: usize) {
     let n = out.err_code.len();
-    if n <= from + 1 { return; }
-    let mut i = from + 1;
+    if n <= start_idx + 1 { return; }
+    let mut i = start_idx + 1;
     while i < n {
         let mut j = i;
-        while j > from && out.err_start.as_slice()[j] < out.err_start.as_slice()[j - 1] {
+        while j > start_idx && out.err_start.as_slice()[j] < out.err_start.as_slice()[j - 1] {
             out.err_code.swap(j, j - 1);
             out.err_start.swap(j, j - 1);
             out.err_end.swap(j, j - 1);

@@ -357,6 +357,15 @@ fn connect_client(socket: &Path, log_path: Option<PathBuf>) -> Result<Option<Dae
     }
 }
 
+struct ExecuteOpts<'a> {
+    socket: Option<&'a Path>,
+    log_path: Option<PathBuf>,
+    build_id: Option<&'a str>,
+    exe: Option<&'a Path>,
+    config_override: Option<Result<CompilerConfig, ConfigError>>,
+    image_override: Option<Option<PathBuf>>,
+}
+
 /// Executes a parsed `stave daemon` subcommand against an explicit optional socket path.
 pub fn execute_with_socket(
     args: &DaemonArgs,
@@ -367,20 +376,12 @@ pub fn execute_with_socket(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
-    execute_inner(args, socket, log_path, build_id, exe, None, None, out, err)
+    let opts = ExecuteOpts { socket, log_path, build_id, exe, config_override: None, image_override: None };
+    execute_inner(args, opts, out, err)
 }
 
-fn execute_inner(
-    args: &DaemonArgs,
-    socket: Option<&Path>,
-    log_path: Option<PathBuf>,
-    build_id: Option<&str>,
-    exe: Option<&Path>,
-    config_override: Option<Result<CompilerConfig, ConfigError>>,
-    image_override: Option<Option<PathBuf>>,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> i32 {
+fn execute_inner(args: &DaemonArgs, opts: ExecuteOpts<'_>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let ExecuteOpts { socket, log_path, build_id, exe, config_override, image_override } = opts;
     match args.subcommand {
         DaemonSubcommand::Status => {
             let Some(sock) = socket else {
@@ -907,17 +908,23 @@ log: /run/user/1000/stave/stage1-3f2a9c0d17e4b852.log
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn test_start_opts() -> ExecuteOpts<'static> {
+        ExecuteOpts {
+            socket: None,
+            log_path: None,
+            build_id: None,
+            exe: None,
+            config_override: Some(Ok(CompilerConfig::default())),
+            image_override: Some(None),
+        }
+    }
+
     #[test]
     fn daemon_start_rejects_cpu_and_missing_image_and_routes_help() {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = execute_inner(
             &DaemonArgs { subcommand: DaemonSubcommand::Start, pkg_dir: None, compiler: CompilerMode::Cpu },
-            None,
-            None,
-            None,
-            None,
-            Some(Ok(CompilerConfig::default())),
-            Some(None),
+            test_start_opts(),
             &mut out,
             &mut err,
         );
@@ -927,12 +934,7 @@ log: /run/user/1000/stave/stage1-3f2a9c0d17e4b852.log
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = execute_inner(
             &DaemonArgs { subcommand: DaemonSubcommand::Start, pkg_dir: None, compiler: CompilerMode::Auto },
-            None,
-            None,
-            None,
-            None,
-            Some(Ok(CompilerConfig::default())),
-            Some(None),
+            test_start_opts(),
             &mut out,
             &mut err,
         );
@@ -944,12 +946,7 @@ log: /run/user/1000/stave/stage1-3f2a9c0d17e4b852.log
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = execute_inner(
             &DaemonArgs { subcommand: DaemonSubcommand::Start, pkg_dir: None, compiler: CompilerMode::Gpu },
-            None,
-            None,
-            None,
-            None,
-            Some(Ok(CompilerConfig::default())),
-            Some(None),
+            test_start_opts(),
             &mut out,
             &mut err,
         );
