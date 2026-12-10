@@ -1,0 +1,1182 @@
+// Per-function analysis: RPO, natural loops, TPDE liveness intervals, last uses, frame layout,
+// callee-saved register assignment, and compare-branch fusion.
+import abi;
+import profile;
+import be.blocks;
+import be.inplace;
+import be.layout;
+import be.regalloc;
+import ir.model;
+import ir.types;
+import ir.generated.ir_text_terminals as tk;
+import std.vec;
+
+pub const NONE: u32 = model.NONE;
+pub const NO_REG: u8 = 255;
+
+pub const INTS: u8 = profile.INT_SAVED_COUNT;
+pub const FLOATS: u8 = profile.FP_SAVED_COUNT;
+
+pub fn pools() -> regalloc.Pools {
+    return regalloc.Pools.{
+        int_saved: INTS,
+        int_scratch: 0,
+        float_saved: FLOATS,
+        float_scratch: 0,
+        vec_saved: profile.VEC_SAVED_COUNT,
+    };
+}
+
+// Storage class of a value in the baseline frame or release register pools.
+pub enum Vk {
+    Dead,
+    Gpr(abi.Sc),
+    Fpr(abi.Sc),
+    Mem(abi.Ty),
+    Slot,
+}
+
+impl Copy for Vk {}
+
+impl Vk {
+    pub fn is_slot(self) -> bool {
+        return match self {
+            Vk.Slot => true,
+            _ => false,
+        };
+    }
+
+    pub fn needs_home(self) -> bool {
+        return match self {
+            Vk.Gpr(_) | Vk.Fpr(_) | Vk.Mem(_) => true,
+            _ => false,
+        };
+    }
+
+    pub fn eq(self, other: Vk) -> bool {
+        return match (self, other) {
+            (Vk.Dead, Vk.Dead) => true,
+            (Vk.Gpr(a), Vk.Gpr(b)) => a.eq(b),
+            (Vk.Fpr(a), Vk.Fpr(b)) => a.eq(b),
+            (Vk.Mem(a), Vk.Mem(b)) => a.eq(b),
+            (Vk.Slot, Vk.Slot) => true,
+            _ => false,
+        };
+    }
+}
+
+pub struct SavedReg {
+    pub fp: bool,
+    pub reg: u8,
+}
+
+impl Copy for SavedReg {}
+
+impl SavedReg {
+    pub fn eq(self, other: SavedReg) -> bool {
+        return self.fp == other.fp && self.reg == other.reg;
+    }
+}
+
+struct DfsFrame {
+    blk: u32,
+    k: u32,
+}
+
+impl Copy for DfsFrame {}
+
+struct SlotEntry {
+    v: usize,
+    off: u64,
+}
+
+impl Copy for SlotEntry {}
+
+struct BigSlot {
+    size: u32,
+    align: u32,
+    off: u32,
+}
+
+impl Copy for BigSlot {}
+
+fn align_up64(x: u64, a: u64) -> u64 {
+    let al = if a == 0 then 1u64 else a;
+    if x == 0 { return 0; }
+    return ((x - 1) / al + 1) * al;
+}
+
+fn max_u32(a: u32, b: u32) -> u32 {
+    return if a >= b then a else b;
+}
+
+fn min_u32(a: u32, b: u32) -> u32 {
+    return if a <= b then a else b;
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    return if a >= b then a else b;
+}
+
+fn resize_fill<T: Copy>(v: &mut vec.Vec<T>, n: usize, val: T) {
+    v.clear();
+    v.reserve(n);
+    for _ in 0..n {
+        v.push(val);
+    }
+}
+
+fn fault_at(kind: u8, f: usize, msg: &str) -> profile.Fault {
+    let mut e = if kind == profile.FK_UNSUPPORTED then profile.unsup(msg) else profile.bad(msg);
+    e.func = f as% u32;
+    return e;
+}
+
+fn frame_too_large(f: usize) -> profile.Fault {
+    return fault_at(profile.FK_MALFORMED, f, "stack frame larger than 1 GiB, past the checker's frame bound");
+}
+
+fn is_vec_op(op: u16) -> bool {
+    return (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR) || (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR);
+}
+
+fn is_cmp_op(op: u16) -> bool {
+    return op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE;
+}
+
+fn ccall_argc(name: &[u8]) -> Option<u8> {
+    if name.len() < 6 || name.len() > 7 { return Option.None; }
+    // "ccall"
+    if name[0] != 99 || name[1] != 99 || name[2] != 97 || name[3] != 108 || name[4] != 108 {
+        return Option.None;
+    }
+    let d0 = name[5];
+    if name.len() == 6 {
+        if d0 >= 48 && d0 <= 57 { return Option.Some(d0 - 48); }
+        return Option.None;
+    }
+    let d1 = name[6];
+    if d0 == 49 && d1 >= 48 && d1 <= 50 {
+        return Option.Some(10u8 + (d1 - 48));
+    }
+    return Option.None;
+}
+
+// Per-function analysis results with reusable internal scratch buffers.
+pub struct Analysis {
+    pub rpo: vec.Vec<u32>,
+    pub rpo_of: vec.Vec<u32>,
+    pub emit: vec.Vec<u32>,
+    pub def_rpo: vec.Vec<u32>,
+    pub def_blk: vec.Vec<u32>,
+    pub def_inst: vec.Vec<u32>,
+    pub def_param_idx: vec.Vec<u32>,
+    pub start: vec.Vec<u32>,
+    pub end: vec.Vec<u32>,
+    pub last_use: vec.Vec<bool>,
+    pub opnd_base: u32,
+    pub unused: vec.Vec<bool>,
+    pub kind: vec.Vec<Vk>,
+    pub home: vec.Vec<u32>,
+    pub in_place: vec.Vec<bool>,
+    pub frame: u32,
+    pub scratch_off: u32,
+    pub vtmp_off: u32,
+    pub x8_off: u32,
+    pub args: vec.Vec<abi.Arg>,
+    pub own: vec.Vec<u8>,
+    pub own_first: vec.Vec<u32>,
+    pub own_last: vec.Vec<u32>,
+    pub uses: vec.Vec<u8>,
+    pub saved: vec.Vec<SavedReg>,
+    pub fused: vec.Vec<u32>,
+    pub block_loop: vec.Vec<u32>,
+    pub loop_hdr: vec.Vec<u32>,
+    pub loop_end: vec.Vec<u32>,
+    pub loop_parent: vec.Vec<u32>,
+    pub irreducible: bool,
+
+    tin: vec.Vec<u32>,
+    tout: vec.Vec<u32>,
+    stack: vec.Vec<DfsFrame>,
+    pred_start: vec.Vec<u32>,
+    preds: vec.Vec<u32>,
+    work: vec.Vec<u32>,
+    seen: vec.Vec<u32>,
+    bucket_start: vec.Vec<u32>,
+    bucket_end: vec.Vec<u32>,
+    order: vec.Vec<u32>,
+    order_end: vec.Vec<u32>,
+    free8: vec.Vec<u32>,
+    free_big: vec.Vec<BigSlot>,
+    slot_list: vec.Vec<SlotEntry>,
+    in_reg: vec.Vec<bool>,
+    pos: vec.Vec<u32>,
+    class: vec.Vec<u8>,
+    clobbers: vec.Vec<bool>,
+}
+
+impl Analysis {
+    pub fn new() -> Analysis {
+        return Analysis.{
+            rpo: vec.Vec::<u32>.new(),
+            rpo_of: vec.Vec::<u32>.new(),
+            emit: vec.Vec::<u32>.new(),
+            def_rpo: vec.Vec::<u32>.new(),
+            def_blk: vec.Vec::<u32>.new(),
+            def_inst: vec.Vec::<u32>.new(),
+            def_param_idx: vec.Vec::<u32>.new(),
+            start: vec.Vec::<u32>.new(),
+            end: vec.Vec::<u32>.new(),
+            last_use: vec.Vec::<bool>.new(),
+            opnd_base: 0,
+            unused: vec.Vec::<bool>.new(),
+            kind: vec.Vec::<Vk>.new(),
+            home: vec.Vec::<u32>.new(),
+            in_place: vec.Vec::<bool>.new(),
+            frame: 0,
+            scratch_off: 0,
+            vtmp_off: 0,
+            x8_off: 0,
+            args: vec.Vec::<abi.Arg>.new(),
+            own: vec.Vec::<u8>.new(),
+            own_first: vec.Vec::<u32>.new(),
+            own_last: vec.Vec::<u32>.new(),
+            uses: vec.Vec::<u8>.new(),
+            saved: vec.Vec::<SavedReg>.new(),
+            fused: vec.Vec::<u32>.new(),
+            block_loop: vec.Vec::<u32>.new(),
+            loop_hdr: vec.Vec::<u32>.new(),
+            loop_end: vec.Vec::<u32>.new(),
+            loop_parent: vec.Vec::<u32>.new(),
+            irreducible: false,
+            tin: vec.Vec::<u32>.new(),
+            tout: vec.Vec::<u32>.new(),
+            stack: vec.Vec::<DfsFrame>.new(),
+            pred_start: vec.Vec::<u32>.new(),
+            preds: vec.Vec::<u32>.new(),
+            work: vec.Vec::<u32>.new(),
+            seen: vec.Vec::<u32>.new(),
+            bucket_start: vec.Vec::<u32>.new(),
+            bucket_end: vec.Vec::<u32>.new(),
+            order: vec.Vec::<u32>.new(),
+            order_end: vec.Vec::<u32>.new(),
+            free8: vec.Vec::<u32>.new(),
+            free_big: vec.Vec::<BigSlot>.new(),
+            slot_list: vec.Vec::<SlotEntry>.new(),
+            in_reg: vec.Vec::<bool>.new(),
+            pos: vec.Vec::<u32>.new(),
+            class: vec.Vec::<u8>.new(),
+            clobbers: vec.Vec::<bool>.new(),
+        };
+    }
+
+    pub fn is_last_use(&self, opnd_idx: usize) -> bool {
+        let base = self.opnd_base as usize;
+        if opnd_idx < base { return false; }
+        let off = opnd_idx - base;
+        if off >= self.last_use.len() { return false; }
+        return self.last_use.as_slice()[off];
+    }
+
+    pub fn reg_of(&self, v: usize) -> u8 {
+        if v >= self.own.len() { return NO_REG; }
+        return self.own.as_slice()[v];
+    }
+
+    fn ancestor(&self, a: usize, b: usize) -> bool {
+        return self.tin.as_slice()[a] <= self.tin.as_slice()[b] && self.tout.as_slice()[b] <= self.tout.as_slice()[a];
+    }
+
+    fn ext(&self, u: u32, d: u32) -> u32 {
+        let mut e = u;
+        let mut l = if (u as usize) < self.block_loop.len() then self.block_loop.as_slice()[u as usize] else NONE;
+        while l != NONE && self.loop_hdr.as_slice()[l as usize] > d {
+            e = max_u32(e, self.loop_end.as_slice()[l as usize]);
+            l = self.loop_parent.as_slice()[l as usize];
+        }
+        return e;
+    }
+
+    fn use_opnd(&mut self, m: &model.Module, f: usize, oi: usize, rpo_i: u32, nv: usize) -> Result<(), profile.Fault> {
+        if m.opnd_kind.as_slice()[oi] != model.O_VALUE { return Result.Ok(()); }
+        let v = m.opnd_id.as_slice()[oi] as usize;
+        let d = if v < nv then self.def_rpo.as_slice()[v] else NONE;
+        if d == NONE { return Result.Err(fault_at(profile.FK_MALFORMED, f, "use of value defined in no reachable block")); }
+        let e = self.ext(rpo_i, d);
+        self.end.as_mut_slice()[v] = max_u32(self.end.as_slice()[v], e);
+        return Result.Ok(());
+    }
+
+    fn dfs(&mut self, m: &model.Module, bd: &blocks.Body) {
+        let nb = bd.nb;
+        resize_fill(&mut self.tin, nb, NONE);
+        resize_fill(&mut self.tout, nb, NONE);
+        self.rpo.clear();
+        self.stack.clear();
+        let mut clock = 0u32;
+        self.tin.as_mut_slice()[0] = clock;
+        clock = clock + 1;
+        self.stack.push(DfsFrame.{ blk: 0, k: 0 });
+        while !self.stack.is_empty() {
+            let sp = self.stack.len() - 1;
+            let bk = self.stack.as_slice()[sp].blk as usize;
+            let k = self.stack.as_slice()[sp].k as usize;
+            let (tl, th) = bd.targets(m, bk);
+            if k < th - tl {
+                self.stack.as_mut_slice()[sp].k = (k + 1) as% u32;
+                let s = m.tgt_blk.as_slice()[tl + k] as usize;
+                if s < nb && self.tin.as_slice()[s] == NONE {
+                    self.tin.as_mut_slice()[s] = clock;
+                    clock = clock + 1;
+                    self.stack.push(DfsFrame.{ blk: s as% u32, k: 0 });
+                }
+            } else {
+                self.tout.as_mut_slice()[bk] = clock;
+                clock = clock + 1;
+                self.rpo.push(bk as% u32);
+                let _ = self.stack.pop();
+            }
+        }
+        let mut lo: usize = 0;
+        let mut hi = self.rpo.len();
+        while lo + 1 < hi {
+            hi = hi - 1;
+            self.rpo.swap(lo, hi);
+            lo = lo + 1;
+        }
+        resize_fill(&mut self.rpo_of, nb, NONE);
+        for i in 0..self.rpo.len() {
+            let b = self.rpo.as_slice()[i] as usize;
+            self.rpo_of.as_mut_slice()[b] = i as% u32;
+        }
+    }
+
+    fn loops(&mut self, m: &model.Module, bd: &blocks.Body) -> bool {
+        let nb = bd.nb;
+        let nr = self.rpo.len();
+        resize_fill(&mut self.pred_start, nb + 1, 0u32);
+        for ri in 0..nr {
+            let b = self.rpo.as_slice()[ri] as usize;
+            let (tl, th) = bd.targets(m, b);
+            for ti in tl..th {
+                let s = m.tgt_blk.as_slice()[ti] as usize;
+                if s < nb {
+                    self.pred_start.as_mut_slice()[s + 1] = self.pred_start.as_slice()[s + 1] + 1;
+                }
+            }
+        }
+        for i in 0..nb {
+            self.pred_start.as_mut_slice()[i + 1] = self.pred_start.as_slice()[i + 1] + self.pred_start.as_slice()[i];
+        }
+        resize_fill(&mut self.preds, self.pred_start.as_slice()[nb] as usize, 0u32);
+        self.work.clear();
+        self.work.extend_from_slice(&self.pred_start.as_slice()[0..nb]);
+        let mut irreducible = false;
+        let mut any_loop = false;
+        for ri in 0..nr {
+            let b = self.rpo.as_slice()[ri];
+            let (tl, th) = bd.targets(m, b as usize);
+            for ti in tl..th {
+                let s = m.tgt_blk.as_slice()[ti] as usize;
+                if s >= nb { continue; }
+                let at = self.work.as_slice()[s] as usize;
+                self.preds.as_mut_slice()[at] = b;
+                self.work.as_mut_slice()[s] = (at + 1) as% u32;
+                if self.rpo_of.as_slice()[s] <= self.rpo_of.as_slice()[b as usize] {
+                    if self.ancestor(s, b as usize) {
+                        any_loop = true;
+                    } else {
+                        irreducible = true;
+                    }
+                }
+            }
+        }
+        resize_fill(&mut self.block_loop, nr, NONE);
+        self.loop_hdr.clear();
+        self.loop_end.clear();
+        self.loop_parent.clear();
+        if irreducible || !any_loop { return irreducible; }
+        let mut hr = nr;
+        while hr > 0 {
+            hr = hr - 1;
+            let h = self.rpo.as_slice()[hr] as usize;
+            let ps = self.pred_start.as_slice()[h] as usize;
+            let pe = self.pred_start.as_slice()[h + 1] as usize;
+            let mut is_header = false;
+            for k in ps..pe {
+                if self.ancestor(h, self.preds.as_slice()[k] as usize) {
+                    is_header = true;
+                    break;
+                }
+            }
+            if !is_header { continue; }
+            let l = self.loop_hdr.len() as% u32;
+            self.loop_hdr.push(hr as% u32);
+            self.loop_end.push(hr as% u32);
+            self.loop_parent.push(NONE);
+            self.block_loop.as_mut_slice()[hr] = l;
+            let mut end = hr as% u32;
+            self.work.clear();
+            for k in ps..pe {
+                let p = self.preds.as_slice()[k];
+                if self.ancestor(h, p as usize) { self.work.push(p); }
+            }
+            while !self.work.is_empty() {
+                let x = match self.work.pop() {
+                    Option.Some(v) => v as usize,
+                    Option.None => { break; }
+                };
+                if x == h { continue; }
+                let xr = self.rpo_of.as_slice()[x] as usize;
+                if xr < hr || !self.ancestor(h, x) {
+                    resize_fill(&mut self.block_loop, nr, NONE);
+                    self.loop_hdr.clear();
+                    self.loop_end.clear();
+                    self.loop_parent.clear();
+                    return true;
+                }
+                let inner = self.block_loop.as_slice()[xr];
+                let mut from = x;
+                if inner == NONE {
+                    self.block_loop.as_mut_slice()[xr] = l;
+                    end = max_u32(end, xr as% u32);
+                } else {
+                    let mut top = inner;
+                    while self.loop_parent.as_slice()[top as usize] != NONE {
+                        top = self.loop_parent.as_slice()[top as usize];
+                    }
+                    if top == l { continue; }
+                    let hdr_rpo = self.loop_hdr.as_slice()[top as usize] as usize;
+                    let hdr = self.rpo.as_slice()[hdr_rpo] as usize;
+                    if hdr_rpo < hr || !self.ancestor(h, hdr) {
+                        resize_fill(&mut self.block_loop, nr, NONE);
+                        self.loop_hdr.clear();
+                        self.loop_end.clear();
+                        self.loop_parent.clear();
+                        return true;
+                    }
+                    self.loop_parent.as_mut_slice()[top as usize] = l;
+                    end = max_u32(end, self.loop_end.as_slice()[top as usize]);
+                    from = hdr;
+                }
+                let s = self.pred_start.as_slice()[from] as usize;
+                let e = self.pred_start.as_slice()[from + 1] as usize;
+                for k in s..e {
+                    let p = self.preds.as_slice()[k];
+                    if (p as usize) != h { self.work.push(p); }
+                }
+            }
+            self.loop_end.as_mut_slice()[l as usize] = end;
+        }
+        return false;
+    }
+
+    fn defs(&mut self, m: &model.Module, bd: &blocks.Body, tys: &[abi.Ty]) -> Result<(), profile.Fault> {
+        let nv = bd.nv;
+        let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
+        resize_fill(&mut self.def_rpo, nv, NONE);
+        resize_fill(&mut self.def_blk, nv, NONE);
+        resize_fill(&mut self.def_inst, nv, NONE);
+        resize_fill(&mut self.def_param_idx, nv, NONE);
+        resize_fill(&mut self.kind, nv, Vk.Dead);
+        let nr = self.rpo.len();
+        for i in 0..nr {
+            let blk = self.rpo.as_slice()[i] as usize;
+            let (p0, np) = bd.params(m, blk);
+            for pi in 0..np {
+                let p = (p0 + pi) as usize;
+                if p < nv {
+                    self.def_rpo.as_mut_slice()[p] = i as% u32;
+                    self.def_blk.as_mut_slice()[p] = blk as% u32;
+                    self.def_param_idx.as_mut_slice()[p] = pi;
+                }
+            }
+            let (il, ih) = bd.insts(m, blk);
+            if ih > m.ins_op.len() {
+                return Result.Err(fault_at(profile.FK_MALFORMED, bd.f, "instruction span out of range"));
+            }
+            for k in il..ih {
+                let r = m.ins_res.as_slice()[k];
+                if r == NONE { continue; }
+                let ri = r as usize;
+                if ri >= nv {
+                    return Result.Err(fault_at(profile.FK_MALFORMED, bd.f, "instruction result out of range"));
+                }
+                self.def_rpo.as_mut_slice()[ri] = i as% u32;
+                self.def_blk.as_mut_slice()[ri] = blk as% u32;
+                self.def_inst.as_mut_slice()[ri] = k as% u32;
+                if m.ins_op.as_slice()[k] == tk.IR_T_KW_SLOT {
+                    self.kind.as_mut_slice()[ri] = Vk.Slot;
+                }
+            }
+        }
+        for v in 0..nv {
+            if self.def_rpo.as_slice()[v] == NONE { continue; }
+            let t = m.val_ty.as_slice()[vlo + v] as usize;
+            if t >= tys.len() {
+                return Result.Err(fault_at(profile.FK_MALFORMED, bd.f, "type id out of range"));
+            }
+            if self.kind.as_slice()[v].is_slot() { continue; }
+            let ty = tys[t];
+            match ty {
+                abi.Ty.Sc(s) => {
+                    self.kind.as_mut_slice()[v] = if s.is_fp() then Vk.Fpr(s) else Vk.Gpr(s);
+                }
+                abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, align: _ } => {
+                    self.kind.as_mut_slice()[v] = Vk.Mem(ty);
+                }
+                abi.Ty.Bad(code) => {
+                    let mut err = abi.ty_fault(code);
+                    err.func = bd.f as% u32;
+                    return Result.Err(err);
+                }
+            }
+        }
+        return Result.Ok(());
+    }
+
+    fn last_uses(&mut self, m: &model.Module, bd: &blocks.Body, nr: usize) {
+        let mut has_opnds = false;
+        let mut lo = 0usize;
+        let mut hi = 0usize;
+        for i in 0..nr {
+            let blk = self.rpo.as_slice()[i] as usize;
+            let (il, ih) = bd.insts(m, blk);
+            for k in il..ih {
+                let ol = m.ins_opnd_lo.as_slice()[k] as usize;
+                let on = m.ins_opnd_n.as_slice()[k] as usize;
+                if on > 0 {
+                    if !has_opnds {
+                        lo = ol;
+                        hi = ol + on;
+                        has_opnds = true;
+                    } else {
+                        if ol < lo { lo = ol; }
+                        if ol + on > hi { hi = ol + on; }
+                    }
+                }
+            }
+        }
+        if !has_opnds || hi <= lo {
+            self.opnd_base = 0;
+            self.last_use.clear();
+        } else {
+            self.opnd_base = lo as% u32;
+            resize_fill(&mut self.last_use, hi - lo, false);
+        }
+        let base = self.opnd_base as usize;
+        resize_fill(&mut self.unused, bd.nv, false);
+        resize_fill(&mut self.seen, bd.nv, NONE);
+        for i in 0..nr {
+            let blk = self.rpo.as_slice()[i] as usize;
+            let stamp = i as% u32;
+            let top = m.blk_topnd.as_slice()[bd.blo + blk];
+            if top != NONE {
+                let oi = top as usize;
+                if m.opnd_kind.as_slice()[oi] == model.O_VALUE {
+                    let v = m.opnd_id.as_slice()[oi] as usize;
+                    if v < bd.nv { self.seen.as_mut_slice()[v] = stamp; }
+                }
+            }
+            let (tl, th) = bd.targets(m, blk);
+            for ti in tl..th {
+                let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
+                let on = m.tgt_opnd_n.as_slice()[ti] as usize;
+                for oi in ol..ol + on {
+                    if m.opnd_kind.as_slice()[oi] == model.O_VALUE {
+                        let v = m.opnd_id.as_slice()[oi] as usize;
+                        if v < bd.nv { self.seen.as_mut_slice()[v] = stamp; }
+                    }
+                }
+            }
+            let (il, ih) = bd.insts(m, blk);
+            let mut k = ih;
+            while k > il {
+                k = k - 1;
+                let r = m.ins_res.as_slice()[k];
+                if r != NONE && (r as usize) < bd.nv {
+                    let ri = r as usize;
+                    self.unused.as_mut_slice()[ri] = self.seen.as_slice()[ri] != stamp;
+                }
+                let ol = m.ins_opnd_lo.as_slice()[k] as usize;
+                let on = m.ins_opnd_n.as_slice()[k] as usize;
+                let mut oi = ol + on;
+                while oi > ol {
+                    oi = oi - 1;
+                    if m.opnd_kind.as_slice()[oi] == model.O_VALUE {
+                        let v = m.opnd_id.as_slice()[oi] as usize;
+                        if v < bd.nv {
+                            if has_opnds && hi > lo && oi >= base && (oi - base) < self.last_use.len() {
+                                self.last_use.as_mut_slice()[oi - base] = self.seen.as_slice()[v] != stamp;
+                            }
+                            self.seen.as_mut_slice()[v] = stamp;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn home_class(&self, v: usize) -> (u32, u32) {
+        return match self.kind.as_slice()[v] {
+            Vk.Mem(t) => match t {
+                abi.Ty.Mem.{ size, align } => (abi.align_up32(size, 8), max_u32(align, 8)),
+                abi.Ty.Vec(vv) => if vv.size == 16 then (16u32, 16u32) else (8u32, 8u32),
+                _ => (16u32, 8u32),
+            },
+            _ => (8u32, 8u32),
+        };
+    }
+
+    fn build_frame(
+        &mut self,
+        m: &model.Module,
+        bd: &blocks.Body,
+        l: &layout.Layouts,
+        walk: &mut layout.MaskWalk,
+        tys: &[abi.Ty],
+        nr: usize,
+        scratch_need: u64,
+    ) -> Result<(), profile.Fault> {
+        let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
+        let mut out = 0u32;
+        let mut slots = 0u64;
+        self.slot_list.clear();
+        let mut has_vec = false;
+        for ri in 0..nr {
+            let blk = self.rpo.as_slice()[ri] as usize;
+            let (il, ih) = bd.insts(m, blk);
+            for k in il..ih {
+                let op = m.ins_op.as_slice()[k];
+                let ol = m.ins_opnd_lo.as_slice()[k] as usize;
+                let on = m.ins_opnd_n.as_slice()[k] as usize;
+                if op == tk.IR_T_KW_CALL {
+                    if on > 0 && m.opnd_kind.as_slice()[ol] == model.O_FUNC {
+                        let g = m.opnd_id.as_slice()[ol] as usize;
+                        if g < m.fns() {
+                            let n = abi.classify_param_ids(tys, m.fn_params.row(g), false, &mut self.args);
+                            out = max_u32(out, n);
+                        }
+                    }
+                } else if op == tk.IR_T_CALL_DOT_IND {
+                    if on > 0 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                        let fv = m.opnd_id.as_slice()[ol] as usize;
+                        if fv < bd.nv {
+                            let ft = m.val_ty.as_slice()[vlo + fv];
+                            if (ft as usize) < m.types.len() && m.types.tag_of(ft) == types.TK_FN {
+                                let np = m.types.a_of(ft) as usize;
+                                let xs = m.types.x(ft);
+                                if np <= xs.len() {
+                                    let n = abi.classify_param_ids(tys, &xs[0..np], true, &mut self.args);
+                                    out = max_u32(out, n);
+                                }
+                            }
+                        }
+                    } else if on > 0 && m.opnd_kind.as_slice()[ol] == model.O_FUNC {
+                        let g = m.opnd_id.as_slice()[ol] as usize;
+                        if g < m.fns() {
+                            let n = abi.classify_param_ids(tys, m.fn_params.row(g), true, &mut self.args);
+                            out = max_u32(out, n);
+                        }
+                    }
+                } else if op == tk.IR_T_INTR {
+                    let intr = m.ins_intr.as_slice()[k];
+                    if intr != NONE && (intr as usize) < m.intr.rows() {
+                        match ccall_argc(m.intr.row(intr as usize)) {
+                            Option.Some(n) => {
+                                let st = if n > 8 then ((n - 8) as u32) * 8u32 else 0u32;
+                                out = max_u32(out, st);
+                            }
+                            Option.None => {}
+                        }
+                    }
+                } else if is_vec_op(op) {
+                    has_vec = true;
+                } else if op == tk.IR_T_KW_SLOT {
+                    let r = m.ins_res.as_slice()[k];
+                    if r == NONE { continue; }
+                    let t = m.ins_ty.as_slice()[k];
+                    if t == NONE || (t as usize) >= m.types.len() {
+                        return Result.Err(fault_at(profile.FK_MALFORMED, bd.f, "slot without a type"));
+                    }
+                    let (ok_p, pt) = abi.pointee(m, t);
+                    if !ok_p {
+                        return Result.Err(fault_at(profile.FK_MALFORMED, bd.f, "slot of a non-pointer"));
+                    }
+                    let (ok_l, lsz, lal, _) = abi.lay_of(l, pt);
+                    if !ok_l {
+                        return Result.Err(fault_at(profile.FK_UNSUPPORTED, bd.f, "slot without a layout"));
+                    }
+                    if lal > profile.MAX_AGG_ALIGN || lsz > profile.FRAME_MAX {
+                        return Result.Err(fault_at(profile.FK_UNSUPPORTED, bd.f, "slot too large or over-aligned"));
+                    }
+                    slots = align_up64(slots, lal);
+                    self.slot_list.push(SlotEntry.{ v: r as usize, off: slots });
+                    slots = slots + lsz;
+                    if slots > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
+                }
+            }
+        }
+        let out64 = align_up64(out as u64, 16);
+        let slot_base = out64;
+        let scratch_off = align_up64(slot_base + slots, 16);
+        let vtmp_off = align_up64(scratch_off + scratch_need, 16);
+        let x8_off = vtmp_off + (if has_vec then 32u64 else 0u64);
+        let rt = m.fn_ret.as_slice()[bd.f];
+        let mut ret_mem = false;
+        if rt != NONE && (rt as usize) < tys.len() {
+            ret_mem = match tys[rt as usize] {
+                abi.Ty.Mem.{ size: _, align: _ } => true,
+                _ => false,
+            };
+        }
+        let homes_base64 = align_up64(x8_off + (if ret_mem then 8u64 else 0u64), 16);
+        if homes_base64 > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
+        self.scratch_off = scratch_off as% u32;
+        self.vtmp_off = vtmp_off as% u32;
+        self.x8_off = x8_off as% u32;
+        let homes_base = homes_base64 as% u32;
+        let nv = bd.nv;
+        resize_fill(&mut self.home, nv, 0u32);
+        for i in 0..self.slot_list.len() {
+            let e = self.slot_list.as_slice()[i];
+            self.home.as_mut_slice()[e.v] = (slot_base + e.off) as% u32;
+        }
+        let ip = inplace.in_place_loads(m, bd.f);
+        resize_fill(&mut self.in_place, nv, false);
+        for v in 0..nv {
+            let s = ip.as_slice()[v];
+            if s == blocks.NONE || (s as usize) >= nv { continue; }
+            let is_agg = match self.kind.as_slice()[v] {
+                Vk.Mem(abi.Ty.Mem.{ size: _, align: _ }) => true,
+                _ => false,
+            };
+            if is_agg && !walk.may_hold_mask(l, m, m.val_ty.as_slice()[vlo + v]) {
+                self.in_place.as_mut_slice()[v] = true;
+                self.home.as_mut_slice()[v] = self.home.as_slice()[s as usize];
+            }
+        }
+        resize_fill(&mut self.bucket_start, nr + 1, 0u32);
+        resize_fill(&mut self.bucket_end, nr + 1, 0u32);
+        for v in 0..nv {
+            if self.kind.as_slice()[v].needs_home() && !self.in_place.as_slice()[v] {
+                let st = self.start.as_slice()[v] as usize;
+                let en = self.end.as_slice()[v] as usize;
+                self.bucket_start.as_mut_slice()[st + 1] = self.bucket_start.as_slice()[st + 1] + 1;
+                self.bucket_end.as_mut_slice()[en + 1] = self.bucket_end.as_slice()[en + 1] + 1;
+            }
+        }
+        for i in 0..nr {
+            self.bucket_start.as_mut_slice()[i + 1] = self.bucket_start.as_slice()[i + 1] + self.bucket_start.as_slice()[i];
+            self.bucket_end.as_mut_slice()[i + 1] = self.bucket_end.as_slice()[i + 1] + self.bucket_end.as_slice()[i];
+        }
+        let total = self.bucket_start.as_slice()[nr] as usize;
+        resize_fill(&mut self.order, total, 0u32);
+        resize_fill(&mut self.order_end, total, 0u32);
+        self.work.clear();
+        self.work.extend_from_slice(&self.bucket_start.as_slice()[0..nr]);
+        self.seen.clear();
+        self.seen.extend_from_slice(&self.bucket_end.as_slice()[0..nr]);
+        for v in 0..nv {
+            if self.kind.as_slice()[v].needs_home() && !self.in_place.as_slice()[v] {
+                let st = self.start.as_slice()[v] as usize;
+                let ws = self.work.as_slice()[st] as usize;
+                self.order.as_mut_slice()[ws] = v as% u32;
+                self.work.as_mut_slice()[st] = (ws + 1) as% u32;
+                let en = self.end.as_slice()[v] as usize;
+                let es = self.seen.as_slice()[en] as usize;
+                self.order_end.as_mut_slice()[es] = v as% u32;
+                self.seen.as_mut_slice()[en] = (es + 1) as% u32;
+            }
+        }
+        self.free8.clear();
+        self.free_big.clear();
+        let mut top = 0u64;
+        for i in 0..nr {
+            let bs = self.bucket_start.as_slice()[i];
+            let be = self.bucket_start.as_slice()[i + 1];
+            for k in bs..be {
+                let v = self.order.as_slice()[k as usize] as usize;
+                let (sz, al) = self.home_class(v);
+                let mut off = 0u64;
+                if sz == 0 {
+                    off = 0;
+                } else if sz == 8 && al <= 8 {
+                    match self.free8.pop() {
+                        Option.Some(o) => { off = o as u64; }
+                        Option.None => {
+                            off = top;
+                            top = top + 8;
+                        }
+                    }
+                } else {
+                    let n = self.free_big.len();
+                    let lo = if n > 32 then n - 32 else 0usize;
+                    let mut found_j = n;
+                    let mut j = n;
+                    while j > lo {
+                        j = j - 1;
+                        let bs_j = self.free_big.as_slice()[j];
+                        if bs_j.size == sz && bs_j.align == al {
+                            found_j = j;
+                            break;
+                        }
+                    }
+                    if found_j < n {
+                        off = self.free_big.swap_remove(found_j).off as u64;
+                    } else {
+                        off = align_up64(top, al as u64);
+                        top = off + (sz as u64);
+                    }
+                }
+                if (homes_base as u64) + top > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
+                self.home.as_mut_slice()[v] = homes_base + (off as% u32);
+            }
+            let es = self.bucket_end.as_slice()[i];
+            let ee = self.bucket_end.as_slice()[i + 1];
+            for k in es..ee {
+                let v = self.order_end.as_slice()[k as usize] as usize;
+                let (sz, al) = self.home_class(v);
+                let off = self.home.as_slice()[v] - homes_base;
+                if sz == 8 && al <= 8 {
+                    self.free8.push(off);
+                } else if sz > 0 {
+                    self.free_big.push(BigSlot.{ size: sz, align: al, off: off });
+                }
+            }
+        }
+        let frame64 = align_up64((homes_base as u64) + top, 16);
+        if frame64 > profile.FRAME_MAX { return Result.Err(frame_too_large(bd.f)); }
+        self.frame = frame64 as% u32;
+        return Result.Ok(());
+    }
+
+    fn reg_classes(&mut self, m: &model.Module, bd: &blocks.Body, tys: &[abi.Ty]) {
+        self.class.clear();
+        self.class.reserve(bd.nv);
+        for v in 0..bd.nv {
+            let c = match self.kind.as_slice()[v] {
+                Vk.Gpr(_) => regalloc.CLASS_INT,
+                Vk.Fpr(_) => regalloc.CLASS_FLOAT,
+                Vk.Mem(abi.Ty.Vec(_)) => regalloc.CLASS_VEC,
+                _ => regalloc.CLASS_NONE,
+            };
+            self.class.push(c);
+        }
+        let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
+        resize_fill(&mut self.clobbers, bd.ni, false);
+        for b in 0..bd.nb {
+            let (il, ih) = bd.insts(m, b);
+            for row in il..ih {
+                let idx = row - bd.ilo;
+                if idx >= self.clobbers.len() { continue; }
+                let op = m.ins_op.as_slice()[row];
+                let mut clob = op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR;
+                if !clob && op == tk.IR_T_KW_REM {
+                    let mut rt = m.ins_ty.as_slice()[row];
+                    if rt == NONE {
+                        let r = m.ins_res.as_slice()[row];
+                        if r != NONE && (r as usize) < bd.nv { rt = m.val_ty.as_slice()[vlo + (r as usize)]; }
+                    }
+                    if rt != NONE && (rt as usize) < tys.len() {
+                        clob = match tys[rt as usize] {
+                            abi.Ty.Sc(s) => s.is_fp(),
+                            _ => false,
+                        };
+                    }
+                }
+                if clob { self.clobbers.as_mut_slice()[idx] = true; }
+            }
+        }
+    }
+
+    fn is_early_opnd(&self, m: &model.Module, reg: &[u8], oi: usize, k: u32) -> bool {
+        if m.opnd_kind.as_slice()[oi] != model.O_VALUE { return false; }
+        let v = m.opnd_id.as_slice()[oi] as usize;
+        let d = if v < self.def_rpo.len() then self.def_rpo.as_slice()[v] else NONE;
+        if d == NONE { return false; }
+        let def_blk = self.rpo.as_slice()[d as usize] as usize;
+        let def_pos = self.pos.as_slice()[def_blk];
+        let no_reg = v >= reg.len() || reg[v] == regalloc.NO_REG;
+        return def_pos > k && no_reg;
+    }
+
+    fn early_without_register(&mut self, m: &model.Module, bd: &blocks.Body, reg: &[u8]) -> bool {
+        resize_fill(&mut self.pos, bd.nb, NONE);
+        for k in 0..self.emit.len() {
+            let blk = self.emit.as_slice()[k] as usize;
+            self.pos.as_mut_slice()[blk] = k as% u32;
+        }
+        for k in 0..self.emit.len() {
+            let blk = self.emit.as_slice()[k] as usize;
+            let ku = k as% u32;
+            let (il, ih) = bd.insts(m, blk);
+            for row in il..ih {
+                let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+                let on = m.ins_opnd_n.as_slice()[row] as usize;
+                for oi in ol..ol + on {
+                    if self.is_early_opnd(m, reg, oi, ku) { return true; }
+                }
+            }
+            let top = m.blk_topnd.as_slice()[bd.blo + blk];
+            if top != NONE && self.is_early_opnd(m, reg, top as usize, ku) { return true; }
+            let (tl, th) = bd.targets(m, blk);
+            for ti in tl..th {
+                let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
+                let on = m.tgt_opnd_n.as_slice()[ti] as usize;
+                for oi in ol..ol + on {
+                    if self.is_early_opnd(m, reg, oi, ku) { return true; }
+                }
+            }
+        }
+        return false;
+    }
+
+    fn ownership(&mut self, asg: &regalloc.Assignment, f: usize) -> Result<(), profile.Fault> {
+        if asg.is_empty() { return Result.Ok(()); }
+        self.own_first.extend_from_slice(asg.first.as_slice());
+        self.own_last.extend_from_slice(asg.last.as_slice());
+        for v in 0..asg.reg.len() {
+            let r = asg.reg.as_slice()[v];
+            if r == regalloc.NO_REG {
+                self.own.push(NO_REG);
+            } else if v < self.class.len() && self.class.as_slice()[v] == regalloc.CLASS_INT {
+                self.own.push(19u8 + (r % INTS));
+            } else {
+                self.own.push(8u8 + (r % FLOATS));
+            }
+        }
+        for r in 0..INTS {
+            if (asg.int_used & (1u32 << (r as u32))) != 0 {
+                self.saved.push(SavedReg.{ fp: false, reg: 19u8 + r });
+            }
+        }
+        for r in 0..FLOATS {
+            if (asg.float_used & (1u32 << (r as u32))) != 0 {
+                self.saved.push(SavedReg.{ fp: true, reg: 8u8 + r });
+            }
+        }
+        let fsz = align_up64((self.frame as u64) + 8u64 * (self.saved.len() as u64), 16);
+        if fsz > profile.FRAME_MAX { return Result.Err(frame_too_large(f)); }
+        self.frame = fsz as% u32;
+        return Result.Ok(());
+    }
+
+    fn bump_use(&mut self, m: &model.Module, oi: usize) {
+        if m.opnd_kind.as_slice()[oi] != model.O_VALUE { return; }
+        let v = m.opnd_id.as_slice()[oi] as usize;
+        if v < self.uses.len() {
+            let c = self.uses.as_slice()[v];
+            if c < 255 { self.uses.as_mut_slice()[v] = c + 1; }
+        }
+    }
+
+    fn fusible_scalar(&self, m: &model.Module, bd: &blocks.Body, tys: &[abi.Ty], vlo: usize, oi: usize) -> (bool, bool) {
+        let okind = m.opnd_kind.as_slice()[oi];
+        if okind == model.O_CONST { return (true, true); }
+        if okind != model.O_VALUE { return (false, false); }
+        let v = m.opnd_id.as_slice()[oi] as usize;
+        if v >= bd.nv || self.kind.as_slice()[v].is_slot() { return (false, false); }
+        let t = m.val_ty.as_slice()[vlo + v] as usize;
+        if t >= tys.len() { return (false, false); }
+        let is_sc = match tys[t] {
+            abi.Ty.Sc(_) => true,
+            _ => false,
+        };
+        return (is_sc, false);
+    }
+
+    fn fusion(&mut self, m: &model.Module, bd: &blocks.Body, tys: &[abi.Ty]) {
+        resize_fill(&mut self.uses, bd.nv, 0u8);
+        for blk in 0..bd.nb {
+            let (il, ih) = bd.insts(m, blk);
+            for row in il..ih {
+                let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+                let on = m.ins_opnd_n.as_slice()[row] as usize;
+                for oi in ol..ol + on {
+                    self.bump_use(m, oi);
+                }
+            }
+            let top = m.blk_topnd.as_slice()[bd.blo + blk];
+            if top != NONE { self.bump_use(m, top as usize); }
+            let (tl, th) = bd.targets(m, blk);
+            for ti in tl..th {
+                let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
+                let on = m.tgt_opnd_n.as_slice()[ti] as usize;
+                for oi in ol..ol + on {
+                    self.bump_use(m, oi);
+                }
+            }
+        }
+        resize_fill(&mut self.fused, bd.nb, NONE);
+        let vlo = m.fn_val_lo.as_slice()[bd.f] as usize;
+        let base = self.opnd_base as usize;
+        for ri in 0..self.rpo.len() {
+            let blk = self.rpo.as_slice()[ri] as usize;
+            if m.blk_tkind.as_slice()[bd.blo + blk] != model.TM_CBR { continue; }
+            let top = m.blk_topnd.as_slice()[bd.blo + blk];
+            if top == NONE || m.opnd_kind.as_slice()[top as usize] != model.O_VALUE { continue; }
+            let c = m.opnd_id.as_slice()[top as usize] as usize;
+            if c >= bd.nv || self.uses.as_slice()[c] != 1 { continue; }
+            let j = self.def_inst.as_slice()[c];
+            if j == NONE || self.def_blk.as_slice()[c] != (blk as% u32) || self.def_param_idx.as_slice()[c] != NONE {
+                continue;
+            }
+            let ji = j as usize;
+            if !is_cmp_op(m.ins_op.as_slice()[ji]) || m.ins_opnd_n.as_slice()[ji] != 2 { continue; }
+            let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
+            let (ok0, c0) = self.fusible_scalar(m, bd, tys, vlo, ol);
+            let (ok1, c1) = self.fusible_scalar(m, bd, tys, vlo, ol + 1);
+            if !ok0 || !ok1 || (c0 && c1) { continue; }
+            self.fused.as_mut_slice()[blk] = j;
+            let r0 = if !c0 then m.opnd_id.as_slice()[ol] else NONE;
+            let r1 = if !c1 then m.opnd_id.as_slice()[ol + 1] else NONE;
+            let (il, ih) = bd.insts(m, blk);
+            for k in il..ih {
+                let kol = m.ins_opnd_lo.as_slice()[k] as usize;
+                let kon = m.ins_opnd_n.as_slice()[k] as usize;
+                for oi in kol..kol + kon {
+                    if m.opnd_kind.as_slice()[oi] == model.O_VALUE {
+                        let v = m.opnd_id.as_slice()[oi];
+                        if (r0 != NONE && v == r0) || (r1 != NONE && v == r1) {
+                            if oi >= base && (oi - base) < self.last_use.len() {
+                                self.last_use.as_mut_slice()[oi - base] = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn run(
+        &mut self,
+        m: &model.Module,
+        l: &layout.Layouts,
+        walk: &mut layout.MaskWalk,
+        tys: &[abi.Ty],
+        f: usize,
+    ) -> Result<(), profile.Fault> {
+        if f >= m.fns() || !m.has_body(f) {
+            return Result.Err(fault_at(profile.FK_MALFORMED, f, "function has no body"));
+        }
+        let bd = blocks.body(m, f);
+        let nb = bd.nb;
+        let nv = bd.nv;
+        if nb == 0 {
+            return Result.Err(fault_at(profile.FK_MALFORMED, f, "body has no blocks"));
+        }
+        self.dfs(m, &bd);
+        let nr = self.rpo.len();
+        self.irreducible = self.loops(m, &bd);
+        self.defs(m, &bd, tys)?;
+        self.start.clear();
+        self.start.extend_from_slice(self.def_rpo.as_slice());
+        self.end.clear();
+        self.end.extend_from_slice(self.def_rpo.as_slice());
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let mut scratch_need = 0u64;
+        for i in 0..nr {
+            let blk = self.rpo.as_slice()[i] as usize;
+            let iu = i as% u32;
+            let (il, ih) = bd.insts(m, blk);
+            for k in il..ih {
+                let ol = m.ins_opnd_lo.as_slice()[k] as usize;
+                let on = m.ins_opnd_n.as_slice()[k] as usize;
+                for oi in ol..ol + on {
+                    self.use_opnd(m, f, oi, iu, nv)?;
+                }
+            }
+            let top = m.blk_topnd.as_slice()[bd.blo + blk];
+            if top != NONE { self.use_opnd(m, f, top as usize, iu, nv)?; }
+            let (tl, th) = bd.targets(m, blk);
+            for ti in tl..th {
+                let tb = m.tgt_blk.as_slice()[ti];
+                let tr = if (tb as usize) < nb then self.rpo_of.as_slice()[tb as usize] else NONE;
+                if tr == NONE {
+                    return Result.Err(fault_at(profile.FK_MALFORMED, f, "branch to an unknown block"));
+                }
+                let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
+                let on = m.tgt_opnd_n.as_slice()[ti] as usize;
+                let mut need = 0u64;
+                for pi in 0..on {
+                    let oi = ol + pi;
+                    self.use_opnd(m, f, oi, iu, nv)?;
+                    if m.opnd_kind.as_slice()[oi] == model.O_VALUE {
+                        let v = m.opnd_id.as_slice()[oi] as usize;
+                        if v < nv && self.def_blk.as_slice()[v] == tb && self.def_param_idx.as_slice()[v] != NONE && self.def_param_idx.as_slice()[v] != (pi as% u32) {
+                            let t = m.val_ty.as_slice()[vlo + v] as usize;
+                            let mut sz = if t < tys.len() then tys[t].size() as u64 else 8u64;
+                            if sz < 8 { sz = 8; }
+                            need = need + align_up64(sz, 8);
+                        }
+                    }
+                }
+                scratch_need = max_u64(scratch_need, need);
+                let ext = self.ext(iu, tr);
+                let (p0, np) = bd.params(m, tb as usize);
+                for pj in 0..np {
+                    let p = (p0 + pj) as usize;
+                    if p >= nv {
+                        return Result.Err(fault_at(profile.FK_MALFORMED, f, "block parameter out of range"));
+                    }
+                    self.start.as_mut_slice()[p] = min_u32(self.start.as_slice()[p], iu);
+                    self.end.as_mut_slice()[p] = max_u32(self.end.as_slice()[p], ext);
+                }
+            }
+        }
+        if !self.irreducible && !self.loop_hdr.is_empty() {
+            for v in 0..nv {
+                if self.def_rpo.as_slice()[v] == NONE { continue; }
+                let st = self.start.as_slice()[v];
+                let mut en = self.end.as_slice()[v];
+                let mut li = self.loop_hdr.len();
+                while li > 0 {
+                    li = li - 1;
+                    let h = self.loop_hdr.as_slice()[li];
+                    if h > en { break; }
+                    if h > st { en = max_u32(en, self.loop_end.as_slice()[li]); }
+                }
+                self.end.as_mut_slice()[v] = en;
+            }
+        }
+        if self.irreducible && nr > 0 {
+            let last_rpo = (nr - 1) as% u32;
+            for v in 0..nv {
+                if self.def_rpo.as_slice()[v] != NONE {
+                    self.start.as_mut_slice()[v] = 0;
+                    self.end.as_mut_slice()[v] = last_rpo;
+                }
+            }
+        }
+        self.last_uses(m, &bd, nr);
+        self.build_frame(m, &bd, l, walk, tys, nr, scratch_need)?;
+        self.own.clear();
+        self.own_first.clear();
+        self.own_last.clear();
+        self.uses.clear();
+        self.saved.clear();
+        self.fused.clear();
+        self.emit.clear();
+        if m.mode == model.MODE_RELEASE {
+            self.reg_classes(m, &bd, tys);
+            self.in_reg.clear();
+            self.in_reg.reserve(nv);
+            for v in 0..nv {
+                self.in_reg.push(self.class.as_slice()[v] != regalloc.CLASS_NONE);
+            }
+            self.emit = blocks.rotated_order(m, f, self.in_reg.as_slice());
+            let mut asg = regalloc.assign(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), pools());
+            if self.early_without_register(m, &bd, asg.reg.as_slice()) {
+                self.emit = blocks.order(m, f);
+                asg = regalloc.assign(m, f, self.emit.as_slice(), self.class.as_slice(), self.clobbers.as_slice(), pools());
+            }
+            self.ownership(&asg, f)?;
+            self.fusion(m, &bd, tys);
+        } else {
+            self.emit.extend_from_slice(self.rpo.as_slice());
+        }
+        return Result.Ok(());
+    }
+}
