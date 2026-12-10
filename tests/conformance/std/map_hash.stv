@@ -1,0 +1,273 @@
+//~ STDOUT map_hash.stdout
+// std.cmp, std.hash, and std.map.HashMap: traits on primitives/str/String/[u8]/Id,
+// zero-alloc get_with/get_mut_with, hash collisions + backward-shift delete, rehash growth,
+// ZST keys/values, views, and Send/Sync across threads.
+
+import std.cell;
+import std.cmp;
+import std.debug;
+import std.hash;
+import std.idx;
+import std.io;
+import std.map;
+import std.string;
+import std.thread;
+
+struct Tag {}
+
+struct UnitKey {}
+
+impl cmp.Eq for UnitKey {
+    fn eq(&self, _other: &Self) -> bool {
+        return true;
+    }
+}
+
+impl hash.Hash for UnitKey {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u8(1);
+    }
+}
+
+struct BadHashKey {
+    pub id: u32,
+    pub group: u32,
+}
+
+impl cmp.Eq for BadHashKey {
+    fn eq(&self, other: &Self) -> bool {
+        return self.id == other.id;
+    }
+}
+
+impl hash.Hash for BadHashKey {
+    fn hash(&self, h: &mut hash.Hasher) {
+        // Force collisions within the same group.
+        h.write_u32(self.group);
+    }
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = hash.Hasher.new();
+    s.hash(&mut h);
+    return h.finish();
+}
+
+fn hash_bytes(b: &[u8]) -> u64 {
+    let mut h = hash.Hasher.new();
+    b.hash(&mut h);
+    return h.finish();
+}
+
+fn check_cmp_and_hash_impls() {
+    let a8: i8 = -5;
+    let b8: i8 = 5;
+    let a16: i16 = -100;
+    let b16: i16 = 200;
+    let a32: i32 = -1;
+    let b32: i32 = 1;
+    let a64: i64 = -1000000;
+    let b64: i64 = 1000000;
+    let ais: isize = -9;
+    let bis: isize = -9;
+    let u8a: u8 = 1;
+    let u8b: u8 = 2;
+    let u16a: u16 = 3;
+    let u16b: u16 = 4;
+    let u32a: u32 = 5;
+    let u32b: u32 = 5;
+    let u64a: u64 = 10;
+    let u64b: u64 = 20;
+    let usa: usize = 7;
+    let usb: usize = 9;
+    let bf = false;
+    let bt = true;
+    let ca = 'a';
+    let cb = 'z';
+
+    debug.assert(a8.cmp(&b8).is_less() && b8.cmp(&a8).is_greater(), "i8 ord");
+    debug.assert(a16.cmp(&b16).is_less() && !a16.eq(&b16), "i16");
+    debug.assert(a32.cmp(&b32).is_less() && a32.eq(&a32), "i32");
+    debug.assert(a64.cmp(&b64).is_less(), "i64");
+    debug.assert(ais.cmp(&bis).is_eq() && ais.eq(&bis), "isize");
+    debug.assert(u8a.cmp(&u8b).is_less(), "u8");
+    debug.assert(u16a.cmp(&u16b).is_less(), "u16");
+    debug.assert(u32a.cmp(&u32b).is_eq() && u32a.eq(&u32b), "u32");
+    debug.assert(u64b.cmp(&u64a).is_greater(), "u64");
+    debug.assert(usa.cmp(&usb).is_less(), "usize");
+    debug.assert(bf.cmp(&bt).is_less() && !bf.eq(&bt), "bool");
+    debug.assert(ca.cmp(&cb).is_less() && ca.eq(&ca), "char");
+    debug.assert("abc".cmp("abd").is_less() && "abc".eq("abc") && !"abc".eq("ab"), "str");
+
+    let s1 = string.String.from_str("hello");
+    let s2 = string.String.from_str("hello");
+    let s3 = string.String.from_str("world");
+    debug.assert(s1.eq(&s2) && s1.cmp(&s3).is_less(), "String cmp");
+    let mut h_str = hash.Hasher.new();
+    s1.hash(&mut h_str);
+    debug.assert(hash_str("hello") == h_str.finish(), "str and String hash match");
+
+    let b1: [u8; 3] = [1, 2, 3];
+    let b2: [u8; 2] = [1, 2];
+    let b3: [u8; 1] = [3];
+    let mut h1 = hash.Hasher.new();
+    (&b1[0..2]).hash(&mut h1);
+    (&b3[0..1]).hash(&mut h1);
+    let mut h2 = hash.Hasher.new();
+    (&b1[0..1]).hash(&mut h2);
+    (&b1[1..3]).hash(&mut h2);
+    debug.assert(h1.finish() != h2.finish(), "[u8] length framing");
+    debug.assert(hash_bytes(&b2[0..2]) != hash_bytes(&b1[0..3]), "[u8] hash diff");
+
+    let id1 = idx.Id::<Tag>.new(3);
+    let id2 = idx.Id::<Tag>.new(9);
+    debug.assert(cmp.Eq.eq(&id1, &id1) && id1.cmp(&id2).is_less(), "Id eq/ord");
+    let mut hm = map.HashMap::<idx.Id<Tag>, u32>.new();
+    let _ = hm.insert(id1, 11);
+    let _ = hm.insert(id2, 22);
+    debug.assert(*hm.get(&id1).unwrap() == 11 && *hm.get(&id2).unwrap() == 22, "Id in HashMap");
+    io.print("traits ok\n");
+}
+
+fn check_collisions_and_delete() {
+    let mut m = map.HashMap::<BadHashKey, u32>.with_capacity(8);
+    debug.assert(m.capacity() >= 8, "with_capacity");
+    // Group 1 collides heavily, group 2 mixes nearby so clusters overlap and wrap around.
+    for i in 0u32..24 {
+        let g: u32 = if i % 3 == 0 then 2 else 1;
+        let _ = m.insert(BadHashKey.{ id: i, group: g }, i * 10);
+    }
+    debug.assert(m.len() == 24, "24 colliding keys");
+    // Delete every even key (tests backward-shift across colliding/non-colliding clusters).
+    for i in 0u32..24 {
+        if i % 2 == 0 {
+            let k = BadHashKey.{ id: i, group: if i % 3 == 0 then 2 else 1 };
+            let r = m.remove(&k);
+            debug.assert(r.is_some() && r.unwrap() == i * 10, "remove even");
+        }
+    }
+    debug.assert(m.len() == 12, "12 odd left");
+    for i in 0u32..24 {
+        let k = BadHashKey.{ id: i, group: if i % 3 == 0 then 2 else 1 };
+        if i % 2 == 0 {
+            debug.assert(!m.contains_key(&k), "even gone");
+        } else {
+            debug.assert(*m.get(&k).unwrap() == i * 10, "odd still reachable");
+        }
+    }
+    // Reinsert removed keys and overwrite existing ones.
+    for i in 0u32..24 {
+        let k = BadHashKey.{ id: i, group: if i % 3 == 0 then 2 else 1 };
+        let prev = m.insert(k, i * 100 + 1);
+        if i % 2 == 0 {
+            debug.assert(prev.is_none(), "even reinserted");
+        } else {
+            debug.assert(prev.unwrap() == i * 10, "odd overwritten");
+        }
+    }
+    debug.assert(m.len() == 24, "24 after reinsert");
+    io.print("collisions ok\n");
+}
+
+fn check_growth_and_get_with() {
+    let mut m = map.HashMap::<string.String, i64>.new();
+    debug.assert(m.is_empty() && m.capacity() == 0, "empty new");
+    for i in 0i64..400 {
+        let k = f"key_{i}";
+        let _ = m.insert(k, i * 7);
+    }
+    debug.assert(m.len() == 400 && m.capacity() >= 400, "growth");
+
+    // Zero-alloc lookups via get_with and get_mut_with using &str target.
+    let target: &str = "key_257";
+    let h = hash_str(target);
+    let got = m.get_with(h, fn(k: &string.String) -> bool { return k.as_str().eq(target); });
+    debug.assert(got.is_some() && *got.unwrap() == 257 * 7, "get_with hit");
+
+    match m.get_mut_with(h, fn(k: &string.String) -> bool { return k.as_str().eq(target); }) {
+        Option.Some(v) => { *v = 999999; }
+        Option.None => { debug.assert(false, "get_mut_with missing"); }
+    }
+    let check_k = string.String.from_str("key_257");
+    debug.assert(*m.get(&check_k).unwrap() == 999999, "get_mut_with updated");
+
+    let miss: &str = "key_9999";
+    let mh = hash_str(miss);
+    debug.assert(m.get_with(mh, fn(k: &string.String) -> bool { return k.as_str().eq(miss); }).is_none(), "get_with miss");
+
+    // Verify all 400 entries + for_each sum.
+    let mut sum: i64 = 0;
+    m.for_each(fn(_k: &string.String, v: &i64) { sum = sum + *v; });
+    let expected: i64 = (399 * 400 / 2) * 7 - 257 * 7 + 999999;
+    debug.assert(sum == expected, "for_each sum");
+
+    for i in 0i64..300 {
+        let k = f"key_{i}";
+        let _ = m.remove(&k);
+    }
+    debug.assert(m.len() == 100, "100 left after remove");
+    for i in 300i64..400 {
+        let k = f"key_{i}";
+        debug.assert(*m.get(&k).unwrap() == i * 7, "remaining entries intact");
+    }
+    m.clear();
+    debug.assert(m.is_empty() && m.len() == 0, "cleared");
+    debug.assert(m.get(&check_k).is_none(), "empty after clear");
+    io.print("growth and get_with ok\n");
+}
+
+fn check_zst_view_and_threads() {
+    let mut z = map.HashMap::<UnitKey, u32>.new();
+    debug.assert(z.insert(UnitKey.{}, 10).is_none(), "zst key insert");
+    debug.assert(z.insert(UnitKey.{}, 20).unwrap() == 10, "zst key overwrite");
+    debug.assert(*z.get(&UnitKey.{}).unwrap() == 20 && z.remove(&UnitKey.{}).unwrap() == 20 && z.is_empty(), "zst key get/remove");
+
+    let mut zz = map.HashMap::<UnitKey, ()>.new();
+    debug.assert(zz.insert(UnitKey.{}, ()).is_none() && zz.len() == 1 && zz.contains_key(&UnitKey.{}), "zst k+v");
+
+    let label = "alpha";
+    let mut vm = map.HashMap::<u32, &str>.new();
+    let _ = vm.insert(1, label);
+    debug.assert(vm.get(&1).unwrap().eq("alpha"), "view value");
+
+    let mut cm = map.HashMap::<u64, cell.Cell<u64>>.new();
+    let _ = cm.insert(1, cell.Cell.new(10));
+    let _ = cm.insert(2, cell.Cell.new(20));
+    let ca = cm.get(&1).unwrap();
+    let cb = cm.get(&2).unwrap();
+    let mut ch = hash.Hasher.new();
+    let ck: u64 = 1;
+    ck.hash(&mut ch);
+    let ca2 = cm.get_with(ch.finish(), fn(k: &u64) -> bool { return *k == 1; }).unwrap();
+    ca.set(ca.get() + 5);
+    cb.set(cb.get() + 7);
+    debug.assert(ca.get() == 15 && ca2.get() == 15 && cb.get() == 27, "Cell shared HashMap gets");
+
+    let mut shared = map.HashMap::<u32, u32>.new();
+    for i in 0u32..32 {
+        let _ = shared.insert(i, i * i);
+    }
+    let r = &shared;
+    let (a, b) = thread.join(
+        fn() -> u32 { return *r.get(&5u32).unwrap(); },
+        fn() -> u32 { return *r.get(&9u32).unwrap(); },
+    );
+    debug.assert(a == 25 && b == 81, "Sync HashMap");
+    let moved = thread.join(
+        fn() -> usize {
+            let _ = shared.insert(100, 10000);
+            return shared.len();
+        },
+        fn() -> usize { return 1usize; },
+    );
+    debug.assert(moved.0 == 33 && moved.1 == 1, "Send HashMap");
+    io.print("zst view threads ok\n");
+}
+
+fn main() -> i32 {
+    check_cmp_and_hash_impls();
+    check_collisions_and_delete();
+    check_growth_and_get_with();
+    check_zst_view_and_threads();
+    return 0;
+}

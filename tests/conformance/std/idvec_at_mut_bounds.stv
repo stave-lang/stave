@@ -1,0 +1,15 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at idvec_at_mut_bounds.stv:13:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+// `IdVec.at_mut` with an out-of-range id panics `Bounds` at the caller.
+import std.idx;
+
+struct Key {}
+
+fn main() -> i32 {
+    let mut v = idx.IdVec::<Key, u32>.new();
+    let _ = v.push(10);
+    let bad = idx.Id::<Key>.new(1);
+    *v.at_mut(bad) = 99;
+    return 0;
+}

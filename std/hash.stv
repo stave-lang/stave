@@ -1,0 +1,132 @@
+// std.hash: deterministic 64-bit Hasher and Hash trait.
+
+import std.core;
+import std.idx;
+import std.mem;
+import std.string;
+
+const SEED_INIT: u64 = 0xA076_1D64_78BD_642F;
+const P1: u64 = 0xE703_7ED1_A0B4_28DB;
+const P2: u64 = 0x8EBC_6AF0_9C88_C6E3;
+const P3: u64 = 0x5899_65CC_7537_4CC3;
+
+fn mum(a: u64, b: u64) -> u64 {
+    let (hi, lo) = a.mul_wide(b);
+    return hi ^ lo;
+}
+
+pub struct Hasher {
+    state: u64,
+}
+
+impl core.Copy for Hasher {}
+
+impl Hasher {
+    pub fn new() -> Hasher {
+        return Hasher.{ state: SEED_INIT };
+    }
+
+    pub fn with_seed(seed: u64) -> Hasher {
+        return Hasher.{ state: mum(SEED_INIT ^ seed, P1) };
+    }
+
+    pub fn write_u8(&mut self, v: u8) {
+        self.state = mum(self.state ^ (v as u64), P3);
+    }
+
+    pub fn write_u32(&mut self, v: u32) {
+        self.state = mum(self.state ^ (v as u64), P2);
+    }
+
+    pub fn write_u64(&mut self, v: u64) {
+        self.state = mum(self.state ^ v, P1);
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        let n = bytes.len();
+        let mut i: usize = 0;
+        while i + 8 <= n {
+            let w = (bytes[i] as u64)
+                | ((bytes[i + 1] as u64) << 8)
+                | ((bytes[i + 2] as u64) << 16)
+                | ((bytes[i + 3] as u64) << 24)
+                | ((bytes[i + 4] as u64) << 32)
+                | ((bytes[i + 5] as u64) << 40)
+                | ((bytes[i + 6] as u64) << 48)
+                | ((bytes[i + 7] as u64) << 56);
+            self.state = mum(self.state ^ w, P1);
+            i = i + 8;
+        }
+        if i + 4 <= n {
+            let w4 = (bytes[i] as u64)
+                | ((bytes[i + 1] as u64) << 8)
+                | ((bytes[i + 2] as u64) << 16)
+                | ((bytes[i + 3] as u64) << 24);
+            self.state = mum(self.state ^ w4, P2);
+            i = i + 4;
+        }
+        while i < n {
+            self.state = mum(self.state ^ (bytes[i] as u64), P3);
+            i = i + 1;
+        }
+    }
+
+    pub fn finish(&self) -> u64 {
+        let x = mum(self.state ^ P2, P3);
+        return mum(x ^ (x >> 32), P1);
+    }
+}
+
+pub trait Hash {
+    fn hash(&self, h: &mut Hasher);
+}
+
+impl Hash for i8 { fn hash(&self, h: &mut Hasher) { h.write_u8(*self as% u8); } }
+impl Hash for i16 { fn hash(&self, h: &mut Hasher) { h.write_u32((*self as i32) as% u32); } }
+impl Hash for i32 { fn hash(&self, h: &mut Hasher) { h.write_u32(*self as% u32); } }
+impl Hash for i64 { fn hash(&self, h: &mut Hasher) { h.write_u64(*self as% u64); } }
+impl Hash for isize { fn hash(&self, h: &mut Hasher) { h.write_u64((*self as i64) as% u64); } }
+
+impl Hash for u8 { fn hash(&self, h: &mut Hasher) { h.write_u8(*self); } }
+impl Hash for u16 { fn hash(&self, h: &mut Hasher) { h.write_u32(*self as u32); } }
+impl Hash for u32 { fn hash(&self, h: &mut Hasher) { h.write_u32(*self); } }
+impl Hash for u64 { fn hash(&self, h: &mut Hasher) { h.write_u64(*self); } }
+impl Hash for usize { fn hash(&self, h: &mut Hasher) { h.write_u64(*self as u64); } }
+
+impl Hash for bool {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u8(if *self then 1u8 else 0u8);
+    }
+}
+
+impl Hash for char {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u32(*self as u32);
+    }
+}
+
+impl Hash for [u8] {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u64(self.len() as u64);
+        h.write_bytes(self);
+    }
+}
+
+impl Hash for str {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_bytes(mem.str_bytes(self));
+        h.write_u8(0xFF);
+    }
+}
+
+impl Hash for string.String {
+    fn hash(&self, h: &mut Hasher) {
+        self.as_str().hash(h);
+    }
+}
+
+impl<T> Hash for idx.Id<T> {
+    fn hash(&self, h: &mut Hasher) {
+        h.write_u32(self.raw());
+    }
+}

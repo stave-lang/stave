@@ -1,0 +1,282 @@
+//~ STDOUT slice_sort.stdout
+// `std.slice` `sort_by`, `binary_search_by`, and `is_sorted_by`: empty, 1, 2, duplicates,
+// reverse, many/organ-pipe elements, sub-slices, non-Copy `String` elements, `&str` views,
+// capturing closures, custom structs, zero-sized types, and `binary_search_by` hit/miss indices.
+import std.debug;
+import std.io;
+import std.mem;
+import std.slice;
+import std.string;
+import std.vec;
+
+struct Pair {
+    pub key: i32,
+    pub val: i32,
+}
+
+struct Empty {}
+
+fn lt_i32(a: &i32, b: &i32) -> bool {
+    return *a < *b;
+}
+
+fn lt_str(a: &string.String, b: &string.String) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let n = if ab.len() < bb.len() then ab.len() else bb.len();
+    for i in 0..n {
+        if ab[i] != bb[i] { return ab[i] < bb[i]; }
+    }
+    return ab.len() < bb.len();
+}
+
+fn lt_raw_str(a: &&str, b: &&str) -> bool {
+    let ab = mem.str_bytes(*a);
+    let bb = mem.str_bytes(*b);
+    let n = if ab.len() < bb.len() then ab.len() else bb.len();
+    for i in 0..n {
+        if ab[i] != bb[i] { return ab[i] < bb[i]; }
+    }
+    return ab.len() < bb.len();
+}
+
+fn cmp_bytes(a: &[u8], b: &[u8]) -> i32 {
+    let n = if a.len() < b.len() then a.len() else b.len();
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] then -1 else 1; }
+    }
+    if a.len() == b.len() { return 0; }
+    return if a.len() < b.len() then -1 else 1;
+}
+
+fn find_i32(xs: &[i32], target: i32) -> Result<usize, usize> {
+    return slice.binary_search_by(xs, fn(x: &i32) -> i32 {
+        if *x < target { return -1; }
+        if *x > target { return 1; }
+        return 0;
+    });
+}
+
+fn show_res(r: Result<usize, usize>) -> i64 {
+    return match r {
+        Result.Ok(i) => i as% i64,
+        Result.Err(i) => -(i as% i64) - 1,
+    };
+}
+
+fn test_small_and_dups() {
+    let mut empty: [i32; 0] = [];
+    let e_sorted = slice.is_sorted_by(&empty, lt_i32);
+    slice.sort_by(&mut empty, lt_i32);
+    let e_search = show_res(find_i32(&empty, 10));
+
+    let mut one: [i32; 1] = [42];
+    let o_sorted = slice.is_sorted_by(&one, lt_i32);
+    slice.sort_by(&mut one, lt_i32);
+    let o_lo = show_res(find_i32(&one, 10));
+    let o_hit = show_res(find_i32(&one, 42));
+    let o_hi = show_res(find_i32(&one, 99));
+
+    let mut two_ok: [i32; 2] = [1, 2];
+    let t_ok0 = slice.is_sorted_by(&two_ok, lt_i32);
+    slice.sort_by(&mut two_ok, lt_i32);
+    let t_ok1 = slice.is_sorted_by(&two_ok, lt_i32) && two_ok[0] == 1 && two_ok[1] == 2;
+
+    let mut two_rev: [i32; 2] = [2, 1];
+    let t_rev0 = slice.is_sorted_by(&two_rev, lt_i32);
+    slice.sort_by(&mut two_rev, lt_i32);
+    let t_rev1 = slice.is_sorted_by(&two_rev, lt_i32) && two_rev[0] == 1 && two_rev[1] == 2;
+
+    let mut two_eq: [i32; 2] = [5, 5];
+    let t_eq0 = slice.is_sorted_by(&two_eq, lt_i32);
+    slice.sort_by(&mut two_eq, lt_i32);
+    let t_eq1 = slice.is_sorted_by(&two_eq, lt_i32) && two_eq[0] == 5 && two_eq[1] == 5;
+
+    let mut dups: [i32; 9] = [5, 2, 5, 1, 2, 5, 3, 1, 5];
+    slice.sort_by(&mut dups, lt_i32);
+    let d_sorted = slice.is_sorted_by(&dups, lt_i32);
+    let d_ok = dups[0..9].eq(&[1i32, 1, 2, 2, 3, 5, 5, 5, 5]);
+
+    let mut all_eq: [i32; 40] = [7; 40];
+    slice.sort_by(&mut all_eq, lt_i32);
+    let eq_sorted = slice.is_sorted_by(&all_eq, lt_i32) && all_eq[0] == 7 && all_eq[39] == 7;
+
+    io.print(f"empty {e_sorted} {e_search} one {o_sorted} {o_lo} {o_hit} {o_hi}\n");
+    io.print(f"two {t_ok0} {t_ok1} {t_rev0} {t_rev1} {t_eq0} {t_eq1} dups {d_sorted} {d_ok} {eq_sorted}\n");
+}
+
+fn test_reverse_and_many() {
+    let mut rev17 = vec.Vec::<i32>.new();
+    for i in 0..17i32 { rev17.push(17 - i); }
+    let r17_before = slice.is_sorted_by(rev17.as_slice(), lt_i32);
+    slice.sort_by(rev17.as_mut_slice(), lt_i32);
+    let mut r17_ok = slice.is_sorted_by(rev17.as_slice(), lt_i32);
+    for i in 0..17usize {
+        if rev17[i] != (i as% i32) + 1 { r17_ok = false; }
+    }
+
+    let mut rev200 = vec.Vec::<i32>.new();
+    for i in 0..200i32 { rev200.push(200 - i); }
+    slice.sort_by(rev200.as_mut_slice(), lt_i32);
+    let mut r200_ok = slice.is_sorted_by(rev200.as_slice(), lt_i32);
+    for i in 0..200usize {
+        if rev200[i] != (i as% i32) + 1 { r200_ok = false; }
+    }
+
+    // 500 elements from deterministic LCG + duplicates, verifying exact multiset via XOR and sum.
+    let mut many = vec.Vec::<i32>.new();
+    let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+    let mut sum_before: i64 = 0;
+    let mut xor_before: u64 = 0;
+    for _ in 0..500usize {
+        rng = rng *% 6364136223846793005 +% 1442695040888963407;
+        let v = (((rng >> 32) % 97) as% i32) - 48;
+        many.push(v);
+        sum_before = sum_before + (v as i64);
+        xor_before = xor_before ^ ((v as i64) as% u64);
+    }
+    slice.sort_by(many.as_mut_slice(), lt_i32);
+    let many_sorted = slice.is_sorted_by(many.as_slice(), lt_i32);
+    let mut sum_after: i64 = 0;
+    let mut xor_after: u64 = 0;
+    for i in 0..many.len() {
+        let v = many[i];
+        sum_after = sum_after + (v as i64);
+        xor_after = xor_after ^ ((v as i64) as% u64);
+    }
+    let many_perm = sum_before == sum_after && xor_before == xor_after;
+
+    // Organ-pipe pattern: [0..128, 128..0] (257 elements).
+    let mut organ = vec.Vec::<i32>.new();
+    for i in 0..128i32 { organ.push(i); }
+    for i in 0..129i32 { organ.push(128 - i); }
+    slice.sort_by(organ.as_mut_slice(), lt_i32);
+    let organ_ok = slice.is_sorted_by(organ.as_slice(), lt_i32)
+        && organ[0] == 0
+        && organ[1] == 0
+        && organ[255] == 127
+        && organ[256] == 128;
+
+    // Sub-slice sort leaves prefix and suffix untouched.
+    let mut sub_arr: [i32; 8] = [99, 5, 1, 4, 2, 3, -5, -10];
+    slice.sort_by(&mut sub_arr[1..6], lt_i32);
+    let sub_ok = sub_arr[0] == 99
+        && sub_arr[1] == 1
+        && sub_arr[2] == 2
+        && sub_arr[3] == 3
+        && sub_arr[4] == 4
+        && sub_arr[5] == 5
+        && sub_arr[6] == -5
+        && sub_arr[7] == -10;
+
+    io.print(f"rev17 {r17_before} {r17_ok} rev200 {r200_ok} many {many_sorted} {many_perm} organ {organ_ok} sub {sub_ok}\n");
+}
+
+fn test_binary_search() {
+    let xs: [i32; 5] = [10, 20, 20, 20, 30];
+    let hit20 = match find_i32(&xs, 20) {
+        Result.Ok(i) => i < 5 && xs[i] == 20,
+        Result.Err(_) => false,
+    };
+    let hit10 = show_res(find_i32(&xs, 10));
+    let hit30 = show_res(find_i32(&xs, 30));
+    let miss5 = show_res(find_i32(&xs, 5));
+    let miss15 = show_res(find_i32(&xs, 15));
+    let miss25 = show_res(find_i32(&xs, 25));
+    let miss35 = show_res(find_i32(&xs, 35));
+    let err_orig = debug.err_trace().origin().is_some();
+    io.print(f"bsearch {hit20} {hit10} {hit30} {miss5} {miss15} {miss25} {miss35} {err_orig}\n");
+}
+
+fn test_strings_and_views() {
+    let mut ws = vec.Vec::<string.String>.new();
+    let raw: [&str; 20] = [
+        "pear", "apple", "", "banana", "apple",
+        "cherry", "fig", "date", "apricot", "elderberry",
+        "grape", "kiwi", "lemon", "mango", "nectarine",
+        "orange", "plum", "quince", "raspberry", "apricot",
+    ];
+    for i in 0..raw.len() {
+        ws.push(string.String.from_str(raw[i]));
+    }
+    let before = slice.is_sorted_by(ws.as_slice(), lt_str);
+    slice.sort_by(ws.as_mut_slice(), lt_str);
+    let after = slice.is_sorted_by(ws.as_slice(), lt_str);
+
+    let want: [&str; 20] = [
+        "", "apple", "apple", "apricot", "apricot",
+        "banana", "cherry", "date", "elderberry", "fig",
+        "grape", "kiwi", "lemon", "mango", "nectarine",
+        "orange", "pear", "plum", "quince", "raspberry",
+    ];
+    let mut all_exact = ws.len() == want.len();
+    for i in 0..ws.len() {
+        if !ws[i].as_bytes().eq(mem.str_bytes(want[i])) { all_exact = false; }
+    }
+
+    let s_hit = match slice.binary_search_by(ws.as_slice(), fn(s: &string.String) -> i32 {
+        return cmp_bytes(s.as_bytes(), mem.str_bytes("banana"));
+    }) {
+        Result.Ok(i) => i as% i64,
+        Result.Err(_) => -1,
+    };
+    let s_miss = match slice.binary_search_by(ws.as_slice(), fn(s: &string.String) -> i32 {
+        return cmp_bytes(s.as_bytes(), mem.str_bytes("blueberry"));
+    }) {
+        Result.Ok(_) => -1,
+        Result.Err(i) => i as% i64,
+    };
+    let s_empty = match slice.binary_search_by(ws.as_slice(), fn(s: &string.String) -> i32 {
+        return cmp_bytes(s.as_bytes(), mem.str_bytes(""));
+    }) {
+        Result.Ok(i) => i as% i64,
+        Result.Err(_) => -1,
+    };
+    let s_end = match slice.binary_search_by(ws.as_slice(), fn(s: &string.String) -> i32 {
+        return cmp_bytes(s.as_bytes(), mem.str_bytes("zucchini"));
+    }) {
+        Result.Ok(_) => -1,
+        Result.Err(i) => i as% i64,
+    };
+    let s_end_orig = debug.err_trace().origin().unwrap();
+    debug.assert(s_end_orig.line() == 235 && s_end_orig.func().eq("main.test_strings_and_views"), "binary_search_by errtrace origin");
+
+    let mut vs: [&str; 5] = ["delta", "alpha", "echo", "bravo", "charlie"];
+    slice.sort_by(&mut vs, lt_raw_str);
+    let v_ok = slice.is_sorted_by(&vs, lt_raw_str)
+        && mem.str_bytes(vs[0]).eq(mem.str_bytes("alpha"))
+        && mem.str_bytes(vs[4]).eq(mem.str_bytes("echo"));
+
+    let desc = true;
+    let mut cap_nums: [i32; 6] = [3, 1, 4, 1, 5, 9];
+    slice.sort_by(&mut cap_nums, fn(a: &i32, b: &i32) -> bool {
+        return if desc then *a > *b else *a < *b;
+    });
+    let cap_ok = slice.is_sorted_by(&cap_nums, fn(a: &i32, b: &i32) -> bool {
+        return if desc then *a > *b else *a < *b;
+    }) && cap_nums[0..6].eq(&[9i32, 5, 4, 3, 1, 1]);
+
+    let mut ps: [Pair; 3] = [
+        Pair.{ key: 3, val: 30 },
+        Pair.{ key: 1, val: 10 },
+        Pair.{ key: 2, val: 20 },
+    ];
+    slice.sort_by(&mut ps, fn(a: &Pair, b: &Pair) -> bool { return a.key < b.key; });
+    let pair_ok = ps[0].val == 10 && ps[1].val == 20 && ps[2].val == 30;
+
+    let mut zs = vec.Vec::<Empty>.new();
+    for _ in 0..20usize { zs.push(Empty.{}); }
+    slice.sort_by(zs.as_mut_slice(), fn(a: &Empty, b: &Empty) -> bool { return false; });
+    let z_ok = slice.is_sorted_by(zs.as_slice(), fn(a: &Empty, b: &Empty) -> bool { return false; });
+
+    io.print(f"strings {before} {after} {all_exact} {s_hit} {s_miss} {s_empty} {s_end}\n");
+    io.print(f"views {v_ok} cap {cap_ok} pair {pair_ok} zst {z_ok}\n");
+}
+
+fn main() -> i32 {
+    test_small_and_dups();
+    test_reverse_and_many();
+    test_binary_search();
+    test_strings_and_views();
+    return 0;
+}

@@ -1,0 +1,14 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at idvec_at_none.stv:12:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+// `IdVec.at` with `Id.none()` panics `Bounds` at the caller.
+import std.idx;
+
+struct Key {}
+
+fn main() -> i32 {
+    let mut v = idx.IdVec::<Key, u32>.new();
+    let _ = v.push(10);
+    let _ = *v.at(idx.Id::<Key>.none());
+    return 0;
+}
