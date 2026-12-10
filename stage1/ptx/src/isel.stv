@@ -846,7 +846,6 @@ fn store(s: &mut cx.Cx, po: usize, vo: usize) {
     let sp = s.ptr_space(po);
     let vt = vtypes.pointee(s.m, pt);
     let rc = regs.class_of(s.m, vt);
-    let rc = regs.class_of(s.m, vt);
     if !regs.is_reg(rc) {
         if !regs.is_agg_type(s.m, s.l, vt) {
             s.fail("store: type without PTX lowering");
@@ -1040,7 +1039,10 @@ fn op_get(s: &mut cx.Cx, ins: usize, rt: u32, res: u32, ol: usize) {
                         cx.push_uwidth(&mut s.out, w);
                         bytes.push_str(&mut s.out, " [");
                         regs.push_local(&mut s.out, dst_id);
-                        if off > 0 { s.out.push(43); bytes.push_u64(&mut s.out, off); }
+                        if off > 0 {
+                            s.out.push(43);
+                            bytes.push_u64(&mut s.out, off);
+                        }
                         bytes.push_str(&mut s.out, "], ");
                         s.emit_reg(wrc, tmp);
                         s.end();
@@ -1239,7 +1241,10 @@ fn ptx_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usiz
         return;
     }
     if nm.eq(mem.str_bytes("globaltimer")) || nm.eq(mem.str_bytes("clock64")) {
-        if on != 0 || res == cx.NONE { s.fail("timer intrinsic: invalid arity"); return; }
+        if on != 0 || res == cx.NONE {
+            s.fail("timer intrinsic: invalid arity");
+            return;
+        }
         s.op("mov.u64 ");
         s.emit_val(res);
         s.sep();
@@ -1248,14 +1253,20 @@ fn ptx_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usiz
         return;
     }
     if nm.eq(mem.str_bytes("activemask")) {
-        if on != 0 || res == cx.NONE { s.fail("activemask: invalid arity"); return; }
+        if on != 0 || res == cx.NONE {
+            s.fail("activemask: invalid arity");
+            return;
+        }
         s.op("activemask.b32 ");
         s.emit_val(res);
         s.end();
         return;
     }
     if nm.eq(mem.str_bytes("bar_sync")) {
-        if on != 2 { s.fail("bar_sync: 2 operands"); return; }
+        if on != 2 {
+            s.fail("bar_sync: 2 operands");
+            return;
+        }
         let u32c = vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 };
         let (kb, b) = s.konst(ol + 1);
         s.op("bar.sync ");
@@ -1268,7 +1279,10 @@ fn ptx_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usiz
         return;
     }
     if nm.eq(mem.str_bytes("bar_warp_sync")) {
-        if on != 1 { s.fail("bar_warp_sync: 1 operand"); return; }
+        if on != 1 {
+            s.fail("bar_warp_sync: 1 operand");
+            return;
+        }
         s.op("bar.warp.sync ");
         s.emit_opnd(ol, vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 });
         s.end();
@@ -1279,9 +1293,21 @@ fn ptx_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usiz
         s.end();
         return;
     }
-    if nm.eq(mem.str_bytes("fence_sc_gpu")) { s.op("fence.sc.gpu"); s.end(); return; }
-    if nm.eq(mem.str_bytes("fence_sc_sys")) { s.op("fence.sc.sys"); s.end(); return; }
-    if nm.eq(mem.str_bytes("fence_acqrel_gpu")) { s.op("fence.acq_rel.gpu"); s.end(); return; }
+    if nm.eq(mem.str_bytes("fence_sc_gpu")) {
+        s.op("fence.sc.gpu");
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("fence_sc_sys")) {
+        s.op("fence.sc.sys");
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("fence_acqrel_gpu")) {
+        s.op("fence.acq_rel.gpu");
+        s.end();
+        return;
+    }
     if nm.eq(mem.str_bytes("nanosleep")) && on == 1 {
         s.op("nanosleep.u32 ");
         s.emit_opnd(ol, vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 });

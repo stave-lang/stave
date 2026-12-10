@@ -425,12 +425,18 @@ impl Cx {
                             if sk == NONE - 1 || (sk == NONE && (vs[p as usize] & SP_LOCAL) != 0) {
                                 if vsp != SP_NONE {
                                     for j in 0..ssp.len() {
-                                        if ssp[j] != SP_ALL { ssp[j] = SP_ALL; ch = true; }
+                                        if ssp[j] != SP_ALL {
+                                            ssp[j] = SP_ALL;
+                                            ch = true;
+                                        }
                                     }
                                 }
                             } else if sk != NONE {
                                 let ski = sk as usize;
-                                if (ssp[ski] | vsp) != ssp[ski] { ssp[ski] = ssp[ski] | vsp; ch = true; }
+                                if (ssp[ski] | vsp) != ssp[ski] {
+                                    ssp[ski] = ssp[ski] | vsp;
+                                    ch = true;
+                                }
                             }
                         }
                         continue;
@@ -440,7 +446,10 @@ impl Cx {
                     if op == ir_text_terminals.IR_T_ADDR_DOT_FIELD || op == ir_text_terminals.IR_T_ADDR_DOT_ELEM || op == ir_text_terminals.IR_T_KW_CAST || op == ir_text_terminals.IR_T_CAST_DOT_WRAP {
                         if on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                             let s = m.opnd_id.as_slice()[ol] as usize;
-                            if (vs[r] | vs[s]) != vs[r] { vs[r] = vs[r] | vs[s]; ch = true; }
+                            if (vs[r] | vs[s]) != vs[r] {
+                                vs[r] = vs[r] | vs[s];
+                                ch = true;
+                            }
                             if vsl[s] != NONE && vsl[r] != vsl[s] {
                                 vsl[r] = if vsl[r] == NONE || vsl[r] == vsl[s] then vsl[s] else NONE - 1;
                                 if vsl[r] == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
@@ -451,7 +460,10 @@ impl Cx {
                         for k in 0..on {
                             if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
                                 let s = m.opnd_id.as_slice()[ol + k] as usize;
-                                if (vs[r] | vs[s]) != vs[r] { vs[r] = vs[r] | vs[s]; ch = true; }
+                                if (vs[r] | vs[s]) != vs[r] {
+                                    vs[r] = vs[r] | vs[s];
+                                    ch = true;
+                                }
                                 if vsl[s] != NONE && vsl[r] != vsl[s] {
                                     vsl[r] = if vsl[r] == NONE || vsl[r] == vsl[s] then vsl[s] else NONE - 1;
                                     if vsl[r] == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
@@ -467,8 +479,14 @@ impl Cx {
                         for k in 1..3usize {
                             if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
                                 let s = m.opnd_id.as_slice()[ol + k] as usize;
-                                if (vs[r] | vs[s]) != vs[r] { vs[r] = vs[r] | vs[s]; ch = true; }
-                                if (ags[r] | ags[s]) != ags[r] { ags[r] = ags[r] | ags[s]; ch = true; }
+                                if (vs[r] | vs[s]) != vs[r] {
+                                    vs[r] = vs[r] | vs[s];
+                                    ch = true;
+                                }
+                                if (ags[r] | ags[s]) != ags[r] {
+                                    ags[r] = ags[r] | ags[s];
+                                    ch = true;
+                                }
                                 if vsl[s] != NONE && vsl[r] != vsl[s] {
                                     vsl[r] = if vsl[r] == NONE || vsl[r] == vsl[s] then vsl[s] else NONE - 1;
                                     if vsl[r] == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
@@ -481,7 +499,10 @@ impl Cx {
                             if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
                                 let s = m.opnd_id.as_slice()[ol + k] as usize;
                                 let u = vs[s] | ags[s];
-                                if (ags[r] | u) != ags[r] { ags[r] = ags[r] | u; ch = true; }
+                                if (ags[r] | u) != ags[r] {
+                                    ags[r] = ags[r] | u;
+                                    ch = true;
+                                }
                             }
                         }
                     } else if op == ir_text_terminals.IR_T_KW_GET || op == ir_text_terminals.IR_T_ENUM_DOT_GET {
@@ -490,9 +511,15 @@ impl Cx {
                             let u = ags[s];
                             if u != SP_NONE {
                                 if regs.is_reg(regs.class_of(m, m.ins_ty.as_slice()[i])) {
-                                    if (vs[r] | u) != vs[r] { vs[r] = vs[r] | u; ch = true; }
+                                    if (vs[r] | u) != vs[r] {
+                                        vs[r] = vs[r] | u;
+                                        ch = true;
+                                    }
                                 } else {
-                                    if (ags[r] | u) != ags[r] { ags[r] = ags[r] | u; ch = true; }
+                                    if (ags[r] | u) != ags[r] {
+                                        ags[r] = ags[r] | u;
+                                        ch = true;
+                                    }
                                 }
                             }
                         }
@@ -524,7 +551,10 @@ impl Cx {
                     } else if op == ir_text_terminals.IR_T_INTR {
                         let nm = m.intr.row(m.ins_intr.as_slice()[i] as usize);
                         if nm.len() >= 9 && (&nm[0..9]).eq(mem.str_bytes("ld_shared")) {
-                            if (vs[r] | SP_SHARED) != vs[r] { vs[r] = vs[r] | SP_SHARED; ch = true; }
+                            if (vs[r] | SP_SHARED) != vs[r] {
+                                vs[r] = vs[r] | SP_SHARED;
+                                ch = true;
+                            }
                         }
                     }
                 }
@@ -539,8 +569,14 @@ impl Cx {
                         if m.opnd_kind.as_slice()[to + k] != model.O_VALUE { continue; }
                         let s = m.opnd_id.as_slice()[to + k] as usize;
                         let d = plo + k;
-                        if (vs[d] | vs[s]) != vs[d] { vs[d] = vs[d] | vs[s]; ch = true; }
-                        if (ags[d] | ags[s]) != ags[d] { ags[d] = ags[d] | ags[s]; ch = true; }
+                        if (vs[d] | vs[s]) != vs[d] {
+                            vs[d] = vs[d] | vs[s];
+                            ch = true;
+                        }
+                        if (ags[d] | ags[s]) != ags[d] {
+                            ags[d] = ags[d] | ags[s];
+                            ch = true;
+                        }
                         if vsl[s] != NONE && vsl[d] != vsl[s] {
                             vsl[d] = if vsl[d] == NONE || vsl[d] == vsl[s] then vsl[s] else NONE - 1;
                             if vsl[d] == NONE - 1 && vs[d] != SP_ALL { vs[d] = SP_ALL; }
