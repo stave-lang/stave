@@ -4,6 +4,7 @@ import asm;
 import be.layout;
 import cg;
 import enc;
+import inst;
 import ir.load;
 import ir.read;
 import profile;
@@ -87,7 +88,9 @@ fn run_loaded(ld: &read.Loaded, release: bool, use_cast_entry: bool) -> EmitRes 
             Result.Err(_) => { return empty_res(cg.FK_ENCODE, vec.Vec::<u8>.new()); }
         }
     }
-    let fc = match g.a.finish() {
+    let mut a = asm.Asm.new();
+    mem.swap(&mut a, &mut g.a);
+    let fc = match a.finish() {
         Result.Ok(c) => c,
         Result.Err(_) => { return empty_res(cg.FK_ENCODE, vec.Vec::<u8>.new()); }
     };
@@ -144,18 +147,46 @@ fn one_word_asm(r: asm.Asm) -> u32 {
     return ws.as_slice()[0];
 }
 
+fn has_op(ws: &[u32], r: asm.Asm, mask: u32) -> bool {
+    let want = one_word_asm(r) & mask;
+    for k in 0..ws.len() {
+        if (ws[k] & mask) == want { return true; }
+    }
+    return false;
+}
+
+fn has_zero64_store(ws: &[u32]) -> bool {
+    for k in 0..ws.len() {
+        let w = ws[k];
+        if (w & 0xffc0_03ffu32) == 0xf900_03ffu32 || (w & 0xffc0_7fffu32) == 0xa900_7fffu32 {
+            return true;
+        }
+    }
+    return false;
+}
+
 test fn in_place_hints() {
     let lines = [
         HDR,
         "type t0 float 32",
         "type t1 vec t0 4",
         "type t2 mask 32 4",
-        "fn @0 a.f(t1, t1, t1, t2) -> t1 {",
-        "b0(%0: t1, %1: t1, %2: t1, %3: t2):",
-        "  %4 = vec.fma t1 %0 %1 %2",
-        "  %5 = mask.select t1 %3 %0 %4",
-        "  %6 = vec.add t1 %0 %5",
-        "  ret %6",
+        "type t3 int s 64",
+        "type t4 vec t3 2",
+        "type t5 int s 32",
+        "type t6 vec t5 4",
+        "fn @0 a.f(t1, t1, t1, t2, t4, t4, t6, t6) -> t6 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t2, %4: t4, %5: t4, %6: t6, %7: t6):",
+        "  %8 = vec.fma t1 %0 %1 %2",
+        "  %9 = vec.fma t1 %0 %1 %0",
+        "  %10 = mask.select t1 %3 %8 %9",
+        "  %11 = vec.add t1 %0 %10",
+        "  %12 = vec.mul.wrap t4 %4 %5",
+        "  %13 = vec.mul.wrap t6 %6 %7",
+        "  %14 = vec.min t4 %4 %5",
+        "  %15 = vec.min t1 %0 %11",
+        "  %16 = mask.and t2 %3 %3",
+        "  ret %13",
         "}",
     ];
     let src = ir_bytes(&lines);
@@ -165,12 +196,26 @@ test fn in_place_hints() {
     let g = cg.Cg.new(&ld.m, &cx, 0u32);
     let blk = ld.m.fn_blk_lo.as_slice()[0] as usize;
     let ilo = ld.m.blk_ins_lo.as_slice()[blk];
-    debug.assert(!simd.in_place(&g, g.op(ilo), ilo, 0u32), "fma arg0 not in_place");
-    debug.assert(!simd.in_place(&g, g.op(ilo), ilo, 1u32), "fma arg1 not in_place");
-    debug.assert(simd.in_place(&g, g.op(ilo), ilo, 2u32), "fma accumulator arg2 in_place");
-    debug.assert(simd.in_place(&g, g.op(ilo + 1u32), ilo + 1u32, 0u32), "select mask arg0 in_place");
-    debug.assert(!simd.in_place(&g, g.op(ilo + 1u32), ilo + 1u32, 1u32), "select arg1 not in_place");
-    debug.assert(!simd.in_place(&g, g.op(ilo + 2u32), ilo + 2u32, 0u32), "add not in_place");
+    let vlo = ld.m.blk_val_lo.as_slice()[blk];
+    let v0 = vlo + 0u32;
+    let v1 = vlo + 1u32;
+    let v2 = vlo + 2u32;
+    let v3 = vlo + 3u32;
+    let v4 = vlo + 4u32;
+    let v6 = vlo + 6u32;
+    let v8 = g.ins_res(ilo);
+    debug.assert(!simd.in_place(&g, g.op(ilo), ilo, v0), "fma factor arg0 not in_place");
+    debug.assert(!simd.in_place(&g, g.op(ilo), ilo, v1), "fma factor arg1 not in_place");
+    debug.assert(simd.in_place(&g, g.op(ilo), ilo, v2), "fma accumulator arg2 in_place");
+    debug.assert(simd.in_place(&g, g.op(ilo + 1u32), ilo + 1u32, v0), "fma acc aliasing factor allowed in_place");
+    debug.assert(!simd.in_place(&g, g.op(ilo + 2u32), ilo + 2u32, v3), "mask.select mask not in_place");
+    debug.assert(!simd.in_place(&g, g.op(ilo + 2u32), ilo + 2u32, v8), "mask.select true arm not in_place");
+    debug.assert(simd.in_place(&g, g.op(ilo + 3u32), ilo + 3u32, v0), "vec.add in_place");
+    debug.assert(!simd.in_place(&g, g.op(ilo + 4u32), ilo + 4u32, v4), "vec.mul.wrap D-lane not in_place");
+    debug.assert(simd.in_place(&g, g.op(ilo + 5u32), ilo + 5u32, v6), "vec.mul.wrap S-lane in_place");
+    debug.assert(!simd.in_place(&g, g.op(ilo + 6u32), ilo + 6u32, v4), "vec.min int D-lane not in_place");
+    debug.assert(simd.in_place(&g, g.op(ilo + 7u32), ilo + 7u32, v0), "vec.min float in_place");
+    debug.assert(simd.in_place(&g, g.op(ilo + 8u32), ilo + 8u32, v3), "mask.and in_place");
 }
 
 test fn float_un_bin_fma_and_copysign() {
@@ -232,15 +277,41 @@ test fn float_un_bin_fma_and_copysign() {
     let mut ra = asm.Asm.new();
     let v0 = asm.VReg.vn(0u8);
     let _ = ra.vfp_bin(enc.VFpBin.Fmla, enc.Arr.S4, v0, v0, v0);
-    let mask_opcode: u32 = 0xffff_fc00u32;
-    let want_op = one_word_asm(ra) & mask_opcode;
-    let mut found_fmla = false;
-    for k in 0..r_fma.words.len() {
-        if (r_fma.words.as_slice()[k] & mask_opcode) == want_op {
-            found_fmla = true;
-        }
-    }
-    debug.assert(found_fmla, "fma emits fmla.4s");
+    debug.assert(has_op(r_fma.words.as_slice(), ra, 0xffff_fc00u32), "fma emits fmla.4s");
+
+    // Verify vec.min_num / vec.max_num emit NaN-safe fmin/fmax + fcmeq + bic/bit instead of fminnm/fmaxnm.
+    let num_minmax = [
+        HDR,
+        "type t0 float 32",
+        "type t1 vec t0 4",
+        "fn @0 a.f(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.min_num t1 %0 %1",
+        "  %3 = vec.max_num t1 %2 %1",
+        "  ret %3",
+        "}",
+    ];
+    let r_nm = emit_verified(&num_minmax, true);
+    debug.assert(r_nm.ok, "min_num/max_num ok");
+    let ws_nm = r_nm.words.as_slice();
+    let mut r_fmin = asm.Asm.new();
+    let _ = r_fmin.vfp_bin(enc.VFpBin.Min, enc.Arr.S4, v0, v0, v0);
+    let mut r_fmax = asm.Asm.new();
+    let _ = r_fmax.vfp_bin(enc.VFpBin.Max, enc.Arr.S4, v0, v0, v0);
+    let mut r_fcmeq = asm.Asm.new();
+    let _ = r_fcmeq.vfp_bin(enc.VFpBin.Cmeq, enc.Arr.S4, v0, v0, v0);
+    let mut r_bit = asm.Asm.new();
+    let _ = r_bit.vlogic(enc.VLogic.Bit, enc.Arr.B16, v0, v0, v0);
+    let mut r_fminnm = asm.Asm.new();
+    let _ = r_fminnm.vfp_bin(enc.VFpBin.MinNm, enc.Arr.S4, v0, v0, v0);
+    let mut r_fmaxnm = asm.Asm.new();
+    let _ = r_fmaxnm.vfp_bin(enc.VFpBin.MaxNm, enc.Arr.S4, v0, v0, v0);
+    debug.assert(has_op(ws_nm, r_fmin, 0xffe0_fc00u32), "min_num emits fmin");
+    debug.assert(has_op(ws_nm, r_fmax, 0xffe0_fc00u32), "max_num emits fmax");
+    debug.assert(has_op(ws_nm, r_fcmeq, 0xffe0_fc00u32), "min/max_num emits fcmeq");
+    debug.assert(has_op(ws_nm, r_bit, 0xffe0_fc00u32), "min/max_num emits bit");
+    debug.assert(!has_op(ws_nm, r_fminnm, 0xffe0_fc00u32), "min_num must not emit fminnm");
+    debug.assert(!has_op(ws_nm, r_fmaxnm, 0xffe0_fc00u32), "max_num must not emit fmaxnm");
 }
 
 test fn half_float_unsup_boundaries() {
@@ -450,6 +521,52 @@ test fn cmp_reduce_scan_and_shapes() {
     let r_crs = emit_verified(&crs, true);
     debug.assert(r_crs.ok && r_crs.traps.len() == 0, "cmp/reduce/scan ok");
 
+    // Verify vec.reduce_add uses fixed halving tree on f32x4 and faddp on f32x2.
+    let v0 = asm.VReg.vn(0u8);
+    let red4 = [
+        HDR,
+        "type t0 float 32",
+        "type t1 vec t0 4",
+        "fn @0 a.f(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = vec.reduce_add t0 %0",
+        "  ret %1",
+        "}",
+    ];
+    let r_red4 = emit_verified(&red4, true);
+    debug.assert(r_red4.ok && r_red4.traps.len() == 0, "f32x4 reduce_add ok");
+    let mut r_ext = asm.Asm.new();
+    let _ = r_ext.vext(enc.Arr.B16, v0, v0, v0, 8u32);
+    let mut r_fadd4 = asm.Asm.new();
+    let _ = r_fadd4.vfp_bin(enc.VFpBin.Add, enc.Arr.S4, v0, v0, v0);
+    let mut r_ushr = asm.Asm.new();
+    let _ = r_ushr.vshift(enc.VShift.Ushr, enc.Arr.D2, v0, v0, 32u32);
+    let mut r_fadd2 = asm.Asm.new();
+    let _ = r_fadd2.vfp_bin(enc.VFpBin.Add, enc.Arr.S2, v0, v0, v0);
+    let mut r_faddp = asm.Asm.new();
+    let _ = r_faddp.faddp_scalar(asm.Fp.S, v0, v0);
+    debug.assert(has_op(r_red4.words.as_slice(), r_ext, 0xffe0_fc00u32), "f32x4 reduce_add emits ext.16b");
+    debug.assert(has_op(r_red4.words.as_slice(), r_fadd4, 0xffe0_fc00u32), "f32x4 reduce_add emits fadd.4s");
+    debug.assert(has_op(r_red4.words.as_slice(), r_ushr, 0xffff_fc00u32), "f32x4 reduce_add emits ushr.2d #32");
+    debug.assert(has_op(r_red4.words.as_slice(), r_fadd2, 0xffe0_fc00u32), "f32x4 reduce_add emits fadd.2s");
+    debug.assert(!has_op(r_red4.words.as_slice(), r_faddp, 0xffff_fc00u32), "f32x4 reduce_add avoids pairwise faddp");
+
+    let red2 = [
+        HDR,
+        "type t0 float 32",
+        "type t1 vec t0 2",
+        "fn @0 a.f(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = vec.reduce_add t0 %0",
+        "  ret %1",
+        "}",
+    ];
+    let r_red2 = emit_verified(&red2, true);
+    debug.assert(r_red2.ok && r_red2.traps.len() == 0, "f32x2 reduce_add ok");
+    let mut r_faddp2 = asm.Asm.new();
+    let _ = r_faddp2.faddp_scalar(asm.Fp.S, v0, v0);
+    debug.assert(has_op(r_red2.words.as_slice(), r_faddp2, 0xffff_fc00u32), "f32x2 reduce_add uses faddp");
+
     // Shape, widen (including bf16 & f16), narrow, permute, lookup, compress, expand.
     let shapes = [
         HDR,
@@ -496,7 +613,46 @@ test fn cmp_reduce_scan_and_shapes() {
         "}",
     ];
     let r_sh = emit_verified(&shapes, false);
-    debug.assert(r_sh.ok && contains_trap(&r_sh, cg.PK_BOUNDS), "shape/lookup/compress/expand ok");
+    debug.assert(r_sh.ok && r_sh.traps.len() == 0, "shape/lookup/compress/expand ok without bounds traps");
+
+    // Verify byte and scalar vec.lookup paths zero out-of-range lanes without trapping.
+    let lookup_b4 = [
+        HDR,
+        "type t0 int u 8",
+        "type t1 vec t0 4",
+        "fn @0 a.f(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.lookup t1 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let r_lb4 = emit_verified(&lookup_b4, true);
+    debug.assert(r_lb4.ok && r_lb4.traps.len() == 0, "byte lookup yields 0 without bounds traps");
+    let mut r_dups = asm.Asm.new();
+    let _ = r_dups.dup_scalar(enc.Lane.S, v0, v0, 0u32);
+    let mut r_tbl = asm.Asm.new();
+    let _ = r_tbl.vtbl(enc.Tbl.Tbl, enc.Arr.B8, v0, v0, 1u8, v0);
+    debug.assert(has_op(r_lb4.words.as_slice(), r_dups, 0xffff_fc00u32), "short byte table clears high bytes via dup");
+    debug.assert(has_op(r_lb4.words.as_slice(), r_tbl, 0xffe0_fc00u32), "byte lookup emits tbl.8b");
+
+    let lookup_u32 = [
+        HDR,
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 int s 16",
+        "type t3 vec t2 4",
+        "fn @0 a.f(t1, t3) -> t1 {",
+        "b0(%0: t1, %1: t3):",
+        "  %2 = vec.lookup t1 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let r_lu32 = emit_verified(&lookup_u32, true);
+    debug.assert(r_lu32.ok && r_lu32.traps.len() == 0, "scalar lookup yields 0 without bounds traps");
+    let x0 = asm.Reg.xn(0u8);
+    let mut r_csel = asm.Asm.new();
+    let _ = r_csel.csel(cg.X, x0, x0, cg.ZR, asm.Cond.Lo);
+    debug.assert(has_op(r_lu32.words.as_slice(), r_csel, 0xffe0_fc00u32), "scalar lookup emits csel zero fallback");
 }
 
 test fn mem_and_masks_and_casts() {
@@ -532,6 +688,120 @@ test fn mem_and_masks_and_casts() {
     ];
     let r_mem = emit_verified(&mem, true);
     debug.assert(r_mem.ok && contains_trap(&r_mem, cg.PK_BOUNDS), "all mem ops + bounds traps ok");
+
+    // Verify contiguous load/store emit no traps, aligned const checks align, and masked ops guard raw ptrs.
+    let contig_only = [
+        HDR,
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 int u size",
+        "type t3 slice t0",
+        "type t4 ref mut t3",
+        "type t5 ptr mut t0",
+        "type t6 array t0 8",
+        "type t7 ref mut t6",
+        "fn @0 a.f(t4, t5, t7, t2) {",
+        "b0(%0: t4, %1: t5, %2: t7, %3: t2):",
+        "  %4 = vec.load t1 %0 %3",
+        "  %5 = vec.load t1 %1 %3",
+        "  %6 = vec.load t1 %2 %3",
+        "  vec.store () %0 %3 %4",
+        "  vec.store () %1 %3 %5",
+        "  vec.store () %2 %3 %6",
+        "  ret",
+        "}",
+    ];
+    let r_ctg = emit_verified(&contig_only, true);
+    debug.assert(r_ctg.ok && r_ctg.traps.len() == 0, "contiguous slice/array/ptr load/store emit no traps");
+
+    let align_ok = [
+        HDR,
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 slice t0 align 16",
+        "type t3 ref t2",
+        "fn @0 a.f(t3) -> t1 {",
+        "b0(%0: t3):",
+        "  %1 = vec.load_aligned t1 %0 4",
+        "  ret %1",
+        "}",
+    ];
+    let r_aok = emit_verified(&align_ok, true);
+    debug.assert(r_aok.ok && r_aok.traps.len() == 0, "const aligned index emits no bounds trap");
+
+    let align_bad = [
+        HDR,
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 slice t0 align 16",
+        "type t3 ref t2",
+        "fn @0 a.f(t3) -> t1 {",
+        "b0(%0: t3):",
+        "  %1 = vec.load_aligned t1 %0 3",
+        "  ret %1",
+        "}",
+    ];
+    let r_abad = emit_verified(&align_bad, true);
+    debug.assert(r_abad.ok && contains_trap(&r_abad, cg.PK_BOUNDS), "const misaligned index traps bounds");
+
+    let raw_masked_load = [
+        HDR,
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 int u size",
+        "type t3 ptr mut t0",
+        "type t4 mask 32 4",
+        "fn @0 a.f(t3, t2, t4) -> t1 {",
+        "b0(%0: t3, %1: t2, %2: t4):",
+        "  %3 = vec.load_masked t1 %0 %1 %2",
+        "  ret %3",
+        "}",
+    ];
+    let r_rml = emit_raw(&raw_masked_load, false);
+    debug.assert(!r_rml.ok && r_rml.fkind == cg.FK_MALFORMED, "raw ptr load_masked rejected");
+
+    let raw_masked_store = [
+        HDR,
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 int u size",
+        "type t3 ptr mut t0",
+        "type t4 mask 32 4",
+        "fn @0 a.f(t3, t2, t1, t4) {",
+        "b0(%0: t3, %1: t2, %2: t1, %3: t4):",
+        "  vec.store_masked () %0 %1 %2 %3",
+        "  ret",
+        "}",
+    ];
+    let r_rms = emit_raw(&raw_masked_store, false);
+    debug.assert(!r_rms.ok && r_rms.fkind == cg.FK_MALFORMED, "raw ptr store_masked rejected");
+
+    // Verify store_masked emits every bounds check before any lane store.
+    let store_masked_only = [
+        HDR,
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 int u size",
+        "type t3 slice t0",
+        "type t4 ref mut t3",
+        "type t5 mask 32 4",
+        "fn @0 a.f(t4, t2, t1, t5) {",
+        "b0(%0: t4, %1: t2, %2: t1, %3: t5):",
+        "  vec.store_masked () %0 %1 %2 %3",
+        "  ret",
+        "}",
+    ];
+    let r_sm = emit_verified(&store_masked_only, true);
+    debug.assert(r_sm.ok && contains_trap(&r_sm, cg.PK_BOUNDS), "store_masked ok");
+    let ws_sm = r_sm.words.as_slice();
+    let mut last_b_hs: i64 = -1;
+    let mut first_str_w: i64 = -1;
+    for k in 0..ws_sm.len() {
+        let w = ws_sm[k];
+        if (w & 0xff00_001fu32) == 0x5400_0002u32 { last_b_hs = k as i64; }
+        if first_str_w < 0 && (w & 0xffc0_0000u32) == 0xb900_0000u32 { first_str_w = k as i64; }
+    }
+    debug.assert(last_b_hs >= 0 && first_str_w > last_b_hs, "store_masked checks all active lanes before any store");
 
     let masks = [
         HDR,
@@ -668,13 +938,112 @@ test fn mem_and_masks_and_casts() {
     let mut ra = asm.Asm.new();
     let v0 = asm.VReg.vn(0u8);
     let _ = ra.fcvtl(enc.Arr.H4, v0, v0);
-    let fcvtl_mask: u32 = 0xffff_fc00u32;
-    let fcvtl_op = one_word_asm(ra) & fcvtl_mask;
-    let mut has_fcvtl = false;
-    for k in 0..r_dc.words.len() {
-        if (r_dc.words.as_slice()[k] & fcvtl_mask) == fcvtl_op { has_fcvtl = true; }
+    debug.assert(has_op(r_dc.words.as_slice(), ra, 0xffff_fc00u32), "f16->f32 cast emits fcvtl.4h");
+
+    // Verify signed->unsigned saturating widen clamps negatives before uxtl.
+    let sat_su = [
+        HDR,
+        "type t0 int s 8",
+        "type t1 vec t0 4",
+        "type t2 int u 16",
+        "type t3 vec t2 4",
+        "fn @0 a.f(t1) -> t3 {",
+        "b0(%0: t1):",
+        "  %1 = vec.cast.sat t3 %0",
+        "  ret %1",
+        "}",
+    ];
+    let r_ssu = emit_verified(&sat_su, true);
+    debug.assert(r_ssu.ok, "i8->u16 vec.cast.sat ok");
+    let mut r_ltz = asm.Asm.new();
+    let _ = r_ltz.vcmp_zero(enc.CmpZ.Lt, enc.Arr.B8, v0, v0);
+    let mut r_uxtl = asm.Asm.new();
+    let _ = r_uxtl.vwiden(enc.Sign.Unsigned, enc.Arr.B8, v0, v0);
+    let mut r_sxtl = asm.Asm.new();
+    let _ = r_sxtl.vwiden(enc.Sign.Signed, enc.Arr.B8, v0, v0);
+    debug.assert(has_op(r_ssu.words.as_slice(), r_ltz, 0xffff_fc00u32), "i8->u16 sat emits cmlt zero");
+    debug.assert(has_op(r_ssu.words.as_slice(), r_uxtl, 0xffff_fc00u32), "i8->u16 sat emits uxtl");
+    debug.assert(!has_op(r_ssu.words.as_slice(), r_sxtl, 0xffff_fc00u32), "i8->u16 sat must not emit unclamped sxtl");
+
+    // Verify float->int vec.cast.try checks integrality with frintz and zeros full Option home.
+    let try_fi = [
+        HDR,
+        "decl d0 enum std.core.Option",
+        "type t0 float 64",
+        "type t1 vec t0 2",
+        "type t2 int s 32",
+        "type t3 vec t2 2",
+        "type t4 adt d0 t3",
+        "shape t4 enum | | t3",
+        "fn @0 a.f(t1) -> t4 {",
+        "b0(%0: t1):",
+        "  %1 = vec.cast.try t4 %0",
+        "  ret %1",
+        "}",
+    ];
+    let r_tfi = emit_verified(&try_fi, false);
+    debug.assert(r_tfi.ok, "f64->i32 vec.cast.try ok");
+    let mut r_rintz = asm.Asm.new();
+    r_rintz.fp_un(inst.FpUn.RintZ, asm.Fp.D, v0, v0);
+    debug.assert(has_op(r_tfi.words.as_slice(), r_rintz, 0xffff_fc00u32), "float->int vec.cast.try checks frintz");
+    debug.assert(has_zero64_store(r_tfi.words.as_slice()), "vec.cast.try zeros full Option stack home");
+
+    // Verify f64->bf16 vec.cast.try routes rman == 0 at exp == 0x7ff past fail to 0x7f80.
+    let try_bf = [
+        HDR,
+        "decl d0 enum std.core.Option",
+        "type t0 float 64",
+        "type t1 vec t0 2",
+        "type t2 float b16",
+        "type t3 vec t2 2",
+        "type t4 adt d0 t3",
+        "shape t4 enum | | t3",
+        "fn @0 a.f(t1) -> t4 {",
+        "b0(%0: t1):",
+        "  %1 = vec.cast.try t4 %0",
+        "  ret %1",
+        "}",
+    ];
+    let r_tbf = emit_verified(&try_bf, true);
+    debug.assert(r_tbf.ok, "f64->bf16 vec.cast.try ok");
+    let mut r_7f80 = asm.Asm.new();
+    let _ = r_7f80.mov_imm(cg.W, asm.Reg.xn(0u8), 0x7f80u64);
+    let want_7f80 = one_word_asm(r_7f80);
+    let ws_bf = r_tbf.words.as_slice();
+    let mut inf_ok = false;
+    for k in 0..ws_bf.len() {
+        let w = ws_bf[k];
+        if (w & 0xff00_0000u32) == 0xb400_0000u32 {
+            let imm19 = (w >> 5) & 0x7ffffu32;
+            if imm19 < 0x40000u32 {
+                let dst = k + (imm19 as usize);
+                if dst > k + 1 && dst < ws_bf.len() {
+                    let is_7f80 = (ws_bf[dst] & 0xffff_ffe0u32) == (want_7f80 & 0xffff_ffe0u32);
+                    let is_bfail = (ws_bf[dst - 1] & 0xfc00_0000u32) == 0x1400_0000u32;
+                    if is_7f80 && is_bfail { inf_ok = true; }
+                }
+            }
+        }
     }
-    debug.assert(has_fcvtl, "f16->f32 cast emits fcvtl.4h");
+    debug.assert(inf_ok, "f64->bf16 vec.cast.try accepts +-Inf without failing");
+
+    // Verify vec.checked_add zeros the full Option<Vec> stack home.
+    let chk_zero = [
+        HDR,
+        "decl d0 enum std.core.Option",
+        "type t0 int u 8",
+        "type t1 vec t0 4",
+        "type t2 adt d0 t1",
+        "shape t2 enum | | t1",
+        "fn @0 a.f(t1, t1) -> t2 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.checked_add t2 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let r_cz = emit_verified(&chk_zero, true);
+    debug.assert(r_cz.ok, "checked_add Option zeroing test ok");
+    debug.assert(has_zero64_store(r_cz.words.as_slice()), "checked_add zeros full Option stack home");
 }
 
 test fn wide_sve_and_malformed_rejections() {
