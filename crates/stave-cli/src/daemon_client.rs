@@ -129,8 +129,7 @@ impl fmt::Display for GpuMemSpec {
 }
 
 fn format_size_bytes(bytes: u64) -> String {
-    const UNITS: [(&str, u64); 4] =
-        [("TiB", 1 << 40), ("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
+    const UNITS: [(&str, u64); 4] = [("TiB", 1 << 40), ("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)];
     if bytes > 0 {
         for (unit, mult) in UNITS {
             if bytes.is_multiple_of(mult) {
@@ -212,8 +211,7 @@ impl CompilerConfig {
 
     /// Returns the project manifest path for a package directory or single `.stv` file root.
     pub fn project_config_path(project_root: &Path) -> PathBuf {
-        let is_single_stv =
-            project_root.extension().is_some_and(|e| e == "stv") || project_root.is_file();
+        let is_single_stv = project_root.extension().is_some_and(|e| e == "stv") || project_root.is_file();
         if is_single_stv {
             project_root
                 .parent()

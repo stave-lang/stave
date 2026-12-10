@@ -1479,8 +1479,7 @@ impl<'a> CborDecoder<'a> {
 
     fn read_len(&mut self, addtl: u8, what: &'static str, max: usize) -> Result<usize, ProtoError> {
         let raw = self.read_arg(addtl)?;
-        let len = usize::try_from(raw)
-            .map_err(|_| ProtoError::CountTooLarge { what, count: max + 1, max })?;
+        let len = usize::try_from(raw).map_err(|_| ProtoError::CountTooLarge { what, count: max + 1, max })?;
         if len > max {
             return Err(ProtoError::CountTooLarge { what, count: len, max });
         }
