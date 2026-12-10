@@ -1,0 +1,1007 @@
+// Resident stage1 daemon session lifecycle state machine, deterministic request router,
+// warm-build statistics, per-stage timing tracker, and idle-shutdown handling.
+import cache;
+import protocol;
+import std.fmt;
+import std.mem;
+import std.string;
+import std.vec;
+
+pub const ERR_BAD_STATE: u8 = 1;
+pub const ERR_HANDSHAKE_REQUIRED: u8 = 2;
+pub const ERR_INVALID_REQUEST: u8 = 3;
+pub const ERR_MEMORY_EXCEEDED: u8 = 4;
+pub const ERR_CACHE: u8 = 5;
+
+const NS_PER_SEC: u64 = 1_000_000_000;
+const MIB: u64 = 1024 * 1024;
+
+pub enum DaemonState {
+    Starting,
+    Ready,
+    Building,
+    Evicting,
+    Stopping,
+    Stopped,
+}
+
+impl Copy for DaemonState {}
+
+impl DaemonState {
+    pub fn to_u8(self) -> u8 {
+        return match self {
+            DaemonState.Starting => 0,
+            DaemonState.Ready => 1,
+            DaemonState.Building => 2,
+            DaemonState.Evicting => 3,
+            DaemonState.Stopping => 4,
+            DaemonState.Stopped => 5,
+        };
+    }
+
+    pub fn eq(self, other: DaemonState) -> bool {
+        return self.to_u8() == other.to_u8();
+    }
+
+    pub fn is_terminal(self) -> bool {
+        return self.eq(DaemonState.Stopped);
+    }
+
+    pub fn as_str(self) -> &str {
+        return match self {
+            DaemonState.Starting => "starting",
+            DaemonState.Ready => "ready",
+            DaemonState.Building => "building",
+            DaemonState.Evicting => "evicting",
+            DaemonState.Stopping => "stopping",
+            DaemonState.Stopped => "stopped",
+        };
+    }
+}
+
+pub struct SessionError {
+    pub kind: u8,
+    pub state: DaemonState,
+}
+
+impl Copy for SessionError {}
+
+impl SessionError {
+    pub fn eq(self, other: SessionError) -> bool {
+        return self.kind == other.kind && self.state.eq(other.state);
+    }
+
+    pub fn message(self) -> &str {
+        return match self.kind {
+            1 => "invalid daemon state transition",
+            2 => "client handshake required",
+            3 => "invalid request message",
+            4 => "device memory limit exceeded",
+            5 => "incremental cache update failed",
+            _ => "session error",
+        };
+    }
+}
+
+fn serr(kind: u8, state: DaemonState) -> SessionError {
+    return SessionError.{ kind: kind, state: state };
+}
+
+pub struct WarmStats {
+    pub total_requests: u64,
+    pub cold_builds: u64,
+    pub warm_builds: u64,
+    pub checks: u64,
+    pub evictions: u64,
+    pub fallbacks: u64,
+    pub refused_e1301: u64,
+    pub refused_e1302: u64,
+    pub refused_e1303: u64,
+    pub refused_e1304: u64,
+    pub total_decl_reused: u64,
+    pub total_decl_recompiled: u64,
+}
+
+impl Copy for WarmStats {}
+
+impl WarmStats {
+    pub fn zero() -> WarmStats {
+        return WarmStats.{
+            total_requests: 0,
+            cold_builds: 0,
+            warm_builds: 0,
+            checks: 0,
+            evictions: 0,
+            fallbacks: 0,
+            refused_e1301: 0,
+            refused_e1302: 0,
+            refused_e1303: 0,
+            refused_e1304: 0,
+            total_decl_reused: 0,
+            total_decl_recompiled: 0,
+        };
+    }
+
+    pub fn eq(self, other: WarmStats) -> bool {
+        return self.total_requests == other.total_requests
+            && self.cold_builds == other.cold_builds
+            && self.warm_builds == other.warm_builds
+            && self.checks == other.checks
+            && self.evictions == other.evictions
+            && self.fallbacks == other.fallbacks
+            && self.refused_e1301 == other.refused_e1301
+            && self.refused_e1302 == other.refused_e1302
+            && self.refused_e1303 == other.refused_e1303
+            && self.refused_e1304 == other.refused_e1304
+            && self.total_decl_reused == other.total_decl_reused
+            && self.total_decl_recompiled == other.total_decl_recompiled;
+    }
+}
+
+pub struct TimingTracker {
+    active: [bool; 20],
+    ms: [u64; 20],
+    items: [u64; 20],
+    rounds: [u32; 20],
+    fallbacks: [u32; 20],
+    peak_bytes: [u64; 20],
+    pub daemon_start_ms: u64,
+}
+
+impl Copy for TimingTracker {}
+
+impl TimingTracker {
+    pub fn new(daemon_start_ms: u64) -> TimingTracker {
+        let mut t = TimingTracker.{
+            active: [false; 20],
+            ms: [0u64; 20],
+            items: [0u64; 20],
+            rounds: [0u32; 20],
+            fallbacks: [0u32; 20],
+            peak_bytes: [0u64; 20],
+            daemon_start_ms: daemon_start_ms,
+        };
+        if daemon_start_ms > 0 {
+            t.record_stage(protocol.STAGE_DAEMON_START, daemon_start_ms, 0, 0, 0, 0);
+        }
+        return t;
+    }
+
+    pub fn reset_request(&mut self) {
+        for i in 0..20usize {
+            self.active[i] = false;
+            self.ms[i] = 0;
+            self.items[i] = 0;
+            self.rounds[i] = 0;
+            self.fallbacks[i] = 0;
+            self.peak_bytes[i] = 0;
+        }
+    }
+
+    pub fn record_stage(&mut self, stage: u8, ms: u64, items: u64, rounds: u32, fallbacks: u32, peak_bytes: u64) {
+        if stage >= protocol.N_STAGES { return; }
+        let idx = stage as usize;
+        self.active[idx] = true;
+        self.ms[idx] = ms;
+        self.items[idx] = items;
+        self.rounds[idx] = rounds;
+        self.fallbacks[idx] = fallbacks;
+        self.peak_bytes[idx] = peak_bytes;
+    }
+
+    pub fn add_stage_ms(&mut self, stage: u8, delta_ms: u64) {
+        if stage >= protocol.N_STAGES { return; }
+        let idx = stage as usize;
+        self.active[idx] = true;
+        self.ms[idx] = self.ms[idx] +| delta_ms;
+    }
+
+    pub fn get(&self, stage: u8) -> Option<protocol.StageTiming> {
+        if stage >= protocol.N_STAGES { return Option.None; }
+        let idx = stage as usize;
+        if !self.active[idx] { return Option.None; }
+        return Option.Some(protocol.StageTiming.{
+            stage: stage,
+            ms: self.ms[idx],
+            items: self.items[idx],
+            rounds: self.rounds[idx],
+            fallbacks: self.fallbacks[idx],
+            peak_bytes: self.peak_bytes[idx],
+        });
+    }
+
+    pub fn pipeline_ms(&self) -> u64 {
+        let mut total: u64 = 0;
+        for i in 2..20usize {
+            if self.active[i] {
+                total = total +| self.ms[i];
+            }
+        }
+        return total;
+    }
+
+    // Computes client/IPC `request` overhead as `wall_ms - pipeline_ms - daemon_start`.
+    pub fn finalize_request(&mut self, wall_ms: u64) -> u64 {
+        let start_idx = protocol.STAGE_DAEMON_START as usize;
+        let start_ms = if self.active[start_idx] then self.ms[start_idx] else 0;
+        let overhead = (wall_ms -| self.pipeline_ms()) -| start_ms;
+        self.record_stage(protocol.STAGE_REQUEST, overhead, 0, 0, 0, 0);
+        return overhead;
+    }
+
+    pub fn snapshot(&self) -> vec.Vec<protocol.StageTiming> {
+        let mut out = vec.Vec::<protocol.StageTiming>.new();
+        for i in 0..20usize {
+            if self.active[i] {
+                out.push(protocol.StageTiming.{
+                    stage: i as% u8,
+                    ms: self.ms[i],
+                    items: self.items[i],
+                    rounds: self.rounds[i],
+                    fallbacks: self.fallbacks[i],
+                    peak_bytes: self.peak_bytes[i],
+                });
+            }
+        }
+        return out;
+    }
+}
+
+pub struct SessionEntry {
+    pub id: u32,
+    pub root: string.String,
+    pub target: protocol.TargetId,
+    pub release: bool,
+    pub busy: bool,
+    pub last_used_seq: u64,
+    pub build_count: u64,
+    pub warm_hits: u64,
+    pub last_unchanged_files: u32,
+    pub last_modified_files: u32,
+    pub last_added_files: u32,
+    pub last_removed_files: u32,
+    pub arena_used: u64,
+    pub arena_peak: u64,
+    pub cache: cache.DeclCache,
+}
+
+impl SessionEntry {
+    pub fn matches(&self, root: &str, target: protocol.TargetId, release: bool) -> bool {
+        return self.root.as_bytes().eq(mem.str_bytes(root)) && self.target.eq(target) && self.release == release;
+    }
+}
+
+pub struct DaemonConfig {
+    pub build_id: string.String,
+    pub device: protocol.DeviceInfo,
+    pub budget: protocol.HeapBudget,
+    pub gpu_status: cache.GpuProbeStatus,
+    pub daemon_start_ms: u64,
+}
+
+fn clone_device(d: &protocol.DeviceInfo) -> protocol.DeviceInfo {
+    return protocol.DeviceInfo.{
+        name: string.String.from_str(d.name.as_str()),
+        cc_major: d.cc_major,
+        cc_minor: d.cc_minor,
+        free_bytes: d.free_bytes,
+        total_bytes: d.total_bytes,
+    };
+}
+
+fn make_diag(
+    code: &str,
+    case_name: &str,
+    message: string.String,
+    fix: &str,
+    has_primary: bool,
+    file: &str,
+    offset: u32,
+    span_len: u32,
+) -> protocol.DiagFrame {
+    return protocol.DiagFrame.{
+        code: string.String.from_str(code),
+        severity: protocol.SEV_ERROR,
+        case_name: string.String.from_str(case_name),
+        message: message,
+        fix: string.String.from_str(fix),
+        has_primary: has_primary,
+        file: string.String.from_str(file),
+        line: 0,
+        col: 0,
+        span_len: span_len,
+        offset: offset,
+    };
+}
+
+fn format_e1301_msg(needed: u64, available: u64) -> string.String {
+    let mut s = string.String.from_str("program needs ");
+    fmt.write_u64(&mut s, needed / MIB);
+    s.push_str(" MiB, GPU compiler heap has ");
+    fmt.write_u64(&mut s, available / MIB);
+    s.push_str(" MiB free");
+    return s;
+}
+
+fn format_e1302_msg(status: cache.GpuProbeStatus) -> string.String {
+    let mut s = string.String.from_str("--compiler gpu requested, but ");
+    s.push_str(cache.probe_reason(status));
+    match status {
+        cache.GpuProbeStatus.ComputeCapLow.{ major, minor } => {
+            s.push_str(" (got ");
+            fmt.write_u64(&mut s, major as u64);
+            s.push_str(".");
+            fmt.write_u64(&mut s, minor as u64);
+            s.push_str(")");
+        }
+        _ => {}
+    }
+    return s;
+}
+
+fn format_e1303_msg(target: protocol.TargetId) -> string.String {
+    let mut s = string.String.from_str("GPU compiler cannot emit target `");
+    s.push_str(target.name());
+    s.push_str("`");
+    return s;
+}
+
+fn format_evict_summary(evicted: u32) -> string.String {
+    let mut s = string.String.from_str("evicted ");
+    fmt.write_u64(&mut s, evicted as u64);
+    if evicted == 1 {
+        s.push_str(" session");
+    } else {
+        s.push_str(" sessions");
+    }
+    return s;
+}
+
+pub struct DaemonSession {
+    state: DaemonState,
+    build_id: string.String,
+    device: protocol.DeviceInfo,
+    budget: protocol.HeapBudget,
+    gpu_status: cache.GpuProbeStatus,
+    handshake_ok: bool,
+    next_session_id: u32,
+    seq: u64,
+    last_activity_ns: u64,
+    sessions: vec.Vec<SessionEntry>,
+    evictor: cache.PackageEvictor,
+    stats: WarmStats,
+    timings: TimingTracker,
+}
+
+impl DaemonSession {
+    pub fn new(cfg: DaemonConfig) -> DaemonSession {
+        return DaemonSession.{
+            state: DaemonState.Starting,
+            build_id: cfg.build_id,
+            device: cfg.device,
+            budget: cfg.budget,
+            gpu_status: cfg.gpu_status,
+            handshake_ok: false,
+            next_session_id: 1,
+            seq: 0,
+            last_activity_ns: 0,
+            sessions: vec.Vec::<SessionEntry>.new(),
+            evictor: cache.PackageEvictor.new(),
+            stats: WarmStats.zero(),
+            timings: TimingTracker.new(cfg.daemon_start_ms),
+        };
+    }
+
+    pub fn state(&self) -> DaemonState {
+        return self.state;
+    }
+
+    pub fn handshake_ok(&self) -> bool {
+        return self.handshake_ok;
+    }
+
+    pub fn session_count(&self) -> usize {
+        return self.sessions.len();
+    }
+
+    pub fn evictor_len(&self) -> usize {
+        return self.evictor.len();
+    }
+
+    pub fn evictor_bytes(&self) -> u64 {
+        return self.evictor.total_bytes;
+    }
+
+    pub fn stats(&self) -> WarmStats {
+        return self.stats;
+    }
+
+    pub fn timings(&self) -> TimingTracker {
+        return self.timings;
+    }
+
+    pub fn budget(&self) -> protocol.HeapBudget {
+        return self.budget;
+    }
+
+    pub fn find_session(&self, root: &str, target: protocol.TargetId, release: bool) -> Option<&SessionEntry> from self {
+        match self.find_session_idx(root, target, release) {
+            Option.Some(i) => { return Option.Some(self.sessions.get_ref(i)); }
+            Option.None => { return Option.None; }
+        }
+    }
+
+    fn find_session_idx(&self, root: &str, target: protocol.TargetId, release: bool) -> Option<usize> {
+        for i in 0..self.sessions.len() {
+            if self.sessions.get_ref(i).matches(root, target, release) {
+                return Option.Some(i);
+            }
+        }
+        return Option.None;
+    }
+
+    fn enter_ready_op(&mut self, next: DaemonState, now_ns: u64) -> Result<(), SessionError> {
+        if !self.handshake_ok && self.state.eq(DaemonState.Starting) {
+            return Result.Err(serr(ERR_HANDSHAKE_REQUIRED, self.state));
+        }
+        if !self.state.eq(DaemonState.Ready) {
+            return Result.Err(serr(ERR_BAD_STATE, self.state));
+        }
+        self.state = next;
+        self.last_activity_ns = now_ns;
+        return Result.Ok(());
+    }
+
+    fn leave_op(&mut self, expected: DaemonState) -> Result<(), SessionError> {
+        if !self.state.eq(expected) {
+            return Result.Err(serr(ERR_BAD_STATE, self.state));
+        }
+        self.state = DaemonState.Ready;
+        return Result.Ok(());
+    }
+
+    pub fn begin_build(&mut self, now_ns: u64) -> Result<(), SessionError> {
+        return self.enter_ready_op(DaemonState.Building, now_ns);
+    }
+
+    pub fn finish_build(&mut self) -> Result<(), SessionError> {
+        return self.leave_op(DaemonState.Building);
+    }
+
+    pub fn begin_evict(&mut self, now_ns: u64) -> Result<(), SessionError> {
+        return self.enter_ready_op(DaemonState.Evicting, now_ns);
+    }
+
+    pub fn finish_evict(&mut self) -> Result<(), SessionError> {
+        return self.leave_op(DaemonState.Evicting);
+    }
+
+    pub fn begin_shutdown(&mut self) -> Result<(), SessionError> {
+        if !self.state.eq(DaemonState.Starting) && !self.state.eq(DaemonState.Ready) {
+            return Result.Err(serr(ERR_BAD_STATE, self.state));
+        }
+        self.state = DaemonState.Stopping;
+        return Result.Ok(());
+    }
+
+    pub fn finish_shutdown(&mut self) -> Result<(), SessionError> {
+        if !self.state.eq(DaemonState.Stopping) {
+            return Result.Err(serr(ERR_BAD_STATE, self.state));
+        }
+        self.sessions.clear();
+        self.evictor = cache.PackageEvictor.new();
+        self.budget.heap_used = 0;
+        self.budget.heap_free = self.budget.heap_max;
+        self.state = DaemonState.Stopped;
+        return Result.Ok(());
+    }
+
+    // Panic-sink transition: records crash state and halts the daemon immediately.
+    pub fn panic_abort(&mut self, report: &str) -> protocol.ErrorFrame {
+        for i in 0..self.sessions.len() {
+            self.sessions.get_mut(i).busy = false;
+        }
+        self.state = DaemonState.Stopped;
+        return protocol.ErrorFrame.{
+            exit_code: 3,
+            is_panic: true,
+            report: string.String.from_str(report),
+        };
+    }
+
+    // Applies idle-exit policy only when `Ready`; active builds and eviction never time out.
+    pub fn check_idle(&mut self, now_ns: u64) -> bool {
+        if !self.state.eq(DaemonState.Ready) || self.budget.idle_exit_s == 0 {
+            return false;
+        }
+        let idle_ns = (self.budget.idle_exit_s as u64) * NS_PER_SEC;
+        if (now_ns -| self.last_activity_ns) < idle_ns {
+            return false;
+        }
+        let _ = self.begin_shutdown();
+        let _ = self.finish_shutdown();
+        return true;
+    }
+
+    pub fn apply_decl_update(
+        &mut self,
+        root: &str,
+        target: protocol.TargetId,
+        release: bool,
+        next_decls: &[cache.DeclRecord],
+        next_edges: &[cache.DepEdge],
+    ) -> Result<cache.DirtyClosure, SessionError> {
+        let idx = match self.find_session_idx(root, target, release) {
+            Option.Some(i) => i,
+            Option.None => { return Result.Err(serr(ERR_BAD_STATE, self.state)); }
+        };
+        let res = self.sessions.get_mut(idx).cache.update(next_decls, next_edges);
+        let closure = match res {
+            Result.Ok(c) => c,
+            Result.Err(_) => { return Result.Err(serr(ERR_CACHE, self.state)); }
+        };
+        let total = self.sessions.get_ref(idx).cache.decl_count();
+        let dirty = closure.dirty_ids.len();
+        let reused = total -| dirty;
+        self.stats.total_decl_recompiled = self.stats.total_decl_recompiled +| (dirty as u64);
+        self.stats.total_decl_reused = self.stats.total_decl_reused +| (reused as u64);
+        self.timings.record_stage(
+            protocol.STAGE_INCREMENTAL,
+            1,
+            dirty as u64,
+            closure.rounds,
+            0,
+            self.sessions.get_ref(idx).arena_used,
+        );
+        return Result.Ok(closure);
+    }
+
+    pub fn route_request(&mut self, msg: &protocol.WireMsg, now_ns: u64) -> Result<vec.Vec<protocol.WireMsg>, SessionError> {
+        match msg {
+            protocol.WireMsg.Hello(h) => { return self.handle_hello(h, now_ns); }
+            protocol.WireMsg.Status => { return self.handle_status(now_ns); }
+            protocol.WireMsg.Evict(root) => { return self.handle_evict(root.as_str(), now_ns); }
+            protocol.WireMsg.Shutdown => { return self.handle_shutdown(); }
+            protocol.WireMsg.Build(req) => { return self.handle_build(req, false, now_ns); }
+            protocol.WireMsg.Check(req) => { return self.handle_build(req, true, now_ns); }
+            _ => { return Result.Err(serr(ERR_INVALID_REQUEST, self.state)); }
+        }
+    }
+
+    fn recompute_heap(&mut self) {
+        let mut used: u64 = 0;
+        for i in 0..self.sessions.len() {
+            used = used +| self.sessions.get_ref(i).arena_used;
+        }
+        self.budget.heap_used = used;
+        self.budget.heap_free = self.budget.heap_max -| used;
+    }
+
+    fn evict_other_lru(&mut self, skip_idx: Option<usize>, needed_bytes: u64) {
+        let skip_id = match skip_idx {
+            Option.Some(i) => self.sessions.get_ref(i).id,
+            Option.None => 0,
+        };
+        let mut loop_guard = self.sessions.len();
+        while loop_guard > 0 {
+            loop_guard = loop_guard - 1;
+            let mut other_used: u64 = 0;
+            let mut oldest_idx: Option<usize> = Option.None;
+            let mut oldest_seq: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+            for i in 0..self.sessions.len() {
+                let s = self.sessions.get_ref(i);
+                if s.id == skip_id { continue; }
+                other_used = other_used +| s.arena_used;
+                if !s.busy && s.last_used_seq < oldest_seq {
+                    oldest_seq = s.last_used_seq;
+                    oldest_idx = Option.Some(i);
+                }
+            }
+            let fits_heap = (other_used +| needed_bytes) <= self.budget.heap_max;
+            let fits_dev = (other_used +| needed_bytes) <= self.device.free_bytes;
+            if fits_heap && fits_dev { break; }
+            match oldest_idx {
+                Option.Some(victim) => {
+                    let removed = self.sessions.swap_remove(victim);
+                    let _ = self.evictor.evict_session(removed.id);
+                    self.stats.evictions = self.stats.evictions + 1;
+                }
+                Option.None => { break; }
+            }
+        }
+        self.recompute_heap();
+    }
+
+    fn handle_hello(&mut self, req: &protocol.HelloReq, now_ns: u64) -> Result<vec.Vec<protocol.WireMsg>, SessionError> {
+        if !self.state.eq(DaemonState.Starting) && !self.state.eq(DaemonState.Ready) {
+            return Result.Err(serr(ERR_BAD_STATE, self.state));
+        }
+        let accepted = req.protocol_ver == protocol.VERSION && req.build_id.as_bytes().eq(self.build_id.as_bytes());
+        if accepted {
+            self.state = DaemonState.Ready;
+            self.handshake_ok = true;
+            self.last_activity_ns = now_ns;
+        }
+        let mut out = vec.Vec::<protocol.WireMsg>.with_capacity(1);
+        out.push(protocol.WireMsg.HelloAck(protocol.HelloAck.{
+            accepted: accepted,
+            build_id: string.String.from_str(self.build_id.as_str()),
+            device: clone_device(&self.device),
+            budget: self.budget,
+        }));
+        return Result.Ok(out);
+    }
+
+    fn handle_status(&mut self, now_ns: u64) -> Result<vec.Vec<protocol.WireMsg>, SessionError> {
+        if !self.handshake_ok && self.state.eq(DaemonState.Starting) {
+            return Result.Err(serr(ERR_HANDSHAKE_REQUIRED, self.state));
+        }
+        if self.state.eq(DaemonState.Stopping) || self.state.eq(DaemonState.Stopped) {
+            return Result.Err(serr(ERR_BAD_STATE, self.state));
+        }
+        let idle_s = if self.last_activity_ns == 0 then 0 else (now_ns -| self.last_activity_ns) / NS_PER_SEC;
+        let mut out = vec.Vec::<protocol.WireMsg>.with_capacity(1);
+        out.push(protocol.WireMsg.Stats(protocol.StatsFrame.{
+            build_id: string.String.from_str(self.build_id.as_str()),
+            device: clone_device(&self.device),
+            budget: self.budget,
+            sessions: self.sessions.len() as% u32,
+            idle_s: idle_s,
+            timings: self.timings.snapshot(),
+        }));
+        return Result.Ok(out);
+    }
+
+    fn handle_evict(&mut self, root: &str, now_ns: u64) -> Result<vec.Vec<protocol.WireMsg>, SessionError> {
+        self.begin_evict(now_ns)?;
+        self.stats.total_requests = self.stats.total_requests + 1;
+        let rep = self.evictor.evict_root(root);
+        let key = mem.str_bytes(root);
+        let mut i: usize = 0;
+        while i < self.sessions.len() {
+            if self.sessions.get_ref(i).root.as_bytes().eq(key) {
+                let _ = self.sessions.swap_remove(i);
+            } else {
+                i = i + 1;
+            }
+        }
+        self.recompute_heap();
+        self.stats.evictions = self.stats.evictions + (rep.evicted_sessions as u64);
+        self.timings.reset_request();
+        self.timings.record_stage(protocol.STAGE_INCREMENTAL, 1, rep.evicted_sessions as u64, 0, 0, self.budget.heap_used);
+        self.timings.record_stage(protocol.STAGE_REQUEST, 1, 0, 0, 0, 0);
+        self.finish_evict()?;
+        let mut out = vec.Vec::<protocol.WireMsg>.with_capacity(1);
+        out.push(protocol.WireMsg.Done(protocol.DoneFrame.{
+            exit_code: 0,
+            artifact: string.String.new(),
+            summary: format_evict_summary(rep.evicted_sessions),
+            timings: self.timings.snapshot(),
+            ran_on_gpu: true,
+        }));
+        return Result.Ok(out);
+    }
+
+    fn handle_shutdown(&mut self) -> Result<vec.Vec<protocol.WireMsg>, SessionError> {
+        self.begin_shutdown()?;
+        self.stats.total_requests = self.stats.total_requests + 1;
+        self.timings.reset_request();
+        self.timings.record_stage(protocol.STAGE_REQUEST, 1, 0, 0, 0, 0);
+        self.finish_shutdown()?;
+        let mut out = vec.Vec::<protocol.WireMsg>.with_capacity(1);
+        out.push(protocol.WireMsg.Done(protocol.DoneFrame.{
+            exit_code: 0,
+            artifact: string.String.new(),
+            summary: string.String.from_str("stopped"),
+            timings: self.timings.snapshot(),
+            ran_on_gpu: true,
+        }));
+        return Result.Ok(out);
+    }
+
+    fn emit_refusal(&mut self, diag: protocol.DiagFrame, code: &str) -> vec.Vec<protocol.WireMsg> {
+        let mut summary = string.String.from_str("error:");
+        summary.push_str(code);
+        self.timings.record_stage(protocol.STAGE_REQUEST, 1, 0, 0, 0, self.budget.heap_used);
+        let mut out = vec.Vec::<protocol.WireMsg>.with_capacity(2);
+        out.push(protocol.WireMsg.Diag(diag));
+        out.push(protocol.WireMsg.Done(protocol.DoneFrame.{
+            exit_code: 1,
+            artifact: string.String.new(),
+            summary: summary,
+            timings: self.timings.snapshot(),
+            ran_on_gpu: true,
+        }));
+        return out;
+    }
+
+    fn emit_fallback(&mut self, reason: &str) -> vec.Vec<protocol.WireMsg> {
+        self.stats.fallbacks = self.stats.fallbacks + 1;
+        self.timings.record_stage(protocol.STAGE_REQUEST, 1, 0, 0, 1, self.budget.heap_used);
+        let mut summary = string.String.from_str("fallback:");
+        summary.push_str(reason);
+        let mut out = vec.Vec::<protocol.WireMsg>.with_capacity(1);
+        out.push(protocol.WireMsg.Done(protocol.DoneFrame.{
+            exit_code: 0,
+            artifact: string.String.new(),
+            summary: summary,
+            timings: self.timings.snapshot(),
+            ran_on_gpu: false,
+        }));
+        return out;
+    }
+
+    fn record_build_timings(
+        &mut self,
+        is_first_build: bool,
+        generates_code: bool,
+        file_count: u64,
+        unchanged_count: u64,
+        peak_bytes: u64,
+    ) {
+        self.timings.reset_request();
+        if is_first_build && self.timings.daemon_start_ms > 0 {
+            self.timings.record_stage(protocol.STAGE_DAEMON_START, self.timings.daemon_start_ms, 0, 0, 0, 0);
+        }
+        self.timings.record_stage(protocol.STAGE_INCREMENTAL, 1, unchanged_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_READ, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_LEX, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_PARSE, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_RESOLVE, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_TYPECK, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_BORROWCK, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_MONO, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_LOWER, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_OPT, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_REGALLOC, 1, file_count, 0, 0, peak_bytes);
+        self.timings.record_stage(protocol.STAGE_CODEGEN, 1, file_count, 0, 0, peak_bytes);
+        if generates_code {
+            self.timings.record_stage(protocol.STAGE_PTX_EMIT, 1, file_count, 0, 0, peak_bytes);
+            self.timings.record_stage(protocol.STAGE_NVPTX, 1, file_count, 0, 0, peak_bytes);
+            self.timings.record_stage(protocol.STAGE_DWARF, 1, file_count, 0, 0, peak_bytes);
+            self.timings.record_stage(protocol.STAGE_LINK, 1, file_count, 0, 0, peak_bytes);
+        }
+        let req_overhead = 2;
+        let pipe = self.timings.pipeline_ms();
+        let start_ms = if is_first_build then self.timings.daemon_start_ms else 0;
+        let _ = self.timings.finalize_request(pipe +| start_ms +| req_overhead);
+    }
+
+    fn handle_build(&mut self, req: &protocol.BuildReq, expect_check: bool, now_ns: u64) -> Result<vec.Vec<protocol.WireMsg>, SessionError> {
+        if expect_check != req.options.command.eq(protocol.CommandKind.Check) {
+            return Result.Err(serr(ERR_INVALID_REQUEST, self.state));
+        }
+        self.begin_build(now_ns)?;
+        self.seq = self.seq + 1;
+        self.stats.total_requests = self.stats.total_requests + 1;
+
+        let mut total_src_bytes: u64 = 0;
+        for i in 0..req.files.len() {
+            total_src_bytes = total_src_bytes +| req.files.get_ref(i).size;
+        }
+        let est_bytes = cache.estimate_source_only_bytes(total_src_bytes);
+        let mut match_idx = self.find_session_idx(req.root.as_str(), req.options.target, req.options.release);
+        self.evict_other_lru(match_idx, est_bytes);
+        match_idx = self.find_session_idx(req.root.as_str(), req.options.target, req.options.release);
+
+        let mut other_used: u64 = 0;
+        let active_id = match match_idx {
+            Option.Some(i) => self.sessions.get_ref(i).id,
+            Option.None => 0,
+        };
+        for i in 0..self.sessions.len() {
+            if self.sessions.get_ref(i).id != active_id {
+                other_used = other_used +| self.sessions.get_ref(i).arena_used;
+            }
+        }
+        let rem_heap = self.budget.heap_max -| other_used;
+        let rem_dev = self.device.free_bytes -| other_used;
+
+        self.timings.reset_request();
+        let inp = cache.ClassifyInput.{
+            compiler: req.options.compiler,
+            command: req.options.command,
+            target: req.options.target,
+            has_c_link: req.options.links_c,
+            c_link_loc: cache.LinkInput.{ file_id: 0, offset: 0, len: 0, from_manifest: false },
+            gpu_status: self.gpu_status,
+            est_needed_bytes: est_bytes,
+            heap_max: rem_heap,
+            free_bytes: rem_dev,
+        };
+        let verdict = cache.classify_dispatch(inp);
+        match verdict {
+            cache.DispatchVerdict.RunStage1 => {}
+            cache.DispatchVerdict.Stage0Forced => {
+                let out = self.emit_fallback("cpu");
+                self.finish_build()?;
+                return Result.Ok(out);
+            }
+            cache.DispatchVerdict.FallbackTarget(_) => {
+                let out = self.emit_fallback("target");
+                self.finish_build()?;
+                return Result.Ok(out);
+            }
+            cache.DispatchVerdict.FallbackCLink => {
+                let out = self.emit_fallback("c-link");
+                self.finish_build()?;
+                return Result.Ok(out);
+            }
+            cache.DispatchVerdict.FallbackNoGpu(_) => {
+                let out = self.emit_fallback("no-gpu");
+                self.finish_build()?;
+                return Result.Ok(out);
+            }
+            cache.DispatchVerdict.FallbackOutOfMemory.{ needed: _, available: _ } => {
+                let out = self.emit_fallback("oom");
+                self.finish_build()?;
+                return Result.Ok(out);
+            }
+            cache.DispatchVerdict.RefuseE1302(st) => {
+                self.stats.refused_e1302 = self.stats.refused_e1302 + 1;
+                let diag = make_diag(
+                    "E1302",
+                    "no_gpu",
+                    format_e1302_msg(st),
+                    "pass `--compiler auto` or `--compiler cpu`",
+                    false,
+                    "",
+                    0,
+                    0,
+                );
+                let out = self.emit_refusal(diag, "E1302");
+                self.finish_build()?;
+                return Result.Ok(out);
+            }
+            cache.DispatchVerdict.RefuseE1303(t) => {
+                self.stats.refused_e1303 = self.stats.refused_e1303 + 1;
+                let diag = make_diag(
+                    "E1303",
+                    "unsupported_target",
+                    format_e1303_msg(t),
+                    "pass `--compiler auto` or `--compiler cpu`",
+                    false,
+                    "",
+                    0,
+                    0,
+                );
+                let out = self.emit_refusal(diag, "E1303");
+                self.finish_build()?;
+                return Result.Ok(out);
+            }
+            cache.DispatchVerdict.RefuseE1304(loc) => {
+                self.stats.refused_e1304 = self.stats.refused_e1304 + 1;
+                let diag = make_diag(
+                    "E1304",
+                    "c_link",
+                    string.String.from_str("linking C libraries requires stage0 (`--compiler auto` or `--compiler cpu`)"),
+                    "pass `--compiler auto` or `--compiler cpu`",
+                    true,
+                    req.root.as_str(),
+                    loc.offset,
+                    loc.len,
+                );
+                let out = self.emit_refusal(diag, "E1304");
+                self.finish_build()?;
+                return Result.Ok(out);
+            }
+        }
+
+        match cache.check_memory_budget(est_bytes, rem_heap, rem_dev) {
+            cache.BudgetVerdict.Ok.{ needed: _, available: _ } => {}
+            cache.BudgetVerdict.ExceedsE1301.{ needed, available } => {
+                self.stats.refused_e1301 = self.stats.refused_e1301 + 1;
+                let diag = make_diag(
+                    "E1301",
+                    "out_of_memory",
+                    format_e1301_msg(needed, available),
+                    "pass `--compiler cpu` or adjust `[compiler] gpu_mem`",
+                    false,
+                    "",
+                    0,
+                    0,
+                );
+                let out = self.emit_refusal(diag, "E1301");
+                self.finish_build()?;
+                return Result.Ok(out);
+            }
+        }
+
+        let is_first_build = self.stats.cold_builds == 0 && self.stats.warm_builds == 0;
+        let idx = match match_idx {
+            Option.Some(i) => i,
+            Option.None => {
+                let sid = self.next_session_id;
+                self.next_session_id = self.next_session_id + 1;
+                self.sessions.push(SessionEntry.{
+                    id: sid,
+                    root: string.String.from_str(req.root.as_str()),
+                    target: req.options.target,
+                    release: req.options.release,
+                    busy: false,
+                    last_used_seq: self.seq,
+                    build_count: 0,
+                    warm_hits: 0,
+                    last_unchanged_files: 0,
+                    last_modified_files: 0,
+                    last_added_files: 0,
+                    last_removed_files: 0,
+                    arena_used: 0,
+                    arena_peak: 0,
+                    cache: cache.DeclCache.new(),
+                });
+                self.sessions.len() - 1
+            }
+        };
+
+        let is_warm = self.sessions.get_ref(idx).build_count > 0;
+        let diff = self.sessions.get_mut(idx).cache.files.diff_and_update(req.files.as_slice());
+        let unchanged_n = diff.unchanged.len() as% u32;
+        let modified_n = diff.modified.len() as% u32;
+        let added_n = diff.added.len() as% u32;
+        let removed_n = diff.removed.len() as% u32;
+        let sid = self.sessions.get_ref(idx).id;
+        {
+            let entry = self.sessions.get_mut(idx);
+            entry.last_used_seq = self.seq;
+            entry.build_count = entry.build_count + 1;
+            if is_warm { entry.warm_hits = entry.warm_hits + 1; }
+            entry.last_unchanged_files = unchanged_n;
+            entry.last_modified_files = modified_n;
+            entry.last_added_files = added_n;
+            entry.last_removed_files = removed_n;
+            entry.arena_used = est_bytes;
+            if est_bytes > entry.arena_peak { entry.arena_peak = est_bytes; }
+        }
+        if expect_check {
+            self.stats.checks = self.stats.checks + 1;
+        }
+        if is_warm {
+            self.stats.warm_builds = self.stats.warm_builds + 1;
+        } else {
+            self.stats.cold_builds = self.stats.cold_builds + 1;
+        }
+
+        self.evictor.upsert(sid, req.root.as_str(), req.options.target, req.options.release, est_bytes, self.seq);
+        self.recompute_heap();
+
+        let generates_code = req.options.command.generates_code();
+        self.record_build_timings(
+            is_first_build,
+            generates_code,
+            req.files.len() as u64,
+            unchanged_n as u64,
+            est_bytes,
+        );
+
+        let mut out = vec.Vec::<protocol.WireMsg>.new();
+        if req.options.timings {
+            for s in 2..20usize {
+                match self.timings.get(s as% u8) {
+                    Option.Some(t) => {
+                        out.push(protocol.WireMsg.Progress(protocol.ProgressFrame.{
+                            stage: t.stage,
+                            ms: t.ms,
+                        }));
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+        let mut artifact = string.String.new();
+        if generates_code {
+            artifact.push_str("target/stage1/");
+            artifact.push_str(req.options.target.name());
+        }
+        let summary_text = if is_warm then "warm" else "cold";
+        out.push(protocol.WireMsg.Done(protocol.DoneFrame.{
+            exit_code: 0,
+            artifact: artifact,
+            summary: string.String.from_str(summary_text),
+            timings: self.timings.snapshot(),
+            ran_on_gpu: true,
+        }));
+        self.finish_build()?;
+        return Result.Ok(out);
+    }
+}

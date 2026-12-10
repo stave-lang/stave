@@ -1,0 +1,700 @@
+// Unit tests for the resident stage1 daemon wire codec, XXH3-128 hasher, incremental
+// fingerprint cache, E1301/E1303/E1304 classifiers, and session state machine.
+import cache;
+import protocol;
+import session;
+import xxh3;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn make_device() -> protocol.DeviceInfo {
+    return protocol.DeviceInfo.{
+        name: string.String.from_str("RTX 3090"),
+        cc_major: 8,
+        cc_minor: 6,
+        free_bytes: 8u64 * 1024 * 1024 * 1024,
+        total_bytes: 24u64 * 1024 * 1024 * 1024,
+    };
+}
+
+fn make_budget(heap_max: u64, idle_exit_s: u32) -> protocol.HeapBudget {
+    return protocol.HeapBudget.{
+        heap_max: heap_max,
+        heap_used: 0,
+        heap_free: heap_max,
+        gpu_mem_pct: 50,
+        gpu_mem_bytes: 0,
+        idle_exit_s: idle_exit_s,
+    };
+}
+
+fn make_file(path: &str, mtime_ns: u64, size: u64, content: &str) -> protocol.FileMeta {
+    return protocol.FileMeta.{
+        path: string.String.from_str(path),
+        mtime_ns: mtime_ns,
+        size: size,
+        hash128: xxh3.hash128_str(content),
+    };
+}
+
+fn make_decl(id: u32, file_id: u32, name: &str, sig: &str, body: &str) -> cache.DeclRecord {
+    return cache.DeclRecord.{
+        id: id,
+        file_id: file_id,
+        name: string.String.from_str(name),
+        sig_hash: xxh3.hash128_str(sig),
+        body_hash: xxh3.hash128_str(body),
+    };
+}
+
+fn make_build_req(root: &str, compiler: protocol.CompilerMode, target: protocol.TargetId, cmd: protocol.CommandKind, links_c: bool, timings: bool, src_size: u64) -> protocol.BuildReq {
+    let mut opts = protocol.BuildOptions.default_build();
+    opts.compiler = compiler;
+    opts.target = target;
+    opts.command = cmd;
+    opts.release = true;
+    opts.timings = timings;
+    opts.diag_json = true;
+    opts.links_c = links_c;
+    opts.dump_flags = protocol.DUMP_TOKENS | protocol.DUMP_MIR | protocol.DUMP_IR;
+    opts.dump_dir = string.String.from_str("/tmp/dumps");
+    opts.features.push(string.String.from_str("avx2"));
+    opts.test_panic_at = string.String.new();
+    opts.test_lex_sparse_slots = 4;
+
+    let mut files = vec.Vec::<protocol.FileMeta>.new();
+    files.push(make_file("src/main.stv", 1000, src_size, "fn main() -> i32 { return 0; }"));
+    return protocol.BuildReq.{
+        root: string.String.from_str(root),
+        options: opts,
+        files: files,
+    };
+}
+
+fn assert_roundtrip(msg: &protocol.WireMsg) -> protocol.WireMsg {
+    let enc1 = protocol.encode_frame(msg).unwrap();
+    let pref = protocol.decode_frame_prefix(enc1.as_slice()).unwrap();
+    debug.assert(pref + 4 == enc1.len(), "frame prefix matches encoded length");
+    let dec = protocol.decode_frame(enc1.as_slice()).unwrap();
+    let enc2 = protocol.encode_frame(&dec).unwrap();
+    debug.assert(enc1.as_slice().eq(enc2.as_slice()), "roundtrip bytes are canonical");
+    return dec;
+}
+
+fn assert_decode_err(buf: &[u8], expected_kind: u8, why: &str) {
+    match protocol.decode_frame(buf) {
+        Result.Ok(_) => { debug.assert(false, why); }
+        Result.Err(e) => { debug.assert(e.kind == expected_kind, why); }
+    }
+}
+
+fn write_u32_le_at(buf: &mut [u8], at: usize, val: u32) {
+    for k in 0..4usize {
+        buf[at + k] = (val >> ((k * 8) as u32)) as% u8;
+    }
+}
+
+fn sanity_bytes(len: usize) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(len);
+    let mut g: u32 = 0x9E37_79B1;
+    for _ in 0..len {
+        out.push((g >> 24) as% u8);
+        g = g *% 0x9E37_79B1;
+    }
+    return out;
+}
+
+fn assert_xxh3(data: &[u8], seed: u64, exp_hi: u64, exp_lo: u64, label: &str) {
+    let got = xxh3.hash128_with_seed(data, seed);
+    debug.assert(got.hi == exp_hi && got.lo == exp_lo, label);
+}
+
+fn new_test_session(heap_max: u64, gpu_status: cache.GpuProbeStatus, idle_exit_s: u32) -> session.DaemonSession {
+    let mut s = session.DaemonSession.new(session.DaemonConfig.{
+        build_id: string.String.from_str("0123456789abcdef0123456789abcdef"),
+        device: make_device(),
+        budget: make_budget(heap_max, idle_exit_s),
+        gpu_status: gpu_status,
+        daemon_start_ms: 42,
+    });
+    let hello = protocol.WireMsg.Hello(protocol.HelloReq.{
+        build_id: string.String.from_str("0123456789abcdef0123456789abcdef"),
+        protocol_ver: protocol.VERSION,
+    });
+    let frames = s.route_request(&hello, 1_000_000_000).unwrap();
+    debug.assert(frames.len() == 1, "hello yields one HelloAck");
+    debug.assert(s.handshake_ok(), "handshake succeeded");
+    return s;
+}
+
+test fn wire_codec_roundtrip_all_variants() {
+    let h = assert_roundtrip(&protocol.WireMsg.Hello(protocol.HelloReq.{
+        build_id: string.String.from_str("build-001"),
+        protocol_ver: protocol.VERSION,
+    }));
+    match h {
+        protocol.WireMsg.Hello(r) => { debug.assert(r.protocol_ver == protocol.VERSION, "hello ver"); }
+        _ => { debug.assert(false, "expected Hello"); }
+    }
+
+    let ack_ok = assert_roundtrip(&protocol.WireMsg.HelloAck(protocol.HelloAck.{
+        accepted: true,
+        build_id: string.String.from_str("build-001"),
+        device: make_device(),
+        budget: make_budget(512 * 1024 * 1024, 1800),
+    }));
+    match ack_ok {
+        protocol.WireMsg.HelloAck(a) => {
+            debug.assert(a.accepted && a.device.cc_major == 8 && a.device.cc_minor == 6, "hello ack");
+        }
+        _ => { debug.assert(false, "expected HelloAck"); }
+    }
+
+    let _ = assert_roundtrip(&protocol.WireMsg.HelloAck(protocol.HelloAck.{
+        accepted: false,
+        build_id: string.String.from_str("other-id"),
+        device: make_device(),
+        budget: make_budget(256 * 1024 * 1024, 60),
+    }));
+
+    let b = assert_roundtrip(&protocol.WireMsg.Build(make_build_req(
+        "/repo/app",
+        protocol.CompilerMode.Gpu,
+        protocol.TargetId.X86_64V3,
+        protocol.CommandKind.Build,
+        true,
+        true,
+        2048,
+    )));
+    match b {
+        protocol.WireMsg.Build(req) => {
+            debug.assert(req.options.compiler.eq(protocol.CompilerMode.Gpu), "compiler mode");
+            debug.assert(req.options.target.eq(protocol.TargetId.X86_64V3), "target");
+            debug.assert(req.options.links_c && req.options.timings && req.options.release, "flags");
+            debug.assert(req.files.len() == 1 && req.files.get_ref(0).size == 2048, "files");
+        }
+        _ => { debug.assert(false, "expected Build"); }
+    }
+
+    let _ = assert_roundtrip(&protocol.WireMsg.Check(make_build_req(
+        "/repo/app",
+        protocol.CompilerMode.Auto,
+        protocol.TargetId.Aarch64Sve2,
+        protocol.CommandKind.Check,
+        false,
+        false,
+        512,
+    )));
+    let _ = assert_roundtrip(&protocol.WireMsg.Status);
+    let _ = assert_roundtrip(&protocol.WireMsg.Evict(string.String.from_str("/repo/app")));
+    let _ = assert_roundtrip(&protocol.WireMsg.Shutdown);
+
+    let _ = assert_roundtrip(&protocol.WireMsg.Diag(protocol.DiagFrame.{
+        code: string.String.from_str("E1304"),
+        severity: protocol.SEV_ERROR,
+        case_name: string.String.from_str("c_link"),
+        message: string.String.from_str("linking C requires stage0"),
+        fix: string.String.from_str("pass `--compiler auto`"),
+        has_primary: true,
+        file: string.String.from_str("stave.toml"),
+        line: 12,
+        col: 4,
+        span_len: 9,
+        offset: 80,
+    }));
+
+    let _ = assert_roundtrip(&protocol.WireMsg.Progress(protocol.ProgressFrame.{
+        stage: protocol.STAGE_PTX_EMIT,
+        ms: 7,
+    }));
+
+    let mut timings = vec.Vec::<protocol.StageTiming>.new();
+    timings.push(protocol.StageTiming.{ stage: protocol.STAGE_REQUEST, ms: 2, items: 0, rounds: 0, fallbacks: 0, peak_bytes: 0 });
+    timings.push(protocol.StageTiming.{ stage: protocol.STAGE_DAEMON_START, ms: 40, items: 0, rounds: 0, fallbacks: 0, peak_bytes: 0 });
+    timings.push(protocol.StageTiming.{ stage: protocol.STAGE_REGALLOC, ms: 5, items: 120, rounds: 1, fallbacks: 0, peak_bytes: 65536 });
+    timings.push(protocol.StageTiming.{ stage: protocol.STAGE_PTX_EMIT, ms: 3, items: 120, rounds: 0, fallbacks: 0, peak_bytes: 65536 });
+    timings.push(protocol.StageTiming.{ stage: protocol.STAGE_NVPTX, ms: 18, items: 1, rounds: 0, fallbacks: 0, peak_bytes: 131072 });
+
+    let _ = assert_roundtrip(&protocol.WireMsg.Stats(protocol.StatsFrame.{
+        build_id: string.String.from_str("build-001"),
+        device: make_device(),
+        budget: make_budget(512 * 1024 * 1024, 1800),
+        sessions: 2,
+        idle_s: 15,
+        timings: timings,
+    }));
+
+    let mut done_timings = vec.Vec::<protocol.StageTiming>.new();
+    done_timings.push(protocol.StageTiming.{ stage: protocol.STAGE_NVPTX, ms: 12, items: 1, rounds: 0, fallbacks: 0, peak_bytes: 4096 });
+    let _ = assert_roundtrip(&protocol.WireMsg.Done(protocol.DoneFrame.{
+        exit_code: 0,
+        artifact: string.String.from_str("target/stage1/x86_64-linux-v2"),
+        summary: string.String.from_str("warm"),
+        timings: done_timings,
+        ran_on_gpu: true,
+    }));
+
+    let _ = assert_roundtrip(&protocol.WireMsg.Error(protocol.ErrorFrame.{
+        exit_code: 3,
+        is_panic: true,
+        report: string.String.from_str("panic: regalloc capacity"),
+    }));
+}
+
+test fn wire_codec_cbor_fail_and_panic_prefix() {
+    let prefix = protocol.panic_sink_cbor_prefix();
+    let framed = protocol.encode_cbor_fail_frame("gpu fault at regalloc").unwrap();
+    debug.assert(framed.len() > 4 + prefix.len(), "cbor fail frame includes prefix");
+    debug.assert(framed.as_slice()[4..4 + prefix.len()].eq(prefix.as_slice()), "exact panic sink CBOR prefix");
+    let decoded = protocol.decode_cbor_fail_frame(framed.as_slice()).unwrap();
+    debug.assert(decoded.exit_code == 3 && decoded.is_panic, "cbor fail exit and flag");
+    debug.assert(decoded.report.as_bytes().eq(mem.str_bytes("gpu fault at regalloc")), "cbor fail report");
+
+    let mut bad_cbor = vec.Vec::<u8>.with_capacity(framed.len());
+    bad_cbor.extend_from_slice(framed.as_slice());
+    bad_cbor.as_mut_slice()[4 + 16] = 0x20;
+    match protocol.decode_cbor_fail_frame(bad_cbor.as_slice()) {
+        Result.Ok(_) => { debug.assert(false, "non-unsigned cbor exit rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == protocol.ERR_CBOR_INVALID, "ERR_CBOR_INVALID"); }
+    }
+}
+
+test fn wire_codec_rejects_corrupt_truncated_oversized_and_trailing() {
+    assert_decode_err(&[], protocol.ERR_TRUNCATED, "empty slice rejected");
+    assert_decode_err(&[1u8, 0, 0], protocol.ERR_TRUNCATED, "short length rejected");
+    assert_decode_err(&[0u8, 0, 0, 0], protocol.ERR_TRUNCATED, "zero length rejected");
+
+    let mut oversized = [0u8; 16];
+    write_u32_le_at(&mut oversized, 0, protocol.MAX_FRAME_LEN + 1);
+    assert_decode_err(&oversized, protocol.ERR_OVERSIZED, "oversized frame rejected");
+    write_u32_le_at(&mut oversized, 0, 0xFFFF_FFFF);
+    assert_decode_err(&oversized, protocol.ERR_OVERSIZED, "u32 max frame rejected");
+
+    let status_frame = protocol.encode_frame(&protocol.WireMsg.Status).unwrap();
+    assert_decode_err(&status_frame.as_slice()[0..8], protocol.ERR_TRUNCATED, "truncated header rejected");
+
+    // Trailing byte outside length prefix.
+    let mut extra_outer = vec.Vec::<u8>.with_capacity(status_frame.len() + 1);
+    extra_outer.extend_from_slice(status_frame.as_slice());
+    extra_outer.push(0xAA);
+    assert_decode_err(extra_outer.as_slice(), protocol.ERR_LENGTH_MISMATCH, "outer trailing byte rejected");
+
+    // Trailing byte inside length prefix (strict EOF check in Reader.finish).
+    let mut trailing_inner = vec.Vec::<u8>.with_capacity(status_frame.len() + 1);
+    trailing_inner.extend_from_slice(status_frame.as_slice());
+    trailing_inner.push(0xAA);
+    let inner_len = (trailing_inner.len() - 4) as% u32;
+    write_u32_le_at(trailing_inner.as_mut_slice(), 0, inner_len);
+    assert_decode_err(trailing_inner.as_slice(), protocol.ERR_TRAILING_BYTES, "inner trailing byte rejected");
+
+    // Corrupt magic, version, tag, flags.
+    let mut bad_magic = vec.Vec::<u8>.with_capacity(status_frame.len());
+    bad_magic.extend_from_slice(status_frame.as_slice());
+    bad_magic.as_mut_slice()[4] = 0xFF;
+    assert_decode_err(bad_magic.as_slice(), protocol.ERR_BAD_MAGIC, "bad magic rejected");
+
+    let mut bad_ver = vec.Vec::<u8>.with_capacity(status_frame.len());
+    bad_ver.extend_from_slice(status_frame.as_slice());
+    bad_ver.as_mut_slice()[8] = 9;
+    assert_decode_err(bad_ver.as_slice(), protocol.ERR_BAD_VERSION, "bad version rejected");
+
+    let mut bad_tag = vec.Vec::<u8>.with_capacity(status_frame.len());
+    bad_tag.extend_from_slice(status_frame.as_slice());
+    bad_tag.as_mut_slice()[10] = 99;
+    assert_decode_err(bad_tag.as_slice(), protocol.ERR_BAD_TAG, "unknown tag rejected");
+
+    let mut bad_flag = vec.Vec::<u8>.with_capacity(status_frame.len());
+    bad_flag.extend_from_slice(status_frame.as_slice());
+    bad_flag.as_mut_slice()[11] = protocol.FLAG_RESPONSE as% u8;
+    assert_decode_err(bad_flag.as_slice(), protocol.ERR_BAD_FLAGS, "response flag on request rejected");
+
+    let mut bad_unknown_flag = vec.Vec::<u8>.with_capacity(status_frame.len());
+    bad_unknown_flag.extend_from_slice(status_frame.as_slice());
+    bad_unknown_flag.as_mut_slice()[12] = 0x01;
+    assert_decode_err(bad_unknown_flag.as_slice(), protocol.ERR_BAD_FLAGS, "unknown flag bit rejected");
+
+    // Invalid UTF-8 inside Evict string.
+    let mut evict_frame = protocol.encode_frame(&protocol.WireMsg.Evict(string.String.from_str("abc"))).unwrap();
+    evict_frame.as_mut_slice()[evict_frame.len() - 1] = 0xFF;
+    assert_decode_err(evict_frame.as_slice(), protocol.ERR_BAD_UTF8, "invalid utf8 rejected");
+
+    // Bad enum values & Build/Check mismatch.
+    let mut bad_cmd = make_build_req("/r", protocol.CompilerMode.Auto, protocol.TargetId.X86_64V2, protocol.CommandKind.Check, false, false, 10);
+    match protocol.encode_frame(&protocol.WireMsg.Build(bad_cmd)) {
+        Result.Ok(_) => { debug.assert(false, "Build with Check command must fail encode"); }
+        Result.Err(e) => { debug.assert(e.kind == protocol.ERR_BAD_ENUM, "ERR_BAD_ENUM"); }
+    }
+    bad_cmd = make_build_req("/r", protocol.CompilerMode.Auto, protocol.TargetId.X86_64V2, protocol.CommandKind.Build, false, false, 10);
+    let mut b_bytes = protocol.encode_frame(&protocol.WireMsg.Build(bad_cmd)).unwrap();
+    // Root len (4 + 2 = 6 bytes at offset 13..19), then compiler mode byte at offset 19.
+    b_bytes.as_mut_slice()[19] = 99;
+    assert_decode_err(b_bytes.as_slice(), protocol.ERR_BAD_ENUM, "bad compiler mode rejected");
+
+    debug.assert(protocol.parse_target("x86_64-linux").unwrap().eq(protocol.TargetId.X86_64V2), "parse target alias");
+    debug.assert(protocol.parse_target("gpu-sm86").unwrap().eq(protocol.TargetId.GpuSm86), "parse gpu target");
+    debug.assert(mem.str_bytes(protocol.stage_name(protocol.STAGE_PTX_EMIT)).eq(mem.str_bytes("ptx-emit")), "stage name");
+    debug.assert(protocol.tag_is_request(protocol.TAG_BUILD) && protocol.tag_is_response(protocol.TAG_DONE), "tag classes");
+    debug.assert(mem.str_bytes(protocol.CodecError.{ kind: protocol.ERR_BAD_MAGIC, at: 0 }.message()).len() > 0, "error msg");
+}
+
+test fn xxh3_128_vectors_and_tiers() {
+    let seed1: u64 = 0x9E37_79B1_85EB_CA87;
+
+    assert_xxh3(mem.str_bytes(""), 0, 0x99aa06d3014798d8, 0x6001c324468d497f, "empty");
+    assert_xxh3(mem.str_bytes("a"), 0, 0xa96faf705af16834, 0xe6c632b61e964e1f, "a");
+    assert_xxh3(mem.str_bytes("abc"), 0, 0x06b05ab6733a6185, 0x78af5f94892f3950, "abc");
+    assert_xxh3(mem.str_bytes("abcd"), 0, 0x8d6b60383dfa90c2, 0x1be79eecd1b1353d, "abcd");
+    assert_xxh3(mem.str_bytes("hello world"), 0, 0xdf8d09e93f874900, 0xa99b8775cc15b6c7, "hello world");
+    assert_xxh3(
+        mem.str_bytes("The quick brown fox jumps over the lazy dog"),
+        0,
+        0xddd650205ca3e7fa,
+        0x24a1cc2e3a8a7651,
+        "fox",
+    );
+
+    assert_xxh3(sanity_bytes(6).as_slice(), 0, 0x196390f01d8d12a8, 0x1928cc20c95be3df, "len 6");
+    assert_xxh3(sanity_bytes(6).as_slice(), seed1, 0x4b5db17d883ecf97, 0x9fd3f91ccdc4aef9, "len 6 seeded");
+    assert_xxh3(sanity_bytes(12).as_slice(), 0, 0x21a37b560dfff5a9, 0xfe4c3e305eca5a8d, "len 12");
+    assert_xxh3(sanity_bytes(12).as_slice(), seed1, 0x46a38892ad854e4a, 0x29a3ebd80c54c119, "len 12 seeded");
+    assert_xxh3(sanity_bytes(24).as_slice(), 0, 0x59d758e42d9032a7, 0x39602671498c0e62, "len 24");
+    assert_xxh3(sanity_bytes(24).as_slice(), seed1, 0x3e26113cd9f9749e, 0x2c6650fb9cc3e184, "len 24 seeded");
+    assert_xxh3(sanity_bytes(48).as_slice(), 0, 0x6a9dbda1eb894542, 0x588dd671144370be, "len 48");
+    assert_xxh3(sanity_bytes(48).as_slice(), seed1, 0x1778c53f6c3ca6a9, 0x4060794741012f70, "len 48 seeded");
+    assert_xxh3(sanity_bytes(81).as_slice(), 0, 0xada9986fa8e67010, 0x3b708db4a6b13877, "len 81");
+    assert_xxh3(sanity_bytes(81).as_slice(), seed1, 0xfe9c55796237f4fa, 0xad7e9f5ab61d53a0, "len 81 seeded");
+    assert_xxh3(sanity_bytes(222).as_slice(), 0, 0xd0fd9ced3e5d6a52, 0x9679a4a3bc32ad3a, "len 222");
+    assert_xxh3(sanity_bytes(222).as_slice(), seed1, 0x007d671487cb7e47, 0xea65bca51d5ce6a7, "len 222 seeded");
+    assert_xxh3(sanity_bytes(240).as_slice(), 0, 0xbcd636c5c808a7f8, 0xeca92d7c5c5777d5, "len 240");
+    assert_xxh3(sanity_bytes(240).as_slice(), seed1, 0x60a15a77bc449b00, 0x1060da446442ad3a, "len 240 seeded");
+    assert_xxh3(sanity_bytes(241).as_slice(), 0, 0x46b3f62197b872ec, 0x72744f22dcc2fca4, "len 241");
+    assert_xxh3(sanity_bytes(241).as_slice(), seed1, 0x9d252b2b02c07e79, 0x657d5f56b50becb4, "len 241 seeded");
+    assert_xxh3(sanity_bytes(403).as_slice(), 0, 0xde9db86e54de1940, 0x0dc76564e600689f, "len 403");
+    assert_xxh3(sanity_bytes(403).as_slice(), seed1, 0x536e1a4ebcaf55ec, 0x12c4c6d4c9e3812d, "len 403 seeded");
+    assert_xxh3(sanity_bytes(1024).as_slice(), 0, 0x490393d8fad20f3d, 0x45d660215ad9baee, "len 1024");
+    assert_xxh3(sanity_bytes(1024).as_slice(), seed1, 0x1962569395b6f559, 0x7c24a337d00547b0, "len 1024 seeded");
+    assert_xxh3(sanity_bytes(1025).as_slice(), 0, 0x7e6622c599a4ce4f, 0xb6b819a5ee5725d6, "len 1025");
+    assert_xxh3(sanity_bytes(1025).as_slice(), seed1, 0x6ab2c8dda3b8ab30, 0x71bc221b7512eed5, "len 1025 seeded");
+    assert_xxh3(sanity_bytes(2237).as_slice(), 0, 0x8897b25876fc79c8, 0xac593781dd4bac7f, "len 2237");
+    assert_xxh3(sanity_bytes(2237).as_slice(), seed1, 0xce627c6dee989340, 0x8f9b239a5f407a78, "len 2237 seeded");
+
+    // Unaligned slice invariance + canonical Digest128 bytes/hex.
+    let s300 = sanity_bytes(300);
+    let mut padded = vec.Vec::<u8>.with_capacity(303);
+    padded.push(1);
+    padded.push(2);
+    padded.push(3);
+    padded.extend_from_slice(s300.as_slice());
+    let d_aligned = xxh3.hash128(s300.as_slice());
+    let d_unaligned = xxh3.hash128(&padded.as_slice()[3..303]);
+    debug.assert(d_aligned.eq(d_unaligned), "unaligned window matches");
+
+    let empty_d = xxh3.hash128_str("");
+    let be = empty_d.to_be_bytes();
+    let from_be = xxh3.Digest128.from_be_bytes(&be).unwrap();
+    debug.assert(from_be.eq(empty_d), "be bytes roundtrip");
+    debug.assert(empty_d.to_hex().as_bytes().eq(mem.str_bytes("99aa06d3014798d86001c324468d497f")), "empty hex");
+    debug.assert(empty_d.build_id_hex().as_bytes().eq(mem.str_bytes("99aa06d3014798d86001c324468d497f")), "build id hex");
+    debug.assert(xxh3.Digest128.zero().cmp(empty_d) < 0, "digest ordering");
+}
+
+test fn incremental_file_cache_invalidation_and_eviction() {
+    let mut fc = cache.FileCache.new();
+    let mut f1 = vec.Vec::<protocol.FileMeta>.new();
+    f1.push(make_file("src/a.stv", 10, 100, "fn a() {}"));
+    f1.push(make_file("src/b.stv", 20, 200, "fn b() {}"));
+    let d1 = fc.diff_and_update(f1.as_slice());
+    debug.assert(d1.added.len() == 2 && d1.modified.len() == 0 && d1.unchanged.len() == 0, "initial files added");
+
+    // Second update: a unchanged, b content changed with identical mtime, c added.
+    let mut f2 = vec.Vec::<protocol.FileMeta>.new();
+    f2.push(make_file("src/a.stv", 10, 100, "fn a() {}"));
+    f2.push(make_file("src/b.stv", 20, 205, "fn b() { let x = 1; }"));
+    f2.push(make_file("src/c.stv", 30, 50, "fn c() {}"));
+    let d2 = fc.diff_and_update(f2.as_slice());
+    debug.assert(d2.unchanged.len() == 1 && d2.modified.len() == 1 && d2.added.len() == 1 && d2.removed.len() == 0, "file diff");
+
+    // Removal check.
+    let mut f3 = vec.Vec::<protocol.FileMeta>.new();
+    f3.push(make_file("src/a.stv", 10, 100, "fn a() {}"));
+    let d3 = fc.diff_and_update(f3.as_slice());
+    debug.assert(d3.removed.len() == 2 && fc.len() == 1, "removed stale files");
+
+    // Edge-order permutation invariance for RevDepCsr.
+    let e_fwd = [
+        cache.DepEdge.{ user: 2, target: 1 },
+        cache.DepEdge.{ user: 1, target: 0 },
+        cache.DepEdge.{ user: 3, target: 1 },
+    ];
+    let e_rev = [
+        cache.DepEdge.{ user: 3, target: 1 },
+        cache.DepEdge.{ user: 1, target: 0 },
+        cache.DepEdge.{ user: 2, target: 1 },
+    ];
+    let csr_a = cache.RevDepCsr.build(5, &e_fwd).unwrap();
+    let csr_b = cache.RevDepCsr.build(5, &e_rev).unwrap();
+    debug.assert(csr_a.rev_off.as_slice().eq(csr_b.rev_off.as_slice()), "csr offsets deterministic");
+    debug.assert(csr_a.rev_dst.as_slice().eq(csr_b.rev_dst.as_slice()), "csr targets deterministic");
+
+    let bad_edge = [cache.DepEdge.{ user: 1, target: 9 }];
+    match cache.RevDepCsr.build(3, &bad_edge) {
+        Result.Ok(_) => { debug.assert(false, "out-of-range node rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == cache.ERR_INVALID_NODE_ID && e.node == 9, "bad node id"); }
+    }
+
+    // DeclCache: 0 -> used by 1 -> used by 2; 3 is independent.
+    let mut dc = cache.DeclCache.new();
+    let mut decls = vec.Vec::<cache.DeclRecord>.new();
+    decls.push(make_decl(0, 0, "leaf", "fn leaf() -> i32", "return 1;"));
+    decls.push(make_decl(1, 0, "mid", "fn mid() -> i32", "return leaf();"));
+    decls.push(make_decl(2, 1, "top", "fn top() -> i32", "return mid();"));
+    decls.push(make_decl(3, 1, "alone", "fn alone() -> i32", "return 7;"));
+    let edges = [cache.DepEdge.{ user: 1, target: 0 }, cache.DepEdge.{ user: 2, target: 1 }];
+    let c0 = dc.update(decls.as_slice(), &edges).unwrap();
+    debug.assert(c0.dirty_ids.len() == 4 && c0.rounds == 0, "cold cache invalidates all 4");
+
+    // Single-function body edit on `mid` (id 1): only id 1 invalidated, 0 rounds!
+    decls.as_mut_slice()[1] = make_decl(1, 0, "mid", "fn mid() -> i32", "return leaf() + 1;");
+    let c1 = dc.update(decls.as_slice(), &edges).unwrap();
+    debug.assert(c1.dirty_ids.len() == 1 && c1.dirty_ids.as_slice()[0] == 1 && c1.rounds == 0, "single body edit");
+
+    // Signature edit on `leaf` (id 0): transitive closure {0, 1, 2}, excluding `alone` (id 3)!
+    decls.as_mut_slice()[0] = make_decl(0, 0, "leaf", "fn leaf() -> i64", "return 1;");
+    let c2 = dc.update(decls.as_slice(), &edges).unwrap();
+    debug.assert(c2.dirty_ids.len() == 3 && c2.rounds >= 2, "transitive sig closure excludes alone");
+
+    // Eviction by root and LRU under memory pressure.
+    let mut ev = cache.PackageEvictor.new();
+    ev.upsert(1, "/p/a", protocol.TargetId.X86_64V2, false, 100 * 1024 * 1024, 1);
+    ev.upsert(2, "/p/a", protocol.TargetId.X86_64V2, true, 50 * 1024 * 1024, 2);
+    ev.upsert(3, "/p/b", protocol.TargetId.X86_64V3, false, 80 * 1024 * 1024, 3);
+    debug.assert(ev.len() == 3 && ev.total_bytes == 230 * 1024 * 1024, "evictor populated");
+
+    let lru_rep = ev.evict_lru_to_fit(150 * 1024 * 1024, 20 * 1024 * 1024);
+    debug.assert(lru_rep.evicted_sessions == 1 && lru_rep.freed_bytes == 100 * 1024 * 1024, "oldest LRU evicted");
+
+    let root_rep = ev.evict_root("/p/a");
+    debug.assert(root_rep.evicted_sessions == 1 && ev.len() == 1, "root eviction drops /p/a");
+}
+
+test fn e1301_budget_and_e1303_e1304_classification() {
+    let free: u64 = 8u64 * 1024 * 1024 * 1024;
+    debug.assert(cache.parse_gpu_mem_spec("50%", free).unwrap() == 4u64 * 1024 * 1024 * 1024, "50%");
+    debug.assert(cache.parse_gpu_mem_spec("256MiB", free).unwrap() == 256u64 * 1024 * 1024, "256MiB");
+    debug.assert(cache.parse_gpu_mem_spec("2GiB", free).unwrap() == 2u64 * 1024 * 1024 * 1024, "2GiB");
+    debug.assert(cache.parse_gpu_mem_spec("0%", free).is_none(), "0% invalid");
+    debug.assert(cache.parse_gpu_mem_spec("101%", free).is_none(), "101% invalid");
+    debug.assert(cache.parse_gpu_mem_spec("32MiB", free).is_none(), "below 64MiB floor");
+    debug.assert(cache.parse_gpu_mem_spec("abc", free).is_none(), "non-numeric invalid");
+
+    let small_est = cache.estimate_device_bytes(4096, 1024);
+    match cache.check_memory_budget(small_est, cache.MIN_HEAP_MAX_BYTES, free) {
+        cache.BudgetVerdict.Ok.{ needed: _, available: _ } => {}
+        _ => { debug.assert(false, "small project fits in 64 MiB"); }
+    }
+    let big_est = cache.estimate_source_only_bytes(4u64 * 1024 * 1024);
+    match cache.check_memory_budget(big_est, 100 * 1024 * 1024, free) {
+        cache.BudgetVerdict.ExceedsE1301.{ needed, available } => {
+            debug.assert(needed > available && available == 100 * 1024 * 1024, "exceeds E1301");
+        }
+        _ => { debug.assert(false, "large project exceeds 100 MiB"); }
+    }
+
+    let c_loc = cache.LinkInput.{ file_id: 1, offset: 40, len: 8, from_manifest: false };
+    let mut inp = cache.ClassifyInput.{
+        compiler: protocol.CompilerMode.Gpu,
+        command: protocol.CommandKind.Build,
+        target: protocol.TargetId.X86_64V2,
+        has_c_link: true,
+        c_link_loc: c_loc,
+        gpu_status: cache.GpuProbeStatus.Usable,
+        est_needed_bytes: small_est,
+        heap_max: 512 * 1024 * 1024,
+        free_bytes: free,
+    };
+    match cache.classify_dispatch(inp) {
+        cache.DispatchVerdict.RefuseE1304(loc) => { debug.assert(loc.offset == 40, "gpu C-link -> E1304"); }
+        _ => { debug.assert(false, "expected E1304"); }
+    }
+
+    // Check skips codegen so C-link and AArch64 both run on stage1.
+    inp.command = protocol.CommandKind.Check;
+    inp.target = protocol.TargetId.Aarch64Base;
+    match cache.classify_dispatch(inp) {
+        cache.DispatchVerdict.RunStage1 => {}
+        _ => { debug.assert(false, "check works on aarch64 + C-link"); }
+    }
+
+    // Build on AArch64 refuses E1303 under --compiler gpu and falls back under --compiler auto.
+    inp.command = protocol.CommandKind.Build;
+    inp.has_c_link = false;
+    match cache.classify_dispatch(inp) {
+        cache.DispatchVerdict.RefuseE1303(t) => { debug.assert(t.is_aarch64(), "aarch64 build -> E1303"); }
+        _ => { debug.assert(false, "expected E1303"); }
+    }
+    inp.compiler = protocol.CompilerMode.Auto;
+    match cache.classify_dispatch(inp) {
+        cache.DispatchVerdict.FallbackTarget(_) => {}
+        _ => { debug.assert(false, "auto falls back on aarch64"); }
+    }
+
+    inp.target = protocol.TargetId.X86_64V2;
+    inp.has_c_link = true;
+    match cache.classify_dispatch(inp) {
+        cache.DispatchVerdict.FallbackCLink => {}
+        _ => { debug.assert(false, "auto falls back on C-link"); }
+    }
+
+    inp.has_c_link = false;
+    inp.est_needed_bytes = big_est;
+    inp.heap_max = 100 * 1024 * 1024;
+    match cache.classify_dispatch(inp) {
+        cache.DispatchVerdict.FallbackOutOfMemory.{ needed: _, available: _ } => {}
+        _ => { debug.assert(false, "auto falls back on OOM"); }
+    }
+
+    inp.compiler = protocol.CompilerMode.Gpu;
+    inp.gpu_status = cache.GpuProbeStatus.ComputeCapLow.{ major: 7, minor: 5 };
+    match cache.classify_dispatch(inp) {
+        cache.DispatchVerdict.RefuseE1302(st) => {
+            debug.assert(mem.str_bytes(cache.probe_reason(st)).len() > 0, "E1302 probe reason");
+        }
+        _ => { debug.assert(false, "expected E1302"); }
+    }
+
+    inp.compiler = protocol.CompilerMode.Cpu;
+    match cache.classify_dispatch(inp) {
+        cache.DispatchVerdict.Stage0Forced => {}
+        _ => { debug.assert(false, "cpu mode forces stage0"); }
+    }
+}
+
+test fn session_state_machine_timings_and_idle_exit() {
+    // Starting state refuses Status/Build before handshake.
+    let mut raw = session.DaemonSession.new(session.DaemonConfig.{
+        build_id: string.String.from_str("abc"),
+        device: make_device(),
+        budget: make_budget(512 * 1024 * 1024, 60),
+        gpu_status: cache.GpuProbeStatus.Usable,
+        daemon_start_ms: 15,
+    });
+    match raw.route_request(&protocol.WireMsg.Status, 100) {
+        Result.Ok(_) => { debug.assert(false, "status before hello rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == session.ERR_HANDSHAKE_REQUIRED, "needs handshake"); }
+    }
+
+    // Bad build_id keeps daemon in Starting and returns accepted = false.
+    let bad_hello = protocol.WireMsg.Hello(protocol.HelloReq.{
+        build_id: string.String.from_str("wrong"),
+        protocol_ver: protocol.VERSION,
+    });
+    let acks = raw.route_request(&bad_hello, 100).unwrap();
+    match &acks.as_slice()[0] {
+        protocol.WireMsg.HelloAck(a) => { debug.assert(!a.accepted, "mismatched build_id rejected"); }
+        _ => { debug.assert(false, "expected HelloAck"); }
+    }
+    debug.assert(raw.state().eq(session.DaemonState.Starting), "stays Starting after bad Hello");
+
+    // Ready session, cold build -> warm build -> decl update -> check -> evict -> idle shutdown.
+    let mut s = new_test_session(256 * 1024 * 1024, cache.GpuProbeStatus.Usable, 30);
+    debug.assert(s.state().eq(session.DaemonState.Ready), "Ready after Hello");
+
+    let b1 = make_build_req("/proj/one", protocol.CompilerMode.Auto, protocol.TargetId.X86_64V2, protocol.CommandKind.Build, false, true, 4096);
+    let out1 = s.route_request(&protocol.WireMsg.Build(b1), 2_000_000_000).unwrap();
+    debug.assert(out1.len() > 2, "timings=true emits Progress frames + Done");
+    match &out1.as_slice()[out1.len() - 1] {
+        protocol.WireMsg.Done(d) => {
+            debug.assert(d.exit_code == 0 && d.ran_on_gpu, "cold gpu build succeeded");
+            debug.assert(d.summary.as_bytes().eq(mem.str_bytes("cold")), "cold summary");
+        }
+        _ => { debug.assert(false, "last frame is Done"); }
+    }
+    let tr1 = s.timings();
+    debug.assert(tr1.get(protocol.STAGE_REQUEST).is_some(), "request stage tracked");
+    debug.assert(tr1.get(protocol.STAGE_DAEMON_START).is_some(), "daemon-start tracked on first build");
+    debug.assert(tr1.get(protocol.STAGE_PTX_EMIT).is_some(), "ptx-emit tracked");
+    debug.assert(tr1.get(protocol.STAGE_NVPTX).is_some(), "nvptx tracked");
+    debug.assert(tr1.get(protocol.STAGE_REGALLOC).is_some(), "regalloc tracked");
+
+    // Warm second build reuses session and drops daemon-start.
+    let b2 = make_build_req("/proj/one", protocol.CompilerMode.Gpu, protocol.TargetId.X86_64V2, protocol.CommandKind.Build, false, false, 4096);
+    let out2 = s.route_request(&protocol.WireMsg.Build(b2), 3_000_000_000).unwrap();
+    debug.assert(out2.len() == 1, "timings=false emits single Done");
+    match &out2.as_slice()[0] {
+        protocol.WireMsg.Done(d) => {
+            debug.assert(d.summary.as_bytes().eq(mem.str_bytes("warm")), "warm summary");
+        }
+        _ => { debug.assert(false, "expected Done"); }
+    }
+    debug.assert(s.stats().cold_builds == 1 && s.stats().warm_builds == 1, "warm build counter");
+    debug.assert(s.timings().get(protocol.STAGE_DAEMON_START).is_none(), "daemon-start absent on warm");
+
+    // Check updates declaration counts & omits codegen/PTX stages.
+    let mut decls = vec.Vec::<cache.DeclRecord>.new();
+    decls.push(make_decl(0, 0, "main", "fn main() -> i32", "return 0;"));
+    let cl = s.apply_decl_update("/proj/one", protocol.TargetId.X86_64V2, true, decls.as_slice(), &[]).unwrap();
+    debug.assert(cl.dirty_ids.len() == 1 && s.stats().total_decl_recompiled == 1, "decl stats");
+
+    let chk = make_build_req("/proj/one", protocol.CompilerMode.Gpu, protocol.TargetId.X86_64V2, protocol.CommandKind.Check, false, false, 4096);
+    let _ = s.route_request(&protocol.WireMsg.Check(chk), 4_000_000_000).unwrap();
+    debug.assert(s.stats().checks == 1 && s.timings().get(protocol.STAGE_PTX_EMIT).is_none(), "check skips ptx-emit");
+
+    // Refusal E1304 & E1301 under --compiler gpu keep daemon Ready.
+    let clink_req = make_build_req("/proj/c", protocol.CompilerMode.Gpu, protocol.TargetId.X86_64V2, protocol.CommandKind.Build, true, false, 1024);
+    let e4 = s.route_request(&protocol.WireMsg.Build(clink_req), 5_000_000_000).unwrap();
+    debug.assert(e4.len() == 2 && s.stats().refused_e1304 == 1 && s.state().eq(session.DaemonState.Ready), "E1304 refusal");
+
+    let huge_req = make_build_req("/proj/huge", protocol.CompilerMode.Gpu, protocol.TargetId.X86_64V2, protocol.CommandKind.Build, false, false, 32 * 1024 * 1024);
+    let e1 = s.route_request(&protocol.WireMsg.Build(huge_req), 6_000_000_000).unwrap();
+    debug.assert(e1.len() == 2 && s.stats().refused_e1301 == 1 && s.state().eq(session.DaemonState.Ready), "E1301 refusal");
+
+    // Auto mode falls back to stage0 when C linking is required.
+    let auto_c = make_build_req("/proj/cauto", protocol.CompilerMode.Auto, protocol.TargetId.X86_64V2, protocol.CommandKind.Build, true, false, 1024);
+    let fb = s.route_request(&protocol.WireMsg.Build(auto_c), 6_500_000_000).unwrap();
+    match &fb.as_slice()[0] {
+        protocol.WireMsg.Done(d) => {
+            debug.assert(d.exit_code == 0 && !d.ran_on_gpu, "auto c-link falls back to stage0");
+            debug.assert(d.summary.as_bytes().eq(mem.str_bytes("fallback:c-link")), "fallback summary");
+        }
+        _ => { debug.assert(false, "expected Done fallback"); }
+    }
+
+    // Status + Evict + idle exit only when Ready.
+    let st = s.route_request(&protocol.WireMsg.Status, 8_000_000_000).unwrap();
+    match &st.as_slice()[0] {
+        protocol.WireMsg.Stats(sf) => { debug.assert(sf.sessions == 1 && sf.idle_s == 1, "status telemetry"); }
+        _ => { debug.assert(false, "expected Stats"); }
+    }
+
+    let ev = s.route_request(&protocol.WireMsg.Evict(string.String.from_str("/proj/one")), 9_000_000_000).unwrap();
+    match &ev.as_slice()[0] {
+        protocol.WireMsg.Done(d) => {
+            debug.assert(d.summary.as_bytes().eq(mem.str_bytes("evicted 1 session")), "evict summary");
+            debug.assert(s.session_count() == 0 && s.evictor_len() == 0 && s.budget().heap_used == 0, "evict frees arena");
+        }
+        _ => { debug.assert(false, "expected Done"); }
+    }
+
+    // Building rejects idle shutdown and nested builds, then panic_abort transitions to Stopped.
+    s.begin_build(10_000_000_000).unwrap();
+    debug.assert(s.state().eq(session.DaemonState.Building), "Building state");
+    debug.assert(!s.check_idle(100_000_000_000), "idle exit blocked during Building");
+    match s.begin_build(10_000_000_001) {
+        Result.Ok(_) => { debug.assert(false, "nested Building rejected"); }
+        Result.Err(e) => { debug.assert(e.kind == session.ERR_BAD_STATE, "nested build -> ERR_BAD_STATE"); }
+    }
+    let panic_frame = s.panic_abort("device OOB");
+    debug.assert(panic_frame.is_panic && panic_frame.exit_code == 3 && s.state().is_terminal(), "panic -> Stopped");
+
+    // Idle shutdown triggers in Ready once threshold elapses.
+    let mut idle_s = new_test_session(256 * 1024 * 1024, cache.GpuProbeStatus.Usable, 10);
+    debug.assert(!idle_s.check_idle(5_000_000_000), "not idle at 4s");
+    debug.assert(idle_s.check_idle(11_000_000_000), "idle shutdown at 10s");
+    debug.assert(idle_s.state().eq(session.DaemonState.Stopped), "Stopped after idle");
+    match idle_s.route_request(&protocol.WireMsg.Shutdown, 12_000_000_000) {
+        Result.Ok(_) => { debug.assert(false, "stopped daemon refuses shutdown"); }
+        Result.Err(e) => { debug.assert(e.kind == session.ERR_BAD_STATE, "stopped -> ERR_BAD_STATE"); }
+    }
+}

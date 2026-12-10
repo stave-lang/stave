@@ -1,0 +1,405 @@
+// XXH3-128 content hasher (64-bit little-endian scalar specification) for source files and
+// AST/IR fingerprints. Deterministic across CPU and GPU targets.
+import std.mem;
+import std.string;
+import std.vec;
+
+const PRIME32_1: u32 = 0x9E37_79B1;
+const PRIME32_2: u32 = 0x85EB_CA77;
+const PRIME32_3: u32 = 0xC2B2_AE3D;
+
+const PRIME64_1: u64 = 0x9E37_79B1_85EB_CA87;
+const PRIME64_2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const PRIME64_3: u64 = 0x1656_67B1_9E37_79F9;
+const PRIME64_4: u64 = 0x85EB_CA77_C2B2_AE63;
+const PRIME64_5: u64 = 0x27D4_EB2F_1656_67C5;
+
+const PRIME_MX1: u64 = 0x1656_6791_9E37_79F9;
+const PRIME_MX2: u64 = 0x9FB2_1C65_1E98_DF25;
+
+const STRIPE_LEN: usize = 64;
+const SECRET_CONSUME_RATE: usize = 8;
+const SECRET_SIZE_MIN: usize = 136;
+const MIDSIZE_MAX: usize = 240;
+const MIDSIZE_STARTOFFSET: usize = 3;
+const MIDSIZE_LASTOFFSET: usize = 17;
+const SECRET_MERGEACCS_START: usize = 11;
+const SECRET_LASTACC_START: usize = 7;
+
+// Default 192-byte XXH3 secret.
+static K_SECRET: [u8; 192] = [
+    0xB8, 0xFE, 0x6C, 0x39, 0x23, 0xA4, 0x4B, 0xBE,
+    0x7C, 0x01, 0x81, 0x2C, 0xF7, 0x21, 0xAD, 0x1C,
+    0xDE, 0xD4, 0x6D, 0xE9, 0x83, 0x90, 0x97, 0xDB,
+    0x72, 0x40, 0xA4, 0xA4, 0xB7, 0xB3, 0x67, 0x1F,
+    0xCB, 0x79, 0xE6, 0x4E, 0xCC, 0xC0, 0xE5, 0x78,
+    0x82, 0x5A, 0xD0, 0x7D, 0xCC, 0xFF, 0x72, 0x21,
+    0xB8, 0x08, 0x46, 0x74, 0xF7, 0x43, 0x24, 0x8E,
+    0xE0, 0x35, 0x90, 0xE6, 0x81, 0x3A, 0x26, 0x4C,
+    0x3C, 0x28, 0x52, 0xBB, 0x91, 0xC3, 0x00, 0xCB,
+    0x88, 0xD0, 0x65, 0x8B, 0x1B, 0x53, 0x2E, 0xA3,
+    0x71, 0x64, 0x48, 0x97, 0xA2, 0x0D, 0xF9, 0x4E,
+    0x38, 0x19, 0xEF, 0x46, 0xA9, 0xDE, 0xAC, 0xD8,
+    0xA8, 0xFA, 0x76, 0x3F, 0xE3, 0x9C, 0x34, 0x3F,
+    0xF9, 0xDC, 0xBB, 0xC7, 0xC7, 0x0B, 0x4F, 0x1D,
+    0x8A, 0x51, 0xE0, 0x4B, 0xCD, 0xB4, 0x59, 0x31,
+    0xC8, 0x9F, 0x7E, 0xC9, 0xD9, 0x78, 0x73, 0x64,
+    0xEA, 0xC5, 0xAC, 0x83, 0x34, 0xD3, 0xEB, 0xC3,
+    0xC5, 0x81, 0xA0, 0xFF, 0xFA, 0x13, 0x63, 0xEB,
+    0x17, 0x0D, 0xDD, 0x51, 0xB7, 0xF0, 0xDA, 0x49,
+    0xD3, 0x16, 0x55, 0x26, 0x29, 0xD4, 0x68, 0x9E,
+    0x2B, 0x16, 0xBE, 0x58, 0x7D, 0x47, 0xA1, 0xFC,
+    0x8F, 0xF8, 0xB8, 0xD1, 0x7A, 0xD0, 0x31, 0xCE,
+    0x45, 0xCB, 0x3A, 0x8F, 0x95, 0x16, 0x04, 0x28,
+    0xAF, 0xD7, 0xFB, 0xCA, 0xBB, 0x4B, 0x40, 0x7E,
+];
+
+// 128-bit digest split into little-endian low/high 64-bit halves. Canonical byte order places
+// `hi` big-endian first, followed by `lo` big-endian.
+pub struct Digest128 {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl Copy for Digest128 {}
+
+impl Digest128 {
+    pub fn zero() -> Digest128 {
+        return Digest128.{ lo: 0, hi: 0 };
+    }
+
+    pub fn eq(self, other: Digest128) -> bool {
+        return self.lo == other.lo && self.hi == other.hi;
+    }
+
+    pub fn ne(self, other: Digest128) -> bool {
+        return self.lo != other.lo || self.hi != other.hi;
+    }
+
+    pub fn cmp(self, other: Digest128) -> i32 {
+        if self.hi < other.hi { return -1; }
+        if self.hi > other.hi { return 1; }
+        if self.lo < other.lo { return -1; }
+        if self.lo > other.lo { return 1; }
+        return 0;
+    }
+
+    pub fn to_be_bytes(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        write_u64_bytes(&mut out, 0, self.hi, true);
+        write_u64_bytes(&mut out, 8, self.lo, true);
+        return out;
+    }
+
+    pub fn from_be_bytes(b: &[u8]) -> Option<Digest128> {
+        if b.len() != 16 { return Option.None; }
+        return Option.Some(Digest128.{ lo: read_be64(b, 8), hi: read_be64(b, 0) });
+    }
+
+    pub fn write_hex(self, out: &mut vec.Vec<u8>) {
+        write_hex64(out, self.hi);
+        write_hex64(out, self.lo);
+    }
+
+    pub fn to_hex(self) -> string.String {
+        let mut buf = vec.Vec::<u8>.with_capacity(32);
+        self.write_hex(&mut buf);
+        return string.String.from_utf8(buf).unwrap();
+    }
+
+    // First 16 lowercase hex digits in canonical order, matching the daemon build id format.
+    pub fn build_id_hex(self) -> string.String {
+        let mut buf = vec.Vec::<u8>.with_capacity(16);
+        write_hex64(&mut buf, self.hi);
+        return string.String.from_utf8(buf).unwrap();
+    }
+}
+
+fn write_hex64(out: &mut vec.Vec<u8>, v: u64) {
+    let mut k: usize = 16;
+    while k > 0 {
+        k = k - 1;
+        let d = (v >> ((k * 4) as u64)) & 15;
+        let ch = if d < 10 then 48 + (d as% u8) else 87 + (d as% u8);
+        out.push(ch);
+    }
+}
+
+fn read_le_word(b: &[u8], at: usize, n: usize) -> u64 {
+    let mut acc: u64 = 0;
+    for k in 0..n {
+        acc = acc | ((b[at + k] as u64) << ((k * 8) as u64));
+    }
+    return acc;
+}
+
+fn read_le32(b: &[u8], at: usize) -> u32 {
+    return read_le_word(b, at, 4) as% u32;
+}
+
+fn read_le64(b: &[u8], at: usize) -> u64 {
+    return read_le_word(b, at, 8);
+}
+
+fn read_be64(b: &[u8], at: usize) -> u64 {
+    let mut acc: u64 = 0;
+    for k in 0..8usize {
+        acc = (acc << 8) | (b[at + k] as u64);
+    }
+    return acc;
+}
+
+fn write_u64_bytes(dst: &mut [u8], at: usize, v: u64, big_endian: bool) {
+    for k in 0..8usize {
+        let shift = (if big_endian then (7 - k) else k) * 8;
+        dst[at + k] = (v >> (shift as u64)) as% u8;
+    }
+}
+
+fn rotl32(x: u32, r: u32) -> u32 {
+    return (x <<% r) | (x >> (32 - r));
+}
+
+fn swap32(x: u32) -> u32 {
+    return ((x & 0x0000_00FF) << 24) | ((x & 0x0000_FF00) << 8) | ((x & 0x00FF_0000) >> 8) | ((x & 0xFF00_0000) >> 24);
+}
+
+fn swap64(x: u64) -> u64 {
+    let lo = swap32(x as% u32) as u64;
+    let hi = swap32((x >> 32) as% u32) as u64;
+    return (lo << 32) | hi;
+}
+
+fn mul128_fold64(lhs: u64, rhs: u64) -> u64 {
+    let (hi, lo) = lhs.mul_wide(rhs);
+    return lo ^ hi;
+}
+
+fn xxh64_avalanche(h0: u64) -> u64 {
+    let mut h = h0 ^ (h0 >> 33);
+    h = h *% PRIME64_2;
+    h = h ^ (h >> 29);
+    h = h *% PRIME64_3;
+    return h ^ (h >> 32);
+}
+
+fn xxh3_avalanche(h0: u64) -> u64 {
+    let mut h = h0 ^ (h0 >> 37);
+    h = h *% PRIME_MX1;
+    return h ^ (h >> 32);
+}
+
+fn mix16b(inp: &[u8], at: usize, sec: &[u8], sec_at: usize, seed: u64) -> u64 {
+    let ilo = read_le64(inp, at);
+    let ihi = read_le64(inp, at + 8);
+    let slo = read_le64(sec, sec_at) +% seed;
+    let shi = read_le64(sec, sec_at + 8) -% seed;
+    return mul128_fold64(ilo ^ slo, ihi ^ shi);
+}
+
+fn mix32b(acc_lo: u64, acc_hi: u64, inp: &[u8], i1: usize, i2: usize, sec: &[u8], sec_at: usize, seed: u64) -> (u64, u64) {
+    let mut lo = acc_lo +% mix16b(inp, i1, sec, sec_at, seed);
+    lo = lo ^ (read_le64(inp, i2) +% read_le64(inp, i2 + 8));
+    let mut hi = acc_hi +% mix16b(inp, i2, sec, sec_at + 16, seed);
+    hi = hi ^ (read_le64(inp, i1) +% read_le64(inp, i1 + 8));
+    return (lo, hi);
+}
+
+fn midrange_avalanche(acc_lo: u64, acc_hi: u64, len: usize, seed: u64) -> Digest128 {
+    let lo = xxh3_avalanche(acc_lo +% acc_hi);
+    let mixed = ((acc_lo *% PRIME64_1) +% (acc_hi *% PRIME64_4)) +% (((len as u64) -% seed) *% PRIME64_2);
+    let hi = 0u64 -% xxh3_avalanche(mixed);
+    return Digest128.{ lo: lo, hi: hi };
+}
+
+fn len_0(sec: &[u8], seed: u64) -> Digest128 {
+    let bfl = read_le64(sec, 64) ^ read_le64(sec, 72);
+    let bfh = read_le64(sec, 80) ^ read_le64(sec, 88);
+    return Digest128.{ lo: xxh64_avalanche(seed ^ bfl), hi: xxh64_avalanche(seed ^ bfh) };
+}
+
+fn len_1to3(inp: &[u8], sec: &[u8], seed: u64) -> Digest128 {
+    let n = inp.len();
+    let c1 = inp[0] as u32;
+    let c2 = inp[n >> 1] as u32;
+    let c3 = inp[n - 1] as u32;
+    let combl = (c1 << 16) | (c2 << 24) | c3 | ((n as% u32) << 8);
+    let combh = rotl32(swap32(combl), 13);
+    let bfl = ((read_le32(sec, 0) ^ read_le32(sec, 4)) as u64) +% seed;
+    let bfh = ((read_le32(sec, 8) ^ read_le32(sec, 12)) as u64) -% seed;
+    return Digest128.{ lo: xxh64_avalanche((combl as u64) ^ bfl), hi: xxh64_avalanche((combh as u64) ^ bfh) };
+}
+
+fn len_4to8(inp: &[u8], sec: &[u8], seed0: u64) -> Digest128 {
+    let n = inp.len();
+    let seed = seed0 ^ ((swap32(seed0 as% u32) as u64) << 32);
+    let inp_lo = read_le32(inp, 0) as u64;
+    let inp_hi = read_le32(inp, n - 4) as u64;
+    let inp64 = inp_lo +% (inp_hi << 32);
+    let bitflip = (read_le64(sec, 16) ^ read_le64(sec, 24)) +% seed;
+    let keyed = inp64 ^ bitflip;
+    let (mut hi, mut lo) = keyed.mul_wide(PRIME64_1 +% ((n as u64) << 2));
+    hi = hi +% (lo << 1);
+    lo = lo ^ (hi >> 3);
+    lo = lo ^ (lo >> 35);
+    lo = lo *% PRIME_MX2;
+    lo = lo ^ (lo >> 28);
+    hi = xxh3_avalanche(hi);
+    return Digest128.{ lo: lo, hi: hi };
+}
+
+fn len_9to16(inp: &[u8], sec: &[u8], seed: u64) -> Digest128 {
+    let n = inp.len();
+    let bfl = (read_le64(sec, 32) ^ read_le64(sec, 40)) -% seed;
+    let bfh = (read_le64(sec, 48) ^ read_le64(sec, 56)) +% seed;
+    let ilo = read_le64(inp, 0);
+    let mut ihi = read_le64(inp, n - 8);
+    let (mut mhi, mut mlo) = (ilo ^ ihi ^ bfl).mul_wide(PRIME64_1);
+    mlo = mlo +% (((n - 1) as u64) << 54);
+    ihi = ihi ^ bfh;
+    mhi = mhi +% (ihi +% (((ihi as% u32) as u64) *% ((PRIME32_2 - 1) as u64)));
+    mlo = mlo ^ swap64(mhi);
+    let (mut hhi, hlo) = mlo.mul_wide(PRIME64_2);
+    hhi = hhi +% (mhi *% PRIME64_2);
+    return Digest128.{ lo: xxh3_avalanche(hlo), hi: xxh3_avalanche(hhi) };
+}
+
+fn len_17to128(inp: &[u8], sec: &[u8], seed: u64) -> Digest128 {
+    let n = inp.len();
+    let mut alo = (n as u64) *% PRIME64_1;
+    let mut ahi: u64 = 0;
+    if n > 32 {
+        if n > 64 {
+            if n > 96 {
+                let (l, h) = mix32b(alo, ahi, inp, 48, n - 64, sec, 96, seed);
+                alo = l;
+                ahi = h;
+            }
+            let (l, h) = mix32b(alo, ahi, inp, 32, n - 48, sec, 64, seed);
+            alo = l;
+            ahi = h;
+        }
+        let (l, h) = mix32b(alo, ahi, inp, 16, n - 32, sec, 32, seed);
+        alo = l;
+        ahi = h;
+    }
+    let (l, h) = mix32b(alo, ahi, inp, 0, n - 16, sec, 0, seed);
+    return midrange_avalanche(l, h, n, seed);
+}
+
+fn len_129to240(inp: &[u8], sec: &[u8], seed: u64) -> Digest128 {
+    let n = inp.len();
+    let mut alo = (n as u64) *% PRIME64_1;
+    let mut ahi: u64 = 0;
+    let mut i: usize = 32;
+    while i < 160 {
+        let (l, h) = mix32b(alo, ahi, inp, i - 32, i - 16, sec, i - 32, seed);
+        alo = l;
+        ahi = h;
+        i = i + 32;
+    }
+    alo = xxh3_avalanche(alo);
+    ahi = xxh3_avalanche(ahi);
+    i = 160;
+    while i <= n {
+        let (l, h) = mix32b(alo, ahi, inp, i - 32, i - 16, sec, MIDSIZE_STARTOFFSET + i - 160, seed);
+        alo = l;
+        ahi = h;
+        i = i + 32;
+    }
+    let (l, h) = mix32b(alo, ahi, inp, n - 16, n - 32, sec, SECRET_SIZE_MIN - MIDSIZE_LASTOFFSET - 16, 0u64 -% seed);
+    return midrange_avalanche(l, h, n, seed);
+}
+
+fn accumulate_512(acc: &mut [u64; 8], inp: &[u8], inp_at: usize, sec: &[u8], sec_at: usize) {
+    for lane in 0..8usize {
+        let dv = read_le64(inp, inp_at + lane * 8);
+        let dk = dv ^ read_le64(sec, sec_at + lane * 8);
+        acc[lane ^ 1] = acc[lane ^ 1] +% dv;
+        acc[lane] = acc[lane] +% ((dk & 0xFFFF_FFFF) *% (dk >> 32));
+    }
+}
+
+fn scramble_acc(acc: &mut [u64; 8], sec: &[u8], sec_at: usize) {
+    for lane in 0..8usize {
+        let k = read_le64(sec, sec_at + lane * 8);
+        let v = (acc[lane] ^ (acc[lane] >> 47)) ^ k;
+        acc[lane] = v *% (PRIME32_1 as u64);
+    }
+}
+
+fn merge_accs(acc: &[u64; 8], sec: &[u8], sec_at: usize, start: u64) -> u64 {
+    let mut res = start;
+    for i in 0..4usize {
+        let a = acc[2 * i] ^ read_le64(sec, sec_at + 16 * i);
+        let b = acc[2 * i + 1] ^ read_le64(sec, sec_at + 16 * i + 8);
+        res = res +% mul128_fold64(a, b);
+    }
+    return xxh3_avalanche(res);
+}
+
+fn init_custom_secret(seed: u64) -> [u8; 192] {
+    let mut out = [0u8; 192];
+    for i in 0..12usize {
+        let lo = read_le64(&K_SECRET, 16 * i) +% seed;
+        let hi = read_le64(&K_SECRET, 16 * i + 8) -% seed;
+        write_u64_bytes(&mut out, 16 * i, lo, false);
+        write_u64_bytes(&mut out, 16 * i + 8, hi, false);
+    }
+    return out;
+}
+
+fn hash_long(inp: &[u8], sec: &[u8]) -> Digest128 {
+    let n = inp.len();
+    let mut acc: [u64; 8] = [
+        PRIME32_3 as u64,
+        PRIME64_1,
+        PRIME64_2,
+        PRIME64_3,
+        PRIME64_4,
+        PRIME32_2 as u64,
+        PRIME64_5,
+        PRIME32_1 as u64,
+    ];
+    let stripes_per_block = (sec.len() - STRIPE_LEN) / SECRET_CONSUME_RATE;
+    let block_len = STRIPE_LEN * stripes_per_block;
+    let nb_blocks = (n - 1) / block_len;
+    for b in 0..nb_blocks {
+        let base = b * block_len;
+        for st in 0..stripes_per_block {
+            accumulate_512(&mut acc, inp, base + st * STRIPE_LEN, sec, st * SECRET_CONSUME_RATE);
+        }
+        scramble_acc(&mut acc, sec, sec.len() - STRIPE_LEN);
+    }
+    let rem_base = nb_blocks * block_len;
+    let nb_stripes = ((n - 1) - rem_base) / STRIPE_LEN;
+    for st in 0..nb_stripes {
+        accumulate_512(&mut acc, inp, rem_base + st * STRIPE_LEN, sec, st * SECRET_CONSUME_RATE);
+    }
+    accumulate_512(&mut acc, inp, n - STRIPE_LEN, sec, sec.len() - STRIPE_LEN - SECRET_LASTACC_START);
+    let n64 = n as u64;
+    let lo = merge_accs(&acc, sec, SECRET_MERGEACCS_START, n64 *% PRIME64_1);
+    let hi = merge_accs(&acc, sec, sec.len() - STRIPE_LEN - SECRET_MERGEACCS_START, ~(n64 *% PRIME64_2));
+    return Digest128.{ lo: lo, hi: hi };
+}
+
+pub fn hash128_with_seed(data: &[u8], seed: u64) -> Digest128 {
+    let n = data.len();
+    if n == 0 { return len_0(&K_SECRET, seed); }
+    if n <= 3 { return len_1to3(data, &K_SECRET, seed); }
+    if n <= 8 { return len_4to8(data, &K_SECRET, seed); }
+    if n <= 16 { return len_9to16(data, &K_SECRET, seed); }
+    if n <= 128 { return len_17to128(data, &K_SECRET, seed); }
+    if n <= MIDSIZE_MAX { return len_129to240(data, &K_SECRET, seed); }
+    if seed == 0 { return hash_long(data, &K_SECRET); }
+    let custom = init_custom_secret(seed);
+    return hash_long(data, &custom);
+}
+
+pub fn hash128(data: &[u8]) -> Digest128 {
+    return hash128_with_seed(data, 0);
+}
+
+pub fn hash128_str(s: &str) -> Digest128 {
+    return hash128(mem.str_bytes(s));
+}
