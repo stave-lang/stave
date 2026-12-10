@@ -1,0 +1,718 @@
+// Unit tests for 128-bit NEON Advanced SIMD vector and mask lowering.
+import analysis;
+import asm;
+import be.layout;
+import cg;
+import enc;
+import ir.load;
+import ir.read;
+import profile;
+import simd;
+import std.debug;
+import std.mem;
+import std.vec;
+
+const HDR: &str = "stave.ir 4 \"aarch64-linux\" debug checked";
+
+struct EmitRes {
+    ok: bool,
+    fkind: u8,
+    msg: vec.Vec<u8>,
+    words: vec.Vec<u32>,
+    traps: vec.Vec<u8>,
+    relocs: usize,
+}
+
+fn ir_bytes(lines: &[&str]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    for k in 0..lines.len() {
+        out.extend_from_slice(mem.str_bytes(lines[k]));
+        out.push(10u8);
+    }
+    return out;
+}
+
+fn decode_words(code: &[u8]) -> vec.Vec<u32> {
+    let mut out = vec.Vec::<u32>.new();
+    let mut off: usize = 0;
+    while off + 4 <= code.len() {
+        let w: u32 = (code[off] as u32)
+            | ((code[off + 1] as u32) << 8)
+            | ((code[off + 2] as u32) << 16)
+            | ((code[off + 3] as u32) << 24);
+        out.push(w);
+        off = off + 4;
+    }
+    return out;
+}
+
+fn empty_res(fkind: u8, msg: vec.Vec<u8>) -> EmitRes {
+    return EmitRes.{
+        ok: false,
+        fkind: fkind,
+        msg: msg,
+        words: vec.Vec::<u32>.new(),
+        traps: vec.Vec::<u8>.new(),
+        relocs: 0,
+    };
+}
+
+fn run_loaded(ld: &read.Loaded, release: bool, use_cast_entry: bool) -> EmitRes {
+    let cx = cg.Ctx.new(&ld.m, release, profile.CLOSURE_NEON);
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    match an.run(&ld.m, &cx.layouts, &mut walk, cx.tys.as_slice(), release, 0) {
+        Result.Ok(()) => {}
+        Result.Err(f) => { return empty_res(f.kind, f.msg); }
+    }
+    let mut g = cg.Cg.with_analysis(&ld.m, &cx, 0u32, an, false);
+    let blk = ld.m.fn_blk_lo.as_slice()[0] as usize;
+    let ilo = ld.m.blk_ins_lo.as_slice()[blk];
+    let n = ld.m.blk_ins_n.as_slice()[blk];
+    for k in 0u32..n {
+        let idx = ilo + k;
+        let r = if use_cast_entry then simd.emit_cast(&mut g, idx) else simd.emit_op(&mut g, idx);
+        match r {
+            Result.Ok(()) => {}
+            Result.Err(f) => { return empty_res(f.kind, f.msg); }
+        }
+        g.end_inst(idx, g.ins_res(idx));
+    }
+    let mut traps = vec.Vec::<u8>.new();
+    for t in 0..g.traps.len() {
+        let tr = g.traps.as_slice()[t];
+        traps.push(tr.kind);
+        match g.a.bind(tr.label) {
+            Result.Ok(()) => {}
+            Result.Err(_) => { return empty_res(cg.FK_ENCODE, vec.Vec::<u8>.new()); }
+        }
+    }
+    let fc = match g.a.finish() {
+        Result.Ok(c) => c,
+        Result.Err(_) => { return empty_res(cg.FK_ENCODE, vec.Vec::<u8>.new()); }
+    };
+    let words = decode_words(fc.code.as_slice());
+    return EmitRes.{
+        ok: true,
+        fkind: 255u8,
+        msg: vec.Vec::<u8>.new(),
+        words: words,
+        traps: traps,
+        relocs: fc.relocs.len(),
+    };
+}
+
+fn emit_verified(lines: &[&str], release: bool) -> EmitRes {
+    let src = ir_bytes(lines);
+    let ld = load.load_no_audit(src.as_slice());
+    debug.assert(ld.ok(), "test IR must verify cleanly");
+    return run_loaded(&ld, release, false);
+}
+
+fn emit_verified_cast(lines: &[&str], release: bool) -> EmitRes {
+    let src = ir_bytes(lines);
+    let ld = load.load_no_audit(src.as_slice());
+    debug.assert(ld.ok(), "test cast IR must verify cleanly");
+    return run_loaded(&ld, release, true);
+}
+
+fn emit_raw(lines: &[&str], release: bool) -> EmitRes {
+    let src = ir_bytes(lines);
+    let ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "raw test IR must parse cleanly");
+    return run_loaded(&ld, release, false);
+}
+
+fn contains_trap(r: &EmitRes, kind: u8) -> bool {
+    let ts = r.traps.as_slice();
+    for k in 0..ts.len() {
+        if ts[k] == kind { return true; }
+    }
+    return false;
+}
+
+fn one_word_asm(r: asm.Asm) -> u32 {
+    let fc = match r.finish() {
+        Result.Ok(c) => c,
+        Result.Err(_) => {
+            debug.assert(false, "reference asm finish failed");
+            return 0u32;
+        }
+    };
+    let ws = decode_words(fc.code.as_slice());
+    debug.assert(ws.len() == 1, "expected 1 reference instruction");
+    return ws.as_slice()[0];
+}
+
+test fn in_place_hints() {
+    let lines = [
+        HDR,
+        "type t0 float 32",
+        "type t1 vec t0 4",
+        "type t2 mask 32 4",
+        "fn @0 a.f(t1, t1, t1, t2) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t2):",
+        "  %4 = vec.fma t1 %0 %1 %2",
+        "  %5 = mask.select t1 %3 %0 %4",
+        "  %6 = vec.add t1 %0 %5",
+        "  ret %6",
+        "}",
+    ];
+    let src = ir_bytes(&lines);
+    let ld = load.load_no_audit(src.as_slice());
+    debug.assert(ld.ok(), "in_place IR valid");
+    let cx = cg.Ctx.new(&ld.m, true, profile.CLOSURE_NEON);
+    let g = cg.Cg.new(&ld.m, &cx, 0u32);
+    let blk = ld.m.fn_blk_lo.as_slice()[0] as usize;
+    let ilo = ld.m.blk_ins_lo.as_slice()[blk];
+    debug.assert(!simd.in_place(&g, g.op(ilo), ilo, 0u32), "fma arg0 not in_place");
+    debug.assert(!simd.in_place(&g, g.op(ilo), ilo, 1u32), "fma arg1 not in_place");
+    debug.assert(simd.in_place(&g, g.op(ilo), ilo, 2u32), "fma accumulator arg2 in_place");
+    debug.assert(simd.in_place(&g, g.op(ilo + 1u32), ilo + 1u32, 0u32), "select mask arg0 in_place");
+    debug.assert(!simd.in_place(&g, g.op(ilo + 1u32), ilo + 1u32, 1u32), "select arg1 not in_place");
+    debug.assert(!simd.in_place(&g, g.op(ilo + 2u32), ilo + 2u32, 0u32), "add not in_place");
+}
+
+test fn float_un_bin_fma_and_copysign() {
+    let lines = [
+        HDR,
+        "type t0 float 32",
+        "type t1 vec t0 4",
+        "type t2 float 64",
+        "type t3 vec t2 2",
+        "type t4 float 16",
+        "type t5 vec t4 8",
+        "fn @0 a.f(t1, t1, t1, t3, t3, t5, t5) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t3, %4: t3, %5: t5, %6: t5):",
+        "  %7 = vec.abs t1 %0",
+        "  %8 = vec.neg t1 %7",
+        "  %9 = vec.sqrt t1 %8",
+        "  %10 = vec.floor t1 %9",
+        "  %11 = vec.ceil t1 %10",
+        "  %12 = vec.round t1 %11",
+        "  %13 = vec.trunc t1 %12",
+        "  %14 = vec.add t1 %13 %1",
+        "  %15 = vec.sub t1 %14 %1",
+        "  %16 = vec.mul t1 %15 %1",
+        "  %17 = vec.div t1 %16 %1",
+        "  %18 = vec.min t1 %17 %1",
+        "  %19 = vec.max t1 %18 %1",
+        "  %20 = vec.min_num t1 %19 %1",
+        "  %21 = vec.max_num t1 %20 %1",
+        "  %22 = vec.min_x86 t1 %21 %1",
+        "  %23 = vec.max_x86 t1 %22 %1",
+        "  %24 = vec.copysign t1 %23 %1",
+        "  %25 = vec.fma t1 %24 %1 %2",
+        "  %26 = vec.add t3 %3 %4",
+        "  %27 = vec.copysign t3 %26 %4",
+        "  %28 = vec.copysign t5 %5 %6",
+        "  ret %25",
+        "}",
+    ];
+    let r_dbg = emit_verified(&lines, false);
+    debug.assert(r_dbg.ok, "float ops debug ok");
+    debug.assert(r_dbg.traps.len() == 0, "float ops no traps");
+    let r_rel = emit_verified(&lines, true);
+    debug.assert(r_rel.ok, "float ops release ok");
+    debug.assert(r_rel.words.len() < r_dbg.words.len(), "release register caching emits fewer words");
+
+    // Verify FMA emits exact `fmla` encoding in release.
+    let fma_only = [
+        HDR,
+        "type t0 float 32",
+        "type t1 vec t0 4",
+        "fn @0 a.f(t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = vec.fma t1 %0 %1 %2",
+        "  ret %3",
+        "}",
+    ];
+    let r_fma = emit_verified(&fma_only, true);
+    debug.assert(r_fma.ok, "fma release ok");
+    let mut ra = asm.Asm.new();
+    let v0 = asm.VReg.vn(0u8);
+    let _ = ra.vfp_bin(enc.VFpBin.Fmla, enc.Arr.S4, v0, v0, v0);
+    let mask_opcode: u32 = 0xffff_fc00u32;
+    let want_op = one_word_asm(ra) & mask_opcode;
+    let mut found_fmla = false;
+    for k in 0..r_fma.words.len() {
+        if (r_fma.words.as_slice()[k] & mask_opcode) == want_op {
+            found_fmla = true;
+        }
+    }
+    debug.assert(found_fmla, "fma emits fmla.4s");
+}
+
+test fn half_float_unsup_boundaries() {
+    let f16_add = [
+        HDR,
+        "type t0 float 16",
+        "type t1 vec t0 8",
+        "fn @0 a.f(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.add t1 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let r1 = emit_verified(&f16_add, true);
+    debug.assert(!r1.ok && r1.fkind == cg.FK_UNSUPPORTED, "f16 vec.add unsupported");
+
+    let bf16_cmp = [
+        HDR,
+        "type t0 float b16",
+        "type t1 vec t0 8",
+        "type t2 mask 16 8",
+        "fn @0 a.f(t1, t1) -> t2 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.eq t2 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let r2 = emit_verified(&bf16_cmp, false);
+    debug.assert(!r2.ok && r2.fkind == cg.FK_UNSUPPORTED, "bf16 vec.eq unsupported");
+
+    let f16_red = [
+        HDR,
+        "type t0 float 16",
+        "type t1 vec t0 4",
+        "fn @0 a.f(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = vec.reduce_add t0 %0",
+        "  ret %1",
+        "}",
+    ];
+    let r3 = emit_verified(&f16_red, true);
+    debug.assert(!r3.ok && r3.fkind == cg.FK_UNSUPPORTED, "f16 vec.reduce_add unsupported");
+}
+
+test fn int_arith_checked_div_shift() {
+    let wrap_sat = [
+        HDR,
+        "type t0 int u 8",
+        "type t1 vec t0 4",
+        "type t2 int s 64",
+        "type t3 vec t2 2",
+        "type t4 int s 16",
+        "type t5 vec t4 8",
+        "fn @0 a.f(t1, t1, t3, t3, t5, t5) -> t3 {",
+        "b0(%0: t1, %1: t1, %2: t3, %3: t3, %4: t5, %5: t5):",
+        "  %6 = vec.add.wrap t1 %0 %1",
+        "  %7 = vec.sub.wrap t1 %6 %1",
+        "  %8 = vec.mul.wrap t1 %7 %1",
+        "  %9 = vec.add.sat t1 %8 %1",
+        "  %10 = vec.sub.sat t1 %9 %1",
+        "  %11 = vec.mul.sat t1 %10 %1",
+        "  %12 = vec.mul_hi t1 %11 %1",
+        "  %13 = vec.popcount t1 %12",
+        "  %14 = vec.clz t1 %13",
+        "  %15 = vec.and t1 %14 %1",
+        "  %16 = vec.or t1 %15 %1",
+        "  %17 = vec.xor t1 %16 %1",
+        "  %18 = vec.andnot t1 %17 %1",
+        "  %19 = vec.not t1 %18",
+        "  %20 = vec.abs_wrap t5 %4",
+        "  %21 = vec.mul_hi t5 %20 %5",
+        "  %22 = vec.mul.sat t5 %21 %5",
+        "  %23 = vec.mul.wrap t3 %2 %3",
+        "  %24 = vec.mul.sat t3 %23 %3",
+        "  %25 = vec.mul_hi t3 %24 %3",
+        "  %26 = vec.min t3 %25 %3",
+        "  %27 = vec.max t3 %26 %3",
+        "  %28 = vec.clz t3 %27",
+        "  %29 = vec.popcount t3 %28",
+        "  ret %29",
+        "}",
+    ];
+    let r_ws = emit_verified(&wrap_sat, true);
+    debug.assert(r_ws.ok && r_ws.traps.len() == 0, "int wrap/sat/mul_hi/bit ops ok");
+
+    // Checked add/sub/mul returning Option<Vector>, covering sub-8B and 64-bit lanes.
+    let checked = [
+        HDR,
+        "decl d0 enum std.core.Option",
+        "type t0 int u 8",
+        "type t1 vec t0 4",
+        "type t2 adt d0 t1",
+        "type t3 int s 64",
+        "type t4 vec t3 2",
+        "type t5 adt d0 t4",
+        "type t6 int s 16",
+        "type t7 vec t6 8",
+        "type t8 adt d0 t7",
+        "shape t2 enum | | t1",
+        "shape t5 enum | | t4",
+        "shape t8 enum | | t7",
+        "fn @0 a.f(t1, t1, t4, t4, t7, t7) -> t8 {",
+        "b0(%0: t1, %1: t1, %2: t4, %3: t4, %4: t7, %5: t7):",
+        "  %6 = vec.checked_add t2 %0 %1",
+        "  %7 = vec.checked_sub t2 %0 %1",
+        "  %8 = vec.checked_mul t2 %0 %1",
+        "  %9 = vec.checked_add t5 %2 %3",
+        "  %10 = vec.checked_mul t5 %2 %3",
+        "  %11 = vec.checked_mul t8 %4 %5",
+        "  ret %11",
+        "}",
+    ];
+    let r_ck = emit_verified(&checked, false);
+    debug.assert(r_ck.ok && r_ck.traps.len() == 0, "checked_add/sub/mul ok");
+
+    // Division by constant (all DivPlan forms) and div_lanes.
+    let divs = [
+        HDR,
+        "type t0 int s 8",
+        "type t1 vec t0 8",
+        "type t2 int u 32",
+        "type t3 vec t2 4",
+        "type t4 int u 64",
+        "type t5 vec t4 2",
+        "fn @0 a.f(t1, t1, t3, t5) -> t5 {",
+        "b0(%0: t1, %1: t1, %2: t3, %3: t5):",
+        "  %4 = vec.div_lanes t1 %0 %1",
+        "  %5 = vec.div_const t1 %4 -1",
+        "  %6 = vec.div_const t1 %5 -4",
+        "  %7 = vec.div_const t1 %6 -7",
+        "  %8 = vec.div_const t3 %2 8",
+        "  %9 = vec.div_const t3 %8 3",
+        "  %10 = vec.div_const t3 %9 7",
+        "  %11 = vec.div_const t5 %3 10000000000000000000",
+        "  %12 = vec.div_const t5 %11 3",
+        "  %13 = vec.div_const t5 %12 0",
+        "  ret %13",
+        "}",
+    ];
+    let r_div = emit_verified(&divs, true);
+    debug.assert(r_div.ok, "div_lanes + div_const ok");
+    debug.assert(contains_trap(&r_div, cg.PK_DIV_BY_ZERO), "div emits zero trap");
+    debug.assert(contains_trap(&r_div, cg.PK_OVERFLOW), "signed div emits overflow trap");
+
+    // Shifts: const, out-of-range const, dynamic scalar, vector shift amounts.
+    let shifts = [
+        HDR,
+        "type t0 int s 16",
+        "type t1 vec t0 4",
+        "fn @0 a.f(t1, t1, t0) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t0):",
+        "  %3 = vec.shl t1 %0 3",
+        "  %4 = vec.shr t1 %3 2",
+        "  %5 = vec.shl.wrap t1 %4 25",
+        "  %6 = vec.shl t1 %5 %2",
+        "  %7 = vec.shr t1 %6 %2",
+        "  %8 = vec.shl.wrap t1 %7 %2",
+        "  %9 = vec.shl t1 %8 %1",
+        "  %10 = vec.shr t1 %9 %1",
+        "  %11 = vec.shl.wrap t1 %10 %1",
+        "  %12 = vec.shl t1 %11 16",
+        "  ret %12",
+        "}",
+    ];
+    let r_sh = emit_verified(&shifts, false);
+    debug.assert(r_sh.ok && contains_trap(&r_sh, cg.PK_OVERFLOW), "shifts + overflow traps ok");
+}
+
+test fn cmp_reduce_scan_and_shapes() {
+    let crs = [
+        HDR,
+        "type t0 float 32",
+        "type t1 vec t0 4",
+        "type t2 int u 8",
+        "type t3 vec t2 4",
+        "type t4 mask 32 4",
+        "type t5 mask 8 4",
+        "type t6 int s 64",
+        "type t7 vec t6 2",
+        "fn @0 a.f(t1, t1, t0, t3, t7) -> t7 {",
+        "b0(%0: t1, %1: t1, %2: t0, %3: t3, %4: t7):",
+        "  %5 = vec.eq t4 %0 %1",
+        "  %6 = vec.ne t4 %0 %1",
+        "  %7 = vec.lt t4 %0 %1",
+        "  %8 = vec.le t4 %0 %1",
+        "  %9 = vec.gt t4 %0 %1",
+        "  %10 = vec.ge t4 %0 %1",
+        "  %11 = vec.lt t5 %3 %3",
+        "  %12 = vec.reduce_add t0 %0",
+        "  %13 = vec.reduce_add_ordered t0 %0 %2",
+        "  %14 = vec.reduce_min t0 %0",
+        "  %15 = vec.reduce_max t0 %0",
+        "  %16 = vec.scan_add t1 %0",
+        "  %17 = vec.reduce_add_wrap t2 %3",
+        "  %18 = vec.reduce_min t2 %3",
+        "  %19 = vec.reduce_max t2 %3",
+        "  %20 = vec.reduce_and t2 %3",
+        "  %21 = vec.reduce_or t2 %3",
+        "  %22 = vec.scan_add_wrap t3 %3",
+        "  %23 = vec.reduce_add_wrap t6 %4",
+        "  %24 = vec.reduce_and t6 %4",
+        "  %25 = vec.reduce_or t6 %4",
+        "  %26 = vec.scan_add_wrap t7 %4",
+        "  ret %26",
+        "}",
+    ];
+    let r_crs = emit_verified(&crs, true);
+    debug.assert(r_crs.ok && r_crs.traps.len() == 0, "cmp/reduce/scan ok");
+
+    // Shape, widen (including bf16 & f16), narrow, permute, lookup, compress, expand.
+    let shapes = [
+        HDR,
+        "type t0 int u 8",
+        "type t1 vec t0 8",
+        "type t2 vec t0 4",
+        "type t3 tuple t2 t2",
+        "type t4 int u 16",
+        "type t5 vec t4 4",
+        "type t6 int s 8",
+        "type t7 vec t6 8",
+        "type t8 float b16",
+        "type t9 vec t8 4",
+        "type t10 float 32",
+        "type t11 vec t10 2",
+        "type t12 float 16",
+        "type t13 vec t12 4",
+        "type t14 mask 8 8",
+        "type t15 int u 32",
+        "type t16 vec t15 4",
+        "type t17 int s 16",
+        "type t18 vec t17 4",
+        "fn @0 a.f(t0, t1, t2, t7, t9, t13, t14, t16, t18) -> t1 {",
+        "b0(%0: t0, %1: t1, %2: t2, %3: t7, %4: t9, %5: t13, %6: t14, %7: t16, %8: t18):",
+        "  %9 = vec.splat t1 %0",
+        "  %10 = vec.splat t1 42",
+        "  %11 = vec.bitcast t7 %9",
+        "  %12 = vec.split t3 %1",
+        "  %13 = vec.join t1 %2 %2",
+        "  %14 = vec.widen_lo t5 %1",
+        "  %15 = vec.widen_hi t5 %1",
+        "  %16 = vec.widen_lo t11 %4",
+        "  %17 = vec.widen_hi t11 %4",
+        "  %18 = vec.widen_lo t11 %5",
+        "  %19 = vec.widen_hi t11 %5",
+        "  %20 = vec.narrow_wrap t1 %14 %15",
+        "  %21 = vec.narrow_sat t1 %8 %8",
+        "  %22 = vec.permute t1 %20 7 6 5 4 3 2 1 0",
+        "  %23 = vec.lookup t1 %22 %1",
+        "  %24 = vec.lookup t16 %7 %7",
+        "  %25 = vec.compress t1 %23 %6",
+        "  %26 = vec.expand t1 %25 %6",
+        "  ret %26",
+        "}",
+    ];
+    let r_sh = emit_verified(&shapes, false);
+    debug.assert(r_sh.ok && contains_trap(&r_sh, cg.PK_BOUNDS), "shape/lookup/compress/expand ok");
+}
+
+test fn mem_and_masks_and_casts() {
+    let mem = [
+        HDR,
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 int u size",
+        "type t3 slice t0",
+        "type t4 ref mut t3",
+        "type t5 slice t0 align 16",
+        "type t6 ref mut t5",
+        "type t7 ptr mut t0",
+        "type t8 array t0 8",
+        "type t9 ref t8",
+        "type t10 mask 32 4",
+        "fn @0 a.f(t4, t6, t7, t9, t2, t1, t10) {",
+        "b0(%0: t4, %1: t6, %2: t7, %3: t9, %4: t2, %5: t1, %6: t10):",
+        "  %7 = vec.load t1 %0 %4",
+        "  %8 = vec.load_aligned t1 %1 %4",
+        "  %9 = vec.load t1 %2 %4",
+        "  %10 = vec.load t1 %3 %4",
+        "  %11 = vec.load_masked t1 %0 %4 %6",
+        "  vec.store () %0 %4 %7",
+        "  vec.store_aligned () %1 %4 %8",
+        "  vec.store_stream () %1 %4 %9",
+        "  vec.store () %2 %4 %10",
+        "  vec.store_masked () %0 %4 %11 %6",
+        "  %12 = vec.gather t1 %0 %5",
+        "  vec.scatter () %0 %5 %12",
+        "  ret",
+        "}",
+    ];
+    let r_mem = emit_verified(&mem, true);
+    debug.assert(r_mem.ok && contains_trap(&r_mem, cg.PK_BOUNDS), "all mem ops + bounds traps ok");
+
+    let masks = [
+        HDR,
+        "type t0 int u size",
+        "type t1 int u 8",
+        "type t2 int u 16",
+        "type t3 mask 8 16",
+        "type t4 mask 64 2",
+        "type t5 mask 8 2",
+        "type t6 vec t1 16",
+        "type t7 int s 8",
+        "type t8 vec t7 16",
+        "fn @0 a.f(t0, t3, t4) -> t1 {",
+        "b0(%0: t0, %1: t3, %2: t4):",
+        "  %3 = mask.all t3",
+        "  %4 = mask.none t3",
+        "  %5 = mask.not t3 %3",
+        "  %6 = mask.and t3 %1 %5",
+        "  %7 = mask.or t3 %6 %4",
+        "  %8 = mask.xor t3 %7 %1",
+        "  %9 = mask.first_n t3 %0",
+        "  %10 = mask.first_n t3 5",
+        "  %11 = mask.select t3 %8 %9 %10",
+        "  %12 = mask.to_vec t8 %11",
+        "  %13 = mask.rewiden t5 %2",
+        "  %14 = mask.rewiden t4 %13",
+        "  %15 = mask.to_bits t2 %11",
+        "  %16 = mask.to_bits t1 %14",
+        "  ret %16",
+        "}",
+    ];
+    let r_msk = emit_verified(&masks, false);
+    debug.assert(r_msk.ok && r_msk.traps.len() == 0, "all 11 mask ops ok");
+
+    // Vector casts: 4-lane exact, wrap, sat, round, try across int, f16, bf16, f32.
+    let casts4 = [
+        HDR,
+        "decl d0 enum std.core.Option",
+        "type t0 int s 8",
+        "type t1 vec t0 4",
+        "type t2 int s 32",
+        "type t3 vec t2 4",
+        "type t4 int u 8",
+        "type t5 vec t4 4",
+        "type t6 float 16",
+        "type t7 vec t6 4",
+        "type t8 float b16",
+        "type t9 vec t8 4",
+        "type t10 float 32",
+        "type t11 vec t10 4",
+        "type t12 int u 16",
+        "type t13 vec t12 4",
+        "type t14 int s 16",
+        "type t15 vec t14 4",
+        "type t16 adt d0 t5",
+        "type t17 adt d0 t9",
+        "shape t16 enum | | t5",
+        "shape t17 enum | | t9",
+        "fn @0 a.f(t1, t3, t13) -> t17 {",
+        "b0(%0: t1, %1: t3, %2: t13):",
+        "  %3 = vec.cast t3 %0",
+        "  %4 = vec.cast.wrap t1 %3",
+        "  %5 = vec.cast.sat t5 %2",
+        "  %6 = vec.cast.sat t1 %2",
+        "  %7 = vec.cast.sat t15 %2",
+        "  %8 = vec.cast.round t11 %3",
+        "  %9 = vec.cast.round t7 %8",
+        "  %10 = vec.cast t11 %9",
+        "  %11 = vec.cast.sat t3 %10",
+        "  %12 = vec.cast.round t9 %8",
+        "  %13 = vec.cast t11 %12",
+        "  %14 = vec.cast.try t16 %8",
+        "  %15 = vec.cast.try t17 %8",
+        "  ret %15",
+        "}",
+    ];
+    let r_c4 = emit_verified(&casts4, true);
+    debug.assert(r_c4.ok && r_c4.traps.len() == 0, "4-lane vec.cast* variants ok");
+
+    // Vector casts: 2-lane conversions including f64 and i64 scalar fallbacks and Option tries.
+    let casts2 = [
+        HDR,
+        "decl d0 enum std.core.Option",
+        "type t0 float 64",
+        "type t1 vec t0 2",
+        "type t2 int s 64",
+        "type t3 vec t2 2",
+        "type t4 float b16",
+        "type t5 vec t4 2",
+        "type t6 float 16",
+        "type t7 vec t6 2",
+        "type t8 float 32",
+        "type t9 vec t8 2",
+        "type t10 int u 8",
+        "type t11 vec t10 2",
+        "type t12 adt d0 t11",
+        "type t13 adt d0 t5",
+        "type t14 adt d0 t9",
+        "type t15 adt d0 t7",
+        "shape t12 enum | | t11",
+        "shape t13 enum | | t5",
+        "shape t14 enum | | t9",
+        "shape t15 enum | | t7",
+        "fn @0 a.f(t1, t3) -> t15 {",
+        "b0(%0: t1, %1: t3):",
+        "  %2 = vec.cast.round t5 %0",
+        "  %3 = vec.cast.round t5 %1",
+        "  %4 = vec.cast.round t7 %0",
+        "  %5 = vec.cast.try t12 %0",
+        "  %6 = vec.cast.try t13 %0",
+        "  %7 = vec.cast.try t14 %1",
+        "  %8 = vec.cast.try t15 %1",
+        "  ret %8",
+        "}",
+    ];
+    let r_c2 = emit_verified(&casts2, false);
+    debug.assert(r_c2.ok && r_c2.traps.len() == 0, "2-lane f64/i64 vec.cast* variants ok");
+
+    // Direct `simd.emit_cast` entry test.
+    let one_cast = [
+        HDR,
+        "type t0 float 16",
+        "type t1 vec t0 4",
+        "type t2 float 32",
+        "type t3 vec t2 4",
+        "fn @0 a.f(t1) -> t3 {",
+        "b0(%0: t1):",
+        "  %1 = vec.cast t3 %0",
+        "  ret %1",
+        "}",
+    ];
+    let r_dc = emit_verified_cast(&one_cast, true);
+    debug.assert(r_dc.ok, "emit_cast direct entry ok");
+    let mut ra = asm.Asm.new();
+    let v0 = asm.VReg.vn(0u8);
+    let _ = ra.fcvtl(enc.Arr.H4, v0, v0);
+    let fcvtl_mask: u32 = 0xffff_fc00u32;
+    let fcvtl_op = one_word_asm(ra) & fcvtl_mask;
+    let mut has_fcvtl = false;
+    for k in 0..r_dc.words.len() {
+        if (r_dc.words.as_slice()[k] & fcvtl_mask) == fcvtl_op { has_fcvtl = true; }
+    }
+    debug.assert(has_fcvtl, "f16->f32 cast emits fcvtl.4h");
+}
+
+test fn wide_sve_and_malformed_rejections() {
+    let wide_vec = [
+        HDR,
+        "type t0 int s 32",
+        "type t1 vec t0 8",
+        "fn @0 a.f(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.add.wrap t1 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let rw1 = emit_verified(&wide_vec, false);
+    debug.assert(!rw1.ok && rw1.fkind == cg.FK_UNSUPPORTED, ">128b vector rejected as unsupported");
+
+    let wide_mask = [
+        HDR,
+        "type t0 mask 16 16",
+        "fn @0 a.f(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = mask.not t0 %0",
+        "  ret %1",
+        "}",
+    ];
+    let rw2 = emit_verified(&wide_mask, true);
+    debug.assert(!rw2.ok && rw2.fkind == cg.FK_UNSUPPORTED, ">128b mask rejected as unsupported");
+
+    let bad_op = [
+        HDR,
+        "type t0 int s 32",
+        "type t1 vec t0 4",
+        "fn @0 a.f(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.add t1 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let rm1 = emit_raw(&bad_op, false);
+    debug.assert(!rm1.ok && rm1.fkind == cg.FK_MALFORMED, "int vec.add rejected as malformed");
+}
