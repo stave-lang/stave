@@ -1,0 +1,534 @@
+// Unified deterministic strongly connected components, condensation DAG, and topological
+// levels over a directed CSR graph `(n, lo, to)`.
+//
+// Algorithm (data-parallel-equivalent, independent of edge/visit order):
+//   1. Parallel degree trimming: peel active nodes with active non-self `in_deg == 0` or
+//      `out_deg == 0` as singleton SCCs in lockstep waves.
+//   2. Deterministic FB-Trim: per color class, pick `pivot = min(node_id)`, run forward and
+//      backward BFS within matching color, retire `fwd & bwd` as the pivot's SCC, and split
+//      remaining active nodes into up to 3 subcolors renumbered via `sort_perm` + `rle`.
+//   3. Condensation & level peeling: deduplicate cross-SCC edges via `sort_perm` + `rle`, compute
+//      longest-path levels from sinks (`scc_level = 0` at sinks) by Kahn wave peeling, and
+//      canonically number SCCs in ascending `(scc_level, min_node)` order.
+import col;
+import perm;
+import rle;
+import scan;
+import search;
+import seg_reduce;
+import select;
+import sort;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+pub struct SccDag {
+    // Per node `0..nodes()`: canonical SCC id in `0..scc_count()`.
+    pub scc_of: vec.Vec<u32>,
+    // CSR of nodes per SCC (`0..=scc_count()`), ascending node ids within each SCC.
+    pub scc_start: vec.Vec<u32>,
+    pub scc_nodes: vec.Vec<u32>,
+    // Per SCC `0..scc_count()`: longest-path level from sinks (sinks at 0) and cycle flag.
+    pub scc_level: vec.Vec<u32>,
+    pub is_cycle: vec.Vec<bool>,
+    // CSR of SCC ids per level: level `l` holds SCCs `level_start[l]..level_start[l + 1]`.
+    pub level_start: vec.Vec<u32>,
+    // Condensed DAG out-edges (`a -> b` has `scc_level[a] > scc_level[b]`), sorted & deduplicated.
+    pub dag_lo: vec.Vec<u32>,
+    pub dag_to: vec.Vec<u32>,
+}
+
+impl SccDag {
+    pub fn nodes(&self) -> usize {
+        return self.scc_of.len();
+    }
+
+    pub fn scc_count(&self) -> usize {
+        return self.scc_level.len();
+    }
+
+    pub fn scc(&self, s: u32) -> &[u32] from self {
+        let a = self.scc_start.as_slice()[s as usize] as usize;
+        let b = self.scc_start.as_slice()[s as usize + 1] as usize;
+        return &self.scc_nodes.as_slice()[a..b];
+    }
+
+    pub fn level_count(&self) -> usize {
+        if self.level_start.len() == 0 { return 0; }
+        return self.level_start.len() - 1;
+    }
+
+    pub fn level_range(&self, l: usize) -> (u32, u32) {
+        return (self.level_start.as_slice()[l], self.level_start.as_slice()[l + 1]);
+    }
+
+    pub fn succ(&self, s: u32) -> &[u32] from self {
+        let a = self.dag_lo.as_slice()[s as usize] as usize;
+        let b = self.dag_lo.as_slice()[s as usize + 1] as usize;
+        return &self.dag_to.as_slice()[a..b];
+    }
+}
+
+fn build_reverse(n: usize, lo: &[u32], to: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut in_cnt = col.filled(n, 0u32);
+    {
+        let ic = in_cnt.as_mut_slice();
+        for e in 0..to.len() {
+            let w = to[e] as usize;
+            ic[w] = ic[w] + 1;
+        }
+    }
+    let rev_lo = scan.offsets(in_cnt.as_slice());
+    let mut fill = col.filled(n, 0u32);
+    let mut rev_from = col.filled(to.len(), 0u32);
+    {
+        let rl = rev_lo.as_slice();
+        let fs = fill.as_mut_slice();
+        let rf = rev_from.as_mut_slice();
+        for u in 0..n {
+            let ea = lo[u] as usize;
+            let eb = lo[u + 1] as usize;
+            for e in ea..eb {
+                let w = to[e] as usize;
+                let at = (rl[w] + fs[w]) as usize;
+                rf[at] = u as% u32;
+                fs[w] = fs[w] + 1;
+            }
+        }
+    }
+    return (rev_lo, rev_from);
+}
+
+fn pack_unique_csr(n: usize, pairs: &[u64]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    if pairs.len() == 0 {
+        return (col.filled(n + 1, 0u32), vec.Vec::<u32>.new());
+    }
+    let ep = sort.sort_perm(pairs);
+    let spairs = perm.gather(pairs, ep.as_slice());
+    let uniq = rle.encode(spairs.as_slice());
+    let m = uniq.len();
+    let mut counts = col.filled(n, 0u32);
+    let mut to_out = vec.Vec::<u32>.with_capacity(m);
+    {
+        let cs = counts.as_mut_slice();
+        let vs = uniq.value.as_slice();
+        for k in 0..m {
+            let p = vs[k];
+            let a = (p >> 32) as usize;
+            let b = (p & 0xffff_ffff) as% u32;
+            cs[a] = cs[a] + 1;
+            to_out.push(b);
+        }
+    }
+    let lo_out = scan.offsets(counts.as_slice());
+    return (lo_out, to_out);
+}
+
+// Marks `wave` inactive before updating degrees of still-active neighbors, so nodes retired
+// together (and self-loops) never underflow neighbor degrees.
+fn retire_wave(wave: &[u32], lo: &[u32], to: &[u32], rev_lo: &[u32], rev_from: &[u32], active: &mut [bool], in_deg: &mut [u32], out_deg: &mut [u32]) {
+    for k in 0..wave.len() {
+        active[wave[k] as usize] = false;
+    }
+    for k in 0..wave.len() {
+        let u = wave[k] as usize;
+        let ea = lo[u] as usize;
+        let eb = lo[u + 1] as usize;
+        for e in ea..eb {
+            let w = to[e] as usize;
+            if active[w] {
+                let d = in_deg[w];
+                in_deg[w] = d - 1;
+            }
+        }
+        let ra = rev_lo[u] as usize;
+        let rb = rev_lo[u + 1] as usize;
+        for e in ra..rb {
+            let p = rev_from[e] as usize;
+            if active[p] {
+                let d = out_deg[p];
+                out_deg[p] = d - 1;
+            }
+        }
+    }
+}
+
+// Multi-source frontier BFS confined to active nodes of the same color as each pivot.
+fn color_bfs(active_nodes: &[u32], pivots: &[u32], adj_lo: &[u32], adj_to: &[u32], active: &[bool], color: &[u32], reach: &mut [bool]) {
+    for k in 0..active_nodes.len() {
+        reach[active_nodes[k] as usize] = false;
+    }
+    let mut front = vec.Vec::<u32>.new();
+    let mut next = vec.Vec::<u32>.new();
+    for c in 0..pivots.len() {
+        let p = pivots[c];
+        if p != NONE {
+            reach[p as usize] = true;
+            front.push(p);
+        }
+    }
+    while front.len() > 0 {
+        next.clear();
+        {
+            let fs = front.as_slice();
+            for fi in 0..fs.len() {
+                let u = fs[fi] as usize;
+                let cu = color[u];
+                let a = adj_lo[u] as usize;
+                let b = adj_lo[u + 1] as usize;
+                for e in a..b {
+                    let w = adj_to[e] as usize;
+                    if active[w] && !reach[w] && color[w] == cu {
+                        reach[w] = true;
+                        next.push(w as% u32);
+                    }
+                }
+            }
+        }
+        mem.swap(&mut front, &mut next);
+    }
+}
+
+fn empty_dag() -> SccDag {
+    let mut zs = vec.Vec::<u32>.new();
+    zs.push(0);
+    let mut zl = vec.Vec::<u32>.new();
+    zl.push(0);
+    let mut zd = vec.Vec::<u32>.new();
+    zd.push(0);
+    return SccDag.{
+        scc_of: vec.Vec::<u32>.new(),
+        scc_start: zs,
+        scc_nodes: vec.Vec::<u32>.new(),
+        scc_level: vec.Vec::<u32>.new(),
+        is_cycle: vec.Vec::<bool>.new(),
+        level_start: zl,
+        dag_lo: zd,
+        dag_to: vec.Vec::<u32>.new(),
+    };
+}
+
+// Computes SCCs, condensed DAG, and sink-rooted topological levels for graph `(n, lo, to)`.
+pub fn condense(n: usize, lo: &[u32], to: &[u32]) -> SccDag {
+    debug.assert(n < 0xffff_ffff, "scc_condense: too many nodes for u32 ids");
+    debug.assert(lo.len() == n + 1, "scc_condense: lo length must be n + 1");
+    debug.assert(lo[0] == 0, "scc_condense: lo[0] must be 0");
+    for u in 0..n {
+        debug.assert(lo[u] <= lo[u + 1], "scc_condense: lo must be non-decreasing");
+    }
+    debug.assert((lo[n] as usize) == to.len(), "scc_condense: lo[n] must equal to.len()");
+    let _ = col.ids(to.len());
+    for e in 0..to.len() {
+        debug.assert((to[e] as usize) < n, "scc_condense: edge target out of range");
+    }
+    if n == 0 { return empty_dag(); }
+
+    let (rev_lo, rev_from) = build_reverse(n, lo, to);
+    let mut self_loop = col.filled(n, false);
+    let mut in_deg = col.filled(n, 0u32);
+    let mut out_deg = col.filled(n, 0u32);
+    {
+        let sl = self_loop.as_mut_slice();
+        let ind = in_deg.as_mut_slice();
+        let outd = out_deg.as_mut_slice();
+        for u in 0..n {
+            let ea = lo[u] as usize;
+            let eb = lo[u + 1] as usize;
+            for e in ea..eb {
+                let w = to[e] as usize;
+                if w == u {
+                    sl[u] = true;
+                } else {
+                    outd[u] = outd[u] + 1;
+                    ind[w] = ind[w] + 1;
+                }
+            }
+        }
+    }
+
+    let mut active = col.filled(n, true);
+    let mut raw_comp = col.filled(n, NONE);
+    let mut color = col.filled(n, 0u32);
+    let mut num_colors: usize = 1;
+    let mut active_nodes = col.iota(n);
+    let mut fwd = col.filled(n, false);
+    let mut bwd = col.filled(n, false);
+    let mut trim_flags = vec.Vec::<bool>.new();
+    let mut keep_flags = vec.Vec::<bool>.new();
+    let mut scc_flags = vec.Vec::<bool>.new();
+    let mut ckeys = vec.Vec::<u64>.new();
+
+    while active_nodes.len() > 0 {
+        loop {
+            trim_flags.clear();
+            keep_flags.clear();
+            let mut has_trim = false;
+            {
+                let an = active_nodes.as_slice();
+                let ind = in_deg.as_slice();
+                let outd = out_deg.as_slice();
+                for k in 0..an.len() {
+                    let v = an[k] as usize;
+                    let t = ind[v] == 0 || outd[v] == 0;
+                    trim_flags.push(t);
+                    keep_flags.push(!t);
+                    if t { has_trim = true; }
+                }
+            }
+            if !has_trim { break; }
+            let trim_wave = select.select(active_nodes.as_slice(), trim_flags.as_slice());
+            {
+                let tw = trim_wave.as_slice();
+                let rc = raw_comp.as_mut_slice();
+                for k in 0..tw.len() {
+                    let v = tw[k];
+                    rc[v as usize] = v;
+                }
+            }
+            retire_wave(trim_wave.as_slice(), lo, to, rev_lo.as_slice(), rev_from.as_slice(), active.as_mut_slice(), in_deg.as_mut_slice(), out_deg.as_mut_slice());
+            let next_active = select.select(active_nodes.as_slice(), keep_flags.as_slice());
+            active_nodes = next_active;
+        }
+        if active_nodes.len() == 0 { break; }
+
+        let active_colors = perm.gather(color.as_slice(), active_nodes.as_slice());
+        let pivots = seg_reduce.min_by_id(num_colors, active_nodes.as_slice(), active_colors.as_slice(), NONE);
+        color_bfs(active_nodes.as_slice(), pivots.as_slice(), lo, to, active.as_slice(), color.as_slice(), fwd.as_mut_slice());
+        color_bfs(active_nodes.as_slice(), pivots.as_slice(), rev_lo.as_slice(), rev_from.as_slice(), active.as_slice(), color.as_slice(), bwd.as_mut_slice());
+
+        scc_flags.clear();
+        keep_flags.clear();
+        {
+            let an = active_nodes.as_slice();
+            let fw = fwd.as_slice();
+            let bw = bwd.as_slice();
+            for k in 0..an.len() {
+                let v = an[k] as usize;
+                let same_scc = fw[v] && bw[v];
+                scc_flags.push(same_scc);
+                keep_flags.push(!same_scc);
+            }
+        }
+        let scc_wave = select.select(active_nodes.as_slice(), scc_flags.as_slice());
+        {
+            let sw = scc_wave.as_slice();
+            let pv = pivots.as_slice();
+            let cl = color.as_slice();
+            let rc = raw_comp.as_mut_slice();
+            for k in 0..sw.len() {
+                let v = sw[k] as usize;
+                rc[v] = pv[cl[v] as usize];
+            }
+        }
+        retire_wave(scc_wave.as_slice(), lo, to, rev_lo.as_slice(), rev_from.as_slice(), active.as_mut_slice(), in_deg.as_mut_slice(), out_deg.as_mut_slice());
+        let next_active = select.select(active_nodes.as_slice(), keep_flags.as_slice());
+        active_nodes = next_active;
+        if active_nodes.len() == 0 { break; }
+
+        ckeys.clear();
+        {
+            let an = active_nodes.as_slice();
+            let cl = color.as_slice();
+            let fw = fwd.as_slice();
+            let bw = bwd.as_slice();
+            for k in 0..an.len() {
+                let v = an[k] as usize;
+                let sub: u64 = if fw[v] then 1 else if bw[v] then 2 else 3;
+                ckeys.push(((cl[v] as u64) << 2) | sub);
+            }
+        }
+        let cp = sort.sort_perm(ckeys.as_slice());
+        let sorted_ckeys = perm.gather(ckeys.as_slice(), cp.as_slice());
+        let cruns = rle.encode(sorted_ckeys.as_slice());
+        num_colors = cruns.len();
+        {
+            let an = active_nodes.as_slice();
+            let cps = cp.as_slice();
+            let st = cruns.start.as_slice();
+            let cl = color.as_mut_slice();
+            for r in 0..num_colors {
+                let rs = st[r] as usize;
+                let re = st[r + 1] as usize;
+                for j in rs..re {
+                    let v = an[cps[j] as usize] as usize;
+                    cl[v] = r as% u32;
+                }
+            }
+        }
+    }
+
+    // Map component representatives to dense ids `0..count`.
+    let comp_perm = sort.sort_perm(raw_comp.as_slice());
+    let comp_sorted = perm.gather(raw_comp.as_slice(), comp_perm.as_slice());
+    let comp_runs = rle.encode(comp_sorted.as_slice());
+    let count = comp_runs.len();
+    let mut comp_id = col.filled(n, 0u32);
+    {
+        let cp = comp_perm.as_slice();
+        let st = comp_runs.start.as_slice();
+        let ci = comp_id.as_mut_slice();
+        for s in 0..count {
+            let a = st[s] as usize;
+            let b = st[s + 1] as usize;
+            for j in a..b {
+                ci[cp[j] as usize] = s as% u32;
+            }
+        }
+    }
+
+    // Emit inter-SCC edges and deduplicate into condensed CSR `(raw_lo, raw_to)`.
+    let mut raw_pairs = vec.Vec::<u64>.new();
+    {
+        let ci = comp_id.as_slice();
+        for u in 0..n {
+            let a = ci[u];
+            let ea = lo[u] as usize;
+            let eb = lo[u + 1] as usize;
+            for ei in ea..eb {
+                let b = ci[to[ei] as usize];
+                if a != b {
+                    raw_pairs.push(search.pair(a, b));
+                }
+            }
+        }
+    }
+    let (raw_lo, raw_to) = pack_unique_csr(count, raw_pairs.as_slice());
+    let (pred_lo, pred_from) = build_reverse(count, raw_lo.as_slice(), raw_to.as_slice());
+
+    // Kahn level peeling from sinks: wave `lv` holds all SCCs whose longest path to a sink is `lv`.
+    let mut dag_outdeg = col.filled(count, 0u32);
+    let mut wave = vec.Vec::<u32>.new();
+    let mut next_wave = vec.Vec::<u32>.new();
+    let mut raw_level = col.filled(count, 0u32);
+    {
+        let rl = raw_lo.as_slice();
+        let od = dag_outdeg.as_mut_slice();
+        for s in 0..count {
+            let deg = rl[s + 1] - rl[s];
+            od[s] = deg;
+            if deg == 0 {
+                wave.push(s as% u32);
+            }
+        }
+    }
+    let mut lv: u32 = 0;
+    while wave.len() > 0 {
+        next_wave.clear();
+        {
+            let ws = wave.as_slice();
+            let pl = pred_lo.as_slice();
+            let pf = pred_from.as_slice();
+            let rlv = raw_level.as_mut_slice();
+            let od = dag_outdeg.as_mut_slice();
+            for wi in 0..ws.len() {
+                let s = ws[wi] as usize;
+                rlv[s] = lv;
+                let pa = pl[s] as usize;
+                let pb = pl[s + 1] as usize;
+                for pi in pa..pb {
+                    let p = pf[pi] as usize;
+                    let rem = od[p] - 1;
+                    od[p] = rem;
+                    if rem == 0 {
+                        next_wave.push(p as% u32);
+                    }
+                }
+            }
+        }
+        mem.swap(&mut wave, &mut next_wave);
+        lv = lv + 1;
+    }
+
+    // Canonical SCC order: ascending `(scc_level, min_node)`.
+    let mut min_node = col.filled(count, NONE);
+    {
+        let ci = comp_id.as_slice();
+        let mn = min_node.as_mut_slice();
+        for u in 0..n {
+            let s = ci[u] as usize;
+            if mn[s] == NONE { mn[s] = u as% u32; }
+        }
+    }
+    let mut order_keys = vec.Vec::<u64>.with_capacity(count);
+    {
+        let rlv = raw_level.as_slice();
+        let mn = min_node.as_slice();
+        for s in 0..count {
+            order_keys.push(search.pair(rlv[s], mn[s]));
+        }
+    }
+    let order = sort.sort_perm(order_keys.as_slice());
+    let mut renum = col.filled(count, 0u32);
+    let mut scc_level = vec.Vec::<u32>.with_capacity(count);
+    {
+        let os = order.as_slice();
+        let rn = renum.as_mut_slice();
+        let rlv = raw_level.as_slice();
+        for ns in 0..count {
+            let old_s = os[ns] as usize;
+            rn[old_s] = ns as% u32;
+            scc_level.push(rlv[old_s]);
+        }
+    }
+
+    let mut scc_of = col.filled(n, 0u32);
+    {
+        let ci = comp_id.as_slice();
+        let rn = renum.as_slice();
+        let so = scc_of.as_mut_slice();
+        for u in 0..n {
+            so[u] = rn[ci[u] as usize];
+        }
+    }
+    let scc_nodes = sort.sort_perm(scc_of.as_slice());
+    let scc_sorted = perm.gather(scc_of.as_slice(), scc_nodes.as_slice());
+    let scc_runs = rle.encode(scc_sorted.as_slice());
+    debug.assert(scc_runs.len() == count, "scc_condense: scc count mismatch");
+    let rle.Runs.{ value: _, start: scc_start } = scc_runs;
+
+    let lv_runs = rle.encode(scc_level.as_slice());
+    let rle.Runs.{ value: _, start: level_start } = lv_runs;
+
+    let mut canon_pairs = vec.Vec::<u64>.with_capacity(raw_to.len());
+    {
+        let rn = renum.as_slice();
+        let rl = raw_lo.as_slice();
+        let rt = raw_to.as_slice();
+        for old_a in 0..count {
+            let na = rn[old_a];
+            let ea = rl[old_a] as usize;
+            let eb = rl[old_a + 1] as usize;
+            for ei in ea..eb {
+                let nb = rn[rt[ei] as usize];
+                canon_pairs.push(search.pair(na, nb));
+            }
+        }
+    }
+    let (dag_lo, dag_to) = pack_unique_csr(count, canon_pairs.as_slice());
+
+    let mut is_cycle = vec.Vec::<bool>.with_capacity(count);
+    {
+        let st = scc_start.as_slice();
+        let sn = scc_nodes.as_slice();
+        let sl = self_loop.as_slice();
+        for ns in 0..count {
+            let a = st[ns] as usize;
+            let b = st[ns + 1] as usize;
+            is_cycle.push((b - a > 1) || sl[sn[a] as usize]);
+        }
+    }
+
+    return SccDag.{
+        scc_of: scc_of,
+        scc_start: scc_start,
+        scc_nodes: scc_nodes,
+        scc_level: scc_level,
+        is_cycle: is_cycle,
+        level_start: level_start,
+        dag_lo: dag_lo,
+        dag_to: dag_to,
+    };
+}

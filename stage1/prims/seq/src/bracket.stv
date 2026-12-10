@@ -9,24 +9,42 @@
 // alternate up, down, up, down, ..., so an opener pairs with the next step across its edge,
 // which is a closer, and a closer with the step before it, an opener. That is the stack rule
 // ("a closer matches the latest unmatched opener") and it does not depend on the order the
-// positions are visited in: a parallel version sorts the steps stably by edge and pairs
-// neighbours.
+// positions are visited in: a parallel version computes depth via scan, filters brackets,
+// sorts them stably by edge, and pairs adjacent opener-closer neighbors.
 //
 // Unbalanced input: an opener whose level is never regained after it, a closer with no opener
 // before it, and every position that is no bracket (step 0) have no partner.
 import col;
+import perm;
+import scan;
+import select;
+import sort;
 import std.debug;
 import std.idx;
 import std.vec;
 
 // The depth-coded column of steps (+1 opener, -1 closer, 0 other).
 pub fn depth_of(steps: &[i8]) -> vec.Vec<i32> {
-    let mut out = vec.Vec::<i32>.with_capacity(steps.len());
-    let mut d: i32 = 0;
-    for i in 0..steps.len() {
+    let n = steps.len();
+    let mut shifted = vec.Vec::<u64>.with_capacity(n);
+    for i in 0..n {
         debug.assert(steps[i] >= -1 && steps[i] <= 1, "depth_of: a step is -1, 0, or 1");
-        d = d + (steps[i] as i32);
-        out.push(d);
+        shifted.push((steps[i] as i64 + 1) as% u64);
+    }
+    let _ = scan.inclusive_in_place(shifted.as_mut_slice());
+    let mut out = vec.Vec::<i32>.with_capacity(n);
+    let ss = shifted.as_slice();
+    for i in 0..n {
+        let base = (i as u64) + 1;
+        if ss[i] >= base {
+            let diff = ss[i] - base;
+            debug.assert(diff <= 2147483647, "depth_of: depth overflows i32");
+            out.push(diff as% i32);
+        } else {
+            let diff = base - ss[i];
+            debug.assert(diff <= 2147483648, "depth_of: depth overflows i32");
+            out.push((0i64 - (diff as% i64)) as% i32);
+        }
     }
     return out;
 }
@@ -36,25 +54,42 @@ pub fn depth_of(steps: &[i8]) -> vec.Vec<i32> {
 pub fn mates(depth: &[i32]) -> vec.Vec<u32> {
     let n = depth.len();
     let _ = col.ids(n);
-    let mut out = col.filled(n, idx.NONE);
-    let mut open = vec.Vec::<u32>.new();
-    let mut prev: i32 = 0;
+    if n == 0 { return vec.Vec::<u32>.new(); }
+    let mut is_bracket = vec.Vec::<bool>.with_capacity(n);
+    let mut is_open_all = vec.Vec::<bool>.with_capacity(n);
+    let mut edge_all = vec.Vec::<u32>.with_capacity(n);
     for i in 0..n {
-        let step = depth[i] - prev;
-        if step == 1 {
-            open.push(i as% u32);
-        } else if step == -1 {
-            match open.pop() {
-                Option.Some(o) => {
-                    out.as_mut_slice()[o as usize] = i as% u32;
-                    out.as_mut_slice()[i] = o;
-                }
-                Option.None => {}
-            }
-        } else {
-            debug.assert(step == 0, "mates: a step is -1, 0, or 1");
+        let prev = if i == 0 then 0 else depth[i - 1];
+        let cur = depth[i];
+        let diff = (cur as i64) - (prev as i64);
+        debug.assert(diff >= -1 && diff <= 1, "mates: a step is -1, 0, or 1");
+        let bracket = diff != 0;
+        is_bracket.push(bracket);
+        is_open_all.push(diff == 1);
+        let edge = if diff == 1 then prev as i64 else cur as i64;
+        edge_all.push(if bracket then ((edge + 0x8000_0000i64) as% u32) else 0u32);
+    }
+    let pos = select.indices(is_bracket.as_slice());
+    let m = pos.len();
+    let mut out = col.filled(n, idx.NONE);
+    if m < 2 { return out; }
+    let keys = perm.gather(edge_all.as_slice(), pos.as_slice());
+    let opens = perm.gather(is_open_all.as_slice(), pos.as_slice());
+    let ord = sort.sort_perm(keys.as_slice());
+    let skeys = perm.gather(keys.as_slice(), ord.as_slice());
+    let spos = perm.gather(pos.as_slice(), ord.as_slice());
+    let sopen = perm.gather(opens.as_slice(), ord.as_slice());
+    let sk = skeys.as_slice();
+    let sp = spos.as_slice();
+    let so = sopen.as_slice();
+    let os = out.as_mut_slice();
+    for k in 0..m - 1 {
+        if so[k] && sk[k] == sk[k + 1] {
+            let a = sp[k];
+            let b = sp[k + 1];
+            os[a as usize] = b;
+            os[b as usize] = a;
         }
-        prev = depth[i];
     }
     return out;
 }

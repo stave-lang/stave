@@ -1,0 +1,145 @@
+// Segmented prefix sums over unsigned columns, partitioned either by `head_flags` or by
+// contiguous runs of equal `seg_ids`.
+//
+// Position 0 always starts the first segment (even if `head_flags[0]` is false); position
+// `i > 0` starts a new segment iff `head_flags[i]` is true (or `seg_ids[i] != seg_ids[i - 1]`).
+// Sums trap `Overflow` like `+` iff an output prefix (for exclusive) or segment prefix (for
+// inclusive) does not fit in `T`, independent of tree reduction order.
+import col;
+import scan;
+import word;
+import std.debug;
+import std.vec;
+
+// Segment-start flags from contiguous runs of equal keys (`out[0] = true` when non-empty).
+pub fn head_flags_from_keys<K: word.Word + Copy>(keys: &[K]) -> vec.Vec<bool> {
+    let n = keys.len();
+    let mut out = vec.Vec::<bool>.with_capacity(n);
+    for i in 0..n {
+        out.push(i == 0 || !keys[i].same(keys[i - 1]));
+    }
+    return out;
+}
+
+// Segment-start flags from contiguous runs of equal `u32` segment ids.
+pub fn head_flags_from_ids(seg_ids: &[u32]) -> vec.Vec<bool> {
+    return head_flags_from_keys(seg_ids);
+}
+
+// Segment-start flags from CSR row `offsets` (`offsets[0] == 0`, non-decreasing); empty rows
+// contribute no elements.
+pub fn head_flags_from_offsets(offsets: &[u32]) -> vec.Vec<bool> {
+    debug.assert(offsets.len() >= 1, "seg_scan: offsets must not be empty");
+    debug.assert(offsets[0] == 0, "seg_scan: offsets[0] must be 0");
+    for s in 0..offsets.len() - 1 {
+        debug.assert(offsets[s] <= offsets[s + 1], "seg_scan: offsets must be non-decreasing");
+    }
+    let n = offsets[offsets.len() - 1] as usize;
+    let mut out = col.filled(n, false);
+    let os = out.as_mut_slice();
+    for s in 0..offsets.len() - 1 {
+        if offsets[s] < offsets[s + 1] {
+            os[offsets[s] as usize] = true;
+        }
+    }
+    return out;
+}
+
+// Dense contiguous `0..num_segs` segment ids from `head_flags` (position 0 starts segment 0).
+pub fn seg_ids_from_flags(head_flags: &[bool]) -> vec.Vec<u32> {
+    let n = head_flags.len();
+    let _ = col.ids(n);
+    if n == 0 { return vec.Vec::<u32>.new(); }
+    let mut out = vec.Vec::<u32>.with_capacity(n);
+    for i in 0..n {
+        out.push(if i > 0 && head_flags[i] then 1u32 else 0u32);
+    }
+    let _ = scan.inclusive_in_place(out.as_mut_slice());
+    return out;
+}
+
+// xs[i] becomes the exclusive prefix sum within its segment defined by `head_flags`.
+pub fn exclusive_in_place<T: word.Word + Copy>(xs: &mut [T], head_flags: &[bool]) {
+    debug.assert(xs.len() == head_flags.len(), "seg_scan: xs and head_flags differ in length");
+    let n = xs.len();
+    if n == 0 { return; }
+    let mut acc = T.zero();
+    for i in 0..n {
+        if head_flags[i] { acc = T.zero(); }
+        let x = xs[i];
+        xs[i] = acc;
+        if i + 1 < n && !head_flags[i + 1] {
+            acc = acc.plus(x);
+        }
+    }
+}
+
+// xs[i] becomes the inclusive prefix sum within its segment defined by `head_flags`.
+pub fn inclusive_in_place<T: word.Word + Copy>(xs: &mut [T], head_flags: &[bool]) {
+    debug.assert(xs.len() == head_flags.len(), "seg_scan: xs and head_flags differ in length");
+    let mut acc = T.zero();
+    for i in 0..xs.len() {
+        if head_flags[i] { acc = T.zero(); }
+        acc = acc.plus(xs[i]);
+        xs[i] = acc;
+    }
+}
+
+// Exclusive segmented prefix sum by `head_flags`.
+pub fn exclusive<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    exclusive_in_place(out.as_mut_slice(), head_flags);
+    return out;
+}
+
+// Inclusive segmented prefix sum by `head_flags`.
+pub fn inclusive<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    inclusive_in_place(out.as_mut_slice(), head_flags);
+    return out;
+}
+
+// xs[i] becomes the exclusive prefix sum within its run of equal `seg_ids`.
+pub fn exclusive_by_id_in_place<T: word.Word + Copy>(xs: &mut [T], seg_ids: &[u32]) {
+    debug.assert(xs.len() == seg_ids.len(), "seg_scan: xs and seg_ids differ in length");
+    let n = xs.len();
+    if n == 0 { return; }
+    let mut acc = T.zero();
+    for i in 0..n {
+        if i == 0 || seg_ids[i] != seg_ids[i - 1] { acc = T.zero(); }
+        let x = xs[i];
+        xs[i] = acc;
+        if i + 1 < n && seg_ids[i + 1] == seg_ids[i] {
+            acc = acc.plus(x);
+        }
+    }
+}
+
+// xs[i] becomes the inclusive prefix sum within its run of equal `seg_ids`.
+pub fn inclusive_by_id_in_place<T: word.Word + Copy>(xs: &mut [T], seg_ids: &[u32]) {
+    debug.assert(xs.len() == seg_ids.len(), "seg_scan: xs and seg_ids differ in length");
+    let mut acc = T.zero();
+    for i in 0..xs.len() {
+        if i == 0 || seg_ids[i] != seg_ids[i - 1] { acc = T.zero(); }
+        acc = acc.plus(xs[i]);
+        xs[i] = acc;
+    }
+}
+
+// Exclusive segmented prefix sum by contiguous runs of equal `seg_ids`.
+pub fn exclusive_by_id<T: word.Word + Copy>(xs: &[T], seg_ids: &[u32]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    exclusive_by_id_in_place(out.as_mut_slice(), seg_ids);
+    return out;
+}
+
+// Inclusive segmented prefix sum by contiguous runs of equal `seg_ids`.
+pub fn inclusive_by_id<T: word.Word + Copy>(xs: &[T], seg_ids: &[u32]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    inclusive_by_id_in_place(out.as_mut_slice(), seg_ids);
+    return out;
+}

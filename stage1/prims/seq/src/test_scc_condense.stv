@@ -1,0 +1,388 @@
+// scc_condense against an independent Tarjan + longest-path reference oracle, structural
+// invariants, edge-order invariance, and exhaustive graph topologies.
+import col;
+import perm;
+import scan;
+import scc_condense;
+import search;
+import sort;
+import test_util;
+import std.debug;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+fn build_csr(n: usize, frm: &[u32], dst: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    debug.assert(frm.len() == dst.len(), "build_csr: length mismatch");
+    let mut cnt = col.filled(n, 0u32);
+    {
+        let cs = cnt.as_mut_slice();
+        for i in 0..frm.len() {
+            let u = frm[i] as usize;
+            cs[u] = cs[u] + 1;
+        }
+    }
+    let lo = scan.offsets(cnt.as_slice());
+    let mut fill = col.filled(n, 0u32);
+    let mut to = col.filled(dst.len(), 0u32);
+    {
+        let ls = lo.as_slice();
+        let fs = fill.as_mut_slice();
+        let ts = to.as_mut_slice();
+        for i in 0..frm.len() {
+            let u = frm[i] as usize;
+            let at = (ls[u] + fs[u]) as usize;
+            ts[at] = dst[i];
+            fs[u] = fs[u] + 1;
+        }
+    }
+    return (lo, to);
+}
+
+fn reverse_adj(n: usize, lo: &[u32], to: &[u32]) -> vec.Vec<u32> {
+    let mut out = col.filled(to.len(), 0u32);
+    let os = out.as_mut_slice();
+    for u in 0..n {
+        let a = lo[u] as usize;
+        let b = lo[u + 1] as usize;
+        let len = b - a;
+        for k in 0..len {
+            os[a + k] = to[b - 1 - k];
+        }
+    }
+    return out;
+}
+
+// Reference Tarjan SCC oracle: returns canonical `(scc_of, scc_level, is_cycle, dag_edges)`
+// matching the `(scc_level, min_node)` canonical ordering.
+struct Oracle {
+    scc_of: vec.Vec<u32>,
+    scc_level: vec.Vec<u32>,
+    is_cycle: vec.Vec<bool>,
+    dag_pairs: vec.Vec<u64>,
+}
+
+fn tarjan_oracle(n: usize, lo: &[u32], to: &[u32]) -> Oracle {
+    if n == 0 {
+        return Oracle.{
+            scc_of: vec.Vec::<u32>.new(),
+            scc_level: vec.Vec::<u32>.new(),
+            is_cycle: vec.Vec::<bool>.new(),
+            dag_pairs: vec.Vec::<u64>.new(),
+        };
+    }
+    let mut index = col.filled(n, NONE);
+    let mut low = col.filled(n, 0u32);
+    let mut on = col.filled(n, false);
+    let mut raw_comp = col.filled(n, NONE);
+    let mut stk = vec.Vec::<u32>.new();
+    let mut cv = vec.Vec::<u32>.new();
+    let mut ce = vec.Vec::<u32>.new();
+    let mut next: u32 = 0;
+    let mut count: usize = 0;
+    for s in 0..n {
+        if index.as_slice()[s] != NONE { continue; }
+        index.as_mut_slice()[s] = next;
+        low.as_mut_slice()[s] = next;
+        next = next + 1;
+        stk.push(s as% u32);
+        on.as_mut_slice()[s] = true;
+        cv.push(s as% u32);
+        ce.push(lo[s]);
+        while cv.len() > 0 {
+            let top = cv.len() - 1;
+            let v = cv.as_slice()[top] as usize;
+            let e = ce.as_slice()[top];
+            if e < lo[v + 1] {
+                ce.as_mut_slice()[top] = e + 1;
+                let w = to[e as usize] as usize;
+                if index.as_slice()[w] == NONE {
+                    index.as_mut_slice()[w] = next;
+                    low.as_mut_slice()[w] = next;
+                    next = next + 1;
+                    stk.push(w as% u32);
+                    on.as_mut_slice()[w] = true;
+                    cv.push(w as% u32);
+                    ce.push(lo[w]);
+                } else if on.as_slice()[w] && index.as_slice()[w] < low.as_slice()[v] {
+                    low.as_mut_slice()[v] = index.as_slice()[w];
+                }
+                continue;
+            }
+            cv.truncate(top);
+            ce.truncate(top);
+            if top > 0 {
+                let p = cv.as_slice()[top - 1] as usize;
+                let lv = low.as_slice()[v];
+                if lv < low.as_slice()[p] { low.as_mut_slice()[p] = lv; }
+            }
+            if low.as_slice()[v] == index.as_slice()[v] {
+                loop {
+                    let k = stk.len() - 1;
+                    let w = stk.as_slice()[k] as usize;
+                    stk.truncate(k);
+                    on.as_mut_slice()[w] = false;
+                    raw_comp.as_mut_slice()[w] = count as% u32;
+                    if w == v { break; }
+                }
+                count = count + 1;
+            }
+        }
+    }
+
+    // Tarjan assigns lower ids to sinks first, so `0..count` is already reverse topological order.
+    let mut raw_level = col.filled(count, 0u32);
+    let mut raw_size = col.filled(count, 0u32);
+    let mut raw_self = col.filled(count, false);
+    let mut min_node = col.filled(count, NONE);
+    for u in 0..n {
+        let c = raw_comp.as_slice()[u] as usize;
+        let sz = raw_size.as_slice()[c] + 1;
+        raw_size.as_mut_slice()[c] = sz;
+        if min_node.as_slice()[c] == NONE { min_node.as_mut_slice()[c] = u as% u32; }
+        for e in lo[u] as usize..lo[u + 1] as usize {
+            let w = to[e] as usize;
+            if w == u { raw_self.as_mut_slice()[c] = true; }
+        }
+    }
+    for c in 0..count {
+        let mut mx: u32 = 0;
+        for u in 0..n {
+            if raw_comp.as_slice()[u] as usize != c { continue; }
+            for e in lo[u] as usize..lo[u + 1] as usize {
+                let d = raw_comp.as_slice()[to[e] as usize] as usize;
+                if d != c {
+                    let cand = raw_level.as_slice()[d] + 1;
+                    if cand > mx { mx = cand; }
+                }
+            }
+        }
+        raw_level.as_mut_slice()[c] = mx;
+    }
+
+    let mut keys = vec.Vec::<u64>.with_capacity(count);
+    for c in 0..count {
+        keys.push(search.pair(raw_level.as_slice()[c], min_node.as_slice()[c]));
+    }
+    let ord = sort.sort_perm(keys.as_slice());
+    let mut renum = col.filled(count, 0u32);
+    let mut scc_level = vec.Vec::<u32>.with_capacity(count);
+    let mut is_cycle = vec.Vec::<bool>.with_capacity(count);
+    for ns in 0..count {
+        let old = ord.as_slice()[ns] as usize;
+        renum.as_mut_slice()[old] = ns as% u32;
+        scc_level.push(raw_level.as_slice()[old]);
+        is_cycle.push(raw_size.as_slice()[old] > 1 || raw_self.as_slice()[old]);
+    }
+    let mut scc_of = col.filled(n, 0u32);
+    for u in 0..n {
+        scc_of.as_mut_slice()[u] = renum.as_slice()[raw_comp.as_slice()[u] as usize];
+    }
+
+    let mut raw_pairs = vec.Vec::<u64>.new();
+    for u in 0..n {
+        let a = scc_of.as_slice()[u];
+        for e in lo[u] as usize..lo[u + 1] as usize {
+            let b = scc_of.as_slice()[to[e] as usize];
+            if a != b { raw_pairs.push(search.pair(a, b)); }
+        }
+    }
+    let sp = sort.sort_perm(raw_pairs.as_slice());
+    let sorted = perm.gather(raw_pairs.as_slice(), sp.as_slice());
+    let mut dag_pairs = vec.Vec::<u64>.new();
+    for i in 0..sorted.len() {
+        if i == 0 || sorted.as_slice()[i] != sorted.as_slice()[i - 1] {
+            dag_pairs.push(sorted.as_slice()[i]);
+        }
+    }
+    return Oracle.{ scc_of: scc_of, scc_level: scc_level, is_cycle: is_cycle, dag_pairs: dag_pairs };
+}
+
+fn check_dag_same(a: &scc_condense.SccDag, b: &scc_condense.SccDag, what: &str) {
+    debug.assert(a.scc_of.as_slice().eq(b.scc_of.as_slice()), what);
+    debug.assert(a.scc_start.as_slice().eq(b.scc_start.as_slice()), what);
+    debug.assert(a.scc_nodes.as_slice().eq(b.scc_nodes.as_slice()), what);
+    debug.assert(a.scc_level.as_slice().eq(b.scc_level.as_slice()), what);
+    debug.assert(a.is_cycle.as_slice().eq(b.is_cycle.as_slice()), what);
+    debug.assert(a.level_start.as_slice().eq(b.level_start.as_slice()), what);
+    debug.assert(a.dag_lo.as_slice().eq(b.dag_lo.as_slice()), what);
+    debug.assert(a.dag_to.as_slice().eq(b.dag_to.as_slice()), what);
+}
+
+fn check_graph(n: usize, lo: &[u32], to: &[u32], what: &str) {
+    let dag = scc_condense.condense(n, lo, to);
+    let want = tarjan_oracle(n, lo, to);
+
+    debug.assert(dag.nodes() == n, what);
+    debug.assert(dag.scc_count() == want.scc_level.len(), what);
+    debug.assert(dag.scc_of.as_slice().eq(want.scc_of.as_slice()), what);
+    debug.assert(dag.scc_level.as_slice().eq(want.scc_level.as_slice()), what);
+    debug.assert(dag.is_cycle.as_slice().eq(want.is_cycle.as_slice()), what);
+
+    // Check CSR of nodes per SCC: total n nodes, ascending within each SCC.
+    let mut seen = col.filled(n, false);
+    for s in 0..dag.scc_count() {
+        let mems = dag.scc(s as% u32);
+        debug.assert(mems.len() >= 1, what);
+        for k in 0..mems.len() {
+            let v = mems[k] as usize;
+            debug.assert(v < n && !seen.as_slice()[v], what);
+            seen.as_mut_slice()[v] = true;
+            debug.assert(dag.scc_of.as_slice()[v] as usize == s, what);
+            if k > 0 { debug.assert(mems[k - 1] < mems[k], what); }
+        }
+    }
+    for v in 0..n {
+        debug.assert(seen.as_slice()[v], what);
+    }
+
+    // Check level ranges partition 0..scc_count() with exact levels.
+    let lc = dag.level_count();
+    if n == 0 {
+        debug.assert(lc == 0, what);
+    } else {
+        debug.assert(lc >= 1, what);
+        let mut prev_hi: u32 = 0;
+        for l in 0..lc {
+            let (a, b) = dag.level_range(l);
+            debug.assert(a == prev_hi && a < b, what);
+            for s in a as usize..b as usize {
+                debug.assert(dag.scc_level.as_slice()[s] as usize == l, what);
+            }
+            prev_hi = b;
+        }
+        debug.assert(prev_hi as usize == dag.scc_count(), what);
+    }
+
+    // Check condensed DAG edges: strictly sorted, deduplicated, strictly decreasing level.
+    let mut got_pairs = vec.Vec::<u64>.new();
+    for a in 0..dag.scc_count() {
+        let succs = dag.succ(a as% u32);
+        for k in 0..succs.len() {
+            let b = succs[k];
+            debug.assert((b as usize) < dag.scc_count() && (b as usize) != a, what);
+            debug.assert(dag.scc_level.as_slice()[a] > dag.scc_level.as_slice()[b as usize], what);
+            if k > 0 { debug.assert(succs[k - 1] < b, what); }
+            got_pairs.push(search.pair(a as% u32, b));
+        }
+    }
+    debug.assert(got_pairs.as_slice().eq(want.dag_pairs.as_slice()), what);
+
+    // Edge-order invariance: reversing every node's outgoing adjacency slice gives identical bytes.
+    let rev_to = reverse_adj(n, lo, to);
+    let dag_rev = scc_condense.condense(n, lo, rev_to.as_slice());
+    check_dag_same(&dag, &dag_rev, what);
+}
+
+test fn empty_and_singletons() {
+    let e = [0u32; 0];
+    let dag0 = scc_condense.condense(0, &[0u32], &e);
+    debug.assert(dag0.nodes() == 0 && dag0.scc_count() == 0 && dag0.level_count() == 0, "empty");
+    debug.assert(dag0.scc_start.as_slice().eq(&[0u32]) && dag0.level_start.as_slice().eq(&[0u32]) && dag0.dag_lo.as_slice().eq(&[0u32]), "empty CSRs");
+
+    // Isolated singleton.
+    check_graph(1, &[0u32, 0], &e, "isolated singleton");
+    let d1 = scc_condense.condense(1, &[0u32, 0], &e);
+    debug.assert(!d1.is_cycle.as_slice()[0] && d1.scc_level.as_slice()[0] == 0, "isolated singleton flags");
+
+    // Singleton with single and duplicate self-loops.
+    check_graph(1, &[0u32, 1], &[0u32], "self-loop singleton");
+    let d1s = scc_condense.condense(1, &[0u32, 2], &[0u32, 0]);
+    debug.assert(d1s.scc_count() == 1 && d1s.is_cycle.as_slice()[0] && d1s.dag_to.len() == 0, "multi self-loop singleton");
+    check_graph(1, &[0u32, 2], &[0u32, 0], "dup self-loop");
+}
+
+test fn self_loops_and_mutual_cycles() {
+    // 0 -> 1, 1 -> 1 (self-loop), 1 -> 2.
+    let (lo1, to1) = build_csr(3, &[0u32, 1, 1], &[1u32, 1, 2]);
+    check_graph(3, lo1.as_slice(), to1.as_slice(), "self-loop in middle");
+    let d1 = scc_condense.condense(3, lo1.as_slice(), to1.as_slice());
+    debug.assert(d1.scc_count() == 3, "3 SCCs");
+    debug.assert(d1.scc_of.as_slice().eq(&[2u32, 1, 0]), "sink 2 -> middle 1 -> entry 0");
+    debug.assert(d1.is_cycle.as_slice().eq(&[false, true, false]), "only node 1 is a cycle");
+
+    // Entry tail -> 2-cycle <-> exit tail: 0 -> {1 <-> 2} -> 3.
+    let (lo2, to2) = build_csr(4, &[0u32, 1, 2, 2], &[1u32, 2, 1, 3]);
+    check_graph(4, lo2.as_slice(), to2.as_slice(), "cycle with tails");
+    let d2 = scc_condense.condense(4, lo2.as_slice(), to2.as_slice());
+    debug.assert(d2.scc_count() == 3 && d2.level_count() == 3, "cycle with tails levels");
+    debug.assert(d2.scc(1).eq(&[1u32, 2]) && d2.is_cycle.as_slice()[1], "mutual 2-cycle");
+
+    // Chain of cycles separated by singletons: {0<->1} -> 2 -> {3<->4} -> 5 -> {6<->7}.
+    let (lo3, to3) = build_csr(
+        8,
+        &[0u32, 1, 1, 2, 3, 4, 4, 5, 6, 7],
+        &[1u32, 0, 2, 3, 4, 3, 5, 6, 7, 6],
+    );
+    check_graph(8, lo3.as_slice(), to3.as_slice(), "chain of cycles with bridges");
+
+    // Overlapping figure-8 cycle: 0 -> 1 -> 2 -> 0 and 2 -> 3 -> 4 -> 2.
+    let (lo4, to4) = build_csr(5, &[0u32, 1, 2, 2, 3, 4], &[1u32, 2, 0, 3, 4, 2]);
+    check_graph(5, lo4.as_slice(), to4.as_slice(), "figure-8 merged cycle");
+    let d4 = scc_condense.condense(5, lo4.as_slice(), to4.as_slice());
+    debug.assert(d4.scc_count() == 1 && d4.is_cycle.as_slice()[0] && d4.scc(0).eq(&[0u32, 1, 2, 3, 4]), "figure-8 one SCC");
+}
+
+test fn complex_diamonds() {
+    // Asymmetric diamond: 0 -> 1 -> 2 -> 4 and 0 -> 3 -> 4.
+    let (lo1, to1) = build_csr(5, &[0u32, 0, 1, 2, 3], &[1u32, 3, 2, 4, 4]);
+    check_graph(5, lo1.as_slice(), to1.as_slice(), "asymmetric diamond");
+    let d1 = scc_condense.condense(5, lo1.as_slice(), to1.as_slice());
+    // Levels: {4}=0, {2,3}=1, {1}=2, {0}=3.
+    debug.assert(d1.level_count() == 4, "4 levels");
+    debug.assert(d1.scc_of.as_slice()[4] == 0 && d1.scc_level.as_slice()[0] == 0, "sink 4 level 0");
+    debug.assert(d1.scc_of.as_slice()[0] == 4 && d1.scc_level.as_slice()[4] == 3, "root 0 level 3");
+
+    // Diamond of SCCs with duplicate cross-SCC edges:
+    // A={0,1}, B={2,3}, C={4,5}, D={6,7}; A->{B,C}, B->D, C->D, with duplicate A->B and C->D edges.
+    let (lo2, to2) = build_csr(
+        8,
+        &[0u32, 1, 0, 1, 1, 2, 3, 2, 4, 5, 4, 5, 6, 7],
+        &[1u32, 0, 2, 2, 4, 3, 2, 6, 5, 4, 6, 7, 7, 6],
+    );
+    check_graph(8, lo2.as_slice(), to2.as_slice(), "diamond of SCCs with dup edges");
+    let d2 = scc_condense.condense(8, lo2.as_slice(), to2.as_slice());
+    debug.assert(d2.scc_count() == 4 && d2.level_count() == 3, "4 SCCs in 3 levels");
+    debug.assert(d2.dag_to.len() == 4, "deduplicated to 4 diamond edges");
+}
+
+test fn disconnected_components() {
+    // Disconnected mix: isolated nodes {8}, {9}, interleaved 3-cycles {0,3,6} and {1,4,7}, and 2->5 DAG.
+    let (lo, to) = build_csr(
+        10,
+        &[0u32, 3, 6, 1, 4, 7, 2],
+        &[3u32, 6, 0, 4, 7, 1, 5],
+    );
+    check_graph(10, lo.as_slice(), to.as_slice(), "disconnected interleaved components");
+    let d = scc_condense.condense(10, lo.as_slice(), to.as_slice());
+    debug.assert(d.scc_count() == 6 && d.level_count() == 2, "6 SCCs, 2 levels");
+    // Level 0 SCCs sorted by min_node: {0,3,6}, {1,4,7}, {5}, {8}, {9}; level 1: {2}.
+    debug.assert(d.scc(0).eq(&[0u32, 3, 6]), "first interleaved cycle");
+    debug.assert(d.scc(1).eq(&[1u32, 4, 7]), "second interleaved cycle");
+    debug.assert(d.scc(5).eq(&[2u32]), "level 1 node 2");
+}
+
+test fn random_graphs() {
+    let mut r = test_util.Rng.new(99991);
+    for k in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[k];
+        if n == 0 {
+            check_graph(0, &[0u32], &[0u32; 0], "random n=0");
+            continue;
+        }
+        // Test sparse, medium, and dense cyclic regimes.
+        let densities = [1u64, 2, 5];
+        for d in 0..densities.len() {
+            let m = n * (densities[d] as usize);
+            let mut frm = vec.Vec::<u32>.with_capacity(m);
+            let mut dst = vec.Vec::<u32>.with_capacity(m);
+            for _ in 0..m {
+                frm.push(r.below(n as u64) as% u32);
+                dst.push(r.below(n as u64) as% u32);
+            }
+            let (lo, to) = build_csr(n, frm.as_slice(), dst.as_slice());
+            check_graph(n, lo.as_slice(), to.as_slice(), "random graph");
+        }
+    }
+}
