@@ -276,14 +276,14 @@ impl ScopeTable {
             raw_keys.push(search.pair(rs[i], rm[i]));
         }
 
-        // Canonical total order: `(scope, sym, vis_lo, vis_hi, file, off, decl)`.
-        let mut p = sort.sort_perm(raw.decl.as_slice());
+        // Canonical total order: `(scope, sym, vis_lo, file, off, decl, vis_hi)`.
+        let mut p = sort.sort_perm(raw.vis_hi.as_slice());
+        let k_decl = perm.gather(raw.decl.as_slice(), p.as_slice());
+        p = perm.gather(p.as_slice(), sort.sort_perm(k_decl.as_slice()).as_slice());
         let k_off = perm.gather(raw.off.as_slice(), p.as_slice());
         p = perm.gather(p.as_slice(), sort.sort_perm(k_off.as_slice()).as_slice());
         let k_file = perm.gather(raw.file.as_slice(), p.as_slice());
         p = perm.gather(p.as_slice(), sort.sort_perm(k_file.as_slice()).as_slice());
-        let k_hi = perm.gather(raw.vis_hi.as_slice(), p.as_slice());
-        p = perm.gather(p.as_slice(), sort.sort_perm(k_hi.as_slice()).as_slice());
         let k_lo = perm.gather(raw.vis_lo.as_slice(), p.as_slice());
         p = perm.gather(p.as_slice(), sort.sort_perm(k_lo.as_slice()).as_slice());
         let k_ks = perm.gather(raw_keys.as_slice(), p.as_slice());

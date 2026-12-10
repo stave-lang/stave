@@ -6,8 +6,9 @@ import ptypeck;
 import std.debug;
 import std.vec;
 
-fn assert_resolve_eq(a: &presolve.ResolveResult, b: &presolve.ResolveResult, what: &str) {
-    debug.assert(a.jump_rounds == b.jump_rounds && a.walk_rounds == b.walk_rounds, what);
+fn assert_resolve_eq(a: &presolve.ResolveResult, b: &presolve.ResolveResult, same_batch: bool, what: &str) {
+    debug.assert(a.jump_rounds == b.jump_rounds, what);
+    if same_batch { debug.assert(a.walk_rounds == b.walk_rounds, what); }
     debug.assert(a.decl.as_slice().eq(b.decl.as_slice()), what);
     debug.assert(a.ambig.as_slice().eq(b.ambig.as_slice()), what);
     debug.assert(a.diags.code.as_slice().eq(b.diags.code.as_slice()), what);
@@ -128,11 +129,14 @@ test fn presolve_deep_chain_pointer_jumping_and_cycle_guard() {
 
     let r1 = presolve.resolve_chunked(&sc, &dc, &qs, 1, 1);
     let r2 = presolve.resolve_chunked(&sc, &dc, &qs, 7, 4);
+    let r2b = presolve.resolve_chunked(&sc, &dc, &qs, 3, 4);
     let r3 = presolve.resolve_chunked(&sc, &dc, &qs, 64, 16);
     debug.assert(r1.decl.as_slice().eq(&[9195u32, 9040, 9120, 9000, presolve.NONE]), "deep chain resolutions");
     debug.assert(r1.jump_rounds >= 7, "pointer jumping takes log2(200) rounds");
-    assert_resolve_eq(&r1, &r2, "deep chain batch 1 vs 4");
-    assert_resolve_eq(&r1, &r3, "deep chain batch 1 vs 16");
+    debug.assert(r1.walk_rounds == 4 && r2.walk_rounds == 1 && r3.walk_rounds == 1, "walk rounds scale with batch_steps");
+    assert_resolve_eq(&r1, &r2, false, "deep chain batch 1 vs 4");
+    assert_resolve_eq(&r1, &r3, false, "deep chain batch 1 vs 16");
+    assert_resolve_eq(&r2, &r2b, true, "deep chain same batch across chunk split");
 
     // Malformed cycle in parent pointers must terminate without infinite loop.
     let mut cyc = presolve.ScopeTree.new();
@@ -226,14 +230,32 @@ test fn presolve_determinism_across_splits_and_shuffles() {
 
     let base = presolve.resolve_chunked(&sc, &dc, &qs, 1, 1);
     let rev_res = presolve.resolve_chunked(&sc, &dc_rev, &qs, 5, 3);
-    assert_resolve_eq(&base, &rev_res, "reversed RawDecls order invariant");
+    assert_resolve_eq(&base, &rev_res, false, "reversed RawDecls order invariant");
+
+    let same_b = presolve.resolve_chunked(&sc, &dc, &qs, 11, 1);
+    assert_resolve_eq(&base, &same_b, true, "same batch chunk split invariance");
 
     let chunks = [2usize, 3, 7, 17, 1000];
     let batches = [2usize, 5, 4, 16, 64];
     for idx_c in 0..chunks.len() {
         let got = presolve.resolve_chunked(&sc, &dc, &qs, chunks[idx_c], batches[idx_c]);
-        assert_resolve_eq(&base, &got, "chunk/batch split invariance");
+        assert_resolve_eq(&base, &got, false, "chunk/batch split invariance");
     }
+}
+
+test fn presolve_dup_prefers_location_over_vis_hi() {
+    let mut sc = presolve.ScopeTree.new();
+    let s0 = sc.add(presolve.NONE);
+    let mut dc = presolve.RawDecls.new();
+    dc.push_range(s0, 77, 800, 10, 20, 1, 50);
+    dc.push_range(s0, 77, 801, 10, 90, 0, 30);
+    let mut qs = presolve.Queries.new();
+    qs.push_at(s0, 77, 15, 2, 10);
+    let res = presolve.resolve(&sc, &dc, &qs);
+    debug.assert(res.decl.as_slice().eq(&[801u32]), "earlier file/off wins over smaller vis_hi");
+    debug.assert(res.ambig.as_slice().eq(&[true]), "duplicate marked ambiguous");
+    debug.assert(res.diags.code.as_slice().eq(&[presolve.DIAG_DUPLICATE]), "single E0105");
+    debug.assert(res.diags.file.as_slice().eq(&[1u32]) && res.diags.off.as_slice().eq(&[50u32]) && res.diags.extra.as_slice().eq(&[801u32]), "E0105 reports later decl pointing to 801");
 }
 
 test fn ptypeck_depth_bucketing_and_literal_propagation() {
@@ -494,4 +516,99 @@ test fn ptypeck_determinism_across_chunk_splits() {
         let got = ptypeck.check_chunked(&ast, &mut env_s, splits[s]);
         assert_typeck_eq(&base, &got, "ptypeck chunk split determinism");
     }
+}
+
+test fn ptypeck_deep_if_ref_lit_convergence_without_locals() {
+    let mut env = ptypeck.TypeTable.new();
+    let mut bd = ptypeck.ExprBuilder.new();
+    let base_lit = bd.push_node(ptypeck.NK_INT_LIT, 0, env.t_u32, 0, &[0u32; 0], 0, 1);
+    let mut cur = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[base_lit], 0, 2);
+
+    let mut lits = vec.Vec::<u32>.new();
+    for lvl in 0..6usize {
+        let cond = bd.push_node(ptypeck.NK_BOOL_LIT, 0, 0, 0, &[0u32; 0], 0, (10 + lvl * 10) as% u32);
+        let arm_lit = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, (12 + lvl * 10) as% u32);
+        lits.push(arm_lit);
+        let mut arm_ref = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[arm_lit], 0, (13 + lvl * 10) as% u32);
+        for _ in 0..lvl {
+            arm_ref = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[arm_ref], 0, (14 + lvl * 10) as% u32);
+        }
+        let sel = bd.push_node(ptypeck.NK_IF, 0, 0, 0, &[cond, arm_ref, cur], 0, (15 + lvl * 10) as% u32);
+        cur = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[sel], 0, (16 + lvl * 10) as% u32);
+    }
+
+    let ast = bd.finish();
+    let res = ptypeck.check(&ast, &mut env);
+    debug.assert(res.diags.len() == 0 && res.rounds > 4, "deep nested if+&lit converges past nl+4");
+    for j in 0..lits.len() {
+        debug.assert(res.node_ty.as_slice()[lits.as_slice()[j] as usize] == env.t_u32, "nested literal inferred as u32");
+    }
+    let mut want_cur = env.mk_ref(false, env.t_u32);
+    for _ in 0..6usize {
+        want_cur = env.mk_ref(false, want_cur);
+    }
+    debug.assert(res.node_ty.as_slice()[cur as usize] == want_cur, "root ref depth matches");
+}
+
+test fn ptypeck_edge_diagnostics_if_shift_match_unary_compound() {
+    let mut env = ptypeck.TypeTable.new();
+    let mut bd = ptypeck.ExprBuilder.new();
+    let cond_ok = bd.add_local_slot(env.t_bool);
+    let slot_ret = bd.add_local_slot(ptypeck.NONE);
+
+    // 1. if c then 1 else true -> E0201 on `1` (off 10), no E0202
+    let c1 = bd.push_node(ptypeck.NK_LOCAL, 0, cond_ok, 0, &[0u32; 0], 0, 6);
+    let i1 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 10);
+    let b_t = bd.push_node(ptypeck.NK_BOOL_LIT, 0, 0, 0, &[0u32; 0], 0, 12);
+    let if_bad = bd.push_node(ptypeck.NK_IF, 0, 0, 0, &[c1, i1, b_t], 0, 5);
+    let s1 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[if_bad], 0, 5);
+
+    // 2. 1 << 2.0 -> E0202 on `1` (off 20) + E0201 on `2.0` (off 24)
+    let sh_l = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 20);
+    let sh_r = bd.push_node(ptypeck.NK_FLOAT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 24);
+    let sh_op = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_SHL, 0, 0, &[sh_l, sh_r], 0, 22);
+    let s2 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[sh_op], 0, 20);
+
+    // 3. match c { true => 1, false => 2.0 } -> E0201 on `2.0` (off 35)
+    let c2 = bd.push_node(ptypeck.NK_LOCAL, 0, cond_ok, 0, &[0u32; 0], 0, 29);
+    let m1 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 30);
+    let m2 = bd.push_node(ptypeck.NK_FLOAT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 35);
+    let m_bad = bd.push_node(ptypeck.NK_MATCH, ptypeck.MATCH_VALUE, 0, 0, &[c2, m1, m2], 0, 28);
+    let s3 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[m_bad], 0, 28);
+
+    // 4. ~1.0 -> E0201 on `1.0` (off 40), no E0202
+    let bn_lit = bd.push_node(ptypeck.NK_FLOAT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 40);
+    let bn_op = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_BIT_NOT, 0, 0, &[bn_lit], 0, 39);
+    let s4 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[bn_op], 0, 39);
+
+    // 5. (1 + 2) == 3.0 -> ONE E0201 on `3.0` (off 58), no E0202 on `1` or `2`
+    let cl1 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 50);
+    let cl2 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 54);
+    let cadd = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_ADD, 0, 0, &[cl1, cl2], 0, 52);
+    let cr3 = bd.push_node(ptypeck.NK_FLOAT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 58);
+    let ceq = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_CMP_EQ, 0, 0, &[cadd, cr3], 0, 56);
+    let s5 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[ceq], 0, 50);
+
+    // 6. [1 + 2, 3.0] -> ONE E0201 on `3.0` (off 78), no E0202 on `1` or `2`
+    let al1 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 70);
+    let al2 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 74);
+    let aadd = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_ADD, 0, 0, &[al1, al2], 0, 72);
+    let ar3 = bd.push_node(ptypeck.NK_FLOAT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 78);
+    let arr = bd.push_node(ptypeck.NK_ARRAY, ptypeck.ARR_LIST, 0, 0, &[aadd, ar3], 0, 69);
+    let s6 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[arr], 0, 69);
+
+    // 7. Valid return-arm coercion: let ok_ret: u32 = if c then 1 else return; -> 0 errors
+    let c3 = bd.push_node(ptypeck.NK_LOCAL, 0, cond_ok, 0, &[0u32; 0], 0, 91);
+    let r_lit = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 92);
+    let r_div = bd.push_node(ptypeck.NK_RETURN, 0, env.t_unit, 0, &[0u32; 0], 0, 95);
+    let r_if = bd.push_node(ptypeck.NK_IF, 0, 0, 0, &[c3, r_lit, r_div], 0, 90);
+    let s7 = bd.push_node(ptypeck.NK_LET, 0, slot_ret, env.t_u32, &[r_if], 0, 88);
+
+    let _blk = bd.push_node(ptypeck.NK_BLOCK, 0, 0, 0, &[s1, s2, s3, s4, s5, s6, s7], 0, 0);
+    let ast = bd.finish();
+    let res = ptypeck.check(&ast, &mut env);
+
+    debug.assert(res.local_ty.as_slice()[slot_ret as usize] == env.t_u32, "if literal + return converges to u32");
+    debug.assert(res.diags.off.as_slice().eq(&[10u32, 20, 24, 35, 40, 58, 78]), "edge diag offsets exact");
+    debug.assert(res.diags.code.as_slice().eq(&[ptypeck.DIAG_MISMATCH, ptypeck.DIAG_LIT_NO_CONTEXT, ptypeck.DIAG_MISMATCH, ptypeck.DIAG_MISMATCH, ptypeck.DIAG_MISMATCH, ptypeck.DIAG_MISMATCH, ptypeck.DIAG_MISMATCH]), "edge diag codes exact");
 }

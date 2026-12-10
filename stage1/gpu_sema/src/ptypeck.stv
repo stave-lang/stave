@@ -530,6 +530,7 @@ impl ExprBuilder {
         for j in 0..kids.len() {
             let k = kids[j] as usize;
             debug.assert(k < (id as usize), "ptypeck: children must precede parent in postorder");
+            debug.assert(ps[k] == NONE, "ptypeck: child node cannot belong to multiple parents");
             ps[k] = id;
         }
         return id;
@@ -593,15 +594,19 @@ pub struct TypeDiag {
 }
 
 impl TypeDiag {
-    pub fn new() -> TypeDiag {
+    pub fn with_cap(cap: usize) -> TypeDiag {
         return TypeDiag.{
-            code: vec.Vec::<u16>.new(),
-            file: vec.Vec::<u32>.new(),
-            off: vec.Vec::<u32>.new(),
-            node: vec.Vec::<u32>.new(),
-            expected: vec.Vec::<u32>.new(),
-            found: vec.Vec::<u32>.new(),
+            code: vec.Vec::<u16>.with_capacity(cap),
+            file: vec.Vec::<u32>.with_capacity(cap),
+            off: vec.Vec::<u32>.with_capacity(cap),
+            node: vec.Vec::<u32>.with_capacity(cap),
+            expected: vec.Vec::<u32>.with_capacity(cap),
+            found: vec.Vec::<u32>.with_capacity(cap),
         };
+    }
+
+    pub fn new() -> TypeDiag {
+        return TypeDiag.with_cap(0);
     }
 
     pub fn len(&self) -> usize {
@@ -804,7 +809,7 @@ fn top_down_node(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32], h
             if env.is_concrete(lt) { push_hint(env, hint, changed, ks[1], lt); }
             if is_lit_ty(cur_ty) {
                 push_top_lit(top_lit, ks[0], my_rep);
-                push_top_lit(top_lit, ks[1], my_rep);
+                if rt == LIT_INT { push_top_lit(top_lit, ks[1], my_rep); }
             }
             return;
         }
@@ -1005,6 +1010,7 @@ fn eval_bottom_up_node(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U
             if lt == ERR { return (ERR, NONE); }
             if lt == UNK { return (UNK, NONE); }
             if !binop_accepts(env, op, lt) { return (ERR, NONE); }
+            if !binop_accepts(env, op, rt) { return (ERR, NONE); }
             if env.is_concrete(lt) {
                 return (if rt == ERR then ERR else if rt == UNK then UNK else if coerce_ok(env, rt, lt) then lt else ERR, NONE);
             }
@@ -1155,7 +1161,13 @@ fn record_diag(d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32]
     d_fnd[k].store(found);
 }
 
-fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32], hint: &[atomic.U32], top_lit: &[atomic.U32], d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32]) {
+fn suppress_lit_node(lit_rep: &[atomic.U32], top_lit: &[atomic.U32], child: u32) {
+    top_lit[child as usize].store(NONE);
+    let rep = lit_rep[child as usize].load();
+    if rep != NONE { top_lit[rep as usize].store(NONE); }
+}
+
+fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32], hint: &[atomic.U32], lit_rep: &[atomic.U32], top_lit: &[atomic.U32], d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32]) {
     let k = ast.kind.as_slice()[i];
     let op = ast.op.as_slice()[i];
     let e0 = ast.extra0.as_slice()[i];
@@ -1187,7 +1199,7 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
             record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, env.t_bool, ct);
         } else if op == OP_NEG && env.is_concrete(ct) && !env.is_numeric(ct) {
             record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, NONE, ct);
-        } else if op == OP_BIT_NOT && env.is_concrete(ct) && !env.is_int(ct) {
+        } else if op == OP_BIT_NOT && (env.is_concrete(ct) || is_lit_ty(ct)) && !env.is_int(ct) && ct != LIT_INT {
             record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, NONE, ct);
         }
         return;
@@ -1200,9 +1212,9 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
             if !coerce_ok(env, rt, env.t_bool) { record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, env.t_bool, rt); }
             return;
         }
-        let l_bad = env.is_concrete(lt) && !binop_accepts(env, op, lt);
+        let l_bad = (env.is_concrete(lt) || is_lit_ty(lt)) && !binop_accepts(env, op, lt);
         if l_bad { record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, NONE, lt); }
-        let r_bad = env.is_concrete(rt) && !binop_accepts(env, op, rt);
+        let r_bad = (env.is_concrete(rt) || is_lit_ty(rt)) && !binop_accepts(env, op, rt);
         if r_bad {
             record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, NONE, rt);
         } else if !l_bad {
@@ -1212,7 +1224,7 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
                 record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, rt, lt);
             } else if is_lit_ty(lt) && is_lit_ty(rt) && lt != rt && !(op >= OP_SHL && op <= OP_WRAP_SHL) {
                 record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, lt, rt);
-                top_lit[ks[0] as usize].store(NONE);
+                suppress_lit_node(lit_rep, top_lit, ks[0]);
             }
         }
         return;
@@ -1224,9 +1236,11 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
         let et = nty[ks[2] as usize].load();
         if env.is_concrete(tt) && tt != env.t_never && !coerce_ok(env, et, tt) {
             record_diag(d_code, d_exp, d_fnd, ks[2], DIAG_MISMATCH, tt, et);
+        } else if is_lit_ty(tt) && env.is_concrete(et) && et != env.t_never && !lit_matches_type(env, tt, et) {
+            record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, et, tt);
         } else if is_lit_ty(tt) && is_lit_ty(et) && tt != et {
             record_diag(d_code, d_exp, d_fnd, ks[2], DIAG_MISMATCH, tt, et);
-            top_lit[ks[1] as usize].store(NONE);
+            suppress_lit_node(lit_rep, top_lit, ks[1]);
         }
         return;
     }
@@ -1241,6 +1255,25 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
             for j in 1..ks.len() {
                 let at = nty[ks[j] as usize].load();
                 if !coerce_ok(env, at, target) { record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, target, at); }
+            }
+        } else {
+            let mut first_lit = NONE;
+            let mut conflict = false;
+            for j in 1..ks.len() {
+                let at = nty[ks[j] as usize].load();
+                if is_lit_ty(at) {
+                    if first_lit == NONE {
+                        first_lit = at;
+                    } else if at != first_lit {
+                        record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, first_lit, at);
+                        conflict = true;
+                    }
+                }
+            }
+            if conflict {
+                for j in 1..ks.len() {
+                    if nty[ks[j] as usize].load() == first_lit { suppress_lit_node(lit_rep, top_lit, ks[j]); }
+                }
             }
         }
         return;
@@ -1290,11 +1323,17 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
             } else {
                 let first_t = nty[ks[0] as usize].load();
                 if is_lit_ty(first_t) {
+                    let mut conflict = false;
                     for j in 1..ks.len() {
                         let et = nty[ks[j] as usize].load();
                         if is_lit_ty(et) && et != first_t {
                             record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, first_t, et);
-                            top_lit[ks[0] as usize].store(NONE);
+                            conflict = true;
+                        }
+                    }
+                    if conflict {
+                        for j in 0..ks.len() {
+                            if nty[ks[j] as usize].load() == first_t { suppress_lit_node(lit_rep, top_lit, ks[j]); }
                         }
                     }
                 }
@@ -1409,14 +1448,14 @@ fn emit_self_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32],
     }
 }
 
-fn run_diag_passes(env: &TypeTable, ast: &ExprAst, ch: usize, nty: &[atomic.U32], hint: &[atomic.U32], top_lit: &[atomic.U32], d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32]) {
+fn run_diag_passes(env: &TypeTable, ast: &ExprAst, ch: usize, nty: &[atomic.U32], hint: &[atomic.U32], lit_rep: &[atomic.U32], top_lit: &[atomic.U32], d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32]) {
     let n = ast.len();
     let nc_all = (n - 1) / ch + 1;
     thread.par_for(0, nc_all, fn(c: usize) {
         let lo = c * ch;
         let hi = if n - lo < ch then n else lo + ch;
         for i in lo..hi {
-            emit_child_diags(env, ast, i, nty, hint, top_lit, d_code, d_exp, d_fnd);
+            emit_child_diags(env, ast, i, nty, hint, lit_rep, top_lit, d_code, d_exp, d_fnd);
         }
     });
     thread.par_for(0, nc_all, fn(c: usize) {
@@ -1542,7 +1581,7 @@ pub fn check_chunked(ast: &ExprAst, env: &mut TypeTable, chunk_size: usize) -> C
         }
     }
 
-    let max_rounds = nl + 4;
+    let max_rounds = buckets.num_buckets() + nl + 4;
     let mut rounds: u32 = 0;
     for _ in 0..max_rounds {
         rounds = rounds + 1;
@@ -1621,7 +1660,7 @@ pub fn check_chunked(ast: &ExprAst, env: &mut TypeTable, chunk_size: usize) -> C
 
     let dummy = atomic.U32.new(0);
     run_top_down(&*env, ast, &buckets, ch, nty.as_slice(), hint.as_slice(), lit_rep.as_slice(), top_lit.as_slice(), &dummy);
-    run_diag_passes(&*env, ast, ch, nty.as_slice(), hint.as_slice(), top_lit.as_slice(), d_code.as_slice(), d_exp.as_slice(), d_fnd.as_slice());
+    run_diag_passes(&*env, ast, ch, nty.as_slice(), hint.as_slice(), lit_rep.as_slice(), top_lit.as_slice(), d_code.as_slice(), d_exp.as_slice(), d_fnd.as_slice());
 
     let mut out_ty = vec.Vec::<u32>.with_capacity(n);
     let mut has_diag = vec.Vec::<bool>.with_capacity(n);
