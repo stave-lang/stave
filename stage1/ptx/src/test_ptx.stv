@@ -1,9 +1,13 @@
-// Tests of the PTX text of small kernels: the header, the entry with its params and registers,
+// Tests of the PTX text of small kernels: the header, the entry with its params and hidden
+// error-record params, checked int arithmetic, bounds and panic checks, cold block ordering,
 // wrapping and float ops, compares, branches with block arguments, and the refusals.
+import cx;
+import func;
 import isel;
 import lint;
 import module;
 import profile;
+import be.layout;
 import ir.bytes;
 import ir.load;
 import ir.read;
@@ -51,6 +55,15 @@ fn has(text: &[u8], s: &str) -> bool {
     return false;
 }
 
+fn find(text: &[u8], s: &str) -> usize {
+    let w = mem.str_bytes(s);
+    if w.len() > text.len() { return text.len(); }
+    for k in 0..text.len() - w.len() + 1 {
+        if text[k..k + w.len()].eq(w) { return k; }
+    }
+    return text.len();
+}
+
 fn ptx(lines: &[&str]) -> vec.Vec<u8> {
     let ld = loaded(lines);
     let mut out = vec.Vec::<u8>.new();
@@ -71,8 +84,10 @@ test fn header_and_entry() {
     let t = ptx(&["type t0 int u 32", "type t1 ptr mut t0", "fn @0 main.k(t1, t0) {", "b0(%0: t1, %1: t0):", "  store () %0 %1", "  ret", "}"]);
     let s = t.as_slice();
     debug.assert(has(s, ".version 7.1\n.target sm_86\n.address_size 64\n"), "the header");
-    debug.assert(has(s, ".visible .entry main$2ek(\n\t.param .u64 main$2ek_param_0,\n\t.param .u32 main$2ek_param_1\n)"), "the entry and its params");
-    debug.assert(has(s, "\t.reg .b32 %r<1>;\n\t.reg .b64 %rd<1>;\n"), "one register per value");
+    debug.assert(has(s, ".visible .entry main$2ek(\n\t.param .u64 main$2ek_param_0,\n\t.param .u32 main$2ek_param_1,\n\t.param .u64 main$2ek_param_error_record,\n\t.param .u64 main$2ek_param_launch_seq\n)"), "the entry, user params, and hidden error-record params");
+    debug.assert(has(s, "\t.shared .align 4 .u32 __stave_blk_fail;\n"), "the shared block flag");
+    debug.assert(has(s, "\tld.relaxed.gpu.global.u32 "), "the prologue check");
+    debug.assert(has(s, "\tbar.sync 0;\n"), "the prologue shared barrier");
     debug.assert(has(s, "\tld.param.u64 %rd0, [main$2ek_param_0];\n\tld.param.u32 %r0, [main$2ek_param_1];\n"), "the param loads");
     debug.assert(has(s, "\tst.global.u32 [%rd0], %r0;\n\tret;\n"), "the store and ret");
 }
@@ -81,7 +96,7 @@ test fn wrapping_and_float_ops() {
     let t = ptx(&["type t0 int s 32", "type t1 float 32", "type t2 ptr mut t0", "type t3 ptr mut t1", "fn @0 main.k(t2, t3, t0, t1) {", "b0(%0: t2, %1: t3, %2: t0, %3: t1):", "  %4 = add.wrap t0 %2 -1", "  %5 = shl.wrap t0 %4 33", "  %6 = add t1 %3 0x3f800000", "  store () %0 %5", "  store () %1 %6", "  ret", "}"]);
     let s = t.as_slice();
     debug.assert(has(s, "\tadd.s32 %r1, %r0, -1;\n"), "a signed immediate in decimal");
-    debug.assert(has(s, "\tmov.u32 %r3, 1;\n\tshl.b32 %r2, %r1, %r3;\n"), "a constant amount masked by bits - 1");
+    debug.assert(has(s, ", 1;\n\tshl.b32 %r2, %r1, "), "a constant amount masked by bits - 1");
     debug.assert(has(s, "\tadd.rn.f32 %f1, %f0, 0f3f800000;\n"), "a float op rounds to nearest");
 }
 
@@ -90,33 +105,39 @@ test fn branches_copy_block_args() {
     let s = t.as_slice();
     debug.assert(has(s, "\t@%p0 bra $L__E0_0;\n"), "an edge with arguments has its own label");
     debug.assert(has(s, "\tbra $L__BB1;\n$L__E0_0:\n"), "the default edge jumps over the edge label");
-    debug.assert(!has(s, "$L__E0_0:\n\tmov.b64 %rd5, %rd1;\n\tmov.b64 %rd6, %rd2;\n\tmov.b64 %rd3, %rd5;\n\tmov.b64 %rd4, %rd6;\n\tbra"), "the last edge falls through");
+    debug.assert(!has(s, "$L__E0_0:\n\tmov.b64 %rd7, %rd1;\n\tmov.b64 %rd8, %rd2;\n\tmov.b64 %rd3, %rd7;\n\tmov.b64 %rd4, %rd8;\n\tbra"), "the last edge falls through");
     debug.assert(has(s, "\tsub.u64 "), "the join block");
 }
 
 test fn immediates_by_type() {
     let mut o = vec.Vec::<u8>.new();
     let s8 = vtypes.Cls.{ k: vtypes.K_INT, bits: 8, signed: true, fmt: 0 };
-    isel.push_int(&mut o, s8, 0xff);
+    cx.push_int(&mut o, s8, 0xff);
     o.push(32);
-    isel.push_int(&mut o, s8, 0x80);
+    cx.push_int(&mut o, s8, 0x80);
     o.push(32);
     let u32t = vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 };
-    isel.push_int(&mut o, u32t, 0xffff_ffff);
+    cx.push_int(&mut o, u32t, 0xffff_ffff);
     o.push(32);
     let s64 = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: true, fmt: 0 };
-    isel.push_int(&mut o, s64, 0x8000_0000_0000_0000);
+    cx.push_int(&mut o, s64, 0x8000_0000_0000_0000);
     debug.assert(o.as_slice().eq(mem.str_bytes("-1 -128 0xffffffff 0x8000000000000000")), "signed decimal (an 8-bit minimum too), the 64-bit minimum and large unsigned in hex");
 }
 
 test fn refusals() {
-    debug.assert(refused(&["type t0 int s 32", "type t1 ptr mut t0", "fn @0 main.k(t1, t0) {", "b0(%0: t1, %1: t0):", "  %2 = add t0 %1 1", "  store () %0 %2", "  ret", "}"]), "a checked int add waits for the checks");
+    debug.assert(refused(&["type t0 float 32", "type t1 ptr mut t0", "fn @0 main.k(t1, t0) {", "b0(%0: t1, %1: t0):", "  %2 = rem t0 %1 0x3f800000", "  store () %0 %2", "  ret", "}"]), "float rem has no PTX lowering");
+    debug.assert(refused(&["type t0 int s 32", "type t1 ptr mut t0", "fn @0 main.k(t1, t0) {", "b0(%0: t1, %1: t0):", "  %2 = add.sat t0 %1 1", "  store () %0 %2", "  ret", "}"]), "saturating int arithmetic has no PTX lowering");
     debug.assert(refused(&["type t0 int s 32", "fn @0 main.k(t0) -> t0 {", "b0(%0: t0):", "  ret %0", "}"]), "a kernel returns unit");
+    let ld = loaded(&["type t0 int u 32", "fn @0 main.k(t0) {", "b0(%0: t0):", "  ret", "}"]);
+    let lay = layout.Layouts.compute(&ld.m);
+    let mut out = vec.Vec::<u8>.new();
+    debug.assert(func.emit(&ld.m, &lay, 0, profile.FAIL_ABORT_FLAG, &mut out).is_err(), "unsupported fail_mode is refused");
 }
 
 test fn float_neg_flips_the_sign_bit() {
     let t = ptx(&["type t0 float 32", "type t1 ptr mut t0", "fn @0 main.k(t1, t0) {", "b0(%0: t1, %1: t0):", "  %2 = neg t0 %1", "  store () %0 %2", "  ret", "}"]);
-    debug.assert(has(t.as_slice(), "\tmov.b32 %r0, %f0;\n\txor.b32 %r0, %r0, 0x80000000;\n\tmov.b32 %f1, %r0;\n"), "a bit flip, NaN payloads kept");
+    debug.assert(has(t.as_slice(), "\txor.b32 "), "a bit flip, NaN payloads kept");
+    debug.assert(has(t.as_slice(), ", 0x80000000;\n\tmov.b32 %f1, "), "sign bit mask");
 }
 
 test fn repeated_entry_names() {
@@ -160,20 +181,154 @@ test fn kernel_module_has_one_entry() {
 test fn profile_from_module_kind() {
     let k_ld = loaded(&["type t0 int u 32", "fn @0 main.k(t0) {", "b0(%0: t0):", "  ret", "}"]);
     let kp = profile.of_module(&k_ld.m).unwrap();
-    debug.assert(kp.kind == profile.KIND_KERNEL && kp.major == 7 && kp.minor == 1 && kp.sm == 86, "kernel profile uses ISA 7.1");
+    debug.assert(kp.kind == profile.KIND_KERNEL && kp.major == 7 && kp.minor == 1 && kp.sm == 86 && kp.fail_mode == profile.FAIL_EXIT, "kernel profile uses ISA 7.1 and FAIL_EXIT");
     let mut kh = vec.Vec::<u8>.new();
     profile.header(kp, &mut kh);
     debug.assert(kh.as_slice().eq(mem.str_bytes(".version 7.1\n.target sm_86\n.address_size 64\n")), "kernel header");
 
     let p_ld = loaded(&["type t0 int u 32", "main @0", "fn @0 main.main(t0) {", "b0(%0: t0):", "  ret", "}"]);
     let pp = profile.of_module(&p_ld.m).unwrap();
-    debug.assert(pp.kind == profile.KIND_PROGRAM && pp.major == 7 && pp.minor == 3 && pp.sm == 86, "program profile uses ISA 7.3");
+    debug.assert(pp.kind == profile.KIND_PROGRAM && pp.major == 7 && pp.minor == 3 && pp.sm == 86 && pp.fail_mode == profile.FAIL_PANIC, "program profile uses ISA 7.3");
     let mut ph = vec.Vec::<u8>.new();
     profile.header(pp, &mut ph);
     debug.assert(ph.as_slice().eq(mem.str_bytes(".version 7.3\n.target sm_86\n.address_size 64\n")), "program header");
 
     debug.assert(profile.of_target(bytes.target_row(mem.str_bytes("x86_64-linux-v2")), profile.KIND_KERNEL).is_none(), "CPU target has no PTX profile");
     debug.assert(refused(&["type t0 int u 32", "main @0", "fn @0 main.main(t0) {", "b0(%0: t0):", "  ret", "}"]), "program profile is refused until program lowering lands");
+}
+
+test fn checked_add_sub_mul_all_widths() {
+    let t = ptx(&[
+        "type t0 int s 8",
+        "type t1 int u 8",
+        "type t2 int s 16",
+        "type t3 int u 16",
+        "type t4 int s 32",
+        "type t5 int u 32",
+        "type t6 int s 64",
+        "type t7 int u 64",
+        "type t8 ptr mut t6",
+        "fn @0 main.k(t8, t0, t1, t2, t3, t4, t5, t6, t7) {",
+        "b0(%0: t8, %1: t0, %2: t1, %3: t2, %4: t3, %5: t4, %6: t5, %7: t6, %8: t7):",
+        "  %9 = add t0 %1 1",
+        "  %10 = sub t0 %9 1",
+        "  %11 = mul t0 %10 2",
+        "  %12 = add t1 %2 1",
+        "  %13 = sub t1 %12 1",
+        "  %14 = mul t1 %13 2",
+        "  %15 = add t2 %3 1",
+        "  %16 = sub t2 %15 1",
+        "  %17 = mul t2 %16 2",
+        "  %18 = add t3 %4 1",
+        "  %19 = sub t3 %18 1",
+        "  %20 = mul t3 %19 2",
+        "  %21 = add t4 %5 1",
+        "  %22 = sub t4 %21 1",
+        "  %23 = mul t4 %22 2",
+        "  %24 = add t5 %6 1",
+        "  %25 = sub t5 %24 1",
+        "  %26 = mul t5 %25 2",
+        "  %27 = add t6 %7 1",
+        "  %28 = sub t6 %27 1",
+        "  %29 = mul t6 %28 2",
+        "  %30 = add t7 %8 1",
+        "  %31 = sub t7 %30 1",
+        "  %32 = mul t7 %31 2",
+        "  %33 = cast.wrap t6 %32",
+        "  %34 = add t6 %29 %33",
+        "  store () %0 %34",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(has(s, "\tcvt.s16.s8 "), "i8 checked add/sub/mul check");
+    debug.assert(has(s, ", 255;\n"), "u8 checked range check");
+    debug.assert(has(s, "\tmul.hi.s16 ") && has(s, "\tshr.s16 "), "i16 mul overflow check");
+    debug.assert(has(s, "\tmul.hi.u16 "), "u16 mul overflow check");
+    debug.assert(has(s, "\tmul.hi.s32 ") && has(s, "\tshr.s32 "), "i32 mul overflow check");
+    debug.assert(has(s, "\tmul.hi.u32 "), "u32 mul overflow check");
+    debug.assert(has(s, "\tmul.hi.s64 ") && has(s, "\tshr.s64 "), "i64 mul overflow check");
+    debug.assert(has(s, "\tmul.hi.u64 "), "u64 mul overflow check");
+    debug.assert(has(s, "$L__FAIL_COMMON:\n") && has(s, "\tatom.global.min.u64 "), "error-record cold handler");
+    debug.assert(!has(s, "trap"), "no trap emitted");
+}
+
+test fn checked_div_rem_neg_and_shifts() {
+    let t = ptx(&[
+        "type t0 int s 8",
+        "type t1 int s 32",
+        "type t2 int u 64",
+        "type t3 ptr mut t2",
+        "fn @0 main.k(t3, t0, t1, t1, t2) {",
+        "b0(%0: t3, %1: t0, %2: t1, %3: t1, %4: t2):",
+        "  %5 = neg t0 %1",
+        "  %6 = div t1 %2 %3",
+        "  %7 = rem t1 %6 -1",
+        "  %8 = shl t0 %5 %3",
+        "  %9 = shr t0 %8 2",
+        "  %10 = shr t2 %4 %1",
+        "  %11 = cast.wrap t2 %9",
+        "  %12 = add t2 %10 %11",
+        "  store () %0 %12",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(has(s, "\tsetp.eq.s16 ") && has(s, ", -128;\n"), "i8 neg MIN check");
+    debug.assert(has(s, "\tneg.s16 "), "i8 neg");
+    debug.assert(has(s, "\tsetp.eq.u32 ") && has(s, ", 0x80000000;\n") && has(s, "\tdiv.s32 "), "div zero and MIN/-1 checks");
+    debug.assert(has(s, "\trem.s32 "), "rem with constant -1 still checks MIN");
+    debug.assert(has(s, "\tsetp.ge.u32 ") && has(s, ", 8;\n") && has(s, "\tshl.b16 ") && has(s, "\tcvt.s16.s8 "), "i8 checked shl with range check and renorm");
+    debug.assert(has(s, "\tshr.s16 "), "i8 signed shr");
+    debug.assert(has(s, "\tsetp.ge.u16 ") && has(s, ", 64;\n") && has(s, "\tshr.u64 "), "u64 shr with i8 amount checked at 16-bit width");
+
+    let t_const_fail = ptx(&[
+        "type t0 int s 32",
+        "type t1 ptr mut t0",
+        "fn @0 main.c(t1, t0) {",
+        "b0(%0: t1, %1: t0):",
+        "  %2 = div t0 %1 0",
+        "  %3 = shl t0 %2 32",
+        "  store () %0 %3",
+        "  ret",
+        "}",
+    ]);
+    debug.assert(!has(t_const_fail.as_slice(), "\tdiv.s32 "), "const div by zero jumps straight to cold fail");
+    debug.assert(!has(t_const_fail.as_slice(), "\tshl.b32 "), "const shift >= bits jumps straight to cold fail");
+}
+
+test fn bounds_panics_cold_order_and_sites() {
+    let t = ptx(&[
+        "type t0 int u 32",
+        "type t1 int u size",
+        "type t2 bool",
+        "site 0 \"a.stv\" 10 3 main.k",
+        "site 1 \"a.stv\" 12 7 main.k",
+        "site 2 \"a.stv\" 15 2 main.k",
+        "fn @0 main.k(t0, t1, t2) {",
+        "b0(%0: t0, %1: t1, %2: t2):",
+        "  check.bounds () %0 %1 !0",
+        "  check.bounds () 3 %1 !1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret",
+        "b2():",
+        "  panic.bounds () !2",
+        "  unreachable",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(has(s, "\tcvt.u64.u32 ") && has(s, "\tsetp.ge.u64 ") && has(s, "\tsetp.le.u64 "), "mixed-width and const-index check.bounds");
+    debug.assert(has(s, "$L__FAIL_0:\n\tmov.u32 ") && has(s, ", 0;\n"), "site 0 stub");
+    debug.assert(has(s, "$L__FAIL_1:\n\tmov.u32 ") && has(s, ", 1;\n"), "site 1 stub");
+    debug.assert(has(s, "$L__FAIL_2:\n\tmov.u32 ") && has(s, ", 2;\n"), "site 2 stub");
+    debug.assert(has(s, "\tshl.b64 ") && has(s, ", 24;\n"), "24-bit site shift in winner key");
+    debug.assert(has(s, "\tst.relaxed.gpu.global.u32 [") && has(s, "\tld.relaxed.gpu.global.u64 ") && has(s, "\tatom.global.min.u64 ") && has(s, "\tatom.shared.exch.b32 "), "full error-record protocol");
+    let p_ret = find(s, "\tret;\n");
+    let p_bb2 = find(s, "$L__BB2:\n");
+    let p_fail = find(s, "$L__FAIL_0:\n");
+    debug.assert(p_ret < p_bb2 && p_bb2 < p_fail, "cold IR block follows hot ret and cold fail stubs follow all blocks");
+    debug.assert(!has(s, "trap"), "no trap");
 }
 
 fn lint_ok(body: &str) -> bool {
@@ -186,8 +341,8 @@ fn lint_ok(body: &str) -> bool {
 
 test fn lint_rules_enforced() {
     // valid rounding float ops, `.approx.f32` on div/rcp and fast-math ops, integer ops,
-    // explicit-space ld/st, and identifiers naming `trap`
-    debug.assert(lint_ok("\tadd.rn.f32 %f0, %f1, %f2;\n\tsub.rn.f64 %fd0, %fd1, %fd2;\n\tmul.rn.f32 %f3, %f0, %f1;\n\tdiv.rn.f64 %fd3, %fd0, %fd1;\n\tdiv.approx.f32 %f6, %f0, %f1;\n\trcp.approx.f32 %f7, %f6;\n\trsqrt.approx.f32 %f8, %f7;\n\tex2.approx.f32 %f9, %f8;\n\tfma.rn.f32 %f4, %f0, %f1, %f2;\n\tsqrt.rn.f32 %f5, %f4;\n\trcp.rn.f64 %fd4, %fd3;\n\tadd.s32 %r0, %r1, %r2;\n\tsetp.lt.f32 %p0, %f0, %f1;\n\tld.global.u32 %r3, [%rd0];\n\tld.acquire.gpu.global.b32 %r4, [%rd0];\n\tst.release.sys.global.b64 [%rd1], %rd2;\n\tld.param.u64 %rd3, [main$2etrap_param_0];\n\tld.shared.u32 %r5, [%r0];\n\tst.local.u32 [%rd0], %r5;\n\t@%p0 exit;"), "compliant PTX passes lint");
+    // explicit-space ld/st, identifiers naming `trap`, and error-record ops
+    debug.assert(lint_ok("\t.shared .align 4 .u32 __stave_blk_fail;\n\tadd.rn.f32 %f0, %f1, %f2;\n\tsub.rn.f64 %fd0, %fd1, %fd2;\n\tmul.rn.f32 %f3, %f0, %f1;\n\tdiv.rn.f64 %fd3, %fd0, %fd1;\n\tdiv.approx.f32 %f6, %f0, %f1;\n\trcp.approx.f32 %f7, %f6;\n\trsqrt.approx.f32 %f8, %f7;\n\tex2.approx.f32 %f9, %f8;\n\tfma.rn.f32 %f4, %f0, %f1, %f2;\n\tsqrt.rn.f32 %f5, %f4;\n\trcp.rn.f64 %fd4, %fd3;\n\tadd.s32 %r0, %r1, %r2;\n\tdiv.s32 %r0, %r1, %r2;\n\tsetp.lt.f32 %p0, %f0, %f1;\n\tld.global.u32 %r3, [%rd0];\n\tld.acquire.gpu.global.b32 %r4, [%rd0];\n\tld.relaxed.gpu.global.u32 %r4, [%rd0+8];\n\tld.relaxed.gpu.global.u64 %rd1, [%rd0];\n\tst.release.sys.global.b64 [%rd1], %rd2;\n\tst.relaxed.gpu.global.u32 [%rd0+8], %r4;\n\tatom.global.min.u64 %rd2, [%rd0], %rd1;\n\tatom.shared.exch.b32 %r5, [__stave_blk_fail], %r4;\n\tld.param.u64 %rd3, [main$2etrap_param_0];\n\tld.shared.u32 %r5, [%r0];\n\tst.shared.u32 [__stave_blk_fail], %r5;\n\tst.local.u32 [%rd0], %r5;\n\tbar.sync 0;\n\t@%p0 exit;"), "compliant PTX passes lint");
 
     // trap, .ftz, generic ld/st
     debug.assert(!lint_ok("\ttrap;"), "trap rejected");

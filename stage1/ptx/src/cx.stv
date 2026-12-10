@@ -1,0 +1,245 @@
+// Shared PTX emission context, register/operand formatting, and error-record state for one fn.
+import regs;
+import be.layout;
+import ir.bytes;
+import ir.model;
+import ir.vtypes;
+import std.idx;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+
+pub view struct Cx {
+    pub m: &model.Module,
+    pub l: &layout.Layouts,
+    pub f: usize,
+    pub vlo: usize,
+    pub clo: usize,
+    pub r: regs.Regs,
+    pub out: vec.Vec<u8>,
+    // The first refusal, empty while there is none.
+    pub err: vec.Vec<u8>,
+    pub fail_mode: u8,
+    // Virtual registers for the error-record pointer, 32-bit launch sequence, and winning site id.
+    pub err_rec: u32,
+    pub seq_reg: u32,
+    pub site_reg: u32,
+    // Deduplicated site ids for cold failure stubs emitted at the end of the entry.
+    pub fail_sites: vec.Vec<u32>,
+}
+
+impl Cx {
+    pub fn fail(&mut self, what: &str) {
+        if self.err.len() == 0 { bytes.push_str(&mut self.err, what); }
+    }
+
+    pub fn failed(&self) -> bool {
+        return self.err.len() > 0;
+    }
+
+    pub fn vty(&self, v: u32) -> u32 {
+        return self.m.val_ty.as_slice()[self.vlo + v as usize];
+    }
+
+    // The type of operand row o: a value's type, NONE for a constant (typed by its context).
+    pub fn oty(&self, o: usize) -> u32 {
+        if self.m.opnd_kind.as_slice()[o] == model.O_VALUE { return self.vty(self.m.opnd_id.as_slice()[o]); }
+        return NONE;
+    }
+
+    // Constant operand row o as (kind, hi, lo); kind 255 for no constant.
+    pub fn konst_i128(&self, o: usize) -> (u8, u64, u64) {
+        if self.m.opnd_kind.as_slice()[o] != model.O_CONST { return (255, 0, 0); }
+        let c = self.clo + self.m.opnd_id.as_slice()[o] as usize;
+        let k = self.m.const_kind.as_slice()[c];
+        let b = self.m.const_bits.as_slice()[c];
+        if k == model.C_INT {
+            let w = b as usize;
+            return (k, self.m.wide.hi.as_slice()[w], self.m.wide.lo.as_slice()[w]);
+        }
+        return (k, 0, b);
+    }
+
+    // Constant operand row o: its kind (`model.C_*`) and low 64 bits; kind 255 for no constant.
+    pub fn konst(&self, o: usize) -> (u8, u64) {
+        let (k, _, lo) = self.konst_i128(o);
+        return (k, lo);
+    }
+
+    pub fn emit_reg(&mut self, c: u8, n: u32) {
+        regs.push_reg(&mut self.out, c, n);
+    }
+
+    pub fn emit_val(&mut self, v: u32) {
+        let c = self.r.cls.as_slice()[v as usize];
+        let n = self.r.num.as_slice()[v as usize];
+        regs.push_reg(&mut self.out, c, n);
+    }
+
+    pub fn op(&mut self, s: &str) {
+        self.out.push(9);
+        bytes.push_str(&mut self.out, s);
+    }
+
+    pub fn sep(&mut self) {
+        bytes.push_str(&mut self.out, ", ");
+    }
+
+    pub fn end(&mut self) {
+        bytes.push_str(&mut self.out, ";\n");
+    }
+
+    // Operand row o as a source of an instruction on values of class c: a register or an
+    // immediate. Bool constants never reach here (`pred_of`).
+    pub fn emit_opnd(&mut self, o: usize, c: vtypes.Cls) {
+        let kind = self.m.opnd_kind.as_slice()[o];
+        if kind == model.O_VALUE {
+            self.emit_val(self.m.opnd_id.as_slice()[o]);
+            return;
+        }
+        let (k, b) = self.konst(o);
+        if k == model.C_INT {
+            push_int(&mut self.out, c, b);
+        } else if k == model.C_F32 {
+            bytes.push_str(&mut self.out, "0f");
+            bytes.push_hex(&mut self.out, b, 8);
+        } else if k == model.C_F64 {
+            bytes.push_str(&mut self.out, "0d");
+            bytes.push_hex(&mut self.out, b, 16);
+        } else {
+            self.fail("operand: no PTX form for this constant or operand kind");
+            bytes.push_str(&mut self.out, "0");
+        }
+    }
+
+    // A register of class rc holding operand row o (a constant is moved into a scratch one).
+    pub fn reg_of(&mut self, o: usize, c: vtypes.Cls, rc: u8) -> u32 {
+        if self.m.opnd_kind.as_slice()[o] == model.O_VALUE {
+            return self.r.num.as_slice()[self.m.opnd_id.as_slice()[o] as usize];
+        }
+        if rc == regs.PRED { return self.pred_of(o); }
+        let n = self.r.fresh(rc);
+        self.op("mov");
+        bytes.push_str(&mut self.out, regs.reg_type(rc));
+        self.out.push(32);
+        self.emit_reg(rc, n);
+        self.sep();
+        self.emit_opnd(o, c);
+        self.end();
+        return n;
+    }
+
+    // The `.pred` register of bool operand row o; a constant is set by a compare of an
+    // immediate in a scratch register.
+    pub fn pred_of(&mut self, o: usize) -> u32 {
+        if self.m.opnd_kind.as_slice()[o] == model.O_VALUE {
+            return self.r.num.as_slice()[self.m.opnd_id.as_slice()[o] as usize];
+        }
+        let (k, b) = self.konst(o);
+        if k != model.C_INT { self.fail("bool operand: not a value or an int constant"); }
+        let t = self.r.fresh(regs.B32);
+        let p = self.r.fresh(regs.PRED);
+        self.op("mov.u32 ");
+        self.emit_reg(regs.B32, t);
+        self.sep();
+        bytes.push_u64(&mut self.out, b & 1);
+        self.end();
+        self.op("setp.ne.u32 ");
+        self.emit_reg(regs.PRED, p);
+        self.sep();
+        self.emit_reg(regs.B32, t);
+        bytes.push_str(&mut self.out, ", 0");
+        self.end();
+        return p;
+    }
+
+    // Brings an 8-bit int result in register (B16, n) back to its 16-bit extended form.
+    pub fn renorm(&mut self, c: vtypes.Cls, n: u32) {
+        if c.k != vtypes.K_INT || c.bits != 8 { return; }
+        if c.signed {
+            self.op("cvt.s16.s8 ");
+        } else {
+            self.op("and.b16 ");
+        }
+        self.emit_reg(regs.B16, n);
+        self.sep();
+        self.emit_reg(regs.B16, n);
+        if !c.signed { bytes.push_str(&mut self.out, ", 255"); }
+        self.end();
+    }
+}
+
+// The PTX name of fn f: its path with every byte outside `[A-Za-z0-9_]` written `$` and two hex
+// digits, so distinct paths stay distinct.
+pub fn push_name(m: &model.Module, f: usize, out: &mut vec.Vec<u8>) {
+    let p = m.fn_path.row(f);
+    for k in 0..p.len() {
+        let b = p[k];
+        if bytes.is_alpha(b) || bytes.is_digit(b) || b == 95 {
+            out.push(b);
+        } else {
+            out.push(36);
+            bytes.push_hex(out, b as u64, 2);
+        }
+    }
+}
+
+// Int immediate bits b for an op on class c: signed types in decimal with their sign, unsigned
+// ones in decimal below 2^31 and in hex above; the bits are cut to the type's width first. A
+// minimum too large for a negative decimal literal is written in hex.
+pub fn push_int(out: &mut vec.Vec<u8>, c: vtypes.Cls, b: u64) {
+    let bits = if c.k == vtypes.K_INT then c.bits else if c.k == vtypes.K_PTR then 64u32 else 32u32;
+    let v = if bits == 64 then b else b & ((1u64 << (bits as u64)) - 1);
+    // an 8-bit int computes in 16 bits, where its minimum is an ordinary negative number
+    if c.signed && bits == 8 && (v & 0x80) != 0 {
+        out.push(45);
+        bytes.push_u64(out, 256 - v);
+        return;
+    }
+    let top = 1u64 << ((bits - 1) as u64);
+    if c.signed && (v & top) != 0 {
+        let mag = if bits == 64 then 0u64 -% v else (1u64 << (bits as u64)) - v;
+        if mag == top {
+            bytes.push_str(out, "0x");
+            bytes.push_hex(out, v, (bits / 4) as usize);
+            return;
+        }
+        out.push(45);
+        bytes.push_u64(out, mag);
+        return;
+    }
+    if v < 0x8000_0000 {
+        bytes.push_u64(out, v);
+        return;
+    }
+    bytes.push_str(out, "0x");
+    bytes.push_hex(out, v, (bits / 4) as usize);
+}
+
+// The arithmetic type suffix of class c (`.s32`, `.u16`, `.f64`, ...); an 8-bit int computes in
+// 16 bits.
+pub fn push_arith(out: &mut vec.Vec<u8>, c: vtypes.Cls) {
+    if c.k == vtypes.K_FLOAT {
+        bytes.push_str(out, if c.fmt == vtypes.F32 then ".f32" else ".f64");
+        return;
+    }
+    if c.k == vtypes.K_INT {
+        bytes.push_str(out, if c.signed then ".s" else ".u");
+        bytes.push_u32(out, if c.bits < 16 then 16u32 else c.bits);
+        return;
+    }
+    bytes.push_str(out, if c.k == vtypes.K_PTR then ".u64" else ".u32");
+}
+
+// The memory type suffix of class c: an 8-bit int and a bool are one byte.
+pub fn push_mem(out: &mut vec.Vec<u8>, c: vtypes.Cls) {
+    if c.k == vtypes.K_INT && c.bits == 8 {
+        bytes.push_str(out, if c.signed then ".s8" else ".u8");
+        return;
+    }
+    if c.k == vtypes.K_BOOL {
+        bytes.push_str(out, ".u8");
+        return;
+    }
+    push_arith(out, c);
+}

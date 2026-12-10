@@ -7,15 +7,39 @@
 	.param .u64 main$2eints_param_1,
 	.param .s32 main$2eints_param_2,
 	.param .u8 main$2eints_param_3,
-	.param .u64 main$2eints_param_4
+	.param .u64 main$2eints_param_4,
+	.param .u64 main$2eints_param_error_record,
+	.param .u64 main$2eints_param_launch_seq
 )
 {
-	.reg .pred %p<3>;
+	.reg .pred %p<5>;
 	.reg .b16 %rs<5>;
-	.reg .b32 %r<13>;
-	.reg .b64 %rd<6>;
+	.reg .b32 %r<17>;
+	.reg .b64 %rd<8>;
 	.reg .f64 %fd<1>;
+	.shared .align 4 .u32 __stave_blk_fail;
 
+	ld.param.u64 %rd6, [main$2eints_param_error_record];
+	ld.param.u64 %rd7, [main$2eints_param_launch_seq];
+	cvt.u32.u64 %r11, %rd7;
+	setp.eq.u64 %p2, %rd6, 0;
+	@%p2 bra $L__PROLOGUE_SHM;
+	ld.relaxed.gpu.global.u32 %r12, [%rd6+8];
+	setp.eq.u32 %p2, %r12, 0xffffffff;
+	@%p2 bra $L__PROLOGUE_SHM;
+	setp.eq.u32 %p2, %r12, %r11;
+	@%p2 bra $L__PROLOGUE_SHM;
+	exit;
+$L__PROLOGUE_SHM:
+	mov.u32 %r13, %tid.x;
+	mov.u32 %r14, %tid.y;
+	or.b32 %r13, %r13, %r14;
+	mov.u32 %r14, %tid.z;
+	or.b32 %r13, %r13, %r14;
+	setp.eq.u32 %p3, %r13, 0;
+	mov.b32 %r14, 0;
+	@%p3 st.shared.u32 [__stave_blk_fail], %r14;
+	bar.sync 0;
 	ld.param.u64 %rd0, [main$2eints_param_0];
 	ld.param.u64 %rd1, [main$2eints_param_1];
 	ld.param.s32 %r0, [main$2eints_param_2];
@@ -24,13 +48,13 @@
 $L__BB0:
 	mul.lo.s32 %r1, %r0, 7;
 	sub.s32 %r2, %r1, 0x80000000;
-	and.b32 %r11, %r0, 31;
-	shl.b32 %r3, %r2, %r11;
+	and.b32 %r15, %r0, 31;
+	shl.b32 %r3, %r2, %r15;
 	xor.b32 %r4, %r3, -1;
 	add.u16 %rs1, %rs0, 200;
 	and.b16 %rs1, %rs1, 255;
-	mov.u32 %r12, 3;
-	shl.b16 %rs2, %rs1, %r12;
+	mov.u32 %r16, 3;
+	shl.b16 %rs2, %rs1, %r16;
 	and.b16 %rs2, %rs2, 255;
 	not.b16 %rs3, %rs2;
 	and.b16 %rs3, %rs3, 255;
@@ -48,10 +72,10 @@ $L__BB0:
 	mov.b64 %rd5, %rd4;
 	st.global.s64 [%rd1], %rd5;
 	st.global.f64 [%rd2], %fd0;
-	setp.eq.s32 %p2, %r8, 0;
-	@%p2 bra $L__BB1;
-	setp.eq.s32 %p2, %r8, 3;
-	@%p2 bra $L__E0_1;
+	setp.eq.s32 %p4, %r8, 0;
+	@%p4 bra $L__BB1;
+	setp.eq.s32 %p4, %r8, 3;
+	@%p4 bra $L__E0_1;
 	mov.b32 %r10, %r7;
 	bra $L__BB3;
 $L__E0_1:
