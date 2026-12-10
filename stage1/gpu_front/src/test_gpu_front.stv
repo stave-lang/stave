@@ -103,7 +103,7 @@ fn assert_syn_case(t: &pparse.Tables, d: &plex.Dfa, text: &str, code: u16, case_
     let opts = pparse.default_opts();
     let po = pparse.parse_with(t, src, &lx, opts);
     debug.assert(po.file_state == pparse.FILE_OK, "expected FILE_OK for item diagnostic");
-    debug.assert(has_diag(&po, code, case_id), "expected matching syntax diagnostic");
+    debug.assert(po.diags.len() == 1 && has_diag(&po, code, case_id), "expected exact syntax diagnostic");
 }
 
 test fn test_plex_determinism_all_forms() {
@@ -305,6 +305,8 @@ test fn test_pparse_item_recovery_and_syn_diags() {
     assert_syn_case(&t, &d, "fn bad_bang() -> ! {}", 27, pparse.CASE_RET);
     assert_syn_case(&t, &d, "fn bad_impl(x: impl Copy) {}", 28, pparse.CASE_NONE);
     assert_syn_case(&t, &d, "fn bad_ret_fn() -> fn() needs(avx2) {}", 30, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "fn cast_then_err(x: u32) { let a = x as Vec<u32>; let b = ; }", 4, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "fn nested_cast_then_err(x: u32) { let a = x as Vec<Vec<u32>>; let b = ; }", 4, pparse.CASE_NONE);
 
     // Pre-item tokens and late imports produce item-level diagnostics without crashing valid items.
     let late = mem.str_bytes("orphan = 1;\nfn valid() {}\nimport std.mem;\n");

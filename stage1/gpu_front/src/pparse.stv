@@ -55,6 +55,7 @@ pub const CASE_RET: u8 = 7;
 pub const CASE_DYN: u8 = 8;
 
 const W: usize = tables.NTERM;
+const W_U32: u32 = tables.NTERM as% u32;
 const EOF: u32 = tables.T_EOF as u32;
 const NT_BIT: u32 = 0x8000;
 const NT_MASK: u32 = 0x7fff;
@@ -106,6 +107,10 @@ pub fn no_fail() -> Fail {
     };
 }
 
+// Diagnostic record emitted by `pparse`. For E0016 CASE_MISMATCHED, `role_start`/`role_len`
+// hold the byte start and byte length (`1` or `2`) of the opening delimiter; for E0030,
+// `role_start` holds the `fn` token start and `role_len` holds `tok_end[close_tok]` (matching
+// `diag_syn`'s closing end offset anchor).
 pub struct SynDiag {
     pub code: u16,
     pub case_id: u8,
@@ -233,7 +238,7 @@ pub struct Tables {
 }
 
 fn cell_prod(table: &[i16], split_first: &[u32], nt: usize, c: u32) -> i32 {
-    if c >= (W as u32) { return -1; }
+    if c >= W_U32 { return -1; }
     let p = table[nt * W + (c as usize)];
     if p >= 0 { return p as i32; }
     let f = split_first[c as usize];
@@ -280,7 +285,7 @@ fn simulate(t: &Tables, m: &mut Sim, nt: u32, c: u32) -> Option<u32> {
             continue;
         }
         if sym & NT_BIT == 0 {
-            if sym == c || (c < (W as u32) && sf[c as usize] == sym) { return Option.Some(e); }
+            if sym == c || (c < W_U32 && sf[c as usize] == sym) { return Option.Some(e); }
             return Option.None;
         }
         let y = sym & NT_MASK;
@@ -834,7 +839,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
                 continue;
             }
             first_nt = false;
-            let mi = if e & (F_CAST | F_D2) != 0 || cur >= (W as u32) then SLOW else mcell[nt * W + (cur as usize)];
+            let mi = if e & (F_CAST | F_D2) != 0 || cur >= W_U32 then SLOW else mcell[nt * W + (cur as usize)];
             if mi == EPS { continue; }
             if mi != SLOW {
                 let mk = mi as usize;
@@ -938,6 +943,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
         let ts = e & SYM_MASK;
         if osp > 0 { op[osp - 4] = op[osp - 4] | OWN; }
         if ts == cur {
+            if e & F_D2 != 0 { let _ = d2.pop(); }
             nterm = nterm + 1;
             i = i + 1;
             last_end = i as% u32;
@@ -945,7 +951,8 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
             shift = 0;
             continue;
         }
-        if cur < (W as u32) && sf[cur as usize] == ts {
+        if cur < W_U32 && sf[cur as usize] == ts {
+            if e & F_D2 != 0 { let _ = d2.pop(); }
             nterm = nterm + 1;
             last_end = (i + 1) as% u32;
             cur = sr[cur as usize];
