@@ -1,5 +1,5 @@
 // Incremental package/file/function fingerprint cache, canonical reverse-dependency CSR,
-// deterministic dirty-closure propagation, package eviction, E1301 device-memory estimator,
+// O((N + E) log N) dirty-closure propagation, package eviction, E1301 device-memory estimator,
 // and E1303/E1304 compiler-selection classifier.
 import protocol;
 import xxh3;
@@ -14,6 +14,8 @@ pub const BASE_SESSION_OVERHEAD: u64 = 16 * 1024 * 1024;
 
 pub const ERR_INVALID_NODE_ID: u8 = 1;
 pub const ERR_BAD_DECL_COUNT: u8 = 2;
+pub const ERR_DUPLICATE_PATH: u8 = 3;
+pub const ERR_DUPLICATE_DECL: u8 = 4;
 
 pub struct CacheError {
     pub kind: u8,
@@ -39,19 +41,44 @@ fn cmp_bytes(a: &[u8], b: &[u8]) -> i32 {
     return 0;
 }
 
-fn clone_str(s: &str) -> string.String {
-    return string.String.from_str(s);
+fn sift_down_u32(xs: &mut [u32], start: usize, end: usize) {
+    let mut root = start;
+    loop {
+        let left = root * 2 + 1;
+        if left >= end { break; }
+        let mut child = left;
+        let right = left + 1;
+        if right < end && xs[child] < xs[right] {
+            child = right;
+        }
+        if xs[root] < xs[child] {
+            let tmp = xs[root];
+            let cv = xs[child];
+            xs[root] = cv;
+            xs[child] = tmp;
+            root = child;
+        } else {
+            break;
+        }
+    }
 }
 
-fn insertion_sort_u32(xs: &mut [u32]) {
-    for i in 1..xs.len() {
-        let key = xs[i];
-        let mut j = i;
-        while j > 0 && xs[j - 1] > key {
-            xs[j] = xs[j - 1];
-            j = j - 1;
-        }
-        xs[j] = key;
+fn sort_u32(xs: &mut [u32]) {
+    let n = xs.len();
+    if n <= 1 { return; }
+    let mut start = n / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down_u32(xs, start, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end = end - 1;
+        let top = xs[0];
+        let back = xs[end];
+        xs[0] = back;
+        xs[end] = top;
+        sift_down_u32(xs, 0, end);
     }
 }
 
@@ -72,7 +99,7 @@ fn dedup_sorted_u32(xs: &mut vec.Vec<u32>) {
 
 pub struct FileRecord {
     pub path: string.String,
-    pub mtime_ns: u64,
+    pub mtime_ns: i64,
     pub size: u64,
     pub hash128: xxh3.Digest128,
 }
@@ -82,6 +109,57 @@ pub struct FileDiff {
     pub modified: vec.Vec<u32>,
     pub added: vec.Vec<u32>,
     pub removed: vec.Vec<string.String>,
+}
+
+fn cmp_file_idx(incoming: &[protocol.PackageFile], ia: u32, ib: u32) -> i32 {
+    let a = &incoming[ia as usize];
+    let b = &incoming[ib as usize];
+    let c = cmp_bytes(a.path.as_bytes(), b.path.as_bytes());
+    if c != 0 { return c; }
+    if ia < ib { return -1; }
+    if ia > ib { return 1; }
+    return 0;
+}
+
+fn sift_down_file(order: &mut [u32], start: usize, end: usize, incoming: &[protocol.PackageFile]) {
+    let mut root = start;
+    loop {
+        let left = root * 2 + 1;
+        if left >= end { break; }
+        let mut child = left;
+        let right = left + 1;
+        if right < end && cmp_file_idx(incoming, order[child], order[right]) < 0 {
+            child = right;
+        }
+        if cmp_file_idx(incoming, order[root], order[child]) < 0 {
+            let tmp = order[root];
+            let cv = order[child];
+            order[root] = cv;
+            order[child] = tmp;
+            root = child;
+        } else {
+            break;
+        }
+    }
+}
+
+fn sort_file_order(order: &mut [u32], incoming: &[protocol.PackageFile]) {
+    let n = order.len();
+    if n <= 1 { return; }
+    let mut start = n / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down_file(order, start, n, incoming);
+    }
+    let mut end = n;
+    while end > 1 {
+        end = end - 1;
+        let top = order[0];
+        let back = order[end];
+        order[0] = back;
+        order[end] = top;
+        sift_down_file(order, 0, end, incoming);
+    }
 }
 
 pub struct FileCache {
@@ -98,11 +176,10 @@ impl FileCache {
     }
 
     pub fn get(&self, path: &str) -> Option<&FileRecord> from self {
-        let idx = self.find_idx(path);
-        return match idx {
-            Option.Some(i) => Option.Some(self.records.get_ref(i)),
-            Option.None => Option.None,
-        };
+        match self.find_idx(path) {
+            Option.Some(i) => { return Option.Some(self.records.get_ref(i)); }
+            Option.None => { return Option.None; }
+        }
     }
 
     fn find_idx(&self, path: &str) -> Option<usize> {
@@ -118,62 +195,56 @@ impl FileCache {
         return Option.None;
     }
 
-    // Diffs `incoming` against stored records by canonical path order and updates the store.
-    // Files whose XXH3-128 hash and byte size match stay `unchanged` (no reread needed).
-    pub fn diff_and_update(&mut self, incoming: &[protocol.FileMeta]) -> FileDiff {
+    // Replaces the cached file snapshot in O(N log N), rejecting duplicate paths before mutation.
+    pub fn diff_and_update(&mut self, incoming: &[protocol.PackageFile]) -> Result<FileDiff, CacheError> {
         let mut order = vec.Vec::<u32>.with_capacity(incoming.len());
         for i in 0..incoming.len() {
             order.push(i as% u32);
         }
-        // Sort incoming indices by path lexicographically for deterministic matching.
-        for i in 1..order.len() {
-            let idx = order.as_slice()[i];
-            let mut j = i;
-            while j > 0 {
-                let prev = order.as_slice()[j - 1];
-                if cmp_bytes(incoming[prev as usize].path.as_bytes(), incoming[idx as usize].path.as_bytes()) <= 0 {
-                    break;
-                }
-                order.as_mut_slice()[j] = prev;
-                j = j - 1;
+        sort_file_order(order.as_mut_slice(), incoming);
+
+        let ord = order.as_slice();
+        for i in 1..ord.len() {
+            let prev = ord[i - 1] as usize;
+            let cur = ord[i] as usize;
+            if cmp_bytes(incoming[prev].path.as_bytes(), incoming[cur].path.as_bytes()) == 0 {
+                return Result.Err(CacheError.{ kind: ERR_DUPLICATE_PATH, node: ord[i] });
             }
-            order.as_mut_slice()[j] = idx;
         }
-        let mut diff = FileDiff.{
-            unchanged: vec.Vec::<u32>.new(),
-            modified: vec.Vec::<u32>.new(),
-            added: vec.Vec::<u32>.new(),
-            removed: vec.Vec::<string.String>.new(),
-        };
+
+        let mut unchanged = vec.Vec::<u32>.new();
+        let mut modified = vec.Vec::<u32>.new();
+        let mut added = vec.Vec::<u32>.new();
+        let mut removed = vec.Vec::<string.String>.new();
         let mut next = vec.Vec::<FileRecord>.with_capacity(incoming.len());
+
         let mut oi: usize = 0;
         let mut ni: usize = 0;
-        let ord = order.as_slice();
         while oi < self.records.len() && ni < ord.len() {
             let old_rec = self.records.get_ref(oi);
-            let in_idx = ord[ni] as usize;
-            let inc = &incoming[in_idx];
+            let idx = ord[ni];
+            let inc = &incoming[idx as usize];
             let c = cmp_bytes(old_rec.path.as_bytes(), inc.path.as_bytes());
             if c < 0 {
-                diff.removed.push(clone_str(old_rec.path.as_str()));
+                removed.push(string.String.from_str(old_rec.path.as_str()));
                 oi = oi + 1;
             } else if c > 0 {
-                diff.added.push(ord[ni]);
+                added.push(idx);
                 next.push(FileRecord.{
-                    path: clone_str(inc.path.as_str()),
+                    path: string.String.from_str(inc.path.as_str()),
                     mtime_ns: inc.mtime_ns,
                     size: inc.size,
                     hash128: inc.hash128,
                 });
                 ni = ni + 1;
             } else {
-                if old_rec.size == inc.size && old_rec.hash128.eq(inc.hash128) {
-                    diff.unchanged.push(ord[ni]);
+                if old_rec.size == inc.size && old_rec.hash128.eq(inc.hash128) && old_rec.mtime_ns == inc.mtime_ns {
+                    unchanged.push(idx);
                 } else {
-                    diff.modified.push(ord[ni]);
+                    modified.push(idx);
                 }
                 next.push(FileRecord.{
-                    path: clone_str(inc.path.as_str()),
+                    path: string.String.from_str(inc.path.as_str()),
                     mtime_ns: inc.mtime_ns,
                     size: inc.size,
                     hash128: inc.hash128,
@@ -183,26 +254,33 @@ impl FileCache {
             }
         }
         while oi < self.records.len() {
-            diff.removed.push(clone_str(self.records.get_ref(oi).path.as_str()));
+            removed.push(string.String.from_str(self.records.get_ref(oi).path.as_str()));
             oi = oi + 1;
         }
         while ni < ord.len() {
-            let inc = &incoming[ord[ni] as usize];
-            diff.added.push(ord[ni]);
+            let idx = ord[ni];
+            let inc = &incoming[idx as usize];
+            added.push(idx);
             next.push(FileRecord.{
-                path: clone_str(inc.path.as_str()),
+                path: string.String.from_str(inc.path.as_str()),
                 mtime_ns: inc.mtime_ns,
                 size: inc.size,
                 hash128: inc.hash128,
             });
             ni = ni + 1;
         }
+
         self.records = next;
-        return diff;
+        return Result.Ok(FileDiff.{
+            unchanged: unchanged,
+            modified: modified,
+            added: added,
+            removed: removed,
+        });
     }
 }
 
-// ---- Declaration fingerprints and reverse-dependency CSR ----
+// ---- Declaration fingerprint store, reverse-dep CSR, and dirty_closure ----
 
 pub struct DeclRecord {
     pub id: u32,
@@ -212,7 +290,6 @@ pub struct DeclRecord {
     pub body_hash: xxh3.Digest128,
 }
 
-// Directed dependency edge: declaration `user` depends on declaration `target`'s signature.
 pub struct DepEdge {
     pub user: u32,
     pub target: u32,
@@ -233,12 +310,11 @@ impl RevDepCsr {
         return RevDepCsr.{ n_decls: 0, rev_off: off, rev_dst: vec.Vec::<u32>.new() };
     }
 
-    // Builds a canonical sorted, deduplicated reverse-dependency CSR from forward `DepEdge`s.
+    // Builds an edge-order-independent reverse dependency CSR in O(N + E log E).
     pub fn build(n_decls: usize, edges: &[DepEdge]) -> Result<RevDepCsr, CacheError> {
         let mut counts = vec.Vec::<u32>.with_capacity(n_decls);
-        for _ in 0..n_decls {
-            counts.push(0);
-        }
+        for _ in 0..n_decls { counts.push(0); }
+
         for i in 0..edges.len() {
             let e = edges[i];
             if (e.user as usize) >= n_decls {
@@ -247,47 +323,49 @@ impl RevDepCsr {
             if (e.target as usize) >= n_decls {
                 return Result.Err(CacheError.{ kind: ERR_INVALID_NODE_ID, node: e.target });
             }
-            let t = e.target as usize;
-            let cur = counts.as_slice()[t];
-            counts.as_mut_slice()[t] = cur + 1;
+            let ti = e.target as usize;
+            counts.as_mut_slice()[ti] = counts.as_slice()[ti] + 1;
         }
-        let mut off = vec.Vec::<u32>.with_capacity(n_decls + 1);
-        let mut sum: u32 = 0;
+
+        let mut raw_off = vec.Vec::<u32>.with_capacity(n_decls + 1);
+        let mut total: u32 = 0;
+        raw_off.push(0);
         for i in 0..n_decls {
-            off.push(sum);
-            sum = sum + counts.as_slice()[i];
+            total = total + counts.as_slice()[i];
+            raw_off.push(total);
         }
-        off.push(sum);
+
         let mut cursor = vec.Vec::<u32>.with_capacity(n_decls);
         for i in 0..n_decls {
-            cursor.push(off.as_slice()[i]);
+            cursor.push(raw_off.as_slice()[i]);
         }
-        let total = sum as usize;
-        let mut raw_dst = vec.Vec::<u32>.with_capacity(total);
-        for _ in 0..total {
-            raw_dst.push(0);
-        }
+
+        let mut raw_dst = vec.Vec::<u32>.with_capacity(total as usize);
+        for _ in 0..(total as usize) { raw_dst.push(0); }
+
         for i in 0..edges.len() {
             let e = edges[i];
-            let t = e.target as usize;
-            let pos = cursor.as_slice()[t] as usize;
+            let ti = e.target as usize;
+            let pos = cursor.as_slice()[ti] as usize;
             raw_dst.as_mut_slice()[pos] = e.user;
-            cursor.as_mut_slice()[t] = (pos + 1) as% u32;
+            cursor.as_mut_slice()[ti] = (pos + 1) as% u32;
         }
-        // Sort and deduplicate each bucket so traversal order never depends on edge insertion.
+
         let mut canon_off = vec.Vec::<u32>.with_capacity(n_decls + 1);
-        let mut canon_dst = vec.Vec::<u32>.with_capacity(total);
-        let raw_s = raw_dst.as_mut_slice();
+        let mut canon_dst = vec.Vec::<u32>.with_capacity(total as usize);
         for i in 0..n_decls {
             canon_off.push(canon_dst.len() as% u32);
-            let s = off.as_slice()[i] as usize;
-            let e = off.as_slice()[i + 1] as usize;
-            if s < e {
-                insertion_sort_u32(&mut raw_s[s..e]);
-                canon_dst.push(raw_s[s]);
-                for k in (s + 1)..e {
-                    if raw_s[k] != raw_s[k - 1] {
-                        canon_dst.push(raw_s[k]);
+            let lo = raw_off.as_slice()[i] as usize;
+            let hi = raw_off.as_slice()[i + 1] as usize;
+            if lo < hi {
+                sort_u32(&mut raw_dst.as_mut_slice()[lo..hi]);
+                let mut prev = raw_dst.as_slice()[lo];
+                canon_dst.push(prev);
+                for k in (lo + 1)..hi {
+                    let cur = raw_dst.as_slice()[k];
+                    if cur != prev {
+                        canon_dst.push(cur);
+                        prev = cur;
                     }
                 }
             }
@@ -297,13 +375,13 @@ impl RevDepCsr {
     }
 
     pub fn dependents(&self, decl_id: u32) -> &[u32] from self {
-        let i = decl_id as usize;
-        if i >= self.n_decls {
+        let idx = decl_id as usize;
+        if idx >= self.n_decls {
             return &self.rev_dst.as_slice()[0..0];
         }
-        let s = self.rev_off.as_slice()[i] as usize;
-        let e = self.rev_off.as_slice()[i + 1] as usize;
-        return &self.rev_dst.as_slice()[s..e];
+        let lo = self.rev_off.as_slice()[idx] as usize;
+        let hi = self.rev_off.as_slice()[idx + 1] as usize;
+        return &self.rev_dst.as_slice()[lo..hi];
     }
 }
 
@@ -313,74 +391,149 @@ pub struct DirtyClosure {
     pub rounds: u32,
 }
 
-// Deterministic invalidation closure: body-only edits dirty only their own node, while
-// signature edits propagate transitively along `csr` in level-synchronous rounds.
+// Computes the deterministic set of invalidated declarations from signature and body edit seeds.
 pub fn dirty_closure(n_decls: usize, csr: &RevDepCsr, sig_seeds: &[u32], body_seeds: &[u32]) -> Result<DirtyClosure, CacheError> {
     if csr.n_decls != n_decls {
         return Result.Err(CacheError.{ kind: ERR_BAD_DECL_COUNT, node: 0 });
     }
-    let mut dirty = vec.Vec::<bool>.with_capacity(n_decls);
-    let mut sig_seen = vec.Vec::<bool>.with_capacity(n_decls);
+    let mut dirty_mark = vec.Vec::<bool>.with_capacity(n_decls);
+    let mut sig_mark = vec.Vec::<bool>.with_capacity(n_decls);
     for _ in 0..n_decls {
-        dirty.push(false);
-        sig_seen.push(false);
+        dirty_mark.push(false);
+        sig_mark.push(false);
     }
+
+    let mut dirty_ids = vec.Vec::<u32>.new();
     for i in 0..body_seeds.len() {
         let id = body_seeds[i];
-        if (id as usize) >= n_decls {
-            return Result.Err(CacheError.{ kind: ERR_INVALID_NODE_ID, node: id });
+        if (id as usize) >= n_decls { return Result.Err(CacheError.{ kind: ERR_INVALID_NODE_ID, node: id }); }
+        if !dirty_mark.as_slice()[id as usize] {
+            dirty_mark.as_mut_slice()[id as usize] = true;
+            dirty_ids.push(id);
         }
-        dirty.as_mut_slice()[id as usize] = true;
     }
+
     let mut frontier = vec.Vec::<u32>.new();
     for i in 0..sig_seeds.len() {
         let id = sig_seeds[i];
-        if (id as usize) >= n_decls {
-            return Result.Err(CacheError.{ kind: ERR_INVALID_NODE_ID, node: id });
-        }
-        dirty.as_mut_slice()[id as usize] = true;
-        if !sig_seen.as_slice()[id as usize] {
-            sig_seen.as_mut_slice()[id as usize] = true;
+        if (id as usize) >= n_decls { return Result.Err(CacheError.{ kind: ERR_INVALID_NODE_ID, node: id }); }
+        if !sig_mark.as_slice()[id as usize] {
+            sig_mark.as_mut_slice()[id as usize] = true;
             frontier.push(id);
+            if !dirty_mark.as_slice()[id as usize] {
+                dirty_mark.as_mut_slice()[id as usize] = true;
+                dirty_ids.push(id);
+            }
         }
     }
-    insertion_sort_u32(frontier.as_mut_slice());
+
+    let mut sig_dirty_ids = vec.Vec::<u32>.new();
     let mut rounds: u32 = 0;
     while !frontier.is_empty() {
         let mut next_wave = vec.Vec::<u32>.new();
         for fi in 0..frontier.len() {
-            let v = frontier.as_slice()[fi];
-            let deps = csr.dependents(v);
+            let cur = frontier.as_slice()[fi];
+            sig_dirty_ids.push(cur);
+            let deps = csr.dependents(cur);
             for di in 0..deps.len() {
                 let u = deps[di];
-                dirty.as_mut_slice()[u as usize] = true;
-                if !sig_seen.as_slice()[u as usize] {
-                    sig_seen.as_mut_slice()[u as usize] = true;
+                if !dirty_mark.as_slice()[u as usize] {
+                    dirty_mark.as_mut_slice()[u as usize] = true;
+                    dirty_ids.push(u);
+                }
+                if !sig_mark.as_slice()[u as usize] {
+                    sig_mark.as_mut_slice()[u as usize] = true;
                     next_wave.push(u);
                 }
             }
         }
         if !next_wave.is_empty() {
             rounds = rounds + 1;
-            insertion_sort_u32(next_wave.as_mut_slice());
-            dedup_sorted_u32(&mut next_wave);
         }
         frontier = next_wave;
     }
-    let mut dirty_ids = vec.Vec::<u32>.new();
-    let mut sig_dirty_ids = vec.Vec::<u32>.new();
-    for i in 0..n_decls {
-        if dirty.as_slice()[i] { dirty_ids.push(i as% u32); }
-        if sig_seen.as_slice()[i] { sig_dirty_ids.push(i as% u32); }
-    }
+
+    sort_u32(dirty_ids.as_mut_slice());
+    sort_u32(sig_dirty_ids.as_mut_slice());
+    dedup_sorted_u32(&mut dirty_ids);
+    dedup_sorted_u32(&mut sig_dirty_ids);
     return Result.Ok(DirtyClosure.{ dirty_ids: dirty_ids, sig_dirty_ids: sig_dirty_ids, rounds: rounds });
 }
 
-// Resident incremental fingerprint store for one session.
+fn cmp_decl_rec(a: &DeclRecord, b: &DeclRecord) -> i32 {
+    if a.file_id < b.file_id { return -1; }
+    if a.file_id > b.file_id { return 1; }
+    return cmp_bytes(a.name.as_bytes(), b.name.as_bytes());
+}
+
+fn cmp_decl_idx(decls: &[DeclRecord], ia: u32, ib: u32) -> i32 {
+    let c = cmp_decl_rec(&decls[ia as usize], &decls[ib as usize]);
+    if c != 0 { return c; }
+    if ia < ib { return -1; }
+    if ia > ib { return 1; }
+    return 0;
+}
+
+fn sift_down_decl(order: &mut [u32], start: usize, end: usize, decls: &[DeclRecord]) {
+    let mut root = start;
+    loop {
+        let left = root * 2 + 1;
+        if left >= end { break; }
+        let mut child = left;
+        let right = left + 1;
+        if right < end && cmp_decl_idx(decls, order[child], order[right]) < 0 {
+            child = right;
+        }
+        if cmp_decl_idx(decls, order[root], order[child]) < 0 {
+            let tmp = order[root];
+            let cv = order[child];
+            order[root] = cv;
+            order[child] = tmp;
+            root = child;
+        } else {
+            break;
+        }
+    }
+}
+
+fn sort_decl_order(order: &mut [u32], decls: &[DeclRecord]) {
+    let n = order.len();
+    if n <= 1 { return; }
+    let mut start = n / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down_decl(order, start, n, decls);
+    }
+    let mut end = n;
+    while end > 1 {
+        end = end - 1;
+        let top = order[0];
+        let back = order[end];
+        order[0] = back;
+        order[end] = top;
+        sift_down_decl(order, 0, end, decls);
+    }
+}
+
+fn find_decl_sorted(decls: &[DeclRecord], sorted_idx: &[u32], file_id: u32, name: &[u8]) -> Option<usize> {
+    let mut lo: usize = 0;
+    let mut hi = sorted_idx.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let idx = sorted_idx[mid] as usize;
+        let d = &decls[idx];
+        let c = if file_id < d.file_id then -1 else if file_id > d.file_id then 1 else cmp_bytes(name, d.name.as_bytes());
+        if c == 0 { return Option.Some(idx); }
+        if c > 0 { lo = mid + 1; } else { hi = mid; }
+    }
+    return Option.None;
+}
+
 pub struct DeclCache {
     pub files: FileCache,
     pub decls: vec.Vec<DeclRecord>,
     pub csr: RevDepCsr,
+    sorted_idx: vec.Vec<u32>,
 }
 
 impl DeclCache {
@@ -389,6 +542,7 @@ impl DeclCache {
             files: FileCache.new(),
             decls: vec.Vec::<DeclRecord>.new(),
             csr: RevDepCsr.empty(),
+            sorted_idx: vec.Vec::<u32>.new(),
         };
     }
 
@@ -396,42 +550,43 @@ impl DeclCache {
         return self.decls.len();
     }
 
-    fn find_old_decl(&self, file_id: u32, name: &str) -> Option<usize> {
-        let nb = mem.str_bytes(name);
-        for i in 0..self.decls.len() {
-            let d = self.decls.get_ref(i);
-            if d.file_id == file_id && d.name.as_bytes().eq(nb) {
-                return Option.Some(i);
-            }
-        }
-        return Option.None;
-    }
-
-    // Updates declaration records and reverse edges, returning the invalidated nodes under the
-    // previous graph (plus any newly introduced declarations).
+    // Updates declaration records and reverse edges in O((N + E) log N).
     pub fn update(&mut self, next_decls: &[DeclRecord], next_edges: &[DepEdge]) -> Result<DirtyClosure, CacheError> {
         let old_n = self.decls.len();
         let new_n = next_decls.len();
+        let mut sorted_new = vec.Vec::<u32>.with_capacity(new_n);
         for i in 0..new_n {
             if (next_decls[i].id as usize) != i {
                 return Result.Err(CacheError.{ kind: ERR_INVALID_NODE_ID, node: next_decls[i].id });
             }
+            sorted_new.push(i as% u32);
         }
+        sort_decl_order(sorted_new.as_mut_slice(), next_decls);
+        for i in 1..sorted_new.len() {
+            let a = sorted_new.as_slice()[i - 1] as usize;
+            let b = sorted_new.as_slice()[i] as usize;
+            if cmp_decl_rec(&next_decls[a], &next_decls[b]) == 0 {
+                return Result.Err(CacheError.{ kind: ERR_DUPLICATE_DECL, node: next_decls[b].id });
+            }
+        }
+
         let next_csr = RevDepCsr.build(new_n, next_edges)?;
         if old_n == 0 {
             let mut all = vec.Vec::<u32>.with_capacity(new_n);
             for i in 0..new_n { all.push(i as% u32); }
-            self.store_decls(next_decls, next_csr);
+            self.store_decls(next_decls, next_csr, sorted_new);
             return Result.Ok(DirtyClosure.{ dirty_ids: all, sig_dirty_ids: vec.Vec::<u32>.new(), rounds: 0 });
         }
+
         let mut old_sig_seeds = vec.Vec::<u32>.new();
         let mut matched_old = vec.Vec::<bool>.with_capacity(old_n);
         for _ in 0..old_n { matched_old.push(false); }
         let mut new_body_seeds = vec.Vec::<u32>.new();
         let mut new_sig_seeds = vec.Vec::<u32>.new();
+
         for i in 0..new_n {
             let nd = &next_decls[i];
-            match self.find_old_decl(nd.file_id, nd.name.as_str()) {
+            match find_decl_sorted(self.decls.as_slice(), self.sorted_idx.as_slice(), nd.file_id, nd.name.as_bytes()) {
                 Option.Some(oi) => {
                     matched_old.as_mut_slice()[oi] = true;
                     let od = self.decls.get_ref(oi);
@@ -452,21 +607,20 @@ impl DeclCache {
                 old_sig_seeds.push(i as% u32);
             }
         }
-        // Expand removed/changed signatures in the previous graph to find surviving dependents.
+
+        // Expand removed/changed signatures in the old graph, mapping survivors in O(K log N).
         let old_closure = dirty_closure(old_n, &self.csr, old_sig_seeds.as_slice(), &[])?;
         for k in 0..old_closure.dirty_ids.len() {
             let oi = old_closure.dirty_ids.as_slice()[k] as usize;
             let od = self.decls.get_ref(oi);
-            for ni in 0..new_n {
-                let nd = &next_decls[ni];
-                if nd.file_id == od.file_id && nd.name.as_bytes().eq(od.name.as_bytes()) {
-                    new_sig_seeds.push(ni as% u32);
-                    break;
-                }
+            match find_decl_sorted(next_decls, sorted_new.as_slice(), od.file_id, od.name.as_bytes()) {
+                Option.Some(ni) => { new_sig_seeds.push(ni as% u32); }
+                Option.None => {}
             }
         }
+
         let res = dirty_closure(new_n, &next_csr, new_sig_seeds.as_slice(), new_body_seeds.as_slice())?;
-        self.store_decls(next_decls, next_csr);
+        self.store_decls(next_decls, next_csr, sorted_new);
         return Result.Ok(DirtyClosure.{
             dirty_ids: res.dirty_ids,
             sig_dirty_ids: res.sig_dirty_ids,
@@ -474,20 +628,21 @@ impl DeclCache {
         });
     }
 
-    fn store_decls(&mut self, next_decls: &[DeclRecord], next_csr: RevDepCsr) {
+    fn store_decls(&mut self, next_decls: &[DeclRecord], next_csr: RevDepCsr, sorted_new: vec.Vec<u32>) {
         let mut copy_decls = vec.Vec::<DeclRecord>.with_capacity(next_decls.len());
         for i in 0..next_decls.len() {
             let nd = &next_decls[i];
             copy_decls.push(DeclRecord.{
                 id: nd.id,
                 file_id: nd.file_id,
-                name: clone_str(nd.name.as_str()),
+                name: string.String.from_str(nd.name.as_str()),
                 sig_hash: nd.sig_hash,
                 body_hash: nd.body_hash,
             });
         }
         self.decls = copy_decls;
         self.csr = next_csr;
+        self.sorted_idx = sorted_new;
     }
 }
 
@@ -503,7 +658,7 @@ impl Copy for EvictReport {}
 pub struct PackageSlot {
     pub session_id: u32,
     pub root: string.String,
-    pub target: protocol.TargetId,
+    pub target: protocol.TargetKind,
     pub release: bool,
     pub arena_bytes: u64,
     pub last_used_seq: u64,
@@ -523,7 +678,7 @@ impl PackageEvictor {
         return self.slots.len();
     }
 
-    pub fn upsert(&mut self, session_id: u32, root: &str, target: protocol.TargetId, release: bool, arena_bytes: u64, seq: u64) {
+    pub fn upsert(&mut self, session_id: u32, root: &str, target: protocol.TargetKind, release: bool, arena_bytes: u64, seq: u64) {
         for i in 0..self.slots.len() {
             let s = self.slots.get_mut(i);
             if s.session_id == session_id {
@@ -535,7 +690,7 @@ impl PackageEvictor {
         }
         self.slots.push(PackageSlot.{
             session_id: session_id,
-            root: clone_str(root),
+            root: string.String.from_str(root),
             target: target,
             release: release,
             arena_bytes: arena_bytes,
@@ -563,12 +718,11 @@ impl PackageEvictor {
         return EvictReport.{ evicted_sessions: evicted, freed_bytes: freed };
     }
 
-    // Drops every session matching `root` (`stage1 daemon evict`).
+    // Drops every session matching `root` (`stave daemon evict`).
     pub fn evict_root(&mut self, root: &str) -> EvictReport {
         return self.evict_where(false, 0, root);
     }
 
-    // Drops the single slot matching `session_id`.
     pub fn evict_session(&mut self, session_id: u32) -> EvictReport {
         return self.evict_where(true, session_id, "");
     }
@@ -595,7 +749,7 @@ impl PackageEvictor {
     }
 }
 
-// ---- Device-memory budget estimation and E1301 check ----
+// ---- Device-memory budget estimation, `[compiler]` parsers, and E1301 check ----
 
 pub enum BudgetVerdict {
     Ok { needed: u64, available: u64 },
@@ -621,11 +775,15 @@ pub fn check_memory_budget(needed: u64, heap_max: u64, free_bytes: u64) -> Budge
     return BudgetVerdict.Ok.{ needed: needed, available: available };
 }
 
-// Parses `[compiler] gpu_mem` values: `"N%"` (1..=100% of `free_bytes`) or `"<N>[B|KiB|MiB|GiB|TiB]"`.
-// Enforces the minimum 64 MiB device heap floor without allocation or unsafe code.
-pub fn parse_gpu_mem_spec(mem_spec: &str, free_bytes: u64) -> Option<u64> {
-    let b = mem.str_bytes(mem_spec);
+fn parse_no_leading_zero_u64(b: &[u8]) -> Option<(u64, usize)> {
     if b.len() == 0 { return Option.None; }
+    if b[0] == 48 {
+        if b.len() >= 2 && b[1] >= 48 && b[1] <= 57 {
+            return Option.None;
+        }
+        return Option.Some((0, 1));
+    }
+    if b[0] < 49 || b[0] > 57 { return Option.None; }
     let mut i: usize = 0;
     let mut n: u64 = 0;
     let u64_max: u64 = 0xFFFF_FFFF_FFFF_FFFF;
@@ -635,10 +793,23 @@ pub fn parse_gpu_mem_spec(mem_spec: &str, free_bytes: u64) -> Option<u64> {
         n = n * 10 + d;
         i = i + 1;
     }
-    if i == 0 || i >= b.len() { return Option.None; }
+    return Option.Some((n, i));
+}
+
+// Parses `[compiler] gpu_mem` values (`"N%"` or `"<N>[B|KiB|MiB|GiB|TiB]"`), rejecting signs,
+// points, underscores, and leading zeros, and enforcing the 64 MiB minimum device heap floor.
+pub fn parse_gpu_mem_spec(mem_spec: &str, free_bytes: u64) -> Option<u64> {
+    let b = mem.str_bytes(mem_spec);
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    match parse_no_leading_zero_u64(b) {
+        Option.Some(p) => { n = p.0; i = p.1; }
+        Option.None => { return Option.None; }
+    }
+    if n == 0 || i >= b.len() { return Option.None; }
     let suffix = &b[i..b.len()];
     if suffix.eq(mem.str_bytes("%")) {
-        if n == 0 || n > 100 { return Option.None; }
+        if n > 100 { return Option.None; }
         let q = free_bytes / 100;
         let r = free_bytes % 100;
         let resolved = (q *| n) +| ((r *| n) / 100);
@@ -664,7 +835,33 @@ pub fn parse_gpu_mem_spec(mem_spec: &str, free_bytes: u64) -> Option<u64> {
     return Option.Some(lo);
 }
 
-// ---- C-link and target fallback classifier (E1303 / E1304 vs auto fallback) ----
+// Parses `[compiler] idle_exit` duration (`"<N>[s|m|h]"`), returning seconds (`0` disables).
+pub fn parse_idle_exit_spec(duration_spec: &str) -> Option<u32> {
+    let b = mem.str_bytes(duration_spec);
+    let mut n: u64 = 0;
+    let mut i: usize = 0;
+    match parse_no_leading_zero_u64(b) {
+        Option.Some(p) => { n = p.0; i = p.1; }
+        Option.None => { return Option.None; }
+    }
+    if i >= b.len() { return Option.None; }
+    let suffix = &b[i..b.len()];
+    let mut mult: u64 = 0;
+    if suffix.eq(mem.str_bytes("s")) {
+        mult = 1;
+    } else if suffix.eq(mem.str_bytes("m")) {
+        mult = 60;
+    } else if suffix.eq(mem.str_bytes("h")) {
+        mult = 3600;
+    } else {
+        return Option.None;
+    }
+    let (hi, lo) = n.mul_wide(mult);
+    if hi != 0 || lo > 0xFFFF_FFFF { return Option.None; }
+    return Option.Some(lo as% u32);
+}
+
+// ---- Client-side compiler selection and C-link / target classifier ----
 
 pub enum GpuProbeStatus {
     Usable,
@@ -679,6 +876,8 @@ impl Copy for GpuProbeStatus {}
 
 pub struct LinkInput {
     pub file_id: u32,
+    pub line: u32,
+    pub col: u32,
     pub offset: u32,
     pub len: u32,
     pub from_manifest: bool,
@@ -688,8 +887,8 @@ impl Copy for LinkInput {}
 
 pub struct ClassifyInput {
     pub compiler: protocol.CompilerMode,
-    pub command: protocol.CommandKind,
-    pub target: protocol.TargetId,
+    pub command: protocol.BuildCommand,
+    pub target: protocol.TargetKind,
     pub has_c_link: bool,
     pub c_link_loc: LinkInput,
     pub gpu_status: GpuProbeStatus,
@@ -703,12 +902,12 @@ impl Copy for ClassifyInput {}
 pub enum DispatchVerdict {
     RunStage1,
     Stage0Forced,
-    FallbackTarget(protocol.TargetId),
+    FallbackTarget(protocol.TargetKind),
     FallbackCLink,
     FallbackNoGpu(GpuProbeStatus),
     FallbackOutOfMemory { needed: u64, available: u64 },
     RefuseE1302(GpuProbeStatus),
-    RefuseE1303(protocol.TargetId),
+    RefuseE1303(protocol.TargetKind),
     RefuseE1304(LinkInput),
 }
 
@@ -718,7 +917,7 @@ pub fn classify_dispatch(inp: ClassifyInput) -> DispatchVerdict {
     match inp.compiler {
         protocol.CompilerMode.Cpu => { return DispatchVerdict.Stage0Forced; }
         protocol.CompilerMode.Auto => {
-            if inp.command.generates_code() && inp.target.is_aarch64() {
+            if inp.command.generates_code() && !inp.target.is_stage1_codegen_supported() {
                 return DispatchVerdict.FallbackTarget(inp.target);
             }
             if inp.command.generates_code() && inp.has_c_link {
@@ -736,7 +935,7 @@ pub fn classify_dispatch(inp: ClassifyInput) -> DispatchVerdict {
             }
         }
         protocol.CompilerMode.Gpu => {
-            if inp.command.generates_code() && inp.target.is_aarch64() {
+            if inp.command.generates_code() && !inp.target.is_stage1_codegen_supported() {
                 return DispatchVerdict.RefuseE1303(inp.target);
             }
             if inp.command.generates_code() && inp.has_c_link {

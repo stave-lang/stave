@@ -1,48 +1,23 @@
-// Binary wire codec and canonical CBOR framing helpers for the resident stage1 daemon protocol.
-// Frames carry a u32 little-endian payload length followed by a fixed versioned header and
-// bounds-checked fields; decoding enforces strict EOF (`at == data.len()`).
+// Length-prefixed (u32 little-endian) canonical CBOR map wire protocol for the resident
+// stage1 daemon and canonical diagnostic JSON builder. Every message carries a `"kind"` field;
+// `Fail` aligns byte-for-byte with `panic_sink_cbor_prefix()`.
 import xxh3;
+import std.fmt;
 import std.mem;
 import std.string;
 import std.vec;
 
-pub const MAGIC: u32 = 0x5354_5631;
-pub const VERSION: u16 = 1;
-pub const HEADER_LEN: usize = 9;
+pub const PROTOCOL_VERSION: u16 = 1;
 
-pub const MAX_FRAME_LEN: u32 = 67_108_864;
-pub const MAX_STRING_LEN: u32 = 16_777_216;
-pub const MAX_LIST_LEN: u32 = 1_000_000;
-pub const MAX_TIMINGS: u32 = 64;
-pub const MAX_FEATURES: u32 = 256;
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+pub const MAX_STRING_LEN: usize = 4 * 1024 * 1024;
+pub const MAX_FILES: usize = 262_144;
+pub const MAX_FEATURES: usize = 256;
+pub const MAX_TIMINGS: usize = 128;
+pub const MAX_MAP_ENTRIES: usize = 64;
+pub const MAX_CBOR_DEPTH: usize = 16;
 
-// Message tags (client requests 1..7, daemon response/stream frames 8..12).
-pub const TAG_HELLO: u8 = 1;
-pub const TAG_HELLO_ACK: u8 = 2;
-pub const TAG_BUILD: u8 = 3;
-pub const TAG_CHECK: u8 = 4;
-pub const TAG_STATUS: u8 = 5;
-pub const TAG_EVICT: u8 = 6;
-pub const TAG_SHUTDOWN: u8 = 7;
-pub const TAG_DIAG: u8 = 8;
-pub const TAG_PROGRESS: u8 = 9;
-pub const TAG_STATS: u8 = 10;
-pub const TAG_DONE: u8 = 11;
-pub const TAG_ERROR: u8 = 12;
-
-// Request / response header flags.
-pub const FLAG_NONE: u16 = 0;
-pub const FLAG_RESPONSE: u16 = 1 << 0;
-pub const FLAG_STREAM: u16 = 1 << 1;
-pub const FLAG_ACCEPTED: u16 = 1 << 2;
-pub const FLAG_RELEASE: u16 = 1 << 3;
-pub const FLAG_TIMINGS: u16 = 1 << 4;
-pub const FLAG_DIAG_JSON: u16 = 1 << 5;
-pub const FLAG_C_LINK: u16 = 1 << 6;
-pub const FLAG_PANIC: u16 = 1 << 7;
-pub const KNOWN_FLAGS: u16 = 0x00FF;
-
-// Dump selection flags.
+// Dump selection bits in canonical stage-gate order.
 pub const DUMP_NONE: u32 = 0;
 pub const DUMP_TOKENS: u32 = 1 << 0;
 pub const DUMP_ITEMS: u32 = 1 << 1;
@@ -59,14 +34,11 @@ pub const DUMP_LIR: u32 = 1 << 11;
 pub const DUMP_IR: u32 = 1 << 12;
 pub const DUMP_OPT: u32 = 1 << 13;
 pub const DUMP_DIAGS: u32 = 1 << 14;
-pub const KNOWN_DUMPS: u32 = 0x7FFF;
+pub const DUMP_STATS: u32 = 1 << 15;
+pub const ALL_DUMP_MASK: u32 = 0xFFFF;
+pub const N_DUMP_STAGES: usize = 16;
 
-// Diagnostic severities.
-pub const SEV_ERROR: u8 = 0;
-pub const SEV_WARNING: u8 = 1;
-pub const SEV_NOTE: u8 = 2;
-
-// Compiler pipeline stage identifiers matching the diagnostic timings schema.
+// Compiler pipeline stage indices matching the diagnostic timings schema.
 pub const STAGE_REQUEST: u8 = 0;
 pub const STAGE_DAEMON_START: u8 = 1;
 pub const STAGE_READ: u8 = 2;
@@ -89,51 +61,61 @@ pub const STAGE_LINK: u8 = 18;
 pub const STAGE_INCREMENTAL: u8 = 19;
 pub const N_STAGES: u8 = 20;
 
-// Codec error kinds.
-pub const ERR_TRUNCATED: u8 = 1;
-pub const ERR_TRAILING_BYTES: u8 = 2;
-pub const ERR_BAD_MAGIC: u8 = 3;
-pub const ERR_BAD_VERSION: u8 = 4;
-pub const ERR_BAD_TAG: u8 = 5;
-pub const ERR_BAD_FLAGS: u8 = 6;
-pub const ERR_BAD_ENUM: u8 = 7;
-pub const ERR_BAD_UTF8: u8 = 8;
-pub const ERR_OVERSIZED: u8 = 9;
-pub const ERR_LENGTH_MISMATCH: u8 = 10;
-pub const ERR_CBOR_INVALID: u8 = 11;
+// Protocol and CBOR codec error kinds.
+pub const ERR_EMPTY_FRAME: u8 = 1;
+pub const ERR_FRAME_TOO_LARGE: u8 = 2;
+pub const ERR_UNEXPECTED_EOF: u8 = 3;
+pub const ERR_INVALID_CBOR: u8 = 4;
+pub const ERR_INDEFINITE_LENGTH: u8 = 5;
+pub const ERR_UNSUPPORTED_TAG: u8 = 6;
+pub const ERR_DUPLICATE_KEY: u8 = 7;
+pub const ERR_MISSING_FIELD: u8 = 8;
+pub const ERR_UNKNOWN_KIND: u8 = 9;
+pub const ERR_INVALID_UTF8: u8 = 10;
+pub const ERR_INVALID_VALUE: u8 = 11;
+pub const ERR_COUNT_TOO_LARGE: u8 = 12;
+pub const ERR_TRAILING_BYTES: u8 = 13;
+pub const ERR_LENGTH_MISMATCH: u8 = 14;
+pub const ERR_MISSING_FIX: u8 = 15;
+pub const ERR_INVALID_SPAN: u8 = 16;
 
-pub struct CodecError {
+pub struct ProtoError {
     pub kind: u8,
     pub at: usize,
 }
 
-impl Copy for CodecError {}
+impl Copy for ProtoError {}
 
-impl CodecError {
-    pub fn eq(self, other: CodecError) -> bool {
+impl ProtoError {
+    pub fn eq(self, other: ProtoError) -> bool {
         return self.kind == other.kind && self.at == other.at;
     }
 
     pub fn message(self) -> &str {
         return match self.kind {
-            1 => "truncated frame",
-            2 => "trailing bytes after frame",
-            3 => "invalid protocol magic",
-            4 => "unsupported protocol version",
-            5 => "unknown message tag",
-            6 => "invalid header or dump flags",
-            7 => "invalid enum discriminant",
-            8 => "invalid UTF-8 string",
-            9 => "frame or field exceeds limit",
-            10 => "length prefix mismatch",
-            11 => "invalid CBOR encoding",
-            _ => "codec error",
+            1 => "empty protocol frame",
+            2 => "protocol frame exceeds maximum length",
+            3 => "unexpected end of protocol frame",
+            4 => "invalid CBOR payload",
+            5 => "indefinite-length CBOR items are not allowed",
+            6 => "unsupported CBOR semantic tag",
+            7 => "duplicate CBOR map key",
+            8 => "missing required protocol field",
+            9 => "unknown message kind",
+            10 => "invalid UTF-8 string",
+            11 => "invalid protocol value",
+            12 => "array or string count exceeds limit",
+            13 => "trailing bytes in protocol frame",
+            14 => "frame length prefix mismatch",
+            15 => "error diagnostic requires fix",
+            16 => "diagnostic span line and col must be >= 1",
+            _ => "protocol error",
         };
     }
 }
 
-fn cerr(kind: u8, at: usize) -> CodecError {
-    return CodecError.{ kind: kind, at: at };
+fn perr(kind: u8, at: usize) -> ProtoError {
+    return ProtoError.{ kind: kind, at: at };
 }
 
 trait WireCode {
@@ -153,7 +135,7 @@ pub enum CompilerMode {
 impl Copy for CompilerMode {}
 
 impl WireCode for CompilerMode {
-    fn wire_u8(self) -> u8 { return self.to_wire(); }
+    fn wire_u8(self) -> u8 { return self.to_u8(); }
 }
 
 impl CompilerMode {
@@ -161,20 +143,11 @@ impl CompilerMode {
         return wire_eq(self, other);
     }
 
-    pub fn to_wire(self) -> u8 {
+    pub fn to_u8(self) -> u8 {
         return match self {
             CompilerMode.Auto => 0,
             CompilerMode.Cpu => 1,
             CompilerMode.Gpu => 2,
-        };
-    }
-
-    pub fn from_wire(v: u8) -> Option<CompilerMode> {
-        return match v {
-            0 => Option.Some(CompilerMode.Auto),
-            1 => Option.Some(CompilerMode.Cpu),
-            2 => Option.Some(CompilerMode.Gpu),
-            _ => Option.None,
         };
     }
 
@@ -185,133 +158,356 @@ impl CompilerMode {
             CompilerMode.Gpu => "gpu",
         };
     }
+
+    pub fn parse(s: &str) -> Option<CompilerMode> {
+        let b = mem.str_bytes(s);
+        if b.eq(mem.str_bytes("auto")) { return Option.Some(CompilerMode.Auto); }
+        if b.eq(mem.str_bytes("cpu")) { return Option.Some(CompilerMode.Cpu); }
+        if b.eq(mem.str_bytes("gpu")) { return Option.Some(CompilerMode.Gpu); }
+        return Option.None;
+    }
 }
 
-pub enum TargetId {
-    X86_64V2,
-    X86_64V3,
-    X86_64V4,
-    Aarch64Base,
-    Aarch64Sve,
-    Aarch64Sve2,
+pub enum TargetKind {
+    X86_64LinuxV2,
+    X86_64LinuxV3,
+    X86_64LinuxV4,
+    Aarch64Linux,
+    Aarch64LinuxSve,
+    Aarch64LinuxSve2,
     GpuSm86,
 }
 
-impl Copy for TargetId {}
+impl Copy for TargetKind {}
 
-impl WireCode for TargetId {
-    fn wire_u8(self) -> u8 { return self.to_wire(); }
+impl WireCode for TargetKind {
+    fn wire_u8(self) -> u8 { return self.to_u8(); }
 }
 
-impl TargetId {
-    pub fn eq(self, other: TargetId) -> bool {
+impl TargetKind {
+    pub fn eq(self, other: TargetKind) -> bool {
         return wire_eq(self, other);
     }
 
-    pub fn to_wire(self) -> u8 {
+    pub fn to_u8(self) -> u8 {
         return match self {
-            TargetId.X86_64V2 => 0,
-            TargetId.X86_64V3 => 1,
-            TargetId.X86_64V4 => 2,
-            TargetId.Aarch64Base => 3,
-            TargetId.Aarch64Sve => 4,
-            TargetId.Aarch64Sve2 => 5,
-            TargetId.GpuSm86 => 6,
+            TargetKind.X86_64LinuxV2 => 0,
+            TargetKind.X86_64LinuxV3 => 1,
+            TargetKind.X86_64LinuxV4 => 2,
+            TargetKind.Aarch64Linux => 3,
+            TargetKind.Aarch64LinuxSve => 4,
+            TargetKind.Aarch64LinuxSve2 => 5,
+            TargetKind.GpuSm86 => 6,
         };
     }
 
-    pub fn from_wire(v: u8) -> Option<TargetId> {
-        return match v {
-            0 => Option.Some(TargetId.X86_64V2),
-            1 => Option.Some(TargetId.X86_64V3),
-            2 => Option.Some(TargetId.X86_64V4),
-            3 => Option.Some(TargetId.Aarch64Base),
-            4 => Option.Some(TargetId.Aarch64Sve),
-            5 => Option.Some(TargetId.Aarch64Sve2),
-            6 => Option.Some(TargetId.GpuSm86),
-            _ => Option.None,
+    pub fn as_str(self) -> &str {
+        return match self {
+            TargetKind.X86_64LinuxV2 => "x86_64-linux-v2",
+            TargetKind.X86_64LinuxV3 => "x86_64-linux-v3",
+            TargetKind.X86_64LinuxV4 => "x86_64-linux-v4",
+            TargetKind.Aarch64Linux => "aarch64-linux",
+            TargetKind.Aarch64LinuxSve => "aarch64-linux+sve",
+            TargetKind.Aarch64LinuxSve2 => "aarch64-linux+sve2",
+            TargetKind.GpuSm86 => "gpu-sm86",
         };
     }
 
-    pub fn name(self) -> &str {
-        return match self {
-            TargetId.X86_64V2 => "x86_64-linux-v2",
-            TargetId.X86_64V3 => "x86_64-linux-v3",
-            TargetId.X86_64V4 => "x86_64-linux-v4",
-            TargetId.Aarch64Base => "aarch64-linux",
-            TargetId.Aarch64Sve => "aarch64-linux+sve",
-            TargetId.Aarch64Sve2 => "aarch64-linux+sve2",
-            TargetId.GpuSm86 => "gpu-sm86",
-        };
+    pub fn parse(s: &str) -> Option<TargetKind> {
+        let b = mem.str_bytes(s);
+        if b.eq(mem.str_bytes("x86_64-linux")) || b.eq(mem.str_bytes("x86_64-linux-v2")) {
+            return Option.Some(TargetKind.X86_64LinuxV2);
+        }
+        if b.eq(mem.str_bytes("x86_64-linux-v3")) { return Option.Some(TargetKind.X86_64LinuxV3); }
+        if b.eq(mem.str_bytes("x86_64-linux-v4")) { return Option.Some(TargetKind.X86_64LinuxV4); }
+        if b.eq(mem.str_bytes("aarch64-linux")) { return Option.Some(TargetKind.Aarch64Linux); }
+        if b.eq(mem.str_bytes("aarch64-linux+sve")) { return Option.Some(TargetKind.Aarch64LinuxSve); }
+        if b.eq(mem.str_bytes("aarch64-linux+sve2")) { return Option.Some(TargetKind.Aarch64LinuxSve2); }
+        if b.eq(mem.str_bytes("gpu-sm86")) { return Option.Some(TargetKind.GpuSm86); }
+        return Option.None;
     }
 
     pub fn is_aarch64(self) -> bool {
         return match self {
-            TargetId.Aarch64Base => true,
-            TargetId.Aarch64Sve => true,
-            TargetId.Aarch64Sve2 => true,
+            TargetKind.Aarch64Linux => true,
+            TargetKind.Aarch64LinuxSve => true,
+            TargetKind.Aarch64LinuxSve2 => true,
             _ => false,
         };
     }
-}
 
-pub fn parse_target(s: &str) -> Option<TargetId> {
-    let b = mem.str_bytes(s);
-    if b.eq(mem.str_bytes("x86_64-linux")) || b.eq(mem.str_bytes("x86_64-linux-v2")) {
-        return Option.Some(TargetId.X86_64V2);
+    pub fn is_stage1_codegen_supported(self) -> bool {
+        return !self.is_aarch64();
     }
-    if b.eq(mem.str_bytes("x86_64-linux-v3")) { return Option.Some(TargetId.X86_64V3); }
-    if b.eq(mem.str_bytes("x86_64-linux-v4")) { return Option.Some(TargetId.X86_64V4); }
-    if b.eq(mem.str_bytes("aarch64-linux")) { return Option.Some(TargetId.Aarch64Base); }
-    if b.eq(mem.str_bytes("aarch64-linux+sve")) { return Option.Some(TargetId.Aarch64Sve); }
-    if b.eq(mem.str_bytes("aarch64-linux+sve2")) { return Option.Some(TargetId.Aarch64Sve2); }
-    if b.eq(mem.str_bytes("gpu-sm86")) { return Option.Some(TargetId.GpuSm86); }
-    return Option.None;
 }
 
-pub enum CommandKind {
+pub enum DiagMode {
+    Human,
+    Json,
+}
+
+impl Copy for DiagMode {}
+
+impl WireCode for DiagMode {
+    fn wire_u8(self) -> u8 { return self.to_u8(); }
+}
+
+impl DiagMode {
+    pub fn eq(self, other: DiagMode) -> bool {
+        return wire_eq(self, other);
+    }
+
+    pub fn to_u8(self) -> u8 {
+        return match self {
+            DiagMode.Human => 0,
+            DiagMode.Json => 1,
+        };
+    }
+
+    pub fn as_str(self) -> &str {
+        return match self {
+            DiagMode.Human => "human",
+            DiagMode.Json => "json",
+        };
+    }
+
+    pub fn parse(s: &str) -> Option<DiagMode> {
+        let b = mem.str_bytes(s);
+        if b.eq(mem.str_bytes("human")) { return Option.Some(DiagMode.Human); }
+        if b.eq(mem.str_bytes("json")) { return Option.Some(DiagMode.Json); }
+        return Option.None;
+    }
+}
+
+pub enum BuildCommand {
     Build,
     Check,
     Test,
     RunBuild,
 }
 
-impl Copy for CommandKind {}
+impl Copy for BuildCommand {}
 
-impl WireCode for CommandKind {
-    fn wire_u8(self) -> u8 { return self.to_wire(); }
+impl WireCode for BuildCommand {
+    fn wire_u8(self) -> u8 { return self.to_u8(); }
 }
 
-impl CommandKind {
-    pub fn eq(self, other: CommandKind) -> bool {
+impl BuildCommand {
+    pub fn eq(self, other: BuildCommand) -> bool {
         return wire_eq(self, other);
     }
 
-    pub fn to_wire(self) -> u8 {
+    pub fn to_u8(self) -> u8 {
         return match self {
-            CommandKind.Build => 0,
-            CommandKind.Check => 1,
-            CommandKind.Test => 2,
-            CommandKind.RunBuild => 3,
+            BuildCommand.Build => 0,
+            BuildCommand.Check => 1,
+            BuildCommand.Test => 2,
+            BuildCommand.RunBuild => 3,
         };
     }
 
-    pub fn from_wire(v: u8) -> Option<CommandKind> {
-        return match v {
-            0 => Option.Some(CommandKind.Build),
-            1 => Option.Some(CommandKind.Check),
-            2 => Option.Some(CommandKind.Test),
-            3 => Option.Some(CommandKind.RunBuild),
-            _ => Option.None,
+    pub fn as_str(self) -> &str {
+        return match self {
+            BuildCommand.Build => "build",
+            BuildCommand.Check => "check",
+            BuildCommand.Test => "test",
+            BuildCommand.RunBuild => "run-build",
         };
+    }
+
+    pub fn parse(s: &str) -> Option<BuildCommand> {
+        let b = mem.str_bytes(s);
+        if b.eq(mem.str_bytes("build")) { return Option.Some(BuildCommand.Build); }
+        if b.eq(mem.str_bytes("check")) { return Option.Some(BuildCommand.Check); }
+        if b.eq(mem.str_bytes("test")) { return Option.Some(BuildCommand.Test); }
+        if b.eq(mem.str_bytes("run-build")) { return Option.Some(BuildCommand.RunBuild); }
+        return Option.None;
     }
 
     pub fn generates_code(self) -> bool {
         return match self {
-            CommandKind.Check => false,
+            BuildCommand.Check => false,
             _ => true,
         };
     }
+}
+
+pub enum RanOn {
+    Gpu,
+    CpuStage1,
+    CpuStage0,
+}
+
+impl Copy for RanOn {}
+
+impl WireCode for RanOn {
+    fn wire_u8(self) -> u8 { return self.to_u8(); }
+}
+
+impl RanOn {
+    pub fn eq(self, other: RanOn) -> bool {
+        return wire_eq(self, other);
+    }
+
+    pub fn to_u8(self) -> u8 {
+        return match self {
+            RanOn.Gpu => 0,
+            RanOn.CpuStage1 => 1,
+            RanOn.CpuStage0 => 2,
+        };
+    }
+
+    pub fn as_str(self) -> &str {
+        return match self {
+            RanOn.Gpu => "gpu",
+            RanOn.CpuStage1 => "cpu (stage1)",
+            RanOn.CpuStage0 => "cpu (stage0)",
+        };
+    }
+
+    pub fn parse(s: &str) -> Option<RanOn> {
+        let b = mem.str_bytes(s);
+        if b.eq(mem.str_bytes("gpu")) { return Option.Some(RanOn.Gpu); }
+        if b.eq(mem.str_bytes("cpu (stage1)")) { return Option.Some(RanOn.CpuStage1); }
+        if b.eq(mem.str_bytes("cpu (stage0)")) { return Option.Some(RanOn.CpuStage0); }
+        return Option.None;
+    }
+}
+
+pub enum DiagSeverity {
+    Error,
+    Warning,
+    Note,
+}
+
+impl Copy for DiagSeverity {}
+
+impl WireCode for DiagSeverity {
+    fn wire_u8(self) -> u8 { return self.to_u8(); }
+}
+
+impl DiagSeverity {
+    pub fn eq(self, other: DiagSeverity) -> bool {
+        return wire_eq(self, other);
+    }
+
+    pub fn to_u8(self) -> u8 {
+        return match self {
+            DiagSeverity.Error => 0,
+            DiagSeverity.Warning => 1,
+            DiagSeverity.Note => 2,
+        };
+    }
+
+    pub fn as_str(self) -> &str {
+        return match self {
+            DiagSeverity.Error => "error",
+            DiagSeverity.Warning => "warning",
+            DiagSeverity.Note => "note",
+        };
+    }
+}
+
+pub enum FixApplicability {
+    Exact,
+    Maybe,
+    Placeholder,
+}
+
+impl Copy for FixApplicability {}
+
+impl FixApplicability {
+    pub fn as_str(self) -> &str {
+        return match self {
+            FixApplicability.Exact => "exact",
+            FixApplicability.Maybe => "maybe",
+            FixApplicability.Placeholder => "placeholder",
+        };
+    }
+}
+
+pub fn dump_stage_name(bit_idx: usize) -> Option<&str> {
+    return match bit_idx {
+        0 => Option.Some("tokens"),
+        1 => Option.Some("items"),
+        2 => Option.Some("ast"),
+        3 => Option.Some("strings"),
+        4 => Option.Some("names"),
+        5 => Option.Some("sigs"),
+        6 => Option.Some("kinds"),
+        7 => Option.Some("types"),
+        8 => Option.Some("mir"),
+        9 => Option.Some("flow"),
+        10 => Option.Some("borrow"),
+        11 => Option.Some("lir"),
+        12 => Option.Some("ir"),
+        13 => Option.Some("opt"),
+        14 => Option.Some("diags"),
+        15 => Option.Some("stats"),
+        _ => Option.None,
+    };
+}
+
+pub fn dump_bit_from_name(name: &str) -> Option<u32> {
+    let key = mem.str_bytes(name);
+    for i in 0..N_DUMP_STAGES {
+        match dump_stage_name(i) {
+            Option.Some(cand) => {
+                if key.eq(mem.str_bytes(cand)) {
+                    return Option.Some(1u32 << (i as u32));
+                }
+            }
+            Option.None => {}
+        }
+    }
+    return Option.None;
+}
+
+pub fn dumps_from_csv(csv: &str) -> Result<u32, ProtoError> {
+    let b = mem.str_bytes(csv);
+    if b.len() == 0 { return Result.Ok(DUMP_NONE); }
+    let mut mask: u32 = 0;
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i <= b.len() {
+        if i == b.len() || b[i] == 44 {
+            let len = i - start;
+            if len == 0 { return Result.Err(perr(ERR_INVALID_VALUE, start)); }
+            let mut matched = false;
+            for bit_i in 0..N_DUMP_STAGES {
+                match dump_stage_name(bit_i) {
+                    Option.Some(cand) => {
+                        if (&b[start..i]).eq(mem.str_bytes(cand)) {
+                            mask = mask | (1u32 << (bit_i as u32));
+                            matched = true;
+                            break;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            if !matched { return Result.Err(perr(ERR_INVALID_VALUE, start)); }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return Result.Ok(mask);
+}
+
+pub fn dumps_to_names(bits: u32) -> Result<vec.Vec<string.String>, ProtoError> {
+    if (bits & !ALL_DUMP_MASK) != 0 {
+        return Result.Err(perr(ERR_INVALID_VALUE, 0));
+    }
+    let mut out = vec.Vec::<string.String>.new();
+    for i in 0..N_DUMP_STAGES {
+        if (bits & (1u32 << (i as u32))) != 0 {
+            match dump_stage_name(i) {
+                Option.Some(name) => { out.push(string.String.from_str(name)); }
+                Option.None => {}
+            }
+        }
+    }
+    return Result.Ok(out);
 }
 
 pub fn stage_name(stage: u8) -> &str {
@@ -340,811 +536,369 @@ pub fn stage_name(stage: u8) -> &str {
     };
 }
 
-pub fn tag_is_request(tag: u8) -> bool {
-    return tag == TAG_HELLO || tag == TAG_BUILD || tag == TAG_CHECK || tag == TAG_STATUS || tag == TAG_EVICT || tag == TAG_SHUTDOWN;
-}
-
-pub fn tag_is_response(tag: u8) -> bool {
-    return tag == TAG_HELLO_ACK || tag == TAG_DIAG || tag == TAG_PROGRESS || tag == TAG_STATS || tag == TAG_DONE || tag == TAG_ERROR;
-}
-
-pub struct FrameHeader {
-    pub magic: u32,
-    pub version: u16,
-    pub tag: u8,
-    pub flags: u16,
-}
-
-impl Copy for FrameHeader {}
-
-impl FrameHeader {
-    pub fn eq(self, other: FrameHeader) -> bool {
-        return self.magic == other.magic && self.version == other.version && self.tag == other.tag && self.flags == other.flags;
+pub fn parse_stage_name(s: &str) -> Option<u8> {
+    let b = mem.str_bytes(s);
+    for i in 0..(N_STAGES as usize) {
+        let st = i as% u8;
+        if b.eq(mem.str_bytes(stage_name(st))) {
+            return Option.Some(st);
+        }
     }
-}
-
-pub struct HeapBudget {
-    pub heap_max: u64,
-    pub heap_used: u64,
-    pub heap_free: u64,
-    pub gpu_mem_pct: u8,
-    pub gpu_mem_bytes: u64,
-    pub idle_exit_s: u32,
-}
-
-impl Copy for HeapBudget {}
-
-impl HeapBudget {
-    pub fn zero() -> HeapBudget {
-        return HeapBudget.{ heap_max: 0, heap_used: 0, heap_free: 0, gpu_mem_pct: 50, gpu_mem_bytes: 0, idle_exit_s: 1800 };
-    }
-
-    pub fn eq(self, other: HeapBudget) -> bool {
-        return self.heap_max == other.heap_max && self.heap_used == other.heap_used && self.heap_free == other.heap_free && self.gpu_mem_pct == other.gpu_mem_pct && self.gpu_mem_bytes == other.gpu_mem_bytes && self.idle_exit_s == other.idle_exit_s;
-    }
-}
-
-pub struct StageTiming {
-    pub stage: u8,
-    pub ms: u64,
-    pub items: u64,
-    pub rounds: u32,
-    pub fallbacks: u32,
-    pub peak_bytes: u64,
-}
-
-impl Copy for StageTiming {}
-
-impl StageTiming {
-    pub fn eq(self, other: StageTiming) -> bool {
-        return self.stage == other.stage && self.ms == other.ms && self.items == other.items && self.rounds == other.rounds && self.fallbacks == other.fallbacks && self.peak_bytes == other.peak_bytes;
-    }
+    return Option.None;
 }
 
 pub struct DeviceInfo {
     pub name: string.String,
     pub cc_major: u16,
     pub cc_minor: u16,
-    pub free_bytes: u64,
-    pub total_bytes: u64,
+    pub free_mem: u64,
 }
 
 impl DeviceInfo {
     pub fn eq(&self, other: &DeviceInfo) -> bool {
-        return self.name.as_bytes().eq(other.name.as_bytes()) && self.cc_major == other.cc_major && self.cc_minor == other.cc_minor && self.free_bytes == other.free_bytes && self.total_bytes == other.total_bytes;
+        return self.name.as_bytes().eq(other.name.as_bytes())
+            && self.cc_major == other.cc_major
+            && self.cc_minor == other.cc_minor
+            && self.free_mem == other.free_mem;
     }
 }
 
-pub struct FileMeta {
+pub struct HeapBudget {
+    pub free_device_bytes: u64,
+    pub heap_max_bytes: u64,
+    pub heap_used_bytes: u64,
+    pub gpu_mem_spec: string.String,
+}
+
+impl HeapBudget {
+    pub fn available_headroom_bytes(&self) -> u64 {
+        return self.heap_max_bytes -| self.heap_used_bytes;
+    }
+}
+
+pub struct HelloRequest {
+    pub build_id: string.String,
+    pub protocol: u16,
+}
+
+pub struct PackageFile {
     pub path: string.String,
-    pub mtime_ns: u64,
+    pub mtime_ns: i64,
     pub size: u64,
     pub hash128: xxh3.Digest128,
 }
 
-impl FileMeta {
-    pub fn eq(&self, other: &FileMeta) -> bool {
-        return self.path.as_bytes().eq(other.path.as_bytes()) && self.mtime_ns == other.mtime_ns && self.size == other.size && self.hash128.eq(other.hash128);
+impl PackageFile {
+    pub fn eq(&self, other: &PackageFile) -> bool {
+        return self.path.as_bytes().eq(other.path.as_bytes())
+            && self.mtime_ns == other.mtime_ns
+            && self.size == other.size
+            && self.hash128.eq(other.hash128);
     }
 }
 
 pub struct BuildOptions {
     pub compiler: CompilerMode,
-    pub target: TargetId,
-    pub command: CommandKind,
+    pub target: TargetKind,
     pub release: bool,
     pub timings: bool,
-    pub diag_json: bool,
-    pub links_c: bool,
-    pub dump_flags: u32,
-    pub dump_dir: string.String,
+    pub alloc_check: bool,
+    pub diagnostics: DiagMode,
+    pub dumps: u32,
+    pub dump_dir: Option<string.String>,
     pub features: vec.Vec<string.String>,
-    pub test_panic_at: string.String,
-    pub test_lex_sparse_slots: u32,
+    pub out_path: Option<string.String>,
+    pub test_panic_at: Option<string.String>,
+    pub test_lex_sparse_slots: Option<u32>,
 }
 
 impl BuildOptions {
-    pub fn default_build() -> BuildOptions {
+    pub fn new(target: TargetKind) -> BuildOptions {
         return BuildOptions.{
             compiler: CompilerMode.Auto,
-            target: TargetId.X86_64V2,
-            command: CommandKind.Build,
+            target: target,
             release: false,
             timings: false,
-            diag_json: false,
-            links_c: false,
-            dump_flags: DUMP_NONE,
-            dump_dir: string.String.new(),
+            alloc_check: false,
+            diagnostics: DiagMode.Human,
+            dumps: DUMP_NONE,
+            dump_dir: Option.None,
             features: vec.Vec::<string.String>.new(),
-            test_panic_at: string.String.new(),
-            test_lex_sparse_slots: 0,
+            out_path: Option.None,
+            test_panic_at: Option.None,
+            test_lex_sparse_slots: Option.None,
         };
     }
 }
 
-pub struct HelloReq {
-    pub build_id: string.String,
-    pub protocol_ver: u16,
+pub struct BuildRequest {
+    pub root: string.String,
+    pub command: BuildCommand,
+    pub options: BuildOptions,
+    pub files: vec.Vec<PackageFile>,
 }
 
-pub struct HelloAck {
-    pub accepted: bool,
+pub struct HelloAckFrame {
     pub build_id: string.String,
     pub device: DeviceInfo,
-    pub budget: HeapBudget,
-}
-
-pub struct BuildReq {
-    pub root: string.String,
-    pub options: BuildOptions,
-    pub files: vec.Vec<FileMeta>,
-}
-
-pub struct DiagFrame {
-    pub code: string.String,
-    pub severity: u8,
-    pub case_name: string.String,
-    pub message: string.String,
-    pub fix: string.String,
-    pub has_primary: bool,
-    pub file: string.String,
-    pub line: u32,
-    pub col: u32,
-    pub span_len: u32,
-    pub offset: u32,
+    pub heap_max: u64,
+    pub reason: Option<string.String>,
 }
 
 pub struct ProgressFrame {
-    pub stage: u8,
-    pub ms: u64,
+    pub stage: string.String,
+    pub ms: f64,
 }
 
-impl Copy for ProgressFrame {}
+pub struct Span {
+    pub file: string.String,
+    pub line: u32,
+    pub col: u32,
+    pub len: u32,
+    pub offset: u32,
+}
 
-pub struct StatsFrame {
-    pub build_id: string.String,
-    pub device: DeviceInfo,
-    pub budget: HeapBudget,
-    pub sessions: u32,
-    pub idle_s: u64,
-    pub timings: vec.Vec<StageTiming>,
+pub struct RelatedSpan {
+    pub span: Span,
+    pub label: string.String,
+}
+
+pub struct FixEdit {
+    pub span: Span,
+    pub replacement: string.String,
+}
+
+pub struct DiagFix {
+    pub description: string.String,
+    pub applicability: FixApplicability,
+    pub edits: vec.Vec<FixEdit>,
+}
+
+pub struct DiagnosticRecord {
+    pub code: string.String,
+    pub severity: DiagSeverity,
+    pub message: string.String,
+    pub case_name: string.String,
+    pub primary: Option<Span>,
+    pub related: vec.Vec<RelatedSpan>,
+    pub fix: Option<DiagFix>,
+    pub help: Option<string.String>,
+}
+
+pub struct DiagFrame {
+    pub json: string.String,
+}
+
+pub struct StageTimingWire {
+    pub stage: string.String,
+    pub ms: f64,
+    pub items: u64,
+    pub rounds: Option<u64>,
+    pub fallbacks: Option<u64>,
 }
 
 pub struct DoneFrame {
     pub exit_code: i32,
-    pub artifact: string.String,
+    pub artifact: Option<string.String>,
     pub summary: string.String,
-    pub timings: vec.Vec<StageTiming>,
-    pub ran_on_gpu: bool,
+    pub timings: vec.Vec<StageTimingWire>,
+    pub ran_on: RanOn,
 }
 
-pub struct ErrorFrame {
+pub struct FailFrame {
     pub exit_code: i32,
-    pub is_panic: bool,
     pub report: string.String,
 }
 
-pub enum WireMsg {
-    Hello(HelloReq),
-    HelloAck(HelloAck),
-    Build(BuildReq),
-    Check(BuildReq),
+pub struct StatusOkFrame {
+    pub build_id: string.String,
+    pub device: DeviceInfo,
+    pub heap_max: u64,
+    pub heap_used: u64,
+    pub sessions: u32,
+    pub idle_s: u64,
+    pub gpu_mem: string.String,
+    pub idle_exit: string.String,
+    pub socket_path: Option<string.String>,
+    pub log_path: Option<string.String>,
+    pub pid: Option<u32>,
+}
+
+pub enum Request {
+    Hello(HelloRequest),
+    Build(BuildRequest),
     Status,
     Evict(string.String),
     Shutdown,
-    Diag(DiagFrame),
+}
+
+pub enum Response {
+    HelloOk(HelloAckFrame),
+    Mismatch(HelloAckFrame),
     Progress(ProgressFrame),
-    Stats(StatsFrame),
+    Diag(DiagFrame),
     Done(DoneFrame),
-    Error(ErrorFrame),
+    Fail(FailFrame),
+    StatusOk(StatusOkFrame),
 }
 
-// Bounds-checked cursor over a borrowed byte slice.
-view struct Reader {
-    data: &[u8],
-    at: usize,
+pub enum WireMsg {
+    Req(Request),
+    Resp(Response),
 }
 
-impl Reader {
-    fn new(data: &[u8]) -> Reader from data {
-        return Reader.{ data: data, at: 0 };
-    }
+// ---- Canonical JSON serialization matching `contracts/diagnostics.schema.json` ----
 
-    fn avail(&self, n: usize) -> Result<(), CodecError> {
-        if n > self.data.len() - self.at {
-            return Result.Err(cerr(ERR_TRUNCATED, self.at));
-        }
-        return Result.Ok(());
-    }
-
-    fn slice(&mut self, n: usize) -> Result<&[u8], CodecError> from copy self {
-        self.avail(n)?;
-        let start = self.at;
-        self.at = start + n;
-        return Result.Ok(&self.data[start..start + n]);
-    }
-
-    fn read_le(&mut self, nbytes: usize) -> Result<u64, CodecError> {
-        let start = self.at;
-        self.avail(nbytes)?;
-        let mut acc: u64 = 0;
-        for k in 0..nbytes {
-            acc = acc | ((self.data[start + k] as u64) << ((k * 8) as u64));
-        }
-        self.at = start + nbytes;
-        return Result.Ok(acc);
-    }
-
-    fn read_u8(&mut self) -> Result<u8, CodecError> {
-        return Result.Ok(self.read_le(1)? as% u8);
-    }
-
-    fn read_u16(&mut self) -> Result<u16, CodecError> {
-        return Result.Ok(self.read_le(2)? as% u16);
-    }
-
-    fn read_u32(&mut self) -> Result<u32, CodecError> {
-        return Result.Ok(self.read_le(4)? as% u32);
-    }
-
-    fn read_u64(&mut self) -> Result<u64, CodecError> {
-        return self.read_le(8);
-    }
-
-    fn read_i32(&mut self) -> Result<i32, CodecError> {
-        return Result.Ok(self.read_u32()? as% i32);
-    }
-
-    fn read_bool(&mut self) -> Result<bool, CodecError> {
-        let pos = self.at;
-        let b = self.read_u8()?;
-        if b == 0 { return Result.Ok(false); }
-        if b == 1 { return Result.Ok(true); }
-        return Result.Err(cerr(ERR_BAD_ENUM, pos));
-    }
-
-    fn read_count(&mut self, max_val: u32) -> Result<usize, CodecError> {
-        let pos = self.at;
-        let n = self.read_u32()?;
-        if n > max_val {
-            return Result.Err(cerr(ERR_OVERSIZED, pos));
-        }
-        return Result.Ok(n as usize);
-    }
-
-    fn read_str(&mut self) -> Result<string.String, CodecError> {
-        let pos = self.at;
-        let n = self.read_count(MAX_STRING_LEN)?;
-        let bytes = self.slice(n)?;
-        return bytes_to_string(bytes, pos);
-    }
-
-    fn read_digest(&mut self) -> Result<xxh3.Digest128, CodecError> {
-        let pos = self.at;
-        let bytes = self.slice(16)?;
-        return match xxh3.Digest128.from_be_bytes(bytes) {
-            Option.Some(d) => Result.Ok(d),
-            Option.None => Result.Err(cerr(ERR_TRUNCATED, pos)),
-        };
-    }
-
-    fn finish(self) -> Result<(), CodecError> {
-        if self.at != self.data.len() {
-            return Result.Err(cerr(ERR_TRAILING_BYTES, self.at));
-        }
-        return Result.Ok(());
-    }
+fn hex_nibble(n: u8) -> u8 {
+    return if n < 10 then (48 + n) else (87 + n);
 }
 
-fn bytes_to_string(bytes: &[u8], pos: usize) -> Result<string.String, CodecError> {
-    if !string.valid_utf8(bytes) {
-        return Result.Err(cerr(ERR_BAD_UTF8, pos));
-    }
-    let mut raw = vec.Vec::<u8>.with_capacity(bytes.len());
-    raw.extend_from_slice(bytes);
-    return Result.Ok(string.String.from_utf8(raw).unwrap());
-}
-
-fn write_le(out: &mut vec.Vec<u8>, v: u64, nbytes: usize) {
-    for k in 0..nbytes {
-        out.push((v >> ((k * 8) as u64)) as% u8);
-    }
-}
-
-fn write_str(out: &mut vec.Vec<u8>, s: &str) -> Result<(), CodecError> {
+fn push_json_str(out: &mut string.String, s: &str) {
     let b = mem.str_bytes(s);
-    if b.len() > (MAX_STRING_LEN as usize) {
-        return Result.Err(cerr(ERR_OVERSIZED, out.len()));
+    let mut raw = vec.Vec::<u8>.with_capacity(b.len() + 2);
+    raw.push(34);
+    for i in 0..b.len() {
+        let ch = b[i];
+        if ch == 34 {
+            raw.extend_from_slice(mem.str_bytes("\\\""));
+        } else if ch == 92 {
+            raw.extend_from_slice(mem.str_bytes("\\\\"));
+        } else if ch == 8 {
+            raw.extend_from_slice(mem.str_bytes("\\b"));
+        } else if ch == 12 {
+            raw.extend_from_slice(mem.str_bytes("\\f"));
+        } else if ch == 10 {
+            raw.extend_from_slice(mem.str_bytes("\\n"));
+        } else if ch == 13 {
+            raw.extend_from_slice(mem.str_bytes("\\r"));
+        } else if ch == 9 {
+            raw.extend_from_slice(mem.str_bytes("\\t"));
+        } else if ch < 32 {
+            raw.extend_from_slice(mem.str_bytes("\\u00"));
+            raw.push(hex_nibble((ch >> 4) & 0xF));
+            raw.push(hex_nibble(ch & 0xF));
+        } else {
+            raw.push(ch);
+        }
     }
-    write_le(out, b.len() as u64, 4);
-    out.extend_from_slice(b);
+    raw.push(34);
+    let escaped = string.String.from_utf8(raw).unwrap();
+    out.push_str(escaped.as_str());
+}
+
+fn push_json_kv_str(out: &mut string.String, comma: bool, key: &str, val: &str) {
+    if comma { out.push(','); }
+    push_json_str(out, key);
+    out.push(':');
+    push_json_str(out, val);
+}
+
+fn push_json_kv_u64(out: &mut string.String, comma: bool, key: &str, val: u64) {
+    if comma { out.push(','); }
+    push_json_str(out, key);
+    out.push(':');
+    fmt.write_u64(out, val);
+}
+
+fn push_json_span(out: &mut string.String, span: &Span) -> Result<(), ProtoError> {
+    if span.line < 1 || span.col < 1 {
+        return Result.Err(perr(ERR_INVALID_SPAN, 0));
+    }
+    out.push('{');
+    push_json_kv_str(out, false, "file", span.file.as_str());
+    push_json_kv_u64(out, true, "line", span.line as u64);
+    push_json_kv_u64(out, true, "col", span.col as u64);
+    push_json_kv_u64(out, true, "len", span.len as u64);
+    push_json_kv_u64(out, true, "offset", span.offset as u64);
+    out.push('}');
     return Result.Ok(());
 }
 
-fn write_header(out: &mut vec.Vec<u8>, tag: u8, flags: u16) {
-    write_le(out, MAGIC as u64, 4);
-    write_le(out, VERSION as u64, 2);
-    out.push(tag);
-    write_le(out, flags as u64, 2);
-}
-
-fn validate_header(hdr: FrameHeader, at: usize) -> Result<(), CodecError> {
-    if hdr.magic != MAGIC { return Result.Err(cerr(ERR_BAD_MAGIC, at)); }
-    if hdr.version != VERSION { return Result.Err(cerr(ERR_BAD_VERSION, at + 4)); }
-    if (hdr.flags & ~KNOWN_FLAGS) != 0 { return Result.Err(cerr(ERR_BAD_FLAGS, at + 7)); }
-    let is_resp = (hdr.flags & FLAG_RESPONSE) != 0;
-    if tag_is_request(hdr.tag) {
-        if is_resp || (hdr.flags & (FLAG_STREAM | FLAG_ACCEPTED | FLAG_PANIC)) != 0 {
-            return Result.Err(cerr(ERR_BAD_FLAGS, at + 7));
+impl DiagnosticRecord {
+    pub fn to_json(&self) -> Result<string.String, ProtoError> {
+        if self.severity.eq(DiagSeverity.Error) && self.fix.is_none() {
+            return Result.Err(perr(ERR_MISSING_FIX, 0));
         }
-        return Result.Ok(());
-    }
-    if tag_is_response(hdr.tag) {
-        if !is_resp {
-            return Result.Err(cerr(ERR_BAD_FLAGS, at + 7));
-        }
-        return Result.Ok(());
-    }
-    return Result.Err(cerr(ERR_BAD_TAG, at + 6));
-}
-
-fn write_device(out: &mut vec.Vec<u8>, d: &DeviceInfo) -> Result<(), CodecError> {
-    write_str(out, d.name.as_str())?;
-    write_le(out, d.cc_major as u64, 2);
-    write_le(out, d.cc_minor as u64, 2);
-    write_le(out, d.free_bytes, 8);
-    write_le(out, d.total_bytes, 8);
-    return Result.Ok(());
-}
-
-fn read_device(r: &mut Reader) -> Result<DeviceInfo, CodecError> {
-    let name = r.read_str()?;
-    let cc_major = r.read_u16()?;
-    let cc_minor = r.read_u16()?;
-    let free_bytes = r.read_u64()?;
-    let total_bytes = r.read_u64()?;
-    return Result.Ok(DeviceInfo.{ name: name, cc_major: cc_major, cc_minor: cc_minor, free_bytes: free_bytes, total_bytes: total_bytes });
-}
-
-fn write_budget(out: &mut vec.Vec<u8>, b: &HeapBudget) -> Result<(), CodecError> {
-    if b.gpu_mem_pct > 100 {
-        return Result.Err(cerr(ERR_BAD_ENUM, out.len()));
-    }
-    write_le(out, b.heap_max, 8);
-    write_le(out, b.heap_used, 8);
-    write_le(out, b.heap_free, 8);
-    out.push(b.gpu_mem_pct);
-    write_le(out, b.gpu_mem_bytes, 8);
-    write_le(out, b.idle_exit_s as u64, 4);
-    return Result.Ok(());
-}
-
-fn read_budget(r: &mut Reader) -> Result<HeapBudget, CodecError> {
-    let heap_max = r.read_u64()?;
-    let heap_used = r.read_u64()?;
-    let heap_free = r.read_u64()?;
-    let pct_at = r.at;
-    let gpu_mem_pct = r.read_u8()?;
-    if gpu_mem_pct > 100 {
-        return Result.Err(cerr(ERR_BAD_ENUM, pct_at));
-    }
-    let gpu_mem_bytes = r.read_u64()?;
-    let idle_exit_s = r.read_u32()?;
-    return Result.Ok(HeapBudget.{
-        heap_max: heap_max,
-        heap_used: heap_used,
-        heap_free: heap_free,
-        gpu_mem_pct: gpu_mem_pct,
-        gpu_mem_bytes: gpu_mem_bytes,
-        idle_exit_s: idle_exit_s,
-    });
-}
-
-fn write_timings(out: &mut vec.Vec<u8>, ts: &[StageTiming]) -> Result<(), CodecError> {
-    if ts.len() > (MAX_TIMINGS as usize) {
-        return Result.Err(cerr(ERR_OVERSIZED, out.len()));
-    }
-    write_le(out, ts.len() as u64, 4);
-    for i in 0..ts.len() {
-        let t = ts[i];
-        if t.stage >= N_STAGES {
-            return Result.Err(cerr(ERR_BAD_ENUM, out.len()));
-        }
-        out.push(t.stage);
-        write_le(out, t.ms, 8);
-        write_le(out, t.items, 8);
-        write_le(out, t.rounds as u64, 4);
-        write_le(out, t.fallbacks as u64, 4);
-        write_le(out, t.peak_bytes, 8);
-    }
-    return Result.Ok(());
-}
-
-fn read_timings(r: &mut Reader) -> Result<vec.Vec<StageTiming>, CodecError> {
-    let n = r.read_count(MAX_TIMINGS)?;
-    let mut ts = vec.Vec::<StageTiming>.with_capacity(n);
-    for _ in 0..n {
-        let st_at = r.at;
-        let stage = r.read_u8()?;
-        if stage >= N_STAGES {
-            return Result.Err(cerr(ERR_BAD_ENUM, st_at));
-        }
-        let ms = r.read_u64()?;
-        let items = r.read_u64()?;
-        let rounds = r.read_u32()?;
-        let fallbacks = r.read_u32()?;
-        let peak_bytes = r.read_u64()?;
-        ts.push(StageTiming.{ stage: stage, ms: ms, items: items, rounds: rounds, fallbacks: fallbacks, peak_bytes: peak_bytes });
-    }
-    return Result.Ok(ts);
-}
-
-fn build_req_flags(o: &BuildOptions) -> u16 {
-    let mut f: u16 = FLAG_NONE;
-    if o.release { f = f | FLAG_RELEASE; }
-    if o.timings { f = f | FLAG_TIMINGS; }
-    if o.diag_json { f = f | FLAG_DIAG_JSON; }
-    if o.links_c { f = f | FLAG_C_LINK; }
-    return f;
-}
-
-fn write_build_req(out: &mut vec.Vec<u8>, tag: u8, req: &BuildReq) -> Result<(), CodecError> {
-    if (req.options.dump_flags & ~KNOWN_DUMPS) != 0 {
-        return Result.Err(cerr(ERR_BAD_FLAGS, out.len()));
-    }
-    if req.options.features.len() > (MAX_FEATURES as usize) || req.files.len() > (MAX_LIST_LEN as usize) {
-        return Result.Err(cerr(ERR_OVERSIZED, out.len()));
-    }
-    write_header(out, tag, build_req_flags(&req.options));
-    write_str(out, req.root.as_str())?;
-    out.push(req.options.compiler.to_wire());
-    out.push(req.options.target.to_wire());
-    out.push(req.options.command.to_wire());
-    write_le(out, req.options.dump_flags as u64, 4);
-    write_str(out, req.options.dump_dir.as_str())?;
-    write_le(out, req.options.features.len() as u64, 4);
-    for i in 0..req.options.features.len() {
-        write_str(out, req.options.features.get_ref(i).as_str())?;
-    }
-    write_str(out, req.options.test_panic_at.as_str())?;
-    write_le(out, req.options.test_lex_sparse_slots as u64, 4);
-    write_le(out, req.files.len() as u64, 4);
-    for i in 0..req.files.len() {
-        let f = req.files.get_ref(i);
-        write_str(out, f.path.as_str())?;
-        write_le(out, f.mtime_ns, 8);
-        write_le(out, f.size, 8);
-        let digest = f.hash128.to_be_bytes();
-        out.extend_from_slice(&digest);
-    }
-    return Result.Ok(());
-}
-
-fn read_build_req(r: &mut Reader, hdr: FrameHeader) -> Result<BuildReq, CodecError> {
-    let root = r.read_str()?;
-    let comp_at = r.at;
-    let comp_b = r.read_u8()?;
-    let compiler = match CompilerMode.from_wire(comp_b) {
-        Option.Some(m) => m,
-        Option.None => { return Result.Err(cerr(ERR_BAD_ENUM, comp_at)); }
-    };
-    let tgt_at = r.at;
-    let tgt_b = r.read_u8()?;
-    let target = match TargetId.from_wire(tgt_b) {
-        Option.Some(t) => t,
-        Option.None => { return Result.Err(cerr(ERR_BAD_ENUM, tgt_at)); }
-    };
-    let cmd_at = r.at;
-    let cmd_b = r.read_u8()?;
-    let command = match CommandKind.from_wire(cmd_b) {
-        Option.Some(c) => c,
-        Option.None => { return Result.Err(cerr(ERR_BAD_ENUM, cmd_at)); }
-    };
-    if hdr.tag == TAG_CHECK && !command.eq(CommandKind.Check) {
-        return Result.Err(cerr(ERR_BAD_ENUM, cmd_at));
-    }
-    if hdr.tag == TAG_BUILD && command.eq(CommandKind.Check) {
-        return Result.Err(cerr(ERR_BAD_ENUM, cmd_at));
-    }
-    let dump_at = r.at;
-    let dump_flags = r.read_u32()?;
-    if (dump_flags & ~KNOWN_DUMPS) != 0 {
-        return Result.Err(cerr(ERR_BAD_FLAGS, dump_at));
-    }
-    let dump_dir = r.read_str()?;
-    let nf = r.read_count(MAX_FEATURES)?;
-    let mut features = vec.Vec::<string.String>.with_capacity(nf);
-    for _ in 0..nf {
-        features.push(r.read_str()?);
-    }
-    let test_panic_at = r.read_str()?;
-    let test_lex_sparse_slots = r.read_u32()?;
-    let nfiles = r.read_count(MAX_LIST_LEN)?;
-    let mut files = vec.Vec::<FileMeta>.with_capacity(nfiles);
-    for _ in 0..nfiles {
-        let path = r.read_str()?;
-        let mtime_ns = r.read_u64()?;
-        let size = r.read_u64()?;
-        let hash128 = r.read_digest()?;
-        files.push(FileMeta.{ path: path, mtime_ns: mtime_ns, size: size, hash128: hash128 });
-    }
-    let opts = BuildOptions.{
-        compiler: compiler,
-        target: target,
-        command: command,
-        release: (hdr.flags & FLAG_RELEASE) != 0,
-        timings: (hdr.flags & FLAG_TIMINGS) != 0,
-        diag_json: (hdr.flags & FLAG_DIAG_JSON) != 0,
-        links_c: (hdr.flags & FLAG_C_LINK) != 0,
-        dump_flags: dump_flags,
-        dump_dir: dump_dir,
-        features: features,
-        test_panic_at: test_panic_at,
-        test_lex_sparse_slots: test_lex_sparse_slots,
-    };
-    return Result.Ok(BuildReq.{ root: root, options: opts, files: files });
-}
-
-fn encode_payload(out: &mut vec.Vec<u8>, msg: &WireMsg) -> Result<(), CodecError> {
-    match msg {
-        WireMsg.Hello(h) => {
-            write_header(out, TAG_HELLO, FLAG_NONE);
-            write_str(out, h.build_id.as_str())?;
-            write_le(out, h.protocol_ver as u64, 2);
-        }
-        WireMsg.HelloAck(a) => {
-            let f = FLAG_RESPONSE | (if a.accepted then FLAG_ACCEPTED else 0u16);
-            write_header(out, TAG_HELLO_ACK, f);
-            out.push(if a.accepted then 1u8 else 0u8);
-            write_str(out, a.build_id.as_str())?;
-            write_device(out, &a.device)?;
-            write_budget(out, &a.budget)?;
-        }
-        WireMsg.Build(b) => {
-            if b.options.command.eq(CommandKind.Check) {
-                return Result.Err(cerr(ERR_BAD_ENUM, out.len()));
+        let mut out = string.String.with_capacity(192);
+        out.push('{');
+        push_json_kv_str(&mut out, false, "kind", "diagnostic");
+        push_json_kv_str(&mut out, true, "code", self.code.as_str());
+        push_json_kv_str(&mut out, true, "severity", self.severity.as_str());
+        push_json_kv_str(&mut out, true, "message", self.message.as_str());
+        push_json_kv_str(&mut out, true, "case", self.case_name.as_str());
+        match &self.primary {
+            Option.Some(sp) => {
+                out.push(',');
+                push_json_str(&mut out, "primary");
+                out.push(':');
+                push_json_span(&mut out, sp)?;
             }
-            write_build_req(out, TAG_BUILD, b)?;
+            Option.None => {}
         }
-        WireMsg.Check(b) => {
-            if !b.options.command.eq(CommandKind.Check) {
-                return Result.Err(cerr(ERR_BAD_ENUM, out.len()));
+        if !self.related.is_empty() {
+            out.push(',');
+            push_json_str(&mut out, "related");
+            out.push_str(":[");
+            for i in 0..self.related.len() {
+                if i > 0 { out.push(','); }
+                let rel = self.related.get_ref(i);
+                out.push('{');
+                push_json_str(&mut out, "span");
+                out.push(':');
+                push_json_span(&mut out, &rel.span)?;
+                push_json_kv_str(&mut out, true, "label", rel.label.as_str());
+                out.push('}');
             }
-            write_build_req(out, TAG_CHECK, b)?;
+            out.push(']');
         }
-        WireMsg.Status => {
-            write_header(out, TAG_STATUS, FLAG_NONE);
+        match &self.fix {
+            Option.Some(fx) => {
+                out.push(',');
+                push_json_str(&mut out, "fix");
+                out.push_str(":{");
+                push_json_kv_str(&mut out, false, "description", fx.description.as_str());
+                push_json_kv_str(&mut out, true, "applicability", fx.applicability.as_str());
+                if !fx.edits.is_empty() {
+                    out.push(',');
+                    push_json_str(&mut out, "edits");
+                    out.push_str(":[");
+                    for i in 0..fx.edits.len() {
+                        if i > 0 { out.push(','); }
+                        let ed = fx.edits.get_ref(i);
+                        out.push('{');
+                        push_json_str(&mut out, "span");
+                        out.push(':');
+                        push_json_span(&mut out, &ed.span)?;
+                        push_json_kv_str(&mut out, true, "replacement", ed.replacement.as_str());
+                        out.push('}');
+                    }
+                    out.push(']');
+                }
+                out.push('}');
+            }
+            Option.None => {}
         }
-        WireMsg.Evict(root) => {
-            write_header(out, TAG_EVICT, FLAG_NONE);
-            write_str(out, root.as_str())?;
+        match &self.help {
+            Option.Some(h) => {
+                push_json_kv_str(&mut out, true, "help", h.as_str());
+            }
+            Option.None => {}
         }
-        WireMsg.Shutdown => {
-            write_header(out, TAG_SHUTDOWN, FLAG_NONE);
-        }
-        WireMsg.Diag(d) => {
-            if d.severity > SEV_NOTE { return Result.Err(cerr(ERR_BAD_ENUM, out.len())); }
-            write_header(out, TAG_DIAG, FLAG_RESPONSE | FLAG_STREAM);
-            write_str(out, d.code.as_str())?;
-            out.push(d.severity);
-            write_str(out, d.case_name.as_str())?;
-            write_str(out, d.message.as_str())?;
-            write_str(out, d.fix.as_str())?;
-            out.push(if d.has_primary then 1u8 else 0u8);
-            write_str(out, d.file.as_str())?;
-            write_le(out, d.line as u64, 4);
-            write_le(out, d.col as u64, 4);
-            write_le(out, d.span_len as u64, 4);
-            write_le(out, d.offset as u64, 4);
-        }
-        WireMsg.Progress(p) => {
-            if p.stage >= N_STAGES { return Result.Err(cerr(ERR_BAD_ENUM, out.len())); }
-            write_header(out, TAG_PROGRESS, FLAG_RESPONSE | FLAG_STREAM);
-            out.push(p.stage);
-            write_le(out, p.ms, 8);
-        }
-        WireMsg.Stats(s) => {
-            write_header(out, TAG_STATS, FLAG_RESPONSE | FLAG_STREAM);
-            write_str(out, s.build_id.as_str())?;
-            write_device(out, &s.device)?;
-            write_budget(out, &s.budget)?;
-            write_le(out, s.sessions as u64, 4);
-            write_le(out, s.idle_s, 8);
-            write_timings(out, s.timings.as_slice())?;
-        }
-        WireMsg.Done(d) => {
-            write_header(out, TAG_DONE, FLAG_RESPONSE);
-            write_le(out, (d.exit_code as% u32) as u64, 4);
-            write_str(out, d.artifact.as_str())?;
-            write_str(out, d.summary.as_str())?;
-            write_timings(out, d.timings.as_slice())?;
-            out.push(if d.ran_on_gpu then 1u8 else 0u8);
-        }
-        WireMsg.Error(e) => {
-            let f = FLAG_RESPONSE | (if e.is_panic then FLAG_PANIC else 0u16);
-            write_header(out, TAG_ERROR, f);
-            write_le(out, (e.exit_code as% u32) as u64, 4);
-            out.push(if e.is_panic then 1u8 else 0u8);
-            write_str(out, e.report.as_str())?;
-        }
+        out.push('}');
+        return Result.Ok(out);
     }
-    return Result.Ok(());
+
+    pub fn to_diag_frame(&self) -> Result<DiagFrame, ProtoError> {
+        let json = self.to_json()?;
+        return Result.Ok(DiagFrame.{ json: json });
+    }
 }
 
-// Encodes `msg` as a u32 little-endian length-prefixed frame.
-pub fn encode_frame(msg: &WireMsg) -> Result<vec.Vec<u8>, CodecError> {
-    let mut out = vec.Vec::<u8>.with_capacity(64);
-    write_le(&mut out, 0, 4);
-    encode_payload(&mut out, msg)?;
-    let payload_len = out.len() - 4;
-    if payload_len > (MAX_FRAME_LEN as usize) {
-        return Result.Err(cerr(ERR_OVERSIZED, out.len()));
-    }
-    let plen32 = payload_len as% u32;
-    for k in 0..4usize {
-        out.as_mut_slice()[k] = (plen32 >> ((k * 8) as u32)) as% u8;
-    }
-    return Result.Ok(out);
-}
-
-// Reads and bounds-checks the 4-byte LE outer length prefix without overflowing `usize`.
-pub fn decode_frame_prefix(buf: &[u8]) -> Result<usize, CodecError> {
-    if buf.len() < 4 {
-        return Result.Err(cerr(ERR_TRUNCATED, buf.len()));
-    }
-    let mut r = Reader.new(&buf[0..4]);
-    let frame_len = r.read_u32()?;
-    if frame_len > MAX_FRAME_LEN {
-        return Result.Err(cerr(ERR_OVERSIZED, 0));
-    }
-    return Result.Ok(frame_len as usize);
-}
-
-fn decode_payload(r: &mut Reader) -> Result<WireMsg, CodecError> {
-    let hdr_at = r.at;
-    let hdr = FrameHeader.{
-        magic: r.read_u32()?,
-        version: r.read_u16()?,
-        tag: r.read_u8()?,
-        flags: r.read_u16()?,
-    };
-    validate_header(hdr, hdr_at)?;
-    if hdr.tag == TAG_HELLO {
-        let build_id = r.read_str()?;
-        let protocol_ver = r.read_u16()?;
-        return Result.Ok(WireMsg.Hello(HelloReq.{ build_id: build_id, protocol_ver: protocol_ver }));
-    }
-    if hdr.tag == TAG_HELLO_ACK {
-        let accepted = r.read_bool()?;
-        if accepted != ((hdr.flags & FLAG_ACCEPTED) != 0) {
-            return Result.Err(cerr(ERR_BAD_FLAGS, hdr_at + 7));
-        }
-        let build_id = r.read_str()?;
-        let device = read_device(r)?;
-        let budget = read_budget(r)?;
-        return Result.Ok(WireMsg.HelloAck(HelloAck.{ accepted: accepted, build_id: build_id, device: device, budget: budget }));
-    }
-    if hdr.tag == TAG_BUILD {
-        return Result.Ok(WireMsg.Build(read_build_req(r, hdr)?));
-    }
-    if hdr.tag == TAG_CHECK {
-        return Result.Ok(WireMsg.Check(read_build_req(r, hdr)?));
-    }
-    if hdr.tag == TAG_STATUS {
-        return Result.Ok(WireMsg.Status);
-    }
-    if hdr.tag == TAG_EVICT {
-        return Result.Ok(WireMsg.Evict(r.read_str()?));
-    }
-    if hdr.tag == TAG_SHUTDOWN {
-        return Result.Ok(WireMsg.Shutdown);
-    }
-    if hdr.tag == TAG_DIAG {
-        let code = r.read_str()?;
-        let sev_at = r.at;
-        let severity = r.read_u8()?;
-        if severity > SEV_NOTE { return Result.Err(cerr(ERR_BAD_ENUM, sev_at)); }
-        let case_name = r.read_str()?;
-        let message = r.read_str()?;
-        let fix = r.read_str()?;
-        let has_primary = r.read_bool()?;
-        let file = r.read_str()?;
-        let line = r.read_u32()?;
-        let col = r.read_u32()?;
-        let span_len = r.read_u32()?;
-        let offset = r.read_u32()?;
-        return Result.Ok(WireMsg.Diag(DiagFrame.{
-            code: code,
-            severity: severity,
-            case_name: case_name,
-            message: message,
-            fix: fix,
-            has_primary: has_primary,
-            file: file,
-            line: line,
-            col: col,
-            span_len: span_len,
-            offset: offset,
-        }));
-    }
-    if hdr.tag == TAG_PROGRESS {
-        let st_at = r.at;
-        let stage = r.read_u8()?;
-        if stage >= N_STAGES { return Result.Err(cerr(ERR_BAD_ENUM, st_at)); }
-        let ms = r.read_u64()?;
-        return Result.Ok(WireMsg.Progress(ProgressFrame.{ stage: stage, ms: ms }));
-    }
-    if hdr.tag == TAG_STATS {
-        let build_id = r.read_str()?;
-        let device = read_device(r)?;
-        let budget = read_budget(r)?;
-        let sessions = r.read_u32()?;
-        let idle_s = r.read_u64()?;
-        let timings = read_timings(r)?;
-        return Result.Ok(WireMsg.Stats(StatsFrame.{
-            build_id: build_id,
-            device: device,
-            budget: budget,
-            sessions: sessions,
-            idle_s: idle_s,
-            timings: timings,
-        }));
-    }
-    if hdr.tag == TAG_DONE {
-        let exit_code = r.read_i32()?;
-        let artifact = r.read_str()?;
-        let summary = r.read_str()?;
-        let timings = read_timings(r)?;
-        let ran_on_gpu = r.read_bool()?;
-        return Result.Ok(WireMsg.Done(DoneFrame.{
-            exit_code: exit_code,
-            artifact: artifact,
-            summary: summary,
-            timings: timings,
-            ran_on_gpu: ran_on_gpu,
-        }));
-    }
-    if hdr.tag == TAG_ERROR {
-        let exit_code = r.read_i32()?;
-        let is_panic = r.read_bool()?;
-        if is_panic != ((hdr.flags & FLAG_PANIC) != 0) {
-            return Result.Err(cerr(ERR_BAD_FLAGS, hdr_at + 7));
-        }
-        let report = r.read_str()?;
-        return Result.Ok(WireMsg.Error(ErrorFrame.{ exit_code: exit_code, is_panic: is_panic, report: report }));
-    }
-    return Result.Err(cerr(ERR_BAD_TAG, hdr_at + 6));
-}
-
-fn frame_body(buf: &[u8], min_len: usize) -> Result<&[u8], CodecError> from buf {
-    let frame_len = decode_frame_prefix(buf)?;
-    if frame_len < min_len {
-        return Result.Err(cerr(ERR_TRUNCATED, buf.len()));
-    }
-    let rem = buf.len() - 4;
-    if rem < frame_len {
-        return Result.Err(cerr(ERR_TRUNCATED, buf.len()));
-    }
-    if rem > frame_len {
-        return Result.Err(cerr(ERR_LENGTH_MISMATCH, 4 + frame_len));
-    }
-    return Result.Ok(&buf[4..4 + frame_len]);
-}
-
-// Decodes one complete length-prefixed frame and enforces strict EOF (`at == buf.len()`).
-pub fn decode_frame(buf: &[u8]) -> Result<WireMsg, CodecError> {
-    let body = frame_body(buf, HEADER_LEN)?;
-    let mut r = Reader.new(body);
-    let msg = decode_payload(&mut r)?;
-    r.finish()?;
-    return Result.Ok(msg);
-}
-
-// ---- Definite-length CBOR wire helpers for panic-sink prefix and canonical frames ----
+// ---- Definite-length canonical CBOR encoder ----
 
 pub fn cbor_push_head(out: &mut vec.Vec<u8>, major: u8, val: u64) {
     let mt = major << 5;
-    if val < 24 {
+    if val <= 23 {
         out.push(mt | (val as% u8));
     } else if val <= 0xFF {
         out.push(mt | 24);
@@ -1166,96 +920,1149 @@ pub fn cbor_push_head(out: &mut vec.Vec<u8>, major: u8, val: u64) {
     }
 }
 
-pub fn cbor_push_text(out: &mut vec.Vec<u8>, s: &str) {
+pub fn cbor_push_text(out: &mut vec.Vec<u8>, s: &str) -> Result<(), ProtoError> {
     let b = mem.str_bytes(s);
+    if b.len() > MAX_STRING_LEN {
+        return Result.Err(perr(ERR_COUNT_TOO_LARGE, out.len()));
+    }
     cbor_push_head(out, 3, b.len() as u64);
     out.extend_from_slice(b);
+    return Result.Ok(());
 }
 
-fn cbor_read_be(r: &mut Reader, nbytes: usize) -> Result<u64, CodecError> {
-    let bytes = r.slice(nbytes)?;
-    let mut acc: u64 = 0;
-    for k in 0..nbytes {
-        acc = (acc << 8) | (bytes[k] as u64);
+fn cbor_push_bytes(out: &mut vec.Vec<u8>, b: &[u8]) -> Result<(), ProtoError> {
+    if b.len() > MAX_STRING_LEN {
+        return Result.Err(perr(ERR_COUNT_TOO_LARGE, out.len()));
     }
-    return Result.Ok(acc);
+    cbor_push_head(out, 2, b.len() as u64);
+    out.extend_from_slice(b);
+    return Result.Ok(());
 }
 
-fn cbor_read_head(r: &mut Reader) -> Result<(u8, u64), CodecError> {
-    let pos = r.at;
-    let b = r.read_u8()?;
-    let major = b >> 5;
-    let info = b & 31;
-    if info < 24 { return Result.Ok((major, info as u64)); }
-    if info == 24 { return Result.Ok((major, r.read_u8()? as u64)); }
-    if info == 25 { return Result.Ok((major, cbor_read_be(r, 2)?)); }
-    if info == 26 { return Result.Ok((major, cbor_read_be(r, 4)?)); }
-    if info == 27 { return Result.Ok((major, cbor_read_be(r, 8)?)); }
-    return Result.Err(cerr(ERR_CBOR_INVALID, pos));
+fn cbor_push_int(out: &mut vec.Vec<u8>, v: i64) {
+    if v >= 0 {
+        cbor_push_head(out, 0, v as% u64);
+    } else {
+        cbor_push_head(out, 1, ~(v as% u64));
+    }
 }
 
-fn cbor_read_text(r: &mut Reader) -> Result<string.String, CodecError> {
-    let pos = r.at;
-    let (major, len64) = cbor_read_head(r)?;
-    if major != 3 { return Result.Err(cerr(ERR_CBOR_INVALID, pos)); }
-    if len64 > (MAX_STRING_LEN as u64) { return Result.Err(cerr(ERR_OVERSIZED, pos)); }
-    let bytes = r.slice(len64 as usize)?;
-    return bytes_to_string(bytes, pos);
+fn is_finite_nonneg(v: f64) -> bool {
+    let bits = mem.f64_bits(v);
+    let exp = (bits >> 52) & 0x7FF;
+    return exp != 0x7FF && v >= 0.0f64;
 }
 
-// CBOR prefix registered with the host panic sink: `{ "kind": "Fail", "exit": 3, "report": `.
-// Appending one CBOR text string yields a well-formed 3-entry CBOR `Fail` map.
+fn cbor_push_f64_nonneg(out: &mut vec.Vec<u8>, v: f64) -> Result<(), ProtoError> {
+    if !is_finite_nonneg(v) {
+        return Result.Err(perr(ERR_INVALID_VALUE, out.len()));
+    }
+    out.push(0xFB);
+    let bits = mem.f64_bits(v);
+    for k in 0..8usize {
+        out.push((bits >> (((7 - k) * 8) as u64)) as% u8);
+    }
+    return Result.Ok(());
+}
+
+fn put_kv_text(out: &mut vec.Vec<u8>, k: &str, v: &str) -> Result<(), ProtoError> {
+    cbor_push_text(out, k)?;
+    return cbor_push_text(out, v);
+}
+
+fn put_kv_u64(out: &mut vec.Vec<u8>, k: &str, v: u64) -> Result<(), ProtoError> {
+    cbor_push_text(out, k)?;
+    cbor_push_head(out, 0, v);
+    return Result.Ok(());
+}
+
+fn put_kv_int(out: &mut vec.Vec<u8>, k: &str, v: i64) -> Result<(), ProtoError> {
+    cbor_push_text(out, k)?;
+    cbor_push_int(out, v);
+    return Result.Ok(());
+}
+
+fn put_kv_bool(out: &mut vec.Vec<u8>, k: &str, v: bool) -> Result<(), ProtoError> {
+    cbor_push_text(out, k)?;
+    out.push(if v then 0xF5u8 else 0xF4u8);
+    return Result.Ok(());
+}
+
+fn put_kv_f64_nonneg(out: &mut vec.Vec<u8>, k: &str, v: f64) -> Result<(), ProtoError> {
+    cbor_push_text(out, k)?;
+    return cbor_push_f64_nonneg(out, v);
+}
+
+// Exact CBOR prefix `{ "kind": "Fail", "exit": 3, "report": ` registered with the GPU shim panic sink.
 pub fn panic_sink_cbor_prefix() -> vec.Vec<u8> {
-    let mut out = vec.Vec::<u8>.with_capacity(32);
+    let mut out = vec.Vec::<u8>.with_capacity(24);
     cbor_push_head(&mut out, 5, 3);
-    cbor_push_text(&mut out, "kind");
-    cbor_push_text(&mut out, "Fail");
-    cbor_push_text(&mut out, "exit");
+    let _ = cbor_push_text(&mut out, "kind");
+    let _ = cbor_push_text(&mut out, "Fail");
+    let _ = cbor_push_text(&mut out, "exit");
     cbor_push_head(&mut out, 0, 3);
-    cbor_push_text(&mut out, "report");
+    let _ = cbor_push_text(&mut out, "report");
     return out;
 }
 
-// Builds a complete u32-LE length-prefixed CBOR `Fail` frame from `panic_sink_cbor_prefix()`.
-pub fn encode_cbor_fail_frame(report: &str) -> Result<vec.Vec<u8>, CodecError> {
-    let prefix = panic_sink_cbor_prefix();
-    let rb = mem.str_bytes(report);
-    if rb.len() > (MAX_STRING_LEN as usize) {
-        return Result.Err(cerr(ERR_OVERSIZED, 0));
+fn encode_device(out: &mut vec.Vec<u8>, d: &DeviceInfo) -> Result<(), ProtoError> {
+    cbor_push_head(out, 5, 3);
+    put_kv_text(out, "name", d.name.as_str())?;
+    cbor_push_text(out, "cc")?;
+    cbor_push_head(out, 4, 2);
+    cbor_push_head(out, 0, d.cc_major as u64);
+    cbor_push_head(out, 0, d.cc_minor as u64);
+    return put_kv_u64(out, "free", d.free_mem);
+}
+
+fn encode_hello_ack(out: &mut vec.Vec<u8>, kind: &str, h: &HelloAckFrame) -> Result<(), ProtoError> {
+    let nfields: usize = 4 + (if h.reason.is_some() then 1usize else 0usize);
+    cbor_push_head(out, 5, nfields as u64);
+    put_kv_text(out, "kind", kind)?;
+    put_kv_text(out, "build_id", h.build_id.as_str())?;
+    cbor_push_text(out, "device")?;
+    encode_device(out, &h.device)?;
+    put_kv_u64(out, "heap_max", h.heap_max)?;
+    match &h.reason {
+        Option.Some(r) => { put_kv_text(out, "reason", r.as_str())?; }
+        Option.None => {}
     }
-    let mut body = vec.Vec::<u8>.with_capacity(prefix.len() + 9 + rb.len());
-    body.extend_from_slice(prefix.as_slice());
-    cbor_push_text(&mut body, report);
-    if body.len() > (MAX_FRAME_LEN as usize) {
-        return Result.Err(cerr(ERR_OVERSIZED, 0));
+    return Result.Ok(());
+}
+
+fn encode_build_options(out: &mut vec.Vec<u8>, opts: &BuildOptions) -> Result<(), ProtoError> {
+    if opts.features.len() > MAX_FEATURES {
+        return Result.Err(perr(ERR_COUNT_TOO_LARGE, out.len()));
     }
-    let mut out = vec.Vec::<u8>.with_capacity(4 + body.len());
-    write_le(&mut out, body.len() as u64, 4);
-    out.extend_from_slice(body.as_slice());
+    let dump_names = dumps_to_names(opts.dumps)?;
+    let nfields: usize = 8
+        + (if opts.dump_dir.is_some() then 1usize else 0usize)
+        + (if opts.out_path.is_some() then 1usize else 0usize)
+        + (if opts.test_panic_at.is_some() then 1usize else 0usize)
+        + (if opts.test_lex_sparse_slots.is_some() then 1usize else 0usize);
+    cbor_push_head(out, 5, nfields as u64);
+    put_kv_text(out, "compiler", opts.compiler.as_str())?;
+    put_kv_text(out, "target", opts.target.as_str())?;
+    put_kv_bool(out, "release", opts.release)?;
+    put_kv_bool(out, "timings", opts.timings)?;
+    put_kv_bool(out, "alloc_check", opts.alloc_check)?;
+    put_kv_text(out, "diagnostics", opts.diagnostics.as_str())?;
+    cbor_push_text(out, "dump")?;
+    cbor_push_head(out, 4, dump_names.len() as u64);
+    for i in 0..dump_names.len() {
+        cbor_push_text(out, dump_names.get_ref(i).as_str())?;
+    }
+    cbor_push_text(out, "features")?;
+    cbor_push_head(out, 4, opts.features.len() as u64);
+    for i in 0..opts.features.len() {
+        cbor_push_text(out, opts.features.get_ref(i).as_str())?;
+    }
+    match &opts.dump_dir {
+        Option.Some(d) => { put_kv_text(out, "dump_dir", d.as_str())?; }
+        Option.None => {}
+    }
+    match &opts.out_path {
+        Option.Some(p) => { put_kv_text(out, "out_path", p.as_str())?; }
+        Option.None => {}
+    }
+    match &opts.test_panic_at {
+        Option.Some(st) => { put_kv_text(out, "test_panic_at", st.as_str())?; }
+        Option.None => {}
+    }
+    match opts.test_lex_sparse_slots {
+        Option.Some(k) => { put_kv_u64(out, "test_lex_sparse_slots", k as u64)?; }
+        Option.None => {}
+    }
+    return Result.Ok(());
+}
+
+fn encode_files(out: &mut vec.Vec<u8>, files: &[PackageFile]) -> Result<(), ProtoError> {
+    if files.len() > MAX_FILES {
+        return Result.Err(perr(ERR_COUNT_TOO_LARGE, out.len()));
+    }
+    cbor_push_head(out, 4, files.len() as u64);
+    for i in 0..files.len() {
+        let f = &files[i];
+        cbor_push_head(out, 5, 4);
+        put_kv_text(out, "path", f.path.as_str())?;
+        put_kv_int(out, "mtime", f.mtime_ns)?;
+        put_kv_u64(out, "size", f.size)?;
+        cbor_push_text(out, "hash128")?;
+        let be = f.hash128.to_be_bytes();
+        cbor_push_bytes(out, &be)?;
+    }
+    return Result.Ok(());
+}
+
+impl Request {
+    pub fn kind_name(&self) -> &str {
+        return match self {
+            Request.Hello(_) => "Hello",
+            Request.Build(_) => "Build",
+            Request.Status => "Status",
+            Request.Evict(_) => "Evict",
+            Request.Shutdown => "Shutdown",
+        };
+    }
+
+    pub fn encode(&self) -> Result<vec.Vec<u8>, ProtoError> {
+        let mut out = vec.Vec::<u8>.with_capacity(64);
+        match self {
+            Request.Hello(h) => {
+                cbor_push_head(&mut out, 5, 3);
+                put_kv_text(&mut out, "kind", "Hello")?;
+                put_kv_text(&mut out, "build_id", h.build_id.as_str())?;
+                put_kv_u64(&mut out, "protocol", h.protocol as u64)?;
+            }
+            Request.Build(b) => {
+                cbor_push_head(&mut out, 5, 5);
+                put_kv_text(&mut out, "kind", "Build")?;
+                put_kv_text(&mut out, "root", b.root.as_str())?;
+                put_kv_text(&mut out, "command", b.command.as_str())?;
+                cbor_push_text(&mut out, "options")?;
+                encode_build_options(&mut out, &b.options)?;
+                cbor_push_text(&mut out, "files")?;
+                encode_files(&mut out, b.files.as_slice())?;
+            }
+            Request.Status => {
+                cbor_push_head(&mut out, 5, 1);
+                put_kv_text(&mut out, "kind", "Status")?;
+            }
+            Request.Evict(root) => {
+                cbor_push_head(&mut out, 5, 2);
+                put_kv_text(&mut out, "kind", "Evict")?;
+                put_kv_text(&mut out, "root", root.as_str())?;
+            }
+            Request.Shutdown => {
+                cbor_push_head(&mut out, 5, 1);
+                put_kv_text(&mut out, "kind", "Shutdown")?;
+            }
+        }
+        if out.len() > MAX_FRAME_LEN {
+            return Result.Err(perr(ERR_FRAME_TOO_LARGE, out.len()));
+        }
+        return Result.Ok(out);
+    }
+}
+
+impl Response {
+    pub fn kind_name(&self) -> &str {
+        return match self {
+            Response.HelloOk(_) => "HelloOk",
+            Response.Mismatch(_) => "Mismatch",
+            Response.Progress(_) => "Progress",
+            Response.Diag(_) => "Diag",
+            Response.Done(_) => "Done",
+            Response.Fail(_) => "Fail",
+            Response.StatusOk(_) => "StatusOk",
+        };
+    }
+
+    pub fn encode(&self) -> Result<vec.Vec<u8>, ProtoError> {
+        let mut out = vec.Vec::<u8>.with_capacity(64);
+        match self {
+            Response.HelloOk(h) => { encode_hello_ack(&mut out, "HelloOk", h)?; }
+            Response.Mismatch(h) => { encode_hello_ack(&mut out, "Mismatch", h)?; }
+            Response.Progress(p) => {
+                cbor_push_head(&mut out, 5, 3);
+                put_kv_text(&mut out, "kind", "Progress")?;
+                put_kv_text(&mut out, "stage", p.stage.as_str())?;
+                put_kv_f64_nonneg(&mut out, "ms", p.ms)?;
+            }
+            Response.Diag(d) => {
+                cbor_push_head(&mut out, 5, 2);
+                put_kv_text(&mut out, "kind", "Diag")?;
+                put_kv_text(&mut out, "json", d.json.as_str())?;
+            }
+            Response.Done(d) => {
+                if d.timings.len() > MAX_TIMINGS {
+                    return Result.Err(perr(ERR_COUNT_TOO_LARGE, out.len()));
+                }
+                let nfields: usize = 5 + (if d.artifact.is_some() then 1usize else 0usize);
+                cbor_push_head(&mut out, 5, nfields as u64);
+                put_kv_text(&mut out, "kind", "Done")?;
+                put_kv_int(&mut out, "exit", d.exit_code as i64)?;
+                match &d.artifact {
+                    Option.Some(art) => { put_kv_text(&mut out, "artifact", art.as_str())?; }
+                    Option.None => {}
+                }
+                put_kv_text(&mut out, "summary", d.summary.as_str())?;
+                cbor_push_text(&mut out, "timings")?;
+                cbor_push_head(&mut out, 4, d.timings.len() as u64);
+                for i in 0..d.timings.len() {
+                    let t = d.timings.get_ref(i);
+                    let tfields: usize = 3
+                        + (if t.rounds.is_some() then 1usize else 0usize)
+                        + (if t.fallbacks.is_some() then 1usize else 0usize);
+                    cbor_push_head(&mut out, 5, tfields as u64);
+                    put_kv_text(&mut out, "stage", t.stage.as_str())?;
+                    put_kv_f64_nonneg(&mut out, "ms", t.ms)?;
+                    put_kv_u64(&mut out, "items", t.items)?;
+                    match t.rounds {
+                        Option.Some(r) => { put_kv_u64(&mut out, "rounds", r)?; }
+                        Option.None => {}
+                    }
+                    match t.fallbacks {
+                        Option.Some(fb) => { put_kv_u64(&mut out, "fallbacks", fb)?; }
+                        Option.None => {}
+                    }
+                }
+                put_kv_text(&mut out, "ran_on", d.ran_on.as_str())?;
+            }
+            Response.Fail(f) => {
+                if f.exit_code != 3 {
+                    return Result.Err(perr(ERR_INVALID_VALUE, out.len()));
+                }
+                cbor_push_head(&mut out, 5, 3);
+                put_kv_text(&mut out, "kind", "Fail")?;
+                put_kv_int(&mut out, "exit", 3)?;
+                put_kv_text(&mut out, "report", f.report.as_str())?;
+            }
+            Response.StatusOk(s) => {
+                let nfields: usize = 9
+                    + (if s.socket_path.is_some() then 1usize else 0usize)
+                    + (if s.log_path.is_some() then 1usize else 0usize)
+                    + (if s.pid.is_some() then 1usize else 0usize);
+                cbor_push_head(&mut out, 5, nfields as u64);
+                put_kv_text(&mut out, "kind", "StatusOk")?;
+                put_kv_text(&mut out, "build_id", s.build_id.as_str())?;
+                cbor_push_text(&mut out, "device")?;
+                encode_device(&mut out, &s.device)?;
+                put_kv_u64(&mut out, "heap_max", s.heap_max)?;
+                put_kv_u64(&mut out, "heap_used", s.heap_used)?;
+                put_kv_u64(&mut out, "sessions", s.sessions as u64)?;
+                put_kv_u64(&mut out, "idle_s", s.idle_s)?;
+                put_kv_text(&mut out, "gpu_mem", s.gpu_mem.as_str())?;
+                put_kv_text(&mut out, "idle_exit", s.idle_exit.as_str())?;
+                match &s.socket_path {
+                    Option.Some(sock) => { put_kv_text(&mut out, "socket", sock.as_str())?; }
+                    Option.None => {}
+                }
+                match &s.log_path {
+                    Option.Some(lp) => { put_kv_text(&mut out, "log", lp.as_str())?; }
+                    Option.None => {}
+                }
+                match s.pid {
+                    Option.Some(pid) => { put_kv_u64(&mut out, "pid", pid as u64)?; }
+                    Option.None => {}
+                }
+            }
+        }
+        if out.len() > MAX_FRAME_LEN {
+            return Result.Err(perr(ERR_FRAME_TOO_LARGE, out.len()));
+        }
+        return Result.Ok(out);
+    }
+}
+
+impl WireMsg {
+    pub fn encode(&self) -> Result<vec.Vec<u8>, ProtoError> {
+        return match self {
+            WireMsg.Req(r) => r.encode(),
+            WireMsg.Resp(r) => r.encode(),
+        };
+    }
+}
+
+// ---- Non-recursive canonical CBOR decoder ----
+
+enum CborNode {
+    UInt(u64),
+    NegInt(i64),
+    Bytes(vec.Vec<u8>),
+    Text(string.String),
+    Array { start: usize, len: usize },
+    Map { start: usize, len: usize },
+    Bool(bool),
+    Null,
+    Float(f64),
+}
+
+struct CborDoc {
+    nodes: vec.Vec<CborNode>,
+    arr_items: vec.Vec<usize>,
+    map_entries: vec.Vec<(string.String, usize)>,
+}
+
+struct OpenContainer {
+    node_idx: usize,
+    is_map: bool,
+    rem: usize,
+    expect_key: bool,
+    pending_key: Option<string.String>,
+    arr_items: vec.Vec<usize>,
+    map_entries: vec.Vec<(string.String, usize)>,
+}
+
+view struct ByteReader {
+    data: &[u8],
+    at: usize,
+}
+
+impl ByteReader {
+    fn new(data: &[u8]) -> ByteReader from data {
+        return ByteReader.{ data: data, at: 0 };
+    }
+
+    fn remaining(&self) -> usize {
+        return self.data.len() -| self.at;
+    }
+
+    fn slice(&mut self, n: usize) -> Result<&[u8], ProtoError> from copy self {
+        if n > self.remaining() {
+            return Result.Err(perr(ERR_UNEXPECTED_EOF, self.at));
+        }
+        let lo = self.at;
+        let hi = lo + n;
+        self.at = hi;
+        return Result.Ok(&self.data[lo..hi]);
+    }
+
+    fn read_u8(&mut self) -> Result<u8, ProtoError> {
+        let s = self.slice(1)?;
+        return Result.Ok(s[0]);
+    }
+
+    fn read_be_u64(&mut self, nbytes: usize) -> Result<u64, ProtoError> {
+        let s = self.slice(nbytes)?;
+        let mut acc: u64 = 0;
+        for k in 0..nbytes {
+            acc = (acc << 8) | (s[k] as u64);
+        }
+        return Result.Ok(acc);
+    }
+
+    // Decodes a CBOR argument and enforces minimal canonical integer representation.
+    fn read_arg(&mut self, addtl: u8, head_pos: usize) -> Result<u64, ProtoError> {
+        if addtl <= 23 { return Result.Ok(addtl as u64); }
+        if addtl == 24 {
+            let v = self.read_u8()? as u64;
+            if v < 24 { return Result.Err(perr(ERR_INVALID_CBOR, head_pos)); }
+            return Result.Ok(v);
+        }
+        if addtl == 25 {
+            let v = self.read_be_u64(2)?;
+            if v <= 0xFF { return Result.Err(perr(ERR_INVALID_CBOR, head_pos)); }
+            return Result.Ok(v);
+        }
+        if addtl == 26 {
+            let v = self.read_be_u64(4)?;
+            if v <= 0xFFFF { return Result.Err(perr(ERR_INVALID_CBOR, head_pos)); }
+            return Result.Ok(v);
+        }
+        if addtl == 27 {
+            let v = self.read_be_u64(8)?;
+            if v <= 0xFFFF_FFFF { return Result.Err(perr(ERR_INVALID_CBOR, head_pos)); }
+            return Result.Ok(v);
+        }
+        if addtl == 31 {
+            return Result.Err(perr(ERR_INDEFINITE_LENGTH, head_pos));
+        }
+        return Result.Err(perr(ERR_INVALID_CBOR, head_pos));
+    }
+
+    fn read_len(&mut self, addtl: u8, head_pos: usize, max_val: usize) -> Result<usize, ProtoError> {
+        let raw = self.read_arg(addtl, head_pos)?;
+        if raw > (max_val as u64) {
+            return Result.Err(perr(ERR_COUNT_TOO_LARGE, head_pos));
+        }
+        return Result.Ok(raw as% usize);
+    }
+}
+
+fn decode_f16(raw: u16) -> f64 {
+    let sign = ((raw & 0x8000) as u64) << 48;
+    let exp = (raw >> 10) & 0x1F;
+    let frac = raw & 0x03FF;
+    if exp == 0 {
+        if frac == 0 {
+            return mem.f64_from_bits(sign);
+        }
+        let mut m = frac as u32;
+        let mut e: u64 = 1023 - 15 + 1;
+        while (m & 0x0400) == 0 {
+            m = m << 1;
+            e = e - 1;
+        }
+        let frac64 = ((m & 0x03FF) as u64) << 42;
+        return mem.f64_from_bits(sign | (e << 52) | frac64);
+    }
+    if exp == 31 {
+        if frac == 0 {
+            return mem.f64_from_bits(sign | (0x7FFu64 << 52));
+        }
+        return mem.f64_from_bits(0x7FF8_0000_0000_0000u64);
+    }
+    let exp64 = (exp as u64) + (1023 - 15);
+    let frac64 = (frac as u64) << 42;
+    return mem.f64_from_bits(sign | (exp64 << 52) | frac64);
+}
+
+fn attach_child(stack: &mut vec.Vec<OpenContainer>, child_idx: usize, pos: usize) -> Result<bool, ProtoError> {
+    if stack.is_empty() {
+        return Result.Ok(true);
+    }
+    let top_i = stack.len() - 1;
+    let top = stack.get_mut(top_i);
+    if !top.is_map {
+        top.arr_items.push(child_idx);
+        top.rem = top.rem - 1;
+        return Result.Ok(false);
+    }
+    match mem.replace(&mut top.pending_key, Option.None) {
+        Option.Some(k) => { top.map_entries.push((k, child_idx)); }
+        Option.None => { return Result.Err(perr(ERR_INVALID_CBOR, pos)); }
+    }
+    top.rem = top.rem - 1;
+    top.expect_key = true;
+    return Result.Ok(false);
+}
+
+fn read_cbor_text(r: &mut ByteReader, addtl: u8, head_pos: usize) -> Result<string.String, ProtoError> {
+    let len = r.read_len(addtl, head_pos, MAX_STRING_LEN)?;
+    let slice = r.slice(len)?;
+    if !string.valid_utf8(slice) {
+        return Result.Err(perr(ERR_INVALID_UTF8, head_pos));
+    }
+    let mut raw = vec.Vec::<u8>.with_capacity(len);
+    raw.extend_from_slice(slice);
+    return Result.Ok(string.String.from_utf8(raw).unwrap());
+}
+
+fn close_container(doc: &mut CborDoc, stack: &mut vec.Vec<OpenContainer>, pos: usize) -> Result<bool, ProtoError> {
+    let mut cont = stack.pop().unwrap();
+    if cont.is_map {
+        let start = doc.map_entries.len();
+        let count = cont.map_entries.len();
+        for i in 0..count {
+            let item = cont.map_entries.get_mut(i);
+            let k = mem.replace(&mut item.0, string.String.new());
+            let v = item.1;
+            doc.map_entries.push((k, v));
+        }
+        *doc.nodes.get_mut(cont.node_idx) = CborNode.Map.{ start: start, len: count };
+    } else {
+        let start = doc.arr_items.len();
+        let count = cont.arr_items.len();
+        doc.arr_items.extend_from_slice(cont.arr_items.as_slice());
+        *doc.nodes.get_mut(cont.node_idx) = CborNode.Array.{ start: start, len: count };
+    }
+    return attach_child(stack, cont.node_idx, pos);
+}
+
+fn decode_cbor_doc(bytes: &[u8]) -> Result<CborDoc, ProtoError> {
+    let mut r = ByteReader.new(bytes);
+    let mut doc = CborDoc.{
+        nodes: vec.Vec::<CborNode>.new(),
+        arr_items: vec.Vec::<usize>.new(),
+        map_entries: vec.Vec::<(string.String, usize)>.new(),
+    };
+    let mut stack = vec.Vec::<OpenContainer>.new();
+    let mut root_done = false;
+
+    while !root_done {
+        if !stack.is_empty() && stack.get_ref(stack.len() - 1).rem == 0 {
+            root_done = close_container(&mut doc, &mut stack, r.at)?;
+            continue;
+        }
+        let expecting_key = !stack.is_empty() && stack.get_ref(stack.len() - 1).is_map && stack.get_ref(stack.len() - 1).expect_key;
+        if stack.len() > MAX_CBOR_DEPTH {
+            return Result.Err(perr(ERR_INVALID_CBOR, r.at));
+        }
+        let head_pos = r.at;
+        let head = r.read_u8()?;
+        let major = head >> 5;
+        let addtl = head & 0x1F;
+
+        if expecting_key {
+            if major != 3 {
+                return Result.Err(perr(ERR_INVALID_CBOR, head_pos));
+            }
+            let key = read_cbor_text(&mut r, addtl, head_pos)?;
+            let top = stack.get_mut(stack.len() - 1);
+            for i in 0..top.map_entries.len() {
+                if top.map_entries.get_ref(i).0.as_bytes().eq(key.as_bytes()) {
+                    return Result.Err(perr(ERR_DUPLICATE_KEY, head_pos));
+                }
+            }
+            top.pending_key = Option.Some(key);
+            top.expect_key = false;
+            continue;
+        }
+
+        if major == 0 {
+            let v = r.read_arg(addtl, head_pos)?;
+            let nid = doc.nodes.len();
+            doc.nodes.push(CborNode.UInt(v));
+            root_done = attach_child(&mut stack, nid, head_pos)?;
+        } else if major == 1 {
+            let raw = r.read_arg(addtl, head_pos)?;
+            if raw > 0x7FFF_FFFF_FFFF_FFFF {
+                return Result.Err(perr(ERR_INVALID_VALUE, head_pos));
+            }
+            let nid = doc.nodes.len();
+            doc.nodes.push(CborNode.NegInt((~raw) as% i64));
+            root_done = attach_child(&mut stack, nid, head_pos)?;
+        } else if major == 2 {
+            let len = r.read_len(addtl, head_pos, MAX_STRING_LEN)?;
+            let slice = r.slice(len)?;
+            let mut buf = vec.Vec::<u8>.with_capacity(len);
+            buf.extend_from_slice(slice);
+            let nid = doc.nodes.len();
+            doc.nodes.push(CborNode.Bytes(buf));
+            root_done = attach_child(&mut stack, nid, head_pos)?;
+        } else if major == 3 {
+            let s = read_cbor_text(&mut r, addtl, head_pos)?;
+            let nid = doc.nodes.len();
+            doc.nodes.push(CborNode.Text(s));
+            root_done = attach_child(&mut stack, nid, head_pos)?;
+        } else if major == 4 {
+            let count = r.read_len(addtl, head_pos, MAX_FILES)?;
+            if count > r.remaining() {
+                return Result.Err(perr(ERR_UNEXPECTED_EOF, head_pos));
+            }
+            let nid = doc.nodes.len();
+            doc.nodes.push(CborNode.Null);
+            stack.push(OpenContainer.{
+                node_idx: nid,
+                is_map: false,
+                rem: count,
+                expect_key: false,
+                pending_key: Option.None,
+                arr_items: vec.Vec::<usize>.with_capacity(count),
+                map_entries: vec.Vec::<(string.String, usize)>.new(),
+            });
+        } else if major == 5 {
+            let count = r.read_len(addtl, head_pos, MAX_MAP_ENTRIES)?;
+            if (count * 2) > r.remaining() {
+                return Result.Err(perr(ERR_UNEXPECTED_EOF, head_pos));
+            }
+            let nid = doc.nodes.len();
+            doc.nodes.push(CborNode.Null);
+            stack.push(OpenContainer.{
+                node_idx: nid,
+                is_map: true,
+                rem: count,
+                expect_key: true,
+                pending_key: Option.None,
+                arr_items: vec.Vec::<usize>.new(),
+                map_entries: vec.Vec::<(string.String, usize)>.with_capacity(count),
+            });
+        } else if major == 6 {
+            let _ = r.read_arg(addtl, head_pos)?;
+            return Result.Err(perr(ERR_UNSUPPORTED_TAG, head_pos));
+        } else if major == 7 {
+            let mut node = CborNode.Null;
+            match addtl {
+                20 => { node = CborNode.Bool(false); }
+                21 => { node = CborNode.Bool(true); }
+                22 => {}
+                25 => {
+                    let raw = r.read_be_u64(2)? as% u16;
+                    node = CborNode.Float(decode_f16(raw));
+                }
+                26 => {
+                    let raw = r.read_be_u64(4)? as% u32;
+                    node = CborNode.Float(mem.f32_from_bits(raw) as f64);
+                }
+                27 => {
+                    let raw = r.read_be_u64(8)?;
+                    node = CborNode.Float(mem.f64_from_bits(raw));
+                }
+                31 => { return Result.Err(perr(ERR_INDEFINITE_LENGTH, head_pos)); }
+                _ => { return Result.Err(perr(ERR_INVALID_CBOR, head_pos)); }
+            }
+            let nid = doc.nodes.len();
+            doc.nodes.push(node);
+            root_done = attach_child(&mut stack, nid, head_pos)?;
+        } else {
+            return Result.Err(perr(ERR_INVALID_CBOR, head_pos));
+        }
+    }
+
+    if r.remaining() != 0 {
+        return Result.Err(perr(ERR_TRAILING_BYTES, r.at));
+    }
+    if doc.nodes.is_empty() {
+        return Result.Err(perr(ERR_INVALID_CBOR, 0));
+    }
+    match doc.nodes.get_ref(0) {
+        CborNode.Map.{ start: _, len: _ } => { return Result.Ok(doc); }
+        _ => { return Result.Err(perr(ERR_INVALID_CBOR, 0)); }
+    }
+}
+
+impl CborDoc {
+    fn map_find(&self, map_id: usize, key: &str) -> Option<usize> {
+        let kb = mem.str_bytes(key);
+        let mut start: usize = 0;
+        let mut len: usize = 0;
+        match self.nodes.get_ref(map_id) {
+            CborNode.Map.{ start: s, len: l } => { start = *s; len = *l; }
+            _ => { return Option.None; }
+        }
+        for i in start..(start + len) {
+            if self.map_entries.get_ref(i).0.as_bytes().eq(kb) {
+                return Option.Some(self.map_entries.get_ref(i).1);
+            }
+        }
+        return Option.None;
+    }
+
+    fn node_as_str(&self, nid: usize) -> Result<&str, ProtoError> from self {
+        return match self.nodes.get_ref(nid) {
+            CborNode.Text(s) => Result.Ok(s.as_str()),
+            _ => Result.Err(perr(ERR_INVALID_VALUE, nid)),
+        };
+    }
+
+    fn node_as_map(&self, nid: usize) -> Result<usize, ProtoError> {
+        return match self.nodes.get_ref(nid) {
+            CborNode.Map.{ start: _, len: _ } => Result.Ok(nid),
+            _ => Result.Err(perr(ERR_INVALID_VALUE, nid)),
+        };
+    }
+
+    fn node_as_array(&self, nid: usize) -> Result<(usize, usize), ProtoError> {
+        return match self.nodes.get_ref(nid) {
+            CborNode.Array.{ start, len } => Result.Ok((*start, *len)),
+            _ => Result.Err(perr(ERR_INVALID_VALUE, nid)),
+        };
+    }
+
+    fn node_as_u64_max(&self, nid: usize, max: u64) -> Result<u64, ProtoError> {
+        return match self.nodes.get_ref(nid) {
+            CborNode.UInt(v) => if *v > max then Result.Err(perr(ERR_INVALID_VALUE, nid)) else Result.Ok(*v),
+            _ => Result.Err(perr(ERR_INVALID_VALUE, nid)),
+        };
+    }
+
+    fn req_field(&self, map_id: usize, key: &str) -> Result<usize, ProtoError> {
+        return match self.map_find(map_id, key) {
+            Option.Some(id) => Result.Ok(id),
+            Option.None => Result.Err(perr(ERR_MISSING_FIELD, map_id)),
+        };
+    }
+
+    fn req_str(&self, map_id: usize, key: &str) -> Result<&str, ProtoError> from self {
+        let id = self.req_field(map_id, key)?;
+        return self.node_as_str(id);
+    }
+
+    fn req_string(&self, map_id: usize, key: &str) -> Result<string.String, ProtoError> {
+        let s = self.req_str(map_id, key)?;
+        return Result.Ok(string.String.from_str(s));
+    }
+
+    fn opt_string(&self, map_id: usize, key: &str) -> Result<Option<string.String>, ProtoError> {
+        match self.map_find(map_id, key) {
+            Option.None => { return Result.Ok(Option.None); }
+            Option.Some(id) => {
+                return match self.nodes.get_ref(id) {
+                    CborNode.Null => Result.Ok(Option.None),
+                    CborNode.Text(s) => Result.Ok(Option.Some(string.String.from_str(s.as_str()))),
+                    _ => Result.Err(perr(ERR_INVALID_VALUE, id)),
+                };
+            }
+        }
+    }
+
+    fn req_bytes(&self, map_id: usize, key: &str) -> Result<&[u8], ProtoError> from self {
+        let id = self.req_field(map_id, key)?;
+        return match self.nodes.get_ref(id) {
+            CborNode.Bytes(b) => Result.Ok(b.as_slice()),
+            _ => Result.Err(perr(ERR_INVALID_VALUE, id)),
+        };
+    }
+
+    fn req_u64_max(&self, map_id: usize, key: &str, max: u64) -> Result<u64, ProtoError> {
+        let id = self.req_field(map_id, key)?;
+        return self.node_as_u64_max(id, max);
+    }
+
+    fn opt_u64_max(&self, map_id: usize, key: &str, max: u64) -> Result<Option<u64>, ProtoError> {
+        match self.map_find(map_id, key) {
+            Option.None => { return Result.Ok(Option.None); }
+            Option.Some(id) => {
+                return match self.nodes.get_ref(id) {
+                    CborNode.Null => Result.Ok(Option.None),
+                    CborNode.UInt(v) => if *v > max then Result.Err(perr(ERR_INVALID_VALUE, id)) else Result.Ok(Option.Some(*v)),
+                    _ => Result.Err(perr(ERR_INVALID_VALUE, id)),
+                };
+            }
+        }
+    }
+
+    fn req_i64(&self, map_id: usize, key: &str) -> Result<i64, ProtoError> {
+        let id = self.req_field(map_id, key)?;
+        return match self.nodes.get_ref(id) {
+            CborNode.UInt(n) => if *n > 0x7FFF_FFFF_FFFF_FFFF then Result.Err(perr(ERR_INVALID_VALUE, id)) else Result.Ok((*n) as% i64),
+            CborNode.NegInt(v) => Result.Ok(*v),
+            _ => Result.Err(perr(ERR_INVALID_VALUE, id)),
+        };
+    }
+
+    fn req_i32(&self, map_id: usize, key: &str) -> Result<i32, ProtoError> {
+        let n = self.req_i64(map_id, key)?;
+        if n < -2_147_483_648i64 || n > 2_147_483_647i64 {
+            return Result.Err(perr(ERR_INVALID_VALUE, map_id));
+        }
+        return Result.Ok(n as% i32);
+    }
+
+    fn req_bool(&self, map_id: usize, key: &str) -> Result<bool, ProtoError> {
+        let id = self.req_field(map_id, key)?;
+        return match self.nodes.get_ref(id) {
+            CborNode.Bool(b) => Result.Ok(*b),
+            _ => Result.Err(perr(ERR_INVALID_VALUE, id)),
+        };
+    }
+
+    fn opt_bool(&self, map_id: usize, key: &str) -> Result<Option<bool>, ProtoError> {
+        match self.map_find(map_id, key) {
+            Option.None => { return Result.Ok(Option.None); }
+            Option.Some(id) => {
+                return match self.nodes.get_ref(id) {
+                    CborNode.Null => Result.Ok(Option.None),
+                    CborNode.Bool(b) => Result.Ok(Option.Some(*b)),
+                    _ => Result.Err(perr(ERR_INVALID_VALUE, id)),
+                };
+            }
+        }
+    }
+
+    fn req_f64_nonneg(&self, map_id: usize, key: &str) -> Result<f64, ProtoError> {
+        let id = self.req_field(map_id, key)?;
+        let mut v: f64 = 0.0;
+        match self.nodes.get_ref(id) {
+            CborNode.Float(f) => { v = *f; }
+            CborNode.UInt(n) => { v = (*n) as~ f64; }
+            _ => { return Result.Err(perr(ERR_INVALID_VALUE, id)); }
+        }
+        if !is_finite_nonneg(v) {
+            return Result.Err(perr(ERR_INVALID_VALUE, id));
+        }
+        return Result.Ok(v);
+    }
+
+    fn req_array(&self, map_id: usize, key: &str) -> Result<(usize, usize), ProtoError> {
+        let id = self.req_field(map_id, key)?;
+        return self.node_as_array(id);
+    }
+
+    fn req_map(&self, map_id: usize, key: &str) -> Result<usize, ProtoError> {
+        let id = self.req_field(map_id, key)?;
+        return self.node_as_map(id);
+    }
+}
+
+fn decode_device(doc: &CborDoc, map_id: usize) -> Result<DeviceInfo, ProtoError> {
+    let name = doc.req_string(map_id, "name")?;
+    let (cc_start, cc_len) = doc.req_array(map_id, "cc")?;
+    if cc_len != 2 {
+        return Result.Err(perr(ERR_INVALID_VALUE, map_id));
+    }
+    let cc_major = doc.node_as_u64_max(doc.arr_items.as_slice()[cc_start], 65535)? as% u16;
+    let cc_minor = doc.node_as_u64_max(doc.arr_items.as_slice()[cc_start + 1], 65535)? as% u16;
+    let free_mem = doc.req_u64_max(map_id, "free", 0xFFFF_FFFF_FFFF_FFFF)?;
+    return Result.Ok(DeviceInfo.{ name: name, cc_major: cc_major, cc_minor: cc_minor, free_mem: free_mem });
+}
+
+fn decode_hello_ack(doc: &CborDoc, map_id: usize) -> Result<HelloAckFrame, ProtoError> {
+    let build_id = doc.req_string(map_id, "build_id")?;
+    let dev_map = doc.req_map(map_id, "device")?;
+    let device = decode_device(doc, dev_map)?;
+    let heap_max = doc.req_u64_max(map_id, "heap_max", 0xFFFF_FFFF_FFFF_FFFF)?;
+    let reason = doc.opt_string(map_id, "reason")?;
+    return Result.Ok(HelloAckFrame.{ build_id: build_id, device: device, heap_max: heap_max, reason: reason });
+}
+
+fn req_opt<T>(opt: Option<T>, err_at: usize) -> Result<T, ProtoError> {
+    return match opt {
+        Option.Some(v) => Result.Ok(v),
+        Option.None => Result.Err(perr(ERR_INVALID_VALUE, err_at)),
+    };
+}
+
+fn decode_build_options(doc: &CborDoc, map_id: usize) -> Result<BuildOptions, ProtoError> {
+    let compiler = match doc.opt_string(map_id, "compiler")? {
+        Option.Some(s) => req_opt(CompilerMode.parse(s.as_str()), map_id)?,
+        Option.None => CompilerMode.Auto,
+    };
+    let target = req_opt(TargetKind.parse(doc.req_str(map_id, "target")?), map_id)?;
+    let release = doc.req_bool(map_id, "release")?;
+    let timings = match doc.opt_bool(map_id, "timings")? {
+        Option.Some(b) => b,
+        Option.None => false,
+    };
+    let alloc_check = match doc.opt_bool(map_id, "alloc_check")? {
+        Option.Some(b) => b,
+        Option.None => false,
+    };
+    let diagnostics = req_opt(DiagMode.parse(doc.req_str(map_id, "diagnostics")?), map_id)?;
+
+    let (d_start, d_len) = doc.req_array(map_id, "dump")?;
+    if d_len > N_DUMP_STAGES {
+        return Result.Err(perr(ERR_COUNT_TOO_LARGE, map_id));
+    }
+    let mut dumps: u32 = 0;
+    for i in d_start..(d_start + d_len) {
+        let name = doc.node_as_str(doc.arr_items.as_slice()[i])?;
+        let bit = req_opt(dump_bit_from_name(name), doc.arr_items.as_slice()[i])?;
+        dumps = dumps | bit;
+    }
+
+    let (f_start, f_len) = doc.req_array(map_id, "features")?;
+    if f_len > MAX_FEATURES {
+        return Result.Err(perr(ERR_COUNT_TOO_LARGE, map_id));
+    }
+    let mut features = vec.Vec::<string.String>.with_capacity(f_len);
+    for i in f_start..(f_start + f_len) {
+        let s = doc.node_as_str(doc.arr_items.as_slice()[i])?;
+        features.push(string.String.from_str(s));
+    }
+
+    let dump_dir = doc.opt_string(map_id, "dump_dir")?;
+    let out_path = doc.opt_string(map_id, "out_path")?;
+    let test_panic_at = doc.opt_string(map_id, "test_panic_at")?;
+    let test_lex_sparse_slots = match doc.opt_u64_max(map_id, "test_lex_sparse_slots", 0xFFFF_FFFF)? {
+        Option.Some(v) => Option.Some(v as% u32),
+        Option.None => Option.None,
+    };
+
+    return Result.Ok(BuildOptions.{
+        compiler: compiler,
+        target: target,
+        release: release,
+        timings: timings,
+        alloc_check: alloc_check,
+        diagnostics: diagnostics,
+        dumps: dumps,
+        dump_dir: dump_dir,
+        features: features,
+        out_path: out_path,
+        test_panic_at: test_panic_at,
+        test_lex_sparse_slots: test_lex_sparse_slots,
+    });
+}
+
+fn decode_files(doc: &CborDoc, arr_start: usize, arr_len: usize) -> Result<vec.Vec<PackageFile>, ProtoError> {
+    if arr_len > MAX_FILES {
+        return Result.Err(perr(ERR_COUNT_TOO_LARGE, 0));
+    }
+    let mut files = vec.Vec::<PackageFile>.with_capacity(arr_len);
+    for i in arr_start..(arr_start + arr_len) {
+        let fm = doc.node_as_map(doc.arr_items.as_slice()[i])?;
+        let path = doc.req_string(fm, "path")?;
+        let mtime_ns = doc.req_i64(fm, "mtime")?;
+        let size = doc.req_u64_max(fm, "size", 0xFFFF_FFFF_FFFF_FFFF)?;
+        let hash_bytes = doc.req_bytes(fm, "hash128")?;
+        let digest = req_opt(xxh3.Digest128.from_be_bytes(hash_bytes), fm)?;
+        files.push(PackageFile.{ path: path, mtime_ns: mtime_ns, size: size, hash128: digest });
+    }
+    return Result.Ok(files);
+}
+
+fn decode_request_from_doc(doc: &CborDoc, map_id: usize, kind: &str) -> Result<Request, ProtoError> {
+    let kb = mem.str_bytes(kind);
+    if kb.eq(mem.str_bytes("Hello")) {
+        let build_id = doc.req_string(map_id, "build_id")?;
+        let proto_ver = doc.req_u64_max(map_id, "protocol", 65535)? as% u16;
+        return Result.Ok(Request.Hello(HelloRequest.{ build_id: build_id, protocol: proto_ver }));
+    }
+    if kb.eq(mem.str_bytes("Build")) {
+        let root = doc.req_string(map_id, "root")?;
+        let command = req_opt(BuildCommand.parse(doc.req_str(map_id, "command")?), map_id)?;
+        let opts_map = doc.req_map(map_id, "options")?;
+        let options = decode_build_options(doc, opts_map)?;
+        let (f_start, f_len) = doc.req_array(map_id, "files")?;
+        let files = decode_files(doc, f_start, f_len)?;
+        return Result.Ok(Request.Build(BuildRequest.{ root: root, command: command, options: options, files: files }));
+    }
+    if kb.eq(mem.str_bytes("Status")) { return Result.Ok(Request.Status); }
+    if kb.eq(mem.str_bytes("Evict")) { return Result.Ok(Request.Evict(doc.req_string(map_id, "root")?)); }
+    if kb.eq(mem.str_bytes("Shutdown")) { return Result.Ok(Request.Shutdown); }
+    return Result.Err(perr(ERR_UNKNOWN_KIND, map_id));
+}
+
+fn decode_response_from_doc(doc: &CborDoc, map_id: usize, kind: &str) -> Result<Response, ProtoError> {
+    let kb = mem.str_bytes(kind);
+    if kb.eq(mem.str_bytes("HelloOk")) {
+        return Result.Ok(Response.HelloOk(decode_hello_ack(doc, map_id)?));
+    }
+    if kb.eq(mem.str_bytes("Mismatch")) {
+        return Result.Ok(Response.Mismatch(decode_hello_ack(doc, map_id)?));
+    }
+    if kb.eq(mem.str_bytes("Progress")) {
+        let stage = doc.req_string(map_id, "stage")?;
+        let ms = doc.req_f64_nonneg(map_id, "ms")?;
+        return Result.Ok(Response.Progress(ProgressFrame.{ stage: stage, ms: ms }));
+    }
+    if kb.eq(mem.str_bytes("Diag")) {
+        return Result.Ok(Response.Diag(DiagFrame.{ json: doc.req_string(map_id, "json")? }));
+    }
+    if kb.eq(mem.str_bytes("Done")) {
+        let exit_code = doc.req_i32(map_id, "exit")?;
+        let artifact = doc.opt_string(map_id, "artifact")?;
+        let summary = doc.req_string(map_id, "summary")?;
+        let (t_start, t_len) = doc.req_array(map_id, "timings")?;
+        if t_len > MAX_TIMINGS {
+            return Result.Err(perr(ERR_COUNT_TOO_LARGE, map_id));
+        }
+        let mut timings = vec.Vec::<StageTimingWire>.with_capacity(t_len);
+        for i in t_start..(t_start + t_len) {
+            let tm = doc.node_as_map(doc.arr_items.as_slice()[i])?;
+            let stage = doc.req_string(tm, "stage")?;
+            let ms = doc.req_f64_nonneg(tm, "ms")?;
+            let items = doc.req_u64_max(tm, "items", 0xFFFF_FFFF_FFFF_FFFF)?;
+            let rounds = doc.opt_u64_max(tm, "rounds", 0xFFFF_FFFF_FFFF_FFFF)?;
+            let fallbacks = doc.opt_u64_max(tm, "fallbacks", 0xFFFF_FFFF_FFFF_FFFF)?;
+            timings.push(StageTimingWire.{ stage: stage, ms: ms, items: items, rounds: rounds, fallbacks: fallbacks });
+        }
+        let ran_on = req_opt(RanOn.parse(doc.req_str(map_id, "ran_on")?), map_id)?;
+        return Result.Ok(Response.Done(DoneFrame.{
+            exit_code: exit_code,
+            artifact: artifact,
+            summary: summary,
+            timings: timings,
+            ran_on: ran_on,
+        }));
+    }
+    if kb.eq(mem.str_bytes("Fail")) {
+        let exit_code = doc.req_i32(map_id, "exit")?;
+        if exit_code != 3 {
+            return Result.Err(perr(ERR_INVALID_VALUE, map_id));
+        }
+        let report = doc.req_string(map_id, "report")?;
+        return Result.Ok(Response.Fail(FailFrame.{ exit_code: exit_code, report: report }));
+    }
+    if kb.eq(mem.str_bytes("StatusOk")) {
+        let build_id = doc.req_string(map_id, "build_id")?;
+        let dev_map = doc.req_map(map_id, "device")?;
+        let device = decode_device(doc, dev_map)?;
+        let heap_max = doc.req_u64_max(map_id, "heap_max", 0xFFFF_FFFF_FFFF_FFFF)?;
+        let heap_used = doc.req_u64_max(map_id, "heap_used", 0xFFFF_FFFF_FFFF_FFFF)?;
+        let sessions = doc.req_u64_max(map_id, "sessions", 0xFFFF_FFFF)? as% u32;
+        let idle_s = doc.req_u64_max(map_id, "idle_s", 0xFFFF_FFFF_FFFF_FFFF)?;
+        let gpu_mem = doc.req_string(map_id, "gpu_mem")?;
+        let idle_exit = doc.req_string(map_id, "idle_exit")?;
+        let socket_path = doc.opt_string(map_id, "socket")?;
+        let log_path = doc.opt_string(map_id, "log")?;
+        let pid = match doc.opt_u64_max(map_id, "pid", 0xFFFF_FFFF)? {
+            Option.Some(v) => Option.Some(v as% u32),
+            Option.None => Option.None,
+        };
+        return Result.Ok(Response.StatusOk(StatusOkFrame.{
+            build_id: build_id,
+            device: device,
+            heap_max: heap_max,
+            heap_used: heap_used,
+            sessions: sessions,
+            idle_s: idle_s,
+            gpu_mem: gpu_mem,
+            idle_exit: idle_exit,
+            socket_path: socket_path,
+            log_path: log_path,
+            pid: pid,
+        }));
+    }
+    return Result.Err(perr(ERR_UNKNOWN_KIND, map_id));
+}
+
+impl Request {
+    pub fn decode(payload: &[u8]) -> Result<Request, ProtoError> {
+        let doc = decode_cbor_doc(payload)?;
+        let kind = doc.req_str(0, "kind")?;
+        return decode_request_from_doc(&doc, 0, kind);
+    }
+}
+
+impl Response {
+    pub fn decode(payload: &[u8]) -> Result<Response, ProtoError> {
+        let doc = decode_cbor_doc(payload)?;
+        let kind = doc.req_str(0, "kind")?;
+        return decode_response_from_doc(&doc, 0, kind);
+    }
+}
+
+impl WireMsg {
+    pub fn decode(payload: &[u8]) -> Result<WireMsg, ProtoError> {
+        let doc = decode_cbor_doc(payload)?;
+        let kind = doc.req_str(0, "kind")?;
+        match decode_request_from_doc(&doc, 0, kind) {
+            Result.Ok(r) => { return Result.Ok(WireMsg.Req(r)); }
+            Result.Err(e) => {
+                if e.kind == ERR_UNKNOWN_KIND {
+                    return match decode_response_from_doc(&doc, 0, kind) {
+                        Result.Ok(resp) => Result.Ok(WireMsg.Resp(resp)),
+                        Result.Err(re) => Result.Err(re),
+                    };
+                }
+                return Result.Err(e);
+            }
+        }
+    }
+}
+
+// ---- u32 little-endian length-prefixed framing ----
+
+fn frame_payload(payload: vec.Vec<u8>) -> Result<vec.Vec<u8>, ProtoError> {
+    if payload.is_empty() {
+        return Result.Err(perr(ERR_EMPTY_FRAME, 0));
+    }
+    if payload.len() > MAX_FRAME_LEN {
+        return Result.Err(perr(ERR_FRAME_TOO_LARGE, 0));
+    }
+    let mut out = vec.Vec::<u8>.with_capacity(4 + payload.len());
+    let len32 = payload.len() as% u32;
+    for k in 0..4usize {
+        out.push((len32 >> ((k * 8) as u32)) as% u8);
+    }
+    out.extend_from_slice(payload.as_slice());
     return Result.Ok(out);
 }
 
-// Decodes a u32-LE length-prefixed CBOR `Fail` frame with strict EOF verification.
-pub fn decode_cbor_fail_frame(buf: &[u8]) -> Result<ErrorFrame, CodecError> {
-    let body = frame_body(buf, 1)?;
-    let mut r = Reader.new(body);
-    let (m_maj, m_len) = cbor_read_head(&mut r)?;
-    if m_maj != 5 || m_len != 3 { return Result.Err(cerr(ERR_CBOR_INVALID, 0)); }
-    let k1 = cbor_read_text(&mut r)?;
-    let v1 = cbor_read_text(&mut r)?;
-    if !k1.as_bytes().eq(mem.str_bytes("kind")) || !v1.as_bytes().eq(mem.str_bytes("Fail")) {
-        return Result.Err(cerr(ERR_CBOR_INVALID, r.at));
+pub fn decode_frame_prefix(buf: &[u8]) -> Result<usize, ProtoError> {
+    if buf.len() < 4 {
+        return Result.Err(perr(ERR_UNEXPECTED_EOF, buf.len()));
     }
-    let k2 = cbor_read_text(&mut r)?;
-    let (e_maj, e_val) = cbor_read_head(&mut r)?;
-    if !k2.as_bytes().eq(mem.str_bytes("exit")) || e_maj != 0 || e_val > 255 {
-        return Result.Err(cerr(ERR_CBOR_INVALID, r.at));
+    let mut n: usize = 0;
+    for k in 0..4usize {
+        n = n | ((buf[k] as usize) << (k * 8));
     }
-    let k3 = cbor_read_text(&mut r)?;
-    if !k3.as_bytes().eq(mem.str_bytes("report")) {
-        return Result.Err(cerr(ERR_CBOR_INVALID, r.at));
-    }
-    let report = cbor_read_text(&mut r)?;
-    r.finish()?;
-    return Result.Ok(ErrorFrame.{ exit_code: e_val as% i32, is_panic: true, report: report });
+    if n == 0 { return Result.Err(perr(ERR_EMPTY_FRAME, 0)); }
+    if n > MAX_FRAME_LEN { return Result.Err(perr(ERR_FRAME_TOO_LARGE, 0)); }
+    return Result.Ok(n);
+}
+
+fn frame_body(buf: &[u8]) -> Result<&[u8], ProtoError> from buf {
+    let len = decode_frame_prefix(buf)?;
+    let rem = buf.len() - 4;
+    if rem < len { return Result.Err(perr(ERR_UNEXPECTED_EOF, buf.len())); }
+    if rem > len { return Result.Err(perr(ERR_LENGTH_MISMATCH, 4 + len)); }
+    return Result.Ok(&buf[4..4 + len]);
+}
+
+pub fn encode_frame(msg: &WireMsg) -> Result<vec.Vec<u8>, ProtoError> {
+    return frame_payload(msg.encode()?);
+}
+
+pub fn decode_frame(buf: &[u8]) -> Result<WireMsg, ProtoError> {
+    return WireMsg.decode(frame_body(buf)?);
+}
+
+pub fn encode_request_frame(req: &Request) -> Result<vec.Vec<u8>, ProtoError> {
+    return frame_payload(req.encode()?);
+}
+
+pub fn decode_request_frame(buf: &[u8]) -> Result<Request, ProtoError> {
+    return Request.decode(frame_body(buf)?);
+}
+
+pub fn encode_response_frame(resp: &Response) -> Result<vec.Vec<u8>, ProtoError> {
+    return frame_payload(resp.encode()?);
+}
+
+pub fn decode_response_frame(buf: &[u8]) -> Result<Response, ProtoError> {
+    return Response.decode(frame_body(buf)?);
 }
