@@ -1,0 +1,317 @@
+// Unit tests for data-parallel lexer (`plex`) and bracket-paired item-parallel parser (`pparse`).
+import plex;
+import pparse;
+import tables;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn push_bytes(dst: &mut vec.Vec<u8>, s: &str) {
+    dst.extend_from_slice(mem.str_bytes(s));
+}
+
+fn push_u32_ascii(dst: &mut vec.Vec<u8>, v: usize) {
+    let mut n = v;
+    if n == 0 {
+        dst.push(48);
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut len: usize = 0;
+    while n > 0 {
+        tmp[len] = (48 + (n % 10)) as% u8;
+        n = n / 10;
+        len = len + 1;
+    }
+    let mut k = len;
+    while k > 0 {
+        k = k - 1;
+        dst.push(tmp[k]);
+    }
+}
+
+fn assert_lex_chunks(d: &plex.Dfa, src: &[u8]) -> plex.LexOut {
+    let base = plex.lex_with(d, src, 1);
+    let splits: [usize; 7] = [2, 3, 5, 7, 13, 64, src.len() + 3];
+    for i in 0..splits.len() {
+        let got = plex.lex_with(d, src, splits[i]);
+        debug.assert(got.tokens_eq(&base), "plex: chunk count changed lex output");
+    }
+    return base;
+}
+
+fn assert_tok(lx: &plex.LexOut, idx: usize, k: u16, s: u32, e: u32, ln: u32) {
+    debug.assert(idx < lx.len(), "plex: token index out of bounds");
+    debug.assert(lx.kind.as_slice()[idx] == k, "plex: token kind mismatch");
+    debug.assert(lx.start.as_slice()[idx] == s, "plex: token start mismatch");
+    debug.assert(lx.end.as_slice()[idx] == e, "plex: token end mismatch");
+    debug.assert(lx.line.as_slice()[idx] == ln, "plex: token line mismatch");
+}
+
+fn assert_lex_err(lx: &plex.LexOut, code: u16, s: u32) -> bool {
+    let cs = lx.err_code.as_slice();
+    let ss = lx.err_start.as_slice();
+    for i in 0..cs.len() {
+        if cs[i] == code && ss[i] == s {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_diag(po: &pparse.ParseOut, code: u16, case_id: u8) -> bool {
+    let ds = po.diags.as_slice();
+    for i in 0..ds.len() {
+        if ds[i].code == code && (case_id == pparse.CASE_NONE || ds[i].case_id == case_id) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn build_large_block_src(stmt_count: usize, with_tail: bool, bad_stmt_at: usize) -> vec.Vec<u8> {
+    let mut buf = vec.Vec::<u8>.new();
+    push_bytes(&mut buf, "import std.vec;\n\nfn work(xs: &[u32]) -> u32 {\n    let mut acc: u32 = 0;\n");
+    for i in 0..stmt_count {
+        if i == bad_stmt_at {
+            push_bytes(&mut buf, "    let broken = ;\n");
+        } else if with_tail && i == 2 {
+            push_bytes(&mut buf, "    for v: u32x4 in xs {\n        acc +%= v.reduce_add_wrap();\n    } tail scalar (x) {\n        acc +%= x;\n    }\n");
+        } else if i % 4 == 0 {
+            push_bytes(&mut buf, "    if acc < ");
+            push_u32_ascii(&mut buf, (i + 10) * 3);
+            push_bytes(&mut buf, " {\n        acc +%= ");
+            push_u32_ascii(&mut buf, i + 1);
+            push_bytes(&mut buf, ";\n    } else {\n        acc +%= 2;\n    }\n");
+        } else {
+            push_bytes(&mut buf, "    let s");
+            push_u32_ascii(&mut buf, i);
+            push_bytes(&mut buf, ": u32 = acc +% ");
+            push_u32_ascii(&mut buf, i + 1);
+            push_bytes(&mut buf, ";\n    acc = s");
+            push_u32_ascii(&mut buf, i);
+            push_bytes(&mut buf, ";\n");
+        }
+    }
+    push_bytes(&mut buf, "    return acc;\n}\n");
+    return buf;
+}
+
+fn assert_syn_case(t: &pparse.Tables, d: &plex.Dfa, text: &str, code: u16, case_id: u8) {
+    let src = mem.str_bytes(text);
+    let lx = plex.lex_with(d, src, 3);
+    let opts = pparse.default_opts();
+    let po = pparse.parse_with(t, src, &lx, opts);
+    debug.assert(po.file_state == pparse.FILE_OK, "expected FILE_OK for item diagnostic");
+    debug.assert(has_diag(&po, code, case_id), "expected matching syntax diagnostic");
+}
+
+test fn test_plex_determinism_all_forms() {
+    let d = plex.dfa();
+    let snippet = mem.str_bytes(
+        "// leading comment\nlet a = (x as% u32) + (y as| u8) + (z as? i16) + (w as~ u16);\nlet s = \"esc\\\"line\\\\end\";\nlet f = f\"v={x} p={self.y} q=\\n\";\nlet c = 'a' + '\\'' + '\\n' + '_';\nlet n = 0 + 0xff_u64 + 0b1010_u8 + 0o77_i32 + 1_000 + 1.25e-4f64 + 1e+2;\nlet d0 = t.0.1;\nlet ops = a..b ..= c... <<%= >>= <<= %= |= && || != == <= >= -> => :: .{};\n",
+    );
+    let lx = assert_lex_chunks(&d, snippet);
+    debug.assert(lx.stop == plex.STOP_NONE, "expected clean lex");
+    debug.assert(lx.err_code.len() == 0, "expected zero lex errors");
+    debug.assert(lx.kind.as_slice()[lx.len() - 1] == (tables.T_EOF as u16), "expected trailing EOF");
+
+    // Verify exact multi-char tokens and lines.
+    assert_tok(&lx, 0, tables.T_KW_LET as u16, 19, 22, 2);
+    assert_tok(&lx, 5, tables.T_AS_PERCENT as u16, 30, 33, 2);
+    assert_tok(&lx, 11, tables.T_AS_PIPE as u16, 44, 47, 2);
+    assert_tok(&lx, 17, tables.T_AS_QUESTION as u16, 57, 60, 2);
+    assert_tok(&lx, 23, tables.T_AS_TILDE as u16, 71, 74, 2);
+
+    // Boundary 1-byte lookahead (`B1`) splits right across chunks.
+    let dot_x = mem.str_bytes("1.x");
+    let lx_dx = assert_lex_chunks(&d, dot_x);
+    debug.assert(lx_dx.len() == 4, "expected 3 tokens + EOF for 1.x");
+    assert_tok(&lx_dx, 0, tables.T_INT_LIT as u16, 0, 1, 1);
+    assert_tok(&lx_dx, 1, tables.T_DOT as u16, 1, 2, 1);
+    assert_tok(&lx_dx, 2, tables.T_IDENT as u16, 2, 3, 1);
+
+    let dot_eof = mem.str_bytes("1.");
+    let lx_de = assert_lex_chunks(&d, dot_eof);
+    debug.assert(lx_de.len() == 3, "expected 2 tokens + EOF for 1.");
+    assert_tok(&lx_de, 0, tables.T_INT_LIT as u16, 0, 1, 1);
+    assert_tok(&lx_de, 1, tables.T_DOT as u16, 1, 2, 1);
+
+    let exp_x = mem.str_bytes("1e+x 1...n");
+    let lx_ex = assert_lex_chunks(&d, exp_x);
+    assert_tok(&lx_ex, 0, tables.T_INT_LIT as u16, 0, 2, 1);
+    assert_tok(&lx_ex, 1, tables.T_PLUS as u16, 2, 3, 1);
+    assert_tok(&lx_ex, 2, tables.T_IDENT as u16, 3, 4, 1);
+    assert_tok(&lx_ex, 3, tables.T_INT_LIT as u16, 5, 6, 1);
+    assert_tok(&lx_ex, 4, tables.T_DOT_DOT_DOT as u16, 6, 9, 1);
+    assert_tok(&lx_ex, 5, tables.T_IDENT as u16, 9, 10, 1);
+}
+
+test fn test_plex_lexical_errors_and_edges() {
+    let d = plex.dfa();
+
+    // Forbidden C block comment across chunks emits E0029 + KIND_ERROR cleanly.
+    let bc = mem.str_bytes("let a = /* inner */ 1;\n/* unclosed\nlet b = 2;\n");
+    let lx_bc = assert_lex_chunks(&d, bc);
+    debug.assert(assert_lex_err(&lx_bc, plex.E_BLOCK_COMMENT, 8), "expected E0029 at first /*");
+    debug.assert(assert_lex_err(&lx_bc, plex.E_BLOCK_COMMENT, 23), "expected E0029 at second /*");
+
+    // Format holes, lifetimes, unclosed strings, and invalid characters.
+    let misc = mem.str_bytes("let bad = f\"{a+b}\";\nlet lf = 'a;\nlet c = $;\nlet u = \"unclosed");
+    let lx_m = assert_lex_chunks(&d, misc);
+    debug.assert(assert_lex_err(&lx_m, plex.E_BAD_HOLE, 12), "expected E0006 bad format hole");
+    debug.assert(assert_lex_err(&lx_m, plex.E_LIFETIME, 29), "expected E0024 lifetime");
+    debug.assert(assert_lex_err(&lx_m, plex.E_BAD_CHAR, 41), "expected E0018 bad char");
+    debug.assert(assert_lex_err(&lx_m, plex.E_EOF_IN_LITERAL, 52), "expected E0003 eof literal");
+
+    // Shebang preserves line numbering from line 2.
+    let shebang = mem.str_bytes("#!/usr/bin/env stave\nlet x = 1;\n");
+    let lx_sh = assert_lex_chunks(&d, shebang);
+    assert_tok(&lx_sh, 0, tables.T_KW_LET as u16, 21, 24, 2);
+
+    // UTF-8 BOM emits E0017 once and still lexes body.
+    let mut bom = vec.Vec::<u8>.new();
+    bom.push(0xef);
+    bom.push(0xbb);
+    bom.push(0xbf);
+    push_bytes(&mut bom, "fn f() {}");
+    let lx_bom = assert_lex_chunks(&d, bom.as_slice());
+    debug.assert(assert_lex_err(&lx_bom, plex.E_BOM, 0), "expected E0017 BOM");
+    assert_tok(&lx_bom, 0, tables.T_KW_FN as u16, 3, 5, 1);
+
+    // Invalid UTF-8 stops deterministically with STOP_INVALID_UTF8.
+    let mut bad_utf8 = vec.Vec::<u8>.new();
+    push_bytes(&mut bad_utf8, "let x = 1; ");
+    bad_utf8.push(0xf0);
+    bad_utf8.push(0x28);
+    let lx_u8 = assert_lex_chunks(&d, bad_utf8.as_slice());
+    debug.assert(lx_u8.stop == plex.STOP_INVALID_UTF8, "expected invalid UTF-8 stop");
+    debug.assert(assert_lex_err(&lx_u8, plex.E_INVALID_UTF8, 11), "expected E0001 at offset 11");
+}
+
+test fn test_pparse_bracket_match_and_e0016() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+
+    let bal = mem.str_bytes("fn f() { let a = [Pt.{ x: (1 + 2) }]; }");
+    let lx_bal = plex.lex_with(&d, bal, 1);
+    let n_no_eof = lx_bal.len() - 1;
+    let (depth, mate) = pparse.bracket_match(&lx_bal.kind.as_slice()[0..n_no_eof]);
+    debug.assert(depth.len() == n_no_eof, "bracket_match depth length mismatch");
+    debug.assert(mate.len() == n_no_eof, "bracket_match mate length mismatch");
+    // Open `{` at token 4 pairs with final `}`.
+    debug.assert((mate.as_slice()[4] as usize) == n_no_eof - 1, "outer braces must pair");
+
+    let unm = mem.str_bytes("fn f() {} }");
+    let po_unm = pparse.parse_with(&t, unm, &plex.lex_with(&d, unm, 2), pparse.default_opts());
+    debug.assert(po_unm.file_state == pparse.FILE_UNBALANCED, "expected unbalanced file");
+    debug.assert(has_diag(&po_unm, 16, pparse.CASE_UNMATCHED), "expected E0016 unmatched");
+
+    let mis = mem.str_bytes("fn f() { let a = [1, 2); }");
+    let po_mis = pparse.parse_with(&t, mis, &plex.lex_with(&d, mis, 2), pparse.default_opts());
+    debug.assert(po_mis.file_state == pparse.FILE_UNBALANCED, "expected unbalanced mismatch");
+    debug.assert(has_diag(&po_mis, 16, pparse.CASE_MISMATCHED), "expected E0016 mismatched");
+
+    let unc = mem.str_bytes("fn f() { let a = 1;");
+    let po_unc = pparse.parse_with(&t, unc, &plex.lex_with(&d, unc, 2), pparse.default_opts());
+    debug.assert(po_unc.file_state == pparse.FILE_UNBALANCED, "expected unbalanced unclosed");
+    debug.assert(has_diag(&po_unc, 16, pparse.CASE_UNCLOSED), "expected E0016 unclosed");
+}
+
+test fn test_pparse_multi_item_and_parallel_parity() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+    let prog = mem.str_bytes(
+        "import std.vec;\nconst K: u32 = 4;\nstatic FLAG: bool = true;\npub struct Pt { x: u32, y: u32 }\nenum Opt<T> { Some(T), None }\ntrait Hash { fn hash(&self) -> u64; }\nimpl Hash for Pt {\n    fn hash(&self) -> u64 {\n        return (self.x + self.y) as u64;\n    }\n}\nfn generic_cmp<T: Copy>(a: u32, xs: &vec.Vec<u32>) -> bool {\n    let v = vec.Vec::<u32>.new();\n    let p = Pt.{ x: a, y: K };\n    let ok = (p.x as usize) < xs.len();\n    match ok {\n        true => { return v.len() == 0; }\n        _ => { return false; }\n    }\n}\ntest fn smoke() {\n    let xs: [u32; 2] = [1, 2];\n    let mut s: u32 = 0;\n    for x in xs {\n        s +%= *x;\n    }\n}\n",
+    );
+    let lx1 = plex.lex_with(&d, prog, 1);
+    let lx7 = plex.lex_with(&d, prog, 7);
+    debug.assert(lx1.tokens_eq(&lx7), "program lex parity failed");
+
+    let seq_opts = pparse.ParseOpts.{ split_threshold: 1_000_000, stmt_stride: 32, chunk_count: 1 };
+    let par_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 2, chunk_count: 7 };
+    let seq = pparse.parse_with(&t, prog, &lx1, seq_opts);
+    let par = pparse.parse_with(&t, prog, &lx7, par_opts);
+
+    debug.assert(seq.file_state == pparse.FILE_OK, "expected FILE_OK");
+    debug.assert(seq.items() == 8, "expected 8 top-level items");
+    for r in 0..seq.items() {
+        debug.assert(seq.item_ok(r), "expected all valid items to parse cleanly");
+    }
+    debug.assert(seq.diags.len() == 0, "expected zero syntax diagnostics");
+    debug.assert(par.ast_eq(&seq), "parallel deferred parse must match sequential AST");
+    debug.assert(par.rounds > 1, "expected multiple deferral rounds");
+    debug.assert(par.blocks_deferred > 0, "expected deferred blocks");
+}
+
+test fn test_pparse_stmt_chunking_and_fallback_parity() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+    let src_buf = build_large_block_src(16, true, 999);
+    let src = src_buf.as_slice();
+    let lx = assert_lex_chunks(&d, src);
+
+    let seq_opts = pparse.ParseOpts.{ split_threshold: 1_000_000, stmt_stride: 32, chunk_count: 1 };
+    let par_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 2, chunk_count: 4 };
+    let seq = pparse.parse_with(&t, src, &lx, seq_opts);
+    let par = pparse.parse_with(&t, src, &lx, par_opts);
+
+    debug.assert(seq.file_state == pparse.FILE_OK && seq.items() == 2, "expected import + fn");
+    debug.assert(seq.item_ok(0) && seq.item_ok(1), "expected valid large fn");
+    debug.assert(par.rounds >= 3, "expected item -> block -> stmt chunk rounds");
+    debug.assert(par.chunks_split > 0, "expected statement chunk split");
+    debug.assert(par.ast_eq(&seq), "chunked parse AST must equal sequential baseline");
+
+    // Aggressively split after `for ... { ... } tail`: fallback recovers full AST parity.
+    let stride1_opts = pparse.ParseOpts.{ split_threshold: 0, stmt_stride: 1, chunk_count: 4 };
+    let par_s1 = pparse.parse_with(&t, src, &lx, stride1_opts);
+    debug.assert(par_s1.item_ok(1), "chunk fallback must keep valid fn ITEM_OK");
+    debug.assert(par_s1.ast_eq(&seq), "chunk fallback AST must match sequential baseline");
+
+    // Syntax error inside a large split block triggers verified whole-block fallback.
+    let err_buf = build_large_block_src(16, false, 7);
+    let err_src = err_buf.as_slice();
+    let lx_err = plex.lex_with(&d, err_src, 4);
+    let seq_err = pparse.parse_with(&t, err_src, &lx_err, seq_opts);
+    let par_err = pparse.parse_with(&t, err_src, &lx_err, par_opts);
+    debug.assert(seq_err.item_ok(0) && !seq_err.item_ok(1), "expected item 0 OK and item 1 error");
+    debug.assert(par_err.fallbacks > 0, "expected chunk fallback on syntax error");
+    debug.assert(par_err.ast_eq(&seq_err), "syntax-error fallback must match sequential diags/AST");
+}
+
+test fn test_pparse_item_recovery_and_syn_diags() {
+    let d = plex.dfa();
+    let t = pparse.tables();
+
+    let multi = mem.str_bytes(
+        "const HEAD: u32 = 1;\nfn bad_brace() { let s = Pt { x: 1 }; }\nfn ok_tail(x: u32) -> u32 { return x + 1; }\n",
+    );
+    let po = pparse.parse_with(&t, multi, &plex.lex_with(&d, multi, 3), pparse.default_opts());
+    debug.assert(po.file_state == pparse.FILE_OK, "item error must keep file state OK");
+    debug.assert(po.items() == 3, "expected 3 items");
+    debug.assert(po.item_ok(0), "head item must remain OK");
+    debug.assert(!po.item_ok(1), "broken item must be dropped");
+    debug.assert(po.item_ok(2), "trailing item must recover and remain OK");
+    debug.assert(has_diag(&po, 14, pparse.CASE_NONE), "expected E0014 on brace struct lit");
+
+    assert_syn_case(&t, &d, "fn bad_cast(x: u32) -> bool { return x as usize < 4; }", 11, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "fn chain(a: u32, b: u32, c: u32) -> bool { return a < b < c; }", 12, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "unsafe(\"\") fn emp() {}", 13, pparse.CASE_EMPTY);
+    assert_syn_case(&t, &d, "fn no_ret(x: i32) { if let 1 = x {} }", 19, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "fn bad_where<T>() where T: Copy {}", 22, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "fn bad_path() { let x = std::mem.str_bytes(\"a\"); }", 23, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "fn bad_mut(mut x: i32) {}", 25, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "struct Unit;", 26, pparse.CASE_UNIT);
+    assert_syn_case(&t, &d, "fn bad_bang() -> ! {}", 27, pparse.CASE_RET);
+    assert_syn_case(&t, &d, "fn bad_impl(x: impl Copy) {}", 28, pparse.CASE_NONE);
+    assert_syn_case(&t, &d, "fn bad_ret_fn() -> fn() needs(avx2) {}", 30, pparse.CASE_NONE);
+
+    // Pre-item tokens and late imports produce item-level diagnostics without crashing valid items.
+    let late = mem.str_bytes("orphan = 1;\nfn valid() {}\nimport std.mem;\n");
+    let po_late = pparse.parse_with(&t, late, &plex.lex_with(&d, late, 2), pparse.default_opts());
+    debug.assert(po_late.items() == 3, "expected pre-item + fn + late import");
+    debug.assert(po_late.item_status.as_slice()[0] == pparse.DROP_PRE_ITEM, "expected DROP_PRE_ITEM");
+    debug.assert(po_late.item_ok(1), "middle valid fn must parse OK");
+    debug.assert(po_late.item_status.as_slice()[2] == pparse.DROP_LATE_IMPORT, "expected DROP_LATE_IMPORT");
+    debug.assert(has_diag(&po_late, 4, pparse.CASE_NONE), "expected E0004 for pre/late items");
+}
