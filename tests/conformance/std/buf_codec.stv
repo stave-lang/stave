@@ -1,0 +1,200 @@
+//~ STDOUT buf_codec.stdout
+// `std.buf`: `ByteWriter` and zero-copy cursor `ByteReader` over LE/BE integers, IEEE-754
+// floats, ULEB128/SLEB128 varints, zero-copy `read_bytes` (`from buf`), `skip`, bounds/overflow
+// checks leaving cursor unchanged, `BufErr` Eq/Display, and error trace restart.
+
+import std.buf;
+import std.debug;
+import std.io;
+import std.mem;
+
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+fn assert_eof<T: view>(r: Result<T, buf.BufErr>, pos: usize, want_pos: usize, msg: &str) {
+    match r {
+        Result.Err(e) => {
+            debug.assert(e.eq(&buf.BufErr.UnexpectedEof), msg);
+            debug.assert(pos == want_pos, msg);
+            debug.assert(debug.err_trace().origin().is_some(), msg);
+        }
+        Result.Ok(_) => { debug.assert(false, msg); }
+    }
+}
+
+fn assert_vovf<T: view>(r: Result<T, buf.BufErr>, pos: usize, want_pos: usize, msg: &str) {
+    match r {
+        Result.Err(e) => {
+            debug.assert(e.eq(&buf.BufErr.VarintOverflow), msg);
+            debug.assert(pos == want_pos, msg);
+            debug.assert(debug.err_trace().origin().is_some(), msg);
+        }
+        Result.Ok(_) => { debug.assert(false, msg); }
+    }
+}
+
+fn test_endian_and_floats() {
+    let mut w = buf.ByteWriter.with_capacity(64);
+    debug.assert(w.is_empty() && w.len() == 0, "writer empty");
+    w.reserve(32);
+
+    w.write_u8(0xAB);
+    w.write_i8(-128);
+    w.write_u16_le(0x1234);
+    w.write_u16_be(0x1234);
+    w.write_u32_le(0x1234_5678);
+    w.write_u32_be(0x1234_5678);
+    w.write_u64_le(0x0102_0304_0506_0708);
+    w.write_u64_be(0x0102_0304_0506_0708);
+    w.write_i16_le(-32768);
+    w.write_i16_be(-1234);
+    w.write_i32_le(-2147483648);
+    w.write_i32_be(-123456789);
+    w.write_i64_le(-9223372036854775808);
+    w.write_i64_be(-9876543210123);
+
+    let f32_neg0 = mem.f32_from_bits(0x8000_0000);
+    let f32_nan = mem.f32_from_bits(0x7FC0_1234);
+    let f64_neg0 = mem.f64_from_bits(0x8000_0000_0000_0000);
+    let f64_nan = mem.f64_from_bits(0x7FF8_0000_0000_5678);
+    w.write_f32_le(f32_neg0);
+    w.write_f32_le(3.5f32);
+    w.write_f32_be(f32_nan);
+    w.write_f64_le(f64_neg0);
+    w.write_f64_be(f64_nan);
+    w.write_f64_be(-42.25);
+    w.write_f64_le(1.5e-7);
+
+    let tag: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF];
+    w.write_bytes(&tag);
+
+    let data = w.as_slice();
+    // Verify raw endian byte order for u16 LE vs BE.
+    debug.assert(data[2] == 0x34 && data[3] == 0x12, "u16 le bytes");
+    debug.assert(data[4] == 0x12 && data[5] == 0x34, "u16 be bytes");
+
+    let mut at: usize = 0;
+    debug.assert(buf.ByteReader.remaining(data, at) == data.len(), "remaining");
+    debug.assert(!buf.ByteReader.is_eof(data, at), "not eof");
+
+    debug.assert(buf.ByteReader.read_u8(data, &mut at).unwrap() == 0xAB, "u8");
+    debug.assert(buf.ByteReader.read_i8(data, &mut at).unwrap() == -128, "i8");
+    debug.assert(buf.ByteReader.read_u16_le(data, &mut at).unwrap() == 0x1234, "u16 le");
+    debug.assert(buf.ByteReader.read_u16_be(data, &mut at).unwrap() == 0x1234, "u16 be");
+    debug.assert(buf.ByteReader.read_u32_le(data, &mut at).unwrap() == 0x1234_5678, "u32 le");
+    debug.assert(buf.ByteReader.read_u32_be(data, &mut at).unwrap() == 0x1234_5678, "u32 be");
+    debug.assert(buf.ByteReader.read_u64_le(data, &mut at).unwrap() == 0x0102_0304_0506_0708, "u64 le");
+    debug.assert(buf.ByteReader.read_u64_be(data, &mut at).unwrap() == 0x0102_0304_0506_0708, "u64 be");
+    debug.assert(buf.ByteReader.read_i16_le(data, &mut at).unwrap() == -32768, "i16 le");
+    debug.assert(buf.ByteReader.read_i16_be(data, &mut at).unwrap() == -1234, "i16 be");
+    debug.assert(buf.ByteReader.read_i32_le(data, &mut at).unwrap() == -2147483648, "i32 le");
+    debug.assert(buf.ByteReader.read_i32_be(data, &mut at).unwrap() == -123456789, "i32 be");
+    debug.assert(buf.ByteReader.read_i64_le(data, &mut at).unwrap() == -9223372036854775808, "i64 le");
+    debug.assert(buf.ByteReader.read_i64_be(data, &mut at).unwrap() == -9876543210123, "i64 be");
+
+    debug.assert(mem.f32_bits(buf.ByteReader.read_f32_le(data, &mut at).unwrap()) == 0x8000_0000, "f32 -0.0");
+    debug.assert(buf.ByteReader.read_f32_le(data, &mut at).unwrap() == 3.5f32, "f32 3.5");
+    debug.assert(mem.f32_bits(buf.ByteReader.read_f32_be(data, &mut at).unwrap()) == 0x7FC0_1234, "f32 nan");
+    debug.assert(mem.f64_bits(buf.ByteReader.read_f64_le(data, &mut at).unwrap()) == 0x8000_0000_0000_0000, "f64 -0.0");
+    debug.assert(mem.f64_bits(buf.ByteReader.read_f64_be(data, &mut at).unwrap()) == 0x7FF8_0000_0000_5678, "f64 nan");
+    debug.assert(buf.ByteReader.read_f64_be(data, &mut at).unwrap() == -42.25, "f64 -42.25");
+    debug.assert(buf.ByteReader.read_f64_le(data, &mut at).unwrap() == 1.5e-7, "f64 val");
+
+    let got_tag = buf.ByteReader.read_bytes(data, &mut at, 4).unwrap();
+    debug.assert(got_tag.eq(&tag), "read_bytes");
+    debug.assert(buf.ByteReader.is_eof(data, at) && buf.ByteReader.remaining(data, at) == 0, "at eof");
+    debug.assert(buf.ByteReader.read_bytes(data, &mut at, 0).unwrap().len() == 0, "0 bytes at eof");
+    assert_eof(buf.ByteReader.read_u8(data, &mut at), at, data.len(), "u8 at eof");
+
+    w.clear();
+    debug.assert(w.is_empty(), "cleared");
+    let raw = w.into_vec();
+    debug.assert(raw.is_empty(), "into_vec");
+    io.print("endian and floats ok\n");
+}
+
+fn test_varints_and_bounds() {
+    let mut w = buf.ByteWriter.new();
+    let uvals: [u64; 8] = [0, 1, 127, 128, 16383, 16384, 0x1234_5678_9ABC_DEF0, 0xFFFF_FFFF_FFFF_FFFF];
+    for i in 0..uvals.len() {
+        w.write_uleb(uvals[i]);
+    }
+    let ivals: [i64; 11] = [
+        0, 1, -1, 63, 64, -64, -65, 8191, -8192,
+        -9223372036854775808,
+        9223372036854775807,
+    ];
+    for i in 0..ivals.len() {
+        w.write_sleb(ivals[i]);
+    }
+    w.write_u32_be(0xCAFE_BABE);
+    w.write_bytes(&[10u8, 20, 30]);
+
+    let v = w.into_vec();
+    let s = v.as_slice();
+    let mut at: usize = 0;
+
+    for i in 0..uvals.len() {
+        debug.assert(buf.ByteReader.read_uleb(s, &mut at).unwrap() == uvals[i], "uleb roundtrip");
+    }
+    for i in 0..ivals.len() {
+        debug.assert(buf.ByteReader.read_sleb(s, &mut at).unwrap() == ivals[i], "sleb roundtrip");
+    }
+
+    // Zero-copy read_bytes borrows `s` while `skip` and `read_u8` advance `at`.
+    let head = buf.ByteReader.read_bytes(s, &mut at, 2).unwrap();
+    buf.ByteReader.skip(s, &mut at, 2).unwrap();
+    let rest_bytes = buf.ByteReader.read_bytes(s, &mut at, 3).unwrap();
+    debug.assert(head[0] == 0xCA && head[1] == 0xFE, "zero-copy head");
+    debug.assert(rest_bytes.eq(&[10u8, 20, 30]), "zero-copy tail");
+
+    // Overflow-safe bounds checks leave `at` unchanged.
+    let mut pos: usize = 2;
+    assert_eof(buf.ByteReader.skip(s, &mut pos, USIZE_MAX), pos, 2, "skip USIZE_MAX");
+    assert_eof(buf.ByteReader.read_bytes(s, &mut pos, USIZE_MAX), pos, 2, "read_bytes USIZE_MAX");
+    pos = s.len() + 5;
+    debug.assert(buf.ByteReader.remaining(s, pos) == 0 && buf.ByteReader.is_eof(s, pos), "past end");
+    assert_eof(buf.ByteReader.read_u16_le(s, &mut pos), pos, s.len() + 5, "past end read");
+
+    // ULEB/SLEB edge encodings and errors.
+    let nonmin_uleb: [u8; 2] = [0x80, 0x00];
+    pos = 0;
+    debug.assert(buf.ByteReader.read_uleb(&nonmin_uleb, &mut pos).unwrap() == 0 && pos == 2, "nonmin uleb");
+
+    let trunc_uleb: [u8; 1] = [0x80];
+    pos = 0;
+    assert_eof(buf.ByteReader.read_uleb(&trunc_uleb, &mut pos), pos, 0, "trunc uleb");
+
+    let ovf_uleb: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+    pos = 0;
+    assert_vovf(buf.ByteReader.read_uleb(&ovf_uleb, &mut pos), pos, 0, "ovf uleb >2^64");
+
+    let long_uleb: [u8; 11] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00];
+    pos = 0;
+    assert_vovf(buf.ByteReader.read_uleb(&long_uleb, &mut pos), pos, 0, "ovf uleb 11 bytes");
+
+    let trunc_sleb: [u8; 1] = [0xFF];
+    pos = 0;
+    assert_eof(buf.ByteReader.read_sleb(&trunc_sleb, &mut pos), pos, 0, "trunc sleb");
+
+    let ovf_sleb_pos: [u8; 10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01];
+    pos = 0;
+    assert_vovf(buf.ByteReader.read_sleb(&ovf_sleb_pos, &mut pos), pos, 0, "ovf sleb +2^63");
+
+    let ovf_sleb_neg: [u8; 10] = [0xFF, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7E];
+    pos = 0;
+    assert_vovf(buf.ByteReader.read_sleb(&ovf_sleb_neg, &mut pos), pos, 0, "ovf sleb <i64::MIN");
+
+    let e0 = buf.BufErr.UnexpectedEof;
+    let e1 = buf.BufErr.VarintOverflow;
+    debug.assert(!e0.eq(&e1), "BufErr ne");
+    let d0 = f"{e0}";
+    let d1 = f"{e1}";
+    debug.assert(d0.as_str().eq("unexpected end of buffer") && d1.as_str().eq("varint overflow"), "BufErr Display");
+    io.print("varints and bounds ok\n");
+}
+
+fn main() -> i32 {
+    test_endian_and_floats();
+    test_varints_and_bounds();
+    return 0;
+}

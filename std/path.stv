@@ -1,0 +1,315 @@
+// std.path: lexical POSIX path helpers over `&str`/`String` and `&[u8]`/`Vec<u8>`.
+//
+// Zero-copy inspection helpers (`parent`, `file_name`, `extension`, `strip_prefix` and their
+// `*_bytes` counterparts) return views borrowing the input (`from p`), skipping empty segments and
+// non-leading `.` components while preserving a leading `.` (relative paths) and `/` (absolute
+// paths). `join`, `join_into`, `normalize`, and `with_extension` build owned `String` or `Vec<u8>`
+// paths.
+
+import std.mem;
+import std.string;
+import std.vec;
+
+const SLASH: u8 = 47;
+const DOT: u8 = 46;
+
+// 1 for `.`, 2 for `..`, 0 for any other component.
+fn dot_kind(c: &[u8]) -> u8 {
+    if c.len() == 1 && c[0] == DOT { return 1; }
+    if c.len() == 2 && c[0] == DOT && c[1] == DOT { return 2; }
+    return 0;
+}
+
+// Slices valid UTF-8 `s` at ASCII `/` or `.` byte boundaries `lo..hi`.
+fn sub_str(s: &str, lo: usize, hi: usize) -> &str from s {
+    if lo == hi { return ""; }
+    let b = mem.str_bytes(s);
+    let sub = &b[lo..hi];
+    return unsafe("lo..hi splits s on ASCII '/' or '.' boundaries, so sub is valid UTF-8 owned by s") mem.str_from(s, mem.slice_ptr(sub), sub.len());
+}
+
+fn bytes_to_string(b: vec.Vec<u8>) -> string.String {
+    return match string.String.from_utf8(b) {
+        Result.Ok(s) => s,
+        Result.Err(_) => string.String.new(),
+    };
+}
+
+// Finds the rightmost component ending at or before `end`, skipping trailing slashes and
+// non-leading `.` segments.
+fn prev_comp(p: &[u8], end: usize) -> Option<(usize, usize)> {
+    let mut pos = end;
+    loop {
+        while pos > 0 && p[pos - 1] == SLASH { pos = pos - 1; }
+        if pos == 0 { return Option.None; }
+        let hi = pos;
+        while pos > 0 && p[pos - 1] != SLASH { pos = pos - 1; }
+        let lo = pos;
+        if lo > 0 && dot_kind(&p[lo..hi]) == 1 { continue; }
+        return Option.Some((lo, hi));
+    }
+}
+
+// Finds the next component at or after `*pos`, skipping slashes and non-leading `.` segments.
+fn next_comp(p: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
+    let n = p.len();
+    loop {
+        while *pos < n && p[*pos] == SLASH { *pos = *pos + 1; }
+        if *pos >= n { return Option.None; }
+        let lo = *pos;
+        while *pos < n && p[*pos] != SLASH { *pos = *pos + 1; }
+        let hi = *pos;
+        if lo > 0 && dot_kind(&p[lo..hi]) == 1 { continue; }
+        return Option.Some((lo, hi));
+    }
+}
+
+fn parent_range(p: &[u8]) -> Option<(usize, usize)> {
+    let (s1, _e1) = prev_comp(p, p.len())?;
+    match prev_comp(p, s1) {
+        Option.Some((_, e2)) => { return Option.Some((0, e2)); }
+        Option.None => {}
+    }
+    if is_absolute_bytes(p) { return Option.Some((0, 1)); }
+    return Option.None;
+}
+
+fn file_name_range(p: &[u8]) -> Option<(usize, usize)> {
+    let (lo, hi) = prev_comp(p, p.len())?;
+    if dot_kind(&p[lo..hi]) != 0 { return Option.None; }
+    return Option.Some((lo, hi));
+}
+
+// Index in `p` of the last `.` inside `p[ns..ne]` strictly after `ns`, if any.
+fn dot_pos(p: &[u8], ns: usize, ne: usize) -> Option<usize> {
+    let mut i = ne;
+    while i - ns > 1 {
+        i = i - 1;
+        if p[i] == DOT { return Option.Some(i); }
+    }
+    return Option.None;
+}
+
+fn extension_range(p: &[u8]) -> Option<(usize, usize)> {
+    let (ns, ne) = file_name_range(p)?;
+    let d = dot_pos(p, ns, ne)?;
+    return Option.Some((d + 1, ne));
+}
+
+fn strip_prefix_start(p: &[u8], prefix: &[u8]) -> Option<usize> {
+    if prefix.len() == 0 { return Option.Some(0); }
+    if is_absolute_bytes(p) != is_absolute_bytes(prefix) { return Option.None; }
+    let mut pi: usize = if is_absolute_bytes(p) then 1 else 0;
+    let mut qi: usize = if is_absolute_bytes(prefix) then 1 else 0;
+    loop {
+        let mut qs: usize = 0;
+        let mut qe: usize = 0;
+        match next_comp(prefix, &mut qi) {
+            Option.Some((s, e)) => {
+                qs = s;
+                qe = e;
+            }
+            Option.None => {
+                while pi < p.len() {
+                    if p[pi] == SLASH {
+                        pi = pi + 1;
+                        continue;
+                    }
+                    if pi > 0 && p[pi] == DOT && (pi + 1 == p.len() || p[pi + 1] == SLASH) {
+                        pi = pi + 1;
+                        continue;
+                    }
+                    break;
+                }
+                return Option.Some(pi);
+            }
+        }
+        let (ps, pe) = next_comp(p, &mut pi)?;
+        if !p[ps..pe].eq(&prefix[qs..qe]) { return Option.None; }
+    }
+}
+
+// ---- byte-slice / Vec<u8> POSIX path API ----
+
+pub fn is_absolute_bytes(p: &[u8]) -> bool {
+    return p.len() > 0 && p[0] == SLASH;
+}
+
+pub fn parent_bytes(p: &[u8]) -> Option<&[u8]> from p {
+    return match parent_range(p) {
+        Option.Some((lo, hi)) => Option.Some(&p[lo..hi]),
+        Option.None => Option.None,
+    };
+}
+
+pub fn file_name_bytes(p: &[u8]) -> Option<&[u8]> from p {
+    return match file_name_range(p) {
+        Option.Some((lo, hi)) => Option.Some(&p[lo..hi]),
+        Option.None => Option.None,
+    };
+}
+
+pub fn extension_bytes(p: &[u8]) -> Option<&[u8]> from p {
+    return match extension_range(p) {
+        Option.Some((lo, hi)) => Option.Some(&p[lo..hi]),
+        Option.None => Option.None,
+    };
+}
+
+pub fn strip_prefix_bytes(p: &[u8], prefix: &[u8]) -> Option<&[u8]> from p {
+    return match strip_prefix_start(p, prefix) {
+        Option.Some(lo) => Option.Some(&p[lo..p.len()]),
+        Option.None => Option.None,
+    };
+}
+
+pub fn join_into_bytes(dst: &mut vec.Vec<u8>, rel: &[u8]) {
+    if is_absolute_bytes(rel) {
+        dst.clear();
+        dst.extend_from_slice(rel);
+        return;
+    }
+    if rel.len() == 0 { return; }
+    let d = dst.as_slice();
+    if d.len() > 0 && d[d.len() - 1] != SLASH {
+        dst.push(SLASH);
+    }
+    dst.extend_from_slice(rel);
+}
+
+pub fn join_bytes(base: &[u8], rel: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(base.len() + rel.len() + 1);
+    out.extend_from_slice(base);
+    join_into_bytes(&mut out, rel);
+    return out;
+}
+
+pub fn normalize_bytes(p: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    if p.len() == 0 { return out; }
+    let abs = is_absolute_bytes(p);
+    let mut stack = vec.Vec::<(usize, usize)>.new();
+    let mut i: usize = 0;
+    while i < p.len() {
+        while i < p.len() && p[i] == SLASH { i = i + 1; }
+        let s = i;
+        while i < p.len() && p[i] != SLASH { i = i + 1; }
+        if s == i { break; }
+        let dk = dot_kind(&p[s..i]);
+        if dk == 1 { continue; }
+        if dk == 2 {
+            if stack.len() > 0 {
+                let (ts, te) = *stack.get_ref(stack.len() - 1);
+                if dot_kind(&p[ts..te]) != 2 {
+                    let _ = stack.pop();
+                    continue;
+                }
+            }
+            if abs { continue; }
+        }
+        stack.push((s, i));
+    }
+    if abs {
+        out.push(SLASH);
+    } else if stack.len() == 0 {
+        out.push(DOT);
+        return out;
+    }
+    for k in 0..stack.len() {
+        if k > 0 { out.push(SLASH); }
+        let (s, e) = *stack.get_ref(k);
+        out.extend_from_slice(&p[s..e]);
+    }
+    return out;
+}
+
+pub fn with_extension_bytes(p: &[u8], ext: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut ns: usize = 0;
+    let mut ne: usize = 0;
+    match file_name_range(p) {
+        Option.Some((s, e)) => {
+            ns = s;
+            ne = e;
+        }
+        Option.None => {
+            out.extend_from_slice(p);
+            return out;
+        }
+    }
+    let stem_end = match dot_pos(p, ns, ne) {
+        Option.Some(d) => d,
+        Option.None => ne,
+    };
+    out.extend_from_slice(&p[0..stem_end]);
+    if ext.len() > 0 {
+        out.push(DOT);
+        out.extend_from_slice(ext);
+    }
+    return out;
+}
+
+// ---- UTF-8 &str / String POSIX path API ----
+
+pub fn is_absolute(p: &str) -> bool {
+    return is_absolute_bytes(mem.str_bytes(p));
+}
+
+pub fn parent(p: &str) -> Option<&str> from p {
+    return match parent_range(mem.str_bytes(p)) {
+        Option.Some((lo, hi)) => Option.Some(sub_str(p, lo, hi)),
+        Option.None => Option.None,
+    };
+}
+
+pub fn file_name(p: &str) -> Option<&str> from p {
+    return match file_name_range(mem.str_bytes(p)) {
+        Option.Some((lo, hi)) => Option.Some(sub_str(p, lo, hi)),
+        Option.None => Option.None,
+    };
+}
+
+pub fn extension(p: &str) -> Option<&str> from p {
+    return match extension_range(mem.str_bytes(p)) {
+        Option.Some((lo, hi)) => Option.Some(sub_str(p, lo, hi)),
+        Option.None => Option.None,
+    };
+}
+
+pub fn strip_prefix(p: &str, prefix: &str) -> Option<&str> from p {
+    let pb = mem.str_bytes(p);
+    return match strip_prefix_start(pb, mem.str_bytes(prefix)) {
+        Option.Some(lo) => Option.Some(sub_str(p, lo, pb.len())),
+        Option.None => Option.None,
+    };
+}
+
+pub fn join_into(dst: &mut string.String, rel: &str) {
+    let rb = mem.str_bytes(rel);
+    if is_absolute_bytes(rb) {
+        dst.clear();
+        dst.push_str(rel);
+        return;
+    }
+    if rb.len() == 0 { return; }
+    let db = dst.as_bytes();
+    if db.len() > 0 && db[db.len() - 1] != SLASH {
+        dst.push_str("/");
+    }
+    dst.push_str(rel);
+}
+
+pub fn join(base: &str, rel: &str) -> string.String {
+    let mut out = string.String.with_capacity(base.len() + rel.len() + 1);
+    out.push_str(base);
+    join_into(&mut out, rel);
+    return out;
+}
+
+pub fn normalize(p: &str) -> string.String {
+    return bytes_to_string(normalize_bytes(mem.str_bytes(p)));
+}
+
+pub fn with_extension(p: &str, ext: &str) -> string.String {
+    return bytes_to_string(with_extension_bytes(mem.str_bytes(p), mem.str_bytes(ext)));
+}

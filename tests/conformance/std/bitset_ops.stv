@@ -1,0 +1,177 @@
+//~ STDOUT bitset_ops.stdout
+// `std.bitset.BitSet`: word boundaries (0, 63, 64, 65, 1025 bits), set/clear/toggle/has,
+// set_all/clear_all tail masking, resize, union_with/intersect_with/difference_with, count_ones,
+// first_set_bit/next_set_bit iteration, is_empty, eq/cmp.Eq, try_with_bits OOM, and Send/Sync.
+
+import std.bitset;
+import std.cmp;
+import std.debug;
+import std.io;
+import std.thread;
+import std.vec;
+
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+fn sets_equal<T: cmp.Eq>(a: &T, b: &T) -> bool {
+    return a.eq(b);
+}
+
+fn collect_bits(bs: &bitset.BitSet) -> vec.Vec<usize> {
+    let mut out = vec.Vec::<usize>.new();
+    let mut cur = bs.first_set_bit();
+    loop {
+        match cur {
+            Option.None => { break; }
+            Option.Some(i) => {
+                out.push(i);
+                cur = bs.next_set_bit(i + 1);
+            }
+        }
+    }
+    return out;
+}
+
+fn test_zero_and_word_boundaries() {
+    let mut b0 = bitset.BitSet.new();
+    debug.assert(b0.len_bits() == 0 && b0.is_empty() && b0.count_ones() == 0, "new 0");
+    debug.assert(b0.first_set_bit().is_none() && b0.next_set_bit(0).is_none(), "0 first/next");
+    b0.set_all();
+    b0.clear_all();
+    debug.assert(b0.is_empty() && b0.count_ones() == 0, "0 set_all/clear_all");
+
+    let mut b0b = bitset.BitSet.with_bits(0);
+    debug.assert(b0.eq(&b0b) && sets_equal(&b0, &b0b), "0 eq");
+    b0.union_with(&b0b);
+    b0.intersect_with(&b0b);
+    b0.difference_with(&b0b);
+    b0b.clear_all();
+
+    let sizes: [usize; 4] = [63, 64, 65, 1025];
+    for si in 0..sizes.len() {
+        let n = sizes[si];
+        let mut bs = bitset.BitSet.with_bits(n);
+        debug.assert(bs.len_bits() == n && bs.is_empty() && bs.count_ones() == 0, "init empty");
+        debug.assert(bs.first_set_bit().is_none() && bs.next_set_bit(n).is_none(), "empty scan");
+
+        bs.set_all();
+        debug.assert(!bs.is_empty() && bs.count_ones() == n, "set_all exact count");
+        debug.assert(bs.has(0) && bs.has(n - 1), "set_all endpoints");
+        debug.assert(bs.first_set_bit().unwrap() == 0, "set_all first 0");
+        debug.assert(bs.next_set_bit(n - 1).unwrap() == n - 1, "set_all last");
+        debug.assert(bs.next_set_bit(n).is_none(), "set_all past end");
+
+        bs.clear(n - 1);
+        debug.assert(!bs.has(n - 1) && bs.count_ones() == n - 1, "clear last");
+        bs.toggle(n - 1);
+        debug.assert(bs.has(n - 1) && bs.count_ones() == n, "toggle last");
+
+        bs.clear_all();
+        debug.assert(bs.is_empty() && bs.count_ones() == 0 && bs.first_set_bit().is_none(), "clear_all");
+
+        bs.set(n - 1);
+        debug.assert(!bs.is_empty() && bs.count_ones() == 1, "single last bit");
+        debug.assert(bs.first_set_bit().unwrap() == n - 1, "first == last");
+        debug.assert(bs.next_set_bit(n).is_none(), "next past single last");
+    }
+    io.print("boundaries ok\n");
+}
+
+fn test_iteration_and_resize() {
+    let mut bs = bitset.BitSet.with_bits(1025);
+    let picked: [usize; 10] = [0, 62, 63, 64, 65, 127, 128, 511, 512, 1024];
+    for k in 0..picked.len() {
+        bs.set(picked[k]);
+    }
+    debug.assert(bs.count_ones() == 10, "sparse count");
+    let got = collect_bits(&bs);
+    debug.assert(got.as_slice().eq(&picked), "iteration matches picked");
+    debug.assert(bs.next_set_bit(63).unwrap() == 63, "next inclusive 63");
+    debug.assert(bs.next_set_bit(66).unwrap() == 127, "next skip word");
+    debug.assert(bs.next_set_bit(1025).is_none(), "next at len");
+    debug.assert(bs.next_set_bit(2000).is_none(), "next past len");
+
+    // Shrinking masks unused tail bits so dead bits never leak back on re-growth.
+    let mut r = bitset.BitSet.with_bits(128);
+    r.set_all();
+    r.resize(65);
+    debug.assert(r.len_bits() == 65 && r.count_ones() == 65 && r.next_set_bit(65).is_none(), "shrink 128->65");
+    r.resize(128);
+    debug.assert(r.count_ones() == 65 && !r.has(65) && !r.has(127), "regrow 65->128 clean tail");
+    r.resize(63);
+    debug.assert(r.count_ones() == 63 && r.next_set_bit(63).is_none(), "shrink 128->63");
+    r.resize(64);
+    debug.assert(r.count_ones() == 63 && !r.has(63), "regrow 63->64 bit 63 zero");
+    r.resize(0);
+    debug.assert(r.len_bits() == 0 && r.is_empty() && r.count_ones() == 0, "shrink to 0");
+    io.print("iteration and resize ok\n");
+}
+
+fn test_set_algebra_and_threads() {
+    let mut a = bitset.BitSet.with_bits(130);
+    let mut b = bitset.BitSet.with_bits(130);
+    a.set(0);
+    a.set(63);
+    a.set(64);
+    a.set(129);
+
+    b.set(63);
+    b.set(65);
+    b.set(129);
+
+    let mut u = bitset.BitSet.with_bits(130);
+    u.union_with(&a);
+    u.union_with(&b);
+    let u_want: [usize; 5] = [0, 63, 64, 65, 129];
+    debug.assert(collect_bits(&u).as_slice().eq(&u_want), "union");
+
+    let mut inter = bitset.BitSet.with_bits(130);
+    inter.set_all();
+    inter.intersect_with(&a);
+    inter.intersect_with(&b);
+    let i_want: [usize; 2] = [63, 129];
+    debug.assert(collect_bits(&inter).as_slice().eq(&i_want), "intersect");
+
+    let mut diff = bitset.BitSet.with_bits(130);
+    diff.union_with(&a);
+    diff.difference_with(&b);
+    let d_want: [usize; 2] = [0, 64];
+    debug.assert(collect_bits(&diff).as_slice().eq(&d_want), "difference");
+
+    let mut eq1 = bitset.BitSet.with_bits(65);
+    let mut eq2 = bitset.BitSet.with_bits(65);
+    eq1.set(64);
+    eq2.set(64);
+    debug.assert(eq1.eq(&eq2) && sets_equal(&eq1, &eq2), "eq same");
+    eq2.set(0);
+    debug.assert(!eq1.eq(&eq2), "eq diff");
+    let eq3 = bitset.BitSet.with_bits(64);
+    debug.assert(!eq1.eq(&eq3), "eq diff len");
+
+    let ok = bitset.BitSet.try_with_bits(65);
+    debug.assert(ok.is_ok() && ok.unwrap().len_bits() == 65, "try_with_bits ok");
+    let oom = bitset.BitSet.try_with_bits(USIZE_MAX);
+    debug.assert(oom.is_err() && debug.err_trace().origin().is_some(), "try_with_bits oom");
+
+    let br = &u;
+    let (c0, c1) = thread.join(
+        fn() -> usize { return br.count_ones(); },
+        fn() -> bool { return br.has(65); },
+    );
+    debug.assert(c0 == 5 && c1, "Sync BitSet");
+    let moved = thread.join(
+        fn() -> usize {
+            u.set(100);
+            return u.count_ones();
+        },
+        fn() -> usize { return 1usize; },
+    );
+    debug.assert(moved.0 == 6 && moved.1 == 1, "Send BitSet");
+    io.print("algebra and threads ok\n");
+}
+
+fn main() -> i32 {
+    test_zero_and_word_boundaries();
+    test_iteration_and_resize();
+    test_set_algebra_and_threads();
+    return 0;
+}
