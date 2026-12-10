@@ -76,6 +76,7 @@ import tc_diag;
 import tc_discard;
 import tc_facts;
 import tc_for;
+import tc_method;
 import tc_ops;
 import tc_pat;
 import tc_repeat;
@@ -2092,6 +2093,21 @@ impl tc_rows.Typeck {
         self.fx.fk.as_mut_slice()[r] = fk;
     }
 
+    // A source without a `next` of the loop's shape (stage0 `element_type`): first the impls the
+    // `view` rule alone refused (`refused_view` with `next`: E0414 at source row it, of the error
+    // type; not decided: UNK, the check open), then E0219 at it: m NONE for none (`no_next`), else method m's
+    // shape w (`next_shape`).
+    fn next_refused(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, src: u32, next: u32, it: u32, m: u32, w: u32) -> u32 {
+        let rv = self.refused_view(sg, ds, src, next, NONE, NONE, it, NONE, NONE);
+        if rv == tc_method.RV_HIT { return ERR; }
+        if rv == tc_method.RV_OPEN {
+            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+            return UNK;
+        }
+        if m == NONE { return self.no_next(sg, ds, nm, it, src); }
+        return self.next_shape(it, m, w);
+    }
+
     // The element a `for` loop over a source of type src binds (stage0 `element_type`): an int
     // range's int, an array's element, `&T` / `&mut T` over a referenced array or slice, and over
     // an iterator (a struct, enum, or generic param, or `&mut` one) X of its `next(&mut self) ->
@@ -2125,31 +2141,39 @@ impl tc_rows.Typeck {
         if !iter { return self.err(); }
         let next = modules.lookup(&nm.tab, mem.str_bytes("next"));
         let (m, inst, b) = self.recv_method(sg, ds, src, next);
-        // none found: stage0's E0414 when only the view rule refused an impl's, which a receiver
-        // that holds no view cannot meet
-        let rcv = if sg.cx.tab.tag_of(src) == types.TK_REF then sg.cx.tab.b_of(src) else src;
-        if m == tc_rows.NOT_FOUND && (self.lk == tc_rows.LK_NOBOUND || (self.lk == tc_rows.LK_ABSENT && !self.may_view(sg, ds, rcv))) { return self.no_next(sg, ds, nm, it, src); }
-        if m == NONE && self.lk == tc_rows.LK_NOSELF && self.nsm != NONE { return self.next_shape(it, self.nsm, tc_for.W_RECEIVER); }
-        // two `next`s: stage0's E0908 when one has the loop's shape, else the first's shape
+        // no `next` of the loop's shape: first an impl the `view` rule alone refused (E0414), as
+        // stage0 asks before it reports the source
+        if m == tc_rows.NOT_FOUND && (self.lk == tc_rows.LK_NOBOUND || self.lk == tc_rows.LK_ABSENT) { return self.next_refused(sg, ds, nm, src, next, it, NONE, tc_for.W_OK); }
+        if m == NONE && self.lk == tc_rows.LK_NOSELF && self.nsm != NONE { return self.next_refused(sg, ds, nm, src, next, it, self.nsm, tc_for.W_RECEIVER); }
+        // two `next`s: stage0's E0908 when one has the loop's shape (its fix advances the source
+        // through the first such), else the first's shape; a shape not decided where it picks:
+        // the check is open
         if m == tc_rows.NOT_FOUND && self.lk == tc_rows.LK_AMBIG {
             let m0 = self.amb_c.as_slice()[2];
             let w0 = self.next_why_of(sg, m0);
             let w1 = self.next_why_of(sg, self.amb_c.as_slice()[3]);
-            if w0 >= tc_for.W_OK || w1 >= tc_for.W_OK { return UNK; }
-            return self.next_shape(it, m0, w0);
+            if it == NONE || w0 == tc_for.W_OPEN || (w0 != tc_for.W_OK && w1 == tc_for.W_OPEN) {
+                self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+                return UNK;
+            }
+            if w0 == tc_for.W_OK || w1 == tc_for.W_OK {
+                self.report_amb_for(it, if w0 == tc_for.W_OK then 0u32 else 1u32, sg.cx.tab.tag_of(src) == types.TK_REF);
+                return ERR;
+            }
+            return self.next_refused(sg, ds, nm, src, next, it, m0, w0);
         }
         if m == NONE || m == tc_rows.NOT_FOUND || tc_builtins.is_builtin(m) { return UNK; }
         let lo = sg.cx.gens.lo.as_slice()[m as usize];
         let hi = sg.cx.gens.lo.as_slice()[m as usize + 1];
-        if sg.sflags.as_slice()[m as usize] & sigs.SF_SELF_MASK != sigs.SF_SELF_MUT { return self.next_shape(it, m, tc_for.W_RECEIVER); }
-        if sg.params.row(m as usize).len() != 1 { return self.next_shape(it, m, tc_for.W_PARAMS); }
-        if lo != hi { return self.next_shape(it, m, tc_for.W_GENERICS); }
+        if sg.sflags.as_slice()[m as usize] & sigs.SF_SELF_MASK != sigs.SF_SELF_MUT { return self.next_refused(sg, ds, nm, src, next, it, m, tc_for.W_RECEIVER); }
+        if sg.params.row(m as usize).len() != 1 { return self.next_refused(sg, ds, nm, src, next, it, m, tc_for.W_PARAMS); }
+        if lo != hi { return self.next_refused(sg, ds, nm, src, next, it, m, tc_for.W_GENERICS); }
         let ret = self.method_ret(sg, ds, m, inst, b);
         if ret == UNK { return UNK; }
         let tab2 = &sg.cx.tab;
-        if tab2.tag_of(ret) != types.TK_ADT || tab2.a_of(ret) != self.opt || self.opt == NONE { return self.next_shape(it, m, tc_for.W_RESULT); }
+        if tab2.tag_of(ret) != types.TK_ADT || tab2.a_of(ret) != self.opt || self.opt == NONE { return self.next_refused(sg, ds, nm, src, next, it, m, tc_for.W_RESULT); }
         let xs = tab2.x(ret);
-        if xs.len() < 3 || xs[0] != types.GA_TYPE { return self.next_shape(it, m, tc_for.W_RESULT); }
+        if xs.len() < 3 || xs[0] != types.GA_TYPE { return self.next_refused(sg, ds, nm, src, next, it, m, tc_for.W_RESULT); }
         let el = self.known(xs[1]);
         if el != UNK {
             let x = self.fact(tok, tc_facts.T_NEXT, m, 0, 0, 0, b, inst);
@@ -2420,6 +2444,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         called_end: col.filled(n, NONE),
         help_callee: NONE,
         dg: tc_rows.rows(),
+        em: tc_rows.rows(),
         cur_d: NONE,
         fx_lo: 0,
         pass: 0,

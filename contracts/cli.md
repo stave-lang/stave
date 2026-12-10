@@ -454,7 +454,7 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 - `--timings`: per-stage wall time and throughput on stderr, in execution order, by the
   schema stage names; stage0 reports `read lex items parse intern resolve typeck` and, for builds,
   `lower` (mono and lowering fused), `codegen`, `link` (DWARF line tables fused). It also names the compiler
-  (`compiler: cpu (stage0)` or `compiler: gpu (stage1, <device>)`) and, per stage, `rounds` and
+  (`compiler: cpu (stage0)`, `compiler: cpu (stage1)`, or `compiler: gpu (stage1, <device>)`) and, per stage, `rounds` and
   `fallbacks` where a stage has them ([cli-stage1.md](cli-stage1.md)). With `--diagnostics json` they appear as a
   `{"kind":"timings",...}` line.
 - Scalar emulation of `unavailable` operations has no flag. The only opt-in is an `emulate { }`
@@ -479,7 +479,7 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 
 **Summary line**: every compiling command prints one line on stderr naming the compiler used
 ([cli-stage1.md](cli-stage1.md)), e.g.
-`compiled on GPU (stage1, NVIDIA RTX A6000) in 412 ms`, `compiled on CPU (--compiler cpu)`, or
+`compiled on GPU (stage1, NVIDIA RTX A6000) in 412 ms`, `compiled on CPU (stage1) in 412 ms` (the stage1 binary run directly), `compiled on CPU (--compiler cpu)`, or
 `compiled on CPU (no usable GPU: <reason>)`; for steps 1 and 1a the reason stands alone,
 `compiled on CPU (target aarch64-linux not supported by stage1)`. It is never part of a compared
 dump. `stave run` of a file whose first line is a shebang line prints no summary line: the stderr

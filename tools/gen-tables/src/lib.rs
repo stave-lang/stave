@@ -408,11 +408,14 @@ pub fn emit(arch: &Arch, entries: &[Entry]) -> String {
     o
 }
 
-/// Every generated file under `root`, as (path relative to root, content).
+/// Every generated file under `root`, as (path relative to root, content), each with the inputs
+/// line of the table files it is made from (`known.toml` is also read to check its sites, which
+/// does not change the output).
 pub fn generate(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
     let mut out = Vec::new();
     let mut errors = Vec::new();
     let mut parsed: Vec<(&Arch, Vec<Entry>)> = Vec::new();
+    let mut texts: Vec<(&str, String)> = Vec::new();
     for arch in &ARCHES {
         let text = match std::fs::read_to_string(root.join(arch.table)) {
             Ok(t) => t,
@@ -423,16 +426,21 @@ pub fn generate(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
         };
         match parse(arch, &text) {
             Ok(entries) => {
-                out.push((arch.out, emit(arch, &entries)));
+                let content = emit(arch, &entries);
+                out.push((arch.out, gen_hash::stamp(&content, &[(arch.table, text.as_bytes())])));
                 parsed.push((arch, entries));
             }
             Err(e) => errors.push(e),
         }
+        texts.push((arch.table, text));
     }
     if parsed.len() == ARCHES.len() {
         let tables: Vec<(&Arch, &[Entry])> = parsed.iter().map(|(a, e)| (*a, e.as_slice())).collect();
         match classes::emit(&tables) {
-            Ok(text) => out.push((classes::STAVE_OUT, text)),
+            Ok(text) => {
+                let inputs: Vec<(&str, &[u8])> = texts.iter().map(|(p, t)| (*p, t.as_bytes())).collect();
+                out.push((classes::STAVE_OUT, gen_hash::stamp(&text, &inputs)));
+            }
             Err(e) => errors.push(e),
         }
     }
@@ -445,7 +453,11 @@ pub fn generate(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
     for (table, generate) in tables {
         match std::fs::read_to_string(root.join(table)) {
             Ok(t) => match generate(root, &t) {
-                Ok(files) => out.extend(files),
+                Ok(files) => {
+                    out.extend(
+                        files.into_iter().map(|(p, c)| (p, gen_hash::stamp(&c, &[(table, t.as_bytes())]))),
+                    );
+                }
                 Err(e) => errors.push(e),
             },
             Err(e) => errors.push(format!("{table}: {e}")),

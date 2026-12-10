@@ -1,0 +1,418 @@
+// `stage1 explain EXXXX [--json]` (contracts/cli-stage1.md): stage0's `stave explain` over the
+// registry tables of `generated/diag_templates`. No package or library is read. The text is
+// stage0's byte for byte, except that a message line that starts `stave: ` starts `stage1: `.
+import diag_out;
+import diag_reg;
+import effects_cmd;
+import fmt_cmd;
+import loops_cmd;
+import text;
+import std.env;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+// Whether c is a registry code `EXXXX`: `E` and four ASCII digits.
+fn well_formed(c: &[u8]) -> bool {
+    if c.len() != 5 || c[0] != 69 { return false; }
+    for k in 1..c.len() {
+        if c[k] < 48 || c[k] > 57 { return false; }
+    }
+    return true;
+}
+
+// Parses the arguments after `explain`. `Ok(true)` requests the usage text. Stage0's order of
+// checks: a flag is known, then allowed, then its value; the code is read once every flag has
+// been, then an extra positional.
+pub fn parse_explain_args(args: &[string.String], code_out: &mut string.String, json_out: &mut bool) -> Result<bool, string.String> {
+    let mut pos = vec.Vec::<string.String>.new();
+    let mut compiler_set = false;
+    let mut i: usize = 0;
+    while i < args.len() {
+        let a = &args[i];
+        i = i + 1;
+        let ab = a.as_bytes();
+        if text.eq_str(ab, "--") {
+            return Result.Err(string.String.from_str("`--` is only accepted by `stave run`, not `stave explain`"));
+        }
+        if text.eq_str(ab, "-h") || text.eq_str(ab, "--help") {
+            return Result.Ok(true);
+        }
+        if ab.len() == 0 || ab[0] != 45 || ab.len() == 1 {
+            pos.push(string.String.from_str(a.as_str()));
+            continue;
+        }
+        let (flag, inline) = loops_cmd.split_long_flag(a);
+        let fb = flag.as_bytes();
+        if !fmt_cmd.known_flag(fb) {
+            return Result.Err(f"unknown flag `{flag}`");
+        }
+        let is_json = text.eq_str(fb, "--json");
+        let is_compiler = text.eq_str(fb, "--compiler");
+        if !is_json && !is_compiler {
+            return Result.Err(f"`stave explain` does not take {flag}");
+        }
+        if is_compiler {
+            let mut val = string.String.new();
+            match inline {
+                Option.Some(v) => { val = v; }
+                Option.None => {
+                    if i >= args.len() { return Result.Err(f"{flag} needs a value"); }
+                    val = string.String.from_str(args[i].as_str());
+                    i = i + 1;
+                }
+            }
+            if val.len() == 0 { return Result.Err(f"{flag} needs a non-empty value"); }
+            if !effects_cmd.compiler_ok(val.as_bytes()) { return Result.Err(f"--compiler takes auto, cpu, or gpu, not `{val}`"); }
+            if compiler_set { return Result.Err(f"{flag} given twice"); }
+            compiler_set = true;
+        } else {
+            if inline.is_some() { return Result.Err(f"{flag} takes no value"); }
+            if *json_out { return Result.Err(f"{flag} given twice"); }
+            *json_out = true;
+        }
+    }
+    if pos.len() == 0 {
+        return Result.Err(string.String.from_str("`stave explain` needs a diagnostic code EXXXX"));
+    }
+    if !well_formed(pos[0].as_bytes()) {
+        let c = &pos[0];
+        return Result.Err(f"`{c}` is not a diagnostic code EXXXX");
+    }
+    if pos.len() > 1 {
+        let extra = &pos[1];
+        return Result.Err(f"unexpected argument `{extra}`");
+    }
+    *code_out = string.String.from_str(pos[0].as_str());
+    return Result.Ok(false);
+}
+
+// The text of a registry template as `explain` shows it: a hole `{name}` is `<name>`, `{{` and
+// `}}` are braces.
+fn outline(t: &[u8], out: &mut vec.Vec<u8>) {
+    let n = t.len();
+    let mut p: usize = 0;
+    while p < n {
+        let c = t[p];
+        if c == 123 && p + 1 < n && t[p + 1] == 123 {
+            out.push(123);
+            p = p + 2;
+        } else if c == 125 && p + 1 < n && t[p + 1] == 125 {
+            out.push(125);
+            p = p + 2;
+        } else if c == 123 {
+            out.push(60);
+            p = p + 1;
+            while p < n && t[p] != 125 {
+                out.push(t[p]);
+                p = p + 1;
+            }
+            out.push(62);
+            p = p + 1;
+        } else {
+            out.push(c);
+            p = p + 1;
+        }
+    }
+}
+
+fn quoted(s: &[u8], out: &mut vec.Vec<u8>) {
+    diag_out.push_json_string(out, s);
+}
+
+// An outlined template as a JSON string.
+fn quoted_outline(t: &[u8], out: &mut vec.Vec<u8>) {
+    let mut o = vec.Vec::<u8>.new();
+    outline(t, &mut o);
+    quoted(o.as_slice(), out);
+}
+
+fn kind_name(k: u8) -> &str {
+    let names = ["name", "path", "type", "token-kinds", "int", "place", "source", "text-literal", "pattern"];
+    return names[k as usize];
+}
+
+fn applicability_name(a: u8) -> &str {
+    let names = ["exact", "maybe", "placeholder"];
+    return names[a as usize];
+}
+
+fn put_bool(out: &mut vec.Vec<u8>, b: bool) {
+    diag_out.push_str(out, if b then "true" else "false");
+}
+
+fn push_shape(reg: &diag_reg.Registry, k: usize, out: &mut vec.Vec<u8>) {
+    let case = reg.shape_case.get(k);
+    if case.len() == 0 {
+        diag_out.push_str(out, "\nbase shape\n");
+    } else {
+        diag_out.push_str(out, "\ncase ");
+        out.extend_from_slice(case);
+        out.push(10);
+    }
+    diag_out.push_str(out, "  message: ");
+    outline(reg.shape_message.get(k), out);
+    out.push(10);
+    for l in (reg.label_first.as_slice()[k] as usize)..(reg.label_first.as_slice()[k + 1] as usize) {
+        diag_out.push_str(out, "  label at ");
+        out.extend_from_slice(reg.label_at.get(l));
+        diag_out.push_str(out, ": ");
+        outline(reg.label_text.get(l), out);
+        out.push(10);
+    }
+    if reg.shape_has_fix.as_slice()[k] {
+        diag_out.push_str(out, "  fix (");
+        diag_out.push_str(out, applicability_name(reg.shape_applicability.as_slice()[k]));
+        diag_out.push_str(out, "): ");
+        outline(reg.shape_fix.get(k), out);
+        out.push(10);
+        for e in (reg.edit_first.as_slice()[k] as usize)..(reg.edit_first.as_slice()[k + 1] as usize) {
+            diag_out.push_str(out, "  edit at ");
+            out.extend_from_slice(reg.edit_at.get(e));
+            diag_out.push_str(out, ": ");
+            quoted_outline(reg.edit_replacement.get(e), out);
+            out.push(10);
+        }
+    }
+    if reg.shape_help.get(k).len() > 0 {
+        diag_out.push_str(out, "  help: ");
+        outline(reg.shape_help.get(k), out);
+        out.push(10);
+    }
+}
+
+// The text form of the code at `row`: severity, area, rule, and holes, then the templates of
+// each shape, the base shape first.
+fn human(reg: &diag_reg.Registry, ex: &diag_reg.Explain, row: usize, out: &mut vec.Vec<u8>) {
+    out.extend_from_slice(reg.code.get(row));
+    if ex.retired.as_slice()[row] {
+        diag_out.push_str(out, ": retired\nrule: ");
+        out.extend_from_slice(ex.rule.get(row));
+        out.push(10);
+        return;
+    }
+    diag_out.push_str(out, ": ");
+    diag_out.push_str(out, diag_out.severity_name(reg.severity.as_slice()[row]));
+    diag_out.push_str(out, " (");
+    out.extend_from_slice(ex.area.get(row));
+    diag_out.push_str(out, ")\nrule: ");
+    out.extend_from_slice(ex.rule.get(row));
+    out.push(10);
+    if !reg.located.as_slice()[row] { diag_out.push_str(out, "location: none\n"); }
+    for h in (reg.hole_first.as_slice()[row] as usize)..(reg.hole_first.as_slice()[row + 1] as usize) {
+        diag_out.push_str(out, "hole <");
+        out.extend_from_slice(reg.hole_name.get(h));
+        diag_out.push_str(out, ">: ");
+        diag_out.push_str(out, kind_name(reg.hole_kind.as_slice()[h]));
+        let lo = ex.choice_first.as_slice()[h] as usize;
+        for c in lo..(ex.choice_first.as_slice()[h + 1] as usize) {
+            diag_out.push_str(out, if c == lo then ", one of " else ", ");
+            quoted(ex.choice_text.get(c), out);
+        }
+        out.push(10);
+    }
+    for k in (reg.shape_first.as_slice()[row] as usize)..(reg.shape_first.as_slice()[row + 1] as usize) {
+        push_shape(reg, k, out);
+    }
+}
+
+fn json_shape(reg: &diag_reg.Registry, k: usize, out: &mut vec.Vec<u8>) {
+    diag_out.push_str(out, "{\"case\":");
+    quoted(reg.shape_case.get(k), out);
+    diag_out.push_str(out, ",\"message\":");
+    quoted(reg.shape_message.get(k), out);
+    diag_out.push_str(out, ",\"labels\":[");
+    let l0 = reg.label_first.as_slice()[k] as usize;
+    for l in l0..(reg.label_first.as_slice()[k + 1] as usize) {
+        if l > l0 { out.push(44); }
+        diag_out.push_str(out, "{\"at\":");
+        quoted(reg.label_at.get(l), out);
+        diag_out.push_str(out, ",\"text\":");
+        quoted(reg.label_text.get(l), out);
+        out.push(125);
+    }
+    out.push(93);
+    if reg.shape_has_fix.as_slice()[k] {
+        diag_out.push_str(out, ",\"fix\":{\"description\":");
+        quoted(reg.shape_fix.get(k), out);
+        diag_out.push_str(out, ",\"applicability\":");
+        quoted(mem.str_bytes(applicability_name(reg.shape_applicability.as_slice()[k])), out);
+        diag_out.push_str(out, ",\"edits\":[");
+        let e0 = reg.edit_first.as_slice()[k] as usize;
+        for e in e0..(reg.edit_first.as_slice()[k + 1] as usize) {
+            if e > e0 { out.push(44); }
+            diag_out.push_str(out, "{\"at\":");
+            quoted(reg.edit_at.get(e), out);
+            diag_out.push_str(out, ",\"replacement\":");
+            quoted(reg.edit_replacement.get(e), out);
+            out.push(125);
+        }
+        diag_out.push_str(out, "]}");
+    }
+    if reg.shape_help.get(k).len() > 0 {
+        diag_out.push_str(out, ",\"help\":");
+        quoted(reg.shape_help.get(k), out);
+    }
+    out.push(125);
+}
+
+// The `--json` form: one object on one line, the templates as the registry writes them.
+fn json(reg: &diag_reg.Registry, ex: &diag_reg.Explain, row: usize, out: &mut vec.Vec<u8>) {
+    let retired = ex.retired.as_slice()[row];
+    diag_out.push_str(out, "{\"code\":");
+    quoted(reg.code.get(row), out);
+    diag_out.push_str(out, ",\"retired\":");
+    put_bool(out, retired);
+    diag_out.push_str(out, ",\"rule\":");
+    quoted(ex.rule.get(row), out);
+    if !retired {
+        diag_out.push_str(out, ",\"severity\":");
+        quoted(mem.str_bytes(diag_out.severity_name(reg.severity.as_slice()[row])), out);
+        diag_out.push_str(out, ",\"area\":");
+        quoted(ex.area.get(row), out);
+        diag_out.push_str(out, ",\"located\":");
+        put_bool(out, reg.located.as_slice()[row]);
+        diag_out.push_str(out, ",\"holes\":[");
+        let h0 = reg.hole_first.as_slice()[row] as usize;
+        for h in h0..(reg.hole_first.as_slice()[row + 1] as usize) {
+            if h > h0 { out.push(44); }
+            diag_out.push_str(out, "{\"name\":");
+            quoted(reg.hole_name.get(h), out);
+            diag_out.push_str(out, ",\"kind\":");
+            quoted(mem.str_bytes(kind_name(reg.hole_kind.as_slice()[h])), out);
+            diag_out.push_str(out, ",\"choices\":[");
+            let c0 = ex.choice_first.as_slice()[h] as usize;
+            for c in c0..(ex.choice_first.as_slice()[h + 1] as usize) {
+                if c > c0 { out.push(44); }
+                quoted(ex.choice_text.get(c), out);
+            }
+            diag_out.push_str(out, "]}");
+        }
+        diag_out.push_str(out, "],\"shapes\":[");
+        let k0 = reg.shape_first.as_slice()[row] as usize;
+        for k in k0..(reg.shape_first.as_slice()[row + 1] as usize) {
+            if k > k0 { out.push(44); }
+            json_shape(reg, k, out);
+        }
+        out.push(93);
+    }
+    diag_out.push_str(out, "}\n");
+}
+
+// The entry of `code` (well formed) into `out`, as JSON or as text. False, `out` untouched, for a
+// code the registry does not hold.
+pub fn render(code: &[u8], as_json: bool, out: &mut vec.Vec<u8>) -> bool {
+    let reg = diag_reg.Registry.load();
+    let ex = diag_reg.Explain.load();
+    let mut row: usize = 0;
+    while row < reg.code.len() {
+        if reg.code.get(row).eq(code) { break; }
+        row = row + 1;
+    }
+    if row == reg.code.len() { return false; }
+    if as_json { json(&reg, &ex, row, out); } else { human(&reg, &ex, row, out); }
+    return true;
+}
+
+// Stage0's usage text, printed by `-h` and `--help`.
+pub fn usage_text(out: &mut vec.Vec<u8>) {
+    let lines = [
+        "usage: stave <command> [args]",
+        "",
+        "commands:",
+        "  build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT] [--watch]",
+        "                        (default OUT: ./<package name>)",
+        "  run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]",
+        "                        (host targets only, else E1001; ARGS go to the program,",
+        "                        those starting with `-` only after `--`)",
+        "  run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human|json]",
+        "      [-- ARGS...]      (in the reference interpreter with memory checks and borrow",
+        "                        tracking: a report of undefined behaviour is exit 1; any CPU",
+        "                        target; empty stdin, no files, one thread; output at the end)",
+        "  check [PKG_DIR]",
+        "  test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N]",
+        "       [--timeout S]",
+        "                        (--filter S: tests whose name contains S; --exact: named S;",
+        "                        --input N: only input N of the one selected test fn;",
+        "                        --timeout S: seconds each test process may run, default 60, 0: no limit)",
+        "  fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]",
+        "                        (apply the exact fixes, re-check, repeat; --dry-run prints a diff)",
+        "  unsafe-report [PKG_DIR] [--json]",
+        "  effects [PKG_DIR] [--json]",
+        "                        (the effects of each fn of the program's own packages)",
+        "  loops [PKG_DIR] [--json] [--all]",
+        "                        (the loops of the root package and their classes; --all: of every",
+        "                        package)",
+        "  dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]",
+        "      [--baseline FILE | --write-baseline FILE]",
+        "                        (classes of fns with the same code, and re-declared consts;",
+        "                        --baseline: exit 1 on a class the baseline does not hold)",
+        "  fmt [PKG_DIR | FILE...] [--check]",
+        "                        rewrite sources in the canonical layout (a directory: every",
+        "                        .stv file below it; --check: list the files that would change)",
+        "  lowering --target T [--op OP]",
+        "  explain EXXXX [--json]",
+        "                        (the rule and the message templates of a diagnostic code)",
+        "  daemon status|stop|evict [PKG_DIR]",
+        "  ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]",
+        "  ir emit [PKG_DIR] [--release] [--target T] [-o FILE]",
+        "                        (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with",
+        "                        its stack section, the other verbs load, check, reprint, optimize,",
+        "                        interpret, or build a file; -o: `build` and `emit` only)",
+        "",
+        "flags of build, run, check, test:",
+        "  --target T            x86_64-linux[-v2|-v3|-v4], aarch64-linux[+sve|+sve2], gpu-sm86",
+        "                        (default: the host baseline, never auto-upgraded)",
+        "  --features F,...      add features to the target baseline (not implemented yet)",
+        "  --compiler auto|cpu|gpu",
+        "  --dump=STAGE,... --dump-dir DIR",
+        "                        stages: tokens items ast strings names sigs kinds types",
+        "                        mir flow borrow lir ir opt diags stats (opt: with --release",
+        "                        only)",
+        "  --diagnostics human|json",
+        "  --timings             per-stage times on stderr",
+        "  --cache DIR           incremental cache (not implemented yet)",
+        "  --alloc-check         device allocator checks (gpu-sm86 only)",
+        "",
+        "exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)",
+    ];
+    for k in 0..lines.len() {
+        diag_out.push_str(out, lines[k]);
+        out.push(10);
+    }
+}
+
+pub fn run() -> i32 {
+    let n = env.count();
+    let mut args = vec.Vec::<string.String>.new();
+    for k in 2..n {
+        match env.arg(k) {
+            Option.Some(s) => { args.push(s); }
+            Option.None => {
+                let msg = f"argument {k} is not valid UTF-8";
+                return fmt_cmd.usage_error(msg.as_str());
+            }
+        }
+    }
+    let mut code = string.String.new();
+    let mut as_json = false;
+    match parse_explain_args(args.as_slice(), &mut code, &mut as_json) {
+        Result.Ok(help) => {
+            if help {
+                let mut u = vec.Vec::<u8>.new();
+                usage_text(&mut u);
+                let _ = io.write_all(1, u.as_slice());
+                return fmt_cmd.EXIT_OK;
+            }
+        }
+        Result.Err(m) => { return fmt_cmd.usage_error(m.as_str()); }
+    }
+    let mut out = vec.Vec::<u8>.new();
+    if !render(code.as_bytes(), as_json, &mut out) {
+        io.eprint(f"stage1: `{code}` is not a registered diagnostic code\n");
+        return fmt_cmd.EXIT_USAGE;
+    }
+    let _ = io.write_all(1, out.as_slice());
+    return fmt_cmd.EXIT_OK;
+}

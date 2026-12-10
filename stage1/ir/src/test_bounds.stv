@@ -1,7 +1,8 @@
 // Tests for baudit and bprove: loop/const/twin proofs, SliceBase/SliceStart, Get/Set,
 // Operand::Str, CastKind::Exact->SliceMake, align_to, ElemPtr misuse (incl. LoadAligned/Gather),
 // signed non_negative, vector checked_add overflow, 16/17-block assert limit, contracts/cycles,
-// call proving/refuting, dead_end suppression, and end-to-end prove->wcheck->wremove->restore->baudit.
+// call proving/refuting, dead_end suppression, end-to-end prove->wcheck->wremove->restore->baudit,
+// and the audit's level-`opt` rules with the shapes each still refuses.
 import baudit;
 import bfacts_fold;
 import bprove;
@@ -336,7 +337,8 @@ test fn slice_base_start_get_set_and_unguarded_display() {
         ],
         true,
     );
-    let _ = assert_audit_bad(&m_bad_get, 1, baudit.AK_GET);
+    let acc_g = assert_audit_ok(&m_bad_get);
+    debug.assert(acc_g.guard_kind.as_slice()[0] == baudit.GK_SELF, "a get past the length at level opt traps itself");
 }
 
 test fn elem_ptr_str_exact_cast_align_to_and_misuse() {
@@ -849,4 +851,329 @@ test fn contracts_cycles_calls_and_wide_offsets() {
     debug.assert(pw_res.1.phas_base.as_slice()[0] && pw_res.1.pbase.as_slice()[0] == 1 && pw_res.1.pa.as_slice()[0] == 1 && pw_res.1.pb.as_slice()[0] == 0, "full i128 (hi=1, lo=0) in Proved");
     let (_, _, acc_w) = elide_and_verify(&mut m_wide, true);
     debug.assert(acc_w.pkind.as_slice()[0] == baudit.PK_OFFSET && acc_w.pa.as_slice()[0] == 1 && acc_w.pb.as_slice()[0] == 0, "full i128 (hi=1, lo=0) in Accesses");
+}
+
+const OPT_LEVEL: &str = "stave.ir 4 \"x86_64-linux-v2\" release opt\n";
+const CHECKED_LEVEL: &str = "stave.ir 4 \"x86_64-linux-v2\" release checked\n";
+const OPT_DECLS: &str = "decl d0 struct std.cell.UnsafeCell\ndecl d1 struct app.S\ntype t0 int u size\ntype t1 int u 32\ntype t2 bool\ntype t3 array t1 4\ntype t4 ref t3\ntype t5 ref t1\ntype t6 slice t1\ntype t7 ref t6\ntype t8 ptr const t1\ntype t9 adt d1\ntype t10 ref t9\ntype t11 ref mut t9\ntype t12 ref t0\ntype t13 adt d0\ntype t14 ref t13\ntype t15 ref t10\ntype t16 ref mut t0\ntype t17 ref t8\nshape t9 struct t8 t0\nshape t13 struct t0\ncell d0\n";
+
+// `lines`, each ended by a newline.
+fn text_of(lines: &[&str]) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    for line in lines {
+        bytes.push_str(&mut b, *line);
+        b.push(10);
+    }
+    return b;
+}
+
+// `level`, the decls above, and `body`, read and verified.
+fn opt_text(level: &str, body: &[u8]) -> read.Loaded {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, level);
+    bytes.push_str(&mut b, OPT_DECLS);
+    b.extend_from_slice(body);
+    return load.load_no_audit(b.as_slice());
+}
+
+// The audit of `body` at `level`: (guarded, unguarded).
+fn opt_audit(level: &str, body: &[u8]) -> (baudit.Accesses, baudit.Unguardeds) {
+    let ld = opt_text(level, body);
+    debug.assert(ld.ok(), "opt test IR must load");
+    let cl = claims_of(&ld.m);
+    return baudit.audit_module(&ld.m, &cl);
+}
+
+// The last access of `body` at level `opt` is guarded by `gk` (for a proof, of kind `pk`).
+fn assert_opt_guard(body: &[u8], gk: u8, pk: u8, what: &str) {
+    let (acc, bad) = opt_audit(OPT_LEVEL, body);
+    debug.assert(bad.inst.len() == 0 && acc.inst.len() >= 1, what);
+    let last = acc.inst.len() - 1;
+    debug.assert(acc.guard_kind.as_slice()[last] == gk && (gk != baudit.GK_PROOF || acc.pkind.as_slice()[last] == pk), what);
+}
+
+fn opt_unguarded(level: &str, body: &[u8]) -> usize {
+    return opt_audit(level, body).1.inst.len();
+}
+
+// `at_or(&xs, 9, d)` once `at_or` and `in_range` are inlined: a read at the constant 9 of the
+// slice `%2` of length 4 made from `%0`, behind a test `9 <op> len(%x)`. The facts fold that test
+// to two constants, so only the loop bound reads it.
+fn const_body(op: &str, len_of: &str) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t7) -> t1 {\nb0(%0: t8, %1: t7):\n  %2 = slice.make t7 %0 4\n  %3 = slice.len t0 ");
+    bytes.push_str(&mut b, len_of);
+    bytes.push_str(&mut b, "\n  %4 = ");
+    bytes.push_str(&mut b, op);
+    bytes.push_str(&mut b, " t2 9 %3\n  cbr %4 b1() b2()\nb1():\n  %5 = slice.ptr t8 %2\n  %6 = addr.elem t5 %5 9\n  %7 = load t1 %6\n  ret %7\nb2():\n  ret 0\n}\n");
+    return b;
+}
+
+test fn opt_level_get_and_constant_loop_bound() {
+    let get_past = text_of(&["fn @0 app.f(t3) -> t1 {", "b0(%0: t3):", "  %1 = get t1 %0 4", "  ret %1", "}"]);
+    assert_opt_guard(get_past.as_slice(), baudit.GK_SELF, 0, "a get past the length traps where it stands at level opt");
+    debug.assert(!opt_text(CHECKED_LEVEL, get_past.as_slice()).ok(), "below opt the verifier refuses a constant past the length");
+    let ok = const_body("lt", "%2");
+    assert_opt_guard(ok.as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "a constant index below the tested length");
+    debug.assert(opt_unguarded(CHECKED_LEVEL, ok.as_slice()) == 1, "below opt a constant index has no loop bound");
+    debug.assert(opt_unguarded(OPT_LEVEL, const_body("lt", "%1").as_slice()) == 1, "a constant tested against another slice's length");
+    debug.assert(opt_unguarded(OPT_LEVEL, const_body("le", "%2").as_slice()) == 1, "a constant at most the length");
+    let two_consts = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = lt t2 9223372036854775808 4", "  cbr %1 b1() b2()", "b1():", "  %2 = addr.elem t5 %0 9223372036854775808", "  %3 = load t1 %2", "  ret %3", "b2():", "  ret 0", "}"]);
+    debug.assert(opt_unguarded(OPT_LEVEL, two_consts.as_slice()) == 1, "a constant past an array's length behind a test of two constants");
+}
+
+// `pick` once its callee `small` (`ensures(result < 4)`) is inlined: the test `cond` on `%1`,
+// then the arguments of the two edges into the block that indexes.
+fn join_body(cond: &str, then_arg: &str, else_arg: &str) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t4, t1) -> t1 {\nb0(%0: t4, %1: t1):\n  %2 = add.wrap t1 %1 1\n  %3 = ");
+    bytes.push_str(&mut b, cond);
+    bytes.push_str(&mut b, "\n  cbr %3 b1() b2()\nb1():\n  br b3(");
+    bytes.push_str(&mut b, then_arg);
+    bytes.push_str(&mut b, ")\nb2():\n  br b3(");
+    bytes.push_str(&mut b, else_arg);
+    bytes.push_str(&mut b, ")\nb3(%4: t1):\n  %5 = cast t0 %4\n  %6 = addr.elem t5 %0 %5\n  %7 = load t1 %6\n  ret %7\n}\n");
+    return b;
+}
+
+test fn opt_level_block_param_join() {
+    let ok = join_body("lt t2 %1 4", "%1", "3");
+    assert_opt_guard(ok.as_slice(), baudit.GK_PROOF, baudit.PK_PARAM_JOIN, "every edge passes an argument below 4");
+    debug.assert(opt_unguarded(CHECKED_LEVEL, ok.as_slice()) == 1, "below opt a block param has no join");
+    debug.assert(opt_unguarded(OPT_LEVEL, join_body("lt t2 %1 5", "%1", "3").as_slice()) == 1, "a test one too wide");
+    debug.assert(opt_unguarded(OPT_LEVEL, join_body("lt t2 %1 4", "%1", "4").as_slice()) == 1, "an edge argument at the length");
+    debug.assert(opt_unguarded(OPT_LEVEL, join_body("lt t2 %1 4", "%2", "3").as_slice()) == 1, "a wrapped increment of the tested value");
+    debug.assert(opt_unguarded(OPT_LEVEL, join_body("lt t2 %1 4", "%1", "%1").as_slice()) == 1, "the untested edge passes the value too");
+    let lp = text_of(&[
+        "fn @0 app.f(t4) -> t1 {",
+        "b0(%0: t4):",
+        "  br b1(0)",
+        "b1(%1: t0):",
+        "  %2 = addr.elem t5 %0 %1",
+        "  %3 = load t1 %2",
+        "  %4 = add.wrap t0 %1 1",
+        "  %5 = lt t2 %4 5",
+        "  cbr %5 b1(%4) b2()",
+        "b2():",
+        "  ret %3",
+        "}",
+    ]);
+    debug.assert(opt_unguarded(OPT_LEVEL, lp.as_slice()) == 1, "a back edge tested one too wide, on the edge only");
+}
+
+// A loop over `0..s.n` that indexes the slice `(s.p, s.n)` read again in the body, `s` a local
+// `S` in slot `%3` reached through `%5 = root`; `mid` stands before the second reads, `last`
+// after the access.
+fn reload_body(root: &str, mid: &str, last: &str) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t15) -> t1 {\nb0(%0: t8, %1: t0, %2: t15):\n  %3 = slot t11\n  %4 = make t9 %0 %1\n  store () %3 %4\n  %5 = ");
+    bytes.push_str(&mut b, root);
+    bytes.push_str(&mut b, "\n  %6 = addr.field t12 %5 1\n  %7 = load t0 %6\n  br b1(0, 0)\nb1(%8: t0, %9: t1):\n  %10 = lt t2 %8 %7\n  cbr %10 b2() b3()\nb2():\n");
+    bytes.push_str(&mut b, mid);
+    bytes.push_str(&mut b, "  %11 = addr.field t12 %5 1\n  %12 = load t0 %11\n  %13 = addr.field t17 %5 0\n  %14 = load t8 %13\n  %15 = slice.make t7 %14 %12\n  %16 = slice.ptr t8 %15\n  %17 = addr.elem t5 %16 %8\n  %18 = load t1 %17\n  %19 = add.wrap t0 %8 1\n");
+    bytes.push_str(&mut b, last);
+    bytes.push_str(&mut b, "  br b1(%19, %18)\nb3():\n  ret %9\n}\nfn @1 app.g() {\nb0():\n  ret\n}\n");
+    return b;
+}
+
+test fn opt_level_reload_of_one_address() {
+    let ok = reload_body("cast t10 %3", "", "");
+    assert_opt_guard(ok.as_slice(), baudit.GK_PROOF, baudit.PK_RELOAD, "the length read again with no write between");
+    debug.assert(opt_unguarded(CHECKED_LEVEL, ok.as_slice()) == 1, "below opt a reload is a value of its own");
+    let store = "  %20 = addr.field t16 %3 1\n  store () %20 %8\n";
+    debug.assert(opt_unguarded(OPT_LEVEL, reload_body("cast t10 %3", store, "").as_slice()) == 1, "a store to the length before the reread");
+    debug.assert(opt_unguarded(OPT_LEVEL, reload_body("cast t10 %3", "", store).as_slice()) == 1, "a store after the access reaches the reread over the back edge");
+    debug.assert(opt_unguarded(OPT_LEVEL, reload_body("cast t10 %3", "  call () @1\n", "").as_slice()) == 1, "a call before the reread");
+    debug.assert(opt_unguarded(OPT_LEVEL, reload_body("load t10 %2", "", "").as_slice()) == 1, "an address loaded from memory");
+    let cell = text_of(&[
+        "fn @0 app.f(t14, t8) -> t1 {",
+        "b0(%0: t14, %1: t8):",
+        "  %2 = addr.field t12 %0 0",
+        "  %3 = load t0 %2",
+        "  br b1(0)",
+        "b1(%4: t0):",
+        "  %5 = lt t2 %4 %3",
+        "  cbr %5 b2() b3()",
+        "b2():",
+        "  %6 = addr.field t12 %0 0",
+        "  %7 = load t0 %6",
+        "  %8 = slice.make t7 %1 %7",
+        "  %9 = slice.ptr t8 %8",
+        "  %10 = addr.elem t5 %9 %4",
+        "  %11 = load t1 %10",
+        "  %12 = add.wrap t0 %4 1",
+        "  br b1(%12)",
+        "b3():",
+        "  ret 0",
+        "}",
+    ]);
+    debug.assert(opt_unguarded(OPT_LEVEL, cell.as_slice()) == 1, "what an UnsafeCell holds another thread may write");
+}
+
+// The decls above and more: `W` holds an `UnsafeCell`, `X` an `S`, `T` two lengths; a vector, a
+// raw pointer to `S`, and its field pointer. `CELL_LINE` names the cell.
+const MORE_DECLS: &str = "decl d0 struct std.cell.UnsafeCell\ndecl d1 struct app.S\ndecl d2 struct app.W\ndecl d3 struct app.X\ndecl d4 struct app.T\ntype t0 int u size\ntype t1 int u 32\ntype t2 bool\ntype t3 array t1 4\ntype t4 ref t3\ntype t5 ref t1\ntype t6 slice t1\ntype t7 ref t6\ntype t8 ptr const t1\ntype t9 adt d1\ntype t10 ref t9\ntype t11 ref mut t9\ntype t12 ref t0\ntype t13 adt d0\ntype t14 ref t13\ntype t15 ref t10\ntype t16 ref mut t0\ntype t17 ref t8\ntype t18 adt d2\ntype t19 ref t18\ntype t20 adt d3\ntype t21 ref t20\ntype t22 vec t1 4\ntype t23 adt d4\ntype t24 ref mut t23\ntype t25 ref t23\ntype t26 ptr const t9\ntype t27 ptr const t0\nshape t9 struct t8 t0\nshape t13 struct t0\nshape t18 struct t13\nshape t20 struct t9\nshape t23 struct t0 t0\n";
+const CELL_LINE: &str = "cell d0\n";
+
+// The unguarded accesses of `body` at level `opt` with `MORE_DECLS` (and the cell line when
+// `cell`).
+fn more_unguarded(body: &[u8], cell: bool) -> usize {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, OPT_LEVEL);
+    bytes.push_str(&mut b, MORE_DECLS);
+    if cell { bytes.push_str(&mut b, CELL_LINE); }
+    b.extend_from_slice(body);
+    let ld = load.load_no_audit(b.as_slice());
+    debug.assert(ld.ok(), "opt test IR must load");
+    let cl = claims_of(&ld.m);
+    return baudit.audit_module(&ld.m, &cl).1.inst.len();
+}
+
+test fn opt_level_get_set_past_length_but_no_addr_elem() {
+    let set_past = text_of(&["fn @0 app.f(t3) -> t1 {", "b0(%0: t3):", "  %1 = set t3 %0 4 7", "  %2 = get t1 %1 0", "  ret %2", "}"]);
+    let (acc, bad) = opt_audit(OPT_LEVEL, set_past.as_slice());
+    debug.assert(bad.inst.len() == 0 && acc.kind.as_slice()[0] == baudit.AK_SET && acc.guard_kind.as_slice()[0] == baudit.GK_SELF, "a set past the length traps where it stands");
+    debug.assert(!opt_text(CHECKED_LEVEL, set_past.as_slice()).ok(), "below opt the verifier refuses a set past the length");
+    let elem_past = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = addr.elem t5 %0 4", "  %2 = load t1 %1", "  ret %2", "}"]);
+    debug.assert(more_unguarded(elem_past.as_slice(), true) == 1, "an addr.elem past the length has no check of its own");
+}
+
+// `vec.load` of 4 lanes at the constant 1 of slice param `%0`, behind `lt 1 (sub.sat len k)`.
+fn vec_const_body(k: &str) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t7, t22) -> t22 {\nb0(%0: t7, %1: t22):\n  %2 = slice.len t0 %0\n  %3 = sub.sat t0 %2 ");
+    bytes.push_str(&mut b, k);
+    bytes.push_str(&mut b, "\n  %4 = lt t2 1 %3\n  cbr %4 b1() b2()\nb1():\n  %5 = vec.load t22 %0 1\n  ret %5\nb2():\n  ret %1\n}\n");
+    return b;
+}
+
+test fn opt_level_vector_constant_index() {
+    debug.assert(more_unguarded(vec_const_body("3").as_slice(), true) == 0, "the chunk test covers the last lane");
+    debug.assert(more_unguarded(vec_const_body("2").as_slice(), true) == 1, "a chunk test one lane short");
+}
+
+test fn opt_level_join_entry_param_and_back_edge() {
+    let entry = text_of(&["fn @0 app.f(t4, t0) -> t1 {", "b0(%0: t4, %1: t0):", "  %2 = addr.elem t5 %0 %1", "  %3 = load t1 %2", "  ret %3", "}"]);
+    debug.assert(more_unguarded(entry.as_slice(), true) == 1, "an entry-block param has no edges to join");
+    let latch = text_of(&[
+        "fn @0 app.f(t4) -> t1 {",
+        "b0(%0: t4):",
+        "  br b1(0, 0)",
+        "b1(%1: t0, %2: t1):",
+        "  %3 = addr.elem t5 %0 %1",
+        "  %4 = load t1 %3",
+        "  %5 = add.wrap t1 %2 %4",
+        "  %6 = add t0 %1 1",
+        "  %7 = lt t2 %6 4",
+        "  cbr %7 b2() b3()",
+        "b2():",
+        "  br b1(%6, %5)",
+        "b3():",
+        "  ret %5",
+        "}",
+    ]);
+    let (acc, bad) = opt_audit(OPT_LEVEL, latch.as_slice());
+    debug.assert(bad.inst.len() == 0 && acc.pkind.as_slice()[0] == baudit.PK_PARAM_JOIN, "the latch's own test bounds the back edge's argument");
+    debug.assert(opt_unguarded(CHECKED_LEVEL, latch.as_slice()) == 1, "below opt the header param has no join");
+}
+
+// `cbr %2 b3(%1) b3(k)` behind `%1 < 4`: two edges of one `cbr` into the block that indexes.
+fn two_edges_body(k: &str) -> vec.Vec<u8> {
+    let mut a = vec.Vec::<u8>.new();
+    bytes.push_str(&mut a, "fn @0 app.f(t4, t1, t2) -> t1 {\nb0(%0: t4, %1: t1, %2: t2):\n  %3 = lt t2 %1 4\n  cbr %3 b1() b2()\nb1():\n  cbr %2 b3(%1) b3(");
+    bytes.push_str(&mut a, k);
+    bytes.push_str(&mut a, ")\nb2():\n  ret 0\nb3(%4: t1):\n  %5 = cast t0 %4\n  %6 = addr.elem t5 %0 %5\n  %7 = load t1 %6\n  ret %7\n}\n");
+    return a;
+}
+
+// `switch %1 0:b3(%1) 1:b3(k) _:b3(dflt)` behind `%1 < 4`.
+fn switch_body(k: &str, dflt: &str) -> vec.Vec<u8> {
+    let mut a = vec.Vec::<u8>.new();
+    bytes.push_str(&mut a, "fn @0 app.f(t4, t1) -> t1 {\nb0(%0: t4, %1: t1):\n  %2 = lt t2 %1 4\n  cbr %2 b1() b2()\nb1():\n  switch %1 0:b3(%1) 1:b3(");
+    bytes.push_str(&mut a, k);
+    bytes.push_str(&mut a, ") _:b3(");
+    bytes.push_str(&mut a, dflt);
+    bytes.push_str(&mut a, ")\nb2():\n  ret 0\nb3(%3: t1):\n  %4 = cast t0 %3\n  %5 = addr.elem t5 %0 %4\n  %6 = load t1 %5\n  ret %6\n}\n");
+    return a;
+}
+
+test fn opt_level_join_every_edge_of_one_terminator() {
+    debug.assert(more_unguarded(two_edges_body("3").as_slice(), true) == 0, "both edges of one cbr below 4");
+    debug.assert(more_unguarded(two_edges_body("4").as_slice(), true) == 1, "the second edge of one cbr at the length");
+    debug.assert(more_unguarded(switch_body("3", "%1").as_slice(), true) == 0, "every switch edge below 4");
+    debug.assert(more_unguarded(switch_body("4", "%1").as_slice(), true) == 1, "a case edge at the length");
+    debug.assert(more_unguarded(switch_body("3", "4").as_slice(), true) == 1, "the default edge at the length");
+}
+
+// The reload loop with the length read through `%0.0.f` twice, `%0` a param of type `root`
+// whose field 0 has pointer type `f0`.
+fn nested_body(root: &str, f0: &str, f: &str) -> vec.Vec<u8> {
+    let mut a = vec.Vec::<u8>.new();
+    bytes.push_str(&mut a, "fn @0 app.f(");
+    bytes.push_str(&mut a, root);
+    bytes.push_str(&mut a, ", t8) -> t1 {\nb0(%0: ");
+    bytes.push_str(&mut a, root);
+    bytes.push_str(&mut a, ", %1: t8):\n  %2 = addr.field ");
+    bytes.push_str(&mut a, f0);
+    bytes.push_str(&mut a, " %0 0\n  %3 = addr.field t12 %2 ");
+    bytes.push_str(&mut a, f);
+    bytes.push_str(&mut a, "\n  %4 = load t0 %3\n  br b1(0)\nb1(%5: t0):\n  %6 = lt t2 %5 %4\n  cbr %6 b2() b3()\nb2():\n  %7 = addr.field ");
+    bytes.push_str(&mut a, f0);
+    bytes.push_str(&mut a, " %0 0\n  %8 = addr.field t12 %7 ");
+    bytes.push_str(&mut a, f);
+    bytes.push_str(&mut a, "\n  %9 = load t0 %8\n  %10 = slice.make t7 %1 %9\n  %11 = slice.ptr t8 %10\n  %12 = addr.elem t5 %11 %5\n  %13 = load t1 %12\n  %14 = add.wrap t0 %5 1\n  br b1(%14)\nb3():\n  ret 0\n}\n");
+    return a;
+}
+
+// The reload loop with the length read twice through field 1 of param `%0` of type `root`
+// (field pointer type `ft`).
+fn param_root_body(root: &str, ft: &str) -> vec.Vec<u8> {
+    let mut a = vec.Vec::<u8>.new();
+    bytes.push_str(&mut a, "fn @0 app.f(");
+    bytes.push_str(&mut a, root);
+    bytes.push_str(&mut a, ", t8) -> t1 {\nb0(%0: ");
+    bytes.push_str(&mut a, root);
+    bytes.push_str(&mut a, ", %1: t8):\n  %2 = addr.field ");
+    bytes.push_str(&mut a, ft);
+    bytes.push_str(&mut a, " %0 1\n  %3 = load t0 %2\n  br b1(0)\nb1(%4: t0):\n  %5 = lt t2 %4 %3\n  cbr %5 b2() b3()\nb2():\n  %6 = addr.field ");
+    bytes.push_str(&mut a, ft);
+    bytes.push_str(&mut a, " %0 1\n  %7 = load t0 %6\n  %8 = slice.make t7 %1 %7\n  %9 = slice.ptr t8 %8\n  %10 = addr.elem t5 %9 %4\n  %11 = load t1 %10\n  %12 = add.wrap t0 %4 1\n  br b1(%12)\nb3():\n  ret 0\n}\n");
+    return a;
+}
+
+// A local `T` in a slot: the loop tests field `fa`, the slice it indexes has field `fb` for length.
+fn two_fields_body(fa: &str, fb: &str) -> vec.Vec<u8> {
+    let mut a = vec.Vec::<u8>.new();
+    bytes.push_str(&mut a, "fn @0 app.f(t8, t0, t0) -> t1 {\nb0(%0: t8, %1: t0, %2: t0):\n  %3 = slot t24\n  %4 = make t23 %1 %2\n  store () %3 %4\n  %5 = cast t25 %3\n  %6 = addr.field t12 %5 ");
+    bytes.push_str(&mut a, fa);
+    bytes.push_str(&mut a, "\n  %7 = load t0 %6\n  br b1(0)\nb1(%8: t0):\n  %9 = lt t2 %8 %7\n  cbr %9 b2() b3()\nb2():\n  %10 = addr.field t12 %5 ");
+    bytes.push_str(&mut a, fb);
+    bytes.push_str(&mut a, "\n  %11 = load t0 %10\n  %12 = slice.make t7 %0 %11\n  %13 = slice.ptr t8 %12\n  %14 = addr.elem t5 %13 %8\n  %15 = load t1 %14\n  %16 = add.wrap t0 %8 1\n  br b1(%16)\nb3():\n  ret 0\n}\n");
+    return a;
+}
+
+// The slice is made from a first read of `s.n`, `mid` runs, then the test reads `s.n` again:
+// the first read does not follow the second.
+fn read_order_body(mid: &str) -> vec.Vec<u8> {
+    let mut a = vec.Vec::<u8>.new();
+    bytes.push_str(&mut a, "fn @0 app.f(t8, t0, t0, t0) -> t1 {\nb0(%0: t8, %1: t0, %2: t0, %3: t0):\n  %4 = slot t11\n  %5 = make t9 %0 %1\n  store () %4 %5\n  %6 = cast t10 %4\n  %7 = addr.field t12 %6 1\n  %8 = load t0 %7\n  %9 = slice.make t7 %0 %8\n");
+    bytes.push_str(&mut a, mid);
+    bytes.push_str(&mut a, "  %10 = addr.field t12 %6 1\n  %11 = load t0 %10\n  %12 = lt t2 %3 %11\n  cbr %12 b1() b2()\nb1():\n  %13 = slice.ptr t8 %9\n  %14 = addr.elem t5 %13 %3\n  %15 = load t1 %14\n  ret %15\nb2():\n  ret 0\n}\n");
+    return a;
+}
+
+test fn opt_level_reload_roots_paths_and_writes() {
+    debug.assert(more_unguarded(nested_body("t21", "t10", "1").as_slice(), true) == 0, "a plain nested field read again");
+    debug.assert(more_unguarded(nested_body("t19", "t14", "0").as_slice(), true) == 1, "a field reached through a nested UnsafeCell");
+    debug.assert(more_unguarded(param_root_body("t10", "t12").as_slice(), true) == 0, "a `&S` param root");
+    debug.assert(more_unguarded(param_root_body("t11", "t16").as_slice(), true) == 1, "a `&mut S` param root");
+    debug.assert(more_unguarded(param_root_body("t26", "t27").as_slice(), true) == 1, "a raw pointer param root");
+    debug.assert(more_unguarded(two_fields_body("0", "0").as_slice(), true) == 0, "one field read twice");
+    debug.assert(more_unguarded(two_fields_body("0", "1").as_slice(), true) == 1, "the test and the slice read different fields");
+    debug.assert(more_unguarded(read_order_body("").as_slice(), true) == 1, "the test's read comes after the slice's");
+    debug.assert(more_unguarded(read_order_body("  %20 = addr.field t16 %4 1\n  store () %20 %2\n").as_slice(), true) == 1, "the length is stored between the slice's read and the test's");
+    let ok = reload_body("cast t10 %3", "", "");
+    debug.assert(more_unguarded(ok.as_slice(), true) == 0, "the reload loop with every decl");
+    debug.assert(more_unguarded(reload_body("cast t10 %3", "  %20 = intrinsic.thread_block t0\n", "").as_slice(), true) == 1, "an intrinsic between the reads");
+    debug.assert(more_unguarded(ok.as_slice(), false) == 1, "a module that names no UnsafeCell");
 }

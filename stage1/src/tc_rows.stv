@@ -243,6 +243,9 @@ pub struct Typeck {
     // scope naming generic params (4 words: par_lo, par_hi, own_lo,
     // own_hi)
     pub dg: Rows,
+    // the class U ops inside `emulate` blocks, one row each (`note_emulated`): the decl, the check,
+    // the token, the op code (`b`) and the type (`a`), as `dg` rows of no code
+    pub em: Rows,
     // the body being checked: its decl and its check's number; per decl its last check's number
     pub cur_d: u32,
     pub pass: u32,
@@ -350,12 +353,22 @@ pub const C_DEPENDENCY: u8 = 6;
 // enum, whose name is the type. E0105 case `literal-field` at a field named again: b = the struct
 // or variant, x = the first naming token.
 pub const C_LIT_FIELD: u8 = 7;
+// E0208 case `missing-field` at a struct literal's `.{`: a = the literal's type, b = the field
+// left out.
+pub const C_MISSING_FIELD: u8 = 11;
 // E0208 at a field step of an f-string hole (`C_HOLE_COLUMN`: case `column`): a = the type, the
 // span the step's bytes in the literal, b..x (a hole step has no token of its own).
 pub const C_HOLE_STEP: u8 = 8;
 pub const C_HOLE_COLUMN: u8 = 9;
+// E0208 at an f-string hole whose value of type a (no generic param) has no `fmt`: name `fmt`, the
+// span the hole's bytes in the literal, b..x.
+pub const C_HOLE_NO_FMT: u8 = 10;
 pub const C_IMPLS: u8 = 1;
 pub const C_IMPLS_STATIC: u8 = 2;
+// E0908 cases `for` and `for-mut` (a `&mut` source) at a `for` source (node row n) whose two
+// `next`s are ambiguous: x = the pair's start in `amb`, b = the one (0, 1) the fix names first.
+pub const C_FOR: u8 = 3;
+pub const C_FOR_MUT: u8 = 4;
 // E0201 case `arity`: a = the arguments taken, b = given, x = the call's first token.
 pub const C_ARITY: u8 = 15;
 // E0201 case `type-args`: a = the generic arguments taken, b = given; the span is the list.
@@ -382,6 +395,8 @@ pub const C_ARITY_PAT: u8 = 18;
 // case `alternative` (why: the covering pattern row, NONE none); E0302: a = the name's token, why
 // = the first alternative. E0105 case `pattern-field` (C_PATTERN): b = the struct or variant, x =
 // the first naming token; E0106 case `pattern`: a = the struct, b = its first private field;
+// E0106 (case 0, `C_COLUMN`) at a field step's or struct literal field's name: a = b = the field;
+// at a hole's step (`C_HOLE_STEP`, `C_HOLE_COLUMN`): a = the field, the step's bytes b..x;
 // E0208 case `pattern-missing-field` (C_PATTERN): a = the type, x = the list in `miss`; E0208
 // (case 0) at a pattern's field name: a = the type.
 pub const C_LET: u8 = 1;
@@ -399,7 +414,9 @@ pub const C_ZERO: u8 = 1;
 // param provides: a = the param type, why = its row of `Gens`; `C_HOLE_FMT` at an f-string hole
 // whose value is of such a param without `Display` (name `fmt`): the span the hole's bytes in the
 // literal, b..x. Case `unsatisfied` at a trait call's callee name: a = the `Self` type, b = the
-// trait, which it does not implement.
+// trait, which it does not implement. E0414 (case 0, or `C_HOLE_FMT` at a hole as above) where
+// an impl the `view` rule alone refused has the method (`tc_method.refused_view`): a = the
+// view type, why = the impl param's row of `Gens`.
 pub const C_HOLE_FMT: u8 = 8;
 pub const C_UNSATISFIED: u8 = 1;
 // An E0201 whose fix is decided at the body's end (`tc_diag.fixes`).
@@ -420,6 +437,25 @@ pub struct Rows {
     pub sc: vec.Vec<u32>,
     // the declared fn or method a row's `help` shows (NONE: none)
     pub callee: vec.Vec<u32>,
+}
+
+fn push_row(g: &mut Rows, d: u32, pass: u32, sc: &consteval.Scope, code: u16, case: u8, lo: u32, hi: u32, n: u32, a: u32, b: u32, why: u32) {
+    g.code.push(code);
+    g.case.push(case);
+    g.d.push(d);
+    g.pass.push(pass);
+    g.lo.push(lo);
+    g.hi.push(hi);
+    g.a.push(a);
+    g.b.push(b);
+    g.n.push(n);
+    g.why.push(why);
+    g.x.push(NONE);
+    g.callee.push(NONE);
+    g.sc.push(sc.par_lo);
+    g.sc.push(sc.par_hi);
+    g.sc.push(sc.own_lo);
+    g.sc.push(sc.own_hi);
 }
 
 pub fn rows() -> Rows {
@@ -688,23 +724,12 @@ impl Typeck {
 
     // A type error whose primary span is global tokens lo..=hi (`NONE`: node row n's span).
     pub fn report_span(&mut self, code: u16, case: u8, lo: u32, hi: u32, n: u32, a: u32, b: u32, why: u32) {
-        let g = &mut self.dg;
-        g.code.push(code);
-        g.case.push(case);
-        g.d.push(self.cur_d);
-        g.pass.push(self.pass);
-        g.lo.push(lo);
-        g.hi.push(hi);
-        g.a.push(a);
-        g.b.push(b);
-        g.n.push(n);
-        g.why.push(why);
-        g.x.push(NONE);
-        g.callee.push(NONE);
-        g.sc.push(self.sc.par_lo);
-        g.sc.push(self.sc.par_hi);
-        g.sc.push(self.sc.own_lo);
-        g.sc.push(self.sc.own_hi);
+        push_row(&mut self.dg, self.cur_d, self.pass, &self.sc, code, case, lo, hi, n, a, b, why);
+    }
+
+    // A class U op at token tok, op code b on type ty, inside an `emulate` block (`em`).
+    pub fn note_emulated(&mut self, tok: u32, b: u32, ty: u32) {
+        push_row(&mut self.em, self.cur_d, self.pass, &self.sc, 0u16, 0u8, tok, tok, NONE, ty, b, NONE);
     }
 
     // The declared fn or method c (a decl, or any other callee: none is shown) the last row's `help`
@@ -1002,10 +1027,10 @@ impl Typeck {
             }
             let want = self.bt.param(tab, callee, c, j);
             if kd == tc_builtins.A_ALIGNED {
-                // E0606 or a mismatch (later stages'): the call's value is its return type; a
-                // `&mut` one is reborrowed
+                // the call's value is its return type, whatever the argument; a `&mut` one taken
+                // is reborrowed
                 let v = self.force_at(a);
-                if is_mut_ref(tab, v) { self.fx.reborrow(a); }
+                if self.aligned_arg(tab, a, v, want) && is_mut_ref(tab, v) { self.fx.reborrow(a); }
                 continue;
             }
             if kd == tc_builtins.A_INDEX {
@@ -1032,6 +1057,25 @@ impl Typeck {
             return self.mask_select(tab, c, x, y, self.base + ks[0] as usize, self.base + ks[1] as usize);
         }
         return self.bt.ret(tab, callee, c);
+    }
+
+    // The slice argument at row a, of type v, of an aligned load or store whose least slice is
+    // want (`&[lane align bytes]`, `&mut` for a store): a slice of the lane type aligned below
+    // bytes is E0606 (a = v, b = bytes), any other type than such a slice E0201; whether it is
+    // taken. A value of the error type, or not decided, is not checked.
+    fn aligned_arg(&mut self, tab: &types.Table, a: usize, v: u32, want: u32) -> bool {
+        if tab.has_err(v) || tab.has_err(want) { return false; }
+        let ws = tab.b_of(want);
+        if tab.tag_of(v) == types.TK_REF && (tab.a_of(v) == 1 || tab.a_of(want) == 0) {
+            let s = tab.b_of(v);
+            if tab.tag_of(s) == types.TK_SLICE && tab.a_of(s) == tab.a_of(ws) {
+                if tab.b_of(s) >= tab.b_of(ws) { return true; }
+                self.report(606, 0, a as% u32, v, tab.b_of(ws), NONE);
+                return false;
+            }
+        }
+        self.mismatch(a, v, want, NONE);
+        return false;
     }
 
     // The context of argument j of the call of a built-in at `Args` row r (its callee in `acc`,

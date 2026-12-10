@@ -61,7 +61,23 @@ pub fn push_refusal(err: &mut vec.Vec<u8>, stage: &str, why: &[u8]) {
     err.push(10);
 }
 
-// The stage of err's last line when that line is a refusal (`push_refusal`).
+// Pushes refusal line (`push_refusal`'s, its stage in the list) again, naming stage instead.
+pub fn push_restaged(err: &mut vec.Vec<u8>, line: &[u8], stage: &str) {
+    let head = mem.str_bytes(REFUSAL_HEAD);
+    let rest = mem.str_bytes(REFUSAL_TAIL);
+    let mut at = head.len();
+    while at < line.len() && line[at] >= 97 && line[at] <= 122 { at = at + 1; }
+    let mut end = line.len();
+    while end > at + rest.len() && line[end - 1] == 10 { end = end - 1; }
+    push_refusal(err, stage, &line[at + rest.len()..end]);
+}
+
+// The reason of the `sigs` refusal, the same on every command: a signature needs a const form
+// stage1 does not evaluate, so the checker does not run.
+pub const SIGS_REFUSAL: &str = "const evaluation in signatures";
+
+// The stage of err's last line when that line is a refusal (`push_refusal`) naming a stage of
+// `STAGES`; a line naming any other is no refusal.
 pub fn refused_stage(err: &[u8]) -> Option<string.String> {
     let mut end = err.len();
     while end > 0 && err[end - 1] == 10 { end = end - 1; }
@@ -74,7 +90,53 @@ pub fn refused_stage(err: &[u8]) -> Option<string.String> {
     let mut at = head.len();
     while at < line.len() && line[at] >= 97 && line[at] <= 122 { at = at + 1; }
     if at == head.len() || !text.starts_with(&line[at..line.len()], rest) { return Option.None; }
-    return Option.Some(text.string_of(&line[head.len()..at]));
+    let stage = &line[head.len()..at];
+    if final_below(stage) == ST_NONE { return Option.None; }
+    return Option.Some(text.string_of(stage));
+}
+
+// Stages in pipeline order, as stage0 assigns diagnostic codes to them.
+pub const ST_READ: u8 = 0;
+pub const ST_LEX: u8 = 1;
+pub const ST_ITEMS: u8 = 2;
+pub const ST_PARSE: u8 = 3;
+pub const ST_RESOLVE: u8 = 4;
+pub const ST_TYPECK: u8 = 5;
+pub const ST_BORROWCK: u8 = 6;
+pub const ST_LOWER: u8 = 7;
+// no stage: a code from outside the pipeline, or retired
+pub const ST_NONE: u8 = 255;
+
+// The stages a refusal names are a closed list: `resolve`, `sigs`, `typeck`, `recursion`,
+// `inherited`, `callgraph`, `borrowck`, `mir`, `effects`, `lower`, `codegen`, `link`. A refusal
+// names the stage whose codes its gap may leave out. `typeck` also names a gap found after the
+// checker that stands for a type-check code stage1 does not word: an instance past stage0's
+// instantiation limits (E0902), a call whose callee is not resolved, a body lowering finds marked
+// bad, a module the IR verifier rejects. `callgraph` names a graph cut at its own node budget,
+// which stage0's graph does not have: no recursion answer (E1402) nor any after it. `effects`
+// names a report the effect sets cannot give; `lower`, `codegen`, `link` the back end's own gaps.
+//
+// The codes final after a refusal naming stage: those of the stages before the returned one, at
+// most through borrowck (stage0 judges a build stopped at lowering or later on those). Every
+// stage that may leave out a type-check code ranks with `typeck` (`recursion`: E1402, E1409;
+// `inherited`: E0702, E0704, or the error of a body it refuses). `ST_NONE` for a name not in the
+// list.
+pub fn final_below(stage: &[u8]) -> u8 {
+    if text.eq_str(stage, "resolve") { return ST_RESOLVE; }
+    if text.eq_str(stage, "typeck") || text.eq_str(stage, "sigs") || text.eq_str(stage, "recursion") || text.eq_str(stage, "inherited") || text.eq_str(stage, "callgraph") { return ST_TYPECK; }
+    if text.eq_str(stage, "borrowck") || text.eq_str(stage, "mir") { return ST_BORROWCK; }
+    if text.eq_str(stage, "effects") || text.eq_str(stage, "lower") || text.eq_str(stage, "codegen") || text.eq_str(stage, "link") { return ST_LOWER; }
+    return ST_NONE;
+}
+
+// Whether a code of stage cs is final after a refusal naming stage: a stage before the one
+// `final_below` gives; for `inherited`, borrowck's too, which runs before it and stays complete.
+// None after a stage not in the list.
+pub fn is_final(stage: &[u8], cs: u8) -> bool {
+    let below = final_below(stage);
+    if below == ST_NONE { return false; }
+    if cs < below { return true; }
+    return cs == ST_BORROWCK && text.eq_str(stage, "inherited");
 }
 
 // The text of an OS error as Rust's `io::Error` prints it: the C library's message and the

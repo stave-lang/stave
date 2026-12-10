@@ -6,6 +6,7 @@
 import ast;
 import bkinds;
 import bkinds_ext;
+import build_summary;
 import callgraph;
 import callrules;
 import captures;
@@ -38,6 +39,7 @@ import gates;
 import harness;
 import holds;
 import inherited;
+import inst_depth;
 import intern;
 import ir_build;
 import ir_cmd;
@@ -63,6 +65,7 @@ import resolve;
 import sigs;
 import source;
 import stmts;
+import tc_facts;
 import tc_rows;
 import tc_traits;
 import testgen;
@@ -74,7 +77,9 @@ import ir.bytes;
 import ir.canon;
 import ir.model;
 import ir.print;
+import ir.types;
 import prims.ragged;
+import prims.search;
 import std.env;
 import std.idx;
 import std.io;
@@ -100,7 +105,7 @@ pub const D_OPT: u32 = dump.D_OPT;
 pub const D_DIAGS: u32 = dump.D_DIAGS;
 pub const D_STATS: u32 = dump.D_STATS;
 
-const USAGE: &str = "usage: stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]\n";
+const USAGE: &str = "usage: stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]\n";
 
 // `emit` (with `is_build`): `stage1 ir emit`, a build that stops at the checked module and keeps
 // it, stack section attached, as the emit-form IR text in place of the ELF image.
@@ -127,11 +132,15 @@ pub struct Cli {
     pub effects: bool,
     // the time `files.discover` and `source.read_all` took, for the `stats` dump
     pub read_ns: u64,
+    // `--timings`: print the stage times with the summary
+    pub timings: bool,
+    // `stage1 build` and `stage1 check`: make the lines of the summary (`BuildOut.lines`)
+    pub summary: bool,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0 };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, summary: false };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -155,6 +164,10 @@ pub struct BuildOut {
     pub opt: Option<vec.Vec<u8>>,
     pub diags: Option<vec.Vec<u8>>,
     pub effects: Option<vec.Vec<u8>>,
+    // the `emulated:` and `stack:` lines of the summary (with `Cli.summary`) and the stage times
+    // (`Cli.timings`)
+    pub lines: vec.Vec<u8>,
+    pub stats: dump_stats.Stats,
     // the bytes of `err` that are rendered diagnostics (its start)
     pub shown: usize,
     pub observed: harness.Observed,
@@ -175,13 +188,15 @@ pub fn opt_text(o: &Option<string.String>) -> string.String {
 
 // The flags of stage0's `build`, `check`, `run`, and `test` that stage1 does not take: a usage
 // error naming the command that does. `--watch` is `build`'s alone; `--diagnostics` is refused for
-// `test` only, since `run`, `build`, and `check` take it.
+// `test` only, since `run`, `build`, and `check` take it; `--timings` is taken by `build` and
+// `check` only.
 pub fn stage0_only(cmd: &str, flag: &[u8]) -> bool {
-    let both = ["--features", "--compiler", "--timings", "--cache", "--alloc-check"];
+    let both = ["--features", "--compiler", "--cache", "--alloc-check"];
     for k in 0..both.len() {
         if text.eq_str(flag, both[k]) { return true; }
     }
     let c = mem.str_bytes(cmd);
+    if text.eq_str(flag, "--timings") { return !text.eq_str(c, "build") && !text.eq_str(c, "check"); }
     if text.eq_str(c, "build") { return text.eq_str(flag, "--watch"); }
     if text.eq_str(c, "check") { return false; }
     let more = ["--dump", "--dump-dir", "--interp", "--runner"];
@@ -193,7 +208,7 @@ pub fn stage0_only(cmd: &str, flag: &[u8]) -> bool {
 
 // Parses arguments starting with `build` or `check` (`base_idx = 1` for process argv).
 pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli, string.String> {
-    if args.len() == 0 { return Result.Err(string.String.from_str("usage: stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]")); }
+    if args.len() == 0 { return Result.Err(string.String.from_str("usage: stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]")); }
     for k in 0..args.len() {
         if args[k].is_none() {
             let idx_a = base_idx + k;
@@ -240,6 +255,12 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
             if inline.is_some() { return Result.Err(string.String.from_str("--release takes no value")); }
             if cli.release { return Result.Err(string.String.from_str("--release given twice")); }
             cli.release = true;
+            continue;
+        }
+        if text.eq_str(fb, "--timings") && !stage0_only(cmd.as_str(), fb) {
+            if inline.is_some() { return Result.Err(string.String.from_str("--timings takes no value")); }
+            if cli.timings { return Result.Err(string.String.from_str("--timings given twice")); }
+            cli.timings = true;
             continue;
         }
         if stage0_only(cmd.as_str(), fb) { return Result.Err(f"`stage1 {cmd}` does not take {flag} (`stave {cmd}` does)"); }
@@ -311,11 +332,89 @@ fn decl_bytes(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &
     return Option.Some((f, lo, s1 + z1));
 }
 
+// The declarations of each item, for `reaches_failed`: those of item I are
+// `decl[at[I]..at[I + 1]]`.
+struct Reach {
+    at: vec.Vec<u32>,
+    decl: vec.Vec<u32>,
+}
+
+impl Reach {
+    fn new(ds: &decls.Decls, n_items: usize) -> Reach {
+        let mut at = vec.Vec::<u32>.with_capacity(n_items + 1);
+        for _ in 0..n_items + 1 { at.push(0); }
+        for k in 0..ds.decls() {
+            let it = ds.item.as_slice()[k];
+            if it != idx.NONE && (it as usize) < n_items {
+                let n = at.as_slice()[it as usize + 1] + 1;
+                at.as_mut_slice()[it as usize + 1] = n;
+            }
+        }
+        for i in 0..n_items {
+            let n = at.as_slice()[i + 1] + at.as_slice()[i];
+            at.as_mut_slice()[i + 1] = n;
+        }
+        let mut fill = vec.Vec::<u32>.with_capacity(n_items);
+        for i in 0..n_items { fill.push(at.as_slice()[i]); }
+        let mut decl = vec.Vec::<u32>.with_capacity(ds.decls());
+        for _ in 0..ds.decls() { decl.push(idx.NONE); }
+        for k in 0..ds.decls() {
+            let it = ds.item.as_slice()[k];
+            if it == idx.NONE || (it as usize) >= n_items { continue; }
+            let f = fill.as_slice()[it as usize];
+            decl.as_mut_slice()[f as usize] = k as% u32;
+            fill.as_mut_slice()[it as usize] = f + 1;
+        }
+        return Reach.{ at: at, decl: decl };
+    }
+}
+
+// Whether decl k reaches a failed declaration other than itself: one the type checker marked bad,
+// or a const, static, type alias, or field whose type has an error. Reached are the items whose
+// declarations the names of k's item use (resolution rows), and theirs, transitively. The error
+// flag of a const or static also stands for such a declaration's error, which no diagnostic in
+// k's own source can be taken to word.
+fn reaches_failed(k: u32, rc: &Reach, c: &tc_rows.Typeck, ds: &decls.Decls, names: &resolve.Names, ty: &[u32]) -> bool {
+    let n_items = rc.at.len() - 1;
+    let start = ds.item.as_slice()[k as usize];
+    if start == idx.NONE || (start as usize) >= n_items { return true; }
+    let mut seen = vec.Vec::<bool>.with_capacity(n_items);
+    for _ in 0..n_items { seen.push(false); }
+    let mut work = vec.Vec::<u32>.new();
+    seen.as_mut_slice()[start as usize] = true;
+    work.push(start);
+    while work.len() > 0 {
+        let it = work.pop().unwrap();
+        for j in rc.at.as_slice()[it as usize]..rc.at.as_slice()[it as usize + 1] {
+            let r = rc.decl.as_slice()[j as usize];
+            if r == k { continue; }
+            if effects_ir.decl_has_error(c, r) { return true; }
+            let rk = ds.kind.as_slice()[r as usize];
+            let typed = rk == decls.DK_CONST || rk == decls.DK_STATIC || rk == decls.DK_TYPE_ALIAS || rk == decls.DK_FIELD;
+            if typed && ((r as usize) >= ty.len() || ty[r as usize] == types.ERR) { return true; }
+        }
+        let mut x = search.lower_bound(names.item.as_slice(), it);
+        while x < names.item.len() && names.item.as_slice()[x] == it {
+            let t = names.target.as_slice()[x];
+            if names.tag.as_slice()[x] == resolve.TAG_DECL && t != idx.NONE && (t as usize) < ds.decls() {
+                let ti = ds.item.as_slice()[t as usize];
+                if ti != idx.NONE && (ti as usize) < n_items && !seen.as_slice()[ti as usize] {
+                    seen.as_mut_slice()[ti as usize] = true;
+                    work.push(ti);
+                }
+            }
+            x = x + 1;
+        }
+    }
+    return false;
+}
+
 // Whether the type checker marked a body bad (`B_ERROR`) with no error diagnostic of rows in its
 // source: stage0 reports a code there stage1 does not word yet. A body stage0 leaves silent for
 // using an error declaration (an item dropped for a syntax error, a failed import) looks the
-// same, so it counts too, whatever other errors the run has.
-fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> bool {
+// same, so it counts too, whatever other errors the run has. A const or static counts too when
+// it reaches a failed declaration (`reaches_failed`): its flag may stand for that one's error.
+fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, names: &resolve.Names, ty: &[u32]) -> bool {
     let mut ef = vec.Vec::<u32>.new();
     let mut es = vec.Vec::<u32>.new();
     for k in 0..rows.len() {
@@ -324,6 +423,8 @@ fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &de
         ef.push(d.file.as_slice()[i]);
         es.push(d.start.as_slice()[i]);
     }
+    // built at the first const or static with an error
+    let mut reach = vec.Vec::<Reach>.new();
     for k in 0..c.fx.body.len() {
         if !effects_ir.decl_has_error(c, k as% u32) { continue; }
         match decl_bytes(k, ds, tree, lx, set, toks) {
@@ -336,6 +437,11 @@ fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &de
                 }
                 if !said { return true; }
             }
+        }
+        let dk = ds.kind.as_slice()[k];
+        if dk == decls.DK_CONST || dk == decls.DK_STATIC {
+            if reach.len() == 0 { reach.push(Reach.new(ds, tree.item_node.len() - 1)); }
+            if reaches_failed(k as% u32, &reach.as_slice()[0], c, ds, names, ty) { return true; }
         }
     }
     return false;
@@ -386,7 +492,9 @@ fn emit_no_main(d: &mut diag.Diags, fl: &files.FileList, md: &modules.Modules, d
     }
 }
 
-fn partial_refusal_msg(lo: &lw.Lower) -> vec.Vec<u8> {
+// Why a partial run is refused: the run's own reason, else the first refused job's (`lw.U_*`,
+// 0: none), and the refusal's message.
+fn partial_refusal(lo: &lw.Lower) -> (u8, vec.Vec<u8>) {
     let mut out = vec.Vec::<u8>.new();
     if lo.run_why != 0 {
         bytes.push_str(&mut out, lw.why_text(lo.run_why));
@@ -394,21 +502,22 @@ fn partial_refusal_msg(lo: &lw.Lower) -> vec.Vec<u8> {
             out.push(32);
             out.extend_from_slice(lo.run_what.as_slice());
         }
-        return out;
+        return (lo.run_why, out);
     }
     for j in 0..lo.jobs.len() {
         if lo.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED {
-            bytes.push_str(&mut out, lw.why_text(lo.jobs.why.as_slice()[j]));
+            let why = lo.jobs.why.as_slice()[j];
+            bytes.push_str(&mut out, lw.why_text(why));
             let w = lo.jobs.what_of(j);
             if w.len() > 0 {
                 out.push(32);
                 out.extend_from_slice(w);
             }
-            return out;
+            return (why, out);
         }
     }
     bytes.push_str(&mut out, "unbuilt lowering item");
-    return out;
+    return (0, out);
 }
 
 fn mark_finding_bodies(m: &mut mir.Mir, dg: &mir_ext.MirDiag) {
@@ -455,6 +564,7 @@ fn lower_and_emit(
     has_run: bool,
     run_stack: u64,
     lir_state: &mut u8,
+    lir_stage: &mut string.String,
     lir_msg: &mut vec.Vec<u8>,
     lir_out: &mut Option<vec.Vec<u8>>,
     ir_out: &mut Option<vec.Vec<u8>>,
@@ -465,6 +575,9 @@ fn lower_and_emit(
     ir_err: &mut vec.Vec<u8>,
     ir_err_code: &mut i32,
     kept: &mut Option<model.Module>,
+    lx: &lex.Lexer,
+    stats: &mut dump_stats.Stats,
+    stack_out: &mut vec.Vec<u8>,
 ) {
     mark_finding_bodies(m, dg);
     let kn = match kn_opt {
@@ -484,12 +597,15 @@ fn lower_and_emit(
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut c.tq, &mut lo.tq);
     let mut module = model.Module.new();
+    let t_lower = time.now_ns();
     let done = lw.lower_mode(&mut lo, &mut module, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86, target_row, base, cli.release);
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut c.tq, &mut lo.tq);
+    if done { stats.add_timed(dump_stats.S_LOWER, time.now_ns() - t_lower, module.fns() as u64); }
     let part = done && dump_lir.partial(&lo);
     if !done {
         *lir_state = lo.state;
+        *lir_stage = string.String.from_str("lower");
         lir_msg.extend_from_slice(lo.err_msg.as_slice());
         return;
     }
@@ -504,8 +620,10 @@ fn lower_and_emit(
         return;
     }
     if part {
+        let (why, msg) = partial_refusal(&lo);
         *lir_state = lw.S_REFUSED;
-        *lir_msg = partial_refusal_msg(&lo);
+        *lir_stage = string.String.from_str(lw.why_stage(why));
+        *lir_msg = msg;
         return;
     }
     let mut fn_nodes = lw_stack.collect_fn_nodes(&lo, &module, cg);
@@ -548,14 +666,52 @@ fn lower_and_emit(
         Result.Ok(op) => {
             *out_path = op;
             stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, x86, has_run, run_stack);
-            match ir_build.emit_and_link(&module, ir_err) {
+            let mut em = ir_build.Emit.new();
+            match ir_build.emit_and_link_ex(&module, ir_err, &mut em) {
                 Result.Ok(eb) => {
                     *has_elf = true;
                     *elf_bytes = eb;
+                    stats.add_timed(dump_stats.S_CODEGEN, em.codegen_ns, module.fns() as u64);
+                    stats.add_timed(dump_stats.S_LINK, em.link_ns, module.fns() as u64);
+                    if cli.summary { stack_summary(stack_out, &em, &module, &fn_nodes, cg, &*sg, ds, fl, md, nm, cli.root.as_str(), lx, set, toks, x86); }
                 }
                 Result.Err(ec) => { *ir_err_code = ec; }
             }
         }
+    }
+}
+
+// The `stack:` lines of a build (`build_summary.render`), if its stack section gave bounds.
+fn stack_summary(
+    out: &mut vec.Vec<u8>,
+    em: &ir_build.Emit,
+    module: &model.Module,
+    fn_nodes: &ragged.Ragged<u32>,
+    cg: &callgraph.Graph,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    root: &str,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    toks: &lex.Tokens,
+    x86: bool,
+) {
+    match &em.rep {
+        Option.Some(r) => {
+            match &em.graph {
+                Option.Some(g) => {
+                    let inv = build_summary.nodes_of_section(lw_stack.section_ids(cg, ds, sg, x86, fn_nodes).as_slice());
+                    let cl = build_summary.closure_index(cg);
+                    let env = build_summary.Env.{ g: g, m: module, inv: &inv, cg: cg, cl: &cl, sg: sg, ds: ds, md: md, nm: nm };
+                    build_summary.render(out, &env, r, fl, root, lx, set, toks);
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
     }
 }
 
@@ -587,7 +743,8 @@ fn stack_section(
 // Why the diagnostics of a run may be short of stage0's: a set of reasons, each the refusal line
 // it says (`fmt_cmd.push_refusal`), in the order the run found them. A pass that leaves out a
 // diagnostic stage0 may print adds its reason (`add`); `resolve_status` refuses a run with any,
-// whatever else it printed: exit 1 says the set of diagnostics is complete.
+// whatever else it printed: exit 1 says the set of diagnostics is complete. Every command says
+// the same line for one run (`say_earliest`).
 pub struct Short {
     lines: vec.Vec<string.String>,
 }
@@ -608,16 +765,59 @@ impl Short {
         return self.lines.len() > 0;
     }
 
-    // The refusal of the first reason, as `resolve_status` says it.
-    fn say(&self, err_buf: &mut vec.Vec<u8>) {
-        err_buf.extend_from_slice(self.lines.as_slice()[0].as_bytes());
+    // Of these reasons and other (`refused`'s line; empty, or no refusal, ranked last), the one
+    // naming the earliest stage (`fmt_cmd.final_below`): the conformance runner takes the codes of
+    // the stages before the named one as final, so a later reason said first would make final a
+    // code an earlier gap leaves out. A tie goes to other when it names a stage before `lower` (a
+    // gap of a body or signature), else to these in their order: a `lower` refusal of the run
+    // comes with or after the reason here that caused it. An `inherited` reason leaves the
+    // borrow checker's codes final (`fmt_cmd.is_final`) only where no other reason has a body
+    // the borrow checker did not judge (`mir`, `borrowck`): next to one it is said as `typeck`.
+    fn say_earliest(&self, other: &[u8], err_buf: &mut vec.Vec<u8>) {
+        let mut best = other;
+        let mut rank: u32 = if other.len() > 0 then refusal_rank(other) else 256;
+        let mut own = false;
+        let mut unjudged = rank == fmt_cmd.ST_BORROWCK as u32;
+        for k in 0..self.lines.len() {
+            let line = self.lines.as_slice()[k].as_bytes();
+            let r = refusal_rank(line);
+            if r == fmt_cmd.ST_BORROWCK as u32 { unjudged = true; }
+            if r < rank || (r == rank && !own && rank >= fmt_cmd.ST_LOWER as u32) {
+                best = line;
+                rank = r;
+                own = true;
+            }
+        }
+        if unjudged && is_stage(best, "inherited") {
+            fmt_cmd.push_restaged(err_buf, best, "typeck");
+            return;
+        }
+        err_buf.extend_from_slice(best);
     }
 }
 
+fn is_stage(line: &[u8], stage: &str) -> bool {
+    return match fmt_cmd.refused_stage(line) {
+        Option.Some(st) => text.eq_str(st.as_bytes(), stage),
+        Option.None => false,
+    };
+}
+
+fn refusal_rank(line: &[u8]) -> u32 {
+    return match fmt_cmd.refused_stage(line) {
+        Option.Some(st) => fmt_cmd.final_below(st.as_bytes()) as u32,
+        Option.None => fmt_cmd.ST_NONE as u32,
+    };
+}
+
 // Whether the run stops at a stage stage1 lacks for this program (pushing its line to err_buf),
-// every such reason past `Short` checked here, in this order. With errors only the conformance runner is
-// refused: its `ok` and its matched codes must rest on a complete check, where the command line
-// exits 1 on the errors it words.
+// every such reason past `Short` checked here, in this order, on every command. With errors
+// other than E0108 (`worded`) the command line exits 1 on them before a gap of a body or
+// signature: a body stage0 leaves silent (a user of an item dropped for a syntax error) looks the
+// same as one stage1 does not word. The conformance runner refuses every gap: its `ok` and its
+// matched codes must rest on a complete check. E0108 alone keeps no gap from refusing: stage0
+// says it only after a complete check. A refusal of the lowered program or the effect report is
+// said after any errors.
 fn refused(
     is_build: bool,
     conformance: bool,
@@ -625,32 +825,34 @@ fn refused(
     sigs_ok: bool,
     over: bool,
     has_errs: bool,
+    worded: bool,
     mir_unsup: bool,
     mir_unk: bool,
     mir_why: &str,
     unk_why: &str,
     typeck_gap: bool,
     lir_state: u8,
+    lir_stage: &str,
     lir_msg: &[u8],
     err_buf: &mut vec.Vec<u8>,
 ) -> bool {
-    if has_errs && !conformance { return false; }
+    let gaps = conformance || !worded;
     // A body the type checker marked bad, or a signature breaking a rule, with no diagnostic:
-    // stage0 reports a code stage1 does not have yet. `check` reports the diagnostics it has;
-    // `build` refuses, and so does the conformance runner's `check`.
-    if (is_build || conformance) && typeck_gap {
+    // stage0 reports a code stage1 does not have yet.
+    if gaps && typeck_gap {
         fmt_cmd.push_refusal(err_buf, "typeck", mem.str_bytes("a body error without its diagnostic"));
         return true;
     }
-    if !sigs_ok && !over {
-        fmt_cmd.push_refusal(err_buf, "sigs", mem.str_bytes("const evaluation in signatures"));
+    if gaps && !sigs_ok && !over {
+        fmt_cmd.push_refusal(err_buf, "sigs", mem.str_bytes(fmt_cmd.SIGS_REFUSAL));
         return true;
     }
-    if mir_unsup {
+    if gaps && mir_unsup {
         fmt_cmd.push_refusal(err_buf, "borrowck", mem.str_bytes(mir_why));
         return true;
     }
-    if (is_build || conformance) && mir_unk {
+    // a body MIR building does not judge: the borrow checker's codes for it are not known
+    if gaps && mir_unk {
         fmt_cmd.push_refusal(err_buf, "mir", mem.str_bytes(unk_why));
         return true;
     }
@@ -665,15 +867,17 @@ fn refused(
         return true;
     }
     if lir_state != lw.S_OK {
-        fmt_cmd.push_refusal(err_buf, "lower", lir_msg);
+        fmt_cmd.push_refusal(err_buf, lir_stage, lir_msg);
         return true;
     }
     return false;
 }
 
 // Resolves exit status after rendering diagnostics (`3 > 2 > 1`): a run whose diagnostics may be
-// short of stage0's (`short`) is refused after the diagnostics it printed; appends non-diagnostic
-// errors to `err_buf`.
+// short of stage0's (`short`), or that stops at a stage stage1 lacks (`refused`), is refused
+// with exit 2 after the diagnostics it printed, by the reason naming the earliest stage
+// (`Short.say_earliest`), the same line on every command; appends non-diagnostic errors to
+// `err_buf`.
 pub fn resolve_status(
     is_build: bool,
     conformance: bool,
@@ -681,6 +885,7 @@ pub fn resolve_status(
     sigs_ok: bool,
     over: bool,
     has_errs: bool,
+    worded: bool,
     borrow_unsolved: bool,
     mir_ice: bool,
     mir_unsup: bool,
@@ -690,6 +895,7 @@ pub fn resolve_status(
     typeck_gap: bool,
     short: &Short,
     lir_state: u8,
+    lir_stage: &str,
     lir_msg: &[u8],
     ir_err_code: i32,
     ir_err: &[u8],
@@ -713,11 +919,12 @@ pub fn resolve_status(
         err_buf.extend_from_slice(ir_err);
         return fmt_cmd.EXIT_BUG;
     }
-    if short.any() {
-        short.say(err_buf);
+    let mut own = vec.Vec::<u8>.new();
+    let stop = refused(is_build, conformance, is_lib, sigs_ok, over, has_errs, worded, mir_unsup, mir_unk, mir_why, unk_why, typeck_gap, lir_state, lir_stage, lir_msg, &mut own);
+    if short.any() || stop {
+        short.say_earliest(own.as_slice(), err_buf);
         return fmt_cmd.EXIT_USAGE;
     }
-    if refused(is_build, conformance, is_lib, sigs_ok, over, has_errs, mir_unsup, mir_unk, mir_why, unk_why, typeck_gap, lir_state, lir_msg, err_buf) { return fmt_cmd.EXIT_USAGE; }
     if has_errs { return fmt_cmd.EXIT_USER; }
     if ir_err_code != fmt_cmd.EXIT_OK {
         err_buf.extend_from_slice(ir_err);
@@ -728,6 +935,16 @@ pub fn resolve_status(
         return fmt_cmd.EXIT_USAGE;
     }
     return fmt_cmd.EXIT_OK;
+}
+
+// Whether rows hold an error other than E0108 (no `fn main`), which stage0 says only after a
+// complete check.
+fn worded_errors(d: &diag.Diags, rows: &[u32]) -> bool {
+    for k in 0..rows.len() {
+        let i = rows[k] as usize;
+        if d.severity(i) == 0 && d.code.as_slice()[i] != 108 { return true; }
+    }
+    return false;
 }
 
 // The listed rows of d as the conformance runner compares them.
@@ -770,7 +987,7 @@ fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags
         bytes.push_str(&mut err_buf, "stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
         code = fmt_cmd.EXIT_BUG;
     }
-    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new() };
+    return BuildOut.{ code: code, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: Option.None, ir: Option.None, opt: Option.None, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: dump_stats.Stats.new(), shown: n_shown, observed: observe(d, rows.as_slice(), &ft, set), tests: harness.TestSet.new() };
 }
 
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
@@ -823,6 +1040,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut sig_gap = false;
     // a contract clause without an answer (`clauses.check`)
     let mut clause_open = false;
+    // why the checker left a check undecided where stage0 reports (`tc_facts.Facts.open_why`)
+    let mut value_open: u8 = 0;
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
@@ -836,6 +1055,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         let (gap, open) = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, target.name.as_bytes());
         sig_gap = gap;
         clause_open = open;
+        value_open = c.fx.open_reasons(c.last_pass.as_slice());
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         stats.mark(dump_stats.S_TYPECK, &mut clock, dump_stats.bodies(&sg, &ds, &tree, x86));
@@ -864,6 +1084,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut opt_out: Option<vec.Vec<u8>> = Option.None;
     let mut effects_out: Option<vec.Vec<u8>> = Option.None;
     let mut lir_state = lw.S_OK;
+    // the stage a refusal of `lir_state` names (`fmt_cmd.final_below`)
+    let mut lir_stage = string.String.from_str("lower");
     let mut lir_msg = vec.Vec::<u8>.new();
     let mut ir_err = vec.Vec::<u8>.new();
     let mut ir_err_code: i32 = fmt_cmd.EXIT_OK;
@@ -880,10 +1102,15 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if clause_open {
         short.add("typeck", mem.str_bytes(clauses.REFUSAL));
     }
+    let reasons = [tc_facts.O_VALUE, tc_facts.O_LOOKUP, tc_facts.O_VIEW_ARG, tc_facts.O_LITERAL];
+    for k in 0..reasons.len() {
+        if value_open & reasons[k] != 0 { short.add("typeck", mem.str_bytes(tc_facts.open_refusal(reasons[k]))); }
+    }
     let mut has_elf = false;
     let mut elf_bytes = vec.Vec::<u8>.new();
     let mut out_path = string.String.new();
     let mut kept: Option<model.Module> = Option.None;
+    let mut stack_out = vec.Vec::<u8>.new();
     match &mut tc {
         Option.Some(c) => {
             let st = stmts.build(&nm, &toks, &cut, &tree);
@@ -909,13 +1136,42 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if checked_known {
                 stats.mark(dump_stats.S_BORROWCK, &mut clock, n_checked);
             } else {
+                // the stage ran, its count is not known: `--timings` words it with the bodies it visits
+                stats.add_timed(dump_stats.S_BORROWCK, time.now_ns() - clock, dump_stats.bodies(&sg, &ds, &tree, x86));
                 clock = time.now_ns();
                 no_borrowck_line = true;
             }
             // after the dumps of the checker's tables are taken: the graph may make types
-            let cg = callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
-            // a graph that cut an instance: no check of it has an answer, and none runs on it
-            if cg.capped { short.add("lower", mem.str_bytes(effects_report.refusal_capped(&cg))); }
+            // stage0's checker ends in the instantiation depth check, then builds the call graph
+            // only when it found no instance past the depth
+            let dp = inst_depth.check(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, x86);
+            // its E0902s are printed only where they are stage0's (`answered`), else the program is
+            // refused
+            if dp.fired() {
+                if dp.answered() {
+                    inst_depth.report(&mut d, &dp, &ds, &md, &nm, &lx, set, &toks);
+                } else {
+                    short.add("typeck", mem.str_bytes(inst_depth.REFUSAL));
+                }
+            }
+            let cg = if dp.fired() then callgraph.Graph.deep(ds.decls(), x86) else callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
+            // a graph that cut an instance: no check of it has an answer, and none runs on it;
+            // stage0 rejects the program at its first cut (E0902 case `graph`), worded when this
+            // cut is stage0's first and the depth check answered (else stage0 may have found an
+            // instance past the depth instead)
+            if cg.capped && !dp.fired() {
+                if dp.answered() && cg.cut_is_stage0s() {
+                    inst_depth.report_cut(&mut d, &cg, &ds, &md, &nm, &lx, set, &toks);
+                } else {
+                    short.add(effects_report.capped_stage(&cg), mem.str_bytes(effects_report.refusal_capped(&cg)));
+                }
+            }
+            // a chain the depth check did not follow may hold an instance past the depth where
+            // the graph has more instances of one generic than the depth; and where the order it
+            // reads sites in may decide, its 'none' is not stage0's
+            if !cg.capped && !dp.fired() && ((dp.unknown && cg.max_instances() > inst_depth.INST_DEPTH) || (!dp.unknown && !dp.answered())) {
+                short.add("typeck", mem.str_bytes(inst_depth.REFUSAL));
+            }
             let (fx, rec_short, lone_short) = recursion.check_all(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
             rec_fx = fx;
             // stage0 may report a recursion error this run does not word
@@ -932,20 +1188,22 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
-            if !borrow_unsolved && !mir_ice && ((body_err && unworded_body_error(&d, so_far.as_slice(), c, &ds, &tree, &lx, set, &toks)) || sig_gap) { typeck_gap = true; }
+            if !borrow_unsolved && !mir_ice && ((body_err && unworded_body_error(&d, so_far.as_slice(), c, &ds, &tree, &lx, set, &toks, &res, sg.cx.ty.as_slice())) || sig_gap) { typeck_gap = true; }
             let mut kn_opt: Option<lw_known.Known> = Option.None;
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err && !cg.capped {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
-                let (st_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects);
+                let (st_fx, why_fx, msg_fx, sets_fx) = diag_effects.run_pass(&mut d, &mut lo_opt, &mut bk_opt, &kn0, &cg, &mut sg, &ds, fl, &md, &nm, set, &lx, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base, rec_fx != recursion.FX_STOP, cli.effects);
                 match &sets_fx {
                     Option.Some(sx) => {
                         if cli.effects {
                             let why = mem.str_bytes(effects_report.refusal(&cg));
                             if why.len() > 0 {
                                 lir_state = lw.S_REFUSED;
+                                lir_stage = string.String.from_str(effects_report.REPORT_STAGE);
                                 lir_msg.extend_from_slice(why);
                             } else if rec_fx != recursion.FX_REPORT {
                                 lir_state = lw.S_REFUSED;
+                                lir_stage = string.String.from_str("recursion");
                                 lir_msg.extend_from_slice(mem.str_bytes(recursion.REFUSAL));
                             } else {
                                 effects_out = Option.Some(effects_report.render(&cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &ft, x86, cli.json));
@@ -958,9 +1216,11 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                 if st_fx == effects_ir.ST_INTERNAL {
                     lir_state = lw.S_INTERNAL;
                     lir_msg = msg_fx;
-                } else if st_fx == effects_ir.ST_UNSUPPORTED {
-                    short.add("lower", msg_fx.as_slice());
+                } else if effects_ir.refused(st_fx) {
+                    let fx_stage = effects_ir.refusal_stage(st_fx, why_fx);
+                    short.add(fx_stage, msg_fx.as_slice());
                     lir_state = lw.S_REFUSED;
+                    lir_stage = string.String.from_str(fx_stage);
                     lir_msg = msg_fx;
                 }
             }
@@ -980,10 +1240,11 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let after_ranks = d.order(ft.rank.as_slice());
             // a lock-rank diagnostic left out for a note at a site not known, or every one
             if rank_lost != ranks.LOST_NONE {
-                let why = if rank_lost == ranks.LOST_SITE then ranks.UNKNOWN_SITE else ranks.BUDGET_CUT;
+                let why = ranks.refusal(rank_lost);
                 short.add("lower", mem.str_bytes(why));
                 if lir_state == lw.S_OK {
                     lir_state = lw.S_REFUSED;
+                    lir_stage = string.String.from_str("lower");
                     lir_msg.extend_from_slice(mem.str_bytes(why));
                 }
             }
@@ -991,9 +1252,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             // graph that may lack what that callee reaches (the rank check resolves calls itself
             // and has run)
             if cg.unresolved {
-                short.add("lower", mem.str_bytes(effects_report.refusal_call()));
+                short.add(effects_report.CALL_STAGE, mem.str_bytes(effects_report.refusal_call()));
                 if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
                     lir_state = lw.S_REFUSED;
+                    lir_stage = string.String.from_str(effects_report.CALL_STAGE);
                     lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_call()));
                 }
             }
@@ -1001,6 +1263,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if cg.capped {
                 if lir_state == lw.S_OK && !d.has_errors(after_ranks.as_slice()) {
                     lir_state = lw.S_REFUSED;
+                    lir_stage = string.String.from_str(effects_report.capped_stage(&cg));
                     lir_msg.extend_from_slice(mem.str_bytes(effects_report.refusal_capped(&cg)));
                 }
             }
@@ -1018,7 +1281,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {
                 no_lower_lines = cli.is_build;
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept);
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &lx, &mut stats, &mut stack_out);
             }
         }
         Option.None => {
@@ -1033,9 +1296,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let shown = diag_out.render(&d, rows.as_slice(), &ft, set, cli.json);
     if d.bad.get() {
         bytes.push_str(&mut err_buf, "stage1: internal compiler error: a diagnostic could not be built from its registry template\n");
-        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_BUG, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: Option.None, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: 0, observed: harness.Observed.new(), tests: harness.TestSet.new() };
     }
     let has_errs = d.has_errors(rows.as_slice());
+    let worded = worded_errors(&d, rows.as_slice());
     // `stave effects` prints the diagnostics only when one of them is an error
     let mut n_shown: usize = 0;
     if !cli.effects || has_errs {
@@ -1047,18 +1311,22 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         if no_borrowck_line { bytes.push_str(&mut err_buf, dump_stats.NO_BORROWCK); }
         if no_lower_lines { bytes.push_str(&mut err_buf, dump_stats.NO_LOWER); }
     }
-    // a refused report is said after the errors, which keep their exit code; a run whose
-    // diagnostics may be short of stage0's says its first reason instead (`resolve_status`)
-    if cli.effects && has_errs && !short.any() && lir_state == lw.S_REFUSED {
-        fmt_cmd.push_refusal(&mut err_buf, "lower", lir_msg.as_slice());
-    }
     let diags_dump = if cli.wants(D_DIAGS) then Option.Some(dump.diags(&d, rows.as_slice(), &ft, set)) else Option.None;
     let stats_dump = if cli.wants(D_STATS) then Option.Some(stats.text()) else Option.None;
     let mut not_run = string.String.new();
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
-        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
+        return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
     }
-    let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, is_lib && cli.is_build, sigs_ok, over, has_errs, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, is_lib && cli.is_build, sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    // the summary's lines, left out under `--diagnostics json`
+    let mut lines_out = vec.Vec::<u8>.new();
+    if cli.summary && !cli.json {
+        match &tc {
+            Option.Some(c) => { build_summary.emulated(&mut lines_out, c, &sg, &ds, &nm, fl, cli.root.as_str(), &lx, set, &toks, target.name.as_bytes()); }
+            Option.None => {}
+        }
+        lines_out.extend_from_slice(stack_out.as_slice());
+    }
     let mut tests = harness.TestSet.new();
     if final_code == fmt_cmd.EXIT_OK {
         match kept {
@@ -1076,7 +1344,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     }
     // a refused run (or one that stopped on a bug) gives no report
     let effects_said = if final_code == fmt_cmd.EXIT_OK || final_code == fmt_cmd.EXIT_USER then effects_out else Option.None;
-    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, shown: n_shown, observed: observed, tests: tests };
+    return BuildOut.{ code: final_code, err: err_buf, has_elf: final_code == fmt_cmd.EXIT_OK && has_elf, elf: elf_bytes, out_path: out_path, lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: effects_said, lines: lines_out, stats: stats, shown: n_shown, observed: observed, tests: tests };
 }
 
 // Discovers the packages and sources of `cli.root` (a checked root) with the library directory's
@@ -1106,24 +1374,41 @@ pub fn run() -> i32 {
         io.print(USAGE);
         return fmt_cmd.EXIT_OK;
     }
+    cli.summary = true;
+    let t0 = time.now_ns();
     match compile(&mut cli) {
         Result.Err(code) => { return code; }
         Result.Ok(res) => {
-            if res.code != fmt_cmd.EXIT_OK { return res.code; }
-            if res.has_elf {
+            let mut code = res.code;
+            if code == fmt_cmd.EXIT_OK && res.has_elf {
                 match io.write_file_atomic(res.out_path.as_str(), res.elf.as_slice(), 493) {
                     Result.Ok(_) => {}
                     Result.Err(e) => {
                         let msg = fmt_cmd.os_message(e);
                         let outp = res.out_path.as_str();
                         io.eprint(f"stage1: cannot write {outp}: {msg}\n");
-                        return fmt_cmd.EXIT_USAGE;
+                        code = fmt_cmd.EXIT_USAGE;
                     }
                 }
             }
-            return fmt_cmd.EXIT_OK;
+            let _ = io.write_all(2, summary_text(&cli, &res, time.now_ns() - t0).as_slice());
+            return code;
         }
     }
+}
+
+// What stage0 prints after the diagnostics of `build` and `check`, in its order: the `--timings`
+// text, the `emulated:` and `stack:` lines, and the `compiled on` line (the last two as human
+// output only). `total_ns` is the time of the whole run.
+pub fn summary_text(cli: &Cli, res: &BuildOut, total_ns: u64) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    if cli.timings { out.extend_from_slice(res.stats.timings(total_ns, cli.json, "cpu (stage1)").as_slice()); }
+    if cli.json { return out; }
+    out.extend_from_slice(res.lines.as_slice());
+    let ms = total_ns / 1000000;
+    let line = f"compiled on CPU (stage1) in {ms} ms\n";
+    out.extend_from_slice(line.as_bytes());
+    return out;
 }
 
 // Runs command line `cli` (`build`, `check`, or `ir emit`): the target, root, and library checks

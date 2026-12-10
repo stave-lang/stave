@@ -110,7 +110,7 @@ fn cast_op(op: u8) -> u32 {
 }
 
 // The op text of op code b on a value of type ty, into out.
-fn op_text(out: &mut vec.Vec<u8>, tab: &types.Table, b: u32, ty: u32) {
+pub fn op_text(out: &mut vec.Vec<u8>, tab: &types.Table, b: u32, ty: u32) {
     out.clear();
     if tc_builtins.is_builtin(b) {
         let pre = if tab.tag_of(ty) == types.TK_MASK then "mask." else "vec.";
@@ -244,7 +244,8 @@ impl tc_rows.Typeck {
             self.dg.x.as_mut_slice()[k] = st;
             return;
         }
-        if class == C_U && !em { self.report_span(700, 0u8, tok, tok, NONE, ty, b, NONE); }
+        if class != C_U { return; }
+        if em { self.note_emulated(tok, b, ty); } else { self.report_span(700, 0u8, tok, tok, NONE, ty, b, NONE); }
     }
 
     // Op code b at token tok on vector or mask type ty, keyed by it, with shift form `form`.

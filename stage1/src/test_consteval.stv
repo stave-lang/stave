@@ -484,3 +484,47 @@ test fn e0904_forms_and_cycles() {
     debug.assert(c.state.as_slice()[o.item(m, "C") as usize] == consteval.CV_FAIL && c.state.as_slice()[o.item(m, "D") as usize] == consteval.CV_FAIL, "a cycle leaves no value");
     debug.assert(int_is(&o, &sg, "G", false, 7), "a const beside them keeps its value");
 }
+
+// A type length whose innermost node has no value and reports nothing (a generic unit variant
+// without arguments, `[]` on a value that is no array) is E0904 "outside the const-expr forms"
+// there.
+test fn length_without_a_value_is_outside_the_forms() {
+    let (_, _, d, msg) = eval_src("struct S { pub a: [u8; Option.None] }\nfn f(a: [u8; Option::<usize>.None[0]]) {}\nfn g(a: [u8; 5usize[0]]) {}\nfn main() -> i32 { return 0; }\n");
+    let mut n: usize = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 904 { n = n + 1; }
+    }
+    debug.assert(n == 3 && d.len() == 3 && test_kit.has(msg.as_slice(), "const-expr contains an expression outside the const-expr forms\n"), "one E0904 per length");
+}
+
+// The E0904 `cycle` rows of src, one message per line, and their count.
+fn cycle_rows(src: &str) -> (usize, vec.Vec<u8>) {
+    let (_, _, d, _) = eval_src(src);
+    let mut n: usize = 0;
+    let mut msg = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        let mut one = vec.Vec::<u8>.new();
+        d.message(i, &mut one);
+        if d.code.as_slice()[i] != 904 || !test_kit.has(one.as_slice(), "depends on itself") { continue; }
+        n = n + 1;
+        msg.extend_from_slice(one.as_slice());
+        msg.push(10);
+    }
+    return (n, msg);
+}
+
+// A held const in a length or const argument of a `size_of` / `align_of` type argument its
+// initializer's evaluation meets closes a cycle there; an operand after a held const is not
+// demanded. A struct the cycles leave is built on demand inside a layout: no such edge is taken
+// then.
+test fn cycles_through_layout_arguments() {
+    let (n, msg) = cycle_rows("struct G<const N: usize> { pub a: [u8; N] }\nconst A: usize = size_of::<[u8; A]>();\nconst B: usize = align_of::<G<B>>();\nconst C: usize = size_of::<[u8; C + E]>();\nconst E: usize = C;\nfn main() -> i32 { return 0; }\n");
+    debug.assert(test_kit.has(msg.as_slice(), "const `A` depends on itself\n"), "a length");
+    debug.assert(test_kit.has(msg.as_slice(), "const `B` depends on itself\n"), "a const argument");
+    debug.assert(test_kit.has(msg.as_slice(), "const `C` depends on itself\n"), "the first operand");
+    debug.assert(n == 3, "E is not demanded through C's length: one row per const");
+    let (m, _) = cycle_rows("struct V { v: [u8; A] }\nconst A: usize = size_of::<[u8; A]>();\nfn main() -> i32 { return 0; }\n");
+    debug.assert(m == 0, "beside a struct left by the cycle: not modeled");
+    let (k, kmsg) = cycle_rows("type T = T;\nstruct V { v: [u8; C] }\nconst C: usize = size_of::<V>();\nconst A: usize = size_of::<[u8; A]>();\nfn main() -> i32 { return 0; }\n");
+    debug.assert(k == 1 && test_kit.has(kmsg.as_slice(), "const `A` depends on itself\n"), "an alias and a struct left elsewhere leave A's own cycle");
+}

@@ -35,7 +35,7 @@ const NONE: u32 = mir_check.NONE;
 
 const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\n";
 const CORE_FMT: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub trait Display {\n    fn fmt(&self);\n}\nimpl Display for i32 {\n    fn fmt(&self) {}\n}\n";
-const STD_STRING: &str = "pub struct String {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\nimpl Drop for String {\n    fn drop(&mut self) {}\n}\n";
+const STD_STRING: &str = "pub struct String {\n    ptr: *mut u8,\n    len: usize,\n    cap: usize,\n}\nimpl Drop for String {\n    fn drop(&mut self) {}\n}\nimpl Display for String {\n    fn fmt(&self) {}\n}\n";
 
 struct Prog {
     o: test_kit.Out,

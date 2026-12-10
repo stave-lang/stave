@@ -1,0 +1,93 @@
+// The error flag (`tc_facts.B_ERROR`) of the checked fn and method bodies where stage0's body
+// checker reports a diagnostic this stage words in an earlier stage:
+// - a report of signature lowering or const evaluation (`sigs.Rows`, `consteval.Reports`) at a
+//   token of the body's block or contract clauses: stage0's checker lowers the types and
+//   evaluates the const arguments written there itself (a `needs` name, a slice alignment, a
+//   vector spelling, a const argument);
+// - a private inherent method of another module named by a path (E0106 of `resolve`) that the
+//   body calls through that path: stage0's checker reports it at the call. Named as a value it
+//   does not, so such a body keeps the state `tc_facts.name_errors` gave it.
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import lex;
+import resdiag;
+import sigs;
+import tc_facts;
+import tc_rows;
+import prims.search;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+// Whether global token tok lies in the block or a `requires` / `ensures` clause of fn or method d.
+pub fn in_body(tree: &ast.Ast, ds: &decls.Decls, d: usize, tok: u32) -> bool {
+    let base = tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize;
+    let r = base + ds.node.as_slice()[d] as usize;
+    let ks = tree.kids.row(r);
+    for j in 0..ks.len() {
+        let q = base + ks[j] as usize;
+        let qk = tree.kind.as_slice()[q];
+        if qk != node_kinds.KIND_BLOCK && qk != node_kinds.KIND_REQUIRES && qk != node_kinds.KIND_ENSURES { continue; }
+        if tree.tok.as_slice()[q] <= tok && tok < tree.tok_end.as_slice()[q] { return true; }
+    }
+    return false;
+}
+
+// Marks the bodies of c (above) after the checker: rows are `resolve`'s diagnostics.
+pub fn mark(c: &mut tc_rows.Typeck, sg: &sigs.Sigs, rows: &resdiag.Rows, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast) {
+    // (item, first token) of each report
+    let mut it = vec.Vec::<u32>.new();
+    let mut at = vec.Vec::<u32>.new();
+    for k in 0..sg.rows.len() {
+        it.push(sg.rows.item.as_slice()[k]);
+        at.push(sg.rows.lo.as_slice()[k]);
+    }
+    let rep = &sg.cx.rep;
+    for k in 0..rep.len() {
+        it.push(rep.item.as_slice()[k]);
+        at.push(rep.lo.as_slice()[k]);
+    }
+    // (token, method) of each E0106 whose owner is an inherent method
+    let mut mt = vec.Vec::<u32>.new();
+    let mut md = vec.Vec::<u32>.new();
+    for i in 0..rows.code.len() {
+        if rows.code.as_slice()[i] != resdiag.E0106 { continue; }
+        let m = rows.b.as_slice()[i];
+        if m == NONE || m as usize >= ds.decls() || ds.kind.as_slice()[m as usize] != decls.DK_METHOD { continue; }
+        let f = rows.file.as_slice()[i] as usize;
+        if f + 1 >= t.file_tok.len() { continue; }
+        let a = t.file_tok.as_slice()[f] as usize;
+        let z = t.file_tok.as_slice()[f + 1] as usize;
+        mt.push((a + search.lower_bound(&t.start.as_slice()[a..z], rows.off.as_slice()[i])) as% u32);
+        md.push(m);
+    }
+    if at.len() == 0 && mt.len() == 0 { return; }
+    for d in 0..ds.decls() {
+        let fl = c.fx.body.as_slice()[d];
+        if fl & tc_facts.B_CHECKED == 0 || fl & tc_facts.B_ERROR != 0 { continue; }
+        let dk = ds.kind.as_slice()[d];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD { continue; }
+        let item = ds.item.as_slice()[d];
+        let mut hit = false;
+        for j in 0..at.len() {
+            if !hit && it.as_slice()[j] == item && in_body(tree, ds, d, at.as_slice()[j]) { hit = true; }
+        }
+        for j in 0..mt.len() {
+            if !hit && in_body(tree, ds, d, mt.as_slice()[j]) && calls_by_path(&c.fx, t, d as% u32, md.as_slice()[j]) { hit = true; }
+        }
+        if hit { c.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR; }
+    }
+}
+
+// Whether the last check of body d calls method m through a path (a `T_FN` step at `(`).
+fn calls_by_path(fx: &tc_facts.Facts, t: &lex.Tokens, d: u32, m: u32) -> bool {
+    for r in 0..fx.rows() {
+        if fx.d.as_slice()[r] != d || fx.kind.as_slice()[r] != tc_facts.T_FN || fx.decl.as_slice()[r] != m { continue; }
+        if consteval.tk(t, fx.tok.as_slice()[r]) == terminals.T_L_PAREN { return true; }
+    }
+    return false;
+}

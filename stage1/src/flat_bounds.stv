@@ -1,7 +1,7 @@
-// The bounds (`Flat`: E1407, `Frozen`: E1410, any other trait: E0901 case `unsatisfied`) and the
-// row rule of `std.soa` (E0910) where stage0 checks a generic decl's params against their
-// arguments: the steps of the bodies' last checks and the struct and enum applications the
-// written types make.
+// The bounds (`Flat`: E1407, `Frozen`: E1410, any other trait: E0901 case `unsatisfied`), the
+// view rule (E0414), and the row rule of `std.soa` (E0910) where stage0 checks a generic decl's
+// params against their arguments: the steps of the bodies' last checks and the struct and enum
+// applications the written types make.
 //
 // A step is a call of a fn, method, or trait method (by path, on a receiver, or type-relative), a
 // fn item made a value, a variant (unit, payload, or record), or a struct literal; its bindings
@@ -16,9 +16,8 @@
 // Per param, in order:
 // - the first param of a group whose decl is of `std.soa` and which has a `Flat` bound, bound to
 //   a type that is no struct and no generic param: E0910, its other rules skipped;
-// - a param without `view` and without a `Flat` bound bound to a view: its rules skipped (stage0
-//   reports the view: E0412 / E0414, which this stage does not word: a body has an error without
-//   a report, a signature makes `build` refuse);
+// - a param without `view` and without a `Flat` bound bound to a view: E0414 (`diag_tc.view_arg`),
+//   its bounds not checked; `std.mem.forget`'s is E0412, `diag_forget`'s;
 // - each bound, in written order, the binding breaks in the environment: `Flat` or `Frozen`:
 //   E1407 / E1410 naming the first component that breaks it and its path
 //   (`bkinds_ext.check_derived_at`), or case `depth` when that walk passes the type depth limit;
@@ -80,23 +79,27 @@ struct Group {
 
 impl Copy for Group {}
 
-// What a pass carries: the lang traits, whether it reports or only asks, whether a question was
-// not answered yet, and whether a signature breaks a rule this stage does not word.
+// What a pass carries: the lang traits, `std.mem.forget` (its view rule is E0412, which
+// `diag_forget` reports), whether it reports or only asks, whether a question was not answered
+// yet, and whether a signature has a bound whose answer is not given.
 struct Pass {
     flat: u32,
     frozen: u32,
+    forget: u32,
     soa_mod: u32,
     report: bool,
     waited: bool,
     gap: bool,
 }
 
-// Where one param's rules are checked: the environment and scope, the span, whether the param is
+// Where one param's rules are checked: the generic decl the step or application names, the
+// environment and scope, the span, whether the param is
 // the first of its group in `std.soa`, whether a binding holding a param skips the bounds, and
 // whether a `Self` in the binding is a trait's own (checked as stage0 does: no derived trait holds
 // it) or one this stage does not decide (nothing reported), and whether another binding of the
 // step is not decided (a bound with trait arguments is not asked then).
 struct At {
+    gen: u32,
     env: u32,
     sc: consteval.Scope,
     f: u32,
@@ -152,14 +155,9 @@ fn groups(sg: &sigs.Sigs, ds: &decls.Decls, k: u8, c: u32, out: &mut vec.Vec<Gro
 // The span of the step at target row r (kind k, token x): NONE file when the form is not ported.
 fn step_span(lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, k: u8, x: u32) -> (u32, u32, u32) {
     let tx = consteval.tk(t, x);
-    let call = tx == terminals.T_L_PAREN;
-    if k == tc_facts.T_METHOD { return modules.tok_span(lx, set, t, x); }
-    if k == tc_facts.T_STRUCT {
-        if tx != terminals.T_DOT_L_BRACE { return (NONE, 0, 0); }
-        return modules.tok_span(lx, set, t, x);
-    }
+    if !tc_facts.view_step(k, tx) { return (NONE, 0, 0); }
+    if k == tc_facts.T_METHOD || k == tc_facts.T_STRUCT { return modules.tok_span(lx, set, t, x); }
     if k == tc_facts.T_VARIANT && (tx == terminals.T_DOT_L_BRACE || tx == terminals.T_IDENT) { return modules.tok_span(lx, set, t, x); }
-    if (k == tc_facts.T_TRAIT || k == tc_facts.T_VARIANT) && !call { return (NONE, 0, 0); }
     return diag_forget.site_span(lx, set, t, cut, x);
 }
 
@@ -180,14 +178,14 @@ fn bind3(tc: &tc_rows.Typeck, tab: &types.Table, r: usize, i: usize) -> (u32, u3
     return (xs[3 * i], xs[3 * i + 1], xs[3 * i + 2]);
 }
 
-// E0910, E1407, E1410 over the steps of every checked body's last check and the written
+// E0910, E0414, E1407, E1410, E0901 over the steps of every checked body's last check and the written
 // applications. The `Flat` and `Frozen` questions the checker did not ask are asked first and
 // decided in one round, which takes apart every component the witness walk reads; the alias
 // applications are expanded again once they are decided, as a failed alias param changes the
-// sites its alias stands for. Whether a signature breaks a rule stage0 reports and this stage
-// does not word (`build` refuses then).
-pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
-    let mut ps = Pass.{ flat: tc.tq.tr.lang.flat, frozen: tc.tq.tr.lang.frozen, soa_mod: tc.soa_mod, report: false, waited: false, gap: false };
+// sites its alias stands for. Whether a signature has a bound whose answer is not given (stage0
+// may report there: `build` refuses then).
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) -> bool {
+    let mut ps = Pass.{ flat: tc.tq.tr.lang.flat, frozen: tc.tq.tr.lang.frozen, forget: diag_forget.forget_decl(md, ds, nm), soa_mod: tc.soa_mod, report: false, waited: false, gap: false };
     let mut sites = mem.replace(&mut tc.lw.sites, sigs.Sites.new());
     let sig = mem.replace(&mut sg.sites, sigs.Sites.new());
     for round in 0usize..2 {
@@ -196,21 +194,21 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds
         let mut err = vec.Vec::<u32>.new();
         let mut sig_ex = sigs.Sites.new();
         let mut body_ex = sigs.Sites.new();
-        expand(d, tc, sg, ds, nm, lx, set, t, tree, &mut ps, &sig, false, &mut sig_ex, &mut err);
-        expand(d, tc, sg, ds, nm, lx, set, t, tree, &mut ps, &sites, true, &mut body_ex, &mut err);
-        scan(d, tc, sg, ds, nm, lx, set, t, cut, tree, &mut ps, &sig, &sites, &sig_ex, &body_ex, &mut err);
+        expand(d, tc, sg, ds, md, nm, lx, set, t, tree, &mut ps, &sig, false, &mut sig_ex, &mut err);
+        expand(d, tc, sg, ds, md, nm, lx, set, t, tree, &mut ps, &sites, true, &mut body_ex, &mut err);
+        scan(d, tc, sg, ds, md, nm, lx, set, t, cut, tree, &mut ps, &sig, &sites, &sig_ex, &body_ex, &mut err);
     }
     sg.sites = sig;
     tc.lw.sites = mem.replace(&mut sites, sigs.Sites.new());
     return ps.gap;
 }
 
-fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, sig_sites: &sigs.Sites, body_sites: &sigs.Sites, sig_ex: &sigs.Sites, body_ex: &sigs.Sites, err: &mut vec.Vec<u32>) {
-    steps(d, tc, sg, ds, nm, lx, set, t, cut, tree, ps, err);
-    written(d, tc, sg, ds, nm, lx, set, t, tree, ps, sig_sites, false, err);
-    written(d, tc, sg, ds, nm, lx, set, t, tree, ps, sig_ex, false, err);
-    written(d, tc, sg, ds, nm, lx, set, t, tree, ps, body_sites, true, err);
-    written(d, tc, sg, ds, nm, lx, set, t, tree, ps, body_ex, true, err);
+fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, sig_sites: &sigs.Sites, body_sites: &sigs.Sites, sig_ex: &sigs.Sites, body_ex: &sigs.Sites, err: &mut vec.Vec<u32>) {
+    steps(d, tc, sg, ds, md, nm, lx, set, t, cut, tree, ps, err);
+    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, sig_sites, false, err);
+    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, sig_ex, false, err);
+    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, body_sites, true, err);
+    written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, body_ex, true, err);
     unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
 }
 
@@ -253,7 +251,7 @@ fn trait_self(ds: &decls.Decls, o: u32) -> bool {
 // so only the sites of `std.soa` decls (whose row rule reads them) are made. An application in a
 // body's expression leaves the target's own application, when the target is one, to the step
 // after it (`sigs.Sites.defer`).
-fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, st: &sigs.Sites, body: bool, out: &mut sigs.Sites, err: &mut vec.Vec<u32>) {
+fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, st: &sigs.Sites, body: bool, out: &mut sigs.Sites, err: &mut vec.Vec<u32>) {
     let mut eff = vec.Vec::<u32>.new();
     let mut sub = vec.Vec::<u32>.new();
     let mut raw = vec.Vec::<u32>.new();
@@ -293,22 +291,27 @@ fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
             let v = eff.as_slice()[j + 1];
             if v == types.ERR || consteval.has_error(&sg.cx.tab, v) { continue; }
             let fb = flat_bound(sg, ps, gp);
-            // stage0's E0414, not reported here
             if !fb && !sg.cx.gens.is_view.as_slice()[gp] && sigs.is_view_in(&sg.cx, ds, v, sc) {
                 eff.as_mut_slice()[j + 1] = types.ERR;
-                if ps.report { gap = true; }
+                if ps.report {
+                    let scw = [sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi];
+                    let mut buf = vec.Vec::<u8>.new();
+                    diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
+                    diag_tc.view_arg(d, sg, ds, md, nm, lx, set, t, tree, a, ds.item.as_slice()[a as usize], gp, buf.as_slice(), f, s, z);
+                    hit = true;
+                }
                 continue;
             }
-            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa(ps, ds, a) && gp == glo, skip_params: skip, trait_self: trait_self(ds, o), partial: false };
+            let at = At.{ gen: a, env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa(ps, ds, a) && gp == glo, skip_params: skip, trait_self: trait_self(ds, o), partial: false };
             raw.clear();
             raw.extend_from_slice(st.args_of(k));
-            let res = param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, a, gp, v, raw.as_slice(), NONE);
+            let res = param(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, at, a, gp, v, raw.as_slice(), NONE);
             if res & P_HIT != 0 { hit = true; }
             if res & P_OPEN != 0 { gap = true; }
             if res != 0 { eff.as_mut_slice()[j + 1] = types.ERR; }
         }
-        // a rule stage0 reports and this stage does not word: a body has an error without a
-        // report, a signature makes `build` refuse
+        // a report, or a bound whose answer is not given: a body has an error (without a report
+        // for the latter), a signature with the latter makes `build` refuse
         if body && (hit || gap) { err.push(o); }
         if !body && gap { ps.gap = true; }
         let target = sg.cx.ty.as_slice()[a as usize];
@@ -385,7 +388,7 @@ fn env_of(tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, o: u32) -> 
     return (tc.tq.tr.env_of(sg, sc.par_lo, sc.par_hi, sc.own_lo, sc.own_hi), sc);
 }
 
-fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, err: &mut vec.Vec<u32>) {
+fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, err: &mut vec.Vec<u32>) {
     let refused = unsafety.refused_calls(tc);
     let mut gs = vec.Vec::<Group>.new();
     let mut args = vec.Vec::<u32>.new();
@@ -455,9 +458,9 @@ fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
                 let j = gp - g.gp_lo;
                 let (bk, v) = bind(tc, &sg.cx.tab, r, g.b0 + j);
                 if bk != types.GA_TYPE { continue; }
-                let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && g.i0 + j == 0, skip_params: false, trait_self: false, partial: open };
+                let at = At.{ gen: g.decl, env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && g.i0 + j == 0, skip_params: false, trait_self: false, partial: open };
                 let o = ds_owner(sg, ds, g.decl, gp);
-                if param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, o, gp, v, args.as_slice(), sf) != 0 { hit = true; }
+                if param(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, at, o, gp, v, args.as_slice(), sf) != 0 { hit = true; }
             }
         }
         if hit { err.push(body); }
@@ -465,7 +468,7 @@ fn steps(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
 }
 
 // The written applications of sites (`body`: the bodies', checked ones only), each once.
-fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, st: &sigs.Sites, body: bool, err: &mut vec.Vec<u32>) {
+fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, st: &sigs.Sites, body: bool, err: &mut vec.Vec<u32>) {
     let mut seen = umap.Map.new();
     let mut env_d = NONE;
     let mut env: u32 = 0;
@@ -499,8 +502,8 @@ fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: 
         for gp in glo..ghi {
             let j = gp - glo;
             if 3 * j + 1 >= args.len() || args[3 * j] != types.GA_TYPE { continue; }
-            let at = At.{ env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && j == 0, skip_params: st.alias.as_slice()[k], trait_self: trait_self(ds, o), partial: false };
-            res = res | param(d, tc, sg, ds, nm, lx, set, t, tree, ps, at, a, gp, args[3 * j + 1], args, NONE);
+            let at = At.{ gen: a, env: env, sc: sc, f: f, s: s, z: z, soa_first: in_soa && j == 0, skip_params: st.alias.as_slice()[k], trait_self: trait_self(ds, o), partial: false };
+            res = res | param(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, at, a, gp, args[3 * j + 1], args, NONE);
         }
         // a bound not decided: a body has an error without a report, a signature makes `build`
         // refuse
@@ -512,7 +515,7 @@ fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: 
 // The rules of generic param gp (of decl gd) bound to type v at `at`, a bound's trait arguments
 // taking args (3 words each) and `Self` taking sf (NONE: none): `P_HIT` when one reported, with
 // `P_OPEN` when a bound's answer is not given in the reporting round (stage0 may report there).
-fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, at: At, gd: u32, gp: usize, v: u32, args: &[u32], sf: u32) -> u8 {
+fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, at: At, gd: u32, gp: usize, v: u32, args: &[u32], sf: u32) -> u8 {
     if v == NONE || v == tc_rows.UNK || v == types.ERR || tc_rows.is_lit(v) || consteval.has_error(&sg.cx.tab, v) { return 0; }
     let nb = sg.gp_bounds.row(gp).len();
     let mut flat_bound = false;
@@ -539,9 +542,16 @@ fn param(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &d
             return P_HIT;
         }
     }
-    // a view for a param without `view` (and without `Flat`, whose E1407 names the view instead)
-    // is stage0's E0412 / E0414, not reported here
-    if !sg.cx.gens.is_view.as_slice()[gp] && !flat_bound && sigs.is_view_in(&sg.cx, ds, v, at.sc) { return if ps.report then P_OPEN else 0u8; }
+    // a view for a param without `view` (and without `Flat`, whose E1407 names the view instead):
+    // E0414, its bounds not checked
+    if !sg.cx.gens.is_view.as_slice()[gp] && !flat_bound && sigs.is_view_in(&sg.cx, ds, v, at.sc) {
+        if !ps.report { return 0; }
+        if at.gen != ps.forget {
+            diag_sigs.display(&mut buf, sg, ds, nm, &scw, v);
+            diag_tc.view_arg(d, sg, ds, md, nm, lx, set, t, tree, at.gen, ds.item.as_slice()[gd as usize], gp, buf.as_slice(), at.f, at.s, at.z);
+        }
+        return P_HIT;
+    }
     if !any || (at.skip_params && sg.cx.tab.holds_param(v)) { return 0; }
     let it = ds.item.as_slice()[gd as usize];
     let mut res: u8 = 0;

@@ -19,8 +19,10 @@ tools/ci-step/run.sh check
 - `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
 - `test`: `cargo test --workspace`
 - `gen-check`: the generated tables are up to date
+- `gen-stale`: line 2 of every generated file lists the SHA-256 of each input; an edited input
+  without `gen` fails by `sha256sum`, without a build
 - `lang-budget`: `LANG.md` is at most 15000 tokens, counted as `ceil(bytes / 4)` of the UTF-8 file
-  (`tools/lang-budget/`)
+  (`tools/ci-step/lang-budget.sh`)
 
 Each step can be run alone (`run.sh test -p stave-cli`; extra arguments go to cargo).
 

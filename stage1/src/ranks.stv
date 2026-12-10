@@ -748,19 +748,25 @@ fn has_cycle_error(g: &cg_meta_st.RankGraph, ds: &decls.Decls) -> bool {
 }
 
 // What a rank check left out: nothing, a diagnostic for a note at a site not known
-// (`ranks_diag.site_lost`), or every answer (its graph cut at the node budget).
+// (`ranks_diag.site_lost`), or every answer (its graph cut at the node budget, or at stage0's
+// limit of instances of one generic on a chain).
 pub const LOST_NONE: u8 = 0;
 pub const LOST_SITE: u8 = 1;
 pub const LOST_BUDGET: u8 = 2;
+pub const LOST_LIMIT: u8 = 3;
 
-// Why a rank check whose graph was cut at the node budget has no answer.
-pub const BUDGET_CUT: &str = "the lock-rank graph is not whole: past its node budget";
+// Why a rank check that left out what `lost` says (not `LOST_NONE`) has no complete answer.
+pub fn refusal(lost: u8) -> &str {
+    if lost == LOST_SITE { return UNKNOWN_SITE; }
+    if lost == LOST_LIMIT { return "the lock-rank graph is not whole: an instance past stage0's instantiation limits"; }
+    return "the lock-rank graph is not whole: past its node budget";
+}
 
 // Runs module-wide lock-rank checking over pre-scanned `lp` (`mir_locks.scan_program`); what it
 // left out (`LOST_*`).
 pub fn check_locks(d: &mut diag.Diags, lp: &mir_locks.LockProg, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> u8 {
     let g = cg_meta.build(sg, ds, fl, md, nm, t, cut, tree, tc, bk, x86);
-    if g.ag.capped { return LOST_BUDGET; }
+    if g.ag.capped { return if g.ag.nodes() >= g.ag.budget then LOST_BUDGET else LOST_LIMIT; }
     if has_cycle_error(&g, ds) { return LOST_NONE; }
     return if check_with(d, lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk) then LOST_SITE else LOST_NONE;
 }

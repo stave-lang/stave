@@ -12,6 +12,7 @@ import tc_facts;
 import tc_rows;
 import typeck;
 import ir.bytes;
+import std.mem;
 import std.time;
 import std.vec;
 
@@ -23,6 +24,9 @@ pub const S_INTERN: usize = 4;
 pub const S_RESOLVE: usize = 5;
 pub const S_TYPECK: usize = 6;
 pub const S_BORROWCK: usize = 7;
+pub const S_LOWER: usize = 8;
+pub const S_CODEGEN: usize = 9;
+pub const S_LINK: usize = 10;
 
 // The stderr notes of a `stats` dump without a line stage0 writes.
 pub const NO_BORROWCK: &str = "stage1: dump `stats`: no `borrowck` line: the type error state of a body is not decided\n";
@@ -37,19 +41,63 @@ fn stage_name(s: usize) -> &str {
         4 => "intern",
         5 => "resolve",
         6 => "typeck",
-        _ => "borrowck",
+        7 => "borrowck",
+        8 => "lower",
+        9 => "codegen",
+        _ => "link",
     };
 }
 
+// What a stage's item count counts, as `--timings` words it.
+fn stage_unit(s: usize) -> &str {
+    return match s {
+        0 => "lines",
+        1 => "lines",
+        2 => "items",
+        3 => "lines",
+        4 => "strings",
+        _ => "fns",
+    };
+}
+
+// `us` microseconds as milliseconds with three decimals.
+fn push_ms(out: &mut vec.Vec<u8>, us: u64) {
+    bytes.push_u64(out, us / 1000);
+    out.push(46);
+    let frac = us % 1000;
+    if frac < 100 { out.push(48); }
+    if frac < 10 { out.push(48); }
+    bytes.push_u64(out, frac);
+}
+
+// `cell` right-aligned to `width` columns.
+fn pad_to(out: &mut vec.Vec<u8>, cell: &vec.Vec<u8>, width: usize) {
+    let mut k = cell.len();
+    while k < width {
+        out.push(32);
+        k = k + 1;
+    }
+    out.extend_from_slice(cell.as_slice());
+}
+
+// `shown`: per line, whether the `stats` dump has it; `--timings` has every line.
 pub struct Stats {
     stage: vec.Vec<u8>,
     ns: vec.Vec<u64>,
     items: vec.Vec<u64>,
+    shown: vec.Vec<bool>,
 }
 
 impl Stats {
     pub fn new() -> Stats {
-        return Stats.{ stage: vec.Vec::<u8>.new(), ns: vec.Vec::<u64>.new(), items: vec.Vec::<u64>.new() };
+        return Stats.{ stage: vec.Vec::<u8>.new(), ns: vec.Vec::<u64>.new(), items: vec.Vec::<u64>.new(), shown: vec.Vec::<bool>.new() };
+    }
+
+    // Adds a line for `s` that only `--timings` prints.
+    pub fn add_timed(&mut self, s: usize, ns: u64, items: u64) {
+        self.add(s, ns, items);
+        let k = self.shown.len() - 1;
+        self.shown.as_mut_slice()[k] = false;
     }
 
     // Adds a line for `s` that took `ns`.
@@ -57,6 +105,7 @@ impl Stats {
         self.stage.push(s as% u8);
         self.ns.push(ns);
         self.items.push(items);
+        self.shown.push(true);
     }
 
     // Adds a line for `s` that took the time since `*t`, and restarts the clock at `*t`.
@@ -70,19 +119,73 @@ impl Stats {
     pub fn text(&self) -> vec.Vec<u8> {
         let mut out = vec.Vec::<u8>.new();
         for i in 0..self.stage.len() {
+            if !self.shown.as_slice()[i] { continue; }
             bytes.push_str(&mut out, stage_name(self.stage.as_slice()[i] as usize));
             out.push(32);
-            let us = (self.ns.as_slice()[i] + 500) / 1000;
-            bytes.push_u64(&mut out, us / 1000);
-            out.push(46);
-            let frac = us % 1000;
-            if frac < 100 { out.push(48); }
-            if frac < 10 { out.push(48); }
-            bytes.push_u64(&mut out, frac);
+            push_ms(&mut out, (self.ns.as_slice()[i] + 500) / 1000);
             out.push(32);
             bytes.push_u64(&mut out, self.items.as_slice()[i]);
             bytes.push_str(&mut out, " - - -\n");
         }
+        return out;
+    }
+
+    // The `--timings` text (contracts/cli.md): `compiler: NAME`, one line per stage that ran and
+    // a `total` of `total_ns`; or, as `json`, one `{"kind":"timings",...}` line.
+    pub fn timings(&self, total_ns: u64, json: bool, compiler: &str) -> vec.Vec<u8> {
+        let mut out = vec.Vec::<u8>.new();
+        let mut cell = vec.Vec::<u8>.new();
+        if json {
+            bytes.push_str(&mut out, "{\"kind\":\"timings\",\"stages\":[");
+        } else {
+            bytes.push_str(&mut out, "compiler: ");
+            bytes.push_str(&mut out, compiler);
+            out.push(10);
+        }
+        for i in 0..self.stage.len() {
+            let st = self.stage.as_slice()[i] as usize;
+            let name = stage_name(st);
+            cell.clear();
+            if json {
+                if i > 0 { out.push(44); }
+                bytes.push_str(&mut out, "{\"stage\":\"");
+                bytes.push_str(&mut out, name);
+                bytes.push_str(&mut out, "\",\"ms\":");
+                push_ms(&mut out, (self.ns.as_slice()[i] + 500) / 1000);
+                bytes.push_str(&mut out, ",\"items\":");
+                bytes.push_u64(&mut out, self.items.as_slice()[i]);
+                out.push(125);
+                continue;
+            }
+            bytes.push_str(&mut out, "  ");
+            bytes.push_str(&mut out, name);
+            let mut k = mem.str_bytes(name).len();
+            while k < 10 {
+                out.push(32);
+                k = k + 1;
+            }
+            out.push(32);
+            push_ms(&mut cell, (self.ns.as_slice()[i] + 500) / 1000);
+            pad_to(&mut out, &cell, 10);
+            bytes.push_str(&mut out, " ms ");
+            cell.clear();
+            bytes.push_u64(&mut cell, self.items.as_slice()[i]);
+            pad_to(&mut out, &cell, 10);
+            out.push(32);
+            bytes.push_str(&mut out, stage_unit(st));
+            out.push(10);
+        }
+        if json {
+            bytes.push_str(&mut out, "],\"compiler\":\"");
+            bytes.push_str(&mut out, compiler);
+            bytes.push_str(&mut out, "\"}\n");
+            return out;
+        }
+        bytes.push_str(&mut out, "  total      ");
+        cell.clear();
+        push_ms(&mut cell, (total_ns + 500) / 1000);
+        pad_to(&mut out, &cell, 10);
+        bytes.push_str(&mut out, " ms\n");
         return out;
     }
 }

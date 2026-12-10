@@ -120,6 +120,14 @@ impl Tq {
         return A_YES;
     }
 
+    // As `applies`, the `view` rule passed over: `tr.view_refused` tells whether it refused i.
+    pub fn applies_any_view(&mut self, sg: &mut sigs.Sigs, e: u32, i: u32, t: u32) -> u8 {
+        self.tr.any_view = true;
+        let a = self.applies(sg, e, i, t);
+        self.tr.any_view = false;
+        return a;
+    }
+
     // Whether type t implements trait tr (without arguments) in environment e.
     pub fn holds(&mut self, sg: &sigs.Sigs, e: u32, t: u32, tr: u32) -> u8 {
         let none = vec.Vec::<u32>.new();

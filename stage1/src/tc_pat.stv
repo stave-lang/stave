@@ -325,7 +325,13 @@ impl tc_rows.Typeck {
             }
             if fd != NONE {
                 let reported = through && ds.flags.as_slice()[d as usize] & decls.F_PUB == 0 && ds.module.as_slice()[d as usize] != self.module;
-                if !reported { self.report_span(106, tc_rows.C_PATTERN, e, e, n as% u32, d, fd, NONE); }
+                // reported at the path: the pattern is still an error of this body
+                if !reported {
+                    self.report_span(106, tc_rows.C_PATTERN, e, e, n as% u32, d, fd, NONE);
+                } else {
+                    let o = self.fx.body.as_slice()[self.cur_d as usize];
+                    self.fx.body.as_mut_slice()[self.cur_d as usize] = o | tc_facts.B_ERROR;
+                }
                 hidden = true;
             }
         }

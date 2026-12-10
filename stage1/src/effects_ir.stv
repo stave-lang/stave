@@ -46,9 +46,23 @@ pub const WHY_CLAUSE: u8 = 0;
 pub const WHY_MADE: u8 = 1;
 pub const WHY_VALUE: u8 = 2;
 
+// A run's status: done; refused by lowering for the reason `why` (`lw.U_*`, 0: lowering's own
+// refusal, a stage0 `Unsupported`); an internal error; refused for a module the IR verifier
+// rejects, as `ir_build` refuses it.
 pub const ST_OK: u8 = 0;
 pub const ST_UNSUPPORTED: u8 = 1;
 pub const ST_INTERNAL: u8 = 2;
+pub const ST_VERIFY: u8 = 3;
+
+// Whether status st is a refusal, and the stage it names.
+pub fn refused(st: u8) -> bool {
+    return st == ST_UNSUPPORTED || st == ST_VERIFY;
+}
+
+pub fn refusal_stage(st: u8, why: u8) -> &str {
+    if st == ST_VERIFY { return lw.VERIFY_STAGE; }
+    return lw.why_stage(why);
+}
 
 // Source span `(file, start, size)` for call-graph node `n` matching stage0 `Node::span`.
 pub fn node_span(cg: &callgraph.Graph, ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, n: u32) -> (u32, u32, u32) {
@@ -365,6 +379,7 @@ pub fn empty_cdiags() -> ContractDiags {
 
 pub struct RunOut {
     pub status: u8,
+    pub why: u8,
     pub err_msg: vec.Vec<u8>,
     pub has_ir: bool,
     pub ir: NodeIr,
@@ -375,6 +390,7 @@ pub struct RunOut {
 pub fn empty_run(nn: usize) -> RunOut {
     return RunOut.{
         status: ST_OK,
+        why: 0,
         err_msg: vec.Vec::<u8>.new(),
         has_ir: false,
         ir: empty_node_ir(nn),
@@ -385,17 +401,19 @@ pub fn empty_run(nn: usize) -> RunOut {
 
 struct NodeIrRes {
     status: u8,
+    why: u8,
     err_msg: vec.Vec<u8>,
     ir: NodeIr,
     proved: vec.Vec<u64>,
     cdiags: ContractDiags,
 }
 
-fn fail_nir(status: u8, msg: &[u8], nn: usize) -> NodeIrRes {
+fn fail_nir(status: u8, why: u8, msg: &[u8], nn: usize) -> NodeIrRes {
     let mut m = vec.Vec::<u8>.new();
     m.extend_from_slice(msg);
     return NodeIrRes.{
         status: status,
+        why: why,
         err_msg: m,
         ir: empty_node_ir(nn),
         proved: vec.Vec::<u64>.new(),
@@ -452,7 +470,7 @@ fn node_ir(
     mem.swap(&mut tc.tq, &mut lo.tq);
     if sub.status != lw_sub.SUB_OK {
         let st_code = if sub.status == lw_sub.SUB_UNSUPPORTED then ST_UNSUPPORTED else ST_INTERNAL;
-        return fail_nir(st_code, sub.err_msg.as_slice(), nn);
+        return fail_nir(st_code, sub.why, sub.err_msg.as_slice(), nn);
     }
 
     let txt = print.print(&m);
@@ -461,7 +479,7 @@ fn node_ir(
         let mut msg = vec.Vec::<u8>.new();
         msg.extend_from_slice(mem.str_bytes("IR verifier: "));
         if re.errs.msg.rows() > 0 { msg.extend_from_slice(re.errs.msg.row(0)); }
-        return fail_nir(ST_INTERNAL, msg.as_slice(), nn);
+        return fail_nir(ST_VERIFY, 0, msg.as_slice(), nn);
     }
 
     let remap = canon.canon_remap(&mut m);
@@ -487,7 +505,7 @@ fn node_ir(
     };
     match bfindings.remove_proven_checks(&mut m, false) {
         Result.Ok(r) => { rem = r; }
-        Result.Err(msg) => { return fail_nir(ST_INTERNAL, msg.as_slice(), nn); }
+        Result.Err(msg) => { return fail_nir(ST_INTERNAL, 0, msg.as_slice(), nn); }
     }
 
     let (kr, ke) = traps.contract_known();
@@ -574,7 +592,7 @@ fn node_ir(
                 msg.extend_from_slice(mem.str_bytes("a lowered closure body maps to no closure node of `"));
                 append_diag_name(&mut msg, cg, &m, &fn_nodes, f, sg, ds, md, nm);
                 msg.push(96);
-                return fail_nir(ST_INTERNAL, msg.as_slice(), nn);
+                return fail_nir(ST_INTERNAL, 0, msg.as_slice(), nn);
             }
         }
     }
@@ -589,16 +607,17 @@ fn node_ir(
             if p < nn && covered.as_slice()[p] { continue; }
             let mut msg = vec.Vec::<u8>.new();
             msg.extend_from_slice(mem.str_bytes("no lowered function for closure"));
-            return fail_nir(ST_INTERNAL, msg.as_slice(), nn);
+            return fail_nir(ST_INTERNAL, 0, msg.as_slice(), nn);
         }
         let mut msg = vec.Vec::<u8>.new();
         msg.extend_from_slice(mem.str_bytes("no lowered function for fn"));
-        return fail_nir(ST_INTERNAL, msg.as_slice(), nn);
+        return fail_nir(ST_INTERNAL, 0, msg.as_slice(), nn);
     }
 
     let cdiags = collect_contract_diags(&m, &rem.found, &rem.calls, &fn_nodes, &sub, cg, ds, md, lx, set, t);
     return NodeIrRes.{
         status: ST_OK,
+        why: 0,
         err_msg: vec.Vec::<u8>.new(),
         ir: ir,
         proved: proved,
@@ -902,11 +921,12 @@ pub fn run(
             sort_dedup_u32(&mut nodes);
 
             let r1 = node_ir(lw_ref, cg, nodes.as_slice(), sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
-            let NodeIrRes.{ status: r1_st, err_msg: r1_msg, ir: r1_ir, proved: r1_proved, cdiags: r1_cd } = r1;
+            let NodeIrRes.{ status: r1_st, why: r1_why, err_msg: r1_msg, ir: r1_ir, proved: r1_proved, cdiags: r1_cd } = r1;
             if r1_st == ST_OK {
                 *lo_opt = lo;
                 return RunOut.{
                     status: ST_OK,
+                    why: 0,
                     err_msg: vec.Vec::<u8>.new(),
                     has_ir: true,
                     ir: r1_ir,
@@ -918,6 +938,7 @@ pub fn run(
                 *lo_opt = lo;
                 return RunOut.{
                     status: r1_st,
+                    why: r1_why,
                     err_msg: r1_msg,
                     has_ir: false,
                     ir: empty_node_ir(nn),
@@ -934,11 +955,12 @@ pub fn run(
             for ci in 0..contracts.len() {
                 let single = [contracts.as_slice()[ci]];
                 let rc = node_ir(lw_ref, cg, &single, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
-                let NodeIrRes.{ status: rc_st, err_msg: rc_msg, ir: _, proved: _, cdiags: rc_cd } = rc;
-                if rc_st == ST_INTERNAL {
+                let NodeIrRes.{ status: rc_st, why: rc_why, err_msg: rc_msg, ir: _, proved: _, cdiags: rc_cd } = rc;
+                if rc_st != ST_OK && rc_st != ST_UNSUPPORTED {
                     *lo_opt = lo;
                     return RunOut.{
-                        status: ST_INTERNAL,
+                        status: rc_st,
+                        why: rc_why,
                         err_msg: rc_msg,
                         has_ir: false,
                         ir: empty_node_ir(nn),
@@ -952,11 +974,12 @@ pub fn run(
 
             if traps_need {
                 let rt = node_ir(lw_ref, cg, planned.as_slice(), sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline);
-                let NodeIrRes.{ status: rt_st, err_msg: rt_msg, ir: rt_ir, proved: rt_proved, cdiags: _ } = rt;
+                let NodeIrRes.{ status: rt_st, why: rt_why, err_msg: rt_msg, ir: rt_ir, proved: rt_proved, cdiags: _ } = rt;
                 *lo_opt = lo;
                 if rt_st != ST_OK {
                     return RunOut.{
                         status: rt_st,
+                        why: rt_why,
                         err_msg: rt_msg,
                         has_ir: false,
                         ir: empty_node_ir(nn),
@@ -966,6 +989,7 @@ pub fn run(
                 }
                 return RunOut.{
                     status: ST_OK,
+                    why: 0,
                     err_msg: vec.Vec::<u8>.new(),
                     has_ir: true,
                     ir: rt_ir,
@@ -976,6 +1000,7 @@ pub fn run(
             *lo_opt = lo;
             return RunOut.{
                 status: ST_OK,
+                why: 0,
                 err_msg: vec.Vec::<u8>.new(),
                 has_ir: false,
                 ir: empty_node_ir(nn),

@@ -1,7 +1,9 @@
 // Tests of the call rules after the checker (`callrules`): E0704 for a call, method call, or fn
 // value call whose callee needs a feature the body has not proven, naming the callee's own
 // `needs` entries; none where the caller has them; E0909 for a call or value of a `Drop` method,
-// not for another method named `drop`; the error flag of a body with a report.
+// not for another method named `drop`; E0807 for a value of an `unsafe` fn, an `extern "C"`
+// export, or a fn with a parameter `from` clause, not for a call of one; E0106 for a call of a
+// method private to another module; the error flag of a body with a report.
 import bkinds;
 import callrules;
 import diag;
@@ -22,11 +24,17 @@ const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub
 // Program main_src through the checker and `callrules` on `x86_64-linux`: the codes and messages
 // of the rules' diagnostics, one per line, their number, and the checker's state.
 fn run(main_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
+    return run_mods(main_src, "");
+}
+
+// As `run`, with module `iters` of the main package from iters_src (none when empty).
+fn run_mods(main_src: &str, iters_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
     k.file(m, "main", main_src);
+    if iters_src.len() > 0 { k.file(m, "iters", iters_src); }
     k.file(s, "core", CORE);
     let o = k.run();
     let mut pre = diag.Diags.new();
@@ -41,7 +49,8 @@ fn run(main_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
     debug.assert(!d.bad.get(), "every row builds from its template");
     let mut out = vec.Vec::<u8>.new();
     for i in 0..d.len() {
-        out.extend_from_slice(mem.str_bytes(if d.code.as_slice()[i] == 704 then "E0704 " else "E0909 "));
+        let c = d.code.as_slice()[i];
+        out.extend_from_slice(mem.str_bytes(if c == 704 then "E0704 " else if c == 807 then "E0807 " else if c == 106 then "E0106 " else "E0909 "));
         d.message(i, &mut out);
         out.push(10);
     }
@@ -69,4 +78,32 @@ test fn drop_methods_named() {
     let ms = m.as_slice();
     debug.assert(test_kit.has(ms, "E0909 "), "a `Drop` method called");
     debug.assert(n == 3, "a method call, a path call, a value; not another method named `drop`");
+}
+
+const NO_VALUES: &str = "view struct Pick {\n    best: &u32,\n    n: u32,\n}\nunsafe(\"x is small\") fn below(x: u32) -> u32 {\n    return x;\n}\nextern \"C\" fn exported(x: u64) -> u64 {\n    return x;\n}\nfn put(dst: &mut Pick from x, x: &u32) {\n    dst.best = x;\n}\nfn plain(x: u32) -> u32 {\n    return x;\n}\nfn f() {\n    let a = below;\n    let b = exported;\n    let c = put;\n    let p = plain;\n}\nfn g(q: &mut Pick, x: &u32) -> u64 {\n    put(q, x);\n    return exported(1);\n}\nfn main() {}\n";
+
+test fn fns_no_value_may_name() {
+    let (n, m, tc, o) = run(NO_VALUES);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "E0807 unsafe fn `main.below` cannot become a fn value"), "an `unsafe` fn");
+    debug.assert(test_kit.has(ms, "E0807 `extern \"C\"` export `main.exported` cannot become a fn value"), "case `extern`");
+    debug.assert(test_kit.has(ms, "E0807 `main.put` cannot become a fn value: a parameter of it has a `from` clause"), "case `param-from`");
+    debug.assert(n == 3, "the three values; not a plain fn, not a call");
+    let body = tc.fx.body.as_slice();
+    let f = o.item(o.module("main"), "f") as usize;
+    let g = o.item(o.module("main"), "g") as usize;
+    debug.assert(body[f] & tc_facts.B_ERROR != 0 && body[g] & tc_facts.B_ERROR == 0, "a body with a report has an error");
+}
+
+const ITERS: &str = "pub struct Hidden {\n    pub i: u32,\n}\npub struct Open {\n    pub i: u32,\n}\ntrait Secret {\n    fn next(&mut self) -> Option<u32>;\n}\npub struct ViaTrait {\n    pub i: u32,\n}\nimpl Hidden {\n    fn next(&mut self) -> Option<u32> {\n        return Option.None;\n    }\n}\nimpl Open {\n    pub fn next(&mut self) -> Option<u32> {\n        return Option.None;\n    }\n}\nimpl Secret for ViaTrait {\n    fn next(&mut self) -> Option<u32> {\n        return Option.None;\n    }\n}\npub fn own() {\n    for x in Hidden.{ i: 0 } {\n    }\n}\n";
+
+test fn private_methods_called() {
+    let (n, m, tc, o) = run_mods("import iters;\nfn by_mut(h: &mut iters.Hidden) {\n    for x in h {\n    }\n}\nfn f() {\n    for x in iters.Hidden.{ i: 0 } {\n    }\n    let mut h = iters.Hidden.{ i: 0 };\n    let a = h.next();\n    let b = h.next(1u32);\n    for x in iters.ViaTrait.{ i: 0 } {\n    }\n    for x in iters.Open.{ i: 0 } {\n    }\n}\nfn main() {}\n", ITERS);
+    let ms = m.as_slice();
+    debug.assert(test_kit.has(ms, "E0106 `next` is private to module `iters`\n"), "a private `next` called");
+    debug.assert(n == 4, "two loops over an inherent `next`, a method call, a loop over a private trait's; not a call of another argument count, not a `pub` `next`, not in its own module");
+    let body = tc.fx.body.as_slice();
+    let own = o.item(o.module("iters"), "own") as usize;
+    let f = o.item(o.module("main"), "f") as usize;
+    debug.assert(body[f] & tc_facts.B_ERROR != 0 && body[own] & tc_facts.B_ERROR == 0, "a body with a report has an error");
 }

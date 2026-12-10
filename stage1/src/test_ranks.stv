@@ -62,6 +62,8 @@ struct Run {
     rows: vec.Vec<u32>,
     human: vec.Vec<u8>,
     json: vec.Vec<u8>,
+    // what the rank check left out (`ranks.LOST_*`)
+    lost: u8,
 }
 
 fn make_rank_kit(src: &str) -> test_kit.Out {
@@ -103,7 +105,7 @@ fn compile_and_check_target(src: &str, x86: bool) -> Run {
     diag_sigs.sigs_diags(&mut pre, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
     diag_tc.typeck_diags(&mut pre, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
-    let _ = ranks.check(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, &ek, &m, &dg, x86);
+    let lost = ranks.check(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, &ek, &m, &dg, x86);
     let ft = diag_out.file_table(&o.fl, "");
     if pre.len() > 0 {
         let prows = pre.order(ft.rank.as_slice());
@@ -116,7 +118,7 @@ fn compile_and_check_target(src: &str, x86: bool) -> Run {
     let json = diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
     debug.assert(pre.len() == 0, "no pre-rank frontend diagnostics in rank unit test");
     debug.assert(!d.bad.get(), "diagnostics built validly against registry templates");
-    return Run.{ o: o, d: d, rows: rows, human: human, json: json };
+    return Run.{ o: o, d: d, rows: rows, human: human, json: json, lost: lost };
 }
 
 fn compile_and_check(src: &str) -> Run {
@@ -243,10 +245,13 @@ test fn returned_locks_rejects_and_valids() {
     debug.assert(ro.total() == 0, "valid returned guards and guard-free early exit paths report zero lock-rank errors");
 }
 
-test fn opaque_drop_beyond_depth() {
+test fn a_drop_chain_past_stage0s_limits_has_no_answer() {
+    // a drop whose glue drops a type that grows with each instance of the `drop`: the graph cuts
+    // it where stage0 does (stage0: E0902), and the check answers nothing, not an opaque E1405
     let src = "import std.sync;\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0);\nstatic FLAG: bool = false;\nview struct Trap<T> { x: T, g: sync.MutexGuard<u32, 2> }\nimpl<T> Drop for Trap<T> {\n    fn drop(&mut self) {\n        if FLAG {\n            let _n: Option<Trap<(T, u8)>> = Option.None;\n        }\n    }\n}\nfn main() {\n    let _t = Trap::<u32>.{ x: 1, g: HI.lock() };\n}\n";
     let r = compile_and_check(src);
-    debug.assert(r.count(1405) == 1 && r.has_human("and whose drop the lock check cannot follow"), "unfollowable drop glue triggers E1405 opaque");
+    debug.assert(r.lost == ranks.LOST_LIMIT && r.total() == 0, "no answer, no diagnostic");
+    debug.assert(text.eq_str(mem.str_bytes(ranks.refusal(r.lost)), "the lock-rank graph is not whole: an instance past stage0's instantiation limits"), "the refusal names stage0's limit, not the budget");
 }
 
 fn check_disk(prefix: &str, rel: &str) -> (usize, vec.Vec<u8>, vec.Vec<u8>) {

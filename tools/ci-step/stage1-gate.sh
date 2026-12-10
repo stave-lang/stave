@@ -15,7 +15,7 @@
 # E0602-E0605 E0607 E0608, generic vector spellings E0609 (signatures and bodies), its nesting
 # limit E0005 `expr` (`type` in part: S1_E0005T), borrow checking's E0501-E0505 E0510 E0512 E0513,
 # missing `main` E0108, effects and contracts E0211-E0213 E0215-E0218 E1401 E1403, lowering gates
-# E0700 E0701, features a callee needs E0704, explicit `drop` E0909, and lock ranks E1405 E1406,
+# E0700 E0701, features a callee needs E0704, explicit `drop` E0909, fns no fn value may name E0807, and lock ranks E1405 E1406,
 # `spawn` placement E0801 E0808, `static mut` packages E0809, `Sync` statics E0417, and the
 # derived-trait bounds of steps E1407 E1410 (E0910 in part: S1_E0910, E0901 in part: S1_E0901))
 # and the shapes of other
@@ -24,11 +24,10 @@
 #
 #
 # Stage0 raises some of those codes in other stages too (a trait expected: E0101; a field
-# given twice in a struct literal: E0105; a private field or column: E0106; a view argument for a
-# param without `view`: E0414 outside its `drop` case). The shapes with a message of their
-# own (LATER) are cut from stage0's lines; a private field or method reached by a value has
-# E0106's plain message, so the E0106 lines of stage1 need only be among stage0's. The member
-# lookups (E0208, E0908) stage1 reports where it decides them (a field, element, method, or
+# given twice in a struct literal: E0105; a private field or column: E0106). The shapes with a
+# message of their own (LATER) are cut from stage0's lines; a private field or method reached by a
+# value has E0106's plain message, so the E0106 lines of stage1 need only be among stage0's. The
+# member lookups (E0208, E0908) stage1 reports where it decides them (a field, element, method, or
 # type-relative step; a struct literal's field name; a pattern's field or path step; a field
 # step of an f-string hole), not elsewhere (a struct literal's missing field, an f-string hole's
 # `Display`, a `for` source's `next`, a step
@@ -189,7 +188,9 @@
 # reject it by a code stage1 does not word there), stage1's diagnostics are a part of stage0's
 # whatever else it printed: it refuses the program (exit 2, INH_LINE after its diagnostics). Where
 # stage0 exits 1 that refusal is the right answer and is counted: at most INH_REFUSED_MAX such
-# roots; its diagnostics are compared as on any other root. Anywhere else it fails.
+# roots; its diagnostics are compared as on any other root. Anywhere else it fails. A body whose
+# error stage1 does not word is refused by the type checker instead (BODY_LINE) and is counted
+# with them.
 #
 # A call graph that cuts an instance at stage0's own limit of instances of one generic on a
 # chain (stage1 `callgraph` `CHAIN_LIMIT`) has no answer either: stage1 refuses (exit 2,
@@ -223,15 +224,15 @@ export STAVE_STD_DIR="$ROOT"
 # type form is in S1_E0005T.
 TYPES_EXACT_MIN=1284
 TYPES_UNKNOWN_PPM=3
-MIR_EXACT_MIN=1273
-MIR_UNKNOWN_PPM=4
+MIR_EXACT_MIN=1299
+MIR_UNKNOWN_PPM=3
 MIR_RUNS_UNKNOWN_PPM=0
-FLOW_EXACT_MIN=1287
-BORROW_EXACT_MIN=1291
+FLOW_EXACT_MIN=1308
+BORROW_EXACT_MIN=1312
 LIR_UNMATCHED_PPM=0
-LIR_EQUAL_MIN=85307
+LIR_EQUAL_MIN=85461
 LIR_A64_UNMATCHED_PPM=0
-LIR_A64_EQUAL_MIN=9709
+LIR_A64_EQUAL_MIN=9863
 # The roots stage0's lowering refuses and stage1 does not refuse yet.
 LIR_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/lir-gate/refused-open.txt" | tr '\n' ' ')"
 # The reasons whose forms are done (awk ends every name with a line end, whatever the files' last
@@ -240,21 +241,22 @@ LIR_DONE="$(awk '!/^#/' "$ROOT"/tools/ci-step/lir-gate/forms-*.txt | tr '\n' ' '
 REC_MATCH_MIN=44
 REC_REFUSED_MAX=7
 SHIFT_MATCH_MIN=6
-MEMBER_MATCH_MIN=93
+MEMBER_MATCH_MIN=103
 E0702_MATCH_MIN=38
 E0904_MATCH_MIN=71
 E0005T_MATCH_MIN=14
 STATS_EXACT_MIN=8
-EFFECTS_EXACT_MIN=1202
+EFFECTS_EXACT_MIN=1235
 # The roots whose effect report or exit status differs from stage0's where stage1's check is
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
 WCALL_REFUSED_MAX=1
-WCALL_LINE='stage1: `lower` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved'
-LIMIT_REFUSED_MAX=3
-INH_REFUSED_MAX=12
+WCALL_LINE='stage1: `typeck` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved'
+LIMIT_REFUSED_MAX=0
+INH_REFUSED_MAX=10
 INH_LINE="stage1: \`inherited\` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic"
-LIMIT_LINE="stage1: \`lower\` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits"
+BODY_LINE='stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic'
+LIMIT_LINE="stage1: \`typeck\` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits"
 EFFECTS_REFUSED_MAX=42
 E0910_MATCH_MIN=6
 E0901_MATCH_MIN=31
@@ -269,17 +271,18 @@ S1_E0901='^\{"kind":"diagnostic","code":"E0901"'
 e0904_some() {
   { grep -E '^\{"kind":"diagnostic","code":"E0904","severity":"error"' "$1" || true; } | { grep -vF '"case":"size",' || true; }
 }
-S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0108|E0201|E0202|E0203|E0204|E0206|E0207|E0209|E0210|E0211|E0212|E0213|E0214|E0215|E0216|E0217|E0218|E0219|E0300|E0301|E0302|E0410|E0412|E0413|E0414|E0415|E0416|E0417|E0418|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0601|E0602|E0603|E0604|E0605|E0607|E0608|E0609|E0700|E0701|E0703|E0704|E0705|E0706|E0707|E0708|E0709|E0718|E0801|E0802|E0803|E0804|E0805|E0806|E0808|E0809|E0810|E0811|E0812|E0813|E0903|E0905|E0906|E0907|E0909|E1002|E1003|E1203|E1401|E1403|E1404|E1405|E1406|E1407|E1408|E1410'
+S1_CODES='E0001|E0002|E0003|E0004|E0006|E0011|E0012|E0013|E0014|E0015|E0016|E0017|E0018|E0019|E0020|E0021|E0022|E0023|E0024|E0025|E0026|E0027|E0028|E0029|E0030|E0101|E0102|E0103|E0104|E0105|E0106|E0107|E0108|E0201|E0202|E0203|E0204|E0206|E0207|E0209|E0210|E0211|E0212|E0213|E0214|E0215|E0216|E0217|E0218|E0219|E0300|E0301|E0302|E0410|E0412|E0413|E0414|E0415|E0416|E0417|E0418|E0419|E0420|E0421|E0422|E0423|E0501|E0502|E0503|E0504|E0505|E0510|E0512|E0513|E0514|E0515|E0520|E0521|E0601|E0602|E0603|E0604|E0605|E0606|E0607|E0608|E0609|E0700|E0701|E0703|E0704|E0705|E0706|E0707|E0708|E0709|E0718|E0801|E0802|E0803|E0804|E0805|E0806|E0807|E0808|E0809|E0810|E0811|E0812|E0813|E0903|E0905|E0906|E0907|E0909|E1002|E1003|E1203|E1401|E1403|E1404|E1405|E1406|E1407|E1408|E1410'
 # Deferred cut of E0300 / E0301: stage1 does not decide a match or a `let` / `for` pattern under a
 # value of unknown type; it reports neither there.
 # Shapes of codes outside S1_CODES that stage1 has (E0208's pattern that leaves fields out; its
 # plain shape, shared with member lookups, is kept where stage1 has the same line, below; E0606's
-# cases `power` and `max`, a slice alignment out of range, not an aligned access; E0902's case
-# `types`, the type budget, decided by the walk over the declarations' types; E0904's case `size`,
+# cases `power` and `max`, a slice alignment out of range, not an aligned access; E0902: case
+# `types`, the type budget, decided by the walk over the declarations' types, the plain shape, the
+# instantiation depth check, and case `graph`, the call graph's first cut; E0904's case `size`,
 # compile-time data past 64 MiB; E0911's plain shape, a concrete type query without a layout).
-S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment |"code":"E0902".*"message":"type instance limit |"code":"E0904".*"message":"compile-time data of type |"code":"E0911".*"message":"`[^"]*` has no layout for '
+S1_SHAPES='"code":"E0208".*"message":"a pattern of `|"code":"E0606".*"message":"slice alignment |"code":"E0902".*"message":"(type instance limit|instantiation depth limit \(64\) exceeded|call graph limit exceeded) |"code":"E0904".*"message":"compile-time data of type |"code":"E0911".*"message":"`[^"]*` has no layout for '
 # Messages of the shapes of those codes that later stages raise.
-LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"|"code":"E0106".*"message":"column `|"code":"E0414".*"message":"[^"]*is a view, (but|and) '
+LATER='"code":"E0101".*"message":"[^"]*` is not a trait"|"code":"E0105".*"message":"field `[^"]*` of `[^"]*` is given twice in one struct literal"'
 
 # types_keyed DIR: compares DIR/0/types.txt and DIR/1/types.txt by key (above); writes
 # DIR/types.count (`LINES UNKNOWN EXACT`) and, on a difference, DIR/types.diff (its first line).
@@ -963,7 +966,7 @@ effects_report() {
   "$S1" effects "$3" >"$1/eff.o1" 2>"$1/eff.e1" || fx1=$?
   sed 's/^stage1:/stave:/' "$1/eff.e1" > "$1/eff.e1n"
   fxref=0
-  if [ ! -s "$1/eff.o1" ] && grep -qE '^stage1: (not implemented|`lower` is not implemented yet for this program:)' "$1/eff.e1"; then fxref=1; fi
+  if [ ! -s "$1/eff.o1" ] && grep -qE '^stage1: `[a-z]+` is not implemented yet for this program:' "$1/eff.e1"; then fxref=1; fi
   if [ "$fx0" = "$fx1" ] && cmp -s "$1/eff.o0" "$1/eff.o1" && cmp -s "$1/eff.e0" "$1/eff.e1n"; then
     echo "1 1 0" > "$1/eff.count"
   else
@@ -1052,7 +1055,7 @@ if [ "${1:-}" = "--one" ]; then
   limit=0
   if graph_refused "$d" "$s0" "$s1" "$LIMIT_LINE" && [ "$(grep -o '"code":"E[0-9]*","severity":"error"' "$d/0/diags.txt" 2>/dev/null | sort -u)" = '"code":"E0902","severity":"error"' ]; then limit=1; fi
   inh=0
-  if graph_refused "$d" "$s0" "$s1" "$INH_LINE"; then inh=1; : > "$d/inh.refused"; fi
+  if graph_refused "$d" "$s0" "$s1" "$INH_LINE" || graph_refused "$d" "$s0" "$s1" "$BODY_LINE"; then inh=1; : > "$d/inh.refused"; fi
   if [ "$s0" -gt 2 ] || { [ "$s0" = 2 ] && [ "$refused" = 0 ] && [ "$cg_refused" = 0 ]; }; then
     echo "FAIL stage0 exit $s0: $root $* ($(head -c 200 "$d/stage0.err"))"
   elif [ "$s1" -gt 1 ] && [ "$rec_refused" = 0 ] && [ "$wcall" = 0 ] && [ "$limit" = 0 ] && [ "$inh" = 0 ] && { [ "$refused" = 0 ] || [ "$s1" != "$s0" ]; }; then

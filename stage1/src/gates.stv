@@ -28,6 +28,7 @@
 // without `needs(...)`, and in generic instances); the E0702 of an f-string hole naming a vector
 // type.
 import ast;
+import body_marks;
 import consteval;
 import decls;
 import diag;
@@ -323,18 +324,9 @@ fn mark_bodies(g: &Gate, c: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decl
         let x = g.at_fn.as_slice()[i] as usize;
         let k = ds.kind.as_slice()[x];
         if (k != decls.DK_FN && k != decls.DK_METHOD) || !typeck.is_body(sg, ds, tree, x, x86) { continue; }
-        let base = tree.item_node.as_slice()[ds.item.as_slice()[x] as usize] as usize;
-        let r = base + ds.node.as_slice()[x] as usize;
-        let tok = g.at_tok.as_slice()[i];
-        let ks = tree.kids.row(r);
-        for j in 0..ks.len() {
-            let q = base + ks[j] as usize;
-            let qk = tree.kind.as_slice()[q];
-            if qk != K_BLOCK && qk != K_REQUIRES && qk != K_ENSURES { continue; }
-            if tree.tok.as_slice()[q] <= tok && tok < tree.tok_end.as_slice()[q] {
-                let o = c.fx.body.as_slice()[x];
-                c.fx.body.as_mut_slice()[x] = o | tc_facts.B_ERROR;
-            }
+        if body_marks.in_body(tree, ds, x, g.at_tok.as_slice()[i]) {
+            let o = c.fx.body.as_slice()[x];
+            c.fx.body.as_mut_slice()[x] = o | tc_facts.B_ERROR;
         }
     }
 }

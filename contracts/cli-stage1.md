@@ -5,7 +5,7 @@
 | `--compiler auto\|cpu\|gpu` | `auto` (default): stage1 if a usable GPU and a matching stage1 image exist, otherwise stage0. `gpu` without a usable GPU → E1302, exit 1. `cpu` always runs stage0 |
 | `--dump=STAGE,...` `--dump-dir DIR` | Stage dumps ([stage-gates.md](stage-gates.md)), implemented identically by both compilers |
 | `stave daemon status\|stop\|evict [PKG_DIR]` | Show or stop the resident stage1 daemon, or drop its sessions for one package root ([resident-protocol.md](resident-protocol.md)). Run `stave daemon stop` before GPU benchmarks: an idle daemon still holds device memory |
-| `--timings` | Adds `compiler: gpu (stage1, <device>)` or `compiler: cpu (stage0)`, and per stage `ms`, `items`, `rounds`, `fallbacks`. Fallbacks are the number of times a stage left its parallel path for a slower one, always on the device (dense lexer rerun, chunk-local error re-parse, forward-backward SCC, warp worklist, match-task split) |
+| `--timings` | Adds `compiler: gpu (stage1, <device>)`, `compiler: cpu (stage0)`, or `compiler: cpu (stage1)` (the stage1 binary run directly), and per stage `ms`, `items`, `rounds`, `fallbacks`. Fallbacks are the number of times a stage left its parallel path for a slower one, always on the device (dense lexer rerun, chunk-local error re-parse, forward-backward SCC, warp worklist, match-task split) |
 
 **`stage1 ir check|fmt|elide FILE`** (the stage1 binary's IR text verbs, run directly; `stave ir`
 stays stage0's): load FILE as `stave ir` does ([checked-ir.md](checked-ir.md) "Loading" steps 1–5:
@@ -54,7 +54,8 @@ the `loops:` summary line (`--json`: `{"summary":true,...}`), with the same form
 lane-check reasons, `call` details, indexed `sources`, and `folds`. `-h`/`--help` prints a usage
 line and exits 0; messages start `stage1:` where stage0's start `stave:`; error diagnostics go to
 stderr (in `--json` or human form) with nothing on stdout and exit 1; bad arguments, missing or
-invalid root/library paths, or an unsupported signature const form exit 2; internal errors exit 3.
+invalid root/library paths exit 2, and an unsupported signature const form is refused (the
+`sigs` refusal of `stage1 build`, exit 2); internal errors exit 3.
 
 **`stage1 effects [PKG_DIR] [--json]`** (the stage1 binary's effect report, run directly; `stave
 effects` stays stage0's): [cli.md](cli.md) `stave effects`, byte for byte. The program is checked
@@ -66,12 +67,13 @@ call graph specializes on fn values once), order, text, and JSON form. `--compil
 is read as for stage0 and changes nothing. With error diagnostics before the effect pass they go
 to stderr and stdout stays empty (exit 1); deny-clause violations (E1401, E1403) and later errors
 follow the report on stderr (exit 1). A report stage1 cannot give (a call graph that is not whole:
-a user generic type, impl, or method, ...) is refused: nothing on stdout, `` stage1: `lower` is not implemented yet
-for this program: REASON `` on stderr after any error diagnostics, exit 2, or exit 1 when there are errors. A run whose
+a user generic type, impl, or method, ...) is refused: nothing on stdout, `` stage1: `effects` is not implemented yet
+for this program: REASON `` on stderr after any error diagnostics, exit 2 with or without errors. A run whose
 diagnostics may be short of stage0's (a call cycle stage0 may reject that the recursion checks do
-not word, a call whose callee it does not resolve, a graph cut, ...) is refused as `stage1
-build|check` refuses it: its first reason's line after any error diagnostics, exit 2 with or
-without errors. A possibly missing warning (E1411) is such a reason only next to an error: like
+not word, a call whose callee it does not resolve, a graph cut, ...) or that `stage1 check`
+refuses (a body error without its diagnostic, a body MIR building cannot judge, a module the IR
+verifier rejects) is refused as `stage1 build|check` refuses it: the same line after any error
+diagnostics, exit 2 with or without errors. A possibly missing warning (E1411) is such a reason only next to an error: like
 stage0's, `effects` prints warnings only then. A refused run (exit 2 or 3) prints no report on
 stdout, whatever the reason. Bad arguments, a missing or invalid root or library path,
 and a program stage1 cannot check yet exit 2; messages start `stage1:` where stage0's start
@@ -87,7 +89,22 @@ classes), and collects re-declared `const`s and `const` aliases (`stage1/src/dup
 `--baseline FILE`, and `--write-baseline FILE` exclude each other; `-h`/`--help` prints a usage
 line; messages use the `stage1:` prefix as `stage1 fmt` does; exit codes are 0 ok / baseline
 written, 1 compile diagnostics or new duplicates not in `FILE`, 2 bad command line / I/O /
-unsupported target or construct, 3 internal compiler error.
+unsupported target, 2 a refusal (an unsupported signature const form or a program the lowering
+does not take: one refusal line, as `stage1 build` names the stage), 3 internal compiler error.
+
+**`stage1 explain EXXXX [--json]`** (the stage1 binary's registry lookup, run directly; `stave
+explain` stays stage0's): [cli.md](cli.md) `stave explain`, byte for byte, for every code of the
+registry (live and retired), in both forms. It reads no package and needs no library; the text is
+built from the tables of `generated/diag_templates` (the rule and area of each code included). The
+command line is stage0's for `explain`: `--json` and `--compiler auto|cpu|gpu` (read, changes
+nothing) are the only flags, `-h`/`--help` prints stage0's usage text on stdout and exits 0, a
+missing, malformed (not `E` and four digits, so also lower case), or extra code, an unknown or
+other flag, a repeated flag, and `--` are exit 2 with stage0's message. A well-formed code the
+registry does not hold is exit 2, `stage1: `EXXXX` is not a registered diagnostic code` on stderr.
+Messages start `stage1:` where stage0's start `stave:`; an argument that is not UTF-8 is exit 2
+(`argument N is not valid UTF-8`, N its position). The explain gate (`tools/ci-step/run.sh
+stage1-explain-gate`) holds stdout, stderr (`stage1:` read as `stave:`), and exit status to
+stage0's over every code of the registry in both forms, and over the negative command lines.
 
 **`stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
 [--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer, run directly; `stave ir opt` stays
@@ -163,14 +180,16 @@ IR verifier rejects its lowered module fails, and the count of other exit-2 jobs
 also runs the roots stage0 rejects that stage1 accepts or does not lower
 (`be-gate/emit-rejects.txt`, capped) and fails when a root's set of statuses other than 1 changes.
 
-**`stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json]`**
+**`stage1 build|check [PATH] [--release] [-o OUT] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human|json] [--timings]`**
 (the stage1 binary's package and single-file compiler drivers, run directly; `PATH` defaults to
 `.`): runs package/source discovery (reading `$STAVE_STD_DIR` or adjacent `std/` and `runtime/`),
 lexing, item cutting, parsing, name resolution, signatures, kinds, type checking, MIR building,
 borrow checking, call graph + recursion checks, `E0108` (`no_main` for non-library `build` roots
 with no prior errors, checked before unchecked body refusals), selective
 effects lowering + checks (`diag_effects`; a call graph with a call whose callee it does not
-resolve gives no answer for them nor for the recursion checks: exit 2, a `lower` refusal). The recursion checks decide once whether stage0 may report E1402 / E1409 that they
+resolve gives no answer for them nor for the recursion checks: exit 2, a `typeck` refusal; a graph
+cut at stage0's instantiation limits, a `typeck` refusal, at stage1's own node budget, a `callgraph`
+refusal). The recursion checks decide once whether stage0 may report E1402 / E1409 that they
 do not word: a call cycle with an unmarked fn, closure, or `spawn` body they give no diagnostic
 for. Where stage0 surely reports one (a decided cycle, or one holding a closure, a `spawn` body,
 or a user fn not marked `rec fn`) no effect or contract code is reported and the rank check does
@@ -182,8 +201,8 @@ and the recursion checks do not word it, the program is refused too (exit 2, `` 
 cycle, without its warning ``). On x86 targets, where the inherited-feature check (E0704 cases
 `inherited` and `drops`) refuses a caller (stage0 may reject it by a code stage1 does not word
 there), the run's diagnostics may be short of stage0's: the program is refused whatever else was
-printed, exit 2 on `check` and `build`, the diagnostics stage1 has, then one refusal line for the
-first reason found (a contract clause whose E0211 answer is not decided, `` stage1: `typeck` is not
+printed, exit 2 on every command, the diagnostics stage1 has, then one refusal line, for the
+reason naming the earliest stage (below; a tie to the first found) (a contract clause whose E0211 answer is not decided, `` stage1: `typeck` is not
 implemented yet for this program: a contract clause stage0 may reject, without its diagnostic ``;
 a recursion message not worded, an effects pass with no answer, a lock-rank
 note at a site not known, an unresolved call, a cut graph, this check: `` stage1: `inherited`
@@ -191,17 +210,21 @@ is not implemented yet for this program: a call whose instance's features stage0
 without its diagnostic ``, then the E1411 warning not worded). Lock-rank checks (`ranks`) run
 before full lowering
 (`lw.lower_mode`, omitting unreachable `own` roots under `--release`) so semantic errors always win
-over unsupported lowering refusals. Any body ending in `mir.S_INTERNAL` exits 3 unconditionally;
-without prior user errors, `mir.S_UNSUPPORTED` (on `check` or `build`) or `mir.S_UNKNOWN` (on
-`build`) or unevaluable signature const-eval (`!sigs_ok`) exits 2. A body the type checker
-marked bad without a diagnostic (a code stage1 does not report yet) is not lowered: `check`
-reports the diagnostics it has and suppresses `lir`, `ir`, `opt`; `build` exits 2. `--dump` writes requested stages
+over unsupported lowering refusals. Any body ending in `mir.S_INTERNAL` exits 3 unconditionally.
+Without error diagnostics other than E0108 (which stage0 says only after a complete check), on
+`check` and `build` alike, `mir.S_UNSUPPORTED` (`borrowck`), `mir.S_UNKNOWN` (`mir`), unevaluable
+signature const-eval (`!sigs_ok`, `sigs`), and a body the type checker marked bad without a
+diagnostic (a code stage1 does not report yet, `typeck`; not lowered: `lir`, `ir`, `opt`
+suppressed) exit 2; with other errors the command line exits 1 on them (a body stage0 leaves silent,
+a user of an item dropped for a syntax error, looks the same). A lowering refusal names the stage
+of its reason: a body or layout marked bad (`error ...`) `typeck`, a body without MIR (`mir ...`)
+`mir`, any other `lower`. A refusal line is always exit 2, also after errors. `--dump` writes requested stages
 (`tokens`, `items`, `ast`, `strings`, `names`, `sigs`, `kinds`, `types`, `mir`, `flow`, `borrow`,
 `lir`, `ir`, `opt` with `--release`, `diags`) after emitting rendered diagnostics; `ir` and `opt`
 omit the `stack` section, unavailable/suppressed files are removed, and an unsuppressed unrun stage
 reports exit 2. `check` dumping no stage past `lir` stops at canonical `lowered` IR. For
 `build` (and `check` dumping `ir` or `opt`): verifies `lowered` IR (a module the verifier
-rejects is refused, not built: exit 2, `` stage1: `lower` is not implemented yet
+rejects is refused, not built: exit 2, `` stage1: `typeck` is not implemented yet
 for this program: IR verifier: MSG ``), promotes via proven-check removal
 (`bfindings.remove_proven_checks` with `whole = true`, updating `fn_nodes` for `@<inst>.u` clones
 and canonical order), verifies `checked` IR, runs full `--release` passes + post-opt bounds audit
@@ -212,7 +235,7 @@ and canonical order), verifies `checked` IR, runs full `--release` passes + post
 `.stv` file). `build` refuses `kind = "lib"` packages, C-linking / called `extern "C"` imports, and
 invalid default output names without `-o` (exit 2); `check` skips codegen and allows `aarch64-*`
 targets and libraries, rejecting `-o` (exit 2). stage0's other `build` flags (`--features`,
-`--compiler`, `--timings`, `--cache`, `--alloc-check`, and `--watch` for `build`) are a usage
+`--compiler`, `--cache`, `--alloc-check`, and `--watch` for `build`) are a usage
 error naming `stave build` / `stave check` (exit 2); any other flag is an `unknown or unsupported
 flag`. CLI accepts a trailing bare `--` (while `-- ARGS`
 remains exit 2), prints `run \`stage1 --help\` for usage` on usage errors, and uses exit codes:
@@ -222,6 +245,32 @@ backend/link failure). The self-host gate `tools/ci-step/run.sh stage1-selfhost-
 `stage1_0` -> `stage1_1` -> `stage1_2` in both debug and `--release` modes (`timeout 1800`) and
 requires byte identity `cmp -s stage1_1 stage1_2`, matching stage0 dumps and runtime output plus
 matching `--release` `opt.txt` against `stage1 ir opt 0/ir.txt`.
+
+The post-opt bounds audit is the audit of checked-ir.md "Loading" step 5 on the module at level
+`opt`, which the full passes reach by inlining calls and substituting arguments for params: the
+call summaries and `&` param fields its facts read may be gone there. At level `opt` only it also
+accepts, each from the body alone: a `get` / `set` index constant at or past the array length (it
+traps `Bounds` where it stands, opt-passes.md P4); a loop bound (`cbr (lt k n)`) whose index is a
+`u64` constant `k` and `n` a slice's length; an index that is an int `load` read again, when an
+earlier `load` of the same address dominates it and no op on any path between may write memory
+(the address a field path, through no `UnsafeCell`, from a `slot` or a `&T` param; like the field
+facts of a `&T` param, this assumes no other thread writes there meanwhile: such a write, which
+only `unsafe` code can make, is a data race and outside the proof); and an index that is a block param plus
+a constant, when the length is fixed above the block and every edge into it passes an argument
+that plus that constant the facts prove below the length at the end of the edge's source.
+
+`build` and `check` print stage0's summary on stderr after the diagnostics, in stage0's order, also
+when the run found errors: with `--timings` the timings text (`compiler: cpu (stage1)`, one line
+per stage that ran, `total`; with `--diagnostics json` one `{"kind":"timings",...}` line instead,
+with `"compiler":"cpu (stage1)"`), then the `emulated:` lines, the `stack:` lines of a build that
+produced an executable, and `compiled on CPU (stage1) in <n> ms`; with `--diagnostics json` only
+the JSON timings line. The `emulated:` and `stack:` lines are stage0's for the same program and
+target. The stages are stage0's, in this order: `read lex items parse intern resolve typeck
+borrowck`, and for a build or a `check` that lowers (`--dump=lir|ir|opt`) `lower`; for a build
+`codegen link`. A stage is printed only if it ran: `lower` times the lowering, `codegen` the
+emission, `link` the stack tables and the link; `borrowck` has the bodies the type checker found
+no error in, or, where a body's error state is not decided, the bodies the checker visits. `rounds`
+and `fallbacks` are left out (this binary has no parallel rounds).
 
 **`stage1 run [PATH [ARGS...]] [--release] [--target T] [--diagnostics human|json] [-- ARGS...]`**
 (the stage1 binary's build-and-run, run directly; `stave run` stays stage0's): builds PATH as
@@ -257,19 +306,35 @@ everything stage0's verdict rests on, and `not run` only for a gap of stage1 its
 diagnostic (`typeck`) or one MIR building cannot judge (`mir`). A body marked bad with no error
 diagnostic in its source is a `typeck` gap whatever other errors the run has (a body stage0
 leaves silent for using an item dropped for a syntax error or a failed import looks the same to
-stage1, and counts too). Every refusal reason (`recursion`, `typeck`, `sigs`, `borrowck`, `mir`,
-`lower`) is checked before the errors exit: the runner's build or check refuses even with errors
-(its diagnostics still observed), where the command line exits 1 unless the run's diagnostics
-may be short of stage0's (refused on every command, above). A build stage1
+stage1, and counts too). So is a `const` or `static` marked bad that reaches, through the names
+its item and the items it reaches use, another declaration that failed (marked bad, or a const,
+static, type alias, or field whose type has an error): its mark may stand for that one's error,
+which no diagnostic in its own source words. Every refusal reason is checked before the errors exit:
+the runner's build or check refuses even with errors (its diagnostics still observed), where the
+command line exits 1 on errors other than E0108 unless the run's diagnostics may be short of
+stage0's (refused on every command, above); of several reasons every command says the one naming
+the earliest stage; on a tie a `typeck`, `sigs`, `borrowck`, or `mir`
+reason of a body or signature before the reasons of the run's diagnostics being short (above),
+those before a `lower` refusal of the run, each list in the order found. An `inherited` reason said beside a `mir` or `borrowck` reason (a body the
+borrow checker did not judge) is said as `typeck`, its reason kept. The stages a refusal names
+are a closed list, in rank order: `resolve`; `sigs`, `typeck`, `recursion`, `inherited`,
+`callgraph` (rank of `typeck`); `borrowck`, `mir` (rank of `borrowck`); `effects`, `lower`,
+`codegen`, `link` (rank of `lower`). A line of the refusal form naming any other stage is no
+refusal: it is judged as every other exit 2. A build stage1
 refuses, whose last line is `` stage1: `<stage>` is not implemented yet for this program: ... ``
 (exit 2: a stage stage1 lacks for this program, where stage0 goes on), stopped before that stage,
-and fails only where the failure is certain, with stage0's `(stopped before ...)` line: a
+and fails only where the failure is certain, with the line `` (stopped before `<stage>`, not
+implemented yet) ``, which adds stage0's `; these codes are final` when a final code is missing: a
 diagnostic stage1 printed that the test does not expect is `unexpected:` at any stage (stage1
 prints none stage0 does not, and the refused stage only adds codes); an expected one stage1 did
 not print is `missing:` only for a code of a stage before it (stage0's code-to-stage table, at
-most through `borrowck`: final, as in stage0's rule for its own refused builds). Otherwise the
-test is `not run ...: needs <stage> (not implemented yet)`, never passed, even a negative test
-whose every annotated code is final. Every other exit 2 is a failure, judged
+most through `borrowck`: final, as in stage0's rule for its own refused builds; under
+`inherited`, which runs after borrowck, borrowck's codes are final too). Otherwise the test is
+`not run ...: needs <stage> (not implemented yet)`, never passed, even a negative test whose
+every annotated code is final. Either result then has one indented `missing, not final:
+<severity> <code> at <file>:<line>` line per expected diagnostic not final that stage1 did not
+print (in key order), and last the refusal's reason, `compiler: <message>`. Every other exit 2 is
+a failure, judged
 as stage0 judges a compiler exit 2 (`compiler: <message>`, `compiler exit 2, expected N`); a
 library root has no `fn main` there, as in stage0's test pipeline. For a target stage1 builds no
 code for, all that stage1 can run runs first: an AArch64 `TARGET` test is checked and built as any
@@ -305,14 +370,15 @@ whose summary line or exit status differs, must be listed, with stage1's, in
 `tools/ci-step/stage1-corpus-known.txt`, and every listed one must still differ; the list only
 shrinks (`STAVE_BLESS=1` rewrites it, never past its `cap`, which it must have).
 
-**Commands that stage1 does not run**: `stave unsafe-report`, `stave lowering`, and `stave explain` always
-run in stage0, whatever `--compiler` says. They compile no program and print no summary line.
+**Commands that stage1 does not provide**: `stave unsafe-report`, `stave lowering`, and `stave daemon`
+always run in stage0, whatever `--compiler` says. They compile no program and print no summary line.
 `stave fix` checks in stage0 too (its rounds check edits that are not written yet); it takes no
 `--compiler` and prints no summary line. So does `stave run --interp` (the interpreter runs a
 module with the borrow side table, which stage0 lowers).
 
 **Summary line** (always printed by a compiling command, except under `--diagnostics json`):
 - `compiled on GPU (stage1, NVIDIA RTX A6000) in 412 ms`
+- `compiled on CPU (stage1) in 412 ms`: the stage1 binary run directly (`stage1 build`, `stage1 check`)
 - `compiled on CPU (no usable GPU: <reason>)`, where `<reason>` is one of `stage1 image missing`,
   `no NVIDIA driver`, `no device`, `compute capability 7.5 < 8.6`, `daemon not reachable`, or
   `out of device memory`

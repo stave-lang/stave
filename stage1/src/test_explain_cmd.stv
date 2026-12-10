@@ -1,0 +1,130 @@
+// Tests of `explain_cmd`: stage0's argument checks and its text and JSON forms of a registry entry.
+import explain_cmd;
+import test_kit;
+import test_loops;
+import text;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn rejects(xs: &[&str], part: &str) {
+    let a = test_loops.vec_strs(xs);
+    let mut code = string.String.new();
+    let mut json = false;
+    match explain_cmd.parse_explain_args(a.as_slice(), &mut code, &mut json) {
+        Result.Ok(_) => { debug.assert(false, part); }
+        Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), part), part); }
+    }
+}
+
+fn starts(b: &[u8], p: &str) -> bool {
+    return text.starts_with(b, mem.str_bytes(p));
+}
+
+fn shown(code: &str, as_json: bool) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let c = string.String.from_str(code);
+    debug.assert(explain_cmd.render(c.as_bytes(), as_json, &mut out), code);
+    return out;
+}
+
+test fn the_code_and_json_flag_are_read() {
+    let a = test_loops.vec_strs(&["E0201", "--json", "--compiler", "gpu"]);
+    let mut code = string.String.new();
+    let mut json = false;
+    match explain_cmd.parse_explain_args(a.as_slice(), &mut code, &mut json) {
+        Result.Ok(help) => { debug.assert(!help, "no help"); }
+        Result.Err(_) => { debug.assert(false, "parses"); }
+    }
+    debug.assert(text.eq_str(code.as_bytes(), "E0201") && json, "code and flag");
+}
+
+test fn help_stops_the_scan_where_stage0_stops() {
+    let a = test_loops.vec_strs(&["-h"]);
+    let mut code = string.String.new();
+    let mut json = false;
+    match explain_cmd.parse_explain_args(a.as_slice(), &mut code, &mut json) {
+        Result.Ok(help) => { debug.assert(help, "help"); }
+        Result.Err(_) => { debug.assert(false, "-h is not an error"); }
+    }
+    rejects(&["--bogus", "--help"], "unknown flag `--bogus`");
+}
+
+test fn argument_errors_are_stage0_s() {
+    let none: [&str; 0] = [];
+    rejects(&none, "needs a diagnostic code EXXXX");
+    rejects(&["--json"], "needs a diagnostic code EXXXX");
+    rejects(&["E201"], "`E201` is not a diagnostic code EXXXX");
+    rejects(&["e0201"], "`e0201` is not a diagnostic code EXXXX");
+    rejects(&["E02011"], "is not a diagnostic code EXXXX");
+    rejects(&["E0201", "E0202"], "unexpected argument `E0202`");
+    rejects(&["E0201", "E0202", "E0203"], "unexpected argument `E0202`");
+    rejects(&["E0201", "--check"], "`stave explain` does not take --check");
+    rejects(&["E0201", "--help=1"], "`stave explain` does not take --help");
+    rejects(&["E0201", "-x"], "unknown flag `-x`");
+    rejects(&["E0201", "--"], "`--` is only accepted by `stave run`, not `stave explain`");
+    rejects(&["E0201", "--json", "--json"], "--json given twice");
+    rejects(&["E0201", "--json=1"], "--json takes no value");
+    rejects(&["E0201", "--compiler"], "--compiler needs a value");
+    rejects(&["E0201", "--compiler="], "--compiler needs a non-empty value");
+    rejects(&["E0201", "--compiler", "x"], "--compiler takes auto, cpu, or gpu, not `x`");
+    rejects(&["E0201", "--compiler=cpu", "--compiler", "gpu"], "--compiler given twice");
+    rejects(&["--json", "-"], "`-` is not a diagnostic code EXXXX");
+}
+
+test fn a_code_with_cases_prints_its_shapes() {
+    let out = shown("E0210", false);
+    let b = out.as_slice();
+    debug.assert(starts(b, "E0210: error (types)\nrule: "), "head");
+    debug.assert(test_kit.has(b, "\nhole <type>: type\n"), "hole");
+    debug.assert(test_kit.has(b, "\nbase shape\n  message: unused value of type `<type>`\n"), "base");
+    debug.assert(test_kit.has(b, "\n  fix (exact): "), "fix");
+    debug.assert(test_kit.has(b, "\n  edit at start: \"let _ = \"\n"), "edit");
+    debug.assert(test_kit.has(b, "\ncase result\n"), "case");
+}
+
+test fn a_text_literal_hole_lists_its_choices() {
+    let out = shown("E0201", false);
+    debug.assert(test_kit.has(out.as_slice(), "\nhole <cast>: text-literal, one of \"as%\", \"as|\", \"as~\"\n"), "choices");
+}
+
+test fn a_retired_code_prints_its_rule_only() {
+    let out = shown("E0411", false);
+    debug.assert(starts(out.as_slice(), "E0411: retired\nrule: retired: "), "retired");
+    debug.assert(out.as_slice()[out.len() - 1] == 10, "one line end");
+    let j = shown("E0411", true);
+    debug.assert(starts(j.as_slice(), "{\"code\":\"E0411\",\"retired\":true,\"rule\":\"retired: "), "json");
+    debug.assert(!test_kit.has(j.as_slice(), "\"shapes\""), "no shapes");
+}
+
+test fn json_is_one_line_with_the_registry_templates() {
+    let j = shown("E0201", true);
+    let b = j.as_slice();
+    debug.assert(starts(b, "{\"code\":\"E0201\",\"retired\":false,\"rule\":\""), "head");
+    debug.assert(test_kit.has(b, ",\"severity\":\"error\",\"area\":\"types\",\"located\":true,\"holes\":[{\"name\":\"callee\",\"kind\":\"path\",\"choices\":[]},{\"name\":\"cast\",\"kind\":\"text-literal\",\"choices\":[\"as%\",\"as|\",\"as~\"]}"), "holes");
+    debug.assert(test_kit.has(b, "\"message\":\"mismatched types: expected `{expected}`, found `{found}`\""), "braces kept");
+    debug.assert(test_kit.has(b, "\"fix\":{\"description\":"), "fix");
+    debug.assert(test_kit.has(b, "\"edits\":[{\"at\":\"primary\",\"replacement\":\"{operand} as {expected}\"}]"), "edit");
+    debug.assert(b[b.len() - 2] == 125 && b[b.len() - 1] == 10, "ends the object and the line");
+    let mut lines: usize = 0;
+    for i in 0..b.len() {
+        if b[i] == 10 { lines = lines + 1; }
+    }
+    debug.assert(lines == 1, "one line");
+}
+
+test fn an_unregistered_code_prints_nothing() {
+    let mut out = vec.Vec::<u8>.new();
+    debug.assert(!explain_cmd.render(mem.str_bytes("E9999"), false, &mut out), "not registered");
+    debug.assert(out.len() == 0, "untouched");
+}
+
+test fn usage_text_is_stage0_s() {
+    let mut u = vec.Vec::<u8>.new();
+    explain_cmd.usage_text(&mut u);
+    let b = u.as_slice();
+    debug.assert(starts(b, "usage: stave <command> [args]\n\ncommands:\n"), "head");
+    debug.assert(test_kit.has(b, "\n  explain EXXXX [--json]\n"), "explain line");
+    debug.assert(test_kit.has(b, "exit status: 0 ok, 1 diagnostics, 2 usage error, 3 internal compiler error (a bug)\n"), "tail");
+}

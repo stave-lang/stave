@@ -17,7 +17,8 @@ const LAYOUT: &str = "\
 // `X_OFF: [u32; N + 1]`; string j is the bytes X[X_OFF[j]] up to, not including, X[X_OFF[j + 1]].
 // The comment above each string's bytes shows its spelling.
 //   DIAG_*   one row per code. DIAG_SEVERITY: 0 error, 1 warning. A retired code has no holes
-//            and no shapes (its severity is a placeholder).
+//            and no shapes (its severity is a placeholder, its area is \"\"). DIAG_AREA: the area
+//            name; DIAG_RULE: the one-line rule text (`explain` prints both).
 //   HOLE_*   the declared holes of each code, by name. HOLE_KIND: 0 name, 1 path, 2 type,
 //            3 token-kinds, 4 int, 5 place, 6 source, 7 text-literal, 8 pattern. CHOICE_TEXT:
 //            the allowed values of a text-literal hole.
@@ -117,6 +118,8 @@ pub fn emit(reg: &Registry) -> String {
     let n = reg.entries.len();
     let mut code_text = Vec::with_capacity(n);
     let mut code_num = Vec::with_capacity(n);
+    let mut area = Vec::with_capacity(n);
+    let mut rule = Vec::with_capacity(n);
     let mut severity = Vec::with_capacity(n);
     let mut retired = Vec::with_capacity(n);
     let mut located = Vec::with_capacity(n);
@@ -139,6 +142,8 @@ pub fn emit(reg: &Registry) -> String {
             Severity::Warning => "1",
         };
         severity.push((sev.to_string(), c.clone()));
+        area.push((raw(&e.area), c.clone()));
+        rule.push((raw(&e.rule), c.clone()));
         retired.push((e.retired.to_string(), c.clone()));
         located.push((e.located.to_string(), c.clone()));
         hole_first.push((hole_name.len().to_string(), c.clone()));
@@ -196,6 +201,8 @@ pub fn emit(reg: &Registry) -> String {
     array(&mut o, "DIAG_LOCATED", "bool", &located);
     array(&mut o, "DIAG_HOLE_FIRST", "u32", &hole_first);
     array(&mut o, "DIAG_SHAPE_FIRST", "u32", &shape_first);
+    strings(&mut o, "DIAG_AREA", &area);
+    strings(&mut o, "DIAG_RULE", &rule);
     strings(&mut o, "HOLE_NAME", &hole_name);
     array(&mut o, "HOLE_KIND", "u8", &hole_kind);
     array(&mut o, "HOLE_CHOICE_FIRST", "u32", &choice_first);

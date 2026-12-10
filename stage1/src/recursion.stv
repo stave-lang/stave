@@ -556,7 +556,8 @@ fn surely_error(g: &callgraph.Graph, ds: &decls.Decls, ms: &[u32]) -> bool {
 }
 
 // The nodes that may start a message at the primary of another of their kind: pair(decl, node)
-// of each instance, pair(token, node) of each closure or `spawn` body of an instance, sorted.
+// of each fn node (an instance, or a copy specialized on fn values, shares its decl's sites),
+// pair(token, node) of each closure or `spawn` body, sorted.
 struct Rivals {
     inst: vec.Vec<u64>,
     clo: vec.Vec<u64>,
@@ -567,8 +568,8 @@ fn rivals(g: &callgraph.Graph) -> Rivals {
     let mut b = vec.Vec::<u64>.new();
     for v in 0..g.nodes() {
         let k = g.kind.as_slice()[v];
-        if k == callgraph.NK_FN && g.args(v as% u32).len() > 0 { a.push(search.pair(g.decl.as_slice()[v], v as% u32)); }
-        if k == callgraph.NK_CLOSURE && g.args(g.up.as_slice()[v]).len() > 0 { b.push(search.pair(g.tok.as_slice()[v], v as% u32)); }
+        if k == callgraph.NK_FN { a.push(search.pair(g.decl.as_slice()[v], v as% u32)); }
+        if k == callgraph.NK_CLOSURE { b.push(search.pair(g.tok.as_slice()[v], v as% u32)); }
     }
     return Rivals.{ inst: sorted(a.as_slice()), clo: sorted(b.as_slice()) };
 }
@@ -603,18 +604,16 @@ fn levels(g: &callgraph.Graph, cx: &Cx) -> vec.Vec<u32> {
 }
 
 // Whether the message of component c (`M_KNOWN`) is the one stage0 prints for its code and
-// primary: every other component that may start a message there (one holding another instance
-// of the start's decl, or a closure at that token of another instance) has its message decided,
-// and each with the same key comes after c by (level, smallest node), both orders known: all
-// their nodes numbered as stage0 does relative to one another (`Graph.ord`) and nothing they
-// reach outside this graph (an exit), so their levels are stage0's.
+// primary: every other component that may start a message there (one holding another node of
+// the start's decl, an instance or a copy specialized on fn values, or a closure at that token
+// in another such node) has its message decided, and each with the same key comes after c by
+// (level, smallest node), both orders known (`ordered`): their smallest nodes numbered as stage0
+// does, and nothing they reach outside this graph (an exit), so their levels are stage0's.
 fn leads(g: &callgraph.Graph, cx: &Cx, msg: &Msg, rv: &Rivals, lv: &[u32], c: usize) -> bool {
     let code = msg.code.as_slice()[c];
     let prim = msg.prim.as_slice()[c];
     let s = msg.start.as_slice()[c];
     let (list, key) = if code == 1409 then (rv.clo.as_slice(), prim) else (rv.inst.as_slice(), g.decl.as_slice()[s as usize]);
-    if code == 1409 && g.args(g.up.as_slice()[s as usize]).len() == 0 { return true; }
-    if code != 1409 && g.args(s as% u32).len() == 0 { return true; }
     let mut j = search.lower_bound(list, search.pair(key, 0));
     while j < list.len() && (list[j] >> 32) as% u32 == key {
         let v = (list[j] & 0xffff_ffff) as% u32;
@@ -632,12 +631,17 @@ fn leads(g: &callgraph.Graph, cx: &Cx, msg: &Msg, rv: &Rivals, lv: &[u32], c: us
     return true;
 }
 
-// Whether every node of component c has stage0's relative numbering and none reaches an exit.
+// Whether component c's smallest node is stage0's too and none reaches an exit: the smallest has
+// stage0's relative numbering (`Graph.ord`), and so has every other node, or it is made after the
+// fns' expansion (`Graph.late`) or is a table, which both graphs number after every node with
+// that numbering.
 fn ordered(g: &callgraph.Graph, cx: &Cx, c: usize) -> bool {
     let ms = cx.members(c);
     for j in 0..ms.len() {
         let v = ms[j] as usize;
-        if !g.ord.as_slice()[v] || cx.ex.as_slice()[v] { return false; }
+        if cx.ex.as_slice()[v] { return false; }
+        if g.ord.as_slice()[v] { continue; }
+        if j == 0 || (v < g.late && g.kind.as_slice()[v] != callgraph.NK_TABLE) { return false; }
     }
     return true;
 }
