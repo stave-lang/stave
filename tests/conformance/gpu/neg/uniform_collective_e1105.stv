@@ -1,0 +1,67 @@
+//~ CHECK-ONLY
+// E1105: collectives in non-uniform control flow (direct, nested summaries, WGSL CDT/continue/break/loop-carried).
+import std.gpu;
+
+fn helper_coll(t: &gpu.Thread1) -> f32 {
+    return gpu.block_reduce_add(t, 1.0f32);
+}
+
+fn dev_cond(t: &gpu.Thread1) -> bool {
+    return t.local() < 16;
+}
+
+kernel fn k_if(t: gpu.Thread1) {
+    if t.local() < 16 {
+        let _ = gpu.block_reduce_add(&t, 1.0f32); //~ ERROR E1105
+    }
+}
+
+kernel fn k_nested(t: gpu.Thread1) {
+    let c = dev_cond(&t);
+    if c {
+        let _ = helper_coll(&t); //~ ERROR E1105
+    }
+}
+
+kernel fn k_early_ret(t: gpu.Thread1) {
+    if t.local() == 0 { return; }
+    unsafe("barrier") { gpu.barrier(); } //~ ERROR E1105
+}
+
+kernel fn k_loop_cont(t: gpu.Thread1) {
+    for i in 0usize..4usize {
+        if t.local() == i { continue; }
+        unsafe("barrier") { gpu.barrier(); } //~ ERROR E1105
+    }
+}
+
+kernel fn k_loop_break(t: gpu.Thread1) {
+    let mut i: usize = 0;
+    loop {
+        if t.local() == i { break; }
+        unsafe("barrier") { gpu.barrier(); } //~ ERROR E1105
+        i = i + 1;
+    }
+}
+
+kernel fn k_while_after(t: gpu.Thread1) {
+    let mut i: usize = 0;
+    while i < t.local() {
+        i = i + 1;
+    }
+    let _ = gpu.block_reduce_add(&t, i as~ f32); //~ ERROR E1105
+}
+
+kernel fn k_carried(t: gpu.Thread1, n: usize) {
+    let mut flag = 0usize;
+    let mut i: usize = 0;
+    while i < n {
+        if flag > 0 {
+            unsafe("barrier") { gpu.barrier(); } //~ ERROR E1105
+        }
+        flag = t.local();
+        i = i + 1;
+    }
+}
+
+fn main() {}

@@ -1,0 +1,1079 @@
+// GPU borrow & linear safety checks over MIR and captures:
+// - `E1107`: thread witness (`Thread1`/`Thread2`) copied, stored, returned, or captured.
+// - `E1104`: must-consume `gpu.Launch` dropped or exited without calling `.wait()`.
+// - `E1111`: `gpu.Tile` / `gpu.Tile2` used after the next collective invalidated its borrow.
+import ast;
+import bkinds;
+import bkinds_ext;
+import callgraph;
+import captures;
+import consteval;
+import decls;
+import diag;
+import diag_borrow_sub;
+import diag_tc;
+import gpu_reach;
+import gpu_types;
+import intern;
+import items;
+import lex;
+import mir;
+import mir_ext;
+import mir_set;
+import modules;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import unsafety;
+import ir.types;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+const UNK: u32 = tc_rows.UNK;
+
+const MC_NONE: u8 = 0;
+const MC_RESULT_LAUNCH: u8 = 1;
+const MC_LIVE: u8 = 2;
+
+const TS_UNINIT: u8 = 0;
+const TS_ALIVE: u8 = 1;
+const TS_KILLED: u8 = 2;
+
+fn has_bit(bk: &bkinds.BKinds, env: u32, ty: u32, bit: u16) -> bool {
+    if ty == NONE || ty == ERR || ty == UNK || tc_rows.is_lit(ty) { return false; }
+    let e = if env == NONE then 0u32 else env;
+    let b = bk.at(e, ty);
+    return (b & bkinds.B_KNOWN) != 0 && (b & bit) != 0;
+}
+
+fn is_witness_or_ref(tab: &types.Table, bk: &bkinds.BKinds, gt: &gpu_types.GpuTypes, env: u32, ty0: u32) -> bool {
+    if has_bit(bk, env, ty0, bkinds.B_WITNESS) { return true; }
+    let inner = gpu_types.peel_refs(tab, ty0);
+    if gt.witness_kind(tab, inner) != gpu_types.WIT_NONE { return true; }
+    return has_bit(bk, env, inner, bkinds.B_WITNESS);
+}
+
+fn is_launch_ty(tab: &types.Table, gt: &gpu_types.GpuTypes, ty: u32) -> bool {
+    if gt.launch == NONE || ty == NONE || ty == ERR || ty == UNK || tc_rows.is_lit(ty) || (ty as usize) >= tab.len() { return false; }
+    return tab.tag_of(ty) == types.TK_ADT && tab.a_of(ty) == gt.launch;
+}
+
+fn is_tile_adt(tab: &types.Table, gt: &gpu_types.GpuTypes, ty: u32) -> bool {
+    if ty == NONE || ty == ERR || ty == UNK || tc_rows.is_lit(ty) || (ty as usize) >= tab.len() { return false; }
+    if tab.tag_of(ty) != types.TK_ADT { return false; }
+    let a = tab.a_of(ty);
+    return (gt.tile != NONE && a == gt.tile) || (gt.tile2 != NONE && a == gt.tile2);
+}
+
+fn is_tile_or_ref(tab: &types.Table, gt: &gpu_types.GpuTypes, ty0: u32) -> bool {
+    return is_tile_adt(tab, gt, gpu_types.peel_refs(tab, ty0));
+}
+
+fn top_decl_of(m: &mir.Mir, b: usize) -> u32 {
+    let tb = diag_borrow_sub.top_body(m, b);
+    if tb >= m.decl.len() { return NONE; }
+    return m.decl.as_slice()[tb];
+}
+
+fn body_env(bk: &bkinds.BKinds, top_d: u32) -> u32 {
+    if top_d == NONE || (top_d as usize) >= bk.env.len() { return 0; }
+    let e = bk.env.as_slice()[top_d as usize];
+    return if e == NONE then 0u32 else e;
+}
+
+fn emit_e1107(d: &mut diag.Diags, f: u32, s: u32, z: u32, how: &str) {
+    d.begin(1107, "");
+    d.arg("how", mem.str_bytes(how));
+    d.end(f, s, z);
+}
+
+// Collects decls whose closures/`spawn` bodies capture thread witnesses (`E1107`) without
+// marking `B_ERROR`.
+pub fn collect_witness_captures(
+    d: &mut diag.Diags,
+    tc: &tc_rows.Typeck,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    t: &lex.Tokens,
+    cp: &captures.Captures,
+    bk: &bkinds.BKinds,
+) -> vec.Vec<u32> {
+    let mut err = vec.Vec::<u32>.new();
+    if !sg.gpu.gt.present() { return err; }
+    let gt = &sg.gpu.gt;
+    let tab = &sg.cx.tab;
+    for decl in 0..ds.decls() {
+        let dk = ds.kind.as_slice()[decl];
+        if dk != decls.DK_FN && dk != decls.DK_METHOD { continue; }
+        let d_id = decl as% u32;
+        if tc.fx.body.as_slice()[decl] & tc_facts.B_CHECKED == 0 { continue; }
+        let env = body_env(bk, d_id);
+        let (c0, c1) = cp.bodies(d_id);
+        let mut hit = false;
+        for c in c0..c1 {
+            let row = cp.caps.row(c);
+            for j in 0..row.len() {
+                let cap = row[j];
+                let b_idx = cap.binding as usize;
+                if b_idx >= tc.loc.len() { continue; }
+                let bty = tc.loc.as_slice()[b_idx];
+                if !is_witness_or_ref(tab, bk, gt, env, bty) { continue; }
+                let (fi, fs, fz) = modules.tok_span(lx, set, t, cap.first_use);
+                emit_e1107(d, fi, fs, fz, "captured");
+                hit = true;
+            }
+        }
+        if hit { err.push(d_id); }
+    }
+    return err;
+}
+
+// Emits `E1107` (`how = "captured"`) for closures/`spawn` bodies capturing thread witnesses (by
+// value or by reference) and marks enclosing body errors before borrow checking runs.
+pub fn check_witness_captures(
+    d: &mut diag.Diags,
+    tc: &mut tc_rows.Typeck,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    t: &lex.Tokens,
+    cp: &captures.Captures,
+    bk: &bkinds.BKinds,
+) {
+    let err = collect_witness_captures(d, tc, sg, ds, lx, set, t, cp, bk);
+    unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+}
+
+fn temp_feeds_out_at(m: &mir.Mir, b: usize, blk: usize, from_stm: usize, tmp_loc: u32, gt: &gpu_types.GpuTypes, fx: &tc_facts.Facts) -> bool {
+    if gt.out_at == NONE { return false; }
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let st0 = m.lo(b, mir.P_STMT);
+    let s0 = st0 + m.b_stm.as_slice()[k0 + blk] as usize;
+    let ns = m.b_nstm.as_slice()[k0 + blk] as usize;
+    for s in from_stm + 1..s0 + ns {
+        let kd = m.stm.kind.as_slice()[s];
+        if kd == mir.K_ASSIGN && m.stm.rv.as_slice()[s] == mir.RV_CALL {
+            let aux = m.stm.aux.as_slice()[s] as usize;
+            let callee = if aux < fx.decl.len() then fx.decl.as_slice()[aux] else NONE;
+            if callee == gt.out_at {
+                let o0 = m.lo(b, mir.P_OPND) + m.stm.opd_lo.as_slice()[s] as usize;
+                let no = m.stm.opd_n.as_slice()[s] as usize;
+                for oi in o0..o0 + no {
+                    if m.o_mode.as_slice()[oi] == mir.O_MOVE && m.o_local.as_slice()[oi] == tmp_loc {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn check_witness_body(
+    d: &mut diag.Diags,
+    s: &diag_borrow_sub.Src,
+    gt: &gpu_types.GpuTypes,
+    bk: &bkinds.BKinds,
+    fx: &tc_facts.Facts,
+    b: usize,
+    env: u32,
+) -> bool {
+    let m = s.m;
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let nl = m.hi(b, mir.P_LOCAL) - l0;
+    let mut is_wit = col.filled(nl, false);
+    let mut any_wit = false;
+    for l in 0..nl {
+        let ty = m.l_ty.as_slice()[l0 + l];
+        if has_bit(bk, env, ty, bkinds.B_WITNESS) {
+            is_wit.as_mut_slice()[l] = true;
+            any_wit = true;
+        }
+    }
+    if !any_wit { return false; }
+
+    let cfg = mir_set.of_body(m, b);
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let st0 = m.lo(b, mir.P_STMT);
+    let o0 = m.lo(b, mir.P_OPND);
+    let mut keys = vec.Vec::<u64>.new();
+    let mut ev_f = vec.Vec::<u32>.new();
+    let mut ev_s = vec.Vec::<u32>.new();
+    let mut ev_z = vec.Vec::<u32>.new();
+    let mut ev_how = vec.Vec::<u8>.new();
+    let mut ret_loc = NONE;
+
+    for oi in 0..cfg.order.len() {
+        let blk = cfg.order.as_slice()[oi] as usize;
+        let s0 = st0 + m.b_stm.as_slice()[k0 + blk] as usize;
+        let ns = m.b_nstm.as_slice()[k0 + blk] as usize;
+        for st in s0..s0 + ns {
+            let sk = m.stm.kind.as_slice()[st];
+            if sk == mir.K_RETURN {
+                let oo = o0 + m.stm.opd_lo.as_slice()[st] as usize;
+                let no = m.stm.opd_n.as_slice()[st] as usize;
+                if no > 0 && m.o_mode.as_slice()[oo] != mir.O_CONST {
+                    let ol = m.o_local.as_slice()[oo] as usize;
+                    if ol < nl && is_wit.as_slice()[ol] && ol as% u32 != ret_loc {
+                        let sp = diag_borrow_sub.opnd_span(s, oo);
+                        keys.push(((sp.1 as u64) << 32) | 2);
+                        ev_f.push(sp.0);
+                        ev_s.push(sp.1);
+                        ev_z.push(sp.2);
+                        ev_how.push(2);
+                    }
+                }
+                continue;
+            }
+            if sk != mir.K_ASSIGN { continue; }
+            let dst = m.stm.local.as_slice()[st] as usize;
+            let dst_role = if dst < nl then m.l_role.as_slice()[l0 + dst] else mir.R_TEMP;
+            let pn = m.stm.pn.as_slice()[st];
+            let rv = m.stm.rv.as_slice()[st];
+            let oo = o0 + m.stm.opd_lo.as_slice()[st] as usize;
+            let no = m.stm.opd_n.as_slice()[st] as usize;
+
+            if rv == mir.RV_REF || rv == mir.RV_REF_MUT { continue; }
+
+            if rv == mir.RV_AGG || pn > 0 {
+                for oi_k in oo..oo + no {
+                    if m.o_mode.as_slice()[oi_k] == mir.O_CONST { continue; }
+                    let ol = m.o_local.as_slice()[oi_k] as usize;
+                    if ol < nl && is_wit.as_slice()[ol] {
+                        let sp = diag_borrow_sub.opnd_span(s, oi_k);
+                        keys.push(((sp.1 as u64) << 32) | 1);
+                        ev_f.push(sp.0);
+                        ev_s.push(sp.1);
+                        ev_z.push(sp.2);
+                        ev_how.push(1);
+                    }
+                }
+                continue;
+            }
+
+            if rv == mir.RV_CALL {
+                let aux = m.stm.aux.as_slice()[st] as usize;
+                let callee = if aux < fx.decl.len() then fx.decl.as_slice()[aux] else NONE;
+                if callee == gt.out_at { continue; }
+                for oi_k in oo..oo + no {
+                    if m.o_mode.as_slice()[oi_k] == mir.O_CONST { continue; }
+                    let ol = m.o_local.as_slice()[oi_k] as usize;
+                    if ol < nl && is_wit.as_slice()[ol] {
+                        let sp = diag_borrow_sub.opnd_span(s, oi_k);
+                        keys.push(((sp.1 as u64) << 32) | 0);
+                        ev_f.push(sp.0);
+                        ev_s.push(sp.1);
+                        ev_z.push(sp.2);
+                        ev_how.push(0);
+                    }
+                }
+                continue;
+            }
+
+            if rv == mir.RV_USE && no > 0 && m.o_mode.as_slice()[oo] != mir.O_CONST {
+                let ol = m.o_local.as_slice()[oo] as usize;
+                if ol < nl && is_wit.as_slice()[ol] {
+                    if dst_role == mir.R_RESULT {
+                        ret_loc = dst as% u32;
+                        let sp = diag_borrow_sub.stmt_span(s, st);
+                        keys.push(((sp.1 as u64) << 32) | 2);
+                        ev_f.push(sp.0);
+                        ev_s.push(sp.1);
+                        ev_z.push(sp.2);
+                        ev_how.push(2);
+                        continue;
+                    }
+                    if dst_role == mir.R_TEMP && m.o_mode.as_slice()[oo] == mir.O_MOVE && temp_feeds_out_at(m, b, blk, st, dst as% u32, gt, fx) {
+                        continue;
+                    }
+                    let sp = diag_borrow_sub.stmt_span(s, st);
+                    keys.push(((sp.1 as u64) << 32) | 0);
+                    ev_f.push(sp.0);
+                    ev_s.push(sp.1);
+                    ev_z.push(sp.2);
+                    ev_how.push(0);
+                }
+            }
+        }
+    }
+    if keys.len() == 0 { return false; }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut prev_key: u64 = 0xffff_ffff_ffff_ffff;
+    for pi in 0..perm.len() {
+        let idx_e = perm.as_slice()[pi] as usize;
+        let k = keys.as_slice()[idx_e];
+        if k == prev_key { continue; }
+        prev_key = k;
+        let hw = ev_how.as_slice()[idx_e];
+        let how = if hw == 1 then "stored" else if hw == 2 then "returned" else "copied";
+        emit_e1107(d, ev_f.as_slice()[idx_e], ev_s.as_slice()[idx_e], ev_z.as_slice()[idx_e], how);
+    }
+    return true;
+}
+
+fn is_try_err_edge(m: &mir.Mir, b: usize, src_blk: usize, dst_blk: usize, nl: usize) -> u32 {
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let st0 = m.lo(b, mir.P_STMT);
+    let o0 = m.lo(b, mir.P_OPND);
+    let j0 = m.lo(b, mir.P_PROJ);
+    if m.b_term.as_slice()[k0 + src_blk] != mir.T_BRANCH { return NONE; }
+    let slo = m.lo(b, mir.P_SUCC) + m.b_succ.as_slice()[k0 + src_blk] as usize;
+    if m.b_nsucc.as_slice()[k0 + src_blk] < 2 { return NONE; }
+    if m.succ.as_slice()[slo + 1] as usize != dst_blk { return NONE; }
+    let s0 = st0 + m.b_stm.as_slice()[k0 + dst_blk] as usize;
+    let ns = m.b_nstm.as_slice()[k0 + dst_blk] as usize;
+    if ns == 0 { return NONE; }
+    let st_first = s0;
+    if m.stm.kind.as_slice()[st_first] == mir.K_DEAD {
+        let loc = m.stm.local.as_slice()[st_first];
+        if (loc as usize) < nl { return loc; }
+    }
+    if ns >= 2 && m.stm.kind.as_slice()[st_first] == mir.K_ASSIGN && m.stm.opd_n.as_slice()[st_first] == 1 {
+        let oo = o0 + m.stm.opd_lo.as_slice()[st_first] as usize;
+        if m.o_pn.as_slice()[oo] == 1 && m.j_kind.as_slice()[j0 + m.o_plo.as_slice()[oo] as usize] == mir.PJ_ENUM_FIELD && m.stm.kind.as_slice()[st_first + 1] == mir.K_DEAD {
+            let loc = m.stm.local.as_slice()[st_first + 1];
+            if (loc as usize) < nl { return loc; }
+        }
+    }
+    return NONE;
+}
+
+fn enum_variant_of_opnd(m: &mir.Mir, j0: usize, o_plo: u32, o_pn: u32) -> (bool, u32) {
+    if o_pn == 0 { return (false, 0); }
+    for pi in 0..o_pn as usize {
+        let pk = m.j_kind.as_slice()[j0 + o_plo as usize + pi];
+        if pk == mir.PJ_ENUM_FIELD {
+            return (true, m.j_a.as_slice()[j0 + o_plo as usize + pi]);
+        }
+    }
+    return (false, 0);
+}
+
+fn is_mc_local_exempt(m: &mir.Mir, b: usize, loc: usize) -> bool {
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let r = m.l_role.as_slice()[l0 + loc];
+    return r == mir.R_RESULT;
+}
+
+fn mc_name(s: &diag_borrow_sub.Src, b: usize, loc: u32, out: &mut vec.Vec<u8>) {
+    out.clear();
+    let l0 = s.m.lo(b, mir.P_LOCAL);
+    let role = s.m.l_role.as_slice()[l0 + loc as usize];
+    if role == mir.R_BIND || role == mir.R_PARAM || role == mir.R_CAPTURE {
+        diag_borrow_sub.local_name(s, b, loc, out);
+        return;
+    }
+    out.push(95);
+}
+
+fn step_mc_block(
+    m: &mir.Mir,
+    b: usize,
+    blk: usize,
+    nl: usize,
+    is_mc: &[bool],
+    is_launch: &[bool],
+    cur_st: &mut [u8],
+    cur_sa: &mut [u32],
+    cur_sb: &mut [u32],
+    report: bool,
+    ev_loc: &mut vec.Vec<u32>,
+    ev_dsa: &mut vec.Vec<u32>,
+    ev_dsb: &mut vec.Vec<u32>,
+    ev_dnode: &mut vec.Vec<u32>,
+    ev_lsa: &mut vec.Vec<u32>,
+    ev_lsb: &mut vec.Vec<u32>,
+) {
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let st0 = m.lo(b, mir.P_STMT);
+    let o0 = m.lo(b, mir.P_OPND);
+    let j0 = m.lo(b, mir.P_PROJ);
+    let s0 = st0 + m.b_stm.as_slice()[k0 + blk] as usize;
+    let ns = m.b_nstm.as_slice()[k0 + blk] as usize;
+    for st in s0..s0 + ns {
+        let sk = m.stm.kind.as_slice()[st];
+        if sk == mir.K_DEAD {
+            let loc = m.stm.local.as_slice()[st] as usize;
+            if loc < nl && is_mc[loc] && !is_mc_local_exempt(m, b, loc) && cur_st[loc] != MC_NONE {
+                if report {
+                    ev_loc.push(loc as% u32);
+                    ev_dsa.push(m.stm.sa.as_slice()[st]);
+                    ev_dsb.push(m.stm.sb.as_slice()[st]);
+                    ev_dnode.push(m.stm.node.as_slice()[st]);
+                    ev_lsa.push(cur_sa[loc]);
+                    ev_lsb.push(cur_sb[loc]);
+                }
+                cur_st[loc] = MC_NONE;
+                cur_sa[loc] = NONE;
+                cur_sb[loc] = NONE;
+            }
+            continue;
+        }
+        if sk == mir.K_RETURN {
+            let oo = o0 + m.stm.opd_lo.as_slice()[st] as usize;
+            let no = m.stm.opd_n.as_slice()[st] as usize;
+            for oi_k in oo..oo + no {
+                if m.o_mode.as_slice()[oi_k] == mir.O_MOVE {
+                    let ol = m.o_local.as_slice()[oi_k] as usize;
+                    if ol < nl { cur_st[ol] = MC_NONE; }
+                }
+            }
+            continue;
+        }
+        if sk != mir.K_ASSIGN { continue; }
+        let dst = m.stm.local.as_slice()[st] as usize;
+        let pn = m.stm.pn.as_slice()[st];
+        let rv = m.stm.rv.as_slice()[st];
+        let oo = o0 + m.stm.opd_lo.as_slice()[st] as usize;
+        let no = m.stm.opd_n.as_slice()[st] as usize;
+        if rv == mir.RV_CALL {
+            for oi_k in oo..oo + no {
+                if m.o_mode.as_slice()[oi_k] == mir.O_MOVE {
+                    let ol = m.o_local.as_slice()[oi_k] as usize;
+                    if ol < nl { cur_st[ol] = MC_NONE; }
+                }
+            }
+            if dst < nl && pn == 0 && is_mc[dst] {
+                if cur_st[dst] != MC_NONE && !is_mc_local_exempt(m, b, dst) && report {
+                    ev_loc.push(dst as% u32);
+                    ev_dsa.push(m.stm.sa.as_slice()[st]);
+                    ev_dsb.push(m.stm.sb.as_slice()[st]);
+                    ev_dnode.push(m.stm.node.as_slice()[st]);
+                    ev_lsa.push(cur_sa[dst]);
+                    ev_lsb.push(cur_sb[dst]);
+                }
+                cur_st[dst] = if is_launch[dst] then MC_LIVE else MC_RESULT_LAUNCH;
+                cur_sa[dst] = m.stm.sa.as_slice()[st];
+                cur_sb[dst] = m.stm.sb.as_slice()[st];
+            }
+        } else if rv == mir.RV_USE && no > 0 {
+            let src_m = m.o_mode.as_slice()[oo];
+            let ol = m.o_local.as_slice()[oo] as usize;
+            let (has_ev, ev_idx) = enum_variant_of_opnd(m, j0, m.o_plo.as_slice()[oo], m.o_pn.as_slice()[oo]);
+            if src_m != mir.O_CONST && ol < nl && is_mc[ol] {
+                if has_ev && ev_idx != 0 {
+                    cur_st[ol] = MC_NONE;
+                } else if dst < nl && pn == 0 && is_mc[dst] {
+                    let st_src = cur_st[ol];
+                    let sa_src = cur_sa[ol];
+                    let sb_src = cur_sb[ol];
+                    if src_m == mir.O_MOVE { cur_st[ol] = MC_NONE; }
+                    if cur_st[dst] != MC_NONE && !is_mc_local_exempt(m, b, dst) && report {
+                        ev_loc.push(dst as% u32);
+                        ev_dsa.push(m.stm.sa.as_slice()[st]);
+                        ev_dsb.push(m.stm.sb.as_slice()[st]);
+                        ev_dnode.push(m.stm.node.as_slice()[st]);
+                        ev_lsa.push(cur_sa[dst]);
+                        ev_lsb.push(cur_sb[dst]);
+                    }
+                    if st_src != MC_NONE {
+                        cur_st[dst] = if is_launch[dst] then MC_LIVE else st_src;
+                        cur_sa[dst] = if sa_src != NONE then sa_src else m.stm.sa.as_slice()[st];
+                        cur_sb[dst] = if sa_src != NONE then sb_src else m.stm.sb.as_slice()[st];
+                    }
+                } else if src_m == mir.O_MOVE {
+                    cur_st[ol] = MC_NONE;
+                }
+            }
+        } else if rv == mir.RV_AGG {
+            let mut got = MC_NONE;
+            let mut gsa = NONE;
+            let mut gsb = NONE;
+            for oi_k in oo..oo + no {
+                if m.o_mode.as_slice()[oi_k] == mir.O_MOVE {
+                    let ol = m.o_local.as_slice()[oi_k] as usize;
+                    if ol < nl && is_mc[ol] && cur_st[ol] != MC_NONE {
+                        if got == MC_NONE || cur_st[ol] > got {
+                            got = cur_st[ol];
+                            gsa = cur_sa[ol];
+                            gsb = cur_sb[ol];
+                        }
+                        cur_st[ol] = MC_NONE;
+                    }
+                }
+            }
+            if got != MC_NONE && dst < nl && pn == 0 && is_mc[dst] {
+                cur_st[dst] = got;
+                cur_sa[dst] = gsa;
+                cur_sb[dst] = gsb;
+            }
+        }
+    }
+}
+
+fn check_must_consume_body(
+    d: &mut diag.Diags,
+    s: &diag_borrow_sub.Src,
+    gt: &gpu_types.GpuTypes,
+    bk: &bkinds.BKinds,
+    fx: &tc_facts.Facts,
+    b: usize,
+    env: u32,
+) -> bool {
+    let _ = fx;
+    let m = s.m;
+    let tab = s.tab;
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let nl = m.hi(b, mir.P_LOCAL) - l0;
+    let mut is_mc = col.filled(nl, false);
+    let mut is_launch = col.filled(nl, false);
+    let mut any_mc = false;
+    for l in 0..nl {
+        let ty = m.l_ty.as_slice()[l0 + l];
+        if has_bit(bk, env, ty, bkinds.B_MUST_CONSUME) {
+            is_mc.as_mut_slice()[l] = true;
+            is_launch.as_mut_slice()[l] = is_launch_ty(tab, gt, ty);
+            any_mc = true;
+        }
+    }
+    if !any_mc { return false; }
+
+    let cfg = mir_set.of_body(m, b);
+    let nb = cfg.blocks();
+    let mut in_st = col.filled(nb * nl, MC_NONE);
+    let mut in_sa = col.filled(nb * nl, NONE);
+    let mut in_sb = col.filled(nb * nl, NONE);
+    let mut out_st = col.filled(nb * nl, MC_NONE);
+    let mut out_sa = col.filled(nb * nl, NONE);
+    let mut out_sb = col.filled(nb * nl, NONE);
+    let mut blk_seen = col.filled(nb, false);
+
+    let mut try_hold = col.filled(nb, NONE);
+    for oi in 0..cfg.order.len() {
+        let blk = cfg.order.as_slice()[oi] as usize;
+        let preds = cfg.preds(blk as% u32);
+        for pi in 0..preds.len() {
+            let p = preds[pi] as usize;
+            let th = is_try_err_edge(m, b, p, blk, nl);
+            if th != NONE { try_hold.as_mut_slice()[blk] = th; }
+        }
+    }
+
+    let mut cur_st = col.filled(nl, MC_NONE);
+    let mut cur_sa = col.filled(nl, NONE);
+    let mut cur_sb = col.filled(nl, NONE);
+
+    for l in 0..nl {
+        if is_mc.as_slice()[l] && m.l_role.as_slice()[l0 + l] == mir.R_PARAM {
+            let (sa0, sb0) = s.md.local_span_of(b, l as% u32);
+            in_st.as_mut_slice()[l] = if is_launch.as_slice()[l] then MC_LIVE else MC_RESULT_LAUNCH;
+            in_sa.as_mut_slice()[l] = sa0;
+            in_sb.as_mut_slice()[l] = sb0;
+        }
+    }
+
+    let mut ev_loc = vec.Vec::<u32>.new();
+    let mut ev_dsa = vec.Vec::<u32>.new();
+    let mut ev_dsb = vec.Vec::<u32>.new();
+    let mut ev_dnode = vec.Vec::<u32>.new();
+    let mut ev_lsa = vec.Vec::<u32>.new();
+    let mut ev_lsb = vec.Vec::<u32>.new();
+
+    for _ in 0..16usize {
+        let mut changed = false;
+        for oi in 0..cfg.order.len() {
+            let blk = cfg.order.as_slice()[oi] as usize;
+            let preds = cfg.preds(blk as% u32);
+            if blk == 0 {
+                for l in 0..nl {
+                    cur_st.as_mut_slice()[l] = in_st.as_slice()[l];
+                    cur_sa.as_mut_slice()[l] = in_sa.as_slice()[l];
+                    cur_sb.as_mut_slice()[l] = in_sb.as_slice()[l];
+                }
+            } else {
+                for l in 0..nl {
+                    cur_st.as_mut_slice()[l] = MC_NONE;
+                    cur_sa.as_mut_slice()[l] = NONE;
+                    cur_sb.as_mut_slice()[l] = NONE;
+                }
+                for pi in 0..preds.len() {
+                    let p = preds[pi] as usize;
+                    if !blk_seen.as_slice()[p] { continue; }
+                    let po = p * nl;
+                    for l in 0..nl {
+                        if !is_mc.as_slice()[l] { continue; }
+                        let ps = out_st.as_slice()[po + l];
+                        if ps == MC_NONE { continue; }
+                        if try_hold.as_slice()[blk] == l as% u32 && is_try_err_edge(m, b, p, blk, nl) == l as% u32 { continue; }
+                        let psa = out_sa.as_slice()[po + l];
+                        let psb = out_sb.as_slice()[po + l];
+                        let cs = cur_st.as_slice()[l];
+                        if cs == MC_NONE || ps > cs || (ps == cs && psa != NONE && (cur_sa.as_slice()[l] == NONE || psa < cur_sa.as_slice()[l])) {
+                            cur_st.as_mut_slice()[l] = ps;
+                            cur_sa.as_mut_slice()[l] = psa;
+                            cur_sb.as_mut_slice()[l] = psb;
+                        }
+                    }
+                }
+                let bo = blk * nl;
+                for l in 0..nl {
+                    in_st.as_mut_slice()[bo + l] = cur_st.as_slice()[l];
+                    in_sa.as_mut_slice()[bo + l] = cur_sa.as_slice()[l];
+                    in_sb.as_mut_slice()[bo + l] = cur_sb.as_slice()[l];
+                }
+            }
+            step_mc_block(m, b, blk, nl, is_mc.as_slice(), is_launch.as_slice(), cur_st.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), false, &mut ev_loc, &mut ev_dsa, &mut ev_dsb, &mut ev_dnode, &mut ev_lsa, &mut ev_lsb);
+            let bo = blk * nl;
+            for l in 0..nl {
+                if out_st.as_slice()[bo + l] != cur_st.as_slice()[l] || out_sa.as_slice()[bo + l] != cur_sa.as_slice()[l] {
+                    changed = true;
+                    out_st.as_mut_slice()[bo + l] = cur_st.as_slice()[l];
+                    out_sa.as_mut_slice()[bo + l] = cur_sa.as_slice()[l];
+                    out_sb.as_mut_slice()[bo + l] = cur_sb.as_slice()[l];
+                }
+            }
+            if !blk_seen.as_slice()[blk] {
+                blk_seen.as_mut_slice()[blk] = true;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+
+    for oi in 0..cfg.order.len() {
+        let blk = cfg.order.as_slice()[oi] as usize;
+        let bo = blk * nl;
+        for l in 0..nl {
+            cur_st.as_mut_slice()[l] = in_st.as_slice()[bo + l];
+            cur_sa.as_mut_slice()[l] = in_sa.as_slice()[bo + l];
+            cur_sb.as_mut_slice()[l] = in_sb.as_slice()[bo + l];
+        }
+        step_mc_block(m, b, blk, nl, is_mc.as_slice(), is_launch.as_slice(), cur_st.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), true, &mut ev_loc, &mut ev_dsa, &mut ev_dsb, &mut ev_dnode, &mut ev_lsa, &mut ev_lsb);
+    }
+
+    if ev_loc.len() == 0 { return false; }
+    let mut keys = vec.Vec::<u64>.with_capacity(ev_loc.len());
+    for i in 0..ev_loc.len() {
+        let dsa = if ev_dsa.as_slice()[i] != NONE then ev_dsa.as_slice()[i] else 0u32;
+        keys.push(((dsa as u64) << 32) | ev_loc.as_slice()[i] as u64);
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut prev: u64 = 0xffff_ffff_ffff_ffff;
+    let mut nbuf = vec.Vec::<u8>.new();
+    for pi in 0..perm.len() {
+        let i = perm.as_slice()[pi] as usize;
+        if keys.as_slice()[i] == prev { continue; }
+        prev = keys.as_slice()[i];
+        let loc = ev_loc.as_slice()[i];
+        mc_name(s, b, loc, &mut nbuf);
+        let dsp = diag_borrow_sub.span_of(s, ev_dsa.as_slice()[i], ev_dsb.as_slice()[i], NONE, 0, ev_dnode.as_slice()[i]);
+        let lsp = if ev_lsa.as_slice()[i] != NONE then diag_borrow_sub.span_of(s, ev_lsa.as_slice()[i], ev_lsb.as_slice()[i], NONE, 0, NONE) else diag_borrow_sub.local_span(s, b, loc);
+        d.begin(1104, "");
+        d.arg("name", nbuf.as_slice());
+        d.role("launch", lsp.0, lsp.1, lsp.2);
+        d.end(dsp.0, dsp.1, dsp.2);
+    }
+    return true;
+}
+
+// Collects top-level decls with MIR-level `E1107` or `E1104` errors without marking `B_ERROR`.
+pub fn collect_mir_rules(
+    d: &mut diag.Diags,
+    m: &mir.Mir,
+    dg: &mir_ext.MirDiag,
+    ek: &bkinds_ext.ExtKinds,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    nm: &intern.Interned,
+    tc: &tc_rows.Typeck,
+    tree: &ast.Ast,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    bk: &bkinds.BKinds,
+) -> vec.Vec<u32> {
+    let mut err = vec.Vec::<u32>.new();
+    if !sg.gpu.gt.present() { return err; }
+    let bsrc = diag_borrow_sub.Src.{ m: m, md: dg, ek: ek, ds: ds, nm: nm, tab: &sg.cx.tab, mem_k: tc.tq.mem_k.as_slice(), mem_d: tc.tq.mem_d.as_slice(), tree: tree, t: t, mate: cut.mate.as_slice(), lx: lx, set: set };
+    for b in 0..m.bodies() {
+        if m.state.as_slice()[b] != mir.S_OK { continue; }
+        let td = top_decl_of(m, b);
+        if td == NONE { continue; }
+        let env = body_env(bk, td);
+        let w = check_witness_body(d, &bsrc, &sg.gpu.gt, bk, &tc.fx, b, env);
+        let mc = check_must_consume_body(d, &bsrc, &sg.gpu.gt, bk, &tc.fx, b, env);
+        if w || mc { err.push(td); }
+    }
+    return err;
+}
+
+// Checks MIR-level `E1107` (copied/stored/returned) and `E1104` (must-consume `gpu.Launch`)
+// across all `S_OK` MIR bodies, bypassing `mir_loans.stateless`.
+pub fn check_mir_rules(
+    d: &mut diag.Diags,
+    m: &mir.Mir,
+    dg: &mir_ext.MirDiag,
+    ek: &bkinds_ext.ExtKinds,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    nm: &intern.Interned,
+    tc: &mut tc_rows.Typeck,
+    tree: &ast.Ast,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    bk: &bkinds.BKinds,
+) {
+    let err = collect_mir_rules(d, m, dg, ek, sg, ds, nm, tc, tree, t, cut, lx, set, bk);
+    unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+}
+
+fn build_decl_has_collective(
+    cg: &callgraph.Graph,
+    kr: &gpu_reach.KernelReach,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    tc: &tc_rows.Typeck,
+) -> vec.Vec<bool> {
+    let nd = ds.decls();
+    let mut has_coll = col.filled(nd, false);
+    let gt = &sg.gpu.gt;
+    for d in 0..nd {
+        if gt.is_collective_decl(d as% u32) { has_coll.as_mut_slice()[d] = true; }
+    }
+    for u in 0..cg.nodes() {
+        if cg.kind.as_slice()[u] == callgraph.NK_FN && kr.node_has_collective(u as% u32) {
+            let d = cg.decl.as_slice()[u] as usize;
+            if d < nd { has_coll.as_mut_slice()[d] = true; }
+        }
+    }
+    // Transitive scan over `tc.fx` for device helper fns that may not appear as `cg` roots.
+    for _ in 0..8usize {
+        let mut chg = false;
+        for ri in 0..tc.fx.rows() {
+            let caller = tc.fx.d.as_slice()[ri] as usize;
+            if caller >= nd || tc.fx.pass.as_slice()[ri] != tc.last_pass.as_slice()[caller] { continue; }
+            if has_coll.as_slice()[caller] { continue; }
+            let fk = tc.fx.kind.as_slice()[ri];
+            if fk != tc_facts.T_FN && fk != tc_facts.T_METHOD && fk != tc_facts.T_TRAIT && fk != tc_facts.T_NEXT { continue; }
+            let callee = tc.fx.decl.as_slice()[ri] as usize;
+            if callee < nd && has_coll.as_slice()[callee] {
+                has_coll.as_mut_slice()[caller] = true;
+                chg = true;
+            }
+        }
+        if !chg { break; }
+    }
+    return has_coll;
+}
+
+fn step_tile_block(
+    m: &mir.Mir,
+    tab: &types.Table,
+    gt: &gpu_types.GpuTypes,
+    has_coll: &[bool],
+    fx: &tc_facts.Facts,
+    b: usize,
+    blk: usize,
+    nl: usize,
+    is_tile: &[bool],
+    cur_st: &mut [u8],
+    cur_sa: &mut [u32],
+    cur_sb: &mut [u32],
+    ref_target: &mut [u32],
+    report: bool,
+    ev_tl: &mut vec.Vec<u32>,
+    ev_usa: &mut vec.Vec<u32>,
+    ev_usb: &mut vec.Vec<u32>,
+    ev_unode: &mut vec.Vec<u32>,
+    ev_csa: &mut vec.Vec<u32>,
+    ev_csb: &mut vec.Vec<u32>,
+) {
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let st0 = m.lo(b, mir.P_STMT);
+    let o0 = m.lo(b, mir.P_OPND);
+    let s0 = st0 + m.b_stm.as_slice()[k0 + blk] as usize;
+    let ns = m.b_nstm.as_slice()[k0 + blk] as usize;
+    for st in s0..s0 + ns {
+        let sk = m.stm.kind.as_slice()[st];
+        if sk == mir.K_DEAD || sk == mir.K_DROP || sk == mir.K_ACTIVATE { continue; }
+        let oo = o0 + m.stm.opd_lo.as_slice()[st] as usize;
+        let no = m.stm.opd_n.as_slice()[st] as usize;
+        if report {
+            for oi_k in oo..oo + no {
+                if m.o_mode.as_slice()[oi_k] == mir.O_CONST { continue; }
+                let ol = m.o_local.as_slice()[oi_k] as usize;
+                if ol >= nl { continue; }
+                let tl = if is_tile[ol] then ol else if ref_target[ol] != NONE then ref_target[ol] as usize else NONE as usize;
+                if tl < nl && cur_st[tl] == TS_KILLED {
+                    ev_tl.push(tl as% u32);
+                    ev_usa.push(m.o_sa.as_slice()[oi_k]);
+                    ev_usb.push(m.o_sb.as_slice()[oi_k]);
+                    ev_unode.push(m.o_node.as_slice()[oi_k]);
+                    ev_csa.push(cur_sa[tl]);
+                    ev_csb.push(cur_sb[tl]);
+                }
+            }
+        }
+        if sk != mir.K_ASSIGN { continue; }
+        let dst = m.stm.local.as_slice()[st] as usize;
+        let rv = m.stm.rv.as_slice()[st];
+        if (rv == mir.RV_REF || rv == mir.RV_REF_MUT) && dst < nl {
+            let ln = m.stm.loan.as_slice()[st] as usize;
+            let n0 = m.lo(b, mir.P_LOAN);
+            if n0 + ln < m.n_local.len() {
+                let base = m.n_local.as_slice()[n0 + ln] as usize;
+                if base < nl && is_tile[base] {
+                    if report && cur_st[base] == TS_KILLED {
+                        ev_tl.push(base as% u32);
+                        ev_usa.push(m.stm.sa.as_slice()[st]);
+                        ev_usb.push(m.stm.sb.as_slice()[st]);
+                        ev_unode.push(m.stm.node.as_slice()[st]);
+                        ev_csa.push(cur_sa[base]);
+                        ev_csb.push(cur_sb[base]);
+                    }
+                    ref_target[dst] = base as% u32;
+                }
+            }
+            continue;
+        }
+        if rv == mir.RV_USE && no > 0 && m.o_mode.as_slice()[oo] != mir.O_CONST {
+            let ol = m.o_local.as_slice()[oo] as usize;
+            let src_t = if ol < nl && is_tile[ol] then ol else if ol < nl && ref_target[ol] != NONE then ref_target[ol] as usize else NONE as usize;
+            if src_t < nl && dst < nl && is_tile[dst] {
+                cur_st[dst] = cur_st[src_t];
+                cur_sa[dst] = cur_sa[src_t];
+                cur_sb[dst] = cur_sb[src_t];
+            } else if ol < nl && ref_target[ol] != NONE && dst < nl {
+                ref_target[dst] = ref_target[ol];
+            }
+            continue;
+        }
+        if rv == mir.RV_CALL {
+            let aux = m.stm.aux.as_slice()[st] as usize;
+            let callee = if aux < fx.decl.len() then fx.decl.as_slice()[aux] else NONE;
+            let coll = callee != NONE && (callee as usize) < has_coll.len() && has_coll[callee as usize];
+            if coll {
+                let csa = m.stm.sa.as_slice()[st];
+                let csb = m.stm.sb.as_slice()[st];
+                for l in 0..nl {
+                    if is_tile[l] && cur_st[l] == TS_ALIVE {
+                        cur_st[l] = TS_KILLED;
+                        cur_sa[l] = csa;
+                        cur_sb[l] = csb;
+                    }
+                }
+            }
+            if dst < nl && is_tile[dst] && (callee == gt.tile_load || callee == gt.tile_load_2d || is_tile_adt(tab, gt, m.l_ty.as_slice()[l0 + dst])) {
+                cur_st[dst] = TS_ALIVE;
+                cur_sa[dst] = NONE;
+                cur_sb[dst] = NONE;
+            }
+        }
+    }
+}
+
+fn check_tile_body(
+    d: &mut diag.Diags,
+    s: &diag_borrow_sub.Src,
+    gt: &gpu_types.GpuTypes,
+    has_coll: &[bool],
+    fx: &tc_facts.Facts,
+    b: usize,
+) -> bool {
+    let m = s.m;
+    let tab = s.tab;
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let nl = m.hi(b, mir.P_LOCAL) - l0;
+    let mut is_tile = col.filled(nl, false);
+    let mut any_tile = false;
+    for l in 0..nl {
+        if is_tile_adt(tab, gt, m.l_ty.as_slice()[l0 + l]) {
+            is_tile.as_mut_slice()[l] = true;
+            any_tile = true;
+        } else if is_tile_or_ref(tab, gt, m.l_ty.as_slice()[l0 + l]) && m.l_role.as_slice()[l0 + l] == mir.R_PARAM {
+            is_tile.as_mut_slice()[l] = true;
+            any_tile = true;
+        }
+    }
+    if !any_tile { return false; }
+
+    let cfg = mir_set.of_body(m, b);
+    let nb = cfg.blocks();
+    let mut in_st = col.filled(nb * nl, TS_UNINIT);
+    let mut in_sa = col.filled(nb * nl, NONE);
+    let mut in_sb = col.filled(nb * nl, NONE);
+    let mut out_st = col.filled(nb * nl, TS_UNINIT);
+    let mut out_sa = col.filled(nb * nl, NONE);
+    let mut out_sb = col.filled(nb * nl, NONE);
+    let mut blk_seen = col.filled(nb, false);
+    let mut ref_target = col.filled(nl, NONE);
+
+    for l in 0..nl {
+        if is_tile.as_slice()[l] && (m.l_role.as_slice()[l0 + l] == mir.R_PARAM || m.l_role.as_slice()[l0 + l] == mir.R_CAPTURE) {
+            in_st.as_mut_slice()[l] = TS_ALIVE;
+        }
+    }
+
+    let mut cur_st = col.filled(nl, TS_UNINIT);
+    let mut cur_sa = col.filled(nl, NONE);
+    let mut cur_sb = col.filled(nl, NONE);
+    let mut ev_tl = vec.Vec::<u32>.new();
+    let mut ev_usa = vec.Vec::<u32>.new();
+    let mut ev_usb = vec.Vec::<u32>.new();
+    let mut ev_unode = vec.Vec::<u32>.new();
+    let mut ev_csa = vec.Vec::<u32>.new();
+    let mut ev_csb = vec.Vec::<u32>.new();
+
+    for _ in 0..16usize {
+        let mut changed = false;
+        for oi in 0..cfg.order.len() {
+            let blk = cfg.order.as_slice()[oi] as usize;
+            let preds = cfg.preds(blk as% u32);
+            if blk == 0 {
+                for l in 0..nl {
+                    cur_st.as_mut_slice()[l] = in_st.as_slice()[l];
+                    cur_sa.as_mut_slice()[l] = in_sa.as_slice()[l];
+                    cur_sb.as_mut_slice()[l] = in_sb.as_slice()[l];
+                }
+            } else {
+                for l in 0..nl {
+                    cur_st.as_mut_slice()[l] = TS_UNINIT;
+                    cur_sa.as_mut_slice()[l] = NONE;
+                    cur_sb.as_mut_slice()[l] = NONE;
+                }
+                for pi in 0..preds.len() {
+                    let p = preds[pi] as usize;
+                    if !blk_seen.as_slice()[p] { continue; }
+                    let po = p * nl;
+                    for l in 0..nl {
+                        if !is_tile.as_slice()[l] { continue; }
+                        let ps = out_st.as_slice()[po + l];
+                        let cs = cur_st.as_slice()[l];
+                        let psa = out_sa.as_slice()[po + l];
+                        let psb = out_sb.as_slice()[po + l];
+                        if ps > cs || (ps == TS_KILLED && cs == TS_KILLED && psa != NONE && (cur_sa.as_slice()[l] == NONE || psa < cur_sa.as_slice()[l])) {
+                            cur_st.as_mut_slice()[l] = ps;
+                            cur_sa.as_mut_slice()[l] = psa;
+                            cur_sb.as_mut_slice()[l] = psb;
+                        }
+                    }
+                }
+                let bo = blk * nl;
+                for l in 0..nl {
+                    in_st.as_mut_slice()[bo + l] = cur_st.as_slice()[l];
+                    in_sa.as_mut_slice()[bo + l] = cur_sa.as_slice()[l];
+                    in_sb.as_mut_slice()[bo + l] = cur_sb.as_slice()[l];
+                }
+            }
+            step_tile_block(m, tab, gt, has_coll, fx, b, blk, nl, is_tile.as_slice(), cur_st.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), ref_target.as_mut_slice(), false, &mut ev_tl, &mut ev_usa, &mut ev_usb, &mut ev_unode, &mut ev_csa, &mut ev_csb);
+            let bo = blk * nl;
+            for l in 0..nl {
+                if out_st.as_slice()[bo + l] != cur_st.as_slice()[l] || out_sa.as_slice()[bo + l] != cur_sa.as_slice()[l] {
+                    changed = true;
+                    out_st.as_mut_slice()[bo + l] = cur_st.as_slice()[l];
+                    out_sa.as_mut_slice()[bo + l] = cur_sa.as_slice()[l];
+                    out_sb.as_mut_slice()[bo + l] = cur_sb.as_slice()[l];
+                }
+            }
+            if !blk_seen.as_slice()[blk] {
+                blk_seen.as_mut_slice()[blk] = true;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+
+    for oi in 0..cfg.order.len() {
+        let blk = cfg.order.as_slice()[oi] as usize;
+        let bo = blk * nl;
+        for l in 0..nl {
+            cur_st.as_mut_slice()[l] = in_st.as_slice()[bo + l];
+            cur_sa.as_mut_slice()[l] = in_sa.as_slice()[bo + l];
+            cur_sb.as_mut_slice()[l] = in_sb.as_slice()[bo + l];
+        }
+        step_tile_block(m, tab, gt, has_coll, fx, b, blk, nl, is_tile.as_slice(), cur_st.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), ref_target.as_mut_slice(), true, &mut ev_tl, &mut ev_usa, &mut ev_usb, &mut ev_unode, &mut ev_csa, &mut ev_csb);
+    }
+
+    if ev_tl.len() == 0 { return false; }
+    let mut keys = vec.Vec::<u64>.with_capacity(ev_tl.len());
+    for i in 0..ev_tl.len() {
+        let usa = if ev_usa.as_slice()[i] != NONE then ev_usa.as_slice()[i] else 0u32;
+        keys.push(((usa as u64) << 32) | ev_tl.as_slice()[i] as u64);
+    }
+    let perm = sort.sort_perm(keys.as_slice());
+    let mut prev: u64 = 0xffff_ffff_ffff_ffff;
+    let mut nbuf = vec.Vec::<u8>.new();
+    for pi in 0..perm.len() {
+        let i = perm.as_slice()[pi] as usize;
+        if keys.as_slice()[i] == prev { continue; }
+        prev = keys.as_slice()[i];
+        let tl = ev_tl.as_slice()[i];
+        diag_borrow_sub.local_name(s, b, tl, &mut nbuf);
+        let usp = diag_borrow_sub.span_of(s, ev_usa.as_slice()[i], ev_usb.as_slice()[i], NONE, 0, ev_unode.as_slice()[i]);
+        let csp = diag_borrow_sub.span_of(s, ev_csa.as_slice()[i], ev_csb.as_slice()[i], NONE, 0, NONE);
+        d.begin(1111, "");
+        d.arg("name", nbuf.as_slice());
+        d.role("collective", csp.0, csp.1, csp.2);
+        d.end(usp.0, usp.1, usp.2);
+    }
+    return true;
+}
+
+// Collects top-level decls with `E1111` tile invalidation errors without marking `B_ERROR`.
+pub fn collect_tiles(
+    d: &mut diag.Diags,
+    m: &mir.Mir,
+    dg: &mir_ext.MirDiag,
+    ek: &bkinds_ext.ExtKinds,
+    cg: &callgraph.Graph,
+    kr: &gpu_reach.KernelReach,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    nm: &intern.Interned,
+    tc: &tc_rows.Typeck,
+    tree: &ast.Ast,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+) -> vec.Vec<u32> {
+    let mut err = vec.Vec::<u32>.new();
+    if !sg.gpu.gt.present() { return err; }
+    let has_coll = build_decl_has_collective(cg, kr, sg, ds, tc);
+    let bsrc = diag_borrow_sub.Src.{ m: m, md: dg, ek: ek, ds: ds, nm: nm, tab: &sg.cx.tab, mem_k: tc.tq.mem_k.as_slice(), mem_d: tc.tq.mem_d.as_slice(), tree: tree, t: t, mate: cut.mate.as_slice(), lx: lx, set: set };
+    for b in 0..m.bodies() {
+        if m.state.as_slice()[b] != mir.S_OK { continue; }
+        let td = top_decl_of(m, b);
+        if td == NONE { continue; }
+        if check_tile_body(d, &bsrc, &sg.gpu.gt, has_coll.as_slice(), &tc.fx, b) {
+            err.push(td);
+        }
+    }
+    return err;
+}
+
+// Checks `E1111` (`gpu.Tile` / `gpu.Tile2` used after the next collective) using `kr.has_collective`.
+pub fn check_tiles(
+    d: &mut diag.Diags,
+    m: &mir.Mir,
+    dg: &mir_ext.MirDiag,
+    ek: &bkinds_ext.ExtKinds,
+    cg: &callgraph.Graph,
+    kr: &gpu_reach.KernelReach,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    nm: &intern.Interned,
+    tc: &mut tc_rows.Typeck,
+    tree: &ast.Ast,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+) {
+    let err = collect_tiles(d, m, dg, ek, cg, kr, sg, ds, nm, tc, tree, t, cut, lx, set);
+    unsafety.mark(tc, err.as_slice(), tc_facts.B_ERROR);
+}

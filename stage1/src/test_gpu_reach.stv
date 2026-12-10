@@ -31,6 +31,8 @@ const STUB_OS: &str = "pub fn write_fd(fd: i32, b: &[u8]) {}\n";
 
 const STUB_RT_THREAD: &str = "pub fn start(f: fn()) {}\npub fn scope_spawn(f: fn()) {}\n";
 
+const STUB_PANIC: &str = "import runtime.os;\npub fn trap() {}\npub fn trap_err(msg: &str) { os.write_fd(2, [0u8; 0][0..0]); }\n";
+
 const STUB_VEC: &str = "import runtime.alloc;\npub struct Vec<T> { dummy: usize }\nimpl<T> Vec<T> {\n    pub fn new() -> Vec<T> { return Vec::<T>.{ dummy: 0 }; }\n    pub fn push(&mut self, x: T) {}\n}\n";
 
 const STUB_STRING: &str = "pub struct String { dummy: usize }\nimpl String {\n    pub fn new() -> String { return String.{ dummy: 0 }; }\n    pub fn push_str(&mut self, s: &str) {}\n    pub fn as_str(&self) -> &str from self { return \"\"; }\n}\n";
@@ -51,7 +53,7 @@ struct ReachRun {
     rec_short: bool,
 }
 
-fn run_gpu_prog(main_src: &str) -> ReachRun {
+fn run_gpu_prog_opts(main_src: &str, with_panic: bool) -> ReachRun {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -69,6 +71,7 @@ fn run_gpu_prog(main_src: &str) -> ReachRun {
     k.file(rt, "alloc", STUB_ALLOC);
     k.file(rt, "os", STUB_OS);
     k.file(rt, "thread", STUB_RT_THREAD);
+    if with_panic { k.file(rt, "panic", STUB_PANIC); }
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let mut d = diag.Diags.new();
@@ -90,6 +93,10 @@ fn run_gpu_prog(main_src: &str) -> ReachRun {
     let rows = d.order(ft.rank.as_slice());
     let rendered = diag_out.render(&d, rows.as_slice(), &ft, &o.set, false);
     return ReachRun.{ o: o, sg: sg, cg: cg, kr: kr, d: d, rendered: rendered, rec_short: rec_short };
+}
+
+fn run_gpu_prog(main_src: &str) -> ReachRun {
+    return run_gpu_prog_opts(main_src, false);
 }
 
 test fn e1101_all_six_features() {
@@ -164,4 +171,57 @@ test fn collectives_warp_shared_and_dead_arms() {
     debug.assert(r.kr.node_has_collective(kb) && r.kr.node_has_warp_op(kb) && r.kr.node_shared_bytes(kb) == 128, "k_block warp op + 32*f32 = 128B");
     debug.assert(r.kr.node_has_collective(kw) && r.kr.node_has_warp_op(kw) && r.kr.node_shared_bytes(kw) == 0, "k_warp facts");
     debug.assert(!r.kr.node_has_collective(ks) && !r.kr.node_has_warp_op(ks) && r.kr.node_shared_bytes(ks) == 48, "k_shared align16(40) = 48B");
+}
+
+test fn closures_nested_and_dynamic_edge_selection() {
+    let mut s = string.String.new();
+    s.push_str("import std.gpu;\nimport std.io;\n");
+    s.push_str("fn direct_or_val(n: i32) { if n > 0 { direct_or_val(n - 1); } }\n");
+    s.push_str("kernel fn k_ok_closure(t: gpu.Thread1) {\n");
+    s.push_str("    let f = fn(x: u32) -> u32 { return x + 1u32; };\n");
+    s.push_str("    let outer = fn(w: &gpu.Thread1) -> f32 {\n");
+    s.push_str("        let inner = fn(u: &gpu.Thread1) -> f32 { return gpu.block_reduce_add(u, 1.0f32); };\n");
+    s.push_str("        return inner(w);\n");
+    s.push_str("    };\n");
+    s.push_str("    let _ = f(1u32);\n    let _ = outer(&t);\n}\n");
+    s.push_str("kernel fn k_cl_io(t: gpu.Thread1) {\n");
+    s.push_str("    let outer = fn() {\n");
+    s.push_str("        let inner = fn() { io.print(\"z\"); };\n");
+    s.push_str("        inner();\n");
+    s.push_str("    };\n");
+    s.push_str("    outer();\n}\n");
+    s.push_str("kernel fn k_dyn_closure(t: gpu.Thread1, flag: u32) {\n");
+    s.push_str("    let a: fn() -> u32 = fn() -> u32 { return 1u32; };\n");
+    s.push_str("    let b: fn() -> u32 = fn() -> u32 { return 2u32; };\n");
+    s.push_str("    let g: fn() -> u32 = if flag > 0u32 then a else b;\n");
+    s.push_str("    let _ = g();\n}\n");
+    s.push_str("kernel fn k_mixed(t: gpu.Thread1) {\n");
+    s.push_str("    direct_or_val(1);\n");
+    s.push_str("    let f: fn(i32) = direct_or_val;\n");
+    s.push_str("    f(1);\n}\n");
+    let r = run_gpu_prog(s.as_str());
+    debug.assert(!r.d.bad.get(), "closure E1101/E1102 templates valid");
+    debug.assert(test_ffi_check.count(&r.d, 1101) == 1, "nested closure reaches io with 1 E1101");
+    debug.assert(test_ffi_check.count(&r.d, 1102) == 3, "dynamic closure + direct/fn-val cycles emit 3 E1102");
+    let b = r.rendered.as_slice();
+    debug.assert(test_kit.has(b, "I/O is reachable from kernel `main.k_cl_io`"), "nested closure caller_decl_of resolves k_cl_io");
+    let mm = r.o.module("main");
+    let kok = r.cg.of_decl.as_slice()[r.o.item(mm, "k_ok_closure") as usize];
+    debug.assert(r.kr.node_has_collective(kok) && r.kr.node_has_warp_op(kok) && r.kr.node_shared_bytes(kok) == 128, "unique nested closure propagates collective and shared_bytes");
+}
+
+test fn panic_trap_err_and_scc_shared_bytes() {
+    let trap_src = "import std.gpu;\nimport runtime.panic;\nkernel fn k_trap_err(t: gpu.Thread1) { panic.trap_err(\"err\"); }\n";
+    let rt = run_gpu_prog_opts(trap_src, true);
+    debug.assert(!rt.d.bad.get() && test_ffi_check.count(&rt.d, 1101) == 0, "trap_err stub stays out of runtime.os I/O");
+    let os_w = rt.cg.of_decl.as_slice()[rt.o.item(rt.o.module("runtime.os"), "write_fd") as usize];
+    debug.assert(!rt.kr.node_in_device(os_w), "runtime.os.write_fd not dragged into device BFS by trap_err");
+
+    let scc_src = "import std.gpu;\nfn leaf() { let _ = gpu.Shared::<[u32; 4]>.new(); }\nfn ping(n: i32) { leaf(); if n > 0 { pong(n - 1); } }\nfn pong(n: i32) { leaf(); ping(n - 1); }\nkernel fn k_scc(t: gpu.Thread1) { ping(1); }\n";
+    let rs = run_gpu_prog(scc_src);
+    let mm = rs.o.module("main");
+    let ks = rs.cg.of_decl.as_slice()[rs.o.item(mm, "k_scc") as usize];
+    let pg = rs.cg.of_decl.as_slice()[rs.o.item(mm, "ping") as usize];
+    let pn = rs.cg.of_decl.as_slice()[rs.o.item(mm, "pong") as usize];
+    debug.assert(rs.kr.node_shared_bytes(ks) == 16 && rs.kr.node_shared_bytes(pg) == 16 && rs.kr.node_shared_bytes(pn) == 16, "cyclic SCC counts each distinct external shared callee once");
 }

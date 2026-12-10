@@ -1142,9 +1142,9 @@ test fn an_unresolved_call_refuses_check() {
 }
 
 test fn a_refused_report_follows_the_errors() {
-    // an uninstanced user generic fn beside a Bag<u32> deny failure: no report; the deny clause's
-    // error is still found, the refusal said after it with exit 2
-    let src = "import std.vec;\nstruct Bag<T> { items: vec.Vec<T> }\nimpl<T> Bag<T> {\n    fn new() -> Bag<T> { return Bag::<T>.{ items: vec.Vec::<T>.new() }; }\n    fn put(&mut self, x: T) { self.items.push(x); }\n}\nkernel fn k() {}\nfn fill() without(alloc) {\n    let mut a = Bag::<u32>.new();\n    a.put(1u32);\n}\nfn main() { fill(); }\n";
+    // an unresolved `needs_drop` instance beside a Bag<u32> deny failure: no report; the deny
+    // clause's error is still found, the refusal said after it with exit 2
+    let src = "import std.vec;\nstruct Bag<T> { items: vec.Vec<T> }\nimpl<T> Bag<T> {\n    fn new() -> Bag<T> { return Bag::<T>.{ items: vec.Vec::<T>.new() }; }\n    fn put(&mut self, x: T) { self.items.push(x); }\n}\nfn probe<T>() -> bool {\n    if needs_drop::<(T, u8)>() { return true; }\n    return false;\n}\nfn fill() without(alloc) {\n    let mut a = Bag::<u32>.new();\n    a.put(1u32);\n}\nfn main() {\n    let _ = probe::<u32>();\n    fill();\n}\n";
     let e = run_disk(src, true);
     let b = e.err.as_slice();
     let at_err = end_of(b, "error[E1401]");

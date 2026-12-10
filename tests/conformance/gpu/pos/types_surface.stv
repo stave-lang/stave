@@ -50,10 +50,11 @@ fn use_device_types_2d(t: gpu.Thread2, x: gpu.In<f32>, y: gpu.Out<f32>) {
     let (_lx, _ly) = t.local();
     let (ix, iy) = t.block();
     let tile = gpu.tile_load_2d::<f32, 16, 16>(&t, x, 64, iy * 16, ix * 16);
-    let _sum = gpu.block_reduce_add(&t, tile.get(0, 0));
+    let t2v = tile.get(0, 0);
+    let _sum = gpu.block_reduce_add(&t, t2v);
     let _len_ok = gx + gy >= 0;
     match y.at(t) {
-        Option.Some(yi) => { *yi = tile.get(0, 0); }
+        Option.Some(yi) => { *yi = t2v; }
         Option.None => {}
     }
 }

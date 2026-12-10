@@ -13,6 +13,7 @@ import consteval;
 import decls;
 import generated.node_kinds;
 import generated.terminals;
+import gpu_types;
 import mb;
 import mir;
 import resolve;
@@ -1118,6 +1119,45 @@ impl mb.Builder {
             self.terminate(mir.T_UNREACHABLE, NONE, NONE);
             self.never_value();
         }
+    }
+
+    // Finishes `k.launch(&s, grid, args...)`: `NF` holds only buffer args (`PK_IN`/`PK_OUT`/
+    // `PK_ATOMIC_OUT`), excluding `&s`, `grid`, and scalar `Flat` args (`from <bufs>`).
+    pub fn klaunch_finish(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, row: usize, k: usize, ret: u32, end: u32) {
+        let kd = x.fx.decl.as_slice()[row] as usize;
+        let paren = x.fx.tok.as_slice()[row];
+        if !self.open() {
+            self.drop_pending(k);
+            self.value(mb.V_NEVER, 0, 0, 0, NONE);
+            return;
+        }
+        self.tmp.clear();
+        let mut nf: u32 = 0;
+        if is_ty(ret) && self.ref_like(x, ret) && kd < x.sg.gpu.is_kernel.len() {
+            let pks = x.sg.gpu.param_row(kd as% u32);
+            for j in 2..k {
+                let pi = 1 + (j - 2);
+                if pi < pks.len() && (pks[pi] == gpu_types.PK_IN || pks[pi] == gpu_types.PK_OUT || pks[pi] == gpu_types.PK_ATOMIC_OUT) {
+                    self.tmp.push((j as% u32) << 1);
+                    nf = nf + 1;
+                }
+            }
+        }
+        let s = self.put_temp(x, m, mir.RV_CALL, k, ret, n);
+        if s != NONE {
+            let si = s as usize;
+            self.stm.x.as_mut_slice()[si] = paren;
+            self.stm.aux.as_mut_slice()[si] = row as% u32;
+            if nf > 0 {
+                let f = self.stm.flags.as_slice()[si];
+                self.stm.flags.as_mut_slice()[si] = f | mir.SF_NAMED;
+            }
+            self.stm.w_lo.as_mut_slice()[si] = (m.words.len() - m.lo(self.body, mir.P_WORD)) as% u32;
+            self.stm.nf.as_mut_slice()[si] = nf;
+            self.stm.ns.as_mut_slice()[si] = 0;
+            m.words.extend_from_slice(self.tmp.as_slice());
+        }
+        if end != NONE { self.name_step(x, m, n, end); }
     }
 
     // ---------- chains ----------

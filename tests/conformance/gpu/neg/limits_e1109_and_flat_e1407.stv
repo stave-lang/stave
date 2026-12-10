@@ -1,0 +1,29 @@
+//~ CHECK-ONLY
+// E1109: constant threads-per-block and shared-memory limits; E1407: non-Flat by-value kernel parameter.
+import std.gpu;
+import std.string;
+
+struct BadArg {
+    pub s: string.String,
+}
+
+const BIG_G: gpu.Grid1 = gpu.Grid1.{ n: 4096, block: 1025u32 }; //~ ERROR E1109
+
+kernel fn big_shared(t: gpu.Thread1, x: gpu.In<u32>, bad_p: BadArg) { //~ ERROR E1109
+    //~^ ERROR E1407
+    let tile = gpu.tile_load::<u32, 16384>(&t, x, 0);
+    let _ = tile.get(0);
+    let _ = bad_p;
+}
+
+fn bad_configs(s: &gpu.Stream, dx: &gpu.Buf<u32>, n: usize) -> Result<(), gpu.Error> {
+    let _g1 = gpu.Grid1.cover(n, 2048u32);                                       //~ ERROR E1109
+    let _g2 = gpu.Grid2.cover(n, n, 64u32, 32u32);                               //~ ERROR E1109
+    let l = big_shared.launch(s, BIG_G, dx, BadArg.{ s: string.String.new() })?; //~ ERROR E1109
+    l.wait()?;
+    return Result.Ok(());
+}
+
+fn main() {
+    let _ = bad_configs;
+}

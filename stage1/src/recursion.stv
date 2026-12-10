@@ -431,15 +431,22 @@ pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &d
     return check_all_except(d, g, sg, ds, md, nm, lx, set, t, empty.as_slice());
 }
 
-// `check_all` excluding SCCs whose members belong to `skip` (device code checked separately).
+// `check_all` excluding SCCs whose members belong to `skip` (or are kernels / device-only nodes).
 pub fn check_all_except(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, skip: &[bool]) -> (u8, bool, bool) {
     let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
     if !g.whole && (g.unresolved || g.capped) { return (FX_REPORT, false, false); }
     let n = g.nodes();
+    let mut comb = callgraph.device_only(g, ds);
+    if skip.len() == n {
+        for i in 0..n {
+            if skip[i] { comb.as_mut_slice()[i] = true; }
+        }
+    }
+    let skip_s = comb.as_slice();
     let cx = context(g);
     if !g.whole {
-        let fx = partial_fx(g, ds, &cx, skip);
-        let lone_short = lone_recs(d, g, &cx, &nms, skip);
+        let fx = partial_fx(g, ds, &cx, skip_s);
+        let lone_short = lone_recs(d, g, &cx, &nms, skip_s);
         return (fx, fx != FX_REPORT, lone_short);
     }
     let count = cx.m_lo.len() - 1;
@@ -451,7 +458,7 @@ pub fn check_all_except(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs,
     let mut undecided = false;
     let mut short = false;
     for c in 0..count {
-        if !cx.cyclic(g, c) || scc_skipped(cx.members(c), skip) { continue; }
+        if !cx.cyclic(g, c) || scc_skipped(cx.members(c), skip_s) { continue; }
         if !cx.decided(c) {
             msg.stat.as_mut_slice()[c] = M_UNKNOWN;
             if surely_error(g, ds, cx.members(c)) {
@@ -489,7 +496,7 @@ pub fn check_all_except(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs,
         if !search.contains(said_sorted.as_slice(), search.pair(msg.code.as_slice()[c] as u32, msg.prim.as_slice()[c])) { short = true; }
     }
     let fx = if stop then FX_STOP else if undecided then FX_UNDECIDED else FX_REPORT;
-    let lone_short = lone_recs(d, g, &cx, &nms, skip);
+    let lone_short = lone_recs(d, g, &cx, &nms, skip_s);
     return (fx, short, lone_short);
 }
 
@@ -510,6 +517,7 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip
     let mut decl_cyc = col.filled(nd, false);
     let mut decl_unk = col.filled(nd, false);
     for i in 0..n {
+        if skip.len() == n && skip[i] { continue; }
         let d_i = g.decl.as_slice()[i];
         if d_i == NONE || g.kind.as_slice()[i] != callgraph.NK_FN { continue; }
         let c_i = cx.comp.as_slice()[i] as usize;
@@ -524,6 +532,7 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip
     let mut buf = vec.Vec::<u8>.new();
     let mut has_node = col.filled(nd, false);
     for i in 0..n {
+        if skip.len() == n && skip[i] { continue; }
         let d_i = g.decl.as_slice()[i];
         if d_i != NONE && g.kind.as_slice()[i] == callgraph.NK_FN { has_node.as_mut_slice()[d_i as usize] = true; }
     }
@@ -550,6 +559,7 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip
         reached.as_mut_slice()[g.to.as_slice()[e] as usize] = true;
     }
     for i in 0..n {
+        if skip.len() == n && skip[i] { continue; }
         let v = i as% u32;
         let inst = g.kind.as_slice()[i] == callgraph.NK_FN && g.args(v).len() > 0 && !g.lib.as_slice()[i];
         if !(g.sure_fn.as_slice()[i] || inst) || !is_rec(g, ds, v) { continue; }
