@@ -182,15 +182,18 @@ test fn empty_and_single() {
 
 test fn empty_segments_and_extremes() {
     // Non-empty segments holding 0 and u32::MAX must never be confused with empty_val.
-    let xs = [0xffff_ffffu32, 0, 0xffff_ffff, 0x8000_0000];
+    let xs_max = [0xffff_ffffu32, 0, 0xffff_ffff, 0x8000_0000];
     let vals = [10u32, 20, 5, 1];
     let off = [0u32, 0, 2, 2, 4, 4];
-    debug.assert(seg_reduce.min_by_offsets(&xs, &off, 0xffff_ffff).as_slice().eq(&[0xffff_ffffu32, 0, 0xffff_ffff, 0x8000_0000, 0xffff_ffff]), "min with max sentinel");
-    debug.assert(seg_reduce.max_by_offsets(&xs, &off, 0u32).as_slice().eq(&[0u32, 0xffff_ffff, 0, 0xffff_ffff, 0]), "max with 0 sentinel");
-    debug.assert(seg_reduce.argmin_by_offsets(&xs, &off).as_slice().eq(&[NONE, 1, NONE, 3, NONE]), "argmin empty vs populated");
+    debug.assert(seg_reduce.min_by_offsets(&xs_max, &off, 0xffff_ffff).as_slice().eq(&[0xffff_ffffu32, 0, 0xffff_ffff, 0x8000_0000, 0xffff_ffff]), "min with max sentinel");
+    debug.assert(seg_reduce.max_by_offsets(&xs_max, &off, 0u32).as_slice().eq(&[0u32, 0xffff_ffff, 0, 0xffff_ffff, 0]), "max with 0 sentinel");
+    debug.assert(seg_reduce.or_by_offsets(&xs_max, &off).as_slice().eq(&[0u32, 0xffff_ffff, 0, 0xffff_ffff, 0]), "or with max sentinel");
+    debug.assert(seg_reduce.argmin_by_offsets(&xs_max, &off).as_slice().eq(&[NONE, 1, NONE, 3, NONE]), "argmin empty vs populated");
+    let xs = [0x7fff_ffffu32, 1, 0x8000_0000, 0];
     ref_by_offsets(&xs, &vals, &off, 123u32, 456u32, "extremes offsets");
 
     let sids = [3u32, 1, 3, 1];
+    debug.assert(seg_reduce.min_by_id(5, &xs_max, &sids, 0xffff_ffffu32).as_slice().eq(&[0xffff_ffffu32, 0, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff]), "id min with max sentinel");
     ref_by_id(5, &xs, &vals, &sids, 0u32, NONE, "extremes by_id with empty buckets");
     ref_by_id(5, &xs, &vals, &sids, 0xffff_ffffu32, 0u32, "extremes by_id with max sentinel");
 }
@@ -218,7 +221,7 @@ test fn deterministic_tie_breaking_and_pick_loan() {
 }
 
 test fn permutation_invariance_by_id() {
-    let xs = [10u64, 1u64 << 63, 7, 1u64 << 63, 7, 25, 3];
+    let xs = [10u64, 1u64 << 62, 7, 1u64 << 62, 7, 25, 3];
     let vals = [8u32, 4, 2, 1, 9, 5, 0];
     let sids = [2u32, 0, 2, 0, 2, 4, 2];
     let rev = [6u32, 5, 4, 3, 2, 1, 0];
@@ -231,6 +234,18 @@ test fn permutation_invariance_by_id() {
     debug.assert(seg_reduce.min_by_id(5, &xs, &sids, ~0u64).as_slice().eq(seg_reduce.min_by_id(5, xs_r.as_slice(), sids_r.as_slice(), ~0u64).as_slice()), "min perm invariant");
     debug.assert(seg_reduce.max_by_id(5, &xs, &sids, 0u64).as_slice().eq(seg_reduce.max_by_id(5, xs_r.as_slice(), sids_r.as_slice(), 0u64).as_slice()), "max perm invariant");
     debug.assert(seg_reduce.min_keyed_by_id(5, &xs, &vals, &sids, NONE).as_slice().eq(seg_reduce.min_keyed_by_id(5, xs_r.as_slice(), vals_r.as_slice(), sids_r.as_slice(), NONE).as_slice()), "min_keyed perm invariant");
+
+    let hi = [~0u64, 1u64 << 63, 7, ~0u64];
+    let hi_v = [2u32, 1, 0, 3];
+    let hi_s = [1u32, 0, 1, 0];
+    let hi_rev = [3u32, 2, 1, 0];
+    let hi_r = perm.gather(&hi, &hi_rev);
+    let hi_vr = perm.gather(&hi_v, &hi_rev);
+    let hi_sr = perm.gather(&hi_s, &hi_rev);
+    debug.assert(seg_reduce.or_by_id(2, &hi, &hi_s).as_slice().eq(seg_reduce.or_by_id(2, hi_r.as_slice(), hi_sr.as_slice()).as_slice()), "or hi perm invariant");
+    debug.assert(seg_reduce.min_by_id(2, &hi, &hi_s, ~0u64).as_slice().eq(seg_reduce.min_by_id(2, hi_r.as_slice(), hi_sr.as_slice(), ~0u64).as_slice()), "min hi perm invariant");
+    debug.assert(seg_reduce.max_by_id(2, &hi, &hi_s, 0u64).as_slice().eq(seg_reduce.max_by_id(2, hi_r.as_slice(), hi_sr.as_slice(), 0u64).as_slice()), "max hi perm invariant");
+    debug.assert(seg_reduce.min_keyed_by_id(2, &hi, &hi_v, &hi_s, NONE).as_slice().eq(seg_reduce.min_keyed_by_id(2, hi_r.as_slice(), hi_vr.as_slice(), hi_sr.as_slice(), NONE).as_slice()), "min_keyed hi perm invariant");
 }
 
 test fn random_reductions() {

@@ -41,6 +41,11 @@ pub struct SccDag {
     pub dag_to: vec.Vec<u32>,
 }
 
+fn csr_slice(starts: &[u32], data: &[u32], id: u32) -> &[u32] from data {
+    let i = id as usize;
+    return &data[starts[i] as usize..starts[i + 1] as usize];
+}
+
 impl SccDag {
     pub fn nodes(&self) -> usize {
         return self.scc_of.len();
@@ -51,9 +56,7 @@ impl SccDag {
     }
 
     pub fn scc(&self, s: u32) -> &[u32] from self {
-        let a = self.scc_start.as_slice()[s as usize] as usize;
-        let b = self.scc_start.as_slice()[s as usize + 1] as usize;
-        return &self.scc_nodes.as_slice()[a..b];
+        return csr_slice(self.scc_start.as_slice(), self.scc_nodes.as_slice(), s);
     }
 
     pub fn level_count(&self) -> usize {
@@ -66,9 +69,7 @@ impl SccDag {
     }
 
     pub fn succ(&self, s: u32) -> &[u32] from self {
-        let a = self.dag_lo.as_slice()[s as usize] as usize;
-        let b = self.dag_lo.as_slice()[s as usize + 1] as usize;
-        return &self.dag_to.as_slice()[a..b];
+        return csr_slice(self.dag_lo.as_slice(), self.dag_to.as_slice(), s);
     }
 }
 
