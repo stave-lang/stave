@@ -1,0 +1,1362 @@
+// AArch64 scalar instruction selection: integer and float ALU, compares, `select`,
+// aggregates, enums, stack slots, memory accesses, slices, closures, and bounds checks.
+import abi;
+import analysis;
+import asm;
+import cast;
+import cg;
+import enc;
+import inst;
+import be.layout;
+import ir.arith;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.types;
+
+const SELECT_UNROLL: i64 = 64;
+
+pub fn is_op(op: u16) -> bool {
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM || op == tk.IR_T_KW_NEG { return true; }
+    if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return true; }
+    if op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT { return true; }
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP { return true; }
+    if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
+    if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_MUL_DOT_WIDE { return true; }
+    if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE { return true; }
+    if op == tk.IR_T_KW_SELECT || op == tk.IR_T_KW_MAKE || op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET { return true; }
+    if op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ENUM_DOT_TAG || op == tk.IR_T_ENUM_DOT_GET { return true; }
+    if op == tk.IR_T_KW_SLOT || op == tk.IR_T_KW_LOAD || op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM || op == tk.IR_T_MEM_DOT_FENCE_STREAM { return true; }
+    if op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_ADDR_DOT_ELEM { return true; }
+    if op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_SLICE_DOT_LEN || op == tk.IR_T_SLICE_DOT_PTR { return true; }
+    if op == tk.IR_T_FN_DOT_MAKE || op == tk.IR_T_CHECK_DOT_BOUNDS { return true; }
+    if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA { return true; }
+    if op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA { return true; }
+    return false;
+}
+
+fn sc_of(g: &cg.Cg, t: u32) -> Result<abi.Sc, cg.Fault> {
+    if t == cg.NONE { return Result.Err(cg.bad("scalar result expected")); }
+    return match g.cx.ty(t) {
+        abi.Ty.Sc(s) => Result.Ok(s),
+        abi.Ty.Bad(why) => Result.Err(abi.ty_fault(why)),
+        _ => Result.Err(cg.bad("scalar result expected")),
+    };
+}
+
+fn res_of(g: &cg.Cg, i: u32) -> Result<u32, cg.Fault> {
+    let v = g.ins_res(i);
+    if v == cg.NONE { return Result.Err(cg.bad("missing result")); }
+    return Result.Ok(v);
+}
+
+fn value_tid(g: &cg.Cg, o: cg.Opnd) -> Result<u32, cg.Fault> {
+    if o.kind != model.O_VALUE { return Result.Err(cg.bad("value operand expected")); }
+    let t = g.val_tid(o.id);
+    if t == cg.NONE { return Result.Err(cg.bad("value out of range")); }
+    return Result.Ok(t);
+}
+
+fn is_pow2(x: u64) -> bool {
+    return x != 0 && (x & (x - 1)) == 0;
+}
+
+fn tzcnt64(x: u64) -> u32 {
+    if x == 0 { return 64; }
+    let mut v = x;
+    let mut n: u32 = 0;
+    if (v & 0xffff_ffffu64) == 0 {
+        n = n + 32;
+        v = v >> 32;
+    }
+    if (v & 0xffffu64) == 0 {
+        n = n + 16;
+        v = v >> 16;
+    }
+    if (v & 0xffu64) == 0 {
+        n = n + 8;
+        v = v >> 8;
+    }
+    if (v & 0xfu64) == 0 {
+        n = n + 4;
+        v = v >> 4;
+    }
+    if (v & 0x3u64) == 0 {
+        n = n + 2;
+        v = v >> 2;
+    }
+    if (v & 0x1u64) == 0 { n = n + 1; }
+    return n;
+}
+
+fn const_elem(k: Option<arith.I128>, len: u64) -> Option<u64> {
+    return match k {
+        Option.Some(c) => if c.hi == 0 && c.lo < len then Option.Some(c.lo) else Option.None,
+        Option.None => Option.None,
+    };
+}
+
+fn cmp_imm12(c: Option<arith.I128>) -> (bool, bool, u64) {
+    match c {
+        Option.Some(v) => {
+            if v.hi == 0 && v.lo < 4096 { return (true, false, v.lo); }
+            if v.hi == ~0u64 {
+                let mag = 0u64 -% v.lo;
+                if mag >= 1 && mag <= 4095 { return (true, true, mag); }
+            }
+        }
+        Option.None => {}
+    }
+    return (false, false, 0);
+}
+
+fn icond(op: u16, signed: bool) -> asm.Cond {
+    if op == tk.IR_T_KW_EQ { return asm.Cond.Eq; }
+    if op == tk.IR_T_KW_NE { return asm.Cond.Ne; }
+    if signed {
+        if op == tk.IR_T_KW_LT { return asm.Cond.Lt; }
+        if op == tk.IR_T_KW_LE { return asm.Cond.Le; }
+        if op == tk.IR_T_KW_GT { return asm.Cond.Gt; }
+        return asm.Cond.Ge;
+    }
+    if op == tk.IR_T_KW_LT { return asm.Cond.Lo; }
+    if op == tk.IR_T_KW_LE { return asm.Cond.Ls; }
+    if op == tk.IR_T_KW_GT { return asm.Cond.Hi; }
+    return asm.Cond.Hs;
+}
+
+fn fcond(op: u16) -> asm.Cond {
+    if op == tk.IR_T_KW_EQ { return asm.Cond.Eq; }
+    if op == tk.IR_T_KW_NE { return asm.Cond.Ne; }
+    if op == tk.IR_T_KW_LT { return asm.Cond.Mi; }
+    if op == tk.IR_T_KW_LE { return asm.Cond.Ls; }
+    if op == tk.IR_T_KW_GT { return asm.Cond.Gt; }
+    return asm.Cond.Ge;
+}
+
+fn mirror_cmp(op: u16) -> u16 {
+    if op == tk.IR_T_KW_LT { return tk.IR_T_KW_GT; }
+    if op == tk.IR_T_KW_LE { return tk.IR_T_KW_GE; }
+    if op == tk.IR_T_KW_GT { return tk.IR_T_KW_LT; }
+    if op == tk.IR_T_KW_GE { return tk.IR_T_KW_LE; }
+    return op;
+}
+
+fn is_fn_opnd(g: &cg.Cg, o: cg.Opnd) -> bool {
+    if o.kind == model.O_FUNC { return true; }
+    if o.kind == model.O_VALUE {
+        let t = g.val_tid(o.id);
+        return t != cg.NONE && (t as usize) < g.m.types.len() && g.m.types.tag_of(t) == types.TK_FN;
+    }
+    return false;
+}
+
+pub fn load_to_v(g: &mut cg.Cg, vd: asm.VReg, o: cg.Opnd, s: abi.Sc) -> Result<(), cg.Fault> {
+    if o.kind == model.O_VALUE {
+        let v = o.id;
+        let is_fpr = match g.vkind(v) {
+            analysis.Vk.Fpr(_) => true,
+            _ => false,
+        };
+        if is_fpr {
+            match g.cached(v) {
+                Option.Some(r) => {
+                    if r != vd.num() { g.a.fmov(s.fp(), vd, cg.vr(r)); }
+                    return Result.Ok(());
+                }
+                Option.None => {}
+            }
+        }
+        return g.ldf(cg.vec_size(s.vsize_code()), vd, cg.SP, g.home(v));
+    }
+    if o.kind == model.O_CONST {
+        return match g.float_bits(o) {
+            Option.Some(bits) => g.mat_f(vd, s.fp(), bits),
+            Option.None => Result.Err(cg.bad("float constant")),
+        };
+    }
+    return Result.Err(cg.bad("non-float operand into an FP register"));
+}
+
+pub fn load_fat(g: &mut cg.Cg, r0: asm.Reg, r1: asm.Reg, o: cg.Opnd) -> Result<(), cg.Fault> {
+    if o.kind == model.O_VALUE {
+        let h = g.home(o.id);
+        g.ld(inst.MemSize.X, false, r0, cg.SP, h)?;
+        return g.ld(inst.MemSize.X, false, r1, cg.SP, h + 8);
+    }
+    if o.kind == model.O_STR {
+        let (sym, so, len) = g.cx.str_ref(g.m, o.id)?;
+        cg.ck(g.a.addr_of_sym(r0, sym, so))?;
+        return cg.ck(g.a.mov_imm(cg.X, r1, len));
+    }
+    if o.kind == model.O_FUNC {
+        let s = g.cx.func_sym(o.id)?;
+        cg.ck(g.a.addr_of_sym(r0, s, 0))?;
+        return cg.ck(g.a.mov(cg.X, r1, cg.ZR));
+    }
+    return Result.Err(cg.bad("fat pointer operand"));
+}
+
+fn result_v0(g: &mut cg.Cg, v: u32) -> Result<(), cg.Fault> {
+    let is_dead = match g.vkind(v) {
+        analysis.Vk.Dead => true,
+        _ => false,
+    };
+    if is_dead { return Result.Ok(()); }
+    match g.owned(v) {
+        Option.Some(own) => {
+            match g.vkind(v) {
+                analysis.Vk.Fpr(s) => { g.a.fmov(s.fp(), cg.vr(own), cg.vr(0)); }
+                _ => { cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0)))?; }
+            }
+            return Result.Ok(());
+        }
+        Option.None => {
+            g.bind_f(v, 0, true);
+            return Result.Ok(());
+        }
+    }
+}
+
+fn ibin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32, site: u32) -> Result<(), cg.Fault> {
+    let bits = s.bits();
+    let ra = g.use_g(a)?;
+    let is_add_sub = op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB;
+    let mut has_imm = false;
+    let mut imm: u64 = 0;
+    if is_add_sub {
+        match g.int_const(bo) {
+            Option.Some(c) => {
+                if c.hi == 0 && c.lo < 4096 {
+                    has_imm = true;
+                    imm = c.lo;
+                }
+            }
+            Option.None => {}
+        }
+    }
+    let rb = if has_imm then cg.ZR else g.use_g(bo)?;
+    let rd = g.def_g(v)?;
+    let w = if bits == 32 then cg.W else cg.X;
+    if is_add_sub {
+        let flags = bits >= 32;
+        let is_add = op == tk.IR_T_KW_ADD;
+        let aop = if is_add then (if flags then inst.AddSub.Adds else inst.AddSub.Add) else (if flags then inst.AddSub.Subs else inst.AddSub.Sub);
+        let ww = if flags then w else cg.X;
+        if has_imm {
+            cg.ck(g.a.addsub_imm(aop, ww, rd, ra, imm))?;
+        } else {
+            cg.ck(g.a.addsub_reg(aop, ww, rd, ra, rb, inst.Shift.Lsl, 0))?;
+        }
+        let l = g.trap(cg.PK_OVERFLOW, site);
+        if flags {
+            let cond = if s.signed() then asm.Cond.Vs else if is_add then asm.Cond.Hs else asm.Cond.Lo;
+            cg.ck(g.a.b_cond(cond, l))?;
+            if bits == 32 && s.signed() { cg.ck(g.a.sxt(cg.X, rd, rd, inst.Ext.W))?; }
+        } else {
+            cast.range_check(g, rd, s, l)?;
+        }
+        return Result.Ok(());
+    }
+    if op == tk.IR_T_KW_MUL {
+        let l = g.trap(cg.PK_OVERFLOW, site);
+        let signed = s.signed();
+        if bits == 64 && signed {
+            cg.ck(g.a.mul(cg.X, rd, ra, rb))?;
+            let t = g.tmp_g()?;
+            cg.ck(g.a.smulh(t, ra, rb))?;
+            cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, cg.ZR, t, rd, inst.Shift.Asr, 63))?;
+            cg.ck(g.a.b_cond(asm.Cond.Ne, l))?;
+        } else if bits == 64 && !signed {
+            let t = g.tmp_g()?;
+            cg.ck(g.a.umulh(t, ra, rb))?;
+            cg.ck(g.a.cbnz(cg.X, t, l))?;
+            cg.ck(g.a.mul(cg.X, rd, ra, rb))?;
+        } else if bits == 32 && signed {
+            cg.ck(g.a.smull(rd, ra, rb))?;
+            cast.range_check(g, rd, s, l)?;
+        } else if bits == 32 && !signed {
+            cg.ck(g.a.umull(rd, ra, rb))?;
+            cast.range_check(g, rd, s, l)?;
+        } else {
+            cg.ck(g.a.mul(cg.X, rd, ra, rb))?;
+            cast.range_check(g, rd, s, l)?;
+        }
+        return Result.Ok(());
+    }
+    let l0 = g.trap(cg.PK_DIV_BY_ZERO, site);
+    cg.ck(g.a.cbz(cg.X, rb, l0))?;
+    if s.signed() {
+        let lo = g.trap(cg.PK_OVERFLOW, site);
+        let t = g.tmp_g()?;
+        let (rmin, _) = s.range();
+        cg.ck(g.a.mov_imm(cg.X, t, rmin.lo))?;
+        cg.ck(g.a.cmn_imm(cg.X, rb, 1))?;
+        cg.ck(g.a.ccmp(cg.X, ra, t, 0, asm.Cond.Eq))?;
+        cg.ck(g.a.b_cond(asm.Cond.Eq, lo))?;
+    }
+    if op == tk.IR_T_KW_DIV {
+        if s.signed() {
+            return cg.ck(g.a.sdiv(cg.X, rd, ra, rb));
+        }
+        return cg.ck(g.a.udiv(cg.X, rd, ra, rb));
+    }
+    let q = g.tmp_g()?;
+    if s.signed() {
+        cg.ck(g.a.sdiv(cg.X, q, ra, rb))?;
+    } else {
+        cg.ck(g.a.udiv(cg.X, q, ra, rb))?;
+    }
+    return cg.ck(g.a.msub(cg.X, rd, q, rb, ra));
+}
+
+fn sat(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    let ra = g.use_g(a)?;
+    let rb = g.use_g(bo)?;
+    let rd = g.def_g(v)?;
+    let i64_max: u64 = 0x7fff_ffff_ffff_ffffu64;
+    if s.bits() == 64 {
+        let is_add = op == tk.IR_T_ADD_DOT_SAT;
+        let is_sub = op == tk.IR_T_SUB_DOT_SAT;
+        if (is_add || is_sub) && s.signed() {
+            let t = g.tmp_g()?;
+            cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, t, ra, 63))?;
+            cg.ck(g.a.logic_imm(inst.Logic.Eor, cg.X, t, t, i64_max))?;
+            let o = if is_add then inst.AddSub.Adds else inst.AddSub.Subs;
+            cg.ck(g.a.addsub_reg(o, cg.X, rd, ra, rb, inst.Shift.Lsl, 0))?;
+            return cg.ck(g.a.csel(cg.X, rd, t, rd, asm.Cond.Vs));
+        }
+        if is_add && !s.signed() {
+            cg.ck(g.a.addsub_reg(inst.AddSub.Adds, cg.X, rd, ra, rb, inst.Shift.Lsl, 0))?;
+            return cg.ck(g.a.csinv(cg.X, rd, rd, cg.ZR, asm.Cond.Lo));
+        }
+        if is_sub && !s.signed() {
+            cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, rd, ra, rb, inst.Shift.Lsl, 0))?;
+            return cg.ck(g.a.csel(cg.X, rd, rd, cg.ZR, asm.Cond.Hs));
+        }
+        if s.signed() {
+            let t = g.tmp_g()?;
+            cg.ck(g.a.logic_reg(inst.Logic.Eor, cg.X, t, ra, rb, inst.Shift.Lsl, 0))?;
+            cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, t, t, 63))?;
+            cg.ck(g.a.logic_imm(inst.Logic.Eor, cg.X, t, t, i64_max))?;
+            cg.ck(g.a.mul(cg.X, rd, ra, rb))?;
+            let hi = g.tmp_g()?;
+            cg.ck(g.a.smulh(hi, ra, rb))?;
+            cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, cg.ZR, hi, rd, inst.Shift.Asr, 63))?;
+            return cg.ck(g.a.csel(cg.X, rd, rd, t, asm.Cond.Eq));
+        }
+        let hi = g.tmp_g()?;
+        cg.ck(g.a.umulh(hi, ra, rb))?;
+        cg.ck(g.a.mul(cg.X, rd, ra, rb))?;
+        cg.ck(g.a.cmp_imm(cg.X, hi, 0))?;
+        return cg.ck(g.a.csinv(cg.X, rd, rd, cg.ZR, asm.Cond.Eq));
+    }
+    if op == tk.IR_T_ADD_DOT_SAT {
+        cg.ck(g.a.add(cg.X, rd, ra, rb))?;
+    } else if op == tk.IR_T_SUB_DOT_SAT {
+        cg.ck(g.a.sub(cg.X, rd, ra, rb))?;
+    } else {
+        cg.ck(g.a.mul(cg.X, rd, ra, rb))?;
+    }
+    let (_, tmax) = s.range();
+    if s.signed() {
+        return cast.clamp(g, rd, arith.I128_MIN, arith.I128_MAX, true, s);
+    }
+    if op == tk.IR_T_SUB_DOT_SAT {
+        cg.ck(g.a.cmp_imm(cg.X, rd, 0))?;
+        return cg.ck(g.a.csel(cg.X, rd, cg.ZR, rd, asm.Cond.Lt));
+    }
+    let t = g.tmp_g()?;
+    cg.ck(g.a.mov_imm(cg.X, t, tmax.lo))?;
+    cg.ck(g.a.cmp(cg.X, rd, t))?;
+    return cg.ck(g.a.csel(cg.X, rd, t, rd, asm.Cond.Hi));
+}
+
+fn shift(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, n: cg.Opnd, v: u32, site: u32) -> Result<(), cg.Fault> {
+    let bits = s.bits() as u64;
+    let ra = g.use_g(a)?;
+    let sh = if op == tk.IR_T_KW_SHR then (if s.signed() then inst.Shift.Asr else inst.Shift.Lsr) else inst.Shift.Lsl;
+    let mut rd = cg.ZR;
+    match g.int_const(n) {
+        Option.Some(c) => {
+            rd = g.def_g(v)?;
+            if op == tk.IR_T_SHL_DOT_WRAP {
+                let k = (c.lo & (bits - 1)) as% u32;
+                cg.ck(g.a.shift_imm(sh, cg.X, rd, ra, k))?;
+            } else if c.hi != 0 || c.lo >= bits {
+                let l = g.trap(cg.PK_OVERFLOW, site);
+                cg.ck(g.a.b(l))?;
+                return cg.ck(g.a.mov(cg.X, rd, ra));
+            } else {
+                cg.ck(g.a.shift_imm(sh, cg.X, rd, ra, c.lo as% u32))?;
+            }
+        }
+        Option.None => {
+            let rn = g.use_g(n)?;
+            rd = g.def_g(v)?;
+            if op == tk.IR_T_SHL_DOT_WRAP {
+                if bits == 64 {
+                    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.X, rd, ra, rn))?;
+                } else if bits == 32 {
+                    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.W, rd, ra, rn))?;
+                } else {
+                    let t = g.tmp_g()?;
+                    cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, t, rn, bits - 1))?;
+                    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.X, rd, ra, t))?;
+                }
+            } else {
+                let l = g.trap(cg.PK_OVERFLOW, site);
+                cg.ck(g.a.cmp_imm(cg.X, rn, bits))?;
+                cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
+                cg.ck(g.a.shift_reg(sh, cg.X, rd, ra, rn))?;
+            }
+        }
+    }
+    if op != tk.IR_T_KW_SHR { cast.norm(g, rd, s)?; }
+    return Result.Ok(());
+}
+
+fn masked_count_src(g: &mut cg.Cg, bits: u8, ra: asm.Reg) -> Result<asm.Reg, cg.Fault> {
+    if bits == 64 { return Result.Ok(ra); }
+    let t = g.tmp_g()?;
+    if bits == 32 {
+        cg.ck(g.a.mov(cg.W, t, ra))?;
+        return Result.Ok(t);
+    }
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, t, ra, (1u64 << (bits as u64)) - 1))?;
+    return Result.Ok(t);
+}
+
+fn count_op(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    let bits = s.bits();
+    let ra = g.use_g(a)?;
+    let rd = g.def_g(v)?;
+    if op == tk.IR_T_KW_POPCOUNT {
+        let src = masked_count_src(g, bits, ra)?;
+        let v31 = cg.v31();
+        cg.ck(g.a.fmov_from_gpr(asm.Fp.D, v31, src))?;
+        g.a.cnt_8b(v31, v31);
+        g.a.addv_8b(v31, v31);
+        return cg.ck(g.a.fmov_to_gpr(asm.Fp.S, rd, v31));
+    }
+    if op == tk.IR_T_KW_CLZ {
+        if bits == 64 { return cg.ck(g.a.clz(cg.X, rd, ra)); }
+        if bits == 32 { return cg.ck(g.a.clz(cg.W, rd, ra)); }
+        let src = masked_count_src(g, bits, ra)?;
+        cg.ck(g.a.clz(cg.W, rd, src))?;
+        return cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.W, rd, rd, (32u32 - (bits as u32)) as u64));
+    }
+    if bits == 64 {
+        cg.ck(g.a.rbit(cg.X, rd, ra))?;
+        return cg.ck(g.a.clz(cg.X, rd, rd));
+    }
+    if bits == 32 {
+        cg.ck(g.a.rbit(cg.W, rd, ra))?;
+        return cg.ck(g.a.clz(cg.W, rd, rd));
+    }
+    let t = g.tmp_g()?;
+    cg.ck(g.a.logic_imm(inst.Logic.Orr, cg.W, t, ra, 1u64 << (bits as u64)))?;
+    cg.ck(g.a.rbit(cg.W, t, t))?;
+    return cg.ck(g.a.clz(cg.W, rd, t));
+}
+
+fn mul_wide(g: &mut cg.Cg, i: u32, a: cg.Opnd, bo: cg.Opnd) -> Result<(), cg.Fault> {
+    let v = res_of(g, i)?;
+    let t = g.ins_ty(i);
+    if t == cg.NONE { return Result.Err(cg.bad("mul.wide type")); }
+    cast.check_layout(g, t)?;
+    if abi.fields(&g.cx.layouts, t) != 2 { return Result.Err(cg.bad("mul.wide result")); }
+    let (ok0, o0, et) = abi.field(&g.cx.layouts, t, 0);
+    let (ok1, o1, _) = abi.field(&g.cx.layouts, t, 1);
+    if !ok0 || !ok1 { return Result.Err(cg.bad("mul.wide result")); }
+    let (wide, signed) = match g.cx.ty(et) {
+        abi.Ty.Sc(abi.Sc.Int.{ bits, signed }) => (bits == 64, signed),
+        _ => { return Result.Err(cg.bad("mul.wide operand")); }
+    };
+    let ra = g.use_g(a)?;
+    let rb = g.use_g(bo)?;
+    let lo = g.tmp_g()?;
+    let hi = g.tmp_g()?;
+    let h = g.home(v);
+    if wide {
+        if signed {
+            cg.ck(g.a.smulh(hi, ra, rb))?;
+        } else {
+            cg.ck(g.a.umulh(hi, ra, rb))?;
+        }
+        cg.ck(g.a.mul(cg.X, lo, ra, rb))?;
+        g.st(inst.MemSize.X, hi, cg.SP, h + (o0 as% i64))?;
+        return g.st(inst.MemSize.X, lo, cg.SP, h + (o1 as% i64));
+    }
+    if signed {
+        cg.ck(g.a.smull(lo, ra, rb))?;
+    } else {
+        cg.ck(g.a.umull(lo, ra, rb))?;
+    }
+    cg.ck(g.a.shift_imm(if signed then inst.Shift.Asr else inst.Shift.Lsr, cg.X, hi, lo, 32))?;
+    g.st(inst.MemSize.W, hi, cg.SP, h + (o0 as% i64))?;
+    return g.st(inst.MemSize.W, lo, cg.SP, h + (o1 as% i64));
+}
+
+fn fbin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    if s.is_half() { return Result.Err(cg.unsup("f16/bf16 scalar arithmetic")); }
+    let fp = s.fp();
+    let is_s = match fp {
+        asm.Fp.S => true,
+        asm.Fp.D => false,
+    };
+    if op == tk.IR_T_KW_REM {
+        g.flush_all()?;
+        let d0 = cg.vr(0);
+        let d1 = cg.vr(1);
+        load_to_v(g, d0, a, s)?;
+        load_to_v(g, d1, bo, s)?;
+        if is_s {
+            cg.ck(g.a.fcvt(asm.Fp.D, d0, asm.Fp.S, d0))?;
+            cg.ck(g.a.fcvt(asm.Fp.D, d1, asm.Fp.S, d1))?;
+        }
+        g.a.bl_sym(g.cx.fmod_sym);
+        if is_s { cg.ck(g.a.fcvt(asm.Fp.S, d0, asm.Fp.D, d0))?; }
+        return result_v0(g, v);
+    }
+    let fa = g.use_f(a, s)?;
+    let fb = g.use_f(bo, s)?;
+    let rd = g.def_f(v)?;
+    let fop = if op == tk.IR_T_KW_ADD then inst.FpBin.Add else if op == tk.IR_T_KW_SUB then inst.FpBin.Sub else if op == tk.IR_T_KW_MUL then inst.FpBin.Mul else inst.FpBin.Div;
+    g.a.fp_bin(fop, fp, rd, fa, fb);
+    return Result.Ok(());
+}
+
+// Emits compare instruction `i` (on int or float scalars) as flags only; returns the condition under which compare is true.
+pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
+    let args = g.args(i);
+    if args.n != 2 { return Result.Err(cg.bad("compare operands")); }
+    let mut op = g.op(i);
+    let mut a = g.arg(args, 0)?;
+    let mut bo = g.arg(args, 1)?;
+    let ot = match g.otype(a) {
+        Option.Some(t) => Option.Some(t),
+        Option.None => g.otype(bo),
+    };
+    let s = match ot {
+        Option.Some(abi.Ty.Sc(s)) => s,
+        _ => { return Result.Err(cg.bad("fused compare of a non-scalar")); }
+    };
+    if s.float_fmt().is_some() {
+        let (fa, fp) = cast.float_in(g, a, s)?;
+        let (fb, _) = cast.float_in(g, bo, s)?;
+        g.a.fcmp(fp, fa, fb);
+        return Result.Ok(fcond(op));
+    }
+    if g.int_const(a).is_some() && g.int_const(bo).is_none() {
+        let tmp = a;
+        a = bo;
+        bo = tmp;
+        op = mirror_cmp(op);
+    }
+    let ra = g.use_g(a)?;
+    let (is_imm, is_neg, mag) = cmp_imm12(g.int_const(bo));
+    if is_imm && !is_neg {
+        cg.ck(g.a.cmp_imm(cg.X, ra, mag))?;
+    } else if is_imm && is_neg {
+        cg.ck(g.a.cmn_imm(cg.X, ra, mag))?;
+    } else {
+        let rb = g.use_g(bo)?;
+        cg.ck(g.a.cmp(cg.X, ra, rb))?;
+    }
+    return Result.Ok(icond(op, s.signed()));
+}
+
+fn compare(g: &mut cg.Cg, op_in: u16, a_in: cg.Opnd, bo_in: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    if is_fn_opnd(g, a_in) || is_fn_opnd(g, bo_in) {
+        let rd = g.def_g(v)?;
+        load_fat(g, cg.s16(), cg.s17(), a_in)?;
+        load_fat(g, cg.s15(), rd, bo_in)?;
+        cg.ck(g.a.logic_reg(inst.Logic.Eor, cg.X, cg.s16(), cg.s16(), cg.s15(), inst.Shift.Lsl, 0))?;
+        cg.ck(g.a.logic_reg(inst.Logic.Eor, cg.X, cg.s17(), cg.s17(), rd, inst.Shift.Lsl, 0))?;
+        cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, cg.s16(), cg.s16(), cg.s17(), inst.Shift.Lsl, 0))?;
+        cg.ck(g.a.cmp_imm(cg.X, cg.s16(), 0))?;
+        return cg.ck(g.a.cset(cg.W, rd, if op_in == tk.IR_T_KW_EQ then asm.Cond.Eq else asm.Cond.Ne));
+    }
+    let ot = match g.otype(a_in) {
+        Option.Some(t) => Option.Some(t),
+        Option.None => g.otype(bo_in),
+    };
+    match ot {
+        Option.None => {
+            let x = match g.int_const(a_in) {
+                Option.Some(c) => c,
+                Option.None => { return Result.Err(cg.bad("compare operands")); }
+            };
+            let y = match g.int_const(bo_in) {
+                Option.Some(c) => c,
+                Option.None => { return Result.Err(cg.bad("compare operands")); }
+            };
+            let mut r = false;
+            if op_in == tk.IR_T_KW_EQ {
+                r = arith.i128_eq(x, y);
+            } else if op_in == tk.IR_T_KW_NE {
+                r = !arith.i128_eq(x, y);
+            } else if op_in == tk.IR_T_KW_LT {
+                r = arith.i128_lt(x, y);
+            } else if op_in == tk.IR_T_KW_LE {
+                r = !arith.i128_lt(y, x);
+            } else if op_in == tk.IR_T_KW_GT {
+                r = arith.i128_lt(y, x);
+            } else {
+                r = !arith.i128_lt(x, y);
+            }
+            let rd = g.def_g(v)?;
+            return cg.ck(g.a.mov_imm(cg.X, rd, if r then 1u64 else 0u64));
+        }
+        Option.Some(abi.Ty.Sc(s)) => {
+            if s.float_fmt().is_some() {
+                let (fa, fp) = cast.float_in(g, a_in, s)?;
+                let (fb, _) = cast.float_in(g, bo_in, s)?;
+                let rd = g.def_g(v)?;
+                g.a.fcmp(fp, fa, fb);
+                return cg.ck(g.a.cset(cg.W, rd, fcond(op_in)));
+            }
+            let mut op = op_in;
+            let mut a = a_in;
+            let mut bo = bo_in;
+            if g.int_const(a).is_some() && g.int_const(bo).is_none() {
+                let tmp = a;
+                a = bo;
+                bo = tmp;
+                op = mirror_cmp(op);
+            }
+            let ra = g.use_g(a)?;
+            let (is_imm, is_neg, mag) = cmp_imm12(g.int_const(bo));
+            let mut rb = cg.ZR;
+            if !is_imm { rb = g.use_g(bo)?; }
+            let rd = g.def_g(v)?;
+            if !is_imm {
+                cg.ck(g.a.cmp(cg.X, ra, rb))?;
+            } else if !is_neg {
+                cg.ck(g.a.cmp_imm(cg.X, ra, mag))?;
+            } else {
+                cg.ck(g.a.cmn_imm(cg.X, ra, mag))?;
+            }
+            return cg.ck(g.a.cset(cg.W, rd, icond(op, s.signed())));
+        }
+        Option.Some(abi.Ty.Bad(why)) => { return Result.Err(abi.ty_fault(why)); }
+        Option.Some(_) => { return Result.Err(cg.bad("compare of an aggregate")); }
+    }
+}
+
+fn copy_into(g: &mut cg.Cg, v: u32, t: abi.Ty, o: cg.Opnd) -> Result<(), cg.Fault> {
+    match t {
+        abi.Ty.Sc(s) => {
+            if s.is_fp() {
+                let fa = g.use_f(o, s)?;
+                let rd = g.def_f(v)?;
+                g.a.fmov(s.fp(), rd, fa);
+                return Result.Ok(());
+            }
+            let ra = g.use_g(o)?;
+            let rd = g.def_g(v)?;
+            return cg.ck(g.a.mov(cg.X, rd, ra));
+        }
+        abi.Ty.Vec(vt) => {
+            if g.vregs() {
+                let r = g.use_vec(o, vt)?;
+                return g.def_vec(v, r, vt);
+            }
+            return g.put(o, t, cg.SP, g.home(v));
+        }
+        abi.Ty.Fat | abi.Ty.Mem.{ size: _, al: _ } => {
+            return g.put(o, t, cg.SP, g.home(v));
+        }
+        abi.Ty.Bad(why) => { return Result.Err(abi.ty_fault(why)); }
+    }
+}
+
+fn mchunk(g: &mut cg.Cg, o: cg.Opnd, sz: inst.MemSize, k: i64, rt: asm.Reg) -> Result<(), cg.Fault> {
+    if o.kind == model.O_VALUE {
+        return g.ld(sz, false, rt, cg.SP, g.home(o.id) + k);
+    }
+    let is_x = match sz {
+        inst.MemSize.X => true,
+        _ => false,
+    };
+    if o.kind == model.O_STR && is_x {
+        let (sym, so, len) = g.cx.str_ref(g.m, o.id)?;
+        if k == 0 { return cg.ck(g.a.addr_of_sym(rt, sym, so)); }
+        return cg.ck(g.a.mov_imm(cg.X, rt, len));
+    }
+    if o.kind == model.O_FUNC && is_x {
+        if k == 0 {
+            let s = g.cx.func_sym(o.id)?;
+            return cg.ck(g.a.addr_of_sym(rt, s, 0));
+        }
+        return cg.ck(g.a.mov_imm(cg.X, rt, 0));
+    }
+    return Result.Err(cg.bad("aggregate operand must be a value"));
+}
+
+fn select_tail(g: &mut cg.Cg, ab: asm.Reg, ao: i64, bb: asm.Reg, bo: i64, db: asm.Reg, dof: i64, from: i64, size: u32) -> Result<(), cg.Fault> {
+    let mut k = from;
+    let szs: [i64; 3] = [4, 2, 1];
+    let mszs: [inst.MemSize; 3] = [inst.MemSize.W, inst.MemSize.H, inst.MemSize.B];
+    for idx in 0..3 {
+        let c = szs[idx];
+        if (size as i64) - k < c { continue; }
+        let sz = mszs[idx];
+        g.ld(sz, false, cg.s16(), bb, bo + k)?;
+        g.ld(sz, false, cg.s15(), ab, ao + k)?;
+        cg.ck(g.a.csel(cg.W, cg.s15(), cg.s15(), cg.s16(), asm.Cond.Ne))?;
+        g.st(sz, cg.s15(), db, dof + k)?;
+        k = k + c;
+    }
+    return Result.Ok(());
+}
+
+fn select_mem(g: &mut cg.Cg, rc: asm.Reg, h: i64, a: cg.Opnd, bo: cg.Opnd, size: u32) -> Result<(), cg.Fault> {
+    let n8 = (size / 8) as i64;
+    let tail = (size % 8) != 0;
+    let both_vals = a.kind == model.O_VALUE && bo.kind == model.O_VALUE;
+    if !both_vals && (tail || n8 > SELECT_UNROLL) {
+        return Result.Err(cg.bad("aggregate operand must be a value"));
+    }
+    if n8 <= SELECT_UNROLL {
+        cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
+        let mut k: i64 = 0;
+        while k < n8 {
+            mchunk(g, bo, inst.MemSize.X, 8 * k, cg.s16())?;
+            mchunk(g, a, inst.MemSize.X, 8 * k, cg.s15())?;
+            cg.ck(g.a.csel(cg.X, cg.s15(), cg.s15(), cg.s16(), asm.Cond.Ne))?;
+            g.st(inst.MemSize.X, cg.s15(), cg.SP, h + 8 * k)?;
+            k = k + 1;
+        }
+        if both_vals && tail {
+            return select_tail(g, cg.SP, g.home(a.id), cg.SP, g.home(bo.id), cg.SP, h, n8 * 8, size);
+        }
+        return Result.Ok(());
+    }
+    let ha = g.home(a.id);
+    let hb = g.home(bo.id);
+    let pa = g.tmp_g()?;
+    let pb = g.tmp_g()?;
+    let pd = g.tmp_g()?;
+    g.add_imm(pa, cg.SP, ha)?;
+    g.add_imm(pb, cg.SP, hb)?;
+    g.add_imm(pd, cg.SP, h)?;
+    cg.ck(g.a.mov_imm(cg.X, cg.s17(), n8 as% u64))?;
+    cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
+    let top = g.a.new_label();
+    cg.ck(g.a.bind(top))?;
+    cg.ck(g.a.ldr(inst.MemSize.X, cg.s15(), inst.Addr.Post(pa, 8)))?;
+    cg.ck(g.a.ldr(inst.MemSize.X, cg.s16(), inst.Addr.Post(pb, 8)))?;
+    cg.ck(g.a.csel(cg.X, cg.s15(), cg.s15(), cg.s16(), asm.Cond.Ne))?;
+    cg.ck(g.a.str(inst.MemSize.X, cg.s15(), inst.Addr.Post(pd, 8)))?;
+    cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.s17(), cg.s17(), 1))?;
+    cg.ck(g.a.cbnz(cg.X, cg.s17(), top))?;
+    if !tail { return Result.Ok(()); }
+    let at = -(n8 * 8);
+    return select_tail(g, pa, at, pb, at, pd, at, n8 * 8, size);
+}
+
+fn select_op(g: &mut cg.Cg, t: abi.Ty, c: cg.Opnd, a: cg.Opnd, bo: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+    match g.int_const(c) {
+        Option.Some(k) => {
+            let o = if k.hi != 0 || k.lo != 0 then a else bo;
+            return copy_into(g, v, t, o);
+        }
+        Option.None => {}
+    }
+    match t {
+        abi.Ty.Sc(s) => {
+            if s.is_fp() {
+                let rc = g.use_g(c)?;
+                let fa = g.use_f(a, s)?;
+                let fb = g.use_f(bo, s)?;
+                let rd = g.def_f(v)?;
+                cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
+                g.a.fcsel(s.fp(), rd, fa, fb, asm.Cond.Ne);
+                return Result.Ok(());
+            }
+            let rc = g.use_g(c)?;
+            let ra = g.use_g(a)?;
+            let rb = g.use_g(bo)?;
+            let rd = g.def_g(v)?;
+            cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
+            return cg.ck(g.a.csel(cg.X, rd, ra, rb, asm.Cond.Ne));
+        }
+        abi.Ty.Vec(vt) => {
+            if g.vregs() {
+                let rc = g.use_g(c)?;
+                let va = g.use_vec(a, vt)?;
+                let vb = g.use_vec(bo, vt)?;
+                let rd = g.dst_vec(v)?;
+                cg.ck(g.a.cmp_imm(cg.W, rc, 0))?;
+                cg.ck(g.a.csetm(cg.X, cg.s15(), asm.Cond.Ne))?;
+                cg.ck(g.a.dup_gpr(enc.Arr.D2, rd, cg.s15()))?;
+                cg.ck(g.a.vlogic(enc.VLogic.Bsl, enc.Arr.B16, rd, va, vb))?;
+                return g.def_vec(v, rd, vt);
+            }
+            let rc = g.use_g(c)?;
+            let h = g.home(v);
+            return select_mem(g, rc, h, a, bo, t.size());
+        }
+        abi.Ty.Fat | abi.Ty.Mem.{ size: _, al: _ } => {
+            let rc = g.use_g(c)?;
+            let h = g.home(v);
+            return select_mem(g, rc, h, a, bo, t.size());
+        }
+        abi.Ty.Bad(why) => { return Result.Err(abi.ty_fault(why)); }
+    }
+}
+
+fn index_addr(g: &mut cg.Cg, base: asm.Reg, idx: asm.Reg, stride: u64) -> Result<(), cg.Fault> {
+    if stride == 0 { return Result.Ok(()); }
+    if is_pow2(stride) {
+        return cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, base, base, idx, inst.Shift.Lsl, tzcnt64(stride)));
+    }
+    let t = g.tmp_g()?;
+    cg.ck(g.a.mov_imm(cg.X, t, stride))?;
+    return cg.ck(g.a.madd(cg.X, base, idx, t, base));
+}
+
+fn bounds_reg(g: &mut cg.Cg, ri: asm.Reg, len: u64, site: u32) -> Result<(), cg.Fault> {
+    let l = g.trap(cg.PK_BOUNDS, site);
+    if len < 4096 {
+        cg.ck(g.a.cmp_imm(cg.X, ri, len))?;
+    } else {
+        let t = g.tmp_g()?;
+        cg.ck(g.a.mov_imm(cg.X, t, len))?;
+        cg.ck(g.a.cmp(cg.X, ri, t))?;
+    }
+    return cg.ck(g.a.b_cond(asm.Cond.Hs, l));
+}
+
+fn get_set(g: &mut cg.Cg, op: u16, i: u32, site: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    let v = res_of(g, i)?;
+    let agg = match g.arg(args, 0) {
+        Result.Ok(o) => o,
+        Result.Err(_) => { return Result.Err(cg.bad("get operand")); }
+    };
+    if agg.kind != model.O_VALUE { return Result.Err(cg.bad("get of a non-value")); }
+    let at = value_tid(g, agg)?;
+    let idx = match g.arg(args, 1) {
+        Result.Ok(o) => o,
+        Result.Err(_) => { return Result.Err(cg.bad("index")); }
+    };
+    cast.check_layout(g, at)?;
+    let size = g.cx.layouts.size(at) as% u32;
+    let ha = g.home(agg.id);
+    let hv = g.home(v);
+    let shp = g.cx.layouts.shape(at);
+    let k = g.int_const(idx);
+    let mut off: i64 = 0;
+    let mut fty: u32 = cg.NONE;
+    let mut dynamic = false;
+    let mut stride: u64 = 0;
+    let mut len: u64 = 0;
+    if shp == layout.SH_FIELDS {
+        match k {
+            Option.Some(kc) => {
+                if kc.hi != 0 || kc.lo >= (abi.fields(&g.cx.layouts, at) as u64) {
+                    return Result.Err(cg.bad("field"));
+                }
+                let (_, foff, ft_id) = abi.field(&g.cx.layouts, at, kc.lo as usize);
+                off = foff as% i64;
+                fty = ft_id;
+            }
+            Option.None => { return Result.Err(cg.bad("get/set index")); }
+        }
+    } else if shp == layout.SH_ARRAY {
+        let (ok_a, elem, astride, alen) = abi.array(&g.cx.layouts, g.m, at);
+        if !ok_a { return Result.Err(cg.bad("get/set index")); }
+        fty = elem;
+        match const_elem(k, alen) {
+            Option.Some(kc) => { off = (kc *% astride) as% i64; }
+            Option.None => {
+                dynamic = true;
+                stride = astride;
+                len = alen;
+            }
+        }
+    } else {
+        return Result.Err(cg.bad("get/set index"));
+    }
+    let ft = g.cx.ty(fty);
+    if op == tk.IR_T_KW_GET {
+        if !dynamic { return g.take(v, ft, cg.SP, ha + off); }
+        let ri = g.use_g(idx)?;
+        bounds_reg(g, ri, len, site)?;
+        let base = g.tmp_g()?;
+        g.add_imm(base, cg.SP, ha)?;
+        index_addr(g, base, ri, stride)?;
+        return g.take(v, ft, base, 0);
+    }
+    let val = match g.arg(args, 2) {
+        Result.Ok(o) => o,
+        Result.Err(_) => { return Result.Err(cg.bad("set value")); }
+    };
+    if !dynamic {
+        g.memcpy(cg.SP, hv, cg.SP, ha, size)?;
+        return g.put(val, ft, cg.SP, hv + off);
+    }
+    let ri = g.use_g(idx)?;
+    bounds_reg(g, ri, len, site)?;
+    g.memcpy(cg.SP, hv, cg.SP, ha, size)?;
+    let base = g.tmp_g()?;
+    g.add_imm(base, cg.SP, hv)?;
+    index_addr(g, base, ri, stride)?;
+    return g.put(val, ft, base, 0);
+}
+
+fn bounds_op(g: &mut cg.Cg, i_opnd: cg.Opnd, n_opnd: cg.Opnd, site: u32) -> Result<(), cg.Fault> {
+    let ib = g.int_bits(i_opnd);
+    let nb = g.int_bits(n_opnd);
+    match (ib, nb) {
+        (Option.Some(a), Option.Some(c)) => {
+            if a >= c {
+                let l = g.trap(cg.PK_BOUNDS, site);
+                cg.ck(g.a.b(l))?;
+            }
+        }
+        (Option.None, Option.Some(k)) => {
+            if k < 4096 {
+                let l = g.trap(cg.PK_BOUNDS, site);
+                let ri = g.use_g(i_opnd)?;
+                cg.ck(g.a.cmp_imm(cg.X, ri, k))?;
+                cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
+            } else {
+                let l = g.trap(cg.PK_BOUNDS, site);
+                let ri = g.use_g(i_opnd)?;
+                let rn = g.use_g(n_opnd)?;
+                cg.ck(g.a.cmp(cg.X, ri, rn))?;
+                cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
+            }
+        }
+        (Option.Some(k), Option.None) => {
+            if k < 4096 {
+                let l = g.trap(cg.PK_BOUNDS, site);
+                let rn = g.use_g(n_opnd)?;
+                cg.ck(g.a.cmp_imm(cg.X, rn, k))?;
+                cg.ck(g.a.b_cond(asm.Cond.Ls, l))?;
+            } else {
+                let l = g.trap(cg.PK_BOUNDS, site);
+                let ri = g.use_g(i_opnd)?;
+                let rn = g.use_g(n_opnd)?;
+                cg.ck(g.a.cmp(cg.X, ri, rn))?;
+                cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
+            }
+        }
+        (Option.None, Option.None) => {
+            let l = g.trap(cg.PK_BOUNDS, site);
+            let ri = g.use_g(i_opnd)?;
+            let rn = g.use_g(n_opnd)?;
+            cg.ck(g.a.cmp(cg.X, ri, rn))?;
+            cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
+        }
+    }
+    return Result.Ok(());
+}
+
+fn prefetch_op(g: &mut cg.Cg, op: u16, p: cg.Opnd, idx: cg.Opnd) -> Result<(), cg.Fault> {
+    let write = op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA;
+    let stream = op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA;
+    let mut level = enc.PrefLevel.L1;
+    if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 {
+        level = enc.PrefLevel.L2;
+    } else if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 {
+        level = enc.PrefLevel.L3;
+    }
+    let kind = if write then enc.PrefKind.Pst else enc.PrefKind.Pld;
+    let pt = value_tid(g, p)?;
+    let (ok_p, inner) = abi.pointee(g.m, pt);
+    if !ok_p { return Result.Err(cg.bad("prefetch of a non-pointer")); }
+    cast.check_layout(g, inner)?;
+    let stride = g.cx.layouts.size(inner);
+    let rb = g.use_g(p)?;
+    let t = g.tmp_g()?;
+    match g.int_const(idx) {
+        Option.Some(k) => {
+            g.add_imm(t, rb, (k.lo as% i64) *% (stride as% i64))?;
+        }
+        Option.None => {
+            let ri = g.use_g(idx)?;
+            if stride == 0 {
+                cg.ck(g.a.mov(cg.X, t, rb))?;
+            } else if is_pow2(stride) {
+                cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, t, rb, ri, inst.Shift.Lsl, tzcnt64(stride)))?;
+            } else {
+                let s = g.tmp_g()?;
+                cg.ck(g.a.mov_imm(cg.X, s, stride))?;
+                cg.ck(g.a.madd(cg.X, t, ri, s, rb))?;
+            }
+        }
+    }
+    return cg.ck(g.a.prfm(enc.Prefetch.{ kind: kind, level: level, stream: stream }, inst.Addr.Off(t, 0)));
+}
+
+fn elem_addr(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    let v = res_of(g, i)?;
+    let p = match g.arg(args, 0) {
+        Result.Ok(o) => o,
+        Result.Err(_) => { return Result.Err(cg.bad("addr.elem pointer")); }
+    };
+    let idx = match g.arg(args, 1) {
+        Result.Ok(o) => o,
+        Result.Err(_) => { return Result.Err(cg.bad("addr.elem index")); }
+    };
+    let pt = value_tid(g, p)?;
+    let (ok_p, inner) = abi.pointee(g.m, pt);
+    if !ok_p { return Result.Err(cg.bad("addr.elem of a non-pointer")); }
+    let et = if (inner as usize) < g.m.types.len() && (g.m.types.tag_of(inner) == types.TK_ARRAY || g.m.types.tag_of(inner) == types.TK_SLICE) then g.m.types.a_of(inner) else inner;
+    cast.check_layout(g, et)?;
+    let stride = g.cx.layouts.size(et);
+    if p.kind != model.O_VALUE { return Result.Err(cg.bad("addr.elem pointer")); }
+    let is_mem = match g.vkind(p.id) {
+        analysis.Vk.Mem(_) => true,
+        _ => false,
+    };
+    let mut rb = cg.ZR;
+    if is_mem {
+        let t = g.tmp_g()?;
+        g.ld(inst.MemSize.X, false, t, cg.SP, g.home(p.id))?;
+        rb = t;
+    } else {
+        rb = g.use_g(p)?;
+    }
+    match g.int_const(idx) {
+        Option.Some(k) => {
+            let off = (k.lo as% i64) *% (stride as% i64);
+            let rd = g.def_g(v)?;
+            return g.add_imm(rd, rb, off);
+        }
+        Option.None => {}
+    }
+    let ri = g.use_g(idx)?;
+    let rd = g.def_g(v)?;
+    if stride == 0 { return cg.ck(g.a.mov(cg.X, rd, rb)); }
+    if is_pow2(stride) {
+        return cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, rd, rb, ri, inst.Shift.Lsl, tzcnt64(stride)));
+    }
+    let t = g.tmp_g()?;
+    cg.ck(g.a.mov_imm(cg.X, t, stride))?;
+    return cg.ck(g.a.madd(cg.X, rd, ri, t, rb));
+}
+
+pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let op = g.op(i);
+    let ty = g.ins_ty(i);
+    let args = g.args(i);
+    let site = g.site(i);
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM {
+        let s = sc_of(g, ty)?;
+        let v = res_of(g, i)?;
+        let a = g.arg(args, 0)?;
+        let b = g.arg(args, 1)?;
+        if s.float_fmt().is_some() { return fbin(g, op, s, a, b, v); }
+        return ibin(g, op, s, a, b, v, site);
+    }
+    if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP {
+        let s = sc_of(g, ty)?;
+        let v = res_of(g, i)?;
+        let ra = g.use_g(g.arg(args, 0)?)?;
+        let rb = g.use_g(g.arg(args, 1)?)?;
+        let rd = g.def_g(v)?;
+        let w = if s.bits() == 32 then cg.W else cg.X;
+        if op == tk.IR_T_ADD_DOT_WRAP {
+            cg.ck(g.a.add(w, rd, ra, rb))?;
+        } else if op == tk.IR_T_SUB_DOT_WRAP {
+            cg.ck(g.a.sub(w, rd, ra, rb))?;
+        } else {
+            cg.ck(g.a.mul(w, rd, ra, rb))?;
+        }
+        return cast.norm(g, rd, s);
+    }
+    if op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT {
+        let s = sc_of(g, ty)?;
+        let v = res_of(g, i)?;
+        return sat(g, op, s, g.arg(args, 0)?, g.arg(args, 1)?, v);
+    }
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
+        let s = sc_of(g, ty)?;
+        let v = res_of(g, i)?;
+        return shift(g, op, s, g.arg(args, 0)?, g.arg(args, 1)?, v, site);
+    }
+    if op == tk.IR_T_KW_NEG {
+        let s = sc_of(g, ty)?;
+        let v = res_of(g, i)?;
+        let a = g.arg(args, 0)?;
+        if s.is_half() {
+            let ra = g.use_g(a)?;
+            let rd = g.def_g(v)?;
+            cg.ck(g.a.logic_imm(inst.Logic.Eor, cg.X, rd, ra, 0x8000))?;
+            return cg.ck(g.a.uxt(rd, rd, inst.Ext.H));
+        }
+        if s.is_fp() {
+            let fa = g.use_f(a, s)?;
+            let rd = g.def_f(v)?;
+            g.a.fp_un(inst.FpUn.Neg, s.fp(), rd, fa);
+            return Result.Ok(());
+        }
+        let ra = g.use_g(a)?;
+        let rd = g.def_g(v)?;
+        let l = g.trap(cg.PK_OVERFLOW, site);
+        let bits = s.bits();
+        if bits == 64 {
+            cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, rd, cg.ZR, ra, inst.Shift.Lsl, 0))?;
+            return cg.ck(g.a.b_cond(asm.Cond.Vs, l));
+        }
+        if bits == 32 {
+            cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.W, rd, cg.ZR, ra, inst.Shift.Lsl, 0))?;
+            cg.ck(g.a.b_cond(asm.Cond.Vs, l))?;
+            return cg.ck(g.a.sxt(cg.X, rd, rd, inst.Ext.W));
+        }
+        cg.ck(g.a.neg(cg.X, rd, ra))?;
+        return cast.range_check(g, rd, s, l);
+    }
+    if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR {
+        let v = res_of(g, i)?;
+        let mut a = g.arg(args, 0)?;
+        let mut c = g.arg(args, 1)?;
+        if g.int_const(a).is_some() && g.int_const(c).is_none() {
+            let tmp = a;
+            a = c;
+            c = tmp;
+        }
+        let lop = if op == tk.IR_T_KW_AND then inst.Logic.And else if op == tk.IR_T_KW_OR then inst.Logic.Orr else inst.Logic.Eor;
+        let ra = g.use_g(a)?;
+        match g.int_bits(c) {
+            Option.Some(k) => {
+                if asm.encode_logical(k, 64).is_some() {
+                    let rd = g.def_g(v)?;
+                    return cg.ck(g.a.logic_imm(lop, cg.X, rd, ra, k));
+                }
+            }
+            Option.None => {}
+        }
+        let rb = g.use_g(c)?;
+        let rd = g.def_g(v)?;
+        return cg.ck(g.a.logic_reg(lop, cg.X, rd, ra, rb, inst.Shift.Lsl, 0));
+    }
+    if op == tk.IR_T_KW_NOT {
+        let s = sc_of(g, ty)?;
+        let v = res_of(g, i)?;
+        let ra = g.use_g(g.arg(args, 0)?)?;
+        let rd = g.def_g(v)?;
+        let is_bool = match s {
+            abi.Sc.Bool => true,
+            _ => false,
+        };
+        if is_bool { return cg.ck(g.a.logic_imm(inst.Logic.Eor, cg.X, rd, ra, 1)); }
+        cg.ck(g.a.mvn(cg.X, rd, ra))?;
+        if !s.signed() { cast.norm(g, rd, s)?; }
+        return Result.Ok(());
+    }
+    if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ {
+        let s = sc_of(g, ty)?;
+        let v = res_of(g, i)?;
+        return count_op(g, op, s, g.arg(args, 0)?, v);
+    }
+    if op == tk.IR_T_MUL_DOT_WIDE {
+        return mul_wide(g, i, g.arg(args, 0)?, g.arg(args, 1)?);
+    }
+    if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE {
+        let v = res_of(g, i)?;
+        return compare(g, op, g.arg(args, 0)?, g.arg(args, 1)?, v);
+    }
+    if op == tk.IR_T_KW_SELECT {
+        let v = res_of(g, i)?;
+        if ty == cg.NONE { return Result.Err(cg.bad("select type")); }
+        return select_op(g, g.cx.ty(ty), g.arg(args, 0)?, g.arg(args, 1)?, g.arg(args, 2)?, v);
+    }
+    if op == tk.IR_T_KW_MAKE {
+        let v = res_of(g, i)?;
+        if ty == cg.NONE { return Result.Err(cg.bad("make type")); }
+        cast.check_layout(g, ty)?;
+        let h = g.home(v);
+        let shp = g.cx.layouts.shape(ty);
+        if shp == layout.SH_FIELDS {
+            let n = abi.fields(&g.cx.layouts, ty);
+            for k in 0..n {
+                let (_, off, ft) = abi.field(&g.cx.layouts, ty, k);
+                g.put(g.arg(args, k as% u32)?, g.cx.ty(ft), cg.SP, h + (off as% i64))?;
+            }
+            return Result.Ok(());
+        }
+        if shp == layout.SH_ARRAY {
+            let (ok_a, elem, stride, len) = abi.array(&g.cx.layouts, g.m, ty);
+            if !ok_a { return Result.Err(cg.bad("make of a non-record")); }
+            let ft = g.cx.ty(elem);
+            let mut k: u64 = 0;
+            while k < len {
+                g.put(g.arg(args, k as% u32)?, ft, cg.SP, h + ((k *% stride) as% i64))?;
+                k = k + 1;
+            }
+            return Result.Ok(());
+        }
+        return Result.Err(cg.bad("make of a non-record"));
+    }
+    if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET {
+        return get_set(g, op, i, site);
+    }
+    if op == tk.IR_T_ENUM_DOT_MAKE {
+        let v = res_of(g, i)?;
+        if ty == cg.NONE { return Result.Err(cg.bad("enum.make type")); }
+        let var_c = match g.int_const(g.arg(args, 0)?) {
+            Option.Some(c) => c,
+            Option.None => { return Result.Err(cg.bad("variant index")); }
+        };
+        cast.check_layout(g, ty)?;
+        if g.cx.layouts.shape(ty) != layout.SH_ENUM {
+            return Result.Err(cg.bad("enum.make of a non-enum"));
+        }
+        let nvars = g.cx.layouts.variants(ty);
+        if var_c.hi != 0 || var_c.lo >= (nvars as u64) {
+            return Result.Err(cg.bad("variant"));
+        }
+        let var = var_c.lo as% u32;
+        let size = g.cx.layouts.size(ty) as% u32;
+        let h = g.home(v);
+        g.memzero(cg.SP, h, size)?;
+        if var != 0 {
+            cg.ck(g.a.mov_imm(cg.W, cg.s15(), var as u64))?;
+            g.st(inst.MemSize.W, cg.s15(), cg.SP, h)?;
+        }
+        let nf = abi.variant_fields(&g.cx.layouts, ty, var);
+        for k in 0..nf {
+            let (_, off, ft) = abi.variant_field(&g.cx.layouts, ty, var, k);
+            g.put(g.arg(args, (k + 1) as% u32)?, g.cx.ty(ft), cg.SP, h + (off as% i64))?;
+        }
+        return Result.Ok(());
+    }
+    if op == tk.IR_T_ENUM_DOT_TAG {
+        let v = res_of(g, i)?;
+        let eo = g.arg(args, 0)?;
+        if eo.kind != model.O_VALUE { return Result.Err(cg.bad("enum.tag of a non-value")); }
+        let he = g.home(eo.id);
+        let rd = g.def_g(v)?;
+        return g.ld(inst.MemSize.W, false, rd, cg.SP, he);
+    }
+    if op == tk.IR_T_ENUM_DOT_GET {
+        let v = res_of(g, i)?;
+        let eo = g.arg(args, 0)?;
+        if eo.kind != model.O_VALUE { return Result.Err(cg.bad("enum.get of a non-value")); }
+        let et = value_tid(g, eo)?;
+        let vi = match g.int_const(g.arg(args, 1)?) {
+            Option.Some(c) => c,
+            Option.None => { return Result.Err(cg.bad("variant index")); }
+        };
+        let fi = match g.int_const(g.arg(args, 2)?) {
+            Option.Some(c) => c,
+            Option.None => { return Result.Err(cg.bad("field index")); }
+        };
+        cast.check_layout(g, et)?;
+        if vi.hi != 0 || fi.hi != 0 || vi.lo > 0xffff_ffffu64 {
+            return Result.Err(cg.bad("enum field"));
+        }
+        let (ok, off, ft) = abi.variant_field(&g.cx.layouts, et, vi.lo as% u32, fi.lo as usize);
+        if !ok { return Result.Err(cg.bad("enum field")); }
+        return g.take(v, g.cx.ty(ft), cg.SP, g.home(eo.id) + (off as% i64));
+    }
+    if op == tk.IR_T_KW_SLOT { return Result.Ok(()); }
+    if op == tk.IR_T_KW_LOAD {
+        let v = res_of(g, i)?;
+        if (v as usize) < g.an.in_place.len() && g.an.in_place.as_slice()[v as usize] {
+            return Result.Ok(());
+        }
+        if ty == cg.NONE { return Result.Err(cg.bad("load type")); }
+        let rp = g.use_g(g.arg(args, 0)?)?;
+        let t = g.cx.ty(ty);
+        g.take(v, t, rp, 0)?;
+        let is_mem = match t {
+            abi.Ty.Mem.{ size: _, al: _ } => true,
+            _ => false,
+        };
+        if is_mem {
+            // A mask lane read from memory is set iff any bit is nonzero; scalar masks use `take`.
+            return g.norm_masks(ty, cg.SP, g.home(v));
+        }
+        return Result.Ok(());
+    }
+    if op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM {
+        let ptr_opnd = g.arg(args, 0)?;
+        let pt = value_tid(g, ptr_opnd)?;
+        let (ok_p, inner) = abi.pointee(g.m, pt);
+        if !ok_p { return Result.Err(cg.bad("store through a non-pointer")); }
+        let rp = g.use_g(ptr_opnd)?;
+        return g.put(g.arg(args, 1)?, g.cx.ty(inner), rp, 0);
+    }
+    if op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD {
+        let v = res_of(g, i)?;
+        let ptr_opnd = g.arg(args, 0)?;
+        let pt = value_tid(g, ptr_opnd)?;
+        let (ok_p, inner) = abi.pointee(g.m, pt);
+        if !ok_p { return Result.Err(cg.bad("addr through a non-pointer")); }
+        cast.check_layout(g, inner)?;
+        let mut off: u64 = 0;
+        if op == tk.IR_T_ADDR_DOT_FIELD {
+            let k = match g.int_const(g.arg(args, 1)?) {
+                Option.Some(c) => c,
+                Option.None => { return Result.Err(cg.bad("field index")); }
+            };
+            if k.hi != 0 { return Result.Err(cg.bad("field")); }
+            let (ok_f, foff, _) = abi.field(&g.cx.layouts, inner, k.lo as usize);
+            if !ok_f { return Result.Err(cg.bad("field")); }
+            off = foff;
+        } else {
+            let vi = match g.int_const(g.arg(args, 1)?) {
+                Option.Some(c) => c,
+                Option.None => { return Result.Err(cg.bad("variant index")); }
+            };
+            let fi = match g.int_const(g.arg(args, 2)?) {
+                Option.Some(c) => c,
+                Option.None => { return Result.Err(cg.bad("field index")); }
+            };
+            if vi.hi != 0 || fi.hi != 0 || vi.lo > 0xffff_ffffu64 {
+                return Result.Err(cg.bad("enum field"));
+            }
+            let (ok_f, foff, _) = abi.variant_field(&g.cx.layouts, inner, vi.lo as% u32, fi.lo as usize);
+            if !ok_f { return Result.Err(cg.bad("enum field")); }
+            off = foff;
+        }
+        let rp = g.use_g(ptr_opnd)?;
+        let rd = g.def_g(v)?;
+        return g.add_imm(rd, rp, off as% i64);
+    }
+    if op == tk.IR_T_ADDR_DOT_ELEM { return elem_addr(g, i); }
+    if op == tk.IR_T_SLICE_DOT_MAKE {
+        let v = res_of(g, i)?;
+        let h = g.home(v);
+        g.put(g.arg(args, 0)?, abi.Ty.Sc(abi.Sc.Ptr), cg.SP, h)?;
+        return g.put(g.arg(args, 1)?, abi.Ty.Sc(abi.Sc.usize_t()), cg.SP, h + 8);
+    }
+    if op == tk.IR_T_SLICE_DOT_LEN || op == tk.IR_T_SLICE_DOT_PTR {
+        let v = res_of(g, i)?;
+        let word: i64 = if op == tk.IR_T_SLICE_DOT_LEN then 8 else 0;
+        let a = g.arg(args, 0)?;
+        if a.kind == model.O_VALUE {
+            let rd = g.def_g(v)?;
+            return g.ld(inst.MemSize.X, false, rd, cg.SP, g.home(a.id) + word);
+        }
+        if a.kind == model.O_STR {
+            let (sym, so, len) = g.cx.str_ref(g.m, a.id)?;
+            let rd = g.def_g(v)?;
+            if op == tk.IR_T_SLICE_DOT_LEN { return cg.ck(g.a.mov_imm(cg.X, rd, len)); }
+            return cg.ck(g.a.addr_of_sym(rd, sym, so));
+        }
+        return Result.Err(cg.bad("slice operand"));
+    }
+    if op == tk.IR_T_FN_DOT_MAKE {
+        let v = res_of(g, i)?;
+        let h = g.home(v);
+        g.put_code(g.arg(args, 0)?, cg.SP, h)?;
+        return g.put(g.arg(args, 1)?, abi.Ty.Sc(abi.Sc.usize_t()), cg.SP, h + 8);
+    }
+    if op == tk.IR_T_CHECK_DOT_BOUNDS {
+        return bounds_op(g, g.arg(args, 0)?, g.arg(args, 1)?, site);
+    }
+    if op == tk.IR_T_MEM_DOT_FENCE_STREAM { return Result.Ok(()); }
+    if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA {
+        return prefetch_op(g, op, g.arg(args, 0)?, g.arg(args, 1)?);
+    }
+    return Result.Err(cg.bad("not a scalar op"));
+}
