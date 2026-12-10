@@ -187,6 +187,8 @@ pub struct Graph {
     // the user generic fns and methods declared `rec fn` that may have an instance
     // (`may_instance`), by decl
     pub rec_generic: vec.Vec<u32>,
+    // nodes whose expansion met a type nested past the table limit (e.g. pointer cast ADTs)
+    pub refused: vec.Vec<u32>,
     pub x86: bool,
     pub whole: bool,
     // the first reason `whole` is false (`W_*`)
@@ -287,6 +289,7 @@ impl Graph {
             e_deny: vec.Vec::<u8>.new(),
             value_calls: vec.Vec::<(u32, u32, u32)>.new(),
             rec_generic: vec.Vec::<u32>.new(),
+            refused: vec.Vec::<u32>.new(),
             x86: x86,
             whole: true,
             why: W_NONE,
@@ -474,6 +477,29 @@ struct St {
     rq_dto: vec.Vec<u32>,
 }
 
+pub const REF_NONE: u8 = 0;
+pub const REF_SITE: u8 = 1;
+pub const REF_DECL: u8 = 2;
+pub const REF_TOK: u8 = 3;
+pub const REF_OPEN: u8 = 4;
+
+// Where node `n` was first asked for: its unique in-edge site token (`REF_SITE`), else its decl
+// (`REF_DECL`) or closure token (`REF_TOK`), or `REF_OPEN` when ambiguous/unknown.
+pub fn refused_site(g: &Graph, n: usize) -> (u8, u32) {
+    let mut site = NONE;
+    for e in 0..g.to.len() {
+        if g.to.as_slice()[e] as usize != n { continue; }
+        let s = g.site.as_slice()[e];
+        if s == SITE_UNKNOWN || (site != NONE && site != s) { return (REF_OPEN, NONE); }
+        site = s;
+    }
+    if site != NONE { return (REF_SITE, site); }
+    let rk = g.kind.as_slice()[n];
+    if rk == NK_FN && g.decl.as_slice()[n] != NONE { return (REF_DECL, g.decl.as_slice()[n]); }
+    if rk == NK_CLOSURE && g.tok.as_slice()[n] != NONE { return (REF_TOK, g.tok.as_slice()[n]); }
+    return (REF_OPEN, NONE);
+}
+
 // The calls of a built-in generic whose arguments are types the table does not have yet: per
 // call its target row, callee, whether the row's type is the receiver's, and the arguments of
 // the instance it was read in (words lo[i]..lo[i + 1] of w).
@@ -483,6 +509,10 @@ struct Wants {
     recv: vec.Vec<bool>,
     lo: vec.Vec<u32>,
     w: vec.Vec<u32>,
+    cast_adts: vec.Vec<u32>,
+    cast_sub_ty: vec.Vec<u32>,
+    cast_sub_lo: vec.Vec<u32>,
+    cast_sub_args: vec.Vec<u32>,
 }
 
 impl In {
@@ -830,17 +860,33 @@ pub fn build_all_within(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileLis
             g.cut_exact = false;
             g.lacks = true;
         }
-        if mk.r.len() == 0 || g.nodes() <= last { return g; }
-        last = g.nodes();
         let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
         let n0 = tab.len();
-        make_wanted(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, &mut tab, &mk, budget);
+        let grew_cast = cg_whole.make_cast_adts(
+            &mut tab,
+            &tc.tq.sh,
+            &mut tc.tq.pa,
+            mk.cast_adts.as_slice(),
+            mk.cast_sub_ty.as_slice(),
+            mk.cast_sub_lo.as_slice(),
+            mk.cast_sub_args.as_slice(),
+        );
+        if !grew_cast && (mk.r.len() == 0 || g.nodes() <= last) {
+            mem.swap(&mut sg.cx.tab, &mut tab);
+            return g;
+        }
+        last = g.nodes();
+        if mk.r.len() > 0 {
+            make_wanted(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, &mut tab, &mk, budget);
+        }
         let mut made = vec.Vec::<u32>.new();
         for k in n0..tab.len() {
             made.push(k as% u32);
         }
-        bkinds.extend(bk, &mut tc.tq, sg, &mut tab, ds, md, made.as_slice());
-        let grew = tab.len() > n0;
+        if made.len() > 0 {
+            bkinds.extend(bk, &mut tc.tq, sg, &mut tab, ds, md, made.as_slice());
+        }
+        let grew = grew_cast || tab.len() > n0;
         mem.swap(&mut sg.cx.tab, &mut tab);
         if !grew { return g; }
     }
@@ -1053,7 +1099,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         cov_val: vec.Vec::<u8>.new(),
         cur_cover: cg_whole.COVER_NONE,
         last_tos: vec.Vec::<u32>.new(),
-        mk: Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: col.filled(1, 0u32), w: vec.Vec::<u32>.new() },
+        mk: Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: col.filled(1, 0u32), w: vec.Vec::<u32>.new(), cast_adts: vec.Vec::<u32>.new(), cast_sub_ty: vec.Vec::<u32>.new(), cast_sub_lo: vec.Vec::<u32>.new(), cast_sub_args: vec.Vec::<u32>.new() },
         doubt: vec.Vec::<u32>.new(),
         doubt_ctx: false,
         rq_dfrom: vec.Vec::<u32>.new(),
@@ -1192,8 +1238,13 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         g.lacks = lacks || !x.whole_builtins;
         set_open(&mut g, doubted.as_slice(), true);
     }
+    g.refused = mem.replace(&mut fw.refused_nodes, vec.Vec::<u32>.new());
     finish(&mut g, &mut st);
-    let mk = mem.replace(&mut st.mk, Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: vec.Vec::<u32>.new(), w: vec.Vec::<u32>.new() });
+    let mut mk = mem.replace(&mut st.mk, Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: vec.Vec::<u32>.new(), w: vec.Vec::<u32>.new(), cast_adts: vec.Vec::<u32>.new(), cast_sub_ty: vec.Vec::<u32>.new(), cast_sub_lo: vec.Vec::<u32>.new(), cast_sub_args: vec.Vec::<u32>.new() });
+    mk.cast_adts = mem.replace(&mut fw.cast_adts, vec.Vec::<u32>.new());
+    mk.cast_sub_ty = mem.replace(&mut fw.cast_sub_ty, vec.Vec::<u32>.new());
+    mk.cast_sub_lo = mem.replace(&mut fw.cast_sub_lo, vec.Vec::<u32>.new());
+    mk.cast_sub_args = mem.replace(&mut fw.cast_sub_args, vec.Vec::<u32>.new());
     return (g, mk);
 }
 

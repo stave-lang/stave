@@ -82,16 +82,20 @@ pub fn string_adt_ty(sg: &sigs.Sigs, string_new: u32) -> u32 {
 
 // Collects every `TK_FN` type id reachable from the pointees of a cast `from_ty -> to_ty` that
 // is not a pointee-preserving shared/const conversion. Both types must already be substituted.
+// Appends any unmade ADT type id to `out_need_adts`, and returns whether any reachable field type
+// exceeded the type table's height limit (`layout.TALL`).
 pub fn cast_poison_fn_types(
     tab: &types.Table,
     pa: &layout.Parts,
     from_ty: u32,
     to_ty: u32,
     out_fn_tys: &mut vec.Vec<u32>,
-) {
+    out_need_adts: &mut vec.Vec<u32>,
+) -> bool {
     out_fn_tys.clear();
-    if to_ty == NONE || to_ty == types.ERR || (to_ty as usize) >= tab.len() { return; }
-    if tab.tag_of(to_ty) != types.TK_PTR { return; }
+    out_need_adts.clear();
+    if to_ty == NONE || to_ty == types.ERR || (to_ty as usize) >= tab.len() { return false; }
+    if tab.tag_of(to_ty) != types.TK_PTR { return false; }
     let tm = tab.a_of(to_ty) != 0;
     let ti = tab.b_of(to_ty);
 
@@ -106,8 +110,9 @@ pub fn cast_poison_fn_types(
             si = tab.b_of(from_ty);
         }
     }
-    if has_si && si == ti && (sm || !tm) { return; }
+    if has_si && si == ti && (sm || !tm) { return false; }
 
+    let mut hit_tall = false;
     let mut work = vec.Vec::<u32>.new();
     let mut seen = umap.Map.new();
     if ti != NONE { work.push(ti); }
@@ -117,6 +122,10 @@ pub fn cast_poison_fn_types(
     while work.len() > 0 {
         let t = work.as_slice()[work.len() - 1];
         work.truncate(work.len() - 1);
+        if t == layout.TALL {
+            hit_tall = true;
+            continue;
+        }
         if t == NONE || t == types.ERR || (t as usize) >= tab.len() { continue; }
         if seen.insert(t as u64, sc) != sc { continue; }
         sc = sc + 1;
@@ -136,11 +145,67 @@ pub fn cast_poison_fn_types(
             if pa.made(t) {
                 work.extend_from_slice(pa.fields(t));
             } else {
-                tab.kids(t, &mut kids);
-                work.extend_from_slice(kids.as_slice());
+                out_need_adts.push(t);
             }
         }
     }
+    return hit_tall;
+}
+
+// Populates `pa` for every ADT reachable from `roots` and substituted `sub_tys` through
+// pointee-walkable types and ADT fields. Returns whether the type table or `pa` grew.
+pub fn make_cast_adts(
+    tab: &mut types.Table,
+    sh: &layout.Shapes,
+    pa: &mut layout.Parts,
+    roots: &[u32],
+    sub_tys: &[u32],
+    sub_lo: &[u32],
+    sub_args: &[u32],
+) -> bool {
+    if roots.len() == 0 && sub_tys.len() == 0 { return false; }
+    let mut made_any = false;
+    let mut work = vec.Vec::<u32>.new();
+    work.extend_from_slice(roots);
+    let n0 = tab.len();
+    for i in 0..sub_tys.len() {
+        let ty = sub_tys[i];
+        if ty == NONE || ty == types.ERR || (ty as usize) >= tab.len() { continue; }
+        let args = &sub_args[sub_lo[i] as usize..sub_lo[i + 1] as usize];
+        if tab.subst_height(ty, args) > types.MAX_HEIGHT { continue; }
+        let st = tab.subst(ty, args);
+        if st != NONE && st != types.ERR && (st as usize) < tab.len() {
+            work.push(st);
+        }
+    }
+    if tab.len() > n0 { made_any = true; }
+    let mut seen = umap.Map.new();
+    let mut sc: u32 = 0;
+    let mut kids = vec.Vec::<u32>.new();
+    while work.len() > 0 {
+        let t = work.as_slice()[work.len() - 1];
+        work.truncate(work.len() - 1);
+        if t == NONE || t == types.ERR || t == layout.TALL || (t as usize) >= tab.len() { continue; }
+        if seen.insert(t as u64, sc) != sc { continue; }
+        sc = sc + 1;
+        let tag = tab.tag_of(t);
+        if tag == types.TK_FN { continue; }
+        if tag == types.TK_REF || tag == types.TK_PTR {
+            work.push(tab.b_of(t));
+        } else if tag == types.TK_ARRAY || tag == types.TK_SLICE {
+            work.push(tab.a_of(t));
+        } else if tag == types.TK_TUPLE {
+            tab.kids(t, &mut kids);
+            work.extend_from_slice(kids.as_slice());
+        } else if tag == types.TK_ADT {
+            if !pa.made(t) {
+                pa.make(tab, sh, t);
+                made_any = true;
+            }
+            work.extend_from_slice(pa.fields(t));
+        }
+    }
+    return made_any;
 }
 
 // Appends unique arm target decl ids of `dispatch fn` `d` owned by the build architecture in

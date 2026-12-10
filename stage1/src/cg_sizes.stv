@@ -1,84 +1,122 @@
-// The instances' side of E0911 (see `tc_sizes`): stage0 checks each instance of a generic fn in
-// its call graph whose values or type queries keep a param, with the arguments substituted (cases
-// `instance`, `overflow`, `frame`, `instance-layout`). This stage does not word them: an instance
-// whose values may pass a limit (by `tc_sizes`'s candidates and frame bound), or whose type query
-// may have no layout, leaves the run short of stage0's diagnostics. A body with a node not
-// decided is left out, as in `tc_sizes`.
-import ast;
+// Value, stack frame, and layout-query checks (E0911 cases `instance`, `overflow`, `frame`,
+// `instance-layout`) for every generic fn or method instance in the call graph (`check`),
+// matching stage0's `instance_sizes`.
 import callgraph;
 import consteval;
 import decls;
+import diag;
+import diag_sigs;
+import diag_tc;
+import intern;
 import layout;
+import lex;
+import modules;
 import sigs;
+import source;
 import tc_facts;
 import tc_rows;
 import tc_sizes;
+import text;
 import ir.types;
+import std.mem;
 import std.vec;
 
 const NONE: u32 = tc_rows.NONE;
-const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
 
-// Whether an instance node of graph cg may get an E0911 in stage0.
-pub fn instances_open(sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, cg: &callgraph.Graph) -> bool {
+// Emits E0911 diagnostics for instantiated generic fns in `cg` whose held values, temporaries, or
+// type/row layout queries depend on generic parameters.
+pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tc: &tc_rows.Typeck, cg: &callgraph.Graph) {
+    let nd = ds.decls();
+    let (tqp_lo, tqp_idx) = tc_sizes.bucket_by_decl(nd, tc.tqp_d.as_slice(), tc.tqp_pass.as_slice(), tc.last_pass.as_slice());
     let mut args = vec.Vec::<u32>.new();
+    let mut name = vec.Vec::<u8>.new();
+    let mut ty_buf = vec.Vec::<u8>.new();
+    let mut b_buf = vec.Vec::<u8>.new();
+    let sc0 = [0u32, 0u32, 0u32, 0u32];
     for n in 0..cg.nodes() {
-        let d = cg.decl.as_slice()[n];
-        if d == NONE { continue; }
+        if cg.kind.as_slice()[n] != callgraph.NK_FN { continue; }
+        let decl = cg.decl.as_slice()[n];
+        if decl == NONE || (decl as usize) >= tc.sz_ok.len() || !tc.sz_ok.as_slice()[decl as usize] { continue; }
         args.clear();
         args.extend_from_slice(cg.args(n as% u32));
         if args.len() == 0 { continue; }
-        let p = tc.last_pass.as_slice()[d as usize];
-        let k = ds.kind.as_slice()[d as usize];
-        if p == 0 || (k != decls.DK_FN && k != decls.DK_METHOD) { continue; }
-        if instance_open(sg, ds, tree, tc, d, p, args.as_slice()) { return true; }
+        let hl = tc.held_lo.as_slice()[decl as usize] as usize;
+        let hn = tc.held_n.as_slice()[decl as usize] as usize;
+        let tl = tc.temp_lo.as_slice()[decl as usize] as usize;
+        let tn = tc.temp_n.as_slice()[decl as usize] as usize;
+        let held = &tc.held_ty.as_slice()[hl..hl + hn];
+        let temps = &tc.temp_ty.as_slice()[tl..tl + tn];
+        let tqp_rows = &tqp_idx.as_slice()[tqp_lo.as_slice()[decl as usize] as usize..tqp_lo.as_slice()[decl as usize + 1] as usize];
+        if !any_has_param(&sg.cx.tab, held, temps, tc.tqp_ty.as_slice(), tqp_rows) { continue; }
+
+        let (first_idx, first_it, first_st, first_bytes, sum) = tc_sizes.frame_of(sg, ds, held, temps, args.as_slice());
+        if first_idx != NONE {
+            inst_name(&mut name, sg, ds, md, nm, &sc0, decl, args.as_slice());
+            ty_buf.clear();
+            diag_sigs.display(&mut ty_buf, sg, ds, nm, &sc0, first_it);
+            let (f, s, z) = decls.span(ds, md, lx, set, t, decl);
+            if first_st == tc_sizes.V_OVER {
+                d.begin(911, "overflow");
+                d.arg("type", ty_buf.as_slice());
+                d.arg("fn", name.as_slice());
+            } else {
+                b_buf.clear();
+                text.push_u64(&mut b_buf, first_bytes);
+                d.begin(911, "instance");
+                d.arg("type", ty_buf.as_slice());
+                d.arg("bytes", b_buf.as_slice());
+                d.arg("instance", name.as_slice());
+            }
+            d.end(f, s, z);
+        } else if sum > tc_facts.MAX_FRAME_BYTES {
+            inst_name(&mut name, sg, ds, md, nm, &sc0, decl, args.as_slice());
+            b_buf.clear();
+            text.push_u64(&mut b_buf, sum);
+            let (f, s, z) = decls.span(ds, md, lx, set, t, decl);
+            d.begin(911, "frame");
+            d.arg("fn", name.as_slice());
+            d.arg("bytes", b_buf.as_slice());
+            d.end(f, s, z);
+        } else {
+            for j in 0..tqp_rows.len() {
+                let qt = tc.tqp_ty.as_slice()[tqp_rows[j] as usize];
+                if !sigs.has_params(&sg.cx.tab, qt) { continue; }
+                let it = tc_sizes.subst_safe(&mut sg.cx.tab, qt, args.as_slice());
+                if it == NONE || it == ERR || sigs.has_params(&sg.cx.tab, it) || consteval.has_error(&sg.cx.tab, it) { continue; }
+                let (st, _, _) = consteval.type_layout(&mut sg.cx, ds, it, 0);
+                if st == layout.LS_OK { continue; }
+                inst_name(&mut name, sg, ds, md, nm, &sc0, decl, args.as_slice());
+                ty_buf.clear();
+                diag_sigs.display(&mut ty_buf, sg, ds, nm, &sc0, it);
+                let (f, s, z) = decls.span(ds, md, lx, set, t, decl);
+                d.begin(911, if st == layout.LS_OVER then "overflow" else "instance-layout");
+                d.arg("type", ty_buf.as_slice());
+                d.arg("fn", name.as_slice());
+                d.end(f, s, z);
+                break;
+            }
+        }
+    }
+}
+
+fn any_has_param(tab: &types.Table, held: &[u32], temps: &[u32], tqp_ty: &[u32], tqp_rows: &[u32]) -> bool {
+    for i in 0..held.len() {
+        if sigs.has_params(tab, held[i]) { return true; }
+    }
+    for i in 0..temps.len() {
+        if sigs.has_params(tab, temps[i]) { return true; }
+    }
+    for j in 0..tqp_rows.len() {
+        if sigs.has_params(tab, tqp_ty[tqp_rows[j] as usize]) { return true; }
     }
     return false;
 }
 
-fn instance_open(sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, d: u32, p: u32, args: &[u32]) -> bool {
-    for k in 0..tc.tqp_d.len() {
-        if tc.tqp_d.as_slice()[k] != d || tc.tqp_pass.as_slice()[k] != p { continue; }
-        let it = sg.cx.tab.subst(tc.tqp_ty.as_slice()[k], args);
-        if sigs.has_params(&sg.cx.tab, it) || consteval.has_error(&sg.cx.tab, it) { continue; }
-        if consteval.type_layout(&mut sg.cx, ds, it, 0).0 != layout.LS_OK { return true; }
-    }
-    let it = ds.item.as_slice()[d as usize];
-    let base = tree.item_node.as_slice()[it as usize] as usize;
-    let g = base + ds.node.as_slice()[d as usize] as usize;
-    let lo = g - tree.size.as_slice()[g] as usize;
-    for r in lo..g + 1 {
-        if tc.nty.as_slice()[r] == UNK { return false; }
-    }
-    let mut any_param = false;
-    let mut bound: u64 = 0;
-    for r in lo..g + 2 {
-        // the return value after the nodes
-        let ts = if r == g + 1 then [sg.cx.ty.as_slice()[d as usize], NONE] else [tc.nty.as_slice()[r], tc.loc.as_slice()[r]];
-        for j in 0..2usize {
-            let t = ts[j];
-            if t == NONE || t == UNK || t == ERR || tc_rows.is_lit(t) { continue; }
-            let param = sigs.has_params(&sg.cx.tab, t);
-            if param { any_param = true; }
-            let x = if param then sg.cx.tab.subst(t, args) else t;
-            let (st, b) = tc_sizes.bytes_of(sg, ds, x);
-            if param && (st == tc_sizes.V_OVER || (st == tc_sizes.V_OK && b > tc_facts.MAX_VALUE_BYTES)) { return true; }
-            bound = bound +| b;
-        }
-        bound = bound +| 16;
-    }
-    // each chain step's receiver once (`rcv_*`: stage0's by-value `self` through any reference
-    // and call results inside a chain); one with a param past the value limit is open
-    for k in 0..tc.rcv_d.len() {
-        if tc.rcv_d.as_slice()[k] != d || tc.rcv_pass.as_slice()[k] != p { continue; }
-        let x0 = tc.rcv_ty.as_slice()[k];
-        let param = sigs.has_params(&sg.cx.tab, x0);
-        if param { any_param = true; }
-        let x = if param then sg.cx.tab.subst(x0, args) else x0;
-        let (st, b) = tc_sizes.bytes_of(sg, ds, x);
-        if param && (st == tc_sizes.V_OVER || (st == tc_sizes.V_OK && b > tc_facts.MAX_VALUE_BYTES)) { return true; }
-        bound = bound +| b;
-    }
-    return any_param && bound *| 4 > tc_facts.MAX_FRAME_BYTES;
+fn inst_name(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, sc: &[u32], decl: u32, args: &[u32]) {
+    out.clear();
+    decls.decl_path(out, ds, md, nm, decl);
+    out.extend_from_slice(mem.str_bytes("::<"));
+    diag_tc.args_text(out, sg, ds, nm, sc, args);
+    out.push(62);
 }

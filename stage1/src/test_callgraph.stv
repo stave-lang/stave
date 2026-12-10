@@ -57,8 +57,6 @@ struct Run {
     lone: bool,
     // per node: the name of the struct or enum a glue drops (NONE)
     gname: vec.Vec<u32>,
-    // an instance may pass stage0's size checks (`cg_sizes`)
-    sizes_open: bool,
 }
 
 // The program main_src (package `main`) over the stand-in std, through the body checker, the call
@@ -144,8 +142,8 @@ fn run_mod(main_src: &str, module: &str, extra: &str, whole: bool, budget: usize
         let adt = t != NONE && sg.cx.tab.tag_of(t) == types.TK_ADT;
         gname.push(if adt then o.ds.name.as_slice()[sg.cx.tab.a_of(t) as usize] else NONE);
     }
-    let sizes_open = !g.capped && !fired && cg_sizes.instances_open(&mut sg, &o.ds, &o.tree, &tc, &g);
-    return Run.{ o: o, g: g, d: d, fx: fx, short: short, lone: lone, gname: gname, sizes_open: sizes_open };
+    if !g.capped && !fired { cg_sizes.check(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &tc, &g); }
+    return Run.{ o: o, g: g, d: d, fx: fx, short: short, lone: lone, gname: gname };
 }
 
 impl Run {
@@ -241,19 +239,35 @@ fn has(msgs: &vec.Vec<u8>, line: &str) -> bool {
 
 const CYCLES: &str = "fn alone(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return alone(n - 1);\n}\nfn ping(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return pong(n - 1);\n}\nfn pong(n: u32) -> u32 {\n    return ping(n);\n}\nrec fn even(n: u32) -> bool {\n    if n == 0 { return true; }\n    return odd(n - 1);\n}\nfn odd(n: u32) -> bool {\n    if n == 0 { return false; }\n    return even(n - 1);\n}\nrec fn fine(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return fine(n - 1);\n}\nrec fn leaf() -> u32 {\n    return 1;\n}\nfn fib(n: u32) -> u32 {\n    return if n < 2 then n else fib(n - 1) + fib(n - 2);\n}\nstruct T { v: u32 }\nimpl T {\n    fn down(&self, n: u32) -> u32 {\n        if n == 0 { return self.v; }\n        return self.down(n - 1);\n    }\n}\nfn main() {\n    let a = alone(3) + ping(3) + fine(2) + leaf() + fib(4);\n    let b = even(3);\n    let t = T.{ v: 1 };\n    let d = t.down(2);\n}\n";
 
-// An instance whose substituted value passes 2^28 bytes, or whose type query has no layout, may
-// get stage0's E0911 (`cg_sizes`); a small instance does not.
-test fn sizes_e0911_instances_open() {
+// Generic instances' E0911 checks (`cg_sizes`): over-limit value (`instance`), `u64` overflow
+// (`overflow`), frame sum (`frame`), and unsized / overflowing type or row layout query
+// (`instance-layout` / `overflow`); near-limit and small instances emit nothing.
+test fn sizes_e0911_instances() {
     let big = run("fn fill<const N: usize>() -> usize {\n    let a = [0u8; N];\n    return a.len();\n}\nfn main() {\n    let n = fill::<300000000>();\n}\n");
-    debug.assert(big.sizes_open, "a value past the limit");
-    let query = run("fn sz<T>() -> usize {\n    return size_of::<T>();\n}\nfn main() {\n    let n = sz::<[u8]>();\n}\n");
-    debug.assert(query.sizes_open, "a type query without a layout");
-    let small = run("fn fill<const N: usize>() -> usize {\n    let a = [0u8; N];\n    return a.len();\n}\nfn sz<T>() -> usize {\n    return size_of::<T>();\n}\nfn main() {\n    let n = fill::<4>() + sz::<u64>();\n}\n");
-    debug.assert(!small.sizes_open, "small instances");
-    // a `std.soa` row built-in is a type query too (stage0's `instance-layout` for a row type
-    // without a layout)
+    let big_m = big.messages(911);
+    debug.assert(big.count(911) == 1 && has(&big_m, "in `main.fill::<300000000>`, a value of type `[u8; 300000000]` takes 300000000 bytes, more than 268,435,456"), "instance value past the limit");
+    let query = run("fn sz<T>() -> usize {\n    return size_of::<T>();\n}\nfn al<T>() -> usize {\n    return align_of::<T>();\n}\nfn nd<T>() -> bool {\n    if false { return needs_drop::<T>(); }\n    return true;\n}\nfn main() {\n    let a = sz::<[u8]>();\n    let b = al::<str>();\n    let c = nd::<[u8]>();\n}\n");
+    let qm = query.messages(911);
+    debug.assert(query.count(911) == 3, "three E0911 instance-layout diagnostics");
+    debug.assert(has(&qm, "in `main.sz::<[u8]>`, `[u8]` has no layout for `size_of` / `align_of` / `needs_drop`"), "size_of instance-layout");
+    debug.assert(has(&qm, "in `main.al::<str>`, `str` has no layout for `size_of` / `align_of` / `needs_drop`"), "align_of instance-layout");
+    debug.assert(has(&qm, "in `main.nd::<[u8]>`, `[u8]` has no layout for `size_of` / `align_of` / `needs_drop`"), "needs_drop dead-arm instance-layout");
+    let ov = run("struct W<const N: usize> { a: [u64; N] }\nfn ov<const N: usize>() -> usize {\n    return align_of::<W<N>>();\n}\nfn fr<const N: usize>() -> u8 {\n    let a = [1u8; N];\n    let b = [2u8; N];\n    return a[0] +% b[0];\n}\nfn main() {\n    let x = ov::<2305843009213693952>();\n    let y = fr::<176160770>();\n}\n");
+    let ovm = ov.messages(911);
+    debug.assert(ov.count(911) == 2, "instance overflow + frame");
+    debug.assert(has(&ovm, "in `main.ov::<2305843009213693952>`, the size of type `W<2305843009213693952>` does not fit in 64 bits"), "instance query overflow");
+    debug.assert(has(&ovm, "the values `main.fr::<176160770>` holds take 704643116 bytes together, more than 704,643,072"), "instance frame");
+    let small = run("fn fill<const N: usize>() -> usize {\n    let a = [0u8; N];\n    return a.len();\n}\nfn sz<T>() -> usize {\n    return size_of::<T>();\n}\nfn exact_val<const N: usize>() -> u8 {\n    let a = [0u8; N];\n    return a[0];\n}\nfn bad_arity<T>() -> usize {\n    return size_of::<T>(1);\n}\nfn main() {\n    let n = fill::<4>() + sz::<u64>() + exact_val::<268435456>() as usize + bad_arity::<[u8]>();\n}\n");
+    debug.assert(small.count(911) == 0, "small, exact-limit, and wrong-arity instances");
+    let drop_nested = run_all("struct InnerDrop<T> { x: T, id: u8 }\nimpl<T> Drop for InnerDrop<T> { fn drop(&mut self) {} }\nstruct OuterDrop<T> { inner: InnerDrop<T>, tag: u8 }\nimpl<T> Drop for OuterDrop<T> { fn drop(&mut self) {} }\ntrait Maker { fn mk(self) -> u8; }\nstruct Wrap<const N: usize> { buf: [u8; N] }\nimpl<const N: usize> Copy for Wrap<N> {}\nimpl<const N: usize> Maker for Wrap<N> { fn mk(self) -> u8 { return self.buf[0]; } }\nfn call_trait<T: Maker + Copy>(p: &T) -> u8 {\n    return (*p).mk() +% (*p).mk() +% (*p).mk() +% (*p).mk();\n}\nfn nested_frame<const N: usize>() -> u8 {\n    let a = OuterDrop::<[u8; N]>.{ inner: InnerDrop::<[u8; N]>.{ x: [0u8; N], id: 1u8 }, tag: 2u8 };\n    return a.tag;\n}\nfn make_outer<T>() -> u8 {\n    if false { let _ = size_of::<OuterDrop<T>>(); }\n    return 1u8;\n}\nfn main() {\n    let w = Wrap::<200000000>.{ buf: [3u8; 200000000] };\n    let _ = call_trait::<Wrap<200000000>>(&w) +% make_outer::<str>() +% nested_frame::<240000000>();\n}\n");
+    let dnm = drop_nested.messages(911);
+    debug.assert(drop_nested.count(911) == 3, "trait bound self + nested drop + nested drop query");
+    debug.assert(has(&dnm, "the values `main.call_trait::<Wrap<200000000>>` holds take 1600000014 bytes together, more than 704,643,072"), "trait bound by-val instance");
+    debug.assert(has(&dnm, "the values `main.nested_frame::<240000000>` holds take 960000017 bytes together, more than 704,643,072"), "nested drop frame instance");
+    debug.assert(has(&dnm, "in `main.make_outer::<str>`, `OuterDrop<str>` has no layout for `size_of` / `align_of` / `needs_drop`"), "nested drop query instance");
     let soa = run_mod("import std.soa;\nfn main() {\n    let n = soa.rows::<[u8]>();\n}\n", "soa", "pub struct Soa<P> { n: usize }\npub fn rows<T>() -> usize {\n    return soa_row_size::<T>();\n}\n", true, callgraph.NODE_BUDGET, false, "", 0u8);
-    debug.assert(soa.sizes_open, "a soa row type without a layout");
+    let sm = soa.messages(911);
+    debug.assert(soa.count(911) == 1 && has(&sm, "in `std.soa.rows::<[u8]>`, `[u8]` has no layout for `size_of` / `align_of` / `needs_drop`"), "soa row type without a layout");
 }
 
 test fn cycles() {
@@ -598,6 +612,7 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         lib: vec.Vec::<bool>.new(),
         plain: vec.Vec::<bool>.new(),
         sure_fn: vec.Vec::<bool>.new(),
+        refused: vec.Vec::<u32>.new(),
         err_fns: vec.Vec::<u32>.new(),
         err_unsure: vec.Vec::<u32>.new(),
         e_spawn: vec.Vec::<bool>.new(),
@@ -1400,4 +1415,19 @@ test fn graph_budget_cut() {
     let r = run_deep(MADE_ARGS, 3);
     debug.assert(r.g.capped && r.g.cut_decl != NONE && r.g.cut_from != NONE, "an instance past the node budget: the first cut noted with the node asking and its generic");
     debug.assert(!r.g.cut_is_stage0s() && r.count(902) == 0, "a cut at this graph's own node budget, below stage0's: no E0902 (the program is refused)");
+}
+
+const CAST_POLY: &str = "enum Opt<T> {\n    None,\n    Some(T),\n}\nstruct P<T> {\n    pub x: T,\n    pub next: Opt<*const P<(T, T)>>,\n}\nfn cast(p: &P<u32>) -> u32 {\n    let q = p as *const P<u32>;\n    let r = q as *const u8;\n    return 0;\n}\nfn gcast<T>(p: &T) -> u32 {\n    let q = p as *const T;\n    let r = q as *const u8;\n    return 0;\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+
+test fn pointer_cast_refuses_tall_adt_pointee() {
+    let r = run_all(CAST_POLY);
+    debug.assert(r.g.refused.len() == 1, "cast reaches TALL through P<u32> fields");
+    let n = r.g.refused.as_slice()[0] as usize;
+    let (rk, rv) = callgraph.refused_site(&r.g, n);
+    debug.assert(rk == callgraph.REF_DECL && r.o.ds.name.as_slice()[rv as usize] == modules.lookup(&r.o.nm.tab, mem.str_bytes("cast")), "uncalled monomorphic cast reports at its decl");
+    let g_src = "enum Opt<T> {\n    None,\n    Some(T),\n}\nstruct P<T> {\n    pub x: T,\n    pub next: Opt<*const P<(T, T)>>,\n}\nfn gcast<T>(p: &T) -> u32 {\n    let q = p as *const T;\n    let r = q as *const u8;\n    return 0;\n}\nfn call_cast(p: &P<u32>) -> u32 {\n    return gcast(p);\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let rg = run_all(g_src);
+    debug.assert(rg.g.refused.len() == 1, "single-site generic cast also refuses");
+    let (rk2, _) = callgraph.refused_site(&rg.g, rg.g.refused.as_slice()[0] as usize);
+    debug.assert(rk2 == callgraph.REF_SITE, "called generic cast resolves to its call site");
 }

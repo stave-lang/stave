@@ -303,7 +303,7 @@ impl Flow {
     pub fn is_ref_like(&self, ek: &bkinds_ext.ExtKinds, ty: u32) -> bool {
         if ty == NONE || ty == types.ERR { return true; }
         let bits = ek.bk.at(self.env, ty);
-        return bits & bkinds.B_KNOWN == 0 || bits & bkinds.B_REF != 0;
+        return !bkinds.val_known(bits) || bits & bkinds.B_REF != 0;
     }
     pub fn pb(&self, p: u32) -> u32 {
         if (p as usize) >= self.param_local.len() { return NONE; }

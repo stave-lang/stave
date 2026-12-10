@@ -403,7 +403,7 @@ fn bk_needs_drop(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
     let r = bkinds_ext.bk_row_or_free(bk, e, t);
     if r == NONE { return false; }
     let bits = bk.bits_of(r as usize);
-    return (bits & bkinds.B_KNOWN) != 0 && (bits & bkinds.B_DROP) != 0;
+    return bkinds.val_known(bits) && (bits & bkinds.B_DROP) != 0;
 }
 
 fn bk_ref_like(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
@@ -411,7 +411,7 @@ fn bk_ref_like(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
     let r = bkinds_ext.bk_row_or_free(bk, e, t);
     if r == NONE { return true; }
     let bits = bk.bits_of(r as usize);
-    return (bits & bkinds.B_KNOWN) == 0 || (bits & bkinds.B_REF) != 0;
+    return !bkinds.val_known(bits) || (bits & bkinds.B_REF) != 0;
 }
 
 // Scans single MIR body `b` (`m.state[b] == mir.S_OK`), appending calls, sites, holding flag, and

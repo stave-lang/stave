@@ -185,7 +185,10 @@ fn add_le(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, tmp: &
     add_sides(m, bm, fg, tmp, blk, after, sk, sa, sb, a, b, w, eq);
 }
 
-fn cond_facts(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, tmp: &mut witness.FnWitness, c: bfacts_fold.Opnd, pol_in: bool, blk: u32, after: u32, sk: u8, sa: u32, sb: u32) {
+// Unwraps `not` chains on `c` to an effective comparison (`0: lt, 1: ge, 2: le, 3: gt, 4: eq, 5: ne`)
+// under edge polarity `pol_in`, returning `(ok, eff, def_inst, x, y)`.
+pub fn cond_cmp(m: &model.Module, bm: &bfacts_fold.BodyMap, c: bfacts_fold.Opnd, pol_in: bool) -> (bool, u8, u32, bfacts_fold.Opnd, bfacts_fold.Opnd) {
+    let z = bfacts_fold.Opnd.{ kind: 0, id: 0 };
     let mut cur = c;
     let mut pol = pol_in;
     let mut rem = witness.NOT_DEPTH;
@@ -193,28 +196,32 @@ fn cond_facts(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, tm
     let mut d: u32 = NONE;
     let mut ol: usize = 0;
     loop {
-        if cur.kind != model.O_VALUE { return; }
+        if cur.kind != model.O_VALUE { return (false, 0, NONE, z, z); }
         d = if (cur.id as usize) < bm.nv then bm.def_inst.as_slice()[cur.id as usize] else NONE;
-        if d == NONE { return; }
+        if d == NONE { return (false, 0, NONE, z, z); }
         let row = bm.inst_row.as_slice()[d as usize] as usize;
         op = m.ins_op.as_slice()[row];
         ol = m.ins_opnd_lo.as_slice()[row] as usize;
         let on = m.ins_opnd_n.as_slice()[row] as usize;
         if op == ops.IR_T_KW_NOT {
-            if on != 1 || rem == 0 { return; }
+            if on != 1 || rem == 0 { return (false, 0, NONE, z, z); }
             cur = bfacts_fold.opnd_at(m, ol);
             pol = !pol;
             rem = rem - 1;
             continue;
         }
-        if on != 2 { return; }
+        if on != 2 { return (false, 0, NONE, z, z); }
         break;
     }
-    let x = bfacts_fold.opnd_at(m, ol);
-    let y = bfacts_fold.opnd_at(m, ol + 1);
     let rel: u8 = if op == ops.IR_T_KW_LT then 0u8 else if op == ops.IR_T_KW_GE then 1u8 else if op == ops.IR_T_KW_LE then 2u8 else if op == ops.IR_T_KW_GT then 3u8 else if op == ops.IR_T_KW_EQ then 4u8 else if op == ops.IR_T_KW_NE then 5u8 else 255u8;
-    if rel == 255 { return; }
+    if rel == 255 { return (false, 0, NONE, z, z); }
     let eff = if pol then rel else rel ^ 1;
+    return (true, eff, d, bfacts_fold.opnd_at(m, ol), bfacts_fold.opnd_at(m, ol + 1));
+}
+
+fn cond_facts(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &mut FuncGraph, tmp: &mut witness.FnWitness, c: bfacts_fold.Opnd, pol_in: bool, blk: u32, after: u32, sk: u8, sa: u32, sb: u32) {
+    let (ok_c, eff, d, x, y) = cond_cmp(m, bm, c, pol_in);
+    if !ok_c { return; }
     if eff < 4 {
         let lt = eff == 0 || eff == 3;
         let lo = if (eff & 1) == 0 then x else y;

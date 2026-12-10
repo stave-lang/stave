@@ -190,7 +190,7 @@ pub fn by_move(fx: &tc_facts.Facts, loc: &[u32], bk: &bkinds.BKinds, env: u32, b
     let ty = loc[b];
     if !mb_core.is_ty(ty) { return (PS_TYPE, false); }
     let kb = bk.at(env, ty);
-    if kb & bkinds.B_KNOWN == 0 { return (PS_KIND, true); }
+    if !bkinds.val_known(kb) { return (PS_KIND, true); }
     return (PS_OK, kb & bkinds.B_COPY == 0);
 }
 
@@ -441,7 +441,7 @@ pub fn ignored_parts(out: &mut Parts, tree: &ast.Ast, t: &lex.Tokens, mate: &[u3
         }
         if step.mode != PM_MOVE { return PS_SELF; }
         let kb = bk.at(ty_env, step.ty);
-        if kb & bkinds.B_KNOWN == 0 { return PS_KIND; }
+        if !bkinds.val_known(kb) { return PS_KIND; }
         if kb & bkinds.B_DROP_IMPL != 0 {
             saw_drop_impl = true;
             continue;

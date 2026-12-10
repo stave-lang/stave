@@ -64,6 +64,12 @@ pub const B_FN: u16 = 16;
 pub const B_DROP_IMPL: u16 = 32;
 pub const B_DEEP: u16 = 64;
 pub const B_FREE: u16 = 128;
+// Copy, drop, ref, and deep bits are known even when `E_FN` reaches an unmakeable field (`!B_KNOWN`).
+pub const B_MB_KNOWN: u16 = 256;
+
+pub fn val_known(b: u16) -> bool {
+    return b & (B_KNOWN | B_MB_KNOWN) != 0;
+}
 
 // The walks an edge belongs to: every edge is an `fn` edge.
 const E_FN: u8 = 1;
@@ -164,6 +170,7 @@ struct Pairs {
     ek: vec.Vec<u8>,
     // per pair: an ADT field of it could not be made
     bad: vec.Vec<bool>,
+    bad_val: vec.Vec<bool>,
     // per pair: its row in the kinds being added to (NONE: none, the pair is new)
     have: vec.Vec<u32>,
 }
@@ -179,6 +186,7 @@ impl Pairs {
             self.env.push(pe);
             self.ty.push(t);
             self.bad.push(false);
+            self.bad_val.push(false);
             self.have.push(NONE);
             self.todo.push(n);
         }
@@ -339,6 +347,7 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
         dst: vec.Vec::<u32>.new(),
         ek: vec.Vec::<u8>.new(),
         bad: vec.Vec::<bool>.new(),
+        bad_val: vec.Vec::<bool>.new(),
         have: vec.Vec::<u32>.new(),
     };
     // each root once: its pair, then the auto-ref types of its levels
@@ -391,6 +400,7 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
             let f = kids.as_slice()[x];
             if !in_table(tab, f) {
                 ps.bad.as_mut_slice()[i as usize] = true;
+                ps.bad_val.as_mut_slice()[i as usize] = true;
                 continue;
             }
             let j = ps.add(&mut tq.tr, tab, e, f);
@@ -441,6 +451,7 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
         if hr != NONE {
             let b = bk.bits_of(hr as usize);
             ps.bad.as_mut_slice()[i] = b & B_KNOWN == 0;
+            ps.bad_val.as_mut_slice()[i] = !val_known(b);
             m_ref.as_mut_slice()[i] = b & B_REF != 0;
             m_drop.as_mut_slice()[i] = b & B_DROP != 0;
             m_fn.as_mut_slice()[i] = b & B_FN != 0;
@@ -478,6 +489,8 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
     let (fs, fd) = ps.edges(E_FN, all.as_slice());
     let is_fn = layout.reach(n, fs.as_slice(), fd.as_slice(), m_fn.as_slice());
     let unk = layout.reach(n, fs.as_slice(), fd.as_slice(), ps.bad.as_slice());
+    let (vs, vd) = ps.edges(E_DROP | E_REF, all.as_slice());
+    let unk_val = layout.reach(n, vs.as_slice(), vd.as_slice(), ps.bad_val.as_slice());
     let mut both = col.filled(n, false);
     for i in 0..n {
         if ps.have.as_slice()[i] != NONE { continue; }
@@ -499,10 +512,14 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
         if !tq.tr.comp.hasp.as_slice()[ps.ty.as_slice()[i] as usize] { b = b | B_FREE; }
         if !unk.as_slice()[i] {
             b = b | B_KNOWN;
+            if is_fn.as_slice()[i] { b = b | B_FN; }
+        } else if !unk_val.as_slice()[i] {
+            b = b | B_MB_KNOWN;
+        }
+        if !unk.as_slice()[i] || !unk_val.as_slice()[i] {
             if cp.as_slice()[i] { b = b | B_COPY; }
             if is_drop.as_slice()[i] { b = b | B_DROP; }
             if is_ref.as_slice()[i] { b = b | B_REF; }
-            if is_fn.as_slice()[i] { b = b | B_FN; }
             if dimpl.as_slice()[i] { b = b | B_DROP_IMPL; }
             if is_deep.as_slice()[i] { b = b | B_DEEP; }
         }

@@ -922,6 +922,73 @@ test fn opt_level_get_and_constant_loop_bound() {
     debug.assert(opt_unguarded(OPT_LEVEL, two_consts.as_slice()) == 1, "a constant past an array's length behind a test of two constants");
 }
 
+fn const_cond_body(cmp_op: &str, lhs: &str, rhs: &str, with_not: bool, on_else: bool, acc_idx: &str) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t7) -> t1 {\nb0(%0: t8, %1: t7):\n  %2 = slice.make t7 %0 4\n  %3 = slice.len t0 %2\n  %4 = ");
+    bytes.push_str(&mut b, cmp_op);
+    bytes.push_str(&mut b, " t2 ");
+    bytes.push_str(&mut b, lhs);
+    bytes.push_str(&mut b, " ");
+    bytes.push_str(&mut b, rhs);
+    if with_not {
+        bytes.push_str(&mut b, "\n  %5 = not t2 %4\n  cbr %5 b1() b2()\n");
+    } else {
+        bytes.push_str(&mut b, "\n  cbr %4 b1() b2()\n");
+    }
+    let r0 = if with_not then "%6" else "%5";
+    let r1 = if with_not then "%7" else "%6";
+    let r2 = if with_not then "%8" else "%7";
+    let mut acc = vec.Vec::<u8>.new();
+    bytes.push_str(&mut acc, "  ");
+    bytes.push_str(&mut acc, r0);
+    bytes.push_str(&mut acc, " = slice.ptr t8 %2\n  ");
+    bytes.push_str(&mut acc, r1);
+    bytes.push_str(&mut acc, " = addr.elem t5 ");
+    bytes.push_str(&mut acc, r0);
+    bytes.push_str(&mut acc, " ");
+    bytes.push_str(&mut acc, acc_idx);
+    bytes.push_str(&mut acc, "\n  ");
+    bytes.push_str(&mut acc, r2);
+    bytes.push_str(&mut acc, " = load t1 ");
+    bytes.push_str(&mut acc, r1);
+    bytes.push_str(&mut acc, "\n  ret ");
+    bytes.push_str(&mut acc, r2);
+    bytes.push_str(&mut acc, "\n");
+    bytes.push_str(&mut b, "b1():\n");
+    if on_else {
+        bytes.push_str(&mut b, "  ret 0\nb2():\n");
+        b.extend_from_slice(acc.as_slice());
+    } else {
+        b.extend_from_slice(acc.as_slice());
+        bytes.push_str(&mut b, "b2():\n  ret 0\n");
+    }
+    bytes.push_str(&mut b, "}\n");
+    return b;
+}
+
+test fn opt_level_loop_bound_negated_and_const_forms() {
+    let ge_else = const_cond_body("ge", "100", "%3", false, true, "100");
+    assert_opt_guard(ge_else.as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "ge on else branch proves constant index < slice length at opt");
+    debug.assert(opt_unguarded(CHECKED_LEVEL, ge_else.as_slice()) == 1, "below opt ge on else branch does not bypass constant bound");
+
+    assert_opt_guard(const_cond_body("gt", "%3", "100", false, false, "100").as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "gt len idx on then branch");
+    assert_opt_guard(const_cond_body("le", "%3", "100", false, true, "100").as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "le len idx on else branch");
+    assert_opt_guard(const_cond_body("ge", "100", "%3", true, false, "100").as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "not (ge idx len) on then branch");
+    assert_opt_guard(const_cond_body("lt", "100", "%3", true, true, "100").as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "not (lt idx len) on else branch");
+    assert_opt_guard(const_cond_body("le", "10", "%3", false, false, "9").as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "k_idx < k_lo <= len");
+    assert_opt_guard(const_cond_body("eq", "%3", "10", false, false, "9").as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "k_idx < k_eq == len");
+    assert_opt_guard(const_cond_body("ne", "%3", "10", false, true, "9").as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "k_idx < k_eq on !ne branch");
+
+    let mask_bounded = text_of(&["fn @0 app.f(t8, t0) -> t1 {", "b0(%0: t8, %1: t0):", "  %2 = slice.make t7 %0 4", "  %3 = slice.len t0 %2", "  %4 = and t0 %1 7", "  %5 = lt t2 10 %3", "  cbr %5 b1() b2()", "b1():", "  %6 = slice.ptr t8 %2", "  %7 = addr.elem t5 %6 %4", "  %8 = load t1 %7", "  ret %8", "b2():", "  ret 0", "}"]);
+    assert_opt_guard(mask_bounded.as_slice(), baudit.GK_PROOF, baudit.PK_LOOP_BOUND, "symbolic index proved below tested constant against slice length");
+
+    debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("ge", "9", "%3", false, false, "9").as_slice()) == 1, "ge on then branch proves >=, not <");
+    debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("eq", "%3", "9", false, false, "9").as_slice()) == 1, "eq 9 does not prove 9 < len");
+    debug.assert(opt_unguarded(OPT_LEVEL, const_cond_body("le", "9", "%3", false, false, "10").as_slice()) == 1, "9 <= len does not prove 10 < len");
+    let two_consts_ge = text_of(&["fn @0 app.f(t4) -> t1 {", "b0(%0: t4):", "  %1 = ge t2 9223372036854775808 4", "  cbr %1 b1() b2()", "b1():", "  ret 0", "b2():", "  %2 = addr.elem t5 %0 9223372036854775808", "  %3 = load t1 %2", "  ret %3", "}"]);
+    debug.assert(opt_unguarded(OPT_LEVEL, two_consts_ge.as_slice()) == 1, "negated two constants on array stays rejected");
+}
+
 // `pick` once its callee `small` (`ensures(result < 4)`) is inlined: the test `cond` on `%1`,
 // then the arguments of the two edges into the block that indexes.
 fn join_body(cond: &str, then_arg: &str, else_arg: &str) -> vec.Vec<u8> {

@@ -429,7 +429,12 @@ impl mb.Builder {
     // each environment loan in them is swapped for that environment's loan of `*env`.
     fn env_swap(&mut self, x: &mb.In, l: u32, ty: u32, sa: u32, sb: u32) {
         let b = self.bits(x, ty);
-        if b & bkinds.B_REF == 0 || b & bkinds.B_FN != 0 || self.cur == NONE { return; }
+        if b & bkinds.B_REF == 0 || self.cur == NONE { return; }
+        if b & bkinds.B_KNOWN == 0 {
+            self.unknown(mir.Q_KIND);
+            return;
+        }
+        if b & bkinds.B_FN != 0 { return; }
         let mut e: usize = 0;
         while e < self.cl.envs.len() {
             let s = self.stm.add(mir.K_ACTIVATE, NONE, self.cur);
@@ -458,7 +463,12 @@ impl mb.Builder {
         if self.p_mode.as_slice()[i] == mir.O_CONST { return; }
         let ty = self.p_ty.as_slice()[i];
         let b = self.bits(x, ty);
-        if b & bkinds.B_REF == 0 || b & bkinds.B_FN != 0 { return; }
+        if b & bkinds.B_REF == 0 { return; }
+        if b & bkinds.B_KNOWN == 0 {
+            self.unknown(mir.Q_KIND);
+            return;
+        }
+        if b & bkinds.B_FN != 0 { return; }
         let mut psa = self.p_sa.as_slice()[i];
         let mut psb = self.p_sb.as_slice()[i];
         if psa == NONE {

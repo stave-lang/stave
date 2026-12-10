@@ -763,9 +763,10 @@ impl tc_rows.Typeck {
     // A `let` or `for` pattern row n (lowered p) against type ty covers every value (E0300 case
     // `let` at it; `limit-split` past the search limit).
     fn irrefutable(&mut self, tab: &mut types.Table, n: usize, p: u32, ty: u32) {
-        if p == NONE || ty == ERR || consteval.has_error(tab, ty) || self.pat_err { return; }
+        if p == NONE || ty == NONE || ty == UNK || ty == ERR || consteval.has_error(tab, ty) || self.pat_err { return; }
         let tag = tab.tag_of(ty);
         if self.pats.kind.as_slice()[p as usize] == tc_useful.P_WILD && tag != types.TK_ADT && tag != types.TK_TUPLE { return; }
+        if tc_useful.describe_all(tab, &self.tq.sh, &mut self.tq.pa, ty) { tab.refused = tab.refused + 1; }
         self.srch.begin();
         self.srch.prev.push(p);
         let open = self.srch.useful_row(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, 1, 0, ty);
@@ -896,6 +897,7 @@ impl tc_rows.Typeck {
     // alternatives still count), E0300 when some value is left (`limit` / `limit-split` past the
     // search limit); whether every value is covered.
     fn check_rows(&mut self, tab: &mut types.Table, lo: usize, s: usize, st: u32) -> bool {
+        if tc_useful.describe_all(tab, &self.tq.sh, &mut self.tq.pa, st) { tab.refused = tab.refused + 1; }
         self.srch.begin();
         let hi = self.mr_pat.len();
         self.srch.fast_begin(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, &self.mr_pat.as_slice()[lo..hi], st);
