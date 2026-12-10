@@ -692,7 +692,7 @@ fn check_body(
                 if !covered {
                     let is_2d = sg.gpu.witness_kind.as_slice()[c as usize] == gpu_types.WIT_2D;
                     let gty = tc.nty.as_slice()[gnode];
-                    let (hit, val) = eval_const_grid(&mut sg.cx, gt, tree, t, nm, set, cut, ds, it, gnode, gty, sc, is_2d);
+                    let (hit, val) = eval_const_grid(&mut sg.cx, &sg.gpu.gt, tree, t, nm, set, cut, ds, it, gnode, gty, sc, is_2d);
                     if hit {
                         let (fi, fs, fz) = diag_tc.node_span(tree, lx, set, t, gnode as% u32);
                         emit_e1109_block(d, fi, fs, fz, val);
