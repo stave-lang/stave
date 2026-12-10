@@ -32,7 +32,7 @@ pub const NRING: usize = 32;
 // A site-table row that names no site (runtime.panic SITE_NONE).
 pub const NO_SITE: u32 = 0xFFFF_FFFF;
 
-// 184 bytes, the same on every target. The compiler reads `alt_top` and `alt_size` at offsets
+// 192 bytes, the same on every target. The compiler reads `alt_top` and `alt_size` at offsets
 // 160 and 168 (contracts/intrinsics.md "Alternate stack").
 pub struct Block {
     // this block's address
@@ -54,6 +54,8 @@ pub struct Block {
     pub alt_size: usize,
     // 1 once runtime.panic.on_signal runs on this thread (it never returns)
     pub in_signal: u32,
+    // runtime.gpu_driver context id cached on this thread (0: none bound through Stave)
+    pub gpu_ctx_id: u64,
 }
 
 extern "stave-intrinsic" {
@@ -135,6 +137,7 @@ static mut STATE: State = State.{
         alt_top: 0,
         alt_size: 0,
         in_signal: 0,
+        gpu_ctx_id: 0,
     },
     free: [0; NCLASS],
     arena_cur: 0,

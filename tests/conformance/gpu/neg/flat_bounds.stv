@@ -1,0 +1,23 @@
+//~ CHECK-ONLY
+// Non-Flat element types for Buf, In, Out, AtomicOut are rejected with E1407.
+import std.gpu;
+import std.string;
+
+struct Bad {
+    pub s: string.String,
+}
+
+fn bad_buf(dev: &gpu.Device) {
+    let _a = dev.alloc::<Bad>(4); //~ ERROR E1407
+}
+
+fn bad_dev_types(_x: gpu.In<Bad>, _y: gpu.Out<Bad>, _z: gpu.AtomicOut<Bad>) {
+    //~^ ERROR E1407
+    //~^^ ERROR E1407
+    //~^^^ ERROR E1407
+}
+
+fn main() {
+    let _ = bad_buf;
+    let _ = bad_dev_types;
+}

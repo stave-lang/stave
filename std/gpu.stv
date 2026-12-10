@@ -1,0 +1,1136 @@
+// std.gpu: CUDA host runtime types (`Device`, `Stream`, `Buf`, `Launch`, `Grid1`, `Grid2`,
+// `Error`) and device kernel surface types and operations.
+
+import runtime.alloc;
+import runtime.atomic;
+import runtime.errtrace;
+import runtime.gpu_driver;
+import runtime.gpu_probe;
+import runtime.panic;
+import std.core;
+import std.debug;
+import std.fmt;
+import std.mem;
+import std.string;
+import std.vec;
+
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+// ---- errors and formatting ----
+
+pub struct Span {
+    pub file: string.String,
+    pub line: u32,
+    pub col: u32,
+}
+
+pub enum Limit {
+    GridShape,
+    BlockSize,
+    WarpMultiple,
+    GridSize,
+    SharedMem,
+}
+
+impl core.Copy for Limit {}
+
+impl core.Display for Limit {
+    fn fmt<W: core.Write>(&self, w: &mut W) {
+        match *self {
+            Limit.GridShape => { w.write_str("grid shape does not match the kernel's thread witness"); }
+            Limit.BlockSize => { w.write_str("block size exceeds the device limit"); }
+            Limit.WarpMultiple => { w.write_str("block size is not a multiple of 32"); }
+            Limit.GridSize => { w.write_str("grid size exceeds the limit"); }
+            Limit.SharedMem => { w.write_str("shared memory bytes exceed the device limit"); }
+        }
+    }
+}
+
+pub enum CheckKind {
+    Bounds,
+    Overflow,
+    DivZero,
+    Shift,
+}
+
+impl core.Copy for CheckKind {}
+
+impl core.Display for CheckKind {
+    fn fmt<W: core.Write>(&self, w: &mut W) {
+        match *self {
+            CheckKind.Bounds => { w.write_str("index out of bounds"); }
+            CheckKind.Overflow => { w.write_str("integer overflow"); }
+            CheckKind.DivZero => { w.write_str("division by zero"); }
+            CheckKind.Shift => { w.write_str("shift amount out of range"); }
+        }
+    }
+}
+
+pub enum Error {
+    NoDriver { reason: string.String },
+    DriverTooOld { found: i32, needed: i32 },
+    NoDevice,
+    CcTooLow { device: u32, found: (u32, u32), needed: (u32, u32) },
+    OutOfMemory { bytes: u64 },
+    LaunchConfig { kernel_name: string.String, limit: Limit, value: u64, max: u64 },
+    KernelError { kernel_name: string.String, span: Span, kind: CheckKind, block: [u32; 3], thread: [u32; 3] },
+    Driver { call: string.String, code: i32, name: string.String, text: string.String },
+}
+
+fn write_limit_msg<W: core.Write>(w: &mut W, limit: Limit, value: u64, max: u64) {
+    match limit {
+        Limit.GridShape => {
+            w.write_str("grid shape does not match the kernel's thread witness");
+        }
+        Limit.BlockSize => {
+            w.write_str("block size ");
+            fmt.write_u64(w, value);
+            w.write_str(" exceeds the device limit ");
+            fmt.write_u64(w, max);
+        }
+        Limit.WarpMultiple => {
+            w.write_str("block size ");
+            fmt.write_u64(w, value);
+            w.write_str(" is not a multiple of 32");
+        }
+        Limit.GridSize => {
+            w.write_str("grid size ");
+            fmt.write_u64(w, value);
+            w.write_str(" exceeds the limit ");
+            fmt.write_u64(w, max);
+        }
+        Limit.SharedMem => {
+            fmt.write_u64(w, value);
+            w.write_str(" bytes of shared memory exceed the device limit ");
+            fmt.write_u64(w, max);
+        }
+    }
+}
+
+fn write_u32_triple<W: core.Write>(w: &mut W, a: &[u32; 3]) {
+    w.write_str("[");
+    fmt.write_u64(w, a[0] as u64);
+    w.write_str(", ");
+    fmt.write_u64(w, a[1] as u64);
+    w.write_str(", ");
+    fmt.write_u64(w, a[2] as u64);
+    w.write_str("]");
+}
+
+impl core.Display for Error {
+    fn fmt<W: core.Write>(&self, w: &mut W) {
+        match self {
+            Error.NoDriver.{ reason } => {
+                w.write_str("no CUDA driver: ");
+                w.write_str(reason.as_str());
+            }
+            Error.DriverTooOld.{ found, needed } => {
+                w.write_str("CUDA driver too old: version ");
+                fmt.write_i64(w, *found as i64);
+                w.write_str(", need ");
+                fmt.write_i64(w, *needed as i64);
+                w.write_str(" or newer");
+            }
+            Error.NoDevice => {
+                w.write_str("no CUDA device");
+            }
+            Error.CcTooLow.{ device, found, needed } => {
+                w.write_str("CUDA device ");
+                fmt.write_u64(w, *device as u64);
+                w.write_str(" has compute capability ");
+                fmt.write_u64(w, (*found).0 as u64);
+                w.write_str(".");
+                fmt.write_u64(w, (*found).1 as u64);
+                w.write_str(", need ");
+                fmt.write_u64(w, (*needed).0 as u64);
+                w.write_str(".");
+                fmt.write_u64(w, (*needed).1 as u64);
+                w.write_str(" or higher");
+            }
+            Error.OutOfMemory.{ bytes } => {
+                w.write_str("CUDA device out of memory: allocating ");
+                fmt.write_u64(w, *bytes);
+                w.write_str(" bytes");
+            }
+            Error.LaunchConfig.{ kernel_name, limit, value, max } => {
+                w.write_str("launch of kernel ");
+                w.write_str(kernel_name.as_str());
+                w.write_str(": ");
+                write_limit_msg(w, *limit, *value, *max);
+            }
+            Error.KernelError.{ kernel_name, span, kind, block, thread } => {
+                w.write_str("kernel ");
+                w.write_str(kernel_name.as_str());
+                w.write_str(" failed: ");
+                kind.fmt(w);
+                w.write_str(" at ");
+                w.write_str(span.file.as_str());
+                w.write_str(":");
+                fmt.write_u64(w, span.line as u64);
+                w.write_str(":");
+                fmt.write_u64(w, span.col as u64);
+                w.write_str(" (block ");
+                write_u32_triple(w, block);
+                w.write_str(", thread ");
+                write_u32_triple(w, thread);
+                w.write_str(")");
+            }
+            Error.Driver.{ call, code, name, text } => {
+                w.write_str("CUDA driver error in ");
+                w.write_str(call.as_str());
+                w.write_str(": ");
+                w.write_str(name.as_str());
+                w.write_str(" (");
+                fmt.write_i64(w, *code as i64);
+                w.write_str("): ");
+                w.write_str(text.as_str());
+            }
+        }
+    }
+}
+
+fn bytes_to_string(bs: &[u8]) -> string.String {
+    let ok = string.valid_utf8(bs);
+    let mut v = vec.Vec::<u8>.with_capacity(bs.len());
+    for i in 0..bs.len() {
+        let ch = bs[i];
+        v.push(if ok || ch < 0x80u8 then ch else 63u8);
+    }
+    return string.String.from_utf8(v).unwrap();
+}
+
+fn err_fail<T: view>(e: Error) -> Result<T, Error> {
+    errtrace.restart(panic.user_site());
+    return Result.Err(e);
+}
+
+fn driver_error(call: &str, code: i32) -> Error {
+    let mut nbuf: [u8; 128] = [0u8; 128];
+    let nlen = gpu_driver.error_name(code, &mut nbuf);
+    let name = if nlen > 0 then bytes_to_string(&nbuf[0..nlen]) else string.String.from_str("CUDA_ERROR_UNKNOWN");
+    let mut tbuf: [u8; 256] = [0u8; 256];
+    let tlen = gpu_driver.error_string(code, &mut tbuf);
+    let text = if tlen > 0 then bytes_to_string(&tbuf[0..tlen]) else string.String.from_str("unknown driver error");
+    return Error.Driver.{
+        call: string.String.from_str(call),
+        code: code,
+        name: name,
+        text: text,
+    };
+}
+
+fn driver_fail<T: view>(call: &str, code: i32) -> Result<T, Error> {
+    return err_fail(driver_error(call, code));
+}
+
+fn probe_to_error(info: &gpu_probe.ProbeInfo) -> Error {
+    let st = info.status;
+    if st == gpu_probe.PROBE_NO_DRIVER {
+        let n = if info.err_len <= 256 then info.err_len else 256;
+        let msg = bytes_to_string(&info.err_buf[0..n]);
+        return Error.NoDriver.{ reason: msg };
+    }
+    if st == gpu_probe.PROBE_DRIVER_TOO_OLD {
+        return Error.DriverTooOld.{
+            found: info.driver_version,
+            needed: gpu_driver.MIN_CUDA_DRIVER_VERSION,
+        };
+    }
+    if st == gpu_probe.PROBE_NO_DEVICE {
+        return Error.NoDevice;
+    }
+    if st == gpu_probe.PROBE_CC_TOO_LOW {
+        return Error.CcTooLow.{
+            device: info.cc_device,
+            found: (info.cc_major, info.cc_minor),
+            needed: (gpu_driver.REQ_CC_MAJOR, gpu_driver.REQ_CC_MINOR),
+        };
+    }
+    let call_s = if info.call_ptr != 0 && info.call_len > 0 then unsafe("call_ptr comes from static .rodata in gpu_probe") mem.str_from(info, info.call_ptr as *const u8, info.call_len) else "cuInit";
+    return driver_error(call_s, info.err_code);
+}
+
+// Runs the lazy, cached CUDA driver and compute-capability probe.
+pub fn probe() -> Result<(), Error> {
+    let mut info = empty_probe_info();
+    if gpu_probe.probe(&mut info) {
+        return Result.Ok(());
+    }
+    return err_fail(probe_to_error(&info));
+}
+
+fn empty_probe_info() -> gpu_probe.ProbeInfo {
+    return gpu_probe.ProbeInfo.{
+        status: gpu_probe.PROBE_UNINIT,
+        driver_version: 0,
+        count: 0,
+        cc_device: 0,
+        cc_major: 0,
+        cc_minor: 0,
+        err_code: 0,
+        call_ptr: 0,
+        call_len: 0,
+        err_len: 0,
+        err_buf: [0u8; 256],
+    };
+}
+
+// ---- grid configuration ----
+
+fn ceil_div(n: usize, d: u32) -> u64 {
+    if n == 0 || d == 0 {
+        return 0;
+    }
+    let du = d as usize;
+    return (((n - 1) / du) + 1) as u64;
+}
+
+pub struct Grid1 {
+    pub n: usize,
+    pub block: u32,
+}
+
+impl core.Copy for Grid1 {}
+
+impl Grid1 {
+    pub fn cover(n: usize, block: u32) -> Grid1 {
+        return Grid1.{ n: n, block: block };
+    }
+
+    pub fn blocks(&self) -> u64 {
+        return ceil_div(self.n, self.block);
+    }
+
+    pub fn block_size(&self) -> u32 {
+        return self.block;
+    }
+}
+
+pub struct Grid2 {
+    pub nx: usize,
+    pub ny: usize,
+    pub bx: u32,
+    pub by: u32,
+}
+
+impl core.Copy for Grid2 {}
+
+impl Grid2 {
+    pub fn cover(nx: usize, ny: usize, bx: u32, by: u32) -> Grid2 {
+        return Grid2.{ nx: nx, ny: ny, bx: bx, by: by };
+    }
+
+    pub fn blocks(&self) -> (u64, u64) {
+        return (ceil_div(self.nx, self.bx), ceil_div(self.ny, self.by));
+    }
+
+    pub fn block_size(&self) -> (u32, u32) {
+        return (self.bx, self.by);
+    }
+}
+
+// ---- host handles: Device, Stream, Buf, Launch ----
+
+pub struct Device {
+    ordinal: u32,
+    cu_dev: i32,
+    ctx: usize,
+    ctx_id: u64,
+    has_ctx: bool,
+    name: string.String,
+    cc_major: u32,
+    cc_minor: u32,
+    max_threads: u32,
+    shared_mem: u32,
+    warp_size: u32,
+}
+
+impl core.Drop for Device {
+    fn drop(&mut self) {
+        if self.has_ctx {
+            let _r = gpu_driver.release_primary_ctx(self.cu_dev, self.ctx_id);
+            self.has_ctx = false;
+        }
+    }
+}
+
+fn query_attr_u32(cu_dev: i32, attr: i32) -> Result<u32, Error> {
+    let mut v: i32 = 0;
+    let res = gpu_driver.device_get_attribute(&mut v, attr, cu_dev);
+    if res != gpu_driver.CUDA_SUCCESS {
+        return driver_fail("cuDeviceGetAttribute", res);
+    }
+    return Result.Ok(if v < 0 then 0u32 else (v as% u32));
+}
+
+impl Device {
+    pub fn open(ordinal: u32) -> Result<Device, Error> {
+        let mut info = empty_probe_info();
+        if !gpu_probe.probe(&mut info) {
+            return err_fail(probe_to_error(&info));
+        }
+        let mut cu_dev: i32 = 0;
+        let ord_i = if ordinal > 0x7FFF_FFFFu32 then -1i32 else (ordinal as% i32);
+        let gr = gpu_driver.device_get(&mut cu_dev, ord_i);
+        if gr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuDeviceGet", gr);
+        }
+        let maj = query_attr_u32(cu_dev, gpu_driver.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+        let min = query_attr_u32(cu_dev, gpu_driver.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+        if maj < gpu_driver.REQ_CC_MAJOR || (maj == gpu_driver.REQ_CC_MAJOR && min < gpu_driver.REQ_CC_MINOR) {
+            return err_fail(Error.CcTooLow.{
+                device: ordinal,
+                found: (maj, min),
+                needed: (gpu_driver.REQ_CC_MAJOR, gpu_driver.REQ_CC_MINOR),
+            });
+        }
+        let max_t = query_attr_u32(cu_dev, gpu_driver.CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)?;
+        let shmem = query_attr_u32(cu_dev, gpu_driver.CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)?;
+        let warp = query_attr_u32(cu_dev, gpu_driver.CU_DEVICE_ATTRIBUTE_WARP_SIZE)?;
+        let mut ctx: usize = 0;
+        let mut ctx_id: u64 = 0;
+        let rr = gpu_driver.acquire_primary_ctx(cu_dev, &mut ctx, &mut ctx_id);
+        if rr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuDevicePrimaryCtxRetain", rr);
+        }
+        let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
+        if cr != gpu_driver.CUDA_SUCCESS {
+            let _rel = gpu_driver.release_primary_ctx(cu_dev, ctx_id);
+            return driver_fail("cuCtxSetCurrent", cr);
+        }
+        let mut nbuf: [u8; 256] = [0u8; 256];
+        let nr = gpu_driver.device_get_name(&mut nbuf, cu_dev);
+        if nr != gpu_driver.CUDA_SUCCESS {
+            let _rel = gpu_driver.release_primary_ctx(cu_dev, ctx_id);
+            return driver_fail("cuDeviceGetName", nr);
+        }
+        let mut nlen: usize = 0;
+        while nlen < 256 && nbuf[nlen] != 0u8 {
+            nlen = nlen + 1;
+        }
+        return Result.Ok(Device.{
+            ordinal: ordinal,
+            cu_dev: cu_dev,
+            ctx: ctx,
+            ctx_id: ctx_id,
+            has_ctx: true,
+            name: bytes_to_string(&nbuf[0..nlen]),
+            cc_major: maj,
+            cc_minor: min,
+            max_threads: max_t,
+            shared_mem: shmem,
+            warp_size: warp,
+        });
+    }
+
+    pub fn ordinal(&self) -> u32 {
+        return self.ordinal;
+    }
+
+    pub fn name(&self) -> &str from self {
+        return self.name.as_str();
+    }
+
+    pub fn compute_capability(&self) -> (u32, u32) {
+        return (self.cc_major, self.cc_minor);
+    }
+
+    pub fn max_threads_per_block(&self) -> u32 {
+        return self.max_threads;
+    }
+
+    pub fn shared_mem_per_block(&self) -> u32 {
+        return self.shared_mem;
+    }
+
+    pub fn warp_size(&self) -> u32 {
+        return self.warp_size;
+    }
+
+    pub fn stream(&self) -> Result<Stream, Error> {
+        let mut ctx: usize = 0;
+        let mut ctx_id: u64 = 0;
+        let rr = gpu_driver.acquire_primary_ctx(self.cu_dev, &mut ctx, &mut ctx_id);
+        if rr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuDevicePrimaryCtxRetain", rr);
+        }
+        let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
+        if cr != gpu_driver.CUDA_SUCCESS {
+            let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
+            return driver_fail("cuCtxSetCurrent", cr);
+        }
+        let mut handle: usize = 0;
+        let sr = gpu_driver.stream_create(&mut handle, 0);
+        if sr != gpu_driver.CUDA_SUCCESS {
+            let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
+            return driver_fail("cuStreamCreate", sr);
+        }
+        let inner = alloc.alloc(mem.type_size::<StreamInner>(), mem.type_align::<StreamInner>()) as *mut StreamInner;
+        unsafe("inner is a fresh aligned allocation for StreamInner") {
+            inner.write(StreamInner.{
+                refs: 1,
+                cu_dev: self.cu_dev,
+                ctx: ctx,
+                ctx_id: ctx_id,
+                handle: handle,
+            });
+        }
+        return Result.Ok(Stream.{ sref: StreamRef.{ inner: inner } });
+    }
+
+    fn alloc_raw<T: core.Flat>(&self, n: usize, host_ptr: usize, copy_host: bool) -> Result<Buf<T>, Error> {
+        let esize = mem.type_size::<T>();
+        if n == 0 || esize == 0 {
+            return Result.Ok(Buf::<T>.{
+                dptr: 0,
+                len: n,
+                bytes: 0,
+                cu_dev: self.cu_dev,
+                ctx: self.ctx,
+                ctx_id: self.ctx_id,
+                has_ctx: false,
+            });
+        }
+        if n > USIZE_MAX / esize {
+            return err_fail(Error.OutOfMemory.{ bytes: ~0u64 });
+        }
+        let bytes = n * esize;
+        let mut ctx: usize = 0;
+        let mut ctx_id: u64 = 0;
+        let rr = gpu_driver.acquire_primary_ctx(self.cu_dev, &mut ctx, &mut ctx_id);
+        if rr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuDevicePrimaryCtxRetain", rr);
+        }
+        let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
+        if cr != gpu_driver.CUDA_SUCCESS {
+            let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
+            return driver_fail("cuCtxSetCurrent", cr);
+        }
+        let mut dptr: u64 = 0;
+        let ar = gpu_driver.mem_alloc(&mut dptr, bytes);
+        if ar == gpu_driver.CUDA_ERROR_OUT_OF_MEMORY {
+            let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
+            return err_fail(Error.OutOfMemory.{ bytes: bytes as u64 });
+        }
+        if ar != gpu_driver.CUDA_SUCCESS {
+            let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
+            return driver_fail("cuMemAlloc_v2", ar);
+        }
+        let ir = if copy_host then gpu_driver.memcpy_htod(dptr, host_ptr, bytes) else gpu_driver.memset_d8(dptr, 0, bytes);
+        if ir != gpu_driver.CUDA_SUCCESS {
+            let _f = gpu_driver.mem_free(dptr);
+            let _rel = gpu_driver.release_primary_ctx(self.cu_dev, ctx_id);
+            return driver_fail(if copy_host then "cuMemcpyHtoD_v2" else "cuMemsetD8_v2", ir);
+        }
+        return Result.Ok(Buf::<T>.{
+            dptr: dptr,
+            len: n,
+            bytes: bytes,
+            cu_dev: self.cu_dev,
+            ctx: ctx,
+            ctx_id: ctx_id,
+            has_ctx: true,
+        });
+    }
+
+    // Allocates `n` zero-initialized elements of `T` in device global memory.
+    pub fn alloc<T: core.Flat>(&self, n: usize) -> Result<Buf<T>, Error> {
+        return self.alloc_raw::<T>(n, 0, false);
+    }
+
+    // Allocates a device buffer matching `src.len()` and copies `src` to it synchronously.
+    pub fn alloc_copy<T: core.Flat>(&self, src: &[T]) -> Result<Buf<T>, Error> {
+        let p = if src.len() > 0 then (mem.slice_ptr(src) as usize) else 0;
+        return self.alloc_raw::<T>(src.len(), p, true);
+    }
+}
+
+struct StreamInner {
+    refs: u64,
+    cu_dev: i32,
+    ctx: usize,
+    ctx_id: u64,
+    handle: usize,
+}
+
+fn stream_retain(inner: *mut StreamInner) {
+    let rp = unsafe("inner is live StreamInner") &mut (*inner).refs as *mut u64;
+    let _old = unsafe("rp is atomic refcount in live StreamInner") atomic.fetch_add_u64(rp, 1);
+}
+
+fn stream_release(inner: *mut StreamInner) {
+    if inner == 0usize as *mut StreamInner {
+        return;
+    }
+    let rp = unsafe("inner is live StreamInner") &mut (*inner).refs as *mut u64;
+    let old = unsafe("rp is atomic refcount in live StreamInner") atomic.fetch_add_u64(rp, ~0u64);
+    if old != 1 {
+        return;
+    }
+    let cu_dev = unsafe("last ref: no concurrent access") (*inner).cu_dev;
+    let ctx = unsafe("last ref: no concurrent access") (*inner).ctx;
+    let ctx_id = unsafe("last ref: no concurrent access") (*inner).ctx_id;
+    let handle = unsafe("last ref: no concurrent access") (*inner).handle;
+    let _c = gpu_driver.ensure_ctx(ctx, ctx_id);
+    let _d = gpu_driver.stream_destroy(handle);
+    let _r = gpu_driver.release_primary_ctx(cu_dev, ctx_id);
+    unsafe("inner was allocated with alloc.alloc for StreamInner") {
+        alloc.free(inner as *mut u8, mem.type_size::<StreamInner>(), mem.type_align::<StreamInner>());
+    }
+}
+
+struct StreamRef {
+    inner: *mut StreamInner,
+}
+
+impl core.Drop for StreamRef {
+    fn drop(&mut self) {
+        let p = self.inner;
+        self.inner = 0usize as *mut StreamInner;
+        stream_release(p);
+    }
+}
+
+pub struct Stream {
+    sref: StreamRef,
+}
+
+unsafe("StreamInner refcounting uses atomics and CUDA stream/ctx operations are thread-safe") impl core.Send for Stream {}
+unsafe("StreamInner refcounting uses atomics and CUDA stream/ctx operations are thread-safe") impl core.Sync for Stream {}
+
+impl Stream {
+    pub fn stream_handle(&self) -> usize {
+        return unsafe("self.sref.inner stays valid while &self lives") (*self.sref.inner).handle;
+    }
+
+    pub fn sync(&self) -> Result<(), Error> {
+        let ctx = unsafe("self.sref.inner stays valid while &self lives") (*self.sref.inner).ctx;
+        let ctx_id = unsafe("self.sref.inner stays valid while &self lives") (*self.sref.inner).ctx_id;
+        let handle = unsafe("self.sref.inner stays valid while &self lives") (*self.sref.inner).handle;
+        let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
+        if cr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuCtxSetCurrent", cr);
+        }
+        let sr = gpu_driver.stream_synchronize(handle);
+        if sr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuStreamSynchronize", sr);
+        }
+        return Result.Ok(());
+    }
+
+    fn async_copy(&self, htod: bool, dptr: u64, host_ptr: usize, bytes: usize) -> Result<Launch, Error> {
+        let inner = self.sref.inner;
+        if bytes > 0 {
+            let ctx = unsafe("inner stays valid while &self lives") (*inner).ctx;
+            let ctx_id = unsafe("inner stays valid while &self lives") (*inner).ctx_id;
+            let handle = unsafe("inner stays valid while &self lives") (*inner).handle;
+            let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
+            if cr != gpu_driver.CUDA_SUCCESS {
+                return driver_fail("cuCtxSetCurrent", cr);
+            }
+            let r = if htod then gpu_driver.memcpy_htod_async(dptr, host_ptr, bytes, handle) else gpu_driver.memcpy_dtoh_async(host_ptr, dptr, bytes, handle);
+            if r != gpu_driver.CUDA_SUCCESS {
+                return driver_fail(if htod then "cuMemcpyHtoDAsync_v2" else "cuMemcpyDtoHAsync_v2", r);
+            }
+        }
+        stream_retain(inner);
+        return Result.Ok(Launch.{ sref: StreamRef.{ inner: inner }, deferred: Option.None });
+    }
+
+    pub fn copy_to_device<T: core.Flat>(&self, src: &[T], dst: &mut Buf<T>) -> Result<Launch, Error> from src + dst {
+        debug.assert(src.len() == dst.len(), "buffer length mismatch");
+        let bytes = src.len() * mem.type_size::<T>();
+        let hp = if bytes > 0 then (mem.slice_ptr(src) as usize) else 0;
+        return self.async_copy(true, dst.dptr, hp, bytes);
+    }
+
+    pub fn copy_to_host<T: core.Flat>(&self, src: &Buf<T>, dst: &mut [T]) -> Result<Launch, Error> from src + dst {
+        debug.assert(dst.len() == src.len(), "buffer length mismatch");
+        let bytes = dst.len() * mem.type_size::<T>();
+        let hp = if bytes > 0 then (mem.slice_ptr_mut(dst) as usize) else 0;
+        return self.async_copy(false, src.dptr, hp, bytes);
+    }
+}
+
+pub struct Buf<T: core.Flat> {
+    dptr: u64,
+    len: usize,
+    bytes: usize,
+    cu_dev: i32,
+    ctx: usize,
+    ctx_id: u64,
+    has_ctx: bool,
+}
+
+impl<T: core.Flat> core.Drop for Buf<T> {
+    fn drop(&mut self) {
+        if self.bytes > 0 && self.dptr != 0 {
+            let _c = gpu_driver.ensure_ctx(self.ctx, self.ctx_id);
+            let _f = gpu_driver.mem_free(self.dptr);
+            self.dptr = 0;
+        }
+        if self.has_ctx {
+            let _r = gpu_driver.release_primary_ctx(self.cu_dev, self.ctx_id);
+            self.has_ctx = false;
+        }
+    }
+}
+
+impl<T: core.Flat> Buf<T> {
+    pub fn len(&self) -> usize {
+        return self.len;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.len == 0;
+    }
+
+    pub fn device_ptr(&self) -> u64 {
+        return self.dptr;
+    }
+
+    // Copies the full buffer synchronously into `dst` (lengths must match).
+    pub fn to_host(&self, dst: &mut [T]) -> Result<(), Error> {
+        debug.assert(dst.len() == self.len, "buffer length mismatch");
+        if self.bytes == 0 {
+            return Result.Ok(());
+        }
+        let cr = gpu_driver.ensure_ctx(self.ctx, self.ctx_id);
+        if cr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuCtxSetCurrent", cr);
+        }
+        let mr = gpu_driver.memcpy_dtoh(mem.slice_ptr_mut(dst) as usize, self.dptr, self.bytes);
+        if mr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuMemcpyDtoH_v2", mr);
+        }
+        return Result.Ok(());
+    }
+}
+
+// Pending device work view borrowing its argument buffers until `wait` completes.
+pub view struct Launch {
+    sref: StreamRef,
+    deferred: Option<Error>,
+}
+
+impl Launch {
+    pub fn wait(self) -> Result<(), Error> {
+        let mut m = self;
+        let inner = m.sref.inner;
+        m.sref.inner = 0usize as *mut StreamInner;
+        let def = mem.replace(&mut m.deferred, Option.None);
+        if inner == 0usize as *mut StreamInner {
+            match def {
+                Option.Some(e) => { return err_fail(e); }
+                Option.None => { return Result.Ok(()); }
+            }
+        }
+        let ctx = unsafe("Launch holds a ref on inner") (*inner).ctx;
+        let ctx_id = unsafe("Launch holds a ref on inner") (*inner).ctx_id;
+        let handle = unsafe("Launch holds a ref on inner") (*inner).handle;
+        let cr = gpu_driver.ensure_ctx(ctx, ctx_id);
+        let sr = if cr == gpu_driver.CUDA_SUCCESS then gpu_driver.stream_synchronize(handle) else gpu_driver.CUDA_SUCCESS;
+        stream_release(inner);
+        match def {
+            Option.Some(e) => { return err_fail(e); }
+            Option.None => {}
+        }
+        if cr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuCtxSetCurrent", cr);
+        }
+        if sr != gpu_driver.CUDA_SUCCESS {
+            return driver_fail("cuStreamSynchronize", sr);
+        }
+        return Result.Ok(());
+    }
+}
+
+// ---- device surface types and operations ----
+
+fn device_only() -> never {
+    panic.trap_msg(panic.KIND_ASSERT, panic.user_site(), mem.str_bytes("GPU device operation cannot run on CPU"));
+}
+
+pub trait Witness {
+    fn linear_index(&self, nx: usize, ny: usize) -> (usize, bool);
+    fn lane_in_warp(&self) -> u32;
+}
+
+// Non-escapable, non-copyable 1-D thread witness provided at kernel entry.
+pub view struct Thread1 {
+    lx: u32,
+    bx: u32,
+    dx: u32,
+}
+
+impl Witness for Thread1 {
+    fn linear_index(&self, _nx: usize, _ny: usize) -> (usize, bool) {
+        return (self.global(), true);
+    }
+
+    fn lane_in_warp(&self) -> u32 {
+        return self.lx % 32u32;
+    }
+}
+
+impl Thread1 {
+    pub fn global(&self) -> usize {
+        return (self.bx as usize) * (self.dx as usize) + (self.lx as usize);
+    }
+
+    pub fn local(&self) -> usize {
+        return self.lx as usize;
+    }
+
+    pub fn block(&self) -> usize {
+        return self.bx as usize;
+    }
+}
+
+// Non-escapable, non-copyable 2-D thread witness provided at kernel entry.
+pub view struct Thread2 {
+    lx: u32,
+    ly: u32,
+    bx: u32,
+    by: u32,
+    dx: u32,
+    dy: u32,
+}
+
+impl Witness for Thread2 {
+    fn linear_index(&self, nx: usize, ny: usize) -> (usize, bool) {
+        let (gx, gy) = self.global();
+        if gx >= nx || gy >= ny {
+            return (0, false);
+        }
+        return (gy * nx + gx, true);
+    }
+
+    fn lane_in_warp(&self) -> u32 {
+        return (self.ly * self.dx + self.lx) % 32u32;
+    }
+}
+
+impl Thread2 {
+    pub fn global(&self) -> (usize, usize) {
+        let gx = (self.bx as usize) * (self.dx as usize) + (self.lx as usize);
+        let gy = (self.by as usize) * (self.dy as usize) + (self.ly as usize);
+        return (gx, gy);
+    }
+
+    pub fn local(&self) -> (usize, usize) {
+        return (self.lx as usize, self.ly as usize);
+    }
+
+    pub fn block(&self) -> (usize, usize) {
+        return (self.bx as usize, self.by as usize);
+    }
+}
+
+// Read-only device global memory view.
+pub view struct In<T: core.Flat> {
+    ptr: *const T,
+    len: usize,
+}
+
+impl<T: core.Flat> core.Copy for In<T> {}
+
+impl<T: core.Flat> In<T> {
+    pub fn len(&self) -> usize {
+        return self.len;
+    }
+
+    pub fn get(&self, i: usize) -> T {
+        if i >= self.len {
+            panic.trap(panic.KIND_BOUNDS, panic.user_site());
+        }
+        return unsafe("i < self.len verified above") mem.add(self.ptr, i).read();
+    }
+
+    pub unsafe("caller guarantees i < self.len()")
+    fn get_unchecked(&self, i: usize) -> T {
+        return unsafe("caller guarantees i < self.len()") mem.add(self.ptr, i).read();
+    }
+}
+
+// Writable device global memory view: each element is claimed once by consuming the witness.
+pub view struct Out<T: core.Flat> {
+    ptr: *mut T,
+    len: usize,
+    nx: usize,
+    ny: usize,
+}
+
+impl<T: core.Flat> Out<T> {
+    pub fn len(&self) -> usize {
+        return self.len;
+    }
+
+    pub fn at<W: Witness + view>(&self, t: W) -> Option<&mut T> from self {
+        let idx_ok = t.linear_index(self.nx, self.ny);
+        if !idx_ok.1 || idx_ok.0 >= self.len {
+            return Option.None;
+        }
+        let p = mem.add_mut(self.ptr, idx_ok.0);
+        return Option.Some(unsafe("each distinct witness claims a distinct element") &mut *p);
+    }
+}
+
+// Device global memory updated exclusively via atomic operations.
+pub view struct AtomicOut<T: core.Flat> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T: core.Flat> AtomicOut<T> {
+    pub fn len(&self) -> usize {
+        return self.len;
+    }
+
+    pub fn atomic_add(&self, i: usize, _v: T) -> T {
+        if i >= self.len {
+            panic.trap(panic.KIND_BOUNDS, panic.user_site());
+        }
+        device_only();
+    }
+
+    pub fn atomic_min(&self, i: usize, _v: T) -> T {
+        if i >= self.len {
+            panic.trap(panic.KIND_BOUNDS, panic.user_site());
+        }
+        device_only();
+    }
+
+    pub fn atomic_max(&self, i: usize, _v: T) -> T {
+        if i >= self.len {
+            panic.trap(panic.KIND_BOUNDS, panic.user_site());
+        }
+        device_only();
+    }
+}
+
+// Read-only 1-D block-shared tile view.
+pub view struct Tile<T, const N: usize> {
+    ptr: *const T,
+}
+
+impl<T, const N: usize> Tile<T, N> {
+    pub fn get(&self, i: usize) -> T {
+        if i >= N {
+            panic.trap(panic.KIND_BOUNDS, panic.user_site());
+        }
+        return unsafe("i < N verified above") mem.add(self.ptr, i).read();
+    }
+}
+
+// Read-only 2-D block-shared tile view (C + 1 stride avoids shared-memory bank conflicts).
+pub view struct Tile2<T, const R: usize, const C: usize> {
+    ptr: *const T,
+}
+
+impl<T, const R: usize, const C: usize> Tile2<T, R, C> {
+    pub fn get(&self, r: usize, c: usize) -> T {
+        if r >= R || c >= C {
+            panic.trap(panic.KIND_BOUNDS, panic.user_site());
+        }
+        return unsafe("r < R && c < C verified above") mem.add(self.ptr, r * (C + 1) + c).read();
+    }
+}
+
+// Raw block-shared memory; every access requires `unsafe`.
+pub view struct Shared<T> {
+    ptr: *mut T,
+}
+
+impl<T> Shared<T> {
+    pub unsafe("caller upholds barrier and alias obligations for shared memory")
+    fn as_ptr(&self) -> *mut T {
+        return self.ptr;
+    }
+
+    pub unsafe("caller upholds barrier and initialization obligations for shared memory")
+    fn read(&self) -> T {
+        return unsafe("caller upholds shared-memory read obligation") self.ptr.read();
+    }
+
+    pub unsafe("caller guarantees no concurrent conflicting writes or reads across threads")
+    fn write(&self, v: T) {
+        unsafe("caller upholds shared-memory write obligation") { self.ptr.write(v); }
+    }
+}
+
+// 32-bit warp lane bitmask (bit i = lane i). Copy and Flat, not a SIMD vector mask.
+pub struct WarpMask {
+    bits: u32,
+}
+
+impl core.Copy for WarpMask {}
+
+impl core.BitAnd for WarpMask {
+    fn bitand(self, rhs: WarpMask) -> WarpMask {
+        return WarpMask.{ bits: self.bits & rhs.bits };
+    }
+}
+
+impl core.BitOr for WarpMask {
+    fn bitor(self, rhs: WarpMask) -> WarpMask {
+        return WarpMask.{ bits: self.bits | rhs.bits };
+    }
+}
+
+impl core.BitXor for WarpMask {
+    fn bitxor(self, rhs: WarpMask) -> WarpMask {
+        return WarpMask.{ bits: self.bits ^ rhs.bits };
+    }
+}
+
+impl core.Not for WarpMask {
+    fn not(self) -> WarpMask {
+        return WarpMask.{ bits: ~self.bits };
+    }
+}
+
+impl WarpMask {
+    pub fn all() -> WarpMask {
+        return WarpMask.{ bits: 0xFFFF_FFFFu32 };
+    }
+
+    pub fn none() -> WarpMask {
+        return WarpMask.{ bits: 0u32 };
+    }
+
+    pub fn from_bits(bits: u32) -> WarpMask {
+        return WarpMask.{ bits: bits };
+    }
+
+    pub fn to_bits(&self) -> u32 {
+        return self.bits;
+    }
+
+    pub fn select<W: Witness + view, T: view>(&self, t: &W, a: T, b: T) -> T from a + b {
+        let lane = t.lane_in_warp() & 31u32;
+        return if (self.bits & (1u32 << lane)) != 0u32 then a else b;
+    }
+}
+
+// ---- device collectives, unsafe warp/barrier primitives, and fast approximate math ----
+
+pub fn block_reduce_add<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn block_reduce_min<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn block_reduce_max<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn block_reduce_and<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn block_reduce_or<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn block_scan_add<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn block_scan_exclusive_add<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn warp_reduce_add<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn warp_reduce_min<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn warp_reduce_max<W: Witness + view, T: core.Flat>(_t: &W, _v: T) -> T {
+    device_only();
+}
+
+pub fn warp_shuffle<W: Witness + view, T: core.Flat>(_t: &W, _v: T, _lane: u32) -> T {
+    device_only();
+}
+
+pub fn warp_shuffle_up<W: Witness + view, T: core.Flat>(_t: &W, _v: T, _delta: u32) -> T {
+    device_only();
+}
+
+pub fn warp_shuffle_down<W: Witness + view, T: core.Flat>(_t: &W, _v: T, _delta: u32) -> T {
+    device_only();
+}
+
+pub fn warp_shuffle_xor<W: Witness + view, T: core.Flat>(_t: &W, _v: T, _mask: u32) -> T {
+    device_only();
+}
+
+pub fn warp_ballot<W: Witness + view>(_t: &W, _p: bool) -> WarpMask {
+    device_only();
+}
+
+pub fn warp_any<W: Witness + view>(_t: &W, _p: bool) -> bool {
+    device_only();
+}
+
+pub fn warp_all<W: Witness + view>(_t: &W, _p: bool) -> bool {
+    device_only();
+}
+
+pub fn tile_load<T: core.Flat, const N: usize>(_t: &Thread1, _x: In<T>, _start: usize) -> Tile<T, N> {
+    device_only();
+}
+
+pub fn tile_load_2d<T: core.Flat, const R: usize, const C: usize>(
+    _t: &Thread2,
+    _x: In<T>,
+    _width: usize,
+    _row0: usize,
+    _col0: usize,
+) -> Tile2<T, R, C> {
+    device_only();
+}
+
+pub unsafe("every thread of the block reaches this barrier")
+fn barrier() {
+    device_only();
+}
+
+pub unsafe("every lane in mask participates")
+fn shfl_sync(_mask: u32, _v: u32, _lane: u32) -> u32 {
+    device_only();
+}
+
+pub fn fast_exp(_x: f32) -> f32 {
+    device_only();
+}
+
+pub fn fast_log(_x: f32) -> f32 {
+    device_only();
+}
+
+pub fn fast_sin(_x: f32) -> f32 {
+    device_only();
+}
+
+pub fn fast_cos(_x: f32) -> f32 {
+    device_only();
+}
+
+pub fn fast_rsqrt(_x: f32) -> f32 {
+    device_only();
+}
+
+pub fn fast_div(_a: f32, _b: f32) -> f32 {
+    device_only();
+}
+
+pub fn fast_rcp(_x: f32) -> f32 {
+    device_only();
+}

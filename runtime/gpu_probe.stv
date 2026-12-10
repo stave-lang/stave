@@ -1,0 +1,233 @@
+// runtime.gpu_probe: lazy cached CUDA device discovery and driver readiness probe.
+//
+// Probing runs at most once under PROBE.lock and caches the outcome:
+//   1. Non-dynamic / non-x86-64 targets report PROBE_NO_DRIVER.
+//   2. CUDA_VISIBLE_DEVICES="" reports PROBE_NO_DEVICE deterministically.
+//   3. Lazy load of `libcuda.so.1` failures report PROBE_NO_DRIVER (with `dlerror` reason).
+//   4. `cuDriverGetVersion() < 11010` reports PROBE_DRIVER_TOO_OLD.
+//   5. `cuInit(0)` returning CUDA_ERROR_NO_DEVICE (or device count == 0) reports PROBE_NO_DEVICE.
+//   6. At least one device must have compute capability >= 8.6, else PROBE_CC_TOO_LOW.
+
+import runtime.atomic;
+import runtime.gpu_driver;
+import runtime.panic;
+import runtime.start;
+
+pub const PROBE_UNINIT: u32 = 0;
+pub const PROBE_OK: u32 = 1;
+pub const PROBE_NO_DRIVER: u32 = 2;
+pub const PROBE_DRIVER_TOO_OLD: u32 = 3;
+pub const PROBE_NO_DEVICE: u32 = 4;
+pub const PROBE_CC_TOO_LOW: u32 = 5;
+pub const PROBE_DRIVER_ERR: u32 = 6;
+
+pub struct ProbeInfo {
+    pub status: u32,
+    pub driver_version: i32,
+    pub count: i32,
+    pub cc_device: u32,
+    pub cc_major: u32,
+    pub cc_minor: u32,
+    pub err_code: i32,
+    pub call_ptr: usize,
+    pub call_len: usize,
+    pub err_len: usize,
+    pub err_buf: [u8; 256],
+}
+
+struct ProbeCache {
+    lock: u32,
+    done: u32,
+    info: ProbeInfo,
+}
+
+static mut PROBE: ProbeCache = ProbeCache.{
+    lock: 0,
+    done: 0,
+    info: ProbeInfo.{
+        status: PROBE_UNINIT,
+        driver_version: 0,
+        count: 0,
+        cc_device: 0,
+        cc_major: 0,
+        cc_minor: 0,
+        err_code: 0,
+        call_ptr: 0,
+        call_len: 0,
+        err_len: 0,
+        err_buf: [0u8; 256],
+    },
+};
+
+fn env_matches_visible_devices(entry: usize) -> (bool, bool) {
+    let prefix = panic.str_bytes("CUDA_VISIBLE_DEVICES=");
+    let n = prefix.len();
+    for j in 0..n {
+        let ch = unsafe("entry is a NUL-terminated envp string on the initial stack") *((entry + j) as *const u8);
+        if ch != prefix[j] {
+            return (false, false);
+        }
+    }
+    let val0 = unsafe("entry is a NUL-terminated envp string; byte n is within it") *((entry + n) as *const u8);
+    return (true, val0 == 0);
+}
+
+fn is_visible_devices_empty() -> bool {
+    let mut i: usize = 0;
+    loop {
+        let p = start.env_at(i);
+        if p == 0 {
+            return false;
+        }
+        let m = env_matches_visible_devices(p);
+        if m.0 {
+            return m.1;
+        }
+        i = i + 1;
+    }
+}
+
+unsafe("info points to valid PROBE.info while PROBE.lock is held")
+fn set_driver_err(info: *mut ProbeInfo, call: &str, code: i32) {
+    let b = panic.str_bytes(call);
+    unsafe("info points to valid PROBE.info while PROBE.lock is held") {
+        (*info).status = PROBE_DRIVER_ERR;
+        (*info).err_code = code;
+        (*info).call_ptr = if b.len() > 0 then (&b[0] as *const u8 as usize) else 0;
+        (*info).call_len = b.len();
+    }
+}
+
+unsafe("info points to PROBE.info while PROBE.lock is held")
+fn run_probe(info: *mut ProbeInfo) {
+    unsafe("info points to PROBE.info while PROBE.lock is held") {
+        if !gpu_driver.dl_supported() {
+            let msg = panic.str_bytes("dynamic loading is not available on this target");
+            let n = if msg.len() < 256 then msg.len() else 256;
+            for i in 0..n {
+                (*info).err_buf[i] = msg[i];
+            }
+            (*info).err_len = n;
+            (*info).status = PROBE_NO_DRIVER;
+            return;
+        }
+        if is_visible_devices_empty() {
+            (*info).status = PROBE_NO_DEVICE;
+            return;
+        }
+        let mut len: usize = 0;
+        if !gpu_driver.ensure_loaded(&mut (*info).err_buf, &mut len) {
+            (*info).err_len = len;
+            (*info).status = PROBE_NO_DRIVER;
+            return;
+        }
+        let mut ver: i32 = 0;
+        let vr = gpu_driver.driver_get_version(&mut ver);
+        if vr != gpu_driver.CUDA_SUCCESS {
+            set_driver_err(info, "cuDriverGetVersion", vr);
+            return;
+        }
+        (*info).driver_version = ver;
+        if ver < gpu_driver.MIN_CUDA_DRIVER_VERSION {
+            (*info).status = PROBE_DRIVER_TOO_OLD;
+            return;
+        }
+        let ir = gpu_driver.init(0);
+        if ir == gpu_driver.CUDA_ERROR_NO_DEVICE {
+            (*info).status = PROBE_NO_DEVICE;
+            return;
+        }
+        if ir != gpu_driver.CUDA_SUCCESS {
+            set_driver_err(info, "cuInit", ir);
+            return;
+        }
+        let mut cnt: i32 = 0;
+        let cr = gpu_driver.device_get_count(&mut cnt);
+        if cr != gpu_driver.CUDA_SUCCESS {
+            set_driver_err(info, "cuDeviceGetCount", cr);
+            return;
+        }
+        if cnt <= 0 {
+            (*info).count = 0;
+            (*info).status = PROBE_NO_DEVICE;
+            return;
+        }
+        (*info).count = cnt;
+        let mut first_maj: u32 = 0;
+        let mut first_min: u32 = 0;
+        let mut ord: i32 = 0;
+        while ord < cnt {
+            let mut dev: i32 = 0;
+            let gr = gpu_driver.device_get(&mut dev, ord);
+            if gr != gpu_driver.CUDA_SUCCESS {
+                set_driver_err(info, "cuDeviceGet", gr);
+                return;
+            }
+            let mut maj: i32 = 0;
+            let r1 = gpu_driver.device_get_attribute(&mut maj, gpu_driver.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
+            if r1 != gpu_driver.CUDA_SUCCESS {
+                set_driver_err(info, "cuDeviceGetAttribute", r1);
+                return;
+            }
+            let mut min: i32 = 0;
+            let r2 = gpu_driver.device_get_attribute(&mut min, gpu_driver.CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
+            if r2 != gpu_driver.CUDA_SUCCESS {
+                set_driver_err(info, "cuDeviceGetAttribute", r2);
+                return;
+            }
+            let umaj = if maj < 0 then 0u32 else (maj as% u32);
+            let umin = if min < 0 then 0u32 else (min as% u32);
+            if ord == 0 {
+                first_maj = umaj;
+                first_min = umin;
+            }
+            if umaj > gpu_driver.REQ_CC_MAJOR || (umaj == gpu_driver.REQ_CC_MAJOR && umin >= gpu_driver.REQ_CC_MINOR) {
+                (*info).status = PROBE_OK;
+                return;
+            }
+            ord = ord + 1;
+        }
+        (*info).cc_device = 0;
+        (*info).cc_major = first_maj;
+        (*info).cc_minor = first_min;
+        (*info).status = PROBE_CC_TOO_LOW;
+    }
+}
+
+// Probes CUDA availability once per process and copies the cached outcome into `out`.
+// Returns true iff a usable CUDA device of required compute capability is available.
+pub fn probe(out: &mut ProbeInfo) -> bool {
+    let c = unsafe("PROBE is static ProbeCache protected by PROBE.lock") &mut PROBE as *mut ProbeCache;
+    let lp = unsafe("c is static PROBE") &mut (*c).lock as *mut u32;
+    unsafe("lp is the futex lock word of PROBE") { atomic.lock(lp); }
+    let done = unsafe("PROBE.lock is held") (*c).done;
+    let ip = unsafe("PROBE.lock is held") &mut (*c).info as *mut ProbeInfo;
+    if done == 0 {
+        unsafe("PROBE.lock is held and done == 0") {
+            run_probe(ip);
+            (*c).done = 1;
+        }
+    }
+    let copied = unsafe("PROBE.lock is held and ip is initialized") ip.read();
+    *out = copied;
+    unsafe("lp is held by this thread") { atomic.unlock(lp); }
+    return out.status == PROBE_OK;
+}
+
+// Returns true iff the cached probe succeeds (`cuda` dispatch predicate).
+pub fn available() -> bool {
+    let mut info = ProbeInfo.{
+        status: PROBE_UNINIT,
+        driver_version: 0,
+        count: 0,
+        cc_device: 0,
+        cc_major: 0,
+        cc_minor: 0,
+        err_code: 0,
+        call_ptr: 0,
+        call_len: 0,
+        err_len: 0,
+        err_buf: [0u8; 256],
+    };
+    return probe(&mut info);
+}
