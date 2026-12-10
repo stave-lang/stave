@@ -196,6 +196,7 @@ pub struct Args {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Parsed {
     Help,
+    DaemonHelp,
     Version,
     Args(Box<Args>),
 }
@@ -250,7 +251,7 @@ commands:
   lowering --target T [--op OP]
   explain EXXXX [--json]
                         (the rule and the message templates of a diagnostic code)
-  daemon start|status|evict|stop [PKG_DIR]
+  daemon status|stop|evict [PKG_DIR]
   ir check|fmt|opt|run|build FILE [-o OUT] [-- ARGS...]
   ir emit [PKG_DIR] [--release] [--target T] [-o FILE]
                         (IR text: contracts/checked-ir.md; `emit` prints a program's IR text with
@@ -313,7 +314,7 @@ fn allowed(cmd: Cmd, flag: &str) -> bool {
     }
 }
 
-fn takes_value(flag: &str) -> bool {
+pub(crate) fn takes_value(flag: &str) -> bool {
     matches!(
         flag,
         "--target"
@@ -335,7 +336,7 @@ fn takes_value(flag: &str) -> bool {
     )
 }
 
-const KNOWN_FLAGS: [&str; 27] = [
+pub(crate) const KNOWN_FLAGS: [&str; 27] = [
     "--release",
     "--target",
     "--features",
@@ -433,7 +434,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
             break;
         }
         if arg == "-h" || arg == "--help" {
-            return Ok(Parsed::Help);
+            return Ok(if cmd == Cmd::Daemon { Parsed::DaemonHelp } else { Parsed::Help });
         }
         if !arg.starts_with('-') || arg == "-" {
             positional.push(arg.to_string());
@@ -752,6 +753,7 @@ mod tests {
         assert_eq!(p("--help"), Ok(Parsed::Help));
         assert_eq!(p("help"), Ok(Parsed::Help));
         assert_eq!(p("build --help"), Ok(Parsed::Help));
+        assert_eq!(p("daemon --help"), Ok(Parsed::DaemonHelp));
         assert_eq!(p("--version"), Ok(Parsed::Version));
     }
 

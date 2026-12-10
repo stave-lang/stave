@@ -24,11 +24,6 @@ fn main() {
         // stderr unlocked: the panic hook writes to it from whichever thread panics (the
         // pipeline runs on pool threads), and a lock held here for the whole run would block
         // that write forever
-        if let Some(code) =
-            stave_cli::daemon_cmd::try_run(&argv, &mut std::io::stdout().lock(), &mut std::io::stderr())
-        {
-            return code;
-        }
         stave_cli::run(&argv, &mut std::io::stdout().lock(), &mut std::io::stderr())
     });
     std::process::exit(code);

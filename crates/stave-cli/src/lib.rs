@@ -63,7 +63,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use args::{Args, Cmd, DaemonCmd, DiagFormat, IrVerb, Parsed, USAGE};
+use args::{Args, Cmd, DiagFormat, IrVerb, Parsed, USAGE};
 use stave_driver::build::Failure;
 use stave_driver::conformance::{self, Config, stage0};
 use stave_driver::dump::{self, DumpError, DumpStage};
@@ -92,9 +92,6 @@ const MAX_THREADS: usize = 4096;
 /// Run `stave` with `argv` (without the program name). Never panics on bad input; output errors
 /// (e.g. a closed pipe) are ignored.
 pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    if let Some(code) = daemon_cmd::try_run(argv, out, err) {
-        return code;
-    }
     match args::parse(argv) {
         Err(e) => {
             let _ = writeln!(err, "stave: {e}\nrun `stave --help` for usage");
@@ -102,6 +99,10 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
         Ok(Parsed::Help) => {
             let _ = out.write_all(USAGE.as_bytes());
+            EXIT_OK
+        }
+        Ok(Parsed::DaemonHelp) => {
+            let _ = out.write_all(daemon_cmd::DAEMON_USAGE.as_bytes());
             EXIT_OK
         }
         Ok(Parsed::Version) => {

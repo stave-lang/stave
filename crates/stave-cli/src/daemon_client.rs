@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::daemon_proto::{
-    self, BuildRequest, CheckRequest, DiagFrame, DoneFrame, ErrorFrame, EvictRequest, HelloAckFrame,
-    HelloRequest, PROTOCOL_VERSION, ProgressFrame, ProtoError, Request, Response, StatsFrame,
+    self, BuildCommand, BuildOptions, BuildRequest, DiagFrame, DoneFrame, EvictRequest, FailFrame,
+    HelloAckFrame, HelloRequest, PROTOCOL_VERSION, PackageFile, ProgressFrame, ProtoError, Request, Response,
+    StatusOkFrame,
 };
 
 /// Default `[compiler] gpu_mem` percentage of free device memory (`contracts/resident-protocol.md`).
@@ -353,10 +354,9 @@ pub enum ClientError {
     InvalidBuildId(String),
     Proto(ProtoError),
     Io { context: &'static str, kind: ErrorKind, message: String },
-    ProtocolVersionMismatch { expected: u16, got: u16 },
     BuildIdMismatch { expected: String, got: String, reason: Option<String> },
     UnexpectedFrame { expected: &'static str, got: &'static str },
-    DaemonError(ErrorFrame),
+    DaemonFail(FailFrame),
     DaemonDied { log_path: Option<PathBuf> },
     Config(ConfigError),
 }
@@ -380,9 +380,6 @@ impl fmt::Display for ClientError {
             Self::InvalidBuildId(id) => write!(f, "invalid build id `{id}`"),
             Self::Proto(e) => write!(f, "daemon protocol error: {e}"),
             Self::Io { context, message, .. } => write!(f, "{context}: {message}"),
-            Self::ProtocolVersionMismatch { expected, got } => {
-                write!(f, "daemon protocol version mismatch: expected {expected}, got {got}")
-            }
             Self::BuildIdMismatch { expected, got, reason } => match reason {
                 Some(r) => write!(f, "daemon build id mismatch: expected {expected}, got {got} ({r})"),
                 None => write!(f, "daemon build id mismatch: expected {expected}, got {got}"),
@@ -390,7 +387,7 @@ impl fmt::Display for ClientError {
             Self::UnexpectedFrame { expected, got } => {
                 write!(f, "unexpected daemon frame `{got}`, expected `{expected}`")
             }
-            Self::DaemonError(e) => write!(f, "{}", e.report),
+            Self::DaemonFail(e) => write!(f, "{}", e.report),
             Self::DaemonDied { log_path } => match log_path {
                 Some(p) => write!(f, "stage1 daemon died (log: {})", p.display()),
                 None => f.write_str("stage1 daemon died"),
@@ -485,29 +482,67 @@ pub fn log_path(build_id: &str) -> Result<PathBuf, ClientError> {
     log_path_with(xdg.as_deref(), current_uid(), build_id)
 }
 
-/// Creates the runtime socket directory with mode `0700` if absent.
+/// Creates the runtime socket directory with mode `0700` if absent, and verifies ownership
+/// and `0700` permissions when it already exists.
 pub fn ensure_runtime_dir(dir: &Path) -> Result<(), ClientError> {
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|e| ClientError::io("cannot create daemon runtime directory", e))
+    ensure_runtime_dir_for_uid(dir, current_uid())
+}
+
+pub(crate) fn ensure_runtime_dir_for_uid(dir: &Path, expected_uid: u32) -> Result<(), ClientError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| ClientError::io("cannot create daemon runtime parent directory", e))?;
+    }
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+                .map_err(|e| ClientError::io("cannot set 0700 on daemon runtime directory", e))?;
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(ClientError::io("cannot create daemon runtime directory", e)),
+    }
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| ClientError::io("cannot inspect daemon runtime directory", e))?;
+    if !meta.file_type().is_dir() {
+        return Err(ClientError::io(
+            "daemon runtime directory is not a directory",
+            std::io::Error::new(ErrorKind::PermissionDenied, "symlink or non-directory at runtime path"),
+        ));
+    }
+    if meta.uid() != expected_uid {
+        return Err(ClientError::io(
+            "daemon runtime directory owned by another user",
+            std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("owned by uid {}, expected {expected_uid}", meta.uid()),
+            ),
+        ));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o700 {
+        return Err(ClientError::io(
+            "daemon runtime directory permissions must be 0700",
+            std::io::Error::new(ErrorKind::PermissionDenied, format!("mode {mode:04o}, expected 0700")),
+        ));
+    }
+    Ok(())
 }
 
 /// Terminal outcome of a compile/check stream.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StreamOutcome {
     Done(DoneFrame),
-    Error(ErrorFrame),
+    Fail(FailFrame),
 }
 
-/// Collected stream frames from a `Build` or `Check` RPC.
+/// Collected stream frames from a `Build` RPC.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuildStream {
     pub diagnostics: Vec<DiagFrame>,
     pub progress: Vec<ProgressFrame>,
-    pub stats: Option<StatsFrame>,
     pub outcome: StreamOutcome,
 }
 
@@ -515,7 +550,7 @@ impl BuildStream {
     pub const fn exit_code(&self) -> i32 {
         match &self.outcome {
             StreamOutcome::Done(d) => d.exit_code,
-            StreamOutcome::Error(e) => e.exit_code,
+            StreamOutcome::Fail(f) => f.exit_code,
         }
     }
 
@@ -526,14 +561,14 @@ impl BuildStream {
     pub const fn done(&self) -> Option<&DoneFrame> {
         match &self.outcome {
             StreamOutcome::Done(d) => Some(d),
-            StreamOutcome::Error(_) => None,
+            StreamOutcome::Fail(_) => None,
         }
     }
 
-    pub const fn error(&self) -> Option<&ErrorFrame> {
+    pub const fn fail(&self) -> Option<&FailFrame> {
         match &self.outcome {
             StreamOutcome::Done(_) => None,
-            StreamOutcome::Error(e) => Some(e),
+            StreamOutcome::Fail(f) => Some(f),
         }
     }
 }
@@ -588,59 +623,60 @@ impl DaemonClient {
         self.stream.flush().map_err(|e| ClientError::io("cannot flush daemon request", e))
     }
 
-    pub fn recv_response(&mut self) -> Result<Response, ClientError> {
-        match daemon_proto::read_response(&mut self.stream) {
-            Ok(resp) => Ok(resp),
-            Err(ProtoError::UnexpectedEof) => {
-                Err(ClientError::DaemonDied { log_path: self.log_path.clone() })
-            }
-            Err(ProtoError::Io {
+    /// Returns the kernel peer PID when available without unsafe `SO_PEERCRED` FFI.
+    pub const fn peer_pid(&self) -> Option<u32> {
+        None
+    }
+
+    fn map_recv_err(&self, err: ProtoError) -> ClientError {
+        match err {
+            ProtoError::UnexpectedEof
+            | ProtoError::Io {
                 kind: ErrorKind::ConnectionReset | ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof,
                 ..
-            }) => Err(ClientError::DaemonDied { log_path: self.log_path.clone() }),
-            Err(e) => Err(ClientError::Proto(e)),
+            } => ClientError::DaemonDied { log_path: self.log_path.clone() },
+            other => ClientError::Proto(other),
         }
+    }
+
+    pub fn recv_response(&mut self) -> Result<Response, ClientError> {
+        daemon_proto::read_response(&mut self.stream).map_err(|e| self.map_recv_err(e))
     }
 
     pub fn recv_response_or_eof(&mut self) -> Result<Option<Response>, ClientError> {
-        match daemon_proto::read_response_or_eof(&mut self.stream) {
-            Ok(resp) => Ok(resp),
-            Err(ProtoError::UnexpectedEof) => {
-                Err(ClientError::DaemonDied { log_path: self.log_path.clone() })
-            }
-            Err(e) => Err(ClientError::Proto(e)),
-        }
+        daemon_proto::read_response_or_eof(&mut self.stream).map_err(|e| self.map_recv_err(e))
     }
 
-    /// Sends `Hello` and verifies matching protocol version and `build_id`.
+    /// Sends `Hello` and verifies matching `build_id`.
     pub fn handshake(&mut self, expected_build_id: &str) -> Result<HelloAckFrame, ClientError> {
         self.send_request(&Request::Hello(HelloRequest {
             build_id: expected_build_id.to_string(),
-            protocol_version: PROTOCOL_VERSION,
+            protocol: PROTOCOL_VERSION,
         }))?;
         match self.recv_response()? {
-            Response::HelloAck(ack) => {
-                if ack.protocol_version != PROTOCOL_VERSION {
-                    return Err(ClientError::ProtocolVersionMismatch {
-                        expected: PROTOCOL_VERSION,
-                        got: ack.protocol_version,
-                    });
-                }
-                if !ack.accepted || ack.build_id != expected_build_id {
+            Response::HelloOk(ack) => {
+                if ack.build_id != expected_build_id {
                     return Err(ClientError::BuildIdMismatch {
                         expected: expected_build_id.to_string(),
                         got: ack.build_id,
-                        reason: ack.mismatch_reason,
+                        reason: ack.reason,
                     });
                 }
                 Ok(*ack)
             }
-            Response::Error(err) => Err(ClientError::DaemonError(err)),
-            other => Err(ClientError::UnexpectedFrame { expected: "HelloAck", got: other.kind_name() }),
+            Response::Mismatch(ack) => Err(ClientError::BuildIdMismatch {
+                expected: expected_build_id.to_string(),
+                got: ack.build_id,
+                reason: ack.reason,
+            }),
+            Response::Fail(f) => Err(ClientError::DaemonFail(f)),
+            other => {
+                Err(ClientError::UnexpectedFrame { expected: "HelloOk|Mismatch", got: other.kind_name() })
+            }
         }
     }
 
-    /// Sends a `Build` request and collects the entire response stream until `Done` or `Error`.
+    /// Sends a `Build` request and collects the entire response stream until `Done` or `Fail`.
     pub fn build(&mut self, req: &BuildRequest) -> Result<BuildStream, ClientError> {
         self.build_streaming(req, &mut |_| {}, &mut |_| {})
     }
@@ -656,20 +692,27 @@ impl DaemonClient {
         self.collect_compile_stream(on_diag, on_progress)
     }
 
-    /// Sends a `Check` request and collects the entire response stream until `Done` or `Error`.
-    pub fn check(&mut self, req: &CheckRequest) -> Result<BuildStream, ClientError> {
-        self.check_streaming(req, &mut |_| {}, &mut |_| {})
+    /// Sends a `Build` request with `command = check` and collects its response stream.
+    pub fn check(
+        &mut self,
+        root: &str,
+        options: BuildOptions,
+        files: Vec<PackageFile>,
+    ) -> Result<BuildStream, ClientError> {
+        self.check_streaming(root, options, files, &mut |_| {}, &mut |_| {})
     }
 
-    /// Sends a `Check` request, streaming diagnostics and progress to callbacks as they arrive.
+    /// Sends a `Build` (`command = check`) request, streaming diagnostics and progress to callbacks.
     pub fn check_streaming(
         &mut self,
-        req: &CheckRequest,
+        root: &str,
+        options: BuildOptions,
+        files: Vec<PackageFile>,
         on_diag: &mut dyn FnMut(&DiagFrame),
         on_progress: &mut dyn FnMut(&ProgressFrame),
     ) -> Result<BuildStream, ClientError> {
-        self.send_request(&Request::Check(Box::new(req.clone())))?;
-        self.collect_compile_stream(on_diag, on_progress)
+        let req = BuildRequest { root: root.to_string(), command: BuildCommand::Check, options, files };
+        self.build_streaming(&req, on_diag, on_progress)
     }
 
     fn collect_compile_stream(
@@ -679,7 +722,6 @@ impl DaemonClient {
     ) -> Result<BuildStream, ClientError> {
         let mut diagnostics = Vec::new();
         let mut progress = Vec::new();
-        let mut stats = None;
         loop {
             match self.recv_response()? {
                 Response::Diag(d) => {
@@ -690,27 +732,16 @@ impl DaemonClient {
                     on_progress(&p);
                     progress.push(p);
                 }
-                Response::Stats(s) => stats = Some(*s),
                 Response::Done(d) => {
-                    return Ok(BuildStream {
-                        diagnostics,
-                        progress,
-                        stats,
-                        outcome: StreamOutcome::Done(*d),
-                    });
+                    return Ok(BuildStream { diagnostics, progress, outcome: StreamOutcome::Done(*d) });
                 }
-                Response::Error(e) => {
-                    return Ok(BuildStream {
-                        diagnostics,
-                        progress,
-                        stats,
-                        outcome: StreamOutcome::Error(e),
-                    });
+                Response::Fail(f) => {
+                    return Ok(BuildStream { diagnostics, progress, outcome: StreamOutcome::Fail(f) });
                 }
-                Response::HelloAck(_) => {
+                other => {
                     return Err(ClientError::UnexpectedFrame {
-                        expected: "Diag|Progress|Stats|Done|Error",
-                        got: "HelloAck",
+                        expected: "Diag|Progress|Done|Fail",
+                        got: other.kind_name(),
                     });
                 }
             }
@@ -718,12 +749,12 @@ impl DaemonClient {
     }
 
     /// Requests current daemon status and heap telemetry.
-    pub fn status(&mut self) -> Result<StatsFrame, ClientError> {
+    pub fn status(&mut self) -> Result<StatusOkFrame, ClientError> {
         self.send_request(&Request::Status)?;
         match self.recv_response()? {
-            Response::Stats(s) => Ok(*s),
-            Response::Error(e) => Err(ClientError::DaemonError(e)),
-            other => Err(ClientError::UnexpectedFrame { expected: "Stats", got: other.kind_name() }),
+            Response::StatusOk(s) => Ok(*s),
+            Response::Fail(f) => Err(ClientError::DaemonFail(f)),
+            other => Err(ClientError::UnexpectedFrame { expected: "StatusOk", got: other.kind_name() }),
         }
     }
 
@@ -734,7 +765,7 @@ impl DaemonClient {
             match self.recv_response()? {
                 Response::Progress(_) => {}
                 Response::Done(d) => return Ok(*d),
-                Response::Error(e) => return Err(ClientError::DaemonError(e)),
+                Response::Fail(f) => return Err(ClientError::DaemonFail(f)),
                 other => {
                     return Err(ClientError::UnexpectedFrame { expected: "Done", got: other.kind_name() });
                 }
@@ -748,13 +779,9 @@ impl DaemonClient {
         self.send_request(&Request::Shutdown)?;
         match self.recv_response_or_eof() {
             Ok(Some(Response::Done(d))) => Ok(Some(*d)),
-            Ok(None) => Ok(None),
-            Ok(Some(Response::Error(e))) => Err(ClientError::DaemonError(e)),
-            Ok(Some(other)) => Err(ClientError::UnexpectedFrame {
-                expected: "Done",
-                got: other.kind_name(),
-            }),
-            Err(ClientError::DaemonDied { .. }) => Ok(None),
+            Ok(None) | Err(ClientError::DaemonDied { .. }) => Ok(None),
+            Ok(Some(Response::Fail(f))) => Err(ClientError::DaemonFail(f)),
+            Ok(Some(other)) => Err(ClientError::UnexpectedFrame { expected: "Done", got: other.kind_name() }),
             Err(e) => Err(e),
         }
     }
@@ -815,6 +842,17 @@ impl<'a> TomlScanner<'a> {
                     break;
                 }
                 self.pos += 1;
+            }
+        }
+    }
+
+    fn skip_ws_newlines_no_comment(&mut self) {
+        loop {
+            self.ws();
+            match self.peek() {
+                Some(b'\n') => self.advance(1),
+                Some(b'\r') if self.src.get(self.pos + 1) == Some(&b'\n') => self.advance(2),
+                _ => return,
             }
         }
     }
@@ -904,6 +942,29 @@ impl<'a> TomlScanner<'a> {
         })
     }
 
+    fn push_basic_escape(&mut self, out: &mut Vec<u8>) -> Result<(), ConfigError> {
+        let Some(esc) = self.peek() else {
+            return self.err("unterminated escape sequence");
+        };
+        self.pos += 1;
+        let ch = match esc {
+            b'"' => '"',
+            b'\\' => '\\',
+            b'n' => '\n',
+            b't' => '\t',
+            b'r' => '\r',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'e' => '\u{1b}',
+            b'u' => self.hex_char(4)?,
+            b'U' => self.hex_char(8)?,
+            _ => return self.err("invalid string escape"),
+        };
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        Ok(())
+    }
+
     fn basic_string(&mut self) -> Result<String, ConfigError> {
         self.pos += 1; // opening `"`
         if self.src[self.pos..].starts_with(b"\"\"") {
@@ -919,23 +980,7 @@ impl<'a> TomlScanner<'a> {
                 }
                 Some(b'\\') => {
                     self.pos += 1;
-                    let esc = self.peek();
-                    self.pos += usize::from(esc.is_some());
-                    let ch = match esc {
-                        Some(b'"') => '"',
-                        Some(b'\\') => '\\',
-                        Some(b'n') => '\n',
-                        Some(b't') => '\t',
-                        Some(b'r') => '\r',
-                        Some(b'b') => '\u{8}',
-                        Some(b'f') => '\u{c}',
-                        Some(b'e') => '\u{1b}',
-                        Some(b'u') => self.hex_char(4)?,
-                        Some(b'U') => self.hex_char(8)?,
-                        _ => return self.err("invalid string escape"),
-                    };
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    self.push_basic_escape(&mut out)?;
                 }
                 Some(b'\n' | b'\r') | None => return self.err("unterminated string"),
                 Some(c) => {
@@ -960,35 +1005,28 @@ impl<'a> TomlScanner<'a> {
         let mut out = Vec::new();
         loop {
             if self.src[self.pos..].starts_with(b"\"\"\"") {
-                self.pos += 3;
+                let quotes = self.src[self.pos..].iter().take_while(|&&b| b == b'"').count();
+                if quotes > 5 {
+                    return self.err("too many consecutive quotes in multiline string");
+                }
+                self.pos += quotes;
+                out.extend(std::iter::repeat_n(b'"', quotes - 3));
                 break;
             }
             match self.peek() {
                 Some(b'\\') => {
                     self.pos += 1;
                     match self.peek() {
-                        Some(b'"') => {
-                            out.push(b'"');
-                            self.pos += 1;
+                        Some(b'\n' | b'\r' | b' ' | b'\t') => {
+                            self.ws();
+                            let has_nl = matches!(self.peek(), Some(b'\n'))
+                                || (self.peek() == Some(b'\r') && self.src.get(self.pos + 1) == Some(&b'\n'));
+                            if !has_nl {
+                                return self.err("invalid line-ending backslash in multiline string");
+                            }
+                            self.skip_ws_newlines_no_comment();
                         }
-                        Some(b'\\') => {
-                            out.push(b'\\');
-                            self.pos += 1;
-                        }
-                        Some(b'n') => {
-                            out.push(b'\n');
-                            self.pos += 1;
-                        }
-                        Some(b't') => {
-                            out.push(b'\t');
-                            self.pos += 1;
-                        }
-                        Some(b'r') => {
-                            out.push(b'\r');
-                            self.pos += 1;
-                        }
-                        Some(b'\n' | b'\r' | b' ' | b'\t') => self.ws_nl(),
-                        _ => return self.err("invalid multiline escape"),
+                        _ => self.push_basic_escape(&mut out)?,
                     }
                 }
                 Some(b'\n') => {
@@ -1136,6 +1174,7 @@ fn parse_compiler_toml(text: &str, path: &Path) -> Result<RawCompilerTable, Conf
     let mut out = RawCompilerTable::default();
     let mut table: Vec<String> = Vec::new();
     let mut seen_headers: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut dotted_tables: BTreeSet<Vec<String>> = BTreeSet::new();
     let mut seen_keys: BTreeSet<Vec<String>> = BTreeSet::new();
 
     loop {
@@ -1163,7 +1202,24 @@ fn parse_compiler_toml(text: &str, path: &Path) -> Result<RawCompilerTable, Conf
                 sc.pos += 1;
             }
             sc.eol()?;
-            if !is_array_table && (!seen_headers.insert(header.clone()) || seen_keys.contains(&header)) {
+            if is_array_table {
+                if header.as_slice() == ["compiler"] {
+                    return Err(ConfigError::WrongType {
+                        path: path.to_path_buf(),
+                        key: "compiler",
+                        expected: "table",
+                    });
+                }
+                if header.first().map(String::as_str) == Some("compiler") {
+                    return Err(ConfigError::UnknownCompilerKey {
+                        path: path.to_path_buf(),
+                        key: header[1].clone(),
+                    });
+                }
+            } else if !seen_headers.insert(header.clone())
+                || seen_keys.contains(&header)
+                || dotted_tables.contains(&header)
+            {
                 let key = header.join(".");
                 return Err(ConfigError::DuplicateKey { path: path.to_path_buf(), key });
             }
@@ -1182,7 +1238,10 @@ fn parse_compiler_toml(text: &str, path: &Path) -> Result<RawCompilerTable, Conf
         sc.eol()?;
 
         let mut full = table.clone();
-        full.extend(rel_key);
+        full.extend_from_slice(&rel_key);
+        for k in 1..rel_key.len() {
+            dotted_tables.insert(full[..table.len() + k].to_vec());
+        }
         if !seen_keys.insert(full.clone()) {
             return Err(ConfigError::DuplicateKey { path: path.to_path_buf(), key: full.join(".") });
         }
@@ -1252,8 +1311,8 @@ mod tests {
     use std::thread;
 
     use crate::daemon_proto::{
-        BuildCommand, BuildOptions, CompilerMode, DiagSeverity, DumpFlags, HeapBudget, PackageFile,
-        RanOn, StageTimingWire, TargetKind, read_request, write_response,
+        BuildCommand, BuildOptions, CompilerMode, DeviceInfo, DumpFlags, PackageFile, RanOn, StageTimingWire,
+        TargetKind, read_request, write_response,
     };
 
     use super::*;
@@ -1283,8 +1342,8 @@ mod tests {
         ));
 
         for bad in [
-            "", "0%", "101%", "050%", "-5%", "50 %", "512KiB", "32MiB", "0MiB", "064MiB", "1.5GiB",
-            "24GB", "24 GiB", "10_0MiB", "+64MiB", "64",
+            "", "0%", "101%", "050%", "-5%", "50 %", "512KiB", "32MiB", "0MiB", "064MiB", "1.5GiB", "24GB",
+            "24 GiB", "10_0MiB", "+64MiB", "64",
         ] {
             assert!(GpuMemSpec::parse(bad).is_err(), "{bad:?}");
         }
@@ -1355,6 +1414,38 @@ gpu_mem = '75%'
             CompilerConfig::load_from_toml(Some("[compiler]\ngpu_mem = \"50%\"\ngpu_mem = \"60%\"\n"), None),
             Err(ConfigError::DuplicateKey { .. })
         ));
+        assert!(matches!(
+            CompilerConfig::load_from_toml(Some("[[compiler]]\ngpu_mem = \"128MiB\"\n"), None),
+            Err(ConfigError::WrongType { key: "compiler", expected: "table", .. })
+        ));
+        assert!(matches!(
+            CompilerConfig::load_from_toml(
+                Some("compiler.gpu_mem = \"128MiB\"\n[compiler]\nidle_exit = \"5m\"\n"),
+                None,
+            ),
+            Err(ConfigError::DuplicateKey { .. })
+        ));
+
+        // Multiline basic strings: 4/5 closing quotes, escapes, and backslash line-continuation `#`
+        let ml = "[other]\n\
+            q4 = \"\"\"\"x\"\"\"\"\n\
+            q5 = \"\"\"say \"\"hi\"\"\"\"\"\n\
+            esc = \"\"\"\\b\\f\\e\\u0041\\U00000042\"\"\"\n\
+            cont = \"\"\"\nhello \\\n  # kept literally\n\"\"\"\n\
+            [compiler]\n\
+            gpu_mem = \"\"\"\n  64\\\n  MiB\"\"\"\n";
+        let cfg_ml = CompilerConfig::load_from_toml(Some(ml), None).unwrap();
+        assert_eq!(cfg_ml.gpu_mem, GpuMemSpec::Bytes(64 * 1024 * 1024));
+        assert!(matches!(
+            CompilerConfig::load_from_toml(Some("[other]\nbad = \"\"\"a\"\"\"\"\"\"\n"), None),
+            Err(ConfigError::TomlSyntax { .. })
+        ));
+        let mut sc = TomlScanner::new("\"\"\"\nhello \\\n  # kept\"\"\"", Path::new("t.toml"));
+        assert_eq!(sc.basic_string().unwrap(), "hello # kept");
+        let mut sc_esc = TomlScanner::new("\"\"\"\\b\\f\\e\\u0041\\U00000042\"\"\"", Path::new("t.toml"));
+        assert_eq!(sc_esc.basic_string().unwrap(), "\u{8}\u{c}\u{1b}AB");
+        let mut sc_q = TomlScanner::new("\"\"\"say \"\"hi\"\"\"\"\"", Path::new("t.toml"));
+        assert_eq!(sc_q.basic_string().unwrap(), "say \"\"hi\"\"");
     }
 
     #[test]
@@ -1419,6 +1510,32 @@ gpu_mem = '75%'
         assert!(nested.is_dir());
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(fs::metadata(&nested).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Wrong owner fails PermissionDenied.
+        let wrong_uid = current_uid().wrapping_add(1);
+        assert!(matches!(
+            ensure_runtime_dir_for_uid(&nested, wrong_uid),
+            Err(ClientError::Io { kind: ErrorKind::PermissionDenied, .. })
+        ));
+
+        // Permissive existing mode (0755) fails PermissionDenied.
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            ensure_runtime_dir(&nested),
+            Err(ClientError::Io { kind: ErrorKind::PermissionDenied, .. })
+        ));
+
+        // Symlink fails PermissionDenied.
+        let target = dir.join("real");
+        fs::create_dir_all(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            ensure_runtime_dir(&link),
+            Err(ClientError::Io { kind: ErrorKind::PermissionDenied, .. })
+        ));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1426,80 +1543,45 @@ gpu_mem = '75%'
     fn unix_stream_pair_handshake_build_evict_and_shutdown() {
         let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
         let build_id = "3f2a9c0d17e4b852".to_string();
-        let heap = HeapBudget {
-            free_device_bytes: 48 * 1024 * 1024 * 1024,
-            total_device_bytes: 48 * 1024 * 1024 * 1024,
-            heap_max_bytes: 24 * 1024 * 1024 * 1024,
-            heap_used_bytes: 512 * 1024 * 1024,
-            gpu_mem_spec: "50%".to_string(),
+        let device = DeviceInfo {
+            name: "NVIDIA RTX A6000".to_string(),
+            cc_major: 8,
+            cc_minor: 6,
+            free_mem: 48 * 1024 * 1024 * 1024,
         };
+        let heap_max = 24 * 1024 * 1024 * 1024;
 
         let srv_build_id = build_id.clone();
-        let srv_heap = heap.clone();
+        let srv_device = device.clone();
         let server = thread::spawn(move || {
             // 1. Handshake
             let req = read_request(&mut server_sock).unwrap();
             assert_eq!(
                 req,
-                Request::Hello(HelloRequest {
-                    build_id: srv_build_id.clone(),
-                    protocol_version: PROTOCOL_VERSION,
-                })
+                Request::Hello(HelloRequest { build_id: srv_build_id.clone(), protocol: PROTOCOL_VERSION })
             );
             write_response(
                 &mut server_sock,
-                &Response::hello_ack(HelloAckFrame {
-                    accepted: true,
+                &Response::hello_ok(HelloAckFrame {
                     build_id: srv_build_id.clone(),
-                    protocol_version: PROTOCOL_VERSION,
-                    device_name: "NVIDIA RTX A6000".to_string(),
-                    cc_major: 8,
-                    cc_minor: 6,
-                    heap: srv_heap.clone(),
-                    mismatch_reason: None,
+                    device: srv_device.clone(),
+                    heap_max,
+                    reason: None,
                 }),
             )
             .unwrap();
 
-            // 2. Build streaming: Progress -> Diag -> Stats -> Done
+            // 2. Build streaming: Progress -> Diag -> Done
             let req = read_request(&mut server_sock).unwrap();
             assert!(matches!(req, Request::Build(_)));
             write_response(
                 &mut server_sock,
-                &Response::Progress(ProgressFrame {
-                    stage: "lex".to_string(),
-                    ms: 1.5,
-                    items: 100,
-                    rounds: Some(1),
-                    fallbacks: Some(0),
-                }),
+                &Response::Progress(ProgressFrame { stage: "lex".to_string(), ms: 1.5 }),
             )
             .unwrap();
             write_response(
                 &mut server_sock,
-                &Response::Diag(DiagFrame {
-                    json: r#"{"kind":"diagnostic","code":"E0201"}"#.to_string(),
-                    severity: DiagSeverity::Warning,
-                    code: "E0201".to_string(),
-                }),
-            )
-            .unwrap();
-            write_response(
-                &mut server_sock,
-                &Response::stats(StatsFrame {
-                    build_id: srv_build_id.clone(),
-                    device_name: "NVIDIA RTX A6000".to_string(),
-                    cc_major: 8,
-                    cc_minor: 6,
-                    heap: srv_heap,
-                    sessions: 1,
-                    idle_secs: 0,
-                    idle_exit_secs: 1800,
-                    idle_exit_spec: "30m".to_string(),
-                    socket_path: "/run/user/1000/stave/stage1-3f2a9c0d17e4b852.sock".to_string(),
-                    log_path: "/run/user/1000/stave/stage1-3f2a9c0d17e4b852.log".to_string(),
-                    pid: Some(1234),
-                }),
+                &Response::Diag(DiagFrame { json: r#"{"kind":"diagnostic","code":"E0201"}"#.to_string() }),
             )
             .unwrap();
             write_response(
@@ -1554,8 +1636,7 @@ gpu_mem = '75%'
 
         let mut client = DaemonClient::from_stream(client_sock);
         let ack = client.handshake(&build_id).unwrap();
-        assert!(ack.accepted);
-        assert_eq!(ack.device_name, "NVIDIA RTX A6000");
+        assert_eq!(ack.device.name, "NVIDIA RTX A6000");
 
         let mut diags_seen = Vec::new();
         let mut stages_seen = Vec::new();
@@ -1584,14 +1665,13 @@ gpu_mem = '75%'
             }],
         };
         let stream = client
-            .build_streaming(&req, &mut |d| diags_seen.push(d.code.clone()), &mut |p| {
+            .build_streaming(&req, &mut |d| diags_seen.push(d.json.clone()), &mut |p| {
                 stages_seen.push(p.stage.clone())
             })
             .unwrap();
         assert!(stream.is_ok());
-        assert_eq!(diags_seen, ["E0201"]);
+        assert_eq!(diags_seen, [r#"{"kind":"diagnostic","code":"E0201"}"#]);
         assert_eq!(stages_seen, ["lex"]);
-        assert!(stream.stats.is_some());
         assert_eq!(stream.done().unwrap().artifact.as_deref(), Some("./app"));
 
         let evicted = client.evict("/proj/app").unwrap();
@@ -1609,21 +1689,16 @@ gpu_mem = '75%'
             let _ = read_request(&mut server_sock).unwrap();
             write_response(
                 &mut server_sock,
-                &Response::hello_ack(HelloAckFrame {
-                    accepted: false,
+                &Response::mismatch(HelloAckFrame {
                     build_id: "aaaaaaaaaaaaaaaa".to_string(),
-                    protocol_version: PROTOCOL_VERSION,
-                    device_name: "NVIDIA RTX A6000".to_string(),
-                    cc_major: 8,
-                    cc_minor: 6,
-                    heap: HeapBudget {
-                        free_device_bytes: 1024 * 1024 * 1024,
-                        total_device_bytes: 1024 * 1024 * 1024,
-                        heap_max_bytes: 512 * 1024 * 1024,
-                        heap_used_bytes: 0,
-                        gpu_mem_spec: "50%".to_string(),
+                    device: DeviceInfo {
+                        name: "NVIDIA RTX A6000".to_string(),
+                        cc_major: 8,
+                        cc_minor: 6,
+                        free_mem: 1024 * 1024 * 1024,
                     },
-                    mismatch_reason: Some("stale daemon".to_string()),
+                    heap_max: 512 * 1024 * 1024,
+                    reason: Some("stale daemon".to_string()),
                 }),
             )
             .unwrap();
@@ -1641,70 +1716,62 @@ gpu_mem = '75%'
         });
         let mut client =
             DaemonClient::from_stream(client_sock).with_log_path(PathBuf::from("/tmp/stage1.log"));
-        let err = client
-            .check(&CheckRequest {
-                root: ".".to_string(),
-                options: BuildOptions::new(TargetKind::X86_64LinuxV2),
-                files: vec![],
-            })
-            .unwrap_err();
+        let err = client.check(".", BuildOptions::new(TargetKind::X86_64LinuxV2), vec![]).unwrap_err();
         assert_eq!(err, ClientError::DaemonDied { log_path: Some(PathBuf::from("/tmp/stage1.log")) });
         server.join().unwrap();
 
-        // Check streaming returning an Error frame (panic report) and Status frame.
+        // Check streaming returning a Fail frame (panic report), StatusOk frame, and EOF on Shutdown.
         let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
         let server = thread::spawn(move || {
             let req = read_request(&mut server_sock).unwrap();
-            assert!(matches!(req, Request::Check(_)));
+            assert!(matches!(req, Request::Build(ref b) if b.command == BuildCommand::Check));
             write_response(
                 &mut server_sock,
-                &Response::Error(ErrorFrame {
-                    exit_code: 3,
-                    code: None,
-                    report: "panic: StackOverflow".to_string(),
-                    is_panic: true,
-                }),
+                &Response::Fail(FailFrame { exit_code: 3, report: "panic: StackOverflow".to_string() }),
             )
             .unwrap();
 
             assert_eq!(read_request(&mut server_sock).unwrap(), Request::Status);
             write_response(
                 &mut server_sock,
-                &Response::stats(StatsFrame {
+                &Response::status_ok(StatusOkFrame {
                     build_id: "3f2a9c0d17e4b852".to_string(),
-                    device_name: "NVIDIA RTX A6000".to_string(),
-                    cc_major: 8,
-                    cc_minor: 6,
-                    heap: HeapBudget {
-                        free_device_bytes: 1024 * 1024 * 1024,
-                        total_device_bytes: 1024 * 1024 * 1024,
-                        heap_max_bytes: 512 * 1024 * 1024,
-                        heap_used_bytes: 64 * 1024 * 1024,
-                        gpu_mem_spec: "50%".to_string(),
+                    device: DeviceInfo {
+                        name: "NVIDIA RTX A6000".to_string(),
+                        cc_major: 8,
+                        cc_minor: 6,
+                        free_mem: 1024 * 1024 * 1024,
                     },
+                    heap_max: 512 * 1024 * 1024,
+                    heap_used: 64 * 1024 * 1024,
                     sessions: 3,
-                    idle_secs: 4,
-                    idle_exit_secs: 1800,
-                    idle_exit_spec: "30m".to_string(),
-                    socket_path: "/tmp/s.sock".to_string(),
-                    log_path: "/tmp/s.log".to_string(),
+                    idle_s: 4,
+                    gpu_mem: "50%".to_string(),
+                    idle_exit: "30m".to_string(),
+                    socket_path: Some("/tmp/s.sock".to_string()),
+                    log_path: Some("/tmp/s.log".to_string()),
                     pid: Some(77),
                 }),
             )
             .unwrap();
+
+            assert_eq!(read_request(&mut server_sock).unwrap(), Request::Shutdown);
+            drop(server_sock);
         });
-        let mut client = DaemonClient::from_stream(client_sock);
-        let res = client
-            .check(&CheckRequest {
-                root: ".".to_string(),
-                options: BuildOptions::new(TargetKind::GpuSm86),
-                files: vec![],
-            })
-            .unwrap();
+        let mut client = DaemonClient::from_stream(client_sock).with_log_path(PathBuf::from("/tmp/x.log"));
+        for kind in [ErrorKind::ConnectionReset, ErrorKind::BrokenPipe] {
+            assert_eq!(
+                client.map_recv_err(ProtoError::Io { kind, message: "reset".to_string() }),
+                ClientError::DaemonDied { log_path: Some(PathBuf::from("/tmp/x.log")) }
+            );
+        }
+        let res = client.check(".", BuildOptions::new(TargetKind::GpuSm86), vec![]).unwrap();
         assert_eq!(res.exit_code(), 3);
-        assert_eq!(res.error().unwrap().report, "panic: StackOverflow");
+        assert_eq!(res.fail().unwrap().report, "panic: StackOverflow");
         let st = client.status().unwrap();
         assert_eq!((st.sessions, st.pid), (3, Some(77)));
+        assert_eq!(st.heap_budget().heap_used_bytes, 64 * 1024 * 1024);
+        assert_eq!(client.shutdown().unwrap(), None);
         server.join().unwrap();
     }
 }
