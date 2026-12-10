@@ -399,18 +399,10 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         Intr.CopyBytes => { return emit_copy_bytes(g, args); }
         Intr.Atomic.{ op, wide } => { return emit_atomic(g, op, wide, args, res); }
         Intr.LinkDynamic => {
+            g.flush_all()?;
             if args.n != 0 { return Result.Err(cg.bad("link_dynamic argument count")); }
-            if res != cg.NONE {
-                let is_dead = match g.vkind(res) {
-                    analysis.Vk.Dead => true,
-                    _ => false,
-                };
-                if !is_dead {
-                    let rd = g.def_g(res)?;
-                    cg.ck(g.a.mov_imm(cg.X, rd, 0))?;
-                }
-            }
-            return Result.Ok(());
+            cg.ck(g.a.mov_imm(cg.X, cg.xr(0), 0))?;
+            return bind_x0(g, res);
         }
         Intr.Cpuid | Intr.Xgetbv | Intr.CpuBaseline | Intr.Ptx => {
             profile.Feats.check_intrinsic_support(g.m.intr.row(intr_id as usize))?;

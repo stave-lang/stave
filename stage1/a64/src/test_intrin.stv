@@ -255,8 +255,10 @@ test fn syscalls_0_through_6_exact_words_and_clobbers() {
     // Release mode: cross-block %1 owns callee-saved x19 (`mov x19, x0` after syscall0, `mov x0, x19` in syscall1).
     let cx_rel = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
     let c4 = emit_ok(&ld, &cx_rel, 4, true);
-    let rel_bind: [u32; 2] = [0xd400_0001, 0xaa00_03f3]; // svc #0; mov x19, x0
-    let rel_use: [u32; 3] = [0xaa13_03e0, 0xd280_0ba8, 0xd400_0001]; // mov x0, x19; mov x8, #93; svc #0
+    // svc #0; mov x19, x0
+    let rel_bind: [u32; 2] = [0xd400_0001, 0xaa00_03f3];
+    // mov x0, x19; mov x8, #93; svc #0
+    let rel_use: [u32; 3] = [0xaa13_03e0, 0xd280_0ba8, 0xd400_0001];
     debug.assert(has_words(c4.code.as_slice(), &rel_bind) && has_words(c4.code.as_slice(), &rel_use), "release owned register across syscall");
 
     // Effect-only syscall with no result (`res == NONE`) compiles cleanly.
@@ -604,21 +606,35 @@ test fn tpidr_el0_thread_clone_cpu_init_copy_bytes_and_link_dynamic() {
     let c_nocpu = emit_ok(&no_cpu_ld, &no_cpu_cx, 0, false);
     debug.assert(c_nocpu.code.len() == 0 && c_nocpu.code.relocs.len() == 0, "cpu_init emits nothing when runtime.cpu.init absent");
 
-    // link_dynamic emits `mov xd, #0` without flushing cached registers.
+    // link_dynamic flushes cached registers, emits `mov x0, #0`, and binds via `bind_x0`.
     let ld_lines = [
         "type t0 int u size",
+        "type t1 int s size",
         "fn @0 t.dyn() -> t0 {",
         "b0():",
         "  %0 = intrinsic.link_dynamic t0",
         "  intrinsic.link_dynamic ()",
         "  ret %0",
         "}",
+        "fn @1 t.dyn_rel() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.link_dynamic t0",
+        "  br b1()",
+        "b1():",
+        "  %1 = intrinsic.syscall1 t1 93 %0",
+        "  ret %1",
+        "}",
     ];
     let dyn_ld = load_ir(&ld_lines, false);
     let dyn_cx = roles.ctx(&dyn_ld.m, false, features.baseline(dyn_ld.m.target));
     let c_dyn = emit_ok(&dyn_ld, &dyn_cx, 0, false);
-    // First alloc_g picks x9 (`movz x9, #0` = 0xd280_0009), followed by flush `str x9, [sp, #0]`.
-    debug.assert(has_word(c_dyn.code.as_slice(), 0xd280_0009), "link_dynamic yields 0 in allocated GPR");
+    let dyn_seq: [u32; 3] = [0xd280_0000, 0xf900_03e0, 0xd280_0000];
+    debug.assert(c_dyn.code.len() == 12 && has_words(c_dyn.code.as_slice(), &dyn_seq), "link_dynamic flushes x0 and yields 0 in x0");
+
+    let dyn_cx_rel = roles.ctx(&dyn_ld.m, true, features.baseline(dyn_ld.m.target));
+    let c_dyn_rel = emit_ok(&dyn_ld, &dyn_cx_rel, 1, true);
+    let dyn_rel_seq: [u32; 2] = [0xd280_0000, 0xaa00_03f3];
+    debug.assert(has_words(c_dyn_rel.code.as_slice(), &dyn_rel_seq), "link_dynamic release binds x0 into owned x19");
 }
 
 test fn table_and_symbol_address_intrinsics() {
