@@ -1,0 +1,189 @@
+// BitRows set operations across small widths and parallel wide rows (>= 2048 u64 words).
+import bits;
+import test_util;
+import std.debug;
+import std.vec;
+
+fn check_row_against_model(br: &bits.BitRows, r: usize, model: &[bool], what: &str) {
+    let n = model.len();
+    debug.assert(br.bits() == n, what);
+    let mut exp_cnt: usize = 0;
+    let mut first_set: usize = n;
+    for b in 0..n {
+        let has = br.has(r, b);
+        debug.assert(has == model[b], what);
+        if model[b] {
+            exp_cnt = exp_cnt + 1;
+            if first_set == n { first_set = b; }
+        }
+    }
+    debug.assert(br.any(r) == (exp_cnt > 0), what);
+    debug.assert(br.count(r) == exp_cnt, what);
+    match br.next_set(r, 0) {
+        Option.Some(pos) => { debug.assert(pos == first_set, what); }
+        Option.None => { debug.assert(first_set == n, what); }
+    }
+    let mems = br.members(r);
+    debug.assert(mems.len() == exp_cnt, what);
+    let mut k: usize = 0;
+    for b in 0..n {
+        if model[b] {
+            debug.assert((mems.as_slice()[k] as usize) == b, what);
+            k = k + 1;
+        }
+    }
+}
+
+test fn set_clear_has() {
+    let mut br = bits.BitRows.new(2, 130);
+    br.set(0, 0);
+    br.set(0, 63);
+    br.set(0, 64);
+    br.set(0, 129);
+    debug.assert(br.has(0, 0) && br.has(0, 63) && br.has(0, 64) && br.has(0, 129), "set edges");
+    debug.assert(!br.has(0, 1) && !br.has(1, 0), "unset bits");
+    br.clear(0, 63);
+    debug.assert(!br.has(0, 63) && br.count(0) == 3, "clear middle bit");
+    let mems = br.members(0);
+    let exp = [0u32, 64, 129];
+    debug.assert(mems.as_slice().eq(&exp), "members list");
+}
+
+test fn fill_and_clear_row() {
+    let widths = [0usize, 1, 63, 64, 65, 130];
+    for wi in 0..widths.len() {
+        let nb = widths[wi];
+        let mut br = bits.BitRows.new(2, nb);
+        br.fill_row(0);
+        debug.assert(br.count(0) == nb, "fill_row counts exact bits");
+        debug.assert(br.any(0) == (nb > 0), "fill_row any");
+        debug.assert(!br.any(1), "other row stays empty");
+        br.clear_row(0);
+        debug.assert(br.count(0) == 0 && !br.any(0), "clear_row empties");
+    }
+}
+
+test fn zero_width_and_zero_rows() {
+    let z0 = bits.BitRows.new(0, 64);
+    debug.assert(z0.rows() == 0 && z0.bits() == 64, "zero rows");
+    let mut zw = bits.BitRows.new(3, 0);
+    debug.assert(!zw.any(0) && zw.count(1) == 0 && zw.members(2).len() == 0, "zero width");
+    debug.assert(!zw.or_row(0, 1) && !zw.and_row(0, 1) && !zw.andnot_row(0, 1), "zero width ops");
+    zw.fill_row(0);
+    zw.clear_row(0);
+    debug.assert(zw.same_rows(0, 1), "zero width same_rows");
+}
+
+test fn row_operations_match_the_model() {
+    let mut r = test_util.Rng.new(0xb175_0001_2222_3333);
+    let nb: usize = 195;
+    let mut br = bits.BitRows.new(4, nb);
+    let mut m0 = vec.Vec::<bool>.with_capacity(nb);
+    let mut m1 = vec.Vec::<bool>.with_capacity(nb);
+    let mut m2 = vec.Vec::<bool>.with_capacity(nb);
+    for b in 0..nb {
+        let b0 = r.below(3) == 0;
+        let b1 = r.below(3) == 0;
+        m0.push(b0);
+        m1.push(b1);
+        m2.push(false);
+        if b0 { br.set(0, b); }
+        if b1 { br.set(1, b); }
+    }
+    br.copy_row(2, 0);
+    debug.assert(br.same_rows(2, 0), "copy_row same");
+    for b in 0..nb { m2.as_mut_slice()[b] = m0.as_slice()[b]; }
+
+    let mut exp_or = false;
+    for b in 0..nb {
+        let nv = m2.as_slice()[b] || m1.as_slice()[b];
+        if nv != m2.as_slice()[b] { exp_or = true; }
+        m2.as_mut_slice()[b] = nv;
+    }
+    debug.assert(br.or_row(2, 1) == exp_or, "or_row changed flag");
+    check_row_against_model(&br, 2, m2.as_slice(), "or_row model");
+
+    br.copy_row(3, 0);
+    let mut exp_and = false;
+    let mut m3 = vec.Vec::<bool>.with_capacity(nb);
+    for b in 0..nb { m3.push(m0.as_slice()[b]); }
+    for b in 0..nb {
+        let nv = m3.as_slice()[b] && m1.as_slice()[b];
+        if nv != m3.as_slice()[b] { exp_and = true; }
+        m3.as_mut_slice()[b] = nv;
+    }
+    debug.assert(br.and_row(3, 1) == exp_and, "and_row changed flag");
+    check_row_against_model(&br, 3, m3.as_slice(), "and_row model");
+
+    let mut exp_an = false;
+    for b in 0..nb {
+        let nv = m0.as_slice()[b] && !m1.as_slice()[b];
+        if nv != m0.as_slice()[b] { exp_an = true; }
+        m0.as_mut_slice()[b] = nv;
+    }
+    debug.assert(br.andnot_row(0, 1) == exp_an, "andnot_row changed flag");
+    check_row_against_model(&br, 0, m0.as_slice(), "andnot_row model");
+}
+
+test fn row_with_itself() {
+    let mut br = bits.BitRows.new(2, 130);
+    br.set(0, 5);
+    br.set(0, 128);
+    debug.assert(!br.or_row(0, 0), "self or unchanged");
+    debug.assert(!br.and_row(0, 0), "self and unchanged");
+    debug.assert(br.andnot_row(0, 0), "self andnot clears");
+    debug.assert(!br.any(0) && br.count(0) == 0, "self andnot empty");
+    debug.assert(!br.andnot_row(0, 0), "self andnot on empty unchanged");
+}
+
+test fn next_set_boundaries() {
+    let mut br = bits.BitRows.new(1, 192);
+    br.set(0, 63);
+    br.set(0, 64);
+    br.set(0, 190);
+    debug.assert(br.next_set(0, 0).unwrap() == 63, "at 0");
+    debug.assert(br.next_set(0, 63).unwrap() == 63, "exact 63");
+    debug.assert(br.next_set(0, 64).unwrap() == 64, "exact 64");
+    debug.assert(br.next_set(0, 65).unwrap() == 190, "across zero word");
+    debug.assert(br.next_set(0, 191).is_none(), "past last");
+    debug.assert(br.next_set(0, 192).is_none(), "at bits()");
+}
+
+test fn wide_parallel_rows() {
+    // 131_089 bits -> 2049 u64 words (>= PAR_THRESHOLD = 2048 words).
+    let nb: usize = 2048 * 64 + 17;
+    let mut br = bits.BitRows.new(3, nb);
+    br.fill_row(0);
+    debug.assert(br.count(0) == nb && br.any(0), "wide fill_row count & any");
+    debug.assert(br.has(0, nb - 1), "wide last valid bit set");
+
+    br.set(1, 0);
+    br.set(1, 65536);
+    br.set(1, nb - 1);
+    debug.assert(br.count(1) == 3, "wide sparse count");
+    debug.assert(br.next_set(1, 1).unwrap() == 65536, "wide next_set mid");
+    debug.assert(br.next_set(1, 65537).unwrap() == nb - 1, "wide next_set tail");
+    let mems = br.members(1);
+    let exp = [0u32, 65536, (nb - 1) as% u32];
+    debug.assert(mems.as_slice().eq(&exp), "wide members");
+
+    debug.assert(!br.or_row(0, 0) && !br.and_row(0, 0), "wide self or and and unchanged");
+    debug.assert(br.next_set(1, nb - 1).unwrap() == nb - 1, "wide next_set at exact last bit");
+    br.clear(1, nb - 1);
+    debug.assert(br.next_set(1, 65537).is_none(), "wide next_set none across >= 2048 words");
+
+    br.copy_row(2, 0);
+    debug.assert(br.same_rows(2, 0), "wide copy_row");
+    debug.assert(br.or_row(2, 1) == false, "wide or subset unchanged");
+    debug.assert(br.and_row(2, 1), "wide and narrows");
+    debug.assert(br.same_rows(2, 1), "wide and equals row 1");
+    debug.assert(br.andnot_row(0, 1), "wide andnot removes row 1");
+    debug.assert(br.count(0) == nb - 2, "wide andnot count");
+    debug.assert(br.and_row(2, 0), "wide disjoint rows intersection clears row 2");
+    debug.assert(!br.and_row(2, 0), "wide empty row and_row stays unchanged");
+    debug.assert(br.count(2) == 0 && !br.any(2), "wide disjoint intersection empty");
+    br.clear_row(1);
+    debug.assert(!br.any(1) && br.count(1) == 0 && br.next_set(1, 0).is_none(), "wide clear_row empties and next_set is None");
+    debug.assert(br.andnot_row(0, 0), "wide self andnot clears");
+    debug.assert(br.count(0) == 0, "wide cleared empty");
+}

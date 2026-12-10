@@ -1,0 +1,108 @@
+// Host services (`prims.host`): thin wrappers over `std.{io,env,process,time}` so callers use
+// one uniform host boundary on both CPU and GPU targets.
+import std.env;
+import std.io;
+import std.process;
+import std.string;
+import std.time;
+import std.vec;
+
+// Monotonic clock reading in nanoseconds.
+pub fn now_ns() -> u64 {
+    return time.now_ns();
+}
+
+// Number of command-line arguments.
+pub fn arg_count() -> usize {
+    return env.count();
+}
+
+// Command-line argument `i`, or `None` when out of range or invalid UTF-8.
+pub fn arg(i: usize) -> Option<string.String> {
+    return env.arg(i);
+}
+
+// Value of environment variable `name`, or `None` when unset or invalid.
+pub fn env_var(name: &str) -> Option<string.String> {
+    return env.var(name);
+}
+
+// Writes `s` to standard output.
+pub fn print(s: &str) {
+    io.print(s);
+}
+
+// Writes `s` to standard error.
+pub fn eprint(s: &str) {
+    io.eprint(s);
+}
+
+// Writes all of `bytes` to file descriptor `fd`.
+pub fn write_all(fd: i32, bytes: &[u8]) -> Result<(), io.Error> {
+    return io.write_all(fd, bytes);
+}
+
+// Reads the entire file at `path`.
+pub fn read_file(path: &str) -> Result<vec.Vec<u8>, io.Error> {
+    return io.read_file(path);
+}
+
+// Reads the entire file at `path` as UTF-8 text.
+pub fn read_to_string(path: &str) -> Result<string.String, io.Error> {
+    return io.read_to_string(path);
+}
+
+// Writes `bytes` to `path`, creating with mode 0644 or truncating.
+pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), io.Error> {
+    return io.write_file(path, bytes);
+}
+
+// Writes `bytes` to `path`, applying `mode` via `fchmod`.
+pub fn write_file_mode(path: &str, bytes: &[u8], mode: u32) -> Result<(), io.Error> {
+    return io.write_file_mode(path, bytes, mode);
+}
+
+// Atomically writes `bytes` to `path` via temporary file and rename.
+pub fn write_file_atomic(path: &str, bytes: &[u8], mode: u32) -> Result<(), io.Error> {
+    return io.write_file_atomic(path, bytes, mode);
+}
+
+// Renames `src` to `dst`.
+pub fn rename(src: &str, dst: &str) -> Result<(), io.Error> {
+    return io.rename(src, dst);
+}
+
+// Queries the file type at `path` (following symlinks).
+pub fn kind(path: &str) -> Result<io.Kind, io.Error> {
+    return io.kind(path);
+}
+
+// Reads the directory entries at `path` (excluding `.` and `..`).
+pub fn read_dir(path: &str) -> Result<vec.Vec<io.DirEntry>, io.Error> {
+    return io.read_dir(path);
+}
+
+// Creates directory `path` and all missing parent directories.
+pub fn create_dir_all(path: &str) -> Result<(), io.Error> {
+    return io.create_dir_all(path);
+}
+
+// Removes the file or symlink at `path`.
+pub fn remove_file(path: &str) -> Result<(), io.Error> {
+    return io.remove_file(path);
+}
+
+// Removes the empty directory at `path`.
+pub fn remove_dir(path: &str) -> Result<(), io.Error> {
+    return io.remove_dir(path);
+}
+
+// Reads the target of the symlink at `path`.
+pub fn read_link(path: &str) -> Result<Option<string.String>, io.Error> {
+    return io.read_link(path);
+}
+
+// Runs an ELF executable image as a child process.
+pub fn run_image(name: &str, image: &[u8], args: &[string.String], cwd: &str, capture: bool, limit_ms: u64) -> Result<process.Ran, io.Error> {
+    return process.run_image(name, image, args, cwd, capture, limit_ms);
+}

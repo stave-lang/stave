@@ -1,0 +1,109 @@
+// Stable radix sort verification across key widths and sequential/parallel sizes.
+import perm;
+import sort;
+import test_util;
+import word;
+import std.debug;
+
+fn check_sorted_perm<T: word.Word + Copy>(keys: &[T], what: &str) {
+    let n = keys.len();
+    let p = sort.sort_perm(keys);
+    debug.assert(p.len() == n, what);
+    debug.assert(perm.is_perm(p.as_slice()), what);
+    let ps = p.as_slice();
+    for k in 1..n {
+        let a = ps[k - 1] as usize;
+        let b = ps[k] as usize;
+        let ka = keys[a];
+        let kb = keys[b];
+        debug.assert(ka.less(kb) || (ka.same(kb) && a < b), what);
+    }
+}
+
+test fn empty_and_single() {
+    check_sorted_perm(&[0u32; 0], "empty u32");
+    check_sorted_perm(&[7u32], "single u32");
+    check_sorted_perm(&[0u64; 0], "empty u64");
+    check_sorted_perm(&[9u8], "single u8");
+    check_sorted_perm(&[999u16], "single u16");
+}
+
+test fn all_equal() {
+    let mut r = test_util.Rng.new(0xa11e_90a1_0001_0002);
+    let _ = r.next();
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let ks = test_util.keys_u32(&mut r, n, 1);
+        check_sorted_perm(ks.as_slice(), "all equal keeps iota");
+    }
+}
+
+test fn sorted_and_reversed() {
+    let mut r = test_util.Rng.new(1);
+    let mut asc = test_util.keys_u32(&mut r, 4097, 1);
+    let mut desc = test_util.keys_u32(&mut r, 4097, 1);
+    for i in 0usize..4097 {
+        asc.as_mut_slice()[i] = i as% u32;
+        desc.as_mut_slice()[i] = (4096 - i) as% u32;
+    }
+    check_sorted_perm(asc.as_slice(), "already sorted par");
+    check_sorted_perm(desc.as_slice(), "reversed par");
+}
+
+test fn extreme_keys() {
+    let xs = [~0u64, 0, ~0u64 - 1, 1, 0x8000_0000_0000_0000u64, 0x7fff_ffff_ffff_ffffu64, 0, ~0u64];
+    check_sorted_perm(&xs, "u64 extremes");
+}
+
+test fn one_byte_differs() {
+    for shift in 0u32..4 {
+        let mut r = test_util.Rng.new(0x010b_07e0 + (shift as u64));
+        let mut ks = test_util.keys_u32(&mut r, 4097, 256);
+        let sh = (shift * 8) as u64;
+        for i in 0usize..4097 {
+            let v = (ks.as_slice()[i] as u64) << sh;
+            ks.as_mut_slice()[i] = (v | (0x1234_5678u64 & (~(0xffu64 << sh)))) as% u32;
+        }
+        check_sorted_perm(ks.as_slice(), "one byte differs par u32");
+    }
+}
+
+test fn random_u32() {
+    let mut r = test_util.Rng.new(0x3232_3232_1111_2222);
+    for si in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[si];
+        let u8s = test_util.keys_u8(&mut r, n, 256);
+        let u16s = test_util.keys_u16(&mut r, n, 65535);
+        let u32s = test_util.keys_u32(&mut r, n, 1_000_000);
+        check_sorted_perm(u8s.as_slice(), "seq random u8");
+        check_sorted_perm(u16s.as_slice(), "seq random u16");
+        check_sorted_perm(u32s.as_slice(), "seq random u32");
+    }
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let u8s = test_util.keys_u8(&mut r, n, 256);
+        let u16s = test_util.keys_u16(&mut r, n, 65535);
+        let u32s = test_util.keys_u32(&mut r, n, 1_000_000_000);
+        check_sorted_perm(u8s.as_slice(), "par random u8");
+        check_sorted_perm(u16s.as_slice(), "par random u16");
+        check_sorted_perm(u32s.as_slice(), "par random u32");
+    }
+}
+
+test fn random_u64() {
+    let mut r = test_util.Rng.new(0x6464_6464_3333_4444);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let ks = test_util.keys_u64(&mut r, n, 1_000_000_000_000);
+        check_sorted_perm(ks.as_slice(), "par random u64");
+    }
+}
+
+test fn stability_by_construction() {
+    let mut r = test_util.Rng.new(0x57ab_1117_0000_0001);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let ks = test_util.keys_u32(&mut r, n, 8);
+        check_sorted_perm(ks.as_slice(), "heavy ties par stability");
+    }
+}

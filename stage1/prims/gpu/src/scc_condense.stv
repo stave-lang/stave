@@ -1,0 +1,973 @@
+// Unified deterministic strongly connected components, condensation DAG, and topological
+// levels over a directed CSR graph `(n, lo, to)`.
+//
+// Algorithm (data-parallel-equivalent, independent of edge/visit order):
+//   1. Parallel degree trimming: peel active nodes with active non-self `in_deg == 0` or
+//      `out_deg == 0` as singleton SCCs in lockstep waves.
+//   2. Deterministic FB-Trim: per color class, pick `pivot = min(node_id)`, run parallel forward
+//      and backward BFS within matching color, retire `fwd & bwd` as the pivot's SCC, and split
+//      remaining active nodes into up to 3 subcolors renumbered via `sort_perm` + `rle`.
+//   3. Condensation & level peeling: deduplicate cross-SCC edges via `sort_perm` + `rle`, compute
+//      longest-path levels from sinks (`scc_level = 0` at sinks) by Kahn wave peeling, and
+//      canonically number SCCs in ascending `(scc_level, min_node)` order.
+import col;
+import perm;
+import rle;
+import scan;
+import search;
+import seg_reduce;
+import select;
+import sort;
+import std.atomic;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+pub struct SccDag {
+    // Per node `0..nodes()`: canonical SCC id in `0..scc_count()`.
+    pub scc_of: vec.Vec<u32>,
+    // CSR of nodes per SCC (`0..=scc_count()`), ascending node ids within each SCC.
+    pub scc_start: vec.Vec<u32>,
+    pub scc_nodes: vec.Vec<u32>,
+    // Per SCC `0..scc_count()`: longest-path level from sinks (sinks at 0) and cycle flag.
+    pub scc_level: vec.Vec<u32>,
+    pub is_cycle: vec.Vec<bool>,
+    // CSR of SCC ids per level: level `l` holds SCCs `level_start[l]..level_start[l + 1]`.
+    pub level_start: vec.Vec<u32>,
+    // Condensed DAG out-edges (`a -> b` has `scc_level[a] > scc_level[b]`), sorted & deduplicated.
+    pub dag_lo: vec.Vec<u32>,
+    pub dag_to: vec.Vec<u32>,
+}
+
+fn csr_slice(starts: &[u32], data: &[u32], id: u32) -> &[u32] from data {
+    let i = id as usize;
+    return &data[starts[i] as usize..starts[i + 1] as usize];
+}
+
+impl SccDag {
+    pub fn nodes(&self) -> usize {
+        return self.scc_of.len();
+    }
+
+    pub fn scc_count(&self) -> usize {
+        return self.scc_level.len();
+    }
+
+    pub fn scc(&self, s: u32) -> &[u32] from self {
+        return csr_slice(self.scc_start.as_slice(), self.scc_nodes.as_slice(), s);
+    }
+
+    pub fn level_count(&self) -> usize {
+        if self.level_start.len() == 0 { return 0; }
+        return self.level_start.len() - 1;
+    }
+
+    pub fn level_range(&self, l: usize) -> (u32, u32) {
+        return (self.level_start.as_slice()[l], self.level_start.as_slice()[l + 1]);
+    }
+
+    pub fn succ(&self, s: u32) -> &[u32] from self {
+        return csr_slice(self.dag_lo.as_slice(), self.dag_to.as_slice(), s);
+    }
+}
+
+fn zero_atomic_u32(n: usize) -> vec.Vec<atomic.U32> {
+    let mut v = vec.Vec::<atomic.U32>.with_capacity(n);
+    if n < PAR_THRESHOLD {
+        for _ in 0..n {
+            v.push(atomic.U32.new(0));
+        }
+        return v;
+    }
+    let base = v.spare_ptr() as usize;
+    let sz = mem.type_size::<atomic.U32>();
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (n + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
+            let p = (base + i * sz) as *mut atomic.U32;
+            unsafe("slots lo..hi are disjoint inside allocated capacity") { p.write(atomic.U32.new(0)); }
+        }
+    });
+    unsafe("all n atomic slots 0..n were initialized within capacity") { v.set_len(n); }
+    return v;
+}
+
+fn copy_atomic_u32(src: &[atomic.U32]) -> vec.Vec<u32> {
+    let n = src.len();
+    let mut out = col.filled(n, 0u32);
+    if n < PAR_THRESHOLD {
+        let os = out.as_mut_slice();
+        for i in 0..n { os[i] = src[i].load(); }
+        return out;
+    }
+    thread.par_for_mut(out.as_mut_slice(), fn(i: usize, dst: &mut u32) {
+        *dst = src[i].load();
+    });
+    return out;
+}
+
+fn build_reverse(n: usize, lo: &[u32], to: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let m = to.len();
+    if n < PAR_THRESHOLD && m < PAR_THRESHOLD {
+        let mut in_cnt = col.filled(n, 0u32);
+        {
+            let ic = in_cnt.as_mut_slice();
+            for e in 0..m {
+                let w = to[e] as usize;
+                ic[w] = ic[w] + 1;
+            }
+        }
+        let rev_lo = scan.offsets(in_cnt.as_slice());
+        let mut fill = col.filled(n, 0u32);
+        let mut rev_from = col.filled(m, 0u32);
+        {
+            let rl = rev_lo.as_slice();
+            let fs = fill.as_mut_slice();
+            let rf = rev_from.as_mut_slice();
+            for u in 0..n {
+                let ea = lo[u] as usize;
+                let eb = lo[u + 1] as usize;
+                for e in ea..eb {
+                    let w = to[e] as usize;
+                    let at = (rl[w] + fs[w]) as usize;
+                    rf[at] = u as% u32;
+                    fs[w] = fs[w] + 1;
+                }
+            }
+        }
+        return (rev_lo, rev_from);
+    }
+    let in_cnt_at = zero_atomic_u32(n);
+    let ica = in_cnt_at.as_slice();
+    if m >= PAR_THRESHOLD {
+        let ch = if m <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (m + MAX_CHUNKS - 1) / MAX_CHUNKS;
+        let chunks = (m + ch - 1) / ch;
+        thread.par_for(0, chunks, fn(c: usize) {
+            let l = c * ch;
+            let h = if m - l < ch then m else l + ch;
+            for e in l..h {
+                let _ = ica[to[e] as usize].fetch_add(1);
+            }
+        });
+    } else {
+        for e in 0..m {
+            let _ = ica[to[e] as usize].fetch_add(1);
+        }
+    }
+    let in_cnt = copy_atomic_u32(ica);
+    let rev_lo = scan.offsets(in_cnt.as_slice());
+    let fill_at = zero_atomic_u32(n);
+    let fs = fill_at.as_slice();
+    let mut rev_from = col.filled(m, 0u32);
+    let rl = rev_lo.as_slice();
+    let rf_base = mem.slice_ptr_mut(rev_from.as_mut_slice()) as usize;
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (n + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let l = c * ch;
+        let h = if n - l < ch then n else l + ch;
+        for u in l..h {
+            let ea = lo[u] as usize;
+            let eb = lo[u + 1] as usize;
+            for e in ea..eb {
+                let w = to[e] as usize;
+                let off = fs[w].fetch_add(1);
+                let at = (rl[w] + off) as usize;
+                unsafe("atomic fetch_add hands each reverse edge a unique slot in rev_from") { *((rf_base + at * 4) as *mut u32) = u as% u32; }
+            }
+        }
+    });
+    return (rev_lo, rev_from);
+}
+
+fn pack_unique_csr(n: usize, pairs: &[u64]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    if pairs.len() == 0 {
+        return (col.filled(n + 1, 0u32), vec.Vec::<u32>.new());
+    }
+    let ep = sort.sort_perm(pairs);
+    let spairs = perm.gather(pairs, ep.as_slice());
+    let uniq = rle.encode(spairs.as_slice());
+    let m = uniq.len();
+    let vs = uniq.value.as_slice();
+    if m < PAR_THRESHOLD {
+        let mut counts = col.filled(n, 0u32);
+        let mut to_out = vec.Vec::<u32>.with_capacity(m);
+        {
+            let cs = counts.as_mut_slice();
+            for k in 0..m {
+                let p = vs[k];
+                let a = (p >> 32) as usize;
+                let b = (p & 0xffff_ffff) as% u32;
+                cs[a] = cs[a] + 1;
+                to_out.push(b);
+            }
+        }
+        let lo_out = scan.offsets(counts.as_slice());
+        return (lo_out, to_out);
+    }
+    let cnt_at = zero_atomic_u32(n);
+    let ca = cnt_at.as_slice();
+    let mut to_out = col.filled(m, 0u32);
+    thread.par_for_mut(to_out.as_mut_slice(), fn(k: usize, dst: &mut u32) {
+        let p = vs[k];
+        let a = (p >> 32) as usize;
+        let _ = ca[a].fetch_add(1);
+        *dst = (p & 0xffff_ffff) as% u32;
+    });
+    let counts = copy_atomic_u32(ca);
+    let lo_out = scan.offsets(counts.as_slice());
+    return (lo_out, to_out);
+}
+
+// Marks `wave` inactive before decrementing active neighbor degrees, so nodes retired
+// together (and self-loops) never underflow neighbor degrees.
+fn retire_wave(wave: &[u32], lo: &[u32], to: &[u32], rev_lo: &[u32], rev_from: &[u32], active: &mut [bool], in_deg: &[atomic.U32], out_deg: &[atomic.U32]) {
+    let wn = wave.len();
+    if wn == 0 { return; }
+    if wn < PAR_THRESHOLD {
+        for k in 0..wn {
+            active[wave[k] as usize] = false;
+        }
+        for k in 0..wn {
+            let u = wave[k] as usize;
+            let ea = lo[u] as usize;
+            let eb = lo[u + 1] as usize;
+            for e in ea..eb {
+                let w = to[e] as usize;
+                if active[w] { let _ = in_deg[w].fetch_add(0xffff_ffff); }
+            }
+            let ra = rev_lo[u] as usize;
+            let rb = rev_lo[u + 1] as usize;
+            for e in ra..rb {
+                let p = rev_from[e] as usize;
+                if active[p] { let _ = out_deg[p].fetch_add(0xffff_ffff); }
+            }
+        }
+        return;
+    }
+    let act_base = mem.slice_ptr_mut(active) as usize;
+    let ch = if wn <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (wn + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (wn + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let l = c * ch;
+        let h = if wn - l < ch then wn else l + ch;
+        for k in l..h {
+            let v = wave[k] as usize;
+            unsafe("wave contains distinct node ids") { *((act_base + v) as *mut bool) = false; }
+        }
+    });
+    let act_ro = &active[0..active.len()];
+    thread.par_for(0, chunks, fn(c: usize) {
+        let l = c * ch;
+        let h = if wn - l < ch then wn else l + ch;
+        for k in l..h {
+            let u = wave[k] as usize;
+            let ea = lo[u] as usize;
+            let eb = lo[u + 1] as usize;
+            for e in ea..eb {
+                let w = to[e] as usize;
+                if act_ro[w] { let _ = in_deg[w].fetch_add(0xffff_ffff); }
+            }
+            let ra = rev_lo[u] as usize;
+            let rb = rev_lo[u + 1] as usize;
+            for e in ra..rb {
+                let p = rev_from[e] as usize;
+                if act_ro[p] { let _ = out_deg[p].fetch_add(0xffff_ffff); }
+            }
+        }
+    });
+}
+
+// Multi-source frontier BFS confined to active nodes of the same color as each pivot.
+fn color_bfs(active_nodes: &[u32], pivots: &[u32], adj_lo: &[u32], adj_to: &[u32], active: &[bool], color: &[u32], reach: &[atomic.U32]) {
+    let an = active_nodes.len();
+    if an < PAR_THRESHOLD {
+        for k in 0..an {
+            reach[active_nodes[k] as usize].store(0);
+        }
+    } else {
+        let ch = if an <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (an + MAX_CHUNKS - 1) / MAX_CHUNKS;
+        let chunks = (an + ch - 1) / ch;
+        thread.par_for(0, chunks, fn(c: usize) {
+            let l = c * ch;
+            let h = if an - l < ch then an else l + ch;
+            for k in l..h {
+                reach[active_nodes[k] as usize].store(0);
+            }
+        });
+    }
+    let mut front = vec.Vec::<u32>.new();
+    let mut next = vec.Vec::<u32>.new();
+    for c in 0..pivots.len() {
+        let p = pivots[c];
+        if p != NONE {
+            reach[p as usize].store(1);
+            front.push(p);
+        }
+    }
+    while front.len() > 0 {
+        next.clear();
+        {
+            let fs = front.as_slice();
+            let fn_len = fs.len();
+            if fn_len < PAR_THRESHOLD {
+                for fi in 0..fn_len {
+                    let u = fs[fi] as usize;
+                    let cu = color[u];
+                    let a = adj_lo[u] as usize;
+                    let b = adj_lo[u + 1] as usize;
+                    for e in a..b {
+                        let w = adj_to[e] as usize;
+                        if active[w] && color[w] == cu && reach[w].load() == 0 {
+                            reach[w].store(1);
+                            next.push(w as% u32);
+                        }
+                    }
+                }
+            } else {
+                let ch = if fn_len <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (fn_len + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (fn_len + ch - 1) / ch;
+                let mut buckets = vec.Vec::<vec.Vec<u32>>.with_capacity(chunks);
+                for _ in 0..chunks {
+                    buckets.push(vec.Vec::<u32>.new());
+                }
+                thread.par_for_mut(buckets.as_mut_slice(), fn(c: usize, slot: &mut vec.Vec<u32>) {
+                    let l = c * ch;
+                    let h = if fn_len - l < ch then fn_len else l + ch;
+                    for fi in l..h {
+                        let u = fs[fi] as usize;
+                        let cu = color[u];
+                        let a = adj_lo[u] as usize;
+                        let b = adj_lo[u + 1] as usize;
+                        for e in a..b {
+                            let w = adj_to[e] as usize;
+                            if active[w] && color[w] == cu && reach[w].load() == 0 {
+                                if reach[w].compare_exchange(0, 1).is_ok() {
+                                    slot.push(w as% u32);
+                                }
+                            }
+                        }
+                    }
+                });
+                for c in 0..chunks {
+                    next.extend_from_slice(buckets.get_ref(c).as_slice());
+                }
+            }
+        }
+        mem.swap(&mut front, &mut next);
+    }
+}
+
+fn empty_dag() -> SccDag {
+    let mut zs = vec.Vec::<u32>.new();
+    zs.push(0);
+    let mut zl = vec.Vec::<u32>.new();
+    zl.push(0);
+    let mut zd = vec.Vec::<u32>.new();
+    zd.push(0);
+    return SccDag.{
+        scc_of: vec.Vec::<u32>.new(),
+        scc_start: zs,
+        scc_nodes: vec.Vec::<u32>.new(),
+        scc_level: vec.Vec::<u32>.new(),
+        is_cycle: vec.Vec::<bool>.new(),
+        level_start: zl,
+        dag_lo: zd,
+        dag_to: vec.Vec::<u32>.new(),
+    };
+}
+
+// Computes SCCs, condensed DAG, and sink-rooted topological levels for graph `(n, lo, to)`.
+pub fn condense(n: usize, lo: &[u32], to: &[u32]) -> SccDag {
+    debug.assert(n < 0xffff_ffff, "scc_condense: too many nodes for u32 ids");
+    debug.assert(lo.len() == n + 1, "scc_condense: lo length must be n + 1");
+    debug.assert(lo[0] == 0, "scc_condense: lo[0] must be 0");
+    for u in 0..n {
+        debug.assert(lo[u] <= lo[u + 1], "scc_condense: lo must be non-decreasing");
+    }
+    debug.assert((lo[n] as usize) == to.len(), "scc_condense: lo[n] must equal to.len()");
+    let _ = col.ids(to.len());
+    for e in 0..to.len() {
+        debug.assert((to[e] as usize) < n, "scc_condense: edge target out of range");
+    }
+    if n == 0 { return empty_dag(); }
+
+    let (rev_lo, rev_from) = build_reverse(n, lo, to);
+    let mut self_loop = col.filled(n, false);
+    let in_deg = zero_atomic_u32(n);
+    let out_deg = zero_atomic_u32(n);
+    {
+        let ind = in_deg.as_slice();
+        let outd = out_deg.as_slice();
+        if n < PAR_THRESHOLD {
+            let sl = self_loop.as_mut_slice();
+            for u in 0..n {
+                let ea = lo[u] as usize;
+                let eb = lo[u + 1] as usize;
+                for e in ea..eb {
+                    let w = to[e] as usize;
+                    if w == u {
+                        sl[u] = true;
+                    } else {
+                        let _ = outd[u].fetch_add(1);
+                        let _ = ind[w].fetch_add(1);
+                    }
+                }
+            }
+        } else {
+            let sl_base = mem.slice_ptr_mut(self_loop.as_mut_slice()) as usize;
+            let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+            let chunks = (n + ch - 1) / ch;
+            thread.par_for(0, chunks, fn(c: usize) {
+                let l = c * ch;
+                let h = if n - l < ch then n else l + ch;
+                for u in l..h {
+                    let ea = lo[u] as usize;
+                    let eb = lo[u + 1] as usize;
+                    let mut od: u32 = 0;
+                    let mut has_sl = false;
+                    for e in ea..eb {
+                        let w = to[e] as usize;
+                        if w == u {
+                            has_sl = true;
+                        } else {
+                            od = od + 1;
+                            let _ = ind[w].fetch_add(1);
+                        }
+                    }
+                    outd[u].store(od);
+                    if has_sl {
+                        unsafe("chunk c exclusively owns self_loop[l..h]") { *((sl_base + u) as *mut bool) = true; }
+                    }
+                }
+            });
+        }
+    }
+
+    let mut active = col.filled(n, true);
+    let mut raw_comp = col.filled(n, NONE);
+    let mut color = col.filled(n, 0u32);
+    let mut num_colors: usize = 1;
+    let mut active_nodes = col.iota(n);
+    let fwd = zero_atomic_u32(n);
+    let bwd = zero_atomic_u32(n);
+    let mut trim_flags = vec.Vec::<bool>.new();
+    let mut keep_flags = vec.Vec::<bool>.new();
+    let mut scc_flags = vec.Vec::<bool>.new();
+    let mut ckeys = vec.Vec::<u64>.new();
+
+    while active_nodes.len() > 0 {
+        loop {
+            let an_len = active_nodes.len();
+            let an = active_nodes.as_slice();
+            let ind = in_deg.as_slice();
+            let outd = out_deg.as_slice();
+            let mut has_trim = false;
+            if an_len < PAR_THRESHOLD {
+                trim_flags.clear();
+                keep_flags.clear();
+                for k in 0..an_len {
+                    let v = an[k] as usize;
+                    let t = ind[v].load() == 0 || outd[v].load() == 0;
+                    trim_flags.push(t);
+                    keep_flags.push(!t);
+                    if t { has_trim = true; }
+                }
+            } else {
+                trim_flags = col.filled(an_len, false);
+                keep_flags = col.filled(an_len, false);
+                let tf_base = mem.slice_ptr_mut(trim_flags.as_mut_slice()) as usize;
+                let kf_base = mem.slice_ptr_mut(keep_flags.as_mut_slice()) as usize;
+                let found = atomic.Bool.new(false);
+                let ch = if an_len <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (an_len + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (an_len + ch - 1) / ch;
+                thread.par_for(0, chunks, fn(c: usize) {
+                    let l = c * ch;
+                    let h = if an_len - l < ch then an_len else l + ch;
+                    let mut local_hit = false;
+                    for k in l..h {
+                        let v = an[k] as usize;
+                        let t = ind[v].load() == 0 || outd[v].load() == 0;
+                        unsafe("chunk c exclusively owns slots l..h") {
+                            *((tf_base + k) as *mut bool) = t;
+                            *((kf_base + k) as *mut bool) = !t;
+                        }
+                        if t { local_hit = true; }
+                    }
+                    if local_hit { found.store(true); }
+                });
+                has_trim = found.load();
+            }
+            if !has_trim { break; }
+            let trim_wave = select.select(active_nodes.as_slice(), trim_flags.as_slice());
+            {
+                let tw = trim_wave.as_slice();
+                let rc_base = mem.slice_ptr_mut(raw_comp.as_mut_slice()) as usize;
+                if tw.len() < PAR_THRESHOLD {
+                    let rc = raw_comp.as_mut_slice();
+                    for k in 0..tw.len() {
+                        let v = tw[k];
+                        rc[v as usize] = v;
+                    }
+                } else {
+                    let tn = tw.len();
+                    let ch = if tn <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (tn + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                    let chunks = (tn + ch - 1) / ch;
+                    thread.par_for(0, chunks, fn(c: usize) {
+                        let l = c * ch;
+                        let h = if tn - l < ch then tn else l + ch;
+                        for k in l..h {
+                            let v = tw[k];
+                            unsafe("trim_wave holds distinct node ids") { *((rc_base + (v as usize) * 4) as *mut u32) = v; }
+                        }
+                    });
+                }
+            }
+            retire_wave(trim_wave.as_slice(), lo, to, rev_lo.as_slice(), rev_from.as_slice(), active.as_mut_slice(), in_deg.as_slice(), out_deg.as_slice());
+            let next_active = select.select(active_nodes.as_slice(), keep_flags.as_slice());
+            active_nodes = next_active;
+        }
+        if active_nodes.len() == 0 { break; }
+
+        let active_colors = perm.gather(color.as_slice(), active_nodes.as_slice());
+        let pivots = seg_reduce.min_by_id(num_colors, active_nodes.as_slice(), active_colors.as_slice(), NONE);
+        color_bfs(active_nodes.as_slice(), pivots.as_slice(), lo, to, active.as_slice(), color.as_slice(), fwd.as_slice());
+        color_bfs(active_nodes.as_slice(), pivots.as_slice(), rev_lo.as_slice(), rev_from.as_slice(), active.as_slice(), color.as_slice(), bwd.as_slice());
+
+        let an_len = active_nodes.len();
+        {
+            let an = active_nodes.as_slice();
+            let fw = fwd.as_slice();
+            let bw = bwd.as_slice();
+            if an_len < PAR_THRESHOLD {
+                scc_flags.clear();
+                keep_flags.clear();
+                for k in 0..an_len {
+                    let v = an[k] as usize;
+                    let same_scc = fw[v].load() != 0 && bw[v].load() != 0;
+                    scc_flags.push(same_scc);
+                    keep_flags.push(!same_scc);
+                }
+            } else {
+                scc_flags = col.filled(an_len, false);
+                keep_flags = col.filled(an_len, false);
+                let sf_base = mem.slice_ptr_mut(scc_flags.as_mut_slice()) as usize;
+                let kf_base = mem.slice_ptr_mut(keep_flags.as_mut_slice()) as usize;
+                let ch = if an_len <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (an_len + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (an_len + ch - 1) / ch;
+                thread.par_for(0, chunks, fn(c: usize) {
+                    let l = c * ch;
+                    let h = if an_len - l < ch then an_len else l + ch;
+                    for k in l..h {
+                        let v = an[k] as usize;
+                        let same_scc = fw[v].load() != 0 && bw[v].load() != 0;
+                        unsafe("chunk c exclusively owns slots l..h") {
+                            *((sf_base + k) as *mut bool) = same_scc;
+                            *((kf_base + k) as *mut bool) = !same_scc;
+                        }
+                    }
+                });
+            }
+        }
+        let scc_wave = select.select(active_nodes.as_slice(), scc_flags.as_slice());
+        {
+            let sw = scc_wave.as_slice();
+            let pv = pivots.as_slice();
+            let cl = color.as_slice();
+            if sw.len() < PAR_THRESHOLD {
+                let rc = raw_comp.as_mut_slice();
+                for k in 0..sw.len() {
+                    let v = sw[k] as usize;
+                    rc[v] = pv[cl[v] as usize];
+                }
+            } else {
+                let sn = sw.len();
+                let rc_base = mem.slice_ptr_mut(raw_comp.as_mut_slice()) as usize;
+                let ch = if sn <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (sn + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (sn + ch - 1) / ch;
+                thread.par_for(0, chunks, fn(c: usize) {
+                    let l = c * ch;
+                    let h = if sn - l < ch then sn else l + ch;
+                    for k in l..h {
+                        let v = sw[k] as usize;
+                        unsafe("scc_wave holds distinct node ids") { *((rc_base + v * 4) as *mut u32) = pv[cl[v] as usize]; }
+                    }
+                });
+            }
+        }
+        retire_wave(scc_wave.as_slice(), lo, to, rev_lo.as_slice(), rev_from.as_slice(), active.as_mut_slice(), in_deg.as_slice(), out_deg.as_slice());
+        let next_active = select.select(active_nodes.as_slice(), keep_flags.as_slice());
+        active_nodes = next_active;
+        if active_nodes.len() == 0 { break; }
+
+        let rem_n = active_nodes.len();
+        {
+            let an = active_nodes.as_slice();
+            let cl = color.as_slice();
+            let fw = fwd.as_slice();
+            let bw = bwd.as_slice();
+            if rem_n < PAR_THRESHOLD {
+                ckeys.clear();
+                for k in 0..rem_n {
+                    let v = an[k] as usize;
+                    let sub: u64 = if fw[v].load() != 0 then 1 else if bw[v].load() != 0 then 2 else 3;
+                    ckeys.push(((cl[v] as u64) << 2) | sub);
+                }
+            } else {
+                ckeys = col.filled(rem_n, 0u64);
+                thread.par_for_mut(ckeys.as_mut_slice(), fn(k: usize, dst: &mut u64) {
+                    let v = an[k] as usize;
+                    let sub: u64 = if fw[v].load() != 0 then 1 else if bw[v].load() != 0 then 2 else 3;
+                    *dst = ((cl[v] as u64) << 2) | sub;
+                });
+            }
+        }
+        let cp = sort.sort_perm(ckeys.as_slice());
+        let sorted_ckeys = perm.gather(ckeys.as_slice(), cp.as_slice());
+        let cruns = rle.encode(sorted_ckeys.as_slice());
+        num_colors = cruns.len();
+        {
+            let an = active_nodes.as_slice();
+            let cps = cp.as_slice();
+            let st = cruns.start.as_slice();
+            if num_colors < PAR_THRESHOLD {
+                let cl = color.as_mut_slice();
+                for r in 0..num_colors {
+                    let rs = st[r] as usize;
+                    let re = st[r + 1] as usize;
+                    for j in rs..re {
+                        let v = an[cps[j] as usize] as usize;
+                        cl[v] = r as% u32;
+                    }
+                }
+            } else {
+                let cl_base = mem.slice_ptr_mut(color.as_mut_slice()) as usize;
+                let ch = if num_colors <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (num_colors + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (num_colors + ch - 1) / ch;
+                thread.par_for(0, chunks, fn(c: usize) {
+                    let l = c * ch;
+                    let h = if num_colors - l < ch then num_colors else l + ch;
+                    for r in l..h {
+                        let rs = st[r] as usize;
+                        let re = st[r + 1] as usize;
+                        for j in rs..re {
+                            let v = an[cps[j] as usize] as usize;
+                            unsafe("runs partition active_nodes disjointly") { *((cl_base + v * 4) as *mut u32) = r as% u32; }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    // Map component representatives to dense ids `0..count`.
+    let comp_perm = sort.sort_perm(raw_comp.as_slice());
+    let comp_sorted = perm.gather(raw_comp.as_slice(), comp_perm.as_slice());
+    let comp_runs = rle.encode(comp_sorted.as_slice());
+    let count = comp_runs.len();
+    let mut comp_id = col.filled(n, 0u32);
+    {
+        let cp = comp_perm.as_slice();
+        let st = comp_runs.start.as_slice();
+        if count < PAR_THRESHOLD {
+            let ci = comp_id.as_mut_slice();
+            for s in 0..count {
+                let a = st[s] as usize;
+                let b = st[s + 1] as usize;
+                for j in a..b {
+                    ci[cp[j] as usize] = s as% u32;
+                }
+            }
+        } else {
+            let ci_base = mem.slice_ptr_mut(comp_id.as_mut_slice()) as usize;
+            let ch = if count <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (count + MAX_CHUNKS - 1) / MAX_CHUNKS;
+            let chunks = (count + ch - 1) / ch;
+            thread.par_for(0, chunks, fn(c: usize) {
+                let l = c * ch;
+                let h = if count - l < ch then count else l + ch;
+                for s in l..h {
+                    let a = st[s] as usize;
+                    let b = st[s + 1] as usize;
+                    for j in a..b {
+                        let v = cp[j] as usize;
+                        unsafe("component runs partition 0..n disjointly") { *((ci_base + v * 4) as *mut u32) = s as% u32; }
+                    }
+                }
+            });
+        }
+    }
+
+    // Emit inter-SCC edges and deduplicate into condensed CSR `(raw_lo, raw_to)`.
+    let mut raw_pairs = vec.Vec::<u64>.new();
+    {
+        let ci = comp_id.as_slice();
+        if n < PAR_THRESHOLD && to.len() < PAR_THRESHOLD {
+            for u in 0..n {
+                let a = ci[u];
+                let ea = lo[u] as usize;
+                let eb = lo[u + 1] as usize;
+                for ei in ea..eb {
+                    let b = ci[to[ei] as usize];
+                    if a != b {
+                        raw_pairs.push(search.pair(a, b));
+                    }
+                }
+            }
+        } else {
+            let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+            let chunks = (n + ch - 1) / ch;
+            let mut buckets = vec.Vec::<vec.Vec<u64>>.with_capacity(chunks);
+            for _ in 0..chunks {
+                buckets.push(vec.Vec::<u64>.new());
+            }
+            thread.par_for_mut(buckets.as_mut_slice(), fn(c: usize, slot: &mut vec.Vec<u64>) {
+                let l = c * ch;
+                let h = if n - l < ch then n else l + ch;
+                for u in l..h {
+                    let a = ci[u];
+                    let ea = lo[u] as usize;
+                    let eb = lo[u + 1] as usize;
+                    for ei in ea..eb {
+                        let b = ci[to[ei] as usize];
+                        if a != b {
+                            slot.push(search.pair(a, b));
+                        }
+                    }
+                }
+            });
+            for c in 0..chunks {
+                raw_pairs.extend_from_slice(buckets.get_ref(c).as_slice());
+            }
+        }
+    }
+    let (raw_lo, raw_to) = pack_unique_csr(count, raw_pairs.as_slice());
+    let (pred_lo, pred_from) = build_reverse(count, raw_lo.as_slice(), raw_to.as_slice());
+
+    // Kahn level peeling from sinks: wave `lv` holds all SCCs whose longest path to a sink is `lv`.
+    let dag_outdeg = zero_atomic_u32(count);
+    let mut wave = vec.Vec::<u32>.new();
+    let mut next_wave = vec.Vec::<u32>.new();
+    let mut raw_level = col.filled(count, 0u32);
+    {
+        let rl = raw_lo.as_slice();
+        let od = dag_outdeg.as_slice();
+        for s in 0..count {
+            let deg = rl[s + 1] - rl[s];
+            od[s].store(deg);
+            if deg == 0 {
+                wave.push(s as% u32);
+            }
+        }
+    }
+    let mut lv: u32 = 0;
+    while wave.len() > 0 {
+        next_wave.clear();
+        {
+            let ws = wave.as_slice();
+            let wn = ws.len();
+            let pl = pred_lo.as_slice();
+            let pf = pred_from.as_slice();
+            let od = dag_outdeg.as_slice();
+            if wn < PAR_THRESHOLD {
+                let rlv = raw_level.as_mut_slice();
+                for wi in 0..wn {
+                    let s = ws[wi] as usize;
+                    rlv[s] = lv;
+                    let pa = pl[s] as usize;
+                    let pb = pl[s + 1] as usize;
+                    for pi in pa..pb {
+                        let p = pf[pi] as usize;
+                        if od[p].fetch_add(0xffff_ffff) == 1 {
+                            next_wave.push(p as% u32);
+                        }
+                    }
+                }
+            } else {
+                let rlv_base = mem.slice_ptr_mut(raw_level.as_mut_slice()) as usize;
+                let ch = if wn <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (wn + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (wn + ch - 1) / ch;
+                let mut buckets = vec.Vec::<vec.Vec<u32>>.with_capacity(chunks);
+                for _ in 0..chunks {
+                    buckets.push(vec.Vec::<u32>.new());
+                }
+                thread.par_for_mut(buckets.as_mut_slice(), fn(c: usize, slot: &mut vec.Vec<u32>) {
+                    let l = c * ch;
+                    let h = if wn - l < ch then wn else l + ch;
+                    for wi in l..h {
+                        let s = ws[wi] as usize;
+                        unsafe("wave holds distinct SCC ids") { *((rlv_base + s * 4) as *mut u32) = lv; }
+                        let pa = pl[s] as usize;
+                        let pb = pl[s + 1] as usize;
+                        for pi in pa..pb {
+                            let p = pf[pi] as usize;
+                            if od[p].fetch_add(0xffff_ffff) == 1 {
+                                slot.push(p as% u32);
+                            }
+                        }
+                    }
+                });
+                for c in 0..chunks {
+                    next_wave.extend_from_slice(buckets.get_ref(c).as_slice());
+                }
+            }
+        }
+        mem.swap(&mut wave, &mut next_wave);
+        lv = lv + 1;
+    }
+
+    // Canonical SCC order: ascending `(scc_level, min_node)`.
+    let iota_n = col.iota(n);
+    let min_node = seg_reduce.min_by_id(count, iota_n.as_slice(), comp_id.as_slice(), NONE);
+    let mut order_keys = col.filled(count, 0u64);
+    {
+        let rlv = raw_level.as_slice();
+        let mn = min_node.as_slice();
+        if count < PAR_THRESHOLD {
+            let ok = order_keys.as_mut_slice();
+            for s in 0..count {
+                ok[s] = search.pair(rlv[s], mn[s]);
+            }
+        } else {
+            thread.par_for_mut(order_keys.as_mut_slice(), fn(s: usize, dst: &mut u64) {
+                *dst = search.pair(rlv[s], mn[s]);
+            });
+        }
+    }
+    let order = sort.sort_perm(order_keys.as_slice());
+    let mut renum = col.filled(count, 0u32);
+    let mut scc_level = col.filled(count, 0u32);
+    {
+        let os = order.as_slice();
+        let rlv = raw_level.as_slice();
+        if count < PAR_THRESHOLD {
+            let rn = renum.as_mut_slice();
+            let slv = scc_level.as_mut_slice();
+            for ns in 0..count {
+                let old_s = os[ns] as usize;
+                rn[old_s] = ns as% u32;
+                slv[ns] = rlv[old_s];
+            }
+        } else {
+            let rn_base = mem.slice_ptr_mut(renum.as_mut_slice()) as usize;
+            let slv_base = mem.slice_ptr_mut(scc_level.as_mut_slice()) as usize;
+            let ch = if count <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (count + MAX_CHUNKS - 1) / MAX_CHUNKS;
+            let chunks = (count + ch - 1) / ch;
+            thread.par_for(0, chunks, fn(c: usize) {
+                let l = c * ch;
+                let h = if count - l < ch then count else l + ch;
+                for ns in l..h {
+                    let old_s = os[ns] as usize;
+                    unsafe("order is a permutation of 0..count") {
+                        *((rn_base + old_s * 4) as *mut u32) = ns as% u32;
+                        *((slv_base + ns * 4) as *mut u32) = rlv[old_s];
+                    }
+                }
+            });
+        }
+    }
+
+    let mut scc_of = col.filled(n, 0u32);
+    {
+        let ci = comp_id.as_slice();
+        let rn = renum.as_slice();
+        if n < PAR_THRESHOLD {
+            let so = scc_of.as_mut_slice();
+            for u in 0..n {
+                so[u] = rn[ci[u] as usize];
+            }
+        } else {
+            thread.par_for_mut(scc_of.as_mut_slice(), fn(u: usize, dst: &mut u32) {
+                *dst = rn[ci[u] as usize];
+            });
+        }
+    }
+    let scc_nodes = sort.sort_perm(scc_of.as_slice());
+    let scc_sorted = perm.gather(scc_of.as_slice(), scc_nodes.as_slice());
+    let scc_runs = rle.encode(scc_sorted.as_slice());
+    debug.assert(scc_runs.len() == count, "scc_condense: scc count mismatch");
+    let rle.Runs.{ value: _, start: scc_start } = scc_runs;
+
+    let lv_runs = rle.encode(scc_level.as_slice());
+    let rle.Runs.{ value: _, start: level_start } = lv_runs;
+
+    let mut canon_pairs = col.filled(raw_to.len(), 0u64);
+    {
+        let rn = renum.as_slice();
+        let rl = raw_lo.as_slice();
+        let rt = raw_to.as_slice();
+        if count < PAR_THRESHOLD && raw_to.len() < PAR_THRESHOLD {
+            let cp_s = canon_pairs.as_mut_slice();
+            let mut k: usize = 0;
+            for old_a in 0..count {
+                let na = rn[old_a];
+                let ea = rl[old_a] as usize;
+                let eb = rl[old_a + 1] as usize;
+                for ei in ea..eb {
+                    let nb = rn[rt[ei] as usize];
+                    cp_s[k] = search.pair(na, nb);
+                    k = k + 1;
+                }
+            }
+        } else {
+            let cp_base = mem.slice_ptr_mut(canon_pairs.as_mut_slice()) as usize;
+            let ch = if count <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (count + MAX_CHUNKS - 1) / MAX_CHUNKS;
+            let chunks = (count + ch - 1) / ch;
+            thread.par_for(0, chunks, fn(c: usize) {
+                let l = c * ch;
+                let h = if count - l < ch then count else l + ch;
+                for old_a in l..h {
+                    let na = rn[old_a];
+                    let ea = rl[old_a] as usize;
+                    let eb = rl[old_a + 1] as usize;
+                    for ei in ea..eb {
+                        let nb = rn[rt[ei] as usize];
+                        unsafe("edge index ei uniquely maps to slot ei in canon_pairs") { *((cp_base + ei * 8) as *mut u64) = search.pair(na, nb); }
+                    }
+                }
+            });
+        }
+    }
+    let (dag_lo, dag_to) = pack_unique_csr(count, canon_pairs.as_slice());
+
+    let mut is_cycle = col.filled(count, false);
+    {
+        let st = scc_start.as_slice();
+        let sn = scc_nodes.as_slice();
+        let sl = self_loop.as_slice();
+        if count < PAR_THRESHOLD {
+            let ic = is_cycle.as_mut_slice();
+            for ns in 0..count {
+                let a = st[ns] as usize;
+                let b = st[ns + 1] as usize;
+                ic[ns] = (b - a > 1) || sl[sn[a] as usize];
+            }
+        } else {
+            thread.par_for_mut(is_cycle.as_mut_slice(), fn(ns: usize, dst: &mut bool) {
+                let a = st[ns] as usize;
+                let b = st[ns + 1] as usize;
+                *dst = (b - a > 1) || sl[sn[a] as usize];
+            });
+        }
+    }
+
+    return SccDag.{
+        scc_of: scc_of,
+        scc_start: scc_start,
+        scc_nodes: scc_nodes,
+        scc_level: scc_level,
+        is_cycle: is_cycle,
+        level_start: level_start,
+        dag_lo: dag_lo,
+        dag_to: dag_to,
+    };
+}

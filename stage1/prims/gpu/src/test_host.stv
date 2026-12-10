@@ -1,0 +1,45 @@
+// Host boundary (`prims.host`) smoke checks for clock, env, args, and filesystem wrappers.
+import host;
+import std.debug;
+import std.mem;
+
+test fn host_clock_env_and_missing_paths() {
+    let t0 = host.now_ns();
+    let t1 = host.now_ns();
+    debug.assert(t1 >= t0, "monotonic host clock");
+
+    let ac = host.arg_count();
+    let _ = ac;
+    debug.assert(host.arg(999_999).is_none(), "oob arg is None");
+    debug.assert(host.env_var("STAVE_PRIMS_HOST_UNLIKELY_ENV_VAR_XYZ").is_none(), "unset env is None");
+
+    let dot = host.kind(".");
+    debug.assert(dot.is_ok(), "cwd kind ok");
+    debug.assert(dot.unwrap().is_dir(), "cwd is directory");
+    let entries = host.read_dir(".");
+    debug.assert(entries.is_ok(), "read_dir cwd ok");
+
+    debug.assert(host.read_file("/__stave_nonexistent_prims_host_path__").is_err(), "missing read_file errors");
+}
+
+test fn host_temp_file_roundtrip() {
+    match host.kind("/tmp") {
+        Result.Err(_) => { return; }
+        Result.Ok(k) => {
+            if !k.is_dir() { return; }
+        }
+    }
+    let ts = host.now_ns();
+    let dir = f"/tmp/stave_prims_host_{ts}";
+    if host.create_dir_all(dir.as_str()).is_err() { return; }
+
+    let a = f"{dir}/a.txt";
+    let b = f"{dir}/b.txt";
+    debug.assert(host.write_file(a.as_str(), mem.str_bytes("hello host")).is_ok(), "write_file ok");
+    debug.assert(host.read_to_string(a.as_str()).unwrap().as_bytes().eq(mem.str_bytes("hello host")), "read_to_string matches");
+    debug.assert(host.write_file_atomic(a.as_str(), mem.str_bytes("updated"), 420).is_ok(), "atomic overwrite ok");
+    debug.assert(host.rename(a.as_str(), b.as_str()).is_ok(), "rename ok");
+    debug.assert(host.read_to_string(b.as_str()).unwrap().as_bytes().eq(mem.str_bytes("updated")), "renamed read matches");
+    debug.assert(host.remove_file(b.as_str()).is_ok(), "remove_file ok");
+    debug.assert(host.remove_dir(dir.as_str()).is_ok(), "remove_dir ok");
+}
