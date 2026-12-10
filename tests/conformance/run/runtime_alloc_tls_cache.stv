@@ -72,12 +72,12 @@ fn churn_thread(seed: u64) -> u64 {
             Option.None => { break; }
         }
     }
-    let mut tail = vec.Vec::<vec.Vec<u64>>.with_capacity(18);
+    let mut tail_list = vec.Vec::<vec.Vec<u64>>.with_capacity(18);
     for k in 0..18usize {
-        tail.push(build_vec(2, seed + (k as u64)));
+        tail_list.push(build_vec(2, seed + (k as u64)));
     }
     loop {
-        match tail.pop() {
+        match tail_list.pop() {
             Option.Some(v) => { sum = sum + verify_and_sum(&v); }
             Option.None => { break; }
         }

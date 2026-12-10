@@ -34,16 +34,16 @@ fn test_join_and_abs() {
     debug.assert(!path.is_absolute("./a"), "dot rel not abs");
     debug.assert(!path.is_absolute("../a"), "dotdot rel not abs");
 
-    debug.assert(path.join("", "").eq(""), "join empty empty");
-    debug.assert(path.join("", "b").eq("b"), "join empty b");
-    debug.assert(path.join("a", "").eq("a"), "join a empty");
-    debug.assert(path.join("/", "").eq("/"), "join root empty");
-    debug.assert(path.join("/", "b").eq("/b"), "join root b");
-    debug.assert(path.join("a", "b").eq("a/b"), "join a b");
-    debug.assert(path.join("a/", "b").eq("a/b"), "join trailing slash");
-    debug.assert(path.join("a//", "b").eq("a//b"), "join multi slash");
-    debug.assert(path.join("/a/b", "/c").eq("/c"), "join abs override");
-    debug.assert(path.join("a", "/").eq("/"), "join root override");
+    debug.assert(path.join("", "").as_str().eq(""), "join empty empty");
+    debug.assert(path.join("", "b").as_str().eq("b"), "join empty b");
+    debug.assert(path.join("a", "").as_str().eq("a"), "join a empty");
+    debug.assert(path.join("/", "").as_str().eq("/"), "join root empty");
+    debug.assert(path.join("/", "b").as_str().eq("/b"), "join root b");
+    debug.assert(path.join("a", "b").as_str().eq("a/b"), "join a b");
+    debug.assert(path.join("a/", "b").as_str().eq("a/b"), "join trailing slash");
+    debug.assert(path.join("a//", "b").as_str().eq("a//b"), "join multi slash");
+    debug.assert(path.join("/a/b", "/c").as_str().eq("/c"), "join abs override");
+    debug.assert(path.join("a", "/").as_str().eq("/"), "join root override");
 
     let mut dst = string.String.from_str("/var");
     path.join_into(&mut dst, "log");
@@ -57,29 +57,29 @@ fn test_join_and_abs() {
 }
 
 fn test_normalize() {
-    debug.assert(path.normalize("").eq(""), "norm empty");
-    debug.assert(path.normalize("/").eq("/"), "norm root");
-    debug.assert(path.normalize("///").eq("/"), "norm triple slash");
-    debug.assert(path.normalize("/.").eq("/"), "norm root dot");
-    debug.assert(path.normalize("/..").eq("/"), "norm root dotdot");
-    debug.assert(path.normalize("/a/../..").eq("/"), "norm root climb");
-    debug.assert(path.normalize("/a/../../b").eq("/b"), "norm root climb into b");
-    debug.assert(path.normalize("/a/b/..").eq("/a"), "norm abs pop");
-    debug.assert(path.normalize("/a/b/../").eq("/a"), "norm abs pop trailing");
-    debug.assert(path.normalize("/a/./b//c/").eq("/a/b/c"), "norm abs clean");
-    debug.assert(path.normalize(".").eq("."), "norm dot");
-    debug.assert(path.normalize("./").eq("."), "norm dot slash");
-    debug.assert(path.normalize("./.").eq("."), "norm dot dot");
-    debug.assert(path.normalize("./a").eq("a"), "norm dot a");
-    debug.assert(path.normalize("a/.").eq("a"), "norm a dot");
-    debug.assert(path.normalize("a/..").eq("."), "norm a dotdot");
-    debug.assert(path.normalize("..").eq(".."), "norm dotdot");
-    debug.assert(path.normalize("../").eq(".."), "norm dotdot slash");
-    debug.assert(path.normalize("../..").eq("../.."), "norm two dotdots");
-    debug.assert(path.normalize("a/../../b").eq("../b"), "norm rel climb");
-    debug.assert(path.normalize("a//b///c/").eq("a/b/c"), "norm rel slashes");
-    debug.assert(path.normalize("a/b/../../..").eq(".."), "norm rel extra dotdot");
-    debug.assert(path.normalize("héllo/./wörld/..").eq("héllo"), "norm utf8");
+    debug.assert(path.normalize("").as_str().eq(""), "norm empty");
+    debug.assert(path.normalize("/").as_str().eq("/"), "norm root");
+    debug.assert(path.normalize("///").as_str().eq("/"), "norm triple slash");
+    debug.assert(path.normalize("/.").as_str().eq("/"), "norm root dot");
+    debug.assert(path.normalize("/..").as_str().eq("/"), "norm root dotdot");
+    debug.assert(path.normalize("/a/../..").as_str().eq("/"), "norm root climb");
+    debug.assert(path.normalize("/a/../../b").as_str().eq("/b"), "norm root climb into b");
+    debug.assert(path.normalize("/a/b/..").as_str().eq("/a"), "norm abs pop");
+    debug.assert(path.normalize("/a/b/../").as_str().eq("/a"), "norm abs pop trailing");
+    debug.assert(path.normalize("/a/./b//c/").as_str().eq("/a/b/c"), "norm abs clean");
+    debug.assert(path.normalize(".").as_str().eq("."), "norm dot");
+    debug.assert(path.normalize("./").as_str().eq("."), "norm dot slash");
+    debug.assert(path.normalize("./.").as_str().eq("."), "norm dot dot");
+    debug.assert(path.normalize("./a").as_str().eq("a"), "norm dot a");
+    debug.assert(path.normalize("a/.").as_str().eq("a"), "norm a dot");
+    debug.assert(path.normalize("a/..").as_str().eq("."), "norm a dotdot");
+    debug.assert(path.normalize("..").as_str().eq(".."), "norm dotdot");
+    debug.assert(path.normalize("../").as_str().eq(".."), "norm dotdot slash");
+    debug.assert(path.normalize("../..").as_str().eq("../.."), "norm two dotdots");
+    debug.assert(path.normalize("a/../../b").as_str().eq("../b"), "norm rel climb");
+    debug.assert(path.normalize("a//b///c/").as_str().eq("a/b/c"), "norm rel slashes");
+    debug.assert(path.normalize("a/b/../../..").as_str().eq(".."), "norm rel extra dotdot");
+    debug.assert(path.normalize("héllo/./wörld/..").as_str().eq("héllo"), "norm utf8");
     io.print("normalize ok\n");
 }
 
@@ -145,24 +145,24 @@ fn test_extension_and_with_extension() {
     assert_opt_str(path.extension("a/b.txt/"), Option.Some("txt"), "ext trailing slash");
     assert_opt_str(path.extension("héllo/fïle.stv"), Option.Some("stv"), "ext utf8");
 
-    debug.assert(path.with_extension("", "txt").eq(""), "with_ext empty");
-    debug.assert(path.with_extension("/", "txt").eq("/"), "with_ext root");
-    debug.assert(path.with_extension(".", "txt").eq("."), "with_ext dot");
-    debug.assert(path.with_extension("..", "txt").eq(".."), "with_ext dotdot");
-    debug.assert(path.with_extension("a/..", "txt").eq("a/.."), "with_ext a/..");
-    debug.assert(path.with_extension("a/b", "txt").eq("a/b.txt"), "with_ext add");
-    debug.assert(path.with_extension("a/b/", "txt").eq("a/b.txt"), "with_ext slash");
-    debug.assert(path.with_extension("a/b.txt", "md").eq("a/b.md"), "with_ext replace");
-    debug.assert(path.with_extension("a/b.txt", "").eq("a/b"), "with_ext clear");
-    debug.assert(path.with_extension("archive.tar.gz", "xz").eq("archive.tar.xz"), "with_ext tar.gz");
-    debug.assert(path.with_extension("archive.tar.gz", "").eq("archive.tar"), "with_ext strip gz");
-    debug.assert(path.with_extension(".bashrc", "bak").eq(".bashrc.bak"), "with_ext dotfile");
-    debug.assert(path.with_extension(".bashrc", "").eq(".bashrc"), "with_ext dotfile clear");
-    debug.assert(path.with_extension(".tar.gz", "bz2").eq(".tar.bz2"), "with_ext .tar.gz");
-    debug.assert(path.with_extension(".tar.gz", "").eq(".tar"), "with_ext .tar.gz clear");
-    debug.assert(path.with_extension("file.", "txt").eq("file.txt"), "with_ext trailing dot");
-    debug.assert(path.with_extension("file.", "").eq("file"), "with_ext trailing dot clear");
-    debug.assert(path.with_extension("a.b/.", "c").eq("a.c"), "with_ext dot comp");
+    debug.assert(path.with_extension("", "txt").as_str().eq(""), "with_ext empty");
+    debug.assert(path.with_extension("/", "txt").as_str().eq("/"), "with_ext root");
+    debug.assert(path.with_extension(".", "txt").as_str().eq("."), "with_ext dot");
+    debug.assert(path.with_extension("..", "txt").as_str().eq(".."), "with_ext dotdot");
+    debug.assert(path.with_extension("a/..", "txt").as_str().eq("a/.."), "with_ext a/..");
+    debug.assert(path.with_extension("a/b", "txt").as_str().eq("a/b.txt"), "with_ext add");
+    debug.assert(path.with_extension("a/b/", "txt").as_str().eq("a/b.txt"), "with_ext slash");
+    debug.assert(path.with_extension("a/b.txt", "md").as_str().eq("a/b.md"), "with_ext replace");
+    debug.assert(path.with_extension("a/b.txt", "").as_str().eq("a/b"), "with_ext clear");
+    debug.assert(path.with_extension("archive.tar.gz", "xz").as_str().eq("archive.tar.xz"), "with_ext tar.gz");
+    debug.assert(path.with_extension("archive.tar.gz", "").as_str().eq("archive.tar"), "with_ext strip gz");
+    debug.assert(path.with_extension(".bashrc", "bak").as_str().eq(".bashrc.bak"), "with_ext dotfile");
+    debug.assert(path.with_extension(".bashrc", "").as_str().eq(".bashrc"), "with_ext dotfile clear");
+    debug.assert(path.with_extension(".tar.gz", "bz2").as_str().eq(".tar.bz2"), "with_ext .tar.gz");
+    debug.assert(path.with_extension(".tar.gz", "").as_str().eq(".tar"), "with_ext .tar.gz clear");
+    debug.assert(path.with_extension("file.", "txt").as_str().eq("file.txt"), "with_ext trailing dot");
+    debug.assert(path.with_extension("file.", "").as_str().eq("file"), "with_ext trailing dot clear");
+    debug.assert(path.with_extension("a.b/.", "c").as_str().eq("a.c"), "with_ext dot comp");
     io.print("extension ok\n");
 }
 
