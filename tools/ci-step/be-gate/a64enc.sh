@@ -10,8 +10,8 @@ rm -f "$D/gold.txt" "$D/report.txt"
 GOLD="$ROOT/tests/golden/a64/enc_scalar.txt"
 if [ ! -s "$GOLD" ]; then
   GOLD="$D/gold.txt"
-  if ! STAVE_A64ENC_GOLD="$GOLD" cargo test -q --locked -p stave-codegen-a64 --test enc_gold -- --ignored \
-    >"$D/gen.log" 2>&1 || [ ! -s "$GOLD" ]; then
+  if ! STAVE_A64ENC_GOLD="$GOLD" cargo test -q --locked -p stave-codegen-a64 --test enc_gold -- \
+    --ignored --exact write_scalar_goldens >"$D/gen.log" 2>&1 || [ ! -s "$GOLD" ]; then
     cat "$D/gen.log"
     echo "stage1-be-gate: a64enc: stage0 wrote no golden cases"
     fail=1

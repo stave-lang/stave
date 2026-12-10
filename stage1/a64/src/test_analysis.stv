@@ -5,6 +5,7 @@ import analysis;
 import profile;
 import roles;
 import be.blocks;
+import be.inplace;
 import be.layout;
 import ir.bytes;
 import ir.model;
@@ -24,22 +25,22 @@ fn load_ir(lines: &[&str]) -> model.Module {
     return ld.m;
 }
 
-fn run_fn(m: &model.Module, f: usize) -> analysis.Analysis {
+fn run_fn(m: &model.Module, release: bool, f: usize) -> analysis.Analysis {
     let l = layout.Layouts.compute(m);
     let mut walk = layout.MaskWalk.new();
     let tys = abi.classify_all(m, &l);
     let mut an = analysis.Analysis.new();
-    let r = an.run(m, &l, &mut walk, tys.as_slice(), f);
+    let r = an.run(m, &l, &mut walk, tys.as_slice(), release, f);
     debug.assert(r.is_ok(), "analysis run must succeed");
     return an;
 }
 
-fn run_fn_err(m: &model.Module, f: usize) -> profile.Fault {
+fn run_fn_err(m: &model.Module, release: bool, f: usize) -> profile.Fault {
     let l = layout.Layouts.compute(m);
     let mut walk = layout.MaskWalk.new();
     let tys = abi.classify_all(m, &l);
     let mut an = analysis.Analysis.new();
-    let r = an.run(m, &l, &mut walk, tys.as_slice(), f);
+    let r = an.run(m, &l, &mut walk, tys.as_slice(), release, f);
     debug.assert(r.is_err(), "analysis run expected fault");
     return r.err().unwrap();
 }
@@ -104,7 +105,7 @@ test fn rpo_loops_intervals_and_irreducible_fallback() {
         "}",
     ]);
 
-    let an0 = run_fn(&m, 0);
+    let an0 = run_fn(&m, false, 0);
     debug.assert(!an0.irreducible, "nested loop is reducible");
     debug.assert(an0.loop_hdr.len() == 2, "inner + outer loops discovered");
     let nr0 = an0.rpo.len() as% u32;
@@ -112,13 +113,16 @@ test fn rpo_loops_intervals_and_irreducible_fallback() {
     debug.assert(an0.start.as_slice()[1] == 0 && an0.end.as_slice()[1] >= b5_rpo, "preheader %1 lives through loop to exit");
     debug.assert(an0.end.as_slice()[1] < nr0, "exit RPO within nr");
     debug.assert(an0.vtmp_off == an0.x8_off, "non-vector scalar fn reserves no vtmp area");
+    // Explicit `release` flag activates release regalloc even when module header says debug.
+    let an0_rel = run_fn(&m, true, 0);
+    debug.assert(!an0_rel.saved.is_empty(), "release flag enables regalloc on debug-header IR");
 
-    let an1 = run_fn(&m, 1);
+    let an1 = run_fn(&m, false, 1);
     debug.assert(!an1.irreducible, "swap loop reducible");
     // b1 params %2 (index 0) and %3 (index 1) appear swapped on the backedge `br b1(%3, %2)`: two 8B temps = 16B scratch.
     debug.assert(an1.vtmp_off >= an1.scratch_off + 16, "parallel copy cycle reserves 16B scratch");
 
-    let an2 = run_fn(&m, 2);
+    let an2 = run_fn(&m, false, 2);
     debug.assert(an2.irreducible, "two-entry loop flagged irreducible");
     debug.assert(an2.loop_hdr.is_empty(), "irreducible CFG clears natural loops");
     let last_rpo = (an2.rpo.len() - 1) as% u32;
@@ -141,8 +145,9 @@ test fn frame_slots_in_place_reuse_and_ccall_vtmp_x8() {
         "type t9 mask 8 16",
         "type t10 tuple t9 t0",
         "type t11 ref mut t10",
+        "type t12 fntype t0 t0 t0 t0 t0 t0 t0 t0 -> t0",
         "fn @0 t.sink(t3)",
-        // Exercises slot alignment, ccall10 outgoing stack space, vtmp, x8_off, in_place, and free8/free_big reuse.
+        // Exercises slot alignment, ccall10 outgoing stack space, vtmp, x8_off, in_place, and free8 reuse.
         "fn @1 t.frame(t0, t3, t8) -> t3 {",
         "b0(%0: t0, %1: t3, %2: t8):",
         "  %3 = slot t4",
@@ -156,6 +161,7 @@ test fn frame_slots_in_place_reuse_and_ccall_vtmp_x8() {
         "  %10 = make t10 %9 %0",
         "  store () %5 %10",
         "  %11 = load t10 %5",
+        "  call () @2 %11",
         "  %12 = intrinsic.ccall10 t0 %2 1 2 3 4 5 6 7 8 9 10",
         "  %13 = vec.splat t5 1",
         "  %14 = make t6 %13 %0",
@@ -168,10 +174,25 @@ test fn frame_slots_in_place_reuse_and_ccall_vtmp_x8() {
         "  store () %4 %14",
         "  ret %6",
         "}",
+        "fn @2 t.sink_mask(t10)",
+        // Load immediately followed by `ret` qualifies for `in_place`.
+        "fn @3 t.ret_slot(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = slot t4",
+        "  store () %1 %0",
+        "  %2 = load t3 %1",
+        "  ret %2",
+        "}",
+        // `call.ind` with 8 declared params + trailing env word pushes 1 stack arg (aligned to 16).
+        "fn @4 t.callind(t12, t0) -> t0 {",
+        "b0(%0: t12, %1: t0):",
+        "  %2 = slot t4",
+        "  %3 = call.ind t0 %0 %1 %1 %1 %1 %1 %1 %1 %1",
+        "  ret %3",
+        "}",
     ]);
 
-    // First verify debug mode frame layout and in_place / free8 reuse.
-    let an = run_fn(&m, 1);
+    let an = run_fn(&m, false, 1);
     debug.assert(an.frame % 16 == 0 && an.frame > 0, "frame size is 16-byte aligned");
     // `ccall10` has (10 - 8) * 8 = 16 bytes outgoing args, so slot_base >= 16.
     debug.assert(an.home.as_slice()[3] >= 16, "slots sit above outgoing ccall10 arg area");
@@ -182,10 +203,15 @@ test fn frame_slots_in_place_reuse_and_ccall_vtmp_x8() {
     // Indirect aggregate return (`t3` Mem) -> homes_base >= x8_off + 8 rounded to 16.
     let min_home = abi.align_up32(an.x8_off + 8, 16);
     debug.assert(an.home.as_slice()[0] >= min_home, "homes sit above aligned x8_off + 8");
-    // %6 is loaded from immutable slot %3 -> in_place shares %3's slot home; %11 holds mask `t9` -> NOT in_place.
-    debug.assert(an.in_place.as_slice()[6] && an.home.as_slice()[6] == an.home.as_slice()[3], "mask-free aggregate load shares slot home");
-    debug.assert(!an.in_place.as_slice()[11], "mask-holding aggregate load must not share slot home");
-    // Dead 8B scalars (%0, %2, %7, %8) end in b0, so b1's 8B homes (%17, %18) recycle from free8!
+    // %19 is single-use load from %3 directly consumed by `call () @0 %19` -> in_place shares %3's slot home.
+    debug.assert(an.in_place.as_slice()[19] && an.home.as_slice()[19] == an.home.as_slice()[3], "mask-free load before call shares slot home");
+    // %6 spans across %7..%19 to `ret` in b1 -> ineligible for `in_place`.
+    debug.assert(!an.in_place.as_slice()[6], "non-adjacent aggregate load is not in_place");
+    // Verify `be.inplace` proposes %11 (`load` immediately before `call () @2 %11`), and A64 rejects it via `may_hold_mask`.
+    let ip_raw = inplace.in_place_loads(&m, 1);
+    debug.assert(ip_raw.as_slice()[11] == 5, "be.inplace proposes mask-holding load %11 from slot %5");
+    debug.assert(!an.in_place.as_slice()[11] && an.home.as_slice()[11] != an.home.as_slice()[5], "mask-holding load must not share slot home");
+    // Dead 8B scalars (%0, %2, %7, %8) end in b0, so b1's 8B homes (%17, %18) recycle from free8.
     let h0 = an.home.as_slice()[0];
     let h2 = an.home.as_slice()[2];
     let h7 = an.home.as_slice()[7];
@@ -195,6 +221,12 @@ test fn frame_slots_in_place_reuse_and_ccall_vtmp_x8() {
     let re17 = h17 == h0 || h17 == h2 || h17 == h7 || h17 == h8;
     let re18 = h18 == h0 || h18 == h2 || h18 == h7 || h18 == h8;
     debug.assert(re17 && re18 && h17 != h18, "free8 recycles dead 8B homes in later block");
+
+    let an_ret = run_fn(&m, false, 3);
+    debug.assert(an_ret.in_place.as_slice()[2] && an_ret.home.as_slice()[2] == an_ret.home.as_slice()[1], "load directly into ret shares slot home");
+
+    let an_ci = run_fn(&m, false, 4);
+    debug.assert(an_ci.home.as_slice()[2] >= 16, "call.ind trailing env word reserves 16B-aligned outgoing stack space");
 }
 
 test fn release_pools_clobbers_fusion_and_early_fallback() {
@@ -272,7 +304,10 @@ test fn release_pools_clobbers_fusion_and_early_fallback() {
         "}",
     ]);
 
-    let an1 = run_fn(&m, 1);
+    let an1_dbg = run_fn(&m, false, 1);
+    debug.assert(an1_dbg.saved.is_empty() && an1_dbg.fused.is_empty(), "debug run flag suppresses release passes on release-header IR");
+
+    let an1 = run_fn(&m, true, 1);
     debug.assert(!an1.saved.is_empty(), "release function allocates callee-saved regs");
     // %3 is GPR live across calls in b1 -> gets x19..x28 (`19..=28`).
     let r3 = an1.reg_of(3);
@@ -311,13 +346,13 @@ test fn release_pools_clobbers_fusion_and_early_fallback() {
         "  ret %8",
         "}",
     ]);
-    let an_vc = run_fn(&m_vec_clob, 0);
+    let an_vc = run_fn(&m_vec_clob, true, 0);
     // %2 is defined in b0 before `rem t1 %1 %1` and read in b1 -> live across float rem clobber -> NO_REG.
     debug.assert(an_vc.reg_of(2) == analysis.NO_REG, "vector live across float rem gets NO_REG (vec_saved == 0)");
     debug.assert(an_vc.fused.as_slice()[0] == analysis.NONE, "multi-use compare in b0 does not fuse with cbr");
 
     // Test high-pressure loop rotation fallback:
-    let an2 = run_fn(&m, 2);
+    let an2 = run_fn(&m, true, 2);
     debug.assert(an2.emit.as_slice().eq(blocks.order(&m, 2).as_slice()) && an2.emit.as_slice()[1] == 1, "spilled header values force non-rotated order fallback");
 }
 
@@ -332,7 +367,7 @@ test fn unsupported_vector_and_roles_symbols_layout() {
         "  ret %0",
         "}",
     ]);
-    let flt = run_fn_err(&m_bad, 0);
+    let flt = run_fn_err(&m_bad, false, 0);
     debug.assert(flt.kind == profile.FK_UNSUPPORTED && flt.func == 0, "256-bit vector rejected by analysis");
 
     // Roles with runtime.panic.trap + runtime.cpu.init bodies, strings, statics, and sites.
@@ -390,6 +425,14 @@ test fn unsupported_vector_and_roles_symbols_layout() {
     bytes.push_str(&mut role_txt, " ");
     roles.push_role(&m1, 999, &mut role_txt);
     debug.assert(role_txt.as_slice().eq(mem.str_bytes("fn.3 static.1 strings+3 fmod stack_table ?999")), "A64 role formatting");
+
+    let mut add_txt = vec.Vec::<u8>.new();
+    roles.push_reloc_role(&m1, r1.strings_sym, 0i64, &mut add_txt);
+    bytes.push_str(&mut add_txt, " ");
+    roles.push_reloc_role(&m1, r1.strings_sym, -5i64, &mut add_txt);
+    bytes.push_str(&mut add_txt, " ");
+    roles.push_reloc_role(&m1, r1.strings_sym, -9223372036854775807i64 - 1i64, &mut add_txt);
+    debug.assert(add_txt.as_slice().eq(mem.str_bytes("strings strings-5 strings-9223372036854775808")), "zero, negative, and i64::MIN reloc addends");
 
     // Bodiless trap / missing cpu.init leave trap_sym == NONE and cpu_init_sym == NONE.
     let m2 = load_ir(&[

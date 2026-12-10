@@ -94,7 +94,7 @@ impl Copy for SlotEntry {}
 
 struct BigSlot {
     size: u32,
-    align: u32,
+    al: u32,
     off: u32,
 }
 
@@ -304,7 +304,8 @@ impl Analysis {
         let d = if v < nv then self.def_rpo.as_slice()[v] else NONE;
         if d == NONE { return Result.Err(fault_at(profile.FK_MALFORMED, f, "use of value defined in no reachable block")); }
         let e = self.ext(rpo_i, d);
-        self.end.as_mut_slice()[v] = max_u32(self.end.as_slice()[v], e);
+        let prev_end = self.end.as_slice()[v];
+        self.end.as_mut_slice()[v] = max_u32(prev_end, e);
         return Result.Ok(());
     }
 
@@ -362,12 +363,15 @@ impl Analysis {
             for ti in tl..th {
                 let s = m.tgt_blk.as_slice()[ti] as usize;
                 if s < nb {
-                    self.pred_start.as_mut_slice()[s + 1] = self.pred_start.as_slice()[s + 1] + 1;
+                    let pc = self.pred_start.as_slice()[s + 1];
+                    self.pred_start.as_mut_slice()[s + 1] = pc + 1;
                 }
             }
         }
         for i in 0..nb {
-            self.pred_start.as_mut_slice()[i + 1] = self.pred_start.as_slice()[i + 1] + self.pred_start.as_slice()[i];
+            let pcur = self.pred_start.as_slice()[i + 1];
+            let pprev = self.pred_start.as_slice()[i];
+            self.pred_start.as_mut_slice()[i + 1] = pcur + pprev;
         }
         resize_fill(&mut self.preds, self.pred_start.as_slice()[nb] as usize, 0u32);
         self.work.clear();
@@ -437,7 +441,7 @@ impl Analysis {
                     return true;
                 }
                 let inner = self.block_loop.as_slice()[xr];
-                let mut from = x;
+                let mut frm = x;
                 if inner == NONE {
                     self.block_loop.as_mut_slice()[xr] = l;
                     end = max_u32(end, xr as% u32);
@@ -458,10 +462,10 @@ impl Analysis {
                     }
                     self.loop_parent.as_mut_slice()[top as usize] = l;
                     end = max_u32(end, self.loop_end.as_slice()[top as usize]);
-                    from = hdr;
+                    frm = hdr;
                 }
-                let s = self.pred_start.as_slice()[from] as usize;
-                let e = self.pred_start.as_slice()[from + 1] as usize;
+                let s = self.pred_start.as_slice()[frm] as usize;
+                let e = self.pred_start.as_slice()[frm + 1] as usize;
                 for k in s..e {
                     let p = self.preds.as_slice()[k];
                     if (p as usize) != h { self.work.push(p); }
@@ -523,7 +527,7 @@ impl Analysis {
                 abi.Ty.Sc(s) => {
                     self.kind.as_mut_slice()[v] = if s.is_fp() then Vk.Fpr(s) else Vk.Gpr(s);
                 }
-                abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, align: _ } => {
+                abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, al: _ } => {
                     self.kind.as_mut_slice()[v] = Vk.Mem(ty);
                 }
                 abi.Ty.Bad(code) => {
@@ -621,7 +625,7 @@ impl Analysis {
     fn home_class(&self, v: usize) -> (u32, u32) {
         return match self.kind.as_slice()[v] {
             Vk.Mem(t) => match t {
-                abi.Ty.Mem.{ size, align } => (abi.align_up32(size, 8), max_u32(align, 8)),
+                abi.Ty.Mem.{ size, al } => (abi.align_up32(size, 8), max_u32(al, 8)),
                 abi.Ty.Vec(vv) => if vv.size == 16 then (16u32, 16u32) else (8u32, 8u32),
                 _ => (16u32, 8u32),
             },
@@ -708,7 +712,7 @@ impl Analysis {
                     if !ok_l {
                         return Result.Err(fault_at(profile.FK_UNSUPPORTED, bd.f, "slot without a layout"));
                     }
-                    if lal > profile.MAX_AGG_ALIGN || lsz > profile.FRAME_MAX {
+                    if lal > abi.MAX_ALIGN || lsz > profile.FRAME_MAX {
                         return Result.Err(fault_at(profile.FK_UNSUPPORTED, bd.f, "slot too large or over-aligned"));
                     }
                     slots = align_up64(slots, lal);
@@ -727,7 +731,7 @@ impl Analysis {
         let mut ret_mem = false;
         if rt != NONE && (rt as usize) < tys.len() {
             ret_mem = match tys[rt as usize] {
-                abi.Ty.Mem.{ size: _, align: _ } => true,
+                abi.Ty.Mem.{ size: _, al: _ } => true,
                 _ => false,
             };
         }
@@ -749,12 +753,13 @@ impl Analysis {
             let s = ip.as_slice()[v];
             if s == blocks.NONE || (s as usize) >= nv { continue; }
             let is_agg = match self.kind.as_slice()[v] {
-                Vk.Mem(abi.Ty.Mem.{ size: _, align: _ }) => true,
+                Vk.Mem(abi.Ty.Mem.{ size: _, al: _ }) => true,
                 _ => false,
             };
             if is_agg && !walk.may_hold_mask(l, m, m.val_ty.as_slice()[vlo + v]) {
+                let shome = self.home.as_slice()[s as usize];
                 self.in_place.as_mut_slice()[v] = true;
-                self.home.as_mut_slice()[v] = self.home.as_slice()[s as usize];
+                self.home.as_mut_slice()[v] = shome;
             }
         }
         resize_fill(&mut self.bucket_start, nr + 1, 0u32);
@@ -763,13 +768,19 @@ impl Analysis {
             if self.kind.as_slice()[v].needs_home() && !self.in_place.as_slice()[v] {
                 let st = self.start.as_slice()[v] as usize;
                 let en = self.end.as_slice()[v] as usize;
-                self.bucket_start.as_mut_slice()[st + 1] = self.bucket_start.as_slice()[st + 1] + 1;
-                self.bucket_end.as_mut_slice()[en + 1] = self.bucket_end.as_slice()[en + 1] + 1;
+                let bc = self.bucket_start.as_slice()[st + 1];
+                self.bucket_start.as_mut_slice()[st + 1] = bc + 1;
+                let ec = self.bucket_end.as_slice()[en + 1];
+                self.bucket_end.as_mut_slice()[en + 1] = ec + 1;
             }
         }
         for i in 0..nr {
-            self.bucket_start.as_mut_slice()[i + 1] = self.bucket_start.as_slice()[i + 1] + self.bucket_start.as_slice()[i];
-            self.bucket_end.as_mut_slice()[i + 1] = self.bucket_end.as_slice()[i + 1] + self.bucket_end.as_slice()[i];
+            let bcur = self.bucket_start.as_slice()[i + 1];
+            let bprev = self.bucket_start.as_slice()[i];
+            self.bucket_start.as_mut_slice()[i + 1] = bcur + bprev;
+            let ecur = self.bucket_end.as_slice()[i + 1];
+            let eprev = self.bucket_end.as_slice()[i];
+            self.bucket_end.as_mut_slice()[i + 1] = ecur + eprev;
         }
         let total = self.bucket_start.as_slice()[nr] as usize;
         resize_fill(&mut self.order, total, 0u32);
@@ -818,7 +829,7 @@ impl Analysis {
                     while j > lo {
                         j = j - 1;
                         let bs_j = self.free_big.as_slice()[j];
-                        if bs_j.size == sz && bs_j.align == al {
+                        if bs_j.size == sz && bs_j.al == al {
                             found_j = j;
                             break;
                         }
@@ -842,7 +853,7 @@ impl Analysis {
                 if sz == 8 && al <= 8 {
                     self.free8.push(off);
                 } else if sz > 0 {
-                    self.free_big.push(BigSlot.{ size: sz, align: al, off: off });
+                    self.free_big.push(BigSlot.{ size: sz, al: al, off: off });
                 }
             }
         }
@@ -1056,6 +1067,7 @@ impl Analysis {
         l: &layout.Layouts,
         walk: &mut layout.MaskWalk,
         tys: &[abi.Ty],
+        release: bool,
         f: usize,
     ) -> Result<(), profile.Fault> {
         if f >= m.fns() || !m.has_body(f) {
@@ -1121,8 +1133,10 @@ impl Analysis {
                     if p >= nv {
                         return Result.Err(fault_at(profile.FK_MALFORMED, f, "block parameter out of range"));
                     }
-                    self.start.as_mut_slice()[p] = min_u32(self.start.as_slice()[p], iu);
-                    self.end.as_mut_slice()[p] = max_u32(self.end.as_slice()[p], ext);
+                    let ps = self.start.as_slice()[p];
+                    self.start.as_mut_slice()[p] = min_u32(ps, iu);
+                    let pe = self.end.as_slice()[p];
+                    self.end.as_mut_slice()[p] = max_u32(pe, ext);
                 }
             }
         }
@@ -1159,7 +1173,7 @@ impl Analysis {
         self.saved.clear();
         self.fused.clear();
         self.emit.clear();
-        if m.mode == model.MODE_RELEASE {
+        if release {
             self.reg_classes(m, &bd, tys);
             self.in_reg.clear();
             self.in_reg.reserve(nv);

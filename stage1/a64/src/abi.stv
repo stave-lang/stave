@@ -11,7 +11,7 @@ import std.vec;
 pub const NONE: u32 = model.NONE;
 
 pub const MAX_VALUE_SIZE: u64 = 0x7fff_ffff;
-pub const MAX_ALIGN: u64 = profile.MAX_AGG_ALIGN;
+pub const MAX_ALIGN: u64 = profile.MAX_AGG_ALIGN as u64;
 
 // Memory access sizes matching A64 instruction size encodings (1, 2, 4, 8 bytes).
 pub const MS_B: u8 = 0;
@@ -303,17 +303,7 @@ impl VTy {
 
     pub fn sc(self) -> Sc {
         return match self.kind {
-            LaneKind.Float(f) => {
-                if f == vtypes.F16 {
-                    Sc.F16
-                } else if f == vtypes.BF16 {
-                    Sc.BF16
-                } else if f == vtypes.F32 {
-                    Sc.F32
-                } else {
-                    Sc.F64
-                }
-            }
+            LaneKind.Float(f) => if f == vtypes.F16 then Sc.F16 else if f == vtypes.BF16 then Sc.BF16 else if f == vtypes.F32 then Sc.F32 else Sc.F64,
             _ => Sc.Int.{ bits: lane_bits(self.lane) as% u8, signed: self.signed() },
         };
     }
@@ -335,7 +325,7 @@ pub enum Ty {
     Vec(VTy),
     Mem {
         size: u32,
-        align: u32,
+        al: u32,
     },
     Bad(u8),
 }
@@ -348,7 +338,7 @@ impl Ty {
             Ty.Sc(s) => msize_bytes(s.msize_code()),
             Ty.Fat => 16,
             Ty.Vec(v) => v.size as u32,
-            Ty.Mem.{ size, align: _ } => size,
+            Ty.Mem.{ size, al: _ } => size,
             Ty.Bad(_) => 0,
         };
     }
@@ -365,7 +355,7 @@ impl Ty {
             (Ty.Sc(a), Ty.Sc(b)) => a.eq(b),
             (Ty.Fat, Ty.Fat) => true,
             (Ty.Vec(a), Ty.Vec(b)) => a.eq(b),
-            (Ty.Mem.{ size: s0, align: a0 }, Ty.Mem.{ size: s1, align: a1 }) => s0 == s1 && a0 == a1,
+            (Ty.Mem.{ size: s0, al: a0 }, Ty.Mem.{ size: s1, al: a1 }) => s0 == s1 && a0 == a1,
             (Ty.Bad(a), Ty.Bad(b)) => a == b,
             _ => false,
         };
@@ -428,15 +418,12 @@ pub fn classify(m: &model.Module, l: &layout.Layouts, t: u32) -> Ty {
     }
     if tag == types.TK_FN { return Ty.Fat; }
     if tag == types.TK_ARRAY || tag == types.TK_TUPLE || tag == types.TK_ADT {
-        let e = l.err(t);
-        if e == layout.E_NOT_MONOMORPHIC { return Ty.Bad(BAD_GENERIC); }
-        if e == layout.E_UNSIZED { return Ty.Bad(BAD_UNSIZED); }
-        if e != layout.E_OK { return Ty.Bad(BAD_NO_LAYOUT); }
+        if l.err(t) != layout.E_OK { return Ty.Bad(BAD_NO_LAYOUT); }
         let sz = l.size(t);
         let al = l.alignment(t);
         if sz > MAX_VALUE_SIZE || al > MAX_ALIGN { return Ty.Bad(BAD_AGG_LIMIT); }
         let clamped_al = if al == 0 then 1u64 else al;
-        return Ty.Mem.{ size: sz as% u32, align: clamped_al as% u32 };
+        return Ty.Mem.{ size: sz as% u32, al: clamped_al as% u32 };
     }
     if tag == types.TK_STR || tag == types.TK_SLICE { return Ty.Bad(BAD_UNSIZED); }
     if tag == types.TK_VECTOR || tag == types.TK_MASK { return classify_vec(m, t, tag); }
@@ -614,7 +601,7 @@ fn next_arg(st: &mut AbiCounters, t: Ty) -> Arg {
         }
         _ => {
             let by_ref = match t {
-                Ty.Mem.{ size: _, align: _ } => true,
+                Ty.Mem.{ size: _, al: _ } => true,
                 _ => false,
             };
             if st.ngrn < profile.NGRN_MAX {
