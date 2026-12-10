@@ -1,0 +1,2490 @@
+// Tests of the scalar and scalar-FP A64 instruction encoders against stage0's golden bytes and
+// exhaustive unit, property, and fixed-seed random checks.
+//
+// Golden case format (`STEPS => RESULT`), replayed by `golden` when `STAVE_A64ENC_GOLD` is set
+// (else `sample` runs):
+// - `STEPS`: ` ; `-separated steps; tokens within a step are space-separated. Control steps:
+//   `labels N`, `bind L<n>`, `long_branches`, `nops N`, `word HEX`, `line F L C`.
+//   Instruction steps match `asm.Asm` method names in `inst.stv`, with operands:
+//   `Width` `w|x`, `Fp` `s|d`, `MemSize` `b|h|w|x`, `VecSize` `s|d|q`, `Reg` `x0..x30|zr|sp`,
+//   `VReg` `v0..v31`, `Cond` `eq..nv`, `AddSub` `add|adds|sub|subs`,
+//   `Logic` `and|orr|eor|ands|bic|orn|eon|bics`, `Shift` `lsl|lsr|asr|ror`, `Ext` `b|h|w`,
+//   `IdxExt` `lsl|uxtw|sxtw|sxtx`, `FpBin`, `FpUn`, `FpFma`, `FcvtRound`, labels `L<n>` (indices
+//   >= `labels` count use a foreign buffer), symbols `s<n>`, addresses `off:REG:OFF`, `pre:REG:OFF`,
+//   `post:REG:OFF`, `idx:BASE:INDEX:EXT:0|1`, and floats (decimal or `0x...` IEEE-754 bits).
+// - `RESULT`: `!` + error text on step or `finish` failure; else lower-case hex bytes (`-` if
+//   empty), then ` r:OFF:KIND:SYM:ADDEND`, ` l:OFF:FILE:LINE:COL`, and ` f:HEX` (when nonzero).
+import asm;
+import inst;
+import ir.bytes;
+import obj.reloc;
+import std.debug;
+import std.env;
+import std.io;
+import std.mem;
+import std.num;
+import std.string;
+import std.vec;
+
+const WIDTHS: &str = "w x";
+const FPS: &str = "s d";
+const MEM_SIZES: &str = "b h w x";
+const VEC_SIZES: &str = "s d q";
+const CONDS: &str = "eq ne hs lo mi pl vs vc hi ls ge lt gt le al nv";
+const ADD_SUBS: &str = "add adds sub subs";
+const LOGICS: &str = "and orr eor ands bic orn eon bics";
+const SHIFTS: &str = "lsl lsr asr ror";
+const EXTS: &str = "b h w";
+const IDX_EXTS: &str = "lsl uxtw sxtw sxtx";
+const FP_BINS: &str = "mul div add sub max min maxnm minnm nmul";
+const FP_UNS: &str = "abs neg sqrt rintn rintp rintm rintz rinta rintx rinti";
+const FP_FMAS: &str = "madd msub nmadd nmsub";
+const FCVT_ROUNDS: &str = "ns nu as au ps pu ms mu zs zu";
+const REGS: &str = "x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 x15 x16 x17 x18 x19 x20 x21 x22 x23 x24 x25 x26 x27 x28 x29 x30 zr sp";
+
+pub const NONE: u32 = 0xffff_ffff;
+
+fn sample(t: &mut vec.Vec<u8>) {
+    sample_line(t, "mov x x0 x1 => e00301aa");
+    sample_line(t, "mov x x0 sp => e0030091");
+    sample_line(t, "mov x sp x29 => bf030091");
+    sample_line(t, "mov w x3 x4 => e303042a");
+    sample_line(t, "movz x x0 4660 0 => 804682d2");
+    sample_line(t, "movz x x1 4660 16 => 8146a2d2");
+    sample_line(t, "movk x x1 22136 48 => 01cfeaf2");
+    sample_line(t, "movn x x2 4660 0 => 82468292");
+    sample_line(t, "mov_imm x x0 0 => 000080d2");
+    sample_line(t, "mov_imm x x0 18446744073709551615 => 00008092");
+    sample_line(t, "mov_imm x x0 6148914691236517205 => e0f300b2");
+    sample_line(t, "mov_imm x x0 1311768467463790320 => 00de9bd28057b3f200cfcaf28046e2f2");
+    sample_line(t, "mov_imm w x0 4294967296 => !immediate 4294967296 not encodable in 32 bits");
+    sample_line(t, "addsub_imm add x x0 x1 4096 => 20044091");
+    sample_line(t, "addsub_imm add x x0 x1 4097 => !immediate 4097 not encodable in 12 bits");
+    sample_line(t, "add x sp sp x17 => ff63318b");
+    sample_line(t, "sub x x0 sp x17 => e06331cb");
+    sample_line(t, "logic_imm bic x x0 x1 255 => !invalid operands: bic/orn/eon/bics have no immediate form");
+    sample_line(t, "logic_imm and x x0 x1 255 => 201c4092");
+    sample_line(t, "logic_imm and x sp x1 0xfffffffffffffff0 => 3fec7c92");
+    sample_line(t, "mrs_tpidr_el0 x0 => 40d03bd5");
+    sample_line(t, "mrs_tpidr_el0 x16 => 50d03bd5");
+    sample_line(t, "msr_tpidr_el0 x0 => 40d01bd5");
+    sample_line(t, "ldar x x0 x1 => 20fcdfc8");
+    sample_line(t, "ldaxr w x0 x1 => 20fc5f88");
+    sample_line(t, "stlxr x x4 x5 x1 => 25fc04c8");
+    sample_line(t, "clrex => 5f3003d5");
+    sample_line(t, "nop ; ret => 1f2003d5c0035fd6");
+    sample_line(t, "svc 0 ; brk 1000 ; udf 0 => 010000d4007d20d400000000");
+    sample_line(t, "bl_sym s3 ; b_sym s3 ; addr_of_sym x0 s3 8 => 00000094000000140000009000000091 r:0:a64_branch26:3:0 r:4:a64_branch26:3:0 r:8:a64_adr_page21:3:8 r:12:a64_add_lo12:3:8");
+    sample_line(t, "adrp_sym x1 s3 0 ; ldr_lo12_sym x x2 x1 s3 0 => 01000090220040f9 r:0:a64_adr_page21:3:0 r:4:a64_ldst_lo12_3:3:0");
+    sample_line(t, "labels 1 ; bind L0 ; nop ; b L0 => 1f2003d5ffffff17");
+    sample_line(t, "labels 1 ; b L5 => !unknown label 5");
+    sample_line(t, "labels 1 ; bind L0 ; bind L0 => !label 0 bound twice");
+    sample_line(t, "labels 2 ; b L0 ; bind L1 => !label 0 never bound");
+    sample_line(t, "long_branches ; labels 1 ; b_cond eq L0 ; nops 2 ; bind L0 => 41000054030000141f2003d51f2003d5");
+    sample_line(t, "line 1 10 2 ; nop ; line 1 12 4 ; ret => 1f2003d5c0035fd6 l:0:1:10:2 l:4:1:12:4");
+    sample_line(t, "ldr x x1 pre:x1:8 => !invalid operands: writeback with the base as transfer register");
+    sample_line(t, "ldp x x0 x0 off:x1:0 => !invalid operands: ldp with the same register twice");
+    sample_line(t, "fmov_imm d v0 0.1 => !immediate 0 not encodable in 8 bits");
+    sample_line(t, "fmov_imm d v0 1.0 => 00106e1e");
+    sample_line(t, "fcvt d v0 d v1 => !invalid operands: fcvt needs different precisions");
+    sample_line(t, "sxt w x0 x1 w => !invalid operands: sxtw needs a 64-bit destination");
+    sample_line(t, "cset x x0 al => !invalid operands: cset needs a condition other than al/nv");
+}
+
+fn sample_line(t: &mut vec.Vec<u8>, l: &str) {
+    bytes.push_str(t, l);
+    t.push(10);
+}
+
+pub struct Span {
+    pub a: usize,
+    pub b: usize,
+}
+
+impl Copy for Span {}
+
+pub fn push_i64(buf: &mut vec.Vec<u8>, v: i64) {
+    if v < 0 {
+        buf.push(45);
+        bytes.push_u64(buf, 0u64 -% (v as% u64));
+    } else {
+        bytes.push_u64(buf, v as% u64);
+    }
+}
+
+pub fn push_hex_min(buf: &mut vec.Vec<u8>, v: u64) {
+    let digits: usize = if v == 0 then 1 else ((67 - (v.clz() as usize)) / 4);
+    bytes.push_hex(buf, v, digits);
+}
+
+pub fn index_in(t: &[u8], list: &str) -> u32 {
+    let w = mem.str_bytes(list);
+    let mut at: usize = 0;
+    let mut k: u32 = 0;
+    for i in 0..w.len() + 1 {
+        if i == w.len() || w[i] == 32 {
+            if (&w[at..i]).eq(t) { return k; }
+            k = k + 1;
+            at = i + 1;
+        }
+    }
+    return NONE;
+}
+
+pub fn split(s: &[u8], a: usize, b: usize, sep: u8, out: &mut vec.Vec<Span>) {
+    out.clear();
+    let mut at = a;
+    let mut i = a;
+    while i < b {
+        if sep != 0 && s[i] == sep {
+            out.push(Span.{ a: at, b: i });
+            at = i + 1;
+        } else if sep == 0 && i + 3 <= b && s[i] == 32 && s[i + 1] == 59 && s[i + 2] == 32 {
+            out.push(Span.{ a: at, b: i });
+            at = i + 3;
+            i = i + 2;
+        }
+        i = i + 1;
+    }
+    out.push(Span.{ a: at, b: b });
+}
+
+fn hex_nibble(c: u8) -> u8 {
+    if c >= 48 && c <= 57 { return c - 48; }
+    if c >= 97 && c <= 102 { return c - 87; }
+    if c >= 65 && c <= 70 { return c - 55; }
+    return 255u8;
+}
+
+fn parse_hex_u64(t: &[u8]) -> Option<u64> {
+    if t.len() == 0 || t.len() > 16 { return Option.None; }
+    let mut v: u64 = 0;
+    for i in 0..t.len() {
+        let d = hex_nibble(t[i]);
+        if d > 15 { return Option.None; }
+        v = (v << 4) | (d as u64);
+    }
+    return Option.Some(v);
+}
+
+fn parse_u64_tok(t: &[u8]) -> Option<u64> {
+    if t.len() == 0 { return Option.None; }
+    if t.len() > 2 && t[0] == 48 && t[1] == 120 {
+        return parse_hex_u64(&t[2..t.len()]);
+    }
+    let mut v: u64 = 0;
+    for i in 0..t.len() {
+        let c = t[i];
+        if c < 48 || c > 57 { return Option.None; }
+        let d = (c - 48) as u64;
+        if v > (0xffff_ffff_ffff_ffffu64 - d) / 10 { return Option.None; }
+        v = v * 10 + d;
+    }
+    return Option.Some(v);
+}
+
+fn parse_i64_tok(t: &[u8]) -> Option<i64> {
+    if t.len() == 0 { return Option.None; }
+    let neg = t[0] == 45;
+    let start: usize = if neg then 1 else 0;
+    if start == t.len() { return Option.None; }
+    if !neg && t.len() > 2 && t[0] == 48 && t[1] == 120 {
+        return match parse_hex_u64(&t[2..t.len()]) {
+            Option.Some(u) => if u <= 0x7fff_ffff_ffff_ffffu64 then Option.Some(u as% i64) else Option.None,
+            Option.None => Option.None,
+        };
+    }
+    let mut v: u64 = 0;
+    for i in start..t.len() {
+        let c = t[i];
+        if c < 48 || c > 57 { return Option.None; }
+        let d = (c - 48) as u64;
+        if v > (0x8000_0000_0000_0000u64 - d) / 10 { return Option.None; }
+        v = v * 10 + d;
+    }
+    if neg {
+        if v > 0x8000_0000_0000_0000u64 { return Option.None; }
+        return Option.Some((0u64 -% v) as% i64);
+    }
+    if v > 0x7fff_ffff_ffff_ffffu64 { return Option.None; }
+    return Option.Some(v as% i64);
+}
+
+pub view struct Parse {
+    pub s: &[u8],
+    pub toks: vec.Vec<Span>,
+    pub parts: vec.Vec<Span>,
+    pub labels: vec.Vec<asm.Label>,
+    pub foreign: vec.Vec<asm.Label>,
+    pub bad: bool,
+}
+
+impl Parse {
+    pub fn tok(&self, i: usize) -> Span {
+        if i >= self.toks.len() { return Span.{ a: 0, b: 0 }; }
+        return self.toks.as_slice()[i];
+    }
+
+    pub fn is(&self, i: usize, w: &str) -> bool {
+        let t = self.tok(i);
+        return (&self.s[t.a..t.b]).eq(mem.str_bytes(w));
+    }
+
+    pub fn pick(&mut self, i: usize, list: &str) -> u32 {
+        let t = self.tok(i);
+        return self.pick_span(t, list);
+    }
+
+    fn pick_span(&mut self, spn: Span, list: &str) -> u32 {
+        let k = index_in(&self.s[spn.a..spn.b], list);
+        if k == NONE {
+            self.bad = true;
+            return 0u32;
+        }
+        return k;
+    }
+
+    pub fn int_at(&mut self, a: usize, b: usize) -> i64 {
+        match parse_i64_tok(&self.s[a..b]) {
+            Option.Some(v) => { return v; }
+            Option.None => {
+                self.bad = true;
+                return 0;
+            }
+        }
+    }
+
+    pub fn int(&mut self, i: usize) -> i64 {
+        let t = self.tok(i);
+        return self.int_at(t.a, t.b);
+    }
+
+    pub fn u64_val(&mut self, i: usize) -> u64 {
+        let t = self.tok(i);
+        match parse_u64_tok(&self.s[t.a..t.b]) {
+            Option.Some(v) => { return v; }
+            Option.None => {
+                self.bad = true;
+                return 0u64;
+            }
+        }
+    }
+
+    pub fn uint(&mut self, i: usize, max: i64) -> u64 {
+        let v = self.int(i);
+        if v < 0 || v > max {
+            self.bad = true;
+            return 0u64;
+        }
+        return v as% u64;
+    }
+
+    pub fn u32_val(&mut self, i: usize) -> u32 {
+        return self.uint(i, 0xffff_ffff) as% u32;
+    }
+
+    pub fn u16_val(&mut self, i: usize) -> u16 {
+        return self.uint(i, 0xffff) as% u16;
+    }
+
+    fn reg_span(&mut self, spn: Span) -> asm.Reg {
+        let b = &self.s[spn.a..spn.b];
+        let k = index_in(b, REGS);
+        if k != NONE {
+            if k < 31 { return asm.Reg.xn(k as% u8); }
+            if k == 31 { return asm.ZR; }
+            return asm.SP;
+        }
+        if b.eq(mem.str_bytes("xzr")) || b.eq(mem.str_bytes("wzr")) { return asm.ZR; }
+        if b.eq(mem.str_bytes("wsp")) { return asm.SP; }
+        if b.eq(mem.str_bytes("fp")) { return asm.FP; }
+        if b.eq(mem.str_bytes("lr")) { return asm.LR; }
+        self.bad = true;
+        return asm.ZR;
+    }
+
+    pub fn reg(&mut self, i: usize) -> asm.Reg {
+        return self.reg_span(self.tok(i));
+    }
+
+    pub fn vreg(&mut self, i: usize) -> asm.VReg {
+        let t = self.tok(i);
+        if t.b - t.a < 2 || self.s[t.a] != 118 {
+            self.bad = true;
+            return asm.VReg.vn(0);
+        }
+        let n = self.int_at(t.a + 1, t.b);
+        if n < 0 || n > 31 {
+            self.bad = true;
+            return asm.VReg.vn(0);
+        }
+        return asm.VReg.vn(n as% u8);
+    }
+
+    pub fn width(&mut self, i: usize) -> asm.Width {
+        return if self.pick(i, WIDTHS) == 0 then asm.Width.W else asm.Width.X;
+    }
+
+    pub fn fp(&mut self, i: usize) -> asm.Fp {
+        return if self.pick(i, FPS) == 0 then asm.Fp.S else asm.Fp.D;
+    }
+
+    pub fn cond(&mut self, i: usize) -> asm.Cond {
+        return asm.Cond.of_code(self.pick(i, CONDS));
+    }
+
+    pub fn mem_size(&mut self, i: usize) -> inst.MemSize {
+        return match self.pick(i, MEM_SIZES) {
+            0 => inst.MemSize.B,
+            1 => inst.MemSize.H,
+            2 => inst.MemSize.W,
+            _ => inst.MemSize.X,
+        };
+    }
+
+    pub fn vec_size(&mut self, i: usize) -> inst.VecSize {
+        return match self.pick(i, VEC_SIZES) {
+            0 => inst.VecSize.S,
+            1 => inst.VecSize.D,
+            _ => inst.VecSize.Q,
+        };
+    }
+
+    fn add_sub(&mut self, i: usize) -> inst.AddSub {
+        return match self.pick(i, ADD_SUBS) {
+            0 => inst.AddSub.Add,
+            1 => inst.AddSub.Adds,
+            2 => inst.AddSub.Sub,
+            _ => inst.AddSub.Subs,
+        };
+    }
+
+    fn logic(&mut self, i: usize) -> inst.Logic {
+        return match self.pick(i, LOGICS) {
+            0 => inst.Logic.And,
+            1 => inst.Logic.Orr,
+            2 => inst.Logic.Eor,
+            3 => inst.Logic.Ands,
+            4 => inst.Logic.Bic,
+            5 => inst.Logic.Orn,
+            6 => inst.Logic.Eon,
+            _ => inst.Logic.Bics,
+        };
+    }
+
+    pub fn shift(&mut self, i: usize) -> inst.Shift {
+        return match self.pick(i, SHIFTS) {
+            0 => inst.Shift.Lsl,
+            1 => inst.Shift.Lsr,
+            2 => inst.Shift.Asr,
+            _ => inst.Shift.Ror,
+        };
+    }
+
+    fn ext(&mut self, i: usize) -> inst.Ext {
+        return match self.pick(i, EXTS) {
+            0 => inst.Ext.B,
+            1 => inst.Ext.H,
+            _ => inst.Ext.W,
+        };
+    }
+
+    fn idx_ext_span(&mut self, spn: Span) -> inst.IdxExt {
+        return match self.pick_span(spn, IDX_EXTS) {
+            0 => inst.IdxExt.Lsl,
+            1 => inst.IdxExt.Uxtw,
+            2 => inst.IdxExt.Sxtw,
+            _ => inst.IdxExt.Sxtx,
+        };
+    }
+
+    fn fp_bin(&mut self, i: usize) -> inst.FpBin {
+        return match self.pick(i, FP_BINS) {
+            0 => inst.FpBin.Mul,
+            1 => inst.FpBin.Div,
+            2 => inst.FpBin.Add,
+            3 => inst.FpBin.Sub,
+            4 => inst.FpBin.Max,
+            5 => inst.FpBin.Min,
+            6 => inst.FpBin.MaxNm,
+            7 => inst.FpBin.MinNm,
+            _ => inst.FpBin.Nmul,
+        };
+    }
+
+    fn fp_un(&mut self, i: usize) -> inst.FpUn {
+        return match self.pick(i, FP_UNS) {
+            0 => inst.FpUn.Abs,
+            1 => inst.FpUn.Neg,
+            2 => inst.FpUn.Sqrt,
+            3 => inst.FpUn.RintN,
+            4 => inst.FpUn.RintP,
+            5 => inst.FpUn.RintM,
+            6 => inst.FpUn.RintZ,
+            7 => inst.FpUn.RintA,
+            8 => inst.FpUn.RintX,
+            _ => inst.FpUn.RintI,
+        };
+    }
+
+    fn fp_fma(&mut self, i: usize) -> inst.FpFma {
+        return match self.pick(i, FP_FMAS) {
+            0 => inst.FpFma.Madd,
+            1 => inst.FpFma.Msub,
+            2 => inst.FpFma.Nmadd,
+            _ => inst.FpFma.Nmsub,
+        };
+    }
+
+    pub fn fcvt_round(&mut self, i: usize) -> inst.FcvtRound {
+        return match self.pick(i, FCVT_ROUNDS) {
+            0 => inst.FcvtRound.Ns,
+            1 => inst.FcvtRound.Nu,
+            2 => inst.FcvtRound.As,
+            3 => inst.FcvtRound.Au,
+            4 => inst.FcvtRound.Ps,
+            5 => inst.FcvtRound.Pu,
+            6 => inst.FcvtRound.Ms,
+            7 => inst.FcvtRound.Mu,
+            8 => inst.FcvtRound.Zs,
+            _ => inst.FcvtRound.Zu,
+        };
+    }
+
+    fn label_n(&mut self, n: u64) -> asm.Label {
+        if n < self.labels.len() as u64 { return self.labels.as_slice()[n as usize]; }
+        if n < self.foreign.len() as u64 { return self.foreign.as_slice()[n as usize]; }
+        self.bad = true;
+        return self.foreign.as_slice()[0];
+    }
+
+    pub fn label(&mut self, i: usize) -> asm.Label {
+        let t = self.tok(i);
+        if t.b - t.a < 2 || self.s[t.a] != 76 {
+            self.bad = true;
+            return self.foreign.as_slice()[0];
+        }
+        let n = self.int_at(t.a + 1, t.b);
+        if n < 0 {
+            self.bad = true;
+            return self.foreign.as_slice()[0];
+        }
+        return self.label_n(n as% u64);
+    }
+
+    pub fn sym(&mut self, i: usize) -> u32 {
+        let t = self.tok(i);
+        if t.b - t.a < 2 || self.s[t.a] != 115 {
+            self.bad = true;
+            return 0u32;
+        }
+        let n = self.int_at(t.a + 1, t.b);
+        if n < 0 || n > 0xffff_ffff { self.bad = true; }
+        return n as% u32;
+    }
+
+    fn part(&self, k: usize) -> Span {
+        let ps = self.parts.as_slice();
+        return if k < ps.len() then ps[k] else ps[0];
+    }
+
+    fn part_is(&self, k: usize, w: &str) -> bool {
+        let t = self.part(k);
+        return (&self.s[t.a..t.b]).eq(mem.str_bytes(w));
+    }
+
+    pub fn addr(&mut self, i: usize) -> inst.Addr {
+        let t = self.tok(i);
+        split(self.s, t.a, t.b, 58, &mut self.parts);
+        let n = self.parts.len();
+        if n == 3 && (self.part_is(0, "off") || self.part_is(0, "pre") || self.part_is(0, "post")) {
+            let rn = self.reg_span(self.part(1));
+            let p2 = self.part(2);
+            let off = self.int_at(p2.a, p2.b);
+            if self.part_is(0, "off") { return inst.Addr.Off(rn, off); }
+            if self.part_is(0, "pre") { return inst.Addr.Pre(rn, off); }
+            return inst.Addr.Post(rn, off);
+        }
+        if n == 5 && self.part_is(0, "idx") {
+            let base = self.reg_span(self.part(1));
+            let index = self.reg_span(self.part(2));
+            let ext = self.idx_ext_span(self.part(3));
+            let p4 = self.part(4);
+            let sc_b = &self.s[p4.a..p4.b];
+            let mut scaled = false;
+            if sc_b.eq(mem.str_bytes("1")) || sc_b.eq(mem.str_bytes("true")) {
+                scaled = true;
+            } else if !sc_b.eq(mem.str_bytes("0")) && !sc_b.eq(mem.str_bytes("false")) {
+                self.bad = true;
+            }
+            return inst.Addr.Idx.{ base: base, index: index, ext: ext, scaled: scaled };
+        }
+        self.bad = true;
+        return inst.Addr.Off(asm.SP, 0);
+    }
+
+    pub fn f64_val(&mut self, i: usize) -> f64 {
+        let t = self.tok(i);
+        let b = &self.s[t.a..t.b];
+        if b.len() > 2 && b[0] == 48 && b[1] == 120 {
+            match parse_hex_u64(&b[2..b.len()]) {
+                Option.Some(bits) => { return mem.f64_from_bits(bits); }
+                Option.None => {
+                    self.bad = true;
+                    return 0.0;
+                }
+            }
+        }
+        let mut tmp = vec.Vec::<u8>.with_capacity(b.len());
+        tmp.extend_from_slice(b);
+        match string.String.from_utf8(tmp) {
+            Result.Ok(s) => {
+                match num.parse_f64(s.as_str()) {
+                    Option.Some(v) => { return v; }
+                    Option.None => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+        self.bad = true;
+        return 0.0;
+    }
+}
+
+fn arity(p: &mut Parse, n: usize) {
+    if p.toks.len() != n { p.bad = true; }
+}
+
+pub trait Steps {
+    fn step(&self, a: &mut asm.Asm, p: &mut Parse) -> Option<Result<(), asm.EncError>>;
+}
+
+struct NoSteps {}
+
+impl Steps for NoSteps {
+    fn step(&self, a: &mut asm.Asm, p: &mut Parse) -> Option<Result<(), asm.EncError>> {
+        let _ = a;
+        let _ = p;
+        return Option.None;
+    }
+}
+
+pub fn step(a: &mut asm.Asm, p: &mut Parse) -> Result<(), asm.EncError> {
+    return step_with(a, p, &NoSteps.{});
+}
+
+fn step_with<S: Steps>(a: &mut asm.Asm, p: &mut Parse, ext: &S) -> Result<(), asm.EncError> {
+    if p.is(0, "labels") {
+        arity(p, 2);
+        let n = p.uint(1, 256);
+        for _ in 0..n {
+            let l = a.new_label();
+            p.labels.push(l);
+        }
+        return Result.Ok(());
+    }
+    if p.is(0, "bind") {
+        arity(p, 2);
+        return a.bind(p.label(1));
+    }
+    if p.is(0, "long_branches") {
+        arity(p, 1);
+        a.set_long_branches(true);
+        return Result.Ok(());
+    }
+    if p.is(0, "nops") {
+        arity(p, 2);
+        for _ in 0..p.uint(1, 1000000) {
+            a.nop();
+        }
+        return Result.Ok(());
+    }
+    if p.is(0, "word") {
+        arity(p, 2);
+        let t = p.tok(1);
+        let b = &p.s[t.a..t.b];
+        let mut slice = b;
+        if b.len() > 2 && b[0] == 48 && b[1] == 120 { slice = &b[2..b.len()]; }
+        match parse_hex_u64(slice) {
+            Option.Some(v) => {
+                if v > 0xffff_ffffu64 { p.bad = true; }
+                a.word(v as% u32);
+            }
+            Option.None => { p.bad = true; }
+        }
+        return Result.Ok(());
+    }
+    if p.is(0, "line") {
+        arity(p, 4);
+        a.line(p.u32_val(1), p.u32_val(2), p.u32_val(3));
+        return Result.Ok(());
+    }
+    if p.is(0, "movz") {
+        arity(p, 5);
+        return a.movz(p.width(1), p.reg(2), p.u64_val(3), p.u32_val(4));
+    }
+    if p.is(0, "movn") {
+        arity(p, 5);
+        return a.movn(p.width(1), p.reg(2), p.u64_val(3), p.u32_val(4));
+    }
+    if p.is(0, "movk") {
+        arity(p, 5);
+        return a.movk(p.width(1), p.reg(2), p.u64_val(3), p.u32_val(4));
+    }
+    if p.is(0, "mov_imm") {
+        arity(p, 4);
+        return a.mov_imm(p.width(1), p.reg(2), p.u64_val(3));
+    }
+    if p.is(0, "mov") {
+        arity(p, 4);
+        return a.mov(p.width(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "addsub_imm") {
+        arity(p, 6);
+        return a.addsub_imm(p.add_sub(1), p.width(2), p.reg(3), p.reg(4), p.u64_val(5));
+    }
+    if p.is(0, "addsub_reg") {
+        arity(p, 8);
+        return a.addsub_reg(p.add_sub(1), p.width(2), p.reg(3), p.reg(4), p.reg(5), p.shift(6), p.u32_val(7));
+    }
+    if p.is(0, "add") {
+        arity(p, 5);
+        return a.add(p.width(1), p.reg(2), p.reg(3), p.reg(4));
+    }
+    if p.is(0, "sub") {
+        arity(p, 5);
+        return a.sub(p.width(1), p.reg(2), p.reg(3), p.reg(4));
+    }
+    if p.is(0, "cmp") {
+        arity(p, 4);
+        return a.cmp(p.width(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "cmp_imm") {
+        arity(p, 4);
+        return a.cmp_imm(p.width(1), p.reg(2), p.u64_val(3));
+    }
+    if p.is(0, "cmn_imm") {
+        arity(p, 4);
+        return a.cmn_imm(p.width(1), p.reg(2), p.u64_val(3));
+    }
+    if p.is(0, "neg") {
+        arity(p, 4);
+        return a.neg(p.width(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "logic_reg") {
+        arity(p, 8);
+        return a.logic_reg(p.logic(1), p.width(2), p.reg(3), p.reg(4), p.reg(5), p.shift(6), p.u32_val(7));
+    }
+    if p.is(0, "logic_imm") {
+        arity(p, 6);
+        return a.logic_imm(p.logic(1), p.width(2), p.reg(3), p.reg(4), p.u64_val(5));
+    }
+    if p.is(0, "mvn") {
+        arity(p, 4);
+        return a.mvn(p.width(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "tst") {
+        arity(p, 4);
+        return a.tst(p.width(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "tst_imm") {
+        arity(p, 4);
+        return a.tst_imm(p.width(1), p.reg(2), p.u64_val(3));
+    }
+    if p.is(0, "shift_reg") {
+        arity(p, 6);
+        return a.shift_reg(p.shift(1), p.width(2), p.reg(3), p.reg(4), p.reg(5));
+    }
+    if p.is(0, "sbfm") {
+        arity(p, 6);
+        return a.sbfm(p.width(1), p.reg(2), p.reg(3), p.u32_val(4), p.u32_val(5));
+    }
+    if p.is(0, "ubfm") {
+        arity(p, 6);
+        return a.ubfm(p.width(1), p.reg(2), p.reg(3), p.u32_val(4), p.u32_val(5));
+    }
+    if p.is(0, "shift_imm") {
+        arity(p, 6);
+        return a.shift_imm(p.shift(1), p.width(2), p.reg(3), p.reg(4), p.u32_val(5));
+    }
+    if p.is(0, "sxt") {
+        arity(p, 5);
+        return a.sxt(p.width(1), p.reg(2), p.reg(3), p.ext(4));
+    }
+    if p.is(0, "uxt") {
+        arity(p, 4);
+        return a.uxt(p.reg(1), p.reg(2), p.ext(3));
+    }
+    if p.is(0, "madd") {
+        arity(p, 6);
+        return a.madd(p.width(1), p.reg(2), p.reg(3), p.reg(4), p.reg(5));
+    }
+    if p.is(0, "msub") {
+        arity(p, 6);
+        return a.msub(p.width(1), p.reg(2), p.reg(3), p.reg(4), p.reg(5));
+    }
+    if p.is(0, "mul") {
+        arity(p, 5);
+        return a.mul(p.width(1), p.reg(2), p.reg(3), p.reg(4));
+    }
+    if p.is(0, "smulh") {
+        arity(p, 4);
+        return a.smulh(p.reg(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "umulh") {
+        arity(p, 4);
+        return a.umulh(p.reg(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "smull") {
+        arity(p, 4);
+        return a.smull(p.reg(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "umull") {
+        arity(p, 4);
+        return a.umull(p.reg(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "udiv") {
+        arity(p, 5);
+        return a.udiv(p.width(1), p.reg(2), p.reg(3), p.reg(4));
+    }
+    if p.is(0, "sdiv") {
+        arity(p, 5);
+        return a.sdiv(p.width(1), p.reg(2), p.reg(3), p.reg(4));
+    }
+    if p.is(0, "csel") {
+        arity(p, 6);
+        return a.csel(p.width(1), p.reg(2), p.reg(3), p.reg(4), p.cond(5));
+    }
+    if p.is(0, "csinc") {
+        arity(p, 6);
+        return a.csinc(p.width(1), p.reg(2), p.reg(3), p.reg(4), p.cond(5));
+    }
+    if p.is(0, "csinv") {
+        arity(p, 6);
+        return a.csinv(p.width(1), p.reg(2), p.reg(3), p.reg(4), p.cond(5));
+    }
+    if p.is(0, "csneg") {
+        arity(p, 6);
+        return a.csneg(p.width(1), p.reg(2), p.reg(3), p.reg(4), p.cond(5));
+    }
+    if p.is(0, "cset") {
+        arity(p, 4);
+        return a.cset(p.width(1), p.reg(2), p.cond(3));
+    }
+    if p.is(0, "csetm") {
+        arity(p, 4);
+        return a.csetm(p.width(1), p.reg(2), p.cond(3));
+    }
+    if p.is(0, "ccmp") {
+        arity(p, 6);
+        return a.ccmp(p.width(1), p.reg(2), p.reg(3), p.u32_val(4), p.cond(5));
+    }
+    if p.is(0, "ccmp_imm") {
+        arity(p, 6);
+        return a.ccmp_imm(p.width(1), p.reg(2), p.u32_val(3), p.u32_val(4), p.cond(5));
+    }
+    if p.is(0, "ccmn") {
+        arity(p, 6);
+        return a.ccmn(p.width(1), p.reg(2), p.reg(3), p.u32_val(4), p.cond(5));
+    }
+    return step_branch_mem_fp(a, p, ext);
+}
+
+fn step_branch_mem_fp<S: Steps>(a: &mut asm.Asm, p: &mut Parse, ext: &S) -> Result<(), asm.EncError> {
+    if p.is(0, "b") {
+        arity(p, 2);
+        return a.b(p.label(1));
+    }
+    if p.is(0, "bl") {
+        arity(p, 2);
+        return a.bl(p.label(1));
+    }
+    if p.is(0, "b_cond") {
+        arity(p, 3);
+        return a.b_cond(p.cond(1), p.label(2));
+    }
+    if p.is(0, "cbz") {
+        arity(p, 4);
+        return a.cbz(p.width(1), p.reg(2), p.label(3));
+    }
+    if p.is(0, "cbnz") {
+        arity(p, 4);
+        return a.cbnz(p.width(1), p.reg(2), p.label(3));
+    }
+    if p.is(0, "tbz") {
+        arity(p, 4);
+        return a.tbz(p.reg(1), p.u32_val(2), p.label(3));
+    }
+    if p.is(0, "tbnz") {
+        arity(p, 4);
+        return a.tbnz(p.reg(1), p.u32_val(2), p.label(3));
+    }
+    if p.is(0, "bl_sym") {
+        arity(p, 2);
+        a.bl_sym(p.sym(1));
+        return Result.Ok(());
+    }
+    if p.is(0, "b_sym") {
+        arity(p, 2);
+        a.b_sym(p.sym(1));
+        return Result.Ok(());
+    }
+    if p.is(0, "br") {
+        arity(p, 2);
+        return a.br(p.reg(1));
+    }
+    if p.is(0, "blr") {
+        arity(p, 2);
+        return a.blr(p.reg(1));
+    }
+    if p.is(0, "ret") {
+        arity(p, 1);
+        a.ret();
+        return Result.Ok(());
+    }
+    if p.is(0, "ret_reg") {
+        arity(p, 2);
+        return a.ret_reg(p.reg(1));
+    }
+    if p.is(0, "adr") {
+        arity(p, 3);
+        return a.adr(p.reg(1), p.label(2));
+    }
+    if p.is(0, "adrp_sym") {
+        arity(p, 4);
+        return a.adrp_sym(p.reg(1), p.sym(2), p.int(3));
+    }
+    if p.is(0, "add_lo12_sym") {
+        arity(p, 5);
+        return a.add_lo12_sym(p.reg(1), p.reg(2), p.sym(3), p.int(4));
+    }
+    if p.is(0, "addr_of_sym") {
+        arity(p, 4);
+        return a.addr_of_sym(p.reg(1), p.sym(2), p.int(3));
+    }
+    if p.is(0, "ldr_lo12_sym") {
+        arity(p, 6);
+        return a.ldr_lo12_sym(p.mem_size(1), p.reg(2), p.reg(3), p.sym(4), p.int(5));
+    }
+    if p.is(0, "ldr") {
+        arity(p, 4);
+        return a.ldr(p.mem_size(1), p.reg(2), p.addr(3));
+    }
+    if p.is(0, "ldrs") {
+        arity(p, 5);
+        return a.ldrs(p.mem_size(1), p.width(2), p.reg(3), p.addr(4));
+    }
+    if p.is(0, "str") {
+        arity(p, 4);
+        return a.str(p.mem_size(1), p.reg(2), p.addr(3));
+    }
+    if p.is(0, "ldr_fp") {
+        arity(p, 4);
+        return a.ldr_fp(p.vec_size(1), p.vreg(2), p.addr(3));
+    }
+    if p.is(0, "str_fp") {
+        arity(p, 4);
+        return a.str_fp(p.vec_size(1), p.vreg(2), p.addr(3));
+    }
+    if p.is(0, "ldr_lit") {
+        arity(p, 4);
+        return a.ldr_lit(p.width(1), p.reg(2), p.label(3));
+    }
+    if p.is(0, "ldr_fp_lit") {
+        arity(p, 4);
+        return a.ldr_fp_lit(p.vec_size(1), p.vreg(2), p.label(3));
+    }
+    if p.is(0, "ldp") {
+        arity(p, 5);
+        return a.ldp(p.width(1), p.reg(2), p.reg(3), p.addr(4));
+    }
+    if p.is(0, "stp") {
+        arity(p, 5);
+        return a.stp(p.width(1), p.reg(2), p.reg(3), p.addr(4));
+    }
+    if p.is(0, "ldp_fp") {
+        arity(p, 5);
+        return a.ldp_fp(p.vec_size(1), p.vreg(2), p.vreg(3), p.addr(4));
+    }
+    if p.is(0, "stp_fp") {
+        arity(p, 5);
+        return a.stp_fp(p.vec_size(1), p.vreg(2), p.vreg(3), p.addr(4));
+    }
+    if p.is(0, "svc") {
+        arity(p, 2);
+        a.svc(p.u16_val(1));
+        return Result.Ok(());
+    }
+    if p.is(0, "brk") {
+        arity(p, 2);
+        a.brk(p.u16_val(1));
+        return Result.Ok(());
+    }
+    if p.is(0, "udf") {
+        arity(p, 2);
+        a.udf(p.u16_val(1));
+        return Result.Ok(());
+    }
+    if p.is(0, "nop") {
+        arity(p, 1);
+        a.nop();
+        return Result.Ok(());
+    }
+    if p.is(0, "mrs_tpidr_el0") {
+        arity(p, 2);
+        return a.mrs_tpidr_el0(p.reg(1));
+    }
+    if p.is(0, "msr_tpidr_el0") {
+        arity(p, 2);
+        return a.msr_tpidr_el0(p.reg(1));
+    }
+    if p.is(0, "ldar") {
+        arity(p, 4);
+        return a.ldar(p.width(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "ldaxr") {
+        arity(p, 4);
+        return a.ldaxr(p.width(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "stlxr") {
+        arity(p, 5);
+        return a.stlxr(p.width(1), p.reg(2), p.reg(3), p.reg(4));
+    }
+    if p.is(0, "clrex") {
+        arity(p, 1);
+        a.clrex();
+        return Result.Ok(());
+    }
+    if p.is(0, "fmov") {
+        arity(p, 4);
+        a.fmov(p.fp(1), p.vreg(2), p.vreg(3));
+        return Result.Ok(());
+    }
+    if p.is(0, "fmov_to_gpr") {
+        arity(p, 4);
+        return a.fmov_to_gpr(p.fp(1), p.reg(2), p.vreg(3));
+    }
+    if p.is(0, "fmov_from_gpr") {
+        arity(p, 4);
+        return a.fmov_from_gpr(p.fp(1), p.vreg(2), p.reg(3));
+    }
+    if p.is(0, "fmov_imm") {
+        arity(p, 4);
+        return a.fmov_imm(p.fp(1), p.vreg(2), p.f64_val(3));
+    }
+    if p.is(0, "fp_bin") {
+        arity(p, 6);
+        a.fp_bin(p.fp_bin(1), p.fp(2), p.vreg(3), p.vreg(4), p.vreg(5));
+        return Result.Ok(());
+    }
+    if p.is(0, "fp_un") {
+        arity(p, 5);
+        a.fp_un(p.fp_un(1), p.fp(2), p.vreg(3), p.vreg(4));
+        return Result.Ok(());
+    }
+    if p.is(0, "fcvt") {
+        arity(p, 5);
+        return a.fcvt(p.fp(1), p.vreg(2), p.fp(3), p.vreg(4));
+    }
+    if p.is(0, "fcvt_to_f16") {
+        arity(p, 4);
+        a.fcvt_to_f16(p.vreg(1), p.fp(2), p.vreg(3));
+        return Result.Ok(());
+    }
+    if p.is(0, "fcvt_from_f16") {
+        arity(p, 4);
+        a.fcvt_from_f16(p.fp(1), p.vreg(2), p.vreg(3));
+        return Result.Ok(());
+    }
+    if p.is(0, "fcmp") {
+        arity(p, 4);
+        a.fcmp(p.fp(1), p.vreg(2), p.vreg(3));
+        return Result.Ok(());
+    }
+    if p.is(0, "fcmp_zero") {
+        arity(p, 3);
+        a.fcmp_zero(p.fp(1), p.vreg(2));
+        return Result.Ok(());
+    }
+    if p.is(0, "fcmpe") {
+        arity(p, 4);
+        a.fcmpe(p.fp(1), p.vreg(2), p.vreg(3));
+        return Result.Ok(());
+    }
+    if p.is(0, "fcsel") {
+        arity(p, 6);
+        a.fcsel(p.fp(1), p.vreg(2), p.vreg(3), p.vreg(4), p.cond(5));
+        return Result.Ok(());
+    }
+    if p.is(0, "fma") {
+        arity(p, 7);
+        a.fma(p.fp_fma(1), p.fp(2), p.vreg(3), p.vreg(4), p.vreg(5), p.vreg(6));
+        return Result.Ok(());
+    }
+    if p.is(0, "scvtf") {
+        arity(p, 5);
+        return a.scvtf(p.fp(1), p.vreg(2), p.width(3), p.reg(4));
+    }
+    if p.is(0, "ucvtf") {
+        arity(p, 5);
+        return a.ucvtf(p.fp(1), p.vreg(2), p.width(3), p.reg(4));
+    }
+    if p.is(0, "fcvt_int") {
+        arity(p, 6);
+        return a.fcvt_int(p.fcvt_round(1), p.width(2), p.reg(3), p.fp(4), p.vreg(5));
+    }
+    if p.is(0, "fcvtzs") {
+        arity(p, 5);
+        return a.fcvtzs(p.width(1), p.reg(2), p.fp(3), p.vreg(4));
+    }
+    if p.is(0, "fcvtzu") {
+        arity(p, 5);
+        return a.fcvtzu(p.width(1), p.reg(2), p.fp(3), p.vreg(4));
+    }
+    if p.is(0, "rbit") {
+        arity(p, 4);
+        return a.rbit(p.width(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "clz") {
+        arity(p, 4);
+        return a.clz(p.width(1), p.reg(2), p.reg(3));
+    }
+    if p.is(0, "cnt_8b") {
+        arity(p, 3);
+        a.cnt_8b(p.vreg(1), p.vreg(2));
+        return Result.Ok(());
+    }
+    if p.is(0, "addv_8b") {
+        arity(p, 3);
+        a.addv_8b(p.vreg(1), p.vreg(2));
+        return Result.Ok(());
+    }
+    match ext.step(a, p) {
+        Option.Some(r) => { return r; }
+        Option.None => {}
+    }
+    p.bad = true;
+    return Result.Ok(());
+}
+
+fn run_case<S: Steps>(s: &[u8], a: usize, b: usize, out: &mut vec.Vec<u8>, ext: &S) {
+    let mut other = asm.Asm.new();
+    let mut p = Parse.{ s: s, toks: vec.Vec::<Span>.new(), parts: vec.Vec::<Span>.new(), labels: vec.Vec::<asm.Label>.new(), foreign: vec.Vec::<asm.Label>.new(), bad: false };
+    for _k in 0..64u32 {
+        let l = other.new_label();
+        p.foreign.push(l);
+    }
+    let mut steps = vec.Vec::<Span>.new();
+    split(s, a, b, 0, &mut steps);
+    let mut asmb = asm.Asm.new();
+    for k in 0..steps.len() {
+        let st = steps.as_slice()[k];
+        split(s, st.a, st.b, 32, &mut p.toks);
+        let r = step_with(&mut asmb, &mut p, ext);
+        if p.bad {
+            bytes.push_str(out, "?malformed step");
+            return;
+        }
+        match r {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                out.push(33);
+                asm.push_error(out, &e);
+                return;
+            }
+        }
+    }
+    let feats = asmb.features();
+    match asmb.finish() {
+        Result.Err(e) => {
+            out.push(33);
+            asm.push_error(out, &e);
+        }
+        Result.Ok(fc) => {
+            let code = fc.code.as_slice();
+            if code.len() == 0 { out.push(45); }
+            for i in 0..code.len() {
+                bytes.push_hex(out, code[i] as u64, 2);
+            }
+            let rs = fc.relocs.as_slice();
+            for i in 0..rs.len() {
+                let r = rs[i];
+                bytes.push_str(out, " r:");
+                bytes.push_u32(out, r.offset);
+                out.push(58);
+                match r.kind {
+                    asm.RelocKind.Abs64 => { bytes.push_str(out, "abs64"); }
+                    asm.RelocKind.Abs64Body => { bytes.push_str(out, "abs64_body"); }
+                    asm.RelocKind.A64Branch26 => { bytes.push_str(out, "a64_branch26"); }
+                    asm.RelocKind.A64AdrPage21 => { bytes.push_str(out, "a64_adr_page21"); }
+                    asm.RelocKind.A64AddLo12 => { bytes.push_str(out, "a64_add_lo12"); }
+                    asm.RelocKind.A64LdstLo12(sh) => {
+                        bytes.push_str(out, "a64_ldst_lo12_");
+                        bytes.push_u32(out, sh as u32);
+                    }
+                }
+                out.push(58);
+                bytes.push_u32(out, r.sym);
+                out.push(58);
+                push_i64(out, r.addend);
+            }
+            let ls = fc.lines.as_slice();
+            for i in 0..ls.len() {
+                let l = ls[i];
+                bytes.push_str(out, " l:");
+                bytes.push_u32(out, l.offset);
+                out.push(58);
+                bytes.push_u32(out, l.file);
+                out.push(58);
+                bytes.push_u32(out, l.line);
+                out.push(58);
+                bytes.push_u32(out, l.column);
+            }
+            if feats != 0 {
+                bytes.push_str(out, " f:");
+                push_hex_min(out, feats);
+            }
+        }
+    }
+}
+
+pub fn case_key(s: &[u8], a: usize, b: usize, key: &mut vec.Vec<u8>) {
+    key.clear();
+    let mut steps = vec.Vec::<Span>.new();
+    split(s, a, b, 0, &mut steps);
+    let mut lb = false;
+    for k in 0..steps.len() {
+        let st = steps.as_slice()[k];
+        let mut e = st.a;
+        while e < st.b && s[e] != 32 {
+            e = e + 1;
+        }
+        let w = &s[st.a..e];
+        if w.eq(mem.str_bytes("long_branches")) {
+            lb = true;
+        } else if !w.eq(mem.str_bytes("labels")) && !w.eq(mem.str_bytes("bind")) {
+            if lb { bytes.push_str(key, "lb:"); }
+            key.extend_from_slice(w);
+            return;
+        }
+    }
+    bytes.push_str(key, "-");
+}
+
+pub struct Tally {
+    pub names: vec.Vec<u8>,
+    pub ends: vec.Vec<usize>,
+    pub n: vec.Vec<u32>,
+    pub eq: vec.Vec<u32>,
+}
+
+impl Tally {
+    pub fn add(&mut self, key: &[u8], same: bool) {
+        let mut at: usize = 0;
+        let mut found = self.ends.len();
+        for i in 0..self.ends.len() {
+            let e = self.ends.as_slice()[i];
+            if (&self.names.as_slice()[at..e]).eq(key) {
+                found = i;
+                break;
+            }
+            at = e;
+        }
+        if found == self.ends.len() {
+            self.names.extend_from_slice(key);
+            let e = self.names.len();
+            self.ends.push(e);
+            self.n.push(0);
+            self.eq.push(0);
+        }
+        let c = self.n.as_slice()[found];
+        self.n.as_mut_slice()[found] = c + 1;
+        if same {
+            let q = self.eq.as_slice()[found];
+            self.eq.as_mut_slice()[found] = q + 1;
+        }
+    }
+}
+
+fn compare<S: Steps>(text: &[u8], report: &mut vec.Vec<u8>, ext: &S) -> (u32, u32) {
+    let mut diffs = vec.Vec::<u8>.new();
+    let mut tally = Tally.{ names: vec.Vec::<u8>.new(), ends: vec.Vec::<usize>.new(), n: vec.Vec::<u32>.new(), eq: vec.Vec::<u32>.new() };
+    let mut got = vec.Vec::<u8>.new();
+    let mut key = vec.Vec::<u8>.new();
+    let mut n: u32 = 0;
+    let mut same: u32 = 0;
+    let mut at: usize = 0;
+    while at < text.len() {
+        let mut e = at;
+        while e < text.len() && text[e] != 10 {
+            e = e + 1;
+        }
+        let mut m = at;
+        while m + 4 <= e && !(text[m] == 32 && text[m + 1] == 61 && text[m + 2] == 62 && text[m + 3] == 32) {
+            m = m + 1;
+        }
+        if e > at {
+            got.clear();
+            if m + 4 > e {
+                bytes.push_str(&mut got, "?no result");
+            } else {
+                run_case(text, at, m, &mut got, ext);
+            }
+            let ok = m + 4 <= e && got.as_slice().eq(&text[m + 4..e]);
+            n = n + 1;
+            if ok { same = same + 1; }
+            if !ok {
+                bytes.push_str(&mut diffs, "diff ");
+                diffs.extend_from_slice(&text[at..e]);
+                bytes.push_str(&mut diffs, "\ngot ");
+                diffs.extend_from_slice(got.as_slice());
+                diffs.push(10);
+            }
+            case_key(text, at, if m + 4 > e then e else m, &mut key);
+            tally.add(key.as_slice(), ok);
+        }
+        at = e + 1;
+    }
+    bytes.push_str(report, "compared ");
+    bytes.push_u32(report, n);
+    bytes.push_str(report, " equal ");
+    bytes.push_u32(report, same);
+    report.push(10);
+    let mut k0: usize = 0;
+    for i in 0..tally.ends.len() {
+        let e = tally.ends.as_slice()[i];
+        bytes.push_str(report, "fn ");
+        report.extend_from_slice(&tally.names.as_slice()[k0..e]);
+        report.push(32);
+        bytes.push_u32(report, tally.n.as_slice()[i]);
+        report.push(32);
+        bytes.push_u32(report, tally.eq.as_slice()[i]);
+        report.push(10);
+        k0 = e;
+    }
+    report.extend_from_slice(diffs.as_slice());
+    return (n, same);
+}
+
+pub fn play<S: Steps>(ext: &S, gold: &str, out: &str, sample: vec.Vec<u8>) {
+    let mut report = vec.Vec::<u8>.new();
+    let mut text = sample;
+    match env.var(gold) {
+        Option.Some(path) => {
+            match io.read_file(path.as_str()) {
+                Result.Ok(t) => { text = t; }
+                Result.Err(_) => { debug.assert(false, "the golden file is not readable"); }
+            }
+        }
+        Option.None => {}
+    }
+    let (n, same) = compare(text.as_slice(), &mut report, ext);
+    match env.var(out) {
+        Option.Some(path) => {
+            match io.write_file(path.as_str(), report.as_slice()) {
+                Result.Ok(_) => {}
+                Result.Err(_) => { debug.assert(false, "cannot write the report"); }
+            }
+        }
+        Option.None => {}
+    }
+    if n != same {
+        let _ = io.write_all(1, report.as_slice());
+    }
+    debug.assert(n > 0 && n == same, "encodings differ from stage0's");
+}
+
+test fn golden() {
+    let mut text = vec.Vec::<u8>.new();
+    sample(&mut text);
+    play(&NoSteps.{}, "STAVE_A64ENC_GOLD", "STAVE_A64ENC_OUT", text);
+}
+
+struct ClrexStep {}
+
+impl Steps for ClrexStep {
+    fn step(&self, a: &mut asm.Asm, p: &mut Parse) -> Option<Result<(), asm.EncError>> {
+        if p.is(0, "clrex2") {
+            arity(p, 1);
+            a.clrex();
+            a.clrex();
+            return Option.Some(Result.Ok(()));
+        }
+        return Option.None;
+    }
+}
+
+test fn compare_counts_every_difference() {
+    let mut t = vec.Vec::<u8>.new();
+    sample_line(&mut t, "ret => c0035fd6");
+    sample_line(&mut t, "movz x x0 1 8 ; ret => !invalid operands: move-wide shift must be 0, 16 (W) or 0..=48 step 16 (X)");
+    sample_line(&mut t, "clrex2 ; ret => 5f3003d55f3003d5c0035fd6");
+    sample_line(&mut t, "clrex2 => 5f3003d5");
+    sample_line(&mut t, "ret => c0035fd6 f:1");
+    sample_line(&mut t, "ret ; ret => c0035fd6");
+    sample_line(&mut t, "ret ; bogus => c0035fd6");
+    sample_line(&mut t, "movz x x0 1 8 ; ret => c0035fd6");
+    sample_line(&mut t, "movz x x0 1 8 ; ret => !invalid operands: wrong message");
+    sample_line(&mut t, "ret");
+    let mut report = vec.Vec::<u8>.new();
+    let (n, same) = compare(t.as_slice(), &mut report, &ClrexStep.{});
+    debug.assert(n == 10 && same == 3, "extension step runs and every difference counts");
+    let mut plain = vec.Vec::<u8>.new();
+    let (n2, same2) = compare(t.as_slice(), &mut plain, &NoSteps.{});
+    debug.assert(n2 == 10 && same2 == 2, "without extension step word is malformed");
+}
+
+// ---- helpers for word inspection ----
+
+fn x(n: u8) -> asm.Reg {
+    return asm.Reg.x(n).unwrap();
+}
+
+fn vr(n: u8) -> asm.VReg {
+    return asm.VReg.new(n).unwrap();
+}
+
+fn rd32(b: &[u8], at: usize) -> u32 {
+    return reloc.rd32(b, at);
+}
+
+fn enc_words(a: asm.Asm) -> vec.Vec<u32> {
+    let fc = a.finish().unwrap();
+    let code = fc.code.as_slice();
+    let n = code.len() / 4;
+    let mut ws = vec.Vec::<u32>.with_capacity(n);
+    for i in 0..n {
+        ws.push(rd32(code, 4 * i));
+    }
+    return ws;
+}
+
+fn sx(v: u32, bits: u32) -> i64 {
+    let sh = (64 - bits) as i64;
+    return ((v as i64) << sh) >> sh;
+}
+
+fn rejected(r: Result<(), asm.EncError>) -> u32 {
+    return if r.is_err() then 1u32 else 0u32;
+}
+
+fn enc_err_is(r: Result<(), asm.EncError>, want: &str) -> bool {
+    match r {
+        Result.Ok(_) => { return false; }
+        Result.Err(e) => {
+            let mut b = vec.Vec::<u8>.new();
+            asm.push_error(&mut b, &e);
+            return b.as_slice().eq(mem.str_bytes(want));
+        }
+    }
+}
+
+// Simulates `movz`/`movn`/`movk`/`orr #bitmask` sequence on one register.
+fn simulate_mov_imm(ws: &[u32], bits: u32) -> u64 {
+    let mut val: u64 = 0;
+    for i in 0..ws.len() {
+        let w = ws[i];
+        let opc = (w >> 29) & 3;
+        if ((w >> 23) & 0x3f) == 0x25 {
+            let hw = ((w >> 21) & 3) as u64;
+            let imm = ((w >> 5) & 0xffff) as u64;
+            let shifted = imm << (16 * hw);
+            if opc == 0 {
+                val = ~shifted;
+            } else if opc == 2 {
+                val = shifted;
+            } else {
+                val = (val & ~(0xffffu64 << (16 * hw))) | shifted;
+            }
+        } else {
+            debug.assert(((w >> 23) & 0x3f) == 0x24, "orr immediate encoding");
+            val = asm.decode_logical((w >> 22) & 1, (w >> 16) & 0x3f, (w >> 10) & 0x3f, bits).unwrap();
+        }
+    }
+    return if bits == 32 then val & 0xffff_ffff else val;
+}
+
+struct Rng {
+    s: u64,
+}
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.s = self.s ^ (self.s << 13);
+        self.s = self.s ^ (self.s >> 7);
+        self.s = self.s ^ (self.s << 17);
+        return self.s;
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        return self.next() % n;
+    }
+
+    fn reg(&mut self) -> asm.Reg {
+        return x((self.below(31)) as% u8);
+    }
+
+    fn reg_or_sp(&mut self) -> asm.Reg {
+        return if self.below(6) == 0 then asm.SP else self.reg();
+    }
+
+    fn width(&mut self) -> asm.Width {
+        return if self.below(2) == 0 then asm.Width.W else asm.Width.X;
+    }
+}
+
+fn rand_bitmask(r: &mut Rng, bits: u32) -> u64 {
+    let esizes = [2u32, 4, 8, 16, 32, 64];
+    let n_es: u64 = if bits == 32 then 5 else 6;
+    let es = esizes[r.below(n_es) as usize];
+    let ones = (1 + r.below((es - 1) as u64)) as% u32;
+    let rot = r.below(es as u64) as% u32;
+    let mask = if es == 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << (es as u64)) - 1;
+    let run = (1u64 << (ones as u64)) - 1;
+    let elt = if rot == 0 then run else ((run >> (rot as u64)) | (run << ((es - rot) as u64))) & mask;
+    let mut v: u64 = 0;
+    let mut i: u32 = 0;
+    while i < bits {
+        v = v | (elt << (i as u64));
+        i = i + es;
+    }
+    return v;
+}
+
+// ---- unit tests ported from crates/stave-codegen-a64/src/enc/tests/{cases,props,random}.rs ----
+
+test fn addsub_reg_with_sp_is_extended() {
+    let mut a = asm.Asm.new();
+    a.add(asm.Width.X, asm.SP, asm.SP, x(17)).unwrap();
+    a.sub(asm.Width.X, asm.SP, asm.SP, x(17)).unwrap();
+    a.add(asm.Width.X, x(0), asm.SP, x(17)).unwrap();
+    a.sub(asm.Width.X, x(0), asm.SP, x(17)).unwrap();
+    a.add(asm.Width.X, x(17), asm.SP, x(17)).unwrap();
+    a.add(asm.Width.X, x(0), x(1), x(17)).unwrap();
+    let ws = enc_words(a);
+    let want = [0x8b31_63ffu32, 0xcb31_63ff, 0x8b31_63e0, 0xcb31_63e0, 0x8b31_63f1, 0x8b11_0020];
+    debug.assert(ws.as_slice().eq(&want), "sp extended add/sub words");
+}
+
+test fn moves_encodings() {
+    let mut a = asm.Asm.new();
+    a.mov(asm.Width.X, x(0), x(1)).unwrap();
+    a.mov(asm.Width.X, x(0), asm.SP).unwrap();
+    a.mov(asm.Width.X, asm.SP, x(29)).unwrap();
+    a.mov(asm.Width.W, x(3), x(4)).unwrap();
+    a.movz(asm.Width.X, x(0), 0x1234, 0).unwrap();
+    a.movz(asm.Width.X, x(1), 0x1234, 16).unwrap();
+    a.movk(asm.Width.X, x(1), 0x5678, 48).unwrap();
+    a.movn(asm.Width.X, x(2), 0x1234, 0).unwrap();
+    a.movz(asm.Width.W, x(5), 0xffff, 16).unwrap();
+    a.mov_imm(asm.Width.X, x(0), 0).unwrap();
+    a.mov_imm(asm.Width.X, x(0), 0xffff_ffff_ffff_ffff).unwrap();
+    a.mov_imm(asm.Width.W, x(0), 0xffff_ffff).unwrap();
+    a.mov_imm(asm.Width.X, x(0), 0x5555_5555_5555_5555).unwrap();
+    a.mov_imm(asm.Width.X, x(0), 0x1234_5678_9abc_def0).unwrap();
+    a.mov_imm(asm.Width.X, x(9), 0xffff_ffff_ffff_1234).unwrap();
+    a.mov_imm(asm.Width.W, x(9), 0x0001_0002).unwrap();
+    let ws = enc_words(a);
+    let want = [
+        0xaa01_03e0u32, 0x9100_03e0, 0x9100_03bf, 0x2a04_03e3,
+        0xd282_4680, 0xd2a2_4681, 0xf2ea_cf01, 0x9282_4682,
+        0x52bf_ffe5, 0xd280_0000, 0x9280_0000, 0x1280_0000,
+        0xb200_f3e0, 0xd29b_de00, 0xf2b3_5780, 0xf2ca_cf00,
+        0xf2e2_4680, 0x929d_b969, 0x5280_0049, 0x72a0_0029,
+    ];
+    debug.assert(ws.as_slice().eq(&want), "moves words match");
+}
+
+test fn add_sub_encodings() {
+    let mut a = asm.Asm.new();
+    a.addsub_imm(inst.AddSub.Add, asm.Width.X, x(0), x(1), 0x10).unwrap();
+    a.addsub_imm(inst.AddSub.Add, asm.Width.X, x(0), x(1), 0x1000).unwrap();
+    a.addsub_imm(inst.AddSub.Sub, asm.Width.X, asm.SP, asm.SP, 0x20).unwrap();
+    a.addsub_imm(inst.AddSub.Adds, asm.Width.W, x(2), x(3), 1).unwrap();
+    a.addsub_imm(inst.AddSub.Subs, asm.Width.X, x(2), asm.SP, 4095).unwrap();
+    a.cmp_imm(asm.Width.X, x(0), 5).unwrap();
+    a.cmn_imm(asm.Width.W, x(0), 1).unwrap();
+    a.add(asm.Width.X, x(0), x(1), x(2)).unwrap();
+    a.addsub_reg(inst.AddSub.Add, asm.Width.X, x(0), x(1), x(2), inst.Shift.Lsl, 3).unwrap();
+    a.addsub_reg(inst.AddSub.Sub, asm.Width.W, x(0), x(1), x(2), inst.Shift.Asr, 31).unwrap();
+    a.addsub_reg(inst.AddSub.Subs, asm.Width.X, x(0), x(1), x(2), inst.Shift.Lsr, 1).unwrap();
+    a.addsub_reg(inst.AddSub.Adds, asm.Width.X, x(0), x(1), x(2), inst.Shift.Lsl, 0).unwrap();
+    a.add(asm.Width.X, asm.SP, asm.SP, x(1)).unwrap();
+    a.add(asm.Width.X, x(0), asm.SP, x(1)).unwrap();
+    a.addsub_reg(inst.AddSub.Add, asm.Width.X, x(0), asm.SP, x(1), inst.Shift.Lsl, 3).unwrap();
+    a.sub(asm.Width.X, x(4), x(5), x(6)).unwrap();
+    a.cmp(asm.Width.X, x(0), x(1)).unwrap();
+    a.neg(asm.Width.X, x(0), x(1)).unwrap();
+    let ws = enc_words(a);
+    let want = [
+        0x9100_4020u32, 0x9140_0420, 0xd100_83ff, 0x3100_0462,
+        0xf13f_ffe2, 0xf100_141f, 0x3100_041f, 0x8b02_0020,
+        0x8b02_0c20, 0x4b82_7c20, 0xeb42_0420, 0xab02_0020,
+        0x8b21_63ff, 0x8b21_63e0, 0x8b21_6fe0, 0xcb06_00a4,
+        0xeb01_001f, 0xcb01_03e0,
+    ];
+    debug.assert(ws.as_slice().eq(&want), "add/sub words match");
+}
+
+test fn logical_and_shifts_encodings() {
+    let mut a = asm.Asm.new();
+    a.logic_reg(inst.Logic.And, asm.Width.X, x(0), x(1), x(2), inst.Shift.Lsl, 0).unwrap();
+    a.logic_reg(inst.Logic.Orr, asm.Width.W, x(0), x(1), x(2), inst.Shift.Ror, 4).unwrap();
+    a.logic_reg(inst.Logic.Eor, asm.Width.X, x(0), x(1), x(2), inst.Shift.Lsr, 63).unwrap();
+    a.logic_reg(inst.Logic.Ands, asm.Width.X, x(0), x(1), x(2), inst.Shift.Lsl, 0).unwrap();
+    a.logic_reg(inst.Logic.Bic, asm.Width.X, x(0), x(1), x(2), inst.Shift.Lsl, 0).unwrap();
+    a.logic_reg(inst.Logic.Orn, asm.Width.X, x(0), x(1), x(2), inst.Shift.Lsl, 0).unwrap();
+    a.logic_reg(inst.Logic.Eon, asm.Width.X, x(0), x(1), x(2), inst.Shift.Lsl, 0).unwrap();
+    a.logic_reg(inst.Logic.Bics, asm.Width.W, x(0), x(1), x(2), inst.Shift.Lsl, 0).unwrap();
+    a.mvn(asm.Width.X, x(0), x(1)).unwrap();
+    a.tst(asm.Width.X, x(0), x(1)).unwrap();
+    a.logic_imm(inst.Logic.And, asm.Width.X, x(0), x(1), 0xff).unwrap();
+    a.logic_imm(inst.Logic.Orr, asm.Width.W, x(0), x(1), 0xffff_fff0).unwrap();
+    a.logic_imm(inst.Logic.Eor, asm.Width.X, x(0), x(1), 0x8000_0000_0000_0000).unwrap();
+    a.logic_imm(inst.Logic.And, asm.Width.X, asm.SP, x(1), 0xffff_ffff_ffff_fff0).unwrap();
+    a.tst_imm(asm.Width.W, x(0), 1).unwrap();
+    a.shift_reg(inst.Shift.Lsl, asm.Width.X, x(0), x(1), x(2)).unwrap();
+    a.shift_reg(inst.Shift.Lsr, asm.Width.W, x(0), x(1), x(2)).unwrap();
+    a.shift_reg(inst.Shift.Asr, asm.Width.X, x(0), x(1), x(2)).unwrap();
+    a.shift_reg(inst.Shift.Ror, asm.Width.X, x(0), x(1), x(2)).unwrap();
+    a.shift_imm(inst.Shift.Lsl, asm.Width.X, x(0), x(1), 3).unwrap();
+    a.shift_imm(inst.Shift.Lsr, asm.Width.X, x(0), x(1), 3).unwrap();
+    a.shift_imm(inst.Shift.Asr, asm.Width.W, x(0), x(1), 31).unwrap();
+    a.shift_imm(inst.Shift.Ror, asm.Width.X, x(0), x(1), 8).unwrap();
+    a.shift_imm(inst.Shift.Lsl, asm.Width.W, x(0), x(1), 0).unwrap();
+    a.sxt(asm.Width.X, x(0), x(1), inst.Ext.B).unwrap();
+    a.sxt(asm.Width.X, x(0), x(1), inst.Ext.H).unwrap();
+    a.sxt(asm.Width.X, x(0), x(1), inst.Ext.W).unwrap();
+    a.sxt(asm.Width.W, x(0), x(1), inst.Ext.B).unwrap();
+    a.uxt(x(0), x(1), inst.Ext.B).unwrap();
+    a.uxt(x(0), x(1), inst.Ext.H).unwrap();
+    a.uxt(x(0), x(1), inst.Ext.W).unwrap();
+    a.ubfm(asm.Width.X, x(0), x(1), 4, 11).unwrap();
+    a.sbfm(asm.Width.X, x(0), x(1), 4, 11).unwrap();
+    let ws = enc_words(a);
+    let want = [
+        0x8a02_0020u32, 0x2ac2_1020, 0xca42_fc20, 0xea02_0020,
+        0x8a22_0020, 0xaa22_0020, 0xca22_0020, 0x6a22_0020,
+        0xaa21_03e0, 0xea01_001f, 0x9240_1c20, 0x321c_6c20,
+        0xd241_0020, 0x927c_ec3f, 0x7200_001f, 0x9ac2_2020,
+        0x1ac2_2420, 0x9ac2_2820, 0x9ac2_2c20, 0xd37d_f020,
+        0xd343_fc20, 0x131f_7c20, 0x93c1_2020, 0x5300_7c20,
+        0x9340_1c20, 0x9340_3c20, 0x9340_7c20, 0x1300_1c20,
+        0x5300_1c20, 0x5300_3c20, 0x2a01_03e0, 0xd344_2c20,
+        0x9344_2c20,
+    ];
+    debug.assert(ws.as_slice().eq(&want), "logical and shift words match");
+}
+
+test fn mul_div_cond_encodings() {
+    let mut a = asm.Asm.new();
+    a.mul(asm.Width.X, x(0), x(1), x(2)).unwrap();
+    a.madd(asm.Width.X, x(0), x(1), x(2), x(3)).unwrap();
+    a.msub(asm.Width.W, x(0), x(1), x(2), x(3)).unwrap();
+    a.smulh(x(0), x(1), x(2)).unwrap();
+    a.umulh(x(0), x(1), x(2)).unwrap();
+    a.smull(x(0), x(1), x(2)).unwrap();
+    a.umull(x(0), x(1), x(2)).unwrap();
+    a.udiv(asm.Width.X, x(0), x(1), x(2)).unwrap();
+    a.sdiv(asm.Width.W, x(0), x(1), x(2)).unwrap();
+    a.csel(asm.Width.X, x(0), x(1), x(2), asm.Cond.Eq).unwrap();
+    a.csinc(asm.Width.X, x(0), x(1), x(2), asm.Cond.Lt).unwrap();
+    a.csinv(asm.Width.W, x(0), x(1), x(2), asm.Cond.Hi).unwrap();
+    a.csneg(asm.Width.X, x(0), x(1), x(2), asm.Cond.Ge).unwrap();
+    a.cset(asm.Width.X, x(0), asm.Cond.Ne).unwrap();
+    a.cset(asm.Width.W, x(3), asm.Cond.Vs).unwrap();
+    a.csetm(asm.Width.X, x(0), asm.Cond.Gt).unwrap();
+    a.ccmp(asm.Width.X, x(0), x(1), 0, asm.Cond.Ne).unwrap();
+    a.ccmp_imm(asm.Width.W, x(0), 31, 4, asm.Cond.Eq).unwrap();
+    a.ccmn(asm.Width.X, x(0), x(1), 15, asm.Cond.Le).unwrap();
+    let ws = enc_words(a);
+    let want = [
+        0x9b02_7c20u32, 0x9b02_0c20, 0x1b02_8c20, 0x9b42_7c20,
+        0x9bc2_7c20, 0x9b22_7c20, 0x9ba2_7c20, 0x9ac2_0820,
+        0x1ac2_0c20, 0x9a82_0020, 0x9a82_b420, 0x5a82_8020,
+        0xda82_a420, 0x9a9f_07e0, 0x1a9f_77e3, 0xda9f_d3e0,
+        0xfa41_1000, 0x7a5f_0804, 0xba41_d00f,
+    ];
+    debug.assert(ws.as_slice().eq(&want), "mul/div/cond words match");
+}
+
+test fn branches_and_system_encodings() {
+    let mut a = asm.Asm.new();
+    let top = a.new_label();
+    let end = a.new_label();
+    a.bind(top).unwrap();
+    for c in 0..14u32 {
+        a.b_cond(asm.Cond.of_code(c), top).unwrap();
+    }
+    a.b(top).unwrap();
+    a.bl(top).unwrap();
+    a.cbz(asm.Width.X, x(0), top).unwrap();
+    a.cbnz(asm.Width.W, x(1), top).unwrap();
+    a.tbz(x(2), 3, top).unwrap();
+    a.tbnz(x(2), 63, top).unwrap();
+    a.b(end).unwrap();
+    a.b_cond(asm.Cond.Vs, end).unwrap();
+    a.adr(x(5), end).unwrap();
+    a.adr(x(6), top).unwrap();
+    a.br(x(16)).unwrap();
+    a.blr(x(16)).unwrap();
+    a.ret();
+    a.ret_reg(x(1)).unwrap();
+    a.ldr_lit(asm.Width.X, x(7), end).unwrap();
+    a.ldr_fp_lit(inst.VecSize.Q, vr(4), end).unwrap();
+    a.bind(end).unwrap();
+    a.svc(0);
+    a.brk(0);
+    a.brk(0x3e8);
+    a.udf(0);
+    a.nop();
+    let ws = enc_words(a);
+    let endo: i64 = ((ws.len() - 5) as% i64) * 4;
+    for c in 0..14u32 {
+        let w = ws[c as usize];
+        debug.assert((w & 0xff00_001f) == (0x5400_0000 | c), "b.cond opcode and cond");
+        let imm19 = (w >> 5) & 0x7ffff;
+        debug.assert(sx(imm19, 19) == -(c as i64), "b.cond backward offset");
+    }
+    debug.assert(ws[14] == 0x17ff_fff2, "b top");
+    debug.assert(ws[15] == 0x97ff_fff1, "bl top");
+    debug.assert(ws[16] == 0xb4ff_fe00, "cbz x0, top");
+    debug.assert(ws[17] == 0x35ff_fde1, "cbnz w1, top");
+    debug.assert(ws[18] == 0x361f_fdc2, "tbz w2, #3, top");
+    debug.assert(ws[19] == 0xb7ff_fda2, "tbnz x2, #63, top");
+    debug.assert(20 * 4 + 4 * sx(ws[20] & 0x3ff_ffff, 26) == endo, "b end");
+    debug.assert((ws[21] & 0xff00_001f) == 0x5400_0006 && 21 * 4 + 4 * sx((ws[21] >> 5) & 0x7ffff, 19) == endo, "b.vs end");
+    let adr_f = ws[22];
+    debug.assert((adr_f & 0x9f00_001f) == 0x1000_0005 && 22 * 4 + sx((((adr_f >> 5) & 0x7ffff) << 2) | ((adr_f >> 29) & 3), 21) == endo, "adr end");
+    let adr_b = ws[23];
+    debug.assert((adr_b & 0x9f00_001f) == 0x1000_0006 && 23 * 4 + sx((((adr_b >> 5) & 0x7ffff) << 2) | ((adr_b >> 29) & 3), 21) == 0, "adr top");
+    debug.assert(ws[24] == 0xd61f_0200, "br x16");
+    debug.assert(ws[25] == 0xd63f_0200, "blr x16");
+    debug.assert(ws[26] == 0xd65f_03c0, "ret");
+    debug.assert(ws[27] == 0xd65f_0020, "ret x1");
+    debug.assert((ws[28] & 0xff00_001f) == 0x5800_0007 && 28 * 4 + 4 * sx((ws[28] >> 5) & 0x7ffff, 19) == endo, "ldr x7, end");
+    debug.assert((ws[29] & 0xff00_001f) == 0x9c00_0004 && 29 * 4 + 4 * sx((ws[29] >> 5) & 0x7ffff, 19) == endo, "ldr q4, end");
+    debug.assert(ws[30] == 0xd400_0001, "svc #0");
+    debug.assert(ws[31] == 0xd420_0000, "brk #0");
+    debug.assert(ws[32] == 0xd420_7d00, "brk #0x3e8");
+    debug.assert(ws[33] == 0x0000_0000, "udf #0");
+    debug.assert(ws[34] == 0xd503_201f, "nop");
+}
+
+test fn loads_stores_and_pairs_encodings() {
+    let mut a = asm.Asm.new();
+    a.ldr(inst.MemSize.X, x(0), inst.Addr.Off(x(1), 0)).unwrap();
+    a.ldr(inst.MemSize.X, x(0), inst.Addr.Off(x(1), 8)).unwrap();
+    a.ldr(inst.MemSize.W, x(0), inst.Addr.Off(asm.SP, 16)).unwrap();
+    a.ldr(inst.MemSize.B, x(0), inst.Addr.Off(x(1), 1)).unwrap();
+    a.ldr(inst.MemSize.H, x(0), inst.Addr.Off(x(1), 4094)).unwrap();
+    a.ldr(inst.MemSize.X, x(0), inst.Addr.Off(x(1), 32760)).unwrap();
+    a.ldr(inst.MemSize.X, x(0), inst.Addr.Off(x(1), -8)).unwrap();
+    a.ldr(inst.MemSize.X, x(0), inst.Addr.Off(x(1), 3)).unwrap();
+    a.ldr(inst.MemSize.X, x(0), inst.Addr.Pre(x(1), 8)).unwrap();
+    a.ldr(inst.MemSize.X, x(0), inst.Addr.Post(x(1), -256)).unwrap();
+    a.ldr(inst.MemSize.X, x(0), inst.Addr.Idx.{ base: x(1), index: x(2), ext: inst.IdxExt.Lsl, scaled: false }).unwrap();
+    a.ldr(inst.MemSize.X, x(0), inst.Addr.Idx.{ base: x(1), index: x(2), ext: inst.IdxExt.Lsl, scaled: true }).unwrap();
+    a.ldr(inst.MemSize.W, x(0), inst.Addr.Idx.{ base: x(1), index: x(2), ext: inst.IdxExt.Uxtw, scaled: true }).unwrap();
+    a.ldr(inst.MemSize.B, x(0), inst.Addr.Idx.{ base: x(1), index: x(2), ext: inst.IdxExt.Sxtw, scaled: false }).unwrap();
+    a.ldr(inst.MemSize.H, x(0), inst.Addr.Idx.{ base: asm.SP, index: x(2), ext: inst.IdxExt.Sxtx, scaled: true }).unwrap();
+    a.ldrs(inst.MemSize.B, asm.Width.X, x(0), inst.Addr.Off(x(1), 0)).unwrap();
+    a.ldrs(inst.MemSize.H, asm.Width.W, x(0), inst.Addr.Off(x(1), 2)).unwrap();
+    a.ldrs(inst.MemSize.W, asm.Width.X, x(0), inst.Addr.Off(x(1), 4)).unwrap();
+    a.ldrs(inst.MemSize.W, asm.Width.X, x(0), inst.Addr.Off(x(1), -4)).unwrap();
+    a.str(inst.MemSize.X, x(0), inst.Addr.Off(asm.SP, 8)).unwrap();
+    a.str(inst.MemSize.B, asm.ZR, inst.Addr.Off(x(1), 0)).unwrap();
+    a.str(inst.MemSize.H, x(3), inst.Addr.Off(x(1), -2)).unwrap();
+    a.str(inst.MemSize.W, x(3), inst.Addr.Pre(asm.SP, -16)).unwrap();
+    a.str(inst.MemSize.X, x(3), inst.Addr.Post(x(4), 16)).unwrap();
+    a.ldr_fp(inst.VecSize.D, vr(0), inst.Addr.Off(x(0), 8)).unwrap();
+    a.str_fp(inst.VecSize.S, vr(1), inst.Addr.Off(asm.SP, 4)).unwrap();
+    a.ldr_fp(inst.VecSize.Q, vr(2), inst.Addr.Off(x(0), 16)).unwrap();
+    a.str_fp(inst.VecSize.Q, vr(31), inst.Addr.Pre(asm.SP, -32)).unwrap();
+    a.ldr_fp(inst.VecSize.D, vr(0), inst.Addr.Off(x(0), -8)).unwrap();
+    a.ldr_fp(inst.VecSize.D, vr(3), inst.Addr.Idx.{ base: x(0), index: x(1), ext: inst.IdxExt.Lsl, scaled: true }).unwrap();
+    a.stp(asm.Width.X, asm.FP, asm.LR, inst.Addr.Pre(asm.SP, -16)).unwrap();
+    a.ldp(asm.Width.X, asm.FP, asm.LR, inst.Addr.Post(asm.SP, 16)).unwrap();
+    a.stp(asm.Width.X, x(0), x(1), inst.Addr.Off(asm.SP, 16)).unwrap();
+    a.ldp(asm.Width.W, x(0), x(1), inst.Addr.Off(x(2), 0)).unwrap();
+    a.stp(asm.Width.W, x(0), x(1), inst.Addr.Off(x(2), -256)).unwrap();
+    a.stp_fp(inst.VecSize.D, vr(8), vr(9), inst.Addr.Pre(asm.SP, -16)).unwrap();
+    a.ldp_fp(inst.VecSize.Q, vr(0), vr(1), inst.Addr.Off(x(0), 32)).unwrap();
+    a.ldp_fp(inst.VecSize.S, vr(0), vr(1), inst.Addr.Post(x(0), 8)).unwrap();
+    let ws = enc_words(a);
+    let want = [
+        0xf940_0020u32, 0xf940_0420, 0xb940_13e0, 0x3940_0420,
+        0x795f_fc20, 0xf97f_fc20, 0xf85f_8020, 0xf840_3020,
+        0xf840_8c20, 0xf850_0420, 0xf862_6820, 0xf862_7820,
+        0xb862_5820, 0x3862_c820, 0x7862_fbe0, 0x3980_0020,
+        0x79c0_0420, 0xb980_0420, 0xb89f_c020, 0xf900_07e0,
+        0x3900_003f, 0x781f_e023, 0xb81f_0fe3, 0xf801_0483,
+        0xfd40_0400, 0xbd00_07e1, 0x3dc0_0402, 0x3c9e_0fff,
+        0xfc5f_8000, 0xfc61_7803, 0xa9bf_7bfd, 0xa8c1_7bfd,
+        0xa901_07e0, 0x2940_0440, 0x2920_0440, 0x6dbf_27e8,
+        0xad41_0400, 0x2cc1_0400,
+    ];
+    debug.assert(ws.as_slice().eq(&want), "load/store/pair words match");
+}
+
+test fn symbol_relocs_encodings() {
+    let s: u32 = 3;
+    let mut a = asm.Asm.new();
+    a.bl_sym(s);
+    a.b_sym(s);
+    a.addr_of_sym(x(0), s, 8).unwrap();
+    a.adrp_sym(x(1), s, 0).unwrap();
+    a.ldr_lo12_sym(inst.MemSize.X, x(2), x(1), s, 0).unwrap();
+    let fc = a.finish().unwrap();
+    let rs = fc.relocs.as_slice();
+    debug.assert(rs.len() == 6, "6 symbol relocs");
+    debug.assert(rs[0].offset == 0 && rs[0].kind.obj_kind() == asm.RelocKind.A64Branch26.obj_kind() && rs[0].sym == 3 && rs[0].addend == 0, "bl_sym");
+    debug.assert(rs[1].offset == 4 && rs[1].kind.obj_kind() == asm.RelocKind.A64Branch26.obj_kind() && rs[1].sym == 3 && rs[1].addend == 0, "b_sym");
+    debug.assert(rs[2].offset == 8 && rs[2].kind.obj_kind() == asm.RelocKind.A64AdrPage21.obj_kind() && rs[2].sym == 3 && rs[2].addend == 8, "addr_of adrp");
+    debug.assert(rs[3].offset == 12 && rs[3].kind.obj_kind() == asm.RelocKind.A64AddLo12.obj_kind() && rs[3].sym == 3 && rs[3].addend == 8, "addr_of add");
+    debug.assert(rs[4].offset == 16 && rs[4].kind.obj_kind() == asm.RelocKind.A64AdrPage21.obj_kind() && rs[4].sym == 3 && rs[4].addend == 0, "adrp");
+    debug.assert(rs[5].offset == 20 && rs[5].kind.obj_kind() == asm.RelocKind.A64LdstLo12(3).obj_kind() && rs[5].sym == 3 && rs[5].addend == 0, "ldr_lo12");
+    let code = fc.code.as_slice();
+    let want = [0x9400_0000u32, 0x1400_0000, 0x9000_0000, 0x9100_0000, 0x9000_0001, 0xf940_0022];
+    for i in 0..want.len() {
+        debug.assert(rd32(code, 4 * i) == want[i], "reloc placeholder word");
+    }
+}
+
+test fn scalar_fp_encodings() {
+    let mut a = asm.Asm.new();
+    a.fmov(asm.Fp.D, vr(0), vr(1));
+    a.fmov(asm.Fp.S, vr(2), vr(3));
+    a.fmov_to_gpr(asm.Fp.D, x(0), vr(1)).unwrap();
+    a.fmov_to_gpr(asm.Fp.S, x(0), vr(1)).unwrap();
+    a.fmov_from_gpr(asm.Fp.D, vr(0), x(1)).unwrap();
+    a.fmov_from_gpr(asm.Fp.S, vr(0), asm.ZR).unwrap();
+    a.fmov_imm(asm.Fp.D, vr(0), 1.0).unwrap();
+    a.fmov_imm(asm.Fp.S, vr(1), -0.5).unwrap();
+    a.fmov_imm(asm.Fp.D, vr(2), 31.0).unwrap();
+    a.fp_bin(inst.FpBin.Add, asm.Fp.D, vr(0), vr(1), vr(2));
+    a.fp_bin(inst.FpBin.Sub, asm.Fp.S, vr(0), vr(1), vr(2));
+    a.fp_bin(inst.FpBin.Mul, asm.Fp.D, vr(0), vr(1), vr(2));
+    a.fp_bin(inst.FpBin.Div, asm.Fp.D, vr(31), vr(30), vr(29));
+    a.fp_bin(inst.FpBin.Max, asm.Fp.D, vr(0), vr(1), vr(2));
+    a.fp_bin(inst.FpBin.Min, asm.Fp.S, vr(0), vr(1), vr(2));
+    a.fp_bin(inst.FpBin.MaxNm, asm.Fp.D, vr(0), vr(1), vr(2));
+    a.fp_bin(inst.FpBin.MinNm, asm.Fp.D, vr(0), vr(1), vr(2));
+    a.fp_bin(inst.FpBin.Nmul, asm.Fp.D, vr(0), vr(1), vr(2));
+    a.fp_un(inst.FpUn.Abs, asm.Fp.S, vr(0), vr(1));
+    a.fp_un(inst.FpUn.Neg, asm.Fp.D, vr(0), vr(1));
+    a.fp_un(inst.FpUn.Sqrt, asm.Fp.D, vr(0), vr(1));
+    a.fp_un(inst.FpUn.RintN, asm.Fp.D, vr(0), vr(1));
+    a.fp_un(inst.FpUn.RintP, asm.Fp.D, vr(0), vr(1));
+    a.fp_un(inst.FpUn.RintM, asm.Fp.D, vr(0), vr(1));
+    a.fp_un(inst.FpUn.RintZ, asm.Fp.D, vr(0), vr(1));
+    a.fp_un(inst.FpUn.RintA, asm.Fp.D, vr(0), vr(1));
+    a.fp_un(inst.FpUn.RintX, asm.Fp.S, vr(0), vr(1));
+    a.fp_un(inst.FpUn.RintI, asm.Fp.S, vr(0), vr(1));
+    a.fcvt(asm.Fp.D, vr(0), asm.Fp.S, vr(1)).unwrap();
+    a.fcvt(asm.Fp.S, vr(0), asm.Fp.D, vr(1)).unwrap();
+    a.fcvt_to_f16(vr(0), asm.Fp.S, vr(1));
+    a.fcvt_to_f16(vr(0), asm.Fp.D, vr(1));
+    a.fcvt_from_f16(asm.Fp.S, vr(0), vr(1));
+    a.fcvt_from_f16(asm.Fp.D, vr(0), vr(1));
+    a.fcmp(asm.Fp.D, vr(0), vr(1));
+    a.fcmp_zero(asm.Fp.S, vr(0));
+    a.fcmpe(asm.Fp.D, vr(0), vr(1));
+    a.fcsel(asm.Fp.D, vr(0), vr(1), vr(2), asm.Cond.Gt);
+    a.fma(inst.FpFma.Madd, asm.Fp.D, vr(0), vr(1), vr(2), vr(3));
+    a.fma(inst.FpFma.Msub, asm.Fp.D, vr(0), vr(1), vr(2), vr(3));
+    a.fma(inst.FpFma.Nmadd, asm.Fp.S, vr(0), vr(1), vr(2), vr(3));
+    a.fma(inst.FpFma.Nmsub, asm.Fp.S, vr(0), vr(1), vr(2), vr(3));
+    a.scvtf(asm.Fp.D, vr(0), asm.Width.X, x(1)).unwrap();
+    a.ucvtf(asm.Fp.S, vr(0), asm.Width.W, x(1)).unwrap();
+    a.scvtf(asm.Fp.S, vr(0), asm.Width.X, x(1)).unwrap();
+    a.fcvtzs(asm.Width.X, x(0), asm.Fp.D, vr(1)).unwrap();
+    a.fcvtzu(asm.Width.W, x(0), asm.Fp.S, vr(1)).unwrap();
+    a.fcvt_int(inst.FcvtRound.Ns, asm.Width.X, x(0), asm.Fp.D, vr(1)).unwrap();
+    a.fcvt_int(inst.FcvtRound.Ms, asm.Width.X, x(0), asm.Fp.D, vr(1)).unwrap();
+    a.fcvt_int(inst.FcvtRound.Ps, asm.Width.X, x(0), asm.Fp.D, vr(1)).unwrap();
+    a.fcvt_int(inst.FcvtRound.As, asm.Width.X, x(0), asm.Fp.D, vr(1)).unwrap();
+    a.fcvt_int(inst.FcvtRound.Au, asm.Width.W, x(0), asm.Fp.D, vr(1)).unwrap();
+    let ws = enc_words(a);
+    let want = [
+        0x1e60_4020u32, 0x1e20_4062, 0x9e66_0020, 0x1e26_0020,
+        0x9e67_0020, 0x1e27_03e0, 0x1e6e_1000, 0x1e3c_1001,
+        0x1e67_f002, 0x1e62_2820, 0x1e22_3820, 0x1e62_0820,
+        0x1e7d_1bdf, 0x1e62_4820, 0x1e22_5820, 0x1e62_6820,
+        0x1e62_7820, 0x1e62_8820, 0x1e20_c020, 0x1e61_4020,
+        0x1e61_c020, 0x1e64_4020, 0x1e64_c020, 0x1e65_4020,
+        0x1e65_c020, 0x1e66_4020, 0x1e27_4020, 0x1e27_c020,
+        0x1e22_c020, 0x1e62_4020, 0x1e23_c020, 0x1e63_c020,
+        0x1ee2_4020, 0x1ee2_c020, 0x1e61_2000, 0x1e20_2008,
+        0x1e61_2010, 0x1e62_cc20, 0x1f42_0c20, 0x1f42_8c20,
+        0x1f22_0c20, 0x1f22_8c20, 0x9e62_0020, 0x1e23_0020,
+        0x9e22_0020, 0x9e78_0020, 0x1e39_0020, 0x9e60_0020,
+        0x9e70_0020, 0x9e68_0020, 0x9e64_0020, 0x1e65_0020,
+    ];
+    debug.assert(ws.as_slice().eq(&want), "scalar FP words match");
+}
+
+test fn overflow_trap_and_select_sequences() {
+    let mut a = asm.Asm.new();
+    let trap = a.new_label();
+    a.addsub_reg(inst.AddSub.Adds, asm.Width.X, x(0), x(0), x(1), inst.Shift.Lsl, 0).unwrap();
+    a.b_cond(asm.Cond.Vs, trap).unwrap();
+    a.addsub_reg(inst.AddSub.Adds, asm.Width.W, x(0), x(0), x(1), inst.Shift.Lsl, 0).unwrap();
+    a.b_cond(asm.Cond.Hs, trap).unwrap();
+    a.umulh(x(2), x(0), x(1)).unwrap();
+    a.mul(asm.Width.X, x(0), x(0), x(1)).unwrap();
+    a.cbnz(asm.Width.X, x(2), trap).unwrap();
+    a.ret();
+    a.bind(trap).unwrap();
+    a.brk(1);
+    let ws = enc_words(a);
+    let want_ovf = [0xab01_0000u32, 0x5400_00e6, 0x2b01_0000, 0x5400_00a2, 0x9bc1_7c02, 0x9b01_7c00, 0xb500_0042, 0xd65f_03c0, 0xd420_0020];
+    debug.assert(ws.as_slice().eq(&want_ovf), "overflow trap sequence");
+
+    let mut b = asm.Asm.new();
+    b.cmp_imm(asm.Width.W, x(3), 0).unwrap();
+    b.csel(asm.Width.X, x(15), x(15), x(16), asm.Cond.Ne).unwrap();
+    b.csel(asm.Width.W, x(15), x(15), x(16), asm.Cond.Ne).unwrap();
+    b.fcsel(asm.Fp.S, vr(0), vr(1), vr(2), asm.Cond.Ne);
+    b.fcsel(asm.Fp.D, vr(3), vr(4), vr(5), asm.Cond.Ne);
+    let top = b.new_label();
+    b.bind(top).unwrap();
+    b.ldr(inst.MemSize.X, x(15), inst.Addr.Post(x(9), 8)).unwrap();
+    b.ldr(inst.MemSize.X, x(16), inst.Addr.Post(x(10), 8)).unwrap();
+    b.csel(asm.Width.X, x(15), x(15), x(16), asm.Cond.Ne).unwrap();
+    b.str(inst.MemSize.X, x(15), inst.Addr.Post(x(11), 8)).unwrap();
+    b.addsub_imm(inst.AddSub.Sub, asm.Width.X, x(17), x(17), 1).unwrap();
+    b.cbnz(asm.Width.X, x(17), top).unwrap();
+    b.ldr(inst.MemSize.H, x(16), inst.Addr.Off(asm.SP, 6)).unwrap();
+    b.ldr(inst.MemSize.B, x(15), inst.Addr.Off(x(9), -3)).unwrap();
+    b.str(inst.MemSize.H, x(15), inst.Addr.Off(asm.SP, 22)).unwrap();
+    b.str(inst.MemSize.B, x(15), inst.Addr.Off(x(11), 2)).unwrap();
+    let ws2 = enc_words(b);
+    let want_sel = [
+        0x7100_007fu32, 0x9a90_11ef, 0x1a90_11ef, 0x1e22_1c20,
+        0x1e65_1c83, 0xf840_852f, 0xf840_8550, 0x9a90_11ef,
+        0xf800_856f, 0xd100_0631, 0xb5ff_ff71, 0x7940_0ff0,
+        0x385f_d12f, 0x7900_2fef, 0x3900_096f,
+    ];
+    debug.assert(ws2.as_slice().eq(&want_sel), "select sequence");
+}
+
+test fn bit_counts_encodings() {
+    let mut a = asm.Asm.new();
+    a.clz(asm.Width.X, x(0), x(1)).unwrap();
+    a.clz(asm.Width.W, x(2), x(3)).unwrap();
+    a.rbit(asm.Width.X, x(4), x(5)).unwrap();
+    a.rbit(asm.Width.W, x(6), x(7)).unwrap();
+    a.cnt_8b(vr(31), vr(30));
+    a.addv_8b(vr(1), vr(2));
+    let ws = enc_words(a);
+    let want = [0xdac0_1020u32, 0x5ac0_1062, 0xdac0_00a4, 0x5ac0_00e6, 0x0e20_5bdf, 0x0e31_b841];
+    debug.assert(ws.as_slice().eq(&want), "bit count words match");
+}
+
+test fn sysreg_and_atomic_words() {
+    let mut a = asm.Asm.new();
+    a.mrs_tpidr_el0(x(0)).unwrap();
+    a.mrs_tpidr_el0(x(16)).unwrap();
+    a.msr_tpidr_el0(x(0)).unwrap();
+    a.ldar(asm.Width.W, x(0), x(1)).unwrap();
+    a.ldar(asm.Width.X, x(0), x(1)).unwrap();
+    a.ldar(asm.Width.X, x(7), asm.SP).unwrap();
+    a.ldaxr(asm.Width.W, x(0), x(1)).unwrap();
+    a.ldaxr(asm.Width.X, x(0), x(1)).unwrap();
+    a.stlxr(asm.Width.W, x(4), x(2), x(1)).unwrap();
+    a.stlxr(asm.Width.X, x(4), x(5), x(1)).unwrap();
+    a.stlxr(asm.Width.X, x(4), x(2), asm.SP).unwrap();
+    a.clrex();
+    let ws = enc_words(a);
+    let want = [
+        0xd53b_d040u32, 0xd53b_d050, 0xd51b_d040,
+        0x88df_fc20, 0xc8df_fc20, 0xc8df_ffe7,
+        0x885f_fc20, 0xc85f_fc20,
+        0x8804_fc22, 0xc804_fc25, 0xc804_ffe2,
+        0xd503_305f,
+    ];
+    debug.assert(ws.as_slice().eq(&want), "sysreg and atomic words match stage0");
+
+    let mut bad = asm.Asm.new();
+    debug.assert(bad.mrs_tpidr_el0(asm.SP).is_err(), "mrs sp rejected");
+    debug.assert(bad.msr_tpidr_el0(asm.SP).is_err(), "msr sp rejected");
+    debug.assert(bad.ldar(asm.Width.X, asm.SP, x(1)).is_err(), "ldar sp transfer rejected");
+    debug.assert(bad.ldar(asm.Width.X, x(0), asm.ZR).is_err(), "ldar zr base rejected");
+    debug.assert(bad.ldaxr(asm.Width.W, asm.SP, x(1)).is_err(), "ldaxr sp transfer rejected");
+    debug.assert(bad.ldaxr(asm.Width.W, x(0), asm.ZR).is_err(), "ldaxr zr base rejected");
+    debug.assert(bad.stlxr(asm.Width.X, asm.SP, x(2), x(1)).is_err(), "stlxr sp status rejected");
+    debug.assert(bad.stlxr(asm.Width.X, x(4), asm.SP, x(1)).is_err(), "stlxr sp transfer rejected");
+    debug.assert(bad.stlxr(asm.Width.X, x(4), x(2), asm.ZR).is_err(), "stlxr zr base rejected");
+    debug.assert(bad.stlxr(asm.Width.X, x(2), x(2), x(1)).is_err(), "stlxr status == transfer rejected");
+    debug.assert(bad.stlxr(asm.Width.X, x(1), x(2), x(1)).is_err(), "stlxr status == base rejected");
+    debug.assert(bad.offset() == 0, "rejected sysreg/atomic writes nothing");
+}
+
+test fn long_branches() {
+    let mut a = asm.Asm.new();
+    a.set_long_branches(true);
+    let l = a.new_label();
+    a.b_cond(asm.Cond.Eq, l).unwrap();
+    a.cbz(asm.Width.X, x(0), l).unwrap();
+    a.cbnz(asm.Width.W, x(1), l).unwrap();
+    a.tbz(x(2), 3, l).unwrap();
+    a.tbnz(x(2), 40, l).unwrap();
+    a.b_cond(asm.Cond.Al, l).unwrap();
+    let far: u32 = 300000;
+    for _ in 0..far {
+        a.nop();
+    }
+    a.bind(l).unwrap();
+    let ws = enc_words(a);
+    let target = 11 + far;
+    let inv = [0x5400_0041u32, 0xb500_0040, 0x3400_0041, 0x3718_0042, 0xb640_0042];
+    for k in 0..5u32 {
+        let ku = k as usize;
+        debug.assert(ws[2 * ku] == inv[ku], "inverted long branch");
+        let b = ws[2 * ku + 1];
+        debug.assert((b & 0xfc00_0000) == 0x1400_0000, "b after inverted branch");
+        debug.assert((b & 0x03ff_ffff) == target - (2 * k + 1), "b offset");
+    }
+    debug.assert(ws[10] == (0x1400_0000 | (1 + far)), "b.al is plain b");
+
+    let mut b = asm.Asm.new();
+    let lb = b.new_label();
+    b.b_cond(asm.Cond.Eq, lb).unwrap();
+    for _ in 0..far {
+        b.nop();
+    }
+    b.bind(lb).unwrap();
+    let far_err = match b.finish() {
+        Result.Err(e) => match e {
+            asm.EncError.BranchRange(got_l) => got_l.id() == lb.id(),
+            _ => false,
+        },
+        Result.Ok(_) => false,
+    };
+    debug.assert(far_err, "short branch over 1MiB fails with BranchRange");
+}
+
+test fn invalid_operands_and_ranges() {
+    let mut a = asm.Asm.new();
+    debug.assert(a.add(asm.Width.X, x(0), x(1), asm.SP).is_err(), "rm cannot be sp");
+    debug.assert(a.addsub_imm(inst.AddSub.Add, asm.Width.X, asm.ZR, x(1), 1).is_err(), "add imm rd sp-or-reg");
+    debug.assert(a.addsub_imm(inst.AddSub.Adds, asm.Width.X, asm.SP, x(1), 1).is_err(), "adds rd zr-or-reg");
+    debug.assert(a.addsub_imm(inst.AddSub.Add, asm.Width.X, x(0), asm.ZR, 1).is_err(), "add rn zr");
+    debug.assert(a.logic_reg(inst.Logic.And, asm.Width.X, asm.SP, x(1), x(2), inst.Shift.Lsl, 0).is_err(), "logic_reg sp");
+    debug.assert(a.logic_imm(inst.Logic.Ands, asm.Width.X, asm.SP, x(1), 0xff).is_err(), "ands imm sp");
+    debug.assert(a.mul(asm.Width.X, asm.SP, x(1), x(2)).is_err(), "mul sp");
+    debug.assert(a.ldr(inst.MemSize.X, asm.SP, inst.Addr.Off(x(1), 0)).is_err(), "ldr rt sp");
+    debug.assert(a.ldr(inst.MemSize.X, x(0), inst.Addr.Off(asm.ZR, 0)).is_err(), "ldr base zr");
+    debug.assert(a.br(asm.ZR).is_err() && a.blr(asm.SP).is_err(), "br/blr sp/zr");
+    debug.assert(a.addr_of_sym(asm.SP, 0, 0).is_err(), "addr_of_sym sp");
+    debug.assert(a.addsub_imm(inst.AddSub.Add, asm.Width.X, x(0), x(1), 4097).is_err(), "add imm 4097");
+    debug.assert(a.addsub_imm(inst.AddSub.Add, asm.Width.X, x(0), x(1), 1u64 << 24).is_err(), "add imm 2^24");
+    debug.assert(a.logic_imm(inst.Logic.And, asm.Width.X, x(0), x(1), 0).is_err(), "logic_imm 0");
+    debug.assert(a.logic_imm(inst.Logic.And, asm.Width.X, x(0), x(1), 0x1234).is_err(), "logic_imm non-bitmask");
+    debug.assert(a.logic_imm(inst.Logic.Bic, asm.Width.X, x(0), x(1), 0xff).is_err(), "logic_imm bic");
+    debug.assert(a.logic_imm(inst.Logic.And, asm.Width.W, x(0), x(1), 0x1_0000_0000).is_err(), "logic_imm W 33-bit");
+    debug.assert(a.movz(asm.Width.X, x(0), 0x1_0000, 0).is_err(), "movz imm16 > 0xffff");
+    debug.assert(a.movz(asm.Width.W, x(0), 1, 32).is_err(), "movz W shift 32");
+    debug.assert(a.movz(asm.Width.X, x(0), 1, 8).is_err(), "movz shift 8");
+    debug.assert(a.mov_imm(asm.Width.W, x(0), 0x1_0000_0000).is_err(), "mov_imm W > u32");
+    debug.assert(a.shift_imm(inst.Shift.Lsl, asm.Width.W, x(0), x(1), 32).is_err(), "shift_imm W 32");
+    debug.assert(a.addsub_reg(inst.AddSub.Add, asm.Width.X, x(0), x(1), x(2), inst.Shift.Ror, 1).is_err(), "add ror");
+    debug.assert(a.addsub_reg(inst.AddSub.Add, asm.Width.X, asm.SP, x(1), x(2), inst.Shift.Lsl, 5).is_err(), "add sp lsl 5");
+    debug.assert(a.ldr(inst.MemSize.X, x(0), inst.Addr.Off(x(1), 32768)).is_err(), "ldr off 32768");
+    debug.assert(a.ldr(inst.MemSize.X, x(0), inst.Addr.Off(x(1), -257)).is_err(), "ldr off -257");
+    debug.assert(a.ldr(inst.MemSize.X, x(0), inst.Addr.Pre(x(1), 256)).is_err(), "ldr pre 256");
+    debug.assert(a.ldr(inst.MemSize.X, x(1), inst.Addr.Pre(x(1), 8)).is_err(), "ldr writeback transfer == base");
+    debug.assert(a.ldrs(inst.MemSize.W, asm.Width.W, x(0), inst.Addr.Off(x(1), 0)).is_err(), "ldrs W->W");
+    debug.assert(a.ldrs(inst.MemSize.X, asm.Width.X, x(0), inst.Addr.Off(x(1), 0)).is_err(), "ldrs X->X");
+    debug.assert(a.ldp(asm.Width.X, x(0), x(0), inst.Addr.Off(x(1), 0)).is_err(), "ldp same reg");
+    debug.assert(a.ldp(asm.Width.X, x(0), x(1), inst.Addr.Off(x(2), 4)).is_err(), "ldp misaligned");
+    debug.assert(a.ldp(asm.Width.X, x(0), x(1), inst.Addr.Off(x(2), 512)).is_err(), "ldp range");
+    debug.assert(a.stp(asm.Width.X, x(0), x(1), inst.Addr.Pre(x(0), -16)).is_err(), "stp writeback base");
+    debug.assert(a.ldp(asm.Width.X, x(0), x(1), inst.Addr.Idx.{ base: x(2), index: x(3), ext: inst.IdxExt.Lsl, scaled: false }).is_err(), "ldp idx");
+    debug.assert(a.ccmp(asm.Width.X, x(0), x(1), 16, asm.Cond.Eq).is_err(), "ccmp nzcv");
+    debug.assert(a.ccmp_imm(asm.Width.X, x(0), 32, 0, asm.Cond.Eq).is_err(), "ccmp imm5");
+    debug.assert(a.cset(asm.Width.X, x(0), asm.Cond.Al).is_err(), "cset al");
+    debug.assert(a.tbz(x(0), 64, asm.Label.from_raw(0)).is_err(), "tbz bit 64");
+    debug.assert(a.fmov_imm(asm.Fp.D, vr(0), 0.1).is_err(), "fmov_imm 0.1");
+    debug.assert(a.fmov_imm(asm.Fp.D, vr(0), 0.0 / 0.0).is_err(), "fmov_imm NaN");
+    debug.assert(a.fcvt(asm.Fp.D, vr(0), asm.Fp.D, vr(1)).is_err(), "fcvt same prec");
+    debug.assert(a.sxt(asm.Width.W, x(0), x(1), inst.Ext.W).is_err(), "sxt W->W");
+    debug.assert(a.offset() == 0, "failed instructions emit nothing");
+    debug.assert(enc_err_is(a.add(asm.Width.X, x(0), x(1), asm.SP), "invalid operands: sp is not allowed here (register 31 is xzr)"), "zr error text");
+    debug.assert(enc_err_is(a.ldr(inst.MemSize.X, x(0), inst.Addr.Off(asm.ZR, 0)), "invalid operands: xzr is not allowed here (register 31 is sp)"), "sp error text");
+
+    let mut b = asm.Asm.new();
+    let l = b.new_label();
+    debug.assert(b.b(asm.Label.from_raw(9)).is_err(), "unknown label");
+    b.tbz(x(0), 0, l).unwrap();
+    for _ in 0..8192u32 {
+        b.nop();
+    }
+    b.bind(l).unwrap();
+    let tbz_err = match b.finish() {
+        Result.Err(e) => match e {
+            asm.EncError.BranchRange(gl) => gl.id() == l.id(),
+            _ => false,
+        },
+        Result.Ok(_) => false,
+    };
+    debug.assert(tbz_err, "tbz +-32KiB");
+
+    let mut c = asm.Asm.new();
+    let m = c.new_label();
+    c.b(m).unwrap();
+    let unb_err = match c.finish() {
+        Result.Err(e) => match e {
+            asm.EncError.LabelUnbound(gl) => gl.id() == m.id(),
+            _ => false,
+        },
+        Result.Ok(_) => false,
+    };
+    debug.assert(unb_err, "unbound label");
+}
+
+// Counts rejected encodings across all fallible encoders; each rejection must emit nothing.
+fn scalar_rejections(a: &mut asm.Asm, bad_reg_zr: asm.Reg, bad_reg_sp: asm.Reg, bad_addr: inst.Addr, foreign_l: asm.Label) -> u32 {
+    let mut n: u32 = 0;
+    n = n + rejected(a.movz(asm.Width.W, bad_reg_sp, 1, 0));
+    n = n + rejected(a.movn(asm.Width.X, bad_reg_sp, 1, 0));
+    n = n + rejected(a.movk(asm.Width.X, bad_reg_sp, 1, 0));
+    n = n + rejected(a.mov_imm(asm.Width.W, x(0), 0x1_0000_0000));
+    n = n + rejected(a.mov(asm.Width.X, bad_reg_sp, x(0)));
+    n = n + rejected(a.addsub_imm(inst.AddSub.Add, asm.Width.X, bad_reg_zr, x(0), 1));
+    n = n + rejected(a.addsub_reg(inst.AddSub.Adds, asm.Width.X, bad_reg_sp, x(0), x(1), inst.Shift.Lsl, 0));
+    n = n + rejected(a.add(asm.Width.X, x(0), x(1), bad_reg_sp));
+    n = n + rejected(a.sub(asm.Width.W, x(0), x(1), bad_reg_sp));
+    n = n + rejected(a.cmp(asm.Width.X, x(0), bad_reg_sp));
+    n = n + rejected(a.cmp_imm(asm.Width.X, bad_reg_zr, 1));
+    n = n + rejected(a.cmn_imm(asm.Width.W, bad_reg_zr, 1));
+    n = n + rejected(a.neg(asm.Width.X, bad_reg_sp, x(0)));
+    n = n + rejected(a.logic_reg(inst.Logic.And, asm.Width.X, bad_reg_sp, x(0), x(1), inst.Shift.Lsl, 0));
+    n = n + rejected(a.logic_imm(inst.Logic.Bic, asm.Width.X, x(0), x(1), 0xff));
+    n = n + rejected(a.mvn(asm.Width.X, bad_reg_sp, x(0)));
+    n = n + rejected(a.tst(asm.Width.X, bad_reg_sp, x(0)));
+    n = n + rejected(a.tst_imm(asm.Width.X, x(0), 0));
+    n = n + rejected(a.shift_reg(inst.Shift.Lsl, asm.Width.X, bad_reg_sp, x(0), x(1)));
+    n = n + rejected(a.sbfm(asm.Width.W, x(0), x(1), 32, 0));
+    n = n + rejected(a.ubfm(asm.Width.W, x(0), x(1), 0, 32));
+    n = n + rejected(a.shift_imm(inst.Shift.Asr, asm.Width.W, x(0), x(1), 32));
+    n = n + rejected(a.sxt(asm.Width.W, x(0), x(1), inst.Ext.W));
+    n = n + rejected(a.uxt(bad_reg_sp, x(1), inst.Ext.B));
+    n = n + rejected(a.madd(asm.Width.X, bad_reg_sp, x(0), x(1), x(2)));
+    n = n + rejected(a.msub(asm.Width.X, x(0), bad_reg_sp, x(1), x(2)));
+    n = n + rejected(a.mul(asm.Width.X, x(0), x(1), bad_reg_sp));
+    n = n + rejected(a.smulh(bad_reg_sp, x(1), x(2)));
+    n = n + rejected(a.umulh(x(0), bad_reg_sp, x(2)));
+    n = n + rejected(a.smull(x(0), x(1), bad_reg_sp));
+    n = n + rejected(a.umull(bad_reg_sp, x(1), x(2)));
+    n = n + rejected(a.udiv(asm.Width.X, bad_reg_sp, x(1), x(2)));
+    n = n + rejected(a.sdiv(asm.Width.W, x(0), x(1), bad_reg_sp));
+    n = n + rejected(a.csel(asm.Width.X, bad_reg_sp, x(1), x(2), asm.Cond.Eq));
+    n = n + rejected(a.csinc(asm.Width.X, x(0), bad_reg_sp, x(2), asm.Cond.Eq));
+    n = n + rejected(a.csinv(asm.Width.X, x(0), x(1), bad_reg_sp, asm.Cond.Eq));
+    n = n + rejected(a.csneg(asm.Width.X, bad_reg_sp, x(1), x(2), asm.Cond.Eq));
+    n = n + rejected(a.cset(asm.Width.X, x(0), asm.Cond.Al));
+    n = n + rejected(a.csetm(asm.Width.X, x(0), asm.Cond.Nv));
+    n = n + rejected(a.ccmp(asm.Width.X, x(0), x(1), 16, asm.Cond.Eq));
+    n = n + rejected(a.ccmp_imm(asm.Width.X, x(0), 32, 0, asm.Cond.Eq));
+    n = n + rejected(a.ccmn(asm.Width.X, x(0), bad_reg_sp, 0, asm.Cond.Eq));
+    n = n + rejected(a.b(foreign_l));
+    n = n + rejected(a.bl(foreign_l));
+    n = n + rejected(a.b_cond(asm.Cond.Eq, foreign_l));
+    n = n + rejected(a.cbz(asm.Width.X, x(0), foreign_l));
+    n = n + rejected(a.cbnz(asm.Width.W, bad_reg_sp, foreign_l));
+    n = n + rejected(a.tbz(x(0), 64, foreign_l));
+    n = n + rejected(a.tbnz(bad_reg_sp, 0, foreign_l));
+    n = n + rejected(a.br(bad_reg_zr));
+    n = n + rejected(a.blr(bad_reg_sp));
+    n = n + rejected(a.ret_reg(bad_reg_zr));
+    n = n + rejected(a.adr(bad_reg_sp, foreign_l));
+    n = n + rejected(a.adrp_sym(bad_reg_sp, 0, 0));
+    n = n + rejected(a.add_lo12_sym(bad_reg_zr, x(0), 0, 0));
+    n = n + rejected(a.addr_of_sym(bad_reg_sp, 0, 0));
+    n = n + rejected(a.ldr_lo12_sym(inst.MemSize.X, bad_reg_sp, x(0), 0, 0));
+    n = n + rejected(a.ldr(inst.MemSize.X, x(0), bad_addr));
+    n = n + rejected(a.ldrs(inst.MemSize.X, asm.Width.X, x(0), bad_addr));
+    n = n + rejected(a.str(inst.MemSize.W, x(0), bad_addr));
+    n = n + rejected(a.ldr_fp(inst.VecSize.D, vr(0), bad_addr));
+    n = n + rejected(a.str_fp(inst.VecSize.Q, vr(0), bad_addr));
+    n = n + rejected(a.ldr_lit(asm.Width.X, bad_reg_sp, foreign_l));
+    n = n + rejected(a.ldr_fp_lit(inst.VecSize.S, vr(0), foreign_l));
+    n = n + rejected(a.ldp(asm.Width.X, x(0), x(0), inst.Addr.Off(x(1), 0)));
+    n = n + rejected(a.stp(asm.Width.X, x(0), x(1), bad_addr));
+    n = n + rejected(a.ldp_fp(inst.VecSize.Q, vr(0), vr(0), inst.Addr.Off(x(1), 0)));
+    n = n + rejected(a.stp_fp(inst.VecSize.D, vr(0), vr(1), bad_addr));
+    n = n + rejected(a.mrs_tpidr_el0(bad_reg_sp));
+    n = n + rejected(a.msr_tpidr_el0(bad_reg_sp));
+    n = n + rejected(a.ldar(asm.Width.X, bad_reg_sp, x(1)));
+    n = n + rejected(a.ldaxr(asm.Width.W, x(0), bad_reg_zr));
+    n = n + rejected(a.stlxr(asm.Width.X, x(4), x(4), x(1)));
+    n = n + rejected(a.fmov_to_gpr(asm.Fp.D, bad_reg_sp, vr(0)));
+    n = n + rejected(a.fmov_from_gpr(asm.Fp.S, vr(0), bad_reg_sp));
+    n = n + rejected(a.fmov_imm(asm.Fp.D, vr(0), 0.1));
+    n = n + rejected(a.fcvt(asm.Fp.S, vr(0), asm.Fp.S, vr(1)));
+    n = n + rejected(a.scvtf(asm.Fp.D, vr(0), asm.Width.X, bad_reg_sp));
+    n = n + rejected(a.ucvtf(asm.Fp.S, vr(0), asm.Width.W, bad_reg_sp));
+    n = n + rejected(a.fcvt_int(inst.FcvtRound.Ns, asm.Width.X, bad_reg_sp, asm.Fp.D, vr(0)));
+    n = n + rejected(a.fcvtzs(asm.Width.X, bad_reg_sp, asm.Fp.D, vr(0)));
+    n = n + rejected(a.fcvtzu(asm.Width.W, bad_reg_sp, asm.Fp.S, vr(0)));
+    n = n + rejected(a.rbit(asm.Width.X, bad_reg_sp, x(1)));
+    n = n + rejected(a.clz(asm.Width.W, x(0), bad_reg_sp));
+    return n;
+}
+
+test fn rejected_forms_write_nothing() {
+    let mut a = asm.Asm.new();
+    let mut other = asm.Asm.new();
+    let fl = other.new_label();
+    let bad_addr = inst.Addr.Off(x(1), 32768);
+    let n = scalar_rejections(&mut a, asm.ZR, asm.SP, bad_addr, fl);
+    let n_idx = scalar_rejections(&mut a, asm.ZR, asm.SP, inst.Addr.Idx.{ base: asm.ZR, index: x(0), ext: inst.IdxExt.Lsl, scaled: false }, fl);
+    debug.assert(n == 84 && n_idx == 84, "every fallible scalar encoder rejects");
+    debug.assert(a.offset() == 0 && a.relocs().len() == 0 && a.features() == 0, "a rejected instruction writes nothing");
+}
+
+test fn prop_logical_round_trip() {
+    let mut r = Rng.{ s: 0x1234_5678_9abc_def1 };
+    for _ in 0..1000u32 {
+        let wide = r.below(2) == 0;
+        let bits: u32 = if wide then 64 else 32;
+        let v0 = r.next();
+        let v = if wide then v0 else v0 & 0xffff_ffff;
+        match asm.encode_logical(v, bits) {
+            Option.Some((n, rot, s)) => {
+                debug.assert(asm.decode_logical(n, rot, s, bits).unwrap() == v, "arbitrary logical decode");
+            }
+            Option.None => {}
+        }
+        let esize = (1 + r.below(6)) as% u32;
+        let es = 1u32 << esize;
+        if es <= bits {
+            let ones = (1 + r.below((es - 1) as u64)) as% u32;
+            let rot = (r.below(es as u64)) as% u32;
+            let mask = if es == 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << (es as u64)) - 1;
+            let run = (1u64 << (ones as u64)) - 1;
+            let elt = if rot == 0 then run else ((run >> (rot as u64)) | (run << ((es - rot) as u64))) & mask;
+            let mut m: u64 = 0;
+            let mut i: u32 = 0;
+            while i < bits {
+                m = m | (elt << (i as u64));
+                i = i + es;
+            }
+            let (n, rr, ss) = asm.encode_logical(m, bits).unwrap();
+            debug.assert(asm.decode_logical(n, rr, ss, bits).unwrap() == m, "constructed logical round-trip");
+        }
+    }
+}
+
+test fn prop_mov_imm_materializes() {
+    let mut r = Rng.{ s: 0x2468_ace0_1357_9bdf };
+    for k in 0..1000u32 {
+        let raw = r.next();
+        let shape = k % 4;
+        let v_shaped = if shape == 0 then raw else if shape == 1 then raw & 0xffff_0000_ffff else if shape == 2 then ~(raw & 0xffff_0000) else raw >> (raw % 64);
+        let wide = r.below(2) == 0;
+        let w = if wide then asm.Width.X else asm.Width.W;
+        let bits: u32 = if wide then 64 else 32;
+        let v = if wide then v_shaped else v_shaped & 0xffff_ffff;
+        let mut a = asm.Asm.new();
+        a.mov_imm(w, x(3), v).unwrap();
+        let ws = enc_words(a);
+        debug.assert(ws.len() <= (bits / 16) as usize, "mov_imm word count");
+        debug.assert(simulate_mov_imm(ws.as_slice(), bits) == v, "mov_imm materializes exact value");
+    }
+}
+
+test fn prop_add_imm_and_ldst_fields() {
+    let mut r = Rng.{ s: 0x9988_7766_5544_3322 };
+    for _ in 0..1000u32 {
+        let imm = r.next() & ((1u64 << 25) - 1);
+        let w = r.width();
+        let mut a = asm.Asm.new();
+        let ok = a.addsub_imm(inst.AddSub.Add, w, x(1), asm.SP, imm).is_ok();
+        let encodable = imm < 4096 || ((imm & 0xfff) == 0 && imm < (1u64 << 24));
+        debug.assert(ok == encodable, "addsub_imm encodability matches");
+        if ok {
+            let word = enc_words(a)[0];
+            let decoded = (((word >> 10) & 0xfff) as u64) << ((12 * ((word >> 22) & 1)) as u64);
+            debug.assert(decoded == imm, "addsub_imm field round-trip");
+        }
+    }
+    let sizes = [inst.MemSize.B, inst.MemSize.H, inst.MemSize.W, inst.MemSize.X];
+    for _ in 0..1000u32 {
+        let off = (r.below(40300) as% i64) - 300;
+        let sz = sizes[r.below(4) as usize];
+        let scale = sz.scale();
+        let mut a = asm.Asm.new();
+        let res = a.ldr(sz, x(0), inst.Addr.Off(x(1), off));
+        let unit = 1i64 << (scale as i64);
+        let scaled = off >= 0 && off % unit == 0 && off / unit < 4096;
+        let unscaled = off >= -256 && off <= 255;
+        debug.assert(res.is_ok() == (scaled || unscaled), "ldst offset encodability");
+        if res.is_ok() {
+            let word = enc_words(a)[0];
+            let got: i64 = if ((word >> 24) & 1) == 1 then (((word >> 10) & 0xfff) as i64) << (scale as i64) else sx((word >> 12) & 0x1ff, 9);
+            debug.assert(got == off, "ldst offset field round-trip");
+        }
+    }
+}
+
+test fn prop_branch_displacement() {
+    let mut r = Rng.{ s: 0x1122_3344_5566_7788 };
+    for _ in 0..100u32 {
+        let fwd = r.below(3000) as% u32;
+        let back = r.below(3000) as% u32;
+        let mut a = asm.Asm.new();
+        let top = a.new_label();
+        let end = a.new_label();
+        a.bind(top).unwrap();
+        for _ in 0..back {
+            a.nop();
+        }
+        let at = a.offset();
+        a.b(top).unwrap();
+        a.b_cond(asm.Cond.Ne, end).unwrap();
+        a.cbz(asm.Width.X, x(0), top).unwrap();
+        a.tbz(x(0), 5, end).unwrap();
+        a.adr(x(1), end).unwrap();
+        for _ in 0..fwd {
+            a.nop();
+        }
+        a.bind(end).unwrap();
+        let endo = a.offset() as i64;
+        let ws = enc_words(a);
+        let i = (at / 4) as usize;
+        let p0 = at as i64;
+        debug.assert(p0 + 4 * sx(ws[i] & 0x3ff_ffff, 26) == 0, "b backward");
+        debug.assert(p0 + 4 + 4 * sx((ws[i + 1] >> 5) & 0x7ffff, 19) == endo, "b.cond forward");
+        debug.assert(p0 + 8 + 4 * sx((ws[i + 2] >> 5) & 0x7ffff, 19) == 0, "cbz backward");
+        debug.assert(p0 + 12 + 4 * sx((ws[i + 3] >> 5) & 0x3fff, 14) == endo, "tbz forward");
+        let adr = ws[i + 4];
+        let immhi = (adr >> 5) & 0x7ffff;
+        let immlo = (adr >> 29) & 3;
+        debug.assert(p0 + 16 + sx((immhi << 2) | immlo, 21) == endo, "adr forward");
+    }
+}
+
+test fn prop_no_panics_and_error_atomicity() {
+    let mut r = Rng.{ s: 0xdead_beef_cafe_babe };
+    let regs_all = [x(0), x(1), x(7), x(15), x(29), x(30), asm.SP, asm.ZR];
+    let sizes = [inst.MemSize.B, inst.MemSize.H, inst.MemSize.W, inst.MemSize.X];
+    let exts = [inst.Ext.B, inst.Ext.H, inst.Ext.W];
+    let mut a = asm.Asm.new();
+    let l = a.new_label();
+    for _ in 0..1500u32 {
+        let before = a.offset();
+        let before_rel = a.relocs().len();
+        let k = r.below(30) as% u32;
+        let w = r.width();
+        let r1 = regs_all[r.below(8) as usize];
+        let r2 = regs_all[r.below(8) as usize];
+        let r3 = regs_all[r.below(8) as usize];
+        let imm = r.next() as% i64;
+        let small = r.next() as% u32;
+        let v1 = vr((small % 32) as% u8);
+        let sz = sizes[(small % 4) as usize];
+        let addr = match small % 4 {
+            0 => inst.Addr.Off(r2, imm >> 40),
+            1 => inst.Addr.Pre(r2, imm >> 52),
+            2 => inst.Addr.Post(r2, imm >> 52),
+            _ => inst.Addr.Idx.{ base: r2, index: r3, ext: inst.IdxExt.Sxtw, scaled: (small & 8) != 0 },
+        };
+        let res = match k {
+            0 => a.mov_imm(w, r1, imm as% u64),
+            1 => a.addsub_imm(inst.AddSub.Subs, w, r1, r2, (imm as% u64) >> ((small % 64) as u64)),
+            2 => a.addsub_reg(inst.AddSub.Add, w, r1, r2, r3, inst.Shift.Lsl, small % 70),
+            3 => a.logic_imm(inst.Logic.And, w, r1, r2, imm as% u64),
+            4 => a.logic_reg(inst.Logic.Orr, w, r1, r2, r3, inst.Shift.Ror, small % 70),
+            5 => a.shift_imm(inst.Shift.Asr, w, r1, r2, small % 70),
+            6 => a.ldr(sz, r1, addr),
+            7 => a.str(sz, r1, addr),
+            8 => a.ldrs(sz, w, r1, addr),
+            9 => a.ldp(w, r1, r3, addr),
+            10 => a.stp_fp(inst.VecSize.Q, v1, v1, addr),
+            11 => a.ldr_fp(inst.VecSize.D, v1, addr),
+            12 => a.madd(w, r1, r2, r3, r1),
+            13 => a.csel(w, r1, r2, r3, asm.Cond.of_code(small % 16)),
+            14 => a.ccmp_imm(w, r1, small % 40, small % 20, asm.Cond.Eq),
+            15 => a.movz(w, r1, (imm as% u64) >> 40, small % 70),
+            16 => a.cbz(w, r1, l),
+            17 => a.tbnz(r1, small % 70, l),
+            18 => a.br(r1),
+            19 => a.fmov_imm(asm.Fp.D, v1, mem.f64_from_bits(imm as% u64)),
+            20 => a.fcvtzs(w, r1, asm.Fp.S, v1),
+            21 => a.scvtf(asm.Fp.D, v1, w, r1),
+            22 => a.addr_of_sym(r1, 0, imm),
+            23 => a.ldr_lo12_sym(sz, r1, r2, 0, imm),
+            24 => a.mov(w, r1, r2),
+            25 => a.sxt(w, r1, r2, exts[(small % 3) as usize]),
+            26 => a.mrs_tpidr_el0(r1),
+            27 => a.msr_tpidr_el0(r1),
+            28 => a.ldar(w, r1, r2),
+            _ => a.stlxr(w, r1, r2, r3),
+        };
+        if res.is_err() {
+            debug.assert(a.offset() == before && a.relocs().len() == before_rel, "err leaves buffer and relocs unchanged");
+        }
+    }
+    a.bind(l).unwrap();
+    debug.assert(a.finish().is_ok(), "fuzz sequence finishes");
+}
+
+test fn random_loads_stores() {
+    let mut r = Rng.{ s: 0x0123_4567_89ab_cdef };
+    let mut a = asm.Asm.new();
+    let sizes = [inst.MemSize.B, inst.MemSize.H, inst.MemSize.W, inst.MemSize.X];
+    let mut want_rt = vec.Vec::<u8>.with_capacity(3000);
+    let mut want_rn = vec.Vec::<u8>.with_capacity(3000);
+    let mut want_off = vec.Vec::<i64>.with_capacity(3000);
+    let mut want_mode = vec.Vec::<u8>.with_capacity(3000);
+    for _ in 0..3000u32 {
+        let sz = sizes[r.below(4) as usize];
+        let scale = sz.scale();
+        let rt = r.reg();
+        let base = r.reg_or_sp();
+        let store = r.below(2) == 0;
+        let kind = r.below(4);
+        if kind == 0 {
+            let off = (r.below(4096) as% i64) << (scale as i64);
+            if store { a.str(sz, rt, inst.Addr.Off(base, off)).unwrap(); } else { a.ldr(sz, rt, inst.Addr.Off(base, off)).unwrap(); }
+            want_rt.push(rt.num());
+            want_rn.push(base.num());
+            want_off.push(off);
+            want_mode.push(scale as% u8);
+        } else if kind == 1 {
+            let mut off = (r.below(512) as% i64) - 256;
+            let unit = 1i64 << (scale as i64);
+            if off >= 0 && off % unit == 0 { off = -off - 1; }
+            if store { a.str(sz, rt, inst.Addr.Off(base, off)).unwrap(); } else { a.ldr(sz, rt, inst.Addr.Off(base, off)).unwrap(); }
+            want_rt.push(rt.num());
+            want_rn.push(base.num());
+            want_off.push(off);
+            want_mode.push(10 + (scale as% u8));
+        } else if kind == 2 {
+            let off = (r.below(512) as% i64) - 256;
+            let pre = r.below(2) == 0;
+            let b = if base.num() == rt.num() then asm.SP else base;
+            let ad = if pre then inst.Addr.Pre(b, off) else inst.Addr.Post(b, off);
+            if store { a.str(sz, rt, ad).unwrap(); } else { a.ldr(sz, rt, ad).unwrap(); }
+            want_rt.push(rt.num());
+            want_rn.push(b.num());
+            want_off.push(off);
+            want_mode.push(if pre then 20 else 30);
+        } else {
+            let is_x_pair = sz.scale() == 3 || sz.scale() == 1;
+            let w = if is_x_pair then asm.Width.X else asm.Width.W;
+            let unit: i64 = if is_x_pair then 8 else 4;
+            let off = ((r.below(128) as% i64) - 64) * unit;
+            let mut rt2 = r.reg();
+            if rt2.num() == rt.num() { rt2 = x((rt.num() + 1) % 31); }
+            let mode = r.below(3);
+            let b = if mode != 0 && (base.num() == rt.num() || base.num() == rt2.num()) then asm.SP else base;
+            let ad = if mode == 0 then inst.Addr.Off(b, off) else if mode == 1 then inst.Addr.Pre(b, off) else inst.Addr.Post(b, off);
+            if store { a.stp(w, rt, rt2, ad).unwrap(); } else { a.ldp(w, rt, rt2, ad).unwrap(); }
+            want_rt.push(rt.num());
+            want_rn.push(b.num());
+            want_off.push(off);
+            want_mode.push(if is_x_pair then 43 else 42);
+        }
+    }
+    let ws = enc_words(a);
+    debug.assert(ws.len() == 3000, "3000 random loads/stores");
+    for i in 0..3000usize {
+        let word = ws[i];
+        let m = want_mode.as_slice()[i];
+        debug.assert((word & 0x1f) == (want_rt.as_slice()[i] as u32), "rt matches");
+        debug.assert(((word >> 5) & 0x1f) == (want_rn.as_slice()[i] as u32), "rn matches");
+        if m < 10 {
+            debug.assert((((word >> 10) & 0xfff) as i64) << (m as i64) == want_off.as_slice()[i], "scaled off");
+        } else if m < 20 {
+            debug.assert(sx((word >> 12) & 0x1ff, 9) == want_off.as_slice()[i], "unscaled off");
+        } else if m < 40 {
+            debug.assert(sx((word >> 12) & 0x1ff, 9) == want_off.as_slice()[i], "pre/post off");
+        } else {
+            let sc: i64 = (m - 40) as i64;
+            debug.assert((sx((word >> 15) & 0x7f, 7) << sc) == want_off.as_slice()[i], "pair off");
+        }
+    }
+}
+
+test fn random_immediates() {
+    let mut r = Rng.{ s: 0xfeed_face_cafe_beef };
+    let mut a = asm.Asm.new();
+    let mut kind = vec.Vec::<u8>.with_capacity(3000);
+    let mut want_imm = vec.Vec::<u64>.with_capacity(3000);
+    let mut want_bits = vec.Vec::<u32>.with_capacity(3000);
+    let logic_ops = [inst.Logic.And, inst.Logic.Eor, inst.Logic.Ands, inst.Logic.Orr];
+    let reg_ops = [inst.Logic.And, inst.Logic.Bic, inst.Logic.Eor, inst.Logic.Eon];
+    let shifts = [inst.Shift.Lsl, inst.Shift.Lsr, inst.Shift.Asr, inst.Shift.Ror];
+    for _ in 0..3000u32 {
+        let w = r.width();
+        let bits = w.bits();
+        let c = r.below(4);
+        if c == 0 {
+            let rd = r.reg_or_sp();
+            let rn = r.reg_or_sp();
+            let sub = r.below(2) == 0;
+            let shifted = r.below(3) == 0;
+            let imm12 = r.below(4096);
+            let imm = if shifted then imm12 << 12 else imm12;
+            let op = if sub then inst.AddSub.Sub else inst.AddSub.Add;
+            a.addsub_imm(op, w, rd, rn, imm).unwrap();
+            kind.push(0);
+            want_imm.push(imm);
+            want_bits.push(bits);
+        } else if c == 1 {
+            let op = logic_ops[r.below(4) as usize];
+            let rd = match op {
+                inst.Logic.Ands => r.reg(),
+                _ => r.reg_or_sp(),
+            };
+            let rn = r.reg();
+            let imm = rand_bitmask(&mut r, bits);
+            a.logic_imm(op, w, rd, rn, imm).unwrap();
+            kind.push(1);
+            want_imm.push(imm);
+            want_bits.push(bits);
+        } else if c == 2 {
+            let rd = r.reg();
+            let shift = (16 * r.below((bits / 16) as u64)) as% u32;
+            let imm16 = r.below(0x1_0000);
+            a.movk(w, rd, imm16, shift).unwrap();
+            kind.push(2);
+            want_imm.push(imm16 << (shift as u64));
+            want_bits.push(shift);
+        } else {
+            let rd = r.reg();
+            let rn = r.reg();
+            let rm = r.reg();
+            let op = reg_ops[r.below(4) as usize];
+            let s = shifts[r.below(4) as usize];
+            let amt = r.below(bits as u64) as% u32;
+            a.logic_reg(op, w, rd, rn, rm, s, amt).unwrap();
+            kind.push(3);
+            want_imm.push(amt as u64);
+            want_bits.push(s.code());
+        }
+    }
+    let ws = enc_words(a);
+    debug.assert(ws.len() == 3000, "3000 random immediates");
+    for i in 0..3000usize {
+        let word = ws[i];
+        let k = kind.as_slice()[i];
+        if k == 0 {
+            let dec = (((word >> 10) & 0xfff) as u64) << ((12 * ((word >> 22) & 1)) as u64);
+            debug.assert(dec == want_imm.as_slice()[i], "random addsub_imm");
+        } else if k == 1 {
+            let dec = asm.decode_logical((word >> 22) & 1, (word >> 16) & 0x3f, (word >> 10) & 0x3f, want_bits.as_slice()[i]).unwrap();
+            debug.assert(dec == want_imm.as_slice()[i], "random logic_imm");
+        } else if k == 2 {
+            let hw = ((word >> 21) & 3) as u64;
+            let imm16 = ((word >> 5) & 0xffff) as u64;
+            debug.assert(hw * 16 == (want_bits.as_slice()[i] as u64) && (imm16 << (16 * hw)) == want_imm.as_slice()[i], "random movk");
+        } else {
+            debug.assert(((word >> 22) & 3) == want_bits.as_slice()[i] && (((word >> 10) & 0x3f) as u64) == want_imm.as_slice()[i], "random logic_reg");
+        }
+    }
+}
