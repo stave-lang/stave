@@ -12,33 +12,25 @@
 	.param .u64 main$2ebools_param_launch_seq
 )
 {
-	.reg .pred %p<10>;
+	.reg .pred %p<9>;
 	.reg .b16 %rs<12>;
-	.reg .b32 %r<5>;
+	.reg .b32 %r<3>;
 	.reg .b64 %rd<4>;
-	.shared .align 4 .u32 __stave_blk_fail;
 
 	ld.param.u64 %rd2, [main$2ebools_param_error_record];
 	ld.param.u64 %rd3, [main$2ebools_param_launch_seq];
-	cvt.u32.u64 %r0, %rd3;
-	setp.eq.u64 %p6, %rd2, 0;
-	@%p6 bra $L__PROLOGUE_SHM;
-	ld.relaxed.gpu.global.u32 %r1, [%rd2+8];
-	setp.eq.u32 %p6, %r1, 0xffffffff;
-	@%p6 bra $L__PROLOGUE_SHM;
-	setp.eq.u32 %p6, %r1, %r0;
-	@%p6 bra $L__PROLOGUE_SHM;
+	cvt.u32.u64 %r1, %rd3;
+	setp.eq.u64 %p8, %rd2, 0;
+	@%p8 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p8, %r1, 0xffffffff;
+	@%p8 exit;
+	ld.relaxed.gpu.global.u32 %r2, [%rd2+8];
+	setp.eq.u32 %p8, %r2, 0xffffffff;
+	@%p8 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p8, %r2, %r1;
+	@%p8 bra $L__PROLOGUE_DONE;
 	exit;
-$L__PROLOGUE_SHM:
-	mov.u32 %r2, %tid.x;
-	mov.u32 %r3, %tid.y;
-	or.b32 %r2, %r2, %r3;
-	mov.u32 %r3, %tid.z;
-	or.b32 %r2, %r2, %r3;
-	setp.eq.u32 %p7, %r2, 0;
-	mov.b32 %r3, 0;
-	@%p7 st.shared.u32 [__stave_blk_fail], %r3;
-	bar.sync 0;
+$L__PROLOGUE_DONE:
 	ld.param.u64 %rd0, [main$2ebools_param_0];
 	ld.param.u64 %rd1, [main$2ebools_param_1];
 	ld.param.u8 %rs5, [main$2ebools_param_2];
@@ -52,12 +44,12 @@ $L__BB0:
 	not.pred %p3, %p2;
 	xor.pred %p4, %p3, %p0;
 	not.pred %p4, %p4;
-	mov.u32 %r4, 1;
-	setp.ne.u32 %p8, %r4, 0;
-	and.pred %p9, %p4, %p1;
+	mov.u32 %r0, 1;
+	setp.ne.u32 %p6, %r0, 0;
+	and.pred %p7, %p4, %p1;
 	not.pred %p5, %p4;
-	and.pred %p5, %p5, %p8;
-	or.pred %p5, %p5, %p9;
+	and.pred %p5, %p5, %p6;
+	or.pred %p5, %p5, %p7;
 	selp.b16 %rs7, 1, 0, %p5;
 	st.global.u8 [%rd0], %rs7;
 	@%p5 bra $L__E0_0;

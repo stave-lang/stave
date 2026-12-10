@@ -1,7 +1,7 @@
 // One fn as a PTX `.entry`: the header with one `.param` per fn param plus the hidden trailing
-// `error_record` and `launch_seq` params, the `.reg` and `.shared` lines, the error-record
-// prologue, the param loads, the blocks in `be.blocks.order` (the entry first, cold blocks last),
-// and the cold check-failure stubs at the end.
+// `error_record` and `launch_seq` params, the `.reg` lines (and `.shared __stave_blk_fail` when the
+// entry has runtime check stubs), the error-record prologue, the param loads, the blocks in
+// `be.blocks.order` (the entry first, cold blocks last), and the cold check-failure stubs at the end.
 //
 // - Only a fn with a body and a unit result is an entry; any other fn is refused.
 // - A block param is the register of its value; a branch with arguments copies them into the
@@ -85,8 +85,7 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
         fail_sites: vec.Vec::<u32>.new(),
     };
     let bd = blocks.body(m, f);
-    checks.prologue(&mut s, m, f);
-    if !s.failed() { load_params(&mut s, &bd); }
+    load_params(&mut s, &bd);
     let ord = blocks.order(m, f);
     let o = ord.as_slice();
     for j in 0..o.len() {
@@ -104,7 +103,15 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
         terminator(&mut s, &bd, k, next);
         if s.failed() { break; }
     }
-    if !s.failed() { checks.emit_cold(&mut s); }
+    if !s.failed() {
+        let mut body = vec.Vec::<u8>.new();
+        mem.swap(&mut body, &mut s.out);
+        checks.prologue(&mut s, m, f);
+        if !s.failed() {
+            s.out.extend_from_slice(body.as_slice());
+            checks.emit_cold(&mut s);
+        }
+    }
     if s.failed() {
         mem.swap(&mut why, &mut s.err);
         return Result.Err(why);
@@ -119,7 +126,7 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
     checks.push_hidden_params(m, f, ps.len() > 0, out);
     bytes.push_str(out, "\n)\n{\n");
     s.r.decls(out);
-    checks.decls(out);
+    checks.decls(&s, out);
     out.push(10);
     out.extend_from_slice(s.out.as_slice());
     bytes.push_str(out, "}\n");

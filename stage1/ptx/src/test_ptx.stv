@@ -1,6 +1,7 @@
 // Tests of the PTX text of small kernels: the header, the entry with its params and hidden
 // error-record params, checked int arithmetic, bounds and panic checks, cold block ordering,
 // wrapping and float ops, compares, branches with block arguments, and the refusals.
+import checks;
 import cx;
 import func;
 import isel;
@@ -85,9 +86,8 @@ test fn header_and_entry() {
     let s = t.as_slice();
     debug.assert(has(s, ".version 7.1\n.target sm_86\n.address_size 64\n"), "the header");
     debug.assert(has(s, ".visible .entry main$2ek(\n\t.param .u64 main$2ek_param_0,\n\t.param .u32 main$2ek_param_1,\n\t.param .u64 main$2ek_param_error_record,\n\t.param .u64 main$2ek_param_launch_seq\n)"), "the entry, user params, and hidden error-record params");
-    debug.assert(has(s, "\t.shared .align 4 .u32 __stave_blk_fail;\n"), "the shared block flag");
-    debug.assert(has(s, "\tld.relaxed.gpu.global.u32 "), "the prologue check");
-    debug.assert(has(s, "\tbar.sync 0;\n"), "the prologue shared barrier");
+    debug.assert(!has(s, "__stave_blk_fail") && !has(s, ".shared") && !has(s, "$L__PROLOGUE_SHM") && !has(s, "bar.sync"), "check-free kernel omits shared block flag and prologue barrier");
+    debug.assert(has(s, "\tld.relaxed.gpu.global.u32 ") && has(s, "0xffffffff;\n\t@") && has(s, " exit;\n") && has(s, "$L__PROLOGUE_DONE:\n"), "the prologue sentinel and error-record check");
     debug.assert(has(s, "\tld.param.u64 %rd0, [main$2ek_param_0];\n\tld.param.u32 %r0, [main$2ek_param_1];\n"), "the param loads");
     debug.assert(has(s, "\tst.global.u32 [%rd0], %r0;\n\tret;\n"), "the store and ret");
 }
@@ -105,7 +105,7 @@ test fn branches_copy_block_args() {
     let s = t.as_slice();
     debug.assert(has(s, "\t@%p0 bra $L__E0_0;\n"), "an edge with arguments has its own label");
     debug.assert(has(s, "\tbra $L__BB1;\n$L__E0_0:\n"), "the default edge jumps over the edge label");
-    debug.assert(!has(s, "$L__E0_0:\n\tmov.b64 %rd7, %rd1;\n\tmov.b64 %rd8, %rd2;\n\tmov.b64 %rd3, %rd7;\n\tmov.b64 %rd4, %rd8;\n\tbra"), "the last edge falls through");
+    debug.assert(has(s, "$L__E0_0:\n\tmov.b64 %rd5, %rd1;\n\tmov.b64 %rd6, %rd2;\n\tmov.b64 %rd3, %rd5;\n\tmov.b64 %rd4, %rd6;\n$L__BB1:\n") && !has(s, "$L__E0_0:\n\tmov.b64 %rd5, %rd1;\n\tmov.b64 %rd6, %rd2;\n\tmov.b64 %rd3, %rd5;\n\tmov.b64 %rd4, %rd6;\n\tbra"), "the last edge falls through");
     debug.assert(has(s, "\tsub.u64 "), "the join block");
 }
 
@@ -250,6 +250,7 @@ test fn checked_add_sub_mul_all_widths() {
     debug.assert(has(s, "\tmul.hi.s64 ") && has(s, "\tshr.s64 "), "i64 mul overflow check");
     debug.assert(has(s, "\tmul.hi.u64 "), "u64 mul overflow check");
     debug.assert(has(s, "$L__FAIL_COMMON:\n") && has(s, "\tatom.global.min.u64 "), "error-record cold handler");
+    debug.assert(has(s, ", 16777213;\n"), "missing site packs 0x003f_ffff with CK_OVERFLOW");
     debug.assert(!has(s, "trap"), "no trap emitted");
 }
 
@@ -281,6 +282,7 @@ test fn checked_div_rem_neg_and_shifts() {
     debug.assert(has(s, "\tsetp.ge.u32 ") && has(s, ", 8;\n") && has(s, "\tshl.b16 ") && has(s, "\tcvt.s16.s8 "), "i8 checked shl with range check and renorm");
     debug.assert(has(s, "\tshr.s16 "), "i8 signed shr");
     debug.assert(has(s, "\tsetp.ge.u16 ") && has(s, ", 64;\n") && has(s, "\tshr.u64 "), "u64 shr with i8 amount checked at 16-bit width");
+    debug.assert(has(s, ", 16777213;\n") && has(s, ", 16777214;\n") && has(s, ", 16777215;\n"), "missing site distinguishes overflow, divzero, and shift");
 
     let t_const_fail = ptx(&[
         "type t0 int s 32",
@@ -319,9 +321,10 @@ test fn bounds_panics_cold_order_and_sites() {
     ]);
     let s = t.as_slice();
     debug.assert(has(s, "\tcvt.u64.u32 ") && has(s, "\tsetp.ge.u64 ") && has(s, "\tsetp.le.u64 "), "mixed-width and const-index check.bounds");
-    debug.assert(has(s, "$L__FAIL_0:\n\tmov.u32 ") && has(s, ", 0;\n"), "site 0 stub");
-    debug.assert(has(s, "$L__FAIL_1:\n\tmov.u32 ") && has(s, ", 1;\n"), "site 1 stub");
-    debug.assert(has(s, "$L__FAIL_2:\n\tmov.u32 ") && has(s, ", 2;\n"), "site 2 stub");
+    debug.assert(has(s, "\t.shared .align 4 .u32 __stave_blk_fail;\n") && has(s, "$L__PROLOGUE_SHM:\n") && has(s, "\tbar.sync 0;\n"), "checked kernel emits shared block flag and prologue barrier");
+    debug.assert(has(s, "$L__FAIL_0:\n\tmov.u32 ") && has(s, ", 0;\n"), "site 0 bounds stub");
+    debug.assert(has(s, "$L__FAIL_1:\n\tmov.u32 ") && has(s, ", 4;\n"), "site 1 bounds stub");
+    debug.assert(has(s, "$L__FAIL_2:\n\tmov.u32 ") && has(s, ", 8;\n"), "site 2 bounds stub");
     debug.assert(has(s, "\tshl.b64 ") && has(s, ", 24;\n"), "24-bit site shift in winner key");
     debug.assert(has(s, "\tst.relaxed.gpu.global.u32 [") && has(s, "\tld.relaxed.gpu.global.u64 ") && has(s, "\tatom.global.min.u64 ") && has(s, "\tatom.shared.exch.b32 "), "full error-record protocol");
     let p_ret = find(s, "\tret;\n");
@@ -372,6 +375,93 @@ test fn lint_rules_enforced() {
     debug.assert(lint.check(mem.str_bytes(".version 7.1\n.target sm_86\n.address_size 64\n.func helper() {\n\tret;\n}\n"), true).is_err(), ".func rejected in kernel mode");
     debug.assert(lint.check(mem.str_bytes(".version 7.1\n.target sm_86\n.address_size 64\n.visible .entry a() {\n\tret;\n}\n.visible .entry b() {\n\tret;\n}\n"), true).is_err(), "two entries rejected in kernel mode");
     debug.assert(lint.check(mem.str_bytes(".version 7.1\n.target sm_86\n.address_size 64\n"), true).is_err(), "zero entries rejected in kernel mode");
+
+    // fast-math .approx.f32
+    debug.assert(lint_ok("\tdiv.approx.f32 %f0, %f1, %f2;\n\trcp.approx.f32 %f3, %f0;\n\trsqrt.approx.f32 %f4, %f3;\n\tex2.approx.f32 %f5, %f4;\n\tlg2.approx.f32 %f6, %f5;\n\tsin.approx.f32 %f7, %f6;\n\tcos.approx.f32 %f8, %f7;"), "fast-math .approx.f32 ops pass lint");
+    debug.assert(!lint_ok("\tdiv.approx.f64 %fd0, %fd1, %fd2;"), "div.approx.f64 rejected");
+    debug.assert(!lint_ok("\trcp.approx.f64 %fd0, %fd1;"), "rcp.approx.f64 rejected");
+    debug.assert(!lint_ok("\tadd.approx.f32 %f0, %f1, %f2;"), "add.approx.f32 rejected");
+    debug.assert(!lint_ok("\tsqrt.approx.f32 %f0, %f1;"), "sqrt.approx.f32 rejected");
+    debug.assert(!lint_ok("\tdiv.approx.rn.f32 %f0, %f1, %f2;"), "div.approx.rn.f32 rejected");
+
+    // cvt rounding rules
+    debug.assert(lint_ok("\tcvt.rn.f32.s32 %f0, %r0;\n\tcvt.rn.f32.f64 %f1, %fd0;\n\tcvt.f64.f32 %fd1, %f1;\n\tcvt.rzi.s32.f64 %r1, %fd1;\n\tcvt.rni.s32.f32 %r2, %f0;\n\tcvt.s16.s8 %rs0, %rs1;"), "valid cvt forms pass lint");
+    debug.assert(!lint_ok("\tcvt.f32.s32 %f0, %r0;"), "int-to-float cvt without .rn rejected");
+    debug.assert(!lint_ok("\tcvt.rz.f32.s32 %f0, %r0;"), "int-to-float cvt with .rz rejected");
+    debug.assert(!lint_ok("\tcvt.f32.f64 %f0, %fd0;"), "narrowing float cvt without .rn rejected");
+    debug.assert(!lint_ok("\tcvt.rz.f32.f64 %f0, %fd0;"), "narrowing float cvt with .rz rejected");
+    debug.assert(!lint_ok("\tcvt.s32.f64 %r0, %fd0;"), "float-to-int cvt without rounding rejected");
+    debug.assert(!lint_ok("\tcvt.rn.s32.f64 %r0, %fd0;"), "float-to-int cvt without integer rounding rejected");
+
+    // brace and inline statement checks
+    debug.assert(lint_ok("\t{\n\t\tadd.rn.f32 %f0, %f1, %f2;\n\t}"), "standalone brace lines pass lint");
+    debug.assert(lint_ok("\t{ add.rn.f32 %f0, %f1, %f2; }"), "valid inline op in braces passes lint");
+    debug.assert(lint_ok("\tld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd0];"), "vector register tuple in ld passes lint");
+    debug.assert(!lint_ok("\t{ trap; }"), "inline trap in braces rejected");
+    debug.assert(!lint_ok("\t{ trap;"), "inline trap after { rejected");
+    debug.assert(!lint_ok("\t{trap;"), "tight inline trap after { rejected");
+    debug.assert(!lint_ok("\t{ add.f32 %f0, %f1, %f2; }"), "inline unrounded float add in braces rejected");
+    debug.assert(!lint_ok("\tret; trap;"), "second statement on line rejected");
+    debug.assert(lint.check(mem.str_bytes(".version 7.1\n.target sm_86\n.address_size 64\n.visible .entry a() { trap; }\n"), true).is_err(), "inline op after .entry { rejected");
+}
+
+test fn check_kind_packing_and_site_limits() {
+    debug.assert(checks.CK_BOUNDS == 0 && checks.CK_OVERFLOW == 1 && checks.CK_DIVZERO == 2 && checks.CK_SHIFT == 3, "CheckKind values");
+    let t = ptx(&[
+        "type t0 int s 32",
+        "type t1 int u size",
+        "type t2 ptr mut t0",
+        "type t3 bool",
+        "site 0 \"k.stv\" 3 1 main.k",
+        "site 1 \"k.stv\" 4 1 main.k",
+        "fn @0 main.k(t2, t1, t1, t0, t0, t3) {",
+        "b0(%0: t2, %1: t1, %2: t1, %3: t0, %4: t0, %5: t3):",
+        "  check.bounds () %1 %2",
+        "  check.bounds () %1 %2 !1",
+        "  %6 = add t0 %3 %4 !1",
+        "  %7 = div t0 %6 %4 !1",
+        "  %8 = shl t0 %7 %4 !1",
+        "  %9 = addr.elem t2 %0 %1",
+        "  store () %9 %8",
+        "  cbr %5 b1() b2()",
+        "b1():",
+        "  ret",
+        "b2():",
+        "  panic.div_by_zero () !0",
+        "  unreachable",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(has(s, ", 16777212;\n"), "missing site with CK_BOUNDS packs to 0x00ff_fffc");
+    debug.assert(has(s, ", 4;\n") && has(s, ", 5;\n") && has(s, ", 6;\n") && has(s, ", 7;\n"), "one site separates Bounds, Overflow, DivZero, and Shift");
+    debug.assert(has(s, ", 2;\n"), "panic.div_by_zero at site 0 packs to 2");
+
+    let mut ld_max = loaded(&["type t0 int u 32", "type t1 int u size", "fn @0 main.k(t0, t1) {", "b0(%0: t0, %1: t1):", "  check.bounds () %0 %1", "  ret", "}"]);
+    ld_max.m.ins_site.as_mut_slice()[0] = 0x003f_fffe;
+    let mut out_max = vec.Vec::<u8>.new();
+    debug.assert(module.emit(&ld_max.m, &mut out_max).is_ok() && has(out_max.as_slice(), ", 16777208;\n"), "max 22-bit site id accepted");
+
+    ld_max.m.ins_site.as_mut_slice()[0] = 0x003f_ffff;
+    let mut out_bad = vec.Vec::<u8>.new();
+    debug.assert(module.emit(&ld_max.m, &mut out_bad).is_err() && out_bad.len() == 0, "reserved 22-bit sentinel site id refused");
+}
+
+test fn check_free_constant_folded_omits_shared() {
+    let t = ptx(&[
+        "type t0 int u 32",
+        "type t1 ptr mut t0",
+        "site 0 \"f.stv\" 2 1 main.f",
+        "fn @0 main.f(t1, t0) {",
+        "b0(%0: t1, %1: t0):",
+        "  check.bounds () 0 4 !0",
+        "  %2 = shl t0 %1 1 !0",
+        "  store () %0 %2",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(!has(s, "__stave_blk_fail") && !has(s, ".shared") && !has(s, "$L__PROLOGUE_SHM") && !has(s, "bar.sync"), "constant-folded check-free kernel omits shared block flag and barrier");
+    debug.assert(has(s, "$L__PROLOGUE_DONE:\n") && has(s, "0xffffffff;\n\t@") && has(s, " exit;\n"), "check-free kernel keeps launch_seq sentinel guard");
 }
 
 test fn aggregate_and_vector_params() {

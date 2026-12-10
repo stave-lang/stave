@@ -2,14 +2,18 @@
 //
 // Every `.entry` takes two hidden trailing `.param`s: `error_record: .u64` (16-byte device record
 // `{ fail: u64, launch: u32, pad: u32 }`, all `0xFF` bytes when clean) and `launch_seq: .u64`.
-// The prologue exits immediately if `error_record` is non-null and its `launch` word is neither
-// `0xffffffff` nor this launch's sequence number, then initializes the `.shared` block failure flag.
+// Callers must pass a `launch_seq` satisfying `(launch_seq & 0xffff_ffff) != 0xffff_ffff` (the
+// runtime uses `1..=0xffff_fffe`), because `0xffffffff` is reserved as the clean `launch` sentinel.
+// When `error_record` is non-null, the prologue exits immediately if `(launch_seq as u32)` equals
+// `0xffffffff` or if `error_record.launch` is neither `0xffffffff` nor `(launch_seq as u32)`. When
+// the entry has runtime check stubs, the prologue also declares and initializes `.shared`
+// `__stave_blk_fail` under `$L__PROLOGUE_SHM` with `bar.sync 0;`.
 //
 // Runtime check failures branch to cold stubs emitted after all blocks ordered by `be.blocks`.
-// Each stub loads its 24-bit `site_id` and enters the shared handler, which forms the winner key
-// `(linear_thread_id << 24) | site_id`, skips the atomic if `fail < key`, records `launch_seq`
-// and updates `fail` with `atom.global.min.u64`, marks the `.shared` block flag, and executes
-// `exit;` (PTX `trap` is never emitted).
+// Each stub loads its 24-bit `(site_id << 2) | check_kind` payload (with `0x003f_ffff` reserved
+// for missing sites) and enters the shared handler, which forms `(linear_thread_id << 24) | site`,
+// skips the atomic if `fail < key`, records `(launch_seq as u32)` and updates `fail` with
+// `atom.global.min.u64`, marks `__stave_blk_fail`, and executes `exit;` (PTX `trap` is never used).
 import cx;
 import profile;
 import regs;
@@ -20,6 +24,12 @@ import ir.model;
 import ir.vtypes;
 import std.vec;
 
+pub const CK_BOUNDS: u32 = 0;
+pub const CK_OVERFLOW: u32 = 1;
+pub const CK_DIVZERO: u32 = 2;
+pub const CK_SHIFT: u32 = 3;
+
+const SITE_MAX: u32 = 0x003f_ffff;
 const ONES: u64 = 0xffff_ffff_ffff_ffff;
 
 fn emit_param_name(m: &model.Module, f: usize, suffix: &str, out: &mut vec.Vec<u8>) {
@@ -35,8 +45,9 @@ pub fn push_hidden_params(m: &model.Module, f: usize, has_prev: bool, out: &mut 
     emit_param_name(m, f, "_param_launch_seq", out);
 }
 
-// Per-entry `.shared` block failure flag declaration.
-pub fn decls(out: &mut vec.Vec<u8>) {
+// Per-entry `.shared` block failure flag declaration when runtime check stubs are emitted.
+pub fn decls(c: &cx.Cx, out: &mut vec.Vec<u8>) {
+    if c.fail_sites.len() == 0 { return; }
     bytes.push_str(out, "\t.shared .align 4 .u32 __stave_blk_fail;\n");
 }
 
@@ -120,13 +131,22 @@ fn ucls_of(bits: u32) -> vtypes.Cls {
     return vtypes.Cls.{ k: vtypes.K_INT, bits: bits, signed: false, fmt: 0 };
 }
 
-fn emit_bra_if(c: &mut cx.Cx, p: u32, lbl: &str) {
+fn emit_guard(c: &mut cx.Cx, p: u32) {
     c.out.push(9);
     c.out.push(64);
     c.emit_reg(regs.PRED, p);
+}
+
+fn emit_bra_if(c: &mut cx.Cx, p: u32, lbl: &str) {
+    emit_guard(c, p);
     bytes.push_str(&mut c.out, " bra ");
     bytes.push_str(&mut c.out, lbl);
     c.end();
+}
+
+fn emit_exit_if(c: &mut cx.Cx, p: u32) {
+    emit_guard(c, p);
+    bytes.push_str(&mut c.out, " exit;\n");
 }
 
 fn emit_fail_label(c: &mut cx.Cx, k: usize) {
@@ -134,46 +154,48 @@ fn emit_fail_label(c: &mut cx.Cx, k: usize) {
     bytes.push_u64(&mut c.out, k as u64);
 }
 
-fn fail_stub(c: &mut cx.Cx, i: usize) -> usize {
+fn fail_stub(c: &mut cx.Cx, i: usize, kind: u32) -> usize {
     let site = c.m.ins_site.as_slice()[i];
-    if site != cx.NONE && site >= 0x00ff_ffff {
-        c.fail("site id exceeds 24-bit error-record limit");
+    if site != cx.NONE && site >= SITE_MAX {
+        c.fail("site id exceeds 22-bit error-record limit");
         return 0;
     }
-    let sid: u32 = if site == cx.NONE then 0 else site;
+    let sid: u32 = if site == cx.NONE then SITE_MAX else site;
+    let packed = (sid << 2) | (kind & 3);
     let n = c.fail_sites.len();
     for k in 0..n {
-        if c.fail_sites.as_slice()[k] == sid { return k; }
+        if c.fail_sites.as_slice()[k] == packed { return k; }
     }
     if c.site_reg == cx.NONE { c.site_reg = c.r.fresh(regs.B32); }
-    c.fail_sites.push(sid);
+    c.fail_sites.push(packed);
     return n;
 }
 
-pub fn branch_fail_if(c: &mut cx.Cx, p: u32, i: usize) {
-    let k = fail_stub(c, i);
-    c.out.push(9);
-    c.out.push(64);
-    c.emit_reg(regs.PRED, p);
+pub fn branch_fail_if(c: &mut cx.Cx, p: u32, i: usize, kind: u32) {
+    let k = fail_stub(c, i, kind);
+    emit_guard(c, p);
     bytes.push_str(&mut c.out, " bra ");
     emit_fail_label(c, k);
     c.end();
 }
 
-pub fn jump_fail(c: &mut cx.Cx, i: usize) {
-    let k = fail_stub(c, i);
+pub fn jump_fail(c: &mut cx.Cx, i: usize, kind: u32) {
+    let k = fail_stub(c, i, kind);
     c.op("bra ");
     emit_fail_label(c, k);
     c.end();
 }
 
-// Kernel prologue: skips execution if the stream's error record already holds another launch's
-// sequence number, then initializes the `.shared` block failure flag.
+// Kernel prologue: skips execution if `error_record` is non-null and either the 32-bit launch
+// sequence collides with the `0xffffffff` clean sentinel or another launch already failed. When
+// the entry has runtime check stubs, initializes `.shared __stave_blk_fail` before the body.
 pub fn prologue(c: &mut cx.Cx, m: &model.Module, f: usize) {
     if c.fail_mode != profile.FAIL_EXIT {
         c.fail("PTX fail_mode has no lowering yet");
         return;
     }
+    let has_checks = c.fail_sites.len() > 0;
+    let done_lbl = if has_checks then "$L__PROLOGUE_SHM" else "$L__PROLOGUE_DONE";
     let err_rec = c.r.fresh(regs.B64);
     let seq_reg = c.r.fresh(regs.B32);
     let seq64 = c.r.fresh(regs.B64);
@@ -185,7 +207,10 @@ pub fn prologue(c: &mut cx.Cx, m: &model.Module, f: usize) {
 
     let p_ok = c.r.fresh(regs.PRED);
     emit_setp_int(c, "eq", ucls_of(64), p_ok, regs.B64, err_rec, 0);
-    emit_bra_if(c, p_ok, "$L__PROLOGUE_SHM");
+    emit_bra_if(c, p_ok, done_lbl);
+
+    emit_setp_int(c, "eq", ucls_of(32), p_ok, regs.B32, seq_reg, 0xffff_ffff);
+    emit_exit_if(c, p_ok);
 
     let prev = c.r.fresh(regs.B32);
     c.op("ld.relaxed.gpu.global.u32 ");
@@ -196,13 +221,16 @@ pub fn prologue(c: &mut cx.Cx, m: &model.Module, f: usize) {
     c.end();
 
     emit_setp_int(c, "eq", ucls_of(32), p_ok, regs.B32, prev, 0xffff_ffff);
-    emit_bra_if(c, p_ok, "$L__PROLOGUE_SHM");
+    emit_bra_if(c, p_ok, done_lbl);
     emit_setp_regs(c, "eq", ".u32", p_ok, regs.B32, prev, seq_reg);
-    emit_bra_if(c, p_ok, "$L__PROLOGUE_SHM");
+    emit_bra_if(c, p_ok, done_lbl);
     c.op("exit");
     c.end();
 
-    bytes.push_str(&mut c.out, "$L__PROLOGUE_SHM:\n");
+    bytes.push_str(&mut c.out, done_lbl);
+    bytes.push_str(&mut c.out, ":\n");
+    if !has_checks { return; }
+
     let t0 = c.r.fresh(regs.B32);
     let t1 = c.r.fresh(regs.B32);
     emit_mov_sr(c, t0, "%tid.x");
@@ -213,9 +241,7 @@ pub fn prologue(c: &mut cx.Cx, m: &model.Module, f: usize) {
     let p_t0 = c.r.fresh(regs.PRED);
     emit_setp_int(c, "eq", ucls_of(32), p_t0, regs.B32, t0, 0);
     emit_zero(c, regs.B32, t1);
-    c.out.push(9);
-    c.out.push(64);
-    c.emit_reg(regs.PRED, p_t0);
+    emit_guard(c, p_t0);
     bytes.push_str(&mut c.out, " st.shared.u32 [__stave_blk_fail], ");
     c.emit_reg(regs.B32, t1);
     c.end();
@@ -418,7 +444,7 @@ fn check_narrow8(c: &mut cx.Cx, i: usize, cls: vtypes.Cls, d: u32) {
     } else {
         emit_setp_int(c, "gt", ucls_of(16), p, regs.B16, d, 255);
     }
-    branch_fail_if(c, p, i);
+    branch_fail_if(c, p, i, CK_OVERFLOW);
 }
 
 fn check_signed_add_sub(c: &mut cx.Cx, i: usize, is_sub: bool, cls: vtypes.Cls, rc: u8, d: u32, ar: u32, br: u32) {
@@ -430,7 +456,7 @@ fn check_signed_add_sub(c: &mut cx.Cx, i: usize, is_sub: bool, cls: vtypes.Cls, 
     emit_bin(c, "and", bt, rc, t1, t1, t2);
     let p = c.r.fresh(regs.PRED);
     emit_setp_int(c, "lt", cls, p, rc, t1, 0);
-    branch_fail_if(c, p, i);
+    branch_fail_if(c, p, i, CK_OVERFLOW);
 }
 
 fn check_add_sub(c: &mut cx.Cx, i: usize, is_sub: bool, cls: vtypes.Cls, rc: u8, d: u32, ar: u32, br: u32) {
@@ -447,7 +473,7 @@ fn check_add_sub(c: &mut cx.Cx, i: usize, is_sub: bool, cls: vtypes.Cls, rc: u8,
         if !cls.signed && is_sub {
             let p = c.r.fresh(regs.PRED);
             emit_setp_regs(c, "lt", ".u16", p, regs.B16, ar, br);
-            branch_fail_if(c, p, i);
+            branch_fail_if(c, p, i, CK_OVERFLOW);
         } else {
             check_narrow8(c, i, cls, d);
         }
@@ -464,7 +490,7 @@ fn check_add_sub(c: &mut cx.Cx, i: usize, is_sub: bool, cls: vtypes.Cls, rc: u8,
         c.sep();
         c.emit_reg(rc, if is_sub then br else ar);
         c.end();
-        branch_fail_if(c, p, i);
+        branch_fail_if(c, p, i, CK_OVERFLOW);
         return;
     }
     check_signed_add_sub(c, i, is_sub, cls, rc, d, ar, br);
@@ -497,7 +523,7 @@ fn check_mul(c: &mut cx.Cx, i: usize, cls: vtypes.Cls, rc: u8, d: u32, ar: u32, 
     let p = c.r.fresh(regs.PRED);
     if !cls.signed {
         emit_setp_int(c, "ne", cls, p, rc, hi, 0);
-        branch_fail_if(c, p, i);
+        branch_fail_if(c, p, i, CK_OVERFLOW);
         return;
     }
     let sgn = c.r.fresh(rc);
@@ -519,7 +545,7 @@ fn check_mul(c: &mut cx.Cx, i: usize, cls: vtypes.Cls, rc: u8, d: u32, ar: u32, 
     c.sep();
     c.emit_reg(rc, sgn);
     c.end();
-    branch_fail_if(c, p, i);
+    branch_fail_if(c, p, i, CK_OVERFLOW);
 }
 
 fn check_div_rem(c: &mut cx.Cx, i: usize, is_rem: bool, cls: vtypes.Cls, rc: u8, d: u32, ol: usize) {
@@ -529,7 +555,7 @@ fn check_div_rem(c: &mut cx.Cx, i: usize, is_rem: bool, cls: vtypes.Cls, rc: u8,
     let b_norm = if b_const then it.norm(blo) else 0u64;
     if b_const && b_norm == 0 {
         emit_zero(c, rc, d);
-        jump_fail(c, i);
+        jump_fail(c, i, CK_DIVZERO);
         return;
     }
     let b_neg1 = b_const && cls.signed && b_norm == ONES;
@@ -537,7 +563,7 @@ fn check_div_rem(c: &mut cx.Cx, i: usize, is_rem: bool, cls: vtypes.Cls, rc: u8,
     let min_val = signed_min_bits(cls.bits);
     if b_neg1 && ak == model.C_INT && it.norm(alo) == min_val {
         emit_zero(c, rc, d);
-        jump_fail(c, i);
+        jump_fail(c, i, CK_OVERFLOW);
         return;
     }
     let ar = c.reg_of(ol, cls, rc);
@@ -553,7 +579,7 @@ fn check_div_rem(c: &mut cx.Cx, i: usize, is_rem: bool, cls: vtypes.Cls, rc: u8,
         c.emit_reg(rc, br);
         bytes.push_str(&mut c.out, ", 0");
         c.end();
-        branch_fail_if(c, p_z, i);
+        branch_fail_if(c, p_z, i, CK_DIVZERO);
     }
     if cls.signed && (!b_const || b_neg1) {
         let p_ov = c.r.fresh(regs.PRED);
@@ -569,7 +595,7 @@ fn check_div_rem(c: &mut cx.Cx, i: usize, is_rem: bool, cls: vtypes.Cls, rc: u8,
             c.emit_reg(regs.PRED, p_n1);
             c.end();
         }
-        branch_fail_if(c, p_ov, i);
+        branch_fail_if(c, p_ov, i, CK_OVERFLOW);
     }
     c.op(if is_rem then "rem" else "div");
     cx.push_arith(&mut c.out, cls);
@@ -613,13 +639,13 @@ pub fn int_neg(c: &mut cx.Cx, i: usize, cls: vtypes.Cls, rc: u8, d: u32, ol: usi
     let (ak, _, alo) = c.konst_i128(ol);
     if ak == model.C_INT && arith.IntTy.new(cls.bits as% u8, true).norm(alo) == min_val {
         emit_zero(c, rc, d);
-        jump_fail(c, i);
+        jump_fail(c, i, CK_OVERFLOW);
         return;
     }
     let ar = c.reg_of(ol, cls, rc);
     let p_ov = c.r.fresh(regs.PRED);
     emit_setp_int(c, "eq", cls, p_ov, rc, ar, min_val);
-    branch_fail_if(c, p_ov, i);
+    branch_fail_if(c, p_ov, i, CK_OVERFLOW);
     c.op("neg");
     cx.push_arith(&mut c.out, cls);
     c.out.push(32);
@@ -639,7 +665,7 @@ pub fn int_shift(c: &mut cx.Cx, i: usize, op: u16, cls: vtypes.Cls, rc: u8, d: u
     if ak == model.C_INT {
         if ahi != 0 || alo >= bits {
             emit_zero(c, rc, d);
-            jump_fail(c, i);
+            jump_fail(c, i, CK_SHIFT);
             return;
         }
         amt = c.r.fresh(regs.B32);
@@ -660,7 +686,7 @@ pub fn int_shift(c: &mut cx.Cx, i: usize, op: u16, cls: vtypes.Cls, rc: u8, d: u
         let p_bad = c.r.fresh(regs.PRED);
         let abits: u32 = if arc == regs.B16 then 16 else if arc == regs.B32 then 32 else 64;
         emit_setp_int(c, "ge", ucls_of(abits), p_bad, arc, ar_amt, bits);
-        branch_fail_if(c, p_bad, i);
+        branch_fail_if(c, p_bad, i, CK_SHIFT);
         if arc == regs.B32 {
             amt = ar_amt;
         } else {
@@ -721,7 +747,7 @@ pub fn bounds(c: &mut cx.Cx, i: usize, ol: usize) {
     let (ok_n, n_const, n_val, n_reg) = u64_operand(c, ol + 1);
     if !ok_n { return; }
     if k_const && n_const {
-        if k_val >= n_val { jump_fail(c, i); }
+        if k_val >= n_val { jump_fail(c, i, CK_BOUNDS); }
         return;
     }
     let p = c.r.fresh(regs.PRED);
@@ -732,10 +758,17 @@ pub fn bounds(c: &mut cx.Cx, i: usize, ol: usize) {
     } else {
         emit_setp_regs(c, "ge", ".u64", p, regs.B64, k_reg, n_reg);
     }
-    branch_fail_if(c, p, i);
+    branch_fail_if(c, p, i, CK_BOUNDS);
 }
 
 // `panic.<kind>`: unconditional jump to the cold failure path.
 pub fn panic_op(c: &mut cx.Cx, i: usize) {
-    jump_fail(c, i);
+    let op = c.m.ins_op.as_slice()[i];
+    let mut kind = CK_BOUNDS;
+    if op == ir_text_terminals.IR_T_PANIC_DOT_OVERFLOW {
+        kind = CK_OVERFLOW;
+    } else if op == ir_text_terminals.IR_T_PANIC_DOT_DIV_BY_ZERO {
+        kind = CK_DIVZERO;
+    }
+    jump_fail(c, i, kind);
 }

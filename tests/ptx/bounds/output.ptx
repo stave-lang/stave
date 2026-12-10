@@ -19,26 +19,28 @@
 	.reg .f32 %f<2>;
 	.shared .align 4 .u32 __stave_blk_fail;
 
-	ld.param.u64 %rd5, [main$2ebounds_param_error_record];
-	ld.param.u64 %rd6, [main$2ebounds_param_launch_seq];
-	cvt.u32.u64 %r1, %rd6;
-	setp.eq.u64 %p2, %rd5, 0;
-	@%p2 bra $L__PROLOGUE_SHM;
-	ld.relaxed.gpu.global.u32 %r2, [%rd5+8];
-	setp.eq.u32 %p2, %r2, 0xffffffff;
-	@%p2 bra $L__PROLOGUE_SHM;
-	setp.eq.u32 %p2, %r2, %r1;
-	@%p2 bra $L__PROLOGUE_SHM;
+	ld.param.u64 %rd7, [main$2ebounds_param_error_record];
+	ld.param.u64 %rd8, [main$2ebounds_param_launch_seq];
+	cvt.u32.u64 %r2, %rd8;
+	setp.eq.u64 %p6, %rd7, 0;
+	@%p6 bra $L__PROLOGUE_SHM;
+	setp.eq.u32 %p6, %r2, 0xffffffff;
+	@%p6 exit;
+	ld.relaxed.gpu.global.u32 %r3, [%rd7+8];
+	setp.eq.u32 %p6, %r3, 0xffffffff;
+	@%p6 bra $L__PROLOGUE_SHM;
+	setp.eq.u32 %p6, %r3, %r2;
+	@%p6 bra $L__PROLOGUE_SHM;
 	exit;
 $L__PROLOGUE_SHM:
-	mov.u32 %r3, %tid.x;
-	mov.u32 %r4, %tid.y;
-	or.b32 %r3, %r3, %r4;
-	mov.u32 %r4, %tid.z;
-	or.b32 %r3, %r3, %r4;
-	setp.eq.u32 %p3, %r3, 0;
-	mov.b32 %r4, 0;
-	@%p3 st.shared.u32 [__stave_blk_fail], %r4;
+	mov.u32 %r4, %tid.x;
+	mov.u32 %r5, %tid.y;
+	or.b32 %r4, %r4, %r5;
+	mov.u32 %r5, %tid.z;
+	or.b32 %r4, %r4, %r5;
+	setp.eq.u32 %p7, %r4, 0;
+	mov.b32 %r5, 0;
+	@%p7 st.shared.u32 [__stave_blk_fail], %r5;
 	bar.sync 0;
 	ld.param.u64 %rd0, [main$2ebounds_param_0];
 	ld.param.u64 %rd1, [main$2ebounds_param_1];
@@ -47,14 +49,14 @@ $L__PROLOGUE_SHM:
 	ld.param.u8 %rs1, [main$2ebounds_param_4];
 	setp.ne.u16 %p0, %rs1, 0;
 $L__BB0:
-	cvt.u64.u16 %rd7, %rs0;
-	setp.ge.u64 %p4, %rd7, %rd1;
-	@%p4 bra $L__FAIL_0;
-	cvt.u64.u32 %rd8, %r0;
-	setp.ge.u64 %p5, %rd8, %rd1;
-	@%p5 bra $L__FAIL_0;
-	setp.le.u64 %p6, %rd1, 0;
-	@%p6 bra $L__FAIL_1;
+	cvt.u64.u16 %rd5, %rs0;
+	setp.ge.u64 %p2, %rd5, %rd1;
+	@%p2 bra $L__FAIL_0;
+	cvt.u64.u32 %rd6, %r0;
+	setp.ge.u64 %p3, %rd6, %rd1;
+	@%p3 bra $L__FAIL_0;
+	setp.le.u64 %p4, %rd1, 0;
+	@%p4 bra $L__FAIL_1;
 	@%p0 bra $L__BB4;
 	mov.b64 %rd2, 0;
 $L__BB1:
@@ -62,8 +64,8 @@ $L__BB1:
 	@%p1 bra $L__BB2;
 	bra $L__BB3;
 $L__BB2:
-	setp.ge.u64 %p7, %rd2, %rd1;
-	@%p7 bra $L__FAIL_0;
+	setp.ge.u64 %p5, %rd2, %rd1;
+	@%p5 bra $L__FAIL_0;
 	mad.lo.u64 %rd3, %rd2, 4, %rd0;
 	ld.global.f32 %f0, [%rd3];
 	add.rn.f32 %f1, %f0, 0f3f800000;
@@ -77,15 +79,15 @@ $L__BB4:
 	bra $L__FAIL_2;
 	exit;
 $L__FAIL_0:
-	mov.u32 %r5, 0;
+	mov.u32 %r1, 0;
 	bra $L__FAIL_COMMON;
 $L__FAIL_1:
-	mov.u32 %r5, 1;
+	mov.u32 %r1, 4;
 	bra $L__FAIL_COMMON;
 $L__FAIL_2:
-	mov.u32 %r5, 2;
+	mov.u32 %r1, 8;
 $L__FAIL_COMMON:
-	setp.eq.u64 %p8, %rd5, 0;
+	setp.eq.u64 %p8, %rd7, 0;
 	@%p8 bra $L__FAIL_DONE;
 	mov.u32 %r6, %ctaid.z;
 	mov.u32 %r7, %nctaid.y;
@@ -111,13 +113,13 @@ $L__FAIL_COMMON:
 	cvt.u64.u32 %rd13, %r17;
 	mad.lo.u64 %rd14, %rd9, %rd12, %rd13;
 	shl.b64 %rd15, %rd14, 24;
-	cvt.u64.u32 %rd16, %r5;
+	cvt.u64.u32 %rd16, %r1;
 	or.b64 %rd15, %rd15, %rd16;
-	ld.relaxed.gpu.global.u64 %rd17, [%rd5];
+	ld.relaxed.gpu.global.u64 %rd17, [%rd7];
 	setp.lt.u64 %p9, %rd17, %rd15;
 	@%p9 bra $L__FAIL_DONE;
-	st.relaxed.gpu.global.u32 [%rd5+8], %r1;
-	atom.global.min.u64 %rd18, [%rd5], %rd15;
+	st.relaxed.gpu.global.u32 [%rd7+8], %r2;
+	atom.global.min.u64 %rd18, [%rd7], %rd15;
 $L__FAIL_DONE:
 	mov.u32 %r18, 1;
 	atom.shared.exch.b32 %r18, [__stave_blk_fail], %r18;

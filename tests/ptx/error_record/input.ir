@@ -11,8 +11,9 @@ b0(%0: t2, %1: t1, %2: t1, %3: t0, %4: t0, %5: t3):
   check.bounds () %1 %2 !0
   %6 = add t0 %3 %4 !1
   %7 = div t0 %6 %4 !1
-  %8 = addr.elem t2 %0 %1
-  store () %8 %7
+  %8 = shl t0 %7 %4 !1
+  %9 = addr.elem t2 %0 %1
+  store () %9 %8
   cbr %5 b1() b2()
 b1():
   ret

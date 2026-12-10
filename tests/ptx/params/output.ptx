@@ -7,12 +7,29 @@
 	.param .align 4 .b8 main$2eparams_param_1[8],
 	.param .align 16 .b8 main$2eparams_param_2[16],
 	.param .u64 main$2eparams_param_3,
-	.param .u32 main$2eparams_param_4
+	.param .u32 main$2eparams_param_4,
+	.param .u64 main$2eparams_param_error_record,
+	.param .u64 main$2eparams_param_launch_seq
 )
 {
-	.reg .b32 %r<1>;
-	.reg .b64 %rd<1>;
+	.reg .pred %p<1>;
+	.reg .b32 %r<3>;
+	.reg .b64 %rd<3>;
 
+	ld.param.u64 %rd1, [main$2eparams_param_error_record];
+	ld.param.u64 %rd2, [main$2eparams_param_launch_seq];
+	cvt.u32.u64 %r1, %rd2;
+	setp.eq.u64 %p0, %rd1, 0;
+	@%p0 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p0, %r1, 0xffffffff;
+	@%p0 exit;
+	ld.relaxed.gpu.global.u32 %r2, [%rd1+8];
+	setp.eq.u32 %p0, %r2, 0xffffffff;
+	@%p0 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p0, %r2, %r1;
+	@%p0 bra $L__PROLOGUE_DONE;
+	exit;
+$L__PROLOGUE_DONE:
 	ld.param.u64 %rd0, [main$2eparams_param_3];
 	ld.param.u32 %r0, [main$2eparams_param_4];
 $L__BB0:

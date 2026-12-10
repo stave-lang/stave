@@ -1,6 +1,6 @@
 // PTX lint rules on emitted text: no `trap`, no `.ftz`, no generic `ld`/`st`, `.rn` on rounding
-// float ops (`add sub mul div fma sqrt rcp`, except `.approx.f32` on `div`/`rcp`), and in kernel
-// mode one `.entry` with no `.func`.
+// float ops (`add sub mul div fma sqrt rcp`, except `.approx.f32` on fast-math ops), explicit
+// rounding on `cvt` float/int conversions, and in kernel mode one `.entry` with no `.func`.
 import ir.bytes;
 import std.mem;
 import std.vec;
@@ -53,19 +53,62 @@ fn lint_err(msg: &str) -> vec.Vec<u8> {
     return why;
 }
 
+fn float_bits(part: &[u8]) -> u32 {
+    if part.eq(mem.str_bytes("f16")) || part.eq(mem.str_bytes("bf16")) { return 16; }
+    if part.eq(mem.str_bytes("f32")) { return 32; }
+    if part.eq(mem.str_bytes("f64")) { return 64; }
+    return 0;
+}
+
+fn check_cvt(seg: usize, dtype_fb: u32, stype_fb: u32, has_rn: bool, has_float_rnd: bool, has_int_rnd: bool) -> Result<(), vec.Vec<u8>> {
+    if seg < 3 {
+        return Result.Err(lint_err("malformed `cvt` instruction"));
+    }
+    if dtype_fb > 0 && stype_fb == 0 {
+        if !has_rn || has_float_rnd || has_int_rnd {
+            return Result.Err(lint_err("int-to-float `cvt` requires `.rn`"));
+        }
+        return Result.Ok(());
+    }
+    if dtype_fb > 0 && stype_fb > 0 {
+        if dtype_fb <= stype_fb {
+            if !has_rn || has_float_rnd || has_int_rnd {
+                return Result.Err(lint_err("narrowing float `cvt` requires `.rn`"));
+            }
+        } else if has_rn || has_float_rnd || has_int_rnd {
+            return Result.Err(lint_err("widening float `cvt` must not specify rounding"));
+        }
+        return Result.Ok(());
+    }
+    if dtype_fb == 0 && stype_fb > 0 {
+        if !has_int_rnd || has_rn || has_float_rnd {
+            return Result.Err(lint_err("float-to-int `cvt` requires explicit integer rounding"));
+        }
+        return Result.Ok(());
+    }
+    if has_rn || has_float_rnd || has_int_rnd {
+        return Result.Err(lint_err("int-to-int `cvt` must not specify float rounding"));
+    }
+    return Result.Ok(());
+}
+
 fn check_opcode(op: &[u8]) -> Result<(), vec.Vec<u8>> {
     let n = op.len();
     let mut i: usize = 0;
     let mut seg: usize = 0;
     let mut is_ldst = false;
+    let mut is_cvt = false;
     let mut has_space = false;
     let mut round_op = false;
     let mut approx_op = false;
-    let mut float_ty = false;
     let mut is_f32 = false;
     let mut other_float_ty = false;
     let mut has_rn = false;
+    let mut has_float_rnd = false;
+    let mut has_int_rnd = false;
     let mut has_approx = false;
+    let mut prev_fb: u32 = 0;
+    let mut last_fb: u32 = 0;
     while i <= n {
         let start = i;
         while i < n && op[i] != 46 {
@@ -75,30 +118,121 @@ fn check_opcode(op: &[u8]) -> Result<(), vec.Vec<u8>> {
         if seg == 0 {
             if part.eq(mem.str_bytes("trap")) { return Result.Err(lint_err("`trap` is forbidden")); }
             is_ldst = part.eq(mem.str_bytes("ld")) || part.eq(mem.str_bytes("st"));
+            is_cvt = part.eq(mem.str_bytes("cvt"));
             round_op = in_list(part, &["add", "sub", "mul", "div", "fma", "sqrt", "rcp"]);
-            approx_op = part.eq(mem.str_bytes("div")) || part.eq(mem.str_bytes("rcp"));
+            approx_op = in_list(part, &["div", "rcp", "rsqrt", "ex2", "lg2", "sin", "cos"]);
         } else {
             if part.eq(mem.str_bytes("ftz")) { return Result.Err(lint_err("`.ftz` is forbidden")); }
             if in_list(part, &["global", "shared", "local", "param", "const"]) { has_space = true; }
             if part.eq(mem.str_bytes("f32")) {
-                float_ty = true;
                 is_f32 = true;
             } else if in_list(part, &["f64", "f16", "bf16", "f16x2", "bf16x2"]) {
-                float_ty = true;
                 other_float_ty = true;
             }
             if part.eq(mem.str_bytes("rn")) { has_rn = true; }
+            if in_list(part, &["rz", "rm", "rp"]) { has_float_rnd = true; }
+            if in_list(part, &["rni", "rzi", "rmi", "rpi"]) { has_int_rnd = true; }
             if part.eq(mem.str_bytes("approx")) { has_approx = true; }
         }
+        prev_fb = last_fb;
+        last_fb = float_bits(part);
         seg = seg + 1;
         i = i + 1;
     }
     if is_ldst && !has_space {
         return Result.Err(lint_err("generic `ld`/`st` without a state space is forbidden"));
     }
-    let approx_ok = has_approx && approx_op && is_f32 && !other_float_ty;
-    if round_op && float_ty && !has_rn && !approx_ok {
+    if has_approx && (!approx_op || !is_f32 || other_float_ty || has_rn || has_float_rnd || has_int_rnd) {
+        return Result.Err(lint_err("`.approx` is only allowed on `.f32` fast-math ops"));
+    }
+    if is_cvt {
+        return check_cvt(seg, prev_fb, last_fb, has_rn, has_float_rnd, has_int_rnd);
+    }
+    let float_ty = is_f32 || other_float_ty;
+    if round_op && float_ty && (has_float_rnd || has_int_rnd || (!has_rn && !has_approx)) {
         return Result.Err(lint_err("rounding float op without `.rn`"));
+    }
+    return Result.Ok(());
+}
+
+// Scans `line` outside string literals until: mode 0 `//`, mode 1 `;` / `{` / `}`, mode 2 `;`.
+fn scan_until(line: &[u8], start: usize, mode: u8) -> usize {
+    let mut i = start;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < line.len() {
+        let c = line[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if c == 92 {
+                esc = true;
+            } else if c == 34 {
+                in_str = false;
+            }
+        } else if c == 34 {
+            in_str = true;
+        } else if mode == 0 {
+            if c == 47 && i + 1 < line.len() && line[i + 1] == 47 { return i; }
+        } else if c == 59 || (mode == 1 && (c == 123 || c == 125)) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn strip_comment(line: &[u8]) -> &[u8] from line {
+    let end = scan_until(line, 0, 0);
+    return trim(&line[0..end]);
+}
+
+fn is_stmt_delim(c: u8) -> bool {
+    return c == 59 || c == 123 || c == 125;
+}
+
+fn check_line(raw: &[u8], is_kernel: bool, entries: &mut usize) -> Result<(), vec.Vec<u8>> {
+    let line = strip_comment(raw);
+    let n = line.len();
+    let mut pos: usize = 0;
+    while pos < n {
+        while pos < n && (is_ws(line[pos]) || is_stmt_delim(line[pos])) {
+            pos = pos + 1;
+        }
+        if pos >= n { break; }
+        if line[pos] == 46 {
+            let end = scan_until(line, pos, 1);
+            let dir = &line[pos..end];
+            if has_directive(dir, ".func") && is_kernel {
+                return Result.Err(lint_err("kernel module must not contain `.func`"));
+            }
+            if has_directive(dir, ".entry") { *entries = *entries + 1; }
+            pos = end;
+            continue;
+        }
+        let mut lbl = pos;
+        while lbl < n && !is_ws(line[lbl]) && line[lbl] != 58 && !is_stmt_delim(line[lbl]) {
+            lbl = lbl + 1;
+        }
+        if lbl < n && line[lbl] == 58 {
+            pos = lbl + 1;
+            continue;
+        }
+        if line[pos] == 64 {
+            while pos < n && !is_ws(line[pos]) && !is_stmt_delim(line[pos]) {
+                pos = pos + 1;
+            }
+            while pos < n && is_ws(line[pos]) {
+                pos = pos + 1;
+            }
+            if pos >= n || is_stmt_delim(line[pos]) { continue; }
+        }
+        let start = pos;
+        while pos < n && !is_ws(line[pos]) && !is_stmt_delim(line[pos]) {
+            pos = pos + 1;
+        }
+        if pos > start { check_opcode(&line[start..pos])?; }
+        pos = scan_until(line, pos, 2);
     }
     return Result.Ok(());
 }
@@ -114,41 +248,8 @@ pub fn check(text: &[u8], is_kernel: bool) -> Result<(), vec.Vec<u8>> {
         while stop < n && text[stop] != 10 {
             stop = stop + 1;
         }
-        let mut line = trim(&text[at..stop]);
+        check_line(&text[at..stop], is_kernel, &mut entries)?;
         at = stop + 1;
-        if line.len() == 0 { continue; }
-        if line.len() >= 2 && line[0] == 47 && line[1] == 47 { continue; }
-        if line[0] == 123 || line[0] == 125 { continue; }
-        if line[0] == 46 {
-            if has_directive(line, ".func") && is_kernel {
-                return Result.Err(lint_err("kernel module must not contain `.func`"));
-            }
-            if has_directive(line, ".entry") { entries = entries + 1; }
-            continue;
-        }
-        // skip an optional leading label (`label:`) on the line
-        let mut sp: usize = 0;
-        while sp < line.len() && !is_ws(line[sp]) {
-            sp = sp + 1;
-        }
-        if sp > 0 && line[sp - 1] == 58 {
-            line = trim(&line[sp..line.len()]);
-            if line.len() == 0 { continue; }
-        }
-        let mut k: usize = 0;
-        if line[0] == 64 {
-            while k < line.len() && !is_ws(line[k]) {
-                k = k + 1;
-            }
-            while k < line.len() && is_ws(line[k]) {
-                k = k + 1;
-            }
-        }
-        let start = k;
-        while k < line.len() && !is_ws(line[k]) && line[k] != 59 {
-            k = k + 1;
-        }
-        if k > start { check_opcode(&line[start..k])?; }
     }
     if is_kernel && entries != 1 {
         return Result.Err(lint_err("kernel module must contain one `.entry`"));
