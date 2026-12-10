@@ -138,11 +138,16 @@ test fn an_intrinsic_outside_the_cpu_table_is_gpu() {
     let mut ld = load.load(verdict_module("x86_64-linux-v2").as_slice());
     let fx = facts.build(&ld.m);
     debug.assert(fx.callee.as_slice()[6] == facts.V_INLINE, "syscall0 is a CPU intrinsic");
+    let mut ptx = ragged.Ragged::<u8>.new();
+    ptx.push_row(mem.str_bytes("tid_x"));
+    ld.m.intr = ptx;
+    let fp = facts.build(&ld.m);
+    debug.assert(fp.callee.as_slice()[6] == facts.V_GPU, "a PTX table row fails gpu");
     let mut names = ragged.Ragged::<u8>.new();
     names.push_row(mem.str_bytes("sreg.tid.x"));
     ld.m.intr = names;
     let fg = facts.build(&ld.m);
-    debug.assert(fg.callee.as_slice()[6] == facts.V_GPU, "a PTX intrinsic fails gpu");
+    debug.assert(fg.callee.as_slice()[6] == facts.V_GPU, "an unknown intrinsic fails gpu");
 }
 
 test fn an_unbuilt_callee_with_a_returning_body_is_noret() {

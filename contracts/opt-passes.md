@@ -150,10 +150,9 @@ edges, join = max.]
 5. **`known`**: `g` has the `known` mark and its known item is not marked `inline` (K1; an
    item with an ABI signature, or a panic report entry, is never marked).
 6. **`indirect`**: `g`'s body holds a `call.ind` whose operand 0 is a value.
-7. **`gpu`**: `g`'s body holds a `gpu.*` op or an `intrinsic.<name>` whose name is no row of the
-   CPU intrinsic table (the PTX set is such a name). No body holds either today (the verifier
-   refuses such a name on a CPU target, and no `gpu.*` op exists); the test becomes reachable
-   when `gpu.*` ops or a PTX target reach the IR.
+7. **`gpu`**: `g`'s body holds an `intrinsic.<name>` whose row has arch `ptx`. No body holds one
+   today (the verifier refuses such a name on a CPU target); the test becomes reachable when a
+   PTX target reaches the IR.
 
 A callee with the `altstack` mark needs no test of its own: the verifier allows the mark only on
 a panic report entry, which is never marked `inline`, so it fails `noret` or `known`.

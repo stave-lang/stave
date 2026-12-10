@@ -38,7 +38,7 @@ MODE="${1:-gate}"
 # Status 1: the two reports list a different number of tests.
 known_of() {
   # one line per result: its first line, then each detail line without its indent
-  blocks='/^conformance: / { next } /^    / { b = b " | " substr($0, 5); next } { if (b != "") print b; b = $0 } END { if (b != "") print b }'
+  blocks='/^conformance( gpu)?: / { next } /^    / { b = b " | " substr($0, 5); next } { if (b != "") print b; b = $0 } END { if (b != "") print b }'
   awk "$blocks" "$2" >"$2.blocks"
   awk "$blocks" "$4" >"$4.blocks"
   awk -v dir="$1" 'NR == FNR { h[FNR] = $0; next } h[FNR] != $0 { print dir ": " $0 }' "$2.blocks" "$4.blocks"

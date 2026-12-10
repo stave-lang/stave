@@ -43,11 +43,12 @@ fn stack_arg_disp(off: u32) -> Result<i32, cg.Fault> {
 // The entry of a fn on the alternate stack, before anything touches the stack: unless `rsp` is
 // on the thread's alternate signal stack already, or the thread has none yet, `rsp` moves to its
 // top with a copy of the return address, so the fn's frame and everything it calls lie there.
-// Reads the thread's block (`fs:[0]`); uses both scratch registers.
-fn alt_entry(p: &mut asm.Asm) -> Result<(), cg.Fault> {
+// Reads the thread's block (`fs:[0]` static, `gs:[0]` dynamic); uses both scratch registers.
+fn alt_entry(p: &mut asm.Asm, dynamic: bool) -> Result<(), cg.Fault> {
     let skip = p.new_label();
-    // mov r11, fs:[0]
-    let load: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    // mov r11, fs:[0] (static) / gs:[0] (dynamic)
+    let pfx: u8 = if dynamic then 0x65 else 0x64;
+    let load: [u8; 9] = [pfx, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
     p.raw(&load);
     cg.ck(p.mov_rm(asm.Size.Q, cg.S1, asm.Mem.base(cg.S0, stub.BLOCK_ALT_SIZE as% i32)))?;
     cg.ck(p.alu_ri(inst.AluOp.Cmp, asm.Size.Q, cg.S1, 0))?;
@@ -1731,7 +1732,7 @@ impl cg.Cg {
         if (fn_site as usize) < cx.line_file.len() && cx.line_file[fn_site as usize] != cg.NONE {
             p.line(cx.line_file[fn_site as usize], cx.line_line[fn_site as usize], cx.line_col[fn_site as usize]);
         }
-        if (self.m.fn_flags.as_slice()[self.f as usize] & model.F_ALTSTACK) != 0 { alt_entry(&mut p)?; }
+        if (self.m.fn_flags.as_slice()[self.f as usize] & model.F_ALTSTACK) != 0 { alt_entry(&mut p, cx.is_dynamic())?; }
         p.push(asm.RBP);
         if self.realign {
             // The return address and the caller's `rbp` are copied below the aligned boundary,

@@ -422,7 +422,8 @@ instructions; the trap kind is the matching panic kind (`Overflow`, `Bounds`, `D
 | `intrinsic.<name>` | args.. | contracts/intrinsics.md |
 | `panic.<kind>` | — | unconditional trap: `panic.bounds panic.overflow panic.div_by_zero panic.assert panic.out_of_memory panic.stack_overflow panic.unwrap panic.unsupported_cpu panic.deadlock panic.contract` (lowering emits no `panic.contract`: a false clause calls the runtime, see Contracts) |
 
-GPU ops (`gpu.<name>`, gpu-ops.md) extend this list, and ir-text.ebnf, when their lowering lands.
+There are no GPU ops: device operations are `intrinsic.<name>` calls of PTX rows (gpu-ops.md "Device
+operations in checked IR").
 
 **Vector and mask ops** (one per simd-ops.md portable op; full table in stave-ir `simd`). Lane-wise
 ops take the lane semantics of the scalar op; V = the vector result type, M = `mask W n`:
@@ -864,5 +865,5 @@ reference (`Ref` / `RefMut`); `copy` captures are reserved (no syntax yet, LANG.
   code. `intrinsic.cpu_baseline` is never in the IR: lowering replaces it by its constant.
 - In both modes a lowered `intrinsic.copy_bytes` requests `std.slice.copy_raw`, the fn the
   backends call in its place (no IR calls it).
-- Generic decls are never printed, only their instances. `kernel fn`s are printed like fns; GPU ops print as
-  `gpu.<name>` (gpu-ops.md "Checked-IR spelling"). Intrinsic calls print as `intrinsic.<name>`.
+- Generic decls are never printed, only their instances. `kernel fn`s are printed like fns. Intrinsic calls,
+  PTX rows included, print as `intrinsic.<name>`.

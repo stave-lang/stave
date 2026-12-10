@@ -1,4 +1,4 @@
-# Contract: GPU diagnostic codes (v0.2)
+# Contract: GPU diagnostic codes (v0.3)
 
 New range **E11xx** in the shared registry
 ([diagnostic-codes.md](diagnostic-codes.md)). Codes are stable and
@@ -7,7 +7,8 @@ never reused. Existing codes are reused where the rule is the same:
 - E0501: borrow conflict, with a launch as the borrow site;
 - E0700/E0701: lowering classes;
 - E0702: vector too wide;
-- E0704: missing feature, including `cuda`.
+- E0704: missing feature, including `cuda`;
+- E1407: a `gpu.Buf<T>` element or a by-value kernel parameter type that is not `Flat`.
 
 Every error carries a suggested fix.
 
@@ -20,9 +21,9 @@ Every error carries a suggested fix.
 | E1105 | A collective in non-uniform control flow (the non-uniform source is shown) | Hoist the collective out of the branch; make the condition depend only on uniform values |
 | E1106 | Memory-space mismatch (host vs device, `In` vs `Out`, global vs shared) | Shows the expected type, for example `&gpu.Buf<f32>` instead of `&[f32]`; use `dev.alloc_copy` |
 | E1107 | Thread witness copied, stored, returned, or captured | Pass `&t` to device functions |
-| E1108 | Invalid kernel signature (first parameter not a witness, return type, `needs`, generics, or a parameter type that is not a device-parameter type) | Shows the corrected signature |
+| E1108 | Invalid kernel signature: no thread witness as the first parameter (a kernel without parameters, or another type first), a return type, `needs`, generics, or a later parameter of a `std.gpu` type other than `gpu.In`, `gpu.Out`, `gpu.AtomicOut` (a second witness, a host type such as `gpu.Buf`, a tile). Any other parameter type is checked as `Flat` (E1407) | Shows the corrected signature |
 | E1109 | A constant launch configuration exceeds the target's limits (threads per block, shared memory) | Shows the limit and a valid configuration |
-| E1110 | A type that is not `gpu.Plain` used as a buffer element or kernel parameter | Use plain data: numbers, vectors, arrays, structs of those |
+| E1110 | retired: a buffer element or kernel parameter type that is not `Flat` is E1407 | |
 | E1111 | A `gpu.Tile` used after the next collective (including another `tile_load` or a call to a device fn that runs one). The collective that ended the tile's borrow is shown as a related span | Use the tile before that collective, or copy the needed elements into locals first; call `gpu.tile_load` again after the collective if the data is still needed |
 | E1112 | Warning. A branch on a thread-varying value inside a loop of a kernel or device fn (threads of a warp diverge each iteration); the non-uniform source is a related span. Uniform branches and branches outside loops are not warned (all are listed by `stave branch-report --target gpu-sm86`). Planned | Use `c.select(a, b)` (lowers to `selp`, no divergence), or hoist the condition out of the loop |
 

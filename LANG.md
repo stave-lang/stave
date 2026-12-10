@@ -403,10 +403,51 @@ fn double_all(xs: &mut [u64]) {
 
 ## 7. GPU (designed, not yet implemented)
 
-NVIDIA GPUs through PTX (sm_86). Don't write GPU Stave code yet. Already fixed:
-- `--target gpu-sm86` runs the whole program on the GPU. `kernel fn` keeps the kernel subset on every target: no heap or I/O (E1101), no recursion or fn-value calls (E1102).
-- `extern "C"` is not allowed in GPU programs (E1201). Panics exit 101, as on the CPU; 125 = the GPU program cannot start.
-- Recursion and fn-value calls inside `par_for` bodies are slow on the GPU (lint warning): prefer loops and `match`.
+NVIDIA GPUs through PTX (sm_86) from x86-64 hosts. Nothing here compiles yet: don't write GPU code. No new syntax beyond `kernel fn`; the rest is calls on `std.gpu` (`import std.gpu;`). Rules: contracts/gpu-lang.md, gpu-ops.md; codes E11xx: contracts/gpu-diagnostics.md.
+
+Kernels (device side):
+- `kernel fn k(t: gpu.Thread1, ..)` runs once per thread. First param: the thread witness `gpu.Thread1` or `gpu.Thread2` (missing: E1108). Others: `gpu.In<T>` (read: `x[i]`, `x.len()`), `gpu.Out<T>` (write), `gpu.AtomicOut<T>` (`atomic_add/min/max(i, v)`), or a `Flat` value (E1407). Returns `()`; no generics, `needs` (E1108).
+- The witness is a compiler-made view, never copied, stored, returned, or captured (E1107): pass `&t`. `t.global()` (`usize`; `Thread2`: `(gx, gy)`), `t.local()`, `t.block()`.
+- Kernel subset, on every target: a kernel and every fn it reaches have no heap, I/O, threads, `extern`, `dispatch`, f-strings (E1101, chain shown), recursion, or fn-value calls (E1102). Such fns stay callable on the CPU.
+- Writes: `gpu.Out` only through `y.at(t) -> Option<&mut T>` (consumes `t`; one element per thread; `None` past the end) or atomics (else E1103). Memory spaces are distinct types (E1106).
+- Collectives (`gpu.block_reduce_add(&t, v)`, `block_scan_add`, `warp_reduce_add`, `warp_shuffle`, `warp_ballot`, `tile_load`) run in block-uniform control flow: no branch, loop, `return`, or `break` on a value from `t.global()`, `t.local()`, a load, or a lane around them (E1105). A `gpu.Tile` dies at the next collective (E1111). Float reductions have a fixed order: the same bits every run.
+- `gpu.WarpMask` (from `warp_ballot`): 32 lane bits, `& | ^ ~`, `all() none() to_bits() select(&t, a, b)`; not a SIMD mask.
+- `unsafe("..")` only: `gpu.Shared`, `gpu.barrier()`, `x.get_unchecked(i)`, `gpu.shfl_sync(mask, ..)`.
+- Semantics as on the CPU: IEEE, nearest-even, no FTZ, no auto-FMA, ints trap alike; approximations only as `gpu.fast_exp` etc. A failed check stops its thread, not the device: `wait` returns `gpu.Error.KernelError` (kernel, site, kind, lowest failing block and thread).
+
+Host side:
+- `gpu.Device.open(0)`, `dev.stream()`, `dev.alloc::<T>(n)` (zeroed), `dev.alloc_copy(&xs)` give a `gpu.Buf<T: Flat>`; `buf.to_host(&mut xs)`. All return `Result<_, gpu.Error>`; with no usable device: `NoDriver`, `NoDevice`, ...
+- `k.launch(&s, grid, args..)`: the kernel's params minus the witness, `In` as `&gpu.Buf`, `Out`/`AtomicOut` as `&mut gpu.Buf`. It returns a `gpu.Launch` that borrows those buffers (a conflicting use: E0501) and must end by `l.wait()` (E1104). Grid limits: `Err` before launch; constant ones E1109.
+- A `cuda` dispatch arm is picked when the lazy, cached probe finds a usable device. `needs(cuda)` code is reached only through such an arm (E0704; `main`: E0709).
+- Build: PTX text in the executable, compiled by the driver at first load (cached per machine); building needs no GPU or CUDA tool. A program that reaches `std.gpu` or a `cuda` arm is a dynamic ELF (`libc.so.6` only; `libcuda.so.1` opened at run time); others stay static.
+
+```text
+kernel fn saxpy(t: gpu.Thread1, a: f32, x: gpu.In<f32>, y: gpu.Out<f32>) {
+    let i = t.global();
+    match y.at(t) {
+        Option.Some(yi) => { *yi = a * x[i] + *yi; }
+        Option.None => {}
+    }
+}
+
+fn run_gpu(hx: &[f32], hy: &mut [f32]) -> Result<(), gpu.Error> needs(cuda) {
+    let dev = gpu.Device.open(0)?;
+    let s = dev.stream()?;
+    let dx = dev.alloc_copy(hx)?;
+    let mut dy = dev.alloc_copy(hy)?;
+    saxpy.launch(&s, gpu.Grid1.cover(hx.len(), 256), 2.0, &dx, &mut dy)?.wait()?;
+    return dy.to_host(hy);
+}
+
+fn run_cpu(hx: &[f32], hy: &mut [f32]) -> Result<(), gpu.Error> {
+    for i in 0..hx.len() { hy[i] = 2.0 * hx[i] + hy[i]; }
+    return Result.Ok(());
+}
+
+dispatch fn run(hx: &[f32], hy: &mut [f32]) -> Result<(), gpu.Error> { cuda => run_gpu, _ => run_cpu, }
+```
+
+Whole programs: `--target gpu-sm86` runs the program on the GPU (outside kernels: heap, recursion, fn values, I/O). `extern "C"` is not allowed (E1201). Panics exit 101, as on the CPU; 125 = the program cannot start. Recursion and fn-value calls in `par_for` bodies are slow there (lint warning): prefer loops and `match`.
 
 ## 8. Not yet specified: don't guess, check `std/` or ask
 

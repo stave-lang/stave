@@ -22,15 +22,14 @@ pub enum IArch {
 }
 
 impl IArch {
-    /// Whether an intrinsic of this arch is built for a program of `arch`. The PTX set has no
-    /// lowering and no checked signature, so it is built for none.
+    /// Whether an intrinsic of this arch is built for a program of `arch`.
     pub fn builds_for(self, arch: stave_target::Arch) -> bool {
         use stave_target::Arch;
         match self {
-            IArch::Both => true,
+            IArch::Both => matches!(arch, Arch::X86_64 | Arch::Aarch64),
             IArch::X86 => arch == Arch::X86_64,
             IArch::A64 => arch == Arch::Aarch64,
-            IArch::Ptx => false,
+            IArch::Ptx => arch == Arch::Gpu,
         }
     }
 }
@@ -73,6 +72,10 @@ pub enum Kind {
     Ccall(u8),
     Cpuid,
     Xgetbv,
+    DlOpen,
+    DlSym,
+    DlError,
+    LinkDynamic,
     ThreadStartAddr,
     MainAddr,
     SignalHandlerAddr,
@@ -93,8 +96,8 @@ pub enum Kind {
     CopyBytes,
     /// [`STATIC_ADDR`]: no declaration, lowering alone emits it.
     StaticAddr,
-    /// A name of the PTX set: no checked signature, and no back end builds it.
-    Ptx,
+    /// A PTX intrinsic row of the table (`0..73`).
+    Ptx(u8),
 }
 
 include!("generated/intrinsic_table.rs");
@@ -107,7 +110,7 @@ struct Entry {
     sig: Option<(&'static [ITy], ITy)>,
 }
 
-/// The table row of `k` (none for [`Kind::Ptx`]).
+/// The table row of `k`.
 fn entry(k: Kind) -> Option<&'static Entry> {
     TABLE.iter().find(|e| e.kind == k)
 }
@@ -115,38 +118,33 @@ fn entry(k: Kind) -> Option<&'static Entry> {
 /// The intrinsic named `name`; `None`: not in the table. One spelling per name: no leading zero,
 /// sign, or extra digit in a number.
 pub fn kind(name: &str) -> Option<Kind> {
-    match TABLE.binary_search_by(|e| e.name.as_bytes().cmp(name.as_bytes())) {
-        Ok(i) => Some(TABLE[i].kind),
-        Err(_) if is_ptx(name) => Some(Kind::Ptx),
-        Err(_) => None,
-    }
+    TABLE.binary_search_by(|e| e.name.as_bytes().cmp(name.as_bytes())).ok().map(|i| TABLE[i].kind)
 }
 
 impl Kind {
-    /// The arch the intrinsic is built for. [`Kind::StaticAddr`] is built for every one.
+    /// The arch the intrinsic is built for.
     pub fn arch(self) -> IArch {
         entry(self).map_or(IArch::Ptx, |e| e.arch)
     }
 
-    /// The declared signature (params, result); `None` for the PTX set (unchecked) and for
-    /// [`Kind::StaticAddr`], whose result type depends on the module.
+    /// The declared signature (params, result); `None` for [`Kind::StaticAddr`], whose result
+    /// type depends on the module.
     pub fn sig(self) -> Option<(Vec<ITy>, ITy)> {
         entry(self).and_then(|e| e.sig).map(|(ps, r)| (ps.to_vec(), r))
     }
 }
 
-/// The name of the intrinsic; [`Kind::Ptx`] has none of its own.
+/// The name of the intrinsic.
 impl std::fmt::Display for Kind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match entry(*self) {
             Some(e) => f.write_str(e.name),
-            None => f.write_str("(PTX intrinsic)"),
+            None => f.write_str("(unknown intrinsic)"),
         }
     }
 }
 
-/// One table entry: what a declaration of an intrinsic is checked against. `sig` is `None` for
-/// the PTX set, whose signatures are not checked.
+/// One table entry: what a declaration of an intrinsic is checked against.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Intrinsic {
     pub kind: Kind,
@@ -159,10 +157,4 @@ pub struct Intrinsic {
 pub fn lookup(name: &str) -> Option<Intrinsic> {
     let kind = kind(name).filter(|&k| k != Kind::StaticAddr)?;
     Some(Intrinsic { kind, arch: kind.arch(), sig: kind.sig() })
-}
-
-fn is_ptx(name: &str) -> bool {
-    PTX_NAMES.contains(&name)
-        || (PTX_PREFIXES.iter().any(|p| name.starts_with(p))
-            && PTX_SUFFIXES.iter().any(|x| name.ends_with(x)))
 }

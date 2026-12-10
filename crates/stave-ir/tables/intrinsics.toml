@@ -3,11 +3,9 @@
 # (`crates/stave-ir/src/generated/intrinsic_table.rs`, read by `intrinsics.rs`: the front end's
 # E0805 / E0704 checks and the IR verifier) and stage1's (`stage1/ir/src/generated/intrinsic_table.stv`).
 #
-# One `[[intrinsic]]` per name: `name`, `kind` (the stave-ir `Kind` it parses to), `arch` (`x86`,
-# `a64`, or `both`), and `params` and `ret` (types as in known.toml); a name without them has no
+# One `[[intrinsic]]` per name: `name`, `kind` (the stave-ir `Kind` it parses to; unique per row), `arch` (`x86`,
+# `a64`, `both`, or `ptx`), and `params` and `ret` (types as in known.toml); a name without them has no
 # checked signature (`static_addr`, which lowering alone emits: its result type is the module's).
-# `[ptx]`: the PTX set, which has no checked signature: the `names`, and every name that starts
-# with one of `prefixes` and ends with one of `suffixes`.
 
 [[intrinsic]]
 name = "syscall0"
@@ -164,6 +162,34 @@ params = ["u32"]
 ret = "u64"
 
 [[intrinsic]]
+name = "dl_error"
+kind = "DlError"
+arch = "x86"
+params = []
+ret = "usize"
+
+[[intrinsic]]
+name = "dl_open"
+kind = "DlOpen"
+arch = "x86"
+params = ["usize", "usize"]
+ret = "usize"
+
+[[intrinsic]]
+name = "dl_sym"
+kind = "DlSym"
+arch = "x86"
+params = ["usize", "usize"]
+ret = "usize"
+
+[[intrinsic]]
+name = "link_dynamic"
+kind = "LinkDynamic"
+arch = "both"
+params = []
+ret = "usize"
+
+[[intrinsic]]
 name = "thread_start_addr"
 kind = "ThreadStartAddr"
 arch = "both"
@@ -315,38 +341,513 @@ name = "static_addr"
 kind = "StaticAddr"
 arch = "both"
 
-[ptx]
-names = [
-    "fence_sc_gpu",
-    "fence_sc_sys",
-    "fence_acqrel_gpu",
-    "nanosleep",
-    "globaltimer",
-    "clock64",
-    "tid_x",
-    "tid_y",
-    "tid_z",
-    "ntid_x",
-    "ntid_y",
-    "ntid_z",
-    "ctaid_x",
-    "ctaid_y",
-    "ctaid_z",
-    "nctaid_x",
-    "nctaid_y",
-    "nctaid_z",
-    "laneid",
-    "smid",
-    "activemask",
-    "match_any_u32",
-    "shfl_idx_u32",
-    "vote_ballot",
-    "bar_sync",
-    "bar_warp_sync",
-    "ld_shared_u32",
-    "st_shared_u32",
-    "stacksave",
-    "thread_exit",
-]
-prefixes = ["ld_acquire_", "st_release_", "ld_relaxed_", "st_relaxed_", "atom_"]
-suffixes = ["u32", "u64", "_acqrel"]
+[[intrinsic]]
+name = "ld_acquire_sys_u32"
+kind = "Ptx(0)"
+arch = "ptx"
+params = ["usize"]
+ret = "u32"
+
+[[intrinsic]]
+name = "ld_acquire_sys_u64"
+kind = "Ptx(1)"
+arch = "ptx"
+params = ["usize"]
+ret = "u64"
+
+[[intrinsic]]
+name = "ld_acquire_gpu_u32"
+kind = "Ptx(2)"
+arch = "ptx"
+params = ["usize"]
+ret = "u32"
+
+[[intrinsic]]
+name = "ld_acquire_gpu_u64"
+kind = "Ptx(3)"
+arch = "ptx"
+params = ["usize"]
+ret = "u64"
+
+[[intrinsic]]
+name = "st_release_sys_u32"
+kind = "Ptx(4)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "unit"
+
+[[intrinsic]]
+name = "st_release_sys_u64"
+kind = "Ptx(5)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "unit"
+
+[[intrinsic]]
+name = "st_release_gpu_u32"
+kind = "Ptx(6)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "unit"
+
+[[intrinsic]]
+name = "st_release_gpu_u64"
+kind = "Ptx(7)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "unit"
+
+[[intrinsic]]
+name = "ld_relaxed_gpu_u32"
+kind = "Ptx(8)"
+arch = "ptx"
+params = ["usize"]
+ret = "u32"
+
+[[intrinsic]]
+name = "ld_relaxed_gpu_u64"
+kind = "Ptx(9)"
+arch = "ptx"
+params = ["usize"]
+ret = "u64"
+
+[[intrinsic]]
+name = "st_relaxed_gpu_u32"
+kind = "Ptx(10)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "unit"
+
+[[intrinsic]]
+name = "st_relaxed_gpu_u64"
+kind = "Ptx(11)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "unit"
+
+[[intrinsic]]
+name = "atom_add_gpu_u32"
+kind = "Ptx(12)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_add_gpu_u32_acqrel"
+kind = "Ptx(13)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_add_gpu_u64"
+kind = "Ptx(14)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_add_gpu_u64_acqrel"
+kind = "Ptx(15)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_or_gpu_u32"
+kind = "Ptx(16)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_or_gpu_u32_acqrel"
+kind = "Ptx(17)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_or_gpu_u64"
+kind = "Ptx(18)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_or_gpu_u64_acqrel"
+kind = "Ptx(19)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_and_gpu_u32"
+kind = "Ptx(20)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_and_gpu_u32_acqrel"
+kind = "Ptx(21)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_and_gpu_u64"
+kind = "Ptx(22)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_and_gpu_u64_acqrel"
+kind = "Ptx(23)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_min_gpu_u32"
+kind = "Ptx(24)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_min_gpu_u32_acqrel"
+kind = "Ptx(25)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_min_gpu_u64"
+kind = "Ptx(26)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_min_gpu_u64_acqrel"
+kind = "Ptx(27)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_max_gpu_u32"
+kind = "Ptx(28)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_max_gpu_u32_acqrel"
+kind = "Ptx(29)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_max_gpu_u64"
+kind = "Ptx(30)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_max_gpu_u64_acqrel"
+kind = "Ptx(31)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_exch_gpu_u32"
+kind = "Ptx(32)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_exch_gpu_u32_acqrel"
+kind = "Ptx(33)"
+arch = "ptx"
+params = ["usize", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_exch_gpu_u64"
+kind = "Ptx(34)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_exch_gpu_u64_acqrel"
+kind = "Ptx(35)"
+arch = "ptx"
+params = ["usize", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_cas_gpu_u32"
+kind = "Ptx(36)"
+arch = "ptx"
+params = ["usize", "u32", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_cas_gpu_u32_acqrel"
+kind = "Ptx(37)"
+arch = "ptx"
+params = ["usize", "u32", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_cas_gpu_u64"
+kind = "Ptx(38)"
+arch = "ptx"
+params = ["usize", "u64", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "atom_cas_gpu_u64_acqrel"
+kind = "Ptx(39)"
+arch = "ptx"
+params = ["usize", "u64", "u64"]
+ret = "u64"
+
+[[intrinsic]]
+name = "fence_sc_gpu"
+kind = "Ptx(40)"
+arch = "ptx"
+params = []
+ret = "unit"
+
+[[intrinsic]]
+name = "fence_sc_sys"
+kind = "Ptx(41)"
+arch = "ptx"
+params = []
+ret = "unit"
+
+[[intrinsic]]
+name = "fence_acqrel_gpu"
+kind = "Ptx(42)"
+arch = "ptx"
+params = []
+ret = "unit"
+
+[[intrinsic]]
+name = "nanosleep"
+kind = "Ptx(43)"
+arch = "ptx"
+params = ["u32"]
+ret = "unit"
+
+[[intrinsic]]
+name = "globaltimer"
+kind = "Ptx(44)"
+arch = "ptx"
+params = []
+ret = "u64"
+
+[[intrinsic]]
+name = "clock64"
+kind = "Ptx(45)"
+arch = "ptx"
+params = []
+ret = "u64"
+
+[[intrinsic]]
+name = "tid_x"
+kind = "Ptx(46)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "tid_y"
+kind = "Ptx(47)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "tid_z"
+kind = "Ptx(48)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "ntid_x"
+kind = "Ptx(49)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "ntid_y"
+kind = "Ptx(50)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "ntid_z"
+kind = "Ptx(51)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "ctaid_x"
+kind = "Ptx(52)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "ctaid_y"
+kind = "Ptx(53)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "ctaid_z"
+kind = "Ptx(54)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "nctaid_x"
+kind = "Ptx(55)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "nctaid_y"
+kind = "Ptx(56)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "nctaid_z"
+kind = "Ptx(57)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "laneid"
+kind = "Ptx(58)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "smid"
+kind = "Ptx(59)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "activemask"
+kind = "Ptx(60)"
+arch = "ptx"
+params = []
+ret = "u32"
+
+[[intrinsic]]
+name = "match_any_u32"
+kind = "Ptx(61)"
+arch = "ptx"
+params = ["u32", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "shfl_idx_u32"
+kind = "Ptx(62)"
+arch = "ptx"
+params = ["u32", "u32", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "vote_ballot"
+kind = "Ptx(63)"
+arch = "ptx"
+params = ["u32", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "bar_sync"
+kind = "Ptx(64)"
+arch = "ptx"
+params = ["u32", "u32"]
+ret = "unit"
+
+[[intrinsic]]
+name = "bar_warp_sync"
+kind = "Ptx(65)"
+arch = "ptx"
+params = ["u32"]
+ret = "unit"
+
+[[intrinsic]]
+name = "ld_shared_u32"
+kind = "Ptx(66)"
+arch = "ptx"
+params = ["u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "st_shared_u32"
+kind = "Ptx(67)"
+arch = "ptx"
+params = ["u32", "u32"]
+ret = "unit"
+
+[[intrinsic]]
+name = "atom_add_shared_u32"
+kind = "Ptx(68)"
+arch = "ptx"
+params = ["u32", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_exch_shared_u32"
+kind = "Ptx(69)"
+arch = "ptx"
+params = ["u32", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "atom_cas_shared_u32"
+kind = "Ptx(70)"
+arch = "ptx"
+params = ["u32", "u32", "u32"]
+ret = "u32"
+
+[[intrinsic]]
+name = "stacksave"
+kind = "Ptx(71)"
+arch = "ptx"
+params = []
+ret = "usize"
+
+[[intrinsic]]
+name = "thread_exit"
+kind = "Ptx(72)"
+arch = "ptx"
+params = []
+ret = "unit"

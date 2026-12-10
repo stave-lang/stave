@@ -1,12 +1,16 @@
 // Tests of the module level what no IR text reaches through `betool emit`: an image of another
 // machine, reserve slots, stack and reserve tables the caller defined, the image's refusal texts,
 // and the site-table path of a file.
+import asm;
 import cg;
 import module;
 import stubs;
+import test_release;
 import ir.bytes;
 import ir.features;
+import ir.load;
 import ir.read;
+import obj.elf;
 import obj.image;
 import obj.stub;
 import std.debug;
@@ -195,6 +199,31 @@ test fn image_refusals() {
     }
 }
 
+test fn a_loader_import_is_called_through_its_got_slot() {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    let ids = match stubs.dl_imports(&mut img) {
+        Result.Ok(x) => x,
+        Result.Err(_) => [9u32, 9, 9],
+    };
+    debug.assert(ids[0] == 0 && ids[1] == 1 && ids[2] == 2 && img.kind(2) == image.S_IMPORT, "three imports");
+    debug.assert(img.needed_count() == 1 && img.needed(0).eq(mem.str_bytes("libc.so.6")), "libc needed");
+    let again = match stubs.dl_imports(&mut img) {
+        Result.Ok(x) => x,
+        Result.Err(_) => [9u32, 9, 9],
+    };
+    debug.assert(again[2] == 2 && img.len() == 3 && img.needed_count() == 1, "a second call adds nothing");
+    let mut a = asm.Asm.new();
+    a.call_got(ids[1]);
+    match a.finish() {
+        Result.Ok(c) => {
+            debug.assert(c.code.as_slice().eq(&[0xffu8, 0x15, 0, 0, 0, 0]), "ff 15 disp32");
+            let r = c.relocs.as_slice();
+            debug.assert(r.len() == 1 && r[0].offset == 2 && r[0].sym == 1 && r[0].addend == -4, "pc32 to the slot");
+        }
+        Result.Err(_) => { debug.assert(false, "encodes"); }
+    }
+}
+
 test fn site_file_paths() {
     debug.assert(path_is("a.stv", "a.stv"), "no directory");
     debug.assert(path_is("./a.stv", "a.stv"), "the directory `.`");
@@ -232,4 +261,188 @@ test fn ret_of_bodiless_fn_is_unsupported() {
             debug.assert(fault_is(&e, "x86-64 backend: unsupported in fn #0: reference to fn `app.ext` without a body (extern imports need a C linker)"), "exact bodiless diagnostic");
         }
     }
+}
+
+fn mod_has(img: &image.Image, sym: u32, pat: &[u8]) -> bool {
+    return test_release.count_subslice(img.body(sym as usize), pat) > 0;
+}
+
+fn has_reloc_to(img: &image.Image, fn_sym: u32, target_sym: u32) -> bool {
+    let (lo, hi) = img.relocs(fn_sym as usize);
+    for r in lo..hi {
+        if img.reloc_kind(r) == image.R_X86_PC32 && img.reloc_sym(r) == target_sym && img.reloc_addend(r) == -4 {
+            return true;
+        }
+    }
+    return false;
+}
+
+test fn module_with_dl_open_is_dynamic_and_lowers_gs_and_got() {
+    let body_lines = [
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  %0 = call t0 @2 0 0",
+        "  ret 0",
+        "}",
+        "fn @2 t.probe(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = intrinsic.dl_open t0 %0 %1",
+        "  %3 = intrinsic.dl_sym t0 %2 %0",
+        "  %4 = intrinsic.dl_error t0",
+        "  %5 = intrinsic.link_dynamic t0",
+        "  %6 = intrinsic.thread_block t0",
+        "  %7 = add.wrap t0 %3 %4",
+        "  %8 = add.wrap t0 %7 %5",
+        "  %9 = add.wrap t0 %8 %6",
+        "  ret %9",
+        "}",
+        "fn @3 runtime.panic.requires_failed() known altstack {",
+        "b0():",
+        "  ret",
+        "}",
+    ];
+    let mov_eax_1: [u8; 5] = [0xb8, 0x01, 0x00, 0x00, 0x00];
+    let xor_eax: [u8; 2] = [0x31, 0xc0];
+    let call_got_pat: [u8; 2] = [0xff, 0x15];
+    let fs0_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    let gs0_pat: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    let alt_fs0: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    let alt_gs0: [u8; 9] = [0x65, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    for pass in 0..2usize {
+        let rel = pass == 1;
+        let mut o = vec.Vec::<u8>.new();
+        bytes.push_str(&mut o, if rel then "stave.ir 4 \"x86_64-linux-v2\" release opt\n" else "stave.ir 4 \"x86_64-linux-v2\" debug checked\n");
+        for i in 0..body_lines.len() {
+            bytes.push_str(&mut o, body_lines[i]);
+            o.push(10);
+        }
+        let ld = load.load(o.as_slice());
+        debug.assert(ld.ok(), "dynamic module IR loads");
+        let opts = if rel then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
+        let mut img = image.Image.new(image.M_X86_64, opts);
+        let none = [0u32; 0];
+        let e = module.emit(&ld.m, rel, features.baseline(ld.m.target), &none, &mut img).unwrap();
+        module.finish(&mut img, &e).unwrap();
+        debug.assert(img.needed_count() == 1 && img.needed(0).eq(mem.str_bytes("libc.so.6")), "module lowering dl_open needs libc");
+        let s_open = img.lookup(mem.str_bytes("dlopen"));
+        let s_sym = img.lookup(mem.str_bytes("dlsym"));
+        let s_err = img.lookup(mem.str_bytes("dlerror"));
+        debug.assert(s_open != image.NONE && img.kind(s_open as usize) == image.S_IMPORT, "dlopen imported");
+        debug.assert(s_sym != image.NONE && img.kind(s_sym as usize) == image.S_IMPORT, "dlsym imported");
+        debug.assert(s_err != image.NONE && img.kind(s_err as usize) == image.S_IMPORT, "dlerror imported");
+        let probe_sym = e.func_syms.as_slice()[2];
+        let alt_sym = e.func_syms.as_slice()[3];
+        debug.assert(mod_has(&img, probe_sym, &call_got_pat), "probe emits call [rip + GOT]");
+        debug.assert(has_reloc_to(&img, probe_sym, s_open) && has_reloc_to(&img, probe_sym, s_sym) && has_reloc_to(&img, probe_sym, s_err), "probe relocates to all three GOT slots");
+        debug.assert(mod_has(&img, probe_sym, &mov_eax_1), "dynamic link_dynamic emits mov eax, 1");
+        debug.assert(mod_has(&img, probe_sym, &gs0_pat) && !mod_has(&img, probe_sym, &fs0_pat), "dynamic thread_block uses gs:[0]");
+        debug.assert(mod_has(&img, alt_sym, &alt_gs0) && !mod_has(&img, alt_sym, &alt_fs0), "dynamic altstack uses gs:[0]");
+        let linked = elf.link(&img).unwrap();
+        let elf_bytes = linked.as_slice();
+        debug.assert(elf_bytes[16] == 2 && elf_bytes[56] == 6, "links dynamic ET_EXEC with 6 program headers");
+        let _ = xor_eax;
+    }
+}
+
+test fn module_without_dl_open_stays_static_and_zeroes_dl_sym_error() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  %0 = call t0 @2 0 0",
+        "  ret 0",
+        "}",
+        "fn @2 t.probe_static(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = intrinsic.dl_sym t0 %0 %1",
+        "  %3 = intrinsic.dl_error t0",
+        "  %4 = intrinsic.link_dynamic t0",
+        "  %5 = intrinsic.thread_block t0",
+        "  %6 = add.wrap t0 %2 %3",
+        "  %7 = add.wrap t0 %6 %4",
+        "  %8 = add.wrap t0 %7 %5",
+        "  ret %8",
+        "}",
+        "fn @3 runtime.panic.requires_failed() known altstack {",
+        "b0():",
+        "  ret",
+        "}",
+    ];
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = load.load(o.as_slice());
+    debug.assert(ld.ok(), "static loader IR loads");
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    let none = [0u32; 0];
+    let e = module.emit(&ld.m, false, features.baseline(ld.m.target), &none, &mut img).unwrap();
+    module.finish(&mut img, &e).unwrap();
+    debug.assert(img.needed_count() == 0 && img.lookup(mem.str_bytes("dlopen")) == image.NONE && img.lookup(mem.str_bytes("dlsym")) == image.NONE && img.lookup(mem.str_bytes("dlerror")) == image.NONE, "no libc or imports when dl_open is not lowered");
+    let probe_sym = e.func_syms.as_slice()[2];
+    let alt_sym = e.func_syms.as_slice()[3];
+    let (rlo, rhi) = img.relocs(probe_sym as usize);
+    debug.assert(rlo == rhi, "static dl_sym and dl_error emit no relocations");
+    let xor_eax: [u8; 2] = [0x31, 0xc0];
+    let mov_eax_1: [u8; 5] = [0xb8, 0x01, 0x00, 0x00, 0x00];
+    let fs0_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    let gs0_pat: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    let alt_fs0: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    let alt_gs0: [u8; 9] = [0x65, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    debug.assert(test_release.count_subslice(img.body(probe_sym as usize), &xor_eax) >= 3 && !mod_has(&img, probe_sym, &mov_eax_1), "static dl_sym, dl_error, link_dynamic emit xor eax, eax");
+    debug.assert(mod_has(&img, probe_sym, &fs0_pat) && !mod_has(&img, probe_sym, &gs0_pat), "static thread_block uses fs:[0]");
+    debug.assert(mod_has(&img, alt_sym, &alt_fs0) && !mod_has(&img, alt_sym, &alt_gs0), "static altstack uses fs:[0]");
+    let linked = elf.link(&img).unwrap();
+    let elf_bytes = linked.as_slice();
+    debug.assert(elf_bytes[16] == 2 && (elf_bytes[56] == 3 || elf_bytes[56] == 4), "links static ET_EXEC");
+
+    // An unreachable block holding `dl_open` is not lowered, so the emitted image stays static.
+    let unreach_lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" debug checked",
+        "type t0 int u size",
+        "type t1 bool",
+        "main @0",
+        "fn @0 main.main() -> t0 {",
+        "b0():",
+        "  cbr 1 b1() b2()",
+        "b1():",
+        "  ret 0",
+        "b2():",
+        "  %0 = intrinsic.dl_open t0 0 0",
+        "  ret %0",
+        "}",
+    ];
+    let mut uo = vec.Vec::<u8>.new();
+    for i in 0..unreach_lines.len() {
+        bytes.push_str(&mut uo, unreach_lines[i]);
+        uo.push(10);
+    }
+    let mut uld = load.load(uo.as_slice());
+    debug.assert(uld.ok(), "unreachable dl_open base IR loads");
+    uld.m.blk_tkind.as_mut_slice()[0] = 0;
+    uld.m.blk_topnd.as_mut_slice()[0] = cg.NONE;
+    uld.m.blk_tgt_n.as_mut_slice()[0] = 1;
+    let mut uimg = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    let ue = module.emit(&uld.m, false, features.baseline(uld.m.target), &none, &mut uimg).unwrap();
+    module.finish(&mut uimg, &ue).unwrap();
+    debug.assert(uimg.needed_count() == 0 && uimg.lookup(mem.str_bytes("dlopen")) == image.NONE, "unreachable dl_open keeps image static");
 }

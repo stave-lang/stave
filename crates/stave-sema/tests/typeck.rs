@@ -1906,3 +1906,92 @@ fn alias_blanket_own_bounds_view_env_and_discarded_nesting() {
         describe(&p, &tc)
     );
 }
+
+#[test]
+fn cpu_intrinsics_rejected_on_gpu_target() {
+    let probe = "\
+extern \"stave-intrinsic\" {
+    fn syscall0(nr: usize) -> isize;
+    fn link_dynamic() -> usize;
+    fn xgetbv(xcr: u32) -> u64;
+    fn set_thread_block(p: usize);
+    fn tid_x() -> u32;
+}
+
+pub fn call_both() -> usize {
+    return unsafe(\"test\") link_dynamic() + (unsafe(\"test\") syscall0(0usize) as% usize);
+}
+
+pub fn call_x86() -> u64 {
+    return unsafe(\"test\") xgetbv(0u32);
+}
+
+pub fn call_a64() {
+    unsafe(\"test\") { set_thread_block(0usize); }
+}
+
+pub fn call_ptx() -> u32 {
+    return unsafe(\"test\") tid_x();
+}
+";
+    let check_target = |target: &str| {
+        let mut m = BTreeMap::new();
+        m.insert(PathBuf::from("/m/stave.toml"), b"name = \"m\"\nkind = \"bin\"\n".to_vec());
+        m.insert(
+            PathBuf::from("/m/src/main.stv"),
+            b"import std.intr_probe;\nfn main() -> i32 { return 0; }\n".to_vec(),
+        );
+        m.insert(PathBuf::from("/std/core.stv"), std::fs::read(repo().join("std/core.stv")).unwrap());
+        m.insert(PathBuf::from("/std/intr_probe.stv"), probe.as_bytes().to_vec());
+        let mut c = Config::new("/m");
+        c.builtins = vec![stave_sema::BuiltinPackage {
+            name: "std".into(),
+            dir: PathBuf::from("/std"),
+            deps: Vec::new(),
+            implicit: true,
+        }];
+        c.fs = Fs::Mem(m);
+        c.target = stave_target::Triple::parse(target).ok();
+        let p = Program::load(&c);
+        let tc = stave_sema::check(&p);
+        let got: Vec<String> = tc
+            .all_diagnostics(&p)
+            .into_iter()
+            .filter(|d| d.code() == "E0704")
+            .map(|d| d.message().to_string())
+            .collect();
+        got
+    };
+
+    let gpu_e0704 = check_target("gpu-sm86");
+    assert_eq!(
+        gpu_e0704,
+        vec![
+            "`std.intr_probe.link_dynamic` needs `cpu`, which the caller does not have",
+            "`std.intr_probe.syscall0` needs `cpu`, which the caller does not have",
+            "`std.intr_probe.xgetbv` needs `x86_64`, which the caller does not have",
+            "`std.intr_probe.set_thread_block` needs `aarch64`, which the caller does not have",
+        ],
+        "{gpu_e0704:?}"
+    );
+
+    let x86_e0704 = check_target("x86_64-linux");
+    assert_eq!(
+        x86_e0704,
+        vec![
+            "`std.intr_probe.set_thread_block` needs `aarch64`, which the caller does not have",
+            "`std.intr_probe.tid_x` needs `ptx`, which the caller does not have",
+        ],
+        "{x86_e0704:?}"
+    );
+
+    let a64_e0704 = check_target("aarch64-linux");
+    assert_eq!(
+        a64_e0704,
+        vec![
+            "`std.intr_probe.xgetbv` needs `x86_64`, which the caller does not have",
+            "`std.intr_probe.tid_x` needs `ptx`, which the caller does not have",
+        ],
+        "{a64_e0704:?}"
+    );
+}

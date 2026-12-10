@@ -12,6 +12,9 @@
 // the fork, the working directory, the execve, the wait), with its errno; a NUL byte in `name`,
 // an argument, or `cwd` is `InvalidInput`.
 //
+// `run_image_env` runs the same with `extra_env` (`NAME=VALUE`) prepended, overriding matching
+// keys from this process's environment.
+//
 // Every descriptor made here is close-on-exec, so no other child inherits one. The waits have the
 // `block` effect: without a limit, the child may never end.
 
@@ -229,7 +232,41 @@ fn mem_file(name: &[u8], image: &[u8]) -> Result<i32, io.Error> {
     return Result.Ok(fd);
 }
 
+// Whether NUL-terminated environment entry `e` starts with `key_eq` (`NAME=`).
+unsafe("e is a NUL-terminated byte string mapped for the whole run; key_eq has no NUL bytes")
+fn env_matches_key(e: usize, key_eq: &[u8]) -> bool {
+    for j in 0..key_eq.len() {
+        let c = unsafe("key_eq has no NUL bytes and e..e+j matched key_eq, so e + j is at or before the entry's NUL (this fn's obligation)") *((e + j) as *const u8);
+        if c != key_eq[j] { return false; }
+    }
+    return true;
+}
+
+// Length of the `NAME=` prefix of `entry` (including `=`), or 0 if `entry` holds no `=`.
+fn env_key_len(entry: &[u8]) -> usize {
+    for i in 0..entry.len() {
+        if entry[i] == 61 { return i + 1; }
+    }
+    return 0;
+}
+
+// Whether `e` shares a `NAME=` key with any entry of `extra_env`.
+unsafe("e is a NUL-terminated byte string mapped for the whole run; extra_env entries have no NUL bytes")
+fn env_overridden(e: usize, extra_env: &[string.String]) -> bool {
+    for k in 0..extra_env.len() {
+        let eb = extra_env[k].as_bytes();
+        let kl = env_key_len(eb);
+        if kl > 0 && unsafe("e is mapped and NUL-terminated, and eb[0..kl] has no NUL bytes (this fn's obligation)") env_matches_key(e, &eb[0..kl]) { return true; }
+    }
+    return false;
+}
+
 pub fn run_image(name: &str, image: &[u8], args: &[string.String], cwd: &str, capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
+    let none = vec.Vec::<string.String>.new();
+    return run_image_env(name, image, args, cwd, none.as_slice(), capture, limit_ms);
+}
+
+pub fn run_image_env(name: &str, image: &[u8], args: &[string.String], cwd: &str, extra_env: &[string.String], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
     let mut words = vec.Vec::<u8>.new();
     let mut offs = vec.Vec::<usize>.new();
     offs.push(0);
@@ -238,11 +275,17 @@ pub fn run_image(name: &str, image: &[u8], args: &[string.String], cwd: &str, ca
         offs.push(words.len());
         if !push_c(&mut words, args[i].as_bytes()) { bad = true; }
     }
+    let mut env_words = vec.Vec::<u8>.new();
+    let mut env_offs = vec.Vec::<usize>.new();
+    for i in 0..extra_env.len() {
+        env_offs.push(env_words.len());
+        if !push_c(&mut env_words, extra_env[i].as_bytes()) { bad = true; }
+    }
     let mut dir = vec.Vec::<u8>.new();
     if mem.str_bytes(cwd).len() > 0 && !push_c(&mut dir, mem.str_bytes(cwd)) { bad = true; }
     if bad { return Result.Err(io.Error.InvalidInput); }
     let mfd = mem_file(mem.str_bytes(name), image)?;
-    let r = spawn_and_wait(mfd, words.as_slice(), offs.as_slice(), dir.as_slice(), capture, limit_ms);
+    let r = spawn_and_wait(mfd, words.as_slice(), offs.as_slice(), dir.as_slice(), extra_env, env_words.as_slice(), env_offs.as_slice(), capture, limit_ms);
     close_fd(mfd);
     return r;
 }
@@ -258,7 +301,7 @@ fn dev_null(write: bool) -> isize {
     }
 }
 
-fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
+fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], extra_env: &[string.String], env_words: &[u8], env_offs: &[usize], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
     let mut path = vec.Vec::<u8>.new();
     let ps = f"/proc/self/fd/{mfd}";
     let _ = push_c(&mut path, ps.as_bytes());
@@ -267,11 +310,16 @@ fn spawn_and_wait(mfd: i32, words: &[u8], offs: &[usize], dir: &[u8], capture: b
     for i in 0..offs.len() { argv.push(base + offs[i]); }
     argv.push(0);
     let mut envp = vec.Vec::<usize>.new();
+    let env_base = if env_offs.len() > 0 then mem.slice_ptr(env_words) as usize else 0usize;
+    for k in 0..env_offs.len() { envp.push(env_base + env_offs[k]); }
+    let mut ei: usize = 0;
     loop {
-        let e = start.env_at(envp.len());
-        envp.push(e);
+        let e = start.env_at(ei);
         if e == 0 { break; }
+        ei = ei + 1;
+        if env_offs.len() == 0 || !unsafe("start.env_at(ei) is a NUL-terminated entry on the initial stack; extra_env passed push_c so it has no NUL bytes") env_overridden(e, extra_env) { envp.push(e); }
     }
+    envp.push(0);
     let dir_at = if dir.len() > 0 then mem.slice_ptr(dir) as usize else 0usize;
     // fds: the child's stdin, stdout, stderr; ends: the read ends of its stdout and stderr pipes
     let mut fds: [i32; 3] = [NO_FD; 3];

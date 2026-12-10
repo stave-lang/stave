@@ -1,0 +1,54 @@
+.version 7.1
+.target sm_86
+.address_size 64
+
+.visible .entry main$2ebools(
+	.param .u64 main$2ebools_param_0,
+	.param .u64 main$2ebools_param_1,
+	.param .u8 main$2ebools_param_2,
+	.param .u16 main$2ebools_param_3,
+	.param .u16 main$2ebools_param_4
+)
+{
+	.reg .pred %p<8>;
+	.reg .b16 %rs<12>;
+	.reg .b32 %r<1>;
+	.reg .b64 %rd<2>;
+
+	ld.param.u64 %rd0, [main$2ebools_param_0];
+	ld.param.u64 %rd1, [main$2ebools_param_1];
+	ld.param.u8 %rs5, [main$2ebools_param_2];
+	setp.ne.u16 %p0, %rs5, 0;
+	ld.param.u16 %rs0, [main$2ebools_param_3];
+	ld.param.u16 %rs1, [main$2ebools_param_4];
+$L__BB0:
+	ld.global.u8 %rs6, [%rd0];
+	setp.ne.u16 %p1, %rs6, 0;
+	and.pred %p2, %p1, %p0;
+	not.pred %p3, %p2;
+	xor.pred %p4, %p3, %p0;
+	not.pred %p4, %p4;
+	mov.u32 %r0, 1;
+	setp.ne.u32 %p6, %r0, 0;
+	and.pred %p7, %p4, %p1;
+	not.pred %p5, %p4;
+	and.pred %p5, %p5, %p6;
+	or.pred %p5, %p5, %p7;
+	selp.b16 %rs7, 1, 0, %p5;
+	st.global.u8 [%rd0], %rs7;
+	@%p5 bra $L__E0_0;
+	mov.b16 %rs8, %rs1;
+	mov.b16 %rs9, %rs0;
+	mov.b16 %rs2, %rs8;
+	mov.b16 %rs3, %rs9;
+	bra $L__BB1;
+$L__E0_0:
+	mov.b16 %rs10, %rs0;
+	mov.b16 %rs11, %rs1;
+	mov.b16 %rs2, %rs10;
+	mov.b16 %rs3, %rs11;
+$L__BB1:
+	sub.u16 %rs4, %rs2, %rs3;
+	st.global.u16 [%rd1], %rs4;
+	ret;
+}

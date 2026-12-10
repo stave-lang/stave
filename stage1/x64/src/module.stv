@@ -18,6 +18,7 @@ import softfma;
 import stubs;
 import be.link;
 import ir.bytes;
+import ir.canon;
 import ir.generated.ir_text_terminals as tk;
 import ir.known;
 import ir.model;
@@ -105,6 +106,32 @@ fn has_op(m: &model.Module, f: usize, op: u16, op2: u16) -> bool {
         for i in ilo..ilo + (m.blk_ins_n.as_slice()[b] as usize) {
             let o = m.ins_op.as_slice()[i];
             if o == op || o == op2 { return true; }
+        }
+    }
+    return false;
+}
+
+// Whether any function in `order` lowers `intrinsic.dl_open` in a reachable block.
+fn lowers_dl_open(m: &model.Module, order: &[u32]) -> bool {
+    let mut dl_id = cg.NONE;
+    for r in 0..m.intr.rows() {
+        if m.intr.row(r).eq(mem.str_bytes("dl_open")) {
+            dl_id = r as% u32;
+            break;
+        }
+    }
+    if dl_id == cg.NONE { return false; }
+    for k in 0..order.len() {
+        let f = order[k] as usize;
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        let reach = canon.reached(m, blo, nb);
+        for b in 0..nb {
+            if !reach.as_slice()[b] { continue; }
+            let ilo = m.blk_ins_lo.as_slice()[blo + b] as usize;
+            for i in ilo..ilo + (m.blk_ins_n.as_slice()[blo + b] as usize) {
+                if m.ins_op.as_slice()[i] == tk.IR_T_INTR && m.ins_intr.as_slice()[i] == dl_id { return true; }
+            }
         }
     }
     return false;
@@ -228,6 +255,12 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
         cx.fma64_sym = s64;
     }
     cx.ctab = tables(m, baseline, img)?;
+    if lowers_dl_open(m, order.as_slice()) {
+        let dls = stubs.dl_imports(img)?;
+        cx.dl_open_sym = dls[0];
+        cx.dl_sym_sym = dls[1];
+        cx.dl_error_sym = dls[2];
+    }
     cx.func_sym.extend_from_slice(func_sym.as_slice());
     // each fn's code, in text order; the first fault fails the module
     let mut stack = vec.Vec::<cg.StackUse>.with_capacity(nf);

@@ -27,6 +27,30 @@ pub const SITE_TABLE: &str = "__stave_site_table";
 pub const PC_TABLE: &str = "__stave_pc_table";
 pub const FALLBACK: &str = "__stave_panic_fallback";
 
+// A dynamic image needs the C library and imports the three loader functions from it, which reach
+// every other C function (contracts/obj-input.md `needed`, `import`).
+pub const LIBC: &str = "libc.so.6";
+pub const DL_OPEN: &str = "dlopen";
+pub const DL_SYM: &str = "dlsym";
+pub const DL_ERROR: &str = "dlerror";
+
+// Makes img dynamic: needs `LIBC` and imports `dlopen`, `dlsym`, `dlerror`; returns their ids in
+// that order. A second call returns the same ids.
+pub fn dl_imports(img: &mut image.Image) -> Result<[u32; 3], cg.Fault> {
+    let _ = img.add_needed(mem.str_bytes(LIBC));
+    let names = [DL_OPEN, DL_SYM, DL_ERROR];
+    let mut ids = [0u32; 3];
+    for k in 0..3usize {
+        let id = img.declare(mem.str_bytes(names[k]));
+        if img.kind(id as usize) != image.S_IMPORT {
+            let r = img.define_import(id);
+            defined(img, r, id)?;
+        }
+        ids[k] = id;
+    }
+    return Result.Ok(ids);
+}
+
 // The report names of the panic kinds, in `cg.PK_*` order.
 const KIND_NAMES: &str = "Bounds Overflow DivByZero Assert OutOfMemory StackOverflow Unwrap UnsupportedCpu Deadlock Contract";
 const N_KINDS: usize = 10;

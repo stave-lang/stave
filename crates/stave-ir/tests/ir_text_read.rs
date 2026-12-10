@@ -2257,6 +2257,63 @@ fn an_intrinsic_of_another_arch_is_an_error_on_aarch64() {
     assert_eq!(es.len(), 1, "{}", render(&es));
 }
 
+#[test]
+fn ptx_and_dl_intrinsics_respect_target_arch_and_signatures() {
+    let ptx = |target: &str| {
+        format!(
+            "stave.ir 4 \"{target}\" debug checked
+type t0 int u 32
+fn @0 app.p() -> t0 {{
+b0():
+  %0 = intrinsic.tid_x t0
+  ret %0
+}}
+"
+        )
+    };
+    let es = rejects(
+        &ptx("x86_64-linux-v2"),
+        "t.ir:5: verify: `intrinsic.tid_x` is not built for the target arch x86-64",
+    );
+    assert_eq!(es.len(), 1, "{}", render(&es));
+    let es = rejects(
+        &ptx("aarch64-linux"),
+        "t.ir:5: verify: `intrinsic.tid_x` is not built for the target arch AArch64",
+    );
+    assert_eq!(es.len(), 1, "{}", render(&es));
+    let _ = load(&ptx("gpu-sm86"));
+    let bad_sig = "stave.ir 4 \"gpu-sm86\" debug checked
+type t0 int u 64
+type t1 int u 32
+fn @0 app.p() -> t0 {
+b0():
+  %0 = intrinsic.tid_x t0
+  ret %0
+}
+";
+    let es = rejects(bad_sig, "t.ir:6: verify: intrinsic.tid_x: wrong result type");
+    assert_eq!(es.len(), 1, "{}", render(&es));
+    let dl = |target: &str| {
+        format!(
+            "stave.ir 4 \"{target}\" debug checked
+type t0 int u size
+fn @0 app.d(t0, t0) -> t0 {{
+b0(%0: t0, %1: t0):
+  %2 = intrinsic.dl_open t0 %0 %1
+  %3 = intrinsic.link_dynamic t0
+  ret %3
+}}
+"
+        )
+    };
+    let _ = load(&dl("x86_64-linux-v2"));
+    let es = rejects(
+        &dl("aarch64-linux"),
+        "t.ir:5: verify: `intrinsic.dl_open` is not built for the target arch AArch64",
+    );
+    assert_eq!(es.len(), 1, "{}", render(&es));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Mutability (checked-ir.md "Mutability")
 

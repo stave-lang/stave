@@ -43,6 +43,7 @@ symtab BOOL
 cu_name STR
 comp_dir STR
 file STR STR            (0 or more)
+needed STR              (0 or more)
 SYMBOL                  (0 or more)
 entry none | entry STR
 end
@@ -58,6 +59,11 @@ never infers one from the mode.
 `file DIR NAME`: the source files of the line table in `FileId` order (`FileId(n)` is the n-th
 `file` line, from 0). No two `file` lines are equal (the builder adds a file once).
 
+`needed NAME`: a shared library the file needs (`DT_NEEDED`), in order; no two are equal, and a
+name is not empty and holds no 0 byte. stage0 writes none: its images are static. A text with a
+`needed` line makes a dynamic file (below); one without makes the static file, byte for byte the
+same as before `needed` existed.
+
 `SYMBOL`: one per symbol, in symbol id order (the order of declaration, which is the order of
 `.text`, of each data section, and of `.symtab`). Its name is its first `STR`; names are distinct.
 
@@ -67,10 +73,16 @@ func STR LEN            then: hex lines, reloc lines, row lines
 rodata STR LEN ALIGN    then: hex lines, reloc lines
 data STR LEN ALIGN      then: hex lines, reloc lines
 bss STR SIZE ALIGN
+import STR
 ```
 
 - `undef NAME`: a symbol declared (a relocation may name it) and never defined. The reader keeps
   it; the link refuses it.
+- `import NAME`: a function of a needed library, bound by the dynamic loader. Its address, the
+  `S` and `B` of a relocation to it, is its GOT slot (8 bytes the loader fills with the function's
+  address), so code calls it with `call [rip + slot]`: `ff 15` then an `x86_pc32` field to the
+  import with addend `-4`. It has no bytes, relocations, or rows; the name is not empty and holds
+  no 0 byte. In `.symtab` it is an undefined global function (`SHN_UNDEF`, value 0).
 - `LEN` (U32): the number of code or data bytes; `SIZE` (U64): the bytes of a bss object; `ALIGN`
   (U32): a power of two, at least 1. A function has no alignment of its own (`func_align`).
 - `hex HEX`: the bytes, 64 per line, in order: `ceil(LEN / 64)` lines, each 64 bytes but the last,
@@ -113,14 +125,36 @@ A reader refuses the text, naming the line (`FILE:LINE: error: MSG`, LINE from 1
 - a symbol's `hex` lines do not hold exactly `LEN` bytes in the split above;
 - an `ALIGN` is not a power of two;
 - a name is repeated, or a `TARGET` or the entry names no symbol of the text;
-- two `file` lines are equal;
+- two `file` lines are equal, or two `needed` lines;
+- a `needed` or `import` name is empty or holds a 0 byte;
 - the text does not end with `end` and one `\n`, or the last line has no `\n`.
 
-Every other fault is the link's (an undefined symbol, no entry, an entry that is not a function, a
+Every other fault is the link's (an undefined symbol, an import with no `needed` line, a `needed`
+line on AArch64, no entry, an entry that is not a function, a
 relocation kind of the other machine or a field outside its symbol, a value that does not fit its
 field, a row outside its function or naming a `FileId` past the `file` lines (0 is allowed when
 there are none), an option out of range, an image too large): `stave_obj::ObjError`. `betool link`
 exits 0 when it wrote the ELF, 1 when the reader or the link refused the input, 2 on a usage error.
+
+## Dynamic file
+
+With `needed` lines the link writes a non-PIE `ET_EXEC` that the dynamic loader starts with the
+same plain `_start` (no PLT, no symbol hash table, no symbol versions; every import binds eagerly
+through an `R_X86_64_GLOB_DAT`). x86-64 only. Beside the static layout:
+
+- `PT_INTERP` first, `/lib64/ld-linux-x86-64.so.2`, NUL-terminated, in `.interp`.
+- The read-only segment holds, after the program headers and before `.rodata`: `.interp`,
+  `.dynsym` (8-aligned: the null symbol, then each import in symbol id order as an undefined
+  global function), `.dynstr` (a 0 byte, each needed name, each import name, each NUL-terminated),
+  and, with imports, `.rela.dyn` (8-aligned: one `R_X86_64_GLOB_DAT`, addend 0, per import: GOT
+  slot k gets `.dynsym` symbol k + 1).
+- The writable segment always exists and starts with `.dynamic` (8-aligned), then the GOT (`.got`,
+  one 8-byte slot per import, in symbol id order, zero in the file), then `.data` and `.bss`.
+- `.dynamic`: `DT_NEEDED` per `needed` line in order, `DT_STRTAB`, `DT_SYMTAB`, `DT_STRSZ`,
+  `DT_SYMENT`, with imports `DT_RELA`, `DT_RELASZ`, `DT_RELAENT`, then `DT_NULL`.
+- Program headers: `PT_INTERP`, the three `PT_LOAD`s, `PT_DYNAMIC`, `PT_GNU_STACK`.
+- Section headers in address order: `.interp .dynsym .dynstr [.rela.dyn] [.rodata] .text .dynamic
+  [.got] [.data] [.bss]`, then the unloaded ones as in the static file.
 
 ## Writing
 

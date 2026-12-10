@@ -1,0 +1,130 @@
+// The dynamic part of an ELF file whose image needs shared libraries (`image.needed_count() > 0`):
+// the interpreter path, `.dynsym`, `.dynstr`, `.rela.dyn`, `.dynamic`, and the GOT. The file stays
+// a non-PIE `ET_EXEC` with the plain `_start`: the dynamic loader maps the needed libraries, runs
+// their initializers, fills one GOT slot per import with an `R_X86_64_GLOB_DAT`, and jumps to
+// `_start`. There is no PLT, no symbol hash table (the file exports nothing), and no symbol
+// version; every import binds eagerly to the default version.
+//
+// `.dynsym` holds the null symbol, then one undefined global function per import in symbol id
+// order; the GOT holds one 8-byte slot per import in the same order, so import i has `.dynsym`
+// index i + 1 and GOT slot i. `.dynstr` holds a 0 byte, the needed names, then the import names.
+import dwarf;
+import image;
+import stub;
+import ir.bytes;
+import prims.col;
+import std.vec;
+
+pub const PT_INTERP: u32 = 3;
+pub const PT_DYNAMIC: u32 = 2;
+pub const SHT_RELA: u64 = 4;
+pub const SHT_DYNAMIC: u64 = 6;
+pub const SHT_DYNSYM: u64 = 11;
+const DT_NULL: u64 = 0;
+const DT_NEEDED: u64 = 1;
+const DT_STRTAB: u64 = 5;
+const DT_SYMTAB: u64 = 6;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+const DT_STRSZ: u64 = 10;
+const DT_SYMENT: u64 = 11;
+const R_X86_64_GLOB_DAT: u64 = 6;
+// `STB_GLOBAL << 4 | STT_FUNC`
+const GLOBAL_FUNC: u8 = 0x12;
+pub const SYM_SIZE: u64 = 24;
+pub const RELA_SIZE: u64 = 24;
+pub const DYN_SIZE: u64 = 16;
+pub const SLOT_SIZE: u64 = 8;
+
+// The interpreter of machine m, NUL-terminated.
+pub fn interp(m: u8) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    bytes.push_str(&mut v, if m == image.M_X86_64 then "/lib64/ld-linux-x86-64.so.2" else "/lib/ld-linux-aarch64.so.1");
+    v.push(0);
+    return v;
+}
+
+// The imports of img in symbol id order.
+pub fn imports(img: &image.Image) -> vec.Vec<u32> {
+    let mut v = vec.Vec::<u32>.new();
+    for i in 0..img.len() {
+        if img.kind(i) == image.S_IMPORT { v.push(i as% u32); }
+    }
+    return v;
+}
+
+// The tables that hold no address: `.dynstr`, `.dynsym`, and the `.dynstr` offset of each needed
+// library.
+pub struct Names {
+    pub dynstr: vec.Vec<u8>,
+    pub dynsym: vec.Vec<u8>,
+    pub needed_at: vec.Vec<u64>,
+}
+
+pub fn names(img: &image.Image, imps: &[u32]) -> Names {
+    let mut s = vec.Vec::<u8>.new();
+    s.push(0);
+    let mut at = vec.Vec::<u64>.new();
+    for n in 0..img.needed_count() {
+        at.push(s.len() as u64);
+        s.extend_from_slice(img.needed(n));
+        s.push(0);
+    }
+    let mut sym = col.filled(SYM_SIZE as usize, 0u8);
+    for k in 0..imps.len() {
+        dwarf.push32(&mut sym, s.len() as% u32);
+        s.extend_from_slice(img.name(imps[k] as usize));
+        s.push(0);
+        sym.push(GLOBAL_FUNC);
+        // st_other, st_shndx (SHN_UNDEF), st_value, st_size
+        sym.push(0);
+        sym.push(0);
+        sym.push(0);
+        stub.push64(&mut sym, 0);
+        stub.push64(&mut sym, 0);
+    }
+    return Names.{ dynstr: s, dynsym: sym, needed_at: at };
+}
+
+// `.rela.dyn`: GOT slot k at got + 8 k gets the address of `.dynsym` symbol k + 1.
+pub fn rela(got: u64, nimp: usize) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    for k in 0..nimp {
+        stub.push64(&mut v, got + SLOT_SIZE * (k as u64));
+        stub.push64(&mut v, (((k as u64) + 1) << 32) | R_X86_64_GLOB_DAT);
+        stub.push64(&mut v, 0);
+    }
+    return v;
+}
+
+// The number of `.dynamic` entries, the terminating `DT_NULL` included.
+pub fn dynamic_entries(nneeded: usize, nimp: usize) -> u64 {
+    let relas: u64 = if nimp > 0 then 3 else 0;
+    return (nneeded as u64) + 4 + relas + 1;
+}
+
+fn entry(v: &mut vec.Vec<u8>, tag: u64, val: u64) {
+    stub.push64(v, tag);
+    stub.push64(v, val);
+}
+
+// `.dynamic`, from the addresses of `.dynstr`, `.dynsym`, `.rela.dyn` and the sizes.
+pub fn dynamic(nm: &Names, nimp: usize, dynstr: u64, dynsym: u64, rela_at: u64) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    let at = nm.needed_at.as_slice();
+    for n in 0..at.len() {
+        entry(&mut v, DT_NEEDED, at[n]);
+    }
+    entry(&mut v, DT_STRTAB, dynstr);
+    entry(&mut v, DT_SYMTAB, dynsym);
+    entry(&mut v, DT_STRSZ, nm.dynstr.len() as u64);
+    entry(&mut v, DT_SYMENT, SYM_SIZE);
+    if nimp > 0 {
+        entry(&mut v, DT_RELA, rela_at);
+        entry(&mut v, DT_RELASZ, RELA_SIZE * (nimp as u64));
+        entry(&mut v, DT_RELAENT, RELA_SIZE);
+    }
+    entry(&mut v, DT_NULL, 0);
+    return v;
+}

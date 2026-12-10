@@ -38,12 +38,6 @@ pub struct V {
     intr_ret: vec.Vec<u8>,
     intr_poff: vec.Vec<u32>,
     intr_param: vec.Vec<u8>,
-    ptx_off: vec.Vec<u32>,
-    ptx: vec.Vec<u8>,
-    pre_off: vec.Vec<u32>,
-    pre: vec.Vec<u8>,
-    suf_off: vec.Vec<u32>,
-    suf: vec.Vec<u8>,
     ity_off: vec.Vec<u32>,
     ity: vec.Vec<u8>,
     pub msg: vec.Vec<u8>,
@@ -73,12 +67,6 @@ pub fn verify(ld: &mut read.Loaded) {
         intr_ret: vec.Vec::<u8>.new(),
         intr_poff: vec.Vec::<u32>.new(),
         intr_param: vec.Vec::<u8>.new(),
-        ptx_off: vec.Vec::<u32>.new(),
-        ptx: vec.Vec::<u8>.new(),
-        pre_off: vec.Vec::<u32>.new(),
-        pre: vec.Vec::<u8>.new(),
-        suf_off: vec.Vec::<u32>.new(),
-        suf: vec.Vec::<u8>.new(),
         ity_off: vec.Vec::<u32>.new(),
         ity: vec.Vec::<u8>.new(),
         msg: vec.Vec::<u8>.new(),
@@ -94,12 +82,6 @@ pub fn verify(ld: &mut read.Loaded) {
     v.intr_ret.extend_from_slice(&intrinsic_table.INTR_RET);
     v.intr_poff.extend_from_slice(&intrinsic_table.INTR_PARAM_OFF);
     v.intr_param.extend_from_slice(&intrinsic_table.INTR_PARAM);
-    v.ptx_off.extend_from_slice(&intrinsic_table.PTX_NAME_OFF);
-    v.ptx.extend_from_slice(&intrinsic_table.PTX_NAME);
-    v.pre_off.extend_from_slice(&intrinsic_table.PTX_PREFIX_OFF);
-    v.pre.extend_from_slice(&intrinsic_table.PTX_PREFIX);
-    v.suf_off.extend_from_slice(&intrinsic_table.PTX_SUFFIX_OFF);
-    v.suf.extend_from_slice(&intrinsic_table.PTX_SUFFIX);
     v.ity_off.extend_from_slice(&known_items.ITY_NAME_OFF);
     v.ity.extend_from_slice(&known_items.ITY_NAME);
     v.kn_req = v.kt.find(mem.str_bytes("runtime.panic.requires_failed"));
@@ -312,10 +294,11 @@ fn lanes(m: &model.Module, ty_line: &[u32], me: &mut errs.Errs) {
 }
 
 impl V {
-    // The part that needs the header's target: every `intrinsic.<name>` is built for its arch (an
-    // intrinsic of both arches for every target, an x86-64 or AArch64 one for that arch only).
+    // The part that needs the header's target: every `intrinsic.<name>` is built for its arch
+    // (`ARCH_BOTH` for CPU targets `x86-64` and `AArch64` only, and `ARCH_X86`, `ARCH_A64`, or
+    // `ARCH_PTX` for that arch alone).
     fn target(&mut self, m: &model.Module, er: &mut errs.Errs, ln_i: &[u32]) {
-        let arch = if m.target <= 2 then intrinsic_table.ARCH_X86 else if m.target <= 5 then intrinsic_table.ARCH_A64 else 255u8;
+        let arch = if m.target <= 2 then intrinsic_table.ARCH_X86 else if m.target <= 5 then intrinsic_table.ARCH_A64 else intrinsic_table.ARCH_PTX;
         let name = if arch == intrinsic_table.ARCH_X86 then "x86-64" else if arch == intrinsic_table.ARCH_A64 then "AArch64" else "gpu-sm86";
         let mut arches = vec.Vec::<u8>.new();
         arches.extend_from_slice(&intrinsic_table.INTR_ARCH);
@@ -325,7 +308,7 @@ impl V {
             let r = self.intr_row(x);
             if r == NONE { continue; }
             let a = arches.as_slice()[r as usize];
-            if a == intrinsic_table.ARCH_BOTH || a == arch { continue; }
+            if (a == intrinsic_table.ARCH_BOTH && (arch == intrinsic_table.ARCH_X86 || arch == intrinsic_table.ARCH_A64)) || a == arch { continue; }
             let mut e = vec.Vec::<u8>.new();
             bytes.push_str(&mut e, "`intrinsic.");
             e.extend_from_slice(x);
@@ -1497,23 +1480,6 @@ impl V {
         return NONE;
     }
 
-    fn is_ptx(&self, x: &[u8]) -> bool {
-        for k in 0..self.ptx_off.len() - 1 {
-            if row(self.ptx_off.as_slice(), self.ptx.as_slice(), k).eq(x) { return true; }
-        }
-        let mut pre = false;
-        for k in 0..self.pre_off.len() - 1 {
-            let p = row(self.pre_off.as_slice(), self.pre.as_slice(), k);
-            if p.len() <= x.len() && x[0..p.len()].eq(p) { pre = true; }
-        }
-        if !pre { return false; }
-        for k in 0..self.suf_off.len() - 1 {
-            let p = row(self.suf_off.as_slice(), self.suf.as_slice(), k);
-            if p.len() <= x.len() && x[x.len() - p.len()..x.len()].eq(p) { return true; }
-        }
-        return false;
-    }
-
     fn intr_fail(&mut self, name: &[u8], s: &str) -> bool {
         let mut e = vec.Vec::<u8>.new();
         bytes.push_str(&mut e, "intrinsic.");
@@ -1531,7 +1497,6 @@ impl V {
         name.extend_from_slice(m.intr.row(m.ins_intr.as_slice()[i] as usize));
         let r = self.intr_row(name.as_slice());
         if r == NONE {
-            if self.is_ptx(name.as_slice()) { return self.intr_fail(name.as_slice(), "no checked signature (the Ptx set)"); }
             let mut e = vec.Vec::<u8>.new();
             bytes.push_str(&mut e, "unknown intrinsic `");
             e.extend_from_slice(name.as_slice());

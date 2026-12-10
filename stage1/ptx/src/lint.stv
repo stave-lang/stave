@@ -1,0 +1,157 @@
+// PTX lint rules on emitted text: no `trap`, no `.ftz`, no generic `ld`/`st`, `.rn` on rounding
+// float ops (`add sub mul div fma sqrt rcp`, except `.approx.f32` on `div`/`rcp`), and in kernel
+// mode one `.entry` with no `.func`.
+import ir.bytes;
+import std.mem;
+import std.vec;
+
+fn is_ws(c: u8) -> bool {
+    return c == 32 || c == 9 || c == 13;
+}
+
+fn trim(line: &[u8]) -> &[u8] from line {
+    let mut lo: usize = 0;
+    let mut hi = line.len();
+    while lo < hi && is_ws(line[lo]) {
+        lo = lo + 1;
+    }
+    while hi > lo && is_ws(line[hi - 1]) {
+        hi = hi - 1;
+    }
+    return &line[lo..hi];
+}
+
+fn in_list(a: &[u8], opts: &[&str]) -> bool {
+    for i in 0..opts.len() {
+        if a.eq(mem.str_bytes(opts[i])) { return true; }
+    }
+    return false;
+}
+
+// Whether directive line `line` contains token `tok` before any `(` or `{`.
+fn has_directive(line: &[u8], tok: &str) -> bool {
+    let mut i: usize = 0;
+    let n = line.len();
+    while i < n {
+        while i < n && is_ws(line[i]) {
+            i = i + 1;
+        }
+        if i >= n || line[i] == 40 || line[i] == 123 { return false; }
+        let start = i;
+        while i < n && !is_ws(line[i]) && line[i] != 40 && line[i] != 123 {
+            i = i + 1;
+        }
+        if (&line[start..i]).eq(mem.str_bytes(tok)) { return true; }
+    }
+    return false;
+}
+
+fn lint_err(msg: &str) -> vec.Vec<u8> {
+    let mut why = vec.Vec::<u8>.new();
+    bytes.push_str(&mut why, "PTX lint: ");
+    bytes.push_str(&mut why, msg);
+    return why;
+}
+
+fn check_opcode(op: &[u8]) -> Result<(), vec.Vec<u8>> {
+    let n = op.len();
+    let mut i: usize = 0;
+    let mut seg: usize = 0;
+    let mut is_ldst = false;
+    let mut has_space = false;
+    let mut round_op = false;
+    let mut approx_op = false;
+    let mut float_ty = false;
+    let mut is_f32 = false;
+    let mut other_float_ty = false;
+    let mut has_rn = false;
+    let mut has_approx = false;
+    while i <= n {
+        let start = i;
+        while i < n && op[i] != 46 {
+            i = i + 1;
+        }
+        let part = &op[start..i];
+        if seg == 0 {
+            if part.eq(mem.str_bytes("trap")) { return Result.Err(lint_err("`trap` is forbidden")); }
+            is_ldst = part.eq(mem.str_bytes("ld")) || part.eq(mem.str_bytes("st"));
+            round_op = in_list(part, &["add", "sub", "mul", "div", "fma", "sqrt", "rcp"]);
+            approx_op = part.eq(mem.str_bytes("div")) || part.eq(mem.str_bytes("rcp"));
+        } else {
+            if part.eq(mem.str_bytes("ftz")) { return Result.Err(lint_err("`.ftz` is forbidden")); }
+            if in_list(part, &["global", "shared", "local", "param", "const"]) { has_space = true; }
+            if part.eq(mem.str_bytes("f32")) {
+                float_ty = true;
+                is_f32 = true;
+            } else if in_list(part, &["f64", "f16", "bf16", "f16x2", "bf16x2"]) {
+                float_ty = true;
+                other_float_ty = true;
+            }
+            if part.eq(mem.str_bytes("rn")) { has_rn = true; }
+            if part.eq(mem.str_bytes("approx")) { has_approx = true; }
+        }
+        seg = seg + 1;
+        i = i + 1;
+    }
+    if is_ldst && !has_space {
+        return Result.Err(lint_err("generic `ld`/`st` without a state space is forbidden"));
+    }
+    let approx_ok = has_approx && approx_op && is_f32 && !other_float_ty;
+    if round_op && float_ty && !has_rn && !approx_ok {
+        return Result.Err(lint_err("rounding float op without `.rn`"));
+    }
+    return Result.Ok(());
+}
+
+// Checks PTX text against the lint rules; when `is_kernel` is true, also enforces one `.entry` and
+// no `.func`.
+pub fn check(text: &[u8], is_kernel: bool) -> Result<(), vec.Vec<u8>> {
+    let mut entries: usize = 0;
+    let n = text.len();
+    let mut at: usize = 0;
+    while at < n {
+        let mut stop = at;
+        while stop < n && text[stop] != 10 {
+            stop = stop + 1;
+        }
+        let mut line = trim(&text[at..stop]);
+        at = stop + 1;
+        if line.len() == 0 { continue; }
+        if line.len() >= 2 && line[0] == 47 && line[1] == 47 { continue; }
+        if line[0] == 123 || line[0] == 125 { continue; }
+        if line[0] == 46 {
+            if has_directive(line, ".func") && is_kernel {
+                return Result.Err(lint_err("kernel module must not contain `.func`"));
+            }
+            if has_directive(line, ".entry") { entries = entries + 1; }
+            continue;
+        }
+        // skip an optional leading label (`label:`) on the line
+        let mut sp: usize = 0;
+        while sp < line.len() && !is_ws(line[sp]) {
+            sp = sp + 1;
+        }
+        if sp > 0 && line[sp - 1] == 58 {
+            line = trim(&line[sp..line.len()]);
+            if line.len() == 0 { continue; }
+        }
+        let mut k: usize = 0;
+        if line[0] == 64 {
+            while k < line.len() && !is_ws(line[k]) {
+                k = k + 1;
+            }
+            while k < line.len() && is_ws(line[k]) {
+                k = k + 1;
+            }
+        }
+        let start = k;
+        while k < line.len() && !is_ws(line[k]) && line[k] != 59 {
+            k = k + 1;
+        }
+        if k > start { check_opcode(&line[start..k])?; }
+    }
+    if is_kernel && entries != 1 {
+        return Result.Err(lint_err("kernel module must contain one `.entry`"));
+    }
+    return Result.Ok(());
+}

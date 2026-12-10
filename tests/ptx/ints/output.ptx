@@ -1,0 +1,71 @@
+.version 7.1
+.target sm_86
+.address_size 64
+
+.visible .entry main$2eints(
+	.param .u64 main$2eints_param_0,
+	.param .u64 main$2eints_param_1,
+	.param .s32 main$2eints_param_2,
+	.param .u8 main$2eints_param_3,
+	.param .u64 main$2eints_param_4
+)
+{
+	.reg .pred %p<3>;
+	.reg .b16 %rs<5>;
+	.reg .b32 %r<13>;
+	.reg .b64 %rd<6>;
+	.reg .f64 %fd<1>;
+
+	ld.param.u64 %rd0, [main$2eints_param_0];
+	ld.param.u64 %rd1, [main$2eints_param_1];
+	ld.param.s32 %r0, [main$2eints_param_2];
+	ld.param.u8 %rs0, [main$2eints_param_3];
+	ld.param.u64 %rd2, [main$2eints_param_4];
+$L__BB0:
+	mul.lo.s32 %r1, %r0, 7;
+	sub.s32 %r2, %r1, 0x80000000;
+	and.b32 %r11, %r0, 31;
+	shl.b32 %r3, %r2, %r11;
+	xor.b32 %r4, %r3, -1;
+	add.u16 %rs1, %rs0, 200;
+	and.b16 %rs1, %rs1, 255;
+	mov.u32 %r12, 3;
+	shl.b16 %rs2, %rs1, %r12;
+	and.b16 %rs2, %rs2, 255;
+	not.b16 %rs3, %rs2;
+	and.b16 %rs3, %rs3, 255;
+	cvt.s32.u16 %r5, %rs3;
+	cvt.s64.s32 %rd3, %r4;
+	cvt.u16.s32 %rs4, %r0;
+	and.b16 %rs4, %rs4, 255;
+	cvt.s32.u16 %r6, %rs4;
+	setp.lt.s32 %p0, %r0, %r5;
+	selp.b32 %r7, %r6, %r5, %p0;
+	st.global.s32 [%rd0], %r7;
+	cvt.rn.f64.s32 %fd0, %r0;
+	cvt.rzi.s32.f64 %r8, %fd0;
+	mov.b64 %rd4, %rd3;
+	mov.b64 %rd5, %rd4;
+	st.global.s64 [%rd1], %rd5;
+	st.global.f64 [%rd2], %fd0;
+	setp.eq.s32 %p2, %r8, 0;
+	@%p2 bra $L__BB1;
+	setp.eq.s32 %p2, %r8, 3;
+	@%p2 bra $L__E0_1;
+	mov.b32 %r10, %r7;
+	bra $L__BB3;
+$L__E0_1:
+	mov.b32 %r9, %r8;
+	bra $L__BB2;
+$L__BB3:
+	setp.ge.s32 %p1, %r10, -5;
+	@%p1 bra $L__E3_0;
+	bra $L__BB1;
+$L__E3_0:
+	mov.b32 %r9, %r10;
+$L__BB2:
+	st.global.s32 [%rd0], %r9;
+	ret;
+$L__BB1:
+	ret;
+}

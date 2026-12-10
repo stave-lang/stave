@@ -273,7 +273,9 @@ impl Host for BufferHost {
         match kind {
             Kind::Atomic { op, wide } => atomic(kind, op, wide, args, mem).map(Some),
             Kind::Cpuid => Ok(Some(Val::agg(vec![Val::S(0), Val::S(0), Val::S(0), Val::S(0)]))),
-            Kind::Xgetbv | Kind::ThreadStartAddr | Kind::StackTable => Ok(Some(Val::S(0))),
+            Kind::Xgetbv | Kind::ThreadStartAddr | Kind::StackTable | Kind::LinkDynamic => {
+                Ok(Some(Val::S(0)))
+            }
             Kind::CpuInit => Ok(None),
             Kind::ThreadBlock => Ok(Some(Val::S(self.thread_block))),
             Kind::SetThreadBlock => {
@@ -291,11 +293,14 @@ impl Host for BufferHost {
             }
             Kind::Syscall(_)
             | Kind::Ccall(_)
+            | Kind::DlOpen
+            | Kind::DlSym
+            | Kind::DlError
             | Kind::CallOnStack
             | Kind::CpuBaseline
             | Kind::CopyBytes
             | Kind::StaticAddr
-            | Kind::Ptx => Err(format!("intrinsic.{kind} is not supported by BufferHost")),
+            | Kind::Ptx(_) => Err(format!("intrinsic.{kind} is not supported by BufferHost")),
         }
     }
 }

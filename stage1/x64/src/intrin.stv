@@ -22,15 +22,6 @@ const ATOMIC_XCHG: u8 = 1;
 const ATOMIC_ADD: u8 = 2;
 const ATOMIC_CAS: u8 = 3;
 
-fn find_intr(name: &[u8]) -> u32 {
-    let off = intrinsic_table.INTR_NAME_OFF;
-    let names = intrinsic_table.INTR_NAME;
-    for r in 0..intrinsic_table.INTR_N {
-        if names[off[r] as usize..off[r + 1] as usize].eq(name) { return r as% u32; }
-    }
-    return cg.NONE;
-}
-
 // Parses `<prefix><digits>` when the suffix is a canonical unsigned decimal integer <= `max`.
 fn parse_numbered(name: &[u8], prefix: &str, max: usize) -> Option<usize> {
     let pb = mem.str_bytes(prefix);
@@ -97,6 +88,23 @@ impl cg.Cg {
         return Result.Ok(());
     }
 
+    fn emit_zero_rax(&mut self, res: u32) -> Result<(), cg.Fault> {
+        self.reserve_g(asm.RAX)?;
+        let xor_eax: [u8; 2] = [0x31, 0xC0];
+        self.a.raw(&xor_eax);
+        return self.bind_opt_rax(res);
+    }
+
+    fn call_got_ccall(&mut self, sym: u32, nparams: usize, args: cg.Args, res: u32) -> Result<(), cg.Fault> {
+        if sym == cg.NONE { return Result.Err(cg.bad("missing loader import symbol")); }
+        let mut locs = vec.Vec::<abi.Loc>.with_capacity(nparams);
+        for j in 0..nparams {
+            locs.push(abi.Loc.Reg(abi.Piece.G(abi.ARG_GPRS[j])));
+        }
+        let ca = abi.CallAbi.{ args: locs, ret: abi.RetLoc.Reg(abi.Piece.G(asm.RAX)), stack: 0 };
+        return self.call(cg.Callee.Got(sym), args, &ca, res, true);
+    }
+
     fn reserve_syscall_gprs(&mut self) -> Result<(), cg.Fault> {
         let regs = [asm.RAX, asm.RDI, asm.RSI, asm.RDX, asm.R8, asm.R9, asm.RCX];
         for k in 0..regs.len() {
@@ -135,10 +143,10 @@ impl cg.Cg {
         let mut name = vec.Vec::<u8>.new();
         name.extend_from_slice(self.m.intr.row(intr_id as usize));
         let nbytes = name.as_slice();
-        let row = find_intr(nbytes);
-        if row == cg.NONE {
-            if intrinsics.is_ptx(nbytes) { return Result.Err(unsup_intr(mem.str_bytes("(PTX intrinsic)"), " on x86-64", "")); }
-            return Result.Err(cg.bad("unknown intrinsic"));
+        let row = intrinsics.row(nbytes);
+        if row == cg.NONE { return Result.Err(cg.bad("unknown intrinsic")); }
+        if intrinsic_table.INTR_ARCH[row as usize] == intrinsic_table.ARCH_PTX {
+            return Result.Err(unsup_intr(nbytes, " on x86-64", ""));
         }
         let args = self.args(i);
         let ty = self.ins_ty(i);
@@ -337,9 +345,36 @@ impl cg.Cg {
         if nbytes.eq(mem.str_bytes("thread_block")) {
             self.intr_arity(nbytes, args, 0)?;
             self.reserve_g(asm.RAX)?;
-            let mov_fs0: [u8; 9] = [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0];
-            self.a.raw(&mov_fs0);
+            let pfx: u8 = if self.cx.is_dynamic() then 0x65 else 0x64;
+            let mov_seg0: [u8; 9] = [pfx, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0];
+            self.a.raw(&mov_seg0);
             return self.bind_opt_rax(res);
+        }
+
+        if nbytes.eq(mem.str_bytes("link_dynamic")) {
+            self.intr_arity(nbytes, args, 0)?;
+            if !self.cx.is_dynamic() { return self.emit_zero_rax(res); }
+            self.reserve_g(asm.RAX)?;
+            cg.ck(self.a.mov_ri(asm.Size.D, asm.RAX, 1))?;
+            return self.bind_opt_rax(res);
+        }
+
+        if nbytes.eq(mem.str_bytes("dl_open")) {
+            if !self.cx.is_dynamic() { return Result.Err(unsup_intr(nbytes, " on x86-64", "")); }
+            self.intr_arity(nbytes, args, 2)?;
+            return self.call_got_ccall(self.cx.dl_open_sym, 2, args, res);
+        }
+
+        if nbytes.eq(mem.str_bytes("dl_sym")) {
+            self.intr_arity(nbytes, args, 2)?;
+            if self.cx.is_dynamic() { return self.call_got_ccall(self.cx.dl_sym_sym, 2, args, res); }
+            return self.emit_zero_rax(res);
+        }
+
+        if nbytes.eq(mem.str_bytes("dl_error")) {
+            self.intr_arity(nbytes, args, 0)?;
+            if self.cx.is_dynamic() { return self.call_got_ccall(self.cx.dl_error_sym, 0, args, res); }
+            return self.emit_zero_rax(res);
         }
 
         if nbytes.eq(mem.str_bytes("call_on_stack")) {

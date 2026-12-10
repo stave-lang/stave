@@ -243,6 +243,10 @@ pub struct Ctx {
     pub fma64_sym: u32,
     // The `compress` / `expand` tables the module's shapes use.
     pub ctab: [u32; NTAB],
+    // GOT import symbols (`dlopen`, `dlsym`, `dlerror`) in a dynamic image (`NONE`: static).
+    pub dl_open_sym: u32,
+    pub dl_sym_sym: u32,
+    pub dl_error_sym: u32,
 }
 
 impl Ctx {
@@ -278,7 +282,15 @@ impl Ctx {
             fma32_sym: NONE,
             fma64_sym: NONE,
             ctab: [NONE; NTAB],
+            dl_open_sym: NONE,
+            dl_sym_sym: NONE,
+            dl_error_sym: NONE,
         };
+    }
+
+    // Whether code generation targets a dynamic ELF image.
+    pub fn is_dynamic(&self) -> bool {
+        return self.dl_open_sym != NONE;
     }
 
     // The features fn `f` is compiled for.
@@ -479,6 +491,8 @@ pub enum Callee {
     Val(Opnd),
     // A fn value (code, environment): the environment is the last argument.
     Fn(Opnd),
+    // A dynamic import called through its GOT slot.
+    Got(u32),
 }
 
 impl Copy for Callee {}

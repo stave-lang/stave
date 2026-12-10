@@ -224,12 +224,22 @@ fn sym_kind(k: &[u8]) -> u8 {
     if kw(k, "rodata") { return image.S_RODATA; }
     if kw(k, "data") { return image.S_DATA; }
     if kw(k, "bss") { return image.S_BSS; }
+    if kw(k, "import") { return image.S_IMPORT; }
     return 255;
 }
 
 // The i-th word of HEADER.
 fn header_word(i: u32) -> &[u8] {
     return reloc.nth_word(mem.str_bytes(HEADER), i as usize);
+}
+
+// A name the dynamic string table holds: not empty, no 0 byte.
+fn dyn_name_ok(b: &[u8]) -> bool {
+    if b.len() == 0 { return false; }
+    for i in 0..b.len() {
+        if b[i] == 0 { return false; }
+    }
+    return true;
 }
 
 // The end of the line starting at lo (its `\n`), or src.len() when it has none.
@@ -280,6 +290,7 @@ pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
     let mut alignment: u32 = 0;
     let mut buf = vec.Vec::<u8>.new();
     let mut entry_seen = false;
+    let mut needed_seen = false;
     let mut ended = false;
     lo = 0;
     while lo < src.len() {
@@ -417,14 +428,39 @@ pub fn read(src: &[u8]) -> Result<image.Image, Fault> {
                     let _ = rd.fail("an alignment that is not a power of two");
                     return refuse(&rd);
                 }
+            } else if sk == image.S_IMPORT {
+                if !rd.done() { return refuse(&rd); }
+                if !dyn_name_ok(name.as_slice()) {
+                    let _ = rd.fail("an import name that is empty or holds a 0 byte");
+                    return refuse(&rd);
+                }
+                let _ = img.define_import(cur);
             } else if !rd.done() {
                 return refuse(&rd);
             }
             continue;
         }
-        if kw(ks, "file") {
+        if kw(ks, "needed") {
             if nsym != 0 || entry_seen {
-                let _ = rd.fail("a `file` line after a symbol");
+                let _ = rd.fail("a `needed` line after a symbol or the `entry` line");
+                return refuse(&rd);
+            }
+            needed_seen = true;
+            let mut lib = vec.Vec::<u8>.new();
+            if !rd.string(&mut lib) || !rd.done() { return refuse(&rd); }
+            if !dyn_name_ok(lib.as_slice()) {
+                let _ = rd.fail("a needed library name that is empty or holds a 0 byte");
+                return refuse(&rd);
+            }
+            if !img.add_needed(lib.as_slice()) {
+                let _ = rd.fail("a `needed` line repeated");
+                return refuse(&rd);
+            }
+            continue;
+        }
+        if kw(ks, "file") {
+            if nsym != 0 || entry_seen || needed_seen {
+                let _ = rd.fail("a `file` line after a `needed` line, a symbol, or the `entry` line");
                 return refuse(&rd);
             }
             let mut dir = vec.Vec::<u8>.new();
@@ -607,11 +643,16 @@ pub fn write(img: &image.Image) -> vec.Vec<u8> {
         push_name(&mut out, img.file_name(f));
         out.push(10);
     }
+    for n in 0..img.needed_count() {
+        bytes.push_str(&mut out, "needed");
+        push_name(&mut out, img.needed(n));
+        out.push(10);
+    }
     for i in 0..img.len() {
         let k = img.kind(i);
-        bytes.push_str(&mut out, if k == image.S_UNDEF then "undef" else if k == image.S_FUNC then "func" else if k == image.S_RODATA then "rodata" else if k == image.S_DATA then "data" else "bss");
+        bytes.push_str(&mut out, if k == image.S_UNDEF then "undef" else if k == image.S_FUNC then "func" else if k == image.S_RODATA then "rodata" else if k == image.S_DATA then "data" else if k == image.S_IMPORT then "import" else "bss");
         push_name(&mut out, img.name(i));
-        if k != image.S_UNDEF { push_dec(&mut out, img.size(i)); }
+        if k != image.S_UNDEF && k != image.S_IMPORT { push_dec(&mut out, img.size(i)); }
         if k == image.S_RODATA || k == image.S_DATA || k == image.S_BSS { push_dec(&mut out, img.alignment(i) as u64); }
         out.push(10);
         let b = img.body(i);

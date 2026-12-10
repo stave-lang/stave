@@ -105,7 +105,7 @@ AArch64 (Linux `arch/arm64/include/uapi/asm/hwcap.h`):
 | `sve` | `AT_HWCAP` bit 22 (`HWCAP_SVE`) |
 | `sve2` | `AT_HWCAP2` bit 1 (`HWCAP2_SVE2`) |
 
-**`ccallN`** calls C functions whose address comes from `dlsym` (e.g. the
+**`ccallN`** calls C functions whose address comes from `dl_sym` (below; e.g. the
 CUDA driver table of `std.gpu`). Only integer-class arguments and results: pointers and integers,
 passed as `usize`. No floats, vectors, or structs by value; a C function that needs them cannot be
 called this way. The callee defines only the low bits of a narrower C result (`int`, `bool`):
@@ -123,8 +123,8 @@ static and dynamic binaries alike: in a dynamic binary (GPU use)
 `ld.so` has already run libc's initializers and set up TLS before it jumps to `_start`.
 In dynamic ELF mode `_start` is the same: ld.so's `rdx` (`rtld_fini`) is ignored
 and the program still ends with `exit_group`; no crt1, no `__libc_start_main`.
-This is not yet validated on hardware; if it fails, the dynamic start path falls back
-to calling `__libc_start_main`.
+Validated: ld.so has initialised `libc.so.6` and FS before it jumps to `_start`; a loader call needs
+the 16-byte call-site alignment of `ccallN` (a misaligned `dlopen` faults inside ld.so).
 
 **Thread start** (dynamic binaries, where threads come from `pthread_create`): the compiler emits a C-ABI stub `__stave_thread_start(arg: void*) ->
 void*` that calls `runtime.thread.entry(arg: usize) -> usize` and returns its result.
@@ -132,6 +132,27 @@ void*` that calls `runtime.thread.entry(arg: usize) -> usize` and returns its re
 | Intrinsic | Arch | Lowering |
 |---|---|---|
 | `thread_start_addr() -> usize` | x86-64 | `lea rax, [rip + __stave_thread_start]` (AArch64: `adrp`/`add`): the stub's address, passed to `pthread_create` through `ccall4` |
+
+**C library loader** (dynamic binaries). The runtime reaches C libraries (the CUDA driver,
+`pthread_create`) only through these three intrinsics and `ccallN` on the addresses `dl_sym`
+returns. Each calls its libc function through a GOT slot that `ld.so` fills from `libc.so.6`.
+A binary that lowers `dl_open` is a dynamic ELF with exactly these three GOT slots (gpu-lang.md
+"Build output and loading"); in any other binary `dl_sym` and `dl_error` lower to `xor eax, eax`
+(0, failure), and `link_dynamic()` is 0 there, so the runtime never calls them. `extern "C"` imports
+are not linked by this (E1304 is unchanged). Names and messages are NUL-terminated byte strings
+passed by address; the calling-thread rule of `ccallN` applies.
+
+They need glibc 2.34 or later, where `dlopen`, `dlsym`, `dlerror`, and `pthread_create` are in `libc.so.6`.
+They have no effects of their own, as `ccallN`: the C code they run is accounted to the runtime fn that calls
+them, a boundary fn whose effect row states it. stage0 never lowers them (its images are static, obj-input.md):
+a stage0 build that would is refused as an unsupported intrinsic, as a PTX row on a CPU target.
+
+| Intrinsic | Arch | Lowering |
+|---|---|---|
+| `dl_open(path: usize, flags: usize) -> usize` | x86-64 | `dlopen(path, flags)`: `call [rip + GOT(dlopen)]` with the argument, clobber, `eax=0`, and stack-alignment rules of `ccall2`; result the handle, 0 on failure |
+| `dl_sym(handle: usize, name: usize) -> usize` | x86-64 | `dlsym(handle, name)` likewise; result the address, 0 if not found |
+| `dl_error() -> usize` | x86-64 | `dlerror()` likewise; result the address of the message of the last failure, 0 if none |
+| `link_dynamic() -> usize` | x86-64 / AArch64 | the constant 1 in a dynamic binary, 0 in a static one (`mov eax, 1` / `xor eax, eax`; AArch64 `mov x0, #0`); the IR interpreter returns 0 |
 
 **CPU threads and atomics**. Static binaries create threads with raw `clone3`/`clone`, whose child
 resumes after the system call on a new stack, so the child path is part of the intrinsic. The
@@ -145,17 +166,24 @@ atomics are sequentially consistent; `p` is the address (naturally aligned) as `
 | `atomic_xchg_u32/u64(p, v) -> old` | x86-64 / AArch64 | `xchg` / `ldaxr`+`stlxr` loop |
 | `atomic_add_u32/u64(p, v) -> old` (wrapping) | x86-64 / AArch64 | `lock xadd` / `ldaxr`+`add`+`stlxr` loop |
 | `atomic_cas_u32/u64(p, expected, new) -> old` | x86-64 / AArch64 | `lock cmpxchg` / `ldaxr`+`cmp`+`b.ne`+`stlxr` loop (`clrex` on failure) |
-| `thread_block() -> usize` | x86-64 | `mov rax, fs:[0]` (`64 48 8B 04 25 00 00 00 00`): the first word of the FS segment, which is the address of the calling thread's block |
+| `thread_block() -> usize` | x86-64 | `mov rax, fs:[0]` (`64 48 8B 04 25 00 00 00 00`) in a static binary, `mov rax, gs:[0]` (`65 48 8B 04 25 00 00 00 00`) in a dynamic one: the first word of the segment, the address of the calling thread's block |
 | same | AArch64 | `mrs x0, tpidr_el0` (`D53BD040`) |
 | `set_thread_block(p: usize)` | AArch64 | `msr tpidr_el0, x0` (`D51BD040`), x0 = p |
 
 **Thread pointer.** Each CPU thread's thread pointer holds the address of its block
-(`runtime.state.Block`, 184 bytes, first word = its own address, so x86-64 reads it as `fs:[0]`).
+(`runtime.state.Block`, 184 bytes, first word = its own address, so static x86-64 reads it as `fs:[0]`).
 `runtime.start.entry` sets main's first, before any other code: x86-64 with the `arch_prctl`
 system call (`ARCH_SET_FS`), AArch64 with `set_thread_block`. A thread gets its own through
 `CLONE_SETTLS` (`clone_args.tls`, or the `tls` argument of `clone`), so its creation needs no other
 call. The IR interpreter's host keeps one word: `set_thread_block(p)` and `arch_prctl(ARCH_SET_FS,
 p)` store `p`, `thread_block()` returns it (0 before).
+
+In a dynamic x86-64 binary glibc owns FS and the runtime never writes it: the block is behind GS
+(`arch_prctl(ARCH_SET_GS)`), set by `runtime.start.entry` for main and by `runtime.thread.entry` as
+its first statement for every other thread (a child starts with its creator's GS). There every thread
+comes from `pthread_create` on the runtime's own mapping (`pthread_attr_setstack`), its address from
+`dl_sym(0, "pthread_create")`; `thread_clone` is never lowered in a dynamic binary. AArch64 binaries
+stay static.
 
 `nr` is the arch's `clone3` (`a1` = `struct clone_args`, `a2` = its size) or `clone` number
 (runtime `sys.stv` passes the arch's argument order); the `exit` system call of the child path is
@@ -266,7 +294,7 @@ the calling thread's report stack, one of its two alternate stacks (`runtime.pan
 `sigaltstack`): their entry, before anything else, reads the thread's block (`alt_top` at +160,
 `alt_size` at +168, `runtime.state.Block`: the report stack) and, unless the stack pointer is
 already in `(alt_top - alt_size, alt_top]` or `alt_size` is 0, moves it to `alt_top` (x86-64:
-`fs:[0]`, `r10`, `r11`; the return address is copied, so the frame looks called from there;
+`fs:[0]`, `gs:[0]` in a dynamic binary, `r10`, `r11`; the return address is copied, so the frame looks called from there;
 AArch64: `tpidr_el0`, `x15`-`x17`). A report entry takes no stack arguments (the back ends
 reject one). A trap while one is reported is already there and stays; the SIGSEGV handler
 `on_signal` runs on the signal stack and moves there when it reports. A fault while the thread
@@ -343,26 +371,38 @@ list):
   `Not`); `std.string.String` (f-string values, the `String` → `str` deref through
   `String.as_str`, f-string building through `String.new` and `String.push_str`).
 
-**PTX** (arch `ptx`): the GPU program runtime (package `runtime-gpu/`, bound as `runtime` for
-`gpu-sm86` through `[target.gpu-sm86.dependencies]`) and `std` backends for
-`gpu-sm86` use the intrinsics below. User kernels (`kernel fn`) get the same hardware only through the
-safe `std.gpu` API (thread witnesses, collectives, atomics), never through these. `p` is a raw
-pointer to global memory, and scopes are spelled in the name.
+**PTX** (arch `ptx`): `std.gpu` (the device operations of kernels, gpu-ops.md "Device operations
+in checked IR"), the GPU program runtime (package `runtime-gpu/`, bound as `runtime` for
+`gpu-sm86` through `[target.gpu-sm86.dependencies]`), and `std` backends for `gpu-sm86` use the
+intrinsics below. User code reaches the hardware only through the safe `std.gpu` API (thread
+witnesses, collectives, atomics). Every row has a checked signature, verified like the CPU rows;
+a row for another `std.gpu` device operation is added with its signature and lowering. `p: usize`
+is a naturally aligned global-memory address (as for the CPU atomics); `w` is `u32` or `u64`, the
+width in the name; scopes and orders are spelled in the name.
+
+A PTX row is identified by its table row (kind `Ptx(n)`), not by its spelling. On a CPU target the
+verifiers and back ends of both compilers refuse every row of arch `ptx`, and the inliner's `gpu`
+callee test (opt-passes.md) rejects a callee that calls one.
 
 | Intrinsic | Lowering |
 |---|---|
-| `ld_acquire_sys_u32/u64(p) -> u32/u64`, `ld_acquire_gpu_u32/u64(p)` | `ld.acquire.sys/.gpu.global.b32/.b64` |
-| `st_release_sys_u32/u64(p, v)`, `st_release_gpu_u32/u64(p, v)` | `st.release.sys/.gpu.global` |
-| `ld_relaxed_gpu_u32/u64(p)`, `st_relaxed_gpu_u32/u64(p, v)` | `ld/st.relaxed.gpu.global` |
-| `atom_add/or/and/min/max/exch_gpu_u32/u64(p, v) -> old`, `atom_cas_gpu_u32/u64(p, cmp, v) -> old` | `atom.<op>.relaxed.gpu.global` (`acq_rel` variants: `_acqrel` suffix) |
+| `ld_acquire_sys_w(p: usize) -> w`, `ld_acquire_gpu_w(p: usize) -> w` | `ld.acquire.sys/.gpu.global.b32/.b64` |
+| `st_release_sys_w(p: usize, v: w)`, `st_release_gpu_w(p: usize, v: w)` | `st.release.sys/.gpu.global` |
+| `ld_relaxed_gpu_w(p: usize) -> w`, `st_relaxed_gpu_w(p: usize, v: w)` | `ld/st.relaxed.gpu.global` |
+| `atom_<op>_gpu_w(p: usize, v: w) -> w` (old value), `<op>` ∈ `add or and min max exch`; `atom_cas_gpu_w(p: usize, cmp: w, v: w) -> w` | `atom.relaxed.gpu.global.<op>.<t>` (`<t>` = `.u32/.u64` for `add min max`, `.b32/.b64` for `or and exch`); `atom_cas`: `atom.relaxed.gpu.global.cas.b32/.b64`; the same names with the suffix `_acqrel`: `atom.acq_rel.gpu.global.<op>.<t>` / `.cas.b32/.b64` |
 | `fence_sc_gpu()`, `fence_sc_sys()`, `fence_acqrel_gpu()` | `fence.sc.gpu`, `fence.sc.sys`, `fence.acq_rel.gpu` |
 | `nanosleep(ns: u32)` | `nanosleep.u32` |
 | `globaltimer() -> u64`, `clock64() -> u64` | `mov.u64 %globaltimer`, `mov.u64 %clock64` |
-| `tid_x/y/z()`, `ntid_x/y/z()`, `ctaid_x/y/z()`, `nctaid_x/y/z()`, `laneid()`, `smid()` `-> u32` | `mov.u32` from the special register |
-| `activemask() -> u32`, `match_any_u32(mask, v) -> u32`, `shfl_idx_u32(mask, v, lane) -> u32`, `vote_ballot(mask, pred) -> u32` | `activemask.b32`, `match.any.sync.b32`, `shfl.sync.idx.b32`, `vote.sync.ballot.b32` |
-| `bar_sync(id: u32, n: u32)`, `bar_warp_sync(mask: u32)` | `bar.sync id, n` (id 1–15; 0 is the runtime's), `bar.warp.sync` |
-| `ld_shared_u32(off: u32) -> u32`, `st_shared_u32(off: u32, v: u32)`, `atom_add/exch/cas_shared_u32(off, ..) -> old` | `ld/st/atom.shared.u32 [__stave_rt_smem + off]`: the runtime's static 256 B `.shared` area; `off` < 256, a multiple of 4 |
-| `stacksave() -> usize` | `stacksave.u64` (debug-build stack checks) |
+| `tid_x/y/z()`, `ntid_x/y/z()`, `ctaid_x/y/z()`, `nctaid_x/y/z()`, `laneid()`, `smid()`, all `-> u32` | `mov.u32` from the special register |
+| `activemask() -> u32` | `activemask.b32` |
+| `match_any_u32(mask: u32, v: u32) -> u32` | `match.any.sync.b32` |
+| `shfl_idx_u32(mask: u32, v: u32, lane: u32) -> u32` | `shfl.sync.idx.b32` |
+| `vote_ballot(mask: u32, pred: u32) -> u32` | `setp.ne.u32` (pred ≠ 0), `vote.sync.ballot.b32` |
+| `bar_sync(id: u32, n: u32)` | `bar.sync id, n` (id 1–15 in the program profile; 0–15 in a kernel module) |
+| `bar_warp_sync(mask: u32)` | `bar.warp.sync` |
+| `ld_shared_u32(off: u32) -> u32`, `st_shared_u32(off: u32, v: u32)` | `ld/st.shared.u32 [__stave_rt_smem + off]`: the runtime's static 256 B `.shared` area; `off` < 256, a multiple of 4 |
+| `atom_add_shared_u32(off: u32, v: u32) -> u32`, `atom_exch_shared_u32(off: u32, v: u32) -> u32`, `atom_cas_shared_u32(off: u32, cmp: u32, v: u32) -> u32` | `atom.shared.add.u32`, `atom.shared.exch.b32`, `atom.shared.cas.b32` on the same area (old value) |
+| `stacksave() -> usize` | `stacksave.u64` (debug-build stack checks, program profile) |
 | `thread_exit()` | `exit` (only at runtime start-up for lanes 1–31 of `main`'s warp; never in virtual grids) |
 
 PTX `trap` has no intrinsic: it poisons the CUDA context. The PTX entry `__stave_rt` is

@@ -252,9 +252,21 @@ impl Cg<'_, '_> {
                     None => Ok(()),
                 }
             }
-            IKind::SetThreadBlock | IKind::CpuBaseline | IKind::Ptx => {
-                Err(unsup(format!("intrinsic.{kind} on x86-64")))
+            IKind::LinkDynamic => {
+                arity(0)?;
+                self.reserve_g(RAX)?;
+                self.a.raw(&[0x31, 0xC0]); // xor eax, eax
+                match res {
+                    Some(v) => self.bind_g(v, RAX),
+                    None => Ok(()),
+                }
             }
+            IKind::SetThreadBlock
+            | IKind::CpuBaseline
+            | IKind::DlOpen
+            | IKind::DlSym
+            | IKind::DlError
+            | IKind::Ptx(_) => Err(unsup(format!("intrinsic.{kind} on x86-64"))),
         }
     }
 }

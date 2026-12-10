@@ -1,0 +1,19 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 bool
+type t1 int u 16
+type t2 ptr mut t0
+type t3 ptr mut t1
+fn @0 main.bools(t2, t3, t0, t1, t1) {
+b0(%0: t2, %1: t3, %2: t0, %3: t1, %4: t1):
+  %5 = load t0 %0
+  %6 = and t0 %5 %2
+  %7 = not t0 %6
+  %8 = eq t0 %7 %2
+  %9 = select t0 %8 %5 1
+  store () %0 %9
+  cbr %9 b1(%3, %4) b1(%4, %3)
+b1(%10: t1, %11: t1):
+  %12 = sub.wrap t1 %10 %11
+  store () %1 %12
+  ret
+}
