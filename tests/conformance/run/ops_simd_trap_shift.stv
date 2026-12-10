@@ -1,0 +1,14 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at ops_simd_trap_shift.stv:6:"
+//~ STDERR-CONTAINS "in main.vshl (thread 0)"
+// Vector `<<` traps with Overflow when any lane shift amount >= lane width.
+fn vshl(a: u32x4, b: u32x4) -> u32x4 {
+    return a << b;
+}
+
+fn main() -> i32 {
+    let a = u32x4.load(&[1u32, 2, 3, 4], 0);
+    let b = u32x4.load(&[0u32, 1, 32, 1], 0);
+    let r = vshl(a, b);
+    return r.reduce_add_wrap() as% i32;
+}

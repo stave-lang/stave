@@ -1,0 +1,171 @@
+//~ STDOUT ops_simd_float_edges.stdout
+//~ EXIT 0
+// SIMD float edge cases (128-bit portable f32x4 and f64x2): NaN quieting in arithmetic and
+// rounding, bit-exact neg/abs/copysign, min/max vs min_num/max_num vs min_x86/max_x86, denormal
+// preservation, no contraction vs emulated fma, RNE rounding, and tree/ordered/scan sums.
+import std.io;
+import std.mem;
+
+fn vec32(a: u32, b: u32, c: u32, d: u32) -> f32x4 {
+    let xs: [u32; 4] = [a, b, c, d];
+    return u32x4.load(&xs, 0).bitcast::<f32x4>();
+}
+
+fn vec64(a: u64, b: u64) -> f64x2 {
+    let xs: [u64; 2] = [a, b];
+    return u64x2.load(&xs, 0).bitcast::<f64x2>();
+}
+
+fn show32_exact(tag: &str, v: f32x4) {
+    let mut out: [u32; 4] = [0; 4];
+    v.bitcast::<u32x4>().store(&mut out, 0);
+    let (a, b, c, d) = (out[0], out[1], out[2], out[3]);
+    io.print(f"{tag}: {a} {b} {c} {d}\n");
+}
+
+fn show32_nan(tag: &str, v: f32x4, strict_qnan: bool) {
+    let mut out: [u32; 4] = [0; 4];
+    v.bitcast::<u32x4>().store(&mut out, 0);
+    io.print(tag);
+    io.print(":");
+    for k in 0..4usize {
+        let b = out[k];
+        if (b & 0x7f80_0000) == 0x7f80_0000 && (b & 0x007f_ffff) != 0 {
+            if strict_qnan {
+                let q = (b & 0x0040_0000) != 0;
+                io.print(f" nanq={q}");
+            } else {
+                io.print(" nana");
+            }
+        } else {
+            io.print(f" {b}");
+        }
+    }
+    io.print("\n");
+}
+
+fn show64_exact(tag: &str, v: f64x2) {
+    let mut out: [u64; 2] = [0; 2];
+    v.bitcast::<u64x2>().store(&mut out, 0);
+    let (a, b) = (out[0], out[1]);
+    io.print(f"{tag}: {a} {b}\n");
+}
+
+fn show64_nan(tag: &str, v: f64x2) {
+    let mut out: [u64; 2] = [0; 2];
+    v.bitcast::<u64x2>().store(&mut out, 0);
+    io.print(tag);
+    io.print(":");
+    for k in 0..2usize {
+        let b = out[k];
+        if (b & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 && (b & 0x000f_ffff_ffff_ffff) != 0 {
+            let q = (b & 0x0008_0000_0000_0000) != 0;
+            io.print(f" nanq={q}");
+        } else {
+            io.print(f" {b}");
+        }
+    }
+    io.print("\n");
+}
+
+fn main() -> i32 {
+    let qnan: u32 = 0x7fc0_0000;
+    let snan: u32 = 0x7f80_0001;
+    let neg_nan: u32 = 0xffc1_2345;
+    let neg_snan: u32 = 0xff81_2345;
+    let inf: u32 = 0x7f80_0000;
+    let ninf: u32 = 0xff80_0000;
+    let nz: u32 = 0x8000_0000;
+    let one: u32 = 0x3f80_0000;
+    let two: u32 = 0x4000_0000;
+    let four: u32 = 0x4080_0000;
+    let five: u32 = 0x40a0_0000;
+    let nhalf: u32 = 0xbf00_0000;
+    let half: u32 = 0x3f00_0000;
+    let p15: u32 = 0x3fc0_0000;
+    let n15: u32 = 0xbfc0_0000;
+    let n10: u32 = 0xbf80_0000;
+
+    // NaN quieting in arithmetic, sqrt, floor, ceil, round, trunc
+    show32_nan("add", vec32(snan, qnan, inf, one) + vec32(one, two, ninf, two), true);
+    show32_nan("mul", vec32(0, inf, snan, nz) * vec32(inf, 0, 0, five), true);
+    show32_nan("div", vec32(0, one, n10, snan) / vec32(0, 0, 0, one), true);
+    show32_nan("sqrt", vec32(n10, snan, nz, four).sqrt(), true);
+    show32_nan("floor", vec32(snan, nhalf, half, p15).floor(), true);
+    show32_nan("ceil", vec32(snan, nhalf, half, p15).ceil(), true);
+    show32_nan("round", vec32(snan, nhalf, half, p15).round(), true);
+    show32_nan("trunc", vec32(snan, nhalf, half, p15).trunc(), true);
+
+    // bit-exact neg, abs, copysign on f32x4 and f64x2
+    show32_exact("neg32", -vec32(neg_nan, snan, 0, n15));
+    show32_exact("abs32", vec32(neg_nan, snan, nz, n15).abs());
+    show32_exact("cs32", vec32(snan, one, nz, two).copysign(vec32(n10, neg_nan, one, nz)));
+    let snan64: u64 = 0x7ff0_0000_0000_0001;
+    let ninf64_neg1: u64 = 0xbff0_0000_0000_0000;
+    let nz64: u64 = 0x8000_0000_0000_0000;
+    let two64: u64 = 0x4000_0000_0000_0000;
+    show64_exact("neg64", -vec64(0, snan64));
+    show64_exact("abs64", vec64(snan64 | nz64, nz64).abs());
+    show64_exact("cs64", vec64(snan64, two64).copysign(vec64(ninf64_neg1, nz64)));
+
+    // min / max / min_num / max_num / min_x86 / max_x86
+    let ma = vec32(nz, 0, qnan, one);
+    let mb = vec32(0, nz, one, qnan);
+    show32_nan("min", ma.min(mb), true);
+    show32_nan("max", ma.max(mb), true);
+    show32_nan("min_num", vec32(snan, one, snan, neg_snan).min_num(vec32(two, neg_snan, qnan, snan)), true);
+    show32_nan("max_num", vec32(qnan, two, qnan, nz).max_num(vec32(0x4040_0000, qnan, qnan, 0)), true);
+    show32_nan("min_x86", ma.min_x86(mb), false);
+    show32_nan("max_x86", vec32(qnan, one, two, 0).max_x86(vec32(one, qnan, one, nz)), false);
+    show64_nan("min_num64", vec64(snan64, 0x4008_0000_0000_0000).min_num(vec64(ninf64_neg1, snan64)));
+
+    // denormals preserved (no FTZ/DAZ)
+    let min_pos32: u32 = 0x0080_0000;
+    let tiny32: u32 = 0x15f7_9688;
+    show32_exact("denadd", vec32(1, 1, min_pos32, 0) + vec32(1, nz | 1, nz | 1, 1));
+    show32_exact("denmul", vec32(3, 1, 1, tiny32) * vec32(half, half, p15, tiny32));
+    let min_pos64: u64 = 0x0010_0000_0000_0000;
+    show64_exact("densub64", vec64(min_pos64, 0) - vec64(1, 0));
+
+    // no auto-FMA contraction vs emulated fma
+    let fx = f32x4.splat(1.000244140625);
+    let fc = f32x4.splat(-1.00048828125);
+    let no_fma = fx * fx + fc;
+    let mut fused = f32x4.splat(0.0);
+    emulate {
+        fused = fx.fma(fx, fc);
+    }
+    show32_exact("nocontr", no_fma);
+    show32_exact("fma32", fused);
+    let mut fused64 = f64x2.splat(0.0);
+    emulate {
+        let a64 = vec64(0x3fb9_9999_9999_999a, 0x7ff0_0000_0000_0000);
+        let b64 = vec64(0x4024_0000_0000_0000, 0);
+        let c64 = vec64(ninf64_neg1, 0x3ff0_0000_0000_0000);
+        fused64 = a64.fma(b64, c64);
+    }
+    show64_nan("fma64", fused64);
+
+    // round ties to even and f64 floor/ceil/trunc
+    let r0 = f32x4.load(&[0.5f32, 1.5, 2.5, -2.5], 0).round();
+    let r1 = f32x4.load(&[-0.5f32, 3.7, -3.2, 1e30], 0).round();
+    show32_exact("rne0", r0);
+    show32_exact("rne1", r1);
+    let f0 = f64x2.load(&[-0.5f64, 0.5], 0);
+    let f1 = f64x2.load(&[-1.0f64, 2.9], 0);
+    show64_exact("flr0", f0.floor());
+    show64_exact("flr1", f1.floor());
+    show64_exact("ceil64", f1.ceil());
+    show64_exact("trnc64", f1.trunc());
+
+    // reductions and prefix scan
+    let rv = f32x4.load(&[100000000.0f32, 1.0, -100000000.0, 1.0], 0);
+    let rtree = mem.f32_bits(rv.reduce_add());
+    let rord = mem.f32_bits(rv.reduce_add_ordered(0.0));
+    let rmin = mem.f32_bits(vec32(nz, 0, one, two).reduce_min());
+    let rmax = mem.f32_bits(vec32(nz, 0, one, two).reduce_max());
+    io.print(f"red: {rtree} {rord} {rmin} {rmax}\n");
+    show32_exact("scan", rv.scan_add());
+
+    return 0;
+}

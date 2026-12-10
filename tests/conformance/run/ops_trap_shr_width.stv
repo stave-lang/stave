@@ -1,0 +1,14 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at ops_trap_shr_width.stv:6:"
+//~ STDERR-CONTAINS "in main.shr8 (thread 0)"
+// `>>` with a run-time amount >= the bit width traps with Overflow.
+fn shr8(x: i8, n: i8) -> i8 {
+    return x >> n;
+}
+
+fn main() -> i32 {
+    for n in 5i8..10 {
+        let y = shr8(-128, n);
+    }
+    return 0;
+}

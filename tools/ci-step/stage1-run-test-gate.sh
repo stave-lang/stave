@@ -22,6 +22,11 @@
 #   sh tools/ci-step/stage1-run-test-gate.sh known-of DIR OUT0 EXIT0 OUT1 EXIT1
 #                                             (the known-difference lines of one directory's two
 #                                             reports, as mode `corpus` makes them)
+# Env (mode `gate` only; `known-of` and `corpus` ignore these):
+#   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
+#     record/check/measure stage1's outputs under tests/golden/run-test/ without running stage0.
+#   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
+#     when STAVE_GOLDEN is non-off).
 set -eu
 MODE="${1:-gate}"
 
@@ -51,24 +56,35 @@ fi
 
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+. "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-run-test-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 export STAVE_STD_DIR="$ROOT"
 
-if [ "$PROFILE" = release ]; then
-  cargo build -q --locked --release -p stave-cli
+if [ "$MODE" = gate ] && [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  if [ ! -x "$STAVE_STAGE1_BIN" ]; then
+    echo "stage1-run-test-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
+    exit 2
+  fi
+  rm -rf "$OUT"
+  mkdir -p "$OUT/pkg" "$OUT/cmp"
+  S1="$STAVE_STAGE1_BIN"
 else
-  cargo build -q --locked -p stave-cli
-fi
+  if [ "$PROFILE" = release ]; then
+    cargo build -q --locked --release -p stave-cli
+  else
+    cargo build -q --locked -p stave-cli
+  fi
 
-rm -rf "$OUT"
-mkdir -p "$OUT/pkg" "$OUT/cmp"
-S1="$OUT/stage1"
-timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
-  cat "$OUT/build.log" >&2
-  exit 1
-}
+  rm -rf "$OUT"
+  mkdir -p "$OUT/pkg" "$OUT/cmp"
+  S1="$OUT/stage1"
+  timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+    cat "$OUT/build.log" >&2
+    exit 1
+  }
+fi
 
 # Packages with every kind of `test fn` result.
 pkg() {
@@ -172,8 +188,11 @@ EOF
 fail=0
 n=0
 LIMIT=600
+if [ "$MODE" = gate ] && [ "$STAVE_GOLDEN" != off ]; then
+  : >"$OUT/cases.txt"
+fi
 # pair LABEL DIR ARGS...: stage0 and stage1 run `ARGS` in DIR; d: their outputs, r0 r1: their exit
-# statuses.
+# statuses. In gate golden modes, only stage1 runs.
 pair() {
   label="$1"
   dir="$2"
@@ -186,19 +205,29 @@ pair() {
   # so the file redirections do not undo it.
   in="</dev/null"
   [ -z "${CLOSED_STDIN:-}" ] || in="0<&-"
-  (cd "$dir" && eval "timeout $LIMIT \"\$S0\" \"\$@\" $in >\"\$d/out0\" 2>\"\$d/err0raw\" ${CLOSED_OUT:-}") || r0=$?
-  (cd "$dir" && eval "PATH=/bin:/usr/bin timeout $LIMIT \"\$S1\" \"\$@\" $in >\"\$d/out1\" 2>\"\$d/err1\" ${CLOSED_OUT:-}") || r1=$?
-  # stage0 alone prints the compiler selection, stack, and emulation lines; its prefix is `stave:`
-  grep -v -E "^(compiled on |stack: |emulated: )" "$d/err0raw" | sed "s/^stave: /stage1: /" >"$d/err0" || true
+  if [ "$MODE" = gate ] && [ "$STAVE_GOLDEN" != off ]; then
+    (cd "$dir" && eval "PATH=/bin:/usr/bin timeout $LIMIT \"\$S1\" \"\$@\" $in >\"\$d/out1\" 2>\"\$d/err1\" ${CLOSED_OUT:-}") || r1=$?
+    printf '%s\n' "$r1" >"$d/rc1"
+  else
+    (cd "$dir" && eval "timeout $LIMIT \"\$S0\" \"\$@\" $in >\"\$d/out0\" 2>\"\$d/err0raw\" ${CLOSED_OUT:-}") || r0=$?
+    (cd "$dir" && eval "PATH=/bin:/usr/bin timeout $LIMIT \"\$S1\" \"\$@\" $in >\"\$d/out1\" 2>\"\$d/err1\" ${CLOSED_OUT:-}") || r1=$?
+    # stage0 alone prints the compiler selection, stack, and emulation lines; its prefix is `stave:`
+    grep -v -E "^(compiled on |stack: |emulated: )" "$d/err0raw" | sed "s/^stave: /stage1: /" >"$d/err0" || true
+  fi
   n=$((n + 1))
 }
 
 # same LABEL DIR ARGS...: stage0 and stage1 give the same stdout and exit status for `ARGS`, run
-# in DIR.
+# in DIR (or records/checks/measures stage1 against run-test goldens in non-off gate modes).
 same() {
   pair "$@"
   shift 2
-  if [ "$r0" != "$r1" ] || ! cmp -s "$d/out0" "$d/out1" || ! cmp -s "$d/err0" "$d/err1"; then
+  if [ "$MODE" = gate ] && [ "$STAVE_GOLDEN" != off ]; then
+    printf '%s %s\n' "$label" "$r1" >>"$OUT/cases.txt"
+    golden_text run-test "cases/$label.rc" "$d/rc1" || fail=1
+    golden_text run-test "cases/$label.out" "$d/out1" || fail=1
+    golden_text run-test "cases/$label.err" "$d/err1" || fail=1
+  elif [ "$r0" != "$r1" ] || ! cmp -s "$d/out0" "$d/out1" || ! cmp -s "$d/err0" "$d/err1"; then
     echo "stage1-run-test-gate: DIFF $label: $* (exit stage0=$r0 stage1=$r1)"
     diff "$d/out0" "$d/out1" | head -n 20 || true
     diff "$d/err0" "$d/err1" | head -n 10 || true
@@ -300,8 +329,13 @@ test fn stdin_write_fails() {
 }
 EOF
 same test-stdin-fd "$P" test stdinfd
-if ! grep -q '^ok        test main.stdin_write_fails$' "$OUT/cmp/test-stdin-fd/out0"; then
-  echo "stage1-run-test-gate: test-stdin-fd: stage0 did not pass stdin_write_fails"
+if [ "$STAVE_GOLDEN" = off ]; then
+  if ! grep -q '^ok        test main.stdin_write_fails$' "$OUT/cmp/test-stdin-fd/out0"; then
+    echo "stage1-run-test-gate: test-stdin-fd: stage0 did not pass stdin_write_fails"
+    fail=1
+  fi
+elif ! grep -q '^ok        test main.stdin_write_fails$' "$OUT/cmp/test-stdin-fd/out1"; then
+  echo "stage1-run-test-gate: test-stdin-fd: stage1 did not pass stdin_write_fails"
   fail=1
 fi
 # a name longer than the kernel's memfd label limit
@@ -457,6 +491,9 @@ same conf-corpus-pkg "$C" test pkg_run
 for t in driver dumps langmd std; do
   same "conf-$t" "$ROOT" test "tests/conformance/$t"
 done
+if [ "$STAVE_GOLDEN" != off ]; then
+  golden_text run-test cases.txt "$OUT/cases.txt" || fail=1
+fi
 
 if [ "$fail" != 0 ]; then
   echo "stage1-run-test-gate: FAILED" >&2

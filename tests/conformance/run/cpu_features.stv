@@ -1,0 +1,107 @@
+//~ STDOUT cpu_features.stdout
+// Runtime invariants of `std.cpu.features()` and its bit constants: distinct single bits, no
+// trace or reserved bits exposed, arch mutual exclusion, downward implication closure, and the
+// target baseline bit set on native runs.
+import std.cpu;
+import std.io;
+
+fn implies(w: u64, bit: u64, req: u64) -> bool {
+    return (w & bit == 0) || ((w & req) == req);
+}
+
+fn check_sse42() -> bool needs(sse42) {
+    let w = cpu.features();
+    return w == 0 || (w & cpu.SSE42 != 0);
+}
+
+fn check_neon() -> bool needs(neon) {
+    let w = cpu.features();
+    return w == 0 || (w & cpu.NEON != 0);
+}
+
+fn check_none() -> bool {
+    return cpu.features() == 0;
+}
+
+dispatch fn baseline_ok() -> bool {
+    sse42 => check_sse42,
+    neon => check_neon,
+    _ => check_none,
+}
+
+fn main() -> i32 {
+    let bits: [u64; 23] = [
+        cpu.SSE42,
+        cpu.AVX,
+        cpu.AVX2,
+        cpu.FMA,
+        cpu.BMI2,
+        cpu.F16C,
+        cpu.AVX512F,
+        cpu.AVX512BW,
+        cpu.AVX512VL,
+        cpu.AVX512DQ,
+        cpu.AVX512CD,
+        cpu.AVX512VBMI,
+        cpu.AVX512VBMI2,
+        cpu.AVX512VPOPCNTDQ,
+        cpu.AVX512BITALG,
+        cpu.AVX512FP16,
+        cpu.AVX512BF16,
+        cpu.NEON,
+        cpu.FP16,
+        cpu.DOTPROD,
+        cpu.BF16,
+        cpu.SVE,
+        cpu.SVE2,
+    ];
+    let mut union: u64 = 0;
+    let mut ok = true;
+    for i in 0..bits.len() {
+        let b = bits[i];
+        ok = ok && b != 0 && (b & (b - 1)) == 0 && (union & b) == 0;
+        union = union | b;
+    }
+    ok = ok && union == (1u64 << 23) - 1;
+
+    let w = cpu.features();
+    ok = ok && w == cpu.features();
+    ok = ok && (w & (1u64 << 63)) == 0;
+    ok = ok && (w & ~union) == 0;
+
+    let x86_mask = cpu.SSE42 | cpu.AVX | cpu.AVX2 | cpu.FMA | cpu.BMI2 | cpu.F16C
+        | cpu.AVX512F | cpu.AVX512BW | cpu.AVX512VL | cpu.AVX512DQ | cpu.AVX512CD
+        | cpu.AVX512VBMI | cpu.AVX512VBMI2 | cpu.AVX512VPOPCNTDQ | cpu.AVX512BITALG
+        | cpu.AVX512FP16 | cpu.AVX512BF16;
+    let a64_mask = cpu.NEON | cpu.FP16 | cpu.DOTPROD | cpu.BF16 | cpu.SVE | cpu.SVE2;
+    ok = ok && (x86_mask & a64_mask == 0) && ((w & x86_mask) == 0 || (w & a64_mask) == 0);
+
+    ok = ok && implies(w, cpu.AVX, cpu.SSE42);
+    ok = ok && implies(w, cpu.AVX2, cpu.AVX | cpu.SSE42);
+    ok = ok && implies(w, cpu.FMA, cpu.AVX | cpu.SSE42);
+    ok = ok && implies(w, cpu.F16C, cpu.AVX | cpu.SSE42);
+    ok = ok && implies(w, cpu.AVX512F, cpu.AVX2 | cpu.FMA | cpu.F16C | cpu.AVX | cpu.SSE42);
+    ok = ok && implies(w, cpu.AVX512BW, cpu.AVX512F);
+    ok = ok && implies(w, cpu.AVX512VL, cpu.AVX512F);
+    ok = ok && implies(w, cpu.AVX512DQ, cpu.AVX512F);
+    ok = ok && implies(w, cpu.AVX512CD, cpu.AVX512F);
+    ok = ok && implies(w, cpu.AVX512VBMI, cpu.AVX512BW);
+    ok = ok && implies(w, cpu.AVX512VBMI2, cpu.AVX512BW);
+    ok = ok && implies(w, cpu.AVX512VPOPCNTDQ, cpu.AVX512F);
+    ok = ok && implies(w, cpu.AVX512BITALG, cpu.AVX512BW);
+    ok = ok && implies(w, cpu.AVX512FP16, cpu.AVX512BW | cpu.AVX512VL | cpu.AVX512DQ);
+    ok = ok && implies(w, cpu.AVX512BF16, cpu.AVX512BW);
+    ok = ok && implies(w, cpu.FP16, cpu.NEON);
+    ok = ok && implies(w, cpu.DOTPROD, cpu.NEON);
+    ok = ok && implies(w, cpu.BF16, cpu.NEON);
+    ok = ok && implies(w, cpu.SVE, cpu.FP16 | cpu.NEON);
+    ok = ok && implies(w, cpu.SVE2, cpu.SVE | cpu.FP16 | cpu.NEON);
+    ok = ok && baseline_ok();
+
+    if ok {
+        io.print("cpu features ok\n");
+    } else {
+        io.print("cpu features MISMATCH\n");
+    }
+    return 0;
+}

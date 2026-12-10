@@ -1,0 +1,64 @@
+//~ STDOUT runtime_stack_frames.stdout
+//~ EXIT 0
+// Recursive functions without a deep acyclic tail, a dispatch fn value whose arm allocates
+// a 32 KiB frame and calls another fn type, and a recursive drop cycle through `vec.Vec`.
+import std.io;
+import std.vec;
+
+rec fn fib(n: u64) -> u64 {
+    if n < 2u64 {
+        return n;
+    }
+    return fib(n - 1u64) + fib(n - 2u64);
+}
+
+rec fn ack(m: u64, n: u64) -> u64 {
+    if m == 0u64 {
+        return n + 1u64;
+    }
+    if n == 0u64 {
+        return ack(m - 1u64, 1u64);
+    }
+    return ack(m - 1u64, ack(m, n - 1u64));
+}
+
+fn one(k: u32) -> u32 {
+    return k + 1;
+}
+
+fn arm(k: u64) -> u64 {
+    let mut t: [u64; 4096] = [0u64; 4096];
+    t[(k % 4096) as usize] = k;
+    let fs: [fn(u32) -> u32; 2] = [one, one];
+    let g = fs[(k % 2) as usize];
+    return g(t[3] as% u32) as u64;
+}
+
+dispatch fn disp(k: u64) -> u64 {
+    _ => arm,
+}
+
+fn base(k: u64) -> u64 {
+    return k;
+}
+
+struct Node {
+    pub v: u32,
+    pub kids: vec.Vec<Node>,
+}
+
+fn main() -> i32 {
+    let a = fib(20u64);
+    let b = ack(2u64, 3u64);
+    let vs: [fn(u64) -> u64; 2] = [disp, base];
+    let f = vs[0];
+    let w = f(3u64);
+    let mut root = Node.{ v: 1u32, kids: vec.Vec::<Node>.new() };
+    let mut child = Node.{ v: 2u32, kids: vec.Vec::<Node>.new() };
+    child.kids.push(Node.{ v: 3u32, kids: vec.Vec::<Node>.new() });
+    root.kids.push(child);
+    let n = root.kids.len();
+    let g = root.kids[0].kids.len();
+    io.print(f"{a} {b} {w} {n} {g}\n");
+    return 0;
+}

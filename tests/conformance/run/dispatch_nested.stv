@@ -1,0 +1,151 @@
+//~ STDOUT dispatch_nested.stdout
+// Nested `dispatch fn` with its own `needs(..)`, caller with `needs(..)` calling a dispatch,
+// AArch64 non-SVE arm, baseline-feature arms across arches, and foreign-arch fn values.
+import std.cpu;
+import std.io;
+
+fn on_avx2() -> u32 needs(avx2) {
+    return 3;
+}
+
+fn on_avx() -> u32 needs(avx) {
+    return 4;
+}
+
+fn on_sve() -> u32 needs(sve) {
+    return 2;
+}
+
+fn on_dotprod() -> u32 needs(dotprod) {
+    return 1;
+}
+
+fn on_base() -> u32 {
+    return 0;
+}
+
+dispatch fn pick() -> u32 {
+    avx2 => on_avx2,
+    avx => on_avx,
+    sve => on_sve,
+    dotprod => on_dotprod,
+    _ => on_base,
+}
+
+fn own_v3() -> u32 needs(avx2) {
+    return 3;
+}
+
+fn own_avx() -> u32 needs(avx) {
+    return 4;
+}
+
+dispatch fn own() -> u32 needs(avx) {
+    avx2 => own_v3,
+    _ => own_avx,
+}
+
+fn via_avx() -> u32 needs(avx) {
+    return own();
+}
+
+dispatch fn outer() -> u32 {
+    avx => via_avx,
+    _ => on_base,
+}
+
+fn direct_user() -> u32 needs(avx2) {
+    return pick();
+}
+
+dispatch fn direct() -> u32 {
+    avx2 => direct_user,
+    _ => on_base,
+}
+
+fn on_neon() -> u32 needs(neon) {
+    return 10;
+}
+
+fn on_v2() -> u32 needs(sse42) {
+    return 10;
+}
+
+fn on_dead() -> u32 {
+    return 99;
+}
+
+dispatch fn base_pick() -> u32 {
+    neon => on_neon,
+    sse42 => on_v2,
+    _ => on_dead,
+}
+
+fn on_sve2_val() -> u32 needs(sve2) {
+    return 1;
+}
+
+fn on_sve_val() -> u32 needs(sve) {
+    return 2;
+}
+
+dispatch fn pick_sve_val() -> u32 needs(sve) {
+    sve2 => on_sve2_val,
+    _ => on_sve_val,
+}
+
+fn on_bmi2_val() -> u32 needs(bmi2) {
+    return 3;
+}
+
+dispatch fn pick_bmi2_val() -> u32 needs(bmi2) {
+    _ => on_bmi2_val,
+}
+
+fn count_vals(
+    a: fn() -> u32 needs(sve2),
+    b: fn() -> u32 needs(sve),
+    c: fn() -> u32 needs(bmi2),
+    d: fn() -> u32 needs(bmi2),
+) -> u32 {
+    return 4;
+}
+
+fn expected_pick(w: u64) -> u32 {
+    if w & cpu.AVX2 != 0 { return 3; }
+    if w & cpu.AVX != 0 { return 4; }
+    if w & cpu.SVE != 0 { return 2; }
+    if w & cpu.DOTPROD != 0 { return 1; }
+    return 0;
+}
+
+fn expected_outer(w: u64) -> u32 {
+    if w & cpu.AVX2 != 0 { return 3; }
+    if w & cpu.AVX != 0 { return 4; }
+    return 0;
+}
+
+fn expected_direct(w: u64) -> u32 {
+    if w & cpu.AVX2 != 0 { return 3; }
+    return 0;
+}
+
+fn main() -> i32 {
+    let w = cpu.features();
+    let f: fn() -> u32 = pick;
+    let bf: fn() -> u32 = base_pick;
+    let n = count_vals(on_sve2_val, pick_sve_val, on_bmi2_val, pick_bmi2_val);
+    let ok = pick() == expected_pick(w)
+        && f() == expected_pick(w)
+        && outer() == expected_outer(w)
+        && direct() == expected_direct(w)
+        && base_pick() == 10
+        && bf() == 10
+        && n == 4;
+    if ok {
+        io.print("dispatch nested ok\n");
+    } else {
+        io.print("dispatch nested MISMATCH\n");
+    }
+    return 0;
+}

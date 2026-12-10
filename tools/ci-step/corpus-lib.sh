@@ -22,24 +22,30 @@ corpus_roots() {
   echo "$ROOT/stage1"
 }
 
-# corpus_dump S0 ROOT DIR TARGET MODE FLAGS...: stage0's `check ROOT --target TARGET FLAGS
-# --dump-dir DIR`, its stderr in DIR/stage0.err. An exit of 0, 1 (error diagnostics), or 2 (not
-# implemented) is stage0's; any other status prints an `ICE` line (a compiler bug). MODE (`debug`
+# corpus_dump_as LABEL BIN ROOT DIR TARGET MODE FLAGS...: `BIN check ROOT --target TARGET FLAGS
+# --dump-dir DIR`, its stderr in DIR/LABEL.err. An exit of 0, 1 (error diagnostics), or 2 (not
+# implemented) is expected; any other status prints an `ICE` line (a compiler bug). MODE (`debug`
 # or `release`) is only a label of that line.
-corpus_dump() {
-  _s0="$1"
-  _root="$2"
-  _dir="$3"
-  _target="$4"
-  _mode="$5"
-  shift 5
+corpus_dump_as() {
+  _label="$1"
+  _bin="$2"
+  _root="$3"
+  _dir="$4"
+  _target="$5"
+  _mode="$6"
+  shift 6
   _status=0
-  "$_s0" check "$_root" --target "$_target" "$@" --dump-dir "$_dir" >/dev/null 2>"$_dir/stage0.err" || _status=$?
+  "$_bin" check "$_root" --target "$_target" "$@" --dump-dir "$_dir" >/dev/null 2>"$_dir/$_label.err" || _status=$?
   case "$_status" in
     0 | 1 | 2) ;;
     *)
-      _why=$({ grep -m1 -E 'internal compiler error|overflowed its stack' "$_dir/stage0.err" || tail -n 3 "$_dir/stage0.err"; } | tr '\n' ' ' | head -c 300)
-      echo "ICE $_target $_mode $_root: stage0 exit $_status ($_why)"
+      _why=$({ grep -m1 -E 'internal compiler error|overflowed its stack' "$_dir/$_label.err" || tail -n 3 "$_dir/$_label.err"; } | tr '\n' ' ' | head -c 300)
+      echo "ICE $_target $_mode $_root: $_label exit $_status ($_why)"
       ;;
   esac
+}
+
+# corpus_dump S0 ROOT DIR TARGET MODE FLAGS...: stage0 shorthand for corpus_dump_as.
+corpus_dump() {
+  corpus_dump_as stage0 "$@"
 }

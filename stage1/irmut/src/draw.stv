@@ -1,0 +1,34 @@
+// The draws of the mutators: `Draw.draw` gives the next 64-bit word, `below` maps one into a range.
+// A mutator takes its source as a `Draw`, so a test can name every choice it makes.
+
+pub trait Draw {
+    fn draw(&mut self) -> u64;
+}
+
+// xorshift64 with the shifts 13, 7, 17; a zero state stays zero.
+pub struct Rng {
+    s: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        return Rng.{ s: seed };
+    }
+}
+
+impl Draw for Rng {
+    fn draw(&mut self) -> u64 {
+        let mut x = self.s;
+        x = x ^ (x <<% 13);
+        x = x ^ (x >> 7);
+        x = x ^ (x <<% 17);
+        self.s = x;
+        return x;
+    }
+}
+
+// The next word modulo n; 0 when n is 0, and then nothing is drawn.
+pub fn below<R: Draw>(r: &mut R, n: usize) -> usize {
+    if n == 0 { return 0; }
+    return (r.draw() % (n as u64)) as usize;
+}

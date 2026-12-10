@@ -1,0 +1,142 @@
+// `mutate.mutate` per change kind on small texts, every draw scripted: the change count (a draw
+// below 3, plus one), the kind (below 10), then the kind's own draws in order.
+import draw;
+import mutate;
+import test_util;
+import std.debug;
+import std.mem;
+
+fn run(vals: &[u64], base: &str, want: &str, what: &str) {
+    let mut s = test_util.Script.new(vals);
+    let got = mutate.mutate(&mut s, mem.str_bytes(base));
+    test_util.check(&s, &got, want, what);
+}
+
+test fn rng_is_xorshift64() {
+    let mut r = draw.Rng.new(1);
+    debug.assert(r.draw() == 1082269761, "seed 1, first");
+    debug.assert(r.draw() == 1152992998833853505, "seed 1, second");
+    debug.assert(r.draw() == 11177516664432764457, "seed 1, third");
+    let mut g = draw.Rng.new(0x9e37_79b9_7f4a_7c15);
+    debug.assert(g.draw() == 15860402102123842989, "gate seed, first");
+    debug.assert(g.draw() == 7273575876580499574, "gate seed, second");
+    debug.assert(g.draw() == 8865281517519135030, "gate seed, third");
+    let mut z = draw.Rng.new(0);
+    debug.assert(z.draw() == 0, "zero stays zero");
+}
+
+test fn below_is_the_remainder_and_zero_draws_nothing() {
+    let vals: [u64; 1] = [17];
+    let mut s = test_util.Script.new(&vals);
+    debug.assert(draw.below(&mut s, 0) == 0, "below 0");
+    debug.assert(draw.below(&mut s, 5) == 2, "17 mod 5");
+    debug.assert(s.done(), "one draw");
+}
+
+test fn tokens_table() {
+    debug.assert(mutate.token(0).as_slice().eq(mem.str_bytes("%0")), "first");
+    debug.assert(mutate.token(21).as_slice().eq(mem.str_bytes("-170141183460469231731687303715884105728")), "i128 min");
+    debug.assert(mutate.token(44).as_slice().eq(mem.str_bytes("\"\"")), "empty string");
+    debug.assert(mutate.token(45).as_slice().eq(mem.str_bytes("\"\\x00\"")), "escaped nul");
+    debug.assert(mutate.token(65).as_slice().eq(mem.str_bytes("runstack")), "runstack");
+    debug.assert(mutate.token(84).as_slice().eq(mem.str_bytes("\t")), "tab");
+    debug.assert(mutate.token(mutate.N_TOKENS - 1).as_slice().eq(mem.str_bytes("\r")), "last");
+}
+
+test fn byte_set() {
+    let v: [u64; 4] = [0, 0, 1, 0x158];
+    run(&v, "abc", "aXc", "the low byte of the draw");
+}
+
+test fn byte_delete() {
+    let v: [u64; 3] = [0, 1, 0];
+    run(&v, "abc", "bc", "delete");
+}
+
+test fn byte_insert() {
+    let v: [u64; 4] = [0, 2, 3, 0x21];
+    run(&v, "abc", "abc!", "insert at the end");
+    let e: [u64; 4] = [0, 2, 0, 0x41];
+    run(&e, "", "A", "insert into the empty text");
+}
+
+test fn byte_dup_range() {
+    let v: [u64; 4] = [0, 3, 2, 10];
+    run(&v, "abcdef", "abcdefcdef", "range cut at the end");
+    let w: [u64; 4] = [0, 3, 2, 1];
+    run(&w, "abcdef", "abccdef", "one byte");
+    let z: [u64; 4] = [0, 3, 1, 0];
+    run(&z, "abc", "abc", "empty range");
+}
+
+test fn byte_kind_on_the_empty_text_is_a_line_change() {
+    // kind 0 on "": lines [""], i 0, j 0, a copy of line 0 before line 0
+    let v: [u64; 5] = [0, 0, 0, 0, 1];
+    run(&v, "", "\n", "set on empty");
+    let w: [u64; 5] = [0, 3, 0, 0, 0];
+    run(&w, "", "", "dup on empty, line deleted");
+}
+
+test fn token_replace() {
+    let v: [u64; 6] = [0, 4, 1, 0, 0, 47];
+    run(&v, "a b\nc d", "a b\nfn d", "token 47 in line 1");
+}
+
+test fn token_delete() {
+    let v: [u64; 5] = [0, 5, 0, 1, 1];
+    run(&v, "a b\nc d", "a\nc d", "delete b");
+    let w: [u64; 5] = [0, 5, 0, 0, 1];
+    run(&w, "a", "", "the last token");
+}
+
+test fn token_insert() {
+    let v: [u64; 6] = [0, 6, 0, 1, 2, 83];
+    run(&v, "a b\nc d", "a # b\nc d", "insert before b");
+}
+
+test fn token_swap() {
+    let v: [u64; 6] = [0, 7, 1, 0, 3, 1];
+    run(&v, "a b\nc d", "a b\nd c", "swap c d");
+    let w: [u64; 6] = [0, 7, 0, 1, 3, 1];
+    run(&w, "a  b", "a  b", "swap with itself");
+}
+
+test fn token_renumber() {
+    let up: [u64; 6] = [0, 4, 0, 1, 4, 0];
+    run(&up, "v %41", "v %42", "plus one");
+    // the bytes after the first digit are `41,`: no number, so 0, minus one wraps
+    let down: [u64; 6] = [0, 4, 0, 1, 4, 1];
+    run(&down, "v %41,", "v %340282366920938463463374607431768211455", "minus one from 0");
+    let u32max: [u64; 6] = [0, 4, 0, 1, 4, 2];
+    run(&u32max, "v t0", "v t4294967295", "2^32 - 1");
+    let max: [u64; 6] = [0, 4, 0, 1, 4, 3];
+    run(&max, "v 7", "v 340282366920938463463374607431768211455", "2^128 - 1");
+    let carry: [u64; 6] = [0, 4, 0, 1, 4, 0];
+    run(&carry, "v 18446744073709551615", "v 18446744073709551616", "carry into the high word");
+    let wrap: [u64; 6] = [0, 4, 0, 1, 4, 0];
+    run(&wrap, "v 340282366920938463463374607431768211455", "v 0", "plus one wraps");
+    let over: [u64; 6] = [0, 4, 0, 1, 4, 0];
+    run(&over, "v 340282366920938463463374607431768211456", "v 1", "past 2^128 - 1 reads 0");
+    let none: [u64; 5] = [0, 4, 0, 1, 4];
+    run(&none, "v x", "v x", "no digit: no draw");
+}
+
+test fn line_delete() {
+    let v: [u64; 5] = [0, 8, 1, 2, 0];
+    run(&v, "a\nb\nc", "a\nc", "delete line 1");
+}
+
+test fn line_duplicate() {
+    let v: [u64; 5] = [0, 9, 0, 2, 1];
+    run(&v, "a\nb\nc", "a\nb\na\nc", "copy line 0 before line 2");
+}
+
+test fn line_swap() {
+    let v: [u64; 5] = [0, 8, 0, 2, 2];
+    run(&v, "a\nb\nc", "c\nb\na", "swap lines 0 and 2");
+}
+
+test fn three_changes_in_order() {
+    let v: [u64; 9] = [2, 0, 0, 0x7a, 1, 2, 2, 0, 0x79];
+    run(&v, "abc", "yzb", "set, delete, insert");
+}

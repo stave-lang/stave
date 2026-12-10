@@ -1,0 +1,39 @@
+// Shared by the tests: a scripted draw source, so a test names every choice a mutator makes and
+// sees that it made no other.
+import draw;
+import std.debug;
+import std.mem;
+import std.vec;
+
+pub struct Script {
+    vals: vec.Vec<u64>,
+    at: usize,
+}
+
+impl Script {
+    pub fn new(vals: &[u64]) -> Script {
+        let mut v = vec.Vec::<u64>.new();
+        v.extend_from_slice(vals);
+        return Script.{ vals: v, at: 0 };
+    }
+
+    // Whether every scripted word was drawn.
+    pub fn done(&self) -> bool {
+        return self.at == self.vals.len();
+    }
+}
+
+// A draw past the script traps `Bounds`.
+impl draw.Draw for Script {
+    fn draw(&mut self) -> u64 {
+        let x = self.vals[self.at];
+        self.at = self.at + 1;
+        return x;
+    }
+}
+
+// got is the bytes of want and the script was drawn to its end.
+pub fn check(s: &Script, got: &vec.Vec<u8>, want: &str, what: &str) {
+    debug.assert(got.as_slice().eq(mem.str_bytes(want)), what);
+    debug.assert(s.done(), what);
+}

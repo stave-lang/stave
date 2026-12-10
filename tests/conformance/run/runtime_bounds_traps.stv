@@ -1,0 +1,30 @@
+//~ ARGS --release
+//~ EXIT 101
+//~ STDOUT runtime_bounds_traps.stdout
+//~ STDERR-CONTAINS "panic: Bounds at runtime_bounds_traps.stv:16:"
+//~ STDERR-CONTAINS "in main.chunk_shrunk (thread 0)"
+// Reassigning a slice inside a chunk loop invalidates the earlier length test, so a release
+// build keeps the vector load check and traps `Bounds` once the shrunk slice is shorter.
+import std.io;
+
+fn chunk_shrunk(xs: &[u32]) -> u32 {
+    let mut s: u32 = 0;
+    let mut i: usize = 0;
+    let mut w = xs;
+    while i + 4 <= w.len() {
+        w = &w[0..w.len() - 1];
+        s = s +% u32x4.load(w, i).reduce_add_wrap();
+        i = i + 4;
+    }
+    return s;
+}
+
+fn main() -> i32 {
+    let five: [u32; 5] = [1, 2, 3, 4, 5];
+    let ok = chunk_shrunk(&five);
+    io.print(f"{ok}\n");
+    let four: [u32; 4] = [10, 20, 30, 40];
+    let trap = chunk_shrunk(&four);
+    io.print(f"{trap}\n");
+    return 0;
+}

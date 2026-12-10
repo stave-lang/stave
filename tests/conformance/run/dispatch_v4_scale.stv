@@ -1,0 +1,112 @@
+//~ STDOUT dispatch_v4_scale.stdout
+// Default-target dispatch with a 512-bit (`v4`) arm, a 256-bit (`avx2`) arm, and a scalar `_`
+// arm: masked load/store tails, compare-select, and reduction over lengths 0..=37.
+import std.io;
+
+const THR: f32 = 0.5;
+
+fn scale_v4(xs: &[f32], out: &mut [f32], thr: f32) -> f32 needs(avx512f, avx512bw, avx512vl, avx512dq, avx512cd) {
+    let t = f32x16.splat(thr);
+    let two = f32x16.splat(2.0);
+    let one = f32x16.splat(1.0);
+    let zero = f32x16.splat(0.0);
+    let mut acc = zero;
+    let n = xs.len();
+    let mut i: usize = 0;
+    while i + 16 <= n {
+        let v = f32x16.load(xs, i);
+        let r = (v > t).select(v * two, v - one);
+        r.store(out, i);
+        acc = acc + r;
+        i = i + 16;
+    }
+    if i < n {
+        let m = mask32x16.first_n(n - i);
+        let v = f32x16.load_masked(xs, i, m);
+        let r = (v > t).select(v * two, v - one);
+        r.store_masked(out, i, m);
+        acc = acc + m.select(r, zero);
+    }
+    return acc.reduce_add();
+}
+
+fn scale_v3(xs: &[f32], out: &mut [f32], thr: f32) -> f32 needs(avx2) {
+    let t = f32x8.splat(thr);
+    let two = f32x8.splat(2.0);
+    let one = f32x8.splat(1.0);
+    let zero = f32x8.splat(0.0);
+    let mut acc = zero;
+    let n = xs.len();
+    let mut i: usize = 0;
+    while i + 8 <= n {
+        let v = f32x8.load(xs, i);
+        let r = (v > t).select(v * two, v - one);
+        r.store(out, i);
+        acc = acc + r;
+        i = i + 8;
+    }
+    if i < n {
+        let m = mask32x8.first_n(n - i);
+        let v = f32x8.load_masked(xs, i, m);
+        let r = (v > t).select(v * two, v - one);
+        r.store_masked(out, i, m);
+        acc = acc + m.select(r, zero);
+    }
+    return acc.reduce_add();
+}
+
+fn scale_base(xs: &[f32], out: &mut [f32], thr: f32) -> f32 {
+    if xs.len() != out.len() {
+        return 0.0;
+    }
+    let mut acc: f32 = 0.0;
+    for i in 0..xs.len() {
+        let x = xs[i];
+        let r = if x > thr then x * 2.0 else x - 1.0;
+        out[i] = r;
+        acc = acc + r;
+    }
+    return acc;
+}
+
+dispatch fn scale(xs: &[f32], out: &mut [f32], thr: f32) -> f32 {
+    avx512f + avx512bw + avx512vl + avx512dq + avx512cd => scale_v4,
+    avx2 => scale_v3,
+    _ => scale_base,
+}
+
+fn main() -> i32 {
+    let mut xs: [f32; 37] = [0.0; 37];
+    let mut k: u32 = 0;
+    let mut x: f32 = -4.25;
+    for i in 0usize..37 {
+        xs[i] = x;
+        k = k + 7;
+        x = x + 3.5;
+        if k >= 19 {
+            k = k - 19;
+            x = x - 9.5;
+        }
+    }
+    let mut ok = true;
+    for n in 0usize..38 {
+        let mut out: [f32; 37] = [99.0; 37];
+        let mut want: [f32; 37] = [99.0; 37];
+        let got_sum = scale(&xs[0..n], &mut out[0..n], THR);
+        let want_sum = scale_base(&xs[0..n], &mut want[0..n], THR);
+        if got_sum != want_sum {
+            ok = false;
+        }
+        for i in 0usize..37 {
+            if out[i] != want[i] {
+                ok = false;
+            }
+        }
+    }
+    if ok {
+        io.print("scale ok\n");
+    } else {
+        io.print("scale MISMATCH\n");
+    }
+    return 0;
+}

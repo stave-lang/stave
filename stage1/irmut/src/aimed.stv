@@ -1,0 +1,256 @@
+// The mutants aimed at the verifier. Each changes one token of one body line (a line that starts
+// with two spaces), keeping the lines and the spaces, so the text still lexes and mostly keeps its
+// structure while its typing changes. A token's core is the token without its trailing `,` and
+// `)` bytes; the rest stays after the new core. The text is UTF-8 (the caller checks).
+import draw;
+import mutate;
+import text;
+import ir.bytes;
+import std.vec;
+
+// The body lines: those that start with two spaces.
+fn body_lines(lines: &[vec.Vec<u8>]) -> vec.Vec<usize> {
+    let mut body = vec.Vec::<usize>.new();
+    for i in 0..lines.len() {
+        if text.starts(lines[i].as_slice(), "  ") { body.push(i); }
+    }
+    return body;
+}
+
+// `retype`: a core `tN` becomes `tM`, M drawn below the count of `type t` lines (at least 1), or a
+// core `%N` becomes `%M`, M = N + a draw below 5, minus 2, at least 0 (N past 2^64 - 1 reads 0).
+// Without a body line, or a body line without such a core, a `mutate` mutant.
+pub fn retype<R: draw.Draw>(r: &mut R, base: &[u8]) -> vec.Vec<u8> {
+    let mut lines = text.split(base, 10);
+    let mut ntypes: usize = 0;
+    for i in 0..lines.len() {
+        if text.starts(lines[i].as_slice(), "type t") { ntypes = ntypes + 1; }
+    }
+    if ntypes == 0 { ntypes = 1; }
+    let body = body_lines(lines.as_slice());
+    if body.len() == 0 { return mutate.mutate(r, base); }
+    let bi = draw.below(r, body.len());
+    let i = body[bi];
+    let mut toks = text.split(lines[i].as_slice(), 32);
+    let mut slots = vec.Vec::<usize>.new();
+    for j in 0..toks.len() {
+        let t = toks[j].as_slice();
+        let core = &t[0..text.core_len(t)];
+        if text.num_after(core, 116) || text.num_after(core, 37) { slots.push(j); }
+    }
+    if slots.len() == 0 { return mutate.mutate(r, base); }
+    let si = draw.below(r, slots.len());
+    let j = slots[si];
+    let tok = text.dup(toks[j].as_slice());
+    let cl = text.core_len(tok.as_slice());
+    let mut w = vec.Vec::<u8>.new();
+    w.push(tok[0]);
+    if tok[0] == 116 {
+        bytes.push_u64(&mut w, draw.below(r, ntypes) as u64);
+    } else {
+        let v: u64 = match text.parse_usize(&tok[1..cl]) {
+            Option.Some(x) => x,
+            Option.None => 0,
+        };
+        // past 2^64 - 1 this traps: such a text has no mutant
+        let s = v + (draw.below(r, 5) as u64);
+        bytes.push_u64(&mut w, s -| 2);
+    }
+    w.extend_from_slice(&tok[cl..tok.len()]);
+    toks[j] = w;
+    lines[i] = text.join(toks.as_slice(), 32);
+    return text.join(lines.as_slice(), 10);
+}
+
+// The pointer types of a text: a line `type tN ref mut P`, `type tN ref P`, `type tN ptr mut P`, or
+// `type tN ptr const P` (exactly these tokens) gives a row: N, raw (`ptr`), mutable, P.
+struct Ptrs {
+    id: vec.Vec<u64>,
+    raw: vec.Vec<bool>,
+    mutable: vec.Vec<bool>,
+    inner: vec.Vec<vec.Vec<u8>>,
+}
+
+// The number of type token t: a core `t` then what `parse_usize` reads.
+fn type_id(t: &[u8]) -> Option<u64> {
+    let n = text.core_len(t);
+    if n == 0 || t[0] != 116 { return Option.None; }
+    return text.parse_usize(&t[1..n]);
+}
+
+fn ptr_rows(lines: &[vec.Vec<u8>]) -> Ptrs {
+    let mut p = Ptrs.{ id: vec.Vec::<u64>.new(), raw: vec.Vec::<bool>.new(), mutable: vec.Vec::<bool>.new(), inner: vec.Vec::<vec.Vec<u8>>.new() };
+    for i in 0..lines.len() {
+        let toks = text.split(lines[i].as_slice(), 32);
+        let n = toks.len();
+        if (n != 4 && n != 5) || !text.same(toks[0].as_slice(), "type") { continue; }
+        let k2 = toks[2].as_slice();
+        let k3 = toks[3].as_slice();
+        let is_ref = text.same(k2, "ref");
+        let is_ptr = text.same(k2, "ptr");
+        let k3_mut = text.same(k3, "mut");
+        let ok = (n == 5 && is_ref && k3_mut) || (n == 4 && is_ref) || (n == 5 && is_ptr && (k3_mut || text.same(k3, "const")));
+        if !ok { continue; }
+        match type_id(toks[1].as_slice()) {
+            Option.Some(id) => {
+                p.id.push(id);
+                p.raw.push(is_ptr);
+                p.mutable.push(n == 5 && k3_mut);
+                p.inner.push(text.dup(toks[n - 1].as_slice()));
+            }
+            Option.None => {}
+        }
+    }
+    return p;
+}
+
+// The type that differs from type t only in mutability: the first row with t's raw flag, the
+// other mutability, and t's P, t being its first row. `shared`: only from a mutable t.
+fn twin(p: &Ptrs, t: u64, shared: bool) -> Option<u64> {
+    let n = p.id.len();
+    let mut at = n;
+    for k in 0..n {
+        if p.id[k] == t {
+            at = k;
+            break;
+        }
+    }
+    if at == n { return Option.None; }
+    if shared && !p.mutable[at] { return Option.None; }
+    for k in 0..n {
+        if p.raw[k] == p.raw[at] && p.mutable[k] != p.mutable[at] && p.inner[k].as_slice().eq(p.inner[at].as_slice()) {
+            return Option.Some(p.id[k]);
+        }
+    }
+    return Option.None;
+}
+
+// Into names and types: the values of the fn whose body holds line i, from its `fn ` line up to
+// line i, with their type numbers, in line order: from a line `V = OP tN ...` (after leading white
+// space) V, and from a block line (one that starts with `b`) every `%V: tN` (the type token ends
+// at `,`, `)`, or a space). False when no `fn ` line comes before line i.
+fn typed_values(lines: &[vec.Vec<u8>], i: usize, names: &mut vec.Vec<vec.Vec<u8>>, types: &mut vec.Vec<u64>) -> bool {
+    let mut head = i;
+    let mut found = false;
+    while head > 0 {
+        head = head - 1;
+        if text.starts(lines[head].as_slice(), "fn ") {
+            found = true;
+            break;
+        }
+    }
+    if !found { return false; }
+    for li in head..i {
+        let l = lines[li].as_slice();
+        let ts = text.split(&l[text.trim_start(l)..l.len()], 32);
+        if ts.len() >= 4 && text.same(ts[1].as_slice(), "=") {
+            match type_id(ts[3].as_slice()) {
+                Option.Some(t) => {
+                    names.push(text.dup(ts[0].as_slice()));
+                    types.push(t);
+                }
+                Option.None => {}
+            }
+        }
+        if text.starts(l, "b") {
+            let parts = text.split(l, 37);
+            for pk in 1..parts.len() {
+                let part = parts[pk].as_slice();
+                let c = text.colon_space(part);
+                if c == part.len() { continue; }
+                let rest = &part[c + 2..part.len()];
+                let mut e = rest.len();
+                for q in 0..rest.len() {
+                    if rest[q] == 44 || rest[q] == 41 || rest[q] == 32 {
+                        e = q;
+                        break;
+                    }
+                }
+                match type_id(&rest[0..e]) {
+                    Option.Some(t) => {
+                        let mut name = vec.Vec::<u8>.with_capacity(c + 1);
+                        name.push(37);
+                        name.extend_from_slice(&part[0..c]);
+                        names.push(name);
+                        types.push(t);
+                    }
+                    Option.None => {}
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// `remut`: up to 32 tries, each on a drawn body line: on a `store` line (`  store () %p %v`, six
+// tokens or more), when a draw below 2 gives 0, the pointer `%p` becomes a value of the fn typed
+// as the shared twin of `%p`'s mutable type; otherwise a core `tN` with a twin becomes `tM`, M the
+// twin. A try that finds nothing to change goes on to the next; after 32, or without a body line or
+// a pointer type, a `retype` mutant.
+pub fn remut<R: draw.Draw>(r: &mut R, base: &[u8]) -> vec.Vec<u8> {
+    let mut lines = text.split(base, 10);
+    let p = ptr_rows(lines.as_slice());
+    let body = body_lines(lines.as_slice());
+    if body.len() == 0 || p.id.len() == 0 { return retype(r, base); }
+    for _ in 0..32usize {
+        let bi = draw.below(r, body.len());
+        let i = body[bi];
+        let mut toks = text.split(lines[i].as_slice(), 32);
+        let pick = draw.below(r, 2);
+        if pick == 0 && toks.len() >= 6 && text.same(toks[2].as_slice(), "store") {
+            let mut names = vec.Vec::<vec.Vec<u8>>.new();
+            let mut types = vec.Vec::<u64>.new();
+            if !typed_values(lines.as_slice(), i, &mut names, &mut types) { continue; }
+            let mut at = names.len();
+            for k in 0..names.len() {
+                if names[k].as_slice().eq(toks[4].as_slice()) {
+                    at = k;
+                    break;
+                }
+            }
+            if at == names.len() { continue; }
+            let mut st: u64 = 0;
+            match twin(&p, types[at], true) {
+                Option.Some(x) => { st = x; }
+                Option.None => { continue; }
+            }
+            let mut shared = vec.Vec::<usize>.new();
+            for k in 0..types.len() {
+                if types[k] == st { shared.push(k); }
+            }
+            if shared.len() == 0 { continue; }
+            let si = draw.below(r, shared.len());
+            toks[4] = text.dup(names[shared[si]].as_slice());
+        } else {
+            let mut slots = vec.Vec::<usize>.new();
+            let mut twins = vec.Vec::<u64>.new();
+            for j in 0..toks.len() {
+                match type_id(toks[j].as_slice()) {
+                    Option.Some(t) => {
+                        match twin(&p, t, false) {
+                            Option.Some(u) => {
+                                slots.push(j);
+                                twins.push(u);
+                            }
+                            Option.None => {}
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            if slots.len() == 0 { continue; }
+            let si = draw.below(r, slots.len());
+            let j = slots[si];
+            let tok = text.dup(toks[j].as_slice());
+            let cl = text.core_len(tok.as_slice());
+            let mut w = vec.Vec::<u8>.new();
+            w.push(116);
+            bytes.push_u64(&mut w, twins[si]);
+            w.extend_from_slice(&tok[cl..tok.len()]);
+            toks[j] = w;
+        }
+        lines[i] = text.join(toks.as_slice(), 32);
+        return text.join(lines.as_slice(), 10);
+    }
+    return retype(r, base);
+}
