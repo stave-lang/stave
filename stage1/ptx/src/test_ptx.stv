@@ -105,7 +105,7 @@ test fn branches_copy_block_args() {
     let s = t.as_slice();
     debug.assert(has(s, "\t@%p0 bra $L__E0_0;\n"), "an edge with arguments has its own label");
     debug.assert(has(s, "\tbra $L__BB1;\n$L__E0_0:\n"), "the default edge jumps over the edge label");
-    debug.assert(has(s, "$L__E0_0:\n\tmov.b64 %rd5, %rd1;\n\tmov.b64 %rd6, %rd2;\n\tmov.b64 %rd3, %rd5;\n\tmov.b64 %rd4, %rd6;\n$L__BB1:\n") && !has(s, "$L__E0_0:\n\tmov.b64 %rd5, %rd1;\n\tmov.b64 %rd6, %rd2;\n\tmov.b64 %rd3, %rd5;\n\tmov.b64 %rd4, %rd6;\n\tbra"), "the last edge falls through");
+    debug.assert(has(s, "$L__E0_0:\n\tmov.b64 %rd8, %rd1;\n\tmov.b64 %rd9, %rd2;\n\tmov.b64 %rd3, %rd8;\n\tmov.b64 %rd4, %rd9;\n$L__BB1:\n") && !has(s, "$L__E0_0:\n\tmov.b64 %rd8, %rd1;\n\tmov.b64 %rd9, %rd2;\n\tmov.b64 %rd3, %rd8;\n\tmov.b64 %rd4, %rd9;\n\tbra"), "the last edge falls through");
     debug.assert(has(s, "\tsub.u64 "), "the join block");
 }
 
