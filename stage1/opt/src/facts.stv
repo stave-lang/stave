@@ -118,13 +118,15 @@ pub fn op_weight(x: &[u8]) -> u32 {
     return w[r as usize];
 }
 
-// Whether x is the name of an intrinsic of the CPU table. Any other name (the PTX set) is one the
-// `gpu` test rejects.
+// Whether x is the name of an intrinsic of a CPU arch (not PTX). Every PTX row (arch `ptx`)
+// and any unknown name is one the `gpu` test rejects.
 fn cpu_intrinsic(x: &[u8]) -> bool {
     let off = intrinsic_table.INTR_NAME_OFF;
     let names = intrinsic_table.INTR_NAME;
     for r in 0..intrinsic_table.INTR_N {
-        if names[off[r] as usize..off[r + 1] as usize].eq(x) { return true; }
+        if names[off[r] as usize..off[r + 1] as usize].eq(x) {
+            return intrinsic_table.INTR_ARCH[r] != intrinsic_table.ARCH_PTX;
+        }
     }
     return false;
 }

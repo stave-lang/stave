@@ -2072,8 +2072,18 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.a.bind(done)?;
                 self.result_regs(Ret::X0, res)
             }
+            Intr::LinkDynamic => {
+                self.flush_all()?;
+                if !args.is_empty() {
+                    return Err(bad("link_dynamic argument count"));
+                }
+                self.a.mov_imm(X, xr(0), 0)?;
+                self.result_regs(Ret::X0, res)
+            }
             Intr::Cpuid | Intr::Xgetbv => Err(unsupported(format!("intrinsic.{} is x86-64 only", name()))),
-            Intr::CpuBaseline | Intr::Ptx => Err(unsupported(format!("intrinsic.{}", name()))),
+            Intr::CpuBaseline | Intr::DlOpen | Intr::DlSym | Intr::DlError | Intr::Ptx(_) => {
+                Err(unsupported(format!("intrinsic.{}", name())))
+            }
         }
     }
 }

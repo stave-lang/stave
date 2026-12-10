@@ -777,7 +777,7 @@ test fn calls_inst_trait_op_fnval_intrinsic_variant_and_refusals() {
     }
     if copy_d != NONE {
         let n8 = lo.int(8);
-        lo.finish_intrinsic(&x, copy_d, 22, ut, 15, &[lw.opnd(model.O_VALUE, 1), lw.opnd(model.O_VALUE, 2), n8]);
+        lo.finish_intrinsic(&x, copy_d, lw_callx.find_intrinsic(mem.str_bytes("copy_bytes")), ut, 15, &[lw.opnd(model.O_VALUE, 1), lw.opnd(model.O_VALUE, 2), n8]);
         debug.assert(lo.going() && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_UNIT, "copy_bytes emits unit intrinsic");
         lo.pop_value();
     }

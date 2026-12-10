@@ -1,18 +1,22 @@
-// The ELF writer: checks the image, lays it out, resolves every relocation, and writes a static
-// ELF64 `ET_EXEC` (no interpreter, no dynamic section, no libc). The bytes are those of stage0's
-// `stave_obj` for the same image (contracts/obj-input.md).
+// The ELF writer: checks the image, lays it out, resolves every relocation, and writes an ELF64
+// `ET_EXEC`. An image with no needed library makes a static file (no interpreter, no dynamic
+// section, no libc) whose bytes are those of stage0's `stave_obj` for the same image
+// (contracts/obj-input.md); one with needed libraries adds the dynamic part (dynamic.stv).
 //
 // File layout (offsets contiguous; each segment's p_vaddr = p_offset mod page, every segment on
 // its own pages):
-//   PT_LOAD R    ELF header, program headers, .rodata
+//   PT_INTERP    .interp                                  (dynamic only)
+//   PT_LOAD R    ELF header, program headers, [.interp .dynsym .dynstr .rela.dyn], .rodata
 //   PT_LOAD R X  .text = [jump table] [function slots in symbol order] [reserve]
-//   PT_LOAD R W  .data, then .bss (memory only)          (only when either is non-empty)
+//   PT_LOAD R W  [.dynamic .got], .data, then .bss (memory only)   (only when one is non-empty)
+//   PT_DYNAMIC   .dynamic                                 (dynamic only)
 //   PT_GNU_STACK RW
 //   not loaded   .debug_abbrev .debug_info .debug_line .symtab .strtab .shstrtab, section headers
 //
 // Every address and offset is decided once, in `plan`; the contents, the section headers, the
 // symbols, and the program headers read the plan.
 import dwarf;
+import dynamic;
 import image;
 import reloc;
 import stub;
@@ -79,6 +83,19 @@ struct Plan {
     jt_addr: u64,
     stub: u64,
     loaded_end: u64,
+    // the end of the first segment's bytes
+    seg0_end: u64,
+    // a dynamic file: the needed libraries are not empty
+    dy: bool,
+    // the imports, in symbol id order (the order of `.dynsym` and of the GOT)
+    imps: vec.Vec<u32>,
+    names: dynamic.Names,
+    interp: Sec,
+    dynsym: Sec,
+    dynstr: Sec,
+    rela: Sec,
+    dynsec: Sec,
+    got: Sec,
 }
 
 fn align_up(v: u64, a: u64) -> u64 {
@@ -210,12 +227,18 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         } else if k == image.S_DATA {
             has_rw = true;
             data_align = max64(data_align, a);
+        } else if k == image.S_IMPORT {
+            continue;
         } else {
             has_rw = true;
             bss_align = max64(bss_align, a);
         }
     }
-    let nphdr: u64 = if has_rw then 4 else 3;
+    let dy = img.needed_count() > 0;
+    let nphdr: u64 = if dy then 6 else if has_rw then 4 else 3;
+    has_rw = has_rw || dy;
+    let imps = dynamic.imports(img);
+    let names = dynamic.names(img, imps.as_slice());
     let mut addr = col.filled(n, 0u64);
     let mut p = Plan.{
         nphdr: nphdr,
@@ -235,10 +258,27 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         jt_addr: 0,
         stub: 0,
         loaded_end: 0,
+        seg0_end: 0,
+        dy: dy,
+        imps: imps,
+        names: names,
+        interp: no_sec(),
+        dynsym: no_sec(),
+        dynstr: no_sec(),
+        rela: no_sec(),
+        dynsec: no_sec(),
+        got: no_sec(),
     };
+    let nimp = p.imps.len() as u64;
 
-    // Segment 0: headers and .rodata, at the base.
+    // Segment 0: headers, the dynamic tables, and .rodata, at the base.
     let mut off = EHDR + PHDR * nphdr;
+    if dy {
+        p.interp = place(&mut off, base, dynamic.interp(img.machine).len() as u64, 1);
+        p.dynsym = place(&mut off, base, p.names.dynsym.len() as u64, 8);
+        p.dynstr = place(&mut off, base, p.names.dynstr.len() as u64, 1);
+        if nimp > 0 { p.rela = place(&mut off, base, dynamic.RELA_SIZE * nimp, 8); }
+    }
     if has_ro {
         off = align_up(base + off, ro_align) - base;
         if off > MAX_SIZE { return Result.Err(too_large()); }
@@ -254,6 +294,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         p.ro = Sec.{ on: true, offset: start, addr: base + start, size: off - start, alignment: ro_align };
     }
     let seg0_end = off;
+    p.seg0_end = off;
 
     // Segment 1: .text.
     let text_align = max64(falign, 16);
@@ -290,6 +331,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     // Segment 2: .data, then .bss.
     if has_rw {
         let mut al = max64(max64(data_align, bss_align), 1);
+        if dy { al = max64(al, 8); }
         if al > page { al = page; }
         off = align_up(off, al);
         if off > MAX_SIZE { return Result.Err(too_large()); }
@@ -298,7 +340,19 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         let va_al = max64(if data_align != 0 then data_align else bss_align, page);
         let seg_addr = align_up(text_addr + p.text.size, va_al) + seg_off % page;
         let mut a = seg_addr;
+        if dy {
+            let dsize = dynamic.DYN_SIZE * dynamic.dynamic_entries(img.needed_count(), p.imps.len());
+            p.dynsec = Sec.{ on: true, offset: seg_off, addr: a, size: dsize, alignment: 8 };
+            a = a + dsize;
+            if nimp > 0 { p.got = Sec.{ on: true, offset: seg_off + (a - seg_addr), addr: a, size: dynamic.SLOT_SIZE * nimp, alignment: 8 }; }
+            let is = p.imps.as_slice();
+            for k in 0..is.len() {
+                addr.as_mut_slice()[is[k] as usize] = a + dynamic.SLOT_SIZE * (k as u64);
+            }
+            a = a + dynamic.SLOT_SIZE * nimp;
+        }
         if data_align != 0 {
+            let dstart = align_up(a, data_align);
             for i in 0..n {
                 if img.kind(i) != image.S_DATA { continue; }
                 a = align_up(a, img.alignment(i) as u64);
@@ -307,7 +361,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
                 a = a + img.size(i);
                 if a - seg_addr > MAX_SIZE { return Result.Err(too_large()); }
             }
-            p.data = Sec.{ on: true, offset: seg_off, addr: seg_addr, size: a - seg_addr, alignment: data_align };
+            p.data = Sec.{ on: true, offset: seg_off + (dstart - seg_addr), addr: dstart, size: a - dstart, alignment: data_align };
         }
         let filesz = a - seg_addr;
         if seg_off + filesz > MAX_SIZE { return Result.Err(too_large()); }
@@ -335,6 +389,14 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     p.addr = addr;
     p.funcs = funcs;
     return Result.Ok(p);
+}
+
+// A section of size bytes aligned to al at file offset *off of the first segment; moves *off past
+// it.
+fn place(off: &mut u64, base: u64, size: u64, al: u64) -> Sec {
+    let o = align_up(*off, al);
+    *off = o + size;
+    return Sec.{ on: true, offset: o, addr: base + o, size: size, alignment: al };
 }
 
 // The file offset of a loaded address (text, rodata, data; not bss).
@@ -426,6 +488,7 @@ pub fn link(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
     for i in 0..n {
         let k = img.kind(i);
         if k == image.S_UNDEF { return Result.Err(fault_at(img, "undefined symbol ", i)); }
+        if k == image.S_IMPORT && img.needed_count() == 0 { return Result.Err(fault_at(img, "an import without a needed library: ", i)); }
         if k == image.S_BSS {
             if img.size(i) > MAX_SIZE { return Result.Err(too_large()); }
         } else {
@@ -440,6 +503,7 @@ pub fn link(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
         if total > MAX_SIZE { return Result.Err(too_large()); }
     }
     if img.kind(img.entry as usize) != image.S_FUNC { return Result.Err(fault_at(img, "not a function: ", img.entry as usize)); }
+    if img.needed_count() > 0 && img.machine != image.M_X86_64 { return Result.Err(fault("needed libraries: a dynamic file is made for x86_64 only")); }
     let p = plan(img)?;
     let base = img.opts.base_addr;
 
@@ -483,9 +547,21 @@ pub fn link(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
                 }
             }
         }
+        if p.dy { write_dynamic(img, &p, b); }
     }
     write_tail(img, &p, order.as_slice(), &mut out);
     return Result.Ok(out);
+}
+
+// The contents of the dynamic sections (the GOT stays zero until the loader fills it).
+fn write_dynamic(img: &image.Image, p: &Plan, b: &mut [u8]) {
+    let nimp = p.imps.len();
+    copy_at(b, p.interp.offset as usize, dynamic.interp(img.machine).as_slice());
+    copy_at(b, p.dynsym.offset as usize, p.names.dynsym.as_slice());
+    copy_at(b, p.dynstr.offset as usize, p.names.dynstr.as_slice());
+    if nimp > 0 { copy_at(b, p.rela.offset as usize, dynamic.rela(p.got.addr, nimp).as_slice()); }
+    let d = dynamic.dynamic(&p.names, nimp, p.dynstr.addr, p.dynsym.addr, p.rela.addr);
+    copy_at(b, p.dynsec.offset as usize, d.as_slice());
 }
 
 // The part that is not loaded (debug sections, symbols, section headers), then the headers.
@@ -496,6 +572,21 @@ fn write_tail(img: &image.Image, p: &Plan, order: &[u32], out: &mut vec.Vec<u8>)
     let mut ro_idx: u64 = 0;
     let mut data_idx: u64 = 0;
     let mut bss_idx: u64 = 0;
+    let mut dynstr_idx: u64 = 0;
+    if p.dy {
+        let i = p.interp;
+        sh_row(&mut shdrs, [sh_name(&mut shstr, ".interp"), SHT_PROGBITS, SHF_ALLOC, i.addr, i.offset, i.size, 0, 0, 1, 0]);
+        let dynsym_idx = (shdrs.len() / 10) as u64;
+        dynstr_idx = dynsym_idx + 1;
+        let y = p.dynsym;
+        sh_row(&mut shdrs, [sh_name(&mut shstr, ".dynsym"), dynamic.SHT_DYNSYM, SHF_ALLOC, y.addr, y.offset, y.size, dynstr_idx, 1, 8, dynamic.SYM_SIZE]);
+        let s = p.dynstr;
+        sh_row(&mut shdrs, [sh_name(&mut shstr, ".dynstr"), SHT_STRTAB, SHF_ALLOC, s.addr, s.offset, s.size, 0, 0, 1, 0]);
+        if p.rela.on {
+            let r = p.rela;
+            sh_row(&mut shdrs, [sh_name(&mut shstr, ".rela.dyn"), dynamic.SHT_RELA, SHF_ALLOC, r.addr, r.offset, r.size, dynsym_idx, 0, 8, dynamic.RELA_SIZE]);
+        }
+    }
     if p.ro.on {
         ro_idx = (shdrs.len() / 10) as u64;
         let r = p.ro;
@@ -504,6 +595,14 @@ fn write_tail(img: &image.Image, p: &Plan, order: &[u32], out: &mut vec.Vec<u8>)
     let text_idx = (shdrs.len() / 10) as u64;
     let t = p.text;
     sh_row(&mut shdrs, [sh_name(&mut shstr, ".text"), SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, t.addr, t.offset, t.size, 0, 0, t.alignment, 0]);
+    if p.dy {
+        let d = p.dynsec;
+        sh_row(&mut shdrs, [sh_name(&mut shstr, ".dynamic"), dynamic.SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, d.addr, d.offset, d.size, dynstr_idx, 0, 8, dynamic.DYN_SIZE]);
+        if p.got.on {
+            let g = p.got;
+            sh_row(&mut shdrs, [sh_name(&mut shstr, ".got"), SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, g.addr, g.offset, g.size, 0, 0, 8, dynamic.SLOT_SIZE]);
+        }
+    }
     if p.data.on {
         data_idx = (shdrs.len() / 10) as u64;
         let d = p.data;
@@ -535,13 +634,14 @@ fn write_tail(img: &image.Image, p: &Plan, order: &[u32], out: &mut vec.Vec<u8>)
             }
             strtab.push(0);
             let k = img.kind(i);
-            let ty: u8 = if k == image.S_FUNC then 2 else 1;
-            let shndx = if k == image.S_FUNC then text_idx else if k == image.S_RODATA then ro_idx else if k == image.S_DATA then data_idx else bss_idx;
+            let ty: u8 = if k == image.S_FUNC || k == image.S_IMPORT then 2 else 1;
+            // an import is undefined here (`SHN_UNDEF`, value 0)
+            let shndx = if k == image.S_FUNC then text_idx else if k == image.S_RODATA then ro_idx else if k == image.S_DATA then data_idx else if k == image.S_IMPORT then 0 else bss_idx;
             dwarf.push32(&mut syms, so);
             syms.push(0x10 | ty);
             syms.push(0);
             put16(&mut syms, shndx);
-            stub.push64(&mut syms, p.addr.as_slice()[i]);
+            stub.push64(&mut syms, if k == image.S_IMPORT then 0 else p.addr.as_slice()[i]);
             stub.push64(&mut syms, img.size(i));
         }
         let o = align_up(out.len() as u64, 8);
@@ -607,11 +707,18 @@ fn headers(img: &image.Image, p: &Plan, shoff: u64, shnum: u64) -> vec.Vec<u8> {
     put16(&mut h, shnum);
     put16(&mut h, shnum - 1);
     let page = img.opts.page_size;
-    let seg0 = if p.ro.on then p.ro.offset + p.ro.size else EHDR + PHDR * p.nphdr;
-    phdr(&mut h, PT_LOAD, PF_R, 0, img.opts.base_addr, seg0, seg0, page);
+    if p.dy {
+        let i = p.interp;
+        phdr(&mut h, dynamic.PT_INTERP, PF_R, i.offset, i.addr, i.size, i.size, 1);
+    }
+    phdr(&mut h, PT_LOAD, PF_R, 0, img.opts.base_addr, p.seg0_end, p.seg0_end, page);
     let t = p.text;
     phdr(&mut h, PT_LOAD, PF_R | PF_X, t.offset, t.addr, t.size, t.size, page);
     if p.rw { phdr(&mut h, PT_LOAD, PF_R | PF_W, p.rw_off, p.rw_addr, p.rw_filesz, p.rw_memsz, page); }
+    if p.dy {
+        let d = p.dynsec;
+        phdr(&mut h, dynamic.PT_DYNAMIC, PF_R | PF_W, d.offset, d.addr, d.size, d.size, 8);
+    }
     phdr(&mut h, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16);
     return h;
 }

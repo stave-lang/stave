@@ -270,3 +270,64 @@ test fn report_lines_and_counts_are_stage0_s() {
     debug.assert(text.eq_str(conf_run.debug_text(mem.str_bytes("a\"b\\\n\t\x01")).as_bytes(), "\"a\\\"b\\\\\\n\\t\\u{1}\""), "Rust's {:?}");
     debug.assert(text.eq_str(conf_run.debug_text(mem.str_bytes("a\u{200b}b\u{e9}\u{1}\u{a0}\u{301}\u{7f}\u{9f}\u{feff}\u{e000}\u{4e2d}")).as_bytes(), "\"a\\u{200b}b\u{e9}\\u{1}\\u{a0}\\u{301}\\u{7f}\\u{9f}\\u{feff}\\u{e000}\u{4e2d}\""), "Rust's {:?} of non-ASCII: format, space, mark, control, private use escaped; letters kept");
 }
+
+fn verdict_of(o: u8) -> conf_run.Verdict {
+    return conf_run.Verdict.{ o: o, details: vec.Vec::<string.String>.new() };
+}
+
+test fn gpu_directory_classification_and_env() {
+    debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/neg/e1101.stv")) == conf_run.GPU_NEG, "gpu/neg");
+    debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/pos/saxpy")) == conf_run.GPU_POS, "gpu/pos");
+    debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/run/probe_ok")) == conf_run.GPU_RUN, "gpu/run");
+    debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/run-nodev/probe_nodev")) == conf_run.GPU_RUN_NODEV, "gpu/run-nodev");
+    debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("./tests/conformance/gpu//run/sub/a.stv")) == conf_run.GPU_RUN, "dot and double slash");
+    debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/run/bounds_ok.stv")) == conf_run.GPU_NONE, "cpu run/ is not gpu/run");
+    debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/other.stv")) == conf_run.GPU_NONE, "other file under gpu/");
+    debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/run.stv")) == conf_run.GPU_NONE, "gpu/run.stv is not under run/");
+    debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/run/")) == conf_run.GPU_NONE, "directory itself has no case component");
+    let c = conf_spec.Case.{ path: string.String.from_str("probe.stv"), name: string.String.from_str("gpu/run-nodev/probe.stv"), package: false, utf8: true };
+    debug.assert(conf_run.case_gpu_kind(&c) == conf_run.GPU_RUN_NODEV, "falls back to relative case name");
+    let ev_nodev = conf_run.extra_env_for(conf_run.GPU_RUN_NODEV);
+    debug.assert(lines_are(&ev_nodev, &["CUDA_VISIBLE_DEVICES="]), "run-nodev hides CUDA devices");
+    debug.assert(conf_run.extra_env_for(conf_run.GPU_RUN).len() == 0, "gpu/run adds no device-hiding env");
+}
+
+test fn report_gpu_counts_and_summary() {
+    let mut r = conf_run.Report.new();
+    r.count_gpu(conf_run.GPU_NONE);
+    r.count_gpu(conf_run.GPU_NEG);
+    r.count_gpu(conf_run.GPU_NEG);
+    r.count_gpu(conf_run.GPU_POS);
+    r.count_gpu(conf_run.GPU_POS);
+    r.count_gpu(conf_run.GPU_POS);
+    r.count_gpu(conf_run.GPU_RUN);
+    r.count_gpu(conf_run.GPU_RUN_NODEV);
+    r.negative = 2;
+    r.positive = 5;
+    r.passed = 6;
+    r.not_run = 1;
+    let sm = r.summary();
+    let want = "conformance: 2 negative, 5 positive; 6 passed, 0 failed, 0 malformed, 1 not run, 0 not run (stage not implemented)\nconformance gpu: 2 neg, 3 pos, 1 run, 1 run-nodev\n";
+    debug.assert(text.eq_str(sm.as_bytes(), want), "summary with gpu counts");
+    let parsed = conf_run.counts_of(sm.as_bytes()).unwrap();
+    debug.assert(parsed[0] == 2 && parsed[1] == 5 && parsed[2] == 6 && parsed[5] == 1, "counts_of stops at newline");
+}
+
+test fn gpu_run_off_device_never_passes() {
+    let off = conf_run.gate_gpu_run(conf_run.GPU_RUN, false, verdict_of(conf_run.O_PASSED));
+    debug.assert(off.o == conf_run.O_NOT_RUN, "off-device gpu/run is not run, never passed");
+    let mut r = conf_run.Report.new();
+    r.positive = 1;
+    r.count_gpu(conf_run.GPU_RUN);
+    r.push(mem.str_bytes("run/dummy.stv"), off.o, off.details.as_slice());
+    debug.assert(r.passed == 0 && r.not_run == 1 && r.failed == 0 && r.success(), "counted as not run, never passed");
+    debug.assert(text.eq_str(r.out.as_slice(), "not run   run/dummy.stv: GPU device execution not enabled (set STAVE_GPU_RUN=1)\n"), "not-run line");
+    let on = conf_run.gate_gpu_run(conf_run.GPU_RUN, true, verdict_of(conf_run.O_PASSED));
+    debug.assert(on.o == conf_run.O_PASSED, "enabled gpu/run runs normally");
+    let nodev = conf_run.gate_gpu_run(conf_run.GPU_RUN_NODEV, false, verdict_of(conf_run.O_PASSED));
+    debug.assert(nodev.o == conf_run.O_PASSED, "gpu/run-nodev runs off-device");
+    let fail = conf_run.gate_gpu_run(conf_run.GPU_RUN, false, verdict_of(conf_run.O_FAILED));
+    debug.assert(fail.o == conf_run.O_FAILED, "build failures stay failed off-device");
+    let gap = conf_run.gate_gpu_run(conf_run.GPU_RUN, false, verdict_of(conf_run.O_NEEDS));
+    debug.assert(gap.o == conf_run.O_NEEDS, "stage gaps stay needs off-device");
+}

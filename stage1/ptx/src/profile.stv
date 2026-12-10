@@ -1,0 +1,52 @@
+// The target profile: the PTX ISA version, compute capability, and module kind of a GPU module,
+// and the module header they fix.
+//
+// Target `"gpu-sm86"` (`ir.bytes.TARGETS`) serves both kernel modules (`m.main == model.NONE`,
+// PTX ISA 7.1, the lowest version naming `sm_86`) and whole-program modules (`m.main !=
+// model.NONE`, PTX ISA 7.3, needed for `stacksave`).
+import ir.bytes;
+import ir.model;
+import std.mem;
+import std.vec;
+
+pub const KIND_KERNEL: u8 = 0;
+pub const KIND_PROGRAM: u8 = 1;
+
+pub struct Profile {
+    pub kind: u8,
+    pub sm: u32,
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl Copy for Profile {}
+
+// The kind of module m: a program module has `main`, a kernel module does not.
+pub fn kind_of(m: &model.Module) -> u8 {
+    return if m.main == model.NONE then KIND_KERNEL else KIND_PROGRAM;
+}
+
+// The profile of target row t and module kind `kind`, none for a row that is no GPU target or an
+// unknown kind.
+pub fn of_target(t: u32, kind: u8) -> Option<Profile> {
+    if t != bytes.target_row(mem.str_bytes("gpu-sm86")) { return Option.None; }
+    if kind == KIND_KERNEL { return Option.Some(Profile.{ kind: KIND_KERNEL, sm: 86, major: 7, minor: 1 }); }
+    if kind == KIND_PROGRAM { return Option.Some(Profile.{ kind: KIND_PROGRAM, sm: 86, major: 7, minor: 3 }); }
+    return Option.None;
+}
+
+// The profile of module m, none when m's target is no GPU target.
+pub fn of_module(m: &model.Module) -> Option<Profile> {
+    return of_target(m.target, kind_of(m));
+}
+
+// The module header: ISA version, target, 64-bit addresses.
+pub fn header(p: Profile, out: &mut vec.Vec<u8>) {
+    bytes.push_str(out, ".version ");
+    bytes.push_u32(out, p.major);
+    out.push(46);
+    bytes.push_u32(out, p.minor);
+    bytes.push_str(out, "\n.target sm_");
+    bytes.push_u32(out, p.sm);
+    bytes.push_str(out, "\n.address_size 64\n");
+}

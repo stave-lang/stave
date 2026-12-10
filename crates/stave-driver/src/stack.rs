@@ -420,6 +420,10 @@ fn calls_of(m: &Module, f: FuncId, called: &IntrinsicCalls, made: &mut [bool]) -
                         IntrKind::Syscall(_)
                         | IntrKind::Cpuid
                         | IntrKind::Xgetbv
+                        | IntrKind::DlOpen
+                        | IntrKind::DlSym
+                        | IntrKind::DlError
+                        | IntrKind::LinkDynamic
                         | IntrKind::ThreadStartAddr
                         | IntrKind::MainAddr
                         | IntrKind::SignalHandlerAddr
@@ -433,7 +437,7 @@ fn calls_of(m: &Module, f: FuncId, called: &IntrinsicCalls, made: &mut [bool]) -
                         | IntrKind::ThreadClone
                         | IntrKind::Atomic { .. }
                         | IntrKind::StaticAddr
-                        | IntrKind::Ptx,
+                        | IntrKind::Ptx(_),
                     ) => {}
                 },
                 _ => {}

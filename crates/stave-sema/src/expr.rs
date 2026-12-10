@@ -3600,7 +3600,8 @@ impl<'a> Ck<'a> {
             let f = match arch {
                 builtins::IArch::X86 => "x86_64",
                 builtins::IArch::A64 => "aarch64",
-                builtins::IArch::Ptx | builtins::IArch::Both => "ptx",
+                builtins::IArch::Both => "cpu",
+                builtins::IArch::Ptx => "ptx",
             };
             let roles: Vec<(&str, Span)> =
                 self.prog.decl(decl).map(|d| ("callee", d.name_span)).into_iter().collect();

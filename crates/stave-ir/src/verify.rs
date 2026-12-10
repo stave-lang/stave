@@ -1535,13 +1535,14 @@ impl<'a> FnVerifier<'a> {
             Kind::CpuBaseline => {
                 return Err(format!("intrinsic.{name}: lowering replaces it by a constant"));
             }
-            Kind::Ptx => {
-                return Err(format!("intrinsic.{name}: no checked signature (the {:?} set)", kind.arch()));
-            }
             Kind::Syscall(_)
             | Kind::Ccall(_)
             | Kind::Cpuid
             | Kind::Xgetbv
+            | Kind::DlOpen
+            | Kind::DlSym
+            | Kind::DlError
+            | Kind::LinkDynamic
             | Kind::ThreadStartAddr
             | Kind::MainAddr
             | Kind::SignalHandlerAddr
@@ -1554,7 +1555,8 @@ impl<'a> FnVerifier<'a> {
             | Kind::CpuInit
             | Kind::ThreadClone
             | Kind::Atomic { .. }
-            | Kind::CopyBytes => {}
+            | Kind::CopyBytes
+            | Kind::Ptx(_) => {}
         }
         let Some((params, ret)) = kind.sig() else {
             return Err(format!("intrinsic.{name}: no checked signature"));

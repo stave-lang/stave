@@ -25,6 +25,9 @@ pub const S_FUNC: u8 = 1;
 pub const S_RODATA: u8 = 2;
 pub const S_DATA: u8 = 3;
 pub const S_BSS: u8 = 4;
+// A function of a needed shared library: its address is that of its GOT slot, which the dynamic
+// loader fills (`R_X86_64_GLOB_DAT`); code calls it through the slot.
+pub const S_IMPORT: u8 = 5;
 
 // Relocation kinds (reloc.stv: their fields and machines). `R_A64_LDST_LO12 + shift`, shift 0..4,
 // is the load/store imm12 of an access of 2^shift bytes.
@@ -136,6 +139,8 @@ pub struct Image {
     w_col: vec.Vec<u32>,
     file_dir: ragged.Ragged<u8>,
     file_name: ragged.Ragged<u8>,
+    // the shared libraries of `DT_NEEDED`, in order; none: a static image
+    needed: ragged.Ragged<u8>,
     // the symbol defined last: relocations and rows go to it
     open: u32,
 }
@@ -168,6 +173,7 @@ impl Image {
             w_col: vec.Vec::<u32>.new(),
             file_dir: ragged.Ragged::<u8>.new(),
             file_name: ragged.Ragged::<u8>.new(),
+            needed: ragged.Ragged::<u8>.new(),
             open: NONE,
         };
     }
@@ -323,6 +329,23 @@ impl Image {
         return col.ids(self.file_dir.rows() - 1);
     }
 
+    pub fn needed_count(&self) -> usize {
+        return self.needed.rows();
+    }
+
+    pub fn needed(&self, n: usize) -> &[u8] from self {
+        return self.needed.row(n);
+    }
+
+    // Adds a needed shared library (false: already added).
+    pub fn add_needed(&mut self, name: &[u8]) -> bool {
+        for n in 0..self.needed.rows() {
+            if self.needed.row(n).eq(name) { return false; }
+        }
+        self.needed.push_row(name);
+        return true;
+    }
+
     fn define(&mut self, id: u32, k: u8, b: &[u8], size: u64, alignment: u32) -> u8 {
         if (id as usize) >= self.kind.len() { return DEF_UNKNOWN; }
         if self.kind.as_slice()[id as usize] != S_UNDEF { return DEF_TWICE; }
@@ -358,6 +381,11 @@ impl Image {
     pub fn define_bss(&mut self, id: u32, size: u64, alignment: u32) -> u8 {
         let none = [0u8; 0];
         return self.define(id, S_BSS, &none, size, alignment);
+    }
+
+    pub fn define_import(&mut self, id: u32) -> u8 {
+        let none = [0u8; 0];
+        return self.define(id, S_IMPORT, &none, 0, 1);
     }
 
     // A relocation of the symbol defined last (a function or data object; false otherwise).

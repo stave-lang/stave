@@ -1501,7 +1501,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let mut bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
             // stage0's checker reports these: every later pass reads the bodies' error flags
             unsafety.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk);
-            callrules.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk, x86);
+            callrules.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk, callrules.target_arch(target.name.as_bytes()));
             ffi_check.variadic_diags(&mut d, c, &sg, &ds, &nm, &lx, set, &toks, &tree);
             threads.check(&mut d, c, &mut sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, &cp);
             let (mut m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, set);

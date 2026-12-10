@@ -1,31 +1,29 @@
-// The names of `generated.intrinsic_table` outside its rows: the PTX set, whose signatures are
-// not checked and which no back end builds.
+// The intrinsic table (`generated.intrinsic_table`): row lookup and PTX arch queries.
 import generated.intrinsic_table;
+import grammar;
+import std.idx;
 
-// Whether name is in the PTX set: a PTX_NAME row, or a PTX_PREFIX row as prefix and a PTX_SUFFIX
-// row as suffix.
-pub fn is_ptx(name: &[u8]) -> bool {
-    let off = intrinsic_table.PTX_NAME_OFF;
-    let ptx = intrinsic_table.PTX_NAME;
-    for r in 0..off.len() - 1 {
-        if ptx[off[r] as usize..off[r + 1] as usize].eq(name) { return true; }
-    }
-    let po = intrinsic_table.PTX_PREFIX_OFF;
-    let pre = intrinsic_table.PTX_PREFIX;
-    let mut has_pre = false;
-    for r in 0..po.len() - 1 {
-        let p = &pre[po[r] as usize..po[r + 1] as usize];
-        if name.len() >= p.len() && name[0..p.len()].eq(p) {
-            has_pre = true;
-            break;
+// The row index of `name` in `intrinsic_table.INTR_NAME` (sorted by bytes), or `idx.NONE`.
+pub fn row(name: &[u8]) -> u32 {
+    let off = intrinsic_table.INTR_NAME_OFF;
+    let buf = intrinsic_table.INTR_NAME;
+    let mut lo: usize = 0;
+    let mut hi: usize = intrinsic_table.INTR_N;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = grammar.cmp_bytes(&buf[off[mid] as usize..off[mid + 1] as usize], name);
+        if c == 0 { return mid as% u32; }
+        if c < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
     }
-    if !has_pre { return false; }
-    let so = intrinsic_table.PTX_SUFFIX_OFF;
-    let suf = intrinsic_table.PTX_SUFFIX;
-    for r in 0..so.len() - 1 {
-        let s = &suf[so[r] as usize..so[r + 1] as usize];
-        if name.len() >= s.len() && name[name.len() - s.len()..name.len()].eq(s) { return true; }
-    }
-    return false;
+    return idx.NONE;
+}
+
+// Whether `name` is a PTX row of the table (`INTR_ARCH` is `ARCH_PTX`).
+pub fn is_ptx(name: &[u8]) -> bool {
+    let r = row(name);
+    return r != idx.NONE && intrinsic_table.INTR_ARCH[r as usize] == intrinsic_table.ARCH_PTX;
 }

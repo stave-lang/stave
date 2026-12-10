@@ -41,6 +41,7 @@ import tc_facts;
 import tc_gates;
 import tc_rows;
 import unsafety;
+import ir.bytes;
 import ir.generated.intrinsic_table;
 import ir.types;
 import ir.wremove;
@@ -91,10 +92,19 @@ impl Found {
     }
 }
 
-// E0704, E0909, E0106, and the refused fn values (E0807) over every checked body (`x86`: the target's arch); a body with a report gets
-// the error flag.
-pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds, x86: bool) {
-    let f = find(tc, sg, ds, md, fl, nm, t, cut, tree, bk, x86);
+// The `intrinsic_table.ARCH_*` of target name `name` (255 when unknown).
+pub fn target_arch(name: &[u8]) -> u8 {
+    let r = if name.eq(mem.str_bytes("x86_64-linux")) then 0u32 else bytes.target_row(name);
+    if r <= 2 { return intrinsic_table.ARCH_X86; }
+    if r <= 5 { return intrinsic_table.ARCH_A64; }
+    if r == 6 { return intrinsic_table.ARCH_PTX; }
+    return 255;
+}
+
+// E0704, E0909, E0106, and the refused fn values (E0807) over every checked body (`target_arch`:
+// `intrinsic_table.ARCH_*`); a body with a report gets the error flag.
+pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds, target_arch: u8) {
+    let f = find(tc, sg, ds, md, fl, nm, t, cut, tree, bk, target_arch);
     let mut buf = vec.Vec::<u8>.new();
     for i in 0..f.tok.len() {
         let rule = f.rule.as_slice()[i];
@@ -144,7 +154,8 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &d
         d.arg("callee", buf.as_slice());
         buf.clear();
         if rule == R_ARCH {
-            buf.extend_from_slice(mem.str_bytes(if bits == intrinsic_table.ARCH_X86 as u64 then "x86_64" else "aarch64"));
+            let f = if bits == intrinsic_table.ARCH_X86 as u64 then "x86_64" else if bits == intrinsic_table.ARCH_A64 as u64 then "aarch64" else if bits == intrinsic_table.ARCH_BOTH as u64 then "cpu" else "ptx";
+            buf.extend_from_slice(mem.str_bytes(f));
         } else {
             need_names(&mut buf, nm, tree, ds, c, bits);
         }
@@ -157,7 +168,7 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &d
     unsafety.mark(tc, f.unk.as_slice(), tc_facts.B_ERROR_UNK);
 }
 
-fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds, x86: bool) -> Found {
+fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, bk: &bkinds.BKinds, target_arch: u8) -> Found {
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
     let fx = &tc.fx;
     let tab = &sg.cx.tab;
@@ -226,25 +237,26 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
                 at = cg_whole.callee_name(&ix, tok);
             }
             let missing = sg.feats.as_slice()[c as usize] & ~proven;
-            let mut arch: u8 = intrinsic_table.ARCH_BOTH;
+            let mut arch: u8 = 0;
+            let mut arch_ok = true;
             if k == tc_facts.T_FN && sg.sflags.as_slice()[c as usize] & sigs.SF_ABI_INTRINSIC != 0 {
                 let r = lw_callx.find_intrinsic(nm.tab.text(ds.name.as_slice()[c as usize] as usize));
                 if r == NONE {
-                    // a PTX intrinsic or none: not decided here
+                    // unknown intrinsic (E0805): not decided here
                     unk = true;
                     continue;
                 }
                 arch = intrinsic_table.INTR_ARCH[r as usize];
-                if arch == (if x86 then intrinsic_table.ARCH_X86 else intrinsic_table.ARCH_A64) { arch = intrinsic_table.ARCH_BOTH; }
+                arch_ok = arch == target_arch || (arch == intrinsic_table.ARCH_BOTH && (target_arch == intrinsic_table.ARCH_X86 || target_arch == intrinsic_table.ARCH_A64));
             }
             let private = private_owner(ds, c, ds.module.as_slice()[b.d as usize]);
-            if missing == 0 && arch == intrinsic_table.ARCH_BOTH && !is_drop && private == NONE { continue; }
+            if missing == 0 && arch_ok && !is_drop && private == NONE { continue; }
             if at == NONE {
                 unk = true;
                 continue;
             }
             if missing != 0 { out.add(R_NEEDS, at, node, c, missing, b.d); }
-            if arch != intrinsic_table.ARCH_BOTH { out.add(R_ARCH, at, node, c, arch as u64, b.d); }
+            if !arch_ok { out.add(R_ARCH, at, node, c, arch as u64, b.d); }
             if is_drop && k != tc_facts.T_NEXT { out.add(R_DROP, at, node, c, 0, b.d); }
             if private != NONE { out.add(R_PRIVATE, at, node, c, private as u64, b.d); }
         }

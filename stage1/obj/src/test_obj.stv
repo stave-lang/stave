@@ -364,3 +364,217 @@ test fn the_start_stub_and_the_tables() {
     let none = [0u64; 0];
     debug.assert(stub.define_reserve_table(&mut img, r, &none) == image.DEF_OK && img.size(r as usize) == 8, "never empty");
 }
+
+// A dynamic image: the `needed` line (none when empty), `_start` calls `dlerror` through its GOT
+// slot (`call [rip + disp32]`).
+fn dyn_text(machine: &str, needed: &str) -> vec.Vec<u8> {
+    let lines = [
+        "objin 1",
+        machine,
+        "base_addr 4194304",
+        "page_size 4096",
+        "func_align 16",
+        "slack none",
+        "jump_table 0",
+        "text_reserve 0",
+        "debug_info 0",
+        "symtab 1",
+        "cu_name \"main.stv\"",
+        "comp_dir \".\"",
+        needed,
+        "func \"_start\" 16",
+        "hex ff15000000000f0bcccccccccccccccc",
+        "reloc 2 x86_pc32 \"dlerror\" -4",
+        "import \"dlopen\"",
+        "import \"dlsym\"",
+        "import \"dlerror\"",
+        "entry \"_start\"",
+        "end",
+    ];
+    let mut v = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        let w = mem.str_bytes(lines[i]);
+        if w.len() > 0 {
+            v.extend_from_slice(w);
+            v.push(10);
+        }
+    }
+    return v;
+}
+
+// dyn_text with its last `cut` bytes replaced by `rest`.
+fn dyn_tail(cut: usize, rest: &str) -> vec.Vec<u8> {
+    let mut v = dyn_text("machine x86_64", "needed \"libc.so.6\"");
+    v.truncate(v.len() - cut);
+    v.extend_from_slice(mem.str_bytes(rest));
+    return v;
+}
+
+test fn a_dynamic_text_reads_back_to_itself() {
+    let src = dyn_text("machine x86_64", "needed \"libc.so.6\"");
+    match objin.read(src.as_slice()) {
+        Result.Ok(img) => {
+            debug.assert(img.needed_count() == 1 && img.needed(0).eq(mem.str_bytes("libc.so.6")), "needed");
+            debug.assert(img.kind(1) == image.S_IMPORT && img.kind(3) == image.S_IMPORT && img.reloc_sym(0) == 3, "imports");
+            debug.assert(objin.write(&img).as_slice().eq(src.as_slice()), "the one spelling");
+        }
+        Result.Err(_) => { debug.assert(false, "the dynamic text is read"); }
+    }
+}
+
+test fn malformed_dynamic_records_are_refused() {
+    let x = "machine x86_64";
+    refused(dyn_text(x, "needed \"libc.so.6\"\nneeded \"libc.so.6\"").as_slice(), 14, "a repeated needed");
+    refused(dyn_text(x, "needed \"\"").as_slice(), 13, "an empty needed name");
+    refused(dyn_text(x, "needed \"a\\x00b\"").as_slice(), 13, "a 0 byte in a needed name");
+    refused(dyn_text(x, "needed libc.so.6").as_slice(), 13, "an unquoted needed name");
+    refused(dyn_text(x, "needed \"libc.so.6\"\nfile \"a\" \"b\"").as_slice(), 14, "a file after a needed");
+    refused(dyn_text(x, "needed \"libc.so.6\" 1").as_slice(), 13, "a needed field too many");
+    // the last 19 bytes are the `entry` and `end` lines, the 17 before them `import "dlerror"`
+    refused(dyn_tail(19, "needed \"libm.so.6\"\nentry \"_start\"\nend\n").as_slice(), 20, "a needed after a symbol");
+    refused(dyn_tail(36, "import \"dlerror\" 8\nentry \"_start\"\nend\n").as_slice(), 19, "an import takes no size");
+    refused(dyn_tail(36, "import \"dlerror\"\nhex 00\nentry \"_start\"\nend\n").as_slice(), 20, "hex in an import");
+    refused(dyn_tail(36, "import \"dlerror\"\nreloc 0 abs64 \"dlsym\" 0\nentry \"_start\"\nend\n").as_slice(), 20, "a reloc in an import");
+    refused(dyn_tail(36, "import \"dlerror\"\nimport \"\"\nentry \"_start\"\nend\n").as_slice(), 20, "an empty import name");
+}
+
+test fn the_link_refuses_imports_it_cannot_load() {
+    let none = dyn_text("machine x86_64", "");
+    let arm = dyn_text("machine aarch64", "needed \"libc.so.6\"");
+    let srcs = [none, arm];
+    for i in 0..srcs.len() {
+        match objin.read(srcs[i].as_slice()) {
+            Result.Ok(img) => {
+                match elf.link(&img) {
+                    Result.Ok(_) => { debug.assert(false, "the link refuses"); }
+                    Result.Err(_) => {}
+                }
+            }
+            Result.Err(_) => { debug.assert(false, "the text is read"); }
+        }
+    }
+}
+
+// Layout: 6 program headers end at 400; .interp 28 at 400, .dynsym 4 x 24 at 432, .dynstr 32 at
+// 528, .rela.dyn 3 x 24 at 560; .text at file 640 and 0x401280; .dynamic 9 x 16 at file 656 and
+// 0x402290, the GOT at 0x402320.
+test fn a_dynamic_image_links() {
+    let src = dyn_text("machine x86_64", "needed \"libc.so.6\"");
+    let img = match objin.read(src.as_slice()) {
+        Result.Ok(x) => x,
+        Result.Err(_) => image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64)),
+    };
+    debug.assert(img.machine == image.M_X86_64, "read");
+    match elf.link(&img) {
+        Result.Ok(b) => {
+            let e = b.as_slice();
+            debug.assert(e[16] == 2 && e[56] == 6 && rd64(e, 24) == 0x40_1280, "ET_EXEC, 6 program headers, entry");
+            debug.assert(reloc.rd32(e, 64) == 3 && rd64(e, 72) == 400 && rd64(e, 80) == 0x40_0190 && rd64(e, 96) == 28, "PT_INTERP first");
+            debug.assert(e[400] == 47 && e[426] == 50 && e[427] == 0, "the interpreter path");
+            debug.assert(reloc.rd32(e, 120) == 1 && rd64(e, 152) == 632, "the first PT_LOAD holds the tables");
+            debug.assert(reloc.rd32(e, 232) == 1 && rd64(e, 240) == 656 && rd64(e, 248) == 0x40_2290 && rd64(e, 264) == 168, "the writable PT_LOAD");
+            debug.assert(reloc.rd32(e, 288) == 2 && rd64(e, 296) == 656 && rd64(e, 320) == 144, "PT_DYNAMIC");
+            debug.assert(reloc.rd32(e, 344) == 0x6474_e551, "PT_GNU_STACK last");
+            let tags = [1u64, 1, 5, 0x40_0210, 6, 0x40_01b0, 10, 32, 11, 24, 7, 0x40_0230, 8, 72, 9, 24, 0, 0];
+            for k in 0..tags.len() {
+                debug.assert(rd64(e, 656 + 8 * k) == tags[k], ".dynamic entries");
+            }
+            debug.assert(e[529] == 108 && e[539] == 100 && e[552] == 100, ".dynstr: libc.so.6, then the imports");
+            debug.assert(reloc.rd32(e, 456) == 11 && e[460] == 0x12 && reloc.rd32(e, 504) == 24, ".dynsym: dlopen, dlerror");
+            for k in 0..3usize {
+                debug.assert(rd64(e, 560 + 24 * k) == 0x40_2320 + 8 * (k as u64), "a GLOB_DAT per GOT slot");
+                debug.assert(rd64(e, 568 + 24 * k) == ((((k as u64) + 1) << 32) | 6), "R_X86_64_GLOB_DAT of symbol k + 1");
+            }
+            debug.assert(e[640] == 0xff && e[641] == 0x15 && reloc.rd32(e, 642) == 0x10aa, "call [rip + GOT(dlerror)]");
+            debug.assert(b.len() > 824 && rd64(e, 800) == 0 && rd64(e, 816) == 0, "the GOT is zero in the file");
+        }
+        Result.Err(_) => { debug.assert(false, "the dynamic image links"); }
+    }
+}
+
+// Two needed libraries: .dynstr 42 at 528, .rela.dyn at 576; .dynamic 10 x 16 at file 672.
+test fn each_needed_library_has_its_dt_needed_in_order() {
+    let src = dyn_text("machine x86_64", "needed \"libc.so.6\"\nneeded \"libm.so.6\"");
+    let img = match objin.read(src.as_slice()) {
+        Result.Ok(x) => x,
+        Result.Err(_) => image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64)),
+    };
+    debug.assert(img.needed_count() == 2 && img.needed(1).eq(mem.str_bytes("libm.so.6")), "read");
+    match elf.link(&img) {
+        Result.Ok(b) => {
+            let e = b.as_slice();
+            let tags = [1u64, 1, 1, 11, 5, 0x40_0210, 6, 0x40_01b0, 10, 42, 11, 24, 7, 0x40_0240, 8, 72, 9, 24, 0, 0];
+            for k in 0..tags.len() {
+                debug.assert(rd64(e, 672 + 8 * k) == tags[k], ".dynamic entries");
+            }
+            debug.assert(e[539] == 108 && e[542] == 109 && e[549] == 100, ".dynstr: libc.so.6, libm.so.6, dlopen");
+            debug.assert(reloc.rd32(e, 456) == 21 && rd64(e, 576) == 0x40_22a0 + 160, ".dynsym and .rela.dyn after both names");
+        }
+        Result.Err(_) => { debug.assert(false, "the image links"); }
+    }
+}
+
+test fn debug_dynamic_image_resolves_all_three_got_slots_without_jump_table() {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    debug.assert(img.add_needed(mem.str_bytes("libc.so.6")), "needed added");
+    let f = img.declare(mem.str_bytes("app.main"));
+    let s_open = img.declare(mem.str_bytes("dlopen"));
+    let s_sym = img.declare(mem.str_bytes("dlsym"));
+    let s_err = img.declare(mem.str_bytes("dlerror"));
+    let st = img.declare(mem.str_bytes("_start"));
+    // Three consecutive `call [rip + slot]` (`ff 15 disp32`), then `ret` (`c3`).
+    let code = [0xffu8, 0x15, 0, 0, 0, 0, 0xff, 0x15, 0, 0, 0, 0, 0xff, 0x15, 0, 0, 0, 0, 0xc3];
+    debug.assert(img.define_func(f, &code) == image.DEF_OK, "define app.main");
+    debug.assert(img.add_reloc(2, image.R_X86_PC32, s_open, -4), "reloc dlopen");
+    debug.assert(img.add_reloc(8, image.R_X86_PC32, s_sym, -4), "reloc dlsym");
+    debug.assert(img.add_reloc(14, image.R_X86_PC32, s_err, -4), "reloc dlerror");
+    debug.assert(img.define_import(s_open) == image.DEF_OK, "import dlopen");
+    debug.assert(img.define_import(s_sym) == image.DEF_OK, "import dlsym");
+    debug.assert(img.define_import(s_err) == image.DEF_OK, "import dlerror");
+    let start_code = [0x31u8, 0xff, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05];
+    debug.assert(img.define_func(st, &start_code) == image.DEF_OK, "define _start");
+    debug.assert(img.set_entry(st), "set entry");
+    match elf.link(&img) {
+        Result.Ok(b) => {
+            let e = b.as_slice();
+            debug.assert(e[16] == 2 && e[56] == 6, "dynamic ET_EXEC with 6 phdrs");
+            // Text phdr is phdr[2] (after PT_INTERP, PT_LOAD[0]); its p_offset and p_vaddr give app.main's slot.
+            let text_off = rd64(e, 64 + 2 * 56 + 8);
+            let text_va = rd64(e, 64 + 2 * 56 + 16);
+            // Jump table holds 2 stubs (app.main, _start) * 8 = 16 bytes; app.main follows at 16-byte align.
+            let fn_off = (text_off + 16) as usize;
+            let fn_va = text_va + 16;
+            debug.assert(e[fn_off] == 0xff && e[fn_off + 1] == 0x15, "call_got opcode preserved");
+            let t0 = fn_va + 6 + (reloc.rd32(e, fn_off + 2) as u64);
+            let t1 = fn_va + 12 + (reloc.rd32(e, fn_off + 8) as u64);
+            let t2 = fn_va + 18 + (reloc.rd32(e, fn_off + 14) as u64);
+            debug.assert(t1 == t0 + 8 && t2 == t0 + 16, "imports resolve to consecutive 8-byte GOT slots, not jump stubs");
+            // RW segment is phdr[3]: .dynamic (9 * 16 = 144 bytes) then 3 GOT slots.
+            let rw_off = rd64(e, 64 + 3 * 56 + 8);
+            let rw_va = rd64(e, 64 + 3 * 56 + 16);
+            let got_va = rw_va + 144;
+            let got_off = (rw_off + 144) as usize;
+            debug.assert(t0 == got_va, "first call targets GOT slot 0");
+            debug.assert(rd64(e, got_off) == 0 && rd64(e, got_off + 8) == 0 && rd64(e, got_off + 16) == 0, "GOT slots zero in file");
+        }
+        Result.Err(_) => { debug.assert(false, "debug dynamic image links"); }
+    }
+}
+
+test fn needed_without_imports_links_with_no_got_or_rela() {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    debug.assert(img.add_needed(mem.str_bytes("libc.so.6")), "needed added");
+    let st = img.declare(mem.str_bytes("_start"));
+    let start_code = [0x31u8, 0xff, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05];
+    debug.assert(img.define_func(st, &start_code) == image.DEF_OK, "define _start");
+    debug.assert(img.set_entry(st), "set entry");
+    match elf.link(&img) {
+        Result.Ok(b) => {
+            let e = b.as_slice();
+            debug.assert(e[16] == 2 && e[56] == 6, "6 program headers");
+            // PT_DYNAMIC is phdr[4]: p_filesz == 6 entries * 16 bytes = 96.
+            debug.assert(rd64(e, 64 + 4 * 56 + 32) == 96, "6 .dynamic entries without DT_RELA*");
+        }
+        Result.Err(_) => { debug.assert(false, "needed-only dynamic image links"); }
+    }
+}

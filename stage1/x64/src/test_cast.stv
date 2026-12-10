@@ -652,12 +652,26 @@ test fn cast_and_intrinsic_error_arms() {
         "  %1 = cast t2 %0",
         "  ret %1",
         "}",
+        "fn @13 t.dl_intr(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.dl_open t3 %0 %0",
+        "  ret %1",
+        "}",
+        "fn @14 t.link_dyn() -> t3 {",
+        "b0():",
+        "  %0 = intrinsic.link_dynamic t3",
+        "  ret %0",
+        "}",
     ];
     let ld = open_ir(false, &lines);
     debug.assert(compile_err(&ld, 1, cg.FK_UNSUPPORTED, "needs software rounding"), "runtime f16 target unsupported");
     debug.assert(compile_err(&ld, 2, cg.FK_UNSUPPORTED, "cast Bool -> Bool"), "bool -> bool wrap cast unsupported");
     debug.assert(compile_err(&ld, 3, cg.FK_UNSUPPORTED, "set_thread_block on x86-64"), "a64 intrinsic unsupported");
-    debug.assert(compile_err(&ld, 4, cg.FK_UNSUPPORTED, "(PTX intrinsic) on x86-64"), "ptx intrinsic unsupported");
+    debug.assert(compile_err(&ld, 4, cg.FK_UNSUPPORTED, "fence_sc_gpu on x86-64"), "ptx intrinsic unsupported");
+    debug.assert(compile_err(&ld, 13, cg.FK_UNSUPPORTED, "dl_open on x86-64"), "dl_open unsupported in static backend");
+    let c14 = compile_ok(&ld, 14, false);
+    let xor_eax_pat: [u8; 2] = [0x31, 0xc0];
+    debug.assert(has_bytes(c14.code.code.as_slice(), &xor_eax_pat), "link_dynamic lowers to xor eax, eax");
     debug.assert(compile_err(&ld, 7, cg.FK_MALFORMED, "without `std.slice.copy_raw`"), "missing copy_raw malformed");
     debug.assert(compile_err(&ld, 8, cg.FK_UNSUPPORTED, "cpu_baseline on x86-64"), "cpu_baseline unsupported");
     debug.assert(compile_err(&ld, 9, cg.FK_UNSUPPORTED, "cast Float(B16) -> Bool"), "bf16 -> bool format parity");
@@ -882,4 +896,99 @@ test fn identity_casts_and_release_kmask_vclean() {
     debug.assert(test_release.count_subslice(c9_rel.code.code.as_slice(), &vz) == 1, "release 512-bit kmask_load emits vzeroupper when !ywide");
     debug.assert(test_release.count_subslice(c10_rel.code.code.as_slice(), &vz) == 1, "release 512-bit kmask_store emits vzeroupper when !ywide");
     debug.assert(test_release.count_subslice(c11_rel.code.code.as_slice(), &vz) == 0, "release ywide fn omits per-op vzeroupper on 512-bit kmask load/store");
+}
+
+test fn dynamic_and_static_loader_and_thread_intrinsics() {
+    let lines = [
+        "type t0 int u size",
+        "type t1 int s 32",
+        "main @0",
+        "fn @0 t.main() -> t1 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.open(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = intrinsic.dl_open t0 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 t.sym(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = intrinsic.dl_sym t0 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @3 t.err() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.dl_error t0",
+        "  ret %0",
+        "}",
+        "fn @4 t.dyn() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.link_dynamic t0",
+        "  ret %0",
+        "}",
+        "fn @5 t.tb() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.thread_block t0",
+        "  ret %0",
+        "}",
+        "fn @6 runtime.panic.requires_failed() known altstack {",
+        "b0():",
+        "  ret",
+        "}",
+        "fn @7 t.all_live(t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = intrinsic.dl_open t0 %0 %1",
+        "  %4 = intrinsic.dl_sym t0 %3 %2",
+        "  %5 = intrinsic.dl_error t0",
+        "  %6 = intrinsic.link_dynamic t0",
+        "  %7 = intrinsic.thread_block t0",
+        "  %8 = add.wrap t0 %4 %5",
+        "  %9 = add.wrap t0 %8 %6",
+        "  %10 = add.wrap t0 %9 %7",
+        "  ret %10",
+        "}",
+    ];
+    let ld = open_ir(true, &lines);
+    let xor_eax: [u8; 2] = [0x31, 0xc0];
+    let mov_eax_1: [u8; 5] = [0xb8, 0x01, 0x00, 0x00, 0x00];
+    let call_got_pat: [u8; 4] = [0x31, 0xc0, 0xff, 0x15];
+    let fs0_pat: [u8; 9] = [0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    let gs0_pat: [u8; 9] = [0x65, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0];
+    let alt_fs0: [u8; 9] = [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+    let alt_gs0: [u8; 9] = [0x65, 0x4c, 0x8b, 0x1c, 0x25, 0, 0, 0, 0];
+
+    debug.assert(compile_err(&ld, 1, cg.FK_UNSUPPORTED, "dl_open on x86-64"), "static dl_open unsupported");
+    for rel_i in 0..2usize {
+        let rel = rel_i == 1;
+        let s2 = compile_ok(&ld, 2, rel);
+        let s3 = compile_ok(&ld, 3, rel);
+        let s4 = compile_ok(&ld, 4, rel);
+        let s5 = compile_ok(&ld, 5, rel);
+        let s6 = compile_ok(&ld, 6, rel);
+        debug.assert(has_bytes(s2.code.code.as_slice(), &xor_eax) && s2.code.relocs.len() == 0, "static dl_sym zeroes eax with no relocs");
+        debug.assert(has_bytes(s3.code.code.as_slice(), &xor_eax) && s3.code.relocs.len() == 0, "static dl_error zeroes eax with no relocs");
+        debug.assert(has_bytes(s4.code.code.as_slice(), &xor_eax), "static link_dynamic zeroes eax");
+        debug.assert(has_bytes(s5.code.code.as_slice(), &fs0_pat) && !has_bytes(s5.code.code.as_slice(), &gs0_pat), "static thread_block uses fs:[0]");
+        debug.assert(has_bytes(s6.code.code.as_slice(), &alt_fs0) && !has_bytes(s6.code.code.as_slice(), &alt_gs0), "static altstack uses fs:[0]");
+
+        let mut dyn_cx = roles.ctx(&ld.m, rel, features.baseline(ld.m.target));
+        dyn_cx.dl_open_sym = 100;
+        dyn_cx.dl_sym_sym = 101;
+        dyn_cx.dl_error_sym = 102;
+        let d1 = func.compile(&ld.m, &dyn_cx, 1).unwrap();
+        let d2 = func.compile(&ld.m, &dyn_cx, 2).unwrap();
+        let d3 = func.compile(&ld.m, &dyn_cx, 3).unwrap();
+        let d4 = func.compile(&ld.m, &dyn_cx, 4).unwrap();
+        let d5 = func.compile(&ld.m, &dyn_cx, 5).unwrap();
+        let d6 = func.compile(&ld.m, &dyn_cx, 6).unwrap();
+        let d7 = func.compile(&ld.m, &dyn_cx, 7).unwrap();
+        debug.assert(has_bytes(d1.code.code.as_slice(), &call_got_pat) && d1.code.relocs.len() == 1 && d1.code.relocs[0].sym == 100 && d1.code.relocs[0].addend == -4, "dynamic dl_open calls GOT slot");
+        debug.assert(has_bytes(d2.code.code.as_slice(), &call_got_pat) && d2.code.relocs.len() == 1 && d2.code.relocs[0].sym == 101 && d2.code.relocs[0].addend == -4, "dynamic dl_sym calls GOT slot");
+        debug.assert(has_bytes(d3.code.code.as_slice(), &call_got_pat) && d3.code.relocs.len() == 1 && d3.code.relocs[0].sym == 102 && d3.code.relocs[0].addend == -4, "dynamic dl_error calls GOT slot");
+        debug.assert(has_bytes(d4.code.code.as_slice(), &mov_eax_1) && !has_bytes(d4.code.code.as_slice(), &xor_eax), "dynamic link_dynamic emits mov eax, 1");
+        debug.assert(has_bytes(d5.code.code.as_slice(), &gs0_pat) && !has_bytes(d5.code.code.as_slice(), &fs0_pat), "dynamic thread_block uses gs:[0]");
+        debug.assert(has_bytes(d6.code.code.as_slice(), &alt_gs0) && !has_bytes(d6.code.code.as_slice(), &alt_fs0), "dynamic altstack uses gs:[0]");
+        debug.assert(d7.code.relocs.len() == 3 && d7.code.relocs[0].sym == 100 && d7.code.relocs[1].sym == 101 && d7.code.relocs[2].sym == 102, "all three loader calls preserve live values");
+    }
 }

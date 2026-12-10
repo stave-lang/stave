@@ -1,0 +1,30 @@
+objin 1
+machine x86_64
+base_addr 4194304
+page_size 4096
+func_align 16
+slack none
+jump_table 0
+text_reserve 0
+debug_info 0
+symtab 1
+cu_name "main.stv"
+comp_dir "."
+needed "libc.so.6"
+needed "libm.so.6"
+rodata "s.libc" 10 1
+hex 6c6962632e736f2e3600
+rodata "s.getpid" 7 1
+hex 67657470696400
+func "_start" 77
+hex 31ed4883e4f0488d3d00000000be02000000ff15000000004885c074244889c7488d3500000000ff15000000004885c0740fffd085c07e0931ffb8e70000000f
+hex 05bf01000000b8e70000000f05
+reloc 9 x86_pc32 "s.libc" -4
+reloc 20 x86_pc32 "dlopen" -4
+reloc 35 x86_pc32 "s.getpid" -4
+reloc 41 x86_pc32 "dlsym" -4
+import "dlopen"
+import "dlsym"
+import "dlerror"
+entry "_start"
+end

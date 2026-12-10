@@ -604,6 +604,10 @@ fn intrinsic(prog: &Program, d: DeclId) -> Option<(Effects, OpKind)> {
             Kind::Ccall(_)
             | Kind::Cpuid
             | Kind::Xgetbv
+            | Kind::DlOpen
+            | Kind::DlSym
+            | Kind::DlError
+            | Kind::LinkDynamic
             | Kind::ThreadStartAddr
             | Kind::MainAddr
             | Kind::SignalHandlerAddr
@@ -616,7 +620,7 @@ fn intrinsic(prog: &Program, d: DeclId) -> Option<(Effects, OpKind)> {
             | Kind::Atomic { .. }
             | Kind::CopyBytes
             | Kind::StaticAddr
-            | Kind::Ptx,
+            | Kind::Ptx(_),
         ) => (Effects::NONE, OpKind::Unseen),
     })
 }

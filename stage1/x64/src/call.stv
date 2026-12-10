@@ -272,6 +272,7 @@ impl cg.Cg {
         if self.rel && !ymm_arg { self.vclean()?; }
         match callee {
             cg.Callee.Sym(s) => { self.a.call_sym(s); }
+            cg.Callee.Got(s) => { self.a.call_got(s); }
             cg.Callee.Val(o) => {
                 self.copy_to_g(o, cg.S0)?;
                 cg.ck(self.a.call_rm(asm.Rm.R(cg.S0)))?;

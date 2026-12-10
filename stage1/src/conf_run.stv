@@ -35,6 +35,7 @@ import loops_cmd;
 import run_cmd;
 import text;
 import ir.bytes;
+import std.env;
 import std.io;
 import std.mem;
 import std.process;
@@ -50,6 +51,13 @@ pub const O_NOT_RUN: u8 = 3;
 // lines under it
 pub const O_NEEDS: u8 = 4;
 
+// GPU conformance directory classification (`tests/conformance/gpu/{neg,pos,run,run-nodev}/`).
+pub const GPU_NONE: u8 = 0;
+pub const GPU_NEG: u8 = 1;
+pub const GPU_POS: u8 = 2;
+pub const GPU_RUN: u8 = 3;
+pub const GPU_RUN_NODEV: u8 = 4;
+
 // The report: result lines in run order and the counts of the `conformance:` line.
 pub struct Report {
     pub out: vec.Vec<u8>,
@@ -60,11 +68,23 @@ pub struct Report {
     pub malformed: u32,
     pub not_run: u32,
     pub gaps: u32,
+    pub gpu_neg: u32,
+    pub gpu_pos: u32,
+    pub gpu_run: u32,
+    pub gpu_run_nodev: u32,
 }
 
 impl Report {
     pub fn new() -> Report {
-        return Report.{ out: vec.Vec::<u8>.new(), negative: 0, positive: 0, passed: 0, failed: 0, malformed: 0, not_run: 0, gaps: 0 };
+        return Report.{ out: vec.Vec::<u8>.new(), negative: 0, positive: 0, passed: 0, failed: 0, malformed: 0, not_run: 0, gaps: 0, gpu_neg: 0, gpu_pos: 0, gpu_run: 0, gpu_run_nodev: 0 };
+    }
+
+    // Records a well-formed test's GPU directory class in the summary counts.
+    pub fn count_gpu(&mut self, kind: u8) {
+        if kind == GPU_NEG { self.gpu_neg = self.gpu_neg + 1; }
+        if kind == GPU_POS { self.gpu_pos = self.gpu_pos + 1; }
+        if kind == GPU_RUN { self.gpu_run = self.gpu_run + 1; }
+        if kind == GPU_RUN_NODEV { self.gpu_run_nodev = self.gpu_run_nodev + 1; }
     }
 
     // The result o of the test shown as name, with its detail lines.
@@ -100,7 +120,10 @@ impl Report {
 
     pub fn summary(&self) -> string.String {
         let (ng, ps, p, f, m, nr, ns) = (self.negative, self.positive, self.passed, self.failed, self.malformed, self.not_run, self.gaps);
-        return f"conformance: {ng} negative, {ps} positive; {p} passed, {f} failed, {m} malformed, {nr} not run, {ns} not run (stage not implemented)\n";
+        let base = f"conformance: {ng} negative, {ps} positive; {p} passed, {f} failed, {m} malformed, {nr} not run, {ns} not run (stage not implemented)\n";
+        let (gn, gp, gr, gd) = (self.gpu_neg, self.gpu_pos, self.gpu_run, self.gpu_run_nodev);
+        if gn == 0 && gp == 0 && gr == 0 && gd == 0 { return base; }
+        return f"{base}conformance gpu: {gn} neg, {gp} pos, {gr} run, {gd} run-nodev\n";
     }
 
     // No test failed or is malformed.
@@ -118,6 +141,80 @@ fn verdict(o: u8, d: string.String) -> Verdict {
     let mut v = vec.Vec::<string.String>.new();
     v.push(d);
     return Verdict.{ o: o, details: v };
+}
+
+// Classifies a path or relative test name by its GPU conformance subdirectory (`gpu/neg/`,
+// `gpu/pos/`, `gpu/run/`, `gpu/run-nodev/`), or `GPU_NONE` elsewhere.
+pub fn gpu_dir_kind(path: &[u8]) -> u8 {
+    let mut prev_gpu = false;
+    let mut i: usize = 0;
+    while i < path.len() {
+        while i < path.len() && path[i] == 47 { i = i + 1; }
+        let start = i;
+        while i < path.len() && path[i] != 47 { i = i + 1; }
+        if start == i { break; }
+        let seg = &path[start..i];
+        if text.eq_str(seg, ".") { continue; }
+        let mut has_next = false;
+        let mut j = i;
+        while j < path.len() {
+            if path[j] != 47 {
+                has_next = true;
+                break;
+            }
+            j = j + 1;
+        }
+        if prev_gpu && has_next {
+            if text.eq_str(seg, "neg") { return GPU_NEG; }
+            if text.eq_str(seg, "pos") { return GPU_POS; }
+            if text.eq_str(seg, "run") { return GPU_RUN; }
+            if text.eq_str(seg, "run-nodev") { return GPU_RUN_NODEV; }
+        }
+        prev_gpu = text.eq_str(seg, "gpu");
+    }
+    return GPU_NONE;
+}
+
+// GPU directory kind of test case `c` (checking `path`, then `name`).
+pub fn case_gpu_kind(c: &conf_spec.Case) -> u8 {
+    let k = gpu_dir_kind(c.path.as_bytes());
+    if k != GPU_NONE { return k; }
+    return gpu_dir_kind(c.name.as_bytes());
+}
+
+// Whether GPU device execution (`gpu/run/`) is explicitly enabled: `STAVE_GPU_RUN=1` and
+// `CUDA_VISIBLE_DEVICES` not empty.
+pub fn gpu_run_enabled() -> bool {
+    match env.var("STAVE_GPU_RUN") {
+        Option.Some(v) => {
+            if !text.eq_str(v.as_bytes(), "1") { return false; }
+        }
+        Option.None => { return false; }
+    }
+    match env.var("CUDA_VISIBLE_DEVICES") {
+        Option.Some(d) => {
+            if d.len() == 0 { return false; }
+        }
+        Option.None => {}
+    }
+    return true;
+}
+
+// Off-device `gpu/run/` gate: a built positive test in `gpu/run/` is `not run` (never passed)
+// unless GPU execution is enabled.
+pub fn gate_gpu_run(gpu_kind: u8, gpu_enabled: bool, v: Verdict) -> Verdict {
+    if v.o != O_PASSED { return v; }
+    if gpu_kind == GPU_RUN && !gpu_enabled {
+        return verdict(O_NOT_RUN, string.String.from_str("GPU device execution not enabled (set STAVE_GPU_RUN=1)"));
+    }
+    return v;
+}
+
+// Environment overrides for running a test of `gpu_kind` (`run-nodev/` hides CUDA devices).
+pub fn extra_env_for(gpu_kind: u8) -> vec.Vec<string.String> {
+    let mut extra = vec.Vec::<string.String>.new();
+    if gpu_kind == GPU_RUN_NODEV { extra.push(string.String.from_str("CUDA_VISIBLE_DEVICES=")); }
+    return extra;
 }
 
 // Whether the test or `test fn` named name is selected by `--filter` (`--exact`: equal to it).
@@ -463,9 +560,10 @@ fn judge_run(c: &conf_spec.Case, ts: &conf_spec.Spec, elf: &[u8], limit_ms: u64)
     }
     let argv0 = text.string_of(safe.as_slice());
     let none = vec.Vec::<string.String>.new();
+    let extra_env = extra_env_for(case_gpu_kind(c));
     let base = c.base_dir();
     let mut ran: Option<process.Ran> = Option.None;
-    match process.run_image(argv0.as_str(), elf, none.as_slice(), base.as_str(), true, limit_ms) {
+    match process.run_image_env(argv0.as_str(), elf, none.as_slice(), base.as_str(), extra_env.as_slice(), true, limit_ms) {
         Result.Ok(x) => { ran = Option.Some(x); }
         Result.Err(e) => {
             let m = fmt_cmd.os_message(e);
@@ -555,7 +653,9 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) 
     let obs = pick(&res.observed, &[0u8][0..0], P_ALL);
     if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
     let v = judge_build(ts, res.code, status, &obs);
-    if v.o != O_PASSED || ts.negative() || ts.check_only || ts.parse_only || !ts.is_run() { return v; }
+    if v.o != O_PASSED || ts.negative() || ts.check_only || ts.parse_only { return v; }
+    let gated = gate_gpu_run(case_gpu_kind(c), gpu_run_enabled(), v);
+    if gated.o != O_PASSED || !ts.is_run() { return gated; }
     if !run_cmd.runnable(&target) {
         let tn = target.name.as_str();
         return verdict(O_NOT_RUN, f"E1001: target {tn} is not runnable on this host (binary built; pass --runner to run it)");
@@ -568,6 +668,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) 
 // the result lines of a run name its target when the test or `--target` names one.
 pub fn run_case(c: &conf_spec.Case, ts: &conf_spec.Spec, cli_target: &str, limit_ms: u64, rep: &mut Report) {
     if ts.negative() { rep.negative = rep.negative + 1; } else { rep.positive = rep.positive + 1; }
+    rep.count_gpu(case_gpu_kind(c));
     let n = if ts.targets.len() == 0 then 1usize else ts.targets.len();
     for k in 0..n {
         let t = if ts.targets.len() == 0 then cli_target else ts.targets.as_slice()[k].as_str();
@@ -594,12 +695,12 @@ pub fn run_here(c: &conf_spec.Case, cli_target: &str, limit_ms: u64, rep: &mut R
     }
 }
 
-// The seven counts of a `conformance:` line, in order.
+// The seven counts of a `conformance:` line (stopped at newline), in order.
 pub fn counts_of(line: &[u8]) -> Option<[u32; 7]> {
     let mut v: [u32; 7] = [0; 7];
     let mut n: usize = 0;
     let mut i: usize = 0;
-    while i < line.len() {
+    while i < line.len() && line[i] != 10 {
         if line[i] < 48 || line[i] > 57 {
             i = i + 1;
             continue;
@@ -673,6 +774,7 @@ pub fn run_children(cases: &vec.Vec<conf_spec.Case>, filter: &Option<string.Stri
         }
         let ts = loaded.unwrap();
         if ts.negative() { rep.negative = rep.negative + 1; } else { rep.positive = rep.positive + 1; }
+        rep.count_gpu(case_gpu_kind(c));
         if image.len() == 0 {
             match io.read_file("/proc/self/exe") {
                 Result.Ok(b) => { image = b; }

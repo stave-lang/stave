@@ -2394,11 +2394,16 @@ fix = { description = "pass `&t` to device functions instead" }
 code = "E1108"
 severity = "error"
 area = "gpu-kernel"
-rule = "invalid kernel signature (first parameter not a witness, return type, `needs`, generics, or a parameter type that is not a device-parameter type)"
+rule = "invalid kernel signature: no thread witness as the first parameter (no parameters, or another type first), a return type, `needs`, generics, or a later parameter of a `std.gpu` type other than `gpu.In`, `gpu.Out`, `gpu.AtomicOut`; any other parameter type is checked as `Flat` (E1407)"
 holes = { name = "name", type = "type" }
 message = "first parameter of kernel `{name}` must be the thread witness"
 labels = [{ at = "primary", text = "not a thread witness" }]
 fix = { description = "make the first parameter `t: gpu.Thread1` (or `t: gpu.Thread2` for a 2-D grid)" }
+
+[diag.cases.none]
+message = "kernel `{name}` has no thread witness parameter"
+labels = [{ at = "primary", text = "parameters of `{name}`" }]
+fix = { description = "add `t: gpu.Thread1` (or `t: gpu.Thread2` for a 2-D grid) as the first parameter" }
 
 [diag.cases.return]
 message = "kernel `{name}` must return `()`"
@@ -2416,9 +2421,9 @@ labels = [{ at = "primary", text = "generic parameters" }]
 fix = { description = "remove the generic parameters: write one kernel per concrete type" }
 
 [diag.cases.param]
-message = "parameter type `{type}` of kernel `{name}` is not a device-parameter type"
-labels = [{ at = "primary", text = "not a device-parameter type" }]
-fix = { description = "use `gpu.In<T>`, `gpu.Out<T>`, `gpu.AtomicOut<T>`, or a `gpu.Plain` scalar or vector instead of `{type}`" }
+message = "parameter type `{type}` of kernel `{name}` is not a kernel parameter type"
+labels = [{ at = "primary", text = "a `std.gpu` type other than `gpu.In`, `gpu.Out`, `gpu.AtomicOut`" }]
+fix = { description = "use `gpu.In<T>`, `gpu.Out<T>`, `gpu.AtomicOut<T>`, or a `Flat` value instead of `{type}`" }
 
 [[diag]]
 code = "E1109"
@@ -2437,13 +2442,8 @@ fix = { description = "use at most {limit} bytes of shared memory per block: loa
 
 [[diag]]
 code = "E1110"
-severity = "error"
-area = "gpu-kernel"
-rule = "a type that is not `gpu.Plain` used as a buffer element or kernel parameter"
-holes = { type = "type" }
-message = "`{type}` is not `gpu.Plain`"
-labels = [{ at = "primary", text = "not plain data" }]
-fix = { description = "use plain data: numbers, `bool`, fixed vectors, and arrays or structs of those" }
+rule = "retired: a buffer element or kernel parameter type that is not `Flat` is E1407"
+retired = true
 
 [[diag]]
 code = "E1111"
@@ -2675,11 +2675,11 @@ fix = { description = "release the guard before the join, or give `{lock}` a ran
 code = "E1407"
 severity = "error"
 area = "effects"
-rule = "`Flat` demanded by a bound, type not `Flat`: names the first non-flat component and its path (field chain); case `self` when the type itself is the component; case `depth` when the path to that component is longer than the type depth limit"
+rule = "`Flat` demanded by a bound or by a by-value kernel parameter, type not `Flat`: names the first non-flat component and its path (field chain); case `self` when the type itself is the component; case `depth` when the path to that component is longer than the type depth limit"
 holes = { type = "type", path = "place", part = "type", reason = "text-literal", limit = "int" }
 choices = { reason = ["a reference", "a raw pointer", "a fn value", "a view type", "`UnsafeCell` (interior mutability)", "a type with `Drop`", "a generic parameter without a `Flat` bound", "unsized"] }
 message = "`{type}` is not `Flat`: component `{path}` has type `{part}`, {reason}"
-labels = [{ at = "primary", text = "`Flat` required here" }, { at = "param", text = "the `Flat` bound is on this parameter" }]
+labels = [{ at = "primary", text = "`Flat` required here" }, { at = "param", text = "the `Flat` bound is on this parameter" }, { at = "kernel", text = "a kernel copies its by-value parameters to the device: pass device memory as `gpu.In<T>` / `gpu.Out<T>` (launcher argument `&gpu.Buf<T>`)" }]
 fix = { description = "pass a type without references, views, raw pointers, fn values, `UnsafeCell`, or `Drop` types; store indices or offsets instead of pointers" }
 
 [diag.cases.self]

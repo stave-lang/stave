@@ -885,12 +885,13 @@ fn static_size_and_alignment() {
     bad(Static { path: "t.byte_words".into(), ty: bytes, init: vec![0; 16], refs }, "aligned to 1");
 }
 
-/// An intrinsic instruction is checked against the one table: a name the table lacks, one
-/// without a checked signature, and a wrong arity, operand, or result are errors.
+/// An intrinsic instruction is checked against the one table: a name the table lacks, and a
+/// wrong arity, operand, or result are errors.
 #[test]
 fn intrinsic_table() {
     let mut m = Module::new();
     let usize_t = m.types.usize();
+    let isize_t = m.types.isize();
     let u32t = m.types.u32();
     let u64t = m.types.u64();
     let cpu = m.types.tuple(vec![u32t; 4]);
@@ -904,20 +905,55 @@ fn intrinsic_table() {
         });
         m
     };
-    for m in [one("cpuid", Some(cpu), 2), one("atomic_cas_u64", Some(u64t), 3), one("cpu_init", None, 0)] {
+    for m in [
+        one("cpuid", Some(cpu), 2),
+        one("atomic_cas_u64", Some(u64t), 3),
+        one("cpu_init", None, 0),
+        one("dl_open", Some(usize_t), 2),
+        one("dl_sym", Some(usize_t), 2),
+        one("dl_error", Some(usize_t), 0),
+        one("link_dynamic", Some(usize_t), 0),
+        one("tid_x", Some(u32t), 0),
+    ] {
         assert!(errs(&m).is_empty(), "{:#?}", errs(&m));
     }
     assert!(errs(&one("ccall12", Some(usize_t), 13)).is_empty());
     has(&one("frobnicate", Some(usize_t), 0), "unknown intrinsic `frobnicate`");
     has(&one("syscall7", Some(usize_t), 8), "unknown intrinsic `syscall7`");
     has(&one("syscall03", Some(usize_t), 4), "unknown intrinsic `syscall03`");
-    has(&one("tid_x", Some(u32t), 0), "no checked signature");
+    has(&one("ld_acquire_u32", Some(u32t), 1), "unknown intrinsic `ld_acquire_u32`");
+    has(&one("tid_x", Some(u64t), 0), "intrinsic.tid_x: wrong result type");
+    has(&one("dl_open", Some(u32t), 2), "intrinsic.dl_open: wrong result type");
     has(&one("cpu_baseline", Some(u64t), 0), "lowering replaces it");
     has(&one("cpu_init", Some(u64t), 0), "intrinsic.cpu_init: must have no result");
     has(&one("main_addr", None, 0), "intrinsic.main_addr: wrong result type");
     has(&one("call_on_stack", Some(usize_t), 2), "intrinsic.call_on_stack: 2 arguments, expected 3");
     has(&one("cpuid", Some(cpu), 1), "intrinsic.cpuid: 1 arguments, expected 2");
     has(&one("cpuid", Some(usize_t), 2), "intrinsic.cpuid: wrong result type");
+    for arch in [stave_target::Arch::X86_64, stave_target::Arch::Aarch64] {
+        let es = stave_ir::verify::verify_target(&one("tid_x", Some(u32t), 0), arch);
+        assert!(es.iter().any(|e| e.msg.contains("not built for the target arch")), "{arch:?}: {es:?}");
+    }
+    assert!(
+        stave_ir::verify::verify_target(&one("tid_x", Some(u32t), 0), stave_target::Arch::Gpu).is_empty()
+    );
+    for (name, ty, n) in [
+        ("syscall0", Some(isize_t), 1),
+        ("link_dynamic", Some(usize_t), 0),
+        ("atomic_cas_u64", Some(u64t), 3),
+        ("xgetbv", Some(u64t), 1),
+        ("set_thread_block", None, 1),
+    ] {
+        let m_i = one(name, ty, n);
+        let es = stave_ir::verify::verify_target(&m_i, stave_target::Arch::Gpu);
+        assert!(
+            es.iter().any(|e| e.msg.contains("not built for the target arch gpu-sm86")),
+            "{name} on gpu-sm86: {es:?}"
+        );
+    }
+    for arch in [stave_target::Arch::X86_64, stave_target::Arch::Aarch64] {
+        assert!(stave_ir::verify::verify_target(&one("link_dynamic", Some(usize_t), 0), arch).is_empty());
+    }
 }
 
 /// The one name parser: exactly the table's spellings, and every stage reads the same answer.
@@ -955,12 +991,24 @@ fn intrinsic_names_have_one_spelling() {
         assert!(lookup(bad).is_none(), "{bad}");
     }
     // The name of each kind parses back to it.
-    for name in ["syscall4", "ccall0", "cpuid", "set_thread_block", "atomic_add_u32", "copy_bytes", "tid_x"] {
+    for name in [
+        "syscall4",
+        "ccall0",
+        "cpuid",
+        "dl_open",
+        "dl_sym",
+        "dl_error",
+        "link_dynamic",
+        "set_thread_block",
+        "atomic_add_u32",
+        "copy_bytes",
+        "tid_x",
+        "fence_sc_gpu",
+    ] {
         let k = kind(name).unwrap();
-        if k != Kind::Ptx {
-            assert_eq!(k.to_string(), name);
-        }
+        assert_eq!(k.to_string(), name);
     }
+    assert_ne!(kind("tid_x"), kind("fence_sc_gpu"));
 }
 
 /// `static_addr <i>`: one int constant naming an existing static, and a raw-pointer result to

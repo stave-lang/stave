@@ -250,6 +250,26 @@ test fn an_intrinsic_is_built_for_the_header_target() {
     let a64 = ["stave.ir 4 \"aarch64-linux\" debug checked", "type t0 int u 64", "type t1 int u 32", "fn @0 a.f(t1) -> t0 {", "b0(%0: t1):", "  %1 = intrinsic.xgetbv t0 %0", "  ret %1", "}"];
     let ld = load.load(text(&a64).as_slice());
     debug.assert(!ld.ok() && first_has(&ld, "not built for the target arch AArch64") && ld.errs.line.as_slice()[0] == 6, "xgetbv on AArch64, at its line");
+    let ptx_x86 = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u 32", "fn @0 a.p() -> t0 {", "b0():", "  %0 = intrinsic.tid_x t0", "  ret %0", "}"];
+    debug.assert(first_has(&load.load(text(&ptx_x86).as_slice()), "not built for the target arch x86-64"), "tid_x rejected on x86-64");
+    let ptx_gpu = ["stave.ir 4 \"gpu-sm86\" debug checked", "type t0 int u 32", "fn @0 a.p() -> t0 {", "b0():", "  %0 = intrinsic.tid_x t0", "  ret %0", "}"];
+    debug.assert(load.load(text(&ptx_gpu).as_slice()).ok(), "tid_x accepted on gpu-sm86");
+    let ptx_bad = ["stave.ir 4 \"gpu-sm86\" debug checked", "type t0 int u 64", "type t1 int u 32", "fn @0 a.p() -> t0 {", "b0():", "  %0 = intrinsic.tid_x t0", "  ret %0", "}"];
+    debug.assert(first_has(&load.load(text(&ptx_bad).as_slice()), "wrong result type"), "tid_x signature checked");
+    let dl_x86 = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u size", "fn @0 a.d(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  %2 = intrinsic.dl_open t0 %0 %1", "  %3 = intrinsic.link_dynamic t0", "  ret %3", "}"];
+    debug.assert(load.load(text(&dl_x86).as_slice()).ok(), "dl_open and link_dynamic on x86-64");
+    let dl_a64 = ["stave.ir 4 \"aarch64-linux\" debug checked", "type t0 int u size", "fn @0 a.d(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  %2 = intrinsic.dl_open t0 %0 %1", "  ret %2", "}"];
+    debug.assert(first_has(&load.load(text(&dl_a64).as_slice()), "not built for the target arch AArch64"), "dl_open rejected on AArch64");
+    let both_a64 = ["stave.ir 4 \"aarch64-linux\" debug checked", "type t0 int u size", "fn @0 a.d() -> t0 {", "b0():", "  %0 = intrinsic.link_dynamic t0", "  ret %0", "}"];
+    debug.assert(load.load(text(&both_a64).as_slice()).ok(), "ARCH_BOTH accepted on AArch64");
+    let both_gpu = ["stave.ir 4 \"gpu-sm86\" debug checked", "type t0 int u size", "fn @0 a.d() -> t0 {", "b0():", "  %0 = intrinsic.link_dynamic t0", "  ret %0", "}"];
+    debug.assert(first_has(&load.load(text(&both_gpu).as_slice()), "not built for the target arch gpu-sm86"), "link_dynamic (ARCH_BOTH) rejected on gpu-sm86");
+    let sys_gpu = ["stave.ir 4 \"gpu-sm86\" debug checked", "type t0 int s size", "type t1 int u size", "fn @0 a.d(t1) -> t0 {", "b0(%0: t1):", "  %1 = intrinsic.syscall0 t0 %0", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&sys_gpu).as_slice()), "not built for the target arch gpu-sm86"), "syscall0 (ARCH_BOTH) rejected on gpu-sm86");
+    let a64_gpu = ["stave.ir 4 \"gpu-sm86\" debug checked", "type t0 int u size", "fn @0 a.d(t0) {", "b0(%0: t0):", "  intrinsic.set_thread_block () %0", "  ret", "}"];
+    debug.assert(first_has(&load.load(text(&a64_gpu).as_slice()), "not built for the target arch gpu-sm86"), "set_thread_block (ARCH_A64) rejected on gpu-sm86");
+    let x86_gpu = ["stave.ir 4 \"gpu-sm86\" debug checked", "type t0 int u size", "fn @0 a.d(t0, t0) -> t0 {", "b0(%0: t0, %1: t0):", "  %2 = intrinsic.dl_open t0 %0 %1", "  ret %2", "}"];
+    debug.assert(first_has(&load.load(text(&x86_gpu).as_slice()), "not built for the target arch gpu-sm86"), "dl_open (ARCH_X86) rejected on gpu-sm86");
 }
 
 test fn a_deep_type_chain_is_a_fault_not_a_deep_stack() {

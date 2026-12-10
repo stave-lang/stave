@@ -24,11 +24,16 @@ const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub
 // Program main_src through the checker and `callrules` on `x86_64-linux`: the codes and messages
 // of the rules' diagnostics, one per line, their number, and the checker's state.
 fn run(main_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
-    return run_mods(main_src, "");
+    return run_all(main_src, "", "", "x86_64-linux");
 }
 
 // As `run`, with module `iters` of the main package from iters_src (none when empty).
 fn run_mods(main_src: &str, iters_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
+    return run_all(main_src, iters_src, "", "x86_64-linux");
+}
+
+// As `run`, with optional `main.iters`, optional `std.probe`, and target name.
+fn run_all(main_src: &str, iters_src: &str, std_src: &str, target_name: &str) -> (usize, vec.Vec<u8>, tc_rows.Typeck, test_kit.Out) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -36,16 +41,19 @@ fn run_mods(main_src: &str, iters_src: &str) -> (usize, vec.Vec<u8>, tc_rows.Typ
     k.file(m, "main", main_src);
     if iters_src.len() > 0 { k.file(m, "iters", iters_src); }
     k.file(s, "core", CORE);
+    if std_src.len() > 0 { k.file(s, "probe", std_src); }
     let o = k.run();
     let mut pre = diag.Diags.new();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
-    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let tb = mem.str_bytes(target_name);
+    let x86 = tb[0] == 120;
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, sigs.baseline(tb));
     diag_tc.typeck_diags(&mut pre, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let mut d = diag.Diags.new();
-    callrules.check(&mut d, &mut tc, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &bk, true);
+    callrules.check(&mut d, &mut tc, &sg, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &bk, callrules.target_arch(tb));
     debug.assert(!d.bad.get(), "every row builds from its template");
     let mut out = vec.Vec::<u8>.new();
     for i in 0..d.len() {
@@ -106,4 +114,22 @@ test fn private_methods_called() {
     let own = o.item(o.module("iters"), "own") as usize;
     let f = o.item(o.module("main"), "f") as usize;
     debug.assert(body[f] & tc_facts.B_ERROR != 0 && body[own] & tc_facts.B_ERROR == 0, "a body with a report has an error");
+}
+
+const INTR_PROBE: &str = "extern \"stave-intrinsic\" {\n    fn syscall0(nr: usize) -> isize;\n    fn link_dynamic() -> usize;\n    fn xgetbv(xcr: u32) -> u64;\n    fn set_thread_block(p: usize);\n    fn tid_x() -> u32;\n}\npub fn call_both() -> usize {\n    return unsafe(\"test\") link_dynamic() + (unsafe(\"test\") syscall0(0usize) as% usize);\n}\npub fn call_x86() -> u64 {\n    return unsafe(\"test\") xgetbv(0u32);\n}\npub fn call_a64() {\n    unsafe(\"test\") { set_thread_block(0usize); }\n}\npub fn call_ptx() -> u32 {\n    return unsafe(\"test\") tid_x();\n}\n";
+
+test fn cpu_intrinsics_rejected_on_gpu() {
+    let (ng, mg, _, _) = run_all("import std.probe;\nfn main() {}\n", "", INTR_PROBE, "gpu-sm86");
+    let msg = mg.as_slice();
+    debug.assert(ng == 4, "gpu-sm86 rejects ARCH_BOTH (x2), ARCH_X86, and ARCH_A64, and accepts ARCH_PTX");
+    debug.assert(test_kit.has(msg, "E0704 `std.probe.link_dynamic` needs `cpu`"), "link_dynamic needs cpu");
+    debug.assert(test_kit.has(msg, "E0704 `std.probe.syscall0` needs `cpu`"), "syscall0 needs cpu");
+    debug.assert(test_kit.has(msg, "E0704 `std.probe.xgetbv` needs `x86_64`"), "xgetbv needs x86_64");
+    debug.assert(test_kit.has(msg, "E0704 `std.probe.set_thread_block` needs `aarch64`"), "set_thread_block needs aarch64");
+
+    let (nx, mx, _, _) = run_all("import std.probe;\nfn main() {}\n", "", INTR_PROBE, "x86_64-linux");
+    debug.assert(nx == 2 && test_kit.has(mx.as_slice(), "E0704 `std.probe.set_thread_block` needs `aarch64`") && test_kit.has(mx.as_slice(), "E0704 `std.probe.tid_x` needs `ptx`"), "x86 accepts ARCH_BOTH and ARCH_X86");
+
+    let (na, ma, _, _) = run_all("import std.probe;\nfn main() {}\n", "", INTR_PROBE, "aarch64-linux");
+    debug.assert(na == 2 && test_kit.has(ma.as_slice(), "E0704 `std.probe.xgetbv` needs `x86_64`") && test_kit.has(ma.as_slice(), "E0704 `std.probe.tid_x` needs `ptx`"), "a64 accepts ARCH_BOTH and ARCH_A64");
 }
