@@ -24,10 +24,67 @@ use stave_syntax::{NodeKind, Term};
 
 use crate::decls::DeclKind;
 use crate::diag::mk;
+use crate::ids::DeclId;
+use crate::itemcx::ItemCx;
 use crate::resolve::{Binding, DeferKind, Res};
-use crate::sigs::VariantShape;
+use crate::sigs::{DeclSig, GenericParam, Sigs, VariantShape};
 use crate::typeck::{Ck, Ty};
-use crate::types::{GArg, Interner, TypeId, TypeKind, ids};
+use crate::types::{ConstArg, GArg, Interner, TypeId, TypeKind, ids};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatTarget {
+    Struct(DeclId),
+    Variant { decl: DeclId, adt: DeclId, index: u32 },
+    Const(DeclId),
+}
+
+fn pat_step_is_type_rel(icx: &ItemCx<'_>, p: u32, tok: u32, e: u32) -> Option<u32> {
+    let step = tok + 2;
+    (step == e
+        && icx.is(tok + 1, Term::Dot)
+        && icx.is(step, Term::Ident)
+        && icx.deferred_at(p, step).is_some_and(|d| d.kind == DeferKind::TypeRelative))
+    .then_some(step)
+}
+
+/// The resolved struct, enum variant, or const a pattern path names.
+pub fn pat_target(
+    icx: &ItemCx<'_>,
+    sigs: &Sigs,
+    adt_of_ty: impl FnOnce(TypeId) -> Option<DeclId>,
+    p: u32,
+) -> Option<PatTarget> {
+    let a = icx.a(p);
+    let e = icx.chain_end(a);
+    let u = icx.uses(p).last()?;
+    let Res::Decl(d) = u.res else { return None };
+    let decl = icx.prog.decl(d)?;
+    match decl.kind {
+        DeclKind::Struct => Some(PatTarget::Struct(d)),
+        DeclKind::Variant => Some(PatTarget::Variant { decl: d, adt: decl.parent, index: decl.index }),
+        DeclKind::Const => Some(PatTarget::Const(d)),
+        DeclKind::TypeAlias => {
+            let target = match sigs.get(d) {
+                DeclSig::Alias(al) => al.target,
+                _ => return None,
+            };
+            let adt = adt_of_ty(target)?;
+            if let Some(step) = pat_step_is_type_rel(icx, p, u.token, e) {
+                if !icx.prog.decl(adt).is_some_and(|x| x.kind == DeclKind::Enum) {
+                    return None;
+                }
+                let vd = icx.prog.members.get(&(adt, icx.sym(step))).copied()?;
+                let vdecl = icx.prog.decl(vd).filter(|x| x.kind == DeclKind::Variant)?;
+                Some(PatTarget::Variant { decl: vd, adt, index: vdecl.index })
+            } else if u.token == e && sigs.adt(adt).is_some_and(|x| !x.is_enum) {
+                Some(PatTarget::Struct(adt))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
 
 /// How bindings bind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,22 +234,94 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
     let Some(decl) = ck.prog.decl(d).copied() else { return sub_err(ck, &kids) };
     let (pt, pm) = peel(ck, t, mode);
     match decl.kind {
-        DeclKind::Variant | DeclKind::Struct => {
-            let adt = if decl.kind == DeclKind::Variant { decl.parent } else { d };
+        DeclKind::Variant | DeclKind::Struct | DeclKind::TypeAlias => {
+            let (adt, vi, is_variant, alias_info) = match decl.kind {
+                DeclKind::Variant => (decl.parent, decl.index as usize, true, None),
+                DeclKind::Struct => (d, 0, false, None),
+                DeclKind::TypeAlias => {
+                    let (generics, target) = match ck.sigs.get(d) {
+                        DeclSig::Alias(al) => (al.generics.clone(), al.target),
+                        _ => return sub_err(ck, &kids),
+                    };
+                    if ck.tys.has_error(target) {
+                        return sub_err(ck, &kids);
+                    }
+                    let step = pat_step_is_type_rel(icx, p, u.token, e);
+                    if step.is_none() && u.token != e {
+                        not_value_pat(ck, p);
+                        return sub_err(ck, &kids);
+                    }
+                    let target_adt = match ck.tys.kind(target) {
+                        TypeKind::Adt { def, .. } => Some(*def),
+                        _ => None,
+                    };
+                    if let Some(vtok) = step {
+                        if let Some(adt) = target_adt
+                            && ck.prog.decl(adt).is_some_and(|x| x.kind == DeclKind::Enum)
+                            && let Some(vd) = ck.prog.members.get(&(adt, icx.sym(vtok))).copied()
+                            && let Some(vdecl) =
+                                ck.prog.decl(vd).filter(|x| x.kind == DeclKind::Variant)
+                        {
+                            (adt, vdecl.index as usize, true, Some((generics, target)))
+                        } else {
+                            alias_type_rel_err(ck, p, vtok, &generics, target, pt);
+                            return sub_err(ck, &kids);
+                        }
+                    } else if let Some(adt) = target_adt
+                        && ck.sigs.adt(adt).is_some_and(|x| !x.is_enum)
+                    {
+                        (adt, 0, false, Some((generics, target)))
+                    } else {
+                        not_value_pat(ck, p);
+                        return sub_err(ck, &kids);
+                    }
+                }
+                _ => unreachable!(),
+            };
             let Some(adef) = ck.sigs.adt(adt) else { return sub_err(ck, &kids) };
-            let vi = if decl.kind == DeclKind::Variant { decl.index as usize } else { 0 };
             let Some(v) = adef.variants.get(vi).cloned() else { return sub_err(ck, &kids) };
             let args: Vec<GArg> = match ck.tys.kind(pt).clone() {
-                TypeKind::Adt { def, args } if def == adt => args.to_vec(),
+                TypeKind::Adt { def, args } if def == adt => {
+                    if let Some((ref generics, target)) = alias_info {
+                        let mut binds = vec![None; generics.len()];
+                        if !ck.w.match_ty(&ck.tys, target, pt, &mut binds) {
+                            let found = alias_placeholder(ck, generics, target);
+                            mismatch_pat(ck, p, found, t);
+                            return sub_err(ck, &kids);
+                        }
+                        let Some(alias_args) = binds.into_iter().collect::<Option<Vec<GArg>>>() else {
+                            ck.e0202_infer(p);
+                            return sub_err(ck, &kids);
+                        };
+                        let (ds, _) = crate::typeck::check_alias_site(
+                            &ck.w,
+                            &mut ck.tys,
+                            ck.generics,
+                            ck.generics,
+                            icx.tok_span(u.token),
+                            d,
+                            &alias_args,
+                            false,
+                            true,
+                        );
+                        for dg in ds {
+                            ck.report(Some(dg));
+                        }
+                    }
+                    args.to_vec()
+                }
                 TypeKind::Error => return sub_err(ck, &kids),
                 _ => {
-                    let found = adt_generic(ck, adt);
+                    let found = match alias_info {
+                        Some((ref generics, target)) => alias_placeholder(ck, generics, target),
+                        None => adt_generic(ck, adt),
+                    };
                     mismatch_pat(ck, p, found, t);
                     return sub_err(ck, &kids);
                 }
             };
             let ftys: Vec<TypeId> = v.fields.iter().map(|f| ck.tys.subst(f.ty, &args, None)).collect();
-            let ctor = if decl.kind == DeclKind::Variant { Ctor::Variant(vi as u32) } else { Ctor::Single };
+            let ctor = if is_variant { Ctor::Variant(vi as u32) } else { Ctor::Single };
             if has_rec {
                 if v.shape != VariantShape::Record {
                     return arity_pat(ck, p, ftys.len(), kids.len(), &kids);
@@ -205,16 +334,16 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
                 // struct is reported already), with no field error beside it, where the
                 // missing-field rule would otherwise ask for the private fields
                 let mut hidden = false;
-                if decl.kind == DeclKind::Struct
-                    && let Some(fd) = v.fields.iter().find_map(|f| ck.hidden_field(f.decl))
-                {
+                if !is_variant && let Some(fd) = v.fields.iter().find_map(|f| ck.hidden_field(f.decl)) {
                     let all = icx.uses(p);
                     let through_module = all.len() >= 2
                         && matches!(all[all.len() - 2].res, Res::Decl(m)
                             if ck.prog.decl(m).is_some_and(|m| m.kind == DeclKind::Module));
-                    let path_reported = through_module && !decl.is_pub() && decl.module != icx.res_module();
+                    let path_reported =
+                        through_module && !decl.is_pub() && decl.module != icx.res_module();
                     if !path_reported {
-                        let tn = ck.prog.strings.get(decl.name).to_string();
+                        let adt_name = ck.prog.decl(adt).map_or(decl.name, |x| x.name);
+                        let tn = ck.prog.strings.get(adt_name).to_string();
                         let module = ck.prog.module(fd.module).map_or(String::new(), |m| m.path_text.clone());
                         let dg = mk(
                             "E0106",
@@ -350,11 +479,57 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
         }
         DeclKind::Error => sub_err(ck, &kids),
         _ => {
-            let text = icx.node_text(p).to_string();
-            let dg = mk("E0201", Some("not-value"), &[("operand", &text)], icx.node_span(p), &[]);
-            ck.report(dg);
+            not_value_pat(ck, p);
             sub_err(ck, &kids)
         }
+    }
+}
+
+fn not_value_pat(ck: &mut Ck<'_>, p: u32) {
+    let text = ck.icx.node_text(p).to_string();
+    let dg = mk("E0201", Some("not-value"), &[("operand", &text)], ck.icx.node_span(p), &[]);
+    ck.report(dg);
+}
+
+fn alias_placeholder(ck: &mut Ck<'_>, generics: &[GenericParam], target: TypeId) -> TypeId {
+    if generics.is_empty() {
+        return target;
+    }
+    let args: Vec<GArg> = generics
+        .iter()
+        .enumerate()
+        .map(|(i, g)| {
+            if g.is_const {
+                GArg::Const(ConstArg::Param(1000 + i as u32))
+            } else {
+                GArg::Type(ck.tys.mk_param(1000 + i as u32))
+            }
+        })
+        .collect();
+    ck.tys.subst(target, &args, None)
+}
+
+fn alias_type_rel_err(
+    ck: &mut Ck<'_>,
+    p: u32,
+    step: u32,
+    generics: &[GenericParam],
+    target: TypeId,
+    pt: TypeId,
+) {
+    let mut binds = vec![None; generics.len()];
+    let disp_ty = if !generics.is_empty() && ck.w.match_ty(&ck.tys, target, pt, &mut binds) {
+        match binds.into_iter().collect::<Option<Vec<GArg>>>() {
+            Some(args) => ck.tys.subst(target, &args, None),
+            None => alias_placeholder(ck, generics, target),
+        }
+    } else {
+        alias_placeholder(ck, generics, target)
+    };
+    let seen = ck.diags.len();
+    let _ = ck.type_rel(crate::expr::St::TypeVal(disp_ty), step, None);
+    if ck.diags.len() == seen {
+        not_value_pat(ck, p);
     }
 }
 
@@ -377,9 +552,7 @@ fn headed_by_non_decl(ck: &mut Ck<'_>, p: u32, res: Res, head: u32, kids: &[u32]
         let _ = ck.type_rel(st, step, None);
     }
     if ck.diags.len() == seen {
-        let text = icx.node_text(p).to_string();
-        let dg = mk("E0201", Some("not-value"), &[("operand", &text)], icx.node_span(p), &[]);
-        ck.report(dg);
+        not_value_pat(ck, p);
     }
     sub_err(ck, kids)
 }

@@ -719,16 +719,23 @@ pub fn pat_shape<'a, C: PatCx<'a> + ?Sized>(cx: &mut C, p: u32, t: TypeId, mode:
     if e == a && !has_paren && !has_rec {
         return Shape::Name(p);
     }
-    let Some(Res::Decl(d)) = icx.uses(p).last().map(|u| u.res) else { return no_shape(cx, p) };
-    let prog = cx.prog();
-    let is_variant = match prog.decl(d).map(|x| x.kind) {
-        Some(DeclKind::Variant) => true,
-        Some(DeclKind::Struct) => false,
-        Some(DeclKind::Const) => return Shape::Test,
-        _ => return no_shape(cx, p),
+    let Some(target) = crate::patterns::pat_target(
+        icx,
+        cx.sigs(),
+        |t| match cx.kind(t) {
+            TypeKind::Adt { def, .. } => Some(def),
+            _ => None,
+        },
+        p,
+    ) else {
+        return no_shape(cx, p);
+    };
+    let (is_variant, vi) = match target {
+        crate::patterns::PatTarget::Variant { index, .. } => (true, index),
+        crate::patterns::PatTarget::Struct(_) => (false, 0),
+        crate::patterns::PatTarget::Const(_) => return Shape::Test,
     };
     let (dt, pm) = peel_ty(cx, t, mode);
-    let vi = if is_variant { prog.decl(d).map_or(0, |x| x.index) } else { 0 };
     let Some(fts) = cx.fields(dt).and_then(|v| v.get(vi as usize).cloned()) else {
         return no_shape(cx, p);
     };

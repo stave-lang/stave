@@ -33,6 +33,18 @@ pub fn fn_ty_deny(tab: &types.Table, ty: u32) -> u8 {
     return if xs.len() <= np + 3 then 0u8 else xs[np + 3] as% u8;
 }
 
+// Underlying struct decl for a pattern path whose last use is `sd` at offset `u_off` (`pe_off`:
+// offset of `path_end`).
+pub fn alias_struct_decl(sg: &sigs.Sigs, ds: &decls.Decls, u_off: u32, pe_off: u32, sd: u32) -> u32 {
+    if (sd as usize) < ds.decls() && ds.kind.as_slice()[sd as usize] == decls.DK_TYPE_ALIAS && u_off == pe_off {
+        let ty = sg.cx.ty.as_slice()[sd as usize];
+        if ty != NONE && ty != ERR && sg.cx.tab.tag_of(ty) == types.TK_ADT {
+            return sg.cx.tab.a_of(ty);
+        }
+    }
+    return sd;
+}
+
 pub const COVER_NONE: u8 = 0;
 pub const COVER_ARGS: u8 = 1;
 pub const COVER_ALL: u8 = 2;

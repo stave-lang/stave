@@ -719,7 +719,8 @@ fn scan_body_ast(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, 
         } else if k == node_kinds.KIND_PATTERN && ix.tk(tok) == terminals.T_IDENT && ix.tk(consteval.path_end(ix.t, tok) + 1) == terminals.T_DOT_L_BRACE {
             let (ulo, uhi) = ix.sg.cx.uses.range(it, (r - base) as% u32);
             if uhi > ulo && ix.sg.cx.uses.tag.as_slice()[uhi - 1] == resolve.TAG_DECL {
-                let sd = ix.sg.cx.uses.target.as_slice()[uhi - 1];
+                let pe = consteval.path_end(ix.t, tok);
+                let sd = cg_whole.alias_struct_decl(ix.sg, ix.ds, ix.sg.cx.uses.off.as_slice()[uhi - 1], ix.t.start.as_slice()[pe as usize], ix.sg.cx.uses.target.as_slice()[uhi - 1]);
                 if (sd as usize) < ix.ds.decls() && ix.ds.kind.as_slice()[sd as usize] == decls.DK_STRUCT {
                     for j in 0..ks.len() {
                         let fp = base + ks[j] as usize;

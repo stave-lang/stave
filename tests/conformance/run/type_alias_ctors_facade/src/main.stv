@@ -1,0 +1,27 @@
+import facade;
+import std.io;
+
+fn eval_msg(m: &facade.I32Msg) -> i32 {
+    return match m {
+        facade.I32Msg.Empty => 1,
+        facade.MsgFacade.One(v) => *v,
+        facade.I32Msg.Pair.{ first, second } => *first + *second,
+    };
+}
+
+fn main() -> i32 {
+    let it0 = facade.I32Item.{ x: 3, y: 4 };
+    let it1 = facade.ItemFacade::<i32>.{ x: 5, y: 6 };
+    let facade.I32Item.{ x: x0, y: y0 } = it0;
+    let facade.ItemFacade.{ x: x1, y: y1 } = it1;
+
+    let m0 = facade.I32Msg.Empty;
+    let m1 = facade.MsgFacade::<i32>.One(12);
+    let m2 = facade.I32Msg.Pair.{ first: 7, second: 8 };
+    let m3 = facade.MsgFacade::<i32>.make_one(9);
+    let unit_code = facade.I32Msg.Empty.code();
+
+    let total = x0 + y0 + x1 + y1 + eval_msg(&m0) + eval_msg(&m1) + eval_msg(&m2) + eval_msg(&m3) + unit_code;
+    io.print(f"facade={total}\n");
+    return 0;
+}

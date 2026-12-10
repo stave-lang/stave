@@ -538,3 +538,16 @@ test fn cycles_through_layout_arguments() {
     let (o, sg, d, _) = eval_src("struct V { v: [u8; C] }\nconst C: usize = size_of::<*const V>();\nfn main() -> i32 { return 0; }\n");
     debug.assert(d.len() == 0 && int_is(&o, &sg, "C", false, 8), "size_of through pointer resolves without waiting on struct fields");
 }
+
+test fn consteval_resolves_type_alias_ctors() {
+    let src = "struct Pair<T> { pub a: T, pub b: u32 }\nenum Opt<T> { None, Some(T), Named { x: T, y: u32 } }\ntype GPair<T> = Pair<T>;\ntype U32Pair = Pair<u32>;\ntype GOpt<T> = Opt<T>;\ntype U32Opt = Opt<u32>;\nconst P0: Pair<u32> = U32Pair.{ a: 10, b: 20 };\nconst P1: Pair<u32> = GPair::<u32>.{ a: 3, b: 4 };\nconst O0: Opt<u32> = U32Opt.None;\nconst O1: Opt<u32> = GOpt::<u32>.Some(7);\nconst O2: Opt<u32> = GOpt::<u32>.Named.{ x: 5, y: 6 };\nconst fn dup<T>(x: T) -> Pair<T> {\n    return GPair::<T>.{ a: x, b: 1 };\n}\nconst fn wrap<T>(x: T) -> Opt<T> {\n    return GOpt::<T>.Some(x);\n}\nconst DP: Pair<u32> = dup::<u32>(9);\nconst DO: Opt<u32> = wrap::<u32>(2);\nconst SUM: u32 = P0.a + P1.b + DP.a;\nfn main() -> i32 { return 0; }\n";
+    let (o, sg, d, _) = eval_src(src);
+    debug.assert(d.len() == 0, "type alias ctors in consteval report zero diagnostics");
+    debug.assert(int_is(&o, &sg, "SUM", false, 23), "U32Pair and GPair fields evaluate");
+    let names = ["P0", "P1", "O0", "O1", "O2", "DP", "DO"];
+    for i in 0..names.len() {
+        let dl = decl_of(&o, names[i]);
+        let (st, _, _, _) = consteval.const_value(&sg.cx, dl);
+        debug.assert(st == consteval.CV_OK, "alias ctor const evaluates cleanly");
+    }
+}

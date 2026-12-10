@@ -738,8 +738,9 @@ fn classify<'b>(icx: &ItemCx<'_>, body: &'b TypedBody, closures: &[Closure], e: 
 }
 
 /// Classes of typeck's types the event extraction asks about ([`Kinds::has`]).
-struct Kinds {
+struct Kinds<'a> {
     bits: Vec<u8>,
+    table: &'a TypeTable,
 }
 
 /// A fn type or a generic param (which an instance may make a fn type).
@@ -751,8 +752,8 @@ const FN_REF: u8 = 4;
 /// A raw pointer type.
 const PTR: u8 = 8;
 
-impl Kinds {
-    fn new(table: &TypeTable) -> Kinds {
+impl<'a> Kinds<'a> {
+    fn new(table: &'a TypeTable) -> Kinds<'a> {
         let mut bits: Vec<u8> = table
             .iter()
             .map(|(_, k)| match k {
@@ -771,7 +772,7 @@ impl Kinds {
                 bits[i] |= FN_REF;
             }
         }
-        Kinds { bits }
+        Kinds { bits, table }
     }
 
     fn has(&self, t: TypeId, b: u8) -> bool {
@@ -780,7 +781,7 @@ impl Kinds {
 }
 
 /// Whether field `index` of struct `decl` is declared with a fn type (a tracked field slot).
-fn fn_field(sigs: &Sigs, kinds: &Kinds, decl: DeclId, index: u32) -> bool {
+fn fn_field(sigs: &Sigs, kinds: &Kinds<'_>, decl: DeclId, index: u32) -> bool {
     sigs.adt(decl)
         .and_then(|a| a.variants.first())
         .and_then(|v| v.fields.get(index as usize))
@@ -789,16 +790,23 @@ fn fn_field(sigs: &Sigs, kinds: &Kinds, decl: DeclId, index: u32) -> bool {
 
 /// The tracked fields struct pattern `p` names (`S.{ f }`, `S.{ f: q }`): a pattern is no
 /// harmless use (it may bind the field by reference).
-fn pattern_fields(icx: &ItemCx<'_>, sigs: &Sigs, kinds: &Kinds, p: u32) -> Vec<(DeclId, u32)> {
+fn pattern_fields(icx: &ItemCx<'_>, sigs: &Sigs, kinds: &Kinds<'_>, p: u32) -> Vec<(DeclId, u32)> {
     let mut out = Vec::new();
     let a = icx.a(p);
     if !icx.is(a, Term::Ident) || !icx.is(icx.chain_end(a) + 1, Term::DotLBrace) {
         return out;
     }
-    let Some(crate::resolve::Res::Decl(d)) = icx.uses(p).last().map(|u| u.res) else { return out };
-    if icx.prog.decl(d).is_none_or(|x| x.kind != DeclKind::Struct) {
+    let Some(crate::patterns::PatTarget::Struct(d)) = crate::patterns::pat_target(
+        icx,
+        sigs,
+        |t| match kinds.table.kind(t) {
+            TypeKind::Adt { def, .. } => Some(*def),
+            _ => None,
+        },
+        p,
+    ) else {
         return out;
-    }
+    };
     let Some(fields) = sigs.adt(d).and_then(|a| a.variants.first()).map(|v| &v.fields) else { return out };
     for &k in icx.kids_vec(p).iter() {
         if icx.kind(k) != Some(Syn::FieldPat) {
@@ -849,7 +857,7 @@ fn flow_events<'b>(
     sigs: &Sigs,
     closures: &[Closure],
     params: &[u32],
-    kinds: &Kinds,
+    kinds: &Kinds<'_>,
     push: &mut dyn FnMut(u32, u32, What<'b>),
 ) {
     let fnish = |t: TypeId| kinds.has(t, FNISH);
@@ -1046,7 +1054,7 @@ fn flow_events<'b>(
 fn cast_events<'b>(
     icx: &ItemCx<'_>,
     body: &'b TypedBody,
-    kinds: &Kinds,
+    kinds: &Kinds<'_>,
     push: &mut dyn FnMut(u32, u32, What<'b>),
 ) {
     let lo = icx.ast.descendants(body.node).start;
@@ -1067,7 +1075,7 @@ fn extract<'b>(
     body: &'b TypedBody,
     sigs: &Sigs,
     fns: &[Option<DeclId>; 4],
-    kinds: &Kinds,
+    kinds: &Kinds<'_>,
     user: bool,
 ) -> BodyEvents<'b> {
     // one pass over the block's tokens: f-strings, whether any closure body can start, and

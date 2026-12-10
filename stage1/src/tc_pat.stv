@@ -192,11 +192,13 @@ impl tc_rows.Typeck {
         }
         let dk = ds.kind.as_slice()[d as usize];
         if dk == decls.DK_VARIANT || dk == decls.DK_STRUCT {
-            // the use before the last names a module
-            let (lo, _) = sg.cx.uses.range(self.it, (n - self.base) as% u32);
-            let x = u as usize;
-            let through = x > lo && sg.cx.uses.tag.as_slice()[x - 1] == resolve.TAG_DECL && is_module(ds, sg.cx.uses.target.as_slice()[x - 1]);
-            self.adt_pattern(sg, ds, nm, tree, n, d, ty, m, slot, lvl, e, paren, braces, through);
+            let through = self.through_module(sg, ds, n, u);
+            self.adt_or_alias_pattern(sg, ds, nm, tree, n, d, NONE, d, ty, m, slot, lvl, e, paren, braces, through, a);
+            return;
+        }
+        if dk == decls.DK_TYPE_ALIAS {
+            let through = self.through_module(sg, ds, n, u);
+            self.alias_pattern(sg, ds, nm, set, t, cut, tree, n, d, u, a, e, ty, m, slot, lvl, paren, braces, through);
             return;
         }
         if dk == decls.DK_CONST {
@@ -209,6 +211,101 @@ impl tc_rows.Typeck {
         }
         if dk != decls.DK_ERROR { self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE); }
         self.sub_err(tree, n, slot, lvl);
+    }
+
+    fn through_module(&self, sg: &sigs.Sigs, ds: &decls.Decls, n: usize, u: u32) -> bool {
+        let (lo, _) = sg.cx.uses.range(self.it, (n - self.base) as% u32);
+        let x = u as usize;
+        return x > lo && sg.cx.uses.tag.as_slice()[x - 1] == resolve.TAG_DECL && is_module(ds, sg.cx.uses.target.as_slice()[x - 1]);
+    }
+
+    fn alias_pattern(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, n: usize, d: u32, u: u32, a: u32, e: u32, ty: u32, m: u8, slot: u32, lvl: u32, paren: bool, braces: bool, through: bool) {
+        let target = sg.cx.ty.as_slice()[d as usize];
+        if target == NONE || target == ERR || consteval.has_error(&sg.cx.tab, target) {
+            self.sub_err(tree, n, slot, lvl);
+            return;
+        }
+        let uoff = sg.cx.uses.off.as_slice()[u as usize];
+        if uoff == t.start.as_slice()[e as usize] {
+            if sg.cx.tab.tag_of(target) == types.TK_ADT {
+                let adt = sg.cx.tab.a_of(target);
+                if ds.kind.as_slice()[adt as usize] == decls.DK_STRUCT {
+                    self.adt_or_alias_pattern(sg, ds, nm, tree, n, adt, d, d, ty, m, slot, lvl, e, paren, braces, through, e);
+                    return;
+                }
+            }
+            self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE);
+            self.sub_err(tree, n, slot, lvl);
+            return;
+        }
+        if e >= a + 2 && t.start.as_slice()[e as usize - 2] == uoff && consteval.tk(t, e - 1) == terminals.T_DOT && consteval.tk(t, e) == terminals.T_IDENT {
+            if sg.cx.tab.tag_of(target) == types.TK_ADT {
+                let adt = sg.cx.tab.a_of(target);
+                if ds.kind.as_slice()[adt as usize] == decls.DK_ENUM {
+                    let s = nm.tok_str.as_slice()[e as usize];
+                    let v = ds.member_kind(adt, s, decls.DK_VARIANT);
+                    if v != NONE {
+                        self.adt_or_alias_pattern(sg, ds, nm, tree, n, v, d, d, ty, m, slot, lvl, e, paren, braces, through, e - 2);
+                        return;
+                    }
+                }
+            }
+            self.alias_rel_err(sg, ds, nm, set, t, cut, n, d, e, ty);
+            self.sub_err(tree, n, slot, lvl);
+            return;
+        }
+        self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE);
+        self.sub_err(tree, n, slot, lvl);
+    }
+
+    fn alias_rel_err(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, n: usize, alias_d: u32, step: u32, ty: u32) {
+        let target = sg.cx.ty.as_slice()[alias_d as usize];
+        let glo = sg.cx.gens.lo.as_slice()[alias_d as usize];
+        let ghi = sg.cx.gens.lo.as_slice()[alias_d as usize + 1];
+        let ag_n = (ghi - glo) as usize;
+        let mut disp_ty = target;
+        if ag_n > 0 {
+            let (pt, _) = peel(&sg.cx.tab, ty, M_MOVE);
+            let b = self.binds.len();
+            for _ in 0..ag_n {
+                self.binds.push(NONE);
+            }
+            let mut full = pt != ERR && self.match_ty(&sg.cx.tab, target, pt, b, ag_n);
+            if full {
+                for i in 0..ag_n {
+                    if self.binds.as_slice()[b + i] == NONE {
+                        full = false;
+                        break;
+                    }
+                }
+            }
+            disp_ty = if full then self.subst_binds(sg, target, b, ag_n) else self.alias_generic(sg, alias_d);
+            self.binds.truncate(b);
+        }
+        self.report_rel_pat(sg, ds, nm, set, t, cut, n, step, disp_ty);
+    }
+
+    fn report_rel_pat(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, n: usize, step: u32, ty: u32) {
+        if sg.cx.tab.tag_of(ty) == types.TK_VECTOR && consteval.tok_text(t, set, cut, self.it, step, false).eq(mem.str_bytes("load_first_fault")) {
+            let mask = tc_builtins.mask_of(&mut sg.cx.tab, ty);
+            self.report_span(208, tc_rows.C_RESERVED, step, step, n as% u32, ty, mask, NONE);
+            return;
+        }
+        let s = nm.tok_str.as_slice()[step as usize];
+        let found = if self.bt.type_rel(&sg.cx.tab, ty, s) != UNK then tc_rows.LK_FOUND else self.rel_lookup(sg, ds, ty, s);
+        if found == tc_rows.LK_ABSENT {
+            self.report_span(208, 0, step, step, n as% u32, ty, NONE, NONE);
+            return;
+        }
+        if found == tc_rows.LK_AMBIG {
+            self.report_amb(step, n as% u32);
+            return;
+        }
+        if found != tc_rows.LK_FOUND {
+            self.stage0_only();
+            return;
+        }
+        self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE);
     }
 
     // A path pattern n whose head (token a) no use names: a built-in type, when the resolver has
@@ -224,32 +321,15 @@ impl tc_rows.Typeck {
         let step = a + 2;
         if pk >= 1 && pk <= 3 && consteval.tk(t, a + 1) == terminals.T_DOT && consteval.tk(t, step) == terminals.T_IDENT {
             let ty = prim_ty(&mut sg.cx.tab, pk, px, py);
-            if pk == 2 && consteval.tok_text(t, set, cut, self.it, step, false).eq(mem.str_bytes("load_first_fault")) {
-                let mask = tc_builtins.mask_of(&mut sg.cx.tab, ty);
-                self.report_span(208, tc_rows.C_RESERVED, step, step, n as% u32, ty, mask, NONE);
-                return;
-            }
-            let s = nm.tok_str.as_slice()[step as usize];
-            let found = if self.bt.type_rel(&sg.cx.tab, ty, s) != UNK then tc_rows.LK_FOUND else self.rel_lookup(sg, ds, ty, s);
-            if found == tc_rows.LK_ABSENT {
-                self.report_span(208, 0, step, step, n as% u32, ty, NONE, NONE);
-                return;
-            }
-            if found == tc_rows.LK_AMBIG {
-                self.report_amb(step, n as% u32);
-                return;
-            }
-            // the lookup is not decided: stage0 may report another code
-            if found != tc_rows.LK_FOUND {
-                self.stage0_only();
-                return;
-            }
+            self.report_rel_pat(sg, ds, nm, set, t, cut, n, step, ty);
+            return;
         }
         self.report(201, tc_rows.C_NOT_VALUE, n as% u32, NONE, NONE, NONE);
     }
 
-    // A struct or variant pattern n naming decl d (path end token e) against type ty in mode m.
-    fn adt_pattern(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, tree: &ast.Ast, n: usize, d: u32, ty: u32, m: u8, slot: u32, lvl: u32, e: u32, paren: bool, braces: bool, through: bool) {
+    // A struct or variant pattern n naming decl d (alias_d != NONE when resolved through an alias,
+    // path_d for module visibility; path end token e) against type ty in mode m.
+    fn adt_or_alias_pattern(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, tree: &ast.Ast, n: usize, d: u32, alias_d: u32, path_d: u32, ty: u32, m: u8, slot: u32, lvl: u32, e: u32, paren: bool, braces: bool, through: bool, utok: u32) {
         let variant = ds.kind.as_slice()[d as usize] == decls.DK_VARIANT;
         let adt = if variant then ds.parent.as_slice()[d as usize] else d;
         let sk = self.tq.sh.kind_of(adt);
@@ -265,10 +345,46 @@ impl tc_rows.Typeck {
             return;
         }
         if sg.cx.tab.tag_of(pt) != types.TK_ADT || sg.cx.tab.a_of(pt) != adt {
-            let found = self.adt_generic(sg, adt);
+            let found = if alias_d != NONE then self.alias_generic(sg, alias_d) else self.adt_generic(sg, adt);
             self.mismatch_pat(&sg.cx.tab, n, found, ty);
             self.sub_err(tree, n, slot, lvl);
             return;
+        }
+        if alias_d != NONE {
+            let target = sg.cx.ty.as_slice()[alias_d as usize];
+            let glo = sg.cx.gens.lo.as_slice()[alias_d as usize];
+            let ghi = sg.cx.gens.lo.as_slice()[alias_d as usize + 1];
+            let ag_n = (ghi - glo) as usize;
+            let b = self.binds.len();
+            for _ in 0..ag_n {
+                self.binds.push(NONE);
+            }
+            if !self.match_ty(&sg.cx.tab, target, pt, b, ag_n) {
+                self.binds.truncate(b);
+                let found = self.alias_generic(sg, alias_d);
+                self.mismatch_pat(&sg.cx.tab, n, found, ty);
+                self.sub_err(tree, n, slot, lvl);
+                return;
+            }
+            for i in 0..ag_n {
+                if self.binds.as_slice()[b + i] == NONE {
+                    self.binds.truncate(b);
+                    self.report(202, tc_rows.C_INFER, n as% u32, NONE, NONE, NONE);
+                    self.sub_err(tree, n, slot, lvl);
+                    return;
+                }
+            }
+            if ag_n > 0 {
+                self.args.clear();
+                for i in 0..ag_n {
+                    self.push_bind(self.binds.as_slice()[b + i]);
+                }
+                let site = self.lw.sites.len();
+                self.lw.sites.add(self.it, utok, utok, alias_d, true, self.cur_d, false, self.args.as_slice());
+                self.lw.sites.set_defer(site, true);
+                self.lw.push_dsc_al(alias_d, self.args.as_slice());
+            }
+            self.binds.truncate(b);
         }
         let mut ftys = vec.Vec::<u32>.new();
         tc_useful.adt_fields(&mut sg.cx.tab, &self.tq.sh, &mut self.tq.pa, pt, vi, &mut ftys);
@@ -282,7 +398,7 @@ impl tc_rows.Typeck {
                 self.arity_pat(tree, n, nf, ks.len(), slot, lvl);
                 return;
             }
-            self.record_pattern(sg, ds, nm, tree, n, d, pt, pm, slot, lvl, e, through, c, vi, ftys.as_slice());
+            self.record_pattern(sg, ds, nm, tree, n, d, path_d, pt, pm, slot, lvl, e, through, c, vi, ftys.as_slice());
             return;
         }
         if paren {
@@ -305,12 +421,12 @@ impl tc_rows.Typeck {
         let _ = self.ctor(slot, c, vi as u64, 0);
     }
 
-    // A record pattern n `P.{ f: p, g }` of struct or record variant d (fields ftys) against the
-    // peeled type pt in mode pm: every field named once (E0105), and every one named (E0208
-    // `pattern-missing-field`) unless the pattern is faulty already; a struct with a private
-    // field is taken apart only inside its module (E0106 `pattern`, once: not where the path to
-    // a private struct through its module is reported).
-    fn record_pattern(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, tree: &ast.Ast, n: usize, d: u32, pt: u32, pm: u8, slot: u32, lvl: u32, e: u32, through: bool, c: u8, vi: u32, ftys: &[u32]) {
+    // A record pattern n `P.{ f: p, g }` of struct or record variant d (path_d for module
+    // visibility, fields ftys) against the peeled type pt in mode pm: every field named once
+    // (E0105), and every one named (E0208 `pattern-missing-field`) unless the pattern is faulty
+    // already; a struct with a private field is taken apart only inside its module (E0106
+    // `pattern`, once: not where the path to a private struct through its module is reported).
+    fn record_pattern(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, tree: &ast.Ast, n: usize, d: u32, path_d: u32, pt: u32, pm: u8, slot: u32, lvl: u32, e: u32, through: bool, c: u8, vi: u32, ftys: &[u32]) {
         let nf = ftys.len();
         let (flo, fhi) = layout.run_of(self.tq.mem_k.as_slice(), d);
         let mut hidden = false;
@@ -324,7 +440,7 @@ impl tc_rows.Typeck {
                 }
             }
             if fd != NONE {
-                let reported = through && ds.flags.as_slice()[d as usize] & decls.F_PUB == 0 && ds.module.as_slice()[d as usize] != self.module;
+                let reported = through && ds.flags.as_slice()[path_d as usize] & decls.F_PUB == 0 && ds.module.as_slice()[path_d as usize] != self.module;
                 // reported at the path: the pattern is still an error of this body
                 if !reported {
                     self.report_span(106, tc_rows.C_PATTERN, e, e, n as% u32, d, fd, NONE);
@@ -694,21 +810,41 @@ impl tc_rows.Typeck {
         return tab.intern(types.TK_TUPLE, 0, 0);
     }
 
-    // `A<T1000, T1001, ..>`: stage0's stand-in for a pattern of struct or enum adt.
-    fn adt_generic(&mut self, sg: &mut sigs.Sigs, adt: u32) -> u32 {
+    fn fill_placeholder_args(&mut self, sg: &mut sigs.Sigs, d: u32) -> usize {
         let g = &sg.cx.gens;
-        let k = (g.lo.as_slice()[adt as usize + 1] - g.lo.as_slice()[adt as usize]) as usize;
-        let tab = &mut sg.cx.tab;
+        let lo = g.lo.as_slice()[d as usize] as usize;
+        let hi = g.lo.as_slice()[d as usize + 1] as usize;
+        let k = hi - lo;
         self.args.clear();
         for i in 0..k {
-            let p = tab.key(types.TK_PARAM, 1000 + i as% u32, 0);
-            self.args.push(p);
+            if g.is_const.as_slice()[lo + i] {
+                self.args.push(types.GA_PARAM);
+                self.args.push(1000 + i as% u32);
+                self.args.push(0);
+            } else {
+                let p = sg.cx.tab.key(types.TK_PARAM, 1000 + i as% u32, 0);
+                self.push_bind(p);
+            }
         }
+        return k;
+    }
+
+    // `A<T1000, T1001, ..>`: stage0's stand-in for a pattern of struct or enum adt.
+    fn adt_generic(&mut self, sg: &mut sigs.Sigs, adt: u32) -> u32 {
+        let k = self.fill_placeholder_args(sg, adt);
+        let tab = &mut sg.cx.tab;
         tab.begin();
         for i in 0..k {
-            tab.push_garg(types.GA_TYPE, self.args.as_slice()[i], 0);
+            tab.push_garg(self.args.as_slice()[3 * i], self.args.as_slice()[3 * i + 1], self.args.as_slice()[3 * i + 2]);
         }
         return tab.intern(types.TK_ADT, adt, 0);
+    }
+
+    fn alias_generic(&mut self, sg: &mut sigs.Sigs, alias_d: u32) -> u32 {
+        let target = sg.cx.ty.as_slice()[alias_d as usize];
+        let k = self.fill_placeholder_args(sg, alias_d);
+        if k == 0 { return target; }
+        return sg.cx.tab.subst(target, self.args.as_slice());
     }
 
     fn push_pat(&mut self, n: usize, ty: u32, m: u8, slot: u32, lvl: u32) {

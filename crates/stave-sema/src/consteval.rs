@@ -1190,7 +1190,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                         }
                         None => self.explained(),
                     },
-                    DeclKind::Variant => self.decide_variant(d, &[], want, None, steps),
+                    DeclKind::Variant => self.decide_variant(d, &[], want, None, None, steps),
                     DeclKind::Error => self.explained(),
                     _ => self.e0904(n, "a non-const item"),
                 }
@@ -1214,13 +1214,24 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         args: &[u32],
         want: Option<TypeId>,
         targs: Option<u32>,
+        alias_head: Option<(DeclId, Option<u32>)>,
         steps: &mut Vec<Step>,
     ) -> Option<TypeId> {
         let decl = *self.env.prog().decl(v)?;
-        let adt = self.env.adt_def(decl.parent)?;
+        let (adt_decl, gargs) = match alias_head {
+            Some((ad, at)) => self.resolve_alias_adt(ad, want, at)?,
+            None => {
+                let ad = decl.parent;
+                let ng = self.env.adt_def(ad)?.generics.len();
+                (ad, self.adt_args_from(ad, want, ng, targs)?)
+            }
+        };
+        if adt_decl != decl.parent {
+            return None;
+        }
+        let adt = self.env.adt_def(adt_decl)?;
         let idx = adt.variants.iter().position(|x| x.decl == v)?;
         let vd = adt.variants[idx].clone();
-        let gargs = self.adt_args_from(adt.decl, want, adt.generics.len(), targs)?;
         if vd.fields.len() != args.len() {
             return None;
         }
@@ -1233,7 +1244,84 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         Some(self.env.mk_adt(adt.decl, gargs))
     }
 
-    /// The type args of ADT `d` from the expected type (consts have declared types).
+    fn concrete_gargs(&mut self, params: &[Option<TypeId>], targs: Option<u32>) -> Option<Vec<GArg>> {
+        let ga = targs?;
+        let icx = self.te.icx;
+        let nodes = icx.kids_vec(ga);
+        if nodes.len() != params.len() {
+            return None;
+        }
+        let args: Vec<GArg> =
+            nodes.iter().zip(params).map(|(&a, &c)| lower_garg(self.env, self.te, a, c)).collect();
+        let concrete = args.iter().all(|a| match a {
+            GArg::Type(t) => !self.env.has_params(*t) && !self.is_err(*t),
+            GArg::Const(c) => matches!(c, ConstArg::Value(_)),
+        });
+        concrete.then_some(args)
+    }
+
+    fn resolve_alias_adt(
+        &mut self,
+        d: DeclId,
+        want: Option<TypeId>,
+        targs: Option<u32>,
+    ) -> Option<(DeclId, Vec<GArg>)> {
+        let (gens, target) = self.env.alias_target(d)?;
+        if gens.is_empty() {
+            if targs.is_some() {
+                return None;
+            }
+            let TypeKind::Adt { def, args } = self.env.kind(target).clone() else { return None };
+            return Some((def, args.to_vec()));
+        }
+        let params: Vec<Option<TypeId>> = gens.iter().map(|g| g.is_const.then_some(g.const_ty)).collect();
+        if let Some(gargs) = self.concrete_gargs(&params, targs) {
+            let sub = self.env.subst(target, &gargs, None);
+            let TypeKind::Adt { def, args } = self.env.kind(sub).clone() else { return None };
+            return Some((def, args.to_vec()));
+        }
+        if let TypeKind::Adt { def, .. } = self.env.kind(target).clone()
+            && let Some(TypeKind::Adt { def: wd, args: wargs }) = want.map(|w| self.env.kind(w).clone())
+            && wd == def
+        {
+            return Some((def, wargs.to_vec()));
+        }
+        None
+    }
+
+    fn alias_enum_variant(
+        &mut self,
+        d: DeclId,
+        vname: crate::ids::Sym,
+        targs: Option<u32>,
+    ) -> Option<DeclId> {
+        let (gens, target) = self.env.alias_target(d)?;
+        let direct_adt = match self.env.kind(target) {
+            TypeKind::Adt { def, .. } => Some(*def),
+            _ => None,
+        };
+        let adt_decl = match direct_adt {
+            Some(def) => def,
+            None if !gens.is_empty() => {
+                let params: Vec<Option<TypeId>> =
+                    gens.iter().map(|g| g.is_const.then_some(g.const_ty)).collect();
+                let gargs = self.concrete_gargs(&params, targs)?;
+                let sub = self.env.subst(target, &gargs, None);
+                match self.env.kind(sub) {
+                    TypeKind::Adt { def, .. } => *def,
+                    _ => return None,
+                }
+            }
+            None => return None,
+        };
+        let adt = self.env.adt_def(adt_decl)?;
+        if !adt.is_enum {
+            return None;
+        }
+        let vd = self.env.prog().members.get(&(adt_decl, vname)).copied()?;
+        self.env.prog().decl(vd).is_some_and(|x| x.kind == DeclKind::Variant).then_some(vd)
+    }
+
     /// The type args of ADT `d`: those of the expected type, else its turbofish `targs`
     /// (`W::<u16>.{ .. }` with nothing expected) when they are concrete. The expected type comes
     /// first: in a const ctor's body evaluated for a call it is the instance, while the
@@ -1253,21 +1341,23 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         {
             return Some(args.to_vec());
         }
-        let ga = targs?;
-        let icx = self.te.icx;
         let params: Vec<Option<TypeId>> =
             self.env.adt_def(d)?.generics.iter().map(|g| g.is_const.then_some(g.const_ty)).collect();
-        let nodes = icx.kids_vec(ga);
-        if nodes.len() != count || params.len() != count {
-            return None;
+        self.concrete_gargs(&params, targs)
+    }
+
+    fn resolve_head(
+        &mut self,
+        prim: u32,
+        res: Res,
+        alias_head: Option<(DeclId, Option<u32>)>,
+        want: Option<TypeId>,
+        steps: &mut Vec<Step>,
+    ) -> Option<TypeId> {
+        match (res, alias_head) {
+            (Res::Decl(v), Some(ah)) => self.decide_variant(v, &[], want, None, Some(ah), steps),
+            (p, _) => self.head_path(prim, p, want, steps),
         }
-        let args: Vec<GArg> =
-            nodes.iter().zip(&params).map(|(&a, &c)| lower_garg(self.env, self.te, a, c)).collect();
-        let concrete = args.iter().all(|a| match a {
-            GArg::Type(t) => !self.env.has_params(*t) && !self.is_err(*t),
-            GArg::Const(c) => matches!(c, ConstArg::Value(_)),
-        });
-        concrete.then_some(args)
     }
 
     fn decide_postfix(&mut self, n: u32, kids: &[u32], want: Option<TypeId>) -> Option<Ty> {
@@ -1316,6 +1406,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         let mut path: Option<Res> = None;
         // the turbofish of the current path segment (`W::<u16>.{ .. }`): the ADT's type args
         let mut targs: Option<u32> = None;
+        let mut alias_head: Option<(DeclId, Option<u32>)> = None;
         if icx.is(pa, Term::Ident) {
             path = icx.use_at(prim, pa).map(|u| u.res);
             targs = icx.kids_vec(prim).iter().copied().find(|&c| icx.kind(c) == Some(NodeKind::GenericArgs));
@@ -1330,6 +1421,8 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                 let seg = p + 1;
                 if let Some(u) = icx.use_at(prim, seg) {
                     path = Some(u.res);
+                    alias_head = None;
+                    targs = None;
                     p += 2;
                     if icx.is(p, Term::ColonColon) {
                         p = icx.angle_end(p + 1).0;
@@ -1339,10 +1432,21 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                     }
                     continue;
                 }
+                if cur.is_none()
+                    && let Some(Res::Decl(d)) = path
+                    && self.env.prog().decl(d).is_some_and(|x| x.kind == DeclKind::TypeAlias)
+                    && let Some(vd) = self.alias_enum_variant(d, icx.sym(seg), targs)
+                    && !icx.is(p + 2, Term::ColonColon)
+                {
+                    alias_head = Some((d, targs.take()));
+                    path = Some(Res::Decl(vd));
+                    p += 2;
+                    continue;
+                }
                 // the receiver first: a const it names is evaluated (a cycle is found there)
                 let base = match cur {
                     Some(c) => c,
-                    None => self.head_path(prim, path.take()?, None, &mut steps)?,
+                    None => self.resolve_head(prim, path.take()?, alias_head.take(), None, &mut steps)?,
                 };
                 // a method call on a value (`G.len()`, `x.select(a, b)`)
                 if icx.is(p + 2, Term::LParen) || icx.is(p + 2, Term::ColonColon) {
@@ -1371,7 +1475,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
             if t == Term::Dot as u8 && icx.is(p + 1, Term::IntLit) {
                 let base = match cur {
                     Some(c) => c,
-                    None => self.head_path(prim, path.take()?, None, &mut steps)?,
+                    None => self.resolve_head(prim, path.take()?, alias_head.take(), None, &mut steps)?,
                 };
                 let i: usize = icx.tok_str(p + 1).parse().ok()?;
                 let TypeKind::Tuple(ts) = self.env.kind(base).clone() else { return None };
@@ -1395,7 +1499,8 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                     && self.env.prog().decl(d).is_some_and(|x| x.kind == DeclKind::Variant)
                 {
                     path = None;
-                    let vt = self.decide_variant(d, &args, want, targs, &mut steps)?;
+                    let ah = alias_head.take();
+                    let vt = self.decide_variant(d, &args, want, targs, ah, &mut steps)?;
                     if !self.size_ok(n, vt) {
                         return None;
                     }
@@ -1422,7 +1527,8 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                 let sl = *kids.get(kid)?;
                 kid += 1;
                 let Some(Res::Decl(d)) = path.take() else { return self.e0904(n, "a non-const item") };
-                let st = self.decide_struct(d, sl, want, targs, &mut steps)?;
+                let ah = alias_head.take();
+                let st = self.decide_struct(d, sl, want, targs, ah, &mut steps)?;
                 if !self.size_ok(n, st) {
                     return None;
                 }
@@ -1435,7 +1541,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                 kid += 1;
                 let base = match cur {
                     Some(c) => c,
-                    None => self.head_path(prim, path.take()?, None, &mut steps)?,
+                    None => self.resolve_head(prim, path.take()?, alias_head.take(), None, &mut steps)?,
                 };
                 let TypeKind::Array { elem, .. } = self.env.kind(base).clone() else { return None };
                 let us = self.fx(ids::USIZE);
@@ -1453,7 +1559,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         }
         let ty = match cur {
             Some(c) => c,
-            None => self.head_path(prim, path?, want, &mut steps)?,
+            None => self.resolve_head(prim, path?, alias_head.take(), want, &mut steps)?,
         };
         self.steps.insert(n, steps);
         Some(Ty::T(ty))
@@ -1543,13 +1649,38 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         sl: u32,
         want: Option<TypeId>,
         targs: Option<u32>,
+        alias_head: Option<(DeclId, Option<u32>)>,
         steps: &mut Vec<Step>,
     ) -> Option<TypeId> {
         let icx = self.te.icx;
         let decl = *self.env.prog().decl(d)?;
-        let (adt_decl, vidx) = match decl.kind {
-            DeclKind::Struct => (d, None),
-            DeclKind::Variant => (decl.parent, Some(d)),
+        let (adt_decl, vidx, gargs) = match decl.kind {
+            DeclKind::Struct => {
+                let ng = self.env.adt_def(d)?.generics.len();
+                (d, None, self.adt_args_from(d, want, ng, targs)?)
+            }
+            DeclKind::Variant => {
+                let (ad, gargs) = match alias_head {
+                    Some((alias_d, at)) => self.resolve_alias_adt(alias_d, want, at)?,
+                    None => {
+                        let ad = decl.parent;
+                        let ng = self.env.adt_def(ad)?.generics.len();
+                        (ad, self.adt_args_from(ad, want, ng, targs)?)
+                    }
+                };
+                if ad != decl.parent {
+                    return None;
+                }
+                (ad, Some(d), gargs)
+            }
+            DeclKind::TypeAlias => {
+                let (ad, gargs) = self.resolve_alias_adt(d, want, targs)?;
+                let adt = self.env.adt_def(ad)?;
+                if adt.is_enum {
+                    return None;
+                }
+                (ad, None, gargs)
+            }
             _ => return None,
         };
         let adt = self.env.adt_def(adt_decl)?;
@@ -1561,7 +1692,6 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         if vd.shape != VariantShape::Record {
             return None;
         }
-        let gargs = self.adt_args_from(adt_decl, want, adt.generics.len(), targs)?;
         let mut fields = Vec::new();
         let mut seen: Vec<(usize, u32)> = Vec::new();
         let mut faulty = false;

@@ -939,7 +939,7 @@ pub fn struct_pattern_fields(x: &In, fl: &mut Fl, it: u32, base: usize, p: usize
         fl.bad = true;
         return;
     }
-    let d = x.sg.cx.uses.target.as_slice()[hi - 1];
+    let d = cg_whole.alias_struct_decl(x.sg, x.ds, x.sg.cx.uses.off.as_slice()[hi - 1], x.t.start.as_slice()[consteval.path_end(x.t, a) as usize], x.sg.cx.uses.target.as_slice()[hi - 1]);
     if d as usize >= x.ds.decls() || x.ds.kind.as_slice()[d as usize] != decls.DK_STRUCT { return; }
     let ks = tree.kids.row(p);
     for j in 0..ks.len() {

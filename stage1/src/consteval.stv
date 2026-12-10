@@ -2947,16 +2947,8 @@ fn ce_lower(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
 
 // Concrete generic arguments for ADT `d`: from `want` first (in a const-ctor body `want` holds
 // the concrete instance while the turbofish names the body's own params), else from `targs`.
-fn adt_args_from(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, want: u32, targs: u32, out: &mut vec.Vec<u32>) -> bool {
+fn concrete_ce_gargs(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, count: usize, targs: u32, out: &mut vec.Vec<u32>) -> bool {
     out.clear();
-    let glo = cx.gens.lo.as_slice()[d as usize];
-    let ghi = cx.gens.lo.as_slice()[d as usize + 1];
-    let count = (ghi - glo) as usize;
-    if count == 0 { return true; }
-    if want != NONE && want != types.ERR && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.a_of(want) == d {
-        out.extend_from_slice(cx.tab.x(want));
-        return out.len() == 3 * count;
-    }
     if targs == NONE { return false; }
     let r = ce_lower(cx, tree, t, nm, set, cut, ds, ce, it, sc, targs as usize, true, d, out);
     if ce.pend || r == types.ERR || out.len() != 3 * count { return false; }
@@ -2971,6 +2963,73 @@ fn adt_args_from(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Intern
         k = k + 3;
     }
     return true;
+}
+
+fn adt_args_from(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, want: u32, targs: u32, out: &mut vec.Vec<u32>) -> bool {
+    out.clear();
+    let glo = cx.gens.lo.as_slice()[d as usize];
+    let ghi = cx.gens.lo.as_slice()[d as usize + 1];
+    let count = (ghi - glo) as usize;
+    if count == 0 { return true; }
+    if want != NONE && want != types.ERR && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.a_of(want) == d {
+        out.extend_from_slice(cx.tab.x(want));
+        return out.len() == 3 * count;
+    }
+    return concrete_ce_gargs(cx, tree, t, nm, set, cut, ds, ce, it, sc, d, count, targs, out);
+}
+
+// Resolves type alias `d` to `(underlying adt decl, out = adt gargs)` or `(NONE, false if non-ADT)`.
+fn alias_adt_args(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, want: u32, targs: u32, out: &mut vec.Vec<u32>) -> (u32, bool) {
+    out.clear();
+    if (d as usize) >= cx.ty.len() || !cx.ready.as_slice()[d as usize] { return (NONE, false); }
+    let target = cx.ty.as_slice()[d as usize];
+    if target == NONE || target == types.ERR || has_error(&cx.tab, target) { return (NONE, false); }
+    let glo = cx.gens.lo.as_slice()[d as usize];
+    let ghi = cx.gens.lo.as_slice()[d as usize + 1];
+    let count = (ghi - glo) as usize;
+    if count == 0 {
+        if targs != NONE || cx.tab.tag_of(target) != types.TK_ADT { return (NONE, false); }
+        out.extend_from_slice(cx.tab.x(target));
+        return (cx.tab.a_of(target), true);
+    }
+    let mut al_args = vec.Vec::<u32>.new();
+    if concrete_ce_gargs(cx, tree, t, nm, set, cut, ds, ce, it, sc, d, count, targs, &mut al_args) {
+        if cx.tab.subst_height(target, al_args.as_slice()) > types.MAX_HEIGHT { return (NONE, false); }
+        let sub = cx.tab.subst(target, al_args.as_slice());
+        if sub == types.ERR || cx.tab.tag_of(sub) != types.TK_ADT { return (NONE, false); }
+        out.extend_from_slice(cx.tab.x(sub));
+        return (cx.tab.a_of(sub), true);
+    }
+    if cx.tab.tag_of(target) != types.TK_ADT { return (NONE, true); }
+    let def = cx.tab.a_of(target);
+    if !ce.pend && want != NONE && want != types.ERR && cx.tab.tag_of(want) == types.TK_ADT && cx.tab.a_of(want) == def {
+        out.extend_from_slice(cx.tab.x(want));
+        return (def, true);
+    }
+    return (NONE, true);
+}
+
+fn alias_enum_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, it: u32, sc: Scope, d: u32, vname: u32, targs: u32) -> u32 {
+    if vname == NONE || (d as usize) >= cx.ty.len() || !cx.ready.as_slice()[d as usize] { return NONE; }
+    let target = cx.ty.as_slice()[d as usize];
+    if target == NONE || target == types.ERR || has_error(&cx.tab, target) { return NONE; }
+    let mut adt_d = NONE;
+    if cx.tab.tag_of(target) == types.TK_ADT {
+        adt_d = cx.tab.a_of(target);
+    } else {
+        let glo = cx.gens.lo.as_slice()[d as usize];
+        let ghi = cx.gens.lo.as_slice()[d as usize + 1];
+        let count = (ghi - glo) as usize;
+        if count > 0 {
+            let mut al_args = vec.Vec::<u32>.new();
+            if concrete_ce_gargs(cx, tree, t, nm, set, cut, ds, ce, it, sc, d, count, targs, &mut al_args) && cx.tab.subst_height(target, al_args.as_slice()) <= types.MAX_HEIGHT {
+                let sub = cx.tab.subst(target, al_args.as_slice());
+                if sub != types.ERR && cx.tab.tag_of(sub) == types.TK_ADT { adt_d = cx.tab.a_of(sub); }
+            }
+        }
+    }
+    if adt_d == NONE || ds.kind.as_slice()[adt_d as usize] != decls.DK_ENUM { return NONE; }
+    return ds.member_kind(adt_d, vname, decls.DK_VARIANT);
 }
 
 fn mk_adt(tab: &mut types.Table, d: u32, gargs: &[u32]) -> u32 {
@@ -3202,7 +3261,7 @@ fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
     }
     if dk == decls.DK_VARIANT {
         let empty = vec.Vec::<u32>.new();
-        return plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, target, empty.as_slice(), want, targs, NONE as usize, n);
+        return plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, target, empty.as_slice(), want, targs, NONE, NONE as usize, n);
     }
     // an erroneous decl has its own error
     if dk == decls.DK_ERROR {
@@ -3227,7 +3286,7 @@ fn args_undecided(cx: &mut Cx, tree: &ast.Ast, ce: &CeCache, ev: &mut Ev, r0: us
     }
 }
 
-fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, var_d: u32, args: &[u32], want: u32, targs: u32, at: usize, unit: usize) -> u32 {
+fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, var_d: u32, args: &[u32], want: u32, targs: u32, alias_d: u32, at: usize, unit: usize) -> u32 {
     let from_call = at != NONE as usize;
     let adt_d = ds.parent.as_slice()[var_d as usize];
     if adt_d == NONE || (adt_d as usize) >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[adt_d as usize] == NONE {
@@ -3254,7 +3313,13 @@ fn plan_variant(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     let mut gargs = vec.Vec::<u32>.new();
     let sc = cx.sc;
     let r0 = cx.rep.len();
-    if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
+    if alias_d != NONE {
+        let (ad, ok) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
+        if ad != adt_d {
+            if ok { args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit); } else { ev.fail(CV_FAIL); }
+            return NONE;
+        }
+    } else if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
         args_undecided(cx, tree, ce, ev, r0, if from_call then at else unit);
         return NONE;
     }
@@ -3290,14 +3355,38 @@ fn check_field_vis(cx: &mut Cx, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev
     return false;
 }
 
-fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, d: u32, sl: usize, want: u32, targs: u32, at: usize) -> u32 {
+fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, d: u32, sl: usize, want: u32, targs: u32, alias_d: u32, at: usize) -> u32 {
     let dk = ds.kind.as_slice()[d as usize];
     let mut adt_d = d;
     let mut vi: u32 = 0;
     let mut is_enum = false;
+    let mut gargs = vec.Vec::<u32>.new();
+    let sc = cx.sc;
+    let r0 = cx.rep.len();
+    let mut has_gargs = false;
     if dk == decls.DK_VARIANT {
         adt_d = ds.parent.as_slice()[d as usize];
         is_enum = true;
+        if alias_d != NONE {
+            let (ad, ok) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, alias_d, want, targs, &mut gargs);
+            if ad != adt_d {
+                if ok { args_undecided(cx, tree, ce, ev, r0, at); } else { ev.fail(CV_FAIL); }
+                return NONE;
+            }
+            has_gargs = true;
+        }
+    } else if dk == decls.DK_TYPE_ALIAS {
+        let (ad, ok) = alias_adt_args(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, d, want, targs, &mut gargs);
+        if ad == NONE {
+            if ok { args_undecided(cx, tree, ce, ev, r0, at); } else { ev.fail(CV_FAIL); }
+            return NONE;
+        }
+        adt_d = ad;
+        if ds.kind.as_slice()[adt_d as usize] != decls.DK_STRUCT {
+            ev.fail(CV_FAIL);
+            return NONE;
+        }
+        has_gargs = true;
     } else if dk != decls.DK_STRUCT {
         ev.fail(CV_FAIL);
         return NONE;
@@ -3320,10 +3409,7 @@ fn plan_struct(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     }
     let flo = cx.var_flo.as_slice()[vrow] as usize;
     let fn_ = cx.var_fn.as_slice()[vrow] as usize;
-    let mut gargs = vec.Vec::<u32>.new();
-    let sc = cx.sc;
-    let r0 = cx.rep.len();
-    if !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
+    if !has_gargs && !adt_args_from(cx, tree, t, nm, set, cut, ds, ce, ev.it, sc, adt_d, want, targs, &mut gargs) {
         args_undecided(cx, tree, ce, ev, r0, at);
         return NONE;
     }
@@ -3579,6 +3665,14 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
     return plan_postfix_steps(cx, tree, t, nm, set, cut, ds, ce, ev, g, want, head_ty, path_u, targs, p0, 1, step_lo, sub_lo);
 }
 
+fn plan_head(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, n: usize, u: u32, alias_var: u32, alias_d: u32, want: u32, targs: u32) -> u32 {
+    if alias_var != NONE {
+        let empty = vec.Vec::<u32>.new();
+        return plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, alias_var, empty.as_slice(), want, targs, alias_d, NONE as usize, n);
+    }
+    return plan_head_path(cx, tree, t, nm, set, cut, ds, ce, ev, n, u, want, targs);
+}
+
 fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ce: &mut CeCache, ev: &mut Ev, g: usize, want: u32, cur0: u32, path_u0: u32, targs0: u32, p0: u32, kid0: usize, step_lo: usize, sub_lo: u32) -> (u32, u32, u32) {
     let base = ev.base;
     let it = ev.it;
@@ -3589,6 +3683,8 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
     let mut cur = cur0;
     let mut path_u = path_u0;
     let mut targs = targs0;
+    let mut alias_var = NONE;
+    let mut alias_d = NONE;
     let mut p = p0;
     let mut kid = kid0;
     while p < end {
@@ -3598,6 +3694,9 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             if cur == NONE {
                 let u = use_at(cx, it, (prim - base) as% u32, t.start.as_slice()[seg as usize]);
                 if u != NONE {
+                    alias_var = NONE;
+                    alias_d = NONE;
+                    targs = NONE;
                     path_u = u;
                     p = p + 2;
                     if p < end && tk(t, p) == terminals.T_COLON_COLON {
@@ -3614,10 +3713,25 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                     }
                     continue;
                 }
+                if alias_var == NONE && path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_DECL {
+                    let ad = cx.uses.target.as_slice()[path_u as usize];
+                    if ds.kind.as_slice()[ad as usize] == decls.DK_TYPE_ALIAS && !(p + 2 < end && tk(t, p + 2) == terminals.T_COLON_COLON) {
+                        let vd = alias_enum_variant(cx, tree, t, nm, set, cut, ds, ce, it, cx.sc, ad, name_of(nm, seg), targs);
+                        if vd != NONE {
+                            alias_var = vd;
+                            alias_d = ad;
+                            path_u = NONE;
+                            p = p + 2;
+                            continue;
+                        }
+                    }
+                }
             }
             if cur == NONE {
-                cur = plan_head_path(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, NONE, targs);
+                cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, NONE, targs);
                 path_u = NONE;
+                alias_var = NONE;
+                alias_d = NONE;
                 targs = NONE;
                 if cur == NONE { return (NONE, 0, 0); }
             }
@@ -3675,8 +3789,10 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
         }
         if tok_k == terminals.T_DOT && p + 1 < end && tk(t, p + 1) == terminals.T_INT_LIT {
             if cur == NONE {
-                cur = plan_head_path(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, NONE, targs);
+                cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, NONE, targs);
                 path_u = NONE;
+                alias_var = NONE;
+                alias_d = NONE;
                 targs = NONE;
                 if cur == NONE { return (NONE, 0, 0); }
             }
@@ -3704,26 +3820,24 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 kid = kid + 1;
                 args.extend_from_slice(tree.kids.row(ac));
             }
-            if cur == NONE && path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_DECL {
+            let mut var_d = NONE;
+            let mut var_ad = NONE;
+            if cur == NONE && alias_var != NONE {
+                var_d = alias_var;
+                var_ad = alias_d;
+                alias_var = NONE;
+                alias_d = NONE;
+            }
+            let call_targs = targs;
+            if var_d != NONE {
+                targs = NONE;
+            } else if cur == NONE && path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_DECL {
                 let d = cx.uses.target.as_slice()[path_u as usize];
                 path_u = NONE;
-                let call_targs = targs;
                 targs = NONE;
                 if ds.kind.as_slice()[d as usize] == decls.DK_VARIANT {
-                    let s0 = ev.sub_node.len();
-                    let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, call_targs, g, NONE as usize);
-                    if vt == NONE { return (NONE, 0, 0); }
-                    if ev.sub_node.len() > s0 {
-                        let last_s = ev.sub_node.len() - 1;
-                        ev.sub_size_ty.as_mut_slice()[last_s] = vt;
-                    } else if !check_size(cx, tree, ds, ev, g, vt) {
-                        return (NONE, 0, 0);
-                    }
-                    cur = vt;
-                    p = close + 1;
-                    continue;
-                }
-                if cx.is_const_ctor(d) {
+                    var_d = d;
+                } else if cx.is_const_ctor(d) {
                     let s0 = ev.sub_node.len();
                     let ct = plan_ctor(cx, tree, t, nm, set, cut, ds, ce, ev, d, args.as_slice(), want, call_targs, close + 1, kid, step_lo);
                     if ct == NONE {
@@ -3743,6 +3857,20 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                     continue;
                 }
             }
+            if var_d != NONE {
+                let s0 = ev.sub_node.len();
+                let vt = plan_variant(cx, tree, t, nm, set, cut, ds, ce, ev, var_d, args.as_slice(), want, call_targs, var_ad, g, NONE as usize);
+                if vt == NONE { return (NONE, 0, 0); }
+                if ev.sub_node.len() > s0 {
+                    let last_s = ev.sub_node.len() - 1;
+                    ev.sub_size_ty.as_mut_slice()[last_s] = vt;
+                } else if !check_size(cx, tree, ds, ev, g, vt) {
+                    return (NONE, 0, 0);
+                }
+                cur = vt;
+                p = close + 1;
+                continue;
+            }
             ev.form(cx, tree, g, W_CALL);
             return (NONE, 0, 0);
         }
@@ -3754,16 +3882,19 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
             }
             let sl = base + ks[kid] as usize;
             kid = kid + 1;
-            if cur != NONE || path_u == NONE || cx.uses.tag.as_slice()[path_u as usize] != resolve.TAG_DECL {
+            if cur != NONE || (alias_var == NONE && (path_u == NONE || cx.uses.tag.as_slice()[path_u as usize] != resolve.TAG_DECL)) {
                 ev.form(cx, tree, g, W_NON_CONST);
                 return (NONE, 0, 0);
             }
-            let d = cx.uses.target.as_slice()[path_u as usize];
+            let d = if alias_var != NONE then alias_var else cx.uses.target.as_slice()[path_u as usize];
+            let ad = alias_d;
+            alias_var = NONE;
+            alias_d = NONE;
             path_u = NONE;
             let lit_targs = targs;
             targs = NONE;
             let s0 = ev.sub_node.len();
-            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, want, lit_targs, g);
+            let st = plan_struct(cx, tree, t, nm, set, cut, ds, ce, ev, d, sl, want, lit_targs, ad, g);
             if st == NONE {
                 if ev.post_faulty {
                     ev.post_faulty = false;
@@ -3794,8 +3925,10 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 return (NONE, 0, 0);
             }
             if cur == NONE {
-                cur = plan_head_path(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, NONE, targs);
+                cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, NONE, targs);
                 path_u = NONE;
+                alias_var = NONE;
+                alias_d = NONE;
                 targs = NONE;
                 if cur == NONE { return (NONE, 0, 0); }
             }
@@ -3828,7 +3961,7 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
         return (NONE, 0, 0);
     }
     if cur == NONE {
-        cur = plan_head_path(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, want, targs);
+        cur = plan_head(cx, tree, t, nm, set, cut, ds, ce, ev, prim, path_u, alias_var, alias_d, want, targs);
         if cur == NONE { return (NONE, 0, 0); }
     }
     let step_cnt = ev.s_kind.len() - step_lo;

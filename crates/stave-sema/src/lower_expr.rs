@@ -1062,12 +1062,7 @@ impl<'a> FnCx<'a> {
                         Some(Target::Variant { index, ty, .. }) => (*index, *ty),
                         _ => return self.fail_at(Some(tok), "a variant value without a target"),
                     };
-                    let ty = self.sub(ty);
-                    if !matches!(self.kind(ty), TypeKind::Adt { .. }) {
-                        return self.fail_at(Some(tok), "variant value type");
-                    }
-                    let i = self.int(idx as i128);
-                    E::V(self.opn(Op::EnumMake, ty, &[i]), ty)
+                    self.variant_make(idx, ty, Some(tok))
                 }
                 _ => self.fail_at(Some(tok), "not a value"),
             },
@@ -1297,12 +1292,28 @@ impl<'a> FnCx<'a> {
             Cur::TypeRel => {
                 let node = if only { prim } else { n };
                 let end = icx.end_tok(node);
-                if matches!(self.target(end), Some(Target::Fn { .. })) {
-                    self.fn_item_target(end, node)
-                } else {
-                    self.fail(n, "type-relative path is not a value")
-                }
+                self.type_rel_value(end, node, n)
             }
+        }
+    }
+
+    fn variant_make(&mut self, idx: u32, ty: TypeId, tok: Option<u32>) -> E {
+        let ty = self.sub(ty);
+        if !matches!(self.kind(ty), TypeKind::Adt { .. }) {
+            return self.fail_at(tok, "variant value type");
+        }
+        let i = self.int(idx as i128);
+        E::V(self.opn(Op::EnumMake, ty, &[i]), ty)
+    }
+
+    fn type_rel_value(&mut self, end: u32, val_node: u32, err_node: u32) -> E {
+        match self.target(end) {
+            Some(Target::Fn { .. }) => self.fn_item_target(end, val_node),
+            Some(Target::Variant { index, ty, .. }) => {
+                let (idx, ty) = (*index, *ty);
+                self.variant_make(idx, ty, Some(end))
+            }
+            _ => self.fail(err_node, "type-relative path is not a value"),
         }
     }
 
@@ -1312,11 +1323,7 @@ impl<'a> FnCx<'a> {
             Cur::Path(res, tok) => self.path_val(res, tok, prim),
             Cur::TypeRel => {
                 let end = self.icx.end_tok(prim);
-                if matches!(self.target(end), Some(Target::Fn { .. })) {
-                    self.fn_item_target(end, prim)
-                } else {
-                    self.fail(prim, "type-relative path is not a value")
-                }
+                self.type_rel_value(end, prim, prim)
             }
         }
     }

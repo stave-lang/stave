@@ -454,29 +454,34 @@ impl lw.Lower {
         } else if dk == decls.DK_VARIANT {
             let end = x.tree.tok_end.as_slice()[n as usize] - 1;
             let r = x.fx.find(end);
-            if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_VARIANT {
-                self.internal(tok, "a variant value without a target");
-                self.never_value();
-                return;
-            }
-            let idx = x.fx.idx.as_slice()[r as usize];
-            let ty = self.sub(x, x.fx.val.as_slice()[r as usize]);
-            if !self.going() {
-                self.never_value();
-                return;
-            }
-            if ty == NONE || self.tab.tag_of(ty) != types.TK_ADT {
-                self.internal(tok, "variant value type");
-                self.never_value();
-                return;
-            }
-            let iv = self.int(idx as u64);
-            let ov = self.opn(ir_text_terminals.IR_T_ENUM_DOT_MAKE, ty, &[iv]);
-            self.value(ov, ty);
+            self.variant_fact(x, r, tok);
         } else {
             self.internal(tok, "not a value");
             self.never_value();
         }
+    }
+
+    // Lowers a resolved `T_VARIANT` target row `r` as a unit variant value.
+    pub fn variant_fact(&mut self, x: &lw.In, r: u32, tok: u32) {
+        if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_VARIANT {
+            self.internal(tok, "a variant value without a target");
+            self.never_value();
+            return;
+        }
+        let idx = x.fx.idx.as_slice()[r as usize];
+        let ty = self.sub(x, x.fx.val.as_slice()[r as usize]);
+        if !self.going() {
+            self.never_value();
+            return;
+        }
+        if ty == NONE || self.tab.tag_of(ty) != types.TK_ADT {
+            self.internal(tok, "variant value type");
+            self.never_value();
+            return;
+        }
+        let iv = self.int(idx as u64);
+        let ov = self.opn(ir_text_terminals.IR_T_ENUM_DOT_MAKE, ty, &[iv]);
+        self.value(ov, ty);
     }
 
     // Lowers a resolved `T_FN` target row `r` as a fn-item value of `ty_node`'s type.

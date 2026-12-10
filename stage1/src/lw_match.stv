@@ -11,7 +11,6 @@ import lw_pat_st;
 import mb_core;
 import pat_shape;
 import prims.sort;
-import resolve;
 import ir.generated.ir_text_terminals as irt;
 import ir.model;
 import ir.types;
@@ -154,16 +153,11 @@ impl lw.Lower {
         if ak != terminals.T_IDENT { return (lw_pat_st.TOP_COMPLEX, 0, 0); }
         let (is_name, _) = pat_shape.name_or_path(x.tree, x.t, q);
         if is_name { return (lw_pat_st.TOP_ANY, 0, 0); }
-        let u = x.sg.cx.uses.last(self.it, (q - self.base) as% u32);
-        if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
-            return (lw_pat_st.TOP_COMPLEX, 0, 0);
+        let (ak, d, vi) = pat_shape.adt_of(&x.sg.cx.uses, x.ds, x.nm, x.t, x.tree, &self.tab, self.it, self.base, q, dp_ty);
+        if ak == pat_shape.AK_VARIANT {
+            return (lw_pat_st.TOP_VAL, 0, vi as u64);
         }
-        let d = x.sg.cx.uses.target.as_slice()[u as usize];
-        let dk = x.ds.kind.as_slice()[d as usize];
-        if dk == decls.DK_VARIANT {
-            return (lw_pat_st.TOP_VAL, 0, x.ds.index.as_slice()[d as usize] as u64);
-        }
-        if dk == decls.DK_CONST {
+        if ak == pat_shape.AK_CONST {
             let (cst, cty, neg, mag) = consteval.const_value(&x.sg.cx, d);
             if cst != consteval.CV_OK || !mb_core.is_ty(cty) || (cty as usize) >= self.tab.len() {
                 return (lw_pat_st.TOP_COMPLEX, 0, 0);

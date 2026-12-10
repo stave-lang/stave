@@ -483,10 +483,22 @@ impl mb.Builder {
                     // a member of the path's value, or a name found through a type
                     let member = if called then rk == tc_facts.T_METHOD || (rk == tc_facts.T_BUILTIN && self.value_res(x, self.cw(c, C_U))) else rk == tc_facts.T_FIELD || rk == tc_facts.T_COLUMN;
                     if !member {
-                        if rk == tc_facts.T_BUILTIN || (rk == tc_facts.T_FN && !called) {
+                        if rk == tc_facts.T_BUILTIN || (rk == tc_facts.T_FN && !called) || (rk == tc_facts.T_VARIANT && !called) {
                             if rk == tc_facts.T_FN && q > pend {
                                 self.value(mb.V_CONST, 0, 0, 0, NONE);
                                 self.set_cw(c, C_VAL, 1);
+                            } else if rk == tc_facts.T_VARIANT && q > pend {
+                                let ty = x.fx.val.as_slice()[row as usize];
+                                if !mb_core.is_ty(ty) {
+                                    self.unknown(mir.Q_TARGET);
+                                    return;
+                                }
+                                self.emit_unit_variant(x, m, n, ty, x.tree.tok.as_slice()[n], seg);
+                                self.set_cw(c, C_VAL, 1);
+                                self.set_cw(c, C_NAME, NONE);
+                                self.set_cw(c, C_U, NONE);
+                                self.set_cw(c, C_P, q);
+                                continue;
                             }
                             self.set_cw(c, C_NAME, row);
                             self.set_cw(c, C_U, NONE);
@@ -496,13 +508,40 @@ impl mb.Builder {
                         if !called && q <= pend && row == NONE && ks.len() > 0 {
                             let pend0 = x.tree.tok_end.as_slice()[self.base + ks[0] as usize];
                             let fr = x.fx.find(pend0 - 1);
-                            if fr != NONE && x.fx.kind.as_slice()[fr as usize] == tc_facts.T_FN {
-                                self.value(mb.V_CONST, 0, 0, 0, NONE);
+                            let frk = if fr == NONE then tc_facts.T_UNK else x.fx.kind.as_slice()[fr as usize];
+                            if frk == tc_facts.T_FN || frk == tc_facts.T_VARIANT {
+                                if frk == tc_facts.T_FN {
+                                    self.value(mb.V_CONST, 0, 0, 0, NONE);
+                                } else {
+                                    let ty = x.fx.val.as_slice()[fr as usize];
+                                    if !mb_core.is_ty(ty) {
+                                        self.unknown(mir.Q_TARGET);
+                                        return;
+                                    }
+                                    let l0 = self.local_count(m);
+                                    self.emit_unit_variant(x, m, n, ty, x.tree.tok.as_slice()[n], seg);
+                                    let i = self.v_tag.len() - 1;
+                                    if self.v_tag.as_slice()[i] == mb.V_PLACE && self.v_local.as_slice()[i] >= l0 {
+                                        let rrow = m.lo(self.body, mir.P_LOCAL) + self.v_local.as_slice()[i] as usize;
+                                        m.l_mfrom.as_mut_slice()[rrow] = k0;
+                                        m.l_mto.as_mut_slice()[rrow] = k1;
+                                    }
+                                }
                                 self.set_cw(c, C_VAL, 1);
                                 self.set_cw(c, C_NAME, fr);
                                 self.set_cw(c, C_U, NONE);
                                 self.set_cw(c, C_P, q);
                                 continue;
+                            }
+                            let qk = consteval.tk(x.t, q);
+                            if qk == terminals.T_L_PAREN || qk == terminals.T_DOT_L_BRACE {
+                                let vr = x.fx.find(q);
+                                if vr != NONE && x.fx.kind.as_slice()[vr as usize] == tc_facts.T_VARIANT {
+                                    self.set_cw(c, C_NAME, NONE);
+                                    self.set_cw(c, C_U, NONE);
+                                    self.set_cw(c, C_P, q);
+                                    continue;
+                                }
                             }
                         }
                         self.unknown(if called then mir.Q_METHOD else mir.Q_FIELD);
@@ -716,9 +755,12 @@ impl mb.Builder {
             }
         } else {
             let name = self.cw(c, C_NAME);
-            if name != NONE && x.fx.kind.as_slice()[name as usize] == tc_facts.T_FN {
-                handled = true;
-                ty = x.fx.val.as_slice()[name as usize];
+            if name != NONE {
+                let nk = x.fx.kind.as_slice()[name as usize];
+                if nk == tc_facts.T_FN || nk == tc_facts.T_VARIANT {
+                    handled = true;
+                    ty = x.fx.val.as_slice()[name as usize];
+                }
             }
         }
         if !handled {

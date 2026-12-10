@@ -198,7 +198,7 @@ impl mb.Builder {
     // (a test), and the body is refused for a path that names nothing, another type's part, or
     // a decl of no other kind.
     fn adt_of(&mut self, x: &mb.In, q: usize, t: u32) -> (u32, u32, bool) {
-        let (ak, d, vi) = pat_shape.adt_of(&x.sg.cx.uses, x.ds, &x.sg.cx.tab, self.it, self.base, q, t);
+        let (ak, d, vi) = pat_shape.adt_of(&x.sg.cx.uses, x.ds, x.nm, x.t, x.tree, &x.sg.cx.tab, self.it, self.base, q, t);
         if ak == pat_shape.AK_BAD {
             self.unknown(mir.Q_PATTERN);
             return (NONE, 0, false);
@@ -781,7 +781,13 @@ impl mb.Builder {
             if pe == NONE { return true; }
             let u = x.sg.cx.uses.last(self.it, (q - self.base) as% u32);
             if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { return true; }
-            let d = x.sg.cx.uses.target.as_slice()[u as usize];
+            let mut d = x.sg.cx.uses.target.as_slice()[u as usize];
+            if x.ds.kind.as_slice()[d as usize] == decls.DK_TYPE_ALIAS && x.sg.cx.uses.off.as_slice()[u as usize] == x.t.start.as_slice()[pe as usize] {
+                let aty = x.sg.cx.ty.as_slice()[d as usize];
+                if aty != NONE && aty != types.ERR && x.sg.cx.tab.tag_of(aty) == types.TK_ADT {
+                    d = x.sg.cx.tab.a_of(aty);
+                }
+            }
             if x.ds.kind.as_slice()[d as usize] != decls.DK_STRUCT { return true; }
             let nx = consteval.tk(x.t, pe + 1);
             if nx == terminals.T_DOT_L_BRACE {

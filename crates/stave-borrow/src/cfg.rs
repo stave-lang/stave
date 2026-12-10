@@ -53,6 +53,7 @@ use stave_diag::Span;
 use stave_sema::drops::{Leave, Made, Owner, Point, Row, Runs, Schedule};
 use stave_sema::itemcx::{EndMemo, ItemCx};
 use stave_sema::loops::ForKind;
+use stave_sema::patterns::{PatTarget, pat_target};
 use stave_sema::traits::{Adjust, FlatWitness, World};
 use stave_sema::types::{GArg, Interner, TypeId, TypeKind};
 use stave_sema::{BindingRef, Coercion, DeclKind, Res, Target, TypedBody};
@@ -2742,8 +2743,18 @@ impl<'a, 'b> Builder<'a, 'b> {
             if e == a && !has_paren && !has_rec {
                 return true;
             }
-            let Some(Res::Decl(d)) = icx.uses(q).last().map(|u| u.res) else { return true };
-            if self.tys.prog.decl(d).map(|x| x.kind) != Some(DeclKind::Struct) {
+            if !matches!(
+                pat_target(
+                    &icx,
+                    self.tys.sigs,
+                    |t| match self.tys.kind(t) {
+                        TypeKind::Adt { def, .. } => Some(*def),
+                        _ => None,
+                    },
+                    q,
+                ),
+                Some(PatTarget::Struct(_))
+            ) {
                 return true;
             }
             if has_rec {
@@ -2907,16 +2918,30 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.bind_name(p, src, mode);
             return;
         }
-        let Some(Res::Decl(d)) = icx.uses(p).last().map(|u| u.res) else {
-            self.disagree("a pattern whose path names no declaration");
+        let Some(target) = pat_target(
+            &icx,
+            self.tys.sigs,
+            |t| match self.tys.kind(t) {
+                TypeKind::Adt { def, .. } => Some(*def),
+                _ => None,
+            },
+            p,
+        ) else {
+            self.disagree(if icx.uses(p).last().is_none() {
+                "a pattern whose path names no declaration"
+            } else {
+                "a pattern whose declaration is no struct, variant, or constant"
+            });
             return;
         };
         let (dp, pm) = self.peel(src, mode);
-        let dk = self.tys.prog.decl(d).map(|x| x.kind);
-        match dk {
-            Some(DeclKind::Variant | DeclKind::Struct) => {
-                let is_variant = dk == Some(DeclKind::Variant);
-                let vi = if is_variant { self.tys.prog.decl(d).map_or(0, |x| x.index) } else { 0 };
+        match target {
+            PatTarget::Variant { .. } | PatTarget::Struct(_) => {
+                let is_variant = matches!(target, PatTarget::Variant { .. });
+                let vi = match target {
+                    PatTarget::Variant { index, .. } => index,
+                    _ => 0,
+                };
                 if is_variant {
                     self.test_read(&dp, p);
                 }
@@ -2964,8 +2989,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     }
                 }
             }
-            Some(DeclKind::Const) => self.test_read(&dp, p),
-            _ => self.disagree("a pattern that names no struct, variant, or const"),
+            PatTarget::Const(_) => self.test_read(&dp, p),
         }
     }
 
@@ -3780,17 +3804,10 @@ impl<'a, 'b> Builder<'a, 'b> {
                 // a variant without payload is a value of its enum: when the enum has drop glue
                 // it is a temporary that ends with its statement, as a constructor's value is
                 let ty = match self.tb.target(at) {
-                    Some(Target::Variant { ty, .. }) if !self.tys.is_unknown(*ty) => *ty,
-                    _ => self.untyped(),
+                    Some(Target::Variant { ty, .. }) => *ty,
+                    _ => TypeId::NONE,
                 };
-                if !self.tys.needs_drop(ty) {
-                    return V::Const;
-                }
-                let v = self.put_temp(Rvalue::Agg(Vec::new()), ty, n);
-                if let V::P(tp) = &v {
-                    self.body.locals[tp.local as usize].span = self.icx.range_span(self.icx.a(n), tok);
-                }
-                return v;
+                return self.unit_variant_val(ty, n, tok);
             }
             DeclKind::Static => {}
             _ => return self.no_value("a path value that names no value"),
@@ -4051,8 +4068,20 @@ impl<'a, 'b> Builder<'a, 'b> {
         match cur {
             Cur::Val(v) => v,
             Cur::Path(r, tok) => self.path_val(r, tok, n, pend),
-            Cur::TypeRel => self.type_rel_val(pend),
+            Cur::TypeRel => self.type_rel_val(pend, n, pend),
         }
+    }
+
+    fn unit_variant_val(&mut self, ty: TypeId, n: u32, tok: u32) -> V {
+        let ty = if ty == TypeId::NONE || self.tys.is_unknown(ty) { self.untyped() } else { ty };
+        if !self.tys.needs_drop(ty) {
+            return V::Const;
+        }
+        let v = self.put_temp(Rvalue::Agg(Vec::new()), ty, n);
+        if let V::P(tp) = &v {
+            self.body.locals[tp.local as usize].span = self.icx.range_span(self.icx.a(n), tok);
+        }
+        v
     }
 
     /// The temporaries from local `from` on that a step of the chain of node `n` made for its
@@ -4069,7 +4098,7 @@ impl<'a, 'b> Builder<'a, 'b> {
 
     /// The value of the chain of node `n` so far, used by its next step; `rk`: its value in the
     /// drop schedule.
-    fn cur_value(&mut self, cur: Cur, n: u32, rk: Made) -> V {
+    fn cur_value(&mut self, cur: Cur, n: u32, rk: Made, step_end: u32) -> V {
         match cur {
             Cur::Val(v) => v,
             Cur::Path(r, tok) => {
@@ -4085,16 +4114,24 @@ impl<'a, 'b> Builder<'a, 'b> {
             }
             Cur::TypeRel => {
                 let at = self.icx.chain_head(n).map_or(u32::MAX, |prim| self.icx.primary_end(prim));
-                self.type_rel_val(at)
+                let from = self.body.locals.len();
+                let v = self.type_rel_val(at, n, step_end);
+                if let V::P(p) = &v
+                    && p.local as usize >= from
+                {
+                    self.body.locals[p.local as usize].made = Some(rk);
+                }
+                v
             }
         }
     }
 
-    fn type_rel_val(&mut self, at: u32) -> V {
-        if matches!(self.tb.target(at), Some(Target::Fn { .. })) {
-            return V::Const;
+    fn type_rel_val(&mut self, at: u32, n: u32, tok: u32) -> V {
+        match self.tb.target(at) {
+            Some(Target::Fn { .. }) => V::Const,
+            Some(Target::Variant { ty, .. }) => self.unit_variant_val(*ty, n, tok),
+            _ => self.type_rel_value(),
         }
-        self.type_rel_value()
     }
 
     /// The value of a chain head the resolver recorded no use for, or of a type-relative path
@@ -4119,7 +4156,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             Cur::TypeRel => Some(None),
             Cur::Val(_) => None,
         };
-        let v = self.cur_value(cur, n, rk);
+        let v = self.cur_value(cur, n, rk, p - 1);
         if !matches!(v, V::Const) {
             return v;
         }
@@ -4141,8 +4178,11 @@ impl<'a, 'b> Builder<'a, 'b> {
             },
             Some(None) => {
                 let at = self.icx.primary_end(prim);
-                matches!(self.tb.target(at), Some(Target::Fn { .. }))
-                    .then(|| self.tb.fn_item_ty(at).unwrap_or(TypeId::NONE))
+                match self.tb.target(at) {
+                    Some(Target::Fn { .. }) => Some(self.tb.fn_item_ty(at).unwrap_or(TypeId::NONE)),
+                    Some(Target::Variant { ty, .. }) => Some(*ty),
+                    _ => None,
+                }
             }
             _ => None,
         };

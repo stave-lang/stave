@@ -1169,9 +1169,10 @@ impl mb.Builder {
                     p = q;
                     continue;
                 }
-                // no path step: a name found through a type when the call it names is a
-                // direct one, else a member of a value
-                if consteval.tk(x.t, q) == terminals.T_L_PAREN && self.direct_call(x, q) {
+                // no path step: a name found through a type when the call or constructor it names is
+                // directly after it, else a member of a value
+                let qk = consteval.tk(x.t, q);
+                if (qk == terminals.T_L_PAREN || qk == terminals.T_DOT_L_BRACE) && self.direct_step(x, q, qk) {
                     u = NONE;
                     p = q;
                     continue;
@@ -1202,12 +1203,15 @@ impl mb.Builder {
         self.path_value(x, m, n, u, pend);
     }
 
-    // Whether the call at `(` token q is of a fn the checker named directly.
-    fn direct_call(&self, x: &mb.In, q: u32) -> bool {
+    // Whether the call or struct literal at `(` / `.{` token q is a direct call or constructor.
+    fn direct_step(&self, x: &mb.In, q: u32, qk: u8) -> bool {
         let r = x.fx.find(q);
         if r == NONE { return false; }
         let k = x.fx.kind.as_slice()[r as usize];
-        return k == tc_facts.T_FN || k == tc_facts.T_TRAIT;
+        if qk == terminals.T_DOT_L_BRACE {
+            return k == tc_facts.T_STRUCT || k == tc_facts.T_VARIANT;
+        }
+        return k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_VARIANT;
     }
 
     // The call or struct literal at token p that ends the chain of row n, its `count` operands
@@ -1292,18 +1296,23 @@ impl mb.Builder {
                     return;
                 }
                 let ty = x.fx.val.as_slice()[r as usize];
-                if self.needs_drop(x, ty) {
-                    let _ = self.put_temp(x, m, mir.RV_AGG, 0, ty, n);
-                    self.set_last_local_span(m, lo, ut);
-                } else {
-                    self.value(mb.V_CONST, 0, 0, 0, NONE);
-                }
+                self.emit_unit_variant(x, m, n, ty, lo, ut);
             }
         } else if dk == decls.DK_CONST || dk == decls.DK_FN || dk == decls.DK_METHOD {
             self.value(mb.V_CONST, 0, 0, 0, NONE);
         } else {
             // a name of no value: stage0's builder takes it for its own bug (internal)
             self.unknown(mir.Q_PATH);
+        }
+    }
+
+    // Emits a unit enum variant value (a temporary if the enum needs drop, else a constant).
+    pub fn emit_unit_variant(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, ty: u32, lo_tok: u32, hi_tok: u32) {
+        if self.needs_drop(x, ty) {
+            let _ = self.put_temp(x, m, mir.RV_AGG, 0, ty, n);
+            self.set_last_local_span(m, lo_tok, hi_tok);
+        } else {
+            self.value(mb.V_CONST, 0, 0, 0, NONE);
         }
     }
 }

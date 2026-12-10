@@ -54,12 +54,13 @@ fn fn_named(o: &test_kit.Out, name: &str) -> u32 {
     return tc_rows.NONE;
 }
 
-fn check_diags(src: &str) -> (diag.Diags, vec.Vec<u8>) {
+fn check_diags_mod(src: &str, mod_name: &str, mod_src: &str) -> (diag.Diags, vec.Vec<u8>) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
     k.file(m, "main", src);
+    if mod_name.len() > 0 { k.file(m, mod_name, mod_src); }
     k.file(s, "core", "pub enum Option<T> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n");
     let o = k.run();
     let mut d = diag.Diags.new();
@@ -77,6 +78,10 @@ fn check_diags(src: &str) -> (diag.Diags, vec.Vec<u8>) {
         msg.push(10);
     }
     return (d, msg);
+}
+
+fn check_diags(src: &str) -> (diag.Diags, vec.Vec<u8>) {
+    return check_diags_mod(src, "", "");
 }
 
 test fn mask_to_vec_rejects_pointer_sized_ints() {
@@ -263,4 +268,19 @@ test fn for_error_annotation_skips_the_element() {
 test fn for_error_annotation_keeps_the_source_rules() {
     let (d, _) = check_diags("fn f() {\n    let a = [1u32];\n    for x: never in a {\n    }\n}\nfn main() {}\n");
     debug.assert(test_ffi_check.count(&d, 209) == 1 && test_ffi_check.count(&d, 219) == 1, "E0209 and E0219 of the place");
+}
+
+test fn type_alias_ctors_and_patterns_diags() {
+    let msrc = "pub struct Secret { pub a: i32, b: i32 }\npub type SecretFacade = Secret;\npub enum Choice<T> { Empty, One(T), Rec { first: T, second: i32 } }\npub type ChoiceFacade<T> = Choice<T>;\npub type IntChoice = Choice<i32>;\nimpl<T> Choice<T> {\n    pub fn tag(&self) -> i32 {\n        return match self {\n            Choice.Empty => 0,\n            Choice.One(_) => 1,\n            Choice.Rec.{ first: _, second: _ } => 2,\n        };\n    }\n}\n";
+    let ok_src = "import facade;\nfn main() -> i32 {\n    let c0 = facade.IntChoice.Empty;\n    let c1 = facade.ChoiceFacade::<i32>.One(4);\n    let c2 = facade.ChoiceFacade::<i32>.Rec.{ first: 1, second: 2 };\n    let _ = facade.IntChoice.Empty.tag();\n    let a = match c0 {\n        facade.IntChoice.Empty => 0,\n        facade.ChoiceFacade.One(x) => x,\n        facade.IntChoice.Rec.{ first, second } => first + second,\n    };\n    let b = match &c1 {\n        facade.ChoiceFacade.Empty => 0,\n        facade.ChoiceFacade.One(x) => *x,\n        facade.ChoiceFacade.Rec.{ first, second } => *first + *second,\n    };\n    let c = match c2 {\n        facade.ChoiceFacade.Empty => 0,\n        facade.ChoiceFacade.One(x) => x,\n        facade.IntChoice.Rec.{ first, second } => first + second,\n    };\n    return a + b + c;\n}\n";
+    let (dok, _) = check_diags_mod(ok_src, "facade", msrc);
+    debug.assert(dok.len() == 0, "cross-module alias ctors and match patterns check cleanly");
+
+    let err_src = "import facade;\ntype Num = u32;\ntype ResU8<T> = Result<T, u8>;\nfn bad(sec: facade.SecretFacade, e: facade.IntChoice, n: u32, r: Result<i32, i32>) -> i32 {\n    let _ = facade.IntChoice.Empty::<i32>;\n    let _ = Num.NoMember;\n    let _ = Num.{};\n    let _ = facade.IntChoice.{};\n    let _ = facade.IntChoice.Empty(1);\n    let facade.SecretFacade.{ a, b } = sec;\n    let _ = a + b;\n    let _ = match n { Num.NoMember => 1, _ => 0 };\n    let _ = match e { facade.IntChoice.Empty => 1 };\n    let _ = match e { facade.IntChoice.Empty => 1, facade.IntChoice.One(_) => 2, facade.IntChoice.Rec.{ first: _, second: _ } => 3, facade.IntChoice.Empty => 4 };\n    let _ = match r { ResU8.Ok(v) => v, _ => 0 };\n    return 0;\n}\nfn main() {}\n";
+    let (derr, msg) = check_diags_mod(err_src, "facade", msrc);
+    debug.assert(test_ffi_check.count(&derr, 201) >= 4, "E0201 reports for variant turbofish, non-struct/enum literals, and generic mismatch");
+    debug.assert(test_ffi_check.count(&derr, 208) >= 2, "E0208 reports for Num.NoMember in expr and pattern");
+    debug.assert(test_ffi_check.count(&derr, 106) >= 1 && test_kit.has(msg.as_slice(), "has a private field"), "E0106 pattern reports for private field through pub alias facade");
+    debug.assert(test_ffi_check.count(&derr, 300) >= 1, "E0300 exhaustiveness reports on incomplete alias arms");
+    debug.assert(test_ffi_check.count(&derr, 301) >= 1, "E0301 unreachable arm reports after alias arm");
 }

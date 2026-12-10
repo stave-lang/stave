@@ -1,0 +1,89 @@
+//~ CHECK-ONLY
+trait NeedEq {}
+struct NoEq { pub v: i32 }
+struct Wrap<T> { pub v: T }
+type NeedWrap<T: NeedEq> = Wrap<T>;
+type Num = u32;
+enum E {
+    Unit,
+    Val(i32),
+    Rec { x: i32 },
+}
+type EAlias = E;
+enum Res<T, U> {
+    Ok(T),
+    Err(U),
+}
+type ResU8<T> = Res<T, u8>;
+
+fn bad_variant_turbofish() -> i32 {
+    let _ = EAlias.Unit::<i32>; //~ ERROR E0201
+    return 0;
+}
+
+fn bad_non_enum_expr() -> i32 {
+    let _ = Num.NoMember; //~ ERROR E0208
+    return 0;
+}
+
+fn bad_non_struct_lit() -> i32 {
+    let _ = Num.{}; //~ ERROR E0201
+    return 0;
+}
+
+fn bad_enum_struct_lit() -> i32 {
+    let _ = EAlias.{}; //~ ERROR E0201
+    return 0;
+}
+
+fn bad_non_enum_pat(n: u32) -> i32 {
+    return match n {
+        Num.NoMember => 1, //~ ERROR E0208
+        _ => 0,
+    };
+}
+
+fn bad_non_struct_pat(n: u32) -> i32 {
+    return match n {
+        Num.{} => 1, //~ ERROR E0201
+        _ => 0,
+    };
+}
+
+fn bad_enum_struct_pat(e: E) -> i32 {
+    return match e {
+        EAlias.{} => 1, //~ ERROR E0201
+        _ => 0,
+    };
+}
+
+fn bad_incomplete_match(e: EAlias) -> i32 {
+    return match e { //~ ERROR E0300
+        EAlias.Unit => 1,
+    };
+}
+
+fn bad_unreachable_arm(e: EAlias) -> i32 {
+    return match e {
+        EAlias.Unit => 1,
+        EAlias.Val(x) => x,
+        EAlias.Rec.{ x } => x,
+        EAlias.Unit => 2, //~ ERROR E0301
+    };
+}
+
+fn bad_generic_pat_mismatch(r: Res<i32, i32>) -> i32 {
+    return match r {
+        ResU8.Ok(x) => x, //~ ERROR E0201
+        _ => 0,
+    };
+}
+
+fn bad_generic_pat_bound(w: Wrap<NoEq>) -> i32 {
+    let NeedWrap.{ v: _ } = w; //~ ERROR E0901
+    return 0;
+}
+
+fn main() -> i32 {
+    return 0;
+}
