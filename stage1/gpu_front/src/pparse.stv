@@ -1,0 +1,1865 @@
+// Bracket-paired, item-parallel LL(1) parser for Stave.
+//
+// Uses `prims.bracket` to pair brackets and detect file-level E0016 / E0005, partitions
+// top-level items in parallel, dispatches items across `std.thread.par_for_mut`, splits large
+// items via deferred `Block` units and verified statement chunks, and stitches deterministic
+// postorder AST ranges and item-level syntax diagnostics.
+import plex;
+import tables;
+import prims.bracket;
+import prims.col;
+import prims.perm;
+import prims.scan;
+import prims.search;
+import prims.select;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.thread;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+pub const NONE16: u32 = 0xffff;
+pub const MAX_DEPTH: i32 = 10000;
+
+pub const DEFAULT_SPLIT_THRESHOLD: usize = 512;
+pub const DEFAULT_STMT_STRIDE: usize = 32;
+
+pub const ITEM_PRE: u8 = 0;
+pub const ITEM_IMPORT: u8 = 1;
+pub const ITEM_LATE_IMPORT: u8 = 2;
+pub const ITEM_ITEM: u8 = 3;
+
+pub const FILE_OK: u8 = 0;
+pub const FILE_LEX_STOP: u8 = 1;
+pub const FILE_UNBALANCED: u8 = 2;
+pub const FILE_TOO_DEEP: u8 = 3;
+
+pub const ITEM_OK: u8 = 0;
+pub const DROP_ERROR_TOKEN: u8 = 1;
+pub const DROP_PRE_ITEM: u8 = 2;
+pub const DROP_LATE_IMPORT: u8 = 3;
+pub const DROP_SYNTAX: u8 = 4;
+pub const DROP_EMPTY_OBLIGATION: u8 = 5;
+pub const DROP_EMPTY: u8 = 6;
+pub const DROP_RET_FN_CLAUSE: u8 = 7;
+
+pub const CASE_NONE: u8 = 0;
+pub const CASE_UNMATCHED: u8 = 1;
+pub const CASE_MISMATCHED: u8 = 2;
+pub const CASE_UNCLOSED: u8 = 3;
+pub const CASE_EMPTY: u8 = 4;
+pub const CASE_WHILE: u8 = 5;
+pub const CASE_UNIT: u8 = 6;
+pub const CASE_RET: u8 = 7;
+pub const CASE_DYN: u8 = 8;
+
+const W: usize = tables.NTERM;
+const W_U32: u32 = tables.NTERM as% u32;
+const EOF: u32 = tables.T_EOF as u32;
+const NT_BIT: u32 = 0x8000;
+const NT_MASK: u32 = 0x7fff;
+const SYM_MASK: u32 = 0xffff;
+const CLOSE: u32 = 0xffff;
+const PROD_SHIFT: u32 = 16;
+const PROD_MASK: u32 = 0xfff;
+const F_CAST: u32 = 0x1000_0000;
+const F_D2: u32 = 0x2000_0000;
+
+const SLOW: u32 = 0xffff_ffff;
+const EPS: u32 = 0xffff_fffe;
+const NO_TERM: u32 = 0xffff_ffff;
+const EMIT: u32 = 0x8000_0000;
+const GONE: u32 = 0x4000_0000;
+const OWN: u32 = 256;
+const KIND_MASK: u32 = 255;
+const KIND_SPLICE: u8 = 255;
+const NO_RULE: u32 = 0xffff;
+
+const TK_ITEM_IMPORT: u8 = 0;
+const TK_ITEM: u8 = 1;
+const TK_BLOCK: u8 = 2;
+const TK_CHUNK: u8 = 3;
+
+pub struct Fail {
+    pub tok: u32,
+    pub expected: u32,
+    pub top: u32,
+    pub la_kind: u32,
+    pub shift: u32,
+    pub d2_lt: u32,
+    pub open_kind: u32,
+    pub open_tok: u32,
+}
+
+impl Copy for Fail {}
+
+pub fn no_fail() -> Fail {
+    return Fail.{
+        tok: NONE,
+        expected: NONE16,
+        top: NONE,
+        la_kind: NONE16,
+        shift: 0,
+        d2_lt: NONE,
+        open_kind: NONE16,
+        open_tok: NONE,
+    };
+}
+
+// Diagnostic record emitted by `pparse`. For E0016 CASE_MISMATCHED, `role_start`/`role_len`
+// hold the byte start and byte length (`1` or `2`) of the opening delimiter; for E0030,
+// `role_start` holds the `fn` token start and `role_len` holds `tok_end[close_tok]` (matching
+// `diag_syn`'s closing end offset anchor).
+pub struct SynDiag {
+    pub code: u16,
+    pub case_id: u8,
+    pub item: u32,
+    pub tok: u32,
+    pub span_start: u32,
+    pub span_len: u32,
+    pub role_start: u32,
+    pub role_len: u32,
+    pub fail: Fail,
+}
+
+impl Copy for SynDiag {}
+
+pub struct ParseOpts {
+    pub split_threshold: usize,
+    pub stmt_stride: usize,
+    pub chunk_count: usize,
+}
+
+impl Copy for ParseOpts {}
+
+pub fn default_opts() -> ParseOpts {
+    return ParseOpts.{
+        split_threshold: DEFAULT_SPLIT_THRESHOLD,
+        stmt_stride: DEFAULT_STMT_STRIDE,
+        chunk_count: 0,
+    };
+}
+
+pub struct ParseOut {
+    pub file_state: u8,
+    pub depth: vec.Vec<i32>,
+    pub mate: vec.Vec<u32>,
+    pub item_kind: vec.Vec<u8>,
+    pub item_tok_lo: vec.Vec<u32>,
+    pub item_tok_hi: vec.Vec<u32>,
+    pub item_status: vec.Vec<u8>,
+    pub item_fail: vec.Vec<Fail>,
+    pub item_order: vec.Vec<u32>,
+    pub item_node: vec.Vec<u32>,
+    pub node_kind: vec.Vec<u8>,
+    pub node_tok: vec.Vec<u32>,
+    pub node_tok_end: vec.Vec<u32>,
+    pub node_size: vec.Vec<u32>,
+    pub kids_off: vec.Vec<u32>,
+    pub kids_data: vec.Vec<u32>,
+    pub diags: vec.Vec<SynDiag>,
+    pub rounds: usize,
+    pub fallbacks: usize,
+    pub tasks_run: usize,
+    pub blocks_deferred: usize,
+    pub chunks_split: usize,
+}
+
+impl ParseOut {
+    pub fn items(&self) -> usize {
+        return self.item_status.len();
+    }
+
+    pub fn nodes(&self) -> usize {
+        return self.node_kind.len();
+    }
+
+    pub fn item_ok(&self, i: usize) -> bool {
+        return self.item_status.as_slice()[i] == ITEM_OK;
+    }
+
+    pub fn ast_eq(&self, other: &ParseOut) -> bool {
+        return self.file_state == other.file_state
+            && self.item_kind.as_slice().eq(other.item_kind.as_slice())
+            && self.item_tok_lo.as_slice().eq(other.item_tok_lo.as_slice())
+            && self.item_tok_hi.as_slice().eq(other.item_tok_hi.as_slice())
+            && self.item_status.as_slice().eq(other.item_status.as_slice())
+            && self.item_node.as_slice().eq(other.item_node.as_slice())
+            && self.node_kind.as_slice().eq(other.node_kind.as_slice())
+            && self.node_tok.as_slice().eq(other.node_tok.as_slice())
+            && self.node_tok_end.as_slice().eq(other.node_tok_end.as_slice())
+            && self.node_size.as_slice().eq(other.node_size.as_slice())
+            && self.kids_off.as_slice().eq(other.kids_off.as_slice())
+            && self.kids_data.as_slice().eq(other.kids_data.as_slice())
+            && diags_eq(self.diags.as_slice(), other.diags.as_slice());
+    }
+}
+
+fn diags_eq(a: &[SynDiag], b: &[SynDiag]) -> bool {
+    if a.len() != b.len() { return false; }
+    for i in 0..a.len() {
+        let x = a[i];
+        let y = b[i];
+        if x.code != y.code
+            || x.case_id != y.case_id
+            || x.item != y.item
+            || x.tok != y.tok
+            || x.span_start != y.span_start
+            || x.span_len != y.span_len
+            || x.role_start != y.role_start
+            || x.role_len != y.role_len
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub struct Tables {
+    table: vec.Vec<i16>,
+    origin: vec.Vec<u16>,
+    rhs: vec.Vec<u32>,
+    off: vec.Vec<u32>,
+    named: vec.Vec<bool>,
+    pass: vec.Vec<bool>,
+    nullable: vec.Vec<bool>,
+    cast_seed: vec.Vec<u32>,
+    split_first: vec.Vec<u32>,
+    split_rest: vec.Vec<u32>,
+    mcell: vec.Vec<u32>,
+    mops_off: vec.Vec<u32>,
+    mops: vec.Vec<u32>,
+    mpush_off: vec.Vec<u32>,
+    mpush: vec.Vec<u32>,
+    mterm: vec.Vec<u32>,
+    block_nt: u32,
+    block_star: u32,
+}
+
+fn cell_prod(table: &[i16], split_first: &[u32], nt: usize, c: u32) -> i32 {
+    if c >= W_U32 { return -1; }
+    let p = table[nt * W + (c as usize)];
+    if p >= 0 { return p as i32; }
+    let f = split_first[c as usize];
+    if f == NONE16 { return -1; }
+    return table[nt * W + (f as usize)] as i32;
+}
+
+struct Sim {
+    ev: vec.Vec<u32>,
+    stack: vec.Vec<u32>,
+    open: vec.Vec<u32>,
+}
+
+fn simulate(t: &Tables, m: &mut Sim, nt: u32, c: u32) -> Option<u32> {
+    if nt == t.block_nt { return Option.None; }
+    let table = t.table.as_slice();
+    let rhs = t.rhs.as_slice();
+    let off = t.off.as_slice();
+    let sf = t.split_first.as_slice();
+    m.ev.clear();
+    m.stack.clear();
+    m.open.clear();
+    m.stack.push(NT_BIT | nt);
+    let mut emitted: u32 = 0;
+    for _ in 0usize..1024 {
+        let n = m.stack.len();
+        if n == 0 { return Option.Some(NO_TERM); }
+        let e = m.stack.as_slice()[n - 1];
+        m.stack.truncate(n - 1);
+        let sym = e & SYM_MASK;
+        if sym == CLOSE {
+            let k = m.open.len();
+            let o = m.open.as_slice();
+            let kind = o[k - 3];
+            let at = o[k - 2];
+            let evi = o[k - 1] as usize;
+            m.open.truncate(k - 3);
+            if t.pass.as_slice()[kind as usize] { return Option.None; }
+            let b = emitted - at;
+            if b >= 0x80_0000 { return Option.None; }
+            m.ev.as_mut_slice()[evi] = GONE;
+            m.ev.push(EMIT | (b << 8) | kind);
+            emitted = emitted + 1;
+            continue;
+        }
+        if sym & NT_BIT == 0 {
+            if sym == c || (c < W_U32 && sf[c as usize] == sym) { return Option.Some(e); }
+            return Option.None;
+        }
+        let y = sym & NT_MASK;
+        if y == t.block_nt { return Option.None; }
+        let p = cell_prod(table, sf, y as usize, c);
+        if p < 0 { return Option.None; }
+        let pu = p as% usize;
+        if t.cast_seed.as_slice()[pu] != 0 { return Option.None; }
+        if t.named.as_slice()[y as usize] {
+            m.open.push(y);
+            m.open.push(emitted);
+            m.open.push(m.ev.len() as% u32);
+            m.ev.push(y);
+            m.stack.push(CLOSE);
+        }
+        m.stack.extend_from_slice(&rhs[off[pu] as usize..off[pu + 1] as usize]);
+    }
+    return Option.None;
+}
+
+fn copy_bools(xs: &[bool]) -> vec.Vec<bool> {
+    let mut v = vec.Vec::<bool>.with_capacity(xs.len());
+    v.extend_from_slice(xs);
+    return v;
+}
+
+pub fn tables() -> Tables {
+    let nnt = tables.NNT;
+    let nprod = tables.NPROD;
+    let mut table = vec.Vec::<i16>.with_capacity(nnt * W);
+    table.extend_from_slice(&tables.TABLE);
+    let mut lhs_of = vec.Vec::<u16>.with_capacity(nprod);
+    lhs_of.extend_from_slice(&tables.PROD_LHS);
+    let mut poff = vec.Vec::<u16>.with_capacity(nprod + 1);
+    poff.extend_from_slice(&tables.PROD_OFF);
+    let mut prhs = vec.Vec::<u16>.with_capacity(tables.NRHS);
+    prhs.extend_from_slice(&tables.PROD_RHS);
+    let mut origin = vec.Vec::<u16>.with_capacity(nnt);
+    origin.extend_from_slice(&tables.NT_ORIGIN);
+    let mut rhs = vec.Vec::<u32>.with_capacity(tables.NRHS);
+    let mut off = vec.Vec::<u32>.with_capacity(nprod + 1);
+    let mut cast_seed = vec.Vec::<u32>.with_capacity(nprod);
+    let cast = tables.KIND_CAST as u16;
+    let ty = NT_BIT | (tables.KIND_TYPE as u32);
+    for p in 0..nprod {
+        off.push(rhs.len() as% u32);
+        let lhs = lhs_of.as_slice()[p] as u32;
+        let a = poff.as_slice()[p] as usize;
+        let b = poff.as_slice()[p + 1] as usize;
+        let mut seed: u32 = 0;
+        for k in a..b {
+            let s = prhs.as_slice()[k] as u32;
+            rhs.push(s | ((lhs & PROD_MASK) << PROD_SHIFT));
+            if origin.as_slice()[lhs as usize] == cast && s == ty && k - a < 255 { seed = (k - a + 1) as% u32; }
+        }
+        cast_seed.push(seed);
+    }
+    off.push(rhs.len() as% u32);
+    let mut nullable = col.filled(nnt, false);
+    loop {
+        let mut changed = false;
+        for p in 0..nprod {
+            let lhs = lhs_of.as_slice()[p] as usize;
+            if nullable.as_slice()[lhs] { continue; }
+            let a = poff.as_slice()[p] as usize;
+            let b = poff.as_slice()[p + 1] as usize;
+            let mut all = true;
+            for k in a..b {
+                let s = prhs.as_slice()[k] as u32;
+                if s & NT_BIT == 0 || !nullable.as_slice()[(s & NT_MASK) as usize] {
+                    all = false;
+                    break;
+                }
+            }
+            if all {
+                nullable.as_mut_slice()[lhs] = true;
+                changed = true;
+            }
+        }
+        if !changed { break; }
+    }
+    let mut sfirst = vec.Vec::<i16>.with_capacity(W);
+    sfirst.extend_from_slice(&tables.SPLIT_FIRST);
+    let mut srest = vec.Vec::<i16>.with_capacity(W);
+    srest.extend_from_slice(&tables.SPLIT_REST);
+    let mut split_first = vec.Vec::<u32>.with_capacity(W);
+    let mut split_rest = vec.Vec::<u32>.with_capacity(W);
+    for c in 0..W {
+        let f = sfirst.as_slice()[c];
+        let r = srest.as_slice()[c];
+        if f >= 0 && r >= 0 {
+            split_first.push(f as% u32);
+            split_rest.push(r as% u32);
+        } else {
+            split_first.push(NONE16);
+            split_rest.push(NONE16);
+        }
+    }
+    let block_nt = tables.KIND_BLOCK as u32;
+    let bp = table.as_slice()[(block_nt as usize) * W + (tables.T_L_BRACE as usize)] as usize;
+    let block_star = rhs.as_slice()[(off.as_slice()[bp] as usize) + 1] & NT_MASK;
+
+    let mut t = Tables.{
+        table: table,
+        origin: origin,
+        rhs: rhs,
+        off: off,
+        named: copy_bools(&tables.NT_NAMED),
+        pass: copy_bools(&tables.NT_PASS),
+        nullable: nullable,
+        cast_seed: cast_seed,
+        split_first: split_first,
+        split_rest: split_rest,
+        mcell: vec.Vec::<u32>.new(),
+        mops_off: vec.Vec::<u32>.new(),
+        mops: vec.Vec::<u32>.new(),
+        mpush_off: vec.Vec::<u32>.new(),
+        mpush: vec.Vec::<u32>.new(),
+        mterm: vec.Vec::<u32>.new(),
+        block_nt: block_nt,
+        block_star: block_star,
+    };
+    let mut m = Sim.{ ev: vec.Vec::<u32>.new(), stack: vec.Vec::<u32>.new(), open: vec.Vec::<u32>.new() };
+    let mut mcell = vec.Vec::<u32>.with_capacity(nnt * W);
+    let mut mops_off = vec.Vec::<u32>.new();
+    let mut mops = vec.Vec::<u32>.new();
+    let mut mpush_off = vec.Vec::<u32>.new();
+    let mut mpush = vec.Vec::<u32>.new();
+    let mut mterm = vec.Vec::<u32>.new();
+    mops_off.push(0);
+    mpush_off.push(0);
+    for nt in 0..nnt {
+        for c in 0..W {
+            match simulate(&t, &mut m, nt as% u32, c as% u32) {
+                Option.None => { mcell.push(SLOW); }
+                Option.Some(term) => {
+                    let mut nops: usize = 0;
+                    let ev = m.ev.as_slice();
+                    for k in 0..ev.len() {
+                        if ev[k] != GONE { nops = nops + 1; }
+                    }
+                    if nops == 0 && m.stack.len() == 0 && term == NO_TERM {
+                        mcell.push(EPS);
+                    } else {
+                        mcell.push(mterm.len() as% u32);
+                        for k in 0..ev.len() {
+                            if ev[k] != GONE { mops.push(ev[k]); }
+                        }
+                        mops_off.push(mops.len() as% u32);
+                        mpush.extend_from_slice(m.stack.as_slice());
+                        mpush_off.push(mpush.len() as% u32);
+                        mterm.push(term);
+                    }
+                }
+            }
+        }
+    }
+    t.mcell = mcell;
+    t.mops_off = mops_off;
+    t.mops = mops;
+    t.mpush_off = mpush_off;
+    t.mpush = mpush;
+    t.mterm = mterm;
+    return t;
+}
+
+fn is_opener(k: u16) -> bool {
+    return k == (tables.T_L_PAREN as u16) || k == (tables.T_L_BRACKET as u16) || k == (tables.T_L_BRACE as u16) || k == (tables.T_DOT_L_BRACE as u16);
+}
+
+fn is_closer(k: u16) -> bool {
+    return k == (tables.T_R_PAREN as u16) || k == (tables.T_R_BRACKET as u16) || k == (tables.T_R_BRACE as u16);
+}
+
+fn closer_of(k: u16) -> u16 {
+    if k == (tables.T_L_PAREN as u16) { return tables.T_R_PAREN as u16; }
+    if k == (tables.T_L_BRACKET as u16) { return tables.T_R_BRACKET as u16; }
+    if k == (tables.T_L_BRACE as u16) || k == (tables.T_DOT_L_BRACE as u16) { return tables.T_R_BRACE as u16; }
+    return 0;
+}
+
+fn opener_len(k: u16) -> u32 {
+    return if k == (tables.T_DOT_L_BRACE as u16) then 2 else 1;
+}
+
+// Computes nesting depths and matching partner indices via `prims.bracket`.
+pub fn bracket_match(tok_kind: &[u16]) -> (vec.Vec<i32>, vec.Vec<u32>) {
+    let n = tok_kind.len();
+    let mut steps = col.filled(n, 0i8);
+    if n > 0 {
+        thread.par_for_mut(steps.as_mut_slice(), fn(i: usize, dst: &mut i8) {
+            let k = tok_kind[i];
+            if is_opener(k) {
+                *dst = 1;
+            } else if is_closer(k) {
+                *dst = -1;
+            }
+        });
+    }
+    let depth = bracket.depth_of(steps.as_slice());
+    let mate = bracket.mates(depth.as_slice());
+    return (depth, mate);
+}
+
+fn check_file_brackets(tok_kind: &[u16], tok_start: &[u32], depth: &[i32], mate: &[u32]) -> (u8, Option<SynDiag>) {
+    let n = tok_kind.len();
+    if n == 0 { return (FILE_OK, Option.None); }
+    let mut mn: i32 = 0;
+    let mut mx: i32 = 0;
+    for i in 0..n {
+        if depth[i] < mn { mn = depth[i]; }
+        if depth[i] > mx { mx = depth[i]; }
+    }
+    let mut unbalanced = mn < 0 || depth[n - 1] != 0;
+    if !unbalanced {
+        for i in 0..n {
+            let k = tok_kind[i];
+            if is_opener(k) {
+                let m = mate[i];
+                if m == NONE || closer_of(k) != tok_kind[m as usize] {
+                    unbalanced = true;
+                    break;
+                }
+            }
+        }
+    }
+    if unbalanced {
+        for i in 0..n {
+            let k = tok_kind[i];
+            if !is_closer(k) { continue; }
+            if mate[i] == NONE {
+                return (FILE_UNBALANCED, Option.Some(SynDiag.{
+                    code: 16,
+                    case_id: CASE_UNMATCHED,
+                    item: NONE,
+                    tok: i as% u32,
+                    span_start: tok_start[i],
+                    span_len: 1,
+                    role_start: 0,
+                    role_len: 0,
+                    fail: no_fail(),
+                }));
+            }
+            let o = mate[i] as usize;
+            let ok = tok_kind[o];
+            if closer_of(ok) != k {
+                return (FILE_UNBALANCED, Option.Some(SynDiag.{
+                    code: 16,
+                    case_id: CASE_MISMATCHED,
+                    item: NONE,
+                    tok: i as% u32,
+                    span_start: tok_start[i],
+                    span_len: 1,
+                    role_start: tok_start[o],
+                    role_len: opener_len(ok),
+                    fail: no_fail(),
+                }));
+            }
+        }
+        let mut i = n;
+        while i > 0 {
+            i = i - 1;
+            let k = tok_kind[i];
+            if is_opener(k) && mate[i] == NONE {
+                return (FILE_UNBALANCED, Option.Some(SynDiag.{
+                    code: 16,
+                    case_id: CASE_UNCLOSED,
+                    item: NONE,
+                    tok: i as% u32,
+                    span_start: tok_start[i],
+                    span_len: opener_len(k),
+                    role_start: 0,
+                    role_len: 0,
+                    fail: no_fail(),
+                }));
+            }
+        }
+    }
+    if mx > MAX_DEPTH {
+        for i in 0..n {
+            if depth[i] > MAX_DEPTH {
+                return (FILE_TOO_DEEP, Option.Some(SynDiag.{
+                    code: 5,
+                    case_id: CASE_NONE,
+                    item: NONE,
+                    tok: i as% u32,
+                    span_start: tok_start[i],
+                    span_len: opener_len(tok_kind[i]),
+                    role_start: 0,
+                    role_len: 0,
+                    fail: no_fail(),
+                }));
+            }
+        }
+    }
+    return (FILE_OK, Option.None);
+}
+
+fn is_item_kw(k: u16) -> bool {
+    return k == (tables.T_KW_IMPORT as u16)
+        || k == (tables.T_KW_PUB as u16)
+        || k == (tables.T_KW_TEST as u16)
+        || k == (tables.T_KW_UNSAFE as u16)
+        || k == (tables.T_KW_REC as u16)
+        || k == (tables.T_KW_FN as u16)
+        || k == (tables.T_KW_STRUCT as u16)
+        || k == (tables.T_KW_ENUM as u16)
+        || k == (tables.T_KW_VIEW as u16)
+        || k == (tables.T_KW_TRAIT as u16)
+        || k == (tables.T_KW_IMPL as u16)
+        || k == (tables.T_KW_CONST as u16)
+        || k == (tables.T_KW_STATIC as u16)
+        || k == (tables.T_KW_DISPATCH as u16)
+        || k == (tables.T_KW_EXTERN as u16)
+        || k == (tables.T_KW_TYPE as u16)
+        || k == (tables.T_KW_ALLOCATOR as u16)
+        || k == (tables.T_KW_KERNEL as u16);
+}
+
+fn is_stmt_kw_or_ident(k: u16) -> bool {
+    return k == (tables.T_IDENT as u16)
+        || k == (tables.T_KW_LET as u16)
+        || k == (tables.T_KW_IF as u16)
+        || k == (tables.T_KW_WHILE as u16)
+        || k == (tables.T_KW_LOOP as u16)
+        || k == (tables.T_KW_FOR as u16)
+        || k == (tables.T_KW_MATCH as u16)
+        || k == (tables.T_KW_RETURN as u16)
+        || k == (tables.T_KW_BREAK as u16)
+        || k == (tables.T_KW_CONTINUE as u16)
+        || k == (tables.T_KW_UNSAFE as u16)
+        || k == (tables.T_KW_STRICT as u16)
+        || k == (tables.T_KW_EMULATE as u16)
+        || k == (tables.T_KW_SCOPE as u16)
+        || k == (tables.T_KW_SPAWN as u16)
+        || k == (tables.T_KW_FN as u16);
+}
+
+struct Cands {
+    depth: vec.Vec<u32>,
+    pos: vec.Vec<u32>,
+}
+
+fn build_cands(tok_kind: &[u16], depth: &[i32], eof: usize) -> Cands {
+    if eof == 0 {
+        return Cands.{ depth: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new() };
+    }
+    let mut flags = col.filled(eof, false);
+    thread.par_for_mut(flags.as_mut_slice(), fn(i: usize, dst: &mut bool) {
+        let k = tok_kind[i];
+        *dst = k == (tables.T_SEMI as u16) || (k == (tables.T_R_BRACE as u16) && i + 1 < eof && is_stmt_kw_or_ident(tok_kind[i + 1]));
+    });
+    let cpos = select.indices(flags.as_slice());
+    let nc = cpos.len();
+    if nc == 0 {
+        return Cands.{ depth: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new() };
+    }
+    let mut cdepth = vec.Vec::<u32>.with_capacity(nc);
+    let cs = cpos.as_slice();
+    for k in 0..nc {
+        cdepth.push(depth[cs[k] as usize] as% u32);
+    }
+    let ord = sort.sort_perm(cdepth.as_slice());
+    let sdepth = perm.gather(cdepth.as_slice(), ord.as_slice());
+    let spos = perm.gather(cs, ord.as_slice());
+    return Cands.{ depth: sdepth, pos: spos };
+}
+
+fn find_cands_range(c: &Cands, d: u32, pos_lo: u32, pos_hi: u32) -> (usize, usize) {
+    let ds = c.depth.as_slice();
+    let ps = c.pos.as_slice();
+    let d_lo = search.lower_bound(ds, d);
+    let d_hi = search.upper_bound(ds, d);
+    if d_lo >= d_hi { return (0, 0); }
+    let sub = &ps[d_lo..d_hi];
+    let a = d_lo + search.lower_bound(sub, pos_lo);
+    let b = d_lo + search.lower_bound(sub, pos_hi);
+    return (a, b);
+}
+
+struct TaskSpec {
+    item: u32,
+    tok_lo: u32,
+    tok_hi: u32,
+    parent_task: u32,
+    kind: u8,
+    allow_split: bool,
+}
+
+impl Copy for TaskSpec {}
+
+struct TaskOut {
+    ok: bool,
+    split_block: bool,
+    fail: Fail,
+    kind: vec.Vec<u8>,
+    tok: vec.Vec<u32>,
+    tok_end: vec.Vec<u32>,
+    size: vec.Vec<u32>,
+    child_tasks: vec.Vec<TaskSpec>,
+}
+
+fn empty_task_out() -> TaskOut {
+    return TaskOut.{
+        ok: true,
+        split_block: false,
+        fail: no_fail(),
+        kind: vec.Vec::<u8>.new(),
+        tok: vec.Vec::<u32>.new(),
+        tok_end: vec.Vec::<u32>.new(),
+        size: vec.Vec::<u32>.new(),
+        child_tasks: vec.Vec::<TaskSpec>.new(),
+    };
+}
+
+fn grow(v: &mut vec.Vec<u32>, need: usize) {
+    let mut n = v.len() * 2;
+    if n < 64 { n = 64; }
+    while n < need { n = n * 2; }
+    while v.len() < n { v.push(0); }
+}
+
+fn grow_nodes(out: &mut TaskOut, need: usize) {
+    let n = need + (need - out.kind.len()) + 64;
+    while out.kind.len() < n {
+        out.kind.push(0);
+        out.tok.push(0);
+        out.tok_end.push(0);
+        out.size.push(0);
+    }
+}
+
+fn truncate_nodes(out: &mut TaskOut, n: usize) {
+    out.kind.truncate(n);
+    out.tok.truncate(n);
+    out.tok_end.truncate(n);
+    out.size.truncate(n);
+}
+
+fn fail_at(d2: &vec.Vec<u32>, top: u32, la: usize, la_kind: u32, shift: u32, open: &[u32], osp: usize) -> Fail {
+    let mut f = no_fail();
+    f.tok = la as% u32;
+    f.expected = top & SYM_MASK;
+    f.top = top;
+    f.la_kind = la_kind;
+    f.shift = shift;
+    let nd = d2.len();
+    if nd > 0 { f.d2_lt = d2.as_slice()[nd - 1]; }
+    if osp > 0 {
+        f.open_kind = open[osp - 4] & KIND_MASK;
+        f.open_tok = open[osp - 3];
+    }
+    return f;
+}
+
+fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize, start: u32, base_bottom: u32, sentinel: u32, allow_split: bool, skip_first_block_defer: bool, item_id: u32, out: &mut TaskOut) -> bool {
+    let table = t.table.as_slice();
+    let rhs = t.rhs.as_slice();
+    let off = t.off.as_slice();
+    let named = t.named.as_slice();
+    let pass = t.pass.as_slice();
+    let nullable = t.nullable.as_slice();
+    let cast_seed = t.cast_seed.as_slice();
+    let sf = t.split_first.as_slice();
+    let sr = t.split_rest.as_slice();
+    let mcell = t.mcell.as_slice();
+    let mops_off = t.mops_off.as_slice();
+    let mops = t.mops.as_slice();
+    let mpush_off = t.mpush_off.as_slice();
+    let mpush = t.mpush.as_slice();
+    let mterm = t.mterm.as_slice();
+    let generic_args = tables.KIND_GENERIC_ARGS as usize;
+
+    let mut stack = col.filled(64, 0u32);
+    let mut open = col.filled(64, 0u32);
+    let mut d2 = vec.Vec::<u32>.new();
+    let mut st = stack.as_mut_slice();
+    let mut op = open.as_mut_slice();
+    st[0] = base_bottom;
+    st[1] = NT_BIT | start;
+    let mut sp: usize = 2;
+    let mut osp: usize = 0;
+
+    let mut nn: usize = 0;
+    grow_nodes(out, 64);
+    let mut nk = out.kind.as_mut_slice();
+    let mut ntok = out.tok.as_mut_slice();
+    let mut nend = out.tok_end.as_mut_slice();
+    let mut nsize = out.size.as_mut_slice();
+
+    let mut i = begin;
+    let mut cur: u32 = if i < end then tok_kind[i] as u32 else sentinel;
+    let mut shift: u32 = 0;
+    let mut nterm: u32 = 0;
+    let mut last_end: u32 = begin as% u32;
+    let mut first_nt = skip_first_block_defer;
+
+    while sp > 0 {
+        if nn == nk.len() {
+            grow_nodes(out, nn + 1);
+            nk = out.kind.as_mut_slice();
+            ntok = out.tok.as_mut_slice();
+            nend = out.tok_end.as_mut_slice();
+            nsize = out.size.as_mut_slice();
+        }
+        sp = sp - 1;
+        let mut e = st[sp];
+        let sym = e & SYM_MASK;
+        if sym == CLOSE {
+            if osp > 0 {
+                osp = osp - 4;
+                let kw = op[osp];
+                let kind = kw & KIND_MASK;
+                let tok = op[osp + 1];
+                let b = (nn as% u32) - op[osp + 2];
+                let bare = pass[kind as usize] && kw & OWN == 0 && b > 0 && nsize[nn - 1] + 1 == b;
+                if !bare {
+                    nk[nn] = kind as% u8;
+                    ntok[nn] = tok;
+                    nend[nn] = if op[osp + 3] != nterm then last_end else tok;
+                    nsize[nn] = b;
+                    nn = nn + 1;
+                }
+            }
+            continue;
+        }
+        if sym & NT_BIT != 0 {
+            let nt = (sym & NT_MASK) as usize;
+            if allow_split && nt == (t.block_nt as usize) && !first_nt && e & (F_CAST | F_D2) == 0 && cur == (tables.T_L_BRACE as u32) && shift == 0 && i < end && mate[i] != NONE && (mate[i] as usize) < end {
+                let block_end = (mate[i] as usize) + 1;
+                let child_slot = out.child_tasks.len() as% u32;
+                out.child_tasks.push(TaskSpec.{
+                    item: item_id,
+                    tok_lo: i as% u32,
+                    tok_hi: block_end as% u32,
+                    parent_task: NONE,
+                    kind: TK_BLOCK,
+                    allow_split: true,
+                });
+                nk[nn] = KIND_SPLICE;
+                ntok[nn] = child_slot;
+                nend[nn] = block_end as% u32;
+                nsize[nn] = 0;
+                nn = nn + 1;
+                i = block_end;
+                last_end = block_end as% u32;
+                nterm = nterm + 2;
+                cur = if i < end then tok_kind[i] as u32 else sentinel;
+                shift = 0;
+                first_nt = false;
+                continue;
+            }
+            first_nt = false;
+            let mi = if e & (F_CAST | F_D2) != 0 || cur >= W_U32 then SLOW else mcell[nt * W + (cur as usize)];
+            if mi == EPS { continue; }
+            if mi != SLOW {
+                let mk = mi as usize;
+                let count = nn as% u32;
+                let mut emitted: u32 = 0;
+                let ia = i as% u32;
+                let oa = mops_off[mk] as usize;
+                let ob = mops_off[mk + 1] as usize;
+                if nn + (ob - oa) > nk.len() {
+                    grow_nodes(out, nn + (ob - oa));
+                    nk = out.kind.as_mut_slice();
+                    ntok = out.tok.as_mut_slice();
+                    nend = out.tok_end.as_mut_slice();
+                    nsize = out.size.as_mut_slice();
+                }
+                for k in oa..ob {
+                    let x = mops[k];
+                    if x & EMIT != 0 {
+                        nk[nn] = (x & KIND_MASK) as% u8;
+                        ntok[nn] = ia;
+                        nend[nn] = ia;
+                        nsize[nn] = (x & 0x7FFF_FFFF) >> 8;
+                        nn = nn + 1;
+                        emitted = emitted + 1;
+                    } else {
+                        if osp + 4 > op.len() {
+                            grow(&mut open, osp + 4);
+                            op = open.as_mut_slice();
+                        }
+                        op[osp] = x;
+                        op[osp + 1] = ia;
+                        op[osp + 2] = count + emitted;
+                        op[osp + 3] = nterm;
+                        osp = osp + 4;
+                    }
+                }
+                let pa = mpush_off[mk] as usize;
+                let pb = mpush_off[mk + 1] as usize;
+                if sp + (pb - pa) > st.len() {
+                    grow(&mut stack, sp + (pb - pa));
+                    st = stack.as_mut_slice();
+                }
+                for k in pa..pb {
+                    st[sp] = mpush[k];
+                    sp = sp + 1;
+                }
+                let term = mterm[mk];
+                if term == NO_TERM { continue; }
+                e = term;
+            } else {
+                let p = cell_prod(table, sf, nt, cur);
+                if p < 0 {
+                    out.fail = fail_at(&d2, e, i, cur, shift, op, osp);
+                    truncate_nodes(out, 0);
+                    return false;
+                }
+                let pu = p as% usize;
+                let ra = off[pu] as usize;
+                let rb = off[pu + 1] as usize;
+                if sp + (rb - ra) + 1 > st.len() {
+                    grow(&mut stack, sp + (rb - ra) + 1);
+                    st = stack.as_mut_slice();
+                }
+                if named[nt] {
+                    if osp + 4 > op.len() {
+                        grow(&mut open, osp + 4);
+                        op = open.as_mut_slice();
+                    }
+                    op[osp] = nt as% u32;
+                    op[osp + 1] = i as% u32;
+                    op[osp + 2] = nn as% u32;
+                    op[osp + 3] = nterm;
+                    osp = osp + 4;
+                    st[sp] = CLOSE;
+                    sp = sp + 1;
+                }
+                let s0 = sp;
+                for k in ra..rb {
+                    st[sp] = rhs[k];
+                    sp = sp + 1;
+                }
+                if e & F_CAST != 0 || cast_seed[pu] != 0 {
+                    let seed = cast_seed[pu] as usize;
+                    if seed > 0 { st[s0 + seed - 1] = st[s0 + seed - 1] | F_CAST; }
+                    if e & F_CAST != 0 {
+                        for k in ra..rb {
+                            let y = rhs[k] & SYM_MASK;
+                            if y & NT_BIT == 0 { break; }
+                            st[s0 + (k - ra)] = st[s0 + (k - ra)] | F_CAST;
+                            if !nullable[(y & NT_MASK) as usize] { break; }
+                        }
+                        if nt == generic_args && rb > ra {
+                            d2.push(i as% u32);
+                            st[s0] = st[s0] | F_D2;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        let ts = e & SYM_MASK;
+        if osp > 0 { op[osp - 4] = op[osp - 4] | OWN; }
+        if ts == cur {
+            if e & F_D2 != 0 { let _ = d2.pop(); }
+            nterm = nterm + 1;
+            i = i + 1;
+            last_end = i as% u32;
+            cur = if i < end then tok_kind[i] as u32 else sentinel;
+            shift = 0;
+            continue;
+        }
+        if cur < W_U32 && sf[cur as usize] == ts {
+            if e & F_D2 != 0 { let _ = d2.pop(); }
+            nterm = nterm + 1;
+            last_end = (i + 1) as% u32;
+            cur = sr[cur as usize];
+            shift = shift + 1;
+            continue;
+        }
+        out.fail = fail_at(&d2, e, i, cur, shift, op, osp);
+        truncate_nodes(out, 0);
+        return false;
+    }
+    truncate_nodes(out, nn);
+    return true;
+}
+
+fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &Cands, spec: &TaskSpec, stmt_stride: usize, out: &mut TaskOut) {
+    let lo = spec.tok_lo as usize;
+    let hi = spec.tok_hi as usize;
+    if spec.kind == TK_BLOCK && spec.allow_split && stmt_stride > 0 && hi >= lo + 2 {
+        let d_body = depth[lo] as% u32;
+        let (ca, cb) = find_cands_range(cands, d_body, spec.tok_lo + 1, spec.tok_hi - 1);
+        if cb - ca > 2 * stmt_stride {
+            let nch = (cb - ca) / stmt_stride + 1;
+            let cps = cands.pos.as_slice();
+            let mut cs = spec.tok_lo + 1;
+            for j in 0..nch {
+                let ce = if j + 1 < nch then cps[ca + (j + 1) * stmt_stride - 1] + 1 else spec.tok_hi - 1;
+                out.child_tasks.push(TaskSpec.{
+                    item: spec.item,
+                    tok_lo: cs,
+                    tok_hi: ce,
+                    parent_task: NONE,
+                    kind: TK_CHUNK,
+                    allow_split: true,
+                });
+                cs = ce;
+            }
+            out.ok = true;
+            out.split_block = true;
+            return;
+        }
+    }
+
+    if spec.kind == TK_ITEM_IMPORT {
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, tables.KIND_IMPORT as u32, EOF, EOF, spec.allow_split, false, spec.item, out);
+    } else if spec.kind == TK_ITEM {
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, tables.KIND_ITEM as u32, EOF, EOF, spec.allow_split, false, spec.item, out);
+    } else if spec.kind == TK_BLOCK {
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_nt, EOF, EOF, spec.allow_split, true, spec.item, out);
+    } else {
+        let rb = tables.T_R_BRACE as u32;
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_star, rb, rb, spec.allow_split, false, spec.item, out);
+    }
+}
+
+fn empty_obligation(kinds: &[u16], starts: &[u32], ends: &[u32], lo: usize, hi: usize) -> u32 {
+    if hi < lo + 3 { return NONE; }
+    for i in lo..hi - 2 {
+        if kinds[i] == (tables.T_KW_UNSAFE as u16) && kinds[i + 1] == (tables.T_L_PAREN as u16) && kinds[i + 2] == (tables.T_STR_LIT as u16) {
+            if ends[i + 2] - starts[i + 2] == 2 { return i as% u32; }
+        }
+    }
+    return NONE;
+}
+
+fn ret_fn_clause(kinds: &[u16], nk: &[u8], ntok: &[u32], nsize: &[u32], lo: usize, hi: usize) -> (u32, u32, u32) {
+    let mut best = (NONE, NONE, NONE);
+    for n in 0..nk.len() {
+        let ft = ntok[n] as usize;
+        if nk[n] != tables.KIND_TYPE_BASE || ft >= hi || kinds[ft] != (tables.T_KW_FN as u16) { continue; }
+        let mut first = NONE;
+        let mut last = NONE;
+        let low = n - (nsize[n] as usize);
+        let mut c = n;
+        while c > low {
+            c = c - 1;
+            if nk[c] == tables.KIND_NEEDS || nk[c] == tables.KIND_WITHOUT {
+                first = ntok[c];
+                if last == NONE { last = first; }
+            }
+            c = c - (nsize[c] as usize);
+        }
+        if first == NONE || (best.0 != NONE && best.0 < first) { continue; }
+        let mut j = ft;
+        let mut arrow = false;
+        while j > lo {
+            j = j - 1;
+            let k = kinds[j];
+            if k == (tables.T_MINUS_GT as u16) {
+                arrow = true;
+                break;
+            }
+            if k != (tables.T_AMP as u16) && k != (tables.T_AMP_AMP as u16) && k != (tables.T_KW_MUT as u16) && k != (tables.T_KW_CONST as u16) && k != (tables.T_STAR as u16) { break; }
+        }
+        if !arrow { continue; }
+        let mut r = last as usize;
+        while r < hi && kinds[r] != (tables.T_R_PAREN as u16) { r = r + 1; }
+        if r < hi { best = (first, ft as% u32, r as% u32); }
+    }
+    return best;
+}
+
+struct ItemAstOut {
+    status: u8,
+    fail: Fail,
+    kind: vec.Vec<u8>,
+    tok: vec.Vec<u32>,
+    tok_end: vec.Vec<u32>,
+    size: vec.Vec<u32>,
+    kids_off: vec.Vec<u32>,
+    kids_data: vec.Vec<u32>,
+}
+
+fn empty_item_ast() -> ItemAstOut {
+    return ItemAstOut.{
+        status: ITEM_OK,
+        fail: no_fail(),
+        kind: vec.Vec::<u8>.new(),
+        tok: vec.Vec::<u32>.new(),
+        tok_end: vec.Vec::<u32>.new(),
+        size: vec.Vec::<u32>.new(),
+        kids_off: vec.Vec::<u32>.new(),
+        kids_data: vec.Vec::<u32>.new(),
+    };
+}
+
+fn add_item_kids(sz: &[u32], kids_off: &mut vec.Vec<u32>, kids_data: &mut vec.Vec<u32>) {
+    let n = sz.len();
+    kids_off.reserve(n + 1);
+    kids_off.push(0);
+    let mut tmp = vec.Vec::<u32>.new();
+    for v in 0..n {
+        tmp.clear();
+        let lo = v - (sz[v] as usize);
+        let mut c = v;
+        while c > lo {
+            c = c - 1;
+            tmp.push(c as% u32);
+            c = c - (sz[c] as usize);
+        }
+        let ts = tmp.as_slice();
+        let m = ts.len();
+        for k in 0..m {
+            kids_data.push(ts[m - 1 - k]);
+        }
+        kids_off.push(kids_data.len() as% u32);
+    }
+}
+
+struct StitchJob {
+    task_id: usize,
+    out_base: usize,
+}
+
+impl Copy for StitchJob {}
+
+fn stitch_item(all_specs: &[TaskSpec], all_outs: &[TaskOut], child_base: &[u32], total_nodes: &[u32], tok_kind: &[u16], root_task: usize, lo: usize, hi: usize, out: &mut ItemAstOut) {
+    let total = total_nodes[root_task] as usize;
+    out.kind = col.filled(total, 0u8);
+    out.tok = col.filled(total, 0u32);
+    out.tok_end = col.filled(total, 0u32);
+    out.size = col.filled(total, 0u32);
+    let ok_s = out.kind.as_mut_slice();
+    let ot_s = out.tok.as_mut_slice();
+    let oe_s = out.tok_end.as_mut_slice();
+    let os_s = out.size.as_mut_slice();
+
+    let mut work = vec.Vec::<StitchJob>.new();
+    work.push(StitchJob.{ task_id: root_task, out_base: 0 });
+    let mut pref = vec.Vec::<u32>.new();
+    while work.len() > 0 {
+        let top_idx = work.len() - 1;
+        let job = work.as_slice()[top_idx];
+        work.truncate(top_idx);
+        let tid = job.task_id;
+        let base = job.out_base;
+        let tout = &all_outs[tid];
+        let cbase = child_base[tid] as usize;
+        if tout.split_block {
+            let nch = tout.child_tasks.len();
+            let mut cur = base;
+            for j in 0..nch {
+                let ct = cbase + j;
+                work.push(StitchJob.{ task_id: ct, out_base: cur });
+                cur = cur + (total_nodes[ct] as usize);
+            }
+            let b_idx = base + (total_nodes[tid] as usize) - 1;
+            ok_s[b_idx] = tables.KIND_BLOCK;
+            ot_s[b_idx] = all_specs[tid].tok_lo;
+            oe_s[b_idx] = all_specs[tid].tok_hi;
+            os_s[b_idx] = total_nodes[tid] - 1;
+        } else {
+            let ln = tout.kind.len();
+            pref.clear();
+            pref.reserve(ln + 1);
+            pref.push(0);
+            let lk = tout.kind.as_slice();
+            let lt = tout.tok.as_slice();
+            let le = tout.tok_end.as_slice();
+            let ls = tout.size.as_slice();
+            let mut acc: u32 = 0;
+            for j in 0..ln {
+                if lk[j] == KIND_SPLICE {
+                    let ct = cbase + (lt[j] as usize);
+                    work.push(StitchJob.{ task_id: ct, out_base: base + (acc as usize) });
+                    acc = acc + total_nodes[ct];
+                } else {
+                    let dst = base + (acc as usize);
+                    let lo_local = j - (ls[j] as usize);
+                    ok_s[dst] = lk[j];
+                    ot_s[dst] = lt[j];
+                    oe_s[dst] = le[j];
+                    os_s[dst] = acc - pref.as_slice()[lo_local];
+                    acc = acc + 1;
+                }
+                pref.push(acc);
+            }
+        }
+    }
+
+    let (kw, fn_tok, close_tok) = ret_fn_clause(tok_kind, out.kind.as_slice(), out.tok.as_slice(), out.size.as_slice(), lo, hi);
+    if kw != NONE {
+        out.status = DROP_RET_FN_CLAUSE;
+        let mut f = no_fail();
+        f.tok = kw;
+        f.open_tok = fn_tok;
+        f.top = close_tok;
+        out.fail = f;
+        out.kind.clear();
+        out.tok.clear();
+        out.tok_end.clear();
+        out.size.clear();
+        return;
+    }
+    add_item_kids(out.size.as_slice(), &mut out.kids_off, &mut out.kids_data);
+}
+
+// Diagnostic classification helpers matching stage1/src/diag_syn.stv.
+fn tok_word(src: &[u8], kinds: &[u16], starts: &[u32], ends: &[u32], lo: i64, hi: i64, j: i64, w: &str) -> bool {
+    if j < lo || j >= hi { return false; }
+    let ju = j as% usize;
+    if kinds[ju] != (tables.T_IDENT as u16) { return false; }
+    let s = starts[ju] as usize;
+    let e = ends[ju] as usize;
+    let wb = mem.str_bytes(w);
+    return e - s == wb.len() && src[s..e].eq(wb);
+}
+
+fn tok_kind_at(kinds: &[u16], lo: i64, hi: i64, j: i64) -> u16 {
+    if j < lo || j >= hi { return plex.NO_KIND; }
+    return kinds[j as% usize];
+}
+
+fn tok_span(src: &[u8], starts: &[u32], ends: &[u32], j: i64, shift: u32) -> (u32, u32) {
+    if j < 0 || (j as% usize) >= starts.len() { return (src.len() as% u32, 0); }
+    let ju = j as% usize;
+    let off = starts[ju] +| shift;
+    let end = ends[ju];
+    return (off, if end > off then end - off else 0);
+}
+
+fn origin_of(t: &Tables, nt: u32) -> u32 {
+    if (nt as usize) >= t.origin.len() { return NO_RULE; }
+    return t.origin.as_slice()[nt as usize] as u32;
+}
+
+fn is_cmp(k: u16) -> bool {
+    return k == (tables.T_EQ_EQ as u16)
+        || k == (tables.T_BANG_EQ as u16)
+        || k == (tables.T_LT as u16)
+        || k == (tables.T_LT_EQ as u16)
+        || k == (tables.T_GT as u16)
+        || k == (tables.T_GT_EQ as u16);
+}
+
+fn is_param_rule(k: u32) -> bool {
+    return k == (tables.KIND_PARAM as u32)
+        || k == (tables.KIND_PARAMS as u32)
+        || k == (tables.KIND_X_PARAMS as u32)
+        || k == (tables.KIND_FN_DECL as u32)
+        || k == (tables.KIND_TRAIT_FN as u32)
+        || k == (tables.KIND_KERNEL_DECL as u32)
+        || k == (tables.KIND_DISPATCH_DECL as u32)
+        || k == (tables.KIND_EXTERN_ITEM as u32)
+        || k == (tables.KIND_EXTERN_FN as u32);
+}
+
+fn brace_of(kinds: &[u16], lo: i64, hi: i64, li: i64, la: u16) -> i64 {
+    let ident_before = tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_IDENT as u16);
+    if la == (tables.T_L_BRACE as u16) && ident_before {
+        let n1 = tok_kind_at(kinds, lo, hi, li + 1);
+        let n2 = tok_kind_at(kinds, lo, hi, li + 2);
+        if n1 == (tables.T_R_BRACE as u16) || (n1 == (tables.T_IDENT as u16) && (n2 == (tables.T_COLON as u16) || n2 == (tables.T_COMMA as u16) || n2 == (tables.T_R_BRACE as u16))) {
+            return li;
+        }
+    }
+    if la == (tables.T_COLON as u16) && ident_before && tok_kind_at(kinds, lo, hi, li - 2) == (tables.T_L_BRACE as u16) && tok_kind_at(kinds, lo, hi, li - 3) == (tables.T_IDENT as u16) {
+        return li - 2;
+    }
+    return -1;
+}
+
+fn in_header(kinds: &[u16], lo: i64, li: i64) -> bool {
+    let mut d: i32 = 0;
+    let mut j = lo;
+    while j < li {
+        let k = kinds[j as% usize];
+        if k == (tables.T_L_BRACE as u16) && d == 0 { return false; }
+        if is_opener(k) {
+            d = d + 1;
+        } else if is_closer(k) {
+            d = d - 1;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
+fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], ends: &[u32], lo: i64, hi: i64, item: u32, f: Fail) -> SynDiag {
+    let sym = f.top & SYM_MASK;
+    let is_term = sym & NT_BIT == 0;
+    let top_term = if is_term then (sym as% u16) else plex.NO_KIND;
+    let top_origin = if is_term then NO_RULE else origin_of(t, sym & ~NT_BIT);
+    let term_origin = if is_term then origin_of(t, (f.top >> PROD_SHIFT) & PROD_MASK) else NO_RULE;
+    let li = f.tok as i64;
+    let la = f.la_kind as% u16;
+    let open_tok = if f.open_tok == NONE then -1i64 else (f.open_tok as i64);
+
+    let mut code: u16 = 4;
+    let mut case_id: u8 = CASE_NONE;
+    let mut at = li;
+    let mut shift = f.shift;
+
+    if (top_term == (tables.T_L_PAREN as u16) || top_term == (tables.T_STR_LIT as u16)) && f.open_kind == (tables.KIND_UNSAFE as u32) {
+        let mut k: i64 = 3;
+        while k >= 1 {
+            if tok_kind_at(kinds, lo, hi, li - k) == (tables.T_KW_UNSAFE as u16) { at = li - k; }
+            k = k - 1;
+        }
+        code = 13;
+        shift = 0;
+    } else if f.d2_lt != NONE {
+        code = 11;
+        at = f.d2_lt as i64;
+        shift = 0;
+    } else {
+        let mut matched = false;
+        if f.shift == 0 {
+            let b = brace_of(kinds, lo, hi, li, la);
+            if b >= 0 {
+                code = 14;
+                at = b;
+                matched = true;
+            }
+        }
+        if !matched && !is_term && is_cmp(la) && top_origin == (tables.KIND_AND_EXPR as u32) {
+            code = 12;
+            matched = true;
+        }
+        if !matched && f.shift == 0 {
+            if la == (tables.T_KW_LET as u16) {
+                if tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_KW_IF as u16) {
+                    code = 19;
+                    at = li - 1;
+                    matched = true;
+                } else if tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_KW_WHILE as u16) {
+                    code = 19;
+                    case_id = CASE_WHILE;
+                    at = li - 1;
+                    matched = true;
+                }
+            }
+            if !matched && la == (tables.T_KW_ELSE as u16) && top_term == (tables.T_SEMI as u16) && term_origin == (tables.KIND_STMT as u32) && tok_kind_at(kinds, lo, hi, open_tok) == (tables.T_KW_LET as u16) {
+                code = 20;
+                matched = true;
+            }
+            if !matched && la == (tables.T_R_BRACE as u16) && top_origin == (tables.KIND_EXPR_STMT as u32) && f.open_tok != NONE {
+                code = 21;
+                at = open_tok;
+                matched = true;
+            }
+            if !matched && tok_word(src, kinds, starts, ends, lo, hi, li, "where") && in_header(kinds, lo, li) {
+                code = 22;
+                matched = true;
+            }
+            if !matched && tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_COLON_COLON as u16) && la != (tables.T_LT as u16) {
+                code = 23;
+                at = li - 1;
+                matched = true;
+            }
+            if !matched && la == (tables.T_COLON_COLON as u16) && tok_kind_at(kinds, lo, hi, li + 1) != (tables.T_LT as u16) {
+                code = 23;
+                matched = true;
+            }
+            if !matched && la == (tables.T_KW_MUT as u16) && (tok_kind_at(kinds, lo, hi, li + 1) == (tables.T_IDENT as u16) || tok_kind_at(kinds, lo, hi, li + 1) == (tables.T_KW_SELF as u16)) {
+                let closure = top_origin == (tables.KIND_PRIMARY as u32) && tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_L_PAREN as u16) && tok_kind_at(kinds, lo, hi, li - 2) == (tables.T_KW_FN as u16);
+                if closure || is_param_rule(top_origin) {
+                    code = 25;
+                    matched = true;
+                }
+            }
+            if !matched && (la == (tables.T_L_PAREN as u16) || la == (tables.T_SEMI as u16)) && tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_IDENT as u16) && tok_kind_at(kinds, lo, hi, li - 2) == (tables.T_KW_STRUCT as u16) && top_origin == (tables.KIND_ADT_DECL as u32) {
+                code = 26;
+                if la == (tables.T_SEMI as u16) { case_id = CASE_UNIT; }
+                matched = true;
+            }
+            let in_type = top_origin == (tables.KIND_TYPE as u32) || top_origin == (tables.KIND_TYPE_BASE as u32);
+            if !matched && la == (tables.T_BANG as u16) && (in_type || top_origin == (tables.KIND_RET_CLAUSE as u32)) {
+                code = 27;
+                if tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_MINUS_GT as u16) { case_id = CASE_RET; }
+                matched = true;
+            }
+            if !matched && la == (tables.T_KW_IMPL as u16) && in_type {
+                code = 28;
+                matched = true;
+            }
+            if !matched && la == (tables.T_IDENT as u16) && tok_word(src, kinds, starts, ends, lo, hi, li - 1, "dyn") {
+                code = 28;
+                case_id = CASE_DYN;
+                at = li - 1;
+            }
+        }
+    }
+
+    let (sp_s, sp_l) = tok_span(src, starts, ends, at, shift);
+    return SynDiag.{
+        code: code,
+        case_id: case_id,
+        item: item,
+        tok: at as% u32,
+        span_start: sp_s,
+        span_len: sp_l,
+        role_start: 0,
+        role_len: 0,
+        fail: f,
+    };
+}
+
+fn empty_parse_out(file_state: u8, depth: vec.Vec<i32>, mate: vec.Vec<u32>, diags: vec.Vec<SynDiag>) -> ParseOut {
+    let mut item_node = vec.Vec::<u32>.new();
+    item_node.push(0);
+    let mut kids_off = vec.Vec::<u32>.new();
+    kids_off.push(0);
+    return ParseOut.{
+        file_state: file_state,
+        depth: depth,
+        mate: mate,
+        item_kind: vec.Vec::<u8>.new(),
+        item_tok_lo: vec.Vec::<u32>.new(),
+        item_tok_hi: vec.Vec::<u32>.new(),
+        item_status: vec.Vec::<u8>.new(),
+        item_fail: vec.Vec::<Fail>.new(),
+        item_order: vec.Vec::<u32>.new(),
+        item_node: item_node,
+        node_kind: vec.Vec::<u8>.new(),
+        node_tok: vec.Vec::<u32>.new(),
+        node_tok_end: vec.Vec::<u32>.new(),
+        node_size: vec.Vec::<u32>.new(),
+        kids_off: kids_off,
+        kids_data: vec.Vec::<u32>.new(),
+        diags: diags,
+        rounds: 0,
+        fallbacks: 0,
+        tasks_run: 0,
+        blocks_deferred: 0,
+        chunks_split: 0,
+    };
+}
+
+pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> ParseOut {
+    let tok_kind = lx.kind.as_slice();
+    let tok_start = lx.start.as_slice();
+    let tok_end = lx.end.as_slice();
+    let n = tok_kind.len();
+
+    if lx.stop != plex.STOP_NONE || n == 0 {
+        return empty_parse_out(FILE_LEX_STOP, col.filled(n, 0i32), col.filled(n, NONE), vec.Vec::<SynDiag>.new());
+    }
+
+    let (depth, mate) = bracket_match(tok_kind);
+    let (fstate, fdiag) = check_file_brackets(tok_kind, tok_start, depth.as_slice(), mate.as_slice());
+    if fstate != FILE_OK {
+        let mut ds = vec.Vec::<SynDiag>.new();
+        match fdiag {
+            Option.Some(d) => { ds.push(d); }
+            Option.None => {}
+        }
+        return empty_parse_out(fstate, depth, mate, ds);
+    }
+
+    let eof = n - 1;
+    let mut is_start = col.filled(eof, false);
+    if eof > 0 {
+        let ds = depth.as_slice();
+        thread.par_for_mut(is_start.as_mut_slice(), fn(i: usize, dst: &mut bool) {
+            let prev_ends = i == 0 || tok_kind[i - 1] == (tables.T_SEMI as u16) || tok_kind[i - 1] == (tables.T_R_BRACE as u16);
+            *dst = ds[i] == 0 && is_item_kw(tok_kind[i]) && prev_ends;
+        });
+    }
+    let starts = select.indices(is_start.as_slice());
+    let sl = starts.as_slice();
+    let ns = sl.len();
+    let first = if ns == 0 then eof else (sl[0] as usize);
+    let mut first_other = eof;
+    for k in 0..ns {
+        if tok_kind[sl[k] as usize] != (tables.T_KW_IMPORT as u16) {
+            first_other = sl[k] as usize;
+            break;
+        }
+    }
+
+    let mut item_kind = vec.Vec::<u8>.new();
+    let mut item_tok_lo = vec.Vec::<u32>.new();
+    let mut item_tok_hi = vec.Vec::<u32>.new();
+    if first > 0 {
+        item_kind.push(ITEM_PRE);
+        item_tok_lo.push(0);
+        item_tok_hi.push(first as% u32);
+    }
+    for k in 0..ns {
+        let s = sl[k] as usize;
+        let e = if k + 1 < ns then (sl[k + 1] as usize) else eof;
+        let kd = if tok_kind[s] != (tables.T_KW_IMPORT as u16) then ITEM_ITEM else if s > first_other then ITEM_LATE_IMPORT else ITEM_IMPORT;
+        item_kind.push(kd);
+        item_tok_lo.push(s as% u32);
+        item_tok_hi.push(e as% u32);
+    }
+
+    let ni = item_kind.len();
+    if ni == 0 {
+        return empty_parse_out(FILE_OK, depth, mate, vec.Vec::<SynDiag>.new());
+    }
+
+    let mut inv_len = vec.Vec::<u32>.with_capacity(ni);
+    for r in 0..ni {
+        let len = item_tok_hi.as_slice()[r] - item_tok_lo.as_slice()[r];
+        inv_len.push(0xffff_ffffu32 - len);
+    }
+    let item_order = sort.sort_perm(inv_len.as_slice());
+
+    let mut item_status = col.filled(ni, ITEM_OK);
+    let mut item_fail = col.filled(ni, no_fail());
+    let mut item_root_task = col.filled(ni, NONE);
+
+    let mut frontier = vec.Vec::<TaskSpec>.new();
+    for k in 0..ni {
+        let r = item_order.as_slice()[k] as usize;
+        let lo = item_tok_lo.as_slice()[r] as usize;
+        let hi = item_tok_hi.as_slice()[r] as usize;
+        let kd = item_kind.as_slice()[r];
+        if lo >= hi {
+            item_status.as_mut_slice()[r] = DROP_EMPTY;
+            continue;
+        }
+        let mut has_lex_err = false;
+        for i in lo..hi {
+            if tok_kind[i] >= plex.KIND_ERROR {
+                has_lex_err = true;
+                break;
+            }
+        }
+        if has_lex_err {
+            item_status.as_mut_slice()[r] = DROP_ERROR_TOKEN;
+            continue;
+        }
+        if kd == ITEM_PRE || kd == ITEM_LATE_IMPORT {
+            let mut f = no_fail();
+            f.tok = lo as% u32;
+            f.expected = NT_BIT | (tables.KIND_FILE as u32);
+            f.la_kind = tok_kind[lo] as u32;
+            item_status.as_mut_slice()[r] = if kd == ITEM_PRE then DROP_PRE_ITEM else DROP_LATE_IMPORT;
+            item_fail.as_mut_slice()[r] = f;
+            continue;
+        }
+        item_root_task.as_mut_slice()[r] = frontier.len() as% u32;
+        let allow_split = (hi - lo) > opts.split_threshold;
+        frontier.push(TaskSpec.{
+            item: r as% u32,
+            tok_lo: lo as% u32,
+            tok_hi: hi as% u32,
+            parent_task: NONE,
+            kind: if kd == ITEM_IMPORT then TK_ITEM_IMPORT else TK_ITEM,
+            allow_split: allow_split,
+        });
+    }
+
+    let cands = build_cands(tok_kind, depth.as_slice(), eof);
+    let mut all_specs = vec.Vec::<TaskSpec>.new();
+    let mut all_outs = vec.Vec::<TaskOut>.new();
+    let mut child_base = vec.Vec::<u32>.new();
+    let mut rounds: usize = 0;
+    let mut blocks_deferred: usize = 0;
+    let mut chunks_split: usize = 0;
+
+    while frontier.len() > 0 {
+        rounds = rounds + 1;
+        let fn_cnt = frontier.len();
+        let mut r_outs = vec.Vec::<TaskOut>.with_capacity(fn_cnt);
+        for _ in 0..fn_cnt {
+            r_outs.push(empty_task_out());
+        }
+        let fs = frontier.as_slice();
+        let ms = mate.as_slice();
+        let ds = depth.as_slice();
+        let stride = opts.stmt_stride;
+        thread.par_for_mut(r_outs.as_mut_slice(), fn(idx: usize, dst: &mut TaskOut) {
+            run_task(t, tok_kind, ms, ds, &cands, &fs[idx], stride, dst);
+        });
+
+        let mut next_frontier = vec.Vec::<TaskSpec>.new();
+        let next_base = (all_specs.len() + fn_cnt) as% u32;
+        for q in 0..fn_cnt {
+            let cur_tid = all_specs.len() as% u32;
+            all_specs.push(frontier.as_slice()[q]);
+            let mut ro = r_outs.get_mut(q);
+            let nch = ro.child_tasks.len();
+            if ro.split_block {
+                chunks_split = chunks_split + nch;
+            } else {
+                blocks_deferred = blocks_deferred + nch;
+            }
+            child_base.push(next_base + (next_frontier.len() as% u32));
+            let cts = ro.child_tasks.as_slice();
+            for j in 0..nch {
+                let mut sp = cts[j];
+                sp.parent_task = cur_tid;
+                next_frontier.push(sp);
+            }
+            let taken = TaskOut.{
+                ok: ro.ok,
+                split_block: ro.split_block,
+                fail: ro.fail,
+                kind: vec.Vec::<u8>.new(),
+                tok: vec.Vec::<u32>.new(),
+                tok_end: vec.Vec::<u32>.new(),
+                size: vec.Vec::<u32>.new(),
+                child_tasks: vec.Vec::<TaskSpec>.new(),
+            };
+            let moved = mem.replace(ro, taken);
+            all_outs.push(moved);
+        }
+        frontier = next_frontier;
+    }
+
+    let ntasks = all_specs.len();
+    let mut fallbacks: usize = 0;
+    let mut fb_done = col.filled(ntasks, false);
+    let mut superseded = col.filled(ntasks, false);
+    for tid in 0..ntasks {
+        let spec = all_specs.as_slice()[tid];
+        if spec.kind != TK_CHUNK || all_outs.get_ref(tid).ok { continue; }
+        let pid = spec.parent_task as usize;
+        if pid >= ntasks || fb_done.as_slice()[pid] { continue; }
+        let mut anc = all_specs.as_slice()[pid].parent_task;
+        let mut skip = false;
+        while anc != NONE {
+            let au = anc as usize;
+            if fb_done.as_slice()[au] {
+                skip = true;
+                break;
+            }
+            anc = all_specs.as_slice()[au].parent_task;
+        }
+        if skip { continue; }
+        fb_done.as_mut_slice()[pid] = true;
+        fallbacks = fallbacks + 1;
+        let pspec = all_specs.as_slice()[pid];
+        let mut fb_out = empty_task_out();
+        let ok_fb = run_pda(
+            t,
+            tok_kind,
+            mate.as_slice(),
+            pspec.tok_lo as usize,
+            pspec.tok_hi as usize,
+            t.block_nt,
+            EOF,
+            EOF,
+            false,
+            true,
+            pspec.item,
+            &mut fb_out,
+        );
+        fb_out.ok = ok_fb;
+        let po = all_outs.get_mut(pid);
+        let _ = mem.replace(po, fb_out);
+    }
+    for tid in 0..ntasks {
+        let p = all_specs.as_slice()[tid].parent_task;
+        if p != NONE {
+            let pu = p as usize;
+            if fb_done.as_slice()[pu] || superseded.as_slice()[pu] {
+                superseded.as_mut_slice()[tid] = true;
+            }
+        }
+    }
+
+    let mut item_best_task = col.filled(ni, NONE);
+    let mut item_best_tok = col.filled(ni, NONE);
+    for tid in 0..ntasks {
+        if superseded.as_slice()[tid] || all_outs.get_ref(tid).ok { continue; }
+        let it = all_specs.as_slice()[tid].item as usize;
+        let ft = all_outs.get_ref(tid).fail.tok;
+        if item_best_task.as_slice()[it] == NONE || ft < item_best_tok.as_slice()[it] {
+            item_best_task.as_mut_slice()[it] = tid as% u32;
+            item_best_tok.as_mut_slice()[it] = ft;
+        }
+    }
+
+    for r in 0..ni {
+        let bt = item_best_task.as_slice()[r];
+        if bt != NONE {
+            item_status.as_mut_slice()[r] = DROP_SYNTAX;
+            item_fail.as_mut_slice()[r] = all_outs.get_ref(bt as usize).fail;
+        } else if item_status.as_slice()[r] == ITEM_OK {
+            let lo = item_tok_lo.as_slice()[r] as usize;
+            let hi = item_tok_hi.as_slice()[r] as usize;
+            let at = empty_obligation(tok_kind, tok_start, tok_end, lo, hi);
+            if at != NONE {
+                item_status.as_mut_slice()[r] = DROP_EMPTY_OBLIGATION;
+                let mut f = no_fail();
+                f.tok = at;
+                item_fail.as_mut_slice()[r] = f;
+            }
+        }
+    }
+
+    let mut total_nodes = col.filled(ntasks, 0u32);
+    {
+        let mut tid = ntasks;
+        while tid > 0 {
+            tid = tid - 1;
+            let it = all_specs.as_slice()[tid].item as usize;
+            if item_status.as_slice()[it] != ITEM_OK { continue; }
+            let tout = all_outs.get_ref(tid);
+            let cbase = child_base.as_slice()[tid] as usize;
+            if tout.split_block {
+                let mut acc: u32 = 1;
+                for j in 0..tout.child_tasks.len() {
+                    acc = acc + total_nodes.as_slice()[cbase + j];
+                }
+                total_nodes.as_mut_slice()[tid] = acc;
+            } else {
+                let mut acc: u32 = 0;
+                let lk = tout.kind.as_slice();
+                let lt = tout.tok.as_slice();
+                for j in 0..lk.len() {
+                    if lk[j] == KIND_SPLICE {
+                        acc = acc + total_nodes.as_slice()[cbase + (lt[j] as usize)];
+                    } else {
+                        acc = acc + 1;
+                    }
+                }
+                total_nodes.as_mut_slice()[tid] = acc;
+            }
+        }
+    }
+
+    let mut item_asts = vec.Vec::<ItemAstOut>.with_capacity(ni);
+    for _ in 0..ni {
+        item_asts.push(empty_item_ast());
+    }
+    let ist_s = item_status.as_slice();
+    let irt_s = item_root_task.as_slice();
+    let itl_s = item_tok_lo.as_slice();
+    let ith_s = item_tok_hi.as_slice();
+    let as_s = all_specs.as_slice();
+    let ao_s = all_outs.as_slice();
+    let cb_s = child_base.as_slice();
+    let tn_s = total_nodes.as_slice();
+    thread.par_for_mut(item_asts.as_mut_slice(), fn(r: usize, dst: &mut ItemAstOut) {
+        if ist_s[r] != ITEM_OK {
+            dst.status = ist_s[r];
+            return;
+        }
+        let rt = irt_s[r];
+        if rt == NONE {
+            dst.status = DROP_EMPTY;
+            return;
+        }
+        stitch_item(as_s, ao_s, cb_s, tn_s, tok_kind, rt as usize, itl_s[r] as usize, ith_s[r] as usize, dst);
+    });
+
+    for r in 0..ni {
+        let ia = item_asts.get_ref(r);
+        if ia.status != ITEM_OK && item_status.as_slice()[r] == ITEM_OK {
+            item_status.as_mut_slice()[r] = ia.status;
+            item_fail.as_mut_slice()[r] = ia.fail;
+        }
+    }
+
+    let mut item_node_counts = vec.Vec::<u32>.with_capacity(ni);
+    let mut total_kids_data: usize = 0;
+    for r in 0..ni {
+        let ia = item_asts.get_ref(r);
+        item_node_counts.push(ia.kind.len() as% u32);
+        total_kids_data = total_kids_data + ia.kids_data.len();
+    }
+    let item_node = scan.offsets(item_node_counts.as_slice());
+    let total_ast_nodes = item_node.as_slice()[ni] as usize;
+
+    let mut node_kind = vec.Vec::<u8>.with_capacity(total_ast_nodes);
+    let mut node_tok = vec.Vec::<u32>.with_capacity(total_ast_nodes);
+    let mut node_tok_end = vec.Vec::<u32>.with_capacity(total_ast_nodes);
+    let mut node_size = vec.Vec::<u32>.with_capacity(total_ast_nodes);
+    let mut kids_off = vec.Vec::<u32>.with_capacity(total_ast_nodes + 1);
+    let mut kids_data = vec.Vec::<u32>.with_capacity(total_kids_data);
+    kids_off.push(0);
+
+    for r in 0..ni {
+        let ia = item_asts.get_ref(r);
+        if ia.kind.len() == 0 { continue; }
+        node_kind.extend_from_slice(ia.kind.as_slice());
+        node_tok.extend_from_slice(ia.tok.as_slice());
+        node_tok_end.extend_from_slice(ia.tok_end.as_slice());
+        node_size.extend_from_slice(ia.size.as_slice());
+        let kbase = kids_data.len() as% u32;
+        let ko = ia.kids_off.as_slice();
+        for v in 1..ko.len() {
+            kids_off.push(kbase + ko[v]);
+        }
+        kids_data.extend_from_slice(ia.kids_data.as_slice());
+    }
+
+    let mut diags = vec.Vec::<SynDiag>.new();
+    for r in 0..ni {
+        let st = item_status.as_slice()[r];
+        if st == ITEM_OK || st == DROP_ERROR_TOKEN || st == DROP_EMPTY { continue; }
+        let fl = item_fail.as_slice()[r];
+        let lo = item_tok_lo.as_slice()[r] as i64;
+        let hi = item_tok_hi.as_slice()[r] as i64;
+        if st == DROP_SYNTAX {
+            diags.push(classify_syntax_fail(t, src, tok_kind, tok_start, tok_end, lo, hi, r as% u32, fl));
+        } else if st == DROP_EMPTY_OBLIGATION {
+            let (sp_s, sp_l) = tok_span(src, tok_start, tok_end, fl.tok as i64, 0);
+            diags.push(SynDiag.{
+                code: 13,
+                case_id: CASE_EMPTY,
+                item: r as% u32,
+                tok: fl.tok,
+                span_start: sp_s,
+                span_len: sp_l,
+                role_start: 0,
+                role_len: 0,
+                fail: fl,
+            });
+        } else if st == DROP_RET_FN_CLAUSE {
+            let (sp_s, sp_l) = tok_span(src, tok_start, tok_end, fl.tok as i64, 0);
+            let (open_s, _) = tok_span(src, tok_start, tok_end, fl.open_tok as i64, 0);
+            let close_e = if (fl.top as usize) < tok_end.len() then tok_end[fl.top as usize] else (src.len() as% u32);
+            diags.push(SynDiag.{
+                code: 30,
+                case_id: CASE_NONE,
+                item: r as% u32,
+                tok: fl.tok,
+                span_start: sp_s,
+                span_len: sp_l,
+                role_start: open_s,
+                role_len: close_e,
+                fail: fl,
+            });
+        } else {
+            let (sp_s, sp_l) = tok_span(src, tok_start, tok_end, lo, 0);
+            diags.push(SynDiag.{
+                code: 4,
+                case_id: CASE_NONE,
+                item: r as% u32,
+                tok: lo as% u32,
+                span_start: sp_s,
+                span_len: sp_l,
+                role_start: 0,
+                role_len: 0,
+                fail: fl,
+            });
+        }
+    }
+
+    return ParseOut.{
+        file_state: FILE_OK,
+        depth: depth,
+        mate: mate,
+        item_kind: item_kind,
+        item_tok_lo: item_tok_lo,
+        item_tok_hi: item_tok_hi,
+        item_status: item_status,
+        item_fail: item_fail,
+        item_order: item_order,
+        item_node: item_node,
+        node_kind: node_kind,
+        node_tok: node_tok,
+        node_tok_end: node_tok_end,
+        node_size: node_size,
+        kids_off: kids_off,
+        kids_data: kids_data,
+        diags: diags,
+        rounds: rounds,
+        fallbacks: fallbacks,
+        tasks_run: ntasks,
+        blocks_deferred: blocks_deferred,
+        chunks_split: chunks_split,
+    };
+}
+
+pub fn parse_opts(src: &[u8], opts: ParseOpts) -> ParseOut {
+    let lx = plex.lex_chunked(src, opts.chunk_count);
+    let t = tables();
+    return parse_with(&t, src, &lx, opts);
+}
+
+pub fn parse(src: &[u8]) -> ParseOut {
+    return parse_opts(src, default_opts());
+}
