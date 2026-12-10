@@ -1,0 +1,878 @@
+// Unit tests for AArch64 intrinsic lowering (`intrin.stv`): Linux syscalls 0..6, AAPCS64
+// C calls 0..12, `call_on_stack`, `atomic_{load,xchg,add,cas}_{u32,u64}`, `tpidr_el0`
+// (`thread_block` / `set_thread_block`), `thread_clone`, `cpu_init`, `copy_bytes`, `link_dynamic`,
+// compiler table/stub addresses, release `owned` registers, and x86-64 / PTX / `cpu_baseline`
+// rejections.
+import analysis;
+import asm;
+import cg;
+import intrin;
+import roles;
+import be.layout;
+import ir.features;
+import ir.generated.ir_text_terminals as tk;
+import ir.load;
+import ir.read;
+import obj.reloc;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn load_ir(lines: &[&str], verify: bool) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    o.extend_from_slice(mem.str_bytes("stave.ir 4 \"aarch64-linux\" debug checked\n"));
+    for i in 0..lines.len() {
+        o.extend_from_slice(mem.str_bytes(lines[i]));
+        o.push(10);
+    }
+    let ld = if verify then load.load(o.as_slice()) else read.read(o.as_slice());
+    debug.assert(ld.ok(), "test IR loads");
+    return ld;
+}
+
+fn empty_code() -> asm.FuncCode {
+    return asm.FuncCode.{
+        code: vec.Vec::<u8>.new(),
+        relocs: vec.Vec::<asm.Reloc>.new(),
+        lines: vec.Vec::<asm.LineRow>.new(),
+    };
+}
+
+fn run_intrin_fn(ld: &read.Loaded, cx: &cg.Ctx, f: u32, release: bool) -> Result<asm.FuncCode, cg.Fault> {
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    an.run(&ld.m, &cx.layouts, &mut walk, cx.tys.as_slice(), release, f as usize)?;
+    let mut g = cg.Cg.with_analysis(&ld.m, cx, f, an, false);
+    let nb = ld.m.fn_blk_n.as_slice()[f as usize] as usize;
+    g.labels.clear();
+    for _ in 0..nb {
+        let l = g.a.new_label();
+        g.labels.push(l);
+    }
+    let nemit = g.an.emit.len();
+    for at in 0..nemit {
+        let blk = g.an.emit.as_slice()[at] as usize;
+        g.at = at;
+        g.cur = g.an.rpo_of.as_slice()[blk];
+        g.forget_all();
+        let bl = g.labels.as_slice()[blk];
+        cg.ck(g.a.bind(bl))?;
+        let b = (g.blk_lo as usize) + blk;
+        let il = ld.m.blk_ins_lo.as_slice()[b] as usize;
+        let in_n = ld.m.blk_ins_n.as_slice()[b] as usize;
+        for k in il..il + in_n {
+            let ku = k as% u32;
+            if g.op(ku) == tk.IR_T_INTR { intrin.emit(&mut g, ku)?; }
+            let res = g.ins_res(ku);
+            g.end_inst(ku, res);
+        }
+    }
+    g.flush_all()?;
+    let mut a = asm.Asm.new();
+    mem.swap(&mut a, &mut g.a);
+    return match a.finish() {
+        Result.Ok(c) => Result.Ok(c),
+        Result.Err(e) => {
+            let mut msg = vec.Vec::<u8>.new();
+            asm.push_error(&mut msg, &e);
+            Result.Err(cg.fault_bytes(cg.FK_ENCODE, msg))
+        }
+    };
+}
+
+fn emit_ok(ld: &read.Loaded, cx: &cg.Ctx, f: u32, release: bool) -> asm.FuncCode {
+    match run_intrin_fn(ld, cx, f, release) {
+        Result.Ok(c) => { return c; }
+        Result.Err(_) => {
+            debug.assert(false, "intrinsic fn compiles");
+            return empty_code();
+        }
+    }
+}
+
+fn emit_err(ld: &read.Loaded, cx: &cg.Ctx, f: u32, kind: u8, want: &str) -> bool {
+    match run_intrin_fn(ld, cx, f, false) {
+        Result.Ok(_) => { return false; }
+        Result.Err(e) => {
+            if e.kind != kind { return false; }
+            return msg_has(e.msg.as_slice(), want);
+        }
+    }
+}
+
+fn msg_has(hay: &[u8], want: &str) -> bool {
+    let needle = mem.str_bytes(want);
+    if needle.len() == 0 { return true; }
+    if hay.len() < needle.len() { return false; }
+    let lim = hay.len() - needle.len() + 1;
+    for i in 0..lim {
+        if hay[i..i + needle.len()].eq(needle) { return true; }
+    }
+    return false;
+}
+
+fn has_words(code: &[u8], pat: &[u32]) -> bool {
+    if pat.len() == 0 { return true; }
+    let need = pat.len() * 4;
+    if code.len() < need { return false; }
+    let mut off: usize = 0;
+    while off + need <= code.len() {
+        let mut ok = true;
+        for k in 0..pat.len() {
+            if reloc.rd32(code, off + k * 4) != pat[k] {
+                ok = false;
+                break;
+            }
+        }
+        if ok { return true; }
+        off = off + 4;
+    }
+    return false;
+}
+
+fn has_word(code: &[u8], w: u32) -> bool {
+    let one = [w];
+    return has_words(code, &one);
+}
+
+fn count_word(code: &[u8], w: u32) -> usize {
+    let mut n: usize = 0;
+    let mut off: usize = 0;
+    while off + 4 <= code.len() {
+        if reloc.rd32(code, off) == w { n = n + 1; }
+        off = off + 4;
+    }
+    return n;
+}
+
+fn is_adrp(k: asm.RelocKind) -> bool {
+    return match k {
+        asm.RelocKind.A64AdrPage21 => true,
+        _ => false,
+    };
+}
+
+fn is_add_lo12(k: asm.RelocKind) -> bool {
+    return match k {
+        asm.RelocKind.A64AddLo12 => true,
+        _ => false,
+    };
+}
+
+fn is_branch26(k: asm.RelocKind) -> bool {
+    return match k {
+        asm.RelocKind.A64Branch26 => true,
+        _ => false,
+    };
+}
+
+fn has_sym_addr_reloc(rs: &[asm.Reloc], sym: u32, addend: i64) -> bool {
+    if rs.len() < 2 { return false; }
+    for k in 0..(rs.len() - 1) {
+        let a = rs[k];
+        let b = rs[k + 1];
+        if is_adrp(a.kind) && is_add_lo12(b.kind) && b.offset == a.offset + 4 && a.sym == sym && b.sym == sym && a.addend == addend && b.addend == addend {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_branch_reloc(rs: &[asm.Reloc], sym: u32) -> bool {
+    for k in 0..rs.len() {
+        let r = rs[k];
+        if is_branch26(r.kind) && r.sym == sym && r.addend == 0 { return true; }
+    }
+    return false;
+}
+
+test fn syscalls_0_through_6_exact_words_and_clobbers() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 int u size",
+        "type t2 int s size",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.sys012(t1) -> t2 {",
+        "b0(%0: t1):",
+        "  %1 = intrinsic.syscall0 t2 10",
+        "  %2 = intrinsic.syscall1 t2 11 1",
+        "  %3 = intrinsic.syscall2 t2 12 1 2",
+        "  ret %3",
+        "}",
+        "fn @2 t.sys345(t1) -> t2 {",
+        "b0(%0: t1):",
+        "  %1 = intrinsic.syscall3 t2 13 1 2 3",
+        "  %2 = intrinsic.syscall4 t2 14 1 2 3 4",
+        "  %3 = intrinsic.syscall5 t2 15 1 2 3 4 5",
+        "  ret %3",
+        "}",
+        "fn @3 t.sys6(t1) -> t2 {",
+        "b0(%0: t1):",
+        "  %1 = intrinsic.syscall6 t2 %0 1 2 3 4 5 6",
+        "  ret %1",
+        "}",
+        "fn @4 t.sys_rel_owned(t1) -> t2 {",
+        "b0(%0: t1):",
+        "  %1 = intrinsic.syscall0 t2 %0",
+        "  br b1()",
+        "b1():",
+        "  %2 = intrinsic.syscall1 t2 93 %1",
+        "  ret %2",
+        "}",
+    ];
+    let ld = load_ir(&lines, true);
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+
+    let c1 = emit_ok(&ld, &cx, 1, false);
+    // syscall0(10): mov x8, #10; svc #0
+    let s0_seq: [u32; 2] = [0xd280_0148, 0xd400_0001];
+    // syscall1(11, 1): mov x0, #1; mov x8, #11; svc #0
+    let s1_seq: [u32; 3] = [0xd280_0020, 0xd280_0168, 0xd400_0001];
+    // syscall2(12, 1, 2): mov x0, #1; mov x1, #2; mov x8, #12; svc #0
+    let s2_seq: [u32; 4] = [0xd280_0020, 0xd280_0041, 0xd280_0188, 0xd400_0001];
+    debug.assert(has_words(c1.code.as_slice(), &s0_seq), "syscall0 emits x8 then svc");
+    debug.assert(has_words(c1.code.as_slice(), &s1_seq), "syscall1 emits x0, x8, svc");
+    debug.assert(has_words(c1.code.as_slice(), &s2_seq), "syscall2 emits x0, x1, x8, svc");
+
+    let c2 = emit_ok(&ld, &cx, 2, false);
+    // syscall3(13, 1..3), syscall4(14, 1..4), syscall5(15, 1..5)
+    let s3_seq: [u32; 5] = [0xd280_0020, 0xd280_0041, 0xd280_0062, 0xd280_01a8, 0xd400_0001];
+    let s4_seq: [u32; 6] = [0xd280_0020, 0xd280_0041, 0xd280_0062, 0xd280_0083, 0xd280_01c8, 0xd400_0001];
+    let s5_seq: [u32; 7] = [0xd280_0020, 0xd280_0041, 0xd280_0062, 0xd280_0083, 0xd280_00a4, 0xd280_01e8, 0xd400_0001];
+    debug.assert(has_words(c2.code.as_slice(), &s3_seq), "syscall3 sequence");
+    debug.assert(has_words(c2.code.as_slice(), &s4_seq), "syscall4 sequence");
+    debug.assert(has_words(c2.code.as_slice(), &s5_seq), "syscall5 sequence");
+
+    let c3 = emit_ok(&ld, &cx, 3, false);
+    // syscall6(%0, 1..6): x0..x5 = 1..6, ldr x8, [sp, #0], svc #0
+    let s6_seq: [u32; 8] = [0xd280_0020, 0xd280_0041, 0xd280_0062, 0xd280_0083, 0xd280_00a4, 0xd280_00c5, 0xf940_03e8, 0xd400_0001];
+    debug.assert(has_words(c3.code.as_slice(), &s6_seq), "syscall6 loads x0..x5 then x8 then svc");
+
+    // Release mode: cross-block %1 owns callee-saved x19 (`mov x19, x0` after syscall0, `mov x0, x19` in syscall1).
+    let cx_rel = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let c4 = emit_ok(&ld, &cx_rel, 4, true);
+    // svc #0; mov x19, x0
+    let rel_bind: [u32; 2] = [0xd400_0001, 0xaa00_03f3];
+    // mov x0, x19; mov x8, #93; svc #0
+    let rel_use: [u32; 3] = [0xaa13_03e0, 0xd280_0ba8, 0xd400_0001];
+    debug.assert(has_words(c4.code.as_slice(), &rel_bind) && has_words(c4.code.as_slice(), &rel_use), "release owned register across syscall");
+
+    // Effect-only syscall with no result (`res == NONE`) compiles cleanly.
+    let no_res_lines = [
+        "type t0 int u size",
+        "fn @0 t.no_res(t0) {",
+        "b0(%0: t0):",
+        "  intrinsic.syscall2 () %0 10 20",
+        "  ret",
+        "}",
+    ];
+    let no_res_ld = load_ir(&no_res_lines, false);
+    let no_res_cx = roles.ctx(&no_res_ld.m, false, features.baseline(no_res_ld.m.target));
+    let c_nores = emit_ok(&no_res_ld, &no_res_cx, 0, false);
+    debug.assert(has_word(c_nores.code.as_slice(), 0xd400_0001), "effect-only syscall emits svc");
+}
+
+test fn ccall_0_through_12_aapcs64_regs_and_stack() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 int u size",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.target() -> t1 {",
+        "b0():",
+        "  ret 7",
+        "}",
+        "fn @2 t.cc0_8(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = intrinsic.ccall0 t1 %0",
+        "  %2 = intrinsic.ccall3 t1 %0 1 2 3",
+        "  %3 = intrinsic.ccall8 t1 %0 1 2 3 4 5 6 7 8",
+        "  ret %3",
+        "}",
+        "fn @3 t.cc12(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = intrinsic.ccall12 t1 %0 1 2 3 4 5 6 7 8 9 10 11 12",
+        "  ret %1",
+        "}",
+    ];
+    let ld = load_ir(&lines, true);
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+
+    let c2 = emit_ok(&ld, &cx, 2, false);
+    debug.assert(count_word(c2.code.as_slice(), 0xd63f_0200) == 3, "ccall0, ccall3, ccall8 emit 3 blr x16 instructions");
+    // ccall8: x0..x7 = 1..8, ldr x16, [sp, #0], blr x16
+    let cc8_seq: [u32; 10] = [
+        0xd280_0020, 0xd280_0041, 0xd280_0062, 0xd280_0083, 0xd280_00a4,
+        0xd280_00c5, 0xd280_00e6, 0xd280_0107, 0xf940_03f0, 0xd63f_0200,
+    ];
+    debug.assert(has_words(c2.code.as_slice(), &cc8_seq), "ccall8 loads x0..x7 and x16 then blr x16");
+
+    // Raw O_FUNC operand resolution for `ccall0` target (`adrp + add x16`).
+    let fn_lines = [
+        "type t0 int s 32",
+        "type t1 int u size",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.target() -> t1 {",
+        "b0():",
+        "  ret 7",
+        "}",
+        "fn @2 t.cc_fn() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.ccall0 t1 @1",
+        "  ret %0",
+        "}",
+    ];
+    let fn_ld = load_ir(&fn_lines, false);
+    let fn_cx = roles.ctx(&fn_ld.m, false, features.baseline(fn_ld.m.target));
+    let c_fn = emit_ok(&fn_ld, &fn_cx, 2, false);
+    debug.assert(has_sym_addr_reloc(c_fn.code.relocs.as_slice(), fn_cx.func_sym.as_slice()[1], 0), "ccall0 resolves O_FUNC target into x16");
+    debug.assert(has_word(c_fn.code.as_slice(), 0xd63f_0200), "ccall0 O_FUNC emits blr x16");
+
+    let c3 = emit_ok(&ld, &cx, 3, false);
+    // Check outgoing stack area in analysis (`ccall12` needs (12-8)*8 = 32 bytes at [sp, #0..24]).
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    debug.assert(an.run(&ld.m, &cx.layouts, &mut walk, cx.tys.as_slice(), false, 3).is_ok(), "ccall12 analysis succeeds");
+    debug.assert(an.home.as_slice()[0] >= 32 && an.frame >= 48 && an.frame % 16 == 0, "ccall12 reserves 32B outgoing stack area below homes");
+    // Stack args 9..12 stored to [sp, #0], [sp, #8], [sp, #16], [sp, #24], then x0..x7, then ldr x16, [sp, #32] (or home), blr x16.
+    let cc12_stack: [u32; 8] = [
+        0xd280_012f, 0xf900_03ef, // mov x15, #9; str x15, [sp, #0]
+        0xd280_014f, 0xf900_07ef, // mov x15, #10; str x15, [sp, #8]
+        0xd280_016f, 0xf900_0bef, // mov x15, #11; str x15, [sp, #16]
+        0xd280_018f, 0xf900_0fef, // mov x15, #12; str x15, [sp, #24]
+    ];
+    debug.assert(has_words(c3.code.as_slice(), &cc12_stack), "ccall12 stores args 9..12 at [sp, #0..24]");
+    debug.assert(has_word(c3.code.as_slice(), 0xd63f_0200), "ccall12 emits blr x16");
+}
+
+test fn call_on_stack_switches_sp_and_preserves_x19_arg() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 int u size",
+        "type t2 int s size",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.cos_dbg(t1, t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = intrinsic.call_on_stack t1 %0 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @2 t.cos_arg_x19() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.main_addr t1",
+        "  br b1()",
+        "b1():",
+        "  %1 = intrinsic.call_on_stack t1 %0 %0 %0",
+        "  ret %1",
+        "}",
+        "fn @3 t.cos_res_x19(t1) -> t2 {",
+        "b0(%0: t1):",
+        "  %1 = intrinsic.call_on_stack t1 %0 %0 %0",
+        "  br b1()",
+        "b1():",
+        "  %2 = intrinsic.syscall1 t2 %1 1",
+        "  ret %2",
+        "}",
+    ];
+    let ld = load_ir(&lines, true);
+    let cx_dbg = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let c1 = emit_ok(&ld, &cx_dbg, 1, false);
+    // call_on_stack sequence: stp x19, x30, [sp, #-16]!; mov x19, sp; mov sp, x17; blr x16; mov sp, x19; ldp x19, x30, [sp], #16
+    let cos_seq: [u32; 6] = [0xa9bf_7bf3, 0x9100_03f3, 0x9100_023f, 0xd63f_0200, 0x9100_027f, 0xa8c1_7bf3];
+    debug.assert(has_words(c1.code.as_slice(), &cos_seq), "call_on_stack emits exact SP switch and x19/lr save-restore");
+
+    // Release mode: %0 is held in x19 and loaded before `stp x19, x30`.
+    let cx_rel = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let c2 = emit_ok(&ld, &cx_rel, 2, true);
+    let cos_arg: [u32; 9] = [
+        0xaa13_03f0, // mov x16, x19
+        0xaa13_03e0, // mov x0, x19
+        0xaa13_03f1, // mov x17, x19
+        0xa9bf_7bf3, // stp x19, x30, [sp, #-16]!
+        0x9100_03f3, // mov x19, sp
+        0x9100_023f, // mov sp, x17
+        0xd63f_0200, // blr x16
+        0x9100_027f, // mov sp, x19
+        0xa8c1_7bf3, // ldp x19, x30, [sp], #16
+    ];
+    debug.assert(has_words(c2.code.as_slice(), &cos_arg), "call_on_stack reads x19 operands before saving x19");
+
+    // Release mode: result %1 gets x19, written only after `ldp x19, x30` restores x19.
+    let c3 = emit_ok(&ld, &cx_rel, 3, true);
+    let cos_res: [u32; 7] = [
+        0xa9bf_7bf3, // stp x19, x30, [sp, #-16]!
+        0x9100_03f3, // mov x19, sp
+        0x9100_023f, // mov sp, x17
+        0xd63f_0200, // blr x16
+        0x9100_027f, // mov sp, x19
+        0xa8c1_7bf3, // ldp x19, x30, [sp], #16
+        0xaa00_03f3, // mov x19, x0
+    ];
+    debug.assert(has_words(c3.code.as_slice(), &cos_res), "call_on_stack writes x19 result after x19 restore");
+
+    // Direct O_FUNC callee + Slot stack address lowering.
+    let raw_lines = [
+        "type t0 int s 32",
+        "type t1 int u size",
+        "type t2 array t1 16",
+        "type t3 ref mut t2",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.cos_raw(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = slot t3",
+        "  %2 = intrinsic.call_on_stack t1 @0 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let raw_ld = load_ir(&raw_lines, false);
+    let raw_cx = roles.ctx(&raw_ld.m, false, features.baseline(raw_ld.m.target));
+    let c_raw = emit_ok(&raw_ld, &raw_cx, 1, false);
+    debug.assert(has_sym_addr_reloc(c_raw.code.relocs.as_slice(), raw_cx.func_sym.as_slice()[0], 0), "call_on_stack resolves O_FUNC callee");
+    debug.assert(has_words(c_raw.code.as_slice(), &cos_seq), "call_on_stack emits exact sequence with O_FUNC and Slot");
+}
+
+test fn atomics_u32_u64_exact_words_and_labels() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 int u 32",
+        "type t2 int u 64",
+        "type t3 int u size",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.a_load32(t3) -> t1 {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.atomic_load_u32 t1 %0",
+        "  ret %1",
+        "}",
+        "fn @2 t.a_load64(t3) -> t2 {",
+        "b0(%0: t3):",
+        "  %1 = intrinsic.atomic_load_u64 t2 %0",
+        "  ret %1",
+        "}",
+        "fn @3 t.a_xchg32(t3, t1) -> t1 {",
+        "b0(%0: t3, %1: t1):",
+        "  %2 = intrinsic.atomic_xchg_u32 t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @4 t.a_xchg64(t3, t2) -> t2 {",
+        "b0(%0: t3, %1: t2):",
+        "  %2 = intrinsic.atomic_xchg_u64 t2 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @5 t.a_add32(t3, t1) -> t1 {",
+        "b0(%0: t3, %1: t1):",
+        "  %2 = intrinsic.atomic_add_u32 t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @6 t.a_add64(t3, t2) -> t2 {",
+        "b0(%0: t3, %1: t2):",
+        "  %2 = intrinsic.atomic_add_u64 t2 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @7 t.a_cas32(t3, t1, t1) -> t1 {",
+        "b0(%0: t3, %1: t1, %2: t1):",
+        "  %3 = intrinsic.atomic_cas_u32 t1 %0 %1 %2",
+        "  ret %3",
+        "}",
+        "fn @8 t.a_cas64(t3, t2, t2) -> t2 {",
+        "b0(%0: t3, %1: t2, %2: t2):",
+        "  %3 = intrinsic.atomic_cas_u64 t2 %0 %1 %2",
+        "  ret %3",
+        "}",
+    ];
+    let ld = load_ir(&lines, true);
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+
+    let c1 = emit_ok(&ld, &cx, 1, false);
+    debug.assert(has_word(c1.code.as_slice(), 0x88df_fc20), "atomic_load_u32 emits ldar w0, [x1]");
+    let c2 = emit_ok(&ld, &cx, 2, false);
+    debug.assert(has_word(c2.code.as_slice(), 0xc8df_fc20), "atomic_load_u64 emits ldar x0, [x1]");
+
+    let xchg32: [u32; 5] = [0x885f_fc20, 0x8804_fc22, 0x35ff_ffc4, 0x1400_0002, 0xd503_305f];
+    let xchg64: [u32; 5] = [0xc85f_fc20, 0xc804_fc22, 0x35ff_ffc4, 0x1400_0002, 0xd503_305f];
+    debug.assert(has_words(emit_ok(&ld, &cx, 3, false).code.as_slice(), &xchg32), "atomic_xchg_u32 loop + clrex");
+    debug.assert(has_words(emit_ok(&ld, &cx, 4, false).code.as_slice(), &xchg64), "atomic_xchg_u64 loop + clrex");
+
+    let add32: [u32; 6] = [0x885f_fc20, 0x0b02_0005, 0x8804_fc25, 0x35ff_ffa4, 0x1400_0002, 0xd503_305f];
+    let add64: [u32; 6] = [0xc85f_fc20, 0x8b02_0005, 0xc804_fc25, 0x35ff_ffa4, 0x1400_0002, 0xd503_305f];
+    debug.assert(has_words(emit_ok(&ld, &cx, 5, false).code.as_slice(), &add32), "atomic_add_u32 loop + clrex");
+    debug.assert(has_words(emit_ok(&ld, &cx, 6, false).code.as_slice(), &add64), "atomic_add_u64 loop + clrex");
+
+    let cas32: [u32; 7] = [0x885f_fc20, 0x6b03_001f, 0x5400_0081, 0x8804_fc22, 0x35ff_ff84, 0x1400_0002, 0xd503_305f];
+    let cas64: [u32; 7] = [0xc85f_fc20, 0xeb03_001f, 0x5400_0081, 0xc804_fc22, 0x35ff_ff84, 0x1400_0002, 0xd503_305f];
+    debug.assert(has_words(emit_ok(&ld, &cx, 7, false).code.as_slice(), &cas32), "atomic_cas_u32 loop + clrex");
+    debug.assert(has_words(emit_ok(&ld, &cx, 8, false).code.as_slice(), &cas64), "atomic_cas_u64 loop + clrex");
+}
+
+test fn tpidr_el0_thread_clone_cpu_init_copy_bytes_and_link_dynamic() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 int u size",
+        "type t2 int s size",
+        "type t3 int u 8",
+        "type t4 ptr mut t3",
+        "type t5 ptr const t3",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 runtime.thread.entry(t1) -> t1 known {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+        "fn @2 std.slice.copy_raw(t4, t5, t1) known {",
+        "b0(%0: t4, %1: t5, %2: t1):",
+        "  ret",
+        "}",
+        "fn @3 runtime.cpu.init() known {",
+        "b0():",
+        "  ret",
+        "}",
+        "fn @4 t.tp_and_clone(t1, t4, t5) -> t2 {",
+        "b0(%0: t1, %1: t4, %2: t5):",
+        "  intrinsic.set_thread_block () %0",
+        "  %3 = intrinsic.thread_block t1",
+        "  intrinsic.cpu_init ()",
+        "  intrinsic.copy_bytes () %1 %2 8",
+        "  %4 = intrinsic.thread_clone t2 220 %3 1 2 3 4 99",
+        "  ret %4",
+        "}",
+    ];
+    let ld = load_ir(&lines, true);
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let c4 = emit_ok(&ld, &cx, 4, false);
+    let code = c4.code.as_slice();
+    let rs = c4.code.relocs.as_slice();
+
+    // set_thread_block: msr tpidr_el0, x0 (0xd51b_d040); thread_block: mrs x0, tpidr_el0 (0xd53b_d040)
+    debug.assert(has_word(code, 0xd51b_d040), "set_thread_block emits msr tpidr_el0, x0");
+    debug.assert(has_word(code, 0xd53b_d040), "thread_block emits mrs x0, tpidr_el0");
+
+    // cpu_init and copy_bytes emit direct `bl` relocations to `runtime.cpu.init` and `std.slice.copy_raw`.
+    debug.assert(has_branch_reloc(rs, cx.cpu_init_sym), "cpu_init emits bl to runtime.cpu.init");
+    debug.assert(has_branch_reloc(rs, cx.func_sym.as_slice()[2]), "copy_bytes emits bl to std.slice.copy_raw");
+    debug.assert(has_branch_reloc(rs, cx.thread_sym), "thread_clone emits bl to __stave_thread_start");
+
+    // thread_clone: svc #0, cbnz x0, +44 (0xb500_0160), align sp, x0=x5, fp=0, lr=0, bl stub, mov x8, #93, svc #0, brk #0.
+    let tc_child: [u32; 12] = [
+        0xd400_0001, // svc #0
+        0xb500_0160, // cbnz x0, parent (+11 words)
+        0x9100_03f0, // mov x16, sp
+        0x927c_ee10, // and x16, x16, #-16
+        0x9100_021f, // mov sp, x16
+        0xaa05_03e0, // mov x0, x5
+        0xaa1f_03fd, // mov x29, xzr
+        0xaa1f_03fe, // mov x30, xzr
+        0x9400_0000, // bl __stave_thread_start (reloc)
+        0xd280_0ba8, // mov x8, #93
+        0xd400_0001, // svc #0
+        0xd420_0000, // brk #0
+    ];
+    debug.assert(has_words(code, &tc_child), "thread_clone emits exact parent branch and child stub sequence");
+
+    // cpu_init is a no-op when runtime.cpu.init is absent.
+    let no_cpu_lines = [
+        "type t0 int u size",
+        "fn @0 t.no_cpu() {",
+        "b0():",
+        "  intrinsic.cpu_init ()",
+        "  ret",
+        "}",
+    ];
+    let no_cpu_ld = load_ir(&no_cpu_lines, true);
+    let no_cpu_cx = roles.ctx(&no_cpu_ld.m, false, features.baseline(no_cpu_ld.m.target));
+    let c_nocpu = emit_ok(&no_cpu_ld, &no_cpu_cx, 0, false);
+    debug.assert(c_nocpu.code.len() == 0 && c_nocpu.code.relocs.len() == 0, "cpu_init emits nothing when runtime.cpu.init absent");
+
+    // link_dynamic flushes cached registers, emits `mov x0, #0`, and binds via `bind_x0`.
+    let ld_lines = [
+        "type t0 int u size",
+        "type t1 int s size",
+        "fn @0 t.dyn() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.link_dynamic t0",
+        "  intrinsic.link_dynamic ()",
+        "  ret %0",
+        "}",
+        "fn @1 t.dyn_rel() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.link_dynamic t0",
+        "  br b1()",
+        "b1():",
+        "  %1 = intrinsic.syscall1 t1 93 %0",
+        "  ret %1",
+        "}",
+    ];
+    let dyn_ld = load_ir(&ld_lines, false);
+    let dyn_cx = roles.ctx(&dyn_ld.m, false, features.baseline(dyn_ld.m.target));
+    let c_dyn = emit_ok(&dyn_ld, &dyn_cx, 0, false);
+    let dyn_seq: [u32; 3] = [0xd280_0000, 0xf900_03e0, 0xd280_0000];
+    debug.assert(c_dyn.code.len() == 12 && has_words(c_dyn.code.as_slice(), &dyn_seq), "link_dynamic flushes x0 and yields 0 in x0");
+
+    let dyn_cx_rel = roles.ctx(&dyn_ld.m, true, features.baseline(dyn_ld.m.target));
+    let c_dyn_rel = emit_ok(&dyn_ld, &dyn_cx_rel, 1, true);
+    let dyn_rel_seq: [u32; 2] = [0xd280_0000, 0xaa00_03f3];
+    debug.assert(has_words(c_dyn_rel.code.as_slice(), &dyn_rel_seq), "link_dynamic release binds x0 into owned x19");
+}
+
+test fn table_and_symbol_address_intrinsics() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 int u size",
+        "type t2 int u 8",
+        "type t3 ptr const t2",
+        "type t4 int s size",
+        "static 0 t2 t.S0",
+        "static 1 t2 t.S1",
+        "main @0",
+        "fn @0 t.main() -> t0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 runtime.thread.entry(t1) -> t1 known {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+        "fn @2 runtime.panic.on_signal(t1, t1, t1) known {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  ret",
+        "}",
+        "fn @3 t.addrs() -> t4 {",
+        "b0():",
+        "  %0 = intrinsic.main_addr t1",
+        "  %1 = intrinsic.signal_handler_addr t1",
+        "  %2 = intrinsic.thread_start_addr t1",
+        "  %3 = intrinsic.site_table t1",
+        "  %4 = intrinsic.pc_table t1",
+        "  %5 = intrinsic.stack_table t1",
+        "  %6 = intrinsic.static_addr t3 0",
+        "  %7 = intrinsic.static_addr t3 1",
+        "  %8 = intrinsic.syscall1 t4 93 %0",
+        "  ret %8",
+        "}",
+    ];
+    let ld = load_ir(&lines, true);
+    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let c3 = emit_ok(&ld, &cx, 3, false);
+    let rs = c3.code.relocs.as_slice();
+    debug.assert(rs.len() == 16, "8 address intrinsics emit 8 adrp+add pairs");
+    debug.assert(has_sym_addr_reloc(rs, cx.main_sym, 0), "main_addr targets __stave_main");
+    debug.assert(has_sym_addr_reloc(rs, cx.signal_sym, 0), "signal_handler_addr targets __stave_signal");
+    debug.assert(has_sym_addr_reloc(rs, cx.thread_sym, 0), "thread_start_addr targets __stave_thread_start");
+    debug.assert(has_sym_addr_reloc(rs, cx.site_table_sym, 0), "site_table targets __stave_site_table");
+    debug.assert(has_sym_addr_reloc(rs, cx.pc_table_sym, 0), "pc_table targets __stave_pc_table");
+    debug.assert(has_sym_addr_reloc(rs, cx.stack_table_sym, 0), "stack_table targets __stave_stack_table");
+    debug.assert(has_sym_addr_reloc(rs, cx.static_sym.as_slice()[0], 0), "static_addr 0 targets static.0");
+    debug.assert(has_sym_addr_reloc(rs, cx.static_sym.as_slice()[1], 0), "static_addr 1 targets static.1");
+    // Address intrinsics do not flush until syscall1: %0 (%1..%7) dirty registers spill right before syscall1.
+    debug.assert(count_word(c3.code.as_slice(), 0xd400_0001) == 1, "one syscall1 at end");
+}
+
+test fn x86_ptx_cpu_baseline_and_error_arms() {
+    // 1. Unsupported target intrinsics (via `profile.Feats.check_intrinsic_support`) and missing symbols
+    let unsup_lines = [
+        "type t0 int u 32",
+        "type t1 int u 64",
+        "type t2 int u size",
+        "type t3 tuple t0 t0 t0 t0",
+        "type t4 int u 8",
+        "type t5 ptr mut t4",
+        "type t6 ptr const t4",
+        "fn @0 t.cpuid() -> t3 {",
+        "b0():",
+        "  %0 = intrinsic.cpuid t3 1 0",
+        "  ret %0",
+        "}",
+        "fn @1 t.xgetbv() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.xgetbv t1 0",
+        "  ret %0",
+        "}",
+        "fn @2 t.cpu_base() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.cpu_baseline t1",
+        "  ret %0",
+        "}",
+        "fn @3 t.ptx_named() {",
+        "b0():",
+        "  intrinsic.fence_sc_gpu ()",
+        "  ret",
+        "}",
+        "fn @4 t.ptx_prefixed(t2) -> t0 {",
+        "b0(%0: t2):",
+        "  %1 = intrinsic.ld_acquire_sys_u32 t0 %0",
+        "  ret %1",
+        "}",
+        "fn @5 t.ptx_literal() {",
+        "b0():",
+        "  intrinsic.ptx ()",
+        "  ret",
+        "}",
+        "fn @6 t.no_main() -> t2 {",
+        "b0():",
+        "  %0 = intrinsic.main_addr t2",
+        "  ret %0",
+        "}",
+        "fn @7 t.no_sig() -> t2 {",
+        "b0():",
+        "  %0 = intrinsic.signal_handler_addr t2",
+        "  ret %0",
+        "}",
+        "fn @8 t.no_thr() -> t2 {",
+        "b0():",
+        "  %0 = intrinsic.thread_start_addr t2",
+        "  ret %0",
+        "}",
+        "fn @9 t.no_clone(t2) -> t2 {",
+        "b0(%0: t2):",
+        "  %1 = intrinsic.thread_clone t2 %0 1 2 3 4 5 6",
+        "  ret %1",
+        "}",
+        "fn @10 t.no_copy(t5, t6, t2) {",
+        "b0(%0: t5, %1: t6, %2: t2):",
+        "  intrinsic.copy_bytes () %0 %1 %2",
+        "  ret",
+        "}",
+    ];
+    let ld_u = load_ir(&unsup_lines, false);
+    let mut cx_u = cg.Ctx.new(&ld_u.m, false, features.baseline(ld_u.m.target));
+    cx_u.main_sym = cg.NONE;
+    cx_u.signal_sym = cg.NONE;
+    cx_u.thread_sym = cg.NONE;
+    debug.assert(emit_err(&ld_u, &cx_u, 0, cg.FK_UNSUPPORTED, "intrinsic.cpuid is x86-64 only"), "cpuid rejected");
+    debug.assert(emit_err(&ld_u, &cx_u, 1, cg.FK_UNSUPPORTED, "intrinsic.xgetbv is x86-64 only"), "xgetbv rejected");
+    debug.assert(emit_err(&ld_u, &cx_u, 2, cg.FK_UNSUPPORTED, "intrinsic.cpu_baseline"), "cpu_baseline rejected");
+    debug.assert(emit_err(&ld_u, &cx_u, 3, cg.FK_UNSUPPORTED, "intrinsic.fence_sc_gpu"), "ptx named rejected");
+    debug.assert(emit_err(&ld_u, &cx_u, 4, cg.FK_UNSUPPORTED, "intrinsic.ld_acquire_sys_u32"), "ptx prefixed rejected");
+    debug.assert(emit_err(&ld_u, &cx_u, 5, cg.FK_UNSUPPORTED, "intrinsic.ptx"), "literal ptx rejected");
+    debug.assert(emit_err(&ld_u, &cx_u, 6, cg.FK_UNSUPPORTED, "__stave_main is not emitted for this program"), "missing main_sym");
+    debug.assert(emit_err(&ld_u, &cx_u, 7, cg.FK_UNSUPPORTED, "__stave_signal is not emitted for this program"), "missing signal_sym");
+    debug.assert(emit_err(&ld_u, &cx_u, 8, cg.FK_UNSUPPORTED, "__stave_thread_start is not emitted for this program"), "missing thread_sym");
+    debug.assert(emit_err(&ld_u, &cx_u, 9, cg.FK_UNSUPPORTED, "no `runtime.thread.entry`"), "thread_clone missing thread_sym");
+    debug.assert(emit_err(&ld_u, &cx_u, 10, cg.FK_MALFORMED, "without `std.slice.copy_raw`"), "copy_bytes missing copy_raw");
+
+    // 2. Malformed IR error arms: bad arities, missing result, non-const/OOB static_addr, unknown names
+    let bad_lines = [
+        "type t0 int u size",
+        "fn @0 t.bad_sys(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.syscall0 t0 %0 %0",
+        "  ret %1",
+        "}",
+        "fn @1 t.bad_cc(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.ccall2 t0 %0 1",
+        "  ret %1",
+        "}",
+        "fn @2 t.bad_cos(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.call_on_stack t0 %0 1",
+        "  ret %1",
+        "}",
+        "fn @3 t.bad_clone(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.thread_clone t0 %0 1",
+        "  ret %1",
+        "}",
+        "fn @4 t.bad_tb(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.thread_block t0 %0",
+        "  ret %1",
+        "}",
+        "fn @5 t.bad_stb() {",
+        "b0():",
+        "  intrinsic.set_thread_block ()",
+        "  ret",
+        "}",
+        "fn @6 t.bad_atom(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.atomic_cas_u64 t0 %0 1",
+        "  ret %1",
+        "}",
+        "fn @7 t.bad_sa_dyn(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.static_addr t0 %0",
+        "  ret %1",
+        "}",
+        "fn @8 t.bad_sa_oob() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.static_addr t0 0",
+        "  ret %0",
+        "}",
+        "fn @9 t.bad_sa_neg() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.static_addr t0 -1",
+        "  ret %0",
+        "}",
+        "fn @10 t.bad_addr_nores() {",
+        "b0():",
+        "  intrinsic.site_table ()",
+        "  ret",
+        "}",
+        "fn @11 t.unknown_name() {",
+        "b0():",
+        "  intrinsic.bogus_name ()",
+        "  ret",
+        "}",
+        "fn @12 t.unknown_sys7(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.syscall7 t0 %0",
+        "  ret %1",
+        "}",
+        "fn @13 t.unknown_cc13(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.ccall13 t0 %0",
+        "  ret %1",
+        "}",
+        "fn @14 t.bad_dyn(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.link_dynamic t0 %0",
+        "  ret %1",
+        "}",
+    ];
+    let ld_b = load_ir(&bad_lines, false);
+    let cx_b = roles.ctx(&ld_b.m, false, features.baseline(ld_b.m.target));
+    debug.assert(emit_err(&ld_b, &cx_b, 0, cg.FK_MALFORMED, "syscall argument count"), "syscall arity");
+    debug.assert(emit_err(&ld_b, &cx_b, 1, cg.FK_MALFORMED, "ccall argument count"), "ccall arity");
+    debug.assert(emit_err(&ld_b, &cx_b, 2, cg.FK_MALFORMED, "call_on_stack argument count"), "call_on_stack arity");
+    debug.assert(emit_err(&ld_b, &cx_b, 3, cg.FK_MALFORMED, "thread_clone argument count"), "thread_clone arity");
+    debug.assert(emit_err(&ld_b, &cx_b, 4, cg.FK_MALFORMED, "thread_block argument count"), "thread_block arity");
+    debug.assert(emit_err(&ld_b, &cx_b, 5, cg.FK_MALFORMED, "set_thread_block argument count"), "set_thread_block arity");
+    debug.assert(emit_err(&ld_b, &cx_b, 6, cg.FK_MALFORMED, "atomic argument count"), "atomic arity");
+    debug.assert(emit_err(&ld_b, &cx_b, 7, cg.FK_MALFORMED, "static_addr index"), "non-constant static_addr");
+    debug.assert(emit_err(&ld_b, &cx_b, 8, cg.FK_MALFORMED, "index out of range"), "OOB static_addr");
+    debug.assert(emit_err(&ld_b, &cx_b, 9, cg.FK_MALFORMED, "index out of range"), "negative static_addr");
+    debug.assert(emit_err(&ld_b, &cx_b, 10, cg.FK_MALFORMED, "intrinsic result"), "address intrinsic without result");
+    debug.assert(emit_err(&ld_b, &cx_b, 11, cg.FK_MALFORMED, "unknown intrinsic"), "unknown intrinsic");
+    debug.assert(emit_err(&ld_b, &cx_b, 12, cg.FK_MALFORMED, "unknown intrinsic"), "syscall7 rejected");
+    debug.assert(emit_err(&ld_b, &cx_b, 13, cg.FK_MALFORMED, "unknown intrinsic"), "ccall13 rejected");
+    debug.assert(emit_err(&ld_b, &cx_b, 14, cg.FK_MALFORMED, "link_dynamic argument count"), "link_dynamic arity");
+
+    let mut g_oob = cg.Cg.new(&ld_b.m, &cx_b, 0);
+    match intrin.emit(&mut g_oob, 9999) {
+        Result.Ok(_) => { debug.assert(false, "OOB inst index fails"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "OOB inst index malformed"); }
+    }
+}
