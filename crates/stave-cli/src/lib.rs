@@ -44,6 +44,9 @@
 //! change); `STAVE_PROFILE` prints the step profile of a compile on stderr (`stave_driver::prof`).
 
 pub mod args;
+pub mod daemon_client;
+pub mod daemon_cmd;
+pub mod daemon_proto;
 pub mod dup;
 pub mod effects_report;
 pub mod explain;
@@ -89,6 +92,9 @@ const MAX_THREADS: usize = 4096;
 /// Run `stave` with `argv` (without the program name). Never panics on bad input; output errors
 /// (e.g. a closed pipe) are ignored.
 pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if let Some(code) = daemon_cmd::try_run(argv, out, err) {
+        return code;
+    }
     match args::parse(argv) {
         Err(e) => {
             let _ = writeln!(err, "stave: {e}\nrun `stave --help` for usage");
@@ -156,17 +162,8 @@ fn dispatch(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         };
     }
     match (a.cmd, a.daemon) {
-        // No stage1 daemon exists yet, so none is running.
-        (Cmd::Daemon, Some(DaemonCmd::Status)) => {
-            let _ = writeln!(out, "daemon: not running");
-            EXIT_OK
-        }
-        // contracts/cli.md: `daemon stop` with no daemon running prints the status and succeeds.
-        (Cmd::Daemon, Some(DaemonCmd::Stop)) => {
-            let _ = writeln!(out, "daemon: not running");
-            EXIT_OK
-        }
-        (Cmd::Daemon, _) => not_implemented("daemon evict", "needs the stage1 daemon", err),
+        (Cmd::Daemon, Some(d)) => daemon_cmd::run_from_args(a, d, out, err),
+        (Cmd::Daemon, None) => not_implemented("daemon", "missing subcommand", err),
         (Cmd::UnsafeReport, _) => unsafe_report::run(a, out, err),
         (Cmd::Effects, _) => effects_report::run(a, out, err),
         (Cmd::Loops, _) => loops_report::run(a, out, err),
