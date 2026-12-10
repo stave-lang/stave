@@ -32,7 +32,7 @@ pub const NRING: usize = 32;
 // A site-table row that names no site (runtime.panic SITE_NONE).
 pub const NO_SITE: u32 = 0xFFFF_FFFF;
 
-// 184 bytes, the same on every target. The compiler reads `alt_top` and `alt_size` at offsets
+// 392 bytes, the same on every target. The compiler reads `alt_top` and `alt_size` at offsets
 // 160 and 168 (contracts/intrinsics.md "Alternate stack").
 pub struct Block {
     // this block's address
@@ -54,6 +54,11 @@ pub struct Block {
     pub alt_size: usize,
     // 1 once runtime.panic.on_signal runs on this thread (it never returns)
     pub in_signal: u32,
+    // 1 while this thread's allocator cache is enabled; 0 before init or after teardown
+    pub use_tls_cache: u32,
+    // per-thread small-bin free-list heads (0 = empty) and cached counts (runtime.alloc)
+    pub tls_bins: [usize; NCLASS],
+    pub tls_counts: [u8; NCLASS],
 }
 
 extern "stave-intrinsic" {
@@ -87,6 +92,8 @@ pub struct State {
     pub arena_end: usize,
     pub small_mapped: usize,
     pub large_mapped: usize,
+    // 1 once runtime.start.entry has set main's thread pointer (read-only afterwards)
+    pub tls_ready: u32,
     // threads (runtime.thread, runtime.atomic locks)
     pub alloc_lock: u32,
     pub reg_lock: u32,
@@ -96,9 +103,9 @@ pub struct State {
 }
 
 // The one process-wide block. Who may read and write which field, and under what:
-// - start-up fields (argc .. altstack_size, `guard_*`, `stack_*`, `page_size`, `hwcap*`): written
-//   by runtime.start (and runtime.panic.install) before main, while no other thread exists; read-only
-//   afterwards, so reads take no lock;
+// - start-up fields (argc .. altstack_size, `guard_*`, `stack_*`, `page_size`, `hwcap*`, `tls_ready`):
+//   written by runtime.start (and runtime.panic.install) before main, while no other thread exists;
+//   read-only afterwards, so reads take no lock;
 // - allocator fields (`free`, `arena_*`, `small_mapped`, `large_mapped`): read and written only
 //   with `alloc_lock` held;
 // - registry (`reg`): written only with `reg_lock` held; all four words of an entry are stored by
@@ -135,12 +142,16 @@ static mut STATE: State = State.{
         alt_top: 0,
         alt_size: 0,
         in_signal: 0,
+        use_tls_cache: 0,
+        tls_bins: [0; NCLASS],
+        tls_counts: [0; NCLASS],
     },
     free: [0; NCLASS],
     arena_cur: 0,
     arena_end: 0,
     small_mapped: 0,
     large_mapped: 0,
+    tls_ready: 0,
     alloc_lock: 0,
     reg_lock: 0,
     next_thread: 0,
@@ -156,6 +167,25 @@ pub fn get() -> *mut State {
 // which it does before anything else runs.
 pub fn block() -> *mut Block {
     return unsafe("reads the thread pointer register; no memory is touched") thread_block() as *mut Block;
+}
+
+// The calling thread's block once TLS is initialized, or null before runtime.start.entry sets it.
+pub fn tls_block() -> *mut Block {
+    let st = get();
+    if unsafe("st is runtime.state.STATE; tls_ready is written only at start-up, before any other thread") (*st).tls_ready == 0 {
+        return 0usize as *mut Block;
+    }
+    return block();
+}
+
+// The calling thread's block when TLS and per-thread caching are active, else null.
+pub fn this_thread() -> *mut Block {
+    let b = tls_block();
+    if (b as usize) == 0 { return b; }
+    if unsafe("b is this thread's block; only this thread uses it") (*b).use_tls_cache == 0 {
+        return 0usize as *mut Block;
+    }
+    return b;
 }
 
 // Page size from AT_PAGESZ (4096 until runtime.start has read the auxiliary vector).

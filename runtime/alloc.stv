@@ -21,10 +21,14 @@
 // runtime.panic.set_user_site before a call from user code into a std fn that may allocate.
 // A size whose page rounding overflows usize is OutOfMemory too, never an Overflow panic.
 //
-// Threads: the shared lists, the arena, and the mapped-byte counters are guarded by one futex
-// lock (`state.alloc_lock`, runtime.atomic), held only inside small_alloc / small_free /
-// add_large / sub_large (never across a call that locks again). There are no per-thread
-// caches: every small allocation and free takes the lock.
+// Threads: small allocations and frees first hit the calling thread's local bin cache in
+// `state.Block` (`tls_bins`, `tls_counts`, guarded by `use_tls_cache` and `state.tls_ready`)
+// without taking `state.alloc_lock`. An empty local bin takes `alloc_lock` once to pop one block
+// and refill a bounded batch of already-carved blocks; a full local bin flushes half its blocks
+// back under `alloc_lock`, and spawned threads drain all remaining cached blocks before exit.
+// The shared lists, the arena, and the mapped-byte counters are guarded by one futex lock
+// (`state.alloc_lock`, runtime.atomic), held only inside small_alloc's refill, small_free's flush/
+// fallback, flush_thread_cache, add_large, and sub_large (never across a call that locks again).
 
 import runtime.os;
 import runtime.state;
@@ -192,19 +196,145 @@ fn alloc_lock() -> *mut u32 {
     return unsafe("st is runtime.state.STATE; only the field address is taken") &mut (*st).alloc_lock as *mut u32;
 }
 
+fn tls_batch(c: usize) -> u8 {
+    if c <= 16 { return 8; }
+    if c <= 18 { return 4; }
+    if c <= 20 { return 2; }
+    return 1;
+}
+
+fn tls_max(c: usize) -> u8 {
+    return tls_batch(c) * 2;
+}
+
+unsafe("b is this thread's block; only this thread uses it")
+fn tls_pop(b: *mut state.Block, c: usize) -> *mut u8 {
+    let head = unsafe("b is this thread's block; only this thread uses it") (*b).tls_bins[c];
+    if head == 0 { return null(); }
+    let next = unsafe("head is a free block of class c in this thread's cache: its first word links the list") *(head as *const usize);
+    unsafe("b is this thread's block; only this thread uses it") {
+        (*b).tls_bins[c] = next;
+        (*b).tls_counts[c] = (*b).tls_counts[c] -| 1;
+    }
+    return head as *mut u8;
+}
+
 fn small_alloc(c: usize) -> *mut u8 {
+    let b = state.this_thread();
+    if (b as usize) != 0 {
+        let p = unsafe("b is this thread's block; only this thread uses it") tls_pop(b, c);
+        if (p as usize) != 0 { return p; }
+    }
     let w = alloc_lock();
     unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
     let p = unsafe("this thread holds the allocator lock (above)") small_alloc_locked(c);
+    if (p as usize) != 0 && (b as usize) != 0 {
+        let batch = tls_batch(c);
+        if batch > 1 {
+            unsafe("this thread holds the allocator lock; b is this thread's block") {
+                refill_tls_locked(b, c, batch - 1);
+            }
+        }
+    }
     unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
     return p;
 }
 
 unsafe("p is a block of class c that nothing else uses") fn small_free(p: *mut u8, c: usize) {
+    let b = state.this_thread();
+    if (b as usize) != 0 {
+        let addr = p as usize;
+        let mut cnt: u8 = 0;
+        unsafe("b is this thread's block; only this thread uses it; p is a dead block of class c (caller)") {
+            *(p as *mut usize) = (*b).tls_bins[c];
+            (*b).tls_bins[c] = addr;
+            cnt = (*b).tls_counts[c] +| 1;
+            (*b).tls_counts[c] = cnt;
+        }
+        let max = tls_max(c);
+        if cnt < max { return; }
+        let keep = tls_batch(c);
+        let w = alloc_lock();
+        unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
+        unsafe("this thread holds the allocator lock; b is this thread's block") {
+            flush_tls_bin_locked(b, c, keep);
+        }
+        unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
+        return;
+    }
     let w = alloc_lock();
     unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
     unsafe("p is a block of class c that nothing else uses (this fn's obligation) and the allocator lock is held") { small_free_locked(p, c); }
     unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
+}
+
+// Drains all cached small blocks of the calling thread back to the global free lists and
+// disables per-thread caching on its block before thread exit.
+pub fn flush_thread_cache() {
+    let b = state.tls_block();
+    if (b as usize) == 0 { return; }
+    unsafe("b is this thread's block; only this thread uses it") { (*b).use_tls_cache = 0; }
+    let mut any = false;
+    for c in 0..NCLASS {
+        let non_empty = unsafe("b is this thread's block; only this thread uses it") ((*b).tls_bins[c] != 0 || (*b).tls_counts[c] != 0);
+        if non_empty {
+            any = true;
+            break;
+        }
+    }
+    if !any { return; }
+    let w = alloc_lock();
+    unsafe("w is the allocator lock word in the state block") { atomic.lock(w); }
+    for c in 0..NCLASS {
+        unsafe("this thread holds the allocator lock; b is this thread's block") {
+            flush_tls_bin_locked(b, c, 0);
+        }
+    }
+    unsafe("this thread holds the allocator lock") { atomic.unlock(w); }
+}
+
+// Moves up to `want` already-carved blocks from global free[c] into b's cache without
+// allocating a new slab.
+unsafe("this thread holds the allocator lock; b is this thread's block")
+fn refill_tls_locked(b: *mut state.Block, c: usize, want: u8) {
+    let st = state.get();
+    let max = tls_max(c);
+    let mut i: u8 = 0;
+    while i < want {
+        let cnt = unsafe("b is this thread's block; only this thread uses it") (*b).tls_counts[c];
+        if cnt >= max { break; }
+        let head = unsafe("st is runtime.state.STATE; the allocator lock is held") (*st).free[c];
+        if head == 0 { break; }
+        let next = unsafe("head is a free block of class c: its first word links the list") *(head as *const usize);
+        unsafe("st is runtime.state.STATE (allocator lock held); b is this thread's block; head is a free block of class c") {
+            (*st).free[c] = next;
+            *(head as *mut usize) = (*b).tls_bins[c];
+            (*b).tls_bins[c] = head;
+            (*b).tls_counts[c] = cnt + 1;
+        }
+        i = i + 1;
+    }
+}
+
+unsafe("this thread holds the allocator lock; b is this thread's block")
+fn flush_tls_bin_locked(b: *mut state.Block, c: usize, keep: u8) {
+    loop {
+        let cnt = unsafe("b is this thread's block; only this thread uses it") (*b).tls_counts[c];
+        let head = unsafe("b is this thread's block; only this thread uses it") (*b).tls_bins[c];
+        if cnt <= keep && (keep > 0 || head == 0) { break; }
+        if head == 0 {
+            unsafe("b is this thread's block; only this thread uses it") { (*b).tls_counts[c] = 0; }
+            break;
+        }
+        let next = unsafe("head is a free block of class c in this thread's cache: its first word links the list") *(head as *const usize);
+        unsafe("b is this thread's block; only this thread uses it") {
+            (*b).tls_bins[c] = next;
+            (*b).tls_counts[c] = cnt -| 1;
+        }
+        unsafe("head is a free block of class c that nothing else uses and the allocator lock is held") {
+            small_free_locked(head as *mut u8, c);
+        }
+    }
 }
 
 // The bodies below run with the allocator lock held.

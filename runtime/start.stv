@@ -47,9 +47,11 @@ fn entry(sp: *const usize) -> never {
         (*mb).this = mb as usize;
         (*mb).thread_id = 0;
         (*mb).origin = state.NO_SITE;
+        (*mb).use_tls_cache = 1;
     }
     let tp = unsafe("mb is main's block; it lives as long as the process") os.set_thread_pointer(mb as usize);
     if tp < 0 { early_fail(); }
+    unsafe("st is runtime.state.STATE; main's thread pointer is set and no other thread exists yet") { (*st).tls_ready = 1; }
 
     // 1. argc, argv, envp, auxv
     let argc = unsafe("sp points at argc (caller)") *sp;

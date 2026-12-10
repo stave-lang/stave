@@ -36,6 +36,7 @@
 // never runs its fn value on such a target: `start`'s obligation joins every handle, and a panic
 // ends the process before it.
 
+import runtime.alloc;
 import runtime.os;
 import runtime.state;
 import runtime.atomic;
@@ -126,6 +127,9 @@ fn start(f: fn()) -> usize {
                 alt_top: panic.report_top(base + guard + size, page),
                 alt_size: round_up(config.REPORT_STACK, page),
                 in_signal: 0,
+                use_tls_cache: 1,
+                tls_bins: [0usize; state.NCLASS],
+                tls_counts: [0u8; state.NCLASS],
             },
         });
     }
@@ -248,6 +252,7 @@ fn entry(arg: usize) -> usize {
     let w: [usize; 2] = [code, env];
     let f = unsafe("w holds (code, environment) of the fn value start was given: a fn value is two words, code then environment") *(&w as *const [usize; 2] as *const fn());
     f();
+    alloc.flush_thread_cache();
     return 0;
 }
 
