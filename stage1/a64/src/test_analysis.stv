@@ -1,0 +1,448 @@
+// Unit tests for A64 frame layout, TPDE liveness intervals, release regalloc pools, compare
+// fusion, rotation fallback, and symbol role mapping.
+import abi;
+import analysis;
+import profile;
+import roles;
+import be.blocks;
+import be.inplace;
+import be.layout;
+import ir.bytes;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn load_ir(lines: &[&str]) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10u8);
+    }
+    let ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "test IR must parse cleanly");
+    return ld.m;
+}
+
+fn run_fn(m: &model.Module, release: bool, f: usize) -> analysis.Analysis {
+    let l = layout.Layouts.compute(m);
+    let mut walk = layout.MaskWalk.new();
+    let tys = abi.classify_all(m, &l);
+    let mut an = analysis.Analysis.new();
+    let r = an.run(m, &l, &mut walk, tys.as_slice(), release, f);
+    debug.assert(r.is_ok(), "analysis run must succeed");
+    return an;
+}
+
+fn run_fn_err(m: &model.Module, release: bool, f: usize) -> profile.Fault {
+    let l = layout.Layouts.compute(m);
+    let mut walk = layout.MaskWalk.new();
+    let tys = abi.classify_all(m, &l);
+    let mut an = analysis.Analysis.new();
+    let r = an.run(m, &l, &mut walk, tys.as_slice(), release, f);
+    debug.assert(r.is_err(), "analysis run expected fault");
+    return r.err().unwrap();
+}
+
+fn has_saved(saved: &[analysis.SavedReg], fp: bool, reg: u8) -> bool {
+    for i in 0..saved.len() {
+        if saved[i].fp == fp && saved[i].reg == reg { return true; }
+    }
+    return false;
+}
+
+test fn rpo_loops_intervals_and_irreducible_fallback() {
+    let m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        // @0: nested reducible loops; %1 defined in entry and used after outer loop so %1 extends across outer loop.
+        "fn @0 t.nested(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = add.wrap t0 %0 7",
+        "  br b1(%0)",
+        "b1(%2: t0):",
+        "  %3 = lt t1 %2 10",
+        "  cbr %3 b2() b5()",
+        "b2():",
+        "  br b3(%2)",
+        "b3(%4: t0):",
+        "  %5 = lt t1 %4 3",
+        "  cbr %5 b4() b1(%4)",
+        "b4():",
+        "  %6 = add.wrap t0 %4 1",
+        "  br b3(%6)",
+        "b5():",
+        "  %7 = add.wrap t0 %1 %2",
+        "  ret %7",
+        "}",
+        // @1: parallel-copy swap edge `br b1(%1, %0)` requires 16 bytes of edge scratch.
+        "fn @1 t.swap(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1(%1, %0)",
+        "b1(%2: t0, %3: t0):",
+        "  %4 = lt t1 %2 %3",
+        "  cbr %4 b1(%3, %2) b2()",
+        "b2():",
+        "  ret %2",
+        "}",
+        // @2: irreducible CFG (`b0 -> b1 | b2`, `b1 <-> b2`) widens all intervals to `0..nr-1`.
+        "fn @2 t.irred(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 5",
+        "  cbr %1 b1(%0) b2(%0)",
+        "b1(%2: t0):",
+        "  %3 = add.wrap t0 %2 1",
+        "  %4 = lt t1 %3 8",
+        "  cbr %4 b2(%3) b3(%3)",
+        "b2(%5: t0):",
+        "  %6 = add.wrap t0 %5 2",
+        "  %7 = lt t1 %6 9",
+        "  cbr %7 b1(%6) b3(%6)",
+        "b3(%8: t0):",
+        "  ret %8",
+        "}",
+    ]);
+
+    let an0 = run_fn(&m, false, 0);
+    debug.assert(!an0.irreducible, "nested loop is reducible");
+    debug.assert(an0.loop_hdr.len() == 2, "inner + outer loops discovered");
+    let nr0 = an0.rpo.len() as% u32;
+    let b5_rpo = an0.rpo_of.as_slice()[5];
+    debug.assert(an0.start.as_slice()[1] == 0 && an0.end.as_slice()[1] >= b5_rpo, "preheader %1 lives through loop to exit");
+    debug.assert(an0.end.as_slice()[1] < nr0, "exit RPO within nr");
+    debug.assert(an0.vtmp_off == an0.x8_off, "non-vector scalar fn reserves no vtmp area");
+    // Explicit `release` flag activates release regalloc even when module header says debug.
+    let an0_rel = run_fn(&m, true, 0);
+    debug.assert(!an0_rel.saved.is_empty(), "release flag enables regalloc on debug-header IR");
+
+    let an1 = run_fn(&m, false, 1);
+    debug.assert(!an1.irreducible, "swap loop reducible");
+    // b1 params %2 (index 0) and %3 (index 1) appear swapped on the backedge `br b1(%3, %2)`: two 8B temps = 16B scratch.
+    debug.assert(an1.vtmp_off >= an1.scratch_off + 16, "parallel copy cycle reserves 16B scratch");
+
+    let an2 = run_fn(&m, false, 2);
+    debug.assert(an2.irreducible, "two-entry loop flagged irreducible");
+    debug.assert(an2.loop_hdr.is_empty(), "irreducible CFG clears natural loops");
+    let last_rpo = (an2.rpo.len() - 1) as% u32;
+    debug.assert(an2.start.as_slice()[0] == 0 && an2.end.as_slice()[0] == last_rpo, "entry param widened 0..nr-1");
+    debug.assert(an2.start.as_slice()[3] == 0 && an2.end.as_slice()[3] == last_rpo, "b1 val widened 0..nr-1");
+}
+
+test fn frame_slots_in_place_reuse_and_ccall_vtmp_x8() {
+    let m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 64",
+        "type t1 int u 8",
+        "type t2 bool",
+        "type t3 tuple t0 t0",
+        "type t4 ref mut t3",
+        "type t5 vec t1 16",
+        "type t6 tuple t5 t0",
+        "type t7 ref mut t6",
+        "type t8 ptr const t0",
+        "type t9 mask 8 16",
+        "type t10 tuple t9 t0",
+        "type t11 ref mut t10",
+        "type t12 fntype t0 t0 t0 t0 t0 t0 t0 t0 -> t0",
+        "fn @0 t.sink(t3)",
+        // Exercises slot alignment, ccall10 outgoing stack space, vtmp, x8_off, in_place, and free8 reuse.
+        "fn @1 t.frame(t0, t3, t8) -> t3 {",
+        "b0(%0: t0, %1: t3, %2: t8):",
+        "  %3 = slot t4",
+        "  %4 = slot t7",
+        "  %5 = slot t11",
+        "  store () %3 %1",
+        "  %6 = load t3 %3",
+        "  %7 = add.wrap t0 %0 1",
+        "  %8 = add.wrap t0 %0 2",
+        "  %9 = mask.all t9",
+        "  %10 = make t10 %9 %0",
+        "  store () %5 %10",
+        "  %11 = load t10 %5",
+        "  call () @2 %11",
+        "  %12 = intrinsic.ccall10 t0 %2 1 2 3 4 5 6 7 8 9 10",
+        "  %13 = vec.splat t5 1",
+        "  %14 = make t6 %13 %0",
+        "  br b1(%7, %8)",
+        "b1(%15: t0, %16: t0):",
+        "  %17 = add.wrap t0 %15 %16",
+        "  %18 = add.wrap t0 %12 %17",
+        "  %19 = load t3 %3",
+        "  call () @0 %19",
+        "  store () %4 %14",
+        "  ret %6",
+        "}",
+        "fn @2 t.sink_mask(t10)",
+        // Load immediately followed by `ret` qualifies for `in_place`.
+        "fn @3 t.ret_slot(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = slot t4",
+        "  store () %1 %0",
+        "  %2 = load t3 %1",
+        "  ret %2",
+        "}",
+        // `call.ind` with 8 declared params + trailing env word pushes 1 stack arg (aligned to 16).
+        "fn @4 t.callind(t12, t0) -> t0 {",
+        "b0(%0: t12, %1: t0):",
+        "  %2 = slot t4",
+        "  %3 = call.ind t0 %0 %1 %1 %1 %1 %1 %1 %1 %1",
+        "  ret %3",
+        "}",
+    ]);
+
+    let an = run_fn(&m, false, 1);
+    debug.assert(an.frame % 16 == 0 && an.frame > 0, "frame size is 16-byte aligned");
+    // `ccall10` has (10 - 8) * 8 = 16 bytes outgoing args, so slot_base >= 16.
+    debug.assert(an.home.as_slice()[3] >= 16, "slots sit above outgoing ccall10 arg area");
+    // %4 is `t7` -> pointee `t6` contains `t5` (16-byte aligned), so %4's slot offset must be 16-byte aligned.
+    debug.assert(an.home.as_slice()[4] % 16 == 0, "16B-aligned slot aligned to 16");
+    // Vector op present -> 32-byte vtmp buffer reserved (`x8_off == vtmp_off + 32`).
+    debug.assert(an.x8_off == an.vtmp_off + 32, "vtmp reserves 32B before x8_off");
+    // Indirect aggregate return (`t3` Mem) -> homes_base >= x8_off + 8 rounded to 16.
+    let min_home = abi.align_up32(an.x8_off + 8, 16);
+    debug.assert(an.home.as_slice()[0] >= min_home, "homes sit above aligned x8_off + 8");
+    // %19 is single-use load from %3 directly consumed by `call () @0 %19` -> in_place shares %3's slot home.
+    debug.assert(an.in_place.as_slice()[19] && an.home.as_slice()[19] == an.home.as_slice()[3], "mask-free load before call shares slot home");
+    // %6 spans across %7..%19 to `ret` in b1 -> ineligible for `in_place`.
+    debug.assert(!an.in_place.as_slice()[6], "non-adjacent aggregate load is not in_place");
+    // Verify `be.inplace` proposes %11 (`load` immediately before `call () @2 %11`), and A64 rejects it via `may_hold_mask`.
+    let ip_raw = inplace.in_place_loads(&m, 1);
+    debug.assert(ip_raw.as_slice()[11] == 5, "be.inplace proposes mask-holding load %11 from slot %5");
+    debug.assert(!an.in_place.as_slice()[11] && an.home.as_slice()[11] != an.home.as_slice()[5], "mask-holding load must not share slot home");
+    // Dead 8B scalars (%0, %2, %7, %8) end in b0, so b1's 8B homes (%17, %18) recycle from free8.
+    let h0 = an.home.as_slice()[0];
+    let h2 = an.home.as_slice()[2];
+    let h7 = an.home.as_slice()[7];
+    let h8 = an.home.as_slice()[8];
+    let h17 = an.home.as_slice()[17];
+    let h18 = an.home.as_slice()[18];
+    let re17 = h17 == h0 || h17 == h2 || h17 == h7 || h17 == h8;
+    let re18 = h18 == h0 || h18 == h2 || h18 == h7 || h18 == h8;
+    debug.assert(re17 && re18 && h17 != h18, "free8 recycles dead 8B homes in later block");
+
+    let an_ret = run_fn(&m, false, 3);
+    debug.assert(an_ret.in_place.as_slice()[2] && an_ret.home.as_slice()[2] == an_ret.home.as_slice()[1], "load directly into ret shares slot home");
+
+    let an_ci = run_fn(&m, false, 4);
+    debug.assert(an_ci.home.as_slice()[2] >= 16, "call.ind trailing env word reserves 16B-aligned outgoing stack space");
+}
+
+test fn release_pools_clobbers_fusion_and_early_fallback() {
+    let m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "type t2 float 64",
+        "type t3 vec t0 2",
+        "fn @0 t.callee(t0) -> t0",
+        // @1: GPR & F64 survive across calls/rem; Vec survives only in clobber-free path; cbr fuses `lt`.
+        "fn @1 t.rel(t0, t2) -> t0 {",
+        "b0(%0: t0, %1: t2):",
+        "  %2 = vec.splat t3 3",
+        "  %3 = add.wrap t0 %0 1",
+        "  %4 = add t2 %1 %1",
+        "  %5 = lt t1 %3 10",
+        "  cbr %5 b1() b2()",
+        "b1():",
+        "  %6 = vec.add.wrap t3 %2 %2",
+        "  %7 = vec.reduce_add_wrap t0 %6",
+        "  %8 = rem t2 %4 %1",
+        "  %9 = call t0 @0 %7",
+        "  %10 = vec.splat t3 %9",
+        "  %11 = add.wrap t0 %9 %3",
+        "  %12 = cast.sat t0 %8",
+        "  %13 = add.wrap t0 %11 %12",
+        "  br b3(%13)",
+        "b2():",
+        "  %14 = add.wrap t0 %3 5",
+        "  br b3(%14)",
+        "b3(%15: t0):",
+        "  %16 = eq t1 %15 0",
+        "  %17 = eq t1 %15 0",
+        "  cbr %17 b4() b5()",
+        "b4():",
+        "  ret %15",
+        "b5():",
+        "  %18 = select t0 %16 1 2",
+        "  ret %18",
+        "}",
+        // @2: 12 live ints defined in loop header and used in body force 2 spills -> rotation falls back to `order`.
+        "fn @2 t.spill_rot(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  br b1(%0)",
+        "b1(%1: t0):",
+        "  %2 = add.wrap t0 %1 1",
+        "  %3 = add.wrap t0 %1 2",
+        "  %4 = add.wrap t0 %1 3",
+        "  %5 = add.wrap t0 %1 4",
+        "  %6 = add.wrap t0 %1 5",
+        "  %7 = add.wrap t0 %1 6",
+        "  %8 = add.wrap t0 %1 7",
+        "  %9 = add.wrap t0 %1 8",
+        "  %10 = add.wrap t0 %1 9",
+        "  %11 = add.wrap t0 %1 10",
+        "  %12 = add.wrap t0 %1 11",
+        "  %13 = add.wrap t0 %1 12",
+        "  %14 = lt t1 %13 20",
+        "  cbr %14 b2() b3()",
+        "b2():",
+        "  %15 = add.wrap t0 %2 %3",
+        "  %16 = add.wrap t0 %4 %5",
+        "  %17 = add.wrap t0 %6 %7",
+        "  %18 = add.wrap t0 %8 %9",
+        "  %19 = add.wrap t0 %10 %11",
+        "  %20 = add.wrap t0 %12 %15",
+        "  %21 = add.wrap t0 %16 %17",
+        "  %22 = add.wrap t0 %18 %19",
+        "  %23 = add.wrap t0 %20 %21",
+        "  %24 = add.wrap t0 %22 %23",
+        "  br b1(%24)",
+        "b3():",
+        "  ret %1",
+        "}",
+    ]);
+
+    let an1_dbg = run_fn(&m, false, 1);
+    debug.assert(an1_dbg.saved.is_empty() && an1_dbg.fused.is_empty(), "debug run flag suppresses release passes on release-header IR");
+
+    let an1 = run_fn(&m, true, 1);
+    debug.assert(!an1.saved.is_empty(), "release function allocates callee-saved regs");
+    // %3 is GPR live across calls in b1 -> gets x19..x28 (`19..=28`).
+    let r3 = an1.reg_of(3);
+    debug.assert(r3 >= 19 && r3 <= 28, "GPR live across blocks owns x19..x28");
+    // %4 is f64 live across `rem` (clobber) -> gets v8..v15 (`8..=15`) because float_saved == 8.
+    let r4 = an1.reg_of(4);
+    debug.assert(r4 >= 8 && r4 <= 15, "FPR live across clobber owns v8..v15");
+    debug.assert(has_saved(an1.saved.as_slice(), false, r3) && has_saved(an1.saved.as_slice(), true, r4), "saved list records x and d saves");
+    // Single-use scalar compares in b0 (`%5`) and b3 (`%17`) fuse with `cbr`.
+    debug.assert(an1.fused.as_slice()[0] != analysis.NONE, "single-use scalar lt in b0 fuses with cbr");
+    let fused_ins = an1.fused.as_slice()[0] as usize;
+    let ol = m.ins_opnd_lo.as_slice()[fused_ins] as usize;
+    debug.assert(!an1.is_last_use(ol), "fused compare clears last_use on its read operand");
+    debug.assert(an1.fused.as_slice()[3] != analysis.NONE, "single-use scalar eq in b3 fuses with cbr");
+
+    // Multi-use compare (also consumed by `select`) must not fuse with `cbr`; `rem f64` clobbers live vector.
+    let m_vec_clob = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 int u 64",
+        "type t1 float 64",
+        "type t2 vec t0 2",
+        "type t3 bool",
+        "fn @0 t.vclob(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = vec.splat t2 %0",
+        "  %3 = rem t1 %1 %1",
+        "  %4 = eq t3 %0 0",
+        "  cbr %4 b1() b2()",
+        "b1():",
+        "  %5 = vec.reduce_add_wrap t0 %2",
+        "  %6 = cast.sat t0 %3",
+        "  %7 = add.wrap t0 %5 %6",
+        "  ret %7",
+        "b2():",
+        "  %8 = select t0 %4 1 2",
+        "  ret %8",
+        "}",
+    ]);
+    let an_vc = run_fn(&m_vec_clob, true, 0);
+    // %2 is defined in b0 before `rem t1 %1 %1` and read in b1 -> live across float rem clobber -> NO_REG.
+    debug.assert(an_vc.reg_of(2) == analysis.NO_REG, "vector live across float rem gets NO_REG (vec_saved == 0)");
+    debug.assert(an_vc.fused.as_slice()[0] == analysis.NONE, "multi-use compare in b0 does not fuse with cbr");
+
+    // Test high-pressure loop rotation fallback:
+    let an2 = run_fn(&m, true, 2);
+    debug.assert(an2.emit.as_slice().eq(blocks.order(&m, 2).as_slice()) && an2.emit.as_slice()[1] == 1, "spilled header values force non-rotated order fallback");
+}
+
+test fn unsupported_vector_and_roles_symbols_layout() {
+    // Reject >128-bit vector inside reachable function body.
+    let m_bad = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 8",
+        "type t1 vec t0 32",
+        "fn @0 t.bad(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  ret %0",
+        "}",
+    ]);
+    let flt = run_fn_err(&m_bad, false, 0);
+    debug.assert(flt.kind == profile.FK_UNSUPPORTED && flt.func == 0, "256-bit vector rejected by analysis");
+
+    // Roles with runtime.panic.trap + runtime.cpu.init bodies, strings, statics, and sites.
+    let m1 = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 int u 8",
+        "type t1 int u 32",
+        "str s0 \"abc\"",
+        "str s1 \"\"",
+        "str s2 \"hello!\"",
+        "site 0 \"src/a.stv\" 10 2 app.main",
+        "site 1 \"src/a.stv\" 12 4 app.main",
+        "site 2 \"b.stv\" 3 1 app.trap",
+        "site 3 \"./b.stv\" 9 5 app.init",
+        "static 0 t0 app.FLAG",
+        "static 1 t1 app.CNT",
+        "fn @0 app.decl()",
+        "fn @1 runtime.panic.trap() known {",
+        "b0():",
+        "  unreachable",
+        "}",
+        "fn @2 runtime.cpu.init() known {",
+        "b0():",
+        "  ret",
+        "}",
+        "fn @3 app.main() {",
+        "b0():",
+        "  ret",
+        "}",
+    ]);
+    let r1 = roles.ctx(&m1, true, 0);
+    debug.assert(r1.func_sym.as_slice()[0] == profile.NONE && r1.func_sym.as_slice()[3] == 3, "func_sym tracks bodies");
+    debug.assert(r1.trap_sym == 1 && r1.cpu_init_sym == 2, "trap and cpu.init map to their fn roles when defined");
+    debug.assert(r1.str_blob_len == 9 && r1.str_off.as_slice().eq(&[0u32, 3, 3]), "__stave_strings cumulative offsets");
+    debug.assert(r1.file_count == 2, "site files deduplicate directory+name (`b.stv` == `./b.stv`)");
+    debug.assert(r1.line_file.as_slice().eq(&[0u32, 0, 1, 1]), "line_file first-use ids");
+    match r1.str_ref(&m1, 2) {
+        Option.Some((sym, addend, len)) => {
+            debug.assert(sym == r1.strings_sym && addend == 3 && len == 6, "s2 ref points to strings+3 len 6");
+        }
+        Option.None => { debug.assert(false, "s2 must exist"); }
+    }
+    debug.assert(r1.str_ref(&m1, 99).is_none() && r1.str_addend(99) == 0, "out-of-range string index returns None/0");
+
+    let mut role_txt = vec.Vec::<u8>.new();
+    roles.push_role(&m1, 3, &mut role_txt);
+    bytes.push_str(&mut role_txt, " ");
+    roles.push_role(&m1, r1.static_sym.as_slice()[1], &mut role_txt);
+    bytes.push_str(&mut role_txt, " ");
+    roles.push_reloc_role(&m1, r1.strings_sym, r1.str_addend(2), &mut role_txt);
+    bytes.push_str(&mut role_txt, " ");
+    roles.push_role(&m1, r1.fmod_sym, &mut role_txt);
+    bytes.push_str(&mut role_txt, " ");
+    roles.push_role(&m1, r1.stack_table_sym, &mut role_txt);
+    bytes.push_str(&mut role_txt, " ");
+    roles.push_role(&m1, 999, &mut role_txt);
+    debug.assert(role_txt.as_slice().eq(mem.str_bytes("fn.3 static.1 strings+3 fmod stack_table ?999")), "A64 role formatting");
+
+    let mut add_txt = vec.Vec::<u8>.new();
+    roles.push_reloc_role(&m1, r1.strings_sym, 0i64, &mut add_txt);
+    bytes.push_str(&mut add_txt, " ");
+    roles.push_reloc_role(&m1, r1.strings_sym, -5i64, &mut add_txt);
+    bytes.push_str(&mut add_txt, " ");
+    roles.push_reloc_role(&m1, r1.strings_sym, -9223372036854775807i64 - 1i64, &mut add_txt);
+    debug.assert(add_txt.as_slice().eq(mem.str_bytes("strings strings-5 strings-9223372036854775808")), "zero, negative, and i64::MIN reloc addends");
+
+    // Bodiless trap / missing cpu.init leave trap_sym == NONE and cpu_init_sym == NONE.
+    let m2 = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "fn @0 runtime.panic.trap() known",
+        "fn @1 app.main() {",
+        "b0():",
+        "  ret",
+        "}",
+    ]);
+    let r2 = roles.ctx(&m2, false, 0);
+    debug.assert(r2.trap_sym == profile.NONE && r2.cpu_init_sym == profile.NONE, "bodiless trap and missing cpu.init yield NONE");
+}

@@ -1,0 +1,311 @@
+// Unit tests of the AArch64 code generation state: fresh `Cg` state, fault text formatting,
+// addressing/offset encoding, LRU GPR/FP register cache allocation & eviction, `memcpy`/`memzero`,
+// mask normalization, and unsupported type diagnostics.
+import abi;
+import analysis;
+import asm;
+import cg;
+import func;
+import inst;
+import profile;
+import be.layout;
+import ir.bytes;
+import ir.features;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn read_ir(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "IR text reads");
+    return ld;
+}
+
+fn max_text() -> read.Loaded {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int s 32",
+        "type t1 bool",
+        "site 0 \"src/app.stv\" 1 4 app.max",
+        "fn @0 app.max(t0, t0) -> t0 site 0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = gt t1 %0 %1",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  ret %0",
+        "b2():",
+        "  ret %1",
+        "}",
+    ];
+    return read_ir(&lines);
+}
+
+fn text_is(e: &cg.Fault, f: u32, want: &str) -> bool {
+    let mut b = vec.Vec::<u8>.new();
+    cg.push_fault(&mut b, e, f);
+    return b.as_slice().eq(mem.str_bytes(want));
+}
+
+test fn fresh_cg_has_free_cache_and_operand_runs() {
+    let ld = max_text();
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    debug.assert(!cx.release && cx.trap_sym == cg.NONE && cx.tys.len() == 2, "context without image symbols");
+    let g = cg.Cg.new(&ld.m, &cx, 0);
+    debug.assert(g.vreg.len() == 3 && !g.rel, "three values in debug mode");
+    for r in 0..32usize {
+        debug.assert(g.gval[r] == cg.NONE && g.fval[r] == cg.NONE, "empty register files");
+    }
+    debug.assert(g.gocc == 0 && g.focc == 0 && g.gdirty == 0 && g.fdirty == 0, "no occupied or dirty bits");
+    let i = ld.m.blk_ins_lo.as_slice()[ld.m.fn_blk_lo.as_slice()[0] as usize];
+    debug.assert(g.ins_res(i) == 2 && g.ins_ty(i) == 1, "compare defines %2: t1");
+    let a = g.args(i);
+    debug.assert(a.n == 2 && a.rest(1).n == 1 && a.rest(1).lo == a.lo + 1 && a.rest(5).n == 0, "operand runs");
+    match g.arg(a, 1) {
+        Result.Ok(o) => { debug.assert(o.kind == model.O_VALUE && o.id == 1, "second operand is %1"); }
+        Result.Err(_) => { debug.assert(false, "operand 1 exists"); }
+    }
+    match g.arg(a, 2) {
+        Result.Ok(_) => { debug.assert(false, "no operand 2"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "missing operand is malformed IR"); }
+    }
+}
+
+test fn fault_texts_match_stage0() {
+    debug.assert(text_is(&cg.unsup("f16 lanes"), 7, "aarch64 backend: unsupported in fn #7: f16 lanes"), "unsupported");
+    debug.assert(text_is(&cg.bad("value %3 out of range"), cg.NONE, "aarch64 backend: malformed IR: value %3 out of range"), "malformed");
+    debug.assert(text_is(&cg.not_built("isel.inst"), 0, "aarch64 backend: not built in fn #0: isel.inst"), "not built");
+    let mut own = cg.unsup("f16 lanes");
+    own.func = 3;
+    debug.assert(text_is(&own, 7, "aarch64 backend: unsupported in fn #3: f16 lanes"), "fault func wins");
+    debug.assert(text_is(&cg.fault(cg.FK_OBJ, "symbol `x` defined twice"), 7, "ELF writer: symbol `x` defined twice"), "ELF writer error");
+    let mut a = asm.Asm.new();
+    let l = a.new_label();
+    let _ = a.bind(l);
+    match cg.ck(a.bind(l)) {
+        Result.Ok(_) => { debug.assert(false, "label binds once"); }
+        Result.Err(e) => {
+            debug.assert(e.kind == cg.FK_ENCODE, "encoder fault");
+            debug.assert(text_is(&e, 2, "aarch64 encoder in fn #2: label 0 bound twice"), "encoder text");
+        }
+    }
+}
+
+test fn fits_and_add_imm_addressing() {
+    debug.assert(cg.fits(0, 3) && cg.fits(32760, 3) && !cg.fits(32768, 3), "64-bit scaled unsigned 12-bit range");
+    debug.assert(cg.fits(255, 3) && cg.fits(-256, 3) && !cg.fits(-257, 3) && cg.fits(3, 3), "unscaled 9-bit signed range");
+    debug.assert(!cg.fits(257, 3), "unaligned past 255 does not fit");
+    let ld = max_text();
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    let r0 = cg.xr(0);
+    let r1 = cg.xr(1);
+    debug.assert(g.add_imm(r0, r0, 0).is_ok() && g.a.offset() == 0, "zero offset same reg is no-op");
+    debug.assert(g.add_imm(r0, cg.SP, 128).is_ok() && g.a.offset() == 4, "small imm12 is one instruction");
+    debug.assert(g.add_imm(r0, cg.SP, 0x12_3456).is_ok() && g.a.offset() == 12, "24-bit offset uses two addsub_imm");
+    let before = g.a.offset();
+    debug.assert(g.add_imm(r0, r1, 0x1_0000_0000i64).is_ok() && g.a.offset() > before, "large offset uses mov_imm + add");
+    match g.add_imm(cg.SP, cg.s17(), 0x1_0000_0000i64) {
+        Result.Ok(_) => { debug.assert(false, "sp from x17 large offset has no scratch"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "refused cleanly"); }
+    }
+}
+
+test fn lru_cache_prefers_scratch_and_evicts_lru() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int s 64",
+        "type t1 float 64",
+        "fn @0 app.f(t0, t1) {",
+        "b0(%0: t0, %1: t1):",
+        "  ret",
+        "}",
+    ];
+    let ld = read_ir(&lines);
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    match g.alloc_g() {
+        Result.Ok(r) => { debug.assert(r.num() == 9, "GPR pool prefers x9..x14 first"); }
+        Result.Err(_) => { debug.assert(false, "first alloc_g"); }
+    }
+    match g.alloc_f() {
+        Result.Ok(v) => { debug.assert(v.num() == 16, "FP pool prefers v16..v29 first"); }
+        Result.Err(_) => { debug.assert(false, "first alloc_f"); }
+    }
+    g.forget_all();
+    // Fill all 14 GPRs in GPOOL (`x0..x7`, `x9..x14`), unpin after each so LRU eviction works.
+    for k in 0..14u32 {
+        match g.alloc_g() {
+            Result.Ok(r) => {
+                g.bind_g(0, r.num(), false);
+                g.gpin = 0;
+            }
+            Result.Err(_) => { debug.assert(false, "14 GPRs available"); }
+        }
+    }
+    // Pinning all 14 exhausts the pool with the stage0 message.
+    g.gpin = cg.GPOOL;
+    match g.alloc_g() {
+        Result.Ok(_) => { debug.assert(false, "pool full"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED, "out of general registers"); }
+    }
+    g.gpin = 0;
+    // Unpinned LRU eviction succeeds when one register can be spilled/dropped.
+    let ev = g.alloc_g();
+    debug.assert(ev.is_ok(), "evicts oldest unpinned GPR");
+}
+
+test fn memcpy_memzero_and_norm_masks_emit_cleanly() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 8",
+        "type t1 mask 8 16",
+        "type t2 decl 0",
+        "decl d0 struct app.S",
+        "shape t2 struct t1 t0",
+        "fn @0 app.g() {",
+        "b0():",
+        "  ret",
+        "}",
+    ];
+    let ld = read_ir(&lines);
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    let mut g = cg.Cg.new(&ld.m, &cx, 0);
+    debug.assert(g.memcpy(cg.SP, 0, cg.SP, 64, 0).is_ok() && g.a.offset() == 0, "zero memcpy is empty");
+    debug.assert(g.memcpy(cg.SP, 0, cg.SP, 64, 24).is_ok() && g.a.offset() > 0, "small memcpy");
+    let before = g.a.offset();
+    debug.assert(g.memcpy(cg.SP, 0, cg.SP, 256, 256).is_ok() && g.a.offset() > before, "loop memcpy >128");
+    let before_z = g.a.offset();
+    debug.assert(g.memzero(cg.SP, 0, 200).is_ok() && g.a.offset() > before_z, "loop memzero >128");
+    let before_m = g.a.offset();
+    debug.assert(g.norm_masks(2, cg.SP, 0).is_ok() && g.a.offset() > before_m, "norm_masks normalizes mask lane bits");
+}
+
+test fn bad_types_report_exact_abi_faults() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 str",
+        "type t1 float 16",
+        "type t2 int u 8",
+        "type t3 vec t2 32",
+        "type t4 vec t1 4",
+        "fn @0 app.f() {",
+        "b0():",
+        "  ret",
+        "}",
+    ];
+    let ld = read_ir(&lines);
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    debug.assert(cx.ty(99).is_bad(), "out-of-range type is bad");
+    debug.assert(cx.ty(0).is_bad(), "unsized str value is bad");
+    debug.assert(cx.ty(3).is_bad(), "256-bit vector is too wide on baseline aarch64");
+    debug.assert(cx.ty(4).is_bad(), "f16 vector lanes rejected on baseline");
+    debug.assert(mem.str_bytes(abi.bad_msg(abi.BAD_TYPE_ID)).eq(mem.str_bytes("type id out of range")), "bad type msg");
+}
+
+test fn core_terminators_calls_and_traps_compile() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int s 64",
+        "type t1 bool",
+        "site 0 \"src/app.stv\" 1 1 app.callee",
+        "site 1 \"src/app.stv\" 2 1 app.caller",
+        "fn @0 app.callee(t0) -> t0 site 0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @1 app.caller(t1, t0) -> t0 site 1 {",
+        "b0(%0: t1, %1: t0):",
+        "  cbr %0 b1(%1) b2()",
+        "b1(%2: t0):",
+        "  %3 = call t0 @0 %2",
+        "  ret %3",
+        "b2():",
+        "  panic.bounds",
+        "  unreachable",
+        "}",
+    ];
+    let ld = read_ir(&lines);
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
+    match func.compile(&ld.m, &cx, 1) {
+        Result.Ok(c) => {
+            debug.assert(c.code.code.len() > 0, "caller emits machine code");
+            debug.assert(!c.stack.traps, "without runtime.panic.trap, trap uses inline brk");
+            debug.assert(c.code.relocs.len() == 1, "one bl reloc to callee");
+        }
+        Result.Err(_) => { debug.assert(false, "core ops compile"); }
+    }
+}
+
+test fn switch_call_ind_frames_altstack_and_trap_sym() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int s 64",
+        "type t1 int u 8",
+        "type t2 array t1 4096",
+        "type t3 fntype t0 -> t0",
+        "site 0 \"src/app.stv\" 1 1 app.trap",
+        "site 1 \"src/app.stv\" 5 1 app.sw",
+        "fn @0 runtime.panic.trap(t0, t0) known site 0 {",
+        "b0(%0: t0, %1: t0):",
+        "  unreachable",
+        "}",
+        "fn @1 app.sw(t0, t3) -> t0 site 1 {",
+        "b0(%0: t0, %1: t3):",
+        "  switch %0 0:b1(%0) -1:b2(%0, %0) _:b3()",
+        "b1(%2: t0):",
+        "  %3 = call.ind t0 %1 %2",
+        "  ret %3",
+        "b2(%4: t0, %5: t0):",
+        "  br b4(%5, %4)",
+        "b4(%6: t0, %7: t0):",
+        "  ret %6",
+        "b3():",
+        "  panic.overflow",
+        "  unreachable",
+        "}",
+        "fn @2 app.alt(t0) -> t0 alt_stack {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @3 app.alt_stack_args(t0, t0, t0, t0, t0, t0, t0, t0, t0) -> t0 alt_stack {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0):",
+        "  ret %8",
+        "}",
+        "fn @4 app.big() -> t2 {",
+        "b0():",
+        "  unreachable",
+        "}",
+        "fn @5 app.big_caller() {",
+        "b0():",
+        "  %0 = call t2 @4",
+        "  ret",
+        "}",
+    ];
+    let ld = read_ir(&lines);
+    let mut cx = cg.Ctx.new(&ld.m, true, features.baseline(ld.m.target));
+    let slots = [cg.NONE, 2u32];
+    cx.set_reserve(&slots);
+    match func.compile(&ld.m, &cx, 1) {
+        Result.Ok(c) => {
+            debug.assert(c.stack.traps, "runtime.panic.trap present sets traps = true");
+            debug.assert(c.code.relocs.len() >= 2, "reserve probe + trap call relocs");
+        }
+        Result.Err(_) => { debug.assert(false, "switch + call.ind + cycle + reserve compile"); }
+    }
+    debug.assert(func.compile(&ld.m, &cx, 2).is_ok(), "alt_stack register-arg fn compiles");
+    match func.compile(&ld.m, &cx, 3) {
+        Result.Ok(_) => { debug.assert(false, "alt_stack with stack args refused"); }
+        Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED, "alt_stack stack arg error"); }
+    }
+    match func.compile(&ld.m, &cx, 5) {
+        Result.Ok(c5) => { debug.assert(c5.stack.frame >= 4096u32 + 16u32, "big frame probe compiled"); }
+        Result.Err(_) => { debug.assert(false, "big frame compiles"); }
+    }
+}

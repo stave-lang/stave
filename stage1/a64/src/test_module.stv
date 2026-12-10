@@ -1,0 +1,324 @@
+// Module-level unit tests for AArch64 emission: machine check, single `__stave_strings`,
+// statics, `__stave_site_strings` + `__stave_site_table`, `__stave_pc_table` `R_ABS64_BODY`,
+// always-present `__stave_fmod`, reserve/stack tables, `main` validation, symbol collisions,
+// bodiless fn reference refusals, and pending `FK_NOT_BUILT` tracking.
+import cg;
+import module;
+import stubs;
+import ir.bytes;
+import ir.features;
+import ir.read;
+import obj.image;
+import obj.stub;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn read_mod(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "IR module reads");
+    return ld;
+}
+
+fn small() -> read.Loaded {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ];
+    return read_mod(&lines);
+}
+
+fn fault_is(e: &cg.Fault, want: &str) -> bool {
+    let mut b = vec.Vec::<u8>.new();
+    if e.kind == cg.FK_OBJ {
+        b.extend_from_slice(e.msg.as_slice());
+    } else {
+        cg.push_fault(&mut b, e, cg.NONE);
+    }
+    return b.as_slice().eq(mem.str_bytes(want));
+}
+
+test fn wrong_machine_is_refused() {
+    let ld = small();
+    let mut img = image.Image.new(image.M_X86_64, image.Options.debug(image.M_X86_64));
+    let none = [0u32; 0];
+    match module.emit(&ld.m, false, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(_) => { debug.assert(false, "x86-64 image refused"); }
+        Result.Err(e) => {
+            debug.assert(fault_is(&e, "aarch64 backend: unsupported: image machine is not aarch64"), "wrong machine message");
+        }
+    }
+    debug.assert(img.len() == 0, "no symbols declared on wrong machine");
+}
+
+test fn strings_fmod_pc_table_and_reserve_tables_match_a64() {
+    let ld = small();
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
+    let slots = [cg.NONE, 4u32, 1u32];
+    match module.emit(&ld.m, true, features.baseline(ld.m.target), &slots, &mut img) {
+        Result.Ok(e) => {
+            debug.assert(e.reserve_count == 5, "highest reserve slot plus one");
+            debug.assert(e.pending.len() == 0, "no pending functions");
+            debug.assert(e.pc_row_sym.len() == 2 && e.pc_row_site.as_slice()[0] == cg.NONE, "PC row per fn");
+            debug.assert(img.lookup(mem.str_bytes(stubs.STRINGS)) != image.NONE, "__stave_strings always emitted");
+            debug.assert(img.lookup(mem.str_bytes(stubs.FMOD)) != image.NONE, "__stave_fmod always emitted");
+            debug.assert(img.lookup(mem.str_bytes(stubs.SITE_STRINGS)) != image.NONE, "__stave_site_strings emitted");
+            let (rlo, rhi) = img.relocs(e.pc_table as usize);
+            debug.assert(rhi - rlo == 2, "two PC table relocs");
+            debug.assert(img.reloc_kind(rlo) == image.R_ABS64_BODY, "PC table uses R_ABS64_BODY");
+            debug.assert(module.finish(&mut img, &e).is_ok(), "finish succeeds");
+            debug.assert(img.size(e.reserve_table as usize) == 40, "five zero reserve slots");
+            debug.assert(img.size(e.stack_table as usize) == 24, "empty stack table header");
+            debug.assert(img.kind(e.func_syms.as_slice()[0] as usize) == image.S_FUNC, "entry defined");
+            debug.assert(img.kind(e.func_syms.as_slice()[1] as usize) == image.S_FUNC, "main defined");
+        }
+        Result.Err(_) => { debug.assert(false, "emit succeeds"); }
+    }
+}
+
+test fn caller_tables_are_kept() {
+    let ld = small();
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.release(image.M_AARCH64));
+    let none = [0u32; 0];
+    match module.emit(&ld.m, true, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(e) => {
+            let words = [7u64, 9u64];
+            debug.assert(stub.define_reserve_table(&mut img, e.reserve_table, &words) == image.DEF_OK, "caller reserve table");
+            let fs = [e.func_syms.as_slice()[1]];
+            let st = [4096u64];
+            debug.assert(stub.define_stack_table(&mut img, e.stack_table, 1, 2, &fs, &st) == image.DEF_OK, "caller stack table");
+            debug.assert(module.finish(&mut img, &e).is_ok(), "finish preserves caller tables");
+            debug.assert(img.size(e.reserve_table as usize) == 16, "caller reserve kept");
+            debug.assert(img.size(e.stack_table as usize) == 40, "caller stack kept");
+        }
+        Result.Err(_) => { debug.assert(false, "emit succeeds"); }
+    }
+}
+
+fn first_target(img: &image.Image, name: &str) -> u32 {
+    let id = img.lookup(mem.str_bytes(name));
+    debug.assert(id != image.NONE, "symbol exists");
+    let (lo, hi) = img.relocs(id as usize);
+    debug.assert(hi > lo, "has relocation");
+    return img.reloc_sym(lo);
+}
+
+test fn first_known_fn_wins_and_signal_stub() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @0.1 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @2 runtime.thread.entry(t0) -> t0 known {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @2.1 runtime.thread.entry(t0) -> t0 known {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+        "fn @3 runtime.panic.on_signal(t2) known {",
+        "b0(%0: t2):",
+        "  unreachable",
+        "}",
+    ];
+    let ld = read_mod(&lines);
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
+    let none = [0u32; 0];
+    match module.emit(&ld.m, false, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(e) => {
+            let fs = e.func_syms.as_slice();
+            debug.assert(first_target(&img, "_start") == fs[0], "_start targets first start entry");
+            debug.assert(first_target(&img, "__stave_thread_start") == fs[3], "thread stub targets first thread entry");
+            debug.assert(first_target(&img, "__stave_signal") == fs[5], "signal stub targets on_signal");
+        }
+        Result.Err(_) => { debug.assert(false, "emit succeeds"); }
+    }
+}
+
+fn export_as(sym: &str) -> vec.Vec<u8> {
+    let head = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u size",
+        "type t1 ptr const t0",
+        "type t2 int s 32",
+        "main @1",
+        "fn @0 runtime.start.entry(t1) known {",
+        "b0(%0: t1):",
+        "  %1 = call t2 @1",
+        "  unreachable",
+        "}",
+        "fn @1 main.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ];
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..head.len() {
+        bytes.push_str(&mut o, head[i]);
+        o.push(10);
+    }
+    bytes.push_str(&mut o, "fn @2 app.x() symbol \"");
+    bytes.push_str(&mut o, sym);
+    bytes.push_str(&mut o, "\" {\nb0():\n  ret\n}\n");
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "export IR reads");
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
+    let none = [0u32; 0];
+    let mut out = vec.Vec::<u8>.new();
+    match module.emit(&ld.m, true, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(e) => {
+            match module.finish(&mut img, &e) {
+                Result.Ok(_) => {
+                    let s = e.func_syms.as_slice()[2];
+                    bytes.push_str(&mut out, if img.kind(s as usize) == image.S_UNDEF then "ok undef" else "ok defined");
+                }
+                Result.Err(f) => { out.extend_from_slice(f.msg.as_slice()); }
+            }
+        }
+        Result.Err(f) => { out.extend_from_slice(f.msg.as_slice()); }
+    }
+    return out;
+}
+
+test fn release_export_collisions_match_stage0() {
+    debug.assert(export_as("_start").as_slice().eq(mem.str_bytes("symbol `_start` defined twice")), "_start collision");
+    debug.assert(export_as("__stave_pc_table").as_slice().eq(mem.str_bytes("symbol `__stave_pc_table` defined twice")), "pc_table collision");
+    debug.assert(export_as("__stave_stack_table").as_slice().eq(mem.str_bytes("ok defined")), "stack_table overridden");
+    debug.assert(export_as("__stave_reserve_table").as_slice().eq(mem.str_bytes("ok defined")), "reserve_table overridden");
+    debug.assert(export_as("app_x").as_slice().eq(mem.str_bytes("ok defined")), "regular symbol");
+}
+
+test fn site_table_uses_single_site_strings_blob() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int s 32",
+        "site 0 \"src/a.stv\" 3 5 app.f",
+        "site 1 \"./b.stv\" 7 9 app.f",
+        "fn @0 app.f() -> t0 site 0 {",
+        "b0():",
+        "  ret 0",
+        "}",
+    ];
+    let ld = read_mod(&lines);
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
+    let none = [0u32; 0];
+    match module.emit(&ld.m, false, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(_) => {
+            let ss = img.lookup(mem.str_bytes(stubs.SITE_STRINGS));
+            let st = img.lookup(mem.str_bytes(stubs.SITE_TABLE));
+            debug.assert(ss != image.NONE && st != image.NONE, "site tables created");
+            debug.assert(img.size(st as usize) == 8 + 64, "2 site rows of 32 bytes");
+            let (lo, hi) = img.relocs(st as usize);
+            debug.assert(hi - lo == 4, "two abs64 relocs per site row");
+            debug.assert(img.reloc_sym(lo) == ss && img.reloc_sym(lo + 1) == ss, "relocs target site_strings");
+            debug.assert(img.reloc_addend(lo + 1) == img.reloc_addend(lo + 3), "deduplicated fn name offset");
+        }
+        Result.Err(_) => { debug.assert(false, "emit succeeds"); }
+    }
+}
+
+test fn statics_ref_strings_and_bss() {
+    let lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 64",
+        "type t1 ptr const t0",
+        "str s0 \"hello\"",
+        "static mut d0 t0 init x0000000000000000",
+        "static mut d1 t1 ref 0 str 0 +0",
+        "fn @0 app.f() {",
+        "b0():",
+        "  ret",
+        "}",
+    ];
+    let ld = read_mod(&lines);
+    let mut img = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
+    let none = [0u32; 0];
+    match module.emit(&ld.m, false, features.baseline(ld.m.target), &none, &mut img) {
+        Result.Ok(_) => {
+            let d0 = img.lookup(mem.str_bytes("__stave_static.0"));
+            let d1 = img.lookup(mem.str_bytes("__stave_static.1"));
+            let strs = img.lookup(mem.str_bytes(stubs.STRINGS));
+            debug.assert(d0 != image.NONE && d1 != image.NONE, "statics declared");
+            debug.assert(img.kind(d0 as usize) == image.S_BSS, "zero static in bss");
+            debug.assert(img.kind(d1 as usize) == image.S_DATA, "relocated static in data");
+            let (lo, hi) = img.relocs(d1 as usize);
+            debug.assert(hi - lo == 1 && img.reloc_sym(lo) == strs && img.reloc_kind(lo) == image.R_ABS64, "ref targets __stave_strings");
+        }
+        Result.Err(_) => { debug.assert(false, "emit succeeds"); }
+    }
+}
+
+test fn bodiless_fn_ref_and_pending_op() {
+    let bad_lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int s 32",
+        "type t1 ptr const t0",
+        "main @0",
+        "fn @0 main.main() -> t1 {",
+        "b0():",
+        "  ret @1",
+        "}",
+        "fn @1 app.ext() -> t0 symbol \"ext\"",
+    ];
+    let ld_bad = read_mod(&bad_lines);
+    let mut img1 = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
+    let none = [0u32; 0];
+    match module.emit(&ld_bad.m, false, features.baseline(ld_bad.m.target), &none, &mut img1) {
+        Result.Ok(_) => { debug.assert(false, "bodiless operand rejected"); }
+        Result.Err(e) => {
+            debug.assert(e.kind == cg.FK_UNSUPPORTED && e.func == 0, "unsupported in fn #0");
+            debug.assert(fault_is(&e, "aarch64 backend: unsupported in fn #0: reference to fn `app.ext` without a body (extern imports need a C linker)"), "exact bodiless diagnostic");
+        }
+    }
+
+    let pend_lines = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int s 32",
+        "fn @0 app.add(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = add t0 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let ld_pend = read_mod(&pend_lines);
+    let mut img2 = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
+    match module.emit(&ld_pend.m, false, features.baseline(ld_pend.m.target), &none, &mut img2) {
+        Result.Ok(e) => {
+            debug.assert(e.pending.len() == 1 && e.pending.as_slice()[0] == 0, "fn #0 recorded pending");
+            debug.assert(img2.kind(e.func_syms.as_slice()[0] as usize) == image.S_UNDEF, "pending symbol stays undef");
+        }
+        Result.Err(_) => { debug.assert(false, "pending does not fail module.emit"); }
+    }
+}

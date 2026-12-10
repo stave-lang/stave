@@ -1,0 +1,1601 @@
+// AArch64 per-function compilation driver and core lowering: frame prologue/epilogue, stack
+// probes, alternate-stack entry, block loop, edge/parallel moves, terminators, release compare
+// fusion, direct/indirect ABI calls, and out-of-line trap stubs.
+import abi;
+import analysis;
+import asm;
+import cg;
+import inst;
+import profile;
+import be.blocks;
+import ir.arith;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.model;
+import ir.types;
+import obj.stub;
+import std.mem;
+import std.vec;
+
+pub struct Compiled {
+    pub code: asm.FuncCode,
+    pub stack: cg.StackUse,
+}
+
+enum PLoc {
+    G(u8),
+    F(u8),
+    M(i64),
+}
+
+impl Copy for PLoc {}
+
+enum PSrc {
+    Loc(PLoc),
+    Imm(u64),
+    Func(u32),
+    Addr(i64),
+}
+
+impl Copy for PSrc {}
+
+enum PTy {
+    Sc(abi.Sc),
+    Vec(abi.VTy),
+}
+
+impl Copy for PTy {}
+
+impl PTy {
+    fn in_fp(self) -> bool {
+        return match self {
+            PTy.Sc(s) => s.is_fp(),
+            PTy.Vec(_) => true,
+        };
+    }
+}
+
+struct PMove {
+    dst: PLoc,
+    src: PSrc,
+    ty: PTy,
+}
+
+impl Copy for PMove {}
+
+enum Test {
+    Reg(asm.Reg),
+    Flags(asm.Cond),
+}
+
+impl Copy for Test {}
+
+fn same_ploc(a: PLoc, b: PLoc) -> bool {
+    match a {
+        PLoc.G(ga) => {
+            match b {
+                PLoc.G(gb) => { return ga == gb; }
+                _ => { return false; }
+            }
+        }
+        PLoc.F(fa) => {
+            match b {
+                PLoc.F(fb) => { return fa == fb; }
+                _ => { return false; }
+            }
+        }
+        PLoc.M(ma) => {
+            match b {
+                PLoc.M(mb) => { return ma == mb; }
+                _ => { return false; }
+            }
+        }
+    }
+}
+
+fn same_psrc_ploc(src: PSrc, dst: PLoc) -> bool {
+    return match src {
+        PSrc.Loc(l) => same_ploc(l, dst),
+        _ => false,
+    };
+}
+
+fn saturating_add_u32(a: u32, b: u32) -> u32 {
+    if a > 0xffff_ffffu32 - b { return 0xffff_ffffu32; }
+    return a + b;
+}
+
+fn with_func(e: cg.Fault, f: u32) -> cg.Fault {
+    let mut out = e;
+    if out.func == cg.NONE { out.func = f; }
+    return out;
+}
+
+fn enc_to_fault(e: &asm.EncError, f: u32) -> cg.Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    asm.push_error(&mut msg, e);
+    return cg.Fault.{ kind: cg.FK_ENCODE, msg: msg, func: f };
+}
+
+fn is_branch_range(e: &asm.EncError) -> bool {
+    return match e {
+        asm.EncError.BranchRange(_) => true,
+        _ => false,
+    };
+}
+
+// Compiles `f` (including reserve probing if configured on `cx`) and returns its stack usage.
+pub fn compile_stack(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
+    if (f as usize) >= m.fns() {
+        let mut e = cg.bad("unknown function");
+        e.func = f;
+        return Result.Err(e);
+    }
+    if !m.has_body(f as usize) {
+        let mut e = cg.bad("function has no body");
+        e.func = f;
+        return Result.Err(e);
+    }
+    let res = compile_inner(m, cx, f);
+    return match res {
+        Result.Ok(c) => Result.Ok(c),
+        Result.Err(e) => Result.Err(with_func(e, f)),
+    };
+}
+
+// Compiles one function body; equal to `compile_stack` so callers receive code and stack summary.
+pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
+    return compile_stack(m, cx, f);
+}
+
+// Bytes `f` places below its frame (`call_on_stack` pushes 16 bytes for frame pointer + SP save).
+fn below_frame(m: &model.Module, f: u32) -> u64 {
+    let fi = f as usize;
+    let blo = m.fn_blk_lo.as_slice()[fi] as usize;
+    let bn = m.fn_blk_n.as_slice()[fi] as usize;
+    let call_stack = mem.str_bytes("call_on_stack");
+    for b in blo..blo + bn {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let in_n = m.blk_ins_n.as_slice()[b] as usize;
+        for k in il..il + in_n {
+            if m.ins_op.as_slice()[k] == tk.IR_T_INTR {
+                let id = m.ins_intr.as_slice()[k] as usize;
+                if id < m.intr.rows() && m.intr.row(id).eq(call_stack) { return 16u64; }
+            }
+        }
+    }
+    return 0u64;
+}
+
+fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), cx.release, f as usize)?;
+    let frame_locals = an.frame;
+    let below = below_frame(m, f);
+    let mut has_reserve = false;
+    let mut reserve_off: i64 = 0;
+    let rs = cx.reserve_slots.as_slice();
+    if (f as usize) < rs.len() && rs[f as usize] != cg.NONE {
+        has_reserve = true;
+        reserve_off = (rs[f as usize] as i64) * 8;
+    }
+
+    let mut g1 = cg.Cg.with_analysis(m, cx, f, an, false);
+    g1.has_reserve = has_reserve;
+    g1.reserve_off = reserve_off;
+    g1.reserve_below = below;
+    let traps1 = run_body(&mut g1)?;
+    let mut a1 = asm.Asm.new();
+    mem.swap(&mut a1, &mut g1.a);
+    match a1.finish() {
+        Result.Ok(code) => {
+            let total = saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
+            return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps1 } });
+        }
+        Result.Err(e) => {
+            if !is_branch_range(&e) { return Result.Err(enc_to_fault(&e, f)); }
+        }
+    }
+
+    // Retry once with long branch veneers when any conditional or 14-bit branch overflows range.
+    let mut an2 = analysis.Analysis.new();
+    mem.swap(&mut an2, &mut g1.an);
+    let mut g2 = cg.Cg.with_analysis(m, cx, f, an2, true);
+    g2.has_reserve = has_reserve;
+    g2.reserve_off = reserve_off;
+    g2.reserve_below = below;
+    let traps2 = run_body(&mut g2)?;
+    let mut a2 = asm.Asm.new();
+    mem.swap(&mut a2, &mut g2.a);
+    return match a2.finish() {
+        Result.Ok(code) => {
+            let total = saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
+            Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps2 } })
+        }
+        Result.Err(e) => Result.Err(enc_to_fault(&e, f)),
+    };
+}
+
+// Emits prologue, all blocks in `an.emit` order, and out-of-line trap stubs. Returns whether the
+// function emits at least one `bl` to `runtime.panic.trap`.
+pub fn run_body(g: &mut cg.Cg) -> Result<bool, cg.Fault> {
+    let fi = g.f as usize;
+    let nb = g.m.fn_blk_n.as_slice()[fi] as usize;
+    g.labels.clear();
+    for _ in 0..nb {
+        let l = g.a.new_label();
+        g.labels.push(l);
+    }
+    prologue(g)?;
+    let nemit = g.an.emit.len();
+    for at in 0..nemit {
+        let blk = g.an.emit.as_slice()[at] as usize;
+        g.at = at;
+        g.cur = g.an.rpo_of.as_slice()[blk];
+        g.forget_all();
+        let bl = g.labels.as_slice()[blk];
+        cg.ck(g.a.bind(bl))?;
+        let b = (g.blk_lo as usize) + blk;
+        let il = g.m.blk_ins_lo.as_slice()[b] as usize;
+        let in_n = g.m.blk_ins_n.as_slice()[b] as usize;
+        let fused = g.fused_of(blk);
+        for k in il..il + in_n {
+            let ku = k as% u32;
+            let s = g.site(ku);
+            g.line(s);
+            if ku != fused {
+                if g.an.own.len() > 0 { g.hint = edge_hint(g, blk, ku); }
+                inst_emit(g, ku)?;
+                g.hint = cg.NOREG;
+            }
+            let res = g.ins_res(ku);
+            g.end_inst(ku, res);
+        }
+        term(g, blk)?;
+    }
+    let ntraps = g.traps.len();
+    let calls_trap = ntraps > 0 && g.cx.trap_sym != cg.NONE;
+    for t in 0..ntraps {
+        let tr = g.traps.as_slice()[t];
+        cg.ck(g.a.bind(tr.label))?;
+        if g.cx.trap_sym != cg.NONE {
+            cg.ck(g.a.mov_imm(cg.W, cg.xr(0), tr.kind as u64))?;
+            cg.ck(g.a.mov_imm(cg.W, cg.xr(1), tr.site as u64))?;
+            g.a.bl_sym(g.cx.trap_sym);
+            g.a.brk(0);
+        } else {
+            g.a.brk((0x100u32 + (tr.kind as u32)) as% u16);
+        }
+    }
+    return Result.Ok(calls_trap);
+}
+
+// ---- prologue and epilogue ----
+
+fn alt_entry(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+    let np = g.m.blk_param_n.as_slice()[g.blk_lo as usize] as usize;
+    let p0 = g.m.blk_val_lo.as_slice()[g.blk_lo as usize];
+    let mut ptids = vec.Vec::<u32>.with_capacity(np);
+    for k in 0..np {
+        ptids.push(g.val_tid(p0 + (k as% u32)));
+    }
+    let mut args = vec.Vec::<abi.Arg>.new();
+    let _ = abi.classify_param_ids(g.cx.tys.as_slice(), ptids.as_slice(), false, &mut args);
+    let xs = args.as_slice();
+    for k in 0..xs.len() {
+        let on_stack = match xs[k].loc {
+            abi.Loc.Stack(_) => true,
+            _ => false,
+        };
+        if on_stack {
+            return Result.Err(cg.unsup("stack arguments of a fn that runs on the alternate stack"));
+        }
+    }
+    let skip = g.a.new_label();
+    cg.ck(g.a.mrs_tpidr_el0(cg.s16()))?;
+    cg.ck(g.a.ldr(inst.MemSize.X, cg.s17(), inst.Addr.Off(cg.s16(), stub.BLOCK_ALT_SIZE as i64)))?;
+    cg.ck(g.a.cbz(cg.X, cg.s17(), skip))?;
+    cg.ck(g.a.ldr(inst.MemSize.X, cg.s16(), inst.Addr.Off(cg.s16(), stub.BLOCK_ALT_TOP as i64)))?;
+    cg.ck(g.a.mov(cg.X, cg.s15(), cg.SP))?;
+    cg.ck(g.a.sub(cg.X, cg.s15(), cg.s16(), cg.s15()))?;
+    cg.ck(g.a.cmp(cg.X, cg.s15(), cg.s17()))?;
+    cg.ck(g.a.b_cond(asm.Cond.Lo, skip))?;
+    cg.ck(g.a.mov(cg.X, cg.SP, cg.s16()))?;
+    return cg.ck(g.a.bind(skip));
+}
+
+fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+    let fi = g.f as usize;
+    if (g.m.fn_flags.as_slice()[fi] & model.F_ALTSTACK) != 0 {
+        alt_entry(g)?;
+    }
+    cg.ck(g.a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
+    cg.ck(g.a.mov(cg.X, asm.FP, cg.SP))?;
+    let frame = g.an.frame as i64;
+    if frame > 4096 {
+        let pages = frame / 4096;
+        if pages <= 16 {
+            for _ in 0..pages {
+                cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, 4096))?;
+                cg.ck(g.a.str(inst.MemSize.X, cg.ZR, inst.Addr.Off(cg.SP, 0)))?;
+            }
+        } else {
+            cg.ck(g.a.mov_imm(cg.X, cg.s16(), pages as u64))?;
+            let l = g.a.new_label();
+            cg.ck(g.a.bind(l))?;
+            cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, 4096))?;
+            cg.ck(g.a.str(inst.MemSize.X, cg.ZR, inst.Addr.Off(cg.SP, 0)))?;
+            cg.ck(g.a.addsub_imm(inst.AddSub.Subs, cg.X, cg.s16(), cg.s16(), 1))?;
+            cg.ck(g.a.b_cond(asm.Cond.Ne, l))?;
+        }
+        let rest = (frame % 4096) as u64;
+        if rest != 0 {
+            cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, rest))?;
+        }
+    } else if frame > 0 {
+        cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, frame as u64))?;
+    }
+    if g.has_reserve {
+        let sym = g.cx.reserve_sym;
+        let off = g.reserve_off;
+        let below = g.reserve_below;
+        cg.ck(g.a.adrp_sym(cg.s16(), sym, off))?;
+        cg.ck(g.a.ldr_lo12_sym(inst.MemSize.X, cg.s16(), cg.s16(), sym, off))?;
+        if below > 0 {
+            cg.ck(g.a.addsub_imm(inst.AddSub.Add, cg.X, cg.s16(), cg.s16(), below))?;
+        }
+        cg.ck(g.a.mov(cg.X, cg.s17(), cg.SP))?;
+        cg.ck(g.a.addsub_reg(inst.AddSub.Sub, cg.X, cg.s16(), cg.s17(), cg.s16(), inst.Shift.Lsl, 0))?;
+        let top = g.a.new_label();
+        let test = g.a.new_label();
+        cg.ck(g.a.b(test))?;
+        cg.ck(g.a.bind(top))?;
+        cg.ck(g.a.ldr(inst.MemSize.X, cg.ZR, inst.Addr.Off(cg.s17(), 0)))?;
+        cg.ck(g.a.bind(test))?;
+        cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.s17(), cg.s17(), stub.PROBE_STRIDE))?;
+        cg.ck(g.a.cmp(cg.X, cg.s17(), cg.s16()))?;
+        cg.ck(g.a.b_cond(asm.Cond.Hi, top))?;
+        cg.ck(g.a.ldr(inst.MemSize.X, cg.ZR, inst.Addr.Off(cg.s16(), 0)))?;
+    }
+    let ret_tid = g.m.fn_ret.as_slice()[fi];
+    if ret_tid != cg.NONE {
+        match g.cx.ty(ret_tid) {
+            abi.Ty.Mem.{ size: _, al: _ } => {
+                g.st(inst.MemSize.X, cg.xr(8), cg.SP, g.an.x8_off as i64)?;
+            }
+            _ => {}
+        }
+    }
+    let nsaved = g.an.saved.len();
+    for k in 0..nsaved {
+        let sr = g.an.saved.as_slice()[k];
+        let off = -8i64 * ((k as i64) + 1);
+        if sr.fp {
+            g.stf(inst.VecSize.D, cg.vr(sr.reg), asm.FP, off)?;
+        } else {
+            g.st(inst.MemSize.X, cg.xr(sr.reg), asm.FP, off)?;
+        }
+    }
+    let p0 = g.m.blk_val_lo.as_slice()[g.blk_lo as usize];
+    let np = g.m.blk_param_n.as_slice()[g.blk_lo as usize] as usize;
+    let mut ptids = vec.Vec::<u32>.with_capacity(np);
+    for k in 0..np {
+        ptids.push(g.val_tid(p0 + (k as% u32)));
+    }
+    let mut args = vec.Vec::<abi.Arg>.new();
+    let _ = abi.classify_param_ids(g.cx.tys.as_slice(), ptids.as_slice(), false, &mut args);
+    // Register arguments first because stack copies use scratch GPR `x9`.
+    for k in 0..np {
+        let p = p0 + (k as% u32);
+        let is_dead = match g.vkind(p) {
+            analysis.Vk.Dead => true,
+            _ => false,
+        };
+        if is_dead { continue; }
+        let t = g.vty(p);
+        let h = g.home(p);
+        let loc = args.as_slice()[k].loc;
+        match g.owned(p) {
+            Option.Some(r) => {
+                match loc {
+                    abi.Loc.X(n) => { cg.ck(g.a.mov(cg.X, cg.xr(r), cg.xr(n)))?; }
+                    abi.Loc.V(n) => {
+                        match t {
+                            abi.Ty.Sc(s) => { g.a.fmov(s.fp(), cg.vr(r), cg.vr(n)); }
+                            abi.Ty.Vec(vt) => { g.vec_move(cg.vr(r), cg.vr(n), vt)?; }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            Option.None => {}
+        }
+        match loc {
+            abi.Loc.X(n) => {
+                match t {
+                    abi.Ty.Mem.{ size, al: _ } => { g.memcpy(cg.SP, h, cg.xr(n), 0, size)?; }
+                    _ => { g.st(inst.MemSize.X, cg.xr(n), cg.SP, h)?; }
+                }
+            }
+            abi.Loc.V(n) => {
+                match t {
+                    abi.Ty.Sc(s) => { g.stf(cg.vec_size(s.vsize_code()), cg.vr(n), cg.SP, h)?; }
+                    abi.Ty.Vec(vt) => { g.stf(cg.vec_size(vt.home_vsize()), cg.vr(n), cg.SP, h)?; }
+                    _ => {}
+                }
+            }
+            abi.Loc.XPair(n) => {
+                g.st(inst.MemSize.X, cg.xr(n), cg.SP, h)?;
+                g.st(inst.MemSize.X, cg.xr(n + 1), cg.SP, h + 8)?;
+            }
+            abi.Loc.Stack(_) => {}
+        }
+    }
+    for k in 0..np {
+        let p = p0 + (k as% u32);
+        let is_dead = match g.vkind(p) {
+            analysis.Vk.Dead => true,
+            _ => false,
+        };
+        if is_dead { continue; }
+        match args.as_slice()[k].loc {
+            abi.Loc.Stack(so) => {
+                let src = 16i64 + (so as i64);
+                let t = g.vty(p);
+                let h = g.home(p);
+                match g.owned(p) {
+                    Option.Some(r) => {
+                        match t {
+                            abi.Ty.Sc(s) => {
+                                if s.is_fp() {
+                                    g.ldf(cg.vec_size(s.vsize_code()), cg.vr(r), asm.FP, src)?;
+                                } else {
+                                    g.ld(inst.MemSize.X, false, cg.xr(r), asm.FP, src)?;
+                                }
+                            }
+                            abi.Ty.Vec(vt) => { g.ld_bytes(cg.vr(r), vt.size, asm.FP, src)?; }
+                            _ => { g.ld(inst.MemSize.X, false, cg.xr(r), asm.FP, src)?; }
+                        }
+                        continue;
+                    }
+                    Option.None => {}
+                }
+                match t {
+                    abi.Ty.Mem.{ size, al: _ } => {
+                        let x9 = cg.xr(9);
+                        g.ld(inst.MemSize.X, false, x9, asm.FP, src)?;
+                        g.memcpy(cg.SP, h, x9, 0, size)?;
+                    }
+                    abi.Ty.Fat => { g.memcpy(cg.SP, h, asm.FP, src, 16)?; }
+                    abi.Ty.Vec(vt) => { g.memcpy(cg.SP, h, asm.FP, src, vt.size as u32)?; }
+                    _ => {
+                        g.ld(inst.MemSize.X, false, cg.s15(), asm.FP, src)?;
+                        g.st(inst.MemSize.X, cg.s15(), cg.SP, h)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return Result.Ok(());
+}
+
+fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
+    let nsaved = g.an.saved.len();
+    for k in 0..nsaved {
+        let sr = g.an.saved.as_slice()[k];
+        let off = -8i64 * ((k as i64) + 1);
+        if sr.fp {
+            g.ldf(inst.VecSize.D, cg.vr(sr.reg), asm.FP, off)?;
+        } else {
+            g.ld(inst.MemSize.X, false, cg.xr(sr.reg), asm.FP, off)?;
+        }
+    }
+    cg.ck(g.a.mov(cg.X, cg.SP, asm.FP))?;
+    cg.ck(g.a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 16)))?;
+    g.a.ret();
+    return Result.Ok(());
+}
+
+// ---- edge hints and parallel moves ----
+
+fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
+    let b = (g.blk_lo as usize) + blk;
+    if g.m.blk_tkind.as_slice()[b] != model.TM_BR { return cg.NOREG; }
+    let v = g.ins_res(k);
+    if v == cg.NONE { return cg.NOREG; }
+    if (v as usize) >= g.an.uses.len() || g.an.uses.as_slice()[v as usize] != 1 { return cg.NOREG; }
+    if g.owned(v).is_some() { return cg.NOREG; }
+    let t = g.m.blk_tgt_lo.as_slice()[b] as usize;
+    let ta = g.tgt_args(t);
+    let me = cg.Opnd.{ kind: model.O_VALUE, id: v };
+    let mut found_j = ta.n;
+    for j in 0..ta.n {
+        if g.opnd(ta.lo + j).eq(me) {
+            found_j = j;
+            break;
+        }
+    }
+    if found_j >= ta.n { return cg.NOREG; }
+    let tb = g.m.tgt_blk.as_slice()[t] as usize;
+    let tb_row = (g.blk_lo as usize) + tb;
+    if found_j >= g.m.blk_param_n.as_slice()[tb_row] { return cg.NOREG; }
+    let p = g.m.blk_val_lo.as_slice()[tb_row] + found_j;
+    let rp = match g.owned(p) {
+        Option.Some(r) => r,
+        Option.None => { return cg.NOREG; }
+    };
+    let at = g.at as% u32;
+    if (p as usize) >= g.an.own_first.len() || (p as usize) >= g.an.own_last.len() { return cg.NOREG; }
+    if g.an.own_first.as_slice()[p as usize] > at || at > g.an.own_last.as_slice()[p as usize] {
+        return cg.NOREG;
+    }
+    let pv = cg.Opnd.{ kind: model.O_VALUE, id: p };
+    let il = g.m.blk_ins_lo.as_slice()[b] as usize;
+    let ih = il + (g.m.blk_ins_n.as_slice()[b] as usize);
+    for i in (k as usize) + 1..ih {
+        let ia = g.args(i as% u32);
+        for oi in 0..ia.n {
+            if g.opnd(ia.lo + oi).eq(pv) { return cg.NOREG; }
+        }
+    }
+    for j in 0..ta.n {
+        if g.opnd(ta.lo + j).eq(pv) { return cg.NOREG; }
+    }
+    let op = g.op(k);
+    let mut float = false;
+    let ty_id = g.ins_ty(k);
+    if ty_id != cg.NONE {
+        match g.cx.ty(ty_id) {
+            abi.Ty.Sc(s) => { float = s.is_fp(); }
+            _ => {}
+        }
+    }
+    let mut simple = false;
+    if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_NEG || op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB {
+        simple = true;
+    } else if op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV {
+        simple = float;
+    }
+    return if simple then rp else cg.NOREG;
+}
+
+fn psrc(g: &cg.Cg, o: cg.Opnd) -> Result<PSrc, cg.Fault> {
+    if o.kind == model.O_VALUE {
+        let v = o.id;
+        let k = g.vkind(v);
+        let h = g.home(v);
+        match g.cached(v) {
+            Option.Some(r) => {
+                return match k {
+                    analysis.Vk.Fpr(_) | analysis.Vk.Mem(abi.Ty.Vec(_)) => Result.Ok(PSrc.Loc(PLoc.F(r))),
+                    analysis.Vk.Gpr(_) | analysis.Vk.Slot => Result.Ok(PSrc.Loc(PLoc.G(r))),
+                    _ => Result.Err(cg.bad("value as a scalar")),
+                };
+            }
+            Option.None => {}
+        }
+        return match k {
+            analysis.Vk.Slot => Result.Ok(PSrc.Addr(h)),
+            analysis.Vk.Gpr(_) | analysis.Vk.Fpr(_) | analysis.Vk.Mem(abi.Ty.Vec(_)) => Result.Ok(PSrc.Loc(PLoc.M(h))),
+            _ => Result.Err(cg.bad("value as a scalar")),
+        };
+    }
+    if o.kind == model.O_CONST {
+        match g.scalar_const_bits(o) {
+            Option.Some(b) => { return Result.Ok(PSrc.Imm(b)); }
+            Option.None => { return Result.Err(cg.bad("constant")); }
+        }
+    }
+    if o.kind == model.O_FUNC { return Result.Ok(PSrc.Func(o.id)); }
+    return Result.Err(cg.bad("string or type operand as a scalar"));
+}
+
+fn has_copies(g: &cg.Cg, t: usize) -> bool {
+    let ta = g.tgt_args(t);
+    if g.an.own.len() == 0 { return ta.n > 0; }
+    let tb = g.m.tgt_blk.as_slice()[t] as usize;
+    let tb_row = (g.blk_lo as usize) + tb;
+    let np = g.m.blk_param_n.as_slice()[tb_row];
+    if np != ta.n { return true; }
+    let p0 = g.m.blk_val_lo.as_slice()[tb_row];
+    for i in 0..np {
+        let p = p0 + i;
+        let o = g.opnd(ta.lo + i);
+        if o.kind == model.O_VALUE && o.id == p { continue; }
+        let is_dead = match g.vkind(p) {
+            analysis.Vk.Dead => true,
+            _ => false,
+        };
+        if is_dead { continue; }
+        let rp = match g.owned(p) {
+            Option.Some(r) => r,
+            Option.None => { return true; }
+        };
+        let src = match psrc(g, o) {
+            Result.Ok(s) => s,
+            Result.Err(_) => { return true; }
+        };
+        let same = match g.vkind(p) {
+            analysis.Vk.Fpr(_) | analysis.Vk.Mem(abi.Ty.Vec(_)) => same_psrc_ploc(src, PLoc.F(rp)),
+            analysis.Vk.Gpr(_) => same_psrc_ploc(src, PLoc.G(rp)),
+            _ => false,
+        };
+        if !same { return true; }
+    }
+    return false;
+}
+
+fn home_sc(s: abi.Sc) -> abi.Sc {
+    if !s.is_fp() { return abi.Sc.usize_t(); }
+    return match s {
+        abi.Sc.F32 => abi.Sc.F32,
+        _ => abi.Sc.F64,
+    };
+}
+
+fn edge(g: &mut cg.Cg, t: usize) -> Result<(), cg.Fault> {
+    let ta = g.tgt_args(t);
+    if ta.n == 0 { return Result.Ok(()); }
+    let tb = g.m.tgt_blk.as_slice()[t];
+    let tb_row = (g.blk_lo as usize) + (tb as usize);
+    let np = g.m.blk_param_n.as_slice()[tb_row];
+    let p0 = g.m.blk_val_lo.as_slice()[tb_row];
+    let release = g.an.own.len() > 0;
+    let vregs = g.vregs();
+    let nv = g.vreg.len();
+    let mut moves = vec.Vec::<PMove>.new();
+    let mut saved_idx = vec.Vec::<u32>.new();
+    let mut saved_off = vec.Vec::<i64>.new();
+    let mut soff = g.an.scratch_off as i64;
+    for i in 0..ta.n {
+        let o = g.opnd(ta.lo + i);
+        if o.kind != model.O_VALUE || (o.id as usize) >= nv { continue; }
+        let v = o.id;
+        let is_param_other = g.an.def_param_idx.as_slice()[v as usize] != cg.NONE && g.an.def_blk.as_slice()[v as usize] == tb && g.an.def_param_idx.as_slice()[v as usize] != i;
+        if !is_param_other { continue; }
+        let k = g.vkind(v);
+        let mem_or_slot = match k {
+            analysis.Vk.Slot | analysis.Vk.Mem(_) => true,
+            _ => false,
+        };
+        if !(g.cached(v).is_none() || mem_or_slot) { continue; }
+        let is_mem = match k {
+            analysis.Vk.Mem(_) => true,
+            _ => false,
+        };
+        if release && !is_mem { continue; }
+        if vregs && g.is_vec(v) { continue; }
+        let ty = g.vty(v);
+        let mut sz = ty.size();
+        if sz < 8 { sz = 8; }
+        let padded = ((sz - 1) / 8 + 1) * 8;
+        let h = g.home(v);
+        match ty {
+            abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, al: _ } => {
+                g.memcpy(cg.SP, soff, cg.SP, h, ty.size())?;
+            }
+            _ => {
+                g.ld(inst.MemSize.X, false, cg.s15(), cg.SP, h)?;
+                g.st(inst.MemSize.X, cg.s15(), cg.SP, soff)?;
+            }
+        }
+        saved_idx.push(i);
+        saved_off.push(soff);
+        soff = soff + (padded as i64);
+    }
+    for i in 0..ta.n {
+        if i >= np { return Result.Err(cg.bad("branch argument count")); }
+        let p = p0 + i;
+        let o = g.opnd(ta.lo + i);
+        if o.kind == model.O_VALUE && o.id == p { continue; }
+        let is_dead = match g.vkind(p) {
+            analysis.Vk.Dead => true,
+            _ => false,
+        };
+        if is_dead { continue; }
+        let ty = g.vty(p);
+        let h = g.home(p);
+        if release {
+            match ty {
+                abi.Ty.Sc(sc) => {
+                    let dst = match g.owned(p) {
+                        Option.Some(r) => if sc.is_fp() then PLoc.F(r) else PLoc.G(r),
+                        Option.None => PLoc.M(h),
+                    };
+                    moves.push(PMove.{ dst: dst, src: psrc(g, o)?, ty: PTy.Sc(sc) });
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if vregs {
+            match ty {
+                abi.Ty.Vec(vt) => {
+                    let dst = match g.owned(p) {
+                        Option.Some(r) => PLoc.F(r),
+                        Option.None => PLoc.M(h),
+                    };
+                    moves.push(PMove.{ dst: dst, src: psrc(g, o)?, ty: PTy.Vec(vt) });
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let mut so_found = -1i64;
+        let mut has_saved = false;
+        for si in 0..saved_idx.len() {
+            if saved_idx.as_slice()[si] == i {
+                so_found = saved_off.as_slice()[si];
+                has_saved = true;
+                break;
+            }
+        }
+        if has_saved {
+            match ty {
+                abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, al: _ } => {
+                    g.memcpy(cg.SP, h, cg.SP, so_found, ty.size())?;
+                }
+                _ => {
+                    g.ld(inst.MemSize.X, false, cg.s15(), cg.SP, so_found)?;
+                    g.st(inst.MemSize.X, cg.s15(), cg.SP, h)?;
+                }
+            }
+        } else {
+            match ty {
+                abi.Ty.Sc(s) => {
+                    g.put(o, abi.Ty.Sc(home_sc(s)), cg.SP, h)?;
+                }
+                _ => { g.put(o, ty, cg.SP, h)?; }
+            }
+        }
+    }
+    return par_moves(g, &mut moves);
+}
+
+fn par_moves(g: &mut cg.Cg, ms: &mut vec.Vec<PMove>) -> Result<(), cg.Fault> {
+    let mut keep: usize = 0;
+    let n0 = ms.len();
+    for k in 0..n0 {
+        let m = ms.as_slice()[k];
+        if !same_psrc_ploc(m.src, m.dst) {
+            ms.as_mut_slice()[keep] = m;
+            keep = keep + 1;
+        }
+    }
+    while ms.len() > keep {
+        let _ = ms.pop();
+    }
+    while ms.len() > 0 {
+        let n = ms.len();
+        let mut ready = n;
+        for k in 0..n {
+            let dst = ms.as_slice()[k].dst;
+            let mut is_read = false;
+            for j in 0..n {
+                if j != k && same_psrc_ploc(ms.as_slice()[j].src, dst) {
+                    is_read = true;
+                    break;
+                }
+            }
+            if !is_read {
+                ready = k;
+                break;
+            }
+        }
+        if ready < n {
+            let mv = ms.as_slice()[ready];
+            let last = n - 1;
+            ms.as_mut_slice()[ready] = ms.as_slice()[last];
+            let _ = ms.pop();
+            emit_move(g, mv.dst, mv.src, mv.ty)?;
+            continue;
+        }
+        // Only cycles remain: park one destination in `x16` / `v30` to break the cycle.
+        let l = ms.as_slice()[0].dst;
+        let mut ty = ms.as_slice()[0].ty;
+        for j in 0..n {
+            if same_psrc_ploc(ms.as_slice()[j].src, l) {
+                ty = ms.as_slice()[j].ty;
+                break;
+            }
+        }
+        let tmp = if ty.in_fp() then PLoc.F(cg.PARK_F) else PLoc.G(cg.PARK_G);
+        emit_move(g, tmp, PSrc.Loc(l), ty)?;
+        for j in 0..n {
+            if same_psrc_ploc(ms.as_slice()[j].src, l) {
+                ms.as_mut_slice()[j].src = PSrc.Loc(tmp);
+            }
+        }
+    }
+    return Result.Ok(());
+}
+
+fn emit_move(g: &mut cg.Cg, dst: PLoc, src: PSrc, ty: PTy) -> Result<(), cg.Fault> {
+    let sc = match ty {
+        PTy.Sc(s) => s,
+        PTy.Vec(vt) => {
+            let vs = cg.vec_size(vt.home_vsize());
+            match dst {
+                PLoc.F(d) => {
+                    match src {
+                        PSrc.Loc(PLoc.F(s)) => { return g.vec_move(cg.vr(d), cg.vr(s), vt); }
+                        PSrc.Loc(PLoc.M(o)) => { return g.ldf(vs, cg.vr(d), cg.SP, o); }
+                        _ => { return Result.Err(cg.bad("parallel move of a vector")); }
+                    }
+                }
+                PLoc.M(o) => {
+                    match src {
+                        PSrc.Loc(PLoc.F(s)) => { return g.stf(vs, cg.vr(s), cg.SP, o); }
+                        PSrc.Loc(PLoc.M(o2)) => {
+                            g.ldf(vs, cg.v31(), cg.SP, o2)?;
+                            return g.stf(vs, cg.v31(), cg.SP, o);
+                        }
+                        _ => { return Result.Err(cg.bad("parallel move of a vector")); }
+                    }
+                }
+                _ => { return Result.Err(cg.bad("parallel move of a vector")); }
+            }
+        }
+    };
+    let fsize = if sc.is_fp() then cg.vec_size(sc.vsize_code()) else inst.VecSize.D;
+    match dst {
+        PLoc.G(d) => {
+            match src {
+                PSrc.Loc(PLoc.G(s)) => { return cg.ck(g.a.mov(cg.X, cg.xr(d), cg.xr(s))); }
+                PSrc.Loc(PLoc.M(o)) => { return g.ld(inst.MemSize.X, false, cg.xr(d), cg.SP, o); }
+                PSrc.Imm(b) => { return cg.ck(g.a.mov_imm(cg.X, cg.xr(d), b)); }
+                PSrc.Func(f) => {
+                    let s = g.cx.func_sym(f)?;
+                    return cg.ck(g.a.addr_of_sym(cg.xr(d), s, 0));
+                }
+                PSrc.Addr(o) => { return g.add_imm(cg.xr(d), cg.SP, o); }
+                _ => { return Result.Err(cg.bad("parallel move across register classes")); }
+            }
+        }
+        PLoc.F(d) => {
+            match src {
+                PSrc.Loc(PLoc.F(s)) => {
+                    g.a.fmov(sc.fp(), cg.vr(d), cg.vr(s));
+                    return Result.Ok(());
+                }
+                PSrc.Loc(PLoc.M(o)) => { return g.ldf(fsize, cg.vr(d), cg.SP, o); }
+                PSrc.Imm(b) => { return g.mat_f(cg.vr(d), sc.fp(), b); }
+                _ => { return Result.Err(cg.bad("parallel move across register classes")); }
+            }
+        }
+        PLoc.M(o) => {
+            match src {
+                PSrc.Loc(PLoc.G(s)) => { return g.st(inst.MemSize.X, cg.xr(s), cg.SP, o); }
+                PSrc.Loc(PLoc.F(s)) => { return g.stf(fsize, cg.vr(s), cg.SP, o); }
+                PSrc.Loc(PLoc.M(o2)) => {
+                    g.ld(inst.MemSize.X, false, cg.s15(), cg.SP, o2)?;
+                    return g.st(inst.MemSize.X, cg.s15(), cg.SP, o);
+                }
+                PSrc.Imm(b) => {
+                    if b == 0 { return g.st(inst.MemSize.X, cg.ZR, cg.SP, o); }
+                    cg.ck(g.a.mov_imm(cg.X, cg.s15(), b))?;
+                    return g.st(inst.MemSize.X, cg.s15(), cg.SP, o);
+                }
+                PSrc.Func(f) => {
+                    let s = g.cx.func_sym(f)?;
+                    cg.ck(g.a.addr_of_sym(cg.s15(), s, 0))?;
+                    return g.st(inst.MemSize.X, cg.s15(), cg.SP, o);
+                }
+                PSrc.Addr(a) => {
+                    g.add_imm(cg.s15(), cg.SP, a)?;
+                    return g.st(inst.MemSize.X, cg.s15(), cg.SP, o);
+                }
+                _ => { return Result.Err(cg.bad("parallel move across register classes")); }
+            }
+        }
+    }
+}
+
+// ---- terminators and compare fusion ----
+
+pub fn bf16_bits_to_f32(g: &mut cg.Cg, ra: asm.Reg, rd: asm.Reg) -> Result<(), cg.Fault> {
+    cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.W, cg.s15(), ra, 16))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, cg.s16(), cg.s15(), 0x7fff_ffffu64))?;
+    cg.ck(g.a.mov_imm(cg.W, cg.s17(), 0x7f80_0000u64))?;
+    cg.ck(g.a.cmp(cg.W, cg.s16(), cg.s17()))?;
+    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, cg.s16(), cg.s15(), 0x8000_0000u64))?;
+    cg.ck(g.a.logic_imm(inst.Logic.Orr, cg.W, cg.s16(), cg.s16(), 0x7fc0_0000u64))?;
+    return cg.ck(g.a.csel(cg.W, rd, cg.s16(), cg.s15(), asm.Cond.Hi));
+}
+
+pub fn half_to_f32(g: &mut cg.Cg, ra: asm.Reg, rd: asm.VReg, is_bf16: bool) -> Result<(), cg.Fault> {
+    if is_bf16 {
+        bf16_bits_to_f32(g, ra, cg.s15())?;
+        return cg.ck(g.a.fmov_from_gpr(asm.Fp.S, rd, cg.s15()));
+    }
+    cg.ck(g.a.fmov_from_gpr(asm.Fp.S, rd, ra))?;
+    g.a.fcvt_from_f16(asm.Fp.S, rd, rd);
+    return Result.Ok(());
+}
+
+fn float_in(g: &mut cg.Cg, o: cg.Opnd, s: abi.Sc) -> Result<(asm.VReg, asm.Fp), cg.Fault> {
+    if !s.is_half() {
+        let r = g.use_f(o, s)?;
+        return Result.Ok((r, s.fp()));
+    }
+    let rd = g.tmp_f()?;
+    let is_bf16 = match s {
+        abi.Sc.BF16 => true,
+        _ => false,
+    };
+    match g.half_bits(o) {
+        Option.Some(bits) => {
+            let fv = cg.half_to_f64(bits as% u16, is_bf16);
+            let bits32 = mem.f32_bits(fv as f32) as u64;
+            g.mat_f(rd, asm.Fp.S, bits32)?;
+        }
+        Option.None => {
+            let ra = g.use_g(o)?;
+            half_to_f32(g, ra, rd, is_bf16)?;
+        }
+    }
+    return Result.Ok((rd, asm.Fp.S));
+}
+
+fn mirror_cmp(op: u16) -> u16 {
+    if op == tk.IR_T_KW_LT { return tk.IR_T_KW_GT; }
+    if op == tk.IR_T_KW_LE { return tk.IR_T_KW_GE; }
+    if op == tk.IR_T_KW_GT { return tk.IR_T_KW_LT; }
+    if op == tk.IR_T_KW_GE { return tk.IR_T_KW_LE; }
+    return op;
+}
+
+fn icond(op: u16, signed: bool) -> asm.Cond {
+    if op == tk.IR_T_KW_EQ { return asm.Cond.Eq; }
+    if op == tk.IR_T_KW_NE { return asm.Cond.Ne; }
+    if signed {
+        if op == tk.IR_T_KW_LT { return asm.Cond.Lt; }
+        if op == tk.IR_T_KW_LE { return asm.Cond.Le; }
+        if op == tk.IR_T_KW_GT { return asm.Cond.Gt; }
+        return asm.Cond.Ge;
+    }
+    if op == tk.IR_T_KW_LT { return asm.Cond.Lo; }
+    if op == tk.IR_T_KW_LE { return asm.Cond.Ls; }
+    if op == tk.IR_T_KW_GT { return asm.Cond.Hi; }
+    return asm.Cond.Hs;
+}
+
+fn fcond(op: u16) -> asm.Cond {
+    if op == tk.IR_T_KW_EQ { return asm.Cond.Eq; }
+    if op == tk.IR_T_KW_NE { return asm.Cond.Ne; }
+    if op == tk.IR_T_KW_LT { return asm.Cond.Mi; }
+    if op == tk.IR_T_KW_LE { return asm.Cond.Ls; }
+    if op == tk.IR_T_KW_GT { return asm.Cond.Gt; }
+    return asm.Cond.Ge;
+}
+
+fn in_imm12(c: arith.I128) -> bool {
+    return c.hi == 0 && c.lo < 4096;
+}
+
+fn in_neg_imm12(c: arith.I128) -> (bool, u64) {
+    if c.hi != 0xffff_ffff_ffff_ffffu64 || c.lo == 0 { return (false, 0u64); }
+    let mag = 0u64 -% c.lo;
+    if mag < 4096 { return (true, mag); }
+    return (false, 0u64);
+}
+
+// Emits release fused compare `i` as flags only; returns the condition under which compare is true.
+pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
+    let args = g.args(i);
+    if args.n != 2 { return Result.Err(cg.bad("compare operands")); }
+    let mut op = g.op(i);
+    let mut a = g.opnd(args.lo);
+    let mut bo = g.opnd(args.lo + 1);
+    let ot = match g.otype(a) {
+        Option.Some(t) => Option.Some(t),
+        Option.None => g.otype(bo),
+    };
+    let s = match ot {
+        Option.Some(abi.Ty.Sc(sc)) => sc,
+        _ => { return Result.Err(cg.bad("fused compare of a non-scalar")); }
+    };
+    if s.float_fmt().is_some() {
+        let (fa, fp) = float_in(g, a, s)?;
+        let (fb, _) = float_in(g, bo, s)?;
+        g.a.fcmp(fp, fa, fb);
+        return Result.Ok(fcond(op));
+    }
+    if g.int_const(a).is_some() && g.int_const(bo).is_none() {
+        let tmp = a;
+        a = bo;
+        bo = tmp;
+        op = mirror_cmp(op);
+    }
+    let ra = g.use_g(a)?;
+    match g.int_const(bo) {
+        Option.Some(k) => {
+            if in_imm12(k) {
+                cg.ck(g.a.cmp_imm(cg.X, ra, k.lo))?;
+            } else {
+                let (is_neg, mag) = in_neg_imm12(k);
+                if is_neg {
+                    cg.ck(g.a.cmn_imm(cg.X, ra, mag))?;
+                } else {
+                    let rb = g.use_g(bo)?;
+                    cg.ck(g.a.cmp(cg.X, ra, rb))?;
+                }
+            }
+        }
+        Option.None => {
+            let rb = g.use_g(bo)?;
+            cg.ck(g.a.cmp(cg.X, ra, rb))?;
+        }
+    }
+    return Result.Ok(icond(op, s.signed()));
+}
+
+fn next_block(g: &cg.Cg) -> u32 {
+    if g.at + 1 < g.an.emit.len() { return g.an.emit.as_slice()[g.at + 1]; }
+    return cg.NONE;
+}
+
+fn jump(g: &mut cg.Cg, blk: u32) -> Result<(), cg.Fault> {
+    if next_block(g) != blk {
+        let l = g.labels.as_slice()[blk as usize];
+        return cg.ck(g.a.b(l));
+    }
+    return Result.Ok(());
+}
+
+fn branch_if(g: &mut cg.Cg, t: Test, l: asm.Label) -> Result<(), cg.Fault> {
+    return match t {
+        Test.Reg(r) => cg.ck(g.a.cbnz(cg.W, r, l)),
+        Test.Flags(c) => cg.ck(g.a.b_cond(c, l)),
+    };
+}
+
+fn branch_unless(g: &mut cg.Cg, t: Test, l: asm.Label) -> Result<(), cg.Fault> {
+    return match t {
+        Test.Reg(r) => cg.ck(g.a.cbz(cg.W, r, l)),
+        Test.Flags(c) => cg.ck(g.a.b_cond(c.negate(), l)),
+    };
+}
+
+fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
+    let b = (g.blk_lo as usize) + blk;
+    let tk_kind = g.m.blk_tkind.as_slice()[b];
+    let tl = g.m.blk_tgt_lo.as_slice()[b] as usize;
+    let tn = g.m.blk_tgt_n.as_slice()[b] as usize;
+    if tk_kind == model.TM_BR {
+        let tgt_blk = g.m.tgt_blk.as_slice()[tl];
+        g.flush_live_out()?;
+        edge(g, tl)?;
+        return jump(g, tgt_blk);
+    }
+    if tk_kind == model.TM_CBR {
+        let cond = g.opnd(g.m.blk_topnd.as_slice()[b]);
+        let then_t = tl;
+        let els_t = tl + 1;
+        match g.int_const(cond) {
+            Option.Some(c) => {
+                let picked = if c.hi != 0 || c.lo != 0 then then_t else els_t;
+                let picked_blk = g.m.tgt_blk.as_slice()[picked];
+                g.flush_live_out()?;
+                edge(g, picked)?;
+                return jump(g, picked_blk);
+            }
+            Option.None => {}
+        }
+        let fused = g.fused_of(blk);
+        let mut test = Test.Reg(cg.ZR);
+        if fused == cg.NONE {
+            let rc = g.use_g(cond)?;
+            g.flush_live_out()?;
+            test = Test.Reg(rc);
+        } else {
+            g.flush_live_out()?;
+            test = Test.Flags(compare_flags(g, fused)?);
+        }
+        let ta = has_copies(g, then_t);
+        let ea = has_copies(g, els_t);
+        let then_blk = g.m.tgt_blk.as_slice()[then_t];
+        let els_blk = g.m.tgt_blk.as_slice()[els_t];
+        let lt = g.labels.as_slice()[then_blk as usize];
+        let le = g.labels.as_slice()[els_blk as usize];
+        if !ta && !ea {
+            if next_block(g) == els_blk {
+                return branch_if(g, test, lt);
+            } else if next_block(g) == then_blk {
+                return branch_unless(g, test, le);
+            } else {
+                branch_if(g, test, lt)?;
+                return cg.ck(g.a.b(le));
+            }
+        }
+        if !ta {
+            branch_if(g, test, lt)?;
+            edge(g, els_t)?;
+            return jump(g, els_blk);
+        }
+        let l = g.a.new_label();
+        branch_unless(g, test, l)?;
+        edge(g, then_t)?;
+        cg.ck(g.a.b(lt))?;
+        cg.ck(g.a.bind(l))?;
+        edge(g, els_t)?;
+        return jump(g, els_blk);
+    }
+    if tk_kind == model.TM_SWITCH {
+        let scrut = g.opnd(g.m.blk_topnd.as_slice()[b]);
+        let def_t = tl + tn - 1;
+        match g.int_const(scrut) {
+            Option.Some(x) => {
+                let mut picked = def_t;
+                for c in tl..def_t {
+                    let w = g.m.tgt_case.as_slice()[c] as usize;
+                    if g.m.wide.hi.as_slice()[w] == x.hi && g.m.wide.lo.as_slice()[w] == x.lo {
+                        picked = c;
+                        break;
+                    }
+                }
+                let picked_blk = g.m.tgt_blk.as_slice()[picked];
+                g.flush_live_out()?;
+                edge(g, picked)?;
+                return jump(g, picked_blk);
+            }
+            Option.None => {}
+        }
+        let rs = g.use_g(scrut)?;
+        g.flush_live_out()?;
+        let mut pend_lbl = vec.Vec::<asm.Label>.new();
+        let mut pend_tgt = vec.Vec::<usize>.new();
+        for c in tl..def_t {
+            let w = g.m.tgt_case.as_slice()[c] as usize;
+            let cv = arith.I128.{ hi: g.m.wide.hi.as_slice()[w], lo: g.m.wide.lo.as_slice()[w] };
+            if in_imm12(cv) {
+                cg.ck(g.a.cmp_imm(cg.X, rs, cv.lo))?;
+            } else {
+                let (is_neg, mag) = in_neg_imm12(cv);
+                if is_neg {
+                    cg.ck(g.a.cmn_imm(cg.X, rs, mag))?;
+                } else {
+                    cg.ck(g.a.mov_imm(cg.X, cg.s15(), cv.lo))?;
+                    cg.ck(g.a.cmp(cg.X, rs, cg.s15()))?;
+                }
+            }
+            if g.tgt_args(c).n == 0 {
+                let cblk = g.m.tgt_blk.as_slice()[c] as usize;
+                let cl = g.labels.as_slice()[cblk];
+                cg.ck(g.a.b_cond(asm.Cond.Eq, cl))?;
+            } else {
+                let cl = g.a.new_label();
+                cg.ck(g.a.b_cond(asm.Cond.Eq, cl))?;
+                pend_lbl.push(cl);
+                pend_tgt.push(c);
+            }
+        }
+        let def_blk = g.m.tgt_blk.as_slice()[def_t];
+        edge(g, def_t)?;
+        if pend_lbl.len() == 0 { return jump(g, def_blk); }
+        let ld = g.labels.as_slice()[def_blk as usize];
+        cg.ck(g.a.b(ld))?;
+        for k in 0..pend_lbl.len() {
+            let pt = pend_tgt.as_slice()[k];
+            cg.ck(g.a.bind(pend_lbl.as_slice()[k]))?;
+            edge(g, pt)?;
+            let lt = g.labels.as_slice()[g.m.tgt_blk.as_slice()[pt] as usize];
+            cg.ck(g.a.b(lt))?;
+        }
+        return Result.Ok(());
+    }
+    if tk_kind == model.TM_RET {
+        let top = g.m.blk_topnd.as_slice()[b];
+        if top != cg.NONE {
+            ret_val(g, g.opnd(top))?;
+        }
+        return epilogue(g);
+    }
+    g.a.brk(1);
+    return Result.Ok(());
+}
+
+fn ret_val(g: &mut cg.Cg, o: cg.Opnd) -> Result<(), cg.Fault> {
+    let rt_id = g.m.fn_ret.as_slice()[g.f as usize];
+    if rt_id == cg.NONE { return Result.Ok(()); }
+    let rt = g.cx.ty(rt_id);
+    match abi.ret(Option.Some(rt)) {
+        abi.Ret.None => { return Result.Ok(()); }
+        abi.Ret.X0 => { return load_to_x(g, cg.xr(0), o); }
+        abi.Ret.V0 => {
+            let s = match rt {
+                abi.Ty.Sc(sc) => sc,
+                _ => abi.Sc.F64,
+            };
+            return load_to_v(g, cg.vr(0), o, s);
+        }
+        abi.Ret.X0X1 => { return load_fat(g, cg.xr(0), cg.xr(1), o); }
+        abi.Ret.Q0 => {
+            match rt {
+                abi.Ty.Vec(vt) => { return g.load_vec(cg.vr(0), o, vt); }
+                _ => { return Result.Err(cg.bad("vector return type")); }
+            }
+        }
+        abi.Ret.Indirect => {
+            if o.kind != model.O_VALUE { return Result.Err(cg.bad("aggregate return of a non-value")); }
+            let x9 = cg.xr(9);
+            g.ld(inst.MemSize.X, false, x9, cg.SP, g.an.x8_off as i64)?;
+            return g.memcpy(x9, 0, cg.SP, g.home(o.id), rt.size());
+        }
+    }
+}
+
+// ---- ABI operand loading and calls ----
+
+pub fn load_to_x(g: &mut cg.Cg, rd: asm.Reg, o: cg.Opnd) -> Result<(), cg.Fault> {
+    if o.kind == model.O_VALUE {
+        let v = o.id;
+        let k = g.vkind(v);
+        let is_gpr_like = match k {
+            analysis.Vk.Gpr(_) | analysis.Vk.Slot => true,
+            _ => false,
+        };
+        if is_gpr_like {
+            match g.cached(v) {
+                Option.Some(r) => {
+                    if r != rd.num() { cg.ck(g.a.mov(cg.X, rd, cg.xr(r)))?; }
+                    return Result.Ok(());
+                }
+                Option.None => {}
+            }
+        }
+        let h = g.home(v);
+        return match k {
+            analysis.Vk.Gpr(_) => g.ld(inst.MemSize.X, false, rd, cg.SP, h),
+            analysis.Vk.Slot | analysis.Vk.Mem(_) => g.add_imm(rd, cg.SP, h),
+            _ => Result.Err(cg.bad("value into a GPR")),
+        };
+    }
+    if o.kind == model.O_CONST {
+        let bits = match g.scalar_const_bits(o) {
+            Option.Some(b) => b,
+            Option.None => { return Result.Err(cg.bad("constant")); }
+        };
+        return cg.ck(g.a.mov_imm(cg.X, rd, bits));
+    }
+    if o.kind == model.O_FUNC {
+        let s = g.cx.func_sym(o.id)?;
+        return cg.ck(g.a.addr_of_sym(rd, s, 0));
+    }
+    return Result.Err(cg.bad("string or type operand into a GPR"));
+}
+
+pub fn load_to_v(g: &mut cg.Cg, vd: asm.VReg, o: cg.Opnd, s: abi.Sc) -> Result<(), cg.Fault> {
+    if o.kind == model.O_VALUE {
+        let v = o.id;
+        let is_fpr = match g.vkind(v) {
+            analysis.Vk.Fpr(_) => true,
+            _ => false,
+        };
+        if is_fpr {
+            match g.cached(v) {
+                Option.Some(r) => {
+                    if r != vd.num() { g.a.fmov(s.fp(), vd, cg.vr(r)); }
+                    return Result.Ok(());
+                }
+                Option.None => {}
+            }
+        }
+        return g.ldf(cg.vec_size(s.vsize_code()), vd, cg.SP, g.home(v));
+    }
+    if o.kind == model.O_CONST {
+        match g.float_bits(o) {
+            Option.Some(bits) => { return g.mat_f(vd, s.fp(), bits); }
+            Option.None => { return Result.Err(cg.bad("float constant")); }
+        }
+    }
+    return Result.Err(cg.bad("non-float operand into an FP register"));
+}
+
+pub fn load_fat(g: &mut cg.Cg, r0: asm.Reg, r1: asm.Reg, o: cg.Opnd) -> Result<(), cg.Fault> {
+    if o.kind == model.O_VALUE {
+        let h = g.home(o.id);
+        g.ld(inst.MemSize.X, false, r0, cg.SP, h)?;
+        return g.ld(inst.MemSize.X, false, r1, cg.SP, h + 8);
+    }
+    if o.kind == model.O_STR {
+        let (sym, so, len) = g.cx.str_ref(g.m, o.id)?;
+        cg.ck(g.a.addr_of_sym(r0, sym, so))?;
+        return cg.ck(g.a.mov_imm(cg.X, r1, len));
+    }
+    if o.kind == model.O_FUNC {
+        let s = g.cx.func_sym(o.id)?;
+        cg.ck(g.a.addr_of_sym(r0, s, 0))?;
+        return cg.ck(g.a.mov(cg.X, r1, cg.ZR));
+    }
+    return Result.Err(cg.bad("fat pointer operand"));
+}
+
+fn pass_stack_arg(g: &mut cg.Cg, pt: abi.Ty, o: cg.Opnd, so: i64) -> Result<(), cg.Fault> {
+    match pt {
+        abi.Ty.Fat => { return g.put(o, abi.Ty.Fat, cg.SP, so); }
+        abi.Ty.Vec(_) => { return g.put(o, pt, cg.SP, so); }
+        abi.Ty.Mem.{ size: _, al: _ } => {
+            load_to_x(g, cg.s15(), o)?;
+            return g.st(inst.MemSize.X, cg.s15(), cg.SP, so);
+        }
+        abi.Ty.Sc(s) => {
+            return g.put(o, abi.Ty.Sc(home_sc(s)), cg.SP, so);
+        }
+        abi.Ty.Bad(code) => { return Result.Err(abi.ty_fault(code)); }
+    }
+}
+
+fn pass_reg_arg(g: &mut cg.Cg, loc: abi.Loc, pt: abi.Ty, o: cg.Opnd) -> Result<(), cg.Fault> {
+    match loc {
+        abi.Loc.X(n) => { return load_to_x(g, cg.xr(n), o); }
+        abi.Loc.V(n) => {
+            match pt {
+                abi.Ty.Vec(vt) => { return g.load_vec(cg.vr(n), o, vt); }
+                abi.Ty.Sc(s) => { return load_to_v(g, cg.vr(n), o, s); }
+                _ => { return Result.Err(cg.bad("argument in an FP register")); }
+            }
+        }
+        abi.Loc.XPair(n) => { return load_fat(g, cg.xr(n), cg.xr(n + 1), o); }
+        abi.Loc.Stack(_) => { return Result.Ok(()); }
+    }
+}
+
+pub fn call(
+    g: &mut cg.Cg,
+    sym: u32,
+    callee_val: cg.Opnd,
+    has_sym: bool,
+    params: &[u32],
+    ret_tid: u32,
+    args: cg.Args,
+    res: u32,
+) -> Result<(), cg.Fault> {
+    g.flush_all()?;
+    if params.len() != (args.n as usize) { return Result.Err(cg.bad("call argument count")); }
+    let mut locs = vec.Vec::<abi.Arg>.new();
+    let _ = abi.classify_param_ids(g.cx.tys.as_slice(), params, false, &mut locs);
+    for k in 0..params.len() {
+        let loc = locs.as_slice()[k].loc;
+        match loc {
+            abi.Loc.Stack(so) => {
+                pass_stack_arg(g, g.cx.ty(params[k]), g.opnd(args.lo + (k as% u32)), so as i64)?;
+            }
+            _ => {}
+        }
+    }
+    for k in 0..params.len() {
+        pass_reg_arg(g, locs.as_slice()[k].loc, g.cx.ty(params[k]), g.opnd(args.lo + (k as% u32)))?;
+    }
+    let rt = if ret_tid == cg.NONE then Option.None else Option.Some(g.cx.ty(ret_tid));
+    let rk = abi.ret(rt);
+    let is_ind = match rk {
+        abi.Ret.Indirect => true,
+        _ => false,
+    };
+    if is_ind {
+        if res == cg.NONE { return Result.Err(cg.bad("aggregate call result without a value")); }
+        g.add_imm(cg.xr(8), cg.SP, g.home(res))?;
+    }
+    if has_sym {
+        g.a.bl_sym(sym);
+    } else {
+        load_to_x(g, cg.s16(), callee_val)?;
+        cg.ck(g.a.blr(cg.s16()))?;
+    }
+    return result_regs(g, rk, res);
+}
+
+pub fn call_env(
+    g: &mut cg.Cg,
+    sym: u32,
+    callee_val: cg.Opnd,
+    has_sym: bool,
+    params: &[u32],
+    ret_tid: u32,
+    args: cg.Args,
+    res: u32,
+) -> Result<(), cg.Fault> {
+    g.flush_all()?;
+    if params.len() != (args.n as usize) { return Result.Err(cg.bad("call argument count")); }
+    let mut locs = vec.Vec::<abi.Arg>.new();
+    let _ = abi.classify_param_ids(g.cx.tys.as_slice(), params, true, &mut locs);
+    let env_loc = locs.as_slice()[params.len()].loc;
+    let mut has_env_home = false;
+    let mut env_home: i64 = 0;
+    if !has_sym {
+        if callee_val.kind == model.O_VALUE {
+            has_env_home = true;
+            env_home = g.home(callee_val.id) + 8;
+        } else if callee_val.kind != model.O_FUNC {
+            return Result.Err(cg.bad("fn value operand"));
+        }
+    }
+    match env_loc {
+        abi.Loc.Stack(so) => {
+            if has_env_home {
+                g.ld(inst.MemSize.X, false, cg.s15(), cg.SP, env_home)?;
+            } else {
+                cg.ck(g.a.mov(cg.X, cg.s15(), cg.ZR))?;
+            }
+            g.st(inst.MemSize.X, cg.s15(), cg.SP, so as i64)?;
+        }
+        _ => {}
+    }
+    for k in 0..params.len() {
+        let loc = locs.as_slice()[k].loc;
+        match loc {
+            abi.Loc.Stack(so) => {
+                pass_stack_arg(g, g.cx.ty(params[k]), g.opnd(args.lo + (k as% u32)), so as i64)?;
+            }
+            _ => {}
+        }
+    }
+    for k in 0..params.len() {
+        pass_reg_arg(g, locs.as_slice()[k].loc, g.cx.ty(params[k]), g.opnd(args.lo + (k as% u32)))?;
+    }
+    match env_loc {
+        abi.Loc.X(n) => {
+            if has_env_home {
+                g.ld(inst.MemSize.X, false, cg.xr(n), cg.SP, env_home)?;
+            } else {
+                cg.ck(g.a.mov(cg.X, cg.xr(n), cg.ZR))?;
+            }
+        }
+        _ => {}
+    }
+    let rt = if ret_tid == cg.NONE then Option.None else Option.Some(g.cx.ty(ret_tid));
+    let rk = abi.ret(rt);
+    let is_ind = match rk {
+        abi.Ret.Indirect => true,
+        _ => false,
+    };
+    if is_ind {
+        if res == cg.NONE { return Result.Err(cg.bad("aggregate call result without a value")); }
+        g.add_imm(cg.xr(8), cg.SP, g.home(res))?;
+    }
+    if has_sym {
+        g.a.bl_sym(sym);
+    } else {
+        if callee_val.kind == model.O_VALUE {
+            g.ld(inst.MemSize.X, false, cg.s16(), cg.SP, g.home(callee_val.id))?;
+        } else {
+            load_fat(g, cg.s16(), cg.s17(), callee_val)?;
+        }
+        cg.ck(g.a.blr(cg.s16()))?;
+    }
+    return result_regs(g, rk, res);
+}
+
+pub fn result_regs(g: &mut cg.Cg, rk: abi.Ret, res: u32) -> Result<(), cg.Fault> {
+    if res == cg.NONE { return Result.Ok(()); }
+    let is_dead = match g.vkind(res) {
+        analysis.Vk.Dead => true,
+        _ => false,
+    };
+    if is_dead { return Result.Ok(()); }
+    match rk {
+        abi.Ret.None | abi.Ret.Indirect => { return Result.Ok(()); }
+        abi.Ret.X0 => {
+            match g.owned(res) {
+                Option.Some(own) => { return cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0))); }
+                Option.None => {
+                    g.bind_g(res, 0, true);
+                    return Result.Ok(());
+                }
+            }
+        }
+        abi.Ret.V0 => {
+            match g.owned(res) {
+                Option.Some(own) => {
+                    match g.vkind(res) {
+                        analysis.Vk.Fpr(s) => { g.a.fmov(s.fp(), cg.vr(own), cg.vr(0)); }
+                        _ => { cg.ck(g.a.mov(cg.X, cg.xr(own), cg.xr(0)))?; }
+                    }
+                    return Result.Ok(());
+                }
+                Option.None => {
+                    g.bind_f(res, 0, true);
+                    return Result.Ok(());
+                }
+            }
+        }
+        abi.Ret.X0X1 => {
+            let h = g.home(res);
+            g.st(inst.MemSize.X, cg.xr(0), cg.SP, h)?;
+            return g.st(inst.MemSize.X, cg.xr(1), cg.SP, h + 8);
+        }
+        abi.Ret.Q0 => {
+            match g.vty(res) {
+                abi.Ty.Vec(vt) => { return g.def_vec(res, cg.vr(0), vt); }
+                _ => { return Result.Err(cg.bad("vector call result")); }
+            }
+        }
+    }
+}
+
+// ---- instruction dispatch ----
+
+fn panic_kind(op: u16) -> u8 {
+    if op == tk.IR_T_PANIC_DOT_BOUNDS { return cg.PK_BOUNDS; }
+    if op == tk.IR_T_PANIC_DOT_OVERFLOW { return cg.PK_OVERFLOW; }
+    if op == tk.IR_T_PANIC_DOT_DIV_BY_ZERO { return cg.PK_DIV_BY_ZERO; }
+    if op == tk.IR_T_PANIC_DOT_ASSERT { return cg.PK_ASSERT; }
+    if op == tk.IR_T_PANIC_DOT_OUT_OF_MEMORY { return cg.PK_OUT_OF_MEMORY; }
+    if op == tk.IR_T_PANIC_DOT_STACK_OVERFLOW { return cg.PK_STACK_OVERFLOW; }
+    if op == tk.IR_T_PANIC_DOT_UNWRAP { return cg.PK_UNWRAP; }
+    if op == tk.IR_T_PANIC_DOT_UNSUPPORTED_CPU { return cg.PK_UNSUPPORTED_CPU; }
+    if op == tk.IR_T_PANIC_DOT_DEADLOCK { return cg.PK_DEADLOCK; }
+    if op == tk.IR_T_PANIC_DOT_CONTRACT { return cg.PK_CONTRACT; }
+    return cg.NOREG;
+}
+
+fn is_scalar_cast(op: u16) -> bool {
+    return op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_SAT || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_TRY;
+}
+
+fn is_vec_cast(op: u16) -> bool {
+    return op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND || op == tk.IR_T_VEC_DOT_CAST_DOT_TRY;
+}
+
+fn is_vec_op(op: u16) -> bool {
+    return (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR) || (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR);
+}
+
+fn inst_call(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let a = g.args(i);
+    let o0 = g.arg(a, 0)?;
+    if o0.kind != model.O_FUNC { return Result.Err(cg.bad("call callee")); }
+    let gf = o0.id as usize;
+    if gf >= g.m.fns() { return Result.Err(cg.bad("callee out of range")); }
+    let sym = g.cx.func_sym(o0.id)?;
+    let mut params = vec.Vec::<u32>.new();
+    params.extend_from_slice(g.m.fn_params.row(gf));
+    return call(g, sym, o0, true, params.as_slice(), g.ins_ty(i), a.rest(1), g.ins_res(i));
+}
+
+fn inst_call_ind(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let a = g.args(i);
+    let o0 = g.arg(a, 0)?;
+    let ret_tid = g.ins_ty(i);
+    let res = g.ins_res(i);
+    if o0.kind == model.O_FUNC {
+        let gf = o0.id as usize;
+        if gf >= g.m.fns() { return Result.Err(cg.bad("callee out of range")); }
+        let sym = g.cx.func_sym(o0.id)?;
+        let mut params = vec.Vec::<u32>.new();
+        params.extend_from_slice(g.m.fn_params.row(gf));
+        return call_env(g, sym, o0, true, params.as_slice(), ret_tid, a.rest(1), res);
+    }
+    if o0.kind != model.O_VALUE { return Result.Err(cg.bad("value operand expected")); }
+    let ft = g.val_tid(o0.id);
+    if ft == cg.NONE || (ft as usize) >= g.m.types.len() || g.m.types.tag_of(ft) != types.TK_FN {
+        return Result.Err(cg.bad("call.ind of a non-fn value"));
+    }
+    let np = g.m.types.a_of(ft) as usize;
+    let xs = g.m.types.x(ft);
+    if np > xs.len() { return Result.Err(cg.bad("call.ind of a non-fn value")); }
+    let mut params = vec.Vec::<u32>.with_capacity(np);
+    params.extend_from_slice(&xs[0..np]);
+    return call_env(g, cg.NONE, o0, false, params.as_slice(), ret_tid, a.rest(1), res);
+}
+
+fn inst_emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
+    let op = g.op(i);
+    let pk = panic_kind(op);
+    if pk != cg.NOREG {
+        let l = g.trap(pk, g.site(i));
+        return cg.ck(g.a.b(l));
+    }
+    if op == tk.IR_T_KW_CALL { return inst_call(g, i); }
+    if op == tk.IR_T_CALL_DOT_IND { return inst_call_ind(g, i); }
+    if op == tk.IR_T_INTR { return Result.Err(cg.not_built("intrin.op")); }
+    if is_scalar_cast(op) { return Result.Err(cg.not_built("cast.scalar")); }
+    if is_vec_cast(op) { return Result.Err(cg.not_built("simd.vec_cast")); }
+    if is_vec_op(op) { return Result.Err(cg.not_built("simd.vec_op")); }
+    return Result.Err(cg.not_built("isel.inst"));
+}
