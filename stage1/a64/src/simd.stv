@@ -306,7 +306,7 @@ fn emit_copysign(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if args.n != 2u32 { return Result.Err(cg.bad("copysign arity")); }
     let res = g.ins_res(i);
     let vt = vec_ty(g.vty(res))?;
-    if !vt.is_float() { return Result.Err(cg.bad("copysign requires float vector")); }
+    require_float_arith(vt)?;
     let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
     let vb = g.use_vec(g.arg(args, 1u32)?, vt)?;
     let tm = g.tmp_f()?;

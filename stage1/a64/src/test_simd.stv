@@ -225,33 +225,30 @@ test fn float_un_bin_fma_and_copysign() {
         "type t1 vec t0 4",
         "type t2 float 64",
         "type t3 vec t2 2",
-        "type t4 float 16",
-        "type t5 vec t4 8",
-        "fn @0 a.f(t1, t1, t1, t3, t3, t5, t5) -> t1 {",
-        "b0(%0: t1, %1: t1, %2: t1, %3: t3, %4: t3, %5: t5, %6: t5):",
-        "  %7 = vec.abs t1 %0",
-        "  %8 = vec.neg t1 %7",
-        "  %9 = vec.sqrt t1 %8",
-        "  %10 = vec.floor t1 %9",
-        "  %11 = vec.ceil t1 %10",
-        "  %12 = vec.round t1 %11",
-        "  %13 = vec.trunc t1 %12",
-        "  %14 = vec.add t1 %13 %1",
-        "  %15 = vec.sub t1 %14 %1",
-        "  %16 = vec.mul t1 %15 %1",
-        "  %17 = vec.div t1 %16 %1",
-        "  %18 = vec.min t1 %17 %1",
-        "  %19 = vec.max t1 %18 %1",
-        "  %20 = vec.min_num t1 %19 %1",
-        "  %21 = vec.max_num t1 %20 %1",
-        "  %22 = vec.min_x86 t1 %21 %1",
-        "  %23 = vec.max_x86 t1 %22 %1",
-        "  %24 = vec.copysign t1 %23 %1",
-        "  %25 = vec.fma t1 %24 %1 %2",
-        "  %26 = vec.add t3 %3 %4",
-        "  %27 = vec.copysign t3 %26 %4",
-        "  %28 = vec.copysign t5 %5 %6",
-        "  ret %25",
+        "fn @0 a.f(t1, t1, t1, t3, t3) -> t1 {",
+        "b0(%0: t1, %1: t1, %2: t1, %3: t3, %4: t3):",
+        "  %5 = vec.abs t1 %0",
+        "  %6 = vec.neg t1 %5",
+        "  %7 = vec.sqrt t1 %6",
+        "  %8 = vec.floor t1 %7",
+        "  %9 = vec.ceil t1 %8",
+        "  %10 = vec.round t1 %9",
+        "  %11 = vec.trunc t1 %10",
+        "  %12 = vec.add t1 %11 %1",
+        "  %13 = vec.sub t1 %12 %1",
+        "  %14 = vec.mul t1 %13 %1",
+        "  %15 = vec.div t1 %14 %1",
+        "  %16 = vec.min t1 %15 %1",
+        "  %17 = vec.max t1 %16 %1",
+        "  %18 = vec.min_num t1 %17 %1",
+        "  %19 = vec.max_num t1 %18 %1",
+        "  %20 = vec.min_x86 t1 %19 %1",
+        "  %21 = vec.max_x86 t1 %20 %1",
+        "  %22 = vec.copysign t1 %21 %1",
+        "  %23 = vec.fma t1 %22 %1 %2",
+        "  %24 = vec.add t3 %3 %4",
+        "  %25 = vec.copysign t3 %24 %4",
+        "  ret %23",
         "}",
     ];
     let r_dbg = emit_verified(&lines, false);
@@ -260,6 +257,19 @@ test fn float_un_bin_fma_and_copysign() {
     let r_rel = emit_verified(&lines, true);
     debug.assert(r_rel.ok, "float ops release ok");
     debug.assert(r_rel.words.len() < r_dbg.words.len(), "release register caching emits fewer words");
+
+    // Verify half-float vector copysign is refused consistently with stage0.
+    let f16_copysign = [
+        "type t0 float 16",
+        "type t1 vec t0 8",
+        "fn @0 a.f16cs(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.copysign t1 %0 %1",
+        "  ret %2",
+        "}",
+    ];
+    let r_f16 = emit_verified(&f16_copysign, false);
+    debug.assert(!r_f16.ok, "f16 vector copysign refused");
 
     // Verify FMA emits exact `fmla` encoding in release.
     let fma_only = [

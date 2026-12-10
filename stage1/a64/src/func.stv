@@ -792,10 +792,7 @@ fn par_moves(g: &mut cg.Cg, ms: &mut vec.Vec<PMove>) -> Result<(), cg.Fault> {
             }
         }
         if ready < n {
-            let mv = ms.as_slice()[ready];
-            let last = n - 1;
-            ms.as_mut_slice()[ready] = ms.as_slice()[last];
-            let _ = ms.pop();
+            let mv = ms.swap_remove(ready);
             emit_move(g, mv.dst, mv.src, mv.ty)?;
             continue;
         }
