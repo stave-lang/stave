@@ -340,7 +340,7 @@ fn lower_in_pool(
     let any_requires =
         tc.bodies.iter().any(|b| b.contracts.as_deref().is_some_and(|c| !c.checked_requires().is_empty()));
 
-    let mut jobs: Vec<Job> = match roots {
+    let jobs: Vec<Job> = match roots {
         Roots::Mode(mode) => {
             let (rmode, test) = match mode {
                 Mode::Debug => (RootMode::Debug, false),
@@ -438,7 +438,8 @@ fn lower_in_pool(
             base_table.take().expect("base table")
         };
         let mut jobs = initial_jobs.clone();
-        let mut cache: FxHashMap<Job, usize> = jobs.iter().cloned().enumerate().map(|(i, j)| (j, i)).collect();
+        let mut cache: FxHashMap<Job, usize> =
+            jobs.iter().cloned().enumerate().map(|(i, j)| (j, i)).collect();
         // the job that first requested each job (roots: none)
         let mut parent: Vec<Option<usize>> = vec![None; jobs.len()];
         let mut outs: Vec<Option<JobOut>> = Vec::new();
@@ -528,7 +529,8 @@ fn lower_in_pool(
             continue;
         }
         let t1 = Instant::now();
-        let m = assemble(prog, sigs, &mut table, &jobs, &cache, outs, &statics_list, &inherited, &glue_features);
+        let m =
+            assemble(prog, sigs, &mut table, &jobs, &cache, outs, &statics_list, &inherited, &glue_features);
         tm.assemble = t1.elapsed();
         tm.n_funcs = m.as_ref().map_or(0, |m| m.0.funcs.len());
         let r = m.and_then(|(mut module, order, site_pos)| {

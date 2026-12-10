@@ -159,7 +159,7 @@ fn start(f: fn()) -> usize {
         let stack_base = unsafe("th is the record above") (*th).stack_base;
         let stack_size = unsafe("th is the record above") (*th).stack_size;
         let ptp = unsafe("th is the record above; only join reads pt after start returns") &mut (*th).pt as *mut usize;
-        if !unsafe("[stack_base, +stack_size) is the guarded stack; th lives until join") pthread.spawn(stack_base, stack_size, th as usize, ptp) {
+        if !unsafe("[stack_base, +stack_size) is the guarded stack; th lives until join") pthread.create(stack_base, stack_size, th as usize, ptp) {
             unsafe("the thread was not created: nothing else uses the mapping") { release_record(th); }
             cannot_create();
         }

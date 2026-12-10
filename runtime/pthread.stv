@@ -90,7 +90,7 @@ fn init_locked(p: *mut PthreadState) -> bool {
 // Starts a pthread running `runtime.thread.entry(arg)` on `[stack_base, stack_base + stack_size)`
 // and stores its `pthread_t` into `*pt_out`. Returns `false` on any setup or creation failure.
 pub unsafe("[stack_base, stack_base + stack_size) is a valid guarded stack >= MIN_STACK; arg outlives the spawned thread; pt_out is writable")
-fn spawn(stack_base: usize, stack_size: usize, arg: usize, pt_out: *mut usize) -> bool {
+fn create(stack_base: usize, stack_size: usize, arg: usize, pt_out: *mut usize) -> bool {
     if !dl.SUPPORTED || unsafe("link_dynamic has no precondition") link_dynamic() == 0 {
         return false;
     }
@@ -134,16 +134,16 @@ fn spawn(stack_base: usize, stack_size: usize, arg: usize, pt_out: *mut usize) -
     return true;
 }
 
-// Joins a pthread created by `spawn` and returns the C `pthread_join` status (0 on success).
-pub unsafe("pt came from spawn and has not been joined yet")
+// Joins a pthread created by `create` and returns the C `pthread_join` status (0 on success).
+pub unsafe("pt came from create and has not been joined yet")
 fn join(pt: usize) -> i32 {
     if pt == 0 {
         return 0;
     }
-    let p = unsafe("PTHREAD is static; join_fn was stored before spawn returned") &mut PTHREAD as *mut PthreadState;
-    let f_join = unsafe("spawn resolved join_fn before succeeding") (*p).join_fn;
+    let p = unsafe("PTHREAD is static; join_fn was stored before create returned") &mut PTHREAD as *mut PthreadState;
+    let f_join = unsafe("create resolved join_fn before succeeding") (*p).join_fn;
     if f_join == 0 {
         return -1;
     }
-    return (unsafe("pt is a joinable pthread_t started by spawn") ccall2(f_join, pt, 0)) as% i32;
+    return (unsafe("pt is a joinable pthread_t started by create") ccall2(f_join, pt, 0)) as% i32;
 }

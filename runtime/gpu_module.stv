@@ -142,7 +142,10 @@ fn prune_dead_ctxs_locked() {
                 if i != last {
                     let dst = (CACHE.entries + i * esz) as *mut ModEntry;
                     let src = (CACHE.entries + last * esz) as *const ModEntry;
-                    dst.write(*src);
+                    (*dst).ctx_id = (*src).ctx_id;
+                    (*dst).k_idx = (*src).k_idx;
+                    (*dst).cu_mod = (*src).cu_mod;
+                    (*dst).cu_func = (*src).cu_func;
                 }
                 CACHE.len = last;
             } else {
