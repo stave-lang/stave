@@ -1,0 +1,131 @@
+// Lang-item decl lookup for `std.gpu` built-in types. Stays inert (`present() == false`) when
+// `std.gpu` is absent from the built-in module set so existing CPU builds do not change.
+import decls;
+import intern;
+import modules;
+import ir.types;
+import std.idx;
+import std.mem;
+
+const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+
+pub const WIT_NONE: u8 = 0;
+pub const WIT_1D: u8 = 1;
+pub const WIT_2D: u8 = 2;
+
+pub const PK_WITNESS: u8 = 0;
+pub const PK_IN: u8 = 1;
+pub const PK_OUT: u8 = 2;
+pub const PK_ATOMIC_OUT: u8 = 3;
+pub const PK_VALUE: u8 = 4;
+pub const PK_BAD: u8 = 5;
+
+pub struct GpuTypes {
+    pub gpu_mod: u32,
+    pub thread1: u32,
+    pub thread2: u32,
+    pub in_ty: u32,
+    pub out_ty: u32,
+    pub atomic_out: u32,
+    pub buf: u32,
+    pub launch: u32,
+    pub grid1: u32,
+    pub grid2: u32,
+    pub tile: u32,
+    pub tile2: u32,
+    pub shared: u32,
+    pub warp_mask: u32,
+}
+
+fn find_type(m: u32, ds: &decls.Decls, nm: &intern.Interned, name: &str) -> u32 {
+    let d = item_in_mod(m, ds, nm, name);
+    if d == NONE { return NONE; }
+    let k = ds.kind.as_slice()[d as usize];
+    if k != decls.DK_STRUCT && k != decls.DK_ENUM { return NONE; }
+    return d;
+}
+
+pub fn item_in_mod(m: u32, ds: &decls.Decls, nm: &intern.Interned, name: &str) -> u32 {
+    if m == NONE { return NONE; }
+    let s = modules.lookup(&nm.tab, mem.str_bytes(name));
+    if s == NONE { return NONE; }
+    let d = ds.module_item(m, s);
+    if d == NONE || (d as usize) >= ds.decls() { return NONE; }
+    return d;
+}
+
+pub fn empty() -> GpuTypes {
+    return GpuTypes.{
+        gpu_mod: NONE,
+        thread1: NONE,
+        thread2: NONE,
+        in_ty: NONE,
+        out_ty: NONE,
+        atomic_out: NONE,
+        buf: NONE,
+        launch: NONE,
+        grid1: NONE,
+        grid2: NONE,
+        tile: NONE,
+        tile2: NONE,
+        shared: NONE,
+        warp_mask: NONE,
+    };
+}
+
+// Resolves all `std.gpu` lang-item decls inside `gpu_mod` (`NONE` yields an inert table).
+pub fn from_mod(gpu_mod: u32, ds: &decls.Decls, nm: &intern.Interned) -> GpuTypes {
+    if gpu_mod == NONE { return empty(); }
+    return GpuTypes.{
+        gpu_mod: gpu_mod,
+        thread1: find_type(gpu_mod, ds, nm, "Thread1"),
+        thread2: find_type(gpu_mod, ds, nm, "Thread2"),
+        in_ty: find_type(gpu_mod, ds, nm, "In"),
+        out_ty: find_type(gpu_mod, ds, nm, "Out"),
+        atomic_out: find_type(gpu_mod, ds, nm, "AtomicOut"),
+        buf: find_type(gpu_mod, ds, nm, "Buf"),
+        launch: find_type(gpu_mod, ds, nm, "Launch"),
+        grid1: find_type(gpu_mod, ds, nm, "Grid1"),
+        grid2: find_type(gpu_mod, ds, nm, "Grid2"),
+        tile: find_type(gpu_mod, ds, nm, "Tile"),
+        tile2: find_type(gpu_mod, ds, nm, "Tile2"),
+        shared: find_type(gpu_mod, ds, nm, "Shared"),
+        warp_mask: find_type(gpu_mod, ds, nm, "WarpMask"),
+    };
+}
+
+impl GpuTypes {
+    pub fn present(&self) -> bool {
+        return self.gpu_mod != NONE;
+    }
+
+    pub fn is_mod_decl(&self, ds: &decls.Decls, d: u32) -> bool {
+        if self.gpu_mod == NONE || d == NONE || (d as usize) >= ds.decls() { return false; }
+        return ds.module.as_slice()[d as usize] == self.gpu_mod;
+    }
+
+    pub fn witness_kind(&self, tab: &types.Table, ty: u32) -> u8 {
+        if self.gpu_mod == NONE || ty == NONE || ty == ERR || (ty as usize) >= tab.len() { return WIT_NONE; }
+        if tab.tag_of(ty) != types.TK_ADT { return WIT_NONE; }
+        let d = tab.a_of(ty);
+        if self.thread1 != NONE && d == self.thread1 { return WIT_1D; }
+        if self.thread2 != NONE && d == self.thread2 { return WIT_2D; }
+        return WIT_NONE;
+    }
+
+    // Classifies a non-witness kernel parameter (`j >= 1`): allowed buffer spaces map to `PK_IN` /
+    // `PK_OUT` / `PK_ATOMIC_OUT`; any other `std.gpu` ADT maps to `PK_BAD` (`E1108` `param`); any
+    // other type maps to `PK_VALUE` so `Flat` checks run on it (`E1407`).
+    pub fn param_kind(&self, ds: &decls.Decls, tab: &types.Table, ty: u32) -> u8 {
+        if ty == NONE || ty == ERR || (ty as usize) >= tab.len() { return PK_BAD; }
+        if tab.tag_of(ty) == types.TK_ADT {
+            let d = tab.a_of(ty);
+            if self.in_ty != NONE && d == self.in_ty { return PK_IN; }
+            if self.out_ty != NONE && d == self.out_ty { return PK_OUT; }
+            if self.atomic_out != NONE && d == self.atomic_out { return PK_ATOMIC_OUT; }
+            if self.is_mod_decl(ds, d) { return PK_BAD; }
+        }
+        return PK_VALUE;
+    }
+}

@@ -25,6 +25,7 @@ import depth_walk;
 import files;
 import generated.node_kinds;
 import generated.terminals;
+import gpu_sig;
 import intern;
 import items;
 import layout;
@@ -272,6 +273,13 @@ pub const D_E1404: u16 = 1404;
 pub const D_E0904_CYCLE: u16 = 904;
 // E0904 case `total`: `a`, `b` as for a cycle, the sum's two words after the pairs.
 pub const D_E0904_TOTAL: u16 = 0x8000 | 904;
+// E1108 kernel signature cases (`a` is the kernel decl id; `ty` is the offending type when present).
+pub const D_E1108_BASE: u16 = 1108;
+pub const D_E1108_NONE: u16 = 0x8000 | 1108;
+pub const D_E1108_RET: u16 = 0x4000 | 1108;
+pub const D_E1108_NEEDS: u16 = 0x2000 | 1108;
+pub const D_E1108_GENERIC: u16 = 0x1000 | 1108;
+pub const D_E1108_PARAM: u16 = 0x0800 | 1108;
 
 // E0709 `what`: the kinds of fn that may not declare `needs`.
 pub const W_MAIN: u32 = 0;
@@ -449,6 +457,7 @@ pub struct Sigs {
     // (`depth_walk.AT_*`)
     pub dwalk: depth_walk.Walk,
     pub dwalk_at: u8,
+    pub gpu: gpu_sig.KernelSig,
 }
 
 pub const DROP_UNKNOWN: u8 = 0;
@@ -2178,6 +2187,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
                 sg.cx.rep.copy_row(&carry, k);
             }
             data_total(&mut sg, fl, md, ds, t, cut);
+            gpu_sig_check(&mut sg, fl, md, ds, nm, t, cut, tree);
             return sg;
         }
         let n0 = sg.cx.rep.len();
@@ -2191,6 +2201,20 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         }
         lay = mem.replace(&mut sg.cx.lay, consteval.Lay.new());
         if decided == 0 { lay.fail_pending(); }
+    }
+}
+
+// Populates `sg.gpu` (`KernelSig`) and appends `E1108` rows once signatures have settled.
+fn gpu_sig_check(sg: &mut Sigs, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+    let gpu_mod = builtin_module(fl, md, mem.str_bytes("std.gpu"));
+    let (ks, rows) = gpu_sig.check(gpu_mod, ds, md, nm, t, cut, tree, &sg.cx.tab, sg.cx.ty.as_slice(), sg.cx.gens.lo.as_slice(), sg.feats.as_slice(), &sg.params);
+    sg.gpu = ks;
+    for k in 0..rows.kind.len() {
+        let rk = rows.kind.as_slice()[k];
+        let code = if rk == gpu_sig.DC_NONE then D_E1108_NONE else if rk == gpu_sig.DC_RETURN then D_E1108_RET else if rk == gpu_sig.DC_NEEDS then D_E1108_NEEDS else if rk == gpu_sig.DC_GENERIC then D_E1108_GENERIC else if rk == gpu_sig.DC_PARAM then D_E1108_PARAM else D_E1108_BASE;
+        let decl_id = rows.decl.as_slice()[k];
+        let sc = scope_of(&sg.cx, ds, decl_id, NONE);
+        sg.rows.add(code, rows.item.as_slice()[k], rows.lo.as_slice()[k], rows.hi.as_slice()[k], decl_id, NONE, rows.ty.as_slice()[k], sc);
     }
 }
 
@@ -2543,6 +2567,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         const_drop: vec.Vec::<u8>.new(),
         dwalk: depth_walk.new_walk(),
         dwalk_at: depth_walk.AT_NONE,
+        gpu: gpu_sig.KernelSig.empty(),
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new() },
     };
     let mut lw = Lw.new();

@@ -197,15 +197,24 @@ fn unmarked(g: &callgraph.Graph, ds: &decls.Decls, v: u32, glue: bool) -> bool {
     return g.kind.as_slice()[v as usize] == callgraph.NK_FN && !is_rec(g, ds, v) && !(glue && g.lib.as_slice()[v as usize]);
 }
 
+fn scc_skipped(ms: &[u32], skip: &[bool]) -> bool {
+    if skip.len() == 0 { return false; }
+    for j in 0..ms.len() {
+        let v = ms[j] as usize;
+        if v < skip.len() && skip[v] { return true; }
+    }
+    return false;
+}
+
 // What a graph `check` words nothing for (`whole` false) leaves the effect pass: each cycle it
 // has is a cycle of stage0's (it lacks calls, it adds none), its component maybe larger there.
 // `FX_STOP` when stage0 surely reports one (`surely_error`), else `FX_UNDECIDED` when one needs a
 // marker (`needs_marker`), else `FX_REPORT`.
-fn partial_fx(g: &callgraph.Graph, ds: &decls.Decls, cx: &Cx) -> u8 {
+fn partial_fx(g: &callgraph.Graph, ds: &decls.Decls, cx: &Cx, skip: &[bool]) -> u8 {
     let count = cx.m_lo.len() - 1;
     let mut fx = FX_REPORT;
     for c in 0..count {
-        if !cx.cyclic(g, c) { continue; }
+        if !cx.cyclic(g, c) || scc_skipped(cx.members(c), skip) { continue; }
         if surely_error(g, ds, cx.members(c)) { return FX_STOP; }
         if needs_marker(g, ds, cx.members(c)) { fx = FX_UNDECIDED; }
     }
@@ -418,13 +427,19 @@ pub const LONE_REFUSAL: &str = "a `rec fn` stage0 may warn is on no call cycle, 
 // may print is not (it depends on what the graph does not know). Either way the run's
 // diagnostics may be short of stage0's.
 pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens) -> (u8, bool, bool) {
+    let empty = vec.Vec::<bool>.new();
+    return check_all_except(d, g, sg, ds, md, nm, lx, set, t, empty.as_slice());
+}
+
+// `check_all` excluding SCCs whose members belong to `skip` (device code checked separately).
+pub fn check_all_except(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, skip: &[bool]) -> (u8, bool, bool) {
     let nms = Names.{ sg: sg, ds: ds, md: md, nm: nm, lx: lx, set: set, t: t };
     if !g.whole && (g.unresolved || g.capped) { return (FX_REPORT, false, false); }
     let n = g.nodes();
     let cx = context(g);
     if !g.whole {
-        let fx = partial_fx(g, ds, &cx);
-        let lone_short = lone_recs(d, g, &cx, &nms);
+        let fx = partial_fx(g, ds, &cx, skip);
+        let lone_short = lone_recs(d, g, &cx, &nms, skip);
         return (fx, fx != FX_REPORT, lone_short);
     }
     let count = cx.m_lo.len() - 1;
@@ -436,7 +451,7 @@ pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &d
     let mut undecided = false;
     let mut short = false;
     for c in 0..count {
-        if !cx.cyclic(g, c) { continue; }
+        if !cx.cyclic(g, c) || scc_skipped(cx.members(c), skip) { continue; }
         if !cx.decided(c) {
             msg.stat.as_mut_slice()[c] = M_UNKNOWN;
             if surely_error(g, ds, cx.members(c)) {
@@ -474,7 +489,7 @@ pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &d
         if !search.contains(said_sorted.as_slice(), search.pair(msg.code.as_slice()[c] as u32, msg.prim.as_slice()[c])) { short = true; }
     }
     let fx = if stop then FX_STOP else if undecided then FX_UNDECIDED else FX_REPORT;
-    let lone_short = lone_recs(d, g, &cx, &nms);
+    let lone_short = lone_recs(d, g, &cx, &nms, skip);
     return (fx, short, lone_short);
 }
 
@@ -488,7 +503,7 @@ pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &d
 // an edge reaches it: with none here, it gets no E1411, and true where an edge may lack, as for a
 // generic one (`unplaced`, or not whole with an open node), or a body stage0 may walk takes its
 // value (`err_unsure`).
-fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names) -> bool {
+fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names, skip: &[bool]) -> bool {
     let ds = nms.ds;
     let n = g.nodes();
     let nd = ds.decls();
@@ -514,6 +529,7 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names) -> b
     }
     let mut any_open = false;
     for i in 0..n {
+        if skip.len() == n && skip[i] { continue; }
         any_open = any_open || g.open.as_slice()[i];
     }
     if g.unplaced || (!g.whole && any_open) {

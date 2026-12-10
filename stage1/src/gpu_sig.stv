@@ -1,0 +1,254 @@
+// Kernel signature table (`KernelSig`) and `E1108` signature validation.
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import gpu_types;
+import intern;
+import items;
+import lex;
+import modules;
+import ir.types;
+import prims.ragged;
+import std.idx;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+
+const K_GENERICS: u8 = node_kinds.KIND_GENERICS;
+const K_NEEDS: u8 = node_kinds.KIND_NEEDS;
+const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
+const K_PARAM: u8 = node_kinds.KIND_PARAM;
+const K_RET_CLAUSE: u8 = node_kinds.KIND_RET_CLAUSE;
+const K_TYPE: u8 = node_kinds.KIND_TYPE;
+
+pub const DC_BASE: u8 = 0;
+pub const DC_NONE: u8 = 1;
+pub const DC_RETURN: u8 = 2;
+pub const DC_NEEDS: u8 = 3;
+pub const DC_GENERIC: u8 = 4;
+pub const DC_PARAM: u8 = 5;
+
+pub struct KernelSig {
+    pub gt: gpu_types.GpuTypes,
+    pub is_kernel: vec.Vec<bool>,
+    pub witness_kind: vec.Vec<u8>,
+    pub sig_ok: vec.Vec<bool>,
+    pub param_kinds: ragged.Ragged<u8>,
+}
+
+pub struct DiagRows {
+    pub kind: vec.Vec<u8>,
+    pub item: vec.Vec<u32>,
+    pub lo: vec.Vec<u32>,
+    pub hi: vec.Vec<u32>,
+    pub decl: vec.Vec<u32>,
+    pub ty: vec.Vec<u32>,
+}
+
+impl KernelSig {
+    pub fn empty() -> KernelSig {
+        return KernelSig.{
+            gt: gpu_types.empty(),
+            is_kernel: vec.Vec::<bool>.new(),
+            witness_kind: vec.Vec::<u8>.new(),
+            sig_ok: vec.Vec::<bool>.new(),
+            param_kinds: ragged.Ragged::<u8>.new(),
+        };
+    }
+
+    pub fn param_row(&self, d: u32) -> &[u8] from self {
+        return self.param_kinds.row(d as usize);
+    }
+}
+
+impl DiagRows {
+    fn new() -> DiagRows {
+        return DiagRows.{
+            kind: vec.Vec::<u8>.new(),
+            item: vec.Vec::<u32>.new(),
+            lo: vec.Vec::<u32>.new(),
+            hi: vec.Vec::<u32>.new(),
+            decl: vec.Vec::<u32>.new(),
+            ty: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn push(&mut self, kind: u8, item: u32, lo: u32, hi: u32, decl: u32, ty: u32) {
+        self.kind.push(kind);
+        self.item.push(item);
+        self.lo.push(lo);
+        self.hi.push(hi);
+        self.decl.push(decl);
+        self.ty.push(ty);
+    }
+}
+
+fn node_span(tree: &ast.Ast, r: u32) -> (u32, u32) {
+    let lo = tree.tok.as_slice()[r as usize];
+    let te = tree.tok_end.as_slice()[r as usize];
+    return (lo, if te > lo then te - 1 else lo);
+}
+
+fn opt_span(tree: &ast.Ast, r: u32, fb_lo: u32, fb_hi: u32) -> (u32, u32) {
+    if r != NONE { return node_span(tree, r); }
+    return (fb_lo, fb_hi);
+}
+
+fn empty_params_span(tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, gn: u32, g: usize, nt: u32) -> (u32, u32) {
+    let start = if gn != NONE then tree.tok_end.as_slice()[gn as usize] else nt + 1;
+    let stop = tree.tok_end.as_slice()[g];
+    let mut p = start;
+    while p < stop && (p as usize) < t.kind.len() {
+        let k = consteval.tk(t, p);
+        if k == terminals.T_L_BRACE || k == terminals.T_SEMI { break; }
+        if k == terminals.T_L_PAREN {
+            let mate = if (p as usize) < cut.mate.len() then cut.mate.as_slice()[p as usize] else NONE;
+            if mate != NONE { return (p, mate); }
+            return (p, p);
+        }
+        p = p + 1;
+    }
+    return (nt, nt);
+}
+
+fn is_unit(tab: &types.Table, ty: u32) -> bool {
+    if ty == NONE || ty == ERR || (ty as usize) >= tab.len() { return false; }
+    return tab.tag_of(ty) == types.TK_TUPLE && tab.x(ty).len() == 0;
+}
+
+// Populates `KernelSig` for all decls and collects `E1108` rows when `std.gpu` is present.
+pub fn check(
+    gpu_mod: u32,
+    ds: &decls.Decls,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    t: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    tab: &types.Table,
+    decl_ty: &[u32],
+    gens_lo: &[u32],
+    feats: &[u64],
+    params: &ragged.Ragged<u32>,
+) -> (KernelSig, DiagRows) {
+    let gt = gpu_types.from_mod(gpu_mod, ds, nm);
+    let nd = ds.decls();
+    let mut ks = KernelSig.{
+        gt: gt,
+        is_kernel: vec.Vec::<bool>.with_capacity(nd),
+        witness_kind: vec.Vec::<u8>.with_capacity(nd),
+        sig_ok: vec.Vec::<bool>.with_capacity(nd),
+        param_kinds: ragged.Ragged::<u8>.new(),
+    };
+    let mut rows = DiagRows.new();
+    let empty_u8 = vec.Vec::<u8>.new();
+    let mut pnodes = vec.Vec::<u32>.new();
+    let mut pks = vec.Vec::<u8>.new();
+    for d in 0..nd {
+        let is_k = (ds.flags.as_slice()[d] & decls.F_KERNEL) != 0;
+        ks.is_kernel.push(is_k);
+        if !is_k || !ks.gt.present() {
+            ks.witness_kind.push(gpu_types.WIT_NONE);
+            ks.sig_ok.push(false);
+            ks.param_kinds.push_row(empty_u8.as_slice());
+            continue;
+        }
+        let it = ds.item.as_slice()[d];
+        let g_rel = ds.node.as_slice()[d];
+        let has_ast = it != NONE && g_rel != NONE && tree.ok(it as usize);
+        let base = if has_ast then tree.item_node.as_slice()[it as usize] as usize else 0;
+        let g = if has_ast then base + g_rel as usize else 0;
+        let nt = if has_ast then decls.name_tok(ds, md, t, d as% u32) else NONE;
+        let can_diag = has_ast && nt != NONE;
+
+        let mut ok = true;
+        let gn = if has_ast then consteval.child(tree, base, g, K_GENERICS) else NONE;
+        let has_gen = (d + 1 < gens_lo.len() && gens_lo[d] < gens_lo[d + 1]) || gn != NONE;
+        if has_gen {
+            ok = false;
+            if can_diag {
+                let (lo, hi) = opt_span(tree, gn, nt, nt);
+                rows.push(DC_GENERIC, it, lo, hi, d as% u32, ERR);
+            }
+        }
+
+        let nd_node = if has_ast then consteval.child(tree, base, g, K_NEEDS) else NONE;
+        let has_needs = nd_node != NONE || (d < feats.len() && feats[d] != 0);
+        if has_needs {
+            ok = false;
+            if can_diag {
+                let (lo, hi) = opt_span(tree, nd_node, nt, nt);
+                rows.push(DC_NEEDS, it, lo, hi, d as% u32, ERR);
+            }
+        }
+
+        let ret = if d < decl_ty.len() then decl_ty[d] else ERR;
+        let rc = if has_ast then consteval.child(tree, base, g, K_RET_CLAUSE) else NONE;
+        let ret_n = if rc != NONE then consteval.child(tree, base, rc as usize, K_TYPE) else NONE;
+        if ret == ERR || !is_unit(tab, ret) {
+            ok = false;
+            if ret != ERR && can_diag {
+                let (lo, hi) = if ret_n != NONE then node_span(tree, ret_n) else opt_span(tree, rc, nt, nt);
+                rows.push(DC_RETURN, it, lo, hi, d as% u32, ret);
+            }
+        }
+
+        pnodes.clear();
+        if has_ast {
+            let pn = consteval.child(tree, base, g, K_PARAMS);
+            if pn != NONE {
+                let ch = tree.kids.row(pn as usize);
+                for j in 0..ch.len() {
+                    let c = base + ch[j] as usize;
+                    if consteval.kind(tree, c) == K_PARAM { pnodes.push(c as% u32); }
+                }
+            }
+        }
+
+        pks.clear();
+        let ptys = params.row(d);
+        let mut wk = gpu_types.WIT_NONE;
+        if ptys.len() == 0 {
+            ok = false;
+            if can_diag {
+                let (lo, hi) = empty_params_span(tree, t, cut, gn, g, nt);
+                rows.push(DC_NONE, it, lo, hi, d as% u32, ERR);
+            }
+        } else {
+            let p0 = ptys[0];
+            wk = ks.gt.witness_kind(tab, p0);
+            if wk == gpu_types.WIT_NONE {
+                ok = false;
+                pks.push(gpu_types.PK_BAD);
+                if p0 != ERR && can_diag {
+                    let p0_node = if pnodes.len() > 0 then pnodes.as_slice()[0] else NONE;
+                    let (lo, hi) = opt_span(tree, p0_node, nt, nt);
+                    rows.push(DC_BASE, it, lo, hi, d as% u32, ERR);
+                }
+            } else {
+                pks.push(gpu_types.PK_WITNESS);
+            }
+            for j in 1..ptys.len() {
+                let pt = ptys[j];
+                let pk = ks.gt.param_kind(ds, tab, pt);
+                pks.push(pk);
+                if pk == gpu_types.PK_BAD {
+                    ok = false;
+                    if pt != ERR && can_diag {
+                        let pn_j = if j < pnodes.len() then pnodes.as_slice()[j] else NONE;
+                        let tn_j = if pn_j != NONE then consteval.child(tree, base, pn_j as usize, K_TYPE) else NONE;
+                        let (lo, hi) = if tn_j != NONE then node_span(tree, tn_j) else opt_span(tree, pn_j, nt, nt);
+                        rows.push(DC_PARAM, it, lo, hi, d as% u32, pt);
+                    }
+                }
+            }
+        }
+        ks.witness_kind.push(wk);
+        ks.sig_ok.push(ok);
+        ks.param_kinds.push_row(pks.as_slice());
+    }
+    return (ks, rows);
+}

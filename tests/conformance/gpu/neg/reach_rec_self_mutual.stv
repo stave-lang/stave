@@ -1,0 +1,32 @@
+//~ CHECK-ONLY
+// E1102: direct, mutual, and `rec fn` recursion in device code (no E1402 on device cycles).
+import std.gpu;
+
+fn ping(n: i32) -> i32 {
+    if n == 0 { return 0; }
+    return pong(n - 1);
+}
+
+fn pong(n: i32) -> i32 {
+    if n == 0 { return 0; }
+    return ping(n - 1); //~ ERROR E1102
+}
+
+rec fn dev_marked(n: u32) -> u32 {
+    if n == 0 { return 0; }
+    return dev_marked(n - 1); //~ ERROR E1102
+}
+
+kernel fn k_self(t: gpu.Thread1) {
+    k_self(t); //~ ERROR E1102
+}
+
+kernel fn k_mutual(t: gpu.Thread1) {
+    let _ = ping(3);
+}
+
+kernel fn k_marked(t: gpu.Thread1) {
+    let _ = dev_marked(3);
+}
+
+fn main() {}

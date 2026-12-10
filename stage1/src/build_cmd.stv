@@ -40,6 +40,7 @@ import fmt_cmd;
 import gates;
 import generated.node_kinds;
 import generated.version;
+import gpu_reach;
 import harness;
 import holds;
 import inherited;
@@ -1620,7 +1621,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if !cg.capped && !dp.fired() && ((dp.unknown && cg.max_instances() > inst_depth.INST_DEPTH) || (!dp.unknown && !dp.answered())) {
                 short.add("typeck", mem.str_bytes(inst_depth.REFUSAL));
             }
-            let (fx, rec_short, lone_short) = recursion.check_all(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
+            let kr = if sg.gpu.gt.present() && !dp.fired() && !cg.capped then gpu_reach.check(&mut d, &cg, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice()) else gpu_reach.KernelReach.empty(0);
+            let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
             rec_fx = fx;
             // stage0 may report a recursion error this run does not word
             if rec_short {
