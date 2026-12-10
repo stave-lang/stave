@@ -401,7 +401,8 @@ pub fn compile_all(
                 km.fn_blk_n.as_mut_slice()[f] = 0;
                 km.fn_val_n.as_mut_slice()[f] = 0;
                 km.fn_const_n.as_mut_slice()[f] = 0;
-                km.fn_flags.as_mut_slice()[f] = km.fn_flags.as_slice()[f] & ~model.F_BODY;
+                let flags = km.fn_flags.as_slice()[f] & ~model.F_BODY;
+                km.fn_flags.as_mut_slice()[f] = flags;
             }
         }
         let rp = canon.canon_remap(&mut km);

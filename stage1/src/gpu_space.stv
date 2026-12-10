@@ -129,60 +129,76 @@ fn step_postfix_space(tc: &tc_rows.Typeck, tab: &types.Table, gt: &gpu_types.Gpu
     return cls;
 }
 
-fn lhs_root_space(tc: &tc_rows.Typeck, tab: &types.Table, gt: &gpu_types.GpuTypes, tree: &ast.Ast, t: &lex.Tokens, base: usize, d: u32, lp_d: u32, node: usize) -> u8 {
+fn walk_write_space(tc: &tc_rows.Typeck, tab: &types.Table, gt: &gpu_types.GpuTypes, tree: &ast.Ast, t: &lex.Tokens, base: usize, d: u32, lp_d: u32, node: usize, check_self: bool) -> u8 {
+    let mut cls = gpu_types.MS_NONE;
+    let mut post_chain = vec.Vec::<usize>.new();
     let mut cur = node;
+    let mut check_cur = check_self;
     for _ in 0..32usize {
-        if cur >= tc.nty.len() { return gpu_types.MS_NONE; }
+        if cur >= tc.nty.len() { break; }
+        if check_cur {
+            let dc = direct_write_memory(tab, gt, tc.nty.as_slice()[cur]);
+            if dc != gpu_types.MS_NONE {
+                cls = dc;
+                break;
+            }
+        }
+        check_cur = false;
         let k = tree.kind.as_slice()[cur];
         if k == K_UNARY {
             let tok = tree.tok.as_slice()[cur];
             let ks = tree.kids.row(cur);
             if consteval.tk(t, tok) == terminals.T_STAR && ks.len() == 1 {
-                let opnd = base + ks[0] as usize;
-                let cls = direct_write_memory(tab, gt, tc.nty.as_slice()[opnd]);
-                if cls != gpu_types.MS_NONE { return cls; }
-                cur = opnd;
+                cur = base + ks[0] as usize;
+                check_cur = true;
                 continue;
             }
-            return gpu_types.MS_NONE;
+            break;
         }
         if k == K_PRIMARY {
             let ks = tree.kids.row(cur);
-            if ks.len() == 1 {
-                let tok = tree.tok.as_slice()[cur];
-                if consteval.tk(t, tok) == terminals.T_L_PAREN {
-                    cur = base + ks[0] as usize;
-                    continue;
-                }
+            if ks.len() == 1 && consteval.tk(t, tree.tok.as_slice()[cur]) == terminals.T_L_PAREN {
+                cur = base + ks[0] as usize;
+                continue;
             }
-            return gpu_types.MS_NONE;
+            break;
         }
         if k == K_POSTFIX {
             let ks = tree.kids.row(cur);
             if ks.len() > 0 {
-                let head = base + ks[0] as usize;
-                let mut cls = expr_space(tc, tab, gt, tree, t, base, d, lp_d, head);
-                let mut ki: usize = 1;
-                let mut p = tree.tok_end.as_slice()[head];
-                let hi = tree.tok_end.as_slice()[cur];
-                while p < hi {
-                    p = next_postfix_tok(tree, base, cur, ks, p, &mut ki);
-                    if p >= hi { break; }
-                    cls = step_postfix_space(tc, tab, gt, d, lp_d, p, cls, true);
-                    p = p + 1;
-                }
-                return cls;
+                post_chain.push(cur);
+                cur = base + ks[0] as usize;
+                check_cur = true;
+                continue;
             }
         }
-        return gpu_types.MS_NONE;
+        break;
     }
-    return gpu_types.MS_NONE;
+    let mut i = post_chain.len();
+    while i > 0 {
+        i = i - 1;
+        let pn = post_chain.as_slice()[i];
+        let ks = tree.kids.row(pn);
+        let head = base + ks[0] as usize;
+        let mut ki: usize = 1;
+        let mut p = tree.tok_end.as_slice()[head];
+        let hi = tree.tok_end.as_slice()[pn];
+        while p < hi {
+            p = next_postfix_tok(tree, base, pn, ks, p, &mut ki);
+            if p >= hi { break; }
+            cls = step_postfix_space(tc, tab, gt, d, lp_d, p, cls, true);
+            p = p + 1;
+        }
+    }
+    return cls;
+}
+
+fn lhs_root_space(tc: &tc_rows.Typeck, tab: &types.Table, gt: &gpu_types.GpuTypes, tree: &ast.Ast, t: &lex.Tokens, base: usize, d: u32, lp_d: u32, node: usize) -> u8 {
+    return walk_write_space(tc, tab, gt, tree, t, base, d, lp_d, node, false);
 }
 
 fn expr_space(tc: &tc_rows.Typeck, tab: &types.Table, gt: &gpu_types.GpuTypes, tree: &ast.Ast, t: &lex.Tokens, base: usize, d: u32, lp_d: u32, node: usize) -> u8 {
-    let cls = direct_write_memory(tab, gt, tc.nty.as_slice()[node]);
-    if cls != gpu_types.MS_NONE { return cls; }
-    return lhs_root_space(tc, tab, gt, tree, t, base, d, lp_d, node);
+    return walk_write_space(tc, tab, gt, tree, t, base, d, lp_d, node, true);
 }
 
 fn push_range(lo: &mut vec.Vec<u32>, hi: &mut vec.Vec<u32>, a: u32, b: u32) {
@@ -494,7 +510,14 @@ fn check_body(
     b: unsafety.Body,
     err: &mut vec.Vec<u32>,
 ) {
-    let gt = &sg.gpu.gt;
+    let grid1 = sg.gpu.gt.grid1;
+    let grid2 = sg.gpu.gt.grid2;
+    let out_at = sg.gpu.gt.out_at;
+    let atomic_add = sg.gpu.gt.atomic_add;
+    let atomic_min = sg.gpu.gt.atomic_min;
+    let atomic_max = sg.gpu.gt.atomic_max;
+    let grid1_cover = sg.gpu.gt.grid1_cover;
+    let grid2_cover = sg.gpu.gt.grid2_cover;
     let mut depth = vec.Vec::<u32>.new();
     unsafety.contexts(&mut depth, t, tree, b);
     let mut had_err = false;
@@ -512,7 +535,7 @@ fn check_body(
             let op_tok = tree.tok.as_slice()[b.base + ks[1] as usize];
             push_range(&mut w_lo, &mut w_hi, tree.tok.as_slice()[lhs], tree.tok_end.as_slice()[lhs]);
             if !unsafety.inside(depth.as_slice(), b, op_tok) {
-                let cls = lhs_root_space(tc, &sg.cx.tab, gt, tree, t, b.base, b.d, lp_d, lhs);
+                let cls = lhs_root_space(tc, &sg.cx.tab, &sg.gpu.gt, tree, t, b.base, b.d, lp_d, lhs);
                 if cls != gpu_types.MS_NONE {
                     let (fi, fs, fz) = diag_tc.node_span(tree, lx, set, t, lhs as% u32);
                     emit_e1103(d, fi, fs, fz, cls);
@@ -525,7 +548,7 @@ fn check_body(
                 let opnd = b.base + ks[0] as usize;
                 push_range(&mut w_lo, &mut w_hi, tree.tok.as_slice()[opnd], tree.tok_end.as_slice()[opnd]);
                 if !unsafety.inside(depth.as_slice(), b, a) {
-                    let cls = expr_space(tc, &sg.cx.tab, gt, tree, t, b.base, b.d, lp_d, opnd);
+                    let cls = expr_space(tc, &sg.cx.tab, &sg.gpu.gt, tree, t, b.base, b.d, lp_d, opnd);
                     if cls != gpu_types.MS_NONE {
                         let (fi, fs, fz) = diag_tc.node_span(tree, lx, set, t, r as% u32);
                         emit_e1103(d, fi, fs, fz, cls);
@@ -543,7 +566,7 @@ fn check_body(
         let ks = tree.kids.row(r);
         if ks.len() == 0 { continue; }
         let head = b.base + ks[0] as usize;
-        let mut cur_cls = expr_space(tc, &sg.cx.tab, gt, tree, t, b.base, b.d, lp_d, head);
+        let mut cur_cls = expr_space(tc, &sg.cx.tab, &sg.gpu.gt, tree, t, b.base, b.d, lp_d, head);
         let mut ki: usize = 1;
         let mut p = tree.tok_end.as_slice()[head];
         let hi = tree.tok_end.as_slice()[r];
@@ -558,7 +581,7 @@ fn check_body(
                     had_err = true;
                 }
             }
-            cur_cls = step_postfix_space(tc, &sg.cx.tab, gt, b.d, lp_d, p, cur_cls, false);
+            cur_cls = step_postfix_space(tc, &sg.cx.tab, &sg.gpu.gt, b.d, lp_d, p, cur_cls, false);
             p = p + 1;
         }
     }
@@ -570,7 +593,7 @@ fn check_body(
     for r in b.lo..b.g + 1 {
         if tree.kind.as_slice()[r] != K_STRUCT_LIT { continue; }
         let lit_adt = struct_lit_adt(tc, &sg.cx.tab, b.d, lp_d, tree.tok.as_slice()[r], r);
-        if lit_adt == gt.grid1 || lit_adt == gt.grid2 {
+        if lit_adt == grid1 || lit_adt == grid2 {
             checked_expr.push(r as% u32);
             if check_grid_struct_lit(d, tc, sg, ds, nm, lx, set, t, cut, tree, b, it, sc, lp_d, r) {
                 had_err = true;
@@ -588,10 +611,10 @@ fn check_body(
         let is_call_fn = fk == tc_facts.T_FN && consteval.tk(t, tok) == terminals.T_L_PAREN;
         if (fk == tc_facts.T_METHOD || is_call_fn) && c != NONE && (c as usize) < ds.decls() {
             if fk == tc_facts.T_METHOD && (tc.fx.adj.as_slice()[x] & tc_facts.A_MUT) != 0 && (ds.flags.as_slice()[c as usize] & decls.F_UNSAFE) == 0 && !unsafety.inside(depth.as_slice(), b, tok) {
-                if c != gt.out_at && c != gt.atomic_add && c != gt.atomic_min && c != gt.atomic_max {
+                if c != out_at && c != atomic_add && c != atomic_min && c != atomic_max {
                     let imp = ds.parent.as_slice()[c as usize];
                     if imp != NONE && (imp as usize) < sg.cx.ty.len() {
-                        let cls = direct_write_memory(&sg.cx.tab, gt, sg.cx.ty.as_slice()[imp as usize]);
+                        let cls = direct_write_memory(&sg.cx.tab, &sg.gpu.gt, sg.cx.ty.as_slice()[imp as usize]);
                         if cls != gpu_types.MS_NONE {
                             let (fi, fs, fz) = modules.tok_span(lx, set, t, tok);
                             emit_e1103(d, fi, fs, fz, cls);
@@ -600,7 +623,7 @@ fn check_body(
                     }
                 }
             }
-            if c == gt.grid1_cover && (c as usize) < sg.params.rows() && sg.params.row(c as usize).len() == 2 {
+            if c == grid1_cover && (c as usize) < sg.params.rows() && sg.params.row(c as usize).len() == 2 {
                 let lp = if fk == tc_facts.T_FN then tok else unsafety.method_paren(t, tok);
                 let args = if lp != NONE then unsafety.args_at(tree, b, lp) else NONE;
                 if args != NONE && tree.kids.row(args as usize).len() == 2 {
@@ -614,7 +637,7 @@ fn check_body(
                     }
                     checked_expr.push(args);
                 }
-            } else if c == gt.grid2_cover && (c as usize) < sg.params.rows() && sg.params.row(c as usize).len() == 4 {
+            } else if c == grid2_cover && (c as usize) < sg.params.rows() && sg.params.row(c as usize).len() == 4 {
                 let lp = if fk == tc_facts.T_FN then tok else unsafety.method_paren(t, tok);
                 let args = if lp != NONE then unsafety.args_at(tree, b, lp) else NONE;
                 if args != NONE && tree.kids.row(args as usize).len() == 4 {

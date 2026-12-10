@@ -110,6 +110,47 @@ fn lt_push(ops: &mut vec.Vec<u8>, rows: &mut vec.Vec<u32>, fx: &mut vec.Vec<u32>
     fy.push(yw);
 }
 
+fn is_zero_lit(x: &lw.In, it: u32, e: u32) -> bool {
+    if consteval.kind(x.tree, e as usize) != K_PRIMARY { return false; }
+    let a = x.tree.tok.as_slice()[e as usize];
+    let z = x.tree.tok_end.as_slice()[e as usize];
+    if z != a + 1 || consteval.tk(x.t, a) != terminals.T_INT_LIT { return false; }
+    let txt = consteval.tok_text(x.t, x.set, x.cut, it, a, false);
+    let (v, big, suf) = consteval.parse_int(txt);
+    return suf != 255 && !big && v == 0;
+}
+
+fn is_link_dyn_call(x: &lw.In, base: usize, e_in: u32) -> bool {
+    let mut e = e_in;
+    let mut depth: usize = 0;
+    while depth <= 64 {
+        if consteval.kind(x.tree, e as usize) == K_UNARY && consteval.tk(x.t, x.tree.tok.as_slice()[e as usize]) == terminals.T_KW_UNSAFE {
+            let ks = x.tree.kids.row(e as usize);
+            if ks.len() == 0 { return false; }
+            e = (base + ks[ks.len() - 1] as usize) as% u32;
+            depth = depth + 1;
+        } else {
+            break;
+        }
+    }
+    let ek = consteval.kind(x.tree, e as usize);
+    if ek != K_PRIMARY && ek != node_kinds.KIND_POSTFIX { return false; }
+    let a = x.tree.tok.as_slice()[e as usize];
+    let z = x.tree.tok_end.as_slice()[e as usize];
+    if z < a + 3 { return false; }
+    let end = z - 1;
+    let paren = end - 1;
+    if consteval.tk(x.t, a) != terminals.T_IDENT || consteval.tk(x.t, paren) != terminals.T_L_PAREN { return false; }
+    if (paren as usize) >= x.mate.len() || x.mate[paren as usize] != end { return false; }
+    let r = x.fx.find(paren);
+    if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_FN { return false; }
+    let decl = x.fx.decl.as_slice()[r as usize];
+    if x.ds.flags.as_slice()[decl as usize] & decls.F_DISPATCH != 0 { return false; }
+    if x.sg.sflags.as_slice()[decl as usize] & sigs.SF_ABI_INTRINSIC == 0 { return false; }
+    let name = x.nm.tab.text(x.ds.name.as_slice()[decl as usize] as usize);
+    return name.eq(mem.str_bytes("link_dynamic"));
+}
+
 impl lw.Lower {
     // The frames of this file and of `lw_ops`, `lw_lit`: `F_EXPR`, `F_BLOCK`, `F_STMT`, and
     // ops 4 to 21.
@@ -512,47 +553,6 @@ impl lw.Lower {
     }
 
     // ---------- `if` statements and expressions ----------
-
-    fn is_zero_lit(x: &lw.In, it: u32, e: u32) -> bool {
-        if consteval.kind(x.tree, e as usize) != K_PRIMARY { return false; }
-        let a = x.tree.tok.as_slice()[e as usize];
-        let z = x.tree.tok_end.as_slice()[e as usize];
-        if z != a + 1 || consteval.tk(x.t, a) != terminals.T_INT_LIT { return false; }
-        let txt = consteval.tok_text(x.t, x.set, x.cut, it, a, false);
-        let (v, big, suf) = consteval.parse_int(txt);
-        return suf != 255 && !big && v == 0;
-    }
-
-    fn is_link_dyn_call(x: &lw.In, base: usize, e_in: u32) -> bool {
-        let mut e = e_in;
-        let mut depth: usize = 0;
-        while depth <= 64 {
-            if consteval.kind(x.tree, e as usize) == K_UNARY && consteval.tk(x.t, x.tree.tok.as_slice()[e as usize]) == terminals.T_KW_UNSAFE {
-                let ks = x.tree.kids.row(e as usize);
-                if ks.len() == 0 { return false; }
-                e = (base + ks[ks.len() - 1] as usize) as% u32;
-                depth = depth + 1;
-            } else {
-                break;
-            }
-        }
-        let ek = consteval.kind(x.tree, e as usize);
-        if ek != K_PRIMARY && ek != node_kinds.KIND_POSTFIX { return false; }
-        let a = x.tree.tok.as_slice()[e as usize];
-        let z = x.tree.tok_end.as_slice()[e as usize];
-        if z < a + 3 { return false; }
-        let end = z - 1;
-        let paren = end - 1;
-        if consteval.tk(x.t, a) != terminals.T_IDENT || consteval.tk(x.t, paren) != terminals.T_L_PAREN { return false; }
-        if (paren as usize) >= x.mate.len() || x.mate[paren as usize] != end { return false; }
-        let r = x.fx.find(paren);
-        if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_FN { return false; }
-        let decl = x.fx.decl.as_slice()[r as usize];
-        if x.ds.flags.as_slice()[decl as usize] & decls.F_DISPATCH != 0 { return false; }
-        if x.sg.sflags.as_slice()[decl as usize] & sigs.SF_ABI_INTRINSIC == 0 { return false; }
-        let name = x.nm.tab.text(x.ds.name.as_slice()[decl as usize] as usize);
-        return name.eq(mem.str_bytes("link_dynamic"));
-    }
 
     // Evaluates `if [unsafe(...)] link_dynamic() != 0` / `== 0` (optionally prefixed with `!`)
     // under `self.link_dyn`. Returns `lw.CC_NOT` for any other condition shape.

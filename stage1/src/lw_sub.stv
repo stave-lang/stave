@@ -337,7 +337,7 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
     module.mode = model.MODE_DEBUG;
     module.level = model.LEVEL_LOWERED;
 
-    for pass in 0..2 {
+    for pass in 0u32..2u32 {
         lo.begin_assembly();
         lo.any_requires = lo.has_checked_requires(&x);
         for i in 0..nodes.len() {
@@ -372,7 +372,7 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
         if dump_lir.partial(lo) {
             return partial_from(lo);
         }
-        if pass == 0 && x86 && lw_jobs.has_dl_open(&*module) {
+        if pass == 0u32 && x86 && lw_jobs.has_dl_open(&*module) {
             lo.reset_pass(ds.decls());
             lo.link_dyn = true;
             *module = model.Module.new();
