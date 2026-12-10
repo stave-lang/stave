@@ -1,0 +1,233 @@
+//~ STDOUT ops_simd_mask_shape_edges.stdout
+//~ EXIT 0
+// SIMD compares, masks (ops, to_bits, to_vec, rewiden, first_n, all/none, bit-exact select,
+// memory canonicalization), shapes (permute, lookup, compress, expand, widen, narrow, bitcast,
+// split/join), lane casts (including sNaN-preserving identity casts), and aligned/masked/gather/scatter memory edges.
+import std.io;
+
+fn show_i32(tag: &str, v: i32x4) {
+    let mut o: [i32; 4] = [0; 4];
+    v.store(&mut o, 0);
+    let (a, b, c, d) = (o[0], o[1], o[2], o[3]);
+    io.print(f"{tag}: {a} {b} {c} {d}\n");
+}
+
+fn show_u32(tag: &str, v: u32x4) {
+    let mut o: [u32; 4] = [0; 4];
+    v.store(&mut o, 0);
+    let (a, b, c, d) = (o[0], o[1], o[2], o[3]);
+    io.print(f"{tag}: {a} {b} {c} {d}\n");
+}
+
+fn show_u8(tag: &str, v: u8x4) {
+    let mut o: [u8; 4] = [0; 4];
+    v.store(&mut o, 0);
+    let (a, b, c, d) = (o[0], o[1], o[2], o[3]);
+    io.print(f"{tag}: {a} {b} {c} {d}\n");
+}
+
+fn show_i16(tag: &str, v: i16x4) {
+    let mut o: [i16; 4] = [0; 4];
+    v.store(&mut o, 0);
+    let (a, b, c, d) = (o[0], o[1], o[2], o[3]);
+    io.print(f"{tag}: {a} {b} {c} {d}\n");
+}
+
+fn aligned_mut_u32(buf: &mut [u32x4; 2]) -> &mut [u32 align 16] from buf {
+    let a = &mut buf[0] as *mut u32x4 as usize;
+    let mut parts: [usize; 2] = [a, 8];
+    let q = &mut parts as *mut [usize; 2] as *mut &mut [u32 align 16];
+    return unsafe("buf holds 8 u32 at a 16-byte aligned address, lent while the view lives; q points to parts, held exclusively here") q.read();
+}
+
+fn aligned_ro_u32(buf: &[u32x4; 2]) -> &[u32 align 16] from buf {
+    let a = &buf[0] as *const u32x4 as usize;
+    let parts: [usize; 2] = [a, 8];
+    return unsafe("buf holds 8 u32 at a 16-byte aligned address, lent while the view lives") *(&parts as *const [usize; 2] as *const &[u32 align 16]);
+}
+
+fn main() -> i32 {
+    let qnan: u32 = 0x7fc0_0000;
+    let snan: u32 = 0x7f80_0001;
+    let neg_nan: u32 = 0xffc1_2345;
+    let neg_snan: u32 = 0xff81_2345;
+    let nz: u32 = 0x8000_0000;
+    let one: u32 = 0x3f80_0000;
+    let two: u32 = 0x4000_0000;
+    let three: u32 = 0x4040_0000;
+    let n10: u32 = 0xbf80_0000;
+
+    // float and signed/unsigned int compares
+    let fa = u32x4.load(&[qnan, one, 0, two], 0).bitcast::<f32x4>();
+    let fb = u32x4.load(&[qnan, one, nz, three], 0).bitcast::<f32x4>();
+    let fc = u32x4.load(&[qnan, one, n10, two], 0).bitcast::<f32x4>();
+    let fd = u32x4.load(&[0, qnan, 0, three], 0).bitcast::<f32x4>();
+    let fne = (fa != fb).to_bits();
+    let feq = (fa == fb).to_bits();
+    let flt = (fc < fd).to_bits();
+    let islt = (i8x4.load(&[-1i8, 1, 0, -128], 0) < i8x4.load(&[1i8, 2, 0, 0], 0)).to_bits();
+    let uilt = (u8x4.load(&[255u8, 1, 0, 128], 0) < u8x4.load(&[1u8, 2, 0, 0], 0)).to_bits();
+    io.print(f"cmp: {fne} {feq} {flt} {islt} {uilt}\n");
+
+    // mask ops: &, |, ^, ~, to_bits, to_vec, rewiden, first_n, all, none
+    let ma = i32x4.load(&[1i32, 0, 1, 0], 0) == i32x4.splat(1);
+    let mb = i32x4.load(&[1i32, 1, 0, 0], 0) == i32x4.splat(1);
+    let b_and = (ma & mb).to_bits();
+    let b_or = (ma | mb).to_bits();
+    let b_xor = (ma ^ mb).to_bits();
+    let b_not = (~ma).to_bits();
+    let b_all = mask32x4.all().to_bits();
+    let b_none = mask32x4.none().to_bits();
+    let fn0 = mask32x4.first_n(0).to_bits();
+    let fn3 = mask32x4.first_n(3).to_bits();
+    let fn4 = mask32x4.first_n(4).to_bits();
+    let fn5 = mask32x4.first_n(5).to_bits();
+    let fnm = mask32x4.first_n(0xffff_ffff_ffff_ffff).to_bits();
+    io.print(f"masks: {b_and} {b_or} {b_xor} {b_not} {b_all} {b_none} {fn0} {fn3} {fn4} {fn5} {fnm}\n");
+
+    show_i32("toveci", ma.to_vec::<i32>());
+    show_u32("tovecu", ma.to_vec::<u32>());
+    let rw8 = ma.rewiden::<8>().to_bits();
+    let rw16 = ma.rewiden::<16>().to_bits();
+    let rw32 = mask64x2.first_n(1).rewiden::<32>().to_bits();
+    let rw64 = mask16x2.first_n(2).rewiden::<64>().to_bits();
+    io.print(f"rewiden: {rw8} {rw16} {rw32} {rw64}\n");
+
+    // select is bit-exact on sNaN / qNaN / payload
+    let sel_v = ma.select(
+        u32x4.load(&[snan, 1, neg_nan, 2], 0).bitcast::<f32x4>(),
+        u32x4.load(&[5, qnan, 6, snan], 0).bitcast::<f32x4>(),
+    );
+    show_u32("sel", sel_v.bitcast::<u32x4>());
+
+    // non-canonical mask bits written through unsafe become all-ones/zeros on load
+    let mut forged = mask32x4.none();
+    let raw_bits: [u32; 4] = [0x8000_0000, 0, 1, 65536];
+    unsafe("forged is a live mask32x4: 16 bytes, aligned for u32") {
+        *(&mut forged as *mut mask32x4 as *mut [u32; 4]) = raw_bits;
+    }
+    let canon = forged;
+    let cb = canon.to_bits();
+    let cs = canon.select(u32x4.splat(1), u32x4.splat(0)).reduce_add_wrap();
+    let cl = u32x4.load_masked(&[10u32, 20, 30, 40], 0, canon).reduce_add_wrap();
+    io.print(f"canon: {cb} {cs} {cl}\n");
+
+    // shapes: permute, lookup, compress, expand, widen, narrow, bitcast, split, join
+    show_i32("perm", i32x4.load(&[10i32, 11, 12, 13], 0).permute::<[3, 3, 0, 1]>());
+    show_u8("look", u8x4.load(&[7u8, 8, 9, 10], 0).lookup(u8x4.load(&[3u8, 4, 0, 255], 0)));
+    let cm = i32x4.load(&[0i32, 1, 0, 1], 0) == i32x4.splat(1);
+    let csrc = i32x4.load(&[1i32, 2, 3, 4], 0);
+    show_i32("comp", csrc.compress(cm));
+    show_i32("exp", csrc.expand(cm));
+
+    let wsrc = i16x4.load(&[-1i16, 2, -32768, 32767], 0);
+    let wlo = wsrc.widen_lo();
+    let whi = wsrc.widen_hi();
+    let mut wlo_o: [i32; 2] = [0; 2];
+    let mut whi_o: [i32; 2] = [0; 2];
+    wlo.store(&mut wlo_o, 0);
+    whi.store(&mut whi_o, 0);
+    let (wl0, wl1, wh0, wh1) = (wlo_o[0], wlo_o[1], whi_o[0], whi_o[1]);
+    io.print(f"widen: {wl0} {wl1} {wh0} {wh1}\n");
+
+    let na = i32x2.load(&[70000i32, -1], 0);
+    let nb = i32x2.load(&[-70000i32, 5], 0);
+    show_i16("nars", na.narrow_sat(nb));
+    show_i16("narw", na.narrow_wrap(nb));
+
+    let bc = f32x2.load(&[1.0f32, -0.0], 0).bitcast::<u8x8>();
+    let mut bco: [u8; 8] = [0; 8];
+    bc.store(&mut bco, 0);
+    let (bc0, bc1, bc2, bc3, bc4, bc5, bc6, bc7) = (bco[0], bco[1], bco[2], bco[3], bco[4], bco[5], bco[6], bco[7]);
+    io.print(f"bc: {bc0} {bc1} {bc2} {bc3} {bc4} {bc5} {bc6} {bc7}\n");
+
+    let (sp0, sp1) = csrc.split();
+    show_i32("join", i32x4.join(sp1, sp0));
+
+    // lane casts: sat, exact, round, try, wrap, and sNaN-preserving identity casts
+    let fq = u32x4.load(&[qnan, 0, 0, 0], 0).bitcast::<f32x4>();
+    let sat_in = f32x4.load(&[0.0f32, 1e10, -1e10, -1.9], 0);
+    let sat_mix = (i32x4.load(&[1i32, 0, 0, 0], 0) == i32x4.splat(1)).select(fq, sat_in);
+    show_i32("l_sat", sat_mix as| i32x4);
+
+    let ex_out = (i32x2.load(&[-2147483648i32, -1], 0) as f64x2).bitcast::<u64x2>();
+    let mut ex_o: [u64; 2] = [0; 2];
+    ex_out.store(&mut ex_o, 0);
+    let (ex0, ex1) = (ex_o[0], ex_o[1]);
+    io.print(f"l_ex: {ex0} {ex1}\n");
+
+    let rnd_out = i32x2.load(&[16777217i32, -16777219], 0) as~ f32x2;
+    let mut rnd_o: [u32; 2] = [0; 2];
+    rnd_out.bitcast::<u32x2>().store(&mut rnd_o, 0);
+    let (rn0, rn1) = (rnd_o[0], rnd_o[1]);
+    io.print(f"l_rnd: {rn0} {rn1}\n");
+
+    let try_ok = (f32x2.load(&[1.0f32, 2.0], 0) as? i32x2).is_some();
+    let try_bad = (f32x2.load(&[1.0f32, 2.5], 0) as? i32x2).is_some();
+    let wrp_out = i32x2.load(&[257i32, -1], 0) as% u8x2;
+    let mut wrp_o: [u8; 2] = [0; 2];
+    wrp_out.store(&mut wrp_o, 0);
+    let (wr0, wr1) = (wrp_o[0], wrp_o[1]);
+    io.print(f"l_tw: {try_ok} {try_bad} {wr0} {wr1}\n");
+
+    let id32_in = u32x4.load(&[snan, neg_snan, qnan, 0x3fc0_0000], 0).bitcast::<f32x4>();
+    show_u32("id32_ex", (id32_in as f32x4).bitcast::<u32x4>());
+    show_u32("id32_rn", (id32_in as~ f32x4).bitcast::<u32x4>());
+    show_u32("id32_tr", (id32_in as? f32x4).unwrap().bitcast::<u32x4>());
+
+    let snan64: u64 = 0x7ff0_0000_0000_0001;
+    let neg_snan64: u64 = 0xfff0_0000_0001_2345;
+    let id64_in = u64x2.load(&[snan64, neg_snan64], 0).bitcast::<f64x2>();
+    let mut id64_o: [u64; 2] = [0; 2];
+    (id64_in as~ f64x2).bitcast::<u64x2>().store(&mut id64_o, 0);
+    let (id64a, id64b) = (id64_o[0], id64_o[1]);
+    (id64_in as? f64x2).unwrap().bitcast::<u64x2>().store(&mut id64_o, 0);
+    let (id64c, id64d) = (id64_o[0], id64_o[1]);
+    io.print(f"id64: {id64a} {id64b} {id64c} {id64d}\n");
+
+    // memory ops: load, store, load_masked (none at usize::MAX), store_masked, align_to + aligned, gather/scatter duplicates
+    let mut mem_buf: [u32; 6] = [0, 1, 2, 3, 4, 5];
+    show_u32("ld2", u32x4.load(&mem_buf, 2));
+    u32x4.splat(100).store(&mut mem_buf, 2);
+    let (mb0, mb1, mb2, mb3, mb4, mb5) = (mem_buf[0], mem_buf[1], mem_buf[2], mem_buf[3], mem_buf[4], mem_buf[5]);
+    io.print(f"st2: {mb0} {mb1} {mb2} {mb3} {mb4} {mb5}\n");
+
+    let mut m_buf: [u32; 6] = [0, 1, 2, 3, 4, 5];
+    show_u32("lm1", u32x4.load_masked(&m_buf, 4, mask32x4.first_n(2)));
+    show_u32("lm0", u32x4.load_masked(&m_buf, 0xffff_ffff_ffff_ffff, mask32x4.none()));
+    u32x4.splat(77).store_masked(&mut m_buf, 3, ma);
+    let (sm0, sm1, sm2, sm3, sm4, sm5) = (m_buf[0], m_buf[1], m_buf[2], m_buf[3], m_buf[4], m_buf[5]);
+    io.print(f"sm: {sm0} {sm1} {sm2} {sm3} {sm4} {sm5}\n");
+
+    let mut al_buf: [u32x4; 2] = [u32x4.splat(0), u32x4.splat(0)];
+    let al_mut = aligned_mut_u32(&mut al_buf);
+    u32x4.load(&[10u32, 11, 12, 13], 0).store_aligned(al_mut, 0);
+    u32x4.load(&[14u32, 15, 16, 17], 0).store_aligned(al_mut, 4);
+    let al_ro = aligned_ro_u32(&al_buf);
+    show_u32("al0", u32x4.load_aligned(al_ro, 0));
+    show_u32("al4", u32x4.load_aligned(al_ro, 4));
+    let xs12: [u32; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let mut found_al: u32 = 0;
+    for k in 0..4usize {
+        match (&xs12[k..k + 8]).align_to::<16>() {
+            Option.Some(a16) => {
+                found_al = u32x4.load_aligned(a16, 4).reduce_add_wrap();
+                break;
+            }
+            Option.None => {}
+        }
+    }
+    let al_ok = found_al > 0;
+    io.print(f"al_ok: {al_ok}\n");
+
+    let mut gs_buf: [u32; 6] = [10, 11, 12, 13, 14, 15];
+    emulate {
+        let g = u32x4.gather(&gs_buf, u16x4.load(&[5u16, 0, 5, 2], 0));
+        show_u32("gath", g);
+        u32x4.load(&[7u32, 8, 9, 20], 0).scatter(&mut gs_buf, u16x4.load(&[1u16, 3, 1, 1], 0));
+    }
+    let (gs0, gs1, gs2, gs3, gs4, gs5) = (gs_buf[0], gs_buf[1], gs_buf[2], gs_buf[3], gs_buf[4], gs_buf[5]);
+    io.print(f"scat: {gs0} {gs1} {gs2} {gs3} {gs4} {gs5}\n");
+
+    return 0;
+}

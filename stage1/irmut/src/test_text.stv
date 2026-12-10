@@ -1,0 +1,85 @@
+// The byte text helpers: splits keep empty pieces, numbers read as Rust's `str::parse`, white
+// space as `char::is_whitespace`.
+import text;
+import std.debug;
+import std.mem;
+import std.vec;
+
+test fn split_keeps_every_piece() {
+    let e = text.split(mem.str_bytes(""), 10);
+    debug.assert(e.len() == 1 && e[0].len() == 0, "the empty text is one empty piece");
+    let p = text.split(mem.str_bytes("a\n\nb\n"), 10);
+    debug.assert(p.len() == 4, "three separators, four pieces");
+    debug.assert(p[1].len() == 0 && p[3].len() == 0, "empty pieces kept");
+    debug.assert(text.join(p.as_slice(), 10).as_slice().eq(mem.str_bytes("a\n\nb\n")), "joined back");
+}
+
+test fn remove_and_insert_keep_the_order() {
+    let mut v = text.dup(mem.str_bytes("abcd"));
+    debug.assert(text.remove_at(&mut v, 1) == 98, "removed b");
+    debug.assert(v.as_slice().eq(mem.str_bytes("acd")), "after remove");
+    text.insert_at(&mut v, 0, 120);
+    text.insert_at(&mut v, 4, 121);
+    debug.assert(v.as_slice().eq(mem.str_bytes("xacdy")), "after inserts");
+}
+
+test fn core_and_numbers() {
+    debug.assert(text.core_len(mem.str_bytes("t1),")) == 2, "trailing , and )");
+    debug.assert(text.num_after(mem.str_bytes("%12"), 37), "%12");
+    debug.assert(!text.num_after(mem.str_bytes("%"), 37), "no digit");
+    debug.assert(!text.num_after(mem.str_bytes("%+1"), 37), "a sign is no digit");
+}
+
+fn usize_of(s: &str) -> u64 {
+    return match text.parse_usize(mem.str_bytes(s)) {
+        Option.Some(x) => x,
+        Option.None => 7777,
+    };
+}
+
+test fn parse_usize_as_rust() {
+    debug.assert(usize_of("+5") == 5, "a plus sign");
+    debug.assert(usize_of("+") == 7777, "a sign alone");
+    debug.assert(usize_of("") == 7777, "empty");
+    debug.assert(usize_of("1a") == 7777, "not a digit");
+    debug.assert(usize_of("-1") == 7777, "minus");
+    debug.assert(usize_of("18446744073709551615") == 0xffff_ffff_ffff_ffff, "2^64 - 1");
+    debug.assert(usize_of("18446744073709551616") == 7777, "2^64");
+}
+
+fn u128_text(n: text.U128) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    text.push_u128(&mut v, n);
+    return v;
+}
+
+fn u128_round_trip(s: &str) -> bool {
+    return match text.parse_u128(mem.str_bytes(s)) {
+        Option.Some(n) => u128_text(n).as_slice().eq(mem.str_bytes(s)),
+        Option.None => false,
+    };
+}
+
+test fn u128_numbers() {
+    debug.assert(u128_round_trip("0"), "0");
+    debug.assert(u128_round_trip("18446744073709551615"), "2^64 - 1");
+    debug.assert(u128_round_trip("18446744073709551616"), "2^64");
+    debug.assert(u128_round_trip("4294967296000000000000"), "2^32 * 10^12");
+    debug.assert(u128_round_trip("340282366920938463463374607431768211455"), "2^128 - 1");
+    debug.assert(!u128_round_trip("340282366920938463463374607431768211456"), "2^128");
+    debug.assert(!u128_round_trip("12,"), "a comma");
+    let max = text.U128.{ hi: 0xffff_ffff_ffff_ffff, lo: 0xffff_ffff_ffff_ffff };
+    let zero = text.add_one(max);
+    debug.assert(zero.hi == 0 && zero.lo == 0, "max + 1 wraps");
+    let back = text.sub_one(zero);
+    debug.assert(back.hi == max.hi && back.lo == max.lo, "0 - 1 wraps");
+    let c = text.sub_one(text.U128.{ hi: 1, lo: 0 });
+    debug.assert(c.hi == 0 && c.lo == 0xffff_ffff_ffff_ffff, "borrow from the high word");
+}
+
+test fn trim_start_is_unicode_white_space() {
+    debug.assert(text.trim_start(mem.str_bytes(" \t\u{a0}\u{2028}x")) == 7, "space, tab, U+00A0, U+2028");
+    debug.assert(text.trim_start(mem.str_bytes("\u{3000}\u{85}\r\u{b}y")) == 7, "U+3000, U+0085, CR, VT");
+    debug.assert(text.trim_start(mem.str_bytes("\u{200b}x")) == 0, "U+200B is no white space");
+    debug.assert(text.trim_start(mem.str_bytes("  ")) == 2, "all space");
+}

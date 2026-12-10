@@ -1,0 +1,212 @@
+// Byte text of the mutators. A text splits at one byte into every piece between two of them, empty
+// pieces kept (n separators, n + 1 pieces; the empty text is one empty piece), and joins back the
+// same way. Numbers read as Rust's `str::parse` reads them, so a mutant has the same bytes whatever
+// language wrote the mutator: `parse_usize` takes an optional `+` and at most 2^64 - 1,
+// `parse_u128` digits only up to 2^128 - 1.
+import ir.bytes;
+import std.mem;
+import std.vec;
+
+pub fn dup(b: &[u8]) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.with_capacity(b.len());
+    v.extend_from_slice(b);
+    return v;
+}
+
+pub fn split(b: &[u8], sep: u8) -> vec.Vec<vec.Vec<u8>> {
+    let mut out = vec.Vec::<vec.Vec<u8>>.new();
+    let mut at: usize = 0;
+    for i in 0..b.len() {
+        if b[i] == sep {
+            out.push(dup(&b[at..i]));
+            at = i + 1;
+        }
+    }
+    out.push(dup(&b[at..b.len()]));
+    return out;
+}
+
+pub fn join(parts: &[vec.Vec<u8>], sep: u8) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.new();
+    for i in 0..parts.len() {
+        if i > 0 { v.push(sep); }
+        v.extend_from_slice(parts[i].as_slice());
+    }
+    return v;
+}
+
+// Removes element i (i < len), the later ones moving down by one.
+pub fn remove_at<T>(v: &mut vec.Vec<T>, i: usize) -> T {
+    let n = v.len();
+    for k in i..n - 1 {
+        v.swap(k, k + 1);
+    }
+    return v.pop().unwrap();
+}
+
+// Puts x at i (i <= len), the later ones moving up by one.
+pub fn insert_at<T>(v: &mut vec.Vec<T>, i: usize, x: T) {
+    v.push(x);
+    let mut k = v.len() - 1;
+    while k > i {
+        v.swap(k - 1, k);
+        k = k - 1;
+    }
+}
+
+pub fn starts(b: &[u8], s: &str) -> bool {
+    let p = mem.str_bytes(s);
+    return b.len() >= p.len() && b[0..p.len()].eq(p);
+}
+
+pub fn same(b: &[u8], s: &str) -> bool {
+    return b.eq(mem.str_bytes(s));
+}
+
+// The length of b without its trailing `,` and `)` bytes.
+pub fn core_len(b: &[u8]) -> usize {
+    let mut n = b.len();
+    while n > 0 && (b[n - 1] == 44 || b[n - 1] == 41) {
+        n = n - 1;
+    }
+    return n;
+}
+
+// The length of b before its first byte `stop`, or b's length.
+pub fn until(b: &[u8], stop: u8) -> usize {
+    for i in 0..b.len() {
+        if b[i] == stop { return i; }
+    }
+    return b.len();
+}
+
+// The first i with b[i..i + 2] the bytes `: `, or b's length.
+pub fn colon_space(b: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i + 1 < b.len() {
+        if b[i] == 58 && b[i + 1] == 32 { return i; }
+        i = i + 1;
+    }
+    return b.len();
+}
+
+// Whether b is the byte `head` then one or more decimal digits.
+pub fn num_after(b: &[u8], head: u8) -> bool {
+    if b.len() < 2 || b[0] != head { return false; }
+    for i in 1..b.len() {
+        if !bytes.is_digit(b[i]) { return false; }
+    }
+    return true;
+}
+
+// The length of the Unicode white space character that starts at b[i], 0 if none (b is UTF-8):
+// U+0009..U+000D, U+0020, U+0085, U+00A0, U+1680, U+2000..U+200A, U+2028, U+2029, U+202F, U+205F,
+// U+3000.
+fn space_len(b: &[u8], i: usize) -> usize {
+    let c = b[i];
+    if c == 32 || (c >= 9 && c <= 13) { return 1; }
+    if c == 0xc2 && i + 1 < b.len() && (b[i + 1] == 0x85 || b[i + 1] == 0xa0) { return 2; }
+    if i + 2 >= b.len() { return 0; }
+    let c1 = b[i + 1];
+    let c2 = b[i + 2];
+    if c == 0xe1 && c1 == 0x9a && c2 == 0x80 { return 3; }
+    if c == 0xe2 && c1 == 0x80 && ((c2 >= 0x80 && c2 <= 0x8a) || c2 == 0xa8 || c2 == 0xa9 || c2 == 0xaf) { return 3; }
+    if c == 0xe2 && c1 == 0x81 && c2 == 0x9f { return 3; }
+    if c == 0xe3 && c1 == 0x80 && c2 == 0x80 { return 3; }
+    return 0;
+}
+
+// Where b starts without its leading white space (`str::trim_start`; b is UTF-8).
+pub fn trim_start(b: &[u8]) -> usize {
+    let mut i: usize = 0;
+    while i < b.len() {
+        let n = space_len(b, i);
+        if n == 0 { break; }
+        i = i + n;
+    }
+    return i;
+}
+
+pub fn parse_usize(b: &[u8]) -> Option<u64> {
+    let mut i: usize = 0;
+    if b.len() > 0 && b[0] == 43 { i = 1; }
+    if i == b.len() { return Option.None; }
+    let mut v: u64 = 0;
+    while i < b.len() {
+        let c = b[i];
+        if !bytes.is_digit(c) { return Option.None; }
+        let (h, l) = v.mul_wide(10);
+        if h != 0 { return Option.None; }
+        let s = l +% ((c - 48) as u64);
+        if s < l { return Option.None; }
+        v = s;
+        i = i + 1;
+    }
+    return Option.Some(v);
+}
+
+// A 128-bit unsigned number in two words.
+pub struct U128 {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+impl Copy for U128 {}
+
+pub fn parse_u128(b: &[u8]) -> Option<U128> {
+    if b.len() == 0 { return Option.None; }
+    let mut hi: u64 = 0;
+    let mut lo: u64 = 0;
+    for i in 0..b.len() {
+        let c = b[i];
+        if !bytes.is_digit(c) { return Option.None; }
+        let (lh, ll) = lo.mul_wide(10);
+        let (hh, hl) = hi.mul_wide(10);
+        if hh != 0 { return Option.None; }
+        let mut nhi = hl +% lh;
+        if nhi < hl { return Option.None; }
+        let nlo = ll +% ((c - 48) as u64);
+        if nlo < ll {
+            if nhi == 0xffff_ffff_ffff_ffff { return Option.None; }
+            nhi = nhi + 1;
+        }
+        hi = nhi;
+        lo = nlo;
+    }
+    return Option.Some(U128.{ hi: hi, lo: lo });
+}
+
+pub fn add_one(n: U128) -> U128 {
+    let lo = n.lo +% 1;
+    return U128.{ hi: if lo == 0 then n.hi +% 1 else n.hi, lo: lo };
+}
+
+pub fn sub_one(n: U128) -> U128 {
+    return U128.{ hi: if n.lo == 0 then n.hi -% 1 else n.hi, lo: n.lo -% 1 };
+}
+
+// The decimal text of n.
+pub fn push_u128(buf: &mut vec.Vec<u8>, n: U128) {
+    if n.hi == 0 {
+        bytes.push_u64(buf, n.lo);
+        return;
+    }
+    // long division by 10 over four 32-bit limbs, the high one first
+    let mut limb: [u64; 4] = [n.hi >> 32, n.hi & 0xffff_ffff, n.lo >> 32, n.lo & 0xffff_ffff];
+    let mut tmp = [0u8; 40];
+    let mut i: usize = 40;
+    loop {
+        let mut rem: u64 = 0;
+        let mut zero = true;
+        for k in 0..limb.len() {
+            let cur = (rem << 32) | limb[k];
+            limb[k] = cur / 10;
+            rem = cur % 10;
+            if limb[k] != 0 { zero = false; }
+        }
+        i = i - 1;
+        tmp[i] = 48 + (rem as% u8);
+        if zero { break; }
+    }
+    buf.extend_from_slice(&tmp[i..40]);
+}

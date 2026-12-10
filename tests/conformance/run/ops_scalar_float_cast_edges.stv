@@ -1,0 +1,208 @@
+//~ STDOUT ops_scalar_float_cast_edges.stdout
+//~ EXIT 0
+// Scalar IEEE float arithmetic, bit-exact neg, unordered compares, bool.select on floats, and
+// exact/wrap/sat/round/try casts across integer, float, bool, and char edge values.
+import std.io;
+import std.mem;
+
+fn f16_from_bits(x: u16) -> f16 {
+    return unsafe("f16 and u16 have the same size and every u16 is valid") *(&x as *const u16 as *const f16);
+}
+
+fn f16_bits(x: f16) -> u16 {
+    return unsafe("f16 and u16 have the same size and every u16 is valid") *(&x as *const f16 as *const u16);
+}
+
+fn bf16_from_bits(x: u16) -> bf16 {
+    return unsafe("bf16 and u16 have the same size and every u16 is valid") *(&x as *const u16 as *const bf16);
+}
+
+fn bf16_bits(x: bf16) -> u16 {
+    return unsafe("bf16 and u16 have the same size and every u16 is valid") *(&x as *const bf16 as *const u16);
+}
+
+fn id_i8(x: i8) -> i8 { return x; }
+fn id_u8(x: u8) -> u8 { return x; }
+fn id_u16(x: u16) -> u16 { return x; }
+fn id_i32(x: i32) -> i32 { return x; }
+fn id_u32(x: u32) -> u32 { return x; }
+fn id_i64(x: i64) -> i64 { return x; }
+fn id_u64(x: u64) -> u64 { return x; }
+fn id_f32(x: f32) -> f32 { return x; }
+fn id_f64(x: f64) -> f64 { return x; }
+fn id_bool(x: bool) -> bool { return x; }
+fn id_char(x: char) -> char { return x; }
+
+fn is_qnan64(x: f64) -> bool {
+    let b = mem.f64_bits(x);
+    return (b & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000
+        && (b & 0x000f_ffff_ffff_ffff) != 0
+        && (b & 0x0008_0000_0000_0000) != 0;
+}
+
+fn is_qnan32(x: f32) -> bool {
+    let b = mem.f32_bits(x);
+    return (b & 0x7f80_0000) == 0x7f80_0000
+        && (b & 0x007f_ffff) != 0
+        && (b & 0x0040_0000) != 0;
+}
+
+fn main() -> i32 {
+    // IEEE float arithmetic: rounding, Inf, NaN, remainder, subnormals, signed zero
+    let a0 = mem.f64_bits(id_f64(0.1) + id_f64(0.2));
+    let a1 = mem.f64_bits(id_f64(1.0) / id_f64(0.0));
+    let a2 = mem.f64_bits(id_f64(-1.0) / id_f64(0.0));
+    let a3 = is_qnan64(id_f64(0.0) / id_f64(0.0));
+    let a4 = mem.f64_bits(id_f64(5.5) % id_f64(2.0));
+    let a5 = mem.f64_bits(id_f64(-5.5) % id_f64(2.0));
+    let a6 = mem.f64_bits(id_f64(1e308) - id_f64(-1e308));
+    let a7 = mem.f64_bits(id_f64(1e-310) * id_f64(1e-10));
+    let a8 = mem.f64_bits(id_f64(-0.0) + id_f64(0.0));
+    let a9 = mem.f64_bits(id_f64(-0.0) + id_f64(-0.0));
+    io.print(f"f64 {a0} {a1} {a2} {a3} {a4} {a5} {a6} {a7} {a8} {a9}\n");
+
+    let g0 = mem.f32_bits(id_f32(1.0) / id_f32(3.0));
+    let g1 = mem.f32_bits(id_f32(1e30) * id_f32(1e30));
+    let g2 = mem.f32_bits(id_f32(16777216.0) + id_f32(1.0));
+    let g3 = mem.f32_bits(id_f32(16777216.0) + id_f32(3.0));
+    let d32 = mem.f32_from_bits(1);
+    let g4 = mem.f32_bits(mem.f32_from_bits(0x0080_0000) - d32);
+    io.print(f"f32 {g0} {g1} {g2} {g3} {g4}\n");
+
+    // unary neg is bit-exact on zero and NaN
+    let qnan64 = mem.f64_from_bits(0x7ff8_0000_0000_0000);
+    let snan64 = mem.f64_from_bits(0x7ff0_0000_0000_0001);
+    let n0 = mem.f64_bits(-id_f64(0.0));
+    let n1 = mem.f64_bits(-id_f64(-0.0));
+    let n2 = mem.f64_bits(-id_f64(qnan64));
+    let n3 = mem.f64_bits(-id_f64(snan64));
+    let n4 = mem.f32_bits(-id_f32(1.5));
+    io.print(f"fneg {n0} {n1} {n2} {n3} {n4}\n");
+
+    // float unordered compares and bool.select on float bit patterns
+    let inf32 = mem.f32_from_bits(0x7f80_0000);
+    let qnan32 = mem.f32_from_bits(0x7fc0_0000);
+    let c0 = id_f64(qnan64) == id_f64(qnan64);
+    let c1 = id_f64(qnan64) != id_f64(qnan64);
+    let c2 = id_f64(qnan64) < id_f64(1.0);
+    let c3 = id_f64(qnan64) >= id_f64(1.0);
+    let c4 = id_f64(-0.0) == id_f64(0.0);
+    let c5 = id_f32(-1.0) < id_f32(inf32);
+    let c6 = id_f32(qnan32) > id_f32(0.0);
+    let sel0 = mem.f64_bits(id_bool(true).select(id_f64(-0.0), id_f64(0.0)));
+    let sel1 = mem.f64_bits(id_bool(false).select(id_f64(0.0), id_f64(snan64)));
+    io.print(f"fcmp {c0} {c1} {c2} {c3} {c4} {c5} {c6} {sel0} {sel1}\n");
+
+    // exact `as` casts
+    let e0 = id_i8(-1) as i64;
+    let e1 = id_u8(255) as i16;
+    let e2 = id_u32(0xffff_ffff) as i64;
+    let e3 = id_u32(7) as usize;
+    let e4 = id_bool(true) as u8;
+    let e5 = id_bool(false) as u8;
+    let e6 = id_char('\u{10ffff}') as u32;
+    let e7 = (id_u8(0xe9) as char) as u32;
+    let e8 = mem.f64_bits(id_i32(-2147483648) as f64);
+    let e9 = mem.f32_bits(id_u16(65535) as f32);
+    let e10 = mem.f64_bits(id_f32(0.1) as f64);
+    let e11 = mem.f32_bits(f16_from_bits(0x3c00) as f32);
+    let e12 = mem.f64_bits(bf16_from_bits(0xc0a0) as f64);
+    io.print(f"as {e0} {e1} {e2} {e3} {e4} {e5} {e6} {e7} {e8} {e9} {e10} {e11} {e12}\n");
+
+    // wrapping `as%` casts
+    let w0 = id_i64(300) as% i8;
+    let w1 = id_i64(-129) as% i8;
+    let w2 = id_u64(0xffff_ffff) as% i32;
+    let w3 = id_i8(-1) as% u64;
+    let w4 = id_i8(-1) as% u16;
+    let w5 = id_char('\u{1e9}') as% u8;
+    let w6 = id_bool(true) as% i8;
+    let w7 = id_bool(false) as% i8;
+    io.print(f"asw {w0} {w1} {w2} {w3} {w4} {w5} {w6} {w7}\n");
+
+    // saturating `as|` casts
+    let inf64 = mem.f64_from_bits(0x7ff0_0000_0000_0000);
+    let ninf64 = mem.f64_from_bits(0xfff0_0000_0000_0000);
+    let f32max = mem.f32_from_bits(0x7f7f_ffff);
+    let s0 = id_i64(-5) as| u8;
+    let s1 = id_i64(300) as| u8;
+    let s2 = id_u64(0xffff_ffff_ffff_ffff) as| i64;
+    let s3 = id_i32(-1000) as| i8;
+    let s4 = id_f64(qnan64) as| i32;
+    let s5 = id_f64(-qnan64) as| i32;
+    let s6 = id_f64(snan64) as| i32;
+    let s7 = id_f64(inf64) as| i32;
+    let s8 = id_f64(ninf64) as| i32;
+    let s9 = id_f64(1e10) as| i32;
+    let s10 = id_f64(-3.9) as| i32;
+    let s11 = id_f64(3.9) as| i32;
+    let s12 = id_f64(-0.0) as| i32;
+    let s13 = id_f32(-1.0) as| u8;
+    let s14 = id_f32(255.5) as| u8;
+    let s15 = id_f32(256.0) as| u8;
+    let s16 = id_f64(18446744073709551615.0) as| u64;
+    let s17 = id_f64(18446744073709549568.0) as| u64;
+    let s18 = id_f64(9223372036854775808.0) as| i64;
+    let s19 = id_f64(-9223372036854775808.0) as| i64;
+    let s20 = id_f64(-9223372036854777856.0) as| i64;
+    let s21 = id_f32(f32max) as| i64;
+    io.print(f"ass {s0} {s1} {s2} {s3} {s4} {s5} {s6} {s7} {s8} {s9} {s10} {s11} {s12} {s13} {s14} {s15} {s16} {s17} {s18} {s19} {s20} {s21}\n");
+
+    // rounding `as~` casts (RNE)
+    let r0 = mem.f64_bits(id_i64(9007199254740993) as~ f64);
+    let r1 = mem.f64_bits(id_i64(9007199254740995) as~ f64);
+    let r2 = mem.f64_bits(id_i64(-9223372036854775808) as~ f64);
+    let r3 = mem.f32_bits(id_u64(0xffff_ffff_ffff_ffff) as~ f32);
+    let r4 = mem.f32_bits(id_i32(16777217) as~ f32);
+    let r5 = mem.f32_bits(id_i32(16777219) as~ f32);
+    let r6 = mem.f32_bits(id_f64(0.1) as~ f32);
+    let r7 = mem.f32_bits(mem.f64_from_bits(0x3ff0_0000_1000_0000) as~ f32);
+    let r8 = mem.f32_bits(mem.f64_from_bits(0x3ff0_0000_3000_0000) as~ f32);
+    let r9 = mem.f32_bits(mem.f64_from_bits(0x3ff0_0000_1000_0004) as~ f32);
+    let r10 = mem.f32_bits(id_f64(1e39) as~ f32);
+    let r11 = mem.f32_bits(id_f64(-1e-50) as~ f32);
+    let r12 = is_qnan32(id_f64(qnan64) as~ f32);
+    io.print(f"asr {r0} {r1} {r2} {r3} {r4} {r5} {r6} {r7} {r8} {r9} {r10} {r11} {r12}\n");
+
+    let h0 = f16_bits(65520.0f32 as~ f16);
+    let h1 = f16_bits(65519.0f32 as~ f16);
+    let h2 = f16_bits(0.33333334f32 as~ f16);
+    let h3 = f16_bits(5.9604644775390625e-8f64 as~ f16);
+    let h4 = f16_bits(2.98023223876953125e-8f64 as~ f16);
+    let h5 = f16_bits(8.94069671630859375e-8f64 as~ f16);
+    let h6 = f16_bits(6.10053539276123046875e-5f64 as~ f16);
+    let h7 = f16_bits((-0.0f64) as~ f16);
+    let h8 = f16_bits(2049i32 as~ f16);
+    let h9 = f16_bits(2051i32 as~ f16);
+    let h10 = f16_bits(70000i32 as~ f16);
+    let h11 = f16_bits((-1i32) as~ f16);
+    let b0 = bf16_bits(1.00390625f32 as~ bf16);
+    let b1 = bf16_bits(1.01171875f32 as~ bf16);
+    let b2 = bf16_bits(18446744073709551615u64 as~ bf16);
+    io.print(f"half {h0} {h1} {h2} {h3} {h4} {h5} {h6} {h7} {h8} {h9} {h10} {h11} {b0} {b1} {b2}\n");
+
+    // checked `as?` casts
+    let t0 = (id_i64(300) as? u8).is_some();
+    let t1 = (id_i64(200) as? u8).unwrap_or(0);
+    let t2 = (id_i64(-1) as? u8).is_some();
+    let t3 = (id_u64(0xffff_ffff_ffff_ffff) as? i64).is_some();
+    let t4 = (id_i8(-1) as? i64).unwrap_or(0);
+    let t5 = (id_f64(2.5) as? i32).is_some();
+    let t6 = (id_f64(2.0) as? i32).unwrap_or(0);
+    let t7 = (id_f64(-2147483648.0) as? i32).unwrap_or(0);
+    let t8 = (id_f64(2147483648.0) as? i32).is_some();
+    let t9 = (id_f64(qnan64) as? i32).is_some();
+    let t10 = (id_u32(0xd800) as? char).is_some();
+    let t11 = (id_u32(0x110000) as? char).is_some();
+    let t12 = (id_u32(0x41) as? char).unwrap_or('?') as u32;
+    let t13 = (id_i64(9007199254740993) as? f64).is_some();
+    let t14 = mem.f64_bits((id_i64(9007199254740992) as? f64).unwrap_or(0.0));
+    let t15 = (id_u64(0xffff_ffff_ffff_ffff) as? f64).is_some();
+    let t16 = (id_f64(0.1) as? f32).is_some();
+    let t17 = mem.f32_bits((id_f64(0.5) as? f32).unwrap_or(0.0));
+    let t18 = is_qnan32((id_f64(qnan64) as? f32).unwrap_or(0.0));
+    let t19 = (id_char('\u{100}') as? u8).is_some();
+    io.print(f"try {t0} {t1} {t2} {t3} {t4} {t5} {t6} {t7} {t8} {t9} {t10} {t11} {t12} {t13} {t14} {t15} {t16} {t17} {t18} {t19}\n");
+
+    return 0;
+}

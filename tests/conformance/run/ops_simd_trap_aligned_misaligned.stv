@@ -1,0 +1,20 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at ops_simd_trap_aligned_misaligned.stv:12:"
+//~ STDERR-CONTAINS "in main.vload_al (thread 0)"
+// `TxN.load_aligned` traps with Bounds when `i % N != 0`, even when `i + N <= s.len()`.
+fn aligned_ro(buf: &[u32x4; 2]) -> &[u32 align 16] from buf {
+    let a = &buf[0] as *const u32x4 as usize;
+    let parts: [usize; 2] = [a, 8];
+    return unsafe("buf holds 8 u32 at a 16-byte aligned address, lent while the view lives") *(&parts as *const [usize; 2] as *const &[u32 align 16]);
+}
+
+fn vload_al(s: &[u32 align 16], i: usize) -> u32x4 {
+    return u32x4.load_aligned(s, i);
+}
+
+fn main() -> i32 {
+    let buf: [u32x4; 2] = [u32x4.splat(1), u32x4.splat(2)];
+    let s = aligned_ro(&buf);
+    let v = vload_al(s, 2);
+    return v.reduce_add_wrap() as% i32;
+}

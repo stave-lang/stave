@@ -1,0 +1,131 @@
+// The blind mutator of IR text: one to three changes, each drawn as one of ten kinds: set a byte
+// (0), delete one (1), insert one (2), duplicate a range of up to 63 bytes in place (3), change a
+// token of one line (4 to 7), or change the lines (8, 9). A byte kind other than insert on the
+// empty text is a line change. A token is a piece of a line split at spaces; the change replaces
+// it by one of TOKENS, deletes it, inserts one of TOKENS before it, swaps it with another, or
+// changes the number from its first digit on (`renumber`). A line change deletes a line, puts a
+// copy of one before another, or swaps two. The draws come in the order the code makes them.
+import draw;
+import text;
+import ir.bytes;
+import std.mem;
+import std.vec;
+
+// What a token change puts in, one per line: ids, numbers at their limits, keywords, punctuation,
+// a tab, a carriage return.
+const TOKENS: &str = "%0\n%4294967295\n%4294967296\nb0\nb9\nt0\nt99999\ns0\nd0\n@0\n@0.u\n@1.0\n0\n-1\n1\n255\n256\n4294967295\n18446744073709551615\n18446744073709551616\n170141183460469231731687303715884105727\n-170141183460469231731687303715884105728\n170141183460469231731687303715884105728\n0x0000\n0xffff\n0x7fc00001\n0x80000000\n0x0000000000000001\n0x7ff8000000000001\nbf16\nx00\nxff\n()\n(\n)\n,\n:\n=\n!\n|\n{\n}\n->\n<=\n\"\"\n\"\\x00\"\n\"\\xff\"\nfn\ntype\nshape\nclaim\npre\npost\nchecked\nmain\ncell\ndecl\nstatic\ndata\nref\nsite\nstr\nnode\nedge\nnodes\nrunstack\ntruncated\nbr\ncbr\nswitch\nret\nunreachable\n_:\ncall\nintrinsic.syscall3\nintrinsic.x\nadd\nslot\nload\nstore\nknown\nunbuilt\nrec\n#\n\t\n\r";
+pub const N_TOKENS: usize = 86;
+
+// Token k of TOKENS (k < N_TOKENS).
+pub fn token(k: usize) -> vec.Vec<u8> {
+    let all = text.split(mem.str_bytes(TOKENS), 10);
+    return text.dup(all[k].as_slice());
+}
+
+pub fn mutate<R: draw.Draw>(r: &mut R, base: &[u8]) -> vec.Vec<u8> {
+    let mut v = text.dup(base);
+    let n = 1 + draw.below(r, 3);
+    for _ in 0..n {
+        let c = draw.below(r, 10);
+        let empty = v.len() == 0;
+        if c == 0 && !empty {
+            let i = draw.below(r, v.len());
+            v[i] = r.draw() as% u8;
+        } else if c == 1 && !empty {
+            let i = draw.below(r, v.len());
+            let _ = text.remove_at(&mut v, i);
+        } else if c == 2 {
+            let i = draw.below(r, v.len() + 1);
+            let b = r.draw() as% u8;
+            text.insert_at(&mut v, i, b);
+        } else if c == 3 && !empty {
+            let w = dup_range(r, v.as_slice());
+            v = w;
+        } else if c >= 4 && c <= 7 {
+            let w = token_change(r, v.as_slice());
+            v = w;
+        } else {
+            let w = line_change(r, v.as_slice());
+            v = w;
+        }
+    }
+    return v;
+}
+
+// v with the range of up to 63 bytes from a drawn start copied in before it (v not empty).
+fn dup_range<R: draw.Draw>(r: &mut R, v: &[u8]) -> vec.Vec<u8> {
+    let i = draw.below(r, v.len());
+    let m = draw.below(r, 64);
+    let n = if m < v.len() - i then m else v.len() - i;
+    let mut w = vec.Vec::<u8>.with_capacity(v.len() + n);
+    w.extend_from_slice(&v[0..i]);
+    w.extend_from_slice(&v[i..i + n]);
+    w.extend_from_slice(&v[i..v.len()]);
+    return w;
+}
+
+fn token_change<R: draw.Draw>(r: &mut R, v: &[u8]) -> vec.Vec<u8> {
+    let mut lines = text.split(v, 10);
+    let k = draw.below(r, lines.len());
+    let mut toks = text.split(lines[k].as_slice(), 32);
+    let j = draw.below(r, toks.len());
+    let op = draw.below(r, 5);
+    if op == 0 {
+        toks[j] = token(draw.below(r, N_TOKENS));
+    } else if op == 1 {
+        let _ = text.remove_at(&mut toks, j);
+    } else if op == 2 {
+        let t = token(draw.below(r, N_TOKENS));
+        text.insert_at(&mut toks, j, t);
+    } else if op == 3 {
+        let i = draw.below(r, toks.len());
+        toks.swap(i, j);
+    } else {
+        let w = renumber(r, toks[j].as_slice());
+        match w {
+            Option.Some(t) => { toks[j] = t; }
+            Option.None => {}
+        }
+    }
+    lines[k] = text.join(toks.as_slice(), 32);
+    return text.join(lines.as_slice(), 10);
+}
+
+// Token t with the bytes from its first digit on replaced by a number: theirs (0 unless they are
+// all digits and at most 2^128 - 1) plus one or minus one (both modulo 2^128), or 2^32 - 1, or
+// 2^128 - 1. None, with nothing drawn, when t holds no digit.
+fn renumber<R: draw.Draw>(r: &mut R, t: &[u8]) -> Option<vec.Vec<u8>> {
+    let mut d = t.len();
+    for i in 0..t.len() {
+        if bytes.is_digit(t[i]) {
+            d = i;
+            break;
+        }
+    }
+    if d == t.len() { return Option.None; }
+    let n: text.U128 = match text.parse_u128(&t[d..t.len()]) {
+        Option.Some(x) => x,
+        Option.None => text.U128.{ hi: 0, lo: 0 },
+    };
+    let pick = draw.below(r, 4);
+    let m = if pick == 0 then text.add_one(n) else if pick == 1 then text.sub_one(n) else if pick == 2 then text.U128.{ hi: 0, lo: 0xffff_ffff } else text.U128.{ hi: 0xffff_ffff_ffff_ffff, lo: 0xffff_ffff_ffff_ffff };
+    let mut w = text.dup(&t[0..d]);
+    text.push_u128(&mut w, m);
+    return Option.Some(w);
+}
+
+fn line_change<R: draw.Draw>(r: &mut R, v: &[u8]) -> vec.Vec<u8> {
+    let mut lines = text.split(v, 10);
+    let i = draw.below(r, lines.len());
+    let j = draw.below(r, lines.len());
+    let op = draw.below(r, 3);
+    if op == 0 {
+        let _ = text.remove_at(&mut lines, i);
+    } else if op == 1 {
+        let l = text.dup(lines[i].as_slice());
+        text.insert_at(&mut lines, j, l);
+    } else {
+        lines.swap(i, j);
+    }
+    return text.join(lines.as_slice(), 10);
+}

@@ -105,7 +105,9 @@ impl Lines {
         for f in 0..need.len() {
             l.first.push(l.nl.len() as% u32);
             if !need[f] { continue; }
-            let flags = if f < ft.nsrc then newlines(set.file(f)) else newlines(ft.manifest(f - ft.nsrc));
+            let src = if f < ft.nsrc then set.file(f) else ft.manifest(f - ft.nsrc);
+            if src.len() > 0xffff_ffff { continue; }
+            let flags = newlines(src);
             let at = select.indices(flags.as_slice());
             l.nl.extend_from_slice(at.as_slice());
         }

@@ -15,7 +15,7 @@ cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-debug-elf-gate|stage1-guards [SECTION...]|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # One tree always tests the same random cases in `test` and `test-shard`: proptest draws them from
@@ -28,7 +28,7 @@ rand_part() {
 }
 case "$step" in
   fmt)     cargo fmt --all --check ;;
-  stave-fmt) cargo run -q --locked -p stave-cli -- fmt --check std runtime stage1/src stage1/prims stage1/ir stage1/opt stage1/obj stage1/be stage1/x64 stage1/betool ;;
+  stave-fmt) cargo run -q --locked -p stave-cli -- fmt --check std runtime stage1/src stage1/prims stage1/ir stage1/opt stage1/obj stage1/be stage1/x64 stage1/betool stage1/irmut ;;
   clippy)  cargo clippy --locked --workspace --all-targets -- -D warnings ;;
   build)   cargo build --locked --workspace "$@" ;;
   test)    fixed_seed; cargo test --locked --workspace "$@" ;;
@@ -89,6 +89,10 @@ case "$step" in
   # stage1's IR library against stage0's IR text: round trip of every dumped text, mutant verdicts.
   # K/N: only shard K of N of the corpus roots; the N shards together cover every root.
   stage1-ir-gate) sh tools/ci-step/stage1-ir-gate.sh "$@" ;;
+  # The IR text mutator in Stave (`stage1/irmut`): its unit tests, and its mutants of the reader
+  # fuzz corpus against stage0's, byte for byte (not in `check`: `stage1-ir-gate` compares the
+  # two on its own inputs).
+  stage1-irmut) sh tools/ci-step/stage1-irmut.sh ;;
   # stage1 optimizing itself: `ir emit --release`, `stage1 ir opt`, `ir build` make `stage1-fast`; its
   # output is the normal stage1's, and the conformance run programs built through the optimizer behave
   # as the plain release builds. Prints counts and times (no time is judged).
@@ -108,8 +112,19 @@ case "$step" in
   stage1-explain-gate) sh tools/ci-step/stage1-explain-gate.sh ;;
   # `stage1 test` against `stave test` on every directory of tests/conformance (not in `check`).
   stage1-corpus-diff) sh tools/ci-step/stage1-run-test-gate.sh corpus ;;
+  # `stage1 build` writes the same debug ELF as `stave build` on every program with run
+  # expectations, but for the programs of tools/ci-step/stage1-debug-elf-known.txt (capped; not in
+  # `check`).
+  stage1-debug-elf-gate) sh tools/ci-step/stage1-debug-elf-gate.sh ;;
+  # The file-based guards of the Rust compiler's tests, held to stage1 alone: tests/borrowcheck,
+  # the LANG.md blocks, the effects, loops, and dup goldens, the diagnostic JSON schema, the
+  # syntax limits (not in `check`; `stage1-guards SECTION...` runs the named sections).
+  stage1-guards) sh tools/ci-step/stage1-guards.sh "$@" ;;
+  # The pinned stage1 seed (tools/seed/SEED): `seed fetch`, `seed verify [release] [debug]`,
+  # `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
+  seed) sh tools/ci-step/seed.sh "$@" ;;
   # The unit tests of the stage1 library packages and of stage1 itself.
-  stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1/obj && cargo run -q --locked -p stave-cli -- test stage1/be && cargo run -q --locked -p stave-cli -- test stage1/x64 && cargo run -q --locked -p stave-cli -- test stage1/betool && cargo run -q --locked -p stave-cli -- test stage1 ;;
+  stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1/obj && cargo run -q --locked -p stave-cli -- test stage1/be && cargo run -q --locked -p stave-cli -- test stage1/x64 && cargo run -q --locked -p stave-cli -- test stage1/betool && cargo run -q --locked -p stave-cli -- test stage1/irmut && cargo run -q --locked -p stave-cli -- test stage1 ;;
   # LANG.md is at most 15000 tokens, ceil(bytes / 4) (no build).
   lang-budget) sh tools/ci-step/lang-budget.sh LANG.md 15000 ;;
   # No new class of fns with the same code in the shipped trees (stage1 with ir, prims, std, runtime

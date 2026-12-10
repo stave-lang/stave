@@ -1,0 +1,16 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at ops_simd_trap_scatter_bounds.stv:7:"
+//~ STDERR-CONTAINS "in main.vscatter (thread 0)"
+// `v.scatter` traps with Bounds when any index lane is >= `s.len()`.
+fn vscatter(xs: &mut [u32], idx: u16x4, v: u32x4) {
+    emulate {
+        v.scatter(xs, idx);
+    }
+}
+
+fn main() -> i32 {
+    let mut xs: [u32; 6] = [10, 11, 12, 13, 14, 15];
+    let idx = u16x4.load(&[0u16, 1, 2, 6], 0);
+    vscatter(&mut xs, idx, u32x4.load(&[1u32, 2, 3, 4], 0));
+    return 0;
+}

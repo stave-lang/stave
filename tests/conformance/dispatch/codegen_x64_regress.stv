@@ -1,0 +1,121 @@
+//~ TARGET x86_64-linux
+//~ ARGS --release
+//~ STDOUT codegen_x64_regress.stdout
+//~ EXIT 0
+// Release x86-64 codegen: 512-bit mask load/store across exit blocks (with and without 256-bit
+// vectors) followed by 128-bit SSE ops, plus scalar bool/f32/f64 identity casts preserving sNaNs.
+import std.io;
+import std.mem;
+
+fn copy_mask512(dst: &mut mask32x16, src: &mask32x16, flip: bool) needs(v4) {
+    let p = src as *const mask32x16;
+    let q = dst as *mut mask32x16;
+    let mut m = unsafe("src points to a live mask32x16") *p;
+    if flip {
+        m = ~m;
+    }
+    unsafe("dst points to a live mask32x16") { *q = m; }
+}
+
+fn load_mask512(src: &mask32x16, alt: mask32x16, pick: bool) -> mask32x16 needs(v4) {
+    let mut r = alt;
+    if pick {
+        let p = src as *const mask32x16;
+        r = unsafe("src points to a live mask32x16") *p;
+    }
+    return r;
+}
+
+fn store_mask512(dst: &mut mask32x16, m: mask32x16, flip: bool) needs(v4) {
+    let mut v = m;
+    if flip {
+        v = ~v;
+    }
+    let q = dst as *mut mask32x16;
+    unsafe("dst points to a live mask32x16") { *q = v; }
+}
+
+fn copy_mask512_ywide(dst: &mut mask32x16, src: &mask32x16, v: i32x8) -> i32x8 needs(v4) {
+    let p = src as *const mask32x16;
+    let q = dst as *mut mask32x16;
+    let m = unsafe("src points to a live mask32x16") *p;
+    unsafe("dst points to a live mask32x16") { *q = m; }
+    return v;
+}
+
+fn v4_mask_roundtrip(k: u32) -> u32 needs(v4) {
+    let src = mask32x16.first_n(k as usize);
+    let mut dst = mask32x16.none();
+    copy_mask512(&mut dst, &src, false);
+    let m1 = load_mask512(&dst, mask32x16.none(), true);
+    let mut dst2 = mask32x16.none();
+    store_mask512(&mut dst2, m1, false);
+    let y = copy_mask512_ywide(&mut dst, &dst2, i32x8.splat(3));
+    return (m1.to_bits() as u32) + (dst2.to_bits() as u32) + (y.reduce_add_wrap() as% u32);
+}
+
+fn base_mask_roundtrip(k: u32) -> u32 {
+    let m = (1u32 << k) - 1u32;
+    return m + m + 24u32;
+}
+
+dispatch fn mask_roundtrip(k: u32) -> u32 {
+    v4 => v4_mask_roundtrip,
+    _ => base_mask_roundtrip,
+}
+
+fn sse_follow(a: f32, b: f32) -> f32 {
+    let va = f32x4.splat(a);
+    let vb = f32x4.splat(b);
+    return (va + vb).reduce_add();
+}
+
+fn id_bool(x: bool) -> bool {
+    return x as bool;
+}
+
+fn id_f32(x: f32) -> (f32, f32, Option<f32>) {
+    return (x as f32, x as~ f32, x as? f32);
+}
+
+fn id_f64(x: f64) -> (f64, f64, Option<f64>) {
+    return (x as f64, x as~ f64, x as? f64);
+}
+
+fn main() -> i32 {
+    let rt = mask_roundtrip(5);
+    let sse = sse_follow(1.5f32, 2.5f32);
+
+    let k: u32 = 5;
+    let b0 = id_bool(true);
+    let b1 = id_bool(false);
+    let b2 = id_bool(k == 5);
+    let b3 = id_bool(k == 6);
+
+    let s32_a = mem.f32_from_bits(0x7f800001u32);
+    let s32_b = mem.f32_from_bits(0xff801234u32);
+    let (f0, f1, f2o) = id_f32(s32_a);
+    let (g0, g1, g2o) = id_f32(s32_b);
+    let f0b = mem.f32_bits(f0);
+    let f1b = mem.f32_bits(f1);
+    let f2b = mem.f32_bits(f2o.unwrap());
+    let g0b = mem.f32_bits(g0);
+    let g1b = mem.f32_bits(g1);
+    let g2b = mem.f32_bits(g2o.unwrap());
+
+    let s64_a = mem.f64_from_bits(0x7ff0000000000001u64);
+    let s64_b = mem.f64_from_bits(0xfff00000deadbeefu64);
+    let (d0, d1, d2o) = id_f64(s64_a);
+    let (e0, e1, e2o) = id_f64(s64_b);
+    let d0b = mem.f64_bits(d0);
+    let d1b = mem.f64_bits(d1);
+    let d2b = mem.f64_bits(d2o.unwrap());
+    let e0b = mem.f64_bits(e0);
+    let e1b = mem.f64_bits(e1);
+    let e2b = mem.f64_bits(e2o.unwrap());
+
+    io.print(f"{rt} {sse} {b0} {b1} {b2} {b3}\n");
+    io.print(f"{f0b} {f1b} {f2b} {g0b} {g1b} {g2b}\n");
+    io.print(f"{d0b} {d1b} {d2b} {e0b} {e1b} {e2b}\n");
+    return 0;
+}

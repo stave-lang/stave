@@ -1,0 +1,173 @@
+//~ STDOUT ops_simd_int_edges.stdout
+//~ EXIT 0
+// SIMD integer edge cases (<= 128-bit portable vectors): wrapping, saturating, abs_wrap,
+// div_const, emulated div_lanes, mul_hi, checked_add/sub/mul, shifts, reductions, scan_add_wrap,
+// popcount/clz/andnot, and portable lane counts 2..=16 across all scalar lane types.
+import std.io;
+
+fn show_i32(tag: &str, v: i32x4) {
+    let mut o: [i32; 4] = [0; 4];
+    v.store(&mut o, 0);
+    let (a, b, c, d) = (o[0], o[1], o[2], o[3]);
+    io.print(f"{tag}: {a} {b} {c} {d}\n");
+}
+
+fn show_u32(tag: &str, v: u32x4) {
+    let mut o: [u32; 4] = [0; 4];
+    v.store(&mut o, 0);
+    let (a, b, c, d) = (o[0], o[1], o[2], o[3]);
+    io.print(f"{tag}: {a} {b} {c} {d}\n");
+}
+
+fn show_u8(tag: &str, v: u8x4) {
+    let mut o: [u8; 4] = [0; 4];
+    v.store(&mut o, 0);
+    let (a, b, c, d) = (o[0], o[1], o[2], o[3]);
+    io.print(f"{tag}: {a} {b} {c} {d}\n");
+}
+
+fn main() -> i32 {
+    let min32: i32 = -2147483648;
+    let max32: i32 = 2147483647;
+    let a = i32x4.load(&[max32, min32, -1, 7], 0);
+    let b = i32x4.load(&[1, -1, min32, -2], 0);
+
+    show_i32("addw", a +% b);
+    show_i32("subw", a -% b);
+    show_i32("adds", a +| b);
+    show_i32("subs", a -| b);
+    show_i32("mulw", a *% b);
+    show_i32("muls", a *| b);
+    show_i32("min32", a.min(b));
+    show_i32("max32", a.max(b));
+    show_i32("absw", i32x4.load(&[min32, -5, 0, max32], 0).abs_wrap());
+    show_i32("divc", i32x4.load(&[9, -9, 10, min32], 0).div_const(-3));
+
+    let mut dv = i32x4.splat(0);
+    emulate {
+        dv = i32x4.load(&[7i32, -7, min32, 1], 0).div_lanes(i32x4.load(&[2i32, 2, 3, 1], 0));
+    }
+    show_i32("divl", dv);
+
+    let ua = u8x4.load(&[250u8, 1, 0, 255], 0);
+    let ub = u8x4.load(&[10u8, 2, 0, 255], 0);
+    show_u8("u8adds", ua +| ub);
+    show_u8("u8subs", u8x4.load(&[1u8, 5, 0, 255], 0) -| u8x4.load(&[2u8, 2, 0, 255], 0));
+    show_u8("u8muls", u8x4.load(&[16u8, 16, 1, 255], 0) *| u8x4.load(&[16u8, 15, 0, 2], 0));
+
+    // mul_hi across i32x4, u8x4, u64x2, i64x2
+    show_i32("mh32", i32x4.load(&[min32, min32, -1, max32], 0).mul_hi(i32x4.load(&[min32, max32, 1, max32], 0)));
+    show_u8("mh8", u8x4.load(&[255u8, 255, 16, 0], 0).mul_hi(u8x4.load(&[255u8, 2, 16, 9], 0)));
+    let u64m = u64x2.load(&[0xffff_ffff_ffff_ffffu64, 1u64 << 63], 0).mul_hi(u64x2.load(&[0xffff_ffff_ffff_ffffu64, 4], 0));
+    let mut u64o: [u64; 2] = [0; 2];
+    u64m.store(&mut u64o, 0);
+    let (u64a, u64b) = (u64o[0], u64o[1]);
+    let i64m = i64x2.load(&[-9223372036854775808i64, -1], 0).mul_hi(i64x2.load(&[-9223372036854775808i64, 1], 0));
+    let mut i64o: [i64; 2] = [0; 2];
+    i64m.store(&mut i64o, 0);
+    let (i64a, i64b) = (i64o[0], i64o[1]);
+    io.print(f"mh64: {u64a} {u64b} {i64a} {i64b}\n");
+
+    // checked_add / checked_sub / checked_mul
+    let c0 = i32x4.load(&[1i32, 2, 3, 4], 0).checked_add(i32x4.splat(1));
+    match c0 {
+        Option.Some(v) => { show_i32("chk_ok", v); }
+        Option.None => { io.print("chk_ok: none\n"); }
+    }
+    let c1 = i32x4.load(&[max32, 0, 0, 0], 0).checked_add(i32x4.load(&[1i32, 0, 0, 0], 0)).is_some();
+    let c2 = i32x4.load(&[0, min32, 0, 0], 0).checked_sub(i32x4.load(&[0i32, 1, 0, 0], 0)).is_some();
+    let c3 = i32x4.load(&[0i32, 0, 65536, 0], 0).checked_mul(i32x4.load(&[0i32, 0, 65536, 0], 0)).is_some();
+    let c4 = i32x4.load(&[1i32, -2, 3, -4], 0).checked_mul(i32x4.splat(10)).is_some();
+    io.print(f"chk: {c1} {c2} {c3} {c4}\n");
+
+    // shifts (vector and literal)
+    let sv = u32x4.load(&[1u32, 2, 3, 0x8000_0000], 0);
+    show_u32("shlv", sv << u32x4.load(&[0u32, 1, 31, 1], 0));
+    show_u32("shlw", sv <<% u32x4.load(&[32u32, 33, 63, 1], 0));
+    show_i32("shrk", i32x4.load(&[-8, 8, min32, -1], 0) >> 2);
+    show_u32("shru", u32x4.load(&[0xffff_ffffu32, 0x8000_0000, 1, 0], 0) >> 31);
+    let si8 = i8x4.load(&[-128i8, -1, 64, 1], 0) >> 7;
+    let su8 = u8x4.load(&[128u8, 255, 64, 1], 0) >> 7;
+    let mut si8o: [i8; 4] = [0; 4];
+    si8.store(&mut si8o, 0);
+    let (s8a, s8b, s8c, s8d) = (si8o[0], si8o[1], si8o[2], si8o[3]);
+    io.print(f"sh8: {s8a} {s8b} {s8c} {s8d}");
+    show_u8(" u8", su8);
+
+    // reductions, scan_add_wrap, popcount, clz, not, andnot
+    let r8 = i8x4.load(&[127i8, 1, -128, -1], 0);
+    let r8s = r8.reduce_add_wrap();
+    let r8mn = r8.reduce_min();
+    let r8mx = r8.reduce_max();
+    let r16s = u16x2.load(&[0xffffu16, 2], 0).reduce_add_wrap();
+    let r16a = u16x4.load(&[0xff0fu16, 0x0fff, 0xffff, 0xf0ff], 0).reduce_and();
+    let r16o = u16x4.load(&[1u16, 2, 4, 0x8000], 0).reduce_or();
+    io.print(f"red: {r8s} {r8mn} {r8mx} {r16s} {r16a} {r16o}\n");
+    show_u8("scan8", u8x4.load(&[200u8, 50, 10, 1], 0).scan_add_wrap());
+
+    let p16 = u16x2.load(&[0xffffu16, 0x0101], 0).popcount();
+    let z16 = u16x2.load(&[0u16, 1], 0).clz();
+    let mut p16o: [u16; 2] = [0; 2];
+    let mut z16o: [u16; 2] = [0; 2];
+    p16.store(&mut p16o, 0);
+    z16.store(&mut z16o, 0);
+    let (pa, pb, za, zb) = (p16o[0], p16o[1], z16o[0], z16o[1]);
+    io.print(f"cnt16: {pa} {pb} {za} {zb}\n");
+    show_u8("not8", ~u8x4.load(&[0xffu8, 0x0f, 0, 0xaa], 0));
+    show_u8("andn", u8x4.load(&[0xffu8, 0x0f, 0xf0, 0xaa], 0).andnot(u8x4.load(&[0x0fu8, 0xff, 0x0f, 0x55], 0)));
+
+    // every portable <= 128-bit vector shape: splat, add, reduce, lt, to_bits
+    let v_i8x2 = i8x2.splat(1);
+    let v_i8x4 = i8x4.splat(1);
+    let v_i8x8 = i8x8.splat(1);
+    let v_i8x16 = i8x16.splat(1);
+    let v_u8x2 = u8x2.splat(1);
+    let v_u8x4 = u8x4.splat(1);
+    let v_u8x8 = u8x8.splat(1);
+    let v_u8x16 = u8x16.splat(1);
+    let v_i16x2 = i16x2.splat(1);
+    let v_i16x4 = i16x4.splat(1);
+    let v_i16x8 = i16x8.splat(1);
+    let v_u16x2 = u16x2.splat(1);
+    let v_u16x4 = u16x4.splat(1);
+    let v_u16x8 = u16x8.splat(1);
+    let v_i32x2 = i32x2.splat(1);
+    let v_i32x4 = i32x4.splat(1);
+    let v_u32x2 = u32x2.splat(1);
+    let v_u32x4 = u32x4.splat(1);
+    let v_i64x2 = i64x2.splat(1);
+    let v_u64x2 = u64x2.splat(1);
+    let v_f32x2 = f32x2.splat(1.0);
+    let v_f32x4 = f32x4.splat(1.0);
+    let v_f64x2 = f64x2.splat(1.0);
+
+    let s_i8 = ((v_i8x2 +% v_i8x2).reduce_add_wrap() as i32)
+        + ((v_i8x4 +% v_i8x4).reduce_add_wrap() as i32)
+        + ((v_i8x8 +% v_i8x8).reduce_add_wrap() as i32)
+        + ((v_i8x16 +% v_i8x16).reduce_add_wrap() as i32);
+    let s_u8 = ((v_u8x2 +% v_u8x2).reduce_add_wrap() as u32)
+        + ((v_u8x4 +% v_u8x4).reduce_add_wrap() as u32)
+        + ((v_u8x8 +% v_u8x8).reduce_add_wrap() as u32)
+        + ((v_u8x16 +% v_u8x16).reduce_add_wrap() as u32);
+    let s_i16 = ((v_i16x2 +% v_i16x2).reduce_add_wrap() as i32)
+        + ((v_i16x4 +% v_i16x4).reduce_add_wrap() as i32)
+        + ((v_i16x8 +% v_i16x8).reduce_add_wrap() as i32);
+    let s_u16 = ((v_u16x2 +% v_u16x2).reduce_add_wrap() as u32)
+        + ((v_u16x4 +% v_u16x4).reduce_add_wrap() as u32)
+        + ((v_u16x8 +% v_u16x8).reduce_add_wrap() as u32);
+    let s_i32 = (v_i32x2 +% v_i32x2).reduce_add_wrap() + (v_i32x4 +% v_i32x4).reduce_add_wrap();
+    let s_u32 = (v_u32x2 +% v_u32x2).reduce_add_wrap() + (v_u32x4 +% v_u32x4).reduce_add_wrap();
+    let s_i64 = (v_i64x2 +% v_i64x2).reduce_add_wrap();
+    let s_u64 = (v_u64x2 +% v_u64x2).reduce_add_wrap();
+    let s_f32 = ((v_f32x2 + v_f32x2).reduce_add() as| i32) + ((v_f32x4 + v_f32x4).reduce_add() as| i32);
+    let s_f64 = (v_f64x2 + v_f64x2).reduce_add() as| i32;
+
+    let m_a = (v_i8x2 < (v_i8x2 +% v_i8x2)).to_bits();
+    let m_b = (v_u8x16 < (v_u8x16 +% v_u8x16)).to_bits();
+    let m_c = (v_i16x8 < (v_i16x8 +% v_i16x8)).to_bits();
+    let m_d = (v_u32x4 < (v_u32x4 +% v_u32x4)).to_bits();
+    let m_e = (v_f64x2 < (v_f64x2 + v_f64x2)).to_bits();
+    io.print(f"shapes: {s_i8} {s_u8} {s_i16} {s_u16} {s_i32} {s_u32} {s_i64} {s_u64} {s_f32} {s_f64} {m_a} {m_b} {m_c} {m_d} {m_e}\n");
+
+    return 0;
+}
