@@ -219,7 +219,7 @@ test fn switch_terminator_operands_and_bodiless_fn() {
 }
 
 fn pressure_body() -> &str {
-    return "fn @0 t.press(t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t2, t2, t2, t2) -> t0 {\nb0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0, %9: t0, %10: t0, %11: t0, %12: t0, %13: t0, %14: t2, %15: t2, %16: t2, %17: t2):\n  br b1()\nb1():\n  %18 = add t2 %14 %15\n  %19 = add t2 %16 %17\n  %20 = add t2 %18 %19\n  %21 = cast.sat t0 %20\n  %22 = add.wrap t0 %0 %1\n  %23 = add.wrap t0 %22 %2\n  %24 = add.wrap t0 %23 %3\n  %25 = add.wrap t0 %24 %4\n  %26 = add.wrap t0 %25 %5\n  %27 = add.wrap t0 %26 %6\n  %28 = add.wrap t0 %27 %7\n  %29 = add.wrap t0 %28 %8\n  %30 = add.wrap t0 %29 %9\n  %31 = add.wrap t0 %30 %10\n  %32 = add.wrap t0 %31 %11\n  %33 = add.wrap t0 %32 %12\n  %34 = add.wrap t0 %33 %13\n  %35 = add.wrap t0 %34 %21\n  ret %35\n}\n";
+    return "fn @0 t.press(t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t2, t2, t2, t2) -> t0 {\nb0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0, %9: t0, %10: t0, %11: t0, %12: t0, %13: t0, %14: t2, %15: t2, %16: t2, %17: t2):\n  br b1()\nb1():\n  %18 = add t2 %14 %15\n  %19 = add t2 %16 %17\n  %20 = add t2 %18 %19\n  %21 = add.wrap t0 %0 %1\n  %22 = add.wrap t0 %21 %2\n  %23 = add.wrap t0 %22 %3\n  %24 = add.wrap t0 %23 %4\n  %25 = add.wrap t0 %24 %5\n  %26 = add.wrap t0 %25 %6\n  %27 = add.wrap t0 %26 %7\n  %28 = add.wrap t0 %27 %8\n  %29 = add.wrap t0 %28 %9\n  %30 = add.wrap t0 %29 %10\n  %31 = add.wrap t0 %30 %11\n  %32 = add.wrap t0 %31 %12\n  %33 = add.wrap t0 %32 %13\n  %34 = cast.sat t0 %20\n  %35 = add.wrap t0 %33 %34\n  ret %35\n}\n";
 }
 
 test fn high_register_pressure_forces_spills_x64_and_a64() {
@@ -245,6 +245,12 @@ test fn high_register_pressure_forces_spills_x64_and_a64() {
     let ax_k0 = regalloc.color_graph(mx, &lvx, &igx, regalloc.TargetRegs.x64_with(0, 0));
     debug.assert(ax_k0.fn_spills.as_slice()[0] == 36, "k=0 spills all 36 values");
     debug.assert(regalloc.verify_allocation(mx, &lvx, &igx, &ax_k0), "x64 k=0 valid");
+
+    // Sentinel-range k_regs values are clamped below reserved sentinel ids.
+    let ax_huge = regalloc.color_graph(mx, &lvx, &igx, regalloc.TargetRegs.x64_with(regalloc.NO_REG, regalloc.NO_REG));
+    debug.assert(ax_huge.fn_spills.as_slice()[0] == 0, "clamped large k allocates without spills");
+    debug.assert(ax_huge.regs.gpr_k < regalloc.NO_REG - 2, "clamped gpr_k stays below sentinels");
+    debug.assert(regalloc.verify_allocation(mx, &lvx, &igx, &ax_huge), "clamped large k valid");
 
     // On AArch64 (14 X, 22 V), all 14 GPRs and 4 floats fit without spilling.
     let ld_a64 = build_ir("aarch64-linux", types_src, pressure_body());
@@ -314,7 +320,7 @@ test fn sequential_chain_reuses_single_register() {
 
 test fn multi_run_and_chunk_determinism() {
     let types_src = "type t0 int u 64\ntype t1 bool\ntype t2 float 64\n";
-    let body_src = "fn @0 t.diamond(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 10\n  cbr %2 b1() b2()\nb1():\n  %3 = add.wrap t0 %0 1\n  br b3(%3)\nb2():\n  %4 = sub.wrap t0 %0 1\n  br b3(%4)\nb3(%5: t0):\n  %6 = add.wrap t0 %5 %1\n  ret %6\n}\nfn @1 t.loop_sum(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  br b1(0, 0)\nb1(%2: t0, %3: t0):\n  %4 = lt t1 %2 %0\n  cbr %4 b2() b4()\nb2():\n  %5 = add.wrap t0 %2 1\n  br b3()\nb3():\n  %6 = add.wrap t0 %3 %1\n  %7 = add.wrap t0 %6 %2\n  br b1(%5, %7)\nb4():\n  ret %3\n}\nfn @2 t.press(t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t2, t2, t2, t2) -> t0 {\nb0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0, %9: t0, %10: t0, %11: t0, %12: t0, %13: t0, %14: t2, %15: t2, %16: t2, %17: t2):\n  br b1()\nb1():\n  %18 = add t2 %14 %15\n  %19 = add t2 %16 %17\n  %20 = add t2 %18 %19\n  %21 = cast.sat t0 %20\n  %22 = add.wrap t0 %0 %1\n  %23 = add.wrap t0 %22 %2\n  %24 = add.wrap t0 %23 %3\n  %25 = add.wrap t0 %24 %4\n  %26 = add.wrap t0 %25 %5\n  %27 = add.wrap t0 %26 %6\n  %28 = add.wrap t0 %27 %7\n  %29 = add.wrap t0 %28 %8\n  %30 = add.wrap t0 %29 %9\n  %31 = add.wrap t0 %30 %10\n  %32 = add.wrap t0 %31 %11\n  %33 = add.wrap t0 %32 %12\n  %34 = add.wrap t0 %33 %13\n  %35 = add.wrap t0 %34 %21\n  ret %35\n}\n";
+    let body_src = "fn @0 t.diamond(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  %2 = lt t1 %0 10\n  cbr %2 b1() b2()\nb1():\n  %3 = add.wrap t0 %0 1\n  br b3(%3)\nb2():\n  %4 = sub.wrap t0 %0 1\n  br b3(%4)\nb3(%5: t0):\n  %6 = add.wrap t0 %5 %1\n  ret %6\n}\nfn @1 t.loop_sum(t0, t0) -> t0 {\nb0(%0: t0, %1: t0):\n  br b1(0, 0)\nb1(%2: t0, %3: t0):\n  %4 = lt t1 %2 %0\n  cbr %4 b2() b4()\nb2():\n  %5 = add.wrap t0 %2 1\n  br b3()\nb3():\n  %6 = add.wrap t0 %3 %1\n  %7 = add.wrap t0 %6 %2\n  br b1(%5, %7)\nb4():\n  ret %3\n}\nfn @2 t.press(t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t0, t2, t2, t2, t2) -> t0 {\nb0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0, %8: t0, %9: t0, %10: t0, %11: t0, %12: t0, %13: t0, %14: t2, %15: t2, %16: t2, %17: t2):\n  br b1()\nb1():\n  %18 = add t2 %14 %15\n  %19 = add t2 %16 %17\n  %20 = add t2 %18 %19\n  %21 = add.wrap t0 %0 %1\n  %22 = add.wrap t0 %21 %2\n  %23 = add.wrap t0 %22 %3\n  %24 = add.wrap t0 %23 %4\n  %25 = add.wrap t0 %24 %5\n  %26 = add.wrap t0 %25 %6\n  %27 = add.wrap t0 %26 %7\n  %28 = add.wrap t0 %27 %8\n  %29 = add.wrap t0 %28 %9\n  %30 = add.wrap t0 %29 %10\n  %31 = add.wrap t0 %30 %11\n  %32 = add.wrap t0 %31 %12\n  %33 = add.wrap t0 %32 %13\n  %34 = cast.sat t0 %20\n  %35 = add.wrap t0 %33 %34\n  ret %35\n}\n";
     let ld = build_ir("x86_64-linux-v2", types_src, body_src);
     let m = &ld.m;
     let regs = regalloc.TargetRegs.x64_with(3, 2);

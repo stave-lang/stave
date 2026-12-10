@@ -34,6 +34,11 @@ const COLOR_SPILLED: u32 = 0xffff_fffe;
 const COLOR_INACTIVE: u32 = 0xffff_fffd;
 const REG_DEFAULT_CHUNK: usize = 64;
 
+fn clamp_k(k: u32) -> u32 {
+    if k >= COLOR_INACTIVE { return COLOR_INACTIVE - 1; }
+    return k;
+}
+
 pub struct TargetRegs {
     pub arch: u8,
     pub gpr_k: u32,
@@ -48,7 +53,7 @@ impl TargetRegs {
     }
 
     pub fn x64_with(gpr_k: u32, vec_k: u32) -> TargetRegs {
-        return TargetRegs.{ arch: TARGET_X64, gpr_k: gpr_k, vec_k: vec_k };
+        return TargetRegs.{ arch: TARGET_X64, gpr_k: clamp_k(gpr_k), vec_k: clamp_k(vec_k) };
     }
 
     pub fn a64() -> TargetRegs {
@@ -56,7 +61,7 @@ impl TargetRegs {
     }
 
     pub fn a64_with(gpr_k: u32, vec_k: u32) -> TargetRegs {
-        return TargetRegs.{ arch: TARGET_A64, gpr_k: gpr_k, vec_k: vec_k };
+        return TargetRegs.{ arch: TARGET_A64, gpr_k: clamp_k(gpr_k), vec_k: clamp_k(vec_k) };
     }
 
     pub fn for_module(m: &model.Module) -> TargetRegs {
@@ -230,15 +235,16 @@ fn collect_edge_chunks(m: &model.Module, lv: &live.Liveness, val_class: &[u8], c
             let pv = m.blk_val_lo.as_slice()[gb];
             let pn = m.blk_param_n.as_slice()[gb];
             for j in 0..pn {
-                let gp = vlo + pv + j;
-                remove_sorted(&mut cur_live, gp);
+                if pv < nv && j < nv - pv { remove_sorted(&mut cur_live, vlo + pv + j); }
             }
             for j in 0..pn {
+                if pv >= nv || j >= nv - pv { continue; }
                 let gp = vlo + pv + j;
                 let pc = val_class[gp as usize];
                 if pc == RC_NONE { continue; }
                 emit_clique_edges(gp, pc, cur_live.as_slice(), val_class, &mut ch.edges);
                 for j2 in j + 1..pn {
+                    if j2 >= nv - pv { continue; }
                     let gq = vlo + pv + j2;
                     if val_class[gq as usize] == pc && gp != gq {
                         ch.edges.push(search.pair(gp, gq));
@@ -296,7 +302,7 @@ fn hash_values(val_f: &[u32], val_lv: &[u32], hashes: &mut [u32]) {
     });
 }
 
-// Strict rank of every global value by `(xxhash32(func_id, local_val_id), func_id, local_val_id)`.
+// Strict rank of every global value by `(xxhash32(func_id_le || local_val_id_le), func_id, local_val_id)`.
 fn compute_priorities(m: &model.Module, lv: &live.Liveness) -> vec.Vec<u32> {
     let nv = lv.num_vals;
     if nv == 0 { return vec.Vec::<u32>.new(); }
@@ -356,22 +362,26 @@ fn select_indep_chunks(
     });
 }
 
-fn pick_color(u: u32, k: u32, adj_off: &[u32], adj_to: &[u32], color: &[u32], scratch: &mut vec.Vec<u64>) -> u32 {
+fn pick_color(u: u32, k_in: u32, adj_off: &[u32], adj_to: &[u32], color: &[u32], scratch: &mut vec.Vec<u64>) -> u32 {
+    let k = clamp_k(k_in);
     if k == 0 { return COLOR_SPILLED; }
     let ea = adj_off[u as usize] as usize;
     let eb = adj_off[u as usize + 1] as usize;
-    if k <= 64 {
+    let bound = (eb - ea) + 1;
+    let limit = if (k as usize) < bound then (k as usize) else bound;
+    let limit_u = limit as% u32;
+    if limit <= 64 {
         let mut used: u64 = 0;
         for e in ea..eb {
             let cw = color[adj_to[e] as usize];
-            if cw < k { used = used | (1u64 << (cw as u64)); }
+            if cw < limit_u { used = used | (1u64 << (cw as u64)); }
         }
-        let mask = if k == 64 then 0xffff_ffff_ffff_ffff else (1u64 << (k as u64)) - 1;
+        let mask = if limit == 64 then 0xffff_ffff_ffff_ffff else (1u64 << (limit as u64)) - 1;
         let avail = (~used) & mask;
         if avail == 0 { return COLOR_SPILLED; }
         return avail.ctz() as% u32;
     }
-    let words = ((k as usize) + 63) / 64;
+    let words = (limit + 63) / 64;
     scratch.clear();
     for _ in 0..words {
         scratch.push(0);
@@ -379,14 +389,14 @@ fn pick_color(u: u32, k: u32, adj_off: &[u32], adj_to: &[u32], color: &[u32], sc
     let sw = scratch.as_mut_slice();
     for e in ea..eb {
         let cw = color[adj_to[e] as usize];
-        if cw < k {
+        if cw < limit_u {
             let wi = (cw as usize) / 64;
             let bi = (cw as u64) % 64;
             sw[wi] = sw[wi] | (1u64 << bi);
         }
     }
     for wi in 0..words {
-        let rem = (k as usize) - wi * 64;
+        let rem = limit - wi * 64;
         let mask = if rem >= 64 then 0xffff_ffff_ffff_ffff else (1u64 << (rem as u64)) - 1;
         let avail = (~sw[wi]) & mask;
         if avail != 0 { return ((wi * 64) as% u32) + (avail.ctz() as% u32); }
@@ -415,6 +425,11 @@ fn assign_color_chunks(
 }
 
 pub fn color_graph_with_chunk(m: &model.Module, lv: &live.Liveness, ig: &InterferenceGraph, regs: TargetRegs, chunk_size: usize) -> Allocation {
+    let eff_regs = TargetRegs.{
+        arch: regs.arch,
+        gpr_k: clamp_k(regs.gpr_k),
+        vec_k: clamp_k(regs.vec_k),
+    };
     let nv = ig.num_vals;
     let nf = m.fns();
     let mut val_class = vec.Vec::<u8>.with_capacity(nv);
@@ -422,7 +437,7 @@ pub fn color_graph_with_chunk(m: &model.Module, lv: &live.Liveness, ig: &Interfe
     if nv == 0 {
         return Allocation.{
             num_vals: 0,
-            regs: regs,
+            regs: eff_regs,
             val_class: val_class,
             reg: vec.Vec::<u32>.new(),
             spill_slot: vec.Vec::<u32>.new(),
@@ -487,7 +502,7 @@ pub fn color_graph_with_chunk(m: &model.Module, lv: &live.Liveness, ig: &Interfe
         assign_color_chunks(
             batch.as_slice(),
             val_class.as_slice(),
-            regs,
+            eff_regs,
             ig.adj_off.as_slice(),
             ig.adj_to.as_slice(),
             color.as_slice(),
@@ -533,7 +548,7 @@ pub fn color_graph_with_chunk(m: &model.Module, lv: &live.Liveness, ig: &Interfe
     let fn_spills = if nf == 0 then vec.Vec::<u32>.new() else seg_reduce.sum_by_id(nf, spilled_flag.as_slice(), seg_ids.as_slice());
     return Allocation.{
         num_vals: nv,
-        regs: regs,
+        regs: eff_regs,
         val_class: val_class,
         reg: reg,
         spill_slot: spill_slot,
@@ -590,7 +605,7 @@ pub fn verify_allocation(m: &model.Module, lv: &live.Liveness, ig: &Interference
             if reg[u] != NO_REG || spill[u] != NO_SPILL { return false; }
             continue;
         }
-        let k = if c == RC_GPR then alloc.regs.gpr_k else alloc.regs.vec_k;
+        let k = clamp_k(if c == RC_GPR then alloc.regs.gpr_k else alloc.regs.vec_k);
         if reg[u] != NO_REG {
             if reg[u] >= k || spill[u] != NO_SPILL { return false; }
         } else {
