@@ -8,6 +8,7 @@ import be.layout;
 import ir.bytes;
 import ir.features;
 import ir.generated.ir_text_terminals as tk;
+import ir.load;
 import ir.model;
 import ir.read;
 import std.debug;
@@ -20,13 +21,24 @@ fn parse_ir(lines: &[&str]) -> read.Loaded {
         bytes.push_str(&mut o, lines[i]);
         o.push(10);
     }
+    let ld = load.load(o.as_slice());
+    debug.assert(ld.ok(), "IR text verifies");
+    return ld;
+}
+
+fn parse_raw_ir(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
     let ld = read.read(o.as_slice());
-    debug.assert(ld.ok(), "IR text reads");
+    debug.assert(ld.ok(), "raw IR text reads");
     return ld;
 }
 
 fn compile_casts(m: &model.Module, f: usize, release: bool) -> Result<(asm.FuncCode, usize), cg.Fault> {
-    let cx = cg.Ctx.new(m, release, features.BASELINE);
+    let cx = cg.Ctx.new(m, release, features.baseline(m.target));
     let mut an = analysis.Analysis.new();
     let mut walk = layout.MaskWalk.new();
     an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), release, f)?;
@@ -96,10 +108,10 @@ fn has_masked_word(code: &[u8], mask: u32, val: u32) -> bool {
     return false;
 }
 
-fn is_fault(r: Result<(asm.FuncCode, usize), cg.Fault>, kind: u8, sub: &str) -> bool {
+fn is_fault(r: Result<(asm.FuncCode, usize), cg.Fault>, kind: u8, want: &str) -> bool {
     return match r {
         Result.Ok(_) => false,
-        Result.Err(e) => e.kind == kind && bytes.find(e.msg.as_slice(), mem.str_bytes(sub)).is_some(),
+        Result.Err(e) => e.kind == kind && e.msg.as_slice().eq(mem.str_bytes(want)),
     };
 }
 
@@ -281,17 +293,17 @@ test fn runtime_int_char_ptr_float_and_half_casts() {
         "b0():",
         "  ret",
         "}",
-        "fn @1 t.int_kinds(t4, t2, t8) -> t4 {",
-        "b0(%0: t4, %1: t2, %2: t8):",
-        "  %3 = cast.wrap t1 %0",
-        "  %4 = cast t4 %1",
-        "  %5 = cast.wrap t6 %0",
-        "  %6 = cast.sat t0 %0",
-        "  %7 = cast.try t13 %0",
-        "  %8 = cast.try t14 %5",
-        "  %9 = cast t8 @0",
-        "  %10 = cast t5 %2",
-        "  ret %4",
+        "fn @1 t.int_kinds(t4, t2, t8, t6) -> t4 {",
+        "b0(%0: t4, %1: t2, %2: t8, %3: t6):",
+        "  %4 = cast.wrap t1 %0",
+        "  %5 = cast t4 %1",
+        "  %6 = cast t6 %3",
+        "  %7 = cast.sat t0 %0",
+        "  %8 = cast.try t13 %0",
+        "  %9 = cast.try t14 %0",
+        "  %10 = cast t8 @0",
+        "  %11 = cast t5 %2",
+        "  ret %5",
         "}",
         "fn @2 t.float_int_mix(t12, t11, t4, t5) -> t12 {",
         "b0(%0: t12, %1: t11, %2: t4, %3: t5):",
@@ -358,7 +370,7 @@ test fn cast_helpers_and_faults() {
     debug.assert(cast.is_op(tk.IR_T_CAST_DOT_TRY), "cast.try recognized");
     debug.assert(!cast.is_op(tk.IR_T_KW_ADD), "add is not cast");
 
-    let ld = parse_ir(&[
+    let ld = parse_raw_ir(&[
         "stave.ir 4 \"aarch64-linux\" debug checked",
         "decl d0 struct t.S",
         "type t0 int u 8",
@@ -403,7 +415,7 @@ test fn cast_helpers_and_faults() {
     debug.assert(is_fault(compile_casts(&ld.m, 4, false), cg.FK_MALFORMED, "not a cast op"), "non-cast op rejected");
 
     // Direct check of helper methods on Cg.
-    let cx = cg.Ctx.new(&ld.m, false, features.BASELINE);
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
     let mut an = analysis.Analysis.new();
     let mut walk = layout.MaskWalk.new();
     an.run(&ld.m, &cx.layouts, &mut walk, cx.tys.as_slice(), false, 5).unwrap();
