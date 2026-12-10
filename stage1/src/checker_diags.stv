@@ -10,6 +10,7 @@ import diag_forget;
 import diag_tc;
 import files;
 import flat_bounds;
+import holds;
 import intern;
 import items;
 import lex;
@@ -43,5 +44,7 @@ pub fn report(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ro
     let open = clauses.check(d, c, sg, ds, nm, lx, set, t, cut, tree);
     diag_forget.forget_views(d, c, sg, ds, md, nm, lx, set, t, cut);
     typedepth.body_types(d, c, lx, set, t);
+    holds.body_depths(d, c, sg, ds, md, lx, set, t, tree);
+    typedepth.closure_envs(d, c, sg, ds, lx, set, t, cut, tree);
     return (gap, open);
 }

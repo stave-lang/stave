@@ -17,7 +17,7 @@ import std.mem;
 
 const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\n";
 const SHAPES: &str = "pub struct Square { pub s: u32 }\n\nimpl Square {\n    fn hidden_new() -> u32 {\n        return 1;\n    }\n\n    pub fn open() -> u32 {\n        return 2;\n    }\n}\n\nstruct Veiled { v: u32 }\n\npub fn veiled() -> Veiled {\n    return Veiled.{ v: 8 };\n}\n";
-const MAIN: &str = "import shapes;\n\nfn base() {\n}\n\nfn fn_type_name() {\n    let h: fn() needs(AVX2) = base;\n}\n\nfn sig_name() needs(avx3) {\n}\n\nfn body_align() -> u32 {\n    let a: Option<&[u8 align 48]> = Option.None;\n    return 0;\n}\n\nfn sig_align(s: &[u8 align 24]) -> u8 {\n    return 0;\n}\n\nfn calls() -> u32 {\n    return shapes.Square.hidden_new();\n}\n\nfn names() -> u32 {\n    let f = shapes.Square.hidden_new;\n    return 0;\n}\n\nfn open() -> u32 {\n    return shapes.Square.open();\n}\n\nfn private_type() -> u32 {\n    let shapes.Veiled.{ v } = shapes.veiled();\n    return v;\n}\n\nfn main() -> i32 {\n    return 0;\n}\n";
+const MAIN: &str = "import shapes;\n\nfn base() {\n}\n\nfn fn_type_name() {\n    let h: fn() needs(AVX2) = base;\n}\n\nfn sig_name() needs(avx3) {\n}\n\nfn body_align() -> u32 {\n    let a: Option<&[u8 align 48]> = Option.None;\n    return 0;\n}\n\nfn sig_align(s: &[u8 align 24]) -> u8 {\n    return 0;\n}\n\nfn calls() -> u32 {\n    return shapes.Square.hidden_new();\n}\n\nfn names() -> u32 {\n    let f = shapes.Square.hidden_new;\n    return 0;\n}\n\nfn open() -> u32 {\n    return shapes.Square.open();\n}\n\nfn private_type() -> u32 {\n    let shapes.Veiled.{ v } = shapes.veiled();\n    return v;\n}\n\nfn main() -> i32 {\n    return 0;\n}\nfn body_spelled() {\n    let v: vec<f32, 4> = f32x4.splat(1.0);\n}\nfn sig_spelled(v: vec<f32, 4>) {\n}\n";
 
 fn run() -> (diag.Diags, tc_rows.Typeck, test_kit.Out) {
     let mut k = test_kit.kit();
@@ -41,6 +41,8 @@ test fn reports_of_earlier_stages_in_a_block() {
     let (_, tc, o) = run();
     debug.assert(test_static_sync.has_error(&tc, &o, "fn_type_name"), "a `needs` name of a fn type in the block");
     debug.assert(test_static_sync.has_error(&tc, &o, "body_align"), "a slice alignment in the block");
+    debug.assert(test_static_sync.has_error(&tc, &o, "body_spelled"), "a vector spelling in the block");
+    debug.assert(!test_static_sync.has_error(&tc, &o, "sig_spelled"), "a vector spelling of the signature");
     debug.assert(!test_static_sync.has_error(&tc, &o, "sig_name"), "a `needs` name of the signature");
     debug.assert(!test_static_sync.has_error(&tc, &o, "sig_align"), "a slice alignment of the signature");
     debug.assert(!test_static_sync.has_error(&tc, &o, "base"), "a body with no report");

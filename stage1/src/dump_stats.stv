@@ -222,9 +222,10 @@ pub fn bodies(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x86: bool) -> u6
     return n;
 }
 
-// The fn and method bodies the borrow checker checks: those the type checker found no error in.
+// The fn and method bodies the borrow checker checks: those the type checker found no error in
+// as stage0's does (`held_clean[d]`: decl d's error is only `tc_facts.B_HELD_ERR`'s).
 // `(count, known)`: `known` is false when a body's error state is not decided here.
-pub fn checked(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, x86: bool) -> (u64, bool) {
+pub fn checked(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, x86: bool, held_clean: &[bool]) -> (u64, bool) {
     let mut n: u64 = 0;
     for d in 0..ds.decls() {
         let k = ds.kind.as_slice()[d];
@@ -232,7 +233,7 @@ pub fn checked(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Ty
         if !typeck.is_body(sg, ds, tree, d, x86) { continue; }
         let b = tc.fx.body.as_slice()[d];
         if (b & (tc_facts.B_UNKNOWN | tc_facts.B_ERROR_UNK)) != 0 { return (0, false); }
-        if (b & tc_facts.B_ERROR) == 0 { n = n + 1; }
+        if (b & tc_facts.B_ERROR) == 0 || held_clean[d] { n = n + 1; }
     }
     return (n, true);
 }

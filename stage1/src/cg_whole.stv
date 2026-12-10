@@ -183,6 +183,9 @@ pub fn dispatch_arm_decls(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, nm: 
         let u = uses.last(it, (nm_node - d_base) as% u32);
         if u != NONE && uses.tag.as_slice()[u as usize] == resolve.TAG_DECL {
             let td = uses.target.as_slice()[u as usize];
+            if (td as usize) >= ds.decls() { continue; }
+            let tk = ds.kind.as_slice()[td as usize];
+            if tk != decls.DK_FN && tk != decls.DK_METHOD { continue; }
             let mut seen = false;
             for oi in 0..out.len() {
                 if out.as_slice()[oi] == td {

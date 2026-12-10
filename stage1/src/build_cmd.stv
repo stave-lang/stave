@@ -11,6 +11,7 @@ import callgraph;
 import callrules;
 import captures;
 import cg_ext;
+import cg_sizes;
 import checker_diags;
 import clauses;
 import consteval;
@@ -18,6 +19,7 @@ import decls;
 import diag;
 import diag_borrow;
 import diag_effects;
+import diag_forget;
 import diag_kinds;
 import diag_lex;
 import diag_manifest;
@@ -36,6 +38,8 @@ import ffi_check;
 import files;
 import fmt_cmd;
 import gates;
+import generated.node_kinds;
+import generated.version;
 import harness;
 import holds;
 import inherited;
@@ -72,6 +76,7 @@ import testgen;
 import text;
 import threads;
 import typeck;
+import typedepth;
 import unsafety;
 import ir.bytes;
 import ir.canon;
@@ -120,6 +125,8 @@ pub struct Cli {
     pub parse_only: bool,
     pub emit: bool,
     pub help: bool,
+    // `-V` / `--version` as the first argument: print the version, whatever follows
+    pub version: bool,
     pub release: bool,
     pub root: string.String,
     pub out: Option<string.String>,
@@ -140,7 +147,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, summary: false };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, summary: false };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -172,6 +179,13 @@ pub struct BuildOut {
     pub shown: usize,
     pub observed: harness.Observed,
     pub tests: harness.TestSet,
+}
+
+// What `--version` prints on stdout: stage0's line with its own name in the parentheses. The
+// number is the workspace version, from the generated `version` module.
+pub fn version_text() -> string.String {
+    let v: &str = version.VERSION;
+    return f"stave {v} (stage1)\n";
 }
 
 pub fn usage(msg: &str) -> i32 {
@@ -220,6 +234,11 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
         let mut h = Cli.defaults(false);
         h.help = true;
         return Result.Ok(h);
+    }
+    if text.eq_str(cmd.as_bytes(), "-V") || text.eq_str(cmd.as_bytes(), "--version") {
+        let mut v = Cli.defaults(false);
+        v.version = true;
+        return Result.Ok(v);
     }
     if !text.eq_str(cmd.as_bytes(), "build") && !text.eq_str(cmd.as_bytes(), "check") {
         return Result.Err(f"unknown command `{cmd}` (stage1 runs build, check, run, test, fmt, loops, dup, and ir)");
@@ -316,7 +335,27 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Cli
     return Result.Ok(cli);
 }
 
-// The source bytes `(file, lo, hi)` of decl k's node, as the type checker finds it (its item's
+// Returns true when any error diagnostic in (ef, es) falls within [lo, hi) of file f,
+// ignoring `skip_off` when it is not idx.NONE (duplicate decl errors on fn names).
+fn has_error_in_span(ef: &[u32], es: &[u32], f: u32, lo: u32, hi: u32, skip_off: u32) -> bool {
+    for j in 0..ef.len() {
+        if ef[j] != f { continue; }
+        let s = es[j];
+        if s < lo || s >= hi { continue; }
+        if skip_off != idx.NONE && s == skip_off { continue; }
+        return true;
+    }
+    return false;
+}
+
+fn span_from_toks(lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, t0: u32, t1: u32) -> Option<(u32, u32, u32)> {
+    if t1 <= t0 { return Option.None; }
+    let (f, lo, _) = modules.tok_span(lx, set, toks, t0);
+    let (_, s1, z1) = modules.tok_span(lx, set, toks, t1 - 1);
+    return Option.Some((f, lo, s1 + z1));
+}
+
+// The source bytes `(file, lo, hi)` of decl k's AST node, as the type checker finds it (its item's
 // base plus its own offset); None when it has none.
 fn decl_bytes(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> Option<(u32, u32, u32)> {
     let it = if k < ds.item.len() then ds.item.as_slice()[k] else idx.NONE;
@@ -324,15 +363,36 @@ fn decl_bytes(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &
     if it == idx.NONE || rel == idx.NONE { return Option.None; }
     let g = tree.item_node.as_slice()[it as usize] as usize + rel as usize;
     if g >= tree.tok.len() { return Option.None; }
-    let t0 = tree.tok.as_slice()[g - tree.size.as_slice()[g] as usize];
-    let t1 = tree.tok_end.as_slice()[g];
-    if t1 <= t0 { return Option.None; }
-    let (f, lo, _) = modules.tok_span(lx, set, toks, t0);
-    let (_, s1, z1) = modules.tok_span(lx, set, toks, t1 - 1);
-    return Option.Some((f, lo, s1 + z1));
+    return span_from_toks(lx, set, toks, tree.tok.as_slice()[g], tree.tok_end.as_slice()[g]);
 }
 
-// The declarations of each item, for `reaches_failed`: those of item I are
+// Per decl: its error flag is only `tc_facts.B_HELD_ERR`'s and no error diagnostic of d lies in
+// its source, so stage0's checker leaves the body without an error.
+fn held_clean(d: &diag.Diags, c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens) -> vec.Vec<bool> {
+    let mut out = vec.Vec::<bool>.new();
+    for k in 0..ds.decls() {
+        let b = if k < c.fx.body.len() then c.fx.body.as_slice()[k] else 0u8;
+        let mut clean = false;
+        if b & tc_facts.B_HELD_ERR != 0 {
+            match decl_bytes(k, ds, tree, lx, set, toks) {
+                Option.None => {}
+                Option.Some(r) => {
+                    let (f, lo, hi) = r;
+                    clean = true;
+                    for i in 0..d.file.len() {
+                        if d.severity(i) != 0 || d.file.as_slice()[i] != f { continue; }
+                        let s = d.start.as_slice()[i];
+                        if s >= lo && s < hi { clean = false; }
+                    }
+                }
+            }
+        }
+        out.push(clean);
+    }
+    return out;
+}
+
+// The declarations of each item, for `reaches_unworded`: those of item I are
 // `decl[at[I]..at[I + 1]]`.
 struct Reach {
     at: vec.Vec<u32>,
@@ -369,12 +429,51 @@ impl Reach {
     }
 }
 
-// Whether decl k reaches a failed declaration other than itself: one the type checker marked bad,
-// or a const, static, type alias, or field whose type has an error. Reached are the items whose
-// declarations the names of k's item use (resolution rows), and theirs, transitively. The error
-// flag of a const or static also stands for such a declaration's error, which no diagnostic in
-// k's own source can be taken to word.
-fn reaches_failed(k: u32, rc: &Reach, c: &tc_rows.Typeck, ds: &decls.Decls, names: &resolve.Names, ty: &[u32]) -> bool {
+// Resolves the covering declaration for failed decl d through recorded cycle/dependency chains.
+fn resolve_cover(cx: &consteval.Cx, d: u32) -> u32 {
+    let mut cur = d;
+    let n = cx.fail_cover.len();
+    let lim = if n < 64 then n else 64;
+    for _ in 0..lim {
+        if (cur as usize) >= n { return cur; }
+        let nx = cx.fail_cover.as_slice()[cur as usize];
+        if nx == idx.NONE || nx == cur { return cur; }
+        cur = nx;
+    }
+    return cur;
+}
+
+fn decl_worded(k: usize, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, ef: &[u32], es: &[u32]) -> bool {
+    match decl_bytes(k, ds, tree, lx, set, toks) {
+        Option.None => { return false; }
+        Option.Some(b) => {
+            let (f, lo, hi) = b;
+            for j in 0..ef.len() {
+                if ef[j] == f && es[j] >= lo && es[j] < hi { return true; }
+            }
+            return false;
+        }
+    }
+}
+
+fn decl_failed(r: u32, c: &tc_rows.Typeck, cx: &consteval.Cx, ds: &decls.Decls) -> bool {
+    let ri = r as usize;
+    let rk = ds.kind.as_slice()[ri];
+    if rk != decls.DK_CONST && rk != decls.DK_STATIC && rk != decls.DK_TYPE_ALIAS && rk != decls.DK_FIELD { return false; }
+    if (rk == decls.DK_CONST || rk == decls.DK_STATIC) && effects_ir.decl_has_error(c, r) { return true; }
+    if (rk == decls.DK_CONST || rk == decls.DK_STATIC) && ri < cx.consts.state.len() && cx.consts.state.as_slice()[ri] == consteval.CV_FAIL { return true; }
+    if ri >= cx.ty.len() { return true; }
+    let ty = cx.ty.as_slice()[ri];
+    return ty == types.ERR || consteval.has_error(&cx.tab, ty);
+}
+
+fn is_reach_decl(k: u8) -> bool {
+    return k == decls.DK_CONST || k == decls.DK_STATIC || k == decls.DK_TYPE_ALIAS || k == decls.DK_FIELD || k == decls.DK_STRUCT || k == decls.DK_ENUM || k == decls.DK_VARIANT;
+}
+
+// Whether const or static decl k transitively reaches any failed const, static, type alias, or
+// field whose covering declaration has no error diagnostic in its source span.
+fn reaches_unworded(k: u32, rc: &Reach, c: &tc_rows.Typeck, cx: &consteval.Cx, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, names: &resolve.Names, ef: &[u32], es: &[u32]) -> bool {
     let n_items = rc.at.len() - 1;
     let start = ds.item.as_slice()[k as usize];
     if start == idx.NONE || (start as usize) >= n_items { return true; }
@@ -387,16 +486,18 @@ fn reaches_failed(k: u32, rc: &Reach, c: &tc_rows.Typeck, ds: &decls.Decls, name
         let it = work.pop().unwrap();
         for j in rc.at.as_slice()[it as usize]..rc.at.as_slice()[it as usize + 1] {
             let r = rc.decl.as_slice()[j as usize];
-            if r == k { continue; }
-            if effects_ir.decl_has_error(c, r) { return true; }
+            if r == k || !decl_failed(r, c, cx, ds) { continue; }
+            let cov = resolve_cover(cx, r);
+            if !decl_worded(cov as usize, ds, tree, lx, set, toks, ef, es) { return true; }
             let rk = ds.kind.as_slice()[r as usize];
-            let typed = rk == decls.DK_CONST || rk == decls.DK_STATIC || rk == decls.DK_TYPE_ALIAS || rk == decls.DK_FIELD;
-            if typed && ((r as usize) >= ty.len() || ty[r as usize] == types.ERR) { return true; }
+            if cov != r && (rk == decls.DK_CONST || rk == decls.DK_STATIC) && effects_ir.decl_has_error(c, r) && !decl_worded(r as usize, ds, tree, lx, set, toks, ef, es) {
+                if (r as usize) >= cx.const_end_only.len() || !cx.const_end_only.as_slice()[r as usize] { return true; }
+            }
         }
         let mut x = search.lower_bound(names.item.as_slice(), it);
         while x < names.item.len() && names.item.as_slice()[x] == it {
             let t = names.target.as_slice()[x];
-            if names.tag.as_slice()[x] == resolve.TAG_DECL && t != idx.NONE && (t as usize) < ds.decls() {
+            if names.tag.as_slice()[x] == resolve.TAG_DECL && t != idx.NONE && (t as usize) < ds.decls() && is_reach_decl(ds.kind.as_slice()[t as usize]) {
                 let ti = ds.item.as_slice()[t as usize];
                 if ti != idx.NONE && (ti as usize) < n_items && !seen.as_slice()[ti as usize] {
                     seen.as_mut_slice()[ti as usize] = true;
@@ -409,12 +510,251 @@ fn reaches_failed(k: u32, rc: &Reach, c: &tc_rows.Typeck, ds: &decls.Decls, name
     return false;
 }
 
-// Whether the type checker marked a body bad (`B_ERROR`) with no error diagnostic of rows in its
-// source: stage0 reports a code there stage1 does not word yet. A body stage0 leaves silent for
-// using an error declaration (an item dropped for a syntax error, a failed import) looks the
-// same, so it counts too, whatever other errors the run has. A const or static counts too when
-// it reaches a failed declaration (`reaches_failed`): its flag may stand for that one's error.
-fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, names: &resolve.Names, ty: &[u32]) -> bool {
+fn tok_span_has_error(ef: &[u32], es: &[u32], lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, t0: u32, t1: u32, skip_off: u32) -> bool {
+    match span_from_toks(lx, set, toks, t0, t1) {
+        Option.None => { return false; }
+        Option.Some(b) => {
+            let (f, lo, hi) = b;
+            return has_error_in_span(ef, es, f, lo, hi, skip_off);
+        }
+    }
+}
+
+fn has_lost_range(names: &resolve.Names, it: u32, lo_n: u32, hi_n: u32) -> bool {
+    let lo = search.lower_bound(names.lost.as_slice(), search.pair(it, lo_n));
+    let hi = search.upper_bound(names.lost.as_slice(), search.pair(it, hi_n));
+    return lo < hi;
+}
+
+fn node_range_rel(tree: &ast.Ast, base: usize, rel: u32) -> (u32, u32) {
+    let g = base + rel as usize;
+    let lo = (g - tree.size.as_slice()[g] as usize - base) as% u32;
+    return (lo, rel);
+}
+
+fn trait_ref_has_err(sg: &sigs.Sigs, tr: u32) -> bool {
+    if tr == idx.NONE || (tr as usize) >= sg.b_args.rows() { return false; }
+    let args = sg.b_args.row(tr as usize);
+    let mut i: usize = 0;
+    while i + 2 < args.len() {
+        if args[i] == types.GA_TYPE && consteval.has_error(&sg.cx.tab, args[i + 1]) { return true; }
+        i = i + 3;
+    }
+    return false;
+}
+
+fn fn_sig_has_error(sg: &sigs.Sigs, d: usize) -> bool {
+    if d < sg.cx.ty.len() && consteval.has_error(&sg.cx.tab, sg.cx.ty.as_slice()[d]) { return true; }
+    if d < sg.params.rows() {
+        let ps = sg.params.row(d);
+        for i in 0..ps.len() {
+            if consteval.has_error(&sg.cx.tab, ps[i]) { return true; }
+        }
+    }
+    return false;
+}
+
+fn gens_has_const_err(sg: &sigs.Sigs, d: usize) -> bool {
+    if d + 1 >= sg.cx.gens.lo.len() { return false; }
+    let lo = sg.cx.gens.lo.as_slice()[d] as usize;
+    let hi = sg.cx.gens.lo.as_slice()[d + 1] as usize;
+    for r in lo..hi {
+        if sg.cx.gens.is_const.as_slice()[r] && consteval.has_error(&sg.cx.tab, sg.cx.gens.cty.as_slice()[r]) { return true; }
+    }
+    return false;
+}
+
+// Whether declaration d itself failed at signature or declaration level (never a pure fn body error).
+fn decl_sig_failed(sg: &sigs.Sigs, ds: &decls.Decls, d: u32) -> bool {
+    let u = d as usize;
+    if u >= ds.decls() { return false; }
+    let dk = ds.kind.as_slice()[u];
+    if dk == decls.DK_ERROR { return true; }
+    if gens_has_const_err(sg, u) { return true; }
+    if dk == decls.DK_TYPE_ALIAS || dk == decls.DK_FIELD {
+        return u < sg.cx.ty.len() && consteval.has_error(&sg.cx.tab, sg.cx.ty.as_slice()[u]);
+    }
+    if dk == decls.DK_CONST || dk == decls.DK_STATIC {
+        if u < sg.cx.ty.len() && consteval.has_error(&sg.cx.tab, sg.cx.ty.as_slice()[u]) { return true; }
+        return u < sg.cx.consts.state.len() && sg.cx.consts.state.as_slice()[u] == consteval.CV_FAIL;
+    }
+    if dk == decls.DK_IMPL {
+        if u < sg.cx.ty.len() && consteval.has_error(&sg.cx.tab, sg.cx.ty.as_slice()[u]) { return true; }
+        return u < sg.trait_ref.len() && trait_ref_has_err(sg, sg.trait_ref.as_slice()[u]);
+    }
+    if dk == decls.DK_VARIANT { return fn_sig_has_error(sg, u); }
+    if dk == decls.DK_FN || dk == decls.DK_METHOD || dk == decls.DK_TRAIT_METHOD {
+        if fn_sig_has_error(sg, u) { return true; }
+        let par = ds.parent.as_slice()[u];
+        if dk == decls.DK_METHOD && par != idx.NONE && ds.kind.as_slice()[par as usize] == decls.DK_IMPL {
+            let p = par as usize;
+            if p < sg.cx.ty.len() && consteval.has_error(&sg.cx.tab, sg.cx.ty.as_slice()[p]) { return true; }
+            if p < sg.trait_ref.len() && trait_ref_has_err(sg, sg.trait_ref.as_slice()[p]) { return true; }
+        }
+    }
+    return false;
+}
+
+fn push_if_failed(sg: &sigs.Sigs, ds: &decls.Decls, seen: &mut [bool], work: &mut vec.Vec<u32>, t: u32) {
+    if t != idx.NONE && (t as usize) < seen.len() && !seen[t as usize] && decl_sig_failed(sg, ds, t) {
+        seen[t as usize] = true;
+        work.push(t);
+    }
+}
+
+fn field_decl_by_index(ds: &decls.Decls, parent: u32, pos: u32) -> u32 {
+    let mut j = search.lower_bound(ds.mem_key.as_slice(), search.pair(parent, 0));
+    while j < ds.mem_key.len() && (ds.mem_key.as_slice()[j] >> 32) == (parent as u64) {
+        let fd = ds.mem_decl.as_slice()[j];
+        if ds.kind.as_slice()[fd as usize] == decls.DK_FIELD && ds.index.as_slice()[fd as usize] == pos {
+            return fd;
+        }
+        j = j + 1;
+    }
+    return idx.NONE;
+}
+
+fn push_range_failed_deps(names: &resolve.Names, it: u32, lo_n: u32, hi_n: u32, excl_lo: u32, excl_hi: u32, sg: &sigs.Sigs, ds: &decls.Decls, seen: &mut [bool], work: &mut vec.Vec<u32>) {
+    let mut x = search.lower_bound(names.item.as_slice(), it);
+    while x < names.item.len() && names.item.as_slice()[x] == it {
+        let nd = names.node.as_slice()[x];
+        if nd > hi_n { break; }
+        if nd >= lo_n && (excl_lo == idx.NONE || nd < excl_lo || nd > excl_hi) && names.tag.as_slice()[x] == resolve.TAG_DECL {
+            push_if_failed(sg, ds, seen, work, names.target.as_slice()[x]);
+        }
+        x = x + 1;
+    }
+}
+
+fn check_impl_header(ef: &[u32], es: &[u32], sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, names: &resolve.Names, par: u32, seen: &mut [bool], work: &mut vec.Vec<u32>) -> bool {
+    let p = par as usize;
+    let it = ds.item.as_slice()[p];
+    let p_rel = ds.node.as_slice()[p];
+    if it == idx.NONE || p_rel == idx.NONE || !tree.ok(it as usize) { return false; }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let gn_g = consteval.child(tree, base, base + p_rel as usize, node_kinds.KIND_GENERICS);
+    let gn = if gn_g == idx.NONE then idx.NONE else (gn_g as usize - base) as% u32;
+    let nodes = [ds.impl_self_ty.as_slice()[p], ds.impl_trait_ty.as_slice()[p], gn];
+    for i in 0..nodes.len() {
+        let r = nodes[i];
+        if r == idx.NONE { continue; }
+        let g = base + r as usize;
+        if g < tree.tok.len() && tok_span_has_error(ef, es, lx, set, toks, tree.tok.as_slice()[g], tree.tok_end.as_slice()[g], idx.NONE) { return true; }
+        let (lo_n, hi_n) = node_range_rel(tree, base, r);
+        if has_lost_range(names, it, lo_n, hi_n) { return true; }
+        push_range_failed_deps(names, it, lo_n, hi_n, idx.NONE, idx.NONE, sg, ds, seen, work);
+    }
+    return false;
+}
+
+// Whether silent `B_ERROR` (without `B_RULE_ERR`) on fn or method k traces back to an already
+// reported upstream failure (`DK_ERROR`, `names.lost`, or a failed signature/alias/const/field
+// whose failure reaches an upstream diagnostic in rows).
+fn body_is_cascade(k: usize, ef: &[u32], es: &[u32], c: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, names: &resolve.Names) -> bool {
+    let it0 = if k < ds.item.len() then ds.item.as_slice()[k] else idx.NONE;
+    let rel0 = if k < ds.node.len() then ds.node.as_slice()[k] else idx.NONE;
+    if it0 == idx.NONE || rel0 == idx.NONE || !tree.ok(it0 as usize) { return false; }
+    let base0 = tree.item_node.as_slice()[it0 as usize] as usize;
+    let (lo0, hi0) = node_range_rel(tree, base0, rel0);
+    if has_lost_range(names, it0, lo0, hi0) { return true; }
+
+    let n_decls = ds.decls();
+    let mut seen = vec.Vec::<bool>.with_capacity(n_decls);
+    for _ in 0..n_decls { seen.push(false); }
+    seen.as_mut_slice()[k] = true;
+    let mut work = vec.Vec::<u32>.new();
+    push_range_failed_deps(names, it0, lo0, hi0, idx.NONE, idx.NONE, sg, ds, seen.as_mut_slice(), &mut work);
+    if ds.kind.as_slice()[k] == decls.DK_METHOD {
+        let par0 = ds.parent.as_slice()[k];
+        if par0 != idx.NONE && ds.kind.as_slice()[par0 as usize] == decls.DK_IMPL {
+            seen.as_mut_slice()[par0 as usize] = true;
+            if check_impl_header(ef, es, sg, ds, tree, lx, set, toks, names, par0, seen.as_mut_slice(), &mut work) { return true; }
+        }
+    }
+    let k_u32 = k as% u32;
+    let lp = if k < c.last_pass.len() then c.last_pass.as_slice()[k] else 0u32;
+    for r in 0..c.fx.d.len() {
+        if c.fx.d.as_slice()[r] != k_u32 || c.fx.pass.as_slice()[r] != lp { continue; }
+        let t = c.fx.decl.as_slice()[r];
+        push_if_failed(sg, ds, seen.as_mut_slice(), &mut work, t);
+        let fk = c.fx.kind.as_slice()[r];
+        if (fk == tc_facts.T_FIELD || fk == tc_facts.T_COLUMN) && t != idx.NONE {
+            let fd = field_decl_by_index(ds, t, c.fx.idx.as_slice()[r]);
+            push_if_failed(sg, ds, seen.as_mut_slice(), &mut work, fd);
+        }
+    }
+
+    while work.len() > 0 {
+        let d = work.pop().unwrap();
+        let u = d as usize;
+        let rk = ds.kind.as_slice()[u];
+        if rk == decls.DK_ERROR { return true; }
+        let it = ds.item.as_slice()[u];
+        let rel = ds.node.as_slice()[u];
+        if it == idx.NONE || rel == idx.NONE || !tree.ok(it as usize) { continue; }
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        if rk == decls.DK_IMPL {
+            if check_impl_header(ef, es, sg, ds, tree, lx, set, toks, names, d, seen.as_mut_slice(), &mut work) { return true; }
+            continue;
+        }
+        let g = base + rel as usize;
+        if g >= tree.tok.len() { continue; }
+        let (lo_n, hi_n) = node_range_rel(tree, base, rel);
+        if rk == decls.DK_FN || rk == decls.DK_METHOD || rk == decls.DK_TRAIT_METHOD {
+            let blk = consteval.child(tree, base, g, node_kinds.KIND_BLOCK);
+            let t_end = if blk != idx.NONE then tree.tok.as_slice()[blk as usize] else tree.tok_end.as_slice()[g];
+            if tok_span_has_error(ef, es, lx, set, toks, tree.tok.as_slice()[g], t_end, ds.off.as_slice()[u]) { return true; }
+            let mut ex_lo = idx.NONE;
+            let mut ex_hi = idx.NONE;
+            if blk != idx.NONE {
+                let blk_rel = (blk as usize - base) as% u32;
+                let (blo, bhi) = node_range_rel(tree, base, blk_rel);
+                ex_lo = blo;
+                ex_hi = bhi;
+            }
+            if ex_lo == idx.NONE && has_lost_range(names, it, lo_n, hi_n) { return true; }
+            if ex_lo != idx.NONE && ((ex_lo > lo_n && has_lost_range(names, it, lo_n, ex_lo - 1)) || (ex_hi < hi_n && has_lost_range(names, it, ex_hi + 1, hi_n))) { return true; }
+            push_range_failed_deps(names, it, lo_n, hi_n, ex_lo, ex_hi, sg, ds, seen.as_mut_slice(), &mut work);
+            if rk == decls.DK_METHOD {
+                let par = ds.parent.as_slice()[u];
+                if par != idx.NONE && ds.kind.as_slice()[par as usize] == decls.DK_IMPL && !seen.as_slice()[par as usize] {
+                    seen.as_mut_slice()[par as usize] = true;
+                    work.push(par);
+                }
+            }
+            continue;
+        }
+        if tok_span_has_error(ef, es, lx, set, toks, tree.tok.as_slice()[g], tree.tok_end.as_slice()[g], idx.NONE) { return true; }
+        if has_lost_range(names, it, lo_n, hi_n) { return true; }
+        push_range_failed_deps(names, it, lo_n, hi_n, idx.NONE, idx.NONE, sg, ds, seen.as_mut_slice(), &mut work);
+        if rk == decls.DK_FIELD || rk == decls.DK_VARIANT {
+            let mut own = ds.parent.as_slice()[u];
+            if own != idx.NONE && ds.kind.as_slice()[own as usize] == decls.DK_VARIANT { own = ds.parent.as_slice()[own as usize]; }
+            if own != idx.NONE {
+                let o_rel = ds.node.as_slice()[own as usize];
+                if o_rel != idx.NONE {
+                    let og_g = consteval.child(tree, base, base + o_rel as usize, node_kinds.KIND_GENERICS);
+                    if og_g != idx.NONE {
+                        let og = (og_g as usize - base) as% u32;
+                        let (glo, ghi) = node_range_rel(tree, base, og);
+                        let gg = base + og as usize;
+                        if gg < tree.tok.len() && tok_span_has_error(ef, es, lx, set, toks, tree.tok.as_slice()[gg], tree.tok_end.as_slice()[gg], idx.NONE) { return true; }
+                        push_range_failed_deps(names, it, glo, ghi, idx.NONE, idx.NONE, sg, ds, seen.as_mut_slice(), &mut work);
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// Whether the type checker marked a body bad (`B_ERROR`) with no error diagnostic covering it:
+// stage0 reports a code there stage1 does not word yet. A body marked only from its nodes whose
+// use reaches a reported failure (`body_is_cascade`) is accepted as stage0 leaves it silent; any
+// rule error (`B_RULE_ERR`) or unexplained error body is refused. A const or static's error flag
+// may stand for a cycle or dependency (`resolve_cover`) and requires every reached failed
+// declaration to be covered by an error diagnostic (`reaches_unworded`).
+fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, lx: &lex.Lexer, set: &source.SourceSet, toks: &lex.Tokens, names: &resolve.Names) -> bool {
     let mut ef = vec.Vec::<u32>.new();
     let mut es = vec.Vec::<u32>.new();
     for k in 0..rows.len() {
@@ -425,30 +765,46 @@ fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, ds: &de
     }
     // built at the first const or static with an error
     let mut reach = vec.Vec::<Reach>.new();
+    let cx = &sg.cx;
     for k in 0..c.fx.body.len() {
         if !effects_ir.decl_has_error(c, k as% u32) { continue; }
+        let dk = ds.kind.as_slice()[k];
+        let fn_decl = dk == decls.DK_FN || dk == decls.DK_METHOD;
+        let is_val = dk == decls.DK_CONST || dk == decls.DK_STATIC;
+        let skip = if fn_decl then ds.off.as_slice()[k] else idx.NONE;
+        let mut said = false;
         match decl_bytes(k, ds, tree, lx, set, toks) {
-            Option.None => { return true; }
+            Option.None => {
+                if !is_val { return true; }
+            }
             Option.Some(b) => {
                 let (f, lo, hi) = b;
-                let mut said = false;
-                for j in 0..ef.len() {
-                    if ef.as_slice()[j] == f && es.as_slice()[j] >= lo && es.as_slice()[j] < hi { said = true; }
-                }
-                if !said { return true; }
+                said = has_error_in_span(ef.as_slice(), es.as_slice(), f, lo, hi, skip);
             }
         }
-        let dk = ds.kind.as_slice()[k];
-        if dk == decls.DK_CONST || dk == decls.DK_STATIC {
+        if !said {
+            if fn_decl {
+                if (c.fx.body.as_slice()[k] & tc_facts.B_RULE_ERR) != 0 { return true; }
+                if !body_is_cascade(k, ef.as_slice(), es.as_slice(), c, sg, ds, tree, lx, set, toks, names) { return true; }
+            } else if is_val {
+                let ok_sig = k < cx.const_end_only.len() && cx.const_end_only.as_slice()[k];
+                let cov = resolve_cover(cx, k as% u32) as usize;
+                if !ok_sig || cov == k || !decl_worded(cov, ds, tree, lx, set, toks, ef.as_slice(), es.as_slice()) { return true; }
+            } else {
+                return true;
+            }
+        }
+        if is_val {
             if reach.len() == 0 { reach.push(Reach.new(ds, tree.item_node.len() - 1)); }
-            if reaches_failed(k as% u32, &reach.as_slice()[0], c, ds, names, ty) { return true; }
+            if reaches_unworded(k as% u32, &reach.as_slice()[0], c, cx, ds, tree, lx, set, toks, names, ef.as_slice(), es.as_slice()) { return true; }
         }
     }
     return false;
 }
 
 // Scans built/refused MIR bodies, returning first `(S_INTERNAL, S_UNSUPPORTED, S_UNKNOWN)`
-// indices (`mir.NONE` if absent).
+// indices (`mir.NONE` if absent). Of the unknown bodies, the first the checker left a gap in
+// (`mir.checker_gap`) comes before the rest: its refusal names the earlier stage.
 pub fn mir_scan(m: &mir.Mir) -> (u32, u32, u32) {
     let mut ice = mir.NONE;
     let mut unsup = mir.NONE;
@@ -459,7 +815,7 @@ pub fn mir_scan(m: &mir.Mir) -> (u32, u32, u32) {
             ice = b as% u32;
         } else if st == mir.S_UNSUPPORTED && unsup == mir.NONE {
             unsup = b as% u32;
-        } else if st == mir.S_UNKNOWN && unk == mir.NONE {
+        } else if st == mir.S_UNKNOWN && (unk == mir.NONE || (!mir.checker_gap(m.why.as_slice()[unk as usize]) && mir.checker_gap(m.why.as_slice()[b]))) {
             unk = b as% u32;
         }
     }
@@ -493,10 +849,11 @@ fn emit_no_main(d: &mut diag.Diags, fl: &files.FileList, md: &modules.Modules, d
 }
 
 // Why a partial run is refused: the run's own reason, else the first refused job's (`lw.U_*`,
-// 0: none), and the refusal's message.
-fn partial_refusal(lo: &lw.Lower) -> (u8, vec.Vec<u8>) {
+// 0: none), and the refusal's message. With `checker` only a part refused for what the checker
+// left bad (`lw.U_ERROR`) counts, and none gives (0, empty).
+fn partial_refusal(lo: &lw.Lower, checker: bool) -> (u8, vec.Vec<u8>) {
     let mut out = vec.Vec::<u8>.new();
-    if lo.run_why != 0 {
+    if lo.run_why != 0 && (!checker || lo.run_why == lw.U_ERROR) {
         bytes.push_str(&mut out, lw.why_text(lo.run_why));
         if lo.run_what.len() > 0 {
             out.push(32);
@@ -505,8 +862,8 @@ fn partial_refusal(lo: &lw.Lower) -> (u8, vec.Vec<u8>) {
         return (lo.run_why, out);
     }
     for j in 0..lo.jobs.len() {
-        if lo.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED {
-            let why = lo.jobs.why.as_slice()[j];
+        let why = lo.jobs.why.as_slice()[j];
+        if lo.jobs.done.as_slice()[j] == lw_job_st.D_REFUSED && (!checker || why == lw.U_ERROR) {
             bytes.push_str(&mut out, lw.why_text(why));
             let w = lo.jobs.what_of(j);
             if w.len() > 0 {
@@ -516,7 +873,7 @@ fn partial_refusal(lo: &lw.Lower) -> (u8, vec.Vec<u8>) {
             return (why, out);
         }
     }
-    bytes.push_str(&mut out, "unbuilt lowering item");
+    if !checker { bytes.push_str(&mut out, "unbuilt lowering item"); }
     return (0, out);
 }
 
@@ -601,26 +958,39 @@ fn lower_and_emit(
     let done = lw.lower_mode(&mut lo, &mut module, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86, target_row, base, cli.release);
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut c.tq, &mut lo.tq);
-    if done { stats.add_timed(dump_stats.S_LOWER, time.now_ns() - t_lower, module.fns() as u64); }
+    // a `check` lowers to find what its checker leaves to lowering; stage0's has no `lower` line
+    if done && cli.wants_ir_pipeline() { stats.add_timed(dump_stats.S_LOWER, time.now_ns() - t_lower, module.fns() as u64); }
     let part = done && dump_lir.partial(&lo);
+    // stage0's `check` does not lower: a program its lowering refuses is whole for a check
+    if !done && lo.state == lw.S_REFUSED && !cli.wants_ir_pipeline() { return; }
     if !done {
         *lir_state = lo.state;
         *lir_stage = string.String.from_str("lower");
         lir_msg.extend_from_slice(lo.err_msg.as_slice());
         return;
     }
-    // `check` that dumps no stage past `lir` stops at lowering: promotion verifies the module,
-    // which is a build step (a program stage1 has no diagnostic for yet may fail it).
+    // `check` that dumps no stage past `lir` stops at lowering and the verifier, before the build
+    // steps of promotion. Stage0's checker reports what this one leaves to them (an instance's
+    // layout, a size past u64, an aligned access): a part refused for what the checker left bad,
+    // or a module the verifier rejects, refuses the check with the line a build says.
     if !cli.is_build && !cli.tests && !cli.wants(D_IR | D_OPT) {
         if !part {
             if cli.release { module.mode = model.MODE_RELEASE; }
             canon.canon(&mut module);
         }
-        *lir_out = Option.Some(dump_lir.lir_txt(&module, &lo));
+        let txt = dump_lir.lir_txt(&module, &lo);
+        let (why, msg) = if part then partial_refusal(&lo, true) else (lw.U_ERROR, ir_build.verify_why(txt.as_slice()));
+        if msg.len() > 0 {
+            *lir_state = lw.S_REFUSED;
+            *lir_stage = string.String.from_str(if part then lw.why_stage(why) else lw.VERIFY_STAGE);
+            *lir_msg = msg;
+            return;
+        }
+        if cli.wants(D_LIR) { *lir_out = Option.Some(txt); }
         return;
     }
     if part {
-        let (why, msg) = partial_refusal(&lo);
+        let (why, msg) = partial_refusal(&lo, false);
         *lir_state = lw.S_REFUSED;
         *lir_stage = string.String.from_str(lw.why_stage(why));
         *lir_msg = msg;
@@ -773,11 +1143,13 @@ impl Short {
     // comes with or after the reason here that caused it. An `inherited` reason leaves the
     // borrow checker's codes final (`fmt_cmd.is_final`) only where no other reason has a body
     // the borrow checker did not judge (`mir`, `borrowck`): next to one it is said as `typeck`.
-    fn say_earliest(&self, other: &[u8], err_buf: &mut vec.Vec<u8>) {
+    // Such a body (`unjudged_body`) counts whether or not other names it: the command line with
+    // worded errors does not push its line, and says the same stage as the runner all the same.
+    fn say_earliest(&self, other: &[u8], unjudged_body: bool, err_buf: &mut vec.Vec<u8>) {
         let mut best = other;
         let mut rank: u32 = if other.len() > 0 then refusal_rank(other) else 256;
         let mut own = false;
-        let mut unjudged = rank == fmt_cmd.ST_BORROWCK as u32;
+        let mut unjudged = unjudged_body || rank == fmt_cmd.ST_BORROWCK as u32;
         for k in 0..self.lines.len() {
             let line = self.lines.as_slice()[k].as_bytes();
             let r = refusal_rank(line);
@@ -851,9 +1223,10 @@ fn refused(
         fmt_cmd.push_refusal(err_buf, "borrowck", mem.str_bytes(mir_why));
         return true;
     }
-    // a body MIR building does not judge: the borrow checker's codes for it are not known
+    // a body MIR building does not judge: the borrow checker's codes for it are not known, nor
+    // the checker's where the gap is its own
     if gaps && mir_unk {
-        fmt_cmd.push_refusal(err_buf, "mir", mem.str_bytes(unk_why));
+        fmt_cmd.push_refusal(err_buf, unknown_stage(unk_why), mem.str_bytes(unk_why));
         return true;
     }
     // stage0's `build` command refuses a library; its test pipeline finds no `fn main` in it,
@@ -871,6 +1244,16 @@ fn refused(
         return true;
     }
     return false;
+}
+
+// The stage a refusal of a body MIR building left unknown names, by its reason's name
+// (`mir.why_text`): `typeck` for a gap of the checker (`mir.checker_gap`), else `mir`.
+pub fn unknown_stage(why: &str) -> &str {
+    let w = mem.str_bytes(why);
+    for q in 0..mir.Q_COUNT {
+        if mir.checker_gap(q as% u8) && text.eq_str(w, mir.why_text(q as% u8)) { return "typeck"; }
+    }
+    return "mir";
 }
 
 // Resolves exit status after rendering diagnostics (`3 > 2 > 1`): a run whose diagnostics may be
@@ -922,7 +1305,7 @@ pub fn resolve_status(
     let mut own = vec.Vec::<u8>.new();
     let stop = refused(is_build, conformance, is_lib, sigs_ok, over, has_errs, worded, mir_unsup, mir_unk, mir_why, unk_why, typeck_gap, lir_state, lir_stage, lir_msg, &mut own);
     if short.any() || stop {
-        short.say_earliest(own.as_slice(), err_buf);
+        short.say_earliest(own.as_slice(), mir_unsup || mir_unk, err_buf);
         return fmt_cmd.EXIT_USAGE;
     }
     if has_errs { return fmt_cmd.EXIT_USER; }
@@ -1102,7 +1485,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if clause_open {
         short.add("typeck", mem.str_bytes(clauses.REFUSAL));
     }
-    let reasons = [tc_facts.O_VALUE, tc_facts.O_LOOKUP, tc_facts.O_VIEW_ARG, tc_facts.O_LITERAL];
+    let reasons = [tc_facts.O_VALUE, tc_facts.O_LOOKUP, tc_facts.O_VIEW_ARG, tc_facts.O_LITERAL, tc_facts.O_LITERAL_ARG, tc_facts.O_SIZE, tc_facts.O_SHIFT];
     for k in 0..reasons.len() {
         if value_open & reasons[k] != 0 { short.add("typeck", mem.str_bytes(tc_facts.open_refusal(reasons[k]))); }
     }
@@ -1132,7 +1515,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if cli.wants(D_MIR) { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
             let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
             borrow_unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, cli.wants(D_FLOW), cli.wants(D_BORROW), &mut flow_out, &mut borrow_out);
-            let (n_checked, checked_known) = dump_stats.checked(&sg, &ds, &tree, c, x86);
+            let held = held_clean(&d, c, &ds, &tree, &lx, set, &toks);
+            let (n_checked, checked_known) = dump_stats.checked(&sg, &ds, &tree, c, x86, held.as_slice());
             if checked_known {
                 stats.mark(dump_stats.S_BORROWCK, &mut clock, n_checked);
             } else {
@@ -1166,6 +1550,21 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     short.add(effects_report.capped_stage(&cg), mem.str_bytes(effects_report.refusal_capped(&cg)));
                 }
             }
+            // an instance or a drop glue whose types are too deep: stage0 reports it, this run
+            // does not word it
+            if !cg.capped && !dp.fired() {
+                let deep_at = holds.inst_depths(&mut sg, &ds, &md, &tree, c, &cg);
+                if deep_at == holds.INST_OPEN {
+                    short.add(holds.INST_STAGE, mem.str_bytes(holds.INST_REFUSAL));
+                } else if deep_at != holds.INST_NONE {
+                    let (f, s, z) = diag_forget.site_span(&lx, set, &toks, &cut, deep_at);
+                    typedepth.report(&mut d, f, s, z);
+                }
+            }
+            // an instance whose values or type queries may pass stage0's size checks (E0911)
+            if !cg.capped && !dp.fired() && cg_sizes.instances_open(&mut sg, &ds, &tree, c, &cg) {
+                short.add("typeck", mem.str_bytes(tc_facts.SIZE_REFUSAL));
+            }
             // a chain the depth check did not follow may hold an instance past the depth where
             // the graph has more instances of one generic than the depth; and where the order it
             // reads sites in may decide, its 'none' is not stage0's
@@ -1188,7 +1587,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
-            if !borrow_unsolved && !mir_ice && ((body_err && unworded_body_error(&d, so_far.as_slice(), c, &ds, &tree, &lx, set, &toks, &res, sg.cx.ty.as_slice())) || sig_gap) { typeck_gap = true; }
+            if !borrow_unsolved && !mir_ice && ((body_err && unworded_body_error(&d, so_far.as_slice(), c, &sg, &ds, &tree, &lx, set, &toks, &res)) || sig_gap) { typeck_gap = true; }
             let mut kn_opt: Option<lw_known.Known> = Option.None;
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && !err_now && !body_err && !cg.capped {
                 let kn0 = lw_known.build(fl, &md, &ds, &nm, c);
@@ -1241,10 +1640,11 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             // a lock-rank diagnostic left out for a note at a site not known, or every one
             if rank_lost != ranks.LOST_NONE {
                 let why = ranks.refusal(rank_lost);
-                short.add("lower", mem.str_bytes(why));
+                let rank_stage = ranks.refusal_stage(rank_lost);
+                short.add(rank_stage, mem.str_bytes(why));
                 if lir_state == lw.S_OK {
                     lir_state = lw.S_REFUSED;
-                    lir_stage = string.String.from_str("lower");
+                    lir_stage = string.String.from_str(rank_stage);
                     lir_msg.extend_from_slice(mem.str_bytes(why));
                 }
             }
@@ -1278,7 +1678,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if lone_short && (!cli.effects || d.has_errors(after_ranks.as_slice())) {
                 short.add("recursion", mem.str_bytes(recursion.LONE_REFUSAL));
             }
-            let can_lower = cli.wants_ir_pipeline() && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
+            // `check` lowers too: lowering decides checks stage0's checker makes
+            // (`lower_and_emit`); `effects` lowers in its own pass
+            let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {
                 no_lower_lines = cli.is_build;
                 lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &lx, &mut stats, &mut stack_out);
@@ -1372,6 +1774,10 @@ pub fn run() -> i32 {
     }
     if cli.help {
         io.print(USAGE);
+        return fmt_cmd.EXIT_OK;
+    }
+    if cli.version {
+        io.print(version_text().as_str());
         return fmt_cmd.EXIT_OK;
     }
     cli.summary = true;

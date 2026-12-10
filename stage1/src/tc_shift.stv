@@ -48,8 +48,10 @@ impl tc_rows.Typeck {
             if tab.tag_of(el) != types.TK_INT { continue; }
             // a literal group's amount is a literal: no path has one
             let (st, amt) = self.shift_amount(sg, ds, set, t, cut, tree, c, !tc_rows.is_lit(v));
+            // stage0's rule reads a value this stage lacks: the check is open (the run refused)
             if st == AMT_UNKNOWN {
                 self.stage0_only();
+                self.fx.open_why(self.cur_d, self.pass, tc_facts.O_SHIFT);
                 continue;
             }
             if st == AMT_NONE || amt < tab.int_bits(el) as u64 { continue; }
@@ -90,7 +92,12 @@ impl tc_rows.Typeck {
             if d == NONE || d as usize >= ds.decls() { return (AMT_NONE, 0); }
             let (st, ty, neg, mag) = consteval.const_value(&sg.cx, d);
             if st == consteval.CV_FAIL { return (AMT_NONE, 0); }
-            if st != consteval.CV_OK { return (AMT_UNKNOWN, 0); }
+            if st != consteval.CV_OK {
+                // stage0's rule takes an int value only, of the declared type
+                let dt = sg.cx.ty.as_slice()[d as usize];
+                if dt == NONE || dt == ERR || sg.cx.tab.tag_of(dt) != types.TK_INT { return (AMT_NONE, 0); }
+                return (AMT_UNKNOWN, 0);
+            }
             if ty == NONE || ty == ERR || sg.cx.tab.tag_of(ty) != types.TK_INT || (neg && mag != 0) { return (AMT_NONE, 0); }
             return (AMT_VALUE, mag);
         }

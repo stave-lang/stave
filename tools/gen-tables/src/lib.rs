@@ -13,6 +13,8 @@
 //! [`classes`]: stage1's form of the SIMD lowering tables (classes only).
 //!
 //! [`opt`]: the release optimizer's table (`crates/stave-ir/tables/opt.toml`).
+//!
+//! [`version`]: stage1's copy of the workspace version (`Cargo.toml`).
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -24,6 +26,7 @@ pub mod classes;
 pub mod intrinsics;
 pub mod known;
 pub mod opt;
+pub mod version;
 
 /// One target architecture: its table, its generated file, its tiers in order.
 pub struct Arch {
@@ -462,6 +465,13 @@ pub fn generate(root: &Path) -> Result<Vec<(&'static str, String)>, String> {
             },
             Err(e) => errors.push(format!("{table}: {e}")),
         }
+    }
+    match std::fs::read_to_string(root.join(version::TABLE)) {
+        Ok(t) => match version::generate(&t) {
+            Ok(c) => out.push((version::STAVE_OUT, gen_hash::stamp(&c, &[(version::TABLE, t.as_bytes())]))),
+            Err(e) => errors.push(e),
+        },
+        Err(e) => errors.push(format!("{}: {e}", version::TABLE)),
     }
     if errors.is_empty() { Ok(out) } else { Err(errors.join("\n")) }
 }

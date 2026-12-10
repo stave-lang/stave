@@ -379,9 +379,9 @@ names them.
   is written only by a `--release` build (cli.md). `lir` gates the lowering alone, `ir` adds the
   bounds prover and the witness checker, `opt` the release passes stage0 has: from the same
   `ir` text, stage1's `ir opt --passes=base` text equals stage0's `opt` text. The full pipeline,
-  inlining included, is gated by the gates of [opt-passes.md](opt-passes.md). While stage1's
-  lowering is partial its `lir.txt` marks what it did not make, and the gate compares the rest
-  by key (`tools/ci-step/stage1-gate.sh`): the first line ends in ` ?`; a fn it did not lower is
+  inlining included, is gated by the gates of [opt-passes.md](opt-passes.md). Where stage1's
+  lowering leaves a record out its `lir.txt` marks it, and the gate fails on any such text
+  (`tools/ci-step/stage1-gate.sh`): the first line ends in ` ?`; a fn it did not lower is
   its header line without the ` {` and the body, ending in ` ? REASON [WORD]` (REASON names the
   form or the part of lowering that is missing, WORD what met it); a static without a value is
   its `static` line ending in ` ?`, without `data` and `ref` lines; a run that is not whole adds

@@ -744,6 +744,13 @@ impl Mir {
     }
 }
 
+// Whether unknown reason q is the checker's gap, not the builder's: a body the checker did not
+// check, or left a type or its kinds unknown in, may hold a type-check error stage0 words. Those
+// reasons are the first ones, `Q_NOT_CHECKED` through `Q_KIND`.
+pub fn checker_gap(q: u8) -> bool {
+    return q <= Q_KIND;
+}
+
 // The name of unknown reason q (a `Q_*`).
 pub fn why_text(q: u8) -> &str {
     let names = ["not-checked", "type", "kind", "contract", "pattern", "match", "for", "closure", "spawn", "f-string", "borrow", "deref", "method", "field", "index", "try", "struct-literal", "fn-value", "user-operator", "coercion", "static", "old", "builtin-fn", "target", "path", "callee", "finding", "cast", "form", "chain", "self-check", "init"];

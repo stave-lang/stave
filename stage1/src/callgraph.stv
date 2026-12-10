@@ -169,6 +169,12 @@ pub struct Graph {
     // per node: a non-generic user fn whose out-edges are stage0's: its body checked cleanly within
     // limits, or checked with an error (no out-edges in either graph)
     pub sure_fn: vec.Vec<bool>,
+    // the nodes of user fns whose body was checked with an error and whose value no body stage0
+    // walks surely takes (`fn_value_taken` not `VT_EDGE`): stage0's graph has such a fn only as a
+    // node an edge makes (it is no root there); of them, those whose value a body may take that
+    // stage0 may walk (`VT_UNSURE`: whether stage0 has its node is not known here)
+    pub err_fns: vec.Vec<u32>,
+    pub err_unsure: vec.Vec<u32>,
     // per CSR edge in `to`: true for `spawn` / `thread.start` spawn edges
     pub e_spawn: vec.Vec<bool>,
     // per CSR edge: a value site made it (a call through a fn value, a fn value passed to a
@@ -188,6 +194,10 @@ pub struct Graph {
     // a reason `whole` is false that no open node shows: an edge may lack anywhere (else each
     // edge that lacks leaves an open node, and what reaches no open node has all its edges)
     pub unplaced: bool,
+    // some open node may lack an edge: false when every open node is open only because stage0's
+    // answer for its body may be an error where this graph read all its edges (`St.doubt`), so
+    // with `unplaced` false the graph has every edge and node stage0's has; true when not known
+    pub lacks: bool,
     pub truncated: bool,
     // a call of a live body has no edge to its callee (`W_CALL`): the effects of what reaches it
     // are not known, whatever else made the graph not whole
@@ -270,6 +280,8 @@ impl Graph {
             lib: vec.Vec::<bool>.new(),
             plain: vec.Vec::<bool>.new(),
             sure_fn: vec.Vec::<bool>.new(),
+            err_fns: vec.Vec::<u32>.new(),
+            err_unsure: vec.Vec::<u32>.new(),
             e_spawn: vec.Vec::<bool>.new(),
             e_value: vec.Vec::<bool>.new(),
             e_deny: vec.Vec::<u8>.new(),
@@ -279,6 +291,7 @@ impl Graph {
             whole: true,
             why: W_NONE,
             unplaced: false,
+            lacks: true,
             truncated: false,
             unresolved: false,
             capped: false,
@@ -450,6 +463,15 @@ struct St {
     cur_cover: u8,
     last_tos: vec.Vec<u32>,
     mk: Wants,
+    // `build_all`: the nodes open only because stage0's answer for their body may be an error
+    // (no out-edges) where this graph read every edge of it (`expand_fn`, `sure` false); marked
+    // open once every other reason to open a node has been read
+    doubt: vec.Vec<u32>,
+    // the body being read is doubted (`sure_ctx` false): its requests (`rq_dfrom`, `rq_dto`) make
+    // the instances they ask for doubted, not open (`weak_open`)
+    doubt_ctx: bool,
+    rq_dfrom: vec.Vec<u32>,
+    rq_dto: vec.Vec<u32>,
 }
 
 // The calls of a built-in generic whose arguments are types the table does not have yet: per
@@ -726,43 +748,41 @@ fn same_span(g: &Graph, a: u32, b: u32) -> bool {
 
 // Notes that the node being expanded asks for node v, when stage0 expands it as read here.
 fn request(st: &mut St, v: u32) {
-    if !st.sure_ctx || st.cur == NONE { return; }
+    if st.cur == NONE { return; }
+    if !st.sure_ctx {
+        if st.doubt_ctx {
+            st.rq_dfrom.push(st.cur);
+            st.rq_dto.push(v);
+        }
+        return;
+    }
     st.rq_from.push(st.cur);
     st.rq_to.push(v);
 }
 
 // Opens each instance that may not exist in stage0: one not reached from a fn (stage0 has a
 // node for every non-generic fn with a checked body) along the requests of bodies stage0
-// expands as read here.
-fn weak_open(g: &mut Graph, st: &St) {
+// expands as read here. One reached only through the requests of doubted bodies as well
+// (`St.doubt_ctx`) is doubted as they are: every program stage0 accepts has it.
+fn weak_open(g: &mut Graph, st: &mut St) {
     let n = g.nodes();
-    let m = st.rq_from.len();
-    let mut lo = col.filled(n + 1, 0u32);
-    for j in 0..m {
-        let f = st.rq_from.as_slice()[j] as usize;
-        let c = lo.as_slice()[f + 1] + 1;
-        lo.as_mut_slice()[f + 1] = c;
-    }
-    for i in 0..n {
-        let c = lo.as_slice()[i + 1] + lo.as_slice()[i];
-        lo.as_mut_slice()[i + 1] = c;
-    }
-    let mut fill = col.filled(n, 0u32);
-    let mut to = col.filled(m, 0u32);
-    for j in 0..m {
-        let f = st.rq_from.as_slice()[j] as usize;
-        let at = lo.as_slice()[f] + fill.as_slice()[f];
-        to.as_mut_slice()[at as usize] = st.rq_to.as_slice()[j];
-        let c = fill.as_slice()[f] + 1;
-        fill.as_mut_slice()[f] = c;
-    }
     let mut seeds = col.filled(n, false);
     for v in 0..n {
         if g.kind.as_slice()[v] == NK_FN && g.args(v as% u32).len() == 0 { seeds.as_mut_slice()[v] = true; }
     }
-    let strong = reach(n, lo.as_slice(), to.as_slice(), seeds.as_slice());
+    // forward along the requests: the nodes that reach a seed over the reversed pairs
+    let strong = layout.reach(n, st.rq_to.as_slice(), st.rq_from.as_slice(), seeds.as_slice());
+    let mut af = vec.Vec::<u32>.new();
+    let mut at = vec.Vec::<u32>.new();
+    af.extend_from_slice(st.rq_from.as_slice());
+    af.extend_from_slice(st.rq_dfrom.as_slice());
+    at.extend_from_slice(st.rq_to.as_slice());
+    at.extend_from_slice(st.rq_dto.as_slice());
+    let firm = layout.reach(n, at.as_slice(), af.as_slice(), seeds.as_slice());
     for v in 0..n {
-        if g.kind.as_slice()[v] == NK_FN && g.args(v as% u32).len() > 0 && !strong.as_slice()[v] { g.open.as_mut_slice()[v] = true; }
+        if g.kind.as_slice()[v] == NK_FN && g.args(v as% u32).len() > 0 && !strong.as_slice()[v] {
+            if firm.as_slice()[v] { st.doubt.push(v as% u32); } else { g.open.as_mut_slice()[v] = true; }
+        }
     }
 }
 
@@ -803,8 +823,13 @@ pub fn build_all_within(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileLis
     loop {
         let (mut g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, true, budget);
         // a read that asks for types the table lacks may lack nodes before its first cut; a read
-        // with no node more than the last one: what it asks for is not made by asking
-        if mk.r.len() > 0 { g.cut_exact = false; }
+        // with no node more than the last one: what it asks for is not made by asking. A want
+        // still outstanding when the reads stop is a node or edge the graph lacks with no open
+        // node to show it (a fn value of a generic whose arguments are not made).
+        if mk.r.len() > 0 {
+            g.cut_exact = false;
+            g.lacks = true;
+        }
         if mk.r.len() == 0 || g.nodes() <= last { return g; }
         last = g.nodes();
         let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
@@ -1029,6 +1054,10 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         cur_cover: cg_whole.COVER_NONE,
         last_tos: vec.Vec::<u32>.new(),
         mk: Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: col.filled(1, 0u32), w: vec.Vec::<u32>.new() },
+        doubt: vec.Vec::<u32>.new(),
+        doubt_ctx: false,
+        rq_dfrom: vec.Vec::<u32>.new(),
+        rq_dto: vec.Vec::<u32>.new(),
     };
     if whole_builtins {
         let kn = lw_known.build(fl, md, ds, nm, tc);
@@ -1138,19 +1167,40 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         i = i + 1;
     }
     st.ix.leave();
-    weak_open(&mut g, &st);
+    weak_open(&mut g, &mut st);
     if !x.whole_builtins {
         let vx = x.vflow_in(st.kn_run_queued);
         cg_vflow.std_flow(&vx, &mut fw, rlo.as_slice(), rows.as_slice());
     }
     let dx = x.drops_in();
+    // the doubted nodes no other reason opened: open for every reader, but kept apart from the
+    // nodes that may lack an edge until the last write of `open`
+    let mut doubted = vec.Vec::<u32>.new();
+    for i in 0..st.doubt.len() {
+        let v = st.doubt.as_slice()[i] as usize;
+        if !g.open.as_slice()[v] { doubted.push(v as% u32); }
+    }
+    set_open(&mut g, doubted.as_slice(), true);
     if !g.capped {
         cg_drops.held_entries(&dx, &mut st.drops, g.open.as_slice(), g.gty.as_slice(), &g.keys, g.entry.as_mut_slice(), st.modelled.as_slice(), rows.as_slice());
+        set_open(&mut g, doubted.as_slice(), false);
         flow_edges(&x, &mut g, &mut st, &mut fw);
+        let mut lacks = false;
+        for i in 0..g.nodes() {
+            if g.open.as_slice()[i] { lacks = true; }
+        }
+        g.lacks = lacks || !x.whole_builtins;
+        set_open(&mut g, doubted.as_slice(), true);
     }
     finish(&mut g, &mut st);
     let mk = mem.replace(&mut st.mk, Wants.{ r: vec.Vec::<u32>.new(), c: vec.Vec::<u32>.new(), recv: vec.Vec::<bool>.new(), lo: vec.Vec::<u32>.new(), w: vec.Vec::<u32>.new() });
     return (g, mk);
+}
+
+fn set_open(g: &mut Graph, nodes: &[u32], on: bool) {
+    for i in 0..nodes.len() {
+        g.open.as_mut_slice()[nodes[i] as usize] = on;
+    }
 }
 
 // Whether generic fn or method d may have an instance: it is a method of a trait impl (called
@@ -1491,6 +1541,35 @@ fn param_holds_fn_of(x: &In, g: &Graph, st: &mut St, n: u32, idx: u32) -> bool {
     return tag == types.TK_FN || tag == types.TK_PARAM || tag == types.TK_SELF;
 }
 
+// Whether stage0's graph has a table edge to fn d for a value of it, not called (a `T_FN` row of
+// a body's last check not before a `(`): `VT_NONE` no body that stage0 walks takes one (a body
+// with an error, d's own among them, is not walked); `VT_EDGE` a non-generic fn or method checked
+// without an error takes one (stage0 walks it: the value joins its type's table); `VT_UNSURE`
+// any other taker (a generic body, walked only through instances; a body not decided).
+pub const VT_NONE: u8 = 0;
+pub const VT_EDGE: u8 = 1;
+pub const VT_UNSURE: u8 = 2;
+
+fn fn_value_taken(x: &In, tc: &tc_rows.Typeck, d: u32) -> u8 {
+    let mut out = VT_NONE;
+    for r in 0..x.fx.rows() {
+        if x.fx.kind.as_slice()[r] != tc_facts.T_FN || x.fx.decl.as_slice()[r] != d || x.tk(x.fx.tok.as_slice()[r]) == terminals.T_L_PAREN { continue; }
+        let b = x.fx.d.as_slice()[r];
+        if b == NONE || b as usize >= x.ds.decls() {
+            out = VT_UNSURE;
+            continue;
+        }
+        if x.fx.pass.as_slice()[r] != tc.last_pass.as_slice()[b as usize] { continue; }
+        let fl = tc.fx.body.as_slice()[b as usize];
+        if fl & tc_facts.B_CHECKED != 0 && fl & tc_facts.B_ERROR != 0 { continue; }
+        let k = x.ds.kind.as_slice()[b as usize];
+        let (par, own) = x.gens(b);
+        if fl & tc_facts.B_CHECKED != 0 && fl & tc_facts.B_UNKNOWN == 0 && (k == decls.DK_FN || k == decls.DK_METHOD) && par + own == 0 { return VT_EDGE; }
+        out = VT_UNSURE;
+    }
+    return out;
+}
+
 // Expands fn or instance node n (the target rows `rows` of its decl; an instance's arguments in
 // `inst.St.args`) as stage0's walk does: its closures, edges, drops, and fn values. A body with an
 // error is a node without out-edges; one not decided leaves the node open, and a user one the
@@ -1510,7 +1589,14 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
     }
     let fl0 = tc.fx.body.as_slice()[d as usize];
     if fl0 & tc_facts.B_CHECKED != 0 && fl0 & tc_facts.B_ERROR != 0 {
-        if !inst && x.pkg_kind(d) == PK_USER { g.sure_fn.as_mut_slice()[n as usize] = true; }
+        if !inst && x.pkg_kind(d) == PK_USER {
+            g.sure_fn.as_mut_slice()[n as usize] = true;
+            // a fn value of it taken in a body stage0 walks makes stage0's node whatever this
+            // graph's edges say
+            let vt = fn_value_taken(x, tc, d);
+            if vt != VT_EDGE { g.err_fns.push(n); }
+            if vt == VT_UNSURE { g.err_unsure.push(n); }
+        }
         return;
     }
     if fl0 & tc_facts.B_CHECKED == 0 || fl0 & tc_facts.B_UNKNOWN != 0 {
@@ -1523,10 +1609,21 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
         g.unknown(W_VALUE);
         return;
     }
-    let sure = fl0 & tc_facts.B_ERROR_UNK == 0 && ds.flags.as_slice()[d as usize] & decls.F_KERNEL == 0 && cg_drops.within_limits(x.sg, ds, x.tree, &x.ix, &mut st.ix, x.loc, x.nty, ub, d);
+    // a non-generic body of a built-in package is checked alike in every program for a target:
+    // stage0 rejecting it would reject the shipped tree's every program, so its error state not
+    // known here is that of a clean body, its out-edges those of its rows when they are complete
+    // (no `B_ROWS_UNK`)
+    let clean = fl0 & tc_facts.B_ERROR_UNK == 0 || (!inst && x.pkg_kind(d) == PK_BUILTIN && fl0 & tc_facts.B_ROWS_UNK == 0);
+    let sure = clean && ds.flags.as_slice()[d as usize] & decls.F_KERNEL == 0 && cg_drops.within_limits(x.sg, ds, x.tree, &x.ix, &mut st.ix, x.loc, x.nty, ub, d);
     if x.whole_builtins && inst { want_fn_types(x, g, st, d, rows); }
+    // a body stage0 may reject, every edge of it read here: doubted, not open. Not a kernel's
+    // (its calls are not followed), nor one the checker marked for a form where it may have left
+    // a target row out (`B_ROWS_UNK`, e.g. a `for` loop whose `next` it does not find)
+    let rows_whole = fl0 & tc_facts.B_ERROR_UNK == 0 || fl0 & tc_facts.B_ROWS_UNK == 0;
+    let defer = !sure && x.whole_builtins && rows_whole && ds.flags.as_slice()[d as usize] & decls.F_KERNEL == 0;
     st.cur = n;
     st.sure_ctx = sure;
+    st.doubt_ctx = defer;
     fw.clear_fn_items();
     let first = g.nodes();
     let (mut pos, f_tok, f_row, f_called) = read_body(x, g, st, fw, n, rows);
@@ -1538,9 +1635,10 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
     } else {
         // stage0's body may have an error (no edges) or not (these), and a kernel's calls are
         // not followed: its fn values are among the rows, its edges unknown
-        g.open.as_mut_slice()[n as usize] = true;
+        if defer { st.doubt.push(n); } else { g.open.as_mut_slice()[n as usize] = true; }
         for c in first..g.nodes() {
-            if g.kind.as_slice()[c] == NK_CLOSURE { g.open.as_mut_slice()[c] = true; }
+            if g.kind.as_slice()[c] != NK_CLOSURE { continue; }
+            if defer { st.doubt.push(c as% u32); } else { g.open.as_mut_slice()[c] = true; }
         }
     }
     body_drops(x, g, st, n, rows, sure);
@@ -1560,6 +1658,7 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
         cg_vflow.body_flow(&vx, &st.ranges, &mut st.ix, fw, g.of_decl.as_slice(), g.open.as_mut_slice(), g.exit.as_mut_slice(), n, d, rows, follow, pos.as_mut_slice(), f_tok.as_slice(), f_row.as_slice(), f_called.as_slice());
     }
     st.sure_ctx = true;
+    st.doubt_ctx = false;
 }
 
 // Asks `build_all` to make the fn types of an instance's body (decl d, target rows `rows`) the
@@ -2565,6 +2664,9 @@ fn target(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u3
         if to != NONE { tos.push(to); }
     }
     if tos.len() == 0 {
+        // a `dispatch` fn with no arm naming a declaration on the target (each names a type or a
+        // built-in: E0705): stage0's call has no edge, and none is left out
+        if x.whole_builtins && no_arms(x, c) { return; }
         g.open.as_mut_slice()[o as usize] = true;
         // an instance past the graph's limits is already a known cut (`W_DEEP`), a user generic
         // without instances one too (`W_GENERIC`)
@@ -2582,6 +2684,14 @@ fn target(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u3
     for ti in 0..tos.len() {
         emit_edge(st, o, tos.as_slice()[ti], site, false, x.whole_builtins, cov);
     }
+}
+
+// Whether c is a `dispatch` fn none of whose arms on the target names a declaration.
+fn no_arms(x: &In, c: u32) -> bool {
+    if c == NONE || (c as usize) >= x.ds.decls() || (x.ds.flags.as_slice()[c as usize] & decls.F_DISPATCH) == 0 { return false; }
+    let mut arms = vec.Vec::<u32>.new();
+    cg_whole.dispatch_arm_decls(x.sg, x.ds, x.tree, x.nm, c, x.x86, &mut arms);
+    return arms.len() == 0;
 }
 
 // Notes call target row r of callee c for `build_all` to make its arguments, read in the

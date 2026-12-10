@@ -57,6 +57,8 @@ pub struct Typeck {
     pub hint: vec.Vec<u32>,
     // per node row: its `hint` is `UNK` because stage0's context is the error type (`err_ctx`)
     pub hint_err: vec.Vec<bool>,
+    // per node row: its ERR type came only from a literal group fixed to ERR
+    pub lit_err: vec.Vec<bool>,
     // per node row: a parent's running value (an operator chain's left operand, a `let` type)
     pub acc: vec.Vec<u32>,
     // per binding node row (`Param`, `SelfParam`, `Pattern`): its type (`UNK` until bound)
@@ -78,9 +80,10 @@ pub struct Typeck {
     pub pend: vec.Vec<u8>,
     // the walk: node rows and the next child of each; the nesting levels on it (`depth`, counted
     // as `MAX_DEPTH` counts them); whether the body has reported a node past them (E0005 case
-    // `expr`, once per body)
+    // `expr`, once per body); per node on the walk, the table's refusal count when it was entered
     pub st_row: vec.Vec<u32>,
     pub st_kid: vec.Vec<u32>,
+    pub st_ref: vec.Vec<u32>,
     pub depth: u32,
     pub too_deep: bool,
     // the body being checked: item, its first node row, module, scope, `self` binding row, error
@@ -196,6 +199,18 @@ pub struct Typeck {
     // there (`tc_shift`), decided when the body's check ends
     pub sh_row: vec.Vec<u32>,
     pub sh_ty: vec.Vec<u32>,
+    // the type queries (`size_of` / `align_of` / `needs_drop`) and `std.soa` row built-ins of a
+    // type with a param: body,
+    // check pass, type (`tc_sizes`: their instances must have a layout)
+    pub tqp_d: vec.Vec<u32>,
+    pub tqp_pass: vec.Vec<u32>,
+    pub tqp_ty: vec.Vec<u32>,
+    // the receiver of each chain step after the head (a method's, a field's, a tuple field's, an
+    // index's), every reference and pointer level peeled: body, check pass, type (`tc_sizes`:
+    // stage0 holds a temp of it for a by-value `self` and for a call result, which no node has)
+    pub rcv_d: vec.Vec<u32>,
+    pub rcv_pass: vec.Vec<u32>,
+    pub rcv_ty: vec.Vec<u32>,
     // the trait questions, asked in rounds (`tc_traits`)
     pub tq: tc_traits.Tq,
     // `std.core.Option`, `std.core.Result` (NONE: none in this program)
@@ -405,6 +420,10 @@ pub const C_LIMIT_SPLIT: u8 = 3;
 pub const C_ALTERNATIVE: u8 = 1;
 // E0005 case `expr`: a node nested past `MAX_DEPTH`, at its first token.
 pub const C_EXPR: u8 = 1;
+// E0005 case `type`: a type a node built (case `C_TYPE`, at the node) or the body built outside
+// every node (case `C_TYPE_DECL`, at the decl's name) was refused for its height.
+pub const C_TYPE: u8 = 2;
+pub const C_TYPE_DECL: u8 = 3;
 // E0207 (a = the return type) at a body's `}`; case `never` there, at a `return`.
 pub const C_NEVER_END: u8 = 1;
 pub const C_NEVER_RETURN: u8 = 2;

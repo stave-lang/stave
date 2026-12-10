@@ -233,6 +233,8 @@ test fn a_reference_past_the_height_limit_is_the_error_type() {
     // the receiver's autoref `&[H; 2]` is one level too tall: a temporary of no shown type
     debug.assert(has_line(lines.as_slice(), "local l3 temp - - 14 stmt - -"), "the reference temporary");
     debug.assert(has_line(lines.as_slice(), "  13 assign l3 init ref l2 L0"), "the reference");
-    // a declared method's `&self` past the limit is the checker's error, which it does not word
-    debug.assert(refused(&r, "tall", mir.Q_TYPE), "a declared method's receiver");
+    // a declared method's `&self` past the limit is E0005 in the checker: error body, not built
+    let tb = r.m.of_decl.as_slice()[decl(&r, "tall") as usize] as usize;
+    let (tlines, tstate) = section(&r, "tall");
+    debug.assert(r.m.state.as_slice()[tb] == mir.S_ERROR && tlines.len() == 0 && text.eq_str(tstate.as_slice(), "error"), "a declared method's receiver");
 }

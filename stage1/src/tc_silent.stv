@@ -4,32 +4,34 @@
 // a site the checker passes over without reporting (`stage0_only`), and after a body's check by
 // its forms (`silent_scan`), each form a superset of where stage0 reports the code:
 // - not a fn or method (a const or static initializer: E0809, E0904 of the evaluator);
-// - a `kernel` or `dispatch` fn, a `test fn` with params (E0214 and the rules of those forms);
-// - a `requires` / `ensures` clause (E0211, E0212, E0213);
+// - a `kernel` or `dispatch` fn (the rules of those forms; a `test fn`'s E0214 is `testgen`'s,
+//   after the checker, and its `needs` the signature's E0709);
 // - E0207: a body end or a `return` of a `-> never` body where the checker's path rule leaves
 //   unknown whether the path ends (`typeck.body_end`, `never_return`, marked there);
 // - E0210: an expression statement without assignment whose type is not decided (`tc_discard`);
 // - E0219, E0503, E0601, E0201: a `for` loop whose source rules, iterator `next`, or annotated
 //   element is not decided (`tc_for`, marked at the loop);
-// - E0205: a shift by a const or static this stage has no value of (`tc_shift`);
+// - E0205: a shift by a const or static this stage has no value of (`tc_shift`, which also
+//   leaves the check open: `tc_facts.O_SHIFT`);
 // - E0418: an array repeat `[e; n]` whose element's Copy question is still open (`tc_repeat`);
-// - in an initializer, a fn item made a value that `fnvalue` refuses (E0807, E0909: reported
-//   after the checker, by `callrules`); a step whose callee is a `Drop` method (E0909), or needs
-//   a target feature the body has not proven (E0704), or a call through a fn value whose type
-//   needs one (E0704).
-// - a node, binding, param, or return whose type holds a vector, mask, or fn type that needs a
-//   feature (the SIMD rule of the checker this stage does not report, and its lowering gates
-//   E0700 to E0704 where they are not decided here);
-// - a `from` clause or a feature name inside the block (a closure's or a fn type's: E0514,
-//   E0515, E0708);
-// - a `static` named (E0809, which `static_mut` reports after the checker: the body stays
-//   marked); in an initializer only a `static mut` (its use is unsafe, E0803);
+// - a step whose callee is a `Drop` method (E0909) or needs a target feature the body has not
+//   proven (E0704): in a fn body an operator's only (`callrules` decides the calls of fns,
+//   methods, trait methods, and fn values after the checker); in an initializer also a fn item
+//   made a value that `fnvalue` refuses (E0807, E0909) and a fn value whose type needs one;
+// - in an initializer, a node, binding, param, or return whose type holds a vector, a mask, or a
+//   fn type that needs a feature (its width gates set no error flag: `gates.mark_bodies`). A fn
+//   body's SIMD rules are decided: the checker's (`tc_simd`, `tc_gates`, E0601, E0606, E0607)
+//   and those after it (`gates`, `callrules`) set its error;
+// - in an initializer, a `static mut` named (its use is unsafe, E0803). A fn body's use of a
+//   `static` is decided: its type is the signature's, a `static mut`'s use is `unsafety`'s;
 // - a step binding generic params (`silent_bounds`; E0412 among them is reported after the
 //   checker, by `diag_forget`, and E0901 `unsatisfied` E1407 E1410 E0910 by `flat_bounds`, from
 //   the facts: the body stays marked; a decided view at a step `flat_bounds` reports it at, its
 //   E0414, leaves the body unmarked).
 // The unsafe operations outside `unsafe(..)` (E0803) are `unsafety`'s, after the checker; the
-// arguments passed through `...` (E0813) are `ffi_check`'s.
+// arguments passed through `...` (E0813) are `ffi_check`'s; the rules of `requires` / `ensures`
+// clauses are `tc_contract`'s (E0212, E0213) and `clauses`' (E0211); a closure's `from` clause
+// (E0514) and a fn type's unknown feature name (E0708) in the block are `body_marks`'.
 // Not covered (bodies that may still differ): see `tc_facts.B_ERROR_UNK`.
 import ast;
 import decls;
@@ -60,18 +62,17 @@ const NONE: u32 = tc_rows.NONE;
 const UNK: u32 = tc_rows.UNK;
 const ERR: u32 = types.ERR;
 
-const K_BLOCK: u8 = node_kinds.KIND_BLOCK;
-const K_ENSURES: u8 = node_kinds.KIND_ENSURES;
 const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
-const K_REQUIRES: u8 = node_kinds.KIND_REQUIRES;
-const K_FROM: u8 = node_kinds.KIND_FROM;
-const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
-const K_PARAM_FROM: u8 = node_kinds.KIND_PARAM_FROM;
 
 impl tc_rows.Typeck {
     // The body being checked may have a stage0 diagnostic this stage does not report.
     pub fn stage0_only(&mut self) {
-        self.fx.silent(self.cur_d, self.pass);
+        self.fx.silent_why(self.cur_d, self.pass, false);
+    }
+
+    // As `stage0_only`, at a form where a target row of the body may have been left out.
+    pub fn stage0_only_rows(&mut self) {
+        self.fx.silent_why(self.cur_d, self.pass, true);
     }
 
     // After the check of body d (decl node g, rows lo..=g, item rows from base): its forms where
@@ -79,7 +80,7 @@ impl tc_rows.Typeck {
     pub fn silent_scan(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) {
         // while a question is not answered yet the scan goes on, so the body asks all its
         // questions in one round (`tc_traits`)
-        let f = self.silent_forms(sg, ds, set, t, cut, tree, d, base, lo, g);
+        let f = self.silent_forms(sg, ds, tree, d, base, lo, g);
         let dk = ds.kind.as_slice()[d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD {
             // an initializer: its evaluation's E0904 is not this check's, so its state stays
@@ -95,14 +96,12 @@ impl tc_rows.Typeck {
         }
         if self.silent_steps(sg, ds, t, false) || f == F_OTHER {
             self.stage0_only();
-        } else if f == F_SIMD {
-            self.fx.silent_simd(self.cur_d, self.pass);
         }
     }
 
     // `F_OTHER` when body d has a form of the list above other than a SIMD type, else `F_SIMD`
-    // when it has a SIMD type, else `F_NONE`.
-    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> u8 {
+    // when it has a SIMD type (a form of an initializer only), else `F_NONE`.
+    fn silent_forms(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: u32, base: usize, lo: usize, g: usize) -> u8 {
         let dk = ds.kind.as_slice()[d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD && dk != decls.DK_CONST && dk != decls.DK_STATIC { return F_OTHER; }
         let tab = &sg.cx.tab;
@@ -113,16 +112,11 @@ impl tc_rows.Typeck {
             let x = if j < ps.len() then ps[j] else sg.cx.ty.as_slice()[d as usize];
             if simd_ty(tab, x) == F_SIMD { f = F_SIMD; }
         }
-        let blk = consteval.child(tree, base, g, K_BLOCK);
-        let (blo, bhi) = if blk == NONE then (0u32, 0u32) else (tree.tok.as_slice()[blk as usize], tree.tok_end.as_slice()[blk as usize]);
-        if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 || (fl & decls.F_TEST != 0 && (sg.params.row(d as usize).len() > 0 || sg.feats.as_slice()[d as usize] != 0)) { return F_OTHER; }
+        if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 { return F_OTHER; }
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
-            let a = tree.tok.as_slice()[r];
             let ks = tree.kids.row(r);
-            if k == K_REQUIRES || k == K_ENSURES { return F_OTHER; }
             if simd_ty(tab, self.nty.as_slice()[r]) == F_SIMD || simd_ty(tab, self.loc.as_slice()[r]) == F_SIMD { f = F_SIMD; }
-            if (k == K_FROM || k == K_PARAM_FROM || k == K_FEATURE) && a >= blo && a < bhi { return F_OTHER; }
             if k == K_EXPR_STMT {
                 let e = base + ks[ks.len() - 1] as usize;
                 let v = self.nty.as_slice()[e];
@@ -146,10 +140,11 @@ impl tc_rows.Typeck {
             if k == tc_facts.T_BUILTIN { continue; }
             if k == tc_facts.T_GLOBAL {
                 let c = self.fx.decl.as_slice()[r];
-                if c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && (!init || ds.flags.as_slice()[c as usize] & decls.F_MUT != 0) { return true; }
+                if init && c != NONE && ds.kind.as_slice()[c as usize] == decls.DK_STATIC && ds.flags.as_slice()[c as usize] & decls.F_MUT != 0 { return true; }
                 continue;
             }
             if k == tc_facts.T_FN_VALUE {
+                if !init { continue; }
                 let tab = &sg.cx.tab;
                 let ft = self.fx.ty.as_slice()[r];
                 if ft == NONE || ft == UNK || ft == ERR || tab.tag_of(ft) != types.TK_FN { continue; }
@@ -161,7 +156,7 @@ impl tc_rows.Typeck {
             }
             let c = if k == tc_facts.T_OP then self.fx.meth.as_slice()[r] else self.fx.decl.as_slice()[r];
             if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_OP && k != tc_facts.T_NEXT { continue; }
-            if c == NONE || c as usize >= ds.decls() { continue; }
+            if c == NONE || c as usize >= ds.decls() || (!init && k != tc_facts.T_OP) { continue; }
             let ci = c as usize;
             let value = k == tc_facts.T_FN && tk(t, tok) != terminals.T_L_PAREN;
             if value && init && fnvalue.first(sg, ds, &self.tq.tr.lang, c, false) != fnvalue.NV_NONE { return true; }

@@ -250,22 +250,19 @@ fi
 #   - the stack section (`runstack`, `truncated`, `node`, `edge`, `nodes` lines):
 #     - its meaning: stage0's `ir build` of stage1's text must succeed and give the bytes stage0's
 #       `ir build` gives for stage0's text (where stage0's own text does not build, stage1's must
-#       fail alike: same status and message); a difference fails unless the job is on
-#       emt_known_elf;
+#       fail alike: same status and message); a difference fails;
 #     - without a node mapping: `node` lines numbered 0, 1, .. and every `edge` end and `nodes`
 #       row entry below the node count (else "malformed", which fails); the `runstack` /
 #       `truncated` lines and the sequence of `nodes` row keys (the fns that have a row, in fn
-#       order) equal to stage0's, else the gate fails unless the job is on emt_known_sec;
+#       order) equal to stage0's, else the gate fails;
 #     texts whose node count equals stage0's may not drop below emt_min_same_nodes, texts equal as
 #     a whole below emt_min_equal.
-#   The known lists only shrink: a listed job that became equal, a listed job the part does not
-#   compare (a missing root, an unsampled mode), or a list longer than its cap fails.
 # Stage1 exit 2 (a program stage1 does not lower yet) is listed with its reason, and the roots it
 # happens on are counted, exactly emt_unlowered of them (roots, not jobs: which roots get their
 # release jobs depends on the corpus order, so a job count moves when a root is added); a refusal
 # because the IR verifier rejects the lowered module fails (stage0 compiled the program, so nothing
 # a front end checks is missing). Any other status fails.
-# Jobs stage0 refuses (emit.exit 1 or 2) run only for the roots of be-gate/emit-rejects.txt (at most
+# Jobs stage0 refuses (emit.exit 1 or 2) run only for the roots of be-gate/emit-rejects.txt (exactly
 # emt_max_rejects): the programs stage0 rejects that stage1 accepts (exit 0: a check stage1's front
 # end lacks) or does not lower (exit 2), each with the set of statuses other than 1 stage1 gives over
 # the root's refused jobs. That set must equal the listed one (an empty set means the root is fixed
@@ -276,16 +273,7 @@ emt_min_equal=0
 emt_min_same_nodes=0
 emt_unlowered=0
 emt_release_every=4
-emt_max_rejects=13
-# jobs whose stack section differs from stage0's in `runstack` / `truncated` or in the `nodes`
-# keys: ROOT TARGET MODE
-emt_max_known_sec=0
-emt_known_sec='
-'
-# jobs whose stage1 text builds to other bytes than stage0's: ROOT TARGET MODE
-emt_max_known_elf=0
-emt_known_elf='
-'
+emt_max_rejects=4
 be_stage1
 emt_t0=$(date +%s)
 # CPU seconds of the children this shell has waited for (`times` runs in this shell, not a subshell)
@@ -406,38 +394,23 @@ if [ "$((emt_gate + emt_both + emt_oth))" != 0 ]; then
   grep '^GATE \|^BOTH \|^OTHER ' "$stk_dir/emit.txt" | head -n 30
   fail=1
 fi
-# the stack section: lines without a node mapping, and the bytes stage0 builds from it. Each list
-# entry must name a compared job (else STALE).
-printf '%s\n' "$emt_known_sec" | awk 'NF == 3' > "$stk_dir/emit-known.txt"
-printf '%s\n' "$emt_known_elf" | awk 'NF == 3' > "$stk_dir/emit-known-elf.txt"
-awk 'FILENAME == ARGV[1] { known[$1 " " $2 " " $3] = 1; next }
-  FILENAME == ARGV[2] { kelf[$1 " " $2 " " $3] = 1; next }
-  $1 == "EQ" || $1 == "STACK" || $1 == "BOTH" {
-    key = $6 " " $2 " " $3
-    if (key in known) ran[key] = 1
-    if (key in kelf) ranelf[key] = 1
+# the stack section: lines without a node mapping, and the bytes stage0 builds from it
+awk '$1 == "EQ" || $1 == "STACK" || $1 == "BOTH" {
     if ($7 ~ /malformed/) print "MALFORMED " $0
-    else if ($7 != "-") { if (key in known) print "KNOWN " $0; else print "NEW " $0 }
-    else if (key in known) print "FIXED " $0
-    bad = $9 == "diff" || $9 == "s1fail" || $9 == "s1only" || $9 == "unbuiltdiff"
-    if (bad) { if (key in kelf) print "KNOWNELF " $0; else print "NEWELF " $0 }
-    else if (key in kelf) print "FIXEDELF " $0
-  }
-  END {
-    for (k in known) if (!(k in ran)) print "STALE " k " (emt_known_sec: not compared)"
-    for (k in kelf) if (!(k in ranelf)) print "STALE " k " (emt_known_elf: not compared)"
-  }' "$stk_dir/emit-known.txt" "$stk_dir/emit-known-elf.txt" "$stk_dir/emit.txt" > "$stk_dir/emit-sec.txt"
+    else if ($7 != "-") print "KEYS " $0
+    if ($9 == "diff" || $9 == "s1fail" || $9 == "s1only" || $9 == "unbuiltdiff") print "ELF " $0
+  }' "$stk_dir/emit.txt" > "$stk_dir/emit-sec.txt"
 emt_sn() { grep -c "^$1 " "$stk_dir/emit-sec.txt" || true; }
 emt_elfn() { awk -v e="$1" '$9 == e' "$stk_dir/emit.txt" | wc -l; }
-echo "stage1-be-gate: stack: emit: stack sections: $(emt_sn MALFORMED) malformed, $(emt_sn NEW) differ in runstack / truncated / nodes keys (not listed), $(emt_sn KNOWN) listed and still differ, $(emt_sn FIXED) listed and now equal ($(wc -l < "$stk_dir/emit-known.txt") listed, cap $emt_max_known_sec)"
-echo "stage1-be-gate: stack: emit: stage0's ir build of each text: $(emt_elfn eq) same bytes, $(emt_elfn unbuilt) not built alike, $(emt_sn NEWELF) differ (not listed), $(emt_sn KNOWNELF) listed and still differ, $(emt_sn FIXEDELF) listed and now equal ($(wc -l < "$stk_dir/emit-known-elf.txt") listed, cap $emt_max_known_elf); $(emt_sn STALE) list entries not compared"
-if grep -q '^MALFORMED \|^NEW \|^FIXED \|^NEWELF \|^FIXEDELF \|^STALE ' "$stk_dir/emit-sec.txt"; then
-  echo "stage1-be-gate: stack: emit: stack sections malformed or newly different, list entries now equal or not compared (update emt_known_sec / emt_known_elf):"
-  grep '^MALFORMED \|^NEW \|^FIXED \|^NEWELF \|^FIXEDELF \|^STALE ' "$stk_dir/emit-sec.txt" | head -n 30
+echo "stage1-be-gate: stack: emit: stack sections: $(emt_sn MALFORMED) malformed, $(emt_sn KEYS) differ in runstack / truncated / nodes keys"
+echo "stage1-be-gate: stack: emit: stage0's ir build of each text: $(emt_elfn eq) same bytes, $(emt_elfn unbuilt) not built alike, $(emt_sn ELF) differ"
+if [ -s "$stk_dir/emit-sec.txt" ]; then
+  echo "stage1-be-gate: stack: emit: stack sections malformed or different in runstack / truncated / nodes keys, or building to other bytes:"
+  head -n 30 "$stk_dir/emit-sec.txt"
   fail=1
 fi
-if [ "$(wc -l < "$stk_dir/emit-known.txt")" -gt "$emt_max_known_sec" ] || [ "$(wc -l < "$stk_dir/emit-known-elf.txt")" -gt "$emt_max_known_elf" ] || [ "$(wc -l < "$stk_dir/emit-rej-roots.txt")" -gt "$emt_max_rejects" ]; then
-  echo "stage1-be-gate: stack: emit: a known list is longer than its cap (emt_max_known_sec $emt_max_known_sec, emt_max_known_elf $emt_max_known_elf, emt_max_rejects $emt_max_rejects)"
+if [ "$(wc -l < "$stk_dir/emit-rej-roots.txt")" -ne "$emt_max_rejects" ]; then
+  echo "stage1-be-gate: stack: emit: be-gate/emit-rejects.txt has $(wc -l < "$stk_dir/emit-rej-roots.txt") roots, not emt_max_rejects $emt_max_rejects (a line goes with the cap, none is added)"
   fail=1
 fi
 # the listed rejected roots

@@ -5,6 +5,7 @@
 | `--compiler auto\|cpu\|gpu` | `auto` (default): stage1 if a usable GPU and a matching stage1 image exist, otherwise stage0. `gpu` without a usable GPU → E1302, exit 1. `cpu` always runs stage0 |
 | `--dump=STAGE,...` `--dump-dir DIR` | Stage dumps ([stage-gates.md](stage-gates.md)), implemented identically by both compilers |
 | `stave daemon status\|stop\|evict [PKG_DIR]` | Show or stop the resident stage1 daemon, or drop its sessions for one package root ([resident-protocol.md](resident-protocol.md)). Run `stave daemon stop` before GPU benchmarks: an idle daemon still holds device memory |
+| `-V` / `--version` | Only as the first argument, as for stage0 (anywhere else it is an unknown flag, exit 2); the arguments after it are ignored, and an argument that is not UTF-8 is still exit 2. Prints `stave <version> (stage1)` and a newline on stdout, exit 0, nothing on stderr: stage0's line with its own name in the parentheses. `<version>` is the workspace version, the same number stage0 prints; stage1 takes it from `stage1/src/generated/version.stv`, which the `gen` step writes from `[workspace.package] version` in the root `Cargo.toml` |
 | `--timings` | Adds `compiler: gpu (stage1, <device>)`, `compiler: cpu (stage0)`, or `compiler: cpu (stage1)` (the stage1 binary run directly), and per stage `ms`, `items`, `rounds`, `fallbacks`. Fallbacks are the number of times a stage left its parallel path for a slower one, always on the device (dense lexer rerun, chunk-local error re-parse, forward-backward SCC, warp worklist, match-task split) |
 
 **`stage1 ir check|fmt|elide FILE`** (the stage1 binary's IR text verbs, run directly; `stave ir`
@@ -212,7 +213,9 @@ before full lowering
 (`lw.lower_mode`, omitting unreachable `own` roots under `--release`) so semantic errors always win
 over unsupported lowering refusals. Any body ending in `mir.S_INTERNAL` exits 3 unconditionally.
 Without error diagnostics other than E0108 (which stage0 says only after a complete check), on
-`check` and `build` alike, `mir.S_UNSUPPORTED` (`borrowck`), `mir.S_UNKNOWN` (`mir`), unevaluable
+`check` and `build` alike, `mir.S_UNSUPPORTED` (`borrowck`), `mir.S_UNKNOWN` (`mir`; `typeck` for
+a body the checker did not check or left a type or kind unknown in: it may hold a type-check
+code), unevaluable
 signature const-eval (`!sigs_ok`, `sigs`), and a body the type checker marked bad without a
 diagnostic (a code stage1 does not report yet, `typeck`; not lowered: `lir`, `ir`, `opt`
 suppressed) exit 2; with other errors the command line exits 1 on them (a body stage0 leaves silent,
@@ -303,7 +306,8 @@ compiler); any other flag fails the test (`harness: ARGS ...`). `RESOURCE-LIMIT`
 `INTERP-REPORT` have no effect, as in `stave test`. A test is `ok` only when stage1 has checked
 everything stage0's verdict rests on, and `not run` only for a gap of stage1 itself. The runner's
 `check` (`CHECK-ONLY`) refuses where `build` does: a body the type checker marked bad without its
-diagnostic (`typeck`) or one MIR building cannot judge (`mir`). A body marked bad with no error
+diagnostic (`typeck`) or one MIR building cannot judge (`mir`, or `typeck` where the checker left
+it unjudged). A body marked bad with no error
 diagnostic in its source is a `typeck` gap whatever other errors the run has (a body stage0
 leaves silent for using an item dropped for a syntax error or a failed import looks the same to
 stage1, and counts too). So is a `const` or `static` marked bad that reaches, through the names
@@ -315,8 +319,10 @@ command line exits 1 on errors other than E0108 unless the run's diagnostics may
 stage0's (refused on every command, above); of several reasons every command says the one naming
 the earliest stage; on a tie a `typeck`, `sigs`, `borrowck`, or `mir`
 reason of a body or signature before the reasons of the run's diagnostics being short (above),
-those before a `lower` refusal of the run, each list in the order found. An `inherited` reason said beside a `mir` or `borrowck` reason (a body the
-borrow checker did not judge) is said as `typeck`, its reason kept. The stages a refusal names
+those before a `lower` refusal of the run, each list in the order found. An `inherited` reason said beside a body the
+borrow checker did not judge (a `mir` or `borrowck` gap, also where the command line with errors
+does not say its line) is said as `typeck`, its reason kept. A lock-rank graph cut names `typeck`
+at stage0's instantiation limits, `callgraph` at its own node budget. The stages a refusal names
 are a closed list, in rank order: `resolve`; `sigs`, `typeck`, `recursion`, `inherited`,
 `callgraph` (rank of `typeck`); `borrowck`, `mir` (rank of `borrowck`); `effects`, `lower`,
 `codegen`, `link` (rank of `lower`). A line of the refusal form naming any other stage is no

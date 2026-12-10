@@ -252,6 +252,9 @@ test fn a_drop_chain_past_stage0s_limits_has_no_answer() {
     let r = compile_and_check(src);
     debug.assert(r.lost == ranks.LOST_LIMIT && r.total() == 0, "no answer, no diagnostic");
     debug.assert(text.eq_str(mem.str_bytes(ranks.refusal(r.lost)), "the lock-rank graph is not whole: an instance past stage0's instantiation limits"), "the refusal names stage0's limit, not the budget");
+    // stage0 says E0902 there, a type-check code: the type checker's codes are not final
+    debug.assert(text.eq_str(mem.str_bytes(ranks.refusal_stage(r.lost)), "typeck"), "the limit's refusal names `typeck`");
+    debug.assert(text.eq_str(mem.str_bytes(ranks.refusal_stage(ranks.LOST_BUDGET)), "callgraph") && text.eq_str(mem.str_bytes(ranks.refusal_stage(ranks.LOST_SITE)), "lower"), "the budget's names `callgraph`, a site not known `lower`");
 }
 
 fn check_disk(prefix: &str, rel: &str) -> (usize, vec.Vec<u8>, vec.Vec<u8>) {

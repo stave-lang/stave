@@ -206,6 +206,7 @@ pub fn fn_clauses(out: &mut vec.Vec<u8>, tab: &types.Table, t: u32) {
 // The Stave spelling of type t (stage0's `types::display`), spelling ADTs by bare name or full path.
 fn display_with(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: Option<&modules.Modules>, nm: &intern.Interned, sc: &[u32], t: u32) {
     let tab = &sg.cx.tab;
+    let start = out.len();
     let mut st = Disp.{ kind: vec.Vec::<u8>.new(), val: vec.Vec::<u32>.new(), depth: vec.Vec::<u32>.new() };
     st.ty(t, 0);
     while st.kind.len() > 0 {
@@ -235,7 +236,7 @@ fn display_with(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: Opt
             fn_clauses(out, tab, v);
             continue;
         }
-        if depth > DEPTH_MAX || out.len() > DISPLAY_MAX {
+        if depth > DEPTH_MAX || out.len() - start > DISPLAY_MAX {
             push_piece(out, DOTS);
             continue;
         }
@@ -404,7 +405,7 @@ pub fn eval_code(code: u8) -> u16 {
     if code == consteval.EV_SHIFT { return 205; }
     if code == consteval.EV_DATA_SIZE || code == consteval.EV_FORM || code == consteval.EV_DEPTH || code == consteval.EV_GENERIC { return 904; }
     if code == consteval.EV_NO_LAYOUT { return 911; }
-    if code == consteval.EV_NOT_TYPE { return 101; }
+    if code == consteval.EV_NOT_TYPE || code == consteval.EV_NOT_TRAIT { return 101; }
     if code == consteval.EV_NEVER { return 209; }
     if consteval.is_vec_spelling(code) { return 609; }
     if code == consteval.EV_DUP_FIELD { return 105; }
@@ -550,6 +551,12 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
             d.arg("type", buf.as_slice());
         } else if code == consteval.EV_NOT_TYPE {
             d.begin(eval_code(code), "not-type");
+            buf.clear();
+            diag.push_collapsed(&mut buf, src);
+            if buf.len() == 0 { buf.push(95); }
+            d.arg("name", buf.as_slice());
+        } else if code == consteval.EV_NOT_TRAIT {
+            d.begin(eval_code(code), "not-trait");
             buf.clear();
             diag.push_collapsed(&mut buf, src);
             if buf.len() == 0 { buf.push(95); }

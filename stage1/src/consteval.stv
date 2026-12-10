@@ -586,6 +586,8 @@ pub const EV_VEC_GENERIC_LANE: u8 = 24;
 pub const EV_VEC_LANE_TYPE: u8 = 25;
 // E0209: `never` written where a type is not a return type.
 pub const EV_NEVER: u8 = 26;
+// E0101 case `not-trait`: a bound or an impl's trait path names a declaration that is no trait.
+pub const EV_NOT_TRAIT: u8 = 27;
 
 // The `what` of an E0904 `EV_FORM`.
 pub const W_CALL: u32 = 0;
@@ -596,7 +598,7 @@ pub const W_OUTSIDE: u32 = 3;
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || is_vec_spelling(c);
+    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || is_vec_spelling(c);
 }
 
 // Whether c is an E0609 row (`EV_VEC_*`).
@@ -731,9 +733,19 @@ pub struct Cx {
     // The `CV_HOLD` consts the evaluations demanded, in order.
     pub held: vec.Vec<u32>,
     // While `rec_req`: the layout requests (`lay` rows) an evaluation met without a layout, in
-    // order; a const that holds a cycle demands what lowering their type arguments demands.
+    // order, and `held.len()` at each meet; a const that holds a cycle demands what lowering their
+    // type arguments demands in the same order.
     pub rec_req: bool,
     pub held_req: vec.Vec<u32>,
+    pub held_at: vec.Vec<u32>,
+    // Decl currently being lowered/evaluated in `sigs` (`NONE` outside `sigs`), per-decl covering
+    // diagnostic decl when failed due to a cycle or dependency (`NONE` for own span), whether a
+    // `typeck` const/static body error came solely from signature/const evaluation, and which
+    // left consts were left unmodeled by `sigs` cycle analysis.
+    pub cur_decl: u32,
+    pub fail_cover: vec.Vec<u32>,
+    pub const_end_only: vec.Vec<bool>,
+    pub unm_cycle: vec.Vec<bool>,
     // Struct declaration fields (`fields_of`).
     pub sf_lo: vec.Vec<u32>,
     pub sf_n: vec.Vec<u32>,
@@ -770,6 +782,12 @@ pub struct Cx {
 impl Cx {
     pub fn note_skip(&mut self, why: u8) {
         if self.skip == CV_NONE { self.skip = why; }
+    }
+
+    pub fn note_cover(&mut self, d: u32, cover: u32) {
+        if cover != NONE && (d as usize) < self.fail_cover.len() && self.fail_cover.as_slice()[d as usize] == NONE {
+            self.fail_cover.as_mut_slice()[d as usize] = cover;
+        }
     }
 
     pub fn find_ctor(&self, d: u32) -> u32 {
@@ -2930,6 +2948,10 @@ fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
         let st = cx.consts.state.as_slice()[target as usize];
         if st == CV_HOLD { cx.held.push(target); }
         if st != CV_OK {
+            if !cx.typing_only && st != CV_LAYOUT && cx.cur_decl != NONE {
+                let d = cx.cur_decl;
+                cx.note_cover(d, target);
+            }
             ev.fail(if st == CV_UNSUP || st == CV_LAYOUT then st else CV_FAIL);
             return NONE;
         }
@@ -4104,12 +4126,18 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                 continue;
                             }
                             cx.lay.add(cur as% u32, it, cx.sc);
-                            if cx.rec_req { cx.held_req.push((cx.lay.len() - 1) as% u32); }
+                            if cx.rec_req {
+                                cx.held_at.push(cx.held.len() as% u32);
+                                cx.held_req.push((cx.lay.len() - 1) as% u32);
+                            }
                             ev.fail(CV_LAYOUT);
                             continue;
                         }
                         let st = cx.lay.st.as_slice()[r as usize];
-                        if cx.rec_req && st != CV_OK { cx.held_req.push(r); }
+                        if cx.rec_req && st != CV_OK {
+                            cx.held_at.push(cx.held.len() as% u32);
+                            cx.held_req.push(r);
+                        }
                         if st == CV_LAYOUT {
                             cx.lay.it.as_mut_slice()[r as usize] = it;
                             cx.lay.sc.as_mut_slice()[r as usize] = cx.sc;
@@ -4121,6 +4149,28 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                             continue;
                         }
                         if st != CV_OK {
+                            if st == CV_FAIL && !cx.typing_only && cx.cur_decl != NONE {
+                                let arg = base + tree.kids.row(ga as usize)[0] as usize;
+                                let alo = ((arg - tree.size.as_slice()[arg] as usize) - base) as% u32;
+                                let ahi = (arg - base) as% u32;
+                                let u_lo = search.lower_bound(cx.uses.key.as_slice(), search.pair(it, alo));
+                                let u_hi = search.upper_bound(cx.uses.key.as_slice(), search.pair(it, ahi));
+                                for uk in u_lo..u_hi {
+                                    if cx.uses.tag.as_slice()[uk] != resolve.TAG_DECL { continue; }
+                                    let dep = cx.uses.target.as_slice()[uk];
+                                    let dk2 = ds.kind.as_slice()[dep as usize];
+                                    if dk2 == decls.DK_TYPE_ALIAS && (!cx.ready.as_slice()[dep as usize] || has_error(&cx.tab, cx.ty.as_slice()[dep as usize])) {
+                                        let d = cx.cur_decl;
+                                        cx.note_cover(d, dep);
+                                        break;
+                                    }
+                                    if dk2 == decls.DK_CONST && cx.consts.state.as_slice()[dep as usize] != CV_OK {
+                                        let d = cx.cur_decl;
+                                        cx.note_cover(d, dep);
+                                        break;
+                                    }
+                                }
+                            }
                             ev.fail(st);
                             continue;
                         }

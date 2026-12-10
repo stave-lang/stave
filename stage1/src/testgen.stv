@@ -825,7 +825,7 @@ pub fn check_test_decl(diags: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut
     }
     if !ok {
         let bf = tc.fx.body.as_slice()[d as usize];
-        if reported { tc.fx.body.as_mut_slice()[d as usize] = bf | tc_facts.B_ERROR; }
+        if reported { tc.fx.body.as_mut_slice()[d as usize] = bf | tc_facts.B_ERROR | tc_facts.B_RULE_ERR; }
         return Option.None;
     }
     let (mut conj, mut stk, fks) = (vec.Vec::<u32>.new(), vec.Vec::<u32>.new(), tree.kids.row(g));
@@ -862,7 +862,7 @@ pub fn check_test_decl(diags: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut
         if unb || sc_vals.as_slice()[pg as usize] > MAX_SCALARS { reported = true; }
     }
     let bf = tc.fx.body.as_slice()[d as usize];
-    if !ok && reported { tc.fx.body.as_mut_slice()[d as usize] = bf | tc_facts.B_ERROR; }
+    if !ok && reported { tc.fx.body.as_mut_slice()[d as usize] = bf | tc_facts.B_ERROR | tc_facts.B_RULE_ERR; }
     return if ok then Option.Some(dom) else Option.None;
 }
 // Per decl: the input domain of a `test fn` with parameters that passes its checks (`E0214`),
