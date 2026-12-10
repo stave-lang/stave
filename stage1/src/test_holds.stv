@@ -3,11 +3,14 @@
 // report, and alias cycles in the order signature building meets them (a fn type's return before
 // its params), and types too deep through fields reported once per new cause.
 import diag;
+import dump;
 import files;
 import holds;
+import kinds;
 import sigs;
 import test_kit;
 import text;
+import typeck;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -133,4 +136,69 @@ test fn too_deep_through_fields_once_per_new_cause() {
     debug.assert(lines(ms) == 3, "`D9<T>`, `D9<u8>` first reached by `f`, the family of `P`; not `H`, which holds a type too deep");
     debug.assert(test_kit.has(ms, "type nested deeper than 1000 levels\n"), "E0005 case `type`");
     debug.assert(!test_kit.has(ms, "holds itself by value"), "no cycle");
+}
+
+// The messages of the declarations' walk and of the bodies' walk (`holds.body_depths`) of src,
+// then a line `opened` per body the walk refused (`Facts.open`).
+fn body_messages(src: &str) -> vec.Vec<u8> {
+    let o = test_kit.single(src);
+    let fl = files.FileList.empty();
+    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    let _ = holds.holds_itself(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
+    let mut c = typeck.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    holds.body_depths(&mut d, &mut c, &mut sg, &o.ds, &o.md, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut out);
+        out.push(10);
+    }
+    for _ in 0..c.fx.op_d.len() {
+        out.extend_from_slice(mem.str_bytes("opened\n"));
+    }
+    return out;
+}
+
+test fn body_type_too_deep_through_fields() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("struct W<T> { v: T }\nstruct G<T> { w: W<T> }\ntype A0<T> = W<T>;\n"));
+    for i in 1..10u32 {
+        src.extend_from_slice(mem.str_bytes("type A"));
+        text.push_u32(&mut src, i);
+        src.extend_from_slice(mem.str_bytes("<T> = A"));
+        text.push_u32(&mut src, i - 1);
+        src.extend_from_slice(mem.str_bytes("<A"));
+        text.push_u32(&mut src, i - 1);
+        src.extend_from_slice(mem.str_bytes("<T>>;\n"));
+    }
+    // K is 999 high and deep: `G<K>` is 1000 high and 1001 deep
+    src.extend_from_slice(mem.str_bytes("type K = A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>;\nfn f(x: K) -> u8 {\n    let g = G.{ w: W.{ v: x } };\n    let h = G.{ w: W.{ v: x } };\n    return 0;\n}\nfn k(x: K) -> u8 {\n    let g = G.{ w: W.{ v: x } };\n    return 0;\n}\nfn main() -> i32 {\n    return 0;\n}\n"));
+    let m = body_messages(text.string_of(src.as_slice()).as_str());
+    let ms = m.as_slice();
+    debug.assert(lines(ms) == 1 && test_kit.has(ms, "type nested deeper than 1000 levels\n"), "E0005 case `type` once, where a body first builds `G<K>`");
+}
+
+test fn call_binding_too_deep_refuses_its_body() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("struct W<T> { v: T }\nstruct G<T> { w: W<T> }\ntype A0<T> = W<T>;\n"));
+    for i in 1..10u32 {
+        src.extend_from_slice(mem.str_bytes("type A"));
+        text.push_u32(&mut src, i);
+        src.extend_from_slice(mem.str_bytes("<T> = A"));
+        text.push_u32(&mut src, i - 1);
+        src.extend_from_slice(mem.str_bytes("<A"));
+        text.push_u32(&mut src, i - 1);
+        src.extend_from_slice(mem.str_bytes("<T>>;\n"));
+    }
+    // `G<K>` (1001 deep) only as a call's type argument, in a generic body nothing instantiates:
+    // stage0 measures a body's call sites' type arguments after its node and binding types and
+    // reports at the site; this walk does not take the site's span, so it refuses the body
+    src.extend_from_slice(mem.str_bytes("type K = A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>;\nfn mk<T>() -> u8 {\n    return 0;\n}\nfn h<U>(u: U) -> u8 {\n    return mk::<G<K>>();\n}\nfn main() -> i32 {\n    return 0;\n}\n"));
+    let m = body_messages(text.string_of(src.as_slice()).as_str());
+    let ms = m.as_slice();
+    debug.assert(!test_kit.has(ms, "type nested deeper than 1000 levels\n"), "no E0005 at a node of `h`");
+    debug.assert(test_kit.has(ms, "opened\n"), "`h` refused");
 }

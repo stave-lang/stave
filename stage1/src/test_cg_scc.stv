@@ -704,6 +704,8 @@ fn synthetic_graph(n: usize, kinds: &[u8], libs: &[bool], src_nodes: &[u32], to:
         lib: lib,
         plain: col.filled(n, true),
         sure_fn: col.filled(n, false),
+        err_fns: vec.Vec::<u32>.new(),
+        err_unsure: vec.Vec::<u32>.new(),
         e_spawn: col.filled(ne, false),
         e_value: col.filled(ne, false),
         e_deny: col.filled(ne, 0u8),
@@ -721,6 +723,7 @@ fn synthetic_graph(n: usize, kinds: &[u8], libs: &[bool], src_nodes: &[u32], to:
         cut_decl: NONE,
         cut_exact: true,
         unplaced: false,
+        lacks: true,
     };
 }
 

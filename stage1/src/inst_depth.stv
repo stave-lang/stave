@@ -5,10 +5,11 @@
 // the method of the impl its `Self` has). A site is a call of a fn or method, a fn item made a
 // value, a trait method named through its trait or a bound, a user operator, and a `for` loop's
 // `next`, each with generic arguments; an f-string hole's `Display.fmt` is none. The sites of a
-// body are read in token order. An instance is expanded once (the first time any chain reaches
-// it); one that would be the 65th instance of its generic on the current chain is E0902 at the
-// site that asks for it, once per generic, and is not expanded. Past 1,048,576 distinct
-// instances the check stops as stage0's does.
+// body are read in stage0's check order (`check_order`): a site after the sites inside its
+// receiver, arguments, operands, or loop head. An instance is expanded once (the first time any
+// chain reaches it); one that would be the 65th instance of its generic on the current chain is
+// E0902 at the site that asks for it, once per generic, and is not expanded. Past 1,048,576
+// distinct instances the check stops as stage0's does.
 //
 // A site whose instance this stage does not make (its arguments or impl not known, a target row
 // not decided) or a body not decided leaves the answer short (`Deep.unknown`):
@@ -35,6 +36,8 @@ import tc_rows;
 import typeck;
 import ir.types;
 import prims.col;
+import prims.perm;
+import prims.sort;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -69,9 +72,8 @@ pub struct Deep {
     pub decl: vec.Vec<u32>,
     // a chain stage0 may follow and this check does not: no E0902 found is not an answer
     pub unknown: bool,
-    // a body the walk read has a site inside another site's arguments, operands, or loop head:
-    // stage0 reads it first, this walk in token order, and the shared `seen` set makes the
-    // answer depend on that order
+    // a body the walk read has a site whose place in stage0's order is not known here (its
+    // expression's end not found): the shared `seen` set may make the answer depend on it
     pub nested: bool,
     // the walk stopped at its budget of instances, or a generic has more instances than the
     // depth: which chain reaches an instance first may decide the answer
@@ -85,8 +87,8 @@ impl Deep {
     }
 
     // Whether the answer (E0902s found, or none) is stage0's: no chain left unfollowed, and the
-    // order sites are read in decides nothing (no nested site, or every generic within the depth
-    // in all and none found: then no order reaches a 65th instance).
+    // order sites are read in decides nothing (every site in stage0's order, or every generic
+    // within the depth in all and none found: then no order reaches a 65th instance).
     pub fn answered(&self) -> bool {
         if self.unknown { return false; }
         return !self.nested || (!self.crowded && !self.fired());
@@ -145,7 +147,8 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
     let mut st = inst.St.new(tab.len(), ds);
     let ops = tc.tq.tr.lang.ops.as_slice();
     let nd = ds.decls();
-    let (rlo, rows) = callgraph.rows_by_decl(&tc.fx, nd);
+    let (rlo, by_row) = callgraph.rows_by_decl(&tc.fx, nd);
+    let (rows, key) = check_order(&ix, &tc.fx, tree, by_row.as_slice());
     let mut out = Deep.{ tok: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), unknown: false, nested: false, crowded: false };
     let mut seen = inst.Keys.new(nd);
     let mut seen_decl = vec.Vec::<u32>.new();
@@ -159,8 +162,6 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
     let mut f_next = vec.Vec::<u32>.new();
     let mut f_hi = vec.Vec::<u32>.new();
     let mut f_alo = vec.Vec::<u32>.new();
-    // per frame: the last token of the sites read so far that enclose later rows (NONE: none)
-    let mut f_end = vec.Vec::<u32>.new();
     let mut args = vec.Vec::<u32>.new();
     let mut w = vec.Vec::<u32>.new();
     for root in 0..nd {
@@ -176,7 +177,6 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
         f_next.push(rlo.as_slice()[root]);
         f_hi.push(rlo.as_slice()[root + 1]);
         f_alo.push(0);
-        f_end.push(NONE);
         // the frame whose arguments `st` has entered
         let mut entered = NONE;
         while f_decl.len() > 0 {
@@ -194,7 +194,6 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
                 f_next.truncate(top);
                 f_hi.truncate(top);
                 f_alo.truncate(top);
-                f_end.truncate(top);
                 entered = NONE;
                 continue;
             }
@@ -206,15 +205,10 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
             let r = rows.as_slice()[q as usize] as usize;
             let (s, c) = site(&ix, tab, &mut st, ops, r);
             if s == S_UNKNOWN && user { out.unknown = true; }
-            // a built-in root's instances are of built-in generics and types: the order its sites are
-            // read in moves no chain of a user type
-            if user && (s == S_UNKNOWN || (s == S_INST && st.cargs.len() > 0)) {
-                let tok = tc.fx.tok.as_slice()[r];
-                let e = f_end.as_slice()[top];
-                if e != NONE && tok <= e { out.nested = true; }
-                let m = reach(&ix, tc.fx.kind.as_slice()[r], tok);
-                if m != NONE && (e == NONE || m > e) { f_end.as_mut_slice()[top] = m; }
-            }
+            // a site whose place in stage0's order is not known: the order may decide; a built-in
+            // root's instances are of built-in generics and types, whose order moves no chain of a
+            // user type
+            if user && key.as_slice()[r] == NONE && (s == S_UNKNOWN || (s == S_INST && st.cargs.len() > 0)) { out.nested = true; }
             if s != S_INST || st.cargs.len() == 0 { continue; }
             let cb = body_state(sg, ds, tree, tc, c, x86);
             if cb == BODY_UNKNOWN && user { out.unknown = true; }
@@ -245,7 +239,6 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
             f_next.push(rlo.as_slice()[c as usize]);
             f_hi.push(rlo.as_slice()[c as usize + 1]);
             f_alo.push(args.len() as% u32);
-            f_end.push(NONE);
             args.extend_from_slice(w.as_slice());
         }
     }
@@ -258,14 +251,90 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
     return out;
 }
 
-// The last token of what follows site row r (kind k, at tok) and stage0 checks before it: a
-// call's or method call's arguments up to its `)`; a method without its `(` next, a user
-// operator, or a `for` loop's `next` (right operand, loop head): every later token. NONE: none.
-fn reach(ix: &inst.In, k: u8, tok: u32) -> u32 {
-    if (k == tc_facts.T_FN || k == tc_facts.T_TRAIT) && ix.tk(tok) == terminals.T_L_PAREN { return ix.mate(tok); }
-    if k == tc_facts.T_METHOD && ix.tk(tok + 1) == terminals.T_L_PAREN { return ix.mate(tok + 1); }
-    if k == tc_facts.T_METHOD || k == tc_facts.T_OP || k == tc_facts.T_NEXT { return NONE - 1; }
-    return NONE;
+// The rows of every decl (`by_row`, grouped by decl as `callgraph.rows_by_decl` gives them) in
+// stage0's check order, and per target row the last token of its site's expression (NONE: not
+// known here). stage0 records a site when it has checked the site's expression: after the sites
+// inside its receiver, arguments, operands, or loop head. So a body's rows go by that last token,
+// and on a tie (an operator over an operand ending at the same token, a `for` loop's `next` after
+// its head) the site starting later is the inner one and comes first.
+fn check_order(ix: &inst.In, fx: &tc_facts.Facts, tree: &ast.Ast, by_row: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let nt = ix.cut.mate.len();
+    // per token: the last token of the longest node starting there
+    let mut last = col.filled(nt + 1, NONE);
+    {
+        let lw = last.as_mut_slice();
+        let tt = tree.tok.as_slice();
+        let te = tree.tok_end.as_slice();
+        for n in 0..tree.nodes() {
+            let s = tt[n] as usize;
+            let e = te[n];
+            if s >= nt || e <= tt[n] { continue; }
+            if lw[s] == NONE || e - 1 > lw[s] { lw[s] = e - 1; }
+        }
+    }
+    let mut key = col.filled(fx.rows(), NONE);
+    let mut ends = vec.Vec::<u32>.new();
+    let mut starts = vec.Vec::<u32>.new();
+    let mut owner = vec.Vec::<u32>.new();
+    for q in 0..by_row.len() {
+        let r = by_row[q] as usize;
+        let tok = fx.tok.as_slice()[r];
+        let (e, s) = site_end(ix, last.as_slice(), fx.kind.as_slice()[r], tok);
+        key.as_mut_slice()[r] = e;
+        ends.push(if e == NONE then tok else e);
+        starts.push(NONE - s);
+        owner.push(fx.d.as_slice()[r]);
+    }
+    // stable sorts, the least significant key first
+    let o0 = col.iota(by_row.len());
+    let o1 = by_key(starts.as_slice(), o0.as_slice());
+    let o2 = by_key(ends.as_slice(), o1.as_slice());
+    let o3 = by_key(owner.as_slice(), o2.as_slice());
+    return (perm.gather(by_row, o3.as_slice()), key);
+}
+
+// order (positions into keys) sorted stably by keys.
+fn by_key(keys: &[u32], order: &[u32]) -> vec.Vec<u32> {
+    let kk = perm.gather(keys, order);
+    let p = sort.sort_perm(kk.as_slice());
+    return perm.gather(order, p.as_slice());
+}
+
+// The last token of the expression of site row r (kind k, at tok), and the token the site starts
+// at: a call's `)`, a method call's `)`, a fn value's own token, an index's `]`, an operator's
+// right operand's last token, a `for` loop head's last token. NONE when not known.
+fn site_end(ix: &inst.In, last: &[u32], k: u8, tok: u32) -> (u32, u32) {
+    let nt = last.len() as% u32 - 1;
+    if k == tc_facts.T_FN || k == tc_facts.T_TRAIT {
+        if ix.tk(tok) == terminals.T_L_PAREN { return (ix.mate(tok), tok); }
+        return (if k == tc_facts.T_FN then tok else NONE, tok);
+    }
+    if k == tc_facts.T_METHOD {
+        let mut p = tok + 1;
+        // a turbofish's generic arguments between the name and the `(`
+        if p < nt && ix.tk(p) != terminals.T_L_PAREN {
+            let mut e = last[p as usize];
+            if e == NONE && ix.tk(p) == terminals.T_COLON_COLON && p + 1 < nt { e = last[p as usize + 1]; }
+            if e != NONE { p = e + 1; }
+        }
+        if p < nt && ix.tk(p) == terminals.T_L_PAREN { return (ix.mate(p), tok); }
+        return (NONE, tok);
+    }
+    if k == tc_facts.T_OP {
+        if ix.tk(tok) == terminals.T_L_BRACKET { return (ix.mate(tok), tok); }
+        if tok + 1 >= nt { return (NONE, tok); }
+        return (last[tok as usize + 1], tok);
+    }
+    if k == tc_facts.T_NEXT {
+        let mut j = tok + 1;
+        while j < nt && ix.tk(j) != terminals.T_KW_IN {
+            j = j + 1;
+        }
+        if j + 1 >= nt { return (NONE, tok); }
+        return (last[j as usize + 1], tok);
+    }
+    if k == tc_facts.T_UNK { return (NONE, tok); }
+    return (tok, tok);
 }
 
 // What target row r of the body being read asks for (`S_*`), with its callee: a fn or method

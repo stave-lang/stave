@@ -138,6 +138,14 @@ test fn soa_written_row() {
     debug.assert(test_spawn_scope.has(&r, 910, o.at(0, "Q<u16>", 0)), "an alias whose target applies `Soa` twice");
 }
 
+// A `let` annotation is a written type: E0910 there, and at the call after the written `Soa`.
+test fn soa_row_in_annotation() {
+    let (d, tc, o) = run("import std.soa;\nfn f() {\n    let a: soa.Soa<u32> = soa.Soa::<u32>.new();\n}\nfn main() {}\n");
+    let r = test_spawn_scope.rows(&d);
+    debug.assert(r.len() == 4 && test_spawn_scope.has(&r, 910, o.at(0, "soa.Soa<u32>", 0)) && test_spawn_scope.has(&r, 910, o.at(0, "new()", 0)), "E0910 at the annotation and at the method's name");
+    debug.assert(test_unsafety.flags(&tc, &o, "f") & tc_facts.B_ERROR != 0, "a body with a report has an error");
+}
+
 test fn bounded_alias_and_trait_self() {
     let (d, _, o) = run("struct W<T: Flat> { pub v: T }\nstruct Raw { pub p: *const u8 }\ntrait K {}\nimpl K for Raw {}\ntype M<T: K> = W<T>;\ntype N<T> = M<T>;\ntype F<T: Flat> = (T, u8);\nfn g(x: M<Raw>, y: N<Raw>, z: F<Raw>) {}\ntrait Tr {\n    fn m(x: W<Self>);\n}\nfn main() {}\n");
     let r = test_spawn_scope.rows(&d);

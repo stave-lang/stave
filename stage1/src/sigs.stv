@@ -21,6 +21,7 @@
 import ast;
 import consteval;
 import decls;
+import depth_walk;
 import files;
 import generated.node_kinds;
 import generated.terminals;
@@ -444,6 +445,10 @@ pub struct Sigs {
     // whether that type has drop glue (`DROP_GLUE`, E0413 case `drop`) or not (`DROP_NONE`); else
     // `DROP_UNKNOWN`
     pub const_drop: vec.Vec<u8>,
+    // the type depth walk as `holds` left it, and which phase it went through
+    // (`depth_walk.AT_*`)
+    pub dwalk: depth_walk.Walk,
+    pub dwalk_at: u8,
 }
 
 pub const DROP_UNKNOWN: u8 = 0;
@@ -581,14 +586,23 @@ pub struct Lw {
     pub sites: Sites,
     // nesting of `lower` (the outermost reports the refusals made inside it); the table's
     // refusal count when an owner last reported (a refusal is reported by the innermost owner
-    // around it: a written type, else the declaration whose signature is built)
+    // around it: a written type, else a body node or the declaration whose signature is built)
     nest: u32,
-    claimed: u32,
+    pub claimed: u32,
 }
 
 impl Lw {
     pub fn new() -> Lw {
         return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), sites: Sites.new(), nest: 0, claimed: 0 };
+    }
+
+    // Claims the refusals (the table's count is `now`) made since `start` that no owner inside
+    // claimed: true if there are any. Refusals made before `start` and not claimed stay with the
+    // owner around this one.
+    pub fn claim(&mut self, now: u32, start: u32) -> bool {
+        let fresh = now > self.claimed && now > start;
+        if fresh { self.claimed = now; }
+        return fresh;
     }
 
     pub fn push_dsc_al(&mut self, d: u32, args: &[u32]) {
@@ -1152,6 +1166,8 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
     let dk = ds.kind.as_slice()[id as usize];
     if dk == decls.DK_STRUCT || dk == decls.DK_ENUM || dk == decls.DK_TYPE_ALIAS {
         if dk == decls.DK_TYPE_ALIAS && !cx.ready.as_slice()[id as usize] {
+            let cur = cx.cur_decl;
+            if cur != NONE { cx.note_cover(cur, id); }
             lw.vals.push(ERR);
             return;
         }
@@ -1186,6 +1202,13 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
 fn not_type(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, it: u32, g: usize) {
     let (a, b) = span_of(tree, t, cut, g);
     cx.rep.add(consteval.EV_NOT_TYPE, it, a, b, NONE, NONE);
+}
+
+// E0101 case `not-trait` (a `consteval.Reports` row): row g of item it, a bound or the path after
+// `impl`, resolves to a declaration that is not a trait.
+fn not_trait(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, it: u32, g: usize) {
+    let (a, b) = span_of(tree, t, cut, g);
+    cx.rep.add(consteval.EV_NOT_TRAIT, it, a, b, NONE, NONE);
 }
 
 // E0209 (a `consteval.Reports` row): row g of item it, `never` or an alias of it, is a type
@@ -1545,6 +1568,10 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
             return;
         }
         let r = if discarded then cx.tab.subst_capped(target, args.as_slice(), 4000) else lw.subst_alias(&mut cx.tab, target, args.as_slice());
+        if cx.cur_decl != NONE && (target == ERR || consteval.has_error(&cx.tab, target)) && (r == ERR || consteval.has_error(&cx.tab, r)) {
+            let cur = cx.cur_decl;
+            cx.note_cover(cur, x);
+        }
         if !lw.counting && lw.discard > 0 && r != ERR && r != NONE { lw.dsc_tys.push(r); }
         let never = r != ERR && cx.tab.tag_of(r) == types.TK_NEVER;
         if never && !at_ret { never_misplaced(cx, tree, t, cut, it, g); }
@@ -1709,7 +1736,11 @@ fn trait_ref_at(sg: &mut Sigs, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm: 
     let u = sg.cx.uses.last(it, (g - base) as% u32);
     if u == NONE || sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { return NONE; }
     let d = sg.cx.uses.target.as_slice()[u as usize];
-    if ds.kind.as_slice()[d as usize] != decls.DK_TRAIT { return NONE; }
+    let dk = ds.kind.as_slice()[d as usize];
+    if dk != decls.DK_TRAIT {
+        if dk != decls.DK_ERROR { not_trait(&mut sg.cx, tree, t, cut, it, g); }
+        return NONE;
+    }
     let ga = child(tree, base, g, K_GENERIC_ARGS);
     let mut args = vec.Vec::<u32>.new();
     if !lower_gargs(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, ga, d, sc, &mut args) {
@@ -2458,6 +2489,11 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         held: vec.Vec::<u32>.new(),
         rec_req: false,
         held_req: vec.Vec::<u32>.new(),
+        held_at: vec.Vec::<u32>.new(),
+        cur_decl: NONE,
+        fail_cover: col.filled(n, NONE),
+        const_end_only: col.filled(n, false),
+        unm_cycle: col.filled(n, false),
         sf_lo: vec.Vec::<u32>.new(),
         sf_n: vec.Vec::<u32>.new(),
         sf_pool: vec.Vec::<u32>.new(),
@@ -2503,6 +2539,8 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         al_mask: ragged.Ragged::<u8>.new(),
         sites: Sites.new(),
         const_drop: vec.Vec::<u8>.new(),
+        dwalk: depth_walk.new_walk(),
+        dwalk_at: depth_walk.AT_NONE,
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new() },
     };
     let mut lw = Lw.new();
@@ -2592,6 +2630,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
             let mut ok = true;
             let dk = ds.kind.as_slice()[d as usize];
             lw.cur = d;
+            sg.cx.cur_decl = d;
             if dk == decls.DK_STRUCT || dk == decls.DK_ENUM {
                 adt_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, m_keys.as_slice(), m_ids.as_slice(), &mut tup_lo, &mut tup_n, &mut tup_pool, d);
             } else if sg.cx.is_const_ctor(d) {
@@ -2602,6 +2641,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
                 ok = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, false);
                 lw.rec_alias = false;
             }
+            sg.cx.cur_decl = NONE;
             if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
             if ok {
                 done.as_mut_slice()[d as usize] = true;
@@ -2641,8 +2681,11 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         lw.cur = d;
         sg.cx.held.clear();
         sg.cx.held_req.clear();
+        sg.cx.held_at.clear();
         sg.cx.rec_req = final_round;
+        sg.cx.cur_decl = d;
         let _ = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, true);
+        sg.cx.cur_decl = NONE;
         sg.cx.rec_req = false;
         dep_lo.as_mut_slice()[d as usize] = deps.len() as% u32;
         deps.extend_from_slice(sg.cx.held.as_slice());
@@ -2650,16 +2693,23 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
         if has_value(ds.kind.as_slice()[d as usize]) { sg.cx.consts.state.as_mut_slice()[d as usize] = consteval.CV_HOLD; }
         xdep_lo.as_mut_slice()[d as usize] = xdeps.len() as% u32;
-        xdeps.extend_from_slice(sg.cx.held.as_slice());
-        if final_round && !req_demands(&mut sg, ds, nm, set, t, cut, tree, &mut xdeps) { unm.as_mut_slice()[d as usize] = true; }
+        if final_round {
+            if !req_demands(&mut sg, ds, nm, set, t, cut, tree, &mut xdeps) { unm.as_mut_slice()[d as usize] = true; }
+        } else {
+            xdeps.extend_from_slice(sg.cx.held.as_slice());
+        }
         xdep_hi.as_mut_slice()[d as usize] = xdeps.len() as% u32;
     }
     for j in 0..left.len() {
         sg.cx.consts.state.as_mut_slice()[left.as_slice()[j] as usize] = consteval.CV_FAIL;
     }
     sg.cx.held.clear();
-    // a struct, enum, alias, or ctor a cycle leaves is built on demand inside a lowering or a
-    // layout (not modeled): the left consts its declaration names are not modeled either
+    sg.cx.held_req.clear();
+    sg.cx.held_at.clear();
+    let (up, comp_min) = xdep_components(n, left.as_slice(), xdep_lo.as_slice(), xdep_hi.as_slice(), xdeps.as_slice());
+    let reached = reached_non_values(&sg.cx, tree, ds, left.as_slice(), done.as_slice());
+    // a struct, enum, alias, or ctor reached from a left const/static, or that can enter a
+    // multi-node component ahead of its minimum, leaves the consts it names unmodeled here
     let mut in_left = col.filled(n, false);
     for j in 0..left.len() {
         in_left.as_mut_slice()[left.as_slice()[j] as usize] = true;
@@ -2667,10 +2717,15 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     for j in 0..pend.len() {
         let d = pend.as_slice()[j] as usize;
         if done.as_slice()[d] || has_value(ds.kind.as_slice()[d]) { continue; }
-        names_left(&sg.cx, tree, ds, in_left.as_slice(), unm.as_mut_slice(), d);
+        let dk = ds.kind.as_slice()[d];
+        if reached.as_slice()[d] || (dk != decls.DK_STRUCT && dk != decls.DK_ENUM) {
+            names_left(&sg.cx, tree, ds, in_left.as_slice(), unm.as_mut_slice(), d);
+        } else {
+            safe_adt_left(&sg.cx, tree, ds, in_left.as_slice(), up.as_slice(), comp_min.as_slice(), unm.as_mut_slice(), d);
+        }
     }
-    let (c_lo, c_hi, c_deps) = cycle_edges(left.as_slice(), unm.as_slice(), dep_lo.as_slice(), dep_hi.as_slice(), deps.as_slice(), xdep_lo.as_slice(), xdep_hi.as_slice(), xdeps.as_slice());
-    const_cycles(&mut sg.rows, ds, t, cut, left.as_slice(), c_lo.as_slice(), c_hi.as_slice(), c_deps.as_slice());
+    let (c_lo, c_hi, c_deps) = cycle_edges(left.as_slice(), unm.as_slice(), up.as_slice(), sg.cx.unm_cycle.as_mut_slice(), dep_lo.as_slice(), dep_hi.as_slice(), deps.as_slice(), xdep_lo.as_slice(), xdep_hi.as_slice(), xdeps.as_slice());
+    const_cycles(&mut sg.rows, sg.cx.fail_cover.as_mut_slice(), ds, t, cut, left.as_slice(), c_lo.as_slice(), c_hi.as_slice(), c_deps.as_slice());
     // 4. impl self types and traits
     for d in 0..n {
         if ds.kind.as_slice()[d] != decls.DK_IMPL { continue; }
@@ -2747,7 +2802,9 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         }
         if g != NONE && (k == decls.DK_FIELD || k == decls.DK_VARIANT) && !early {
             let h0 = sg.cx.hits;
+            sg.cx.cur_decl = d as% u32;
             field_or_variant(&mut sg, &mut lw, ds, nm, set, t, cut, tree, d, g);
+            sg.cx.cur_decl = NONE;
             if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d] = true; }
             if ds.flags.as_slice()[d] & decls.F_TUPLE != 0 && k == decls.DK_VARIANT { continue; }
         }
@@ -3143,7 +3200,10 @@ fn adt_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, s
             let g = decl_row(tree, ds, f);
             if g != NONE && sg.sflags.as_slice()[f] & SF_BUILT == 0 {
                 let h0 = sg.cx.hits;
+                let save_cur = sg.cx.cur_decl;
+                sg.cx.cur_decl = f as% u32;
                 field_or_variant(sg, lw, ds, nm, set, t, cut, tree, f, g);
+                sg.cx.cur_decl = save_cur;
                 if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[f] = true; }
                 if sg.cx.wait.as_slice()[f] { sg.cx.wait.as_mut_slice()[d as usize] = true; }
             }
@@ -3211,7 +3271,10 @@ fn adt_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, s
                 let fg = decl_row(tree, ds, f);
                 if fg != NONE && sg.sflags.as_slice()[f] & SF_BUILT == 0 {
                     let h0 = sg.cx.hits;
+                    let save_cur = sg.cx.cur_decl;
+                    sg.cx.cur_decl = f as% u32;
                     field_or_variant(sg, lw, ds, nm, set, t, cut, tree, f, fg);
+                    sg.cx.cur_decl = save_cur;
                     if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[f] = true; }
                     if sg.cx.wait.as_slice()[f] { sg.cx.wait.as_mut_slice()[d as usize] = true; }
                 }
@@ -3236,10 +3299,28 @@ fn adt_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, s
 // walk does not enter it again.
 const ALL_BUILT: u32 = 0xffff_ffff;
 
+// Whether AST node `r` inside expression `e` lies under `*const`, `*mut`, `&`, `&mut`, or
+// `fn(...)` in a type node without crossing an inner expression.
+fn behind_indirection(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, r: usize, e: usize) -> bool {
+    if kind(tree, r) != K_TYPE_BASE { return false; }
+    let mut p = cx.parent.as_slice()[r];
+    while p != NONE && (p as usize) != e {
+        let pu = p as usize;
+        let pk = kind(tree, pu);
+        if consteval.is_expr_kind(pk) { return false; }
+        if pk == K_TYPE_BASE {
+            let ta = tk(t, tree.tok.as_slice()[pu]);
+            if ta == terminals.T_STAR || ta == terminals.T_AMP || ta == terminals.T_AMP_AMP || ta == terminals.T_KW_FN { return true; }
+        }
+        p = cx.parent.as_slice()[pu];
+    }
+    return false;
+}
+
 // Whether the initializer at row e (type ty) of item it reaches a struct or enum not built yet
 // (`done`), through the types it names and the fields of those built. `seen` per decl: the
 // `stamp` of the walk that entered it, or ALL_BUILT.
-fn waits_on_adt(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, done: &[bool], seen: &mut [u32], stamp: u32, it: u32, e: usize, ty: u32) -> bool {
+fn waits_on_adt(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, t: &lex.Tokens, done: &[bool], seen: &mut [u32], stamp: u32, it: u32, e: usize, ty: u32) -> bool {
     let cx = &sg.cx;
     let mut entered = vec.Vec::<u32>.new();
     let base = tree.item_node.as_slice()[it as usize] as usize;
@@ -3264,11 +3345,16 @@ fn waits_on_adt(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, done: &[bool], seen
             if !done[u as usize] { return true; }
             continue;
         }
+        let ur = base + (cx.uses.key.as_slice()[k] & 0xffff_ffffu64) as usize;
+        if behind_indirection(cx, tree, t, ur, e) { continue; }
         if uk == decls.DK_STRUCT || uk == decls.DK_ENUM {
             adts.push(u);
         } else if uk == decls.DK_VARIANT {
             let par = ds.parent.as_slice()[u as usize];
             if par != NONE { adts.push(par); }
+        } else if uk == decls.DK_TYPE_ALIAS {
+            if !done[u as usize] { return true; }
+            stack.push(cx.ty.as_slice()[u as usize]);
         }
     }
     loop {
@@ -3326,7 +3412,7 @@ fn waits_on_adt(sg: &Sigs, ds: &decls.Decls, tree: &ast.Ast, done: &[bool], seen
 // demand of a const still being built closes a cycle, reported from that const on, starting at
 // its smallest decl, its other consts as related spans. A demanded const that is built without a
 // value stops nothing here: every const left has none.
-fn const_cycles(rows: &mut Rows, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, left: &[u32], dep_lo: &[u32], dep_hi: &[u32], deps: &[u32]) {
+fn const_cycles(rows: &mut Rows, fail_cover: &mut [u32], ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, left: &[u32], dep_lo: &[u32], dep_hi: &[u32], deps: &[u32]) {
     // 0: not met, 1: being built, 2: built
     let mut st = col.filled(ds.decls(), 0u8);
     let mut path = vec.Vec::<u32>.new();
@@ -3353,7 +3439,7 @@ fn const_cycles(rows: &mut Rows, ds: &decls.Decls, t: &lex.Tokens, cut: &items.I
             if sc == 1 {
                 let mut at = top;
                 while path.as_slice()[at] != c { at = at - 1; }
-                cycle_row(rows, ds, t, cut, &path.as_slice()[at..path.len()]);
+                cycle_row(rows, fail_cover, ds, t, cut, &path.as_slice()[at..path.len()]);
             } else if sc == 0 {
                 st.as_mut_slice()[c as usize] = 1;
                 path.push(c);
@@ -3364,46 +3450,253 @@ fn const_cycles(rows: &mut Rows, ds: &decls.Decls, t: &lex.Tokens, cut: &items.I
 }
 
 // The consts that lowering the type arguments of the layout requests in `cx.held_req` demands,
-// in order, appended to out: stage0 lowers a `size_of` / `align_of` argument where its const's
-// evaluation meets it (`decide_postfix`), so a held const in a length or const argument there
-// closes a cycle; the argument then has an error, and no layout is asked. The lowering leaves
-// nothing else behind (reports, requests, waits, refusals). False when a demand is not modeled:
-// an argument that demands no held const (its layout would build what it reaches; a param's
-// `generic` failure asks none) or that meets another request.
+// interleaved with `cx.held` in exact evaluation order, appended to out. False when a demand is
+// not modeled: an argument that demands neither a held const nor a modeled layout request, or
+// that introduces a fresh layout request.
 fn req_demands(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, out: &mut vec.Vec<u32>) -> bool {
-    let reqs = mem.replace(&mut sg.cx.held_req, vec.Vec::<u32>.new());
-    let mut modeled = true;
-    for i in 0..reqs.len() {
-        let q = reqs.as_slice()[i] as usize;
-        let it = sg.cx.lay.it.as_slice()[q];
-        let sc = sg.cx.lay.sc.as_slice()[q];
-        let st = sg.cx.lay.st.as_slice()[q];
-        let base = tree.item_node.as_slice()[it as usize] as usize;
-        let call = sg.cx.lay.row.as_slice()[q] as usize;
-        let head = base + tree.kids.row(call)[0] as usize;
-        let ga = child(tree, base, head, K_GENERIC_ARGS);
-        if ga == NONE || tree.kids.row(ga as usize).len() != 1 { return false; }
-        let arg = base + tree.kids.row(ga as usize)[0] as usize;
-        let n_lay = sg.cx.lay.len();
-        let n_rep = sg.cx.rep.len();
-        let h0 = sg.cx.hits;
-        let r0 = sg.cx.tab.refused;
-        sg.cx.held.clear();
-        sg.cx.rec_req = true;
-        let mut lw = Lw.new();
-        let _ = lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, arg, sc);
-        sg.cx.rec_req = false;
-        if sg.cx.lay.len() != n_lay || sg.cx.held_req.len() != 0 { modeled = false; }
-        if sg.cx.held.len() == 0 && st != consteval.CV_GENERIC { modeled = false; }
-        out.extend_from_slice(sg.cx.held.as_slice());
-        sg.cx.held.clear();
-        sg.cx.held_req.clear();
-        sg.cx.lay.truncate(n_lay);
-        sg.cx.rep.truncate(n_rep);
-        sg.cx.hits = h0;
-        sg.cx.tab.refused = r0;
+    let mut held_pool = mem.replace(&mut sg.cx.held, vec.Vec::<u32>.new());
+    let mut reqs_pool = mem.replace(&mut sg.cx.held_req, vec.Vec::<u32>.new());
+    let mut at_pool = mem.replace(&mut sg.cx.held_at, vec.Vec::<u32>.new());
+    let n_lay = sg.cx.lay.len();
+    let mut active = col.filled(n_lay, false);
+
+    // Explicit call stack: frame 0 is the root (`q = NONE`); frame `k` (`k >= 1`) has depth `k - 1`.
+    let mut f_q = vec.Vec::<u32>.new();
+    let mut f_hlo = vec.Vec::<usize>.new();
+    let mut f_hhi = vec.Vec::<usize>.new();
+    let mut f_cur = vec.Vec::<usize>.new();
+    let mut f_rlo = vec.Vec::<usize>.new();
+    let mut f_rhi = vec.Vec::<usize>.new();
+    let mut f_idx = vec.Vec::<usize>.new();
+    let mut f_ok = vec.Vec::<bool>.new();
+
+    f_q.push(NONE);
+    f_hlo.push(0);
+    f_hhi.push(held_pool.len());
+    f_cur.push(0);
+    f_rlo.push(0);
+    f_rhi.push(reqs_pool.len());
+    f_idx.push(0);
+    f_ok.push(true);
+
+    let mut root_ok = true;
+    while f_q.len() > 0 {
+        let top = f_q.len() - 1;
+        let idx = f_idx.as_slice()[top];
+        let rhi = f_rhi.as_slice()[top];
+        if idx < rhi {
+            let split = f_hlo.as_slice()[top] + at_pool.as_slice()[idx] as usize;
+            let hhi = f_hhi.as_slice()[top];
+            let mut cur = f_cur.as_slice()[top];
+            while cur < split && cur < hhi {
+                out.push(held_pool.as_slice()[cur]);
+                cur = cur + 1;
+            }
+            f_cur.as_mut_slice()[top] = cur;
+            f_idx.as_mut_slice()[top] = idx + 1;
+
+            let q = reqs_pool.as_slice()[idx];
+            if top >= 64 || (q as usize) >= n_lay || active.as_slice()[q as usize] {
+                f_ok.as_mut_slice()[top] = false;
+                continue;
+            }
+            let st = sg.cx.lay.st.as_slice()[q as usize];
+            if st == consteval.CV_GENERIC { continue; }
+            if st != consteval.CV_FAIL {
+                f_ok.as_mut_slice()[top] = false;
+                continue;
+            }
+            let it = sg.cx.lay.it.as_slice()[q as usize];
+            let sc = sg.cx.lay.sc.as_slice()[q as usize];
+            let base = tree.item_node.as_slice()[it as usize] as usize;
+            let call = sg.cx.lay.row.as_slice()[q as usize] as usize;
+            let head = base + tree.kids.row(call)[0] as usize;
+            let ga = child(tree, base, head, K_GENERIC_ARGS);
+            if ga == NONE || tree.kids.row(ga as usize).len() != 1 {
+                f_ok.as_mut_slice()[top] = false;
+                continue;
+            }
+            let arg = base + tree.kids.row(ga as usize)[0] as usize;
+            active.as_mut_slice()[q as usize] = true;
+            let n_rep = sg.cx.rep.len();
+            let h0 = sg.cx.hits;
+            let r0 = sg.cx.tab.refused;
+            sg.cx.held.clear();
+            sg.cx.held_req.clear();
+            sg.cx.held_at.clear();
+            sg.cx.rec_req = true;
+            let mut lw = Lw.new();
+            let _ = lower_garg_ty(&mut sg.cx, &mut lw, tree, t, nm, set, cut, ds, it, arg, sc);
+            sg.cx.rec_req = false;
+            let grew_lay = sg.cx.lay.len() != n_lay;
+            let sub_held = mem.replace(&mut sg.cx.held, vec.Vec::<u32>.new());
+            let sub_reqs = mem.replace(&mut sg.cx.held_req, vec.Vec::<u32>.new());
+            let sub_at = mem.replace(&mut sg.cx.held_at, vec.Vec::<u32>.new());
+            sg.cx.lay.truncate(n_lay);
+            sg.cx.rep.truncate(n_rep);
+            sg.cx.hits = h0;
+            sg.cx.tab.refused = r0;
+            let sub_ok = !grew_lay && (sub_held.len() > 0 || sub_reqs.len() > 0);
+            let hlo_new = held_pool.len();
+            for j in 0..sub_held.len() {
+                held_pool.push(sub_held.as_slice()[j]);
+            }
+            let rlo_new = reqs_pool.len();
+            for j in 0..sub_reqs.len() {
+                reqs_pool.push(sub_reqs.as_slice()[j]);
+                at_pool.push(sub_at.as_slice()[j]);
+            }
+            f_q.push(q);
+            f_hlo.push(hlo_new);
+            f_hhi.push(held_pool.len());
+            f_cur.push(hlo_new);
+            f_rlo.push(rlo_new);
+            f_rhi.push(reqs_pool.len());
+            f_idx.push(rlo_new);
+            f_ok.push(sub_ok);
+        } else {
+            let mut cur = f_cur.as_slice()[top];
+            let hhi = f_hhi.as_slice()[top];
+            while cur < hhi {
+                out.push(held_pool.as_slice()[cur]);
+                cur = cur + 1;
+            }
+            let fq = f_q.as_slice()[top];
+            let child_ok = f_ok.as_slice()[top];
+            held_pool.truncate(f_hlo.as_slice()[top]);
+            reqs_pool.truncate(f_rlo.as_slice()[top]);
+            at_pool.truncate(f_rlo.as_slice()[top]);
+            f_q.truncate(top);
+            f_hlo.truncate(top);
+            f_hhi.truncate(top);
+            f_cur.truncate(top);
+            f_rlo.truncate(top);
+            f_rhi.truncate(top);
+            f_idx.truncate(top);
+            f_ok.truncate(top);
+            if fq == NONE {
+                root_ok = child_ok;
+            } else {
+                active.as_mut_slice()[fq as usize] = false;
+                if !child_ok {
+                    f_ok.as_mut_slice()[top - 1] = false;
+                }
+            }
+        }
     }
-    return modeled;
+    return root_ok;
+}
+
+// Non-value decls (`DK_STRUCT`, `DK_ENUM`, `DK_TYPE_ALIAS`, or const ctors) transitively named
+// anywhere in the declarations of `left`.
+fn reached_non_values(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, left: &[u32], done: &[bool]) -> vec.Vec<bool> {
+    let n = ds.decls();
+    let mut seen = col.filled(n, false);
+    let mut work = vec.Vec::<u32>.new();
+    for j in 0..left.len() {
+        work.push(left[j]);
+    }
+    while work.len() > 0 {
+        let d = work.as_slice()[work.len() - 1] as usize;
+        work.truncate(work.len() - 1);
+        let it = ds.item.as_slice()[d];
+        let g = decl_row(tree, ds, d);
+        if it == NONE || g == NONE { continue; }
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let top = g as usize;
+        let lo = top - tree.size.as_slice()[top] as usize;
+        for r in lo..top + 1 {
+            let (ulo, uhi) = cx.uses.range(it, (r - base) as% u32);
+            for u in ulo..uhi {
+                if cx.uses.tag.as_slice()[u] != resolve.TAG_DECL { continue; }
+                let x = cx.uses.target.as_slice()[u] as usize;
+                if x >= n || seen.as_slice()[x] { continue; }
+                let xk = ds.kind.as_slice()[x];
+                let nv = xk == decls.DK_STRUCT || xk == decls.DK_ENUM || xk == decls.DK_TYPE_ALIAS || cx.is_const_ctor(x as% u32);
+                if nv && (!done[x] || xk == decls.DK_STRUCT || xk == decls.DK_ENUM) {
+                    seen.as_mut_slice()[x] = true;
+                    work.push(x as% u32);
+                }
+            }
+        }
+    }
+    return seen;
+}
+
+// Marks `unm` for each left const in decl `d`'s subtree only if entering `d` ahead of any named
+// const can disturb component order (an unreached struct/enum whose left consts all precede `d`,
+// or that enters a component uniquely at its minimum decl, preserves stage0's order).
+fn safe_adt_left(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, in_left: &[bool], up: &[u32], comp_min: &[u32], unm: &mut [bool], d: usize) {
+    let it = ds.item.as_slice()[d];
+    let g = decl_row(tree, ds, d);
+    if it == NONE || g == NONE { return; }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let top = g as usize;
+    let lo = top - tree.size.as_slice()[top] as usize;
+    let mut named = vec.Vec::<u32>.new();
+    for r in lo..top + 1 {
+        let (ulo, uhi) = cx.uses.range(it, (r - base) as% u32);
+        for u in ulo..uhi {
+            if cx.uses.tag.as_slice()[u] != resolve.TAG_DECL { continue; }
+            let x = cx.uses.target.as_slice()[u];
+            if (x as usize) < in_left.len() && in_left[x as usize] {
+                let mut dup = false;
+                for q in 0..named.len() {
+                    if named.as_slice()[q] == x {
+                        dup = true;
+                        break;
+                    }
+                }
+                if !dup { named.push(x); }
+            }
+        }
+    }
+    let mut safe = true;
+    for q in 0..named.len() {
+        let x = named.as_slice()[q];
+        if x < d as% u32 { continue; }
+        let r = root_of(up, x);
+        if x != comp_min[r as usize] {
+            safe = false;
+            break;
+        }
+        for q2 in 0..named.len() {
+            if q2 != q && root_of(up, named.as_slice()[q2]) == r {
+                safe = false;
+                break;
+            }
+        }
+        if !safe { break; }
+    }
+    if !safe {
+        for q in 0..named.len() {
+            unm[named.as_slice()[q] as usize] = true;
+        }
+    }
+}
+
+fn xdep_components(n: usize, left: &[u32], xlo: &[u32], xhi: &[u32], xdeps: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut up = vec.Vec::<u32>.with_capacity(n);
+    for i in 0..n {
+        up.push(i as% u32);
+    }
+    for j in 0..left.len() {
+        let d = left[j] as usize;
+        for k in xlo[d]..xhi[d] {
+            let a = root_of(up.as_slice(), d as% u32);
+            let b = root_of(up.as_slice(), xdeps[k as usize]);
+            if a != b { up.as_mut_slice()[a as usize] = b; }
+        }
+    }
+    let mut comp_min = col.filled(n, NONE);
+    for j in 0..left.len() {
+        let d = left[j];
+        let r = root_of(up.as_slice(), d) as usize;
+        if comp_min.as_slice()[r] == NONE || d < comp_min.as_slice()[r] {
+            comp_min.as_mut_slice()[r] = d;
+        }
+    }
+    return (up, comp_min);
 }
 
 // Marks in unm each const of `in_left` that decl d's declaration (its whole subtree) names.
@@ -3428,24 +3721,12 @@ fn names_left(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, in_left: &[bo
 // link (`xdeps`, a superset of `deps`), the extended ones when no const of the group is in
 // `unm`, else the initializers' own (`deps`). A group's walk meets only its own consts, so a
 // demand not modeled in one group leaves every other group's rows as stage0's.
-fn cycle_edges(left: &[u32], unm: &[bool], lo: &[u32], hi: &[u32], deps: &[u32], xlo: &[u32], xhi: &[u32], xdeps: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u32>) {
+fn cycle_edges(left: &[u32], unm: &[bool], up: &[u32], unm_cycle: &mut [bool], lo: &[u32], hi: &[u32], deps: &[u32], xlo: &[u32], xhi: &[u32], xdeps: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u32>) {
     let n = lo.len();
-    let mut up = vec.Vec::<u32>.new();
-    for i in 0..n {
-        up.push(i as% u32);
-    }
-    for j in 0..left.len() {
-        let d = left[j] as usize;
-        for k in xlo[d]..xhi[d] {
-            let a = root_of(up.as_slice(), d as% u32);
-            let b = root_of(up.as_slice(), xdeps[k as usize]);
-            if a != b { up.as_mut_slice()[a as usize] = b; }
-        }
-    }
     let mut bad = col.filled(n, false);
     for j in 0..left.len() {
         let d = left[j];
-        if unm[d as usize] { bad.as_mut_slice()[root_of(up.as_slice(), d) as usize] = true; }
+        if unm[d as usize] { bad.as_mut_slice()[root_of(up, d) as usize] = true; }
     }
     let mut c_lo = col.filled(n, 0u32);
     let mut c_hi = col.filled(n, 0u32);
@@ -3453,7 +3734,8 @@ fn cycle_edges(left: &[u32], unm: &[bool], lo: &[u32], hi: &[u32], deps: &[u32],
     for j in 0..left.len() {
         let d = left[j] as usize;
         c_lo.as_mut_slice()[d] = c_deps.len() as% u32;
-        if bad.as_slice()[root_of(up.as_slice(), d as% u32) as usize] {
+        if bad.as_slice()[root_of(up, d as% u32) as usize] {
+            unm_cycle[d] = true;
             c_deps.extend_from_slice(&deps[lo[d] as usize..hi[d] as usize]);
         } else {
             c_deps.extend_from_slice(&xdeps[xlo[d] as usize..xhi[d] as usize]);
@@ -3474,12 +3756,16 @@ fn root_of(up: &[u32], x: u32) -> u32 {
 
 // The E0904 `cycle` row of the consts `cyc` (in dependency order): at the smallest decl, its
 // name token; the others follow it in `rows.pool` as (item, name token) pairs.
-fn cycle_row(rows: &mut Rows, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, cyc: &[u32]) {
+fn cycle_row(rows: &mut Rows, fail_cover: &mut [u32], ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, cyc: &[u32]) {
     let mut s = 0usize;
     for i in 1..cyc.len() {
         if cyc[i] < cyc[s] { s = i; }
     }
     let first = cyc[s];
+    for i in 0..cyc.len() {
+        let x = cyc[i] as usize;
+        if x < fail_cover.len() { fail_cover[x] = first; }
+    }
     let p0 = rows.pool.len() as% u32;
     for i in 1..cyc.len() {
         let x = cyc[(s + i) % cyc.len()];
@@ -3600,7 +3886,7 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
         sg.cx.consts.state.as_mut_slice()[du] = consteval.CV_FAIL;
         return true;
     }
-    if !force && waits_on_adt(sg, ds, tree, done, seen, stamp, it, e as usize, ty) { return false; }
+    if !force && waits_on_adt(sg, ds, tree, t, done, seen, stamp, it, e as usize, ty) { return false; }
     sg.cx.sc = consteval.no_scope();
     let n_rep = sg.cx.rep.len();
     let (st, _, neg, mag, vid) = consteval.eval_keep(&mut sg.cx, tree, t, nm, set, cut, ds, it, e as usize, ty);

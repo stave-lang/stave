@@ -326,7 +326,7 @@ fn mark_bodies(g: &Gate, c: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decl
         if (k != decls.DK_FN && k != decls.DK_METHOD) || !typeck.is_body(sg, ds, tree, x, x86) { continue; }
         if body_marks.in_body(tree, ds, x, g.at_tok.as_slice()[i]) {
             let o = c.fx.body.as_slice()[x];
-            c.fx.body.as_mut_slice()[x] = o | tc_facts.B_ERROR;
+            c.fx.body.as_mut_slice()[x] = o | tc_facts.B_ERROR | tc_facts.B_RULE_ERR;
         }
     }
 }

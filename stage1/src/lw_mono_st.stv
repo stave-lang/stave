@@ -29,6 +29,9 @@ pub struct St {
     pub fg_own: vec.Vec<u64>,
     // per node: its own values hold a vector or mask no feature of the target holds
     pub fg_wide: vec.Vec<bool>,
+    // per node with `fg_wide`: the first such vector or mask of its own values, and its bits
+    pub fg_wty: vec.Vec<u32>,
+    pub fg_wbits: vec.Vec<u32>,
     pub fg_feats: vec.Vec<u64>,
     pub fg_unk: vec.Vec<bool>,
     pub fg_exp: vec.Vec<bool>,
@@ -73,6 +76,8 @@ pub fn new() -> St {
         fg_declared: vec.Vec::<u64>.new(),
         fg_own: vec.Vec::<u64>.new(),
         fg_wide: vec.Vec::<bool>.new(),
+        fg_wty: vec.Vec::<u32>.new(),
+        fg_wbits: vec.Vec::<u32>.new(),
         fg_feats: vec.Vec::<u64>.new(),
         fg_unk: vec.Vec::<bool>.new(),
         fg_exp: vec.Vec::<bool>.new(),
@@ -114,6 +119,8 @@ impl St {
         self.fg_declared.clear();
         self.fg_own.clear();
         self.fg_wide.clear();
+        self.fg_wty.clear();
+        self.fg_wbits.clear();
         self.fg_feats.clear();
         self.fg_unk.clear();
         self.fg_exp.clear();

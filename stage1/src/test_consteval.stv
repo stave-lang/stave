@@ -514,17 +514,27 @@ fn cycle_rows(src: &str) -> (usize, vec.Vec<u8>) {
 }
 
 // A held const in a length or const argument of a `size_of` / `align_of` type argument its
-// initializer's evaluation meets closes a cycle there; an operand after a held const is not
-// demanded. A struct the cycles leave is built on demand inside a layout: no such edge is taken
-// then.
+// initializer's evaluation meets closes a cycle there (including nested layout requests); an
+// operand after a held const is not demanded. A pointer to an unbuilt struct in `size_of` does
+// not wait on its fields. A struct left beside a cycle without entering a multi-node component
+// out of order leaves the cycle modeled, while one reached or ahead of a non-min node stays
+// unmodeled here.
 test fn cycles_through_layout_arguments() {
     let (n, msg) = cycle_rows("struct G<const N: usize> { pub a: [u8; N] }\nconst A: usize = size_of::<[u8; A]>();\nconst B: usize = align_of::<G<B>>();\nconst C: usize = size_of::<[u8; C + E]>();\nconst E: usize = C;\nfn main() -> i32 { return 0; }\n");
     debug.assert(test_kit.has(msg.as_slice(), "const `A` depends on itself\n"), "a length");
     debug.assert(test_kit.has(msg.as_slice(), "const `B` depends on itself\n"), "a const argument");
     debug.assert(test_kit.has(msg.as_slice(), "const `C` depends on itself\n"), "the first operand");
     debug.assert(n == 3, "E is not demanded through C's length: one row per const");
-    let (m, _) = cycle_rows("struct V { v: [u8; A] }\nconst A: usize = size_of::<[u8; A]>();\nfn main() -> i32 { return 0; }\n");
-    debug.assert(m == 0, "beside a struct left by the cycle: not modeled");
+    let (mn, mmsg) = cycle_rows("const A: usize = size_of::<[u8; size_of::<[u8; A]>()]>();\nfn main() -> i32 { return 0; }\n");
+    debug.assert(mn == 1 && test_kit.has(mmsg.as_slice(), "const `A` depends on itself\n"), "nested size_of in a layout argument");
+    let (m, lmsg) = cycle_rows("struct V { v: [u8; A] }\nconst A: usize = size_of::<[u8; A]>();\nfn main() -> i32 { return 0; }\n");
+    debug.assert(m == 1 && test_kit.has(lmsg.as_slice(), "const `A` depends on itself\n"), "beside an unreached struct: modeled");
+    let (p, _) = cycle_rows("struct V { v: [u8; C] }\nconst C: usize = size_of::<V>();\nfn main() -> i32 { return 0; }\n");
+    debug.assert(p == 0, "struct reached by size_of: left unmodeled here");
+    let (q, _) = cycle_rows("struct Z { v: [u8; B] }\nconst A: usize = size_of::<[u8; B]>();\nconst B: usize = A;\nfn main() -> i32 { return 0; }\n");
+    debug.assert(q == 0, "struct ahead of a non-min cycle member: stays unmodeled");
     let (k, kmsg) = cycle_rows("type T = T;\nstruct V { v: [u8; C] }\nconst C: usize = size_of::<V>();\nconst A: usize = size_of::<[u8; A]>();\nfn main() -> i32 { return 0; }\n");
     debug.assert(k == 1 && test_kit.has(kmsg.as_slice(), "const `A` depends on itself\n"), "an alias and a struct left elsewhere leave A's own cycle");
+    let (o, sg, d, _) = eval_src("struct V { v: [u8; C] }\nconst C: usize = size_of::<*const V>();\nfn main() -> i32 { return 0; }\n");
+    debug.assert(d.len() == 0 && int_is(&o, &sg, "C", false, 8), "size_of through pointer resolves without waiting on struct fields");
 }

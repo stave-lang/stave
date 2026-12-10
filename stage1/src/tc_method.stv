@@ -383,7 +383,10 @@ impl tc_rows.Typeck {
             fk.push(k as% u32);
         }
         let n = ft.len();
-        if n < 2 { return tc_rows.LK_OPEN; }
+        if n < 2 {
+            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+            return tc_rows.LK_OPEN;
+        }
         // a stable sort by trait: the least, then the least of the others (in order among equals)
         let f = ft.as_slice();
         let mut a: usize = 0;
@@ -402,12 +405,18 @@ impl tc_rows.Typeck {
         trait_args(sg, ds, fm.as_slice()[b], qb, &mut other);
         let ia = inst_key(sg, ft.as_slice()[a], mine.as_slice());
         let ib = inst_key(sg, ft.as_slice()[b], other.as_slice());
-        if ia == ERR || ib == ERR { return tc_rows.LK_OPEN; }
+        if ia == ERR || ib == ERR {
+            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+            return tc_rows.LK_OPEN;
+        }
         let la = fl.as_slice()[a];
         let mut fty = NONE;
         if ft.as_slice()[a] == ft.as_slice()[b] && sg.sflags.as_slice()[la as usize] & sigs.SF_SELF_MASK == 0 {
             fty = pick_fn(sg, fm.as_slice()[a], qa);
-            if fty == ERR { return tc_rows.LK_OPEN; }
+            if fty == ERR {
+                self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+                return tc_rows.LK_OPEN;
+            }
         }
         self.amb_c.clear();
         self.amb_c.push(ft.as_slice()[a]);
@@ -435,10 +444,16 @@ impl tc_rows.Typeck {
         let w = self.tq.tr.env_words(e);
         xs.extend_from_slice(&w[oa..oa + na]);
         ys.extend_from_slice(&w[ob..ob + nb]);
-        if ta == tb && sg.sflags.as_slice()[ma as usize] & sigs.SF_SELF_MASK == 0 { return tc_rows.LK_OPEN; }
+        if ta == tb && sg.sflags.as_slice()[ma as usize] & sigs.SF_SELF_MASK == 0 {
+            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+            return tc_rows.LK_OPEN;
+        }
         let ia = inst_key(sg, ta, xs.as_slice());
         let ib = inst_key(sg, tb, ys.as_slice());
-        if ia == ERR || ib == ERR { return tc_rows.LK_OPEN; }
+        if ia == ERR || ib == ERR {
+            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+            return tc_rows.LK_OPEN;
+        }
         self.amb_c.clear();
         self.amb_c.push(ta);
         self.amb_c.push(tb);

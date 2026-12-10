@@ -79,7 +79,7 @@ pub fn mark(c: &mut tc_rows.Typeck, sg: &sigs.Sigs, rows: &resdiag.Rows, ds: &de
         for j in 0..mt.len() {
             if !hit && in_body(tree, ds, d, mt.as_slice()[j]) && calls_by_path(&c.fx, t, d as% u32, md.as_slice()[j]) { hit = true; }
         }
-        if hit { c.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR; }
+        if hit { c.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR | tc_facts.B_RULE_ERR; }
     }
 }
 

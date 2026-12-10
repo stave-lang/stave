@@ -762,6 +762,15 @@ pub fn refusal(lost: u8) -> &str {
     return "the lock-rank graph is not whole: past its node budget";
 }
 
+// The stage a `refusal(lost)` names: an instance past stage0's limits stands for a type-check
+// code stage1 does not word (E0902); a cut at the graph's own node budget, which stage0's graph
+// does not have, leaves out no answer of an earlier stage; a site not known, a lock-rank code.
+pub fn refusal_stage(lost: u8) -> &str {
+    if lost == LOST_LIMIT { return "typeck"; }
+    if lost == LOST_BUDGET { return "callgraph"; }
+    return "lower";
+}
+
 // Runs module-wide lock-rank checking over pre-scanned `lp` (`mir_locks.scan_program`); what it
 // left out (`LOST_*`).
 pub fn check_locks(d: &mut diag.Diags, lp: &mir_locks.LockProg, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> u8 {

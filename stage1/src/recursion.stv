@@ -22,8 +22,8 @@
 // call at such a site: no diagnostic. A component of glue only (dropping a recursive value)
 // needs no marker: it has no unmarked fn. One message per code and primary span (`check`).
 //
-// E1411 (warning): a non-generic `rec fn` whose body was checked without an error, on no cycle,
-// decided as above (a generic one: whether stage0 has an instance of it and none of them
+// E1411 (warning): a non-generic `rec fn` whose body was checked, on no cycle, decided as above;
+// with an error in its body only where an edge reaches it (stage0's graph has no other node of it) (a generic one: whether stage0 has an instance of it and none of them
 // recurses is not decided here). A table (`callgraph.NK_TABLE`) is never listed: the call
 // through a fn value shows as a call of the value it reaches.
 import callgraph;
@@ -484,7 +484,10 @@ pub fn check_all(d: &mut diag.Diags, g: &callgraph.Graph, sg: &sigs.Sigs, ds: &d
 // (`unplaced`); a node of the declaration is in a component not decided (it reaches an open node,
 // whose missing edge may lead back to it, or leaves the graph where a path may come back); or g
 // is not whole, has an open node, and has no instance of a generic one (stage0's may, behind a
-// missing edge).
+// missing edge). A fn whose body has an error (`err_fns`) has a node in stage0's graph only where
+// an edge reaches it: with none here, it gets no E1411, and true where an edge may lack, as for a
+// generic one (`unplaced`, or not whole with an open node), or a body stage0 may walk takes its
+// value (`err_unsure`).
 fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names) -> bool {
     let ds = nms.ds;
     let n = g.nodes();
@@ -518,12 +521,28 @@ fn lone_recs(d: &mut diag.Diags, g: &callgraph.Graph, cx: &Cx, nms: &Names) -> b
             if !has_node.as_slice()[g.rec_generic.as_slice()[j] as usize] { short = true; }
         }
     }
+    let mut err_fn = col.filled(n, false);
+    for j in 0..g.err_fns.len() {
+        err_fn.as_mut_slice()[g.err_fns.as_slice()[j] as usize] = true;
+    }
+    let mut unsure = col.filled(n, false);
+    for j in 0..g.err_unsure.len() {
+        unsure.as_mut_slice()[g.err_unsure.as_slice()[j] as usize] = true;
+    }
+    let mut reached = col.filled(n, false);
+    for e in 0..g.to.len() {
+        reached.as_mut_slice()[g.to.as_slice()[e] as usize] = true;
+    }
     for i in 0..n {
         let v = i as% u32;
         let inst = g.kind.as_slice()[i] == callgraph.NK_FN && g.args(v).len() > 0 && !g.lib.as_slice()[i];
         if !(g.sure_fn.as_slice()[i] || inst) || !is_rec(g, ds, v) { continue; }
         let dd = g.decl.as_slice()[i];
         if decl_cyc.as_slice()[dd as usize] || emitted_rec.as_slice()[dd as usize] { continue; }
+        if err_fn.as_slice()[i] && !reached.as_slice()[i] {
+            if unsure.as_slice()[i] || g.unplaced || (!g.whole && any_open) { short = true; }
+            continue;
+        }
         emitted_rec.as_mut_slice()[dd as usize] = true;
         if g.unplaced || decl_unk.as_slice()[dd as usize] {
             short = true;

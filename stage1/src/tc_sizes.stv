@@ -1,0 +1,470 @@
+// The body checker's E0911 cases `size` and `overflow` (types/check, see `typeck`) for the
+// concrete types of each fn or method body's last check, and the frame limit it is known to stay
+// within. stage0 counts the values a fn holds: its parameters and bindings, every expression value
+// but a place read in place, and its return value; a type past `MAX_VALUE_BYTES` is `size` (once
+// per type, at its first such value; the return value at the fn's name), one whose size does not
+// fit in a `u64` is `overflow`. A type with a param, the error type, and a type without a layout
+// for another reason count nothing.
+//
+// The candidates here are every binding, every expression node, and the return value: a superset
+// of stage0's values. An over-limit type is reported exactly when its first candidate is a value
+// stage0 surely holds (a binding, the return value, an expression form never read in place);
+// else the check is open (`O_SIZE`). With no over-limit value the frame sum (`frame`, which
+// stage0 reports only then) is bounded by `cg_drops.within_limits`'s rule: four times the sum of
+// each node's type, its binding, and a reference (a receiver taken by reference), and the return
+// value; no node's value is counted more than four times (two arm copies, a call argument, a call
+// result). Past the frame limit by that bound the check is open too.
+import ast;
+import consteval;
+import decls;
+import generated.node_kinds;
+import generated.terminals;
+import layout;
+import lex;
+import modules;
+import resolve;
+import sigs;
+import tc_facts;
+import tc_rows;
+import ir.types;
+import ir.umap;
+import std.vec;
+
+const NONE: u32 = tc_rows.NONE;
+const UNK: u32 = tc_rows.UNK;
+const ERR: u32 = types.ERR;
+const U64_MAX: u64 = 0xffff_ffff_ffff_ffff;
+
+// E0911 row cases (case 0: a type query without a layout).
+pub const C_SIZE: u8 = 1;
+pub const C_OVERFLOW: u8 = 2;
+pub const C_FRAME: u8 = 3;
+
+// A value's bytes: counted as nothing, a size, past `u64`.
+pub const V_SKIP: u8 = 0;
+pub const V_OK: u8 = 1;
+pub const V_OVER: u8 = 2;
+
+impl tc_rows.Typeck {
+    // E0911 `size` / `overflow` rows of the fn and method bodies, or `O_SIZE` where not decided.
+    pub fn value_sizes(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, tree: &ast.Ast) {
+        let (d0, p0, sc0) = (self.cur_d, self.pass, self.sc);
+        for d in 0..ds.decls() {
+            let p = self.last_pass.as_slice()[d];
+            let k = ds.kind.as_slice()[d];
+            if p == 0 || (k != decls.DK_FN && k != decls.DK_METHOD) { continue; }
+            self.cur_d = d as% u32;
+            self.pass = p;
+            self.sc = consteval.no_scope();
+            self.body_sizes(sg, ds, md, t, tree, d as% u32);
+        }
+        self.cur_d = d0;
+        self.pass = p0;
+        self.sc = sc0;
+    }
+
+    // Records the receiver of a chain step (`rcv_*`), every reference and pointer level peeled.
+    pub fn recv_seen(&mut self, tab: &types.Table, recv: u32) {
+        if recv == NONE || recv == UNK || recv == ERR || tc_rows.is_lit(recv) || consteval.has_error(tab, recv) { return; }
+        let mut x = recv;
+        while tab.tag_of(x) == types.TK_REF || tab.tag_of(x) == types.TK_PTR { x = tab.b_of(x); }
+        self.rcv_d.push(self.cur_d);
+        self.rcv_pass.push(self.pass);
+        self.rcv_ty.push(x);
+    }
+
+    fn body_sizes(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, t: &lex.Tokens, tree: &ast.Ast, d: u32) {
+        let it = ds.item.as_slice()[d as usize];
+        let base = tree.item_node.as_slice()[it as usize] as usize;
+        let g = base + ds.node.as_slice()[d as usize] as usize;
+        let lo = g - tree.size.as_slice()[g] as usize;
+        // a node not decided: the body's values are not known (`B_UNKNOWN`); `loc` is `UNK` on
+        // every row that binds nothing
+        for r in lo..g + 1 {
+            if self.nty.as_slice()[r] == UNK { return; }
+        }
+        let ret = sg.cx.ty.as_slice()[d as usize];
+        let mut cn = vec.Vec::<u32>.new();
+        let mut ct = vec.Vec::<u32>.new();
+        let mut sure = vec.Vec::<bool>.new();
+        let mut bound: u64 = 0;
+        for r in lo..g + 1 {
+            let lv = self.loc.as_slice()[r];
+            let (_, lb) = bytes_of(sg, ds, lv);
+            bound = bound +| lb;
+            if lv != NONE && lv != UNK {
+                cn.push(r as% u32);
+                ct.push(lv);
+                sure.push(true);
+            }
+            let v = self.nty.as_slice()[r];
+            let (_, vb) = bytes_of(sg, ds, v);
+            bound = bound +| (vb +| 16);
+            if v != NONE && consteval.is_expr_kind(consteval.kind(tree, r)) {
+                let (cl, ch) = copies(sg, ds, t, tree, it, base, self.loc.as_slice(), r);
+                if cl != 0 || ch != 0 {
+                    cn.push(r as% u32);
+                    ct.push(v);
+                    sure.push(held(t, tree, r));
+                }
+            }
+        }
+        let (_, rb) = bytes_of(sg, ds, ret);
+        bound = bound +| rb;
+        // Every chain step's receiver, references peeled, counts once: a by-value `self` reached
+        // through a reference of any kind (a local's, a field's, an element's, a call result's)
+        // and a call result inside a chain are temps of stage0 that no node has. A receiver with
+        // no size here (a param's, an unsized one) has no by-value temp in this body.
+        for k in 0..self.rcv_d.len() {
+            if self.rcv_d.as_slice()[k] != d || self.rcv_pass.as_slice()[k] != self.pass { continue; }
+            let (_, b) = bytes_of(sg, ds, self.rcv_ty.as_slice()[k]);
+            bound = bound +| b;
+        }
+        cn.push(g as% u32);
+        ct.push(ret);
+        sure.push(true);
+        // the first candidate of each over-limit type, in node order (the return value last)
+        let mut seen = umap.Map.new();
+        let mut hit = vec.Vec::<u32>.new();
+        for i in 0..cn.len() {
+            let ty = ct.as_slice()[i];
+            let (st, b) = bytes_of(sg, ds, ty);
+            if st == V_SKIP || (st == V_OK && b <= tc_facts.MAX_VALUE_BYTES) { continue; }
+            if seen.get(ty as u64) != NONE { continue; }
+            let _ = seen.insert(ty as u64, 0);
+            if !sure.as_slice()[i] {
+                self.fx.open_why(d, self.pass, tc_facts.O_SIZE);
+                self.stage0_only();
+                return;
+            }
+            hit.push(i as% u32);
+        }
+        if hit.len() == 0 {
+            if bound *| 4 <= tc_facts.MAX_FRAME_BYTES { return; }
+            let (fl, fh) = self.frame_range(sg, ds, t, tree, it, base, lo, g, ret);
+            if fh <= tc_facts.MAX_FRAME_BYTES { return; }
+            if fl != fh {
+                self.fx.open_why(d, self.pass, tc_facts.O_SIZE);
+                self.stage0_only();
+                return;
+            }
+            let nt = decls.name_tok(ds, md, t, d);
+            self.report_span(911, C_FRAME, nt, nt, NONE, NONE, (fl >> 32) as% u32, d);
+            let x = self.dg.x.len() - 1;
+            self.dg.x.as_mut_slice()[x] = fl as% u32;
+            return;
+        }
+        for k in 0..hit.len() {
+            let i = hit.as_slice()[k] as usize;
+            let n = cn.as_slice()[i];
+            let ty = ct.as_slice()[i];
+            let (st, b) = bytes_of(sg, ds, ty);
+            let case = if st == V_OVER then C_OVERFLOW else C_SIZE;
+            if (n as usize) == g {
+                let nt = decls.name_tok(ds, md, t, d);
+                self.report_span(911, case, nt, nt, NONE, ty, (b >> 32) as% u32, d);
+            } else {
+                self.report(911, case, n, ty, (b >> 32) as% u32, d);
+            }
+            let x = self.dg.x.len() - 1;
+            self.dg.x.as_mut_slice()[x] = b as% u32;
+        }
+    }
+
+    // The least and the most stage0's frame sum of the body at rows lo..=g can be, with no value
+    // over a limit: bindings and the return value once, each expression value as many times as
+    // `copies` allows, and per direct call (`direct_call`) its result and each argument. A body
+    // with another call (a `(` after a name, `)`, `]`, `>`, `>>`, `}` or `self` that is no direct
+    // call: a method, a call in a chain), a `for` loop, an f-string (its holes call `fmt`), `?`,
+    // `spawn`, a closure literal, an operator, compound assignment, or index on a struct or enum
+    // (a trait method), has per-call values this does not count: the most is then unbounded.
+    fn frame_range(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, lo: usize, g: usize, ret: u32) -> (u64, u64) {
+        let mut direct = umap.Map.new();
+        let mut callee = umap.Map.new();
+        for r in lo..g + 1 {
+            if consteval.kind(tree, r) == node_kinds.KIND_POSTFIX && direct_call(sg, ds, t, tree, it, base, r) {
+                let h = base + tree.kids.row(r)[0] as usize;
+                let _ = direct.insert(tree.tok_end.as_slice()[h] as u64, 0);
+                // a fn's name as the callee: whether stage0 gives it a slot is not known here
+                if place(sg, ds, t, tree, it, base, h) == P_NO { let _ = callee.insert(h as u64, 0); }
+            }
+        }
+        // the body block's tokens (the signature has no call)
+        let blk = consteval.child(tree, base, g, node_kinds.KIND_BLOCK);
+        if blk == NONE { return (0, U64_MAX); }
+        let tlo = tree.tok.as_slice()[blk as usize];
+        let thi = tree.tok_end.as_slice()[blk as usize];
+        for q in tlo..thi {
+            let k = consteval.tk(t, q);
+            // a `for` loop's `next`, an f-string's `fmt`, `?`, a `spawn` body (its calls not
+            // counted here; a closure literal: below)
+            if k == terminals.T_KW_FOR || k == terminals.T_FMT_LIT || k == terminals.T_QUESTION || k == terminals.T_KW_SPAWN { return (0, U64_MAX); }
+            if k == terminals.T_L_PAREN && q > tlo && direct.get(q as u64) == NONE {
+                let p = consteval.tk(t, q - 1);
+                // `>>` closes a turbofish the parser splits; `}` ends a closure literal called in place
+                if p == terminals.T_IDENT || p == terminals.T_R_PAREN || p == terminals.T_R_BRACKET || p == terminals.T_GT || p == terminals.T_GT_GT || p == terminals.T_R_BRACE || p == terminals.T_KW_SELF { return (0, U64_MAX); }
+            }
+        }
+        let (_, rb) = bytes_of(sg, ds, ret);
+        let mut fl = rb;
+        let mut fh = rb;
+        for r in lo..g + 1 {
+            let lv = self.loc.as_slice()[r];
+            if lv != UNK {
+                let (_, lb) = bytes_of(sg, ds, lv);
+                fl = fl +| lb;
+                fh = fh +| lb;
+            }
+            let k = consteval.kind(tree, r);
+            let ks = tree.kids.row(r);
+            // a compound assignment to a struct or enum: its operator's method
+            if k == node_kinds.KIND_EXPR_STMT && ks.len() >= 3 && consteval.tk(t, tree.tok.as_slice()[base + ks[1] as usize]) != terminals.T_EQ && self.adt_at(sg, base + ks[0] as usize) { return (0, U64_MAX); }
+            if !consteval.is_expr_kind(k) { continue; }
+            let a = consteval.tk(t, tree.tok.as_slice()[r]);
+            // a closure literal: its body's values and calls are not counted here
+            if k == node_kinds.KIND_PRIMARY && a == terminals.T_KW_FN { return (0, U64_MAX); }
+            if k == node_kinds.KIND_POSTFIX {
+                // an index on a struct or enum head: its `Index` method
+                if ks.len() > 0 && self.adt_at(sg, base + ks[0] as usize) {
+                    let h = base + ks[0] as usize;
+                    for q in tree.tok_end.as_slice()[h]..tree.tok_end.as_slice()[r] {
+                        if consteval.tk(t, q) == terminals.T_L_BRACKET { return (0, U64_MAX); }
+                    }
+                }
+            } else if k != node_kinds.KIND_PRIMARY && k != node_kinds.KIND_IF_EXPR && k != node_kinds.KIND_MATCH_EXPR && !(k == node_kinds.KIND_UNARY && (a == terminals.T_AMP || a == terminals.T_AMP_AMP || a == terminals.T_KW_UNSAFE)) {
+                // any operand of an operator (either side): its method
+                for j in 0..ks.len() {
+                    if self.adt_at(sg, base + ks[j] as usize) { return (0, U64_MAX); }
+                }
+            }
+            let call = k == node_kinds.KIND_POSTFIX && ks.len() > 0 && direct.get(tree.tok_end.as_slice()[base + ks[0] as usize] as u64) != NONE;
+            if call {
+                // the result and each argument passed (stage0's per-call values)
+                let (_, b) = bytes_of(sg, ds, self.nty.as_slice()[r]);
+                fl = fl +| b;
+                fh = fh +| b;
+                for j in 1..ks.len() {
+                    let x = base + ks[j] as usize;
+                    // a form other than plain arguments: not counted here
+                    if consteval.kind(tree, x) != node_kinds.KIND_ARGS { return (0, U64_MAX); }
+                    let xs = tree.kids.row(x);
+                    for i in 0..xs.len() {
+                        let y = base + xs[i] as usize;
+                        if !consteval.is_expr_kind(consteval.kind(tree, y)) { return (0, U64_MAX); }
+                        let (_, ab) = bytes_of(sg, ds, self.nty.as_slice()[y]);
+                        fl = fl +| ab;
+                        fh = fh +| ab;
+                    }
+                }
+                continue;
+            }
+            let (st, b) = bytes_of(sg, ds, self.nty.as_slice()[r]);
+            if st != V_OK { continue; }
+            let (cl, ch) = if callee.get(r as u64) != NONE then (0u64, 1u64) else copies(sg, ds, t, tree, it, base, self.loc.as_slice(), r);
+            fl = fl +| (b *| cl);
+            fh = fh +| (b *| ch);
+        }
+        return (fl, fh);
+    }
+
+    // Whether row x's type is a struct or enum (its operator or index is a trait method).
+    fn adt_at(&self, sg: &sigs.Sigs, x: usize) -> bool {
+        let h = self.nty.as_slice()[x];
+        return h != NONE && h != UNK && !tc_rows.is_lit(h) && h != ERR && sg.cx.tab.tag_of(h) == types.TK_ADT;
+    }
+}
+
+// Whether Postfix row r is a direct call: its one step `(..)` after a head naming a local (a fn
+// value or closure) or a fn. stage0 counts its result and arguments per call, and the chain
+// none (`Frame::copies`: a chain ending in a counted call).
+fn direct_call(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, r: usize) -> bool {
+    let ks = tree.kids.row(r);
+    if ks.len() == 0 { return false; }
+    let h = base + ks[0] as usize;
+    if consteval.kind(tree, h) != node_kinds.KIND_PRIMARY || consteval.tk(t, tree.tok.as_slice()[h]) != terminals.T_IDENT { return false; }
+    let q = tree.tok_end.as_slice()[h];
+    let end = tree.tok_end.as_slice()[r];
+    if q >= end || consteval.tk(t, q) != terminals.T_L_PAREN { return false; }
+    let mut depth: u32 = 0;
+    let mut p = q;
+    while p < end {
+        let c = consteval.tk(t, p);
+        if c == terminals.T_L_PAREN { depth = depth + 1; }
+        if c == terminals.T_R_PAREN {
+            depth = depth - 1;
+            if depth == 0 { break; }
+        }
+        p = p + 1;
+    }
+    if p + 1 != end { return false; }
+    let (lo, hi) = sg.cx.uses.range(it, (h - base) as% u32);
+    let a = tree.tok.as_slice()[h];
+    if lo == hi || sg.cx.uses.off.as_slice()[lo] != t.start.as_slice()[a as usize] { return false; }
+    let target = sg.cx.uses.target.as_slice()[lo];
+    if sg.cx.uses.tag.as_slice()[lo] == resolve.TAG_LOCAL { return consteval.kind(tree, base + target as usize) != node_kinds.KIND_GENERIC_PARAM; }
+    return ds.kind.as_slice()[target as usize] == decls.DK_FN;
+}
+
+// The row above row x, past parentheses and `unsafe` around it, and the row it came from.
+fn up_from(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, x0: usize) -> (u32, usize) {
+    let mut x = x0;
+    let mut p = sg.cx.parent.as_slice()[x];
+    while p != NONE {
+        let k = consteval.kind(tree, p as usize);
+        let a = consteval.tk(t, tree.tok.as_slice()[p as usize]);
+        let paren = k == node_kinds.KIND_PRIMARY && a == terminals.T_L_PAREN && tree.kids.row(p as usize).len() == 1;
+        let unsafe_op = k == node_kinds.KIND_UNARY && a == terminals.T_KW_UNSAFE;
+        if !(paren || unsafe_op) { return (p, x); }
+        x = p as usize;
+        p = sg.cx.parent.as_slice()[x];
+    }
+    return (NONE, x);
+}
+
+// Whether dereference row u is read in place (stage0's `mark_places`): the left side of an
+// assignment, the value of a `let` bound whole by one name, the operand of `&`, or the head of a
+// chain of parts.
+fn deref_in_place(sg: &sigs.Sigs, t: &lex.Tokens, tree: &ast.Ast, base: usize, loc: &[u32], u: usize) -> bool {
+    let (p, x) = up_from(sg, t, tree, u);
+    if p == NONE { return false; }
+    let pr = p as usize;
+    let k = consteval.kind(tree, pr);
+    let ks = tree.kids.row(pr);
+    let a = consteval.tk(t, tree.tok.as_slice()[pr]);
+    let first = ks.len() > 0 && base + ks[0] as usize == x;
+    let last = ks.len() > 0 && base + ks[ks.len() - 1] as usize == x;
+    if k == node_kinds.KIND_UNARY { return last && (a == terminals.T_AMP || a == terminals.T_AMP_AMP); }
+    if k == node_kinds.KIND_EXPR_STMT { return first && ks.len() >= 3; }
+    if k == node_kinds.KIND_STMT && a == terminals.T_KW_LET {
+        let pat = base + ks[0] as usize;
+        return !first && consteval.is_expr_kind(consteval.kind(tree, x)) && loc[pat] != UNK;
+    }
+    if k == node_kinds.KIND_POSTFIX { return first && parts_only(t, tree.tok_end.as_slice()[x], tree.tok_end.as_slice()[pr]); }
+    return false;
+}
+
+// The least and the most frame slots stage0 gives expression node r of item it (`Frame::copies`)
+// in a body whose calls are direct calls (counted apart): a value `if` / `match` two; parentheses
+// and `unsafe` none; a place (`place`) none; a chain of parts (`.f`, `.0`, `[i]`) after a place
+// none; a dereference read in place (`deref_in_place`) none; any other form one.
+fn copies(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, loc: &[u32], r: usize) -> (u64, u64) {
+    let k = consteval.kind(tree, r);
+    let a = consteval.tk(t, tree.tok.as_slice()[r]);
+    if k == node_kinds.KIND_IF_EXPR || k == node_kinds.KIND_MATCH_EXPR { return (2, 2); }
+    if k == node_kinds.KIND_POSTFIX {
+        let ks = tree.kids.row(r);
+        if ks.len() == 0 { return (0, 1); }
+        let h = base + ks[0] as usize;
+        let p = place(sg, ds, t, tree, it, base, h);
+        if p == P_UNKNOWN { return (0, 1); }
+        if p == P_NO || !parts_only(t, tree.tok_end.as_slice()[h], tree.tok_end.as_slice()[r]) { return (1, 1); }
+        return (0, 0);
+    }
+    if k == node_kinds.KIND_UNARY {
+        if a == terminals.T_KW_UNSAFE { return (0, 0); }
+        if a == terminals.T_STAR { return if deref_in_place(sg, t, tree, base, loc, r) then (0u64, 0u64) else (1u64, 1u64); }
+        return (1, 1);
+    }
+    if k == node_kinds.KIND_PRIMARY {
+        if a == terminals.T_L_PAREN && tree.kids.row(r).len() == 1 { return (0, 0); }
+        if a == terminals.T_IDENT || a == terminals.T_KW_SELF {
+            let p = place(sg, ds, t, tree, it, base, r);
+            if p == P_UNKNOWN { return (0, 1); }
+            return if p == P_YES then (0u64, 0u64) else (1u64, 1u64);
+        }
+    }
+    return (1, 1);
+}
+
+// Whether a Primary names a place (stage0's `is_place` of a path head).
+const P_NO: u8 = 0;
+const P_YES: u8 = 1;
+const P_UNKNOWN: u8 = 2;
+
+// Whether row r names a place, past parentheses and `unsafe`: a dereference; `self` or a local
+// alone (one token), or a `static`; any other resolved name or form is none; a name without a
+// use row, or a chain, is not known.
+fn place(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, it: u32, base: usize, start: usize) -> u8 {
+    let mut r = start;
+    loop {
+        let rk = consteval.kind(tree, r);
+        let ra = consteval.tk(t, tree.tok.as_slice()[r]);
+        let ks = tree.kids.row(r);
+        if rk == node_kinds.KIND_UNARY {
+            if ra == terminals.T_STAR { return P_YES; }
+            if ra == terminals.T_KW_UNSAFE && ks.len() > 0 {
+                r = base + ks[ks.len() - 1] as usize;
+                continue;
+            }
+            return P_NO;
+        }
+        if rk == node_kinds.KIND_POSTFIX { return P_UNKNOWN; }
+        if rk != node_kinds.KIND_PRIMARY { return P_NO; }
+        if ra == terminals.T_L_PAREN && ks.len() == 1 {
+            r = base + ks[0] as usize;
+            continue;
+        }
+        let a = tree.tok.as_slice()[r];
+        let one = tree.tok_end.as_slice()[r] == a + 1;
+        let k = consteval.tk(t, a);
+        if k == terminals.T_KW_SELF { return if one then P_YES else P_UNKNOWN; }
+        if k != terminals.T_IDENT { return P_NO; }
+        let (lo, hi) = sg.cx.uses.range(it, (r - base) as% u32);
+        if lo == hi || sg.cx.uses.off.as_slice()[lo] != t.start.as_slice()[a as usize] { return P_UNKNOWN; }
+        let target = sg.cx.uses.target.as_slice()[lo];
+        if sg.cx.uses.tag.as_slice()[lo] == resolve.TAG_LOCAL {
+            if consteval.kind(tree, base + target as usize) == node_kinds.KIND_GENERIC_PARAM { return P_NO; }
+            return if one then P_YES else P_UNKNOWN;
+        }
+        return if ds.kind.as_slice()[target as usize] == decls.DK_STATIC then if one then P_YES else P_UNKNOWN else P_NO;
+    }
+}
+
+// Whether tokens lo..hi are parts only: `[..]`, `.` and an int, `.` and a name not followed by
+// `(` or `::`.
+fn parts_only(t: &lex.Tokens, lo: u32, hi: u32) -> bool {
+    if lo >= hi { return false; }
+    let mut q = lo;
+    while q < hi {
+        let k = consteval.tk(t, q);
+        if k == terminals.T_L_BRACKET {
+            let mut depth: u32 = 0;
+            while q < hi {
+                let c = consteval.tk(t, q);
+                if c == terminals.T_L_BRACKET { depth = depth + 1; }
+                if c == terminals.T_R_BRACKET {
+                    depth = depth - 1;
+                    if depth == 0 { break; }
+                }
+                q = q + 1;
+            }
+            if q >= hi { return false; }
+            q = q + 1;
+        } else if k == terminals.T_DOT && q + 1 < hi && (consteval.tk(t, q + 1) == terminals.T_INT_LIT || consteval.tk(t, q + 1) == terminals.T_IDENT) {
+            if q + 2 < hi && (consteval.tk(t, q + 2) == terminals.T_L_PAREN || consteval.tk(t, q + 2) == terminals.T_COLON_COLON) { return false; }
+            q = q + 2;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The bytes of a value of type t (`V_*`): a type, not one with a param or an error, with a layout.
+pub fn bytes_of(sg: &mut sigs.Sigs, ds: &decls.Decls, t: u32) -> (u8, u64) {
+    if t == NONE || t == UNK || t == ERR || tc_rows.is_lit(t) { return (V_SKIP, 0); }
+    if sigs.has_params(&sg.cx.tab, t) || consteval.has_error(&sg.cx.tab, t) { return (V_SKIP, 0); }
+    let (st, sz, _) = consteval.type_layout(&mut sg.cx, ds, t, 0);
+    if st == layout.LS_OK { return (V_OK, sz); }
+    if st == layout.LS_OVER { return (V_OVER, U64_MAX); }
+    return (V_SKIP, 0);
+}
+
+// Whether stage0 surely gives expression node r a frame slot: a value `if` / `match`, an operator
+// or cast, an array literal or fill. A path, a field or index chain, a call, parentheses, and a
+// unary form may be read in place or counted with their call.
+fn held(t: &lex.Tokens, tree: &ast.Ast, r: usize) -> bool {
+    let k = consteval.kind(tree, r);
+    if k == node_kinds.KIND_PRIMARY { return consteval.tk(t, tree.tok.as_slice()[r]) == terminals.T_L_BRACKET; }
+    return k != node_kinds.KIND_POSTFIX && k != node_kinds.KIND_UNARY;
+}

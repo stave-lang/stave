@@ -194,21 +194,28 @@ pub const FK_CHUNK: u8 = 0x80;
 pub const B_CHECKED: u8 = 1;
 pub const B_ERROR: u8 = 2;
 pub const B_UNKNOWN: u8 = 4;
+// With `B_ERROR`: a rule other than an error-typed node or binding of the checker marked the body
+// (an evaluation, a pass after the checker), maybe with no diagnostic in its source. Every such
+// mark sets it, so a body without it owes its flag to its nodes alone (`cascade`).
+pub const B_RULE_ERR: u8 = 128;
 // Stage0 may report a checker diagnostic in the body of a code this stage does not report
 // (`tc_silent`): its error state is not known, and a pass after the checker treats it as one
 // with an error. The codes `tc_silent` does not cover are bodies whose state may still differ:
 // E0911 cases `size`, `overflow`, `frame` (a value or frame past the byte limits, sizes this
 // stage does not compute) and E0902 (an unbounded instantiation).
 pub const B_ERROR_UNK: u8 = 8;
-// With `B_ERROR_UNK`: the only form of the body `tc_silent` marks is a SIMD type (a vector, a
-// mask, a fn type with features), and no pass after the checker marks it. Every other mark of
-// `B_ERROR_UNK` clears it (`mark_unk`).
-pub const B_SIMD_UNK: u8 = 16;
-
-// Flags o with `B_ERROR_UNK` set by any mark but the SIMD form's.
-pub fn mark_unk(o: u8) -> u8 {
-    return (o & ~B_SIMD_UNK) | B_ERROR_UNK;
-}
+// With `B_ERROR`: the checker's own flag came only from a node or binding whose type holds the
+// error type without being it. Stage0's checker flags only the error type itself, so `stats`
+// counts such a body as checked when no error diagnostic lies in its source; every pass that
+// decides lowering reads `B_ERROR` alone.
+pub const B_HELD_ERR: u8 = 64;
+// With `B_ERROR_UNK`: a mark made at a form where a target row may have been left out (a `for`
+// loop whose `next` is not found, a `Display` hole or trait bound not decided, an alias past the
+// height limit, or a name resolution diagnostic in the body). Marks that only guard stage0
+// diagnostics (post-check `silent_scan`, `silent_adt_types`, E0207, `repeat_ends`, `contract_ends`,
+// `shift_ends`, pattern head lookup, and passes after the checker) leave the rows complete and
+// set no such bit.
+pub const B_ROWS_UNK: u8 = 32;
 
 // Why a check is open (`Facts.open_why`), one bit each, and the refusal each says: a method named
 // through its type made a value with a generic param not bound (`O_VALUE`); a method lookup, a
@@ -216,21 +223,40 @@ pub fn mark_unk(o: u8) -> u8 {
 // the `view` rule refuses whose bounds stage0 asks with views allowed inside them, or an answer
 // not given); a generic param bound to a type not decided where stage0 checks the `view` rule
 // (`O_VIEW_ARG`); a struct literal that leaves a field out whose type is not decided (`O_LITERAL`:
-// stage0's E0208 `missing-field` names it).
+// stage0's E0208 `missing-field` names it); a struct or enum named with generic arguments that
+// hold the error type, or a struct literal of the error type or under such a context
+// (`O_LITERAL_ARG`: stage0 keeps the arguments it has and types the fields or payloads in their
+// context, E0202 for a literal left without one); a fn whose values or frame may pass the byte
+// limits where this stage does not decide (`O_SIZE`: stage0's E0911 `size` / `frame`, `tc_sizes`);
+// a shift whose amount names a const or static this stage has no value of (`O_SHIFT`: stage0's
+// E0205 reads that value).
 pub const O_VALUE: u8 = 1;
 pub const O_LOOKUP: u8 = 2;
 pub const O_VIEW_ARG: u8 = 4;
 pub const O_LITERAL: u8 = 8;
+pub const O_LITERAL_ARG: u8 = 16;
+pub const O_SIZE: u8 = 32;
+pub const O_SHIFT: u8 = 64;
 pub const OPEN_REFUSAL: &str = "a method named through its type made a fn value with a generic parameter not bound, typed by stage0's checker as this stage does not";
 pub const LOOKUP_REFUSAL: &str = "a method lookup whose impls the `view` rule refuses, decided by stage0's checker as this stage does not";
 pub const VIEW_ARG_REFUSAL: &str = "a generic parameter without `view` bound to a type not decided, checked by stage0's `view` rule";
 pub const LITERAL_REFUSAL: &str = "a struct literal that leaves a field out, of a type stage0's checker decides as this stage does not";
+pub const LITERAL_ARG_REFUSAL: &str = "a struct or enum whose generic arguments hold the error type, its literal or variant typed by stage0's checker as this stage does not";
+pub const SIZE_REFUSAL: &str = "a fn whose values or frame may pass the byte limits, sized by stage0's checker as this stage does not";
+pub const SHIFT_REFUSAL: &str = "a shift by a const or static whose value this stage does not evaluate, checked by stage0's shift rule";
+
+// The bytes one value may take, and a fn's values together (E0911 `size`, `frame`).
+pub const MAX_VALUE_BYTES: u64 = 268435456;
+pub const MAX_FRAME_BYTES: u64 = 704643072;
 
 // The refusal of open reason bit o (`O_*`).
 pub fn open_refusal(o: u8) -> &str {
     if o == O_LOOKUP { return LOOKUP_REFUSAL; }
     if o == O_VIEW_ARG { return VIEW_ARG_REFUSAL; }
     if o == O_LITERAL { return LITERAL_REFUSAL; }
+    if o == O_LITERAL_ARG { return LITERAL_ARG_REFUSAL; }
+    if o == O_SIZE { return SIZE_REFUSAL; }
+    if o == O_SHIFT { return SHIFT_REFUSAL; }
     return OPEN_REFUSAL;
 }
 
@@ -262,12 +288,10 @@ pub struct Facts {
     pub c_n: vec.Vec<u32>,
     pub cw3: vec.Vec<u32>,
     pub body: vec.Vec<u8>,
-    // the checks (decl, pass) that met a form `tc_silent` marks
+    // the checks (decl, pass) that met a form `tc_silent` marks, and whether rows may lack a target
     pub su_d: vec.Vec<u32>,
     pub su_pass: vec.Vec<u32>,
-    // the bodies (and passes) whose only `tc_silent` form is a SIMD type
-    pub ss_d: vec.Vec<u32>,
-    pub ss_pass: vec.Vec<u32>,
+    pub su_rows: vec.Vec<bool>,
     // the checks (decl, pass) that left a value undecided where stage0 reports (`open`)
     pub op_d: vec.Vec<u32>,
     pub op_pass: vec.Vec<u32>,
@@ -304,8 +328,7 @@ pub fn new(n: usize, nd: usize) -> Facts {
         body: col.filled(nd, 0u8),
         su_d: vec.Vec::<u32>.new(),
         su_pass: vec.Vec::<u32>.new(),
-        ss_d: vec.Vec::<u32>.new(),
-        ss_pass: vec.Vec::<u32>.new(),
+        su_rows: vec.Vec::<bool>.new(),
         op_d: vec.Vec::<u32>.new(),
         op_pass: vec.Vec::<u32>.new(),
         op_why: vec.Vec::<u8>.new(),
@@ -409,17 +432,19 @@ impl Facts {
         return o;
     }
 
-    // Check pass of body d met a form where stage0 may report a code this stage does not.
-    pub fn silent_simd(&mut self, d: u32, pass: u32) {
-        self.ss_d.push(d);
-        self.ss_pass.push(pass);
+    pub fn silent(&mut self, d: u32, pass: u32) {
+        self.silent_why(d, pass, false);
     }
 
-    pub fn silent(&mut self, d: u32, pass: u32) {
+    pub fn silent_why(&mut self, d: u32, pass: u32, rows_unk: bool) {
         let n = self.su_d.len();
-        if n > 0 && self.su_d.as_slice()[n - 1] == d && self.su_pass.as_slice()[n - 1] == pass { return; }
+        if n > 0 && self.su_d.as_slice()[n - 1] == d && self.su_pass.as_slice()[n - 1] == pass {
+            if rows_unk { self.su_rows.as_mut_slice()[n - 1] = true; }
+            return;
+        }
         self.su_d.push(d);
         self.su_pass.push(pass);
+        self.su_rows.push(rows_unk);
     }
 
     // The checked fn bodies (flags `body`) with a name resolution diagnostic (rows) at a token of
@@ -462,7 +487,7 @@ impl Facts {
             let d = dd.as_slice()[j] as usize;
             let c = rows.code.as_slice()[i];
             let o = self.body.as_slice()[d];
-            self.body.as_mut_slice()[d] = if c == resdiag.E0101 || c == resdiag.E0103 then o | B_ERROR else mark_unk(o);
+            self.body.as_mut_slice()[d] = if c == resdiag.E0101 || c == resdiag.E0103 then o | B_ERROR | B_RULE_ERR else o | B_ERROR_UNK | B_ROWS_UNK;
         }
     }
 

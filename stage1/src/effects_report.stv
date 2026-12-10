@@ -44,10 +44,14 @@ fn push_effects(out: &mut vec.Vec<u8>, e: u8, json: bool) {
     }
 }
 
-// Why the call graph is not the one the effect sets are exact for, or "" when it is whole.
+// Why the call graph is not the one the effect sets are exact for, or "" when it is. A graph not
+// whole only for a user generic type (`unplaced` false: each edge it lacks leaves an open node)
+// with no open node that may lack an edge (`lacks` false) has every edge and instance node
+// stage0's graph has.
 pub fn refusal(cg: &callgraph.Graph) -> &str {
     if cg.whole { return ""; }
     let w = cg.why;
+    if w == callgraph.W_GENERIC && !cg.unplaced && !cg.lacks && !cg.unresolved && !cg.truncated && !cg.capped { return ""; }
     if w == callgraph.W_GENERIC { return "the call graph is not whole: a user generic type, impl, or method"; }
     if w == callgraph.W_TALL { return "the call graph is not whole: a type too tall or a chain of parts too long"; }
     if w == callgraph.W_BODY { return "the call graph is not whole: a body not decided"; }

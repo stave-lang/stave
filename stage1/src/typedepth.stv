@@ -11,17 +11,30 @@
 // - a type too deep through fields, reached from a declaration (`holds`: the walk over the types
 //   the declarations write measures each type's depth; a type too deep whose parts and
 //   components are not is a cause, reported once per declaration, at the first root of it in
-//   source order that reaches a cause no root before reached: `root_span`).
+//   source order that reaches a cause no root before reached: `root_span`);
+// - a type a body's node built that the table refused (the body checker's walk: the innermost
+//   expression, block, or statement around the refusal that no node inside reported, else the
+//   body's decl);
+// - a closure's environment the table cannot hold (`closure_envs`);
+// - a type too deep through fields that a body's node or binding has, after the declarations'
+//   walk (`holds.body_depths`); an instance's or a drop glue's (`holds.inst_depths`) is refused,
+//   not worded.
 import ast;
+import captures;
 import consteval;
 import decls;
 import diag;
 import diag_tc;
 import generated.node_kinds;
+import items;
+import kinds;
 import lex;
 import modules;
+import sigs;
 import source;
+import tc_facts;
 import tc_rows;
+import ir.types;
 import std.idx;
 
 const NONE: u32 = idx.NONE;
@@ -90,6 +103,61 @@ pub fn root_span(ds: &decls.Decls, md: &modules.Modules, lx: &lex.Lexer, set: &s
     if sp != NONE { return diag_tc.node_span(tree, lx, set, t, sp); }
     let tn = consteval.child(tree, base, p as usize, node_kinds.KIND_TYPE);
     return diag_tc.node_span(tree, lx, set, t, if tn == NONE then p else tn);
+}
+
+// E0005 case `type` at each closure or `spawn` body whose environment the type table cannot hold:
+// the environment is a tuple of a reference to each capture, taken through a `&mut`, so it is
+// three levels above its tallest capture's type. Only an error-free body's environments are
+// built; the report makes the body an error body. A body whose error state is not known
+// (`B_ERROR_UNK`) is refused.
+pub fn closure_envs(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast) {
+    let mut any = false;
+    for r in 0..tc.loc.len() {
+        if env_tall(&sg.cx.tab, tc.loc.as_slice()[r]) {
+            any = true;
+            break;
+        }
+    }
+    if !any { return; }
+    let cp = captures.build(sg, ds, set, t, cut, tree, &*tc);
+    for b in 0..cp.len() {
+        let cs = cp.caps.row(b);
+        for k in 0..cs.len() {
+            if env_tall(&sg.cx.tab, tc.loc.as_slice()[cs[k].binding as usize]) {
+                let x = cp.node.as_slice()[b];
+                let dj = owner_decl(ds, tree, x);
+                if dj == NONE || dj as usize >= tc.fx.body.len() { break; }
+                let fl = tc.fx.body.as_slice()[dj as usize];
+                if (fl & tc_facts.B_ERROR) != 0 { break; }
+                if (fl & tc_facts.B_ERROR_UNK) != 0 {
+                    let pass = tc.last_pass.as_slice()[dj as usize];
+                    tc.fx.open(dj, pass);
+                    break;
+                }
+                let (f, s, z) = diag_tc.node_span(tree, lx, set, t, x);
+                report(d, f, s, z);
+                tc.fx.body.as_mut_slice()[dj as usize] = fl | tc_facts.B_ERROR;
+                break;
+            }
+        }
+    }
+}
+
+// The decl whose body holds node x (NONE: none).
+fn owner_decl(ds: &decls.Decls, tree: &ast.Ast, x: u32) -> u32 {
+    for dj in 0..ds.decls() {
+        let it = ds.item.as_slice()[dj];
+        if it == NONE { continue; }
+        let g = tree.item_node.as_slice()[it as usize] as usize + ds.node.as_slice()[dj] as usize;
+        let lo = g - tree.size.as_slice()[g] as usize;
+        if lo <= x as usize && x as usize <= g { return dj as% u32; }
+    }
+    return NONE;
+}
+
+// Whether an environment holding a capture of type ty is taller than the type table holds.
+fn env_tall(tab: &types.Table, ty: u32) -> bool {
+    return kinds.real(ty) && (ty as usize) < tab.len() && tab.height.as_slice()[ty as usize] + 3 > types.MAX_HEIGHT;
 }
 
 // The written types of the bodies past the limit (module docs).

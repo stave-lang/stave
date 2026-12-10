@@ -465,6 +465,17 @@ fn params_of(tree: &ast.Ast, base: usize, g: usize) -> vec.Vec<u32> {
 // Whether a `&mut` is reachable in type v through references, elements, fields, and type
 // arguments (`BAD`: one is); each distinct type is visited once, so the answer is exact.
 fn mut_ref_in(tab: &mut types.Table, sh: &layout.Shapes, v: u32) -> u8 {
+    return mut_ref_walk(tab, sh, v, false);
+}
+
+// `mut_ref_in` over the whole reach of v, not ending at the first `&mut`: every substitution the
+// walk can make in any order is made (the table refuses those past the height limit).
+pub fn mut_ref_reach(tab: &mut types.Table, sh: &layout.Shapes, v: u32) -> bool {
+    return mut_ref_walk(tab, sh, v, true) == BAD;
+}
+
+fn mut_ref_walk(tab: &mut types.Table, sh: &layout.Shapes, v: u32, whole: bool) -> u8 {
+    let mut found = false;
     let mut work = vec.Vec::<u32>.new();
     let mut kids = vec.Vec::<u32>.new();
     let mut args = vec.Vec::<u32>.new();
@@ -476,7 +487,10 @@ fn mut_ref_in(tab: &mut types.Table, sh: &layout.Shapes, v: u32) -> u8 {
         if u == NONE || u == ERR || u as usize >= tab.len() || seen.get(u as u64) != NONE { continue; }
         let _ = seen.insert(u as u64, 0);
         let tag = tab.tag_of(u);
-        if tag == types.TK_REF && tab.a_of(u) != 0 { return BAD; }
+        if tag == types.TK_REF && tab.a_of(u) != 0 {
+            if !whole { return BAD; }
+            found = true;
+        }
         kids.clear();
         tab.kids(u, &mut kids);
         work.extend_from_slice(kids.as_slice());
@@ -493,7 +507,7 @@ fn mut_ref_in(tab: &mut types.Table, sh: &layout.Shapes, v: u32) -> u8 {
             }
         }
     }
-    return OK;
+    return if found then BAD else OK;
 }
 
 // One value a clause touches: its first token, its last token (NONE for a step's call result or

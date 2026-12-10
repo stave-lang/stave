@@ -227,6 +227,16 @@ impl Builtins {
         return false;
     }
 
+    // Whether built-in fn s is a `std.soa` row built-in (`soa_row_size`, `soa_read`, `soa_write`):
+    // lowering reads the layout of the row type in its turbofish.
+    pub fn is_soa_row(&self, s: u32) -> bool {
+        if s == NONE { return false; }
+        for k in F_ROW_SIZE..F_WRITE + 1 {
+            if self.fns.as_slice()[k] == s { return true; }
+        }
+        return false;
+    }
+
     // The call of built-in fn s with the type written in its turbofish (NONE: none written) as a
     // fn type (its parameters and result), as stage0's `call` on `St::Builtin`; ERR for a call
     // stage0 rejects (a turbofish missing or given to `fence_stream`).

@@ -222,6 +222,18 @@ pub fn verify_final(m: &model.Module, printed: &[u8], run_audit: bool, err: &mut
     return true;
 }
 
+// Why the verifier rejects the printed lowered module `lir_txt` (`IR verifier: MSG`), or empty
+// where it accepts it.
+pub fn verify_why(lir_txt: &[u8]) -> vec.Vec<u8> {
+    let mut why = vec.Vec::<u8>.new();
+    let lre = load.load_no_audit(lir_txt);
+    if !lre.ok() {
+        bytes.push_str(&mut why, "IR verifier: ");
+        why.extend_from_slice(lre.errs.msg.row(0));
+    }
+    return why;
+}
+
 // Promotes canonical `lowered` module `m` to `checked` (extending and permuting `fn_nodes`),
 // runs `--release` full passes + bounds audit when `run_opt`, and captures requested dump text.
 pub fn promote_and_opt(
@@ -243,11 +255,8 @@ pub fn promote_and_opt(
     canon.canon(m);
     let lir_txt = print.print(&*m);
     // A lowered module the verifier rejects is refused, not built (`lw.VERIFY_STAGE`).
-    let lre = load.load_no_audit(lir_txt.as_slice());
-    if !lre.ok() {
-        let mut why = vec.Vec::<u8>.new();
-        bytes.push_str(&mut why, "IR verifier: ");
-        why.extend_from_slice(lre.errs.msg.row(0));
+    let why = verify_why(lir_txt.as_slice());
+    if why.len() > 0 {
         fmt_cmd.push_refusal(err, lw.VERIFY_STAGE, why.as_slice());
         return EXIT_USAGE;
     }

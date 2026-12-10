@@ -34,6 +34,7 @@ import tc_facts;
 import tc_method;
 import tc_rows;
 import tc_silent;
+import tc_sizes;
 import tc_traits;
 import traits;
 import ir.types;
@@ -248,6 +249,12 @@ impl tc_rows.Typeck {
             }
             // generic arguments after a built-in type name are not read (stage0's `path_state`)
             let prim = s != NONE && ds.is_prim.as_slice()[s as usize];
+            // a name the resolver left unresolved (its E0101), generic arguments or not, is a value
+            // of the error type: stage0's chain state is the error there, its arguments not read
+            if ga != NONE && !prim && sg.cx.uses.unresolved(self.it, n) {
+                self.set_chain(r, S_VAL, ERR);
+                return;
+            }
             self.set_chain(r, S_ERR, if ga != NONE && !prim then UNK else NONE);
             return;
         }
@@ -301,12 +308,17 @@ impl tc_rows.Typeck {
                 return;
             }
         }
+        if ty != NONE && ty != ERR && !consteval.has_error(&sg.cx.tab, ty) && (self.bt.is_type_query(s) || self.bt.is_soa_row(s)) && sigs.has_params(&sg.cx.tab, ty) {
+            self.tqp_d.push(self.cur_d);
+            self.tqp_pass.push(self.pass);
+            self.tqp_ty.push(ty);
+        }
         let ft = self.bt.fn_type(&mut sg.cx.tab, s, ty);
         if ft == ERR {
-            // no turbofish where one is needed: E0202 case `infer` at the chain
+            // no turbofish where one is needed: E0202 case `infer` at the chain, a call of the
+            // error type (stage0's `call` on a built-in), its arguments checked without a context
             self.report(202, tc_rows.C_INFER, r as% u32, NONE, NONE, NONE);
-            let e = self.err();
-            self.set_chain(r, S_ERR, e);
+            self.set_chain(r, S_VAL, ERR);
         } else if ft == UNK {
             self.set_chain(r, S_ERR, UNK);
         } else {
@@ -381,6 +393,12 @@ impl tc_rows.Typeck {
         }
         if dk == decls.DK_STRUCT || dk == decls.DK_ENUM {
             let ty = if ga == NONE then NONE else self.adt_of(sg, ds, nm, set, t, cut, tree, target, ga);
+            if ty == ERR {
+                // stage0 keeps such arguments for what follows (a struct literal's fields, a
+                // variant's literal or payload, a method's impl): the contexts it types them in
+                self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LITERAL_ARG);
+                return;
+            }
             if ty == UNK { return; }
             self.set_chain(r, S_ADT, target);
             self.blo.as_mut_slice()[r] = ty;
@@ -533,7 +551,7 @@ impl tc_rows.Typeck {
 
     // The type of struct or enum d with the generic arguments written at `GenericArgs` row ga;
     // NONE (as if none were written) for another count than d's params, UNK when they do not
-    // lower.
+    // lower, ERR when a type argument is the error type.
     fn adt_of(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32, ga: u32) -> u32 {
         if !self.targs_fit(tree, ga, own_count(sg, d)) { return NONE; }
         let mut out = vec.Vec::<u32>.new();
@@ -541,7 +559,7 @@ impl tc_rows.Typeck {
         let n = out.len() / 3;
         for i in 0..n {
             let k = out.as_slice()[3 * i];
-            if k == types.GA_TYPE && out.as_slice()[3 * i + 1] == ERR { return UNK; }
+            if k == types.GA_TYPE && out.as_slice()[3 * i + 1] == ERR { return ERR; }
         }
         let tab = &mut sg.cx.tab;
         tab.begin();
@@ -583,7 +601,7 @@ impl tc_rows.Typeck {
             if k == types.GA_ERROR || k == types.GA_TYPE && x == ERR { return (S_VAL, ERR); }
         }
         if sg.cx.tab.subst_height(target_ty, out.as_slice()) > types.MAX_HEIGHT {
-            self.stage0_only();
+            self.stage0_only_rows();
             return (S_VAL, ERR);
         }
         let ty = sg.cx.tab.subst(target_ty, out.as_slice());
@@ -796,7 +814,7 @@ impl tc_rows.Typeck {
                 }
                 let mut type_rel_bi = false;
                 if self.is_rel_state(r) {
-                    if self.rel_step(sg, ds, nm, set, t, cut, tree, r, head, seg, ga, q) {
+                    if self.rel_step(sg, ds, nm, set, t, cut, tree, r, head, seg, ga, q, q == end) {
                         if ga != NONE {
                             self.pos.as_mut_slice()[r] = q;
                             self.pend.as_mut_slice()[r] = P_TARGS;
@@ -816,6 +834,7 @@ impl tc_rows.Typeck {
                         self.set_chain(r, S_VAL, ERR);
                     } else {
                         let recv = self.force(recv0);
+                        self.recv_seen(&sg.cx.tab, recv);
                         let (m0, inst, b) = self.method_of(sg, ds, nm, r, recv, seg);
                         if self.step_miss(sg, ds, nm, set, t, cut, tree, r, head, recv, m0, seg) {
                             self.set_chain(r, S_VAL, ERR);
@@ -907,6 +926,7 @@ impl tc_rows.Typeck {
                         return self.err_args(tree, r, c, close);
                     }
                     let recv = self.force(recv0);
+                    self.recv_seen(&sg.cx.tab, recv);
                     let (m, inst, b) = self.method_of(sg, ds, nm, r, recv, seg);
                     if self.step_miss(sg, ds, nm, set, t, cut, tree, r, head, recv, m, seg) {
                         self.set_chain(r, S_VAL, ERR);
@@ -944,6 +964,7 @@ impl tc_rows.Typeck {
                 }
                 let a0 = self.acc.as_slice()[r];
                 let recv = self.force_e(a0);
+                self.recv_seen(&sg.cx.tab, recv);
                 // a field of a value of the error type is of it
                 let r_err = recv == ERR || consteval.has_error(&sg.cx.tab, recv);
                 let f = if r_err then ERR else self.field_of(sg, ds, nm, recv, seg);
@@ -959,7 +980,7 @@ impl tc_rows.Typeck {
                 if fd != NONE {
                     // a field without `pub` of another module's struct: E0106 at the name, the
                     // step still typed
-                    if self.hidden_field(ds, fd) { self.report_span(106, if self.fcol then tc_rows.C_COLUMN else 0u8, seg, seg, r as% u32, fd, fd, NONE); }
+                    if sg.cx.ty.as_slice()[fd as usize] != ERR && self.hidden_field(ds, fd) { self.report_span(106, if self.fcol then tc_rows.C_COLUMN else 0u8, seg, seg, r as% u32, fd, fd, NONE); }
                     let kd = if self.fcol then tc_facts.T_COLUMN else tc_facts.T_FIELD;
                     let x = self.fact(seg, kd, ds.parent.as_slice()[fd as usize], ds.index.as_slice()[fd as usize], tc_facts.ref_depth(&sg.cx.tab, recv), 0, NONE, NONE);
                     self.fx.set_val(x, f);
@@ -973,6 +994,7 @@ impl tc_rows.Typeck {
                 self.step_recv_val(sg, ds, nm, tree, r, head, RV_ERR);
                 let recv0 = self.chain_value(r);
                 let recv = self.force_e(recv0);
+                self.recv_seen(&sg.cx.tab, recv);
                 let e = if recv == ERR then ERR else self.tuple_field(&sg.cx.tab, set, t, cut, recv, p + 1);
                 if e == ERR && recv != ERR && recv != UNK && recv != NONE && self.chain.as_slice()[r] == S_VAL && tuple_miss(&sg.cx.tab, recv) {
                     // E0208 at the index: no such element
@@ -1001,9 +1023,9 @@ impl tc_rows.Typeck {
                 }
                 let st0 = self.chain.as_slice()[r];
                 let av = if st0 == S_VAL then self.resolve_acc_e(r) else UNK;
-                if st0 == S_FN || (av != UNK && av != NONE && !is_lit(av)) {
-                    // a literal of a fn item or of a value: E0201 `not-value` at the chain, its
-                    // fields checked without a context
+                if st0 == S_FN || (av != UNK && av != NONE && !is_lit(av)) || self.lit_head_fieldless(&sg.cx.tab, ds, nm, tree, r, head) {
+                    // a literal of a fn item, of a value, or of a head with no fields of its own:
+                    // E0201 `not-value` at the chain, its fields checked without a context
                     self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
                     self.set_chain(r, S_VAL, ERR);
                     self.pos.as_mut_slice()[r] = close + 1;
@@ -1011,7 +1033,16 @@ impl tc_rows.Typeck {
                     self.acc.as_mut_slice()[c as usize] = ERR_CALL;
                     return true;
                 }
-                let ch = if close + 1 == end then self.hint.as_slice()[r] else NONE;
+                // a context of the error type gives the literal no arguments (stage0's
+                // `struct_lit` reads only one of its struct or enum); check any generic head's
+                // error context before clearing `ch`
+                let ch0 = if close + 1 == end then self.hint.as_slice()[r] else NONE;
+                let a0 = self.acc.as_slice()[r];
+                let owner = if st0 == S_VAR then ds.parent.as_slice()[a0 as usize] else a0;
+                let gen_head = (st0 == S_ADT || st0 == S_VAR) && self.blo.as_slice()[r] == NONE && own_count(sg, owner) > 0;
+                let ach = if st0 == S_TYPE then a0 else if gen_head then self.err_ctx(r as% u32, ch0) else NONE;
+                if ach == ERR || (ach != NONE && ach != UNK && !is_lit(ach) && consteval.has_error(&sg.cx.tab, ach)) { self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LITERAL_ARG); }
+                let ch = if self.err_ctx(r as% u32, ch0) == ERR then NONE else ch0;
                 let (d0, b0, closed) = self.lit_binds(sg, ds, nm, t, tree, r, c as usize, ch);
                 let mut x = NONE;
                 if d0 != NONE && b0 != UNK {
@@ -1160,8 +1191,10 @@ impl tc_rows.Typeck {
                 }
                 let ch = if close + 1 == end then self.hint.as_slice()[r] else NONE;
                 let pre = if st == S_FN || st == S_ASSOC then self.blo.as_slice()[r] else NONE;
-                // a variant's enum written with arguments gives them, else the context
-                let vch = if st == S_VAR && self.blo.as_slice()[r] != NONE then self.blo.as_slice()[r] else ch;
+                // a variant's enum written with arguments gives them, else the context; one of the
+                // error type gives none
+                let cx = if self.err_ctx(r as% u32, ch) == ERR then NONE else ch;
+                let vch = if st == S_VAR && self.blo.as_slice()[r] != NONE then self.blo.as_slice()[r] else cx;
                 let b = if callee == NONE then NONE else if pre != NONE then pre else self.call_binds(sg, ds, callee, vch);
                 let mut x = NONE;
                 if callee != NONE && b != UNK {
@@ -1191,6 +1224,7 @@ impl tc_rows.Typeck {
                 self.step_recv_val(sg, ds, nm, tree, r, head, RV_ERR);
                 let b0 = self.chain_value(r);
                 let b = self.force_e(b0);
+                self.recv_seen(&sg.cx.tab, b);
                 let bv = if b == ERR || consteval.has_error(&sg.cx.tab, b) then ERR else b;
                 self.set_chain(r, S_VAL, bv);
                 self.pos.as_mut_slice()[r] = consteval.close_of(cut, p) + 1;
@@ -1388,6 +1422,21 @@ impl tc_rows.Typeck {
             if x != NONE { self.lit_short(sg, ds, tree, r, c, x, v); }
             self.set_chain(r, S_VAL, v);
         }
+    }
+
+    // Whether chain r's state names what a struct literal cannot build, as stage0's `struct_lit`
+    // says `not-value` for it: a type other than a struct (a built-in type, a generic param, an
+    // enum, a built-in type name at the head, row head), a variant that is not a record, a trait.
+    // A type not known or of the error type is not judged here.
+    fn lit_head_fieldless(&self, tab: &types.Table, ds: &decls.Decls, nm: &intern.Interned, tree: &ast.Ast, r: usize, head: usize) -> bool {
+        let st = self.chain.as_slice()[r];
+        let a = self.acc.as_slice()[r];
+        if st == S_TRAIT || self.prim_head(ds, nm, tree, r, head) { return true; }
+        if st == S_VAR { return ds.flags.as_slice()[a as usize] & decls.F_RECORD == 0; }
+        if st == S_ADT { return ds.kind.as_slice()[a as usize] == decls.DK_ENUM; }
+        if st != S_TYPE || a == UNK || a == ERR || a == NONE || is_lit(a) { return false; }
+        if tab.tag_of(a) != types.TK_ADT { return true; }
+        return ds.kind.as_slice()[tab.a_of(a) as usize] == decls.DK_ENUM;
     }
 
     // A struct literal (`StructLit` row sl) after chain r's state, under context ch, as stage0's
@@ -1743,7 +1792,8 @@ impl tc_rows.Typeck {
                 self.dg.x.as_mut_slice()[x] = segs[2 * n - 1];
             }
         } else if a != tc_traits.A_YES {
-            self.stage0_only();
+            self.stage0_only_rows();
+            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
         }
         // the hole calls `Display.fmt` on its value with its references peeled
         let fmt = search.pair(disp, self.fmt_s);
@@ -2206,22 +2256,32 @@ impl tc_rows.Typeck {
     // E0201 case `arity`: the call at `Args` row args (NONE: `()`, its `(` token paren0 on chain
     // row at) passes got arguments where want are taken (an `Args` row starts at its first
     // argument); the operand is the chain up to the `(`. The call's callee (a decl, or any other
-    // id for a call that has none) is the declaration its `help` shows.
+    // id for a call that has none) is the declaration its `help` shows. The call is of the error
+    // type; its arguments were checked without a context (`arg_hint`) and their pending literals
+    // take the error type (stage0's `args_only`).
     fn arity(&mut self, sg: &sigs.Sigs, tree: &ast.Ast, args: u32, paren0: u32, at: u32, want: usize, got: usize, callee: u32) -> u32 {
         let mut paren = paren0;
         let mut head = if at == NONE then NONE else tree.tok.as_slice()[at as usize];
         if args != NONE {
-            // the arguments are checked without a context, their literals the error type
-            self.poison_kids(tree, args as usize);
             paren = tree.tok.as_slice()[args as usize] - 1;
             head = tree.tok.as_slice()[sg.cx.parent.as_slice()[args as usize] as usize];
         }
-        if paren == NONE || head == NONE { return UNK; }
+        if paren == NONE || head == NONE {
+            if args != NONE { self.poison_kids(tree, args as usize); }
+            return UNK;
+        }
+        if args != NONE {
+            let ks = tree.kids.row(args as usize);
+            for j in 0..ks.len() {
+                let v = self.nty.as_slice()[self.base + ks[j] as usize];
+                self.fix_err(v);
+            }
+        }
         self.report_span(201, tc_rows.C_ARITY, paren, paren, NONE, want as% u32, got as% u32, NONE);
         let k = self.dg.x.len() - 1;
         self.dg.x.as_mut_slice()[k] = head;
         self.set_callee(callee);
-        return UNK;
+        return ERR;
     }
 
     // Type ty of callee's signature with a trait method's `Self` replaced by sf.
@@ -2243,7 +2303,9 @@ impl tc_rows.Typeck {
         let b = self.blo.as_slice()[r] as usize;
         let n = self.gen_n(sg, ds, callee, sf);
         let a = self.base + tree.kids.row(r)[j] as usize;
-        if j >= self.gen_arity(sg, tree, r as% u32, callee, sf) { return; }
+        // a call of another number of arguments is checked without its params (`arg_hint`)
+        let want = self.gen_arity(sg, tree, r as% u32, callee, sf);
+        if j >= want || tree.kids.row(r).len() != want { return; }
         let p = self.gen_param(sg, ds, tree, r as% u32, callee, sf, j);
         if p == NONE && kind(tree, r) == K_STRUCT_LIT {
             let v = self.resolve_at(a);
@@ -2360,8 +2422,9 @@ impl tc_rows.Typeck {
                 self.coerce_arg(&sg.cx.tab, a, want, why, callee);
             }
         }
-        if lit_err { return UNK; }
-        if sf == SELF_VAR { self.self_bound(sg, ds, tree, callee, bs, n, args, paren, at); }
+        // a literal whose parameter stays unbound is its own E0202: the call's missing bindings
+        // are then the error type without another report (stage0's `check_args`)
+        if sf == SELF_VAR && !lit_err { self.self_bound(sg, ds, tree, callee, bs, n, args, paren, at); }
         let mut arg_err = false;
         for j in 0..nargs {
             let a = self.base + tree.kids.row(args as usize)[j] as usize;
@@ -2374,7 +2437,7 @@ impl tc_rows.Typeck {
             // stage0 binds what is missing to the error type: a result that is such a param, or
             // holds one, is of the error type; an argument of the error type is the error
             // reported, not an unbound param
-            if !arg_err { self.report(202, tc_rows.C_INFER, at, NONE, NONE, NONE); }
+            if !arg_err && !lit_err { self.report(202, tc_rows.C_INFER, at, NONE, NONE, NONE); }
             if !self.unresolved(&sg.cx.tab, ret, bs, n) { break; }
             return ERR;
         }
@@ -2405,22 +2468,35 @@ impl tc_rows.Typeck {
     }
 
     // The context of argument j (child of `Args` row r): its parameter's type. The callee is in
-    // `acc`, the type instantiating it in `pos`.
+    // `acc`, the type instantiating it in `pos`. A call of another number of arguments than its
+    // callee takes (E0201 `arity`) gives none: stage0 counts them first and then checks each
+    // without a context (`args_only`).
     pub fn arg_hint(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, j: usize) -> u32 {
         let callee = self.acc.as_slice()[r];
         if callee == NONE || callee == UNK { return UNK; }
-        if callee == OLD_CALL { return if j == 0 then self.hint.as_slice()[r] else NONE; }
+        let n = tree.kids.row(r).len();
+        if callee == OLD_CALL { return if j == 0 && n == 1 then self.hint.as_slice()[r] else NONE; }
         if callee == ERR_CALL { return NONE; }
         if callee == FN_VALUE {
             let inst = self.pos.as_slice()[r];
             let np = sg.cx.tab.a_of(inst) as usize;
-            return if j < np then sg.cx.tab.x(inst)[j] else NONE;
+            return if j < np && n == np then sg.cx.tab.x(inst)[j] else NONE;
         }
         let b = self.blo.as_slice()[r];
         if b == UNK { return UNK; }
-        if b != NONE { return self.gen_hint(sg, ds, tree, r, j); }
-        if tc_builtins.is_builtin(callee) { return self.bi_hint(&mut sg.cx.tab, tree, r, j); }
+        if b != NONE {
+            if n != self.gen_arity(sg, tree, r as% u32, callee, self.pos.as_slice()[r]) { return NONE; }
+            return self.gen_hint(sg, ds, tree, r, j);
+        }
+        if tc_builtins.is_builtin(callee) {
+            let np = self.bt.params(callee, self.pos.as_slice()[r]);
+            if np != UNK && n != np as usize { return NONE; }
+            return self.bi_hint(&mut sg.cx.tab, tree, r, j);
+        }
         let skip: usize = if ds.kind.as_slice()[callee as usize] == decls.DK_METHOD then 1 else 0;
+        let ps_len = sg.params.row(callee as usize).len() - skip;
+        let variadic = sg.sflags.as_slice()[callee as usize] & sigs.SF_VARIADIC != 0;
+        if n < ps_len || (n > ps_len && !variadic) { return NONE; }
         if j + skip < sg.params.row(callee as usize).len() {
             let inst = self.pos.as_slice()[r];
             let p = self.param_of(sg, callee, inst, j + skip);
@@ -2481,7 +2557,7 @@ impl tc_rows.Typeck {
         let tr = ds.parent.as_slice()[callee as usize];
         if s == NONE || s == ERR || tr == NONE { return; }
         if s == UNK || is_lit(s) {
-            self.stage0_only();
+            self.stage0_only_rows();
             return;
         }
         if consteval.has_error(&sg.cx.tab, s) { return; }
@@ -2490,7 +2566,7 @@ impl tc_rows.Typeck {
         for k in 0..np {
             let v = self.binds.as_slice()[bs + k];
             if v == NONE || v == UNK || v == ERR {
-                self.stage0_only();
+                self.stage0_only_rows();
                 return;
             }
             self.push_bind(v);
@@ -2498,7 +2574,13 @@ impl tc_rows.Typeck {
         let mut targs = vec.Vec::<u32>.new();
         targs.extend_from_slice(self.args.as_slice());
         let e = self.tq.env_of(sg, self.sc);
-        if self.tq.holds_args(sg, e, s, tr, targs.as_slice()) != tc_traits.A_NO { return; }
+        let ha = self.tq.holds_args(sg, e, s, tr, targs.as_slice());
+        if ha == tc_traits.A_YES { return; }
+        if ha != tc_traits.A_NO {
+            self.stage0_only_rows();
+            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
+            return;
+        }
         let p = if args == NONE then paren else tree.tok.as_slice()[args as usize] - 1;
         let ctok = if at == NONE then p - 1 else self.step_name_tok(tree, at as usize, p);
         self.report_span(901, tc_rows.C_UNSATISFIED, ctok, ctok, NONE, s, tr, NONE);
@@ -2563,9 +2645,10 @@ impl tc_rows.Typeck {
         }
     }
 
-    // Resolves type-relative step `.seg` (generic args `ga`, next token `q`) on `r`. Returns false
-    // only when `bt.type_rel` takes over for a direct built-in call (`ga == NONE && '('`).
-    fn rel_step(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, head: usize, seg: u32, ga: u32, q: u32) -> bool {
+    // Resolves type-relative step `.seg` (generic args `ga`, next token `q`, `last`: the chain's
+    // last step) on `r`. Returns false only when `bt.type_rel` takes over for a direct built-in
+    // call (`ga == NONE && '('`).
+    fn rel_step(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, head: usize, seg: u32, ga: u32, q: u32, last: bool) -> bool {
         let al = if self.al_row == r as% u32 then self.al_site else NONE;
         self.al_row = NONE;
         let st = self.chain.as_slice()[r];
@@ -2629,6 +2712,14 @@ impl tc_rows.Typeck {
                 return true;
             }
             if tk(t, q) == terminals.T_L_PAREN { return false; }
+            // a vector or mask type's built-in fn not called, the chain's value: stage0's E0201
+            // `not-value` at the chain
+            let btag = sg.cx.tab.tag_of(base);
+            if last && (btag == types.TK_VECTOR || btag == types.TK_MASK) {
+                self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
+                self.set_chain(r, S_VAL, ERR);
+                return true;
+            }
             self.set_chain(r, S_ERR, UNK);
             return true;
         }
@@ -2875,13 +2966,13 @@ impl tc_rows.Typeck {
         } else if tag == types.TK_ADT && self.vec_item != NONE && tab.a_of(inner) == self.vec_item {
             // the element type is the Vec's argument
             let xs = tab.x(inner);
-            if xs.len() != 3 || xs[0] != types.GA_TYPE { return UNK; }
+            if xs.len() != 3 || xs[0] != types.GA_TYPE { return ERR; }
             elem = xs[1];
         } else {
-            // E0206 `[]` at the `[`
+            // E0206 `[]` at the `[`: the element is of the error type (stage0's `index`)
             let at = tree.tok.as_slice()[e] - 1;
             self.report_span(206, tc_rows.C_INDEX, at, at, NONE, base, NONE, NONE);
-            return UNK;
+            return ERR;
         }
         if kind(tree, e) == K_RANGE { return tab.key(types.TK_SLICE, elem, 0); }
         return elem;
@@ -2934,13 +3025,13 @@ impl tc_rows.Typeck {
             return ERR;
         }
         let ft = sg.cx.ty.as_slice()[f as usize];
-        if ft == ERR { return ERR; }
         if ft == NONE { return self.err(); }
+        self.fdecl = f;
+        self.fcol = column;
+        if ft == ERR { return ERR; }
         self.args.clear();
         self.args.extend_from_slice(sg.cx.tab.x(inner));
         let v = sg.cx.tab.subst(ft, self.args.as_slice());
-        self.fdecl = f;
-        self.fcol = column;
         return if column && v != ERR then sg.cx.tab.key(types.TK_SLICE, v, 0) else v;
     }
 

@@ -20,6 +20,7 @@ import tc_contract;
 import tc_discard;
 import tc_for;
 import tc_rows;
+import tc_sizes;
 import text;
 import ir.types;
 import prims.search;
@@ -218,8 +219,8 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             debug.assert(code == 202, "a type error row without a span");
             continue;
         }
-        let (f, s1, z1) = if lo == NONE then node_span(tree, lx, set, t, n) else tok_range(lx, set, t, lo, g.hi.as_slice()[k]);
         let case = g.case.as_slice()[k];
+        let (f, s1, z1) = if code == 5 && case == tc_rows.C_TYPE_DECL then decls.span(ds, md, lx, set, t, dd) else if lo == NONE then node_span(tree, lx, set, t, n) else tok_range(lx, set, t, lo, g.hi.as_slice()[k]);
         // an f-string hole's E0006: its bytes (braces included) inside the literal, in a and b;
         // E0208 at a hole's step or `fmt`, E0901 and E0414 at a hole: its bytes in b and x
         let hole208 = ((code == 208 || code == 106) && (case == tc_rows.C_HOLE_STEP || case == tc_rows.C_HOLE_COLUMN || case == tc_rows.C_HOLE_NO_FMT)) || ((code == 901 || code == 414) && case == tc_rows.C_HOLE_FMT);
@@ -367,7 +368,7 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
                 }
             }
         } else if code == 5 {
-            d.begin(5, "expr");
+            d.begin(5, if case == tc_rows.C_TYPE || case == tc_rows.C_TYPE_DECL then "type" else "expr");
         } else if code == 207 {
             // the body's decl by name (a closure's: its fn's), `_` at a body's end for none
             d.begin(207, if case == 0 then "" else "never");
@@ -645,6 +646,27 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             d.begin(607, if case == tc_rows.C_ZERO then "zero" else "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
+        } else if code == 911 && case == tc_sizes.C_FRAME {
+            d.begin(911, "frame");
+            buf.clear();
+            decls.decl_path(&mut buf, ds, md, nm, g.why.as_slice()[k]);
+            d.arg("fn", buf.as_slice());
+            buf.clear();
+            text.push_u64(&mut buf, ((g.b.as_slice()[k] as u64) << 32) | g.x.as_slice()[k] as u64);
+            d.arg("bytes", buf.as_slice());
+        } else if code == 911 && case != 0 {
+            // `size`: the bytes in b (high word) and x; `overflow`: the fn decl in why
+            d.begin(911, if case == tc_sizes.C_OVERFLOW then "overflow" else "size");
+            ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+            d.arg("type", buf.as_slice());
+            buf.clear();
+            if case == tc_sizes.C_OVERFLOW {
+                decls.decl_path(&mut buf, ds, md, nm, g.why.as_slice()[k]);
+                d.arg("fn", buf.as_slice());
+            } else {
+                text.push_u64(&mut buf, ((g.b.as_slice()[k] as u64) << 32) | g.x.as_slice()[k] as u64);
+                d.arg("bytes", buf.as_slice());
+            }
         } else if code == 911 || code == 418 || (code == 213 && case == tc_contract.C_OLD_COPY) {
             d.begin(code, "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);

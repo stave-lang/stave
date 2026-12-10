@@ -16,6 +16,7 @@
 // cut (case `graph`, the 257th instance on a chain; none worded at the graph's own node budget).
 import bkinds;
 import callgraph;
+import cg_sizes;
 import decls;
 import diag;
 import dump;
@@ -27,6 +28,7 @@ import layout;
 import modules;
 import recursion;
 import sigs;
+import tc_facts;
 import tc_rows;
 import test_kit;
 import typeck;
@@ -55,6 +57,8 @@ struct Run {
     lone: bool,
     // per node: the name of the struct or enum a glue drops (NONE)
     gname: vec.Vec<u32>,
+    // an instance may pass stage0's size checks (`cg_sizes`)
+    sizes_open: bool,
 }
 
 // The program main_src (package `main`) over the stand-in std, through the body checker, the call
@@ -80,25 +84,31 @@ fn run_in(main_src: &str, extra: &str, whole: bool) -> Run {
 
 // As `run_in`, the graph of `build_all` with at most budget nodes when whole.
 fn run_within(main_src: &str, extra: &str, whole: bool, budget: usize) -> Run {
-    return run_with(main_src, extra, whole, budget, false);
+    return run_with(main_src, extra, whole, budget, false, "", 0u8);
 }
 
 // As `run_all` with at most budget nodes, after stage0's checker end: the instantiation depth
 // check (its E0902s in `d`, its being short in `short`), the graph of `build_all` only when it
 // found none, and the graph's first cut (E0902 case `graph`) when it is stage0's.
 fn run_deep(main_src: &str, budget: usize) -> Run {
-    return run_with(main_src, "", true, budget, true);
+    return run_with(main_src, "", true, budget, true, "", 0u8);
 }
 
-// As `run_within`; deep: as `run_deep`.
-fn run_with(main_src: &str, extra: &str, whole: bool, budget: usize, deep: bool) -> Run {
+// As `run_within`; deep: as `run_deep`; the bodies of the fns named unk (none when empty) also
+// flagged bits, as the checker or a pass after it leaves a form it does not decide.
+fn run_with(main_src: &str, extra: &str, whole: bool, budget: usize, deep: bool, unk: &str, bits: u8) -> Run {
+    return run_mod(main_src, "extra", extra, whole, budget, deep, unk, bits);
+}
+
+// As `run_with`, the source extra as module `std.<module>`.
+fn run_mod(main_src: &str, module: &str, extra: &str, whole: bool, budget: usize, deep: bool, unk: &str, bits: u8) -> Run {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
     k.dep(m, "std", s);
     k.file(m, "main", main_src);
     k.file(s, "core", CORE);
-    if extra.len() > 0 { k.file(s, "extra", extra); }
+    if extra.len() > 0 { k.file(s, module, extra); }
     k.file(s, "util", UTIL);
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
@@ -107,6 +117,14 @@ fn run_with(main_src: &str, extra: &str, whole: bool, budget: usize, deep: bool)
     let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
     let mut tc: tc_rows.Typeck = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
     let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    if unk.len() > 0 {
+        let s = o.sym(unk);
+        for e in 0..o.ds.decls() {
+            if o.ds.name.as_slice()[e] != s { continue; }
+            let b = tc.fx.body.as_slice()[e];
+            tc.fx.body.as_mut_slice()[e] = b | bits;
+        }
+    }
     let mut d = diag.Diags.new();
     let mut fired = false;
     let mut deep_short = false;
@@ -126,7 +144,8 @@ fn run_with(main_src: &str, extra: &str, whole: bool, budget: usize, deep: bool)
         let adt = t != NONE && sg.cx.tab.tag_of(t) == types.TK_ADT;
         gname.push(if adt then o.ds.name.as_slice()[sg.cx.tab.a_of(t) as usize] else NONE);
     }
-    return Run.{ o: o, g: g, d: d, fx: fx, short: short, lone: lone, gname: gname };
+    let sizes_open = !g.capped && !fired && cg_sizes.instances_open(&mut sg, &o.ds, &o.tree, &tc, &g);
+    return Run.{ o: o, g: g, d: d, fx: fx, short: short, lone: lone, gname: gname, sizes_open: sizes_open };
 }
 
 impl Run {
@@ -222,6 +241,21 @@ fn has(msgs: &vec.Vec<u8>, line: &str) -> bool {
 
 const CYCLES: &str = "fn alone(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return alone(n - 1);\n}\nfn ping(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return pong(n - 1);\n}\nfn pong(n: u32) -> u32 {\n    return ping(n);\n}\nrec fn even(n: u32) -> bool {\n    if n == 0 { return true; }\n    return odd(n - 1);\n}\nfn odd(n: u32) -> bool {\n    if n == 0 { return false; }\n    return even(n - 1);\n}\nrec fn fine(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return fine(n - 1);\n}\nrec fn leaf() -> u32 {\n    return 1;\n}\nfn fib(n: u32) -> u32 {\n    return if n < 2 then n else fib(n - 1) + fib(n - 2);\n}\nstruct T { v: u32 }\nimpl T {\n    fn down(&self, n: u32) -> u32 {\n        if n == 0 { return self.v; }\n        return self.down(n - 1);\n    }\n}\nfn main() {\n    let a = alone(3) + ping(3) + fine(2) + leaf() + fib(4);\n    let b = even(3);\n    let t = T.{ v: 1 };\n    let d = t.down(2);\n}\n";
 
+// An instance whose substituted value passes 2^28 bytes, or whose type query has no layout, may
+// get stage0's E0911 (`cg_sizes`); a small instance does not.
+test fn sizes_e0911_instances_open() {
+    let big = run("fn fill<const N: usize>() -> usize {\n    let a = [0u8; N];\n    return a.len();\n}\nfn main() {\n    let n = fill::<300000000>();\n}\n");
+    debug.assert(big.sizes_open, "a value past the limit");
+    let query = run("fn sz<T>() -> usize {\n    return size_of::<T>();\n}\nfn main() {\n    let n = sz::<[u8]>();\n}\n");
+    debug.assert(query.sizes_open, "a type query without a layout");
+    let small = run("fn fill<const N: usize>() -> usize {\n    let a = [0u8; N];\n    return a.len();\n}\nfn sz<T>() -> usize {\n    return size_of::<T>();\n}\nfn main() {\n    let n = fill::<4>() + sz::<u64>();\n}\n");
+    debug.assert(!small.sizes_open, "small instances");
+    // a `std.soa` row built-in is a type query too (stage0's `instance-layout` for a row type
+    // without a layout)
+    let soa = run_mod("import std.soa;\nfn main() {\n    let n = soa.rows::<[u8]>();\n}\n", "soa", "pub struct Soa<P> { n: usize }\npub fn rows<T>() -> usize {\n    return soa_row_size::<T>();\n}\n", true, callgraph.NODE_BUDGET, false, "", 0u8);
+    debug.assert(soa.sizes_open, "a soa row type without a layout");
+}
+
 test fn cycles() {
     let r = run(CYCLES);
     debug.assert(r.g.whole, "a program of plain calls: decided");
@@ -237,6 +271,31 @@ test fn cycles() {
     let w = r.messages(1411);
     debug.assert(r.count(1411) == 1 && has(&w, "`rec fn main.leaf` is on no call cycle"), "a `rec fn` on no cycle: E1411; one on a cycle: none");
     debug.assert(r.primary(1411, "main.leaf") == r.o.at(0, "leaf() -> u32", 0), "at its name");
+}
+
+// Two `rec fn`s on no cycle whose bodies have an error: one called, one not.
+const REC_ERROR_BODY: &str = "rec fn lone(n: u32) -> u32 {\n    let x: u32 = true;\n    return n;\n}\nrec fn called(n: u32) -> u32 {\n    let x: u32 = true;\n    return n;\n}\nfn main() {\n    let y = called(1);\n}\n";
+
+test fn a_rec_fn_with_an_error_body_warns_only_when_reached() {
+    // stage0's graph has a fn whose body has an error only as a node an edge makes
+    let r = run(REC_ERROR_BODY);
+    let w = r.messages(1411);
+    debug.assert(r.count(1411) == 1 && has(&w, "`rec fn main.called` is on no call cycle") && !r.lone, "E1411 for the called one only");
+    let ra = run_all(REC_ERROR_BODY);
+    let wa = ra.messages(1411);
+    debug.assert(ra.count(1411) == 1 && has(&wa, "`rec fn main.called` is on no call cycle") && !ra.lone, "the same over the whole graph");
+}
+
+test fn a_rec_fn_with_an_error_body_taken_as_a_value() {
+    // stage0 walks only bodies without an error: a value taken there joins a table, a node
+    let clean = run_all("rec fn walk(n: u32) -> u32 {\n    let x: u32 = true;\n    return n;\n}\nfn main() {\n    let f = walk;\n}\n");
+    debug.assert(clean.count(1411) == 1 && !clean.lone, "taken in a body without an error: E1411");
+    let in_err = run_all("rec fn walk(n: u32) -> u32 {\n    let x: u32 = true;\n    return n;\n}\nfn g() -> u32 {\n    let f = walk;\n    let y: u32 = true;\n    return 0;\n}\nfn main() {}\n");
+    debug.assert(in_err.count(1411) == 0 && !in_err.lone, "taken in another body with an error: no node");
+    let own = run_all("rec fn walk(n: u32) -> u32 {\n    let f = walk;\n    let x: u32 = true;\n    return n;\n}\nfn main() {}\n");
+    debug.assert(own.count(1411) == 0 && !own.lone, "taken in its own body: no node");
+    let generic = run_all("rec fn walk(n: u32) -> u32 {\n    let x: u32 = true;\n    return n;\n}\nfn g<T>(t: T) -> u32 {\n    let f = walk;\n    return 0;\n}\nfn main() {}\n");
+    debug.assert(generic.count(1411) == 0 && generic.lone, "taken in a generic body: stage0's node not known, short");
 }
 
 const UNMARKED: &str = "fn a1(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return a2(n - 1);\n}\nfn a2(n: u32) -> u32 {\n    return a3(n);\n}\nfn a3(n: u32) -> u32 {\n    return a1(n);\n}\nfn main() {\n    let x = a1(3);\n}\n";
@@ -481,8 +540,10 @@ const BIG: &str = "fn big(n: u32) -> u32 {\n    let a: [u8; 300000000] = [0u8; 3
 test fn byte_limits() {
     let r = run(BIG);
     let b = r.node("big");
-    debug.assert(r.g.open.as_slice()[b as usize] && !r.g.root.as_slice()[b as usize], "a value past 2^28 bytes: stage0's body has an error, its edges are not known");
-    debug.assert(!r.g.root.as_slice()[r.node("wide") as usize] && r.count(1411) == 0, "a frame past the limit: no warning");
+    let blo = r.g.lo.as_slice()[b as usize];
+    let bhi = r.g.lo.as_slice()[b as usize + 1];
+    debug.assert(blo == bhi && !r.g.open.as_slice()[b as usize] && !r.g.root.as_slice()[b as usize], "a value past 2^28 bytes: decided with E0911, its edges are empty");
+    debug.assert(!r.g.root.as_slice()[r.node("wide") as usize] && r.count(1411) == 1, "a frame past the limit: error body, no call edges, gets E1411");
     let m = r.messages(1402);
     debug.assert(r.count(1402) == 1 && has(&m, "recursive call cycle `main.small -> main.small`: `main.small` is not a `rec fn`"), "a body within the limits stays decided");
 }
@@ -537,6 +598,8 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         lib: vec.Vec::<bool>.new(),
         plain: vec.Vec::<bool>.new(),
         sure_fn: vec.Vec::<bool>.new(),
+        err_fns: vec.Vec::<u32>.new(),
+        err_unsure: vec.Vec::<u32>.new(),
         e_spawn: vec.Vec::<bool>.new(),
         e_value: vec.Vec::<bool>.new(),
         e_deny: vec.Vec::<u8>.new(),
@@ -554,6 +617,7 @@ fn line(n: usize, closed: bool) -> callgraph.Graph {
         cut_decl: NONE,
         cut_exact: true,
         unplaced: false,
+        lacks: true,
     };
     for i in 0..n {
         g.keys.add_node();
@@ -725,6 +789,14 @@ test fn made_instance_types() {
     debug.assert(t.site(t.glue("W")) == t.o.at(0, "w = W::<U>", 0), "a glue an instance body asks for first: its site the drop's in that body");
 }
 
+const DISPATCH_NO_ARMS: &str = "struct S {\n    x: u32,\n}\nconst K: u32 = 1u32;\nfn base(x: u32) -> u32 {\n    return x;\n}\ndispatch fn a_type(x: u32) -> u32 {\n    _ => u32,\n}\ndispatch fn a_builtin(x: u32) -> u32 {\n    _ => size_of,\n}\ndispatch fn a_struct(x: u32) -> u32 {\n    _ => S,\n}\ndispatch fn a_const(x: u32) -> u32 {\n    _ => K,\n}\ndispatch fn some(x: u32) -> u32 {\n    _ => base,\n}\nfn main() {\n    let s = a_type(1u32) + a_builtin(2u32) + a_struct(3u32) + a_const(4u32) + some(5u32);\n}\n";
+
+test fn dispatch_call_without_arms() {
+    let r = run_all(DISPATCH_NO_ARMS);
+    debug.assert(!r.g.unresolved && r.g.whole && r.g.why == callgraph.W_NONE, "a call of a dispatch fn whose arms name a non-fn: no edge, as stage0's, and none left out");
+    debug.assert(r.edge(r.node("main"), r.node("base")), "a dispatch fn with an arm on the target: an edge to it");
+}
+
 const MERGED: &str = "struct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        if self.k > 0u32 { mk(self.k - 1u32); }\n    }\n}\nenum O<T> {\n    S(T),\n    E,\n}\nfn hold<T>() {\n    let b: O<(T, u8)> = O.E;\n    let a: O<(N, u8)> = O.E;\n}\nfn hold2<T>() {\n    let c: O<(T, u8)> = O.E;\n}\nfn pre() {\n    hold::<N>();\n}\nfn mk(k: u32) {\n    hold2::<N>();\n}\nfn main() {\n    pre();\n    mk(2u32);\n}\n";
 
 test fn merged_written_types_glue_site() {
@@ -797,6 +869,13 @@ const LONE_REC_GENERIC: &str = "struct G<T> {\n    o: T,\n}\nrec fn lone(n: u32)
 
 const REC_THROUGH_GENERIC_DROP: &str = "struct N<T> {\n    v: T,\n}\nimpl<T> Drop for N<T> {\n    fn drop(&mut self) {\n        let k = r(0u32);\n    }\n}\nrec fn r(n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    let x = N.{ v: 1u8 };\n    return n;\n}\nrec fn lone(n: u32) -> u32 {\n    return n;\n}\nfn main() {\n    let k = r(1u32) + lone(1u32);\n}\n";
 
+test fn generic_type_graph_without_a_lacking_node() {
+    let r = run_all(LONE_REC_GENERIC);
+    debug.assert(!r.g.whole && r.g.why == callgraph.W_GENERIC && !r.g.unplaced && !r.g.lacks, "a user generic type whose instances are all made: no open node may lack an edge");
+    let s = run(GENERIC_STRUCT);
+    debug.assert(s.g.lacks, "a graph without the built-in packages' bodies: not known");
+}
+
 test fn lone_rec_beside_generic_type() {
     let r = run_all(LONE_REC_GENERIC);
     debug.assert(!r.g.whole && !r.g.unplaced && r.count(1411) == 1 && !r.short && !r.lone, "a user generic type leaves open nodes only: a `rec fn` that reaches none is on no cycle (E1411)");
@@ -807,17 +886,17 @@ test fn lone_rec_beside_generic_type() {
     debug.assert(!u.g.unplaced && u.count(1411) == 1 && has(&w, "`rec fn main.lone` is on no call cycle"), "a `rec fn` on a cycle through a generic type's drop: no E1411; one on none beside it: E1411");
 }
 
-const LONE_REACHES_OPEN: &str = "fn far() -> u32 {\n    let a: [u8; 300000000] = [0u8; 300000000];\n    return a[0] as u32;\n}\nrec fn lone(n: u32) -> u32 {\n    return far() + n;\n}\nfn main() {\n    let x = lone(1);\n}\n";
+const LONE_REACHES_OPEN: &str = "fn far() -> u32 {\n    return 0;\n}\nrec fn lone(n: u32) -> u32 {\n    return far() + n;\n}\nfn main() {\n    let x = lone(1);\n}\n";
 
 test fn lone_rec_reaching_an_open_node() {
-    let r = run_all(LONE_REACHES_OPEN);
+    let r = run_with(LONE_REACHES_OPEN, "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
     debug.assert(r.g.whole && r.count(1411) == 0 && r.lone && !r.short, "a whole graph, a `rec fn` that reaches an open node: its cycle may lack, so no E1411 and the run is short of a warning");
 }
 
 const GENERIC_REC_LONE: &str = "rec fn deep<X>(x: X, n: u32) -> u32 {\n    return n;\n}\nrec fn down<X>(x: X, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return down(x, n - 1);\n}\nstruct W<T> {\n    v: T,\n}\nimpl<T> W<T> {\n    rec fn get(&self, n: u32) -> u32 {\n        return n;\n    }\n}\nfn main() {\n    let r = deep(1u8, 3) + deep(1u16, 3) + down(1u8, 2);\n    let w = W.{ v: 1u8 };\n    let k = w.get(1);\n}\n";
 
-// a partial graph (a user generic type) with an open node (`far`, past the byte limits)
-const UNSEEN_BASE: &str = "struct G<T> {\n    o: T,\n}\nfn far() -> u32 {\n    let a: [u8; 300000000] = [0u8; 300000000];\n    return a[0] as u32;\n}\nfn main() {\n    let p: G<u8> = G.{ o: 1u8 };\n    let f = far();\n}\n";
+// a partial graph (a user generic type) with an open node (`far`)
+const UNSEEN_BASE: &str = "struct G<T> {\n    o: T,\n}\nfn far() -> u32 {\n    return 0;\n}\nfn main() {\n    let p: G<u8> = G.{ o: 1u8 };\n    let f = far();\n}\n";
 
 const UNSEEN_UNNAMED: &str = "rec fn deep<X>(x: X, n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return deep(x, n - 1);\n}\nimpl<T> G<T> {\n    rec fn size(&self, n: u32) -> u32 {\n        if n == 0 { return 0; }\n        return self.size(n - 1);\n    }\n}\n";
 
@@ -838,20 +917,20 @@ test fn generic_rec_on_no_cycle() {
 }
 
 test fn generic_rec_without_an_instance() {
-    let b = run_all(UNSEEN_BASE);
+    let b = run_with(UNSEEN_BASE, "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
     let mut open = false;
     for v in 0..b.g.nodes() {
         open = open || b.g.open.as_slice()[v];
     }
     debug.assert(!b.g.whole && open && !b.lone, "the base: a partial graph with an open node");
     let u_src = with(UNSEEN_BASE, UNSEEN_UNNAMED);
-    let u = run_all(u_src.as_str());
+    let u = run_with(u_src.as_str(), "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
     debug.assert(u.count(1411) == 0 && !u.lone, "a generic fn and an inherent method named only in their own bodies have no instance: no E1411, not short");
     let n_src = with(UNSEEN_BASE, UNSEEN_NAMED);
-    let n = run_all(n_src.as_str());
+    let n = run_with(n_src.as_str(), "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
     debug.assert(n.count(1411) == 0 && n.lone, "its name written elsewhere: an instance may be behind the open node, short");
     let t_src = with(UNSEEN_BASE, UNSEEN_TRAIT);
-    let t = run_all(t_src.as_str());
+    let t = run_with(t_src.as_str(), "", true, callgraph.NODE_BUDGET, false, "far", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
     debug.assert(t.count(1411) == 0 && t.lone, "a method of a trait impl may be called with no name written: short");
 }
 
@@ -904,7 +983,7 @@ test fn glue_site_by_declaration_order() {
 
 const PARTS_ONLY: &str = "struct N {\n    k: u64,\n}\nenum E {\n    A(N),\n    B,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let e = E.B;\n    }\n}\nfn main() {\n    let e = E.B;\n}\n";
 
-const BIG_FIRST: &str = "fn aaa() {\n    let big: [u8; 300000000] = [0u8; 300000000];\n    let a = N.{ k: 8u64 };\n}\n";
+const BIG_FIRST: &str = "fn aaa() {\n    let a = N.{ k: 8u64 };\n}\n";
 
 test fn glue_site_of_parts() {
     let r = run(PARTS_ONLY);
@@ -913,9 +992,9 @@ test fn glue_site_of_parts() {
     let mut src = string.String.new();
     src.push_str(REMAKE);
     src.push_str(BIG_FIRST);
-    let s = run(src.as_str());
+    let s = run_with(src.as_str(), "", false, callgraph.NODE_BUDGET, false, "aaa", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
     let sn = s.glue("N");
-    debug.assert(sn != NONE && s.g.tok.as_slice()[sn as usize] == callgraph.SITE_UNKNOWN && s.count(1402) == 0, "the first fn asking for a glue may have an error stage0 reports (its byte limits): no known site");
+    debug.assert(sn != NONE && s.g.tok.as_slice()[sn as usize] == callgraph.SITE_UNKNOWN && s.count(1402) == 0, "the first fn asking for a glue may have an error stage0 reports: no known site");
 }
 
 const BAG: &str = "import std.core;\npub struct Bag<T> {\n    v: T,\n}\nimpl<T> core.Drop for Bag<T> {\n    fn drop(&mut self) {\n    }\n}\npub fn bag<T>(v: T) -> Bag<T> {\n    return Bag.{ v: v };\n}\n";
@@ -1073,6 +1152,22 @@ test fn value_cycle_with_std_call() {
     let r = run(VALUE_EXIT);
     debug.assert(r.g.exit.as_slice()[r.node("down") as usize], "a call into std's code: an exit (std may call a fn value back)");
     debug.assert(r.count(1402) == 0, "a component reached from an entry (a fn made a value) that reaches an exit: not decided");
+}
+
+const UNK_STD: &str = "pub fn hook() {\n}\n";
+
+const UNK_USE: &str = "import std.extra;\nfn helper() {\n}\nfn down(n: u64) -> u64 {\n    extra.hook();\n    helper();\n    if n == 0 { return 0; }\n    return down(n - 1);\n}\nfn main() {\n    let a = down(3u64);\n}\n";
+
+test fn builtin_body_of_unknown_state() {
+    let r = run_with(UNK_USE, UNK_STD, true, callgraph.NODE_BUDGET, false, "hook", tc_facts.B_ERROR_UNK);
+    debug.assert(!r.g.open.as_slice()[r.node("hook") as usize], "a built-in package's non-generic body is clean in every program: not open");
+    debug.assert(r.count(1402) == 1 && !r.short, "the cycle reaching it is decided");
+    let q = run_with(UNK_USE, UNK_STD, true, callgraph.NODE_BUDGET, false, "hook", tc_facts.B_ERROR_UNK | tc_facts.B_ROWS_UNK);
+    debug.assert(q.g.open.as_slice()[q.node("hook") as usize], "marked while the checker read it, its rows may lack a target: open");
+    debug.assert(q.count(1402) == 0 && q.short, "the cycle reaching it is not decided: refused, never accepted");
+    let s = run_with(UNK_USE, UNK_STD, true, callgraph.NODE_BUDGET, false, "helper", tc_facts.B_ERROR_UNK);
+    debug.assert(s.g.open.as_slice()[s.node("helper") as usize], "a user body of an error state not known: open");
+    debug.assert(s.count(1402) == 0 && s.short, "the cycle reaching it is not decided: refused, never accepted");
 }
 
 const VALUE_EXIT_REC: &str = "import std.util;\nrec fn down(n: u64) -> u64 {\n    if n == 0 { return 0; }\n    let x = util.id(1u32);\n    return mk()(n - 1);\n}\nfn mk() -> fn(u64) -> u64 {\n    return down;\n}\nfn main() {\n    let a = down(3u64);\n}\n";
@@ -1235,13 +1330,34 @@ fn seen_pair(big: u32, small: u32) -> string.String {
 test fn depth_order() {
     let a = seen_pair(70, 35);
     let r = run_deep(a.as_str(), callgraph.NODE_BUDGET);
-    debug.assert(r.short && r.count(902) == 0, "stage0 reads the argument's chain first and accepts: refused, no E0902");
+    debug.assert(!r.short && r.count(902) == 0, "the argument's 35 deep chain read first: the 70 deep one stops at its instances, accepted");
     let b = seen_pair(35, 70);
     let s = run_deep(b.as_str(), callgraph.NODE_BUDGET);
-    debug.assert(s.short && s.count(902) == 0, "stage0 reads the argument's 70 deep chain first and rejects: refused, never accepted");
+    debug.assert(!s.short && s.count(902) == 1 && s.primary(902, "main.impl.go") == s.o.at(0, "go() + 1u32", 0), "the argument's 70 deep chain read first: E0902 inside it");
     let c = seen_pair(40, 30);
     let t = run_deep(c.as_str(), callgraph.NODE_BUDGET);
     debug.assert(!t.short && t.count(902) == 0, "no generic past the depth in all: no order reaches a 65th instance");
+}
+
+// f's site sits in the arguments of a site that leads back to f: the inner site is read first,
+// so the 65th instance of f is asked for at f's own site.
+const ORDER_ARG: &str = "fn f<T>(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return g::<T>(f::<(T, u8)>(n - 1));\n}\nfn g<T>(x: u32) -> u32 {\n    return f::<(T, u8)>(x);\n}\nfn main() {\n    let r = f::<u8>(3);\n}\n";
+const ORDER_METHOD: &str = "struct S<T> { pub v: u32 }\nimpl<T> S<T> {\n    fn m(&self, x: u32) -> u32 { return f::<(T, u8)>(x); }\n}\nfn f<T>(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    let s = S::<T>.{ v: 0 };\n    return s.m(f::<(T, u8)>(n - 1));\n}\nfn main() {\n    let r = f::<u8>(3);\n}\n";
+const ORDER_IF: &str = "fn f<T>(n: u32) -> u32 {\n    if g::<T>(f::<(T, u8)>(n)) > 0 { return 1; }\n    return 0;\n}\nfn g<T>(x: u32) -> u32 {\n    return f::<(T, u8)>(x);\n}\nfn main() {\n    let r = f::<u8>(3);\n}\n";
+const ORDER_MATCH: &str = "fn f<T>(n: u32) -> u32 {\n    return match g::<T>(f::<(T, u8)>(n)) {\n        0 => 0,\n        _ => 1,\n    };\n}\nfn g<T>(x: u32) -> u32 {\n    return f::<(T, u8)>(x);\n}\nfn main() {\n    let r = f::<u8>(3);\n}\n";
+const ORDER_NESTED: &str = "fn id<T>(x: u32) -> u32 { return x; }\nfn f<T>(n: u32) -> u32 {\n    return id::<T>(g::<T>(f::<(T, u8)>(n)));\n}\nfn g<T>(x: u32) -> u32 {\n    return f::<(T, u8)>(x);\n}\nfn main() {\n    let r = f::<u8>(3);\n}\n";
+const ORDER_OP: &str = "struct W<T> { pub v: u32 }\nimpl<T> Copy for W<T> {}\nimpl<T> Add for W<T> {\n    fn add(self, rhs: Self) -> Self {\n        let k = f::<(T, u8)>(rhs.v);\n        return self;\n    }\n}\nfn f<T>(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    let w = W::<T>.{ v: 0 };\n    let z = w + W::<T>.{ v: f::<(T, u8)>(n - 1) };\n    return z.v;\n}\nfn main() {\n    let r = f::<u8>(3);\n}\n";
+// the control: the two sites in separate statements, read in token order by both
+const ORDER_STMTS: &str = "fn f<T>(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    let a = f::<(T, u8)>(n - 1);\n    return g::<T>(a);\n}\nfn g<T>(x: u32) -> u32 {\n    return f::<(T, u8)>(x);\n}\nfn main() {\n    let r = f::<u8>(3);\n}\n";
+
+test fn depth_check_order() {
+    let srcs = [ORDER_ARG, ORDER_METHOD, ORDER_IF, ORDER_MATCH, ORDER_NESTED, ORDER_OP, ORDER_STMTS];
+    let at = ["(n - 1));", "(n - 1));", "(n)) > 0", "(n)) {", "(n)));", "(n - 1) };", "(n - 1);"];
+    for i in 0..srcs.len() {
+        let r = run_deep(srcs[i], callgraph.NODE_BUDGET);
+        debug.assert(!r.short && r.count(902) == 1, "one E0902, answered");
+        debug.assert(r.primary(902, "main.f") == r.o.at(0, at[i], 0), "at f's own site, read before the site whose arguments hold it");
+    }
 }
 
 // A value of `O<A{k}>`: the glue of each `W` calls its `drop`, whose local makes the next glue:

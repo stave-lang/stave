@@ -75,6 +75,9 @@ pub const EV_CALL: u8 = 0;
 pub const EV_DROP: u8 = 1;
 pub const EV_MADE: u8 = 2;
 
+// `fg_wty` of a node whose own values or edges bring two different vectors no feature holds.
+pub const WIDE_MANY: u32 = 0xffff_fffe;
+
 pub fn is_checked_fn(x: &lw.In, d: u32) -> bool {
     let du = d as usize;
     if du >= x.ds.decls() { return false; }
@@ -157,9 +160,16 @@ fn is_dead_tok(dead_o: &[u32], dead_lo: &[u32], dead_hi: &[u32], o: u32, tok: u3
     return false;
 }
 
-// Whether no feature of the target holds a vector or mask of bits (on x86, wider than 512).
+// Whether no feature of the target holds a vector or mask of bits (on x86, wider than 512; on
+// aarch64, whose features widen no register, wider than the baseline's). Not decided on the GPU.
 pub fn beyond_features(x: &lw.In, bits: u32) -> bool {
-    return x.x86 && x.target != TARGET_GPU && bits > 512;
+    if x.target == TARGET_GPU { return false; }
+    return bits > (if x.x86 then 512u32 else max_vector_bits(x.base));
+}
+
+// Whether the call rule on inherited features is decided for target row target (not the GPU).
+pub fn rule_target(target: u32) -> bool {
+    return target != TARGET_GPU;
 }
 
 pub fn need_of(x: &lw.In, bits: u32) -> u64 {
@@ -218,6 +228,20 @@ fn marked_entries(x: &lw.In) -> vec.Vec<bool> {
 
 fn lookup(x: &lw.In, s: &str) -> u32 {
     return modules.lookup(&x.nm.tab, mem.str_bytes(s));
+}
+
+// The search of `held_first`: decided so far, the value found (lo NONE: none) and its vector.
+struct HeldFirst {
+    ok: bool,
+    lo: u32,
+    hi: u32,
+    ty: u32,
+    bits: u32,
+}
+
+// The last token of a node whose first is a and whose end (one past) is e.
+fn node_last(a: u32, e: u32) -> u32 {
+    return if e > a then e - 1 else a;
 }
 
 impl lw.Lower {
@@ -660,6 +684,8 @@ impl lw.Lower {
         self.s_mono.fg_declared.push(declared);
         self.s_mono.fg_own.push(0);
         self.s_mono.fg_wide.push(false);
+        self.s_mono.fg_wty.push(NONE);
+        self.s_mono.fg_wbits.push(0);
         self.s_mono.fg_feats.push(0);
         self.s_mono.fg_unk.push(false);
         self.s_mono.fg_exp.push(false);
@@ -718,6 +744,195 @@ impl lw.Lower {
             if bits > best { best = bits; }
         }
         return (!unk, best);
+    }
+
+    // The first value fn d's body holds by value (`inherit::held_values`, the body gate's
+    // measure) whose widest vector or mask is wider than width bits: whether that is decided (no
+    // value of an unknown type), its tokens lo..=hi (lo NONE: no such value), and that vector's
+    // type and bits. First is by first token; on a tie the earlier of stage0's order wins: the
+    // bindings, then the expressions, then the values chain steps make, then `?` operands.
+    pub fn held_first(&mut self, x: &lw.In, d: u32, width: u32) -> (bool, u32, u32, u32, u32) {
+        if !is_checked_fn(x, d) { return (false, NONE, NONE, NONE, 0); }
+        let mut hf = HeldFirst.{ ok: true, lo: NONE, hi: NONE, ty: NONE, bits: 0 };
+        let du = d as usize;
+        let it = x.ds.item.as_slice()[du] as usize;
+        let base = x.tree.item_node.as_slice()[it] as usize;
+        let g = base + x.ds.node.as_slice()[du] as usize;
+        let lo = g - x.tree.size.as_slice()[g] as usize;
+        let kind = x.tree.kind.as_slice();
+        let tok = x.tree.tok.as_slice();
+        let tend = x.tree.tok_end.as_slice();
+        let mut up = col.filled(g + 1 - lo, NONE);
+        for r in lo..g + 1 {
+            let ks = x.tree.kids.row(r);
+            for q in 0..ks.len() {
+                let c = base + ks[q] as usize;
+                if c >= lo && c <= g { up.as_mut_slice()[c - lo] = r as% u32; }
+            }
+        }
+        for r in lo..g + 1 {
+            if is_local_bind(x, r) { self.held_cand(&mut hf, x.loc[r], tok[r], node_last(tok[r], tend[r]), width); }
+        }
+        let mut ml = vec.Vec::<u32>.new();
+        for r in lo..g + 1 {
+            if !consteval.is_expr_kind(kind[r]) { continue; }
+            let u = use_of_expr(x, up.as_slice(), lo, base, r);
+            if u == USE_PLACE { continue; }
+            let nt = x.nty[r];
+            let a = tok[r];
+            let e = node_last(tok[r], tend[r]);
+            if u == USE_READ {
+                self.held_cand(&mut hf, nt, a, e, width);
+            } else if nt == tc_rows.UNK {
+                hf.ok = false;
+            } else if nt != NONE && nt != ERR {
+                let mut unk = false;
+                self.match_loads_of(x, nt, &mut unk, &mut ml);
+                if unk { hf.ok = false; }
+                for j in 0..ml.len() {
+                    self.held_cand(&mut hf, ml.as_slice()[j], a, e, width);
+                }
+            }
+        }
+        let f0 = search.lower_bound(x.fx.tok.as_slice(), tok[lo]);
+        let f1 = search.lower_bound(x.fx.tok.as_slice(), tend[g]);
+        for pass in 0..2u32 {
+            for r in f0..f1 {
+                if x.fx.d.as_slice()[r] != d { continue; }
+                let fk = x.fx.kind.as_slice()[r];
+                if (fk == tc_facts.T_TRY) != (pass == 1) { continue; }
+                let at = x.fx.tok.as_slice()[r];
+                if fk == tc_facts.T_UNK {
+                    hf.ok = false;
+                } else if fk == tc_facts.T_BUILTIN {
+                    let recv = x.fx.ty.as_slice()[r];
+                    if recv == tc_rows.UNK {
+                        hf.ok = false;
+                    } else if recv != NONE && recv != ERR && (recv as usize) < self.tab.len() {
+                        let rt = self.tab.tag_of(recv);
+                        if rt == types.TK_VECTOR || rt == types.TK_MASK { self.held_cand(&mut hf, recv, at, at, width); }
+                    }
+                    self.held_cand(&mut hf, x.fx.val.as_slice()[r], at, at, width);
+                } else if fk == tc_facts.T_STRUCT || fk == tc_facts.T_VARIANT {
+                    self.held_cand(&mut hf, x.fx.val.as_slice()[r], at, at, width);
+                } else if fk == tc_facts.T_FN_VALUE {
+                    let ft = x.fx.ty.as_slice()[r];
+                    if ft == tc_rows.UNK {
+                        hf.ok = false;
+                    } else if ft != NONE && ft != ERR && (ft as usize) < self.tab.len() {
+                        if self.tab.tag_of(ft) == types.TK_FN {
+                            let np = self.tab.a_of(ft) as usize;
+                            let rt = if np < self.tab.x(ft).len() then self.tab.x(ft)[np] else tc_rows.UNK;
+                            self.held_cand(&mut hf, rt, at, at, width);
+                        } else {
+                            self.held_cand(&mut hf, ft, at, at, width);
+                        }
+                    }
+                } else if fk == tc_facts.T_TRY {
+                    self.held_cand(&mut hf, x.fx.ty.as_slice()[r], at, at, width);
+                }
+            }
+        }
+        return (hf.ok, hf.lo, hf.hi, hf.ty, hf.bits);
+    }
+
+    // Value type t at tokens a..=e as a candidate of `held_first`.
+    fn held_cand(&mut self, hf: &mut HeldFirst, t: u32, a: u32, e: u32, width: u32) {
+        if t == NONE || t == ERR { return; }
+        if t == tc_rows.UNK || (t as usize) >= self.tab.len() {
+            hf.ok = false;
+            return;
+        }
+        let tag = self.tab.tag_of(t);
+        if tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN { return; }
+        if hf.lo != NONE && a >= hf.lo { return; }
+        let (ok, v, bits) = self.widest_held(t);
+        if !ok {
+            hf.ok = false;
+            return;
+        }
+        if bits <= width { return; }
+        hf.lo = a;
+        hf.hi = e;
+        hf.ty = v;
+        hf.bits = bits;
+    }
+
+    // The widest vector or mask a value of type t holds by value and its bits (`inherit::
+    // held_wide`: depth first, a tuple's or a struct's parts in order, the first of equal width),
+    // and whether every part is known.
+    fn widest_held(&mut self, t: u32) -> (bool, u32, u32) {
+        let mut seen = umap.Map.new();
+        let mut stack = vec.Vec::<u32>.new();
+        let mut flds = vec.Vec::<u32>.new();
+        let mut flos = vec.Vec::<u32>.new();
+        let mut best: u32 = 0;
+        let mut v = NONE;
+        let mut ok = true;
+        stack.push(t);
+        while stack.len() > 0 {
+            let u = stack.as_slice()[stack.len() - 1];
+            stack.truncate(stack.len() - 1);
+            if u == NONE || u == ERR { continue; }
+            if u == tc_rows.UNK || u as usize >= self.tab.len() {
+                ok = false;
+                continue;
+            }
+            if seen.get(u as u64) != NONE { continue; }
+            let _ = seen.insert(u as u64, 1);
+            let tag = self.tab.tag_of(u);
+            let mut b: u32 = 0;
+            if tag == types.TK_VECTOR {
+                b = lane_bits(&self.tab, self.tab.a_of(u)) * self.tab.b_of(u);
+            } else if tag == types.TK_MASK {
+                b = self.tab.a_of(u) * self.tab.b_of(u);
+            } else if tag == types.TK_TUPLE {
+                let ps = self.tab.x(u);
+                let mut k = ps.len();
+                while k > 0 {
+                    k = k - 1;
+                    stack.push(ps[k]);
+                }
+            } else if tag == types.TK_ARRAY {
+                stack.push(self.tab.a_of(u));
+            } else if tag == types.TK_ADT {
+                let r = inst.fields_in(&mut self.tab, &mut self.tq, u, &mut flds, &mut flos);
+                if r == inst.FL_MADE || r == inst.FL_UNKNOWN {
+                    let mut k = flds.len();
+                    while k > 0 {
+                        k = k - 1;
+                        let fv = flds.as_slice()[k];
+                        if r == inst.FL_UNKNOWN && (fv == layout.TALL || fv == NONE || fv == tc_rows.UNK) {
+                            ok = false;
+                        } else {
+                            stack.push(fv);
+                        }
+                    }
+                }
+            }
+            if b > best {
+                best = b;
+                v = u;
+            }
+        }
+        return (ok, v, best);
+    }
+
+    // Notes on node vu the widest vector of its own value type t. Stage0's `Need.join` keeps the
+    // first of the values in its order (every binding, then every expression, then chain steps,
+    // then `?` operands), which `walk_body_values` does not follow: two different vectors make the
+    // node `WIDE_MANY` (not decided).
+    fn note_wide(&mut self, vu: usize, t: u32) {
+        let cur = self.s_mono.fg_wty.as_slice()[vu];
+        if cur == WIDE_MANY { return; }
+        let (_, v, bits) = self.widest_held(t);
+        if cur == v { return; }
+        if cur != NONE {
+            self.s_mono.fg_wty.as_mut_slice()[vu] = WIDE_MANY;
+            return;
+        }
+        self.s_mono.fg_wty.as_mut_slice()[vu] = v;
+        self.s_mono.fg_wbits.as_mut_slice()[vu] = bits;
     }
 
     // Notes the request of node w by node parent at the request being made (`ev_tok`).
@@ -1142,6 +1357,7 @@ impl lw.Lower {
             let own = need_of(x, bits);
             self.s_mono.fg_own.as_mut_slice()[vu] = own;
             self.s_mono.fg_wide.as_mut_slice()[vu] = beyond_features(x, bits);
+            if beyond_features(x, bits) { self.note_wide(vu, t); }
             self.s_mono.fg_feats.as_mut_slice()[vu] = own;
             if !ok_w || t == NONE || t == ERR || t == tc_rows.UNK || (t as usize) >= self.tab.len() {
                 self.s_mono.fg_unk.as_mut_slice()[vu] = true;
@@ -1209,7 +1425,10 @@ impl lw.Lower {
                 unk = true;
             } else if bits_s > bits_t {
                 own = own | need_of(x, bits_s);
-                if beyond_features(x, bits_s) { self.s_mono.fg_wide.as_mut_slice()[vu] = true; }
+                if beyond_features(x, bits_s) {
+                    self.s_mono.fg_wide.as_mut_slice()[vu] = true;
+                    self.note_wide(vu, s);
+                }
             }
         }
         self.s_mono.fg_own.as_mut_slice()[vu] = own;

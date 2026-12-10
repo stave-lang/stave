@@ -49,6 +49,8 @@ struct FxRun {
     has_err: bool,
     rendered: vec.Vec<u8>,
     report: vec.Vec<u8>,
+    // why the report is refused (`effects_report.refusal`), empty when it is printed
+    why: string.String,
 }
 
 fn run_fx(main_src: &str) -> FxRun {
@@ -123,7 +125,8 @@ fn run_fx_with(main_src: &str, x86: bool, all: bool, json: bool) -> FxRun {
         let es = text.string_of(emsg.as_slice());
         debug.assert(false, f"run_pass status={status}: {es}".as_str());
     }
-    return FxRun.{ o: o, d: d, st: status, has_err: has_err, rendered: rendered, report: report };
+    let why = string.String.from_str(effects_report.refusal(&cg));
+    return FxRun.{ o: o, d: d, st: status, has_err: has_err, rendered: rendered, report: report, why: why };
 }
 
 fn count_code(d: &diag.Diags, code: u16) -> usize {
@@ -567,6 +570,25 @@ test fn report_lists_own_fns_with_their_effect_sets() {
     debug.assert(test_kit.has(u, "\"fn\":\"main.first\",\"effects\":[\"trap\"]}\n"), "JSON: one object per line");
     debug.assert(test_kit.has(u, "\"fn\":\"main.add_wrap\",\"effects\":[]}\n"), "JSON: an empty set is `[]`");
     debug.assert(test_kit.has(u, "\"fn\":\"main.depth\",\"effects\":[\"trap\",\"rec\"]}\n"), "JSON: effect names in the fixed order");
+}
+
+test fn report_over_a_user_generic_type_with_no_open_node() {
+    let lines = [
+        "struct Pair<T> { a: T, b: T }",
+        "fn sum(p: &Pair<u32>) -> u32 { return p.a +% p.b; }",
+        "fn count<T>(p: &Pair<T>) -> u32 { return 2u32; }",
+        "fn main() {",
+        "    let p = Pair::<u32>.{ a: 1u32, b: 2u32 };",
+        "    let s = sum(&p);",
+        "    let c = count(&p);",
+        "}",
+    ];
+    let r = run_fx_with(test_cg_scc.join_lines(&lines).as_str(), true, true, false);
+    debug.assert(r.st == effects_ir.ST_OK, "effects pass succeeds");
+    debug.assert(r.why.len() == 0, r.why.as_str());
+    let t = r.report.as_slice();
+    debug.assert(test_kit.has(t, ": main.sum: none\n"), "a fn over a generic type's instance is a row");
+    debug.assert(test_kit.has(t, ": main.count<u32>: none\n"), "a generic fn over it is one row per instance");
 }
 
 fn effects_args(xs: &[&str]) -> (Result<bool, string.String>, string.String, bool) {

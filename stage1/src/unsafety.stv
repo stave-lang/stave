@@ -119,12 +119,13 @@ pub fn args_at(tree: &ast.Ast, b: Body, lp: u32) -> u32 {
     return NONE;
 }
 
-// Adds flag bit to the bodies of decls ds.
+// Adds flag bit to the bodies of decls ds (`B_ERROR` with `B_RULE_ERR`).
 pub fn mark(tc: &mut tc_rows.Typeck, ds: &[u32], bit: u8) {
     for i in 0..ds.len() {
         let d = ds[i] as usize;
         let o = tc.fx.body.as_slice()[d];
-        tc.fx.body.as_mut_slice()[d] = if bit == tc_facts.B_ERROR_UNK then tc_facts.mark_unk(o) else o | bit;
+        let v = o | bit;
+        tc.fx.body.as_mut_slice()[d] = if bit == tc_facts.B_ERROR then v | tc_facts.B_RULE_ERR else v;
     }
 }
 

@@ -4,6 +4,7 @@
 // across bodies and rounds, the coercion at each site with its wanted type, binding modes and
 // or-pattern bindings, `for` loop kinds with their `next`, f-string holes (E0006 for one that
 // names no value), body flags, and the open checks (a method value with a param not bound).
+import consteval;
 import decls;
 import diag;
 import diag_tc;
@@ -30,6 +31,12 @@ const VEC: &str = "pub struct Vec<T: view> { p: *const T, n: usize }\n";
 
 // The program through the body checker, over the stand-in core and `std.string`.
 fn check(main_src: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck) {
+    return check_unsup(main_src, "");
+}
+
+// As `check`, the const of the main file named unsup (none for "") left without a value, as one
+// whose form the evaluator does not take.
+fn check_unsup(main_src: &str, unsup: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck) {
     let mut k = test_kit.kit();
     let m = k.package("main", false, true, false);
     let s = k.package("std", true, false, false);
@@ -40,6 +47,10 @@ fn check(main_src: &str) -> (test_kit.Out, sigs.Sigs, tc_rows.Typeck) {
     k.file(s, "vec", VEC);
     let o = k.run();
     let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    if mem.str_bytes(unsup).len() > 0 {
+        let c = decl_named(&o, decls.DK_CONST, unsup);
+        sg.cx.consts.state.as_mut_slice()[c as usize] = consteval.CV_UNSUP;
+    }
     let (_, order) = dump.sigs_order(&sg, &o.ds);
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
@@ -188,7 +199,7 @@ test fn vec_steps() {
     debug.assert(fx.fk.as_slice()[node(&o, "for x", 0, 0, k)] == tc_facts.FK_VEC_SEQ && fx.fk.as_slice()[node(&o, "for y", 0, 0, k)] == tc_facts.FK_VEC_SEQ_MUT, "`for` over `&Vec`, `&mut Vec`");
 }
 
-const SILENT: &str = "fn ends(c: bool) -> u32 {\n    if c {\n        return 1;\n    }\n}\nfn all(c: bool) -> u32 {\n    if c {\n        return 1;\n    } else {\n        return 2;\n    }\n}\nfn spin() -> u32 {\n    loop {}\n}\nfn arms(o: Option<u32>) -> u32 {\n    match o {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn left(x: u32) {\n    x;\n}\nfn far(x: u32) -> u32 { return x << 40; }\nfn near(x: u32) -> u32 { return x << (3); }\nfn alone() {\n    spawn {}\n}\nfn inside() {\n    scope {\n        spawn {}\n    }\n}\nfn rep() -> [Option<u32>; 2] { return [Option.None; 2]; }\nfn raw(p: *const u32) -> u32 { return *p; }\nfn raw_ok(p: *const u32) -> u32 { return unsafe(\"p is valid\") *p; }\nstruct S2 { v: u32 }\nfn gen<T: Copy>(x: T) -> T { return x; }\nfn bad_bound(s: S2) -> S2 { return gen(s); }\nfn ok_bound() -> u32 { return gen(1u32); }\n";
+const SILENT: &str = "fn ends(c: bool) -> u32 {\n    if c {\n        return 1;\n    }\n}\nfn all(c: bool) -> u32 {\n    if c {\n        return 1;\n    } else {\n        return 2;\n    }\n}\nfn spin() -> u32 {\n    loop {}\n}\nfn arms(o: Option<u32>) -> u32 {\n    match o {\n        Option.Some(v) => { return v; }\n        Option.None => { return 0; }\n    }\n}\nfn left(x: u32) {\n    x;\n}\nfn far(x: u32) -> u32 { return x << 40; }\nfn near(x: u32) -> u32 { return x << (3); }\nfn alone() {\n    spawn {}\n}\nfn inside() {\n    scope {\n        spawn {}\n    }\n}\nfn rep() -> [Option<u32>; 2] { return [Option.None; 2]; }\nfn raw(p: *const u32) -> u32 { return *p; }\nfn raw_ok(p: *const u32) -> u32 { return unsafe(\"p is valid\") *p; }\nstruct S2 { v: u32 }\nfn gen<T: Copy>(x: T) -> T { return x; }\nfn bad_bound(s: S2) -> S2 { return gen(s); }\nfn ok_bound() -> u32 { return gen(1u32); }\nfn lanes(a: f32x4, b: f32x4) -> f32x4 { return a + b; }\nfn lt_all(a: i32x4, b: i32x4) -> mask32x4 { return a < b; }\nstatic N: u32 = 3;\nstatic mut M: u32 = 0;\nfn reads() -> u32 { return N; }\nfn reads_mut() -> u32 { return unsafe(\"one thread\") M; }\nfn al(s: &[f32]) -> f32x4 { return f32x4.load_aligned(s, 0); }\nfn clause(x: u32) -> u32 requires(x > 0) ensures(result >= x) { return x; }\nfn wide() needs(avx2) {}\nfn calls_wide() { wide(); }\ntest fn gen_in(x: u32) requires(x < 8) {}\nfn fty(g: fn() needs(avx2)) {\n    let h: fn() needs(avx2) = g;\n}\nfn fty_bad(g: fn()) {\n    let h: fn() needs(nosuch) = g;\n}\n";
 
 const AMBIGUOUS_STEP: &str = "trait K1 {\n    fn k(self) -> u32;\n}\ntrait K2 {\n    fn k(self) -> u32;\n}\nimpl K1 for u32 {\n    fn k(self) -> u32 { return 1; }\n}\nimpl K2 for u32 {\n    fn k(self) -> u32 { return 2; }\n}\nfn one(x: u32) -> u32 {\n    return match x { u32.k => 0, _ => 1 };\n}\nfn two(x: u32) -> u32 {\n    return match x { u32.nope => 0, _ => 1 };\n}\nfn main() {}\n";
 
@@ -222,11 +233,17 @@ test fn silent_forms() {
     debug.assert(fx.body.as_slice()[far] == tc_facts.B_CHECKED | tc_facts.B_ERROR, "a shift by too much: the checker's E0205");
     let left = item(&o, "left") as usize;
     debug.assert(fx.body.as_slice()[left] == tc_facts.B_CHECKED | tc_facts.B_ERROR, "a discarded value: the checker's E0210");
+    let al = item(&o, "al") as usize;
+    debug.assert(fx.body.as_slice()[al] == tc_facts.B_CHECKED | tc_facts.B_ERROR, "an aligned load of an unaligned slice: the checker's E0606");
     let rep = item(&o, "rep") as usize;
     debug.assert(fx.body.as_slice()[rep] == tc_facts.B_CHECKED | tc_facts.B_ERROR, "a repeat of a value that is not Copy: the checker's E0418");
     // (`raw`: an unsafe operation is `unsafety`'s, after the checker; `alone`: a `spawn` without
-    // `scope` is `spawn_scope`'s)
-    let clean = ["all", "spin", "arms", "near", "alone", "inside", "raw", "raw_ok", "ok_bound"];
+    // `scope` is `spawn_scope`'s; `lanes`, `lt_all`: the SIMD rules are the checker's and the gates'
+    // after it; `reads`, `reads_mut`: a static's type is its signature's, a `static mut`'s use is
+    // `unsafety`'s; `clause`: E0211 is `clauses`'; `calls_wide`: E0704 is `callrules`';
+    // `gen_in`: E0214 is `testgen`'; `fty`: a known feature name; `fty_bad`: an unknown one is
+    // `body_marks`')
+    let clean = ["all", "spin", "arms", "near", "alone", "inside", "raw", "raw_ok", "ok_bound", "lanes", "lt_all", "reads", "reads_mut", "clause", "calls_wide", "gen_in", "fty", "fty_bad"];
     for i in 0..clean.len() {
         let d = item(&o, clean[i]) as usize;
         debug.assert(fx.body.as_slice()[d] == tc_facts.B_CHECKED, "every path ends, a small shift, a spawn in a scope: no flag");
@@ -420,6 +437,22 @@ test fn fstring_hole_step_absent_is_e0208() {
     debug.assert(test_kit.has(ms.as_slice(), "no method or field `nofield` on type `S`\n"), "a struct");
 }
 
+const HOLE_PARAMS: &str = "import std.string;\nstruct W {\n    v: u32,\n}\nfn bare<T>(x: T, w: &W) {\n    let a = f\"{x} {w.v}\";\n}\nfn shown<T: Display>(x: &T) {\n    let b = f\"{x}\";\n}\n";
+
+// A hole whose value is a generic param without `Display` (through references too) is E0901
+// naming `fmt` over the hole's names, the param's name as related span; with the bound it holds.
+test fn fstring_hole_param_without_display_is_e0901() {
+    let (o, sg, tc) = check(HOLE_PARAMS);
+    let mut d = diag.Diags.new();
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 901, "one E0901, none where the bound holds");
+    debug.assert(d.start.as_slice()[0] == o.at(0, "x} {w.v}", 0) && d.size.as_slice()[0] == 1, "over the hole's name");
+    debug.assert(d.rel_start.as_slice()[d.rel_hi.as_slice()[0] as usize - 1] == o.at(0, "T>(x: T, w", 0), "the param's name as related span");
+    let mut ms = vec.Vec::<u8>.new();
+    d.message(0, &mut ms);
+    debug.assert(ms.as_slice().eq(mem.str_bytes("`fmt` is not provided by the bounds of `T`")), "stage0's message");
+}
+
 const PATS: &str = "enum Sh { A(u32), B(u32), C }\nfn m(s: Sh, r: &Sh) -> u32 {\n    let (a, mut b) = (1u32, 2u32);\n    match s {\n        Sh.A(x) | Sh.B(x) => { b = x; }\n        Sh.C => {}\n    }\n    match r {\n        Sh.A(y) => { return *y; }\n        _ => {}\n    }\n    return a + b;\n}\n";
 
 test fn modes_and_alternatives() {
@@ -537,4 +570,46 @@ test fn assoc_value_unbound_is_open() {
     debug.assert(tc.fx.any_open(tc.last_pass.as_slice()), "an own param not bound: open, next to another error");
     let (_, _, tb) = check("struct S {\n    n: u32,\n}\nimpl S {\n    pub fn h<T>(x: T) -> T {\n        return x;\n    }\n}\nfn f() {\n    let c: fn(u32) -> u32 = S.h::<u32>;\n    let z: u32 = true;\n}\nfn main() {}\n");
     debug.assert(!tb.fx.any_open(tb.last_pass.as_slice()), "bound by its written arguments: decided");
+}
+
+// A post-check `silent_scan` mark leaves target rows complete (no `B_ROWS_UNK`), while an
+// undecided `for` loop marks `B_ROWS_UNK`.
+test fn silent_rows_bit() {
+    let (o, _, tc) = check("const K: u32 = 1;\nfn lp<T>(x: T) { for v in x {} }\nfn main() {}\n");
+    let kc = tc.fx.body.as_slice()[decl_named(&o, decls.DK_CONST, "K") as usize];
+    debug.assert(kc & tc_facts.B_ERROR_UNK != 0 && kc & tc_facts.B_ROWS_UNK == 0, "initializer sets B_ERROR_UNK without B_ROWS_UNK");
+    let lp = tc.fx.body.as_slice()[item(&o, "lp") as usize];
+    debug.assert(lp & tc_facts.B_ERROR_UNK != 0 && lp & tc_facts.B_ROWS_UNK != 0, "undecided for loop sets B_ROWS_UNK");
+}
+
+const SHIFT_BY_CONST: &str = "const K: u32 = 40;\nfn f(x: u32) -> u32 {\n    return x << K;\n}\nfn main() {}\n";
+
+// A shift whose amount names a const this stage has no value of: stage0's E0205 reads the value,
+// so the body's error state is unknown and the check is open (`O_SHIFT`), with no row; with the
+// value, the checker's E0205 decides it.
+test fn shift_by_const_without_value_is_open() {
+    let (o, sg, tc) = check_unsup(SHIFT_BY_CONST, "K");
+    let mut d = diag.Diags.new();
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    let f = item(&o, "f") as usize;
+    debug.assert(d.len() == 0 && tc.fx.open_reasons(tc.last_pass.as_slice()) == tc_facts.O_SHIFT, "no value: open, no row");
+    debug.assert(tc.fx.body.as_slice()[f] & tc_facts.B_ERROR_UNK != 0, "no value: error state unknown");
+    let (o2, sg2, tc2) = check(SHIFT_BY_CONST);
+    let mut d2 = diag.Diags.new();
+    diag_tc.typeck_diags(&mut d2, &tc2, &sg2, &o2.ds, &o2.md, &o2.nm, &o2.lx, &o2.set, &o2.toks, &o2.tree);
+    debug.assert(d2.len() == 1 && d2.code.as_slice()[0] == 205 && tc2.fx.open_reasons(tc2.last_pass.as_slice()) == 0, "with the value: E0205, decided");
+}
+
+// Rule marks (const_ends, name_errors) set B_RULE_ERR alongside B_ERROR; a body whose error
+// flag comes only from its nodes or dg keeps B_RULE_ERR clear.
+test fn rule_err_flags() {
+    let (o, _, mut tc) = check("const BAD_SH: u32 = 1 << (20 + 20);\nfn node_err() -> u32 {\n    return true;\n}\nfn miss() {\n    let _ = unknown_sym;\n}\nfn main() {}\n");
+    tc.fx.name_errors(&o.rows, &o.ds, &o.toks, &o.tree);
+    let c = decl_named(&o, decls.DK_CONST, "BAD_SH") as usize;
+    let n = decl_named(&o, decls.DK_FN, "node_err") as usize;
+    let m = decl_named(&o, decls.DK_FN, "miss") as usize;
+    let both = tc_facts.B_ERROR | tc_facts.B_RULE_ERR;
+    debug.assert(tc.fx.body.as_slice()[c] & both == both, "const_ends sets B_RULE_ERR");
+    debug.assert(tc.fx.body.as_slice()[n] & both == tc_facts.B_ERROR, "node error leaves B_RULE_ERR clear");
+    debug.assert(tc.fx.body.as_slice()[m] & both == both, "name_errors sets B_RULE_ERR");
 }
