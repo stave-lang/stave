@@ -91,9 +91,9 @@ test fn scalar_vector_fat_and_aggregate_classification() {
     debug.assert(match abi.Sc.F32.fp() { asm.Fp.S => true, _ => false }, "f32 -> Fp.S");
     debug.assert(match abi.Sc.F64.fp() { asm.Fp.D => true, _ => false }, "f64 -> Fp.D");
 
-    debug.assert(tys.as_slice()[17].eq(abi.Ty.Mem.{ size: 0, align: 1 }), "unit tuple 0 size align 1");
-    debug.assert(tys.as_slice()[18].eq(abi.Ty.Mem.{ size: 8, align: 4 }), "i8+i32 tuple size 8 align 4");
-    debug.assert(tys.as_slice()[19].eq(abi.Ty.Mem.{ size: 5, align: 1 }), "[u8; 5] size 5 align 1");
+    debug.assert(tys.as_slice()[17].eq(abi.Ty.Mem.{ size: 0, al: 1 }), "unit tuple 0 size align 1");
+    debug.assert(tys.as_slice()[18].eq(abi.Ty.Mem.{ size: 8, al: 4 }), "i8+i32 tuple size 8 align 4");
+    debug.assert(tys.as_slice()[19].eq(abi.Ty.Mem.{ size: 5, al: 1 }), "[u8; 5] size 5 align 1");
 
     let v16 = abi.VTy.{ size: 16, lane: abi.LANE_B, kind: abi.LaneKind.Int.{ signed: false } };
     let v8 = abi.VTy.{ size: 8, lane: abi.LANE_B, kind: abi.LaneKind.Int.{ signed: false } };
@@ -193,8 +193,8 @@ test fn aapcs64_parameter_registers_stack_and_spill() {
         abi.Ty.Sc(abi.Sc.u32_t()),
         abi.Ty.Sc(abi.Sc.F16),
         abi.Ty.Sc(abi.Sc.BF16),
-        abi.Ty.Mem.{ size: 0, align: 1 },
-        abi.Ty.Mem.{ size: 24, align: 8 },
+        abi.Ty.Mem.{ size: 0, al: 1 },
+        abi.Ty.Mem.{ size: 24, al: 8 },
         abi.Ty.Fat,
         abi.Ty.Fat,
         abi.Ty.Sc(abi.Sc.Bool),
@@ -266,8 +266,8 @@ test fn aapcs64_return_classes() {
     let v16 = abi.VTy.{ size: 16, lane: abi.LANE_B, kind: abi.LaneKind.Mask };
     debug.assert(abi.ret(Option.Some(abi.Ty.Vec(v8))).eq(abi.Ret.Q0), "64-bit vec in q0/v0");
     debug.assert(abi.ret(Option.Some(abi.Ty.Vec(v16))).eq(abi.Ret.Q0), "128-bit mask in q0/v0");
-    debug.assert(abi.ret(Option.Some(abi.Ty.Mem.{ size: 12, align: 4 })).eq(abi.Ret.Indirect), "aggregate via x8");
-    debug.assert(abi.ret(Option.Some(abi.Ty.Mem.{ size: 0, align: 1 })).eq(abi.Ret.Indirect), "zero-size agg via x8");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Mem.{ size: 12, al: 4 })).eq(abi.Ret.Indirect), "aggregate via x8");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Mem.{ size: 0, al: 1 })).eq(abi.Ret.Indirect), "zero-size agg via x8");
 
     let m = load_ir(&[
         "stave.ir 4 \"aarch64-linux\" debug checked",
