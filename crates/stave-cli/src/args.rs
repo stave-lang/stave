@@ -115,6 +115,7 @@ impl IrVerb {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DaemonCmd {
+    Start,
     Status,
     Stop,
     Evict,
@@ -195,6 +196,7 @@ pub struct Args {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Parsed {
     Help,
+    DaemonHelp,
     Version,
     Args(Box<Args>),
 }
@@ -307,12 +309,12 @@ fn allowed(cmd: Cmd, flag: &str) -> bool {
         Cmd::Fmt => flag == "--check",
         Cmd::Lowering => matches!(flag, "--target" | "--op" | "--compiler"),
         Cmd::Explain => matches!(flag, "--json" | "--compiler"),
-        Cmd::Daemon => false,
+        Cmd::Daemon => flag == "--compiler",
         Cmd::Ir => matches!(flag, "--release" | "--target" | "-o"),
     }
 }
 
-fn takes_value(flag: &str) -> bool {
+pub(crate) fn takes_value(flag: &str) -> bool {
     matches!(
         flag,
         "--target"
@@ -334,7 +336,7 @@ fn takes_value(flag: &str) -> bool {
     )
 }
 
-const KNOWN_FLAGS: [&str; 27] = [
+pub(crate) const KNOWN_FLAGS: [&str; 27] = [
     "--release",
     "--target",
     "--features",
@@ -432,7 +434,7 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
             break;
         }
         if arg == "-h" || arg == "--help" {
-            return Ok(Parsed::Help);
+            return Ok(if cmd == Cmd::Daemon { Parsed::DaemonHelp } else { Parsed::Help });
         }
         if !arg.starts_with('-') || arg == "-" {
             positional.push(arg.to_string());
@@ -548,14 +550,20 @@ pub fn parse(argv: &[String]) -> Result<Parsed, UsageError> {
             code = Some(c);
         }
         Cmd::Daemon => {
-            let Some(sub) = pos.next() else { return err("`stave daemon` needs status, stop, or evict") };
+            let Some(sub) = pos.next() else {
+                return err("`stave daemon` needs start, status, stop, or evict");
+            };
             let d = match sub.as_str() {
+                "start" => DaemonCmd::Start,
                 "status" => DaemonCmd::Status,
                 "stop" => DaemonCmd::Stop,
                 "evict" => DaemonCmd::Evict,
-                _ => return err(format!("`stave daemon` takes status, stop, or evict, not `{sub}`")),
+                _ => return err(format!("`stave daemon` takes start, status, stop, or evict, not `{sub}`")),
             };
-            if d == DaemonCmd::Evict {
+            if d != DaemonCmd::Start && compiler.is_some() {
+                return err(format!("`stave daemon {sub}` does not take --compiler"));
+            }
+            if matches!(d, DaemonCmd::Start | DaemonCmd::Evict) {
                 pkg_dir = pos.next().map(PathBuf::from);
             }
             daemon = Some(d);
@@ -745,6 +753,7 @@ mod tests {
         assert_eq!(p("--help"), Ok(Parsed::Help));
         assert_eq!(p("help"), Ok(Parsed::Help));
         assert_eq!(p("build --help"), Ok(Parsed::Help));
+        assert_eq!(p("daemon --help"), Ok(Parsed::DaemonHelp));
         assert_eq!(p("--version"), Ok(Parsed::Version));
     }
 
@@ -802,6 +811,12 @@ mod tests {
         assert_eq!(args("explain E0201").code.as_deref(), Some("E0201"));
         assert!(args("explain E0201 --json").json && !args("explain E0201").json);
         assert_eq!(args("daemon status").daemon, Some(DaemonCmd::Status));
+        assert_eq!(args("daemon start").daemon, Some(DaemonCmd::Start));
+        let a = args("daemon start pkg --compiler gpu");
+        assert_eq!(
+            (a.daemon, a.pkg_dir, a.compiler),
+            (Some(DaemonCmd::Start), Some(PathBuf::from("pkg")), CompilerChoice::Gpu)
+        );
         let a = args("daemon evict pkg");
         assert_eq!((a.daemon, a.pkg_dir), (Some(DaemonCmd::Evict), Some(PathBuf::from("pkg"))));
         assert_eq!(args("build --target gpu-sm86 --alloc-check").target.triple, Triple::GpuSm86);
@@ -909,6 +924,7 @@ mod tests {
         assert!(usage("daemon restart").contains("status, stop, or evict"));
         assert!(usage("daemon status pkg").contains("unexpected argument"));
         assert!(usage("daemon status --json").contains("does not take"));
+        assert!(usage("daemon status --compiler gpu").contains("does not take --compiler"));
         // `stave run` of a foreign target parses; running it is E1001 (stave_cli::run).
         let foreign = if cfg!(target_arch = "x86_64") { "aarch64-linux" } else { "x86_64-linux" };
         assert_eq!(args(&format!("run --target {foreign}")).cmd, Cmd::Run);

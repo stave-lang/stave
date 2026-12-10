@@ -44,6 +44,9 @@
 //! change); `STAVE_PROFILE` prints the step profile of a compile on stderr (`stave_driver::prof`).
 
 pub mod args;
+pub mod daemon_client;
+pub mod daemon_cmd;
+pub mod daemon_proto;
 pub mod dup;
 pub mod effects_report;
 pub mod explain;
@@ -60,7 +63,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use args::{Args, Cmd, DaemonCmd, DiagFormat, IrVerb, Parsed, USAGE};
+use args::{Args, Cmd, DiagFormat, IrVerb, Parsed, USAGE};
 use stave_driver::build::Failure;
 use stave_driver::conformance::{self, Config, stage0};
 use stave_driver::dump::{self, DumpError, DumpStage};
@@ -96,6 +99,10 @@ pub fn run(argv: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
         Ok(Parsed::Help) => {
             let _ = out.write_all(USAGE.as_bytes());
+            EXIT_OK
+        }
+        Ok(Parsed::DaemonHelp) => {
+            let _ = out.write_all(daemon_cmd::DAEMON_USAGE.as_bytes());
             EXIT_OK
         }
         Ok(Parsed::Version) => {
@@ -156,17 +163,8 @@ fn dispatch(a: &Args, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         };
     }
     match (a.cmd, a.daemon) {
-        // No stage1 daemon exists yet, so none is running.
-        (Cmd::Daemon, Some(DaemonCmd::Status)) => {
-            let _ = writeln!(out, "daemon: not running");
-            EXIT_OK
-        }
-        // contracts/cli.md: `daemon stop` with no daemon running prints the status and succeeds.
-        (Cmd::Daemon, Some(DaemonCmd::Stop)) => {
-            let _ = writeln!(out, "daemon: not running");
-            EXIT_OK
-        }
-        (Cmd::Daemon, _) => not_implemented("daemon evict", "needs the stage1 daemon", err),
+        (Cmd::Daemon, Some(d)) => daemon_cmd::run_from_args(a, d, out, err),
+        (Cmd::Daemon, None) => not_implemented("daemon", "missing subcommand", err),
         (Cmd::UnsafeReport, _) => unsafe_report::run(a, out, err),
         (Cmd::Effects, _) => effects_report::run(a, out, err),
         (Cmd::Loops, _) => loops_report::run(a, out, err),
