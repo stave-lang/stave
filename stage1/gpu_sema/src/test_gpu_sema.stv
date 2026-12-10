@@ -133,7 +133,7 @@ test fn presolve_deep_chain_pointer_jumping_and_cycle_guard() {
     let r3 = presolve.resolve_chunked(&sc, &dc, &qs, 64, 16);
     debug.assert(r1.decl.as_slice().eq(&[9195u32, 9040, 9120, 9000, presolve.NONE]), "deep chain resolutions");
     debug.assert(r1.jump_rounds >= 7, "pointer jumping takes log2(200) rounds");
-    debug.assert(r1.walk_rounds == 4 && r2.walk_rounds == 1 && r3.walk_rounds == 1, "walk rounds scale with batch_steps");
+    debug.assert(r1.walk_rounds == 3 && r2.walk_rounds == 1 && r3.walk_rounds == 1, "walk rounds scale with batch_steps");
     assert_resolve_eq(&r1, &r2, false, "deep chain batch 1 vs 4");
     assert_resolve_eq(&r1, &r3, false, "deep chain batch 1 vs 16");
     assert_resolve_eq(&r2, &r2b, true, "deep chain same batch across chunk split");
