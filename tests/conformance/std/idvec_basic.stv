@@ -1,0 +1,197 @@
+//~ STDOUT idvec_basic.stdout
+// `std.idx.IdVec<K, V>`: construction, capacity/reserve/try_reserve, push/try_push/pop,
+// get/get_mut (valid, out-of-bounds, and NONE), at/at_mut, as_slice/as_mut_slice,
+// truncate/clear, Drop counts across operations, non-Copy Strings, views, zero-sized V,
+// capacity overflow errors, and Send/Sync independence from K.
+import std.atomic;
+import std.debug;
+import std.idx;
+import std.io;
+import std.mem;
+import std.string;
+
+static DROPS: atomic.U64 = atomic.U64.new(0);
+
+struct Key {}
+
+struct NonSendKey {
+    p: *mut u8,
+}
+
+struct Empty {}
+
+struct Loud {
+    pub id: u32,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1);
+    }
+}
+
+fn drops() -> u64 {
+    return DROPS.load();
+}
+
+const HUGE: usize = 0x4000_0000_0000_0000;
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+fn test_basic_and_overflow() {
+    let mut v = idx.IdVec::<Key, i32>.new();
+    let e0 = v.is_empty();
+    let l0 = v.len();
+    let c0 = v.capacity();
+    let a = v.push(10);
+    let b = v.try_push(20).unwrap();
+    let c = v.push(30);
+    let e1 = v.is_empty();
+    let l1 = v.len();
+    let a0 = a.index();
+    let b0 = b.index();
+    let c0_i = c.index();
+    let v_a = *v.at(a);
+    *v.at_mut(b) = 25;
+    let v_b = *v.get(b).unwrap();
+    match v.get_mut(c) {
+        Option.Some(r) => { *r = *r + 5; }
+        Option.None => {}
+    }
+    let v_c = *v.at(c);
+
+    let oob_id = idx.Id::<Key>.new(3);
+    let far_id = idx.Id::<Key>.new(100);
+    let none_id = idx.Id::<Key>.none();
+    let g_oob = v.get(oob_id).is_none();
+    let g_far = v.get(far_id).is_none();
+    let g_none = v.get(none_id).is_none();
+    let gm_oob = v.get_mut(oob_id).is_none();
+    let gm_none = v.get_mut(none_id).is_none();
+
+    let s = v.as_slice();
+    let sum_s = s[0] + s[1] + s[2];
+    let ms = v.as_mut_slice();
+    ms[0] = 11;
+    let v_a2 = *v.at(a);
+
+    let r_ok = v.try_reserve(32).is_ok();
+    let cap_ok = v.capacity() >= 35;
+    let r_max = v.try_reserve(USIZE_MAX).is_err();
+    let orig_ok = debug.err_trace().origin().is_some();
+    let r_huge = v.try_reserve(HUGE).is_err();
+    let same_len = v.len() == 3 && *v.at(a) == 11 && *v.at(b) == 25 && *v.at(c) == 35;
+
+    let p1 = v.pop().unwrap();
+    let p2 = v.pop().unwrap();
+    let p3 = v.pop().unwrap();
+    let p4 = v.pop().is_none();
+    let e2 = v.is_empty();
+
+    let w = idx.IdVec::<Key, u32>.with_capacity(8);
+    let wc = w.capacity() >= 8 && w.is_empty();
+    let tw_ok = idx.IdVec::<Key, u32>.try_with_capacity(4).is_ok();
+    let tw_max = idx.IdVec::<Key, u32>.try_with_capacity(USIZE_MAX).is_err();
+    let tw_huge = idx.IdVec::<Key, u32>.try_with_capacity(HUGE).is_err();
+
+    io.print(f"basic {e0} {l0} {c0} {e1} {l1} ids {a0} {b0} {c0_i} vals {v_a} {v_b} {v_c} {sum_s} {v_a2}\n");
+    io.print(f"bounds {g_oob} {g_far} {g_none} {gm_oob} {gm_none}\n");
+    io.print(f"reserve {r_ok} {cap_ok} {r_max} {orig_ok} {r_huge} {same_len}\n");
+    io.print(f"pop {p1} {p2} {p3} {p4} {e2} cap {wc} {tw_ok} {tw_max} {tw_huge}\n");
+}
+
+fn test_drops_and_strings() {
+    let base = drops();
+    {
+        let mut lv = idx.IdVec::<Key, Loud>.new();
+        let i0 = lv.push(Loud.{ id: 1 });
+        let _ = lv.push(Loud.{ id: 2 });
+        let _ = lv.push(Loud.{ id: 3 });
+        let _ = lv.push(Loud.{ id: 4 });
+        let _ = lv.push(Loud.{ id: 5 });
+
+        *lv.at_mut(i0) = Loud.{ id: 10 };
+        let d_overwrite = drops() - base;
+
+        let popped = lv.pop().unwrap();
+        let pid = popped.id;
+        let d_before_drop = drops() - base;
+        mem.drop(popped);
+        let d_pop = drops() - base;
+
+        lv.truncate(9);
+        lv.truncate(2);
+        let d_trunc = drops() - base;
+
+        lv.clear();
+        let d_clear = drops() - base;
+        let cl = lv.is_empty();
+
+        let _ = lv.push(Loud.{ id: 7 });
+        let _ = lv.push(Loud.{ id: 8 });
+        io.print(f"drops {d_overwrite} {pid} {d_before_drop} {d_pop} {d_trunc} {d_clear} {cl}\n");
+    }
+    let d_scope = drops() - base;
+
+    let mut sv = idx.IdVec::<Key, string.String>.new();
+    let s0 = sv.push(string.String.from_str("alpha"));
+    let s1 = sv.try_push(string.String.from_str("beta")).unwrap();
+    let s2 = sv.push(string.String.from_str("gamma"));
+    sv.at_mut(s1).push_str("!");
+    let a = sv.at(s0).as_str();
+    let b = sv.at(s1).as_str();
+    let c = sv.at(s2).as_str();
+    io.print(f"strings {a} {b} {c}");
+    let last = sv.pop().unwrap();
+    let ls = last.as_str();
+    io.print(f" {ls}");
+    sv.truncate(1);
+    let rem = sv.len();
+    let s0v = sv.at(s0).as_str();
+    io.print(f" {rem} {s0v} scope {d_scope}\n");
+}
+
+fn test_views_zst_and_threads() {
+    let a = string.String.from_str("one");
+    let b = string.String.from_str("two");
+    let mut vv = idx.IdVec::<Key, &str>.new();
+    let i0 = vv.push(a.as_str());
+    let i1 = vv.try_push(b.as_str()).unwrap();
+    let g0 = *vv.at(i0);
+    let g1 = *vv.get(i1).unwrap();
+    let popped = vv.pop().unwrap();
+
+    let mut zv = idx.IdVec::<Key, Empty>.new();
+    let z0 = zv.push(Empty.{});
+    let z1 = zv.try_push(Empty.{}).unwrap();
+    let zlen = zv.len();
+
+    let mut tv = idx.IdVec::<NonSendKey, u32>.new();
+    let k0 = tv.push(100);
+    let k1 = tv.push(250);
+    let mut got0: u32 = 0;
+    let mut got1: u32 = 0;
+    scope {
+        spawn { got0 = *tv.at(k0); }
+        spawn { got1 = *tv.at(k1); }
+    }
+    let mut slot: Option<idx.IdVec<NonSendKey, u32>> = Option.Some(tv);
+    let mut moved_sum: u32 = 0;
+    scope {
+        spawn {
+            let mut local = mem.replace(&mut slot, Option.None).unwrap();
+            let k2 = local.push(50);
+            moved_sum = *local.at(k0) + *local.at(k1) + *local.at(k2);
+        }
+    }
+
+    let z0i = z0.index();
+    let z1i = z1.index();
+    io.print(f"views {g0} {g1} {popped} zst {z0i} {z1i} {zlen} sync {got0} {got1} send {moved_sum}\n");
+}
+
+fn main() -> i32 {
+    test_basic_and_overflow();
+    test_drops_and_strings();
+    test_views_zst_and_threads();
+    return 0;
+}

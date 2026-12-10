@@ -1,0 +1,236 @@
+//~ STDOUT map_drops.stdout
+// Non-Copy Drop counts for HashMap and BTreeMap on overwrite, rehash/split/merge, remove,
+// clear, and scope-end Drop; plus try_* OOM paths leaving maps and keys/values untouched.
+
+import std.atomic;
+import std.cmp;
+import std.debug;
+import std.hash;
+import std.io;
+import std.map;
+import std.mem;
+import std.vec;
+
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+const HUGE: usize = 0x4000_0000_0000_0000;
+
+static KEY_DROPS: atomic.U64 = atomic.U64.new(0);
+static VAL_DROPS: atomic.U64 = atomic.U64.new(0);
+
+struct DropKey {
+    pub id: u32,
+    pub rev: u32,
+}
+
+impl cmp.Eq for DropKey {
+    fn eq(&self, other: &Self) -> bool {
+        return self.id == other.id;
+    }
+}
+
+impl cmp.Ord for DropKey {
+    fn cmp(&self, other: &Self) -> cmp.Ordering {
+        return self.id.cmp(&other.id);
+    }
+}
+
+impl hash.Hash for DropKey {
+    fn hash(&self, h: &mut hash.Hasher) {
+        h.write_u32(self.id);
+    }
+}
+
+impl Drop for DropKey {
+    fn drop(&mut self) {
+        let _ = KEY_DROPS.fetch_add(1);
+    }
+}
+
+struct DropVal {
+    pub code: u32,
+}
+
+impl Drop for DropVal {
+    fn drop(&mut self) {
+        let _ = VAL_DROPS.fetch_add(1);
+    }
+}
+
+fn kd() -> u64 { return KEY_DROPS.load(); }
+fn vd() -> u64 { return VAL_DROPS.load(); }
+
+fn test_hash_drops() {
+    let k0 = kd();
+    let v0 = vd();
+    {
+        let mut hm = map.HashMap::<DropKey, DropVal>.new();
+        // 30 inserts force multiple rehashes (8 -> 16 -> 32 -> 64): zero drops during growth.
+        for i in 0u32..30 {
+            let prev = hm.insert(DropKey.{ id: i, rev: 1 }, DropVal.{ code: i * 10 });
+            debug.assert(prev.is_none(), "fresh hash insert");
+        }
+        debug.assert(kd() == k0 && vd() == v0, "no drops on rehash");
+
+        // Overwrite key 5: new key dropped immediately, old key (gen 1) kept, old val returned.
+        let old = hm.insert(DropKey.{ id: 5, rev: 2 }, DropVal.{ code: 555 });
+        debug.assert(kd() == k0 + 1 && vd() == v0, "overwrite drops incoming key only");
+        let ov = old.unwrap();
+        debug.assert(ov.code == 50, "old value returned");
+        mem.drop(ov);
+        debug.assert(vd() == v0 + 1, "caller drops returned old value");
+
+        // Remove missing key: probe key dropped by caller, 0 map drops.
+        let miss_probe = DropKey.{ id: 999, rev: 0 };
+        debug.assert(hm.remove(&miss_probe).is_none(), "missing remove");
+        mem.drop(miss_probe);
+        debug.assert(kd() == k0 + 2 && vd() == v0 + 1, "miss probe only");
+
+        // Remove existing key 5: stored key (gen 1) dropped, returned val dropped by caller.
+        let hit_probe = DropKey.{ id: 5, rev: 0 };
+        let removed = hm.remove(&hit_probe).unwrap();
+        debug.assert(removed.code == 555, "removed updated val");
+        debug.assert(kd() == k0 + 3 && vd() == v0 + 1, "stored key dropped on remove");
+        mem.drop(removed);
+        mem.drop(hit_probe);
+        debug.assert(kd() == k0 + 4 && vd() == v0 + 2, "caller dropped val and probe");
+
+        // try_insert fresh and overwrite.
+        match hm.try_insert(DropKey.{ id: 5, rev: 3 }, DropVal.{ code: 505 }) {
+            Result.Ok(prev) => { debug.assert(prev.is_none(), "try_insert fresh"); }
+            Result.Err((dk, dv)) => {
+                mem.drop(dk);
+                mem.drop(dv);
+                debug.assert(false, "unexpected OOM");
+            }
+        }
+        match hm.try_insert(DropKey.{ id: 5, rev: 4 }, DropVal.{ code: 506 }) {
+            Result.Ok(prev) => {
+                let pv = prev.unwrap();
+                debug.assert(pv.code == 505, "try_insert overwrite");
+                mem.drop(pv);
+            }
+            Result.Err((dk, dv)) => {
+                mem.drop(dk);
+                mem.drop(dv);
+                debug.assert(false, "unexpected OOM");
+            }
+        }
+        // Extra drops: +1 incoming key (gen 4), +1 returned pv.
+        debug.assert(kd() == k0 + 5 && vd() == v0 + 3, "after try_insert");
+
+        // Clear drops all 30 live keys and 30 live values.
+        hm.clear();
+        debug.assert(hm.is_empty(), "hash cleared");
+        debug.assert(kd() == k0 + 35 && vd() == v0 + 33, "clear drops all 30 pairs");
+
+        // Reinsert 4 items, then let scope Drop clean them up.
+        for i in 0u32..4 {
+            let _ = hm.insert(DropKey.{ id: i, rev: 9 }, DropVal.{ code: i });
+        }
+    }
+    debug.assert(kd() == k0 + 39 && vd() == v0 + 37, "scope Drop drops remaining 4 pairs");
+    io.print("hash drops ok\n");
+}
+
+fn test_btree_drops() {
+    let k0 = kd();
+    let v0 = vd();
+    {
+        let mut bm = map.BTreeMap::<DropKey, DropVal>.new();
+        // 80 inserts force multi-level splits without dropping.
+        for i in 0u32..80 {
+            let k = (i * 29 + 7) % 80;
+            debug.assert(bm.insert(DropKey.{ id: k, rev: 1 }, DropVal.{ code: k * 2 }).is_none(), "btree fresh");
+        }
+        debug.assert(kd() == k0 && vd() == v0, "no drops on btree splits");
+
+        // Overwrite key 20 via insert.
+        let ov = bm.insert(DropKey.{ id: 20, rev: 2 }, DropVal.{ code: 2020 }).unwrap();
+        debug.assert(ov.code == 40 && kd() == k0 + 1 && vd() == v0, "btree overwrite");
+        mem.drop(ov);
+        debug.assert(vd() == v0 + 1, "btree overwrite val dropped");
+
+        // Overwrite via try_insert + fresh try_insert.
+        match bm.try_insert(DropKey.{ id: 20, rev: 3 }, DropVal.{ code: 2021 }) {
+            Result.Ok(p) => {
+                let v = p.unwrap();
+                debug.assert(v.code == 2020, "btree try_insert overwrite");
+                mem.drop(v);
+            }
+            Result.Err((dk, dv)) => {
+                mem.drop(dk);
+                mem.drop(dv);
+                debug.assert(false, "unexpected OOM");
+            }
+        }
+        match bm.try_insert(DropKey.{ id: 100, rev: 1 }, DropVal.{ code: 200 }) {
+            Result.Ok(p) => { debug.assert(p.is_none(), "btree try_insert fresh"); }
+            Result.Err((dk, dv)) => {
+                mem.drop(dk);
+                mem.drop(dv);
+                debug.assert(false, "unexpected OOM");
+            }
+        }
+        debug.assert(kd() == k0 + 2 && vd() == v0 + 2, "after btree try_insert");
+
+        // Remove 50 keys (forces predecessor swaps, borrows, and merges): no extra drops.
+        for i in 0u32..50 {
+            let probe = DropKey.{ id: i, rev: 0 };
+            let got = bm.remove(&probe).unwrap();
+            mem.drop(got);
+            mem.drop(probe);
+        }
+        debug.assert(bm.len() == 31, "31 left in btree");
+        debug.assert(kd() == k0 + 102 && vd() == v0 + 52, "50 removed keys + 50 probes + 50 vals");
+
+        // Clear drops all 31 remaining pairs before inserting 2 more for scope Drop.
+        bm.clear();
+        debug.assert(bm.is_empty(), "btree cleared");
+        debug.assert(kd() == k0 + 133 && vd() == v0 + 83, "clear dropped 31 pairs");
+
+        let _ = bm.insert(DropKey.{ id: 1, rev: 5 }, DropVal.{ code: 11 });
+        let _ = bm.insert(DropKey.{ id: 2, rev: 5 }, DropVal.{ code: 22 });
+    }
+    debug.assert(kd() == k0 + 135 && vd() == v0 + 85, "scope Drop dropped 2 pairs");
+    io.print("btree drops ok\n");
+}
+
+fn test_oom_paths() {
+    let r1 = map.HashMap::<u32, u32>.try_with_capacity(USIZE_MAX);
+    debug.assert(r1.is_err(), "try_with_capacity USIZE_MAX");
+    let r2 = map.HashMap::<u32, u32>.try_with_capacity(HUGE);
+    debug.assert(r2.is_err(), "try_with_capacity HUGE");
+    let tr = debug.err_trace();
+    debug.assert(tr.origin().is_some() && tr.origin().unwrap().func().eq("main.test_oom_paths"), "errtrace restarted on OOM");
+
+    match r2 {
+        Result.Ok(_) => { debug.assert(false, "expected err"); }
+        Result.Err(e) => {
+            let msg = f"{e}";
+            debug.assert(msg.as_str().eq("out of memory"), "AllocError Display");
+        }
+    }
+
+    let k0 = kd();
+    let v0 = vd();
+    let mut hm = map.HashMap::<DropKey, DropVal>.try_with_capacity(4).unwrap();
+    let _ = hm.insert(DropKey.{ id: 7, rev: 1 }, DropVal.{ code: 77 });
+    let cap_before = hm.capacity();
+    debug.assert(hm.try_reserve(USIZE_MAX).is_err(), "try_reserve USIZE_MAX");
+    debug.assert(hm.try_reserve(HUGE).is_err(), "try_reserve HUGE");
+    debug.assert(hm.len() == 1 && hm.capacity() == cap_before, "map unchanged on OOM");
+    debug.assert(kd() == k0 && vd() == v0, "no drops on failed try_reserve");
+    let probe = DropKey.{ id: 7, rev: 0 };
+    debug.assert(hm.get(&probe).unwrap().code == 77, "entry intact after failed try_reserve");
+    mem.drop(probe);
+    mem.drop(hm);
+    debug.assert(kd() == k0 + 2 && vd() == v0 + 1, "cleanup ok");
+    io.print("oom paths ok\n");
+}
+
+fn main() -> i32 {
+    test_hash_drops();
+    test_btree_drops();
+    test_oom_paths();
+    return 0;
+}

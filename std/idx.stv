@@ -16,9 +16,11 @@
 // a Flat T; a row referring to a record that is not Flat stores `raw()` and reads it back with
 // `from_raw`.
 
+import runtime.errtrace;
 import runtime.panic;
 import std.core;
 import std.soa;
+import std.vec;
 
 pub const NONE: u32 = 0xFFFF_FFFF;
 
@@ -125,5 +127,111 @@ impl<T: core.Flat + core.Copy> Id<T> {
             panic.trap(panic.KIND_BOUNDS, panic.user_site());
         }
         return s.get(self.v as usize);
+    }
+}
+
+// A vector indexed by typed `Id<K>` keys, backed by `vec.Vec<V>`. Length stays at most `NONE`,
+// so every element index fits in `Id<K>`; `Send` and `Sync` hold whenever `V` is `Send` / `Sync`.
+pub struct IdVec<K, V: view> {
+    v: vec.Vec<V>,
+}
+
+impl<K, V: view> core.Drop for IdVec<K, V> {
+    fn drop(&mut self) {}
+}
+
+impl<K, V: view> IdVec<K, V> {
+    pub fn new() -> IdVec<K, V> {
+        return IdVec.{ v: vec.Vec::<V>.new() };
+    }
+
+    pub fn with_capacity(n: usize) -> IdVec<K, V> {
+        return IdVec.{ v: vec.Vec::<V>.with_capacity(n) };
+    }
+
+    pub fn try_with_capacity(n: usize) -> Result<IdVec<K, V>, vec.AllocError> {
+        let v = vec.Vec::<V>.try_with_capacity(n)?;
+        return Result.Ok(IdVec.{ v: v });
+    }
+
+    pub fn len(&self) -> usize {
+        return self.v.len();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.v.is_empty();
+    }
+
+    pub fn capacity(&self) -> usize {
+        return self.v.capacity();
+    }
+
+    pub fn reserve(&mut self, extra: usize) {
+        self.v.reserve(extra);
+    }
+
+    pub fn try_reserve(&mut self, extra: usize) -> Result<(), vec.AllocError> {
+        return self.v.try_reserve(extra);
+    }
+
+    // Appends `v` and returns its `Id<K>`; panics `Overflow` if `len >= NONE`.
+    pub fn push(&mut self from v, v: V) -> Id<K> {
+        let id = Id::<K>.new(self.v.len());
+        self.v.push(v);
+        return id;
+    }
+
+    // Appends `v` and returns its `Id<K>`, or gives `v` back on allocation failure or `len >= NONE`.
+    pub fn try_push(&mut self from v, v: V) -> Result<Id<K>, V> from v {
+        let i = self.v.len();
+        if i >= (NONE as usize) {
+            errtrace.restart(panic.user_site());
+            return Result.Err(v);
+        }
+        match self.v.try_push(v) {
+            Result.Ok(_) => { return Result.Ok(Id::<K>.{ v: i as% u32 }); }
+            Result.Err(back) => { return Result.Err(back); }
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<V> from copy self {
+        return self.v.pop();
+    }
+
+    pub fn get(&self, id: Id<K>) -> Option<&V> from self {
+        if id.v == NONE { return Option.None; }
+        return self.v.get(id.v as usize);
+    }
+
+    pub fn get_mut(&mut self, id: Id<K>) -> Option<&mut V> from self {
+        let i = id.v as usize;
+        if id.v == NONE || i >= self.v.len() { return Option.None; }
+        return Option.Some(self.v.get_mut(i));
+    }
+
+    // The element named by `id`; panics `Bounds` on `NONE` or out of range.
+    pub fn at(&self, id: Id<K>) -> &V from self {
+        return self.v.get_ref(id.index());
+    }
+
+    // The element named by `id`; panics `Bounds` on `NONE` or out of range.
+    pub fn at_mut(&mut self, id: Id<K>) -> &mut V from self {
+        return self.v.get_mut(id.index());
+    }
+
+    pub fn as_slice(&self) -> &[V] from self {
+        return self.v.as_slice();
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [V] from self {
+        return self.v.as_mut_slice();
+    }
+
+    pub fn clear(&mut self) {
+        self.v.clear();
+    }
+
+    pub fn truncate(&mut self, n: usize) {
+        self.v.truncate(n);
     }
 }

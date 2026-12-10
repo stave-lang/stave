@@ -1,0 +1,1146 @@
+// std.map: HashMap<K, V> and BTreeMap<K, V>.
+//
+// HashMap is an open-addressed power-of-two table with linear probing and backward-shift
+// deletion (no tombstones). Capacity is the maximum entry count before the next rehash (75% load
+// of the bucket array). Allocation failure panics `OutOfMemory`, except in `try_with_capacity`,
+// `try_reserve` (`Result.Err(vec.AllocError)`), and `try_insert` (`Result.Err((key, val))`), which
+// restart the error trace at the user site and leave the map unchanged.
+//
+// BTreeMap is a balanced B-tree (minimum degree B = 6, 5..11 keys per non-root node) with
+// iterative search, split, merge, traversal, and teardown (no recursion).
+
+import runtime.alloc;
+import runtime.errtrace;
+import runtime.panic;
+import std.cmp;
+import std.core;
+import std.hash;
+import std.mem;
+import std.vec;
+
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+fn oom() -> never {
+    panic.trap(panic.KIND_OUT_OF_MEMORY, panic.user_site());
+}
+
+fn oom_at(site: u32) -> never {
+    panic.trap(panic.KIND_OUT_OF_MEMORY, site);
+}
+
+fn alloc_error() -> vec.AllocError {
+    errtrace.restart(panic.user_site());
+    return vec.AllocError.{};
+}
+
+fn align_up(x: usize, al: usize) -> Option<usize> {
+    let mask = al - 1;
+    if x > USIZE_MAX - mask { return Option.None; }
+    return Option.Some((x + mask) & ~mask);
+}
+
+fn align_up_unchecked(x: usize, al: usize) -> usize {
+    let mask = al - 1;
+    return (x + mask) & ~mask;
+}
+
+// ---- HashMap ----
+
+const MIN_HASH_CAP: usize = 8;
+
+struct Entry<K: view, V: view> {
+    key: K,
+    val: V,
+}
+
+pub struct HashMap<K: view, V: view> {
+    buf: *mut Entry<K, V>,
+    cap: usize,
+    len: usize,
+}
+
+unsafe("HashMap uniquely owns its table buffer and entries; moving it moves them")
+impl<K: core.Send + view, V: core.Send + view> core.Send for HashMap<K, V> {}
+
+unsafe("&HashMap gives only &K and &V; every mutation needs &mut HashMap")
+impl<K: core.Sync + view, V: core.Sync + view> core.Sync for HashMap<K, V> {}
+
+fn max_load(cap: usize) -> usize {
+    return cap - cap / 4;
+}
+
+fn norm_hash(h: u64) -> u64 {
+    return if h == 0 then 1u64 else h;
+}
+
+fn hash_key<K: hash.Hash + view>(k: &K) -> u64 {
+    let mut h = hash.Hasher.new();
+    k.hash(&mut h);
+    return norm_hash(h.finish());
+}
+
+fn table_layout<K: view, V: view>(cap: usize) -> Option<(usize, usize, usize)> {
+    if cap > USIZE_MAX / 8 { return Option.None; }
+    let hashes_bytes = cap * 8;
+    let e_size = mem.type_size::<Entry<K, V>>();
+    let e_al = mem.type_align::<Entry<K, V>>();
+    let buf_al = if e_al > 8 then e_al else 8;
+    let off = align_up(hashes_bytes, e_al)?;
+    if e_size != 0 && cap > (USIZE_MAX - off) / e_size { return Option.None; }
+    return Option.Some((off, off + cap * e_size, buf_al));
+}
+
+fn free_table<K: view, V: view>(buf: *mut u8, cap: usize) {
+    match table_layout::<K, V>(cap) {
+        Option.Some((_, bytes, al)) => {
+            unsafe("buf came from alloc with bytes and al; no initialized entry remains") {
+                alloc.free(buf, bytes, al);
+            }
+        }
+        Option.None => {}
+    }
+}
+
+fn table_entries<K: view, V: view>(buf: *mut u8, cap: usize) -> *mut Entry<K, V> {
+    let off = align_up_unchecked(cap * 8, mem.type_align::<Entry<K, V>>());
+    return ((buf as usize) + off) as *mut Entry<K, V>;
+}
+
+// Compute `&(*ep).val` by C struct offset rather than `&mut (*ep).val`, which would assert an
+// exclusive write tag inside `&self` lookups over `UnsafeCell` values.
+fn entry_val_ptr<K: view, V: view>(ep: *const Entry<K, V>) -> *mut V {
+    let off = align_up_unchecked(mem.type_size::<K>(), mem.type_align::<V>());
+    return ((ep as usize) + off) as *mut V;
+}
+
+impl<K: view, V: view> HashMap<K, V> {
+    pub fn new() -> HashMap<K, V> {
+        return HashMap.{ buf: mem.dangling::<Entry<K, V>>(), cap: 0, len: 0 };
+    }
+
+    pub fn with_capacity(n: usize) -> HashMap<K, V> {
+        let mut m: HashMap<K, V> = Self.new();
+        m.reserve(n);
+        return m;
+    }
+
+    pub fn try_with_capacity(n: usize) -> Result<HashMap<K, V>, vec.AllocError> {
+        let mut m: HashMap<K, V> = Self.new();
+        m.try_reserve(n)?;
+        return Result.Ok(m);
+    }
+
+    pub fn len(&self) -> usize {
+        return self.len;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.len == 0;
+    }
+
+    // Maximum number of entries the current table can hold without rehashing.
+    pub fn capacity(&self) -> usize {
+        return max_load(self.cap);
+    }
+
+    pub fn reserve(&mut self, extra: usize) {
+        if self.try_reserve(extra).is_err() { oom(); }
+    }
+
+    pub fn try_reserve(&mut self, extra: usize) -> Result<(), vec.AllocError> {
+        if extra > USIZE_MAX - self.len { return Result.Err(alloc_error()); }
+        let need = self.len + extra;
+        if need <= max_load(self.cap) { return Result.Ok(()); }
+        let mut c: usize = if self.cap == 0 then MIN_HASH_CAP else self.cap;
+        while max_load(c) < need {
+            if c > USIZE_MAX / 2 { return Result.Err(alloc_error()); }
+            c = c * 2;
+        }
+        return self.try_rehash(c);
+    }
+
+    fn try_rehash(&mut self, new_cap: usize) -> Result<(), vec.AllocError> {
+        let lay = table_layout::<K, V>(new_cap);
+        if lay.is_none() { return Result.Err(alloc_error()); }
+        let (new_off, new_bytes, buf_al) = lay.unwrap();
+        let p = alloc.try_alloc(new_bytes, buf_al);
+        if (p as usize) == 0 { return Result.Err(alloc_error()); }
+        let new_hashes = p as *mut u64;
+        for i in 0..new_cap {
+            unsafe("i < new_cap: hash slot is inside fresh buffer") {
+                mem.add_mut(new_hashes, i).write(0u64);
+            }
+        }
+        if self.cap != 0 {
+            let new_entries = ((p as usize) + new_off) as *mut Entry<K, V>;
+            let old_hashes = self.buf as *const u64;
+            let old_entries = table_entries::<K, V>(self.buf as *mut u8, self.cap) as *const Entry<K, V>;
+            let new_mask = new_cap - 1;
+            for i in 0..self.cap {
+                let h = unsafe("i < self.cap: initialized hash slot") mem.add(old_hashes, i).read();
+                if h != 0 {
+                    let mut pos = (h as usize) & new_mask;
+                    loop {
+                        let slot_h = unsafe("pos < new_cap: initialized hash slot") mem.add(new_hashes as *const u64, pos).read();
+                        if slot_h == 0 { break; }
+                        pos = (pos + 1) & new_mask;
+                    }
+                    unsafe("old slot i is occupied and new slot pos is empty") {
+                        mem.add_mut(new_hashes, pos).write(h);
+                        mem.add_mut(new_entries, pos).write(mem.add(old_entries, i).read());
+                    }
+                }
+            }
+            free_table::<K, V>(self.buf as *mut u8, self.cap);
+        }
+        self.buf = p as *mut Entry<K, V>;
+        self.cap = new_cap;
+        return Result.Ok(());
+    }
+
+    fn hash_at(&self, i: usize) -> u64 {
+        return unsafe("i < self.cap: hash slot initialized") mem.add(self.buf as *const u64, i).read();
+    }
+
+    fn set_hash(&mut self, i: usize, h: u64) {
+        unsafe("i < self.cap: hash slot inside buffer") {
+            mem.add_mut(self.buf as *mut u64, i).write(h);
+        }
+    }
+
+    fn entry_ptr(&self, i: usize) -> *const Entry<K, V> {
+        return mem.add(table_entries::<K, V>(self.buf as *mut u8, self.cap) as *const Entry<K, V>, i);
+    }
+
+    fn entry_ptr_mut(&mut self, i: usize) -> *mut Entry<K, V> {
+        return mem.add_mut(table_entries::<K, V>(self.buf as *mut u8, self.cap), i);
+    }
+
+    fn find_empty(&self, h: u64) -> usize {
+        let mask = self.cap - 1;
+        let mut idx = (h as usize) & mask;
+        while self.hash_at(idx) != 0 {
+            idx = (idx + 1) & mask;
+        }
+        return idx;
+    }
+
+    fn lookup_with_ptr(&self, hash: u64, pred: fn(&K) -> bool, site: u32) -> *mut V {
+        if self.len == 0 { return 0usize as *mut V; }
+        let h = norm_hash(hash);
+        let mask = self.cap - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let sh = self.hash_at(idx);
+            if sh == 0 { return 0usize as *mut V; }
+            if sh == h {
+                let ep = self.entry_ptr(idx);
+                let kr = unsafe("idx is occupied") &(*ep).key;
+                panic.set_user_site(site);
+                if pred(kr) {
+                    return entry_val_ptr::<K, V>(ep);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn replace_val(&mut self from val, idx: usize, val: V) -> V from copy self {
+        let ep = self.entry_ptr_mut(idx);
+        let vp = entry_val_ptr::<K, V>(ep as *const Entry<K, V>);
+        let old = unsafe("vp points to initialized V; moved out and refilled below") vp.read();
+        unsafe("vp was moved out by read; write refills it without dropping") { vp.write(val); }
+        return old;
+    }
+
+    fn write_slot(&mut self from key + val, idx: usize, h: u64, key: K, val: V) {
+        self.set_hash(idx, h);
+        let ep = self.entry_ptr_mut(idx);
+        unsafe("idx was empty; write initializes Entry") {
+            ep.write(Entry.{ key: key, val: val });
+        }
+        self.len = self.len + 1;
+    }
+
+    pub fn get_with(&self, hash: u64, pred: fn(&K) -> bool) -> Option<&V> from self {
+        let site = panic.user_site();
+        let p = self.lookup_with_ptr(hash, pred, site);
+        if (p as usize) == 0 { return Option.None; }
+        return Option.Some(unsafe("p points to initialized V owned by self") &*p);
+    }
+
+    pub fn get_mut_with(&mut self, hash: u64, pred: fn(&K) -> bool) -> Option<&mut V> from self {
+        let site = panic.user_site();
+        let p = self.lookup_with_ptr(hash, pred, site);
+        if (p as usize) == 0 { return Option.None; }
+        return Option.Some(unsafe("p points to initialized V exclusively owned via &mut self") &mut *p);
+    }
+
+    pub fn clear(&mut self) {
+        if self.len == 0 { return; }
+        for i in 0..self.cap {
+            if self.hash_at(i) != 0 {
+                self.set_hash(i, 0);
+                if needs_drop::<Entry<K, V>>() {
+                    let _dead = unsafe("slot i was occupied; hash already cleared") self.entry_ptr(i).read();
+                }
+            }
+        }
+        self.len = 0;
+    }
+
+    pub fn for_each(&self, f: fn(&K, &V)) {
+        let site = panic.user_site();
+        if self.len == 0 { return; }
+        for i in 0..self.cap {
+            if self.hash_at(i) != 0 {
+                let ep = self.entry_ptr(i);
+                let kr = unsafe("slot i is occupied") &(*ep).key;
+                let vr = unsafe("slot i is occupied") &(*ep).val;
+                panic.set_user_site(site);
+                f(kr, vr);
+            }
+        }
+    }
+}
+
+impl<K: hash.Hash + cmp.Eq + view, V: view> HashMap<K, V> {
+    fn probe(&self, h: u64, key: &K) -> (bool, usize) {
+        let mask = self.cap - 1;
+        let mut idx = (h as usize) & mask;
+        loop {
+            let sh = self.hash_at(idx);
+            if sh == 0 { return (false, idx); }
+            if sh == h {
+                let ep = self.entry_ptr(idx);
+                let kr = unsafe("idx is occupied") &(*ep).key;
+                if kr.eq(key) { return (true, idx); }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn lookup_ptr(&self, key: &K) -> *mut V {
+        if self.len == 0 { return 0usize as *mut V; }
+        let h = hash_key(key);
+        let (found, idx) = self.probe(h, key);
+        if !found { return 0usize as *mut V; }
+        let ep = self.entry_ptr(idx);
+        return entry_val_ptr::<K, V>(ep);
+    }
+
+    pub fn insert(&mut self from key + val, key: K, val: V) -> Option<V> from copy self {
+        let site = panic.user_site();
+        let h = hash_key(&key);
+        if self.cap != 0 {
+            let (found, idx) = self.probe(h, &key);
+            if found {
+                return Option.Some(self.replace_val(idx, val));
+            }
+            if self.len < max_load(self.cap) {
+                self.write_slot(idx, h, key, val);
+                return Option.None;
+            }
+        }
+        panic.set_user_site(site);
+        self.reserve(1);
+        let idx = self.find_empty(h);
+        self.write_slot(idx, h, key, val);
+        return Option.None;
+    }
+
+    pub fn try_insert(&mut self from key + val, key: K, val: V) -> Result<Option<V>, (K, V)> from copy self + key + val {
+        let site = panic.user_site();
+        let h = hash_key(&key);
+        if self.cap != 0 {
+            let (found, idx) = self.probe(h, &key);
+            if found {
+                return Result.Ok(Option.Some(self.replace_val(idx, val)));
+            }
+            if self.len < max_load(self.cap) {
+                self.write_slot(idx, h, key, val);
+                return Result.Ok(Option.None);
+            }
+        }
+        panic.set_user_site(site);
+        if self.try_reserve(1).is_err() {
+            return Result.Err((key, val));
+        }
+        let idx = self.find_empty(h);
+        self.write_slot(idx, h, key, val);
+        return Result.Ok(Option.None);
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> from self {
+        let p = self.lookup_ptr(key);
+        if (p as usize) == 0 { return Option.None; }
+        return Option.Some(unsafe("p points to initialized V owned by self") &*p);
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> from self {
+        let p = self.lookup_ptr(key);
+        if (p as usize) == 0 { return Option.None; }
+        return Option.Some(unsafe("p points to initialized V exclusively owned via &mut self") &mut *p);
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        return (self.lookup_ptr(key) as usize) != 0;
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> from copy self {
+        if self.len == 0 { return Option.None; }
+        let h = hash_key(key);
+        let (found, idx) = self.probe(h, key);
+        if !found { return Option.None; }
+        let entry = unsafe("idx is occupied; read moves Entry out") self.entry_ptr(idx).read();
+        let Entry.{ key: _dead_key, val } = entry;
+        self.set_hash(idx, 0);
+        self.len = self.len - 1;
+        let mask = self.cap - 1;
+        let mut hole = idx;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let ch = self.hash_at(cur);
+            if ch == 0 { break; }
+            let ideal = (ch as usize) & mask;
+            if ((hole -% ideal) & mask) < ((cur -% ideal) & mask) {
+                self.set_hash(hole, ch);
+                unsafe("cur is occupied and hole is empty") {
+                    self.entry_ptr_mut(hole).write(self.entry_ptr(cur).read());
+                }
+                self.set_hash(cur, 0);
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        return Option.Some(val);
+    }
+}
+
+impl<K: view, V: view> core.Drop for HashMap<K, V> {
+    fn drop(&mut self) {
+        self.clear();
+        if self.cap != 0 {
+            free_table::<K, V>(self.buf as *mut u8, self.cap);
+        }
+    }
+}
+
+// ---- BTreeMap ----
+
+const B: usize = 6;
+const MIN_KEYS: usize = B - 1;
+const MAX_KEYS: usize = 2 * B - 1;
+const MAX_CHILDREN: usize = 2 * B;
+const MAX_HEIGHT: usize = 40;
+
+struct NodeHdr {
+    len: u16,
+    leaf: bool,
+}
+
+pub struct BTreeMap<K: view, V: view> {
+    root: *mut (K, V),
+    len: usize,
+}
+
+unsafe("BTreeMap uniquely owns its nodes and entries; moving it moves them")
+impl<K: core.Send + view, V: core.Send + view> core.Send for BTreeMap<K, V> {}
+
+unsafe("&BTreeMap gives only &K and &V; every mutation needs &mut BTreeMap")
+impl<K: core.Sync + view, V: core.Sync + view> core.Sync for BTreeMap<K, V> {}
+
+fn node_layout<K: view, V: view>(leaf: bool) -> Option<(usize, usize, usize, usize, usize)> {
+    let hdr_size = mem.type_size::<NodeHdr>();
+    let hdr_al = mem.type_align::<NodeHdr>();
+    let k_size = mem.type_size::<K>();
+    let k_al = mem.type_align::<K>();
+    let v_size = mem.type_size::<V>();
+    let v_al = mem.type_align::<V>();
+    let ptr_size = mem.type_size::<*mut u8>();
+    let ptr_al = mem.type_align::<*mut u8>();
+    let mut al = hdr_al;
+    if k_al > al { al = k_al; }
+    if v_al > al { al = v_al; }
+    if !leaf && ptr_al > al { al = ptr_al; }
+    let off_k = align_up(hdr_size, k_al)?;
+    if k_size != 0 && MAX_KEYS > (USIZE_MAX - off_k) / k_size { return Option.None; }
+    let end_k = off_k + MAX_KEYS * k_size;
+    let off_v = align_up(end_k, v_al)?;
+    if v_size != 0 && MAX_KEYS > (USIZE_MAX - off_v) / v_size { return Option.None; }
+    let end_v = off_v + MAX_KEYS * v_size;
+    if leaf {
+        return Option.Some((off_k, off_v, 0, end_v, al));
+    }
+    let off_c = align_up(end_v, ptr_al)?;
+    if MAX_CHILDREN > (USIZE_MAX - off_c) / ptr_size { return Option.None; }
+    return Option.Some((off_k, off_v, off_c, off_c + MAX_CHILDREN * ptr_size, al));
+}
+
+fn node_off_k<K: view>() -> usize {
+    return align_up_unchecked(mem.type_size::<NodeHdr>(), mem.type_align::<K>());
+}
+
+fn node_off_v<K: view, V: view>() -> usize {
+    let end_k = node_off_k::<K>() + MAX_KEYS * mem.type_size::<K>();
+    return align_up_unchecked(end_k, mem.type_align::<V>());
+}
+
+fn node_off_c<K: view, V: view>() -> usize {
+    let end_v = node_off_v::<K, V>() + MAX_KEYS * mem.type_size::<V>();
+    return align_up_unchecked(end_v, mem.type_align::<*mut u8>());
+}
+
+fn node_len(n: *mut u8) -> usize {
+    let h = n as *const NodeHdr;
+    return unsafe("n is a valid node header") (*h).len as usize;
+}
+
+fn node_is_leaf(n: *mut u8) -> bool {
+    let h = n as *const NodeHdr;
+    return unsafe("n is a valid node header") (*h).leaf;
+}
+
+fn set_node_len(n: *mut u8, len: usize) {
+    let h = n as *mut NodeHdr;
+    unsafe("n is an exclusively owned node header; len <= MAX_KEYS") {
+        (*h).len = len as% u16;
+    }
+}
+
+fn key_ptr<K: view, V: view>(n: *mut u8, i: usize) -> *mut K {
+    return ((n as usize) + node_off_k::<K>() + i * mem.type_size::<K>()) as *mut K;
+}
+
+fn val_ptr<K: view, V: view>(n: *mut u8, i: usize) -> *mut V {
+    return ((n as usize) + node_off_v::<K, V>() + i * mem.type_size::<V>()) as *mut V;
+}
+
+fn child_ptr<K: view, V: view>(n: *mut u8, i: usize) -> *mut (*mut u8) {
+    return ((n as usize) + node_off_c::<K, V>() + i * mem.type_size::<*mut u8>()) as *mut (*mut u8);
+}
+
+fn node_child<K: view, V: view>(n: *mut u8, i: usize) -> *mut u8 {
+    return unsafe("n is an internal node and i <= len") child_ptr::<K, V>(n, i).read();
+}
+
+fn set_node_child<K: view, V: view>(n: *mut u8, i: usize, c: *mut u8) {
+    unsafe("n is an internal node and i <= MAX_KEYS") {
+        child_ptr::<K, V>(n, i).write(c);
+    }
+}
+
+fn try_alloc_node<K: view, V: view>(leaf: bool) -> *mut u8 {
+    match node_layout::<K, V>(leaf) {
+        Option.None => { return 0usize as *mut u8; }
+        Option.Some((_, _, _, bytes, al)) => {
+            let p = alloc.try_alloc(bytes, al);
+            if (p as usize) == 0 { return p; }
+            let h = p as *mut NodeHdr;
+            unsafe("p is a fresh node buffer aligned for NodeHdr") {
+                h.write(NodeHdr.{ len: 0, leaf: leaf });
+            }
+            return p;
+        }
+    }
+}
+
+unsafe("n came from try_alloc_node for K, V and its remaining entries are already moved or dropped")
+fn free_node<K: view, V: view>(n: *mut u8) {
+    let leaf = node_is_leaf(n);
+    match node_layout::<K, V>(leaf) {
+        Option.Some((_, _, _, bytes, al)) => {
+            unsafe("bytes and al match try_alloc_node for this leaf flag") {
+                alloc.free(n, bytes, al);
+            }
+        }
+        Option.None => {}
+    }
+}
+
+fn move_entry<K: view, V: view>(src: *mut u8, si: usize, dst: *mut u8, di: usize) {
+    unsafe("src entry si is initialized and dst entry di is uninitialized") {
+        key_ptr::<K, V>(dst, di).write(key_ptr::<K, V>(src, si).read());
+        val_ptr::<K, V>(dst, di).write(val_ptr::<K, V>(src, si).read());
+    }
+}
+
+fn move_entries<K: view, V: view>(src: *mut u8, s0: usize, dst: *mut u8, d0: usize, count: usize) {
+    for i in 0..count {
+        move_entry::<K, V>(src, s0 + i, dst, d0 + i);
+    }
+}
+
+fn move_children<K: view, V: view>(src: *mut u8, s0: usize, dst: *mut u8, d0: usize, count: usize) {
+    for i in 0..count {
+        set_node_child::<K, V>(dst, d0 + i, node_child::<K, V>(src, s0 + i));
+    }
+}
+
+fn shift_entries_right<K: view, V: view>(n: *mut u8, from_idx: usize, count: usize) {
+    let mut i = count;
+    while i > 0 {
+        i = i - 1;
+        move_entry::<K, V>(n, from_idx + i, n, from_idx + i + 1);
+    }
+}
+
+fn shift_entries_left<K: view, V: view>(n: *mut u8, from_idx: usize, count: usize) {
+    for i in 0..count {
+        move_entry::<K, V>(n, from_idx + i, n, from_idx + i - 1);
+    }
+}
+
+fn shift_children_right<K: view, V: view>(n: *mut u8, from_idx: usize, count: usize) {
+    let mut i = count;
+    while i > 0 {
+        i = i - 1;
+        set_node_child::<K, V>(n, from_idx + i + 1, node_child::<K, V>(n, from_idx + i));
+    }
+}
+
+fn shift_children_left<K: view, V: view>(n: *mut u8, from_idx: usize, count: usize) {
+    for i in 0..count {
+        set_node_child::<K, V>(n, from_idx + i - 1, node_child::<K, V>(n, from_idx + i));
+    }
+}
+
+fn write_entry<K: view, V: view>(n: *mut u8, i: usize, key: K, val: V) {
+    unsafe("slot i is uninitialized inside node") {
+        key_ptr::<K, V>(n, i).write(key);
+        val_ptr::<K, V>(n, i).write(val);
+    }
+}
+
+fn node_search<K: cmp.Ord + view, V: view>(n: *mut u8, key: &K) -> (bool, usize) {
+    let mut lo: usize = 0;
+    let mut hi = node_len(n);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mk = unsafe("mid < node_len: initialized key") &*key_ptr::<K, V>(n, mid);
+        match key.cmp(mk) {
+            cmp.Ordering.Less => { hi = mid; }
+            cmp.Ordering.Greater => { lo = mid + 1; }
+            cmp.Ordering.Equal => { return (true, mid); }
+        }
+    }
+    return (false, lo);
+}
+
+fn node_search_with<K: view, V: view>(n: *mut u8, cmp_key: fn(&K) -> cmp.Ordering, site: u32) -> (bool, usize) {
+    let mut lo: usize = 0;
+    let mut hi = node_len(n);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mk = unsafe("mid < node_len: initialized key") &*key_ptr::<K, V>(n, mid);
+        panic.set_user_site(site);
+        match cmp_key(mk) {
+            cmp.Ordering.Greater => { hi = mid; }
+            cmp.Ordering.Less => { lo = mid + 1; }
+            cmp.Ordering.Equal => { return (true, mid); }
+        }
+    }
+    return (false, lo);
+}
+
+fn alloc_insert_nodes<K: view, V: view>(
+    path_nodes: &[*mut u8; MAX_HEIGHT],
+    depth: usize,
+    spares: &mut [*mut u8; 41],
+) -> bool {
+    let mut need: usize = 0;
+    let mut d = depth;
+    while d > 0 {
+        d = d - 1;
+        let n = path_nodes[d];
+        if node_len(n) < MAX_KEYS { break; }
+        let p = try_alloc_node::<K, V>(node_is_leaf(n));
+        if (p as usize) == 0 {
+            for j in 0..need {
+                unsafe("unused spare node") { free_node::<K, V>(spares[j]); }
+            }
+            return false;
+        }
+        spares[need] = p;
+        need = need + 1;
+        if d == 0 {
+            let r = try_alloc_node::<K, V>(false);
+            if (r as usize) == 0 {
+                for j in 0..need {
+                    unsafe("unused spare node") { free_node::<K, V>(spares[j]); }
+                }
+                return false;
+            }
+            spares[need] = r;
+            need = need + 1;
+        }
+    }
+    return true;
+}
+
+fn split_node<K: view, V: view>(
+    n: *mut u8,
+    pos: usize,
+    carry_k: K,
+    carry_v: V,
+    carry_r: *mut u8,
+    right: *mut u8,
+) -> (K, V, *mut u8) from carry_k + carry_v {
+    let leaf = node_is_leaf(n);
+    if pos < MIN_KEYS {
+        move_entries::<K, V>(n, MIN_KEYS, right, 0, MIN_KEYS + 1);
+        if !leaf {
+            move_children::<K, V>(n, MIN_KEYS, right, 0, MIN_KEYS + 2);
+        }
+        let med_k = unsafe("MIN_KEYS - 1 is initialized") key_ptr::<K, V>(n, MIN_KEYS - 1).read();
+        let med_v = unsafe("MIN_KEYS - 1 is initialized") val_ptr::<K, V>(n, MIN_KEYS - 1).read();
+        shift_entries_right::<K, V>(n, pos, (MIN_KEYS - 1) - pos);
+        write_entry::<K, V>(n, pos, carry_k, carry_v);
+        if !leaf {
+            shift_children_right::<K, V>(n, pos + 1, (MIN_KEYS - 1) - pos);
+            set_node_child::<K, V>(n, pos + 1, carry_r);
+        }
+        set_node_len(n, MIN_KEYS);
+        set_node_len(right, MIN_KEYS + 1);
+        return (med_k, med_v, right);
+    }
+    if pos == MIN_KEYS {
+        move_entries::<K, V>(n, MIN_KEYS, right, 0, MIN_KEYS + 1);
+        if !leaf {
+            set_node_child::<K, V>(right, 0, carry_r);
+            move_children::<K, V>(n, MIN_KEYS + 1, right, 1, MIN_KEYS + 1);
+        }
+        set_node_len(n, MIN_KEYS);
+        set_node_len(right, MIN_KEYS + 1);
+        return (carry_k, carry_v, right);
+    }
+    let rpos = pos - (MIN_KEYS + 1);
+    let med_k = unsafe("MIN_KEYS is initialized") key_ptr::<K, V>(n, MIN_KEYS).read();
+    let med_v = unsafe("MIN_KEYS is initialized") val_ptr::<K, V>(n, MIN_KEYS).read();
+    move_entries::<K, V>(n, MIN_KEYS + 1, right, 0, rpos);
+    write_entry::<K, V>(right, rpos, carry_k, carry_v);
+    move_entries::<K, V>(n, pos, right, rpos + 1, MAX_KEYS - pos);
+    if !leaf {
+        move_children::<K, V>(n, MIN_KEYS + 1, right, 0, rpos + 1);
+        set_node_child::<K, V>(right, rpos + 1, carry_r);
+        move_children::<K, V>(n, pos + 1, right, rpos + 2, MAX_KEYS - pos);
+    }
+    set_node_len(n, MIN_KEYS);
+    set_node_len(right, MIN_KEYS + 1);
+    return (med_k, med_v, right);
+}
+
+impl<K: view, V: view> BTreeMap<K, V> {
+    pub fn new() -> BTreeMap<K, V> {
+        return BTreeMap.{ root: 0usize as *mut (K, V), len: 0 };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.len;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        return self.len == 0;
+    }
+
+    fn replace_entry_val(&mut self from val, n: *mut u8, idx: usize, val: V) -> V from copy self {
+        let vp = val_ptr::<K, V>(n, idx);
+        let old = unsafe("idx < node_len: initialized V; moved out and refilled below") vp.read();
+        unsafe("vp was moved out by read; write refills it without dropping") { vp.write(val); }
+        return old;
+    }
+
+    fn commit_insert(
+        &mut self from key + val,
+        path_nodes: &[*mut u8; MAX_HEIGHT],
+        path_idx: &[usize; MAX_HEIGHT],
+        depth: usize,
+        spares: &[*mut u8; 41],
+        key: K,
+        val: V,
+    ) {
+        let mut carry_k = key;
+        let mut carry_v = val;
+        let mut carry_r = 0usize as *mut u8;
+        let mut d = depth;
+        let mut used: usize = 0;
+        while d > 0 {
+            d = d - 1;
+            let n = path_nodes[d];
+            let pos = path_idx[d];
+            let nlen = node_len(n);
+            if nlen < MAX_KEYS {
+                shift_entries_right::<K, V>(n, pos, nlen - pos);
+                write_entry::<K, V>(n, pos, carry_k, carry_v);
+                if !node_is_leaf(n) {
+                    shift_children_right::<K, V>(n, pos + 1, nlen - pos);
+                    set_node_child::<K, V>(n, pos + 1, carry_r);
+                }
+                set_node_len(n, nlen + 1);
+                self.len = self.len + 1;
+                return;
+            }
+            let right = spares[used];
+            used = used + 1;
+            let (nk, nv, nr) = split_node::<K, V>(n, pos, carry_k, carry_v, carry_r, right);
+            carry_k = nk;
+            carry_v = nv;
+            carry_r = nr;
+            if d == 0 {
+                let new_root = spares[used];
+                write_entry::<K, V>(new_root, 0, carry_k, carry_v);
+                set_node_child::<K, V>(new_root, 0, n);
+                set_node_child::<K, V>(new_root, 1, carry_r);
+                set_node_len(new_root, 1);
+                self.root = new_root as *mut (K, V);
+                self.len = self.len + 1;
+                return;
+            }
+        }
+    }
+
+    fn find_val_with_ptr(&self, cmp_key: fn(&K) -> cmp.Ordering, site: u32) -> *mut V {
+        if (self.root as usize) == 0 { return 0usize as *mut V; }
+        let mut cur = self.root as *mut u8;
+        loop {
+            let (found, idx) = node_search_with::<K, V>(cur, cmp_key, site);
+            if found { return val_ptr::<K, V>(cur, idx); }
+            if node_is_leaf(cur) { return 0usize as *mut V; }
+            cur = node_child::<K, V>(cur, idx);
+        }
+    }
+
+    pub fn get_with(&self, cmp_key: fn(&K) -> cmp.Ordering) -> Option<&V> from self {
+        let site = panic.user_site();
+        let p = self.find_val_with_ptr(cmp_key, site);
+        if (p as usize) == 0 { return Option.None; }
+        return Option.Some(unsafe("p points to initialized V owned by self") &*p);
+    }
+
+    pub fn get_mut_with(&mut self, cmp_key: fn(&K) -> cmp.Ordering) -> Option<&mut V> from self {
+        let site = panic.user_site();
+        let p = self.find_val_with_ptr(cmp_key, site);
+        if (p as usize) == 0 { return Option.None; }
+        return Option.Some(unsafe("p points to initialized V exclusively owned via &mut self") &mut *p);
+    }
+
+    pub fn first(&self) -> Option<(&K, &V)> from self {
+        if (self.root as usize) == 0 { return Option.None; }
+        let mut cur = self.root as *mut u8;
+        while !node_is_leaf(cur) {
+            cur = node_child::<K, V>(cur, 0);
+        }
+        let kr = unsafe("leaf has at least 1 entry") &*key_ptr::<K, V>(cur, 0);
+        let vr = unsafe("leaf has at least 1 entry") &*val_ptr::<K, V>(cur, 0);
+        return Option.Some((kr, vr));
+    }
+
+    pub fn last(&self) -> Option<(&K, &V)> from self {
+        if (self.root as usize) == 0 { return Option.None; }
+        let mut cur = self.root as *mut u8;
+        while !node_is_leaf(cur) {
+            cur = node_child::<K, V>(cur, node_len(cur));
+        }
+        let k = node_len(cur) - 1;
+        let kr = unsafe("leaf has at least 1 entry") &*key_ptr::<K, V>(cur, k);
+        let vr = unsafe("leaf has at least 1 entry") &*val_ptr::<K, V>(cur, k);
+        return Option.Some((kr, vr));
+    }
+
+    pub fn clear(&mut self) {
+        if (self.root as usize) == 0 { return; }
+        let mut nodes = [0usize as *mut u8; MAX_HEIGHT];
+        let mut idxs = [0usize; MAX_HEIGHT];
+        let mut depth: usize = 1;
+        nodes[0] = self.root as *mut u8;
+        idxs[0] = 0;
+        while depth > 0 {
+            let top = depth - 1;
+            let n = nodes[top];
+            let leaf = node_is_leaf(n);
+            let nlen = node_len(n);
+            if !leaf && idxs[top] <= nlen {
+                let c = node_child::<K, V>(n, idxs[top]);
+                idxs[top] = idxs[top] + 1;
+                nodes[depth] = c;
+                idxs[depth] = 0;
+                depth = depth + 1;
+            } else {
+                if needs_drop::<(K, V)>() {
+                    for i in 0..nlen {
+                        if needs_drop::<K>() {
+                            let _dk = unsafe("i < nlen: initialized K") key_ptr::<K, V>(n, i).read();
+                        }
+                        if needs_drop::<V>() {
+                            let _dv = unsafe("i < nlen: initialized V") val_ptr::<K, V>(n, i).read();
+                        }
+                    }
+                }
+                unsafe("all children freed and entries dropped") { free_node::<K, V>(n); }
+                depth = depth - 1;
+            }
+        }
+        self.root = 0usize as *mut (K, V);
+        self.len = 0;
+    }
+
+    pub fn for_each(&self, f: fn(&K, &V)) {
+        let site = panic.user_site();
+        if self.len == 0 { return; }
+        let mut nodes = [0usize as *mut u8; MAX_HEIGHT];
+        let mut idxs = [0usize; MAX_HEIGHT];
+        let mut depth: usize = 0;
+        let mut cur = self.root as *mut u8;
+        loop {
+            nodes[depth] = cur;
+            idxs[depth] = 0;
+            depth = depth + 1;
+            if node_is_leaf(cur) { break; }
+            cur = node_child::<K, V>(cur, 0);
+        }
+        while depth > 0 {
+            let top = depth - 1;
+            let n = nodes[top];
+            let i = idxs[top];
+            let nlen = node_len(n);
+            if node_is_leaf(n) {
+                for k in 0..nlen {
+                    let kr = unsafe("k < nlen: initialized K") &*key_ptr::<K, V>(n, k);
+                    let vr = unsafe("k < nlen: initialized V") &*val_ptr::<K, V>(n, k);
+                    panic.set_user_site(site);
+                    f(kr, vr);
+                }
+                depth = depth - 1;
+            } else if i < nlen {
+                let kr = unsafe("i < nlen: initialized K") &*key_ptr::<K, V>(n, i);
+                let vr = unsafe("i < nlen: initialized V") &*val_ptr::<K, V>(n, i);
+                panic.set_user_site(site);
+                f(kr, vr);
+                idxs[top] = i + 1;
+                let mut c = node_child::<K, V>(n, i + 1);
+                loop {
+                    nodes[depth] = c;
+                    idxs[depth] = 0;
+                    depth = depth + 1;
+                    if node_is_leaf(c) { break; }
+                    c = node_child::<K, V>(c, 0);
+                }
+            } else {
+                depth = depth - 1;
+            }
+        }
+    }
+}
+
+impl<K: cmp.Ord + view, V: view> BTreeMap<K, V> {
+    fn walk_path(
+        &self,
+        key: &K,
+        path_nodes: &mut [*mut u8; MAX_HEIGHT],
+        path_idx: &mut [usize; MAX_HEIGHT],
+    ) -> (bool, usize) {
+        let mut cur = self.root as *mut u8;
+        let mut depth: usize = 0;
+        loop {
+            let (found, idx) = node_search::<K, V>(cur, key);
+            path_nodes[depth] = cur;
+            path_idx[depth] = idx;
+            depth = depth + 1;
+            if found { return (true, depth); }
+            if node_is_leaf(cur) { return (false, depth); }
+            cur = node_child::<K, V>(cur, idx);
+        }
+    }
+
+    pub fn insert(&mut self from key + val, key: K, val: V) -> Option<V> from copy self {
+        let site = panic.user_site();
+        if (self.root as usize) == 0 {
+            let r = try_alloc_node::<K, V>(true);
+            if (r as usize) == 0 { oom_at(site); }
+            write_entry::<K, V>(r, 0, key, val);
+            set_node_len(r, 1);
+            self.root = r as *mut (K, V);
+            self.len = 1;
+            return Option.None;
+        }
+        let mut path_nodes = [0usize as *mut u8; MAX_HEIGHT];
+        let mut path_idx = [0usize; MAX_HEIGHT];
+        let (found, depth) = self.walk_path(&key, &mut path_nodes, &mut path_idx);
+        if found {
+            return Option.Some(self.replace_entry_val(path_nodes[depth - 1], path_idx[depth - 1], val));
+        }
+        let mut spares = [0usize as *mut u8; 41];
+        if !alloc_insert_nodes::<K, V>(&path_nodes, depth, &mut spares) { oom_at(site); }
+        self.commit_insert(&path_nodes, &path_idx, depth, &spares, key, val);
+        return Option.None;
+    }
+
+    pub fn try_insert(&mut self from key + val, key: K, val: V) -> Result<Option<V>, (K, V)> from copy self + key + val {
+        let site = panic.user_site();
+        if (self.root as usize) == 0 {
+            let r = try_alloc_node::<K, V>(true);
+            if (r as usize) == 0 {
+                errtrace.restart(site);
+                return Result.Err((key, val));
+            }
+            write_entry::<K, V>(r, 0, key, val);
+            set_node_len(r, 1);
+            self.root = r as *mut (K, V);
+            self.len = 1;
+            return Result.Ok(Option.None);
+        }
+        let mut path_nodes = [0usize as *mut u8; MAX_HEIGHT];
+        let mut path_idx = [0usize; MAX_HEIGHT];
+        let (found, depth) = self.walk_path(&key, &mut path_nodes, &mut path_idx);
+        if found {
+            return Result.Ok(Option.Some(self.replace_entry_val(path_nodes[depth - 1], path_idx[depth - 1], val)));
+        }
+        let mut spares = [0usize as *mut u8; 41];
+        if !alloc_insert_nodes::<K, V>(&path_nodes, depth, &mut spares) {
+            errtrace.restart(site);
+            return Result.Err((key, val));
+        }
+        self.commit_insert(&path_nodes, &path_idx, depth, &spares, key, val);
+        return Result.Ok(Option.None);
+    }
+
+    fn find_val_ptr(&self, key: &K) -> *mut V {
+        if (self.root as usize) == 0 { return 0usize as *mut V; }
+        let mut cur = self.root as *mut u8;
+        loop {
+            let (found, idx) = node_search::<K, V>(cur, key);
+            if found { return val_ptr::<K, V>(cur, idx); }
+            if node_is_leaf(cur) { return 0usize as *mut V; }
+            cur = node_child::<K, V>(cur, idx);
+        }
+    }
+
+    pub fn get(&self, key: &K) -> Option<&V> from self {
+        let p = self.find_val_ptr(key);
+        if (p as usize) == 0 { return Option.None; }
+        return Option.Some(unsafe("p points to initialized V owned by self") &*p);
+    }
+
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> from self {
+        let p = self.find_val_ptr(key);
+        if (p as usize) == 0 { return Option.None; }
+        return Option.Some(unsafe("p points to initialized V exclusively owned via &mut self") &mut *p);
+    }
+
+    pub fn contains_key(&self, key: &K) -> bool {
+        return (self.find_val_ptr(key) as usize) != 0;
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> from copy self {
+        if (self.root as usize) == 0 { return Option.None; }
+        let mut path_nodes = [0usize as *mut u8; MAX_HEIGHT];
+        let mut path_idx = [0usize; MAX_HEIGHT];
+        let (found, found_depth) = self.walk_path(key, &mut path_nodes, &mut path_idx);
+        if !found { return Option.None; }
+        let fd = found_depth - 1;
+        let fn_node = path_nodes[fd];
+        let fidx = path_idx[fd];
+        let out_val = unsafe("fidx < node_len: initialized V") val_ptr::<K, V>(fn_node, fidx).read();
+        let _dead_key = unsafe("fidx < node_len: initialized K") key_ptr::<K, V>(fn_node, fidx).read();
+        let mut leaf_d = fd;
+        if node_is_leaf(fn_node) {
+            let nlen = node_len(fn_node);
+            shift_entries_left::<K, V>(fn_node, fidx + 1, nlen - (fidx + 1));
+            set_node_len(fn_node, nlen - 1);
+        } else {
+            // Replace the removed internal entry with its in-order predecessor from the left subtree.
+            let mut cur = node_child::<K, V>(fn_node, fidx);
+            let mut d = fd + 1;
+            loop {
+                path_nodes[d] = cur;
+                if node_is_leaf(cur) {
+                    let last = node_len(cur) - 1;
+                    move_entry::<K, V>(cur, last, fn_node, fidx);
+                    set_node_len(cur, last);
+                    leaf_d = d;
+                    break;
+                }
+                let cidx = node_len(cur);
+                path_idx[d] = cidx;
+                cur = node_child::<K, V>(cur, cidx);
+                d = d + 1;
+            }
+        }
+        self.len = self.len - 1;
+
+        let mut d = leaf_d;
+        while d > 0 {
+            let child = path_nodes[d];
+            if node_len(child) >= MIN_KEYS { break; }
+            let parent = path_nodes[d - 1];
+            let pidx = path_idx[d - 1];
+            let plen = node_len(parent);
+            if pidx > 0 && node_len(node_child::<K, V>(parent, pidx - 1)) > MIN_KEYS {
+                let left = node_child::<K, V>(parent, pidx - 1);
+                let llen = node_len(left);
+                let clen = node_len(child);
+                let leaf = node_is_leaf(child);
+                shift_entries_right::<K, V>(child, 0, clen);
+                if !leaf { shift_children_right::<K, V>(child, 0, clen + 1); }
+                move_entry::<K, V>(parent, pidx - 1, child, 0);
+                move_entry::<K, V>(left, llen - 1, parent, pidx - 1);
+                if !leaf {
+                    set_node_child::<K, V>(child, 0, node_child::<K, V>(left, llen));
+                }
+                set_node_len(left, llen - 1);
+                set_node_len(child, clen + 1);
+                break;
+            }
+            if pidx < plen && node_len(node_child::<K, V>(parent, pidx + 1)) > MIN_KEYS {
+                let right = node_child::<K, V>(parent, pidx + 1);
+                let rlen = node_len(right);
+                let clen = node_len(child);
+                let leaf = node_is_leaf(child);
+                move_entry::<K, V>(parent, pidx, child, clen);
+                move_entry::<K, V>(right, 0, parent, pidx);
+                if !leaf {
+                    set_node_child::<K, V>(child, clen + 1, node_child::<K, V>(right, 0));
+                }
+                shift_entries_left::<K, V>(right, 1, rlen - 1);
+                if !leaf { shift_children_left::<K, V>(right, 1, rlen); }
+                set_node_len(right, rlen - 1);
+                set_node_len(child, clen + 1);
+                break;
+            }
+            let sep = if pidx > 0 then pidx - 1 else 0;
+            let left = if pidx > 0 then node_child::<K, V>(parent, sep) else child;
+            let right = if pidx > 0 then child else node_child::<K, V>(parent, 1);
+            let llen = node_len(left);
+            let rlen = node_len(right);
+            let leaf = node_is_leaf(left);
+            move_entry::<K, V>(parent, sep, left, llen);
+            move_entries::<K, V>(right, 0, left, llen + 1, rlen);
+            if !leaf {
+                move_children::<K, V>(right, 0, left, llen + 1, rlen + 1);
+            }
+            set_node_len(left, llen + 1 + rlen);
+            unsafe("all entries and children moved out of right") { free_node::<K, V>(right); }
+            shift_entries_left::<K, V>(parent, sep + 1, plen - (sep + 1));
+            shift_children_left::<K, V>(parent, sep + 2, plen - (sep + 1));
+            set_node_len(parent, plen - 1);
+            d = d - 1;
+        }
+
+        if node_len(self.root as *mut u8) == 0 {
+            let old_root = self.root as *mut u8;
+            if node_is_leaf(old_root) {
+                self.root = 0usize as *mut (K, V);
+            } else {
+                self.root = node_child::<K, V>(old_root, 0) as *mut (K, V);
+            }
+            unsafe("old_root has 0 entries; only child (if any) was promoted") { free_node::<K, V>(old_root); }
+        }
+        return Option.Some(out_val);
+    }
+}
+
+impl<K: view, V: view> core.Drop for BTreeMap<K, V> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}

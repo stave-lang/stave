@@ -1,0 +1,188 @@
+//~ STDOUT map_btree.stdout
+// std.map.BTreeMap: ordered inserts/splits (ascending, descending, strided), deletes with
+// predecessor swap / borrows / merges / root collapse, first/last/for_each order, zero-alloc
+// get_with/get_mut_with on String keys, ZST, views, Id<T> keys, and Send/Sync.
+
+import std.cmp;
+import std.debug;
+import std.idx;
+import std.io;
+import std.map;
+import std.string;
+import std.thread;
+
+struct Row {}
+
+struct UnitKey {}
+
+impl cmp.Ord for UnitKey {
+    fn cmp(&self, _other: &Self) -> cmp.Ordering {
+        return cmp.Ordering.Equal;
+    }
+}
+
+fn check_sorted(m: &map.BTreeMap<i32, i32>, expected_len: usize) {
+    debug.assert(m.len() == expected_len, "btree len mismatch");
+    let mut count: usize = 0;
+    let mut prev: i32 = -2147483647;
+    let mut has_prev = false;
+    m.for_each(fn(k: &i32, v: &i32) {
+        debug.assert(*v == *k * 3 + 1, "btree val mismatch");
+        if has_prev {
+            debug.assert(prev < *k, "btree keys not strictly ascending");
+        }
+        prev = *k;
+        has_prev = true;
+        count = count + 1;
+    });
+    debug.assert(count == expected_len, "btree for_each count");
+}
+
+fn check_splits_and_deletes() {
+    let mut m = map.BTreeMap::<i32, i32>.new();
+    debug.assert(m.is_empty() && m.first().is_none() && m.last().is_none(), "empty btree");
+    debug.assert(m.get(&1).is_none() && m.remove(&1).is_none(), "empty get/remove");
+
+    // 1. Strided permutation over 0..256: hits all split positions and creates a 3-level tree.
+    for i in 0i32..256 {
+        let k = (i * 73 + 19) % 256;
+        debug.assert(m.insert(k, k * 3 + 1).is_none(), "fresh strided insert");
+    }
+    check_sorted(&m, 256);
+    match m.first() {
+        Option.Some((fk, fv)) => { debug.assert(*fk == 0 && *fv == 1, "first 0"); }
+        Option.None => { debug.assert(false, "missing first"); }
+    }
+    match m.last() {
+        Option.Some((lk, lv)) => { debug.assert(*lk == 255 && *lv == 255 * 3 + 1, "last 255"); }
+        Option.None => { debug.assert(false, "missing last"); }
+    }
+
+    // 2. Overwrites + get_mut.
+    debug.assert(m.insert(42, 777).unwrap() == 42 * 3 + 1, "overwrite 42");
+    *m.get_mut(&42).unwrap() = 42 * 3 + 1;
+    debug.assert(*m.get(&42).unwrap() == 42 * 3 + 1 && m.contains_key(&42), "restored 42");
+
+    // 3. Delete in a different coprime stride, leaving half, checking invariants at intervals.
+    let mut removed: usize = 0;
+    for i in 0i32..128 {
+        let k = (i * 137 + 5) % 256;
+        if m.contains_key(&k) {
+            let v = m.remove(&k);
+            debug.assert(v.is_some() && v.unwrap() == k * 3 + 1, "remove strided");
+            removed = removed + 1;
+        }
+        if i % 32 == 31 {
+            check_sorted(&m, 256 - removed);
+        }
+    }
+    // Remove all remaining entries from smallest to largest (triggers merges & root collapse).
+    for k in 0i32..256 {
+        let _ = m.remove(&k);
+    }
+    debug.assert(m.is_empty() && m.len() == 0 && m.first().is_none() && m.last().is_none(), "collapsed to empty");
+
+    // 4. Descending inserts then descending deletes (left-most splits and right-most merges).
+    for i in 0i32..180 {
+        let k = 179 - i;
+        let _ = m.insert(k, k * 3 + 1);
+    }
+    check_sorted(&m, 180);
+    for i in 0i32..180 {
+        let k = 179 - i;
+        debug.assert(m.remove(&k).unwrap() == k * 3 + 1, "desc remove");
+    }
+    debug.assert(m.is_empty(), "empty after desc remove");
+
+    // 5. Ascending inserts then clear() + reuse.
+    for k in 0i32..100 {
+        let _ = m.insert(k, k * 3 + 1);
+    }
+    m.clear();
+    debug.assert(m.is_empty() && m.first().is_none(), "cleared");
+    let _ = m.insert(10, 31);
+    debug.assert(m.len() == 1 && *m.get(&10).unwrap() == 31, "reuse after clear");
+    io.print("splits and deletes ok\n");
+}
+
+fn check_get_with_and_types() {
+    let mut sm = map.BTreeMap::<string.String, i32>.new();
+    let _ = sm.insert(string.String.from_str("delta"), 4);
+    let _ = sm.insert(string.String.from_str("alpha"), 1);
+    let _ = sm.insert(string.String.from_str("echo"), 5);
+    let _ = sm.insert(string.String.from_str("charlie"), 3);
+    let _ = sm.insert(string.String.from_str("bravo"), 2);
+    let _ = sm.insert(string.String.from_str("foxtrot"), 6);
+    let _ = sm.insert(string.String.from_str("golf"), 7);
+
+    // Zero-alloc lookup by &str on BTreeMap<String, i32>.
+    let target: &str = "charlie";
+    let got = sm.get_with(fn(k: &string.String) -> cmp.Ordering {
+        return k.as_str().cmp(target);
+    });
+    debug.assert(got.is_some() && *got.unwrap() == 3, "btree get_with hit");
+
+    match sm.get_mut_with(fn(k: &string.String) -> cmp.Ordering {
+        return k.as_str().cmp(target);
+    }) {
+        Option.Some(v) => { *v = 33; }
+        Option.None => { debug.assert(false, "btree get_mut_with missing"); }
+    }
+    let ck = string.String.from_str("charlie");
+    debug.assert(*sm.get(&ck).unwrap() == 33, "btree get_mut_with updated");
+
+    let miss: &str = "zulu";
+    debug.assert(sm.get_with(fn(k: &string.String) -> cmp.Ordering {
+        return k.as_str().cmp(miss);
+    }).is_none(), "btree get_with miss");
+
+    match sm.first() {
+        Option.Some((k, v)) => { debug.assert(k.as_str().eq("alpha") && *v == 1, "first alpha"); }
+        Option.None => { debug.assert(false, "missing first"); }
+    }
+    match sm.last() {
+        Option.Some((k, v)) => { debug.assert(k.as_str().eq("golf") && *v == 7, "last golf"); }
+        Option.None => { debug.assert(false, "missing last"); }
+    }
+
+    // Id<T>, ZST, views, Send/Sync.
+    let mut im = map.BTreeMap::<idx.Id<Row>, u64>.new();
+    let _ = im.insert(idx.Id::<Row>.new(5), 500);
+    let _ = im.insert(idx.Id::<Row>.new(1), 100);
+    debug.assert(im.first().unwrap().0.raw() == 1 && *im.last().unwrap().1 == 500, "Id btree");
+
+    let mut zm = map.BTreeMap::<UnitKey, u32>.new();
+    let _ = zm.insert(UnitKey.{}, 9);
+    debug.assert(zm.len() == 1 && *zm.get(&UnitKey.{}).unwrap() == 9, "zst btree");
+
+    let text = "view_val";
+    let mut vm = map.BTreeMap::<i32, &str>.new();
+    let _ = vm.insert(1, text);
+    debug.assert(vm.get(&1).unwrap().eq("view_val"), "view btree");
+
+    let r = &sm;
+    let (a, b) = thread.join(
+        fn() -> i32 {
+            let k = string.String.from_str("echo");
+            return *r.get(&k).unwrap();
+        },
+        fn() -> usize { return r.len(); },
+    );
+    debug.assert(a == 5 && b == 7, "Sync BTreeMap");
+
+    let sent = thread.join(
+        fn() -> usize {
+            let _ = sm.insert(string.String.from_str("hotel"), 8);
+            return sm.len();
+        },
+        fn() -> usize { return 0usize; },
+    );
+    debug.assert(sent.0 == 8, "Send BTreeMap");
+    io.print("get_with and types ok\n");
+}
+
+fn main() -> i32 {
+    check_splits_and_deletes();
+    check_get_with_and_types();
+    return 0;
+}

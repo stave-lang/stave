@@ -18,6 +18,14 @@
 //                    on any elements, in any order, any number of times; T may be a view),
 //                    copy_from(src) (T no view; lengths must match: `Assert` panic otherwise)
 //
+// Free functions (`import std.slice;`):
+//   sort_by(xs, less)          in-place non-allocating iterative introsort (O(n log n) worst case;
+//                              T: view, less: fn(&T, &T) -> bool)
+//   binary_search_by(xs, cmp)  binary search returning Result.Ok(index) or Result.Err(insert_index),
+//                              restarting the error trace at the user site on Err (T: view,
+//                              cmp: fn(&T) -> i32)
+//   is_sorted_by(xs, less)     whether xs has no adjacent inversion under less (T: view)
+//
 // Every method loops in 128-bit vectors (the portable baseline of every CPU target). On x86-64,
 // sum, dot, min, max, find, find_any_byte, eq, fill and copy_from have a second loop in
 // 256-bit vectors under `needs(avx2)` (float sum and dot also a third in 512-bit vectors under
@@ -45,6 +53,8 @@
 // loop test, never on element data). The searches (find, find_byte, find_any_byte, eq, any,
 // all) test once per vector or per block of 16 elements and may return after that test.
 
+import runtime.errtrace;
+import runtime.panic;
 import std.debug;
 import std.mem;
 
@@ -2726,4 +2736,180 @@ impl<T: Copy> [T] {
             copy_bytes(d, s, n);
         }
     }
+}
+
+const SORT_INSERTION_MAX: usize = 16;
+
+fn swap_at<T: view>(xs: &mut [T], i: usize, j: usize) {
+    if i == j { return; }
+    let p = mem.slice_ptr_mut(xs);
+    let a = mem.add_mut(p, i);
+    let b = mem.add_mut(p, j);
+    unsafe("i != j, both < xs.len(): two distinct initialized elements of xs, moved out and refilled; swapping within xs stores no foreign borrow") {
+        let tmp = a.read();
+        a.write(b.read());
+        b.write(tmp);
+    }
+}
+
+fn insertion_sort<T: view>(xs: &mut [T], less: fn(&T, &T) -> bool) {
+    let n = xs.len();
+    let mut i: usize = 1;
+    while i < n {
+        let mut j = i;
+        while j > 0 && less(&xs[j], &xs[j - 1]) {
+            swap_at(xs, j, j - 1);
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn sift_down<T: view>(xs: &mut [T], start: usize, end: usize, less: fn(&T, &T) -> bool) {
+    let mut root = start;
+    let half = end / 2;
+    while root < half {
+        let left = root * 2 + 1;
+        let mut best = root;
+        if less(&xs[best], &xs[left]) {
+            best = left;
+        }
+        let right = left + 1;
+        if right < end && less(&xs[best], &xs[right]) {
+            best = right;
+        }
+        if best == root { break; }
+        swap_at(xs, root, best);
+        root = best;
+    }
+}
+
+fn heapsort<T: view>(xs: &mut [T], less: fn(&T, &T) -> bool) {
+    let n = xs.len();
+    if n < 2 { return; }
+    let mut start = n / 2;
+    while start > 0 {
+        start = start - 1;
+        sift_down(xs, start, n, less);
+    }
+    let mut end = n;
+    while end > 1 {
+        end = end - 1;
+        swap_at(xs, 0, end);
+        sift_down(xs, 0, end, less);
+    }
+}
+
+// Median-of-3 Hoare partition over xs[lo..hi] (hi - lo > SORT_INSERTION_MAX); returns the final
+// index `p` of the pivot with `xs[lo..p] <= pivot <= xs[p + 1..hi]`.
+fn partition<T: view>(xs: &mut [T], lo: usize, hi: usize, less: fn(&T, &T) -> bool) -> usize {
+    let mid = lo + (hi - lo) / 2;
+    let last = hi - 1;
+    if less(&xs[mid], &xs[lo]) { swap_at(xs, lo, mid); }
+    if less(&xs[last], &xs[mid]) { swap_at(xs, mid, last); }
+    if less(&xs[mid], &xs[lo]) { swap_at(xs, lo, mid); }
+    swap_at(xs, lo, mid);
+    let mut i = lo + 1;
+    let mut j = last;
+    loop {
+        while i <= j && less(&xs[i], &xs[lo]) { i = i + 1; }
+        while i <= j && less(&xs[lo], &xs[j]) { j = j - 1; }
+        if i >= j { break; }
+        swap_at(xs, i, j);
+        i = i + 1;
+        j = j - 1;
+    }
+    swap_at(xs, lo, j);
+    return j;
+}
+
+// Sorts `xs` in place using comparator `less`, with deterministic O(n log n) worst-case time,
+// zero heap allocation, and bounded O(log n) stack space (iterative introsort).
+pub fn sort_by<T: view>(xs: &mut [T], less: fn(&T, &T) -> bool) {
+    let n = xs.len();
+    if n < 2 { return; }
+    if n <= SORT_INSERTION_MAX {
+        insertion_sort(xs, less);
+        return;
+    }
+    let mut lo_stk: [usize; 128] = [0; 128];
+    let mut hi_stk: [usize; 128] = [0; 128];
+    let mut d_stk: [usize; 128] = [0; 128];
+    let mut sp: usize = 0;
+    let mut lo: usize = 0;
+    let mut hi: usize = n;
+    let mut depth: usize = 2 * (63 - n.clz());
+    loop {
+        loop {
+            let len = hi - lo;
+            if len <= SORT_INSERTION_MAX {
+                if len > 1 { insertion_sort(&mut xs[lo..hi], less); }
+                break;
+            }
+            if depth == 0 {
+                heapsort(&mut xs[lo..hi], less);
+                break;
+            }
+            depth = depth - 1;
+            let p = partition(xs, lo, hi, less);
+            let l_len = p - lo;
+            let r_len = hi - (p + 1);
+            if l_len > r_len {
+                if l_len > SORT_INSERTION_MAX {
+                    lo_stk[sp] = lo;
+                    hi_stk[sp] = p;
+                    d_stk[sp] = depth;
+                    sp = sp + 1;
+                } else if l_len > 1 {
+                    insertion_sort(&mut xs[lo..p], less);
+                }
+                lo = p + 1;
+            } else {
+                if r_len > SORT_INSERTION_MAX {
+                    lo_stk[sp] = p + 1;
+                    hi_stk[sp] = hi;
+                    d_stk[sp] = depth;
+                    sp = sp + 1;
+                } else if r_len > 1 {
+                    insertion_sort(&mut xs[p + 1..hi], less);
+                }
+                hi = p;
+            }
+        }
+        if sp == 0 { break; }
+        sp = sp - 1;
+        lo = lo_stk[sp];
+        hi = hi_stk[sp];
+        depth = d_stk[sp];
+    }
+}
+
+// Binary search over a slice ordered consistently with `cmp_target` (< 0 when element < target,
+// 0 when equal, > 0 when element > target). Returns `Ok(i)` on match, or `Err(insert_index)`.
+pub fn binary_search_by<T: view>(xs: &[T], cmp_target: fn(&T) -> i32) -> Result<usize, usize> {
+    let at = panic.user_site();
+    let mut lo: usize = 0;
+    let mut hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let c = cmp_target(&xs[mid]);
+        if c < 0 {
+            lo = mid + 1;
+        } else if c > 0 {
+            hi = mid;
+        } else {
+            return Result.Ok(mid);
+        }
+    }
+    errtrace.restart(at);
+    return Result.Err(lo);
+}
+
+// Whether `xs` is non-decreasing under `less` (no adjacent inversion `less(&xs[i + 1], &xs[i])`).
+pub fn is_sorted_by<T: view>(xs: &[T], less: fn(&T, &T) -> bool) -> bool {
+    if xs.len() < 2 { return true; }
+    for i in 0..xs.len() - 1 {
+        if less(&xs[i + 1], &xs[i]) { return false; }
+    }
+    return true;
 }

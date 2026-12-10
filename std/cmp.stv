@@ -1,0 +1,162 @@
+// std.cmp: Ordering, Eq, and Ord traits with built-in and core std implementations.
+
+import std.core;
+import std.idx;
+import std.mem;
+import std.string;
+
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}
+
+impl core.Copy for Ordering {}
+
+impl Ordering {
+    pub fn is_less(self) -> bool {
+        return ord_rank(self) == 0;
+    }
+
+    pub fn is_eq(self) -> bool {
+        return ord_rank(self) == 1;
+    }
+
+    pub fn is_greater(self) -> bool {
+        return ord_rank(self) == 2;
+    }
+
+    pub fn reverse(self) -> Ordering {
+        return match self {
+            Ordering.Less => Ordering.Greater,
+            Ordering.Equal => Ordering.Equal,
+            Ordering.Greater => Ordering.Less,
+        };
+    }
+}
+
+pub trait Eq {
+    fn eq(&self, other: &Self) -> bool;
+}
+
+pub trait Ord {
+    fn cmp(&self, other: &Self) -> Ordering;
+}
+
+fn cmp_i8(a: i8, b: i8) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+fn cmp_i16(a: i16, b: i16) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+fn cmp_i32(a: i32, b: i32) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+fn cmp_i64(a: i64, b: i64) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+fn cmp_isize(a: isize, b: isize) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+
+fn cmp_u8(a: u8, b: u8) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+fn cmp_u16(a: u16, b: u16) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+fn cmp_u32(a: u32, b: u32) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+fn cmp_u64(a: u64, b: u64) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+fn cmp_usize(a: usize, b: usize) -> Ordering { return if a < b then Ordering.Less else if a > b then Ordering.Greater else Ordering.Equal; }
+
+fn cmp_bytes(a: &[u8], b: &[u8]) -> Ordering {
+    let n = if a.len() < b.len() then a.len() else b.len();
+    for i in 0..n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] then Ordering.Less else Ordering.Greater;
+        }
+    }
+    return cmp_u64(a.len() as u64, b.len() as u64);
+}
+
+fn ord_rank(o: Ordering) -> u8 {
+    return match o {
+        Ordering.Less => 0u8,
+        Ordering.Equal => 1u8,
+        Ordering.Greater => 2u8,
+    };
+}
+
+impl Eq for Ordering {
+    fn eq(&self, other: &Self) -> bool {
+        return ord_rank(*self) == ord_rank(*other);
+    }
+}
+
+impl Ord for Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
+        return cmp_u64(ord_rank(*self) as u64, ord_rank(*other) as u64);
+    }
+}
+
+impl Eq for i8 { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+impl Eq for i16 { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+impl Eq for i32 { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+impl Eq for i64 { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+impl Eq for isize { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+
+impl Eq for u8 { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+impl Eq for u16 { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+impl Eq for u32 { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+impl Eq for u64 { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+impl Eq for usize { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+
+impl Eq for bool { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+impl Eq for char { fn eq(&self, other: &Self) -> bool { return *self == *other; } }
+
+impl Eq for str {
+    fn eq(&self, other: &Self) -> bool {
+        return mem.str_bytes(self).eq(mem.str_bytes(other));
+    }
+}
+
+impl Eq for string.String {
+    fn eq(&self, other: &Self) -> bool {
+        return self.as_bytes().eq(other.as_bytes());
+    }
+}
+
+impl<T> Eq for idx.Id<T> {
+    fn eq(&self, other: &Self) -> bool {
+        return self.raw() == other.raw();
+    }
+}
+
+impl Ord for i8 { fn cmp(&self, other: &Self) -> Ordering { return cmp_i8(*self, *other); } }
+impl Ord for i16 { fn cmp(&self, other: &Self) -> Ordering { return cmp_i16(*self, *other); } }
+impl Ord for i32 { fn cmp(&self, other: &Self) -> Ordering { return cmp_i32(*self, *other); } }
+impl Ord for i64 { fn cmp(&self, other: &Self) -> Ordering { return cmp_i64(*self, *other); } }
+impl Ord for isize { fn cmp(&self, other: &Self) -> Ordering { return cmp_isize(*self, *other); } }
+
+impl Ord for u8 { fn cmp(&self, other: &Self) -> Ordering { return cmp_u8(*self, *other); } }
+impl Ord for u16 { fn cmp(&self, other: &Self) -> Ordering { return cmp_u16(*self, *other); } }
+impl Ord for u32 { fn cmp(&self, other: &Self) -> Ordering { return cmp_u32(*self, *other); } }
+impl Ord for u64 { fn cmp(&self, other: &Self) -> Ordering { return cmp_u64(*self, *other); } }
+impl Ord for usize { fn cmp(&self, other: &Self) -> Ordering { return cmp_usize(*self, *other); } }
+
+impl Ord for bool {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if *self == *other { return Ordering.Equal; }
+        return if *other then Ordering.Less else Ordering.Greater;
+    }
+}
+
+impl Ord for char {
+    fn cmp(&self, other: &Self) -> Ordering {
+        return cmp_u64((*self as u32) as u64, (*other as u32) as u64);
+    }
+}
+
+impl Ord for str {
+    fn cmp(&self, other: &Self) -> Ordering {
+        return cmp_bytes(mem.str_bytes(self), mem.str_bytes(other));
+    }
+}
+
+impl Ord for string.String {
+    fn cmp(&self, other: &Self) -> Ordering {
+        return cmp_bytes(self.as_bytes(), other.as_bytes());
+    }
+}
+
+impl<T> Ord for idx.Id<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        return cmp_u64(self.raw() as u64, other.raw() as u64);
+    }
+}
