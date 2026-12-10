@@ -24,12 +24,14 @@ rm -rf "$am_fixed"
 mkdir -p "$am_fixed/accept" "$am_fixed/refuse"
 if [ -d "$ROOT/tools/ci-step/be-gate/a64mod-texts/accept" ]; then
   for am_p in "$ROOT"/tools/ci-step/be-gate/a64mod-texts/accept/*.ir; do
-    [ -f "$am_p" ] && cp "$am_p" "$am_fixed/accept/"
+    [ -f "$am_p" ] || continue
+    cp "$am_p" "$am_fixed/accept/"
   done
 fi
 if [ -d "$ROOT/tools/ci-step/be-gate/a64mod-texts/refuse" ]; then
   for am_p in "$ROOT"/tools/ci-step/be-gate/a64mod-texts/refuse/*.ir; do
-    [ -f "$am_p" ] && cp "$am_p" "$am_fixed/refuse/"
+    [ -f "$am_p" ] || continue
+    cp "$am_p" "$am_fixed/refuse/"
   done
 fi
 
@@ -232,7 +234,7 @@ while read -r am_set am_f; do
   esac
 done < "$am_dir/inputs.txt"
 am_s3=$(date +%s)
-am_n=$(grep -c . "$am_dir/inputs.txt")
+am_n=$(grep -c . "$am_dir/inputs.txt" || true)
 echo "stage1-be-gate: a64mod: $am_n compared, $am_eq equal (debug $am_n_debug, release $am_n_release, fixed $am_fa); refused by both $am_both (fixed $am_fr); refused by stage0 in a fn body betool marks $am_body; not built $am_nb; $((am_s1 - am_s0)) s stage0 dump, $((am_s2 - am_s1)) s betool, $((am_s3 - am_s2)) s summary"
 awk '{ n[$2]++; e[$2] += $3 } END { for (k in n) print k, n[k], e[k] }' "$am_dir/records.txt" | sort > "$am_dir/kinds.txt"
 echo "stage1-be-gate: a64mod: records (kind compared equal): $(tr '\n' ';' < "$am_dir/kinds.txt" | sed 's/;$//; s/;/; /g')"
