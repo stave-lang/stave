@@ -5,9 +5,11 @@ import profile;
 import be.blocks;
 import be.inplace;
 import be.layout;
+import be.opfam;
 import be.regalloc;
 import ir.model;
 import ir.types;
+import ir.vtypes;
 import ir.generated.ir_text_terminals as tk;
 import std.vec;
 
@@ -134,14 +136,6 @@ fn fault_at(kind: u8, f: usize, msg: &str) -> profile.Fault {
 
 fn frame_too_large(f: usize) -> profile.Fault {
     return fault_at(profile.FK_MALFORMED, f, "stack frame larger than 1 GiB, past the checker's frame bound");
-}
-
-fn is_vec_op(op: u16) -> bool {
-    return (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR) || (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR);
-}
-
-fn is_cmp_op(op: u16) -> bool {
-    return op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE;
 }
 
 fn ccall_argc(name: &[u8]) -> Option<u8> {
@@ -695,7 +689,7 @@ impl Analysis {
                             Option.None => {}
                         }
                     }
-                } else if is_vec_op(op) {
+                } else if opfam.is_vec(op) {
                     has_vec = true;
                 } else if op == tk.IR_T_KW_SLOT {
                     let r = m.ins_res.as_slice()[k];
@@ -1035,7 +1029,7 @@ impl Analysis {
                 continue;
             }
             let ji = j as usize;
-            if !is_cmp_op(m.ins_op.as_slice()[ji]) || m.ins_opnd_n.as_slice()[ji] != 2 { continue; }
+            if !vtypes.is_compare(m.ins_op.as_slice()[ji]) || m.ins_opnd_n.as_slice()[ji] != 2 { continue; }
             let ol = m.ins_opnd_lo.as_slice()[ji] as usize;
             let (ok0, c0) = self.fusible_scalar(m, bd, tys, vlo, ol);
             let (ok1, c1) = self.fusible_scalar(m, bd, tys, vlo, ol + 1);

@@ -24,7 +24,8 @@ test fn a64_emit_emits_aarch64_objin_and_masks_unbuilt() {
     debug.assert(has(s, "rodata \"__stave_strings\" "), "single strings blob emitted");
     debug.assert(has(s, "bss \"app.ZERO\" 8 8\n"), "bss static emitted");
     debug.assert(has(s, "func \"__stave_fmod\" "), "fmod stub emitted");
-    debug.assert(has(s, "unsupported \"app.pending\" \"isel.inst\"\n"), "pending fn masked");
+    debug.assert(has(s, "func \"app.pending\" "), "scalar add fn emitted");
+    debug.assert(!has(s, "unsupported "), "no pending ops remain");
     debug.assert(has(s, "entry \"_start\"\nend\n"), "entry and end emitted");
 }
 
@@ -37,7 +38,8 @@ test fn a64_fns_emits_per_fn_code_roles_and_relocs() {
     debug.assert(has(s, "fns 1\nfn 0 "), "fns header and fn 0");
     debug.assert(has(s, "reloc ") && has(s, " a64_branch26 fn.1 0\n"), "a64_branch26 role reloc");
     debug.assert(!has(s, " trap "), "no trap role on aarch64");
-    debug.assert(has(s, "fn 4 unsupported \"isel.inst\"\n"), "unbuilt fn marked unsupported");
+    debug.assert(has(s, "fn 4 "), "scalar add fn emitted");
+    debug.assert(!has(s, "unsupported "), "no pending ops remain");
     debug.assert(has(s, "end\n"), "fns footer");
 }
 

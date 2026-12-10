@@ -255,8 +255,9 @@ test fn statics_ref_strings_and_bss() {
         "type t0 int u 64",
         "type t1 ptr const t0",
         "str s0 \"hello\"",
-        "static mut d0 t0 init x0000000000000000",
-        "static mut d1 t1 ref 0 str 0 +0",
+        "static 0 t0 \"\"",
+        "static 1 t1 \"\"",
+        "ref 1 0 s0 0",
         "fn @0 app.f() {",
         "b0():",
         "  ret",
@@ -303,7 +304,7 @@ test fn bodiless_fn_ref_and_pending_op() {
         }
     }
 
-    let pend_lines = [
+    let add_lines = [
         "stave.ir 4 \"aarch64-linux\" debug checked",
         "type t0 int s 32",
         "fn @0 app.add(t0, t0) -> t0 {",
@@ -312,13 +313,13 @@ test fn bodiless_fn_ref_and_pending_op() {
         "  ret %2",
         "}",
     ];
-    let ld_pend = read_mod(&pend_lines);
+    let ld_add = read_mod(&add_lines);
     let mut img2 = image.Image.new(image.M_AARCH64, image.Options.debug(image.M_AARCH64));
-    match module.emit(&ld_pend.m, false, features.baseline(ld_pend.m.target), &none, &mut img2) {
+    match module.emit(&ld_add.m, false, features.baseline(ld_add.m.target), &none, &mut img2) {
         Result.Ok(e) => {
-            debug.assert(e.pending.len() == 1 && e.pending.as_slice()[0] == 0, "fn #0 recorded pending");
-            debug.assert(img2.kind(e.func_syms.as_slice()[0] as usize) == image.S_UNDEF, "pending symbol stays undef");
+            debug.assert(e.pending.len() == 0, "fn #0 compiled with no pending ops");
+            debug.assert(img2.kind(e.func_syms.as_slice()[0] as usize) == image.S_FUNC, "compiled fn defined");
         }
-        Result.Err(_) => { debug.assert(false, "pending does not fail module.emit"); }
+        Result.Err(_) => { debug.assert(false, "add compiles in module.emit"); }
     }
 }

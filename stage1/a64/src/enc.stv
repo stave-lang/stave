@@ -59,7 +59,7 @@ impl Lane {
     // The `imm5` of an element index (`dup`, `ins`, `umov`, `smov`).
     fn imm5(self, idx: u32) -> Result<u32, asm.EncError> {
         let c = self.code();
-        enc_range(idx as i64, 0, (15u32 >> c) as i64, 4)?;
+        inst.range(idx as i64, 0, (15u32 >> c) as i64, 4)?;
         return Result.Ok((idx << (c + 1)) | (1u32 << c));
     }
 }
@@ -594,41 +594,17 @@ impl Prefetch {
     }
 }
 
-fn enc_zr(r: asm.Reg) -> Result<u32, asm.EncError> {
-    if r.is_sp() { return Result.Err(asm.EncError.Invalid("sp is not allowed here (register 31 is xzr)")); }
-    return Result.Ok(r.num() as u32);
-}
-
-fn enc_sp(r: asm.Reg) -> Result<u32, asm.EncError> {
-    if r.is_zr() { return Result.Err(asm.EncError.Invalid("xzr is not allowed here (register 31 is sp)")); }
-    return Result.Ok(r.num() as u32);
-}
-
-fn enc_gpr(r: asm.Reg) -> Result<u32, asm.EncError> {
-    if !r.is_gpr() { return Result.Err(asm.EncError.Invalid("needs x0..x30")); }
-    return Result.Ok(r.num() as u32);
-}
-
-fn enc_v(r: asm.VReg) -> u32 {
-    return r.num() as u32;
-}
-
-fn enc_range(imm: i64, lo: i64, hi: i64, bits: u32) -> Result<(), asm.EncError> {
-    if imm >= lo && imm <= hi { return Result.Ok(()); }
-    return Result.Err(asm.EncError.ImmRange.{ imm: imm, bits: bits });
-}
-
 // Splits an 8-bit modified immediate into its `abc` (18:16) and `defgh` (9:5) fields.
 fn imm8_fields(imm8: u32) -> u32 {
     return ((imm8 >> 5) << 16) | ((imm8 & 31) << 5);
 }
 
 fn rr(vd: asm.VReg, vn: asm.VReg) -> u32 {
-    return (enc_v(vn) << 5) | enc_v(vd);
+    return (inst.v(vn) << 5) | inst.v(vd);
 }
 
 fn rrr(vd: asm.VReg, vn: asm.VReg, vm: asm.VReg) -> u32 {
-    return (enc_v(vm) << 16) | rr(vd, vn);
+    return (inst.v(vm) << 16) | rr(vd, vn);
 }
 
 // `sz` (bit 22) of `fcvtl`/`fcvtn`: half<->single is 0, single<->double is 1.
@@ -643,9 +619,9 @@ fn fcvt_narrow_sz(narrow: Arr) -> Result<u32, asm.EncError> {
 // Adds the base register and post-index fields (`Rm` of 31 is the immediate form).
 fn vec_addr(base_word: u32, addr: VecAddr) -> Result<u32, asm.EncError> {
     return match addr {
-        VecAddr.Base(rn) => Result.Ok(base_word | (enc_sp(rn)? << 5)),
-        VecAddr.PostImm(rn) => Result.Ok(base_word | (1u32 << 23) | (0x1fu32 << 16) | (enc_sp(rn)? << 5)),
-        VecAddr.PostReg.{ base, index } => Result.Ok(base_word | (1u32 << 23) | (enc_gpr(index)? << 16) | (enc_sp(base)? << 5)),
+        VecAddr.Base(rn) => Result.Ok(base_word | (inst.sp(rn)? << 5)),
+        VecAddr.PostImm(rn) => Result.Ok(base_word | (1u32 << 23) | (0x1fu32 << 16) | (inst.sp(rn)? << 5)),
+        VecAddr.PostReg.{ base, index } => Result.Ok(base_word | (1u32 << 23) | (inst.gpr(index)? << 16) | (inst.sp(base)? << 5)),
     };
 }
 
@@ -656,7 +632,7 @@ fn prfm_word(op: Prefetch, addr: inst.Addr) -> Result<u32, asm.EncError> {
             return Result.Err(asm.EncError.Invalid("prfm has no writeback form"));
         }
         inst.Addr.Off(rn, off) => {
-            let n = enc_sp(rn)?;
+            let n = inst.sp(rn)?;
             if off >= 0 && (off % 8) == 0 && (off / 8) < 4096 {
                 return Result.Ok(base | (1u32 << 24) | (((off / 8) as% u32) << 10) | (n << 5));
             }
@@ -666,8 +642,8 @@ fn prfm_word(op: Prefetch, addr: inst.Addr) -> Result<u32, asm.EncError> {
             return Result.Err(asm.EncError.ImmRange.{ imm: off, bits: 12 });
         }
         inst.Addr.Idx.{ base: rn, index, ext, scaled } => {
-            let n = enc_sp(rn)?;
-            let m = enc_zr(index)?;
+            let n = inst.sp(rn)?;
+            let m = inst.zr(index)?;
             let sc: u32 = if scaled then 1 else 0;
             return Result.Ok(base | (1u32 << 21) | (m << 16) | (ext.option() << 13) | (sc << 12) | (2u32 << 10) | (n << 5));
         }
@@ -675,15 +651,15 @@ fn prfm_word(op: Prefetch, addr: inst.Addr) -> Result<u32, asm.EncError> {
 }
 
 fn nt_pair_word(load: bool, vs: inst.VecSize, vt1: asm.VReg, vt2: asm.VReg, base: asm.Reg, off: i64) -> Result<u32, asm.EncError> {
-    let n = enc_sp(base)?;
+    let n = inst.sp(base)?;
     let unit: i64 = 1i64 << (vs.scale() as i64);
     if (off % unit) != 0 {
         return Result.Err(asm.EncError.ImmRange.{ imm: off, bits: 7 });
     }
     let scaled = off / unit;
-    enc_range(scaled, -64, 63, 7)?;
-    let t1 = enc_v(vt1);
-    let t2 = enc_v(vt2);
+    inst.range(scaled, -64, 63, 7)?;
+    let t1 = inst.v(vt1);
+    let t2 = inst.v(vt2);
     if load && t1 == t2 {
         return Result.Err(asm.EncError.Invalid("ldp with the same register twice"));
     }
@@ -729,7 +705,7 @@ impl asm.Asm {
     // `ext vd.T, vn.T, vm.T, #index` (`8b` or `16b`; `index` in bytes).
     pub fn vext(&mut self, arr: Arr, vd: asm.VReg, vn: asm.VReg, vm: asm.VReg, index: u32) -> Result<(), asm.EncError> {
         if !arr.has(B) { return Result.Err(asm.EncError.Invalid("ext needs 8b or 16b")); }
-        enc_range(index as i64, 0, (arr.lanes() - 1) as i64, 4)?;
+        inst.range(index as i64, 0, (arr.lanes() - 1) as i64, 4)?;
         return self.simd_emit(0x2e00_0000 | arr.q() | (index << 11) | rrr(vd, vn, vm));
     }
 
@@ -742,7 +718,7 @@ impl asm.Asm {
     // `first` (numbers wrap from `v31` to `v0`); `8b` or `16b`.
     pub fn vtbl(&mut self, op: Tbl, arr: Arr, vd: asm.VReg, first: asm.VReg, n: u8, vm: asm.VReg) -> Result<(), asm.EncError> {
         if !arr.has(B) { return Result.Err(asm.EncError.Invalid("tbl/tbx need 8b or 16b")); }
-        enc_range(n as i64, 1, 4, 2)?;
+        inst.range(n as i64, 1, 4, 2)?;
         let x: u32 = match op {
             Tbl.Tbl => 0u32,
             Tbl.Tbx => 1u32,
@@ -875,7 +851,7 @@ impl asm.Asm {
     pub fn vshll(&mut self, sign: Sign, src: Arr, vd: asm.VReg, vn: asm.VReg, shift: u32) -> Result<(), asm.EncError> {
         if !src.has(BHS) { return Result.Err(asm.EncError.Invalid("widening needs 8-, 16- or 32-bit source lanes")); }
         let esize = src.lane().bits();
-        enc_range(shift as i64, 0, (esize - 1) as i64, 3)?;
+        inst.range(shift as i64, 0, (esize - 1) as i64, 3)?;
         return self.simd_emit(0x0f00_a400 | src.q() | (sign.u() << 29) | ((esize + shift) << 16) | rr(vd, vn));
     }
 
@@ -895,7 +871,7 @@ impl asm.Asm {
     pub fn vshrn(&mut self, round: bool, dst: Arr, vd: asm.VReg, vn: asm.VReg, shift: u32) -> Result<(), asm.EncError> {
         if !dst.has(BHS) { return Result.Err(asm.EncError.Invalid("narrowing needs 8-, 16- or 32-bit destination lanes")); }
         let esize = dst.lane().bits();
-        enc_range(shift as i64, 1, esize as i64, 4)?;
+        inst.range(shift as i64, 1, esize as i64, 4)?;
         let opcode: u32 = if round then 0x11 else 0x10;
         return self.simd_emit(0x0f00_0400 | dst.q() | ((2 * esize - shift) << 16) | (opcode << 11) | rr(vd, vn));
     }
@@ -971,10 +947,10 @@ impl asm.Asm {
         };
         let mut field: u32 = 0;
         if left {
-            enc_range(imm as i64, 0, (esize - 1) as i64, 6)?;
+            inst.range(imm as i64, 0, (esize - 1) as i64, 6)?;
             field = esize + imm;
         } else {
-            enc_range(imm as i64, 1, esize as i64, 7)?;
+            inst.range(imm as i64, 1, esize as i64, 7)?;
             field = 2 * esize - imm;
         }
         return self.simd_emit(0x0f00_0400 | arr.q() | (u << 29) | (field << 16) | (opcode << 11) | rr(vd, vn));
@@ -984,8 +960,8 @@ impl asm.Asm {
 
     // `dup vd.T, wn/xn` (`xn` for `2d`).
     pub fn dup_gpr(&mut self, arr: Arr, vd: asm.VReg, rn: asm.Reg) -> Result<(), asm.EncError> {
-        let n = enc_zr(rn)?;
-        return self.simd_emit(0x0e00_0c00 | arr.q() | (1u32 << (16 + arr.size())) | (n << 5) | enc_v(vd));
+        let n = inst.zr(rn)?;
+        return self.simd_emit(0x0e00_0c00 | arr.q() | (1u32 << (16 + arr.size())) | (n << 5) | inst.v(vd));
     }
 
     // `dup vd.T, vn.<lane>[idx]`; the lane size comes from `arr`.
@@ -1002,34 +978,34 @@ impl asm.Asm {
 
     // `ins vd.<lane>[idx], wn/xn` (`mov`; `xn` for `d`).
     pub fn ins_gpr(&mut self, lane: Lane, vd: asm.VReg, idx: u32, rn: asm.Reg) -> Result<(), asm.EncError> {
-        let n = enc_zr(rn)?;
+        let n = inst.zr(rn)?;
         let imm5 = lane.imm5(idx)?;
-        return self.simd_emit(0x4e00_1c00 | (imm5 << 16) | (n << 5) | enc_v(vd));
+        return self.simd_emit(0x4e00_1c00 | (imm5 << 16) | (n << 5) | inst.v(vd));
     }
 
     // `ins vd.<lane>[dst_idx], vn.<lane>[src_idx]` (`mov`).
     pub fn ins_elem(&mut self, lane: Lane, vd: asm.VReg, dst_idx: u32, vn: asm.VReg, src_idx: u32) -> Result<(), asm.EncError> {
         let imm5 = lane.imm5(dst_idx)?;
         let c = lane.code();
-        enc_range(src_idx as i64, 0, (15u32 >> c) as i64, 4)?;
+        inst.range(src_idx as i64, 0, (15u32 >> c) as i64, 4)?;
         return self.simd_emit(0x6e00_0400 | (imm5 << 16) | ((src_idx << c) << 11) | rr(vd, vn));
     }
 
     // `umov wd, vn.<lane>[idx]` (`b`, `h`, `s`) or `umov xd, vn.d[idx]`; both print as `mov` for
     // `s` and `d`.
     pub fn umov(&mut self, lane: Lane, rd: asm.Reg, vn: asm.VReg, idx: u32) -> Result<(), asm.EncError> {
-        let d = enc_zr(rd)?;
+        let d = inst.zr(rd)?;
         let imm5 = lane.imm5(idx)?;
         let q: u32 = match lane {
             Lane.D => 1u32 << 30,
             _ => 0u32,
         };
-        return self.simd_emit(0x0e00_3c00 | q | (imm5 << 16) | (enc_v(vn) << 5) | d);
+        return self.simd_emit(0x0e00_3c00 | q | (imm5 << 16) | (inst.v(vn) << 5) | d);
     }
 
     // `smov wd/xd, vn.<lane>[idx]` (`b`, `h` into either width; `s` into `xd`).
     pub fn smov(&mut self, lane: Lane, w: asm.Width, rd: asm.Reg, vn: asm.VReg, idx: u32) -> Result<(), asm.EncError> {
-        let d = enc_zr(rd)?;
+        let d = inst.zr(rd)?;
         let widen_ok = match (lane, w) {
             (Lane.D, _) | (Lane.S, asm.Width.W) => false,
             _ => true,
@@ -1040,7 +1016,7 @@ impl asm.Asm {
             asm.Width.X => 1u32 << 30,
             asm.Width.W => 0u32,
         };
-        return self.simd_emit(0x0e00_2c00 | q | (imm5 << 16) | (enc_v(vn) << 5) | d);
+        return self.simd_emit(0x0e00_2c00 | q | (imm5 << 16) | (inst.v(vn) << 5) | d);
     }
 
     // ---- immediates ----
@@ -1062,7 +1038,7 @@ impl asm.Asm {
             return Result.Err(asm.EncError.Invalid("no movi/mvni form for this arrangement and shift"));
         }
         let inv: u32 = if invert then 1 else 0;
-        return self.simd_emit(0x0f00_0400 | arr.q() | (inv << 29) | (cmode << 12) | imm8_fields(imm8 as u32) | enc_v(vd));
+        return self.simd_emit(0x0f00_0400 | arr.q() | (inv << 29) | (cmode << 12) | imm8_fields(imm8 as u32) | inst.v(vd));
     }
 
     // `movi vd.T, #imm8{, shift}`: `8b`/`16b` (no shift), `4h`/`8h`, `2s`/`4s`.
@@ -1086,7 +1062,7 @@ impl asm.Asm {
                 return Result.Err(asm.EncError.Invalid("movi 2d bytes must be 0x00 or 0xff"));
             }
         }
-        return self.simd_emit(0x6f00_e400 | imm8_fields(imm8) | enc_v(vd));
+        return self.simd_emit(0x6f00_e400 | imm8_fields(imm8) | inst.v(vd));
     }
 
     // `fmov vd.T, #imm` (`2s`, `4s`, `2d`) for the values `encode_fp8` accepts.
@@ -1101,7 +1077,7 @@ impl asm.Asm {
             Arr.D2 => 1u32 << 29,
             _ => 0u32,
         };
-        return self.simd_emit(0x0f00_f400 | arr.q() | op | imm8_fields(imm8) | enc_v(vd));
+        return self.simd_emit(0x0f00_f400 | arr.q() | op | imm8_fields(imm8) | inst.v(vd));
     }
 
     // ---- loads and stores ----
@@ -1118,7 +1094,7 @@ impl asm.Asm {
             return Result.Err(asm.EncError.ImmRange.{ imm: n as i64, bits: 2 });
         }
         let lbit: u32 = if load then 1 else 0;
-        let w = 0x0c00_0000 | arr.q() | (lbit << 22) | (opcode << 12) | (arr.size() << 10) | enc_v(first);
+        let w = 0x0c00_0000 | arr.q() | (lbit << 22) | (opcode << 12) | (arr.size() << 10) | inst.v(first);
         let enc = vec_addr(w, addr)?;
         return self.simd_emit(enc);
     }
@@ -1135,7 +1111,7 @@ impl asm.Asm {
 
     // `ld1r {vt.T}, addr` (load one element and replicate it).
     pub fn ld1r(&mut self, arr: Arr, vt: asm.VReg, addr: VecAddr) -> Result<(), asm.EncError> {
-        let w = 0x0d40_c000 | arr.q() | (arr.size() << 10) | enc_v(vt);
+        let w = 0x0d40_c000 | arr.q() | (arr.size() << 10) | inst.v(vt);
         let enc = vec_addr(w, addr)?;
         return self.simd_emit(enc);
     }

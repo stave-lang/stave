@@ -8,10 +8,12 @@ import cg;
 import enc;
 import inst;
 import be.layout;
+import be.opfam;
 import ir.arith;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
+import obj.image;
 
 const SELECT_UNROLL: i64 = 64;
 
@@ -56,10 +58,6 @@ fn value_tid(g: &cg.Cg, o: cg.Opnd) -> Result<u32, cg.Fault> {
     return Result.Ok(t);
 }
 
-fn is_pow2(x: u64) -> bool {
-    return x != 0 && (x & (x - 1)) == 0;
-}
-
 fn tzcnt64(x: u64) -> u32 {
     if x == 0 { return 64; }
     let mut v = x;
@@ -95,7 +93,7 @@ fn const_elem(k: Option<arith.I128>, len: u64) -> Option<u64> {
     };
 }
 
-fn cmp_imm12(c: Option<arith.I128>) -> (bool, bool, u64) {
+pub fn cmp_imm12(c: Option<arith.I128>) -> (bool, bool, u64) {
     match c {
         Option.Some(v) => {
             if v.hi == 0 && v.lo < 4096 { return (true, false, v.lo); }
@@ -131,14 +129,6 @@ fn fcond(op: u16) -> asm.Cond {
     if op == tk.IR_T_KW_LE { return asm.Cond.Ls; }
     if op == tk.IR_T_KW_GT { return asm.Cond.Gt; }
     return asm.Cond.Ge;
-}
-
-fn mirror_cmp(op: u16) -> u16 {
-    if op == tk.IR_T_KW_LT { return tk.IR_T_KW_GT; }
-    if op == tk.IR_T_KW_LE { return tk.IR_T_KW_GE; }
-    if op == tk.IR_T_KW_GT { return tk.IR_T_KW_LT; }
-    if op == tk.IR_T_KW_GE { return tk.IR_T_KW_LE; }
-    return op;
 }
 
 fn is_fn_opnd(g: &cg.Cg, o: cg.Opnd) -> bool {
@@ -551,7 +541,7 @@ pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
         let tmp = a;
         a = bo;
         bo = tmp;
-        op = mirror_cmp(op);
+        op = opfam.mirror_cmp(op);
     }
     let ra = g.use_g(a)?;
     let (is_imm, is_neg, mag) = cmp_imm12(g.int_const(bo));
@@ -623,7 +613,7 @@ fn compare(g: &mut cg.Cg, op_in: u16, a_in: cg.Opnd, bo_in: cg.Opnd, v: u32) -> 
                 let tmp = a;
                 a = bo;
                 bo = tmp;
-                op = mirror_cmp(op);
+                op = opfam.mirror_cmp(op);
             }
             let ra = g.use_g(a)?;
             let (is_imm, is_neg, mag) = cmp_imm12(g.int_const(bo));
@@ -694,8 +684,8 @@ fn mchunk(g: &mut cg.Cg, o: cg.Opnd, sz: inst.MemSize, k: i64, rt: asm.Reg) -> R
     return Result.Err(cg.bad("aggregate operand must be a value"));
 }
 
-fn select_tail(g: &mut cg.Cg, ab: asm.Reg, ao: i64, bb: asm.Reg, bo: i64, db: asm.Reg, dof: i64, from: i64, size: u32) -> Result<(), cg.Fault> {
-    let mut k = from;
+fn select_tail(g: &mut cg.Cg, ab: asm.Reg, ao: i64, bb: asm.Reg, bo: i64, db: asm.Reg, dof: i64, start_off: i64, size: u32) -> Result<(), cg.Fault> {
+    let mut k = start_off;
     let szs: [i64; 3] = [4, 2, 1];
     let mszs: [inst.MemSize; 3] = [inst.MemSize.W, inst.MemSize.H, inst.MemSize.B];
     for idx in 0..3 {
@@ -713,9 +703,9 @@ fn select_tail(g: &mut cg.Cg, ab: asm.Reg, ao: i64, bb: asm.Reg, bo: i64, db: as
 
 fn select_mem(g: &mut cg.Cg, rc: asm.Reg, h: i64, a: cg.Opnd, bo: cg.Opnd, size: u32) -> Result<(), cg.Fault> {
     let n8 = (size / 8) as i64;
-    let tail = (size % 8) != 0;
+    let has_tail = (size % 8) != 0;
     let both_vals = a.kind == model.O_VALUE && bo.kind == model.O_VALUE;
-    if !both_vals && (tail || n8 > SELECT_UNROLL) {
+    if !both_vals && (has_tail || n8 > SELECT_UNROLL) {
         return Result.Err(cg.bad("aggregate operand must be a value"));
     }
     if n8 <= SELECT_UNROLL {
@@ -728,7 +718,7 @@ fn select_mem(g: &mut cg.Cg, rc: asm.Reg, h: i64, a: cg.Opnd, bo: cg.Opnd, size:
             g.st(inst.MemSize.X, cg.s15(), cg.SP, h + 8 * k)?;
             k = k + 1;
         }
-        if both_vals && tail {
+        if both_vals && has_tail {
             return select_tail(g, cg.SP, g.home(a.id), cg.SP, g.home(bo.id), cg.SP, h, n8 * 8, size);
         }
         return Result.Ok(());
@@ -751,7 +741,7 @@ fn select_mem(g: &mut cg.Cg, rc: asm.Reg, h: i64, a: cg.Opnd, bo: cg.Opnd, size:
     cg.ck(g.a.str(inst.MemSize.X, cg.s15(), inst.Addr.Post(pd, 8)))?;
     cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.s17(), cg.s17(), 1))?;
     cg.ck(g.a.cbnz(cg.X, cg.s17(), top))?;
-    if !tail { return Result.Ok(()); }
+    if !has_tail { return Result.Ok(()); }
     let at = -(n8 * 8);
     return select_tail(g, pa, at, pb, at, pd, at, n8 * 8, size);
 }
@@ -809,7 +799,7 @@ fn select_op(g: &mut cg.Cg, t: abi.Ty, c: cg.Opnd, a: cg.Opnd, bo: cg.Opnd, v: u
 
 fn index_addr(g: &mut cg.Cg, base: asm.Reg, idx: asm.Reg, stride: u64) -> Result<(), cg.Fault> {
     if stride == 0 { return Result.Ok(()); }
-    if is_pow2(stride) {
+    if image.is_pow2(stride) {
         return cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, base, base, idx, inst.Shift.Lsl, tzcnt64(stride)));
     }
     let t = g.tmp_g()?;
@@ -981,7 +971,7 @@ fn prefetch_op(g: &mut cg.Cg, op: u16, p: cg.Opnd, idx: cg.Opnd) -> Result<(), c
             let ri = g.use_g(idx)?;
             if stride == 0 {
                 cg.ck(g.a.mov(cg.X, t, rb))?;
-            } else if is_pow2(stride) {
+            } else if image.is_pow2(stride) {
                 cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, t, rb, ri, inst.Shift.Lsl, tzcnt64(stride)))?;
             } else {
                 let s = g.tmp_g()?;
@@ -1034,7 +1024,7 @@ fn elem_addr(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let ri = g.use_g(idx)?;
     let rd = g.def_g(v)?;
     if stride == 0 { return cg.ck(g.a.mov(cg.X, rd, rb)); }
-    if is_pow2(stride) {
+    if image.is_pow2(stride) {
         return cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, rd, rb, ri, inst.Shift.Lsl, tzcnt64(stride)));
     }
     let t = g.tmp_g()?;

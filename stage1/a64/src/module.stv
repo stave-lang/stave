@@ -254,29 +254,16 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
     });
 }
 
-fn pending_sym(func_syms: &[u32], pending: &[u32], s: u32) -> bool {
-    for k in 0..pending.len() {
-        if func_syms[pending[k] as usize] == s { return true; }
-    }
-    return false;
-}
-
-impl Emitted {
-    pub fn holds_pending(&self, s: u32) -> bool {
-        return pending_sym(self.func_syms.as_slice(), self.pending.as_slice(), s);
-    }
-}
-
 // Defines empty `__stave_stack_table` and zero `__stave_reserve_table` unless already defined by
 // the caller or held by a compiled function collision.
 pub fn finish(img: &mut image.Image, e: &Emitted) -> Result<(), cg.Fault> {
-    if img.kind(e.stack_table as usize) == image.S_UNDEF && !e.holds_pending(e.stack_table) {
+    if img.kind(e.stack_table as usize) == image.S_UNDEF && !link.pending_sym(e.func_syms.as_slice(), e.pending.as_slice(), e.stack_table) {
         let none = [0u32; 0];
         let zero = [0u64; 0];
         let r = stub.define_stack_table(img, e.stack_table, 0, 0, &none, &zero);
         stubs.defined(img, r, e.stack_table)?;
     }
-    if img.kind(e.reserve_table as usize) == image.S_UNDEF && !e.holds_pending(e.reserve_table) {
+    if img.kind(e.reserve_table as usize) == image.S_UNDEF && !link.pending_sym(e.func_syms.as_slice(), e.pending.as_slice(), e.reserve_table) {
         let mut slots = vec.Vec::<u64>.with_capacity(e.reserve_count as usize);
         for _ in 0..e.reserve_count {
             slots.push(0);

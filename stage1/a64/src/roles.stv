@@ -68,17 +68,6 @@ impl Roles {
     }
 }
 
-fn dir_part(path: &[u8], split: usize) -> &[u8] from path {
-    if split == 0 { return mem.str_bytes("."); }
-    return &path[0..split - 1];
-}
-
-fn site_file_eq(a: &[u8], b: &[u8]) -> bool {
-    let sa = link.split_file(a);
-    let sb = link.split_file(b);
-    return dir_part(a, sa).eq(dir_part(b, sb)) && a[sa..a.len()].eq(&b[sb..b.len()]);
-}
-
 fn fixed_role_name(k: u32) -> &str {
     if k == ROLE_STRINGS { return "strings"; }
     if k == ROLE_MAIN { return "main"; }
@@ -155,7 +144,7 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
         let path = m.site_file.row(s);
         let mut at = files.len();
         for j in 0..files.len() {
-            if site_file_eq(m.site_file.row(files.as_slice()[j] as usize), path) {
+            if link.same_file(m.site_file.row(files.as_slice()[j] as usize), path) {
                 at = j;
                 break;
             }

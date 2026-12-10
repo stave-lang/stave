@@ -9,6 +9,7 @@ import inst;
 import profile;
 import roles;
 import be.layout;
+import be.link;
 import ir.arith;
 import ir.bytes;
 import ir.model;
@@ -135,19 +136,7 @@ impl Opnd {
 }
 
 // Contiguous slice of `model.opnd_kind` / `model.opnd_id` rows.
-pub struct Args {
-    pub lo: u32,
-    pub n: u32,
-}
-
-impl Copy for Args {}
-
-impl Args {
-    pub fn rest(self, k: u32) -> Args {
-        if k >= self.n { return Args.{ lo: self.lo + self.n, n: 0 }; }
-        return Args.{ lo: self.lo + k, n: self.n - k };
-    }
-}
+pub type Args = link.Args;
 
 pub fn mem_size(code: u8) -> inst.MemSize {
     if code == abi.MS_B { return inst.MemSize.B; }
@@ -194,10 +183,6 @@ pub fn fits(off: i64, scale: u32) -> bool {
     return off >= -256 && off <= 255;
 }
 
-fn pow2_f64(k: i32) -> f64 {
-    return mem.f64_from_bits(((k + 1023) as% u64) << 52);
-}
-
 // Decodes IEEE binary16 or bfloat16 bits into exact `f64`, matching `arith.to_f64`.
 pub fn half_to_f64(bits: u16, is_bf16: bool) -> f64 {
     let exp_bits: u32 = if is_bf16 then 8 else 5;
@@ -220,7 +205,7 @@ pub fn half_to_f64(bits: u16, is_bf16: bool) -> f64 {
         mant = m | (1u32 << man_bits);
         exp = (e as% i32) - bias - (man_bits as% i32);
     }
-    return sign * (mant as f64) * pow2_f64(exp);
+    return sign * (mant as f64) * link.pow2_f64(exp);
 }
 
 // Module-wide symbols, layouts, classified types, and per-fn reserve slots.
@@ -361,7 +346,7 @@ pub view struct Cg {
     pub reserve_below: u64,
 }
 
-fn bad_v_use(v: u32, k: analysis.Vk, tail: &str) -> Fault {
+fn bad_v_use(v: u32, k: analysis.Vk, msg_tail: &str) -> Fault {
     let mut msg = vec.Vec::<u8>.new();
     bytes.push_str(&mut msg, "%");
     bytes.push_u32(&mut msg, v);
@@ -374,7 +359,7 @@ fn bad_v_use(v: u32, k: analysis.Vk, tail: &str) -> Fault {
         analysis.Vk.Slot => { bytes.push_str(&mut msg, "Slot"); }
     }
     bytes.push_str(&mut msg, ") ");
-    bytes.push_str(&mut msg, tail);
+    bytes.push_str(&mut msg, msg_tail);
     return fault_bytes(FK_MALFORMED, msg);
 }
 
@@ -437,15 +422,15 @@ impl Cg {
     // ---- instructions and operands ----
 
     pub fn op(&self, i: u32) -> u16 {
-        return self.m.ins_op.as_slice()[i as usize];
+        return link.ins_op(self.m, i);
     }
 
     pub fn ins_ty(&self, i: u32) -> u32 {
-        return self.m.ins_ty.as_slice()[i as usize];
+        return link.ins_ty(self.m, i);
     }
 
     pub fn ins_res(&self, i: u32) -> u32 {
-        return self.m.ins_res.as_slice()[i as usize];
+        return link.ins_res(self.m, i);
     }
 
     pub fn site(&self, i: u32) -> u32 {

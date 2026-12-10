@@ -4,12 +4,15 @@
 import abi;
 import analysis;
 import asm;
+import cast;
 import cg;
 import inst;
-import profile;
-import be.blocks;
+import intrin;
+import isel;
+import simd;
+import be.layout;
+import be.opfam;
 import ir.arith;
-import ir.bytes;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
@@ -321,7 +324,7 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
                 cg.ck(g.a.str(inst.MemSize.X, cg.ZR, inst.Addr.Off(cg.SP, 0)))?;
             }
         } else {
-            cg.ck(g.a.mov_imm(cg.X, cg.s16(), pages as u64))?;
+            cg.ck(g.a.mov_imm(cg.X, cg.s16(), pages as% u64))?;
             let l = g.a.new_label();
             cg.ck(g.a.bind(l))?;
             cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, 4096))?;
@@ -329,12 +332,12 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
             cg.ck(g.a.addsub_imm(inst.AddSub.Subs, cg.X, cg.s16(), cg.s16(), 1))?;
             cg.ck(g.a.b_cond(asm.Cond.Ne, l))?;
         }
-        let rest = (frame % 4096) as u64;
+        let rest = (frame % 4096) as% u64;
         if rest != 0 {
             cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, rest))?;
         }
     } else if frame > 0 {
-        cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, frame as u64))?;
+        cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.SP, cg.SP, frame as% u64))?;
     }
     if g.has_reserve {
         let sym = g.cx.reserve_sym;
@@ -348,11 +351,11 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         cg.ck(g.a.mov(cg.X, cg.s17(), cg.SP))?;
         cg.ck(g.a.addsub_reg(inst.AddSub.Sub, cg.X, cg.s16(), cg.s17(), cg.s16(), inst.Shift.Lsl, 0))?;
         let top = g.a.new_label();
-        let test = g.a.new_label();
-        cg.ck(g.a.b(test))?;
+        let test_lbl = g.a.new_label();
+        cg.ck(g.a.b(test_lbl))?;
         cg.ck(g.a.bind(top))?;
         cg.ck(g.a.ldr(inst.MemSize.X, cg.ZR, inst.Addr.Off(cg.s17(), 0)))?;
-        cg.ck(g.a.bind(test))?;
+        cg.ck(g.a.bind(test_lbl))?;
         cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, cg.s17(), cg.s17(), stub.PROBE_STRIDE))?;
         cg.ck(g.a.cmp(cg.X, cg.s17(), cg.s16()))?;
         cg.ck(g.a.b_cond(asm.Cond.Hi, top))?;
@@ -370,7 +373,7 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     let nsaved = g.an.saved.len();
     for k in 0..nsaved {
         let sr = g.an.saved.as_slice()[k];
-        let off = -8i64 * ((k as i64) + 1);
+        let off = -8i64 * ((k as% i64) + 1);
         if sr.fp {
             g.stf(inst.VecSize.D, cg.vr(sr.reg), asm.FP, off)?;
         } else {
@@ -487,7 +490,7 @@ fn epilogue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     let nsaved = g.an.saved.len();
     for k in 0..nsaved {
         let sr = g.an.saved.as_slice()[k];
-        let off = -8i64 * ((k as i64) + 1);
+        let off = -8i64 * ((k as% i64) + 1);
         if sr.fp {
             g.ldf(inst.VecSize.D, cg.vr(sr.reg), asm.FP, off)?;
         } else {
@@ -559,6 +562,8 @@ fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
         simple = true;
     } else if op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV {
         simple = float;
+    } else if opfam.is_vec(op) {
+        simple = simd.in_place(g, op, k, p);
     }
     return if simple then rp else cg.NOREG;
 }
@@ -897,143 +902,6 @@ fn emit_move(g: &mut cg.Cg, dst: PLoc, src: PSrc, ty: PTy) -> Result<(), cg.Faul
 
 // ---- terminators and compare fusion ----
 
-pub fn bf16_bits_to_f32(g: &mut cg.Cg, ra: asm.Reg, rd: asm.Reg) -> Result<(), cg.Fault> {
-    cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.W, cg.s15(), ra, 16))?;
-    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, cg.s16(), cg.s15(), 0x7fff_ffffu64))?;
-    cg.ck(g.a.mov_imm(cg.W, cg.s17(), 0x7f80_0000u64))?;
-    cg.ck(g.a.cmp(cg.W, cg.s16(), cg.s17()))?;
-    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, cg.s16(), cg.s15(), 0x8000_0000u64))?;
-    cg.ck(g.a.logic_imm(inst.Logic.Orr, cg.W, cg.s16(), cg.s16(), 0x7fc0_0000u64))?;
-    return cg.ck(g.a.csel(cg.W, rd, cg.s16(), cg.s15(), asm.Cond.Hi));
-}
-
-pub fn half_to_f32(g: &mut cg.Cg, ra: asm.Reg, rd: asm.VReg, is_bf16: bool) -> Result<(), cg.Fault> {
-    if is_bf16 {
-        bf16_bits_to_f32(g, ra, cg.s15())?;
-        return cg.ck(g.a.fmov_from_gpr(asm.Fp.S, rd, cg.s15()));
-    }
-    cg.ck(g.a.fmov_from_gpr(asm.Fp.S, rd, ra))?;
-    g.a.fcvt_from_f16(asm.Fp.S, rd, rd);
-    return Result.Ok(());
-}
-
-fn float_in(g: &mut cg.Cg, o: cg.Opnd, s: abi.Sc) -> Result<(asm.VReg, asm.Fp), cg.Fault> {
-    if !s.is_half() {
-        let r = g.use_f(o, s)?;
-        return Result.Ok((r, s.fp()));
-    }
-    let rd = g.tmp_f()?;
-    let is_bf16 = match s {
-        abi.Sc.BF16 => true,
-        _ => false,
-    };
-    match g.half_bits(o) {
-        Option.Some(bits) => {
-            let fv = cg.half_to_f64(bits as% u16, is_bf16);
-            let bits32 = mem.f32_bits(fv as f32) as u64;
-            g.mat_f(rd, asm.Fp.S, bits32)?;
-        }
-        Option.None => {
-            let ra = g.use_g(o)?;
-            half_to_f32(g, ra, rd, is_bf16)?;
-        }
-    }
-    return Result.Ok((rd, asm.Fp.S));
-}
-
-fn mirror_cmp(op: u16) -> u16 {
-    if op == tk.IR_T_KW_LT { return tk.IR_T_KW_GT; }
-    if op == tk.IR_T_KW_LE { return tk.IR_T_KW_GE; }
-    if op == tk.IR_T_KW_GT { return tk.IR_T_KW_LT; }
-    if op == tk.IR_T_KW_GE { return tk.IR_T_KW_LE; }
-    return op;
-}
-
-fn icond(op: u16, signed: bool) -> asm.Cond {
-    if op == tk.IR_T_KW_EQ { return asm.Cond.Eq; }
-    if op == tk.IR_T_KW_NE { return asm.Cond.Ne; }
-    if signed {
-        if op == tk.IR_T_KW_LT { return asm.Cond.Lt; }
-        if op == tk.IR_T_KW_LE { return asm.Cond.Le; }
-        if op == tk.IR_T_KW_GT { return asm.Cond.Gt; }
-        return asm.Cond.Ge;
-    }
-    if op == tk.IR_T_KW_LT { return asm.Cond.Lo; }
-    if op == tk.IR_T_KW_LE { return asm.Cond.Ls; }
-    if op == tk.IR_T_KW_GT { return asm.Cond.Hi; }
-    return asm.Cond.Hs;
-}
-
-fn fcond(op: u16) -> asm.Cond {
-    if op == tk.IR_T_KW_EQ { return asm.Cond.Eq; }
-    if op == tk.IR_T_KW_NE { return asm.Cond.Ne; }
-    if op == tk.IR_T_KW_LT { return asm.Cond.Mi; }
-    if op == tk.IR_T_KW_LE { return asm.Cond.Ls; }
-    if op == tk.IR_T_KW_GT { return asm.Cond.Gt; }
-    return asm.Cond.Ge;
-}
-
-fn in_imm12(c: arith.I128) -> bool {
-    return c.hi == 0 && c.lo < 4096;
-}
-
-fn in_neg_imm12(c: arith.I128) -> (bool, u64) {
-    if c.hi != 0xffff_ffff_ffff_ffffu64 || c.lo == 0 { return (false, 0u64); }
-    let mag = 0u64 -% c.lo;
-    if mag < 4096 { return (true, mag); }
-    return (false, 0u64);
-}
-
-// Emits release fused compare `i` as flags only; returns the condition under which compare is true.
-pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
-    let args = g.args(i);
-    if args.n != 2 { return Result.Err(cg.bad("compare operands")); }
-    let mut op = g.op(i);
-    let mut a = g.opnd(args.lo);
-    let mut bo = g.opnd(args.lo + 1);
-    let ot = match g.otype(a) {
-        Option.Some(t) => Option.Some(t),
-        Option.None => g.otype(bo),
-    };
-    let s = match ot {
-        Option.Some(abi.Ty.Sc(sc)) => sc,
-        _ => { return Result.Err(cg.bad("fused compare of a non-scalar")); }
-    };
-    if s.float_fmt().is_some() {
-        let (fa, fp) = float_in(g, a, s)?;
-        let (fb, _) = float_in(g, bo, s)?;
-        g.a.fcmp(fp, fa, fb);
-        return Result.Ok(fcond(op));
-    }
-    if g.int_const(a).is_some() && g.int_const(bo).is_none() {
-        let tmp = a;
-        a = bo;
-        bo = tmp;
-        op = mirror_cmp(op);
-    }
-    let ra = g.use_g(a)?;
-    match g.int_const(bo) {
-        Option.Some(k) => {
-            if in_imm12(k) {
-                cg.ck(g.a.cmp_imm(cg.X, ra, k.lo))?;
-            } else {
-                let (is_neg, mag) = in_neg_imm12(k);
-                if is_neg {
-                    cg.ck(g.a.cmn_imm(cg.X, ra, mag))?;
-                } else {
-                    let rb = g.use_g(bo)?;
-                    cg.ck(g.a.cmp(cg.X, ra, rb))?;
-                }
-            }
-        }
-        Option.None => {
-            let rb = g.use_g(bo)?;
-            cg.ck(g.a.cmp(cg.X, ra, rb))?;
-        }
-    }
-    return Result.Ok(icond(op, s.signed()));
-}
-
 fn next_block(g: &cg.Cg) -> u32 {
     if g.at + 1 < g.an.emit.len() { return g.an.emit.as_slice()[g.at + 1]; }
     return cg.NONE;
@@ -1087,14 +955,14 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
             Option.None => {}
         }
         let fused = g.fused_of(blk);
-        let mut test = Test.Reg(cg.ZR);
+        let mut cond_test = Test.Reg(cg.ZR);
         if fused == cg.NONE {
             let rc = g.use_g(cond)?;
             g.flush_live_out()?;
-            test = Test.Reg(rc);
+            cond_test = Test.Reg(rc);
         } else {
             g.flush_live_out()?;
-            test = Test.Flags(compare_flags(g, fused)?);
+            cond_test = Test.Flags(isel.compare_flags(g, fused)?);
         }
         let ta = has_copies(g, then_t);
         let ea = has_copies(g, els_t);
@@ -1104,21 +972,21 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
         let le = g.labels.as_slice()[els_blk as usize];
         if !ta && !ea {
             if next_block(g) == els_blk {
-                return branch_if(g, test, lt);
+                return branch_if(g, cond_test, lt);
             } else if next_block(g) == then_blk {
-                return branch_unless(g, test, le);
+                return branch_unless(g, cond_test, le);
             } else {
-                branch_if(g, test, lt)?;
+                branch_if(g, cond_test, lt)?;
                 return cg.ck(g.a.b(le));
             }
         }
         if !ta {
-            branch_if(g, test, lt)?;
+            branch_if(g, cond_test, lt)?;
             edge(g, els_t)?;
             return jump(g, els_blk);
         }
         let l = g.a.new_label();
-        branch_unless(g, test, l)?;
+        branch_unless(g, cond_test, l)?;
         edge(g, then_t)?;
         cg.ck(g.a.b(lt))?;
         cg.ck(g.a.bind(l))?;
@@ -1152,16 +1020,14 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
         for c in tl..def_t {
             let w = g.m.tgt_case.as_slice()[c] as usize;
             let cv = arith.I128.{ hi: g.m.wide.hi.as_slice()[w], lo: g.m.wide.lo.as_slice()[w] };
-            if in_imm12(cv) {
-                cg.ck(g.a.cmp_imm(cg.X, rs, cv.lo))?;
+            let (is_imm, is_neg, mag) = isel.cmp_imm12(Option.Some(cv));
+            if is_imm && !is_neg {
+                cg.ck(g.a.cmp_imm(cg.X, rs, mag))?;
+            } else if is_imm && is_neg {
+                cg.ck(g.a.cmn_imm(cg.X, rs, mag))?;
             } else {
-                let (is_neg, mag) = in_neg_imm12(cv);
-                if is_neg {
-                    cg.ck(g.a.cmn_imm(cg.X, rs, mag))?;
-                } else {
-                    cg.ck(g.a.mov_imm(cg.X, cg.s15(), cv.lo))?;
-                    cg.ck(g.a.cmp(cg.X, rs, cg.s15()))?;
-                }
+                cg.ck(g.a.mov_imm(cg.X, cg.s15(), cv.lo))?;
+                cg.ck(g.a.cmp(cg.X, rs, cg.s15()))?;
             }
             if g.tgt_args(c).n == 0 {
                 let cblk = g.m.tgt_blk.as_slice()[c] as usize;
@@ -1211,9 +1077,9 @@ fn ret_val(g: &mut cg.Cg, o: cg.Opnd) -> Result<(), cg.Fault> {
                 abi.Ty.Sc(sc) => sc,
                 _ => abi.Sc.F64,
             };
-            return load_to_v(g, cg.vr(0), o, s);
+            return isel.load_to_v(g, cg.vr(0), o, s);
         }
-        abi.Ret.X0X1 => { return load_fat(g, cg.xr(0), cg.xr(1), o); }
+        abi.Ret.X0X1 => { return isel.load_fat(g, cg.xr(0), cg.xr(1), o); }
         abi.Ret.Q0 => {
             match rt {
                 abi.Ty.Vec(vt) => { return g.load_vec(cg.vr(0), o, vt); }
@@ -1269,52 +1135,6 @@ pub fn load_to_x(g: &mut cg.Cg, rd: asm.Reg, o: cg.Opnd) -> Result<(), cg.Fault>
     return Result.Err(cg.bad("string or type operand into a GPR"));
 }
 
-pub fn load_to_v(g: &mut cg.Cg, vd: asm.VReg, o: cg.Opnd, s: abi.Sc) -> Result<(), cg.Fault> {
-    if o.kind == model.O_VALUE {
-        let v = o.id;
-        let is_fpr = match g.vkind(v) {
-            analysis.Vk.Fpr(_) => true,
-            _ => false,
-        };
-        if is_fpr {
-            match g.cached(v) {
-                Option.Some(r) => {
-                    if r != vd.num() { g.a.fmov(s.fp(), vd, cg.vr(r)); }
-                    return Result.Ok(());
-                }
-                Option.None => {}
-            }
-        }
-        return g.ldf(cg.vec_size(s.vsize_code()), vd, cg.SP, g.home(v));
-    }
-    if o.kind == model.O_CONST {
-        match g.float_bits(o) {
-            Option.Some(bits) => { return g.mat_f(vd, s.fp(), bits); }
-            Option.None => { return Result.Err(cg.bad("float constant")); }
-        }
-    }
-    return Result.Err(cg.bad("non-float operand into an FP register"));
-}
-
-pub fn load_fat(g: &mut cg.Cg, r0: asm.Reg, r1: asm.Reg, o: cg.Opnd) -> Result<(), cg.Fault> {
-    if o.kind == model.O_VALUE {
-        let h = g.home(o.id);
-        g.ld(inst.MemSize.X, false, r0, cg.SP, h)?;
-        return g.ld(inst.MemSize.X, false, r1, cg.SP, h + 8);
-    }
-    if o.kind == model.O_STR {
-        let (sym, so, len) = g.cx.str_ref(g.m, o.id)?;
-        cg.ck(g.a.addr_of_sym(r0, sym, so))?;
-        return cg.ck(g.a.mov_imm(cg.X, r1, len));
-    }
-    if o.kind == model.O_FUNC {
-        let s = g.cx.func_sym(o.id)?;
-        cg.ck(g.a.addr_of_sym(r0, s, 0))?;
-        return cg.ck(g.a.mov(cg.X, r1, cg.ZR));
-    }
-    return Result.Err(cg.bad("fat pointer operand"));
-}
-
 fn pass_stack_arg(g: &mut cg.Cg, pt: abi.Ty, o: cg.Opnd, so: i64) -> Result<(), cg.Fault> {
     match pt {
         abi.Ty.Fat => { return g.put(o, abi.Ty.Fat, cg.SP, so); }
@@ -1336,11 +1156,11 @@ fn pass_reg_arg(g: &mut cg.Cg, loc: abi.Loc, pt: abi.Ty, o: cg.Opnd) -> Result<(
         abi.Loc.V(n) => {
             match pt {
                 abi.Ty.Vec(vt) => { return g.load_vec(cg.vr(n), o, vt); }
-                abi.Ty.Sc(s) => { return load_to_v(g, cg.vr(n), o, s); }
+                abi.Ty.Sc(s) => { return isel.load_to_v(g, cg.vr(n), o, s); }
                 _ => { return Result.Err(cg.bad("argument in an FP register")); }
             }
         }
-        abi.Loc.XPair(n) => { return load_fat(g, cg.xr(n), cg.xr(n + 1), o); }
+        abi.Loc.XPair(n) => { return isel.load_fat(g, cg.xr(n), cg.xr(n + 1), o); }
         abi.Loc.Stack(_) => { return Result.Ok(()); }
     }
 }
@@ -1464,7 +1284,7 @@ pub fn call_env(
         if callee_val.kind == model.O_VALUE {
             g.ld(inst.MemSize.X, false, cg.s16(), cg.SP, g.home(callee_val.id))?;
         } else {
-            load_fat(g, cg.s16(), cg.s17(), callee_val)?;
+            isel.load_fat(g, cg.s16(), cg.s17(), callee_val)?;
         }
         cg.ck(g.a.blr(cg.s16()))?;
     }
@@ -1534,18 +1354,6 @@ fn panic_kind(op: u16) -> u8 {
     return cg.NOREG;
 }
 
-fn is_scalar_cast(op: u16) -> bool {
-    return op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_SAT || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_TRY;
-}
-
-fn is_vec_cast(op: u16) -> bool {
-    return op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND || op == tk.IR_T_VEC_DOT_CAST_DOT_TRY;
-}
-
-fn is_vec_op(op: u16) -> bool {
-    return (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR) || (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR);
-}
-
 fn inst_call(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let a = g.args(i);
     let o0 = g.arg(a, 0)?;
@@ -1593,9 +1401,9 @@ fn inst_emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     }
     if op == tk.IR_T_KW_CALL { return inst_call(g, i); }
     if op == tk.IR_T_CALL_DOT_IND { return inst_call_ind(g, i); }
-    if op == tk.IR_T_INTR { return Result.Err(cg.not_built("intrin.op")); }
-    if is_scalar_cast(op) { return Result.Err(cg.not_built("cast.scalar")); }
-    if is_vec_cast(op) { return Result.Err(cg.not_built("simd.vec_cast")); }
-    if is_vec_op(op) { return Result.Err(cg.not_built("simd.vec_op")); }
-    return Result.Err(cg.not_built("isel.inst"));
+    if op == tk.IR_T_INTR { return intrin.emit(g, i); }
+    if opfam.is_cast(op) { return cast.emit(g, i); }
+    if opfam.is_vec_cast(op) { return simd.emit_cast(g, i); }
+    if opfam.is_vec(op) { return simd.emit_op(g, i); }
+    return isel.emit(g, i);
 }

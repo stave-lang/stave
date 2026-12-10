@@ -188,7 +188,7 @@ fn emit_gpr_call(
     if n > 8 {
         for k in 8..n {
             load_arg_x(g, args, arg_start + (k as% u32), cg.s15())?;
-            g.st(inst.MemSize.X, cg.s15(), cg.SP, 8i64 * ((k as i64) - 8))?;
+            g.st(inst.MemSize.X, cg.s15(), cg.SP, 8i64 * ((k as% i64) - 8))?;
         }
     }
     let reg_n = if n < 8 then n else 8usize;
