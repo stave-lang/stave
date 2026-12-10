@@ -126,6 +126,16 @@ fn wire_eq<T: WireCode>(a: T, b: T) -> bool {
     return a.wire_u8() == b.wire_u8();
 }
 
+fn wire_str_index(s: &str, table: &[&str]) -> u8 {
+    let b = mem.str_bytes(s);
+    for i in 0..table.len() {
+        if b.eq(mem.str_bytes(table[i])) {
+            return i as% u8;
+        }
+    }
+    return 0;
+}
+
 pub enum CompilerMode {
     Auto,
     Cpu,
@@ -144,11 +154,7 @@ impl CompilerMode {
     }
 
     pub fn to_u8(self) -> u8 {
-        return match self {
-            CompilerMode.Auto => 0,
-            CompilerMode.Cpu => 1,
-            CompilerMode.Gpu => 2,
-        };
+        return wire_str_index(self.as_str(), &["auto", "cpu", "gpu"]);
     }
 
     pub fn as_str(self) -> &str {
@@ -350,11 +356,7 @@ impl RanOn {
     }
 
     pub fn to_u8(self) -> u8 {
-        return match self {
-            RanOn.Gpu => 0,
-            RanOn.CpuStage1 => 1,
-            RanOn.CpuStage0 => 2,
-        };
+        return wire_str_index(self.as_str(), &["gpu", "cpu (stage1)", "cpu (stage0)"]);
     }
 
     pub fn as_str(self) -> &str {
@@ -392,11 +394,7 @@ impl DiagSeverity {
     }
 
     pub fn to_u8(self) -> u8 {
-        return match self {
-            DiagSeverity.Error => 0,
-            DiagSeverity.Warning => 1,
-            DiagSeverity.Note => 2,
-        };
+        return wire_str_index(self.as_str(), &["error", "warning", "note"]);
     }
 
     pub fn as_str(self) -> &str {
@@ -454,7 +452,7 @@ pub fn dump_bit_from_name(name: &str) -> Option<u32> {
         match dump_stage_name(i) {
             Option.Some(cand) => {
                 if key.eq(mem.str_bytes(cand)) {
-                    return Option.Some(1u32 << (i as u32));
+                    return Option.Some(1u32 << (i as% u32));
                 }
             }
             Option.None => {}
@@ -478,7 +476,7 @@ pub fn dumps_from_csv(csv: &str) -> Result<u32, ProtoError> {
                 match dump_stage_name(bit_i) {
                     Option.Some(cand) => {
                         if (&b[start..i]).eq(mem.str_bytes(cand)) {
-                            mask = mask | (1u32 << (bit_i as u32));
+                            mask = mask | (1u32 << (bit_i as% u32));
                             matched = true;
                             break;
                         }
@@ -500,7 +498,7 @@ pub fn dumps_to_names(bits: u32) -> Result<vec.Vec<string.String>, ProtoError> {
     }
     let mut out = vec.Vec::<string.String>.new();
     for i in 0..N_DUMP_STAGES {
-        if (bits & (1u32 << (i as u32))) != 0 {
+        if (bits & (1u32 << (i as% u32))) != 0 {
             match dump_stage_name(i) {
                 Option.Some(name) => { out.push(string.String.from_str(name)); }
                 Option.None => {}
@@ -1598,7 +1596,10 @@ impl CborDoc {
         let mut start: usize = 0;
         let mut len: usize = 0;
         match self.nodes.get_ref(map_id) {
-            CborNode.Map.{ start: s, len: l } => { start = *s; len = *l; }
+            CborNode.Map.{ start: s, len: l } => {
+                start = *s;
+                len = *l;
+            }
             _ => { return Option.None; }
         }
         for i in start..(start + len) {
@@ -2016,7 +2017,7 @@ fn frame_payload(payload: vec.Vec<u8>) -> Result<vec.Vec<u8>, ProtoError> {
     let mut out = vec.Vec::<u8>.with_capacity(4 + payload.len());
     let len32 = payload.len() as% u32;
     for k in 0..4usize {
-        out.push((len32 >> ((k * 8) as u32)) as% u8);
+        out.push((len32 >> ((k * 8) as% u32)) as% u8);
     }
     out.extend_from_slice(payload.as_slice());
     return Result.Ok(out);

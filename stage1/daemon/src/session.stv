@@ -451,19 +451,32 @@ pub struct DaemonSession {
 
 impl DaemonSession {
     pub fn new(cfg: DaemonConfig) -> DaemonSession {
+        let DaemonConfig.{
+            build_id,
+            device,
+            heap_max,
+            gpu_mem,
+            idle_exit,
+            idle_exit_s,
+            gpu_status,
+            daemon_start_ms,
+            socket_path,
+            log_path,
+            pid,
+        } = cfg;
         return DaemonSession.{
             state: DaemonState.Starting,
-            build_id: cfg.build_id,
-            device: cfg.device,
-            heap_max: cfg.heap_max,
+            build_id: build_id,
+            device: device,
+            heap_max: heap_max,
             heap_used: 0,
-            gpu_mem: cfg.gpu_mem,
-            idle_exit: cfg.idle_exit,
-            idle_exit_s: cfg.idle_exit_s,
-            gpu_status: cfg.gpu_status,
-            socket_path: cfg.socket_path,
-            log_path: cfg.log_path,
-            pid: cfg.pid,
+            gpu_mem: gpu_mem,
+            idle_exit: idle_exit,
+            idle_exit_s: idle_exit_s,
+            gpu_status: gpu_status,
+            socket_path: socket_path,
+            log_path: log_path,
+            pid: pid,
             handshake_ok: false,
             next_session_id: 1,
             seq: 0,
@@ -471,7 +484,7 @@ impl DaemonSession {
             sessions: vec.Vec::<SessionEntry>.new(),
             evictor: cache.PackageEvictor.new(),
             stats: WarmStats.zero(),
-            timings: TimingTracker.new(cfg.daemon_start_ms),
+            timings: TimingTracker.new(daemon_start_ms),
         };
     }
 
@@ -912,21 +925,24 @@ impl DaemonSession {
             Option.None => 0,
         };
         let mut idle_reclaimable: u64 = 0;
+        let mut busy_used: u64 = 0;
         let mut other_used: u64 = 0;
         for i in 0..self.sessions.len() {
             let s = self.sessions.get_ref(i);
             if s.id != active_id {
                 other_used = other_used +| s.arena_used;
-                if !s.busy {
+                if s.busy {
+                    busy_used = busy_used +| s.arena_used;
+                } else {
                     idle_reclaimable = idle_reclaimable +| s.arena_used;
                 }
             }
         }
 
         // Reject builds that cannot fit even after reclaiming all idle sessions before evicting any cache.
-        let max_possible_avail = if self.heap_max < (self.device.free_mem +| idle_reclaimable)
-            then self.heap_max
-            else (self.device.free_mem +| idle_reclaimable);
+        let heap_avail = self.heap_max -| busy_used;
+        let dev_avail = self.device.free_mem +| idle_reclaimable;
+        let max_possible_avail = if heap_avail < dev_avail then heap_avail else dev_avail;
         if est_bytes > max_possible_avail {
             self.stats.refused_e1301 = self.stats.refused_e1301 + 1;
             let out = self.emit_refusal(diag_e1301(est_bytes, max_possible_avail), "error: E1301")?;
@@ -958,9 +974,11 @@ impl DaemonSession {
         }
 
         let mut idx: usize = 0;
+        let mut is_new = false;
         match self.find_session_idx(req.root.as_str(), req.options.target, is_release) {
             Option.Some(i) => { idx = i; }
             Option.None => {
+                is_new = true;
                 let sid = self.next_session_id;
                 self.next_session_id = self.next_session_id + 1;
                 self.sessions.push(SessionEntry.{
@@ -998,6 +1016,9 @@ impl DaemonSession {
                 removed_n = diff.removed.len() as% u32;
             }
             Result.Err(_) => {
+                if is_new {
+                    let _ = self.sessions.pop();
+                }
                 self.finish_build()?;
                 return Result.Err(serr(ERR_INVALID_REQUEST, self.state));
             }
@@ -1038,10 +1059,10 @@ impl DaemonSession {
         if req.options.timings {
             for s in 2..20usize {
                 match self.timings.get(s as% u8) {
-                    Option.Some(t) => {
+                    Option.Some(protocol.StageTimingWire.{ stage, ms, items: _, rounds: _, fallbacks: _ }) => {
                         out.push(protocol.Response.Progress(protocol.ProgressFrame.{
-                            stage: t.stage,
-                            ms: t.ms,
+                            stage: stage,
+                            ms: ms,
                         }));
                     }
                     Option.None => {}

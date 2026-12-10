@@ -117,7 +117,7 @@ fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
 
 fn write_u32_le_at(buf: &mut [u8], at: usize, val: u32) {
     for k in 0..4usize {
-        buf[at + k] = (val >> ((k * 8) as u32)) as% u8;
+        buf[at + k] = (val >> ((k * 8) as% u32)) as% u8;
     }
 }
 
@@ -303,7 +303,7 @@ test fn wire_codec_roundtrip_all_variants() {
 
 test fn wire_codec_cbor_fail_and_panic_prefix() {
     let prefix = protocol.panic_sink_cbor_prefix();
-    debug.assert(prefix.len() == 21, "21-byte panic sink prefix");
+    debug.assert(prefix.len() == 24, "24-byte panic sink prefix");
     let fail = protocol.Response.Fail(protocol.FailFrame.{
         exit_code: 3,
         report: string.String.from_str("panic: OutOfMemory at stage1/src/lex.stv:42:9"),

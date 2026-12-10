@@ -619,12 +619,12 @@ impl DeclCache {
             }
         }
 
-        let res = dirty_closure(new_n, &next_csr, new_sig_seeds.as_slice(), new_body_seeds.as_slice())?;
+        let DirtyClosure.{ dirty_ids, sig_dirty_ids, rounds } = dirty_closure(new_n, &next_csr, new_sig_seeds.as_slice(), new_body_seeds.as_slice())?;
         self.store_decls(next_decls, next_csr, sorted_new);
         return Result.Ok(DirtyClosure.{
-            dirty_ids: res.dirty_ids,
-            sig_dirty_ids: res.sig_dirty_ids,
-            rounds: old_closure.rounds + res.rounds,
+            dirty_ids: dirty_ids,
+            sig_dirty_ids: sig_dirty_ids,
+            rounds: old_closure.rounds + rounds,
         });
     }
 
@@ -803,7 +803,10 @@ pub fn parse_gpu_mem_spec(mem_spec: &str, free_bytes: u64) -> Option<u64> {
     let mut n: u64 = 0;
     let mut i: usize = 0;
     match parse_no_leading_zero_u64(b) {
-        Option.Some(p) => { n = p.0; i = p.1; }
+        Option.Some(p) => {
+            n = p.0;
+            i = p.1;
+        }
         Option.None => { return Option.None; }
     }
     if n == 0 || i >= b.len() { return Option.None; }
@@ -841,7 +844,10 @@ pub fn parse_idle_exit_spec(duration_spec: &str) -> Option<u32> {
     let mut n: u64 = 0;
     let mut i: usize = 0;
     match parse_no_leading_zero_u64(b) {
-        Option.Some(p) => { n = p.0; i = p.1; }
+        Option.Some(p) => {
+            n = p.0;
+            i = p.1;
+        }
         Option.None => { return Option.None; }
     }
     if i >= b.len() { return Option.None; }
