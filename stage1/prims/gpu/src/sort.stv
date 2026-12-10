@@ -1,0 +1,200 @@
+// Stable LSD radix sort, by permutation. The keys are never reordered in place: `sort_perm`
+// returns the order, and `perm.gather` applies it to any column.
+//
+// One pass per key byte, least significant first; a pass whose byte is the same in every key is
+// skipped via an OR/AND reduction. Above PAR_THRESHOLD, each pass computes per-chunk 256-entry
+// histograms in parallel, scans bucket offsets across chunks in chunk order, and scatters each
+// chunk to disjoint destinations in input order so equal keys keep their original relative order.
+import col;
+import scan;
+import word;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+fn sort_seq<T: word.Word + Copy>(keys: &[T]) -> vec.Vec<u32> {
+    let n = keys.len();
+    let mut pa = col.iota(n);
+    if n < 2 { return pa; }
+    let mut ka = col.filled(n, 0u64);
+    let mut any: u64 = 0;
+    let mut all: u64 = ~0u64;
+    {
+        let kw = ka.as_mut_slice();
+        for i in 0..n {
+            let w = keys[i].wide();
+            kw[i] = w;
+            any = any | w;
+            all = all & w;
+        }
+    }
+    let vary = any ^ all;
+    if vary == 0 { return pa; }
+    let mut kb = col.filled(n, 0u64);
+    let mut pb = col.filled(n, 0u32);
+    let mut cnt = col.filled(256, 0u32);
+    let passes = T.bits() / 8;
+    let mut pass: u32 = 0;
+    while pass < passes {
+        let sh = (pass * 8) as u64;
+        if (vary >> sh) & 0xff == 0 {
+            pass = pass + 1;
+            continue;
+        }
+        let count = cnt.as_mut_slice();
+        count.fill(0);
+        {
+            let ks = ka.as_slice();
+            for i in 0..n {
+                let d = ((ks[i] >> sh) & 0xff) as usize;
+                count[d] = count[d] + 1;
+            }
+        }
+        {
+            let _ = scan.exclusive_in_place(count);
+            {
+                let ks = ka.as_slice();
+                let ps = pa.as_slice();
+                let kd = kb.as_mut_slice();
+                let pd = pb.as_mut_slice();
+                for i in 0..n {
+                    let d = ((ks[i] >> sh) & 0xff) as usize;
+                    let o = count[d] as usize;
+                    count[d] = count[d] + 1;
+                    kd[o] = ks[i];
+                    pd[o] = ps[i];
+                }
+            }
+            mem.swap(&mut ka, &mut kb);
+            mem.swap(&mut pa, &mut pb);
+        }
+        pass = pass + 1;
+    }
+    return pa;
+}
+
+// out[k] is the position in `keys` of the k-th smallest key; equal keys keep their input order
+// (a stable sort). `out` is a permutation of 0..keys.len(); `keys` must have at most u32::MAX
+// entries.
+pub fn sort_perm<T: word.Word + Copy>(keys: &[T]) -> vec.Vec<u32> {
+    let n = keys.len();
+    let _ = col.ids(n);
+    if n < PAR_THRESHOLD { return sort_seq(keys); }
+    let mut pa = col.iota(n);
+    let mut ka = col.filled(n, 0u64);
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let mut chunk_any = col.filled(num_chunks, 0u64);
+    let mut chunk_all = col.filled(num_chunks, ~0u64);
+    let keys_base = mem.slice_ptr(keys) as usize;
+    let ka_base = mem.slice_ptr_mut(ka.as_mut_slice()) as usize;
+    let any_base = mem.slice_ptr_mut(chunk_any.as_mut_slice()) as usize;
+    let all_base = mem.slice_ptr_mut(chunk_all.as_mut_slice()) as usize;
+    let sz = mem.type_size::<T>();
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut a_any: u64 = 0;
+        let mut a_all: u64 = ~0u64;
+        for i in lo..hi {
+            let w = unsafe("i < keys.len()") (*((keys_base + i * sz) as *const T)).wide();
+            let dst = (ka_base + i * 8) as *mut u64;
+            unsafe("chunk c exclusively owns ka[lo..hi]") { *dst = w; }
+            a_any = a_any | w;
+            a_all = a_all & w;
+        }
+        unsafe("chunk c exclusively owns chunk_any[c] and chunk_all[c]") {
+            *((any_base + c * 8) as *mut u64) = a_any;
+            *((all_base + c * 8) as *mut u64) = a_all;
+        }
+    });
+    let mut any: u64 = 0;
+    let mut all: u64 = ~0u64;
+    let cas = chunk_any.as_slice();
+    let cls = chunk_all.as_slice();
+    for c in 0..num_chunks {
+        any = any | cas[c];
+        all = all & cls[c];
+    }
+    let vary = any ^ all;
+    if vary == 0 { return pa; }
+
+    let mut kb = col.filled(n, 0u64);
+    let mut pb = col.filled(n, 0u32);
+    let mut hist = col.filled(num_chunks * 256, 0u32);
+    let mut global_off = col.filled(256, 0u32);
+    let passes = T.bits() / 8;
+    let mut pass: u32 = 0;
+    while pass < passes {
+        let sh = (pass * 8) as u64;
+        if (vary >> sh) & 0xff == 0 {
+            pass = pass + 1;
+            continue;
+        }
+        {
+            let ks = ka.as_slice();
+            let ps = pa.as_slice();
+            let h_base = mem.slice_ptr_mut(hist.as_mut_slice()) as usize;
+            thread.par_for(0, num_chunks, fn(c: usize) {
+                let lo = c * ch;
+                let hi = if n - lo < ch then n else lo + ch;
+                let off = c * 256;
+                for d in 0usize..256 {
+                    let hp = (h_base + (off + d) * 4) as *mut u32;
+                    unsafe("chunk c exclusively owns hist[c*256..(c+1)*256]") { *hp = 0; }
+                }
+                for i in lo..hi {
+                    let d = ((ks[i] >> sh) & 0xff) as usize;
+                    let hp = (h_base + (off + d) * 4) as *mut u32;
+                    unsafe("chunk c exclusively owns hist[c*256..(c+1)*256]") { *hp = *hp + 1; }
+                }
+            });
+            thread.par_for_mut(global_off.as_mut_slice(), fn(d: usize, total_slot: &mut u32) {
+                let mut acc: u32 = 0;
+                for c in 0..num_chunks {
+                    let hp = (h_base + (c * 256 + d) * 4) as *mut u32;
+                    unsafe("digit d exclusively owns column d across chunks") {
+                        let v = *hp;
+                        *hp = acc;
+                        acc = acc + v;
+                    }
+                }
+                *total_slot = acc;
+            });
+            let _ = scan.exclusive_in_place(global_off.as_mut_slice());
+            let go = global_off.as_slice();
+            let hs = hist.as_slice();
+            let kd_base = mem.slice_ptr_mut(kb.as_mut_slice()) as usize;
+            let pd_base = mem.slice_ptr_mut(pb.as_mut_slice()) as usize;
+            thread.par_for(0, num_chunks, fn(c: usize) {
+                let lo = c * ch;
+                let hi = if n - lo < ch then n else lo + ch;
+                let mut loc = [0u32; 256];
+                let off = c * 256;
+                for d in 0usize..256 {
+                    loc[d] = go[d] + hs[off + d];
+                }
+                for i in lo..hi {
+                    let k = ks[i];
+                    let d = ((k >> sh) & 0xff) as usize;
+                    let o = loc[d] as usize;
+                    loc[d] = loc[d] + 1;
+                    let kdp = (kd_base + o * 8) as *mut u64;
+                    let pdp = (pd_base + o * 4) as *mut u32;
+                    unsafe("each bucket sub-range [go[d]+hs[c,d] .. next) is disjoint across chunks and digits") {
+                        *kdp = k;
+                        *pdp = ps[i];
+                    }
+                }
+            });
+        }
+        mem.swap(&mut ka, &mut kb);
+        mem.swap(&mut pa, &mut pb);
+        pass = pass + 1;
+    }
+    return pa;
+}

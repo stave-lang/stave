@@ -1,0 +1,76 @@
+// Run-length encoding and parallel decoding across sequential and parallel chunk boundaries.
+import rle;
+import test_util;
+import std.debug;
+import std.vec;
+
+fn check_rle(xs: &[u32], what: &str) {
+    let runs = rle.encode(xs);
+    let n = xs.len();
+    debug.assert(runs.start.len() == runs.len() + 1, what);
+    debug.assert((runs.start.as_slice()[0] as usize) == 0, what);
+    debug.assert((runs.start.as_slice()[runs.len()] as usize) == n, what);
+    for r in 0..runs.len() {
+        let a = runs.start.as_slice()[r] as usize;
+        let b = runs.start.as_slice()[r + 1] as usize;
+        debug.assert(a < b && b - a == runs.run_len(r), what);
+        let v = runs.value.as_slice()[r];
+        if r + 1 < runs.len() {
+            debug.assert(v != runs.value.as_slice()[r + 1], what);
+        }
+        for i in a..b {
+            debug.assert(xs[i] == v, what);
+        }
+    }
+    let dec = runs.decode();
+    debug.assert(dec.as_slice().eq(xs), what);
+}
+
+test fn edge_shapes() {
+    let empty = rle.encode(&[0u32; 0]);
+    debug.assert(empty.len() == 0, "empty runs");
+    debug.assert(empty.start.as_slice().eq(&[0u32]), "empty start");
+    debug.assert(empty.decode().len() == 0, "empty decode");
+
+    check_rle(&[77u32], "single");
+
+    let mut flat = vec.Vec::<u32>.with_capacity(4097);
+    let mut alt = vec.Vec::<u32>.with_capacity(4097);
+    for i in 0usize..4097 {
+        flat.push(5);
+        alt.push((i % 2) as% u32);
+    }
+    let r_flat = rle.encode(flat.as_slice());
+    debug.assert(r_flat.len() == 1 && r_flat.run_len(0) == 4097, "single par run");
+    debug.assert(r_flat.decode().as_slice().eq(flat.as_slice()), "decode single par run");
+
+    let r_alt = rle.encode(alt.as_slice());
+    debug.assert(r_alt.len() == 4097, "all singleton runs");
+    debug.assert(r_alt.decode().as_slice().eq(alt.as_slice()), "decode alternating");
+}
+
+test fn known_runs() {
+    let xs = [4u32, 4, 4, 2, 9, 9, 1, 1, 1, 1];
+    let runs = rle.encode(&xs);
+    let exp_vals = [4u32, 2, 9, 1];
+    let exp_start = [0u32, 3, 4, 6, 10];
+    debug.assert(runs.value.as_slice().eq(&exp_vals), "known run vals");
+    debug.assert(runs.start.as_slice().eq(&exp_start), "known run starts");
+    debug.assert(runs.decode().as_slice().eq(&xs), "known roundtrip");
+}
+
+test fn random_columns() {
+    let mut r = test_util.Rng.new(0x71e0_1234_5678_9abc);
+    for si in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[si];
+        let xs = test_util.keys_u32(&mut r, n, 4);
+        check_rle(xs.as_slice(), "seq random rle");
+    }
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let xs_dense = test_util.keys_u32(&mut r, n, 3);
+        check_rle(xs_dense.as_slice(), "par random dense rle");
+        let xs_long = test_util.keys_u32(&mut r, n, 200);
+        check_rle(xs_long.as_slice(), "par random wide rle");
+    }
+}

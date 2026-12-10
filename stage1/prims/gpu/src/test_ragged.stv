@@ -1,0 +1,86 @@
+// Ragged CSR row builder tests.
+import ragged;
+import std.debug;
+import std.vec;
+
+struct Pair {
+    a: u32,
+    b: u64,
+}
+
+test fn empty() {
+    let r = ragged.Ragged::<u32>.new();
+    debug.assert(r.rows() == 0, "empty rows");
+    debug.assert(r.data().len() == 0, "empty data");
+    debug.assert(r.offsets().eq(&[0u32]), "empty offsets");
+}
+
+test fn rows_by_push_and_end_row() {
+    let mut r = ragged.Ragged::<u32>.new();
+    r.push(10);
+    r.push(20);
+    r.end_row();
+    r.end_row();
+    r.push(30);
+    r.end_row();
+    debug.assert(r.rows() == 3, "three rows");
+    debug.assert(r.row_len(0) == 2 && r.row_len(1) == 0 && r.row_len(2) == 1, "row lens");
+    debug.assert(r.start(0) == 0 && r.start(1) == 2 && r.start(2) == 2 && r.start(3) == 3, "starts");
+    debug.assert(r.row(0).eq(&[10u32, 20]), "row 0");
+    debug.assert(r.row(1).len() == 0, "row 1 empty");
+    debug.assert(r.row(2).eq(&[30u32]), "row 2");
+}
+
+test fn the_open_row_is_not_a_row() {
+    let mut r = ragged.Ragged::<u32>.new();
+    r.push(1);
+    r.end_row();
+    r.push(99);
+    r.push(100);
+    debug.assert(r.rows() == 1, "open row unclosed");
+    debug.assert(r.data().eq(&[1u32, 99, 100]), "data includes open");
+    debug.assert(r.offsets().eq(&[0u32, 1]), "offsets exclude open");
+}
+
+test fn rows_of_slices() {
+    let mut r = ragged.Ragged::<u64>.new();
+    r.push_row(&[5u64, 6]);
+    r.push_row(&[0u64; 0]);
+    r.push_row(&[7u64, 8, 9]);
+    debug.assert(r.rows() == 3, "slice rows");
+    debug.assert(r.row(0).eq(&[5u64, 6]) && r.row(1).len() == 0 && r.row(2).eq(&[7u64, 8, 9]), "slice contents");
+}
+
+test fn many_rows_of_growing_length() {
+    let mut r = ragged.Ragged::<u32>.new();
+    let mut row = vec.Vec::<u32>.new();
+    let mut total: usize = 0;
+    for i in 0usize..95 {
+        row.clear();
+        for j in 0..i {
+            row.push((total + j) as% u32);
+        }
+        r.push_row(row.as_slice());
+        total = total + i;
+    }
+    debug.assert(r.rows() == 95 && r.data().len() == total, "growing total");
+    for i in 0usize..95 {
+        debug.assert(r.row_len(i) == i, "growing len");
+        let s = r.row(i);
+        let base = r.start(i);
+        for j in 0..i {
+            debug.assert(s[j] == ((base + j) as% u32), "growing item");
+        }
+    }
+}
+
+test fn struct_rows() {
+    let mut r = ragged.Ragged::<Pair>.new();
+    r.push(Pair.{ a: 1, b: 10 });
+    r.push(Pair.{ a: 2, b: 20 });
+    r.end_row();
+    r.push(Pair.{ a: 3, b: 30 });
+    r.end_row();
+    debug.assert(r.rows() == 2 && r.row(0).len() == 2 && r.row(1).len() == 1, "struct rows");
+    debug.assert(r.row(0)[1].b == 20 && r.row(1)[0].a == 3, "struct fields");
+}

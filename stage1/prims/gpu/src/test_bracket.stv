@@ -1,0 +1,94 @@
+// Bracket matching over depth-coded columns against an O(n) explicit stack oracle.
+import bracket;
+import test_util;
+import std.debug;
+import std.idx;
+import std.vec;
+
+fn check_brackets(steps: &[i8], what: &str) {
+    let n = steps.len();
+    let depth = bracket.depth_of(steps);
+    debug.assert(depth.len() == n, what);
+    let mut cur: i32 = 0;
+    for i in 0..n {
+        cur = cur + (steps[i] as i32);
+        debug.assert(depth.as_slice()[i] == cur, what);
+    }
+
+    let got = bracket.mates(depth.as_slice());
+    debug.assert(got.len() == n, what);
+    let mut exp = vec.Vec::<u32>.with_capacity(n);
+    for _ in 0..n { exp.push(idx.NONE); }
+    let mut stk = vec.Vec::<usize>.new();
+    for i in 0..n {
+        let s = steps[i];
+        if s == 1 {
+            stk.push(i);
+        } else if s == -1 {
+            if stk.len() > 0 {
+                let a = stk.pop().unwrap();
+                exp.as_mut_slice()[a] = i as% u32;
+                exp.as_mut_slice()[i] = a as% u32;
+            }
+        }
+    }
+    debug.assert(got.as_slice().eq(exp.as_slice()), what);
+}
+
+test fn balanced() {
+    let steps = [1i8, 1, -1, 1, -1, -1];
+    let d = bracket.depth_of(&steps);
+    let m = bracket.mates(d.as_slice());
+    let exp = [5u32, 2, 1, 4, 3, 0];
+    debug.assert(m.as_slice().eq(&exp), "balanced nested");
+}
+
+test fn empty_and_no_brackets() {
+    check_brackets(&[0i8; 0], "empty");
+    check_brackets(&[0i8, 0, 0, 0], "no brackets");
+}
+
+test fn unbalanced() {
+    check_brackets(&[-1i8, 1, -1, 1, 1, -1], "unmatched closer and openers");
+    check_brackets(&[-1i8, -1, 0, 1, 0, -1, 1], "negatives and zeros");
+}
+
+test fn a_deep_nest() {
+    let n: usize = 4098;
+    let mut steps = vec.Vec::<i8>.with_capacity(n);
+    for _ in 0usize..2049 { steps.push(1i8); }
+    for _ in 0usize..2049 { steps.push(-1i8); }
+    check_brackets(steps.as_slice(), "deep nest par");
+}
+
+test fn random_walks() {
+    let mut r = test_util.Rng.new(0xb7ac_0001_1111_2222);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let mut steps = vec.Vec::<i8>.with_capacity(n);
+        for _ in 0..n {
+            let k = r.below(3);
+            steps.push(if k == 0 then 1i8 else if k == 1 then -1i8 else 0i8);
+        }
+        check_brackets(steps.as_slice(), "random walk par");
+    }
+}
+
+test fn depth_of_edges_and_negative_pairing() {
+    let steps = [-1i8, -1, 1, -1, 1, 1, -1, -1];
+    let d = bracket.depth_of(&steps);
+    let exp_d = [-1i32, -2, -1, -2, -1, 0, -1, -2];
+    debug.assert(d.as_slice().eq(&exp_d), "negative depths");
+    check_brackets(&steps, "negative pairing");
+}
+
+test fn skewed_random_walks() {
+    let mut r = test_util.Rng.new(0x5ce0_1111_2222_3333);
+    let n: usize = 8192;
+    let mut steps = vec.Vec::<i8>.with_capacity(n);
+    for _ in 0..n {
+        let k = r.below(10);
+        steps.push(if k < 6 then -1i8 else if k < 9 then 1i8 else 0i8);
+    }
+    check_brackets(steps.as_slice(), "skewed negative random walk 8192");
+}

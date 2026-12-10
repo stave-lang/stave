@@ -1,0 +1,91 @@
+// Binary search bounds, membership, parallel query batching, and pair keys.
+import search;
+import test_util;
+import std.debug;
+import std.vec;
+
+fn check_sorted(xs: &[u64], qs: &[u64], what: &str) {
+    let n = xs.len();
+    for i in 0..qs.len() {
+        let q = qs[i];
+        let lb = search.lower_bound(xs, q);
+        let ub = search.upper_bound(xs, q);
+        debug.assert(lb <= ub && ub <= n, what);
+        if lb > 0 { debug.assert(xs[lb - 1] < q, what); }
+        if lb < n { debug.assert(xs[lb] >= q, what); }
+        if ub > 0 { debug.assert(xs[ub - 1] <= q, what); }
+        if ub < n { debug.assert(xs[ub] > q, what); }
+        debug.assert(search.contains(xs, q) == (lb < ub), what);
+    }
+    let batch = search.lower_bounds(xs, qs);
+    debug.assert(batch.len() == qs.len(), what);
+    for i in 0..qs.len() {
+        debug.assert((batch.as_slice()[i] as usize) == search.lower_bound(xs, qs[i]), what);
+    }
+}
+
+test fn empty_and_single() {
+    check_sorted(&[0u64; 0], &[0u64, 5, 100], "empty table");
+    check_sorted(&[10u64], &[0u64, 9, 10, 11], "single element");
+}
+
+test fn membership() {
+    let xs = [2u64, 5, 5, 8, 12];
+    debug.assert(!search.contains(&xs, 0), "below min");
+    debug.assert(search.contains(&xs, 2), "min");
+    debug.assert(search.contains(&xs, 5), "dup");
+    debug.assert(!search.contains(&xs, 6), "gap");
+    debug.assert(search.contains(&xs, 12), "max");
+    debug.assert(!search.contains(&xs, 99), "above max");
+}
+
+test fn duplicates() {
+    let xs = [1u64, 4, 4, 4, 9, 9, 20];
+    debug.assert(search.lower_bound(&xs, 4) == 1 && search.upper_bound(&xs, 4) == 4, "run of 4s");
+    debug.assert(search.lower_bound(&xs, 9) == 4 && search.upper_bound(&xs, 9) == 6, "run of 9s");
+}
+
+test fn extreme_values() {
+    let xs = [0u64, 1, 0xffff_ffff_ffff_fffeu64, ~0u64];
+    let qs = [0u64, 1, 2, 0xffff_ffff_ffff_fffeu64, ~0u64];
+    check_sorted(&xs, &qs, "u64 extremes");
+}
+
+test fn random_sorted_columns() {
+    let mut r = test_util.Rng.new(0x5ea7_c401_2222_3333);
+    for si in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[si];
+        let mut xs = vec.Vec::<u64>.with_capacity(n);
+        let mut cur: u64 = 0;
+        for _ in 0..n {
+            cur = cur + r.below(5);
+            xs.push(cur);
+        }
+        let qs = test_util.keys_u64(&mut r, 40, cur + 10);
+        check_sorted(xs.as_slice(), qs.as_slice(), "seq random sorted");
+    }
+}
+
+test fn all_queries_at_once() {
+    let mut r = test_util.Rng.new(0xba7c_4001_4444_5555);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let mut xs = vec.Vec::<u64>.with_capacity(n);
+        let mut cur: u64 = 0;
+        for _ in 0..n {
+            cur = cur + r.below(4);
+            xs.push(cur);
+        }
+        let qs = test_util.keys_u64(&mut r, n + 1, cur + 6);
+        let got = search.lower_bounds(xs.as_slice(), qs.as_slice());
+        debug.assert(got.len() == qs.len(), "par query batch len");
+        for i in 0..qs.len() {
+            debug.assert((got.as_slice()[i] as usize) == search.lower_bound(xs.as_slice(), qs.as_slice()[i]), "par query batch val");
+        }
+    }
+}
+
+test fn pair_keys_sort_by_hi_then_lo() {
+    debug.assert(search.pair(0, ~0u32) < search.pair(1, 0), "hi orders first");
+    debug.assert(search.pair(7, 42) < search.pair(7, 43), "lo breaks ties");
+}

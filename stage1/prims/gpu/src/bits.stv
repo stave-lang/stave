@@ -1,0 +1,392 @@
+// Rows of bits: `rows` sets over the universe 0..bits, one flat column of u64 words, row r in
+// words[r * w .. (r + 1) * w] with w = ceil(bits / 64), bit b in word b / 64 at position b % 64.
+// Bits at and above `bits` in the last word of a row are always zero, so `any`, `count`, and
+// equality need no mask. Above PAR_THRESHOLD words per row, row operations parallelize across
+// word chunks with deterministic order; shorter rows run 128-bit vector loops directly.
+import col;
+import scan;
+import std.atomic;
+import std.debug;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+const OP_OR: u8 = 0;
+const OP_AND: u8 = 1;
+const OP_ANDNOT: u8 = 2;
+
+pub struct BitRows {
+    rows: usize,
+    bits: usize,
+    w: usize,
+    words: vec.Vec<u64>,
+}
+
+// Row d (op) = row s within one buffer (`OP_OR`, `OP_AND`, `OP_ANDNOT`); returns whether d changed.
+fn row_op_in(buf: &mut [u64], d: usize, s: usize, w: usize, op: u8) -> bool {
+    if w == 0 { return false; }
+    if d == s {
+        if op != OP_ANDNOT { return false; }
+        if w >= PAR_THRESHOLD {
+            let changed = atomic.Bool.new(false);
+            thread.par_for_mut(&mut buf[d..d + w], fn(i: usize, p: &mut u64) {
+                if *p != 0 {
+                    *p = 0;
+                    changed.store(true);
+                }
+            });
+            return changed.load();
+        }
+        let mut diff: u64 = 0;
+        for i in 0..w {
+            let a = buf[d + i];
+            if a != 0 {
+                diff = diff | a;
+                buf[d + i] = 0;
+            }
+        }
+        return diff != 0;
+    }
+    if w >= PAR_THRESHOLD {
+        let src_base = (mem.slice_ptr_mut(buf) as usize) + s * 8;
+        let changed = atomic.Bool.new(false);
+        thread.par_for_mut(&mut buf[d..d + w], fn(i: usize, p: &mut u64) {
+            let a = *p;
+            let b = unsafe("d != s, so src row words are disjoint from dst row words") *((src_base + i * 8) as *const u64);
+            let r = if op == OP_OR then a | b else if op == OP_AND then a & b else a & ~b;
+            if r != a {
+                *p = r;
+                changed.store(true);
+            }
+        });
+        return changed.load();
+    }
+    let mut diff = u64x2.splat(0);
+    let mut i: usize = 0;
+    while i + 2 <= w {
+        let a = u64x2.load(buf, d + i);
+        let b = u64x2.load(buf, s + i);
+        let r = if op == OP_OR then a | b else if op == OP_AND then a & b else a.andnot(b);
+        diff = diff | (a ^ r);
+        r.store(buf, d + i);
+        i = i + 2;
+    }
+    let mut rest: u64 = 0;
+    while i < w {
+        let a = buf[d + i];
+        let b = buf[s + i];
+        let r = if op == OP_OR then a | b else if op == OP_AND then a & b else a & ~b;
+        rest = rest | (a ^ r);
+        buf[d + i] = r;
+        i = i + 1;
+    }
+    return (diff.reduce_or() | rest) != 0;
+}
+
+impl BitRows {
+    // `rows` empty sets over 0..bits.
+    pub fn new(rows: usize, bits: usize) -> BitRows {
+        let w = (bits + 63) / 64;
+        return BitRows.{ rows: rows, bits: bits, w: w, words: col.filled(rows * w, 0u64) };
+    }
+
+    pub fn rows(&self) -> usize {
+        return self.rows;
+    }
+
+    // The universe size: bits are 0..bits().
+    pub fn bits(&self) -> usize {
+        return self.bits;
+    }
+
+    // Row r as words (`Bounds` unless r < rows()).
+    pub fn row(&self, r: usize) -> &[u64] from self {
+        debug.assert(r < self.rows, "bits: row out of range");
+        let a = r * self.w;
+        return &self.words.as_slice()[a..a + self.w];
+    }
+
+    // Adds b to row r (`Assert` unless r < rows() and b < bits()).
+    pub fn set(&mut self, r: usize, b: usize) {
+        debug.assert(r < self.rows && b < self.bits, "bits: set out of range");
+        let sh = (b % 64) as u64;
+        let k = r * self.w + b / 64;
+        let old = self.words.as_slice()[k];
+        self.words.as_mut_slice()[k] = old | (1u64 << sh);
+    }
+
+    // Removes b from row r.
+    pub fn clear(&mut self, r: usize, b: usize) {
+        debug.assert(r < self.rows && b < self.bits, "bits: clear out of range");
+        let sh = (b % 64) as u64;
+        let k = r * self.w + b / 64;
+        let old = self.words.as_slice()[k];
+        self.words.as_mut_slice()[k] = old & ~(1u64 << sh);
+    }
+
+    // Whether b is in row r (`test` is a keyword).
+    pub fn has(&self, r: usize, b: usize) -> bool {
+        debug.assert(r < self.rows && b < self.bits, "bits: has out of range");
+        let sh = (b % 64) as u64;
+        let x = self.words.as_slice()[r * self.w + b / 64];
+        return ((x >> sh) & 1) == 1;
+    }
+
+    // Empties row r.
+    pub fn clear_row(&mut self, r: usize) {
+        debug.assert(r < self.rows, "bits: row out of range");
+        let a = r * self.w;
+        let w = self.w;
+        let s = self.words.as_mut_slice();
+        if w >= PAR_THRESHOLD {
+            thread.par_for_mut(&mut s[a..a + w], fn(i: usize, p: &mut u64) {
+                *p = 0;
+            });
+            return;
+        }
+        for i in 0..w {
+            s[a + i] = 0;
+        }
+    }
+
+    // Row r becomes the whole universe 0..bits().
+    pub fn fill_row(&mut self, r: usize) {
+        debug.assert(r < self.rows, "bits: row out of range");
+        let a = r * self.w;
+        let w = self.w;
+        let rest = self.bits % 64;
+        let s = self.words.as_mut_slice();
+        if w >= PAR_THRESHOLD {
+            thread.par_for_mut(&mut s[a..a + w], fn(i: usize, p: &mut u64) {
+                *p = ~0u64;
+            });
+        } else {
+            for i in 0..w {
+                s[a + i] = ~0u64;
+            }
+        }
+        if rest != 0 {
+            let sh = rest as u64;
+            s[a + w - 1] = (1u64 << sh) - 1;
+        }
+    }
+
+    // Row dst becomes a copy of row src.
+    pub fn copy_row(&mut self, dst: usize, src: usize) {
+        debug.assert(dst < self.rows && src < self.rows, "bits: row out of range");
+        if dst == src { return; }
+        let a = dst * self.w;
+        let b = src * self.w;
+        let w = self.w;
+        let s = self.words.as_mut_slice();
+        if w >= PAR_THRESHOLD {
+            let src_base = (mem.slice_ptr_mut(s) as usize) + b * 8;
+            thread.par_for_mut(&mut s[a..a + w], fn(i: usize, p: &mut u64) {
+                *p = unsafe("dst != src, so src row words are disjoint from dst row words") *((src_base + i * 8) as *const u64);
+            });
+            return;
+        }
+        for i in 0..w {
+            s[a + i] = s[b + i];
+        }
+    }
+
+    // Row dst |= row src; whether dst changed.
+    pub fn or_row(&mut self, dst: usize, src: usize) -> bool {
+        debug.assert(dst < self.rows && src < self.rows, "bits: row out of range");
+        let w = self.w;
+        return row_op_in(self.words.as_mut_slice(), dst * w, src * w, w, OP_OR);
+    }
+
+    // Row dst &= row src; whether dst changed.
+    pub fn and_row(&mut self, dst: usize, src: usize) -> bool {
+        debug.assert(dst < self.rows && src < self.rows, "bits: row out of range");
+        let w = self.w;
+        return row_op_in(self.words.as_mut_slice(), dst * w, src * w, w, OP_AND);
+    }
+
+    // Row dst &= ~row src (removes src's members); whether dst changed.
+    pub fn andnot_row(&mut self, dst: usize, src: usize) -> bool {
+        debug.assert(dst < self.rows && src < self.rows, "bits: row out of range");
+        let w = self.w;
+        return row_op_in(self.words.as_mut_slice(), dst * w, src * w, w, OP_ANDNOT);
+    }
+
+    // Whether rows a and b hold the same members.
+    pub fn same_rows(&self, a: usize, b: usize) -> bool {
+        return self.row(a).eq(self.row(b));
+    }
+
+    // Whether row r has any member.
+    pub fn any(&self, r: usize) -> bool {
+        let row = self.row(r);
+        let w = row.len();
+        if w >= PAR_THRESHOLD {
+            let ch = if w <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (w + MAX_CHUNKS - 1) / MAX_CHUNKS;
+            let num_chunks = (w + ch - 1) / ch;
+            let mut hit = col.filled(num_chunks, 0u64);
+            thread.par_for_mut(hit.as_mut_slice(), fn(c: usize, slot: &mut u64) {
+                let lo = c * ch;
+                let hi = if w - lo < ch then w else lo + ch;
+                let mut acc = u64x2.splat(0);
+                let mut rest: u64 = 0;
+                for v: u64x2 in &row[lo..hi] {
+                    acc = acc | v;
+                } tail scalar (x) {
+                    rest = rest | x;
+                }
+                *slot = acc.reduce_or() | rest;
+            });
+            let hs = hit.as_slice();
+            for c in 0..num_chunks {
+                if hs[c] != 0 { return true; }
+            }
+            return false;
+        }
+        let mut acc = u64x2.splat(0);
+        let mut rest: u64 = 0;
+        for v: u64x2 in row {
+            acc = acc | v;
+        } tail scalar (x) {
+            rest = rest | x;
+        }
+        return (acc.reduce_or() | rest) != 0;
+    }
+
+    // The number of members of row r.
+    pub fn count(&self, r: usize) -> usize {
+        let row = self.row(r);
+        let w = row.len();
+        if w >= PAR_THRESHOLD {
+            let ch = if w <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (w + MAX_CHUNKS - 1) / MAX_CHUNKS;
+            let num_chunks = (w + ch - 1) / ch;
+            let mut cnts = col.filled(num_chunks, 0u64);
+            thread.par_for_mut(cnts.as_mut_slice(), fn(c: usize, slot: &mut u64) {
+                let lo = c * ch;
+                let hi = if w - lo < ch then w else lo + ch;
+                let mut acc = u64x2.splat(0);
+                let mut rest: u64 = 0;
+                for v: u64x2 in &row[lo..hi] {
+                    acc = acc +% v.popcount();
+                } tail scalar (x) {
+                    rest = rest + (x.popcount() as u64);
+                }
+                *slot = acc.reduce_add_wrap() + rest;
+            });
+            let cs = cnts.as_slice();
+            let mut total: u64 = 0;
+            for c in 0..num_chunks {
+                total = total + cs[c];
+            }
+            return total as usize;
+        }
+        let mut acc = u64x2.splat(0);
+        let mut rest: u64 = 0;
+        for v: u64x2 in row {
+            acc = acc +% v.popcount();
+        } tail scalar (x) {
+            rest = rest + (x.popcount() as u64);
+        }
+        return (acc.reduce_add_wrap() + rest) as usize;
+    }
+
+    // The least member of row r that is >= at, if any.
+    pub fn next_set(&self, r: usize, at: usize) -> Option<usize> {
+        let row = self.row(r);
+        if at >= self.bits { return Option.None; }
+        let mut wi = at / 64;
+        let sh = (at % 64) as u64;
+        let first = row[wi] & ((~0u64) << sh);
+        if first != 0 { return Option.Some(wi * 64 + (first.ctz() as usize)); }
+        wi = wi + 1;
+        let w = row.len();
+        if wi >= w { return Option.None; }
+        let rem = w - wi;
+        if rem >= PAR_THRESHOLD {
+            let ch = if rem <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (rem + MAX_CHUNKS - 1) / MAX_CHUNKS;
+            let num_chunks = (rem + ch - 1) / ch;
+            let mut firsts = col.filled(num_chunks, w);
+            thread.par_for_mut(firsts.as_mut_slice(), fn(c: usize, slot: &mut usize) {
+                let lo = wi + c * ch;
+                let hi = if w - lo < ch then w else lo + ch;
+                for j in lo..hi {
+                    if row[j] != 0 {
+                        *slot = j;
+                        return;
+                    }
+                }
+            });
+            let fs = firsts.as_slice();
+            for c in 0..num_chunks {
+                let idx_w = fs[c];
+                if idx_w < w {
+                    return Option.Some(idx_w * 64 + (row[idx_w].ctz() as usize));
+                }
+            }
+            return Option.None;
+        }
+        while wi < w {
+            let x = row[wi];
+            if x != 0 { return Option.Some(wi * 64 + (x.ctz() as usize)); }
+            wi = wi + 1;
+        }
+        return Option.None;
+    }
+
+    // The members of row r, ascending.
+    pub fn members(&self, r: usize) -> vec.Vec<u32> {
+        let row = self.row(r);
+        let w = row.len();
+        if w < PAR_THRESHOLD {
+            let mut out = vec.Vec::<u32>.with_capacity(self.count(r));
+            for wi in 0..w {
+                let mut x = row[wi];
+                while x != 0 {
+                    out.push(col.ids(wi * 64 + (x.ctz() as usize)));
+                    x = x & (x - 1);
+                }
+            }
+            return out;
+        }
+        let ch = if w <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (w + MAX_CHUNKS - 1) / MAX_CHUNKS;
+        let num_chunks = (w + ch - 1) / ch;
+        let mut offs = col.filled(num_chunks, 0u64);
+        thread.par_for_mut(offs.as_mut_slice(), fn(c: usize, slot: &mut u64) {
+            let lo = c * ch;
+            let hi = if w - lo < ch then w else lo + ch;
+            let mut cnt: u64 = 0;
+            for wi in lo..hi {
+                cnt = cnt + (row[wi].popcount() as u64);
+            }
+            *slot = cnt;
+        });
+        let total = scan.exclusive_in_place(offs.as_mut_slice()) as usize;
+        if self.bits > 0 {
+            let _ = col.ids(self.bits - 1);
+        }
+        let mut out = col.filled(total, 0u32);
+        if total == 0 { return out; }
+        let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+        let off_s = offs.as_slice();
+        thread.par_for(0, num_chunks, fn(c: usize) {
+            let lo = c * ch;
+            let hi = if w - lo < ch then w else lo + ch;
+            let mut pos = off_s[c] as usize;
+            for wi in lo..hi {
+                let mut x = row[wi];
+                while x != 0 {
+                    let b = (wi * 64 + (x.ctz() as usize)) as% u32;
+                    let dst = (out_base + pos * 4) as *mut u32;
+                    unsafe("chunk c exclusively writes disjoint output range off_s[c]..off_s[c+1]") { *dst = b; }
+                    pos = pos + 1;
+                    x = x & (x - 1);
+                }
+            }
+        });
+        return out;
+    }
+}

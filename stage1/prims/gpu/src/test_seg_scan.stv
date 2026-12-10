@@ -1,0 +1,166 @@
+// Segmented prefix sums (`head_flags` and `seg_ids`) across sequential and multi-chunk inputs.
+import seg_scan;
+import test_util;
+import word;
+import std.debug;
+import std.vec;
+
+fn check_flags<T: word.Word + Copy>(xs: &[T], flags: &[bool], what: &str) {
+    let n = xs.len();
+    let ex = seg_scan.exclusive(xs, flags);
+    let inc = seg_scan.inclusive(xs, flags);
+    debug.assert(ex.len() == n && inc.len() == n, what);
+
+    let mut acc_ex = T.zero();
+    let mut acc_inc = T.zero();
+    for i in 0..n {
+        if i == 0 || flags[i] {
+            acc_ex = T.zero();
+            acc_inc = T.zero();
+        }
+        debug.assert(ex.as_slice()[i].same(acc_ex), what);
+        acc_inc = acc_inc.plus(xs[i]);
+        debug.assert(inc.as_slice()[i].same(acc_inc), what);
+        if i + 1 < n && !flags[i + 1] {
+            acc_ex = acc_ex.plus(xs[i]);
+        }
+    }
+
+    let mut a = vec.Vec::<T>.with_capacity(n);
+    a.extend_from_slice(xs);
+    seg_scan.exclusive_in_place(a.as_mut_slice(), flags);
+    for i in 0..n {
+        debug.assert(a.as_slice()[i].same(ex.as_slice()[i]), what);
+    }
+
+    let mut b = vec.Vec::<T>.with_capacity(n);
+    b.extend_from_slice(xs);
+    seg_scan.inclusive_in_place(b.as_mut_slice(), flags);
+    for i in 0..n {
+        debug.assert(b.as_slice()[i].same(inc.as_slice()[i]), what);
+    }
+}
+
+fn check_ids<T: word.Word + Copy>(xs: &[T], ids: &[u32], what: &str) {
+    let n = xs.len();
+    let ex = seg_scan.exclusive_by_id(xs, ids);
+    let inc = seg_scan.inclusive_by_id(xs, ids);
+    debug.assert(ex.len() == n && inc.len() == n, what);
+
+    let mut flags = vec.Vec::<bool>.with_capacity(n);
+    for i in 0..n {
+        flags.push(i == 0 || ids[i] != ids[i - 1]);
+    }
+    let exp_ex = seg_scan.exclusive(xs, flags.as_slice());
+    let exp_inc = seg_scan.inclusive(xs, flags.as_slice());
+    for i in 0..n {
+        debug.assert(ex.as_slice()[i].same(exp_ex.as_slice()[i]), what);
+        debug.assert(inc.as_slice()[i].same(exp_inc.as_slice()[i]), what);
+    }
+
+    let mut a = vec.Vec::<T>.with_capacity(n);
+    a.extend_from_slice(xs);
+    seg_scan.exclusive_by_id_in_place(a.as_mut_slice(), ids);
+    for i in 0..n {
+        debug.assert(a.as_slice()[i].same(ex.as_slice()[i]), what);
+    }
+
+    let mut b = vec.Vec::<T>.with_capacity(n);
+    b.extend_from_slice(xs);
+    seg_scan.inclusive_by_id_in_place(b.as_mut_slice(), ids);
+    for i in 0..n {
+        debug.assert(b.as_slice()[i].same(inc.as_slice()[i]), what);
+    }
+}
+
+test fn empty_and_single() {
+    check_flags(&[0u32; 0], &[false; 0], "empty flags");
+    check_ids(&[0u32; 0], &[0u32; 0], "empty ids");
+    check_flags(&[9u32], &[false], "single flag false");
+    check_flags(&[9u32], &[true], "single flag true");
+    check_ids(&[9u32], &[7u32], "single id");
+}
+
+test fn known_segments() {
+    let xs = [2u32, 3, 5, 1, 4, 6];
+    let flags = [false, false, true, false, true, true];
+    let ex = seg_scan.exclusive(&xs, &flags);
+    let inc = seg_scan.inclusive(&xs, &flags);
+    let exp_ex = [0u32, 2, 0, 1, 0, 0];
+    let exp_inc = [2u32, 5, 5, 6, 4, 6];
+    debug.assert(ex.as_slice().eq(&exp_ex), "known flags ex");
+    debug.assert(inc.as_slice().eq(&exp_inc), "known flags inc");
+
+    let ids = [10u32, 10, 20, 20, 5, 5];
+    let ex_id = seg_scan.exclusive_by_id(&xs, &ids);
+    let inc_id = seg_scan.inclusive_by_id(&xs, &ids);
+    let exp_ex_id = [0u32, 2, 0, 5, 0, 4];
+    let exp_inc_id = [2u32, 5, 5, 6, 4, 10];
+    debug.assert(ex_id.as_slice().eq(&exp_ex_id), "known ids ex");
+    debug.assert(inc_id.as_slice().eq(&exp_inc_id), "known ids inc");
+}
+
+test fn helpers_roundtrip() {
+    let keys = [3u64, 3, 7, 7, 7, 1, 9, 9];
+    let fk = seg_scan.head_flags_from_keys(&keys);
+    let exp_f = [true, false, true, false, false, true, true, false];
+    debug.assert(fk.as_slice().eq(&exp_f), "flags from keys");
+
+    let offs = [0u32, 2, 2, 5, 6, 8];
+    let fo = seg_scan.head_flags_from_offsets(&offs);
+    debug.assert(fo.as_slice().eq(&exp_f), "flags from offsets skips empty");
+
+    let dense = seg_scan.seg_ids_from_flags(&[false, false, true, false, true, true, false, false]);
+    let exp_d = [0u32, 0, 1, 1, 2, 3, 3, 3];
+    debug.assert(dense.as_slice().eq(&exp_d), "dense ids from flags");
+    debug.assert(seg_scan.head_flags_from_ids(dense.as_slice()).as_slice().eq(&[true, false, true, false, true, true, false, false]), "ids roundtrip");
+
+    // Parallel helper verification across chunk boundaries.
+    let mut r = test_util.Rng.new(0x5e65_ca40_1111_2222);
+    let n: usize = 4097;
+    let ks = test_util.keys_u32(&mut r, n, 4);
+    let fl = seg_scan.head_flags_from_keys(ks.as_slice());
+    for i in 0..n {
+        let exp = i == 0 || ks.as_slice()[i] != ks.as_slice()[i - 1];
+        debug.assert(fl.as_slice()[i] == exp, "par head_flags_from_keys");
+    }
+    let sids = seg_scan.seg_ids_from_flags(fl.as_slice());
+    let mut cur_id: u32 = 0;
+    for i in 0..n {
+        if i > 0 && fl.as_slice()[i] { cur_id = cur_id + 1; }
+        debug.assert(sids.as_slice()[i] == cur_id, "par seg_ids_from_flags");
+    }
+}
+
+test fn limit_values() {
+    // Exclusive scan never adds a segment's final element, so [255, 10] must not overflow u8.
+    let ex_u8 = seg_scan.exclusive(&[255u8, 10u8], &[true, false]);
+    debug.assert(ex_u8.as_slice().eq(&[0u8, 255u8]), "u8 no spurious overflow");
+
+    // Same invariant across parallel chunk boundary 255 -> 256.
+    let n: usize = 4097;
+    let mut xs = vec.Vec::<u8>.with_capacity(n);
+    let mut fl = vec.Vec::<bool>.with_capacity(n);
+    for i in 0..n {
+        xs.push(if i == 255 || i == 256 || i == 4096 then 255u8 else 0u8);
+        fl.push(i % 256 == 0 || i == 255);
+    }
+    check_flags(xs.as_slice(), fl.as_slice(), "u8 limit across chunks");
+}
+
+test fn random_segments() {
+    let mut r = test_util.Rng.new(0x5e65_ca40_3333_4444);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let xs = test_util.keys_u64(&mut r, n, 10_000);
+        let fl = test_util.flags_vec(&mut r, n, 7);
+        check_flags(xs.as_slice(), fl.as_slice(), "par random flags");
+        let runs = test_util.keys_u32(&mut r, n, 3);
+        check_ids(xs.as_slice(), runs.as_slice(), "par random seg_ids");
+    }
+    // Single multi-chunk segment without internal flags.
+    let big_xs = test_util.keys_u64(&mut r, 4097, 1000);
+    let mut one_seg = vec.Vec::<bool>.with_capacity(4097);
+    for _ in 0usize..4097 { one_seg.push(false); }
+    check_flags(big_xs.as_slice(), one_seg.as_slice(), "single spanning segment");
+}

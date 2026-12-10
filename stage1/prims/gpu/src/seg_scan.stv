@@ -1,0 +1,259 @@
+// Segmented prefix sums over unsigned columns, partitioned either by `head_flags` or by
+// contiguous runs of equal `seg_ids`.
+//
+// Position 0 always starts the first segment (even if `head_flags[0]` is false); position
+// `i > 0` starts a new segment iff `head_flags[i]` is true (or `seg_ids[i] != seg_ids[i - 1]`).
+// Sums trap `Overflow` like `+` iff an output prefix (for exclusive) or segment prefix (for
+// inclusive) does not fit in `T`, independent of chunk boundaries or scheduling.
+import col;
+import scan;
+import word;
+import std.debug;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+fn is_head(i: usize, by_id: bool, head_flags: &[bool], seg_ids: &[u32]) -> bool {
+    if i == 0 { return true; }
+    return if by_id then seg_ids[i] != seg_ids[i - 1] else head_flags[i];
+}
+
+// Segment-start flags from contiguous runs of equal keys (`out[0] = true` when non-empty).
+pub fn head_flags_from_keys<K: word.Word + Copy>(keys: &[K]) -> vec.Vec<bool> {
+    let n = keys.len();
+    let sz = mem.type_size::<K>();
+    if n < PAR_THRESHOLD || sz == 0 {
+        let mut out = vec.Vec::<bool>.with_capacity(n);
+        for i in 0..n {
+            out.push(i == 0 || !keys[i].same(keys[i - 1]));
+        }
+        return out;
+    }
+    let mut out = col.filled(n, false);
+    let keys_base = mem.slice_ptr(keys) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (n + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
+            let h = if i == 0 then true else !unsafe("i < keys.len()") (*((keys_base + i * sz) as *const K)).same(*((keys_base + (i - 1) * sz) as *const K));
+            let dst = (out_base + i) as *mut bool;
+            unsafe("chunk c exclusively owns out[lo..hi]") { *dst = h; }
+        }
+    });
+    return out;
+}
+
+// Segment-start flags from contiguous runs of equal `u32` segment ids.
+pub fn head_flags_from_ids(seg_ids: &[u32]) -> vec.Vec<bool> {
+    return head_flags_from_keys(seg_ids);
+}
+
+// Segment-start flags from CSR row `offsets` (`offsets[0] == 0`, non-decreasing); empty rows
+// contribute no elements.
+pub fn head_flags_from_offsets(offsets: &[u32]) -> vec.Vec<bool> {
+    debug.assert(offsets.len() >= 1, "seg_scan: offsets must not be empty");
+    debug.assert(offsets[0] == 0, "seg_scan: offsets[0] must be 0");
+    let m = offsets.len() - 1;
+    for s in 0..m {
+        debug.assert(offsets[s] <= offsets[s + 1], "seg_scan: offsets must be non-decreasing");
+    }
+    let n = offsets[m] as usize;
+    let mut out = col.filled(n, false);
+    if m < PAR_THRESHOLD {
+        let os = out.as_mut_slice();
+        for s in 0..m {
+            if offsets[s] < offsets[s + 1] {
+                os[offsets[s] as usize] = true;
+            }
+        }
+        return out;
+    }
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let ch = if m <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (m + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (m + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if m - lo < ch then m else lo + ch;
+        for s in lo..hi {
+            if offsets[s] < offsets[s + 1] {
+                let dst = (out_base + (offsets[s] as usize)) as *mut bool;
+                unsafe("offsets are strictly increasing for non-empty rows, so writes are disjoint") { *dst = true; }
+            }
+        }
+    });
+    return out;
+}
+
+// Dense contiguous `0..num_segs` segment ids from `head_flags` (position 0 starts segment 0).
+pub fn seg_ids_from_flags(head_flags: &[bool]) -> vec.Vec<u32> {
+    let n = head_flags.len();
+    let _ = col.ids(n);
+    if n == 0 { return vec.Vec::<u32>.new(); }
+    let mut out = col.filled(n, 0u32);
+    if n < PAR_THRESHOLD {
+        let os = out.as_mut_slice();
+        for i in 0..n {
+            os[i] = if i > 0 && head_flags[i] then 1u32 else 0u32;
+        }
+    } else {
+        thread.par_for_mut(out.as_mut_slice(), fn(i: usize, dst: &mut u32) {
+            *dst = if i > 0 && head_flags[i] then 1u32 else 0u32;
+        });
+    }
+    let _ = scan.inclusive_in_place(out.as_mut_slice());
+    return out;
+}
+
+fn seg_scan_in_place<T: word.Word + Copy>(xs: &mut [T], head_flags: &[bool], seg_ids: &[u32], by_id: bool, inclusive: bool) {
+    if by_id {
+        debug.assert(xs.len() == seg_ids.len(), "seg_scan: xs and seg_ids differ in length");
+    } else {
+        debug.assert(xs.len() == head_flags.len(), "seg_scan: xs and head_flags differ in length");
+    }
+    let n = xs.len();
+    if n == 0 { return; }
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || sz == 0 {
+        let mut acc = T.zero();
+        for i in 0..n {
+            if is_head(i, by_id, head_flags, seg_ids) { acc = T.zero(); }
+            if inclusive {
+                acc = acc.plus(xs[i]);
+                xs[i] = acc;
+            } else {
+                let x = xs[i];
+                xs[i] = acc;
+                if i + 1 < n && !is_head(i + 1, by_id, head_flags, seg_ids) {
+                    acc = acc.plus(x);
+                }
+            }
+        }
+        return;
+    }
+
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let mut has_head = col.filled(num_chunks, false);
+    let mut tail_sum = col.filled(num_chunks, T.zero());
+    let xs_base = mem.slice_ptr_mut(xs) as usize;
+    let hh_base = mem.slice_ptr_mut(has_head.as_mut_slice()) as usize;
+    let ts_base = mem.slice_ptr_mut(tail_sum.as_mut_slice()) as usize;
+
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut acc = T.zero();
+        let mut any_h = false;
+        for i in lo..hi {
+            if is_head(i, by_id, head_flags, seg_ids) {
+                acc = T.zero();
+                any_h = true;
+            }
+            let p = (xs_base + i * sz) as *mut T;
+            let x = unsafe("chunk c exclusively owns xs[lo..hi]") *p;
+            if inclusive {
+                acc = acc.plus(x);
+                unsafe("chunk c exclusively owns xs[lo..hi]") { *p = acc; }
+            } else {
+                unsafe("chunk c exclusively owns xs[lo..hi]") { *p = acc; }
+                if i + 1 < n && !is_head(i + 1, by_id, head_flags, seg_ids) {
+                    acc = acc.plus(x);
+                }
+            }
+        }
+        unsafe("chunk c exclusively owns has_head[c] and tail_sum[c]") {
+            *((hh_base + c) as *mut bool) = any_h;
+            *((ts_base + c * sz) as *mut T) = acc;
+        }
+    });
+
+    let mut carry_in = col.filled(num_chunks, T.zero());
+    {
+        let hhs = has_head.as_slice();
+        let tss = tail_sum.as_slice();
+        let cis = carry_in.as_mut_slice();
+        let mut carry = T.zero();
+        for c in 0..num_chunks {
+            cis[c] = carry;
+            let hi = if n - c * ch < ch then n else (c + 1) * ch;
+            if hi < n && !is_head(hi, by_id, head_flags, seg_ids) {
+                carry = if hhs[c] then tss[c] else carry.plus(tss[c]);
+            } else {
+                carry = T.zero();
+            }
+        }
+    }
+
+    let ci_base = mem.slice_ptr(carry_in.as_slice()) as usize;
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        if c == 0 { return; }
+        let carry = unsafe("carry_in[c] is read-only during pass 3") *((ci_base + c * sz) as *const T);
+        if carry.same(T.zero()) { return; }
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
+            if is_head(i, by_id, head_flags, seg_ids) { break; }
+            let p = (xs_base + i * sz) as *mut T;
+            unsafe("chunk c exclusively owns xs[lo..hi]") { *p = (*p).plus(carry); }
+        }
+    });
+}
+
+// xs[i] becomes the exclusive prefix sum within its segment defined by `head_flags`.
+pub fn exclusive_in_place<T: word.Word + Copy>(xs: &mut [T], head_flags: &[bool]) {
+    seg_scan_in_place(xs, head_flags, &[0u32; 0], false, false);
+}
+
+// xs[i] becomes the inclusive prefix sum within its segment defined by `head_flags`.
+pub fn inclusive_in_place<T: word.Word + Copy>(xs: &mut [T], head_flags: &[bool]) {
+    seg_scan_in_place(xs, head_flags, &[0u32; 0], false, true);
+}
+
+// Exclusive segmented prefix sum by `head_flags`.
+pub fn exclusive<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    exclusive_in_place(out.as_mut_slice(), head_flags);
+    return out;
+}
+
+// Inclusive segmented prefix sum by `head_flags`.
+pub fn inclusive<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    inclusive_in_place(out.as_mut_slice(), head_flags);
+    return out;
+}
+
+// xs[i] becomes the exclusive prefix sum within its run of equal `seg_ids`.
+pub fn exclusive_by_id_in_place<T: word.Word + Copy>(xs: &mut [T], seg_ids: &[u32]) {
+    seg_scan_in_place(xs, &[false; 0], seg_ids, true, false);
+}
+
+// xs[i] becomes the inclusive prefix sum within its run of equal `seg_ids`.
+pub fn inclusive_by_id_in_place<T: word.Word + Copy>(xs: &mut [T], seg_ids: &[u32]) {
+    seg_scan_in_place(xs, &[false; 0], seg_ids, true, true);
+}
+
+// Exclusive segmented prefix sum by contiguous runs of equal `seg_ids`.
+pub fn exclusive_by_id<T: word.Word + Copy>(xs: &[T], seg_ids: &[u32]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    exclusive_by_id_in_place(out.as_mut_slice(), seg_ids);
+    return out;
+}
+
+// Inclusive segmented prefix sum by contiguous runs of equal `seg_ids`.
+pub fn inclusive_by_id<T: word.Word + Copy>(xs: &[T], seg_ids: &[u32]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    inclusive_by_id_in_place(out.as_mut_slice(), seg_ids);
+    return out;
+}

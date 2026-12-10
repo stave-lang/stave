@@ -1,0 +1,169 @@
+// Bracket matching over a depth-coded column.
+//
+// A depth-coded column holds, for each position, the nesting depth after it: depth[i] =
+// depth[i - 1] + step, depth[-1] = 0, step +1 at an opener, -1 at a closer, 0 elsewhere
+// (`depth_of` builds it from the steps; any other step traps `Assert`). Depth may go negative
+// (closers with no opener).
+//
+// Above PAR_THRESHOLD, `depth_of` shifts and unshifts in parallel around `scan.inclusive_in_place`,
+// and `mates` classifies bracket edges in parallel, compacts, stably sorts by edge, and pairs
+// adjacent opener-closer neighbors into disjoint output slots.
+//
+// Unbalanced input: an opener whose level is never regained after it, a closer with no opener
+// before it, and every position that is no bracket (step 0) have no partner.
+import col;
+import perm;
+import scan;
+import select;
+import sort;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+fn shift_step(step: i8) -> u64 {
+    debug.assert(step >= -1 && step <= 1, "depth_of: a step is -1, 0, or 1");
+    return (step as i64 + 1) as% u64;
+}
+
+fn unshift_depth(sum: u64, pos: usize) -> i32 {
+    let base = (pos as u64) + 1;
+    if sum >= base {
+        let diff = sum - base;
+        debug.assert(diff <= 2147483647, "depth_of: depth overflows i32");
+        return diff as% i32;
+    }
+    let diff = base - sum;
+    debug.assert(diff <= 2147483648, "depth_of: depth overflows i32");
+    return (0i64 - (diff as% i64)) as% i32;
+}
+
+// The depth-coded column of steps (+1 opener, -1 closer, 0 other).
+pub fn depth_of(steps: &[i8]) -> vec.Vec<i32> {
+    let n = steps.len();
+    let mut shifted = col.filled(n, 0u64);
+    if n < PAR_THRESHOLD {
+        let ss = shifted.as_mut_slice();
+        for i in 0..n {
+            ss[i] = shift_step(steps[i]);
+        }
+    } else {
+        thread.par_for_mut(shifted.as_mut_slice(), fn(i: usize, dst: &mut u64) {
+            *dst = shift_step(steps[i]);
+        });
+    }
+    let _ = scan.inclusive_in_place(shifted.as_mut_slice());
+    let mut out = col.filled(n, 0i32);
+    let ss = shifted.as_slice();
+    if n < PAR_THRESHOLD {
+        let os = out.as_mut_slice();
+        for i in 0..n {
+            os[i] = unshift_depth(ss[i], i);
+        }
+    } else {
+        thread.par_for_mut(out.as_mut_slice(), fn(i: usize, dst: &mut i32) {
+            *dst = unshift_depth(ss[i], i);
+        });
+    }
+    return out;
+}
+
+// out[i] is the position of the partner of the bracket at i, `idx.NONE` if it has none. The
+// partner of the partner is the position itself. Steps other than -1, 0, +1 trap `Assert`.
+pub fn mates(depth: &[i32]) -> vec.Vec<u32> {
+    let n = depth.len();
+    let _ = col.ids(n);
+    if n == 0 { return vec.Vec::<u32>.new(); }
+    let mut is_bracket = col.filled(n, false);
+    let mut is_open_all = col.filled(n, false);
+    let mut edge_all = col.filled(n, 0u32);
+    if n < PAR_THRESHOLD {
+        let ib = is_bracket.as_mut_slice();
+        let io = is_open_all.as_mut_slice();
+        let ea = edge_all.as_mut_slice();
+        for i in 0..n {
+            let prev = if i == 0 then 0 else depth[i - 1];
+            let cur = depth[i];
+            let diff = (cur as i64) - (prev as i64);
+            debug.assert(diff >= -1 && diff <= 1, "mates: a step is -1, 0, or 1");
+            let bracket = diff != 0;
+            ib[i] = bracket;
+            io[i] = diff == 1;
+            let edge = if diff == 1 then prev as i64 else cur as i64;
+            ea[i] = if bracket then ((edge + 0x8000_0000i64) as% u32) else 0u32;
+        }
+    } else {
+        let ib_base = mem.slice_ptr_mut(is_bracket.as_mut_slice()) as usize;
+        let io_base = mem.slice_ptr_mut(is_open_all.as_mut_slice()) as usize;
+        let ea_base = mem.slice_ptr_mut(edge_all.as_mut_slice()) as usize;
+        let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+        let chunks = (n + ch - 1) / ch;
+        thread.par_for(0, chunks, fn(c: usize) {
+            let lo = c * ch;
+            let hi = if n - lo < ch then n else lo + ch;
+            for i in lo..hi {
+                let prev = if i == 0 then 0 else depth[i - 1];
+                let cur = depth[i];
+                let diff = (cur as i64) - (prev as i64);
+                debug.assert(diff >= -1 && diff <= 1, "mates: a step is -1, 0, or 1");
+                let bracket = diff != 0;
+                let edge = if diff == 1 then prev as i64 else cur as i64;
+                let e_val = if bracket then ((edge + 0x8000_0000i64) as% u32) else 0u32;
+                unsafe("chunk c exclusively owns slots lo..hi") {
+                    *((ib_base + i) as *mut bool) = bracket;
+                    *((io_base + i) as *mut bool) = diff == 1;
+                    *((ea_base + i * 4) as *mut u32) = e_val;
+                }
+            }
+        });
+    }
+    let pos = select.indices(is_bracket.as_slice());
+    let m = pos.len();
+    let mut out = col.filled(n, idx.NONE);
+    if m < 2 { return out; }
+    let keys = perm.gather(edge_all.as_slice(), pos.as_slice());
+    let opens = perm.gather(is_open_all.as_slice(), pos.as_slice());
+    let ord = sort.sort_perm(keys.as_slice());
+    let skeys = perm.gather(keys.as_slice(), ord.as_slice());
+    let spos = perm.gather(pos.as_slice(), ord.as_slice());
+    let sopen = perm.gather(opens.as_slice(), ord.as_slice());
+    let sk = skeys.as_slice();
+    let sp = spos.as_slice();
+    let so = sopen.as_slice();
+    if m < PAR_THRESHOLD {
+        let os = out.as_mut_slice();
+        for k in 0..m - 1 {
+            if so[k] && !so[k + 1] && sk[k] == sk[k + 1] {
+                let a = sp[k];
+                let b = sp[k + 1];
+                os[a as usize] = b;
+                os[b as usize] = a;
+            }
+        }
+        return out;
+    }
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let pairs = m - 1;
+    let ch = if pairs <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (pairs + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (pairs + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if pairs - lo < ch then pairs else lo + ch;
+        for k in lo..hi {
+            if so[k] && !so[k + 1] && sk[k] == sk[k + 1] {
+                let a = sp[k];
+                let b = sp[k + 1];
+                unsafe("each matched pair (a, b) occupies distinct bracket positions in 0..n") {
+                    *((out_base + (a as usize) * 4) as *mut u32) = b;
+                    *((out_base + (b as usize) * 4) as *mut u32) = a;
+                }
+            }
+        }
+    });
+    return out;
+}

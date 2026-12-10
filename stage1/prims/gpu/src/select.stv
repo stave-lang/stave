@@ -1,0 +1,130 @@
+// Stream compaction: keep the elements whose flag is set, in input order. Element i lands at
+// the number of set flags before it, the exclusive scan of the flags, so the result does not
+// depend on the order the elements are visited in.
+import col;
+import std.debug;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+fn chunk_counts(keep: &[bool], ch: usize, num_chunks: usize) -> vec.Vec<usize> {
+    let n = keep.len();
+    let mut counts = col.filled(num_chunks, 0usize);
+    thread.par_for_mut(counts.as_mut_slice(), fn(c: usize, slot: &mut usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut cnt: usize = 0;
+        for i in lo..hi {
+            if keep[i] { cnt = cnt + 1; }
+        }
+        *slot = cnt;
+    });
+    return counts;
+}
+
+fn chunk_offsets(keep: &[bool], ch: usize, num_chunks: usize) -> (vec.Vec<usize>, usize) {
+    let mut offs = chunk_counts(keep, ch, num_chunks);
+    let mut total: usize = 0;
+    let os = offs.as_mut_slice();
+    for c in 0..num_chunks {
+        let v = os[c];
+        os[c] = total;
+        total = total + v;
+    }
+    return (offs, total);
+}
+
+// The number of set flags.
+pub fn count(keep: &[bool]) -> usize {
+    let n = keep.len();
+    if n < PAR_THRESHOLD {
+        let mut total: usize = 0;
+        for i in 0..n {
+            if keep[i] { total = total + 1; }
+        }
+        return total;
+    }
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let counts = chunk_counts(keep, ch, num_chunks);
+    let cs = counts.as_slice();
+    let mut total: usize = 0;
+    for c in 0..num_chunks {
+        total = total + cs[c];
+    }
+    return total;
+}
+
+// The elements of xs whose flag is set; xs and keep have the same length (`Assert`).
+pub fn select<T: Copy>(xs: &[T], keep: &[bool]) -> vec.Vec<T> {
+    debug.assert(xs.len() == keep.len(), "select: xs and keep differ in length");
+    let n = keep.len();
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || sz == 0 {
+        let mut out = vec.Vec::<T>.with_capacity(count(keep));
+        for i in 0..n {
+            if keep[i] { out.push(xs[i]); }
+        }
+        return out;
+    }
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let (offs, total) = chunk_offsets(keep, ch, num_chunks);
+    if total == 0 { return vec.Vec::<T>.new(); }
+    let mut out = vec.Vec::<T>.with_capacity(total);
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let out_base = out.spare_ptr() as usize;
+    let off_s = offs.as_slice();
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut pos = off_s[c];
+        for i in lo..hi {
+            if keep[i] {
+                let v = unsafe("xs[i] lies inside borrowed xs") *((xs_base + i * sz) as *const T);
+                let dst = (out_base + pos * sz) as *mut T;
+                unsafe("chunk c exclusively writes disjoint output range off_s[c]..off_s[c+1]") { dst.write(v); }
+                pos = pos + 1;
+            }
+        }
+    });
+    unsafe("all total slots 0..total were initialized across disjoint chunk ranges") { out.set_len(total); }
+    return out;
+}
+
+// The positions of the set flags, ascending.
+pub fn indices(keep: &[bool]) -> vec.Vec<u32> {
+    let n = keep.len();
+    let _ = col.ids(n);
+    if n < PAR_THRESHOLD {
+        let mut out = vec.Vec::<u32>.with_capacity(count(keep));
+        for i in 0..n {
+            if keep[i] { out.push(i as% u32); }
+        }
+        return out;
+    }
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let (offs, total) = chunk_offsets(keep, ch, num_chunks);
+    let mut out = col.filled(total, 0u32);
+    if total == 0 { return out; }
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let off_s = offs.as_slice();
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut pos = off_s[c];
+        for i in lo..hi {
+            if keep[i] {
+                let dst = (out_base + pos * 4) as *mut u32;
+                unsafe("chunk c exclusively writes disjoint output range off_s[c]..off_s[c+1]") { *dst = i as% u32; }
+                pos = pos + 1;
+            }
+        }
+    });
+    return out;
+}

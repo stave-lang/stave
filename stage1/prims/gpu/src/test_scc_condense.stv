@@ -1,0 +1,287 @@
+// SCC condensation tests against an iterative Tarjan oracle across sequential and large parallel graphs.
+import scc_condense;
+import search;
+import test_util;
+import std.debug;
+import std.idx;
+import std.vec;
+
+// Iterative O(n + m) Tarjan SCC oracle returning scc_id[0..n] (no recursion).
+fn tarjan_scc(n: usize, lo: &[u32], to: &[u32]) -> (vec.Vec<u32>, usize) {
+    let mut index = vec.Vec::<u32>.with_capacity(n);
+    let mut low = vec.Vec::<u32>.with_capacity(n);
+    let mut on_stack = vec.Vec::<bool>.with_capacity(n);
+    let mut comp = vec.Vec::<u32>.with_capacity(n);
+    for _ in 0..n {
+        index.push(idx.NONE);
+        low.push(0);
+        on_stack.push(false);
+        comp.push(idx.NONE);
+    }
+    let mut tstack = vec.Vec::<u32>.new();
+    let mut dfs_node = vec.Vec::<usize>.new();
+    let mut dfs_edge = vec.Vec::<usize>.new();
+    let mut tick: u32 = 0;
+    let mut num_comp: usize = 0;
+
+    for root in 0..n {
+        if index.as_slice()[root] != idx.NONE { continue; }
+        index.as_mut_slice()[root] = tick;
+        low.as_mut_slice()[root] = tick;
+        tick = tick + 1;
+        on_stack.as_mut_slice()[root] = true;
+        tstack.push(root as% u32);
+        dfs_node.push(root);
+        dfs_edge.push(lo[root] as usize);
+
+        while dfs_node.len() > 0 {
+            let depth = dfs_node.len() - 1;
+            let u = dfs_node.as_slice()[depth];
+            let ei = dfs_edge.as_slice()[depth];
+            let end = lo[u + 1] as usize;
+            if ei < end {
+                dfs_edge.as_mut_slice()[depth] = ei + 1;
+                let w = to[ei] as usize;
+                if index.as_slice()[w] == idx.NONE {
+                    index.as_mut_slice()[w] = tick;
+                    low.as_mut_slice()[w] = tick;
+                    tick = tick + 1;
+                    on_stack.as_mut_slice()[w] = true;
+                    tstack.push(w as% u32);
+                    dfs_node.push(w);
+                    dfs_edge.push(lo[w] as usize);
+                } else if on_stack.as_slice()[w] {
+                    let iw = index.as_slice()[w];
+                    if iw < low.as_slice()[u] { low.as_mut_slice()[u] = iw; }
+                }
+            } else {
+                let _ = dfs_node.pop();
+                let _ = dfs_edge.pop();
+                if dfs_node.len() > 0 {
+                    let p = dfs_node.as_slice()[dfs_node.len() - 1];
+                    if low.as_slice()[u] < low.as_slice()[p] {
+                        low.as_mut_slice()[p] = low.as_slice()[u];
+                    }
+                }
+                if low.as_slice()[u] == index.as_slice()[u] {
+                    loop {
+                        let w = tstack.pop().unwrap() as usize;
+                        on_stack.as_mut_slice()[w] = false;
+                        comp.as_mut_slice()[w] = num_comp as% u32;
+                        if w == u { break; }
+                    }
+                    num_comp = num_comp + 1;
+                }
+            }
+        }
+    }
+    return (comp, num_comp);
+}
+
+fn check_dag(n: usize, lo: &[u32], to: &[u32], what: &str) {
+    let d = scc_condense.condense(n, lo, to);
+    debug.assert(d.nodes() == n, what);
+    let (tcomp, tcnt) = tarjan_scc(n, lo, to);
+    let cnt = d.scc_count();
+    debug.assert(cnt == tcnt, what);
+
+    if n == 0 {
+        debug.assert(cnt == 0 && d.level_count() == 0, what);
+        debug.assert(d.scc_start.as_slice().eq(&[0u32]), what);
+        debug.assert(d.level_start.as_slice().eq(&[0u32]), what);
+        debug.assert(d.dag_lo.as_slice().eq(&[0u32]), what);
+        debug.assert(d.dag_to.len() == 0, what);
+        return;
+    }
+
+    // Verify exact partition into SCCs, sorted node lists, and agreement with Tarjan.
+    let mut seen_nodes = vec.Vec::<bool>.with_capacity(n);
+    for _ in 0..n { seen_nodes.push(false); }
+    let mut tarjan_to_got = vec.Vec::<u32>.with_capacity(cnt);
+    for _ in 0..cnt { tarjan_to_got.push(idx.NONE); }
+
+    let mut min_node = vec.Vec::<u32>.with_capacity(cnt);
+    for s in 0..cnt {
+        let nodes = d.scc(s as% u32);
+        debug.assert(nodes.len() > 0, what);
+        let mut has_sl = false;
+        for j in 0..nodes.len() {
+            let u = nodes[j];
+            debug.assert((u as usize) < n, what);
+            debug.assert(!seen_nodes.as_slice()[u as usize], what);
+            seen_nodes.as_mut_slice()[u as usize] = true;
+            debug.assert(d.scc_of.as_slice()[u as usize] == (s as% u32), what);
+            if j > 0 { debug.assert(nodes[j - 1] < u, what); }
+            let tc = tcomp.as_slice()[u as usize] as usize;
+            if tarjan_to_got.as_slice()[tc] == idx.NONE {
+                tarjan_to_got.as_mut_slice()[tc] = s as% u32;
+            } else {
+                debug.assert(tarjan_to_got.as_slice()[tc] == (s as% u32), what);
+            }
+            for e in (lo[u as usize] as usize)..(lo[(u as usize) + 1] as usize) {
+                if to[e] == u { has_sl = true; }
+            }
+        }
+        min_node.push(nodes[0]);
+        debug.assert(d.is_cycle.as_slice()[s] == (nodes.len() > 1 || has_sl), what);
+    }
+    for u in 0..n {
+        debug.assert(seen_nodes.as_slice()[u], what);
+    }
+
+    // Check unique, sorted, cycle-free condensed DAG edges match original inter-SCC edges.
+    let mut raw_pair_count: usize = 0;
+    for u in 0..n {
+        let su = d.scc_of.as_slice()[u];
+        for e in (lo[u] as usize)..(lo[u + 1] as usize) {
+            let sv = d.scc_of.as_slice()[to[e] as usize];
+            if su != sv { raw_pair_count = raw_pair_count + 1; }
+        }
+    }
+    for s in 0..cnt {
+        let succs = d.succ(s as% u32);
+        let mut max_child: i64 = -1;
+        for k in 0..succs.len() {
+            let t = succs[k];
+            debug.assert((t as usize) < cnt && t != (s as% u32), what);
+            if k > 0 { debug.assert(succs[k - 1] < t, what); }
+            let clv = d.scc_level.as_slice()[t as usize] as i64;
+            debug.assert(clv < (d.scc_level.as_slice()[s] as i64), what);
+            if clv > max_child { max_child = clv; }
+        }
+        let exp_lv = (max_child + 1) as% u32;
+        debug.assert(d.scc_level.as_slice()[s] == exp_lv, what);
+    }
+    for u in 0..n {
+        let su = d.scc_of.as_slice()[u];
+        let succs = d.succ(su);
+        for e in (lo[u] as usize)..(lo[u + 1] as usize) {
+            let sv = d.scc_of.as_slice()[to[e] as usize];
+            if su != sv {
+                debug.assert(search.contains(succs, sv), what);
+            }
+        }
+    }
+    let _ = raw_pair_count;
+
+    // Check canonical `(scc_level, min_node)` order and level ranges.
+    let lcnt = d.level_count();
+    debug.assert(lcnt > 0, what);
+    let mut covered: usize = 0;
+    for l in 0..lcnt {
+        let (a, b) = d.level_range(l);
+        debug.assert(a < b && (a as usize) == covered, what);
+        for s in (a as usize)..(b as usize) {
+            debug.assert((d.scc_level.as_slice()[s] as usize) == l, what);
+            if s > (a as usize) {
+                debug.assert(min_node.as_slice()[s - 1] < min_node.as_slice()[s], what);
+            }
+        }
+        covered = b as usize;
+    }
+    debug.assert(covered == cnt, what);
+}
+
+fn graph_from_edges(n: usize, edges: &[(u32, u32)]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut deg = vec.Vec::<u32>.with_capacity(n);
+    for _ in 0..n { deg.push(0); }
+    for i in 0..edges.len() {
+        deg.as_mut_slice()[edges[i].0 as usize] = deg.as_slice()[edges[i].0 as usize] + 1;
+    }
+    let mut lo = vec.Vec::<u32>.with_capacity(n + 1);
+    let mut off: u32 = 0;
+    lo.push(0);
+    for u in 0..n {
+        off = off + deg.as_slice()[u];
+        lo.push(off);
+    }
+    let mut to = vec.Vec::<u32>.with_capacity(edges.len());
+    for _ in 0..edges.len() { to.push(0); }
+    let mut fill = vec.Vec::<u32>.with_capacity(n);
+    for _ in 0..n { fill.push(0); }
+    for i in 0..edges.len() {
+        let u = edges[i].0 as usize;
+        let at = (lo.as_slice()[u] + fill.as_slice()[u]) as usize;
+        fill.as_mut_slice()[u] = fill.as_slice()[u] + 1;
+        to.as_mut_slice()[at] = edges[i].1;
+    }
+    return (lo, to);
+}
+
+test fn empty_and_singletons() {
+    check_dag(0, &[0u32], &[0u32; 0], "empty graph");
+    check_dag(1, &[0u32, 0], &[0u32; 0], "one isolated");
+    check_dag(1, &[0u32, 1], &[0u32], "one self loop");
+    check_dag(4, &[0u32, 0, 0, 0, 0], &[0u32; 0], "four isolated");
+}
+
+test fn self_loops_and_mutual_cycles() {
+    let edges = [(0u32, 1), (1, 0), (1, 2), (2, 2), (2, 3), (3, 4), (4, 3), (1, 2)];
+    let (lo, to) = graph_from_edges(5, &edges);
+    check_dag(5, lo.as_slice(), to.as_slice(), "cycles and dup edge");
+}
+
+test fn complex_diamonds() {
+    let edges = [(0u32, 1), (0, 2), (1, 3), (2, 3), (3, 4), (4, 5), (5, 3), (5, 6), (2, 6), (6, 7)];
+    let (lo, to) = graph_from_edges(8, &edges);
+    check_dag(8, lo.as_slice(), to.as_slice(), "diamond into cycle into sink");
+}
+
+test fn disconnected_components() {
+    let edges = [(1u32, 2), (2, 1), (4, 5), (5, 6), (6, 4), (7, 8)];
+    let (lo, to) = graph_from_edges(9, &edges);
+    check_dag(9, lo.as_slice(), to.as_slice(), "disconnected cycles and chain");
+}
+
+test fn random_graphs() {
+    let mut r = test_util.Rng.new(0x5cc0_da60_1111_2222);
+    let sizes = [2usize, 5, 16, 33, 64];
+    for si in 0..sizes.len() {
+        let n = sizes[si];
+        let m = n * 3;
+        let mut edges = vec.Vec::<(u32, u32)>.with_capacity(m);
+        for _ in 0..m {
+            edges.push((r.below(n as u64) as% u32, r.below(n as u64) as% u32));
+        }
+        let (lo, to) = graph_from_edges(n, edges.as_slice());
+        check_dag(n, lo.as_slice(), to.as_slice(), "random small scc");
+    }
+}
+
+test fn large_parallel_condensation() {
+    // 4097 nodes (>= PAR_THRESHOLD): mix of 3-cycles, long trim chains, self-loops, and cross edges.
+    let mut r = test_util.Rng.new(0x5cc0_da60_4097_9999);
+    let n: usize = 4097;
+    let mut edges = vec.Vec::<(u32, u32)>.new();
+    // Group nodes 0..3000 into 1000 directed 3-cycles, with forward edges to later groups.
+    let mut g: usize = 0;
+    while g < 1000 {
+        let a = (g * 3) as% u32;
+        let b = (g * 3 + 1) as% u32;
+        let c = (g * 3 + 2) as% u32;
+        edges.push((a, b));
+        edges.push((b, c));
+        edges.push((c, a));
+        if g + 1 < 1000 {
+            edges.push((c, ((g + 1) * 3) as% u32));
+        }
+        if g + 7 < 1000 {
+            edges.push((b, ((g + 7) * 3) as% u32));
+        }
+        g = g + 1;
+    }
+    // Tail chain 3000..4096 (trimmed iteratively) plus periodic self-loops.
+    for u in 3000usize..4096 {
+        edges.push((u as% u32, (u + 1) as% u32));
+        if u % 97 == 0 {
+            edges.push((u as% u32, u as% u32));
+        }
+    }
+    for _ in 0usize..500 {
+        let u = r.below(999) as% u32;
+        let v = u + (r.below((1000 - (u as u64)) as u64) as% u32);
+        edges.push((u * 3, v * 3));
+    }
+    let (lo, to) = graph_from_edges(n, edges.as_slice());
+    check_dag(n, lo.as_slice(), to.as_slice(), "large parallel condensation");
+}

@@ -1,0 +1,91 @@
+// Binary search in a column sorted ascending. Both bounds are counts, so batched
+// queries run in parallel across disjoint output slices and give identical answers. On a
+// column that is not sorted the result is the position the search ends at, unspecified but never
+// out of range.
+import col;
+import word;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 256;
+const MIN_CHUNK: usize = 64;
+const MAX_CHUNKS: usize = 256;
+
+fn bound_pos<T: word.Word + Copy>(xs: &[T], x: T, upper: bool) -> usize {
+    let mut lo: usize = 0;
+    let mut hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if upper {
+            if x.less(xs[mid]) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        } else {
+            if xs[mid].less(x) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+    return lo;
+}
+
+// The number of elements less than x: the first position whose element is not below x
+// (xs.len() when all are).
+pub fn lower_bound<T: word.Word + Copy>(xs: &[T], x: T) -> usize {
+    return bound_pos(xs, x, false);
+}
+
+// The number of elements not above x: the first position whose element is above x.
+pub fn upper_bound<T: word.Word + Copy>(xs: &[T], x: T) -> usize {
+    return bound_pos(xs, x, true);
+}
+
+// Whether x is an element of xs.
+pub fn contains<T: word.Word + Copy>(xs: &[T], x: T) -> bool {
+    let k = lower_bound(xs, x);
+    return k < xs.len() && xs[k].same(x);
+}
+
+// lower_bound of every query, in query order. Positions must fit a u32 (`Assert`).
+pub fn lower_bounds<T: word.Word + Copy>(xs: &[T], queries: &[T]) -> vec.Vec<u32> {
+    let m = queries.len();
+    if m < PAR_THRESHOLD {
+        let mut out = vec.Vec::<u32>.with_capacity(m);
+        for i in 0..m {
+            out.push(col.ids(lower_bound(xs, queries[i])));
+        }
+        return out;
+    }
+    let mut out = col.filled(m, 0u32);
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let xs_len = xs.len();
+    let q_base = mem.slice_ptr(queries) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let sz = mem.type_size::<T>();
+    let ch = if m <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (m + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (m + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if m - lo < ch then m else lo + ch;
+        let anchor = 0u8;
+        let xs_view = unsafe("xs lives read-only for the entire par_for call") mem.slice(&anchor, xs_base as *const T, xs_len);
+        for i in lo..hi {
+            let q = unsafe("i < queries.len() lies inside borrowed queries") *((q_base + i * sz) as *const T);
+            let pos = col.ids(lower_bound(xs_view, q));
+            let dst = (out_base + i * 4) as *mut u32;
+            unsafe("chunk c exclusively owns out[lo..hi]") { *dst = pos; }
+        }
+    });
+    return out;
+}
+
+// The two u32 halves as one u64 key that sorts by `hi`, then `lo`: tables sorted by a pair are
+// searched through this key.
+pub fn pair(hi: u32, lo: u32) -> u64 {
+    return ((hi as u64) << 32) | (lo as u64);
+}

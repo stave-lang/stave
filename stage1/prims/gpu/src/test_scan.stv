@@ -1,0 +1,101 @@
+// Prefix sums against sequential definitions across sequential and multi-chunk parallel sizes.
+import scan;
+import test_util;
+import word;
+import std.debug;
+import std.vec;
+
+fn check<T: word.Word + Copy>(xs: &[T], what: &str) {
+    let n = xs.len();
+    let ex = scan.exclusive(xs);
+    let inc = scan.inclusive(xs);
+    let off = scan.offsets(xs);
+    debug.assert(ex.len() == n && inc.len() == n, what);
+    debug.assert(off.len() == n + 1, what);
+
+    let mut acc = T.zero();
+    for i in 0..n {
+        debug.assert(ex.as_slice()[i].same(acc), what);
+        debug.assert(off.as_slice()[i].same(acc), what);
+        acc = acc.plus(xs[i]);
+        debug.assert(inc.as_slice()[i].same(acc), what);
+    }
+    debug.assert(off.as_slice()[n].same(acc), what);
+
+    let mut a = vec.Vec::<T>.with_capacity(n);
+    a.extend_from_slice(xs);
+    let total_ex = scan.exclusive_in_place(a.as_mut_slice());
+    debug.assert(total_ex.same(acc), what);
+    for i in 0..n {
+        debug.assert(a.as_slice()[i].same(ex.as_slice()[i]), what);
+    }
+
+    let mut b = vec.Vec::<T>.with_capacity(n);
+    b.extend_from_slice(xs);
+    let total_inc = scan.inclusive_in_place(b.as_mut_slice());
+    debug.assert(total_inc.same(acc), what);
+    for i in 0..n {
+        debug.assert(b.as_slice()[i].same(inc.as_slice()[i]), what);
+    }
+}
+
+test fn known_values() {
+    let xs = [3u32, 1, 4, 1, 5, 9];
+    let ex = scan.exclusive(&xs);
+    let inc = scan.inclusive(&xs);
+    let off = scan.offsets(&xs);
+    let exp_ex = [0u32, 3, 4, 8, 9, 14];
+    let exp_inc = [3u32, 4, 8, 9, 14, 23];
+    let exp_off = [0u32, 3, 4, 8, 9, 14, 23];
+    debug.assert(ex.as_slice().eq(&exp_ex), "known ex");
+    debug.assert(inc.as_slice().eq(&exp_inc), "known inc");
+    debug.assert(off.as_slice().eq(&exp_off), "known off");
+}
+
+test fn empty_and_single() {
+    check(&[0u32; 0], "empty u32");
+    check(&[42u32], "single u32");
+    check(&[0u64; 0], "empty u64");
+    check(&[99u8], "single u8");
+    check(&[1234u16], "single u16");
+}
+
+test fn random_columns() {
+    let mut r = test_util.Rng.new(0x1122_3344_5566_7788);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let u32s = test_util.keys_u32(&mut r, n, 1000);
+        let u64s = test_util.keys_u64(&mut r, n, 1_000_000_000);
+        check(u32s.as_slice(), "par random u32");
+        check(u64s.as_slice(), "par random u64");
+        if n <= 33 {
+            let u8s = test_util.keys_u8(&mut r, n, 7);
+            let u16s = test_util.keys_u16(&mut r, n, 500);
+            check(u8s.as_slice(), "small random u8");
+            check(u16s.as_slice(), "small random u16");
+        }
+    }
+    for si in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[si];
+        let u32s = test_util.keys_u32(&mut r, n, 50);
+        check(u32s.as_slice(), "seq random u32");
+    }
+}
+
+test fn total_at_the_limit() {
+    let mut u8_max = vec.Vec::<u8>.with_capacity(4097);
+    u8_max.push(200u8);
+    u8_max.push(55u8);
+    for _ in 2usize..4097 {
+        u8_max.push(0u8);
+    }
+    check(u8_max.as_slice(), "u8 exact 255 across chunks");
+
+    let mut u32_max = vec.Vec::<u32>.with_capacity(4097);
+    u32_max.push(0xffff_fff0u32);
+    u32_max.push(0xfu32);
+    for _ in 2usize..4097 {
+        u32_max.push(0u32);
+    }
+    check(u32_max.as_slice(), "u32 exact MAX across chunks");
+}

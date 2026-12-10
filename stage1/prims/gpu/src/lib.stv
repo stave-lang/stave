@@ -1,0 +1,26 @@
+//~ CHECK-ONLY
+// prims (data-parallel): the bulk operations stage1 passes call instead of writing their own loops.
+//
+// Modules:
+//   word          the unsigned integer types the generic operations accept
+//   col           constructors of filled columns
+//   xxhash        xxHash32
+//   sort          stable LSD radix `sort_perm` of u8 / u16 / u32 / u64 keys
+//   scan          exclusive / inclusive prefix sums, offsets
+//   seg_scan      segmented exclusive / inclusive prefix sums by flags or segment ids
+//   seg_reduce    segmented min / max / sum / or / argmin reductions with deterministic ties
+//   select        stream compaction by flags
+//   rle           run-length encoding
+//   search        lower_bound / upper_bound over a sorted column
+//   perm          gather, scatter, inverse permutation
+//   bracket       matching partner of each bracket of a depth-coded column
+//   scc_condense  strongly connected components, condensation DAG, and topological levels
+//   bits          rows of bits
+//   ragged        offsets + data, rows as slices
+//   hindex        lookup-only hash index
+//   host          host OS, file, environment, process, and clock wrappers
+//
+// Every result depends on the input values alone, never on worker scheduling or visit order
+// (two-level prefix scans, stable radix passes, deterministic tie-breaking, and canonicalized
+// atomics), so every run matches the sequential backend bit for bit. Sizes and positions are
+// `usize`; ids and offsets stored in columns are `u32` (a length above `u32::MAX` traps `Assert`).
