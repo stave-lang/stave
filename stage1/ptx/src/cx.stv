@@ -2,12 +2,21 @@
 import regs;
 import be.layout;
 import ir.bytes;
+import ir.generated.ir_text_terminals;
 import ir.model;
 import ir.vtypes;
+import prims.col;
 import std.idx;
+import std.mem;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
+
+pub const SP_NONE: u8 = 0;
+pub const SP_GLOBAL: u8 = 1;
+pub const SP_LOCAL: u8 = 2;
+pub const SP_SHARED: u8 = 4;
+const SP_ALL: u8 = SP_GLOBAL | SP_LOCAL | SP_SHARED;
 
 pub view struct Cx {
     pub m: &model.Module,
@@ -26,6 +35,10 @@ pub view struct Cx {
     pub site_reg: u32,
     // Deduplicated packed `(site_id << 2) | check_kind` values for cold failure stubs.
     pub fail_sites: vec.Vec<u32>,
+    // Pointer address-space provenance per value (`SP_*` bitmask) and slot local ids.
+    pub val_sp: vec.Vec<u8>,
+    pub ins_slot: vec.Vec<u32>,
+    pub has_mixed: bool,
 }
 
 impl Cx {
@@ -167,6 +180,427 @@ impl Cx {
         if !c.signed { bytes.push_str(&mut self.out, ", 255"); }
         self.end();
     }
+
+    pub fn is_reg(&self, v: u32) -> bool {
+        return regs.is_reg(self.r.cls.as_slice()[v as usize]);
+    }
+
+    pub fn agg_local(&self, v: u32) -> u32 {
+        return self.r.num.as_slice()[v as usize];
+    }
+
+    // Copies `sz` bytes from `.local` buffer `src_id + src_off` to `.local` buffer `dst_id + dst_off`,
+    // respecting `al` alignment constraints on each access width.
+    pub fn copy_local_local(&mut self, dst_id: u32, dst_off: u64, src_id: u32, src_off: u64, sz: u64, al: u64) {
+        let mut off: u64 = 0;
+        while off < sz {
+            let rem = sz - off;
+            let s_off = src_off + off;
+            let d_off = dst_off + off;
+            let w = copy_step(rem, s_off | d_off, al);
+            let rc = width_reg(w);
+            let tmp = self.r.fresh(rc);
+            self.op("ld.local");
+            push_uwidth(&mut self.out, w);
+            self.out.push(32);
+            self.emit_reg(rc, tmp);
+            bytes.push_str(&mut self.out, ", [");
+            regs.push_local(&mut self.out, src_id);
+            if s_off > 0 {
+                self.out.push(43);
+                bytes.push_u64(&mut self.out, s_off);
+            }
+            self.out.push(93);
+            self.end();
+            self.op("st.local");
+            push_uwidth(&mut self.out, w);
+            bytes.push_str(&mut self.out, " [");
+            regs.push_local(&mut self.out, dst_id);
+            if d_off > 0 {
+                self.out.push(43);
+                bytes.push_u64(&mut self.out, d_off);
+            }
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(rc, tmp);
+            self.end();
+            off = off + w;
+        }
+    }
+
+    // Zero-fills `sz` bytes at `.local` buffer `dst_id`.
+    pub fn zero_local(&mut self, dst_id: u32, sz: u64, al: u64) {
+        let mut off: u64 = 0;
+        while off < sz {
+            let rem = sz - off;
+            let w = copy_step(rem, off, al);
+            self.op("st.local");
+            push_uwidth(&mut self.out, w);
+            bytes.push_str(&mut self.out, " [");
+            regs.push_local(&mut self.out, dst_id);
+            if off > 0 {
+                self.out.push(43);
+                bytes.push_u64(&mut self.out, off);
+            }
+            bytes.push_str(&mut self.out, "], 0");
+            self.end();
+            off = off + w;
+        }
+    }
+
+    // Stores value/constant operand `o` of IR type `t` into `.local` buffer `dst_id + off`.
+    pub fn store_to_local(&mut self, o: usize, t: u32, dst_id: u32, off: u64) {
+        if self.m.opnd_kind.as_slice()[o] == model.O_VALUE {
+            let sv = self.m.opnd_id.as_slice()[o];
+            if !self.is_reg(sv) {
+                let s_id = self.agg_local(sv);
+                if s_id != NONE && dst_id != NONE {
+                    self.copy_local_local(dst_id, off, s_id, 0, self.l.size(t), self.l.alignment(t));
+                }
+                return;
+            }
+        }
+        if dst_id == NONE { return; }
+        let c = vtypes.classify(self.m, t);
+        let rc = regs.class_of(self.m, t);
+        if !regs.is_reg(rc) {
+            self.fail("store_to_local: non-register scalar");
+            return;
+        }
+        if rc == regs.PRED {
+            let p = self.pred_of(o);
+            let tmp = self.r.fresh(regs.B16);
+            self.op("selp.b16 ");
+            self.emit_reg(regs.B16, tmp);
+            bytes.push_str(&mut self.out, ", 1, 0, ");
+            self.emit_reg(regs.PRED, p);
+            self.end();
+            self.op("st.local.u8 [");
+            regs.push_local(&mut self.out, dst_id);
+            if off > 0 {
+                self.out.push(43);
+                bytes.push_u64(&mut self.out, off);
+            }
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(regs.B16, tmp);
+            self.end();
+            return;
+        }
+        let v = self.reg_of(o, c, rc);
+        self.op("st.local");
+        push_mem(&mut self.out, c);
+        bytes.push_str(&mut self.out, " [");
+        regs.push_local(&mut self.out, dst_id);
+        if off > 0 {
+            self.out.push(43);
+            bytes.push_u64(&mut self.out, off);
+        }
+        bytes.push_str(&mut self.out, "], ");
+        self.emit_reg(rc, v);
+        self.end();
+    }
+
+    // Loads IR type `t` from `.local` buffer `src_id + off` into IR value `res`.
+    pub fn load_from_local(&mut self, res: u32, t: u32, src_id: u32, off: u64) {
+        if !self.is_reg(res) {
+            let d_id = self.agg_local(res);
+            if d_id != NONE && src_id != NONE {
+                self.copy_local_local(d_id, 0, src_id, off, self.l.size(t), self.l.alignment(t));
+            }
+            return;
+        }
+        if src_id == NONE { return; }
+        let c = vtypes.classify(self.m, t);
+        let rc = self.r.cls.as_slice()[res as usize];
+        let d = self.r.num.as_slice()[res as usize];
+        if rc == regs.PRED {
+            let tmp = self.r.fresh(regs.B16);
+            self.op("ld.local.u8 ");
+            self.emit_reg(regs.B16, tmp);
+            bytes.push_str(&mut self.out, ", [");
+            regs.push_local(&mut self.out, src_id);
+            if off > 0 {
+                self.out.push(43);
+                bytes.push_u64(&mut self.out, off);
+            }
+            self.out.push(93);
+            self.end();
+            self.op("setp.ne.u16 ");
+            self.emit_reg(regs.PRED, d);
+            self.sep();
+            self.emit_reg(regs.B16, tmp);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+            return;
+        }
+        self.op("ld.local");
+        push_mem(&mut self.out, c);
+        self.out.push(32);
+        self.emit_reg(rc, d);
+        bytes.push_str(&mut self.out, ", [");
+        regs.push_local(&mut self.out, src_id);
+        if off > 0 {
+            self.out.push(43);
+            bytes.push_u64(&mut self.out, off);
+        }
+        self.out.push(93);
+        self.end();
+    }
+
+    // Runs pointer space provenance dataflow and allocates `.local` slots for `slot` instructions.
+    pub fn analyze_spaces(&mut self) {
+        let m = self.m;
+        let f = self.f;
+        let nv = m.fn_val_n.as_slice()[f] as usize;
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        let ilo_fn = if nb > 0 then m.blk_ins_lo.as_slice()[blo] as usize else 0usize;
+        let mut iend_fn = ilo_fn;
+        for b in blo..blo + nb {
+            let end_b = (m.blk_ins_lo.as_slice()[b] + m.blk_ins_n.as_slice()[b]) as usize;
+            if end_b > iend_fn { iend_fn = end_b; }
+        }
+        let nins = if iend_fn > ilo_fn then iend_fn - ilo_fn else 0usize;
+        self.val_sp = col.filled(nv, SP_NONE);
+        self.ins_slot = col.filled(nins, NONE);
+        let mut agg_sp = col.filled(nv, SP_NONE);
+        let mut val_slot = col.filled(nv, NONE);
+        let mut slot_sp = vec.Vec::<u8>.new();
+        // Pre-allocate one `.local` slot ID per `slot` instruction.
+        for b in blo..blo + nb {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            let ih = il + m.blk_ins_n.as_slice()[b] as usize;
+            for i in il..ih {
+                if m.ins_op.as_slice()[i] != ir_text_terminals.IR_T_KW_SLOT { continue; }
+                let rt = m.ins_ty.as_slice()[i];
+                let pt = vtypes.pointee(m, rt);
+                if pt == NONE || self.l.err(pt) != layout.E_OK { continue; }
+                let sid = self.r.fresh_local(self.l.size(pt), self.l.alignment(pt));
+                self.ins_slot.as_mut_slice()[i - ilo_fn] = sid;
+                while slot_sp.len() <= sid as usize {
+                    slot_sp.push(SP_NONE);
+                }
+                let rv = m.ins_res.as_slice()[i];
+                if rv != NONE {
+                    self.val_sp.as_mut_slice()[rv as usize] = SP_LOCAL;
+                    val_slot.as_mut_slice()[rv as usize] = sid;
+                }
+            }
+        }
+        // Entry block params default pointers and pointer fields inside aggregates to SP_GLOBAL.
+        if nb > 0 {
+            let p0 = m.blk_val_lo.as_slice()[blo] as usize;
+            let pn0 = m.blk_param_n.as_slice()[blo] as usize;
+            for k in 0..pn0 {
+                let v = p0 + k;
+                let t = m.val_ty.as_slice()[self.vlo + v];
+                let c = vtypes.classify(m, t);
+                if c.k == vtypes.K_PTR {
+                    self.val_sp.as_mut_slice()[v] = SP_GLOBAL;
+                } else if !self.is_reg(v as% u32) {
+                    agg_sp.as_mut_slice()[v] = SP_GLOBAL;
+                }
+            }
+        }
+        let vs = self.val_sp.as_mut_slice();
+        let ags = agg_sp.as_mut_slice();
+        let vsl = val_slot.as_mut_slice();
+        let ssp = slot_sp.as_mut_slice();
+        let mut converged = false;
+        for _round in 0usize..16 {
+            let mut ch = false;
+            for b in blo..blo + nb {
+                let il = m.blk_ins_lo.as_slice()[b] as usize;
+                let ih = il + m.blk_ins_n.as_slice()[b] as usize;
+                for i in il..ih {
+                    let op = m.ins_op.as_slice()[i];
+                    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                    let on = m.ins_opnd_n.as_slice()[i] as usize;
+                    let res = m.ins_res.as_slice()[i];
+                    if op == ir_text_terminals.IR_T_KW_STORE && on >= 2 {
+                        let p = if m.opnd_kind.as_slice()[ol] == model.O_VALUE then m.opnd_id.as_slice()[ol] else NONE;
+                        let vo = ol + 1;
+                        let vsp = if m.opnd_kind.as_slice()[vo] == model.O_VALUE then (vs[m.opnd_id.as_slice()[vo] as usize] | ags[m.opnd_id.as_slice()[vo] as usize]) else SP_NONE;
+                        if p != NONE {
+                            let sk = vsl[p as usize];
+                            if sk == NONE - 1 || (sk == NONE && (vs[p as usize] & SP_LOCAL) != 0) {
+                                if vsp != SP_NONE {
+                                    for j in 0..ssp.len() {
+                                        if ssp[j] != SP_ALL { ssp[j] = SP_ALL; ch = true; }
+                                    }
+                                }
+                            } else if sk != NONE {
+                                let ski = sk as usize;
+                                if (ssp[ski] | vsp) != ssp[ski] { ssp[ski] = ssp[ski] | vsp; ch = true; }
+                            }
+                        }
+                        continue;
+                    }
+                    if res == NONE { continue; }
+                    let r = res as usize;
+                    if op == ir_text_terminals.IR_T_ADDR_DOT_FIELD || op == ir_text_terminals.IR_T_ADDR_DOT_ELEM || op == ir_text_terminals.IR_T_KW_CAST || op == ir_text_terminals.IR_T_CAST_DOT_WRAP {
+                        if on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                            let s = m.opnd_id.as_slice()[ol] as usize;
+                            if (vs[r] | vs[s]) != vs[r] { vs[r] = vs[r] | vs[s]; ch = true; }
+                            if vsl[s] != NONE && vsl[r] != vsl[s] {
+                                vsl[r] = if vsl[r] == NONE || vsl[r] == vsl[s] then vsl[s] else NONE - 1;
+                                if vsl[r] == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
+                                ch = true;
+                            }
+                        }
+                    } else if op == ir_text_terminals.IR_T_KW_ADD || op == ir_text_terminals.IR_T_ADD_DOT_WRAP || op == ir_text_terminals.IR_T_KW_SUB || op == ir_text_terminals.IR_T_SUB_DOT_WRAP {
+                        for k in 0..on {
+                            if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                                let s = m.opnd_id.as_slice()[ol + k] as usize;
+                                if (vs[r] | vs[s]) != vs[r] { vs[r] = vs[r] | vs[s]; ch = true; }
+                                if vsl[s] != NONE && vsl[r] != vsl[s] {
+                                    vsl[r] = if vsl[r] == NONE || vsl[r] == vsl[s] then vsl[s] else NONE - 1;
+                                    if vsl[r] == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
+                                    ch = true;
+                                }
+                            }
+                        }
+                        if (vs[r] & (SP_LOCAL | SP_SHARED)) != 0 && (vsl[r] == NONE || vsl[r] == NONE - 1) && vs[r] != SP_ALL {
+                            vs[r] = SP_ALL;
+                            ch = true;
+                        }
+                    } else if op == ir_text_terminals.IR_T_KW_SELECT && on >= 3 {
+                        for k in 1..3usize {
+                            if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                                let s = m.opnd_id.as_slice()[ol + k] as usize;
+                                if (vs[r] | vs[s]) != vs[r] { vs[r] = vs[r] | vs[s]; ch = true; }
+                                if (ags[r] | ags[s]) != ags[r] { ags[r] = ags[r] | ags[s]; ch = true; }
+                                if vsl[s] != NONE && vsl[r] != vsl[s] {
+                                    vsl[r] = if vsl[r] == NONE || vsl[r] == vsl[s] then vsl[s] else NONE - 1;
+                                    if vsl[r] == NONE - 1 && vs[r] != SP_ALL { vs[r] = SP_ALL; }
+                                    ch = true;
+                                }
+                            }
+                        }
+                    } else if op == ir_text_terminals.IR_T_KW_MAKE || op == ir_text_terminals.IR_T_KW_SET || op == ir_text_terminals.IR_T_ENUM_DOT_MAKE {
+                        for k in 0..on {
+                            if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                                let s = m.opnd_id.as_slice()[ol + k] as usize;
+                                let u = vs[s] | ags[s];
+                                if (ags[r] | u) != ags[r] { ags[r] = ags[r] | u; ch = true; }
+                            }
+                        }
+                    } else if op == ir_text_terminals.IR_T_KW_GET || op == ir_text_terminals.IR_T_ENUM_DOT_GET {
+                        if on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                            let s = m.opnd_id.as_slice()[ol] as usize;
+                            let u = ags[s];
+                            if u != SP_NONE {
+                                if regs.is_reg(regs.class_of(m, m.ins_ty.as_slice()[i])) {
+                                    if (vs[r] | u) != vs[r] { vs[r] = vs[r] | u; ch = true; }
+                                } else {
+                                    if (ags[r] | u) != ags[r] { ags[r] = ags[r] | u; ch = true; }
+                                }
+                            }
+                        }
+                    } else if op == ir_text_terminals.IR_T_KW_LOAD && on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                        let p = m.opnd_id.as_slice()[ol] as usize;
+                        let sk = vsl[p];
+                        let mut loaded_sp = SP_NONE;
+                        if sk == NONE - 1 || (sk == NONE && (vs[p] & (SP_LOCAL | SP_SHARED)) != 0) {
+                            loaded_sp = SP_ALL;
+                        } else if sk != NONE {
+                            loaded_sp = ssp[sk as usize];
+                            if (vs[p] & SP_SHARED) != 0 {
+                                loaded_sp = SP_ALL;
+                            } else if (vs[p] & SP_GLOBAL) != 0 {
+                                loaded_sp = loaded_sp | SP_GLOBAL;
+                            }
+                        }
+                        if loaded_sp == SP_NONE { loaded_sp = SP_GLOBAL; }
+                        if regs.is_reg(regs.class_of(m, m.ins_ty.as_slice()[i])) {
+                            let rc = vtypes.classify(m, m.ins_ty.as_slice()[i]).k;
+                            if (rc == vtypes.K_PTR || rc == vtypes.K_INT) && (vs[r] | loaded_sp) != vs[r] {
+                                vs[r] = vs[r] | loaded_sp;
+                                ch = true;
+                            }
+                        } else if (ags[r] | loaded_sp) != ags[r] {
+                            ags[r] = ags[r] | loaded_sp;
+                            ch = true;
+                        }
+                    } else if op == ir_text_terminals.IR_T_INTR {
+                        let nm = m.intr.row(m.ins_intr.as_slice()[i] as usize);
+                        if nm.len() >= 9 && (&nm[0..9]).eq(mem.str_bytes("ld_shared")) {
+                            if (vs[r] | SP_SHARED) != vs[r] { vs[r] = vs[r] | SP_SHARED; ch = true; }
+                        }
+                    }
+                }
+                let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+                let tn = m.blk_tgt_n.as_slice()[b] as usize;
+                for t in tl..tl + tn {
+                    let dst = m.tgt_blk.as_slice()[t] as usize;
+                    let plo = m.blk_val_lo.as_slice()[blo + dst] as usize;
+                    let to = m.tgt_opnd_lo.as_slice()[t] as usize;
+                    let pn = m.tgt_opnd_n.as_slice()[t] as usize;
+                    for k in 0..pn {
+                        if m.opnd_kind.as_slice()[to + k] != model.O_VALUE { continue; }
+                        let s = m.opnd_id.as_slice()[to + k] as usize;
+                        let d = plo + k;
+                        if (vs[d] | vs[s]) != vs[d] { vs[d] = vs[d] | vs[s]; ch = true; }
+                        if (ags[d] | ags[s]) != ags[d] { ags[d] = ags[d] | ags[s]; ch = true; }
+                        if vsl[s] != NONE && vsl[d] != vsl[s] {
+                            vsl[d] = if vsl[d] == NONE || vsl[d] == vsl[s] then vsl[s] else NONE - 1;
+                            if vsl[d] == NONE - 1 && vs[d] != SP_ALL { vs[d] = SP_ALL; }
+                            ch = true;
+                        }
+                    }
+                }
+            }
+            if !ch {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            for v in 0..nv {
+                vs[v] = SP_ALL;
+            }
+            self.has_mixed = true;
+            return;
+        }
+        // Detect if any `load` or `store` sees mixed address spaces.
+        self.has_mixed = false;
+        for b in blo..blo + nb {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            let ih = il + m.blk_ins_n.as_slice()[b] as usize;
+            for i in il..ih {
+                let op = m.ins_op.as_slice()[i];
+                if op != ir_text_terminals.IR_T_KW_LOAD && op != ir_text_terminals.IR_T_KW_STORE { continue; }
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                if m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                    let sp = vs[m.opnd_id.as_slice()[ol] as usize];
+                    if sp != SP_GLOBAL && sp != SP_LOCAL && sp != SP_SHARED && sp != SP_NONE {
+                        self.has_mixed = true;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn ptr_space(&self, po: usize) -> u8 {
+        if self.m.opnd_kind.as_slice()[po] != model.O_VALUE { return SP_GLOBAL; }
+        let sp = self.val_sp.as_slice()[self.m.opnd_id.as_slice()[po] as usize];
+        return if sp == SP_NONE then SP_GLOBAL else sp;
+    }
+}
+
+pub fn copy_step(rem: u64, off_or: u64, al: u64) -> u64 {
+    if rem >= 8 && al >= 8 && (off_or & 7) == 0 { return 8; }
+    if rem >= 4 && al >= 4 && (off_or & 3) == 0 { return 4; }
+    if rem >= 2 && al >= 2 && (off_or & 1) == 0 { return 2; }
+    return 1;
+}
+
+pub fn width_reg(w: u64) -> u8 {
+    return if w == 8 then regs.B64 else if w == 4 then regs.B32 else regs.B16;
+}
+
+pub fn push_uwidth(out: &mut vec.Vec<u8>, w: u64) {
+    bytes.push_str(out, if w == 8 then ".u64" else if w == 4 then ".u32" else if w == 2 then ".u16" else ".u8");
 }
 
 // The PTX name of fn f: its path with every byte outside `[A-Za-z0-9_]` written `$` and two hex

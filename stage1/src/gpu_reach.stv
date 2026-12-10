@@ -316,7 +316,7 @@ fn build_gpu_mod_meta(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md:
                 gk.as_mut_slice()[d] = GK_SHARED;
             }
         }
-        if panic_mod != NONE && m == panic_mod && is_panic_dev_stub_name(name) {
+        if panic_mod != NONE && m == panic_mod && ds.kind.as_slice()[d] == decls.DK_FN && is_panic_dev_stub_name(name) {
             dev_stub.as_mut_slice()[d] = true;
         }
     }
@@ -1132,6 +1132,10 @@ pub fn check(
                     continue;
                 }
                 let vd = caller_decl_of(cg, v);
+                // Panic trap stubs lower directly to device traps on GPU targets rather than calling runtime host bodies.
+                if !cg.e_value.as_slice()[ei] && vd != NONE && (vd as usize) < meta.decl_dev_stub.len() && meta.decl_dev_stub.as_slice()[vd as usize] {
+                    continue;
+                }
                 let df = if vd != NONE && (vd as usize) < meta.decl_feat.len() then meta.decl_feat.as_slice()[vd as usize] else glue_feat(cg, &meta, v, &sg.cx.tab);
                 if df != FEAT_NONE {
                     emit_e1101(d, &kr, cg, sg, ds, md, nm, lx, set, toks, &mut seen_e1101, df, u, st, v);

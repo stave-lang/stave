@@ -13,6 +13,7 @@
 // codegen/link failure).
 import fmt_cmd;
 import lw;
+import lw_gpu;
 import lw_stack;
 import paths;
 import text;
@@ -507,11 +508,24 @@ impl Emit {
 // and links a static ELF64 executable image, writing diagnostics into `err`.
 pub fn emit_and_link(rm: &model.Module, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     let mut unused = Emit.new();
-    return emit_and_link_ex(rm, err, &mut unused);
+    let empty_gpu = lw_gpu.GpuData.empty();
+    return emit_and_link_gpu_ex(rm, &empty_gpu, err, &mut unused);
 }
 
 // `emit_and_link`, filling `out`.
 pub fn emit_and_link_ex(rm: &model.Module, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
+    let empty_gpu = lw_gpu.GpuData.empty();
+    return emit_and_link_gpu_ex(rm, &empty_gpu, err, out);
+}
+
+// `emit_and_link_ex` with optional `.stave.gpu` kernel payload.
+pub fn emit_and_link_gpu(rm: &model.Module, gpu: &lw_gpu.GpuData, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    let mut unused = Emit.new();
+    return emit_and_link_gpu_ex(rm, gpu, err, &mut unused);
+}
+
+// `emit_and_link_ex` with optional `.stave.gpu` kernel payload, filling `out`.
+pub fn emit_and_link_gpu_ex(rm: &model.Module, gpu: &lw_gpu.GpuData, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
     let t_start = time.now_ns();
     let release = rm.mode == model.MODE_RELEASE;
     let mut graph: Option<stack.Graph> = Option.None;
@@ -523,6 +537,7 @@ pub fn emit_and_link_ex(rm: &model.Module, err: &mut vec.Vec<u8>, out: &mut Emit
     }
     let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
     let mut img = image.Image.new(image.M_X86_64, opts);
+    let gpu_tbl_sym = if gpu.count() > 0 then img.declare(mem.str_bytes("__stave_gpu_table")) else cg.NONE;
     let mut emitted = module.Emitted.{
         func_syms: vec.Vec::<u32>.new(),
         pc_table: cg.NONE,
@@ -598,6 +613,7 @@ pub fn emit_and_link_ex(rm: &model.Module, err: &mut vec.Vec<u8>, out: &mut Emit
         Option.None => {}
     }
     out.graph = graph;
+    if gpu.count() > 0 { lw_gpu.emit_into_image(&mut img, gpu_tbl_sym, gpu); }
     match module.finish(&mut img, &emitted) {
         Result.Ok(_) => {}
         Result.Err(f) => {

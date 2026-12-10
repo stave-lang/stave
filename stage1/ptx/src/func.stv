@@ -52,7 +52,7 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
         bytes.push_str(&mut why, "a kernel returns unit");
         return Result.Err(why);
     }
-    let (r, bad) = regs.Regs.assign(m, l, f);
+    let (r, bad) = regs.Regs.assign_with_layout(m, l, f);
     if bad < m.fn_val_n.as_slice()[f] as usize {
         bytes.push_str(&mut why, "value %");
         bytes.push_u64(&mut why, bad as u64);
@@ -62,7 +62,8 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
     let ps = m.fn_params.row(f);
     for k in 0..ps.len() {
         let pt = ps[k];
-        if regs.class_of(m, pt) == regs.NONE || l.err(pt) != layout.E_OK {
+        let pc = regs.class_of(m, pt);
+        if (pc == regs.NONE && !regs.is_agg_type(m, l, pt)) || vtypes.classify(m, pt).k == vtypes.K_FN || l.err(pt) != layout.E_OK {
             bytes.push_str(&mut why, "param ");
             bytes.push_u64(&mut why, k as u64);
             bytes.push_str(&mut why, ": its type has no PTX param layout");
@@ -83,8 +84,13 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
         seq_reg: cx.NONE,
         site_reg: cx.NONE,
         fail_sites: vec.Vec::<u32>.new(),
+        val_sp: vec.Vec::<u8>.new(),
+        ins_slot: vec.Vec::<u32>.new(),
+        has_mixed: false,
     };
     let bd = blocks.body(m, f);
+    let bd = blocks.body(m, f);
+    s.analyze_spaces();
     load_params(&mut s, &bd);
     let ord = blocks.order(m, f);
     let o = ord.as_slice();
@@ -159,15 +165,52 @@ fn push_param_decl(m: &model.Module, l: &layout.Layouts, f: usize, k: usize, t: 
     out.push(93);
 }
 
-// `ld.param` of every scalar fn param into the register of block 0's param value.
+// `ld.param` of every fn param into block 0's param register or `.local` aggregate buffer.
 fn load_params(s: &mut cx.Cx, bd: &blocks.Body) {
     let (vl, n) = bd.params(s.m, 0);
     for k in 0..n as usize {
         let v = vl + k as% u32;
         let t = s.vty(v);
-        let c = vtypes.classify(s.m, t);
         let rc = s.r.cls.as_slice()[v as usize];
         if rc == regs.MEM { continue; }
+        if rc == regs.AGG {
+            let loc = s.agg_local(v);
+            if loc == cx.NONE { continue; }
+            let sz = s.l.size(t);
+            let al = s.l.alignment(t);
+            let mut off: u64 = 0;
+            while off < sz {
+                let w = cx.copy_step(sz - off, off, al);
+                let rc = cx.width_reg(w);
+                let tmp = s.r.fresh(rc);
+                s.op("ld.param");
+                cx.push_uwidth(&mut s.out, w);
+                s.out.push(32);
+                s.emit_reg(rc, tmp);
+                bytes.push_str(&mut s.out, ", [");
+                push_param(s.m, s.f, k, &mut s.out);
+                if off > 0 {
+                    s.out.push(43);
+                    bytes.push_u64(&mut s.out, off);
+                }
+                s.out.push(93);
+                s.end();
+                s.op("st.local");
+                cx.push_uwidth(&mut s.out, w);
+                bytes.push_str(&mut s.out, " [");
+                regs.push_local(&mut s.out, loc);
+                if off > 0 {
+                    s.out.push(43);
+                    bytes.push_u64(&mut s.out, off);
+                }
+                bytes.push_str(&mut s.out, "], ");
+                s.emit_reg(rc, tmp);
+                s.end();
+                off = off + w;
+            }
+            continue;
+        }
+        let c = vtypes.classify(s.m, t);
         if rc == regs.PRED {
             let tmp = s.r.fresh(regs.B16);
             s.op("ld.param.u8 ");
@@ -206,12 +249,32 @@ fn copies(s: &mut cx.Cx, bd: &blocks.Body, t: usize) {
         s.fail("branch: argument count differs from the target's params");
         return;
     }
-    // per argument its source register, NONE for an immediate written straight into the param
-    // (it reads no param, so it needs no scratch)
+    // Each aggregate block param has its own distinct `.local` buffer, so aggregates never alias
+    // target params of another arg when staged through a fresh local buffer only if multi-arg.
     let mut src = vec.Vec::<u32>.with_capacity(n);
     for k in 0..n {
         let p = pl + k as% u32;
         let rc = s.r.cls.as_slice()[p as usize];
+        if rc == regs.AGG {
+            let d_id = s.agg_local(p);
+            if d_id == cx.NONE {
+                src.push(cx.NONE);
+                continue;
+            }
+            if n > 1 && m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                let sv = m.opnd_id.as_slice()[ol + k];
+                let s_id = s.agg_local(sv);
+                let ty = s.vty(p);
+                let tmp_id = s.r.fresh_local(s.l.size(ty), s.l.alignment(ty));
+                if s_id != cx.NONE {
+                    s.copy_local_local(tmp_id, 0, s_id, 0, s.l.size(ty), s.l.alignment(ty));
+                }
+                src.push(tmp_id);
+            } else {
+                src.push(cx.NONE);
+            }
+            continue;
+        }
         if !regs.is_reg(rc) {
             s.fail("branch: non-scalar block param has no PTX register");
             return;
@@ -232,6 +295,17 @@ fn copies(s: &mut cx.Cx, bd: &blocks.Body, t: usize) {
     for k in 0..n {
         let p = pl + k as% u32;
         let rc = s.r.cls.as_slice()[p as usize];
+        if rc == regs.AGG {
+            let d_id = s.agg_local(p);
+            if d_id == cx.NONE { continue; }
+            let ty = s.vty(p);
+            let sv = src.as_slice()[k];
+            let s_id = if sv != cx.NONE then sv else if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE then s.agg_local(m.opnd_id.as_slice()[ol + k]) else cx.NONE;
+            if s_id != cx.NONE && s_id != d_id {
+                s.copy_local_local(d_id, 0, s_id, 0, s.l.size(ty), s.l.alignment(ty));
+            }
+            continue;
+        }
         let d = s.r.num.as_slice()[p as usize];
         let sv = src.as_slice()[k];
         if sv == cx.NONE {

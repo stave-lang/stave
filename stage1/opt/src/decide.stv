@@ -25,11 +25,12 @@ pub struct Limits {
     pub slot_callee: u64,
     pub slot_caller: u64,
     pub rounds: u64,
+    pub unbounded: bool,
 }
 
 impl Limits {
     pub fn table() -> Limits {
-        return Limits.{ threshold: opt_table.OPT_THRESHOLD as u64, cap: opt_table.OPT_CAP as u64, call_saved: opt_table.OPT_CALL_SAVED as u64, slot_callee: opt_table.OPT_SLOT_CALLEE, slot_caller: opt_table.OPT_SLOT_CALLER, rounds: opt_table.OPT_ROUNDS as u64 };
+        return Limits.{ threshold: opt_table.OPT_THRESHOLD as u64, cap: opt_table.OPT_CAP as u64, call_saved: opt_table.OPT_CALL_SAVED as u64, slot_callee: opt_table.OPT_SLOT_CALLEE, slot_caller: opt_table.OPT_SLOT_CALLER, rounds: opt_table.OPT_ROUNDS as u64, unbounded: false };
     }
 
     // `--limit NAME=N`: false for a name that is no limit, `rounds` 0, or a `call_saved` above
@@ -89,9 +90,9 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
             let mut v = first(fx.callee.as_slice()[g], fx.caller.as_slice()[r]);
             if v == facts.V_INLINE {
                 debug.assert(fx.level.as_slice()[g] < fx.level.as_slice()[f], "a callee that passes F8 lies in a lower level");
-                if d.closed.as_slice()[g] > lim.threshold {
+                if !lim.unbounded && d.closed.as_slice()[g] > lim.threshold {
                     v = facts.V_SIZE;
-                } else if d.slots.as_slice()[g] > lim.slot_callee {
+                } else if !lim.unbounded && d.slots.as_slice()[g] > lim.slot_callee {
                     v = facts.V_SLOTS;
                 } else {
                     cand.push(r as% u32);
@@ -101,7 +102,7 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
             d.verdict.as_mut_slice()[r] = v;
         }
         let size0 = fx.size0.as_slice()[f];
-        let room = if lim.cap > size0 then lim.cap - size0 else 0;
+        let room = if !lim.unbounded && lim.cap > size0 then lim.cap - size0 else 0;
         let mut sum_a: u64 = 0;
         let mut sum_z: u64 = 0;
         let mut grow: u64 = 0;
@@ -115,7 +116,7 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
             let z = d.slots.as_slice()[g];
             sum_a = sum_a + (if s > lim.call_saved then s - lim.call_saved else 0);
             sum_z = sum_z + z;
-            if sum_a <= room && sum_z <= lim.slot_caller {
+            if lim.unbounded || (sum_a <= room && sum_z <= lim.slot_caller) {
                 d.verdict.as_mut_slice()[r] = facts.V_INLINE;
                 grow = grow + s;
                 calls = calls + 1;

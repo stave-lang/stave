@@ -23,6 +23,7 @@ import ir.bytes;
 import ir.generated.ir_text_terminals;
 import ir.model;
 import ir.vtypes;
+import std.mem;
 import std.vec;
 
 // Instruction i (a row of the module's instruction columns) of the current fn.
@@ -57,8 +58,72 @@ pub fn select(s: &mut cx.Cx, i: usize) {
         checks.panic_op(s, i);
         return;
     }
+    if op == ir_text_terminals.IR_T_INTR {
+        ptx_intrinsic(s, i, res, ty, ol, on);
+        return;
+    }
     if res == cx.NONE || ty == cx.NONE {
-        s.fail("an instruction without a result other than `store`, `check.bounds`, or `panic`");
+        s.fail("an instruction without a result other than `store`, `check.bounds`, `panic`, or `intrinsic`");
+        return;
+    }
+    if op == ir_text_terminals.IR_T_KW_SLOT {
+        if on != 0 || !s.is_reg(res) {
+            s.fail("slot: no operands and thin-pointer result");
+            return;
+        }
+        let blo = m.fn_blk_lo.as_slice()[s.f] as usize;
+        let ilo_fn = m.blk_ins_lo.as_slice()[blo] as usize;
+        let sid = s.ins_slot.as_slice()[i - ilo_fn];
+        if sid == cx.NONE {
+            s.fail("slot: invalid slot layout");
+            return;
+        }
+        let d = s.r.num.as_slice()[res as usize];
+        s.op(if s.has_mixed then "cvta.local.u64 " else "mov.u64 ");
+        s.emit_reg(regs.B64, d);
+        s.sep();
+        regs.push_local(&mut s.out, sid);
+        s.end();
+        return;
+    }
+    if op == ir_text_terminals.IR_T_KW_MAKE {
+        op_make(s, ty, res, ol, on);
+        return;
+    }
+    if op == ir_text_terminals.IR_T_KW_GET {
+        if on != 2 {
+            s.fail("get: two operands");
+            return;
+        }
+        op_get(s, i, ty, res, ol);
+        return;
+    }
+    if op == ir_text_terminals.IR_T_KW_SET {
+        if on != 3 {
+            s.fail("set: three operands");
+            return;
+        }
+        op_set(s, i, ty, res, ol);
+        return;
+    }
+    if op == ir_text_terminals.IR_T_ENUM_DOT_MAKE {
+        op_enum_make(s, ty, res, ol, on);
+        return;
+    }
+    if op == ir_text_terminals.IR_T_ENUM_DOT_TAG {
+        if on != 1 {
+            s.fail("enum.tag: one operand");
+            return;
+        }
+        op_enum_tag(s, res, ol);
+        return;
+    }
+    if op == ir_text_terminals.IR_T_ENUM_DOT_GET {
+        if on != 3 {
+            s.fail("enum.get: three operands");
+            return;
+        }
+        op_enum_get(s, ty, res, ol);
         return;
     }
     let c = vtypes.classify(m, ty);
@@ -159,7 +224,7 @@ pub fn select(s: &mut cx.Cx, i: usize) {
             s.fail("select: three operands");
             return;
         }
-        select_op(s, c, rc, d, ol);
+        select_op(s, c, rc, d, res, ty, ol);
         return;
     }
     if op == ir_text_terminals.IR_T_KW_CAST || op == ir_text_terminals.IR_T_CAST_DOT_WRAP || op == ir_text_terminals.IR_T_CAST_DOT_SAT || op == ir_text_terminals.IR_T_CAST_DOT_ROUND {
@@ -175,7 +240,7 @@ pub fn select(s: &mut cx.Cx, i: usize) {
             s.fail("load: one pointer value");
             return;
         }
-        load(s, c, rc, d, ol);
+        load(s, ty, c, rc, res, ol);
         return;
     }
     if op == ir_text_terminals.IR_T_ADDR_DOT_FIELD || op == ir_text_terminals.IR_T_ADDR_DOT_ELEM {
@@ -192,6 +257,10 @@ pub fn select(s: &mut cx.Cx, i: usize) {
 // Float `neg` flips the sign bit and nothing else, a NaN's payload included: PTX `neg.f32/.f64`
 // leaves the NaN it returns unspecified, so the bit flips in an integer register.
 fn float_neg(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    if !regs.is_reg(rc) {
+        s.fail("neg: a type with a PTX register");
+        return;
+    }
     let src = s.reg_of(ol, c, rc);
     let wide = rc == regs.F64;
     let br = if wide then regs.B64 else regs.B32;
@@ -216,6 +285,10 @@ fn float_neg(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
 
 // `<mn><arith> d, a, b;` over the two operand rows from ol.
 fn binary(s: &mut cx.Cx, mn: &str, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    if !regs.is_reg(rc) {
+        s.fail("binary: a type with a PTX register");
+        return;
+    }
     s.op(mn);
     cx.push_arith(&mut s.out, c);
     s.out.push(32);
@@ -346,9 +419,47 @@ fn compare(s: &mut cx.Cx, op: u16, d: u32, ol: usize) {
     s.end();
 }
 
-// `select c a b`: `selp` for registers that hold numbers, (c and a) or (not c and b) for bools.
-fn select_op(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+// `select c a b`: `selp` for registers that hold numbers, (c and a) or (not c and b) for bools,
+// and conditional `.local` copy for aggregates.
+fn select_op(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, res: u32, ty: u32, ol: usize) {
     let p = s.pred_of(ol);
+    if !s.is_reg(res) {
+        if rc != regs.AGG {
+            s.fail("select: non-scalar type has no PTX lowering");
+            return;
+        }
+        let dst_id = s.agg_local(res);
+        if dst_id == cx.NONE { return; }
+        let sz = s.l.size(ty);
+        let al = s.l.alignment(ty);
+        let l_true = s.r.fresh(regs.PRED);
+        let lbl_f = s.out.len();
+        s.op("not.pred ");
+        s.emit_reg(regs.PRED, l_true);
+        s.sep();
+        s.emit_reg(regs.PRED, p);
+        s.end();
+        let a_id = if s.m.opnd_kind.as_slice()[ol + 1] == model.O_VALUE then s.agg_local(s.m.opnd_id.as_slice()[ol + 1]) else cx.NONE;
+        let b_id = if s.m.opnd_kind.as_slice()[ol + 2] == model.O_VALUE then s.agg_local(s.m.opnd_id.as_slice()[ol + 2]) else cx.NONE;
+        s.out.push(9);
+        s.out.push(64);
+        s.emit_reg(regs.PRED, l_true);
+        bytes.push_str(&mut s.out, " bra $L__SEL_F_");
+        bytes.push_u64(&mut s.out, lbl_f as u64);
+        s.end();
+        if a_id != cx.NONE { s.copy_local_local(dst_id, 0, a_id, 0, sz, al); }
+        s.op("bra $L__SEL_D_");
+        bytes.push_u64(&mut s.out, lbl_f as u64);
+        s.end();
+        bytes.push_str(&mut s.out, "$L__SEL_F_");
+        bytes.push_u64(&mut s.out, lbl_f as u64);
+        bytes.push_str(&mut s.out, ":\n");
+        if b_id != cx.NONE { s.copy_local_local(dst_id, 0, b_id, 0, sz, al); }
+        bytes.push_str(&mut s.out, "$L__SEL_D_");
+        bytes.push_u64(&mut s.out, lbl_f as u64);
+        bytes.push_str(&mut s.out, ":\n");
+        return;
+    }
     if rc == regs.PRED {
         let a = s.pred_of(ol + 1);
         let b = s.pred_of(ol + 2);
@@ -501,25 +612,34 @@ fn convert(s: &mut cx.Cx, mn: &str, dc: vtypes.Cls, sc: vtypes.Cls, two: bool, r
     s.end();
 }
 
-// `[p]` for pointer operand row po.
-fn addr(s: &mut cx.Cx, po: usize) {
+// State-space qualifier string for pointer provenance `sp`.
+fn space_suffix(sp: u8) -> &str {
+    if sp == cx.SP_LOCAL { return ".local"; }
+    if sp == cx.SP_SHARED { return ".shared"; }
+    return ".global";
+}
+
+// Emits `[%ptr+off]` for a base register `%ptr` and optional constant byte offset `off`.
+fn emit_ptr_off(s: &mut cx.Cx, ptr_reg: u32, off: u64) {
     s.out.push(91);
-    s.emit_opnd(po, vtypes.cls_of(vtypes.K_PTR));
+    s.emit_reg(regs.B64, ptr_reg);
+    if off > 0 {
+        s.out.push(43);
+        bytes.push_u64(&mut s.out, off);
+    }
     s.out.push(93);
 }
 
-// `load` of a scalar through a thin pointer in the `.global` space.
-fn load(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
-    if vtypes.classify(s.m, s.oty(ol)).k != vtypes.K_PTR || !regs.is_reg(rc) {
-        s.fail("load: a scalar through a thin pointer");
-        return;
-    }
+// Loads a register-sized type `c` from `[ptr_reg + off]` in state space `sp_suffix`.
+fn ld_space(s: &mut cx.Cx, sp_suffix: &str, c: vtypes.Cls, rc: u8, d: u32, ptr_reg: u32, off: u64) {
     if rc == regs.PRED {
         let t = s.r.fresh(regs.B16);
-        s.op("ld.global.u8 ");
+        s.op("ld");
+        bytes.push_str(&mut s.out, sp_suffix);
+        bytes.push_str(&mut s.out, ".u8 ");
         s.emit_reg(regs.B16, t);
         s.sep();
-        addr(s, ol);
+        emit_ptr_off(s, ptr_reg, off);
         s.end();
         s.op("setp.ne.u16 ");
         s.emit_reg(regs.PRED, d);
@@ -529,29 +649,242 @@ fn load(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
         s.end();
         return;
     }
-    s.op("ld.global");
+    s.op("ld");
+    bytes.push_str(&mut s.out, sp_suffix);
     cx.push_mem(&mut s.out, c);
     s.out.push(32);
     s.emit_reg(rc, d);
     s.sep();
-    addr(s, ol);
+    emit_ptr_off(s, ptr_reg, off);
     s.end();
 }
 
-// `store p v` of a scalar through a thin pointer in the `.global` space.
+// Stores register `v` (class `src_rc`, type `c`) to `[ptr_reg + off]` in state space `sp_suffix`.
+fn st_space(s: &mut cx.Cx, sp_suffix: &str, c: vtypes.Cls, ptr_reg: u32, off: u64, src_rc: u8, v: u32) {
+    s.op("st");
+    bytes.push_str(&mut s.out, sp_suffix);
+    cx.push_mem(&mut s.out, c);
+    s.out.push(32);
+    emit_ptr_off(s, ptr_reg, off);
+    s.sep();
+    s.emit_reg(src_rc, v);
+    s.end();
+}
+
+fn emit_cvta_to(s: &mut cx.Cx, space: &str, ptr_reg: u32) -> u32 {
+    let r = s.r.fresh(regs.B64);
+    s.op("cvta.to.");
+    bytes.push_str(&mut s.out, space);
+    bytes.push_str(&mut s.out, ".u64 ");
+    s.emit_reg(regs.B64, r);
+    s.sep();
+    s.emit_reg(regs.B64, ptr_reg);
+    s.end();
+    return r;
+}
+
+fn emit_isspacep_bra(s: &mut cx.Cx, space: &str, ptr_reg: u32, label_prefix: &str, id: usize) {
+    let p = s.r.fresh(regs.PRED);
+    s.op("isspacep.");
+    bytes.push_str(&mut s.out, space);
+    s.out.push(32);
+    s.emit_reg(regs.PRED, p);
+    s.sep();
+    s.emit_reg(regs.B64, ptr_reg);
+    s.end();
+    s.out.push(9);
+    s.out.push(64);
+    s.emit_reg(regs.PRED, p);
+    bytes.push_str(&mut s.out, " bra ");
+    bytes.push_str(&mut s.out, label_prefix);
+    bytes.push_u64(&mut s.out, id as u64);
+    s.end();
+}
+
+fn emit_space_bra(s: &mut cx.Cx, prefix: &str, id: usize) {
+    s.op("bra ");
+    bytes.push_str(&mut s.out, prefix);
+    bytes.push_u64(&mut s.out, id as u64);
+    s.end();
+}
+
+fn emit_space_label(s: &mut cx.Cx, prefix: &str, id: usize) {
+    bytes.push_str(&mut s.out, prefix);
+    bytes.push_u64(&mut s.out, id as u64);
+    bytes.push_str(&mut s.out, ":\n");
+}
+
+// Converts generic `ptr_reg` if mixed-space is enabled, calls load in the winning space.
+fn load_from_ptr(s: &mut cx.Cx, sp: u8, c: vtypes.Cls, rc: u8, d: u32, ptr_reg: u32, off: u64) {
+    if !s.has_mixed || sp == cx.SP_GLOBAL || sp == cx.SP_SHARED || sp == cx.SP_NONE {
+        ld_space(s, space_suffix(sp), c, rc, d, ptr_reg, off);
+        return;
+    }
+    if sp == cx.SP_LOCAL {
+        let r_loc = emit_cvta_to(s, "local", ptr_reg);
+        ld_space(s, ".local", c, rc, d, r_loc, off);
+        return;
+    }
+    let id = s.out.len();
+    let has_loc = (sp & cx.SP_LOCAL) != 0;
+    let has_shr = (sp & cx.SP_SHARED) != 0;
+    if has_loc {
+        emit_isspacep_bra(s, "local", ptr_reg, "$L__LDL_", id);
+    }
+    if has_shr {
+        emit_isspacep_bra(s, "shared", ptr_reg, "$L__LDS_", id);
+    }
+    let r_glo = emit_cvta_to(s, "global", ptr_reg);
+    ld_space(s, ".global", c, rc, d, r_glo, off);
+    emit_space_bra(s, "$L__LDD_", id);
+    if has_loc {
+        emit_space_label(s, "$L__LDL_", id);
+        let r_loc = emit_cvta_to(s, "local", ptr_reg);
+        ld_space(s, ".local", c, rc, d, r_loc, off);
+        if has_shr {
+            emit_space_bra(s, "$L__LDD_", id);
+        }
+    }
+    if has_shr {
+        emit_space_label(s, "$L__LDS_", id);
+        let r_shr = emit_cvta_to(s, "shared", ptr_reg);
+        ld_space(s, ".shared", c, rc, d, r_shr, off);
+    }
+    emit_space_label(s, "$L__LDD_", id);
+}
+
+fn store_to_ptr(s: &mut cx.Cx, sp: u8, c: vtypes.Cls, ptr_reg: u32, off: u64, src_rc: u8, v: u32) {
+    if !s.has_mixed || sp == cx.SP_GLOBAL || sp == cx.SP_SHARED || sp == cx.SP_NONE {
+        st_space(s, space_suffix(sp), c, ptr_reg, off, src_rc, v);
+        return;
+    }
+    if sp == cx.SP_LOCAL {
+        let r_loc = emit_cvta_to(s, "local", ptr_reg);
+        st_space(s, ".local", c, r_loc, off, src_rc, v);
+        return;
+    }
+    let id = s.out.len();
+    let has_loc = (sp & cx.SP_LOCAL) != 0;
+    let has_shr = (sp & cx.SP_SHARED) != 0;
+    if has_loc {
+        emit_isspacep_bra(s, "local", ptr_reg, "$L__STL_", id);
+    }
+    if has_shr {
+        emit_isspacep_bra(s, "shared", ptr_reg, "$L__STS_", id);
+    }
+    let r_glo = emit_cvta_to(s, "global", ptr_reg);
+    st_space(s, ".global", c, r_glo, off, src_rc, v);
+    emit_space_bra(s, "$L__STD_", id);
+    if has_loc {
+        emit_space_label(s, "$L__STL_", id);
+        let r_loc = emit_cvta_to(s, "local", ptr_reg);
+        st_space(s, ".local", c, r_loc, off, src_rc, v);
+        if has_shr {
+            emit_space_bra(s, "$L__STD_", id);
+        }
+    }
+    if has_shr {
+        emit_space_label(s, "$L__STS_", id);
+        let r_shr = emit_cvta_to(s, "shared", ptr_reg);
+        st_space(s, ".shared", c, r_shr, off, src_rc, v);
+    }
+    emit_space_label(s, "$L__STD_", id);
+}
+
+// `load` of a scalar or aggregate through a thin pointer with provenance-selected state space.
+fn load(s: &mut cx.Cx, ty: u32, c: vtypes.Cls, rc: u8, res: u32, ol: usize) {
+    if vtypes.classify(s.m, s.oty(ol)).k != vtypes.K_PTR {
+        s.fail("load: through a thin pointer");
+        return;
+    }
+    let ptr_reg = s.r.num.as_slice()[s.m.opnd_id.as_slice()[ol] as usize];
+    let p = ptr_reg;
+    let sp = s.ptr_space(ol);
+    if !s.is_reg(res) {
+        if s.r.cls.as_slice()[res as usize] != regs.AGG {
+            s.fail("load: a scalar or aggregate through a thin pointer");
+            return;
+        }
+        let dst_id = s.agg_local(res);
+        let sz = s.l.size(ty);
+        if sz == 0 || dst_id == cx.NONE { return; }
+        let al = s.l.alignment(ty);
+        let mut off: u64 = 0;
+        while off < sz {
+            let w = cx.copy_step(sz - off, off, al);
+            let wrc = cx.width_reg(w);
+            let wc = vtypes.Cls.{ k: vtypes.K_INT, bits: (w * 8) as% u32, signed: false, fmt: 0 };
+            let tmp = s.r.fresh(wrc);
+            load_from_ptr(s, sp, wc, wrc, tmp, p, off);
+            s.op("st.local");
+            cx.push_uwidth(&mut s.out, w);
+            bytes.push_str(&mut s.out, " [");
+            regs.push_local(&mut s.out, dst_id);
+            if off > 0 {
+                s.out.push(43);
+                bytes.push_u64(&mut s.out, off);
+            }
+            bytes.push_str(&mut s.out, "], ");
+            s.emit_reg(wrc, tmp);
+            s.end();
+            off = off + w;
+        }
+        return;
+    }
+    let d = s.r.num.as_slice()[res as usize];
+    load_from_ptr(s, sp, c, rc, d, p, 0);
+}
+
+// `store p v` of a scalar or aggregate through a thin pointer with provenance-selected state space.
 fn store(s: &mut cx.Cx, po: usize, vo: usize) {
     let pt = s.oty(po);
     if pt == cx.NONE || vtypes.classify(s.m, pt).k != vtypes.K_PTR {
         s.fail("store: a thin pointer value");
         return;
     }
+    let ptr_reg = s.r.num.as_slice()[s.m.opnd_id.as_slice()[po] as usize];
+    let sp = s.ptr_space(po);
     let vt = vtypes.pointee(s.m, pt);
-    let c = vtypes.classify(s.m, vt);
+    let rc = regs.class_of(s.m, vt);
     let rc = regs.class_of(s.m, vt);
     if !regs.is_reg(rc) {
-        s.fail("store: a scalar with a PTX register");
+        if !regs.is_agg_type(s.m, s.l, vt) {
+            s.fail("store: type without PTX lowering");
+            return;
+        }
+        let sz = s.l.size(vt);
+        if sz == 0 { return; }
+        if s.m.opnd_kind.as_slice()[vo] != model.O_VALUE {
+            s.fail("store: aggregate operand must be a value");
+            return;
+        }
+        let src_id = s.agg_local(s.m.opnd_id.as_slice()[vo]);
+        if src_id == cx.NONE { return; }
+        let al = s.l.alignment(vt);
+        let mut off: u64 = 0;
+        while off < sz {
+            let w = cx.copy_step(sz - off, off, al);
+            let wrc = cx.width_reg(w);
+            let wc = vtypes.Cls.{ k: vtypes.K_INT, bits: (w * 8) as% u32, signed: false, fmt: 0 };
+            let tmp = s.r.fresh(wrc);
+            s.op("ld.local");
+            cx.push_uwidth(&mut s.out, w);
+            s.out.push(32);
+            s.emit_reg(wrc, tmp);
+            bytes.push_str(&mut s.out, ", [");
+            regs.push_local(&mut s.out, src_id);
+            if off > 0 {
+                s.out.push(43);
+                bytes.push_u64(&mut s.out, off);
+            }
+            s.out.push(93);
+            s.end();
+            store_to_ptr(s, sp, wc, ptr_reg, off, wrc, tmp);
+            off = off + w;
+        }
         return;
     }
+    let c = vtypes.classify(s.m, vt);
     let mut src_rc = rc;
     let mut v: u32 = 0;
     if rc == regs.PRED {
@@ -566,13 +899,428 @@ fn store(s: &mut cx.Cx, po: usize, vo: usize) {
     } else {
         v = s.reg_of(vo, c, rc);
     }
-    s.op("st.global");
-    cx.push_mem(&mut s.out, c);
+    store_to_ptr(s, sp, c, ptr_reg, 0, src_rc, v);
+}
+
+fn widen_index_to_u64(s: &mut cx.Cx, idx_o: usize) -> u32 {
+    let it = s.oty(idx_o);
+    let mut ic = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: false, fmt: 0 };
+    let mut irc = regs.B64;
+    if it != cx.NONE {
+        ic = vtypes.classify(s.m, it);
+        irc = regs.class_of(s.m, it);
+    }
+    let ir = s.reg_of(idx_o, ic, irc);
+    if irc == regs.B64 { return ir; }
+    let t = s.r.fresh(regs.B64);
+    s.op("cvt.u64");
+    cx.push_arith(&mut s.out, ic);
     s.out.push(32);
-    addr(s, po);
+    s.emit_reg(regs.B64, t);
     s.sep();
-    s.emit_reg(src_rc, v);
+    s.emit_reg(irc, ir);
     s.end();
+    return t;
+}
+
+fn check_dyn_bounds(s: &mut cx.Cx, ins: usize, idx_o: usize, len: u64) -> u32 {
+    let wide = widen_index_to_u64(s, idx_o);
+    let p = s.r.fresh(regs.PRED);
+    s.op("setp.ge.u64 ");
+    s.emit_reg(regs.PRED, p);
+    s.sep();
+    s.emit_reg(regs.B64, wide);
+    s.sep();
+    cx.push_int(&mut s.out, vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: false, fmt: 0 }, len);
+    s.end();
+    checks.branch_fail_if(s, p, ins, checks.CK_BOUNDS);
+    return wide;
+}
+
+fn op_make(s: &mut cx.Cx, rt: u32, res: u32, ol: usize, on: usize) {
+    let l = s.l;
+    let m = s.m;
+    let sh = l.shape(rt);
+    if l.size(rt) == 0 { return; }
+    let dst_id = s.agg_local(res);
+    if sh == layout.SH_FIELDS {
+        match l.field_offs(rt) {
+            Option.Some(offs) => {
+                match l.field_tys(rt) {
+                    Option.Some(ftys) => {
+                        if offs.len() != on {
+                            s.fail("make: operand count differs from field count");
+                            return;
+                        }
+                        for k in 0..on {
+                            s.store_to_local(ol + k, ftys[k], dst_id, offs[k]);
+                        }
+                        return;
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    } else if sh == layout.SH_ARRAY {
+        match l.array(m, rt) {
+            Option.Some((elem, stride, len)) => {
+                if len != on as u64 {
+                    s.fail("make: operand count differs from array length");
+                    return;
+                }
+                for k in 0..on {
+                    s.store_to_local(ol + k, elem, dst_id, (k as u64) * stride);
+                }
+                return;
+            }
+            Option.None => {}
+        }
+    }
+    s.fail("make: unsupported aggregate type");
+}
+
+fn op_get(s: &mut cx.Cx, ins: usize, rt: u32, res: u32, ol: usize) {
+    let m = s.m;
+    let l = s.l;
+    if m.opnd_kind.as_slice()[ol] != model.O_VALUE {
+        s.fail("get: aggregate operand must be a value");
+        return;
+    }
+    let agg = m.opnd_id.as_slice()[ol];
+    let at = s.vty(agg);
+    let src_id = s.agg_local(agg);
+    let (kk, kb) = s.konst(ol + 1);
+    let sh = l.shape(at);
+    if sh == layout.SH_ARRAY {
+        match l.array(m, at) {
+            Option.Some((elem, stride, len)) => {
+                if kk == model.C_INT {
+                    if kb < len {
+                        s.load_from_local(res, elem, src_id, kb * stride);
+                        return;
+                    }
+                    checks.panic_op(s, ins);
+                    return;
+                }
+                let wide = check_dyn_bounds(s, ins, ol + 1, len);
+                if src_id == cx.NONE || l.size(elem) == 0 { return; }
+                let p_base = s.r.fresh(regs.B64);
+                s.op("mov.u64 ");
+                s.emit_reg(regs.B64, p_base);
+                s.sep();
+                regs.push_local(&mut s.out, src_id);
+                s.end();
+                let p_elem = s.r.fresh(regs.B64);
+                s.op("mad.lo.u64 ");
+                s.emit_reg(regs.B64, p_elem);
+                s.sep();
+                s.emit_reg(regs.B64, wide);
+                s.sep();
+                bytes.push_u64(&mut s.out, stride);
+                s.sep();
+                s.emit_reg(regs.B64, p_base);
+                s.end();
+                if s.is_reg(res) {
+                    let res_rc = s.r.cls.as_slice()[res as usize];
+                    let res_d = s.r.num.as_slice()[res as usize];
+                    ld_space(s, ".local", vtypes.classify(m, rt), res_rc, res_d, p_elem, 0);
+                } else {
+                    let dst_id = s.agg_local(res);
+                    let esz = s.l.size(elem);
+                    let eal = s.l.alignment(elem);
+                    let mut off: u64 = 0;
+                    while off < esz {
+                        let w = cx.copy_step(esz - off, off, eal);
+                        let wrc = cx.width_reg(w);
+                        let wc = vtypes.Cls.{ k: vtypes.K_INT, bits: (w * 8) as% u32, signed: false, fmt: 0 };
+                        let tmp = s.r.fresh(wrc);
+                        ld_space(s, ".local", wc, wrc, tmp, p_elem, off);
+                        s.op("st.local");
+                        cx.push_uwidth(&mut s.out, w);
+                        bytes.push_str(&mut s.out, " [");
+                        regs.push_local(&mut s.out, dst_id);
+                        if off > 0 { s.out.push(43); bytes.push_u64(&mut s.out, off); }
+                        bytes.push_str(&mut s.out, "], ");
+                        s.emit_reg(wrc, tmp);
+                        s.end();
+                        off = off + w;
+                    }
+                }
+                return;
+            }
+            Option.None => {}
+        }
+    } else if sh == layout.SH_FIELDS && kk == model.C_INT {
+        match l.field_offs(at) {
+            Option.Some(offs) => {
+                match l.field_tys(at) {
+                    Option.Some(ftys) => {
+                        if kb < offs.len() as u64 {
+                            s.load_from_local(res, ftys[kb as usize], src_id, offs[kb as usize]);
+                            return;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    s.fail("get: unsupported aggregate or field index");
+}
+
+fn op_set(s: &mut cx.Cx, ins: usize, rt: u32, res: u32, ol: usize) {
+    let m = s.m;
+    let l = s.l;
+    if m.opnd_kind.as_slice()[ol] != model.O_VALUE {
+        s.fail("set: aggregate operand must be a value");
+        return;
+    }
+    if l.size(rt) == 0 { return; }
+    let agg = m.opnd_id.as_slice()[ol];
+    let src_id = s.agg_local(agg);
+    let dst_id = s.agg_local(res);
+    let sz = l.size(rt);
+    let al = l.alignment(rt);
+    s.copy_local_local(dst_id, 0, src_id, 0, sz, al);
+    let (kk, kb) = s.konst(ol + 1);
+    let sh = l.shape(rt);
+    if sh == layout.SH_ARRAY {
+        match l.array(m, rt) {
+            Option.Some((elem, stride, len)) => {
+                if kk == model.C_INT && kb < len {
+                    s.store_to_local(ol + 2, elem, dst_id, kb * stride);
+                    return;
+                }
+                s.fail("set: dynamic array index not supported in PTX yet");
+                return;
+            }
+            Option.None => {}
+        }
+    } else if sh == layout.SH_FIELDS && kk == model.C_INT {
+        match l.field_offs(rt) {
+            Option.Some(offs) => {
+                match l.field_tys(rt) {
+                    Option.Some(ftys) => {
+                        if kb < offs.len() as u64 {
+                            s.store_to_local(ol + 2, ftys[kb as usize], dst_id, offs[kb as usize]);
+                            return;
+                        }
+                    }
+                    Option.None => {}
+                }
+            }
+            Option.None => {}
+        }
+    }
+    let _ = ins;
+    s.fail("set: unsupported aggregate or index");
+}
+
+fn op_enum_make(s: &mut cx.Cx, rt: u32, res: u32, ol: usize, on: usize) {
+    let l = s.l;
+    let (kk, tag_u) = s.konst(ol);
+    if kk != model.C_INT || l.shape(rt) != layout.SH_ENUM {
+        s.fail("enum.make: invalid variant or non-enum type");
+        return;
+    }
+    let tag = tag_u as% u32;
+    let dst_id = s.agg_local(res);
+    let sz = l.size(rt);
+    if sz == 0 || dst_id == cx.NONE { return; }
+    s.zero_local(dst_id, sz, l.alignment(rt));
+    s.op("st.local.u32 [");
+    regs.push_local(&mut s.out, dst_id);
+    bytes.push_str(&mut s.out, "], ");
+    bytes.push_u32(&mut s.out, tag);
+    s.end();
+    match l.variant_offs(rt, tag) {
+        Option.Some(offs) => {
+            match l.variant_tys(rt, tag) {
+                Option.Some(ftys) => {
+                    if offs.len() + 1 != on {
+                        s.fail("enum.make: field count mismatch");
+                        return;
+                    }
+                    for k in 0..offs.len() {
+                        s.store_to_local(ol + 1 + k, ftys[k], dst_id, offs[k]);
+                    }
+                    return;
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    s.fail("enum.make: invalid variant layout");
+}
+
+fn op_enum_tag(s: &mut cx.Cx, res: u32, ol: usize) {
+    if s.m.opnd_kind.as_slice()[ol] != model.O_VALUE || !s.is_reg(res) {
+        s.fail("enum.tag: value operand and u32 result");
+        return;
+    }
+    let src_id = s.agg_local(s.m.opnd_id.as_slice()[ol]);
+    let rc = s.r.cls.as_slice()[res as usize];
+    let d = s.r.num.as_slice()[res as usize];
+    s.op("ld.local.u32 ");
+    s.emit_reg(rc, d);
+    bytes.push_str(&mut s.out, ", [");
+    regs.push_local(&mut s.out, src_id);
+    s.out.push(93);
+    s.end();
+}
+
+fn op_enum_get(s: &mut cx.Cx, rt: u32, res: u32, ol: usize) {
+    let m = s.m;
+    let l = s.l;
+    if m.opnd_kind.as_slice()[ol] != model.O_VALUE {
+        s.fail("enum.get: enum operand must be a value");
+        return;
+    }
+    let e = m.opnd_id.as_slice()[ol];
+    let et = s.vty(e);
+    let src_id = s.agg_local(e);
+    let (kv, var_u) = s.konst(ol + 1);
+    let (kf, fld_u) = s.konst(ol + 2);
+    if kv != model.C_INT || kf != model.C_INT {
+        s.fail("enum.get: constant variant and field indices");
+        return;
+    }
+    let var = var_u as% u32;
+    let fld = fld_u as usize;
+    match l.variant_offs(et, var) {
+        Option.Some(offs) => {
+            match l.variant_tys(et, var) {
+                Option.Some(ftys) => {
+                    if fld < offs.len() {
+                        let _ = rt;
+                        s.load_from_local(res, ftys[fld], src_id, offs[fld]);
+                        return;
+                    }
+                }
+                Option.None => {}
+            }
+        }
+        Option.None => {}
+    }
+    s.fail("enum.get: invalid variant or field");
+}
+
+fn ptx_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usize) {
+    let m = s.m;
+    let nm = m.intr.row(m.ins_intr.as_slice()[i] as usize);
+    let sreg = if nm.eq(mem.str_bytes("tid_x")) then "%tid.x"
+        else if nm.eq(mem.str_bytes("tid_y")) then "%tid.y"
+        else if nm.eq(mem.str_bytes("tid_z")) then "%tid.z"
+        else if nm.eq(mem.str_bytes("ntid_x")) then "%ntid.x"
+        else if nm.eq(mem.str_bytes("ntid_y")) then "%ntid.y"
+        else if nm.eq(mem.str_bytes("ntid_z")) then "%ntid.z"
+        else if nm.eq(mem.str_bytes("ctaid_x")) then "%ctaid.x"
+        else if nm.eq(mem.str_bytes("ctaid_y")) then "%ctaid.y"
+        else if nm.eq(mem.str_bytes("ctaid_z")) then "%ctaid.z"
+        else if nm.eq(mem.str_bytes("nctaid_x")) then "%nctaid.x"
+        else if nm.eq(mem.str_bytes("nctaid_y")) then "%nctaid.y"
+        else if nm.eq(mem.str_bytes("nctaid_z")) then "%nctaid.z"
+        else if nm.eq(mem.str_bytes("laneid")) then "%laneid"
+        else if nm.eq(mem.str_bytes("smid")) then "%smid"
+        else "";
+    if sreg.len() > 0 {
+        if on != 0 || res == cx.NONE {
+            s.fail("special reg intrinsic: 0 operands and result");
+            return;
+        }
+        s.op("mov.u32 ");
+        s.emit_val(res);
+        s.sep();
+        bytes.push_str(&mut s.out, sreg);
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("globaltimer")) || nm.eq(mem.str_bytes("clock64")) {
+        if on != 0 || res == cx.NONE { s.fail("timer intrinsic: invalid arity"); return; }
+        s.op("mov.u64 ");
+        s.emit_val(res);
+        s.sep();
+        bytes.push_str(&mut s.out, if nm.eq(mem.str_bytes("globaltimer")) then "%globaltimer" else "%clock64");
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("activemask")) {
+        if on != 0 || res == cx.NONE { s.fail("activemask: invalid arity"); return; }
+        s.op("activemask.b32 ");
+        s.emit_val(res);
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("bar_sync")) {
+        if on != 2 { s.fail("bar_sync: 2 operands"); return; }
+        let u32c = vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 };
+        let (kb, b) = s.konst(ol + 1);
+        s.op("bar.sync ");
+        s.emit_opnd(ol, u32c);
+        if kb != model.C_INT || b != 0 {
+            s.sep();
+            s.emit_opnd(ol + 1, u32c);
+        }
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("bar_warp_sync")) {
+        if on != 1 { s.fail("bar_warp_sync: 1 operand"); return; }
+        s.op("bar.warp.sync ");
+        s.emit_opnd(ol, vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 });
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("thread_exit")) {
+        s.op("exit");
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("fence_sc_gpu")) { s.op("fence.sc.gpu"); s.end(); return; }
+    if nm.eq(mem.str_bytes("fence_sc_sys")) { s.op("fence.sc.sys"); s.end(); return; }
+    if nm.eq(mem.str_bytes("fence_acqrel_gpu")) { s.op("fence.acq_rel.gpu"); s.end(); return; }
+    if nm.eq(mem.str_bytes("nanosleep")) && on == 1 {
+        s.op("nanosleep.u32 ");
+        s.emit_opnd(ol, vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 });
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("shfl_idx_u32")) && on == 3 && res != cx.NONE {
+        let u32c = vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 };
+        s.op("shfl.sync.idx.b32 ");
+        s.emit_val(res);
+        s.sep();
+        s.emit_opnd(ol, u32c);
+        s.sep();
+        s.emit_opnd(ol + 1, u32c);
+        bytes.push_str(&mut s.out, ", 31, ");
+        s.emit_opnd(ol + 2, u32c);
+        s.end();
+        return;
+    }
+    if nm.eq(mem.str_bytes("vote_ballot")) && on == 2 && res != cx.NONE {
+        let u32c = vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 };
+        let pred = s.r.fresh(regs.PRED);
+        s.op("setp.ne.u32 ");
+        s.emit_reg(regs.PRED, pred);
+        s.sep();
+        s.emit_opnd(ol + 1, u32c);
+        bytes.push_str(&mut s.out, ", 0");
+        s.end();
+        s.op("vote.sync.ballot.b32 ");
+        s.emit_val(res);
+        s.sep();
+        s.emit_reg(regs.PRED, pred);
+        s.sep();
+        s.emit_opnd(ol, u32c);
+        s.end();
+        return;
+    }
+    let _ = ty;
+    s.fail("intrinsic has no PTX lowering");
 }
 
 // `addr.field p i` (p plus the field's offset) and `addr.elem p i` (p plus i times the element

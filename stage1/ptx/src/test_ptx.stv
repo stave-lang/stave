@@ -375,7 +375,6 @@ test fn lint_rules_enforced() {
     debug.assert(lint.check(mem.str_bytes(".version 7.1\n.target sm_86\n.address_size 64\n.func helper() {\n\tret;\n}\n"), true).is_err(), ".func rejected in kernel mode");
     debug.assert(lint.check(mem.str_bytes(".version 7.1\n.target sm_86\n.address_size 64\n.visible .entry a() {\n\tret;\n}\n.visible .entry b() {\n\tret;\n}\n"), true).is_err(), "two entries rejected in kernel mode");
     debug.assert(lint.check(mem.str_bytes(".version 7.1\n.target sm_86\n.address_size 64\n"), true).is_err(), "zero entries rejected in kernel mode");
-
     // fast-math .approx.f32
     debug.assert(lint_ok("\tdiv.approx.f32 %f0, %f1, %f2;\n\trcp.approx.f32 %f3, %f0;\n\trsqrt.approx.f32 %f4, %f3;\n\tex2.approx.f32 %f5, %f4;\n\tlg2.approx.f32 %f6, %f5;\n\tsin.approx.f32 %f7, %f6;\n\tcos.approx.f32 %f8, %f7;"), "fast-math .approx.f32 ops pass lint");
     debug.assert(!lint_ok("\tdiv.approx.f64 %fd0, %fd1, %fd2;"), "div.approx.f64 rejected");
@@ -501,11 +500,42 @@ test fn aggregate_and_vector_params() {
     debug.assert(has(s, ".param .u64 main$2ek_param_8"), "scalar ptr param kept");
     debug.assert(has(s, ".param .u32 main$2ek_param_9"), "scalar u32 param kept");
     debug.assert(has(s, "\tld.param.u64 %rd0, [main$2ek_param_8];\n\tld.param.u32 %r0, [main$2ek_param_9];\n"), "scalar params loaded");
-    debug.assert(!has(s, "main$2ek_param_0];"), "no scalar ld.param on fat param");
+    debug.assert(has(s, "\tst.local.u64 [__s0], "), "fat param copied to local buffer");
+    debug.assert(!has(s, "main$2ek_param_3];"), "no scalar ld.param on vector param");
+    debug.assert(!has(s, "main$2ek_param_4];"), "no scalar ld.param on mask param");
+    debug.assert(!has(s, "main$2ek_param_5];"), "no ld.param on zero-sized tuple param");
 
     // Non-scalar block-1 param, load/store of non-scalar, and fn-typed param remain refused.
     debug.assert(refused(&["type t0 float 32", "type t1 vec t0 4", "fn @0 main.k(t1) {", "b0(%0: t1):", "  br b1(%0)", "b1(%1: t1):", "  ret", "}"]), "non-scalar block param refused");
     debug.assert(refused(&["type t0 float 32", "type t1 vec t0 4", "type t2 ptr mut t1", "fn @0 main.k(t2, t1) {", "b0(%0: t2, %1: t1):", "  store () %0 %1", "  ret", "}"]), "non-scalar store refused");
     debug.assert(refused(&["type t0 float 32", "type t1 vec t0 4", "type t2 ptr mut t1", "fn @0 main.k(t2) {", "b0(%0: t2):", "  %1 = load t1 %0", "  ret", "}"]), "non-scalar load refused");
     debug.assert(no_ptx(&["type t0 fn ()", "fn @0 main.k(t0) {", "b0(%0: t0):", "  ret", "}"]), "fn value param refused");
+}
+
+test fn aggregate_params_enums_slots_and_ptx_intrinsics() {
+    let t = ptx(&[
+        "type t0 float 32",
+        "type t1 ptr mut t0",
+        "type t2 int u size",
+        "type t3 tuple t1 t2",
+        "type t4 ptr mut t3",
+        "type t5 int u 32",
+        "type t6 ptr mut t1",
+        "fn @0 main.k(t3) {",
+        "b0(%0: t3):",
+        "  %1 = slot t4",
+        "  %2 = intrinsic.tid_x t5",
+        "  store () %1 %0",
+        "  %3 = addr.field t6 %1 0",
+        "  %4 = load t1 %3",
+        "  store () %4 0x3f800000",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(has(s, ".param .align 8 .b8 main$2ek_param_0[16],"), "aggregate param uses .align 8 .b8 [16]");
+    debug.assert(has(s, "\tmov.u32 %r0, %tid.x;\n"), "tid_x lowers to %tid.x");
+    debug.assert(has(s, "\tst.local."), "slot store uses .local state space");
+    debug.assert(has(s, "\tld.local."), "slot field load uses .local state space");
+    debug.assert(has(s, "\tst.global.f32 [%rd"), "loaded buffer ptr stores in .global state space");
 }

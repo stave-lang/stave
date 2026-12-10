@@ -345,19 +345,6 @@ impl lw.Lower {
                         self.s_chain.ch_named_tok.as_mut_slice()[cid] = seg;
                         continue;
                     }
-                    let lrow = x.fx.find(seg);
-                    if lrow != NONE && x.fx.kind.as_slice()[lrow as usize] == tc_facts.T_KERNEL_LAUNCH && q <= pend && consteval.tk(x.t, q) == terminals.T_L_PAREN {
-                        let close = self.close_of(x, q);
-                        if close != q + 1 && (kid as usize) < ks.len() && x.tree.kind.as_slice()[self.base + ks[kid as usize] as usize] == node_kinds.KIND_ARGS {
-                            kid = kid + 1;
-                        }
-                        self.s_chain.ch_p.as_mut_slice()[cid] = close + 1;
-                        self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
-                        self.s_chain.ch_cur.as_mut_slice()[cid] = CUR_VAL;
-                        self.unreachable();
-                        self.finish_chain_never(top, cid);
-                        return;
-                    }
                     let ch_u = self.s_chain.ch_u.as_slice()[cid];
                     let type_fn = (cur == CUR_TYPE_REL || cur == CUR_SELF_TYPE) && self.type_rel_fn_row(x, prim_end) != NONE;
                     if !self.cur_is_value(x, cur, ch_u) && !type_fn && !self.is_unresolved_head(x, prim) {
@@ -366,6 +353,30 @@ impl lw.Lower {
                         self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
                         self.s_chain.ch_named_at.as_mut_slice()[cid] = q;
                         self.s_chain.ch_named_tok.as_mut_slice()[cid] = seg;
+                        continue;
+                    }
+                }
+                if cur == CUR_PATH && q <= pend && consteval.tk(x.t, q) == terminals.T_L_PAREN {
+                    let mut rk = x.fx.find(seg);
+                    if rk == NONE { rk = x.fx.find(q); }
+                    if rk != NONE && x.fx.kind.as_slice()[rk as usize] == tc_facts.T_KERNEL_LAUNCH {
+                        let close = self.close_of(x, q);
+                        let mut args_node = NONE;
+                        if close != q + 1 && (kid as usize) < ks.len() {
+                            let ac = self.base + ks[kid as usize] as usize;
+                            if x.tree.kind.as_slice()[ac] == node_kinds.KIND_ARGS {
+                                args_node = ac as% u32;
+                                kid = kid + 1;
+                            }
+                        }
+                        self.s_chain.ch_p.as_mut_slice()[cid] = close + 1;
+                        self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
+                        if self.start_kernel_launch(x, top, cid, q, seg, args_node, rk) { return; }
+                        if !self.going() { return; }
+                        if self.values() <= vb || self.e_kind.as_slice()[vb] == lw.E_NEVER {
+                            self.finish_chain_never(top, cid);
+                            return;
+                        }
                         continue;
                     }
                 }

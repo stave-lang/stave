@@ -56,6 +56,7 @@ import kinds;
 import lex;
 import loops_cmd;
 import lw;
+import lw_gpu;
 import lw_job_st;
 import lw_known;
 import lw_stack;
@@ -949,6 +950,7 @@ fn lower_and_emit(
     cg: &callgraph.Graph,
     m: &mut mir.Mir,
     dg: &mir_ext.MirDiag,
+    kr: &gpu_reach.KernelReach,
     kn_opt: Option<lw_known.Known>,
     lo_opt: Option<lw.Lower>,
     bk_opt: Option<bkinds.BKinds>,
@@ -971,6 +973,7 @@ fn lower_and_emit(
     ir_err: &mut vec.Vec<u8>,
     ir_err_code: &mut i32,
     kept: &mut Option<model.Module>,
+    kept_gpu: &mut lw_gpu.GpuData,
     lx: &lex.Lexer,
     stats: &mut dump_stats.Stats,
     stack_out: &mut vec.Vec<u8>,
@@ -995,8 +998,24 @@ fn lower_and_emit(
     let mut module = model.Module.new();
     let t_lower = time.now_ns();
     let done = lw.lower_mode(&mut lo, &mut module, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86, target_row, base, cli.release);
+    let gpu_kernels = mem.replace(&mut lo.gpu_kernels, vec.Vec::<u32>.new());
+    let mut gpu_data = lw_gpu.GpuData.empty();
+    let mut gpu_ok = true;
+    if done && (cli.is_build || cli.tests) && !cli.emit && gpu_kernels.len() > 0 {
+        match lw_gpu.compile_all(&mut lo, gpu_kernels.as_slice(), kr, cg, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86) {
+            Result.Ok(g) => { gpu_data = g; }
+            Result.Err(msg) => {
+                bytes.push_str(ir_err, "stage1: gpu compile failed: ");
+                ir_err.extend_from_slice(msg.as_slice());
+                ir_err.push(10);
+                *ir_err_code = fmt_cmd.EXIT_BUG;
+                gpu_ok = false;
+            }
+        }
+    }
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut c.tq, &mut lo.tq);
+    if !gpu_ok { return; }
     // a `check` lowers to find what its checker leaves to lowering; stage0's has no `lower` line
     if done && cli.wants_ir_pipeline() { stats.add_timed(dump_stats.S_LOWER, time.now_ns() - t_lower, module.fns() as u64); }
     let part = done && dump_lir.partial(&lo);
@@ -1064,6 +1083,7 @@ fn lower_and_emit(
     // the harness links one executable per test: no stack section (each test's entry is its own)
     if cli.tests {
         *kept = Option.Some(module);
+        *kept_gpu = gpu_data;
         return;
     }
     match resolve_out_path(cli, single, pkg_name) {
@@ -1076,7 +1096,7 @@ fn lower_and_emit(
             *out_path = op;
             stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, x86, has_run, run_stack);
             let mut em = ir_build.Emit.new();
-            match ir_build.emit_and_link_ex(&module, ir_err, &mut em) {
+            match ir_build.emit_and_link_gpu_ex(&module, &gpu_data, ir_err, &mut em) {
                 Result.Ok(eb) => {
                     *has_elf = true;
                     *elf_bytes = eb;
@@ -1534,6 +1554,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut elf_bytes = vec.Vec::<u8>.new();
     let mut out_path = string.String.new();
     let mut kept: Option<model.Module> = Option.None;
+    let mut kept_gpu = lw_gpu.GpuData.empty();
     let mut stack_out = vec.Vec::<u8>.new();
     match &mut tc {
         Option.Some(c) => {
@@ -1747,7 +1768,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
             if can_lower {
                 no_lower_lines = cli.is_build;
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &lx, &mut stats, &mut stack_out);
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
             }
         }
         Option.None => {
@@ -1803,6 +1824,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     let dk = decls_of.as_slice()[k] as usize;
                     tests.doms.push(if dk < doms.len() then mem.replace(&mut doms.as_mut_slice()[dk], Option.None) else Option.None);
                 }
+                tests.gpu = kept_gpu;
                 tests.module = Option.Some(module);
             }
             Option.None => {}

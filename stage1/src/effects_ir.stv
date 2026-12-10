@@ -308,7 +308,7 @@ pub fn contract_nodes_except(cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls
         if it == NONE || nd == NONE || !tree.ok(it as usize) { continue; }
         let dk = ds.kind.as_slice()[d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD { continue; }
-        if (ds.flags.as_slice()[d as usize] & decls.F_DISPATCH) != 0 { continue; }
+        if (ds.flags.as_slice()[d as usize] & (decls.F_DISPATCH | decls.F_KERNEL)) != 0 { continue; }
         let (r, e) = decl_contracts(ds, st, tree, tc, d);
         has_req.as_mut_slice()[i] = r;
         has_ens.as_mut_slice()[i] = e;

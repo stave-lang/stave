@@ -69,6 +69,7 @@ struct DriverState {
     next_ctx_id: u64,
     slot_refs: [u32; MAX_CTX_SLOTS],
     slot_ctx_id: [u64; MAX_CTX_SLOTS],
+    unslotted_refs: u32,
     cu_init: usize,
     cu_driver_get_version: usize,
     cu_device_get_count: usize,
@@ -105,6 +106,7 @@ static mut DRIVER: DriverState = DriverState.{
     next_ctx_id: 1,
     slot_refs: [0u32; MAX_CTX_SLOTS],
     slot_ctx_id: [0u64; MAX_CTX_SLOTS],
+    unslotted_refs: 0,
     cu_init: 0,
     cu_driver_get_version: 0,
     cu_device_get_count: 0,
@@ -400,7 +402,10 @@ pub fn acquire_primary_ctx(cu_dev: i32, ctx_out: &mut usize, ctx_id_out: &mut u6
         unsafe("DRIVER.lock is held") { (*d).slot_refs[idx] = refs + 1; }
     } else {
         id = unsafe("DRIVER.lock is held") (*d).next_ctx_id;
-        unsafe("DRIVER.lock is held") { (*d).next_ctx_id = id + 1; }
+        unsafe("DRIVER.lock is held") {
+            (*d).next_ctx_id = id + 1;
+            (*d).unslotted_refs = (*d).unslotted_refs + 1;
+        }
     }
     *ctx_out = ctx;
     *ctx_id_out = id;
@@ -429,11 +434,39 @@ pub fn release_primary_ctx(cu_dev: i32, ctx_id: u64) -> i32 {
                 }
             }
         }
+    } else {
+        unsafe("DRIVER.lock is held") {
+            if (*d).unslotted_refs > 0 {
+                (*d).unslotted_refs = (*d).unslotted_refs - 1;
+            }
+        }
     }
     let f = unsafe("DRIVER.lock is held") (*d).cu_device_primary_ctx_release_v2;
     let res = (unsafe("f is cuDevicePrimaryCtxRelease_v2") ccall1(f, cu_dev as isize as% usize)) as% i32;
     unsafe("lp is held by this thread") { atomic.unlock(lp); }
     return res;
+}
+
+pub fn ctx_is_live(ctx_id: u64) -> bool {
+    if ctx_id == 0 {
+        return false;
+    }
+    let d = driver_ptr();
+    let lp = unsafe("d is static DRIVER") &mut (*d).lock as *mut u32;
+    unsafe("lp is the futex lock word of DRIVER") { atomic.lock(lp); }
+    let mut live = unsafe("DRIVER.lock is held") (*d).unslotted_refs > 0;
+    if !live {
+        for i in 0..MAX_CTX_SLOTS {
+            let sid = unsafe("DRIVER.lock is held") (*d).slot_ctx_id[i];
+            let sref = unsafe("DRIVER.lock is held") (*d).slot_refs[i];
+            if sid == ctx_id && sref > 0 {
+                live = true;
+                break;
+            }
+        }
+    }
+    unsafe("lp is held by this thread") { atomic.unlock(lp); }
+    return live;
 }
 
 // Makes `ctx` current on the calling CPU thread if it is not already cached on this thread's block.
