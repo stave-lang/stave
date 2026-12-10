@@ -642,6 +642,8 @@ fn a64(
     let t1 = Instant::now();
     #[cfg(test)]
     objin_tap::tap(&b);
+    #[cfg(test)]
+    fns_tap::a64_tap(m, &syms, &uses, &b, release, &slots);
     let img = b.link().map_err(|e| Failure::Internal { stage: Stage::Link, message: e.to_string() })?;
     prof::mark("link");
     Ok(Built { image: img, codegen_ms, link_ms: ms(t1), funcs, stack: report })
@@ -674,10 +676,9 @@ mod objin_tap {
     }
 }
 
-/// What the per-fn text of the stage1 back-end gate `x64fn` (tools/ci-step/be-gate/x64fn.sh)
-/// holds beside the `objin` text: of the image this thread links last, while a unit test has
-/// started the tap, per fn with a body its symbol, tokens, and stack use, and the role of every
-/// symbol a fn's code may refer to.
+/// What the per-fn text of the stage1 back-end fn gates holds beside the `objin` text: of the
+/// image this thread links last, while a unit test has started the tap, per fn with a body its
+/// symbol, tokens, and stack use, and the role of every symbol a fn's code may refer to.
 #[cfg(test)]
 mod fns_tap {
     use std::cell::RefCell;
@@ -725,8 +726,7 @@ mod fns_tap {
         "__stave_compress.slide",
     ];
 
-    const FIXED: [(&str, &str); 10] = [
-        ("__stave_panic_fallback", "trap"),
+    const SHARED_FIXED: [(&str, &str); 7] = [
         ("__stave_main", "main"),
         ("__stave_signal", "signal"),
         ("__stave_thread_start", "thread"),
@@ -734,43 +734,46 @@ mod fns_tap {
         ("__stave_pc_table", "pc_table"),
         ("__stave_stack_table", "stack_table"),
         ("__stave_reserve_table", "reserve_table"),
+    ];
+
+    const X64_FIXED: [(&str, &str); 3] = [
+        ("__stave_panic_fallback", "trap"),
         ("__stave_fma32", "fma32"),
         ("__stave_fma64", "fma64"),
     ];
 
-    pub(super) fn tap(
-        m: &Module,
-        e: &stave_codegen_x64::Emitted,
-        b: &ImageBuilder,
-        baseline: FeatureSet,
-        release: bool,
-        reserve_slots: &[u32],
-    ) {
-        if !ON.with(|o| *o.borrow()) {
-            return;
-        }
-        let mut roles: HashMap<String, String> = HashMap::new();
-        for (name, role) in FIXED {
+    const A64_FIXED: [(&str, &str); 2] = [("__stave_strings", "strings"), ("__stave_fmod", "fmod")];
+
+    fn base_roles(extra: &[(&str, &str)]) -> HashMap<String, String> {
+        let mut roles = HashMap::new();
+        for &(name, role) in SHARED_FIXED.iter().chain(extra) {
             roles.insert(name.to_string(), role.to_string());
         }
-        for (k, name) in CTAB.iter().enumerate() {
-            roles.insert(name.to_string(), format!("ctab.{k}"));
-        }
-        for s in 0..m.strings.len() {
-            roles.insert(format!("__stave_str.{s}"), format!("str.{s}"));
-        }
-        // the statics are declared right after the reserve table, in index order
-        for k in 0..m.statics.len() {
-            if let Some(name) = b.name(SymbolId(e.reserve_table.0 + 1 + k as u32)) {
-                roles.insert(name.to_string(), format!("static.{k}"));
-            }
-        }
+        roles
+    }
+
+    fn insert_fn_roles(
+        roles: &mut HashMap<String, String>,
+        func_syms: &[Option<SymbolId>],
+        b: &ImageBuilder,
+    ) {
         // a fn's symbol last: it wins over a name of the lists above
-        for (f, s) in e.func_syms.iter().enumerate() {
+        for (f, s) in func_syms.iter().enumerate() {
             if let Some(name) = s.and_then(|s| b.name(s)) {
                 roles.insert(name.to_string(), format!("fn.{f}"));
             }
         }
+    }
+
+    fn collect_fns(
+        m: &Module,
+        func_syms: &[Option<SymbolId>],
+        stacks: &[StackUse],
+        b: &ImageBuilder,
+        x86_baseline: Option<FeatureSet>,
+        release: bool,
+        reserve_slots: &[u32],
+    ) -> Vec<(u32, String, String, StackUse)> {
         let layouts = Layouts::compute(&m.types);
         let vec_ty = |t: TypeId| {
             matches!(m.types.key(t), Some(TypeKey::Vec { .. } | TypeKey::Mask { .. }))
@@ -780,7 +783,7 @@ mod fns_tap {
             [Feature::Avx512f, Feature::Avx512bw, Feature::Avx512vl, Feature::Avx512dq, Feature::Avx512cd];
         let mut fns = Vec::new();
         for (f, func) in m.funcs.iter().enumerate() {
-            let (Some(body), Some(Some(sym))) = (&func.body, e.func_syms.get(f)) else { continue };
+            let (Some(body), Some(Some(sym))) = (&func.body, func_syms.get(f)) else { continue };
             let mut tokens: BTreeSet<String> = BTreeSet::new();
             for op in &body.insts.op {
                 tokens.insert(match op {
@@ -805,9 +808,11 @@ mod fns_tap {
                 || func.ret.is_some_and(vec_ty);
             if vec {
                 tokens.insert("vec".to_string());
-                let fx = baseline.union(func.features);
-                if v4.iter().all(|x| fx.contains(*x)) {
-                    tokens.insert("kmode".to_string());
+                if let Some(baseline) = x86_baseline {
+                    let fx = baseline.union(func.features);
+                    if v4.iter().all(|x| fx.contains(*x)) {
+                        tokens.insert("kmode".to_string());
+                    }
                 }
             }
             if release {
@@ -817,9 +822,60 @@ mod fns_tap {
                 tokens.insert("reserve".to_string());
             }
             let needs = tokens.into_iter().collect::<Vec<_>>().join(" ");
-            let stack = e.stack.get(f).copied().unwrap_or_default();
+            let stack = stacks.get(f).copied().unwrap_or_default();
             fns.push((f as u32, b.name(*sym).unwrap_or("").to_string(), needs, stack));
         }
+        fns
+    }
+
+    pub(super) fn tap(
+        m: &Module,
+        e: &stave_codegen_x64::Emitted,
+        b: &ImageBuilder,
+        baseline: FeatureSet,
+        release: bool,
+        reserve_slots: &[u32],
+    ) {
+        if !ON.with(|o| *o.borrow()) {
+            return;
+        }
+        let mut roles = base_roles(&X64_FIXED);
+        for (k, name) in CTAB.iter().enumerate() {
+            roles.insert(name.to_string(), format!("ctab.{k}"));
+        }
+        for s in 0..m.strings.len() {
+            roles.insert(format!("__stave_str.{s}"), format!("str.{s}"));
+        }
+        // the statics are declared right after the reserve table, in index order
+        for k in 0..m.statics.len() {
+            if let Some(name) = b.name(SymbolId(e.reserve_table.0 + 1 + k as u32)) {
+                roles.insert(name.to_string(), format!("static.{k}"));
+            }
+        }
+        insert_fn_roles(&mut roles, &e.func_syms, b);
+        let fns = collect_fns(m, &e.func_syms, &e.stack, b, Some(baseline), release, reserve_slots);
+        FNS.with(|x| *x.borrow_mut() = Some(Fns { fns, roles }));
+    }
+
+    pub(super) fn a64_tap(
+        m: &Module,
+        syms: &stave_codegen_a64::debug::Symbols,
+        stacks: &[StackUse],
+        b: &ImageBuilder,
+        release: bool,
+        reserve_slots: &[u32],
+    ) {
+        if !ON.with(|o| *o.borrow()) {
+            return;
+        }
+        let mut roles = base_roles(&A64_FIXED);
+        for (k, &sym) in syms.statics.iter().enumerate() {
+            if let Some(name) = b.name(sym) {
+                roles.insert(name.to_string(), format!("static.{k}"));
+            }
+        }
+        insert_fn_roles(&mut roles, &syms.funcs, b);
+        let fns = collect_fns(m, &syms.funcs, stacks, b, None, release, reserve_slots);
         FNS.with(|x| *x.borrow_mut() = Some(Fns { fns, roles }));
     }
 
@@ -956,11 +1012,11 @@ mod tests {
         });
     }
 
-    /// The per-fn text of the stage1 back-end gate `x64fn` (tools/ci-step/be-gate/x64fn.sh).
+    /// The per-fn text of the stage1 back-end fn gates (`x64fn`, `a64fn`).
     /// Ignored: the gate runs it. `STAVE_FNS_LIST`: a file of lines `IN OUT`; for each, the IR
     /// text IN is loaded and built as `stave ir build IN` does, and the code of its fns, as the
     /// image holds it just before its link, goes to OUT. Nothing is written for an IN the
-    /// loader or the code generator refuses, or one that is not built for x86-64.
+    /// loader or the code generator refuses, or one whose back end is not built.
     /// `STAVE_FNS_JOBS` texts at a time (default: the number of CPUs).
     #[test]
     #[ignore]
@@ -1075,5 +1131,50 @@ mod tests {
         assert!(m.contains(std::env::consts::ARCH) && m.contains("--target"), "{m}");
         assert!(!m.contains("gpu-sm86"), "{m}");
         assert_eq!(Failure::NoHostTarget.stage(), Stage::Codegen);
+    }
+
+    #[test]
+    fn a64_fns_tap_captures_roles_and_relocs() {
+        use stave_ir::{FuncBuilder, InstanceId, Known};
+        use stave_target::A64Ext;
+
+        let mut m = Module::new();
+        let us = m.types.usize();
+        let sp = m.types.ptr(false, us);
+        let i32t = m.types.i32();
+        let helper = m.declare(InstanceId(vec![0]), "app.helper", vec![], Some(i32t));
+        let main = m.declare(InstanceId(vec![1]), "app.main", vec![], Some(i32t));
+        let entry = m.declare(InstanceId(vec![2]), "runtime.start.entry", vec![sp], None);
+        m.funcs[entry.index()].known = Some(Known::StartEntry);
+        m.main = Some(main);
+
+        let mut bh = FuncBuilder::new(&[]);
+        let val = bh.int(7);
+        bh.ret(Some(val));
+        m.define(helper, bh.finish().unwrap());
+
+        let mut bm = FuncBuilder::new(&[]);
+        let res = bm.call(helper, Some(i32t), &[]).unwrap();
+        bm.ret(Some(res.into()));
+        m.define(main, bm.finish().unwrap());
+
+        let mut be = FuncBuilder::new(&[sp]);
+        be.call(main, Some(i32t), &[]);
+        be.unreachable();
+        m.define(entry, be.finish().unwrap());
+
+        canonical(&mut m);
+        objin_tap::start();
+        fns_tap::start();
+        let built = codegen_link(&m, Triple::Aarch64(A64Ext::Base), false, None, None).unwrap();
+        assert_eq!(built.funcs, 3);
+        let objin = objin_tap::take().unwrap();
+        let fns = fns_tap::take().unwrap();
+        let text = fns_tap::text(&objin, &fns);
+        assert!(objin.contains("machine aarch64\n"), "{objin}");
+        assert!(text.contains("fn 1 "), "{text}");
+        assert!(text.contains("needs call ret\n"), "{text}");
+        assert!(text.contains(" a64_branch26 fn.0 0\n"), "{text}");
+        assert!(text.contains("end\n"), "{text}");
     }
 }
