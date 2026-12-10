@@ -170,7 +170,7 @@ fn below_frame(m: &model.Module, f: u32) -> u64 {
 fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fault> {
     let mut an = analysis.Analysis.new();
     let mut walk = layout.MaskWalk.new();
-    an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), f as usize)?;
+    an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), cx.release, f as usize)?;
     let frame_locals = an.frame;
     let below = below_frame(m, f);
     let mut has_reserve = false;
@@ -361,7 +361,7 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
     let ret_tid = g.m.fn_ret.as_slice()[fi];
     if ret_tid != cg.NONE {
         match g.cx.ty(ret_tid) {
-            abi.Ty.Mem.{ size: _, align: _ } => {
+            abi.Ty.Mem.{ size: _, al: _ } => {
                 g.st(inst.MemSize.X, cg.xr(8), cg.SP, g.an.x8_off as i64)?;
             }
             _ => {}
@@ -416,7 +416,7 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
         match loc {
             abi.Loc.X(n) => {
                 match t {
-                    abi.Ty.Mem.{ size, align: _ } => { g.memcpy(cg.SP, h, cg.xr(n), 0, size)?; }
+                    abi.Ty.Mem.{ size, al: _ } => { g.memcpy(cg.SP, h, cg.xr(n), 0, size)?; }
                     _ => { g.st(inst.MemSize.X, cg.xr(n), cg.SP, h)?; }
                 }
             }
@@ -464,7 +464,7 @@ fn prologue(g: &mut cg.Cg) -> Result<(), cg.Fault> {
                     Option.None => {}
                 }
                 match t {
-                    abi.Ty.Mem.{ size, align: _ } => {
+                    abi.Ty.Mem.{ size, al: _ } => {
                         let x9 = cg.xr(9);
                         g.ld(inst.MemSize.X, false, x9, asm.FP, src)?;
                         g.memcpy(cg.SP, h, x9, 0, size)?;
@@ -675,7 +675,7 @@ fn edge(g: &mut cg.Cg, t: usize) -> Result<(), cg.Fault> {
         let padded = ((sz - 1) / 8 + 1) * 8;
         let h = g.home(v);
         match ty {
-            abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, align: _ } => {
+            abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, al: _ } => {
                 g.memcpy(cg.SP, soff, cg.SP, h, ty.size())?;
             }
             _ => {
@@ -736,7 +736,7 @@ fn edge(g: &mut cg.Cg, t: usize) -> Result<(), cg.Fault> {
         }
         if has_saved {
             match ty {
-                abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, align: _ } => {
+                abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, al: _ } => {
                     g.memcpy(cg.SP, h, cg.SP, so_found, ty.size())?;
                 }
                 _ => {
@@ -1319,7 +1319,7 @@ fn pass_stack_arg(g: &mut cg.Cg, pt: abi.Ty, o: cg.Opnd, so: i64) -> Result<(), 
     match pt {
         abi.Ty.Fat => { return g.put(o, abi.Ty.Fat, cg.SP, so); }
         abi.Ty.Vec(_) => { return g.put(o, pt, cg.SP, so); }
-        abi.Ty.Mem.{ size: _, align: _ } => {
+        abi.Ty.Mem.{ size: _, al: _ } => {
             load_to_x(g, cg.s15(), o)?;
             return g.st(inst.MemSize.X, cg.s15(), cg.SP, so);
         }

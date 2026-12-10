@@ -25,6 +25,7 @@
 // any `diff`/`got` pairs) there.
 import asm;
 import enc;
+import inst;
 import ir.bytes;
 import obj.reloc;
 import std.debug;
@@ -423,8 +424,8 @@ impl Parse {
         return enc.TBL_ALL[self.pick(i, TBLS) as usize];
     }
 
-    fn fcvt_round(&mut self, i: usize) -> enc.FcvtRound {
-        return enc.FCVTROUND_ALL[self.pick(i, FCVTROUNDS) as usize];
+    fn fcvt_round(&mut self, i: usize) -> inst.FcvtRound {
+        return inst.FCVTROUND_ALL[self.pick(i, FCVTROUNDS) as usize];
     }
 
     fn fp(&mut self, i: usize) -> asm.Fp {
@@ -435,8 +436,8 @@ impl Parse {
         return if self.pick(i, WIDTHS) == 0 then asm.Width.W else asm.Width.X;
     }
 
-    fn vec_size(&mut self, i: usize) -> enc.VecSize {
-        return enc.VECSIZE_ALL[self.pick(i, VECSIZES) as usize];
+    fn vec_size(&mut self, i: usize) -> inst.VecSize {
+        return inst.VECSIZE_ALL[self.pick(i, VECSIZES) as usize];
     }
 
     fn bool_tok(&mut self, i: usize) -> bool {
@@ -482,21 +483,21 @@ impl Parse {
         return enc.VecAddr.Base(asm.Reg.xn(0));
     }
 
-    fn addr(&mut self, i: usize) -> enc.Addr {
+    fn addr(&mut self, i: usize) -> inst.Addr {
         let t = self.tok(i);
         split(self.s, t.a, t.b, 58, &mut self.parts);
         let n = self.parts.len();
         let (p1, p2) = (self.part(1), self.part(2));
-        if n == 3 && self.part_is(0, "off") { return enc.Addr.Off(self.reg_span(p1), self.int_at(p2.a, p2.b)); }
-        if n == 3 && self.part_is(0, "pre") { return enc.Addr.Pre(self.reg_span(p1), self.int_at(p2.a, p2.b)); }
-        if n == 3 && self.part_is(0, "post") { return enc.Addr.Post(self.reg_span(p1), self.int_at(p2.a, p2.b)); }
+        if n == 3 && self.part_is(0, "off") { return inst.Addr.Off(self.reg_span(p1), self.int_at(p2.a, p2.b)); }
+        if n == 3 && self.part_is(0, "pre") { return inst.Addr.Pre(self.reg_span(p1), self.int_at(p2.a, p2.b)); }
+        if n == 3 && self.part_is(0, "post") { return inst.Addr.Post(self.reg_span(p1), self.int_at(p2.a, p2.b)); }
         if n == 5 && self.part_is(0, "idx") {
-            let ext = enc.IDXEXT_ALL[self.pick_span(self.part(3), IDXEXTS) as usize];
+            let ext = inst.IDXEXT_ALL[self.pick_span(self.part(3), IDXEXTS) as usize];
             let sc = self.pick_span(self.part(4), "0 1") == 1;
-            return enc.Addr.Idx.{ base: self.reg_span(p1), index: self.reg_span(p2), ext: ext, scaled: sc };
+            return inst.Addr.Idx.{ base: self.reg_span(p1), index: self.reg_span(p2), ext: ext, scaled: sc };
         }
         self.bad = true;
-        return enc.Addr.Off(asm.Reg.xn(0), 0);
+        return inst.Addr.Off(asm.Reg.xn(0), 0);
     }
 
     fn prefetch(&mut self, i: usize) -> enc.Prefetch {
@@ -1198,7 +1199,7 @@ test fn float_integer_conversions() {
         for ri in 0..10usize {
             let (d3, n3, _) = b.regs();
             let before3 = b.a.offset();
-            let r3 = b.a.fcvt_v(enc.FCVTROUND_ALL[ri], arr, vr(d3), vr(n3));
+            let r3 = b.a.fcvt_v(inst.FCVTROUND_ALL[ri], arr, vr(d3), vr(n3));
             b.check(fp, before3, r3);
         }
         let narrow_ok = match arr {
@@ -1600,7 +1601,7 @@ test fn non_temporal_pairs() {
     let units = [4i64, 8i64, 16i64];
     let mut b = Batch.new();
     for vi in 0..3usize {
-        let vs = enc.VECSIZE_ALL[vi];
+        let vs = inst.VECSIZE_ALL[vi];
         let unit = units[vi];
         let offs = [0i64, unit, 63 * unit, -64 * unit, 64 * unit, -65 * unit, unit + 1];
         for oi in 0..7usize {
@@ -1635,7 +1636,7 @@ test fn prefetch() {
             for si in 0..2usize {
                 let op = enc.Prefetch.{ kind: enc.PREFKIND_ALL[ki], level: enc.PREFLEVEL_ALL[li], stream: si == 1 };
                 let before = b.a.offset();
-                let r = b.a.prfm(op, enc.Addr.Off(xreg(1), 0));
+                let r = b.a.prfm(op, inst.Addr.Off(xreg(1), 0));
                 b.check(true, before, r);
             }
         }
@@ -1646,44 +1647,44 @@ test fn prefetch() {
     let want_offs = [0xf980_0420u32, 0xf9bf_fc20u32, 0xf880_3020u32, 0xf890_0020u32, 0xf88f_f020u32];
     for oi in 0..5usize {
         let before = b.a.offset();
-        let r = b.a.prfm(op, enc.Addr.Off(xreg(1), offs[oi]));
+        let r = b.a.prfm(op, inst.Addr.Off(xreg(1), offs[oi]));
         b.check_word(true, before, r, want_offs[oi]);
     }
     let b_sp = b.a.offset();
-    let r_sp = b.a.prfm(ps, enc.Addr.Off(asm.SP, 16));
+    let r_sp = b.a.prfm(ps, inst.Addr.Off(asm.SP, 16));
     b.check_word(true, b_sp, r_sp, 0xf980_0bf5u32);
     let be1 = b.a.offset();
-    let re1 = b.a.prfm(op, enc.Addr.Off(xreg(1), 32768));
+    let re1 = b.a.prfm(op, inst.Addr.Off(xreg(1), 32768));
     b.check(false, be1, re1);
     let be2 = b.a.offset();
-    let re2 = b.a.prfm(op, enc.Addr.Off(xreg(1), -257));
+    let re2 = b.a.prfm(op, inst.Addr.Off(xreg(1), -257));
     b.check(false, be2, re2);
     let be3 = b.a.offset();
-    let re3 = b.a.prfm(op, enc.Addr.Pre(xreg(1), 8));
+    let re3 = b.a.prfm(op, inst.Addr.Pre(xreg(1), 8));
     b.check(false, be3, re3);
     let be4 = b.a.offset();
-    let re4 = b.a.prfm(op, enc.Addr.Post(xreg(1), 8));
+    let re4 = b.a.prfm(op, inst.Addr.Post(xreg(1), 8));
     b.check(false, be4, re4);
     let be5 = b.a.offset();
-    let re5 = b.a.prfm(op, enc.Addr.Off(asm.ZR, 0));
+    let re5 = b.a.prfm(op, inst.Addr.Off(asm.ZR, 0));
     b.check(false, be5, re5);
     let be6 = b.a.offset();
-    let re6 = b.a.prfm(op, enc.Addr.Idx.{ base: xreg(1), index: asm.SP, ext: enc.IdxExt.Lsl, scaled: false });
+    let re6 = b.a.prfm(op, inst.Addr.Idx.{ base: xreg(1), index: asm.SP, ext: inst.IdxExt.Lsl, scaled: false });
     b.check(false, be6, re6);
     let bi1 = b.a.offset();
-    let ri1 = b.a.prfm(op, enc.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: enc.IdxExt.Lsl, scaled: false });
+    let ri1 = b.a.prfm(op, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Lsl, scaled: false });
     b.check_word(true, bi1, ri1, 0xf8a2_6820u32);
     let bi2 = b.a.offset();
-    let ri2 = b.a.prfm(op, enc.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: enc.IdxExt.Lsl, scaled: true });
+    let ri2 = b.a.prfm(op, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Lsl, scaled: true });
     b.check_word(true, bi2, ri2, 0xf8a2_7820u32);
     let bi3 = b.a.offset();
-    let ri3 = b.a.prfm(ps, enc.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: enc.IdxExt.Uxtw, scaled: false });
+    let ri3 = b.a.prfm(ps, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Uxtw, scaled: false });
     b.check_word(true, bi3, ri3, 0xf8a2_4835u32);
     let bi4 = b.a.offset();
-    let ri4 = b.a.prfm(ps, enc.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: enc.IdxExt.Sxtw, scaled: true });
+    let ri4 = b.a.prfm(ps, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Sxtw, scaled: true });
     b.check_word(true, bi4, ri4, 0xf8a2_d835u32);
     let bi5 = b.a.offset();
-    let ri5 = b.a.prfm(op, enc.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: enc.IdxExt.Sxtx, scaled: false });
+    let ri5 = b.a.prfm(op, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Sxtx, scaled: false });
     b.check_word(true, bi5, ri5, 0xf8a2_e820u32);
     debug.assert(b.ok_n == 29 && b.err_n == 6, "prefetch counts");
 }
@@ -1710,7 +1711,7 @@ test fn rejected_forms_write_nothing() {
     debug.assert(enc_err_is(a.vfcmp_zero(enc.CmpZ.Eq, enc.Arr.B8, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "vfcmp_zero 8b");
     debug.assert(enc_err_is(a.scvtf_v(enc.Arr.H8, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "scvtf_v 8h");
     debug.assert(enc_err_is(a.ucvtf_v(enc.Arr.B16, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "ucvtf_v 16b");
-    debug.assert(enc_err_is(a.fcvt_v(enc.FcvtRound.Zs, enc.Arr.H4, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "fcvt_v 4h");
+    debug.assert(enc_err_is(a.fcvt_v(inst.FcvtRound.Zs, enc.Arr.H4, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "fcvt_v 4h");
     debug.assert(enc_err_is(a.fcvtl(enc.Arr.D2, v0, v1), "invalid operands: fcvtl/fcvtn narrow side is 4h, 8h, 2s or 4s"), "fcvtl 2d");
     debug.assert(enc_err_is(a.fcvtn(enc.Arr.B16, v0, v1), "invalid operands: fcvtl/fcvtn narrow side is 4h, 8h, 2s or 4s"), "fcvtn 16b");
     debug.assert(enc_err_is(a.vwiden(enc.Sign.Signed, enc.Arr.D2, v0, v1), "invalid operands: widening needs 8-, 16- or 32-bit source lanes"), "vwiden 2d");
@@ -1738,10 +1739,10 @@ test fn rejected_forms_write_nothing() {
     debug.assert(enc_err_is(a.ld1(enc.Arr.B16, v0, 0, enc.VecAddr.Base(x1)), "immediate 0 not encodable in 2 bits"), "ld1 n=0");
     debug.assert(enc_err_is(a.st1(enc.Arr.B16, v0, 1, enc.VecAddr.PostReg.{ base: x1, index: asm.SP }), "invalid operands: needs x0..x30"), "st1 sp index");
     debug.assert(enc_err_is(a.ld1r(enc.Arr.B16, v0, enc.VecAddr.Base(asm.ZR)), "invalid operands: xzr is not allowed here (register 31 is sp)"), "ld1r zr base");
-    debug.assert(enc_err_is(a.ldnp_fp(enc.VecSize.Q, v0, v1, x1, 8), "immediate 8 not encodable in 7 bits"), "ldnp_fp align");
-    debug.assert(enc_err_is(a.ldnp_fp(enc.VecSize.Q, v0, v0, x1, 0), "invalid operands: ldp with the same register twice"), "ldnp_fp same reg");
-    debug.assert(enc_err_is(a.stnp_fp(enc.VecSize.S, v0, v1, asm.ZR, 0), "invalid operands: xzr is not allowed here (register 31 is sp)"), "stnp_fp zr base");
-    debug.assert(enc_err_is(a.prfm(enc.Prefetch.{ kind: enc.PrefKind.Pld, level: enc.PrefLevel.L1, stream: false }, enc.Addr.Pre(x1, 8)), "invalid operands: prfm has no writeback form"), "prfm pre");
-    debug.assert(enc_err_is(a.prfm(enc.Prefetch.{ kind: enc.PrefKind.Pld, level: enc.PrefLevel.L1, stream: false }, enc.Addr.Off(x1, 32768)), "immediate 32768 not encodable in 12 bits"), "prfm off");
+    debug.assert(enc_err_is(a.ldnp_fp(inst.VecSize.Q, v0, v1, x1, 8), "immediate 8 not encodable in 7 bits"), "ldnp_fp align");
+    debug.assert(enc_err_is(a.ldnp_fp(inst.VecSize.Q, v0, v0, x1, 0), "invalid operands: ldp with the same register twice"), "ldnp_fp same reg");
+    debug.assert(enc_err_is(a.stnp_fp(inst.VecSize.S, v0, v1, asm.ZR, 0), "invalid operands: xzr is not allowed here (register 31 is sp)"), "stnp_fp zr base");
+    debug.assert(enc_err_is(a.prfm(enc.Prefetch.{ kind: enc.PrefKind.Pld, level: enc.PrefLevel.L1, stream: false }, inst.Addr.Pre(x1, 8)), "invalid operands: prfm has no writeback form"), "prfm pre");
+    debug.assert(enc_err_is(a.prfm(enc.Prefetch.{ kind: enc.PrefKind.Pld, level: enc.PrefLevel.L1, stream: false }, inst.Addr.Off(x1, 32768)), "immediate 32768 not encodable in 12 bits"), "prfm off");
     debug.assert(a.offset() == 0 && a.relocs().len() == 0 && a.features() == 0, "rejected encodings emit zero bytes, relocs, and features");
 }

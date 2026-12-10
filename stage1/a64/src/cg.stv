@@ -1316,7 +1316,7 @@ impl Cg {
                 }
                 return self.st(sz, s15(), base, off);
             }
-            abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, align: _ } => {
+            abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, al: _ } => {
                 let is_fat = match t {
                     abi.Ty.Fat => true,
                     _ => false,
@@ -1376,7 +1376,7 @@ impl Cg {
                 }
                 return Result.Ok(());
             }
-            abi.Ty.Fat | abi.Ty.Mem.{ size: _, align: _ } => {
+            abi.Ty.Fat | abi.Ty.Mem.{ size: _, al: _ } => {
                 return self.memcpy(SP, self.home(v), base, off, t.size());
             }
             abi.Ty.Vec(vt) => {

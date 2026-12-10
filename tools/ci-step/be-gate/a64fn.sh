@@ -3,7 +3,7 @@
 # release (`opt`) mode (and any tracked texts under tools/ci-step/be-gate/a64fn-texts/*.ir), fn
 # by fn, against stage0's per-fn output (`fns_dump` vs `betool fns`).
 #
-# Uses AArch64-specific `ops-a64-*.txt` token lists so unported scalar/SIMD/intrinsic tokens
+# Uses AArch64-specific `a64-ops-*.txt` token lists so unported scalar/SIMD/intrinsic tokens
 # landed on x86-64 do not trigger premature comparison of AArch64 functions that still wait on
 # those lowerings.
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
@@ -14,10 +14,10 @@ rm -rf "$a64fn_dir"
 mkdir -p "$a64fn_dir/set"
 
 a64fn_landed() {
-  cat "$ROOT"/tools/ci-step/be-gate/ops-a64-*.txt 2>/dev/null | grep -v -e '^#' -e '^$' -e '^floor ' | sort -u
+  cat "$ROOT"/tools/ci-step/be-gate/a64-ops-*.txt 2>/dev/null | grep -v -e '^#' -e '^$' -e '^floor ' | sort -u
 }
 a64fn_floor_fn() {
-  cat "$ROOT"/tools/ci-step/be-gate/ops-a64-*.txt 2>/dev/null | awk '$1 == "floor" && $2 + 0 > m { m = $2 + 0 } END { print m + 0 }'
+  cat "$ROOT"/tools/ci-step/be-gate/a64-ops-*.txt 2>/dev/null | awk '$1 == "floor" && $2 + 0 > m { m = $2 + 0 } END { print m + 0 }'
 }
 
 { echo '#'; a64fn_landed; } > "$a64fn_dir/landed.txt"

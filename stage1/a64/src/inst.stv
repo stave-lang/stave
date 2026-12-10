@@ -138,7 +138,17 @@ impl VecSize {
             VecSize.Q => 4u32,
         };
     }
+
+    pub fn pair_class(self) -> u32 {
+        return match self {
+            VecSize.S => 0u32,
+            VecSize.D => 1u32,
+            VecSize.Q => 2u32,
+        };
+    }
 }
+
+pub const VECSIZE_ALL: [VecSize; 3] = [VecSize.S, VecSize.D, VecSize.Q];
 
 // Extension of a register-offset index.
 pub enum IdxExt {
@@ -149,6 +159,8 @@ pub enum IdxExt {
 }
 
 impl Copy for IdxExt {}
+
+pub const IDXEXT_ALL: [IdxExt; 4] = [IdxExt.Lsl, IdxExt.Uxtw, IdxExt.Sxtw, IdxExt.Sxtx];
 
 impl IdxExt {
     pub fn option(self) -> u32 {
@@ -264,6 +276,8 @@ pub enum FcvtRound {
 }
 
 impl Copy for FcvtRound {}
+
+pub const FCVTROUND_ALL: [FcvtRound; 10] = [FcvtRound.Ns, FcvtRound.Nu, FcvtRound.As, FcvtRound.Au, FcvtRound.Ps, FcvtRound.Pu, FcvtRound.Ms, FcvtRound.Mu, FcvtRound.Zs, FcvtRound.Zu];
 
 impl FcvtRound {
     pub fn bits(self) -> (u32, u32) {

@@ -7,6 +7,7 @@
 // Widening and narrowing forms take the arrangement of the narrow side: the `2` variants
 // (`sxtl2`, `xtn2`, `smull2`, ...) are the 128-bit narrow arrangements `16b`, `8h`, `4s`.
 import asm;
+import inst;
 
 const B: u8 = 1;
 const H: u8 = 2;
@@ -593,94 +594,6 @@ impl Prefetch {
     }
 }
 
-// FP -> integer conversion rounding and signedness (`fcvt{n,a,p,m,z}{s,u}`).
-pub enum FcvtRound {
-    Ns,
-    Nu,
-    As,
-    Au,
-    Ps,
-    Pu,
-    Ms,
-    Mu,
-    Zs,
-    Zu,
-}
-
-impl Copy for FcvtRound {}
-
-pub const FCVTROUND_ALL: [FcvtRound; 10] = [FcvtRound.Ns, FcvtRound.Nu, FcvtRound.As, FcvtRound.Au, FcvtRound.Ps, FcvtRound.Pu, FcvtRound.Ms, FcvtRound.Mu, FcvtRound.Zs, FcvtRound.Zu];
-
-// Access size of an FP/SIMD load/store (`s`, `d`, `q` registers).
-pub enum VecSize {
-    S,
-    D,
-    Q,
-}
-
-impl Copy for VecSize {}
-
-pub const VECSIZE_ALL: [VecSize; 3] = [VecSize.S, VecSize.D, VecSize.Q];
-
-impl VecSize {
-    fn scale(self) -> u32 {
-        return match self {
-            VecSize.S => 2u32,
-            VecSize.D => 3u32,
-            VecSize.Q => 4u32,
-        };
-    }
-
-    fn pair_class(self) -> u32 {
-        return match self {
-            VecSize.S => 0u32,
-            VecSize.D => 1u32,
-            VecSize.Q => 2u32,
-        };
-    }
-}
-
-// Extension of a register-offset index.
-pub enum IdxExt {
-    // 64-bit index (`lsl`).
-    Lsl,
-    // Zero-extended 32-bit index.
-    Uxtw,
-    // Sign-extended 32-bit index.
-    Sxtw,
-    // 64-bit index (`sxtx`).
-    Sxtx,
-}
-
-impl Copy for IdxExt {}
-
-pub const IDXEXT_ALL: [IdxExt; 4] = [IdxExt.Lsl, IdxExt.Uxtw, IdxExt.Sxtw, IdxExt.Sxtx];
-
-impl IdxExt {
-    fn option(self) -> u32 {
-        return match self {
-            IdxExt.Uxtw => 2u32,
-            IdxExt.Lsl => 3u32,
-            IdxExt.Sxtw => 6u32,
-            IdxExt.Sxtx => 7u32,
-        };
-    }
-}
-
-// A load/store address.
-pub enum Addr {
-    // `[base, #off]`: scaled unsigned 12-bit offset when aligned, else unscaled signed 9-bit.
-    Off(asm.Reg, i64),
-    // `[base, #off]!`.
-    Pre(asm.Reg, i64),
-    // `[base], #off`.
-    Post(asm.Reg, i64),
-    // `[base, index{, ext #scale}]`; `scaled` shifts the index by the access size.
-    Idx { base: asm.Reg, index: asm.Reg, ext: IdxExt, scaled: bool },
-}
-
-impl Copy for Addr {}
-
 fn enc_zr(r: asm.Reg) -> Result<u32, asm.EncError> {
     if r.is_sp() { return Result.Err(asm.EncError.Invalid("sp is not allowed here (register 31 is xzr)")); }
     return Result.Ok(r.num() as u32);
@@ -736,13 +649,13 @@ fn vec_addr(base_word: u32, addr: VecAddr) -> Result<u32, asm.EncError> {
     };
 }
 
-fn prfm_word(op: Prefetch, addr: Addr) -> Result<u32, asm.EncError> {
+fn prfm_word(op: Prefetch, addr: inst.Addr) -> Result<u32, asm.EncError> {
     let base = 0xf880_0000u32 | op.code();
     match addr {
-        Addr.Pre(_, _) | Addr.Post(_, _) => {
+        inst.Addr.Pre(_, _) | inst.Addr.Post(_, _) => {
             return Result.Err(asm.EncError.Invalid("prfm has no writeback form"));
         }
-        Addr.Off(rn, off) => {
+        inst.Addr.Off(rn, off) => {
             let n = enc_sp(rn)?;
             if off >= 0 && (off % 8) == 0 && (off / 8) < 4096 {
                 return Result.Ok(base | (1u32 << 24) | (((off / 8) as% u32) << 10) | (n << 5));
@@ -752,7 +665,7 @@ fn prfm_word(op: Prefetch, addr: Addr) -> Result<u32, asm.EncError> {
             }
             return Result.Err(asm.EncError.ImmRange.{ imm: off, bits: 12 });
         }
-        Addr.Idx.{ base: rn, index, ext, scaled } => {
+        inst.Addr.Idx.{ base: rn, index, ext, scaled } => {
             let n = enc_sp(rn)?;
             let m = enc_zr(index)?;
             let sc: u32 = if scaled then 1 else 0;
@@ -761,7 +674,7 @@ fn prfm_word(op: Prefetch, addr: Addr) -> Result<u32, asm.EncError> {
     }
 }
 
-fn nt_pair_word(load: bool, vs: VecSize, vt1: asm.VReg, vt2: asm.VReg, base: asm.Reg, off: i64) -> Result<u32, asm.EncError> {
+fn nt_pair_word(load: bool, vs: inst.VecSize, vt1: asm.VReg, vt2: asm.VReg, base: asm.Reg, off: i64) -> Result<u32, asm.EncError> {
     let n = enc_sp(base)?;
     let unit: i64 = 1i64 << (vs.scale() as i64);
     if (off % unit) != 0 {
@@ -910,18 +823,18 @@ impl asm.Asm {
     }
 
     // `fcvt{n,a,p,m,z}{s,u} vd.T, vn.T` (float lanes to integer lanes, saturating).
-    pub fn fcvt_v(&mut self, rnd: FcvtRound, arr: Arr, vd: asm.VReg, vn: asm.VReg) -> Result<(), asm.EncError> {
+    pub fn fcvt_v(&mut self, rnd: inst.FcvtRound, arr: Arr, vd: asm.VReg, vn: asm.VReg) -> Result<(), asm.EncError> {
         let (u, a, opcode) = match rnd {
-            FcvtRound.Ns => (0u32, 0u32, 0x1au32),
-            FcvtRound.Nu => (1u32, 0u32, 0x1au32),
-            FcvtRound.Ms => (0u32, 0u32, 0x1bu32),
-            FcvtRound.Mu => (1u32, 0u32, 0x1bu32),
-            FcvtRound.As => (0u32, 0u32, 0x1cu32),
-            FcvtRound.Au => (1u32, 0u32, 0x1cu32),
-            FcvtRound.Ps => (0u32, 1u32, 0x1au32),
-            FcvtRound.Pu => (1u32, 1u32, 0x1au32),
-            FcvtRound.Zs => (0u32, 1u32, 0x1bu32),
-            FcvtRound.Zu => (1u32, 1u32, 0x1bu32),
+            inst.FcvtRound.Ns => (0u32, 0u32, 0x1au32),
+            inst.FcvtRound.Nu => (1u32, 0u32, 0x1au32),
+            inst.FcvtRound.Ms => (0u32, 0u32, 0x1bu32),
+            inst.FcvtRound.Mu => (1u32, 0u32, 0x1bu32),
+            inst.FcvtRound.As => (0u32, 0u32, 0x1cu32),
+            inst.FcvtRound.Au => (1u32, 0u32, 0x1cu32),
+            inst.FcvtRound.Ps => (0u32, 1u32, 0x1au32),
+            inst.FcvtRound.Pu => (1u32, 1u32, 0x1au32),
+            inst.FcvtRound.Zs => (0u32, 1u32, 0x1bu32),
+            inst.FcvtRound.Zu => (1u32, 1u32, 0x1bu32),
         };
         return self.simd_fp_misc(u, a, opcode, arr, vd, vn);
     }
@@ -1227,23 +1140,23 @@ impl asm.Asm {
         return self.simd_emit(enc);
     }
 
-    fn simd_nt_pair(&mut self, load: bool, vs: VecSize, vt1: asm.VReg, vt2: asm.VReg, base: asm.Reg, off: i64) -> Result<(), asm.EncError> {
+    fn simd_nt_pair(&mut self, load: bool, vs: inst.VecSize, vt1: asm.VReg, vt2: asm.VReg, base: asm.Reg, off: i64) -> Result<(), asm.EncError> {
         let w = nt_pair_word(load, vs, vt1, vt2, base, off)?;
         return self.simd_emit(w);
     }
 
     // `ldnp st1/dt1/qt1, ..., [base, #off]` (non-temporal pair).
-    pub fn ldnp_fp(&mut self, vs: VecSize, vt1: asm.VReg, vt2: asm.VReg, base: asm.Reg, off: i64) -> Result<(), asm.EncError> {
+    pub fn ldnp_fp(&mut self, vs: inst.VecSize, vt1: asm.VReg, vt2: asm.VReg, base: asm.Reg, off: i64) -> Result<(), asm.EncError> {
         return self.simd_nt_pair(true, vs, vt1, vt2, base, off);
     }
 
     // `stnp st1/dt1/qt1, ..., [base, #off]`.
-    pub fn stnp_fp(&mut self, vs: VecSize, vt1: asm.VReg, vt2: asm.VReg, base: asm.Reg, off: i64) -> Result<(), asm.EncError> {
+    pub fn stnp_fp(&mut self, vs: inst.VecSize, vt1: asm.VReg, vt2: asm.VReg, base: asm.Reg, off: i64) -> Result<(), asm.EncError> {
         return self.simd_nt_pair(false, vs, vt1, vt2, base, off);
     }
 
     // `prfm op, addr`: `[base, #off]` (scaled by 8, or unscaled `prfum`) or `[base, index{, ext}]`.
-    pub fn prfm(&mut self, op: Prefetch, addr: Addr) -> Result<(), asm.EncError> {
+    pub fn prfm(&mut self, op: Prefetch, addr: inst.Addr) -> Result<(), asm.EncError> {
         let w = prfm_word(op, addr)?;
         return self.simd_emit(w);
     }
