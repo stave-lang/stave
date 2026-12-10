@@ -1348,9 +1348,9 @@ fn emit_bitcast(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let res = g.ins_res(i);
     let to = vec_ty(g.vty(res))?;
     let a0 = g.arg(args, 0u32)?;
-    let from = otype_vec(g, a0)?;
-    if from.size != to.size { return Result.Err(cg.bad("bitcast size mismatch")); }
-    let va = g.use_vec(a0, from)?;
+    let src_vt = otype_vec(g, a0)?;
+    if src_vt.size != to.size { return Result.Err(cg.bad("bitcast size mismatch")); }
+    let va = g.use_vec(a0, src_vt)?;
     let rd = g.dst_vec(res)?;
     g.vec_move(rd, va, to)?;
     return finish_res(g, res, rd, to);
@@ -1385,13 +1385,13 @@ fn emit_join(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let to = vec_ty(g.vty(res))?;
     if to.size < 4 { return Result.Err(cg.bad("join result too narrow")); }
     let a0 = g.arg(args, 0u32)?;
-    let from = otype_vec(g, a0)?;
-    let va = g.use_vec(a0, from)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, from)?;
+    let src_vt = otype_vec(g, a0)?;
+    let va = g.use_vec(a0, src_vt)?;
+    let vb = g.use_vec(g.arg(args, 1u32)?, src_vt)?;
     let rd = reserve_dst(g, res)?;
     let t = non_alias1(g, rd, vb)?;
-    g.vec_move(t, va, from)?;
-    let elem_lane = cg.enc_lane(abi.lane_of(from.size as u32));
+    g.vec_move(t, va, src_vt)?;
+    let elem_lane = cg.enc_lane(abi.lane_of(src_vt.size as u32));
     cg.ck(g.a.ins_elem(elem_lane, t, 1u32, vb, 0u32))?;
     return finish_res(g, res, t, to);
 }
@@ -1402,10 +1402,10 @@ fn emit_widen(g: &mut cg.Cg, hi: bool, i: u32) -> Result<(), cg.Fault> {
     let res = g.ins_res(i);
     let to = vec_ty(g.vty(res))?;
     let a0 = g.arg(args, 0u32)?;
-    let from = otype_vec(g, a0)?;
-    let va = g.use_vec(a0, from)?;
+    let src_vt = otype_vec(g, a0)?;
+    let va = g.use_vec(a0, src_vt)?;
     let rd = reserve_dst(g, res)?;
-    let is_bf16 = match from.float_fmt() {
+    let is_bf16 = match src_vt.float_fmt() {
         Option.Some(fmt) => fmt == vtypes.BF16,
         Option.None => false,
     };
@@ -1425,21 +1425,21 @@ fn emit_widen(g: &mut cg.Cg, hi: bool, i: u32) -> Result<(), cg.Fault> {
         return finish_res(g, res, t, to);
     }
     let mut src = va;
-    let mut src_arr = half_arr(from.lane);
+    let mut src_arr = half_arr(src_vt.lane);
     let m = g.tmp_mark();
     if hi {
-        if from.size == 16 {
-            src_arr = full_arr(from.lane);
+        if src_vt.size == 16 {
+            src_arr = full_arr(src_vt.lane);
         } else {
             let tv = g.tmp_f()?;
-            cg.ck(g.a.vext(enc.Arr.B8, tv, va, va, (from.size / 2u8) as u32))?;
+            cg.ck(g.a.vext(enc.Arr.B8, tv, va, va, (src_vt.size / 2u8) as u32))?;
             src = tv;
         }
     }
-    if from.is_float() {
+    if src_vt.is_float() {
         cg.ck(g.a.fcvtl(src_arr, rd, src))?;
     } else {
-        cg.ck(g.a.vwiden(sign_of(from.signed()), src_arr, rd, src))?;
+        cg.ck(g.a.vwiden(sign_of(src_vt.signed()), src_arr, rd, src))?;
     }
     g.tmp_reset(m);
     return finish_res(g, res, rd, to);
@@ -1452,13 +1452,13 @@ fn emit_narrow(g: &mut cg.Cg, sat: bool, i: u32) -> Result<(), cg.Fault> {
     let to = vec_ty(g.vty(res))?;
     if to.is_float() || is_mask(to) { return Result.Err(cg.bad("narrow requires integer lanes")); }
     let a0 = g.arg(args, 0u32)?;
-    let from = otype_vec(g, a0)?;
-    let va = g.use_vec(a0, from)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, from)?;
+    let src_vt = otype_vec(g, a0)?;
+    let va = g.use_vec(a0, src_vt)?;
+    let vb = g.use_vec(g.arg(args, 1u32)?, src_vt)?;
     let nar = if !sat then enc.Narrow.Xtn
-        else if from.signed() && to.signed() then enc.Narrow.Sqxtn
-        else if !from.signed() && !to.signed() then enc.Narrow.Uqxtn
-        else if from.signed() && !to.signed() then enc.Narrow.Sqxtun
+        else if src_vt.signed() && to.signed() then enc.Narrow.Sqxtn
+        else if !src_vt.signed() && !to.signed() then enc.Narrow.Uqxtn
+        else if src_vt.signed() && !to.signed() then enc.Narrow.Sqxtun
         else enc.Narrow.Uqxtn;
     let tv = g.tmp_f()?;
     let m = g.tmp_mark();
@@ -1467,12 +1467,12 @@ fn emit_narrow(g: &mut cg.Cg, sat: bool, i: u32) -> Result<(), cg.Fault> {
         cg.ck(g.a.vnarrow(nar, full_arr(to.lane), tv, vb))?;
     } else {
         let cat = g.tmp_f()?;
-        g.vec_move(cat, va, from)?;
-        cg.ck(g.a.ins_elem(cg.enc_lane(abi.lane_of(from.size as u32)), cat, 1u32, vb, 0u32))?;
+        g.vec_move(cat, va, src_vt)?;
+        cg.ck(g.a.ins_elem(cg.enc_lane(abi.lane_of(src_vt.size as u32)), cat, 1u32, vb, 0u32))?;
         cg.ck(g.a.vnarrow(nar, half_arr(to.lane), tv, cat))?;
     }
     g.tmp_reset(m);
-    if sat && !from.signed() && to.signed() {
+    if sat && !src_vt.signed() && to.signed() {
         let m2 = g.tmp_mark();
         let vmax = g.tmp_f()?;
         let max_s = (1u64 << ((abi.lane_bits(to.lane) - 1u32) as u64)) - 1u64;
@@ -1488,11 +1488,11 @@ fn emit_permute(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let res = g.ins_res(i);
     let to = vec_ty(g.vty(res))?;
     let a0 = g.arg(args, 0u32)?;
-    let from = otype_vec(g, a0)?;
+    let src_vt = otype_vec(g, a0)?;
     let n = to.lanes();
     if args.n != n + 1u32 { return Result.Err(cg.bad("permute arity")); }
-    let w = from.lane_bytes();
-    let flanes = from.lanes() as u64;
+    let w = src_vt.lane_bytes();
+    let flanes = src_vt.lanes() as u64;
     let mut idx: [u8; 16] = [0xffu8; 16];
     for j in 0u32..n {
         let ko = g.arg(args, j + 1u32)?;
@@ -1514,7 +1514,7 @@ fn emit_permute(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         lo = lo | ((idx[b as usize] as u64) << ((b * 8u32) as u64));
         hi = hi | ((idx[(b + 8u32) as usize] as u64) << ((b * 8u32) as u64));
     }
-    let va = g.use_vec(a0, from)?;
+    let va = g.use_vec(a0, src_vt)?;
     let rd = reserve_dst(g, res)?;
     let t = non_alias1(g, rd, va)?;
     let m = g.tmp_mark();
@@ -1894,11 +1894,11 @@ fn emit_scatter(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
 
 // ---- mask operations ----
 
-fn mask_rewiden_core(g: &mut cg.Cg, from: abi.VTy, to: abi.VTy, va: asm.VReg, rd: asm.VReg) -> Result<(), cg.Fault> {
-    if from.lane == to.lane { return g.vec_move(rd, va, to); }
-    let mut cur_lane = from.lane;
+fn mask_rewiden_core(g: &mut cg.Cg, src_vt: abi.VTy, to: abi.VTy, va: asm.VReg, rd: asm.VReg) -> Result<(), cg.Fault> {
+    if src_vt.lane == to.lane { return g.vec_move(rd, va, to); }
+    let mut cur_lane = src_vt.lane;
     let mut src = va;
-    if to.lane > from.lane {
+    if to.lane > src_vt.lane {
         while cur_lane < to.lane {
             cg.ck(g.a.vwiden(enc.Sign.Signed, half_arr(cur_lane), rd, src))?;
             src = rd;
@@ -1973,10 +1973,10 @@ fn emit_mask_op(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
         if args.n != 1u32 { return Result.Err(cg.bad("mask.rewiden arity")); }
         let to = vec_ty(g.vty(res))?;
         let a0 = g.arg(args, 0u32)?;
-        let from = otype_vec(g, a0)?;
-        let va = g.use_vec(a0, from)?;
+        let src_vt = otype_vec(g, a0)?;
+        let va = g.use_vec(a0, src_vt)?;
         let rd = g.dst_vec(res)?;
-        mask_rewiden_core(g, from, to, va, rd)?;
+        mask_rewiden_core(g, src_vt, to, va, rd)?;
         return finish_res(g, res, rd, to);
     }
     if op == tk.IR_T_MASK_DOT_FIRST_N {
@@ -2036,16 +2036,16 @@ fn emit_mask_op(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     // `mask.to_bits`: narrow mask lanes to bytes, weight each lane with 1<<j, sum into u8/u16.
     if args.n != 1u32 { return Result.Err(cg.bad("mask.to_bits arity")); }
     let a0 = g.arg(args, 0u32)?;
-    let from = otype_vec(g, a0)?;
-    let va = g.use_vec(a0, from)?;
+    let src_vt = otype_vec(g, a0)?;
+    let va = g.use_vec(a0, src_vt)?;
     let rd = g.def_g(res)?;
-    let n = from.lanes();
+    let n = src_vt.lanes();
     let m = g.tmp_mark();
     let tb = g.tmp_f()?;
     let tw = g.tmp_f()?;
     let rw = g.tmp_g()?;
     let byte_mvt = abi.VTy.{ size: (if n == 16u32 then 16u8 else if n >= 8u32 then 8u8 else n as% u8), lane: abi.LANE_B, kind: abi.LaneKind.Mask };
-    mask_rewiden_core(g, from, byte_mvt, va, tb)?;
+    mask_rewiden_core(g, src_vt, byte_mvt, va, tb)?;
     if n == 16u32 {
         cg.ck(g.a.mov_imm(cg.X, rw, BIT_WEIGHTS_64))?;
         cg.ck(g.a.dup_gpr(enc.Arr.D2, tw, rw))?;
@@ -2448,20 +2448,20 @@ fn load_float_lane(g: &mut cg.Cg, va: asm.VReg, k: u32, fmt: u32, vd: asm.VReg) 
     return Result.Ok(vtypes.F32);
 }
 
-fn cast_scalar_lane(g: &mut cg.Cg, kind: u8, from: abi.VTy, to: abi.VTy, va: asm.VReg, rd: asm.VReg, k: u32, fail: asm.Label) -> Result<(), cg.Fault> {
+fn cast_scalar_lane(g: &mut cg.Cg, kind: u8, src_vt: abi.VTy, to: abi.VTy, va: asm.VReg, rd: asm.VReg, k: u32, fail: asm.Label) -> Result<(), cg.Fault> {
     let m = g.tmp_mark();
     let is_try = kind == vtypes.C_TRY;
-    if !from.is_float() && !to.is_float() {
+    if !src_vt.is_float() && !to.is_float() {
         let rx = g.tmp_g()?;
-        ext_gpr(g, rx, va, k, from.lane, from.signed())?;
-        cast_lane_int_to_int(g, kind, abi.lane_bits(from.lane) as% u8, from.signed(), abi.lane_bits(to.lane) as% u8, to.signed(), rx, fail)?;
+        ext_gpr(g, rx, va, k, src_vt.lane, src_vt.signed())?;
+        cast_lane_int_to_int(g, kind, abi.lane_bits(src_vt.lane) as% u8, src_vt.signed(), abi.lane_bits(to.lane) as% u8, to.signed(), rx, fail)?;
         cg.ck(g.a.ins_gpr(lane_of(to), rd, k, rx))?;
         g.tmp_reset(m);
         return Result.Ok(());
     }
-    if from.is_float() && !to.is_float() {
+    if src_vt.is_float() && !to.is_float() {
         let vf = g.tmp_f()?;
-        let fmt = match from.float_fmt() {
+        let fmt = match src_vt.float_fmt() {
             Option.Some(f) => f,
             Option.None => vtypes.F32,
         };
@@ -2479,10 +2479,10 @@ fn cast_scalar_lane(g: &mut cg.Cg, kind: u8, from: abi.VTy, to: abi.VTy, va: asm
         g.tmp_reset(m);
         return Result.Ok(());
     }
-    if !from.is_float() && to.is_float() {
+    if !src_vt.is_float() && to.is_float() {
         let rx = g.tmp_g()?;
-        let ssigned = from.signed();
-        ext_gpr(g, rx, va, k, from.lane, ssigned)?;
+        let ssigned = src_vt.signed();
+        ext_gpr(g, rx, va, k, src_vt.lane, ssigned)?;
         let tfmt = match to.float_fmt() {
             Option.Some(f) => f,
             Option.None => vtypes.F32,
@@ -2538,7 +2538,7 @@ fn cast_scalar_lane(g: &mut cg.Cg, kind: u8, from: abi.VTy, to: abi.VTy, va: asm
     }
 
     // Float -> Float scalar lane conversion.
-    let sfmt = match from.float_fmt() {
+    let sfmt = match src_vt.float_fmt() {
         Option.Some(f) => f,
         Option.None => vtypes.F32,
     };
@@ -2548,7 +2548,7 @@ fn cast_scalar_lane(g: &mut cg.Cg, kind: u8, from: abi.VTy, to: abi.VTy, va: asm
     };
     if sfmt == tfmt {
         let rg = g.tmp_g()?;
-        cg.ck(g.a.umov(lane_of(from), rg, va, k))?;
+        cg.ck(g.a.umov(lane_of(src_vt), rg, va, k))?;
         cg.ck(g.a.ins_gpr(lane_of(to), rd, k, rg))?;
         g.tmp_reset(m);
         return Result.Ok(());
@@ -2599,45 +2599,45 @@ fn cast_scalar_lane(g: &mut cg.Cg, kind: u8, from: abi.VTy, to: abi.VTy, va: asm
     return Result.Ok(());
 }
 
-fn try_fast_vec_cast(g: &mut cg.Cg, kind: u8, from: abi.VTy, to: abi.VTy, va: asm.VReg, rd: asm.VReg) -> Result<bool, cg.Fault> {
+fn try_fast_vec_cast(g: &mut cg.Cg, kind: u8, src_vt: abi.VTy, to: abi.VTy, va: asm.VReg, rd: asm.VReg) -> Result<bool, cg.Fault> {
     if kind == vtypes.C_TRY { return Result.Ok(false); }
-    if from.eq(to) {
+    if src_vt.eq(to) {
         g.vec_move(rd, va, to)?;
         return Result.Ok(true);
     }
     // Integer-to-integer NEON fast paths.
-    if !from.is_float() && !to.is_float() {
-        if from.lane == to.lane && (kind == vtypes.C_WRAP || (kind == vtypes.C_EXACT && from.signed() == to.signed())) {
+    if !src_vt.is_float() && !to.is_float() {
+        if src_vt.lane == to.lane && (kind == vtypes.C_WRAP || (kind == vtypes.C_EXACT && src_vt.signed() == to.signed())) {
             g.vec_move(rd, va, to)?;
             return Result.Ok(true);
         }
-        if to.lane == from.lane + 1u8 && (kind == vtypes.C_WRAP || kind == vtypes.C_SAT || (kind == vtypes.C_EXACT && (from.signed() == to.signed() || !from.signed()))) {
-            if kind == vtypes.C_SAT && from.signed() && !to.signed() {
+        if to.lane == src_vt.lane + 1u8 && (kind == vtypes.C_WRAP || kind == vtypes.C_SAT || (kind == vtypes.C_EXACT && (src_vt.signed() == to.signed() || !src_vt.signed()))) {
+            if kind == vtypes.C_SAT && src_vt.signed() && !to.signed() {
                 let m = g.tmp_mark();
                 let vc = g.tmp_f()?;
-                cg.ck(g.a.vcmp_zero(enc.CmpZ.Lt, arr_of(from), vc, va))?;
-                cg.ck(g.a.vlogic(enc.VLogic.Bic, byte_arr(from), vc, va, vc))?;
-                cg.ck(g.a.vwiden(enc.Sign.Unsigned, half_arr(from.lane), rd, vc))?;
+                cg.ck(g.a.vcmp_zero(enc.CmpZ.Lt, arr_of(src_vt), vc, va))?;
+                cg.ck(g.a.vlogic(enc.VLogic.Bic, byte_arr(src_vt), vc, va, vc))?;
+                cg.ck(g.a.vwiden(enc.Sign.Unsigned, half_arr(src_vt.lane), rd, vc))?;
                 g.tmp_reset(m);
                 return Result.Ok(true);
             }
-            cg.ck(g.a.vwiden(sign_of(from.signed()), half_arr(from.lane), rd, va))?;
+            cg.ck(g.a.vwiden(sign_of(src_vt.signed()), half_arr(src_vt.lane), rd, va))?;
             return Result.Ok(true);
         }
-        if from.lane == to.lane + 1u8 && kind == vtypes.C_WRAP {
+        if src_vt.lane == to.lane + 1u8 && kind == vtypes.C_WRAP {
             cg.ck(g.a.vnarrow(enc.Narrow.Xtn, half_arr(to.lane), rd, va))?;
             return Result.Ok(true);
         }
-        if from.lane == to.lane + 1u8 && kind == vtypes.C_SAT && !(from.signed() == false && to.signed() == true) {
-            let nar = if from.signed() && to.signed() then enc.Narrow.Sqxtn
-                else if !from.signed() && !to.signed() then enc.Narrow.Uqxtn
+        if src_vt.lane == to.lane + 1u8 && kind == vtypes.C_SAT && !(src_vt.signed() == false && to.signed() == true) {
+            let nar = if src_vt.signed() && to.signed() then enc.Narrow.Sqxtn
+                else if !src_vt.signed() && !to.signed() then enc.Narrow.Uqxtn
                 else enc.Narrow.Sqxtun;
             cg.ck(g.a.vnarrow(nar, half_arr(to.lane), rd, va))?;
             return Result.Ok(true);
         }
         return Result.Ok(false);
     }
-    let f_fmt = match from.float_fmt() {
+    let f_fmt = match src_vt.float_fmt() {
         Option.Some(f) => f,
         Option.None => 99u32,
     };
@@ -2646,9 +2646,9 @@ fn try_fast_vec_cast(g: &mut cg.Cg, kind: u8, from: abi.VTy, to: abi.VTy, va: as
         Option.None => 99u32,
     };
     // Hardware float widen (`f16 -> f32`, `f32 -> f64`) and narrow (`f32 -> f16`, `f64 -> f32`).
-    if from.is_float() && to.is_float() {
+    if src_vt.is_float() && to.is_float() {
         if (f_fmt == vtypes.F16 && t_fmt == vtypes.F32) || (f_fmt == vtypes.F32 && t_fmt == vtypes.F64) {
-            cg.ck(g.a.fcvtl(half_arr(from.lane), rd, va))?;
+            cg.ck(g.a.fcvtl(half_arr(src_vt.lane), rd, va))?;
             return Result.Ok(true);
         }
         if (f_fmt == vtypes.F32 && t_fmt == vtypes.F16) || (f_fmt == vtypes.F64 && t_fmt == vtypes.F32) {
@@ -2658,11 +2658,11 @@ fn try_fast_vec_cast(g: &mut cg.Cg, kind: u8, from: abi.VTy, to: abi.VTy, va: as
         return Result.Ok(false);
     }
     // Same-lane-width `i32/u32 <-> f32`, `i64/u64 <-> f64`.
-    if !from.is_float() && to.is_float() && from.lane == to.lane && (t_fmt == vtypes.F32 || t_fmt == vtypes.F64) {
-        if from.signed() { cg.ck(g.a.scvtf_v(arr_of(to), rd, va))?; } else { cg.ck(g.a.ucvtf_v(arr_of(to), rd, va))?; }
+    if !src_vt.is_float() && to.is_float() && src_vt.lane == to.lane && (t_fmt == vtypes.F32 || t_fmt == vtypes.F64) {
+        if src_vt.signed() { cg.ck(g.a.scvtf_v(arr_of(to), rd, va))?; } else { cg.ck(g.a.ucvtf_v(arr_of(to), rd, va))?; }
         return Result.Ok(true);
     }
-    if from.is_float() && !to.is_float() && kind == vtypes.C_SAT && from.lane == to.lane && (f_fmt == vtypes.F32 || f_fmt == vtypes.F64) {
+    if src_vt.is_float() && !to.is_float() && kind == vtypes.C_SAT && src_vt.lane == to.lane && (f_fmt == vtypes.F32 || f_fmt == vtypes.F64) {
         let rnd = if to.signed() then inst.FcvtRound.Zs else inst.FcvtRound.Zu;
         cg.ck(g.a.fcvt_v(rnd, arr_of(to), rd, va))?;
         return Result.Ok(true);
@@ -2682,15 +2682,15 @@ pub fn emit_cast(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if args.n != 1u32 { return Result.Err(cg.bad("vector cast arity")); }
     let res = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
-    let from = otype_vec(g, a0)?;
-    if is_mask(from) { return Result.Err(cg.bad("cannot cast mask with vec.cast")); }
-    let va = g.use_vec(a0, from)?;
+    let src_vt = otype_vec(g, a0)?;
+    if is_mask(src_vt) { return Result.Err(cg.bad("cannot cast mask with vec.cast")); }
+    let va = g.use_vec(a0, src_vt)?;
 
     if kind == vtypes.C_TRY {
         let res_ty = g.ins_ty(i);
         let (none_tag, some_tag, pay_off, pay_ty) = opt_shape(g, res_ty)?;
         let to = vec_ty(g.cx.ty(pay_ty))?;
-        if is_mask(to) || from.lanes() != to.lanes() { return Result.Err(cg.bad("vec.cast.try vector mismatch")); }
+        if is_mask(to) || src_vt.lanes() != to.lanes() { return Result.Err(cg.bad("vec.cast.try vector mismatch")); }
         let home = g.home(res);
         zero_opt_home(g, res_ty, home)?;
         let m = g.tmp_mark();
@@ -2698,7 +2698,7 @@ pub fn emit_cast(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         let fail = g.a.new_label();
         let done = g.a.new_label();
         for k in 0u32..to.lanes() {
-            cast_scalar_lane(g, kind, from, to, va, tv, k, fail)?;
+            cast_scalar_lane(g, kind, src_vt, to, va, tv, k, fail)?;
         }
         g.st_bytes(tv, to.size, cg.SP, home + pay_off)?;
         write_opt_tag(g, some_tag, home)?;
@@ -2711,15 +2711,15 @@ pub fn emit_cast(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     }
 
     let to = vec_ty(g.vty(res))?;
-    if is_mask(to) || from.lanes() != to.lanes() { return Result.Err(cg.bad("vec.cast vector mismatch")); }
+    if is_mask(to) || src_vt.lanes() != to.lanes() { return Result.Err(cg.bad("vec.cast vector mismatch")); }
     let rd = reserve_dst(g, res)?;
-    if try_fast_vec_cast(g, kind, from, to, va, rd)? {
+    if try_fast_vec_cast(g, kind, src_vt, to, va, rd)? {
         return finish_res(g, res, rd, to);
     }
     let t = non_alias1(g, rd, va)?;
     let dummy = g.a.new_label();
     for k in 0u32..to.lanes() {
-        cast_scalar_lane(g, kind, from, to, va, t, k, dummy)?;
+        cast_scalar_lane(g, kind, src_vt, to, va, t, k, dummy)?;
     }
     cg.ck(g.a.bind(dummy))?;
     return finish_res(g, res, t, to);
