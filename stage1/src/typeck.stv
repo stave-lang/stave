@@ -175,6 +175,7 @@ impl tc_rows.Typeck {
         self.rc_dfr.clear();
         self.sh_row.clear();
         self.sh_ty.clear();
+        self.arity_bad = false;
         self.pats.truncate(1);
         self.mr_pat.clear();
         self.mr_node.clear();
@@ -254,6 +255,15 @@ impl tc_rows.Typeck {
                 let x = self.resolve_e(v);
                 if x == ERR { self.lit_err.as_mut_slice()[r] = true; }
                 self.nty.as_mut_slice()[r] = if is_lit(x) then UNK else x;
+            }
+        }
+        for x in self.fx_lo..self.fx.rows() {
+            if self.fx.kind.as_slice()[x] == tc_facts.T_BUILTIN {
+                let v = self.fx.val.as_slice()[x];
+                if is_lit(v) {
+                    let rx = self.resolve_e(v);
+                    self.fx.val.as_mut_slice()[x] = if is_lit(rx) then UNK else rx;
+                }
             }
         }
         self.repeat_ends(sg, t, tree, lo, g);
@@ -639,7 +649,17 @@ impl tc_rows.Typeck {
                 if self.sizes_undecided(sg, ds, tree, g, self.lw.claimed > r0) { self.fx.open(self.cur_d, self.pass); }
                 if self.lw.claim(sg.cx.tab.refused, r0) || tall { self.report_span(5, tc_rows.C_TYPE_DECL, NONE, NONE, r as% u32, NONE, NONE, NONE); }
             } else if owns_refusals(kind(tree, r)) && self.lw.claim(sg.cx.tab.refused, r0) {
-                self.report(5, tc_rows.C_TYPE, r as% u32, NONE, NONE, NONE);
+                let rk = kind(tree, r);
+                let a = first_tok(tree, r);
+                let mut cur = r;
+                while kind(tree, cur) == K_STMT || kind(tree, cur) == node_kinds.KIND_EXPR_STMT || kind(tree, cur) == node_kinds.KIND_STMT_ARM {
+                    let cks = tree.kids.row(cur);
+                    if cks.len() == 0 { break; }
+                    cur = self.base + cks[cks.len() - 1] as usize;
+                }
+                let e = tree.tok_end.as_slice()[cur];
+                let hi = if cur == r && (rk == K_STMT || rk == node_kinds.KIND_EXPR_STMT) && e >= a + 2 && tk(t, e - 1) == terminals.T_SEMI then e - 2 else if e > a then e - 1 else a;
+                self.report_span(5, tc_rows.C_TYPE, a, hi, r as% u32, NONE, NONE, NONE);
             }
             self.gate_leave(tree, r);
             self.diverge(sg, t, tree, r);
@@ -908,7 +928,11 @@ impl tc_rows.Typeck {
         // a call's arguments and a struct literal's field expressions
         if pk == K_ARGS || pk == K_STRUCT_LIT {
             let ah = self.arg_hint(sg, ds, tree, r, k);
-            self.set_hint(c, ah);
+            if ah == ERR {
+                self.set_err_hint(c, err_hint(t, tree, c));
+            } else {
+                self.set_hint(c, ah);
+            }
             return true;
         }
         // a form not checked yet: its expression and statement children are walked with an
@@ -1191,6 +1215,7 @@ impl tc_rows.Typeck {
             let ks = tree.kids.row(r);
             let lhs = self.base + ks[0] as usize;
             if ks.len() >= 3 {
+                self.note_lhs(lhs as% u32);
                 let rhs = self.base + ks[2] as usize;
                 let op = tk(t, first_tok(tree, self.base + ks[1] as usize));
                 let n0 = self.dg.len();
@@ -1244,6 +1269,7 @@ impl tc_rows.Typeck {
             if !typed && init != NONE { self.help_callee = self.call_of_expr(tree, t, init); }
             self.let_pattern(sg, ds, nm, set, t, cut, tree, pat, ty);
             self.help_callee = NONE;
+            if init != NONE && self.loc.as_slice()[pat] != UNK { self.note_lhs(init); }
             return;
         }
         if a == terminals.T_KW_WHILE {
@@ -2564,6 +2590,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         miss: vec.Vec::<u32>.new(),
         binds: vec.Vec::<u32>.new(),
         blo: col.filled(n, NONE),
+        adt_b: col.filled(n, NONE),
         cargs: vec.Vec::<u32>.new(),
         waits: col.filled(n, false),
         mt_p: vec.Vec::<u32>.new(),
@@ -2585,9 +2612,22 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         tqp_d: vec.Vec::<u32>.new(),
         tqp_pass: vec.Vec::<u32>.new(),
         tqp_ty: vec.Vec::<u32>.new(),
-        rcv_d: vec.Vec::<u32>.new(),
-        rcv_pass: vec.Vec::<u32>.new(),
-        rcv_ty: vec.Vec::<u32>.new(),
+        lhs_d: vec.Vec::<u32>.new(),
+        lhs_pass: vec.Vec::<u32>.new(),
+        lhs_node: vec.Vec::<u32>.new(),
+        ca_d: vec.Vec::<u32>.new(),
+        ca_pass: vec.Vec::<u32>.new(),
+        ca_row: vec.Vec::<u32>.new(),
+        ca_args: vec.Vec::<u32>.new(),
+        ca_drop_args: col.filled(n, false),
+        arity_bad: false,
+        sz_ok: col.filled(ds.decls(), false),
+        held_lo: col.filled(ds.decls(), 0u32),
+        held_n: col.filled(ds.decls(), 0u32),
+        held_ty: vec.Vec::<u32>.new(),
+        temp_lo: col.filled(ds.decls(), 0u32),
+        temp_n: col.filled(ds.decls(), 0u32),
+        temp_ty: vec.Vec::<u32>.new(),
         tq: tc_traits.new(sg, ds, fl, md, nm),
         opt: opt,
         res: res,
@@ -2658,7 +2698,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         tc.tq.last = tc.tq.round + 1 >= tc_traits.MAX_ROUNDS;
         todo = next;
     }
-    tc.value_sizes(sg, ds, md, t, tree);
+    tc.value_sizes(sg, ds, md, t, cut, tree);
     tc.facts_end(&sg.cx.tab, ds, tree);
     static_mut.mark(&mut tc, ds, md, fl, tree);
     static_sync.mark(&mut tc, sg, ds, tree);

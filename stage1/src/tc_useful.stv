@@ -482,6 +482,50 @@ pub fn adt_fields(tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Par
     }
 }
 
+// Describes every type reachable from t through fields and payloads once, so each type's
+// constructors are interned regardless of pattern depth. Returns whether any field type reached
+// exceeded the type table's height limit (`layout.TALL`).
+pub fn describe_all(tab: &mut types.Table, sh: &layout.Shapes, pa: &mut layout.Parts, t: u32) -> bool {
+    let mut seen = vec.Vec::<bool>.new();
+    let mut todo = vec.Vec::<u32>.new();
+    todo.push(t);
+    let mut tall = false;
+    while todo.len() > 0 {
+        let cur = todo.as_slice()[todo.len() - 1];
+        todo.truncate(todo.len() - 1);
+        if cur == layout.TALL {
+            tall = true;
+            continue;
+        }
+        if cur == types.ERR || cur == NONE || (cur as usize) >= tab.len() { continue; }
+        while seen.len() <= cur as usize {
+            seen.push(false);
+        }
+        if seen.as_slice()[cur as usize] { continue; }
+        seen.as_mut_slice()[cur as usize] = true;
+        let (dk, x) = desc(tab, sh, pa, cur);
+        if dk == D_ENUM {
+            let n = pa.fields(x).len();
+            for k in 0..n {
+                todo.push(pa.fields(x)[k]);
+            }
+        } else if dk == D_SINGLE {
+            if tab.tag_of(x) == types.TK_TUPLE {
+                let n = tab.x(x).len();
+                for k in 0..n {
+                    todo.push(tab.x(x)[k]);
+                }
+            } else {
+                let n = pa.fields(x).len();
+                for k in 0..n {
+                    todo.push(pa.fields(x)[k]);
+                }
+            }
+        }
+    }
+    return tall;
+}
+
 impl Search {
     // A new check: its budget and its `inhabited` answers start afresh.
     pub fn begin(&mut self) {

@@ -55,7 +55,7 @@ fi
 # The recursion stage1 still has, as `FILE COUNT` in file order. A new `rec fn` fails, and so
 # does a count that dropped, so the list only shrinks.
 cat > "$OUT/rec.want" <<'EOF'
-stage1/src/consteval.stv 2
+stage1/src/consteval.stv 1
 stage1/src/files.stv 1
 stage1/src/manifest.stv 1
 EOF

@@ -179,7 +179,7 @@ fn row_ref_like(bk: &bkinds.BKinds, e: u32, t: u32) -> bool {
     let r = bk_row_or_free(bk, e, t);
     if r == NONE { return true; }
     let b = bk.bits_of(r as usize);
-    return b & bkinds.B_KNOWN == 0 || b & bkinds.B_REF != 0;
+    return !bkinds.val_known(b) || b & bkinds.B_REF != 0;
 }
 
 fn edge(src: &mut vec.Vec<u32>, dst: &mut vec.Vec<u32>, u: u32, v: u32) {
@@ -216,7 +216,7 @@ fn compute_reaches_mut(bk: &bkinds.BKinds, tr: &traits.Traits, pa: &layout.Parts
         let t = k as% u32;
         let b = bk.bits_of(r);
         let v0 = (2 * r) as% u32;
-        if b & bkinds.B_KNOWN == 0 {
+        if !bkinds.val_known(b) {
             mark_both(marked.as_mut_slice(), r);
             continue;
         }
@@ -484,7 +484,7 @@ fn fill_lock_parts(bk: &bkinds.BKinds, tr: &traits.Traits, sh: &layout.Shapes, p
     let mut work = vec.Vec::<u32>.new();
     for r in 0..n {
         lp_lo.push(lp_kind.len() as% u32);
-        if guard == NONE || bk.bits_of(r) & bkinds.B_KNOWN == 0 { continue; }
+        if guard == NONE || !bkinds.val_known(bk.bits_of(r)) { continue; }
         let k = bk.key_of(r);
         let e = (k >> 32) as% u32;
         let mark = (r + 1) as% u32;
@@ -574,7 +574,7 @@ pub fn build_ext(bk: &bkinds.BKinds, tq: &tc_traits.Tq, sg: &sigs.Sigs, ds: &dec
         let k = bk.key_of(r);
         let e = (k >> 32) as% u32;
         let t = k as% u32;
-        let known = bk.bits_of(r) & bkinds.B_KNOWN != 0;
+        let known = bkinds.val_known(bk.bits_of(r));
         let mut eb: u16 = if known then BE_KNOWN else 0u16;
         if rm.as_slice()[2 * r + 1] { eb = eb | BE_HOLDS_MUT; }
         if rm.as_slice()[2 * r] { eb = eb | BE_HOLDS_INNER_MUT; }

@@ -21,8 +21,8 @@
 //
 // Bindings: the generic bindings of a body's calls are scratch of one check. Each check keeps its
 // pool at its end, raw (a type, `tc_rows.CB | k` a const binding, NONE unbound; after a struct
-// literal's bindings the field decl each field expression names), with the body's const
-// arguments (three words each), one range per decl: the last check's.
+// literal's bindings the field decl each field expression names tagged with `tc_rows.WHY_DECL`),
+// with the body's const arguments (three words each), one range per decl: the last check's.
 //
 // Node facts, per global node row, reset with the checker's rows when a body is checked again:
 // `co` the coercion made at a coercion site (`C_*`, with `C_SHARED` for a `&mut` given as a `&`
@@ -226,23 +226,19 @@ pub const B_ROWS_UNK: u8 = 32;
 // stage0's E0208 `missing-field` names it); a struct or enum named with generic arguments that
 // hold the error type, or a struct literal of the error type or under such a context
 // (`O_LITERAL_ARG`: stage0 keeps the arguments it has and types the fields or payloads in their
-// context, E0202 for a literal left without one); a fn whose values or frame may pass the byte
-// limits where this stage does not decide (`O_SIZE`: stage0's E0911 `size` / `frame`, `tc_sizes`);
-// a shift whose amount names a const or static this stage has no value of (`O_SHIFT`: stage0's
-// E0205 reads that value).
+// context, E0202 for a literal left without one); a shift whose amount names a const or static
+// this stage has no value of (`O_SHIFT`: stage0's E0205 reads that value).
 pub const O_VALUE: u8 = 1;
 pub const O_LOOKUP: u8 = 2;
 pub const O_VIEW_ARG: u8 = 4;
 pub const O_LITERAL: u8 = 8;
 pub const O_LITERAL_ARG: u8 = 16;
-pub const O_SIZE: u8 = 32;
 pub const O_SHIFT: u8 = 64;
 pub const OPEN_REFUSAL: &str = "a method named through its type made a fn value with a generic parameter not bound, typed by stage0's checker as this stage does not";
 pub const LOOKUP_REFUSAL: &str = "a method lookup whose impls the `view` rule refuses, decided by stage0's checker as this stage does not";
 pub const VIEW_ARG_REFUSAL: &str = "a generic parameter without `view` bound to a type not decided, checked by stage0's `view` rule";
 pub const LITERAL_REFUSAL: &str = "a struct literal that leaves a field out, of a type stage0's checker decides as this stage does not";
 pub const LITERAL_ARG_REFUSAL: &str = "a struct or enum whose generic arguments hold the error type, its literal or variant typed by stage0's checker as this stage does not";
-pub const SIZE_REFUSAL: &str = "a fn whose values or frame may pass the byte limits, sized by stage0's checker as this stage does not";
 pub const SHIFT_REFUSAL: &str = "a shift by a const or static whose value this stage does not evaluate, checked by stage0's shift rule";
 
 // The bytes one value may take, and a fn's values together (E0911 `size`, `frame`).
@@ -255,7 +251,6 @@ pub fn open_refusal(o: u8) -> &str {
     if o == O_VIEW_ARG { return VIEW_ARG_REFUSAL; }
     if o == O_LITERAL { return LITERAL_REFUSAL; }
     if o == O_LITERAL_ARG { return LITERAL_ARG_REFUSAL; }
-    if o == O_SIZE { return SIZE_REFUSAL; }
     if o == O_SHIFT { return SHIFT_REFUSAL; }
     return OPEN_REFUSAL;
 }
@@ -566,8 +561,19 @@ impl Facts {
     // Binding i of target row r (after `finish`) as a generic argument's three words (`types.GA_*`,
     // x, y); `GA_ERROR` for an unbound one, a row without bindings, or one past the pool.
     pub fn binding(&self, r: usize, i: usize) -> (u32, u32, u32) {
-        let b = self.blo.as_slice()[r];
         let d = self.d.as_slice()[r] as usize;
+        return self.binding_at(d, self.blo.as_slice()[r], i);
+    }
+
+    // Binding i of target row r before `finish` (relative to `b_lo[d]`).
+    pub fn binding_raw(&self, r: usize, i: usize) -> (u32, u32, u32) {
+        let b = self.blo.as_slice()[r];
+        if b == NONE { return (types.GA_ERROR, NONE, NONE); }
+        let d = self.d.as_slice()[r] as usize;
+        return self.binding_at(d, self.b_lo.as_slice()[d] + b, i);
+    }
+
+    fn binding_at(&self, d: usize, b: u32, i: usize) -> (u32, u32, u32) {
         let end = self.b_lo.as_slice()[d] + self.b_n.as_slice()[d];
         if b == NONE || b + i as% u32 >= end { return (types.GA_ERROR, NONE, NONE); }
         let v = self.bw.as_slice()[b as usize + i];

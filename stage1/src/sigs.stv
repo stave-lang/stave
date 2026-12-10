@@ -2519,6 +2519,8 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         lay_st: vec.Vec::<u8>.new(),
         lay_sz: vec.Vec::<u64>.new(),
         lay_al: vec.Vec::<u64>.new(),
+        lay_h: vec.Vec::<u32>.new(),
+        lay_unk_d: vec.Vec::<u32>.new(),
     };
     let mut sg = Sigs.{
         cx: cx,
@@ -2726,6 +2728,26 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     }
     let (c_lo, c_hi, c_deps) = cycle_edges(left.as_slice(), unm.as_slice(), up.as_slice(), sg.cx.unm_cycle.as_mut_slice(), dep_lo.as_slice(), dep_hi.as_slice(), deps.as_slice(), xdep_lo.as_slice(), xdep_hi.as_slice(), xdeps.as_slice());
     const_cycles(&mut sg.rows, sg.cx.fail_cover.as_mut_slice(), ds, t, cut, left.as_slice(), c_lo.as_slice(), c_hi.as_slice(), c_deps.as_slice());
+    // aliases left after the cycle pass still lower their own expressions once failed consts have CV_FAIL
+    for j in 0..pend.len() {
+        let d = pend.as_slice()[j];
+        if done.as_slice()[d as usize] || ds.kind.as_slice()[d as usize] != decls.DK_TYPE_ALIAS { continue; }
+        let h0 = sg.cx.hits;
+        let rep0 = sg.cx.rep.len();
+        let row0 = sg.rows.len();
+        stamp = stamp + 1;
+        lw.cur = d;
+        lw.rec_alias = true;
+        sg.cx.cur_decl = d;
+        let _ = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, true);
+        sg.cx.cur_decl = NONE;
+        lw.rec_alias = false;
+        if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
+        if sg.cx.rep.len() > rep0 || sg.rows.len() > row0 {
+            sg.cx.fail_cover.as_mut_slice()[d as usize] = NONE;
+        }
+        al_order.push(d);
+    }
     // 4. impl self types and traits
     for d in 0..n {
         if ds.kind.as_slice()[d] != decls.DK_IMPL { continue; }

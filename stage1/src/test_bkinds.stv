@@ -153,5 +153,6 @@ test fn unknown_field() {
     debug.assert(bits(&o, &sg, &bk, "f", 0) & K == 0, "a field that did not lower: unknown");
     debug.assert(bits(&o, &sg, &bk, "f", 1) & K == 0, "a type holding it by value: unknown");
     debug.assert(bits(&o, &sg, &bk, "f", 2) & K == 0, "a reference to it: unknown");
+    debug.assert(bkinds.val_known(bits(&o, &sg, &bk, "f", 2)), "but Copy/Drop/Ref bits of a reference are still known");
     debug.assert(bits(&o, &sg, &bk, "f", 3) == K | FREE | COPY, "an unrelated type: answered");
 }

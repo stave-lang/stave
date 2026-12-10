@@ -71,6 +71,7 @@ import source;
 import stmts;
 import tc_facts;
 import tc_rows;
+import tc_sizes;
 import tc_traits;
 import testgen;
 import text;
@@ -748,6 +749,40 @@ fn body_is_cascade(k: usize, ef: &[u32], es: &[u32], c: &tc_rows.Typeck, sg: &si
     return false;
 }
 
+// Whether body checker `c` recorded a decl-name diagnostic (`E0911` `size`/`overflow`/`frame` or
+// `E0005` `type`) for fn decl `k` that reached `d` as an error row at `(f, off)`.
+fn has_body_diag_at_name(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, f: u32, off: u32, k: u32) -> bool {
+    if off == idx.NONE || (k as usize) >= c.last_pass.len() { return false; }
+    let pass = c.last_pass.as_slice()[k as usize];
+    let g = &c.dg;
+    let mut want_size = false;
+    let mut want_over = false;
+    let mut want_frame = false;
+    let mut want_type = false;
+    for j in 0..g.len() {
+        if g.d.as_slice()[j] != k || g.pass.as_slice()[j] != pass { continue; }
+        let code = g.code.as_slice()[j];
+        let case = g.case.as_slice()[j];
+        if code == 911 && g.n.as_slice()[j] == idx.NONE {
+            if case == tc_sizes.C_SIZE { want_size = true; }
+            if case == tc_sizes.C_OVERFLOW { want_over = true; }
+            if case == tc_sizes.C_FRAME { want_frame = true; }
+        } else if code == 5 && case == tc_rows.C_TYPE_DECL {
+            want_type = true;
+        }
+    }
+    if !want_size && !want_over && !want_frame && !want_type { return false; }
+    for ri in 0..rows.len() {
+        let i = rows[ri] as usize;
+        if d.severity(i) != 0 || d.file.as_slice()[i] != f || d.start.as_slice()[i] != off { continue; }
+        let code = d.code.as_slice()[i];
+        let sc = d.reg.shape_case.get(d.shape.as_slice()[i] as usize);
+        if code == 911 && ((want_size && text.eq_str(sc, "size")) || (want_over && text.eq_str(sc, "overflow")) || (want_frame && text.eq_str(sc, "frame"))) { return true; }
+        if code == 5 && want_type && text.eq_str(sc, "type") { return true; }
+    }
+    return false;
+}
+
 // Whether the type checker marked a body bad (`B_ERROR`) with no error diagnostic covering it:
 // stage0 reports a code there stage1 does not word yet. A body marked only from its nodes whose
 // use reaches a reported failure (`body_is_cascade`) is accepted as stage0 leaves it silent; any
@@ -779,7 +814,7 @@ fn unworded_body_error(d: &diag.Diags, rows: &[u32], c: &tc_rows.Typeck, sg: &si
             }
             Option.Some(b) => {
                 let (f, lo, hi) = b;
-                said = has_error_in_span(ef.as_slice(), es.as_slice(), f, lo, hi, skip);
+                said = has_error_in_span(ef.as_slice(), es.as_slice(), f, lo, hi, skip) || (fn_decl && has_body_diag_at_name(d, rows, c, f, skip, k as% u32));
             }
         }
         if !said {
@@ -1485,7 +1520,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if clause_open {
         short.add("typeck", mem.str_bytes(clauses.REFUSAL));
     }
-    let reasons = [tc_facts.O_VALUE, tc_facts.O_LOOKUP, tc_facts.O_VIEW_ARG, tc_facts.O_LITERAL, tc_facts.O_LITERAL_ARG, tc_facts.O_SIZE, tc_facts.O_SHIFT];
+    let reasons = [tc_facts.O_VALUE, tc_facts.O_LOOKUP, tc_facts.O_VIEW_ARG, tc_facts.O_LITERAL, tc_facts.O_LITERAL_ARG, tc_facts.O_SHIFT];
     for k in 0..reasons.len() {
         if value_open & reasons[k] != 0 { short.add("typeck", mem.str_bytes(tc_facts.open_refusal(reasons[k]))); }
     }
@@ -1550,8 +1585,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     short.add(effects_report.capped_stage(&cg), mem.str_bytes(effects_report.refusal_capped(&cg)));
                 }
             }
-            // an instance or a drop glue whose types are too deep: stage0 reports it, this run
-            // does not word it
+            // an instance, a drop glue, or a graph node expansion whose types are too deep
             if !cg.capped && !dp.fired() {
                 let deep_at = holds.inst_depths(&mut sg, &ds, &md, &tree, c, &cg);
                 if deep_at == holds.INST_OPEN {
@@ -1561,10 +1595,25 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     typedepth.report(&mut d, f, s, z);
                 }
             }
-            // an instance whose values or type queries may pass stage0's size checks (E0911)
-            if !cg.capped && !dp.fired() && cg_sizes.instances_open(&mut sg, &ds, &tree, c, &cg) {
-                short.add("typeck", mem.str_bytes(tc_facts.SIZE_REFUSAL));
+            if !cg.truncated && !dp.fired() {
+                for ri in 0..cg.refused.len() {
+                    let rn = cg.refused.as_slice()[ri] as usize;
+                    let (rk, rv) = callgraph.refused_site(&cg, rn);
+                    if rk == callgraph.REF_SITE {
+                        let (f, s, z) = diag_forget.site_span(&lx, set, &toks, &cut, rv);
+                        typedepth.report(&mut d, f, s, z);
+                    } else if rk == callgraph.REF_DECL {
+                        let (f, s, z) = decls.span(&ds, &md, &lx, set, &toks, rv);
+                        typedepth.report(&mut d, f, s, z);
+                    } else if rk == callgraph.REF_TOK {
+                        let (f, s, z) = modules.tok_span(&lx, set, &toks, rv);
+                        typedepth.report(&mut d, f, s, z);
+                    } else {
+                        short.add(holds.INST_STAGE, mem.str_bytes(holds.INST_REFUSAL));
+                    }
+                }
             }
+            if !cg.capped && !dp.fired() { cg_sizes.check(&mut d, &mut sg, &ds, &md, &nm, &lx, set, &toks, c, &cg); }
             // a chain the depth check did not follow may hold an instance past the depth where
             // the graph has more instances of one generic than the depth; and where the order it
             // reads sites in may decide, its 'none' is not stage0's

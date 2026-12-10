@@ -417,7 +417,7 @@ impl Builder {
             return bkinds.B_KNOWN | bkinds.B_COPY | bkinds.B_REF;
         }
         let b = x.bk.at(self.env, ty);
-        if b & bkinds.B_KNOWN == 0 { self.unknown(mir.Q_KIND); }
+        if !bkinds.val_known(b) { self.unknown(mir.Q_KIND); }
         return b;
     }
 

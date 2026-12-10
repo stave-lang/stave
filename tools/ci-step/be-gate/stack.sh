@@ -273,7 +273,7 @@ emt_min_equal=0
 emt_min_same_nodes=0
 emt_unlowered=0
 emt_release_every=4
-emt_max_rejects=4
+emt_max_rejects=0
 be_stage1
 emt_t0=$(date +%s)
 # CPU seconds of the children this shell has waited for (`times` runs in this shell, not a subshell)

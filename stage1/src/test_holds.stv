@@ -2,7 +2,10 @@
 // left after a report, the same cycle at other args not again, a long ring of structs as one
 // report, and alias cycles in the order signature building meets them (a fn type's return before
 // its params), and types too deep through fields reported once per new cause.
+import bkinds;
+import callgraph;
 import diag;
+import diag_sigs;
 import dump;
 import files;
 import holds;
@@ -14,6 +17,24 @@ import typeck;
 import std.debug;
 import std.mem;
 import std.vec;
+
+fn holds_layout_messages(src: &str) -> vec.Vec<u8> {
+    let o = test_kit.single(src);
+    let fl = files.FileList.empty();
+    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    let none = vec.Vec::<u64>.new();
+    holds.alias_and_layout(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, none.as_slice());
+    diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    let _ = holds.holds_itself(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    debug.assert(!d.bad.get(), "every row builds from its template");
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut out);
+        out.push(10);
+    }
+    return out;
+}
 
 // The messages of E0423 for src, one per line.
 fn holds_messages(src: &str) -> vec.Vec<u8> {
@@ -201,4 +222,33 @@ test fn call_binding_too_deep_refuses_its_body() {
     let ms = m.as_slice();
     debug.assert(!test_kit.has(ms, "type nested deeper than 1000 levels\n"), "no E0005 at a node of `h`");
     debug.assert(test_kit.has(ms, "opened\n"), "`h` refused");
+}
+
+test fn alias_operand_cycle_after_const_stops_keeps_e0904() {
+    let m = holds_layout_messages("static M: usize = 1;\nfn f() -> usize {\n    return 1;\n}\ntype A = [u8; M + size_of::<B>()];\ntype B = (u8, A);\ntype C = [u8; f + size_of::<D>()];\ntype D = (u8, C);\ntype G = [u8; size_of::<H>() + M];\ntype H = (u8, G);\nfn main() -> i32 {\n    return 0;\n}\n");
+    let ms = m.as_slice();
+    debug.assert(lines(ms) == 3, "two E0904s on A and C, plus one E0423 on G");
+    debug.assert(test_kit.has(ms, "type alias `main.G` names itself"), "alias cycle after size_of kept");
+    let mr = holds_layout_messages("type B = (u8, A);\ntype A = [u8; M + size_of::<B>()];\nstatic M: usize = 1;\nfn main() -> i32 {\n    return 0;\n}\n");
+    debug.assert(lines(mr.as_slice()) == 1 && !test_kit.has(mr.as_slice(), "names itself"), "reverse decl order: E0904 without E0423");
+}
+
+test fn inst_depths_ignores_struct_literal_field_decls() {
+    let mut src = vec.Vec::<u8>.new();
+    // Over 1000 types in the table so valid field DeclIds alias TypeIds.
+    src.extend_from_slice(mem.str_bytes("struct P<T> { pub v: T, pub n: *const P<(T,)> }\nstruct BoxLike<T> { inner: T }\nfn mk<T>(x: T) -> BoxLike<T> {\n    return BoxLike.{ inner: x };\n}\nfn main() -> i32 {\n    let a = mk(1u8);\n    let b = mk(1u16);\n    return 0;\n}\n"));
+    let o = test_kit.single(text.string_of(src.as_slice()).as_str());
+    let fl = files.FileList.empty();
+    let mut sg = sigs.build(&fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    let _ = holds.holds_itself(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let mut c = typeck.build(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    holds.body_depths(&mut d, &mut c, &mut sg, &o.ds, &o.md, &o.lx, &o.set, &o.toks, &o.tree);
+    let mut bk = bkinds.build(&mut c, &mut sg, &o.ds, &o.md, &o.tree);
+    let cg = callgraph.build_all(&mut sg, &o.ds, &fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut c, &mut bk, sizes.as_slice(), aligns.as_slice(), true);
+    let deep = holds.inst_depths(&mut sg, &o.ds, &o.md, &o.tree, &c, &cg);
+    debug.assert(deep == holds.INST_NONE, "field DeclIds tagged in fx.bw are never misread as parameter-bearing TypeIds");
 }

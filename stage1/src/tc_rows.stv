@@ -172,6 +172,7 @@ pub struct Typeck {
     // stacks of type matching
     pub binds: vec.Vec<u32>,
     pub blo: vec.Vec<u32>,
+    pub adt_b: vec.Vec<u32>,
     // the arguments of the const bindings of the body (`CB`), three words each, each once
     pub cargs: vec.Vec<u32>,
     pub waits: vec.Vec<bool>,
@@ -200,17 +201,29 @@ pub struct Typeck {
     pub sh_row: vec.Vec<u32>,
     pub sh_ty: vec.Vec<u32>,
     // the type queries (`size_of` / `align_of` / `needs_drop`) and `std.soa` row built-ins of a
-    // type with a param: body,
-    // check pass, type (`tc_sizes`: their instances must have a layout)
+    // type with a param: body, check pass, type (`tc_sizes` / `cg_sizes`)
     pub tqp_d: vec.Vec<u32>,
     pub tqp_pass: vec.Vec<u32>,
     pub tqp_ty: vec.Vec<u32>,
-    // the receiver of each chain step after the head (a method's, a field's, a tuple field's, an
-    // index's), every reference and pointer level peeled: body, check pass, type (`tc_sizes`:
-    // stage0 holds a temp of it for a by-value `self` and for a call result, which no node has)
-    pub rcv_d: vec.Vec<u32>,
-    pub rcv_pass: vec.Vec<u32>,
-    pub rcv_ty: vec.Vec<u32>,
+    // assign_lhs nodes and counted calls (`tc_sizes`) per (decl, pass)
+    pub lhs_d: vec.Vec<u32>,
+    pub lhs_pass: vec.Vec<u32>,
+    pub lhs_node: vec.Vec<u32>,
+    pub ca_d: vec.Vec<u32>,
+    pub ca_pass: vec.Vec<u32>,
+    pub ca_row: vec.Vec<u32>,
+    pub ca_args: vec.Vec<u32>,
+    pub ca_drop_args: vec.Vec<bool>,
+    pub arity_bad: bool,
+    // per checked fn/method decl: stored frame held and temporary types (`tc_sizes`, reused by
+    // `cg_sizes` for generic instances)
+    pub sz_ok: vec.Vec<bool>,
+    pub held_lo: vec.Vec<u32>,
+    pub held_n: vec.Vec<u32>,
+    pub held_ty: vec.Vec<u32>,
+    pub temp_lo: vec.Vec<u32>,
+    pub temp_n: vec.Vec<u32>,
+    pub temp_ty: vec.Vec<u32>,
     // the trait questions, asked in rounds (`tc_traits`)
     pub tq: tc_traits.Tq,
     // `std.core.Option`, `std.core.Result` (NONE: none in this program)
@@ -1024,6 +1037,22 @@ pub fn fn_conv(tab: &types.Table, v: u32, want: u32, proven: u64) -> (bool, u32)
 }
 
 impl Typeck {
+    pub fn note_lhs(&mut self, n: u32) {
+        self.lhs_d.push(self.cur_d);
+        self.lhs_pass.push(self.pass);
+        self.lhs_node.push(n);
+    }
+
+    pub fn note_call(&mut self, x: u32, args: u32) {
+        if x == NONE { return; }
+        let k = self.fx.kind.as_slice()[x as usize];
+        if k != tc_facts.T_FN && k != tc_facts.T_METHOD && k != tc_facts.T_TRAIT && k != tc_facts.T_BUILTIN && k != tc_facts.T_FN_VALUE && k != tc_facts.T_OP { return; }
+        self.ca_d.push(self.cur_d);
+        self.ca_pass.push(self.pass);
+        self.ca_row.push(x);
+        self.ca_args.push(args);
+    }
+
     // A call of built-in callee on c (the receiver, or the type of a type-relative call) with the
     // arguments of `Args` row args (NONE: none), each checked by its kind; its value.
     pub fn bi_call(&mut self, tab: &mut types.Table, tree: &ast.Ast, callee: u32, c: u32, args: u32) -> u32 {

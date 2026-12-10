@@ -223,16 +223,7 @@ impl tc_rows.Typeck {
             self.lk = tc_rows.LK_OPEN;
             return (NONE, NONE, NONE, true);
         }
-        if ms.len() == 0 { return (NONE, NONE, NONE, false); }
-        if ms.len() > 1 {
-            self.lk = self.amb_pick(sg, ds, s, c, ms.as_slice(), qo.as_slice(), fargs.as_slice());
-            return (NONE, NONE, NONE, true);
-        }
-        let (a0, n0) = (qo.as_slice()[0] as usize, qo.as_slice()[1] as usize);
-        self.tq.qargs.clear();
-        self.tq.qargs.extend_from_slice(&fargs.as_slice()[a0..a0 + n0]);
-        let (x, y, z) = self.impl_method_in(sg, ds, ms.as_slice()[0], c, noself);
-        return (x, y, z, true);
+        return self.pick_trait_method(sg, ds, s, c, noself, ms.as_slice(), qo.as_slice(), fargs.as_slice());
     }
 
     // Method s at level c from the impls with no struct or enum head (c a built-in type, a
@@ -305,15 +296,29 @@ impl tc_rows.Typeck {
         }
         mh.extend_from_slice(mn.as_slice());
         qh.extend_from_slice(qn.as_slice());
-        if mh.len() == 0 { return (NONE, NONE, NONE, false); }
-        if mh.len() > 1 {
-            self.lk = self.amb_pick(sg, ds, s, c, mh.as_slice(), qh.as_slice(), fargs.as_slice());
-            return (NONE, NONE, NONE, true);
+        return self.pick_trait_method(sg, ds, s, c, noself, mh.as_slice(), qh.as_slice(), fargs.as_slice());
+    }
+
+    // Resolves the winning trait impl method from candidate list ms (in impl list order; each
+    // one's impl args at (start, count) of qo in qs), deduplicating identical trait-arg impls via
+    // amb_pick and falling back to the single survivor when overlap removes alternatives.
+    fn pick_trait_method(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, s: u32, c: u32, noself: bool, ms: &[u32], qo: &[u32], qs: &[u32]) -> (u32, u32, u32, bool) {
+        if ms.len() == 0 { return (NONE, NONE, NONE, false); }
+        let mut m = ms[0];
+        let mut k: usize = 0;
+        if ms.len() > 1 {
+            let (lk, pm, pk) = self.amb_pick(sg, ds, s, c, ms, qo, qs);
+            if lk != tc_rows.LK_FOUND {
+                self.lk = lk;
+                return (NONE, NONE, NONE, true);
+            }
+            m = pm;
+            k = pk;
         }
-        let (a0, n0) = (qh.as_slice()[0] as usize, qh.as_slice()[1] as usize);
+        let (a0, n0) = (qo[2 * k] as usize, qo[2 * k + 1] as usize);
         self.tq.qargs.clear();
-        self.tq.qargs.extend_from_slice(&fargs.as_slice()[a0..a0 + n0]);
-        let (x, y, z) = self.impl_method_in(sg, ds, mh.as_slice()[0], c, noself);
+        self.tq.qargs.extend_from_slice(&qs[a0..a0 + n0]);
+        let (x, y, z) = self.impl_method_in(sg, ds, m, c, noself);
         return (x, y, z, true);
     }
 
@@ -345,9 +350,10 @@ impl tc_rows.Typeck {
     // impl lists; each one's impl arguments at a (start, count) pair of qo in qs) supply method s
     // at type c: an impl of a trait met before with the same trait arguments is skipped (stage0's
     // E0903 reports the overlap); a method's label is its trait's method, or the impl's own when
-    // its trait supplies it twice; the pair is the first two by trait. `LK_AMBIG` with the pair
-    // in `amb_c`, or `LK_OPEN` when one is left or a part of the pair has no text here.
-    fn amb_pick(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, s: u32, c: u32, ms: &[u32], qo: &[u32], qs: &[u32]) -> u8 {
+    // its trait supplies it twice; the pair is the first two by trait. Returns `LK_FOUND` with
+    // the sole surviving candidate when overlap leaves one, `LK_AMBIG` with the pair in `amb_c`,
+    // or `LK_OPEN` when a part of the pair has no text here.
+    fn amb_pick(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, s: u32, c: u32, ms: &[u32], qo: &[u32], qs: &[u32]) -> (u8, u32, usize) {
         // stage0's found list: trait, impl method, label, candidate
         let mut ft = vec.Vec::<u32>.new();
         let mut fm = vec.Vec::<u32>.new();
@@ -383,10 +389,7 @@ impl tc_rows.Typeck {
             fk.push(k as% u32);
         }
         let n = ft.len();
-        if n < 2 {
-            self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-            return tc_rows.LK_OPEN;
-        }
+        if n < 2 { return (tc_rows.LK_FOUND, fm.as_slice()[0], fk.as_slice()[0] as usize); }
         // a stable sort by trait: the least, then the least of the others (in order among equals)
         let f = ft.as_slice();
         let mut a: usize = 0;
@@ -407,7 +410,7 @@ impl tc_rows.Typeck {
         let ib = inst_key(sg, ft.as_slice()[b], other.as_slice());
         if ia == ERR || ib == ERR {
             self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-            return tc_rows.LK_OPEN;
+            return (tc_rows.LK_OPEN, NONE, 0);
         }
         let la = fl.as_slice()[a];
         let mut fty = NONE;
@@ -415,7 +418,7 @@ impl tc_rows.Typeck {
             fty = pick_fn(sg, fm.as_slice()[a], qa);
             if fty == ERR {
                 self.fx.open_why(self.cur_d, self.pass, tc_facts.O_LOOKUP);
-                return tc_rows.LK_OPEN;
+                return (tc_rows.LK_OPEN, NONE, 0);
             }
         }
         self.amb_c.clear();
@@ -428,7 +431,7 @@ impl tc_rows.Typeck {
         self.amb_c.push(fm.as_slice()[a]);
         self.amb_c.push(fty);
         self.amb_c.push(c);
-        return tc_rows.LK_AMBIG;
+        return (tc_rows.LK_AMBIG, NONE, 0);
     }
 
     // The E0908 pair of the bounds of generic param type c in environment e that supply the

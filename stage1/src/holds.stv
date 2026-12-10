@@ -1048,7 +1048,7 @@ fn body_types(ds: &decls.Decls, tree: &ast.Ast, c: &tc_rows.Typeck, n: usize, dj
     for k in b0..b0 + bn {
         if k >= c.fx.bw.len() { break; }
         let v = c.fx.bw.as_slice()[k];
-        if v == NONE || v & 0xc000_0000 == tc_rows.CB || !kinds.real(v) || v as usize >= n { continue; }
+        if v == NONE || v & 0xc000_0000 != 0 || !kinds.real(v) || v as usize >= n { continue; }
         tys.push(v);
         rows.push(NONE);
     }
@@ -1817,7 +1817,8 @@ fn report_alias(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.
         }
     }
     for k in at..e.aliases.len() {
-        sg.cx.note_cover(e.aliases.as_slice()[k], first);
+        let m = e.aliases.as_slice()[k] as usize;
+        if m < sg.cx.fail_cover.len() { sg.cx.fail_cover.as_mut_slice()[m] = first; }
     }
     let (f, st, sz) = fs;
     e.path.clear();

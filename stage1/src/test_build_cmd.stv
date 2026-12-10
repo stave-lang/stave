@@ -701,18 +701,23 @@ test fn with_errors_the_runner_still_refuses_every_gap() {
 }
 
 test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {
-    // a size past u64 that the checker catches before lowering: refused cleanly as `typeck`
-    let src = "fn local<const N: usize>() -> u64 {\n    let a = [1u64; N];\n    return a[0];\n}\n\nfn main() -> i32 {\n    return local::<4611686018427387904>() as% i32;\n}\n";
-    let want = "stage1: `typeck` is not implemented yet for this program: a fn whose values or frame may pass the byte limits, sized by stage0's checker as this stage does not";
-    let e = emit_pkg(src, "", false, false, "x86_64-linux", 0);
+    // a size past u64 that the checker reports (E0911): neither ir emit nor build lowers it
+    let over = "fn local<const N: usize>() -> u64 {\n    let a = [1u64; N];\n    return a[0];\n}\n\nfn main() -> i32 {\n    return local::<4611686018427387904>() as% i32;\n}\n";
+    let eo = emit_pkg(over, "", false, false, "x86_64-linux", 0);
+    debug.assert(eo.code == fmt_cmd.EXIT_USER && !eo.has_elf && eo.elf.len() == 0 && fmt_cmd.refused_stage(eo.err.as_slice()).is_none() && test_kit.has(eo.err.as_slice(), "E0911"), "ir emit: exit 1 on E0911, no text");
+    let bo = run_with("app", false, "", "", over, true, false, false, "x86_64-linux", Option.None, 0, "", false);
+    debug.assert(bo.code == fmt_cmd.EXIT_USER && !bo.has_elf && fmt_cmd.refused_stage(bo.err.as_slice()).is_none() && test_kit.has(bo.err.as_slice(), "E0911"), "build: exit 1 on E0911, no ELF");
+    // an unworded body error (`typeck`): refused cleanly on both ir emit and build
+    let gap = "static M: usize = 1;\ntype A = [u8; M + size_of::<B>()];\ntype B = (u8, A);\nconst K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n";
+    let want = "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n";
+    let e = emit_pkg(gap, "", false, false, "x86_64-linux", 0);
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && !e.has_elf && e.elf.len() == 0 && test_kit.has(e.err.as_slice(), want), "ir emit: exit 2, the not-lowered line, no text");
-    let b = run_with("app", false, "", "", src, true, false, false, "x86_64-linux", Option.None, 0, "", false);
+    let b = run_with("app", false, "", "", gap, true, false, false, "x86_64-linux", Option.None, 0, "", false);
     debug.assert(b.code == fmt_cmd.EXIT_USAGE && !b.has_elf && test_kit.has(b.err.as_slice(), want), "build: exit 2, the not-lowered line, no ELF");
 }
 
 test fn check_refuses_what_only_lowering_finds() {
-    // stage0's checker rejects each: a size past u64 and a type with no layout per instance
-    // (E0911)
+    // stage1's checker reports each instance limit or layout gap as E0911 on check and build
     let srcs = [
         "fn local<const N: usize>() -> u64 {\n    let a = [1u64; N];\n    return a[0];\n}\n\nfn main() -> i32 {\n    return local::<4611686018427387904>() as% i32;\n}\n",
         "fn any<T>() -> usize {\n    return size_of::<T>();\n}\n\nfn main() -> i32 {\n    return any::<str>() as% i32;\n}\n",
@@ -720,9 +725,8 @@ test fn check_refuses_what_only_lowering_finds() {
     for k in 0..srcs.len() {
         let c = run_with("app", false, "", "", srcs[k], false, false, false, "x86_64-linux", Option.None, 0, "", false);
         let b = run_with("app", false, "", "", srcs[k], true, false, false, "x86_64-linux", Option.None, 0, "", false);
-        let st = fmt_cmd.refused_stage(c.err.as_slice());
-        debug.assert(c.code == fmt_cmd.EXIT_USAGE && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck"), srcs[k]);
-        debug.assert(b.code == fmt_cmd.EXIT_USAGE && c.err.as_slice().eq(b.err.as_slice()), "check says the line build says");
+        debug.assert(c.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(c.err.as_slice()).is_none() && test_kit.has(c.err.as_slice(), "E0911"), srcs[k]);
+        debug.assert(b.code == fmt_cmd.EXIT_USER && !b.has_elf && c.err.as_slice().eq(b.err.as_slice()), "check says the diagnostics build says");
     }
     // an instance with a layout: the check is whole
     let ok = "fn ok<const N: usize>() -> usize {\n    return size_of::<[u8; N]>();\n}\n\nfn main() -> i32 {\n    return ok::<1099511627776>() as% i32;\n}\n";
@@ -1683,4 +1687,39 @@ test fn layout_cycles_and_ptr_sizeof_build_status() {
 
     let enum_first = run_cli("app", false, "", "", "enum E { A([u8; C]), B }\nconst C: usize = size_of::<E>();\nfn main() -> i32 { return 0; }\n", &cli);
     debug.assert(enum_first.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(enum_first.err.as_slice()).is_none() && test_kit.has(enum_first.err.as_slice(), "E0911") && !test_kit.has(enum_first.err.as_slice(), "E0904"), "adt-first layout cycle reports E0911 only");
+}
+
+// Constant indices substituted into inlined slice bounds guards (`ge`, `le`, `gt`, `not`) pass the
+// release bounds audit without skipping the check on arrays or untaken paths.
+test fn release_inlined_const_cond_bounds_builds() {
+    let src = "import std.string;\nfn g_ge<T>(xs: &[u32], i: usize) -> u32 {\n    if !needs_drop::<T>() {\n        if i >= xs.len() {\n            return 0;\n        }\n    }\n    return xs[i];\n}\nfn g_le(xs: &[u32], i: usize) -> u32 {\n    if xs.len() <= i { return 0; }\n    return xs[i];\n}\nfn g_gt(xs: &[u32], i: usize) -> u32 {\n    if xs.len() > i { return xs[i]; }\n    return 0;\n}\nfn g_not(xs: &[u32], i: usize) -> u32 {\n    if !(i < xs.len()) { return 0; }\n    return xs[i];\n}\nfn main() -> i32 {\n    let xs: [u32; 2] = [1, 2];\n    let a = g_ge::<u32>(&xs, 100) + g_ge::<u32>(&xs, 1) + g_ge::<string.String>(&xs, 0);\n    let b = g_le(&xs, 100) + g_gt(&xs, 100) + g_not(&xs, 100);\n    return (a + b) as% i32 - 3;\n}\n";
+    let rel = run_with_dir("app", false, "", "", src, true, true, "x86_64-linux", Option.None, 0, "", false);
+    debug.assert(rel.code == fmt_cmd.EXIT_OK && rel.has_elf, "release build passes audit on inlined negated bounds guards");
+    debug.assert(is_x64_elf(rel.elf.as_slice()), "release build emits ELF");
+}
+
+// Body errors reported at the fn name token (`E0911` frame/return-value limits and `E0005` `type`)
+// satisfy `unworded_body_error`, while non-body errors at the same offset still refuse unworded
+// body errors.
+test fn body_diags_at_fn_name_cover_body_error_without_hiding_other_decl_errors() {
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str("app");
+    cli.conformance = true;
+
+    let ok_cases = [
+        ("fn big_frame() {\n    let a = [0u8; 260000000];\n    let b = [0u8; 260000000];\n    let c = [0u8; 260000000];\n    let _ = (a[0], b[0], c[0]);\n}\nfn main() -> i32 {\n    return 0;\n}\n", "E0911"),
+        ("fn big_ret() -> [u8; 268435457] {\n    loop {}\n}\nfn main() -> i32 {\n    return 0;\n}\n", "E0911"),
+        ("fn over_ret() -> [[u8; 1099511627776]; 1099511627776] {\n    loop {}\n}\nfn main() -> i32 {\n    return 0;\n}\n", "E0911"),
+        ("struct P<T> {\n    pub x: T,\n    pub next: *const P<(T, T)>,\n}\nfn keep(p: &P<u32>) -> &P<u32> from p ensures(true) {\n    return p;\n}\nfn main() -> i32 {\n    return 0;\n}\n", "E0005"),
+    ];
+    for i in 0..ok_cases.len() {
+        let (src, code) = ok_cases[i];
+        let r = run_cli("app", false, "", "", src, &cli);
+        debug.assert(r.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(r.err.as_slice()).is_none() && test_kit.has(r.err.as_slice(), code), code);
+    }
+
+    let non_body = "struct U {\n    v: usize,\n}\nimpl U {\n    fn f(&self) -> usize {\n        return self.v;\n    }\n}\nconst U0: U = U.{ v: 1 };\nextern \"C\" fn __stave_bug() {\n    let _ = [0u8; U0.f() + size_of::<u32, u32>()];\n}\nfn main() -> i32 {\n    return 0;\n}\n";
+    let nb = run_cli("app", false, "", "", non_body, &cli);
+    let st = fmt_cmd.refused_stage(nb.err.as_slice());
+    debug.assert(nb.code == fmt_cmd.EXIT_USAGE && test_kit.has(nb.err.as_slice(), "E0812") && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck"), "non-body error at fn name does not mask unworded body error");
 }

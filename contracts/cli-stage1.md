@@ -253,8 +253,10 @@ The post-opt bounds audit is the audit of checked-ir.md "Loading" step 5 on the 
 `opt`, which the full passes reach by inlining calls and substituting arguments for params: the
 call summaries and `&` param fields its facts read may be gone there. At level `opt` only it also
 accepts, each from the body alone: a `get` / `set` index constant at or past the array length (it
-traps `Bounds` where it stands, opt-passes.md P4); a loop bound (`cbr (lt k n)`) whose index is a
-`u64` constant `k` and `n` a slice's length; an index that is an int `load` read again, when an
+traps `Bounds` where it stands, opt-passes.md P4); a loop bound (`cbr` whose taken or untaken
+condition unwraps `not` to `k < n` or `n > k`, or `k <= m < n` / `k < m <= n` / `k < m == n`)
+whose index is a `u64` constant `k` (or non-negative value proved below `m`) and `n` a slice's
+length; an index that is an int `load` read again, when an
 earlier `load` of the same address dominates it and no op on any path between may write memory
 (the address a field path, through no `UnsafeCell`, from a `slot` or a `&T` param; like the field
 facts of a `&T` param, this assumes no other thread writes there meanwhile: such a write, which

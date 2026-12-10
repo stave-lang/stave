@@ -875,26 +875,91 @@ fn dominating_check(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, che
     return NONE;
 }
 
-fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
+// Whether `idx` (already known non-negative) is at or below `k_lim` (or strictly below when
+// `!is_lt`).
+fn idx_below_const(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, k_lim: u64, is_lt: bool) -> bool {
+    let (ok_k, k_idx) = konst(m, bm, idx);
+    if ok_k { return if is_lt then k_idx <= k_lim else k_idx < k_lim; }
+    let (ok_t, t) = bfacts_fold.fold_no_emit(m, bm, idx);
+    if !ok_t { return false; }
+    let k_term = bfacts_fold.term_const(k_lim);
+    let mut dummy = vec.Vec::<u32>.new();
+    let pr = if is_lt then bfacts.prove_le(bm, fg, g, i, t, k_term) else bfacts.prove_lt(bm, fg, g, i, t, k_term, false, &mut dummy);
+    return pr.kind != bfacts.PR_NONE;
+}
+
+// At level `opt`, any edge comparison whose effective sense proves `idx < target` (including
+// negated/swapped compares and constant-bounded `idx <= k < len`, `idx < k <= len`, or
+// `idx < k == len` against a slice's length).
+fn opt_loop_cond(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    fg: &bfacts.FuncGraph,
+    g: &cfg.Cfg,
+    i: u32,
+    cond: bfacts_fold.Opnd,
+    pol: bool,
+    idx: bfacts_fold.Opnd,
+    p: bfacts_fold.Opnd,
+    has_len: bool,
+    arr_len: u64,
+    is_vec: bool,
+    lanes: u64,
+) -> bool {
+    let (ok_c, eff, _, x, y) = bfacts.cond_cmp(m, bm, cond, pol);
+    if !ok_c { return false; }
+    if eff < 4 {
+        let is_lt = eff == 0 || eff == 3;
+        let lo = if (eff & 1) == 0 then x else y;
+        let hi = if (eff & 1) == 0 then y else x;
+        if !target_ok(m, bm, hi, p, has_len, arr_len, is_vec, lanes) { return false; }
+        if is_lt && lo.kind == idx.kind && lo.id == idx.id { return true; }
+        if !has_len {
+            let (ok_lo, k_lo) = konst(m, bm, lo);
+            if ok_lo && idx_below_const(m, bm, fg, g, i, idx, k_lo, is_lt) { return true; }
+        }
+        return false;
+    }
+    if eff == 4 && !has_len {
+        if target_ok(m, bm, y, p, has_len, arr_len, is_vec, lanes) {
+            let (ok_x, kx) = konst(m, bm, x);
+            if ok_x && idx_below_const(m, bm, fg, g, i, idx, kx, false) { return true; }
+        }
+        if target_ok(m, bm, x, p, has_len, arr_len, is_vec, lanes) {
+            let (ok_y, ky) = konst(m, bm, y);
+            if ok_y && idx_below_const(m, bm, fg, g, i, idx, ky, false) { return true; }
+        }
+    }
+    return false;
+}
+
+fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
     // At level `opt` the index may be a constant a param was replaced by, against a slice's length:
-    // one a `u64` holds is non-negative, and the `lt` against that `usize` length compares
-    // unsigned. Against an array's constant length the `lt` would compare two untyped constants,
-    // and a constant below that length has its proof already, so there it is refused.
+    // one a `u64` holds is non-negative, and the comparison against that `usize` length compares
+    // unsigned. Against an array's constant length the comparison would compare two untyped
+    // constants, and a constant below that length has its proof already, so there it is refused.
     if !unsigned_op(m, bm, idx) && !(m.level == model.LEVEL_OPT && !has_len && konst(m, bm, idx).0) { return NONE; }
     let mut t = bm.block_of.as_slice()[i as usize] as usize;
     while t < g.nb {
         let (ok_e, top, pol) = g.edge_cond(m, bm.blo, t);
-        if ok_e && pol {
+        if ok_e {
             let d = g.single_from.as_slice()[t];
-            let ci = def_inst_of(bm, bfacts_fold.opnd_at(m, top as usize));
-            if ci != NONE {
-                let row = bm.inst_row.as_slice()[ci as usize] as usize;
-                if m.ins_op.as_slice()[row] == ops.IR_T_KW_LT && m.ins_opnd_n.as_slice()[row] >= 2 {
-                    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
-                    let a0 = bfacts_fold.opnd_at(m, ol);
-                    let a1 = bfacts_fold.opnd_at(m, ol + 1);
-                    if a0.kind == idx.kind && a0.id == idx.id && target_ok(m, bm, a1, p, has_len, arr_len, is_vec, lanes) {
-                        return d;
+            let cond = bfacts_fold.opnd_at(m, top as usize);
+            if m.level == model.LEVEL_OPT {
+                if opt_loop_cond(m, bm, fg, g, i, cond, pol, idx, p, has_len, arr_len, is_vec, lanes) {
+                    return d;
+                }
+            } else if pol {
+                let ci = def_inst_of(bm, cond);
+                if ci != NONE {
+                    let row = bm.inst_row.as_slice()[ci as usize] as usize;
+                    if m.ins_op.as_slice()[row] == ops.IR_T_KW_LT && m.ins_opnd_n.as_slice()[row] >= 2 {
+                        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+                        let a0 = bfacts_fold.opnd_at(m, ol);
+                        let a1 = bfacts_fold.opnd_at(m, ol + 1);
+                        if a0.kind == idx.kind && a0.id == idx.id && target_ok(m, bm, a1, p, has_len, arr_len, is_vec, lanes) {
+                            return d;
+                        }
                     }
                 }
             }
@@ -1017,7 +1082,7 @@ fn guard_of(
             return (true, GK_PROOF, NONE, Proof.{ kind: PK_SLICE_BASE, a: 0, b: 0, has_base: false, base: NONE });
         }
     }
-    let br = loop_bound(m, bm, g, i, idx, p, has_len, arr_len, is_vec, lanes);
+    let br = loop_bound(m, bm, fg, g, i, idx, p, has_len, arr_len, is_vec, lanes);
     if br != NONE {
         let pk = if is_vec then PK_CHUNK_LOOP else PK_LOOP_BOUND;
         return (true, GK_PROOF, NONE, Proof.{ kind: pk, a: if is_vec then 0u64 else br as u64, b: 0, has_base: false, base: NONE });

@@ -121,6 +121,12 @@ pub struct Fl {
     pub tbad: bool,
     pub cast: bool,
     pub unit_open: bool,
+    // unmade ADTs from pointer casts, un-substituted cast types, and nodes hitting `layout.TALL`
+    pub cast_adts: vec.Vec<u32>,
+    pub cast_sub_ty: vec.Vec<u32>,
+    pub cast_sub_lo: vec.Vec<u32>,
+    pub cast_sub_args: vec.Vec<u32>,
+    pub refused_nodes: vec.Vec<u32>,
 }
 
 pub fn flow_new() -> Fl {
@@ -173,10 +179,21 @@ pub fn flow_new() -> Fl {
         tbad: false,
         cast: false,
         unit_open: false,
+        cast_adts: vec.Vec::<u32>.new(),
+        cast_sub_ty: vec.Vec::<u32>.new(),
+        cast_sub_lo: col.filled(1, 0u32),
+        cast_sub_args: vec.Vec::<u32>.new(),
+        refused_nodes: vec.Vec::<u32>.new(),
     };
 }
 
 impl Fl {
+    pub fn push_cast_sub(&mut self, ty: u32, args: &[u32]) {
+        self.cast_sub_ty.push(ty);
+        self.cast_sub_args.extend_from_slice(args);
+        self.cast_sub_lo.push(self.cast_sub_args.len() as% u32);
+    }
+
     // The slot of key k (made: unk when unk_new).
     pub fn slot(&mut self, k: u64, unk_new: bool) -> u32 {
         let n = self.top.len() as% u32;
@@ -489,6 +506,13 @@ pub fn src_slot_for(fl: &mut Fl, x: &In, inst_n: u32, src: u8, val: u32) -> (u8,
     return (src, val);
 }
 
+fn record_cast_sub(tab: &types.Table, fl: &mut Fl, raw: u32, args: &[u32]) -> bool {
+    if raw == NONE || raw == UNK || raw == ERR || (raw as usize) >= tab.len() { return false; }
+    if tab.subst_height(raw, args) > types.MAX_HEIGHT { return true; }
+    fl.push_cast_sub(raw, args);
+    return false;
+}
+
 // The fn-value events of fn node n's body (decl d, target rows `rows`).
 pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &mut Fl, of_decl: &[u32], g_open: &mut [bool], g_exit: &mut [bool], n: u32, d: u32, rows: &[u32], follow: bool, pos: &[u8], f_tok: &[u32], f_row: &[u32], f_called: &[bool]) {
     let tree = x.tree;
@@ -680,6 +704,8 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
     // a cast to a raw pointer may write a fn value no event shows
     if x.ix.pkg_kind(d) == PK_USER {
         let mut p_tys = vec.Vec::<u32>.new();
+        let mut need_adts = vec.Vec::<u32>.new();
+        let mut node_refused = false;
         for r in lo..top {
             if tree.kind.as_slice()[r] != node_kinds.KIND_CAST { continue; }
             let a = tree.tok.as_slice()[r];
@@ -688,16 +714,24 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
                 let t = x.nty[r];
                 if t != NONE && t != UNK && t != ERR && (t as usize) < tab.len() && tab.tag_of(t) == types.TK_PTR { fl.cast = true; }
             } else {
-                let ct = x.ix.sub(tab, st_ix, x.nty[r]);
+                let raw_ct = x.nty[r];
+                let ct = x.ix.sub(tab, st_ix, raw_ct);
                 let cks = tree.kids.row(r);
-                let ft = if cks.len() > 0 then x.ix.sub(tab, st_ix, x.nty[base + cks[0] as usize]) else NONE;
-                cg_whole.cast_poison_fn_types(tab, x.pa, ft, ct, &mut p_tys);
+                let raw_ft = if cks.len() > 0 then x.nty[base + cks[0] as usize] else NONE;
+                let ft = if raw_ft != NONE then x.ix.sub(tab, st_ix, raw_ft) else NONE;
+                let args = st_ix.entered();
+                if ct == NONE && record_cast_sub(tab, fl, raw_ct, args) { node_refused = true; }
+                let ptr_cast = ct == NONE || (ct != ERR && (ct as usize) < tab.len() && tab.tag_of(ct) == types.TK_PTR);
+                if ptr_cast && ft == NONE && record_cast_sub(tab, fl, raw_ft, args) { node_refused = true; }
+                if cg_whole.cast_poison_fn_types(tab, x.pa, ft, ct, &mut p_tys, &mut need_adts) { node_refused = true; }
+                fl.cast_adts.extend_from_slice(need_adts.as_slice());
                 for pi in 0..p_tys.len() {
                     let pk_id = fn_key(tab, fl, p_tys.as_slice()[pi]);
                     if pk_id != NONE { fl.k_poison.as_mut_slice()[pk_id as usize] = true; }
                 }
             }
         }
+        if node_refused { fl.refused_nodes.push(n); }
     }
     if !follow {
         for i in s0..fl.s_from.len() {

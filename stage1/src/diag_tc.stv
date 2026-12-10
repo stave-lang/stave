@@ -743,10 +743,9 @@ fn binds(ds: &decls.Decls, md: &modules.Modules, home: u32, s: u32) -> bool {
     return false;
 }
 
-// The arguments of trait instance key x (`tc_method.inst_key`) as stage0 shows them, joined by
-// `, `: a type by its spelling, a value in decimal, any other const `_`.
-fn inst_text(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], x: u32) {
-    let xs = sg.cx.tab.x(x);
+// Generic arguments `xs` (3 words each) as stage0 shows them, joined by `, `: a type by its
+// spelling, a value in decimal, any other const `_`.
+pub fn args_text(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], xs: &[u32]) {
     let mut one = vec.Vec::<u8>.new();
     let mut k: usize = 0;
     while k + 2 < xs.len() {
@@ -761,6 +760,12 @@ fn inst_text(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &inter
         }
         k = k + 3;
     }
+}
+
+// The arguments of trait instance key x (`tc_method.inst_key`) as stage0 shows them, joined by
+// `, `.
+fn inst_text(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, sc: &[u32], x: u32) {
+    args_text(out, sg, ds, nm, sc, sg.cx.tab.x(x));
 }
 
 // The holes `params`, `ret`, `args` of E0908 case `impls-static` (stage0's `pick_fix`): the

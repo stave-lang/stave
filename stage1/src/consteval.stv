@@ -773,10 +773,12 @@ pub struct Cx {
     pub ctor_plo: vec.Vec<u32>,
     pub ctor_pn: vec.Vec<u32>,
     pub ctor_ptys: vec.Vec<u32>,
-    // Memoized concrete type layouts for `MAX_DATA_BYTES` checks.
+    // Memoized concrete type layouts for `MAX_DATA_BYTES` and size/frame checks.
     pub lay_st: vec.Vec<u8>,
     pub lay_sz: vec.Vec<u64>,
     pub lay_al: vec.Vec<u64>,
+    pub lay_h: vec.Vec<u32>,
+    pub lay_unk_d: vec.Vec<u32>,
 }
 
 impl Cx {
@@ -1753,6 +1755,218 @@ pub fn fields_of(cx: &mut Cx, ds: &decls.Decls, d: u32) -> (usize, usize) {
 // ---------- Concrete layout & `MAX_DATA_BYTES` check ----------
 
 const LS_BUSY: u8 = 4;
+const LS_UNSEEN: u8 = 5;
+
+struct LayStack {
+    t: vec.Vec<u32>,
+    prev_st: vec.Vec<u8>,
+    depth: vec.Vec<u32>,
+    tag: vec.Vec<u8>,
+    len: vec.Vec<u64>,
+    maxh: vec.Vec<u32>,
+    next: vec.Vec<u32>,
+    plo: vec.Vec<u32>,
+    pn: vec.Vec<u32>,
+    glo: vec.Vec<u32>,
+    gn: vec.Vec<u32>,
+    rlo: vec.Vec<u32>,
+    rn: vec.Vec<u32>,
+    parts: vec.Vec<u32>,
+    gargs: vec.Vec<u32>,
+    rsz: vec.Vec<u64>,
+    ral: vec.Vec<u64>,
+}
+
+fn lay_stack_new() -> LayStack {
+    return LayStack.{
+        t: vec.Vec::<u32>.new(),
+        prev_st: vec.Vec::<u8>.new(),
+        depth: vec.Vec::<u32>.new(),
+        tag: vec.Vec::<u8>.new(),
+        len: vec.Vec::<u64>.new(),
+        maxh: vec.Vec::<u32>.new(),
+        next: vec.Vec::<u32>.new(),
+        plo: vec.Vec::<u32>.new(),
+        pn: vec.Vec::<u32>.new(),
+        glo: vec.Vec::<u32>.new(),
+        gn: vec.Vec::<u32>.new(),
+        rlo: vec.Vec::<u32>.new(),
+        rn: vec.Vec::<u32>.new(),
+        parts: vec.Vec::<u32>.new(),
+        gargs: vec.Vec::<u32>.new(),
+        rsz: vec.Vec::<u64>.new(),
+        ral: vec.Vec::<u64>.new(),
+    };
+}
+
+fn lay_grow(cx: &mut Cx, t: u32) {
+    while cx.lay_st.len() <= t as usize {
+        cx.lay_st.push(LS_UNSEEN);
+        cx.lay_sz.push(0);
+        cx.lay_al.push(0);
+        cx.lay_h.push(0);
+        cx.lay_unk_d.push(layout.MAX_DEPTH);
+    }
+}
+
+fn lay_cache_ok(cx: &mut Cx, t: u32, st: u8, sz: u64, al: u64, h: u32) {
+    lay_grow(cx, t);
+    let i = t as usize;
+    cx.lay_st.as_mut_slice()[i] = st;
+    cx.lay_sz.as_mut_slice()[i] = sz;
+    cx.lay_al.as_mut_slice()[i] = al;
+    cx.lay_h.as_mut_slice()[i] = h;
+}
+
+fn lay_cache_unk(cx: &mut Cx, t: u32, depth: u32, hit_limit: bool, hit_busy: bool) {
+    lay_grow(cx, t);
+    let i = t as usize;
+    let d = if hit_limit || hit_busy then depth else 0u32;
+    if cx.lay_st.as_slice()[i] == layout.LS_UNK {
+        if d < cx.lay_unk_d.as_slice()[i] { cx.lay_unk_d.as_mut_slice()[i] = d; }
+    } else {
+        cx.lay_st.as_mut_slice()[i] = layout.LS_UNK;
+        if d < cx.lay_unk_d.as_slice()[i] { cx.lay_unk_d.as_mut_slice()[i] = d; }
+    }
+}
+
+fn lay_pop(stk: &mut LayStack) {
+    let fi = stk.t.len() - 1;
+    let plo = stk.plo.as_slice()[fi] as usize;
+    let glo = stk.glo.as_slice()[fi] as usize;
+    let rlo = stk.rlo.as_slice()[fi] as usize;
+    stk.parts.truncate(plo);
+    stk.gargs.truncate(glo);
+    stk.rsz.truncate(rlo);
+    stk.ral.truncate(rlo);
+    stk.t.truncate(fi);
+    stk.prev_st.truncate(fi);
+    stk.depth.truncate(fi);
+    stk.tag.truncate(fi);
+    stk.len.truncate(fi);
+    stk.maxh.truncate(fi);
+    stk.next.truncate(fi);
+    stk.plo.truncate(fi);
+    stk.pn.truncate(fi);
+    stk.glo.truncate(fi);
+    stk.gn.truncate(fi);
+    stk.rlo.truncate(fi);
+    stk.rn.truncate(fi);
+}
+
+fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u32) -> (bool, u8, u64, u64, u32, bool, bool) {
+    if t == NONE || t == types.ERR { return (true, layout.LS_UNK, 0, 0, 0, false, false); }
+    if depth >= layout.MAX_DEPTH { return (true, layout.LS_UNK, 0, 0, 0, true, false); }
+    lay_grow(cx, t);
+    let st0 = cx.lay_st.as_slice()[t as usize];
+    if st0 == layout.LS_OK || st0 == layout.LS_OVER {
+        let h0 = cx.lay_h.as_slice()[t as usize];
+        if depth + h0 < layout.MAX_DEPTH {
+            return (true, st0, cx.lay_sz.as_slice()[t as usize], cx.lay_al.as_slice()[t as usize], h0, false, false);
+        }
+        return (true, layout.LS_UNK, 0, 0, 0, true, false);
+    }
+    if st0 == layout.LS_UNK {
+        let ud = cx.lay_unk_d.as_slice()[t as usize];
+        if depth >= ud { return (true, layout.LS_UNK, 0, 0, 0, ud > 0, false); }
+    }
+    if st0 == LS_BUSY { return (true, layout.LS_UNK, 0, 0, 0, false, true); }
+    let tag = cx.tab.tag_of(t);
+    let a = cx.tab.a_of(t);
+    let b = cx.tab.b_of(t);
+    if tag == types.TK_INT {
+        let s: u64 = if b == types.W_8 then 1 else if b == types.W_16 then 2 else if b == types.W_32 then 4 else 8;
+        lay_cache_ok(cx, t, layout.LS_OK, s, s, 0);
+        return (true, layout.LS_OK, s, s, 0, false, false);
+    }
+    if tag == types.TK_FLOAT {
+        let s: u64 = if a == 1 then 4 else if a == 2 then 8 else 2;
+        lay_cache_ok(cx, t, layout.LS_OK, s, s, 0);
+        return (true, layout.LS_OK, s, s, 0, false, false);
+    }
+    if tag == types.TK_BOOL {
+        lay_cache_ok(cx, t, layout.LS_OK, 1, 1, 0);
+        return (true, layout.LS_OK, 1, 1, 0, false, false);
+    }
+    if tag == types.TK_CHAR {
+        lay_cache_ok(cx, t, layout.LS_OK, 4, 4, 0);
+        return (true, layout.LS_OK, 4, 4, 0, false, false);
+    }
+    if tag == types.TK_NEVER {
+        lay_cache_ok(cx, t, layout.LS_OK, 0, 1, 0);
+        return (true, layout.LS_OK, 0, 1, 0, false, false);
+    }
+    if tag == types.TK_REF || tag == types.TK_PTR {
+        let it = cx.tab.tag_of(b);
+        let s: u64 = if it == types.TK_STR || it == types.TK_SLICE then 16 else 8;
+        lay_cache_ok(cx, t, layout.LS_OK, s, 8, 0);
+        return (true, layout.LS_OK, s, 8, 0, false, false);
+    }
+    if tag == types.TK_FN {
+        lay_cache_ok(cx, t, layout.LS_OK, 16, 8, 0);
+        return (true, layout.LS_OK, 16, 8, 0, false, false);
+    }
+    if tag == types.TK_MASK {
+        let s = (a as u64 / 8) * (b as u64);
+        lay_cache_ok(cx, t, layout.LS_OK, s, s, 0);
+        return (true, layout.LS_OK, s, s, 0, false, false);
+    }
+    let plo = stk.parts.len() as% u32;
+    let glo = stk.gargs.len() as% u32;
+    let rlo = stk.rsz.len() as% u32;
+    let mut flen: u64 = 0;
+    if tag == types.TK_VECTOR {
+        stk.parts.push(a);
+        flen = b as u64;
+    } else if tag == types.TK_ARRAY {
+        let len = arr_len(&cx.tab, t);
+        if len == NO_TY {
+            lay_cache_unk(cx, t, depth, false, false);
+            return (true, layout.LS_UNK, 0, 0, 0, false, false);
+        }
+        stk.parts.push(a);
+        flen = len;
+    } else if tag == types.TK_RANGE {
+        stk.parts.push(a);
+    } else if tag == types.TK_TUPLE {
+        stk.parts.extend_from_slice(cx.tab.x(t));
+    } else if tag == types.TK_ADT {
+        let d = a as usize;
+        if d >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[d] == NONE {
+            lay_cache_unk(cx, t, depth, false, false);
+            return (true, layout.LS_UNK, 0, 0, 0, false, false);
+        }
+        if d < cx.wait.len() && cx.wait.as_slice()[d] {
+            return (true, layout.LS_PEND, 0, 0, 0, false, false);
+        }
+        stk.gargs.extend_from_slice(cx.tab.x(t));
+        let vlo = cx.adt_vlo.as_slice()[d] as usize;
+        let vn = cx.adt_vn.as_slice()[d] as usize;
+        for v in 0..vn {
+            let flo = cx.var_flo.as_slice()[vlo + v] as usize;
+            let fn_ = cx.var_fn.as_slice()[vlo + v] as usize;
+            stk.parts.extend_from_slice(&cx.fld_ty.as_slice()[flo..flo + fn_]);
+        }
+    } else {
+        lay_cache_unk(cx, t, depth, false, false);
+        return (true, layout.LS_UNK, 0, 0, 0, false, false);
+    }
+    cx.lay_st.as_mut_slice()[t as usize] = LS_BUSY;
+    stk.t.push(t);
+    stk.prev_st.push(st0);
+    stk.depth.push(depth);
+    stk.tag.push(tag);
+    stk.len.push(flen);
+    stk.maxh.push(0);
+    stk.next.push(0);
+    stk.plo.push(plo);
+    stk.pn.push((stk.parts.len() as% u32) - plo);
+    stk.glo.push(glo);
+    stk.gn.push((stk.gargs.len() as% u32) - glo);
+    stk.rlo.push(rlo);
+    stk.rn.push(0);
+    return (false, 0, 0, 0, 0, false, false);
+}
 
 fn has_params_or_err(tab: &types.Table, ty: u32) -> bool {
     if ty == NONE || ty == types.ERR { return true; }
@@ -1799,179 +2013,202 @@ fn lay_record(ss: &[u64], als: &[u64], start: u64) -> (bool, u64, u64) {
 }
 
 // Concrete byte size and alignment of type `t` (`layout.LS_*`), memoized on `Cx`.
-pub rec fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u64, u64) {
-    if t == NONE || t == types.ERR || depth >= layout.MAX_DEPTH { return (layout.LS_UNK, 0, 0); }
-    while cx.lay_st.len() <= t as usize {
-        cx.lay_st.push(layout.LS_UNK);
-        cx.lay_sz.push(0);
-        cx.lay_al.push(0);
-    }
-    let st0 = cx.lay_st.as_slice()[t as usize];
-    if st0 == layout.LS_OK || st0 == layout.LS_OVER {
-        return (st0, cx.lay_sz.as_slice()[t as usize], cx.lay_al.as_slice()[t as usize]);
-    }
-    if st0 == LS_BUSY { return (layout.LS_UNK, 0, 0); }
-    let tag = cx.tab.tag_of(t);
-    let a = cx.tab.a_of(t);
-    let b = cx.tab.b_of(t);
-    if tag == types.TK_INT {
-        let s: u64 = if b == types.W_8 then 1 else if b == types.W_16 then 2 else if b == types.W_32 then 4 else 8;
-        cx.lay_st.as_mut_slice()[t as usize] = layout.LS_OK;
-        cx.lay_sz.as_mut_slice()[t as usize] = s;
-        cx.lay_al.as_mut_slice()[t as usize] = s;
-        return (layout.LS_OK, s, s);
-    }
-    if tag == types.TK_FLOAT {
-        let s: u64 = if a == 1 then 4 else if a == 2 then 8 else 2;
-        cx.lay_st.as_mut_slice()[t as usize] = layout.LS_OK;
-        cx.lay_sz.as_mut_slice()[t as usize] = s;
-        cx.lay_al.as_mut_slice()[t as usize] = s;
-        return (layout.LS_OK, s, s);
-    }
-    if tag == types.TK_BOOL { return (layout.LS_OK, 1, 1); }
-    if tag == types.TK_CHAR { return (layout.LS_OK, 4, 4); }
-    if tag == types.TK_NEVER { return (layout.LS_OK, 0, 1); }
-    if tag == types.TK_REF || tag == types.TK_PTR {
-        let it = cx.tab.tag_of(b);
-        let s: u64 = if it == types.TK_STR || it == types.TK_SLICE then 16 else 8;
-        return (layout.LS_OK, s, 8);
-    }
-    if tag == types.TK_FN { return (layout.LS_OK, 16, 8); }
-    if tag == types.TK_MASK {
-        let s = (a as u64 / 8) * (b as u64);
-        return (layout.LS_OK, s, s);
-    }
-    cx.lay_st.as_mut_slice()[t as usize] = LS_BUSY;
-    let mut res = (layout.LS_UNK, 0u64, 0u64);
-    if tag == types.TK_VECTOR {
-        let (es, ez, _) = type_layout(cx, ds, a, depth + 1);
-        if es == layout.LS_OK {
-            let (hi, lo) = ez.mul_wide(b as u64);
-            res = if hi == 0 then (layout.LS_OK, lo, lo) else (layout.LS_OVER, 0, 0);
-        } else {
-            res = (es, 0, 0);
-        }
-    } else if tag == types.TK_ARRAY {
-        let len = arr_len(&cx.tab, t);
-        if len != NO_TY {
-            let (es, ez, ea) = type_layout(cx, ds, a, depth + 1);
-            if es == layout.LS_OK {
-                let (hi, lo) = ez.mul_wide(len);
-                res = if hi == 0 then (layout.LS_OK, lo, ea) else (layout.LS_OVER, 0, 0);
+pub fn type_layout(cx: &mut Cx, ds: &decls.Decls, t: u32, depth: u32) -> (u8, u64, u64) {
+    let mut stk = lay_stack_new();
+    let (imm, st0, sz0, al0, _, _, _) = lay_enter(cx, ds, &mut stk, t, depth);
+    if imm { return (st0, sz0, al0); }
+    let mut has_done = false;
+    let mut d_st = layout.LS_UNK;
+    let mut d_sz: u64 = 0;
+    let mut d_al: u64 = 0;
+    let mut d_h: u32 = 0;
+    let mut d_lim = false;
+    let mut d_busy = false;
+    loop {
+        if has_done {
+            has_done = false;
+            if stk.t.len() == 0 { return (d_st, d_sz, d_al); }
+            let fi = stk.t.len() - 1;
+            let pt = stk.t.as_slice()[fi];
+            let p_prev = stk.prev_st.as_slice()[fi];
+            let p_depth = stk.depth.as_slice()[fi];
+            if d_st == layout.LS_OK {
+                if d_h + 1 > stk.maxh.as_slice()[fi] { stk.maxh.as_mut_slice()[fi] = d_h + 1; }
+                stk.rsz.push(d_sz);
+                stk.ral.push(d_al);
+                let rn = stk.rn.as_slice()[fi];
+                stk.rn.as_mut_slice()[fi] = rn + 1;
+            } else if d_st == layout.LS_PEND {
+                lay_grow(cx, pt);
+                cx.lay_st.as_mut_slice()[pt as usize] = p_prev;
+                lay_pop(&mut stk);
+                has_done = true;
+                continue;
+            } else if d_st == layout.LS_OVER {
+                let mut h = stk.maxh.as_slice()[fi];
+                if d_h + 1 > h { h = d_h + 1; }
+                lay_cache_ok(cx, pt, layout.LS_OVER, 0, 0, h);
+                lay_pop(&mut stk);
+                d_sz = 0;
+                d_al = 0;
+                d_h = h;
+                d_lim = false;
+                d_busy = false;
+                has_done = true;
+                continue;
             } else {
-                res = (es, 0, 0);
+                lay_cache_unk(cx, pt, p_depth, d_lim, d_busy);
+                lay_pop(&mut stk);
+                d_st = layout.LS_UNK;
+                d_sz = 0;
+                d_al = 0;
+                d_h = 0;
+                has_done = true;
+                continue;
             }
         }
-    } else if tag == types.TK_RANGE {
-        let (es, ez, ea) = type_layout(cx, ds, a, depth + 1);
-        if es == layout.LS_OK {
+        if stk.t.len() == 0 { return (layout.LS_UNK, 0, 0); }
+        let fi = stk.t.len() - 1;
+        let pt = stk.t.as_slice()[fi];
+        let p_depth = stk.depth.as_slice()[fi];
+        let next = stk.next.as_slice()[fi] as usize;
+        let pn = stk.pn.as_slice()[fi] as usize;
+        if next < pn {
+            stk.next.as_mut_slice()[fi] = (next + 1) as% u32;
+            let raw = stk.parts.as_slice()[stk.plo.as_slice()[fi] as usize + next];
+            let mut part_t = raw;
+            if stk.tag.as_slice()[fi] == types.TK_ADT {
+                let glo = stk.glo.as_slice()[fi] as usize;
+                let gn = stk.gn.as_slice()[fi] as usize;
+                let ga = &stk.gargs.as_slice()[glo..glo + gn];
+                if raw == types.ERR || cx.tab.subst_height(raw, ga) > types.MAX_HEIGHT {
+                    lay_cache_unk(cx, pt, p_depth, false, false);
+                    lay_pop(&mut stk);
+                    d_st = layout.LS_UNK;
+                    d_sz = 0;
+                    d_al = 0;
+                    d_h = 0;
+                    d_lim = false;
+                    d_busy = false;
+                    has_done = true;
+                    continue;
+                }
+                part_t = cx.tab.subst(raw, ga);
+            }
+            let (imm, cst, csz, cal, ch, clim, cbusy) = lay_enter(cx, ds, &mut stk, part_t, p_depth + 1);
+            if imm {
+                d_st = cst;
+                d_sz = csz;
+                d_al = cal;
+                d_h = ch;
+                d_lim = clim;
+                d_busy = cbusy;
+                has_done = true;
+            }
+            continue;
+        }
+        let p_tag = stk.tag.as_slice()[fi];
+        let p_len = stk.len.as_slice()[fi];
+        let rlo = stk.rlo.as_slice()[fi] as usize;
+        let rn = stk.rn.as_slice()[fi] as usize;
+        let mut st = layout.LS_UNK;
+        let mut sz: u64 = 0;
+        let mut al: u64 = 0;
+        if p_tag == types.TK_VECTOR {
+            let ez = stk.rsz.as_slice()[rlo];
+            let (hi, lo) = ez.mul_wide(p_len);
+            if hi == 0 {
+                st = layout.LS_OK;
+                sz = lo;
+                al = lo;
+            } else {
+                st = layout.LS_OVER;
+            }
+        } else if p_tag == types.TK_ARRAY {
+            let ez = stk.rsz.as_slice()[rlo];
+            let ea = stk.ral.as_slice()[rlo];
+            let (hi, lo) = ez.mul_wide(p_len);
+            if hi == 0 {
+                st = layout.LS_OK;
+                sz = lo;
+                al = ea;
+            } else {
+                st = layout.LS_OVER;
+            }
+        } else if p_tag == types.TK_RANGE {
+            let ez = stk.rsz.as_slice()[rlo];
+            let ea = stk.ral.as_slice()[rlo];
             let ss = [ez, ez];
             let als = [ea, ea];
-            let (ok, sz, al) = lay_record(&ss, &als, 0);
-            res = if ok then (layout.LS_OK, sz, al) else (layout.LS_OVER, 0, 0);
-        } else {
-            res = (es, 0, 0);
-        }
-    } else if tag == types.TK_TUPLE {
-        let mut parts = vec.Vec::<u32>.new();
-        parts.extend_from_slice(cx.tab.x(t));
-        let mut ss = vec.Vec::<u64>.with_capacity(parts.len());
-        let mut als = vec.Vec::<u64>.with_capacity(parts.len());
-        let mut bad = layout.LS_OK;
-        for k in 0..parts.len() {
-            let (ps, pz, pa) = type_layout(cx, ds, parts.as_slice()[k], depth + 1);
-            if ps != layout.LS_OK {
-                bad = ps;
-                break;
-            }
-            ss.push(pz);
-            als.push(pa);
-        }
-        if bad == layout.LS_OK {
-            let (ok, sz, al) = lay_record(ss.as_slice(), als.as_slice(), 0);
-            res = if ok then (layout.LS_OK, sz, al) else (layout.LS_OVER, 0, 0);
-        } else {
-            res = (bad, 0, 0);
-        }
-    } else if tag == types.TK_ADT {
-        let d = a as usize;
-        if d < cx.adt_vlo.len() && cx.adt_vlo.as_slice()[d] != NONE {
-            if d < cx.wait.len() && cx.wait.as_slice()[d] {
-                res = (layout.LS_PEND, 0, 0);
+            let (ok, rsz, ral) = lay_record(&ss, &als, 0);
+            if ok {
+                st = layout.LS_OK;
+                sz = rsz;
+                al = ral;
             } else {
-                let mut gargs = vec.Vec::<u32>.new();
-                gargs.extend_from_slice(cx.tab.x(t));
-                let vlo = cx.adt_vlo.as_slice()[d] as usize;
-                let vn = cx.adt_vn.as_slice()[d] as usize;
-                let is_enum = ds.kind.as_slice()[d] == decls.DK_ENUM;
-                let mut max_sz: u64 = if is_enum then 4 else 0;
-                let mut max_al: u64 = if is_enum then 4 else 1;
-                let mut bad = layout.LS_OK;
-                let mut ss = vec.Vec::<u64>.new();
-                let mut als = vec.Vec::<u64>.new();
-                for v in 0..vn {
-                    let flo = cx.var_flo.as_slice()[vlo + v] as usize;
-                    let fn_ = cx.var_fn.as_slice()[vlo + v] as usize;
-                    ss.clear();
-                    als.clear();
-                    for f in 0..fn_ {
-                        let raw = cx.fld_ty.as_slice()[flo + f];
-                        if raw == types.ERR || cx.tab.subst_height(raw, gargs.as_slice()) > types.MAX_HEIGHT {
-                            bad = layout.LS_UNK;
-                            break;
-                        }
-                        let ft = cx.tab.subst(raw, gargs.as_slice());
-                        let (ps, pz, pa) = type_layout(cx, ds, ft, depth + 1);
-                        if ps != layout.LS_OK {
-                            bad = ps;
-                            break;
-                        }
-                        ss.push(pz);
-                        als.push(pa);
-                    }
-                    if bad != layout.LS_OK { break; }
-                    let (ok, vsz, val) = lay_record(ss.as_slice(), als.as_slice(), if is_enum then 4 else 0);
-                    if !ok {
-                        bad = layout.LS_OVER;
-                        break;
-                    }
-                    if !is_enum {
-                        max_sz = vsz;
-                        max_al = val;
-                    } else {
-                        if vsz > max_sz { max_sz = vsz; }
-                        if val > max_al { max_al = val; }
-                    }
+                st = layout.LS_OVER;
+            }
+        } else if p_tag == types.TK_TUPLE {
+            let (ok, tsz, tal) = lay_record(&stk.rsz.as_slice()[rlo..rlo + rn], &stk.ral.as_slice()[rlo..rlo + rn], 0);
+            if ok {
+                st = layout.LS_OK;
+                sz = tsz;
+                al = tal;
+            } else {
+                st = layout.LS_OVER;
+            }
+        } else if p_tag == types.TK_ADT {
+            let d = cx.tab.a_of(pt) as usize;
+            let vlo = cx.adt_vlo.as_slice()[d] as usize;
+            let vn = cx.adt_vn.as_slice()[d] as usize;
+            let is_enum = ds.kind.as_slice()[d] == decls.DK_ENUM;
+            let mut max_sz: u64 = if is_enum then 4 else 0;
+            let mut max_al: u64 = if is_enum then 4 else 1;
+            let mut at = rlo;
+            let mut ok_all = true;
+            for v in 0..vn {
+                let fn_ = cx.var_fn.as_slice()[vlo + v] as usize;
+                let (ok, vsz, val) = lay_record(&stk.rsz.as_slice()[at..at + fn_], &stk.ral.as_slice()[at..at + fn_], if is_enum then 4 else 0);
+                at = at + fn_;
+                if !ok {
+                    ok_all = false;
+                    break;
                 }
-                if bad == layout.LS_OK {
-                    if is_enum {
-                        if max_sz > 0xffff_ffff_ffff_ffff - (max_al - 1) {
-                            res = (layout.LS_OVER, 0, 0);
-                        } else {
-                            res = (layout.LS_OK, (max_sz + max_al - 1) / max_al * max_al, max_al);
-                        }
-                    } else {
-                        res = (layout.LS_OK, max_sz, max_al);
-                    }
+                if !is_enum {
+                    max_sz = vsz;
+                    max_al = val;
                 } else {
-                    res = (bad, 0, 0);
+                    if vsz > max_sz { max_sz = vsz; }
+                    if val > max_al { max_al = val; }
                 }
             }
+            if !ok_all {
+                st = layout.LS_OVER;
+            } else if is_enum {
+                if max_sz > 0xffff_ffff_ffff_ffff - (max_al - 1) {
+                    st = layout.LS_OVER;
+                } else {
+                    st = layout.LS_OK;
+                    sz = (max_sz + max_al - 1) / max_al * max_al;
+                    al = max_al;
+                }
+            } else {
+                st = layout.LS_OK;
+                sz = max_sz;
+                al = max_al;
+            }
         }
+        let h = stk.maxh.as_slice()[fi];
+        lay_cache_ok(cx, pt, st, sz, al, h);
+        lay_pop(&mut stk);
+        d_st = st;
+        d_sz = sz;
+        d_al = al;
+        d_h = h;
+        d_lim = false;
+        d_busy = false;
+        has_done = true;
     }
-    while cx.lay_st.len() <= t as usize {
-        cx.lay_st.push(layout.LS_UNK);
-        cx.lay_sz.push(0);
-        cx.lay_al.push(0);
-    }
-    if res.0 == layout.LS_OK || res.0 == layout.LS_OVER {
-        cx.lay_st.as_mut_slice()[t as usize] = res.0;
-        cx.lay_sz.as_mut_slice()[t as usize] = res.1;
-        cx.lay_al.as_mut_slice()[t as usize] = res.2;
-    } else {
-        cx.lay_st.as_mut_slice()[t as usize] = layout.LS_UNK;
-    }
-    return res;
 }
 
 // The bytes a const or static of type t takes in the program's data: its size rounded up to its
