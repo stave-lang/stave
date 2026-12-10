@@ -1,5 +1,4 @@
-// runtime.gpu_driver: lazy dynamic loader for the CUDA driver API (`libcuda.so.1`) and
-// dynamic-build `pthread_create` support.
+// runtime.gpu_driver: lazy dynamic loader for the CUDA driver API (`libcuda.so.1`).
 //
 // Loaded lazily under a process-wide futex lock on dynamic x86-64 builds; never linked via
 // DT_NEEDED so binaries start when no CUDA driver is installed. Every driver entry point uses the
@@ -9,12 +8,9 @@ import arch.dl;
 import runtime.atomic;
 import runtime.panic;
 import runtime.state;
-import runtime.thread;
 
 extern "stave-intrinsic" {
     fn link_dynamic() -> usize;
-    fn thread_start_addr() -> usize;
-    fn ccall0(f: usize) -> usize;
     fn ccall1(f: usize, a1: usize) -> usize;
     fn ccall2(f: usize, a1: usize, a2: usize) -> usize;
     fn ccall3(f: usize, a1: usize, a2: usize, a3: usize) -> usize;
@@ -58,13 +54,11 @@ pub const CU_JIT_ERROR_LOG_BUFFER: u32 = 5;
 pub const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: u32 = 6;
 
 const STATE_UNINIT: u32 = 0;
-const STATE_OK: u32 = 1;
-const STATE_ERR: u32 = 2;
+const STATE_PROBE: u32 = 1;
+const STATE_OK: u32 = 2;
+const STATE_ERR: u32 = 3;
 
 const MAX_CTX_SLOTS: usize = 32;
-// x86-64 glibc pthread_attr_t is 56 bytes (8-byte aligned); 128 bytes fits safely.
-const PTHREAD_ATTR_WORDS: usize = 16;
-const PTHREAD_MIN_STACK: usize = 65536;
 
 struct DriverState {
     lock: u32,
@@ -100,12 +94,6 @@ struct DriverState {
     cu_launch_kernel: usize,
     cu_get_error_name: usize,
     cu_get_error_string: usize,
-    pt_state: u32,
-    pt_create: usize,
-    pt_join: usize,
-    pt_attr_init: usize,
-    pt_attr_setstack: usize,
-    pt_attr_destroy: usize,
 }
 
 static mut DRIVER: DriverState = DriverState.{
@@ -142,12 +130,6 @@ static mut DRIVER: DriverState = DriverState.{
     cu_launch_kernel: 0,
     cu_get_error_name: 0,
     cu_get_error_string: 0,
-    pt_state: STATE_UNINIT,
-    pt_create: 0,
-    pt_join: 0,
-    pt_attr_init: 0,
-    pt_attr_setstack: 0,
-    pt_attr_destroy: 0,
 };
 
 // Returns true iff the current target and binary support dynamic loading of C libraries.
@@ -216,11 +198,12 @@ fn bind_sym(d: *mut DriverState, ok: &mut bool, handle: usize, slot: *mut usize,
     unsafe("slot points to a usize field of DRIVER under DRIVER.lock") { *slot = sym; }
 }
 
+// Resolves only version-query and error-text symbols before binding post-10.x driver entries.
 unsafe("DRIVER.lock is held and dl_supported() is true")
-fn init_driver_locked(d: *mut DriverState) -> bool {
+fn init_probe_locked(d: *mut DriverState) -> bool {
     unsafe("d is DRIVER and DRIVER.lock is held") {
         let st = (*d).state;
-        if st == STATE_OK {
+        if st == STATE_PROBE || st == STATE_OK {
             return true;
         }
         if st == STATE_ERR {
@@ -234,8 +217,35 @@ fn init_driver_locked(d: *mut DriverState) -> bool {
             return false;
         }
         let mut ok = true;
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_init as *mut usize, "cuInit\0");
         bind_sym(d, &mut ok, lib, &mut (*d).cu_driver_get_version as *mut usize, "cuDriverGetVersion\0");
+        bind_sym(d, &mut ok, lib, &mut (*d).cu_get_error_name as *mut usize, "cuGetErrorName\0");
+        bind_sym(d, &mut ok, lib, &mut (*d).cu_get_error_string as *mut usize, "cuGetErrorString\0");
+        if !ok {
+            (*d).state = STATE_ERR;
+            return false;
+        }
+        (*d).lib = lib;
+        (*d).state = STATE_PROBE;
+        return true;
+    }
+}
+
+unsafe("DRIVER.lock is held and dl_supported() is true")
+fn init_driver_locked(d: *mut DriverState) -> bool {
+    unsafe("d is DRIVER and DRIVER.lock is held") {
+        let st = (*d).state;
+        if st == STATE_OK {
+            return true;
+        }
+        if st == STATE_ERR {
+            return false;
+        }
+        if st == STATE_UNINIT && !init_probe_locked(d) {
+            return false;
+        }
+        let lib = (*d).lib;
+        let mut ok = true;
+        bind_sym(d, &mut ok, lib, &mut (*d).cu_init as *mut usize, "cuInit\0");
         bind_sym(d, &mut ok, lib, &mut (*d).cu_device_get_count as *mut usize, "cuDeviceGetCount\0");
         bind_sym(d, &mut ok, lib, &mut (*d).cu_device_get as *mut usize, "cuDeviceGet\0");
         bind_sym(d, &mut ok, lib, &mut (*d).cu_device_get_name as *mut usize, "cuDeviceGetName\0");
@@ -257,13 +267,10 @@ fn init_driver_locked(d: *mut DriverState) -> bool {
         bind_sym(d, &mut ok, lib, &mut (*d).cu_module_unload as *mut usize, "cuModuleUnload\0");
         bind_sym(d, &mut ok, lib, &mut (*d).cu_module_get_function as *mut usize, "cuModuleGetFunction\0");
         bind_sym(d, &mut ok, lib, &mut (*d).cu_launch_kernel as *mut usize, "cuLaunchKernel\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_get_error_name as *mut usize, "cuGetErrorName\0");
-        bind_sym(d, &mut ok, lib, &mut (*d).cu_get_error_string as *mut usize, "cuGetErrorString\0");
         if !ok {
             (*d).state = STATE_ERR;
             return false;
         }
-        (*d).lib = lib;
         (*d).state = STATE_OK;
         return true;
     }
@@ -282,9 +289,7 @@ fn set_err_msg(dst: &mut [u8], msg: &str) -> usize {
     return n;
 }
 
-// Lazily loads `libcuda.so.1` and resolves all required CUDA driver entry points.
-// On failure copies the loader message into `err_buf` and returns its byte length in `err_len`.
-pub fn ensure_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
+fn load_stage(probe_only: bool, err_buf: &mut [u8], err_len: &mut usize) -> bool {
     if !dl_supported() {
         *err_len = set_err_msg(err_buf, "dynamic loading is not available on this target");
         return false;
@@ -292,7 +297,7 @@ pub fn ensure_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
     let d = driver_ptr();
     let lp = unsafe("d is static DRIVER; only the lock word address is taken") &mut (*d).lock as *mut u32;
     unsafe("lp is the futex lock word of DRIVER") { atomic.lock(lp); }
-    let ok = unsafe("DRIVER.lock is held") init_driver_locked(d);
+    let ok = if probe_only then unsafe("DRIVER.lock is held") init_probe_locked(d) else unsafe("DRIVER.lock is held") init_driver_locked(d);
     if !ok {
         let n = unsafe("DRIVER.lock is held") (*d).err_len;
         let lim = if n < err_buf.len() then n else err_buf.len();
@@ -305,6 +310,18 @@ pub fn ensure_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
     }
     unsafe("lp is held by this thread") { atomic.unlock(lp); }
     return ok;
+}
+
+// Lazily loads `libcuda.so.1` and binds version-query and error-string symbols so drivers older
+// than CUDA 11.0 report `DriverTooOld` rather than failing on post-10.x symbols.
+pub fn ensure_probe_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
+    return load_stage(true, err_buf, err_len);
+}
+
+// Lazily loads `libcuda.so.1` and resolves all required CUDA driver entry points.
+// On failure copies the loader message into `err_buf` and returns its byte length in `err_len`.
+pub fn ensure_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
+    return load_stage(false, err_buf, err_len);
 }
 
 // ---- CUDA driver API wrappers (all expect ensure_loaded() == true) ----
@@ -584,10 +601,13 @@ fn launch_kernel(
 fn error_str(is_name: bool, code: i32, buf: &mut [u8]) -> usize {
     let d = driver_ptr();
     let st = unsafe("reading DRIVER.state after probe/load") (*d).state;
-    if st != STATE_OK {
+    if st != STATE_PROBE && st != STATE_OK {
         return 0;
     }
     let f = if is_name then unsafe("driver table initialized") (*d).cu_get_error_name else unsafe("driver table initialized") (*d).cu_get_error_string;
+    if f == 0 {
+        return 0;
+    }
     let mut p: usize = 0;
     let res = (unsafe("f is cuGetErrorName or cuGetErrorString") ccall2(f, code as isize as% usize, &mut p as *mut usize as usize)) as% i32;
     if res != CUDA_SUCCESS {
@@ -602,93 +622,4 @@ pub fn error_name(code: i32, buf: &mut [u8]) -> usize {
 
 pub fn error_string(code: i32, buf: &mut [u8]) -> usize {
     return error_str(false, code, buf);
-}
-
-// ---- Dynamic pthread spawning (used in dynamic ELF mode where glibc owns FS) ----
-
-unsafe("DRIVER.lock is held and dl_supported() is true")
-fn init_pthreads_locked(d: *mut DriverState) -> bool {
-    unsafe("d is DRIVER and DRIVER.lock is held") {
-        if (*d).pt_state == STATE_OK {
-            return true;
-        }
-        if (*d).pt_state == STATE_ERR {
-            return false;
-        }
-        let mut ok = true;
-        bind_sym(d, &mut ok, 0, &mut (*d).pt_create as *mut usize, "pthread_create\0");
-        bind_sym(d, &mut ok, 0, &mut (*d).pt_join as *mut usize, "pthread_join\0");
-        bind_sym(d, &mut ok, 0, &mut (*d).pt_attr_init as *mut usize, "pthread_attr_init\0");
-        bind_sym(d, &mut ok, 0, &mut (*d).pt_attr_setstack as *mut usize, "pthread_attr_setstack\0");
-        bind_sym(d, &mut ok, 0, &mut (*d).pt_attr_destroy as *mut usize, "pthread_attr_destroy\0");
-        (*d).pt_state = if ok then STATE_OK else STATE_ERR;
-        return ok;
-    }
-}
-
-// Starts `f` via libc `pthread_create` on a freshly mapped Stave thread record and stack.
-pub unsafe("f and everything it captures stay valid until join_pthread(handle) returns")
-fn start_pthread(f: fn()) -> usize {
-    if !dl_supported() {
-        thread.abort_cannot_create();
-    }
-    let d = driver_ptr();
-    let lp = unsafe("d is static DRIVER") &mut (*d).lock as *mut u32;
-    unsafe("lp is the futex lock word of DRIVER") { atomic.lock(lp); }
-    let ok = unsafe("DRIVER.lock is held") init_pthreads_locked(d);
-    let f_create = unsafe("DRIVER.lock is held") (*d).pt_create;
-    let f_attr_init = unsafe("DRIVER.lock is held") (*d).pt_attr_init;
-    let f_attr_setstack = unsafe("DRIVER.lock is held") (*d).pt_attr_setstack;
-    let f_attr_destroy = unsafe("DRIVER.lock is held") (*d).pt_attr_destroy;
-    unsafe("lp is held by this thread") { atomic.unlock(lp); }
-    if !ok {
-        thread.abort_cannot_create();
-    }
-    let th = unsafe("f stays valid until join_pthread (caller's obligation)") thread.alloc_record(f, PTHREAD_MIN_STACK);
-    let mut attr: [u64; PTHREAD_ATTR_WORDS] = [0u64; PTHREAD_ATTR_WORDS];
-    let attrp = &mut attr[0] as *mut u64 as usize;
-    let init_r = (unsafe("f_attr_init is pthread_attr_init; attrp points to 128 aligned bytes") ccall1(f_attr_init, attrp)) as% i32;
-    if init_r != 0 {
-        unsafe("thread was not created") { thread.release_record(th); }
-        thread.abort_cannot_create();
-    }
-    let sbase = unsafe("th is the live Thread record above") (*th).stack_base;
-    let ssize = unsafe("th is the live Thread record above") (*th).stack_size;
-    let set_r = (unsafe("sbase..+ssize is the fresh guarded stack; >= PTHREAD_STACK_MIN") ccall3(f_attr_setstack, attrp, sbase, ssize)) as% i32;
-    if set_r != 0 {
-        let _d = unsafe("attr was initialized by pthread_attr_init") ccall1(f_attr_destroy, attrp);
-        unsafe("thread was not created") { thread.release_record(th); }
-        thread.abort_cannot_create();
-    }
-    let mut pt: usize = 0;
-    let entry_fn = unsafe("thread_start_addr has no precondition") thread_start_addr();
-    let cr = (unsafe("pt, attrp, __stave_thread_start, and th stay valid until the spawned pthread starts") ccall4(
-        f_create,
-        &mut pt as *mut usize as usize,
-        attrp,
-        entry_fn,
-        th as usize,
-    )) as% i32;
-    let _d = unsafe("attr was initialized by pthread_attr_init") ccall1(f_attr_destroy, attrp);
-    if cr != 0 {
-        unsafe("pthread_create failed: nothing uses th or its mapping") { thread.release_record(th); }
-        thread.abort_cannot_create();
-    }
-    unsafe("th stays mapped until join_pthread; the child thread never reads pt") { (*th).pt = pt; }
-    return th as usize;
-}
-
-pub unsafe("h came from start_pthread and is joined once")
-fn join_pthread(h: usize) {
-    if h == 0 {
-        return;
-    }
-    let d = driver_ptr();
-    let f_join = unsafe("start_pthread resolved pt_join before returning h") (*d).pt_join;
-    let th = h as *mut thread.Thread;
-    let pt = unsafe("th is a live Thread record from start_pthread") (*th).pt;
-    if pt != 0 && f_join != 0 {
-        let _r = unsafe("pt is a joinable pthread_t started by start_pthread") ccall2(f_join, pt, 0);
-    }
-    unsafe("pthread_join completed: nothing uses the record or mapping") { thread.release_record(th); }
 }

@@ -171,7 +171,7 @@ atomics are sequentially consistent; `p` is the address (naturally aligned) as `
 | `set_thread_block(p: usize)` | AArch64 | `msr tpidr_el0, x0` (`D51BD040`), x0 = p |
 
 **Thread pointer.** Each CPU thread's thread pointer holds the address of its block
-(`runtime.state.Block`, 184 bytes, first word = its own address, so static x86-64 reads it as `fs:[0]`).
+(`runtime.state.Block`, 192 bytes, first word = its own address, so static x86-64 reads it as `fs:[0]`).
 `runtime.start.entry` sets main's first, before any other code: x86-64 with the `arch_prctl`
 system call (`ARCH_SET_FS`), AArch64 with `set_thread_block`. A thread gets its own through
 `CLONE_SETTLS` (`clone_args.tls`, or the `tls` argument of `clone`), so its creation needs no other

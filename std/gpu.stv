@@ -2,11 +2,11 @@
 // `Error`) and device kernel surface types and operations.
 
 import runtime.alloc;
-import runtime.atomic;
 import runtime.errtrace;
 import runtime.gpu_driver;
 import runtime.gpu_probe;
 import runtime.panic;
+import std.atomic;
 import std.core;
 import std.debug;
 import std.fmt;
@@ -468,7 +468,7 @@ impl Device {
         let inner = alloc.alloc(mem.type_size::<StreamInner>(), mem.type_align::<StreamInner>()) as *mut StreamInner;
         unsafe("inner is a fresh aligned allocation for StreamInner") {
             inner.write(StreamInner.{
-                refs: 1,
+                refs: atomic.U64.new(1),
                 cu_dev: self.cu_dev,
                 ctx: ctx,
                 ctx_id: ctx_id,
@@ -546,7 +546,7 @@ impl Device {
 }
 
 struct StreamInner {
-    refs: u64,
+    refs: atomic.U64,
     cu_dev: i32,
     ctx: usize,
     ctx_id: u64,
@@ -554,16 +554,14 @@ struct StreamInner {
 }
 
 fn stream_retain(inner: *mut StreamInner) {
-    let rp = unsafe("inner is live StreamInner") &mut (*inner).refs as *mut u64;
-    let _old = unsafe("rp is atomic refcount in live StreamInner") atomic.fetch_add_u64(rp, 1);
+    let _old = unsafe("inner is live StreamInner") (*inner).refs.fetch_add(1);
 }
 
 fn stream_release(inner: *mut StreamInner) {
     if inner == 0usize as *mut StreamInner {
         return;
     }
-    let rp = unsafe("inner is live StreamInner") &mut (*inner).refs as *mut u64;
-    let old = unsafe("rp is atomic refcount in live StreamInner") atomic.fetch_add_u64(rp, ~0u64);
+    let old = unsafe("inner is live StreamInner") (*inner).refs.fetch_add(~0u64);
     if old != 1 {
         return;
     }
@@ -751,7 +749,7 @@ fn device_only() -> never {
     panic.trap_msg(panic.KIND_ASSERT, panic.user_site(), mem.str_bytes("GPU device operation cannot run on CPU"));
 }
 
-pub trait Witness {
+pub unsafe("only gpu.Thread1 and gpu.Thread2 implement Witness") trait Witness {
     fn linear_index(&self, nx: usize, ny: usize) -> (usize, bool);
     fn lane_in_warp(&self) -> u32;
 }
@@ -763,7 +761,7 @@ pub view struct Thread1 {
     dx: u32,
 }
 
-impl Witness for Thread1 {
+unsafe("Thread1 is constructed only at kernel entry with distinct thread coordinates") impl Witness for Thread1 {
     fn linear_index(&self, _nx: usize, _ny: usize) -> (usize, bool) {
         return (self.global(), true);
     }
@@ -797,7 +795,7 @@ pub view struct Thread2 {
     dy: u32,
 }
 
-impl Witness for Thread2 {
+unsafe("Thread2 is constructed only at kernel entry with distinct thread coordinates") impl Witness for Thread2 {
     fn linear_index(&self, nx: usize, ny: usize) -> (usize, bool) {
         let (gx, gy) = self.global();
         if gx >= nx || gy >= ny {
@@ -910,11 +908,11 @@ impl<T: core.Flat> AtomicOut<T> {
 }
 
 // Read-only 1-D block-shared tile view.
-pub view struct Tile<T, const N: usize> {
+pub view struct Tile<T: core.Flat, const N: usize> {
     ptr: *const T,
 }
 
-impl<T, const N: usize> Tile<T, N> {
+impl<T: core.Flat, const N: usize> Tile<T, N> {
     pub fn get(&self, i: usize) -> T {
         if i >= N {
             panic.trap(panic.KIND_BOUNDS, panic.user_site());
@@ -924,11 +922,11 @@ impl<T, const N: usize> Tile<T, N> {
 }
 
 // Read-only 2-D block-shared tile view (C + 1 stride avoids shared-memory bank conflicts).
-pub view struct Tile2<T, const R: usize, const C: usize> {
+pub view struct Tile2<T: core.Flat, const R: usize, const C: usize> {
     ptr: *const T,
 }
 
-impl<T, const R: usize, const C: usize> Tile2<T, R, C> {
+impl<T: core.Flat, const R: usize, const C: usize> Tile2<T, R, C> {
     pub fn get(&self, r: usize, c: usize) -> T {
         if r >= R || c >= C {
             panic.trap(panic.KIND_BOUNDS, panic.user_site());

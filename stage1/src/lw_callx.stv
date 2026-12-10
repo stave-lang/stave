@@ -441,6 +441,11 @@ impl lw.Lower {
             self.value(bv, ret);
             return;
         }
+        if name.eq(mem.str_bytes("link_dynamic")) {
+            let lv = self.int(if self.link_dyn then 1u64 else 0u64);
+            self.value(lv, ret);
+            return;
+        }
         if name.eq(mem.str_bytes("cpu_init")) && x.base != features.baseline(if x.x86 then 0u32 else 3u32) && x.kn.cpu_init != NONE {
             let empty = vec.Vec::<u32>.new();
             let _ = self.req_inst(x, x.kn.cpu_init, empty.as_slice());

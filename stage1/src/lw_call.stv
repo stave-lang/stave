@@ -42,6 +42,7 @@ impl lw.Lower {
     // The request (kind, a, args) of the job: its index, a new one when the job has not
     // made it yet.
     fn request(&mut self, kind: u8, a: u32, args: &[u32]) -> u32 {
+        if self.f.pruned > 0 { return 0; }
         let mut k = ((kind as u64) << 32) | (a as u64);
         for i in 0..args.len() {
             k = next_key(k ^ (args[i] as u64));
@@ -85,6 +86,7 @@ impl lw.Lower {
 
     // The string with these bytes: its index in the job.
     pub fn string(&mut self, x: &lw.In, bytes: &[u8]) -> u32 {
+        if self.f.pruned > 0 { return 0; }
         let mut k = ((bytes.len() as u64) << 32) | (xxhash.hash32(bytes, 0) as u64);
         let lo = self.jobs.str_lo.as_slice()[self.jobs.str_lo.len() - 1] as usize;
         loop {
@@ -100,6 +102,7 @@ impl lw.Lower {
     // The intrinsic whose name is row k of the IR text grammar's intrinsic names: its
     // index in the job.
     pub fn intrinsic(&mut self, x: &lw.In, k: u32) -> u32 {
+        if self.f.pruned > 0 { return 0; }
         if k as usize >= intrinsic_table.INTR_N {
             self.internal(NONE, "an intrinsic without a name row");
             return NONE;
@@ -115,7 +118,7 @@ impl lw.Lower {
 
     // The site of token tok: its index in the job.
     pub fn site(&mut self, x: &lw.In, tok: u32) -> u32 {
-        if !self.has_body || tok == NONE { return NONE; }
+        if !self.has_body || tok == NONE || self.f.pruned > 0 { return NONE; }
         let at = self.s_place.site_at.get(tok as u64);
         if at != NONE { return at; }
         let lo = self.jobs.site_lo.as_slice()[self.jobs.site_lo.len() - 1] as usize;
@@ -201,6 +204,7 @@ impl lw.Lower {
     // Emits a call of d, a runtime fn without generics or a result that lowering adds,
     // with opnds and the site row (NONE: none) at the param the known-item table names.
     pub fn call_runtime(&mut self, x: &lw.In, d: u32, opnds: &[u64], row: u32, tok: u32) {
+        if self.f.pruned > 0 { return; }
         let at = self.site_param(x, d);
         if (row == NONE) != (at == NONE) || (at != NONE && at as usize > opnds.len()) {
             self.internal(tok, "a runtime call and the known-item table disagree on its site row");

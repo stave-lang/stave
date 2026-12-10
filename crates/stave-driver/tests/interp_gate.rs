@@ -141,6 +141,10 @@ fn conformance_cases() -> Vec<Case> {
     let codes = registry_codes();
     let mut v = Vec::new();
     for t in discover(&root).unwrap() {
+        // GPU host runs require libcuda.so.1 / CUDA_VISIBLE_DEVICES and run in the GPU suite.
+        if t.name.starts_with("gpu/run/") || t.name.starts_with("gpu/run-nodev/") {
+            continue;
+        }
         // a malformed test fails in its own suite
         let Ok(spec) = load_spec(&t, Some(&codes)) else { continue };
         if spec.kind() != TestKind::Positive || !spec.is_run_test() || spec.check_only || spec.parse_only {

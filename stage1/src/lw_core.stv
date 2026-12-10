@@ -513,6 +513,86 @@ impl lw.Lower {
 
     // ---------- `if` statements and expressions ----------
 
+    fn is_zero_lit(x: &lw.In, it: u32, e: u32) -> bool {
+        if consteval.kind(x.tree, e as usize) != K_PRIMARY { return false; }
+        let a = x.tree.tok.as_slice()[e as usize];
+        let z = x.tree.tok_end.as_slice()[e as usize];
+        if z != a + 1 || consteval.tk(x.t, a) != terminals.T_INT_LIT { return false; }
+        let txt = consteval.tok_text(x.t, x.set, x.cut, it, a, false);
+        let (v, big, suf) = consteval.parse_int(txt);
+        return suf != 255 && !big && v == 0;
+    }
+
+    fn is_link_dyn_call(x: &lw.In, base: usize, e_in: u32) -> bool {
+        let mut e = e_in;
+        let mut depth: usize = 0;
+        while depth <= 64 {
+            if consteval.kind(x.tree, e as usize) == K_UNARY && consteval.tk(x.t, x.tree.tok.as_slice()[e as usize]) == terminals.T_KW_UNSAFE {
+                let ks = x.tree.kids.row(e as usize);
+                if ks.len() == 0 { return false; }
+                e = (base + ks[ks.len() - 1] as usize) as% u32;
+                depth = depth + 1;
+            } else {
+                break;
+            }
+        }
+        let ek = consteval.kind(x.tree, e as usize);
+        if ek != K_PRIMARY && ek != node_kinds.KIND_POSTFIX { return false; }
+        let a = x.tree.tok.as_slice()[e as usize];
+        let z = x.tree.tok_end.as_slice()[e as usize];
+        if z < a + 3 { return false; }
+        let end = z - 1;
+        let paren = end - 1;
+        if consteval.tk(x.t, a) != terminals.T_IDENT || consteval.tk(x.t, paren) != terminals.T_L_PAREN { return false; }
+        if (paren as usize) >= x.mate.len() || x.mate[paren as usize] != end { return false; }
+        let r = x.fx.find(paren);
+        if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_FN { return false; }
+        let decl = x.fx.decl.as_slice()[r as usize];
+        if x.ds.flags.as_slice()[decl as usize] & decls.F_DISPATCH != 0 { return false; }
+        if x.sg.sflags.as_slice()[decl as usize] & sigs.SF_ABI_INTRINSIC == 0 { return false; }
+        let name = x.nm.tab.text(x.ds.name.as_slice()[decl as usize] as usize);
+        return name.eq(mem.str_bytes("link_dynamic"));
+    }
+
+    // Evaluates `if [unsafe(...)] link_dynamic() != 0` / `== 0` (optionally prefixed with `!`)
+    // under `self.link_dyn`. Returns `lw.CC_NOT` for any other condition shape.
+    fn link_dyn_cond(&self, x: &lw.In, n: u32) -> u8 {
+        let ks = x.tree.kids.row(n as usize);
+        if ks.len() == 0 { return lw.CC_NOT; }
+        let mut c = (self.base + ks[0] as usize) as% u32;
+        let mut neg = false;
+        let mut depth: usize = 0;
+        while depth <= 64 {
+            if consteval.kind(x.tree, c as usize) == K_UNARY && consteval.tk(x.t, x.tree.tok.as_slice()[c as usize]) == terminals.T_BANG {
+                let uks = x.tree.kids.row(c as usize);
+                if uks.len() == 0 { return lw.CC_NOT; }
+                c = (self.base + uks[uks.len() - 1] as usize) as% u32;
+                neg = !neg;
+                depth = depth + 1;
+            } else {
+                break;
+            }
+        }
+        if consteval.kind(x.tree, c as usize) != node_kinds.KIND_CMP_EXPR { return lw.CC_NOT; }
+        let cks = x.tree.kids.row(c as usize);
+        if cks.len() < 3 { return lw.CC_NOT; }
+        let lhs = (self.base + cks[0] as usize) as% u32;
+        let opn = self.base + cks[1] as usize;
+        let rhs = (self.base + cks[2] as usize) as% u32;
+        let op = consteval.tk(x.t, x.tree.tok.as_slice()[opn]);
+        let mut eq = false;
+        if op == terminals.T_EQ_EQ {
+            eq = true;
+        } else if op != terminals.T_BANG_EQ {
+            return lw.CC_NOT;
+        }
+        let ok = (is_link_dyn_call(x, self.base, lhs) && is_zero_lit(x, self.it, rhs)) || (is_zero_lit(x, self.it, lhs) && is_link_dyn_call(x, self.base, rhs));
+        if !ok { return lw.CC_NOT; }
+        let raw = if eq then !self.link_dyn else self.link_dyn;
+        let taken = raw != neg;
+        return if taken then lw.CC_TRUE else lw.CC_FALSE;
+    }
+
     fn save_core_env(&mut self) {
         let vo = self.s_core.env_vals.len() as% u32;
         let so = self.s_core.env_st.len() as% u32;
@@ -558,17 +638,22 @@ impl lw.Lower {
             let eb = if els != NONE then self.create_block() else NONE;
             let none32 = vec.Vec::<u32>.new();
             let j = self.join(x, n, none32.as_slice());
-            let taken = self.const_cond(x, n);
+            let mut taken = self.const_cond(x, n);
             if !self.going() {
                 self.pop_frame();
                 return;
+            }
+            let mut prune: u32 = 0;
+            if taken == lw.CC_NOT {
+                taken = self.link_dyn_cond(x, n);
+                if taken != lw.CC_NOT { prune = 1; }
             }
             let wo = self.s_core.words.len();
             self.f_a.as_mut_slice()[top] = wo as% u32;
             self.s_core.words.push(then_blk);
             self.s_core.words.push(eb);
             self.s_core.words.push(j);
-            self.s_core.words.push(taken as u32);
+            self.s_core.words.push((taken as u32) | (prune << 8));
             if taken == lw.CC_NOT {
                 self.phase(top, 1);
                 self.begin_temps(x, c);
@@ -594,7 +679,9 @@ impl lw.Lower {
             }
             self.switch_to(then_blk);
             let dead: u32 = if taken == lw.CC_FALSE then 1u32 else 0u32;
+            let pdead: u32 = if prune != 0 then dead else 0u32;
             self.f.deleted = self.f.deleted + dead;
+            self.f.pruned = self.f.pruned + pdead;
             self.f_b.as_mut_slice()[top] = dead;
             self.phase(top, 2);
             self.push_block(tb);
@@ -604,7 +691,9 @@ impl lw.Lower {
         let then_blk = self.s_core.words.as_slice()[wo];
         let eb = self.s_core.words.as_slice()[wo + 1];
         let j = self.s_core.words.as_slice()[wo + 2];
-        let taken = self.s_core.words.as_slice()[wo + 3] as% u8;
+        let taken_w = self.s_core.words.as_slice()[wo + 3];
+        let taken = (taken_w & 0xff) as% u8;
+        let prune = taken_w >> 8;
         if ph == 1 {
             let e = self.values() - 1;
             let cv = self.operand_of(x, e);
@@ -633,15 +722,19 @@ impl lw.Lower {
         }
         if ph == 2 {
             let dead = self.f_b.as_slice()[top];
+            let pdead = if prune != 0 then dead else 0u32;
             self.br_join(x, j, none64.as_slice());
             self.f.deleted = self.f.deleted - dead;
+            self.f.pruned = self.f.pruned - pdead;
             if !self.going() { return; }
             if eb != NONE {
                 self.restore_core_env(wo + 4);
                 self.s_core.words.truncate(wo + 4);
                 self.switch_to(eb);
                 let dead2: u32 = if taken == lw.CC_TRUE then 1u32 else 0u32;
+                let pdead2: u32 = if prune != 0 then dead2 else 0u32;
                 self.f.deleted = self.f.deleted + dead2;
+                self.f.pruned = self.f.pruned + pdead2;
                 self.f_b.as_mut_slice()[top] = dead2;
                 self.phase(top, 3);
                 if consteval.kind(x.tree, els as usize) == K_IF_STMT {
@@ -657,8 +750,10 @@ impl lw.Lower {
             return;
         }
         let dead = self.f_b.as_slice()[top];
+        let pdead = if prune != 0 then dead else 0u32;
         self.br_join(x, j, none64.as_slice());
         self.f.deleted = self.f.deleted - dead;
+        self.f.pruned = self.f.pruned - pdead;
         self.s_core.words.truncate(wo);
         self.pop_frame();
         let _ = self.enter_live(x, j);
@@ -695,11 +790,16 @@ impl lw.Lower {
             let els_blk = self.create_block();
             let vt = if ty == NONE || self.is_never(ty) then self.t_unit() else ty;
             let j = self.join(x, n, &[vt]);
-            let taken = self.const_cond(x, n);
+            let mut taken = self.const_cond(x, n);
             if !self.going() {
                 self.pop_frame();
                 self.never_value();
                 return;
+            }
+            let mut prune: u32 = 0;
+            if taken == lw.CC_NOT {
+                taken = self.link_dyn_cond(x, n);
+                if taken != lw.CC_NOT { prune = 1; }
             }
             let wo = self.s_core.words.len();
             self.f_a.as_mut_slice()[top] = wo as% u32;
@@ -707,7 +807,7 @@ impl lw.Lower {
             self.s_core.words.push(els_blk);
             self.s_core.words.push(j);
             self.s_core.words.push(vt);
-            self.s_core.words.push(taken as u32);
+            self.s_core.words.push((taken as u32) | (prune << 8));
             if taken == lw.CC_NOT {
                 self.phase(top, 1);
                 let bt = self.t_bool();
@@ -718,7 +818,9 @@ impl lw.Lower {
             self.save_core_env();
             self.switch_to(then_blk);
             let dead: u32 = if taken == lw.CC_FALSE then 1u32 else 0u32;
+            let pdead: u32 = if prune != 0 then dead else 0u32;
             self.f.deleted = self.f.deleted + dead;
+            self.f.pruned = self.f.pruned + pdead;
             self.f_b.as_mut_slice()[top] = dead;
             self.phase(top, 2);
             self.begin_temps(x, a);
@@ -731,7 +833,9 @@ impl lw.Lower {
         let els_blk = self.s_core.words.as_slice()[wo + 1];
         let j = self.s_core.words.as_slice()[wo + 2];
         let vt = self.s_core.words.as_slice()[wo + 3];
-        let taken = self.s_core.words.as_slice()[wo + 4] as% u8;
+        let taken_w = self.s_core.words.as_slice()[wo + 4];
+        let taken = (taken_w & 0xff) as% u8;
+        let prune = taken_w >> 8;
         if ph == 1 {
             let e = self.values() - 1;
             let cv = self.operand_of(x, e);
@@ -764,14 +868,18 @@ impl lw.Lower {
         }
         if ph == 2 || ph == 4 {
             let dead = self.f_b.as_slice()[top];
+            let pdead = if prune != 0 then dead else 0u32;
             let v = ((self.f_c.as_slice()[top] as u64) << 32) | (self.f_d.as_slice()[top] as u64);
             if v != lw.NO { self.br_join(x, j, &[v]); }
             self.f.deleted = self.f.deleted - dead;
+            self.f.pruned = self.f.pruned - pdead;
             self.restore_core_env(wo + 5);
             self.s_core.words.truncate(wo + 5);
             self.switch_to(els_blk);
             let dead2: u32 = if taken == lw.CC_TRUE then 1u32 else 0u32;
+            let pdead2: u32 = if prune != 0 then dead2 else 0u32;
             self.f.deleted = self.f.deleted + dead2;
+            self.f.pruned = self.f.pruned + pdead2;
             self.f_b.as_mut_slice()[top] = dead2;
             self.phase(top, 3);
             self.begin_temps(x, b);
@@ -780,6 +888,7 @@ impl lw.Lower {
             return;
         }
         let dead = self.f_b.as_slice()[top];
+        let pdead = if prune != 0 then dead else 0u32;
         let e = self.values() - 1;
         let v = self.operand_of(x, e);
         self.pop_value();
@@ -787,6 +896,7 @@ impl lw.Lower {
         if !self.going() { return; }
         if v != lw.NO { self.br_join(x, j, &[v]); }
         self.f.deleted = self.f.deleted - dead;
+        self.f.pruned = self.f.pruned - pdead;
         let reached = self.f.j_st_lo.as_slice()[j as usize] != NONE;
         self.enter(x, j);
         self.s_core.words.truncate(wo);

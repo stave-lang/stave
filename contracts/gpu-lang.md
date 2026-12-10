@@ -37,7 +37,7 @@ Host side:
 | `gpu.Buf<T>` | Owned buffer in device global memory, `T: Flat` (E1407). `dev.alloc::<T>(n)` (zero-filled), `dev.alloc_copy(&[T])` |
 | `gpu.Launch` | Pending device work: a **view** whose origins are its buffer arguments, and **must-consume**: only `l.wait() -> Result<(), gpu.Error>` ends it (E1104) |
 | `gpu.Grid1`, `gpu.Grid2` | Launch shape. `gpu.Grid1.cover(n, block)` gives enough blocks of `block` threads to cover `n`. `gpu.Grid2.cover(nx, ny, bx, by)` covers an `nx × ny` grid with blocks of `bx × by` threads (see "2-D grids") |
-| `gpu.Error` | Probe, driver, out-of-memory, launch-precondition error, or `KernelError { kernel, span, kind, block, thread }`. Variants and `Display` texts: [gpu-ops.md](gpu-ops.md) "Errors" |
+| `gpu.Error` | Probe, driver, out-of-memory, launch-precondition error, or `KernelError { kernel_name, span, kind, block, thread }`. Variants and `Display` texts: [gpu-ops.md](gpu-ops.md) "Errors" |
 
 Device side (only valid in kernels and device functions):
 

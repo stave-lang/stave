@@ -21,17 +21,78 @@ import lw_job_st;
 import mono;
 import sigs;
 import tc_facts;
+import ir.generated.ir_text_terminals;
 import ir.model;
 import ir.types;
+import prims.col;
 import std.mem;
 import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+pub fn has_dl_open(m: &model.Module) -> bool {
+    let dl = mem.str_bytes("dl_open");
+    for i in 0..m.ins_op.len() {
+        if m.ins_op.as_slice()[i] != ir_text_terminals.IR_T_INTR { continue; }
+        let k = m.ins_intr.as_slice()[i] as usize;
+        if k < m.intr.rows() && m.intr.row(k).eq(dl) { return true; }
+    }
+    return false;
+}
+
 impl lw.Lower {
+    // Clears per-run lowering queues, instance keys, static tables, and refusal flags on `self`
+    // while preserving the interned type table, trait solver, kind caches, and `release`/`tests`/`link_dyn` modes.
+    pub fn reset_pass(&mut self, n_decls: usize) {
+        let rel = self.s_mono.release;
+        let tests = self.s_mono.tests;
+        while self.frames() > 0 {
+            self.pop_frame();
+        }
+        self.pop_values(self.values());
+        self.drop_ops(self.ops.len());
+        self.cut_owners(0);
+        self.fstack.clear();
+        self.ix.leave();
+        self.keys = inst.Keys.new(n_decls);
+        self.jobs = lw_job_st.new();
+        self.run_why = 0;
+        self.run_what.clear();
+        self.any_requires = false;
+        self.st_decl.clear();
+        self.st_of = col.filled(n_decls, NONE);
+        self.s_mono.reset();
+        self.s_mono.release = rel;
+        self.s_mono.tests = tests;
+        self.s_emit.reset();
+        self.s_emit.fin.clear();
+        self.begin_assembly();
+    }
+
     // Lowers the program into m. False: a job ended in a refusal or an internal error
     // (`self.state`, `self.err_msg`), and m is not a module.
     pub fn lower_all(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
+        self.link_dyn = false;
+        let target = m.target;
+        let mode = m.mode;
+        let level = m.level;
+        for pass in 0..2 {
+            if !self.lower_all_pass(x, m) { return false; }
+            if pass == 0 && x.x86 && has_dl_open(&*m) {
+                self.reset_pass(x.ds.decls());
+                self.link_dyn = true;
+                *m = model.Module.new();
+                m.target = target;
+                m.mode = mode;
+                m.level = level;
+                continue;
+            }
+            return true;
+        }
+        return true;
+    }
+
+    fn lower_all_pass(&mut self, x: &lw.In, m: &mut model.Module) -> bool {
         // the root set and the statics are no job's: a part they ask that is not written makes
         // the run not whole, as one of the assembly does
         self.begin_assembly();

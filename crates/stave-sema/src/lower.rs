@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use stave_ir::types::{AdtKind, DeclInfo, GenericArg, Lanes as IrLanes, TypeKey, TypeTable as IrTypes};
-use stave_ir::{AdtShape, DeclId as IrDecl, FuncId, InstanceId, Module, Site, SiteInfo, Static};
+use stave_ir::{AdtShape, DeclId as IrDecl, FuncId, InstanceId, Module, Op, Site, SiteInfo, Static};
 use stave_target::FeatureSet;
 
 use crate::Program;
@@ -429,100 +429,126 @@ fn lower_in_pool(
         }
         out
     };
-    let mut cache: FxHashMap<Job, usize> = jobs.iter().cloned().enumerate().map(|(i, j)| (j, i)).collect();
-    // the job that first requested each job (roots: none)
-    let mut parent: Vec<Option<usize>> = vec![None; jobs.len()];
-    let mut outs: Vec<Option<JobOut>> = Vec::new();
-    let mut done = 0usize;
-    let mut errors: Vec<LowerError> = Vec::new();
-    while done < jobs.len() {
-        tm.n_rounds += 1;
-        let pending: Vec<Job> = jobs[done..].to_vec();
-        let results: Vec<JobOut> = {
-            let g = G {
-                prog,
-                tc,
-                sigs,
-                table: &table,
-                brackets: &brackets,
-                lang: &lang,
-                statics: &statics,
-                builtin_pkg: &builtin_pkg,
-                opt_none,
-                opt_some,
-                res_ok,
-                res_err,
-                any_requires,
-                borrows,
-                inherited: &inherited,
-                taken: &taken,
-                drops,
-            };
-            pending.par_iter().map(|j| lower_job(&g, any_item, j)).collect()
-        };
-        let first = done;
-        done = jobs.len();
-        for (ri, mut r) in results.into_iter().enumerate() {
-            if let Some(e) = r.err.take() {
-                errors.push(e);
-            }
-            let m = table.merge(&r.local_types);
-            let map = |t: TypeId| -> TypeId {
-                if t.is_local() { m.get(t.idx()).copied().unwrap_or(TypeId::NONE) } else { t }
-            };
-            remap_job(&mut r, &map);
-            for q in &r.reqs {
-                let job = match q {
-                    Req::Inst(k) => Job::Inst(k.clone()),
-                    Req::Glue(t) => Job::Glue(*t),
-                    Req::Closure(_) => continue,
-                };
-                if !cache.contains_key(&job) {
-                    if let Job::Inst(k) = &job
-                        && !k.args.is_empty()
-                        && same_decl_depth(&jobs, &parent, first + ri, k.decl) >= LOWER_INST_DEPTH
-                    {
-                        let path = fn_path(prog, sigs, k.decl);
-                        let msg = format!("instantiation depth limit exceeded at `{path}`");
-                        let kind = LowerErrorKind::Internal;
-                        errors.push(LowerError { kind, func: path, at: String::new(), msg });
-                        continue;
-                    }
-                    cache.insert(job.clone(), jobs.len());
-                    jobs.push(job);
-                    parent.push(Some(first + ri));
-                }
-            }
-            outs.push(Some(r));
-        }
-    }
-    tm.rounds = t0.elapsed();
-    if !errors.is_empty() {
-        errors.sort_by(|a, b| (&a.func, &a.at, &a.msg).cmp(&(&b.func, &b.at, &b.msg)));
-        errors.dedup();
-        return (Err(errors), tm);
-    }
-    let t1 = Instant::now();
-    let outs: Vec<JobOut> = outs.into_iter().flatten().collect();
-    let m = assemble(prog, sigs, &mut table, &jobs, &cache, outs, &statics_list, &inherited, &glue_features);
-    tm.assemble = t1.elapsed();
-    tm.n_funcs = m.as_ref().map_or(0, |m| m.0.funcs.len());
-    let r = m.and_then(|(mut module, order, site_pos)| {
-        // Also without the borrow side table: the bounds pass reads a field behind a `&` as one
-        // value only outside an `UnsafeCell`.
-        if !sigs.lang.unsafe_cell.is_none() {
-            module.cell = Some(IrDecl(sigs.lang.unsafe_cell.0));
-            record_decl(&mut module, prog, sigs, sigs.lang.unsafe_cell)?;
-        }
-        if borrows {
-            let frozen = |d: &DeclId| prog.decl(*d).is_some_and(|x| !x.flags.has(DeclFlags::MUT));
-            module.frozen = statics_list.iter().map(frozen).collect();
+    let mut base_table = Some(table);
+    let initial_jobs = jobs;
+    for link_dyn in [false, true] {
+        let mut table = if !link_dyn {
+            base_table.as_ref().expect("base table").clone()
         } else {
-            module.clauses = Vec::new();
+            base_table.take().expect("base table")
+        };
+        let mut jobs = initial_jobs.clone();
+        let mut cache: FxHashMap<Job, usize> = jobs.iter().cloned().enumerate().map(|(i, j)| (j, i)).collect();
+        // the job that first requested each job (roots: none)
+        let mut parent: Vec<Option<usize>> = vec![None; jobs.len()];
+        let mut outs: Vec<Option<JobOut>> = Vec::new();
+        let mut done = 0usize;
+        let mut errors: Vec<LowerError> = Vec::new();
+        while done < jobs.len() {
+            tm.n_rounds += 1;
+            let pending: Vec<Job> = jobs[done..].to_vec();
+            let results: Vec<JobOut> = {
+                let g = G {
+                    prog,
+                    tc,
+                    sigs,
+                    table: &table,
+                    brackets: &brackets,
+                    lang: &lang,
+                    statics: &statics,
+                    builtin_pkg: &builtin_pkg,
+                    opt_none,
+                    opt_some,
+                    res_ok,
+                    res_err,
+                    any_requires,
+                    borrows,
+                    inherited: &inherited,
+                    taken: &taken,
+                    link_dyn,
+                    drops,
+                };
+                pending.par_iter().map(|j| lower_job(&g, any_item, j)).collect()
+            };
+            let first = done;
+            done = jobs.len();
+            for (ri, mut r) in results.into_iter().enumerate() {
+                if let Some(e) = r.err.take() {
+                    errors.push(e);
+                }
+                let m = table.merge(&r.local_types);
+                let map = |t: TypeId| -> TypeId {
+                    if t.is_local() { m.get(t.idx()).copied().unwrap_or(TypeId::NONE) } else { t }
+                };
+                remap_job(&mut r, &map);
+                for q in &r.reqs {
+                    let job = match q {
+                        Req::Inst(k) => Job::Inst(k.clone()),
+                        Req::Glue(t) => Job::Glue(*t),
+                        Req::Closure(_) => continue,
+                    };
+                    if !cache.contains_key(&job) {
+                        if let Job::Inst(k) = &job
+                            && !k.args.is_empty()
+                            && same_decl_depth(&jobs, &parent, first + ri, k.decl) >= LOWER_INST_DEPTH
+                        {
+                            let path = fn_path(prog, sigs, k.decl);
+                            let msg = format!("instantiation depth limit exceeded at `{path}`");
+                            let kind = LowerErrorKind::Internal;
+                            errors.push(LowerError { kind, func: path, at: String::new(), msg });
+                            continue;
+                        }
+                        cache.insert(job.clone(), jobs.len());
+                        jobs.push(job);
+                        parent.push(Some(first + ri));
+                    }
+                }
+                outs.push(Some(r));
+            }
         }
-        Ok(Assembled { module, jobs, order, table, site_pos })
-    });
-    (r.map_err(|e| vec![e]), tm)
+        tm.rounds = t0.elapsed();
+        if !errors.is_empty() {
+            errors.sort_by(|a, b| (&a.func, &a.at, &a.msg).cmp(&(&b.func, &b.at, &b.msg)));
+            errors.dedup();
+            return (Err(errors), tm);
+        }
+        let outs: Vec<JobOut> = outs.into_iter().flatten().collect();
+        let needs_dyn = !link_dyn
+            && prog.target.arch() == stave_target::Arch::X86_64
+            && outs.iter().any(|o| {
+                o.funcs.iter().any(|f| {
+                    f.body.as_ref().is_some_and(|b| {
+                        b.insts.op.iter().any(|op| {
+                            matches!(op, Op::Intrinsic(id) if o.intrs.get(id.index()).is_some_and(|n| n == "dl_open"))
+                        })
+                    })
+                })
+            });
+        if needs_dyn {
+            continue;
+        }
+        let t1 = Instant::now();
+        let m = assemble(prog, sigs, &mut table, &jobs, &cache, outs, &statics_list, &inherited, &glue_features);
+        tm.assemble = t1.elapsed();
+        tm.n_funcs = m.as_ref().map_or(0, |m| m.0.funcs.len());
+        let r = m.and_then(|(mut module, order, site_pos)| {
+            // Also without the borrow side table: the bounds pass reads a field behind a `&` as one
+            // value only outside an `UnsafeCell`.
+            if !sigs.lang.unsafe_cell.is_none() {
+                module.cell = Some(IrDecl(sigs.lang.unsafe_cell.0));
+                record_decl(&mut module, prog, sigs, sigs.lang.unsafe_cell)?;
+            }
+            if borrows {
+                let frozen = |d: &DeclId| prog.decl(*d).is_some_and(|x| !x.flags.has(DeclFlags::MUT));
+                module.frozen = statics_list.iter().map(frozen).collect();
+            } else {
+                module.clauses = Vec::new();
+            }
+            Ok(Assembled { module, jobs, order, table, site_pos })
+        });
+        return (r.map_err(|e| vec![e]), tm);
+    }
+    unreachable!()
 }
 
 /// Most instances of one generic on a request chain in lowering. The type checker's E0902

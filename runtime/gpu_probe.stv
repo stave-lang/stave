@@ -116,7 +116,7 @@ fn run_probe(info: *mut ProbeInfo) {
             return;
         }
         let mut len: usize = 0;
-        if !gpu_driver.ensure_loaded(&mut (*info).err_buf, &mut len) {
+        if !gpu_driver.ensure_probe_loaded(&mut (*info).err_buf, &mut len) {
             (*info).err_len = len;
             (*info).status = PROBE_NO_DRIVER;
             return;
@@ -130,6 +130,11 @@ fn run_probe(info: *mut ProbeInfo) {
         (*info).driver_version = ver;
         if ver < gpu_driver.MIN_CUDA_DRIVER_VERSION {
             (*info).status = PROBE_DRIVER_TOO_OLD;
+            return;
+        }
+        if !gpu_driver.ensure_loaded(&mut (*info).err_buf, &mut len) {
+            (*info).err_len = len;
+            (*info).status = PROBE_NO_DRIVER;
             return;
         }
         let ir = gpu_driver.init(0);

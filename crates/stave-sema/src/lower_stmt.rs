@@ -1374,9 +1374,12 @@ impl<'a> FnCx<'a> {
         let eb = els.map(|_| self.f.b.create_block());
         let j = self.join(n, &[]);
         let bt = self.t_bool();
-        // A constant condition has no value to compute: it is `true`, `false`, `needs_drop`, or
-        // `!` of one, and the instance's answer is known.
-        let taken = self.const_cond(n);
+        // A constant condition has no value to compute: it is `true`, `false`, `needs_drop`,
+        // `link_dynamic() != 0` / `== 0`, or `!` of one, and the answer is known.
+        let cc = self.const_cond(n);
+        let ld = if cc.is_none() { self.link_dyn_cond(n) } else { None };
+        let taken = cc.or(ld);
+        let prune = u32::from(ld.is_some());
         let cv = match taken {
             Some(_) => None,
             None => {
@@ -1416,14 +1419,17 @@ impl<'a> FnCx<'a> {
         self.f.b.switch_to(then);
         let dead = u32::from(taken == Some(false));
         self.f.deleted += dead;
+        self.f.pruned += dead * prune;
         self.block(tb);
         self.br_join(j, &[]);
         self.f.deleted -= dead;
+        self.f.pruned -= dead * prune;
         if let (Some(eb), Some(e)) = (eb, els) {
             self.f.env = snap;
             self.f.b.switch_to(eb);
             let dead = u32::from(taken == Some(true));
             self.f.deleted += dead;
+            self.f.pruned += dead * prune;
             if self.nkind(e) == Some(NodeKind::IfStmt) {
                 self.if_stmt(e);
             } else {
@@ -1431,6 +1437,7 @@ impl<'a> FnCx<'a> {
             }
             self.br_join(j, &[]);
             self.f.deleted -= dead;
+            self.f.pruned -= dead * prune;
         }
         self.enter_live(j);
     }
@@ -3380,6 +3387,7 @@ fn main() -> i32 {
             borrows: false,
             inherited: &inherited,
             taken: &taken,
+            link_dyn: false,
             drops: None,
         };
         let icx = ItemCx::new(&hp, tb.item, &brackets[tb.item.idx()]).expect("icx");

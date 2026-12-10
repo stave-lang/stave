@@ -447,6 +447,8 @@ pub struct Lower {
     pub run_what: vec.Vec<u8>,
     // some fn checks a `requires`: a call that can reach one stores the user site first
     pub any_requires: bool,
+    // true when lowering for a dynamic link target (`x86_64` with `dl_open` reachable)
+    pub link_dyn: bool,
     // the job being lowered: its index, `S_*`, the reason (`U_*`) and word of a job not
     // lowered, the token and message of a refusal or an internal error
     pub job: u32,
@@ -615,6 +617,7 @@ pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize)
         run_why: 0,
         run_what: vec.Vec::<u8>.new(),
         any_requires: false,
+        link_dyn: false,
         job: NONE,
         state: S_OK,
         why: 0,

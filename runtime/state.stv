@@ -12,9 +12,10 @@
 //
 // Thread blocks: each thread has one `Block`, reached through the thread pointer (`block()`, the
 // `thread_block` intrinsic): main's is `STATE.main_block`, set by runtime.start.entry; another
-// thread's lies in its record page (runtime.thread) and is set by the clone (CLONE_SETTLS). Only
+// thread's lies in its record page (runtime.thread) and is set by CLONE_SETTLS on static builds or
+// by runtime.thread.entry via ARCH_SET_GS on dynamic x86-64 builds (where glibc owns FS). Only
 // its own thread reads or writes a block, so its fields need no lock. The first word is the
-// block's own address: x86-64 reads the thread pointer as `fs:[0]`.
+// block's own address: x86-64 reads the thread pointer as `fs:[0]` (static) or `gs:[0]` (dynamic).
 
 // Number of allocator size classes (runtime.alloc CLASS).
 pub const NCLASS: usize = 23;

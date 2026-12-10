@@ -1,0 +1,149 @@
+// runtime.pthread: dynamic-build thread spawning via libc `pthread_create` / `pthread_join`.
+//
+// On dynamic x86-64 binaries glibc owns FS, so threads are spawned via `pthread_create` with
+// the runtime's guarded stack mapping (`pthread_attr_setstack`) rather than `thread_clone`.
+// Callers guard every entry point with `link_dynamic() != 0`; in static builds this module stays
+// unlowered (`dl_sym` and `ccall*` stay out of static bodies).
+
+import arch.dl;
+import runtime.atomic;
+import runtime.panic;
+
+extern "stave-intrinsic" {
+    fn link_dynamic() -> usize;
+    fn thread_start_addr() -> usize;
+    fn ccall1(f: usize, a1: usize) -> usize;
+    fn ccall2(f: usize, a1: usize, a2: usize) -> usize;
+    fn ccall3(f: usize, a1: usize, a2: usize, a3: usize) -> usize;
+    fn ccall4(f: usize, a1: usize, a2: usize, a3: usize, a4: usize) -> usize;
+}
+
+pub const MIN_STACK: usize = 65536;
+// Headroom above the computed stack bound for glibc's stack-top TCB and static TLS.
+pub const TCB_RESERVE: usize = 16384;
+// x86-64 glibc `pthread_attr_t` is 56 bytes (8-byte aligned); 128 bytes fits cleanly.
+const ATTR_WORDS: usize = 16;
+
+const PT_UNINIT: u32 = 0;
+const PT_OK: u32 = 1;
+const PT_ERR: u32 = 2;
+
+struct PthreadState {
+    lock: u32,
+    state: u32,
+    create: usize,
+    join_fn: usize,
+    attr_init: usize,
+    attr_setstack: usize,
+    attr_destroy: usize,
+}
+
+static mut PTHREAD: PthreadState = PthreadState.{
+    lock: 0,
+    state: PT_UNINIT,
+    create: 0,
+    join_fn: 0,
+    attr_init: 0,
+    attr_setstack: 0,
+    attr_destroy: 0,
+};
+
+unsafe("name is a NUL-terminated C symbol name")
+fn sym(name: &str) -> usize {
+    let b = panic.str_bytes(name);
+    if b.len() == 0 {
+        return 0;
+    }
+    let addr = &b[0] as *const u8 as usize;
+    return unsafe("addr is a NUL-terminated C symbol name for dlsym(RTLD_DEFAULT)") dl.sym(0, addr);
+}
+
+unsafe("PTHREAD.lock is held and dl.SUPPORTED is true")
+fn init_locked(p: *mut PthreadState) -> bool {
+    unsafe("p is PTHREAD under PTHREAD.lock") {
+        let st = (*p).state;
+        if st == PT_OK {
+            return true;
+        }
+        if st == PT_ERR {
+            return false;
+        }
+        let c = sym("pthread_create\0");
+        let j = sym("pthread_join\0");
+        let ai = sym("pthread_attr_init\0");
+        let as_fn = sym("pthread_attr_setstack\0");
+        let ad = sym("pthread_attr_destroy\0");
+        if c == 0 || j == 0 || ai == 0 || as_fn == 0 || ad == 0 {
+            (*p).state = PT_ERR;
+            return false;
+        }
+        (*p).create = c;
+        (*p).join_fn = j;
+        (*p).attr_init = ai;
+        (*p).attr_setstack = as_fn;
+        (*p).attr_destroy = ad;
+        (*p).state = PT_OK;
+        return true;
+    }
+}
+
+// Starts a pthread running `runtime.thread.entry(arg)` on `[stack_base, stack_base + stack_size)`
+// and stores its `pthread_t` into `*pt_out`. Returns `false` on any setup or creation failure.
+pub unsafe("[stack_base, stack_base + stack_size) is a valid guarded stack >= MIN_STACK; arg outlives the spawned thread; pt_out is writable")
+fn spawn(stack_base: usize, stack_size: usize, arg: usize, pt_out: *mut usize) -> bool {
+    if !dl.SUPPORTED || unsafe("link_dynamic has no precondition") link_dynamic() == 0 {
+        return false;
+    }
+    let p = unsafe("PTHREAD is static PTHREAD protected by PTHREAD.lock") &mut PTHREAD as *mut PthreadState;
+    let lp = unsafe("p is static PTHREAD") &mut (*p).lock as *mut u32;
+    unsafe("lp is PTHREAD.lock") { atomic.lock(lp); }
+    let ok = unsafe("PTHREAD.lock is held") init_locked(p);
+    let f_create = unsafe("PTHREAD.lock is held") (*p).create;
+    let f_attr_init = unsafe("PTHREAD.lock is held") (*p).attr_init;
+    let f_attr_setstack = unsafe("PTHREAD.lock is held") (*p).attr_setstack;
+    let f_attr_destroy = unsafe("PTHREAD.lock is held") (*p).attr_destroy;
+    unsafe("lp is held by this thread") { atomic.unlock(lp); }
+    if !ok {
+        return false;
+    }
+    let mut attr: [u64; ATTR_WORDS] = [0u64; ATTR_WORDS];
+    let attrp = &mut attr[0] as *mut u64 as usize;
+    let init_r = (unsafe("f_attr_init is pthread_attr_init; attrp points to 128 aligned bytes") ccall1(f_attr_init, attrp)) as% i32;
+    if init_r != 0 {
+        return false;
+    }
+    let set_r = (unsafe("stack_base..+stack_size is the fresh guarded stack >= MIN_STACK") ccall3(f_attr_setstack, attrp, stack_base, stack_size)) as% i32;
+    if set_r != 0 {
+        let _d = unsafe("attr was initialized by pthread_attr_init") ccall1(f_attr_destroy, attrp);
+        return false;
+    }
+    let mut pt: usize = 0;
+    let entry_fn = unsafe("thread_start_addr has no precondition") thread_start_addr();
+    let cr = (unsafe("pt, attrp, __stave_thread_start, and arg stay valid until the spawned pthread starts") ccall4(
+        f_create,
+        &mut pt as *mut usize as usize,
+        attrp,
+        entry_fn,
+        arg,
+    )) as% i32;
+    let _d = unsafe("attr was initialized by pthread_attr_init") ccall1(f_attr_destroy, attrp);
+    if cr != 0 {
+        return false;
+    }
+    unsafe("pt_out is writable (caller's obligation)") { *pt_out = pt; }
+    return true;
+}
+
+// Joins a pthread created by `spawn` and returns the C `pthread_join` status (0 on success).
+pub unsafe("pt came from spawn and has not been joined yet")
+fn join(pt: usize) -> i32 {
+    if pt == 0 {
+        return 0;
+    }
+    let p = unsafe("PTHREAD is static; join_fn was stored before spawn returned") &mut PTHREAD as *mut PthreadState;
+    let f_join = unsafe("spawn resolved join_fn before succeeding") (*p).join_fn;
+    if f_join == 0 {
+        return -1;
+    }
+    return (unsafe("pt is a joinable pthread_t started by spawn") ccall2(f_join, pt, 0)) as% i32;
+}

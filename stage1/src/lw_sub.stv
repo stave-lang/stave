@@ -9,12 +9,12 @@ import cg_ext;
 import decls;
 import dump_lir;
 import files;
-import inst;
 import intern;
 import items;
 import lex;
 import lw;
 import lw_job_st;
+import lw_jobs;
 import lw_known;
 import mir;
 import modules;
@@ -298,24 +298,10 @@ pub fn permute_fn_nodes(fn_nodes: &ragged.Ragged<u32>, old_to_new: &[u32], new_f
 // Clears per-run lowering queues, instance keys, static tables, and refusal flags on `lo` while
 // keeping its interned type table, trait solver, and kind caches intact across runs.
 pub fn reset_run(lo: &mut lw.Lower, ds: &decls.Decls) {
-    while lo.frames() > 0 {
-        lo.pop_frame();
-    }
-    lo.pop_values(lo.values());
-    lo.drop_ops(lo.ops.len());
-    lo.cut_owners(0);
-    lo.fstack.clear();
-    lo.ix.leave();
-    lo.keys = inst.Keys.new(ds.decls());
-    lo.jobs = lw_job_st.new();
-    lo.run_why = 0;
-    lo.run_what.clear();
-    lo.any_requires = false;
-    lo.st_decl.clear();
-    lo.st_of = col.filled(ds.decls(), NONE);
-    lo.s_mono.reset();
-    lo.s_emit.reset();
-    lo.s_emit.fin.clear();
+    lo.reset_pass(ds.decls());
+    lo.s_mono.release = false;
+    lo.s_mono.tests = false;
+    lo.link_dyn = false;
     lo.begin_assembly();
 }
 
@@ -351,39 +337,51 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
     module.mode = model.MODE_DEBUG;
     module.level = model.LEVEL_LOWERED;
 
-    lo.begin_assembly();
-    lo.any_requires = lo.has_checked_requires(&x);
-    for i in 0..nodes.len() {
-        let fn_n = cg_ext.fn_of(cg, nodes[i]);
-        if fn_n == NONE { continue; }
-        if !node_has_body(cg, sg, ds, tree, tc, fn_n, x86) { continue; }
-        let d = cg.decl.as_slice()[fn_n as usize];
-        let _ = lo.inst_job(d, cg.args(fn_n), NONE);
-    }
-    lo.static_list(&x);
-    if !lo.end_assembly() {
-        return failed_from(lo);
-    }
-
-    let mut j: usize = 0;
-    while j < lo.jobs.len() {
-        if !lo.lower_job(&x, module, j) {
+    for pass in 0..2 {
+        lo.begin_assembly();
+        lo.any_requires = lo.has_checked_requires(&x);
+        for i in 0..nodes.len() {
+            let fn_n = cg_ext.fn_of(cg, nodes[i]);
+            if fn_n == NONE { continue; }
+            if !node_has_body(cg, sg, ds, tree, tc, fn_n, x86) { continue; }
+            let d = cg.decl.as_slice()[fn_n as usize];
+            let _ = lo.inst_job(d, cg.args(fn_n), NONE);
+        }
+        lo.static_list(&x);
+        if !lo.end_assembly() {
             return failed_from(lo);
         }
-        lo.look_up(&x, j);
-        if lo.state == lw.S_INTERNAL {
+
+        let mut j: usize = 0;
+        while j < lo.jobs.len() {
+            if !lo.lower_job(&x, module, j) {
+                return failed_from(lo);
+            }
+            lo.look_up(&x, j);
+            if lo.state == lw.S_INTERNAL {
+                return failed_from(lo);
+            }
+            j = j + 1;
+        }
+
+        lo.begin_assembly();
+        lo.assemble(&x, module);
+        if !lo.end_assembly() {
             return failed_from(lo);
         }
-        j = j + 1;
-    }
-
-    lo.begin_assembly();
-    lo.assemble(&x, module);
-    if !lo.end_assembly() {
-        return failed_from(lo);
-    }
-    if dump_lir.partial(lo) {
-        return partial_from(lo);
+        if dump_lir.partial(lo) {
+            return partial_from(lo);
+        }
+        if pass == 0 && x86 && lw_jobs.has_dl_open(&*module) {
+            lo.reset_pass(ds.decls());
+            lo.link_dyn = true;
+            *module = model.Module.new();
+            module.target = target;
+            module.mode = model.MODE_DEBUG;
+            module.level = model.LEVEL_LOWERED;
+            continue;
+        }
+        break;
     }
 
     let fn_nodes = build_fn_nodes(lo, module, cg);
