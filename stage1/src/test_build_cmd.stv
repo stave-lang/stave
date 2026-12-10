@@ -237,9 +237,9 @@ test fn refuses_non_x86_lib_invalid_default_out_and_extern_c() {
     let ffi_c = run_pkg("app", false, "", ffi_src, false, false, "x86_64-linux", Option.None, 0, false);
     debug.assert(ffi_c.code == fmt_cmd.EXIT_OK, "extern C check succeeds");
 
-    // a const reaching a cycle through an arithmetic expression on a type alias is an error
+    // a const reaching a type alias whose array length fails without a diagnostic is an error
     // stage1 reports no diagnostic for yet.
-    let gap_src = "static M: usize = 1;\ntype A = [u8; M + size_of::<B>()];\ntype B = (u8, A);\nconst K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n";
+    let gap_src = "type A = [u8; size_of::<u32, u32>()];\nconst K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n";
     let gap_c = run_pkg("app", false, "", gap_src, false, false, "x86_64-linux", Option.None, build_cmd.D_LIR, false);
     debug.assert(gap_c.code == fmt_cmd.EXIT_USAGE && gap_c.lir.is_none() && test_kit.has(gap_c.err.as_slice(), "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n"), "check of an undiagnosed body error lowers nothing and refuses");
     let gap_b = run_pkg("app", false, "", gap_src, true, false, "x86_64-linux", Option.None, 0, false);
@@ -602,10 +602,10 @@ test fn check_refuses_the_gaps_build_refuses() {
     debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, true, "", "match", true, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USER && eb.len() == 0, "the command line exits 1 on its errors");
 }
 
-// A const or static whose flag may stand for an alias's error stage1 does not word (stage0:
-// E0904 at the alias): its own worded error, at its type, its name, or in its value, words only
-// itself, so the runner's check refuses.
-const ALIAS_HEAD: &str = "static M: usize = 1;\ntype A = [u8; M + size_of::<B>()];\ntype B = (u8, A);\n";
+// A const or static whose flag may stand for an alias's error stage1 does not word (a layout
+// query with the wrong number of type arguments in an array length): its own worded error, at its
+// type, its name, or in its value, words only itself, so the runner's check refuses.
+const ALIAS_HEAD: &str = "type A = [u8; size_of::<u32, u32>()];\n";
 const MAIN_ZERO: &str = "fn main() -> i32 {\n    return 0;\n}\n";
 
 test fn a_const_reaching_a_failed_declaration_is_a_gap() {
@@ -708,7 +708,7 @@ test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {
     let bo = run_with("app", false, "", "", over, true, false, false, "x86_64-linux", Option.None, 0, "", false);
     debug.assert(bo.code == fmt_cmd.EXIT_USER && !bo.has_elf && fmt_cmd.refused_stage(bo.err.as_slice()).is_none() && test_kit.has(bo.err.as_slice(), "E0911"), "build: exit 1 on E0911, no ELF");
     // an unworded body error (`typeck`): refused cleanly on both ir emit and build
-    let gap = "static M: usize = 1;\ntype A = [u8; M + size_of::<B>()];\ntype B = (u8, A);\nconst K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n";
+    let gap = "type A = [u8; size_of::<u32, u32>()];\nconst K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n";
     let want = "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n";
     let e = emit_pkg(gap, "", false, false, "x86_64-linux", 0);
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && !e.has_elf && e.elf.len() == 0 && test_kit.has(e.err.as_slice(), want), "ir emit: exit 2, the not-lowered line, no text");
@@ -1663,6 +1663,9 @@ test fn layout_cycles_and_ptr_sizeof_build_status() {
 
     let nested = run_cli("app", false, "", "", "const A: usize = size_of::<[u8; size_of::<[u8; A]>()]>();\nfn main() -> i32 { return 0; }\n", &cli);
     debug.assert(nested.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(nested.err.as_slice()).is_none() && test_kit.has(nested.err.as_slice(), "E0904"), "nested size_of cycle");
+
+    let alias_op = run_cli("app", false, "", "", "static M: usize = 1;\ntype A = [u8; M + size_of::<B>()];\ntype B = (u8, A);\nconst K: usize = size_of::<A>();\nfn main() -> i32 { return 0; }\n", &cli);
+    debug.assert(alias_op.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(alias_op.err.as_slice()).is_none() && test_kit.has(alias_op.err.as_slice(), "E0904"), "alias operand cycle through static reports E0904");
 
     let beside = run_cli("app", false, "", "", "struct V { v: [u8; A] }\nconst A: usize = size_of::<[u8; A]>();\nfn main() -> i32 { return 0; }\n", &cli);
     debug.assert(beside.code == fmt_cmd.EXIT_USER && fmt_cmd.refused_stage(beside.err.as_slice()).is_none() && test_kit.has(beside.err.as_slice(), "E0904"), "left struct beside self-cycle");
