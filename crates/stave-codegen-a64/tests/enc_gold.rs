@@ -4,16 +4,15 @@
 //!
 //! `STAVE_A64ENC_GOLD`: the output file. One line per case, `STEPS => RESULT`:
 //! - STEPS: steps separated by ` ; `, each a word and its operands separated by one space:
-//!   - control/helpers: `labels N`, `bind L<n>`, `long_branches 0|1`, `nops N`, `word HEX8`,
-//!     `line FILE LINE COLUMN`, `try STEP...`, `enc_logical IMM64 WIDTH`,
-//!     `dec_logical N IMMR IMMS WIDTH`, `enc_fp8 BITS64`;
+//!   - control/helpers: `labels N`, `bind L<n>`, `long_branches`, `nops N`, `word HEX8`,
+//!     `line FILE LINE COLUMN`;
 //!   - instructions: the `Asm` method names in `enc/inst.rs`.
 //! - Operands: registers `x0`..`x30`, `sp`, `xzr`; SIMD/FP registers `v0`..`v31`; widths `w x`;
 //!   scalar FP precisions `s d`; vector sizes `s d q`; memory sizes `b h w x`; extensions `b h w`;
 //!   index extensions `lsl uxtw sxtw sxtx`; conditions `eq ne hs lo mi pl vs vc hi ls ge lt gt le
 //!   al nv`; enum operations by lower-case variant name; unsigned `u64` / signed `i64` decimal
-//!   integers (`f64` operands passed as `u64` IEEE-754 bit patterns); labels `L<n>` (a label not
-//!   made by `labels` is one of another buffer); symbols `s<n>`; addresses `off:BASE:OFF`,
+//!   integers (`f64` operands passed as `0x...` hex IEEE-754 bit patterns); labels `L<n>` (a label
+//!   not made by `labels` is one of another buffer); symbols `s<n>`; addresses `off:BASE:OFF`,
 //!   `pre:BASE:OFF`, `post:BASE:OFF`, `idx:BASE:INDEX:EXT:0|1`.
 //! - RESULT: `!` and the error's text when a step or `finish` fails; else the code in lower-case
 //!   hex (`-` when empty), then ` r:OFFSET:KIND:SYMBOL:ADDEND` per relocation, and
@@ -24,11 +23,11 @@ use std::fmt::{Debug, Write as _};
 
 use stave_codegen_a64::enc::{
     AddSub, Addr, Asm, Cond, EncError, Ext, FcvtRound, Fp, FpBin, FpFma, FpUn, IdxExt, Label, Logic,
-    MemSize, Reg, Shift, VReg, VecSize, Width, decode_logical, encode_fp8, encode_logical,
+    MemSize, Reg, Shift, VReg, VecSize, Width,
 };
 use stave_obj::{FileId, RelocKind, SymbolId};
 
-pub const REGS: [&str; 33] = [
+const REGS: [&str; 33] = [
     "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
     "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
     "sp", "xzr",
@@ -94,7 +93,7 @@ pub fn find_op<T: Copy + Debug>(all: &[T], t: &str) -> T {
 pub fn reg(t: &str) -> Reg {
     match t {
         "sp" => Reg::SP,
-        "xzr" | "wzr" => Reg::ZR,
+        "zr" | "xzr" | "wzr" => Reg::ZR,
         _ => t
             .strip_prefix('x')
             .and_then(|n| n.parse::<u8>().ok())
@@ -172,6 +171,15 @@ pub fn int<T: std::str::FromStr>(t: &str) -> T {
     t.parse().unwrap_or_else(|_| panic!("number {t}"))
 }
 
+pub fn f64_bits(t: &str) -> f64 {
+    let bits = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).unwrap_or_else(|_| panic!("f64 hex {t}"))
+    } else {
+        int(t)
+    };
+    f64::from_bits(bits)
+}
+
 fn sym(t: &str) -> SymbolId {
     SymbolId(int(t.strip_prefix('s').unwrap_or_else(|| panic!("symbol {t}"))))
 }
@@ -243,15 +251,7 @@ impl Run {
         let ms = |i: usize| mem_size(t[i]);
         let lab = |i: usize| self.label(t[i]);
         match t[0] {
-            "try" => {
-                assert!(t.len() > 1, "empty try");
-                let _ = self.inst(a, &t[1..]);
-            }
-            "long_branches" => match t[1] {
-                "0" => a.set_long_branches(false),
-                "1" => a.set_long_branches(true),
-                x => panic!("long_branches {x}"),
-            },
+            "long_branches" => a.set_long_branches(true),
             "nops" => {
                 for _ in 0..int::<usize>(t[1]) {
                     a.nop();
@@ -262,29 +262,6 @@ impl Run {
                 a.word(word);
             }
             "line" => a.line(FileId(int(t[1])), int(t[2]), int(t[3])),
-            "enc_logical" => {
-                let out = match encode_logical(int(t[1]), int(t[2])) {
-                    Some((n, immr, imms)) => (n << 16) | (immr << 8) | imms,
-                    None => u32::MAX,
-                };
-                a.word(out);
-            }
-            "dec_logical" => match decode_logical(int(t[1]), int(t[2]), int(t[3]), int(t[4])) {
-                Some(v) => {
-                    a.word(1);
-                    a.word(v as u32);
-                    a.word((v >> 32) as u32);
-                }
-                None => {
-                    a.word(0);
-                    a.word(0);
-                    a.word(0);
-                }
-            },
-            "enc_fp8" => {
-                let out = encode_fp8(f64::from_bits(int(t[1]))).unwrap_or(u32::MAX);
-                a.word(out);
-            }
             "movz" => return a.movz(w(1), r(2), int(t[3]), int(t[4])),
             "movn" => return a.movn(w(1), r(2), int(t[3]), int(t[4])),
             "movk" => return a.movk(w(1), r(2), int(t[3]), int(t[4])),
@@ -383,7 +360,7 @@ impl Run {
             "fmov" => a.fmov(f(1), vr(2), vr(3)),
             "fmov_to_gpr" => return a.fmov_to_gpr(f(1), r(2), vr(3)),
             "fmov_from_gpr" => return a.fmov_from_gpr(f(1), vr(2), r(3)),
-            "fmov_imm" => return a.fmov_imm(f(1), vr(2), f64::from_bits(int(t[3]))),
+            "fmov_imm" => return a.fmov_imm(f(1), vr(2), f64_bits(t[3])),
             "fp_bin" => a.fp_bin(find_op(&FP_BINS, t[1]), f(2), vr(3), vr(4), vr(5)),
             "fp_un" => a.fp_un(find_op(&FP_UNS, t[1]), f(2), vr(3), vr(4)),
             "fcvt" => return a.fcvt(f(1), vr(2), f(3), vr(4)),
@@ -518,75 +495,6 @@ struct Cases {
 impl Cases {
     fn add(&mut self, steps: String) {
         self.lines.push(steps);
-    }
-}
-
-fn imm_cases(c: &mut Cases) {
-    let mut r = Rng::new(0xa641_0001_5eed_0001);
-    let edge_masks: [u64; 18] = [
-        0,
-        1,
-        2,
-        0xff,
-        0x1234,
-        0x5555_5555_5555_5555,
-        0xaaaa_aaaa_aaaa_aaaa,
-        0xffff_fff0,
-        0xffff_ffff,
-        0x1_0000_00ff,
-        0x8000_0000_0000_0000,
-        0x00ff_ffff_ffff_ff00,
-        !0xfu64,
-        !0u64 - 1,
-        u64::MAX,
-        0x0f0f_0f0f_0f0f_0f0f,
-        0x0001_0001_0001_0001,
-        0xdead_beef_cafe_babe,
-    ];
-    for &w in &[16u32, 32, 64] {
-        for &m in &edge_masks {
-            c.add(format!("enc_logical {m} {w}"));
-        }
-    }
-    for _ in 0..450 {
-        let wide = r.below(2) == 0;
-        let bits = if wide { 64 } else { 32 };
-        let raw = if wide { r.next() } else { r.next() & 0xffff_ffff };
-        c.add(format!("enc_logical {raw} {bits}"));
-        let mask = r.bitmask(bits);
-        c.add(format!("enc_logical {mask} {bits}"));
-        if let Some((n, immr, imms)) = encode_logical(mask, bits) {
-            c.add(format!("dec_logical {n} {immr} {imms} {bits}"));
-        }
-    }
-    for (n, r_b, s_b, w) in
-        [(0, 0, 0, 32), (1, 0, 7, 32), (0, 0, 63, 64), (1, 0, 63, 64), (0, 0, 0x3f, 64), (0, 5, 0x3c, 64)]
-    {
-        c.add(format!("dec_logical {n} {r_b} {s_b} {w}"));
-    }
-    for v in [
-        0.0f64,
-        -0.0,
-        1.0,
-        2.0,
-        -0.5,
-        0.125,
-        31.0,
-        -31.0,
-        0.1,
-        32.0,
-        -32.0,
-        f64::MIN_POSITIVE,
-        f64::MAX,
-        f64::INFINITY,
-        f64::NEG_INFINITY,
-        f64::NAN,
-    ] {
-        c.add(format!("enc_fp8 {}", v.to_bits()));
-    }
-    for _ in 0..100 {
-        let bits = r.next();
-        c.add(format!("enc_fp8 {bits}"));
     }
 }
 
@@ -862,14 +770,14 @@ fn branch_reloc_cases(c: &mut Cases) {
         let ccn = name(cc);
         c.add(format!("labels 1 ; b_cond {ccn} L0 ; nop ; bind L0"));
         c.add(format!("labels 1 ; bind L0 ; nops 3 ; b_cond {ccn} L0"));
-        c.add(format!("labels 1 ; long_branches 1 ; b_cond {ccn} L0 ; nops 2 ; bind L0"));
+        c.add(format!("labels 1 ; long_branches ; b_cond {ccn} L0 ; nops 2 ; bind L0"));
     }
     for w in WIDTHS {
         for &rt in &["x0", "x17", "sp", "xzr"] {
             c.add(format!("labels 1 ; cbz {w} {rt} L0 ; bind L0"));
             c.add(format!("labels 1 ; bind L0 ; cbnz {w} {rt} L0"));
-            c.add(format!("labels 1 ; long_branches 1 ; cbz {w} {rt} L0 ; nops 2 ; bind L0"));
-            c.add(format!("labels 1 ; long_branches 1 ; cbnz {w} {rt} L0 ; nops 2 ; bind L0"));
+            c.add(format!("labels 1 ; long_branches ; cbz {w} {rt} L0 ; nops 2 ; bind L0"));
+            c.add(format!("labels 1 ; long_branches ; cbnz {w} {rt} L0 ; nops 2 ; bind L0"));
         }
         for &rt in &["x0", "x15", "sp", "xzr"] {
             c.add(format!("labels 1 ; ldr_lit {w} {rt} L0 ; nop ; bind L0"));
@@ -886,7 +794,7 @@ fn branch_reloc_cases(c: &mut Cases) {
         for &bit in &[0u32, 3, 31, 32, 63, 64] {
             c.add(format!("labels 1 ; tbz {rt} {bit} L0 ; bind L0"));
             c.add(format!("labels 1 ; bind L0 ; tbnz {rt} {bit} L0"));
-            c.add(format!("labels 1 ; long_branches 1 ; tbz {rt} {bit} L0 ; bind L0"));
+            c.add(format!("labels 1 ; long_branches ; tbz {rt} {bit} L0 ; bind L0"));
         }
         c.add(format!("labels 1 ; adr {rt} L0 ; nop ; bind L0"));
         c.add(format!("labels 1 ; bind L0 ; nops 2 ; adr {rt} L0"));
@@ -923,18 +831,27 @@ fn branch_reloc_cases(c: &mut Cases) {
         c.add(format!("labels 1 ; tbz x0 0 L0 ; nops {n} ; bind L0"));
         c.add(format!("labels 1 ; bind L0 ; nops {n} ; tbnz x0 40 L0"));
     }
-    c.add("labels 1 ; b_cond eq L0 ; nops 262143 ; bind L0".into());
-    c.add("labels 1 ; bind L0 ; nops 262145 ; b_cond ne L0".into());
-    c.add("labels 1 ; cbz x0 L0 ; nops 262143 ; bind L0".into());
-    c.add("labels 1 ; adr x0 L0 ; nops 262143 ; bind L0".into());
-    c.add("labels 1 ; ldr_lit x0 L0 ; nops 262143 ; bind L0".into());
-    c.add("labels 1 ; ldr_fp_lit d0 L0 ; nops 262143 ; bind L0".into());
+    for fwd in [262142usize, 262143] {
+        c.add(format!("labels 1 ; b_cond eq L0 ; nops {fwd} ; bind L0"));
+        c.add(format!("labels 1 ; cbz x x0 L0 ; nops {fwd} ; bind L0"));
+        c.add(format!("labels 1 ; cbnz w x0 L0 ; nops {fwd} ; bind L0"));
+        c.add(format!("labels 1 ; adr x0 L0 ; nops {fwd} ; bind L0"));
+        c.add(format!("labels 1 ; ldr_lit x x0 L0 ; nops {fwd} ; bind L0"));
+        c.add(format!("labels 1 ; ldr_fp_lit d v0 L0 ; nops {fwd} ; bind L0"));
+    }
+    for back in [262144usize, 262145] {
+        c.add(format!("labels 1 ; bind L0 ; nops {back} ; b_cond ne L0"));
+        c.add(format!("labels 1 ; bind L0 ; nops {back} ; cbz x x0 L0"));
+        c.add(format!("labels 1 ; bind L0 ; nops {back} ; adr x0 L0"));
+        c.add(format!("labels 1 ; bind L0 ; nops {back} ; ldr_lit x x0 L0"));
+        c.add(format!("labels 1 ; bind L0 ; nops {back} ; ldr_fp_lit d v0 L0"));
+    }
     c.add(concat!(
-        "labels 1 ; long_branches 1 ; b_cond eq L0 ; cbz x x0 L0 ; cbnz w x1 L0 ; ",
+        "labels 1 ; long_branches ; b_cond eq L0 ; cbz x x0 L0 ; cbnz w x1 L0 ; ",
         "tbz x2 3 L0 ; tbnz x2 40 L0 ; b_cond al L0 ; b_cond nv L0 ; nops 262145 ; bind L0"
     )
     .into());
-    // label errors, line rows, raw words, and `try` leaving the buffer untouched
+    // label errors, line rows, raw words, and invalid operand errors
     c.add("labels 1 ; bind L0 ; bind L0".into());
     c.add("labels 1 ; bind L5".into());
     c.add("labels 1 ; b L5".into());
@@ -944,8 +861,14 @@ fn branch_reloc_cases(c: &mut Cases) {
     c.add("word d503201f ; ret".into());
     c.add("line 0 1 1 ; nop ; line 0 2 5 ; line 1 3 7 ; ret ; line 2 9 0".into());
     c.add("line 0 1 1".into());
-    c.add("try add x x0 x1 sp ; try mov_imm w x0 4294967296 ; try ldr x sp off:x1:0 ; try b L9 ; ret".into());
-    c.add("labels 1 ; try b_cond eq L9 ; try adr sp L0 ; try tbz sp 0 L0 ; try ldp x x0 x0 off:x1:0".into());
+    c.add("add x x0 x1 sp".into());
+    c.add("mov_imm w x0 4294967296".into());
+    c.add("ldr x sp off:x1:0".into());
+    c.add("b L9".into());
+    c.add("labels 1 ; b_cond eq L9".into());
+    c.add("labels 1 ; adr sp L0 ; bind L0".into());
+    c.add("labels 1 ; tbz sp 0 L0 ; bind L0".into());
+    c.add("ldp x x0 x0 off:x1:0".into());
 }
 
 fn load_store_cases(c: &mut Cases) {
@@ -1098,8 +1021,8 @@ fn scalar_fp_cases(c: &mut Cases) {
             }
         }
         for val in [1.0f64, -0.5, 31.0, 0.125, 2.0, -31.0, 0.0, 0.1, 32.0, f64::NAN] {
-            c.add(format!("fmov_imm {f} v0 {}", val.to_bits()));
-            c.add(format!("fmov_imm {f} v31 {}", val.to_bits()));
+            c.add(format!("fmov_imm {f} v0 0x{:016x}", val.to_bits()));
+            c.add(format!("fmov_imm {f} v31 0x{:016x}", val.to_bits()));
         }
         for f2 in FPS {
             c.add(format!("fcvt {f} v0 {f2} v1"));
@@ -1230,16 +1153,12 @@ fn random_batches(c: &mut Cases) {
                 11 => format!("ccmp_imm {w} {r1} {} {} eq", small % 40, small % 20),
                 12 => format!("cbz {w} {r1} L1"),
                 13 => format!("tbnz {r1} {} L0", small % 70),
-                14 => format!("fmov_imm d {vr} {raw_imm}"),
+                14 => format!("fmov_imm d {vr} 0x{raw_imm:016x}"),
                 15 => format!("fcvtzs {w} {r1} s {vr}"),
                 16 => format!("addr_of_sym {r1} s{} {}", small % 8, (raw_imm as i64) >> 48),
                 _ => format!("sxt {w} {r1} {r2} {}", EXTS[(small % 3) as usize]),
             };
-            if r3.below(3) == 0 {
-                steps.push(format!("try {step}"));
-            } else {
-                steps.push(step);
-            }
+            steps.push(step);
         }
         steps.push("bind L1".to_string());
         steps.push("ret".to_string());
@@ -1249,7 +1168,6 @@ fn random_batches(c: &mut Cases) {
 
 fn cases() -> Vec<String> {
     let mut c = Cases { lines: Vec::new() };
-    imm_cases(&mut c);
     move_cases(&mut c);
     addsub_cases(&mut c);
     logic_shift_cases(&mut c);

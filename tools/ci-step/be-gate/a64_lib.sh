@@ -23,7 +23,7 @@ a64_sha256() {
     return 1
   fi
   _a64_out="${_a64_out#\\}"
-  printf '%s\n' "${_a64_out%% *}"
+  printf '%s\n' "${_a64_out%%[ 	]*}"
 }
 
 # a64_norm_err FILE: first stderr line with `stave: ` or `betool: ` stripped.
@@ -31,14 +31,14 @@ a64_norm_err() {
   head -n 1 "${1:-}" 2>/dev/null | sed -e 's/^stave: //' -e 's/^betool: //'
 }
 
-# a64_landed: landed AArch64 op/feature tokens from tools/ci-step/be-gate/ops-a64-*.txt, sorted.
+# a64_landed: landed AArch64 op/feature tokens from tools/ci-step/be-gate/a64-ops-*.txt, sorted.
 a64_landed() {
-  cat "$ROOT"/tools/ci-step/be-gate/ops-a64-*.txt 2>/dev/null | grep -v -e '^#' -e '^$' -e '^floor ' | LC_ALL=C sort -u
+  cat "$ROOT"/tools/ci-step/be-gate/a64-ops-*.txt 2>/dev/null | grep -v -e '^#' -e '^$' -e '^floor ' | LC_ALL=C sort -u
 }
 
-# a64_floor: largest `floor N` across tools/ci-step/be-gate/ops-a64-*.txt (0 when none).
+# a64_floor: largest `floor N` across tools/ci-step/be-gate/a64-ops-*.txt (0 when none).
 a64_floor() {
-  cat "$ROOT"/tools/ci-step/be-gate/ops-a64-*.txt 2>/dev/null | awk '$1 == "floor" && $2 + 0 > m { m = $2 + 0 } END { print m + 0 }'
+  cat "$ROOT"/tools/ci-step/be-gate/a64-ops-*.txt 2>/dev/null | awk '$1 == "floor" && $2 + 0 > m { m = $2 + 0 } END { print m + 0 }'
 }
 
 # a64_objin TARGET MODE LEVEL: stage0's link input text (contracts/obj-input.md) as T.objin next to
@@ -118,7 +118,7 @@ a64_enc_gate() {
     fail=1
     return 0
   fi
-  read -r _ _a64_n _ _a64_m < "$_a64_dir/report.txt"
+  read -r _ _a64_n _ _a64_m < "$_a64_dir/report.txt" || true
   echo "stage1-be-gate: $_a64_unit: $_a64_n compared, $_a64_m equal"
   case "$_a64_n" in '' | *[!0-9]*) _a64_n=0 ;; esac
   if [ "$_a64_n" -lt "$_a64_floor" ]; then
@@ -126,7 +126,7 @@ a64_enc_gate() {
     fail=1
   fi
   if [ "$_a64_n" = 0 ] || [ "$_a64_n" != "$_a64_m" ]; then
-    grep -E '^(diff|got) ' "$_a64_dir/report.txt" | head -200
+    grep -E '^(diff|got) ' "$_a64_dir/report.txt" | head -n 200
     _a64_k=$(grep -c '^diff ' "$_a64_dir/report.txt" || true)
     [ "$_a64_k" -le 100 ] || echo "stage1-be-gate: $_a64_unit: $_a64_k differences, all in $_a64_dir/report.txt"
     fail=1

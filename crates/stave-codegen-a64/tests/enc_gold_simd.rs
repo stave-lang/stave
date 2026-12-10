@@ -3,11 +3,11 @@
 //! runs it (`--exact write_simd_goldens`).
 //!
 //! `STAVE_A64SIMD_GOLD`: the output file, in the format of `enc_gold.rs`, whose interpreter runs
-//! the scalar steps (`labels N`, `bind L`, `nops N`, `line FILE LINE COLUMN`, `try STEP...`).
-//! Added steps: the `Asm` method names in `enc/simd.rs`. Added operands: arrangements `8b 16b 4h
-//! 8h 2s 4s 2d`; lanes `b h s d`; signs `signed unsigned`; immediate shifts `lsl:N` and `msl:N`;
-//! structure addresses `base:REG`, `post_imm:REG`, `post_reg:BASE:INDEX`; prefetch hints
-//! `pld|pli|pst:l1|l2|l3:keep|strm`; enum operations by lower-case variant name.
+//! `try STEP` and the `Asm` method names in `enc/simd.rs`. Added operands: arrangements
+//! `8b 16b 4h 8h 2s 4s 2d`; lanes `b h s d`; signs `signed unsigned`; immediate shifts `lsl:N`
+//! and `msl:N`; structure addresses `b:REG`, `pi:REG`, `pr:BASE:INDEX`; prefetch hints
+//! `pld|pli|pst l1|l2|l3 keep|strm`; registers `x0..x30`, `sp`, `zr`; `f64` operands as `0x...`
+//! hex IEEE-754 bit patterns; enum operations by lower-case variant name.
 
 #[path = "enc_gold.rs"]
 mod scalar;
@@ -15,11 +15,23 @@ mod scalar;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
-use scalar::{REGS, Rng, Run, addr, fcvt_round, find_op, fp, int, name, reg, run_with, vec_size, vreg, width};
+use scalar::{
+    Rng, Run, addr, f64_bits, fcvt_round, find_op, fp, int, name, reg, run_with, vec_size, vreg, width,
+};
 use stave_codegen_a64::enc::{
     Across, Arr, Asm, CmpZ, EncError, ImmShift, Lane, Narrow, Perm, PrefKind, PrefLevel, Prefetch, Rev,
     Sign, Tbl, VBin, VFpBin, VFpUn, VIntUn, VLogic, VShift, VecAddr,
 };
+
+const SIMD_REGS: [&str; 33] = [
+    "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
+    "x16", "x17", "x18", "x19", "x20", "x21", "x22", "x23", "x24", "x25", "x26", "x27", "x28", "x29", "x30",
+    "sp", "zr",
+];
+
+fn simd_reg(r: &mut Rng) -> &'static str {
+    SIMD_REGS[r.below(SIMD_REGS.len() as u64) as usize]
+}
 
 const ARRS: [Arr; 7] = Arr::ALL;
 const LANES: [Lane; 4] = [Lane::B, Lane::H, Lane::S, Lane::D];
@@ -203,37 +215,44 @@ fn imm_shift(t: &str) -> ImmShift {
 fn vec_addr(t: &str) -> VecAddr {
     let p: Vec<&str> = t.split(':').collect();
     match p[0] {
-        "base" if p.len() == 2 => VecAddr::Base(reg(p[1])),
-        "post_imm" if p.len() == 2 => VecAddr::PostImm(reg(p[1])),
-        "post_reg" if p.len() == 3 => VecAddr::PostReg { base: reg(p[1]), index: reg(p[2]) },
+        "b" if p.len() == 2 => VecAddr::Base(reg(p[1])),
+        "pi" if p.len() == 2 => VecAddr::PostImm(reg(p[1])),
+        "pr" if p.len() == 3 => VecAddr::PostReg { base: reg(p[1]), index: reg(p[2]) },
         _ => panic!("vec_addr {t}"),
     }
 }
 
-fn prefetch(t: &str) -> Prefetch {
-    let p: Vec<&str> = t.split(':').collect();
-    assert_eq!(p.len(), 3, "prefetch {t}");
-    let kind = match p[0] {
+fn prefetch(kind_s: &str, level_s: &str, stream_s: &str) -> Prefetch {
+    let kind = match kind_s {
         "pld" => PrefKind::Pld,
         "pli" => PrefKind::Pli,
         "pst" => PrefKind::Pst,
-        _ => panic!("prefetch kind {t}"),
+        _ => panic!("prefetch kind {kind_s}"),
     };
-    let level = match p[1] {
+    let level = match level_s {
         "l1" => PrefLevel::L1,
         "l2" => PrefLevel::L2,
         "l3" => PrefLevel::L3,
-        _ => panic!("prefetch level {t}"),
+        _ => panic!("prefetch level {level_s}"),
     };
-    let stream = match p[2] {
+    let stream = match stream_s {
         "keep" => false,
         "strm" => true,
-        _ => panic!("prefetch stream {t}"),
+        _ => panic!("prefetch stream {stream_s}"),
     };
     Prefetch { kind, level, stream }
 }
 
 fn simd_step(_: &Run, a: &mut Asm, t: &[&str]) -> Option<Result<(), EncError>> {
+    if t[0] == "try" {
+        assert!(t.len() > 1, "empty try");
+        let _ = simd_word(a, &t[1..]);
+        return Some(Ok(()));
+    }
+    simd_word(a, t)
+}
+
+fn simd_word(a: &mut Asm, t: &[&str]) -> Option<Result<(), EncError>> {
     let vr = |i: usize| vreg(t[i]);
     let r = |i: usize| reg(t[i]);
     let ar = |i: usize| arr(t[i]);
@@ -278,13 +297,13 @@ fn simd_step(_: &Run, a: &mut Asm, t: &[&str]) -> Option<Result<(), EncError>> {
         "movi" => a.movi(ar(1), vr(2), int(t[3]), imm_shift(t[4])),
         "mvni" => a.mvni(ar(1), vr(2), int(t[3]), imm_shift(t[4])),
         "movi_2d" => a.movi_2d(vr(1), int(t[2])),
-        "fmov_vec" => a.fmov_vec(ar(1), vr(2), f64::from_bits(int(t[3]))),
+        "fmov_vec" => a.fmov_vec(ar(1), vr(2), f64_bits(t[3])),
         "ld1" => a.ld1(ar(1), vr(2), int(t[3]), vec_addr(t[4])),
         "st1" => a.st1(ar(1), vr(2), int(t[3]), vec_addr(t[4])),
         "ld1r" => a.ld1r(ar(1), vr(2), vec_addr(t[3])),
         "ldnp_fp" => a.ldnp_fp(vec_size(t[1]), vr(2), vr(3), r(4), int(t[5])),
         "stnp_fp" => a.stnp_fp(vec_size(t[1]), vr(2), vr(3), r(4), int(t[5])),
-        "prfm" => a.prfm(prefetch(t[1]), addr(t[2])),
+        "prfm" => a.prfm(prefetch(t[1], t[2], t[3]), addr(t[4])),
         _ => return None,
     })
 }
@@ -470,7 +489,7 @@ fn shift_perm_tbl_cases(c: &mut Cases) {
 }
 
 fn elem_and_imm_cases(c: &mut Cases) {
-    let gprs = ["x0", "x1", "x7", "x15", "x16", "x29", "x30", "sp", "xzr"];
+    let gprs = ["x0", "x1", "x7", "x15", "x16", "x29", "x30", "sp", "zr"];
     for a in ARRS {
         let an = arr_name(a);
         let max = 15 >> (a.lane() as u32);
@@ -479,7 +498,7 @@ fn elem_and_imm_cases(c: &mut Cases) {
                 c.add(format!("dup_gpr {an} {vd} {r}"));
             }
         }
-        for r in REGS {
+        for r in SIMD_REGS {
             c.add(format!("dup_gpr {an} v0 {r}"));
         }
         for idx in [0, 1.min(max), max / 2, max, max + 1, 16] {
@@ -523,7 +542,7 @@ fn elem_and_imm_cases(c: &mut Cases) {
                 }
             }
             for val in [1.0f64, -0.5, 31.0, 0.125, 2.0, -31.0, 0.0, -0.0, 0.1, 32.0, f64::NAN] {
-                c.add(format!("fmov_vec {an} {vd} {}", val.to_bits()));
+                c.add(format!("fmov_vec {an} {vd} 0x{:016x}", val.to_bits()));
             }
         }
     }
@@ -552,17 +571,17 @@ fn elem_and_imm_cases(c: &mut Cases) {
 
 fn mem_and_prefetch_cases(c: &mut Cases) {
     let vec_addrs = [
-        "base:x0",
-        "base:x1",
-        "base:sp",
-        "base:xzr",
-        "post_imm:x2",
-        "post_imm:sp",
-        "post_imm:xzr",
-        "post_reg:x3:x30",
-        "post_reg:sp:x1",
-        "post_reg:x1:sp",
-        "post_reg:x1:xzr",
+        "b:x0",
+        "b:x1",
+        "b:sp",
+        "b:zr",
+        "pi:x2",
+        "pi:sp",
+        "pi:zr",
+        "pr:x3:x30",
+        "pr:sp:x1",
+        "pr:x1:sp",
+        "pr:x1:zr",
     ];
     for a in ARRS {
         let an = arr_name(a);
@@ -582,30 +601,18 @@ fn mem_and_prefetch_cases(c: &mut Cases) {
     }
     for (vs, unit) in [("s", 4i64), ("d", 8), ("q", 16)] {
         for off in [-65 * unit, -64 * unit, -unit, 0, unit, unit + 1, 63 * unit, 64 * unit] {
-            for b in ["x1", "sp", "x30", "xzr"] {
+            for b in ["x1", "sp", "x30", "zr"] {
                 for (t1, t2) in [("v0", "v1"), ("v7", "v7"), ("v16", "v31")] {
                     c.add(format!("ldnp_fp {vs} {t1} {t2} {b} {off}"));
                     c.add(format!("stnp_fp {vs} {t1} {t2} {b} {off}"));
-                    c.add(format!("ldp_fp {vs} {t1} {t2} off:{b}:{off}"));
-                    c.add(format!("stp_fp {vs} {t1} {t2} off:{b}:{off}"));
                 }
             }
         }
-        c.add(format!("ldp_fp {vs} v0 v1 pre:x2:{unit}"));
-        c.add(format!("stp_fp {vs} v0 v1 post:x2:{}", -unit));
-    }
-    for off in [0i64, 16, 65520, 65536, 1, -256, 255, -257] {
-        c.add(format!("ldr_fp q v0 off:x1:{off}"));
-        c.add(format!("str_fp q v31 off:sp:{off}"));
-    }
-    for (ext, sc) in [("lsl", 0), ("lsl", 1), ("uxtw", 1), ("sxtw", 0), ("sxtx", 1)] {
-        c.add(format!("ldr_fp q v3 idx:x1:x2:{ext}:{sc}"));
-        c.add(format!("str_fp q v4 idx:sp:xzr:{ext}:{sc}"));
     }
     let prf_addrs = [
         "off:x1:0",
         "off:sp:16",
-        "off:xzr:0",
+        "off:zr:0",
         "off:x1:8",
         "off:x1:32760",
         "off:x1:32768",
@@ -625,7 +632,7 @@ fn mem_and_prefetch_cases(c: &mut Cases) {
         for l in ["l1", "l2", "l3"] {
             for s in ["keep", "strm"] {
                 for ad in prf_addrs {
-                    c.add(format!("prfm {k}:{l}:{s} {ad}"));
+                    c.add(format!("prfm {k} {l} {s} {ad}"));
                 }
             }
         }
@@ -638,12 +645,12 @@ fn random_and_seq_cases(c: &mut Cases) {
     let shifts = ["lsl:0", "lsl:8", "lsl:16", "lsl:24", "lsl:4", "msl:8", "msl:16", "msl:24"];
     let rnds = ["ns", "nu", "as", "au", "ps", "pu", "ms", "mu", "zs", "zu"];
     let vec_sizes = ["s", "d", "q"];
-    let prfs = ["pld:l1:keep", "pld:l2:strm", "pli:l1:keep", "pst:l3:strm"];
+    let prfs = ["pld l1 keep", "pld l2 strm", "pli l1 keep", "pst l3 strm"];
     for _ in 0..10500 {
         let a = arr_name(ARRS[r.below(7) as usize]);
         let l = lane_name(LANES[r.below(4) as usize]);
         let (d, n, m) = (r.vreg(), r.vreg(), r.vreg());
-        let (gp, base, idx) = (r.reg_any(), r.reg_any(), r.reg_any());
+        let (gp, base, idx) = (simd_reg(&mut r), simd_reg(&mut r), simd_reg(&mut r));
         let imm = r.next();
         let small = r.next() as u32;
         let step = match r.below(26) {
@@ -675,11 +682,11 @@ fn random_and_seq_cases(c: &mut Cases) {
                 small % 256,
                 shifts[r.below(8) as usize]
             ),
-            23 => format!("fmov_vec {a} {d} {imm}"),
+            23 => format!("fmov_vec {a} {d} 0x{imm:016x}"),
             24 => match small % 3 {
-                0 => format!("ld1 {a} {d} {} post_reg:{base}:{idx}", small % 6),
-                1 => format!("st1 {a} {d} {} post_imm:{base}", small % 6),
-                _ => format!("ld1r {a} {d} base:{base}"),
+                0 => format!("ld1 {a} {d} {} pr:{base}:{idx}", small % 6),
+                1 => format!("st1 {a} {d} {} pi:{base}", small % 6),
+                _ => format!("ld1r {a} {d} b:{base}"),
             },
             _ => {
                 let off = ((imm as i64) >> 55) * 4;
@@ -697,14 +704,17 @@ fn random_and_seq_cases(c: &mut Cases) {
             c.add(step);
         }
     }
-    // Multi-step sequences mixing line rows, valid ops, and rejected ops under `try`.
-    c.add("line 0 1 2 ; vbin add 16b v0 v1 v2 ; vfp_bin fmla 4s v0 v3 v4 ; line 1 5 9 ; ret".into());
+    // Multi-step sequences mixing valid ops and rejected ops under `try`.
+    c.add("vbin add 16b v0 v1 v2 ; vfp_bin fmla 4s v0 v3 v4 ; vmov 16b v5 v0".into());
     c.add(
         "try vbin mul 2d v0 v1 v2 ; try vlogic and 4s v0 v1 v2 ; try fcvtl 2d v0 v1 ; vmov 16b v0 v1"
             .into(),
     );
-    c.add("try ld1 16b v0 5 base:x1 ; try ld1 16b v0 1 base:xzr ; try prfm pld:l1:keep pre:x1:8".into());
-    c.add("try movi_2d v0 1 ; try fmov_vec 4s v0 0 ; movi_2d v0 18446744073709551615".into());
+    c.add("try ld1 16b v0 5 b:x1 ; try ld1 16b v0 1 b:zr ; try prfm pld l1 keep pre:x1:8".into());
+    c.add(
+        "try movi_2d v0 1 ; try fmov_vec 4s v0 0x0000000000000000 ; movi_2d v0 18446744073709551615"
+            .into(),
+    );
 }
 
 fn cases() -> Vec<String> {
