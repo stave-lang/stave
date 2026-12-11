@@ -29,7 +29,7 @@
 #   limits       A source file over 4 GiB is one E0002; bracket depth 10,000 is accepted and
 #                10,001 is E0006 then E0005 only; an unbalanced and too deep file is E0016 only;
 #                a 100,000-long unary chain and else-if chain format (`fmt`, twice: equal).
-# stage1 is STAGE1=PATH, else built from this tree by stage0 (the debug build `test` leaves, or
+# stage1 is STAVE_STAGE1_BIN=PATH (or STAGE1=PATH), else built from this tree by stage0 (the debug build `test` leaves, or
 # STAVE_GATE_PROFILE=release) while crates/stave-cli exists, else by the pinned seed
 # (tools/ci-step/seed.sh fetch). Every compiler run is under `timeout 300`.
 # Prints one line per section and `stage1-guards: ok (...)`; any failure prints a `FAIL` line.
@@ -55,11 +55,18 @@ for s in $sections; do
   case " $ALL " in *" $s "*) ;; *) usage ;; esac
 done
 
+S1_BIN="${STAVE_STAGE1_BIN:-${STAGE1:-}}"
+if [ -n "$S1_BIN" ]; then
+  case "$S1_BIN" in /*) S1="$S1_BIN" ;; *) S1="$CALLER/$S1_BIN" ;; esac
+  if [ ! -x "$S1" ]; then
+    echo "stage1-guards: STAVE_STAGE1_BIN is not executable: $S1" >&2
+    exit 2
+  fi
+fi
+
 rm -rf "$OUT"
 mkdir -p "$OUT"
-if [ -n "${STAGE1:-}" ]; then
-  case "$STAGE1" in /*) S1="$STAGE1" ;; *) S1="$CALLER/$STAGE1" ;; esac
-else
+if [ -z "$S1_BIN" ]; then
   S1="$OUT/stage1"
   if [ -d "$ROOT/crates/stave-cli" ]; then
     if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi

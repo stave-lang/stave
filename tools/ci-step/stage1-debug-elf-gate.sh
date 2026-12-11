@@ -6,7 +6,7 @@
 # is stage0's; `--release` ELFs are not compared (stage1 optimizes more than stage0 does).
 #
 # Builds stage0 (the debug build `test` leaves, or STAVE_GATE_PROFILE=release) and stage1 with it
-# (STAGE1=PATH: that stage1 binary instead). The programs are those of the optimizer gate: a
+# (STAVE_STAGE1_BIN=PATH or STAGE1=PATH: that stage1 binary instead). The programs are those of the optimizer gate: a
 # single-file program outside every package with a `//~ STDOUT`, `EXIT`, or `STDERR-CONTAINS`
 # line, a package with `expected.stdout`, `expected.exit`, or such a line in its root module;
 # not the runner's `_selftest` fixtures, programs with `CHECK-ONLY`, `PARSE-ONLY`,
@@ -32,8 +32,14 @@ SELF="$ROOT/tools/ci-step/stage1-debug-elf-gate.sh"
 OUT="$ROOT/target/stage1-debug-elf-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
-if [ -n "${STAGE1:-}" ]; then
-  case "$STAGE1" in /*) S1="$STAGE1" ;; *) S1="$CALLER/$STAGE1" ;; esac
+S1_BIN="${STAVE_STAGE1_BIN:-${STAGE1:-}}"
+if [ -n "$S1_BIN" ]; then
+  case "$S1_BIN" in /*) S1="$S1_BIN" ;; *) S1="$CALLER/$S1_BIN" ;; esac
+  if [ ! -x "$S1" ]; then
+    echo "stage1-debug-elf-gate: STAVE_STAGE1_BIN is not executable: $S1" >&2
+    exit 2
+  fi
+  export STAVE_STAGE1_BIN="$S1"
 else
   S1="$OUT/stage1"
 fi
@@ -88,7 +94,7 @@ esac
 if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
 rm -rf "$OUT/w"
 mkdir -p "$OUT/w"
-if [ -z "${STAGE1:-}" ]; then
+if [ -z "$S1_BIN" ]; then
   timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
     cat "$OUT/build.log" >&2
     exit 1
