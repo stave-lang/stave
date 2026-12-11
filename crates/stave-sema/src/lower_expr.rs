@@ -167,6 +167,10 @@ impl<'a> FnCx<'a> {
 
     /// Lowers expression `n`; `want` is the expected type of a coercion site.
     pub fn expr(&mut self, n: u32, want: Option<Ty>) -> E {
+        self.expr_mode(n, want, false)
+    }
+
+    fn expr_mode(&mut self, n: u32, want: Option<Ty>, mut_slice: bool) -> E {
         if !self.open() {
             return E::Never;
         }
@@ -177,7 +181,7 @@ impl<'a> FnCx<'a> {
             return self.fail(n, "expression nesting too deep");
         }
         let outer = std::mem::replace(&mut self.f.cur, n);
-        let e = self.expr_node(n, want);
+        let e = self.expr_node(n, want, mut_slice);
         let e = match self.coercion_of(n) {
             Some(co) => self.coerce(e, co, want),
             None => e,
@@ -363,7 +367,7 @@ impl<'a> FnCx<'a> {
         self.call_inst(InstKey { decl: m, args: Vec::new() }, &[p], tok)
     }
 
-    fn expr_node(&mut self, n: u32, want: Option<Ty>) -> E {
+    fn expr_node(&mut self, n: u32, want: Option<Ty>, mut_slice: bool) -> E {
         let Some(k) = self.nkind(n) else { return self.fail(n, "bad node") };
         match k {
             NodeKind::IfExpr => self.if_expr(n),
@@ -378,11 +382,11 @@ impl<'a> FnCx<'a> {
             | NodeKind::Add
             | NodeKind::Mul => self.binary_chain(n),
             NodeKind::Cast => self.cast_chain(n),
-            NodeKind::Unary => self.unary(n, want),
-            NodeKind::Postfix => self.postfix(n, want),
+            NodeKind::Unary => self.unary(n, want, mut_slice),
+            NodeKind::Postfix => self.postfix(n, want, mut_slice),
             // a bare name is a path with no steps
-            NodeKind::Primary if self.icx.is_path_head(n) => self.postfix(n, want),
-            NodeKind::Primary => self.primary(n, want),
+            NodeKind::Primary if self.icx.is_path_head(n) => self.postfix(n, want, mut_slice),
+            NodeKind::Primary => self.primary(n, want, mut_slice),
             _ => self.fail(n, "unexpected expression node"),
         }
     }
@@ -508,13 +512,13 @@ impl<'a> FnCx<'a> {
         if trap && !float { self.trapping(tok, o, Some(ty), &[a, b]) } else { Some(self.op2(o, ty, a, b)) }
     }
 
-    fn unary(&mut self, n: u32, want: Option<Ty>) -> E {
+    fn unary(&mut self, n: u32, want: Option<Ty>, mut_slice: bool) -> E {
         let icx = self.icx;
         let a = icx.a(n);
         let t = icx.tk(a);
         let Some(c) = icx.last_child(n) else { return self.fail(n, "bad unary") };
         if t == Term::KwUnsafe as u8 {
-            return self.expr(c, want);
+            return self.expr_mode(c, want, mut_slice);
         }
         if t == Term::Minus as u8 {
             if let Some(p) = self.down_to_primary(c)
@@ -547,7 +551,8 @@ impl<'a> FnCx<'a> {
         }
         if t == Term::Amp as u8 || t == Term::AmpAmp as u8 {
             let rt = self.nty(n);
-            let e = self.expr(c, None);
+            let ms = matches!(self.kind(rt), TypeKind::Ref { mutable: true, .. });
+            let e = self.expr_mode(c, None, ms);
             let Some(p) = self.place_of(e) else { return E::Never };
             let p = match p.base {
                 Base::Val(..) => self.own_temp(p, crate::drops::value_key(&self.icx, c)),
@@ -556,7 +561,7 @@ impl<'a> FnCx<'a> {
             let Some(v) = self.addr(&p, Some(rt)) else { return E::Never };
             return E::V(self.borrowed(v, rt), rt);
         }
-        self.expr(c, want)
+        self.expr_mode(c, want, mut_slice)
     }
 
     /// The reference `v` of type `rt` a borrow expression made. With the borrow side table on,
@@ -831,7 +836,7 @@ impl<'a> FnCx<'a> {
         }
     }
 
-    fn primary(&mut self, n: u32, want: Option<Ty>) -> E {
+    fn primary(&mut self, n: u32, want: Option<Ty>, mut_slice: bool) -> E {
         let icx = self.icx;
         let a = icx.a(n);
         let t = icx.tk(a);
@@ -869,7 +874,7 @@ impl<'a> FnCx<'a> {
             };
         }
         if t == Term::LParen as u8 {
-            return self.paren(n, want);
+            return self.paren(n, want, mut_slice);
         }
         if t == Term::LBracket as u8 {
             return self.array_lit(n);
@@ -890,7 +895,7 @@ impl<'a> FnCx<'a> {
         }
     }
 
-    fn paren(&mut self, n: u32, want: Option<Ty>) -> E {
+    fn paren(&mut self, n: u32, want: Option<Ty>, mut_slice: bool) -> E {
         let icx = self.icx;
         let a = icx.a(n);
         let close = icx.close(a);
@@ -899,7 +904,7 @@ impl<'a> FnCx<'a> {
             return E::Unit;
         }
         if kids.len() == 1 && !icx.is(close - 1, Term::Comma) {
-            return self.expr(kids[0], want);
+            return self.expr_mode(kids[0], want, mut_slice);
         }
         let ty = self.nty(n);
         let ets: Vec<Ty> = match self.kind(ty) {
@@ -1089,19 +1094,26 @@ impl<'a> FnCx<'a> {
     }
 
     /// The value of const `d`. One with more than [`crate::lower::CONST_INLINE_CELLS`] value
-    /// cells is read from its image (a read-only static), so the code does not grow with the
-    /// value; a smaller one is built in place.
+    /// cells stays in its read-only static image as a place (`ConstMem`), so reads, element
+    /// loads, and `&` borrows address `.rodata` directly without an eager full-value load;
+    /// smaller consts are built in place.
     pub fn const_use(&mut self, d: crate::ids::DeclId, tok: u32) -> E {
         let Some(c) = self.g.sigs.konst(d) else { return self.fail_at(Some(tok), "const") };
         let (ty, Some(v)) = (c.ty, c.value.clone()) else {
             return self.fail_at(Some(tok), "const without a value");
         };
-        if self.g.statics.contains_key(&d) {
-            let p = self.static_place(d, tok);
-            return match self.operand_of(p) {
-                Some(o) => E::V(o, ty),
-                None => E::Never,
-            };
+        if let Some(&idx) = self.g.statics.get(&d) {
+            let pt = self.t_ptr(false, ty);
+            let id = self.intrinsic(stave_ir::intrinsics::STATIC_ADDR);
+            let i = self.int(idx as i128);
+            let p = Operand::Value(self.f.b.op(stave_ir::Op::Intrinsic(id), FnCx::ir(pt), &[i]));
+            return E::P(Place {
+                base: Base::ConstMem(p, pt),
+                proj: Vec::new(),
+                ty,
+                root: None,
+                shared: true,
+            });
         }
         self.const_val(&v, ty, tok)
     }
@@ -1169,8 +1181,41 @@ impl<'a> FnCx<'a> {
 
     // ---------- postfix chains ----------
 
+    /// Whether steps from `p` through `pend` consume a slice by `&mut` (directly via
+    /// `.mut_method()` or at the end of a `&mut` enclosing borrow, through chained slices).
+    fn tail_mut_slice(&self, mut p: u32, pend: u32, outer_ms: bool) -> bool {
+        let icx = self.icx;
+        while p <= pend {
+            let t = icx.tk(p);
+            if t == Term::LBracket as u8 {
+                if !matches!(self.target(p), Some(Target::Slice { .. })) {
+                    return false;
+                }
+                p = icx.close(p) + 1;
+                continue;
+            }
+            if t == Term::Dot as u8 && icx.is(p + 1, Term::Ident) {
+                let seg = p + 1;
+                let mut q = p + 2;
+                if icx.is(q, Term::ColonColon) {
+                    let (e, partial) = icx.angle_end(q + 1);
+                    q = if partial { e - 1 } else { e };
+                }
+                if icx.is(q, Term::LParen) {
+                    return matches!(
+                        self.target(seg),
+                        Some(Target::Method { adjust, .. }) if adjust.autoref == Some(true)
+                    );
+                }
+                return false;
+            }
+            return false;
+        }
+        outer_ms
+    }
+
     /// A postfix chain: a `Postfix`, or a bare `Primary` path (no steps).
-    fn postfix(&mut self, n: u32, want: Option<Ty>) -> E {
+    fn postfix(&mut self, n: u32, want: Option<Ty>, mut_slice: bool) -> E {
         let icx = self.icx;
         let kids = self.kids(n);
         let Some(prim) = icx.chain_head(n) else { return self.fail(n, "empty postfix") };
@@ -1190,7 +1235,8 @@ impl<'a> FnCx<'a> {
         } else if icx.is(pa, Term::KwSelfType) {
             Cur::Path(Res::SelfType, pa)
         } else {
-            Cur::Val(self.expr(prim, if only { want } else { None }))
+            let prim_ms = self.tail_mut_slice(prim_end + 1, pend, mut_slice);
+            Cur::Val(self.expr_mode(prim, if only { want } else { None }, prim_ms))
         };
         let mut p = prim_end + 1;
         // the value of the chain so far in the drop schedule: the head's (through parentheses),
@@ -1279,7 +1325,8 @@ impl<'a> FnCx<'a> {
                 let ie = kids.get(kid).copied();
                 kid += 1;
                 let base = self.cur_value(cur, prim);
-                cur = Cur::Val(self.index_step(base, ie, p, rk));
+                let mut_s = self.tail_mut_slice(close + 1, pend, mut_slice);
+                cur = Cur::Val(self.index_step(base, ie, p, rk, mut_s));
                 p = close + 1;
                 continue;
             }
@@ -1440,7 +1487,7 @@ impl<'a> FnCx<'a> {
         let boff = self.op2(Op::MulWrap, us, c, k);
         let at = self.op2(Op::ElemAddr, ptr.1, base, boff);
         let mutable = match &p.base {
-            Base::Mem(_, t) => self.pointee(*t).is_none_or(|x| x.1),
+            Base::Mem(_, t) | Base::ConstMem(_, t) => self.pointee(*t).is_none_or(|x| x.1),
             _ => true,
         };
         let ept = self.t_ptr(mutable, ft);
@@ -1552,7 +1599,7 @@ impl<'a> FnCx<'a> {
             vals.push(self.peek(&q)?);
         }
         let mutable = match &p.base {
-            Base::Mem(_, t) => self.pointee(*t).is_none_or(|x| x.1),
+            Base::Mem(_, t) | Base::ConstMem(_, t) => self.pointee(*t).is_none_or(|x| x.1),
             _ => true,
         };
         // `ptr` is a `*mut T`: behind a `&` the elements are reached through a `*const T`
@@ -1583,7 +1630,7 @@ impl<'a> FnCx<'a> {
         }
     }
 
-    fn index_step(&mut self, base: E, ie: Option<u32>, tok: u32, rk: Made) -> E {
+    fn index_step(&mut self, base: E, ie: Option<u32>, tok: u32, rk: Made, mut_slice: bool) -> E {
         // the type checker's answer, read once: which kind of step this `[` is
         let (derefs, vec, slice) = match self.target(tok) {
             Some(Target::Index { derefs }) => (*derefs, false, false),
@@ -1593,7 +1640,7 @@ impl<'a> FnCx<'a> {
             _ => return self.fail_at(Some(tok), "index without a target"),
         };
         if slice {
-            return self.slice_step(base, ie, tok, derefs, vec, rk);
+            return self.slice_step(base, ie, tok, derefs, vec, rk, mut_slice);
         }
         let Some(ie) = ie else { return self.fail_at(Some(tok), "index") };
         let Some(p) = self.place_of(base) else { return E::Never };
@@ -1626,7 +1673,17 @@ impl<'a> FnCx<'a> {
     /// overflow) and `a <= end`, each a branch to `panic.bounds`. Constant operands are tested
     /// here: a range out of a constant length is an unconditional `panic.bounds`, and the code
     /// after it takes the empty slice at the start ([`FnCx::after_trap`]).
-    fn slice_step(&mut self, base: E, ie: Option<u32>, tok: u32, derefs: u32, vec: bool, rk: Made) -> E {
+    #[allow(clippy::too_many_arguments)]
+    fn slice_step(
+        &mut self,
+        base: E,
+        ie: Option<u32>,
+        tok: u32,
+        derefs: u32,
+        vec: bool,
+        rk: Made,
+        mut_slice: bool,
+    ) -> E {
         let Some(ie) = ie else { return self.fail_at(Some(tok), "slice") };
         let Some(p) = self.place_of(base) else { return E::Never };
         let p = self.own_temp(p, rk);
@@ -1658,14 +1715,18 @@ impl<'a> FnCx<'a> {
         let out = matches!((ke, kn), (Some(e), Some(n)) if e > n)
             || matches!((ka, ke), (Some(a), Some(e)) if a > e)
             || ke.is_some_and(|e| e > i128::from(u64::MAX));
+        let const_base = matches!(p.base, Base::ConstMem(..));
+        let copy = const_base && (mut_slice || self.has_cell(p.ty));
         if out {
             self.trapping(tok, Op::Panic(PanicKind::Bounds), None, &[]);
             self.after_trap();
-            let Some((bp, bt)) = self.addr_t(&p, None) else { return E::Never };
+            let addr = if copy { self.addr_t_mut(&p, None) } else { self.addr_t(&p, None) };
+            let Some((bp, bt)) = addr else { return E::Never };
             let z = self.int(0);
-            return self.sub_slice(bp, bt, elem, z, z, p.shared);
+            return self.sub_slice(bp, bt, elem, z, z, p.shared, const_base && !copy);
         }
-        let Some((bp, bt)) = self.addr_t(&p, None) else { return E::Never };
+        let addr = if copy { self.addr_t_mut(&p, None) } else { self.addr_t(&p, None) };
+        let Some((bp, bt)) = addr else { return E::Never };
         let n = match kn {
             Some(k) => self.int(k),
             None => self.op1(Op::SliceLen, us, bp),
@@ -1701,11 +1762,21 @@ impl<'a> FnCx<'a> {
             },
             (None, _) => self.op2(Op::SubWrap, us, end, a),
         };
-        self.sub_slice(bp, bt, elem, a, n, p.shared)
+        self.sub_slice(bp, bt, elem, a, n, p.shared, const_base && !copy)
     }
 
     /// The slice place of the `n` elements from `a` on behind pointer `bp` (type `bt`).
-    fn sub_slice(&mut self, bp: Operand, bt: Ty, elem: Ty, a: Operand, n: Operand, shared: bool) -> E {
+    #[allow(clippy::too_many_arguments)]
+    fn sub_slice(
+        &mut self,
+        bp: Operand,
+        bt: Ty,
+        elem: Ty,
+        a: Operand,
+        n: Operand,
+        shared: bool,
+        const_mem: bool,
+    ) -> E {
         let mutable = self.pointee(bt).is_some_and(|x| x.1);
         let st = self.tys.intern(TypeKind::Slice { elem, align: 0 });
         let ept = self.ptr_like(bt, elem);
@@ -1713,7 +1784,7 @@ impl<'a> FnCx<'a> {
         let srt = self.t_ref(mutable, st);
         let s = self.op2(Op::SliceMake, srt, ep, n);
         E::P(Place {
-            base: Base::Mem(s, srt),
+            base: if const_mem { Base::ConstMem(s, srt) } else { Base::Mem(s, srt) },
             proj: Vec::new(),
             ty: st,
             root: None,
@@ -2195,7 +2266,7 @@ impl<'a> FnCx<'a> {
         }
         match name {
             "align_to" => match &p.base {
-                Base::Mem(v, _) if p.proj.is_empty() => {
+                Base::Mem(v, _) | Base::ConstMem(v, _) if p.proj.is_empty() => {
                     let v = *v;
                     let st = self.t_ref(false, p.ty);
                     self.align_to(rt, v, st, seg)
@@ -2207,7 +2278,7 @@ impl<'a> FnCx<'a> {
                 match self.kind(p.ty) {
                     TypeKind::Array { len, .. } => E::V(self.int(len.value().unwrap_or(0) as i128), us),
                     TypeKind::Slice { .. } | TypeKind::Str => match &p.base {
-                        Base::Mem(v, _) if p.proj.is_empty() => {
+                        Base::Mem(v, _) | Base::ConstMem(v, _) if p.proj.is_empty() => {
                             let v = *v;
                             E::V(self.op1(Op::SliceLen, us, v), us)
                         }
@@ -2341,7 +2412,7 @@ impl<'a> FnCx<'a> {
                         let Some(v) = self.read(&p) else { return E::Never };
                         (v, inner, self.int(0))
                     }
-                    (TypeKind::Slice { .. }, Base::Mem(v, _)) if p.proj.is_empty() => {
+                    (TypeKind::Slice { .. }, Base::Mem(v, _) | Base::ConstMem(v, _)) if p.proj.is_empty() => {
                         let (v, t) = (*v, p.ty);
                         let Some(i) = self.val(args.first().copied().unwrap_or(n), Some(us)) else {
                             return E::Never;

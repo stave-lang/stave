@@ -151,17 +151,57 @@ impl lw.Lower {
             cur = CUR_VAL;
             init_ph = PH_HEAD;
         }
+        let outer_ms = self.top_expr_mut();
         let cid = self.alloc_chain_state(x, prim, end, pend, prim_end, only, want, pa, pak, cur, u, tok);
-        self.frame3(lw_chain_st.OP_CHAIN, n, cid as% u32, 0, 0);
+        self.frame3(lw_chain_st.OP_CHAIN, n, cid as% u32, 0, outer_ms);
         let top = self.frames() - 1;
         if push_self != NONE { self.local_place(x, push_self); }
         if init_ph == PH_HEAD {
+            let prim_ms = if self.tail_mut_slice(x, n, prim_end + 1, pend, outer_ms != 0) then 1u32 else 0u32;
             self.phase(top, PH_CHECK_VAL as u32);
-            self.push_expr(prim, if only then want else NONE);
+            self.push_expr_mut(prim, if only then want else NONE, prim_ms);
             return;
         }
         self.phase(top, PH_STEP as u32);
         self.chain_loop(x, top, cid);
+    }
+
+    // Whether postfix steps from p through pend consume a slice by `&mut` (through
+    // chained slices ending at a `&mut self` method or at an enclosing `&mut` borrow).
+    fn tail_mut_slice(&self, x: &lw.In, n: u32, p_in: u32, pend: u32, outer_ms: bool) -> bool {
+        let mut p = p_in;
+        if p > pend || n == NONE || (n as usize) >= x.tree.kind.len() { return outer_ms; }
+        let ks = x.tree.kids.row(n as usize);
+        let mut kid: usize = 1;
+        while p <= pend {
+            let t = consteval.tk(x.t, p);
+            if t == terminals.T_L_BRACKET {
+                let r = x.fx.find(p);
+                if r == NONE || x.fx.kind.as_slice()[r as usize] != tc_facts.T_SLICE { return false; }
+                let close = self.close_of(x, p);
+                if close == NONE { return false; }
+                p = close + 1;
+                continue;
+            }
+            if t == terminals.T_DOT && p + 1 <= pend && consteval.tk(x.t, p + 1) == terminals.T_IDENT {
+                let seg = p + 1;
+                let mut q = p + 2;
+                if q <= pend && consteval.tk(x.t, q) == terminals.T_COLON_COLON {
+                    while kid < ks.len() && x.tree.tok.as_slice()[self.base + ks[kid] as usize] < q {
+                        kid = kid + 1;
+                    }
+                    if kid >= ks.len() || x.tree.kind.as_slice()[self.base + ks[kid] as usize] != node_kinds.KIND_GENERIC_ARGS { return false; }
+                    q = x.tree.tok_end.as_slice()[self.base + ks[kid] as usize];
+                }
+                if q <= pend && consteval.tk(x.t, q) == terminals.T_L_PAREN {
+                    let r = x.fx.find(seg);
+                    return r != NONE && x.fx.kind.as_slice()[r as usize] == tc_facts.T_METHOD && (x.fx.adj.as_slice()[r as usize] & (tc_facts.A_AUTOREF | tc_facts.A_MUT)) == (tc_facts.A_AUTOREF | tc_facts.A_MUT);
+                }
+                return false;
+            }
+            return false;
+        }
+        return outer_ms;
     }
 
     fn alloc_chain_state(&mut self, x: &lw.In, prim: u32, end: u32, pend: u32, prim_end: u32, only: bool, want: u32, pa: u32, pak: u8, cur: u8, u: u32, tok: u32) -> usize {
@@ -755,7 +795,7 @@ impl lw.Lower {
         let boff = self.op2(irt.IR_T_MUL_DOT_WRAP, us, cap_op, k_op);
         let at = self.op2(irt.IR_T_ADDR_DOT_ELEM, tp, base, boff);
         let mut mutable = true;
-        if self.e_base.as_slice()[e] == lw.B_MEM {
+        if self.e_base.as_slice()[e] == lw.B_MEM || self.e_base.as_slice()[e] == lw.B_CONST_MEM {
             let (inner, m, _) = self.pointee(self.e_bty.as_slice()[e]);
             if inner != NONE { mutable = m; }
         }
@@ -904,17 +944,21 @@ impl lw.Lower {
             ke_lo = nl;
         }
         let out = (kb_ok && has_len && cmp_i128(ke_hi, ke_lo, 0, len) > 0) || (ka_ok && kb_ok && cmp_i128(ka_hi, ka_lo, ke_hi, ke_lo) > 0) || (kb_ok && cmp_i128(ke_hi, ke_lo, 0, 0xffff_ffff_ffff_ffff) > 0);
+        let outer_ms = self.f_c.as_slice()[top] != 0;
+        let const_base = self.e_base.as_slice()[e] == lw.B_CONST_MEM;
+        let mut_s = const_base && self.tail_mut_slice(x, self.f_n.as_slice()[top], self.s_chain.ch_p.as_slice()[cid], self.s_chain.ch_pend.as_slice()[cid], outer_ms);
+        let need_copy = const_base && (mut_s || self.has_cell(self.e_ty.as_slice()[e]));
         if out {
             let empty = vec.Vec::<u64>.new();
             let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_BOUNDS, NONE, empty.as_slice());
             self.after_trap();
-            let (bp, bt) = self.addr_t(x, e, NONE);
+            let (bp, bt) = if need_copy then self.addr_t_mut(x, e, NONE) else self.addr_t(x, e, NONE);
             if bp == lw.NO { return false; }
             let z = self.int(0);
-            self.sub_slice(e, bp, bt, elem, z, z);
+            self.sub_slice(e, bp, bt, elem, z, z, const_base && !need_copy);
             return true;
         }
-        let (bp, bt) = self.addr_t(x, e, NONE);
+        let (bp, bt) = if need_copy then self.addr_t_mut(x, e, NONE) else self.addr_t(x, e, NONE);
         if bp == lw.NO { return false; }
         let us = self.t_usize();
         let n_op = if has_len then self.int(len) else self.op1(irt.IR_T_SLICE_DOT_LEN, us, bp);
@@ -944,11 +988,11 @@ impl lw.Lower {
                 res_n = self.op2(irt.IR_T_SUB_DOT_WRAP, us, end_op, a);
             }
         }
-        self.sub_slice(e, bp, bt, elem, a, res_n);
+        self.sub_slice(e, bp, bt, elem, a, res_n, const_base && !need_copy);
         return true;
     }
 
-    fn sub_slice(&mut self, e: usize, bp: u64, bt: u32, elem: u32, a: u64, n_op: u64) {
+    fn sub_slice(&mut self, e: usize, bp: u64, bt: u32, elem: u32, a: u64, n_op: u64, const_mem: bool) {
         let (p_in, mutable, _) = self.pointee(bt);
         let is_mut = p_in != NONE && mutable;
         let st = self.tab.key(types.TK_SLICE, elem, 0);
@@ -957,6 +1001,7 @@ impl lw.Lower {
         let srt = self.t_ref(is_mut, st);
         let s = self.op2(irt.IR_T_SLICE_DOT_MAKE, srt, ep, n_op);
         self.set_mem_place(e, s, srt, st);
+        if const_mem { self.e_base.as_mut_slice()[e] = lw.B_CONST_MEM; }
     }
 
     fn trap_if(&mut self, x: &lw.In, op: u16, a: u64, b: u64, tok: u32) {

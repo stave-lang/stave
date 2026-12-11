@@ -126,7 +126,8 @@ impl lw.Lower {
             }
             let close = x.mate[a as usize];
             if ks.len() == 1 && (close == NONE || close == 0 || consteval.tk(x.t, close - 1) != terminals.T_COMMA) {
-                self.push_expr((self.base + ks[0] as usize) as% u32, want);
+                let ms = self.top_expr_mut();
+                self.push_expr_mut((self.base + ks[0] as usize) as% u32, want, ms);
                 return;
             }
             let mark = self.f.holds.len() as% u32;
@@ -558,16 +559,13 @@ impl lw.Lower {
             self.never_value();
             return;
         }
-        if self.static_of(d) != NONE {
-            self.static_place(x, d, tok);
-            if !self.going() { return; }
-            let e = self.values() - 1;
-            let o = self.operand_of(x, e);
-            if o == lw.NO {
-                self.set_never(e);
-            } else {
-                self.set_value(e, o, ty);
-            }
+        let idx = self.static_of(d);
+        if idx != NONE {
+            let pt = self.t_ptr(false, ty);
+            let id = self.intrinsic(x, intrinsic_table.INTR_STATIC_ADDR);
+            let iv = self.int(idx as u64);
+            let p = self.inst(ir_text_terminals.IR_T_INTR, id, pt, &[iv]);
+            self.place_value(lw.B_CONST_MEM, p, pt, NONE, ty);
             return;
         }
         let vid = consteval.const_val_id(&x.sg.cx, d);

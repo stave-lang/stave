@@ -153,6 +153,8 @@ pub(crate) enum Base {
     Local(usize),
     /// Memory at a pointer (thin, or fat for a slice / `str` place): the pointer and its type.
     Mem(Operand, Ty),
+    /// Read-only static memory of a promoted `const`: thin `*const T` (or slice `&[E]`) and its type.
+    ConstMem(Operand, Ty),
     /// An rvalue aggregate.
     Val(Operand, Ty),
 }
@@ -1373,6 +1375,33 @@ impl<'a> FnCx<'a> {
         (p, pt)
     }
 
+    /// Whether value bytes of `t` contain `std.cell.UnsafeCell` (interior mutability).
+    pub(crate) fn has_cell(&mut self, t: Ty) -> bool {
+        let uc = self.g.sigs.lang.unsafe_cell;
+        if uc.is_none() || t.is_none() {
+            return false;
+        }
+        let mut stack = vec![t];
+        let mut seen = FxHashSet::default();
+        while let Some(cur) = stack.pop() {
+            if cur.is_none() || !seen.insert(cur) {
+                continue;
+            }
+            match self.tys.kind(cur).clone() {
+                TypeKind::Array { elem, .. } | TypeKind::Slice { elem, .. } => stack.push(elem),
+                TypeKind::Tuple(ts) => stack.extend(ts.iter().copied()),
+                TypeKind::Adt { def, .. } if def == uc => return true,
+                TypeKind::Adt { .. } => {
+                    if let Some(vs) = self.adt_fields(cur) {
+                        stack.extend(vs.into_iter().flatten());
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// The address of a place, as pointer type `want` when given.
     pub fn addr(&mut self, p: &Place, want: Option<Ty>) -> Option<Operand> {
         self.addr_t(p, want).map(|a| a.0)
@@ -1380,8 +1409,20 @@ impl<'a> FnCx<'a> {
 
     /// [`FnCx::addr`] with the pointer's type.
     pub fn addr_t(&mut self, p: &Place, want: Option<Ty>) -> Option<(Operand, Ty)> {
+        self.addr_t_mode(p, want, false)
+    }
+
+    /// Like [`FnCx::addr_t`], forcing a mutable stack copy when `p` is rooted in `.rodata`.
+    pub fn addr_t_mut(&mut self, p: &Place, want: Option<Ty>) -> Option<(Operand, Ty)> {
+        self.addr_t_mode(p, want, true)
+    }
+
+    fn addr_t_mode(&mut self, p: &Place, want: Option<Ty>, force_mut: bool) -> Option<(Operand, Ty)> {
+        let is_const = matches!(p.base, Base::ConstMem(..));
+        let want_mut = want.is_some_and(|w| self.pointee(w).is_some_and(|x| x.1));
+        let materialize = is_const && (force_mut || want_mut || (want.is_some() && self.has_cell(p.ty)));
         let (mut cur, mut cur_t) = match &p.base {
-            Base::Mem(v, t) => (*v, *t),
+            Base::Mem(v, t) | Base::ConstMem(v, t) => (*v, *t),
             Base::Val(v, t) => {
                 let (s, st) = self.spill(*v, *t);
                 if self.g.borrows && !self.f.stmts.is_empty() {
@@ -1399,7 +1440,7 @@ impl<'a> FnCx<'a> {
         };
         let n = p.proj.len();
         for (k, pr) in p.proj.iter().enumerate() {
-            let last = k + 1 == n;
+            let last = k + 1 == n && !materialize;
             match pr {
                 Proj::Field(i, ft) => {
                     let nt = match (last, want) {
@@ -1438,8 +1479,26 @@ impl<'a> FnCx<'a> {
                 }
             }
         }
+        if materialize {
+            if matches!(self.kind(p.ty), TypeKind::Slice { .. } | TypeKind::Str) {
+                self.fail_at(None, "mutable address of an unsized place");
+                return None;
+            }
+            let v = if self.is_unit(p.ty) {
+                self.unit_val()
+            } else {
+                Operand::Value(self.f.b.load(Self::ir(p.ty), cur))
+            };
+            let (s, st) = self.spill(v, p.ty);
+            if self.g.borrows && !self.f.stmts.is_empty() {
+                self.made_at();
+                self.f.stmt_slots.push((s, st));
+            }
+            cur = s;
+            cur_t = st;
+        }
         if let Some(w) = want
-            && n == 0
+            && (n == 0 || materialize)
         {
             cur = self.convert_ptr(cur, cur_t, w);
             cur_t = w;
@@ -1460,7 +1519,7 @@ impl<'a> FnCx<'a> {
         let sized = !matches!(self.tys.kind(p.ty), TypeKind::Slice { .. } | TypeKind::Str);
         if self.g.borrows
             && sized
-            && !matches!(p.base, Base::Val(..))
+            && !matches!(p.base, Base::Val(..) | Base::ConstMem(..))
             && !self.is_unit(p.ty)
             && !self.is_copy(p.ty)
         {
@@ -1499,7 +1558,7 @@ impl<'a> FnCx<'a> {
                 self.read_proj(v, &p.proj)
             }
             Base::Val(v, _) => self.read_proj(*v, &p.proj),
-            Base::Mem(..) => {
+            Base::Mem(..) | Base::ConstMem(..) => {
                 if matches!(self.kind(p.ty), TypeKind::Slice { .. } | TypeKind::Str) {
                     self.fail_at(None, "read of an unsized place");
                     return None;
@@ -1581,7 +1640,7 @@ impl<'a> FnCx<'a> {
                 }
                 self.f.env.vals[l] = Some(nv);
             }
-            Base::Val(..) => {
+            Base::Val(..) | Base::ConstMem(..) => {
                 self.fail_at(None, "assignment to a temporary");
             }
         }

@@ -507,7 +507,8 @@ impl lw.Lower {
         }
         let c = (self.base + ks[ks.len() - 1] as usize) as% u32;
         if t == terminals.T_KW_UNSAFE {
-            self.push_expr(c, want);
+            let ms = self.top_expr_mut();
+            self.push_expr_mut(c, want, ms);
             return;
         }
         if t == terminals.T_MINUS {
@@ -545,8 +546,10 @@ impl lw.Lower {
             return;
         }
         if t == terminals.T_AMP || t == terminals.T_AMP_AMP {
+            let outer_of_split = t == terminals.T_AMP_AMP && consteval.kind(x.tree, c as usize) == node_kinds.KIND_UNARY && x.tree.tok.as_slice()[c as usize] == a;
+            let ms = if !outer_of_split && consteval.tk(x.t, a + 1) == terminals.T_KW_MUT then 1u32 else 0u32;
             self.frame(lw_core_st.FC_ADDR, n);
-            self.push_expr(c, NONE);
+            self.push_expr_mut(c, NONE, ms);
             return;
         }
         self.push_expr(c, want);

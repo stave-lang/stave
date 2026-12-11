@@ -938,3 +938,120 @@ fn main() -> i32 {
     assert_eq!(out.code, 0, "stderr: {}", out.stderr);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn promoted_const_rodata_places_and_runtime() {
+    let src = r#"import std.atomic;
+
+struct Pair {
+    pub tbl: [u32; 80],
+    pub n: u32,
+}
+
+impl Pair {
+    fn read_first(&self) -> u32 {
+        return self.tbl[0] + self.n;
+    }
+
+    fn set_first(&mut self, v: u32) -> u32 {
+        self.tbl[0] = v;
+        return self.tbl[0];
+    }
+}
+
+struct CellBox {
+    pub pad: [u32; 80],
+    pub cell: atomic.U32,
+}
+
+const BIG: [u32; 80] = [7u32; 80];
+const PAIR: Pair = Pair.{ tbl: [9u32; 80], n: 12 };
+const CELL: CellBox = CellBox.{ pad: [0u32; 80], cell: atomic.U32.new(0) };
+
+fn idx(i: usize) -> u32 {
+    return BIG[i];
+}
+
+fn ref_arr(i: usize) -> u32 {
+    let r = &BIG;
+    return r[i];
+}
+
+fn ref_slice(a: usize, b: usize) -> usize {
+    let s = &BIG[a..b];
+    return s.len();
+}
+
+fn ref_sub_elem(a: usize, b: usize, i: usize) -> u32 {
+    return BIG[a..b][i];
+}
+
+fn read_recv() -> u32 {
+    return PAIR.read_first();
+}
+
+fn mut_arr() -> u32 {
+    let r = &mut BIG;
+    r[0] = 9;
+    return r[0];
+}
+
+fn mut_idx(i: usize) -> u32 {
+    let r = &mut BIG[i];
+    *r = 99;
+    return *r;
+}
+
+fn mut_slice(a: usize, b: usize) -> u32 {
+    let s = &mut BIG[a..b];
+    s[0] = 77;
+    return s[0];
+}
+
+fn mut_recv() -> u32 {
+    return PAIR.set_first(55);
+}
+
+fn cell_fresh() -> u32 {
+    let r = &CELL.cell;
+    let b = &CELL;
+    return r.fetch_add(1) + b.cell.fetch_add(1);
+}
+
+fn main() -> i32 {
+    let ro = idx(3) + ref_arr(4) + (ref_slice(2, 6) as% u32) + ref_sub_elem(1, 10, 2) + read_recv();
+    let rw = mut_arr() + mut_idx(1) + mut_slice(2, 5) + mut_recv();
+    let c0 = cell_fresh();
+    let c1 = cell_fresh();
+    let still_ro = BIG[0] + BIG[1] + BIG[2] + PAIR.tbl[0] + CELL.cell.load();
+    if ro == 46 && rw == 240 && c0 == 0 && c1 == 0 && still_ro == 30 {
+        return 0;
+    }
+    return 1;
+}
+"#;
+    let dir = temp_pkg("promoted_const_rodata_places", src);
+    let mut m = lowered(&dir, "x86_64-linux", Mode::Debug, None);
+    let text = stave_ir::print_checked(&m).unwrap();
+    let fn_body = |name: &str| -> String {
+        let pat = format!(" main.{name}(");
+        let at = text.find(&pat).and_then(|i| text[..i].rfind("fn @"));
+        let start = at.unwrap_or_else(|| panic!("{name}"));
+        let end = text[start..].find("}\n").map_or(text.len(), |k| start + k + 2);
+        text[start..end].to_string()
+    };
+    for name in ["idx", "ref_arr", "ref_slice", "ref_sub_elem", "read_recv"] {
+        let b = fn_body(name);
+        assert!(b.contains("intrinsic.static_addr "), "{name}: {b}");
+        assert!(!b.contains(" = slot "), "{name} must not spill to stack:\n{b}");
+    }
+    assert_eq!(fn_body("ref_slice").matches(" = load ").count(), 0);
+    assert_eq!(fn_body("idx").matches(" = load ").count(), 1);
+    for name in ["mut_arr", "mut_idx", "mut_slice", "mut_recv", "cell_fresh"] {
+        let b = fn_body(name);
+        assert!(b.contains(" = slot "), "{name} must materialize stack slot:\n{b}");
+    }
+    let out = run(&mut m, SyscallAbi::X86_64, &[]);
+    assert_eq!(out.code, 0, "stderr: {}", out.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+}

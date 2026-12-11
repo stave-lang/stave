@@ -199,11 +199,13 @@ pub const E_NEVER: u8 = 2;
 pub const E_PLACE: u8 = 3;
 
 // Place bases (stage0's `Base`): a local (`e_bop` its owner index); memory at a pointer
-// (`e_bop` the pointer, thin, or fat for a slice or `str` place; `e_bty` its type); an rvalue
-// aggregate (`e_bop` the value, `e_bty` its type).
+// (`e_bop` the pointer, thin, or fat for a slice or `str` place; `e_bty` its type); read-only
+// static memory of a promoted `const` (`e_bop` `*const T` or `&[E]`, `e_bty` its type); an
+// rvalue aggregate (`e_bop` the value, `e_bty` its type).
 pub const B_LOCAL: u8 = 0;
 pub const B_MEM: u8 = 1;
 pub const B_VAL: u8 = 2;
+pub const B_CONST_MEM: u8 = 3;
 
 // Projections (stage0's `Proj`): field `pj_a` of a struct or tuple; an element (`pj_op` the
 // index, `pj_tok` the `[`); field `pj_b` of variant `pj_a`. `pj_ty` is the type after the step.
@@ -883,6 +885,17 @@ impl Lower {
 
     pub fn push_expr(&mut self, n: u32, want: u32) {
         self.frame3(F_EXPR, n, want, 0, 0);
+    }
+
+    pub fn push_expr_mut(&mut self, n: u32, want: u32, ms: u32) {
+        self.frame3(F_EXPR, n, want, 0, ms);
+    }
+
+    pub fn top_expr_mut(&self) -> u32 {
+        if self.frames() == 0 { return 0; }
+        let top = self.frames() - 1;
+        if self.f_op.as_slice()[top] == F_EXPR { return self.f_c.as_slice()[top]; }
+        return 0;
     }
 
     pub fn push_block(&mut self, n: u32) {
