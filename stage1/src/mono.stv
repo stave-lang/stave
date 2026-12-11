@@ -17,6 +17,7 @@ import bkinds;
 import consteval;
 import decls;
 import inst;
+import intern;
 import layout;
 import lw;
 import lw_job_st;
@@ -1630,20 +1631,24 @@ impl lw.Lower {
     // method's head, the head of its impl's self type (a struct or enum's path, else its module
     // and the built-in type, else `impl`), then its name.
     pub fn fn_path(&mut self, x: &lw.In, out: &mut vec.Vec<u8>, d: u32) {
-        if x.ds.kind.as_slice()[d as usize] != decls.DK_METHOD {
-            decls.decl_path(out, x.ds, x.md, x.nm, d);
+        self.fn_path_parts(x.sg, x.ds, x.md, x.nm, out, d);
+    }
+
+    pub fn fn_path_parts(&self, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, out: &mut vec.Vec<u8>, d: u32) {
+        if ds.kind.as_slice()[d as usize] != decls.DK_METHOD {
+            decls.decl_path(out, ds, md, nm, d);
             return;
         }
-        let imp = x.ds.parent.as_slice()[d as usize];
-        let st = if imp == NONE then ERR else x.sg.cx.ty.as_slice()[imp as usize];
+        let imp = ds.parent.as_slice()[d as usize];
+        let st = if imp == NONE then ERR else sg.cx.ty.as_slice()[imp as usize];
         let h = if st != ERR && st as usize >= self.tab.len() then traits.head(&self.tab, ERR) else traits.head(&self.tab, st);
         let a = traits.head_decl(h);
         if a != NONE {
-            decls.decl_path(out, x.ds, x.md, x.nm, a);
+            decls.decl_path(out, ds, md, nm, a);
         } else {
-            let m = x.ds.module.as_slice()[d as usize];
+            let m = ds.module.as_slice()[d as usize];
             let start = out.len();
-            if m != NONE { out.extend_from_slice(x.md.text(m as usize)); }
+            if m != NONE { out.extend_from_slice(md.text(m as usize)); }
             if out.len() > start { out.push(46); }
             if traits.head_prim(h) {
                 traits.head_text(&self.tab, h, out);
@@ -1652,7 +1657,7 @@ impl lw.Lower {
             }
         }
         out.push(46);
-        out.extend_from_slice(x.nm.tab.text(x.ds.name.as_slice()[d as usize] as usize));
+        out.extend_from_slice(nm.tab.text(ds.name.as_slice()[d as usize] as usize));
     }
 
     // The name token of fn or method d (NONE: none found): the token of its fn row at the

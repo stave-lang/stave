@@ -1018,7 +1018,7 @@ fn lower_and_emit(
     if !done {
         *lir_state = lo.state;
         *lir_stage = string.String.from_str("lower");
-        lir_msg.extend_from_slice(lo.err_msg.as_slice());
+        *lir_msg = lw_sub.format_err(&mut lo, &*sg, ds, fl, md, nm, set, toks, cut);
         return;
     }
     // `check` that dumps no stage past `lir` stops at lowering and the verifier, before the build

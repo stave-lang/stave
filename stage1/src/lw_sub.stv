@@ -34,6 +34,7 @@ import prims.search;
 import prims.sort;
 import std.idx;
 import std.mem;
+import std.string;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -71,12 +72,90 @@ fn empty_result(status: u8, why: u8, tok: u32, msg: &[u8]) -> SubLower {
     };
 }
 
-fn failed_from(lo: &lw.Lower) -> SubLower {
+fn root_dir_of(fl: &files.FileList) -> string.String {
+    let nfiles = fl.abs_path.len();
+    let mut root = vec.Vec::<u8>.new();
+    for f in 0..nfiles {
+        let p = fl.file_pkg.as_slice()[f] as usize;
+        if !fl.pkg_root.as_slice()[p] { continue; }
+        let abs = fl.abs_path.get_ref(f).as_bytes();
+        let rel = fl.rel_path.get_ref(f).as_bytes();
+        if abs.len() >= rel.len() && text.ends_with(abs, rel) {
+            let mut e = abs.len() - rel.len();
+            if e > 1 && abs[e - 1] == 47 { e = e - 1; }
+            root.extend_from_slice(&abs[0..e]);
+        }
+        break;
+    }
+    return text.string_of(root.as_slice());
+}
+
+// Formats a lowering failure (`S_REFUSED` or `S_INTERNAL`) as stage0's `LowerError`:
+// `<file>:<line>:<col>: in <func>: <msg>` (`?` when no source location is available).
+pub fn format_err(lo: &mut lw.Lower, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.new();
+    let mut file = NONE;
+    let mut off: u32 = 0;
+    let mut has_loc = false;
+    let d = lo.err_decl;
+    if d != NONE && (d as usize) < ds.decls() && ds.kind.as_slice()[d as usize] == decls.DK_STATIC {
+        let it = ds.item.as_slice()[d as usize];
+        if it != NONE && (it as usize) < cut.file.len() {
+            file = cut.file.as_slice()[it as usize];
+            off = ds.off.as_slice()[d as usize];
+            has_loc = true;
+        }
+    } else if lo.err_has_body && lo.err_tok != NONE && (lo.err_tok as usize) < t.start.len() {
+        let f = search.upper_bound(t.file_tok.as_slice(), lo.err_tok);
+        if f > 0 {
+            file = (f - 1) as% u32;
+            off = t.start.as_slice()[lo.err_tok as usize];
+            has_loc = true;
+        }
+    }
+    if has_loc && (file as usize) < fl.abs_path.len() && (file as usize) < set.files() {
+        let rs = root_dir_of(fl);
+        let disp = paths.display(rs.as_str(), fl.abs_path.get_ref(file as usize).as_str());
+        let (llo, lhi) = lo.s_emit.lines(file as usize, set.files(), set.file(file as usize));
+        let starts = &lo.s_emit.ln.as_slice()[llo..lhi];
+        if starts.len() > 0 {
+            let li = search.upper_bound(starts, off);
+            let line = if li == 0 then 1usize else li;
+            let col = off - starts[line - 1] + 1;
+            out.extend_from_slice(disp.as_bytes());
+            out.push(58);
+            text.push_u32(&mut out, line as% u32);
+            out.push(58);
+            text.push_u32(&mut out, col);
+        } else {
+            out.push(63);
+        }
+    } else {
+        out.push(63);
+    }
+    out.extend_from_slice(mem.str_bytes(": in "));
+    if d != NONE && (d as usize) < ds.decls() {
+        if ds.kind.as_slice()[d as usize] == decls.DK_STATIC {
+            decls.decl_path(&mut out, ds, md, nm, d);
+        } else {
+            lo.fn_path_parts(sg, ds, md, nm, &mut out, d);
+        }
+    } else if lo.err_glue {
+        out.extend_from_slice(mem.str_bytes("drop_glue"));
+    }
+    out.extend_from_slice(mem.str_bytes(": "));
+    out.extend_from_slice(lo.err_msg.as_slice());
+    return out;
+}
+
+fn failed_from(lo: &mut lw.Lower, x: &lw.In) -> SubLower {
     if lo.state == lw.S_INTERNAL {
-        return empty_result(SUB_INTERNAL, 0, lo.err_tok, lo.err_msg.as_slice());
+        let msg = format_err(lo, x.sg, x.ds, x.fl, x.md, x.nm, x.set, x.t, x.cut);
+        return empty_result(SUB_INTERNAL, 0, lo.err_tok, msg.as_slice());
     }
     if lo.state == lw.S_REFUSED {
-        return empty_result(SUB_UNSUPPORTED, lo.why, lo.err_tok, lo.err_msg.as_slice());
+        let msg = format_err(lo, x.sg, x.ds, x.fl, x.md, x.nm, x.set, x.t, x.cut);
+        return empty_result(SUB_UNSUPPORTED, lo.why, lo.err_tok, msg.as_slice());
     }
     return partial_from(lo);
 }
@@ -223,20 +302,7 @@ fn build_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragg
 
 fn resolve_sites(lo: &mut lw.Lower, m: &model.Module, fl: &files.FileList, set: &source.SourceSet) -> (vec.Vec<u32>, vec.Vec<u32>) {
     let nfiles = fl.abs_path.len();
-    let mut root = vec.Vec::<u8>.new();
-    for f in 0..nfiles {
-        let p = fl.file_pkg.as_slice()[f] as usize;
-        if !fl.pkg_root.as_slice()[p] { continue; }
-        let abs = fl.abs_path.get_ref(f).as_bytes();
-        let rel = fl.rel_path.get_ref(f).as_bytes();
-        if abs.len() >= rel.len() && text.ends_with(abs, rel) {
-            let mut e = abs.len() - rel.len();
-            if e > 1 && abs[e - 1] == 47 { e = e - 1; }
-            root.extend_from_slice(&abs[0..e]);
-        }
-        break;
-    }
-    let rs = text.string_of(root.as_slice());
+    let rs = root_dir_of(fl);
     let mut disp = ragged.Ragged::<u8>.new();
     for f in 0..nfiles {
         let p = fl.file_pkg.as_slice()[f] as usize;
@@ -371,17 +437,17 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
     }
     lo.static_list(&x);
     if !lo.end_assembly() {
-        return failed_from(lo);
+        return failed_from(lo, &x);
     }
 
     let mut j: usize = 0;
     while j < lo.jobs.len() {
         if !lo.lower_job(&x, module, j) {
-            return failed_from(lo);
+            return failed_from(lo, &x);
         }
         lo.look_up(&x, j);
         if lo.state == lw.S_INTERNAL {
-            return failed_from(lo);
+            return failed_from(lo, &x);
         }
         j = j + 1;
     }
@@ -389,7 +455,7 @@ pub fn lower_nodes(lo: &mut lw.Lower, module: &mut model.Module, cg: &callgraph.
     lo.begin_assembly();
     lo.assemble(&x, module);
     if !lo.end_assembly() {
-        return failed_from(lo);
+        return failed_from(lo, &x);
     }
     if dump_lir.partial(lo) {
         return partial_from(lo);
