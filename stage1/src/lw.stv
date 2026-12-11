@@ -454,6 +454,9 @@ pub struct Lower {
     pub why: u8,
     pub what: vec.Vec<u8>,
     pub err_tok: u32,
+    pub err_decl: u32,
+    pub err_has_body: bool,
+    pub err_glue: bool,
     pub err_msg: vec.Vec<u8>,
     // the instance: its decl (NONE: glue), item, the item's first row, the fn's row, the first
     // row of the fn's subtree, its body in the MIR (NONE: none)
@@ -620,6 +623,9 @@ pub fn new(tq: tc_traits.Tq, bk: bkinds.BKinds, ds: &decls.Decls, ntypes: usize)
         why: 0,
         what: vec.Vec::<u8>.new(),
         err_tok: NONE,
+        err_decl: NONE,
+        err_has_body: false,
+        err_glue: false,
         err_msg: vec.Vec::<u8>.new(),
         decl: NONE,
         it: NONE,
@@ -793,23 +799,26 @@ impl Lower {
         self.why = why;
     }
 
-    // A valid program this compiler does not lower (stage0's `Unsupported`), at token tok
-    // (NONE: no place).
-    pub fn refuse(&mut self, tok: u32, msg: &str) {
+    fn record_err(&mut self, state: u8, tok: u32, msg: &str) {
         if self.state != S_OK { return; }
-        self.state = S_REFUSED;
+        self.state = state;
         self.err_tok = tok;
+        self.err_decl = self.decl;
+        self.err_has_body = self.has_body;
+        self.err_glue = self.job != NONE && (self.job as usize) < self.jobs.len() && self.jobs.kind.as_slice()[self.job as usize] == lw_job_st.J_GLUE;
         self.err_msg.clear();
         self.err_msg.extend_from_slice(mem.str_bytes(msg));
     }
 
+    // A valid program this compiler does not lower (stage0's `Unsupported`), at token tok
+    // (NONE: no place).
+    pub fn refuse(&mut self, tok: u32, msg: &str) {
+        self.record_err(S_REFUSED, tok, msg);
+    }
+
     // The checked program and lowering disagree: a compiler bug (stage0's `Internal`).
     pub fn internal(&mut self, tok: u32, msg: &str) {
-        if self.state != S_OK { return; }
-        self.state = S_INTERNAL;
-        self.err_tok = tok;
-        self.err_msg.clear();
-        self.err_msg.extend_from_slice(mem.str_bytes(msg));
+        self.record_err(S_INTERNAL, tok, msg);
     }
 
     // The run is not whole for reason why: the first reason stays.
@@ -1255,6 +1264,9 @@ impl Lower {
         self.why = 0;
         self.what.clear();
         self.err_tok = NONE;
+        self.err_decl = NONE;
+        self.err_has_body = false;
+        self.err_glue = false;
         self.err_msg.clear();
         while self.f_op.len() > 0 {
             self.pop_frame();
@@ -1370,10 +1382,15 @@ impl Lower {
     // not a job's.
     pub fn begin_assembly(&mut self) {
         self.job = NONE;
+        self.decl = NONE;
+        self.has_body = false;
         self.state = S_OK;
         self.why = 0;
         self.what.clear();
         self.err_tok = NONE;
+        self.err_decl = NONE;
+        self.err_has_body = false;
+        self.err_glue = false;
         self.err_msg.clear();
     }
 

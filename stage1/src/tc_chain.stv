@@ -381,7 +381,7 @@ impl tc_rows.Typeck {
         if dk == decls.DK_CONST || dk == decls.DK_STATIC {
             if ga != NONE { return; }
             let ty = sg.cx.ty.as_slice()[target as usize];
-            let v = if ty == ERR || ty == NONE then UNK else ty;
+            let v = if ty == NONE then UNK else ty;
             self.set_chain(r, S_VAL, v);
             if tok != NONE {
                 let x = self.fact(tok, tc_facts.T_GLOBAL, target, 0, 0, 0, NONE, NONE);

@@ -27,6 +27,8 @@ const WI_DAG_FIN: u8 = 2;
 
 impl lw.Lower {
     pub fn static_image(&mut self, x: &lw.In, m: &mut model.Module, d: u32) -> bool {
+        self.decl = d;
+        self.has_body = false;
         let (st, cty, _, _) = consteval.const_value(&x.sg.cx, d);
         let t = if cty != NONE && cty != types.ERR then cty else x.sg.cx.ty.as_slice()[d as usize];
         let mt = if (t as usize) < self.s_emit.fin.len() then self.s_emit.fin.as_slice()[t as usize] else NONE;
