@@ -96,8 +96,7 @@ const VFP_BINS: [VFpBin; 21] = [
     VFpBin::Acgt,
     VFpBin::Abd,
 ];
-const VINT_UNS: [VIntUn; 6] =
-    [VIntUn::Abs, VIntUn::Neg, VIntUn::Cls, VIntUn::Clz, VIntUn::Cnt, VIntUn::Not];
+const VINT_UNS: [VIntUn; 6] = [VIntUn::Abs, VIntUn::Neg, VIntUn::Cls, VIntUn::Clz, VIntUn::Cnt, VIntUn::Not];
 const VFP_UNS: [VFpUn; 10] = [
     VFpUn::Abs,
     VFpUn::Neg,
@@ -509,7 +508,7 @@ fn elem_and_imm_cases(c: &mut Cases) {
     }
     for l in LANES {
         let ln = lane_name(l);
-        let max = 15 >> (l as u32);
+        let max: u32 = 15 >> (l as u32);
         for idx in [0, 1.min(max), max / 2, max, max + 1, 16] {
             for (d, n) in PAIRS {
                 c.add(format!("dup_scalar {ln} {d} {n} {idx}"));
@@ -707,13 +706,11 @@ fn random_and_seq_cases(c: &mut Cases) {
     // Multi-step sequences mixing valid ops and rejected ops under `try`.
     c.add("vbin add 16b v0 v1 v2 ; vfp_bin fmla 4s v0 v3 v4 ; vmov 16b v5 v0".into());
     c.add(
-        "try vbin mul 2d v0 v1 v2 ; try vlogic and 4s v0 v1 v2 ; try fcvtl 2d v0 v1 ; vmov 16b v0 v1"
-            .into(),
+        "try vbin mul 2d v0 v1 v2 ; try vlogic and 4s v0 v1 v2 ; try fcvtl 2d v0 v1 ; vmov 16b v0 v1".into(),
     );
     c.add("try ld1 16b v0 5 b:x1 ; try ld1 16b v0 1 b:zr ; try prfm pld l1 keep pre:x1:8".into());
     c.add(
-        "try movi_2d v0 1 ; try fmov_vec 4s v0 0x0000000000000000 ; movi_2d v0 18446744073709551615"
-            .into(),
+        "try movi_2d v0 1 ; try fmov_vec 4s v0 0x0000000000000000 ; movi_2d v0 18446744073709551615".into(),
     );
 }
 

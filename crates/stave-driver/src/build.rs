@@ -736,11 +736,8 @@ mod fns_tap {
         ("__stave_reserve_table", "reserve_table"),
     ];
 
-    const X64_FIXED: [(&str, &str); 3] = [
-        ("__stave_panic_fallback", "trap"),
-        ("__stave_fma32", "fma32"),
-        ("__stave_fma64", "fma64"),
-    ];
+    const X64_FIXED: [(&str, &str); 3] =
+        [("__stave_panic_fallback", "trap"), ("__stave_fma32", "fma32"), ("__stave_fma64", "fma64")];
 
     const A64_FIXED: [(&str, &str); 2] = [("__stave_strings", "strings"), ("__stave_fmod", "fmod")];
 
