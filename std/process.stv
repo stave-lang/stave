@@ -267,6 +267,10 @@ pub fn run_image(name: &str, image: &[u8], args: &[string.String], cwd: &str, ca
 }
 
 pub fn run_image_env(name: &str, image: &[u8], args: &[string.String], cwd: &str, extra_env: &[string.String], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
+    return run_image_cwd_bytes(name, image, args, mem.str_bytes(cwd), extra_env, capture, limit_ms);
+}
+
+pub fn run_image_cwd_bytes(name: &str, image: &[u8], args: &[string.String], cwd: &[u8], extra_env: &[string.String], capture: bool, limit_ms: u64) -> Result<Ran, io.Error> {
     let mut words = vec.Vec::<u8>.new();
     let mut offs = vec.Vec::<usize>.new();
     offs.push(0);
@@ -282,7 +286,7 @@ pub fn run_image_env(name: &str, image: &[u8], args: &[string.String], cwd: &str
         if !push_c(&mut env_words, extra_env[i].as_bytes()) { bad = true; }
     }
     let mut dir = vec.Vec::<u8>.new();
-    if mem.str_bytes(cwd).len() > 0 && !push_c(&mut dir, mem.str_bytes(cwd)) { bad = true; }
+    if cwd.len() > 0 && !push_c(&mut dir, cwd) { bad = true; }
     if bad { return Result.Err(io.Error.InvalidInput); }
     let mfd = mem_file(mem.str_bytes(name), image)?;
     let r = spawn_and_wait(mfd, words.as_slice(), offs.as_slice(), dir.as_slice(), extra_env, env_words.as_slice(), env_offs.as_slice(), capture, limit_ms);
@@ -387,9 +391,14 @@ fn collect(pid: i32, ends: [i32; 2], capture: bool, limit_ms: u64) -> Result<Ran
     if capture && drain(ends[0], ends[1], deadline, &mut ran.stdout, &mut ran.stderr) { ran.timed_out = true; }
     let mut status: i32 = 0;
     if !ran.timed_out {
-        match wait_until(pid, deadline)? {
-            Option.Some(s) => { status = s; }
-            Option.None => { ran.timed_out = true; }
+        match wait_until(pid, deadline) {
+            Result.Ok(Option.Some(s)) => { status = s; }
+            Result.Ok(Option.None) => { ran.timed_out = true; }
+            Result.Err(e) => {
+                let _ = os.kill(pid, os.SIGKILL);
+                let _ = wait_until(pid, 0);
+                return Result.Err(e);
+            }
         }
     }
     if ran.timed_out {

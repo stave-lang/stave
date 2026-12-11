@@ -191,9 +191,15 @@ pub fn check_threads() -> i32 {
 
 // The directory diagnostic paths are relative to: the root package's, or the parent of a root
 // `.stv` file.
+pub fn root_dir_bytes(root: &[u8]) -> string.String {
+    if paths.has_extension_bytes(root, "stv") && files.is_file_bytes(root) {
+        return text.lossy_str(paths.parent_bytes(root).as_slice());
+    }
+    return text.lossy_str(root);
+}
+
 pub fn root_dir(root: &str) -> string.String {
-    if paths.has_extension(root, "stv") && files.is_file(root) { return paths.parent(root); }
-    return string.String.from_str(root);
+    return root_dir_bytes(mem.str_bytes(root));
 }
 
 // Parses the arguments after `loops`. `Ok(true)` requests the usage line.

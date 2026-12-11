@@ -130,6 +130,8 @@ pub struct Cli {
     pub version: bool,
     pub release: bool,
     pub root: string.String,
+    // raw OS bytes of `root` when discovered from a non-UTF-8 directory (empty otherwise)
+    pub raw_root: vec.Vec<u8>,
     pub out: Option<string.String>,
     pub dump: string.String,
     pub dump_dir: string.String,
@@ -148,7 +150,7 @@ pub struct Cli {
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, summary: false };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, summary: false };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -1393,10 +1395,14 @@ fn observe(d: &diag.Diags, rows: &[u32], ft: &diag_out.FileTable, set: &source.S
     return ob;
 }
 
+fn cli_root_dir(cli: &Cli) -> string.String {
+    return if cli.raw_root.len() > 0 then loops_cmd.root_dir_bytes(cli.raw_root.as_slice()) else loops_cmd.root_dir(cli.root.as_str());
+}
+
 // The result of a run that stops after lexing and parsing: the diagnostics of the read, lex,
 // items, and parse passes; exit 1 iff one is an error.
 fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags) -> BuildOut {
-    let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
+    let ft = diag_out.file_table(fl, cli_root_dir(cli).as_str());
     let rows = d.order(ft.rank.as_slice());
     let mut err_buf = diag_out.render(d, rows.as_slice(), &ft, set, cli.json);
     let n_shown = err_buf.len();
@@ -1489,7 +1495,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         }
         gates.check(&mut d, &mut sg, &mut tc, &ds, &nm, &lx, set, &toks, &cut, &tree, x86, sigs.baseline(target.name.as_bytes()));
     }
-    let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
+    let ft = diag_out.file_table(fl, cli_root_dir(cli).as_str());
     let mut err_buf = vec.Vec::<u8>.new();
     // the `stats` lines stage0 writes and this run leaves out
     let mut no_borrowck_line = false;
@@ -1806,7 +1812,8 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     let std_dir = paths.join(lib.as_str(), "std");
     let runtime_dir = paths.join(lib.as_str(), "runtime");
     let t_read = time.now_ns();
-    let fl = files.discover(cli.root.as_str(), std_dir.as_str(), runtime_dir.as_str(), target);
+    let root_bytes = if cli.raw_root.len() > 0 then cli.raw_root.as_slice() else mem.str_bytes(cli.root.as_str());
+    let fl = files.discover_bytes(root_bytes, std_dir.as_str(), runtime_dir.as_str(), target);
     let set = source.read_all(&fl);
     cli.read_ns = time.now_ns() - t_read;
     return Result.Ok(execute_set(cli, &fl, &set, target));
