@@ -394,17 +394,16 @@ impl lw.Lower {
                 self.pop_value();
                 continue;
             }
-            if dk != decls.DK_VARIANT && dk != decls.DK_STRUCT {
+            let dty = self.e_ty.as_slice()[pe];
+            let (adtk, d, vi) = pat_shape.adt_of(&x.sg.cx.uses, x.ds, x.nm, x.t, x.tree, &self.tab, self.it, self.base, qu, dty);
+            if adtk == pat_shape.AK_BAD || adtk == pat_shape.AK_CONST {
                 self.internal(a, "pattern");
                 ok = false;
                 self.pop_value();
                 continue;
             }
-            let is_variant = dk == decls.DK_VARIANT;
-            let vi = if is_variant then x.ds.index.as_slice()[d as usize] else 0u32;
-            let dty = self.e_ty.as_slice()[pe];
-            let adt_parent = if is_variant then x.ds.parent.as_slice()[d as usize] else d;
-            if !mb_core.is_ty(dty) || self.tab.tag_of(dty) != types.TK_ADT || self.tab.a_of(dty) != adt_parent || !self.adt_fields(x, dty) {
+            let is_variant = adtk == pat_shape.AK_VARIANT;
+            if !self.adt_fields(x, dty) {
                 if self.going() { self.internal(a, "pattern type"); }
                 ok = false;
                 self.pop_value();

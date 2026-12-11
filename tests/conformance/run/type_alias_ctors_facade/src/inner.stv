@@ -1,0 +1,24 @@
+pub struct Item<T> {
+    pub x: T,
+    pub y: i32,
+}
+
+pub enum Msg<T> {
+    Empty,
+    One(T),
+    Pair { first: T, second: i32 },
+}
+
+impl<T> Msg<T> {
+    pub fn make_one(v: T) -> Msg<T> {
+        return Msg.One(v);
+    }
+
+    pub fn code(&self) -> i32 {
+        return match self {
+            Msg.Empty => 10,
+            Msg.One(_) => 20,
+            Msg.Pair.{ first: _, second: _ } => 30,
+        };
+    }
+}

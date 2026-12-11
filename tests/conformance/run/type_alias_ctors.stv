@@ -1,0 +1,150 @@
+//~ STDOUT type_alias_ctors.stdout
+//~ EXIT 0
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+struct Boxed<T> {
+    pub v: T,
+    pub tag: i32,
+}
+
+type BoxAlias<T> = Boxed<T>;
+type I32Box = Boxed<i32>;
+
+enum Err {
+    Empty,
+    Code(i32),
+}
+
+enum Outcome<T, E> {
+    Ok(T),
+    Err(E),
+}
+
+enum Node {
+    Zero,
+    Leaf(i32),
+    Pair { left: i32, right: i32 },
+}
+
+enum TreeNode {
+    Lit(i32),
+    Add { lhs: usize, rhs: usize },
+}
+
+enum Wrap<T> {
+    None,
+    One(T),
+}
+
+struct DropToken {
+    pub id: i32,
+}
+
+impl Drop for DropToken {
+    fn drop(&mut self) {}
+}
+
+type Res<T> = Outcome<T, Err>;
+type NodeAlias = Node;
+type TreeAlias = TreeNode;
+type WrapTok = Wrap<DropToken>;
+
+impl Node {
+    pub fn make_leaf(v: i32) -> Node {
+        return Node.Leaf(v);
+    }
+
+    pub fn weight(&self) -> i32 {
+        return match self {
+            Node.Zero => 10,
+            Node.Leaf(x) => *x,
+            Node.Pair.{ left, right } => *left + *right,
+        };
+    }
+}
+
+impl<T> Wrap<T> {
+    pub fn is_empty(&self) -> bool {
+        return match self {
+            Wrap.None => true,
+            Wrap.One(_) => false,
+        };
+    }
+}
+
+const C_BOX: Boxed<i32> = I32Box.{ v: 4, tag: 6 };
+const C_BOX_G: Boxed<i32> = BoxAlias::<i32>.{ v: 8, tag: 2 };
+const C_NODE0: Node = NodeAlias.Zero;
+const C_NODE1: Node = NodeAlias.Leaf(11);
+const C_NODE2: Node = NodeAlias.Pair.{ left: 3, right: 7 };
+const C_RES: Outcome<i32, Err> = Res::<i32>.Ok(42);
+
+rec fn eval_tree(nodes: &[TreeNode], idx: usize) -> i32 {
+    return match &nodes[idx] {
+        TreeAlias.Lit(v) => *v,
+        TreeAlias.Add.{ lhs, rhs } => eval_tree(nodes, *lhs) + eval_tree(nodes, *rhs),
+    };
+}
+
+fn score_res(r: Outcome<i32, Err>) -> i32 {
+    return match r {
+        Res.Ok(v) => v,
+        Res.Err(Err.Empty) => -1,
+        Res.Err(Err.Code(c)) => -c,
+    };
+}
+
+fn main() -> i32 {
+    let b0 = I32Box.{ v: 10, tag: 5 };
+    let b1 = BoxAlias::<i32>.{ v: 20, tag: 3 };
+    let I32Box.{ v: v0, tag: t0 } = b0;
+    let BoxAlias.{ v: v1, tag: t1 } = b1;
+    let I32Box.{ v: cv0, tag: ct0 } = C_BOX;
+    let BoxAlias.{ v: cv1, tag: ct1 } = C_BOX_G;
+    let box_sum = v0 + t0 + v1 + t1 + cv0 + ct0 + cv1 + ct1;
+
+    let n_made = NodeAlias.make_leaf(9);
+    let n_zero_w = NodeAlias.Zero.weight();
+    let m0 = match C_NODE0 {
+        NodeAlias.Zero => 1,
+        NodeAlias.Leaf(x) => x,
+        NodeAlias.Pair.{ left, right } => left + right,
+    };
+    let m1 = match C_NODE1 {
+        NodeAlias.Zero => 0,
+        NodeAlias.Leaf(x) => x,
+        NodeAlias.Pair.{ left, right } => left + right,
+    };
+    let m2 = match &C_NODE2 {
+        NodeAlias.Zero => 0,
+        NodeAlias.Leaf(x) => *x,
+        NodeAlias.Pair.{ left, right } => *left + *right,
+    };
+    let n_sum = m0 + m1 + m2 + n_made.weight() + n_zero_w;
+
+    let r0 = C_RES;
+    let r1 = Res::<i32>.Err(Err.Code(5));
+    let res_sum = score_res(r0) + score_res(r1);
+
+    let wt = WrapTok.None;
+    let wt_empty = WrapTok.None.is_empty();
+    let wt_val = match wt {
+        WrapTok.None => 100,
+        WrapTok.One(tok) => tok.id,
+    };
+
+    let mut nodes: vec.Vec<TreeNode> = vec.Vec::<TreeNode>.new();
+    nodes.push(TreeAlias.Lit(13));
+    nodes.push(TreeAlias.Lit(17));
+    nodes.push(TreeAlias.Add.{ lhs: 0, rhs: 1 });
+    let tree_sum = eval_tree(nodes.as_slice(), 2);
+
+    let label = string.String.from_str("ok-alias");
+    let label_ok = label.as_bytes().eq(mem.str_bytes("ok-alias"));
+
+    io.print(f"box={box_sum} node={n_sum} res={res_sum} wrap={wt_empty},{wt_val} tree={tree_sum} str={label_ok}\n");
+    return 0;
+}

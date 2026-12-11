@@ -1995,3 +1995,177 @@ pub fn call_ptx() -> u32 {
         "{a64_e0704:?}"
     );
 }
+
+#[test]
+fn type_alias_ctors_and_patterns_check_and_lower() {
+    let inner = r#"
+pub struct Boxed<T> { pub v: T }
+pub enum Choice<T> {
+    Empty,
+    One(T),
+    Pair { first: T, second: i32 },
+}
+impl<T> Choice<T> {
+    pub fn make(x: T) -> Choice<T> { return Choice.One(x); }
+    pub fn is_empty(&self) -> bool {
+        return match self {
+            Choice.Empty => true,
+            _ => false,
+        };
+    }
+}
+"#;
+    let facade = r#"
+import m.inner;
+pub type BoxFacade<T> = inner.Boxed<T>;
+pub type ChoiceFacade<T> = inner.Choice<T>;
+pub type IntBox = inner.Boxed<i32>;
+pub type IntChoice = inner.Choice<i32>;
+"#;
+    let main = r#"
+import m.inner;
+import m.facade;
+
+struct Token { pub id: i32 }
+impl Drop for Token {
+    fn drop(&mut self) {}
+}
+
+type LocalBox<T> = inner.Boxed<T>;
+type LocalChoice<T> = inner.Choice<T>;
+type DropChoice = inner.Choice<Token>;
+
+const CE: inner.Choice<i32> = facade.IntChoice.Empty;
+const CT: inner.Choice<i32> = facade.ChoiceFacade::<i32>.One(7);
+const CR: inner.Choice<i32> = facade.IntChoice.Pair.{ first: 3, second: 4 };
+const CS: inner.Boxed<i32> = facade.BoxFacade::<i32>.{ v: 9 };
+
+fn main() -> i32 {
+    let b1 = facade.IntBox.{ v: 1 };
+    let b2 = LocalBox::<i32>.{ v: 2 };
+    let facade.BoxFacade.{ v: v1 } = b1;
+    let facade.IntBox.{ v: v2 } = b2;
+
+    let c0 = CE;
+    let c1 = CT;
+    let c2 = CR;
+    let c3 = facade.ChoiceFacade::<i32>.make(5);
+    let _ = LocalChoice::<i32>.Empty.is_empty();
+
+    let s0 = match c0 {
+        facade.IntChoice.Empty => 0,
+        facade.ChoiceFacade.One(x) => x,
+        LocalChoice.Pair.{ first, second } => first + second,
+    };
+    let s1 = match &c1 {
+        facade.ChoiceFacade.Empty => 0,
+        facade.ChoiceFacade.One(x) => *x,
+        facade.IntChoice.Pair.{ first, second } => *first + *second,
+    };
+    let s2 = match c2 {
+        facade.ChoiceFacade.Empty => 0,
+        LocalChoice.One(x) => x,
+        facade.IntChoice.Pair.{ first, second } => first + second,
+    };
+    let _ = match c3 {
+        facade.ChoiceFacade.Empty => 0,
+        facade.ChoiceFacade.One(x) => x,
+        facade.ChoiceFacade.Pair.{ first, second } => first + second,
+    };
+
+    let d = DropChoice.Empty;
+    let _ = DropChoice.Empty.is_empty();
+    let d_score = match d {
+        DropChoice.Empty => 1,
+        DropChoice.One(t) => t.id,
+        DropChoice.Pair.{ first, second } => first.id + second,
+    };
+
+    let _ = CS.v + v1 + v2 + s0 + s1 + s2 + d_score;
+    return 0;
+}
+"#;
+    let (p, tc) = mem_with(main, &[("/m/src/inner.stv", inner), ("/m/src/facade.stv", facade)]);
+    let errs: Vec<String> = describe(&p, &tc);
+    assert!(errs.is_empty(), "unexpected diagnostics: {errs:?}");
+    let lowered = stave_sema::lower(&p, &tc, stave_sema::Mode::Debug);
+    assert!(lowered.is_ok(), "lowering failed: {:?}", lowered.err());
+}
+
+#[test]
+fn type_alias_ctor_and_pattern_errors() {
+    let secret = r#"
+pub struct Secret { pub a: i32, b: i32 }
+pub type SecretFacade = Secret;
+pub enum E { Unit, Val(i32), Rec { x: i32 } }
+pub type EFacade = E;
+"#;
+    let main = r#"
+import m.secret;
+
+trait NeedEq {}
+struct NoEq { pub x: i32 }
+struct Wrap<T> { pub inner: T }
+type NeedWrap<T: NeedEq> = Wrap<T>;
+type Num = u32;
+type Half<T> = secret.E;
+type Pair<A, B> = (A, B);
+enum Res<T, U> { Ok(T), Err(U) }
+type ResU8<T> = Res<T, u8>;
+
+fn bad_exprs() {
+    let _ = secret.EFacade.Unit::<i32>;
+    let _ = Num.NoMember;
+    let _ = Num.{};
+    let _ = secret.EFacade.{};
+    let _ = secret.EFacade.Unit(1);
+}
+
+fn bad_pats(
+    sec: secret.SecretFacade,
+    e: secret.EFacade,
+    n: u32,
+    r: Res<i32, i32>,
+    w: Wrap<NoEq>,
+) -> i32 {
+    let secret.SecretFacade.{ a, b } = sec;
+    let _ = a + b;
+    let _ = match n {
+        Num.NoMember => 1,
+        _ => 0,
+    };
+    let _ = match e {
+        secret.EFacade.Unit => 1,
+    };
+    let _ = match e {
+        secret.EFacade.Unit => 1,
+        secret.EFacade.Val(_) => 2,
+        secret.EFacade.Rec.{ x } => x,
+        secret.EFacade.Unit => 3,
+    };
+    let _ = match r {
+        ResU8.Ok(v) => v,
+        _ => 0,
+    };
+    let NeedWrap.{ inner: _ } = w;
+    return 0;
+}
+
+fn main() -> i32 {
+    bad_exprs();
+    let _ = Half;
+    let _ = Pair::<i32, i32>;
+    return 0;
+}
+"#;
+    let (p, tc) = mem_with(main, &[("/m/src/secret.stv", secret)]);
+    let codes: Vec<&str> = tc.all_diagnostics(&p).into_iter().map(|d| d.code()).collect();
+    assert!(codes.contains(&"E0201"), "{codes:?}");
+    assert!(codes.contains(&"E0208"), "{codes:?}");
+    assert!(codes.contains(&"E0106"), "{codes:?}");
+    assert!(codes.contains(&"E0300"), "{codes:?}");
+    assert!(codes.contains(&"E0301"), "{codes:?}");
+    assert!(codes.contains(&"E0901"), "{codes:?}");
+    let msgs = describe(&p, &tc);
+    assert!(msgs.iter().any(|m| m.contains("has a private field")), "{msgs:?}");
+}

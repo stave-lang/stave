@@ -8,14 +8,12 @@
 use stave_ir::{Block, FuncBuilder, Op, Operand, Value, VecOp};
 use stave_syntax::{NodeKind, Term};
 
-use crate::decls::DeclKind;
 use crate::drops::{Made, Mode, Owner, Point, Shape, Step, Sub};
 use crate::loops::ForKind;
 use crate::lower_fn::{
     Base, E, Env, FnCx, FnOut, FnState, Home, Init, LocalInfo, LoopCx, LoopKind, Place, Proj, Ty, WriteBack,
 };
 use crate::mono::{InstKey, Req, Resolved};
-use crate::resolve::Res;
 use crate::typeck::{Coercion, Target};
 use crate::types::{GArg, Interner, TypeId, TypeKind};
 
@@ -2213,16 +2211,24 @@ impl<'a> FnCx<'a> {
         if e == a && !icx.is(e + 1, Term::LParen) && !icx.is(e + 1, Term::DotLBrace) {
             return Top::Any;
         }
-        let Some(u) = icx.uses(p).last() else { return Top::Complex };
-        let Res::Decl(d) = u.res else { return Top::Complex };
-        match self.decl_kind(d) {
-            Some(DeclKind::Variant) => Top::Value(self.g.prog.decl(d).map_or(0, |x| x.index) as i128),
-            Some(DeclKind::Const) => match self.g.sigs.konst(d).and_then(|c| c.value.clone()) {
-                Some(crate::consteval::Val::Int(v)) => Top::Value(v),
-                Some(crate::consteval::Val::Bool(b)) => Top::Value(i128::from(b)),
-                Some(crate::consteval::Val::Char(c)) => Top::Value(c as i128),
-                _ => Top::Complex,
+        match crate::patterns::pat_target(
+            &icx,
+            self.g.sigs,
+            |ty| match self.kind(ty) {
+                TypeKind::Adt { def, .. } => Some(def),
+                _ => None,
             },
+            p,
+        ) {
+            Some(crate::patterns::PatTarget::Variant { index, .. }) => Top::Value(index as i128),
+            Some(crate::patterns::PatTarget::Const(d)) => {
+                match self.g.sigs.konst(d).and_then(|c| c.value.clone()) {
+                    Some(crate::consteval::Val::Int(v)) => Top::Value(v),
+                    Some(crate::consteval::Val::Bool(b)) => Top::Value(i128::from(b)),
+                    Some(crate::consteval::Val::Char(c)) => Top::Value(c as i128),
+                    _ => Top::Complex,
+                }
+            }
             _ => Top::Complex,
         }
     }
@@ -2792,19 +2798,26 @@ impl<'a> FnCx<'a> {
         if e == a && !has_paren && !has_rec {
             return self.bind_name(p, place, mode);
         }
-        let Some(u) = icx.uses(p).last() else {
-            self.fail(p, "unresolved pattern");
-            return false;
-        };
-        let Res::Decl(d) = u.res else {
-            self.fail(p, "pattern");
+        let Some(target) = crate::patterns::pat_target(
+            &icx,
+            self.g.sigs,
+            |ty| match self.kind(ty) {
+                TypeKind::Adt { def, .. } => Some(def),
+                _ => None,
+            },
+            p,
+        ) else {
+            self.fail(p, if icx.uses(p).last().is_none() { "unresolved pattern" } else { "pattern" });
             return false;
         };
         let Some((dp, pm)) = self.peel(place, mode) else { return false };
-        match self.decl_kind(d) {
-            Some(DeclKind::Variant | DeclKind::Struct) => {
-                let is_variant = self.decl_kind(d) == Some(DeclKind::Variant);
-                let vi = if is_variant { self.g.prog.decl(d).map_or(0, |x| x.index) } else { 0 };
+        match target {
+            crate::patterns::PatTarget::Variant { .. } | crate::patterns::PatTarget::Struct(_) => {
+                let is_variant = matches!(target, crate::patterns::PatTarget::Variant { .. });
+                let vi = match target {
+                    crate::patterns::PatTarget::Variant { index, .. } => index,
+                    _ => 0,
+                };
                 let Some(fts) = self.adt_fields(dp.ty).and_then(|v| v.get(vi as usize).cloned()) else {
                     self.fail(p, "pattern type");
                     return false;
@@ -2872,7 +2885,7 @@ impl<'a> FnCx<'a> {
                 }
                 true
             }
-            Some(DeclKind::Const) => {
+            crate::patterns::PatTarget::Const(d) => {
                 if skip_top {
                     return true;
                 }
@@ -2885,10 +2898,6 @@ impl<'a> FnCx<'a> {
                 let bt = self.t_bool();
                 let c = self.op2(Op::Eq, bt, v, k);
                 self.test(c, fail)
-            }
-            _ => {
-                self.fail(p, "pattern");
-                false
             }
         }
     }

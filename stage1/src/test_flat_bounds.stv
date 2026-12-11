@@ -229,3 +229,11 @@ test fn shared_parts_once() {
     let (d, _, _) = run(SHARED);
     debug.assert(d.len() == 0, "a `Flat` param's tuples hold");
 }
+
+test fn alias_pattern_and_variant_bounds() {
+    let src = "trait NeedEq {}\nstruct NoEq { pub x: i32 }\nstruct Wrap<T> { pub inner: T }\nenum OptB<T: NeedEq> { None, Some(T) }\ntype NeedWrap<T: NeedEq> = Wrap<T>;\ntype OptBA<T> = OptB<T>;\nfn bad_pat(w: Wrap<NoEq>) {\n    let NeedWrap.{ inner: _ } = w;\n}\nfn bad_var() {\n    let _ = OptBA::<NoEq>.None;\n}\nfn main() {}\n";
+    let (d, tc, o) = run(src);
+    debug.assert(d.len() == 2 && d.code.as_slice()[0] == 901 && d.code.as_slice()[1] == 901, "E0901 checked on alias pattern and alias unit variant");
+    debug.assert(test_unsafety.flags(&tc, &o, "bad_pat") & tc_facts.B_ERROR != 0, "alias pattern bound error sets B_ERROR");
+    debug.assert(test_unsafety.flags(&tc, &o, "bad_var") & tc_facts.B_ERROR != 0, "alias variant bound error sets B_ERROR");
+}

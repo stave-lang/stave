@@ -26,6 +26,12 @@ fn inc(x: u32) -> u32 { return x + 1; }
 struct Math {}
 impl Math { fn triple(x: u32) -> u32 { return x * 3; } }
 type MathAlias = Math;
+enum BoxOpt<T> { Empty, One(T) }
+impl<T> BoxOpt<T> { fn mk_d(&self) -> D { return D.{ id: 9 }; } }
+type CopyBoxOpt = BoxOpt<P>;
+type DropBoxOpt = BoxOpt<D>;
+struct Pair { a: D, b: u32 }
+type PairAlias = Pair;
 trait Twice { fn twice(&self, x: u32) -> u32; }
 impl Twice for fn(u32) -> u32 { fn twice(&self, x: u32) -> u32 { let f = *self; return f(f(x)); } }
 
@@ -38,6 +44,17 @@ fn fn_value() -> u32 { return (inc)(1); }
 fn fn_item_method() -> u32 { return inc.twice(1); }
 fn alias_assoc_value() -> fn(u32) -> u32 { let f = MathAlias.triple; return f; }
 fn alias_assoc_method() -> u32 { return MathAlias.triple.twice(2); }
+fn alias_variant_value() -> BoxOpt<D> { let x = DropBoxOpt.Empty; return x; }
+fn alias_variant_method() -> u32 { let d = CopyBoxOpt.Empty.mk_d(); return d.id; }
+fn alias_drop_variant_method() -> u32 { let d = DropBoxOpt.Empty.mk_d(); return d.id; }
+fn alias_pat_match(p: Pair) -> u32 {
+    let PairAlias.{ a, b } = p;
+    let c = CopyBoxOpt.One(P.{ a: a.id + b });
+    return match c {
+        CopyBoxOpt.Empty => 0,
+        CopyBoxOpt.One(v) => v.a,
+    };
+}
 
 fn main() -> i32 { return 0; }
 ";
@@ -101,9 +118,13 @@ fn a_constant_a_step_takes_has_its_own_type_and_key() {
         ("fn_value", "fntype", "int u 32"),
         ("fn_item_method", "fntype", "int u 32"),
         ("alias_assoc_method", "fntype", "int u 32"),
+        ("alias_variant_method", "adt", "adt"),
+        ("alias_drop_variant_method", "adt", "adt"),
     ];
-    let v_mir = &mir[&root_fn(&p, "alias_assoc_value")];
-    assert!(v_mir.contains(" ok"), "alias_assoc_value should lower cleanly:\n{v_mir}");
+    for name in ["alias_assoc_value", "alias_variant_value", "alias_pat_match"] {
+        let v_mir = &mir[&root_fn(&p, name)];
+        assert!(v_mir.contains(" ok"), "{name} should lower cleanly:\n{v_mir}");
+    }
     for (name, recv, made) in cases {
         let text = &mir[&root_fn(&p, name)];
         let ts = temps(text);

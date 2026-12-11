@@ -2064,7 +2064,7 @@ impl tc_rows.Typeck {
     }
 
     // Type p with the call's bindings for its params (unbound ones stay params).
-    fn subst_binds(&mut self, sg: &mut sigs.Sigs, p: u32, b: usize, n: usize) -> u32 {
+    pub fn subst_binds(&mut self, sg: &mut sigs.Sigs, p: u32, b: usize, n: usize) -> u32 {
         self.args.clear();
         for i in 0..n {
             let v = self.binds.as_slice()[b + i];
@@ -2136,7 +2136,7 @@ impl tc_rows.Typeck {
 
     // stage0's `match_ty`: matches pattern type p against t, binding the call's params; on a
     // mismatch the bindings made here are undone.
-    fn match_ty(&mut self, tab: &types.Table, p: u32, t: u32, b: usize, n: usize) -> bool {
+    pub fn match_ty(&mut self, tab: &types.Table, p: u32, t: u32, b: usize, n: usize) -> bool {
         self.mt_p.clear();
         self.mt_x.clear();
         self.mt_new.clear();
@@ -2773,6 +2773,27 @@ impl tc_rows.Typeck {
             self.set_chain(r, S_ERR, UNK);
             return true;
         }
+        if sg.cx.tab.tag_of(base) == types.TK_ADT {
+            let def = sg.cx.tab.a_of(base);
+            if ds.kind.as_slice()[def as usize] == decls.DK_ENUM {
+                let v = ds.member_kind(def, s, decls.DK_VARIANT);
+                if v != NONE {
+                    if ga != NONE {
+                        let glo = tree.tok.as_slice()[ga as usize];
+                        let ghi = tree.tok_end.as_slice()[ga as usize] - 1;
+                        self.report_span(201, tc_rows.C_TYPE_ARGS, glo, ghi, NONE, 0, tree.kids.row(ga as usize).len() as% u32, NONE);
+                        let k = self.dg.x.len() - 1;
+                        self.dg.x.as_mut_slice()[k] = seg;
+                        self.set_chain(r, S_VAL, ERR);
+                        return true;
+                    }
+                    self.set_chain(r, S_VAR, v);
+                    self.blo.as_mut_slice()[r] = base;
+                    self.adt_b.as_mut_slice()[r] = NONE;
+                    return true;
+                }
+            }
+        }
         let (m, inst, b) = self.rel_method(sg, ds, base, s);
         if al != NONE && m != NONE && !self.root_covered(sg, ds, m, base) { self.lw.sites.set_defer(al as usize, false); }
         if m == NOT_FOUND {
@@ -3161,13 +3182,7 @@ fn peel_refs(tab: &types.Table, ty: u32) -> u32 {
 
 // The field named s of struct d, or NONE.
 fn member(ds: &decls.Decls, d: u32, s: u32) -> u32 {
-    if s == NONE { return NONE; }
-    let key = search.pair(d, s);
-    let k = search.lower_bound(ds.mem_key.as_slice(), key);
-    if k == ds.mem_key.len() || ds.mem_key.as_slice()[k] != key { return NONE; }
-    let m = ds.mem_decl.as_slice()[k];
-    if ds.kind.as_slice()[m as usize] != decls.DK_FIELD { return NONE; }
-    return m;
+    return ds.member_kind(d, s, decls.DK_FIELD);
 }
 
 // Whether the generic arguments of words xs (an ADT's or an array's) name a const param.

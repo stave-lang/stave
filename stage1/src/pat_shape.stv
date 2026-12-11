@@ -222,20 +222,36 @@ pub fn name_or_path(tree: &ast.Ast, t: &lex.Tokens, q: usize) -> (bool, u32) {
 
 // The struct, variant, or const pattern row `q` names against the type `t` behind references:
 // (`AK_*`, decl, variant index or 0).
-pub fn adt_of(uses: &consteval.Uses, ds: &decls.Decls, tab: &types.Table, it: u32, base: usize, q: usize, t: u32) -> (u8, u32, u32) {
+pub fn adt_of(uses: &consteval.Uses, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, tree: &ast.Ast, tab: &types.Table, it: u32, base: usize, q: usize, ty: u32) -> (u8, u32, u32) {
     let u = uses.last(it, (q - base) as% u32);
     if u == NONE || uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
         return (AK_BAD, NONE, 0);
     }
-    let d = uses.target.as_slice()[u as usize];
-    let dk = ds.kind.as_slice()[d as usize];
-    if dk == decls.DK_CONST { return (AK_CONST, d, 0); }
-    if dk != decls.DK_VARIANT && dk != decls.DK_STRUCT {
-        return (AK_BAD, NONE, 0);
+    let d0 = uses.target.as_slice()[u as usize];
+    let dk0 = ds.kind.as_slice()[d0 as usize];
+    if dk0 == decls.DK_CONST { return (AK_CONST, d0, 0); }
+    let mut d = NONE;
+    if dk0 == decls.DK_VARIANT || dk0 == decls.DK_STRUCT {
+        d = d0;
+    } else if dk0 == decls.DK_TYPE_ALIAS && mb_core.is_ty(ty) && tab.tag_of(ty) == types.TK_ADT {
+        let adt_ty = tab.a_of(ty);
+        let a = tree.tok.as_slice()[q];
+        let pe = consteval.path_end(t, a);
+        let uoff = uses.off.as_slice()[u as usize];
+        if uoff == t.start.as_slice()[pe as usize] {
+            if ds.kind.as_slice()[adt_ty as usize] == decls.DK_STRUCT { d = adt_ty; }
+        } else if pe >= a + 2 && t.start.as_slice()[pe as usize - 2] == uoff && consteval.tk(t, pe - 1) == terminals.T_DOT && consteval.tk(t, pe) == terminals.T_IDENT {
+            if ds.kind.as_slice()[adt_ty as usize] == decls.DK_ENUM {
+                let s = if (pe as usize) < nm.tok_str.len() then nm.tok_str.as_slice()[pe as usize] else NONE;
+                d = ds.member_kind(adt_ty, s, decls.DK_VARIANT);
+            }
+        }
     }
+    if d == NONE { return (AK_BAD, NONE, 0); }
+    let dk = ds.kind.as_slice()[d as usize];
     let variant = dk == decls.DK_VARIANT;
     let adt = if variant then ds.parent.as_slice()[d as usize] else d;
-    if !mb_core.is_ty(t) || tab.tag_of(t) != types.TK_ADT || tab.a_of(t) != adt {
+    if !mb_core.is_ty(ty) || tab.tag_of(ty) != types.TK_ADT || tab.a_of(ty) != adt {
         return (AK_BAD, NONE, 0);
     }
     return (if variant then AK_VARIANT else AK_STRUCT, d, if variant then ds.index.as_slice()[d as usize] else 0u32);
@@ -316,7 +332,7 @@ pub fn pat_step(out: &mut StepOut, tree: &ast.Ast, t: &lex.Tokens, mate: &[u32],
         out.status = PS_PAT;
         return;
     }
-    let (adtk, d, vi) = adt_of(uses, ds, tab, it, base, q, dt);
+    let (adtk, d, vi) = adt_of(uses, ds, nm, t, tree, tab, it, base, q, dt);
     if adtk == AK_CONST {
         out.shape = SH_TEST;
         return;

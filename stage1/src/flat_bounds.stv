@@ -266,7 +266,8 @@ fn expand(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
         let a = st.decl.as_slice()[k];
         let o = st.owner.as_slice()[k];
         if a as usize >= ds.decls() || o == NONE || o as usize >= ds.decls() { continue; }
-        if body && tc.fx.body.as_slice()[o as usize] & tc_facts.B_CHECKED == 0 { continue; }
+        if body && (tc.fx.body.as_slice()[o as usize] & tc_facts.B_CHECKED == 0 || st.pass.as_slice()[k] != tc.last_pass.as_slice()[o as usize]) { continue; }
+        out.cur_pass = st.pass.as_slice()[k];
         if env_d != o {
             let (e, s2) = env_of(tc, sg, ds, o);
             env = e;
@@ -477,6 +478,9 @@ fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: 
         if st.of_alias.as_slice()[k] { continue; }
         let lo = st.lo.as_slice()[k];
         let a = st.decl.as_slice()[k];
+        let o = st.owner.as_slice()[k];
+        if o == NONE || o as usize >= ds.decls() || a as usize >= ds.decls() { continue; }
+        if body && (tc.fx.body.as_slice()[o as usize] & tc_facts.B_CHECKED == 0 || st.pass.as_slice()[k] != tc.last_pass.as_slice()[o as usize]) { continue; }
         // one application per span, ADT, and arguments (an alias's target may apply one ADT twice)
         let xs = st.args_of(k);
         let mut key = ((lo as u64) << 32) ^ a as u64;
@@ -485,9 +489,6 @@ fn written(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: 
         }
         if seen.get(key) != NONE { continue; }
         let _ = seen.insert(key, 0);
-        let o = st.owner.as_slice()[k];
-        if o == NONE || o as usize >= ds.decls() || a as usize >= ds.decls() { continue; }
-        if body && tc.fx.body.as_slice()[o as usize] & tc_facts.B_CHECKED == 0 { continue; }
         if env_d != o {
             let (e, s2) = env_of(tc, sg, ds, o);
             env = e;

@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+import inner;
+
+fn through_pub_facade_all(s: inner.SecretFacade) -> i32 {
+    let inner.SecretFacade.{ a, b } = s; //~ ERROR E0106
+    return a + b;
+}
+
+fn through_pub_facade_pub_only(s: inner.SecretFacade) -> i32 {
+    let inner.SecretFacade.{ a } = s; //~ ERROR E0106
+    return a;
+}
+
+fn through_private_alias(h: inner.Secret) -> i32 {
+    let inner.HiddenFacade.{ a, b } = h; //~ ERROR E0106
+    return a + b;
+}
+
+fn main() -> i32 {
+    return 0;
+}

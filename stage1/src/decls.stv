@@ -217,12 +217,25 @@ impl Decls {
 
     // The member named S of decl d that a path step reaches: a variant or a trait method.
     pub fn step_member(&self, d: u32, s: u32) -> u32 {
-        let k = search.lower_bound(self.mem_key.as_slice(), search.pair(d, s));
-        if k == self.mem_key.len() || self.mem_key.as_slice()[k] != search.pair(d, s) { return NONE; }
-        let m = self.mem_decl.as_slice()[k];
+        let m = self.member_raw(d, s);
+        if m == NONE { return NONE; }
         let mk = self.kind.as_slice()[m as usize];
         if mk == DK_VARIANT || mk == DK_TRAIT_METHOD { return m; }
         return NONE;
+    }
+
+    // The member of `kind` named S of decl d, or NONE.
+    pub fn member_kind(&self, d: u32, s: u32, kind: u8) -> u32 {
+        let m = self.member_raw(d, s);
+        if m == NONE || self.kind.as_slice()[m as usize] != kind { return NONE; }
+        return m;
+    }
+
+    fn member_raw(&self, d: u32, s: u32) -> u32 {
+        if s == NONE { return NONE; }
+        let k = find(self.mem_key.as_slice(), search.pair(d, s));
+        if k == self.mem_key.len() { return NONE; }
+        return self.mem_decl.as_slice()[k];
     }
 
     // Method S of struct or enum d: the first inherent one, else the only trait-impl one

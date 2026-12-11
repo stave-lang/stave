@@ -193,6 +193,7 @@ impl tc_rows.Typeck {
         self.fx_lo = self.fx.rows();
         self.pass = self.pass + 1;
         self.last_pass.as_mut_slice()[d as usize] = self.pass;
+        self.lw.sites.cur_pass = self.pass;
         if k == decls.DK_FN || k == decls.DK_METHOD {
             self.proven = self.base_feats | sg.feats.as_slice()[d as usize];
             let st = sigs.self_of(&mut sg.cx, ds, d);
