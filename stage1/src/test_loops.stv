@@ -4,20 +4,30 @@
 // package filtering, the fns each target builds (`x86_64-linux`, `x86_64-linux-v3`,
 // `aarch64-linux`), and CLI argument parsing. Expected values are stage0's output on the same
 // sources and stand-in std.
+import ast;
+import bkinds;
+import callgraph;
+import captures;
 import checker_diags;
 import diag;
 import diag_kinds;
+import diag_moved;
 import diag_out;
 import diag_sigs;
 import dump;
 import files;
+import fmt_cmd;
+import holds;
 import kinds;
 import lanecheck;
 import loops;
 import loops_cmd;
+import mb;
 import sigs;
+import stmts;
 import tc_rows;
 import test_kit;
+import testgen;
 import text;
 import typeck;
 import std.debug;
@@ -240,4 +250,82 @@ test fn cli_arg_parsing_and_targets() {
 test fn the_checker_rules_of_statics() {
     let r = check_loops_for("statics.stv", "static mut M: u32 = 0u32;\nfn main() {}\n", "x86_64-linux", false, false);
     debug.assert(r.d.len() == 1 && r.d.code.as_slice()[0] == 809, "E0809 from the checker's shared report, as `loops` reports it");
+}
+
+fn check_loops_rec(src: &str, json: bool) -> (Option<i32>, vec.Vec<u8>, vec.Vec<u8>) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    *k.fl.rel_path.get_mut(0) = string.String.from_str("rec.stv");
+    *k.fl.abs_path.get_mut(0) = string.String.from_str("rec.stv");
+    k.file(s, "core", STD_CORE);
+    *k.fl.rel_path.get_mut(1) = string.String.from_str("core.stv");
+    *k.fl.abs_path.get_mut(1) = string.String.from_str("/lib/std/core.stv");
+    let o = k.run();
+    let target = loops_cmd.target_of("x86_64-linux").unwrap();
+    let x86 = true;
+    let base = sigs.baseline(target.name.as_bytes());
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let past = holds.holds_itself(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let over = past != holds.OVER_NONE;
+    if !over {
+        diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+        diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
+    }
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, base);
+    let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, target.name.as_bytes());
+    testgen.check_tests(&mut d, &mut tc, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let typing = holds.typing_errors(&tc, &o.ds, &o.tree);
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, x86, &o.set);
+    let msrc = diag_moved.Src.{ m: &mr, tc: &tc, ds: &o.ds, nm: &o.nm, tab: &sg.cx.tab, tree: &o.tree, t: &o.toks, lx: &o.lx, set: &o.set };
+    let _ = diag_moved.moved_diags(&mut d, &msrc);
+    let mut refusal_line = vec.Vec::<u8>.new();
+    loops_cmd.check_recursion_graph(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), x86, &mut refusal_line);
+    if !over {
+        holds.alias_and_layout(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, typing.as_slice());
+        diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    }
+    let ft = diag_out.file_table(&o.fl, ".");
+    let diag_rows = d.order(ft.rank.as_slice());
+    let mut err_out = vec.Vec::<u8>.new();
+    let stop = loops_cmd.render_diags_or_refusal(&d, diag_rows.as_slice(), &ft, &o.set, json, refusal_line.as_slice(), &mut err_out);
+    if stop.is_some() {
+        return (stop, err_out, vec.Vec::<u8>.new());
+    }
+    let rows = loops.report(&sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &tc, false);
+    let rendered = loops_cmd.render(rows.as_slice(), &o.fl, &ft, &o.set, json);
+    return (Option.None, err_out, rendered);
+}
+
+test fn recursion_errors_stop_loops() {
+    let unmarked = "fn alone(n: u32) -> u32 {\n    for i in 0..n {}\n    if n == 0 { return 0; }\n    return alone(n - 1);\n}\nfn main() { let _ = alone(3); }\n";
+    let (s1, e1, o1) = check_loops_rec(unmarked, false);
+    debug.assert(s1.is_some() && s1.unwrap() == fmt_cmd.EXIT_USER, "E1402 exits 1 in loops");
+    debug.assert(o1.len() == 0 && test_kit.has(e1.as_slice(), "error[E1402]") && test_kit.has(e1.as_slice(), "main.alone"), "E1402 on stderr, nothing on stdout");
+    let (s1j, e1j, o1j) = check_loops_rec(unmarked, true);
+    debug.assert(s1j.is_some() && s1j.unwrap() == fmt_cmd.EXIT_USER, "E1402 --json exits 1 in loops");
+    debug.assert(o1j.len() == 0 && test_kit.has(e1j.as_slice(), "\"code\":\"E1402\""), "E1402 JSON on stderr, nothing on stdout");
+
+    let clo = "fn call(f: fn(u32) -> u32, n: u32) -> u32 { return f(n); }\nfn again(n: u32) -> u32 {\n    for i in 0..n {}\n    if n == 0 { return 0; }\n    return call(fn(x: u32) -> u32 { return again(x); }, n);\n}\nfn main() { let _ = again(1); }\n";
+    let (s2, e2, o2) = check_loops_rec(clo, false);
+    debug.assert(s2.is_some() && s2.unwrap() == fmt_cmd.EXIT_USER, "E1409 exits 1 in loops");
+    debug.assert(o2.len() == 0 && test_kit.has(e2.as_slice(), "error[E1409]"), "E1409 on stderr, nothing on stdout");
+
+    let marked = "rec fn alone(n: u32) -> u32 {\n    for i in 0..n {}\n    if n == 0 { return 0; }\n    return alone(n - 1);\n}\nrec fn leaf() -> u32 { return 1; }\nfn main() { let _ = alone(3) + leaf(); }\n";
+    let (s3, e3, o3) = check_loops_rec(marked, false);
+    debug.assert(s3.is_none() && e3.len() == 0 && test_kit.has(o3.as_slice(), "main.alone range"), "rec fn with lone E1411 warning prints loops report without stderr");
+
+    let partial = "struct Box<T> { x: T }\nfn f(n: u32) -> u32 {\n    for i in 0..n {}\n    if n == 0 { return 0; }\n    return f(n - 1);\n}\nfn main() { let b = Box.{ x: 1u32 }; let _ = f(b.x); }\n";
+    let (s4, e4, o4) = check_loops_rec(partial, false);
+    debug.assert(s4.is_some() && s4.unwrap() == fmt_cmd.EXIT_USAGE, "unworded cycle exits 2 in loops");
+    debug.assert(o4.len() == 0 && test_kit.has(e4.as_slice(), "`recursion` is not implemented yet"), "recursion refusal on stderr, nothing on stdout");
 }

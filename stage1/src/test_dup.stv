@@ -2,17 +2,22 @@
 // `--all` built-in filtering, `--min-size`, const value formatting and truncation, `--json`
 // rendering, baseline parsing and ratchet verdicts, and CLI flag parsing.
 import bkinds;
+import callgraph;
 import captures;
 import checker_diags;
 import diag;
 import diag_kinds;
+import diag_moved;
 import diag_out;
+import diag_sigs;
 import dump;
 import dup;
 import dup_cmd;
 import dup_out;
+import fmt_cmd;
 import holds;
 import kinds;
+import loops_cmd;
 import mb;
 import sigs;
 import stmts;
@@ -197,4 +202,72 @@ test fn the_checker_rules_of_statics() {
     let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
     let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, mem.str_bytes("x86_64-linux-v2"));
     debug.assert(d.len() == 1 && d.code.as_slice()[0] == 809, "E0809 from the checker's shared report, as `dup` reports it");
+}
+
+fn check_dup_rec(main_src: &str, json: bool) -> (Option<i32>, vec.Vec<u8>, bool) {
+    let o = golden_kit("", main_src).run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    let past = holds.holds_itself(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let over = past != holds.OVER_NONE;
+    if !over {
+        diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+        diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
+    }
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let tname = mem.str_bytes("x86_64-linux-v2");
+    let base = sigs.baseline(tname);
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, base);
+    let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, tname);
+    testgen.check_tests(&mut d, &mut tc, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let typing = holds.typing_errors(&tc, &o.ds, &o.tree);
+    if !over {
+        holds.alias_and_layout(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, typing.as_slice());
+        diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    }
+    let ft = diag_out.file_table(&o.fl, "/app");
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let mr = mb.build_src(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let dsrc = diag_moved.Src.{ m: &mr, tc: &tc, ds: &o.ds, nm: &o.nm, tab: &sg.cx.tab, tree: &o.tree, t: &o.toks, lx: &o.lx, set: &o.set };
+    let _ = diag_moved.moved_diags(&mut d, &dsrc);
+    let mut refusal_line = vec.Vec::<u8>.new();
+    loops_cmd.check_recursion_graph(&mut d, &mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true, &mut refusal_line);
+    let so_far = d.order(ft.rank.as_slice());
+    let mut ran_report = false;
+    if !d.has_errors(so_far.as_slice()) && refusal_line.len() == 0 {
+        let outc = dup.report(&mut sg, &o.ds, &o.fl, &ft, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &mut tc, &st, &cp, bk, &mr, true, bytes.target_row(tname), base, dup.default_options());
+        ran_report = outc.status == dup.REP_OK;
+    }
+    let diag_rows = d.order(ft.rank.as_slice());
+    let mut err_out = vec.Vec::<u8>.new();
+    let stop = loops_cmd.render_diags_or_refusal(&d, diag_rows.as_slice(), &ft, &o.set, json, refusal_line.as_slice(), &mut err_out);
+    return (stop, err_out, ran_report);
+}
+
+test fn recursion_errors_stop_dup() {
+    let unmarked = "fn a(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return a(n - 1);\n}\nfn main() { let _ = a(3); }\n";
+    let (s1, e1, r1) = check_dup_rec(unmarked, false);
+    debug.assert(s1.is_some() && s1.unwrap() == fmt_cmd.EXIT_USER && !r1, "E1402 exits 1 and skips dup report");
+    debug.assert(test_kit.has(e1.as_slice(), "error[E1402]") && test_kit.has(e1.as_slice(), "main.a"), "E1402 rendered on stderr");
+    let (s1j, e1j, r1j) = check_dup_rec(unmarked, true);
+    debug.assert(s1j.is_some() && s1j.unwrap() == fmt_cmd.EXIT_USER && !r1j, "E1402 --json exits 1 and skips dup report");
+    debug.assert(test_kit.has(e1j.as_slice(), "\"code\":\"E1402\""), "E1402 JSON rendered on stderr");
+
+    let clo = "fn call(f: fn(u32) -> u32, n: u32) -> u32 { return f(n); }\nfn again(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return call(fn(x: u32) -> u32 { return again(x); }, n);\n}\nfn main() { let _ = again(1); }\n";
+    let (s2, e2, r2) = check_dup_rec(clo, false);
+    debug.assert(s2.is_some() && s2.unwrap() == fmt_cmd.EXIT_USER && !r2, "E1409 exits 1 and skips dup report");
+    debug.assert(test_kit.has(e2.as_slice(), "error[E1409]"), "E1409 rendered on stderr");
+
+    let marked = "rec fn fact_a(n: u64) -> u64 {\n    return if n == 0u64 then 1u64 else n *% fact_a(n -% 1u64);\n}\nrec fn leaf() -> u64 { return 1u64; }\nfn main() { let _ = fact_a(3u64) +% leaf(); }\n";
+    let (s3, e3, r3) = check_dup_rec(marked, false);
+    debug.assert(s3.is_none() && e3.len() == 0 && r3, "rec fn with lone E1411 warning runs dup report without stderr");
+
+    let partial = "struct Box<T> { x: T }\nfn f(n: u32) -> u32 {\n    if n == 0 { return 0; }\n    return f(n - 1);\n}\nfn main() { let b = Box.{ x: 1u32 }; let _ = f(b.x); }\n";
+    let (s4, e4, r4) = check_dup_rec(partial, false);
+    debug.assert(s4.is_some() && s4.unwrap() == fmt_cmd.EXIT_USAGE && !r4, "unworded cycle exits 2 and skips dup report");
+    debug.assert(test_kit.has(e4.as_slice(), "`recursion` is not implemented yet"), "recursion refusal on stderr");
 }
