@@ -39,9 +39,7 @@ impl GpuMemSpec {
     /// by `B`, `KiB`, `MiB`, `GiB`, or `TiB` (at least 64 MiB).
     pub fn parse(s: &str) -> Result<Self, ConfigError> {
         if let Some(pct_str) = s.strip_suffix('%') {
-            if pct_str.is_empty()
-                || pct_str.starts_with('0')
-                || !pct_str.bytes().all(|b| b.is_ascii_digit())
+            if pct_str.is_empty() || pct_str.starts_with('0') || !pct_str.bytes().all(|b| b.is_ascii_digit())
             {
                 return Err(ConfigError::InvalidGpuMem {
                     value: s.to_string(),
@@ -365,10 +363,7 @@ impl ClientError {
     }
 
     pub fn is_not_running_io(&self) -> bool {
-        matches!(
-            self,
-            Self::Io { kind: ErrorKind::NotFound | ErrorKind::ConnectionRefused, .. }
-        )
+        matches!(self, Self::Io { kind: ErrorKind::NotFound | ErrorKind::ConnectionRefused, .. })
     }
 }
 
@@ -890,10 +885,7 @@ impl<'a> TomlScanner<'a> {
             Some(b'\'') => self.literal_string(),
             Some(_) => {
                 let start = self.pos;
-                while matches!(
-                    self.peek(),
-                    Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')
-                ) {
+                while matches!(self.peek(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-')) {
                     self.pos += 1;
                 }
                 if self.pos == start {
@@ -1061,11 +1053,12 @@ impl<'a> TomlScanner<'a> {
                 }
                 self.advance(1);
             }
-            let text = std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| ConfigError::TomlSyntax {
-                path: self.path.to_path_buf(),
-                line: self.line,
-                message: "invalid UTF-8 in string".to_string(),
-            })?;
+            let text =
+                std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| ConfigError::TomlSyntax {
+                    path: self.path.to_path_buf(),
+                    line: self.line,
+                    message: "invalid UTF-8 in string".to_string(),
+                })?;
             self.pos += 3;
             return Ok(text.to_string());
         }
@@ -1341,7 +1334,7 @@ mod tests {
 
         for bad in [
             "", "0%", "101%", "050%", "-5%", "50 %", "512KiB", "32MiB", "0MiB", "064MiB", "1.5GiB", "24GB",
-            "24 GiB", "10_0MiB", "+64MiB", "64",
+            "24 GiB", " 64MiB", "64MiB ", "10_0MiB", "+64MiB", "64",
         ] {
             assert!(GpuMemSpec::parse(bad).is_err(), "{bad:?}");
         }
@@ -1431,7 +1424,7 @@ gpu_mem = '75%'
             esc = \"\"\"\\b\\f\\e\\u0041\\U00000042\"\"\"\n\
             cont = \"\"\"\nhello \\\n  # kept literally\n\"\"\"\n\
             [compiler]\n\
-            gpu_mem = \"\"\"\n  64\\\n  MiB\"\"\"\n";
+            gpu_mem = \"\"\"\n64\\\n  MiB\"\"\"\n";
         let cfg_ml = CompilerConfig::load_from_toml(Some(ml), None).unwrap();
         assert_eq!(cfg_ml.gpu_mem, GpuMemSpec::Bytes(64 * 1024 * 1024));
         assert!(matches!(

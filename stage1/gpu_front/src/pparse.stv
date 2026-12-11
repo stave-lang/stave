@@ -5,7 +5,7 @@
 // items via deferred `Block` units and verified statement chunks, and stitches deterministic
 // postorder AST ranges and item-level syntax diagnostics.
 import plex;
-import tables;
+import tables as tbl;
 import prims.bracket;
 import prims.col;
 import prims.perm;
@@ -54,9 +54,9 @@ pub const CASE_UNIT: u8 = 6;
 pub const CASE_RET: u8 = 7;
 pub const CASE_DYN: u8 = 8;
 
-const W: usize = tables.NTERM;
-const W_U32: u32 = tables.NTERM as% u32;
-const EOF: u32 = tables.T_EOF as u32;
+const W: usize = tbl.NTERM;
+const W_U32: u32 = tbl.NTERM as% u32;
+const EOF: u32 = tbl.T_EOF as u32;
 const NT_BIT: u32 = 0x8000;
 const NT_MASK: u32 = 0x7fff;
 const SYM_MASK: u32 = 0xffff;
@@ -208,8 +208,7 @@ fn diags_eq(a: &[SynDiag], b: &[SynDiag]) -> bool {
             || x.span_start != y.span_start
             || x.span_len != y.span_len
             || x.role_start != y.role_start
-            || x.role_len != y.role_len
-        {
+            || x.role_len != y.role_len {
             return false;
         }
     }
@@ -313,23 +312,23 @@ fn copy_bools(xs: &[bool]) -> vec.Vec<bool> {
 }
 
 pub fn tables() -> Tables {
-    let nnt = tables.NNT;
-    let nprod = tables.NPROD;
+    let nnt = tbl.NNT;
+    let nprod = tbl.NPROD;
     let mut table = vec.Vec::<i16>.with_capacity(nnt * W);
-    table.extend_from_slice(&tables.TABLE);
+    table.extend_from_slice(&tbl.TABLE);
     let mut lhs_of = vec.Vec::<u16>.with_capacity(nprod);
-    lhs_of.extend_from_slice(&tables.PROD_LHS);
+    lhs_of.extend_from_slice(&tbl.PROD_LHS);
     let mut poff = vec.Vec::<u16>.with_capacity(nprod + 1);
-    poff.extend_from_slice(&tables.PROD_OFF);
-    let mut prhs = vec.Vec::<u16>.with_capacity(tables.NRHS);
-    prhs.extend_from_slice(&tables.PROD_RHS);
+    poff.extend_from_slice(&tbl.PROD_OFF);
+    let mut prhs = vec.Vec::<u16>.with_capacity(tbl.NRHS);
+    prhs.extend_from_slice(&tbl.PROD_RHS);
     let mut origin = vec.Vec::<u16>.with_capacity(nnt);
-    origin.extend_from_slice(&tables.NT_ORIGIN);
-    let mut rhs = vec.Vec::<u32>.with_capacity(tables.NRHS);
+    origin.extend_from_slice(&tbl.NT_ORIGIN);
+    let mut rhs = vec.Vec::<u32>.with_capacity(tbl.NRHS);
     let mut off = vec.Vec::<u32>.with_capacity(nprod + 1);
     let mut cast_seed = vec.Vec::<u32>.with_capacity(nprod);
-    let cast = tables.KIND_CAST as u16;
-    let ty = NT_BIT | (tables.KIND_TYPE as u32);
+    let cast = tbl.KIND_CAST as u16;
+    let ty = NT_BIT | (tbl.KIND_TYPE as u32);
     for p in 0..nprod {
         off.push(rhs.len() as% u32);
         let lhs = lhs_of.as_slice()[p] as u32;
@@ -368,9 +367,9 @@ pub fn tables() -> Tables {
         if !changed { break; }
     }
     let mut sfirst = vec.Vec::<i16>.with_capacity(W);
-    sfirst.extend_from_slice(&tables.SPLIT_FIRST);
+    sfirst.extend_from_slice(&tbl.SPLIT_FIRST);
     let mut srest = vec.Vec::<i16>.with_capacity(W);
-    srest.extend_from_slice(&tables.SPLIT_REST);
+    srest.extend_from_slice(&tbl.SPLIT_REST);
     let mut split_first = vec.Vec::<u32>.with_capacity(W);
     let mut split_rest = vec.Vec::<u32>.with_capacity(W);
     for c in 0..W {
@@ -384,8 +383,8 @@ pub fn tables() -> Tables {
             split_rest.push(NONE16);
         }
     }
-    let block_nt = tables.KIND_BLOCK as u32;
-    let bp = table.as_slice()[(block_nt as usize) * W + (tables.T_L_BRACE as usize)] as usize;
+    let block_nt = tbl.KIND_BLOCK as u32;
+    let bp = table.as_slice()[(block_nt as usize) * W + (tbl.T_L_BRACE as usize)] as% usize;
     let block_star = rhs.as_slice()[(off.as_slice()[bp] as usize) + 1] & NT_MASK;
 
     let mut t = Tables.{
@@ -393,8 +392,8 @@ pub fn tables() -> Tables {
         origin: origin,
         rhs: rhs,
         off: off,
-        named: copy_bools(&tables.NT_NAMED),
-        pass: copy_bools(&tables.NT_PASS),
+        named: copy_bools(&tbl.NT_NAMED),
+        pass: copy_bools(&tbl.NT_PASS),
         nullable: nullable,
         cast_seed: cast_seed,
         split_first: split_first,
@@ -453,22 +452,22 @@ pub fn tables() -> Tables {
 }
 
 fn is_opener(k: u16) -> bool {
-    return k == (tables.T_L_PAREN as u16) || k == (tables.T_L_BRACKET as u16) || k == (tables.T_L_BRACE as u16) || k == (tables.T_DOT_L_BRACE as u16);
+    return k == (tbl.T_L_PAREN as u16) || k == (tbl.T_L_BRACKET as u16) || k == (tbl.T_L_BRACE as u16) || k == (tbl.T_DOT_L_BRACE as u16);
 }
 
 fn is_closer(k: u16) -> bool {
-    return k == (tables.T_R_PAREN as u16) || k == (tables.T_R_BRACKET as u16) || k == (tables.T_R_BRACE as u16);
+    return k == (tbl.T_R_PAREN as u16) || k == (tbl.T_R_BRACKET as u16) || k == (tbl.T_R_BRACE as u16);
 }
 
 fn closer_of(k: u16) -> u16 {
-    if k == (tables.T_L_PAREN as u16) { return tables.T_R_PAREN as u16; }
-    if k == (tables.T_L_BRACKET as u16) { return tables.T_R_BRACKET as u16; }
-    if k == (tables.T_L_BRACE as u16) || k == (tables.T_DOT_L_BRACE as u16) { return tables.T_R_BRACE as u16; }
+    if k == (tbl.T_L_PAREN as u16) { return tbl.T_R_PAREN as u16; }
+    if k == (tbl.T_L_BRACKET as u16) { return tbl.T_R_BRACKET as u16; }
+    if k == (tbl.T_L_BRACE as u16) || k == (tbl.T_DOT_L_BRACE as u16) { return tbl.T_R_BRACE as u16; }
     return 0;
 }
 
 fn opener_len(k: u16) -> u32 {
-    return if k == (tables.T_DOT_L_BRACE as u16) then 2 else 1;
+    return if k == (tbl.T_DOT_L_BRACE as u16) then 2 else 1;
 }
 
 // Computes nesting depths and matching partner indices via `prims.bracket`.
@@ -585,43 +584,43 @@ fn check_file_brackets(tok_kind: &[u16], tok_start: &[u32], depth: &[i32], mate:
 }
 
 fn is_item_kw(k: u16) -> bool {
-    return k == (tables.T_KW_IMPORT as u16)
-        || k == (tables.T_KW_PUB as u16)
-        || k == (tables.T_KW_TEST as u16)
-        || k == (tables.T_KW_UNSAFE as u16)
-        || k == (tables.T_KW_REC as u16)
-        || k == (tables.T_KW_FN as u16)
-        || k == (tables.T_KW_STRUCT as u16)
-        || k == (tables.T_KW_ENUM as u16)
-        || k == (tables.T_KW_VIEW as u16)
-        || k == (tables.T_KW_TRAIT as u16)
-        || k == (tables.T_KW_IMPL as u16)
-        || k == (tables.T_KW_CONST as u16)
-        || k == (tables.T_KW_STATIC as u16)
-        || k == (tables.T_KW_DISPATCH as u16)
-        || k == (tables.T_KW_EXTERN as u16)
-        || k == (tables.T_KW_TYPE as u16)
-        || k == (tables.T_KW_ALLOCATOR as u16)
-        || k == (tables.T_KW_KERNEL as u16);
+    return k == (tbl.T_KW_IMPORT as u16)
+        || k == (tbl.T_KW_PUB as u16)
+        || k == (tbl.T_KW_TEST as u16)
+        || k == (tbl.T_KW_UNSAFE as u16)
+        || k == (tbl.T_KW_REC as u16)
+        || k == (tbl.T_KW_FN as u16)
+        || k == (tbl.T_KW_STRUCT as u16)
+        || k == (tbl.T_KW_ENUM as u16)
+        || k == (tbl.T_KW_VIEW as u16)
+        || k == (tbl.T_KW_TRAIT as u16)
+        || k == (tbl.T_KW_IMPL as u16)
+        || k == (tbl.T_KW_CONST as u16)
+        || k == (tbl.T_KW_STATIC as u16)
+        || k == (tbl.T_KW_DISPATCH as u16)
+        || k == (tbl.T_KW_EXTERN as u16)
+        || k == (tbl.T_KW_TYPE as u16)
+        || k == (tbl.T_KW_ALLOCATOR as u16)
+        || k == (tbl.T_KW_KERNEL as u16);
 }
 
 fn is_stmt_kw_or_ident(k: u16) -> bool {
-    return k == (tables.T_IDENT as u16)
-        || k == (tables.T_KW_LET as u16)
-        || k == (tables.T_KW_IF as u16)
-        || k == (tables.T_KW_WHILE as u16)
-        || k == (tables.T_KW_LOOP as u16)
-        || k == (tables.T_KW_FOR as u16)
-        || k == (tables.T_KW_MATCH as u16)
-        || k == (tables.T_KW_RETURN as u16)
-        || k == (tables.T_KW_BREAK as u16)
-        || k == (tables.T_KW_CONTINUE as u16)
-        || k == (tables.T_KW_UNSAFE as u16)
-        || k == (tables.T_KW_STRICT as u16)
-        || k == (tables.T_KW_EMULATE as u16)
-        || k == (tables.T_KW_SCOPE as u16)
-        || k == (tables.T_KW_SPAWN as u16)
-        || k == (tables.T_KW_FN as u16);
+    return k == (tbl.T_IDENT as u16)
+        || k == (tbl.T_KW_LET as u16)
+        || k == (tbl.T_KW_IF as u16)
+        || k == (tbl.T_KW_WHILE as u16)
+        || k == (tbl.T_KW_LOOP as u16)
+        || k == (tbl.T_KW_FOR as u16)
+        || k == (tbl.T_KW_MATCH as u16)
+        || k == (tbl.T_KW_RETURN as u16)
+        || k == (tbl.T_KW_BREAK as u16)
+        || k == (tbl.T_KW_CONTINUE as u16)
+        || k == (tbl.T_KW_UNSAFE as u16)
+        || k == (tbl.T_KW_STRICT as u16)
+        || k == (tbl.T_KW_EMULATE as u16)
+        || k == (tbl.T_KW_SCOPE as u16)
+        || k == (tbl.T_KW_SPAWN as u16)
+        || k == (tbl.T_KW_FN as u16);
 }
 
 struct Cands {
@@ -636,7 +635,7 @@ fn build_cands(tok_kind: &[u16], depth: &[i32], eof: usize) -> Cands {
     let mut flags = col.filled(eof, false);
     thread.par_for_mut(flags.as_mut_slice(), fn(i: usize, dst: &mut bool) {
         let k = tok_kind[i];
-        *dst = k == (tables.T_SEMI as u16) || (k == (tables.T_R_BRACE as u16) && i + 1 < eof && is_stmt_kw_or_ident(tok_kind[i + 1]));
+        *dst = k == (tbl.T_SEMI as u16) || (k == (tbl.T_R_BRACE as u16) && i + 1 < eof && is_stmt_kw_or_ident(tok_kind[i + 1]));
     });
     let cpos = select.indices(flags.as_slice());
     let nc = cpos.len();
@@ -757,7 +756,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
     let mpush_off = t.mpush_off.as_slice();
     let mpush = t.mpush.as_slice();
     let mterm = t.mterm.as_slice();
-    let generic_args = tables.KIND_GENERIC_ARGS as usize;
+    let generic_args = tbl.KIND_GENERIC_ARGS as usize;
 
     let mut stack = col.filled(64, 0u32);
     let mut open = col.filled(64, 0u32);
@@ -814,7 +813,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
         }
         if sym & NT_BIT != 0 {
             let nt = (sym & NT_MASK) as usize;
-            if allow_split && nt == (t.block_nt as usize) && !first_nt && e & (F_CAST | F_D2) == 0 && cur == (tables.T_L_BRACE as u32) && shift == 0 && i < end && mate[i] != NONE && (mate[i] as usize) < end {
+            if allow_split && nt == (t.block_nt as usize) && !first_nt && e & (F_CAST | F_D2) == 0 && cur == (tbl.T_L_BRACE as u32) && shift == 0 && i < end && mate[i] != NONE && (mate[i] as usize) < end {
                 let block_end = (mate[i] as usize) + 1;
                 let child_slot = out.child_tasks.len() as% u32;
                 out.child_tasks.push(TaskSpec.{
@@ -996,13 +995,13 @@ fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &C
     }
 
     if task.kind == TK_ITEM_IMPORT {
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, tables.KIND_IMPORT as u32, EOF, EOF, task.allow_split, false, task.item, out);
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, tbl.KIND_IMPORT as u32, EOF, EOF, task.allow_split, false, task.item, out);
     } else if task.kind == TK_ITEM {
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, tables.KIND_ITEM as u32, EOF, EOF, task.allow_split, false, task.item, out);
+        out.ok = run_pda(t, tok_kind, mate, lo, hi, tbl.KIND_ITEM as u32, EOF, EOF, task.allow_split, false, task.item, out);
     } else if task.kind == TK_BLOCK {
         out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_nt, EOF, EOF, task.allow_split, true, task.item, out);
     } else {
-        let rb = tables.T_R_BRACE as u32;
+        let rb = tbl.T_R_BRACE as u32;
         out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_star, rb, rb, task.allow_split, false, task.item, out);
     }
 }
@@ -1010,7 +1009,7 @@ fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &C
 fn empty_obligation(kinds: &[u16], starts: &[u32], ends: &[u32], lo: usize, hi: usize) -> u32 {
     if hi < lo + 3 { return NONE; }
     for i in lo..hi - 2 {
-        if kinds[i] == (tables.T_KW_UNSAFE as u16) && kinds[i + 1] == (tables.T_L_PAREN as u16) && kinds[i + 2] == (tables.T_STR_LIT as u16) {
+        if kinds[i] == (tbl.T_KW_UNSAFE as u16) && kinds[i + 1] == (tbl.T_L_PAREN as u16) && kinds[i + 2] == (tbl.T_STR_LIT as u16) {
             if ends[i + 2] - starts[i + 2] == 2 { return i as% u32; }
         }
     }
@@ -1021,14 +1020,14 @@ fn ret_fn_clause(kinds: &[u16], nk: &[u8], ntok: &[u32], nsize: &[u32], lo: usiz
     let mut best = (NONE, NONE, NONE);
     for n in 0..nk.len() {
         let ft = ntok[n] as usize;
-        if nk[n] != tables.KIND_TYPE_BASE || ft >= hi || kinds[ft] != (tables.T_KW_FN as u16) { continue; }
+        if nk[n] != tbl.KIND_TYPE_BASE || ft >= hi || kinds[ft] != (tbl.T_KW_FN as u16) { continue; }
         let mut first = NONE;
         let mut last = NONE;
         let low = n - (nsize[n] as usize);
         let mut c = n;
         while c > low {
             c = c - 1;
-            if nk[c] == tables.KIND_NEEDS || nk[c] == tables.KIND_WITHOUT {
+            if nk[c] == tbl.KIND_NEEDS || nk[c] == tbl.KIND_WITHOUT {
                 first = ntok[c];
                 if last == NONE { last = first; }
             }
@@ -1040,15 +1039,15 @@ fn ret_fn_clause(kinds: &[u16], nk: &[u8], ntok: &[u32], nsize: &[u32], lo: usiz
         while j > lo {
             j = j - 1;
             let k = kinds[j];
-            if k == (tables.T_MINUS_GT as u16) {
+            if k == (tbl.T_MINUS_GT as u16) {
                 arrow = true;
                 break;
             }
-            if k != (tables.T_AMP as u16) && k != (tables.T_AMP_AMP as u16) && k != (tables.T_KW_MUT as u16) && k != (tables.T_KW_CONST as u16) && k != (tables.T_STAR as u16) { break; }
+            if k != (tbl.T_AMP as u16) && k != (tbl.T_AMP_AMP as u16) && k != (tbl.T_KW_MUT as u16) && k != (tbl.T_KW_CONST as u16) && k != (tbl.T_STAR as u16) { break; }
         }
         if !arrow { continue; }
         let mut r = last as usize;
-        while r < hi && kinds[r] != (tables.T_R_PAREN as u16) { r = r + 1; }
+        while r < hi && kinds[r] != (tbl.T_R_PAREN as u16) { r = r + 1; }
         if r < hi { best = (first, ft as% u32, r as% u32); }
     }
     return best;
@@ -1139,7 +1138,7 @@ fn stitch_item(all_specs: &[TaskSpec], all_outs: &[TaskOut], child_base: &[u32],
                 cur = cur + (total_nodes[ct] as usize);
             }
             let b_idx = base + (total_nodes[tid] as usize) - 1;
-            ok_s[b_idx] = tables.KIND_BLOCK;
+            ok_s[b_idx] = tbl.KIND_BLOCK;
             ot_s[b_idx] = all_specs[tid].tok_lo;
             oe_s[b_idx] = all_specs[tid].tok_hi;
             os_s[b_idx] = total_nodes[tid] - 1;
@@ -1193,7 +1192,7 @@ fn stitch_item(all_specs: &[TaskSpec], all_outs: &[TaskOut], child_base: &[u32],
 fn tok_word(src: &[u8], kinds: &[u16], starts: &[u32], ends: &[u32], lo: i64, hi: i64, j: i64, w: &str) -> bool {
     if j < lo || j >= hi { return false; }
     let ju = j as% usize;
-    if kinds[ju] != (tables.T_IDENT as u16) { return false; }
+    if kinds[ju] != (tbl.T_IDENT as u16) { return false; }
     let s = starts[ju] as usize;
     let e = ends[ju] as usize;
     let wb = mem.str_bytes(w);
@@ -1219,36 +1218,36 @@ fn origin_of(t: &Tables, nt: u32) -> u32 {
 }
 
 fn is_cmp(k: u16) -> bool {
-    return k == (tables.T_EQ_EQ as u16)
-        || k == (tables.T_BANG_EQ as u16)
-        || k == (tables.T_LT as u16)
-        || k == (tables.T_LT_EQ as u16)
-        || k == (tables.T_GT as u16)
-        || k == (tables.T_GT_EQ as u16);
+    return k == (tbl.T_EQ_EQ as u16)
+        || k == (tbl.T_BANG_EQ as u16)
+        || k == (tbl.T_LT as u16)
+        || k == (tbl.T_LT_EQ as u16)
+        || k == (tbl.T_GT as u16)
+        || k == (tbl.T_GT_EQ as u16);
 }
 
 fn is_param_rule(k: u32) -> bool {
-    return k == (tables.KIND_PARAM as u32)
-        || k == (tables.KIND_PARAMS as u32)
-        || k == (tables.KIND_X_PARAMS as u32)
-        || k == (tables.KIND_FN_DECL as u32)
-        || k == (tables.KIND_TRAIT_FN as u32)
-        || k == (tables.KIND_KERNEL_DECL as u32)
-        || k == (tables.KIND_DISPATCH_DECL as u32)
-        || k == (tables.KIND_EXTERN_ITEM as u32)
-        || k == (tables.KIND_EXTERN_FN as u32);
+    return k == (tbl.KIND_PARAM as u32)
+        || k == (tbl.KIND_PARAMS as u32)
+        || k == (tbl.KIND_X_PARAMS as u32)
+        || k == (tbl.KIND_FN_DECL as u32)
+        || k == (tbl.KIND_TRAIT_FN as u32)
+        || k == (tbl.KIND_KERNEL_DECL as u32)
+        || k == (tbl.KIND_DISPATCH_DECL as u32)
+        || k == (tbl.KIND_EXTERN_ITEM as u32)
+        || k == (tbl.KIND_EXTERN_FN as u32);
 }
 
 fn brace_of(kinds: &[u16], lo: i64, hi: i64, li: i64, la: u16) -> i64 {
-    let ident_before = tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_IDENT as u16);
-    if la == (tables.T_L_BRACE as u16) && ident_before {
+    let ident_before = tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_IDENT as u16);
+    if la == (tbl.T_L_BRACE as u16) && ident_before {
         let n1 = tok_kind_at(kinds, lo, hi, li + 1);
         let n2 = tok_kind_at(kinds, lo, hi, li + 2);
-        if n1 == (tables.T_R_BRACE as u16) || (n1 == (tables.T_IDENT as u16) && (n2 == (tables.T_COLON as u16) || n2 == (tables.T_COMMA as u16) || n2 == (tables.T_R_BRACE as u16))) {
+        if n1 == (tbl.T_R_BRACE as u16) || (n1 == (tbl.T_IDENT as u16) && (n2 == (tbl.T_COLON as u16) || n2 == (tbl.T_COMMA as u16) || n2 == (tbl.T_R_BRACE as u16))) {
             return li;
         }
     }
-    if la == (tables.T_COLON as u16) && ident_before && tok_kind_at(kinds, lo, hi, li - 2) == (tables.T_L_BRACE as u16) && tok_kind_at(kinds, lo, hi, li - 3) == (tables.T_IDENT as u16) {
+    if la == (tbl.T_COLON as u16) && ident_before && tok_kind_at(kinds, lo, hi, li - 2) == (tbl.T_L_BRACE as u16) && tok_kind_at(kinds, lo, hi, li - 3) == (tbl.T_IDENT as u16) {
         return li - 2;
     }
     return -1;
@@ -1259,7 +1258,7 @@ fn in_header(kinds: &[u16], lo: i64, li: i64) -> bool {
     let mut j = lo;
     while j < li {
         let k = kinds[j as% usize];
-        if k == (tables.T_L_BRACE as u16) && d == 0 { return false; }
+        if k == (tbl.T_L_BRACE as u16) && d == 0 { return false; }
         if is_opener(k) {
             d = d + 1;
         } else if is_closer(k) {
@@ -1285,10 +1284,10 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
     let mut at = li;
     let mut shift = f.shift;
 
-    if (top_term == (tables.T_L_PAREN as u16) || top_term == (tables.T_STR_LIT as u16)) && f.open_kind == (tables.KIND_UNSAFE as u32) {
+    if (top_term == (tbl.T_L_PAREN as u16) || top_term == (tbl.T_STR_LIT as u16)) && f.open_kind == (tbl.KIND_UNSAFE as u32) {
         let mut k: i64 = 3;
         while k >= 1 {
-            if tok_kind_at(kinds, lo, hi, li - k) == (tables.T_KW_UNSAFE as u16) { at = li - k; }
+            if tok_kind_at(kinds, lo, hi, li - k) == (tbl.T_KW_UNSAFE as u16) { at = li - k; }
             k = k - 1;
         }
         code = 13;
@@ -1307,28 +1306,28 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
                 matched = true;
             }
         }
-        if !matched && !is_term && is_cmp(la) && top_origin == (tables.KIND_AND_EXPR as u32) {
+        if !matched && !is_term && is_cmp(la) && top_origin == (tbl.KIND_AND_EXPR as u32) {
             code = 12;
             matched = true;
         }
         if !matched && f.shift == 0 {
-            if la == (tables.T_KW_LET as u16) {
-                if tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_KW_IF as u16) {
+            if la == (tbl.T_KW_LET as u16) {
+                if tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_KW_IF as u16) {
                     code = 19;
                     at = li - 1;
                     matched = true;
-                } else if tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_KW_WHILE as u16) {
+                } else if tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_KW_WHILE as u16) {
                     code = 19;
                     case_id = CASE_WHILE;
                     at = li - 1;
                     matched = true;
                 }
             }
-            if !matched && la == (tables.T_KW_ELSE as u16) && top_term == (tables.T_SEMI as u16) && term_origin == (tables.KIND_STMT as u32) && tok_kind_at(kinds, lo, hi, open_tok) == (tables.T_KW_LET as u16) {
+            if !matched && la == (tbl.T_KW_ELSE as u16) && top_term == (tbl.T_SEMI as u16) && term_origin == (tbl.KIND_STMT as u32) && tok_kind_at(kinds, lo, hi, open_tok) == (tbl.T_KW_LET as u16) {
                 code = 20;
                 matched = true;
             }
-            if !matched && la == (tables.T_R_BRACE as u16) && top_origin == (tables.KIND_EXPR_STMT as u32) && f.open_tok != NONE {
+            if !matched && la == (tbl.T_R_BRACE as u16) && top_origin == (tbl.KIND_EXPR_STMT as u32) && f.open_tok != NONE {
                 code = 21;
                 at = open_tok;
                 matched = true;
@@ -1337,38 +1336,38 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
                 code = 22;
                 matched = true;
             }
-            if !matched && tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_COLON_COLON as u16) && la != (tables.T_LT as u16) {
+            if !matched && tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_COLON_COLON as u16) && la != (tbl.T_LT as u16) {
                 code = 23;
                 at = li - 1;
                 matched = true;
             }
-            if !matched && la == (tables.T_COLON_COLON as u16) && tok_kind_at(kinds, lo, hi, li + 1) != (tables.T_LT as u16) {
+            if !matched && la == (tbl.T_COLON_COLON as u16) && tok_kind_at(kinds, lo, hi, li + 1) != (tbl.T_LT as u16) {
                 code = 23;
                 matched = true;
             }
-            if !matched && la == (tables.T_KW_MUT as u16) && (tok_kind_at(kinds, lo, hi, li + 1) == (tables.T_IDENT as u16) || tok_kind_at(kinds, lo, hi, li + 1) == (tables.T_KW_SELF as u16)) {
-                let closure = top_origin == (tables.KIND_PRIMARY as u32) && tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_L_PAREN as u16) && tok_kind_at(kinds, lo, hi, li - 2) == (tables.T_KW_FN as u16);
+            if !matched && la == (tbl.T_KW_MUT as u16) && (tok_kind_at(kinds, lo, hi, li + 1) == (tbl.T_IDENT as u16) || tok_kind_at(kinds, lo, hi, li + 1) == (tbl.T_KW_SELF as u16)) {
+                let closure = top_origin == (tbl.KIND_PRIMARY as u32) && tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_L_PAREN as u16) && tok_kind_at(kinds, lo, hi, li - 2) == (tbl.T_KW_FN as u16);
                 if closure || is_param_rule(top_origin) {
                     code = 25;
                     matched = true;
                 }
             }
-            if !matched && (la == (tables.T_L_PAREN as u16) || la == (tables.T_SEMI as u16)) && tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_IDENT as u16) && tok_kind_at(kinds, lo, hi, li - 2) == (tables.T_KW_STRUCT as u16) && top_origin == (tables.KIND_ADT_DECL as u32) {
+            if !matched && (la == (tbl.T_L_PAREN as u16) || la == (tbl.T_SEMI as u16)) && tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_IDENT as u16) && tok_kind_at(kinds, lo, hi, li - 2) == (tbl.T_KW_STRUCT as u16) && top_origin == (tbl.KIND_ADT_DECL as u32) {
                 code = 26;
-                if la == (tables.T_SEMI as u16) { case_id = CASE_UNIT; }
+                if la == (tbl.T_SEMI as u16) { case_id = CASE_UNIT; }
                 matched = true;
             }
-            let in_type = top_origin == (tables.KIND_TYPE as u32) || top_origin == (tables.KIND_TYPE_BASE as u32);
-            if !matched && la == (tables.T_BANG as u16) && (in_type || top_origin == (tables.KIND_RET_CLAUSE as u32)) {
+            let in_type = top_origin == (tbl.KIND_TYPE as u32) || top_origin == (tbl.KIND_TYPE_BASE as u32);
+            if !matched && la == (tbl.T_BANG as u16) && (in_type || top_origin == (tbl.KIND_RET_CLAUSE as u32)) {
                 code = 27;
-                if tok_kind_at(kinds, lo, hi, li - 1) == (tables.T_MINUS_GT as u16) { case_id = CASE_RET; }
+                if tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_MINUS_GT as u16) { case_id = CASE_RET; }
                 matched = true;
             }
-            if !matched && la == (tables.T_KW_IMPL as u16) && in_type {
+            if !matched && la == (tbl.T_KW_IMPL as u16) && in_type {
                 code = 28;
                 matched = true;
             }
-            if !matched && la == (tables.T_IDENT as u16) && tok_word(src, kinds, starts, ends, lo, hi, li - 1, "dyn") {
+            if !matched && la == (tbl.T_IDENT as u16) && tok_word(src, kinds, starts, ends, lo, hi, li - 1, "dyn") {
                 code = 28;
                 case_id = CASE_DYN;
                 at = li - 1;
@@ -1447,7 +1446,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
     if eof > 0 {
         let ds = depth.as_slice();
         thread.par_for_mut(is_start.as_mut_slice(), fn(i: usize, dst: &mut bool) {
-            let prev_ends = i == 0 || tok_kind[i - 1] == (tables.T_SEMI as u16) || tok_kind[i - 1] == (tables.T_R_BRACE as u16);
+            let prev_ends = i == 0 || tok_kind[i - 1] == (tbl.T_SEMI as u16) || tok_kind[i - 1] == (tbl.T_R_BRACE as u16);
             *dst = ds[i] == 0 && is_item_kw(tok_kind[i]) && prev_ends;
         });
     }
@@ -1457,7 +1456,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
     let first = if ns == 0 then eof else (sl[0] as usize);
     let mut first_other = eof;
     for k in 0..ns {
-        if tok_kind[sl[k] as usize] != (tables.T_KW_IMPORT as u16) {
+        if tok_kind[sl[k] as usize] != (tbl.T_KW_IMPORT as u16) {
             first_other = sl[k] as usize;
             break;
         }
@@ -1474,7 +1473,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
     for k in 0..ns {
         let s = sl[k] as usize;
         let e = if k + 1 < ns then (sl[k + 1] as usize) else eof;
-        let kd = if tok_kind[s] != (tables.T_KW_IMPORT as u16) then ITEM_ITEM else if s > first_other then ITEM_LATE_IMPORT else ITEM_IMPORT;
+        let kd = if tok_kind[s] != (tbl.T_KW_IMPORT as u16) then ITEM_ITEM else if s > first_other then ITEM_LATE_IMPORT else ITEM_IMPORT;
         item_kind.push(kd);
         item_tok_lo.push(s as% u32);
         item_tok_hi.push(e as% u32);
@@ -1520,7 +1519,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         if kd == ITEM_PRE || kd == ITEM_LATE_IMPORT {
             let mut f = no_fail();
             f.tok = lo as% u32;
-            f.expected = NT_BIT | (tables.KIND_FILE as u32);
+            f.expected = NT_BIT | (tbl.KIND_FILE as u32);
             f.la_kind = tok_kind[lo] as u32;
             item_status.as_mut_slice()[r] = if kd == ITEM_PRE then DROP_PRE_ITEM else DROP_LATE_IMPORT;
             item_fail.as_mut_slice()[r] = f;

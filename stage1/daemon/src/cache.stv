@@ -610,7 +610,8 @@ impl DeclCache {
         }
 
         // Expand removed/changed signatures in the old graph, mapping survivors in O(K log N).
-        let old_closure = dirty_closure(old_n, &self.csr, old_sig_seeds.as_slice(), &[])?;
+        let empty_u32: [u32; 0] = [];
+        let old_closure = dirty_closure(old_n, &self.csr, old_sig_seeds.as_slice(), &empty_u32)?;
         for k in 0..old_closure.dirty_ids.len() {
             let oi = old_closure.dirty_ids.as_slice()[k] as usize;
             let od = self.decls.get_ref(oi);

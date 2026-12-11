@@ -480,7 +480,9 @@ test fn ptypeck_determinism_across_chunk_splits() {
         let lit = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_base + 3);
         let sum = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_ADD, 0, 0, &[lref, lit], f, off_base + 2);
         let cnd = bd.push_node(ptypeck.NK_BOOL_LIT, 0, 0, 0, &[0u32; 0], f, off_base + 4);
-        let alt = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, sig_id, 0, &[lref, lit], f, off_base + 5);
+        let lref2 = bd.push_node(ptypeck.NK_LOCAL, 0, prev_slot, 0, &[0u32; 0], f, off_base + 5);
+        let lit2 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_base + 5);
+        let alt = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, sig_id, 0, &[lref2, lit2], f, off_base + 5);
         let sel = bd.push_node(ptypeck.NK_IF, 0, 0, 0, &[cnd, sum, alt], f, off_base + 6);
         let st_v = bd.push_node(ptypeck.NK_FLOAT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_base + 8);
         let st_n = bd.push_node(ptypeck.NK_STRUCT_LIT, 0, st_id, 0, &[sel, st_v], f, off_base + 7);

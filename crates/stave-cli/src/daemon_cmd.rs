@@ -194,9 +194,8 @@ pub fn parse_daemon_args(args: &[String]) -> Result<DaemonParsed, DaemonUsageErr
         if value.is_empty() {
             return usage_err("--compiler needs a non-empty value");
         }
-        let parsed = CompilerMode::parse(&value).ok_or_else(|| {
-            DaemonUsageError(format!("--compiler takes auto, cpu, or gpu, not `{value}`"))
-        })?;
+        let parsed = CompilerMode::parse(&value)
+            .ok_or_else(|| DaemonUsageError(format!("--compiler takes auto, cpu, or gpu, not `{value}`")))?;
         if compiler.is_some() {
             return usage_err("--compiler given twice");
         }
@@ -747,8 +746,17 @@ log: /run/user/1000/stave/stage1-3f2a9c0d17e4b852.log
         assert_eq!(
             args,
             [
-                "__stage1-daemon", "--image", "/opt/stage1.img", "--gpu-mem", "24GiB", "--idle-exit", "10m",
-                "--build-id", "3f2a9c0d17e4b852", "--socket", "/tmp/s.sock",
+                "__stage1-daemon",
+                "--image",
+                "/opt/stage1.img",
+                "--gpu-mem",
+                "24GiB",
+                "--idle-exit",
+                "10m",
+                "--build-id",
+                "3f2a9c0d17e4b852",
+                "--socket",
+                "/tmp/s.sock",
             ]
         );
         let envs: Vec<_> = cmd

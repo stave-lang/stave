@@ -194,8 +194,13 @@ pub enum TargetKind {
 
 impl TargetKind {
     pub const ALL: [Self; 7] = [
-        Self::X86_64LinuxV2, Self::X86_64LinuxV3, Self::X86_64LinuxV4, Self::Aarch64Linux,
-        Self::Aarch64LinuxSve, Self::Aarch64LinuxSve2, Self::GpuSm86,
+        Self::X86_64LinuxV2,
+        Self::X86_64LinuxV3,
+        Self::X86_64LinuxV4,
+        Self::Aarch64Linux,
+        Self::Aarch64LinuxSve,
+        Self::Aarch64LinuxSve2,
+        Self::GpuSm86,
     ];
 
     pub fn parse(s: &str) -> Option<Self> {
@@ -1479,7 +1484,8 @@ impl<'a> CborDecoder<'a> {
 
     fn read_len(&mut self, addtl: u8, what: &'static str, max: usize) -> Result<usize, ProtoError> {
         let raw = self.read_arg(addtl)?;
-        let len = usize::try_from(raw).map_err(|_| ProtoError::CountTooLarge { what, count: max + 1, max })?;
+        let len =
+            usize::try_from(raw).map_err(|_| ProtoError::CountTooLarge { what, count: max + 1, max })?;
         if len > max {
             return Err(ProtoError::CountTooLarge { what, count: len, max });
         }
@@ -1869,8 +1875,7 @@ mod tests {
 
     #[test]
     fn compiler_mode_and_target_kind_conversions() {
-        for (s, m) in [("auto", CompilerMode::Auto), ("cpu", CompilerMode::Cpu), ("gpu", CompilerMode::Gpu)]
-        {
+        for (s, m) in [("auto", CompilerMode::Auto), ("cpu", CompilerMode::Cpu), ("gpu", CompilerMode::Gpu)] {
             assert_eq!(CompilerMode::parse(s), Some(m));
             assert_eq!(m.as_str(), s);
             let choice: CompilerChoice = m.into();

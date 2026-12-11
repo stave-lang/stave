@@ -223,19 +223,19 @@ test fn empty_and_singletons() {
 }
 
 test fn self_loops_and_mutual_cycles() {
-    let edges = [(0u32, 1), (1, 0), (1, 2), (2, 2), (2, 3), (3, 4), (4, 3), (1, 2)];
+    let edges: [(u32, u32); 8] = [(0, 1), (1, 0), (1, 2), (2, 2), (2, 3), (3, 4), (4, 3), (1, 2)];
     let (lo, to) = graph_from_edges(5, &edges);
     check_dag(5, lo.as_slice(), to.as_slice(), "cycles and dup edge");
 }
 
 test fn complex_diamonds() {
-    let edges = [(0u32, 1), (0, 2), (1, 3), (2, 3), (3, 4), (4, 5), (5, 3), (5, 6), (2, 6), (6, 7)];
+    let edges: [(u32, u32); 10] = [(0, 1), (0, 2), (1, 3), (2, 3), (3, 4), (4, 5), (5, 3), (5, 6), (2, 6), (6, 7)];
     let (lo, to) = graph_from_edges(8, &edges);
     check_dag(8, lo.as_slice(), to.as_slice(), "diamond into cycle into sink");
 }
 
 test fn disconnected_components() {
-    let edges = [(1u32, 2), (2, 1), (4, 5), (5, 6), (6, 4), (7, 8)];
+    let edges: [(u32, u32); 6] = [(1, 2), (2, 1), (4, 5), (5, 6), (6, 4), (7, 8)];
     let (lo, to) = graph_from_edges(9, &edges);
     check_dag(9, lo.as_slice(), to.as_slice(), "disconnected cycles and chain");
 }

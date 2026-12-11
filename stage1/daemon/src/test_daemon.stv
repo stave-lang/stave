@@ -343,7 +343,7 @@ test fn wire_codec_cbor_fail_and_panic_prefix() {
 }
 
 test fn wire_codec_rejects_corrupt_truncated_oversized_and_forged() {
-    assert_frame_err(&[], protocol.ERR_UNEXPECTED_EOF, "empty buffer");
+    assert_frame_err(&[0u8; 0], protocol.ERR_UNEXPECTED_EOF, "empty buffer");
     assert_frame_err(&[1u8, 2], protocol.ERR_UNEXPECTED_EOF, "partial length");
     assert_frame_err(&[0u8, 0, 0, 0], protocol.ERR_EMPTY_FRAME, "zero frame len");
 
@@ -606,7 +606,8 @@ test fn incremental_file_cache_invalidation_and_eviction() {
     let mut dup_decls = vec.Vec::<cache.DeclRecord>.new();
     dup_decls.push(make_decl(0, 0, "same", "sig", "b1"));
     dup_decls.push(make_decl(1, 0, "same", "sig", "b2"));
-    match dc.update(dup_decls.as_slice(), &[]) {
+    let empty_edges: [cache.DepEdge; 0] = [];
+    match dc.update(dup_decls.as_slice(), &empty_edges) {
         Result.Ok(_) => { debug.assert(false, "duplicate decl rejected"); }
         Result.Err(e) => { debug.assert(e.kind == cache.ERR_DUPLICATE_DECL && dc.decl_count() == 4, "atomic decl rejection"); }
     }
@@ -790,7 +791,8 @@ test fn session_state_machine_timings_and_idle_exit() {
     // Incremental decl update + check request.
     let mut decls = vec.Vec::<cache.DeclRecord>.new();
     decls.push(make_decl(0, 0, "main", "fn main() -> i32", "return 0;"));
-    let cl = s.apply_decl_update("/proj/one", protocol.TargetKind.X86_64LinuxV2, true, decls.as_slice(), &[]).unwrap();
+    let empty_edges: [cache.DepEdge; 0] = [];
+    let cl = s.apply_decl_update("/proj/one", protocol.TargetKind.X86_64LinuxV2, true, decls.as_slice(), &empty_edges).unwrap();
     debug.assert(cl.dirty_ids.len() == 1 && s.stats().total_decl_recompiled == 1, "decl stats");
 
     let chk = make_build_req("/proj/one", protocol.CompilerMode.Gpu, protocol.TargetKind.X86_64LinuxV2, protocol.BuildCommand.Check, false, 4096);

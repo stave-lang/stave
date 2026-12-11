@@ -493,7 +493,7 @@ pub fn dumps_from_csv(csv: &str) -> Result<u32, ProtoError> {
 }
 
 pub fn dumps_to_names(bits: u32) -> Result<vec.Vec<string.String>, ProtoError> {
-    if (bits & !ALL_DUMP_MASK) != 0 {
+    if (bits & ~ALL_DUMP_MASK) != 0 {
         return Result.Err(perr(ERR_INVALID_VALUE, 0));
     }
     let mut out = vec.Vec::<string.String>.new();
