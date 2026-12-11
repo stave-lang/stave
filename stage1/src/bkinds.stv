@@ -66,6 +66,8 @@ pub const B_DEEP: u16 = 64;
 pub const B_FREE: u16 = 128;
 // Copy, drop, ref, and deep bits are known even when `E_FN` reaches an unmakeable field (`!B_KNOWN`).
 pub const B_MB_KNOWN: u16 = 256;
+pub const B_WITNESS: u16 = 512;
+pub const B_MUST_CONSUME: u16 = 1024;
 
 pub fn val_known(b: u16) -> bool {
     return b & (B_KNOWN | B_MB_KNOWN) != 0;
@@ -443,7 +445,12 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
     let mut m_drop = col.filled(n, false);
     let mut m_fn = col.filled(n, false);
     let mut m_deep = col.filled(n, false);
+    let mut m_wit = col.filled(n, false);
+    let mut m_mc = col.filled(n, false);
     let all = col.filled(n, true);
+    let th1 = sg.gpu.gt.thread1;
+    let th2 = sg.gpu.gt.thread2;
+    let lnch = sg.gpu.gt.launch;
     for i in 0..n {
         let t = ps.ty.as_slice()[i];
         let tag = tab.tag_of(t);
@@ -456,12 +463,16 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
             m_drop.as_mut_slice()[i] = b & B_DROP != 0;
             m_fn.as_mut_slice()[i] = b & B_FN != 0;
             m_deep.as_mut_slice()[i] = b & B_DEEP != 0;
+            m_wit.as_mut_slice()[i] = b & B_WITNESS != 0;
+            m_mc.as_mut_slice()[i] = b & B_MUST_CONSUME != 0;
             continue;
         }
         let c = tq.tr.is(cg.as_slice()[i]);
         cp.as_mut_slice()[i] = c;
         if tag == types.TK_ADT {
             let a = tab.a_of(t);
+            if (th1 != NONE && a == th1) || (th2 != NONE && a == th2) { m_wit.as_mut_slice()[i] = true; }
+            if lnch != NONE && a == lnch { m_mc.as_mut_slice()[i] = true; }
             let mut di = false;
             if tq.tr.comp.hasp.as_slice()[t as usize] {
                 di = tq.tr.adt_drop.as_slice()[a as usize];
@@ -502,6 +513,8 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
     }
     let (es, ed) = ps.edges(E_DROP, both.as_slice());
     let is_deep = layout.reach(n, es.as_slice(), ed.as_slice(), m_deep.as_slice());
+    let is_wit = layout.reach(n, dsrc.as_slice(), dd.as_slice(), m_wit.as_slice());
+    let is_mc = layout.reach(n, dsrc.as_slice(), dd.as_slice(), m_mc.as_slice());
     // the rows of the new pairs, sorted by key
     let mut keys = vec.Vec::<u64>.with_capacity(n);
     let mut made = vec.Vec::<u16>.with_capacity(n);
@@ -522,6 +535,8 @@ fn add_rows(bk: &mut BKinds, tq: &mut tc_traits.Tq, sg: &sigs.Sigs, tab: &mut ty
             if is_ref.as_slice()[i] { b = b | B_REF; }
             if dimpl.as_slice()[i] { b = b | B_DROP_IMPL; }
             if is_deep.as_slice()[i] { b = b | B_DEEP; }
+            if is_wit.as_slice()[i] { b = b | B_WITNESS; }
+            if is_mc.as_slice()[i] { b = b | B_MUST_CONSUME; }
         }
         made.push(b);
     }

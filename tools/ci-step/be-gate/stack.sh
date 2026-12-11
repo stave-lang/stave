@@ -59,7 +59,7 @@ if [ "${STAVE_STACK_CORPUS:-}" = keep ] && [ -d "$stk_w" ] && [ -f "$stk_dir/res
 else
   rm -rf "$stk_w"
   mkdir -p "$stk_w"
-  corpus_roots "$stk_dir" | awk -v ts="$TARGETS" '{ n = split(ts, t, " "); for (i = 1; i <= n; i++) {
+  corpus_roots "$stk_dir" | grep -v -E '/tests/conformance/gpu(/|$)' | awk -v ts="$TARGETS" '{ n = split(ts, t, " "); for (i = 1; i <= n; i++) {
     print NR, t[i], "debug", $0; print NR, t[i], "release", $0 } }' > "$stk_dir/jobs.txt"
   xargs -P "$(nproc)" -L 1 sh -c '
     s0="$0"; d="$1/$2/$3-$4"; root="$5"

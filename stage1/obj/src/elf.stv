@@ -71,6 +71,7 @@ struct Plan {
     // per slot: its address
     slot_addr: vec.Vec<u64>,
     ro: Sec,
+    gpu: Sec,
     text: Sec,
     data: Sec,
     bss: Sec,
@@ -209,8 +210,10 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
     let page = o.page_size;
     let falign = o.func_align as u64;
     let mut has_ro = false;
+    let mut has_gpu = false;
     let mut has_rw = false;
     let mut ro_align: u64 = 1;
+    let mut gpu_align: u64 = 1;
     let mut data_align: u64 = 0;
     let mut bss_align: u64 = 0;
     let mut funcs = vec.Vec::<u32>.new();
@@ -224,6 +227,9 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         } else if k == image.S_RODATA {
             has_ro = true;
             ro_align = max64(ro_align, a);
+        } else if k == image.S_GPU {
+            has_gpu = true;
+            gpu_align = max64(gpu_align, a);
         } else if k == image.S_DATA {
             has_rw = true;
             data_align = max64(data_align, a);
@@ -247,6 +253,7 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
         funcs: vec.Vec::<u32>.new(),
         slot_addr: vec.Vec::<u64>.with_capacity(funcs.len()),
         ro: no_sec(),
+        gpu: no_sec(),
         text: no_sec(),
         data: no_sec(),
         bss: no_sec(),
@@ -292,6 +299,20 @@ fn plan(img: &image.Image) -> Result<Plan, vec.Vec<u8>> {
             if off > MAX_SIZE { return Result.Err(too_large()); }
         }
         p.ro = Sec.{ on: true, offset: start, addr: base + start, size: off - start, alignment: ro_align };
+    }
+    if has_gpu {
+        off = align_up(base + off, gpu_align) - base;
+        if off > MAX_SIZE { return Result.Err(too_large()); }
+        let start = off;
+        for i in 0..n {
+            if img.kind(i) != image.S_GPU { continue; }
+            off = align_up(base + off, img.alignment(i) as u64) - base;
+            if off > MAX_SIZE { return Result.Err(too_large()); }
+            addr.as_mut_slice()[i] = base + off;
+            off = off + img.size(i);
+            if off > MAX_SIZE { return Result.Err(too_large()); }
+        }
+        p.gpu = Sec.{ on: true, offset: start, addr: base + start, size: off - start, alignment: gpu_align };
     }
     let seg0_end = off;
     p.seg0_end = off;
@@ -516,8 +537,8 @@ pub fn link(img: &image.Image) -> Result<vec.Vec<u8>, vec.Vec<u8>> {
         for i in t.offset..t.offset + t.size {
             b[i as usize] = fill;
         }
-        for pass in 0..2usize {
-            let want = if pass == 0 then image.S_RODATA else image.S_DATA;
+        for pass in 0..3usize {
+            let want = if pass == 0 then image.S_RODATA else if pass == 1 then image.S_GPU else image.S_DATA;
             for i in 0..n {
                 if img.kind(i) != want { continue; }
                 copy_at(b, file_off(&p, base, p.addr.as_slice()[i]) as usize, img.body(i));
@@ -570,6 +591,7 @@ fn write_tail(img: &image.Image, p: &Plan, order: &[u32], out: &mut vec.Vec<u8>)
     shstr.push(0);
     let mut shdrs = col.filled(10, 0u64);
     let mut ro_idx: u64 = 0;
+    let mut gpu_idx: u64 = 0;
     let mut data_idx: u64 = 0;
     let mut bss_idx: u64 = 0;
     let mut dynstr_idx: u64 = 0;
@@ -591,6 +613,11 @@ fn write_tail(img: &image.Image, p: &Plan, order: &[u32], out: &mut vec.Vec<u8>)
         ro_idx = (shdrs.len() / 10) as u64;
         let r = p.ro;
         sh_row(&mut shdrs, [sh_name(&mut shstr, ".rodata"), SHT_PROGBITS, SHF_ALLOC, r.addr, r.offset, r.size, 0, 0, r.alignment, 0]);
+    }
+    if p.gpu.on {
+        gpu_idx = (shdrs.len() / 10) as u64;
+        let g = p.gpu;
+        sh_row(&mut shdrs, [sh_name(&mut shstr, ".stave.gpu"), SHT_PROGBITS, SHF_ALLOC, g.addr, g.offset, g.size, 0, 0, g.alignment, 0]);
     }
     let text_idx = (shdrs.len() / 10) as u64;
     let t = p.text;
@@ -636,7 +663,7 @@ fn write_tail(img: &image.Image, p: &Plan, order: &[u32], out: &mut vec.Vec<u8>)
             let k = img.kind(i);
             let ty: u8 = if k == image.S_FUNC || k == image.S_IMPORT then 2 else 1;
             // an import is undefined here (`SHN_UNDEF`, value 0)
-            let shndx = if k == image.S_FUNC then text_idx else if k == image.S_RODATA then ro_idx else if k == image.S_DATA then data_idx else if k == image.S_IMPORT then 0 else bss_idx;
+            let shndx = if k == image.S_FUNC then text_idx else if k == image.S_RODATA then ro_idx else if k == image.S_GPU then gpu_idx else if k == image.S_DATA then data_idx else if k == image.S_IMPORT then 0 else bss_idx;
             dwarf.push32(&mut syms, so);
             syms.push(0x10 | ty);
             syms.push(0);

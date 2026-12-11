@@ -1,0 +1,1170 @@
+// Device reachability (`KernelReach`), CPU-only feature detection (`E1101`), device recursion &
+// indirect-call checks (`E1102`), collective/warp-op propagation, and `shared_bytes` accumulation.
+import ast;
+import bkinds;
+import callgraph;
+import cg_whole;
+import consteval;
+import decls;
+import diag;
+import effects_ir;
+import files;
+import generated.node_kinds;
+import generated.terminals;
+import inst;
+import intern;
+import items;
+import lex;
+import modules;
+import recursion;
+import sigs;
+import source;
+import tc_facts;
+import tc_rows;
+import text;
+import ir.types;
+import prims.col;
+import prims.search;
+import prims.sort;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+const UNK: u32 = tc_rows.UNK;
+
+const FEAT_NONE: u8 = 0;
+const FEAT_ALLOC: u8 = 1;
+const FEAT_IO: u8 = 2;
+const FEAT_THREADS: u8 = 3;
+const FEAT_EXTERN: u8 = 4;
+const FEAT_DISPATCH: u8 = 5;
+const FEAT_FMT: u8 = 6;
+
+const GK_NONE: u8 = 0;
+const GK_TILE1: u8 = 1;
+const GK_TILE2: u8 = 2;
+const GK_BLOCK: u8 = 3;
+const GK_SHARED: u8 = 4;
+
+pub struct KernelReach {
+    pub in_device: vec.Vec<bool>,
+    pub nearest_kernel: vec.Vec<u32>,
+    pub parent_node: vec.Vec<u32>,
+    pub parent_edge: vec.Vec<u32>,
+    pub dist: vec.Vec<u32>,
+    pub has_collective: vec.Vec<bool>,
+    pub has_warp_op: vec.Vec<bool>,
+    pub shared_bytes: vec.Vec<u64>,
+}
+
+impl KernelReach {
+    pub fn empty(n: usize) -> KernelReach {
+        return KernelReach.{
+            in_device: col.filled(n, false),
+            nearest_kernel: col.filled(n, NONE),
+            parent_node: col.filled(n, NONE),
+            parent_edge: col.filled(n, NONE),
+            dist: col.filled(n, NONE),
+            has_collective: col.filled(n, false),
+            has_warp_op: col.filled(n, false),
+            shared_bytes: col.filled(n, 0u64),
+        };
+    }
+
+    pub fn node_in_device(&self, n: u32) -> bool {
+        return (n as usize) < self.in_device.len() && self.in_device.as_slice()[n as usize];
+    }
+
+    pub fn node_has_collective(&self, n: u32) -> bool {
+        return (n as usize) < self.has_collective.len() && self.has_collective.as_slice()[n as usize];
+    }
+
+    pub fn node_has_warp_op(&self, n: u32) -> bool {
+        return (n as usize) < self.has_warp_op.len() && self.has_warp_op.as_slice()[n as usize];
+    }
+
+    pub fn node_shared_bytes(&self, n: u32) -> u64 {
+        if (n as usize) >= self.shared_bytes.len() { return 0; }
+        return self.shared_bytes.as_slice()[n as usize];
+    }
+}
+
+struct BodyOp {
+    feat: u8,
+    site: u32,
+}
+
+struct GpuModMeta {
+    decl_feat: vec.Vec<u8>,
+    decl_coll: vec.Vec<bool>,
+    decl_warp: vec.Vec<bool>,
+    decl_gk: vec.Vec<u8>,
+    decl_dev_stub: vec.Vec<bool>,
+}
+
+struct ValueEdgeInfo {
+    ok_closure: vec.Vec<bool>,
+    bad_value: vec.Vec<bool>,
+    bad_site: vec.Vec<u32>,
+}
+
+struct DedupSpan {
+    tag: vec.Vec<u8>,
+    f: vec.Vec<u32>,
+    s: vec.Vec<u32>,
+    z: vec.Vec<u32>,
+}
+
+impl DedupSpan {
+    fn new() -> DedupSpan {
+        return DedupSpan.{
+            tag: vec.Vec::<u8>.new(),
+            f: vec.Vec::<u32>.new(),
+            s: vec.Vec::<u32>.new(),
+            z: vec.Vec::<u32>.new(),
+        };
+    }
+
+    fn insert(&mut self, tag: u8, f: u32, s: u32, z: u32) -> bool {
+        for i in 0..self.tag.len() {
+            if self.tag.as_slice()[i] == tag && self.f.as_slice()[i] == f && self.s.as_slice()[i] == s && self.z.as_slice()[i] == z {
+                return false;
+            }
+        }
+        self.tag.push(tag);
+        self.f.push(f);
+        self.s.push(s);
+        self.z.push(z);
+        return true;
+    }
+}
+
+fn feature_text(feat: u8) -> &str {
+    if feat == FEAT_ALLOC { return "heap allocation"; }
+    if feat == FEAT_IO { return "I/O"; }
+    if feat == FEAT_THREADS { return "threads"; }
+    if feat == FEAT_EXTERN { return "an `extern` call"; }
+    if feat == FEAT_DISPATCH { return "`dispatch`"; }
+    return "an f-string";
+}
+
+fn enclosing_fn_of(cg: &callgraph.Graph, u: u32) -> u32 {
+    let mut cur = u;
+    let mut steps: usize = 0;
+    while cur != NONE && (cur as usize) < cg.nodes() && cg.kind.as_slice()[cur as usize] == callgraph.NK_CLOSURE && steps < 64 {
+        cur = cg.up.as_slice()[cur as usize];
+        steps = steps + 1;
+    }
+    if cur != NONE && (cur as usize) < cg.nodes() && cg.kind.as_slice()[cur as usize] == callgraph.NK_FN {
+        return cur;
+    }
+    return NONE;
+}
+
+fn caller_decl_of(cg: &callgraph.Graph, u: u32) -> u32 {
+    let fn_n = enclosing_fn_of(cg, u);
+    if fn_n == NONE { return NONE; }
+    return cg.decl.as_slice()[fn_n as usize];
+}
+
+fn node_path(out: &mut vec.Vec<u8>, cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, u: u32) {
+    out.clear();
+    let d = caller_decl_of(cg, u);
+    if d == NONE || (d as usize) >= ds.decls() {
+        out.push(63);
+        return;
+    }
+    if !recursion.fn_path(out, sg, ds, md, nm, d) {
+        out.clear();
+        decls.decl_path(out, ds, md, nm, d);
+    }
+}
+
+fn site_known(tok: u32, toks: &lex.Tokens) -> bool {
+    return tok != NONE && tok != callgraph.SITE_UNKNOWN && (tok as usize) < toks.start.len();
+}
+
+fn tok_or_node_span(
+    cg: &callgraph.Graph,
+    ds: &decls.Decls,
+    md: &modules.Modules,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    toks: &lex.Tokens,
+    u: u32,
+    tok: u32,
+) -> (u32, u32, u32) {
+    if site_known(tok, toks) { return modules.tok_span(lx, set, toks, tok); }
+    return effects_ir.node_span(cg, ds, md, lx, set, toks, u);
+}
+
+fn mark_mod(md_id: u32, mods: &[u32]) -> bool {
+    if md_id == NONE { return false; }
+    for i in 0..mods.len() {
+        if mods[i] == md_id { return true; }
+    }
+    return false;
+}
+
+fn is_syscall_name(name: &[u8]) -> bool {
+    return name.len() == 8 && text.starts_with(name, mem.str_bytes("syscall")) && name[7] >= 48 && name[7] <= 54;
+}
+
+fn is_atomic_lock_name(name: &[u8]) -> bool {
+    return text.eq_str(name, "lock") || text.eq_str(name, "try_lock") || text.eq_str(name, "unlock") || text.eq_str(name, "futex");
+}
+
+fn is_collective_name(name: &[u8]) -> bool {
+    return text.starts_with(name, mem.str_bytes("block_")) || text.starts_with(name, mem.str_bytes("warp_")) || text.starts_with(name, mem.str_bytes("shfl_")) || text.eq_str(name, "tile_load") || text.eq_str(name, "tile_load_2d") || text.eq_str(name, "barrier");
+}
+
+fn is_warp_name(name: &[u8]) -> bool {
+    return text.starts_with(name, mem.str_bytes("warp_")) || text.starts_with(name, mem.str_bytes("block_")) || text.starts_with(name, mem.str_bytes("shfl_"));
+}
+
+fn is_panic_dev_stub_name(name: &[u8]) -> bool {
+    return text.eq_str(name, "trap") || text.eq_str(name, "trap_msg") || text.eq_str(name, "trap_err") || text.eq_str(name, "user_site") || text.eq_str(name, "abort") || text.eq_str(name, "requires_failed") || text.eq_str(name, "ensures_failed");
+}
+
+fn build_gpu_mod_meta(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned) -> GpuModMeta {
+    let nd = ds.decls();
+    let mut feat = col.filled(nd, FEAT_NONE);
+    let mut coll = col.filled(nd, false);
+    let mut warp = col.filled(nd, false);
+    let mut gk = col.filled(nd, GK_NONE);
+    let mut dev_stub = col.filled(nd, false);
+
+    let alloc_mods = [
+        sigs.builtin_module(fl, md, mem.str_bytes("runtime.alloc")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.vec")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.string")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.arena")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.soa")),
+    ];
+    let io_mods = [
+        sigs.builtin_module(fl, md, mem.str_bytes("runtime.os")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.io")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.process")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.env")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.time")),
+    ];
+    let thr_mods = [
+        sigs.builtin_module(fl, md, mem.str_bytes("runtime.thread")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.thread")),
+        sigs.builtin_module(fl, md, mem.str_bytes("std.sync")),
+    ];
+    let atom_mod = sigs.builtin_module(fl, md, mem.str_bytes("runtime.atomic"));
+    let panic_mod = sigs.builtin_module(fl, md, mem.str_bytes("runtime.panic"));
+    let gpu_mod = sg.gpu.gt.gpu_mod;
+
+    for a in 0..md.alloc_item.len() {
+        let hi = md.alloc_seg_off.as_slice()[a + 1];
+        let lo = md.alloc_seg_off.as_slice()[a];
+        if hi == lo { continue; }
+        let m = md.alloc_seg_mod.as_slice()[hi as usize - 1];
+        if m == NONE { continue; }
+        let names = ["alloc", "free", "realloc"];
+        for j in 0..3usize {
+            let s = modules.lookup(&nm.tab, mem.str_bytes(names[j]));
+            let ad = if s != NONE then ds.module_item(m, s) else NONE;
+            if ad != NONE && (ad as usize) < nd { feat.as_mut_slice()[ad as usize] = FEAT_ALLOC; }
+        }
+    }
+
+    for d in 0..nd {
+        let m = ds.module.as_slice()[d];
+        let df = ds.flags.as_slice()[d];
+        let sym = ds.name.as_slice()[d];
+        let name = if sym != NONE then nm.tab.text(sym as usize) else mem.str_bytes("");
+        if (df & decls.F_DISPATCH) != 0 {
+            feat.as_mut_slice()[d] = FEAT_DISPATCH;
+        } else if (df & (decls.F_EXTERN_IMPORT | decls.F_EXTERN_EXPORT)) != 0 {
+            let sf = if d < sg.sflags.len() then sg.sflags.as_slice()[d] else 0u16;
+            if (sf & sigs.SF_ABI_INTRINSIC) == 0 {
+                feat.as_mut_slice()[d] = FEAT_EXTERN;
+            } else if text.eq_str(name, "thread_clone") || text.eq_str(name, "call_on_stack") || text.eq_str(name, "cpu_init") {
+                feat.as_mut_slice()[d] = FEAT_THREADS;
+            } else if is_syscall_name(name) {
+                feat.as_mut_slice()[d] = FEAT_IO;
+            }
+        }
+        if feat.as_slice()[d] == FEAT_NONE {
+            if mark_mod(m, &alloc_mods) {
+                feat.as_mut_slice()[d] = FEAT_ALLOC;
+            } else if mark_mod(m, &io_mods) {
+                feat.as_mut_slice()[d] = FEAT_IO;
+            } else if mark_mod(m, &thr_mods) || (atom_mod != NONE && m == atom_mod && is_atomic_lock_name(name)) {
+                feat.as_mut_slice()[d] = FEAT_THREADS;
+            }
+        }
+        if gpu_mod != NONE && m == gpu_mod {
+            let dk = ds.kind.as_slice()[d];
+            if dk == decls.DK_FN || dk == decls.DK_METHOD {
+                if is_collective_name(name) { coll.as_mut_slice()[d] = true; }
+                if is_warp_name(name) { warp.as_mut_slice()[d] = true; }
+                if text.eq_str(name, "tile_load") {
+                    gk.as_mut_slice()[d] = GK_TILE1;
+                } else if text.eq_str(name, "tile_load_2d") {
+                    gk.as_mut_slice()[d] = GK_TILE2;
+                } else if text.starts_with(name, mem.str_bytes("block_")) {
+                    gk.as_mut_slice()[d] = GK_BLOCK;
+                }
+            }
+            if sg.gpu.gt.shared != NONE && dk == decls.DK_STRUCT && d as% u32 == sg.gpu.gt.shared {
+                gk.as_mut_slice()[d] = GK_SHARED;
+            }
+        }
+        if panic_mod != NONE && m == panic_mod && ds.kind.as_slice()[d] == decls.DK_FN && is_panic_dev_stub_name(name) {
+            dev_stub.as_mut_slice()[d] = true;
+        }
+    }
+    return GpuModMeta.{ decl_feat: feat, decl_coll: coll, decl_warp: warp, decl_gk: gk, decl_dev_stub: dev_stub };
+}
+
+fn align16(n: u64) -> u64 {
+    if n == 0 { return 0; }
+    let r = n % 16;
+    if r == 0 { return n; }
+    return n +| (16 - r);
+}
+
+fn type_size(tab: &types.Table, sizes: &[u64], ub: &[u64], t0: u32) -> u64 {
+    let mut mult: u64 = 1;
+    let mut t = t0;
+    let mut depth: usize = 0;
+    while t != NONE && t != ERR && t != UNK && (t as usize) < tab.len() && depth < 64 {
+        let ti = t as usize;
+        if ti < sizes.len() && sizes[ti] != callgraph.NO_SIZE { return mult *| sizes[ti]; }
+        let tag = tab.tag_of(t);
+        let a = tab.a_of(t);
+        let b = tab.b_of(t);
+        if tag == types.TK_INT {
+            let s: u64 = if b == types.W_8 then 1 else if b == types.W_16 then 2 else if b == types.W_32 then 4 else 8;
+            return mult *| s;
+        }
+        if tag == types.TK_FLOAT {
+            let s: u64 = if a == 1 then 4 else if a == 2 then 8 else 2;
+            return mult *| s;
+        }
+        if tag == types.TK_BOOL { return mult; }
+        if tag == types.TK_CHAR { return mult *| 4; }
+        if tag == types.TK_ARRAY {
+            let xs = tab.x(t);
+            if xs.len() >= 3 && xs[0] == types.GA_VALUE {
+                let n = ((xs[1] as u64) << 32) | (xs[2] as u64);
+                mult = mult *| n;
+                t = a;
+                depth = depth + 1;
+                continue;
+            }
+        }
+        if tag == types.TK_VECTOR {
+            mult = mult *| (b as u64);
+            t = a;
+            depth = depth + 1;
+            continue;
+        }
+        if ti < ub.len() && ub[ti] != callgraph.NO_SIZE { return mult *| ub[ti]; }
+        return 0;
+    }
+    return 0;
+}
+
+struct NodeScan {
+    ops: vec.Vec<BodyOp>,
+    blocked_sites: vec.Vec<u32>,
+    own_coll: bool,
+    own_warp: bool,
+    own_shared: u64,
+}
+
+pub fn tok_in_dead(tok: u32, dead_lo: &[u32], dead_hi: &[u32]) -> bool {
+    for i in 0..dead_lo.len() {
+        if tok >= dead_lo[i] && tok < dead_hi[i] { return true; }
+    }
+    return false;
+}
+
+fn push_unique_u32(out: &mut vec.Vec<u32>, v: u32) {
+    if v == NONE { return; }
+    for i in 0..out.len() {
+        if out.as_slice()[i] == v { return; }
+    }
+    out.push(v);
+}
+
+fn push_op_unique(ops: &mut vec.Vec<BodyOp>, feat: u8, site: u32) {
+    for i in 0..ops.len() {
+        let e = &ops.as_slice()[i];
+        if e.feat == feat && e.site == site { return; }
+    }
+    ops.push(BodyOp.{ feat: feat, site: site });
+}
+
+fn shared_bytes_of_words(tab: &types.Table, sizes: &[u64], ub: &[u64], kind: u8, xs: &[u32]) -> u64 {
+    if kind == GK_BLOCK {
+        if xs.len() >= 3 && xs[0] == types.GA_TYPE {
+            return align16(32 *| type_size(tab, sizes, ub, xs[1]));
+        }
+        return 0;
+    }
+    if kind == GK_SHARED {
+        if xs.len() >= 3 && xs[0] == types.GA_TYPE {
+            return align16(type_size(tab, sizes, ub, xs[1]));
+        }
+        return 0;
+    }
+    if kind == GK_TILE1 && xs.len() >= 6 && xs[0] == types.GA_TYPE && xs[3] == types.GA_VALUE {
+        let n = ((xs[4] as u64) << 32) | (xs[5] as u64);
+        let esz = type_size(tab, sizes, ub, xs[1]);
+        return align16(n *| esz);
+    }
+    if kind == GK_TILE2 && xs.len() >= 9 && xs[0] == types.GA_TYPE && xs[3] == types.GA_VALUE && xs[6] == types.GA_VALUE {
+        let r = ((xs[4] as u64) << 32) | (xs[5] as u64);
+        let c = ((xs[7] as u64) << 32) | (xs[8] as u64);
+        let esz = type_size(tab, sizes, ub, xs[1]);
+        return align16((r *| (c +| 1)) *| esz);
+    }
+    return 0;
+}
+
+// Inspects a single `NK_FN` or `NK_CLOSURE` node `u` for body-only `E1101` ops (`f-string`,
+// `dispatch`, `scope`/`spawn`), sites whose expanded edges must be skipped (`blocked_sites`),
+// direct collective/warp usage, and per-call shared-memory allocations.
+fn scan_node(
+    cg: &callgraph.Graph,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    tree: &ast.Ast,
+    toks: &lex.Tokens,
+    ix: &inst.In,
+    st_ix: &mut inst.St,
+    rlo: &[u32],
+    rows: &[u32],
+    meta: &GpuModMeta,
+    sizes: &[u64],
+    ub: &[u64],
+    u: u32,
+) -> NodeScan {
+    let mut ns = NodeScan.{
+        ops: vec.Vec::<BodyOp>.new(),
+        blocked_sites: vec.Vec::<u32>.new(),
+        own_coll: false,
+        own_warp: false,
+        own_shared: 0u64,
+    };
+    let uk = cg.kind.as_slice()[u as usize];
+    if uk != callgraph.NK_FN && uk != callgraph.NK_CLOSURE { return ns; }
+    let fn_n = enclosing_fn_of(cg, u);
+    if fn_n == NONE {
+        return ns;
+    }
+    let d = cg.decl.as_slice()[fn_n as usize];
+    if d == NONE || (d as usize) >= ds.decls() { return ns; }
+    let it = ds.item.as_slice()[d as usize];
+    let g_rel = ds.node.as_slice()[d as usize];
+    if it == NONE || g_rel == NONE || (it as usize) >= tree.status.len() || !tree.ok(it as usize) {
+        return ns;
+    }
+
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let top = base + g_rel as usize;
+    let lo = top - tree.size.as_slice()[top] as usize;
+
+    let mut ch_lo = vec.Vec::<u32>.new();
+    let mut ch_hi = vec.Vec::<u32>.new();
+    let mut self_lo = tree.tok.as_slice()[top];
+    let mut self_hi = tree.tok_end.as_slice()[top];
+    let mut found_self = uk == callgraph.NK_FN;
+
+    if !found_self {
+        let s_tok = cg.tok.as_slice()[u as usize];
+        for r in lo..top {
+            let k = tree.kind.as_slice()[r];
+            if tree.tok.as_slice()[r] == s_tok && (k == node_kinds.KIND_PRIMARY || k == node_kinds.KIND_STMT) {
+                self_lo = s_tok;
+                self_hi = tree.tok_end.as_slice()[r];
+                found_self = true;
+                break;
+            }
+        }
+        if !found_self { return ns; }
+    }
+
+    for cn in 0..cg.nodes() {
+        if cn as% u32 == u || cg.kind.as_slice()[cn] != callgraph.NK_CLOSURE { continue; }
+        let mut anc = cg.up.as_slice()[cn];
+        let mut asteps: usize = 0;
+        while anc != NONE && (anc as usize) < cg.nodes() && cg.kind.as_slice()[anc as usize] == callgraph.NK_CLOSURE && asteps < 64 {
+            anc = cg.up.as_slice()[anc as usize];
+            asteps = asteps + 1;
+        }
+        if anc != fn_n { continue; }
+        let c_tok = cg.tok.as_slice()[cn];
+        let mut c_hi = c_tok;
+        for r in lo..top {
+            let k = tree.kind.as_slice()[r];
+            if tree.tok.as_slice()[r] == c_tok && (k == node_kinds.KIND_PRIMARY || k == node_kinds.KIND_STMT) {
+                c_hi = tree.tok_end.as_slice()[r];
+                break;
+            }
+        }
+        if c_tok >= self_lo && c_hi <= self_hi {
+            ch_lo.push(c_tok);
+            ch_hi.push(c_hi);
+        }
+    }
+
+    st_ix.enter(cg.args(fn_n));
+    let mut dead_lo = vec.Vec::<u32>.new();
+    let mut dead_hi = vec.Vec::<u32>.new();
+    for r in lo..top {
+        let k = tree.kind.as_slice()[r];
+        if k != node_kinds.KIND_IF_STMT && k != node_kinds.KIND_IF_EXPR { continue; }
+        let ks = tree.kids.row(r);
+        if ks.len() < 2 { continue; }
+        let (form, neg, qr) = inst.cond_form(ix, base, base + ks[0] as usize);
+        if form == inst.CF_NONE { continue; }
+        let v = inst.cond_value(ix, &sg.cx.tab, st_ix, form, neg, qr);
+        if v == 2 { continue; }
+        let arm = if v == 1 then 2usize else 1usize;
+        if arm < ks.len() {
+            let e = base + ks[arm] as usize;
+            dead_lo.push(tree.tok.as_slice()[e]);
+            dead_hi.push(tree.tok_end.as_slice()[e]);
+        }
+    }
+
+    let mut scope_lo = vec.Vec::<u32>.new();
+    let mut scope_hi = vec.Vec::<u32>.new();
+    let mut spawn_toks = vec.Vec::<u32>.new();
+    for r in lo..top {
+        let rt = tree.tok.as_slice()[r];
+        if rt < self_lo || rt >= self_hi { continue; }
+        let rk = tree.kind.as_slice()[r];
+        let tk = consteval.tk(toks, rt);
+        let is_spawn_stmt = rk == node_kinds.KIND_STMT && tk == terminals.T_KW_SPAWN;
+        let mut in_child = false;
+        for j in 0..ch_lo.len() {
+            let clo = ch_lo.as_slice()[j];
+            let chi = ch_hi.as_slice()[j];
+            if if is_spawn_stmt then (rt > clo && rt < chi) else (rt >= clo && rt < chi) {
+                in_child = true;
+                break;
+            }
+        }
+        if in_child || tok_in_dead(rt, dead_lo.as_slice(), dead_hi.as_slice()) { continue; }
+        if rk == node_kinds.KIND_PRIMARY && tk == terminals.T_FMT_LIT {
+            push_op_unique(&mut ns.ops, FEAT_FMT, rt);
+            push_unique_u32(&mut ns.blocked_sites, rt);
+        } else if rk == node_kinds.KIND_STMT && tk == terminals.T_KW_SCOPE {
+            push_op_unique(&mut ns.ops, FEAT_THREADS, rt);
+            scope_lo.push(rt);
+            scope_hi.push(tree.tok_end.as_slice()[r]);
+        } else if is_spawn_stmt {
+            push_unique_u32(&mut ns.blocked_sites, rt);
+            spawn_toks.push(rt);
+        }
+    }
+    for si in 0..spawn_toks.len() {
+        let st = spawn_toks.as_slice()[si];
+        if !tok_in_dead(st, scope_lo.as_slice(), scope_hi.as_slice()) {
+            push_op_unique(&mut ns.ops, FEAT_THREADS, st);
+        }
+    }
+
+    let r_a = rlo[d as usize] as usize;
+    let r_b = rlo[d as usize + 1] as usize;
+    let tab = &sg.cx.tab;
+    let sh_d = sg.gpu.gt.shared;
+    for ri in r_a..r_b {
+        let r = rows[ri] as usize;
+        let tok = ix.fx.tok.as_slice()[r];
+        if tok < self_lo || tok >= self_hi { continue; }
+        let mut in_child = false;
+        for j in 0..ch_lo.len() {
+            if tok >= ch_lo.as_slice()[j] && tok < ch_hi.as_slice()[j] {
+                in_child = true;
+                break;
+            }
+        }
+        if in_child || tok_in_dead(tok, dead_lo.as_slice(), dead_hi.as_slice()) { continue; }
+        let fk = ix.fx.kind.as_slice()[r];
+        let c = ix.fx.decl.as_slice()[r];
+        if c == NONE || (c as usize) >= ds.decls() { continue; }
+
+        if fk == tc_facts.T_FN || fk == tc_facts.T_METHOD || fk == tc_facts.T_NEXT {
+            if (ds.flags.as_slice()[c as usize] & decls.F_DISPATCH) != 0 {
+                let cname = cg_whole.callee_name(ix, tok);
+                let site = if cname != NONE then cname else tok;
+                push_op_unique(&mut ns.ops, FEAT_DISPATCH, site);
+                push_unique_u32(&mut ns.blocked_sites, site);
+                continue;
+            }
+            if meta.decl_coll.as_slice()[c as usize] { ns.own_coll = true; }
+            if meta.decl_warp.as_slice()[c as usize] { ns.own_warp = true; }
+            let gk = meta.decl_gk.as_slice()[c as usize];
+            let is_call = fk != tc_facts.T_FN || consteval.tk(toks, tok) == terminals.T_L_PAREN;
+            if is_call && !sg.gpu.gt.is_mod_decl(ds, d) {
+                if gk != GK_NONE {
+                    if inst.callee_args(ix, tab, st_ix, r, c, fk == tc_facts.T_METHOD) {
+                        ns.own_shared = ns.own_shared +| shared_bytes_of_words(tab, sizes, ub, gk, st_ix.cargs.as_slice());
+                    }
+                } else if sh_d != NONE && sg.gpu.gt.is_mod_decl(ds, c) && (c as usize) < sg.cx.ty.len() {
+                    let ret_c = sg.cx.ty.as_slice()[c as usize];
+                    if ret_c != NONE && ret_c != ERR && (ret_c as usize) < tab.len() && tab.tag_of(ret_c) == types.TK_ADT && tab.a_of(ret_c) == sh_d {
+                        if inst.callee_args(ix, tab, st_ix, r, c, fk == tc_facts.T_METHOD) {
+                            ns.own_shared = ns.own_shared +| shared_bytes_of_words(tab, sizes, ub, GK_SHARED, st_ix.cargs.as_slice());
+                        }
+                    }
+                }
+            }
+        } else if fk == tc_facts.T_STRUCT && sh_d != NONE && c == sh_d && !sg.gpu.gt.is_mod_decl(ds, d) {
+            let sub_t = ix.sub(tab, st_ix, ix.fx.val.as_slice()[r]);
+            if sub_t != NONE && sub_t != ERR && sub_t != UNK && (sub_t as usize) < tab.len() && tab.tag_of(sub_t) == types.TK_ADT {
+                ns.own_shared = ns.own_shared +| shared_bytes_of_words(tab, sizes, ub, GK_SHARED, tab.x(sub_t));
+            }
+        }
+    }
+
+    st_ix.leave();
+    return ns;
+}
+
+fn emit_e1101(
+    d: &mut diag.Diags,
+    kr: &KernelReach,
+    cg: &callgraph.Graph,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    toks: &lex.Tokens,
+    seen: &mut DedupSpan,
+    feat: u8,
+    at_node: u32,
+    op_tok: u32,
+    fallback_node: u32,
+) {
+    let kern = kr.nearest_kernel.as_slice()[at_node as usize];
+    if kern == NONE { return; }
+    let span_u = if fallback_node != NONE then fallback_node else at_node;
+    let (pf, ps, pz) = tok_or_node_span(cg, ds, md, lx, set, toks, span_u, op_tok);
+    if !seen.insert(feat, pf, ps, pz) { return; }
+
+    let mut kpath = vec.Vec::<u8>.new();
+    node_path(&mut kpath, cg, sg, ds, md, nm, kern);
+
+    let mut chain_edges = vec.Vec::<u32>.new();
+    let mut cur = at_node;
+    while cur != NONE && cur != kern {
+        let pe = kr.parent_edge.as_slice()[cur as usize];
+        if pe == NONE { break; }
+        chain_edges.push(pe);
+        cur = kr.parent_node.as_slice()[cur as usize];
+    }
+
+    d.begin(1101, "");
+    d.arg("feature", mem.str_bytes(feature_text(feat)));
+    d.arg("kernel", kpath.as_slice());
+    let mut j = chain_edges.len();
+    while j > 0 {
+        j = j - 1;
+        let ei = chain_edges.as_slice()[j] as usize;
+        let st = cg.site.as_slice()[ei];
+        if !site_known(st, toks) { continue; }
+        let (cf, cs, cz) = modules.tok_span(lx, set, toks, st);
+        if cf == pf && cs == ps && cz == pz { continue; }
+        d.role("call", cf, cs, cz);
+    }
+    d.end(pf, ps, pz);
+}
+
+fn find_edge_site(cg: &callgraph.Graph, ve: &ValueEdgeInfo, u: u32, v: u32) -> u32 {
+    let a = cg.lo.as_slice()[u as usize] as usize;
+    let b = cg.lo.as_slice()[u as usize + 1] as usize;
+    for ei in a..b {
+        if cg.to.as_slice()[ei] == v && (cg.e_direct.as_slice()[ei] || ve.ok_closure.as_slice()[ei]) && !cg.e_spawn.as_slice()[ei] {
+            return cg.site.as_slice()[ei];
+        }
+    }
+    return NONE;
+}
+
+// Classifies CSR edges: value calls uniquely resolved to an `NK_CLOSURE` (`ok_closure`) are
+// inlinable in device code, while unresolved tables, `NK_FN` values, or multi-target dynamic
+// closure sites remain `bad_value` (`E1102` indirect).
+fn classify_value_edges(cg: &callgraph.Graph) -> ValueEdgeInfo {
+    let nn = cg.nodes();
+    let ne = cg.to.len();
+    let mut ok_closure = col.filled(ne, false);
+    let mut bad_value = col.filled(ne, false);
+    let mut bad_site = col.filled(ne, NONE);
+
+    let nv = cg.value_calls.len();
+    if nv > 0 {
+        let mut keys = vec.Vec::<u64>.with_capacity(nv);
+        for vi in 0..nv {
+            let (caller, stok, _) = cg.value_calls.as_slice()[vi];
+            keys.push(search.pair(caller, stok));
+        }
+        let perm = sort.sort_perm(keys.as_slice());
+        let mut i: usize = 0;
+        while i < perm.len() {
+            let k = keys.as_slice()[perm.as_slice()[i] as usize];
+            let (caller, stok, first_to) = cg.value_calls.as_slice()[perm.as_slice()[i] as usize];
+            let mut j = i + 1;
+            let mut multi = false;
+            while j < perm.len() && keys.as_slice()[perm.as_slice()[j] as usize] == k {
+                let (_, _, t_j) = cg.value_calls.as_slice()[perm.as_slice()[j] as usize];
+                if t_j != first_to { multi = true; }
+                j = j + 1;
+            }
+            let site_ok = !multi && (first_to as usize) < nn && cg.kind.as_slice()[first_to as usize] == callgraph.NK_CLOSURE;
+            for p in i..j {
+                let (_, _, to) = cg.value_calls.as_slice()[perm.as_slice()[p] as usize];
+                if (caller as usize) >= nn { continue; }
+                let a = cg.lo.as_slice()[caller as usize] as usize;
+                let b = cg.lo.as_slice()[caller as usize + 1] as usize;
+                let off = search.lower_bound(&cg.to.as_slice()[a..b], to);
+                if a + off < b && cg.to.as_slice()[a + off] == to {
+                    let ei = a + off;
+                    if site_ok {
+                        ok_closure.as_mut_slice()[ei] = true;
+                    } else {
+                        bad_value.as_mut_slice()[ei] = true;
+                        if bad_site.as_slice()[ei] == NONE { bad_site.as_mut_slice()[ei] = stok; }
+                    }
+                }
+            }
+            i = j;
+        }
+    }
+
+    for ei in 0..ne {
+        let v = cg.to.as_slice()[ei];
+        let v_table = (v as usize) < nn && cg.kind.as_slice()[v as usize] == callgraph.NK_TABLE;
+        if cg.e_value.as_slice()[ei] && !ok_closure.as_slice()[ei] {
+            bad_value.as_mut_slice()[ei] = true;
+        }
+        if v_table {
+            ok_closure.as_mut_slice()[ei] = false;
+            bad_value.as_mut_slice()[ei] = true;
+        }
+    }
+    return ValueEdgeInfo.{ ok_closure: ok_closure, bad_value: bad_value, bad_site: bad_site };
+}
+
+// Shortest cycle from `start` back to `start` inside `comp[w] == c`, deterministic by neighbor
+// `(caller_decl_of, node)`. Iterative BFS avoids host recursion.
+fn find_scc_cycle(cg: &callgraph.Graph, dev_lo: &[u32], dev_to: &[u32], comp: &[u32], c: u32, start: u32) -> vec.Vec<u32> {
+    let nn = cg.nodes();
+    let mut out = vec.Vec::<u32>.new();
+    for ei in dev_lo[start as usize] as usize..dev_lo[start as usize + 1] as usize {
+        if dev_to[ei] == start {
+            out.push(start);
+            return out;
+        }
+    }
+    let mut prev = col.filled(nn, NONE);
+    let mut q = vec.Vec::<u32>.new();
+    for ei in dev_lo[start as usize] as usize..dev_lo[start as usize + 1] as usize {
+        let nb = dev_to[ei];
+        if comp[nb as usize] != c || nb == start { continue; }
+        if prev.as_slice()[nb as usize] == NONE {
+            prev.as_mut_slice()[nb as usize] = start;
+            q.push(nb);
+        }
+    }
+    let mut head: usize = 0;
+    let mut end_node = NONE;
+    while head < q.len() && end_node == NONE {
+        let w = q.as_slice()[head];
+        head = head + 1;
+        for ei in dev_lo[w as usize] as usize..dev_lo[w as usize + 1] as usize {
+            let nb = dev_to[ei];
+            if comp[nb as usize] != c { continue; }
+            if nb == start {
+                end_node = w;
+                break;
+            }
+            if prev.as_slice()[nb as usize] == NONE {
+                prev.as_mut_slice()[nb as usize] = w;
+                q.push(nb);
+            }
+        }
+    }
+    if end_node == NONE { return out; }
+    let mut rev = vec.Vec::<u32>.new();
+    let mut x = end_node;
+    while x != start && x != NONE {
+        rev.push(x);
+        x = prev.as_slice()[x as usize];
+    }
+    out.push(start);
+    let mut k = rev.len();
+    while k > 0 {
+        k = k - 1;
+        out.push(rev.as_slice()[k]);
+    }
+    return out;
+}
+
+fn check_indirect_and_cycles(
+    d: &mut diag.Diags,
+    kr: &mut KernelReach,
+    cg: &callgraph.Graph,
+    ve: &ValueEdgeInfo,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    toks: &lex.Tokens,
+    bl_lo: &[u32],
+    bl_hi: &[u32],
+    bl_sites: &[u32],
+) {
+    let nn = cg.nodes();
+    let mut seen_ind = DedupSpan.new();
+    for u in 0..nn {
+        if !kr.in_device.as_slice()[u] { continue; }
+        let bl = &bl_sites[bl_lo[u] as usize..bl_hi[u] as usize];
+        let a = cg.lo.as_slice()[u] as usize;
+        let b = cg.lo.as_slice()[u + 1] as usize;
+        for ei in a..b {
+            let v = cg.to.as_slice()[ei];
+            let st = cg.site.as_slice()[ei];
+            if search.contains(bl, st) { continue; }
+            if ve.bad_value.as_slice()[ei] || cg.kind.as_slice()[v as usize] == callgraph.NK_TABLE {
+                let mut site_tok = st;
+                if cg.kind.as_slice()[v as usize] != callgraph.NK_TABLE && ve.bad_site.as_slice()[ei] != NONE {
+                    site_tok = ve.bad_site.as_slice()[ei];
+                }
+                let (pf, ps, pz) = tok_or_node_span(cg, ds, md, lx, set, toks, u as% u32, site_tok);
+                if seen_ind.insert(0, pf, ps, pz) {
+                    d.begin(1102, "indirect");
+                    d.end(pf, ps, pz);
+                }
+            }
+        }
+    }
+
+    // Build deterministic CSR of walkable, non-blocked, non-spawn edges within `in_device`
+    // sorted by neighbor `(caller_decl_of, node)` so SCC cycles and bottoms-up propagation match
+    // declaration-id tie-breaking.
+    let mut dev_lo = col.filled(nn + 1, 0u32);
+    let mut dev_to = vec.Vec::<u32>.new();
+    let mut keys = vec.Vec::<u64>.new();
+    let mut nbs = vec.Vec::<u32>.new();
+    for u in 0..nn {
+        dev_lo.as_mut_slice()[u] = dev_to.len() as% u32;
+        if !kr.in_device.as_slice()[u] { continue; }
+        let bl = &bl_sites[bl_lo[u] as usize..bl_hi[u] as usize];
+        keys.clear();
+        nbs.clear();
+        for ei in cg.lo.as_slice()[u] as usize..cg.lo.as_slice()[u + 1] as usize {
+            let v = cg.to.as_slice()[ei];
+            if !kr.in_device.as_slice()[v as usize] { continue; }
+            let walkable = cg.e_direct.as_slice()[ei] || ve.ok_closure.as_slice()[ei];
+            if !walkable || cg.e_spawn.as_slice()[ei] || cg.kind.as_slice()[v as usize] == callgraph.NK_TABLE {
+                continue;
+            }
+            if search.contains(bl, cg.site.as_slice()[ei]) { continue; }
+            keys.push(search.pair(caller_decl_of(cg, v), v));
+            nbs.push(v);
+        }
+        let perm = sort.sort_perm(keys.as_slice());
+        for pi in 0..perm.len() {
+            dev_to.push(nbs.as_slice()[perm.as_slice()[pi] as usize]);
+        }
+    }
+    dev_lo.as_mut_slice()[nn] = dev_to.len() as% u32;
+
+    let (comp, count) = callgraph.sccs(nn, dev_lo.as_slice(), dev_to.as_slice());
+    let cu = count as usize;
+    let mut m_lo = col.filled(cu + 1, 0u32);
+    for v in 0..nn {
+        let c = comp.as_slice()[v] as usize;
+        if c < cu {
+            let mv = m_lo.as_slice()[c + 1] + 1;
+            m_lo.as_mut_slice()[c + 1] = mv;
+        }
+    }
+    for c in 0..cu {
+        let mv = m_lo.as_slice()[c + 1] + m_lo.as_slice()[c];
+        m_lo.as_mut_slice()[c + 1] = mv;
+    }
+    let mut fill = col.filled(cu, 0u32);
+    let mut members = col.filled(nn, 0u32);
+    for v in 0..nn {
+        let c = comp.as_slice()[v] as usize;
+        if c < cu {
+            let f = fill.as_slice()[c];
+            members.as_mut_slice()[(m_lo.as_slice()[c] + f) as usize] = v as% u32;
+            fill.as_mut_slice()[c] = f + 1;
+        }
+    }
+
+    // Bottom-up propagation of collective/warp/shared facts: Tarjan numbers sinks first (`c = 0..cu`).
+    // Every member of an SCC gets the sum of the SCC's own shared bytes plus each distinct external callee's.
+    let mut seen_ext = col.filled(nn, NONE);
+    for c in 0..cu {
+        let a = m_lo.as_slice()[c] as usize;
+        let b = m_lo.as_slice()[c + 1] as usize;
+        let mut scc_coll = false;
+        let mut scc_warp = false;
+        let mut scc_shared: u64 = 0;
+        let mut cross_shared: u64 = 0;
+        let tag = c as% u32;
+        for k in a..b {
+            let u = members.as_slice()[k] as usize;
+            if kr.has_collective.as_slice()[u] { scc_coll = true; }
+            if kr.has_warp_op.as_slice()[u] { scc_warp = true; }
+            scc_shared = scc_shared +| kr.shared_bytes.as_slice()[u];
+            for ei in dev_lo.as_slice()[u] as usize..dev_lo.as_slice()[u + 1] as usize {
+                let v = dev_to.as_slice()[ei] as usize;
+                if comp.as_slice()[v] as usize == c { continue; }
+                if kr.has_collective.as_slice()[v] { scc_coll = true; }
+                if kr.has_warp_op.as_slice()[v] { scc_warp = true; }
+                if seen_ext.as_slice()[v] != tag {
+                    seen_ext.as_mut_slice()[v] = tag;
+                    cross_shared = cross_shared +| kr.shared_bytes.as_slice()[v];
+                }
+            }
+        }
+        let tot = scc_shared +| cross_shared;
+        for k in a..b {
+            let u = members.as_slice()[k] as usize;
+            kr.shared_bytes.as_mut_slice()[u] = tot;
+            if scc_coll { kr.has_collective.as_mut_slice()[u] = true; }
+            if scc_warp { kr.has_warp_op.as_mut_slice()[u] = true; }
+        }
+    }
+
+    // Emit `E1102` base for cyclic device SCCs.
+    let mut seen_cyc = DedupSpan.new();
+    let mut name_buf = vec.Vec::<u8>.new();
+    for c in 0..cu {
+        let a = m_lo.as_slice()[c] as usize;
+        let b = m_lo.as_slice()[c + 1] as usize;
+        if b <= a { continue; }
+        let single = b - a == 1;
+        if single {
+            let u = members.as_slice()[a];
+            if !kr.in_device.as_slice()[u as usize] { continue; }
+            let mut self_loop = false;
+            for ei in dev_lo.as_slice()[u as usize] as usize..dev_lo.as_slice()[u as usize + 1] as usize {
+                if dev_to.as_slice()[ei] == u {
+                    self_loop = true;
+                    break;
+                }
+            }
+            if !self_loop { continue; }
+        }
+
+        let mut start = members.as_slice()[a];
+        let mut best_dist = kr.dist.as_slice()[start as usize];
+        let mut best_decl = caller_decl_of(cg, start);
+        for k in a + 1..b {
+            let v = members.as_slice()[k];
+            let dv = kr.dist.as_slice()[v as usize];
+            let dc = caller_decl_of(cg, v);
+            if dv < best_dist || (dv == best_dist && (dc < best_decl || (dc == best_decl && v < start))) {
+                start = v;
+                best_dist = dv;
+                best_decl = dc;
+            }
+        }
+
+        let cyc = find_scc_cycle(cg, dev_lo.as_slice(), dev_to.as_slice(), comp.as_slice(), c as% u32, start);
+        if cyc.len() == 0 { continue; }
+        let cl = cyc.len();
+        let last = cyc.as_slice()[cl - 1];
+        let ptok = find_edge_site(cg, ve, last, start);
+        let (pf, ps, pz) = tok_or_node_span(cg, ds, md, lx, set, toks, last, ptok);
+        if !seen_cyc.insert(0, pf, ps, pz) { continue; }
+
+        node_path(&mut name_buf, cg, sg, ds, md, nm, start);
+        d.begin(1102, "");
+        d.arg("name", name_buf.as_slice());
+        for i in 0..cl - 1 {
+            let cu_n = cyc.as_slice()[i];
+            let nx_n = cyc.as_slice()[i + 1];
+            let st = find_edge_site(cg, ve, cu_n, nx_n);
+            let (rf, rs, rz) = tok_or_node_span(cg, ds, md, lx, set, toks, cu_n, st);
+            d.role("cycle", rf, rs, rz);
+        }
+        d.end(pf, ps, pz);
+    }
+}
+
+fn glue_feat(cg: &callgraph.Graph, meta: &GpuModMeta, v: u32, tab: &types.Table) -> u8 {
+    if (v as usize) >= cg.nodes() || cg.kind.as_slice()[v as usize] != callgraph.NK_GLUE { return FEAT_NONE; }
+    let gty = cg.gty.as_slice()[v as usize];
+    if gty == NONE || gty == ERR || (gty as usize) >= tab.len() || tab.tag_of(gty) != types.TK_ADT { return FEAT_NONE; }
+    let adt_d = tab.a_of(gty);
+    if adt_d != NONE && (adt_d as usize) < meta.decl_feat.len() { return meta.decl_feat.as_slice()[adt_d as usize]; }
+    return FEAT_NONE;
+}
+
+// Computes `KernelReach` from `F_KERNEL` roots and emits `E1101` and `E1102` diagnostics when
+// `std.gpu` is present. Does nothing when `sg.gpu.gt.present()` is false.
+pub fn check(
+    d: &mut diag.Diags,
+    cg: &callgraph.Graph,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    toks: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    tc: &tc_rows.Typeck,
+    bk: &bkinds.BKinds,
+    sizes: &[u64],
+    aligns: &[u64],
+) -> KernelReach {
+    let nn = cg.nodes();
+    let mut kr = KernelReach.empty(nn);
+    if !sg.gpu.gt.present() || nn == 0 { return kr; }
+
+    let mut cur_layer = vec.Vec::<u32>.new();
+    for u in 0..nn {
+        if cg.kind.as_slice()[u] != callgraph.NK_FN { continue; }
+        let decl_u = cg.decl.as_slice()[u];
+        if decl_u != NONE && (decl_u as usize) < sg.gpu.is_kernel.len() && sg.gpu.is_kernel.as_slice()[decl_u as usize] && (decl_u as usize) < sg.gpu.sig_ok.len() && sg.gpu.sig_ok.as_slice()[decl_u as usize] {
+            kr.in_device.as_mut_slice()[u] = true;
+            kr.nearest_kernel.as_mut_slice()[u] = u as% u32;
+            kr.dist.as_mut_slice()[u] = 0;
+            cur_layer.push(u as% u32);
+        }
+    }
+    if cur_layer.len() == 0 { return kr; }
+
+    let meta = build_gpu_mod_meta(sg, ds, fl, md, nm);
+    let ve = classify_value_edges(cg);
+    let (rlo, rows) = callgraph.rows_by_decl(&tc.fx, ds.decls());
+    let ub = callgraph.byte_bounds(&sg.cx.tab, sizes, aligns, &tc.tq.pa);
+    let ix = inst.In.new(sg, ds, md, fl, tree, toks, tc, bk, nm, cut);
+    let mut st_ix = inst.St.new(sg.cx.tab.len(), ds);
+
+    let mut bl_lo = col.filled(nn, 0u32);
+    let mut bl_hi = col.filled(nn, 0u32);
+    let mut bl_sites = vec.Vec::<u32>.new();
+
+    let mut seen_e1101 = DedupSpan.new();
+    let mut layer_keys = vec.Vec::<u64>.new();
+    let mut edge_keys = vec.Vec::<u64>.new();
+    let mut edge_idx = vec.Vec::<u32>.new();
+    let mut next_layer = vec.Vec::<u32>.new();
+    let mut cur_dist: u32 = 0;
+
+    while cur_layer.len() > 0 {
+        layer_keys.clear();
+        for i in 0..cur_layer.len() {
+            let u = cur_layer.as_slice()[i];
+            layer_keys.push(search.pair(caller_decl_of(cg, u), u));
+        }
+        let lperm = sort.sort_perm(layer_keys.as_slice());
+        next_layer.clear();
+
+        for li in 0..lperm.len() {
+            let u = cur_layer.as_slice()[lperm.as_slice()[li] as usize];
+            let ns = scan_node(cg, sg, ds, tree, toks, &ix, &mut st_ix, rlo.as_slice(), rows.as_slice(), &meta, sizes, ub.as_slice(), u);
+            if ns.own_coll { kr.has_collective.as_mut_slice()[u as usize] = true; }
+            if ns.own_warp { kr.has_warp_op.as_mut_slice()[u as usize] = true; }
+            let sh_cur = kr.shared_bytes.as_slice()[u as usize] +| ns.own_shared;
+            kr.shared_bytes.as_mut_slice()[u as usize] = sh_cur;
+            let b_start = bl_sites.len();
+            bl_sites.extend_from_slice(ns.blocked_sites.as_slice());
+            let b_end = bl_sites.len();
+            bl_lo.as_mut_slice()[u as usize] = b_start as% u32;
+            bl_hi.as_mut_slice()[u as usize] = b_end as% u32;
+            if b_end > b_start + 1 {
+                let bl_sl = &mut bl_sites.as_mut_slice()[b_start..b_end];
+                let mut i: usize = 1;
+                while i < bl_sl.len() {
+                    let v = bl_sl[i];
+                    let mut j = i;
+                    while j > 0 && bl_sl[j - 1] > v {
+                        bl_sl[j] = bl_sl[j - 1];
+                        j = j - 1;
+                    }
+                    bl_sl[j] = v;
+                    i = i + 1;
+                }
+            }
+            for oi in 0..ns.ops.len() {
+                let op = &ns.ops.as_slice()[oi];
+                emit_e1101(d, &kr, cg, sg, ds, md, nm, lx, set, toks, &mut seen_e1101, op.feat, u, op.site, NONE);
+            }
+
+            let bl_ro = &bl_sites.as_slice()[b_start..b_end];
+            let a = cg.lo.as_slice()[u as usize] as usize;
+            let b = cg.lo.as_slice()[u as usize + 1] as usize;
+            edge_keys.clear();
+            edge_idx.clear();
+            for ei in a..b {
+                let st = cg.site.as_slice()[ei];
+                let v = cg.to.as_slice()[ei];
+                let key_st = if st == NONE then 0xffff_fffe else st;
+                edge_keys.push(search.pair(key_st, v));
+                edge_idx.push(ei as% u32);
+            }
+            let eperm = sort.sort_perm(edge_keys.as_slice());
+
+            for epi in 0..eperm.len() {
+                let ei = edge_idx.as_slice()[eperm.as_slice()[epi] as usize] as usize;
+                let v = cg.to.as_slice()[ei];
+                let st = cg.site.as_slice()[ei];
+                if search.contains(bl_ro, st) { continue; }
+                if cg.e_spawn.as_slice()[ei] {
+                    emit_e1101(d, &kr, cg, sg, ds, md, nm, lx, set, toks, &mut seen_e1101, FEAT_THREADS, u, st, v);
+                    continue;
+                }
+                let vd = caller_decl_of(cg, v);
+                // Panic trap stubs lower directly to device traps on GPU targets rather than calling runtime host bodies.
+                if !cg.e_value.as_slice()[ei] && vd != NONE && (vd as usize) < meta.decl_dev_stub.len() && meta.decl_dev_stub.as_slice()[vd as usize] {
+                    continue;
+                }
+                let df = if vd != NONE && (vd as usize) < meta.decl_feat.len() then meta.decl_feat.as_slice()[vd as usize] else glue_feat(cg, &meta, v, &sg.cx.tab);
+                if df != FEAT_NONE {
+                    emit_e1101(d, &kr, cg, sg, ds, md, nm, lx, set, toks, &mut seen_e1101, df, u, st, v);
+                    continue;
+                }
+                if vd != NONE && (vd as usize) < meta.decl_dev_stub.len() && meta.decl_dev_stub.as_slice()[vd as usize] {
+                    continue;
+                }
+                let walkable = cg.e_direct.as_slice()[ei] || ve.ok_closure.as_slice()[ei];
+                if !walkable || cg.kind.as_slice()[v as usize] == callgraph.NK_TABLE {
+                    continue;
+                }
+                if !kr.in_device.as_slice()[v as usize] {
+                    let nk = kr.nearest_kernel.as_slice()[u as usize];
+                    kr.in_device.as_mut_slice()[v as usize] = true;
+                    kr.nearest_kernel.as_mut_slice()[v as usize] = nk;
+                    kr.parent_node.as_mut_slice()[v as usize] = u;
+                    kr.parent_edge.as_mut_slice()[v as usize] = ei as% u32;
+                    kr.dist.as_mut_slice()[v as usize] = cur_dist + 1;
+                    next_layer.push(v);
+                }
+            }
+        }
+
+        cur_layer.clear();
+        cur_layer.extend_from_slice(next_layer.as_slice());
+        cur_dist = cur_dist + 1;
+    }
+
+    check_indirect_and_cycles(d, &mut kr, cg, &ve, sg, ds, md, nm, lx, set, toks, bl_lo.as_slice(), bl_hi.as_slice(), bl_sites.as_slice());
+    return kr;
+}

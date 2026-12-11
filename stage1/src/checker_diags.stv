@@ -10,6 +10,7 @@ import diag_forget;
 import diag_tc;
 import files;
 import flat_bounds;
+import gpu_space;
 import holds;
 import intern;
 import items;
@@ -21,9 +22,12 @@ import source;
 import spawn_scope;
 import static_mut;
 import static_sync;
+import tc_facts;
 import tc_gates;
 import tc_rows;
 import typedepth;
+import unsafety;
+import std.vec;
 
 // The checker's diagnostics into d: the names it rejects (and the bodies where stage0's checker
 // reports one an earlier stage of this one words: `body_marks`), its own rows, the lowering gates of
@@ -31,8 +35,8 @@ import typedepth;
 // bounds and view rule of steps, contract clauses, views given to `forget`, and the nesting of
 // body types.
 // Whether a signature has a bound whose answer is not given (`flat_bounds.check`), and
-// whether a contract clause has no answer (`clauses.check`).
-pub fn report(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, rows: &resdiag.Rows, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, target: &[u8]) -> (bool, bool) {
+// whether a contract clause has no answer (`clauses.check`), plus any bodies failing `gpu_space`.
+pub fn report_with(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, rows: &resdiag.Rows, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, target: &[u8], mark_gpu: bool) -> (bool, bool, vec.Vec<u32>) {
     c.fx.name_errors(rows, ds, t, tree);
     body_marks.mark(c, sg, rows, ds, t, tree);
     diag_tc.typeck_diags(d, c, sg, ds, md, nm, lx, set, t, tree);
@@ -41,10 +45,17 @@ pub fn report(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ro
     static_mut.report(d, c, ds, md, fl, nm, lx, set, t, tree);
     static_sync.report(d, c, sg, ds, nm, lx, set, t, tree);
     let gap = flat_bounds.check(d, c, sg, ds, md, nm, lx, set, t, cut, tree);
+    let gpu_err = gpu_space.collect(d, c, sg, ds, md, nm, lx, set, t, cut, tree);
+    if mark_gpu { unsafety.mark(c, gpu_err.as_slice(), tc_facts.B_ERROR); }
     let open = clauses.check(d, c, sg, ds, nm, lx, set, t, cut, tree);
     diag_forget.forget_views(d, c, sg, ds, md, nm, lx, set, t, cut);
     typedepth.body_types(d, c, lx, set, t);
     holds.body_depths(d, c, sg, ds, md, lx, set, t, tree);
     typedepth.closure_envs(d, c, sg, ds, lx, set, t, cut, tree);
+    return (gap, open, gpu_err);
+}
+
+pub fn report(d: &mut diag.Diags, c: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, rows: &resdiag.Rows, ds: &decls.Decls, md: &modules.Modules, fl: &files.FileList, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, target: &[u8]) -> (bool, bool) {
+    let (gap, open, _) = report_with(d, c, sg, rows, ds, md, fl, nm, lx, set, t, cut, tree, target, true);
     return (gap, open);
 }

@@ -5,13 +5,15 @@
 // Classes: `.pred` for bool; `.b16` for 8- and 16-bit ints (an 8-bit value is kept sign- or
 // zero-extended to 16 bits after every op, so compares and widening read it as is); `.b32` for
 // 32-bit ints and char; `.b64` for 64-bit ints, usize, isize and thin pointers; `.f32` and `.f64`
-// for floats; `MEM` for non-scalar `.param` types laid out in memory (aggregates, fat pointers,
-// vectors, masks, 16-bit floats). Any other type has no register or param layout.
+// for floats; `AGG` for aggregates/fat pointers in `.local` buffers; `MEM` for non-scalar
+// `.param` types without register or `.local` lowering (vectors, masks, 16-bit floats). Any
+// other type has no register or param layout.
 import be.layout;
 import ir.bytes;
 import ir.model;
 import ir.types;
 import ir.vtypes;
+import std.idx;
 import std.vec;
 
 pub const NONE: u8 = 255;
@@ -21,16 +23,17 @@ pub const B32: u8 = 2;
 pub const B64: u8 = 3;
 pub const F32: u8 = 4;
 pub const F64: u8 = 5;
+pub const AGG: u8 = 6;
 pub const N_CLASSES: usize = 6;
-pub const MEM: u8 = 6;
+pub const MEM: u8 = 7;
 
 // Whether class c is one of the virtual `.reg` classes (`PRED`..`F64`).
 pub fn is_reg(c: u8) -> bool {
     return c < N_CLASSES as% u8;
 }
 
-// The register class of type t (`MEM` for aggregate/fat/vector/mask/f16 types, `NONE` when t has
-// neither a PTX register nor a `.param .align A .b8` layout).
+// The scalar register class of type t (`MEM` for vector/mask/f16 types, `NONE` for aggregates/fat
+// pointers or types with neither a PTX register nor a `.param .align A .b8` layout).
 pub fn class_of(m: &model.Module, t: u32) -> u8 {
     let c = vtypes.classify(m, t);
     if c.k == vtypes.K_BOOL { return PRED; }
@@ -45,10 +48,18 @@ pub fn class_of(m: &model.Module, t: u32) -> u8 {
         return MEM;
     }
     let tag = m.types.tag_of(t);
-    if c.k == vtypes.K_FAT || c.k == vtypes.K_AGG || tag == types.TK_VECTOR || tag == types.TK_MASK {
+    if tag == types.TK_VECTOR || tag == types.TK_MASK {
         return MEM;
     }
     return NONE;
+}
+
+// Whether type t has a valid aggregate/fat-ptr/fn-value `.local` buffer lowering under `l`.
+pub fn is_agg_type(m: &model.Module, l: &layout.Layouts, t: u32) -> bool {
+    let sh = l.shape(t);
+    if sh == layout.SH_NONE || sh == layout.SH_BYTES { return false; }
+    let c = vtypes.classify(m, t);
+    return c.k == vtypes.K_AGG || c.k == vtypes.K_FAT || c.k == vtypes.K_FN;
 }
 
 fn prefix(c: u8) -> &str {
@@ -60,41 +71,69 @@ pub fn reg_type(c: u8) -> &str {
     return if c == PRED then ".pred" else if c == B16 then ".b16" else if c == B32 then ".b32" else if c == B64 then ".b64" else if c == F32 then ".f32" else ".f64";
 }
 
-// The registers of one body: per value its class and number, per class the next free number.
+// The registers and `.local` buffers of one body.
 pub struct Regs {
     pub cls: vec.Vec<u8>,
     pub num: vec.Vec<u32>,
     next: vec.Vec<u32>,
+    pub local_sz: vec.Vec<u64>,
+    pub local_al: vec.Vec<u64>,
 }
 
 impl Regs {
-    // Registers for the nv values of fn f; `bad` is the first value whose type has no class (or
-    // whose `MEM` type has no layout), or nv when every value is valid.
-    pub fn assign(m: &model.Module, l: &layout.Layouts, f: usize) -> (Regs, usize) {
+    // Registers and `.local` slots for the nv values of fn f; `bad` is the first value whose
+    // type cannot live in a PTX register, `MEM` param, or laid-out `.local` buffer, or nv when all fit.
+    pub fn assign_with_layout(m: &model.Module, l: &layout.Layouts, f: usize) -> (Regs, usize) {
         let vlo = m.fn_val_lo.as_slice()[f] as usize;
         let nv = m.fn_val_n.as_slice()[f] as usize;
-        let mut r = Regs.{ cls: vec.Vec::<u8>.with_capacity(nv), num: vec.Vec::<u32>.with_capacity(nv), next: vec.Vec::<u32>.new() };
+        let mut r = Regs.{
+            cls: vec.Vec::<u8>.with_capacity(nv),
+            num: vec.Vec::<u32>.with_capacity(nv),
+            next: vec.Vec::<u32>.new(),
+            local_sz: vec.Vec::<u64>.new(),
+            local_al: vec.Vec::<u64>.new(),
+        };
         for _ in 0..N_CLASSES {
             r.next.push(0);
         }
         let mut bad = nv;
         for v in 0..nv {
-            let ty = m.val_ty.as_slice()[vlo + v];
-            let c = class_of(m, ty);
-            if c == NONE || (c == MEM && l.err(ty) != layout.E_OK) {
-                if bad == nv { bad = v; }
-                r.cls.push(B32);
-                r.num.push(0);
-            } else if c == MEM {
-                r.cls.push(MEM);
-                r.num.push(0);
-            } else {
+            let t = m.val_ty.as_slice()[vlo + v];
+            let c = class_of(m, t);
+            if c == MEM {
+                if l.err(t) != layout.E_OK {
+                    if bad == nv { bad = v; }
+                    r.cls.push(B32);
+                    r.num.push(0);
+                } else {
+                    r.cls.push(MEM);
+                    r.num.push(0);
+                }
+            } else if c != NONE {
                 r.cls.push(c);
                 let n = r.fresh(c);
                 r.num.push(n);
+            } else if is_agg_type(m, l, t) {
+                r.cls.push(AGG);
+                let sz = l.size(t);
+                if sz == 0 {
+                    r.num.push(idx.NONE);
+                } else {
+                    let s = r.fresh_local(sz, l.alignment(t));
+                    r.num.push(s);
+                }
+            } else {
+                if bad == nv { bad = v; }
+                r.cls.push(B32);
+                r.num.push(0);
             }
         }
         return (r, bad);
+    }
+
+    pub fn assign(m: &model.Module, f: usize) -> (Regs, usize) {
+        let l = layout.Layouts.compute(m);
+        return Regs.assign_with_layout(m, &l, f);
     }
 
     // A new register of class c.
@@ -104,7 +143,15 @@ impl Regs {
         return n;
     }
 
-    // The `.reg` lines of every class in use.
+    // A new `.local` byte buffer `__s<id>` of size `sz` and alignment `al`.
+    pub fn fresh_local(&mut self, sz: u64, al: u64) -> u32 {
+        let id = self.local_sz.len() as% u32;
+        self.local_sz.push(if sz == 0 then 1u64 else sz);
+        self.local_al.push(if al == 0 then 1u64 else al);
+        return id;
+    }
+
+    // The `.reg` and `.local` lines of the body.
     pub fn decls(&self, out: &mut vec.Vec<u8>) {
         for c in 0..N_CLASSES {
             let n = self.next.as_slice()[c];
@@ -117,6 +164,15 @@ impl Regs {
             bytes.push_u32(out, n);
             bytes.push_str(out, ">;\n");
         }
+        for s in 0..self.local_sz.len() {
+            bytes.push_str(out, "\t.local .align ");
+            bytes.push_u64(out, self.local_al.as_slice()[s]);
+            bytes.push_str(out, " .b8 __s");
+            bytes.push_u64(out, s as u64);
+            out.push(91);
+            bytes.push_u64(out, self.local_sz.as_slice()[s]);
+            bytes.push_str(out, "];\n");
+        }
     }
 }
 
@@ -124,4 +180,10 @@ impl Regs {
 pub fn push_reg(out: &mut vec.Vec<u8>, c: u8, n: u32) {
     bytes.push_str(out, prefix(c));
     bytes.push_u32(out, n);
+}
+
+// The name of `.local` buffer s.
+pub fn push_local(out: &mut vec.Vec<u8>, s: u32) {
+    bytes.push_str(out, "__s");
+    bytes.push_u32(out, s);
 }

@@ -612,6 +612,7 @@ fn intrinsic(prog: &Program, d: DeclId) -> Option<(Effects, OpKind)> {
             | Kind::MainAddr
             | Kind::SignalHandlerAddr
             | Kind::SiteTable
+            | Kind::GpuTable
             | Kind::PcTable
             | Kind::StackTable
             | Kind::ThreadBlock

@@ -13,6 +13,7 @@ import consteval;
 import decls;
 import generated.node_kinds;
 import generated.terminals;
+import gpu_types;
 import mb;
 import mir;
 import resolve;
@@ -1066,38 +1067,50 @@ impl mb.Builder {
         self.tmp.clear();
         let mut nf: u32 = 0;
         let rf = x.sg.rfrom.row(decl);
-        if is_ty(ret) && rf.len() > 0 && self.ref_like(x, ret) {
-            // every entry is one the signature check accepted: by param, `copy` last, each once
-            if search.contains(x.bad_from, x.ds.item.as_slice()[decl]) {
-                self.unknown(mir.Q_CALLEE);
-                return;
-            }
-            self.tmp64.clear();
-            for j in 0..rf.len() {
-                self.tmp64.push(((rf[j] & 0xffff_ffff) << 1) | (rf[j] >> 32));
-            }
-            let perm = sort.sort_perm(self.tmp64.as_slice());
-            for j in 0..perm.len() {
-                let w = self.tmp64.as_slice()[perm.as_slice()[j] as usize] as% u32;
-                if nf > 0 && self.tmp.as_slice()[self.tmp.len() - 1] == w { continue; }
-                self.tmp.push(w);
-                nf = nf + 1;
+        let is_kl = x.fx.kind.as_slice()[row] == tc_facts.T_KERNEL_LAUNCH;
+        if is_ty(ret) && (rf.len() > 0 || is_kl) && self.ref_like(x, ret) {
+            if is_kl {
+                for j in 2..k {
+                    if self.p_mode.as_slice()[first + j] != mir.O_CONST && self.ref_like(x, self.p_ty.as_slice()[first + j]) {
+                        self.tmp.push((j as% u32) << 1);
+                        nf = nf + 1;
+                    }
+                }
+            } else {
+                // every entry is one the signature check accepted: by param, `copy` last, each once
+                if search.contains(x.bad_from, x.ds.item.as_slice()[decl]) {
+                    self.unknown(mir.Q_CALLEE);
+                    return;
+                }
+                self.tmp64.clear();
+                for j in 0..rf.len() {
+                    self.tmp64.push(((rf[j] & 0xffff_ffff) << 1) | (rf[j] >> 32));
+                }
+                let perm = sort.sort_perm(self.tmp64.as_slice());
+                for j in 0..perm.len() {
+                    let w = self.tmp64.as_slice()[perm.as_slice()[j] as usize] as% u32;
+                    if nf > 0 && self.tmp.as_slice()[self.tmp.len() - 1] == w { continue; }
+                    self.tmp.push(w);
+                    nf = nf + 1;
+                }
             }
         }
         let mut ns: u32 = 0;
-        let pf = x.sg.pfrom.row(decl);
-        for j in 0..pf.len() {
-            let target = (pf[j] >> 33) as usize;
-            let source = ((pf[j] >> 1) & 0xffff_ffff) as usize;
-            if target >= k || source >= k { continue; }
-            if self.p_mode.as_slice()[first + target] == mir.O_CONST || self.p_mode.as_slice()[first + source] == mir.O_CONST { continue; }
-            let tt = self.p_ty.as_slice()[first + target];
-            let mut into = !is_ty(tt);
-            if is_ty(tt) && (x.sg.cx.tab.tag_of(tt) == types.TK_REF || x.sg.cx.tab.tag_of(tt) == types.TK_PTR) { into = self.ref_like(x, x.sg.cx.tab.b_of(tt)); }
-            if !self.ref_like(x, self.p_ty.as_slice()[first + source]) { continue; }
-            self.tmp.push((target as% u32) << 1 | (if into then 1u32 else 0u32));
-            self.tmp.push((source as% u32) << 1 | (pf[j] & 1) as% u32);
-            ns = ns + 1;
+        if !is_kl {
+            let pf = x.sg.pfrom.row(decl);
+            for j in 0..pf.len() {
+                let target = (pf[j] >> 33) as usize;
+                let source = ((pf[j] >> 1) & 0xffff_ffff) as usize;
+                if target >= k || source >= k { continue; }
+                if self.p_mode.as_slice()[first + target] == mir.O_CONST || self.p_mode.as_slice()[first + source] == mir.O_CONST { continue; }
+                let tt = self.p_ty.as_slice()[first + target];
+                let mut into = !is_ty(tt);
+                if is_ty(tt) && (x.sg.cx.tab.tag_of(tt) == types.TK_REF || x.sg.cx.tab.tag_of(tt) == types.TK_PTR) { into = self.ref_like(x, x.sg.cx.tab.b_of(tt)); }
+                if !self.ref_like(x, self.p_ty.as_slice()[first + source]) { continue; }
+                self.tmp.push((target as% u32) << 1 | (if into then 1u32 else 0u32));
+                self.tmp.push((source as% u32) << 1 | (pf[j] & 1) as% u32);
+                ns = ns + 1;
+            }
         }
         let s = self.put_temp(x, m, mir.RV_CALL, k, ret, n);
         if s != NONE {
@@ -1118,6 +1131,45 @@ impl mb.Builder {
             self.terminate(mir.T_UNREACHABLE, NONE, NONE);
             self.never_value();
         }
+    }
+
+    // Finishes `k.launch(&s, grid, args...)`: `NF` holds only buffer args (`PK_IN`/`PK_OUT`/
+    // `PK_ATOMIC_OUT`), excluding `&s`, `grid`, and scalar `Flat` args (`from <bufs>`).
+    pub fn klaunch_finish(&mut self, x: &mb.In, m: &mut mir.Mir, n: usize, row: usize, k: usize, ret: u32, end: u32) {
+        let kd = x.fx.decl.as_slice()[row] as usize;
+        let paren = x.fx.tok.as_slice()[row];
+        if !self.open() {
+            self.drop_pending(k);
+            self.value(mb.V_NEVER, 0, 0, 0, NONE);
+            return;
+        }
+        self.tmp.clear();
+        let mut nf: u32 = 0;
+        if is_ty(ret) && self.ref_like(x, ret) && kd < x.sg.gpu.is_kernel.len() {
+            let pks = x.sg.gpu.param_row(kd as% u32);
+            for j in 2..k {
+                let pi = 1 + (j - 2);
+                if pi < pks.len() && (pks[pi] == gpu_types.PK_IN || pks[pi] == gpu_types.PK_OUT || pks[pi] == gpu_types.PK_ATOMIC_OUT) {
+                    self.tmp.push((j as% u32) << 1);
+                    nf = nf + 1;
+                }
+            }
+        }
+        let s = self.put_temp(x, m, mir.RV_CALL, k, ret, n);
+        if s != NONE {
+            let si = s as usize;
+            self.stm.x.as_mut_slice()[si] = paren;
+            self.stm.aux.as_mut_slice()[si] = row as% u32;
+            if nf > 0 {
+                let f = self.stm.flags.as_slice()[si];
+                self.stm.flags.as_mut_slice()[si] = f | mir.SF_NAMED;
+            }
+            self.stm.w_lo.as_mut_slice()[si] = (m.words.len() - m.lo(self.body, mir.P_WORD)) as% u32;
+            self.stm.nf.as_mut_slice()[si] = nf;
+            self.stm.ns.as_mut_slice()[si] = 0;
+            m.words.extend_from_slice(self.tmp.as_slice());
+        }
+        if end != NONE { self.name_step(x, m, n, end); }
     }
 
     // ---------- chains ----------
@@ -1211,7 +1263,7 @@ impl mb.Builder {
         if qk == terminals.T_DOT_L_BRACE {
             return k == tc_facts.T_STRUCT || k == tc_facts.T_VARIANT;
         }
-        return k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_VARIANT;
+        return k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_VARIANT || k == tc_facts.T_KERNEL_LAUNCH;
     }
 
     // The call or struct literal at token p that ends the chain of row n, its `count` operands
@@ -1224,7 +1276,7 @@ impl mb.Builder {
             return;
         }
         let k = x.fx.kind.as_slice()[r as usize];
-        if k == tc_facts.T_FN || k == tc_facts.T_TRAIT {
+        if k == tc_facts.T_FN || k == tc_facts.T_TRAIT || k == tc_facts.T_KERNEL_LAUNCH {
             self.operands(n, list, count, OM_CALL, r);
         } else if k == tc_facts.T_VARIANT || k == tc_facts.T_STRUCT {
             self.operands(n, list, count, OM_MAKE, r);

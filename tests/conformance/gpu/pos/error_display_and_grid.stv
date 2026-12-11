@@ -1,0 +1,103 @@
+//~ CHECK-ONLY
+// Verifies Error/Limit/CheckKind Display formatting, Grid1/Grid2 cover math, and WarpMask ops.
+import std.debug;
+import std.gpu;
+import std.mem;
+import std.string;
+
+fn check_eq(got: string.String, want: &str) {
+    debug.assert(mem.str_bytes(got.as_str()).eq(mem.str_bytes(want)), want);
+}
+
+fn main() {
+    let e1 = gpu.Error.NoDriver.{ reason: string.String.from_str("libcuda.so.1 missing") };
+    check_eq(f"{e1}", "no CUDA driver: libcuda.so.1 missing");
+
+    let e2 = gpu.Error.DriverTooOld.{ found: 10020, needed: 11010 };
+    check_eq(f"{e2}", "CUDA driver too old: version 10020, need 11010 or newer");
+
+    let e3 = gpu.Error.NoDevice;
+    check_eq(f"{e3}", "no CUDA device");
+
+    let e4 = gpu.Error.CcTooLow.{ device: 0, found: (7, 5), needed: (8, 6) };
+    check_eq(f"{e4}", "CUDA device 0 has compute capability 7.5, need 8.6 or higher");
+
+    let e5 = gpu.Error.OutOfMemory.{ bytes: 4096 };
+    check_eq(f"{e5}", "CUDA device out of memory: allocating 4096 bytes");
+
+    let l1 = gpu.Error.LaunchConfig.{ kernel_name: string.String.from_str("saxpy"), limit: gpu.Limit.GridShape, value: 0, max: 0 };
+    check_eq(f"{l1}", "launch of kernel saxpy: grid shape does not match the kernel's thread witness");
+
+    let l2 = gpu.Error.LaunchConfig.{ kernel_name: string.String.from_str("saxpy"), limit: gpu.Limit.BlockSize, value: 2048, max: 1024 };
+    check_eq(f"{l2}", "launch of kernel saxpy: block size 2048 exceeds the device limit 1024");
+
+    let l3 = gpu.Error.LaunchConfig.{ kernel_name: string.String.from_str("reduce"), limit: gpu.Limit.WarpMultiple, value: 48, max: 32 };
+    check_eq(f"{l3}", "launch of kernel reduce: block size 48 is not a multiple of 32");
+
+    let l4 = gpu.Error.LaunchConfig.{ kernel_name: string.String.from_str("big"), limit: gpu.Limit.GridSize, value: 99, max: 64 };
+    check_eq(f"{l4}", "launch of kernel big: grid size 99 exceeds the limit 64");
+
+    let l5 = gpu.Error.LaunchConfig.{ kernel_name: string.String.from_str("tile"), limit: gpu.Limit.SharedMem, value: 65536, max: 49152 };
+    check_eq(f"{l5}", "launch of kernel tile: 65536 bytes of shared memory exceed the device limit 49152");
+
+    let ke = gpu.Error.KernelError.{
+        kernel_name: string.String.from_str("saxpy"),
+        span: gpu.Span.{ file: string.String.from_str("app.stv"), line: 12, col: 9 },
+        kind: gpu.CheckKind.Bounds,
+        block: [1, 2, 0],
+        thread: [3, 4, 5],
+    };
+    check_eq(f"{ke}", "kernel saxpy failed: index out of bounds at app.stv:12:9 (block [1, 2, 0], thread [3, 4, 5])");
+
+    let ke2 = gpu.Error.KernelError.{
+        kernel_name: string.String.from_str("k"),
+        span: gpu.Span.{ file: string.String.from_str("m.stv"), line: 3, col: 1 },
+        kind: gpu.CheckKind.Overflow,
+        block: [0, 0, 0],
+        thread: [7, 0, 0],
+    };
+    check_eq(f"{ke2}", "kernel k failed: integer overflow at m.stv:3:1 (block [0, 0, 0], thread [7, 0, 0])");
+
+    let ke3 = gpu.Error.KernelError.{
+        kernel_name: string.String.from_str("k"),
+        span: gpu.Span.{ file: string.String.from_str("m.stv"), line: 4, col: 2 },
+        kind: gpu.CheckKind.DivZero,
+        block: [0, 0, 0],
+        thread: [0, 0, 0],
+    };
+    check_eq(f"{ke3}", "kernel k failed: division by zero at m.stv:4:2 (block [0, 0, 0], thread [0, 0, 0])");
+
+    let ke4 = gpu.Error.KernelError.{
+        kernel_name: string.String.from_str("k"),
+        span: gpu.Span.{ file: string.String.from_str("m.stv"), line: 5, col: 6 },
+        kind: gpu.CheckKind.Shift,
+        block: [0, 0, 0],
+        thread: [1, 0, 0],
+    };
+    check_eq(f"{ke4}", "kernel k failed: shift amount out of range at m.stv:5:6 (block [0, 0, 0], thread [1, 0, 0])");
+
+    let de = gpu.Error.Driver.{
+        call: string.String.from_str("cuDeviceGet"),
+        code: 101,
+        name: string.String.from_str("CUDA_ERROR_INVALID_DEVICE"),
+        text: string.String.from_str("invalid device ordinal"),
+    };
+    check_eq(f"{de}", "CUDA driver error in cuDeviceGet: CUDA_ERROR_INVALID_DEVICE (101): invalid device ordinal");
+
+    // Grid1 & Grid2 math
+    let g0 = gpu.Grid1.cover(0, 256);
+    debug.assert(g0.blocks() == 0 && g0.block_size() == 256u32, "empty Grid1");
+    let g1 = gpu.Grid1.cover(257, 256);
+    debug.assert(g1.blocks() == 2 && g1.block_size() == 256u32, "rounded Grid1");
+    let g2 = gpu.Grid2.cover(65, 32, 32, 16);
+    let (bx, by) = g2.blocks();
+    debug.assert(bx == 3 && by == 2, "rounded Grid2");
+
+    // WarpMask ops
+    let a = gpu.WarpMask.from_bits(0x0F0F_00FFu32);
+    let b = gpu.WarpMask.from_bits(0x00FF_0F0Fu32);
+    debug.assert((a & b).to_bits() == 0x000F_000Fu32, "and");
+    debug.assert((a | b).to_bits() == 0x0FFF_0FFFu32, "or");
+    debug.assert((a ^ b).to_bits() == 0x0FF0_0FF0u32, "xor");
+    debug.assert((~gpu.WarpMask.none()).to_bits() == gpu.WarpMask.all().to_bits(), "not none == all");
+}

@@ -1,0 +1,105 @@
+// Tests of GPU control-flow uniformity (`E1105`) and loop divergence warnings (`E1112`).
+import fmt_cmd;
+import test_gpu_space;
+import test_kit;
+import std.debug;
+import std.string;
+
+test fn e1105_non_uniform_collectives_and_summaries() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\nfn helper_coll(t: &gpu.Thread1) -> f32 {\n    return gpu.block_reduce_add(t, 1.0f32);\n}\n");
+    bad.push_str("fn dev_cond(t: &gpu.Thread1) -> bool {\n    return t.local() < 16;\n}\n");
+    bad.push_str("kernel fn k_if(t: gpu.Thread1) {\n    if t.local() < 16 {\n        let _ = gpu.block_reduce_add(&t, 1.0f32);\n    }\n}\n");
+    bad.push_str("kernel fn k_nested(t: gpu.Thread1) {\n    let c = dev_cond(&t);\n    if c {\n        let _ = helper_coll(&t);\n    }\n}\n");
+    bad.push_str("kernel fn k_early_ret(t: gpu.Thread1) {\n    if t.local() == 0 { return; }\n    unsafe(\"barrier\") { gpu.barrier(); }\n}\n");
+    bad.push_str("kernel fn k_loop_cont(t: gpu.Thread1) {\n");
+    bad.push_str("    for i in 0usize..4usize {\n        if t.local() == i { continue; }\n        unsafe(\"barrier\") { gpu.barrier(); }\n    }\n}\n");
+    bad.push_str("kernel fn k_loop_break(t: gpu.Thread1) {\n");
+    bad.push_str("    let mut i: usize = 0;\n    loop {\n        if t.local() == i { break; }\n        unsafe(\"barrier\") { gpu.barrier(); }\n        i = i + 1;\n    }\n}\n");
+    bad.push_str("kernel fn k_while_after(t: gpu.Thread1) {\n");
+    bad.push_str("    let mut i: usize = 0;\n    while i < t.local() {\n        i = i + 1;\n    }\n    let _ = gpu.block_reduce_add(&t, i as~ f32);\n}\n");
+    bad.push_str("kernel fn k_carried(t: gpu.Thread1, n: usize) {\n");
+    bad.push_str("    let mut flag = 0usize;\n    let mut i: usize = 0;\n    while i < n {\n");
+    bad.push_str("        if flag > 0 {\n            unsafe(\"barrier\") { gpu.barrier(); }\n        }\n        flag = t.local();\n        i = i + 1;\n    }\n}\nfn main() {}\n");
+    let rb = test_gpu_space.check_src(bad.as_str());
+    let bb = rb.err.as_slice();
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "E1105 exits user");
+    debug.assert(test_gpu_space.count_code(&rb.observed, 0, 1105) == 7, "all 7 non-uniform collective/CDT/WGSL cases emit E1105");
+    debug.assert(test_kit.has(bb, "in non-uniform control flow"), "E1105 message");
+    debug.assert(test_kit.has(bb, "non-uniform value here"), "E1105 source label");
+}
+
+test fn e1105_uniform_and_reconvergent_positives() {
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\nfn dev_red(t: &gpu.Thread1, v: f32) -> f32 {\n    return gpu.block_reduce_add(t, v);\n}\n");
+    good.push_str("kernel fn ok_uniform(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, mode: u32) {\n");
+    good.push_str("    let b = t.block();\n    let v = x.get(0);\n");
+    good.push_str("    if mode > 0u32 && b == 0 {\n        let s = dev_red(&t, v);\n");
+    good.push_str("        if s > 0.0f32 {\n            unsafe(\"all threads in block enter together\") { gpu.barrier(); }\n        }\n    }\n");
+    good.push_str("    let mut k = 0i32;\n    if t.local() < 16 {\n        k = 1;\n    } else {\n        k = 2;\n    }\n");
+    good.push_str("    let out_v = gpu.block_reduce_add(&t, k as~ f32);\n");
+    good.push_str("    for j in 0usize..4usize {\n        if j % 2 == 0 {\n            let _ = gpu.block_reduce_add(&t, out_v);\n        }\n    }\n");
+    good.push_str("    match y.at(t) {\n        Option.Some(p) => { *p = out_v; }\n        Option.None => {}\n    }\n}\nfn main() {}\n");
+    let rg = test_gpu_space.check_src(good.as_str());
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "uniform, block-uniform, collective-result, balanced-reconverge pass cleanly");
+}
+
+test fn e1112_loop_divergence_warnings() {
+    let mut warn_src = string.String.new();
+    warn_src.push_str("import std.gpu;\nkernel fn warn_loop(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, n: usize) {\n");
+    warn_src.push_str("    let mut acc = 0.0f32;\n    let mut i: usize = 0;\n");
+    warn_src.push_str("    while i < n {\n        if x.get(t.global()) > 0.0f32 {\n            acc = acc + 1.0f32;\n        }\n        i = i + 1;\n    }\n");
+    warn_src.push_str("    match y.at(t) {\n        Option.Some(p) => { *p = acc; }\n        Option.None => {}\n    }\n}\nfn main() {}\n");
+    let rw = test_gpu_space.check_src(warn_src.as_str());
+    let bw = rw.err.as_slice();
+    debug.assert(rw.code == fmt_cmd.EXIT_OK, "E1112 is a warning, exit 0");
+    debug.assert(test_gpu_space.count_code(&rw.observed, 1, 1112) == 1, "divergent branch inside loop emits 1 E1112 warning");
+    debug.assert(test_kit.has(bw, "branch on a thread-varying value inside a loop"), "E1112 message");
+    debug.assert(test_kit.has(bw, "varies per thread here"), "E1112 source label");
+
+    let mut clean_src = string.String.new();
+    clean_src.push_str("import std.gpu;\nkernel fn clean_branches(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, n: usize) {\n");
+    clean_src.push_str("    let mut acc = 0.0f32;\n    if t.local() < 16 {\n        acc = 1.0f32;\n    }\n");
+    clean_src.push_str("    for i in 0usize..n {\n        if i % 2 == 0 {\n            let cond = x.get(t.global()) > 0.0f32;\n");
+    clean_src.push_str("            acc = cond.select(acc + 1.0f32, acc);\n        }\n    }\n");
+    clean_src.push_str("    match y.at(t) {\n        Option.Some(p) => { *p = acc; }\n        Option.None => {}\n    }\n}\nfn main() {}\n");
+    let rc = test_gpu_space.check_src(clean_src.as_str());
+    debug.assert(rc.code == fmt_cmd.EXIT_OK && rc.err.len() == 0, "non-loop branch, uniform loop branch, and bool.select emit 0 E1112");
+}
+
+test fn e1105_closures_cf_mask_refs_and_grid2() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\nfn helper_val(v: u32) {\n    if v > 0u32 { unsafe(\"barrier\") { gpu.barrier(); } }\n}\n");
+    bad.push_str("fn helper_ref(p: &usize) {\n    if *p > 0usize { unsafe(\"barrier\") { gpu.barrier(); } }\n}\n");
+    bad.push_str("kernel fn k_cf_helper(t: gpu.Thread1) {\n");
+    bad.push_str("    let mut x = 0u32;\n    if t.local() == 0 { x = 1u32; }\n    helper_val(x);\n}\n");
+    bad.push_str("kernel fn k_ref_helper(t: gpu.Thread1) {\n");
+    bad.push_str("    let v = t.local();\n    helper_ref(&v);\n}\n");
+    bad.push_str("kernel fn k_cl_capture(t: gpu.Thread1) {\n");
+    bad.push_str("    let v = t.local();\n    let f = fn() { if v > 0usize { unsafe(\"barrier\") { gpu.barrier(); } } };\n    f();\n}\n");
+    bad.push_str("kernel fn k_cl_param(t: gpu.Thread1) {\n");
+    bad.push_str("    let f = fn(v: usize) { if v > 0usize { unsafe(\"barrier\") { gpu.barrier(); } } };\n    f(t.local());\n}\n");
+    bad.push_str("kernel fn k_cl_cf(t: gpu.Thread1) {\n");
+    bad.push_str("    let f = fn() { unsafe(\"barrier\") { gpu.barrier(); } };\n    if t.local() == 0 { f(); }\n}\n");
+    bad.push_str("kernel fn k_cl_mut_cap(t: gpu.Thread1) {\n");
+    bad.push_str("    let mut x = 0usize;\n    let f = fn(w: &gpu.Thread1) { x = w.local(); };\n    f(&t);\n");
+    bad.push_str("    if x > 0usize { unsafe(\"barrier\") { gpu.barrier(); } }\n}\nfn main() {}\n");
+    let rb = test_gpu_space.check_src(bad.as_str());
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "closure/cf/ref E1105 cases exit user");
+    debug.assert(test_gpu_space.count_code(&rb.observed, 0, 1105) == 6, "all 6 helper/ref/closure/mut-capture E1105 paths emit E1105");
+
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\nfn helper_ok(v: u32) {\n    if v > 0u32 { unsafe(\"barrier\") { gpu.barrier(); } }\n}\n");
+    good.push_str("kernel fn k_ok(t: gpu.Thread1, n: usize) {\n");
+    good.push_str("    let g2 = gpu.Grid2.cover(64, 64, 8u32, 8u32);\n    let bs = g2.block_size();\n");
+    good.push_str("    if bs.0 > 0u32 { let _ = gpu.block_reduce_add(&t, 1.0f32); }\n");
+    good.push_str("    let mut i: usize = 0;\n    while i < n { i = i + 1; }\n");
+    good.push_str("    let _ = gpu.block_reduce_add(&t, i as~ f32);\n");
+    good.push_str("    let v = t.local();\n");
+    good.push_str("    let f_cap = fn(w: &gpu.Thread1) -> f32 { return gpu.block_reduce_add(w, v as~ f32); };\n");
+    good.push_str("    let _ = f_cap(&t);\n");
+    good.push_str("    let f = fn(x: u32) { if x > 0u32 { unsafe(\"barrier\") { gpu.barrier(); } } };\n");
+    good.push_str("    f(1u32);\n    helper_ok(1u32);\n}\nfn main() {}\n");
+    let rg = test_gpu_space.check_src(good.as_str());
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "Grid2.block_size, uniform while, uniform capture/arg closures, and uniform helper pass");
+}

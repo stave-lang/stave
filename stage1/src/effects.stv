@@ -576,39 +576,21 @@ pub fn cl_index_table(cg: &callgraph.Graph) -> vec.Vec<u32> {
 
 // Nodes reachable from roots or unreachable entry functions matching stage0 `effects::used_nodes`.
 pub fn used_nodes(cg: &callgraph.Graph) -> vec.Vec<bool> {
+    let empty = vec.Vec::<bool>.new();
+    return used_nodes_except(cg, empty.as_slice());
+}
+
+// `used_nodes` excluding kernel / device-only nodes marked in `skip`.
+pub fn used_nodes_except(cg: &callgraph.Graph, skip: &[bool]) -> vec.Vec<bool> {
     let nn = cg.nodes();
     let mut used = col.filled(nn, false);
-    let mut cl_lo = col.filled(nn + 1, 0u32);
-    for i in 0..nn {
-        if cg.kind.as_slice()[i] != callgraph.NK_CLOSURE { continue; }
-        let p = cg.up.as_slice()[i] as usize;
-        if p < nn {
-            let c = cl_lo.as_slice()[p + 1] + 1;
-            cl_lo.as_mut_slice()[p + 1] = c;
-        }
-    }
-    for i in 0..nn {
-        let c = cl_lo.as_slice()[i + 1] + cl_lo.as_slice()[i];
-        cl_lo.as_mut_slice()[i + 1] = c;
-    }
-    let mut cl_fill = col.filled(nn, 0u32);
-    let mut cl_nodes = col.filled(nn, 0u32);
-    for i in 0..nn {
-        if cg.kind.as_slice()[i] != callgraph.NK_CLOSURE { continue; }
-        let p = cg.up.as_slice()[i] as usize;
-        if p < nn {
-            let cf = cl_fill.as_slice()[p];
-            let at = cl_lo.as_slice()[p] + cf;
-            cl_nodes.as_mut_slice()[at as usize] = i as% u32;
-            cl_fill.as_mut_slice()[p] = cf + 1;
-        }
-    }
+    let (cl_lo, cl_nodes) = callgraph.child_closures(cg);
 
     let mut group_of = col.filled(nn, NONE);
     let mut canon_map = col.filled(nn, NONE);
     let mut ng: usize = 0;
     for i in 0..nn {
-        if cg.kind.as_slice()[i] != callgraph.NK_FN { continue; }
+        if (skip.len() == nn && skip[i]) || cg.kind.as_slice()[i] != callgraph.NK_FN { continue; }
         let c = cg_flow.lookup_fn_node(cg, cg.decl.as_slice()[i], cg.args(i as% u32));
         let key_node = if c != NONE && (c as usize) < nn then c as usize else i;
         let mut g = canon_map.as_slice()[key_node];
@@ -645,9 +627,10 @@ pub fn used_nodes(cg: &callgraph.Graph) -> vec.Vec<bool> {
 
     let mut stack = vec.Vec::<u32>.new();
     for i in 0..nn {
+        if skip.len() == nn && skip[i] { continue; }
         if cg.root.as_slice()[i] { stack.push(i as% u32); }
     }
-    visit_used(cg, cl_lo.as_slice(), cl_nodes.as_slice(), &mut stack, &mut used);
+    visit_used(cg, cl_lo.as_slice(), cl_nodes.as_slice(), skip, &mut stack, &mut used);
 
     let (ilo, src) = callgraph.transpose(nn, cg.lo.as_slice(), cg.to.as_slice());
     for g in 0..ng {
@@ -670,7 +653,7 @@ pub fn used_nodes(cg: &callgraph.Graph) -> vec.Vec<bool> {
             stack.push(group_entry(cg, gnodes.as_slice(), a, b));
         }
     }
-    visit_used(cg, cl_lo.as_slice(), cl_nodes.as_slice(), &mut stack, &mut used);
+    visit_used(cg, cl_lo.as_slice(), cl_nodes.as_slice(), skip, &mut stack, &mut used);
 
     for g in 0..ng {
         let a = glo.as_slice()[g] as usize;
@@ -684,7 +667,7 @@ pub fn used_nodes(cg: &callgraph.Graph) -> vec.Vec<bool> {
         }
         if !any_used && a < b {
             stack.push(group_entry(cg, gnodes.as_slice(), a, b));
-            visit_used(cg, cl_lo.as_slice(), cl_nodes.as_slice(), &mut stack, &mut used);
+            visit_used(cg, cl_lo.as_slice(), cl_nodes.as_slice(), skip, &mut stack, &mut used);
         }
     }
     return used;
@@ -698,20 +681,20 @@ fn group_entry(cg: &callgraph.Graph, gnodes: &[u32], a: usize, b: usize) -> u32 
     return gnodes[a];
 }
 
-fn visit_used(cg: &callgraph.Graph, cl_lo: &[u32], cl_nodes: &[u32], stack: &mut vec.Vec<u32>, used: &mut vec.Vec<bool>) {
+fn visit_used(cg: &callgraph.Graph, cl_lo: &[u32], cl_nodes: &[u32], skip: &[bool], stack: &mut vec.Vec<u32>, used: &mut vec.Vec<bool>) {
     let nn = cg.nodes();
     while stack.len() > 0 {
         let m = stack.as_slice()[stack.len() - 1] as usize;
         stack.truncate(stack.len() - 1);
-        if m >= nn || used.as_slice()[m] { continue; }
+        if m >= nn || used.as_slice()[m] || (skip.len() == nn && skip[m]) { continue; }
         used.as_mut_slice()[m] = true;
         for ei in cg.lo.as_slice()[m] as usize..cg.lo.as_slice()[m + 1] as usize {
             let t = cg.to.as_slice()[ei];
-            if (t as usize) < nn && !used.as_slice()[t as usize] { stack.push(t); }
+            if (t as usize) < nn && !used.as_slice()[t as usize] && !(skip.len() == nn && skip[t as usize]) { stack.push(t); }
         }
         for ci in cl_lo[m] as usize..cl_lo[m + 1] as usize {
             let c = cl_nodes[ci];
-            if (c as usize) < nn && !used.as_slice()[c as usize] { stack.push(c); }
+            if (c as usize) < nn && !used.as_slice()[c as usize] && !(skip.len() == nn && skip[c as usize]) { stack.push(c); }
         }
     }
 }
@@ -764,6 +747,7 @@ pub fn solve_with(
     ir: &effects_ir.RunOut,
 ) -> EffectSets {
     let nn = cg.nodes();
+    let dev = callgraph.device_only(cg, ds);
     let ft = build_fixed_table(kn);
     let bo = collect_body_ops(cg, sg, ds, fl, md, nm, t, cut, tree, tc, bk);
     let cl_idx = cl_index_table(cg);
@@ -781,7 +765,7 @@ pub fn solve_with(
 
     for i in 0..nn {
         let nk = cg.kind.as_slice()[i];
-        if nk == callgraph.NK_TABLE || nk == callgraph.NK_GLUE { continue; }
+        if dev.as_slice()[i] || nk == callgraph.NK_TABLE || nk == callgraph.NK_GLUE { continue; }
         let mut decl = NONE;
         let mut owner: u32 = 0;
         if nk == callgraph.NK_FN {
@@ -921,7 +905,7 @@ pub fn solve_with(
         local: local,
         set: set_v,
         boundary: boundary,
-        used: used_nodes(cg),
+        used: used_nodes_except(cg, dev.as_slice()),
         trap_from_ir: ir.has_ir,
         entry: entry,
         entry_ok: entry_ok,

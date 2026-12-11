@@ -688,7 +688,8 @@ pub fn run_pass(
         Option.None => {}
     }
     if !has_ce { return (effects_ir.ST_INTERNAL, 0, vec.Vec::<u8>.new(), Option.None); }
-    let pl = effects_ir.plan(cg, &ce, sg, lx, set, t);
+    let dev = callgraph.device_only(cg, ds);
+    let pl = effects_ir.plan_for(cg, &ce, sg, lx, set, t, dev.as_slice());
     let ir_out = effects_ir.run(lo_opt, bk_opt, &pl, cg, &ce, sg, ds, fl, md, nm, set, lx, t, cut, tree, tc, st, cp, mr, kn, x86, target_row, baseline, all);
     if ir_out.status != effects_ir.ST_OK {
         let effects_ir.RunOut.{ status, why, err_msg, has_ir: _, ir: _, proved: _, cdiags: _ } = ir_out;

@@ -44,6 +44,8 @@ pub const K_FROZEN: u16 = 64;
 pub const K_DROP_IMPL: u16 = 128;
 pub const K_DROP: u16 = 256;
 pub const K_LOCK: u16 = 512;
+pub const K_WITNESS: u16 = 1024;
+pub const K_MUST_CONSUME: u16 = 2048;
 
 pub const SZ_OK: u8 = 0;
 pub const SZ_OVER: u8 = 1;
@@ -263,11 +265,16 @@ fn build_in(tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.
     let nt = tab.len();
     let mut dmark = col.filled(nt, false);
     let mut lmark = col.filled(nt, false);
+    let mut wmark = col.filled(nt, false);
+    let mut mmark = col.filled(nt, false);
     let mut ds_src = vec.Vec::<u32>.new();
     let mut ds_dst = vec.Vec::<u32>.new();
     let mut ls_src = vec.Vec::<u32>.new();
     let mut ls_dst = vec.Vec::<u32>.new();
     let guard = tr.lang.guard;
+    let th1 = sg.gpu.gt.thread1;
+    let th2 = sg.gpu.gt.thread2;
+    let lnch = sg.gpu.gt.launch;
     for j in 0..w.len() {
         let t = w.as_slice()[j];
         let tag = tab.tag_of(t);
@@ -285,6 +292,8 @@ fn build_in(tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.
         } else if tag == types.TK_ADT {
             let d = tab.a_of(t);
             let fs = pa.fields(t);
+            if (th1 != NONE && d == th1) || (th2 != NONE && d == th2) { wmark.as_mut_slice()[t as usize] = true; }
+            if lnch != NONE && d == lnch { mmark.as_mut_slice()[t as usize] = true; }
             if dimpl.as_slice()[t as usize] {
                 dmark.as_mut_slice()[t as usize] = true;
             } else {
@@ -315,6 +324,8 @@ fn build_in(tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.
     }
     let drop = layout.reach(nt, ds_src.as_slice(), ds_dst.as_slice(), dmark.as_slice());
     let lock = layout.reach(nt, ls_src.as_slice(), ls_dst.as_slice(), lmark.as_slice());
+    let wit = layout.reach(nt, ds_src.as_slice(), ds_dst.as_slice(), wmark.as_slice());
+    let mc = layout.reach(nt, ds_src.as_slice(), ds_dst.as_slice(), mmark.as_slice());
     // the type lines
     let mut offs = vec.Vec::<u64>.new();
     let mut counts = vec.Vec::<u32>.new();
@@ -334,6 +345,8 @@ fn build_in(tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.
         if i < dimpl.len() && dimpl.as_slice()[i] { b = b | K_DROP_IMPL; }
         if drop.as_slice()[i] { b = b | K_DROP; }
         if lock.as_slice()[i] { b = b | K_LOCK; }
+        if wit.as_slice()[i] { b = b | K_WITNESS; }
+        if mc.as_slice()[i] { b = b | K_MUST_CONSUME; }
         kd.bits.push(b);
         kd.depth.push(if cyc.as_slice()[i] then D_CYCLIC else dep.as_slice()[i]);
         let st = ly.at(t, 0);

@@ -89,8 +89,9 @@ pub fn param_of(id: u32, p: usize) -> u8 {
 
 // ASCII-sorted rank across `intrinsic_table` and WASM intrinsics (`wasm_*` falls between `vote_ballot` and `xgetbv`).
 pub fn sort_rank(id: u32) -> u32 {
-    if id >= WASM_BASE && ((id - WASM_BASE) as usize) < WASM_N { return 120 + (id - WASM_BASE); }
-    if id == 120 { return 120 + WASM_N as% u32; }
+    let last = (intrinsic_table.INTR_N - 1) as% u32;
+    if id >= WASM_BASE && ((id - WASM_BASE) as usize) < WASM_N { return last + (id - WASM_BASE); }
+    if id == last { return last + WASM_N as% u32; }
     return id;
 }
 

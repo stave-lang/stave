@@ -284,6 +284,11 @@ impl cg.Cg {
         if nbytes.eq(mem.str_bytes("site_table")) { return self.intr_addr(nbytes, self.cx.site_table_sym, "site table", res); }
         if nbytes.eq(mem.str_bytes("pc_table")) { return self.intr_addr(nbytes, self.cx.pc_table_sym, "PC table", res); }
         if nbytes.eq(mem.str_bytes("stack_table")) { return self.intr_addr(nbytes, self.cx.stack_table_sym, "stack table", res); }
+        if nbytes.eq(mem.str_bytes("gpu_table")) {
+            self.intr_arity(nbytes, args, 0)?;
+            if self.cx.gpu_table_sym == cg.NONE { return self.emit_zero_rax(res); }
+            return self.intr_addr(nbytes, self.cx.gpu_table_sym, "gpu table", res);
+        }
 
         if row == intrinsic_table.INTR_STATIC_ADDR {
             self.intr_arity(nbytes, args, 1)?;

@@ -43,6 +43,7 @@ impl lw.Lower {
     // The request (kind, a, args) of the job: its index, a new one when the job has not
     // made it yet.
     fn request(&mut self, kind: u8, a: u32, args: &[u32]) -> u32 {
+        if self.f.pruned > 0 { return 0; }
         let mut k = ((kind as u64) << 32) | (a as u64);
         for i in 0..args.len() {
             k = next_key(k ^ (args[i] as u64));
@@ -86,6 +87,7 @@ impl lw.Lower {
 
     // The string with these bytes: its index in the job.
     pub fn string(&mut self, x: &lw.In, bytes: &[u8]) -> u32 {
+        if self.f.pruned > 0 { return 0; }
         let mut k = ((bytes.len() as u64) << 32) | (xxhash.hash32(bytes, 0) as u64);
         let lo = self.jobs.str_lo.as_slice()[self.jobs.str_lo.len() - 1] as usize;
         loop {
@@ -101,6 +103,7 @@ impl lw.Lower {
     // The intrinsic whose name is row k of the IR text grammar's intrinsic names (or `intrinsics.WASM_BASE + i`):
     // its index in the job.
     pub fn intrinsic(&mut self, x: &lw.In, k: u32) -> u32 {
+        if self.f.pruned > 0 { return 0; }
         if k >= intrinsics.WASM_BASE && ((k - intrinsics.WASM_BASE) as usize) < intrinsics.WASM_N {
             let wi = (k - intrinsics.WASM_BASE) as usize;
             let at = self.s_place.wasm_intr_at.as_slice()[wi];
@@ -126,7 +129,7 @@ impl lw.Lower {
 
     // The site of token tok: its index in the job.
     pub fn site(&mut self, x: &lw.In, tok: u32) -> u32 {
-        if !self.has_body || tok == NONE { return NONE; }
+        if !self.has_body || tok == NONE || self.f.pruned > 0 { return NONE; }
         let at = self.s_place.site_at.get(tok as u64);
         if at != NONE { return at; }
         let lo = self.jobs.site_lo.as_slice()[self.jobs.site_lo.len() - 1] as usize;
@@ -168,6 +171,37 @@ impl lw.Lower {
             self.internal(tok, "call of a fn without a signature");
             self.never_value();
             return;
+        }
+        if x.target == 6 {
+            if decl == x.kn.panic_user_site && decl != NONE {
+                let z = self.int(0);
+                self.value(z, ret);
+                return;
+            }
+            if decl != NONE && (decl == x.kn.panic_trap || decl == x.kn.panic_trap_msg || decl == x.kn.panic_trap_err || decl == x.kn.panic_abort || decl == x.kn.requires_failed || decl == x.kn.ensures_failed) {
+                let mut p_op: u16 = ir_text_terminals.IR_T_PANIC_DOT_ASSERT;
+                if (decl == x.kn.panic_trap || decl == x.kn.panic_trap_err) && opnds.len() > 0 {
+                    let (ok, hi, lo) = self.kval(opnds[0]);
+                    if ok && hi == 0 {
+                        if lo == 0 {
+                            p_op = ir_text_terminals.IR_T_PANIC_DOT_BOUNDS;
+                        } else if lo == 1 {
+                            p_op = ir_text_terminals.IR_T_PANIC_DOT_OVERFLOW;
+                        } else if lo == 2 {
+                            p_op = ir_text_terminals.IR_T_PANIC_DOT_DIV_BY_ZERO;
+                        }
+                    }
+                } else if decl == x.kn.requires_failed || decl == x.kn.ensures_failed {
+                    p_op = ir_text_terminals.IR_T_PANIC_DOT_CONTRACT;
+                }
+                let s = self.site(x, tok);
+                self.set_site(s);
+                let empty: [u64; 0] = [];
+                let _ = self.inst(p_op, NONE, NONE, &empty);
+                self.set_site(NONE);
+                self.call_result(x, lw.NO, ret);
+                return;
+            }
         }
         let builtin = lw.inst_in(x, &self.bk).pkg_kind(decl) == inst.PK_BUILTIN;
         let checks = self.user && self.reaches_requires(x, decl);
@@ -212,6 +246,7 @@ impl lw.Lower {
     // Emits a call of d, a runtime fn without generics or a result that lowering adds,
     // with opnds and the site row (NONE: none) at the param the known-item table names.
     pub fn call_runtime(&mut self, x: &lw.In, d: u32, opnds: &[u64], row: u32, tok: u32) {
+        if self.f.pruned > 0 { return; }
         let at = self.site_param(x, d);
         if (row == NONE) != (at == NONE) || (at != NONE && at as usize > opnds.len()) {
             self.internal(tok, "a runtime call and the known-item table disagree on its site row");
@@ -260,7 +295,7 @@ impl lw.Lower {
     // In a user fn: stores the site of token tok as the user site, unless the block
     // stored it last.
     pub fn user_site(&mut self, x: &lw.In, tok: u32) {
-        if self.hold_site || x.kn.set_user_site == NONE { return; }
+        if x.target == 6 || self.hold_site || x.kn.set_user_site == NONE { return; }
         let s = self.site(x, tok);
         let b = self.current();
         if b != NONE && self.f.last_blk == b && self.f.last_site == s { return; }
@@ -273,7 +308,7 @@ impl lw.Lower {
     // In a user fn: a call of error-trace hook d (NONE: the program has none) with the
     // site of token tok.
     pub fn errtrace_hook(&mut self, x: &lw.In, d: u32, tok: u32) {
-        if d == NONE || !self.user || !self.open() { return; }
+        if x.target == 6 || d == NONE || !self.user || !self.open() { return; }
         let s = self.site(x, tok);
         let none = vec.Vec::<u64>.new();
         self.call_runtime(x, d, none.as_slice(), s, tok);

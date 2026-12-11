@@ -1,0 +1,23 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 int s 32
+type t1 int u size
+type t2 ptr mut t0
+type t3 bool
+site 0 "err.stv" 5 10 main.err
+site 1 "err.stv" 6 10 main.err
+site 2 "err.stv" 8 5 main.err
+fn @0 main.err(t2, t1, t1, t0, t0, t3) {
+b0(%0: t2, %1: t1, %2: t1, %3: t0, %4: t0, %5: t3):
+  check.bounds () %1 %2 !0
+  %6 = add t0 %3 %4 !1
+  %7 = div t0 %6 %4 !1
+  %8 = shl t0 %7 %4 !1
+  %9 = addr.elem t2 %0 %1
+  store () %9 %8
+  cbr %5 b1() b2()
+b1():
+  ret
+b2():
+  panic.overflow () !2
+  unreachable
+}

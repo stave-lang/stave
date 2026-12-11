@@ -2072,7 +2072,7 @@ impl<'a, 'm> Gen<'a, 'm> {
                 self.a.bind(done)?;
                 self.result_regs(Ret::X0, res)
             }
-            Intr::LinkDynamic => {
+            Intr::LinkDynamic | Intr::GpuTable => {
                 self.flush_all()?;
                 if !args.is_empty() {
                     return Err(bad("link_dynamic argument count"));
