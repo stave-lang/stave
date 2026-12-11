@@ -1,0 +1,195 @@
+// Role-numbered symbols and concatenated string-blob offsets for AArch64 codegen and inspect
+// tools before an ELF image is created.
+//
+// Role numbering: `0..nf` (`fn.<F>`), `nf..nf + nk` (`static.<K>`), then the fixed role symbols
+// (`strings`, `main`, `signal`, `thread`, `site_table`, `pc_table`, `stack_table`, `reserve_table`,
+// `fmod`). Unlike x86-64, all string literals live in one `__stave_strings` blob addressed by
+// `str_off[s]`, and `trap_sym` / `cpu_init_sym` remain `NONE` when their runtime functions have
+// no body.
+import profile;
+import be.link;
+import ir.bytes;
+import ir.known;
+import ir.model;
+import std.mem;
+import std.vec;
+
+pub const FIXED: u32 = 9;
+
+pub const ROLE_STRINGS: u32 = 0;
+pub const ROLE_MAIN: u32 = 1;
+pub const ROLE_SIGNAL: u32 = 2;
+pub const ROLE_THREAD: u32 = 3;
+pub const ROLE_SITE_TABLE: u32 = 4;
+pub const ROLE_PC_TABLE: u32 = 5;
+pub const ROLE_STACK_TABLE: u32 = 6;
+pub const ROLE_RESERVE_TABLE: u32 = 7;
+pub const ROLE_FMOD: u32 = 8;
+
+pub struct Roles {
+    pub release: bool,
+    pub baseline: u64,
+    pub func_sym: vec.Vec<u32>,
+    pub static_sym: vec.Vec<u32>,
+    pub str_off: vec.Vec<u32>,
+    pub str_blob_len: u64,
+    pub strings_sym: u32,
+    pub trap_sym: u32,
+    pub cpu_init_sym: u32,
+    pub main_sym: u32,
+    pub signal_sym: u32,
+    pub thread_sym: u32,
+    pub site_table_sym: u32,
+    pub pc_table_sym: u32,
+    pub stack_table_sym: u32,
+    pub reserve_sym: u32,
+    pub fmod_sym: u32,
+    pub fn_sites: vec.Vec<u32>,
+    pub line_file: vec.Vec<u32>,
+    pub line_line: vec.Vec<u32>,
+    pub line_col: vec.Vec<u32>,
+    pub file_count: u32,
+}
+
+impl Roles {
+    // `(strings_sym, byte_offset, byte_len)` for string literal `s`, or `None` if out of range.
+    pub fn str_ref(&self, m: &model.Module, s: u32) -> Option<(u32, i64, u64)> {
+        let si = s as usize;
+        if si >= self.str_off.len() || si >= m.strs.rows() { return Option.None; }
+        let off = self.str_off.as_slice()[si] as i64;
+        let len = m.strs.row(si).len() as u64;
+        return Option.Some((self.strings_sym, off, len));
+    }
+
+    pub fn str_addend(&self, s: u32) -> i64 {
+        let si = s as usize;
+        if si >= self.str_off.len() { return 0; }
+        return self.str_off.as_slice()[si] as i64;
+    }
+}
+
+fn fixed_role_name(k: u32) -> &str {
+    if k == ROLE_STRINGS { return "strings"; }
+    if k == ROLE_MAIN { return "main"; }
+    if k == ROLE_SIGNAL { return "signal"; }
+    if k == ROLE_THREAD { return "thread"; }
+    if k == ROLE_SITE_TABLE { return "site_table"; }
+    if k == ROLE_PC_TABLE { return "pc_table"; }
+    if k == ROLE_STACK_TABLE { return "stack_table"; }
+    if k == ROLE_RESERVE_TABLE { return "reserve_table"; }
+    if k == ROLE_FMOD { return "fmod"; }
+    return "";
+}
+
+pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
+    let nf = m.fns();
+    let ns = m.strs.rows();
+    let nk = m.st_ty.len();
+    let base = (nf + nk) as% u32;
+    let kt = known.Table.new();
+    let trap_k = kt.find(mem.str_bytes("runtime.panic.trap"));
+    let cpu_k = kt.find(mem.str_bytes("runtime.cpu.init"));
+
+    let mut r = Roles.{
+        release: release,
+        baseline: baseline,
+        func_sym: vec.Vec::<u32>.with_capacity(nf),
+        static_sym: vec.Vec::<u32>.with_capacity(nk),
+        str_off: vec.Vec::<u32>.with_capacity(ns),
+        str_blob_len: 0,
+        strings_sym: base + ROLE_STRINGS,
+        trap_sym: profile.NONE,
+        cpu_init_sym: profile.NONE,
+        main_sym: base + ROLE_MAIN,
+        signal_sym: base + ROLE_SIGNAL,
+        thread_sym: base + ROLE_THREAD,
+        site_table_sym: base + ROLE_SITE_TABLE,
+        pc_table_sym: base + ROLE_PC_TABLE,
+        stack_table_sym: base + ROLE_STACK_TABLE,
+        reserve_sym: base + ROLE_RESERVE_TABLE,
+        fmod_sym: base + ROLE_FMOD,
+        fn_sites: vec.Vec::<u32>.with_capacity(nf),
+        line_file: vec.Vec::<u32>.with_capacity(m.site_line.len()),
+        line_line: vec.Vec::<u32>.with_capacity(m.site_line.len()),
+        line_col: vec.Vec::<u32>.with_capacity(m.site_line.len()),
+        file_count: 0,
+    };
+
+    for f in 0..nf {
+        let has_b = m.has_body(f);
+        r.func_sym.push(if has_b then f as% u32 else profile.NONE);
+        let fk = m.fn_known.as_slice()[f];
+        if has_b && r.trap_sym == profile.NONE && trap_k != profile.NONE && fk == trap_k {
+            r.trap_sym = f as% u32;
+        }
+        if has_b && r.cpu_init_sym == profile.NONE && cpu_k != profile.NONE && fk == cpu_k {
+            r.cpu_init_sym = f as% u32;
+        }
+        r.fn_sites.push(m.fn_site.as_slice()[f]);
+    }
+
+    let mut off: u64 = 0;
+    for s in 0..ns {
+        r.str_off.push(off as% u32);
+        off = off + (m.strs.row(s).len() as u64);
+    }
+    r.str_blob_len = off;
+
+    for k in 0..nk {
+        r.static_sym.push((nf + k) as% u32);
+    }
+
+    let mut files = vec.Vec::<u32>.new();
+    for s in 0..m.site_line.len() {
+        let path = m.site_file.row(s);
+        let mut at = files.len();
+        for j in 0..files.len() {
+            if link.same_file(m.site_file.row(files.as_slice()[j] as usize), path) {
+                at = j;
+                break;
+            }
+        }
+        if at == files.len() { files.push(s as% u32); }
+        r.line_file.push(at as% u32);
+        r.line_line.push(m.site_line.as_slice()[s]);
+        r.line_col.push(m.site_col.as_slice()[s]);
+    }
+    r.file_count = files.len() as% u32;
+    return r;
+}
+
+// Appends the textual role of symbol `sym` of `ctx(m, ..)`; `?N` when out of bounds.
+pub fn push_role(m: &model.Module, sym: u32, out: &mut vec.Vec<u8>) {
+    let nf = m.fns() as% u32;
+    let nk = m.st_ty.len() as% u32;
+    if sym < nf {
+        bytes.push_str(out, "fn.");
+        bytes.push_u32(out, sym);
+        return;
+    }
+    if sym - nf < nk {
+        bytes.push_str(out, "static.");
+        bytes.push_u32(out, sym - nf);
+        return;
+    }
+    let k = sym - nf - nk;
+    if k < FIXED {
+        bytes.push_str(out, fixed_role_name(k));
+        return;
+    }
+    out.push(63u8);
+    bytes.push_u32(out, sym);
+}
+
+// Appends role and non-zero signed addend (e.g. `strings+12`) for diagnostics and dumps.
+pub fn push_reloc_role(m: &model.Module, sym: u32, addend: i64, out: &mut vec.Vec<u8>) {
+    push_role(m, sym, out);
+    if addend > 0 {
+        out.push(43u8);
+        bytes.push_u64(out, addend as% u64);
+    } else if addend < 0 {
+        out.push(45u8);
+        let mag = 0u64 -% (addend as% u64);
+        bytes.push_u64(out, mag);
+    }
+}

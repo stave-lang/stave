@@ -1,0 +1,110 @@
+// AArch64 `dispatch` and CPU feature mask methods matching `runtime.cpu` and
+// `crates/stave-codegen-a64`: downward implication closure, arm selection, and intrinsic support
+// checks. Implemented on `profile` types so callers do not import the `dispatch` keyword.
+import profile;
+import ir.bytes;
+import ir.features;
+import std.mem;
+import std.vec;
+
+// Applies `runtime.cpu.close` semantics to raw AArch64/CUDA bits: a feature stays iff every
+// feature it implies is also present in `raw`.
+fn close_raw_bits(raw: u64) -> u64 {
+    let cls = [profile.CLOSURE_NEON, profile.CLOSURE_FP16, profile.CLOSURE_DOTPROD, profile.CLOSURE_BF16, profile.CLOSURE_SVE, profile.CLOSURE_SVE2, profile.MASK_CUDA];
+    let bits = [profile.MASK_NEON, profile.MASK_FP16, profile.MASK_DOTPROD, profile.MASK_BF16, profile.MASK_SVE, profile.MASK_SVE2, profile.MASK_CUDA];
+    let mut out: u64 = 0;
+    for i in 0..7usize {
+        if (raw & cls[i]) == cls[i] { out = out | bits[i]; }
+    }
+    return out;
+}
+
+impl profile.CpuMask {
+    pub fn from_raw(raw: u64) -> profile.CpuMask {
+        return profile.CpuMask.{ bits: close_raw_bits(raw) };
+    }
+
+    pub fn from_closed(bits: u64) -> profile.CpuMask {
+        return profile.CpuMask.{ bits: features.closure(bits) };
+    }
+
+    pub fn with_trace(self, trace: bool) -> profile.CpuMask {
+        let cleared = self.bits & ~profile.TRACE_BIT;
+        return profile.CpuMask.{ bits: if trace then cleared | profile.TRACE_BIT else cleared };
+    }
+
+    // Whether all bits of `required` (closed feature mask) are active in `self`.
+    pub fn matches(self, required: u64) -> bool {
+        return (self.bits & required) == required;
+    }
+
+    // Whether `self` satisfies the target's baseline mask (`UnsupportedCpu` check at startup).
+    pub fn covers_target(self, target_baseline: u64) -> bool {
+        return self.matches(target_baseline);
+    }
+
+    pub fn has_trace(self) -> bool {
+        return (self.bits & profile.TRACE_BIT) != 0;
+    }
+
+    pub fn feats(self) -> profile.Feats {
+        return profile.Feats.of(self.bits & ~profile.TRACE_BIT);
+    }
+}
+
+impl profile.DispatchStub {
+    pub fn new(baseline_mask: u64, fallback_fn: u32) -> profile.DispatchStub {
+        return profile.DispatchStub.{
+            cpu_word_sym: profile.NONE,
+            cpu_init_sym: profile.NONE,
+            cpu_trace_sym: profile.NONE,
+            baseline_mask: features.closure(baseline_mask),
+            arms: vec.Vec::<profile.DispatchArm>.new(),
+            fallback_fn: fallback_fn,
+        };
+    }
+
+    pub fn push_arm(&mut self, required_mask: u64, fn_id: u32) {
+        self.arms.push(profile.DispatchArm.{ mask: features.closure(required_mask), fn_id: fn_id, is_wild: false });
+    }
+
+    // Whether `runtime.cpu.init` must be linked/called at startup for this baseline or dispatch.
+    pub fn cpu_init_required(&self) -> bool {
+        if (self.baseline_mask & ~profile.MASK_NEON) != 0 { return true; }
+        return self.arms.len() > 0 && self.cpu_word_sym != profile.NONE;
+    }
+
+    // Resolves statically if the compile-time baseline (plus caller needs) covers the first arm.
+    pub fn resolve_static(&self, caller_have: u64) -> Option<u32> {
+        let have = features.closure(self.baseline_mask | caller_have);
+        let xs = self.arms.as_slice();
+        if xs.len() == 0 { return Option.Some(self.fallback_fn); }
+        if (xs[0].mask & ~have) == 0 { return Option.Some(xs[0].fn_id); }
+        return Option.None;
+    }
+
+    // Top-down runtime pick against `cpu_word` (`(cpu_word & arm.mask) == arm.mask`).
+    pub fn select_runtime(&self, cpu_word: u64) -> u32 {
+        let xs = self.arms.as_slice();
+        for i in 0..xs.len() {
+            let a = xs[i];
+            if (cpu_word & a.mask) == a.mask { return a.fn_id; }
+        }
+        return self.fallback_fn;
+    }
+}
+
+impl profile.Feats {
+    // Checks whether a CPU/target intrinsic is supported by the AArch64 backend, matching stage0.
+    pub fn check_intrinsic_support(name: &[u8]) -> Result<(), profile.Fault> {
+        if name.eq(mem.str_bytes("cpu_init")) { return Result.Ok(()); }
+        if name.eq(mem.str_bytes("cpuid")) { return Result.Err(profile.unsup("intrinsic.cpuid is x86-64 only")); }
+        if name.eq(mem.str_bytes("xgetbv")) { return Result.Err(profile.unsup("intrinsic.xgetbv is x86-64 only")); }
+        if name.eq(mem.str_bytes("cpu_baseline")) { return Result.Err(profile.unsup("intrinsic.cpu_baseline")); }
+        if name.eq(mem.str_bytes("ptx")) { return Result.Err(profile.unsup("intrinsic.ptx")); }
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "intrinsic.");
+        msg.extend_from_slice(name);
+        return Result.Err(profile.fault_bytes(profile.FK_UNSUPPORTED, msg));
+    }
+}

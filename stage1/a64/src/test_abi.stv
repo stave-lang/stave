@@ -1,0 +1,284 @@
+// Unit tests for AAPCS64 calling convention, value classification, and layout accessors.
+import abi;
+import asm;
+import be.layout;
+import ir.bytes;
+import ir.model;
+import ir.read;
+import ir.types;
+import ir.vtypes;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn load_ir(lines: &[&str]) -> model.Module {
+    let mut src = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut src, lines[i]);
+        src.push(10u8);
+    }
+    let ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "test IR must parse cleanly");
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
+}
+
+fn check_args(got: &[abi.Arg], want: &[abi.Arg], msg: &str) {
+    debug.assert(got.len() == want.len(), msg);
+    for i in 0..want.len() {
+        debug.assert(got[i].eq(want[i]), msg);
+    }
+}
+
+test fn scalar_vector_fat_and_aggregate_classification() {
+    let mut m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "decl d0 enum test.Opt",
+        "type t0 int s 8",
+        "type t1 int u 8",
+        "type t2 int u 16",
+        "type t3 int s 32",
+        "type t4 int u size",
+        "type t5 bool",
+        "type t6 char",
+        "type t7 float 16",
+        "type t8 float b16",
+        "type t9 float 32",
+        "type t10 float 64",
+        "type t11 ref t3",
+        "type t12 ptr const t1",
+        "type t13 str",
+        "type t14 slice t1",
+        "type t15 ref t13",
+        "type t16 fntype t3 -> t3",
+        "type t17 tuple",
+        "type t18 tuple t0 t3",
+        "type t19 array t1 5",
+        "type t20 vec t1 16",
+        "type t21 vec t1 8",
+        "type t22 vec t1 4",
+        "type t23 vec t1 2",
+        "type t24 vec t7 4",
+        "type t25 vec t8 4",
+        "type t26 vec t10 2",
+        "type t27 vec t1 32",
+        "type t28 mask 8 16",
+        "type t29 mask 8 4",
+        "type t30 mask 32 8",
+        "type t31 array t1 2147483648",
+        "type t32 adt d0",
+    ]);
+    let tp = m.types.key(types.TK_PARAM, 0, 0);
+    let l = layout.Layouts.compute(&m);
+    let tys = abi.classify_all(&m, &l);
+
+    debug.assert(tys.as_slice()[0].eq(abi.Ty.Sc(abi.Sc.Int.{ bits: 8, signed: true })), "i8");
+    debug.assert(tys.as_slice()[4].eq(abi.Ty.Sc(abi.Sc.usize_t())), "usize");
+    debug.assert(tys.as_slice()[5].eq(abi.Ty.Sc(abi.Sc.Bool)), "bool");
+    debug.assert(tys.as_slice()[6].eq(abi.Ty.Sc(abi.Sc.Char)), "char");
+    debug.assert(tys.as_slice()[7].eq(abi.Ty.Sc(abi.Sc.F16)), "f16");
+    debug.assert(tys.as_slice()[8].eq(abi.Ty.Sc(abi.Sc.BF16)), "bf16");
+    debug.assert(tys.as_slice()[9].eq(abi.Ty.Sc(abi.Sc.F32)), "f32");
+    debug.assert(tys.as_slice()[10].eq(abi.Ty.Sc(abi.Sc.F64)), "f64");
+    debug.assert(tys.as_slice()[11].eq(abi.Ty.Sc(abi.Sc.Ptr)), "ref scalar");
+    debug.assert(tys.as_slice()[12].eq(abi.Ty.Sc(abi.Sc.Ptr)), "raw ptr");
+    debug.assert(tys.as_slice()[15].eq(abi.Ty.Fat), "ref str is fat");
+    debug.assert(tys.as_slice()[16].eq(abi.Ty.Fat), "fntype is fat");
+
+    debug.assert(!abi.Sc.F16.is_fp() && !abi.Sc.BF16.is_fp(), "half floats travel in GPRs");
+    debug.assert(abi.Sc.F16.is_half() && abi.Sc.BF16.is_half(), "half floats recognized by is_half");
+    debug.assert(abi.Sc.F32.is_fp() && abi.Sc.F64.is_fp(), "f32 and f64 are VFP scalars");
+    debug.assert(abi.Sc.F16.msize_code() == abi.MS_H && abi.Sc.BF16.msize_code() == abi.MS_H, "half msize H");
+    debug.assert(abi.Sc.Char.msize_code() == abi.MS_W && abi.Sc.Ptr.msize_code() == abi.MS_X, "char W ptr X");
+    debug.assert(match abi.Sc.F32.fp() { asm.Fp.S => true, _ => false }, "f32 -> Fp.S");
+    debug.assert(match abi.Sc.F64.fp() { asm.Fp.D => true, _ => false }, "f64 -> Fp.D");
+
+    debug.assert(tys.as_slice()[17].eq(abi.Ty.Mem.{ size: 0, al: 1 }), "unit tuple 0 size align 1");
+    debug.assert(tys.as_slice()[18].eq(abi.Ty.Mem.{ size: 8, al: 4 }), "i8+i32 tuple size 8 align 4");
+    debug.assert(tys.as_slice()[19].eq(abi.Ty.Mem.{ size: 5, al: 1 }), "[u8; 5] size 5 align 1");
+
+    let v16 = abi.VTy.{ size: 16, lane: abi.LANE_B, kind: abi.LaneKind.Int.{ signed: false } };
+    let v8 = abi.VTy.{ size: 8, lane: abi.LANE_B, kind: abi.LaneKind.Int.{ signed: false } };
+    let v4 = abi.VTy.{ size: 4, lane: abi.LANE_B, kind: abi.LaneKind.Int.{ signed: false } };
+    let v2 = abi.VTy.{ size: 2, lane: abi.LANE_B, kind: abi.LaneKind.Int.{ signed: false } };
+    let vh = abi.VTy.{ size: 8, lane: abi.LANE_H, kind: abi.LaneKind.Float(vtypes.F16) };
+    let vbf = abi.VTy.{ size: 8, lane: abi.LANE_H, kind: abi.LaneKind.Float(vtypes.BF16) };
+    let vd = abi.VTy.{ size: 16, lane: abi.LANE_D, kind: abi.LaneKind.Float(vtypes.F64) };
+    let m16 = abi.VTy.{ size: 16, lane: abi.LANE_B, kind: abi.LaneKind.Mask };
+    let m4 = abi.VTy.{ size: 4, lane: abi.LANE_B, kind: abi.LaneKind.Mask };
+
+    debug.assert(tys.as_slice()[20].eq(abi.Ty.Vec(v16)) && v16.arr_code() == abi.ARR_B16 && v16.home_vsize() == abi.VS_Q, "v16u8");
+    debug.assert(tys.as_slice()[21].eq(abi.Ty.Vec(v8)) && v8.arr_code() == abi.ARR_B8 && v8.home_vsize() == abi.VS_D, "v8u8");
+    debug.assert(tys.as_slice()[22].eq(abi.Ty.Vec(v4)) && v4.lanes() == 4 && v4.home_vsize() == abi.VS_D, "v4u8");
+    debug.assert(tys.as_slice()[23].eq(abi.Ty.Vec(v2)) && v2.lanes() == 2, "v2u8");
+    debug.assert(tys.as_slice()[24].eq(abi.Ty.Vec(vh)) && vh.is_half() && vh.arr_code() == abi.ARR_H4, "v4f16");
+    debug.assert(tys.as_slice()[25].eq(abi.Ty.Vec(vbf)) && vbf.is_half(), "v4bf16");
+    debug.assert(tys.as_slice()[26].eq(abi.Ty.Vec(vd)) && vd.arr_code() == abi.ARR_D2, "v2f64");
+    debug.assert(tys.as_slice()[28].eq(abi.Ty.Vec(m16)) && m16.sc().eq(abi.Sc.Int.{ bits: 8, signed: false }), "mask 8x16");
+    debug.assert(tys.as_slice()[29].eq(abi.Ty.Vec(m4)) && m4.lanes() == 4, "mask 8x4");
+
+    debug.assert(tys.as_slice()[13].eq(abi.Ty.Bad(abi.BAD_UNSIZED)), "str unsized");
+    debug.assert(tys.as_slice()[14].eq(abi.Ty.Bad(abi.BAD_UNSIZED)), "slice unsized");
+    debug.assert(tys.as_slice()[27].eq(abi.Ty.Bad(abi.BAD_VEC_TOO_WIDE)), "256-bit vec rejected");
+    debug.assert(tys.as_slice()[30].eq(abi.Ty.Bad(abi.BAD_VEC_TOO_WIDE)), "256-bit mask rejected");
+    debug.assert(tys.as_slice()[tp as usize].eq(abi.Ty.Bad(abi.BAD_GENERIC)), "generic param rejected");
+    debug.assert(tys.as_slice()[31].eq(abi.Ty.Bad(abi.BAD_AGG_LIMIT)), "2 GiB array exceeds value size cap");
+    debug.assert(tys.as_slice()[32].eq(abi.Ty.Bad(abi.BAD_NO_LAYOUT)), "shapeless adt has no layout");
+    debug.assert(abi.classify(&m, &l, 999).eq(abi.Ty.Bad(abi.BAD_TYPE_ID)), "out of range type id");
+    debug.assert(mem.str_bytes(abi.bad_msg(abi.BAD_VEC_TOO_WIDE)).eq(mem.str_bytes("vectors wider than 128 bits")), "vec message");
+}
+
+test fn layout_accessors_and_option_shape() {
+    let m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "decl d0 struct test.Rec",
+        "decl d1 enum test.OptA",
+        "decl d2 enum test.OptB",
+        "decl d3 enum test.Three",
+        "type t0 int u 8",
+        "type t1 int u 64",
+        "type t2 adt d0",
+        "type t3 adt d1",
+        "type t4 adt d2",
+        "type t5 adt d3",
+        "type t6 array t2 3",
+        "type t7 ref t1",
+        "shape t2 struct t0 t1 t0",
+        "shape t3 enum | | t1",
+        "shape t4 enum | t0 |",
+        "shape t5 enum | | t0 | t1",
+    ]);
+    let l = layout.Layouts.compute(&m);
+    let sh = vtypes.shape_rows(&m);
+
+    debug.assert(abi.lay_ok(&l, 2) && !abi.lay_ok(&l, 99), "lay_ok bounds");
+    let (ok_r, sz_r, al_r, shp_r) = abi.lay_of(&l, 2);
+    debug.assert(ok_r && sz_r == 24 && al_r == 8 && shp_r == layout.SH_FIELDS, "Rec size 24 align 8");
+    debug.assert(abi.fields(&l, 2) == 3, "Rec has 3 fields");
+    let (ok_f1, off_f1, ty_f1) = abi.field(&l, 2, 1);
+    debug.assert(ok_f1 && off_f1 == 8 && ty_f1 == 1, "Rec field 1 at off 8");
+    let (ok_oob, _, _) = abi.field(&l, 2, 5);
+    debug.assert(!ok_oob, "oob field returns false");
+
+    debug.assert(abi.variants(&l, 5) == 3, "Three has 3 variants");
+    debug.assert(abi.variant_fields(&l, 5, 0) == 0 && abi.variant_fields(&l, 5, 2) == 1, "variant counts");
+    let (ok_v2, off_v2, ty_v2) = abi.variant_field(&l, 5, 2, 0);
+    debug.assert(ok_v2 && off_v2 == 8 && ty_v2 == 1, "variant 2 u64 at offset 8");
+
+    let (ok_arr, ety, stride, cnt) = abi.array(&l, &m, 6);
+    debug.assert(ok_arr && ety == 2 && stride == 24 && cnt == 3, "array layout metadata");
+
+    let (ok_pt, pty) = abi.pointee(&m, 7);
+    let (no_pt, _) = abi.pointee(&m, 1);
+    debug.assert(ok_pt && pty == 1 && !no_pt, "pointee of ref vs int");
+
+    match abi.option_shape(&m, sh.as_slice(), 3) {
+        Option.Some((none_t, some_t, pay)) => {
+            debug.assert(none_t == 0 && some_t == 1 && pay == 1, "OptA (None=0, Some=1)");
+        }
+        Option.None => { debug.assert(false, "OptA must be Option-shaped"); }
+    }
+    match abi.option_shape(&m, sh.as_slice(), 4) {
+        Option.Some((none_t, some_t, pay)) => {
+            debug.assert(none_t == 1 && some_t == 0 && pay == 0, "OptB (None=1, Some=0)");
+        }
+        Option.None => { debug.assert(false, "OptB must be Option-shaped"); }
+    }
+    debug.assert(abi.option_shape(&m, sh.as_slice(), 5).is_none(), "3-variant enum is not option_shape");
+}
+
+test fn aapcs64_parameter_registers_stack_and_spill() {
+    let mut args = vec.Vec::<abi.Arg>.new();
+
+    // Case 1: 7 GPRs consumed -> Fat cannot take x7+x8, so Fat goes to Stack and burns x7 (`ngrn=8`).
+    let gpr_params = [
+        abi.Ty.Sc(abi.Sc.u32_t()),
+        abi.Ty.Sc(abi.Sc.F16),
+        abi.Ty.Sc(abi.Sc.BF16),
+        abi.Ty.Mem.{ size: 0, al: 1 },
+        abi.Ty.Mem.{ size: 24, al: 8 },
+        abi.Ty.Fat,
+        abi.Ty.Fat,
+        abi.Ty.Sc(abi.Sc.Bool),
+    ];
+    // Register slots: 0(u32), 1(f16), 2(bf16), 3(mem0 by_ref), 4(mem24 by_ref), 5..6(Fat XPair(5)).
+    // Now ngrn == 7 -> next Fat gets Stack(0), sets ngrn=8; final Bool gets Stack(16) (no x7 backfill).
+    let stack1 = abi.classify_args(&gpr_params, &mut args);
+    debug.assert(stack1 == 24, "fat + trailing bool stack bytes == 24");
+    check_args(args.as_slice(), &[
+        abi.Arg.{ loc: abi.Loc.X(0), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.X(1), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.X(2), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.X(3), by_ref: true },
+        abi.Arg.{ loc: abi.Loc.X(4), by_ref: true },
+        abi.Arg.{ loc: abi.Loc.XPair(5), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.Stack(0), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.Stack(16), by_ref: false },
+    ], "AAPCS64 GPR/Mem/Fat/HalfFloat + x7 spill order");
+
+    // Case 2: NSRN shared across f32, f64, 4B/8B/16B vec, and mask; 16B vec stack alignment.
+    let v16 = abi.Ty.Vec(abi.VTy.{ size: 16, lane: abi.LANE_S, kind: abi.LaneKind.Float(vtypes.F32) });
+    let v8 = abi.Ty.Vec(abi.VTy.{ size: 8, lane: abi.LANE_H, kind: abi.LaneKind.Int.{ signed: true } });
+    let v4 = abi.Ty.Vec(abi.VTy.{ size: 4, lane: abi.LANE_B, kind: abi.LaneKind.Int.{ signed: false } });
+    let m16 = abi.Ty.Vec(abi.VTy.{ size: 16, lane: abi.LANE_B, kind: abi.LaneKind.Mask });
+    let fp_params = [
+        abi.Ty.Sc(abi.Sc.F32),
+        abi.Ty.Sc(abi.Sc.F64),
+        v4,
+        v8,
+        v16,
+        m16,
+        abi.Ty.Sc(abi.Sc.F32),
+        abi.Ty.Sc(abi.Sc.F64),
+        // NSRN exhausted (8 used):
+        abi.Ty.Sc(abi.Sc.F32), // Stack(0), nsaa=8
+        v16,                   // aligned up to 16 -> Stack(16), nsaa=32
+        v8,                    // Stack(32), nsaa=40
+        m16,                   // aligned up to 16 -> Stack(48), nsaa=64
+        abi.Ty.Sc(abi.Sc.Ptr), // still has X0 free!
+    ];
+    let stack2 = abi.classify_args(&fp_params, &mut args);
+    debug.assert(stack2 == 64, "16B vector alignment on stack pads 8->16 and 40->48");
+    check_args(args.as_slice(), &[
+        abi.Arg.{ loc: abi.Loc.V(0), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.V(1), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.V(2), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.V(3), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.V(4), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.V(5), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.V(6), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.V(7), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.Stack(0), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.Stack(16), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.Stack(32), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.Stack(48), by_ref: false },
+        abi.Arg.{ loc: abi.Loc.X(0), by_ref: false },
+    ], "AAPCS64 V0..V7 sharing and 16B vector stack alignment");
+}
+
+test fn aapcs64_return_classes() {
+    debug.assert(abi.ret(Option.None).eq(abi.Ret.None), "unit/none return");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Sc(abi.Sc.u32_t()))).eq(abi.Ret.X0), "u32 in x0");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Sc(abi.Sc.F16))).eq(abi.Ret.X0), "f16 in x0");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Sc(abi.Sc.BF16))).eq(abi.Ret.X0), "bf16 in x0");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Sc(abi.Sc.F32))).eq(abi.Ret.V0), "f32 in v0");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Sc(abi.Sc.F64))).eq(abi.Ret.V0), "f64 in v0");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Fat)).eq(abi.Ret.X0X1), "fat pointer in x0/x1");
+    let v8 = abi.VTy.{ size: 8, lane: abi.LANE_H, kind: abi.LaneKind.Int.{ signed: true } };
+    let v16 = abi.VTy.{ size: 16, lane: abi.LANE_B, kind: abi.LaneKind.Mask };
+    debug.assert(abi.ret(Option.Some(abi.Ty.Vec(v8))).eq(abi.Ret.Q0), "64-bit vec in q0/v0");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Vec(v16))).eq(abi.Ret.Q0), "128-bit mask in q0/v0");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Mem.{ size: 12, al: 4 })).eq(abi.Ret.Indirect), "aggregate via x8");
+    debug.assert(abi.ret(Option.Some(abi.Ty.Mem.{ size: 0, al: 1 })).eq(abi.Ret.Indirect), "zero-size agg via x8");
+
+    let m = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 str",
+        "type t1 int u 64",
+    ]);
+    let l = layout.Layouts.compute(&m);
+    let tys = abi.classify_all(&m, &l);
+    debug.assert(abi.ret_of(tys.as_slice(), abi.NONE).unwrap().eq(abi.Ret.None), "ret_of NONE");
+    debug.assert(abi.ret_of(tys.as_slice(), 1).unwrap().eq(abi.Ret.X0), "ret_of u64");
+    debug.assert(abi.ret_of(tys.as_slice(), 0).is_err(), "ret_of unsized errors");
+}

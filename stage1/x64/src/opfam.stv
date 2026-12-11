@@ -1,6 +1,7 @@
 // The op families the op table sorts by: which terminal ids of the IR text grammar are panic
 // ops (and their kinds), casts, prefetches, vector casts, and vector or mask ops.
 import cg;
+import be.opfam as be_opfam;
 import ir.generated.ir_text_terminals as tk;
 
 // What `panic_kind` answers for an op that is no `panic.*`.
@@ -23,7 +24,7 @@ pub fn panic_kind(op: u16) -> u8 {
 
 // A scalar cast op.
 pub fn is_cast(op: u16) -> bool {
-    return op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_SAT || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_TRY;
+    return be_opfam.is_cast(op);
 }
 
 // A `mem.prefetch_*` op.
@@ -34,11 +35,11 @@ pub fn is_prefetch(op: u16) -> bool {
 
 // A vector cast op.
 pub fn is_vec_cast(op: u16) -> bool {
-    return op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND || op == tk.IR_T_VEC_DOT_CAST_DOT_TRY;
+    return be_opfam.is_vec_cast(op);
 }
 
 // A `vec.*` or `mask.*` op: the generated terminal ids are in spelling order, so each family is
 // one range of them.
 pub fn is_vec(op: u16) -> bool {
-    return (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR) || (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR);
+    return be_opfam.is_vec(op);
 }

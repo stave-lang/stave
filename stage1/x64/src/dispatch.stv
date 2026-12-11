@@ -12,10 +12,6 @@ import ir.model;
 import ir.types;
 import ir.vtypes;
 
-fn is_compare(op: u16) -> bool {
-    return op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE;
-}
-
 // The arithmetic ops that trap on an int and never on a float.
 fn is_arith(op: u16) -> bool {
     return op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM || op == tk.IR_T_KW_NEG;
@@ -30,7 +26,7 @@ fn is_wrap_sat(op: u16) -> bool {
 fn is_pure(op: u16, float: bool, fixed: bool) -> bool {
     if is_arith(op) { return float; }
     if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET { return fixed; }
-    if is_wrap_sat(op) || is_compare(op) || opfam.is_cast(op) { return true; }
+    if is_wrap_sat(op) || vtypes.is_compare(op) || opfam.is_cast(op) { return true; }
     if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
     if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_MUL_DOT_WIDE || op == tk.IR_T_KW_SELECT { return true; }
     if op == tk.IR_T_KW_MAKE || op == tk.IR_T_ENUM_DOT_MAKE || op == tk.IR_T_ENUM_DOT_TAG || op == tk.IR_T_ENUM_DOT_GET || op == tk.IR_T_KW_SLOT { return true; }
@@ -134,7 +130,7 @@ impl cg.Cg {
             return Result.Err(cg.bad("bit count of a non-int type"));
         }
         if op == tk.IR_T_MUL_DOT_WIDE { return self.mul_wide(self.arg(a, 0)?, self.arg(a, 1)?, self.need_ty(i)?, self.need_res(i)?); }
-        if is_compare(op) { return self.compare(op, self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
+        if vtypes.is_compare(op) { return self.compare(op, self.arg(a, 0)?, self.arg(a, 1)?, self.need_res(i)?); }
         if op == tk.IR_T_KW_SELECT { return self.select(self.arg(a, 0)?, self.arg(a, 1)?, self.arg(a, 2)?, self.need_ty(i)?, self.need_res(i)?); }
         if opfam.is_cast(op) { return self.cast(op, self.arg(a, 0)?, self.need_ty(i)?, self.need_res(i)?); }
         if op == tk.IR_T_KW_MAKE { return self.make(a, self.need_ty(i)?, self.need_res(i)?); }
