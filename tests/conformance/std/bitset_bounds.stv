@@ -1,0 +1,11 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Bounds at bitset_bounds.stv:9:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+// Out-of-range bit index in `BitSet.has` panics `Bounds` at the caller.
+import std.bitset;
+
+fn main() -> i32 {
+    let bs = bitset.BitSet.with_bits(64);
+    let _ = bs.has(64);
+    return 0;
+}

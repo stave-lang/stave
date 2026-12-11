@@ -765,6 +765,11 @@ fn the_block_offsets_are_the_runtimes() {
         .find_map(|l| l.strip_prefix("pub const NRING: usize = "))
         .and_then(|v| v.trim_end_matches(';').parse().ok())
         .expect("runtime.state.NRING");
+    let nclass: u64 = state
+        .lines()
+        .find_map(|l| l.strip_prefix("pub const NCLASS: usize = "))
+        .and_then(|v| v.trim_end_matches(';').parse().ok())
+        .expect("runtime.state.NCLASS");
     let body = state.split("pub struct Block {").nth(1).and_then(|b| b.split('}').next()).expect("Block");
     let mut off = 0u64;
     let mut at = std::collections::HashMap::new();
@@ -773,7 +778,10 @@ fn the_block_offsets_are_the_runtimes() {
         let (size, align) = match ty {
             "usize" | "u64" => (8, 8),
             "u32" => (4, 4),
+            "u8" | "bool" => (1, 1),
             "[u32; NRING]" => (4 * nring, 4),
+            "[usize; NCLASS]" => (8 * nclass, 8),
+            "[u8; NCLASS]" => (nclass, 1),
             _ => panic!("Block field {name}: {ty}"),
         };
         off = off.div_ceil(align) * align;

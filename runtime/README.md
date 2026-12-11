@@ -11,9 +11,9 @@ Option, Result, or std traits (only the built-in type names and `size_of`/`align
 | `runtime.start` | `start.stv` | `entry(sp) -> never`: argc/argv/envp/auxv, signal handler, main's stack + guard, run main, `exit_group` |
 | `runtime.os` | `os.stv` | arch-neutral wrappers of the `syscalls.list` syscalls (raw result, `-errno` on failure); the only importer of `arch.sys` |
 | `runtime_x86_64.sys`, `runtime_aarch64.sys` | `{x86_64,aarch64}/sys.stv` | syscall numbers, `syscall0`–`syscall6` intrinsics, ucontext PC offset (one arch package per build, below) |
-| `runtime.alloc` | `alloc.stv` | global allocator over mmap/munmap/mremap |
+| `runtime.alloc` | `alloc.stv` | global allocator over mmap/munmap/mremap with per-thread small-bin caches |
 | `runtime.panic` | `panic.stv` | panic report, exit 101, SIGSEGV guard-page handler |
-| `runtime.state` | `state.stv` | the process-wide state block, one `static mut`; allocator lock, thread registry; the per-thread `Block` behind the thread pointer (`block()`: thread id, user site, error trace) |
+| `runtime.state` | `state.stv` | the process-wide state block, one `static mut`; allocator lock, thread registry; the per-thread `Block` behind the thread pointer (`block()`: thread id, user site, error trace, allocator caches) |
 | `runtime.errtrace` | `errtrace.stv` | the calling thread's error trace in its `state.Block`: `restart`, `push` (the compiler's hooks of `Result.Err(..)` and `?`), `clear`, `save` / `restore` (a `Trace` copy), all trap-free |
 | `runtime.atomic` | `atomic.stv` | CPU atomic intrinsics (load/xchg/add/cas u32/u64) and a three-state futex lock |
 | `runtime.thread` | `thread.stv` | threads: mapping = guard + stack + altstack + record, clone3 (clone if ENOSYS or EPERM), futex join on CLEARTID, ids, registry; `scope_spawn`/`scope_join` for `scope { spawn { } }`; `start`/`join`/`cpu_count` for std.thread |

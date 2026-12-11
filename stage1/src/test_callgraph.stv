@@ -1431,3 +1431,10 @@ test fn pointer_cast_refuses_tall_adt_pointee() {
     let (rk2, _) = callgraph.refused_site(&rg.g, rg.g.refused.as_slice()[0] as usize);
     debug.assert(rk2 == callgraph.REF_SITE, "called generic cast resolves to its call site");
 }
+
+test fn postfix_generic_args_parens_not_open() {
+    let extra = "import std.core;\npub struct Pair<T> {\n    pub v: T,\n}\nimpl<T> Pair<T> {\n    pub fn make(v: T) -> Pair<T> {\n        return Pair.{ v: v };\n    }\n    pub fn peek(&self) -> u32 {\n        return 1u32;\n    }\n}\npub fn id<T>(x: T) -> T {\n    return x;\n}\npub fn use_pairs() -> u32 {\n    let p = Pair::<(u32, u32)>.make((1u32, 2u32));\n    return p.peek();\n}\n";
+    let main_src = "import std.extra;\nstruct U<T> {\n    x: T,\n}\nfn inc(x: u32) -> u32 {\n    return x + 1u32;\n}\nfn main() {\n    let u = U.{ x: 1u32 };\n    let a = extra.Pair::<(u32, u32)>.make((1u32, 2u32)).peek();\n    let b = extra.Pair::<extra.Pair<(u32, fn(u32) -> u32)>>.make(extra.Pair::<(u32, fn(u32) -> u32)>.make((u.x, inc))).peek();\n    let c = extra.id::<(u32, u32)>((1u32, 2u32));\n    let d = extra.id::<fn(u32) -> u32>(inc)(u.x);\n    let e = extra.use_pairs();\n    let _ = a + b + c.0 + d + e;\n}\n";
+    let r = run_in(main_src, extra, true);
+    debug.assert(!r.g.whole && r.g.why == callgraph.W_GENERIC && !r.g.unplaced && !r.g.lacks, "tuple and fn types in postfix generic args must not open nodes");
+}

@@ -2437,8 +2437,8 @@ fn read_body(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n: u32, r
 }
 
 // Marks open the owner of each call step of postfix chain r that has no target: a `(` of the
-// chain (bracket depth 0 after its first part) without a row there, nor a method's or built-in
-// method's row at its callee's name (`callee_name`).
+// chain (bracket depth 0 after its first part, skipping `GenericArgs` children) without a row
+// there, nor a method's or built-in method's row at its callee's name (`callee_name`).
 fn call_steps(x: &In, g: &mut Graph, st: &St, n: u32, base: usize, r: usize) {
     let tree = x.tree;
     let ks = tree.kids.row(r);
@@ -2446,8 +2446,23 @@ fn call_steps(x: &In, g: &mut Graph, st: &St, n: u32, base: usize, r: usize) {
     let a = tree.tok_end.as_slice()[base + ks[0] as usize];
     let z = tree.tok_end.as_slice()[r];
     let mut depth: u32 = 0;
+    let mut kid: usize = 1;
     let mut p = a;
     while p < z {
+        if depth == 0 {
+            while kid < ks.len() && tree.tok.as_slice()[base + ks[kid] as usize] < p {
+                kid = kid + 1;
+            }
+            if kid < ks.len() {
+                let ck = base + ks[kid] as usize;
+                let end_t = tree.tok_end.as_slice()[ck];
+                if tree.kind.as_slice()[ck] == node_kinds.KIND_GENERIC_ARGS && tree.tok.as_slice()[ck] == p && end_t > p {
+                    p = end_t;
+                    kid = kid + 1;
+                    continue;
+                }
+            }
+        }
         let k = x.tk(p);
         if k == terminals.T_L_PAREN && depth == 0 {
             let (lo, hi) = x.fx.at(p);

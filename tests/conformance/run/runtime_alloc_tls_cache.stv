@@ -1,0 +1,178 @@
+//~ STDOUT runtime_alloc_tls_cache.stdout
+//~ EXIT 0
+// Per-thread small-bin allocator cache coverage: rapid per-thread alloc/free loops,
+// refill batches and overflow flushes, realloc across classes, cross-thread deallocation,
+// and repeated `thread.join` / `scope` spawn-exit cycles.
+import std.atomic;
+import std.io;
+import std.mem;
+import std.string;
+import std.sync;
+import std.thread;
+import std.vec;
+
+fn build_vec(len: usize, base: u64) -> vec.Vec<u64> {
+    let mut v = vec.Vec::<u64>.with_capacity(len);
+    for i in 0..len {
+        v.push(base + (i as u64));
+    }
+    return v;
+}
+
+fn verify_and_sum(v: &vec.Vec<u64>) -> u64 {
+    let n = v.len();
+    if n == 0 { return 0; }
+    let b = v[0];
+    let mut s: u64 = 0;
+    for i in 0..n {
+        let x = v[i];
+        if x != b + (i as u64) { return 0xFFFF_FFFF; }
+        s = s + x;
+    }
+    return s;
+}
+
+fn churn_thread(seed: u64) -> u64 {
+    let mut sum: u64 = 0;
+    for round in 0..2usize {
+        let mut pool = vec.Vec::<vec.Vec<u64>>.with_capacity(20);
+        for k in 0..20usize {
+            let len = (k % 4) * 4 + 2;
+            let base = seed + ((round as u64) * 1000) + ((k as u64) * 31);
+            pool.push(build_vec(len, base));
+        }
+        loop {
+            match pool.pop() {
+                Option.Some(v) => { sum = sum + verify_and_sum(&v); }
+                Option.None => { break; }
+            }
+        }
+    }
+    for r in 0..24usize {
+        let mut s = string.String.new();
+        s.push_str("tls-cache-");
+        s.push_str("0123456789abcdef");
+        if r % 2 == 0 { s.push_str("-extra"); }
+        sum = sum + (s.len() as u64);
+    }
+    for j in 0..2usize {
+        let big = build_vec(512, seed + (j as u64) * 7);
+        sum = sum + big[0] + big[511];
+    }
+    let mut b32_list = vec.Vec::<vec.Vec<u64>>.with_capacity(3);
+    for k in 0..3usize {
+        let mut b = vec.Vec::<u64>.with_capacity(4096);
+        b.push(seed + (k as u64));
+        b.push(seed + (k as u64) + 1);
+        b32_list.push(b);
+    }
+    loop {
+        match b32_list.pop() {
+            Option.Some(b) => { sum = sum + b[0] + b[1]; }
+            Option.None => { break; }
+        }
+    }
+    let mut tail_list = vec.Vec::<vec.Vec<u64>>.with_capacity(18);
+    for k in 0..18usize {
+        tail_list.push(build_vec(2, seed + (k as u64)));
+    }
+    loop {
+        match tail_list.pop() {
+            Option.Some(v) => { sum = sum + verify_and_sum(&v); }
+            Option.None => { break; }
+        }
+    }
+    return sum;
+}
+
+fn make_batch(base: u64, n: usize) -> vec.Vec<vec.Vec<u64>> {
+    let mut batch = vec.Vec::<vec.Vec<u64>>.with_capacity(n);
+    for k in 0..n {
+        let len = if k % 2 == 0 then 2usize else 8usize;
+        batch.push(build_vec(len, base + (k as u64) * 17));
+    }
+    return batch;
+}
+
+fn consume_batch(batch: &mut vec.Vec<vec.Vec<u64>>) -> u64 {
+    let mut sum: u64 = 0;
+    loop {
+        match batch.pop() {
+            Option.Some(v) => { sum = sum + verify_and_sum(&v); }
+            Option.None => { break; }
+        }
+    }
+    return sum;
+}
+
+fn main() -> i32 {
+    let mut cycle_sum: u64 = 0;
+    for cycle in 0..12usize {
+        let s0 = (cycle as u64) * 10 + 1;
+        let s1 = (cycle as u64) * 10 + 2;
+        let (a, b) = thread.join(
+            fn() -> u64 { return churn_thread(s0); },
+            fn() -> u64 { return churn_thread(s1); },
+        );
+        cycle_sum = cycle_sum + a + b;
+    }
+
+    let (mut batch_a, mut batch_b) = thread.join(
+        fn() -> vec.Vec<vec.Vec<u64>> { return make_batch(100, 32); },
+        fn() -> vec.Vec<vec.Vec<u64>> { return make_batch(500, 32); },
+    );
+    let (sum_b, sum_a) = thread.join(
+        fn() -> u64 { return consume_batch(&mut batch_b); },
+        fn() -> u64 { return consume_batch(&mut batch_a); },
+    );
+
+    let q = sync.Mutex::<vec.Vec<vec.Vec<u64>>, 1>.new(vec.Vec::<vec.Vec<u64>>.new());
+    let total = atomic.U64.new(0);
+    let count = atomic.U64.new(0);
+    thread.par_for(0, 64, fn(i: usize) {
+        let len = (i % 4) * 2 + 2;
+        let item = build_vec(len, (i as u64) * 13 + 7);
+        let mut g = q.lock();
+        g.get_mut().push(item);
+        let taken = if i % 3 != 0 then g.get_mut().pop() else Option.None;
+        mem.drop(g);
+        match taken {
+            Option.Some(v) => {
+                let _ = total.fetch_add(verify_and_sum(&v));
+                let _ = count.fetch_add(1);
+            }
+            Option.None => {}
+        }
+    });
+    let mut leftover = q.into_inner();
+    let rem_cnt = leftover.len() as u64;
+    let rem_sum = consume_batch(&mut leftover);
+    let par_total = total.load() + rem_sum;
+    let par_count = count.load() + rem_cnt;
+
+    let mut s0: u64 = 0;
+    let mut s1: u64 = 0;
+    let mut s2: u64 = 0;
+    let mut s3: u64 = 0;
+    scope {
+        spawn { s0 = churn_thread(700); }
+        spawn { s1 = churn_thread(701); }
+        spawn { s2 = churn_thread(702); }
+        spawn { s3 = churn_thread(703); }
+    }
+    let scope_sum = s0 + s1 + s2 + s3;
+
+    let mut gv = vec.Vec::<u64>.try_with_capacity(1).unwrap();
+    for i in 0..2048usize {
+        gv.push((i as u64) * 3 + 1);
+    }
+    let grow_a = gv[0] + gv[2047];
+    gv.clear();
+    for i in 0..32usize {
+        gv.push(1000 + (i as u64));
+    }
+    let grow_sum = grow_a + verify_and_sum(&gv);
+
+    io.print(f"{cycle_sum} {sum_a} {sum_b} {par_total} {par_count} {scope_sum} {grow_sum}\n");
+    return 0;
+}

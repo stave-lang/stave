@@ -1,0 +1,12 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Assert at bitset_len_mismatch.stv:10:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+// `BitSet.union_with` on bitsets of different `len_bits()` panics `Assert` at the caller.
+import std.bitset;
+
+fn main() -> i32 {
+    let mut a = bitset.BitSet.with_bits(64);
+    let b = bitset.BitSet.with_bits(65);
+    a.union_with(&b);
+    return 0;
+}

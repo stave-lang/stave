@@ -1,0 +1,202 @@
+// std.bitset: BitSet, a dynamic fixed-universe bit set backed by `Vec<u64>`.
+//
+// Represents a subset of `0..len_bits()`. Invariant: any unused bits in the final word (indices
+// >= `nbits`) are always zero, so `count_ones`, `is_empty`, `first_set_bit`, `next_set_bit`, and
+// `eq` inspect word contents directly without masking on read.
+// Note: `has` checks bit membership (`test` is a Stave keyword). Out-of-range bit indices panic
+// `Bounds` at the caller; mismatched `len_bits()` in `union_with`/`intersect_with`/`difference_with`
+// panics `Assert` at the caller. Automatically `Send` and `Sync` via `Vec<u64>`.
+
+import runtime.panic;
+import std.cmp;
+import std.mem;
+import std.vec;
+
+pub struct BitSet {
+    words: vec.Vec<u64>,
+    nbits: usize,
+}
+
+fn words_for(n: usize) -> usize {
+    if n == 0 { return 0; }
+    return (n - 1) / 64 + 1;
+}
+
+fn bit_mask(i: usize) -> u64 {
+    return 1u64 << ((i % 64) as u64);
+}
+
+fn tail_mask(nbits: usize) -> u64 {
+    let rem = nbits % 64;
+    if rem == 0 { return ~0u64; }
+    return (1u64 << (rem as u64)) - 1;
+}
+
+fn check_bit(i: usize, nbits: usize) {
+    if i >= nbits {
+        panic.trap(panic.KIND_BOUNDS, panic.user_site());
+    }
+}
+
+fn check_same_len(a: usize, b: usize) {
+    if a != b {
+        panic.trap_msg(panic.KIND_ASSERT, panic.user_site(), mem.str_bytes("bitset lengths differ"));
+    }
+}
+
+impl BitSet {
+    pub fn new() -> BitSet {
+        return BitSet.{ words: vec.Vec::<u64>.new(), nbits: 0 };
+    }
+
+    pub fn with_bits(nbits: usize) -> BitSet {
+        let w = words_for(nbits);
+        let mut words = vec.Vec::<u64>.with_capacity(w);
+        for _ in 0..w { words.push(0); }
+        return BitSet.{ words: words, nbits: nbits };
+    }
+
+    pub fn try_with_bits(nbits: usize) -> Result<BitSet, vec.AllocError> {
+        let w = words_for(nbits);
+        let mut words = vec.Vec::<u64>.try_with_capacity(w)?;
+        for _ in 0..w { words.push(0); }
+        return Result.Ok(BitSet.{ words: words, nbits: nbits });
+    }
+
+    pub fn len_bits(&self) -> usize {
+        return self.nbits;
+    }
+
+    pub fn set(&mut self, i: usize) {
+        check_bit(i, self.nbits);
+        let w = self.words.as_mut_slice();
+        w[i / 64] = w[i / 64] | bit_mask(i);
+    }
+
+    pub fn clear(&mut self, i: usize) {
+        check_bit(i, self.nbits);
+        let w = self.words.as_mut_slice();
+        w[i / 64] = w[i / 64] & ~bit_mask(i);
+    }
+
+    pub fn toggle(&mut self, i: usize) {
+        check_bit(i, self.nbits);
+        let w = self.words.as_mut_slice();
+        w[i / 64] = w[i / 64] ^ bit_mask(i);
+    }
+
+    // Whether bit `i` is set (`test` is a Stave keyword).
+    pub fn has(&self, i: usize) -> bool {
+        check_bit(i, self.nbits);
+        return (self.words.as_slice()[i / 64] & bit_mask(i)) != 0;
+    }
+
+    pub fn set_all(&mut self) {
+        if self.nbits == 0 { return; }
+        let w = self.words.as_mut_slice();
+        w.fill(~0u64);
+        w[w.len() - 1] = w[w.len() - 1] & tail_mask(self.nbits);
+    }
+
+    pub fn clear_all(&mut self) {
+        self.words.as_mut_slice().fill(0u64);
+    }
+
+    pub fn resize(&mut self, new_nbits: usize) {
+        let new_w = words_for(new_nbits);
+        let old_w = self.words.len();
+        if new_w > old_w {
+            self.words.reserve(new_w - old_w);
+            for _ in old_w..new_w { self.words.push(0); }
+        } else if new_w < old_w {
+            self.words.truncate(new_w);
+        }
+        self.nbits = new_nbits;
+        if new_w > 0 {
+            let w = self.words.as_mut_slice();
+            w[new_w - 1] = w[new_w - 1] & tail_mask(new_nbits);
+        }
+    }
+
+    pub fn union_with(&mut self, other: &BitSet) {
+        check_same_len(self.nbits, other.nbits);
+        let a = self.words.as_mut_slice();
+        let b = other.words.as_slice();
+        if a.len() != b.len() { return; }
+        for i in 0..a.len() {
+            a[i] = a[i] | b[i];
+        }
+    }
+
+    pub fn intersect_with(&mut self, other: &BitSet) {
+        check_same_len(self.nbits, other.nbits);
+        let a = self.words.as_mut_slice();
+        let b = other.words.as_slice();
+        if a.len() != b.len() { return; }
+        for i in 0..a.len() {
+            a[i] = a[i] & b[i];
+        }
+    }
+
+    pub fn difference_with(&mut self, other: &BitSet) {
+        check_same_len(self.nbits, other.nbits);
+        let a = self.words.as_mut_slice();
+        let b = other.words.as_slice();
+        if a.len() != b.len() { return; }
+        for i in 0..a.len() {
+            a[i] = a[i] & ~b[i];
+        }
+    }
+
+    pub fn count_ones(&self) -> usize {
+        let mut total: usize = 0;
+        let w = self.words.as_slice();
+        for i in 0..w.len() {
+            total = total + (w[i].popcount() as usize);
+        }
+        return total;
+    }
+
+    pub fn first_set_bit(&self) -> Option<usize> {
+        return self.next_set_bit(0);
+    }
+
+    pub fn next_set_bit(&self, start: usize) -> Option<usize> {
+        if start >= self.nbits { return Option.None; }
+        let w = self.words.as_slice();
+        let mut wi = start / 64;
+        let first = w[wi] & ((~0u64) << ((start % 64) as u64));
+        if first != 0 {
+            return Option.Some(wi * 64 + (first.ctz() as usize));
+        }
+        wi = wi + 1;
+        while wi < w.len() {
+            let x = w[wi];
+            if x != 0 {
+                return Option.Some(wi * 64 + (x.ctz() as usize));
+            }
+            wi = wi + 1;
+        }
+        return Option.None;
+    }
+
+    // Returns true if no bits are set.
+    pub fn is_empty(&self) -> bool {
+        let w = self.words.as_slice();
+        for i in 0..w.len() {
+            if w[i] != 0 { return false; }
+        }
+        return true;
+    }
+
+    pub fn eq(&self, other: &BitSet) -> bool {
+        if self.nbits != other.nbits { return false; }
+        return self.words.as_slice().eq(other.words.as_slice());
+    }
+}
+
+impl cmp.Eq for BitSet {
+    fn eq(&self, other: &Self) -> bool {
+        return self.eq(other);
+    }
+}
