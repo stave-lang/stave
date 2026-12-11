@@ -62,6 +62,16 @@ fn mut_slice_elem(xs: &mut [u32], delta: u32) -> u32 {
     return xs[0];
 }
 
+fn mut_arr_elem(xs: &mut [u32; 256], i: usize, v: u32) -> u32 {
+    xs[i] = v;
+    return xs[i];
+}
+
+fn mut_elem(p: &mut u32, v: u32) -> u32 {
+    *p = v;
+    return *p;
+}
+
 fn main() -> i32 {
     let mut loop_sum: u32 = 0;
     for i in 0usize..256 {
@@ -88,19 +98,13 @@ fn main() -> i32 {
     let mut copy_lut = LUT;
     copy_lut[0] = 500;
     let copy_cfg = CFG;
-    let mut_arr_ref = &mut LUT;
-    mut_arr_ref[3] = 100;
-    let mut_elem_ref = &mut LUT[5];
-    *mut_elem_ref = 200;
-    let mut_chain_elem = &mut LUT[30..40][1];
-    *mut_chain_elem = 250;
+    let m3 = mut_arr_elem(&mut LUT, 3, 100);
+    let me = mut_elem(&mut LUT[5], 200);
+    let mc = mut_elem(&mut LUT[30..40][1], 250);
     let mut_sl = mut_slice_elem(&mut LUT[10..15], 300);
     let bumped = CFG.bump(8);
 
     let c0 = copy_lut[0];
-    let m3 = mut_arr_ref[3];
-    let me = *mut_elem_ref;
-    let mc = *mut_chain_elem;
     let after = LUT[0] + LUT[3] + LUT[5] + LUT[10] + CFG.tag + copy_cfg.tag;
     io.print(f"sums {loop_sum} {for_sum} {ref_for_sum} {ref_elem} {sub_sum} {chained} {chained_sub}\n");
     io.print(f"cfg {CFG} {CFG.tag} {cfg_s} {mode_val} {c0} {m3} {me} {mc} {mut_sl} {bumped}\n");

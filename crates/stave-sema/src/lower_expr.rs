@@ -1204,7 +1204,7 @@ impl<'a> FnCx<'a> {
                 if icx.is(q, Term::LParen) {
                     return matches!(
                         self.target(seg),
-                        Some(Target::Method { adj, .. }) if adj.autoref == Some(true)
+                        Some(Target::Method { adjust, .. }) if adjust.autoref == Some(true)
                     );
                 }
                 return false;

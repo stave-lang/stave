@@ -168,7 +168,8 @@ impl lw.Lower {
 
     // Whether postfix steps from p through pend consume a slice by `&mut` (through
     // chained slices ending at a `&mut self` method or at an enclosing `&mut` borrow).
-    fn tail_mut_slice(&self, x: &lw.In, n: u32, mut p: u32, pend: u32, outer_ms: bool) -> bool {
+    fn tail_mut_slice(&self, x: &lw.In, n: u32, p_in: u32, pend: u32, outer_ms: bool) -> bool {
+        let mut p = p_in;
         if p > pend || n == NONE || (n as usize) >= x.tree.kind.len() { return outer_ms; }
         let ks = x.tree.kids.row(n as usize);
         let mut kid: usize = 1;
@@ -946,18 +947,18 @@ impl lw.Lower {
         let outer_ms = self.f_c.as_slice()[top] != 0;
         let const_base = self.e_base.as_slice()[e] == lw.B_CONST_MEM;
         let mut_s = const_base && self.tail_mut_slice(x, self.f_n.as_slice()[top], self.s_chain.ch_p.as_slice()[cid], self.s_chain.ch_pend.as_slice()[cid], outer_ms);
-        let copy = const_base && (mut_s || self.has_cell(self.e_ty.as_slice()[e]));
+        let need_copy = const_base && (mut_s || self.has_cell(self.e_ty.as_slice()[e]));
         if out {
             let empty = vec.Vec::<u64>.new();
             let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_BOUNDS, NONE, empty.as_slice());
             self.after_trap();
-            let (bp, bt) = if copy then self.addr_t_mut(x, e, NONE) else self.addr_t(x, e, NONE);
+            let (bp, bt) = if need_copy then self.addr_t_mut(x, e, NONE) else self.addr_t(x, e, NONE);
             if bp == lw.NO { return false; }
             let z = self.int(0);
-            self.sub_slice(e, bp, bt, elem, z, z, const_base && !copy);
+            self.sub_slice(e, bp, bt, elem, z, z, const_base && !need_copy);
             return true;
         }
-        let (bp, bt) = if copy then self.addr_t_mut(x, e, NONE) else self.addr_t(x, e, NONE);
+        let (bp, bt) = if need_copy then self.addr_t_mut(x, e, NONE) else self.addr_t(x, e, NONE);
         if bp == lw.NO { return false; }
         let us = self.t_usize();
         let n_op = if has_len then self.int(len) else self.op1(irt.IR_T_SLICE_DOT_LEN, us, bp);
@@ -987,7 +988,7 @@ impl lw.Lower {
                 res_n = self.op2(irt.IR_T_SUB_DOT_WRAP, us, end_op, a);
             }
         }
-        self.sub_slice(e, bp, bt, elem, a, res_n, const_base && !copy);
+        self.sub_slice(e, bp, bt, elem, a, res_n, const_base && !need_copy);
         return true;
     }
 

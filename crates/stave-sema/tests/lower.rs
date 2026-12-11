@@ -959,9 +959,14 @@ impl Pair {
     }
 }
 
+struct CellBox {
+    pub pad: [u32; 80],
+    pub cell: atomic.U32,
+}
+
 const BIG: [u32; 80] = [7u32; 80];
 const PAIR: Pair = Pair.{ tbl: [9u32; 80], n: 12 };
-const ATOMS: [atomic.U32; 80] = [atomic.U32.new(0); 80];
+const CELL: CellBox = CellBox.{ pad: [0u32; 80], cell: atomic.U32.new(0) };
 
 fn idx(i: usize) -> u32 {
     return BIG[i];
@@ -1008,16 +1013,17 @@ fn mut_recv() -> u32 {
 }
 
 fn cell_fresh() -> u32 {
-    let r = &ATOMS[0];
-    return r.fetch_add(1);
+    let r = &CELL.cell;
+    let b = &CELL;
+    return r.fetch_add(1) + b.cell.fetch_add(1);
 }
 
 fn main() -> i32 {
-    let ro = idx(3) + ref_arr(4) + (ref_slice(2, 6) as u32) + ref_sub_elem(1, 10, 2) + read_recv();
+    let ro = idx(3) + ref_arr(4) + (ref_slice(2, 6) as% u32) + ref_sub_elem(1, 10, 2) + read_recv();
     let rw = mut_arr() + mut_idx(1) + mut_slice(2, 5) + mut_recv();
     let c0 = cell_fresh();
     let c1 = cell_fresh();
-    let still_ro = BIG[0] + BIG[1] + BIG[2] + PAIR.tbl[0] + ATOMS[0].load();
+    let still_ro = BIG[0] + BIG[1] + BIG[2] + PAIR.tbl[0] + CELL.cell.load();
     if ro == 46 && rw == 240 && c0 == 0 && c1 == 0 && still_ro == 30 {
         return 0;
     }
