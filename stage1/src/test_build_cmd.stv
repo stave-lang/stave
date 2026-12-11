@@ -1788,3 +1788,17 @@ test fn wasm32_targets_reactor_roots_and_emit() {
     let no_main = run_with("app", false, "", "", "fn helper() -> i32 { return 7; }\n", true, false, false, "wasm32", Option.None, 0, "", true);
     debug.assert(no_main.code == fmt_cmd.EXIT_USER && test_kit.has(no_main.err.as_slice(), "\"code\":\"E0108\""), "wasm32 bin without main or extern C export reports E0108");
 }
+
+test fn effects_and_build_lower_refusal_include_location_and_fn() {
+    let src = "fn count(n: u32) -> u32 ensures(result >= 0) {\n    let h = f16x8.splat(1.5);\n    let _ = h;\n    return n;\n}\nfn main() {\n    let _ = count(3);\n}\n";
+    let mut cli_fx = build_cmd.Cli.defaults(false);
+    cli_fx.root = string.String.from_str("app");
+    cli_fx.effects = true;
+    let r_fx = run_cli("app", false, "", "", src, &cli_fx);
+    debug.assert(r_fx.code == fmt_cmd.EXIT_USAGE && test_kit.has(r_fx.err.as_slice(), "stage1: `lower` is not implemented yet for this program: main:2:25: in main.count: f16/bf16 literals are not supported by the IR yet\n"), "effects refusal includes file:line:col and fn path");
+
+    let mut cli_bd = build_cmd.Cli.defaults(true);
+    cli_bd.root = string.String.from_str("app");
+    let r_bd = run_cli("app", false, "", "", src, &cli_bd);
+    debug.assert(r_bd.code == fmt_cmd.EXIT_USAGE && test_kit.has(r_bd.err.as_slice(), "stage1: `lower` is not implemented yet for this program: main:2:25: in main.count: f16/bf16 literals are not supported by the IR yet\n"), "build refusal includes file:line:col and fn path");
+}

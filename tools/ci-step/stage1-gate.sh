@@ -193,9 +193,9 @@ export STAVE_STD_DIR="$ROOT"
 # whole as the bracket depth form (the item cut) and the expression form (the body checker); its
 # type form is in S1_E0005T.
 TYPES_EXACT_MIN=1300
-TYPES_UNKNOWN_PPM=1
+TYPES_UNKNOWN_PPM=0
 MIR_EXACT_MIN=1306
-MIR_UNKNOWN_PPM=2
+MIR_UNKNOWN_PPM=0
 MIR_RUNS_UNKNOWN_PPM=0
 FLOW_EXACT_MIN=1314
 BORROW_EXACT_MIN=1314
@@ -220,12 +220,12 @@ INH_REFUSED_MAX=0
 INH_LINE="stage1: \`inherited\` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic"
 BODY_LINE='stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic'
 LIMIT_LINE="stage1: \`typeck\` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits"
-TC_REFUSED_MAX=9
+TC_REFUSED_MAX=0
 SIZE_LINE='stage1: `typeck` is not implemented yet for this program: a fn whose values or frame may pass the byte limits, sized by stage0'\''s checker as this stage does not'
 INST_LINE='stage1: `typeck` is not implemented yet for this program: a generic instance or drop glue whose types reach a type nested too deep or a by-value cycle, without its diagnostic'
 LITARG_LINE='stage1: `typeck` is not implemented yet for this program: a struct or enum whose generic arguments hold the error type, its literal or variant typed by stage0'\''s checker as this stage does not'
 LOOKUP_LINE='stage1: `typeck` is not implemented yet for this program: a method lookup whose impls the `view` rule refuses, decided by stage0'\''s checker as this stage does not'
-EFFECTS_REFUSED_MAX=1
+EFFECTS_REFUSED_MAX=0
 A64_DIAGS_EQUAL_MIN=123
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
 S1_E0702='^\{"kind":"diagnostic","code":"E0702"'

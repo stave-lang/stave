@@ -1097,7 +1097,7 @@ impl tc_rows.Typeck {
             let e = self.base + ks[0] as usize;
             let cnt = self.base + ks[1] as usize;
             let eh = elem_hint(&sg.cx.tab, h);
-            let v = self.resolve_at(e);
+            let v = self.resolve_e_at(e);
             let mut et = v;
             if is_lit(v) {
                 if eh == UNK {
@@ -1105,9 +1105,10 @@ impl tc_rows.Typeck {
                     et = UNK;
                 } else if eh != NONE {
                     self.coerce(&sg.cx.tab, e, eh, NONE);
-                    et = if self.resolve_at(e) == eh then eh else UNK;
+                    et = self.resolve_e_at(e);
+                    if et != eh && et != ERR { et = UNK; }
                 } else {
-                    et = self.force(v);
+                    et = self.force_e(v);
                 }
             }
             let us = sg.cx.tab.usize_t();
@@ -1121,7 +1122,8 @@ impl tc_rows.Typeck {
                 self.rc_dfr.push(sg.cx.dfr);
             }
             if et == NONE { return self.err(); }
-            if et == UNK || gk == types.GA_ERROR { return UNK; }
+            if et == ERR || gk == types.GA_ERROR { return ERR; }
+            if et == UNK { return UNK; }
             return array_ty(&mut sg.cx.tab, et, gk, gx, gy);
         }
         self.array_elem_after(tree, r, n - 1);
@@ -1621,7 +1623,7 @@ impl tc_rows.Typeck {
         }
         if dk == decls.DK_CONST || dk == decls.DK_STATIC {
             let ty = sg.cx.ty.as_slice()[target as usize];
-            let v = if ty == ERR || ty == NONE then UNK else ty;
+            let v = if ty == NONE then UNK else ty;
             // a chain's head has its target from the chain
             if !head {
                 let x = self.fact(first_tok(tree, r), tc_facts.T_GLOBAL, target, 0, 0, 0, NONE, NONE);
