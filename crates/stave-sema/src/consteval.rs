@@ -1422,7 +1422,6 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
                 if let Some(u) = icx.use_at(prim, seg) {
                     path = Some(u.res);
                     alias_head = None;
-                    targs = None;
                     p += 2;
                     if icx.is(p, Term::ColonColon) {
                         p = icx.angle_end(p + 1).0;
