@@ -1,0 +1,28 @@
+//~ CHECK-ONLY
+// Nested `size_of` / `align_of` inside another `size_of` / `align_of` type argument settles in
+// signatures, and zero-sized arrays of `u64::MAX` elements have size 0 without E0911.
+struct U {}
+struct W { a: U, b: [U; 0xffff_ffff_ffff_ffff] }
+struct G<const N: usize> { a: [U; N] }
+
+const C1: usize = size_of::<[u8; size_of::<u64>()]>();
+const C2: usize = align_of::<[u8; align_of::<u64>()]>();
+const C3: usize = size_of::<[u8; size_of::<[u8; size_of::<u64>()]>()]>();
+struct V { v: [u8; C1] }
+
+const Z0: usize = size_of::<[U; 0xffff_ffff_ffff_ffff]>();
+const Z1: usize = size_of::<[(); 0xffff_ffff_ffff_ffff]>();
+const Z2: usize = size_of::<W>();
+const Z3: usize = size_of::<G<0xffff_ffff_ffff_ffff>>();
+const Z4: usize = align_of::<[U; 0xffff_ffff_ffff_ffff]>();
+const R0: [(); 0xffff_ffff_ffff_ffff] = [(); 0xffff_ffff_ffff_ffff];
+
+fn main() -> i32 {
+    let a: [u8; size_of::<[u8; size_of::<u64>()]>()] = [0; 8];
+    let b = size_of::<[U; 0xffff_ffff_ffff_ffff]>();
+    let c = align_of::<[U; 0xffff_ffff_ffff_ffff]>();
+    let d = needs_drop::<[U; 0xffff_ffff_ffff_ffff]>();
+    let v = V.{ v: a };
+    let _ = (C2, C3, Z0, Z1, Z2, Z3, Z4, R0, b, c, d, v);
+    return 0;
+}
