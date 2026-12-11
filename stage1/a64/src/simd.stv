@@ -3,6 +3,7 @@
 import abi;
 import asm;
 import be.divmagic;
+import cast;
 import cg;
 import enc;
 import inst;
@@ -12,17 +13,9 @@ import ir.model;
 import ir.types;
 import ir.vtypes;
 
-const F64_M1: u64 = 0xbff0_0000_0000_0000;
-const F64_2P63: u64 = 0x43e0_0000_0000_0000;
-const F64_M2P63: u64 = 0xc3e0_0000_0000_0000;
-const F64_2P64: u64 = 0x43f0_0000_0000_0000;
-const F64_I8_LO: u64 = 0xc060_2000_0000_0000;
-const F64_I8_HI: u64 = 0x4060_0000_0000_0000;
-const F64_I16_LO: u64 = 0xc0e0_0020_0000_0000;
-const F64_I16_HI: u64 = 0x40e0_0000_0000_0000;
-const F64_I32_LO: u64 = 0xc1e0_0000_0020_0000;
-const F64_I32_HI: u64 = 0x41e0_0000_0000_0000;
-const BIT_WEIGHTS_64: u64 = 0x8040_2010_0804_0201;
+const NO_SHIFT: enc.ImmShift = enc.ImmShift.Lsl(0u8);
+const BIT_ONES: u64 = 0x0101_0101_0101_0101u64;
+const BIT_GATHER: u64 = 0x0102_0408_1020_4080u64;
 
 fn arg_is_val(g: &cg.Cg, a: cg.Args, idx: u32, p: u32) -> bool {
     if idx >= a.n { return false; }
@@ -63,15 +56,13 @@ fn vec_ty(t: abi.Ty) -> Result<abi.VTy, cg.Fault> {
             return Result.Ok(vt);
         }
         abi.Ty.Bad(code) => { return Result.Err(abi.ty_fault(code)); }
-        _ => { return Result.Err(cg.bad("expected vector or mask type")); }
+        _ => { return Result.Err(cg.bad("vector type expected")); }
     }
 }
 
 fn otype_vec(g: &cg.Cg, o: cg.Opnd) -> Result<abi.VTy, cg.Fault> {
-    return match g.otype(o) {
-        Option.Some(t) => vec_ty(t),
-        Option.None => Result.Err(cg.bad("expected typed vector operand")),
-    };
+    if o.kind != model.O_VALUE { return Result.Err(cg.bad("vector operand must be a value")); }
+    return vec_ty(g.vty(o.id));
 }
 
 fn is_mask(vt: abi.VTy) -> bool {
@@ -81,8 +72,8 @@ fn is_mask(vt: abi.VTy) -> bool {
     };
 }
 
-fn byte_arr(vt: abi.VTy) -> enc.Arr {
-    if vt.size == 16 { return enc.Arr.B16; }
+fn bytes_arr(size: u8) -> enc.Arr {
+    if size == 16 { return enc.Arr.B16; }
     return enc.Arr.B8;
 }
 
@@ -102,9 +93,16 @@ fn lane_of(vt: abi.VTy) -> enc.Lane {
     return cg.enc_lane(vt.lane);
 }
 
-fn lane_w(lane: u8) -> asm.Width {
-    if lane == abi.LANE_D { return cg.X; }
-    return cg.W;
+fn wider(lane: u8) -> u8 {
+    if lane == abi.LANE_B { return abi.LANE_H; }
+    if lane == abi.LANE_H { return abi.LANE_S; }
+    return abi.LANE_D;
+}
+
+fn narrower(lane: u8) -> u8 {
+    if lane == abi.LANE_D { return abi.LANE_S; }
+    if lane == abi.LANE_S { return abi.LANE_H; }
+    return abi.LANE_B;
 }
 
 fn sign_of(signed: bool) -> enc.Sign {
@@ -112,2565 +110,1549 @@ fn sign_of(signed: bool) -> enc.Sign {
     return enc.Sign.Unsigned;
 }
 
-fn fp_of(vt: abi.VTy) -> asm.Fp {
-    if vt.lane == abi.LANE_D { return asm.Fp.D; }
-    return asm.Fp.S;
+fn use_v(g: &mut cg.Cg, o: cg.Opnd) -> Result<(asm.VReg, abi.VTy), cg.Fault> {
+    let vt = otype_vec(g, o)?;
+    let r = g.use_vec(o, vt)?;
+    return Result.Ok((r, vt));
 }
 
-fn require_int_vec(vt: abi.VTy, what: &str) -> Result<(), cg.Fault> {
-    if vt.is_float() || is_mask(vt) { return Result.Err(cg.bad(what)); }
-    return Result.Ok(());
+fn set_v(g: &mut cg.Cg, v: u32, r: asm.VReg) -> Result<(), cg.Fault> {
+    let vt = vec_ty(g.vty(v))?;
+    return g.def_vec(v, r, vt);
 }
 
-fn require_float_arith(vt: abi.VTy) -> Result<(), cg.Fault> {
-    if !vt.is_float() { return Result.Err(cg.bad("expected float vector")); }
-    if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
-    return Result.Ok(());
-}
-
-fn zero_vec(g: &mut cg.Cg, vd: asm.VReg, is_q: bool) -> Result<(), cg.Fault> {
-    let arr = if is_q then enc.Arr.B16 else enc.Arr.B8;
-    return cg.ck(g.a.movi(arr, vd, 0u8, enc.ImmShift.Lsl(0u8)));
-}
-
-fn ones_vec(g: &mut cg.Cg, vd: asm.VReg, is_q: bool) -> Result<(), cg.Fault> {
-    let arr = if is_q then enc.Arr.B16 else enc.Arr.B8;
-    return cg.ck(g.a.movi(arr, vd, 0xffu8, enc.ImmShift.Lsl(0u8)));
-}
-
-// Reads lane `idx` from `vn` into GPR `rd` (sign-extended to X when `signed && lane != D`).
-fn ext_gpr(g: &mut cg.Cg, rd: asm.Reg, vn: asm.VReg, idx: u32, lane: u8, signed: bool) -> Result<(), cg.Fault> {
+// Reads lane `k` from `v` into GPR `rd`, extended to 64 bits by `signed`.
+fn lane_get(g: &mut cg.Cg, rd: asm.Reg, v: asm.VReg, lane: u8, k: u32, signed: bool) -> Result<(), cg.Fault> {
     let l = cg.enc_lane(lane);
     if signed && lane != abi.LANE_D {
-        return cg.ck(g.a.smov(l, cg.X, rd, vn, idx));
+        return cg.ck(g.a.smov(l, cg.X, rd, v, k));
     }
-    return cg.ck(g.a.umov(l, rd, vn, idx));
+    return cg.ck(g.a.umov(l, rd, v, k));
 }
 
-fn splat_int_const(g: &mut cg.Cg, vt: abi.VTy, vd: asm.VReg, bits: u64) -> Result<(), cg.Fault> {
-    let lb = abi.lane_bits(vt.lane);
-    let mask: u64 = if lb >= 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << (lb as u64)) - 1u64;
-    let v = bits & mask;
+// Sets `rd` nonzero iff any of the low `bytes` bytes of `v` is nonzero (uses `x15`; `rd` != `x15`).
+fn any_bits(g: &mut cg.Cg, rd: asm.Reg, v: asm.VReg, bytes: u32) -> Result<(), cg.Fault> {
+    if bytes == 16u32 {
+        cg.ck(g.a.umov(enc.Lane.D, rd, v, 0u32))?;
+        cg.ck(g.a.umov(enc.Lane.D, cg.s15(), v, 1u32))?;
+        return cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, rd, rd, cg.s15(), inst.Shift.Lsl, 0u32));
+    }
+    if bytes == 8u32 { return cg.ck(g.a.umov(enc.Lane.D, rd, v, 0u32)); }
+    if bytes == 4u32 { return cg.ck(g.a.umov(enc.Lane.S, rd, v, 0u32)); }
+    return cg.ck(g.a.umov(enc.Lane.H, rd, v, 0u32));
+}
+
+// Places the upper half of the low `bytes` bytes of `v` at the bottom of `rd`.
+fn high_half(g: &mut cg.Cg, rd: asm.VReg, v: asm.VReg, bytes: u32) -> Result<(), cg.Fault> {
+    if bytes == 16u32 {
+        return cg.ck(g.a.vext(enc.Arr.B16, rd, v, v, 8u32));
+    }
+    return cg.ck(g.a.vshift(enc.VShift.Ushr, enc.Arr.D2, rd, v, bytes * 4u32));
+}
+
+fn splat_imm(g: &mut cg.Cg, rd: asm.VReg, arr: enc.Arr, val: u64) -> Result<(), cg.Fault> {
+    cg.ck(g.a.mov_imm(cg.X, cg.s15(), val))?;
+    return cg.ck(g.a.dup_gpr(arr, rd, cg.s15()));
+}
+
+fn mat_v(g: &mut cg.Cg, rd: asm.VReg, lo: u64, has_hi: bool, hi: u64) -> Result<(), cg.Fault> {
+    cg.ck(g.a.mov_imm(cg.X, cg.s15(), lo))?;
+    cg.ck(g.a.fmov_from_gpr(asm.Fp.D, rd, cg.s15()))?;
+    if has_hi {
+        cg.ck(g.a.mov_imm(cg.X, cg.s15(), hi))?;
+        cg.ck(g.a.ins_gpr(enc.Lane.D, rd, 1u32, cg.s15()))?;
+    }
+    return Result.Ok(());
+}
+
+fn int_minmax(g: &mut cg.Cg, max: bool, vt: abi.VTy, rd: asm.VReg, a: asm.VReg, b: asm.VReg) -> Result<(), cg.Fault> {
     let arr = arr_of(vt);
-    if v == 0u64 { return zero_vec(g, vd, vt.size == 16); }
-    if v == mask { return ones_vec(g, vd, vt.size == 16); }
-    if vt.lane == abi.LANE_B {
-        return cg.ck(g.a.movi(byte_arr(vt), vd, v as% u8, enc.ImmShift.Lsl(0u8)));
+    if vt.lane != abi.LANE_D {
+        let op = if max then (if vt.signed() then enc.VBin.Smax else enc.VBin.Umax)
+            else (if vt.signed() then enc.VBin.Smin else enc.VBin.Umin);
+        return cg.ck(g.a.vbin(op, arr, rd, a, b));
     }
-    if vt.lane == abi.LANE_H && (v & 0xffu64) == v {
-        return cg.ck(g.a.movi(arr, vd, v as% u8, enc.ImmShift.Lsl(0u8)));
+    cg.ck(g.a.vbin(if vt.signed() then enc.VBin.Cmgt else enc.VBin.Cmhi, arr, rd, a, b))?;
+    let x = if max then a else b;
+    let y = if max then b else a;
+    return cg.ck(g.a.vlogic(enc.VLogic.Bsl, enc.Arr.B16, rd, x, y));
+}
+
+fn resize(g: &mut cg.Cg, signed: bool, fl: u8, tl: u8, rd: asm.VReg, a: asm.VReg) -> Result<(), cg.Fault> {
+    if fl == tl { return cg.ck(g.a.vmov(enc.Arr.B16, rd, a)); }
+    let sign = sign_of(signed);
+    let mut cur = a;
+    let mut lane = fl;
+    while lane < tl {
+        cg.ck(g.a.vwiden(sign, half_arr(lane), rd, cur))?;
+        cur = rd;
+        lane = wider(lane);
     }
-    if vt.lane == abi.LANE_H && (v & 0xff00u64) == v {
-        return cg.ck(g.a.movi(arr, vd, (v >> 8) as% u8, enc.ImmShift.Lsl(8u8)));
+    while lane > tl {
+        lane = narrower(lane);
+        cg.ck(g.a.vnarrow(enc.Narrow.Xtn, half_arr(lane), rd, cur))?;
+        cur = rd;
     }
-    if vt.lane == abi.LANE_S && (v & 0xffu64) == v {
-        return cg.ck(g.a.movi(arr, vd, v as% u8, enc.ImmShift.Lsl(0u8)));
-    }
-    let m = g.tmp_mark();
-    let rt = g.tmp_g()?;
-    cg.ck(g.a.mov_imm(lane_w(vt.lane), rt, v))?;
-    cg.ck(g.a.dup_gpr(arr, vd, rt))?;
-    g.tmp_reset(m);
     return Result.Ok(());
 }
 
-fn mat_u128(g: &mut cg.Cg, vd: asm.VReg, lo: u64, hi: u64, is_q: bool) -> Result<(), cg.Fault> {
-    if lo == 0u64 && (!is_q || hi == 0u64) { return zero_vec(g, vd, is_q); }
-    if lo == 0xffff_ffff_ffff_ffffu64 && (!is_q || hi == 0xffff_ffff_ffff_ffffu64) {
-        return ones_vec(g, vd, is_q);
+fn narrow(g: &mut cg.Cg, op0: enc.Narrow, op1: enc.Narrow, fl: u8, tl: u8, rd: asm.VReg, a: asm.VReg) -> Result<(), cg.Fault> {
+    let mut cur = a;
+    let mut lane = fl;
+    let mut op = op0;
+    while lane > tl {
+        lane = narrower(lane);
+        cg.ck(g.a.vnarrow(op, half_arr(lane), rd, cur))?;
+        cur = rd;
+        op = op1;
     }
-    let m = g.tmp_mark();
-    let r = g.tmp_g()?;
-    cg.ck(g.a.mov_imm(cg.X, r, lo))?;
-    if !is_q {
-        cg.ck(g.a.fmov_from_gpr(asm.Fp.D, vd, r))?;
-    } else if lo == hi {
-        cg.ck(g.a.dup_gpr(enc.Arr.D2, vd, r))?;
-    } else {
-        cg.ck(g.a.ins_gpr(enc.Lane.D, vd, 0u32, r))?;
-        cg.ck(g.a.mov_imm(cg.X, r, hi))?;
-        cg.ck(g.a.ins_gpr(enc.Lane.D, vd, 1u32, r))?;
-    }
-    g.tmp_reset(m);
     return Result.Ok(());
 }
 
-// Writes non-zero to `rd` iff any active byte in `0..vt.size` of `v` has a non-zero bit.
-fn any_active_nz(g: &mut cg.Cg, v: asm.VReg, vt: abi.VTy, rd: asm.Reg) -> Result<(), cg.Fault> {
-    if vt.size == 2 {
-        return cg.ck(g.a.umov(enc.Lane.H, rd, v, 0u32));
-    }
-    if vt.size == 4 {
-        return cg.ck(g.a.fmov_to_gpr(asm.Fp.S, rd, v));
-    }
-    if vt.size == 8 {
-        return cg.ck(g.a.fmov_to_gpr(asm.Fp.D, rd, v));
-    }
-    let m = g.tmp_mark();
-    let tv = g.tmp_f()?;
-    cg.ck(g.a.vacross(enc.Across.Umaxv, enc.Arr.S4, tv, v))?;
-    cg.ck(g.a.umov(enc.Lane.S, rd, tv, 0u32))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
+fn clamp_smax(g: &mut cg.Cg, arr: enc.Arr, r: asm.VReg) -> Result<(), cg.Fault> {
+    let m = g.tmp_f()?;
+    let max = g.tmp_f()?;
+    cg.ck(g.a.vcmp_zero(enc.CmpZ.Lt, arr, m, r))?;
+    cg.ck(g.a.movi(enc.Arr.B16, max, 0xffu8, NO_SHIFT))?;
+    cg.ck(g.a.vshift(enc.VShift.Ushr, arr, max, max, 1u32))?;
+    return cg.ck(g.a.vlogic(enc.VLogic.Bit, enc.Arr.B16, r, max, m));
 }
 
-fn trap_if_any_nz(g: &mut cg.Cg, v: asm.VReg, vt: abi.VTy, kind: u8, site: u32) -> Result<(), cg.Fault> {
-    let m = g.tmp_mark();
-    let rt = g.tmp_g()?;
-    any_active_nz(g, v, vt, rt)?;
-    let lbl = g.trap(kind, site);
-    cg.ck(g.a.cbnz(cg.X, rt, lbl))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-// Resolves Option<T> enum `(none_tag, some_tag, payload_offset, payload_ty)`.
-fn opt_shape(g: &cg.Cg, t: u32) -> Result<(u32, u32, i64, u32), cg.Fault> {
+// Resolves Option<T> enum `(none_tag, some_tag, payload_ty)`.
+fn opt_shape(g: &cg.Cg, t: u32) -> Result<(u32, u32, u32), cg.Fault> {
     let l = &g.cx.layouts;
-    if abi.variants(l, t) != 2u32 { return Result.Err(cg.bad("expected Option enum result")); }
+    if abi.variants(l, t) != 2u32 { return Result.Err(cg.bad("vector op result must be an Option")); }
     let n0 = abi.variant_fields(l, t, 0u32);
     let n1 = abi.variant_fields(l, t, 1u32);
     if n0 == 0 && n1 == 1 {
-        let (ok, off, pt) = abi.variant_field(l, t, 1u32, 0);
-        if !ok { return Result.Err(cg.bad("Option payload missing")); }
-        return Result.Ok((0u32, 1u32, off as% i64, pt));
+        let (ok, _, pt) = abi.variant_field(l, t, 1u32, 0);
+        if !ok { return Result.Err(cg.bad("vector op result must be an Option")); }
+        return Result.Ok((0u32, 1u32, pt));
     }
     if n0 == 1 && n1 == 0 {
-        let (ok, off, pt) = abi.variant_field(l, t, 0u32, 0);
-        if !ok { return Result.Err(cg.bad("Option payload missing")); }
-        return Result.Ok((1u32, 0u32, off as% i64, pt));
+        let (ok, _, pt) = abi.variant_field(l, t, 0u32, 0);
+        if !ok { return Result.Err(cg.bad("vector op result must be an Option")); }
+        return Result.Ok((1u32, 0u32, pt));
     }
-    return Result.Err(cg.bad("invalid Option enum layout"));
+    return Result.Err(cg.bad("vector op result must be an Option"));
 }
 
-fn write_opt_tag(g: &mut cg.Cg, tag: u32, home: i64) -> Result<(), cg.Fault> {
-    if tag == 0u32 { return g.st(inst.MemSize.W, cg.ZR, cg.SP, home); }
-    let m = g.tmp_mark();
-    let rt = g.tmp_g()?;
-    cg.ck(g.a.mov_imm(cg.W, rt, tag as u64))?;
-    g.st(inst.MemSize.W, rt, cg.SP, home)?;
-    g.tmp_reset(m);
-    return Result.Ok(());
+fn option_vec(g: &mut cg.Cg, v: u32, t: u32, fail: asm.Reg, payload: asm.VReg, pvt: abi.VTy) -> Result<(), cg.Fault> {
+    let (none_tag, some_tag, _) = opt_shape(g, t)?;
+    let (size, off) = cast.option_layout(g, t, some_tag)?;
+    let h = g.home(v);
+    let keep = g.tmp_f()?;
+    g.memzero(cg.SP, h, size)?;
+    cg.ck(g.a.cmp_imm(cg.X, fail, 0u64))?;
+    cg.ck(g.a.mov_imm(cg.W, cg.s15(), some_tag as u64))?;
+    cg.ck(g.a.mov_imm(cg.W, cg.s16(), none_tag as u64))?;
+    cg.ck(g.a.csel(cg.W, cg.s15(), cg.s15(), cg.s16(), asm.Cond.Eq))?;
+    cg.ck(g.a.csetm(cg.X, cg.s16(), asm.Cond.Eq))?;
+    g.st(inst.MemSize.W, cg.s15(), cg.SP, h)?;
+    cg.ck(g.a.dup_gpr(enc.Arr.D2, keep, cg.s16()))?;
+    cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, keep, keep, payload))?;
+    return g.st_bytes(keep, pvt.size, cg.SP, h + off);
 }
 
-fn zero_opt_home(g: &mut cg.Cg, res_ty: u32, home: i64) -> Result<(), cg.Fault> {
-    let (ok, sz, _, _) = abi.lay_of(&g.cx.layouts, res_ty);
-    if !ok { return Result.Err(cg.bad("Option enum missing layout")); }
-    return g.memzero(cg.SP, home, sz as% u32);
-}
+// ---- unary, binary, fma, splat ----
 
-// Returns a distinct register from `a` and `b` if `rd` would be overwritten before reading them.
-fn non_alias2(g: &mut cg.Cg, rd: asm.VReg, a: asm.VReg, b: asm.VReg) -> Result<asm.VReg, cg.Fault> {
-    if rd.num() != a.num() && rd.num() != b.num() { return Result.Ok(rd); }
-    return g.tmp_f();
-}
-
-fn non_alias1(g: &mut cg.Cg, rd: asm.VReg, a: asm.VReg) -> Result<asm.VReg, cg.Fault> {
-    if rd.num() != a.num() { return Result.Ok(rd); }
-    return g.tmp_f();
-}
-
-// Allocates or retrieves the destination vector register and pins it against scratch reuse.
-fn reserve_dst(g: &mut cg.Cg, res: u32) -> Result<asm.VReg, cg.Fault> {
-    let rd = g.dst_vec(res)?;
-    g.touch_f(rd.num());
-    return Result.Ok(rd);
-}
-
-fn finish_res(g: &mut cg.Cg, res: u32, r: asm.VReg, vt: abi.VTy) -> Result<(), cg.Fault> {
-    return g.def_vec(res, r, vt);
-}
-
-// ---- float and shared vector ops ----
-
-fn emit_float_un(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
+fn emit_splat(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("unary vector op arity")); }
+    if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
     let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_float_arith(vt)?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
-    let fp_op = if op == tk.IR_T_VEC_DOT_ABS then enc.VFpUn.Abs
-        else if op == tk.IR_T_VEC_DOT_NEG then enc.VFpUn.Neg
-        else if op == tk.IR_T_VEC_DOT_SQRT then enc.VFpUn.Sqrt
-        else if op == tk.IR_T_VEC_DOT_FLOOR then enc.VFpUn.RintM
-        else if op == tk.IR_T_VEC_DOT_CEIL then enc.VFpUn.RintP
-        else if op == tk.IR_T_VEC_DOT_ROUND then enc.VFpUn.RintN
-        else enc.VFpUn.RintZ;
-    cg.ck(g.a.vfp_un(fp_op, arr_of(vt), rd, va))?;
-    return finish_res(g, res, rd, vt);
-}
-
-fn emit_copysign(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("copysign arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_float_arith(vt)?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, vt)?;
-    let tm = g.tmp_f()?;
-    if vt.lane == abi.LANE_H {
-        cg.ck(g.a.movi(enc.Arr.H8, tm, 0x80u8, enc.ImmShift.Lsl(8u8)))?;
-    } else if vt.lane == abi.LANE_S {
-        cg.ck(g.a.movi(enc.Arr.S4, tm, 0x80u8, enc.ImmShift.Lsl(24u8)))?;
+    let vt = vec_ty(g.cx.ty(g.ins_ty(i)))?;
+    let a0 = g.arg(args, 0u32)?;
+    let sc = vt.sc();
+    let mut rd = asm.VReg.vn(0u8);
+    if sc.is_fp() {
+        let fx = g.use_f(a0, sc)?;
+        rd = g.dst_vec(res)?;
+        cg.ck(g.a.dup_elem(arr_of(vt), rd, fx, 0u32))?;
     } else {
-        let rt = g.tmp_g()?;
-        cg.ck(g.a.mov_imm(cg.X, rt, 0x8000_0000_0000_0000u64))?;
-        cg.ck(g.a.dup_gpr(enc.Arr.D2, tm, rt))?;
+        let rx = g.use_g(a0)?;
+        rd = g.dst_vec(res)?;
+        cg.ck(g.a.dup_gpr(arr_of(vt), rd, rx))?;
     }
-    cg.ck(g.a.vlogic(enc.VLogic.Bsl, byte_arr(vt), tm, vb, va))?;
-    return finish_res(g, res, tm, vt);
+    return set_v(g, res, rd);
 }
 
-fn emit_float_bin(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
+fn emit_unary(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("binary vector op arity")); }
+    if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
     let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_float_arith(vt)?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
+    let a0 = g.arg(args, 0u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    let rd = g.dst_vec(res)?;
     let arr = arr_of(vt);
-    if op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 {
-        let m = g.tmp_mark();
-        let t = non_alias2(g, rd, va, vb)?;
-        if op == tk.IR_T_VEC_DOT_MAX_X86 {
-            cg.ck(g.a.vfp_bin(enc.VFpBin.Cmgt, arr, t, va, vb))?;
-        } else {
-            cg.ck(g.a.vfp_bin(enc.VFpBin.Cmgt, arr, t, vb, va))?;
+    if op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC {
+        if !vt.is_float() { return Result.Err(cg.bad("expected float vector")); }
+        if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
+        let fp = if op == tk.IR_T_VEC_DOT_NEG then enc.VFpUn.Neg
+            else if op == tk.IR_T_VEC_DOT_ABS then enc.VFpUn.Abs
+            else if op == tk.IR_T_VEC_DOT_SQRT then enc.VFpUn.Sqrt
+            else if op == tk.IR_T_VEC_DOT_FLOOR then enc.VFpUn.RintM
+            else if op == tk.IR_T_VEC_DOT_CEIL then enc.VFpUn.RintP
+            else if op == tk.IR_T_VEC_DOT_ROUND then enc.VFpUn.RintN
+            else enc.VFpUn.RintZ;
+        cg.ck(g.a.vfp_un(fp, arr, rd, a))?;
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_ABS_WRAP && vt.signed() {
+        cg.ck(g.a.vint_un(enc.VIntUn.Abs, arr, rd, a))?;
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_MASK_DOT_NOT {
+        cg.ck(g.a.vint_un(enc.VIntUn.Not, enc.Arr.B16, rd, a))?;
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_POPCOUNT {
+        cg.ck(g.a.vint_un(enc.VIntUn.Cnt, bytes_arr(vt.size), rd, a))?;
+        let mut lane = abi.LANE_B;
+        while lane != vt.lane {
+            let src = if vt.size == 16 then full_arr(lane) else half_arr(lane);
+            cg.ck(g.a.vaddlp(enc.Sign.Unsigned, src, rd, rd))?;
+            lane = wider(lane);
         }
-        cg.ck(g.a.vlogic(enc.VLogic.Bsl, byte_arr(vt), t, va, vb))?;
-        // Quiet any sNaN lane while preserving numeric results and qNaNs.
-        cg.ck(g.a.vfp_bin(enc.VFpBin.Min, arr, t, t, t))?;
-        finish_res(g, res, t, vt)?;
-        g.tmp_reset(m);
-        return Result.Ok(());
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_CLZ {
+        if vt.lane != abi.LANE_D {
+            cg.ck(g.a.vint_un(enc.VIntUn.Clz, arr, rd, a))?;
+        } else {
+            for k in 0u32..2u32 {
+                cg.ck(g.a.umov(enc.Lane.D, cg.s15(), a, k))?;
+                cg.ck(g.a.clz(cg.X, cg.s15(), cg.s15()))?;
+                cg.ck(g.a.ins_gpr(enc.Lane.D, rd, k, cg.s15()))?;
+            }
+        }
+        return set_v(g, res, rd);
+    }
+    return Result.Err(cg.bad("vector unary op"));
+}
+
+fn mul_hi(g: &mut cg.Cg, vt: abi.VTy, rd: asm.VReg, a: asm.VReg, c: asm.VReg) -> Result<(), cg.Fault> {
+    let sign = sign_of(vt.signed());
+    let half = half_arr(vt.lane);
+    if vt.size < 16 {
+        let wide = g.tmp_f()?;
+        cg.ck(g.a.vmull(sign, half, wide, a, c))?;
+        return cg.ck(g.a.vshrn(false, half, rd, wide, abi.lane_bits(vt.lane)));
+    }
+    let arr = arr_of(vt);
+    let upper = g.tmp_f()?;
+    cg.ck(g.a.vmull(sign, half, rd, a, c))?;
+    cg.ck(g.a.vmull(sign, arr, upper, a, c))?;
+    return cg.ck(g.a.vperm(enc.Perm.Uzp2, arr, rd, rd, upper));
+}
+
+fn emit_binary(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let res = g.ins_res(i);
+    let a0 = g.arg(args, 0u32)?;
+    let a1 = g.arg(args, 1u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    let (c, _) = use_v(g, a1)?;
+    let rd = g.dst_vec(res)?;
+    let arr = arr_of(vt);
+    let signed = vt.signed();
+    if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV {
+        if !vt.is_float() { return Result.Err(cg.bad("expected float vector")); }
+        if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
+        let fb = if op == tk.IR_T_VEC_DOT_ADD then enc.VFpBin.Add
+            else if op == tk.IR_T_VEC_DOT_SUB then enc.VFpBin.Sub
+            else if op == tk.IR_T_VEC_DOT_MUL then enc.VFpBin.Mul
+            else enc.VFpBin.Div;
+        cg.ck(g.a.vfp_bin(fb, arr, rd, a, c))?;
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX {
+        let is_max = op == tk.IR_T_VEC_DOT_MAX;
+        if vt.is_float() {
+            if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
+            cg.ck(g.a.vfp_bin(if is_max then enc.VFpBin.Max else enc.VFpBin.Min, arr, rd, a, c))?;
+        } else {
+            int_minmax(g, is_max, vt, rd, a, c)?;
+        }
+        return set_v(g, res, rd);
     }
     if op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM {
-        let m = g.tmp_mark();
-        let t = non_alias2(g, rd, va, vb)?;
+        if !vt.is_float() { return Result.Err(cg.bad("expected float vector")); }
+        if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
         let na = g.tmp_f()?;
-        let nb = g.tmp_f()?;
+        let nc = g.tmp_f()?;
         let pick = g.tmp_f()?;
-        let mm = if op == tk.IR_T_VEC_DOT_MIN_NUM then enc.VFpBin.Min else enc.VFpBin.Max;
-        let barr = byte_arr(vt);
-        cg.ck(g.a.vfp_bin(mm, arr, t, va, vb))?;
-        cg.ck(g.a.vfp_bin(enc.VFpBin.Cmeq, arr, na, va, va))?;
-        cg.ck(g.a.vfp_bin(enc.VFpBin.Cmeq, arr, nb, vb, vb))?;
-        cg.ck(g.a.vlogic(enc.VLogic.Bic, barr, pick, nb, na))?;
-        cg.ck(g.a.vlogic(enc.VLogic.Bit, barr, t, vb, pick))?;
-        cg.ck(g.a.vlogic(enc.VLogic.Bic, barr, pick, na, nb))?;
-        cg.ck(g.a.vlogic(enc.VLogic.Bit, barr, t, va, pick))?;
-        finish_res(g, res, t, vt)?;
-        g.tmp_reset(m);
-        return Result.Ok(());
+        let o = if op == tk.IR_T_VEC_DOT_MIN_NUM then enc.VFpBin.Min else enc.VFpBin.Max;
+        cg.ck(g.a.vfp_bin(o, arr, rd, a, c))?;
+        cg.ck(g.a.vfp_bin(enc.VFpBin.Cmeq, arr, na, a, a))?;
+        cg.ck(g.a.vfp_bin(enc.VFpBin.Cmeq, arr, nc, c, c))?;
+        cg.ck(g.a.vlogic(enc.VLogic.Bic, enc.Arr.B16, pick, nc, na))?;
+        cg.ck(g.a.vlogic(enc.VLogic.Bit, enc.Arr.B16, rd, c, pick))?;
+        cg.ck(g.a.vlogic(enc.VLogic.Bic, enc.Arr.B16, pick, na, nc))?;
+        cg.ck(g.a.vlogic(enc.VLogic.Bit, enc.Arr.B16, rd, a, pick))?;
+        return set_v(g, res, rd);
     }
-    let fb = if op == tk.IR_T_VEC_DOT_ADD then enc.VFpBin.Add
-        else if op == tk.IR_T_VEC_DOT_SUB then enc.VFpBin.Sub
-        else if op == tk.IR_T_VEC_DOT_MUL then enc.VFpBin.Mul
-        else enc.VFpBin.Div;
-    cg.ck(g.a.vfp_bin(fb, arr, rd, va, vb))?;
-    return finish_res(g, res, rd, vt);
+    if op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 {
+        if !vt.is_float() { return Result.Err(cg.bad("expected float vector")); }
+        if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
+        let x = if op == tk.IR_T_VEC_DOT_MIN_X86 then c else a;
+        let y = if op == tk.IR_T_VEC_DOT_MIN_X86 then a else c;
+        cg.ck(g.a.vfp_bin(enc.VFpBin.Cmgt, arr, rd, x, y))?;
+        cg.ck(g.a.vlogic(enc.VLogic.Bsl, enc.Arr.B16, rd, a, c))?;
+        cg.ck(g.a.vfp_bin(enc.VFpBin.Min, arr, rd, rd, rd))?;
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_COPYSIGN {
+        if !vt.is_float() { return Result.Err(cg.bad("expected float vector")); }
+        if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
+        cg.ck(g.a.movi(enc.Arr.B16, rd, 0u8, NO_SHIFT))?;
+        cg.ck(g.a.vfp_un(enc.VFpUn.Neg, arr, rd, rd))?;
+        cg.ck(g.a.vlogic(enc.VLogic.Bsl, enc.Arr.B16, rd, c, a))?;
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT {
+        if vt.is_float() || is_mask(vt) { return Result.Err(cg.bad("expected integer vector")); }
+        let vb = if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP then enc.VBin.Add
+            else if op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP then enc.VBin.Sub
+            else if op == tk.IR_T_VEC_DOT_ADD_DOT_SAT then (if signed then enc.VBin.SqAdd else enc.VBin.UqAdd)
+            else (if signed then enc.VBin.SqSub else enc.VBin.UqSub);
+        cg.ck(g.a.vbin(vb, arr, rd, a, c))?;
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP {
+        if vt.lane != abi.LANE_D {
+            cg.ck(g.a.vbin(enc.VBin.Mul, arr, rd, a, c))?;
+        } else {
+            for k in 0u32..2u32 {
+                cg.ck(g.a.umov(enc.Lane.D, cg.s15(), a, k))?;
+                cg.ck(g.a.umov(enc.Lane.D, cg.s16(), c, k))?;
+                cg.ck(g.a.mul(cg.X, cg.s15(), cg.s15(), cg.s16()))?;
+                cg.ck(g.a.ins_gpr(enc.Lane.D, rd, k, cg.s15()))?;
+            }
+        }
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_MUL_DOT_SAT {
+        if vt.lane != abi.LANE_D {
+            let sign = sign_of(signed);
+            let nop = if signed then enc.Narrow.Sqxtn else enc.Narrow.Uqxtn;
+            let half = half_arr(vt.lane);
+            let wide = g.tmp_f()?;
+            cg.ck(g.a.vmull(sign, half, wide, a, c))?;
+            cg.ck(g.a.vnarrow(nop, half, rd, wide))?;
+            if vt.size == 16 {
+                cg.ck(g.a.vmull(sign, arr, wide, a, c))?;
+                cg.ck(g.a.vnarrow(nop, arr, rd, wide))?;
+            }
+        } else {
+            let lo = g.tmp_g()?;
+            let hi = g.tmp_g()?;
+            let sat = g.tmp_g()?;
+            for k in 0u32..2u32 {
+                cg.ck(g.a.umov(enc.Lane.D, cg.s15(), a, k))?;
+                cg.ck(g.a.umov(enc.Lane.D, cg.s16(), c, k))?;
+                if signed {
+                    cg.ck(g.a.logic_reg(inst.Logic.Eor, cg.X, sat, cg.s15(), cg.s16(), inst.Shift.Lsl, 0u32))?;
+                    cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, sat, sat, 63u32))?;
+                    cg.ck(g.a.logic_imm(inst.Logic.Eor, cg.X, sat, sat, 0x7fff_ffff_ffff_ffffu64))?;
+                    cg.ck(g.a.mul(cg.X, lo, cg.s15(), cg.s16()))?;
+                    cg.ck(g.a.smulh(hi, cg.s15(), cg.s16()))?;
+                    cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, cg.ZR, hi, lo, inst.Shift.Asr, 63u32))?;
+                    cg.ck(g.a.csel(cg.X, lo, lo, sat, asm.Cond.Eq))?;
+                } else {
+                    cg.ck(g.a.umulh(hi, cg.s15(), cg.s16()))?;
+                    cg.ck(g.a.mul(cg.X, lo, cg.s15(), cg.s16()))?;
+                    cg.ck(g.a.cmp_imm(cg.X, hi, 0u64))?;
+                    cg.ck(g.a.csinv(cg.X, lo, lo, cg.ZR, asm.Cond.Eq))?;
+                }
+                cg.ck(g.a.ins_gpr(enc.Lane.D, rd, k, lo))?;
+            }
+        }
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_MUL_HI {
+        if vt.lane != abi.LANE_D {
+            mul_hi(g, vt, rd, a, c)?;
+        } else {
+            for k in 0u32..2u32 {
+                cg.ck(g.a.umov(enc.Lane.D, cg.s15(), a, k))?;
+                cg.ck(g.a.umov(enc.Lane.D, cg.s16(), c, k))?;
+                if signed {
+                    cg.ck(g.a.smulh(cg.s15(), cg.s15(), cg.s16()))?;
+                } else {
+                    cg.ck(g.a.umulh(cg.s15(), cg.s15(), cg.s16()))?;
+                }
+                cg.ck(g.a.ins_gpr(enc.Lane.D, rd, k, cg.s15()))?;
+            }
+        }
+        return set_v(g, res, rd);
+    }
+    if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_MASK_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT {
+        let vl = if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_MASK_DOT_AND then enc.VLogic.And
+            else if op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_MASK_DOT_OR then enc.VLogic.Orr
+            else if op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_MASK_DOT_XOR then enc.VLogic.Eor
+            else enc.VLogic.Bic;
+        cg.ck(g.a.vlogic(vl, enc.Arr.B16, rd, a, c))?;
+        return set_v(g, res, rd);
+    }
+    return Result.Err(cg.bad("vector binary op"));
 }
 
 fn emit_fma(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 3u32 { return Result.Err(cg.bad("fma arity")); }
+    if args.n != 3u32 { return Result.Err(cg.bad("missing operand")); }
     let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_float_arith(vt)?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, vt)?;
-    let vc = g.use_vec(g.arg(args, 2u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
-    let t = non_alias2(g, rd, va, vb)?;
-    g.vec_move(t, vc, vt)?;
-    cg.ck(g.a.vfp_bin(enc.VFpBin.Fmla, arr_of(vt), t, va, vb))?;
-    return finish_res(g, res, t, vt);
+    let a0 = g.arg(args, 0u32)?;
+    let a1 = g.arg(args, 1u32)?;
+    let a2 = g.arg(args, 2u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    if !vt.is_float() { return Result.Err(cg.bad("expected float vector")); }
+    if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
+    let (c, _) = use_v(g, a1)?;
+    let (d, _) = use_v(g, a2)?;
+    let rd = g.dst_vec(res)?;
+    if rd.num() != d.num() { cg.ck(g.a.vmov(enc.Arr.B16, rd, d))?; }
+    cg.ck(g.a.vfp_bin(enc.VFpBin.Fmla, arr_of(vt), rd, a, c))?;
+    return set_v(g, res, rd);
 }
 
-fn emit_minmax(g: &mut cg.Cg, is_max: bool, i: u32) -> Result<(), cg.Fault> {
+// ---- checked arithmetic ----
+
+fn emit_checked(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("min/max arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    if is_mask(vt) { return Result.Err(cg.bad("min/max on mask")); }
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
-    let arr = arr_of(vt);
-    if vt.is_float() {
-        require_float_arith(vt)?;
-        let fb = if is_max then enc.VFpBin.Max else enc.VFpBin.Min;
-        cg.ck(g.a.vfp_bin(fb, arr, rd, va, vb))?;
-        return finish_res(g, res, rd, vt);
-    }
-    if vt.lane != abi.LANE_D {
-        let vb_op = if vt.signed() then (if is_max then enc.VBin.Smax else enc.VBin.Smin)
-            else (if is_max then enc.VBin.Umax else enc.VBin.Umin);
-        cg.ck(g.a.vbin(vb_op, arr, rd, va, vb))?;
-        return finish_res(g, res, rd, vt);
-    }
-    let tm = g.tmp_f()?;
-    let cmp = if vt.signed() then enc.VBin.Cmgt else enc.VBin.Cmhi;
-    cg.ck(g.a.vbin(cmp, enc.Arr.D2, tm, va, vb))?;
-    let a_first = if is_max then va else vb;
-    let b_second = if is_max then vb else va;
-    cg.ck(g.a.vlogic(enc.VLogic.Bsl, enc.Arr.B16, tm, a_first, b_second))?;
-    return finish_res(g, res, tm, vt);
-}
-
-// ---- integer arithmetic, checked ops, mul_hi, abs/neg, bit counts ----
-
-// Saturating or wrapping 64-bit vector multiply computed lane-by-lane in GPRs.
-fn mul64_lanes(g: &mut cg.Cg, vt: abi.VTy, sat: bool, va: asm.VReg, vb: asm.VReg, vd: asm.VReg) -> Result<(), cg.Fault> {
-    let signed = vt.signed();
-    let m = g.tmp_mark();
-    let ra = g.tmp_g()?;
-    let rb = g.tmp_g()?;
-    let rlo = g.tmp_g()?;
-    let rhi = g.tmp_g()?;
-    let rsgn = g.tmp_g()?;
-    let rsat = g.tmp_g()?;
-    for k in 0u32..2u32 {
-        cg.ck(g.a.umov(enc.Lane.D, ra, va, k))?;
-        cg.ck(g.a.umov(enc.Lane.D, rb, vb, k))?;
-        cg.ck(g.a.mul(cg.X, rlo, ra, rb))?;
-        if sat {
-            if signed {
-                cg.ck(g.a.smulh(rhi, ra, rb))?;
-                cg.ck(g.a.logic_reg(inst.Logic.Eor, cg.X, rsgn, ra, rb, inst.Shift.Lsl, 0u32))?;
-                cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rsgn, rsgn, 63u32))?;
-                cg.ck(g.a.mov_imm(cg.X, rsat, 0x7fff_ffff_ffff_ffffu64))?;
-                cg.ck(g.a.add(cg.X, rsat, rsat, rsgn))?;
-                cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, rsgn, rlo, 63u32))?;
-                cg.ck(g.a.cmp(cg.X, rhi, rsgn))?;
-                cg.ck(g.a.csel(cg.X, rlo, rlo, rsat, asm.Cond.Eq))?;
-            } else {
-                cg.ck(g.a.umulh(rhi, ra, rb))?;
-                cg.ck(g.a.cmp_imm(cg.X, rhi, 0u64))?;
-                cg.ck(g.a.csetm(cg.X, rsgn, asm.Cond.Ne))?;
-                cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, rlo, rlo, rsgn, inst.Shift.Lsl, 0u32))?;
-            }
-        }
-        cg.ck(g.a.ins_gpr(enc.Lane.D, vd, k, rlo))?;
-    }
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-fn emit_mul_sat(g: &mut cg.Cg, vt: abi.VTy, va: asm.VReg, vb: asm.VReg, vd: asm.VReg) -> Result<(), cg.Fault> {
-    if vt.lane == abi.LANE_D { return mul64_lanes(g, vt, true, va, vb, vd); }
-    let s = sign_of(vt.signed());
-    let nar = if vt.signed() then enc.Narrow.Sqxtn else enc.Narrow.Uqxtn;
-    let m = g.tmp_mark();
-    let vlo = g.tmp_f()?;
-    cg.ck(g.a.vmull(s, half_arr(vt.lane), vlo, va, vb))?;
-    if vt.size == 16 {
-        let vhi = g.tmp_f()?;
-        cg.ck(g.a.vmull(s, full_arr(vt.lane), vhi, va, vb))?;
-        cg.ck(g.a.vnarrow(nar, half_arr(vt.lane), vd, vlo))?;
-        cg.ck(g.a.vnarrow(nar, full_arr(vt.lane), vd, vhi))?;
-    } else {
-        cg.ck(g.a.vnarrow(nar, half_arr(vt.lane), vd, vlo))?;
-    }
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-fn emit_mul_hi_vec(g: &mut cg.Cg, vt: abi.VTy, signed: bool, va: asm.VReg, vb: asm.VReg, vd: asm.VReg) -> Result<(), cg.Fault> {
-    if vt.lane == abi.LANE_D {
-        let m = g.tmp_mark();
-        let ra = g.tmp_g()?;
-        let rb = g.tmp_g()?;
-        let rh = g.tmp_g()?;
-        for k in 0u32..2u32 {
-            cg.ck(g.a.umov(enc.Lane.D, ra, va, k))?;
-            cg.ck(g.a.umov(enc.Lane.D, rb, vb, k))?;
-            if signed { cg.ck(g.a.smulh(rh, ra, rb))?; } else { cg.ck(g.a.umulh(rh, ra, rb))?; }
-            cg.ck(g.a.ins_gpr(enc.Lane.D, vd, k, rh))?;
-        }
-        g.tmp_reset(m);
-        return Result.Ok(());
-    }
-    let s = sign_of(signed);
-    let m = g.tmp_mark();
-    let vlo = g.tmp_f()?;
-    cg.ck(g.a.vmull(s, half_arr(vt.lane), vlo, va, vb))?;
-    if vt.size == 16 {
-        let vhi = g.tmp_f()?;
-        cg.ck(g.a.vmull(s, full_arr(vt.lane), vhi, va, vb))?;
-        cg.ck(g.a.vperm(enc.Perm.Uzp2, full_arr(vt.lane), vd, vlo, vhi))?;
-    } else {
-        cg.ck(g.a.vshrn(false, half_arr(vt.lane), vd, vlo, abi.lane_bits(vt.lane)))?;
-    }
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-fn emit_int_bin(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("int binary vector op arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_int_vec(vt, "expected integer vector")?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
-    let arr = arr_of(vt);
-    if op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP {
-        if vt.lane == abi.LANE_D {
-            let t = non_alias2(g, rd, va, vb)?;
-            mul64_lanes(g, vt, false, va, vb, t)?;
-            return finish_res(g, res, t, vt);
-        }
-        cg.ck(g.a.vbin(enc.VBin.Mul, arr, rd, va, vb))?;
-        return finish_res(g, res, rd, vt);
-    }
-    if op == tk.IR_T_VEC_DOT_MUL_DOT_SAT {
-        let t = non_alias2(g, rd, va, vb)?;
-        emit_mul_sat(g, vt, va, vb, t)?;
-        return finish_res(g, res, t, vt);
-    }
-    if op == tk.IR_T_VEC_DOT_MUL_HI {
-        let t = non_alias2(g, rd, va, vb)?;
-        emit_mul_hi_vec(g, vt, vt.signed(), va, vb, t)?;
-        return finish_res(g, res, t, vt);
-    }
-    if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT {
-        let vl = if op == tk.IR_T_VEC_DOT_AND then enc.VLogic.And
-            else if op == tk.IR_T_VEC_DOT_OR then enc.VLogic.Orr
-            else if op == tk.IR_T_VEC_DOT_XOR then enc.VLogic.Eor
-            else enc.VLogic.Bic;
-        cg.ck(g.a.vlogic(vl, byte_arr(vt), rd, va, vb))?;
-        return finish_res(g, res, rd, vt);
-    }
-    let signed = vt.signed();
-    let vbin = if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP then enc.VBin.Add
-        else if op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP then enc.VBin.Sub
-        else if op == tk.IR_T_VEC_DOT_ADD_DOT_SAT then (if signed then enc.VBin.SqAdd else enc.VBin.UqAdd)
-        else (if signed then enc.VBin.SqSub else enc.VBin.UqSub);
-    cg.ck(g.a.vbin(vbin, arr, rd, va, vb))?;
-    return finish_res(g, res, rd, vt);
-}
-
-// Emits `vec.checked_{add,sub,mul}`, returning `Option<Vector>` at `[sp, home]`.
-fn emit_checked_op(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("checked vector op arity")); }
-    let res = g.ins_res(i);
-    let res_ty = g.ins_ty(i);
-    let (none_tag, some_tag, pay_off, pay_ty) = opt_shape(g, res_ty)?;
-    let vt = vec_ty(g.cx.ty(pay_ty))?;
-    require_int_vec(vt, "checked vector op requires integer lanes")?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, vt)?;
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let t = g.ins_ty(i);
+    let a0 = g.arg(args, 0u32)?;
+    let a1 = g.arg(args, 1u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    let (c, _) = use_v(g, a1)?;
     let arr = arr_of(vt);
     let signed = vt.signed();
-    let wr = g.tmp_f()?;
-    let ovf_r = g.tmp_g()?;
+    let rd = g.tmp_f()?;
+    let m = g.tmp_f()?;
+    let fail = g.tmp_g()?;
     if op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB {
         let is_add = op == tk.IR_T_VEC_DOT_CHECKED_ADD;
-        let sat_op = if is_add then (if signed then enc.VBin.SqAdd else enc.VBin.UqAdd)
+        let sat = if is_add then (if signed then enc.VBin.SqAdd else enc.VBin.UqAdd)
             else (if signed then enc.VBin.SqSub else enc.VBin.UqSub);
-        let wrap_op = if is_add then enc.VBin.Add else enc.VBin.Sub;
-        let m = g.tmp_mark();
-        let vsat = g.tmp_f()?;
-        let vdiff = g.tmp_f()?;
-        cg.ck(g.a.vbin(wrap_op, arr, wr, va, vb))?;
-        cg.ck(g.a.vbin(sat_op, arr, vsat, va, vb))?;
-        cg.ck(g.a.vbin(enc.VBin.Cmeq, arr, vdiff, wr, vsat))?;
-        cg.ck(g.a.vint_un(enc.VIntUn.Not, byte_arr(vt), vdiff, vdiff))?;
-        any_active_nz(g, vdiff, vt, ovf_r)?;
-        g.tmp_reset(m);
-    } else if vt.lane == abi.LANE_D {
-        let m = g.tmp_mark();
-        let ra = g.tmp_g()?;
-        let rb = g.tmp_g()?;
-        let rlo = g.tmp_g()?;
-        let rhi = g.tmp_g()?;
-        let rexp = g.tmp_g()?;
-        let rt = g.tmp_g()?;
-        cg.ck(g.a.mov_imm(cg.W, ovf_r, 0u64))?;
-        for k in 0u32..2u32 {
-            cg.ck(g.a.umov(enc.Lane.D, ra, va, k))?;
-            cg.ck(g.a.umov(enc.Lane.D, rb, vb, k))?;
-            cg.ck(g.a.mul(cg.X, rlo, ra, rb))?;
-            if signed {
-                cg.ck(g.a.smulh(rhi, ra, rb))?;
-                cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, rexp, rlo, 63u32))?;
-                cg.ck(g.a.cmp(cg.X, rhi, rexp))?;
-            } else {
-                cg.ck(g.a.umulh(rhi, ra, rb))?;
-                cg.ck(g.a.cmp_imm(cg.X, rhi, 0u64))?;
-            }
-            cg.ck(g.a.cset(cg.W, rt, asm.Cond.Ne))?;
-            cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, ovf_r, ovf_r, rt, inst.Shift.Lsl, 0u32))?;
-            cg.ck(g.a.ins_gpr(enc.Lane.D, wr, k, rlo))?;
-        }
-        g.tmp_reset(m);
-    } else {
-        // Exact overflow check for 8/16/32-bit multiply: compare widening product against re-widened trunc.
-        let s = sign_of(signed);
-        let ha = half_arr(vt.lane);
-        let wide_arr = if vt.size >= 8 then full_arr(vt.lane + 1u8) else half_arr(vt.lane + 1u8);
-        let m = g.tmp_mark();
-        let plo = g.tmp_f()?;
-        let rw = g.tmp_f()?;
-        let eqm = g.tmp_f()?;
-        cg.ck(g.a.vmull(s, ha, plo, va, vb))?;
-        cg.ck(g.a.vnarrow(enc.Narrow.Xtn, ha, wr, plo))?;
-        cg.ck(g.a.vwiden(s, ha, rw, wr))?;
-        cg.ck(g.a.vbin(enc.VBin.Cmeq, wide_arr, eqm, plo, rw))?;
+        let wrap = if is_add then enc.VBin.Add else enc.VBin.Sub;
+        cg.ck(g.a.vbin(wrap, arr, rd, a, c))?;
+        cg.ck(g.a.vbin(sat, arr, m, a, c))?;
+        cg.ck(g.a.vbin(enc.VBin.Cmeq, arr, m, m, rd))?;
+        cg.ck(g.a.vint_un(enc.VIntUn.Not, enc.Arr.B16, m, m))?;
+        any_bits(g, fail, m, vt.size as u32)?;
+    } else if vt.lane != abi.LANE_D {
+        let sign = sign_of(signed);
+        let half = half_arr(vt.lane);
+        let wide_arr = full_arr(wider(vt.lane));
+        let wide = g.tmp_f()?;
+        let back = g.tmp_f()?;
+        cg.ck(g.a.vmull(sign, half, wide, a, c))?;
+        cg.ck(g.a.vnarrow(enc.Narrow.Xtn, half, rd, wide))?;
+        cg.ck(g.a.vwiden(sign, half, back, rd))?;
+        cg.ck(g.a.vbin(enc.VBin.Cmeq, wide_arr, m, back, wide))?;
         if vt.size == 16 {
-            let fa = full_arr(vt.lane);
-            let phi = g.tmp_f()?;
-            let eqhi = g.tmp_f()?;
-            cg.ck(g.a.vmull(s, fa, phi, va, vb))?;
-            cg.ck(g.a.vnarrow(enc.Narrow.Xtn, fa, wr, phi))?;
-            cg.ck(g.a.vwiden(s, fa, rw, wr))?;
-            cg.ck(g.a.vbin(enc.VBin.Cmeq, wide_arr, eqhi, phi, rw))?;
-            cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, eqm, eqm, eqhi))?;
-            cg.ck(g.a.vint_un(enc.VIntUn.Not, enc.Arr.B16, eqm, eqm))?;
-            any_active_nz(g, eqm, vt, ovf_r)?;
-        } else {
-            // Double-width comparison has `2 * vt.size` active bytes capped at 16.
-            let wide_vt = abi.VTy.{ size: (vt.size * 2u8) as% u8, lane: vt.lane + 1u8, kind: abi.LaneKind.Int.{ signed: false } };
-            cg.ck(g.a.vint_un(enc.VIntUn.Not, byte_arr(wide_vt), eqm, eqm))?;
-            any_active_nz(g, eqm, wide_vt, ovf_r)?;
+            cg.ck(g.a.vmull(sign, arr, wide, a, c))?;
+            cg.ck(g.a.vnarrow(enc.Narrow.Xtn, arr, rd, wide))?;
+            cg.ck(g.a.vwiden(sign, arr, back, rd))?;
+            cg.ck(g.a.vbin(enc.VBin.Cmeq, wide_arr, back, back, wide))?;
+            cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, m, m, back))?;
         }
-        g.tmp_reset(m);
+        cg.ck(g.a.vint_un(enc.VIntUn.Not, enc.Arr.B16, m, m))?;
+        let mut chk_bytes = 2u32 * (vt.size as u32);
+        if chk_bytes > 16u32 { chk_bytes = 16u32; }
+        any_bits(g, fail, m, chk_bytes)?;
+    } else {
+        let lo = g.tmp_g()?;
+        let hi = g.tmp_g()?;
+        cg.ck(g.a.mov(cg.X, fail, cg.ZR))?;
+        for k in 0u32..2u32 {
+            cg.ck(g.a.umov(enc.Lane.D, cg.s15(), a, k))?;
+            cg.ck(g.a.umov(enc.Lane.D, cg.s16(), c, k))?;
+            cg.ck(g.a.mul(cg.X, lo, cg.s15(), cg.s16()))?;
+            if signed {
+                cg.ck(g.a.smulh(hi, cg.s15(), cg.s16()))?;
+                cg.ck(g.a.addsub_reg(inst.AddSub.Subs, cg.X, cg.ZR, hi, lo, inst.Shift.Asr, 63u32))?;
+            } else {
+                cg.ck(g.a.umulh(hi, cg.s15(), cg.s16()))?;
+                cg.ck(g.a.cmp_imm(cg.X, hi, 0u64))?;
+            }
+            cg.ck(g.a.cset(cg.W, hi, asm.Cond.Ne))?;
+            cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, fail, fail, hi, inst.Shift.Lsl, 0u32))?;
+            cg.ck(g.a.ins_gpr(enc.Lane.D, rd, k, lo))?;
+        }
     }
-    let home = g.home(res);
-    zero_opt_home(g, res_ty, home)?;
-    let fail = g.a.new_label();
-    let done = g.a.new_label();
-    cg.ck(g.a.cbnz(cg.X, ovf_r, fail))?;
-    g.st_bytes(wr, vt.size, cg.SP, home + pay_off)?;
-    write_opt_tag(g, some_tag, home)?;
-    cg.ck(g.a.b(done))?;
-    cg.ck(g.a.bind(fail))?;
-    write_opt_tag(g, none_tag, home)?;
-    return cg.ck(g.a.bind(done));
-}
-
-fn emit_abs_wrap(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("abs_wrap arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    if vt.is_float() || is_mask(vt) || !vt.signed() { return Result.Err(cg.bad("abs_wrap requires signed integer vector")); }
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
-    cg.ck(g.a.vint_un(enc.VIntUn.Abs, arr_of(vt), rd, va))?;
-    return finish_res(g, res, rd, vt);
-}
-
-fn emit_clz(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("clz arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_int_vec(vt, "clz requires integer vector")?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
-    if vt.lane != abi.LANE_D {
-        cg.ck(g.a.vint_un(enc.VIntUn.Clz, arr_of(vt), rd, va))?;
-        return finish_res(g, res, rd, vt);
-    }
-    let t = non_alias1(g, rd, va)?;
-    let m = g.tmp_mark();
-    let rx = g.tmp_g()?;
-    for k in 0u32..2u32 {
-        cg.ck(g.a.umov(enc.Lane.D, rx, va, k))?;
-        cg.ck(g.a.clz(cg.X, rx, rx))?;
-        cg.ck(g.a.ins_gpr(enc.Lane.D, t, k, rx))?;
-    }
-    g.tmp_reset(m);
-    return finish_res(g, res, t, vt);
-}
-
-fn emit_popcount(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("popcount arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_int_vec(vt, "popcount requires integer vector")?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
-    let barr = byte_arr(vt);
-    cg.ck(g.a.vint_un(enc.VIntUn.Cnt, barr, rd, va))?;
-    if vt.lane >= abi.LANE_H {
-        cg.ck(g.a.vaddlp(enc.Sign.Unsigned, barr, rd, rd))?;
-    }
-    if vt.lane >= abi.LANE_S {
-        let ha = if vt.size == 16 then enc.Arr.H8 else enc.Arr.H4;
-        cg.ck(g.a.vaddlp(enc.Sign.Unsigned, ha, rd, rd))?;
-    }
-    if vt.lane == abi.LANE_D {
-        cg.ck(g.a.vaddlp(enc.Sign.Unsigned, enc.Arr.S4, rd, rd))?;
-    }
-    return finish_res(g, res, rd, vt);
-}
-
-fn emit_not(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("not arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    if vt.is_float() { return Result.Err(cg.bad("not on float vector")); }
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
-    cg.ck(g.a.vint_un(enc.VIntUn.Not, byte_arr(vt), rd, va))?;
-    return finish_res(g, res, rd, vt);
+    return option_vec(g, v, t, fail, rd, vt);
 }
 
 // ---- division ----
 
-fn emit_div_lanes(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("div_lanes arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_int_vec(vt, "div_lanes requires integer vector")?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
-    let t = non_alias2(g, rd, va, vb)?;
-    let zero_lbl = g.trap(cg.PK_DIV_BY_ZERO, g.site(i));
-    let signed = vt.signed();
-    let n = vt.lanes();
-    let bits = abi.lane_bits(vt.lane);
-    let lane = lane_of(vt);
-    let m = g.tmp_mark();
-    let ra = g.tmp_g()?;
-    let rb = g.tmp_g()?;
-    let rmin = g.tmp_g()?;
-    if signed {
-        let min_bit = 1u64 << ((bits - 1u32) as u64);
-        let min_s = 0u64 -% min_bit;
-        cg.ck(g.a.mov_imm(cg.X, rmin, min_s))?;
-    }
-    let ovf_lbl = if signed then g.trap(cg.PK_OVERFLOW, g.site(i)) else zero_lbl;
-    for k in 0u32..n {
-        ext_gpr(g, rb, vb, k, vt.lane, signed)?;
-        cg.ck(g.a.cbz(cg.X, rb, zero_lbl))?;
-        ext_gpr(g, ra, va, k, vt.lane, signed)?;
-        if signed {
-            cg.ck(g.a.cmn_imm(cg.X, rb, 1u64))?;
-            cg.ck(g.a.ccmp(cg.X, ra, rmin, 0u32, asm.Cond.Eq))?;
-            cg.ck(g.a.b_cond(asm.Cond.Eq, ovf_lbl))?;
-            cg.ck(g.a.sdiv(cg.X, ra, ra, rb))?;
-        } else {
-            cg.ck(g.a.udiv(cg.X, ra, ra, rb))?;
-        }
-        cg.ck(g.a.ins_gpr(lane, t, k, ra))?;
-    }
-    g.tmp_reset(m);
-    return finish_res(g, res, t, vt);
+fn mul_hi_k(g: &mut cg.Cg, vt: abi.VTy, rd: asm.VReg, a: asm.VReg, m: u64) -> Result<(), cg.Fault> {
+    let k = g.tmp_f()?;
+    let bits = abi.lane_bits(vt.lane) as u64;
+    let mask = if bits >= 64u64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << bits) - 1u64;
+    splat_imm(g, k, arr_of(vt), m & mask)?;
+    return mul_hi(g, vt, rd, a, k);
 }
 
-fn check_neg_min(g: &mut cg.Cg, va: asm.VReg, vt: abi.VTy, site: u32) -> Result<(), cg.Fault> {
-    let bits = abi.lane_bits(vt.lane);
-    let min_bit = 1u64 << ((bits - 1u32) as u64);
-    let m = g.tmp_mark();
-    let vm = g.tmp_f()?;
-    splat_int_const(g, vt, vm, min_bit)?;
-    cg.ck(g.a.vbin(enc.VBin.Cmeq, arr_of(vt), vm, va, vm))?;
-    trap_if_any_nz(g, vm, vt, cg.PK_OVERFLOW, site)?;
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-fn emit_div_const_64(g: &mut cg.Cg, vt: abi.VTy, plan: divmagic.DivPlan, va: asm.VReg, rd: asm.VReg, site: u32) -> Result<asm.VReg, cg.Fault> {
-    match plan {
-        divmagic.DivPlan.Copy.{ neg } => {
-            if neg {
-                check_neg_min(g, va, vt, site)?;
-                cg.ck(g.a.vint_un(enc.VIntUn.Neg, enc.Arr.D2, rd, va))?;
-            } else {
-                g.vec_move(rd, va, vt)?;
-            }
-            return Result.Ok(rd);
-        }
-        divmagic.DivPlan.Shr(s) => {
-            if s == 0u32 { g.vec_move(rd, va, vt)?; } else { cg.ck(g.a.vshift(enc.VShift.Ushr, enc.Arr.D2, rd, va, s))?; }
-            return Result.Ok(rd);
-        }
-        divmagic.DivPlan.Ge(d) => {
-            let tm = g.tmp_f()?;
-            splat_int_const(g, vt, tm, d)?;
-            cg.ck(g.a.vbin(enc.VBin.Cmhs, enc.Arr.D2, tm, va, tm))?;
-            cg.ck(g.a.vint_un(enc.VIntUn.Neg, enc.Arr.D2, rd, tm))?;
-            return Result.Ok(rd);
-        }
-        divmagic.DivPlan.Pow.{ l, neg } => {
-            let tm = g.tmp_f()?;
-            cg.ck(g.a.vshift(enc.VShift.Sshr, enc.Arr.D2, tm, va, 63u32))?;
-            cg.ck(g.a.vshift(enc.VShift.Ushr, enc.Arr.D2, tm, tm, 64u32 - l))?;
-            cg.ck(g.a.vbin(enc.VBin.Add, enc.Arr.D2, rd, va, tm))?;
-            cg.ck(g.a.vshift(enc.VShift.Sshr, enc.Arr.D2, rd, rd, l))?;
-            if neg { cg.ck(g.a.vint_un(enc.VIntUn.Neg, enc.Arr.D2, rd, rd))?; }
-            return Result.Ok(rd);
-        }
-        _ => {}
-    }
-    let t = non_alias1(g, rd, va)?;
-    let m = g.tmp_mark();
-    let rx = g.tmp_g()?;
-    let rm = g.tmp_g()?;
-    let rh = g.tmp_g()?;
-    let rt = g.tmp_g()?;
-    for k in 0u32..2u32 {
-        cg.ck(g.a.umov(enc.Lane.D, rx, va, k))?;
-        match plan {
-            divmagic.DivPlan.Mul.{ m: mul_m, s } => {
-                cg.ck(g.a.mov_imm(cg.X, rm, mul_m))?;
-                cg.ck(g.a.umulh(rh, rx, rm))?;
-                if s > 0u32 { cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rh, rh, s))?; }
-            }
-            divmagic.DivPlan.MulAdd.{ m: mul_m, s } => {
-                cg.ck(g.a.mov_imm(cg.X, rm, mul_m))?;
-                cg.ck(g.a.umulh(rh, rx, rm))?;
-                cg.ck(g.a.sub(cg.X, rt, rx, rh))?;
-                cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rt, rt, 1u32))?;
-                cg.ck(g.a.add(cg.X, rh, rh, rt))?;
-                if s > 0u32 { cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rh, rh, s))?; }
-            }
-            divmagic.DivPlan.SMul.{ m: mul_m, s, add, neg } => {
-                cg.ck(g.a.mov_imm(cg.X, rm, mul_m as% u64))?;
-                cg.ck(g.a.smulh(rh, rx, rm))?;
-                if add { cg.ck(g.a.add(cg.X, rh, rh, rx))?; }
-                if s > 0u32 { cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, rh, rh, s))?; }
-                cg.ck(g.a.shift_imm(inst.Shift.Asr, cg.X, rt, rx, 63u32))?;
-                cg.ck(g.a.sub(cg.X, rh, rh, rt))?;
-                if neg { cg.ck(g.a.neg(cg.X, rh, rh))?; }
-            }
-            _ => {}
-        }
-        cg.ck(g.a.ins_gpr(enc.Lane.D, t, k, rh))?;
-    }
-    g.tmp_reset(m);
-    return Result.Ok(t);
-}
-
-fn emit_div_const(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("div_const arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_int_vec(vt, "div_const requires integer vector")?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let arg1 = g.arg(args, 1u32)?;
-    let mut ic = arith.I128_ZERO;
-    match g.int_const(arg1) {
-        Option.Some(c) => { ic = c; }
-        Option.None => { return Result.Err(cg.bad("div_const divisor must be integer constant")); }
-    }
-    let bits = abi.lane_bits(vt.lane);
-    let signed = vt.signed();
-    let ity = arith.IntTy.new(bits as% u8, signed);
-    let d = ity.wrap(ic) as% i64;
-    let rd = reserve_dst(g, res)?;
-    if d == 0 {
-        let zero = g.trap(cg.PK_DIV_BY_ZERO, g.site(i));
-        cg.ck(g.a.b(zero))?;
-        return finish_res(g, res, rd, vt);
-    }
-    let prec = if signed then bits - 1u32 else bits;
-    let plan = divmagic.div_plan(d, bits, prec, signed);
-    if vt.lane == abi.LANE_D {
-        let t = emit_div_const_64(g, vt, plan, va, rd, g.site(i))?;
-        return finish_res(g, res, t, vt);
-    }
+fn emit_div_const(g: &mut cg.Cg, i: u32, a_op: cg.Opnd, d: i64, site: u32) -> Result<(), cg.Fault> {
+    let v = g.ins_res(i);
+    let (a, vt) = use_v(g, a_op)?;
     let arr = arr_of(vt);
-    let m = g.tmp_mark();
+    let n = abi.lane_bits(vt.lane);
+    let signed = vt.signed();
+    if signed && d == -1 {
+        let over = g.trap(cg.PK_OVERFLOW, site);
+        let m = g.tmp_f()?;
+        let any = g.tmp_g()?;
+        splat_imm(g, m, arr, 1u64 << ((n - 1u32) as u64))?;
+        cg.ck(g.a.vbin(enc.VBin.Cmeq, arr, m, a, m))?;
+        any_bits(g, any, m, vt.size as u32)?;
+        cg.ck(g.a.cbnz(cg.X, any, over))?;
+    }
+    let rd = g.tmp_f()?;
+    let prec = if signed then n - 1u32 else n;
+    let plan = divmagic.div_plan(d, n, prec, signed);
     match plan {
+        divmagic.DivPlan.Ge(_) => { return Result.Err(cg.bad("a 64-bit division plan on narrower lanes")); }
         divmagic.DivPlan.Copy.{ neg } => {
             if neg {
-                check_neg_min(g, va, vt, g.site(i))?;
-                cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, rd, va))?;
+                cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, rd, a))?;
             } else {
-                g.vec_move(rd, va, vt)?;
+                cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
             }
         }
         divmagic.DivPlan.Shr(s) => {
-            if s == 0u32 { g.vec_move(rd, va, vt)?; } else { cg.ck(g.a.vshift(enc.VShift.Ushr, arr, rd, va, s))?; }
-        }
-        divmagic.DivPlan.Ge(lim) => {
-            let vm = g.tmp_f()?;
-            splat_int_const(g, vt, vm, lim)?;
-            cg.ck(g.a.vbin(enc.VBin.Cmhs, arr, vm, va, vm))?;
-            cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, rd, vm))?;
+            cg.ck(g.a.vshift(enc.VShift.Ushr, arr, rd, a, s))?;
         }
         divmagic.DivPlan.Mul.{ m: mul_m, s } => {
-            let vm = g.tmp_f()?;
-            let vh = g.tmp_f()?;
-            splat_int_const(g, vt, vm, mul_m)?;
-            emit_mul_hi_vec(g, vt, false, va, vm, vh)?;
-            if s > 0u32 { cg.ck(g.a.vshift(enc.VShift.Ushr, arr, rd, vh, s))?; } else { g.vec_move(rd, vh, vt)?; }
+            mul_hi_k(g, vt, rd, a, mul_m)?;
+            if s > 0u32 { cg.ck(g.a.vshift(enc.VShift.Ushr, arr, rd, rd, s))?; }
         }
         divmagic.DivPlan.MulAdd.{ m: mul_m, s } => {
-            let vm = g.tmp_f()?;
-            let vh = g.tmp_f()?;
-            splat_int_const(g, vt, vm, mul_m)?;
-            emit_mul_hi_vec(g, vt, false, va, vm, vh)?;
-            cg.ck(g.a.vbin(enc.VBin.Uhadd, arr, vh, va, vh))?;
-            if s > 0u32 { cg.ck(g.a.vshift(enc.VShift.Ushr, arr, rd, vh, s))?; } else { g.vec_move(rd, vh, vt)?; }
+            mul_hi_k(g, vt, rd, a, mul_m)?;
+            cg.ck(g.a.vbin(enc.VBin.Uhadd, arr, rd, a, rd))?;
+            if s > 0u32 { cg.ck(g.a.vshift(enc.VShift.Ushr, arr, rd, rd, s))?; }
         }
         divmagic.DivPlan.Pow.{ l, neg } => {
-            let bias = g.tmp_f()?;
-            cg.ck(g.a.vshift(enc.VShift.Sshr, arr, bias, va, bits - 1u32))?;
-            cg.ck(g.a.vshift(enc.VShift.Ushr, arr, bias, bias, bits - l))?;
-            cg.ck(g.a.vbin(enc.VBin.Add, arr, rd, va, bias))?;
+            if l > 1u32 {
+                cg.ck(g.a.vshift(enc.VShift.Sshr, arr, rd, a, l - 1u32))?;
+                cg.ck(g.a.vshift(enc.VShift.Ushr, arr, rd, rd, n - l))?;
+            } else {
+                cg.ck(g.a.vshift(enc.VShift.Ushr, arr, rd, a, n - 1u32))?;
+            }
+            cg.ck(g.a.vbin(enc.VBin.Add, arr, rd, a, rd))?;
             cg.ck(g.a.vshift(enc.VShift.Sshr, arr, rd, rd, l))?;
             if neg { cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, rd, rd))?; }
         }
         divmagic.DivPlan.SMul.{ m: mul_m, s, add, neg } => {
-            let vm = g.tmp_f()?;
-            let vh = g.tmp_f()?;
-            let sgn = g.tmp_f()?;
-            splat_int_const(g, vt, vm, mul_m as% u64)?;
-            emit_mul_hi_vec(g, vt, true, va, vm, vh)?;
-            if add { cg.ck(g.a.vbin(enc.VBin.Add, arr, vh, vh, va))?; }
-            if s > 0u32 { cg.ck(g.a.vshift(enc.VShift.Sshr, arr, vh, vh, s))?; }
-            cg.ck(g.a.vshift(enc.VShift.Sshr, arr, sgn, va, bits - 1u32))?;
-            cg.ck(g.a.vbin(enc.VBin.Sub, arr, rd, vh, sgn))?;
-            if neg { cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, rd, rd))?; }
+            mul_hi_k(g, vt, rd, a, mul_m as% u64)?;
+            if add { cg.ck(g.a.vbin(enc.VBin.Add, arr, rd, rd, a))?; }
+            if s > 0u32 { cg.ck(g.a.vshift(enc.VShift.Sshr, arr, rd, rd, s))?; }
+            if neg {
+                let sx = g.tmp_f()?;
+                cg.ck(g.a.vshift(enc.VShift.Sshr, arr, sx, a, n - 1u32))?;
+                cg.ck(g.a.vbin(enc.VBin.Sub, arr, rd, sx, rd))?;
+            } else {
+                cg.ck(g.a.vshift(enc.VShift.Usra, arr, rd, a, n - 1u32))?;
+            }
         }
     }
-    g.tmp_reset(m);
-    return finish_res(g, res, rd, vt);
+    return set_v(g, v, rd);
+}
+
+fn emit_div(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
+    let args = g.args(i);
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let a_op = g.arg(args, 0u32)?;
+    let c_op = g.arg(args, 1u32)?;
+    let site = g.site(i);
+    let mut has_const = false;
+    let mut const_d: i64 = 0;
+    if op == tk.IR_T_VEC_DOT_DIV_CONST {
+        let vt_c = otype_vec(g, a_op)?;
+        let mut k = arith.I128_ZERO;
+        match g.int_const(c_op) {
+            Option.Some(c) => { k = c; }
+            Option.None => { return Result.Err(cg.bad("vec.div_const divisor")); }
+        }
+        let bits = abi.lane_bits(vt_c.lane) as% u8;
+        const_d = arith.IntTy.new(bits, vt_c.signed()).wrap(k) as% i64;
+        if const_d != 0 && vt_c.lane != abi.LANE_D {
+            return emit_div_const(g, i, a_op, const_d, site);
+        }
+        has_const = true;
+    }
+    let v = g.ins_res(i);
+    let (a, vt) = use_v(g, a_op)?;
+    let mut div_reg = a;
+    if !has_const {
+        let (dr, _) = use_v(g, c_op)?;
+        div_reg = dr;
+    }
+    let rd = g.tmp_f()?;
+    let signed = vt.signed();
+    if has_const && const_d == 0 {
+        let zero = g.trap(cg.PK_DIV_BY_ZERO, site);
+        cg.ck(g.a.b(zero))?;
+        cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+        return set_v(g, v, rd);
+    }
+    let ra = g.tmp_g()?;
+    let rc = g.tmp_g()?;
+    let zero_lbl = if !has_const then Option.Some(g.trap(cg.PK_DIV_BY_ZERO, site)) else Option.None;
+    let has_over = signed && (!has_const || const_d == -1);
+    let over_lbl = if has_over then Option.Some(g.trap(cg.PK_OVERFLOW, site)) else Option.None;
+    if has_const {
+        cg.ck(g.a.mov_imm(cg.X, rc, const_d as% u64))?;
+    }
+    if has_over {
+        let min_s = 0u64 -% (1u64 << ((abi.lane_bits(vt.lane) - 1u32) as u64));
+        cg.ck(g.a.mov_imm(cg.X, cg.s15(), min_s))?;
+    }
+    let n = vt.lanes();
+    let lane = lane_of(vt);
+    for k in 0u32..n {
+        lane_get(g, ra, a, vt.lane, k, signed)?;
+        if !has_const {
+            lane_get(g, rc, div_reg, vt.lane, k, signed)?;
+        }
+        match zero_lbl {
+            Option.Some(zl) => { cg.ck(g.a.cbz(cg.X, rc, zl))?; }
+            Option.None => {}
+        }
+        match over_lbl {
+            Option.Some(ol) => {
+                if !has_const {
+                    cg.ck(g.a.cmn_imm(cg.X, rc, 1u64))?;
+                    cg.ck(g.a.ccmp(cg.X, ra, cg.s15(), 0u32, asm.Cond.Eq))?;
+                } else {
+                    cg.ck(g.a.cmp(cg.X, ra, cg.s15()))?;
+                }
+                cg.ck(g.a.b_cond(asm.Cond.Eq, ol))?;
+            }
+            Option.None => {}
+        }
+        if signed {
+            cg.ck(g.a.sdiv(cg.X, ra, ra, rc))?;
+        } else {
+            cg.ck(g.a.udiv(cg.X, ra, ra, rc))?;
+        }
+        cg.ck(g.a.ins_gpr(lane, rd, k, ra))?;
+    }
+    return set_v(g, v, rd);
 }
 
 // ---- shifts ----
 
-fn emit_shift_const(g: &mut cg.Cg, vt: abi.VTy, va: asm.VReg, rd: asm.VReg, is_left: bool, is_wrap: bool, ic: arith.I128, site: u32) -> Result<(), cg.Fault> {
-    let bits = abi.lane_bits(vt.lane) as u64;
-    if is_wrap {
-        let amt = (ic.lo & (bits - 1u64)) as% u32;
-        if amt == 0u32 {
-            g.vec_move(rd, va, vt)?;
-        } else {
-            cg.ck(g.a.vshift(enc.VShift.Shl, arr_of(vt), rd, va, amt))?;
-        }
-        return Result.Ok(());
-    }
-    if ic.hi != 0u64 || ic.lo >= bits {
-        let ovf = g.trap(cg.PK_OVERFLOW, site);
-        return cg.ck(g.a.b(ovf));
-    }
-    let amt = ic.lo as% u32;
-    if amt == 0u32 {
-        g.vec_move(rd, va, vt)?;
-    } else {
-        let vs = if is_left then enc.VShift.Shl else if vt.signed() then enc.VShift.Sshr else enc.VShift.Ushr;
-        cg.ck(g.a.vshift(vs, arr_of(vt), rd, va, amt))?;
-    }
-    return Result.Ok(());
-}
-
 fn emit_shift(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("vector shift arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    require_int_vec(vt, "shift requires integer vector")?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let arg1 = g.arg(args, 1u32)?;
-    let rd = reserve_dst(g, res)?;
-    let is_left = op != tk.IR_T_VEC_DOT_SHR;
-    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
-    let bits = abi.lane_bits(vt.lane);
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let t = g.ins_ty(i);
+    let vt = vec_ty(g.cx.ty(t))?;
     let arr = arr_of(vt);
-
-    // Check whether operand 1 is a vector shift amount.
-    let is_vec_amt = match g.otype(arg1) {
-        Option.Some(abi.Ty.Vec(_)) => true,
-        _ => false,
-    };
-    if is_vec_amt {
-        let sv = otype_vec(g, arg1)?;
-        let vb = g.use_vec(arg1, sv)?;
-        let m = g.tmp_mark();
-        let vm = g.tmp_f()?;
-        if is_wrap {
-            splat_int_const(g, vt, vm, (bits - 1u32) as u64)?;
-            cg.ck(g.a.vlogic(enc.VLogic.And, byte_arr(vt), vm, vb, vm))?;
-            cg.ck(g.a.vbin(enc.VBin.Ushl, arr, rd, va, vm))?;
-            g.tmp_reset(m);
-            return finish_res(g, res, rd, vt);
-        }
-        splat_int_const(g, vt, vm, bits as u64)?;
-        cg.ck(g.a.vbin(enc.VBin.Cmhs, arr, vm, vb, vm))?;
-        trap_if_any_nz(g, vm, vt, cg.PK_OVERFLOW, g.site(i))?;
-        if is_left {
-            cg.ck(g.a.vbin(enc.VBin.Ushl, arr, rd, va, vb))?;
-        } else {
-            cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, vm, vb))?;
-            let sh = if vt.signed() then enc.VBin.Sshl else enc.VBin.Ushl;
-            cg.ck(g.a.vbin(sh, arr, rd, va, vm))?;
-        }
-        g.tmp_reset(m);
-        return finish_res(g, res, rd, vt);
-    }
-
-    match g.int_const(arg1) {
+    let bits = abi.lane_bits(vt.lane) as u64;
+    let a_op = g.arg(args, 0u32)?;
+    let amount = g.arg(args, 1u32)?;
+    let site = g.site(i);
+    let (a, _) = use_v(g, a_op)?;
+    let is_wrap = op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP;
+    let is_shr = op == tk.IR_T_VEC_DOT_SHR;
+    match g.int_const(amount) {
         Option.Some(ic) => {
-            emit_shift_const(g, vt, va, rd, is_left, is_wrap, ic, g.site(i))?;
-            return finish_res(g, res, rd, vt);
+            let rd = g.dst_vec(v)?;
+            if !is_wrap && (ic.hi != 0u64 || ic.lo >= bits) {
+                let l = g.trap(cg.PK_OVERFLOW, site);
+                cg.ck(g.a.b(l))?;
+                cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+                return set_v(g, v, rd);
+            }
+            let k = (if is_wrap then (ic.lo & (bits - 1u64)) else ic.lo) as% u32;
+            if k == 0u32 {
+                cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+            } else if is_shr {
+                let sh = if vt.signed() then enc.VShift.Sshr else enc.VShift.Ushr;
+                cg.ck(g.a.vshift(sh, arr, rd, a, k))?;
+            } else {
+                cg.ck(g.a.vshift(enc.VShift.Shl, arr, rd, a, k))?;
+            }
+            return set_v(g, v, rd);
         }
         Option.None => {}
     }
-
-    let rs = g.use_g(arg1)?;
-    let m = g.tmp_mark();
-    let rt = g.tmp_g()?;
-    let vm = g.tmp_f()?;
-    if is_wrap {
-        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rt, rs, (bits - 1u32) as u64))?;
-        cg.ck(g.a.dup_gpr(arr, vm, rt))?;
-        cg.ck(g.a.vbin(enc.VBin.Ushl, arr, rd, va, vm))?;
-        g.tmp_reset(m);
-        return finish_res(g, res, rd, vt);
-    }
-    let ovf = g.trap(cg.PK_OVERFLOW, g.site(i));
-    cg.ck(g.a.cmp_imm(cg.X, rs, bits as u64))?;
-    cg.ck(g.a.b_cond(asm.Cond.Hs, ovf))?;
-    if is_left {
-        cg.ck(g.a.dup_gpr(arr, vm, rs))?;
-        cg.ck(g.a.vbin(enc.VBin.Ushl, arr, rd, va, vm))?;
+    let count = g.tmp_f()?;
+    let rd = g.tmp_f()?;
+    let per_lane = amount.kind == model.O_VALUE && g.val_tid(amount.id) == t;
+    if per_lane {
+        let (n, _) = use_v(g, amount)?;
+        if is_wrap {
+            splat_imm(g, count, arr, bits - 1u64)?;
+            cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, count, count, n))?;
+        } else {
+            let l = g.trap(cg.PK_OVERFLOW, site);
+            let any = g.tmp_g()?;
+            splat_imm(g, count, arr, bits)?;
+            cg.ck(g.a.vbin(enc.VBin.Cmhs, arr, count, n, count))?;
+            any_bits(g, any, count, vt.size as u32)?;
+            cg.ck(g.a.cbnz(cg.X, any, l))?;
+            if is_shr {
+                cg.ck(g.a.vint_un(enc.VIntUn.Neg, arr, count, n))?;
+            } else {
+                cg.ck(g.a.vmov(enc.Arr.B16, count, n))?;
+            }
+        }
     } else {
-        cg.ck(g.a.neg(cg.X, rt, rs))?;
-        cg.ck(g.a.dup_gpr(arr, vm, rt))?;
-        let sh = if vt.signed() then enc.VBin.Sshl else enc.VBin.Ushl;
-        cg.ck(g.a.vbin(sh, arr, rd, va, vm))?;
+        let rn = g.use_g(amount)?;
+        if is_wrap {
+            cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), rn, bits - 1u64))?;
+        } else {
+            let l = g.trap(cg.PK_OVERFLOW, site);
+            cg.ck(g.a.cmp_imm(cg.X, rn, bits))?;
+            cg.ck(g.a.b_cond(asm.Cond.Hs, l))?;
+            if is_shr {
+                cg.ck(g.a.neg(cg.X, cg.s15(), rn))?;
+            } else {
+                cg.ck(g.a.mov(cg.X, cg.s15(), rn))?;
+            }
+        }
+        cg.ck(g.a.dup_gpr(arr, count, cg.s15()))?;
     }
-    g.tmp_reset(m);
-    return finish_res(g, res, rd, vt);
+    let sh = if is_shr && vt.signed() then enc.VBin.Sshl else enc.VBin.Ushl;
+    cg.ck(g.a.vbin(sh, arr, rd, a, count))?;
+    return set_v(g, v, rd);
 }
 
 // ---- comparisons ----
 
 fn emit_cmp(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("vector compare arity")); }
-    let res = g.ins_res(i);
-    let mvt = vec_ty(g.vty(res))?;
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
     let a1 = g.arg(args, 1u32)?;
-    let vt = otype_vec(g, a0)?;
+    let (a, vt) = use_v(g, a0)?;
     if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector comparisons")); }
-    let va = g.use_vec(a0, vt)?;
-    let vb = g.use_vec(a1, vt)?;
-    let rd = g.dst_vec(res)?;
+    let (c, _) = use_v(g, a1)?;
+    let rd = g.dst_vec(v)?;
     let arr = arr_of(vt);
+    let is_swap = op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE;
+    let x = if is_swap then c else a;
+    let y = if is_swap then a else c;
     if vt.is_float() {
-        if op == tk.IR_T_VEC_DOT_EQ {
-            cg.ck(g.a.vfp_bin(enc.VFpBin.Cmeq, arr, rd, va, vb))?;
-        } else if op == tk.IR_T_VEC_DOT_NE {
-            cg.ck(g.a.vfp_bin(enc.VFpBin.Cmeq, arr, rd, va, vb))?;
-            cg.ck(g.a.vint_un(enc.VIntUn.Not, byte_arr(vt), rd, rd))?;
-        } else if op == tk.IR_T_VEC_DOT_GT {
-            cg.ck(g.a.vfp_bin(enc.VFpBin.Cmgt, arr, rd, va, vb))?;
-        } else if op == tk.IR_T_VEC_DOT_GE {
-            cg.ck(g.a.vfp_bin(enc.VFpBin.Cmge, arr, rd, va, vb))?;
-        } else if op == tk.IR_T_VEC_DOT_LT {
-            cg.ck(g.a.vfp_bin(enc.VFpBin.Cmgt, arr, rd, vb, va))?;
-        } else {
-            cg.ck(g.a.vfp_bin(enc.VFpBin.Cmge, arr, rd, vb, va))?;
-        }
-        return finish_res(g, res, rd, mvt);
-    }
-    let s = vt.signed();
-    if op == tk.IR_T_VEC_DOT_EQ {
-        cg.ck(g.a.vbin(enc.VBin.Cmeq, arr, rd, va, vb))?;
-    } else if op == tk.IR_T_VEC_DOT_NE {
-        cg.ck(g.a.vbin(enc.VBin.Cmeq, arr, rd, va, vb))?;
-        cg.ck(g.a.vint_un(enc.VIntUn.Not, byte_arr(vt), rd, rd))?;
-    } else if op == tk.IR_T_VEC_DOT_GT {
-        cg.ck(g.a.vbin(if s then enc.VBin.Cmgt else enc.VBin.Cmhi, arr, rd, va, vb))?;
-    } else if op == tk.IR_T_VEC_DOT_GE {
-        cg.ck(g.a.vbin(if s then enc.VBin.Cmge else enc.VBin.Cmhs, arr, rd, va, vb))?;
-    } else if op == tk.IR_T_VEC_DOT_LT {
-        cg.ck(g.a.vbin(if s then enc.VBin.Cmgt else enc.VBin.Cmhi, arr, rd, vb, va))?;
+        let fo = if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE then enc.VFpBin.Cmeq
+            else if op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_GT then enc.VFpBin.Cmgt
+            else enc.VFpBin.Cmge;
+        cg.ck(g.a.vfp_bin(fo, arr, rd, x, y))?;
     } else {
-        cg.ck(g.a.vbin(if s then enc.VBin.Cmge else enc.VBin.Cmhs, arr, rd, vb, va))?;
+        let s = vt.signed();
+        let vo = if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE then enc.VBin.Cmeq
+            else if op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_GT then (if s then enc.VBin.Cmgt else enc.VBin.Cmhi)
+            else (if s then enc.VBin.Cmge else enc.VBin.Cmhs);
+        cg.ck(g.a.vbin(vo, arr, rd, x, y))?;
     }
-    return finish_res(g, res, rd, mvt);
+    if op == tk.IR_T_VEC_DOT_NE {
+        cg.ck(g.a.vint_un(enc.VIntUn.Not, enc.Arr.B16, rd, rd))?;
+    }
+    return set_v(g, v, rd);
 }
 
 // ---- reductions and scans ----
 
-// Clears bytes `[vt.size..8]` into `vd` when `vt.size < 8`.
-fn zero_upper_half(g: &mut cg.Cg, vt: abi.VTy, va: asm.VReg, vd: asm.VReg) -> Result<(), cg.Fault> {
-    if vt.size == 4 {
-        g.a.fmov(asm.Fp.S, vd, va);
-        return Result.Ok(());
-    }
-    let m = g.tmp_mark();
-    let rt = g.tmp_g()?;
-    cg.ck(g.a.umov(enc.Lane.H, rt, va, 0u32))?;
-    cg.ck(g.a.fmov_from_gpr(asm.Fp.S, vd, rt))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
 fn emit_reduce_add_ordered(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("reduce_add_ordered arity")); }
-    let res = g.ins_res(i);
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
-    let vt = otype_vec(g, a0)?;
-    require_float_arith(vt)?;
-    let va = g.use_vec(a0, vt)?;
-    let acc_in = g.use_f(g.arg(args, 1u32)?, vt.sc())?;
-    let fp = fp_of(vt);
+    let a1 = g.arg(args, 1u32)?;
+    let (a, vt) = use_v(g, a0)?;
+    if !vt.is_float() { return Result.Err(cg.bad("expected float vector")); }
+    if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
+    let sc = vt.sc();
+    let fp = sc.fp();
+    let init = g.use_f(a1, sc)?;
+    let t = g.tmp_f()?;
+    let rd = g.def_f(v)?;
     let lane = lane_of(vt);
-    let rd = g.def_f(res)?;
-    let tacc = non_alias1(g, rd, va)?;
-    if tacc.num() != acc_in.num() { g.a.fmov(fp, tacc, acc_in); }
-    let m = g.tmp_mark();
-    let tl = g.tmp_f()?;
     for k in 0u32..vt.lanes() {
-        cg.ck(g.a.dup_scalar(lane, tl, va, k))?;
-        g.a.fp_bin(inst.FpBin.Add, fp, tacc, tacc, tl);
+        cg.ck(g.a.dup_scalar(lane, t, a, k))?;
+        g.a.fp_bin(inst.FpBin.Add, fp, rd, if k == 0u32 then init else rd, t);
     }
-    g.tmp_reset(m);
-    if tacc.num() != rd.num() { g.a.fmov(fp, rd, tacc); }
     return Result.Ok(());
 }
 
 fn emit_reduce(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     if op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED { return emit_reduce_add_ordered(g, i); }
     let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("vector reduction arity")); }
-    let res = g.ins_res(i);
+    if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
-    let vt = otype_vec(g, a0)?;
-    if is_mask(vt) { return Result.Err(cg.bad("reduction on mask")); }
-    let va = g.use_vec(a0, vt)?;
-
-    if vt.is_float() {
-        if op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR {
-            return Result.Err(cg.bad("integer reduction on float vector"));
-        }
-        require_float_arith(vt)?;
-        let fp = fp_of(vt);
-        let rd = g.def_f(res)?;
-        let m = g.tmp_mark();
-        let tv = g.tmp_f()?;
-        if op == tk.IR_T_VEC_DOT_REDUCE_ADD {
-            if vt.lane == abi.LANE_D {
-                cg.ck(g.a.faddp_scalar(asm.Fp.D, rd, va))?;
-            } else if vt.size == 8 {
-                cg.ck(g.a.faddp_scalar(asm.Fp.S, rd, va))?;
-            } else {
-                // Fixed halving tree matches `(v0 + v2) + (v1 + v3)` associativity.
-                let hi = g.tmp_f()?;
-                cg.ck(g.a.vext(enc.Arr.B16, hi, va, va, 8u32))?;
-                cg.ck(g.a.vfp_bin(enc.VFpBin.Add, enc.Arr.S4, tv, va, hi))?;
-                cg.ck(g.a.vshift(enc.VShift.Ushr, enc.Arr.D2, hi, tv, 32u32))?;
-                cg.ck(g.a.vfp_bin(enc.VFpBin.Add, enc.Arr.S2, tv, tv, hi))?;
-                cg.ck(g.a.dup_scalar(enc.Lane.S, rd, tv, 0u32))?;
-            }
-        } else {
-            let is_max = op == tk.IR_T_VEC_DOT_REDUCE_MAX;
-            if vt.lane == abi.LANE_S && vt.size == 16 {
-                let acr = if is_max then enc.Across.Fmaxv else enc.Across.Fminv;
-                cg.ck(g.a.vacross(acr, enc.Arr.S4, rd, va))?;
-            } else {
-                let fb = if is_max then enc.VFpBin.Maxp else enc.VFpBin.Minp;
-                cg.ck(g.a.vfp_bin(fb, arr_of(vt), tv, va, va))?;
-                g.a.fmov(fp, rd, tv);
-            }
-        }
-        g.tmp_reset(m);
-        return Result.Ok(());
-    }
-
-    if op == tk.IR_T_VEC_DOT_REDUCE_ADD {
-        return Result.Err(cg.bad("vec.reduce_add requires float lanes"));
-    }
-    let rd = g.def_g(res)?;
-    let signed = vt.signed();
-    if op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP {
-        let m = g.tmp_mark();
-        let tv = g.tmp_f()?;
-        if vt.lane == abi.LANE_D {
-            cg.ck(g.a.addp_scalar(tv, va))?;
-            cg.ck(g.a.umov(enc.Lane.D, rd, tv, 0u32))?;
-        } else if vt.lane == abi.LANE_S && vt.size == 8 {
-            cg.ck(g.a.vbin(enc.VBin.Addp, enc.Arr.S2, tv, va, va))?;
-            ext_gpr(g, rd, tv, 0u32, vt.lane, signed)?;
-        } else if vt.size < 8 {
-            zero_upper_half(g, vt, va, tv)?;
-            cg.ck(g.a.vacross(enc.Across.Addv, half_arr(vt.lane), tv, tv))?;
-            ext_gpr(g, rd, tv, 0u32, vt.lane, signed)?;
-        } else {
-            cg.ck(g.a.vacross(enc.Across.Addv, arr_of(vt), tv, va))?;
-            ext_gpr(g, rd, tv, 0u32, vt.lane, signed)?;
-        }
-        g.tmp_reset(m);
-        return Result.Ok(());
-    }
-
-    if op == tk.IR_T_VEC_DOT_REDUCE_AND || op == tk.IR_T_VEC_DOT_REDUCE_OR {
-        let vl = if op == tk.IR_T_VEC_DOT_REDUCE_AND then enc.VLogic.And else enc.VLogic.Orr;
-        let barr = byte_arr(vt);
-        let lbytes = vt.lane_bytes();
-        let m = g.tmp_mark();
-        let cur = g.tmp_f()?;
-        let sh = g.tmp_f()?;
-        g.vec_move(cur, va, vt)?;
-        let mut s = (vt.size as u32) / 2u32;
-        while s >= lbytes {
-            cg.ck(g.a.vext(barr, sh, cur, cur, s))?;
-            cg.ck(g.a.vlogic(vl, barr, cur, cur, sh))?;
-            s = s / 2u32;
-        }
-        ext_gpr(g, rd, cur, 0u32, vt.lane, signed)?;
-        g.tmp_reset(m);
-        return Result.Ok(());
-    }
-
+    let (a, vt) = use_v(g, a0)?;
+    let float = vt.is_float();
+    if float && vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
+    let arr = arr_of(vt);
     let is_max = op == tk.IR_T_VEC_DOT_REDUCE_MAX;
-    if (vt.size == 8 && vt.lane != abi.LANE_S) || (vt.size == 16 && vt.lane != abi.LANE_D) {
-        let acr = if is_max then (if signed then enc.Across.Smaxv else enc.Across.Umaxv)
-            else (if signed then enc.Across.Sminv else enc.Across.Uminv);
-        let m = g.tmp_mark();
-        let tv = g.tmp_f()?;
-        cg.ck(g.a.vacross(acr, arr_of(vt), tv, va))?;
-        ext_gpr(g, rd, tv, 0u32, vt.lane, signed)?;
-        g.tmp_reset(m);
-        return Result.Ok(());
+    let is_minmax = op == tk.IR_T_VEC_DOT_REDUCE_MIN || op == tk.IR_T_VEC_DOT_REDUCE_MAX;
+    let t = g.tmp_f()?;
+    let across = vt.size >= 8 && !(vt.size == 8 && vt.lane == abi.LANE_S) && !(vt.size == 16 && vt.lane == abi.LANE_D);
+    let mut done = false;
+    if op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP {
+        if across {
+            cg.ck(g.a.vacross(enc.Across.Addv, arr, t, a))?;
+            done = true;
+        } else if vt.size == 8 && vt.lane == abi.LANE_S {
+            cg.ck(g.a.vbin(enc.VBin.Addp, arr, t, a, a))?;
+            done = true;
+        } else if vt.size == 16 && vt.lane == abi.LANE_D {
+            cg.ck(g.a.addp_scalar(t, a))?;
+            done = true;
+        }
+    } else if is_minmax {
+        if !float && across {
+            let ao = if is_max then (if vt.signed() then enc.Across.Smaxv else enc.Across.Umaxv)
+                else (if vt.signed() then enc.Across.Sminv else enc.Across.Uminv);
+            cg.ck(g.a.vacross(ao, arr, t, a))?;
+            done = true;
+        } else if !float && vt.size == 8 && vt.lane == abi.LANE_S {
+            let vo = if is_max then (if vt.signed() then enc.VBin.Smaxp else enc.VBin.Umaxp)
+                else (if vt.signed() then enc.VBin.Sminp else enc.VBin.Uminp);
+            cg.ck(g.a.vbin(vo, arr, t, a, a))?;
+            done = true;
+        } else if float && vt.size == 16 && vt.lane == abi.LANE_S {
+            cg.ck(g.a.vacross(if is_max then enc.Across.Fmaxv else enc.Across.Fminv, arr, t, a))?;
+            done = true;
+        } else if float {
+            cg.ck(g.a.vfp_bin(if is_max then enc.VFpBin.Maxp else enc.VFpBin.Minp, arr, t, a, a))?;
+            done = true;
+        }
     }
-    let cond = if is_max then (if signed then asm.Cond.Gt else asm.Cond.Hi)
-        else (if signed then asm.Cond.Lt else asm.Cond.Lo);
-    let m = g.tmp_mark();
-    let rt = g.tmp_g()?;
-    ext_gpr(g, rd, va, 0u32, vt.lane, signed)?;
-    for k in 1u32..vt.lanes() {
-        ext_gpr(g, rt, va, k, vt.lane, signed)?;
-        cg.ck(g.a.cmp(cg.X, rd, rt))?;
-        cg.ck(g.a.csel(cg.X, rd, rd, rt, cond))?;
+    if !done {
+        let hi = g.tmp_f()?;
+        let mut cur = a;
+        let mut bytes = vt.size as u32;
+        let lbytes = vt.lane_bytes();
+        while bytes > lbytes {
+            high_half(g, hi, cur, bytes)?;
+            if op == tk.IR_T_VEC_DOT_REDUCE_ADD {
+                if !float { return Result.Err(cg.bad("vec.reduce_add requires float lanes")); }
+                cg.ck(g.a.vfp_bin(enc.VFpBin.Add, arr, t, cur, hi))?;
+            } else if op == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP {
+                cg.ck(g.a.vbin(enc.VBin.Add, arr, t, cur, hi))?;
+            } else if op == tk.IR_T_VEC_DOT_REDUCE_AND {
+                cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, t, cur, hi))?;
+            } else if op == tk.IR_T_VEC_DOT_REDUCE_OR {
+                cg.ck(g.a.vlogic(enc.VLogic.Orr, enc.Arr.B16, t, cur, hi))?;
+            } else if is_minmax && float {
+                cg.ck(g.a.vfp_bin(if is_max then enc.VFpBin.Max else enc.VFpBin.Min, arr, t, cur, hi))?;
+            } else if is_minmax {
+                int_minmax(g, is_max, vt, t, cur, hi)?;
+            } else {
+                return Result.Err(cg.bad("vector reduction"));
+            }
+            cur = t;
+            bytes = bytes / 2u32;
+        }
     }
-    g.tmp_reset(m);
-    return Result.Ok(());
+    if float {
+        let rd = g.def_f(v)?;
+        return cg.ck(g.a.dup_scalar(lane_of(vt), rd, t, 0u32));
+    }
+    let rd = g.def_g(v)?;
+    return lane_get(g, rd, t, vt.lane, 0u32, vt.signed());
 }
 
 fn emit_scan(g: &mut cg.Cg, is_wrap: bool, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("vector scan arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-    let rd = reserve_dst(g, res)?;
+    if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let a0 = g.arg(args, 0u32)?;
+    let (a, vt) = use_v(g, a0)?;
     if !is_wrap {
-        require_float_arith(vt)?;
-        let fp = fp_of(vt);
+        if !vt.is_float() { return Result.Err(cg.bad("expected float vector")); }
+        if vt.is_half() { return Result.Err(cg.unsup("f16/bf16 vector arithmetic")); }
+        let fp = vt.sc().fp();
         let lane = lane_of(vt);
-        let t = non_alias1(g, rd, va)?;
-        g.vec_move(t, va, vt)?;
-        let m = g.tmp_mark();
+        let rd = g.tmp_f()?;
         let acc = g.tmp_f()?;
-        let tl = g.tmp_f()?;
-        g.a.fmov(fp, acc, va);
+        let t = g.tmp_f()?;
+        cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+        cg.ck(g.a.dup_scalar(lane, acc, a, 0u32))?;
         for k in 1u32..vt.lanes() {
-            cg.ck(g.a.dup_scalar(lane, tl, va, k))?;
-            g.a.fp_bin(inst.FpBin.Add, fp, acc, acc, tl);
-            cg.ck(g.a.ins_elem(lane, t, k, acc, 0u32))?;
+            cg.ck(g.a.dup_scalar(lane, t, a, k))?;
+            g.a.fp_bin(inst.FpBin.Add, fp, acc, acc, t);
+            cg.ck(g.a.ins_elem(lane, rd, k, acc, 0u32))?;
         }
-        g.tmp_reset(m);
-        return finish_res(g, res, t, vt);
+        return set_v(g, v, rd);
     }
-    require_int_vec(vt, "scan_add_wrap requires integer vector")?;
-    let barr = byte_arr(vt);
+    let rd = g.tmp_f()?;
+    let zero = g.tmp_f()?;
+    let t = g.tmp_f()?;
+    cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+    cg.ck(g.a.movi(enc.Arr.B16, zero, 0u8, NO_SHIFT))?;
+    let bytes = bytes_arr(vt.size);
+    let reg: u32 = if vt.size == 16 then 16u32 else 8u32;
+    let mut s = vt.lane_bytes();
     let arr = arr_of(vt);
-    let tot: u32 = if vt.size == 16 then 16u32 else 8u32;
-    let m = g.tmp_mark();
-    let vz = g.tmp_f()?;
-    let sh = g.tmp_f()?;
-    zero_vec(g, vz, vt.size == 16)?;
-    g.vec_move(rd, va, vt)?;
-    let mut d = vt.lane_bytes();
-    while d < (vt.size as u32) {
-        cg.ck(g.a.vext(barr, sh, vz, rd, tot - d))?;
-        cg.ck(g.a.vbin(enc.VBin.Add, arr, rd, rd, sh))?;
-        d = d * 2u32;
+    while s < (vt.size as u32) {
+        cg.ck(g.a.vext(bytes, t, zero, rd, reg - s))?;
+        cg.ck(g.a.vbin(enc.VBin.Add, arr, rd, rd, t))?;
+        s = s * 2u32;
     }
-    g.tmp_reset(m);
-    return finish_res(g, res, rd, vt);
+    return set_v(g, v, rd);
 }
 
 // ---- shape, widen/narrow, permute, lookup, compress/expand ----
 
-fn emit_splat(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("splat arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    let arg0 = g.arg(args, 0u32)?;
-    let rd = reserve_dst(g, res)?;
-    if vt.is_half() {
-        let r = g.use_g(arg0)?;
-        cg.ck(g.a.dup_gpr(arr_of(vt), rd, r))?;
-        return finish_res(g, res, rd, vt);
-    }
-    if vt.is_float() {
-        match g.float_bits(arg0) {
-            Option.Some(bits) => {
-                if bits == 0u64 {
-                    zero_vec(g, rd, vt.size == 16)?;
-                    return finish_res(g, res, rd, vt);
-                }
-            }
-            Option.None => {}
-        }
-        let rf = g.use_f(arg0, vt.sc())?;
-        cg.ck(g.a.dup_elem(arr_of(vt), rd, rf, 0u32))?;
-        return finish_res(g, res, rd, vt);
-    }
-    match g.int_bits(arg0) {
-        Option.Some(bits) => { splat_int_const(g, vt, rd, bits)?; }
-        Option.None => {
-            let r = g.use_g(arg0)?;
-            cg.ck(g.a.dup_gpr(arr_of(vt), rd, r))?;
-        }
-    }
-    return finish_res(g, res, rd, vt);
-}
-
 fn emit_bitcast(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("bitcast arity")); }
-    let res = g.ins_res(i);
-    let to = vec_ty(g.vty(res))?;
+    if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
-    let src_vt = otype_vec(g, a0)?;
-    if src_vt.size != to.size { return Result.Err(cg.bad("bitcast size mismatch")); }
-    let va = g.use_vec(a0, src_vt)?;
-    let rd = g.dst_vec(res)?;
-    g.vec_move(rd, va, to)?;
-    return finish_res(g, res, rd, to);
+    let (a, _) = use_v(g, a0)?;
+    return set_v(g, v, a);
 }
 
 fn emit_split(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("split arity")); }
-    let res = g.ins_res(i);
-    let res_ty = g.ins_ty(i);
+    if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let t = g.ins_ty(i);
     let a0 = g.arg(args, 0u32)?;
-    let vt = otype_vec(g, a0)?;
-    let (ok0, off0, _) = abi.field(&g.cx.layouts, res_ty, 0);
-    let (ok1, off1, _) = abi.field(&g.cx.layouts, res_ty, 1);
-    if !ok0 || !ok1 || vt.size < 4 { return Result.Err(cg.bad("split expects half-vector tuple result")); }
-    let va = g.use_vec(a0, vt)?;
-    let half_sz = vt.size / 2u8;
-    let home = g.home(res);
-    g.st_bytes(va, half_sz, cg.SP, home + (off0 as% i64))?;
-    let m = g.tmp_mark();
-    let tv = g.tmp_f()?;
-    cg.ck(g.a.vext(byte_arr(vt), tv, va, va, half_sz as u32))?;
-    g.st_bytes(tv, half_sz, cg.SP, home + (off1 as% i64))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
+    let (a, vt) = use_v(g, a0)?;
+    let (ok0, o0, _) = abi.field(&g.cx.layouts, t, 0);
+    let (ok1, o1, _) = abi.field(&g.cx.layouts, t, 1);
+    if !ok0 || !ok1 { return Result.Err(cg.bad("vec.split result")); }
+    let h = g.home(v);
+    let hi = g.tmp_f()?;
+    g.st_bytes(a, vt.size / 2u8, cg.SP, h + (o0 as% i64))?;
+    high_half(g, hi, a, vt.size as u32)?;
+    return g.st_bytes(hi, vt.size / 2u8, cg.SP, h + (o1 as% i64));
 }
 
 fn emit_join(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("join arity")); }
-    let res = g.ins_res(i);
-    let to = vec_ty(g.vty(res))?;
-    if to.size < 4 { return Result.Err(cg.bad("join result too narrow")); }
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
-    let src_vt = otype_vec(g, a0)?;
-    let va = g.use_vec(a0, src_vt)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, src_vt)?;
-    let rd = reserve_dst(g, res)?;
-    let t = non_alias1(g, rd, vb)?;
-    g.vec_move(t, va, src_vt)?;
-    let elem_lane = cg.enc_lane(abi.lane_of(src_vt.size as u32));
-    cg.ck(g.a.ins_elem(elem_lane, t, 1u32, vb, 0u32))?;
-    return finish_res(g, res, t, to);
+    let a1 = g.arg(args, 1u32)?;
+    let (a, half) = use_v(g, a0)?;
+    let (c, _) = use_v(g, a1)?;
+    let rd = g.tmp_f()?;
+    cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+    cg.ck(g.a.ins_elem(cg.enc_lane(abi.lane_of(half.size as u32)), rd, 1u32, c, 0u32))?;
+    return set_v(g, v, rd);
 }
 
 fn emit_widen(g: &mut cg.Cg, hi: bool, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("widen arity")); }
-    let res = g.ins_res(i);
-    let to = vec_ty(g.vty(res))?;
+    if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
-    let src_vt = otype_vec(g, a0)?;
-    let va = g.use_vec(a0, src_vt)?;
-    let rd = reserve_dst(g, res)?;
+    let (a, src_vt) = use_v(g, a0)?;
+    let rd = g.tmp_f()?;
     let is_bf16 = match src_vt.float_fmt() {
         Option.Some(fmt) => fmt == vtypes.BF16,
         Option.None => false,
     };
     if is_bf16 {
-        let t = non_alias1(g, rd, va)?;
-        let n = to.lanes();
-        let start = if hi then n else 0u32;
-        let m = g.tmp_mark();
-        let rb = g.tmp_g()?;
-        let tv = g.tmp_f()?;
-        for k in 0u32..n {
-            cg.ck(g.a.umov(enc.Lane.H, rb, va, start + k))?;
-            bf16_gpr_to_f32(g, rb, tv)?;
-            cg.ck(g.a.ins_elem(enc.Lane.S, t, k, tv, 0u32))?;
+        let half = src_vt.lanes() / 2u32;
+        let start = if hi then half else 0u32;
+        for k in 0u32..half {
+            cg.ck(g.a.umov(enc.Lane.H, cg.s15(), a, start + k))?;
+            cast.bf16_bits_to_f32(g, cg.s15(), cg.s15())?;
+            cg.ck(g.a.ins_gpr(enc.Lane.S, rd, k, cg.s15()))?;
         }
-        g.tmp_reset(m);
-        return finish_res(g, res, t, to);
+        return set_v(g, v, rd);
     }
-    let mut src = va;
-    let mut src_arr = half_arr(src_vt.lane);
-    let m = g.tmp_mark();
+    let mut src = a;
+    let mut arr = half_arr(src_vt.lane);
     if hi {
         if src_vt.size == 16 {
-            src_arr = full_arr(src_vt.lane);
+            arr = arr_of(src_vt);
         } else {
-            let tv = g.tmp_f()?;
-            cg.ck(g.a.vext(enc.Arr.B8, tv, va, va, (src_vt.size / 2u8) as u32))?;
-            src = tv;
+            high_half(g, rd, a, src_vt.size as u32)?;
+            src = rd;
         }
     }
     if src_vt.is_float() {
-        cg.ck(g.a.fcvtl(src_arr, rd, src))?;
+        cg.ck(g.a.fcvtl(arr, rd, src))?;
     } else {
-        cg.ck(g.a.vwiden(sign_of(src_vt.signed()), src_arr, rd, src))?;
+        cg.ck(g.a.vwiden(sign_of(src_vt.signed()), arr, rd, src))?;
     }
-    g.tmp_reset(m);
-    return finish_res(g, res, rd, to);
+    return set_v(g, v, rd);
 }
 
 fn emit_narrow(g: &mut cg.Cg, sat: bool, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("narrow arity")); }
-    let res = g.ins_res(i);
-    let to = vec_ty(g.vty(res))?;
-    if to.is_float() || is_mask(to) { return Result.Err(cg.bad("narrow requires integer lanes")); }
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let to = vec_ty(g.cx.ty(g.ins_ty(i)))?;
     let a0 = g.arg(args, 0u32)?;
-    let src_vt = otype_vec(g, a0)?;
-    let va = g.use_vec(a0, src_vt)?;
-    let vb = g.use_vec(g.arg(args, 1u32)?, src_vt)?;
-    let nar = if !sat then enc.Narrow.Xtn
-        else if src_vt.signed() && to.signed() then enc.Narrow.Sqxtn
-        else if !src_vt.signed() && !to.signed() then enc.Narrow.Uqxtn
-        else if src_vt.signed() && !to.signed() then enc.Narrow.Sqxtun
+    let a1 = g.arg(args, 1u32)?;
+    let (a, _) = use_v(g, a0)?;
+    let (c, _) = use_v(g, a1)?;
+    let rd = g.tmp_f()?;
+    let t = g.tmp_f()?;
+    let nop = if !sat then enc.Narrow.Xtn
+        else if to.signed() then enc.Narrow.Sqxtn
         else enc.Narrow.Uqxtn;
-    let tv = g.tmp_f()?;
-    let m = g.tmp_mark();
-    if to.size == 16 {
-        cg.ck(g.a.vnarrow(nar, half_arr(to.lane), tv, va))?;
-        cg.ck(g.a.vnarrow(nar, full_arr(to.lane), tv, vb))?;
-    } else {
-        let cat = g.tmp_f()?;
-        g.vec_move(cat, va, src_vt)?;
-        cg.ck(g.a.ins_elem(cg.enc_lane(abi.lane_of(src_vt.size as u32)), cat, 1u32, vb, 0u32))?;
-        cg.ck(g.a.vnarrow(nar, half_arr(to.lane), tv, cat))?;
+    let arr = half_arr(to.lane);
+    cg.ck(g.a.vnarrow(nop, arr, rd, a))?;
+    cg.ck(g.a.vnarrow(nop, arr, t, c))?;
+    cg.ck(g.a.ins_elem(cg.enc_lane(abi.lane_of((to.size / 2u8) as u32)), rd, 1u32, t, 0u32))?;
+    return set_v(g, v, rd);
+}
+
+fn pack_u64_bytes(idx: &[u8; 16], at: usize) -> u64 {
+    let mut acc: u64 = 0u64;
+    let mut r = 8usize;
+    while r > 0usize {
+        r = r - 1usize;
+        acc = (acc << 8u64) | (idx[at + r] as u64);
     }
-    g.tmp_reset(m);
-    if sat && !src_vt.signed() && to.signed() {
-        let m2 = g.tmp_mark();
-        let vmax = g.tmp_f()?;
-        let max_s = (1u64 << ((abi.lane_bits(to.lane) - 1u32) as u64)) - 1u64;
-        splat_int_const(g, to, vmax, max_s)?;
-        cg.ck(g.a.vbin(enc.VBin.Umin, arr_of(to), tv, tv, vmax))?;
-        g.tmp_reset(m2);
-    }
-    return finish_res(g, res, tv, to);
+    return acc;
 }
 
 fn emit_permute(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    let res = g.ins_res(i);
-    let to = vec_ty(g.vty(res))?;
+    if args.n < 1u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let to = vec_ty(g.cx.ty(g.ins_ty(i)))?;
     let a0 = g.arg(args, 0u32)?;
-    let src_vt = otype_vec(g, a0)?;
-    let n = to.lanes();
-    if args.n != n + 1u32 { return Result.Err(cg.bad("permute arity")); }
-    let w = src_vt.lane_bytes();
-    let flanes = src_vt.lanes() as u64;
+    let (a, _) = use_v(g, a0)?;
+    let w = to.lane_bytes();
+    if args.n != to.lanes() + 1u32 { return Result.Err(cg.bad("vec.permute lane indices")); }
     let mut idx: [u8; 16] = [0xffu8; 16];
-    for j in 0u32..n {
+    for j in 0u32..to.lanes() {
         let ko = g.arg(args, j + 1u32)?;
-        let mut ic = arith.I128_ZERO;
+        let mut k: u32 = 0u32;
         match g.int_const(ko) {
-            Option.Some(c) => { ic = c; }
-            Option.None => { return Result.Err(cg.bad("permute index must be constant")); }
+            Option.Some(c) => { k = c.lo as% u32; }
+            Option.None => { return Result.Err(cg.bad("vec.permute index")); }
         }
-        if ic.hi != 0u64 || ic.lo >= flanes {
-            return Result.Err(cg.bad("permute index out of range"));
-        }
-        let k = ic.lo as% u32;
         for c in 0u32..w {
             idx[(j * w + c) as usize] = (k * w + c) as% u8;
         }
     }
-    let mut lo: u64 = 0;
-    let mut hi: u64 = 0;
-    for b in 0u32..8u32 {
-        lo = lo | ((idx[b as usize] as u64) << ((b * 8u32) as u64));
-        hi = hi | ((idx[(b + 8u32) as usize] as u64) << ((b * 8u32) as u64));
-    }
-    let va = g.use_vec(a0, src_vt)?;
-    let rd = reserve_dst(g, res)?;
-    let t = non_alias1(g, rd, va)?;
-    let m = g.tmp_mark();
-    let tidx = g.tmp_f()?;
-    mat_u128(g, tidx, lo, hi, to.size == 16)?;
-    cg.ck(g.a.vtbl(enc.Tbl.Tbl, byte_arr(to), t, va, 1u8, tidx))?;
-    g.tmp_reset(m);
-    return finish_res(g, res, t, to);
+    let ix = g.tmp_f()?;
+    let rd = g.tmp_f()?;
+    let w0 = pack_u64_bytes(&idx, 0usize);
+    let w1 = pack_u64_bytes(&idx, 8usize);
+    mat_v(g, ix, w0, to.size == 16, w1)?;
+    cg.ck(g.a.vtbl(enc.Tbl.Tbl, bytes_arr(to.size), rd, a, 1u8, ix))?;
+    return set_v(g, v, rd);
 }
 
 fn emit_lookup(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("lookup arity")); }
-    let res = g.ins_res(i);
-    let to = vec_ty(g.vty(res))?;
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
     let a1 = g.arg(args, 1u32)?;
-    let tbl_vt = otype_vec(g, a0)?;
-    let idx_vt = otype_vec(g, a1)?;
-    let vtbl = g.use_vec(a0, tbl_vt)?;
-    let vidx = g.use_vec(a1, idx_vt)?;
-    let n = to.lanes();
-    let tbl_lanes = tbl_vt.lanes();
-    let rd = reserve_dst(g, res)?;
-
-    // Out-of-range indices yield 0: clear unused table bytes for short byte tables before TBL.
-    if tbl_vt.lane == abi.LANE_B && idx_vt.lane == abi.LANE_B {
-        let m = g.tmp_mark();
-        let mut table = vtbl;
-        if tbl_vt.size < 16 {
-            table = g.tmp_f()?;
-            cg.ck(g.a.dup_scalar(cg.enc_lane(abi.lane_of(tbl_vt.size as u32)), table, vtbl, 0u32))?;
+    let (tbl, tt) = use_v(g, a0)?;
+    let (idx, it) = use_v(g, a1)?;
+    let rd = g.tmp_f()?;
+    if tt.lane == abi.LANE_B && it.lane == abi.LANE_B {
+        let clean = g.tmp_f()?;
+        let mut table = tbl;
+        if tt.size != 16 {
+            cg.ck(g.a.dup_scalar(cg.enc_lane(abi.lane_of(tt.size as u32)), clean, tbl, 0u32))?;
+            table = clean;
         }
-        let t = non_alias2(g, rd, table, vidx)?;
-        cg.ck(g.a.vtbl(enc.Tbl.Tbl, byte_arr(to), t, table, 1u8, vidx))?;
-        finish_res(g, res, t, to)?;
-        g.tmp_reset(m);
-        return Result.Ok(());
+        cg.ck(g.a.vtbl(enc.Tbl.Tbl, bytes_arr(tt.size), rd, table, 1u8, idx))?;
+        return set_v(g, v, rd);
     }
-
-    let m = g.tmp_mark();
-    let t = non_alias2(g, rd, vtbl, vidx)?;
+    let base = g.tmp_g()?;
     let tmp_off = g.an.vtmp_off as i64;
-    g.stf(inst.VecSize.Q, vtbl, cg.SP, tmp_off)?;
-    let base_r = g.tmp_g()?;
-    let ridx = g.tmp_g()?;
-    let rsafe = g.tmp_g()?;
-    let rval = g.tmp_g()?;
-    let raddr = g.tmp_g()?;
-    g.add_imm(base_r, cg.SP, tmp_off)?;
-    let msz = cg.mem_size(to.lane);
-    let lane = lane_of(to);
-    for k in 0u32..n {
-        ext_gpr(g, ridx, vidx, k, idx_vt.lane, idx_vt.signed())?;
-        cg.ck(g.a.cmp_imm(cg.X, ridx, tbl_lanes as u64))?;
-        cg.ck(g.a.csel(cg.X, rsafe, ridx, cg.ZR, asm.Cond.Lo))?;
-        cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, raddr, base_r, rsafe, inst.Shift.Lsl, to.lane as u32))?;
-        g.ld(msz, false, rval, raddr, 0)?;
-        cg.ck(g.a.cmp_imm(cg.X, ridx, tbl_lanes as u64))?;
-        cg.ck(g.a.csel(cg.X, rval, rval, cg.ZR, asm.Cond.Lo))?;
-        cg.ck(g.a.ins_gpr(lane, t, k, rval))?;
+    g.add_imm(base, cg.SP, tmp_off)?;
+    cg.ck(g.a.str_fp(inst.VecSize.Q, tbl, inst.Addr.Off(base, 0)))?;
+    let n = tt.lanes() as u64;
+    let msz = cg.mem_size(tt.lane);
+    let tlane = lane_of(tt);
+    let ilane = lane_of(it);
+    let at = inst.Addr.Idx.{ base: base, index: cg.s15(), ext: inst.IdxExt.Lsl, scaled: true };
+    for j in 0u32..tt.lanes() {
+        cg.ck(g.a.umov(ilane, cg.s15(), idx, j))?;
+        cg.ck(g.a.cmp_imm(cg.X, cg.s15(), n))?;
+        cg.ck(g.a.csel(cg.X, cg.s15(), cg.s15(), cg.ZR, asm.Cond.Lo))?;
+        cg.ck(g.a.ldr(msz, cg.s16(), at))?;
+        cg.ck(g.a.csel(cg.X, cg.s16(), cg.s16(), cg.ZR, asm.Cond.Lo))?;
+        cg.ck(g.a.ins_gpr(tlane, rd, j, cg.s16()))?;
     }
-    finish_res(g, res, t, to)?;
-    g.tmp_reset(m);
-    return Result.Ok(());
+    return set_v(g, v, rd);
 }
 
 fn emit_compress_expand(g: &mut cg.Cg, is_compress: bool, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("compress/expand arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
     let a0 = g.arg(args, 0u32)?;
     let a1 = g.arg(args, 1u32)?;
-    let mvt = otype_vec(g, a1)?;
-    let va = g.use_vec(a0, vt)?;
-    let vmask = g.use_vec(a1, mvt)?;
-    let tmp_off = g.an.vtmp_off as i64;
-    let m = g.tmp_mark();
+    let (a, vt) = use_v(g, a0)?;
+    let (m, _) = use_v(g, a1)?;
     let t = g.tmp_f()?;
-    let rp = g.tmp_g()?;
-    let rmk = g.tmp_g()?;
-    let rval = g.tmp_g()?;
+    let rd = g.tmp_f()?;
+    let base = g.tmp_g()?;
+    let tmp_off = g.an.vtmp_off as i64;
+    g.add_imm(base, cg.SP, tmp_off)?;
     let lane = lane_of(vt);
-    let mlane = lane_of(mvt);
-    let mw = lane_w(mvt.lane);
-    let msz = cg.mem_size(vt.lane);
-    let step = vt.lane_bytes() as i64;
+    let sz = cg.mem_size(vt.lane);
+    let packed = inst.Addr.Idx.{ base: base, index: cg.s16(), ext: inst.IdxExt.Lsl, scaled: true };
+    cg.ck(g.a.mov(cg.X, cg.s16(), cg.ZR))?;
+    let lbytes = vt.lane_bytes();
     if is_compress {
-        zero_vec(g, t, true)?;
-        g.stf(inst.VecSize.Q, t, cg.SP, tmp_off)?;
-        g.add_imm(rp, cg.SP, tmp_off)?;
-        for k in 0u32..vt.lanes() {
-            let skip = g.a.new_label();
-            cg.ck(g.a.umov(mlane, rmk, vmask, k))?;
-            cg.ck(g.a.cbz(mw, rmk, skip))?;
-            cg.ck(g.a.umov(lane, rval, va, k))?;
-            g.st(msz, rval, rp, 0)?;
-            g.add_imm(rp, rp, step)?;
-            cg.ck(g.a.bind(skip))?;
+        cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, t, a, m))?;
+        cg.ck(g.a.movi(enc.Arr.B16, rd, 0u8, NO_SHIFT))?;
+        cg.ck(g.a.str_fp(inst.VecSize.Q, rd, inst.Addr.Off(base, 0)))?;
+        for j in 0u32..vt.lanes() {
+            cg.ck(g.a.umov(lane, cg.s15(), t, j))?;
+            cg.ck(g.a.str(sz, cg.s15(), packed))?;
+            cg.ck(g.a.umov(enc.Lane.B, cg.s15(), m, j * lbytes))?;
+            cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), cg.s15(), 1u64))?;
+            cg.ck(g.a.add(cg.X, cg.s16(), cg.s16(), cg.s15()))?;
         }
-        g.ld_bytes(t, vt.size, cg.SP, tmp_off)?;
+        cg.ck(g.a.ldr_fp(inst.VecSize.Q, rd, inst.Addr.Off(base, 0)))?;
     } else {
-        g.st_bytes(va, vt.size, cg.SP, tmp_off)?;
-        g.add_imm(rp, cg.SP, tmp_off)?;
-        zero_vec(g, t, vt.size == 16)?;
-        for k in 0u32..vt.lanes() {
-            let skip = g.a.new_label();
-            cg.ck(g.a.umov(mlane, rmk, vmask, k))?;
-            cg.ck(g.a.cbz(mw, rmk, skip))?;
-            g.ld(msz, false, rval, rp, 0)?;
-            g.add_imm(rp, rp, step)?;
-            cg.ck(g.a.ins_gpr(lane, t, k, rval))?;
-            cg.ck(g.a.bind(skip))?;
+        cg.ck(g.a.str_fp(inst.VecSize.Q, a, inst.Addr.Off(base, 0)))?;
+        for j in 0u32..vt.lanes() {
+            cg.ck(g.a.ldr(sz, cg.s15(), packed))?;
+            cg.ck(g.a.umov(lane, cg.s17(), m, j))?;
+            cg.ck(g.a.logic_reg(inst.Logic.And, cg.X, cg.s15(), cg.s15(), cg.s17(), inst.Shift.Lsl, 0u32))?;
+            cg.ck(g.a.ins_gpr(lane, rd, j, cg.s15()))?;
+            cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s17(), cg.s17(), 1u64))?;
+            cg.ck(g.a.add(cg.X, cg.s16(), cg.s16(), cg.s17()))?;
         }
     }
-    finish_res(g, res, t, vt)?;
-    g.tmp_reset(m);
-    return Result.Ok(());
+    return set_v(g, v, rd);
 }
 
 // ---- memory loads, stores, gather, scatter ----
 
-// Loads pointer and optional element length from a slice, array ptr, string, or raw elem ptr.
-fn prep_mem_base(g: &mut cg.Cg, o: cg.Opnd, need_len: bool, rptr: asm.Reg, rlen: asm.Reg) -> Result<(), cg.Fault> {
-    if o.kind == model.O_STR {
-        let (sym, so, len) = g.cx.str_ref(g.m, o.id)?;
-        cg.ck(g.a.addr_of_sym(rptr, sym, so))?;
-        if need_len { cg.ck(g.a.mov_imm(cg.X, rlen, len))?; }
-        return Result.Ok(());
-    }
-    if o.kind != model.O_VALUE { return Result.Err(cg.bad("memory operand missing value or string")); }
-    let ptr_tid = g.val_tid(o.id);
-    let (ep_ok, _, _) = vtypes.elem_ptr_operand(g.m, ptr_tid);
+fn vmem(g: &mut cg.Cg, s: cg.Opnd, want_len: bool) -> Result<(asm.Reg, Option<asm.Reg>), cg.Fault> {
+    if s.kind != model.O_VALUE { return Result.Err(cg.bad("vector memory operand")); }
+    let st = g.val_tid(s.id);
+    let (ep_ok, _, _) = vtypes.elem_ptr_operand(g.m, st);
     if ep_ok {
-        if need_len { return Result.Err(cg.bad("bounded slice or array required")); }
-        let gp = g.use_g(o)?;
-        if gp.num() != rptr.num() { cg.ck(g.a.mov(cg.X, rptr, gp))?; }
-        return Result.Ok(());
+        if want_len { return Result.Err(cg.bad("vector memory operand without a length")); }
+        let p = g.use_g(s)?;
+        return Result.Ok((p, Option.None));
     }
-    let (mo, _, _, _, _) = vtypes.mem_operand(g.m, ptr_tid);
-    if !mo { return Result.Err(cg.bad("invalid memory operand for SIMD load/store")); }
-    let inner = g.m.types.b_of(ptr_tid);
-    if g.m.types.tag_of(inner) == types.TK_SLICE {
-        let h = g.home(o.id);
-        g.ld(inst.MemSize.X, false, rptr, cg.SP, h)?;
-        if need_len { g.ld(inst.MemSize.X, false, rlen, cg.SP, h + 8)?; }
-        return Result.Ok(());
+    let (mo, _, _, _, _) = vtypes.mem_operand(g.m, st);
+    if !mo { return Result.Err(cg.bad("vector memory operand type")); }
+    let inner = g.m.types.b_of(st);
+    if g.m.types.tag_of(inner) == types.TK_ARRAY {
+        let (aok, _, _, alen) = abi.array(&g.cx.layouts, g.m, inner);
+        if !aok { return Result.Err(cg.bad("array operand missing layout")); }
+        let p = g.use_g(s)?;
+        let mut len: Option<asm.Reg> = Option.None;
+        if want_len {
+            let r = g.tmp_g()?;
+            cg.ck(g.a.mov_imm(cg.X, r, alen))?;
+            len = Option.Some(r);
+        }
+        return Result.Ok((p, len));
     }
-    let (aok, _, _, alen) = abi.array(&g.cx.layouts, g.m, inner);
-    if !aok { return Result.Err(cg.bad("array operand missing layout")); }
-    let gp = g.use_g(o)?;
-    if gp.num() != rptr.num() { cg.ck(g.a.mov(cg.X, rptr, gp))?; }
-    if need_len { cg.ck(g.a.mov_imm(cg.X, rlen, alen))?; }
-    return Result.Ok(());
+    let h = g.home(s.id);
+    let p = g.tmp_g()?;
+    g.ld(inst.MemSize.X, false, p, cg.SP, h)?;
+    let mut len: Option<asm.Reg> = Option.None;
+    if want_len {
+        let r = g.tmp_g()?;
+        g.ld(inst.MemSize.X, false, r, cg.SP, h + 8)?;
+        len = Option.Some(r);
+    }
+    return Result.Ok((p, len));
 }
 
-// Contiguous accesses rely on dominating bounds checks and only validate index alignment here.
-fn contig_lane_addr(g: &mut cg.Cg, aligned: bool, vt: abi.VTy, rptr: asm.Reg, idx_op: cg.Opnd, raddr: asm.Reg, site: u32) -> Result<(), cg.Fault> {
+fn need_len(opt: Option<asm.Reg>) -> Result<asm.Reg, cg.Fault> {
+    match opt {
+        Option.Some(r) => { return Result.Ok(r); }
+        Option.None => { return Result.Err(cg.bad("vector memory length")); }
+    }
+}
+
+fn lane_ptr(g: &mut cg.Cg, p: asm.Reg, idx_op: cg.Opnd, vt: abi.VTy, aligned: bool, site: u32) -> Result<asm.Reg, cg.Fault> {
     let n = vt.lanes() as u64;
     let shift = vt.lane as u32;
     match g.int_bits(idx_op) {
         Option.Some(k) => {
             if aligned && (k % n) != 0u64 {
-                let bounds = g.trap(cg.PK_BOUNDS, site);
-                cg.ck(g.a.b(bounds))?;
+                let l = g.trap(cg.PK_BOUNDS, site);
+                cg.ck(g.a.b(l))?;
             }
-            return g.add_imm(raddr, rptr, (k << (shift as u64)) as% i64);
+            let pa = g.tmp_g()?;
+            g.add_imm(pa, p, (k << (shift as u64)) as% i64)?;
+            return Result.Ok(pa);
         }
         Option.None => {}
     }
-    let ridx = g.use_g(idx_op)?;
+    let ri = g.use_g(idx_op)?;
     if aligned {
-        let bounds = g.trap(cg.PK_BOUNDS, site);
-        cg.ck(g.a.tst_imm(cg.X, ridx, n - 1u64))?;
-        cg.ck(g.a.b_cond(asm.Cond.Ne, bounds))?;
+        let l = g.trap(cg.PK_BOUNDS, site);
+        cg.ck(g.a.tst_imm(cg.X, ri, n - 1u64))?;
+        cg.ck(g.a.b_cond(asm.Cond.Ne, l))?;
     }
-    return cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, raddr, rptr, ridx, inst.Shift.Lsl, shift));
+    let pa = g.tmp_g()?;
+    cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, pa, p, ri, inst.Shift.Lsl, shift))?;
+    return Result.Ok(pa);
 }
 
-fn check_masked_lane(g: &mut cg.Cg, vmask: asm.VReg, mvt: abi.VTy, k: u32, ridx: asm.Reg, rlen: asm.Reg, rchk: asm.Reg, skip: asm.Label, bounds: asm.Label) -> Result<(), cg.Fault> {
-    let m = g.tmp_mark();
-    let rmk = g.tmp_g()?;
-    cg.ck(g.a.umov(lane_of(mvt), rmk, vmask, k))?;
-    cg.ck(g.a.cbz(lane_w(mvt.lane), rmk, skip))?;
-    // Carry flag catches `ridx + k` 64-bit unsigned wraparound before length comparison.
-    cg.ck(g.a.addsub_imm(inst.AddSub.Adds, cg.X, rchk, ridx, k as u64))?;
-    cg.ck(g.a.b_cond(asm.Cond.Hs, bounds))?;
-    cg.ck(g.a.cmp(cg.X, rchk, rlen))?;
-    cg.ck(g.a.b_cond(asm.Cond.Hs, bounds))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
+fn masked_lane(g: &mut cg.Cg, m: asm.VReg, vt: abi.VTy, k: u32, ri: asm.Reg, len: asm.Reg, skip: asm.Label, trap: asm.Label) -> Result<(), cg.Fault> {
+    cg.ck(g.a.umov(enc.Lane.B, cg.s15(), m, k * vt.lane_bytes()))?;
+    cg.ck(g.a.cbz(cg.W, cg.s15(), skip))?;
+    cg.ck(g.a.addsub_imm(inst.AddSub.Adds, cg.X, cg.s16(), ri, k as u64))?;
+    cg.ck(g.a.b_cond(asm.Cond.Hs, trap))?;
+    cg.ck(g.a.cmp(cg.X, cg.s16(), len))?;
+    return cg.ck(g.a.b_cond(asm.Cond.Hs, trap));
 }
 
 fn emit_load(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
     let is_masked = op == tk.IR_T_VEC_DOT_LOAD_MASKED;
-    if args.n != (if is_masked then 3u32 else 2u32) { return Result.Err(cg.bad("vector load arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    let a0 = g.arg(args, 0u32)?;
-    let a1 = g.arg(args, 1u32)?;
-    let m = g.tmp_mark();
-    let rptr = g.tmp_g()?;
-    let rlen = if is_masked then g.tmp_g()? else cg.ZR;
-    let raddr = g.tmp_g()?;
-    prep_mem_base(g, a0, is_masked, rptr, rlen)?;
-
+    if args.n != (if is_masked then 3u32 else 2u32) { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let vt = vec_ty(g.cx.ty(g.ins_ty(i)))?;
+    let s = g.arg(args, 0u32)?;
+    let index = g.arg(args, 1u32)?;
+    let site = g.site(i);
     if !is_masked {
-        let aligned = op == tk.IR_T_VEC_DOT_LOAD_ALIGNED;
-        contig_lane_addr(g, aligned, vt, rptr, a1, raddr, g.site(i))?;
-        let rd = reserve_dst(g, res)?;
-        g.ld_bytes(rd, vt.size, raddr, 0)?;
-        finish_res(g, res, rd, vt)?;
-        g.tmp_reset(m);
-        return Result.Ok(());
+        let (p, _) = vmem(g, s, false)?;
+        let pa = lane_ptr(g, p, index, vt, op == tk.IR_T_VEC_DOT_LOAD_ALIGNED, site)?;
+        let rd = g.dst_vec(v)?;
+        g.ld_bytes(rd, vt.size, pa, 0)?;
+        return set_v(g, v, rd);
     }
-
-    let ridx = g.use_g(a1)?;
-    let a2 = g.arg(args, 2u32)?;
-    let mvt = otype_vec(g, a2)?;
-    let vmask = g.use_vec(a2, mvt)?;
-    let bounds = g.trap(cg.PK_BOUNDS, g.site(i));
-    let rd = reserve_dst(g, res)?;
-    let t = non_alias1(g, rd, vmask)?;
-    zero_vec(g, t, vt.size == 16)?;
-    let rchk = g.tmp_g()?;
-    let rval = g.tmp_g()?;
-    cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, raddr, rptr, ridx, inst.Shift.Lsl, vt.lane as u32))?;
-    let w = vt.lane_bytes() as i64;
+    let mask = g.arg(args, 2u32)?;
+    let (p, len_opt) = vmem(g, s, true)?;
+    let len = need_len(len_opt)?;
+    let ri = g.use_g(index)?;
+    let (m, _) = use_v(g, mask)?;
+    let rd = g.tmp_f()?;
+    let trap = g.trap(cg.PK_BOUNDS, site);
+    let at = inst.Addr.Idx.{ base: p, index: cg.s16(), ext: inst.IdxExt.Lsl, scaled: true };
+    cg.ck(g.a.movi(enc.Arr.B16, rd, 0u8, NO_SHIFT))?;
     let msz = cg.mem_size(vt.lane);
     let lane = lane_of(vt);
     for k in 0u32..vt.lanes() {
         let skip = g.a.new_label();
-        check_masked_lane(g, vmask, mvt, k, ridx, rlen, rchk, skip, bounds)?;
-        g.ld(msz, false, rval, raddr, (k as i64) * w)?;
-        cg.ck(g.a.ins_gpr(lane, t, k, rval))?;
+        masked_lane(g, m, vt, k, ri, len, skip, trap)?;
+        cg.ck(g.a.ldr(msz, cg.s15(), at))?;
+        cg.ck(g.a.ins_gpr(lane, rd, k, cg.s15()))?;
         cg.ck(g.a.bind(skip))?;
     }
-    finish_res(g, res, t, vt)?;
-    g.tmp_reset(m);
-    return Result.Ok(());
+    return set_v(g, v, rd);
 }
 
 fn emit_store(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
     let is_masked = op == tk.IR_T_VEC_DOT_STORE_MASKED;
-    if args.n != (if is_masked then 4u32 else 3u32) { return Result.Err(cg.bad("vector store arity")); }
-    let a0 = g.arg(args, 0u32)?;
-    let a1 = g.arg(args, 1u32)?;
-    let a2 = g.arg(args, 2u32)?;
-    let vt = otype_vec(g, a2)?;
-    let m = g.tmp_mark();
-    let rptr = g.tmp_g()?;
-    let rlen = if is_masked then g.tmp_g()? else cg.ZR;
-    let raddr = g.tmp_g()?;
-    prep_mem_base(g, a0, is_masked, rptr, rlen)?;
-    let va = g.use_vec(a2, vt)?;
-
+    if args.n != (if is_masked then 4u32 else 3u32) { return Result.Err(cg.bad("missing operand")); }
+    let s = g.arg(args, 0u32)?;
+    let index = g.arg(args, 1u32)?;
+    let val = g.arg(args, 2u32)?;
+    let site = g.site(i);
     if !is_masked {
-        let aligned = op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM;
-        contig_lane_addr(g, aligned, vt, rptr, a1, raddr, g.site(i))?;
-        g.st_bytes(va, vt.size, raddr, 0)?;
-        g.tmp_reset(m);
-        return Result.Ok(());
+        let (p, _) = vmem(g, s, false)?;
+        let (x, vt) = use_v(g, val)?;
+        let pa = lane_ptr(g, p, index, vt, op != tk.IR_T_VEC_DOT_STORE, site)?;
+        return g.st_bytes(x, vt.size, pa, 0);
     }
-
-    let ridx = g.use_g(a1)?;
-    let a3 = g.arg(args, 3u32)?;
-    let mvt = otype_vec(g, a3)?;
-    let vmask = g.use_vec(a3, mvt)?;
-    let bounds = g.trap(cg.PK_BOUNDS, g.site(i));
-    let rchk = g.tmp_g()?;
-    let rmk = g.tmp_g()?;
-    let rval = g.tmp_g()?;
-    // Verify all active lanes before any store executes so a trapping store leaves memory untouched.
-    for k in 0u32..vt.lanes() {
-        let skip = g.a.new_label();
-        check_masked_lane(g, vmask, mvt, k, ridx, rlen, rchk, skip, bounds)?;
-        cg.ck(g.a.bind(skip))?;
-    }
-    cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, raddr, rptr, ridx, inst.Shift.Lsl, vt.lane as u32))?;
-    let w = vt.lane_bytes() as i64;
+    let mask = g.arg(args, 3u32)?;
+    let (p, len_opt) = vmem(g, s, true)?;
+    let len = need_len(len_opt)?;
+    let ri = g.use_g(index)?;
+    let (x, vt) = use_v(g, val)?;
+    let (m, _) = use_v(g, mask)?;
+    let trap = g.trap(cg.PK_BOUNDS, site);
+    let at = inst.Addr.Idx.{ base: p, index: cg.s16(), ext: inst.IdxExt.Lsl, scaled: true };
+    let n = vt.lanes();
+    let lbytes = vt.lane_bytes();
     let msz = cg.mem_size(vt.lane);
     let lane = lane_of(vt);
-    let mlane = lane_of(mvt);
-    let mw = lane_w(mvt.lane);
-    for k in 0u32..vt.lanes() {
+    for k in 0u32..n {
         let skip = g.a.new_label();
-        cg.ck(g.a.umov(mlane, rmk, vmask, k))?;
-        cg.ck(g.a.cbz(mw, rmk, skip))?;
-        cg.ck(g.a.umov(lane, rval, va, k))?;
-        g.st(msz, rval, raddr, (k as i64) * w)?;
+        masked_lane(g, m, vt, k, ri, len, skip, trap)?;
         cg.ck(g.a.bind(skip))?;
     }
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-fn check_index_vec_bounds(g: &mut cg.Cg, vidx: asm.VReg, idx_vt: abi.VTy, rlen: asm.Reg, bounds: asm.Label) -> Result<(), cg.Fault> {
-    let m = g.tmp_mark();
-    let rx = g.tmp_g()?;
-    for k in 0u32..idx_vt.lanes() {
-        ext_gpr(g, rx, vidx, k, idx_vt.lane, idx_vt.signed())?;
-        cg.ck(g.a.cmp(cg.X, rx, rlen))?;
-        cg.ck(g.a.b_cond(asm.Cond.Hs, bounds))?;
+    for k in 0u32..n {
+        let skip = g.a.new_label();
+        cg.ck(g.a.umov(enc.Lane.B, cg.s15(), m, k * lbytes))?;
+        cg.ck(g.a.cbz(cg.W, cg.s15(), skip))?;
+        cg.ck(g.a.addsub_imm(inst.AddSub.Add, cg.X, cg.s16(), ri, k as u64))?;
+        cg.ck(g.a.umov(lane, cg.s15(), x, k))?;
+        cg.ck(g.a.str(msz, cg.s15(), at))?;
+        cg.ck(g.a.bind(skip))?;
     }
-    g.tmp_reset(m);
     return Result.Ok(());
 }
 
 fn emit_gather(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 2u32 { return Result.Err(cg.bad("gather arity")); }
-    let res = g.ins_res(i);
-    let vt = vec_ty(g.vty(res))?;
-    let a0 = g.arg(args, 0u32)?;
-    let a1 = g.arg(args, 1u32)?;
-    let idx_vt = otype_vec(g, a1)?;
-    let m = g.tmp_mark();
-    let rptr = g.tmp_g()?;
-    let rlen = g.tmp_g()?;
-    prep_mem_base(g, a0, true, rptr, rlen)?;
-    let vidx = g.use_vec(a1, idx_vt)?;
-    let bounds = g.trap(cg.PK_BOUNDS, g.site(i));
-    let rd = reserve_dst(g, res)?;
-    let t = non_alias1(g, rd, vidx)?;
-    let ridx = g.tmp_g()?;
-    let raddr = g.tmp_g()?;
-    let rval = g.tmp_g()?;
+    if args.n != 2u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let vt = vec_ty(g.cx.ty(g.ins_ty(i)))?;
+    let s = g.arg(args, 0u32)?;
+    let index = g.arg(args, 1u32)?;
+    let site = g.site(i);
+    let (p, len_opt) = vmem(g, s, true)?;
+    let len = need_len(len_opt)?;
+    let (idx, it) = use_v(g, index)?;
+    let rd = g.tmp_f()?;
+    let trap = g.trap(cg.PK_BOUNDS, site);
+    let ilane = lane_of(it);
+    let vlane = lane_of(vt);
     let msz = cg.mem_size(vt.lane);
-    let lane = lane_of(vt);
-    for k in 0u32..vt.lanes() {
-        ext_gpr(g, ridx, vidx, k, idx_vt.lane, idx_vt.signed())?;
-        cg.ck(g.a.cmp(cg.X, ridx, rlen))?;
-        cg.ck(g.a.b_cond(asm.Cond.Hs, bounds))?;
-        cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, raddr, rptr, ridx, inst.Shift.Lsl, vt.lane as u32))?;
-        g.ld(msz, false, rval, raddr, 0)?;
-        cg.ck(g.a.ins_gpr(lane, t, k, rval))?;
+    let at = inst.Addr.Idx.{ base: p, index: cg.s15(), ext: inst.IdxExt.Lsl, scaled: true };
+    for j in 0u32..vt.lanes() {
+        cg.ck(g.a.umov(ilane, cg.s15(), idx, j))?;
+        cg.ck(g.a.cmp(cg.X, cg.s15(), len))?;
+        cg.ck(g.a.b_cond(asm.Cond.Hs, trap))?;
+        cg.ck(g.a.ldr(msz, cg.s16(), at))?;
+        cg.ck(g.a.ins_gpr(vlane, rd, j, cg.s16()))?;
     }
-    finish_res(g, res, t, vt)?;
-    g.tmp_reset(m);
-    return Result.Ok(());
+    return set_v(g, v, rd);
 }
 
 fn emit_scatter(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
-    if args.n != 3u32 { return Result.Err(cg.bad("scatter arity")); }
-    let a0 = g.arg(args, 0u32)?;
-    let a1 = g.arg(args, 1u32)?;
-    let a2 = g.arg(args, 2u32)?;
-    let idx_vt = otype_vec(g, a1)?;
-    let vt = otype_vec(g, a2)?;
-    let m = g.tmp_mark();
-    let rptr = g.tmp_g()?;
-    let rlen = g.tmp_g()?;
-    prep_mem_base(g, a0, true, rptr, rlen)?;
-    let vidx = g.use_vec(a1, idx_vt)?;
-    let va = g.use_vec(a2, vt)?;
-    let bounds = g.trap(cg.PK_BOUNDS, g.site(i));
-    // Verify every lane before committing any writes so trapped scatter leaves memory unchanged.
-    check_index_vec_bounds(g, vidx, idx_vt, rlen, bounds)?;
-    let ridx = g.tmp_g()?;
-    let raddr = g.tmp_g()?;
-    let rval = g.tmp_g()?;
+    if args.n != 3u32 { return Result.Err(cg.bad("missing operand")); }
+    let s = g.arg(args, 0u32)?;
+    let index = g.arg(args, 1u32)?;
+    let x_op = g.arg(args, 2u32)?;
+    let site = g.site(i);
+    let (p, len_opt) = vmem(g, s, true)?;
+    let len = need_len(len_opt)?;
+    let (idx, it) = use_v(g, index)?;
+    let (x, vt) = use_v(g, x_op)?;
+    let trap = g.trap(cg.PK_BOUNDS, site);
+    let ilane = lane_of(it);
+    let vlane = lane_of(vt);
     let msz = cg.mem_size(vt.lane);
-    let lane = lane_of(vt);
-    for k in 0u32..vt.lanes() {
-        ext_gpr(g, ridx, vidx, k, idx_vt.lane, idx_vt.signed())?;
-        cg.ck(g.a.umov(lane, rval, va, k))?;
-        cg.ck(g.a.addsub_reg(inst.AddSub.Add, cg.X, raddr, rptr, ridx, inst.Shift.Lsl, vt.lane as u32))?;
-        g.st(msz, rval, raddr, 0)?;
+    let at = inst.Addr.Idx.{ base: p, index: cg.s15(), ext: inst.IdxExt.Lsl, scaled: true };
+    for j in 0u32..vt.lanes() {
+        cg.ck(g.a.umov(ilane, cg.s15(), idx, j))?;
+        cg.ck(g.a.cmp(cg.X, cg.s15(), len))?;
+        cg.ck(g.a.b_cond(asm.Cond.Hs, trap))?;
     }
-    g.tmp_reset(m);
+    for j in 0u32..vt.lanes() {
+        cg.ck(g.a.umov(ilane, cg.s15(), idx, j))?;
+        cg.ck(g.a.umov(vlane, cg.s16(), x, j))?;
+        cg.ck(g.a.str(msz, cg.s16(), at))?;
+    }
     return Result.Ok(());
 }
 
 // ---- mask operations ----
 
-fn mask_rewiden_core(g: &mut cg.Cg, src_vt: abi.VTy, to: abi.VTy, va: asm.VReg, rd: asm.VReg) -> Result<(), cg.Fault> {
-    if src_vt.lane == to.lane { return g.vec_move(rd, va, to); }
-    let mut cur_lane = src_vt.lane;
-    let mut src = va;
-    if to.lane > src_vt.lane {
-        while cur_lane < to.lane {
-            cg.ck(g.a.vwiden(enc.Sign.Signed, half_arr(cur_lane), rd, src))?;
-            src = rd;
-            cur_lane = cur_lane + 1u8;
-        }
-        return Result.Ok(());
+fn mask_bits(g: &mut cg.Cg, i: u32, mask_op: cg.Opnd) -> Result<(), cg.Fault> {
+    let v = g.ins_res(i);
+    let (m, mt) = use_v(g, mask_op)?;
+    let n = mt.lanes();
+    let t = g.tmp_f()?;
+    let mut cur = m;
+    let mut lane = mt.lane;
+    while lane != abi.LANE_B {
+        lane = narrower(lane);
+        cg.ck(g.a.vnarrow(enc.Narrow.Xtn, half_arr(lane), t, cur))?;
+        cur = t;
     }
-    while cur_lane > to.lane {
-        let next_lane = cur_lane - 1u8;
-        cg.ck(g.a.vnarrow(enc.Narrow.Xtn, half_arr(next_lane), rd, src))?;
-        src = rd;
-        cur_lane = next_lane;
+    let rd = g.def_g(v)?;
+    cg.ck(g.a.umov(enc.Lane.D, rd, cur, 0u32))?;
+    if n >= 8u32 {
+        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rd, rd, BIT_ONES))?;
+    } else {
+        cg.ck(g.a.mov_imm(cg.X, cg.s15(), BIT_ONES & ((1u64 << ((8u32 * n) as u64)) - 1u64)))?;
+        cg.ck(g.a.logic_reg(inst.Logic.And, cg.X, rd, rd, cg.s15(), inst.Shift.Lsl, 0u32))?;
+    }
+    cg.ck(g.a.mov_imm(cg.X, cg.s16(), BIT_GATHER))?;
+    cg.ck(g.a.mul(cg.X, rd, rd, cg.s16()))?;
+    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rd, rd, 56u32))?;
+    if n == 16u32 {
+        cg.ck(g.a.umov(enc.Lane.D, cg.s15(), cur, 1u32))?;
+        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, cg.s15(), cg.s15(), BIT_ONES))?;
+        cg.ck(g.a.mul(cg.X, cg.s15(), cg.s15(), cg.s16()))?;
+        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, cg.s15(), cg.s15(), 56u32))?;
+        cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, rd, rd, cg.s15(), inst.Shift.Lsl, 8u32))?;
     }
     return Result.Ok(());
 }
 
 fn emit_mask_op(g: &mut cg.Cg, op: u16, i: u32) -> Result<(), cg.Fault> {
-    let args = g.args(i);
-    let res = g.ins_res(i);
-    if op == tk.IR_T_MASK_DOT_ALL || op == tk.IR_T_MASK_DOT_NONE {
-        if args.n != 0u32 { return Result.Err(cg.bad("mask.all/none arity")); }
-        let vt = vec_ty(g.vty(res))?;
-        let rd = g.dst_vec(res)?;
-        if op == tk.IR_T_MASK_DOT_ALL { ones_vec(g, rd, vt.size == 16)?; } else { zero_vec(g, rd, vt.size == 16)?; }
-        return finish_res(g, res, rd, vt);
-    }
-    if op == tk.IR_T_MASK_DOT_NOT {
-        if args.n != 1u32 { return Result.Err(cg.bad("mask.not arity")); }
-        let vt = vec_ty(g.vty(res))?;
-        let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-        let rd = g.dst_vec(res)?;
-        cg.ck(g.a.vint_un(enc.VIntUn.Not, byte_arr(vt), rd, va))?;
-        return finish_res(g, res, rd, vt);
-    }
+    if op == tk.IR_T_MASK_DOT_NOT { return emit_unary(g, op, i); }
     if op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR {
-        if args.n != 2u32 { return Result.Err(cg.bad("mask binary arity")); }
-        let vt = vec_ty(g.vty(res))?;
-        let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
-        let vb = g.use_vec(g.arg(args, 1u32)?, vt)?;
-        let rd = g.dst_vec(res)?;
-        let vl = if op == tk.IR_T_MASK_DOT_AND then enc.VLogic.And
-            else if op == tk.IR_T_MASK_DOT_OR then enc.VLogic.Orr
-            else enc.VLogic.Eor;
-        cg.ck(g.a.vlogic(vl, byte_arr(vt), rd, va, vb))?;
-        return finish_res(g, res, rd, vt);
+        return emit_binary(g, op, i);
     }
+    if op == tk.IR_T_MASK_DOT_TO_VEC { return emit_bitcast(g, i); }
+    let args = g.args(i);
+    let v = g.ins_res(i);
     if op == tk.IR_T_MASK_DOT_SELECT {
-        if args.n != 3u32 { return Result.Err(cg.bad("mask.select arity")); }
-        let vt = vec_ty(g.vty(res))?;
+        if args.n != 3u32 { return Result.Err(cg.bad("missing operand")); }
         let a0 = g.arg(args, 0u32)?;
-        let mvt = otype_vec(g, a0)?;
-        let vm = g.use_vec(a0, mvt)?;
-        let va = g.use_vec(g.arg(args, 1u32)?, vt)?;
-        let vb = g.use_vec(g.arg(args, 2u32)?, vt)?;
-        let rd = reserve_dst(g, res)?;
-        let t = non_alias2(g, rd, va, vb)?;
-        g.vec_move(t, vm, mvt)?;
-        cg.ck(g.a.vlogic(enc.VLogic.Bsl, byte_arr(vt), t, va, vb))?;
-        return finish_res(g, res, t, vt);
+        let a1 = g.arg(args, 1u32)?;
+        let a2 = g.arg(args, 2u32)?;
+        let (m, _) = use_v(g, a0)?;
+        let (a, _) = use_v(g, a1)?;
+        let (c, _) = use_v(g, a2)?;
+        let rd = g.dst_vec(v)?;
+        cg.ck(g.a.vmov(enc.Arr.B16, rd, m))?;
+        cg.ck(g.a.vlogic(enc.VLogic.Bsl, enc.Arr.B16, rd, a, c))?;
+        return set_v(g, v, rd);
     }
-    if op == tk.IR_T_MASK_DOT_TO_VEC {
-        if args.n != 1u32 { return Result.Err(cg.bad("mask.to_vec arity")); }
-        let to = vec_ty(g.vty(res))?;
+    if op == tk.IR_T_MASK_DOT_TO_BITS {
+        if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
         let a0 = g.arg(args, 0u32)?;
-        let mvt = otype_vec(g, a0)?;
-        let va = g.use_vec(a0, mvt)?;
-        let rd = g.dst_vec(res)?;
-        g.vec_move(rd, va, to)?;
-        return finish_res(g, res, rd, to);
-    }
-    if op == tk.IR_T_MASK_DOT_REWIDEN {
-        if args.n != 1u32 { return Result.Err(cg.bad("mask.rewiden arity")); }
-        let to = vec_ty(g.vty(res))?;
-        let a0 = g.arg(args, 0u32)?;
-        let src_vt = otype_vec(g, a0)?;
-        let va = g.use_vec(a0, src_vt)?;
-        let rd = g.dst_vec(res)?;
-        mask_rewiden_core(g, src_vt, to, va, rd)?;
-        return finish_res(g, res, rd, to);
+        return mask_bits(g, i, a0);
     }
     if op == tk.IR_T_MASK_DOT_FIRST_N {
-        if args.n != 1u32 { return Result.Err(cg.bad("mask.first_n arity")); }
-        let vt = vec_ty(g.vty(res))?;
+        if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
+        let mt = vec_ty(g.cx.ty(g.ins_ty(i)))?;
+        let n = mt.lanes();
         let a0 = g.arg(args, 0u32)?;
-        let n = vt.lanes();
-        let w = vt.lane_bytes();
-        let rd = reserve_dst(g, res)?;
-        match g.int_const(a0) {
-            Option.Some(ic) => {
-                let cnt: u64 = if ic.hi != 0u64 then n as u64 else ic.lo;
-                let mut bytes_arr: [u8; 16] = [0u8; 16];
-                for j in 0u32..n {
-                    if (j as u64) < cnt {
-                        for c in 0u32..w { bytes_arr[(j * w + c) as usize] = 0xffu8; }
-                    }
-                }
-                let mut lo: u64 = 0;
-                let mut hi: u64 = 0;
-                for b in 0u32..8u32 {
-                    lo = lo | ((bytes_arr[b as usize] as u64) << ((b * 8u32) as u64));
-                    hi = hi | ((bytes_arr[(b + 8u32) as usize] as u64) << ((b * 8u32) as u64));
-                }
-                mat_u128(g, rd, lo, hi, vt.size == 16)?;
-                return finish_res(g, res, rd, vt);
-            }
-            Option.None => {}
-        }
         let rk = g.use_g(a0)?;
-        let mut lo: u64 = 0;
-        let mut hi: u64 = 0;
-        for j in 0u32..n {
-            let bit_pos = (j * w) * 8u32;
-            let val = j as u64;
-            if bit_pos < 64u32 {
-                lo = lo | (val << (bit_pos as u64));
-            } else {
-                hi = hi | (val << ((bit_pos - 64u32) as u64));
-            }
+        let iota = g.tmp_f()?;
+        let count = g.tmp_f()?;
+        let rd = g.tmp_f()?;
+        let w = mt.lane_bytes();
+        let per = 8u32 / w;
+        let mut lo: u64 = 0u64;
+        let mut hi: u64 = 0u64;
+        for j in 0u32..per {
+            lo = lo | ((j as u64) << ((8u32 * w * j) as u64));
+            hi = hi | (((per + j) as u64) << ((8u32 * w * j) as u64));
         }
-        let m = g.tmp_mark();
-        let vi = g.tmp_f()?;
-        let rlim = g.tmp_g()?;
-        let rc = g.tmp_g()?;
-        let vc = g.tmp_f()?;
-        mat_u128(g, vi, lo, hi, vt.size == 16)?;
-        cg.ck(g.a.mov_imm(cg.X, rlim, n as u64))?;
-        cg.ck(g.a.cmp(cg.X, rk, rlim))?;
-        cg.ck(g.a.csel(cg.X, rc, rk, rlim, asm.Cond.Lo))?;
-        cg.ck(g.a.dup_gpr(arr_of(vt), vc, rc))?;
-        cg.ck(g.a.vbin(enc.VBin.Cmhi, arr_of(vt), rd, vc, vi))?;
-        g.tmp_reset(m);
-        return finish_res(g, res, rd, vt);
+        mat_v(g, iota, lo, mt.size == 16, hi)?;
+        cg.ck(g.a.mov_imm(cg.X, cg.s15(), n as u64))?;
+        cg.ck(g.a.cmp(cg.X, rk, cg.s15()))?;
+        cg.ck(g.a.csel(cg.X, cg.s15(), rk, cg.s15(), asm.Cond.Lo))?;
+        cg.ck(g.a.dup_gpr(arr_of(mt), count, cg.s15()))?;
+        cg.ck(g.a.vbin(enc.VBin.Cmhi, arr_of(mt), rd, count, iota))?;
+        return set_v(g, v, rd);
     }
-
-    // `mask.to_bits`: narrow mask lanes to bytes, weight each lane with 1<<j, sum into u8/u16.
-    if args.n != 1u32 { return Result.Err(cg.bad("mask.to_bits arity")); }
-    let a0 = g.arg(args, 0u32)?;
-    let src_vt = otype_vec(g, a0)?;
-    let va = g.use_vec(a0, src_vt)?;
-    let rd = g.def_g(res)?;
-    let n = src_vt.lanes();
-    let m = g.tmp_mark();
-    let tb = g.tmp_f()?;
-    let tw = g.tmp_f()?;
-    let rw = g.tmp_g()?;
-    let byte_mvt = abi.VTy.{ size: (if n == 16u32 then 16u8 else if n >= 8u32 then 8u8 else n as% u8), lane: abi.LANE_B, kind: abi.LaneKind.Mask };
-    mask_rewiden_core(g, src_vt, byte_mvt, va, tb)?;
-    if n == 16u32 {
-        cg.ck(g.a.mov_imm(cg.X, rw, BIT_WEIGHTS_64))?;
-        cg.ck(g.a.dup_gpr(enc.Arr.D2, tw, rw))?;
-        cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B16, tb, tb, tw))?;
-        cg.ck(g.a.vbin(enc.VBin.Addp, enc.Arr.B16, tb, tb, tb))?;
-        cg.ck(g.a.vbin(enc.VBin.Addp, enc.Arr.B16, tb, tb, tb))?;
-        cg.ck(g.a.vbin(enc.VBin.Addp, enc.Arr.B16, tb, tb, tb))?;
-        cg.ck(g.a.umov(enc.Lane.H, rd, tb, 0u32))?;
-    } else {
-        let wmask: u64 = if n == 8u32 then 0xffff_ffff_ffff_ffffu64 else (1u64 << ((n * 8u32) as u64)) - 1u64;
-        cg.ck(g.a.mov_imm(cg.X, rw, BIT_WEIGHTS_64 & wmask))?;
-        cg.ck(g.a.fmov_from_gpr(asm.Fp.D, tw, rw))?;
-        cg.ck(g.a.vlogic(enc.VLogic.And, enc.Arr.B8, tb, tb, tw))?;
-        cg.ck(g.a.vacross(enc.Across.Addv, enc.Arr.B8, tb, tb))?;
-        cg.ck(g.a.umov(enc.Lane.B, rd, tb, 0u32))?;
+    if op == tk.IR_T_MASK_DOT_REWIDEN {
+        if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
+        let to = vec_ty(g.cx.ty(g.ins_ty(i)))?;
+        let a0 = g.arg(args, 0u32)?;
+        let (m, src_vt) = use_v(g, a0)?;
+        let rd = g.tmp_f()?;
+        resize(g, true, src_vt.lane, to.lane, rd, m)?;
+        return set_v(g, v, rd);
     }
-    g.tmp_reset(m);
-    return Result.Ok(());
+    if op == tk.IR_T_MASK_DOT_ALL || op == tk.IR_T_MASK_DOT_NONE {
+        let _ = vec_ty(g.cx.ty(g.ins_ty(i)))?;
+        let rd = g.tmp_f()?;
+        let byte_val: u8 = if op == tk.IR_T_MASK_DOT_ALL then 0xffu8 else 0u8;
+        cg.ck(g.a.movi(enc.Arr.B16, rd, byte_val, NO_SHIFT))?;
+        return set_v(g, v, rd);
+    }
+    return Result.Err(cg.bad("mask op"));
 }
 
 // ---- vector casts (`vec.cast*`) ----
 
-fn int_mask(bits: u8) -> u64 {
-    if bits >= 64u8 { return 0xffff_ffff_ffff_ffffu64; }
-    return (1u64 << (bits as u64)) - 1u64;
-}
-
-fn int_max_signed(bits: u8) -> u64 {
-    return (1u64 << ((bits - 1u8) as u64)) - 1u64;
-}
-
-fn int_min_signed(bits: u8) -> u64 {
-    return 0u64 -% (1u64 << ((bits - 1u8) as u64));
-}
-
-// Normalizes or checks range for `src -> dst` integer scalar conversion in `rx`.
-fn cast_lane_int_to_int(g: &mut cg.Cg, kind: u8, sbits: u8, ssigned: bool, dbits: u8, dsigned: bool, rx: asm.Reg, fail: asm.Label) -> Result<(), cg.Fault> {
-    if kind == vtypes.C_WRAP || kind == vtypes.C_EXACT {
-        if dbits < 64u8 {
-            if dsigned {
-                let ext = if dbits == 8u8 then inst.Ext.B else if dbits == 16u8 then inst.Ext.H else inst.Ext.W;
-                cg.ck(g.a.sxt(cg.X, rx, rx, ext))?;
-            } else {
-                cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rx, rx, int_mask(dbits)))?;
-            }
+fn int_sat(g: &mut cg.Cg, src_vt: abi.VTy, to: abi.VTy, rd: asm.VReg, a: asm.VReg) -> Result<(), cg.Fault> {
+    let fs = src_vt.signed();
+    let ts = to.signed();
+    let fb = src_vt.lane;
+    let tb = to.lane;
+    if tb > fb {
+        if fs && !ts {
+            cg.ck(g.a.vcmp_zero(enc.CmpZ.Lt, arr_of(src_vt), rd, a))?;
+            cg.ck(g.a.vlogic(enc.VLogic.Bic, enc.Arr.B16, rd, a, rd))?;
+            return resize(g, false, src_vt.lane, to.lane, rd, rd);
+        }
+        return resize(g, fs, src_vt.lane, to.lane, rd, a);
+    }
+    if tb < fb {
+        let op0 = if fs && ts then enc.Narrow.Sqxtn
+            else if fs && !ts then enc.Narrow.Sqxtun
+            else enc.Narrow.Uqxtn;
+        let op1 = if fs && ts then enc.Narrow.Sqxtn else enc.Narrow.Uqxtn;
+        narrow(g, op0, op1, src_vt.lane, to.lane, rd, a)?;
+        if !fs && ts {
+            clamp_smax(g, arr_of(to), rd)?;
         }
         return Result.Ok(());
     }
-    let m = g.tmp_mark();
-    let rlim = g.tmp_g()?;
-    if kind == vtypes.C_SAT {
-        if dsigned {
-            if ssigned {
-                if dbits < sbits {
-                    let smin = int_min_signed(dbits);
-                    let smax = int_max_signed(dbits);
-                    cg.ck(g.a.mov_imm(cg.X, rlim, smax))?;
-                    cg.ck(g.a.cmp(cg.X, rx, rlim))?;
-                    cg.ck(g.a.csel(cg.X, rx, rx, rlim, asm.Cond.Lt))?;
-                    cg.ck(g.a.mov_imm(cg.X, rlim, smin))?;
-                    cg.ck(g.a.cmp(cg.X, rx, rlim))?;
-                    cg.ck(g.a.csel(cg.X, rx, rx, rlim, asm.Cond.Gt))?;
-                }
-            } else if dbits <= sbits {
-                let smax = int_max_signed(dbits);
-                cg.ck(g.a.mov_imm(cg.X, rlim, smax))?;
-                cg.ck(g.a.cmp(cg.X, rx, rlim))?;
-                cg.ck(g.a.csel(cg.X, rx, rx, rlim, asm.Cond.Lo))?;
-            }
-        } else {
-            if ssigned {
-                cg.ck(g.a.cmp_imm(cg.X, rx, 0u64))?;
-                cg.ck(g.a.csel(cg.X, rx, cg.ZR, rx, asm.Cond.Lt))?;
-            }
-            if dbits < sbits {
-                let umax = int_mask(dbits);
-                cg.ck(g.a.mov_imm(cg.X, rlim, umax))?;
-                cg.ck(g.a.cmp(cg.X, rx, rlim))?;
-                cg.ck(g.a.csel(cg.X, rx, rx, rlim, asm.Cond.Lo))?;
-            }
-        }
-        g.tmp_reset(m);
-        return Result.Ok(());
+    if fs && !ts {
+        cg.ck(g.a.vcmp_zero(enc.CmpZ.Lt, arr_of(src_vt), rd, a))?;
+        return cg.ck(g.a.vlogic(enc.VLogic.Bic, enc.Arr.B16, rd, a, rd));
     }
-    // `C_TRY`: verify value lies in destination range before truncating.
-    if dsigned {
-        if ssigned {
-            if dbits < sbits {
-                let ext = if dbits == 8u8 then inst.Ext.B else if dbits == 16u8 then inst.Ext.H else inst.Ext.W;
-                cg.ck(g.a.sxt(cg.X, rlim, rx, ext))?;
-                cg.ck(g.a.cmp(cg.X, rlim, rx))?;
-                cg.ck(g.a.b_cond(asm.Cond.Ne, fail))?;
-            }
-        } else if dbits <= sbits {
-            cg.ck(g.a.mov_imm(cg.X, rlim, int_max_signed(dbits)))?;
-            cg.ck(g.a.cmp(cg.X, rx, rlim))?;
-            cg.ck(g.a.b_cond(asm.Cond.Hi, fail))?;
-        }
-    } else {
-        if ssigned {
-            cg.ck(g.a.cmp_imm(cg.X, rx, 0u64))?;
-            cg.ck(g.a.b_cond(asm.Cond.Lt, fail))?;
-        }
-        if dbits < sbits {
-            cg.ck(g.a.mov_imm(cg.X, rlim, int_mask(dbits)))?;
-            cg.ck(g.a.cmp(cg.X, rx, rlim))?;
-            cg.ck(g.a.b_cond(asm.Cond.Hi, fail))?;
-        }
+    if !fs && ts {
+        cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+        return clamp_smax(g, arr_of(to), rd);
     }
-    g.tmp_reset(m);
-    return Result.Ok(());
+    return cg.ck(g.a.vmov(enc.Arr.B16, rd, a));
 }
 
-// Converts `bf16` in `rb[15:0]` to quieted `f32` in `vd.s`.
-fn bf16_gpr_to_f32(g: &mut cg.Cg, rb: asm.Reg, vd: asm.VReg) -> Result<(), cg.Fault> {
-    let m = g.tmp_mark();
-    let rc = g.tmp_g()?;
-    let rnan = g.tmp_g()?;
-    let rq = g.tmp_g()?;
-    cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, rc, rb, 0x7fffu64))?;
-    cg.ck(g.a.mov_imm(cg.W, rnan, 0x7f80u64))?;
-    cg.ck(g.a.cmp(cg.W, rc, rnan))?;
-    cg.ck(g.a.logic_imm(inst.Logic.Orr, cg.W, rq, rb, 0x0040u64))?;
-    cg.ck(g.a.csel(cg.W, rc, rq, rb, asm.Cond.Hi))?;
-    cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.W, rc, rc, 16u32))?;
-    cg.ck(g.a.fmov_from_gpr(asm.Fp.S, vd, rc))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-// Rounds `f32` in `vn.s` to `bf16` in `rd[15:0]` (`C_TRY` branches to `fail` on precision loss).
-fn f32_to_bf16_gpr(g: &mut cg.Cg, vn: asm.VReg, rd: asm.Reg, is_try: bool, fail: asm.Label) -> Result<(), cg.Fault> {
-    let m = g.tmp_mark();
-    let ru = g.tmp_g()?;
-    let rt = g.tmp_g()?;
-    let rnan = g.tmp_g()?;
-    cg.ck(g.a.fmov_to_gpr(asm.Fp.S, ru, vn))?;
-    cg.ck(g.a.mov_imm(cg.W, rt, 0x7fff_ffffu64))?;
-    cg.ck(g.a.logic_reg(inst.Logic.And, cg.W, rt, ru, rt, inst.Shift.Lsl, 0u32))?;
-    cg.ck(g.a.mov_imm(cg.W, rnan, 0x7f80_0000u64))?;
-    cg.ck(g.a.cmp(cg.W, rt, rnan))?;
-    let is_nan = g.a.new_label();
-    let done = g.a.new_label();
-    cg.ck(g.a.b_cond(asm.Cond.Hi, is_nan))?;
-    if is_try {
-        cg.ck(g.a.tst_imm(cg.W, ru, 0xffffu64))?;
-        cg.ck(g.a.b_cond(asm.Cond.Ne, fail))?;
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, rd, ru, 16u32))?;
-    } else {
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, rt, ru, 16u32))?;
-        cg.ck(g.a.logic_imm(inst.Logic.And, cg.W, rt, rt, 1u64))?;
-        g.add_imm(rt, rt, 0x7fffi64)?;
-        cg.ck(g.a.add(cg.W, rt, ru, rt))?;
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, rd, rt, 16u32))?;
-    }
-    cg.ck(g.a.b(done))?;
-    cg.ck(g.a.bind(is_nan))?;
-    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.W, rd, ru, 16u32))?;
-    cg.ck(g.a.logic_imm(inst.Logic.Orr, cg.W, rd, rd, 0x0040u64))?;
-    cg.ck(g.a.bind(done))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-// Rounds 64-bit `f64` in `vn.d` to `bf16` in `rd[15:0]` (`C_TRY` fails if non-NaN changes).
-fn f64_to_bf16_gpr(g: &mut cg.Cg, vn: asm.VReg, rd: asm.Reg, is_try: bool, fail: asm.Label) -> Result<(), cg.Fault> {
-    let m = g.tmp_mark();
-    let rb = g.tmp_g()?;
-    let rsgn = g.tmp_g()?;
-    let rexp = g.tmp_g()?;
-    let rman = g.tmp_g()?;
-    let rt = g.tmp_g()?;
-    let rbias = g.tmp_g()?;
-    cg.ck(g.a.fmov_to_gpr(asm.Fp.D, rb, vn))?;
-    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rsgn, rb, 63u32))?;
-    cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.X, rsgn, rsgn, 15u32))?;
-    cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rexp, rb, 52u32))?;
-    cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rexp, rexp, 0x7ffu64))?;
-    cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rman, rb, 0x000f_ffff_ffff_ffffu64))?;
-
-    let special = g.a.new_label();
-    let underflow = g.a.new_label();
-    let ovf = g.a.new_label();
-    let inf_lbl = g.a.new_label();
-    let subnorm = g.a.new_label();
-    let done = g.a.new_label();
-
-    cg.ck(g.a.cmp_imm(cg.X, rexp, 0x7ffu64))?;
-    cg.ck(g.a.b_cond(asm.Cond.Eq, special))?;
-    cg.ck(g.a.cmp_imm(cg.X, rexp, 897u64))?;
-    cg.ck(g.a.b_cond(asm.Cond.Lo, underflow))?;
-    cg.ck(g.a.cmp_imm(cg.X, rexp, 1150u64))?;
-    cg.ck(g.a.b_cond(asm.Cond.Hi, ovf))?;
-
-    // Normal range: `be = rexp - 896` in `1..=254`. Keep top 7 of 52 mantissa bits (`>> 45`).
-    if is_try {
-        cg.ck(g.a.mov_imm(cg.X, rt, 0x0000_1fff_ffff_ffffu64))?;
-        cg.ck(g.a.logic_reg(inst.Logic.And, cg.X, rt, rman, rt, inst.Shift.Lsl, 0u32))?;
-        cg.ck(g.a.cbnz(cg.X, rt, fail))?;
-        cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, rexp, rexp, 896u64))?;
-        cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.W, rexp, rexp, 7u32))?;
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rt, rman, 45u32))?;
-        cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rsgn, rexp, inst.Shift.Lsl, 0u32))?;
-        cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rd, rt, inst.Shift.Lsl, 0u32))?;
-        cg.ck(g.a.b(done))?;
-    } else {
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rt, rman, 45u32))?;
-        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rt, rt, 1u64))?;
-        cg.ck(g.a.mov_imm(cg.X, rbias, 0x0000_0fff_ffff_ffffu64))?;
-        cg.ck(g.a.add(cg.X, rbias, rbias, rt))?;
-        cg.ck(g.a.add(cg.X, rman, rman, rbias))?;
-        cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, rexp, rexp, 896u64))?;
-        cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.X, rexp, rexp, 52u32))?;
-        cg.ck(g.a.add(cg.X, rt, rexp, rman))?;
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rt, rt, 45u32))?;
-        cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rsgn, rt, inst.Shift.Lsl, 0u32))?;
-        cg.ck(g.a.b(done))?;
-    }
-
-    cg.ck(g.a.bind(special))?;
-    cg.ck(g.a.cbz(cg.X, rman, inf_lbl))?;
-    cg.ck(g.a.mov_imm(cg.W, rt, 0x7fc0u64))?;
-    cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rsgn, rt, inst.Shift.Lsl, 0u32))?;
-    cg.ck(g.a.b(done))?;
-
-    cg.ck(g.a.bind(ovf))?;
-    if is_try { cg.ck(g.a.b(fail))?; }
-    cg.ck(g.a.bind(inf_lbl))?;
-    cg.ck(g.a.mov_imm(cg.W, rt, 0x7f80u64))?;
-    cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rsgn, rt, inst.Shift.Lsl, 0u32))?;
-    cg.ck(g.a.b(done))?;
-
-    cg.ck(g.a.bind(underflow))?;
-    let is_zero = g.a.new_label();
-    cg.ck(g.a.add(cg.X, rt, rexp, rman))?;
-    cg.ck(g.a.cbz(cg.X, rt, is_zero))?;
-    if is_try {
-        cg.ck(g.a.cmp_imm(cg.X, rexp, 890u64))?;
-        cg.ck(g.a.b_cond(asm.Cond.Lo, fail))?;
-        cg.ck(g.a.b(subnorm))?;
-    }
-    cg.ck(g.a.cmp_imm(cg.X, rexp, 889u64))?;
-    cg.ck(g.a.b_cond(asm.Cond.Hs, subnorm))?;
-    cg.ck(g.a.bind(is_zero))?;
-    cg.ck(g.a.mov(cg.W, rd, rsgn))?;
-    cg.ck(g.a.b(done))?;
-
-    cg.ck(g.a.bind(subnorm))?;
-    // `sh = 897 - rexp + 45 = 942 - rexp` (`46..=53`); sticky in discarded bits if RNE.
-    let rs = g.tmp_g()?;
-    let rm1 = g.tmp_g()?;
-    let rsig = g.tmp_g()?;
-    cg.ck(g.a.mov_imm(cg.X, rsig, 0x0010_0000_0000_0000u64))?;
-    cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, rman, rman, rsig, inst.Shift.Lsl, 0u32))?;
-    cg.ck(g.a.mov_imm(cg.X, rs, 942u64))?;
-    cg.ck(g.a.sub(cg.X, rs, rs, rexp))?;
-    cg.ck(g.a.mov_imm(cg.X, rsig, 1u64))?;
-    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.X, rt, rsig, rs))?;
-    cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, rm1, rt, 1u64))?;
-    cg.ck(g.a.logic_reg(inst.Logic.And, cg.X, rt, rman, rm1, inst.Shift.Lsl, 0u32))?;
-    if is_try {
-        cg.ck(g.a.cbnz(cg.X, rt, fail))?;
-        cg.ck(g.a.shift_reg(inst.Shift.Lsr, cg.X, rman, rman, rs))?;
-        cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rsgn, rman, inst.Shift.Lsl, 0u32))?;
-    } else {
-        let rhalf = g.tmp_g()?;
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rhalf, rm1, 1u32))?;
-        cg.ck(g.a.shift_reg(inst.Shift.Lsr, cg.X, rman, rman, rs))?;
-        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rs, rman, 1u64))?;
-        cg.ck(g.a.add(cg.X, rhalf, rhalf, rs))?;
-        cg.ck(g.a.add(cg.X, rt, rt, rhalf))?;
-        let rls = g.tmp_g()?;
-        cg.ck(g.a.addsub_imm(inst.AddSub.Add, cg.X, rls, rm1, 1u64))?;
-        cg.ck(g.a.cmp(cg.X, rt, rls))?;
-        cg.ck(g.a.cset(cg.X, rt, asm.Cond.Hs))?;
-        cg.ck(g.a.add(cg.X, rman, rman, rt))?;
-        cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rsgn, rman, inst.Shift.Lsl, 0u32))?;
-    }
-    cg.ck(g.a.bind(done))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-// Rounds 64-bit integer in `rx` (`signed`) to `bf16` in `rd[15:0]`.
-fn int64_to_bf16_gpr(g: &mut cg.Cg, rx: asm.Reg, signed: bool, rd: asm.Reg, is_try: bool, fail: asm.Label) -> Result<(), cg.Fault> {
-    let m = g.tmp_mark();
-    let rmag = g.tmp_g()?;
-    let rsgn = g.tmp_g()?;
-    let rlz = g.tmp_g()?;
-    let rsig = g.tmp_g()?;
-    let rt = g.tmp_g()?;
-    let zero_lbl = g.a.new_label();
-    let done = g.a.new_label();
-    cg.ck(g.a.cbz(cg.X, rx, zero_lbl))?;
-    if signed {
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rsgn, rx, 63u32))?;
-        cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.X, rsgn, rsgn, 15u32))?;
-        cg.ck(g.a.neg(cg.X, rt, rx))?;
-        cg.ck(g.a.cmp_imm(cg.X, rx, 0u64))?;
-        cg.ck(g.a.csel(cg.X, rmag, rt, rx, asm.Cond.Lt))?;
-    } else {
-        cg.ck(g.a.mov_imm(cg.W, rsgn, 0u64))?;
-        cg.ck(g.a.mov(cg.X, rmag, rx))?;
-    }
-    cg.ck(g.a.clz(cg.X, rlz, rmag))?;
-    cg.ck(g.a.shift_reg(inst.Shift.Lsl, cg.X, rsig, rmag, rlz))?;
-    if is_try {
-        cg.ck(g.a.mov_imm(cg.X, rt, 0x00ff_ffff_ffff_ffffu64))?;
-        cg.ck(g.a.logic_reg(inst.Logic.And, cg.X, rt, rsig, rt, inst.Shift.Lsl, 0u32))?;
-        cg.ck(g.a.cbnz(cg.X, rt, fail))?;
-    }
-    // `eb = (63 - lz) + 127 = 190 - lz`.
-    let reb = g.tmp_g()?;
-    cg.ck(g.a.mov_imm(cg.X, reb, 190u64))?;
-    cg.ck(g.a.sub(cg.X, reb, reb, rlz))?;
-    cg.ck(g.a.shift_imm(inst.Shift.Lsl, cg.X, reb, reb, 7u32))?;
-    cg.ck(g.a.addsub_imm(inst.AddSub.Sub, cg.X, reb, reb, 128u64))?;
-    if !is_try {
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rt, rsig, 56u32))?;
-        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rt, rt, 1u64))?;
-        let rbias = g.tmp_g()?;
-        cg.ck(g.a.mov_imm(cg.X, rbias, 0x007f_ffff_ffff_ffffu64))?;
-        cg.ck(g.a.add(cg.X, rbias, rbias, rt))?;
-        cg.ck(g.a.logic_imm(inst.Logic.And, cg.X, rmag, rsig, 0x00ff_ffff_ffff_ffffu64))?;
-        cg.ck(g.a.cmp(cg.X, rmag, rbias))?;
-        cg.ck(g.a.cset(cg.X, rt, asm.Cond.Hi))?;
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rsig, rsig, 56u32))?;
-        cg.ck(g.a.add(cg.X, rsig, rsig, rt))?;
-    } else {
-        cg.ck(g.a.shift_imm(inst.Shift.Lsr, cg.X, rsig, rsig, 56u32))?;
-    }
-    cg.ck(g.a.add(cg.X, reb, reb, rsig))?;
-    cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.W, rd, rsgn, reb, inst.Shift.Lsl, 0u32))?;
-    cg.ck(g.a.b(done))?;
-    cg.ck(g.a.bind(zero_lbl))?;
-    cg.ck(g.a.mov_imm(cg.W, rd, 0u64))?;
-    cg.ck(g.a.bind(done))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-// Checks whether 64-bit `f64` in `vd.d` is finite and lies in destination integer bounds.
-fn check_f64_in_int_range(g: &mut cg.Cg, vd: asm.VReg, dbits: u8, dsigned: bool, fail: asm.Label) -> Result<(), cg.Fault> {
-    let m = g.tmp_mark();
-    let vlim = g.tmp_f()?;
-    g.a.fp_un(inst.FpUn.RintZ, asm.Fp.D, vlim, vd);
-    g.a.fcmp(asm.Fp.D, vd, vlim);
-    cg.ck(g.a.b_cond(asm.Cond.Ne, fail))?;
-    let mut lo_bits = F64_M1;
-    let mut lo_cond = asm.Cond.Le;
-    let mut hi_bits = F64_2P64;
-    if dsigned {
-        if dbits == 8u8 {
-            lo_bits = F64_I8_LO;
-            hi_bits = F64_I8_HI;
-        } else if dbits == 16u8 {
-            lo_bits = F64_I16_LO;
-            hi_bits = F64_I16_HI;
-        } else if dbits == 32u8 {
-            lo_bits = F64_I32_LO;
-            hi_bits = F64_I32_HI;
-        } else {
-            lo_bits = F64_M2P63;
-            lo_cond = asm.Cond.Lt;
-            hi_bits = F64_2P63;
-        }
-    } else {
-        hi_bits = (1023u64 + (dbits as u64)) << 52;
-    }
-    g.mat_f(vlim, asm.Fp.D, lo_bits)?;
-    g.a.fcmp(asm.Fp.D, vd, vlim);
-    cg.ck(g.a.b_cond(lo_cond, fail))?;
-    g.mat_f(vlim, asm.Fp.D, hi_bits)?;
-    g.a.fcmp(asm.Fp.D, vd, vlim);
-    cg.ck(g.a.b_cond(asm.Cond.Pl, fail))?;
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-// Loads lane `k` of float vector `va` (`src_fmt`) into `vd` as `F32` or `F64`, returning format.
-fn load_float_lane(g: &mut cg.Cg, va: asm.VReg, k: u32, fmt: u32, vd: asm.VReg) -> Result<u32, cg.Fault> {
-    if fmt == vtypes.F32 {
-        cg.ck(g.a.dup_scalar(enc.Lane.S, vd, va, k))?;
-        return Result.Ok(vtypes.F32);
-    }
-    if fmt == vtypes.F64 {
-        cg.ck(g.a.dup_scalar(enc.Lane.D, vd, va, k))?;
-        return Result.Ok(vtypes.F64);
-    }
-    if fmt == vtypes.F16 {
-        cg.ck(g.a.dup_scalar(enc.Lane.H, vd, va, k))?;
-        g.a.fcvt_from_f16(asm.Fp.S, vd, vd);
-        return Result.Ok(vtypes.F32);
-    }
-    let m = g.tmp_mark();
-    let rb = g.tmp_g()?;
-    cg.ck(g.a.umov(enc.Lane.H, rb, va, k))?;
-    bf16_gpr_to_f32(g, rb, vd)?;
-    g.tmp_reset(m);
-    return Result.Ok(vtypes.F32);
-}
-
-fn cast_scalar_lane(g: &mut cg.Cg, kind: u8, src_vt: abi.VTy, to: abi.VTy, va: asm.VReg, rd: asm.VReg, k: u32, fail: asm.Label) -> Result<(), cg.Fault> {
-    let m = g.tmp_mark();
-    let is_try = kind == vtypes.C_TRY;
+fn cast_simd(g: &mut cg.Cg, kind: u8, src_vt: abi.VTy, to: abi.VTy, rd: asm.VReg, a: asm.VReg) -> Result<bool, cg.Fault> {
+    let fl = src_vt.lane;
+    let tl = to.lane;
     if !src_vt.is_float() && !to.is_float() {
-        let rx = g.tmp_g()?;
-        ext_gpr(g, rx, va, k, src_vt.lane, src_vt.signed())?;
-        cast_lane_int_to_int(g, kind, abi.lane_bits(src_vt.lane) as% u8, src_vt.signed(), abi.lane_bits(to.lane) as% u8, to.signed(), rx, fail)?;
-        cg.ck(g.a.ins_gpr(lane_of(to), rd, k, rx))?;
-        g.tmp_reset(m);
-        return Result.Ok(());
-    }
-    if src_vt.is_float() && !to.is_float() {
-        let vf = g.tmp_f()?;
-        let fmt = match src_vt.float_fmt() {
-            Option.Some(f) => f,
-            Option.None => vtypes.F32,
-        };
-        let cur = load_float_lane(g, va, k, fmt, vf)?;
-        if cur != vtypes.F64 { cg.ck(g.a.fcvt(asm.Fp.D, vf, asm.Fp.S, vf))?; }
-        let dbits = abi.lane_bits(to.lane) as% u8;
-        let dsigned = to.signed();
-        if is_try { check_f64_in_int_range(g, vf, dbits, dsigned, fail)?; }
-        let rx = g.tmp_g()?;
-        if dsigned { cg.ck(g.a.fcvtzs(cg.X, rx, asm.Fp.D, vf))?; } else { cg.ck(g.a.fcvtzu(cg.X, rx, asm.Fp.D, vf))?; }
-        if !is_try {
-            cast_lane_int_to_int(g, vtypes.C_SAT, 64u8, dsigned, dbits, dsigned, rx, fail)?;
+        if kind == vtypes.C_SAT {
+            int_sat(g, src_vt, to, rd, a)?;
+        } else {
+            resize(g, src_vt.signed(), fl, tl, rd, a)?;
         }
-        cg.ck(g.a.ins_gpr(lane_of(to), rd, k, rx))?;
-        g.tmp_reset(m);
-        return Result.Ok(());
+        return Result.Ok(true);
+    }
+    if src_vt.is_float() && to.is_float() {
+        let ff = match src_vt.float_fmt() {
+            Option.Some(f) => f,
+            Option.None => 99u32,
+        };
+        let tf = match to.float_fmt() {
+            Option.Some(f) => f,
+            Option.None => 99u32,
+        };
+        if ff == 99u32 || tf == 99u32 { return Result.Ok(false); }
+        if ff == tf {
+            cg.ck(g.a.vmov(enc.Arr.B16, rd, a))?;
+            return Result.Ok(true);
+        }
+        if ff == vtypes.F16 && tf == vtypes.F32 {
+            cg.ck(g.a.fcvtl(enc.Arr.H4, rd, a))?;
+            return Result.Ok(true);
+        }
+        if ff == vtypes.F32 && tf == vtypes.F16 {
+            cg.ck(g.a.fcvtn(enc.Arr.H4, rd, a))?;
+            return Result.Ok(true);
+        }
+        if ff == vtypes.F32 && tf == vtypes.F64 {
+            cg.ck(g.a.fcvtl(enc.Arr.S2, rd, a))?;
+            return Result.Ok(true);
+        }
+        if ff == vtypes.F64 && tf == vtypes.F32 {
+            cg.ck(g.a.fcvtn(enc.Arr.S2, rd, a))?;
+            return Result.Ok(true);
+        }
+        return Result.Ok(false);
     }
     if !src_vt.is_float() && to.is_float() {
-        let rx = g.tmp_g()?;
-        let ssigned = src_vt.signed();
-        ext_gpr(g, rx, va, k, src_vt.lane, ssigned)?;
-        let tfmt = match to.float_fmt() {
-            Option.Some(f) => f,
-            Option.None => vtypes.F32,
-        };
-        if tfmt == vtypes.BF16 {
-            let rg = g.tmp_g()?;
-            int64_to_bf16_gpr(g, rx, ssigned, rg, is_try, fail)?;
-            cg.ck(g.a.ins_gpr(enc.Lane.H, rd, k, rg))?;
-            g.tmp_reset(m);
-            return Result.Ok(());
-        }
-        let vf = g.tmp_f()?;
-        let cvt_fp = if tfmt == vtypes.F32 then asm.Fp.S else asm.Fp.D;
-        if ssigned { cg.ck(g.a.scvtf(cvt_fp, vf, cg.X, rx))?; } else { cg.ck(g.a.ucvtf(cvt_fp, vf, cg.X, rx))?; }
-        if tfmt == vtypes.F16 {
-            let v16 = g.tmp_f()?;
-            let rg = g.tmp_g()?;
-            g.a.fcvt_to_f16(v16, asm.Fp.D, vf);
-            if is_try {
-                let vback = g.tmp_f()?;
-                g.a.fcvt_from_f16(asm.Fp.D, vback, v16);
-                g.a.fcmp(asm.Fp.D, vf, vback);
-                cg.ck(g.a.b_cond(asm.Cond.Ne, fail))?;
-                let rchk = g.tmp_g()?;
-                if ssigned { cg.ck(g.a.fcvtzs(cg.X, rchk, asm.Fp.D, vback))?; } else { cg.ck(g.a.fcvtzu(cg.X, rchk, asm.Fp.D, vback))?; }
-                cg.ck(g.a.cmp(cg.X, rchk, rx))?;
-                cg.ck(g.a.b_cond(asm.Cond.Ne, fail))?;
-            }
-            cg.ck(g.a.umov(enc.Lane.H, rg, v16, 0u32))?;
-            cg.ck(g.a.ins_gpr(enc.Lane.H, rd, k, rg))?;
+        if to.is_half() || fl > tl { return Result.Ok(false); }
+        resize(g, src_vt.signed(), fl, tl, rd, a)?;
+        if src_vt.signed() {
+            cg.ck(g.a.scvtf_v(arr_of(to), rd, rd))?;
         } else {
-            if is_try {
-                let vlim = g.tmp_f()?;
-                let rchk = g.tmp_g()?;
-                if ssigned {
-                    g.mat_f(vlim, cvt_fp, if tfmt == vtypes.F32 then 0x5f00_0000u64 else F64_2P63)?;
-                    g.a.fcmp(cvt_fp, vf, vlim);
-                    cg.ck(g.a.b_cond(asm.Cond.Ge, fail))?;
-                    cg.ck(g.a.fcvtzs(cg.X, rchk, cvt_fp, vf))?;
-                } else {
-                    g.mat_f(vlim, cvt_fp, if tfmt == vtypes.F32 then 0x5f80_0000u64 else F64_2P64)?;
-                    g.a.fcmp(cvt_fp, vf, vlim);
-                    cg.ck(g.a.b_cond(asm.Cond.Ge, fail))?;
-                    cg.ck(g.a.fcvtzu(cg.X, rchk, cvt_fp, vf))?;
-                }
-                cg.ck(g.a.cmp(cg.X, rchk, rx))?;
-                cg.ck(g.a.b_cond(asm.Cond.Ne, fail))?;
-            }
-            cg.ck(g.a.ins_elem(lane_of(to), rd, k, vf, 0u32))?;
+            cg.ck(g.a.ucvtf_v(arr_of(to), rd, rd))?;
         }
-        g.tmp_reset(m);
-        return Result.Ok(());
-    }
-
-    // Float -> Float scalar lane conversion.
-    let sfmt = match src_vt.float_fmt() {
-        Option.Some(f) => f,
-        Option.None => vtypes.F32,
-    };
-    let tfmt = match to.float_fmt() {
-        Option.Some(f) => f,
-        Option.None => vtypes.F32,
-    };
-    if sfmt == tfmt {
-        let rg = g.tmp_g()?;
-        cg.ck(g.a.umov(lane_of(src_vt), rg, va, k))?;
-        cg.ck(g.a.ins_gpr(lane_of(to), rd, k, rg))?;
-        g.tmp_reset(m);
-        return Result.Ok(());
-    }
-    let vf = g.tmp_f()?;
-    let cur = load_float_lane(g, va, k, sfmt, vf)?;
-    if tfmt == vtypes.F32 || tfmt == vtypes.F64 {
-        let fp_cur = if cur == vtypes.F32 then asm.Fp.S else asm.Fp.D;
-        let fp_to = if tfmt == vtypes.F32 then asm.Fp.S else asm.Fp.D;
-        let vto = g.tmp_f()?;
-        if cur != tfmt { cg.ck(g.a.fcvt(fp_to, vto, fp_cur, vf))?; } else { g.a.fmov(fp_to, vto, vf); }
-        if is_try && tfmt == vtypes.F32 && cur == vtypes.F64 {
-            let vback = g.tmp_f()?;
-            cg.ck(g.a.fcvt(asm.Fp.D, vback, asm.Fp.S, vto))?;
-            g.a.fcmp(asm.Fp.D, vf, vback);
-            let ok_lbl = g.a.new_label();
-            cg.ck(g.a.b_cond(asm.Cond.Eq, ok_lbl))?;
-            cg.ck(g.a.b_cond(asm.Cond.Vc, fail))?;
-            cg.ck(g.a.bind(ok_lbl))?;
-        }
-        cg.ck(g.a.ins_elem(lane_of(to), rd, k, vto, 0u32))?;
-    } else if tfmt == vtypes.F16 {
-        let fp_cur = if cur == vtypes.F32 then asm.Fp.S else asm.Fp.D;
-        let v16 = g.tmp_f()?;
-        g.a.fcvt_to_f16(v16, fp_cur, vf);
-        if is_try {
-            let vback = g.tmp_f()?;
-            g.a.fcvt_from_f16(fp_cur, vback, v16);
-            g.a.fcmp(fp_cur, vf, vback);
-            let ok_lbl = g.a.new_label();
-            cg.ck(g.a.b_cond(asm.Cond.Eq, ok_lbl))?;
-            cg.ck(g.a.b_cond(asm.Cond.Vc, fail))?;
-            cg.ck(g.a.bind(ok_lbl))?;
-        }
-        let rg = g.tmp_g()?;
-        cg.ck(g.a.umov(enc.Lane.H, rg, v16, 0u32))?;
-        cg.ck(g.a.ins_gpr(enc.Lane.H, rd, k, rg))?;
-    } else {
-        let rg = g.tmp_g()?;
-        if cur == vtypes.F32 {
-            f32_to_bf16_gpr(g, vf, rg, is_try, fail)?;
-        } else {
-            f64_to_bf16_gpr(g, vf, rg, is_try, fail)?;
-        }
-        cg.ck(g.a.ins_gpr(enc.Lane.H, rd, k, rg))?;
-    }
-    g.tmp_reset(m);
-    return Result.Ok(());
-}
-
-fn try_fast_vec_cast(g: &mut cg.Cg, kind: u8, src_vt: abi.VTy, to: abi.VTy, va: asm.VReg, rd: asm.VReg) -> Result<bool, cg.Fault> {
-    if kind == vtypes.C_TRY { return Result.Ok(false); }
-    if src_vt.eq(to) {
-        g.vec_move(rd, va, to)?;
         return Result.Ok(true);
     }
-    // Integer-to-integer NEON fast paths.
-    if !src_vt.is_float() && !to.is_float() {
-        if src_vt.lane == to.lane && (kind == vtypes.C_WRAP || (kind == vtypes.C_EXACT && src_vt.signed() == to.signed())) {
-            g.vec_move(rd, va, to)?;
-            return Result.Ok(true);
-        }
-        if to.lane == src_vt.lane + 1u8 && (kind == vtypes.C_WRAP || kind == vtypes.C_SAT || (kind == vtypes.C_EXACT && (src_vt.signed() == to.signed() || !src_vt.signed()))) {
-            if kind == vtypes.C_SAT && src_vt.signed() && !to.signed() {
-                let m = g.tmp_mark();
-                let vc = g.tmp_f()?;
-                cg.ck(g.a.vcmp_zero(enc.CmpZ.Lt, arr_of(src_vt), vc, va))?;
-                cg.ck(g.a.vlogic(enc.VLogic.Bic, byte_arr(src_vt), vc, va, vc))?;
-                cg.ck(g.a.vwiden(enc.Sign.Unsigned, half_arr(src_vt.lane), rd, vc))?;
-                g.tmp_reset(m);
-                return Result.Ok(true);
-            }
-            cg.ck(g.a.vwiden(sign_of(src_vt.signed()), half_arr(src_vt.lane), rd, va))?;
-            return Result.Ok(true);
-        }
-        if src_vt.lane == to.lane + 1u8 && kind == vtypes.C_WRAP {
-            cg.ck(g.a.vnarrow(enc.Narrow.Xtn, half_arr(to.lane), rd, va))?;
-            return Result.Ok(true);
-        }
-        if src_vt.lane == to.lane + 1u8 && kind == vtypes.C_SAT && !(src_vt.signed() == false && to.signed() == true) {
-            let nar = if src_vt.signed() && to.signed() then enc.Narrow.Sqxtn
-                else if !src_vt.signed() && !to.signed() then enc.Narrow.Uqxtn
-                else enc.Narrow.Sqxtun;
-            cg.ck(g.a.vnarrow(nar, half_arr(to.lane), rd, va))?;
-            return Result.Ok(true);
-        }
-        return Result.Ok(false);
+    if src_vt.is_half() { return Result.Ok(false); }
+    let signed = to.signed();
+    let mut cur = a;
+    let mut lane = fl;
+    if fl == abi.LANE_S && tl == abi.LANE_D {
+        cg.ck(g.a.fcvtl(enc.Arr.S2, rd, a))?;
+        cur = rd;
+        lane = abi.LANE_D;
     }
-    let f_fmt = match src_vt.float_fmt() {
-        Option.Some(f) => f,
-        Option.None => 99u32,
-    };
-    let t_fmt = match to.float_fmt() {
-        Option.Some(f) => f,
-        Option.None => 99u32,
-    };
-    // Hardware float widen (`f16 -> f32`, `f32 -> f64`) and narrow (`f32 -> f16`, `f64 -> f32`).
-    if src_vt.is_float() && to.is_float() {
-        if (f_fmt == vtypes.F16 && t_fmt == vtypes.F32) || (f_fmt == vtypes.F32 && t_fmt == vtypes.F64) {
-            cg.ck(g.a.fcvtl(half_arr(src_vt.lane), rd, va))?;
-            return Result.Ok(true);
-        }
-        if (f_fmt == vtypes.F32 && t_fmt == vtypes.F16) || (f_fmt == vtypes.F64 && t_fmt == vtypes.F32) {
-            cg.ck(g.a.fcvtn(half_arr(to.lane), rd, va))?;
-            return Result.Ok(true);
-        }
-        return Result.Ok(false);
-    }
-    // Same-lane-width `i32/u32 <-> f32`, `i64/u64 <-> f64`.
-    if !src_vt.is_float() && to.is_float() && src_vt.lane == to.lane && (t_fmt == vtypes.F32 || t_fmt == vtypes.F64) {
-        if src_vt.signed() { cg.ck(g.a.scvtf_v(arr_of(to), rd, va))?; } else { cg.ck(g.a.ucvtf_v(arr_of(to), rd, va))?; }
-        return Result.Ok(true);
-    }
-    if src_vt.is_float() && !to.is_float() && kind == vtypes.C_SAT && src_vt.lane == to.lane && (f_fmt == vtypes.F32 || f_fmt == vtypes.F64) {
-        let rnd = if to.signed() then inst.FcvtRound.Zs else inst.FcvtRound.Zu;
-        cg.ck(g.a.fcvt_v(rnd, arr_of(to), rd, va))?;
-        return Result.Ok(true);
-    }
-    return Result.Ok(false);
+    let arr = if lane == abi.LANE_D then enc.Arr.D2 else arr_of(src_vt);
+    let rnd = if signed then inst.FcvtRound.Zs else inst.FcvtRound.Zu;
+    cg.ck(g.a.fcvt_v(rnd, arr, rd, cur))?;
+    let nop = if signed then enc.Narrow.Sqxtn else enc.Narrow.Uqxtn;
+    narrow(g, nop, nop, lane, tl, rd, rd)?;
+    return Result.Ok(true);
 }
 
 // Lowers `vec.cast`, `vec.cast.wrap`, `vec.cast.sat`, `vec.cast.round`, `vec.cast.try`.
@@ -2682,50 +1664,59 @@ pub fn emit_cast(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let kinds = [vtypes.C_EXACT, vtypes.C_ROUND, vtypes.C_SAT, vtypes.C_TRY, vtypes.C_WRAP];
     let kind = kinds[(op - tk.IR_T_VEC_DOT_CAST) as usize];
     let args = g.args(i);
-    if args.n != 1u32 { return Result.Err(cg.bad("vector cast arity")); }
-    let res = g.ins_res(i);
+    if args.n != 1u32 { return Result.Err(cg.bad("missing operand")); }
+    let v = g.ins_res(i);
+    let t = g.ins_ty(i);
+    if t == model.NONE { return Result.Err(cg.bad("vec.cast type")); }
+    let try_ = kind == vtypes.C_TRY;
+    let mut to_t = t;
+    if try_ {
+        let (_, _, pt) = opt_shape(g, t)?;
+        to_t = pt;
+    }
+    let to = vec_ty(g.cx.ty(to_t))?;
     let a0 = g.arg(args, 0u32)?;
-    let src_vt = otype_vec(g, a0)?;
-    if is_mask(src_vt) { return Result.Err(cg.bad("cannot cast mask with vec.cast")); }
-    let va = g.use_vec(a0, src_vt)?;
-
-    if kind == vtypes.C_TRY {
-        let res_ty = g.ins_ty(i);
-        let (none_tag, some_tag, pay_off, pay_ty) = opt_shape(g, res_ty)?;
-        let to = vec_ty(g.cx.ty(pay_ty))?;
-        if is_mask(to) || src_vt.lanes() != to.lanes() { return Result.Err(cg.bad("vec.cast.try vector mismatch")); }
-        let home = g.home(res);
-        zero_opt_home(g, res_ty, home)?;
-        let m = g.tmp_mark();
-        let tv = g.tmp_f()?;
-        let fail = g.a.new_label();
-        let done = g.a.new_label();
-        for k in 0u32..to.lanes() {
-            cast_scalar_lane(g, kind, src_vt, to, va, tv, k, fail)?;
+    let (a, src_vt) = use_v(g, a0)?;
+    let rd = g.tmp_f()?;
+    if !try_ && cast_simd(g, kind, src_vt, to, rd, a)? {
+        return set_v(g, v, rd);
+    }
+    let fail = g.tmp_g()?;
+    cg.ck(g.a.movi(enc.Arr.B16, rd, 0u8, NO_SHIFT))?;
+    cg.ck(g.a.mov(cg.X, fail, cg.ZR))?;
+    let fs = src_vt.sc();
+    let ts = to.sc();
+    let flane = lane_of(src_vt);
+    let tlane = lane_of(to);
+    for k in 0u32..src_vt.lanes() {
+        let mark = g.tmp_mark();
+        let mut src = cast.Payload.G(cg.ZR);
+        if fs.is_fp() {
+            let f = g.tmp_f()?;
+            cg.ck(g.a.dup_scalar(flane, f, a, k))?;
+            src = cast.Payload.F(f, fs.fp());
+        } else {
+            let gpr = g.tmp_g()?;
+            lane_get(g, gpr, a, src_vt.lane, k, src_vt.signed())?;
+            src = cast.Payload.G(gpr);
         }
-        g.st_bytes(tv, to.size, cg.SP, home + pay_off)?;
-        write_opt_tag(g, some_tag, home)?;
-        cg.ck(g.a.b(done))?;
-        cg.ck(g.a.bind(fail))?;
-        write_opt_tag(g, none_tag, home)?;
-        cg.ck(g.a.bind(done))?;
-        g.tmp_reset(m);
-        return Result.Ok(());
+        let dst = if ts.is_fp() then cast.Payload.F(g.tmp_f()?, ts.fp()) else cast.Payload.G(g.tmp_g()?);
+        let ok = cast.cast_core(g, kind, fs, ts, src, dst)?;
+        match dst {
+            cast.Payload.G(gpr) => { cg.ck(g.a.ins_gpr(tlane, rd, k, gpr))?; }
+            cast.Payload.F(f, _) => { cg.ck(g.a.ins_elem(tlane, rd, k, f, 0u32))?; }
+        }
+        match ok {
+            Option.Some(okr) => {
+                cg.ck(g.a.logic_imm(inst.Logic.Eor, cg.W, okr, okr, 1u64))?;
+                cg.ck(g.a.logic_reg(inst.Logic.Orr, cg.X, fail, fail, okr, inst.Shift.Lsl, 0u32))?;
+            }
+            Option.None => {}
+        }
+        g.tmp_reset(mark);
     }
-
-    let to = vec_ty(g.vty(res))?;
-    if is_mask(to) || src_vt.lanes() != to.lanes() { return Result.Err(cg.bad("vec.cast vector mismatch")); }
-    let rd = reserve_dst(g, res)?;
-    if try_fast_vec_cast(g, kind, src_vt, to, va, rd)? {
-        return finish_res(g, res, rd, to);
-    }
-    let t = non_alias1(g, rd, va)?;
-    let dummy = g.a.new_label();
-    for k in 0u32..to.lanes() {
-        cast_scalar_lane(g, kind, src_vt, to, va, t, k, dummy)?;
-    }
-    cg.ck(g.a.bind(dummy))?;
-    return finish_res(g, res, t, to);
+    if try_ { return option_vec(g, v, t, fail, rd, to); }
+    return set_v(g, v, rd);
 }
 
 // Lowers all 128-bit NEON vector and mask instructions.
@@ -2733,27 +1724,18 @@ pub fn emit_op(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let op = g.op(i);
     if op >= tk.IR_T_VEC_DOT_CAST && op <= tk.IR_T_VEC_DOT_CAST_DOT_WRAP { return emit_cast(g, i); }
     if op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR { return emit_mask_op(g, op, i); }
-    if op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC {
-        return emit_float_un(g, op, i);
+    if op == tk.IR_T_VEC_DOT_SPLAT { return emit_splat(g, i); }
+    if op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC || op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_CLZ || op == tk.IR_T_VEC_DOT_NOT {
+        return emit_unary(g, op, i);
     }
-    if op == tk.IR_T_VEC_DOT_COPYSIGN { return emit_copysign(g, i); }
-    if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 {
-        return emit_float_bin(g, op, i);
+    if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_COPYSIGN || op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX || op == tk.IR_T_VEC_DOT_MIN_NUM || op == tk.IR_T_VEC_DOT_MAX_NUM || op == tk.IR_T_VEC_DOT_MIN_X86 || op == tk.IR_T_VEC_DOT_MAX_X86 || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_HI || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT {
+        return emit_binary(g, op, i);
     }
     if op == tk.IR_T_VEC_DOT_FMA { return emit_fma(g, i); }
-    if op == tk.IR_T_VEC_DOT_MIN || op == tk.IR_T_VEC_DOT_MAX { return emit_minmax(g, op == tk.IR_T_VEC_DOT_MAX, i); }
-    if op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_DOT_SAT || op == tk.IR_T_VEC_DOT_MUL_HI || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT {
-        return emit_int_bin(g, op, i);
-    }
     if op == tk.IR_T_VEC_DOT_CHECKED_ADD || op == tk.IR_T_VEC_DOT_CHECKED_SUB || op == tk.IR_T_VEC_DOT_CHECKED_MUL {
-        return emit_checked_op(g, op, i);
+        return emit_checked(g, op, i);
     }
-    if op == tk.IR_T_VEC_DOT_DIV_LANES { return emit_div_lanes(g, i); }
-    if op == tk.IR_T_VEC_DOT_DIV_CONST { return emit_div_const(g, i); }
-    if op == tk.IR_T_VEC_DOT_ABS_WRAP { return emit_abs_wrap(g, i); }
-    if op == tk.IR_T_VEC_DOT_CLZ { return emit_clz(g, i); }
-    if op == tk.IR_T_VEC_DOT_POPCOUNT { return emit_popcount(g, i); }
-    if op == tk.IR_T_VEC_DOT_NOT { return emit_not(g, i); }
+    if op == tk.IR_T_VEC_DOT_DIV_LANES || op == tk.IR_T_VEC_DOT_DIV_CONST { return emit_div(g, op, i); }
     if op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
         return emit_shift(g, op, i);
     }
@@ -2766,7 +1748,6 @@ pub fn emit_op(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if op == tk.IR_T_VEC_DOT_SCAN_ADD || op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP {
         return emit_scan(g, op == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP, i);
     }
-    if op == tk.IR_T_VEC_DOT_SPLAT { return emit_splat(g, i); }
     if op == tk.IR_T_VEC_DOT_BITCAST { return emit_bitcast(g, i); }
     if op == tk.IR_T_VEC_DOT_SPLIT { return emit_split(g, i); }
     if op == tk.IR_T_VEC_DOT_JOIN { return emit_join(g, i); }

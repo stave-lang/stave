@@ -154,20 +154,32 @@ test fn int_alu_wrap_sat_shift_count_and_mul_wide() {
         "type t14 tuple t5 t5",
         "type t15 tuple t6 t6",
         "type t16 tuple t7 t7",
+        "site 0 \"src/a.stv\" 1 1 t.op",
+        "site 1 \"src/a.stv\" 2 1 t.op",
+        "site 2 \"src/a.stv\" 3 1 t.op",
+        "site 3 \"src/a.stv\" 4 1 t.op",
+        "site 4 \"src/a.stv\" 5 1 t.op",
+        "site 5 \"src/a.stv\" 6 1 t.op",
+        "site 6 \"src/a.stv\" 7 1 t.op",
+        "site 7 \"src/a.stv\" 8 1 t.op",
+        "site 8 \"src/a.stv\" 9 1 t.op",
+        "site 9 \"src/a.stv\" 10 1 t.op",
+        "site 10 \"src/a.stv\" 11 1 t.op",
+        "site 11 \"src/a.stv\" 12 1 t.op",
         "fn @0 t.checked_arith(t6, t6, t7, t7, t4, t4, t5, t5, t0, t0) -> t6 {",
         "b0(%0: t6, %1: t6, %2: t7, %3: t7, %4: t4, %5: t4, %6: t5, %7: t5, %8: t0, %9: t0):",
-        "  %10 = add t6 %0 42",
-        "  %11 = sub t6 %0 %1",
-        "  %12 = mul t6 %0 %1",
-        "  %13 = mul t7 %2 %3",
-        "  %14 = mul t4 %4 %5",
-        "  %15 = mul t5 %6 %7",
-        "  %16 = mul t0 %8 %9",
-        "  %17 = div t6 %0 %1",
-        "  %18 = rem t7 %2 %3",
-        "  %19 = neg t6 %0",
-        "  %20 = neg t4 %4",
-        "  %21 = neg t0 %8",
+        "  %10 = add t6 %0 42 !0",
+        "  %11 = sub t6 %0 %1 !1",
+        "  %12 = mul t6 %0 %1 !2",
+        "  %13 = mul t7 %2 %3 !3",
+        "  %14 = mul t4 %4 %5 !4",
+        "  %15 = mul t5 %6 %7 !5",
+        "  %16 = mul t0 %8 %9 !6",
+        "  %17 = div t6 %0 %1 !7",
+        "  %18 = rem t7 %2 %3 !8",
+        "  %19 = neg t6 %0 !9",
+        "  %20 = neg t4 %4 !10",
+        "  %21 = neg t0 %8 !11",
         "  ret %10",
         "}",
         "fn @1 t.wrap_sat_bit_count(t6, t6, t7, t7, t4, t3, t1, t8) -> t6 {",
@@ -201,17 +213,15 @@ test fn int_alu_wrap_sat_shift_count_and_mul_wide() {
         "  %34 = ctz t1 %6",
         "  ret %10",
         "}",
-        "fn @2 t.shifts_and_neg_float(t6, t6, t4, t9, t10, t11, t12) -> t6 {",
-        "b0(%0: t6, %1: t6, %2: t4, %3: t9, %4: t10, %5: t11, %6: t12):",
-        "  %7 = shl t6 %0 3",
-        "  %8 = shr t4 %2 31",
-        "  %9 = shl t6 %0 99",
-        "  %10 = shr t6 %0 %1",
-        "  %11 = neg t9 %3",
-        "  %12 = neg t10 %4",
-        "  %13 = neg t11 %5",
-        "  %14 = neg t12 %6",
-        "  ret %7",
+        "fn @2 t.shifts_and_neg_float(t6, t6, t4, t11, t12) -> t6 {",
+        "b0(%0: t6, %1: t6, %2: t4, %3: t11, %4: t12):",
+        "  %5 = shl t6 %0 3",
+        "  %6 = shr t4 %2 31",
+        "  %7 = shl t6 %0 99 !0",
+        "  %8 = shr t6 %0 %1 !1",
+        "  %9 = neg t11 %3",
+        "  %10 = neg t12 %4",
+        "  ret %5",
         "}",
         "fn @3 t.mul_wide_all(t4, t4, t5, t5, t6, t6, t7, t7) -> t13 {",
         "b0(%0: t4, %1: t4, %2: t5, %3: t5, %4: t6, %5: t6, %6: t7, %7: t7):",
@@ -236,9 +246,21 @@ test fn int_alu_wrap_sat_shift_count_and_mul_wide() {
     debug.assert(has_word(c1.code.as_slice(), 0x0e20_5bffu32), "popcount emits cnt v31.8b");
     debug.assert(has_word(c1.code.as_slice(), 0x0e31_bbffu32), "popcount emits addv b31, v31.8b");
 
-    let (c2, tr2, _) = compile_isel(&ld.m, 2, false).unwrap();
+    let (_, tr2, _) = compile_isel(&ld.m, 2, false).unwrap();
     debug.assert(tr2 == 2, "checked shift emits overflow traps for const>=bits and dynamic");
-    debug.assert(has_masked_word(c2.code.as_slice(), 0xff80_0000u32, 0xd200_0000u32) && has_masked_word(c2.code.as_slice(), 0xffff_fc00u32, 0x5300_3c00u32), "half neg flips bit 15 and zero-extends");
+    let raw_half_neg = parse_raw_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 float 16",
+        "type t1 float b16",
+        "fn @0 t.half_neg(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = neg t0 %0",
+        "  %3 = neg t1 %1",
+        "  ret %2",
+        "}",
+    ]);
+    let (c2_half, tr2_half, _) = compile_isel(&raw_half_neg.m, 0, false).unwrap();
+    debug.assert(tr2_half == 0 && has_masked_word(c2_half.code.as_slice(), 0xff80_0000u32, 0xd200_0000u32) && has_masked_word(c2_half.code.as_slice(), 0xffff_fc00u32, 0x5300_3c00u32), "half neg flips bit 15 and zero-extends");
 
     let (c3, tr3, _) = compile_isel(&ld.m, 3, false).unwrap();
     debug.assert(tr3 == 0, "mul.wide never traps");
@@ -371,11 +393,12 @@ test fn select_scalar_vec_and_mem_unrolled_looped() {
     ]);
     let (c0, tr0, _) = compile_isel(&ld.m, 0, false).unwrap();
     debug.assert(tr0 == 0, "select never traps");
-    // Vector BSL (`0x6e60_1c00`) emitted for `u8x16` select.
-    debug.assert(has_masked_word(c0.code.as_slice(), 0xffe0_fc00u32, 0x6e60_1c00u32), "vec select emits bsl");
     // Looped `select_mem` emits `cbnz x17, top` (`0xb5...11` where imm19 negative and rt=17).
     debug.assert(has_masked_word(c0.code.as_slice(), 0xff00_001fu32, 0xb500_0011u32), "large select_mem emits cbnz x17 loop");
     debug.assert(c0.relocs.len() == 4, "str s0/s1 select_mem mchunk emits 2 adrp+add relocs each");
+    // Release mode keeps vectors in V registers so `u8x16` select emits vector BSL (`0x6e60_1c00`).
+    let (c0_rel, tr0_rel, _) = compile_isel(&ld.m, 0, true).unwrap();
+    debug.assert(tr0_rel == 0 && has_masked_word(c0_rel.code.as_slice(), 0xffe0_fc00u32, 0x6e60_1c00u32), "vec select emits bsl");
 }
 
 test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
@@ -384,7 +407,6 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
         "decl d0 struct t.Rec",
         "decl d1 enum t.En",
         "decl d2 struct t.WithMask",
-        "site 0 \"src/a.stv\" 10 2 t.suite",
         "type t0 int u 8",
         "type t1 int s 64",
         "type t2 int u size",
@@ -418,6 +440,16 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
         "shape t6 enum | | t0 t1",
         "shape t17 struct t16 t0",
         "str s0 \"hello\"",
+        "site 0 \"src/a.stv\" 10 2 t.suite",
+        "site 1 \"src/a.stv\" 11 2 t.suite",
+        "site 2 \"src/a.stv\" 12 2 t.suite",
+        "site 3 \"src/a.stv\" 13 2 t.suite",
+        "site 4 \"src/a.stv\" 14 2 t.suite",
+        "site 5 \"src/a.stv\" 15 2 t.suite",
+        "site 6 \"src/a.stv\" 16 2 t.suite",
+        "site 7 \"src/a.stv\" 17 2 t.suite",
+        "site 8 \"src/a.stv\" 18 2 t.suite",
+        "site 9 \"src/a.stv\" 19 2 t.suite",
         "fn @0 t.helper(t1, t2) -> t1 {",
         "b0(%0: t1, %1: t2):",
         "  ret %0",
@@ -436,11 +468,11 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
         "  %21 = make t4 %20 %20 %20 %20",
         "  %22 = get t0 %20 1",
         "  check.bounds () %2 3 !0",
-        "  %23 = get t0 %20 %2 !0",
-        "  %24 = set t3 %20 %2 %0 !0",
+        "  %23 = get t0 %20 %2 !1",
+        "  %24 = set t3 %20 %2 %0 !2",
         "  %25 = make t20 %8 %8 %8 %8",
-        "  check.bounds () %2 4 !0",
-        "  %26 = get t19 %25 %2 !0",
+        "  check.bounds () %2 4 !3",
+        "  %26 = get t19 %25 %2 !4",
         "  %27 = enum.make t6 0",
         "  %28 = enum.make t6 1 %0 %1",
         "  %29 = enum.tag t2 %28",
@@ -456,7 +488,7 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
         "  %35 = addr.elem t11 %16 %2",
         "  %36 = addr.elem t23 %14 2",
         "  %37 = slice.len t2 %6",
-        "  check.bounds () %2 %37 !0",
+        "  check.bounds () %2 %37 !5",
         "  %38 = addr.elem t10 %6 %2",
         "  %39 = addr.elem t21 %15 %2",
         "  %40 = slice.make t24 %5 %2",
@@ -466,10 +498,10 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
         "  %44 = slice.ptr t25 s0",
         "  %45 = fn.make t15 @0 %2",
         "  check.bounds () 1 4 !0",
-        "  check.bounds () 4 4 !0",
-        "  check.bounds () %2 8 !0",
-        "  check.bounds () 3 %2 !0",
-        "  check.bounds () %2 %11 !0",
+        "  check.bounds () 4 4 !6",
+        "  check.bounds () %2 8 !7",
+        "  check.bounds () 3 %2 !8",
+        "  check.bounds () %2 %11 !9",
         "  mem.prefetch_read_l1 () %44 0",
         "  mem.prefetch_read_l2 () %42 0",
         "  mem.prefetch_read_l3 () %5 %2",
@@ -502,9 +534,9 @@ test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
     // Constant out-of-range array `get` is legal at IR level `opt` and lowers to a bounds trap.
     let ld_opt = parse_ir(&[
         "stave.ir 4 \"aarch64-linux\" release opt",
-        "site 0 \"src/a.stv\" 20 2 t.oob_get",
         "type t0 int u 8",
         "type t1 array t0 3",
+        "site 0 \"src/a.stv\" 20 2 t.oob_get",
         "fn @0 t.oob_get(t1) -> t0 {",
         "b0(%0: t1):",
         "  %1 = get t0 %0 9 !0",

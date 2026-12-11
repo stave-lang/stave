@@ -440,7 +440,7 @@ impl Rng {
         Rng(seed)
     }
 
-    pub fn next(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -448,7 +448,7 @@ impl Rng {
     }
 
     pub fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
+        self.next_u64() % n
     }
 
     pub fn reg_any(&mut self) -> &'static str {
@@ -551,10 +551,10 @@ fn move_cases(c: &mut Cases) {
         }
         for _ in 0..500 {
             let v = match r.below(4) {
-                0 => r.next(),
-                1 => r.next() & 0xffff_0000_ffff,
-                2 => !(r.next() & 0xffff_0000),
-                _ => r.next() >> (r.next() % 64),
+                0 => r.next_u64(),
+                1 => r.next_u64() & 0xffff_0000_ffff,
+                2 => !(r.next_u64() & 0xffff_0000),
+                _ => r.next_u64() >> (r.next_u64() % 64),
             };
             let v = if w == "w" { v & 0xffff_ffff } else { v };
             let d = if r.below(8) == 0 { "xzr" } else { r.reg_gpr() };
@@ -1130,8 +1130,8 @@ fn random_batches(c: &mut Cases) {
             let w = r3.width();
             let (r1, r2, r3r) = (r3.reg_any(), r3.reg_any(), r3.reg_any());
             let vr = r3.vreg();
-            let raw_imm = r3.next();
-            let small = r3.next() as u32;
+            let raw_imm = r3.next_u64();
+            let small = r3.next_u64() as u32;
             let step = match r3.below(18) {
                 0 => format!("mov_imm {w} {r1} {raw_imm}"),
                 1 => format!("addsub_imm subs {w} {r1} {r2} {}", raw_imm >> (small % 64)),

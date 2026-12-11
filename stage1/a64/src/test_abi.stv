@@ -5,6 +5,7 @@ import be.layout;
 import ir.bytes;
 import ir.model;
 import ir.read;
+import ir.types;
 import ir.vtypes;
 import std.debug;
 import std.mem;
@@ -30,7 +31,7 @@ fn check_args(got: &[abi.Arg], want: &[abi.Arg], msg: &str) {
 }
 
 test fn scalar_vector_fat_and_aggregate_classification() {
-    let m = load_ir(&[
+    let mut m = load_ir(&[
         "stave.ir 4 \"aarch64-linux\" debug checked",
         "decl d0 enum test.Opt",
         "type t0 int s 8",
@@ -64,10 +65,10 @@ test fn scalar_vector_fat_and_aggregate_classification() {
         "type t28 mask 8 16",
         "type t29 mask 8 4",
         "type t30 mask 32 8",
-        "type t31 param 0",
-        "type t32 array t1 2147483648",
-        "type t33 adt d0",
+        "type t31 array t1 2147483648",
+        "type t32 adt d0",
     ]);
+    let tp = m.types.key(types.TK_PARAM, 0, 0);
     let l = layout.Layouts.compute(&m);
     let tys = abi.classify_all(&m, &l);
 
@@ -120,9 +121,9 @@ test fn scalar_vector_fat_and_aggregate_classification() {
     debug.assert(tys.as_slice()[14].eq(abi.Ty.Bad(abi.BAD_UNSIZED)), "slice unsized");
     debug.assert(tys.as_slice()[27].eq(abi.Ty.Bad(abi.BAD_VEC_TOO_WIDE)), "256-bit vec rejected");
     debug.assert(tys.as_slice()[30].eq(abi.Ty.Bad(abi.BAD_VEC_TOO_WIDE)), "256-bit mask rejected");
-    debug.assert(tys.as_slice()[31].eq(abi.Ty.Bad(abi.BAD_GENERIC)), "generic param rejected");
-    debug.assert(tys.as_slice()[32].eq(abi.Ty.Bad(abi.BAD_AGG_LIMIT)), "2 GiB array exceeds value size cap");
-    debug.assert(tys.as_slice()[33].eq(abi.Ty.Bad(abi.BAD_NO_LAYOUT)), "shapeless adt has no layout");
+    debug.assert(tys.as_slice()[tp as usize].eq(abi.Ty.Bad(abi.BAD_GENERIC)), "generic param rejected");
+    debug.assert(tys.as_slice()[31].eq(abi.Ty.Bad(abi.BAD_AGG_LIMIT)), "2 GiB array exceeds value size cap");
+    debug.assert(tys.as_slice()[32].eq(abi.Ty.Bad(abi.BAD_NO_LAYOUT)), "shapeless adt has no layout");
     debug.assert(abi.classify(&m, &l, 999).eq(abi.Ty.Bad(abi.BAD_TYPE_ID)), "out of range type id");
     debug.assert(mem.str_bytes(abi.bad_msg(abi.BAD_VEC_TOO_WIDE)).eq(mem.str_bytes("vectors wider than 128 bits")), "vec message");
 }

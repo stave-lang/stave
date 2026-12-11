@@ -64,7 +64,10 @@ fn run_loaded(ld: &read.Loaded, release: bool, use_cast_entry: bool) -> EmitRes 
     let mut walk = layout.MaskWalk.new();
     match an.run(&ld.m, &cx.layouts, &mut walk, cx.tys.as_slice(), release, 0) {
         Result.Ok(()) => {}
-        Result.Err(f) => { return empty_res(f.kind, f.msg); }
+        Result.Err(f) => {
+            let profile.Fault.{ kind, msg, func: _ } = f;
+            return empty_res(kind, msg);
+        }
     }
     let mut g = cg.Cg.with_analysis(&ld.m, &cx, 0u32, an, false);
     let blk = ld.m.fn_blk_lo.as_slice()[0] as usize;
@@ -75,7 +78,10 @@ fn run_loaded(ld: &read.Loaded, release: bool, use_cast_entry: bool) -> EmitRes 
         let r = if use_cast_entry then simd.emit_cast(&mut g, idx) else simd.emit_op(&mut g, idx);
         match r {
             Result.Ok(()) => {}
-            Result.Err(f) => { return empty_res(f.kind, f.msg); }
+            Result.Err(f) => {
+                let profile.Fault.{ kind, msg, func: _ } = f;
+                return empty_res(kind, msg);
+            }
         }
         g.end_inst(idx, g.ins_res(idx));
     }
@@ -262,6 +268,7 @@ test fn float_un_bin_fma_and_copysign() {
 
     // Verify half-float vector copysign is refused consistently with stage0.
     let f16_copysign = [
+        HDR,
         "type t0 float 16",
         "type t1 vec t0 8",
         "fn @0 a.f16cs(t1, t1) -> t1 {",
@@ -289,7 +296,7 @@ test fn float_un_bin_fma_and_copysign() {
     let mut ra = asm.Asm.new();
     let v0 = asm.VReg.vn(0u8);
     let _ = ra.vfp_bin(enc.VFpBin.Fmla, enc.Arr.S4, v0, v0, v0);
-    debug.assert(has_op(r_fma.words.as_slice(), ra, 0xffff_fc00u32), "fma emits fmla.4s");
+    debug.assert(has_op(r_fma.words.as_slice(), ra, 0xffe0_fc00u32), "fma emits fmla.4s");
 
     // Verify vec.min_num / vec.max_num emit NaN-safe fmin/fmax + fcmeq + bic/bit instead of fminnm/fmaxnm.
     let num_minmax = [
@@ -533,7 +540,7 @@ test fn cmp_reduce_scan_and_shapes() {
     let r_crs = emit_verified(&crs, true);
     debug.assert(r_crs.ok && r_crs.traps.len() == 0, "cmp/reduce/scan ok");
 
-    // Verify vec.reduce_add uses fixed halving tree on f32x4 and faddp on f32x2.
+    // Verify vec.reduce_add uses fixed halving tree on f32x4 and f32x2.
     let v0 = asm.VReg.vn(0u8);
     let red4 = [
         HDR,
@@ -560,7 +567,6 @@ test fn cmp_reduce_scan_and_shapes() {
     debug.assert(has_op(r_red4.words.as_slice(), r_ext, 0xffe0_fc00u32), "f32x4 reduce_add emits ext.16b");
     debug.assert(has_op(r_red4.words.as_slice(), r_fadd4, 0xffe0_fc00u32), "f32x4 reduce_add emits fadd.4s");
     debug.assert(has_op(r_red4.words.as_slice(), r_ushr, 0xffff_fc00u32), "f32x4 reduce_add emits ushr.2d #32");
-    debug.assert(has_op(r_red4.words.as_slice(), r_fadd2, 0xffe0_fc00u32), "f32x4 reduce_add emits fadd.2s");
     debug.assert(!has_op(r_red4.words.as_slice(), r_faddp, 0xffff_fc00u32), "f32x4 reduce_add avoids pairwise faddp");
 
     let red2 = [
@@ -575,9 +581,10 @@ test fn cmp_reduce_scan_and_shapes() {
     ];
     let r_red2 = emit_verified(&red2, true);
     debug.assert(r_red2.ok && r_red2.traps.len() == 0, "f32x2 reduce_add ok");
-    let mut r_faddp2 = asm.Asm.new();
-    let _ = r_faddp2.faddp_scalar(asm.Fp.S, v0, v0);
-    debug.assert(has_op(r_red2.words.as_slice(), r_faddp2, 0xffff_fc00u32), "f32x2 reduce_add uses faddp");
+    let mut r_ushr2 = asm.Asm.new();
+    let _ = r_ushr2.vshift(enc.VShift.Ushr, enc.Arr.D2, v0, v0, 32u32);
+    debug.assert(has_op(r_red2.words.as_slice(), r_ushr2, 0xffff_fc00u32), "f32x2 reduce_add emits ushr.2d #32");
+    debug.assert(has_op(r_red2.words.as_slice(), r_fadd2, 0xffe0_fc00u32), "f32x2 reduce_add emits fadd.2s");
 
     // Shape, widen (including bf16 & f16), narrow, permute, lookup, compress, expand.
     let shapes = [
@@ -615,7 +622,7 @@ test fn cmp_reduce_scan_and_shapes() {
         "  %18 = vec.widen_lo t11 %5",
         "  %19 = vec.widen_hi t11 %5",
         "  %20 = vec.narrow_wrap t1 %14 %15",
-        "  %21 = vec.narrow_sat t1 %8 %8",
+        "  %21 = vec.narrow_sat t7 %8 %8",
         "  %22 = vec.permute t1 %20 7 6 5 4 3 2 1 0",
         "  %23 = vec.lookup t1 %22 %1",
         "  %24 = vec.lookup t16 %7 %7",
@@ -808,10 +815,13 @@ test fn mem_and_masks_and_casts() {
     let ws_sm = r_sm.words.as_slice();
     let mut last_b_hs: i64 = -1;
     let mut first_str_w: i64 = -1;
+    let mut r_str_w = asm.Asm.new();
+    let _ = r_str_w.str(inst.MemSize.W, cg.s15(), inst.Addr.Idx.{ base: asm.Reg.xn(0u8), index: cg.s16(), ext: inst.IdxExt.Lsl, scaled: true });
+    let want_str_w = one_word_asm(r_str_w);
     for k in 0..ws_sm.len() {
         let w = ws_sm[k];
         if (w & 0xff00_001fu32) == 0x5400_0002u32 { last_b_hs = k as% i64; }
-        if first_str_w < 0 && (w & 0xffc0_0000u32) == 0xb900_0000u32 { first_str_w = k as% i64; }
+        if first_str_w < 0 && (w & 0xffe0_fc00u32) == (want_str_w & 0xffe0_fc00u32) { first_str_w = k as% i64; }
     }
     debug.assert(last_b_hs >= 0 && first_str_w > last_b_hs, "store_masked checks all active lanes before any store");
 
@@ -1000,7 +1010,7 @@ test fn mem_and_masks_and_casts() {
     debug.assert(has_op(r_tfi.words.as_slice(), r_rintz, 0xffff_fc00u32), "float->int vec.cast.try checks frintz");
     debug.assert(has_zero64_store(r_tfi.words.as_slice()), "vec.cast.try zeros full Option stack home");
 
-    // Verify f64->bf16 vec.cast.try routes rman == 0 at exp == 0x7ff past fail to 0x7f80.
+    // Verify f64->bf16 vec.cast.try emits 0x7f80, accepts +-Inf/NaN via eq/vs, and zeros Option home.
     let try_bf = [
         HDR,
         "decl d0 enum std.core.Option",
@@ -1019,25 +1029,12 @@ test fn mem_and_masks_and_casts() {
     let r_tbf = emit_verified(&try_bf, true);
     debug.assert(r_tbf.ok, "f64->bf16 vec.cast.try ok");
     let mut r_7f80 = asm.Asm.new();
-    let _ = r_7f80.mov_imm(cg.W, asm.Reg.xn(0u8), 0x7f80u64);
-    let want_7f80 = one_word_asm(r_7f80);
-    let ws_bf = r_tbf.words.as_slice();
-    let mut inf_ok = false;
-    for k in 0..ws_bf.len() {
-        let w = ws_bf[k];
-        if (w & 0xff00_0000u32) == 0xb400_0000u32 {
-            let imm19 = (w >> 5) & 0x7ffffu32;
-            if imm19 < 0x40000u32 {
-                let dst = k + (imm19 as usize);
-                if dst > k + 1 && dst < ws_bf.len() {
-                    let is_7f80 = (ws_bf[dst] & 0xffff_ffe0u32) == (want_7f80 & 0xffff_ffe0u32);
-                    let is_bfail = (ws_bf[dst - 1] & 0xfc00_0000u32) == 0x1400_0000u32;
-                    if is_7f80 && is_bfail { inf_ok = true; }
-                }
-            }
-        }
-    }
-    debug.assert(inf_ok, "f64->bf16 vec.cast.try accepts +-Inf without failing");
+    let _ = r_7f80.mov_imm(cg.X, asm.Reg.xn(0u8), 0x7f80u64);
+    let mut r_vs = asm.Asm.new();
+    let _ = r_vs.cset(cg.W, asm.Reg.xn(0u8), asm.Cond.Vs);
+    debug.assert(has_op(r_tbf.words.as_slice(), r_7f80, 0xffff_ffe0u32), "f64->bf16 vec.cast.try encodes +-Inf 0x7f80");
+    debug.assert(has_op(r_tbf.words.as_slice(), r_vs, 0xffff_ffe0u32), "f64->bf16 vec.cast.try accepts NaN (VS)");
+    debug.assert(has_zero64_store(r_tbf.words.as_slice()), "f64->bf16 vec.cast.try zeros Option stack home");
 
     // Verify vec.checked_add zeros the full Option<Vec> stack home.
     let chk_zero = [

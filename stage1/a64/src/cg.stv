@@ -151,14 +151,6 @@ pub fn vec_size(code: u8) -> inst.VecSize {
     return inst.VecSize.Q;
 }
 
-pub fn vscale(vs: inst.VecSize) -> u32 {
-    return match vs {
-        inst.VecSize.S => 2u32,
-        inst.VecSize.D => 3u32,
-        inst.VecSize.Q => 4u32,
-    };
-}
-
 pub fn enc_arr(code: u8) -> enc.Arr {
     if code == abi.ARR_B8 { return enc.Arr.B8; }
     if code == abi.ARR_B16 { return enc.Arr.B16; }
@@ -672,12 +664,12 @@ impl Cg {
     }
 
     pub fn ldf(&mut self, vs: inst.VecSize, vt: asm.VReg, base: asm.Reg, off: i64) -> Result<(), Fault> {
-        let ad = self.addr(base, off, vscale(vs))?;
+        let ad = self.addr(base, off, vs.scale())?;
         return ck(self.a.ldr_fp(vs, vt, ad));
     }
 
     pub fn stf(&mut self, vs: inst.VecSize, vt: asm.VReg, base: asm.Reg, off: i64) -> Result<(), Fault> {
-        let ad = self.addr(base, off, vscale(vs))?;
+        let ad = self.addr(base, off, vs.scale())?;
         return ck(self.a.str_fp(vs, vt, ad));
     }
 
@@ -733,7 +725,7 @@ impl Cg {
             let bits = ((doff + k) as% u64) | ((soff + k) as% u64) | 16u64;
             let mut al = bits.ctz();
             if al > 4 { al = 4; }
-            let mut c = 1i64 << (al as i64);
+            let mut c = 1i64 << (al as% i64);
             while c > rem {
                 c = c >> 1;
             }
@@ -778,7 +770,7 @@ impl Cg {
             let bits = ((ooff + k) as% u64) | 8u64;
             let mut al = bits.ctz();
             if al > 3 { al = 3; }
-            let mut c = 1i64 << (al as i64);
+            let mut c = 1i64 << (al as% i64);
             while c > rem {
                 c = c >> 1;
             }

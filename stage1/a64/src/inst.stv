@@ -1096,22 +1096,14 @@ impl asm.Asm {
         return self.pair(opc, 0, scale, false, a, b, Option.Some((rt1, rt2)), addr);
     }
 
-    pub fn fp_pair_class(vs: VecSize) -> u32 {
-        return match vs {
-            VecSize.S => 0u32,
-            VecSize.D => 1u32,
-            VecSize.Q => 2u32,
-        };
-    }
-
     // `ldp st1/dt1/qt1, ..., addr`.
     pub fn ldp_fp(&mut self, vs: VecSize, vt1: asm.VReg, vt2: asm.VReg, addr: Addr) -> Result<(), asm.EncError> {
-        return self.pair(asm.Asm.fp_pair_class(vs), 1, vs.scale(), true, v(vt1), v(vt2), Option.None, addr);
+        return self.pair(vs.pair_class(), 1, vs.scale(), true, v(vt1), v(vt2), Option.None, addr);
     }
 
     // `stp st1/dt1/qt1, ..., addr`.
     pub fn stp_fp(&mut self, vs: VecSize, vt1: asm.VReg, vt2: asm.VReg, addr: Addr) -> Result<(), asm.EncError> {
-        return self.pair(asm.Asm.fp_pair_class(vs), 1, vs.scale(), false, v(vt1), v(vt2), Option.None, addr);
+        return self.pair(vs.pair_class(), 1, vs.scale(), false, v(vt1), v(vt2), Option.None, addr);
     }
 
     // ---- system & atomics ----

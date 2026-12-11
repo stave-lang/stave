@@ -214,14 +214,6 @@ test fn syscalls_0_through_6_exact_words_and_clobbers() {
         "  %1 = intrinsic.syscall6 t2 %0 1 2 3 4 5 6",
         "  ret %1",
         "}",
-        "fn @4 t.sys_rel_owned(t1) -> t2 {",
-        "b0(%0: t1):",
-        "  %1 = intrinsic.syscall0 t2 %0",
-        "  br b1()",
-        "b1():",
-        "  %2 = intrinsic.syscall1 t2 93 %1",
-        "  ret %2",
-        "}",
     ];
     let ld = load_ir(&lines, true);
     let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
@@ -252,8 +244,21 @@ test fn syscalls_0_through_6_exact_words_and_clobbers() {
     debug.assert(has_words(c3.code.as_slice(), &s6_seq), "syscall6 loads x0..x5 then x8 then svc");
 
     // Release mode: cross-block %1 owns callee-saved x19 (`mov x19, x0` after syscall0, `mov x0, x19` in syscall1).
-    let cx_rel = cg.Ctx.new(&ld.m, true, features.baseline(ld.m.target));
-    let c4 = emit_ok(&ld, &cx_rel, 4, true);
+    let rel_lines = [
+        "type t0 int u size",
+        "type t1 int s size",
+        "fn @0 t.sys_rel_owned(t0) -> t1 {",
+        "b0(%0: t0):",
+        "  %1 = intrinsic.syscall0 t1 %0",
+        "  br b1()",
+        "b1():",
+        "  %2 = intrinsic.syscall1 t1 93 %1",
+        "  ret %2",
+        "}",
+    ];
+    let rel_ld = load_ir(&rel_lines, false);
+    let cx_rel = cg.Ctx.new(&rel_ld.m, true, features.baseline(rel_ld.m.target));
+    let c4 = emit_ok(&rel_ld, &cx_rel, 0, true);
     // svc #0; mov x19, x0
     let rel_bind: [u32; 2] = [0xd400_0001, 0xaa00_03f3];
     // mov x0, x19; mov x8, #93; svc #0

@@ -8,6 +8,7 @@ import asm;
 import cg;
 import inst;
 import profile;
+import ir.arith;
 import ir.intrinsics;
 import ir.known;
 import ir.model;
@@ -370,12 +371,30 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             return emit_gpr_call(g, args, 1, n as usize, cg.NONE, false, res);
         }
         Intr.CallOnStack => { return emit_call_on_stack(g, args, res); }
-        Intr.MainAddr => { return addr_of(g, g.cx.main_sym, "__stave_main", res); }
-        Intr.SignalHandlerAddr => { return addr_of(g, g.cx.signal_sym, "__stave_signal", res); }
-        Intr.ThreadStartAddr => { return addr_of(g, g.cx.thread_sym, "__stave_thread_start", res); }
-        Intr.SiteTable => { return addr_of(g, g.cx.site_table_sym, "__stave_site_table", res); }
-        Intr.PcTable => { return addr_of(g, g.cx.pc_table_sym, "__stave_pc_table", res); }
-        Intr.StackTable => { return addr_of(g, g.cx.stack_table_sym, "__stave_stack_table", res); }
+        Intr.MainAddr => {
+            let sym = g.cx.main_sym;
+            return addr_of(g, sym, "__stave_main", res);
+        }
+        Intr.SignalHandlerAddr => {
+            let sym = g.cx.signal_sym;
+            return addr_of(g, sym, "__stave_signal", res);
+        }
+        Intr.ThreadStartAddr => {
+            let sym = g.cx.thread_sym;
+            return addr_of(g, sym, "__stave_thread_start", res);
+        }
+        Intr.SiteTable => {
+            let sym = g.cx.site_table_sym;
+            return addr_of(g, sym, "__stave_site_table", res);
+        }
+        Intr.PcTable => {
+            let sym = g.cx.pc_table_sym;
+            return addr_of(g, sym, "__stave_pc_table", res);
+        }
+        Intr.StackTable => {
+            let sym = g.cx.stack_table_sym;
+            return addr_of(g, sym, "__stave_stack_table", res);
+        }
         Intr.StaticAddr => { return emit_static_addr(g, args, res); }
         Intr.ThreadClone => { return emit_thread_clone(g, args, res); }
         Intr.ThreadBlock => {

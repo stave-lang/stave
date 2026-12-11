@@ -953,7 +953,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let src = if src_sc.is_fp() then Payload.F(g.use_f(x, src_sc)?, src_sc.fp()) else Payload.G(g.use_g(x)?);
     if !has_opt {
         let dst = if to.is_fp() then Payload.F(g.def_f(v)?, to.fp()) else Payload.G(g.def_g(v)?);
-        cast_core(g, kind, src_sc, to, src, dst)?;
+        let _ = cast_core(g, kind, src_sc, to, src, dst)?;
         return Result.Ok(());
     }
     let dst = if to.is_fp() then Payload.F(g.tmp_f()?, to.fp()) else Payload.G(g.tmp_g()?);

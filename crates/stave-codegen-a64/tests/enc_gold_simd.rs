@@ -35,7 +35,6 @@ fn simd_reg(r: &mut Rng) -> &'static str {
 
 const ARRS: [Arr; 7] = Arr::ALL;
 const LANES: [Lane; 4] = [Lane::B, Lane::H, Lane::S, Lane::D];
-const SIGNS: [Sign; 2] = [Sign::Signed, Sign::Unsigned];
 const VBINS: [VBin; 25] = [
     VBin::Add,
     VBin::Sub,
@@ -642,8 +641,8 @@ fn random_and_seq_cases(c: &mut Cases) {
         let l = lane_name(LANES[r.below(4) as usize]);
         let (d, n, m) = (r.vreg(), r.vreg(), r.vreg());
         let (gp, base, idx) = (simd_reg(&mut r), simd_reg(&mut r), simd_reg(&mut r));
-        let imm = r.next();
-        let small = r.next() as u32;
+        let imm = r.next_u64();
+        let small = r.next_u64() as u32;
         let step = match r.below(26) {
             0 => format!("vbin {} {a} {d} {n} {m}", name(VBINS[r.below(25) as usize])),
             1 => format!("vlogic {} {a} {d} {n} {m}", name(VLOGICS[r.below(8) as usize])),

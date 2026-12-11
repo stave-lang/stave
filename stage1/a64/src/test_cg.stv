@@ -164,10 +164,10 @@ test fn lru_cache_prefers_scratch_and_evicts_lru() {
 test fn memcpy_memzero_and_norm_masks_emit_cleanly() {
     let lines = [
         "stave.ir 4 \"aarch64-linux\" debug checked",
+        "decl d0 struct app.S",
         "type t0 int u 8",
         "type t1 mask 8 16",
-        "type t2 decl 0",
-        "decl d0 struct app.S",
+        "type t2 adt d0",
         "shape t2 struct t1 t0",
         "fn @0 app.g() {",
         "b0():",
@@ -194,7 +194,7 @@ test fn bad_types_report_exact_abi_faults() {
         "type t1 float 16",
         "type t2 int u 8",
         "type t3 vec t2 32",
-        "type t4 vec t1 4",
+        "type t4 vec t2 1",
         "fn @0 app.f() {",
         "b0():",
         "  ret",
@@ -205,7 +205,7 @@ test fn bad_types_report_exact_abi_faults() {
     debug.assert(cx.ty(99).is_bad(), "out-of-range type is bad");
     debug.assert(cx.ty(0).is_bad(), "unsized str value is bad");
     debug.assert(cx.ty(3).is_bad(), "256-bit vector is too wide on baseline aarch64");
-    debug.assert(cx.ty(4).is_bad(), "f16 vector lanes rejected on baseline");
+    debug.assert(cx.ty(4).is_bad(), "1-lane vector shape is bad");
     debug.assert(mem.str_bytes(abi.bad_msg(abi.BAD_TYPE_ID)).eq(mem.str_bytes("type id out of range")), "bad type msg");
 }
 

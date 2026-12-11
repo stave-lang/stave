@@ -895,7 +895,6 @@ fn emit_move(g: &mut cg.Cg, dst: PLoc, src: PSrc, ty: PTy) -> Result<(), cg.Faul
                     g.add_imm(cg.s15(), cg.SP, a)?;
                     return g.st(inst.MemSize.X, cg.s15(), cg.SP, o);
                 }
-                _ => { return Result.Err(cg.bad("parallel move across register classes")); }
             }
         }
     }
@@ -1058,7 +1057,8 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
     if tk_kind == model.TM_RET {
         let top = g.m.blk_topnd.as_slice()[b];
         if top != cg.NONE {
-            ret_val(g, g.opnd(top))?;
+            let rv = g.opnd(top);
+            ret_val(g, rv)?;
         }
         return epilogue(g);
     }
@@ -1185,13 +1185,18 @@ pub fn call(
         let loc = locs.as_slice()[k].loc;
         match loc {
             abi.Loc.Stack(so) => {
-                pass_stack_arg(g, g.cx.ty(params[k]), g.opnd(args.lo + (k as% u32)), so as i64)?;
+                let pt = g.cx.ty(params[k]);
+                let arg = g.opnd(args.lo + (k as% u32));
+                pass_stack_arg(g, pt, arg, so as i64)?;
             }
             _ => {}
         }
     }
     for k in 0..params.len() {
-        pass_reg_arg(g, locs.as_slice()[k].loc, g.cx.ty(params[k]), g.opnd(args.lo + (k as% u32)))?;
+        let loc = locs.as_slice()[k].loc;
+        let pt = g.cx.ty(params[k]);
+        let arg = g.opnd(args.lo + (k as% u32));
+        pass_reg_arg(g, loc, pt, arg)?;
     }
     let rt: Option<abi.Ty> = if ret_tid == cg.NONE then Option.None else Option.Some(g.cx.ty(ret_tid));
     let rk = abi.ret(rt);
@@ -1252,13 +1257,18 @@ pub fn call_env(
         let loc = locs.as_slice()[k].loc;
         match loc {
             abi.Loc.Stack(so) => {
-                pass_stack_arg(g, g.cx.ty(params[k]), g.opnd(args.lo + (k as% u32)), so as i64)?;
+                let pt = g.cx.ty(params[k]);
+                let arg = g.opnd(args.lo + (k as% u32));
+                pass_stack_arg(g, pt, arg, so as i64)?;
             }
             _ => {}
         }
     }
     for k in 0..params.len() {
-        pass_reg_arg(g, locs.as_slice()[k].loc, g.cx.ty(params[k]), g.opnd(args.lo + (k as% u32)))?;
+        let loc = locs.as_slice()[k].loc;
+        let pt = g.cx.ty(params[k]);
+        let arg = g.opnd(args.lo + (k as% u32));
+        pass_reg_arg(g, loc, pt, arg)?;
     }
     match env_loc {
         abi.Loc.X(n) => {
@@ -1365,7 +1375,9 @@ fn inst_call(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let sym = g.cx.func_sym(o0.id)?;
     let mut params = vec.Vec::<u32>.new();
     params.extend_from_slice(g.m.fn_params.row(gf));
-    return call(g, sym, o0, true, params.as_slice(), g.ins_ty(i), a.rest(1), g.ins_res(i));
+    let ret_tid = g.ins_ty(i);
+    let res = g.ins_res(i);
+    return call(g, sym, o0, true, params.as_slice(), ret_tid, a.rest(1), res);
 }
 
 fn inst_call_ind(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {

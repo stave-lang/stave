@@ -120,7 +120,7 @@ fn sample(t: &mut vec.Vec<u8>) {
     sample_line(t, "ins_gpr s v0 2 x3 => 601c144e");
     sample_line(t, "ins_elem h v0 1 v2 7 => 4074066e");
     sample_line(t, "umov d x0 v1 1 => 203c184e");
-    sample_line(t, "smov s x0 v1 2 => 202c144e");
+    sample_line(t, "smov s x x0 v1 2 => 202c144e");
     sample_line(t, "movi 4s v0 255 lsl:16 => e047074f");
     sample_line(t, "mvni 8h v0 1 lsl:8 => 20a4006f");
     sample_line(t, "movi_2d v0 0xff00ff00ff00ff00 => 40e5056f");
@@ -1069,7 +1069,8 @@ test fn int_three_same() {
         }
     }
     debug.assert(b.ok_n == 165 && b.err_n == 10, "25 VBin ops x 7 Arr");
-    let fc = b.a.finish().unwrap();
+    let Batch.{ a, next: _, ok_n: _, err_n: _ } = b;
+    let fc = a.finish().unwrap();
     debug.assert(fc.code.len() == 165usize * 4usize, "int three-same code size");
 }
 

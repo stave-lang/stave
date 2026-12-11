@@ -727,7 +727,9 @@ fn select_mem(g: &mut cg.Cg, rc: asm.Reg, h: i64, a: cg.Opnd, bo: cg.Opnd, size:
             k = k + 1;
         }
         if both_vals && has_tail {
-            return select_tail(g, cg.SP, g.home(a.id), cg.SP, g.home(bo.id), cg.SP, h, n8 * 8, size);
+            let ha = g.home(a.id);
+            let hb = g.home(bo.id);
+            return select_tail(g, cg.SP, ha, cg.SP, hb, cg.SP, h, n8 * 8, size);
         }
         return Result.Ok(());
     }
@@ -1077,12 +1079,16 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT {
         let s = sc_of(g, ty)?;
         let v = res_of(g, i)?;
-        return sat(g, op, s, g.arg(args, 0)?, g.arg(args, 1)?, v);
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        return sat(g, op, s, a0, a1, v);
     }
     if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
         let s = sc_of(g, ty)?;
         let v = res_of(g, i)?;
-        return shift(g, op, s, g.arg(args, 0)?, g.arg(args, 1)?, v, site);
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        return shift(g, op, s, a0, a1, v, site);
     }
     if op == tk.IR_T_KW_NEG {
         let s = sc_of(g, ty)?;
@@ -1157,19 +1163,28 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ {
         let s = sc_of(g, ty)?;
         let v = res_of(g, i)?;
-        return count_op(g, op, s, g.arg(args, 0)?, v);
+        let a0 = g.arg(args, 0)?;
+        return count_op(g, op, s, a0, v);
     }
     if op == tk.IR_T_MUL_DOT_WIDE {
-        return mul_wide(g, i, g.arg(args, 0)?, g.arg(args, 1)?);
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        return mul_wide(g, i, a0, a1);
     }
     if op == tk.IR_T_KW_EQ || op == tk.IR_T_KW_NE || op == tk.IR_T_KW_LT || op == tk.IR_T_KW_LE || op == tk.IR_T_KW_GT || op == tk.IR_T_KW_GE {
         let v = res_of(g, i)?;
-        return compare(g, op, g.arg(args, 0)?, g.arg(args, 1)?, v);
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        return compare(g, op, a0, a1, v);
     }
     if op == tk.IR_T_KW_SELECT {
         let v = res_of(g, i)?;
         if ty == cg.NONE { return Result.Err(cg.bad("select type")); }
-        return select_op(g, g.cx.ty(ty), g.arg(args, 0)?, g.arg(args, 1)?, g.arg(args, 2)?, v);
+        let st = g.cx.ty(ty);
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        let a2 = g.arg(args, 2)?;
+        return select_op(g, st, a0, a1, a2, v);
     }
     if op == tk.IR_T_KW_MAKE {
         let v = res_of(g, i)?;
@@ -1361,11 +1376,15 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         return g.put(g.arg(args, 1)?, abi.Ty.Sc(abi.Sc.usize_t()), cg.SP, h + 8);
     }
     if op == tk.IR_T_CHECK_DOT_BOUNDS {
-        return bounds_op(g, g.arg(args, 0)?, g.arg(args, 1)?, site);
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        return bounds_op(g, a0, a1, site);
     }
     if op == tk.IR_T_MEM_DOT_FENCE_STREAM { return Result.Ok(()); }
     if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA {
-        return prefetch_op(g, op, g.arg(args, 0)?, g.arg(args, 1)?);
+        let a0 = g.arg(args, 0)?;
+        let a1 = g.arg(args, 1)?;
+        return prefetch_op(g, op, a0, a1);
     }
     return Result.Err(cg.bad("not a scalar op"));
 }

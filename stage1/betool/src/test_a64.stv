@@ -19,7 +19,7 @@ test fn a64_emit_emits_aarch64_objin_and_masks_unbuilt() {
     let code = cmd_emit.emit_src(mem.str_bytes("a64.ir"), mem.str_bytes(A64_SAMPLE), &mut out, &mut err);
     debug.assert(code == 0 && err.len() == 0, "a64 emit succeeds");
     let s = out.as_slice();
-    debug.assert(has(s, "machine aarch64\npage_size 65536\n"), "aarch64 machine and page size");
+    debug.assert(has(s, "machine aarch64\nbase_addr 4194304\npage_size 65536\n"), "aarch64 machine and page size");
     debug.assert(has(s, "func \"app.helper\" "), "built fn emitted");
     debug.assert(has(s, "rodata \"__stave_strings\" "), "single strings blob emitted");
     debug.assert(has(s, "bss \"app.ZERO\" 8 8\n"), "bss static emitted");
