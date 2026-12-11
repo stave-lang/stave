@@ -34,7 +34,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use stave_ir::ir::ConstId;
 use stave_ir::{Block, CastKind, FuncBuilder, FuncId, IntrinsicId, Op, Operand, Site, StrId, Value};
-use stave_syntax::NodeKind;
+use stave_syntax::{NodeKind, Term};
 
 use crate::Program;
 use crate::decls::DeclKind;
@@ -78,6 +78,9 @@ pub(crate) struct G<'a> {
     /// Per fn instance with constant conditions: the call graph's answers
     /// ([`crate::callgraph::CallGraph::taken`]), keyed in this table.
     pub taken: &'a FxHashMap<InstKey, Box<[bool]>>,
+    /// Lowered as a dynamic x86-64 binary (`dl_open` present in reachable IR); `link_dynamic()`
+    /// folds to `1`, otherwise `0`.
+    pub link_dyn: bool,
     /// The drop schedules of the checked bodies ([`crate::drops`]); `None`: the program was
     /// lowered without a borrow check.
     pub drops: Option<&'a crate::drops::Schedules>,
@@ -306,6 +309,8 @@ pub(crate) struct FnState {
     pub flag_at: usize,
     /// The arms of constant conditions the instance deletes that are being lowered.
     pub deleted: u32,
+    /// Subset of `deleted` whose calls/intrinsics/strings/sites must not be requested (`link_dynamic`).
+    pub pruned: u32,
     pub ret: Ty,
     pub site_consts: Vec<ConstId>,
     /// The values of the int constants made by [`FnCx::int`], by constant index.
@@ -732,6 +737,9 @@ impl<'a> FnCx<'a> {
     // ---------- ids ----------
 
     pub fn req(&mut self, r: Req) -> FuncId {
+        if self.f.pruned > 0 {
+            return FuncId(0);
+        }
         if let Some(&i) = self.req_map.get(&r) {
             return FuncId(i);
         }
@@ -750,6 +758,9 @@ impl<'a> FnCx<'a> {
     }
 
     pub fn string(&mut self, bytes: &[u8]) -> StrId {
+        if self.f.pruned > 0 {
+            return StrId(0);
+        }
         if let Some(&i) = self.str_map.get(bytes) {
             return StrId(i);
         }
@@ -760,6 +771,9 @@ impl<'a> FnCx<'a> {
     }
 
     pub fn intrinsic(&mut self, name: &str) -> IntrinsicId {
+        if self.f.pruned > 0 {
+            return IntrinsicId(0);
+        }
         if let Some(i) = self.intrs.iter().position(|n| n == name) {
             return IntrinsicId(i as u32);
         }
@@ -769,7 +783,7 @@ impl<'a> FnCx<'a> {
 
     /// The site of token `tok` of the current item.
     pub fn site(&mut self, tok: u32) -> Site {
-        if !self.has_body {
+        if self.f.pruned > 0 || !self.has_body {
             return Site::NONE;
         }
         let icx = self.icx;
@@ -2230,6 +2244,9 @@ impl<'a> FnCx<'a> {
     /// where later stages look for it; a caller and that table disagreeing on the row is an
     /// internal error (at `tok`).
     pub fn call_runtime(&mut self, d: DeclId, args: &[Operand], row: Option<Site>, tok: Option<u32>) {
+        if self.f.pruned > 0 {
+            return;
+        }
         let row = row.map(|s| {
             let c = self.f.b.int(s.0 as i128);
             if let Operand::Const(ci) = c {
@@ -2294,6 +2311,69 @@ impl<'a> FnCx<'a> {
         }
     }
 
+    /// Evaluates `if [unsafe(...)] link_dynamic() != 0` / `== 0` (optionally prefixed with `!`)
+    /// using the pass's `link_dyn` mode. Returns `None` for any other condition shape.
+    pub fn link_dyn_cond(&self, n: u32) -> Option<bool> {
+        let kids = self.kids(n);
+        let &c0 = kids.first()?;
+        let icx = self.icx;
+        let mut c = c0;
+        let mut neg = false;
+        for _ in 0..=crate::typeck::MAX_DEPTH {
+            if self.nkind(c) == Some(NodeKind::Unary) && icx.is(icx.a(c), Term::Bang) {
+                c = icx.last_child(c)?;
+                neg = !neg;
+            } else {
+                break;
+            }
+        }
+        if self.nkind(c) != Some(NodeKind::CmpExpr) {
+            return None;
+        }
+        let ckids = self.kids(c);
+        let (&lhs, &opn, &rhs) = (ckids.first()?, ckids.get(1)?, ckids.get(2)?);
+        let op = icx.tk(icx.a(opn));
+        let eq = if op == Term::EqEq as u8 {
+            true
+        } else if op == Term::BangEq as u8 {
+            false
+        } else {
+            return None;
+        };
+        let is_zero = |e: u32| {
+            self.nkind(e) == Some(NodeKind::Primary)
+                && icx.a(e) == icx.end_tok(e)
+                && icx.is(icx.a(e), Term::IntLit)
+                && matches!(crate::literals::parse_int(icx.tok_str(icx.a(e))), Some((0, _)))
+        };
+        let is_link_dyn = |mut e: u32| -> bool {
+            for _ in 0..=crate::typeck::MAX_DEPTH {
+                if self.nkind(e) == Some(NodeKind::Unary) && icx.is(icx.a(e), Term::KwUnsafe) {
+                    let Some(inner) = icx.last_child(e) else { return false };
+                    e = inner;
+                } else {
+                    break;
+                }
+            }
+            if !matches!(self.nkind(e), Some(NodeKind::Primary | NodeKind::Postfix)) {
+                return false;
+            }
+            let a = icx.a(e);
+            let end = icx.end_tok(e);
+            let Some(paren) = end.checked_sub(1) else { return false };
+            if !icx.is(a, Term::Ident) || !icx.is(paren, Term::LParen) || icx.close(paren) != end {
+                return false;
+            }
+            let Some(Target::Intrinsic { decl }) = self.target(paren) else { return false };
+            self.g.prog.decl(*decl).is_some_and(|d| self.g.prog.strings.get(d.name) == "link_dynamic")
+        };
+        if !((is_link_dyn(lhs) && is_zero(rhs)) || (is_zero(lhs) && is_link_dyn(rhs))) {
+            return None;
+        }
+        let raw = if eq { !self.g.link_dyn } else { self.g.link_dyn };
+        Some(raw ^ neg)
+    }
+
     /// The target recorded at token `t`.
     pub fn target(&self, t: u32) -> Option<&'a Target> {
         self.tb().target(t)
@@ -2330,6 +2410,7 @@ impl FnState {
             own_temps: 0,
             flag_at: 0,
             deleted: 0,
+            pruned: 0,
             ret,
             site_consts: Vec::new(),
             kvals: Vec::new(),

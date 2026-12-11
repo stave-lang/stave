@@ -22,6 +22,7 @@ import consteval;
 import decls;
 import generated.node_kinds;
 import generated.terminals;
+import gpu_types;
 import intern;
 import items;
 import lex;
@@ -39,6 +40,7 @@ import traits;
 import ir.types;
 import ir.umap;
 import prims.search;
+import text;
 import std.mem;
 import std.vec;
 
@@ -54,6 +56,10 @@ const K_PARAM: u8 = node_kinds.KIND_PARAM;
 const K_PARAMS: u8 = node_kinds.KIND_PARAMS;
 const K_SELF_PARAM: u8 = node_kinds.KIND_SELF_PARAM;
 const K_TYPE: u8 = node_kinds.KIND_TYPE;
+const K_EXPR_STMT: u8 = node_kinds.KIND_EXPR_STMT;
+const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_UNARY: u8 = node_kinds.KIND_UNARY;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 // Postfix chain states: a value (in `acc`), a fn (its decl in `acc`; in `blo` the bindings row of
 // its written generic arguments, NONE: none written), a module, a path state or value not checked
 // yet, a type named by a path head (its type in `acc`: a built-in type, an impl's `Self`).
@@ -99,6 +105,8 @@ const OLD_CALL: u32 = 0xffff_fefc;
 // arguments are checked without a context, their pending groups take the error type, and the
 // call's value is of it (stage0's `args_only`).
 const ERR_CALL: u32 = 0xffff_fefb;
+// The callee of `k.launch(stream, grid, ...)` (`pos` is the kernel decl id).
+const KLAUNCH_CALL: u32 = 0xffff_fefa;
 const NOT_FOUND: u32 = tc_rows.NOT_FOUND;
 
 // The chain step waiting for the child being checked: none, generic arguments, a call's arguments,
@@ -818,6 +826,27 @@ impl tc_rows.Typeck {
                     p = q;
                     continue;
                 }
+                if self.chain.as_slice()[r] == S_FN && ga == NONE && tk(t, q) == terminals.T_L_PAREN && self.is_kernel_launch(sg, ds, nm, r, seg) {
+                    let kd = self.acc.as_slice()[r];
+                    let close = consteval.close_of(cut, q);
+                    let x = self.fact(seg, tc_facts.T_KERNEL_LAUNCH, kd, 0, 0, 0, NONE, NONE);
+                    self.set_chain(r, S_VAL, UNK);
+                    if close == q + 1 {
+                        let v = self.klaunch_apply(sg, ds, tree, kd, NONE, q, r as% u32);
+                        self.call_done(sg, ds, r, x, v, close);
+                        self.set_chain(r, S_VAL, v);
+                        p = close + 1;
+                        continue;
+                    }
+                    if c == NONE || kind(tree, c as usize) != K_ARGS { return self.chain_lost(r); }
+                    self.pos.as_mut_slice()[r] = close + 1;
+                    self.pend.as_mut_slice()[r] = P_CALL;
+                    self.acc.as_mut_slice()[c as usize] = KLAUNCH_CALL;
+                    self.pos.as_mut_slice()[c as usize] = kd;
+                    self.blo.as_mut_slice()[c as usize] = NONE;
+                    self.fx.call.as_mut_slice()[c as usize] = x;
+                    return true;
+                }
                 self.variant_recv(sg, ds, tree, r, head);
                 if self.path_lost(sg, r, head) {
                     self.set_chain(r, S_VAL, ERR);
@@ -1371,7 +1400,7 @@ impl tc_rows.Typeck {
     }
 
     // The step waiting for child c (finished) of chain r.
-    pub fn chain_apply(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, c: usize) {
+    pub fn chain_apply(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast, r: usize, c: usize) {
         let p = self.pend.as_slice()[r];
         self.pend.as_mut_slice()[r] = P_NONE;
         if p == P_CALL {
@@ -1395,6 +1424,15 @@ impl tc_rows.Typeck {
                 self.set_chain(r, S_VAL, v);
                 return;
             }
+            if callee == KLAUNCH_CALL {
+                let kd = self.pos.as_slice()[c];
+                let paren = tree.tok.as_slice()[c] - 1;
+                let v = self.klaunch_apply(sg, ds, tree, kd, c as% u32, paren, r as% u32);
+                let x = self.fx.call.as_slice()[c];
+                self.call_done(sg, ds, r, x, v, self.pos.as_slice()[r] - 1);
+                self.set_chain(r, S_VAL, v);
+                return;
+            }
             let inst = self.pos.as_slice()[c];
             let b = self.blo.as_slice()[c];
             let ch = self.hint.as_slice()[c];
@@ -1411,7 +1449,7 @@ impl tc_rows.Typeck {
             self.coerce(&sg.cx.tab, c, want, NONE);
             // an element of a value of the error type is of it
             let b_err = base == ERR || consteval.has_error(&sg.cx.tab, base);
-            let v = if b_err then ERR else self.index_value(&mut sg.cx.tab, tree, base, c);
+            let v = if b_err then ERR else self.index_value(&mut sg.cx.tab, t, tree, base, r, c);
             if !b_err && base != UNK && base != NONE && v != UNK && v != ERR {
                 let tab = &sg.cx.tab;
                 let inner = peel_refs(tab, base);
@@ -2526,6 +2564,7 @@ impl tc_rows.Typeck {
         if callee == NONE || callee == UNK { return UNK; }
         let n = tree.kids.row(r).len();
         if callee == OLD_CALL { return if j == 0 && n == 1 then self.hint.as_slice()[r] else NONE; }
+        if callee == KLAUNCH_CALL { return self.klaunch_param_ty(sg, self.pos.as_slice()[r], n, j); }
         if callee == ERR_CALL { return NONE; }
         if callee == FN_VALUE {
             let inst = self.pos.as_slice()[r];
@@ -3002,9 +3041,125 @@ impl tc_rows.Typeck {
         return tab.key(types.TK_RANGE, us, if incl then 1u32 else 0u32);
     }
 
+    fn is_kernel_launch(&self, sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, r: usize, seg: u32) -> bool {
+        if !sg.gpu.gt.present() { return false; }
+        let k = self.acc.as_slice()[r];
+        if k == NONE || (k as usize) >= ds.decls() || (ds.flags.as_slice()[k as usize] & decls.F_KERNEL) == 0 { return false; }
+        let sym = nm.tok_str.as_slice()[seg as usize];
+        return sym != NONE && text.eq_str(nm.tab.text(sym as usize), "launch");
+    }
+
+    fn klaunch_arity(&self, sg: &sigs.Sigs, k: u32) -> usize {
+        if k == NONE || (k as usize) >= sg.params.rows() { return 2; }
+        let np = sg.params.row(k as usize).len();
+        return 2 + (if np >= 1 then np - 1 else 0);
+    }
+
+    fn klaunch_adt(&self, tab: &mut types.Table, adt: u32, targ: u32) -> u32 {
+        if adt == NONE { return UNK; }
+        tab.begin();
+        if targ != NONE { tab.push_garg(types.GA_TYPE, targ, 0); }
+        return tab.intern(types.TK_ADT, adt, 0);
+    }
+
+    fn klaunch_param_ty(&mut self, sg: &mut sigs.Sigs, k: u32, n: usize, j: usize) -> u32 {
+        let want = self.klaunch_arity(sg, k);
+        if n != want { return NONE; }
+        if !self.gt.present() { return UNK; }
+        let g_stream = self.gt.stream;
+        let g_grid1 = self.gt.grid1;
+        let g_grid2 = self.gt.grid2;
+        let g_buf = self.gt.buf;
+        if j == 0 {
+            let st = self.klaunch_adt(&mut sg.cx.tab, g_stream, NONE);
+            return if st == UNK then UNK else sg.cx.tab.mk_ref(false, st);
+        }
+        if j == 1 {
+            let wk = if (k as usize) < sg.gpu.witness_kind.len() then sg.gpu.witness_kind.as_slice()[k as usize] else gpu_types.WIT_NONE;
+            let gad = if wk == gpu_types.WIT_2D then g_grid2 else g_grid1;
+            return self.klaunch_adt(&mut sg.cx.tab, gad, NONE);
+        }
+        let pi = 1 + (j - 2);
+        let pks = sg.gpu.param_row(k);
+        let ptys = sg.params.row(k as usize);
+        if pi >= pks.len() || pi >= ptys.len() { return ERR; }
+        let pk = pks[pi];
+        let pty = ptys[pi];
+        if pty == ERR || pty == NONE { return ERR; }
+        if pk == gpu_types.PK_VALUE { return self.known(pty); }
+        if pk == gpu_types.PK_IN || pk == gpu_types.PK_OUT || pk == gpu_types.PK_ATOMIC_OUT {
+            if sg.cx.tab.tag_of(pty) != types.TK_ADT { return ERR; }
+            let xs = sg.cx.tab.x(pty);
+            if xs.len() < 3 || xs[0] != types.GA_TYPE || xs[1] == ERR { return ERR; }
+            let elem = xs[1];
+            let b = self.klaunch_adt(&mut sg.cx.tab, g_buf, elem);
+            if b == UNK { return UNK; }
+            return sg.cx.tab.mk_ref(pk != gpu_types.PK_IN, b);
+        }
+        return ERR;
+    }
+
+    fn klaunch_apply(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, k: u32, args: u32, paren: u32, at: u32) -> u32 {
+        let want = self.klaunch_arity(sg, k);
+        let n = if args == NONE then 0usize else tree.kids.row(args as usize).len();
+        if n != want { return self.arity(sg, tree, args, paren, at, want, n, k); }
+        for j in 0..n {
+            let a = self.base + tree.kids.row(args as usize)[j] as usize;
+            let p = self.klaunch_param_ty(sg, k, n, j);
+            if p == NONE || p == ERR || p == UNK {
+                let _ = self.force_at(a);
+                continue;
+            }
+            let why = if j >= 2 then param_why(tree, ds, k, 1 + (j - 2)) else NONE;
+            self.coerce_arg(&sg.cx.tab, a, p, why, k);
+        }
+        if self.res == NONE || self.gt.launch == NONE || self.gt.error_ty == NONE { return self.err(); }
+        let g_launch = self.gt.launch;
+        let g_err = self.gt.error_ty;
+        let g_res = self.res;
+        let lt = self.klaunch_adt(&mut sg.cx.tab, g_launch, NONE);
+        let et = self.klaunch_adt(&mut sg.cx.tab, g_err, NONE);
+        let tab = &mut sg.cx.tab;
+        tab.begin();
+        tab.push_garg(types.GA_TYPE, lt, 0);
+        tab.push_garg(types.GA_TYPE, et, 0);
+        return tab.intern(types.TK_ADT, g_res, 0);
+    }
+
+    fn in_assign_lhs(&self, t: &lex.Tokens, tree: &ast.Ast, post: usize) -> bool {
+        let mut child = post;
+        let mut k = self.st_row.len();
+        while k > 0 {
+            k = k - 1;
+            let p = self.st_row.as_slice()[k] as usize;
+            if p == post { continue; }
+            let pk = kind(tree, p);
+            if pk == K_EXPR_STMT {
+                let pks = tree.kids.row(p);
+                return pks.len() >= 3 && self.base + pks[0] as usize == child;
+            }
+            if pk == K_UNARY {
+                let pks = tree.kids.row(p);
+                let pt = tree.tok.as_slice()[p];
+                if pks.len() == 1 && self.base + pks[0] as usize == child && tk(t, pt) == terminals.T_AMP && pt + 1 < tree.tok_end.as_slice()[p] && tk(t, pt + 1) == terminals.T_KW_MUT {
+                    return true;
+                }
+                child = p;
+                continue;
+            }
+            if pk == K_POSTFIX || pk == K_PRIMARY {
+                child = p;
+                continue;
+            }
+            break;
+        }
+        return false;
+    }
+
     // `base[e]`: an element of an array, slice, or `std.vec.Vec` (through references), a slice
-    // place for a range.
-    fn index_value(&mut self, tab: &mut types.Table, tree: &ast.Ast, base: u32, e: usize) -> u32 {
+    // place for a range. Direct `Out`/`AtomicOut` indexing on write LHS and `Shared` indexing are
+    // typed here so downstream GPU safety passes report `E1103`/`E0803` instead of `E0206`.
+    fn index_value(&mut self, tab: &mut types.Table, t: &lex.Tokens, tree: &ast.Ast, base: u32, post: usize, e: usize) -> u32 {
         if base == UNK { return UNK; }
         if base == NONE { return self.err(); }
         if base == ERR || consteval.has_error(tab, base) { return ERR; }
@@ -3018,7 +3173,23 @@ impl tc_rows.Typeck {
             let xs = tab.x(inner);
             if xs.len() != 3 || xs[0] != types.GA_TYPE { return ERR; }
             elem = xs[1];
-        } else {
+        } else if tag == types.TK_ADT && self.gt.present() && kind(tree, e) != K_RANGE {
+            let adt = tab.a_of(inner);
+            let is_out = (adt == self.gt.out_ty || adt == self.gt.atomic_out) && self.in_assign_lhs(t, tree, post);
+            let is_sh = adt == self.gt.shared;
+            if is_out || is_sh {
+                let xs = tab.x(inner);
+                if xs.len() >= 3 && xs[0] == types.GA_TYPE && xs[1] != ERR && (xs[1] as usize) < tab.len() {
+                    let arg0 = xs[1];
+                    if is_sh && (tab.tag_of(arg0) == types.TK_ARRAY || tab.tag_of(arg0) == types.TK_SLICE) {
+                        elem = tab.a_of(arg0);
+                    } else {
+                        elem = arg0;
+                    }
+                }
+            }
+        }
+        if elem == NONE {
             // E0206 `[]` at the `[`: the element is of the error type (stage0's `index`)
             let at = tree.tok.as_slice()[e] - 1;
             self.report_span(206, tc_rows.C_INDEX, at, at, NONE, base, NONE, NONE);

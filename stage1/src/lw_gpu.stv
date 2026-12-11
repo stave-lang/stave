@@ -1,0 +1,565 @@
+// GPU kernel extraction, PTX compilation, and `.stave.gpu` descriptor builder.
+import ast;
+import bkinds;
+import callgraph;
+import captures;
+import decls;
+import files;
+import gpu_reach;
+import gpu_types;
+import intern;
+import items;
+import lex;
+import lw;
+import lw_known;
+import lw_sub;
+import mir;
+import modules;
+import sigs;
+import source;
+import stmts;
+import tc_rows;
+import ir.bfindings;
+import ir.bytes;
+import ir.canon;
+import ir.features;
+import ir.generated.ir_text_terminals as irt;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import obj.image;
+import opt.base;
+import opt.clean;
+import opt.decide;
+import opt.edits;
+import opt.expand;
+import opt.facts;
+import prims.col;
+import prims.ragged;
+import ptx.cx;
+import ptx.module;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+const GPU_TARGET_STR: &str = "gpu-sm86";
+
+const CHECK_BOUNDS: u32 = 0;
+const CHECK_OVERFLOW: u32 = 1;
+const CHECK_DIV_ZERO: u32 = 2;
+const CHECK_SHIFT: u32 = 3;
+
+pub struct GpuData {
+    pub ptx: ragged.Ragged<u8>,
+    pub entry: ragged.Ragged<u8>,
+    pub names: ragged.Ragged<u8>,
+    pub flags: vec.Vec<u32>,
+    pub n_params: vec.Vec<u32>,
+    pub shared_bytes: vec.Vec<u32>,
+    pub site_lo: vec.Vec<u32>,
+    pub site_n: vec.Vec<u32>,
+    pub site_file: ragged.Ragged<u8>,
+    pub site_line: vec.Vec<u32>,
+    pub site_col: vec.Vec<u32>,
+    pub site_kind: vec.Vec<u32>,
+}
+
+impl GpuData {
+    pub fn empty() -> GpuData {
+        return GpuData.{
+            ptx: ragged.Ragged::<u8>.new(),
+            entry: ragged.Ragged::<u8>.new(),
+            names: ragged.Ragged::<u8>.new(),
+            flags: vec.Vec::<u32>.new(),
+            n_params: vec.Vec::<u32>.new(),
+            shared_bytes: vec.Vec::<u32>.new(),
+            site_lo: vec.Vec::<u32>.new(),
+            site_n: vec.Vec::<u32>.new(),
+            site_file: ragged.Ragged::<u8>.new(),
+            site_line: vec.Vec::<u32>.new(),
+            site_col: vec.Vec::<u32>.new(),
+            site_kind: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn count(&self) -> usize {
+        return self.flags.len();
+    }
+}
+
+fn ensure_intr(m: &mut model.Module, name: &str) -> u32 {
+    let want = mem.str_bytes(name);
+    for r in 0..m.intr.rows() {
+        if m.intr.row(r).eq(want) { return r as% u32; }
+    }
+    let idx_r = m.intr.rows() as% u32;
+    m.intr.push_row(want);
+    return idx_r;
+}
+
+fn find_entry_fn(fn_nodes: &ragged.Ragged<u32>, m: &model.Module, kn: u32) -> usize {
+    for f in 0..fn_nodes.rows() {
+        let row = fn_nodes.row(f);
+        for k in 0..row.len() {
+            if row[k] == kn && m.has_body(f) { return f; }
+        }
+    }
+    for f in 0..m.fns() {
+        if m.has_body(f) { return f; }
+    }
+    return 0;
+}
+
+fn drop_first_param(m: &mut model.Module, f: usize) {
+    let mut out = ragged.Ragged::<u32>.new();
+    for i in 0..m.fns() {
+        let row = m.fn_params.row(i);
+        if i == f && row.len() > 0 {
+            out.push_row(&row[1..row.len()]);
+        } else {
+            out.push_row(row);
+        }
+    }
+    m.fn_params = out;
+}
+
+fn rewrite_witness_param(m: &mut model.Module, f: usize, is_2d: bool) -> bool {
+    let ps = m.fn_params.row(f);
+    if ps.len() == 0 { return false; }
+    let wit_ty = ps[0];
+    let u32_ty = m.types.int(false, types.W_32);
+    let i_tx = ensure_intr(m, "tid_x");
+    let i_bx = ensure_intr(m, "ctaid_x");
+    let i_dx = ensure_intr(m, "ntid_x");
+    let i_ty = if is_2d then ensure_intr(m, "tid_y") else 0;
+    let i_by = if is_2d then ensure_intr(m, "ctaid_y") else 0;
+    let i_dy = if is_2d then ensure_intr(m, "ntid_y") else 0;
+
+    let b0 = m.fn_blk_lo.as_slice()[f] as usize;
+    let p0_val = m.blk_val_lo.as_slice()[b0];
+    let p_n = m.blk_param_n.as_slice()[b0];
+    if p_n == 0 { return false; }
+
+    let mut e = edits.Edit.new(&*m, f);
+    let il0 = m.blk_ins_lo.as_slice()[b0] as usize;
+    let in0 = m.blk_ins_n.as_slice()[b0] as usize;
+    let mut last_slot = NONE;
+    for k in 0..in0 {
+        if m.ins_op.as_slice()[il0 + k] == irt.IR_T_KW_SLOT {
+            last_slot = k as% u32;
+        } else {
+            break;
+        }
+    }
+    let at = if last_slot == NONE then e.at_start(0) else e.after(last_slot as usize);
+
+    let v_lx = e.value(u32_ty);
+    e.insert(at, irt.IR_T_INTR, i_tx, u32_ty, 0, 0, NONE, v_lx);
+    let v_ly = if is_2d then e.value(u32_ty) else NONE;
+    if is_2d { e.insert(at, irt.IR_T_INTR, i_ty, u32_ty, 0, 0, NONE, v_ly); }
+    let v_bx = e.value(u32_ty);
+    e.insert(at, irt.IR_T_INTR, i_bx, u32_ty, 0, 0, NONE, v_bx);
+    let v_by = if is_2d then e.value(u32_ty) else NONE;
+    if is_2d { e.insert(at, irt.IR_T_INTR, i_by, u32_ty, 0, 0, NONE, v_by); }
+    let v_dx = e.value(u32_ty);
+    e.insert(at, irt.IR_T_INTR, i_dx, u32_ty, 0, 0, NONE, v_dx);
+    let v_dy = if is_2d then e.value(u32_ty) else NONE;
+    if is_2d { e.insert(at, irt.IR_T_INTR, i_dy, u32_ty, 0, 0, NONE, v_dy); }
+
+    let v_wit = e.value(wit_ty);
+    let olo = col.ids(m.opnd_kind.len());
+    let _ = edits.value_operand(m, v_lx);
+    if is_2d { let _ = edits.value_operand(m, v_ly); }
+    let _ = edits.value_operand(m, v_bx);
+    if is_2d { let _ = edits.value_operand(m, v_by); }
+    let _ = edits.value_operand(m, v_dx);
+    if is_2d { let _ = edits.value_operand(m, v_dy); }
+    let on: u32 = if is_2d then 6 else 3;
+    e.insert(at, irt.IR_T_KW_MAKE, NONE, wit_ty, olo, on, NONE, v_wit);
+
+    e.replace(p0_val, v_wit);
+    e.apply(m);
+
+    m.blk_val_lo.as_mut_slice()[b0] = p0_val + 1;
+    m.blk_param_n.as_mut_slice()[b0] = p_n - 1;
+    drop_first_param(m, f);
+    return true;
+}
+
+fn devirtualize(m: &mut model.Module) {
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let nv = m.fn_val_n.as_slice()[f] as usize;
+        let mut def_ins = col.filled(nv, NONE);
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        for b in blo..blo + nb {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            let inn = m.blk_ins_n.as_slice()[b] as usize;
+            for i in il..il + inn {
+                let r = m.ins_res.as_slice()[i];
+                if r != NONE && (r as usize) < nv { def_ins.as_mut_slice()[r as usize] = i as% u32; }
+                if m.ins_op.as_slice()[i] != irt.IR_T_CALL_DOT_IND || m.ins_opnd_n.as_slice()[i] == 0 { continue; }
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                let ok = m.opnd_kind.as_slice()[ol];
+                if ok == model.O_FUNC {
+                    m.ins_op.as_mut_slice()[i] = irt.IR_T_KW_CALL;
+                } else if ok == model.O_VALUE {
+                    let v = m.opnd_id.as_slice()[ol] as usize;
+                    if v < nv {
+                        let di = def_ins.as_slice()[v];
+                        if di != NONE && m.ins_op.as_slice()[di as usize] == irt.IR_T_FN_DOT_MAKE && m.ins_opnd_n.as_slice()[di as usize] >= 1 {
+                            let fn_ol = m.ins_opnd_lo.as_slice()[di as usize] as usize;
+                            if m.opnd_kind.as_slice()[fn_ol] == model.O_FUNC {
+                                let fn_id = m.opnd_id.as_slice()[fn_ol];
+                                m.opnd_kind.as_mut_slice()[ol] = model.O_FUNC;
+                                m.opnd_id.as_mut_slice()[ol] = fn_id;
+                                m.ins_op.as_mut_slice()[i] = irt.IR_T_KW_CALL;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn has_calls_in(m: &model.Module, f: usize) -> bool {
+    if !m.has_body(f) { return false; }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    for b in blo..blo + nb {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let inn = m.blk_ins_n.as_slice()[b] as usize;
+        for i in il..il + inn {
+            let op = m.ins_op.as_slice()[i];
+            if op == irt.IR_T_KW_CALL || op == irt.IR_T_CALL_DOT_IND { return true; }
+        }
+    }
+    return false;
+}
+
+fn check_kind_for(m: &model.Module, i: usize) -> u32 {
+    let op = m.ins_op.as_slice()[i];
+    if op == irt.IR_T_KW_DIV || op == irt.IR_T_KW_REM || op == irt.IR_T_PANIC_DOT_DIV_BY_ZERO {
+        if op == irt.IR_T_PANIC_DOT_DIV_BY_ZERO { return CHECK_DIV_ZERO; }
+        let t = m.ins_ty.as_slice()[i];
+        if t != NONE && vtypes.classify(m, t).k == vtypes.K_INT { return CHECK_DIV_ZERO; }
+    }
+    if op == irt.IR_T_KW_SHL || op == irt.IR_T_KW_SHR { return CHECK_SHIFT; }
+    if op == irt.IR_T_KW_ADD || op == irt.IR_T_KW_SUB || op == irt.IR_T_KW_MUL || op == irt.IR_T_KW_NEG || op == irt.IR_T_PANIC_DOT_OVERFLOW {
+        if op == irt.IR_T_PANIC_DOT_OVERFLOW { return CHECK_OVERFLOW; }
+        let t = m.ins_ty.as_slice()[i];
+        if t != NONE && vtypes.classify(m, t).k == vtypes.K_INT { return CHECK_OVERFLOW; }
+    }
+    return CHECK_BOUNDS;
+}
+
+fn lookup_kernel_node(cg: &callgraph.Graph, kdecl: u32) -> u32 {
+    if (kdecl as usize) < cg.of_decl.len() {
+        let n = cg.of_decl.as_slice()[kdecl as usize];
+        if n != NONE { return n; }
+    }
+    for i in 0..cg.nodes() {
+        if cg.kind.as_slice()[i] == callgraph.NK_FN && cg.decl.as_slice()[i] == kdecl { return i as% u32; }
+    }
+    return NONE;
+}
+
+fn push_msg(out: &mut vec.Vec<u8>, s: &str) {
+    bytes.push_str(out, s);
+}
+
+// Lowers all launched kernels into PTX and extracts their metadata and site tables.
+// Caller must keep `sg.cx.tab` and `tc.tq` adopted into `lo` across this call.
+pub fn compile_all(
+    lo: &mut lw.Lower,
+    kernels: &[u32],
+    kr: &gpu_reach.KernelReach,
+    cg: &callgraph.Graph,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    set: &source.SourceSet,
+    toks: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    tc: &tc_rows.Typeck,
+    st: &stmts.Stmts,
+    cp: &captures.Captures,
+    mr: &mir.Mir,
+    kn: &lw_known.Known,
+    x86: bool,
+) -> Result<GpuData, vec.Vec<u8>> {
+    let mut data = GpuData.empty();
+    if kernels.len() == 0 { return Result.Ok(data); }
+    let gpu_target = bytes.target_row(mem.str_bytes(GPU_TARGET_STR));
+    if gpu_target == NONE {
+        let mut e = vec.Vec::<u8>.new();
+        push_msg(&mut e, "missing gpu-sm86 target row");
+        return Result.Err(e);
+    }
+    let gpu_base = features.baseline(gpu_target);
+
+    for ki in 0..kernels.len() {
+        let kdecl = kernels[ki];
+        let kname = nm.tab.text(ds.name.as_slice()[kdecl as usize] as usize);
+        let cnode = lookup_kernel_node(cg, kdecl);
+        if cnode == NONE {
+            let mut e = vec.Vec::<u8>.new();
+            push_msg(&mut e, "kernel ");
+            e.extend_from_slice(kname);
+            push_msg(&mut e, ": no callgraph node");
+            return Result.Err(e);
+        }
+        let is_2d = (kdecl as usize) < sg.gpu.witness_kind.len() && sg.gpu.witness_kind.as_slice()[kdecl as usize] == gpu_types.WIT_2D;
+        let coll = kr.node_has_collective(cnode) || kr.node_has_warp_op(cnode);
+        let shared = kr.node_shared_bytes(cnode);
+
+        let mut km = model.Module.new();
+        let sub = lw_sub.lower_nodes(lo, &mut km, cg, &[cnode], sg, ds, fl, md, nm, set, toks, cut, tree, tc, st, cp, mr, kn, x86, gpu_target, gpu_base);
+        if sub.status != lw_sub.SUB_OK {
+            let mut e = vec.Vec::<u8>.new();
+            push_msg(&mut e, "kernel ");
+            e.extend_from_slice(kname);
+            push_msg(&mut e, ": ");
+            e.extend_from_slice(sub.err_msg.as_slice());
+            return Result.Err(e);
+        }
+
+        let mut entry_f = find_entry_fn(&sub.fn_nodes, &km, cnode);
+        let r0 = canon.canon_remap(&mut km);
+        if entry_f < r0.len() && r0.as_slice()[entry_f] != NONE { entry_f = r0.as_slice()[entry_f] as usize; }
+
+        if !rewrite_witness_param(&mut km, entry_f, is_2d) {
+            let mut e = vec.Vec::<u8>.new();
+            push_msg(&mut e, "kernel ");
+            e.extend_from_slice(kname);
+            push_msg(&mut e, ": invalid thread witness parameter");
+            return Result.Err(e);
+        }
+        let r1 = canon.canon_remap(&mut km);
+        if entry_f < r1.len() && r1.as_slice()[entry_f] != NONE { entry_f = r1.as_slice()[entry_f] as usize; }
+
+        devirtualize(&mut km);
+        match bfindings.remove_proven_checks(&mut km, true) {
+            Result.Ok(rem) => {
+                if entry_f < rem.remap.len() && rem.remap.as_slice()[entry_f] != NONE {
+                    entry_f = rem.remap.as_slice()[entry_f] as usize;
+                }
+            }
+            Result.Err(msg) => {
+                let mut e = vec.Vec::<u8>.new();
+                push_msg(&mut e, "kernel ");
+                e.extend_from_slice(kname);
+                push_msg(&mut e, ": ");
+                e.extend_from_slice(msg.as_slice());
+                return Result.Err(e);
+            }
+        }
+        km.mode = model.MODE_RELEASE;
+        km.main = model.NONE;
+
+        let mut lim = decide.Limits.table();
+        lim.threshold = 0;
+        lim.cap = 0;
+        lim.slot_callee = 0;
+        lim.slot_caller = 0;
+        lim.unbounded = true;
+
+        let mut round: usize = 0;
+        while round < 16 {
+            let _ = clean.run(&mut km);
+            let rc = canon.canon_remap(&mut km);
+            if entry_f < rc.len() && rc.as_slice()[entry_f] != NONE { entry_f = rc.as_slice()[entry_f] as usize; }
+            if !has_calls_in(&km, entry_f) { break; }
+            let fx = facts.build(&km);
+            let dec = decide.decide(&km, &fx, &lim);
+            expand.run(&mut km, &fx, &dec);
+            let rx = canon.canon_remap(&mut km);
+            if entry_f < rx.len() && rx.as_slice()[entry_f] != NONE { entry_f = rx.as_slice()[entry_f] as usize; }
+            round = round + 1;
+        }
+        let _ = clean.run(&mut km);
+        base.run(&mut km);
+        let rb = canon.canon_remap(&mut km);
+        if entry_f < rb.len() && rb.as_slice()[entry_f] != NONE { entry_f = rb.as_slice()[entry_f] as usize; }
+
+        if has_calls_in(&km, entry_f) {
+            let mut e = vec.Vec::<u8>.new();
+            push_msg(&mut e, "kernel ");
+            e.extend_from_slice(kname);
+            push_msg(&mut e, ": unresolved device call after inlining");
+            return Result.Err(e);
+        }
+
+        for f in 0..km.fns() {
+            if f != entry_f {
+                km.fn_blk_n.as_mut_slice()[f] = 0;
+                km.fn_val_n.as_mut_slice()[f] = 0;
+                km.fn_const_n.as_mut_slice()[f] = 0;
+                let flags = km.fn_flags.as_slice()[f] & ~model.F_BODY;
+                km.fn_flags.as_mut_slice()[f] = flags;
+            }
+        }
+        let rp = canon.canon_remap(&mut km);
+        if entry_f < rp.len() && rp.as_slice()[entry_f] != NONE { entry_f = rp.as_slice()[entry_f] as usize; }
+
+        let mut ptx_bytes = vec.Vec::<u8>.new();
+        match module.emit(&km, &mut ptx_bytes) {
+            Result.Ok(()) => {}
+            Result.Err(why) => {
+                let mut e = vec.Vec::<u8>.new();
+                push_msg(&mut e, "kernel ");
+                e.extend_from_slice(kname);
+                push_msg(&mut e, ": PTX emit: ");
+                e.extend_from_slice(why.as_slice());
+                return Result.Err(e);
+            }
+        }
+        ptx_bytes.push(0);
+
+        let mut entry_sym = vec.Vec::<u8>.new();
+        cx.push_name(&km, entry_f, &mut entry_sym);
+        entry_sym.push(0);
+
+        let fl_bits: u32 = (if is_2d then 1u32 else 0u32) | (if coll then 2u32 else 0u32);
+        let n_params = (km.fn_params.row(entry_f).len() + 2) as% u32;
+
+        let slo = col.ids(data.site_line.len());
+        let ns = km.site_line.len();
+        let mut kinds = col.filled(ns, CHECK_BOUNDS);
+        let blo = km.fn_blk_lo.as_slice()[entry_f] as usize;
+        let nb = km.fn_blk_n.as_slice()[entry_f] as usize;
+        for b in blo..blo + nb {
+            let il = km.blk_ins_lo.as_slice()[b] as usize;
+            let inn = km.blk_ins_n.as_slice()[b] as usize;
+            for i in il..il + inn {
+                let s = km.ins_site.as_slice()[i];
+                if s != NONE && (s as usize) < ns {
+                    let ck = check_kind_for(&km, i);
+                    if ck != CHECK_BOUNDS { kinds.as_mut_slice()[s as usize] = ck; }
+                }
+            }
+        }
+        for s in 0..ns {
+            data.site_file.push_row(km.site_file.row(s));
+            data.site_line.push(km.site_line.as_slice()[s]);
+            data.site_col.push(km.site_col.as_slice()[s]);
+            data.site_kind.push(kinds.as_slice()[s]);
+        }
+
+        data.ptx.push_row(ptx_bytes.as_slice());
+        data.entry.push_row(entry_sym.as_slice());
+        data.names.push_row(kname);
+        data.flags.push(fl_bits);
+        data.n_params.push(n_params);
+        data.shared_bytes.push(if shared > 0xffff_ffffu64 then 0xffff_ffffu32 else shared as% u32);
+        data.site_lo.push(slo);
+        data.site_n.push(ns as% u32);
+    }
+    return Result.Ok(data);
+}
+
+fn wr32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off] = (v & 0xff) as% u8;
+    buf[off + 1] = ((v >> 8) & 0xff) as% u8;
+    buf[off + 2] = ((v >> 16) & 0xff) as% u8;
+    buf[off + 3] = ((v >> 24) & 0xff) as% u8;
+}
+
+fn wr64(buf: &mut [u8], off: usize, v: u64) {
+    wr32(buf, off, (v & 0xffff_ffff) as% u32);
+    wr32(buf, off + 4, (v >> 32) as% u32);
+}
+
+fn mk_name(prefix: &str, a: usize, b: usize) -> vec.Vec<u8> {
+    let mut n = vec.Vec::<u8>.new();
+    bytes.push_str(&mut n, prefix);
+    bytes.push_u64(&mut n, a as u64);
+    n.push(95);
+    bytes.push_u64(&mut n, b as u64);
+    return n;
+}
+
+// Emits `.stave.gpu` symbols and relocations for `gpu` when `gpu.count() > 0`.
+pub fn emit_into_image(img: &mut image.Image, tbl_sym: u32, gpu: &GpuData) {
+    let nk = gpu.count();
+    if nk == 0 || tbl_sym == idx.NONE { return; }
+
+    let mut ptx_syms = vec.Vec::<u32>.with_capacity(nk);
+    let mut ent_syms = vec.Vec::<u32>.with_capacity(nk);
+    let mut nm_syms = vec.Vec::<u32>.with_capacity(nk);
+    let mut sites_syms = vec.Vec::<u32>.with_capacity(nk);
+
+    for k in 0..nk {
+        let ps = img.declare(mk_name("__stave_gpu_ptx_", k, 0).as_slice());
+        let _ = img.define_gpu(ps, gpu.ptx.row(k), 1);
+        ptx_syms.push(ps);
+
+        let es = img.declare(mk_name("__stave_gpu_ent_", k, 0).as_slice());
+        let _ = img.define_gpu(es, gpu.entry.row(k), 1);
+        ent_syms.push(es);
+
+        let ns_id = img.declare(mk_name("__stave_gpu_name_", k, 0).as_slice());
+        let _ = img.define_gpu(ns_id, gpu.names.row(k), 1);
+        nm_syms.push(ns_id);
+
+        let slo = gpu.site_lo.as_slice()[k] as usize;
+        let n_sites = gpu.site_n.as_slice()[k] as usize;
+        if n_sites == 0 {
+            sites_syms.push(NONE);
+        } else {
+            let mut f_syms = vec.Vec::<u32>.with_capacity(n_sites);
+            for s in 0..n_sites {
+                let fb = gpu.site_file.row(slo + s);
+                let fs = img.declare(mk_name("__stave_gpu_sfile_", k, s).as_slice());
+                let _ = img.define_gpu(fs, fb, 1);
+                f_syms.push(fs);
+            }
+            let mut sbuf = col.filled(n_sites * 24, 0u8);
+            for s in 0..n_sites {
+                let off = s * 24;
+                wr32(sbuf.as_mut_slice(), off + 8, gpu.site_file.row(slo + s).len() as% u32);
+                wr32(sbuf.as_mut_slice(), off + 12, gpu.site_line.as_slice()[slo + s]);
+                wr32(sbuf.as_mut_slice(), off + 16, gpu.site_col.as_slice()[slo + s]);
+                wr32(sbuf.as_mut_slice(), off + 20, gpu.site_kind.as_slice()[slo + s]);
+            }
+            let ss = img.declare(mk_name("__stave_gpu_sites_", k, 0).as_slice());
+            let _ = img.define_gpu(ss, sbuf.as_slice(), 8);
+            for s in 0..n_sites {
+                let _ = img.add_reloc((s * 24) as% u32, image.R_ABS64, f_syms.as_slice()[s], 0);
+            }
+            sites_syms.push(ss);
+        }
+    }
+
+    let mut tbl = col.filled(16 + nk * 72, 0u8);
+    wr64(tbl.as_mut_slice(), 0, nk as u64);
+    wr64(tbl.as_mut_slice(), 8, 0u64);
+    for k in 0..nk {
+        let off = 16 + k * 72;
+        let nlen = gpu.names.row(k).len() as% u32;
+        let elen = (if gpu.entry.row(k).len() > 0 then gpu.entry.row(k).len() - 1 else 0) as% u32;
+        let plen = (if gpu.ptx.row(k).len() > 0 then gpu.ptx.row(k).len() - 1 else 0) as u64;
+        wr32(tbl.as_mut_slice(), off + 24, nlen);
+        wr32(tbl.as_mut_slice(), off + 28, gpu.flags.as_slice()[k]);
+        wr32(tbl.as_mut_slice(), off + 32, gpu.n_params.as_slice()[k]);
+        wr32(tbl.as_mut_slice(), off + 36, gpu.shared_bytes.as_slice()[k]);
+        wr32(tbl.as_mut_slice(), off + 48, gpu.site_n.as_slice()[k]);
+        wr32(tbl.as_mut_slice(), off + 52, elen);
+        wr64(tbl.as_mut_slice(), off + 56, plen);
+    }
+    let _ = img.define_gpu(tbl_sym, tbl.as_slice(), 8);
+    for k in 0..nk {
+        let off = (16 + k * 72) as% u32;
+        let _ = img.add_reloc(off, image.R_ABS64, ptx_syms.as_slice()[k], 0);
+        let _ = img.add_reloc(off + 8, image.R_ABS64, ent_syms.as_slice()[k], 0);
+        let _ = img.add_reloc(off + 16, image.R_ABS64, nm_syms.as_slice()[k], 0);
+        let ss = sites_syms.as_slice()[k];
+        if ss != NONE { let _ = img.add_reloc(off + 40, image.R_ABS64, ss, 0); }
+    }
+}

@@ -1,0 +1,29 @@
+//~ CHECK-ONLY
+// E1106: memory-space mismatches between host slices, gpu.In, gpu.Out, gpu.Shared, and launch buffer arguments.
+import std.gpu;
+
+fn need_in(x: gpu.In<f32>) {}
+fn need_out(y: gpu.Out<f32>) {}
+
+kernel fn kern(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>) {
+    let _ = x.len() + y.len() + t.global();
+}
+
+fn bad_spaces(hs: &[f32], x: gpu.In<f32>, y: gpu.Out<f32>, sh: gpu.Shared<[f32; 4]>) {
+    need_in(hs); //~ ERROR E1106
+    need_in(y);  //~ ERROR E1106
+    need_out(x); //~ ERROR E1106
+    need_in(sh); //~ ERROR E1106
+}
+
+fn bad_launch(s: &gpu.Stream, hs: &[f32], d_out: &mut gpu.Buf<f32>) -> Result<(), gpu.Error> {
+    let g = gpu.Grid1.cover(hs.len(), 256);
+    let l = kern.launch(s, g, hs, d_out)?; //~ ERROR E1106
+    l.wait()?;
+    return Result.Ok(());
+}
+
+fn main() {
+    let _ = bad_spaces;
+    let _ = bad_launch;
+}

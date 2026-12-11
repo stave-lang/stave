@@ -764,7 +764,10 @@ impl<'a> FnCx<'a> {
         let vt = if ty.is_none() || self.is_never(ty) { self.t_unit() } else { ty };
         let j = self.join(n, &[vt]);
         // a constant condition branches to its arm only, as in `if_stmt`
-        let taken = self.const_cond(n);
+        let cc = self.const_cond(n);
+        let ld = if cc.is_none() { self.link_dyn_cond(n) } else { None };
+        let taken = cc.or(ld);
+        let prune = u32::from(ld.is_some());
         match taken {
             Some(k) => self.f.b.br(if k { then } else { els }, &[]),
             None => {
@@ -778,6 +781,7 @@ impl<'a> FnCx<'a> {
         self.f.b.switch_to(then);
         let dead = u32::from(taken == Some(false));
         self.f.deleted += dead;
+        self.f.pruned += dead * prune;
         self.begin_temps(a);
         let v = self.val(a, Some(vt));
         self.end_temps();
@@ -785,10 +789,12 @@ impl<'a> FnCx<'a> {
             self.br_join(j, &[v]);
         }
         self.f.deleted -= dead;
+        self.f.pruned -= dead * prune;
         self.f.env = snap;
         self.f.b.switch_to(els);
         let dead = u32::from(taken == Some(true));
         self.f.deleted += dead;
+        self.f.pruned += dead * prune;
         self.begin_temps(b);
         let v = self.val(b, Some(vt));
         self.end_temps();
@@ -796,6 +802,7 @@ impl<'a> FnCx<'a> {
             self.br_join(j, &[v]);
         }
         self.f.deleted -= dead;
+        self.f.pruned -= dead * prune;
         let reached = self.f.joins[j].st.is_some();
         self.enter(j);
         if !reached {
@@ -1956,6 +1963,9 @@ impl<'a> FnCx<'a> {
                 // implication, like the runtime's word).
                 if kind == IntrKind::CpuBaseline {
                     return E::V(self.int(i128::from(target.baseline().bits())), ret);
+                }
+                if kind == IntrKind::LinkDynamic {
+                    return E::V(self.int(i128::from(self.g.link_dyn)), ret);
                 }
                 // Start code must check the CPU against a baseline above the arch's lowest one,
                 // even in a program that never reads the feature word.
@@ -3277,6 +3287,7 @@ fn main() -> i32 {
             borrows: true,
             inherited: &inherited,
             taken: &taken,
+            link_dyn: false,
             drops: None,
         };
         let icx = ItemCx::new(&p, tb.item, &brackets[tb.item.idx()]).expect("icx");

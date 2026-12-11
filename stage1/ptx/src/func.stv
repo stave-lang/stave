@@ -1,5 +1,7 @@
-// One fn as a PTX `.entry`: the header with one `.param` per fn param, the `.reg` lines, the
-// param loads, then the blocks in `be.blocks.order` (the entry first, cold blocks last).
+// One fn as a PTX `.entry`: the header with one `.param` per fn param plus the hidden trailing
+// `error_record` and `launch_seq` params, the `.reg` lines (and `.shared __stave_blk_fail` when the
+// entry has runtime check stubs), the error-record prologue, the param loads, the blocks in
+// `be.blocks.order` (the entry first, cold blocks last), and the cold check-failure stubs at the end.
 //
 // - Only a fn with a body and a unit result is an entry; any other fn is refused.
 // - A block param is the register of its value; a branch with arguments copies them into the
@@ -8,6 +10,8 @@
 //   gets its own label after the terminator, so its copies run on that edge only.
 // - A branch to the block that follows in the order is left out.
 // - `ret` is `ret;`, `unreachable` is `exit;`.
+import checks;
+import cx;
 import isel;
 import regs;
 import be.blocks;
@@ -18,41 +22,26 @@ import ir.vtypes;
 import std.mem;
 import std.vec;
 
-// The PTX name of fn f: its path with every byte outside `[A-Za-z0-9_]` written `$` and two hex
-// digits, so distinct paths stay distinct.
-pub fn push_name(m: &model.Module, f: usize, out: &mut vec.Vec<u8>) {
-    let p = m.fn_path.row(f);
-    for k in 0..p.len() {
-        let b = p[k];
-        if bytes.is_alpha(b) || bytes.is_digit(b) || b == 95 {
-            out.push(b);
-        } else {
-            out.push(36);
-            bytes.push_hex(out, b as u64, 2);
-        }
-    }
-}
-
 fn push_param(m: &model.Module, f: usize, k: usize, out: &mut vec.Vec<u8>) {
-    push_name(m, f, out);
+    cx.push_name(m, f, out);
     bytes.push_str(out, "_param_");
     bytes.push_u64(out, k as u64);
 }
 
-fn label(cx: &mut isel.Cx, b: u32) {
-    bytes.push_str(&mut cx.out, "$L__BB");
-    bytes.push_u32(&mut cx.out, b);
+fn label(s: &mut cx.Cx, b: u32) {
+    bytes.push_str(&mut s.out, "$L__BB");
+    bytes.push_u32(&mut s.out, b);
 }
 
-fn edge_label(cx: &mut isel.Cx, b: u32, t: usize) {
-    bytes.push_str(&mut cx.out, "$L__E");
-    bytes.push_u32(&mut cx.out, b);
-    cx.out.push(95);
-    bytes.push_u64(&mut cx.out, t as u64);
+fn edge_label(s: &mut cx.Cx, b: u32, t: usize) {
+    bytes.push_str(&mut s.out, "$L__E");
+    bytes.push_u32(&mut s.out, b);
+    s.out.push(95);
+    bytes.push_u64(&mut s.out, t as u64);
 }
 
 // Emits fn f as an entry into `out`; on a refusal returns its reason and `out` is unchanged.
-pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
     let mut why = vec.Vec::<u8>.new();
     if !m.has_body(f) {
         bytes.push_str(&mut why, "no body");
@@ -63,7 +52,7 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, out: &mut vec.Vec<u8
         bytes.push_str(&mut why, "a kernel returns unit");
         return Result.Err(why);
     }
-    let (r, bad) = regs.Regs.assign(m, l, f);
+    let (r, bad) = regs.Regs.assign_with_layout(m, l, f);
     if bad < m.fn_val_n.as_slice()[f] as usize {
         bytes.push_str(&mut why, "value %");
         bytes.push_u64(&mut why, bad as u64);
@@ -73,45 +62,78 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, out: &mut vec.Vec<u8
     let ps = m.fn_params.row(f);
     for k in 0..ps.len() {
         let pt = ps[k];
-        if regs.class_of(m, pt) == regs.NONE || l.err(pt) != layout.E_OK {
+        let pc = regs.class_of(m, pt);
+        if (pc == regs.NONE && !regs.is_agg_type(m, l, pt)) || vtypes.classify(m, pt).k == vtypes.K_FN || l.err(pt) != layout.E_OK {
             bytes.push_str(&mut why, "param ");
             bytes.push_u64(&mut why, k as u64);
             bytes.push_str(&mut why, ": its type has no PTX param layout");
             return Result.Err(why);
         }
     }
-    let mut cx = isel.Cx.{ m: m, l: l, f: f, vlo: m.fn_val_lo.as_slice()[f] as usize, clo: m.fn_const_lo.as_slice()[f] as usize, r: r, out: vec.Vec::<u8>.new(), err: vec.Vec::<u8>.new() };
+    let mut s = cx.Cx.{
+        m: m,
+        l: l,
+        f: f,
+        vlo: m.fn_val_lo.as_slice()[f] as usize,
+        clo: m.fn_const_lo.as_slice()[f] as usize,
+        r: r,
+        out: vec.Vec::<u8>.new(),
+        err: vec.Vec::<u8>.new(),
+        fail_mode: fail_mode,
+        err_rec: cx.NONE,
+        seq_reg: cx.NONE,
+        site_reg: cx.NONE,
+        fail_sites: vec.Vec::<u32>.new(),
+        val_sp: vec.Vec::<u8>.new(),
+        ins_slot: vec.Vec::<u32>.new(),
+        has_mixed: false,
+    };
     let bd = blocks.body(m, f);
-    load_params(&mut cx, &bd);
+    s.analyze_spaces();
+    load_params(&mut s, &bd);
     let ord = blocks.order(m, f);
     let o = ord.as_slice();
     for j in 0..o.len() {
+        if s.failed() { break; }
         let k = o[j] as usize;
-        label(&mut cx, k as% u32);
-        bytes.push_str(&mut cx.out, ":\n");
+        label(&mut s, k as% u32);
+        bytes.push_str(&mut s.out, ":\n");
         let (il, ih) = bd.insts(m, k);
         for i in il..ih {
-            isel.select(&mut cx, i);
+            isel.select(&mut s, i);
+            if s.failed() { break; }
         }
+        if s.failed() { break; }
         let next = if j + 1 < o.len() then o[j + 1] else blocks.NONE;
-        terminator(&mut cx, &bd, k, next);
-        if cx.failed() { break; }
+        terminator(&mut s, &bd, k, next);
+        if s.failed() { break; }
     }
-    if cx.failed() {
-        mem.swap(&mut why, &mut cx.err);
+    if !s.failed() {
+        let mut body = vec.Vec::<u8>.new();
+        mem.swap(&mut body, &mut s.out);
+        checks.prologue(&mut s, m, f);
+        if !s.failed() {
+            s.out.extend_from_slice(body.as_slice());
+            checks.emit_cold(&mut s);
+        }
+    }
+    if s.failed() {
+        mem.swap(&mut why, &mut s.err);
         return Result.Err(why);
     }
     bytes.push_str(out, ".visible .entry ");
-    push_name(m, f, out);
+    cx.push_name(m, f, out);
     out.push(40);
     for k in 0..ps.len() {
         bytes.push_str(out, if k == 0 then "\n\t.param " else ",\n\t.param ");
         push_param_decl(m, l, f, k, ps[k], out);
     }
-    bytes.push_str(out, if ps.len() > 0 then "\n)\n{\n" else ")\n{\n");
-    cx.r.decls(out);
+    checks.push_hidden_params(m, f, ps.len() > 0, out);
+    bytes.push_str(out, "\n)\n{\n");
+    s.r.decls(out);
+    checks.decls(&s, out);
     out.push(10);
-    out.extend_from_slice(cx.out.as_slice());
+    out.extend_from_slice(s.out.as_slice());
     bytes.push_str(out, "}\n");
     return Result.Ok(());
 }
@@ -125,7 +147,7 @@ fn push_param_decl(m: &model.Module, l: &layout.Layouts, f: usize, k: usize, t: 
         if c.k == vtypes.K_BOOL {
             bytes.push_str(out, ".u8");
         } else {
-            isel.push_mem(out, c);
+            cx.push_mem(out, c);
         }
         out.push(32);
         push_param(m, f, k, out);
@@ -142,214 +164,282 @@ fn push_param_decl(m: &model.Module, l: &layout.Layouts, f: usize, k: usize, t: 
     out.push(93);
 }
 
-// `ld.param` of every scalar fn param into the register of block 0's param value.
-fn load_params(cx: &mut isel.Cx, bd: &blocks.Body) {
-    let (vl, n) = bd.params(cx.m, 0);
+// `ld.param` of every fn param into block 0's param register or `.local` aggregate buffer.
+fn load_params(s: &mut cx.Cx, bd: &blocks.Body) {
+    let (vl, n) = bd.params(s.m, 0);
     for k in 0..n as usize {
         let v = vl + k as% u32;
-        let t = cx.vty(v);
-        let c = vtypes.classify(cx.m, t);
-        let rc = cx.r.cls.as_slice()[v as usize];
+        let t = s.vty(v);
+        let rc = s.r.cls.as_slice()[v as usize];
         if rc == regs.MEM { continue; }
+        if rc == regs.AGG {
+            let loc = s.agg_local(v);
+            if loc == cx.NONE { continue; }
+            let sz = s.l.size(t);
+            let al = s.l.alignment(t);
+            let mut off: u64 = 0;
+            while off < sz {
+                let w = cx.copy_step(sz - off, off, al);
+                let rc = cx.width_reg(w);
+                let tmp = s.r.fresh(rc);
+                s.op("ld.param");
+                cx.push_uwidth(&mut s.out, w);
+                s.out.push(32);
+                s.emit_reg(rc, tmp);
+                bytes.push_str(&mut s.out, ", [");
+                push_param(s.m, s.f, k, &mut s.out);
+                if off > 0 {
+                    s.out.push(43);
+                    bytes.push_u64(&mut s.out, off);
+                }
+                s.out.push(93);
+                s.end();
+                s.op("st.local");
+                cx.push_uwidth(&mut s.out, w);
+                bytes.push_str(&mut s.out, " [");
+                regs.push_local(&mut s.out, loc);
+                if off > 0 {
+                    s.out.push(43);
+                    bytes.push_u64(&mut s.out, off);
+                }
+                bytes.push_str(&mut s.out, "], ");
+                s.emit_reg(rc, tmp);
+                s.end();
+                off = off + w;
+            }
+            continue;
+        }
+        let c = vtypes.classify(s.m, t);
         if rc == regs.PRED {
-            let s = cx.r.fresh(regs.B16);
-            cx.op("ld.param.u8 ");
-            cx.emit_reg(regs.B16, s);
-            bytes.push_str(&mut cx.out, ", [");
-            push_param(cx.m, cx.f, k, &mut cx.out);
-            bytes.push_str(&mut cx.out, "]");
-            cx.end();
-            cx.op("setp.ne.u16 ");
-            cx.emit_val(v);
-            cx.sep();
-            cx.emit_reg(regs.B16, s);
-            bytes.push_str(&mut cx.out, ", 0");
-            cx.end();
+            let tmp = s.r.fresh(regs.B16);
+            s.op("ld.param.u8 ");
+            s.emit_reg(regs.B16, tmp);
+            bytes.push_str(&mut s.out, ", [");
+            push_param(s.m, s.f, k, &mut s.out);
+            bytes.push_str(&mut s.out, "]");
+            s.end();
+            s.op("setp.ne.u16 ");
+            s.emit_val(v);
+            s.sep();
+            s.emit_reg(regs.B16, tmp);
+            bytes.push_str(&mut s.out, ", 0");
+            s.end();
         } else {
-            cx.op("ld.param");
-            isel.push_mem(&mut cx.out, c);
-            cx.out.push(32);
-            cx.emit_val(v);
-            bytes.push_str(&mut cx.out, ", [");
-            push_param(cx.m, cx.f, k, &mut cx.out);
-            bytes.push_str(&mut cx.out, "]");
-            cx.end();
+            s.op("ld.param");
+            cx.push_mem(&mut s.out, c);
+            s.out.push(32);
+            s.emit_val(v);
+            bytes.push_str(&mut s.out, ", [");
+            push_param(s.m, s.f, k, &mut s.out);
+            bytes.push_str(&mut s.out, "]");
+            s.end();
         }
     }
 }
 
 // The copies of target row t's arguments into the params of its block.
-fn copies(cx: &mut isel.Cx, bd: &blocks.Body, t: usize) {
-    let m = cx.m;
+fn copies(s: &mut cx.Cx, bd: &blocks.Body, t: usize) {
+    let m = s.m;
     let tb = m.tgt_blk.as_slice()[t] as usize;
     let (pl, pn) = bd.params(m, tb);
     let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
     let n = m.tgt_opnd_n.as_slice()[t] as usize;
     if n != pn as usize {
-        cx.fail("branch: argument count differs from the target's params");
+        s.fail("branch: argument count differs from the target's params");
         return;
     }
-    // per argument its source register, NONE for an immediate written straight into the param
-    // (it reads no param, so it needs no scratch)
+    // Each aggregate block param has its own distinct `.local` buffer, so aggregates never alias
+    // target params of another arg when staged through a fresh local buffer only if multi-arg.
     let mut src = vec.Vec::<u32>.with_capacity(n);
     for k in 0..n {
         let p = pl + k as% u32;
-        let rc = cx.r.cls.as_slice()[p as usize];
+        let rc = s.r.cls.as_slice()[p as usize];
+        if rc == regs.AGG {
+            let d_id = s.agg_local(p);
+            if d_id == cx.NONE {
+                src.push(cx.NONE);
+                continue;
+            }
+            if n > 1 && m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                let sv = m.opnd_id.as_slice()[ol + k];
+                let s_id = s.agg_local(sv);
+                let ty = s.vty(p);
+                let tmp_id = s.r.fresh_local(s.l.size(ty), s.l.alignment(ty));
+                if s_id != cx.NONE {
+                    s.copy_local_local(tmp_id, 0, s_id, 0, s.l.size(ty), s.l.alignment(ty));
+                }
+                src.push(tmp_id);
+            } else {
+                src.push(cx.NONE);
+            }
+            continue;
+        }
         if !regs.is_reg(rc) {
-            cx.fail("branch: non-scalar block param has no PTX register");
+            s.fail("branch: non-scalar block param has no PTX register");
             return;
         }
         let value = m.opnd_kind.as_slice()[ol + k] == model.O_VALUE;
         if !value && rc != regs.PRED {
-            src.push(isel.NONE);
+            src.push(cx.NONE);
         } else if n == 1 || !value {
-            src.push(cx.reg_of(ol + k, vtypes.classify(m, cx.vty(p)), rc));
+            src.push(s.reg_of(ol + k, vtypes.classify(m, s.vty(p)), rc));
         } else {
             // parallel copy: every value into a scratch register before any param is written
-            let s = cx.r.fresh(rc);
-            let x = cx.reg_of(ol + k, vtypes.classify(m, cx.vty(p)), rc);
-            mov(cx, rc, s, x);
-            src.push(s);
+            let tmp = s.r.fresh(rc);
+            let x = s.reg_of(ol + k, vtypes.classify(m, s.vty(p)), rc);
+            mov(s, rc, tmp, x);
+            src.push(tmp);
         }
     }
     for k in 0..n {
         let p = pl + k as% u32;
-        let rc = cx.r.cls.as_slice()[p as usize];
-        let d = cx.r.num.as_slice()[p as usize];
-        let s = src.as_slice()[k];
-        if s == isel.NONE {
-            cx.op("mov");
-            bytes.push_str(&mut cx.out, regs.reg_type(rc));
-            cx.out.push(32);
-            cx.emit_reg(rc, d);
-            cx.sep();
-            cx.emit_opnd(ol + k, vtypes.classify(m, cx.vty(p)));
-            cx.end();
-        } else if s != d {
-            mov(cx, rc, d, s);
+        let rc = s.r.cls.as_slice()[p as usize];
+        if rc == regs.AGG {
+            let d_id = s.agg_local(p);
+            if d_id == cx.NONE { continue; }
+            let ty = s.vty(p);
+            let sv = src.as_slice()[k];
+            let s_id = if sv != cx.NONE then sv else if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE then s.agg_local(m.opnd_id.as_slice()[ol + k]) else cx.NONE;
+            if s_id != cx.NONE && s_id != d_id {
+                s.copy_local_local(d_id, 0, s_id, 0, s.l.size(ty), s.l.alignment(ty));
+            }
+            continue;
+        }
+        let d = s.r.num.as_slice()[p as usize];
+        let sv = src.as_slice()[k];
+        if sv == cx.NONE {
+            s.op("mov");
+            bytes.push_str(&mut s.out, regs.reg_type(rc));
+            s.out.push(32);
+            s.emit_reg(rc, d);
+            s.sep();
+            s.emit_opnd(ol + k, vtypes.classify(m, s.vty(p)));
+            s.end();
+        } else if sv != d {
+            mov(s, rc, d, sv);
         }
     }
 }
 
-fn mov(cx: &mut isel.Cx, rc: u8, d: u32, s: u32) {
-    cx.op("mov");
-    bytes.push_str(&mut cx.out, regs.reg_type(rc));
-    cx.out.push(32);
-    cx.emit_reg(rc, d);
-    cx.sep();
-    cx.emit_reg(rc, s);
-    cx.end();
+fn mov(s: &mut cx.Cx, rc: u8, d: u32, sv: u32) {
+    s.op("mov");
+    bytes.push_str(&mut s.out, regs.reg_type(rc));
+    s.out.push(32);
+    s.emit_reg(rc, d);
+    s.sep();
+    s.emit_reg(rc, sv);
+    s.end();
 }
 
 // An unconditional jump along target row t: its copies, then the branch unless the target is
 // `next`.
-fn jump(cx: &mut isel.Cx, bd: &blocks.Body, t: usize, next: u32) {
-    copies(cx, bd, t);
-    let tb = cx.m.tgt_blk.as_slice()[t];
+fn jump(s: &mut cx.Cx, bd: &blocks.Body, t: usize, next: u32) {
+    copies(s, bd, t);
+    let tb = s.m.tgt_blk.as_slice()[t];
     if tb == next { return; }
-    cx.op("bra ");
-    label(cx, tb);
-    cx.end();
+    s.op("bra ");
+    label(s, tb);
+    s.end();
 }
 
 // A conditional jump along target row t under `.pred` p: straight to the block when the edge has
 // no arguments, else to the edge's own label.
-fn jump_if(cx: &mut isel.Cx, k: usize, t: usize, tl: usize, p: u32) {
-    let n = cx.m.tgt_opnd_n.as_slice()[t];
-    cx.out.push(9);
-    bytes.push_str(&mut cx.out, "@");
-    cx.emit_reg(regs.PRED, p);
-    bytes.push_str(&mut cx.out, " bra ");
+fn jump_if(s: &mut cx.Cx, k: usize, t: usize, tl: usize, p: u32) {
+    let n = s.m.tgt_opnd_n.as_slice()[t];
+    s.out.push(9);
+    bytes.push_str(&mut s.out, "@");
+    s.emit_reg(regs.PRED, p);
+    bytes.push_str(&mut s.out, " bra ");
     if n == 0 {
-        let tb = cx.m.tgt_blk.as_slice()[t];
-        label(cx, tb);
+        let tb = s.m.tgt_blk.as_slice()[t];
+        label(s, tb);
     } else {
-        edge_label(cx, k as% u32, t - tl);
+        edge_label(s, k as% u32, t - tl);
     }
-    cx.end();
+    s.end();
 }
 
 // After the conditional branches: the jump along default target row tc, then the label and copies
 // of every conditional target from tl that has arguments. The default jump falls through to
 // `next` only when no edge label follows it; the last edge's jump may instead.
-fn default_and_edges(cx: &mut isel.Cx, bd: &blocks.Body, k: usize, tl: usize, tc: usize, next: u32) {
+fn default_and_edges(s: &mut cx.Cx, bd: &blocks.Body, k: usize, tl: usize, tc: usize, next: u32) {
     let mut last = tc;
     for t in tl..tc {
-        if cx.m.tgt_opnd_n.as_slice()[t] > 0 { last = t; }
+        if s.m.tgt_opnd_n.as_slice()[t] > 0 { last = t; }
     }
-    jump(cx, bd, tc, if last == tc then next else blocks.NONE);
+    jump(s, bd, tc, if last == tc then next else blocks.NONE);
     for t in tl..tc {
-        if cx.m.tgt_opnd_n.as_slice()[t] == 0 { continue; }
-        edge_label(cx, k as% u32, t - tl);
-        bytes.push_str(&mut cx.out, ":\n");
-        jump(cx, bd, t, if t == last then next else blocks.NONE);
+        if s.m.tgt_opnd_n.as_slice()[t] == 0 { continue; }
+        edge_label(s, k as% u32, t - tl);
+        bytes.push_str(&mut s.out, ":\n");
+        jump(s, bd, t, if t == last then next else blocks.NONE);
     }
 }
 
-fn terminator(cx: &mut isel.Cx, bd: &blocks.Body, k: usize, next: u32) {
-    let m = cx.m;
+fn terminator(s: &mut cx.Cx, bd: &blocks.Body, k: usize, next: u32) {
+    let m = s.m;
     let kind = m.blk_tkind.as_slice()[bd.blo + k];
     let (tl, th) = bd.targets(m, k);
     let top = m.blk_topnd.as_slice()[bd.blo + k];
     if kind == model.TM_RET {
         if top != blocks.NONE {
-            cx.fail("ret: a kernel returns no value");
+            s.fail("ret: a kernel returns no value");
             return;
         }
-        cx.op("ret");
-        cx.end();
+        s.op("ret");
+        s.end();
         return;
     }
     if kind == model.TM_UNREACHABLE {
-        cx.op("exit");
-        cx.end();
+        s.op("exit");
+        s.end();
         return;
     }
     if kind == model.TM_BR {
         if th != tl + 1 {
-            cx.fail("br: one target");
+            s.fail("br: one target");
             return;
         }
-        jump(cx, bd, tl, next);
+        jump(s, bd, tl, next);
         return;
     }
     if kind == model.TM_CBR {
         if th != tl + 2 || top == blocks.NONE {
-            cx.fail("cbr: a condition and two targets");
+            s.fail("cbr: a condition and two targets");
             return;
         }
-        let p = cx.pred_of(top as usize);
-        jump_if(cx, k, tl, tl, p);
-        default_and_edges(cx, bd, k, tl, tl + 1, next);
+        let p = s.pred_of(top as usize);
+        jump_if(s, k, tl, tl, p);
+        default_and_edges(s, bd, k, tl, tl + 1, next);
         return;
     }
     if kind == model.TM_SWITCH {
         if th == tl || top == blocks.NONE {
-            cx.fail("switch: a scrutinee and a default");
+            s.fail("switch: a scrutinee and a default");
             return;
         }
-        let st = cx.oty(top as usize);
+        let st = s.oty(top as usize);
         let c = vtypes.classify(m, st);
         if c.k != vtypes.K_INT && c.k != vtypes.K_CHAR {
-            cx.fail("switch: an int scrutinee");
+            s.fail("switch: an int scrutinee");
             return;
         }
-        let p = cx.r.fresh(regs.PRED);
+        let p = s.r.fresh(regs.PRED);
         for t in tl..th - 1 {
             let w = m.tgt_case.as_slice()[t];
-            cx.op("setp.eq");
-            isel.push_arith(&mut cx.out, c);
-            cx.out.push(32);
-            cx.emit_reg(regs.PRED, p);
-            cx.sep();
-            cx.emit_opnd(top as usize, c);
-            cx.sep();
-            isel.push_int(&mut cx.out, c, m.wide.lo.as_slice()[w as usize]);
-            cx.end();
-            jump_if(cx, k, t, tl, p);
+            s.op("setp.eq");
+            cx.push_arith(&mut s.out, c);
+            s.out.push(32);
+            s.emit_reg(regs.PRED, p);
+            s.sep();
+            s.emit_opnd(top as usize, c);
+            s.sep();
+            cx.push_int(&mut s.out, c, m.wide.lo.as_slice()[w as usize]);
+            s.end();
+            jump_if(s, k, t, tl, p);
         }
-        default_and_edges(cx, bd, k, tl, th - 1, next);
+        default_and_edges(s, bd, k, tl, th - 1, next);
         return;
     }
-    cx.fail("terminator has no PTX lowering");
+    s.fail("terminator has no PTX lowering");
 }

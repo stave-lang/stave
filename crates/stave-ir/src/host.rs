@@ -273,7 +273,7 @@ impl Host for BufferHost {
         match kind {
             Kind::Atomic { op, wide } => atomic(kind, op, wide, args, mem).map(Some),
             Kind::Cpuid => Ok(Some(Val::agg(vec![Val::S(0), Val::S(0), Val::S(0), Val::S(0)]))),
-            Kind::Xgetbv | Kind::ThreadStartAddr | Kind::StackTable | Kind::LinkDynamic => {
+            Kind::Xgetbv | Kind::ThreadStartAddr | Kind::StackTable | Kind::LinkDynamic | Kind::GpuTable => {
                 Ok(Some(Val::S(0)))
             }
             Kind::CpuInit => Ok(None),

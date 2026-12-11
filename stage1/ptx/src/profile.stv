@@ -12,11 +12,16 @@ import std.vec;
 pub const KIND_KERNEL: u8 = 0;
 pub const KIND_PROGRAM: u8 = 1;
 
+pub const FAIL_EXIT: u8 = 0;
+pub const FAIL_ABORT_FLAG: u8 = 1;
+pub const FAIL_PANIC: u8 = 2;
+
 pub struct Profile {
     pub kind: u8,
     pub sm: u32,
     pub major: u32,
     pub minor: u32,
+    pub fail_mode: u8,
 }
 
 impl Copy for Profile {}
@@ -30,8 +35,8 @@ pub fn kind_of(m: &model.Module) -> u8 {
 // unknown kind.
 pub fn of_target(t: u32, kind: u8) -> Option<Profile> {
     if t != bytes.target_row(mem.str_bytes("gpu-sm86")) { return Option.None; }
-    if kind == KIND_KERNEL { return Option.Some(Profile.{ kind: KIND_KERNEL, sm: 86, major: 7, minor: 1 }); }
-    if kind == KIND_PROGRAM { return Option.Some(Profile.{ kind: KIND_PROGRAM, sm: 86, major: 7, minor: 3 }); }
+    if kind == KIND_KERNEL { return Option.Some(Profile.{ kind: KIND_KERNEL, sm: 86, major: 7, minor: 1, fail_mode: FAIL_EXIT }); }
+    if kind == KIND_PROGRAM { return Option.Some(Profile.{ kind: KIND_PROGRAM, sm: 86, major: 7, minor: 3, fail_mode: FAIL_PANIC }); }
     return Option.None;
 }
 

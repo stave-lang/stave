@@ -1547,6 +1547,7 @@ impl<'a> FnVerifier<'a> {
             | Kind::MainAddr
             | Kind::SignalHandlerAddr
             | Kind::SiteTable
+            | Kind::GpuTable
             | Kind::PcTable
             | Kind::StackTable
             | Kind::ThreadBlock

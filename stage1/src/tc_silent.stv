@@ -112,7 +112,7 @@ impl tc_rows.Typeck {
             let x = if j < ps.len() then ps[j] else sg.cx.ty.as_slice()[d as usize];
             if simd_ty(tab, x) == F_SIMD { f = F_SIMD; }
         }
-        if fl & (decls.F_KERNEL | decls.F_DISPATCH) != 0 { return F_OTHER; }
+        if fl & decls.F_DISPATCH != 0 { return F_OTHER; }
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
             let ks = tree.kids.row(r);

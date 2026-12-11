@@ -8,6 +8,7 @@ import diag_borrow_sub;
 import diag_sigs;
 import dump_borrow;
 import dump_flow;
+import gpu_types;
 import intern;
 import items;
 import lex;
@@ -40,6 +41,13 @@ fn is_resolving_stmt(m: &mir.Mir, b: usize, blk: u32, stm: u32) -> bool {
     let n0 = m.lo(b, mir.P_LOAN);
     if (ln as usize) >= m.hi(b, mir.P_LOAN) - n0 { return false; }
     return m.n_flags.as_slice()[n0 + ln as usize] & mir.NF_RESOLVED != 0;
+}
+
+fn is_gpu_write_ty(tab: &types.Table, gt: &gpu_types.GpuTypes, ty0: u32) -> bool {
+    let ty = gpu_types.peel_refs(tab, ty0);
+    if ty == NONE || ty == types.ERR || (ty as usize) >= tab.len() || tab.tag_of(ty) != types.TK_ADT { return false; }
+    let adt = tab.a_of(ty);
+    return (gt.out_ty != NONE && adt == gt.out_ty) || (gt.atomic_out != NONE && adt == gt.atomic_out) || (gt.shared != NONE && adt == gt.shared);
 }
 
 fn contains_pair(blks: &[u32], stms: &[u32], blk: u32, stm: u32) -> bool {
@@ -289,6 +297,15 @@ fn emit_other(d: &mut diag.Diags, s: &diag_borrow_sub.Src, sg: &sigs.Sigs, b: us
     let mut buf2 = vec.Vec::<u8>.new();
     if k == mir_check_sub.FK_IMMUTABLE {
         let why = f.stm.as_slice()[r] as% u8;
+        if why == mir_ext.FIX_BINDING && sg.gpu.gt.present() {
+            let lrow = m.lo(b, mir.P_LOCAL) + loc as usize;
+            if is_gpu_write_ty(s.tab, &sg.gpu.gt, m.l_ty.as_slice()[lrow]) { return; }
+            let j0 = m.lo(b, mir.P_PROJ) + plo as usize;
+            let j_hi = m.hi(b, mir.P_PROJ);
+            for pk in 0..pn as usize {
+                if j0 + pk < j_hi && is_gpu_write_ty(s.tab, &sg.gpu.gt, m.j_ty.as_slice()[j0 + pk]) { return; }
+            }
+        }
         if why == mir_ext.FIX_STATIC {
             diag_borrow_sub.local_name(s, b, loc, &mut buf1);
             d.begin(503, "static");

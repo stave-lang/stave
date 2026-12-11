@@ -217,6 +217,7 @@ find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | LC_ALL=C sort > "$OUT/p
 todo() {
   a="$3"
   case "$2" in "$CONF"/_selftest/*) echo "runner self-test" >> "$OUT/skips.txt"; return ;; esac
+  case "$2" in "$CONF"/gpu/run/*|"$CONF"/gpu/run-nodev/*) echo "GPU host run test" >> "$OUT/skips.txt"; return ;; esac
   if grep -q '^//~ \(CHECK-ONLY\|PARSE-ONLY\|RESOURCE-LIMIT\)' "$a"; then echo "check-only, parse-only, or resource-limit" >> "$OUT/skips.txt"; return; fi
   if grep '^//~ ARGS' "$a" | grep -qv '^//~ ARGS --release$'; then echo "other build flags" >> "$OUT/skips.txt"; return; fi
   tgs=$(sed -n 's|^//~ TARGET ||p' "$a")
