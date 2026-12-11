@@ -201,8 +201,22 @@ while IFS='|' read -r root run_dir target release want_rc; do
   for tool in memcheck racecheck synccheck initcheck; do
     log="$OUT/logs/${idx}.${tool}.log"
     rc=0
-    (cd "$run_dir" && timeout "$SAN_TIMEOUT" compute-sanitizer --tool "$tool" --error-exitcode "$san_err_rc" "$bin" </dev/null > "$log" 2>&1) || rc=$?
-    if [ "$rc" = "$san_err_rc" ] || [ "$rc" = 124 ] || [ "$rc" != "$want_rc" ] || ! grep -q "ERROR SUMMARY: 0 errors" "$log"; then
+    san_api_flag=""
+    if [ "$tool" = memcheck ] && [ "$label" = "run/open_bad_ordinal.stv" ]; then
+      # Expects CUDA_ERROR_INVALID_DEVICE (101) directly from cuDeviceGet(9999).
+      san_api_flag="--report-api-errors=no"
+    fi
+    (cd "$run_dir" && timeout "$SAN_TIMEOUT" compute-sanitizer --tool "$tool" $san_api_flag --error-exitcode "$san_err_rc" "$bin" </dev/null > "$log" 2>&1) || rc=$?
+    san_sum_ok=0
+    case "$tool" in
+      racecheck)
+        if grep -q "RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)" "$log"; then san_sum_ok=1; fi
+        ;;
+      *)
+        if grep -q "ERROR SUMMARY: 0 errors" "$log"; then san_sum_ok=1; fi
+        ;;
+    esac
+    if [ "$rc" = "$san_err_rc" ] || [ "$rc" = 124 ] || [ "$rc" != "$want_rc" ] || [ "$san_sum_ok" != 1 ]; then
       echo "gpu-sanitize: FAIL $label ($tool, exit $rc, expected $want_rc):" >&2
       cat "$log" >&2
       fail=1

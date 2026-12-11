@@ -22,6 +22,7 @@ import ast;
 import consteval;
 import decls;
 import generated.terminals;
+import gpu_types;
 import items;
 import lex;
 import sigs;
@@ -99,6 +100,8 @@ pub struct Typeck {
     pub soa_mod: u32,
     // `std.vec.Vec` (NONE without one): the one indexed type that is no array or slice
     pub vec_item: u32,
+    // `std.gpu` built-in type decls (inert when `std.gpu` is absent)
+    pub gt: gpu_types.GpuTypes,
     // per operator trait (`traits.OPS` order): its method (NONE: none); the trait impls of
     // operator traits, sorted, and the method of each the operator calls (`tc_ops.op_methods`)
     pub op_tm: vec.Vec<u32>,
@@ -797,6 +800,16 @@ impl Typeck {
         self.set_callee(self.help_callee);
     }
 
+    // E1106 memory-space mismatch before E0201 when `v` and `want` sit in incompatible spaces.
+    pub fn mismatch_tab(&mut self, tab: &types.Table, e: usize, v: u32, want: u32, why: u32) {
+        if !is_lit(v) && gpu_types.is_space_mismatch(tab, &self.gt, v, want) {
+            self.report(1106, 0, e as% u32, want, v, why);
+            self.set_callee(self.help_callee);
+            return;
+        }
+        self.mismatch(e, v, want, why);
+    }
+
     // A type read from the signatures: the error type is not modeled after an error.
     pub fn known(&mut self, ty: u32) -> u32 {
         if ty == ERR || ty == NONE {
@@ -872,7 +885,7 @@ impl Typeck {
         if want != NONE { self.fx.cw.as_mut_slice()[e] = want; }
         if v == UNK { return; }
         if is_lit(v) {
-            if !self.fix(tab, v, want) && !consteval.has_error(tab, want) { self.mismatch(e, v, want, why); }
+            if !self.fix(tab, v, want) && !consteval.has_error(tab, want) { self.mismatch_tab(tab, e, v, want, why); }
             return;
         }
         if consteval.has_error(tab, v) { return; }
@@ -907,7 +920,7 @@ impl Typeck {
         }
         // a node without a value (a module, type, or fn path) is no mismatch
         if v == NONE { return; }
-        self.mismatch(e, v, want, why);
+        self.mismatch_tab(tab, e, v, want, why);
     }
 
     // `coerce` of argument node a against its parameter type want of a call of callee (a decl, or
@@ -972,7 +985,7 @@ impl Typeck {
                 self.vector_operands(tab, lt, rt, rn);
                 return ERR;
             }
-            self.mismatch(rn as usize, rt, lt, NONE);
+            self.mismatch_tab(tab, rn as usize, rt, lt, NONE);
             return ERR;
         }
         if lt == NONE || rt == NONE { return UNK; }
@@ -995,7 +1008,7 @@ impl Typeck {
         if !self.fix(tab, g, ty) {
             if consteval.has_error(tab, ty) { return ERR; }
             if !ll {
-                self.mismatch(rn as usize, rt, lt, NONE);
+                self.mismatch_tab(tab, rn as usize, rt, lt, NONE);
                 return ERR;
             }
             // a pending left operand against a typed right one: its kind is the expected type,
@@ -1122,7 +1135,7 @@ impl Typeck {
                 return false;
             }
         }
-        self.mismatch(a, v, want, NONE);
+        self.mismatch_tab(tab, a, v, want, NONE);
         return false;
     }
 

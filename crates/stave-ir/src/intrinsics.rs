@@ -80,6 +80,7 @@ pub enum Kind {
     MainAddr,
     SignalHandlerAddr,
     SiteTable,
+    GpuTable,
     PcTable,
     StackTable,
     ThreadBlock,

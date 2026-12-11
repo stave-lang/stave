@@ -922,7 +922,7 @@ impl tc_rows.Typeck {
                 self.chain_start(sg, ds, nm, set, t, cut, tree, r);
             } else {
                 let prev = self.base + tree.kids.row(r)[k - 1] as usize;
-                self.chain_apply(sg, ds, tree, r, prev);
+                self.chain_apply(sg, ds, t, tree, r, prev);
             }
             return self.chain_steps(sg, ds, nm, set, t, cut, tree, r, c as% u32);
         }
@@ -1492,7 +1492,7 @@ impl tc_rows.Typeck {
                 self.chain_start(sg, ds, nm, set, t, cut, tree, r);
             } else {
                 let last = self.base + ks[ks.len() - 1] as usize;
-                self.chain_apply(sg, ds, tree, r, last);
+                self.chain_apply(sg, ds, t, tree, r, last);
             }
             let _ = self.chain_steps(sg, ds, nm, set, t, cut, tree, r, NONE);
             return self.chain_final(sg, ds, tree, r);
@@ -2204,7 +2204,7 @@ impl tc_rows.Typeck {
                 } else if b != ERR && b != UNK && e != UNK && e != ERR && e != b && !consteval.has_error(&sg.cx.tab, e) {
                     // an annotation that is not the element's type (it stays the binding's)
                     let want = sg.cx.tab.key(types.TK_RANGE, b, 0);
-                    self.mismatch(it as usize, src, want, NONE);
+                    self.mismatch_tab(&sg.cx.tab, it as usize, src, want, NONE);
                 }
             }
             let value = cls != tc_for.FS_UNKNOWN && !place;
@@ -2548,6 +2548,7 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
         soa: soa,
         soa_mod: md.soa_mod,
         vec_item: vec_item,
+        gt: sg.gpu.gt,
         op_tm: vec.Vec::<u32>.new(),
         op_imp: vec.Vec::<u32>.new(),
         op_im: vec.Vec::<u32>.new(),

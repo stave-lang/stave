@@ -625,3 +625,25 @@ test fn effects_command_line_follows_stage0() {
     effects_args_err(&["a", "b", "--bogus"], "unknown flag `--bogus`");
     effects_args_err(&["--"], "`--` is only accepted by `stave run`, not `stave effects`");
 }
+
+test fn kernel_and_device_fns_do_not_open_host_effects() {
+    let lines = [
+        "import runtime.alloc;",
+        "struct Bag<T> { x: T }",
+        "fn dev_only_cycle(n: u32) {",
+        "    if n > 0u32 { dev_only_cycle(n - 1u32); }",
+        "}",
+        "kernel fn dev_kern(n: u32) {",
+        "    dev_only_cycle(n);",
+        "}",
+        "fn host_alloc() -> usize without(alloc) {",
+        "    let _ = Bag::<u32>.{ x: 1u32 };",
+        "    return alloc.alloc(8);",
+        "}",
+    ];
+    let src = test_cg_scc.join_lines(&lines);
+    let r = run_fx(src.as_str());
+    debug.assert(r.st == effects_ir.ST_OK, "effects succeeds with kernel fn even when std.gpu absent");
+    debug.assert(r.why.len() == 0, "kernel fn leaves cg.lacks false");
+    debug.assert(count_code(&r.d, 1401) == 1 && count_code(&r.d, 1402) == 0, "host E1401 reported cleanly and device cycle omitted");
+}

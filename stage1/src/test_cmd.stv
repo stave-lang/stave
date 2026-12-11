@@ -28,6 +28,7 @@ import fmt_cmd;
 import harness;
 import ir_build;
 import loops_cmd;
+import lw_gpu;
 import paths;
 import run_cmd;
 import testgen;
@@ -191,10 +192,10 @@ struct Plan {
 }
 
 // The executable of m with entry fn main; Err: the exit status, its message printed.
-fn link(m: &mut model.Module, main: u32) -> Result<vec.Vec<u8>, i32> {
+fn link(m: &mut model.Module, gpu: &lw_gpu.GpuData, main: u32) -> Result<vec.Vec<u8>, i32> {
     m.main = main;
     let mut err = vec.Vec::<u8>.new();
-    let r = ir_build.emit_and_link(&*m, &mut err);
+    let r = ir_build.emit_and_link_gpu(&*m, gpu, &mut err);
     if r.is_err() { let _ = io.write_all(2, err.as_slice()); }
     return r;
 }
@@ -227,16 +228,16 @@ fn push_failed(rep: &mut harness.TestFnReport, p: &Plan, name: &[u8], r: &proces
 }
 
 // Builds and runs test k (name, fn f, domain dom) into rep. Err: the run stops with this status.
-fn run_test(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, dom: &Option<testgen.Domain>, rep: &mut harness.TestFnReport) -> Result<(), i32> {
+fn run_test(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, name: &[u8], f: u32, dom: &Option<testgen.Domain>, rep: &mut harness.TestFnReport) -> Result<(), i32> {
     match dom {
-        Option.None => { return run_plain(m, p, k, name, f, rep); }
-        Option.Some(d) => { return run_inputs(m, p, k, name, f, d, rep); }
+        Option.None => { return run_plain(m, gpu, p, k, name, f, rep); }
+        Option.Some(d) => { return run_inputs(m, gpu, p, k, name, f, d, rep); }
     }
 }
 
 // A `test fn` without parameters: the entry of its own executable.
-fn run_plain(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, rep: &mut harness.TestFnReport) -> Result<(), i32> {
-    let elf = link(m, f)?;
+fn run_plain(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, name: &[u8], f: u32, rep: &mut harness.TestFnReport) -> Result<(), i32> {
+    let elf = link(m, gpu, f)?;
     if !p.runnable {
         rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
         return Result.Ok(());
@@ -251,7 +252,7 @@ fn run_plain(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, rep:
 }
 
 // A `test fn` with parameters: its caller calls it once per chosen input, in one process.
-fn run_inputs(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, d: &testgen.Domain, rep: &mut harness.TestFnReport) -> Result<(), i32> {
+fn run_inputs(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, name: &[u8], f: u32, d: &testgen.Domain, rep: &mut harness.TestFnReport) -> Result<(), i32> {
     let all = testgen.generate_inputs(d);
     let mut chosen = vec.Vec::<usize>.new();
     match p.input {
@@ -281,7 +282,7 @@ fn run_inputs(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, d: 
             return Result.Err(fmt_cmd.internal_error(what.as_str()));
         }
     }
-    let elf = link(m, caller)?;
+    let elf = link(m, gpu, caller)?;
     if !p.runnable {
         rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
         return Result.Ok(());
@@ -356,7 +357,7 @@ fn test_fns(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64)
     let mut rep = harness.TestFnReport.new();
     for j in 0..picked.len() {
         let k = picked.as_slice()[j];
-        match run_test(&mut module, &p, k, ts.names.row(k), ts.fns.as_slice()[k], &ts.doms.as_slice()[k], &mut rep) {
+        match run_test(&mut module, &ts.gpu, &p, k, ts.names.row(k), ts.fns.as_slice()[k], &ts.doms.as_slice()[k], &mut rep) {
             Result.Ok(_) => {}
             Result.Err(code) => { return code; }
         }

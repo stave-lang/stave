@@ -24,7 +24,7 @@ added when they are supported.
 | int div / rem | `a / b`, `a % b` | M | Software sequence from ptxas, plus a zero check |
 | shifts | `a << b` … | M | Amount check (as on the CPU) plus `shl` |
 | conversions | `as`, `as%`, `as|`, `as?`, `as~` | N–M | `cvt` with explicit rounding |
-| approximate math (named only) | `gpu.fast_exp(x)`, `gpu.fast_log`, `gpu.fast_sin`, `gpu.fast_cos`, `gpu.fast_rsqrt`, `gpu.fast_div` | N | `.approx` forms. Never used implicitly |
+| approximate math (named only) | `gpu.fast_exp(x)`, `gpu.fast_log`, `gpu.fast_sin`, `gpu.fast_cos`, `gpu.fast_rsqrt`, `gpu.fast_div`, `gpu.fast_rcp` | N | `.approx` forms. Never used implicitly |
 | f16/bf16 arithmetic | on `f16` lanes | N | `add.rn.f16` etc. |
 
 ## Vectors in device code
@@ -192,8 +192,8 @@ Exit code 125 ([gpu-program.md](gpu-program.md)) applies only to `--target gpu-s
 | `NoDevice` | none | probe: `cuInit` returns 100, or the device count is 0 | `no CUDA device` |
 | `CcTooLow` | `device: u32`, `found: (u32, u32)`, `needed: (u32, u32)` | probe: compute capability below the profile's | `CUDA device {device} has compute capability {found}, need {needed} or higher` (as `8.6`) |
 | `OutOfMemory` | `bytes: u64` | allocation: `CUDA_ERROR_OUT_OF_MEMORY` | `CUDA device out of memory: allocating {bytes} bytes` |
-| `LaunchConfig` | `kernel: String`, `limit: gpu.Limit`, `value: u64`, `max: u64` | launcher, before launching | `launch of kernel {kernel}: ` + the limit text |
-| `KernelError` | `kernel: String`, `span: gpu.Span { file: String, line: u32, col: u32 }`, `kind: gpu.CheckKind`, `block: [u32; 3]`, `thread: [u32; 3]` | `wait`: a failed check in the launch, or in an earlier launch on the stream (skipped launch) | `kernel {kernel} failed: {kind} at {file}:{line}:{col} (block [x, y, z], thread [x, y, z])` |
+| `LaunchConfig` | `kernel_name: String`, `limit: gpu.Limit`, `value: u64`, `max: u64` | launcher, before launching | `launch of kernel {kernel_name}: ` + the limit text |
+| `KernelError` | `kernel_name: String`, `span: gpu.Span { file: String, line: u32, col: u32 }`, `kind: gpu.CheckKind`, `block: [u32; 3]`, `thread: [u32; 3]` | `wait`: a failed check in the launch, or in an earlier launch on the stream (skipped launch) | `kernel {kernel_name} failed: {kind} at {file}:{line}:{col} (block [x, y, z], thread [x, y, z])` |
 | `Driver` | `call: String`, `code: i32`, `name: String`, `text: String` | any other `CUresult` ≠ 0, including a lost device (sticky: every later operation on the device fails too); a failed module load carries the JIT error log (`cuModuleLoadDataEx`, `CU_JIT_ERROR_LOG_BUFFER`) in `text` | `CUDA driver error in {call}: {name} ({code}): {text}` (`cuGetErrorName`, `cuGetErrorString`) |
 
 `gpu.Limit` texts: `GridShape` "grid shape does not match the kernel's thread witness",

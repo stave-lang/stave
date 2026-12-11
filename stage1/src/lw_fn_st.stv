@@ -112,6 +112,8 @@ pub struct Fs {
     pub flag_at: u32,
     // the arms of constant conditions the instance deletes that are being lowered
     pub deleted: u32,
+    // untaken arms of `link_dynamic` branches whose callees and intrinsics are pruned
+    pub pruned: u32,
     // the constants that are user site rows; per int constant made by `int`: whether its value
     // is kept, and the value
     pub site_consts: vec.Vec<u32>,
@@ -205,6 +207,7 @@ pub fn new() -> Fs {
         own_temps: 0,
         flag_at: 0,
         deleted: 0,
+        pruned: 0,
         site_consts: vec.Vec::<u32>.new(),
         kv_has: vec.Vec::<bool>.new(),
         kv_hi: vec.Vec::<u64>.new(),
@@ -287,6 +290,7 @@ impl Fs {
         self.own_temps = n as% u32;
         self.flag_at = 0;
         self.deleted = 0;
+        self.pruned = 0;
         self.site_consts.clear();
         self.kv_has.clear();
         self.kv_hi.clear();
