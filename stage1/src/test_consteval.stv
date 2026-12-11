@@ -551,3 +551,19 @@ test fn consteval_resolves_type_alias_ctors() {
         debug.assert(st == consteval.CV_OK, "alias ctor const evaluates cleanly");
     }
 }
+
+test fn max_zst_array_layout_and_repeat() {
+    let src = "struct U {}\nstruct W { a: U, b: [U; 0xffff_ffff_ffff_ffff] }\nstruct G<const N: usize> { a: [U; N] }\nconst Z0: usize = size_of::<[U; 0xffff_ffff_ffff_ffff]>();\nconst Z1: usize = size_of::<G<0xffff_ffff_ffff_ffff>>();\nconst Z2: usize = size_of::<W>();\nconst R: [(); 0xffff_ffff_ffff_ffff] = [(); 0xffff_ffff_ffff_ffff];\nfn f() -> usize {\n    return size_of::<[U; 0xffff_ffff_ffff_ffff]>();\n}\nfn main() -> i32 { return 0; }\n";
+    let (o, sg, d, _) = eval_src(src);
+    debug.assert(d.len() == 0, "u64::MAX zero-sized arrays emit no diagnostics");
+    debug.assert(int_is(&o, &sg, "Z0", false, 0) && int_is(&o, &sg, "Z1", false, 0) && int_is(&o, &sg, "Z2", false, 0), "u64::MAX zero-sized arrays have size 0 across type_layout callers");
+    let pool = &sg.cx.consts;
+    let rv = pool.val.as_slice()[o.item(o.module("main"), "R") as usize];
+    let (_, rlen) = pool.rep_parts(rv);
+    debug.assert(rv != NONE && pool.kind_of(rv) == consteval.VK_REP && rlen == 0xffff_ffff_ffff_ffff && pool.byte_size(rv) == 0, "u64::MAX repeat of unit evaluates with 0 data bytes");
+    let (o_over, sg_over, _, _) = eval_src("const OVER: usize = size_of::<[u16; 0xffff_ffff_ffff_ffff]>();\nfn main() -> i32 { return 0; }\n");
+    let d_over_decl = decl_of(&o_over, "OVER") as usize;
+    debug.assert(sg_over.cx.consts.state.as_slice()[d_over_decl] == consteval.CV_FAIL, "u64::MAX array of non-zero-sized element fails in consteval");
+    let (_, _, d_over) = check_diags("fn f() -> usize { return size_of::<[u16; 0xffff_ffff_ffff_ffff]>(); }\nfn main() -> i32 { return 0; }\n");
+    debug.assert(d_over.len() == 1 && d_over.code.as_slice()[0] == 911, "u64::MAX array of non-zero-sized element reports E0911");
+}

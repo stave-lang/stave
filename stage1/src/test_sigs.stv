@@ -209,6 +209,20 @@ test fn size_of_requests_share_layouts() {
     debug.assert(value_is(&o, &sg, "XW", false, 20) && value_is(&o, &sg, "XT", false, 32), "a struct that waits for a layout, then requests over it");
 }
 
+test fn nested_size_of_and_max_zst_array() {
+    let src = "struct U {}\nstruct W { a: U, b: [U; 0xffff_ffff_ffff_ffff] }\nconst C1: usize = size_of::<[u8; size_of::<u64>()]>();\nconst C2: usize = align_of::<[u8; align_of::<u64>()]>();\nconst C3: usize = size_of::<[u8; size_of::<[u8; size_of::<u64>()]>()]>();\nstruct V { v: [u8; C1] }\nconst Z0: usize = size_of::<[U; 0xffff_ffff_ffff_ffff]>();\nconst Z1: usize = size_of::<[(); 0xffff_ffff_ffff_ffff]>();\nconst Z2: usize = size_of::<W>();\nconst Z3: usize = align_of::<[U; 0xffff_ffff_ffff_ffff]>();\nconst BAD: usize = size_of::<[u16; 0xffff_ffff_ffff_ffff]>();\nfn main() -> i32 { return 0; }\n";
+    let (o, sg) = build(src);
+    debug.assert(sg.cx.skip == consteval.CV_NONE, "every layout decided");
+    debug.assert(value_is(&o, &sg, "C1", false, 8) && value_is(&o, &sg, "C2", false, 1) && value_is(&o, &sg, "C3", false, 8), "nested size_of and align_of decide in signatures");
+    let v_d = o.item(o.module("main"), "V") as usize;
+    let vlo = sg.cx.adt_vlo.as_slice()[v_d] as usize;
+    let flo = sg.cx.var_flo.as_slice()[vlo] as usize;
+    let fty = sg.cx.fld_ty.as_slice()[flo];
+    debug.assert(fty != types.ERR && sg.cx.tab.tag_of(fty) == types.TK_ARRAY && sg.cx.tab.x(fty)[2] == 8, "field using nested size_of const has array type [u8; 8]");
+    debug.assert(value_is(&o, &sg, "Z0", false, 0) && value_is(&o, &sg, "Z1", false, 0) && value_is(&o, &sg, "Z2", false, 0) && value_is(&o, &sg, "Z3", false, 1), "zero-sized array of u64::MAX elements has size 0 and align 1");
+    debug.assert(fails(&o, &sg, "BAD"), "non-zero-sized array of u64::MAX elements overflows");
+}
+
 // stage0's line for `needs` on `std.string.String.new` in an edited copy of the shipped std
 // (the shape cannot arise from the shipped packages, which declare it on no such fn).
 const RUNTIME_ENTRY_LINE: &str = "{\"kind\":\"diagnostic\",\"code\":\"E0709\",\"severity\":\"error\",\"message\":\"a runtime entry fn cannot declare `needs`\",\"case\":\"\",\"primary\":{\"file\":\"/probe/lib709/std/string.stv\",\"line\":23,\"col\":28,\"len\":10,\"offset\":130},\"related\":[{\"span\":{\"file\":\"/probe/lib709/std/string.stv\",\"line\":23,\"col\":28,\"len\":10,\"offset\":130},\"label\":\"`needs` here\"}],\"fix\":{\"description\":\"remove `needs(...)` here, and call the feature-specific code through a `dispatch` function\",\"applicability\":\"placeholder\",\"edits\":[]}}\n";

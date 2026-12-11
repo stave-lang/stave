@@ -1919,8 +1919,8 @@ fn lay_enter(cx: &mut Cx, ds: &decls.Decls, stk: &mut LayStack, t: u32, depth: u
         stk.parts.push(a);
         flen = b as u64;
     } else if tag == types.TK_ARRAY {
-        let len = arr_len(&cx.tab, t);
-        if len == NO_TY {
+        let (ok, len) = arr_len(&cx.tab, t);
+        if !ok {
             lay_cache_unk(cx, t, depth, false, false);
             return (true, layout.LS_UNK, 0, 0, 0, false, false);
         }
@@ -3204,10 +3204,10 @@ fn tuple_hint(tab: &types.Table, h: u32, n: usize, k: usize) -> u32 {
     return tab.x(h)[k];
 }
 
-fn arr_len(tab: &types.Table, t: u32) -> u64 {
+fn arr_len(tab: &types.Table, t: u32) -> (bool, u64) {
     let xs = tab.x(t);
-    if xs.len() < 3 || xs[0] != types.GA_VALUE { return NO_TY; }
-    return ((xs[1] as u64) << 32) | xs[2] as u64;
+    if xs.len() < 3 || xs[0] != types.GA_VALUE { return (false, 0); }
+    return (true, ((xs[1] as u64) << 32) | xs[2] as u64);
 }
 
 // ---------- Postfix & Path Planning ----------
@@ -4646,7 +4646,12 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                 if op == terminals.T_L_BRACKET {
                     let eh = elem_hint(&cx.tab, hint);
                     if ks.len() == 0 {
-                        if eh == NONE || arr_len(&cx.tab, hint) != 0 {
+                        let mut zero = false;
+                        if eh != NONE {
+                            let (ok, len) = arr_len(&cx.tab, hint);
+                            zero = ok && len == 0;
+                        }
+                        if !zero {
                             ev.defer(cx, tree, EV_INFER, cur, NONE, NONE);
                             continue;
                         }
@@ -5242,7 +5247,7 @@ rec fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet
                 if rep {
                     let c0 = base + ks[0] as usize - ev.lo;
                     let elem_v = ev.vid.as_slice()[c0];
-                    let len = arr_len(&cx.tab, tt);
+                    let (_, len) = arr_len(&cx.tab, tt);
                     ev.vid.as_mut_slice()[x] = cx.consts.push_rep(elem_v, len);
                 } else {
                     let mut kids = vec.Vec::<u32>.with_capacity(ks.len());
