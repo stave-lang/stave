@@ -40,7 +40,8 @@
 #   ddc HEX40|none           stage0 commit that rebuilt the same source to the same bytes
 #   ddc-seed HEX64|none      sha256 of the seed that rebuild covered
 # Env: STAVE_SEED, STAVE_SEED_BASE, STAVE_SEED_REPO (default stave-lang/stave: the release host of
-# `make`'s url), XDG_CACHE_HOME. Exit: 0 ok, 1 a check failed, 2 bad command line.
+# `make`'s url), STAVE_SEED_SOURCE (40-hex commit SHA when `make` runs without git),
+# XDG_CACHE_HOME. Exit: 0 ok, 1 a check failed, 2 bad command line.
 set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
@@ -226,8 +227,19 @@ cmd_make() {
   case "$tag" in '' | *[!A-Za-z0-9._-]*) echo "seed: make needs --tag TAG (letters, digits, . _ -)" >&2; exit 2 ;; esac
   need_host
   command -v xz >/dev/null 2>&1 || die "xz not found"
-  [ -z "$(git status --porcelain -- stage1 std runtime)" ] || die "stage1, std, or runtime have uncommitted changes: the seed ships with a committed tree"
-  source=$(git rev-parse HEAD)
+  if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    s_dirty=$(git status --porcelain -- stage1 std runtime) || die "git status failed"
+    [ -z "$s_dirty" ] || die "stage1, std, or runtime have uncommitted changes: the seed ships with a committed tree"
+    source=$(git rev-parse HEAD)
+    if [ -n "${STAVE_SEED_SOURCE:-}" ] && [ "$STAVE_SEED_SOURCE" != "$source" ]; then
+      die "STAVE_SEED_SOURCE=$STAVE_SEED_SOURCE does not match HEAD ($source)"
+    fi
+  elif [ -n "${STAVE_SEED_SOURCE:-}" ]; then
+    is_hex "$STAVE_SEED_SOURCE" 40 || die "STAVE_SEED_SOURCE is not 40 hex digits"
+    source="$STAVE_SEED_SOURCE"
+  else
+    die "git is not available (or not a git worktree); set STAVE_SEED_SOURCE to the 40-hex commit SHA"
+  fi
 
   inh_ddc=""
   inh_ddc_seed=""
@@ -326,6 +338,7 @@ stage0_bin() {
 }
 
 cmd_verify_rotation() {
+  command -v git >/dev/null 2>&1 || die "git not found"
   base="${STAVE_SEED_BASE:-origin/main}"
   git rev-parse --verify -q "$base^{commit}" >/dev/null || die "base revision $base not found (STAVE_SEED_BASE; a shallow clone lacks it)"
   use_pin
