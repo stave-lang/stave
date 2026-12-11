@@ -794,9 +794,7 @@ impl mb.Builder {
         while j > m0 {
             j = j - 1;
             let t = self.made.as_slice()[j];
-            let ty_t = m.l_ty.as_slice()[m.lo(self.body, mir.P_LOCAL) + t as usize];
-            let mc = ty_t != NONE && (self.bits(x, ty_t) & bkinds.B_MUST_CONSUME) != 0;
-            if !self.lent.as_slice()[t as usize] && !mc { continue; }
+            if !self.lent.as_slice()[t as usize] { continue; }
             let mut dropped = false;
             for q in d0..d1 { if self.temps.as_slice()[q] == t { dropped = true; } }
             if dropped { continue; }

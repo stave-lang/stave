@@ -126,7 +126,7 @@ test fn e1109_block_shared_and_e1407_kernel_flat() {
     debug.assert(count_code(&rb.observed, 0, 1407) == 1, "kernel non-Flat param emits E1407");
     debug.assert(test_kit.has(bb, "exceeds the limit of 1024 threads per block"), "block limit message");
     debug.assert(test_kit.has(bb, "block uses 65536 bytes of shared memory, over the limit of 49152 bytes"), "shared limit message");
-    debug.assert(test_kit.has(bb, "kernel parameter requires `Flat`"), "E1407 kernel role");
+    debug.assert(test_kit.has(bb, "a kernel copies its by-value parameters to the device: pass device memory as `gpu.In<T>` / `gpu.Out<T>` (launcher argument `&gpu.Buf<T>`)"), "E1407 kernel role");
 
     let mut good = string.String.new();
     good.push_str("import std.gpu;\nstruct FlatCfg {\n    pub scale: u32,\n}\n");
@@ -146,7 +146,7 @@ test fn e1103_wrapper_projection_zero_grid2_and_result_unwrap() {
     bad.push_str("import std.gpu;\nview struct Wrap {\n    pub out: gpu.Out<f32>,\n    pub sh: gpu.Shared<[f32; 4]>,\n}\n");
     bad.push_str("const G_ZERO_X: gpu.Grid2 = gpu.Grid2.{ nx: 4, ny: 4, bx: 0u32, by: 2048u32 };\n");
     bad.push_str("const G_ZERO_Y: gpu.Grid2 = gpu.Grid2.{ nx: 4, ny: 4, bx: 2048u32, by: 0u32 };\n");
-    bad.push_str("fn bad_wrap(mut w: Wrap, imm_w: Wrap, idx: [usize; 2]) {\n");
+    bad.push_str("fn bad_wrap(w_in: Wrap, imm_w: Wrap, idx: [usize; 2]) {\n    let mut w = w_in;\n");
     bad.push_str("    w.out[0] = 1.0f32;\n    let _p = &mut imm_w.out[0];\n");
     bad.push_str("    let _a = imm_w.sh[0];\n    let _b = imm_w.sh[idx[0]];\n}\n");
     bad.push_str("fn bad_grid2(n: usize) {\n");

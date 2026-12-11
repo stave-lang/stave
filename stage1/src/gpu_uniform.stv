@@ -20,6 +20,7 @@ import mir_ext;
 import mir_set;
 import sigs;
 import source;
+import stmts;
 import tc_facts;
 import tc_rows;
 import unsafety;
@@ -815,7 +816,7 @@ fn step_uniform_block(
     e1105_psb: &mut vec.Vec<u32>,
     e1105_ssa: &mut vec.Vec<u32>,
     e1105_ssb: &mut vec.Vec<u32>,
-) -> (u64, u32, u32, u32, u32) {
+) -> (u64, u32, u32, u32, u32, u32) {
     let l0 = m.lo(b, mir.P_LOCAL);
     let k0 = m.lo(b, mir.P_BLOCK);
     let st0 = m.lo(b, mir.P_STMT);
@@ -825,6 +826,7 @@ fn step_uniform_block(
     let mut cond_sb = NONE;
     let mut cond_tok_sa = NONE;
     let mut cond_tok_sb = NONE;
+    let mut cond_node = NONE;
 
     let s0 = st0 + m.b_stm.as_slice()[k0 + blk] as usize;
     let ns = m.b_nstm.as_slice()[k0 + blk] as usize;
@@ -840,6 +842,7 @@ fn step_uniform_block(
             cond_sb = NONE;
             cond_tok_sa = NONE;
             cond_tok_sb = NONE;
+            cond_node = NONE;
             if no > 0 && m.o_mode.as_slice()[oo] != mir.O_CONST {
                 let ol = m.o_local.as_slice()[oo] as usize;
                 if ol < nl {
@@ -849,6 +852,8 @@ fn step_uniform_block(
                     cond_sb = csb;
                     cond_tok_sa = m.o_sa.as_slice()[oo];
                     cond_tok_sb = m.o_sb.as_slice()[oo];
+                    let on = m.o_node.as_slice()[oo];
+                    cond_node = if on != NONE then on else m.stm.node.as_slice()[st];
                 }
             }
             continue;
@@ -1151,7 +1156,7 @@ fn step_uniform_block(
             }
         }
     }
-    return (cond_m, cond_sa, cond_sb, cond_tok_sa, cond_tok_sb);
+    return (cond_m, cond_sa, cond_sb, cond_tok_sa, cond_tok_sb, cond_node);
 }
 
 fn analyze_body(
@@ -1161,6 +1166,9 @@ fn analyze_body(
     cfg: &mir_set.Cfg,
     gt: &gpu_types.GpuTypes,
     fx: &tc_facts.Facts,
+    tree: &ast.Ast,
+    t: &lex.Tokens,
+    mate: &[u32],
     summaries: &[FnSummary],
     fn_body: &[u32],
     val_keys: &[u64],
@@ -1279,7 +1287,7 @@ fn analyze_body(
                     in_sb.as_mut_slice()[bo + l] = cur_sb.as_slice()[l];
                 }
             }
-            let (cond_m, cond_sa, cond_sb, _, _) = step_uniform_block(m, b, blk, nl, gt, fx, summaries, fn_body, val_keys, val_tgts, cl_nodes, cl_bodies, body_in_dev, body_is_kernel, cf_mask.as_slice()[blk], cf_sa.as_slice()[blk], cf_sb.as_slice()[blk], cur_m.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), ref_tgt.as_mut_slice(), &mut arg_m, &mut arg_sa, &mut arg_sb, &mut targets, out_summary, false, false, prop_pmask, prop_psa, prop_psb, prop_chg, e1105_op, e1105_psa, e1105_psb, e1105_ssa, e1105_ssb);
+            let (cond_m, cond_sa, cond_sb, _, _, _) = step_uniform_block(m, b, blk, nl, gt, fx, summaries, fn_body, val_keys, val_tgts, cl_nodes, cl_bodies, body_in_dev, body_is_kernel, cf_mask.as_slice()[blk], cf_sa.as_slice()[blk], cf_sb.as_slice()[blk], cur_m.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), ref_tgt.as_mut_slice(), &mut arg_m, &mut arg_sa, &mut arg_sb, &mut targets, out_summary, false, false, prop_pmask, prop_psa, prop_psb, prop_chg, e1105_op, e1105_psa, e1105_psb, e1105_ssa, e1105_ssb);
             if m.b_term.as_slice()[k0 + blk] == mir.T_BRANCH && cond_m != 0 {
                 if propagate_branch_cd(bcfg, cfg, blk, cond_m, cond_sa, cond_sb, cf_mask.as_mut_slice(), cf_sa.as_mut_slice(), cf_sb.as_mut_slice()) {
                     changed = true;
@@ -1311,12 +1319,20 @@ fn analyze_body(
             cur_sa.as_mut_slice()[l] = in_sa.as_slice()[bo + l];
             cur_sb.as_mut_slice()[l] = in_sb.as_slice()[bo + l];
         }
-        let (cond_m, cond_sa, cond_sb, cond_tok_sa, cond_tok_sb) = step_uniform_block(m, b, blk, nl, gt, fx, summaries, fn_body, val_keys, val_tgts, cl_nodes, cl_bodies, body_in_dev, body_is_kernel, cf_mask.as_slice()[blk], cf_sa.as_slice()[blk], cf_sb.as_slice()[blk], cur_m.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), ref_tgt.as_mut_slice(), &mut arg_m, &mut arg_sa, &mut arg_sb, &mut targets, out_summary, report, prop, prop_pmask, prop_psa, prop_psb, prop_chg, e1105_op, e1105_psa, e1105_psb, e1105_ssa, e1105_ssb);
-        if report && m.b_term.as_slice()[k0 + blk] == mir.T_BRANCH && cond_m != 0 && bcfg.in_any_loop.as_slice()[blk] && cond_tok_sa != NONE {
-            e1112_psa.push(cond_tok_sa);
-            e1112_psb.push(cond_tok_sb);
-            e1112_ssa.push(cond_sa);
-            e1112_ssb.push(cond_sb);
+        let (cond_m, cond_sa, cond_sb, cond_tok_sa, cond_tok_sb, cond_node) = step_uniform_block(m, b, blk, nl, gt, fx, summaries, fn_body, val_keys, val_tgts, cl_nodes, cl_bodies, body_in_dev, body_is_kernel, cf_mask.as_slice()[blk], cf_sa.as_slice()[blk], cf_sb.as_slice()[blk], cur_m.as_mut_slice(), cur_sa.as_mut_slice(), cur_sb.as_mut_slice(), ref_tgt.as_mut_slice(), &mut arg_m, &mut arg_sa, &mut arg_sb, &mut targets, out_summary, report, prop, prop_pmask, prop_psa, prop_psb, prop_chg, e1105_op, e1105_psa, e1105_psb, e1105_ssa, e1105_ssb);
+        if report && m.b_term.as_slice()[k0 + blk] == mir.T_BRANCH && cond_m != 0 && bcfg.in_any_loop.as_slice()[blk] {
+            let mut tok_sa = cond_tok_sa;
+            let mut tok_sb = cond_tok_sb;
+            if tok_sa == NONE && cond_node != NONE && (cond_node as usize) < tree.tok.len() {
+                tok_sa = tree.tok.as_slice()[cond_node as usize];
+                tok_sb = stmts.end_tok(tree, t, mate, cond_node);
+            }
+            if tok_sa != NONE {
+                e1112_psa.push(tok_sa);
+                e1112_psb.push(tok_sb);
+                e1112_ssa.push(cond_sa);
+                e1112_ssb.push(cond_sb);
+            }
         }
     }
 }
@@ -1509,7 +1525,7 @@ pub fn check(
                 if m.state.as_slice()[b] != mir.S_OK || !body_in_dev.as_slice()[b] { continue; }
                 let mut next_s = empty_summary();
                 let mut dchg = false;
-                analyze_body(m, b, &bcfgs.as_slice()[b], &cfgs.as_slice()[b], gt, &tc.fx, summaries.as_slice(), fn_body.as_slice(), val_keys.as_slice(), val_tgts.as_slice(), cl_nodes.as_slice(), cl_bodies.as_slice(), body_in_dev.as_slice(), body_is_kernel.as_slice(), body_is_kernel.as_slice()[b], caller_pmask.as_slice()[b], &caller_psa.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &caller_psb.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &mut next_s, false, false, &mut dummy_pm[0..0], &mut dummy_psa[0..0], &mut dummy_psb[0..0], &mut dchg, &mut d_e1105_op, &mut d_e1105_psa, &mut d_e1105_psb, &mut d_e1105_ssa, &mut d_e1105_ssb, &mut d_e1112_psa, &mut d_e1112_psb, &mut d_e1112_ssa, &mut d_e1112_ssb);
+                analyze_body(m, b, &bcfgs.as_slice()[b], &cfgs.as_slice()[b], gt, &tc.fx, tree, t, cut.mate.as_slice(), summaries.as_slice(), fn_body.as_slice(), val_keys.as_slice(), val_tgts.as_slice(), cl_nodes.as_slice(), cl_bodies.as_slice(), body_in_dev.as_slice(), body_is_kernel.as_slice(), body_is_kernel.as_slice()[b], caller_pmask.as_slice()[b], &caller_psa.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &caller_psb.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &mut next_s, false, false, &mut dummy_pm[0..0], &mut dummy_psa[0..0], &mut dummy_psb[0..0], &mut dchg, &mut d_e1105_op, &mut d_e1105_psa, &mut d_e1105_psb, &mut d_e1105_ssa, &mut d_e1105_ssb, &mut d_e1112_psa, &mut d_e1112_psb, &mut d_e1112_ssa, &mut d_e1112_ssb);
                 let old = summaries.as_slice()[b];
                 if next_s.ret_mask != old.ret_mask || next_s.mut_param_mask != old.mut_param_mask || next_s.coll_mask != old.coll_mask || next_s.first_coll_decl != old.first_coll_decl {
                     summaries.as_mut_slice()[b] = next_s;
@@ -1529,7 +1545,7 @@ pub fn check(
                 psa_b.extend_from_slice(&caller_psa.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS]);
                 psb_b.extend_from_slice(&caller_psb.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS]);
                 let mut dummy_s = empty_summary();
-                analyze_body(m, b, &bcfgs.as_slice()[b], &cfgs.as_slice()[b], gt, &tc.fx, summaries.as_slice(), fn_body.as_slice(), val_keys.as_slice(), val_tgts.as_slice(), cl_nodes.as_slice(), cl_bodies.as_slice(), body_in_dev.as_slice(), body_is_kernel.as_slice(), body_is_kernel.as_slice()[b], pm_cur, psa_b.as_slice(), psb_b.as_slice(), &mut dummy_s, false, true, caller_pmask.as_mut_slice(), caller_psa.as_mut_slice(), caller_psb.as_mut_slice(), &mut pchg, &mut d_e1105_op, &mut d_e1105_psa, &mut d_e1105_psb, &mut d_e1105_ssa, &mut d_e1105_ssb, &mut d_e1112_psa, &mut d_e1112_psb, &mut d_e1112_ssa, &mut d_e1112_ssb);
+                analyze_body(m, b, &bcfgs.as_slice()[b], &cfgs.as_slice()[b], gt, &tc.fx, tree, t, cut.mate.as_slice(), summaries.as_slice(), fn_body.as_slice(), val_keys.as_slice(), val_tgts.as_slice(), cl_nodes.as_slice(), cl_bodies.as_slice(), body_in_dev.as_slice(), body_is_kernel.as_slice(), body_is_kernel.as_slice()[b], pm_cur, psa_b.as_slice(), psb_b.as_slice(), &mut dummy_s, false, true, caller_pmask.as_mut_slice(), caller_psa.as_mut_slice(), caller_psb.as_mut_slice(), &mut pchg, &mut d_e1105_op, &mut d_e1105_psa, &mut d_e1105_psb, &mut d_e1105_ssa, &mut d_e1105_ssb, &mut d_e1112_psa, &mut d_e1112_psb, &mut d_e1112_ssa, &mut d_e1112_ssb);
             }
             if pchg {
                 outer_chg = true;
@@ -1557,7 +1573,7 @@ pub fn check(
         d_e1112_ssb.clear();
         let mut dummy_s = empty_summary();
         let mut dchg = false;
-        analyze_body(m, b, &bcfgs.as_slice()[b], &cfgs.as_slice()[b], gt, &tc.fx, summaries.as_slice(), fn_body.as_slice(), val_keys.as_slice(), val_tgts.as_slice(), cl_nodes.as_slice(), cl_bodies.as_slice(), body_in_dev.as_slice(), body_is_kernel.as_slice(), body_is_kernel.as_slice()[b], caller_pmask.as_slice()[b], &caller_psa.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &caller_psb.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &mut dummy_s, true, false, &mut dummy_pm[0..0], &mut dummy_psa[0..0], &mut dummy_psb[0..0], &mut dchg, &mut d_e1105_op, &mut d_e1105_psa, &mut d_e1105_psb, &mut d_e1105_ssa, &mut d_e1105_ssb, &mut d_e1112_psa, &mut d_e1112_psb, &mut d_e1112_ssa, &mut d_e1112_ssb);
+        analyze_body(m, b, &bcfgs.as_slice()[b], &cfgs.as_slice()[b], gt, &tc.fx, tree, t, cut.mate.as_slice(), summaries.as_slice(), fn_body.as_slice(), val_keys.as_slice(), val_tgts.as_slice(), cl_nodes.as_slice(), cl_bodies.as_slice(), body_in_dev.as_slice(), body_is_kernel.as_slice(), body_is_kernel.as_slice()[b], caller_pmask.as_slice()[b], &caller_psa.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &caller_psb.as_slice()[b * MAX_PARAMS..b * MAX_PARAMS + MAX_PARAMS], &mut dummy_s, true, false, &mut dummy_pm[0..0], &mut dummy_psa[0..0], &mut dummy_psb[0..0], &mut dchg, &mut d_e1105_op, &mut d_e1105_psa, &mut d_e1105_psb, &mut d_e1105_ssa, &mut d_e1105_ssb, &mut d_e1112_psa, &mut d_e1112_psb, &mut d_e1112_ssa, &mut d_e1112_ssb);
 
         if d_e1105_op.len() > 0 {
             let mut keys = vec.Vec::<u64>.with_capacity(d_e1105_op.len());
@@ -1603,7 +1619,5 @@ pub fn check(
         }
     }
 
-    let _ = tree;
-    let _ = cut;
     unsafety.mark(tc, err_decls.as_slice(), tc_facts.B_ERROR);
 }

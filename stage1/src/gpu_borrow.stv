@@ -195,7 +195,7 @@ fn check_witness_body(
     let mut any_wit = false;
     for l in 0..nl {
         let ty = m.l_ty.as_slice()[l0 + l];
-        if has_bit(bk, env, ty, bkinds.B_WITNESS) {
+        if gt.witness_kind(s.tab, ty) != gpu_types.WIT_NONE {
             is_wit.as_mut_slice()[l] = true;
             any_wit = true;
         }
@@ -402,7 +402,7 @@ fn step_mc_block(
     let ns = m.b_nstm.as_slice()[k0 + blk] as usize;
     for st in s0..s0 + ns {
         let sk = m.stm.kind.as_slice()[st];
-        if sk == mir.K_DEAD {
+        if sk == mir.K_DEAD || (sk == mir.K_DROP && m.stm.pn.as_slice()[st] == 0) {
             let loc = m.stm.local.as_slice()[st] as usize;
             if loc < nl && is_mc[loc] && !is_mc_local_exempt(m, b, loc) && cur_st[loc] != MC_NONE {
                 if report {
@@ -416,6 +416,17 @@ fn step_mc_block(
                 cur_st[loc] = MC_NONE;
                 cur_sa[loc] = NONE;
                 cur_sb[loc] = NONE;
+            }
+            continue;
+        }
+        if sk == mir.K_READ {
+            let oo = o0 + m.stm.opd_lo.as_slice()[st] as usize;
+            let no = m.stm.opd_n.as_slice()[st] as usize;
+            for oi_k in oo..oo + no {
+                if m.o_mode.as_slice()[oi_k] == mir.O_MOVE {
+                    let ol = m.o_local.as_slice()[oi_k] as usize;
+                    if ol < nl { cur_st[ol] = MC_NONE; }
+                }
             }
             continue;
         }
@@ -702,7 +713,8 @@ pub fn collect_mir_rules(
         if td == NONE { continue; }
         let env = body_env(bk, td);
         let w = check_witness_body(d, &bsrc, &sg.gpu.gt, bk, &tc.fx, b, env);
-        let mc = check_must_consume_body(d, &bsrc, &sg.gpu.gt, bk, &tc.fx, b, env);
+        let skip_mc = (ds.flags.as_slice()[td as usize] & decls.F_KERNEL) != 0 || (sg.gpu.gt.launch_wait != NONE && td == sg.gpu.gt.launch_wait);
+        let mc = if skip_mc then false else check_must_consume_body(d, &bsrc, &sg.gpu.gt, bk, &tc.fx, b, env);
         if w || mc { err.push(td); }
     }
     return err;

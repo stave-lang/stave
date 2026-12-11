@@ -201,18 +201,6 @@ fn expr_space(tc: &tc_rows.Typeck, tab: &types.Table, gt: &gpu_types.GpuTypes, t
     return walk_write_space(tc, tab, gt, tree, t, base, d, lp_d, node, true);
 }
 
-fn push_range(lo: &mut vec.Vec<u32>, hi: &mut vec.Vec<u32>, a: u32, b: u32) {
-    lo.push(a);
-    hi.push(b);
-}
-
-fn in_ranges(tok: u32, lo: &[u32], hi: &[u32]) -> bool {
-    for i in 0..lo.len() {
-        if tok >= lo[i] && tok < hi[i] { return true; }
-    }
-    return false;
-}
-
 struct CxSnap {
     skip: u8,
     hits: u32,
@@ -533,7 +521,8 @@ fn check_body(
         if k == K_EXPR_STMT && ks.len() >= 3 {
             let lhs = b.base + ks[0] as usize;
             let op_tok = tree.tok.as_slice()[b.base + ks[1] as usize];
-            push_range(&mut w_lo, &mut w_hi, tree.tok.as_slice()[lhs], tree.tok_end.as_slice()[lhs]);
+            w_lo.push(tree.tok.as_slice()[lhs]);
+            w_hi.push(tree.tok_end.as_slice()[lhs]);
             if !unsafety.inside(depth.as_slice(), b, op_tok) {
                 let cls = lhs_root_space(tc, &sg.cx.tab, &sg.gpu.gt, tree, t, b.base, b.d, lp_d, lhs);
                 if cls != gpu_types.MS_NONE {
@@ -546,7 +535,8 @@ fn check_body(
             let a = tree.tok.as_slice()[r];
             if consteval.tk(t, a) == terminals.T_AMP && a + 1 < tree.tok_end.as_slice()[r] && consteval.tk(t, a + 1) == terminals.T_KW_MUT {
                 let opnd = b.base + ks[0] as usize;
-                push_range(&mut w_lo, &mut w_hi, tree.tok.as_slice()[opnd], tree.tok_end.as_slice()[opnd]);
+                w_lo.push(tree.tok.as_slice()[opnd]);
+                w_hi.push(tree.tok_end.as_slice()[opnd]);
                 if !unsafety.inside(depth.as_slice(), b, a) {
                     let cls = expr_space(tc, &sg.cx.tab, &sg.gpu.gt, tree, t, b.base, b.d, lp_d, opnd);
                     if cls != gpu_types.MS_NONE {
@@ -574,7 +564,7 @@ fn check_body(
             p = next_postfix_tok(tree, b.base, r, ks, p, &mut ki);
             if p >= hi { break; }
             if consteval.tk(t, p) == terminals.T_L_BRACKET && cur_cls == gpu_types.MS_SHARED {
-                if !in_ranges(p, w_lo.as_slice(), w_hi.as_slice()) && !unsafety.inside(depth.as_slice(), b, p) {
+                if !gpu_reach.tok_in_dead(p, w_lo.as_slice(), w_hi.as_slice()) && !unsafety.inside(depth.as_slice(), b, p) {
                     let (fi, fs, fz) = modules.tok_span(lx, set, t, p);
                     d.begin(803, "");
                     d.end(fi, fs, fz);

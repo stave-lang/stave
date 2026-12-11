@@ -96,8 +96,7 @@ test fn e0501_launch_borrow_origins() {
     good.push_str("    let v = x.get(0) + scale;\n    match y.at(t) { Option.Some(p) => { *p = v; } Option.None => {} }\n}\n");
     good.push_str("fn ok_concurrent(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy1: &mut gpu.Buf<u32>, dy2: &mut gpu.Buf<u32>, host: &mut [u32]) -> Result<(), gpu.Error> {\n");
     good.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n    let l1 = k.launch(s, g, dx, dy1, 1u32)?;\n");
-    good.push_str("    let l2 = k.launch(s, g, dx, dy2, 2u32)?;\n    host[0] = 42u32;\n");
-    good.push_str("    l1.wait()?;\n    l2.wait()?;\n    dy1.to_host(host)?;\n    return Result.Ok(());\n}\n");
+    good.push_str("    match k.launch(s, g, dx, dy2, 2u32) {\n        Result.Ok(l2) => {\n            host[0] = 42u32;\n            let r1 = l1.wait();\n            l2.wait()?;\n            r1?;\n        }\n        Result.Err(e) => {\n            let _ = l1.wait();\n            return Result.Err(e);\n        }\n    }\n    dy1.to_host(host)?;\n    return Result.Ok(());\n}\n");
     good.push_str("fn main() {\n    let _ = ok_concurrent;\n}\n");
     let rg = test_gpu_space.check_src(good.as_str());
     debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "disjoint outputs + shared In + post-wait access pass");

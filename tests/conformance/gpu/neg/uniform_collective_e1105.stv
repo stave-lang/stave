@@ -30,7 +30,7 @@ kernel fn k_early_ret(t: gpu.Thread1) {
 
 kernel fn k_loop_cont(t: gpu.Thread1) {
     for i in 0usize..4usize {
-        if t.local() == i { continue; }
+        if t.local() == i { continue; } //~ WARNING E1112
         unsafe("barrier") { gpu.barrier(); } //~ ERROR E1105
     }
 }
@@ -38,7 +38,7 @@ kernel fn k_loop_cont(t: gpu.Thread1) {
 kernel fn k_loop_break(t: gpu.Thread1) {
     let mut i: usize = 0;
     loop {
-        if t.local() == i { break; }
+        if t.local() == i { break; } //~ WARNING E1112
         unsafe("barrier") { gpu.barrier(); } //~ ERROR E1105
         i = i + 1;
     }
@@ -46,7 +46,7 @@ kernel fn k_loop_break(t: gpu.Thread1) {
 
 kernel fn k_while_after(t: gpu.Thread1) {
     let mut i: usize = 0;
-    while i < t.local() {
+    while i < t.local() { //~ WARNING E1112
         i = i + 1;
     }
     let _ = gpu.block_reduce_add(&t, i as~ f32); //~ ERROR E1105
@@ -56,7 +56,7 @@ kernel fn k_carried(t: gpu.Thread1, n: usize) {
     let mut flag = 0usize;
     let mut i: usize = 0;
     while i < n {
-        if flag > 0 {
+        if flag > 0 { //~ WARNING E1112
             unsafe("barrier") { gpu.barrier(); } //~ ERROR E1105
         }
         flag = t.local();

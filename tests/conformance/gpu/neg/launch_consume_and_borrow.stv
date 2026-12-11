@@ -41,8 +41,13 @@ fn bad_loop(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>) -> Result<
     let g = gpu.Grid1.cover(dx.len(), 256);
     let mut l = k.launch(s, g, dx, dy)?;
     for _ in 0usize..2usize {
-        l = k.launch(s, g, dx, dy)?; //~ ERROR E1104
-        //~^ ERROR E0501
+        match k.launch(s, g, dx, dy) { //~ ERROR E0501
+            Result.Ok(v) => { l = v; } //~ ERROR E1104
+            Result.Err(e) => {
+                let _ = l.wait();
+                return Result.Err(e);
+            }
+        }
     }
     l.wait()?;
     return Result.Ok(());
@@ -52,10 +57,18 @@ fn bad_borrows(s: &gpu.Stream, dx: gpu.Buf<u32>, dy: &mut gpu.Buf<u32>) -> Resul
     let g = gpu.Grid1.cover(dx.len(), 256);
     let l1 = k.launch(s, g, &dx, dy)?;
     let _ = dy.len();                  //~ ERROR E0501
-    let l2 = k.launch(s, g, &dx, dy)?; //~ ERROR E0501
-    mem.drop(dx);                      //~ ERROR E0501
-    l1.wait()?;
-    l2.wait()?;
+    match k.launch(s, g, &dx, dy) {    //~ ERROR E0501
+        Result.Ok(l2) => {
+            mem.drop(dx);              //~ ERROR E0501
+            let r1 = l1.wait();
+            l2.wait()?;
+            r1?;
+        }
+        Result.Err(e) => {
+            let _ = l1.wait();
+            return Result.Err(e);
+        }
+    }
     return Result.Ok(());
 }
 

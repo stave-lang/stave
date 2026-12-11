@@ -217,3 +217,16 @@ pub fn cmp_inst(a: &[u32], b: &[u32]) -> i32 {
     if a.len() == b.len() { return 0; }
     return if a.len() < b.len() then -1 else 1;
 }
+
+pub fn is_ws_byte(b: u8) -> bool {
+    return b == 32 || b == 9 || b == 13;
+}
+
+// The first byte offset where `needle` occurs in `hay`, or `hay.len()` when absent.
+pub fn find_bytes(hay: &[u8], needle: &[u8]) -> usize {
+    if needle.len() > hay.len() { return hay.len(); }
+    for i in 0..hay.len() - needle.len() + 1 {
+        if hay[i..i + needle.len()].eq(needle) { return i; }
+    }
+    return hay.len();
+}

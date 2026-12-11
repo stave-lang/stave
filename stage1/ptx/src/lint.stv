@@ -5,17 +5,13 @@ import ir.bytes;
 import std.mem;
 import std.vec;
 
-fn is_ws(c: u8) -> bool {
-    return c == 32 || c == 9 || c == 13;
-}
-
 fn trim(line: &[u8]) -> &[u8] from line {
     let mut lo: usize = 0;
     let mut hi = line.len();
-    while lo < hi && is_ws(line[lo]) {
+    while lo < hi && bytes.is_ws_byte(line[lo]) {
         lo = lo + 1;
     }
-    while hi > lo && is_ws(line[hi - 1]) {
+    while hi > lo && bytes.is_ws_byte(line[hi - 1]) {
         hi = hi - 1;
     }
     return &line[lo..hi];
@@ -33,12 +29,12 @@ fn has_directive(line: &[u8], tok: &str) -> bool {
     let mut i: usize = 0;
     let n = line.len();
     while i < n {
-        while i < n && is_ws(line[i]) {
+        while i < n && bytes.is_ws_byte(line[i]) {
             i = i + 1;
         }
         if i >= n || line[i] == 40 || line[i] == 123 { return false; }
         let start = i;
-        while i < n && !is_ws(line[i]) && line[i] != 40 && line[i] != 123 {
+        while i < n && !bytes.is_ws_byte(line[i]) && line[i] != 40 && line[i] != 123 {
             i = i + 1;
         }
         if (&line[start..i]).eq(mem.str_bytes(tok)) { return true; }
@@ -196,7 +192,7 @@ fn check_line(raw: &[u8], is_kernel: bool, entries: &mut usize) -> Result<(), ve
     let n = line.len();
     let mut pos: usize = 0;
     while pos < n {
-        while pos < n && (is_ws(line[pos]) || is_stmt_delim(line[pos])) {
+        while pos < n && (bytes.is_ws_byte(line[pos]) || is_stmt_delim(line[pos])) {
             pos = pos + 1;
         }
         if pos >= n { break; }
@@ -211,7 +207,7 @@ fn check_line(raw: &[u8], is_kernel: bool, entries: &mut usize) -> Result<(), ve
             continue;
         }
         let mut lbl = pos;
-        while lbl < n && !is_ws(line[lbl]) && line[lbl] != 58 && !is_stmt_delim(line[lbl]) {
+        while lbl < n && !bytes.is_ws_byte(line[lbl]) && line[lbl] != 58 && !is_stmt_delim(line[lbl]) {
             lbl = lbl + 1;
         }
         if lbl < n && line[lbl] == 58 {
@@ -219,16 +215,16 @@ fn check_line(raw: &[u8], is_kernel: bool, entries: &mut usize) -> Result<(), ve
             continue;
         }
         if line[pos] == 64 {
-            while pos < n && !is_ws(line[pos]) && !is_stmt_delim(line[pos]) {
+            while pos < n && !bytes.is_ws_byte(line[pos]) && !is_stmt_delim(line[pos]) {
                 pos = pos + 1;
             }
-            while pos < n && is_ws(line[pos]) {
+            while pos < n && bytes.is_ws_byte(line[pos]) {
                 pos = pos + 1;
             }
             if pos >= n || is_stmt_delim(line[pos]) { continue; }
         }
         let start = pos;
-        while pos < n && !is_ws(line[pos]) && !is_stmt_delim(line[pos]) {
+        while pos < n && !bytes.is_ws_byte(line[pos]) && !is_stmt_delim(line[pos]) {
             pos = pos + 1;
         }
         if pos > start { check_opcode(&line[start..pos])?; }

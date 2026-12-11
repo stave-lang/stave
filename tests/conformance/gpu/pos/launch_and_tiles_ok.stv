@@ -29,14 +29,18 @@ fn ok_host_launch(
 ) -> Result<(), gpu.Error> {
     let g = gpu.Grid1.cover(dx.len(), 256);
     let l1 = k_scale.launch(s, g, dx, dy1, 2.0f32)?;
-    let l2 = k_scale.launch(s, g, dx, dy2, 3.0f32)?;
-    host[0] = 1.0f32;
-    if flag {
-        l1.wait()?;
-    } else {
-        l1.wait()?;
+    match k_scale.launch(s, g, dx, dy2, 3.0f32) {
+        Result.Ok(l2) => {
+            host[0] = 1.0f32;
+            let r1 = if flag then l1.wait() else l1.wait();
+            l2.wait()?;
+            r1?;
+        }
+        Result.Err(e) => {
+            let _ = l1.wait();
+            return Result.Err(e);
+        }
     }
-    l2.wait()?;
     for _ in 0usize..2usize {
         let li = k_scale.launch(s, g, dx, dy1, 1.0f32)?;
         li.wait()?;

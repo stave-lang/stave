@@ -77,7 +77,7 @@ fn check_saxpy(dev: &gpu.Device, s: &gpu.Stream) {
 
     // Invalid block size triggers LaunchConfig error.
     match saxpy.launch(s, gpu.Grid1.cover(1024, 0), &dx, &mut dy, 1.0f32) {
-        Result.Ok(_) => { debug.assert(false, "expected LaunchConfig error"); }
+        Result.Ok(v) => { let _ = v.wait(); debug.assert(false, "expected LaunchConfig error"); }
         Result.Err(e) => {
             match e {
                 gpu.Error.LaunchConfig.{ kernel_name: _, limit: _, value: _, max: _ } => {}

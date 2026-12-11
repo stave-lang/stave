@@ -48,21 +48,11 @@ fn no_ptx(lines: &[&str]) -> bool {
 }
 
 fn has(text: &[u8], s: &str) -> bool {
-    let w = mem.str_bytes(s);
-    if w.len() > text.len() { return false; }
-    for k in 0..text.len() - w.len() + 1 {
-        if text[k..k + w.len()].eq(w) { return true; }
-    }
-    return false;
+    return bytes.find_bytes(text, mem.str_bytes(s)) < text.len();
 }
 
 fn find(text: &[u8], s: &str) -> usize {
-    let w = mem.str_bytes(s);
-    if w.len() > text.len() { return text.len(); }
-    for k in 0..text.len() - w.len() + 1 {
-        if text[k..k + w.len()].eq(w) { return k; }
-    }
-    return text.len();
+    return bytes.find_bytes(text, mem.str_bytes(s));
 }
 
 fn ptx(lines: &[&str]) -> vec.Vec<u8> {
