@@ -601,7 +601,7 @@ fn node_ir(
         if u >= nn || covered.as_slice()[u] { continue; }
         let uk = cg.kind.as_slice()[u];
         if uk == callgraph.NK_GLUE || uk == callgraph.NK_TABLE { continue; }
-        if uk == callgraph.NK_FN && !lw_sub.node_has_body(cg, sg, ds, tree, tc, u as% u32, x86) { continue; }
+        if uk == callgraph.NK_FN && !lw_sub.node_has_body_for(cg, sg, ds, tree, tc, u as% u32, target_row) { continue; }
         if uk == callgraph.NK_CLOSURE {
             let p = cg.up.as_slice()[u] as usize;
             if p < nn && covered.as_slice()[p] { continue; }

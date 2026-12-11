@@ -31,6 +31,7 @@
 import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals;
 import ir.bytes;
+import ir.intrinsics;
 import ir.known;
 import ir.model;
 import ir.types;
@@ -125,6 +126,7 @@ fn in_table(name: &[u8]) -> bool {
 fn intr_class(name: &[u8]) -> u8 {
     if name.eq(mem.str_bytes("cpu_init")) { return IC_CPU_INIT; }
     if name.eq(mem.str_bytes("copy_bytes")) { return IC_COPY_BYTES; }
+    if intrinsics.is_wasm(name) { return IC_NONE; }
     if !in_table(name) { return IC_FOREIGN; }
     if name.len() >= 5 && name[0..5].eq(mem.str_bytes("ccall")) { return IC_FOREIGN; }
     return IC_NONE;

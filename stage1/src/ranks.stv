@@ -775,9 +775,13 @@ pub fn refusal_stage(lost: u8) -> &str {
 // left out (`LOST_*`).
 pub fn check_locks(d: &mut diag.Diags, lp: &mir_locks.LockProg, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> u8 {
     let g = cg_meta.build(sg, ds, fl, md, nm, t, cut, tree, tc, bk, x86);
+    return check_locks_in(d, lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk);
+}
+
+fn check_locks_in(d: &mut diag.Diags, lp: &mir_locks.LockProg, g: &cg_meta_st.RankGraph, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds) -> u8 {
     if g.ag.capped { return if g.ag.nodes() >= g.ag.budget then LOST_BUDGET else LOST_LIMIT; }
-    if has_cycle_error(&g, ds) { return LOST_NONE; }
-    return if check_with(d, lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk) then LOST_SITE else LOST_NONE;
+    if has_cycle_error(g, ds) { return LOST_NONE; }
+    return if check_with(d, lp, g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk) then LOST_SITE else LOST_NONE;
 }
 
 // Runs whole-program lock-rank checking over built MIR (`m`, `dg`) and borrow-checker `bk`/`ek`;
@@ -786,6 +790,14 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &file
     let kt = known_guard(fl, md, ds, nm);
     let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, kt);
     return check_locks(d, &lp, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk, x86);
+}
+
+// Whole-program lock-rank checking for target row `target` (`ir.bytes.TARGETS`).
+pub fn check_for(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, ek: &bkinds_ext.ExtKinds, m: &mir.Mir, dg: &mir_ext.MirDiag, target: u32) -> u8 {
+    let kt = known_guard(fl, md, ds, nm);
+    let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, kt);
+    let g = cg_meta.build_for(sg, ds, fl, md, nm, t, cut, tree, tc, bk, target);
+    return check_locks_in(d, &lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk);
 }
 
 pub fn known_guard(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) -> u32 {

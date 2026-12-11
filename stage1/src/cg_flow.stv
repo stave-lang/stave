@@ -157,7 +157,11 @@ pub fn owner_at(r_lo: &[u32], r_hi: &[u32], r_node: &[u32], r_up: &[u32], root: 
 pub fn dispatch_arm_nodes(g: &callgraph.Graph, ix: &inst.In, d: u32, out: &mut vec.Vec<u32>) {
     out.clear();
     let mut decls_out = vec.Vec::<u32>.new();
-    cg_whole.dispatch_arm_decls(ix.sg, ix.ds, ix.tree, ix.nm, d, g.x86, &mut decls_out);
+    if g.has_target {
+        cg_whole.dispatch_arm_decls_for(ix.sg, ix.ds, ix.tree, ix.nm, d, g.target, &mut decls_out);
+    } else {
+        cg_whole.dispatch_arm_decls(ix.sg, ix.ds, ix.tree, ix.nm, d, g.x86, &mut decls_out);
+    }
     let empty = vec.Vec::<u32>.new();
     for i in 0..decls_out.len() {
         let tn = lookup_fn_node(g, decls_out.as_slice()[i], empty.as_slice());

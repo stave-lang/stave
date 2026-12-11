@@ -9,6 +9,7 @@
 // terminator (the entry params: the block header), a fn's header, a `type` or `static` line.
 import bytes;
 import errs;
+import intrinsics;
 import known;
 import model;
 import print;
@@ -33,11 +34,6 @@ pub struct V {
     kt: known.Table,
     kn_req: u32,
     kn_ens: u32,
-    intr_off: vec.Vec<u32>,
-    intr_name: vec.Vec<u8>,
-    intr_ret: vec.Vec<u8>,
-    intr_poff: vec.Vec<u32>,
-    intr_param: vec.Vec<u8>,
     ity_off: vec.Vec<u32>,
     ity: vec.Vec<u8>,
     pub msg: vec.Vec<u8>,
@@ -62,11 +58,6 @@ pub fn verify(ld: &mut read.Loaded) {
         kt: known.Table.new(),
         kn_req: NONE,
         kn_ens: NONE,
-        intr_off: vec.Vec::<u32>.new(),
-        intr_name: vec.Vec::<u8>.new(),
-        intr_ret: vec.Vec::<u8>.new(),
-        intr_poff: vec.Vec::<u32>.new(),
-        intr_param: vec.Vec::<u8>.new(),
         ity_off: vec.Vec::<u32>.new(),
         ity: vec.Vec::<u8>.new(),
         msg: vec.Vec::<u8>.new(),
@@ -77,11 +68,6 @@ pub fn verify(ld: &mut read.Loaded) {
         blo: 0,
         f: 0,
     };
-    v.intr_off.extend_from_slice(&intrinsic_table.INTR_NAME_OFF);
-    v.intr_name.extend_from_slice(&intrinsic_table.INTR_NAME);
-    v.intr_ret.extend_from_slice(&intrinsic_table.INTR_RET);
-    v.intr_poff.extend_from_slice(&intrinsic_table.INTR_PARAM_OFF);
-    v.intr_param.extend_from_slice(&intrinsic_table.INTR_PARAM);
     v.ity_off.extend_from_slice(&known_items.ITY_NAME_OFF);
     v.ity.extend_from_slice(&known_items.ITY_NAME);
     v.kn_req = v.kt.find(mem.str_bytes("runtime.panic.requires_failed"));
@@ -298,17 +284,15 @@ impl V {
     // (`ARCH_BOTH` for CPU targets `x86-64` and `AArch64` only, and `ARCH_X86`, `ARCH_A64`, or
     // `ARCH_PTX` for that arch alone).
     fn target(&mut self, m: &model.Module, er: &mut errs.Errs, ln_i: &[u32]) {
-        let arch = if m.target <= 2 then intrinsic_table.ARCH_X86 else if m.target <= 5 then intrinsic_table.ARCH_A64 else intrinsic_table.ARCH_PTX;
-        let name = if arch == intrinsic_table.ARCH_X86 then "x86-64" else if arch == intrinsic_table.ARCH_A64 then "AArch64" else "gpu-sm86";
-        let mut arches = vec.Vec::<u8>.new();
-        arches.extend_from_slice(&intrinsic_table.INTR_ARCH);
+        let arch = intrinsics.target_arch(m.target);
+        let name = if arch == intrinsic_table.ARCH_X86 then "x86-64" else if arch == intrinsic_table.ARCH_A64 then "AArch64" else if arch == intrinsics.ARCH_WASM then "wasm32" else "gpu-sm86";
         for i in 0..m.ins_op.len() {
             if m.ins_op.as_slice()[i] != ir_text_terminals.IR_T_INTR { continue; }
             let x = m.intr.row(m.ins_intr.as_slice()[i] as usize);
-            let r = self.intr_row(x);
+            let r = intrinsics.find(x);
             if r == NONE { continue; }
-            let a = arches.as_slice()[r as usize];
-            if (a == intrinsic_table.ARCH_BOTH && (arch == intrinsic_table.ARCH_X86 || arch == intrinsic_table.ARCH_A64)) || a == arch { continue; }
+            let a = intrinsics.arch_of(r);
+            if intrinsics.built_for(a, x, arch) { continue; }
             let mut e = vec.Vec::<u8>.new();
             bytes.push_str(&mut e, "`intrinsic.");
             e.extend_from_slice(x);
@@ -1462,24 +1446,6 @@ impl V {
         return false;
     }
 
-    // The table row of intrinsic name x, or NONE.
-    fn intr_row(&self, x: &[u8]) -> u32 {
-        let off = self.intr_off.as_slice();
-        let mut lo: usize = 0;
-        let mut hi: usize = off.len() - 1;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let c = cmp(row(off, self.intr_name.as_slice(), mid), x);
-            if c == 0 { return mid as% u32; }
-            if c < 0 {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        return NONE;
-    }
-
     fn intr_fail(&mut self, name: &[u8], s: &str) -> bool {
         let mut e = vec.Vec::<u8>.new();
         bytes.push_str(&mut e, "intrinsic.");
@@ -1495,7 +1461,7 @@ impl V {
     fn check_intrinsic(&mut self, m: &model.Module, i: usize, ol: usize, n: usize, ty: u32) -> bool {
         let mut name = vec.Vec::<u8>.new();
         name.extend_from_slice(m.intr.row(m.ins_intr.as_slice()[i] as usize));
-        let r = self.intr_row(name.as_slice());
+        let r = intrinsics.find(name.as_slice());
         if r == NONE {
             let mut e = vec.Vec::<u8>.new();
             bytes.push_str(&mut e, "unknown intrinsic `");
@@ -1514,9 +1480,9 @@ impl V {
             return self.intr_fail(name.as_slice(), "the result must be a raw pointer to the static's type");
         }
         if r == intrinsic_table.INTR_CPU_BASELINE { return self.intr_fail(name.as_slice(), "lowering replaces it by a constant"); }
-        let ret = self.intr_ret.as_slice()[r as usize];
+        let ret = intrinsics.ret_of(r);
         if ret == known_items.ITY_NONE { return self.intr_fail(name.as_slice(), "no checked signature"); }
-        if ret == known_items.ITY_UNIT {
+        if ret == known_items.ITY_UNIT || ret == intrinsics.ITY_NEVER {
             if ty != NONE { return self.intr_fail(name.as_slice(), "must have no result"); }
         } else if ty != NONE {
             let rt = self.ity_type(m, ret);
@@ -1525,11 +1491,10 @@ impl V {
         } else {
             return self.intr_fail(name.as_slice(), "wrong result type");
         }
-        let po = self.intr_poff.as_slice()[r as usize] as usize;
-        let pe = self.intr_poff.as_slice()[r as usize + 1] as usize;
+        let pn = intrinsics.param_count(r);
         let mut ps = vec.Vec::<u32>.new();
-        for k in po..pe {
-            let t = self.ity_type(m, self.intr_param.as_slice()[k]);
+        for k in 0..pn {
+            let t = self.ity_type(m, intrinsics.param_of(r, k));
             if t == NONE { return self.intr_fail(name.as_slice(), "a param type is not in the module"); }
             ps.push(t);
         }
@@ -1544,16 +1509,6 @@ impl V {
         }
         return true;
     }
-}
-
-// The cast kind of a scalar cast op, or 255.
-fn cmp(a: &[u8], b: &[u8]) -> i32 {
-    let n = if a.len() < b.len() then a.len() else b.len();
-    for i in 0..n {
-        if a[i] != b[i] { return if a[i] < b[i] then -1 else 1; }
-    }
-    if a.len() == b.len() { return 0; }
-    return if a.len() < b.len() then -1 else 1;
 }
 
 // Typing of the vector and mask ops (stave-ir `verify/simd`).

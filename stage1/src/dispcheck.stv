@@ -291,6 +291,15 @@ fn check_arm(d: &mut diag.Diags, sg: &mut sigs.Sigs, s: &Src, rf: &Refused, base
 // The arm checks of every `dispatch fn` for a target of arch `x86` (else AArch64) with baseline
 // features `base`.
 pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Src, x86: bool, base: u64) {
+    check_in(d, sg, fl, s, x86, 0, false, base);
+}
+
+// Arm checks for target row `target` (`ir.bytes.TARGETS`).
+pub fn check_for(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Src, target: u32, base: u64) {
+    check_in(d, sg, fl, s, target < 3, target, true, base);
+}
+
+fn check_in(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Src, x86: bool, target: u32, has_target: bool, base: u64) {
     let ds = s.ds;
     let mut rf = Refused.{ known: vec.Vec::<u32>.new(), lang: traits.lang_items(fl, s.md, ds, s.nm) };
     let mut ready = false;
@@ -307,10 +316,12 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, fl: &files.FileList, s: &Sr
         let arms = arms_of(s.tree, s.nm, ib, ib + nd as usize);
         let own = sg.feats.as_slice()[k];
         shadowed(d, s, own, &arms);
-        if !sigs.built_on(own, x86) { continue; }
+        let own_ok = if has_target then sigs.built_on_target(own, target) else sigs.built_on(own, x86);
+        if !own_ok { continue; }
         for j in 0..arms.len() {
             let want = own | arms.fs.as_slice()[j];
-            if !sigs.built_on(want, x86) { continue; }
+            let want_ok = if has_target then sigs.built_on_target(want, target) else sigs.built_on(want, x86);
+            if !want_ok { continue; }
             check_arm(d, sg, s, &rf, base, k as% u32, it, ib, arms.name.as_slice()[j], arms.wild.as_slice()[j], want);
         }
     }

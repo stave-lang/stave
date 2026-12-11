@@ -131,7 +131,7 @@ pub fn run() -> i32 {
         Option.None => { return fmt_cmd.internal_error("effects: no host target"); }
     }
     let std_dir = paths.join(lib.as_str(), "std");
-    let runtime_dir = paths.join(lib.as_str(), "runtime");
+    let runtime_dir = loops_cmd.runtime_dir(lib.as_str(), &target);
     let fl = files.discover(root.as_str(), std_dir.as_str(), runtime_dir.as_str(), &target);
     let set = source.read_all(&fl);
     let mut cli = build_cmd.Cli.defaults(false);

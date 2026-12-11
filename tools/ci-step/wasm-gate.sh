@@ -1,0 +1,407 @@
+#!/bin/sh
+# End-to-end WebAssembly (`wasm32`, `wasm32+simd128`) gate:
+#   - builds `stage1` and `betool` (using `STAVE_GATE_PROFILE`, default `debug`)
+#   - compiles and executes standalone `.wasm` binaries in Node.js with zero host imports `{ env: {} }`:
+#     1) `fn main()` program mode (debug + `--release`), plus `stage1 check`, `ir emit`, `ir build`,
+#        and `betool wasm`
+#     2) `kind = "lib"` reactor mode (`wasm32` debug + `--release`, and `wasm32+simd128` scalar):
+#        multiple `extern "C" fn` exports (`i32`/`u32`/`f32`/`f64`/`*const u8`/`*mut u8`),
+#        `std.vec.Vec` / `alloc` / `realloc` / `dealloc` multi-MB transient buffer reuse,
+#        indirect function calls, loops, switches, checked arithmetic, saturating float-to-int
+#        casts (`as|`), `memory.copy` / `memory.fill`, and trap/panic buffer inspection via
+#        `stave_last_panic_ptr` / `stave_last_panic_len`.
+#   tools/ci-step/run.sh wasm-gate
+set -eu
+cd "$(dirname "$0")/../.."
+ROOT="$PWD"
+OUT="$ROOT/target/wasm-gate"
+PROFILE="${STAVE_GATE_PROFILE:-debug}"
+S0="$ROOT/target/$PROFILE/stave"
+S1="$OUT/stage1"
+BETOOL="$OUT/betool"
+NODE="${STAVE_NODE:-}"
+if [ -z "$NODE" ]; then
+  if [ -x /usr/bin/node ]; then
+    NODE=/usr/bin/node
+  else
+    NODE="$(command -v node || true)"
+  fi
+fi
+if [ -z "$NODE" ] || [ ! -x "$NODE" ]; then
+  echo "wasm-gate: node binary not found (checked /usr/bin/node and PATH)" >&2
+  exit 1
+fi
+
+export STAVE_STD_DIR="$ROOT"
+rm -rf "$OUT"
+mkdir -p "$OUT/prog/src" "$OUT/reactor/src"
+
+if [ "$PROFILE" = release ]; then
+  cargo build -q --locked --release -p stave-cli
+else
+  cargo build -q --locked -p stave-cli
+fi
+
+timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" > "$OUT/build-stage1.log" 2>&1 || {
+  cat "$OUT/build-stage1.log" >&2
+  exit 1
+}
+timeout 1800 "$S0" build "$ROOT/stage1/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
+  cat "$OUT/build-betool.log" >&2
+  exit 1
+}
+
+# 1. Program mode package (`fn main()`).
+cat > "$OUT/prog/stave.toml" <<'EOF'
+name = "wasm_prog"
+kind = "bin"
+EOF
+
+cat > "$OUT/prog/src/main.stv" <<'EOF'
+import std.debug;
+import std.string;
+import std.vec;
+
+fn sum_loop(n: i32) -> i32 {
+    let mut acc: i32 = 0;
+    for i in 1..=n {
+        acc = acc + i;
+    }
+    return acc;
+}
+
+fn switch_val(x: i32) -> i32 {
+    return match x {
+        0 => 10,
+        1 => 20,
+        2 => 30,
+        3 => 40,
+        4 => 50,
+        5 => 60,
+        6 => 70,
+        7 => 80,
+        8 => 90,
+        9 => 100,
+        _ => x * 2,
+    };
+}
+
+fn main() {
+    let mut v = vec.Vec::<u32>.new();
+    for i in 0..32u32 {
+        v.push(i * 3);
+    }
+    debug.assert(v.len() == 32 && v[10] == 30, "vec check");
+    let total = sum_loop(10);
+    debug.assert(total == 55, "loop check");
+    let sw = switch_val(7) + switch_val(12);
+    debug.assert(sw == 104, "switch check");
+    let s = f"sum={total} sw={sw}";
+    debug.assert(s.len() > 0, "fstring check");
+}
+EOF
+
+"$S1" check "$OUT/prog" --target wasm32
+"$S1" build "$OUT/prog" --target wasm32 -o "$OUT/prog-dbg.wasm"
+"$S1" build "$OUT/prog" --release --target wasm32 -o "$OUT/prog-rel.wasm"
+"$S1" ir emit "$OUT/prog" --target wasm32 -o "$OUT/prog.ir"
+"$S1" ir build "$OUT/prog.ir" -o "$OUT/prog-ir.wasm"
+"$BETOOL" wasm "$OUT/prog.ir" -o "$OUT/prog-betool.wasm"
+
+# 2. Reactor / library mode package (`kind = "lib"`, no `fn main`).
+cat > "$OUT/reactor/stave.toml" <<'EOF'
+name = "wasm_reactor"
+kind = "lib"
+EOF
+
+cat > "$OUT/reactor/src/lib.stv" <<'EOF'
+import std.debug;
+import std.mem;
+import std.sync;
+import std.vec;
+
+fn apply_fn(f: fn(i32) -> i32, x: i32) -> i32 {
+    return f(x);
+}
+
+fn add_five(x: i32) -> i32 {
+    return x + 5;
+}
+
+pub extern "C" fn check_ops(a: i32, b: i32) -> i32 {
+    let mut acc: i32 = 0;
+    for i in 0..a {
+        if i == 2 { continue; }
+        if i == 7 { break; }
+        acc = acc + i;
+    }
+    let sw = match b {
+        0 => 100,
+        1 => 101,
+        2 => 102,
+        3 => 103,
+        4 => 104,
+        5 => 105,
+        6 => 106,
+        7 => 107,
+        8 => 108,
+        9 => 109,
+        _ => b * 3,
+    };
+    let k: i32 = 4;
+    let c1 = apply_fn(add_five, acc);
+    let c2 = apply_fn(fn(v: i32) -> i32 { return v + k; }, sw);
+    let opt: Option<i32> = if a > 0 then Option.Some(c1 + c2) else Option.None;
+    return opt.unwrap_or(0);
+}
+
+pub extern "C" fn add_u32(a: u32, b: u32) -> u32 {
+    return a +% b;
+}
+
+pub extern "C" fn mix_f32(x: f32, y: f32) -> f32 {
+    return (x * 2.5f32) + y;
+}
+
+pub extern "C" fn sat_f32_i32(x: f32) -> i32 {
+    return x as| i32;
+}
+
+pub extern "C" fn sat_f64_u32(x: f64) -> u32 {
+    return x as| u32;
+}
+
+static SLOTS: sync.Once<sync.Mutex<vec.Vec<vec.Vec<u8>>, 1>, 0> = sync.Once::<sync.Mutex<vec.Vec<vec.Vec<u8>>, 1>, 0>.new();
+
+fn init_slots() -> sync.Mutex<vec.Vec<vec.Vec<u8>>, 1> {
+    return sync.Mutex::<vec.Vec<vec.Vec<u8>>, 1>.new(vec.Vec::<vec.Vec<u8>>.new());
+}
+
+pub extern "C" fn buf_alloc(n: u32) -> *mut u8 {
+    let m = SLOTS.get_or_init(init_slots);
+    let mut g = m.lock();
+    let slots = g.get_mut();
+    let mut v = vec.Vec::<u8>.with_capacity(n as usize);
+    for _ in 0..n { v.push(0u8); }
+    let p = mem.slice_ptr_mut(v.as_mut_slice());
+    slots.push(v);
+    return p;
+}
+
+pub extern "C" fn buf_realloc(p: *mut u8, old_n: u32, new_n: u32) -> *mut u8 {
+    let m = SLOTS.get_or_init(init_slots);
+    let mut g = m.lock();
+    let slots = g.get_mut();
+    let s = slots.as_mut_slice();
+    for i in 0..s.len() {
+        if (mem.slice_ptr_mut(s[i].as_mut_slice()) as usize) == (p as usize) {
+            if (new_n as usize) > s[i].len() {
+                let add = (new_n as usize) - s[i].len();
+                s[i].reserve(add);
+                for _ in 0..add { s[i].push(0u8); }
+            } else {
+                s[i].truncate(new_n as usize);
+            }
+            return mem.slice_ptr_mut(s[i].as_mut_slice());
+        }
+    }
+    return 0usize as *mut u8;
+}
+
+pub extern "C" fn buf_free(p: *mut u8, n: u32) {
+    let m = SLOTS.get_or_init(init_slots);
+    let mut g = m.lock();
+    let slots = g.get_mut();
+    for i in 0..slots.len() {
+        if (mem.slice_ptr(slots.as_slice()[i].as_slice()) as usize) == (p as usize) {
+            let _ = slots.swap_remove(i);
+            return;
+        }
+    }
+}
+
+pub extern "C" fn buf_copy_fill_sum(dst: *mut u8, src: *const u8, len: u32, fill_byte: u8) -> u32 {
+    let n = len as usize;
+    let src_anchor: u8 = 0;
+    let mut dst_anchor: u8 = 0;
+    let src_s = unsafe("caller provides readable src[0..n]") mem.slice(&src_anchor, src, n);
+    let dst_s = unsafe("caller provides non-overlapping writable dst[0..n]") mem.slice_mut(&mut dst_anchor, dst, n);
+    dst_s.copy_from(src_s);
+    let half = n / 2;
+    let mut sum: u32 = 0;
+    for i in 0..n {
+        sum = sum + (dst_s[i] as u32);
+    }
+    for i in 0..half {
+        dst_s[i] = fill_byte;
+    }
+    return sum;
+}
+
+pub extern "C" fn vec_churn(rounds: u32, mb: u32) -> u32 {
+    let bytes_n = (mb as usize) * 1024 * 1024;
+    let mut acc: u32 = 0;
+    for r in 0..rounds {
+        let pat = ((r + 1) & 0xff) as% u8;
+        let chunk = [pat; 4096];
+        let mut v = vec.Vec::<u8>.with_capacity(bytes_n);
+        let n_chunks = bytes_n / 4096;
+        for _ in 0..n_chunks {
+            v.extend_from_slice(&chunk);
+        }
+        v[0] = 0x5a;
+        v[bytes_n - 1] = 0xa5;
+        let mut s = vec.Vec::<u8>.with_capacity(64);
+        for _ in 0..64usize {
+            s.push(7u8);
+        }
+        let tail_b = v[bytes_n - 1];
+        acc = acc +% (v[0] as u32) +% (tail_b as u32) +% (s[0] as u32);
+    }
+    return acc;
+}
+
+pub extern "C" fn panic_assert(cond: u32) {
+    debug.assert(cond != 0, "wasm assert tripped");
+}
+
+pub extern "C" fn panic_bounds(idx: u32) -> u32 {
+    let arr: [u32; 4] = [10, 20, 30, 40];
+    return arr[idx as usize];
+}
+
+pub extern "C" fn panic_overflow(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+EOF
+
+"$S1" check "$OUT/reactor" --target wasm32
+"$S1" build "$OUT/reactor" --target wasm32 -o "$OUT/reactor-dbg.wasm"
+"$S1" build "$OUT/reactor" --release --target wasm32 -o "$OUT/reactor-rel.wasm"
+"$S1" build "$OUT/reactor" --target wasm32+simd128 -o "$OUT/reactor-simd128.wasm"
+"$S1" ir emit "$OUT/reactor" --target wasm32 -o "$OUT/reactor.ir"
+"$S1" ir build "$OUT/reactor.ir" -o "$OUT/reactor-ir.wasm"
+"$BETOOL" wasm "$OUT/reactor.ir" -o "$OUT/reactor-betool.wasm"
+
+cat > "$OUT/verify.mjs" <<'EOF'
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+
+const dir = process.argv[2];
+let passed = 0;
+
+function loadWasm(name) {
+  const bytes = fs.readFileSync(`${dir}/${name}`);
+  assert.equal(WebAssembly.validate(bytes), true, `${name}: WebAssembly.validate failed`);
+  const mod = new WebAssembly.Module(bytes);
+  assert.equal(WebAssembly.Module.imports(mod).length, 0, `${name}: expected 0 host imports`);
+  return mod;
+}
+
+for (const progName of ['prog-dbg.wasm', 'prog-rel.wasm', 'prog-ir.wasm', 'prog-betool.wasm']) {
+  const mod = loadWasm(progName);
+  const inst = new WebAssembly.Instance(mod, { env: {} });
+  assert.ok(inst.exports.memory instanceof WebAssembly.Memory, `${progName}: memory export`);
+  assert.equal(typeof inst.exports._start, 'function', `${progName}: _start export`);
+  assert.equal(typeof inst.exports.stave_last_panic_ptr, 'function', `${progName}: panic ptr export`);
+  assert.equal(typeof inst.exports.stave_last_panic_len, 'function', `${progName}: panic len export`);
+  inst.exports._start();
+  passed++;
+}
+
+for (const rName of [
+  'reactor-dbg.wasm',
+  'reactor-rel.wasm',
+  'reactor-simd128.wasm',
+  'reactor-ir.wasm',
+  'reactor-betool.wasm',
+]) {
+  const mod = loadWasm(rName);
+  const inst = new WebAssembly.Instance(mod, { env: {} });
+  const ex = inst.exports;
+  assert.ok(ex.memory instanceof WebAssembly.Memory, `${rName}: memory export`);
+  assert.equal(typeof ex.stave_last_panic_ptr, 'function');
+  assert.equal(typeof ex.stave_last_panic_len, 'function');
+
+  // Loops + switch + indirect calls (fn item + capturing closure).
+  // a=6 -> i in 0..6 skipping 2: 0+1+3+4+5 = 13 -> +5 = 18. b=7 -> 107 -> +4 = 111. 18+111 = 129.
+  assert.equal(ex.check_ops(6, 7), 129, `${rName}: check_ops(6, 7)`);
+  // a=10 -> breaks at 7: 0+1+3+4+5+6 = 19 -> +5 = 24. b=20 -> 60 -> +4 = 64. 24+64 = 88.
+  assert.equal(ex.check_ops(10, 20), 88, `${rName}: check_ops(10, 20)`);
+  assert.equal(ex.check_ops(0, 7), 0, `${rName}: check_ops(0, 7) Option.None`);
+
+  assert.equal(ex.add_u32(0xffffffff, 2) >>> 0, 1, `${rName}: add_u32 wrap`);
+  assert.ok(Math.abs(ex.mix_f32(1.5, 0.25) - 4.0) < 1e-6, `${rName}: mix_f32`);
+
+  // Saturating float-to-int casts (`as|`).
+  assert.equal(ex.sat_f32_i32(NaN), 0, `${rName}: NaN as| i32 == 0`);
+  assert.equal(ex.sat_f32_i32(1e30), 2147483647, `${rName}: +huge as| i32 == INT_MAX`);
+  assert.equal(ex.sat_f32_i32(-1e30), -2147483648, `${rName}: -huge as| i32 == INT_MIN`);
+  assert.equal(ex.sat_f64_u32(-5.0) >>> 0, 0, `${rName}: -5.0 as| u32 == 0`);
+  assert.equal(ex.sat_f64_u32(1e20) >>> 0, 0xffffffff, `${rName}: +huge as| u32 == UINT_MAX`);
+  assert.equal(ex.sat_f64_u32(NaN) >>> 0, 0, `${rName}: NaN as| u32 == 0`);
+
+  // Allocator + realloc + dealloc + memory.copy + memory.fill + pointer args/returns.
+  const srcPtr = ex.buf_alloc(64);
+  const dstPtr = ex.buf_alloc(32);
+  assert.ok(srcPtr !== 0 && dstPtr !== 0);
+  {
+    const mem = new Uint8Array(ex.memory.buffer);
+    for (let i = 0; i < 64; i++) mem[srcPtr + i] = i + 1;
+  }
+  const dstPtr2 = ex.buf_realloc(dstPtr, 32, 64);
+  assert.ok(dstPtr2 !== 0);
+  const sum = ex.buf_copy_fill_sum(dstPtr2, srcPtr, 64, 0x77);
+  assert.equal(sum, (64 * 65) / 2, `${rName}: memory.copy sum`);
+  {
+    const mem = new Uint8Array(ex.memory.buffer);
+    for (let i = 0; i < 32; i++) assert.equal(mem[dstPtr2 + i], 0x77, `${rName}: memory.fill byte`);
+    for (let i = 32; i < 64; i++) assert.equal(mem[dstPtr2 + i], i + 1, `${rName}: memory.copy tail`);
+  }
+  ex.buf_free(srcPtr, 64);
+  ex.buf_free(dstPtr2, 64);
+
+  // Multi-MB transient buffer reuse across 12 rounds of 4 MiB = 48 MiB total churn.
+  const beforeBytes = ex.memory.buffer.byteLength;
+  const churn = ex.vec_churn(12, 4);
+  assert.equal(churn >>> 0, 12 * (0x5a + 0xa5 + 7), `${rName}: vec_churn checksum`);
+  const afterBytes = ex.memory.buffer.byteLength;
+  assert.ok(
+    afterBytes <= beforeBytes + 16 * 1024 * 1024,
+    `${rName}: multi-MB allocator reuse failed (before=${beforeBytes}, after=${afterBytes})`,
+  );
+
+  // Panic handling on fresh instances: Assert, Bounds, Overflow.
+  const readPanic = (pInst) => {
+    const ptr = pInst.exports.stave_last_panic_ptr();
+    const len = pInst.exports.stave_last_panic_len();
+    assert.ok(ptr > 0 && len > 0, `${rName}: non-empty panic buffer`);
+    return new TextDecoder('utf-8').decode(new Uint8Array(pInst.exports.memory.buffer, ptr, len));
+  };
+
+  {
+    const pInst = new WebAssembly.Instance(mod, { env: {} });
+    assert.throws(() => pInst.exports.panic_assert(0), WebAssembly.RuntimeError);
+    const msg = readPanic(pInst);
+    assert.match(msg, /^panic: Assert at /, `${rName}: Assert panic header: ${msg}`);
+    assert.match(msg, /wasm assert tripped/, `${rName}: Assert panic message: ${msg}`);
+  }
+  {
+    const pInst = new WebAssembly.Instance(mod, { env: {} });
+    assert.throws(() => pInst.exports.panic_bounds(99), WebAssembly.RuntimeError);
+    const msg = readPanic(pInst);
+    assert.match(msg, /^panic: Bounds at /, `${rName}: Bounds panic header: ${msg}`);
+  }
+  {
+    const pInst = new WebAssembly.Instance(mod, { env: {} });
+    assert.throws(() => pInst.exports.panic_overflow(2147483647, 1), WebAssembly.RuntimeError);
+    const msg = readPanic(pInst);
+    assert.match(msg, /^panic: Overflow at /, `${rName}: Overflow panic header: ${msg}`);
+  }
+  passed++;
+}
+
+console.log(`wasm-gate: ok (${passed} wasm modules validated and executed in node)`);
+EOF
+
+"$NODE" "$OUT/verify.mjs" "$OUT"

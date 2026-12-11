@@ -1,0 +1,75 @@
+// runtime.atomic: single-threaded linear-memory atomic and lock stubs for WebAssembly.
+
+pub unsafe("p is a 4-byte aligned u32 that stays mapped during the call")
+fn load_u32(p: *const u32) -> u32 {
+    return unsafe("single-threaded linear memory: load is sequential") *p;
+}
+
+pub unsafe("p is an 8-byte aligned u64 that stays mapped during the call")
+fn load_u64(p: *const u64) -> u64 {
+    return unsafe("single-threaded linear memory: load is sequential") *p;
+}
+
+pub unsafe("p is a 4-byte aligned u32 that stays mapped during the call")
+fn swap_u32(p: *mut u32, v: u32) -> u32 {
+    let old = unsafe("single-threaded linear memory: swap is sequential") *p;
+    unsafe("single-threaded linear memory: swap is sequential") { *p = v; }
+    return old;
+}
+
+pub unsafe("p is an 8-byte aligned u64 that stays mapped during the call")
+fn swap_u64(p: *mut u64, v: u64) -> u64 {
+    let old = unsafe("single-threaded linear memory: swap is sequential") *p;
+    unsafe("single-threaded linear memory: swap is sequential") { *p = v; }
+    return old;
+}
+
+pub unsafe("p is a 4-byte aligned u32 that stays mapped during the call")
+fn fetch_add_u32(p: *mut u32, v: u32) -> u32 {
+    let old = unsafe("single-threaded linear memory: add is sequential") *p;
+    unsafe("single-threaded linear memory: add is sequential") { *p = old +% v; }
+    return old;
+}
+
+pub unsafe("p is an 8-byte aligned u64 that stays mapped during the call")
+fn fetch_add_u64(p: *mut u64, v: u64) -> u64 {
+    let old = unsafe("single-threaded linear memory: add is sequential") *p;
+    unsafe("single-threaded linear memory: add is sequential") { *p = old +% v; }
+    return old;
+}
+
+pub unsafe("p is a 4-byte aligned u32 that stays mapped during the call")
+fn cas_u32(p: *mut u32, expected: u32, new: u32) -> u32 {
+    let old = unsafe("single-threaded linear memory: cas is sequential") *p;
+    if old == expected {
+        unsafe("single-threaded linear memory: cas is sequential") { *p = new; }
+    }
+    return old;
+}
+
+pub unsafe("p is an 8-byte aligned u64 that stays mapped during the call")
+fn cas_u64(p: *mut u64, expected: u64, new: u64) -> u64 {
+    let old = unsafe("single-threaded linear memory: cas is sequential") *p;
+    if old == expected {
+        unsafe("single-threaded linear memory: cas is sequential") { *p = new; }
+    }
+    return old;
+}
+
+pub unsafe("w is a 4-byte aligned lock word (initially 0) that outlives every holder and waiter")
+fn lock(w: *mut u32) {
+    let prev = unsafe("w is a valid lock word (caller)") cas_u32(w, 0, 1);
+    if prev == 0 { return; }
+    // Reentrant lock on a single-threaded target cannot make forward progress.
+    loop {}
+}
+
+pub unsafe("w is a 4-byte aligned lock word that outlives every holder and waiter")
+fn try_lock(w: *mut u32) -> bool {
+    return unsafe("w is a valid lock word (caller)") cas_u32(w, 0, 1) == 0;
+}
+
+pub unsafe("w is a lock word held by this thread")
+fn unlock(w: *mut u32) {
+    let _ = unsafe("w is a valid lock word held by this thread (caller)") swap_u32(w, 0);
+}

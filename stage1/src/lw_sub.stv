@@ -115,6 +115,15 @@ fn partial_from(lo: &lw.Lower) -> SubLower {
 
 // Whether `NK_FN` node `fn_n` in `cg` has a checked source body eligible to be lowered as a root.
 pub fn node_has_body(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, x86: bool) -> bool {
+    return node_has_body_in(cg, sg, ds, tree, tc, fn_n, x86, 0, false);
+}
+
+// `node_has_body` for target row `target` (`ir.bytes.TARGETS`).
+pub fn node_has_body_for(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, target: u32) -> bool {
+    return node_has_body_in(cg, sg, ds, tree, tc, fn_n, target < 3, target, true);
+}
+
+fn node_has_body_in(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, fn_n: u32, x86: bool, target: u32, has_target: bool) -> bool {
     let d = cg.decl.as_slice()[fn_n as usize] as usize;
     if d >= ds.decls() { return false; }
     let dk = ds.kind.as_slice()[d];
@@ -125,7 +134,7 @@ pub fn node_has_body(cg: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, tre
     if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { return false; }
     let bfl = tc.fx.body.as_slice()[d];
     if (bfl & tc_facts.B_CHECKED) == 0 || (bfl & tc_facts.B_ERROR) != 0 { return false; }
-    return typeck.is_body(sg, ds, tree, d, x86);
+    return if has_target then typeck.is_body_for(sg, ds, tree, d, target) else typeck.is_body(sg, ds, tree, d, x86);
 }
 
 fn build_fn_nodes(lo: &lw.Lower, m: &model.Module, cg: &callgraph.Graph) -> ragged.Ragged<u32> {

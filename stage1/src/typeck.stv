@@ -2475,30 +2475,61 @@ fn is_shift(op: u8) -> bool {
     return op == terminals.T_LT_LT || op == terminals.T_GT_GT || op == terminals.T_LT_LT_PERCENT;
 }
 
-// Whether decl d has a body the checker visits.
-pub fn is_body(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, x86: bool) -> bool {
+fn is_body_decl(ds: &decls.Decls, tree: &ast.Ast, d: usize) -> (bool, bool) {
     let k = ds.kind.as_slice()[d];
     let it = ds.item.as_slice()[d];
-    if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { return false; }
-    if k == decls.DK_CONST || k == decls.DK_STATIC { return true; }
-    if k != decls.DK_FN && k != decls.DK_METHOD { return false; }
+    if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { return (false, false); }
+    if k == decls.DK_CONST || k == decls.DK_STATIC { return (true, true); }
+    if k != decls.DK_FN && k != decls.DK_METHOD { return (false, false); }
     let f = ds.flags.as_slice()[d];
-    if f & (decls.F_EXTERN_IMPORT | decls.F_DISPATCH) != 0 { return false; }
-    return sigs.built_on(sg.feats.as_slice()[d], x86);
+    if f & (decls.F_EXTERN_IMPORT | decls.F_DISPATCH) != 0 { return (false, false); }
+    return (true, false);
 }
 
-// Whether decl d is a body the borrow checker builds a CFG for: a fn or method body the checker
-// visits, with a built signature and a body block. Const and static initializers are not.
-pub fn is_cfg_body(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, x86: bool) -> bool {
+// Whether decl d has a body the checker visits.
+pub fn is_body(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, x86: bool) -> bool {
+    let (cand, always) = is_body_decl(ds, tree, d);
+    if !cand { return false; }
+    return always || sigs.built_on(sg.feats.as_slice()[d], x86);
+}
+
+// Whether decl d has a body the checker visits for target row `target`.
+pub fn is_body_for(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, target: u32) -> bool {
+    let (cand, always) = is_body_decl(ds, tree, d);
+    if !cand { return false; }
+    return always || sigs.built_on_target(sg.feats.as_slice()[d], target);
+}
+
+fn is_cfg_body_with(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, has_body: bool) -> bool {
     let k = ds.kind.as_slice()[d];
     if k != decls.DK_FN && k != decls.DK_METHOD { return false; }
-    if !is_body(sg, ds, tree, d, x86) || sg.sflags.as_slice()[d] & sigs.SF_BUILT == 0 { return false; }
+    if !has_body || sg.sflags.as_slice()[d] & sigs.SF_BUILT == 0 { return false; }
     let base = tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize;
     let g = base + ds.node.as_slice()[d] as usize;
     return consteval.child(tree, base, g, K_BLOCK) != NONE;
 }
 
+// Whether decl d is a body the borrow checker builds a CFG for: a fn or method body the checker
+// visits, with a built signature and a body block. Const and static initializers are not.
+pub fn is_cfg_body(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, x86: bool) -> bool {
+    return is_cfg_body_with(sg, ds, tree, d, is_body(sg, ds, tree, d, x86));
+}
+
+// Whether decl d is a body the borrow checker builds a CFG for on target row `target`.
+pub fn is_cfg_body_for(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, d: usize, target: u32) -> bool {
+    return is_cfg_body_with(sg, ds, tree, d, is_body_for(sg, ds, tree, d, target));
+}
+
 pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, base_feats: u64) -> tc_rows.Typeck {
+    return build_in(sg, ds, fl, md, nm, set, t, cut, tree, x86, 0, false, base_feats);
+}
+
+// Runs typechecking for target row `target` (`ir.bytes.TARGETS`).
+pub fn build_for(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, target: u32, base_feats: u64) -> tc_rows.Typeck {
+    return build_in(sg, ds, fl, md, nm, set, t, cut, tree, x86, target, true, base_feats);
+}
+
+fn build_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, target: u32, has_target: bool, base_feats: u64) -> tc_rows.Typeck {
     sg.cx.sigs_done = true;
     let n = tree.nodes();
     let tab = &mut sg.cx.tab;
@@ -2683,7 +2714,8 @@ pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &mod
     // again after the questions are solved
     let mut todo = vec.Vec::<u32>.new();
     for d in 0..ds.decls() {
-        if is_body(sg, ds, tree, d, x86) { todo.push(d as% u32); }
+        let keep = if has_target then is_body_for(sg, ds, tree, d, target) else is_body(sg, ds, tree, d, x86);
+        if keep { todo.push(d as% u32); }
     }
     loop {
         let mut next = vec.Vec::<u32>.new();

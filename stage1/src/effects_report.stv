@@ -105,6 +105,45 @@ pub fn render(
     x86: bool,
     json: bool,
 ) -> vec.Vec<u8> {
+    return render_in(cg, sets, sg, ds, fl, md, nm, lx, set, t, ft, x86, 0, false, json);
+}
+
+// Renders effect report for target row `target` (`ir.bytes.TARGETS`).
+pub fn render_for(
+    cg: &callgraph.Graph,
+    sets: &effects.EffectSets,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    t: &lex.Tokens,
+    ft: &diag_out.FileTable,
+    target: u32,
+    json: bool,
+) -> vec.Vec<u8> {
+    return render_in(cg, sets, sg, ds, fl, md, nm, lx, set, t, ft, target < 3, target, true, json);
+}
+
+fn render_in(
+    cg: &callgraph.Graph,
+    sets: &effects.EffectSets,
+    sg: &sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    t: &lex.Tokens,
+    ft: &diag_out.FileTable,
+    x86: bool,
+    target: u32,
+    has_target: bool,
+    json: bool,
+) -> vec.Vec<u8> {
     let nn = cg.nodes();
     let cl_idx = effects.cl_index_table(cg);
     let (ilo, _) = callgraph.transpose(nn, cg.lo.as_slice(), cg.to.as_slice());
@@ -155,7 +194,8 @@ pub fn render(
         if effects.decl_is_builtin(ds, fl, md, hd) { continue; }
         // a fn with no checked body (one the target does not build, an `extern` import) is a row
         // only where something refers to it: a call, or a fn value made of it
-        let bodiless = !sigs.built_on(sg.feats.as_slice()[hd as usize], x86) || (ds.flags.as_slice()[hd as usize] & decls.F_EXTERN_IMPORT) != 0;
+        let on_target = if has_target then sigs.built_on_target(sg.feats.as_slice()[hd as usize], target) else sigs.built_on(sg.feats.as_slice()[hd as usize], x86);
+        let bodiless = !on_target || (ds.flags.as_slice()[hd as usize] & decls.F_EXTERN_IMPORT) != 0;
         if bodiless && ilo.as_slice()[f as usize + 1] == ilo.as_slice()[f as usize] && !cg.entry.as_slice()[f as usize] { continue; }
         let (sf, ss, _) = effects_ir.node_span(cg, ds, md, lx, set, t, n);
         node.push(n);

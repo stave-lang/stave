@@ -21,6 +21,7 @@ import ir.generated.ir_text_terminals;
 import ir.generated.known_items;
 import ir.generated.opt_table;
 import ir.grammar;
+import ir.intrinsics;
 import ir.model;
 import ir.vtypes;
 import prims.col;
@@ -121,6 +122,7 @@ pub fn op_weight(x: &[u8]) -> u32 {
 // Whether x is the name of an intrinsic of a CPU arch (not PTX). Every PTX row (arch `ptx`)
 // and any unknown name is one the `gpu` test rejects.
 fn cpu_intrinsic(x: &[u8]) -> bool {
+    if intrinsics.is_wasm(x) { return true; }
     let off = intrinsic_table.INTR_NAME_OFF;
     let names = intrinsic_table.INTR_NAME;
     for r in 0..intrinsic_table.INTR_N {

@@ -1,0 +1,717 @@
+// runtime.alloc: general-purpose WebAssembly linear-memory heap allocator.
+//
+// Two tiers backed by `wasm_heap_base()` and `wasm_memory_grow()`:
+// - Small blocks (<= 32 KiB, alignment <= 4096): 23 segregated size classes using intrusive
+//   free lists in `state.STATE.free[c]`, carved from 64 KiB slabs (drawn from 512 KiB chunks or
+//   64 KiB fallback slabs allocated from the large heap).
+// - Large blocks (> 32 KiB or alignment > 4096): 16-byte header + boundary-tag coalescing
+//   segregated free lists (`NLARGE_BINS = 64` log2/half-step bins with a `u64` occupancy bitmap),
+//   supporting arbitrary power-of-two alignments, immediate backward/forward coalescing, and
+//   in-place shrink/grow `realloc`.
+
+import runtime.state;
+import runtime.panic;
+
+extern "stave-intrinsic" {
+    fn wasm_memory_size() -> u32;
+    fn wasm_memory_grow(pages: u32) -> u32;
+    fn wasm_heap_base() -> usize;
+}
+
+pub const NCLASS: usize = state.NCLASS;
+pub const MAX_SMALL: usize = 32768;
+
+const CLASS: [usize; 23] = [
+    16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144,
+    8192, 12288, 16384, 24576, 32768,
+];
+
+const SLAB: usize = 65536;
+const CHUNK: usize = 524288;
+const SMALL_ALIGN_MAX: usize = 4096;
+
+const WASM_PAGE: usize = 65536;
+const WASM_GROW_FAIL: u32 = 0xFFFF_FFFF;
+const WASM_MAX_MEM: usize = 0x1_0000_0000;
+
+const HDR_SIZE: usize = 16;
+const MIN_BLK: usize = 32;
+const FLAG_ALLOC: usize = 1;
+const FLAG_PREV_ALLOC: usize = 2;
+const SIZE_MASK: usize = ~15usize;
+const NLARGE_BINS: usize = 64;
+const MAX_ALLOC_SIZE: usize = 0xFFFF_0000;
+const MAX_ALLOC_ALIGN: usize = 0x8000_0000;
+const USIZE_MAX: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+struct Heap {
+    ready: u32,
+    base: usize,
+    cur: usize,
+    end: usize,
+    last_blk: usize,
+    bitmap: u64,
+    bins: [usize; NLARGE_BINS],
+}
+
+static mut HEAP: Heap = Heap.{
+    ready: 0,
+    base: 0,
+    cur: 0,
+    end: 0,
+    last_blk: 0,
+    bitmap: 0,
+    bins: [0usize; NLARGE_BINS],
+};
+
+pub fn alloc(size: usize, alignment: usize) -> *mut u8 {
+    let p = try_alloc(size, alignment);
+    if (p as usize) == 0 { oom(); }
+    return p;
+}
+
+pub fn try_alloc(size: usize, alignment: usize) -> *mut u8 {
+    check_align(alignment);
+    if size == 0 { return alignment as *mut u8; }
+    let c = class_of(size, alignment);
+    if c < NCLASS { return small_alloc(c); }
+    return large_alloc(size, alignment);
+}
+
+pub unsafe("p came from alloc/realloc with this size and alignment and is not used afterwards")
+fn free(p: *mut u8, size: usize, alignment: usize) {
+    if size == 0 { return; }
+    let c = class_of(size, alignment);
+    if c < NCLASS {
+        unsafe("p is a free block of class c owned by the allocator from now on") { small_free(p, c); }
+        return;
+    }
+    let freed = unsafe("p came from large_alloc/realloc and is owned by the allocator") large_free_raw(p);
+    sub_large(freed);
+}
+
+pub unsafe("p came from alloc/realloc with old_size and alignment; on return only the result is used")
+fn realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
+    let q = unsafe("p, old_size, alignment describe the caller's block; try_realloc leaves p valid on null, which oom() traps") try_realloc(p, old_size, alignment, new_size);
+    if (q as usize) == 0 { oom(); }
+    return q;
+}
+
+pub unsafe("p came from alloc/realloc with old_size and alignment; on a non-null return only the result is used")
+fn try_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
+    check_align(alignment);
+    if old_size == 0 { return try_alloc(new_size, alignment); }
+    if new_size == 0 {
+        unsafe("p came from alloc/realloc with old_size and alignment; returning dangling alignment address") { free(p, old_size, alignment); }
+        return alignment as *mut u8;
+    }
+    let co = class_of(old_size, alignment);
+    let cn = class_of(new_size, alignment);
+    if co < NCLASS && co == cn { return p; }
+    if co >= NCLASS && cn >= NCLASS {
+        return unsafe("p came from large_alloc/realloc with old_size and alignment") large_realloc(p, old_size, alignment, new_size);
+    }
+    let q = try_alloc(new_size, alignment);
+    if (q as usize) == 0 { return q; }
+    let n = if old_size < new_size then old_size else new_size;
+    unsafe("p and q are distinct live blocks of at least n bytes") {
+        copy_bytes(q, p as *const u8, n);
+        free(p, old_size, alignment);
+    }
+    return q;
+}
+
+pub fn mapped() -> (usize, usize) {
+    let st = state.get();
+    let s = unsafe("st is runtime.state.STATE in single-threaded linear memory") (*st).small_mapped;
+    let l = unsafe("st is runtime.state.STATE in single-threaded linear memory") (*st).large_mapped;
+    return (s, l);
+}
+
+pub fn flush_thread_cache() {}
+
+fn check_align(alignment: usize) {
+    if alignment == 0 || (alignment & (alignment - 1)) != 0 {
+        panic.abort(panic.str_bytes("runtime.alloc: alignment is not a power of two"));
+    }
+}
+
+fn oom() -> never {
+    panic.trap(panic.KIND_OUT_OF_MEMORY, panic.user_site());
+}
+
+fn null() -> *mut u8 {
+    return 0usize as *mut u8;
+}
+
+fn align_up_16(x: usize) -> usize {
+    return (x + 15) & (~15usize);
+}
+
+fn align_up_pow2(x: usize, a: usize) -> usize {
+    return (x + a - 1) & (~(a - 1));
+}
+
+fn lowbit(x: usize) -> usize {
+    return x & ((~x) +% 1);
+}
+
+fn floor_log2(x: usize) -> usize {
+    return (63 - (x.clz() as usize));
+}
+
+fn class_of(size: usize, alignment: usize) -> usize {
+    if size > MAX_SMALL || alignment > SMALL_ALIGN_MAX { return NCLASS; }
+    let mut c: usize = 0;
+    if size > 16 {
+        let p = floor_log2(size - 1);
+        let base: usize = 1usize << p;
+        c = 2 * (p - 4) + (if size <= base + base / 2 then 1 else 2);
+    }
+    while c < NCLASS {
+        let a = lowbit(CLASS[c]);
+        let blk = if a < SMALL_ALIGN_MAX then a else SMALL_ALIGN_MAX;
+        if blk >= alignment { return c; }
+        c = c + 1;
+    }
+    return NCLASS;
+}
+
+// ---- small allocator ----
+
+fn small_alloc(c: usize) -> *mut u8 {
+    let st = state.get();
+    let head = unsafe("st is runtime.state.STATE in single-threaded linear memory") (*st).free[c];
+    if head != 0 {
+        let next = unsafe("head is a free block of class c: its first word links the list") *(head as *const usize);
+        unsafe("st is runtime.state.STATE in single-threaded linear memory") { (*st).free[c] = next; }
+        return head as *mut u8;
+    }
+    return refill(c);
+}
+
+unsafe("p is a block of class c that nothing else uses")
+fn small_free(p: *mut u8, c: usize) {
+    let st = state.get();
+    unsafe("st is runtime.state.STATE; p is a dead block of class c (caller)") {
+        *(p as *mut usize) = (*st).free[c];
+        (*st).free[c] = p as usize;
+    }
+}
+
+fn refill(c: usize) -> *mut u8 {
+    let slab = take_slab();
+    if slab == 0 { return null(); }
+    let size = CLASS[c];
+    let n = SLAB / size;
+    let mut i = n;
+    while i > 1 {
+        i = i - 1;
+        let b = slab + i * size;
+        unsafe("b is inside the fresh slab, a dead block of class c") { small_free(b as *mut u8, c); }
+    }
+    return slab as *mut u8;
+}
+
+fn take_slab() -> usize {
+    let st = state.get();
+    let cur = unsafe("st is runtime.state.STATE") (*st).arena_cur;
+    let end = unsafe("st is runtime.state.STATE") (*st).arena_end;
+    if cur != 0 && cur + SLAB <= end {
+        unsafe("st is runtime.state.STATE") { (*st).arena_cur = cur + SLAB; }
+        return cur;
+    }
+    let mut chunk_sz = CHUNK;
+    let mut base = large_alloc_raw(CHUNK, SLAB) as usize;
+    if base == 0 {
+        chunk_sz = SLAB;
+        base = large_alloc_raw(SLAB, SLAB) as usize;
+        if base == 0 { return 0; }
+    }
+    unsafe("st is runtime.state.STATE") {
+        (*st).arena_cur = base + SLAB;
+        (*st).arena_end = base + chunk_sz;
+        (*st).small_mapped = (*st).small_mapped + chunk_sz;
+    }
+    return base;
+}
+
+// ---- linear memory heap ----
+
+fn init_heap() {
+    let hp = unsafe("HEAP is static storage in single-threaded linear memory") &mut HEAP as *mut Heap;
+    if unsafe("hp is HEAP") (*hp).ready != 0 { return; }
+    let raw_base = unsafe("intrinsic: heap base address") wasm_heap_base();
+    let base = align_up_16(raw_base);
+    let pages = unsafe("intrinsic: current linear memory page count") wasm_memory_size() as usize;
+    let mut end = pages * WASM_PAGE;
+    if end < base {
+        let deficit = base - end;
+        let need_pages = (deficit + WASM_PAGE - 1) / WASM_PAGE;
+        if need_pages <= 65536 {
+            let r = unsafe("intrinsic: grow linear memory") wasm_memory_grow(need_pages as% u32);
+            if r != WASM_GROW_FAIL {
+                end = (unsafe("intrinsic: current linear memory page count") wasm_memory_size() as usize) * WASM_PAGE;
+            }
+        }
+    }
+    unsafe("hp is HEAP, initialized once") {
+        (*hp).base = base;
+        (*hp).cur = base;
+        (*hp).end = end;
+        (*hp).last_blk = 0;
+        (*hp).ready = 1;
+    }
+}
+
+fn ensure_mem(need_end: usize) -> bool {
+    let hp = unsafe("HEAP is static storage") &mut HEAP as *mut Heap;
+    let end = unsafe("hp is HEAP") (*hp).end;
+    if need_end <= end { return true; }
+    if need_end > WASM_MAX_MEM { return false; }
+    let deficit = need_end - end;
+    let pages = (deficit + WASM_PAGE - 1) / WASM_PAGE;
+    if pages > 65536 { return false; }
+    let r = unsafe("intrinsic: grow linear memory") wasm_memory_grow(pages as% u32);
+    if r == WASM_GROW_FAIL { return false; }
+    let new_pages = unsafe("intrinsic: current linear memory page count") wasm_memory_size() as usize;
+    let new_end = new_pages * WASM_PAGE;
+    unsafe("hp is HEAP") { (*hp).end = new_end; }
+    return new_end >= need_end;
+}
+
+// ---- boundary-tag helpers ----
+
+unsafe("blk points to a valid block header")
+fn blk_hdr(blk: usize) -> usize {
+    return unsafe("blk is a valid block header (caller)") *(blk as *const usize);
+}
+
+unsafe("blk points to a valid block header")
+fn blk_size(blk: usize) -> usize {
+    return unsafe("blk is a valid block header (caller)") (blk_hdr(blk) & SIZE_MASK);
+}
+
+unsafe("blk points to a valid block header")
+fn blk_is_alloc(blk: usize) -> bool {
+    return unsafe("blk is a valid block header (caller)") ((blk_hdr(blk) & FLAG_ALLOC) != 0);
+}
+
+unsafe("blk points to a valid block header")
+fn blk_prev_alloc_flag(blk: usize) -> usize {
+    return unsafe("blk is a valid block header (caller)") (blk_hdr(blk) & FLAG_PREV_ALLOC);
+}
+
+unsafe("blk points to a writable block header")
+fn set_hdr(blk: usize, val: usize) {
+    unsafe("blk is a writable block header (caller)") { *(blk as *mut usize) = val; }
+}
+
+unsafe("blk points to a writable free block of size sz")
+fn set_footer(blk: usize, sz: usize) {
+    unsafe("blk+sz-8 is the writable footer word of a free block") { *((blk + sz - 8) as *mut usize) = sz; }
+}
+
+unsafe("blk points to a valid block header")
+fn set_prev_alloc(blk: usize) {
+    unsafe("blk is a writable block header (caller)") {
+        let h = *(blk as *const usize);
+        *(blk as *mut usize) = h | FLAG_PREV_ALLOC;
+    }
+}
+
+unsafe("blk points to a valid block header")
+fn clear_prev_alloc(blk: usize) {
+    unsafe("blk is a writable block header (caller)") {
+        let h = *(blk as *const usize);
+        *(blk as *mut usize) = h & (~FLAG_PREV_ALLOC);
+    }
+}
+
+unsafe("blk points to a free block")
+fn free_prev(blk: usize) -> usize {
+    return unsafe("free block stores prev_free at +8") *((blk + 8) as *const usize);
+}
+
+unsafe("blk points to a free block")
+fn free_next(blk: usize) -> usize {
+    return unsafe("free block stores next_free at +16") *((blk + 16) as *const usize);
+}
+
+unsafe("blk points to a free block")
+fn set_free_prev(blk: usize, v: usize) {
+    unsafe("free block stores prev_free at +8") { *((blk + 8) as *mut usize) = v; }
+}
+
+unsafe("blk points to a free block")
+fn set_free_next(blk: usize, v: usize) {
+    unsafe("free block stores next_free at +16") { *((blk + 16) as *mut usize) = v; }
+}
+
+// ---- segregated large free-list bins ----
+
+fn large_bin(size: usize) -> usize {
+    if size < 64 {
+        return if size < 48 then 0 else 1;
+    }
+    let p = floor_log2(size);
+    let sub = (size >> (p - 1)) & 1;
+    let b = 2 * (p - 5) + sub;
+    return if b < NLARGE_BINS then b else NLARGE_BINS - 1;
+}
+
+unsafe("blk is a free block with valid size in its header")
+fn insert_free(blk: usize) {
+    let hp = unsafe("HEAP is static storage") &mut HEAP as *mut Heap;
+    let sz = unsafe("blk has valid header (caller)") blk_size(blk);
+    let b = large_bin(sz);
+    unsafe("blk is a free block of size sz (caller)") {
+        set_footer(blk, sz);
+        let head = (*hp).bins[b];
+        set_free_prev(blk, 0);
+        set_free_next(blk, head);
+        if head != 0 { set_free_prev(head, blk); }
+        (*hp).bins[b] = blk;
+        (*hp).bitmap = (*hp).bitmap | (1u64 << (b as u64));
+    }
+}
+
+unsafe("blk is currently in HEAP.bins")
+fn remove_free(blk: usize) {
+    let hp = unsafe("HEAP is static storage") &mut HEAP as *mut Heap;
+    let sz = unsafe("blk has valid header (caller)") blk_size(blk);
+    let b = large_bin(sz);
+    unsafe("blk is linked in bin b (caller)") {
+        let prev = free_prev(blk);
+        let next = free_next(blk);
+        if prev != 0 { set_free_next(prev, next); } else { (*hp).bins[b] = next; }
+        if next != 0 { set_free_prev(next, prev); }
+        if (*hp).bins[b] == 0 {
+            (*hp).bitmap = (*hp).bitmap & (~(1u64 << (b as u64)));
+        }
+    }
+}
+
+// Computes the aligned allocated-block start >= blk whose prefix gap is either 0 or >= MIN_BLK.
+fn aligned_blk_in(blk: usize, alignment: usize) -> usize {
+    if alignment <= 16 { return blk; }
+    let mut p = align_up_pow2(blk + HDR_SIZE, alignment);
+    let mut alloc_blk = p - HDR_SIZE;
+    let prefix = alloc_blk - blk;
+    if prefix != 0 && prefix < MIN_BLK {
+        p = p + alignment;
+        alloc_blk = p - HDR_SIZE;
+    }
+    return alloc_blk;
+}
+
+fn find_free_block(need_blk: usize, alignment: usize) -> (usize, usize) {
+    let hp = unsafe("HEAP is static storage") &mut HEAP as *mut Heap;
+    let start_bin = large_bin(need_blk);
+    let bitmap = unsafe("hp is HEAP") (*hp).bitmap;
+    let mut avail = bitmap & ((~0u64) << (start_bin as u64));
+    while avail != 0 {
+        let b = avail.ctz() as usize;
+        avail = avail & (avail - 1);
+        let mut cur = unsafe("b < NLARGE_BINS") (*hp).bins[b];
+        while cur != 0 {
+            let bsize = unsafe("cur is a free block") blk_size(cur);
+            if alignment <= 16 {
+                if bsize >= need_blk { return (cur, cur); }
+            } else {
+                let alloc_blk = aligned_blk_in(cur, alignment);
+                let prefix = alloc_blk - cur;
+                if bsize >= prefix && (bsize - prefix) >= need_blk {
+                    return (cur, alloc_blk);
+                }
+            }
+            cur = unsafe("cur is a free block") free_next(cur);
+        }
+    }
+    return (0, 0);
+}
+
+unsafe("blk is a free block in HEAP.bins; alloc_blk fits need_blk inside blk")
+fn place_in_free(blk: usize, alloc_blk: usize, need_blk: usize) {
+    let hp = unsafe("HEAP is static storage") &mut HEAP as *mut Heap;
+    let bsize = unsafe("blk is a free block (caller)") blk_size(blk);
+    let mut prev_flag = unsafe("blk is a free block (caller)") blk_prev_alloc_flag(blk);
+    unsafe("blk is in HEAP.bins (caller)") { remove_free(blk); }
+    let prefix = alloc_blk - blk;
+    if prefix > 0 {
+        unsafe("prefix >= MIN_BLK: valid free prefix block") {
+            set_hdr(blk, prefix | prev_flag);
+            insert_free(blk);
+        }
+        prev_flag = 0;
+    }
+    let rem = (blk + bsize) - (alloc_blk + need_blk);
+    let last = unsafe("hp is HEAP") (*hp).last_blk;
+    if rem >= MIN_BLK {
+        let rem_blk = alloc_blk + need_blk;
+        unsafe("alloc_blk and rem_blk lie inside the removed free block") {
+            set_hdr(alloc_blk, need_blk | FLAG_ALLOC | prev_flag);
+            set_hdr(rem_blk, rem | FLAG_PREV_ALLOC);
+            if blk == last {
+                (*hp).last_blk = rem_blk;
+            } else {
+                clear_prev_alloc(rem_blk + rem);
+            }
+            insert_free(rem_blk);
+        }
+    } else {
+        let final_size = need_blk + rem;
+        unsafe("alloc_blk covers the rest of the removed free block") {
+            set_hdr(alloc_blk, final_size | FLAG_ALLOC | prev_flag);
+            if blk == last {
+                (*hp).last_blk = alloc_blk;
+            } else {
+                set_prev_alloc(alloc_blk + final_size);
+            }
+        }
+    }
+}
+
+fn alloc_from_top(need_blk: usize, alignment: usize) -> *mut u8 {
+    let hp = unsafe("HEAP is static storage") &mut HEAP as *mut Heap;
+    let last = unsafe("hp is HEAP") (*hp).last_blk;
+    if last != 0 && !unsafe("last is a valid block") blk_is_alloc(last) {
+        let alloc_blk = aligned_blk_in(last, alignment);
+        if alloc_blk > WASM_MAX_MEM || need_blk > WASM_MAX_MEM - alloc_blk { return null(); }
+        let new_cur = alloc_blk + need_blk;
+        if !ensure_mem(new_cur) { return null(); }
+        let mut prev_flag = unsafe("last is a valid block") blk_prev_alloc_flag(last);
+        unsafe("last is a free block in HEAP.bins") { remove_free(last); }
+        let prefix = alloc_blk - last;
+        if prefix > 0 {
+            unsafe("prefix >= MIN_BLK: valid free prefix block") {
+                set_hdr(last, prefix | prev_flag);
+                insert_free(last);
+            }
+            prev_flag = 0;
+        }
+        unsafe("new_cur <= HEAP.end; alloc_blk is the new top block") {
+            set_hdr(alloc_blk, need_blk | FLAG_ALLOC | prev_flag);
+            (*hp).cur = new_cur;
+            (*hp).last_blk = alloc_blk;
+        }
+        return (alloc_blk + HDR_SIZE) as *mut u8;
+    }
+    let start = unsafe("hp is HEAP") (*hp).cur;
+    let alloc_blk = aligned_blk_in(start, alignment);
+    if alloc_blk > WASM_MAX_MEM || need_blk > WASM_MAX_MEM - alloc_blk { return null(); }
+    let new_cur = alloc_blk + need_blk;
+    if !ensure_mem(new_cur) { return null(); }
+    let prefix = alloc_blk - start;
+    let mut prev_flag = FLAG_PREV_ALLOC;
+    if prefix > 0 {
+        unsafe("prefix >= MIN_BLK: valid free prefix block") {
+            set_hdr(start, prefix | FLAG_PREV_ALLOC);
+            insert_free(start);
+        }
+        prev_flag = 0;
+    }
+    unsafe("new_cur <= HEAP.end; alloc_blk is the new top block") {
+        set_hdr(alloc_blk, need_blk | FLAG_ALLOC | prev_flag);
+        (*hp).cur = new_cur;
+        (*hp).last_blk = alloc_blk;
+    }
+    return (alloc_blk + HDR_SIZE) as *mut u8;
+}
+
+fn large_alloc_raw(size: usize, alignment: usize) -> *mut u8 {
+    if size > MAX_ALLOC_SIZE || alignment > MAX_ALLOC_ALIGN { return null(); }
+    init_heap();
+    let min_pay = if size < 16 then 16 else size;
+    let need_blk = align_up_16(HDR_SIZE + min_pay);
+    let (blk, alloc_blk) = find_free_block(need_blk, alignment);
+    if blk != 0 {
+        unsafe("blk is a free block from find_free_block fitting need_blk at alloc_blk") {
+            place_in_free(blk, alloc_blk, need_blk);
+        }
+        return (alloc_blk + HDR_SIZE) as *mut u8;
+    }
+    return alloc_from_top(need_blk, alignment);
+}
+
+fn large_alloc(size: usize, alignment: usize) -> *mut u8 {
+    let p = large_alloc_raw(size, alignment);
+    if (p as usize) == 0 { return p; }
+    let blk = (p as usize) - HDR_SIZE;
+    let bsz = unsafe("blk is the freshly allocated block") blk_size(blk);
+    add_large(bsz);
+    return p;
+}
+
+unsafe("p came from large_alloc_raw/large_realloc and is not used afterwards")
+fn large_free_raw(p: *mut u8) -> usize {
+    let hp = unsafe("HEAP is static storage") &mut HEAP as *mut Heap;
+    let mut blk = (p as usize) - HDR_SIZE;
+    let orig_size = unsafe("blk is a valid allocated block (caller)") blk_size(blk);
+    let mut size = orig_size;
+    let mut prev_alloc = unsafe("blk is a valid block (caller)") blk_prev_alloc_flag(blk);
+    if prev_alloc == 0 {
+        let psize = unsafe("prev_alloc == 0 implies a free block immediately precedes blk") *((blk - 8) as *const usize);
+        let prev_blk = blk - psize;
+        unsafe("prev_blk is a free block in HEAP.bins") { remove_free(prev_blk); }
+        prev_alloc = unsafe("prev_blk is a valid block") blk_prev_alloc_flag(prev_blk);
+        blk = prev_blk;
+        size = size + psize;
+    }
+    let cur = unsafe("hp is HEAP") (*hp).cur;
+    let next = blk + size;
+    if next < cur {
+        if !unsafe("next is a valid block inside [base, cur)") blk_is_alloc(next) {
+            let nsize = unsafe("next is a valid free block") blk_size(next);
+            unsafe("next is in HEAP.bins") { remove_free(next); }
+            size = size + nsize;
+            let last = unsafe("hp is HEAP") (*hp).last_blk;
+            if next == last {
+                unsafe("hp is HEAP") { (*hp).last_blk = blk; }
+            } else {
+                unsafe("blk+size < cur is the allocated block after next") { clear_prev_alloc(blk + size); }
+            }
+        } else {
+            unsafe("next is an allocated block inside [base, cur)") { clear_prev_alloc(next); }
+        }
+    } else {
+        unsafe("hp is HEAP") { (*hp).last_blk = blk; }
+    }
+    unsafe("blk is the coalesced free block") {
+        set_hdr(blk, size | prev_alloc);
+        insert_free(blk);
+    }
+    return orig_size;
+}
+
+unsafe("p came from large_alloc/realloc with old_size and alignment")
+fn large_realloc(p: *mut u8, old_size: usize, alignment: usize, new_size: usize) -> *mut u8 {
+    if new_size > MAX_ALLOC_SIZE { return null(); }
+    let hp = unsafe("HEAP is static storage") &mut HEAP as *mut Heap;
+    let blk = (p as usize) - HDR_SIZE;
+    let cur_size = unsafe("blk is a valid allocated block (caller)") blk_size(blk);
+    let prev_flag = unsafe("blk is a valid block (caller)") blk_prev_alloc_flag(blk);
+    let min_pay = if new_size < 16 then 16 else new_size;
+    let need_blk = align_up_16(HDR_SIZE + min_pay);
+
+    if need_blk <= cur_size {
+        let rem = cur_size - need_blk;
+        if rem >= MIN_BLK {
+            let rem_blk = blk + need_blk;
+            let mut rem_size = rem;
+            let last = unsafe("hp is HEAP") (*hp).last_blk;
+            unsafe("blk and rem_blk lie inside the caller's block") {
+                set_hdr(blk, need_blk | FLAG_ALLOC | prev_flag);
+                if blk == last {
+                    (*hp).last_blk = rem_blk;
+                } else {
+                    let next = blk + cur_size;
+                    if !blk_is_alloc(next) {
+                        let nsize = blk_size(next);
+                        remove_free(next);
+                        rem_size = rem_size + nsize;
+                        if next == last { (*hp).last_blk = rem_blk; } else { clear_prev_alloc(rem_blk + rem_size); }
+                    } else {
+                        clear_prev_alloc(next);
+                    }
+                }
+                set_hdr(rem_blk, rem_size | FLAG_PREV_ALLOC);
+                insert_free(rem_blk);
+            }
+            sub_large(cur_size - need_blk);
+        }
+        return p;
+    }
+
+    let cur = unsafe("hp is HEAP") (*hp).cur;
+    let last = unsafe("hp is HEAP") (*hp).last_blk;
+    let next = blk + cur_size;
+    if next < cur && !unsafe("next is a valid block inside [base, cur)") blk_is_alloc(next) {
+        let nsize = unsafe("next is a valid free block") blk_size(next);
+        if cur_size + nsize >= need_blk {
+            let total = cur_size + nsize;
+            let rem = total - need_blk;
+            unsafe("next is a free block in HEAP.bins") { remove_free(next); }
+            if rem >= MIN_BLK {
+                let rem_blk = blk + need_blk;
+                unsafe("blk..blk+total is owned by this realloc") {
+                    set_hdr(blk, need_blk | FLAG_ALLOC | prev_flag);
+                    if next == last { (*hp).last_blk = rem_blk; } else { clear_prev_alloc(rem_blk + rem); }
+                    set_hdr(rem_blk, rem | FLAG_PREV_ALLOC);
+                    insert_free(rem_blk);
+                }
+                add_large(need_blk - cur_size);
+            } else {
+                unsafe("blk..blk+total is owned by this realloc") {
+                    set_hdr(blk, total | FLAG_ALLOC | prev_flag);
+                    if next == last { (*hp).last_blk = blk; } else { set_prev_alloc(blk + total); }
+                }
+                add_large(total - cur_size);
+            }
+            return p;
+        }
+        if next == last && blk <= WASM_MAX_MEM && need_blk <= WASM_MAX_MEM - blk {
+            let new_cur = blk + need_blk;
+            if ensure_mem(new_cur) {
+                unsafe("next is the top free block; extending heap in place") {
+                    remove_free(next);
+                    (*hp).cur = new_cur;
+                    (*hp).last_blk = blk;
+                    set_hdr(blk, need_blk | FLAG_ALLOC | prev_flag);
+                }
+                add_large(need_blk - cur_size);
+                return p;
+            }
+        }
+    } else if blk == last && blk <= WASM_MAX_MEM && need_blk <= WASM_MAX_MEM - blk {
+        let new_cur = blk + need_blk;
+        if ensure_mem(new_cur) {
+            unsafe("blk is the top block; extending heap in place") {
+                (*hp).cur = new_cur;
+                set_hdr(blk, need_blk | FLAG_ALLOC | prev_flag);
+            }
+            add_large(need_blk - cur_size);
+            return p;
+        }
+    }
+
+    let q = try_alloc(new_size, alignment);
+    if (q as usize) == 0 { return null(); }
+    let n = if old_size < new_size then old_size else new_size;
+    unsafe("p and q are distinct live blocks of at least n bytes") {
+        copy_bytes(q, p as *const u8, n);
+        free(p, old_size, alignment);
+    }
+    return q;
+}
+
+fn add_large(n: usize) {
+    let st = state.get();
+    unsafe("st is runtime.state.STATE in single-threaded linear memory") {
+        (*st).large_mapped = (*st).large_mapped + n;
+    }
+}
+
+fn sub_large(n: usize) {
+    let st = state.get();
+    unsafe("st is runtime.state.STATE in single-threaded linear memory") {
+        (*st).large_mapped = (*st).large_mapped - n;
+    }
+}
+
+pub unsafe("dst..dst+n is writable, src..src+n readable, and they do not overlap")
+fn copy_bytes(dst: *mut u8, src: *const u8, n: usize) {
+    let d = dst as usize;
+    let s = src as usize;
+    let mut i: usize = 0;
+    if ((d | s) & 7) == 0 {
+        while i + 8 <= n {
+            unsafe("i + 8 <= n: inside both ranges (caller)") { *((d + i) as *mut u64) = *((s + i) as *const u64); }
+            i = i + 8;
+        }
+    }
+    while i < n {
+        unsafe("i < n: inside both ranges (caller)") { *((d + i) as *mut u8) = *((s + i) as *const u8); }
+        i = i + 1;
+    }
+}

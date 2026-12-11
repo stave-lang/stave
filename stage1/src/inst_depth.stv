@@ -99,9 +99,18 @@ impl Deep {
 // an error). The instances' types are made in sg's table (appended: no type the checker gave
 // changes) with their kinds in bk.
 pub fn check(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> Deep {
+    return check_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, x86, 0, false);
+}
+
+// Instantiation depth check for target row `target` (`ir.bytes.TARGETS`).
+pub fn check_for(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, target: u32) -> Deep {
+    return check_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, target < 3, target, true);
+}
+
+fn check_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool, target: u32, has_target: bool) -> Deep {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     let n0 = tab.len();
-    let dp = walk(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, &mut tab, x86);
+    let dp = walk(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, &mut tab, x86, target, has_target);
     let mut made = vec.Vec::<u32>.new();
     for k in n0..tab.len() {
         made.push(k as% u32);
@@ -142,7 +151,7 @@ pub fn report_cut(d: &mut diag.Diags, g: &callgraph.Graph, ds: &decls.Decls, md:
 }
 
 // The check, with the types it makes in tab (sg's own is not read).
-fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, tab: &mut types.Table, x86: bool) -> Deep {
+fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, tab: &mut types.Table, x86: bool, target: u32, has_target: bool) -> Deep {
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
     let mut st = inst.St.new(tab.len(), ds);
     let ops = tc.tq.tr.lang.ops.as_slice();
@@ -170,7 +179,7 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
         let (par, own) = ix.gens(root as% u32);
         if par + own > 0 { continue; }
         let user = ix.pkg_kind(root as% u32) != inst.PK_BUILTIN;
-        let bs = body_state(sg, ds, tree, tc, root as% u32, x86);
+        let bs = body_state(sg, ds, tree, tc, root as% u32, x86, target, has_target);
         if bs == BODY_UNKNOWN && user { out.unknown = true; }
         if bs != BODY_OK { continue; }
         f_decl.push(root as% u32);
@@ -210,7 +219,7 @@ fn walk(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modu
             // user type
             if user && key.as_slice()[r] == NONE && (s == S_UNKNOWN || (s == S_INST && st.cargs.len() > 0)) { out.nested = true; }
             if s != S_INST || st.cargs.len() == 0 { continue; }
-            let cb = body_state(sg, ds, tree, tc, c, x86);
+            let cb = body_state(sg, ds, tree, tc, c, x86, target, has_target);
             if cb == BODY_UNKNOWN && user { out.unknown = true; }
             if cb != BODY_OK { continue; }
             if seen_decl.len() >= INST_BUDGET {
@@ -372,8 +381,9 @@ fn site(ix: &inst.In, tab: &mut types.Table, st: &mut inst.St, ops: &[u32], r: u
 // One stage0 may report an error in that this stage does not word (`tc_facts.B_ERROR_UNK`) is
 // read: where stage0 has none, this is its walk; where it has one, stage0 rejects the program for
 // it whatever this check finds.
-fn body_state(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, d: u32, x86: bool) -> u8 {
-    if !typeck.is_body(sg, ds, tree, d as usize, x86) { return BODY_NONE; }
+fn body_state(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, d: u32, x86: bool, target: u32, has_target: bool) -> u8 {
+    let ok = if has_target then typeck.is_body_for(sg, ds, tree, d as usize, target) else typeck.is_body(sg, ds, tree, d as usize, x86);
+    if !ok { return BODY_NONE; }
     let f = tc.fx.body.as_slice()[d as usize];
     if f & tc_facts.B_CHECKED != 0 && f & tc_facts.B_ERROR != 0 { return BODY_NONE; }
     if f & tc_facts.B_CHECKED == 0 || f & tc_facts.B_UNKNOWN != 0 { return BODY_UNKNOWN; }

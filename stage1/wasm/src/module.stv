@@ -1,0 +1,932 @@
+// Module-level WebAssembly (.wasm) binary emitter.
+//
+// Builds the static memory layout (null guard 0x0000..0x1000, downward shadow stack in mutable
+// global 0 from 0x1000..0x10_1000, active data segment for strings/site-table/statics from
+// 0x10_1000, 64 KiB page-aligned HEAP_BASE), resolves live imports/exports/indirect-call table
+// entries, emits extern "C" boundary trampolines and `_start`, and writes sections in WebAssembly
+// binary specification order: Type(1), Import(2), Function(3), Table(4), Memory(5), Global(6),
+// Export(7), Element(9), DataCount(12), Code(10), Data(11).
+import abi;
+import cfg;
+import isel;
+import leb;
+import be.layout;
+import be.link;
+import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
+import ir.known;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import prims.col;
+import prims.ragged;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = model.NONE;
+
+pub const STACK_GUARD: u32 = 0x1000;
+pub const STACK_TOP: u32 = 0x10_1000;
+pub const DATA_START: u32 = 0x10_1000;
+pub const PAGE_SIZE: u32 = 65536;
+pub const DEFAULT_MIN_PAGES: u32 = 256;
+pub const DEFAULT_MAX_PAGES: u32 = 32768;
+
+pub struct EmitOpts {
+    pub initial_pages_min: u32,
+    pub max_pages: u32,
+    pub stack_guard: u32,
+    pub stack_top: u32,
+    pub emit_site_table: bool,
+    pub check_target: bool,
+}
+
+impl Copy for EmitOpts {}
+
+pub fn default_opts() -> EmitOpts {
+    return EmitOpts.{
+        initial_pages_min: DEFAULT_MIN_PAGES,
+        max_pages: DEFAULT_MAX_PAGES,
+        stack_guard: STACK_GUARD,
+        stack_top: DATA_START,
+        emit_site_table: true,
+        check_target: true,
+    };
+}
+
+fn is_wasm_target(t: u32) -> bool {
+    let mut name = vec.Vec::<u8>.new();
+    bytes.push_target(&mut name, t);
+    let b = name.as_slice();
+    let pfx = mem.str_bytes("wasm32");
+    if b.len() >= pfx.len() && b[0..pfx.len()].eq(pfx) { return true; }
+    // Accept canonical wasm32 rows before `ir.bytes.TARGETS` adds them.
+    return bytes.N_TARGETS == 7 && (t == 7 || t == 8);
+}
+
+fn fail_msg(s: &str) -> Result<(), vec.Vec<u8>> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, s);
+    return Result.Err(b);
+}
+
+fn find_runtime_hooks(m: &model.Module, kt: &known.Table) -> (u32, u32, u32) {
+    let k_trap = kt.find(mem.str_bytes("runtime.panic.trap"));
+    let k_cpu = kt.find(mem.str_bytes("runtime.cpu.init"));
+    let k_entry = kt.find(mem.str_bytes("runtime.start.entry_wasm"));
+    let mut trap_fn = NONE;
+    let mut cpu_init_fn = NONE;
+    let mut entry_wasm_fn = NONE;
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let fk = m.fn_known.as_slice()[f];
+        if fk == NONE { continue; }
+        if fk == k_trap && trap_fn == NONE { trap_fn = f as% u32; }
+        else if fk == k_cpu && cpu_init_fn == NONE { cpu_init_fn = f as% u32; }
+        else if fk == k_entry && entry_wasm_fn == NONE { entry_wasm_fn = f as% u32; }
+    }
+    return (trap_fn, cpu_init_fn, entry_wasm_fn);
+}
+
+fn align_up_u32(x: u32, al: u32) -> u32 {
+    let a = if al <= 1 then 1u32 else al;
+    return (x + a - 1) / a * a;
+}
+
+fn align_data(data: &mut vec.Vec<u8>, al: u32) {
+    let cur = data.len() as% u32;
+    let target = align_up_u32(cur, al);
+    for _ in cur..target {
+        data.push(0);
+    }
+}
+
+fn patch_le64(data: &mut vec.Vec<u8>, off: usize, v: u64) {
+    let s = data.as_mut_slice();
+    if off + 8 > s.len() { return; }
+    for k in 0..8usize {
+        s[off + k] = ((v >> ((k * 8) as u64)) & 0xff) as% u8;
+    }
+}
+
+// Emits a standalone `.wasm` binary for checked IR module `m` with default options.
+pub fn emit(m: &model.Module, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    return emit_with_opts(m, default_opts(), out);
+}
+
+// Emits a standalone `.wasm` binary for `m` with explicit layout/emission options.
+pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    if opts.check_target && !is_wasm_target(m.target) {
+        return fail_msg("the module's target is not wasm32");
+    }
+    let nf = m.fns();
+    let l = layout.Layouts.compute(m);
+    let kt = known.Table.new();
+    let (trap_fn, cpu_init_fn, entry_wasm_fn) = find_runtime_hooks(m, &kt);
+
+    let mut is_export = col.filled(nf, false);
+    for f in 0..nf {
+        if m.has_body(f) && (m.fn_flags.as_slice()[f] & model.F_SYMBOL) != 0 {
+            is_export.as_mut_slice()[f] = true;
+        }
+    }
+
+    // Build root set and trace reachable functions, indirect table uses, and float rem uses.
+    let mut live = col.filled(nf, false);
+    let mut queue = vec.Vec::<u32>.new();
+    if m.main != NONE && (m.main as usize) < nf {
+        live.as_mut_slice()[m.main as usize] = true;
+        queue.push(m.main);
+    }
+    if entry_wasm_fn != NONE {
+        if !live.as_slice()[entry_wasm_fn as usize] {
+            live.as_mut_slice()[entry_wasm_fn as usize] = true;
+            queue.push(entry_wasm_fn);
+        }
+    }
+    for f in 0..nf {
+        if is_export.as_slice()[f] && !live.as_slice()[f] {
+            live.as_mut_slice()[f] = true;
+            queue.push(f as% u32);
+        }
+    }
+    let text_ord = link.text_order(m);
+    if queue.len() == 0 {
+        for k in 0..text_ord.len() {
+            let f = text_ord.as_slice()[k];
+            if !live.as_slice()[f as usize] {
+                live.as_mut_slice()[f as usize] = true;
+                queue.push(f);
+            }
+        }
+    }
+    if trap_fn != NONE && !live.as_slice()[trap_fn as usize] {
+        live.as_mut_slice()[trap_fn as usize] = true;
+        queue.push(trap_fn);
+    }
+
+    let mut need_closure_slot = col.filled(nf, false);
+    let mut need_thunk_slot = col.filled(nf, false);
+    let mut any_call_indirect = false;
+    let mut need_fmod32 = false;
+    let mut need_fmod64 = false;
+
+    let mut qhead: usize = 0;
+    while qhead < queue.len() {
+        let f = queue.as_slice()[qhead] as usize;
+        qhead = qhead + 1;
+        if !m.has_body(f) { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        for b in blo..blo + nb {
+            let ilo = m.blk_ins_lo.as_slice()[b] as usize;
+            let inn = m.blk_ins_n.as_slice()[b] as usize;
+            for i in ilo..ilo + inn {
+                let op = m.ins_op.as_slice()[i];
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                let on = m.ins_opnd_n.as_slice()[i] as usize;
+                if op == tk.IR_T_INTR {
+                    let iid = m.ins_intr.as_slice()[i] as usize;
+                    if iid < m.intr.rows() && m.intr.row(iid).eq(mem.str_bytes("cpu_init")) && cpu_init_fn != NONE {
+                        if !live.as_slice()[cpu_init_fn as usize] {
+                            live.as_mut_slice()[cpu_init_fn as usize] = true;
+                            queue.push(cpu_init_fn);
+                        }
+                    }
+                } else if op == tk.IR_T_KW_REM {
+                    let ty = m.ins_ty.as_slice()[i];
+                    if ty != NONE && m.types.tag_of(ty) == types.TK_FLOAT {
+                        if m.types.a_of(ty) == vtypes.F32 { need_fmod32 = true; } else { need_fmod64 = true; }
+                    }
+                } else if op == tk.IR_T_CALL_DOT_IND && on > 0 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                    any_call_indirect = true;
+                }
+                for o in ol..ol + on {
+                    if m.opnd_kind.as_slice()[o] != model.O_FUNC { continue; }
+                    let g = m.opnd_id.as_slice()[o] as usize;
+                    if g >= nf { return fail_msg("function operand out of range"); }
+                    if !live.as_slice()[g] {
+                        live.as_mut_slice()[g] = true;
+                        queue.push(g as% u32);
+                    }
+                    if o == ol && (op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND) {
+                        continue;
+                    }
+                    if o == ol && op == tk.IR_T_FN_DOT_MAKE {
+                        need_closure_slot.as_mut_slice()[g] = true;
+                    } else {
+                        need_thunk_slot.as_mut_slice()[g] = true;
+                    }
+                }
+            }
+            let top = m.blk_topnd.as_slice()[b];
+            if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_FUNC {
+                let g = m.opnd_id.as_slice()[top as usize] as usize;
+                if g >= nf { return fail_msg("function operand out of range"); }
+                if !live.as_slice()[g] {
+                    live.as_mut_slice()[g] = true;
+                    queue.push(g as% u32);
+                }
+                need_thunk_slot.as_mut_slice()[g] = true;
+            }
+            let tlo = m.blk_tgt_lo.as_slice()[b] as usize;
+            let tn = m.blk_tgt_n.as_slice()[b] as usize;
+            for t in tlo..tlo + tn {
+                let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+                let ton = m.tgt_opnd_n.as_slice()[t] as usize;
+                for o in tol..tol + ton {
+                    if m.opnd_kind.as_slice()[o] != model.O_FUNC { continue; }
+                    let g = m.opnd_id.as_slice()[o] as usize;
+                    if g >= nf { return fail_msg("function operand out of range"); }
+                    if !live.as_slice()[g] {
+                        live.as_mut_slice()[g] = true;
+                        queue.push(g as% u32);
+                    }
+                    need_thunk_slot.as_mut_slice()[g] = true;
+                }
+            }
+        }
+    }
+
+    // Partition live functions into imports vs defined bodies.
+    let mut import_fns = vec.Vec::<u32>.new();
+    for f in 0..nf {
+        if !live.as_slice()[f] || m.has_body(f) { continue; }
+        let flags = m.fn_flags.as_slice()[f];
+        if (flags & model.F_SYMBOL) == 0 {
+            let mut msg = vec.Vec::<u8>.new();
+            link.bodiless_reference(m, f as% u32, &mut msg);
+            return Result.Err(msg);
+        }
+        if (flags & model.F_VARIADIC) != 0 {
+            return fail_msg("variadic extern \"C\" imports are not supported on wasm32");
+        }
+        import_fns.push(f as% u32);
+    }
+
+    let mut defined_fns = vec.Vec::<u32>.new();
+    for k in 0..text_ord.len() {
+        let f = text_ord.as_slice()[k];
+        if live.as_slice()[f as usize] && m.has_body(f as usize) {
+            defined_fns.push(f);
+        }
+    }
+
+    // Build static data segment starting at `opts.stack_top` (default 0x10_1000).
+    let data_base = opts.stack_top;
+    let mut data = vec.Vec::<u8>.new();
+    let mut str_addr = vec.Vec::<u32>.with_capacity(m.strs.rows());
+    for s in 0..m.strs.rows() {
+        let addr = data_base + (data.len() as% u32);
+        str_addr.push(addr);
+        let row = m.strs.row(s);
+        if row.len() > 0 {
+            data.extend_from_slice(row);
+        } else {
+            data.push(0);
+        }
+    }
+
+    let site_table_addr = build_site_table(m, opts.emit_site_table, data_base, &mut data);
+
+    let ns = m.st_ty.len();
+    let mut static_addr = vec.Vec::<u32>.with_capacity(ns);
+    for i in 0..ns {
+        let t = m.st_ty.as_slice()[i];
+        if l.err(t) != layout.E_OK {
+            return fail_msg(layout.error_msg(l.err(t)));
+        }
+        let al0 = l.alignment(t);
+        let al: u32 = if al0 == 0 then 1 else if al0 > 65536 then 65536 else al0 as% u32;
+        align_data(&mut data, al);
+        let off = data.len();
+        static_addr.push(data_base + (off as% u32));
+        let sz0 = l.size(t);
+        let sz = if sz0 == 0 then 1usize else sz0 as usize;
+        for _ in 0..sz {
+            data.push(0);
+        }
+        let dl = m.st_data_lo.as_slice()[i] as usize;
+        for r in dl..dl + (m.st_data_n.as_slice()[i] as usize) {
+            let at = off + (m.data_off.as_slice()[r] as usize);
+            let d = m.data_bytes.row(r);
+            for k in 0..d.len() {
+                if at + k < off + sz { data.as_mut_slice()[at + k] = d[k]; }
+            }
+        }
+    }
+    for i in 0..ns {
+        let off = (static_addr.as_slice()[i] - data_base) as usize;
+        let rl = m.st_ref_lo.as_slice()[i] as usize;
+        for r in rl..rl + (m.st_ref_n.as_slice()[i] as usize) {
+            let to = m.ref_to.as_slice()[r] as usize;
+            let target_addr: u64 = if m.ref_kind.as_slice()[r] == model.REF_STR then (if to < str_addr.len() then str_addr.as_slice()[to] as u64 else 0u64) else (if to < static_addr.len() then static_addr.as_slice()[to] as u64 else 0u64);
+            if target_addr == 0 {
+                return fail_msg("static address relocation target out of range");
+            }
+            let patched = target_addr +% (m.ref_add.as_slice()[r] as u64);
+            patch_le64(&mut data, off + (m.ref_off.as_slice()[r] as usize), patched);
+        }
+    }
+
+    let data_end = data_base + (data.len() as% u32);
+    let heap_base = align_up_u32(data_end, PAGE_SIZE);
+    let need_pages = heap_base / PAGE_SIZE;
+    let init_pages = if need_pages > opts.initial_pages_min then need_pages else opts.initial_pages_min;
+
+    // Assign WASM function index space and intern Type signatures.
+    let mut sigs = abi.SigTable.new();
+    let mut import_sigs = vec.Vec::<u32>.with_capacity(import_fns.len());
+    let mut import_wasm_idx = col.filled(nf, NONE);
+    for k in 0..import_fns.len() {
+        let f = import_fns.as_slice()[k] as usize;
+        let csig_opt = abi.ext_c_sig(m, m.fn_params.row(f), m.fn_ret.as_slice()[f]);
+        if csig_opt.is_none() { return fail_msg("extern \"C\" import has unsupported signature on wasm32"); }
+        let csig = csig_opt.unwrap();
+        import_sigs.push(sigs.intern_sig(&csig));
+        import_wasm_idx.as_mut_slice()[f] = k as% u32;
+    }
+
+    let mut next_func_idx = import_fns.len() as% u32;
+    let mut def_sigs = vec.Vec::<u32>.new();
+    let mut bodies = ragged.Ragged::<u8>.new();
+    let mut func_idx = col.filled(nf, NONE);
+
+    // 1. Internal Option B wrappers for imported `extern "C"` functions.
+    let mut import_wrap_sig = vec.Vec::<u32>.with_capacity(import_fns.len());
+    for k in 0..import_fns.len() {
+        let f = import_fns.as_slice()[k] as usize;
+        let isig_opt = abi.internal_sig(m, &l, m.fn_params.row(f), m.fn_ret.as_slice()[f], false);
+        if isig_opt.is_none() { return fail_msg("import internal signature unsupported"); }
+        let isig = isig_opt.unwrap();
+        import_wrap_sig.push(sigs.intern_sig(&isig));
+        func_idx.as_mut_slice()[f] = next_func_idx;
+        next_func_idx = next_func_idx + 1;
+    }
+
+    // 2. Live defined Stave functions.
+    for k in 0..defined_fns.len() {
+        let f = defined_fns.as_slice()[k] as usize;
+        let isig_opt = abi.internal_sig(m, &l, m.fn_params.row(f), m.fn_ret.as_slice()[f], false);
+        if isig_opt.is_none() { return fail_msg("function signature has unsupported type on wasm32"); }
+        let isig = isig_opt.unwrap();
+        func_idx.as_mut_slice()[f] = next_func_idx;
+        next_func_idx = next_func_idx + 1;
+        def_sigs.push(sigs.intern_sig(&isig));
+    }
+
+    // 3. Export trampolines for `extern "C"` functions.
+    let mut export_names = ragged.Ragged::<u8>.new();
+    let mut export_kinds = vec.Vec::<u8>.new();
+    let mut export_idxs = vec.Vec::<u32>.new();
+    export_names.push_row(mem.str_bytes("memory"));
+    export_kinds.push(0x02);
+    export_idxs.push(0);
+
+    let mut export_fns = vec.Vec::<u32>.new();
+    let mut export_tramp_sigs = vec.Vec::<u32>.new();
+    let mut export_tramp_idxs = vec.Vec::<u32>.new();
+    for k in 0..defined_fns.len() {
+        let f = defined_fns.as_slice()[k];
+        if !is_export.as_slice()[f as usize] { continue; }
+        let csig_opt = abi.ext_c_sig(m, m.fn_params.row(f as usize), m.fn_ret.as_slice()[f as usize]);
+        if csig_opt.is_none() { return fail_msg("extern \"C\" export has unsupported signature on wasm32"); }
+        let csig = csig_opt.unwrap();
+        let tidx = next_func_idx;
+        next_func_idx = next_func_idx + 1;
+        export_fns.push(f);
+        export_tramp_sigs.push(sigs.intern_sig(&csig));
+        export_tramp_idxs.push(tidx);
+        export_names.push_row(m.fn_sym.row(f as usize));
+        export_kinds.push(0x00);
+        export_idxs.push(tidx);
+    }
+
+    // 4. Indirect-call table slots & adapter thunks.
+    let mut table_elems = vec.Vec::<u32>.new();
+    let mut table_idx = col.filled(nf, NONE);
+    let mut thunk_table_idx = col.filled(nf, NONE);
+    let mut thunk_fns = vec.Vec::<u32>.new();
+    let mut thunk_sigs = vec.Vec::<u32>.new();
+    for f in 0..nf {
+        if need_closure_slot.as_slice()[f] {
+            let slot = 1 + (table_elems.len() as% u32);
+            table_idx.as_mut_slice()[f] = slot;
+            table_elems.push(func_idx.as_slice()[f]);
+        }
+        if need_thunk_slot.as_slice()[f] {
+            let isig_opt = abi.internal_sig(m, &l, m.fn_params.row(f), m.fn_ret.as_slice()[f], true);
+            if isig_opt.is_none() { return fail_msg("indirect fn value signature unsupported"); }
+            let isig = isig_opt.unwrap();
+            let widx = next_func_idx;
+            next_func_idx = next_func_idx + 1;
+            let slot = 1 + (table_elems.len() as% u32);
+            thunk_table_idx.as_mut_slice()[f] = slot;
+            table_elems.push(widx);
+            thunk_fns.push(f as% u32);
+            thunk_sigs.push(sigs.intern_sig(&isig));
+        }
+    }
+
+    // 5. Optional float remainder helpers.
+    let mut fmod32_func = NONE;
+    let mut fmod64_func = NONE;
+    let mut fmod32_sig = NONE;
+    let mut fmod64_sig = NONE;
+    if need_fmod32 {
+        fmod32_func = next_func_idx;
+        next_func_idx = next_func_idx + 1;
+        fmod32_sig = sigs.intern(&[abi.VT_F32, abi.VT_F32], &[abi.VT_F32]);
+    }
+    if need_fmod64 {
+        fmod64_func = next_func_idx;
+        next_func_idx = next_func_idx + 1;
+        fmod64_sig = sigs.intern(&[abi.VT_F64, abi.VT_F64], &[abi.VT_F64]);
+    }
+
+    // 6. Optional `_start` entrypoint when `main` or `runtime.start.entry_wasm` exists.
+    let mut has_start = false;
+    let mut start_sig = NONE;
+    if (m.main != NONE && (m.main as usize) < nf) || entry_wasm_fn != NONE {
+        has_start = true;
+        let start_idx = next_func_idx;
+        next_func_idx = next_func_idx + 1;
+        let empty_u8: [u8; 0] = [];
+        start_sig = sigs.intern(&empty_u8, &empty_u8);
+        export_names.push_row(mem.str_bytes("_start"));
+        export_kinds.push(0x00);
+        export_idxs.push(start_idx);
+    }
+
+    // Check for duplicate export names.
+    for a in 0..export_names.rows() {
+        for b in a + 1..export_names.rows() {
+            if export_names.row(a).eq(export_names.row(b)) {
+                let mut msg = vec.Vec::<u8>.new();
+                bytes.push_str(&mut msg, "duplicate wasm export symbol `");
+                msg.extend_from_slice(export_names.row(a));
+                bytes.push_str(&mut msg, "`");
+                return Result.Err(msg);
+            }
+        }
+    }
+
+    // Emit bodies in exact defined-function index order:
+    // (1) import wrappers, (2) defined fns, (3) export trampolines, (4) indirect thunks, (5) fmod, (6) _start.
+    let mut final_def_sigs = vec.Vec::<u32>.new();
+    let mut body_buf = vec.Vec::<u8>.new();
+
+    for k in 0..import_fns.len() {
+        let f = import_fns.as_slice()[k] as usize;
+        final_def_sigs.push(import_wrap_sig.as_slice()[k]);
+        body_buf.clear();
+        emit_import_wrapper(m, import_wasm_idx.as_slice()[f], m.fn_params.row(f), m.fn_ret.as_slice()[f], &mut body_buf);
+        bodies.push_row(body_buf.as_slice());
+    }
+
+    let trap_wasm = if trap_fn != NONE then func_idx.as_slice()[trap_fn as usize] else NONE;
+    let cpu_init_wasm = if cpu_init_fn != NONE then func_idx.as_slice()[cpu_init_fn as usize] else NONE;
+    let env = isel.ModEnv.{
+        m: m,
+        l: &l,
+        func_idx: func_idx.as_slice(),
+        table_idx: table_idx.as_slice(),
+        thunk_table_idx: thunk_table_idx.as_slice(),
+        str_addr: str_addr.as_slice(),
+        static_addr: static_addr.as_slice(),
+        site_table_addr: site_table_addr,
+        heap_base: heap_base,
+        trap_func: trap_wasm,
+        cpu_init_func: cpu_init_wasm,
+        fmod32_func: fmod32_func,
+        fmod64_func: fmod64_func,
+        stack_guard: opts.stack_guard,
+    };
+
+    for k in 0..defined_fns.len() {
+        let f = defined_fns.as_slice()[k] as usize;
+        final_def_sigs.push(def_sigs.as_slice()[k]);
+        body_buf.clear();
+        match cfg.emit_func(&env, &mut sigs, f, &mut body_buf) {
+            Result.Ok(()) => {}
+            Result.Err(e) => {
+                let mut msg = vec.Vec::<u8>.new();
+                bytes.push_str(&mut msg, "fn ");
+                bytes.push_path(&mut msg, m.fn_path.row(f));
+                bytes.push_str(&mut msg, ": ");
+                msg.extend_from_slice(e.as_slice());
+                return Result.Err(msg);
+            }
+        }
+        bodies.push_row(body_buf.as_slice());
+    }
+
+    for k in 0..export_fns.len() {
+        let f = export_fns.as_slice()[k] as usize;
+        final_def_sigs.push(export_tramp_sigs.as_slice()[k]);
+        body_buf.clear();
+        emit_export_trampoline(m, func_idx.as_slice()[f], m.fn_params.row(f), m.fn_ret.as_slice()[f], &mut body_buf);
+        bodies.push_row(body_buf.as_slice());
+    }
+
+    for k in 0..thunk_fns.len() {
+        let f = thunk_fns.as_slice()[k] as usize;
+        final_def_sigs.push(thunk_sigs.as_slice()[k]);
+        body_buf.clear();
+        emit_indirect_thunk(m, &l, func_idx.as_slice()[f], m.fn_params.row(f), m.fn_ret.as_slice()[f], &mut body_buf);
+        bodies.push_row(body_buf.as_slice());
+    }
+
+    if need_fmod32 {
+        final_def_sigs.push(fmod32_sig);
+        body_buf.clear();
+        emit_fmod_body(false, &mut body_buf);
+        bodies.push_row(body_buf.as_slice());
+    }
+    if need_fmod64 {
+        final_def_sigs.push(fmod64_sig);
+        body_buf.clear();
+        emit_fmod_body(true, &mut body_buf);
+        bodies.push_row(body_buf.as_slice());
+    }
+
+    if has_start {
+        final_def_sigs.push(start_sig);
+        body_buf.clear();
+        emit_start_body(m, &l, &env, entry_wasm_fn, m.main, &mut body_buf);
+        bodies.push_row(body_buf.as_slice());
+    }
+
+    // Assemble the binary `.wasm` module in spec section order.
+    leb.push_header(out);
+
+    let mut sec = vec.Vec::<u8>.new();
+    // 1. Type section
+    sigs.encode_payload(&mut sec);
+    leb.push_section(out, leb.SEC_TYPE, sec.as_slice());
+
+    // 2. Import section
+    if import_fns.len() > 0 {
+        sec.clear();
+        leb.push_u32(&mut sec, import_fns.len() as% u32);
+        for k in 0..import_fns.len() {
+            let f = import_fns.as_slice()[k] as usize;
+            leb.push_name_str(&mut sec, "env");
+            leb.push_name(&mut sec, m.fn_sym.row(f));
+            sec.push(0x00);
+            leb.push_u32(&mut sec, import_sigs.as_slice()[k]);
+        }
+        leb.push_section(out, leb.SEC_IMPORT, sec.as_slice());
+    }
+
+    // 3. Function section
+    if final_def_sigs.len() > 0 {
+        sec.clear();
+        leb.push_u32(&mut sec, final_def_sigs.len() as% u32);
+        for k in 0..final_def_sigs.len() {
+            leb.push_u32(&mut sec, final_def_sigs.as_slice()[k]);
+        }
+        leb.push_section(out, leb.SEC_FUNCTION, sec.as_slice());
+    }
+
+    // 4. Table section
+    if table_elems.len() > 0 || any_call_indirect {
+        let tlen = 1 + (table_elems.len() as% u32);
+        sec.clear();
+        leb.push_u32(&mut sec, 1);
+        sec.push(abi.VT_FUNCREF);
+        sec.push(0x01);
+        leb.push_u32(&mut sec, tlen);
+        leb.push_u32(&mut sec, tlen);
+        leb.push_section(out, leb.SEC_TABLE, sec.as_slice());
+    }
+
+    // 5. Memory section
+    sec.clear();
+    leb.push_u32(&mut sec, 1);
+    sec.push(0x01);
+    leb.push_u32(&mut sec, init_pages);
+    leb.push_u32(&mut sec, if opts.max_pages >= init_pages then opts.max_pages else init_pages);
+    leb.push_section(out, leb.SEC_MEMORY, sec.as_slice());
+
+    // 6. Global section: mutable `i32` $__stack_pointer initialized to `opts.stack_top`.
+    sec.clear();
+    leb.push_u32(&mut sec, 1);
+    sec.push(abi.VT_I32);
+    sec.push(0x01);
+    sec.push(isel.OP_I32_CONST);
+    leb.push_i32(&mut sec, opts.stack_top as% i32);
+    sec.push(isel.OP_END);
+    leb.push_section(out, leb.SEC_GLOBAL, sec.as_slice());
+
+    // 7. Export section
+    sec.clear();
+    leb.push_u32(&mut sec, export_names.rows() as% u32);
+    for k in 0..export_names.rows() {
+        leb.push_name(&mut sec, export_names.row(k));
+        sec.push(export_kinds.as_slice()[k]);
+        leb.push_u32(&mut sec, export_idxs.as_slice()[k]);
+    }
+    leb.push_section(out, leb.SEC_EXPORT, sec.as_slice());
+
+    // 9. Element section
+    if table_elems.len() > 0 {
+        sec.clear();
+        leb.push_u32(&mut sec, 1);
+        leb.push_u32(&mut sec, 0);
+        sec.push(isel.OP_I32_CONST);
+        leb.push_i32(&mut sec, 1);
+        sec.push(isel.OP_END);
+        leb.push_u32(&mut sec, table_elems.len() as% u32);
+        for k in 0..table_elems.len() {
+            leb.push_u32(&mut sec, table_elems.as_slice()[k]);
+        }
+        leb.push_section(out, leb.SEC_ELEMENT, sec.as_slice());
+    }
+
+    // 12. DataCount section (must precede Code section when Data segments exist).
+    if data.len() > 0 {
+        sec.clear();
+        leb.push_u32(&mut sec, 1);
+        leb.push_section(out, leb.SEC_DATACOUNT, sec.as_slice());
+    }
+
+    // 10. Code section
+    if bodies.rows() > 0 {
+        sec.clear();
+        leb.push_u32(&mut sec, bodies.rows() as% u32);
+        for k in 0..bodies.rows() {
+            let row = bodies.row(k);
+            leb.push_u32(&mut sec, row.len() as% u32);
+            sec.extend_from_slice(row);
+        }
+        leb.push_section(out, leb.SEC_CODE, sec.as_slice());
+    }
+
+    // 11. Data section
+    if data.len() > 0 {
+        sec.clear();
+        leb.push_u32(&mut sec, 1);
+        leb.push_u32(&mut sec, 0);
+        sec.push(isel.OP_I32_CONST);
+        leb.push_i32(&mut sec, data_base as% i32);
+        sec.push(isel.OP_END);
+        leb.push_u32(&mut sec, data.len() as% u32);
+        sec.extend_from_slice(data.as_slice());
+        leb.push_section(out, leb.SEC_DATA, sec.as_slice());
+    }
+
+    return Result.Ok(());
+}
+
+// Emits the site table into `data` (8-byte aligned) and returns its linear memory address.
+fn build_site_table(m: &model.Module, full: bool, data_base: u32, data: &mut vec.Vec<u8>) -> u32 {
+    if !full || m.site_line.len() == 0 {
+        align_data(data, 8);
+        let addr = data_base + (data.len() as% u32);
+        leb.push_le64(data, 0);
+        return addr;
+    }
+    let n = m.site_line.len();
+    let mut ids = vec.Vec::<u32>.with_capacity(n);
+    for r in 0..n {
+        ids.push(r as% u32);
+    }
+    let first_file = link.first_equal(&m.site_file, ids.as_slice());
+    let first_fn = link.first_equal(&m.site_fn, ids.as_slice());
+    let mut file_addrs = vec.Vec::<u64>.with_capacity(n);
+    let mut file_lens = vec.Vec::<u32>.with_capacity(n);
+    for r in 0..n {
+        let j = first_file.as_slice()[r] as usize;
+        if j == r {
+            let p = m.site_file.row(r);
+            let addr = (data_base + (data.len() as% u32)) as u64;
+            if p.len() > 0 { data.extend_from_slice(p); } else { data.push(0); }
+            file_addrs.push(addr);
+            file_lens.push(p.len() as% u32);
+        } else {
+            file_addrs.push(file_addrs.as_slice()[j]);
+            file_lens.push(file_lens.as_slice()[j]);
+        }
+    }
+    let mut fn_addrs = vec.Vec::<u64>.with_capacity(n);
+    let mut fn_lens = vec.Vec::<u32>.with_capacity(n);
+    for r in 0..n {
+        let p = m.site_fn.row(r);
+        if p.len() == 0 {
+            fn_addrs.push(0);
+            fn_lens.push(0);
+        } else {
+            let j = first_fn.as_slice()[r] as usize;
+            if j == r {
+                let addr = (data_base + (data.len() as% u32)) as u64;
+                data.extend_from_slice(p);
+                fn_addrs.push(addr);
+                fn_lens.push(p.len() as% u32);
+            } else {
+                fn_addrs.push(fn_addrs.as_slice()[j]);
+                fn_lens.push(fn_lens.as_slice()[j]);
+            }
+        }
+    }
+    align_data(data, 8);
+    let table_addr = data_base + (data.len() as% u32);
+    leb.push_le64(data, n as u64);
+    for r in 0..n {
+        leb.push_le64(data, file_addrs.as_slice()[r]);
+        leb.push_le32(data, file_lens.as_slice()[r]);
+        leb.push_le32(data, m.site_line.as_slice()[r]);
+        leb.push_le64(data, fn_addrs.as_slice()[r]);
+        leb.push_le32(data, fn_lens.as_slice()[r]);
+        leb.push_le32(data, m.site_col.as_slice()[r]);
+    }
+    return table_addr;
+}
+
+// Emits an export trampoline (`wasm32` C ABI -> Option B internal function).
+fn emit_export_trampoline(m: &model.Module, target: u32, params: &[u32], ret: u32, out: &mut vec.Vec<u8>) {
+    leb.push_u32(out, 0);
+    let mut pidx: u32 = 0;
+    for k in 0..params.len() {
+        let (pc, _) = abi.ext_c_class(m, params[k]);
+        if pc == abi.EXT_NONE { continue; }
+        out.push(isel.OP_LOCAL_GET);
+        leb.push_u32(out, pidx);
+        if pc == abi.EXT_PTR {
+            out.push(isel.OP_I64_EXTEND_I32_U);
+        } else if pc == abi.EXT_I32 {
+            let tag = m.types.tag_of(params[k]);
+            if tag == types.TK_BOOL {
+                out.push(isel.OP_I32_CONST);
+                leb.push_i32(out, 0);
+                out.push(isel.OP_I32_NE);
+            } else if tag == types.TK_INT {
+                let w = m.types.b_of(params[k]);
+                let signed = m.types.a_of(params[k]) == 1;
+                if w == types.W_8 {
+                    if signed {
+                        out.push(isel.OP_I32_EXTEND8_S);
+                    } else {
+                        out.push(isel.OP_I32_CONST);
+                        leb.push_i32(out, 0xff);
+                        out.push(isel.OP_I32_AND);
+                    }
+                } else if w == types.W_16 {
+                    if signed {
+                        out.push(isel.OP_I32_EXTEND16_S);
+                    } else {
+                        out.push(isel.OP_I32_CONST);
+                        leb.push_i32(out, 0xffff);
+                        out.push(isel.OP_I32_AND);
+                    }
+                }
+            }
+        }
+        pidx = pidx + 1;
+    }
+    out.push(isel.OP_CALL);
+    leb.push_u32(out, target);
+    let (rc, _) = abi.ext_c_class(m, ret);
+    if rc == abi.EXT_PTR {
+        out.push(isel.OP_I32_WRAP_I64);
+    }
+    out.push(isel.OP_END);
+}
+
+// Emits an internal wrapper around an imported `extern "C"` function (Option B -> C ABI).
+fn emit_import_wrapper(m: &model.Module, import_idx: u32, params: &[u32], ret: u32, out: &mut vec.Vec<u8>) {
+    leb.push_u32(out, 0);
+    let mut pidx: u32 = 0;
+    for k in 0..params.len() {
+        let (pc, _) = abi.ext_c_class(m, params[k]);
+        if pc == abi.EXT_NONE { continue; }
+        out.push(isel.OP_LOCAL_GET);
+        leb.push_u32(out, pidx);
+        if pc == abi.EXT_PTR {
+            out.push(isel.OP_I32_WRAP_I64);
+        }
+        pidx = pidx + 1;
+    }
+    out.push(isel.OP_CALL);
+    leb.push_u32(out, import_idx);
+    let (rc, _) = abi.ext_c_class(m, ret);
+    if rc == abi.EXT_PTR {
+        out.push(isel.OP_I64_EXTEND_I32_U);
+    } else if rc == abi.EXT_I32 {
+        let tag = m.types.tag_of(ret);
+        if tag == types.TK_BOOL {
+            out.push(isel.OP_I32_CONST);
+            leb.push_i32(out, 0);
+            out.push(isel.OP_I32_NE);
+        } else if tag == types.TK_INT {
+            let w = m.types.b_of(ret);
+            let signed = m.types.a_of(ret) == 1;
+            if w == types.W_8 {
+                if signed {
+                    out.push(isel.OP_I32_EXTEND8_S);
+                } else {
+                    out.push(isel.OP_I32_CONST);
+                    leb.push_i32(out, 0xff);
+                    out.push(isel.OP_I32_AND);
+                }
+            } else if w == types.W_16 {
+                if signed {
+                    out.push(isel.OP_I32_EXTEND16_S);
+                } else {
+                    out.push(isel.OP_I32_CONST);
+                    leb.push_i32(out, 0xffff);
+                    out.push(isel.OP_I32_AND);
+                }
+            }
+        }
+    }
+    out.push(isel.OP_END);
+}
+
+// Emits an indirect-call thunk adding a trailing ignored `env: i64` parameter.
+fn emit_indirect_thunk(m: &model.Module, l: &layout.Layouts, target: u32, params: &[u32], ret: u32, out: &mut vec.Vec<u8>) {
+    leb.push_u32(out, 0);
+    let rr = abi.repr_of(m, l, ret);
+    let mut n: u32 = if rr.kind == abi.RK_FAT || rr.kind == abi.RK_MEM then 1 else 0;
+    for k in 0..params.len() {
+        let pr = abi.repr_of(m, l, params[k]);
+        if pr.kind == abi.RK_ZERO { continue; }
+        n = n + (if pr.kind == abi.RK_FAT then 2u32 else 1u32);
+    }
+    for j in 0..n {
+        out.push(isel.OP_LOCAL_GET);
+        leb.push_u32(out, j);
+    }
+    out.push(isel.OP_CALL);
+    leb.push_u32(out, target);
+    out.push(isel.OP_END);
+}
+
+fn emit_fmod_body(is64: bool, out: &mut vec.Vec<u8>) {
+    leb.push_u32(out, 0);
+    out.push(isel.OP_LOCAL_GET);
+    leb.push_u32(out, 0);
+    out.push(isel.OP_LOCAL_GET);
+    leb.push_u32(out, 0);
+    out.push(isel.OP_LOCAL_GET);
+    leb.push_u32(out, 1);
+    out.push(if is64 then isel.OP_F64_DIV else isel.OP_F32_DIV);
+    out.push(if is64 then isel.OP_F64_TRUNC else isel.OP_F32_TRUNC);
+    out.push(isel.OP_LOCAL_GET);
+    leb.push_u32(out, 1);
+    out.push(if is64 then isel.OP_F64_MUL else isel.OP_F32_MUL);
+    out.push(if is64 then isel.OP_F64_SUB else isel.OP_F32_SUB);
+    out.push(isel.OP_END);
+}
+
+fn emit_start_body(m: &model.Module, l: &layout.Layouts, env: &isel.ModEnv, entry_wasm_fn: u32, main_fn: u32, out: &mut vec.Vec<u8>) {
+    leb.push_u32(out, 0);
+    if entry_wasm_fn != NONE {
+        let ew = env.func_idx[entry_wasm_fn as usize];
+        out.push(isel.OP_CALL);
+        leb.push_u32(out, ew);
+        let er = abi.repr_of(m, l, m.fn_ret.as_slice()[entry_wasm_fn as usize]);
+        if er.kind != abi.RK_ZERO && er.kind != abi.RK_FAT && er.kind != abi.RK_MEM {
+            out.push(isel.OP_DROP);
+        }
+        if m.types.tag_of(m.fn_ret.as_slice()[entry_wasm_fn as usize]) == types.TK_NEVER {
+            out.push(isel.OP_UNREACHABLE);
+            out.push(isel.OP_END);
+            return;
+        }
+    }
+    if main_fn != NONE && (main_fn as usize) < m.fns() {
+        let mf = env.func_idx[main_fn as usize];
+        let mr = abi.repr_of(m, l, m.fn_ret.as_slice()[main_fn as usize]);
+        if mr.kind == abi.RK_FAT || mr.kind == abi.RK_MEM {
+            // Allocate temporary sret buffer on the shadow stack.
+            let sz = align_up_u32(mr.size, 16);
+            out.push(isel.OP_GLOBAL_GET);
+            leb.push_u32(out, 0);
+            out.push(isel.OP_I32_CONST);
+            leb.push_i32(out, sz as% i32);
+            out.push(isel.OP_I32_SUB);
+            out.push(isel.OP_GLOBAL_SET);
+            leb.push_u32(out, 0);
+            out.push(isel.OP_GLOBAL_GET);
+            leb.push_u32(out, 0);
+            out.push(isel.OP_I64_EXTEND_I32_U);
+            out.push(isel.OP_CALL);
+            leb.push_u32(out, mf);
+            out.push(isel.OP_GLOBAL_GET);
+            leb.push_u32(out, 0);
+            out.push(isel.OP_I32_CONST);
+            leb.push_i32(out, sz as% i32);
+            out.push(isel.OP_I32_ADD);
+            out.push(isel.OP_GLOBAL_SET);
+            leb.push_u32(out, 0);
+        } else {
+            out.push(isel.OP_CALL);
+            leb.push_u32(out, mf);
+            if mr.kind != abi.RK_ZERO {
+                out.push(isel.OP_DROP);
+            }
+        }
+    }
+    out.push(isel.OP_END);
+}

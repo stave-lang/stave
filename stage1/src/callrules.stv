@@ -43,6 +43,7 @@ import tc_rows;
 import unsafety;
 import ir.bytes;
 import ir.generated.intrinsic_table;
+import ir.intrinsics;
 import ir.types;
 import ir.wremove;
 import prims.search;
@@ -92,13 +93,11 @@ impl Found {
     }
 }
 
-// The `intrinsic_table.ARCH_*` of target name `name` (255 when unknown).
+// The `intrinsic_table.ARCH_*` or `intrinsics.ARCH_WASM` of target name `name` (255 when unknown).
 pub fn target_arch(name: &[u8]) -> u8 {
     let r = if name.eq(mem.str_bytes("x86_64-linux")) then 0u32 else bytes.target_row(name);
-    if r <= 2 { return intrinsic_table.ARCH_X86; }
-    if r <= 5 { return intrinsic_table.ARCH_A64; }
-    if r == 6 { return intrinsic_table.ARCH_PTX; }
-    return 255;
+    if r == NONE { return 255; }
+    return intrinsics.target_arch(r);
 }
 
 // E0704, E0909, E0106, and the refused fn values (E0807) over every checked body (`target_arch`:
@@ -154,7 +153,7 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &d
         d.arg("callee", buf.as_slice());
         buf.clear();
         if rule == R_ARCH {
-            let f = if bits == intrinsic_table.ARCH_X86 as u64 then "x86_64" else if bits == intrinsic_table.ARCH_A64 as u64 then "aarch64" else if bits == intrinsic_table.ARCH_BOTH as u64 then "cpu" else "ptx";
+            let f = if bits == intrinsic_table.ARCH_X86 as u64 then "x86_64" else if bits == intrinsic_table.ARCH_A64 as u64 then "aarch64" else if bits == intrinsic_table.ARCH_BOTH as u64 then "cpu" else if bits == intrinsics.ARCH_WASM as u64 then "wasm32" else "ptx";
             buf.extend_from_slice(mem.str_bytes(f));
         } else {
             need_names(&mut buf, nm, tree, ds, c, bits);
@@ -240,14 +239,15 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
             let mut arch: u8 = 0;
             let mut arch_ok = true;
             if k == tc_facts.T_FN && sg.sflags.as_slice()[c as usize] & sigs.SF_ABI_INTRINSIC != 0 {
-                let r = lw_callx.find_intrinsic(nm.tab.text(ds.name.as_slice()[c as usize] as usize));
+                let iname = nm.tab.text(ds.name.as_slice()[c as usize] as usize);
+                let r = lw_callx.find_intrinsic(iname);
                 if r == NONE {
                     // unknown intrinsic (E0805): not decided here
                     unk = true;
                     continue;
                 }
-                arch = intrinsic_table.INTR_ARCH[r as usize];
-                arch_ok = arch == target_arch || (arch == intrinsic_table.ARCH_BOTH && (target_arch == intrinsic_table.ARCH_X86 || target_arch == intrinsic_table.ARCH_A64));
+                arch = intrinsics.arch_of(r);
+                arch_ok = intrinsics.built_for(arch, iname, target_arch);
             }
             let private = private_owner(ds, c, ds.module.as_slice()[b.d as usize]);
             if missing == 0 && arch_ok && !is_drop && private == NONE { continue; }

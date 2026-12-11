@@ -173,6 +173,8 @@ pub fn wide_part(tab: &types.Table, t0: u32, max: u32) -> (u32, u32) {
 // none), and per report made there that fn and the report's first token (`at_fn`, `at_tok`).
 struct Gate {
     x86: bool,
+    has_target: bool,
+    target: u32,
     base: u64,
     max: u32,
     seen: umap.Map,
@@ -307,7 +309,16 @@ fn node_toks(tree: &ast.Ast, g: usize) -> (u32, u32) {
 // closed baseline features `base`. A report inside a fn's body or contract clauses (where the body
 // checker visits) is the checker's, as in stage0: that body gets the error flag.
 pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, base: u64) {
-    let mut g = Gate.{ x86: x86, base: base, max: mono.max_vector_bits(base), seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new(), fd: NONE, at_fn: vec.Vec::<u32>.new(), at_tok: vec.Vec::<u32>.new() };
+    check_in(d, sg, tc, ds, nm, lx, set, t, cut, tree, x86, 0, false, base);
+}
+
+// Gates pass for target row `target` (`ir.bytes.TARGETS`).
+pub fn check_for(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, target: u32, base: u64) {
+    check_in(d, sg, tc, ds, nm, lx, set, t, cut, tree, x86, target, true, base);
+}
+
+fn check_in(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typeck>, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, x86: bool, target: u32, has_target: bool, base: u64) {
+    let mut g = Gate.{ x86: x86, has_target: has_target, target: target, base: base, max: mono.max_vector_bits(base), seen: umap.Map.new(), lw: sigs.Lw.new(), buf: vec.Vec::<u8>.new(), num: vec.Vec::<u8>.new(), fd: NONE, at_fn: vec.Vec::<u32>.new(), at_tok: vec.Vec::<u32>.new() };
     written(d, &mut g, sg, tc, ds, nm, lx, set, t, cut, tree);
     match tc {
         Option.Some(c) => {
@@ -318,12 +329,16 @@ pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, tc: &mut Option<tc_rows.Typ
     }
 }
 
+fn gate_is_body(g: &Gate, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x: usize) -> bool {
+    return if g.has_target then typeck.is_body_for(sg, ds, tree, x, g.target) else typeck.is_body(sg, ds, tree, x, g.x86);
+}
+
 // The error flag on each fn whose body or contract clauses hold a report of g.
-fn mark_bodies(g: &Gate, c: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x86: bool) {
+fn mark_bodies(g: &Gate, c: &mut tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, _x86: bool) {
     for i in 0..g.at_fn.len() {
         let x = g.at_fn.as_slice()[i] as usize;
         let k = ds.kind.as_slice()[x];
-        if (k != decls.DK_FN && k != decls.DK_METHOD) || !typeck.is_body(sg, ds, tree, x, x86) { continue; }
+        if (k != decls.DK_FN && k != decls.DK_METHOD) || !gate_is_body(g, sg, ds, tree, x) { continue; }
         if body_marks.in_body(tree, ds, x, g.at_tok.as_slice()[i]) {
             let o = c.fx.body.as_slice()[x];
             c.fx.body.as_mut_slice()[x] = o | tc_facts.B_ERROR | tc_facts.B_RULE_ERR;
@@ -467,7 +482,8 @@ fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, tc: &Option<tc_
             if x != NONE {
                 let xk = ds.kind.as_slice()[x as usize];
                 if xk == decls.DK_CONST || xk == decls.DK_STATIC {
-                    global_decl(&mut w, sg, ds, tree, base, r, x, g.x86);
+                    let checked = gate_is_body(g, sg, ds, tree, x as usize);
+                    global_decl_with(&mut w, tree, base, r, checked);
                 } else {
                     fn_decl(d, g, &mut w, sg, ds, nm, lx, set, t, cut, tree, &rejected, it, base, r, x);
                 }
@@ -497,8 +513,7 @@ fn written(d: &mut diag.Diags, g: &mut Gate, sg: &mut sigs.Sigs, tc: &Option<tc_
 }
 
 // Const or static x at row r: its type gated; its initializer, a body the checker visits.
-fn global_decl(w: &mut Walk, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, base: usize, r: usize, x: u32, x86: bool) {
-    let checked = typeck.is_body(sg, ds, tree, x as usize, x86);
+fn global_decl_with(w: &mut Walk, tree: &ast.Ast, base: usize, r: usize, checked: bool) {
     let ks = tree.kids.row(r);
     for j in 0..ks.len() {
         let c = base + ks[j] as usize;
@@ -584,11 +599,12 @@ fn called_with(sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, tree: &ast.Ast,
 fn fn_decl(d: &mut diag.Diags, g: &mut Gate, w: &mut Walk, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, rejected: &umap.Map, it: u32, base: usize, r: usize, x: u32) {
     let nd = consteval.child(tree, base, r, K_NEEDS);
     let feats = sg.feats.as_slice()[x as usize];
-    if nd != NONE && rejected.get(search.pair(it, tree.tok.as_slice()[nd as usize])) == NONE && sigs.built_on(feats, g.x86) {
+    let on_target = if g.has_target then sigs.built_on_target(feats, g.target) else sigs.built_on(feats, g.x86);
+    if nd != NONE && rejected.get(search.pair(it, tree.tok.as_slice()[nd as usize])) == NONE && on_target {
         signature(d, g, sg, ds, nm, lx, set, t, tree, base, r, x, feats);
     }
     let sig = if nd == NONE then M_GATED else M_SIG_NEEDS;
-    let checked = typeck.is_body(sg, ds, tree, x as usize, g.x86);
+    let checked = gate_is_body(g, sg, ds, tree, x as usize);
     let body = if feats == 0 then M_GATED else M_BODY_FEATS;
     let ks = tree.kids.row(r);
     for j in 0..ks.len() {

@@ -1,0 +1,229 @@
+// WebAssembly ABI, value representation (Option B: 64-bit internal pointers/usize, 32-bit
+// external C pointers), signature mapping, and Type section deduplication.
+import leb;
+import be.layout;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import prims.ragged;
+import std.vec;
+
+// WebAssembly binary type codes.
+pub const VT_I32: u8 = 0x7f;
+pub const VT_I64: u8 = 0x7e;
+pub const VT_F32: u8 = 0x7d;
+pub const VT_F64: u8 = 0x7c;
+pub const VT_V128: u8 = 0x7b;
+pub const VT_FUNCREF: u8 = 0x70;
+pub const VT_VOID: u8 = 0x40;
+
+// Internal value representation kinds.
+pub const RK_ZERO: u8 = 0;
+pub const RK_I32: u8 = 1;
+pub const RK_I64: u8 = 2;
+pub const RK_F32: u8 = 3;
+pub const RK_F64: u8 = 4;
+pub const RK_FAT: u8 = 5;
+pub const RK_MEM: u8 = 6;
+pub const RK_BAD: u8 = 7;
+
+// Maximum aggregate size supported by value on the shadow stack.
+pub const MAX_VALUE_SIZE: u64 = 0x1000_0000;
+
+pub struct ValRepr {
+    pub kind: u8,
+    pub vt: u8,
+    pub size: u32,
+    pub al: u32,
+}
+
+impl Copy for ValRepr {}
+
+// Computes the internal WebAssembly representation of IR type `t`.
+pub fn repr_of(m: &model.Module, l: &layout.Layouts, t: u32) -> ValRepr {
+    if t == model.NONE || (t as usize) >= m.types.len() {
+        return ValRepr.{ kind: RK_ZERO, vt: VT_VOID, size: 0, al: 1 };
+    }
+    let tag = m.types.tag_of(t);
+    if tag == types.TK_NEVER {
+        return ValRepr.{ kind: RK_ZERO, vt: VT_VOID, size: 0, al: 1 };
+    }
+    if tag == types.TK_INT {
+        let w = m.types.b_of(t);
+        if w == types.W_64 || w == types.W_SIZE {
+            return ValRepr.{ kind: RK_I64, vt: VT_I64, size: 8, al: 8 };
+        }
+        let sz: u32 = if w == types.W_8 then 1 else if w == types.W_16 then 2 else 4;
+        return ValRepr.{ kind: RK_I32, vt: VT_I32, size: sz, al: sz };
+    }
+    if tag == types.TK_BOOL {
+        return ValRepr.{ kind: RK_I32, vt: VT_I32, size: 1, al: 1 };
+    }
+    if tag == types.TK_CHAR {
+        return ValRepr.{ kind: RK_I32, vt: VT_I32, size: 4, al: 4 };
+    }
+    if tag == types.TK_FLOAT {
+        let f = m.types.a_of(t);
+        if f == vtypes.F32 { return ValRepr.{ kind: RK_F32, vt: VT_F32, size: 4, al: 4 }; }
+        if f == vtypes.F64 { return ValRepr.{ kind: RK_F64, vt: VT_F64, size: 8, al: 8 }; }
+        return ValRepr.{ kind: RK_BAD, vt: VT_VOID, size: 0, al: 1 };
+    }
+    if tag == types.TK_REF || tag == types.TK_PTR {
+        if vtypes.is_unsized_pointee(m, m.types.b_of(t)) {
+            return ValRepr.{ kind: RK_FAT, vt: VT_I64, size: 16, al: 8 };
+        }
+        return ValRepr.{ kind: RK_I64, vt: VT_I64, size: 8, al: 8 };
+    }
+    if tag == types.TK_FN {
+        return ValRepr.{ kind: RK_FAT, vt: VT_I64, size: 16, al: 8 };
+    }
+    if l.err(t) != layout.E_OK {
+        return ValRepr.{ kind: RK_BAD, vt: VT_VOID, size: 0, al: 1 };
+    }
+    let sz = l.size(t);
+    let al = l.alignment(t);
+    if sz == 0 {
+        return ValRepr.{ kind: RK_ZERO, vt: VT_VOID, size: 0, al: 1 };
+    }
+    if sz > MAX_VALUE_SIZE {
+        return ValRepr.{ kind: RK_BAD, vt: VT_VOID, size: 0, al: 1 };
+    }
+    let eff_al: u32 = if al > 1 then al as% u32 else 1;
+    return ValRepr.{ kind: RK_MEM, vt: VT_I64, size: sz as% u32, al: eff_al };
+}
+
+// External C-ABI classification of type `t` on wasm32.
+pub const EXT_NONE: u8 = 0;
+pub const EXT_I32: u8 = 1;
+pub const EXT_I64: u8 = 2;
+pub const EXT_PTR: u8 = 3;
+pub const EXT_F32: u8 = 4;
+pub const EXT_F64: u8 = 5;
+pub const EXT_BAD: u8 = 6;
+
+pub fn ext_c_class(m: &model.Module, t: u32) -> (u8, u8) {
+    if t == model.NONE || (t as usize) >= m.types.len() {
+        return (EXT_NONE, VT_VOID);
+    }
+    let tag = m.types.tag_of(t);
+    if tag == types.TK_NEVER { return (EXT_NONE, VT_VOID); }
+    if tag == types.TK_TUPLE && m.types.x(t).len() == 0 { return (EXT_NONE, VT_VOID); }
+    if tag == types.TK_INT {
+        let w = m.types.b_of(t);
+        if w == types.W_64 || w == types.W_SIZE { return (EXT_I64, VT_I64); }
+        return (EXT_I32, VT_I32);
+    }
+    if tag == types.TK_BOOL || tag == types.TK_CHAR { return (EXT_I32, VT_I32); }
+    if tag == types.TK_FLOAT {
+        let f = m.types.a_of(t);
+        if f == vtypes.F32 { return (EXT_F32, VT_F32); }
+        if f == vtypes.F64 { return (EXT_F64, VT_F64); }
+        return (EXT_BAD, VT_VOID);
+    }
+    if tag == types.TK_PTR || tag == types.TK_REF {
+        if vtypes.is_unsized_pointee(m, m.types.b_of(t)) { return (EXT_BAD, VT_VOID); }
+        return (EXT_PTR, VT_I32);
+    }
+    return (EXT_BAD, VT_VOID);
+}
+
+// Canonical WebAssembly signature built from an IR signature.
+pub struct WasmSig {
+    pub params: vec.Vec<u8>,
+    pub results: vec.Vec<u8>,
+    pub has_sret: bool,
+}
+
+// Builds the internal Option B WebAssembly signature for `(params) -> ret`.
+// Non-scalar returns (fat pointers, fn values, aggregates) use a hidden `sret` `i64` param 0.
+pub fn internal_sig(m: &model.Module, l: &layout.Layouts, params: &[u32], ret: u32, with_env: bool) -> Option<WasmSig> {
+    let mut ps = vec.Vec::<u8>.new();
+    let mut rs = vec.Vec::<u8>.new();
+    let rr = repr_of(m, l, ret);
+    if rr.kind == RK_BAD { return Option.None; }
+    let has_sret = rr.kind == RK_FAT || rr.kind == RK_MEM;
+    if has_sret {
+        ps.push(VT_I64);
+    } else if rr.kind != RK_ZERO {
+        rs.push(rr.vt);
+    }
+    for k in 0..params.len() {
+        let pr = repr_of(m, l, params[k]);
+        if pr.kind == RK_BAD { return Option.None; }
+        if pr.kind == RK_ZERO { continue; }
+        if pr.kind == RK_FAT {
+            ps.push(VT_I64);
+            ps.push(VT_I64);
+        } else {
+            ps.push(pr.vt);
+        }
+    }
+    if with_env { ps.push(VT_I64); }
+    return Option.Some(WasmSig.{ params: ps, results: rs, has_sret: has_sret });
+}
+
+// Builds the external `wasm32` C-ABI WebAssembly signature for `extern "C"` imports/exports.
+pub fn ext_c_sig(m: &model.Module, params: &[u32], ret: u32) -> Option<WasmSig> {
+    let mut ps = vec.Vec::<u8>.new();
+    let mut rs = vec.Vec::<u8>.new();
+    let (rc, rvt) = ext_c_class(m, ret);
+    if rc == EXT_BAD { return Option.None; }
+    if rc != EXT_NONE { rs.push(rvt); }
+    for k in 0..params.len() {
+        let (pc, pvt) = ext_c_class(m, params[k]);
+        if pc == EXT_BAD { return Option.None; }
+        if pc != EXT_NONE { ps.push(pvt); }
+    }
+    return Option.Some(WasmSig.{ params: ps, results: rs, has_sret: false });
+}
+
+// Deduplicated table of WebAssembly function signatures for the Type section.
+pub struct SigTable {
+    params: ragged.Ragged<u8>,
+    results: ragged.Ragged<u8>,
+}
+
+impl SigTable {
+    pub fn new() -> SigTable {
+        return SigTable.{
+            params: ragged.Ragged::<u8>.new(),
+            results: ragged.Ragged::<u8>.new(),
+        };
+    }
+
+    pub fn len(&self) -> usize {
+        return self.params.rows();
+    }
+
+    // Interns `(ps, rs)` and returns its Type section index.
+    pub fn intern(&mut self, ps: &[u8], rs: &[u8]) -> u32 {
+        let n = self.params.rows();
+        for i in 0..n {
+            if self.params.row(i).eq(ps) && self.results.row(i).eq(rs) {
+                return i as% u32;
+            }
+        }
+        self.params.push_row(ps);
+        self.results.push_row(rs);
+        return n as% u32;
+    }
+
+    pub fn intern_sig(&mut self, sig: &WasmSig) -> u32 {
+        return self.intern(sig.params.as_slice(), sig.results.as_slice());
+    }
+
+    // Encodes the Type section payload (without section id / outer byte length).
+    pub fn encode_payload(&self, out: &mut vec.Vec<u8>) {
+        let n = self.params.rows();
+        leb.push_u32(out, n as% u32);
+        for i in 0..n {
+            out.push(0x60);
+            let ps = self.params.row(i);
+            leb.push_u32(out, ps.len() as% u32);
+            out.extend_from_slice(ps);
+            let rs = self.results.row(i);
+            leb.push_u32(out, rs.len() as% u32);
+            out.extend_from_slice(rs);
+        }
+    }
+}

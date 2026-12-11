@@ -91,11 +91,17 @@ pub fn target_of(t: &str) -> Option<files.Target> {
     let b = mem.str_bytes(t);
     let x86 = "x86_64-linux";
     let a64 = "aarch64-linux";
-    let name = if text.eq_str(b, "x86_64-linux") || text.eq_str(b, "x86_64-linux-v2") then "x86_64-linux-v2" else if text.eq_str(b, "x86_64-linux-v3") then "x86_64-linux-v3" else if text.eq_str(b, "x86_64-linux-v4") then "x86_64-linux-v4" else if text.eq_str(b, "aarch64-linux") then "aarch64-linux" else if text.eq_str(b, "aarch64-linux+sve") then "aarch64-linux+sve" else if text.eq_str(b, "aarch64-linux+sve2") then "aarch64-linux+sve2" else "";
+    let name = if text.eq_str(b, "x86_64-linux") || text.eq_str(b, "x86_64-linux-v2") then "x86_64-linux-v2" else if text.eq_str(b, "x86_64-linux-v3") then "x86_64-linux-v3" else if text.eq_str(b, "x86_64-linux-v4") then "x86_64-linux-v4" else if text.eq_str(b, "aarch64-linux") then "aarch64-linux" else if text.eq_str(b, "aarch64-linux+sve") then "aarch64-linux+sve" else if text.eq_str(b, "aarch64-linux+sve2") then "aarch64-linux+sve2" else if text.eq_str(b, "wasm32") then "wasm32" else if text.eq_str(b, "wasm32+simd128") then "wasm32+simd128" else "";
     let nb = mem.str_bytes(name);
     if nb.len() == 0 { return Option.None; }
-    let alias = if nb[0] == 120 then x86 else a64;
+    let alias = if nb[0] == 120 then x86 else if nb[0] == 119 then "wasm32" else a64;
     return Option.Some(files.Target.{ name: string.String.from_str(name), alias: string.String.from_str(alias) });
+}
+
+// Resolves the runtime package directory under `lib` for `target`.
+pub fn runtime_dir(lib: &str, target: &files.Target) -> string.String {
+    let name = if bytes.is_wasm_target(bytes.target_row(target.name.as_bytes())) then "runtime-wasm" else "runtime";
+    return paths.join(lib, name);
 }
 
 fn is_library_dir(d: &str) -> bool {
@@ -411,7 +417,54 @@ pub fn check_recursion_graph(
     x86: bool,
     refusal_line: &mut vec.Vec<u8>,
 ) {
-    let dp = inst_depth.check(sg, ds, fl, md, nm, toks, cut, tree, c, bk, x86);
+    check_recursion_graph_in(d, sg, ds, fl, md, nm, lx, set, toks, cut, tree, c, bk, sizes, aligns, x86, 0, false, refusal_line);
+}
+
+// `check_recursion_graph` for target row `target` (`ir.bytes.TARGETS`).
+pub fn check_recursion_graph_for(
+    d: &mut diag.Diags,
+    sg: &mut sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    toks: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    c: &mut tc_rows.Typeck,
+    bk: &mut bkinds.BKinds,
+    sizes: &[u64],
+    aligns: &[u64],
+    target: u32,
+    refusal_line: &mut vec.Vec<u8>,
+) {
+    check_recursion_graph_in(d, sg, ds, fl, md, nm, lx, set, toks, cut, tree, c, bk, sizes, aligns, target < 3, target, true, refusal_line);
+}
+
+fn check_recursion_graph_in(
+    d: &mut diag.Diags,
+    sg: &mut sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    toks: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    c: &mut tc_rows.Typeck,
+    bk: &mut bkinds.BKinds,
+    sizes: &[u64],
+    aligns: &[u64],
+    x86: bool,
+    target: u32,
+    has_target: bool,
+    refusal_line: &mut vec.Vec<u8>,
+) {
+    let dp = if has_target then inst_depth.check_for(sg, ds, fl, md, nm, toks, cut, tree, c, bk, target) else inst_depth.check(sg, ds, fl, md, nm, toks, cut, tree, c, bk, x86);
     if dp.fired() {
         if dp.answered() {
             inst_depth.report(d, &dp, ds, md, nm, lx, set, toks);
@@ -419,7 +472,7 @@ pub fn check_recursion_graph(
             fmt_cmd.push_refusal(refusal_line, "typeck", mem.str_bytes(inst_depth.REFUSAL));
         }
     }
-    let cg = if dp.fired() then callgraph.Graph.deep(ds.decls(), x86) else callgraph.build_all(sg, ds, fl, md, nm, toks, cut, tree, c, bk, sizes, aligns, x86);
+    let cg = if dp.fired() then (if has_target then callgraph.Graph.deep_for(ds.decls(), target) else callgraph.Graph.deep(ds.decls(), x86)) else (if has_target then callgraph.build_all_for(sg, ds, fl, md, nm, toks, cut, tree, c, bk, sizes, aligns, target) else callgraph.build_all(sg, ds, fl, md, nm, toks, cut, tree, c, bk, sizes, aligns, x86));
     if cg.capped && !dp.fired() {
         if dp.answered() && cg.cut_is_stage0s() {
             inst_depth.report_cut(d, &cg, ds, md, nm, lx, set, toks);
@@ -518,8 +571,8 @@ pub fn run() -> i32 {
         }
     }
     let std_dir = paths.join(lib.as_str(), "std");
-    let runtime_dir = paths.join(lib.as_str(), "runtime");
-    let fl = files.discover(root.as_str(), std_dir.as_str(), runtime_dir.as_str(), &target);
+    let rt_dir = runtime_dir(lib.as_str(), &target);
+    let fl = files.discover(root.as_str(), std_dir.as_str(), rt_dir.as_str(), &target);
     let set = source.read_all(&fl);
     let lx = lex.Lexer.new();
     let mut toks = lex.Tokens.new();
@@ -555,19 +608,20 @@ pub fn run() -> i32 {
         let k = kinds.build(&mut sg, &ds, &fl, &md, &nm, order.as_slice());
         diag_kinds.const_drops(&mut d, &sg, &ds, &nm, &lx, &set, &toks, &tree);
         let (sizes, aligns) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+        let target_row = bytes.target_row(target.name.as_bytes());
         let x86 = target.alias.as_bytes()[0] == 120;
         let base = sigs.baseline(target.name.as_bytes());
-        let mut c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
+        let mut c = typeck.build_for(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, target_row, base);
         let _ = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, &fl, &nm, &lx, &set, &toks, &cut, &tree, target.name.as_bytes());
         testgen.check_tests(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
         let st = stmts.build(&nm, &toks, &cut, &tree);
         let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, &c);
         let mut bk = bkinds.build(&mut c, &mut sg, &ds, &md, &tree);
-        let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, &c, &st, &cp, &bk, x86, &set);
+        let m = mb.build_src_for(&sg, &ds, &nm, &toks, &cut, &tree, &c, &st, &cp, &bk, target_row, &set);
         let msrc = diag_moved.Src.{ m: &m, tc: &c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
         let _ = diag_moved.moved_diags(&mut d, &msrc);
-        check_recursion_graph(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, &mut c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86, &mut refusal_line);
+        check_recursion_graph_for(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, &mut c, &mut bk, sizes.as_slice(), aligns.as_slice(), target_row, &mut refusal_line);
         tc = Option.Some(c);
     }
     if !over {

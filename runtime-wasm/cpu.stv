@@ -1,0 +1,94 @@
+// runtime.cpu: constant feature word for WebAssembly targets (`wasm32`, `wasm32+simd128`).
+
+extern "stave-intrinsic" {
+    fn cpu_baseline() -> u64;
+}
+
+static mut WORD: u64 = 0;
+
+pub const SSE42: u64 = 1 << 0;
+pub const AVX: u64 = 1 << 1;
+pub const AVX2: u64 = 1 << 2;
+pub const FMA: u64 = 1 << 3;
+pub const BMI2: u64 = 1 << 4;
+pub const F16C: u64 = 1 << 5;
+pub const AVX512F: u64 = 1 << 6;
+pub const AVX512BW: u64 = 1 << 7;
+pub const AVX512VL: u64 = 1 << 8;
+pub const AVX512DQ: u64 = 1 << 9;
+pub const AVX512CD: u64 = 1 << 10;
+pub const AVX512VBMI: u64 = 1 << 11;
+pub const AVX512VBMI2: u64 = 1 << 12;
+pub const AVX512VPOPCNTDQ: u64 = 1 << 13;
+pub const AVX512BITALG: u64 = 1 << 14;
+pub const AVX512FP16: u64 = 1 << 15;
+pub const AVX512BF16: u64 = 1 << 16;
+pub const NEON: u64 = 1 << 17;
+pub const FP16: u64 = 1 << 18;
+pub const DOTPROD: u64 = 1 << 19;
+pub const BF16: u64 = 1 << 20;
+pub const SVE: u64 = 1 << 21;
+pub const SVE2: u64 = 1 << 22;
+pub const CUDA: u64 = 1 << 23;
+pub const SIMD128: u64 = 1 << 24;
+
+pub const NFEATURES: usize = 25;
+
+pub const TRACE: u64 = 1 << 63;
+
+const CLOSURE: [u64; 25] = [
+    SSE42,
+    SSE42 | AVX,
+    SSE42 | AVX | AVX2,
+    SSE42 | AVX | FMA,
+    BMI2,
+    SSE42 | AVX | F16C,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512BW,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512VL,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512DQ,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512CD,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512BW | AVX512VBMI,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512BW | AVX512VBMI2,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512VPOPCNTDQ,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512BW | AVX512BITALG,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512BW | AVX512VL | AVX512DQ | AVX512FP16,
+    SSE42 | AVX | AVX2 | FMA | F16C | AVX512F | AVX512BW | AVX512BF16,
+    NEON,
+    NEON | FP16,
+    NEON | DOTPROD,
+    NEON | BF16,
+    NEON | FP16 | SVE,
+    NEON | FP16 | SVE | SVE2,
+    CUDA,
+    SIMD128,
+];
+
+pub fn close(raw: u64) -> u64 {
+    let mut w: u64 = 0;
+    for i in 0..NFEATURES {
+        let c = CLOSURE[i];
+        if raw & c == c { w = w | (1u64 << (i as u64)); }
+    }
+    return w;
+}
+
+pub fn detect() -> u64 {
+    return unsafe("cpu_baseline only yields a constant") cpu_baseline();
+}
+
+pub unsafe("called once, before main")
+fn init() {
+    let w = detect();
+    unsafe("single-threaded wasm32 init writes WORD once") {
+        WORD = w;
+    }
+}
+
+pub fn features() -> u64 {
+    let w = unsafe("WORD holds the constant baseline feature mask once initialized") WORD;
+    if w == 0 { return detect(); }
+    return w;
+}
+
+pub fn trace(line: &str) {}

@@ -42,6 +42,7 @@ import text;
 import unsafety;
 import ir.generated.intrinsic_table;
 import ir.generated.known_items;
+import ir.intrinsics;
 import ir.types;
 import ir.umap;
 import prims.search;
@@ -166,18 +167,18 @@ fn in_table(sg: &sigs.Sigs, c: u32, name: &[u8]) -> bool {
     if r == NONE { return false; }
     if r == intrinsic_table.INTR_STATIC_ADDR || sg.sflags.as_slice()[c as usize] & sigs.SF_VARIADIC != 0 { return false; }
     let tab = &sg.cx.tab;
-    let lo = intrinsic_table.INTR_PARAM_OFF[r as usize] as usize;
-    let hi = intrinsic_table.INTR_PARAM_OFF[r as usize + 1] as usize;
+    let np = intrinsics.param_count(r);
     let ps = sg.params.row(c as usize);
-    if ps.len() != hi - lo { return false; }
+    if ps.len() != np { return false; }
     for j in 0..ps.len() {
-        if !is_ity(tab, ps[j], intrinsic_table.INTR_PARAM[lo + j]) { return false; }
+        if !is_ity(tab, ps[j], intrinsics.param_of(r, j)) { return false; }
     }
-    return is_ity(tab, sg.cx.ty.as_slice()[c as usize], intrinsic_table.INTR_RET[r as usize]);
+    return is_ity(tab, sg.cx.ty.as_slice()[c as usize], intrinsics.ret_of(r));
 }
 
-// Whether type t is the intrinsic table type w (`known_items.ITY_*`).
+// Whether type t is the intrinsic table type w (`known_items.ITY_*` or `intrinsics.ITY_NEVER`).
 fn is_ity(tab: &types.Table, t: u32, w: u8) -> bool {
+    if w == intrinsics.ITY_NEVER { return tab.tag_of(t) == types.TK_NEVER; }
     if w == known_items.ITY_USIZE { return is_int(tab, t, 0, types.W_SIZE); }
     if w == known_items.ITY_ISIZE { return is_int(tab, t, 1, types.W_SIZE); }
     if w == known_items.ITY_U32 { return is_int(tab, t, 0, types.W_32); }
