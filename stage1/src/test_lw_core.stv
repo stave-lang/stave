@@ -686,7 +686,9 @@ test fn const_static_fn_variant_and_generic_paths() {
     debug.assert(lo.state == lw.S_OK && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_UNIT, "unit const lowers to E_UNIT");
     lo.pop_value();
 
-    // static ST -> INTR_STATIC_ADDR place, and static-promoted const_use reads through static_place
+    // static ST -> INTR_STATIC_ADDR place, and static-promoted const_use stays in B_CONST_MEM
+    // without an eager full-value load; read-only addr and peek avoid stack slots while mutable
+    // addr materializes a stack copy.
     let _ = lo.add_static(d_st);
     lo.static_place(&x, d_st, 0);
     debug.assert(lo.state == lw.S_OK && lo.e_kind.as_slice()[0] == lw.E_PLACE && has_inst(&lo, irt.IR_T_INTR), "static_place lowers to static_addr place");
@@ -695,8 +697,25 @@ test fn const_static_fn_variant_and_generic_paths() {
 
     let st_i0 = lo.f.b.insts();
     lo.const_use(&x, d_st, 0);
-    debug.assert(lo.state == lw.S_OK && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_V && lw.o_kind(lo.e_op.as_slice()[0]) == model.O_VALUE, "static-promoted const_use produces loaded value");
-    debug.assert(lo.f.b.insts() == st_i0 + 2 && lo.f.b.i_op.as_slice()[st_i0] == irt.IR_T_INTR && lo.f.b.i_op.as_slice()[st_i0 + 1] == irt.IR_T_KW_LOAD, "static-promoted const_use emits static_addr + load");
+    debug.assert(lo.state == lw.S_OK && lo.values() == 1 && lo.e_kind.as_slice()[0] == lw.E_PLACE && lo.e_base.as_slice()[0] == lw.B_CONST_MEM, "static-promoted const_use produces B_CONST_MEM place");
+    let st_bty = lo.e_bty.as_slice()[0];
+    debug.assert(lo.tab.tag_of(st_bty) == types.TK_PTR && lo.tab.a_of(st_bty) == 0, "B_CONST_MEM base pointer is *const T");
+    debug.assert(lo.f.b.insts() == st_i0 + 1 && lo.f.b.i_op.as_slice()[st_i0] == irt.IR_T_INTR, "static-promoted const_use emits only static_addr");
+
+    let u32_c = lo.t_u32();
+    let r_ro = lo.t_ref(false, u32_c);
+    let ai0 = lo.f.b.insts();
+    let a_ro = lo.addr(&x, 0, r_ro);
+    debug.assert(a_ro != lw.NO && has_inst_since(&lo, ai0, irt.IR_T_KW_CAST) && !has_inst_since(&lo, ai0, irt.IR_T_KW_LOAD) && !has_inst_since(&lo, ai0, irt.IR_T_KW_SLOT), "immutable addr on B_CONST_MEM casts without load or slot");
+
+    let pi0 = lo.f.b.insts();
+    let pv = lo.peek(&x, 0);
+    debug.assert(pv != lw.NO && lo.f.b.insts() == pi0 + 1 && lo.f.b.i_op.as_slice()[pi0] == irt.IR_T_KW_LOAD, "peek on B_CONST_MEM emits single load without slot");
+
+    let r_mut = lo.t_ref(true, u32_c);
+    let mi0 = lo.f.b.insts();
+    let a_mut = lo.addr(&x, 0, r_mut);
+    debug.assert(a_mut != lw.NO && has_inst_since(&lo, mi0, irt.IR_T_KW_LOAD) && has_inst_since(&lo, mi0, irt.IR_T_KW_SLOT) && has_inst_since(&lo, mi0, irt.IR_T_KW_STORE), "mutable addr on B_CONST_MEM loads, spills, and stores stack copy");
     lo.pop_value();
 
     // path_val: const generic `K`, fn item `id::<u32>`, unit variant `Color.Red`

@@ -619,6 +619,44 @@ test fn a_frame_reaches_its_file() {
     debug.assert(p.lo.state == lw.S_INTERNAL, "a row that is no expression reports internal error");
 }
 
+test fn promoted_const_rodata_places() {
+    let r = lowered("struct Pair { pub tbl: [u32; 80], pub n: u32 }\nconst BIG: [u32; 80] = [7u32; 80];\nconst PAIR: Pair = Pair.{ tbl: [9u32; 80], n: 12 };\nimpl Pair {\n    fn sum_first(&self) -> u32 { return self.tbl[0] + self.n; }\n    fn set_first(&mut self, v: u32) -> u32 { self.tbl[0] = v; return self.tbl[0]; }\n}\nfn idx(i: usize) -> u32 { return BIG[i]; }\nfn ref_arr() -> u32 { let r = &BIG; return r[0]; }\nfn ref_slice(a: usize, b: usize) -> usize { let s = &BIG[a..b]; return s.len(); }\nfn read_recv() -> u32 { return PAIR.sum_first(); }\nfn mut_arr() -> u32 { let r = &mut BIG; r[0] = 9; return r[0]; }\nfn mut_idx(i: usize) -> u32 { let r = &mut BIG[i]; *r = 99; return *r; }\nfn mut_slice(a: usize, b: usize) -> u32 { let s = &mut BIG[a..b]; s[0] = 77; return s[0]; }\nfn mut_recv() -> u32 { return PAIR.set_first(55); }\nfn main() -> u32 {\n    return idx(0) + ref_arr() + (ref_slice(1, 4) as u32) + read_recv() + mut_arr() + mut_idx(1) + mut_slice(2, 5) + mut_recv();\n}\n");
+    debug.assert(r.done && !r.partial && r.refused == 0, "all promoted const fns lower cleanly");
+    let txt = r.text.as_slice();
+    debug.assert(test_kit.has(txt, "main.BIG\n") && test_kit.has(txt, "main.PAIR\n"), "BIG and PAIR promoted to module statics");
+    let names = [" main.idx(", " main.ref_arr(", " main.ref_slice(", " main.read_recv(", " main.mut_arr(", " main.mut_idx(", " main.mut_slice(", " main.mut_recv("];
+    for ni in 0..names.len() {
+        let pat = mem.str_bytes(names[ni]);
+        let mut s: usize = 0;
+        let mut found = false;
+        while s + pat.len() <= txt.len() {
+            if txt[s..s + pat.len()].eq(pat) {
+                found = true;
+                break;
+            }
+            s = s + 1;
+        }
+        debug.assert(found, "function header found");
+        let mut e = s;
+        while e + 2 <= txt.len() {
+            if txt[e] == 125 && txt[e + 1] == 10 { break; }
+            e = e + 1;
+        }
+        let body = &txt[s..e];
+        debug.assert(test_kit.has(body, "intrinsic.static_addr "), "uses static_addr");
+        if ni < 4 {
+            debug.assert(!test_kit.has(body, " = slot "), "read-only promoted const path emits no stack slot");
+        } else {
+            debug.assert(test_kit.has(body, " = slot ") && test_kit.has(body, "store () "), "mutable promoted const path materializes stack slot");
+        }
+        if ni == 0 {
+            debug.assert(test_kit.has(body, "check.bounds ") && test_kit.has(body, "addr.elem ") && count(body, " = load ") == 1, "BIG[i] emits bounds check, addr.elem, and 1 scalar load");
+        } else if ni == 2 {
+            debug.assert(test_kit.has(body, "addr.elem ") && test_kit.has(body, "slice.make ") && test_kit.has(body, "slice.len ") && count(body, " = load ") == 0, "&BIG[a..b].len() reads directly from .rodata with 0 loads");
+        }
+    }
+}
+
 test fn every_body_is_a_job_with_its_reason() {
     let r = lowered("struct P { a: u32 }\n\nconst C_BAD: u32 = 1 << 40;\n\nfn get(p: &P) -> u32 {\n    return p.a;\n}\n\nfn id<T>(x: T) -> T {\n    return x;\n}\n\nfn main() {\n    let p = P.{ a: 1 };\n    let _ = C_BAD;\n    let _ = id::<u32>(get(&p));\n}\n");
     debug.assert(r.done && r.partial, "the run ends, partial at unlowered constant");

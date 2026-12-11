@@ -1,0 +1,109 @@
+//~ STDOUT const_rodata_table.stdout
+//~ EXIT 0
+// Promoted `const` values (>64 cells) live in `.rodata` as `ConstMem` places: indexing, loops,
+// slices, field/enum reads, `&CONST`, `&self` methods, and f-string holes read `.rodata` directly,
+// while `&mut` borrows, `&mut self` calls, and `let` copies produce stack copies that never
+// modify subsequent uses of the `const`.
+import std.io;
+
+enum Mode {
+    Plain(u32),
+    Scaled(u32, [u32; 16]),
+}
+
+struct Config {
+    pub tag: u32,
+    pub table: [u32; 256],
+    pub mode: Mode,
+}
+
+impl Display for Config {
+    fn fmt<W: Write>(&self, w: &mut W) {
+        w.write_str("Cfg");
+    }
+}
+
+impl Config {
+    fn sum_slice(&self, lo: usize, hi: usize) -> u32 {
+        let mut acc: u32 = 0;
+        let s: &[u32] = &self.table[lo..hi];
+        for x in s {
+            acc = acc + *x;
+        }
+        return acc;
+    }
+
+    fn bump(&mut self, delta: u32) -> u32 {
+        self.tag = self.tag + delta;
+        self.table[0] = self.table[0] + delta;
+        return self.tag + self.table[0];
+    }
+}
+
+const ROW: [u32; 16] = [1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47];
+const GRID: [[u32; 16]; 16] = [ROW; 16];
+const LUT: [u32; 256] = [9u32; 256];
+const CFG: Config = Config.{ tag: 42, table: LUT, mode: Mode.Scaled(5, ROW) };
+
+fn read_lut(xs: &[u32; 256], i: usize) -> u32 {
+    return xs[i];
+}
+
+fn read_slice(xs: &[u32]) -> u32 {
+    let mut s: u32 = 0;
+    for x in xs {
+        s = s + *x;
+    }
+    return s;
+}
+
+fn mut_slice_elem(xs: &mut [u32], delta: u32) -> u32 {
+    xs[0] = xs[0] + delta;
+    return xs[0];
+}
+
+fn main() -> i32 {
+    let mut loop_sum: u32 = 0;
+    for i in 0usize..256 {
+        loop_sum = loop_sum + LUT[i] + GRID[i & 15][i & 15];
+    }
+    let mut for_sum: u32 = 0;
+    for x in LUT {
+        for_sum = for_sum + x;
+    }
+    let mut ref_for_sum: u32 = 0;
+    for r in &LUT {
+        ref_for_sum = ref_for_sum + *r;
+    }
+    let ref_elem = read_lut(&LUT, 255);
+    let sub_sum = read_slice(&LUT[10..15]);
+    let chained = LUT[20..40][3];
+    let chained_sub = read_slice(&LUT[10..30][2..5]);
+    let cfg_s = CFG.sum_slice(2, 6);
+    let mode_val = match CFG.mode {
+        Mode.Plain(v) => v,
+        Mode.Scaled(k, row) => k * row[15],
+    };
+
+    let mut copy_lut = LUT;
+    copy_lut[0] = 500;
+    let copy_cfg = CFG;
+    let mut_arr_ref = &mut LUT;
+    mut_arr_ref[3] = 100;
+    let mut_elem_ref = &mut LUT[5];
+    *mut_elem_ref = 200;
+    let mut_chain_elem = &mut LUT[30..40][1];
+    *mut_chain_elem = 250;
+    let mut_sl = mut_slice_elem(&mut LUT[10..15], 300);
+    let bumped = CFG.bump(8);
+
+    let c0 = copy_lut[0];
+    let m3 = mut_arr_ref[3];
+    let me = *mut_elem_ref;
+    let mc = *mut_chain_elem;
+    let after = LUT[0] + LUT[3] + LUT[5] + LUT[10] + CFG.tag + copy_cfg.tag;
+    io.print(f"sums {loop_sum} {for_sum} {ref_for_sum} {ref_elem} {sub_sum} {chained} {chained_sub}\n");
+    io.print(f"cfg {CFG} {CFG.tag} {cfg_s} {mode_val} {c0} {m3} {me} {mc} {mut_sl} {bumped}\n");
+    io.print(f"after {after}\n");
+    return 0;
+}

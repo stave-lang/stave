@@ -377,7 +377,8 @@ impl lw.Lower {
         }
         let name = self.tok_bytes_of(x, tok);
         if name.eq(mem.str_bytes("align_to")) {
-            if self.e_base.as_slice()[e] == lw.B_MEM && self.e_pn.as_slice()[e] == 0 {
+            let b = self.e_base.as_slice()[e];
+            if (b == lw.B_MEM || b == lw.B_CONST_MEM) && self.e_pn.as_slice()[e] == 0 {
                 let v = self.e_bop.as_slice()[e];
                 let st = self.t_ref(false, pty);
                 self.pop_value();
@@ -398,7 +399,8 @@ impl lw.Lower {
                 self.value(iv, us);
                 return;
             }
-            if (tag == types.TK_SLICE || tag == types.TK_STR) && self.e_base.as_slice()[e] == lw.B_MEM && self.e_pn.as_slice()[e] == 0 {
+            let b = self.e_base.as_slice()[e];
+            if (tag == types.TK_SLICE || tag == types.TK_STR) && (b == lw.B_MEM || b == lw.B_CONST_MEM) && self.e_pn.as_slice()[e] == 0 {
                 let v = self.e_bop.as_slice()[e];
                 self.pop_value();
                 let r = self.op1(irt.IR_T_SLICE_DOT_LEN, us, v);
@@ -549,7 +551,8 @@ impl lw.Lower {
                 self.unit_value();
                 return;
             }
-            if tag == types.TK_SLICE && self.e_base.as_slice()[e] == lw.B_MEM && self.e_pn.as_slice()[e] == 0 {
+            let b = self.e_base.as_slice()[e];
+            if tag == types.TK_SLICE && (b == lw.B_MEM || b == lw.B_CONST_MEM) && self.e_pn.as_slice()[e] == 0 {
                 let v = self.e_bop.as_slice()[e];
                 self.pop_value();
                 let ust = self.t_usize();

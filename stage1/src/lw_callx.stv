@@ -277,7 +277,7 @@ impl lw.Lower {
         self.pop_value();
         if lv == lw.NO { return false; }
         let mut mutable = true;
-        if self.e_base.as_slice()[e] == lw.B_MEM {
+        if self.e_base.as_slice()[e] == lw.B_MEM || self.e_base.as_slice()[e] == lw.B_CONST_MEM {
             let (inner, m, _) = self.pointee(self.e_bty.as_slice()[e]);
             if inner != NONE { mutable = m; }
         }
