@@ -1,0 +1,99 @@
+// Rejecting boundary for SVE and SVE2 operations and oversized vectors in the baseline AArch64
+// backend. Baseline `aarch64-linux`, `+sve`, and `+sve2` profiles lower 128-bit NEON and scalar
+// code identically; vectors wider than 128 bits, `f16`/`bf16` arithmetic, and predicated/scalable
+// SVE forms return `FK_UNSUPPORTED` without emitting bytes.
+import asm;
+import profile;
+import ir.bytes;
+import std.vec;
+
+// SVE / SVE2 operation categories kept gated until dedicated SVE lowering is enabled.
+pub enum SveOp {
+    PredTrue,
+    PredTest,
+    VecArith,
+    VecCmp,
+    VecReduce,
+    VecLoadPred,
+    VecStorePred,
+    GatherScatter,
+    BitPerm,
+    Unknown,
+}
+
+impl Copy for SveOp {}
+
+pub fn op_name(op: SveOp) -> &str {
+    return match op {
+        SveOp.PredTrue => "ptrue",
+        SveOp.PredTest => "ptest",
+        SveOp.VecArith => "sve_arith",
+        SveOp.VecCmp => "sve_cmp",
+        SveOp.VecReduce => "sve_reduce",
+        SveOp.VecLoadPred => "sve_ld1",
+        SveOp.VecStorePred => "sve_st1",
+        SveOp.GatherScatter => "sve_gather_scatter",
+        SveOp.BitPerm => "sve2_bitperm",
+        _ => "sve_unknown",
+    };
+}
+
+// Enforces the baseline 128-bit vector/mask width limit (`crates/stave-codegen-a64/src/debug/ty.rs`).
+pub fn check_vector_width(bits: u32) -> Result<(), profile.Fault> {
+    if bits == 0 || bits > profile.MAX_VEC_BITS {
+        return Result.Err(profile.unsup("vectors wider than 128 bits"));
+    }
+    return Result.Ok(());
+}
+
+// Rejects `f16` / `bf16` arithmetic and vector comparisons with the stage0 messages.
+pub fn check_half_op(is_vec: bool, is_cmp: bool) -> Result<(), profile.Fault> {
+    if !is_vec { return Result.Err(profile.unsup("f16/bf16 scalar arithmetic")); }
+    if is_cmp { return Result.Err(profile.unsup("f16/bf16 vector comparisons")); }
+    return Result.Err(profile.unsup("f16/bf16 vector arithmetic"));
+}
+
+// Explicit rejecting stub for SVE/SVE2 instruction emission: emits no bytes into `a` and returns
+// `FK_UNSUPPORTED` (with safe fallback on any unrecognized operation).
+pub fn emit_sve_op(op: SveOp, fx: profile.Feats, a: &mut asm.Asm) -> Result<(), profile.Fault> {
+    let _ = a;
+    let mut msg = vec.Vec::<u8>.new();
+    match op {
+        SveOp.PredTrue | SveOp.PredTest | SveOp.VecArith | SveOp.VecCmp | SveOp.VecReduce | SveOp.VecLoadPred | SveOp.VecStorePred | SveOp.GatherScatter | SveOp.BitPerm => {
+            if !fx.sve {
+                bytes.push_str(&mut msg, "SVE/SVE2 op `");
+                bytes.push_str(&mut msg, op_name(op));
+                bytes.push_str(&mut msg, "` requires +sve");
+            } else {
+                bytes.push_str(&mut msg, "SVE/SVE2 op `");
+                bytes.push_str(&mut msg, op_name(op));
+                bytes.push_str(&mut msg, "` is unsupported in baseline backend");
+            }
+        }
+        _ => {
+            bytes.push_str(&mut msg, "unsupported SVE/SVE2 operation");
+        }
+    }
+    return Result.Err(profile.fault_bytes(profile.FK_UNSUPPORTED, msg));
+}
+
+// Guarded entry for SVE/SVE2 vector lowering: rejects vectors > 128 bits and predicated SVE paths
+// in baseline mode.
+pub fn lower_sve_vec(op: u16, fx: profile.Feats, bits: u32, predicated: bool) -> Result<(), profile.Fault> {
+    let _ = op;
+    check_vector_width(bits)?;
+    if predicated || fx.sve || fx.sve2 {
+        return Result.Err(profile.unsup("SVE/SVE2 predicated vector lowering is unsupported in baseline backend"));
+    }
+    return Result.Err(profile.unsup("SVE/SVE2 lowering requires +sve"));
+}
+
+// Rejects any direct SVE `ZReg` / `PReg` encoder request with `EncError.Invalid` without emitting
+// bytes.
+pub fn reject_sve_enc(op: SveOp, a: &mut asm.Asm) -> Result<(), asm.EncError> {
+    let _ = a;
+    return match op {
+        SveOp.PredTrue | SveOp.PredTest | SveOp.VecArith | SveOp.VecCmp | SveOp.VecReduce | SveOp.VecLoadPred | SveOp.VecStorePred | SveOp.GatherScatter | SveOp.BitPerm => Result.Err(asm.EncError.Invalid("SVE/SVE2 encoding unsupported in baseline mode")),
+        _ => Result.Err(asm.EncError.Invalid("unknown SVE/SVE2 encoding")),
+    };
+}

@@ -1,0 +1,331 @@
+// AArch64 target profiles (`aarch64-linux`, `aarch64-linux+sve`, `aarch64-linux+sve2`), CPU
+// feature flags, baseline register pool / ABI capability constants, CPU feature mask and dispatch
+// stub types, and stage0-compatible codegen fault construction and formatting.
+import asm;
+import ir.bytes;
+import ir.features;
+import ir.model;
+import std.vec;
+
+pub const NONE: u32 = model.NONE;
+
+// Target rows in `ir.bytes.TARGETS`.
+pub const TARGET_BASE: u32 = 3;
+pub const TARGET_SVE: u32 = 4;
+pub const TARGET_SVE2: u32 = 5;
+
+// Feature bit indices in `ir.features`.
+pub const F_NEON: usize = 17;
+pub const F_FP16: usize = 18;
+pub const F_DOTPROD: usize = 19;
+pub const F_BF16: usize = 20;
+pub const F_SVE: usize = 21;
+pub const F_SVE2: usize = 22;
+pub const F_CUDA: usize = 23;
+
+// Mask of all AArch64-owned features (bits 17..=22).
+pub const A64_FEAT_MASK: u64 = 0x7e_0000;
+
+// Feature bit masks matching `runtime/cpu.stv` and `ir.features`.
+pub const MASK_NEON: u64 = 1u64 << 17;
+pub const MASK_FP16: u64 = 1u64 << 18;
+pub const MASK_DOTPROD: u64 = 1u64 << 19;
+pub const MASK_BF16: u64 = 1u64 << 20;
+pub const MASK_SVE: u64 = 1u64 << 21;
+pub const MASK_SVE2: u64 = 1u64 << 22;
+pub const MASK_CUDA: u64 = 1u64 << 23;
+pub const MASK_A64_ALL: u64 = MASK_NEON | MASK_FP16 | MASK_DOTPROD | MASK_BF16 | MASK_SVE | MASK_SVE2;
+
+// Bit 63 in `runtime.cpu.WORD`: set when `STAVE_DISPATCH_TRACE` is enabled.
+pub const TRACE_BIT: u64 = 1u64 << 63;
+
+// Downward implication closures for AArch64 features (`runtime/cpu.stv` CLOSURE[17..=22]).
+pub const CLOSURE_NEON: u64 = MASK_NEON;
+pub const CLOSURE_FP16: u64 = MASK_NEON | MASK_FP16;
+pub const CLOSURE_DOTPROD: u64 = MASK_NEON | MASK_DOTPROD;
+pub const CLOSURE_BF16: u64 = MASK_NEON | MASK_BF16;
+pub const CLOSURE_SVE: u64 = MASK_NEON | MASK_FP16 | MASK_SVE;
+pub const CLOSURE_SVE2: u64 = MASK_NEON | MASK_FP16 | MASK_SVE | MASK_SVE2;
+
+// Baseline vector / frame limits.
+pub const MAX_VEC_BITS: u32 = 128;
+pub const MAX_VEC_BYTES: u32 = 16;
+pub const MAX_AGG_ALIGN: u32 = 16;
+pub const STACK_ALIGN: u32 = 16;
+pub const PROBE_PAGE: u32 = 4096;
+pub const ELF_PAGE_SIZE: u32 = 0x1_0000;
+pub const FRAME_MAX: u64 = 1u64 << 30;
+
+// Register pool masks and AAPCS64 counts.
+// Allocatable caller-saved GPRs: x0..x7, x9..x14.
+pub const GPOOL: u32 = 0x0000_7eff;
+// Allocatable caller-saved FP/SIMD registers: v0..v7, v16..v29.
+pub const FPOOL: u32 = 0x3fff_00ff;
+// Callee-saved GPRs owned in release regalloc: x19..x28 (10 registers).
+pub const INT_SAVED_MASK: u32 = 0x1ff8_0000;
+pub const INT_SAVED_COUNT: u8 = 10;
+// Callee-saved FP scalar registers (low 64 bits preserved): v8..v15 (8 registers).
+pub const FP_SAVED_MASK: u32 = 0x0000_ff00;
+pub const FP_SAVED_COUNT: u8 = 8;
+// Vectors are 128-bit and calls preserve only low 64 bits of v8..v15, so 0 vecs survive calls.
+pub const VEC_SAVED_COUNT: u8 = 0;
+
+// AAPCS64 argument register limits and indirect result register.
+pub const NGRN_MAX: u8 = 8;
+pub const NSRN_MAX: u8 = 8;
+pub const INDIRECT_RET_REG: u8 = 8;
+
+// Reserved scratch registers, never allocated to values.
+pub const SCRATCH_G0: u8 = 15;
+pub const SCRATCH_G1: u8 = 16;
+pub const SCRATCH_G2: u8 = 17;
+pub const SCRATCH_V0: u8 = 30;
+pub const SCRATCH_V1: u8 = 31;
+
+// Fault kinds matching `stage1/x64` and stage0 `ErrorKind`.
+pub const FK_UNSUPPORTED: u8 = 0;
+pub const FK_MALFORMED: u8 = 1;
+pub const FK_ENCODE: u8 = 2;
+pub const FK_NOT_BUILT: u8 = 3;
+pub const FK_OBJ: u8 = 4;
+
+// Panic kinds, as `runtime.panic.trap` numbers them.
+pub const PK_BOUNDS: u8 = 0;
+pub const PK_OVERFLOW: u8 = 1;
+pub const PK_DIV_BY_ZERO: u8 = 2;
+pub const PK_ASSERT: u8 = 3;
+pub const PK_OUT_OF_MEMORY: u8 = 4;
+pub const PK_STACK_OVERFLOW: u8 = 5;
+pub const PK_UNWRAP: u8 = 6;
+pub const PK_UNSUPPORTED_CPU: u8 = 7;
+pub const PK_DEADLOCK: u8 = 8;
+pub const PK_CONTRACT: u8 = 9;
+
+// AArch64 target profile tier.
+pub enum Profile {
+    Base,
+    Sve,
+    Sve2,
+}
+
+impl Copy for Profile {}
+
+impl Profile {
+    pub fn from_target(t: u32) -> Option<Profile> {
+        if t == TARGET_BASE { return Option.Some(Profile.Base); }
+        if t == TARGET_SVE { return Option.Some(Profile.Sve); }
+        if t == TARGET_SVE2 { return Option.Some(Profile.Sve2); }
+        return Option.None;
+    }
+
+    pub fn from_name(name: &[u8]) -> Option<Profile> {
+        return Profile.from_target(bytes.target_row(name));
+    }
+
+    pub fn target_row(self) -> u32 {
+        return match self {
+            Profile.Base => TARGET_BASE,
+            Profile.Sve => TARGET_SVE,
+            Profile.Sve2 => TARGET_SVE2,
+        };
+    }
+
+    pub fn name(self) -> &str {
+        return match self {
+            Profile.Base => "aarch64-linux",
+            Profile.Sve => "aarch64-linux+sve",
+            Profile.Sve2 => "aarch64-linux+sve2",
+        };
+    }
+
+    pub fn baseline(self) -> u64 {
+        return features.baseline(self.target_row());
+    }
+
+    pub fn feats(self) -> Feats {
+        return Feats.of(self.baseline());
+    }
+
+    pub fn has_sve(self) -> bool {
+        return match self {
+            Profile.Base => false,
+            Profile.Sve | Profile.Sve2 => true,
+        };
+    }
+
+    pub fn has_sve2(self) -> bool {
+        return match self {
+            Profile.Sve2 => true,
+            _ => false,
+        };
+    }
+}
+
+pub fn is_a64_target(t: u32) -> bool {
+    return t >= TARGET_BASE && t <= TARGET_SVE2;
+}
+
+// Closed AArch64 CPU feature set for a function or target profile.
+pub struct Feats {
+    pub set: u64,
+    pub neon: bool,
+    pub fp16: bool,
+    pub dotprod: bool,
+    pub bf16: bool,
+    pub sve: bool,
+    pub sve2: bool,
+}
+
+impl Copy for Feats {}
+
+fn has_bit(set: u64, bit: usize) -> bool {
+    return ((set >> (bit as u64)) & 1) == 1;
+}
+
+impl Feats {
+    // Applies implication closure so `Feats` always carries implied features (`sve2 -> sve ->
+    // fp16 -> neon`).
+    pub fn of(raw: u64) -> Feats {
+        let closed = features.closure(raw);
+        return Feats.{
+            set: closed,
+            neon: has_bit(closed, F_NEON),
+            fp16: has_bit(closed, F_FP16),
+            dotprod: has_bit(closed, F_DOTPROD),
+            bf16: has_bit(closed, F_BF16),
+            sve: has_bit(closed, F_SVE),
+            sve2: has_bit(closed, F_SVE2),
+        };
+    }
+
+    pub fn from_profile(p: Profile) -> Feats {
+        return Feats.of(p.baseline());
+    }
+
+    // Widest fixed vector width in bytes supported by the baseline AArch64 backend.
+    pub fn vector_bytes(self) -> u32 {
+        return MAX_VEC_BYTES;
+    }
+
+    pub fn supports_vector_bits(self, bits: u32) -> bool {
+        return bits > 0 && bits <= MAX_VEC_BITS;
+    }
+
+    // Whether `reg` is in the caller-saved allocatable GPR pool (`x0..x7`, `x9..x14`).
+    pub fn is_alloc_gpr(r: asm.Reg) -> bool {
+        if !r.is_gpr() { return false; }
+        return ((GPOOL >> (r.num() as u32)) & 1) == 1;
+    }
+
+    // Whether `reg` is a callee-saved GPR (`x19..x28`).
+    pub fn is_saved_gpr(r: asm.Reg) -> bool {
+        if !r.is_gpr() { return false; }
+        return ((INT_SAVED_MASK >> (r.num() as u32)) & 1) == 1;
+    }
+
+    // Whether `vreg` is in the caller-saved allocatable FP/SIMD pool (`v0..v7`, `v16..v29`).
+    pub fn is_alloc_fpr(v: asm.VReg) -> bool {
+        return ((FPOOL >> (v.num() as u32)) & 1) == 1;
+    }
+
+    // Whether `vreg` is a callee-saved FP scalar register (`v8..v15`).
+    pub fn is_saved_fpr(v: asm.VReg) -> bool {
+        return ((FP_SAVED_MASK >> (v.num() as u32)) & 1) == 1;
+    }
+}
+
+pub fn supports_float_arith(bits: u32) -> bool {
+    return bits == 32 || bits == 64;
+}
+
+// Runtime CPU feature word view (`runtime.cpu.WORD`); methods live in `dispatch.stv`.
+pub struct CpuMask {
+    pub bits: u64,
+}
+
+impl Copy for CpuMask {}
+
+// One arm of an AArch64 `dispatch` function.
+pub struct DispatchArm {
+    pub mask: u64,
+    pub fn_id: u32,
+    pub is_wild: bool,
+}
+
+impl Copy for DispatchArm {}
+
+// Dispatch stub metadata for an AArch64 module (`runtime.cpu` integration); methods live in
+// `dispatch.stv`.
+pub struct DispatchStub {
+    pub cpu_word_sym: u32,
+    pub cpu_init_sym: u32,
+    pub cpu_trace_sym: u32,
+    pub baseline_mask: u64,
+    pub arms: vec.Vec<DispatchArm>,
+    pub fallback_fn: u32,
+}
+
+// A codegen failure with kind, message bytes, and optional `FuncId` (`NONE` outside a fn).
+pub struct Fault {
+    pub kind: u8,
+    pub msg: vec.Vec<u8>,
+    pub func: u32,
+}
+
+pub fn make_fault(kind: u8, what: &str) -> Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, what);
+    return Fault.{ kind: kind, msg: msg, func: NONE };
+}
+
+pub fn fault_bytes(kind: u8, msg: vec.Vec<u8>) -> Fault {
+    return Fault.{ kind: kind, msg: msg, func: NONE };
+}
+
+pub fn unsup(what: &str) -> Fault {
+    return make_fault(FK_UNSUPPORTED, what);
+}
+
+pub fn bad(what: &str) -> Fault {
+    return make_fault(FK_MALFORMED, what);
+}
+
+pub fn not_built(entry: &str) -> Fault {
+    return make_fault(FK_NOT_BUILT, entry);
+}
+
+pub fn ck(r: Result<(), asm.EncError>) -> Result<(), Fault> {
+    match r {
+        Result.Ok(_) => { return Result.Ok(()); }
+        Result.Err(e) => {
+            let mut msg = vec.Vec::<u8>.new();
+            asm.push_error(&mut msg, &e);
+            return Result.Err(Fault.{ kind: FK_ENCODE, msg: msg, func: NONE });
+        }
+    }
+}
+
+// Appends the fault text matching `crates/stave-codegen-a64` (`Error::fmt`).
+pub fn push_fault(buf: &mut vec.Vec<u8>, e: &Fault, f: u32) {
+    if e.kind == FK_OBJ {
+        bytes.push_str(buf, "ELF writer: ");
+        buf.extend_from_slice(e.msg.as_slice());
+        return;
+    }
+    let at = if e.func != NONE then e.func else f;
+    if e.kind == FK_UNSUPPORTED {
+        bytes.push_str(buf, "aarch64 backend: unsupported");
+    } else if e.kind == FK_MALFORMED {
+        bytes.push_str(buf, "aarch64 backend: malformed IR");
+    } else if e.kind == FK_ENCODE {
+        bytes.push_str(buf, "aarch64 encoder");
+    } else {
+        bytes.push_str(buf, "aarch64 backend: not built");
+    }
+    if at != NONE {
+        bytes.push_str(buf, " in fn #");
+        bytes.push_u32(buf, at);
+    }
+    bytes.push_str(buf, ": ");
+    buf.extend_from_slice(e.msg.as_slice());
+}

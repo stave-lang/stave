@@ -179,6 +179,60 @@ pub fn split_file(path: &[u8]) -> usize {
     return at;
 }
 
+// The directory of a site file path split at `split`: `.` for a path without `/`.
+pub fn dir_part(path: &[u8], split: usize) -> &[u8] from path {
+    if split == 0 { return mem.str_bytes("."); }
+    return &path[0..split - 1];
+}
+
+// Whether two site file paths denote the same file in the line table (equal directory and name).
+pub fn same_file(a: &[u8], b: &[u8]) -> bool {
+    let sa = split_file(a);
+    let sb = split_file(b);
+    return dir_part(a, sa).eq(dir_part(b, sb)) && a[sa..a.len()].eq(&b[sb..b.len()]);
+}
+
+// Whether symbol `s` is the symbol of a pending function in `pending` (by `func_syms`).
+pub fn pending_sym(func_syms: &[u32], pending: &[u32], s: u32) -> bool {
+    for k in 0..pending.len() {
+        if func_syms[pending[k] as usize] == s { return true; }
+    }
+    return false;
+}
+
+// Contiguous run of operand rows (`lo .. lo + n`) in `model.opnd_*`.
+pub struct Args {
+    pub lo: u32,
+    pub n: u32,
+}
+
+impl Copy for Args {}
+
+impl Args {
+    // The run without its first `k` operands (empty when fewer remain).
+    pub fn rest(self, k: u32) -> Args {
+        if k >= self.n { return Args.{ lo: self.lo + self.n, n: 0 }; }
+        return Args.{ lo: self.lo + k, n: self.n - k };
+    }
+}
+
+pub fn ins_op(m: &model.Module, i: u32) -> u16 {
+    return m.ins_op.as_slice()[i as usize];
+}
+
+pub fn ins_ty(m: &model.Module, i: u32) -> u32 {
+    return m.ins_ty.as_slice()[i as usize];
+}
+
+pub fn ins_res(m: &model.Module, i: u32) -> u32 {
+    return m.ins_res.as_slice()[i as usize];
+}
+
+// Exact `2^k` as IEEE-754 `f64` for `k` in `-1022..=1023`.
+pub fn pow2_f64(k: i32) -> f64 {
+    return mem.f64_from_bits(((k + 1023) as% u64) << 52);
+}
+
 // Appends why a static image cannot hold a reference to fn `g`, which has no body.
 pub fn bodiless_reference(m: &model.Module, g: u32, out: &mut vec.Vec<u8>) {
     if (g as usize) >= m.fns() {

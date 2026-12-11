@@ -1,0 +1,26 @@
+// Target-independent IR instruction op family predicates and compare operand mirroring.
+import ir.generated.ir_text_terminals as tk;
+
+// Whether `op` is a scalar cast op.
+pub fn is_cast(op: u16) -> bool {
+    return op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_SAT || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_TRY;
+}
+
+// Whether `op` is a vector cast op.
+pub fn is_vec_cast(op: u16) -> bool {
+    return op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_CAST_DOT_ROUND || op == tk.IR_T_VEC_DOT_CAST_DOT_TRY;
+}
+
+// Whether `op` is a `vec.*` or `mask.*` op.
+pub fn is_vec(op: u16) -> bool {
+    return (op >= tk.IR_T_VEC_DOT_ABS && op <= tk.IR_T_VEC_DOT_XOR) || (op >= tk.IR_T_MASK_DOT_ALL && op <= tk.IR_T_MASK_DOT_XOR);
+}
+
+// Swaps ordered comparison ops when flipping operands (`a op b` becomes `b mirror_cmp(op) a`).
+pub fn mirror_cmp(op: u16) -> u16 {
+    if op == tk.IR_T_KW_LT { return tk.IR_T_KW_GT; }
+    if op == tk.IR_T_KW_LE { return tk.IR_T_KW_GE; }
+    if op == tk.IR_T_KW_GT { return tk.IR_T_KW_LT; }
+    if op == tk.IR_T_KW_GE { return tk.IR_T_KW_LE; }
+    return op;
+}

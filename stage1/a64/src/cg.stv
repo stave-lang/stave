@@ -1,0 +1,1458 @@
+// AArch64 code generation context and per-function register/memory state: register pools,
+// addressing, block register cache (GPR and FP/SIMD), frame copies, mask normalization, traps,
+// and source line emission.
+import abi;
+import analysis;
+import asm;
+import enc;
+import inst;
+import profile;
+import roles;
+import be.layout;
+import be.link;
+import ir.arith;
+import ir.bytes;
+import ir.model;
+import ir.vtypes;
+import std.mem;
+import std.vec;
+import prims.col;
+
+pub type Fault = profile.Fault;
+
+pub const NONE: u32 = profile.NONE;
+pub const NOREG: u8 = analysis.NO_REG;
+
+pub const FK_UNSUPPORTED: u8 = profile.FK_UNSUPPORTED;
+pub const FK_MALFORMED: u8 = profile.FK_MALFORMED;
+pub const FK_ENCODE: u8 = profile.FK_ENCODE;
+pub const FK_NOT_BUILT: u8 = profile.FK_NOT_BUILT;
+pub const FK_OBJ: u8 = profile.FK_OBJ;
+
+pub const PK_BOUNDS: u8 = profile.PK_BOUNDS;
+pub const PK_OVERFLOW: u8 = profile.PK_OVERFLOW;
+pub const PK_DIV_BY_ZERO: u8 = profile.PK_DIV_BY_ZERO;
+pub const PK_ASSERT: u8 = profile.PK_ASSERT;
+pub const PK_OUT_OF_MEMORY: u8 = profile.PK_OUT_OF_MEMORY;
+pub const PK_STACK_OVERFLOW: u8 = profile.PK_STACK_OVERFLOW;
+pub const PK_UNWRAP: u8 = profile.PK_UNWRAP;
+pub const PK_UNSUPPORTED_CPU: u8 = profile.PK_UNSUPPORTED_CPU;
+pub const PK_DEADLOCK: u8 = profile.PK_DEADLOCK;
+pub const PK_CONTRACT: u8 = profile.PK_CONTRACT;
+
+// Allocatable GPRs (`x0..x7`, `x9..x14`) and FP/SIMD registers (`v0..v7`, `v16..v29`).
+pub const GPOOL: u32 = profile.GPOOL;
+pub const FPOOL: u32 = profile.FPOOL;
+pub const PARK_G: u8 = profile.SCRATCH_G1;
+pub const PARK_F: u8 = profile.SCRATCH_V0;
+
+pub const X: asm.Width = asm.Width.X;
+pub const W: asm.Width = asm.Width.W;
+pub const SP: asm.Reg = asm.SP;
+pub const ZR: asm.Reg = asm.ZR;
+
+pub fn xr(n: u8) -> asm.Reg {
+    return asm.Reg.xn(n);
+}
+
+pub fn vr(n: u8) -> asm.VReg {
+    return asm.VReg.vn(n);
+}
+
+// Scratch registers reserved outside the cache (`x15`: data, `x16`: source/target, `x17`: addr).
+pub fn s15() -> asm.Reg {
+    return asm.Reg.xn(profile.SCRATCH_G0);
+}
+
+pub fn s16() -> asm.Reg {
+    return asm.Reg.xn(profile.SCRATCH_G1);
+}
+
+pub fn s17() -> asm.Reg {
+    return asm.Reg.xn(profile.SCRATCH_G2);
+}
+
+pub fn v31() -> asm.VReg {
+    return asm.VReg.vn(profile.SCRATCH_V1);
+}
+
+pub fn fault(kind: u8, what: &str) -> Fault {
+    return profile.make_fault(kind, what);
+}
+
+pub fn fault_bytes(kind: u8, msg: vec.Vec<u8>) -> Fault {
+    return profile.fault_bytes(kind, msg);
+}
+
+pub fn unsup(what: &str) -> Fault {
+    return profile.unsup(what);
+}
+
+pub fn bad(what: &str) -> Fault {
+    return profile.bad(what);
+}
+
+pub fn not_built(entry: &str) -> Fault {
+    return profile.not_built(entry);
+}
+
+pub fn ck(r: Result<(), asm.EncError>) -> Result<(), Fault> {
+    return profile.ck(r);
+}
+
+pub fn push_fault(buf: &mut vec.Vec<u8>, e: &Fault, f: u32) {
+    profile.push_fault(buf, e, f);
+}
+
+// Stack consumption summary of one compiled function (`frame` includes saved `x29`/`x30`).
+pub struct StackUse {
+    pub frame: u32,
+    pub traps: bool,
+}
+
+impl Copy for StackUse {}
+
+// Out-of-line panic stub queued during block lowering.
+pub struct Trap {
+    pub kind: u8,
+    pub site: u32,
+    pub label: asm.Label,
+}
+
+impl Copy for Trap {}
+
+// Materialized IR operand (`model.O_*`, id).
+pub struct Opnd {
+    pub kind: u8,
+    pub id: u32,
+}
+
+impl Copy for Opnd {}
+
+impl Opnd {
+    pub fn eq(self, other: Opnd) -> bool {
+        return self.kind == other.kind && self.id == other.id;
+    }
+}
+
+// Contiguous slice of `model.opnd_kind` / `model.opnd_id` rows.
+pub type Args = link.Args;
+
+pub fn mem_size(code: u8) -> inst.MemSize {
+    if code == abi.MS_B { return inst.MemSize.B; }
+    if code == abi.MS_H { return inst.MemSize.H; }
+    if code == abi.MS_W { return inst.MemSize.W; }
+    return inst.MemSize.X;
+}
+
+pub fn vec_size(code: u8) -> inst.VecSize {
+    if code == abi.VS_S { return inst.VecSize.S; }
+    if code == abi.VS_D { return inst.VecSize.D; }
+    return inst.VecSize.Q;
+}
+
+pub fn enc_arr(code: u8) -> enc.Arr {
+    if code == abi.ARR_B8 { return enc.Arr.B8; }
+    if code == abi.ARR_B16 { return enc.Arr.B16; }
+    if code == abi.ARR_H4 { return enc.Arr.H4; }
+    if code == abi.ARR_H8 { return enc.Arr.H8; }
+    if code == abi.ARR_S2 { return enc.Arr.S2; }
+    if code == abi.ARR_S4 { return enc.Arr.S4; }
+    return enc.Arr.D2;
+}
+
+pub fn enc_lane(code: u8) -> enc.Lane {
+    if code == abi.LANE_B { return enc.Lane.B; }
+    if code == abi.LANE_H { return enc.Lane.H; }
+    if code == abi.LANE_S { return enc.Lane.S; }
+    return enc.Lane.D;
+}
+
+// Whether `[base, #off]` encodes cleanly as scaled unsigned offset or unscaled signed 9-bit.
+pub fn fits(off: i64, scale: u32) -> bool {
+    let unit = 1i64 << (scale as i64);
+    if off >= 0 && (off % unit) == 0 && (off / unit) < 4096 { return true; }
+    return off >= -256 && off <= 255;
+}
+
+// Decodes IEEE binary16 or bfloat16 bits into exact `f64`, matching `arith.to_f64`.
+pub fn half_to_f64(bits: u16, is_bf16: bool) -> f64 {
+    let exp_bits: u32 = if is_bf16 then 8 else 5;
+    let man_bits: u32 = if is_bf16 then 7 else 10;
+    let neg = (bits >> 15) == 1;
+    let sign: f64 = if neg then -1.0 else 1.0;
+    let emax = (1u32 << exp_bits) - 1;
+    let bias = (emax >> 1) as% i32;
+    let e = ((bits as u32) >> man_bits) & emax;
+    let m = (bits as u32) & ((1u32 << man_bits) - 1);
+    if e == emax {
+        let sbit: u64 = if neg then 0x8000_0000_0000_0000u64 else 0u64;
+        return mem.f64_from_bits(sbit | (if m == 0 then 0x7ff0_0000_0000_0000u64 else 0x7ff8_0000_0000_0000u64));
+    }
+    let mut mant = m;
+    let mut exp: i32 = 0;
+    if e == 0 {
+        exp = 1i32 - bias - (man_bits as% i32);
+    } else {
+        mant = m | (1u32 << man_bits);
+        exp = (e as% i32) - bias - (man_bits as% i32);
+    }
+    return sign * (mant as f64) * link.pow2_f64(exp);
+}
+
+// Module-wide symbols, layouts, classified types, and per-fn reserve slots.
+pub struct Ctx {
+    pub release: bool,
+    pub fx: profile.Feats,
+    pub layouts: layout.Layouts,
+    pub tys: vec.Vec<abi.Ty>,
+    pub reserve_slots: vec.Vec<u32>,
+    pub func_sym: vec.Vec<u32>,
+    pub static_sym: vec.Vec<u32>,
+    pub str_off: vec.Vec<u32>,
+    pub str_blob_len: u64,
+    pub strings_sym: u32,
+    pub trap_sym: u32,
+    pub cpu_init_sym: u32,
+    pub main_sym: u32,
+    pub signal_sym: u32,
+    pub thread_sym: u32,
+    pub site_table_sym: u32,
+    pub pc_table_sym: u32,
+    pub stack_table_sym: u32,
+    pub reserve_sym: u32,
+    pub fmod_sym: u32,
+    pub fn_sites: vec.Vec<u32>,
+    pub line_file: vec.Vec<u32>,
+    pub line_line: vec.Vec<u32>,
+    pub line_col: vec.Vec<u32>,
+    pub file_count: u32,
+}
+
+impl Ctx {
+    pub fn from_roles(m: &model.Module, r: roles.Roles) -> Ctx {
+        let layouts = layout.Layouts.compute(m);
+        let tys = abi.classify_all(m, &layouts);
+        let roles.Roles.{
+            release,
+            baseline,
+            func_sym,
+            static_sym,
+            str_off,
+            str_blob_len,
+            strings_sym,
+            trap_sym,
+            cpu_init_sym,
+            main_sym,
+            signal_sym,
+            thread_sym,
+            site_table_sym,
+            pc_table_sym,
+            stack_table_sym,
+            reserve_sym,
+            fmod_sym,
+            fn_sites,
+            line_file,
+            line_line,
+            line_col,
+            file_count,
+        } = r;
+        return Ctx.{
+            release: release,
+            fx: profile.Feats.of(baseline),
+            layouts: layouts,
+            tys: tys,
+            reserve_slots: vec.Vec::<u32>.new(),
+            func_sym: func_sym,
+            static_sym: static_sym,
+            str_off: str_off,
+            str_blob_len: str_blob_len,
+            strings_sym: strings_sym,
+            trap_sym: trap_sym,
+            cpu_init_sym: cpu_init_sym,
+            main_sym: main_sym,
+            signal_sym: signal_sym,
+            thread_sym: thread_sym,
+            site_table_sym: site_table_sym,
+            pc_table_sym: pc_table_sym,
+            stack_table_sym: stack_table_sym,
+            reserve_sym: reserve_sym,
+            fmod_sym: fmod_sym,
+            fn_sites: fn_sites,
+            line_file: line_file,
+            line_line: line_line,
+            line_col: line_col,
+            file_count: file_count,
+        };
+    }
+
+    pub fn new(m: &model.Module, release: bool, baseline: u64) -> Ctx {
+        return Ctx.from_roles(m, roles.ctx(m, release, baseline));
+    }
+
+    pub fn set_reserve(&mut self, slots: &[u32]) {
+        self.reserve_slots.clear();
+        self.reserve_slots.extend_from_slice(slots);
+    }
+
+    pub fn ty(&self, t: u32) -> abi.Ty {
+        let xs = self.tys.as_slice();
+        if (t as usize) < xs.len() { return xs[t as usize]; }
+        return abi.Ty.Bad(abi.BAD_TYPE_ID);
+    }
+
+    pub fn func_sym(&self, f: u32) -> Result<u32, Fault> {
+        let fs = self.func_sym.as_slice();
+        if (f as usize) < fs.len() && fs[f as usize] != NONE {
+            return Result.Ok(fs[f as usize]);
+        }
+        let mut msg = vec.Vec::<u8>.new();
+        bytes.push_str(&mut msg, "fn #");
+        bytes.push_u32(&mut msg, f);
+        bytes.push_str(&mut msg, " has no symbol");
+        return Result.Err(fault_bytes(FK_MALFORMED, msg));
+    }
+
+    pub fn str_ref(&self, m: &model.Module, s: u32) -> Result<(u32, i64, u64), Fault> {
+        let si = s as usize;
+        if si >= self.str_off.len() { return Result.Err(bad("string id out of range")); }
+        let off = self.str_off.as_slice()[si] as i64;
+        let len = if si < m.strs.rows() then m.strs.row(si).len() as u64 else 0u64;
+        return Result.Ok((self.strings_sym, off, len));
+    }
+}
+
+// Per-function code generation state matching `crates/stave-codegen-a64::debug::emit::Gen`.
+pub view struct Cg {
+    pub m: &model.Module,
+    pub cx: &Ctx,
+    pub f: u32,
+    pub blk_lo: u32,
+    pub val_lo: u32,
+    pub const_lo: u32,
+    pub rel: bool,
+    pub fx: profile.Feats,
+    pub an: analysis.Analysis,
+    pub walk: layout.MaskWalk,
+    pub a: asm.Asm,
+    pub vreg: vec.Vec<u8>,
+    pub gval: [u32; 32],
+    pub fval: [u32; 32],
+    pub gocc: u32,
+    pub focc: u32,
+    pub gdirty: u32,
+    pub fdirty: u32,
+    pub gpin: u32,
+    pub fpin: u32,
+    pub gtmp: u32,
+    pub ftmp: u32,
+    pub gstamp: [u32; 32],
+    pub fstamp: [u32; 32],
+    pub clock: u32,
+    pub labels: vec.Vec<asm.Label>,
+    pub traps: vec.Vec<Trap>,
+    // RPO index (`an.rpo_of[blk]`) and emission index (`0..an.emit.len()`) of the current block.
+    pub cur: u32,
+    pub at: usize,
+    // Release: hinted owned register for the current instruction's result, `NOREG` otherwise.
+    pub hint: u8,
+    pub line_site: u32,
+    pub has_reserve: bool,
+    pub reserve_off: i64,
+    pub reserve_below: u64,
+}
+
+fn bad_v_use(v: u32, k: analysis.Vk, msg_tail: &str) -> Fault {
+    let mut msg = vec.Vec::<u8>.new();
+    bytes.push_str(&mut msg, "%");
+    bytes.push_u32(&mut msg, v);
+    bytes.push_str(&mut msg, " (");
+    match k {
+        analysis.Vk.Dead => { bytes.push_str(&mut msg, "Dead"); }
+        analysis.Vk.Gpr(_) => { bytes.push_str(&mut msg, "Gpr"); }
+        analysis.Vk.Fpr(_) => { bytes.push_str(&mut msg, "Fpr"); }
+        analysis.Vk.Mem(_) => { bytes.push_str(&mut msg, "Mem"); }
+        analysis.Vk.Slot => { bytes.push_str(&mut msg, "Slot"); }
+    }
+    bytes.push_str(&mut msg, ") ");
+    bytes.push_str(&mut msg, msg_tail);
+    return fault_bytes(FK_MALFORMED, msg);
+}
+
+fn mask_at(o: u64, off: i64) -> Result<i64, Fault> {
+    if o > 0x7fff_ffff_ffff_ffffu64 { return Result.Err(bad("mask offset")); }
+    let oi = o as% i64;
+    if off > 0 && oi > 0x7fff_ffff_ffff_ffffi64 - off { return Result.Err(bad("mask offset")); }
+    return Result.Ok(oi + off);
+}
+
+impl Cg {
+    pub fn with_analysis(m: &model.Module, cx: &Ctx, f: u32, an: analysis.Analysis, long_branches: bool) -> Cg from m + cx {
+        let fi = f as usize;
+        let nv = m.fn_val_n.as_slice()[fi] as usize;
+        let nb = m.fn_blk_n.as_slice()[fi] as usize;
+        let mut a = asm.Asm.with_capacity(64, nb * 2 + 8);
+        a.set_long_branches(long_branches);
+        return Cg.{
+            m: m,
+            cx: cx,
+            f: f,
+            blk_lo: m.fn_blk_lo.as_slice()[fi],
+            val_lo: m.fn_val_lo.as_slice()[fi],
+            const_lo: m.fn_const_lo.as_slice()[fi],
+            rel: cx.release,
+            fx: cx.fx,
+            an: an,
+            walk: layout.MaskWalk.new(),
+            a: a,
+            vreg: col.filled(nv, NOREG),
+            gval: [NONE; 32],
+            fval: [NONE; 32],
+            gocc: 0,
+            focc: 0,
+            gdirty: 0,
+            fdirty: 0,
+            gpin: 0,
+            fpin: 0,
+            gtmp: 0,
+            ftmp: 0,
+            gstamp: [0u32; 32],
+            fstamp: [0u32; 32],
+            clock: 0,
+            labels: vec.Vec::<asm.Label>.new(),
+            traps: vec.Vec::<Trap>.new(),
+            cur: 0,
+            at: 0,
+            hint: NOREG,
+            line_site: NONE,
+            has_reserve: false,
+            reserve_off: 0,
+            reserve_below: 0,
+        };
+    }
+
+    pub fn new(m: &model.Module, cx: &Ctx, f: u32) -> Cg from m + cx {
+        return Cg.with_analysis(m, cx, f, analysis.Analysis.new(), false);
+    }
+
+    // ---- instructions and operands ----
+
+    pub fn op(&self, i: u32) -> u16 {
+        return link.ins_op(self.m, i);
+    }
+
+    pub fn ins_ty(&self, i: u32) -> u32 {
+        return link.ins_ty(self.m, i);
+    }
+
+    pub fn ins_res(&self, i: u32) -> u32 {
+        return link.ins_res(self.m, i);
+    }
+
+    pub fn site(&self, i: u32) -> u32 {
+        if (i as usize) < self.m.ins_site.len() { return self.m.ins_site.as_slice()[i as usize]; }
+        return NONE;
+    }
+
+    pub fn args(&self, i: u32) -> Args {
+        let iu = i as usize;
+        return Args.{ lo: self.m.ins_opnd_lo.as_slice()[iu], n: self.m.ins_opnd_n.as_slice()[iu] };
+    }
+
+    pub fn opnd(&self, idx: u32) -> Opnd {
+        let k = idx as usize;
+        return Opnd.{ kind: self.m.opnd_kind.as_slice()[k], id: self.m.opnd_id.as_slice()[k] };
+    }
+
+    pub fn arg(&self, a: Args, k: u32) -> Result<Opnd, Fault> {
+        if k >= a.n { return Result.Err(bad("missing operand")); }
+        return Result.Ok(self.opnd(a.lo + k));
+    }
+
+    pub fn tgt_args(&self, t: usize) -> Args {
+        return Args.{ lo: self.m.tgt_opnd_lo.as_slice()[t], n: self.m.tgt_opnd_n.as_slice()[t] };
+    }
+
+    pub fn fused_of(&self, blk: usize) -> u32 {
+        let fs = self.an.fused.as_slice();
+        if blk < fs.len() { return fs[blk]; }
+        return NONE;
+    }
+
+    // ---- values and types ----
+
+    pub fn val_tid(&self, v: u32) -> u32 {
+        let vi = (self.val_lo as usize) + (v as usize);
+        if (v as usize) < (self.m.fn_val_n.as_slice()[self.f as usize] as usize) && vi < self.m.val_ty.len() {
+            return self.m.val_ty.as_slice()[vi];
+        }
+        return NONE;
+    }
+
+    pub fn vty(&self, v: u32) -> abi.Ty {
+        let t = self.val_tid(v);
+        if t == NONE { return abi.Ty.Bad(abi.BAD_TYPE_ID); }
+        return self.cx.ty(t);
+    }
+
+    pub fn home(&self, v: u32) -> i64 {
+        let hs = self.an.home.as_slice();
+        if (v as usize) < hs.len() { return hs[v as usize] as i64; }
+        return 0;
+    }
+
+    pub fn vkind(&self, v: u32) -> analysis.Vk {
+        let ks = self.an.kind.as_slice();
+        if (v as usize) < ks.len() { return ks[v as usize]; }
+        return analysis.Vk.Dead;
+    }
+
+    pub fn owned(&self, v: u32) -> Option<u8> {
+        let os = self.an.own.as_slice();
+        if (v as usize) < os.len() {
+            let r = os[v as usize];
+            if r != NOREG { return Option.Some(r); }
+        }
+        return Option.None;
+    }
+
+    pub fn cached(&self, v: u32) -> Option<u8> {
+        match self.owned(v) {
+            Option.Some(r) => { return Option.Some(r); }
+            Option.None => {}
+        }
+        let vs = self.vreg.as_slice();
+        if (v as usize) < vs.len() && vs[v as usize] != NOREG {
+            return Option.Some(vs[v as usize]);
+        }
+        return Option.None;
+    }
+
+    pub fn vregs(&self) -> bool {
+        return self.cx.release;
+    }
+
+    pub fn is_vec(&self, v: u32) -> bool {
+        return match self.vkind(v) {
+            analysis.Vk.Mem(abi.Ty.Vec(_)) => true,
+            _ => false,
+        };
+    }
+
+    pub fn vec_reg(&self, v: u32) -> Option<u8> {
+        if !self.is_vec(v) { return Option.None; }
+        return self.cached(v);
+    }
+
+    // ---- constants ----
+
+    pub fn konst(&self, o: Opnd) -> (u8, u64) {
+        let m = self.m;
+        if o.kind != model.O_CONST || o.id >= m.fn_const_n.as_slice()[self.f as usize] {
+            return (255u8, 0u64);
+        }
+        let c = (self.const_lo + o.id) as usize;
+        return (m.const_kind.as_slice()[c], m.const_bits.as_slice()[c]);
+    }
+
+    pub fn int_const(&self, o: Opnd) -> Option<arith.I128> {
+        let (k, b) = self.konst(o);
+        if k != model.C_INT { return Option.None; }
+        let w = b as usize;
+        return Option.Some(arith.I128.{ hi: self.m.wide.hi.as_slice()[w], lo: self.m.wide.lo.as_slice()[w] });
+    }
+
+    pub fn int_bits(&self, o: Opnd) -> Option<u64> {
+        match self.int_const(o) {
+            Option.Some(c) => { return Option.Some(c.lo); }
+            Option.None => { return Option.None; }
+        }
+    }
+
+    pub fn half_bits(&self, o: Opnd) -> Option<u64> {
+        let (k, b) = self.konst(o);
+        if k == model.C_F16 || k == model.C_BF16 { return Option.Some(b & 0xffff); }
+        return Option.None;
+    }
+
+    pub fn float_bits(&self, o: Opnd) -> Option<u64> {
+        let (k, b) = self.konst(o);
+        if k == model.C_F32 { return Option.Some(b & 0xffff_ffff); }
+        if k == model.C_F64 { return Option.Some(b); }
+        return Option.None;
+    }
+
+    pub fn scalar_const_bits(&self, o: Opnd) -> Option<u64> {
+        match self.int_bits(o) {
+            Option.Some(b) => { return Option.Some(b); }
+            Option.None => {}
+        }
+        match self.half_bits(o) {
+            Option.Some(b) => { return Option.Some(b); }
+            Option.None => {}
+        }
+        return self.float_bits(o);
+    }
+
+    pub fn otype(&self, o: Opnd) -> Option<abi.Ty> {
+        if o.kind == model.O_VALUE { return Option.Some(self.vty(o.id)); }
+        if o.kind == model.O_CONST {
+            let (k, _) = self.konst(o);
+            if k == model.C_F16 { return Option.Some(abi.Ty.Sc(abi.Sc.F16)); }
+            if k == model.C_BF16 { return Option.Some(abi.Ty.Sc(abi.Sc.BF16)); }
+            if k == model.C_F32 { return Option.Some(abi.Ty.Sc(abi.Sc.F32)); }
+            if k == model.C_F64 { return Option.Some(abi.Ty.Sc(abi.Sc.F64)); }
+            return Option.None;
+        }
+        if o.kind == model.O_STR || o.kind == model.O_FUNC { return Option.Some(abi.Ty.Fat); }
+        return Option.None;
+    }
+
+    // ---- addressing and block memory helpers ----
+
+    pub fn addr(&mut self, base: asm.Reg, off: i64, scale: u32) -> Result<inst.Addr, Fault> {
+        if fits(off, scale) { return Result.Ok(inst.Addr.Off(base, off)); }
+        self.add_imm(s17(), base, off)?;
+        return Result.Ok(inst.Addr.Off(s17(), 0));
+    }
+
+    // `rd = rn + imm` (`|imm| >= 16 MiB` uses `rd` or `x17` when `rd == rn` or `sp`).
+    pub fn add_imm(&mut self, rd: asm.Reg, rn: asm.Reg, imm: i64) -> Result<(), Fault> {
+        let op = if imm >= 0 then inst.AddSub.Add else inst.AddSub.Sub;
+        let mag = if imm >= 0 then imm as% u64 else 0u64 -% (imm as% u64);
+        if mag < 4096 {
+            if mag == 0 && rd.num() == rn.num() { return Result.Ok(()); }
+            ck(self.a.addsub_imm(op, X, rd, rn, mag))?;
+        } else if mag < (1u64 << 24) {
+            ck(self.a.addsub_imm(op, X, rd, rn, mag & ~0xfffu64))?;
+            if (mag & 0xfffu64) != 0 {
+                ck(self.a.addsub_imm(op, X, rd, rd, mag & 0xfffu64))?;
+            }
+        } else {
+            let t = if rd.num() != rn.num() && !rd.is_sp() then rd else s17();
+            if t.num() == rn.num() {
+                return Result.Err(bad("add_imm: a large offset from x17 into x17 or sp has no temporary"));
+            }
+            ck(self.a.mov_imm(X, t, imm as% u64))?;
+            ck(self.a.addsub_reg(inst.AddSub.Add, X, rd, rn, t, inst.Shift.Lsl, 0))?;
+        }
+        return Result.Ok(());
+    }
+
+    // Integer load (`signed`: sign-extends sub-64-bit loads to 64 bits).
+    pub fn ld(&mut self, sz: inst.MemSize, signed: bool, rt: asm.Reg, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        let sc = sz.scale();
+        let mut ad = inst.Addr.Off(rt, 0);
+        if fits(off, sc) || rt.is_zr() {
+            ad = self.addr(base, off, sc)?;
+        } else {
+            self.add_imm(rt, base, off)?;
+        }
+        let is_x = match sz {
+            inst.MemSize.X => true,
+            _ => false,
+        };
+        if signed && !is_x {
+            return ck(self.a.ldrs(sz, X, rt, ad));
+        }
+        return ck(self.a.ldr(sz, rt, ad));
+    }
+
+    pub fn st(&mut self, sz: inst.MemSize, rt: asm.Reg, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        let ad = self.addr(base, off, sz.scale())?;
+        return ck(self.a.str(sz, rt, ad));
+    }
+
+    pub fn ldf(&mut self, vs: inst.VecSize, vt: asm.VReg, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        let ad = self.addr(base, off, vs.scale())?;
+        return ck(self.a.ldr_fp(vs, vt, ad));
+    }
+
+    pub fn stf(&mut self, vs: inst.VecSize, vt: asm.VReg, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        let ad = self.addr(base, off, vs.scale())?;
+        return ck(self.a.str_fp(vs, vt, ad));
+    }
+
+    pub fn ld_bytes(&mut self, r: asm.VReg, size: u8, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        if size == 16 { return self.ldf(inst.VecSize.Q, r, base, off); }
+        if size == 8 { return self.ldf(inst.VecSize.D, r, base, off); }
+        if size == 4 { return self.ldf(inst.VecSize.S, r, base, off); }
+        self.ld(inst.MemSize.H, false, s15(), base, off)?;
+        return ck(self.a.fmov_from_gpr(asm.Fp.S, r, s15()));
+    }
+
+    pub fn st_bytes(&mut self, r: asm.VReg, size: u8, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        if size == 16 { return self.stf(inst.VecSize.Q, r, base, off); }
+        if size == 8 { return self.stf(inst.VecSize.D, r, base, off); }
+        if size == 4 { return self.stf(inst.VecSize.S, r, base, off); }
+        ck(self.a.umov(enc.Lane.H, s15(), r, 0))?;
+        return self.st(inst.MemSize.H, s15(), base, off);
+    }
+
+    pub fn memcpy(&mut self, db: asm.Reg, doff: i64, sb: asm.Reg, soff: i64, size: u32) -> Result<(), Fault> {
+        if size == 0 { return Result.Ok(()); }
+        let n = size as i64;
+        let small = n <= 128;
+        let mut odb = db;
+        let mut odoff = doff;
+        if !(small && doff >= 0 && doff + n <= 4095) {
+            self.add_imm(s17(), db, doff)?;
+            odb = s17();
+            odoff = 0;
+        }
+        let mut osb = sb;
+        let mut osoff = soff;
+        if !(small && soff >= 0 && soff + n <= 4095) {
+            self.add_imm(s16(), sb, soff)?;
+            osb = s16();
+            osoff = 0;
+        }
+        if small { return self.copy_chunks(odb, odoff, osb, osoff, n); }
+        ck(self.a.mov_imm(X, s15(), (n / 16) as% u64))?;
+        let l = self.a.new_label();
+        ck(self.a.bind(l))?;
+        ck(self.a.ldr_fp(inst.VecSize.Q, v31(), inst.Addr.Post(s16(), 16)))?;
+        ck(self.a.str_fp(inst.VecSize.Q, v31(), inst.Addr.Post(s17(), 16)))?;
+        ck(self.a.addsub_imm(inst.AddSub.Subs, X, s15(), s15(), 1))?;
+        ck(self.a.b_cond(asm.Cond.Ne, l))?;
+        return self.copy_chunks(s17(), 0, s16(), 0, n % 16);
+    }
+
+    fn copy_chunks(&mut self, db: asm.Reg, doff: i64, sb: asm.Reg, soff: i64, n: i64) -> Result<(), Fault> {
+        let mut k: i64 = 0;
+        while k < n {
+            let rem = n - k;
+            let bits = ((doff + k) as% u64) | ((soff + k) as% u64) | 16u64;
+            let mut al = bits.ctz();
+            if al > 4 { al = 4; }
+            let mut c = 1i64 << (al as% i64);
+            while c > rem {
+                c = c >> 1;
+            }
+            let d = inst.Addr.Off(db, doff + k);
+            let s = inst.Addr.Off(sb, soff + k);
+            if c == 16 {
+                ck(self.a.ldr_fp(inst.VecSize.Q, v31(), s))?;
+                ck(self.a.str_fp(inst.VecSize.Q, v31(), d))?;
+            } else {
+                let sz = if c == 8 then inst.MemSize.X else if c == 4 then inst.MemSize.W else if c == 2 then inst.MemSize.H else inst.MemSize.B;
+                ck(self.a.ldr(sz, s15(), s))?;
+                ck(self.a.str(sz, s15(), d))?;
+            }
+            k = k + c;
+        }
+        return Result.Ok(());
+    }
+
+    pub fn memzero(&mut self, base: asm.Reg, off: i64, size: u32) -> Result<(), Fault> {
+        let n = size as i64;
+        if n == 0 { return Result.Ok(()); }
+        let mut obase = base;
+        let mut ooff = off;
+        let mut on = n;
+        if !(n <= 128 && off >= 0 && off + n <= 4095) {
+            self.add_imm(s17(), base, off)?;
+            if n > 128 {
+                ck(self.a.mov_imm(X, s15(), (n / 8) as% u64))?;
+                let l = self.a.new_label();
+                ck(self.a.bind(l))?;
+                ck(self.a.str(inst.MemSize.X, ZR, inst.Addr.Post(s17(), 8)))?;
+                ck(self.a.addsub_imm(inst.AddSub.Subs, X, s15(), s15(), 1))?;
+                ck(self.a.b_cond(asm.Cond.Ne, l))?;
+                on = n % 8;
+            }
+            obase = s17();
+            ooff = 0;
+        }
+        let mut k: i64 = 0;
+        while k < on {
+            let rem = on - k;
+            let bits = ((ooff + k) as% u64) | 8u64;
+            let mut al = bits.ctz();
+            if al > 3 { al = 3; }
+            let mut c = 1i64 << (al as% i64);
+            while c > rem {
+                c = c >> 1;
+            }
+            let sz = if c == 8 then inst.MemSize.X else if c == 4 then inst.MemSize.W else if c == 2 then inst.MemSize.H else inst.MemSize.B;
+            ck(self.a.str(sz, ZR, inst.Addr.Off(obase, ooff + k)))?;
+            k = k + c;
+        }
+        return Result.Ok(());
+    }
+
+    // ---- register cache ----
+
+    pub fn touch_g(&mut self, r: u8) {
+        self.clock = self.clock + 1;
+        self.gstamp[r as usize] = self.clock;
+        self.gpin = self.gpin | (1u32 << (r as u32));
+    }
+
+    pub fn touch_f(&mut self, r: u8) {
+        self.clock = self.clock + 1;
+        self.fstamp[r as usize] = self.clock;
+        self.fpin = self.fpin | (1u32 << (r as u32));
+    }
+
+    fn lru(mask: u32, stamps: &[u32; 32]) -> u8 {
+        let mut best: u8 = NOREG;
+        let mut bs: u32 = 0xffff_ffff;
+        let mut m = mask;
+        while m != 0 {
+            let r = m.ctz() as% u8;
+            m = m & (m - 1);
+            if stamps[r as usize] < bs {
+                bs = stamps[r as usize];
+                best = r;
+            }
+        }
+        return best;
+    }
+
+    fn store_home(&mut self, v: u32, r: u8, fp: bool) -> Result<(), Fault> {
+        let off = self.home(v);
+        if fp {
+            let vs = match self.vkind(v) {
+                analysis.Vk.Fpr(s) => vec_size(s.vsize_code()),
+                analysis.Vk.Mem(abi.Ty.Vec(vt)) => vec_size(vt.home_vsize()),
+                _ => inst.VecSize.D,
+            };
+            return self.stf(vs, vr(r), SP, off);
+        }
+        return self.st(inst.MemSize.X, xr(r), SP, off);
+    }
+
+    fn evict_g(&mut self, r: u8) -> Result<(), Fault> {
+        let v = self.gval[r as usize];
+        let bit = 1u32 << (r as u32);
+        if v != NONE {
+            if (self.gdirty & bit) != 0 { self.store_home(v, r, false)?; }
+            self.vreg.as_mut_slice()[v as usize] = NOREG;
+        }
+        self.gval[r as usize] = NONE;
+        self.gocc = self.gocc & ~bit;
+        self.gdirty = self.gdirty & ~bit;
+        return Result.Ok(());
+    }
+
+    fn evict_f(&mut self, r: u8) -> Result<(), Fault> {
+        let v = self.fval[r as usize];
+        let bit = 1u32 << (r as u32);
+        if v != NONE {
+            if (self.fdirty & bit) != 0 { self.store_home(v, r, true)?; }
+            self.vreg.as_mut_slice()[v as usize] = NOREG;
+        }
+        self.fval[r as usize] = NONE;
+        self.focc = self.focc & ~bit;
+        self.fdirty = self.fdirty & ~bit;
+        return Result.Ok(());
+    }
+
+    pub fn alloc_g(&mut self) -> Result<asm.Reg, Fault> {
+        let free = GPOOL & ~self.gocc & ~self.gtmp & ~self.gpin;
+        let mut r: u8 = NOREG;
+        if free != 0 {
+            let pref = free & 0x7e00u32;
+            r = (if pref != 0 then pref else free).ctz() as% u8;
+        } else {
+            r = Cg.lru(GPOOL & ~self.gpin & ~self.gtmp, &self.gstamp);
+            if r == NOREG { return Result.Err(unsup("out of general registers")); }
+            self.evict_g(r)?;
+        }
+        self.touch_g(r);
+        return Result.Ok(xr(r));
+    }
+
+    pub fn alloc_f(&mut self) -> Result<asm.VReg, Fault> {
+        let free = FPOOL & ~self.focc & ~self.ftmp & ~self.fpin;
+        let mut r: u8 = NOREG;
+        if free != 0 {
+            let pref = free & 0x3fff_0000u32;
+            r = (if pref != 0 then pref else free).ctz() as% u8;
+        } else {
+            r = Cg.lru(FPOOL & ~self.fpin & ~self.ftmp, &self.fstamp);
+            if r == NOREG { return Result.Err(unsup("out of FP registers")); }
+            self.evict_f(r)?;
+        }
+        self.touch_f(r);
+        return Result.Ok(vr(r));
+    }
+
+    pub fn tmp_g(&mut self) -> Result<asm.Reg, Fault> {
+        let r = self.alloc_g()?;
+        self.gtmp = self.gtmp | (1u32 << (r.num() as u32));
+        return Result.Ok(r);
+    }
+
+    pub fn tmp_f(&mut self) -> Result<asm.VReg, Fault> {
+        let r = self.alloc_f()?;
+        self.ftmp = self.ftmp | (1u32 << (r.num() as u32));
+        return Result.Ok(r);
+    }
+
+    pub fn bind_g(&mut self, v: u32, r: u8, dirty: bool) {
+        let bit = 1u32 << (r as u32);
+        self.gval[r as usize] = v;
+        self.vreg.as_mut_slice()[v as usize] = r;
+        self.gocc = self.gocc | bit;
+        if dirty { self.gdirty = self.gdirty | bit; }
+    }
+
+    pub fn bind_f(&mut self, v: u32, r: u8, dirty: bool) {
+        let bit = 1u32 << (r as u32);
+        self.fval[r as usize] = v;
+        self.vreg.as_mut_slice()[v as usize] = r;
+        self.focc = self.focc | bit;
+        if dirty { self.fdirty = self.fdirty | bit; }
+    }
+
+    // Moves vector `s` into `d` matching a home load (zeros upper half when below 16 bytes).
+    pub fn vec_move(&mut self, d: asm.VReg, s: asm.VReg, vt: abi.VTy) -> Result<(), Fault> {
+        if vt.size != 16 {
+            self.a.fmov(asm.Fp.D, d, s);
+        } else if d.num() != s.num() {
+            ck(self.a.vmov(enc.Arr.B16, d, s))?;
+        }
+        return Result.Ok(());
+    }
+
+    pub fn use_vec(&mut self, o: Opnd, vt: abi.VTy) -> Result<asm.VReg, Fault> {
+        if self.vregs() && o.kind == model.O_VALUE {
+            match self.vec_reg(o.id) {
+                Option.Some(r) => {
+                    self.touch_f(r);
+                    return Result.Ok(vr(r));
+                }
+                Option.None => {}
+            }
+            let r = self.alloc_f()?;
+            self.load_vec(r, o, vt)?;
+            self.bind_f(o.id, r.num(), false);
+            return Result.Ok(r);
+        }
+        let r = self.tmp_f()?;
+        self.load_vec(r, o, vt)?;
+        return Result.Ok(r);
+    }
+
+    pub fn dst_vec(&mut self, v: u32) -> Result<asm.VReg, Fault> {
+        match self.owned(v) {
+            Option.Some(r) => { return Result.Ok(vr(r)); }
+            Option.None => {}
+        }
+        match self.take_hint(v) {
+            Option.Some(r) => { return Result.Ok(vr(r)); }
+            Option.None => {}
+        }
+        return self.tmp_f();
+    }
+
+    pub fn def_vec(&mut self, v: u32, r: asm.VReg, vt: abi.VTy) -> Result<(), Fault> {
+        if !self.vregs() {
+            return self.stf(vec_size(vt.home_vsize()), r, SP, self.home(v));
+        }
+        match self.cached(v) {
+            Option.Some(d) => { return self.vec_move(vr(d), r, vt); }
+            Option.None => {}
+        }
+        match self.take_hint(v) {
+            Option.Some(d) => { return self.vec_move(vr(d), r, vt); }
+            Option.None => {}
+        }
+        let rn = r.num();
+        let free = (FPOOL & (1u32 << (rn as u32))) != 0 && self.fval[rn as usize] == NONE;
+        let mut d = r;
+        if !free { d = self.alloc_f()?; }
+        self.vec_move(d, r, vt)?;
+        self.bind_f(v, d.num(), true);
+        return Result.Ok(());
+    }
+
+    pub fn load_vec(&mut self, vd: asm.VReg, o: Opnd, vt: abi.VTy) -> Result<(), Fault> {
+        if o.kind != model.O_VALUE { return Result.Err(bad("vector operand must be a value")); }
+        match self.vec_reg(o.id) {
+            Option.Some(r) => { return self.vec_move(vd, vr(r), vt); }
+            Option.None => {}
+        }
+        return self.ldf(vec_size(vt.home_vsize()), vd, SP, self.home(o.id));
+    }
+
+    pub fn use_g(&mut self, o: Opnd) -> Result<asm.Reg, Fault> {
+        if o.kind == model.O_VALUE {
+            let v = o.id;
+            let k = self.vkind(v);
+            let is_gpr_like = match k {
+                analysis.Vk.Gpr(_) | analysis.Vk.Slot => true,
+                _ => false,
+            };
+            if is_gpr_like {
+                match self.cached(v) {
+                    Option.Some(r) => {
+                        self.touch_g(r);
+                        return Result.Ok(xr(r));
+                    }
+                    Option.None => {}
+                }
+            }
+            match k {
+                analysis.Vk.Gpr(_) => {
+                    let r = self.alloc_g()?;
+                    self.ld(inst.MemSize.X, false, r, SP, self.home(v))?;
+                    self.bind_g(v, r.num(), false);
+                    return Result.Ok(r);
+                }
+                analysis.Vk.Slot => {
+                    let r = self.alloc_g()?;
+                    self.add_imm(r, SP, self.home(v))?;
+                    self.bind_g(v, r.num(), false);
+                    return Result.Ok(r);
+                }
+                _ => { return Result.Err(bad_v_use(v, k, "used as an integer register")); }
+            }
+        }
+        if o.kind == model.O_CONST {
+            let mut bits: u64 = 0;
+            match self.int_bits(o) {
+                Option.Some(b) => { bits = b; }
+                Option.None => {
+                    match self.half_bits(o) {
+                        Option.Some(b) => { bits = b; }
+                        Option.None => { return Result.Err(bad("float constant in an integer position")); }
+                    }
+                }
+            }
+            let r = self.tmp_g()?;
+            ck(self.a.mov_imm(X, r, bits))?;
+            return Result.Ok(r);
+        }
+        if o.kind == model.O_FUNC {
+            let r = self.tmp_g()?;
+            let s = self.cx.func_sym(o.id)?;
+            ck(self.a.addr_of_sym(r, s, 0))?;
+            return Result.Ok(r);
+        }
+        return Result.Err(bad("string or type operand in a scalar position"));
+    }
+
+    pub fn mat_f(&mut self, vd: asm.VReg, fp: asm.Fp, bits: u64) -> Result<(), Fault> {
+        let is_s = match fp {
+            asm.Fp.S => true,
+            asm.Fp.D => false,
+        };
+        let val = if is_s then (mem.f32_from_bits(bits as% u32) as f64) else mem.f64_from_bits(bits);
+        if bits == 0 {
+            return ck(self.a.fmov_from_gpr(fp, vd, ZR));
+        }
+        if val == val && asm.encode_fp8(val).is_some() {
+            return ck(self.a.fmov_imm(fp, vd, val));
+        }
+        let w = if is_s then W else X;
+        ck(self.a.mov_imm(w, s15(), bits))?;
+        return ck(self.a.fmov_from_gpr(fp, vd, s15()));
+    }
+
+    pub fn use_f(&mut self, o: Opnd, _sc: abi.Sc) -> Result<asm.VReg, Fault> {
+        if o.kind == model.O_VALUE {
+            let v = o.id;
+            let k = self.vkind(v);
+            match k {
+                analysis.Vk.Fpr(s) => {
+                    match self.cached(v) {
+                        Option.Some(r) => {
+                            self.touch_f(r);
+                            return Result.Ok(vr(r));
+                        }
+                        Option.None => {}
+                    }
+                    let r = self.alloc_f()?;
+                    self.ldf(vec_size(s.vsize_code()), r, SP, self.home(v))?;
+                    self.bind_f(v, r.num(), false);
+                    return Result.Ok(r);
+                }
+                _ => { return Result.Err(bad_v_use(v, k, "used as an FP register")); }
+            }
+        }
+        if o.kind == model.O_CONST {
+            match self.float_bits(o) {
+                Option.Some(bits) => {
+                    let r = self.tmp_f()?;
+                    self.mat_f(r, _sc.fp(), bits)?;
+                    return Result.Ok(r);
+                }
+                Option.None => { return Result.Err(bad("int constant in a float position")); }
+            }
+        }
+        return Result.Err(bad("non-float operand in a float position"));
+    }
+
+    pub fn take_hint(&mut self, v: u32) -> Option<u8> {
+        let r = self.hint;
+        self.hint = NOREG;
+        if r == NOREG { return Option.None; }
+        self.vreg.as_mut_slice()[v as usize] = r;
+        return Option.Some(r);
+    }
+
+    pub fn def_g(&mut self, v: u32) -> Result<asm.Reg, Fault> {
+        match self.owned(v) {
+            Option.Some(r) => { return Result.Ok(xr(r)); }
+            Option.None => {}
+        }
+        match self.take_hint(v) {
+            Option.Some(r) => { return Result.Ok(xr(r)); }
+            Option.None => {}
+        }
+        let r = self.alloc_g()?;
+        self.bind_g(v, r.num(), true);
+        return Result.Ok(r);
+    }
+
+    pub fn def_f(&mut self, v: u32) -> Result<asm.VReg, Fault> {
+        match self.owned(v) {
+            Option.Some(r) => { return Result.Ok(vr(r)); }
+            Option.None => {}
+        }
+        match self.take_hint(v) {
+            Option.Some(r) => { return Result.Ok(vr(r)); }
+            Option.None => {}
+        }
+        let r = self.alloc_f()?;
+        self.bind_f(v, r.num(), true);
+        return Result.Ok(r);
+    }
+
+    pub fn release(&mut self, v: u32) {
+        if self.owned(v).is_some() { return; }
+        let mut r: u8 = 0;
+        match self.cached(v) {
+            Option.Some(x) => { r = x; }
+            Option.None => { return; }
+        }
+        let is_fpr = match self.vkind(v) {
+            analysis.Vk.Fpr(_) => true,
+            _ => false,
+        };
+        let fp = is_fpr || self.is_vec(v);
+        let held = if fp then self.fval[r as usize] else self.gval[r as usize];
+        if held != v {
+            self.vreg.as_mut_slice()[v as usize] = NOREG;
+            return;
+        }
+        let bit = 1u32 << (r as u32);
+        if fp {
+            self.fval[r as usize] = NONE;
+            self.focc = self.focc & ~bit;
+            self.fdirty = self.fdirty & ~bit;
+        } else {
+            self.gval[r as usize] = NONE;
+            self.gocc = self.gocc & ~bit;
+            self.gdirty = self.gdirty & ~bit;
+        }
+        self.vreg.as_mut_slice()[v as usize] = NOREG;
+    }
+
+    pub fn tmp_mark(&self) -> [u32; 4] {
+        return [self.gtmp, self.ftmp, self.gpin, self.fpin];
+    }
+
+    pub fn tmp_reset(&mut self, mark: [u32; 4]) {
+        self.gtmp = mark[0];
+        self.ftmp = mark[1];
+        self.gpin = mark[2];
+        self.fpin = mark[3];
+    }
+
+    pub fn end_inst(&mut self, i: u32, result: u32) {
+        self.gpin = 0;
+        self.fpin = 0;
+        self.gtmp = 0;
+        self.ftmp = 0;
+        let a = self.args(i);
+        let nv = self.vreg.len();
+        let cur = self.cur;
+        for k in 0..a.n {
+            let oi = (a.lo + k) as usize;
+            if self.an.is_last_use(oi) && self.m.opnd_kind.as_slice()[oi] == model.O_VALUE {
+                let v = self.m.opnd_id.as_slice()[oi] as usize;
+                if v < nv && self.an.end.as_slice()[v] == cur {
+                    self.release(v as% u32);
+                }
+            }
+        }
+        if result != NONE {
+            let ri = result as usize;
+            if ri < self.an.unused.len() && self.an.unused.as_slice()[ri] && self.an.end.as_slice()[ri] == cur {
+                self.release(result);
+            }
+        }
+    }
+
+    pub fn flush_all(&mut self) -> Result<(), Fault> {
+        let mut m = self.gdirty & self.gocc;
+        while m != 0 {
+            let r = m.ctz() as% u8;
+            m = m & (m - 1);
+            self.store_home(self.gval[r as usize], r, false)?;
+        }
+        let mut mf = self.fdirty & self.focc;
+        while mf != 0 {
+            let r = mf.ctz() as% u8;
+            mf = mf & (mf - 1);
+            self.store_home(self.fval[r as usize], r, true)?;
+        }
+        self.forget_all();
+        return Result.Ok(());
+    }
+
+    pub fn forget_all(&mut self) {
+        for r in 0..32usize {
+            let vg = self.gval[r];
+            if vg != NONE {
+                self.vreg.as_mut_slice()[vg as usize] = NOREG;
+                self.gval[r] = NONE;
+            }
+            let vf = self.fval[r];
+            if vf != NONE {
+                self.vreg.as_mut_slice()[vf as usize] = NOREG;
+                self.fval[r] = NONE;
+            }
+        }
+        self.gocc = 0;
+        self.focc = 0;
+        self.gdirty = 0;
+        self.fdirty = 0;
+        self.gpin = 0;
+        self.fpin = 0;
+        self.gtmp = 0;
+        self.ftmp = 0;
+    }
+
+    pub fn flush_live_out(&mut self) -> Result<(), Fault> {
+        let cur = self.cur;
+        let mut m = self.gdirty & self.gocc;
+        while m != 0 {
+            let r = m.ctz() as% u8;
+            m = m & (m - 1);
+            let v = self.gval[r as usize];
+            if self.an.end.as_slice()[v as usize] > cur {
+                self.store_home(v, r, false)?;
+                self.gdirty = self.gdirty & ~(1u32 << (r as u32));
+            }
+        }
+        let mut mf = self.fdirty & self.focc;
+        while mf != 0 {
+            let r = mf.ctz() as% u8;
+            mf = mf & (mf - 1);
+            let v = self.fval[r as usize];
+            if self.an.end.as_slice()[v as usize] > cur {
+                self.store_home(v, r, true)?;
+                self.fdirty = self.fdirty & ~(1u32 << (r as u32));
+            }
+        }
+        return Result.Ok(());
+    }
+
+    // ---- traps, source lines, and scratch copies ----
+
+    pub fn trap(&mut self, kind: u8, site: u32) -> asm.Label {
+        let ts = self.traps.as_slice();
+        for idx in 0..ts.len() {
+            if ts[idx].kind == kind && ts[idx].site == site {
+                return ts[idx].label;
+            }
+        }
+        let l = self.a.new_label();
+        self.traps.push(Trap.{ kind: kind, site: site, label: l });
+        return l;
+    }
+
+    pub fn line(&mut self, s: u32) {
+        if s == self.line_site || s == NONE { return; }
+        self.line_site = s;
+        let si = s as usize;
+        if si < self.cx.line_file.len() {
+            let f = self.cx.line_file.as_slice()[si];
+            if f != NONE {
+                self.a.line(f, self.cx.line_line.as_slice()[si], self.cx.line_col.as_slice()[si]);
+            }
+        }
+    }
+
+    pub fn put(&mut self, o: Opnd, t: abi.Ty, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        match t {
+            abi.Ty.Sc(s) => {
+                let sz = mem_size(s.msize_code());
+                if o.kind == model.O_VALUE {
+                    match self.cached(o.id) {
+                        Option.Some(r) => {
+                            match self.vkind(o.id) {
+                                analysis.Vk.Fpr(fs) => { return self.stf(vec_size(fs.vsize_code()), vr(r), base, off); }
+                                _ => { return self.st(sz, xr(r), base, off); }
+                            }
+                        }
+                        Option.None => {}
+                    }
+                    let k = self.vkind(o.id);
+                    match k {
+                        analysis.Vk.Slot => {
+                            self.add_imm(s15(), SP, self.home(o.id))?;
+                        }
+                        analysis.Vk.Gpr(_) | analysis.Vk.Fpr(_) => {
+                            self.ld(inst.MemSize.X, false, s15(), SP, self.home(o.id))?;
+                        }
+                        _ => { return Result.Err(bad_v_use(o.id, k, "as a scalar")); }
+                    }
+                } else if o.kind == model.O_CONST {
+                    let mut bits: u64 = 0;
+                    match self.scalar_const_bits(o) {
+                        Option.Some(b) => { bits = b; }
+                        Option.None => { return Result.Err(bad("constant")); }
+                    }
+                    if bits == 0 { return self.st(sz, ZR, base, off); }
+                    ck(self.a.mov_imm(X, s15(), bits))?;
+                } else if o.kind == model.O_FUNC {
+                    let sym = self.cx.func_sym(o.id)?;
+                    ck(self.a.addr_of_sym(s15(), sym, 0))?;
+                } else {
+                    return Result.Err(bad("string or type operand as a scalar"));
+                }
+                return self.st(sz, s15(), base, off);
+            }
+            abi.Ty.Fat | abi.Ty.Vec(_) | abi.Ty.Mem.{ size: _, al: _ } => {
+                let is_fat = match t {
+                    abi.Ty.Fat => true,
+                    _ => false,
+                };
+                if o.kind == model.O_VALUE {
+                    match t {
+                        abi.Ty.Vec(vt) => {
+                            match self.vec_reg(o.id) {
+                                Option.Some(r) => { return self.st_bytes(vr(r), vt.size, base, off); }
+                                Option.None => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                    return self.memcpy(base, off, SP, self.home(o.id), t.size());
+                }
+                if o.kind == model.O_STR && is_fat {
+                    let (sym, so, len) = self.cx.str_ref(self.m, o.id)?;
+                    ck(self.a.addr_of_sym(s15(), sym, so))?;
+                    self.st(inst.MemSize.X, s15(), base, off)?;
+                    ck(self.a.mov_imm(X, s15(), len))?;
+                    return self.st(inst.MemSize.X, s15(), base, off + 8);
+                }
+                if o.kind == model.O_FUNC && is_fat {
+                    self.put_code(o, base, off)?;
+                    return self.st(inst.MemSize.X, ZR, base, off + 8);
+                }
+                return Result.Err(bad("aggregate operand must be a value"));
+            }
+            abi.Ty.Bad(code) => { return Result.Err(abi.ty_fault(code)); }
+        }
+    }
+
+    pub fn put_code(&mut self, o: Opnd, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        if o.kind != model.O_FUNC { return Result.Err(bad("fn.make code must be a fn item")); }
+        let sym = self.cx.func_sym(o.id)?;
+        ck(self.a.addr_of_sym(s15(), sym, 0))?;
+        return self.st(inst.MemSize.X, s15(), base, off);
+    }
+
+    pub fn take(&mut self, v: u32, t: abi.Ty, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        match t {
+            abi.Ty.Sc(s) => {
+                if s.is_fp() {
+                    let r = self.def_f(v)?;
+                    return self.ldf(vec_size(s.vsize_code()), r, base, off);
+                }
+                let r = self.def_g(v)?;
+                self.ld(mem_size(s.msize_code()), s.signed(), r, base, off)?;
+                let is_bool = match s {
+                    abi.Sc.Bool => true,
+                    _ => false,
+                };
+                if is_bool {
+                    ck(self.a.cmp_imm(W, r, 0))?;
+                    ck(self.a.cset(W, r, asm.Cond.Ne))?;
+                }
+                return Result.Ok(());
+            }
+            abi.Ty.Fat | abi.Ty.Mem.{ size: _, al: _ } => {
+                return self.memcpy(SP, self.home(v), base, off, t.size());
+            }
+            abi.Ty.Vec(vt) => {
+                let is_mask = match vt.kind {
+                    abi.LaneKind.Mask => true,
+                    _ => false,
+                };
+                if self.vregs() {
+                    let r = self.tmp_f()?;
+                    self.ld_bytes(r, vt.size, base, off)?;
+                    if is_mask {
+                        ck(self.a.vbin(enc.VBin.Cmtst, enc_arr(vt.arr_code()), r, r, r))?;
+                    }
+                    return self.def_vec(v, r, vt);
+                }
+                let h = self.home(v);
+                self.memcpy(SP, h, base, off, t.size())?;
+                if is_mask {
+                    let vs = vec_size(vt.home_vsize());
+                    self.ldf(vs, v31(), SP, h)?;
+                    ck(self.a.vbin(enc.VBin.Cmtst, enc_arr(vt.arr_code()), v31(), v31(), v31()))?;
+                    self.stf(vs, v31(), SP, h)?;
+                }
+                return Result.Ok(());
+            }
+            abi.Ty.Bad(code) => { return Result.Err(abi.ty_fault(code)); }
+        }
+    }
+
+    pub fn norm_masks(&mut self, t: u32, base: asm.Reg, off: i64) -> Result<(), Fault> {
+        let mut steps = vec.Vec::<layout.MaskStep>.new();
+        if !self.walk.steps(&self.cx.layouts, self.m, t, layout.MASK_STEPS_MAX, &mut steps) {
+            return Result.Err(unsup("a load of an aggregate holding too many masks"));
+        }
+        let nsteps = steps.len();
+        let mut end_idx = vec.Vec::<usize>.new();
+        let mut end_lbl = vec.Vec::<asm.Label>.new();
+        for k in 0..nsteps {
+            let stp = steps.as_slice()[k];
+            if stp.kind == layout.STEP_LANES {
+                let (ok, bits, n) = vtypes.mask_shape(self.m, stp.ty);
+                if !ok { return Result.Err(bad("mask step of a non-mask type")); }
+                let size = (bits / 8) * n;
+                let vsz: u8 = if size < 16 then size as% u8 else 16u8;
+                let vt = abi.VTy.{ size: vsz, lane: abi.lane_of(bits / 8), kind: abi.LaneKind.Mask };
+                let arr = enc_arr(vt.arr_code());
+                let base_off = mask_at(stp.off, off)?;
+                let mut c: u32 = 0;
+                while c < size {
+                    let a = base_off + (c as i64);
+                    self.ld_bytes(v31(), vt.size, base, a)?;
+                    ck(self.a.vbin(enc.VBin.Cmtst, arr, v31(), v31(), v31()))?;
+                    self.st_bytes(v31(), vt.size, base, a)?;
+                    c = c + 16;
+                }
+            } else {
+                let at_off = mask_at(stp.off, off)?;
+                self.ld(inst.MemSize.W, false, s15(), base, at_off)?;
+                ck(self.a.mov_imm(W, s16(), stp.tag as u64))?;
+                ck(self.a.cmp(W, s15(), s16()))?;
+                let l = self.a.new_label();
+                ck(self.a.b_cond(asm.Cond.Ne, l))?;
+                end_idx.push(k + 1 + stp.skip);
+                end_lbl.push(l);
+            }
+            while end_idx.len() > 0 && end_idx.as_slice()[end_idx.len() - 1] == k + 1 {
+                let _ = end_idx.pop();
+                match end_lbl.pop() {
+                    Option.Some(l) => { ck(self.a.bind(l))?; }
+                    Option.None => {}
+                }
+            }
+        }
+        return Result.Ok(());
+    }
+}

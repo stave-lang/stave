@@ -1,22 +1,29 @@
 // `betool fns FILE`: loads IR text FILE and prints the code of every fn with a body, each
-// compiled on its own (`x64.func.compile`) for the target, mode, and level the text names, with
-// the symbols a fn refers to named by their role (`x64.roles`), so the text needs no symbol
-// table: the per-fn text of the gate `x64fn` (tools/ci-step/be-gate/x64fn.sh states the format).
+// compiled on its own (`x64.func.compile` or `a64.func.compile`) for the target, mode, and level
+// the text names, with the symbols a fn refers to named by their role (`x64.roles` /
+// `a64.roles`), so the text needs no symbol table: the per-fn text of `x64fn` and `a64fn`.
 // A fn whose compilation stops at an entry that is not built is `fn ID unsupported ENTRY`; one
-// the generator refuses is `fn ID fault TEXT`. Exit 0 printed; 1 the IR text refused; 2 usage or
-// an unreadable FILE.
+// the generator refuses is `fn ID fault TEXT`. Exit 0 printed; 1 the IR text refused; 2 usage,
+// an unreadable FILE, or an unsupported target.
+import cmd_objin;
+import a64.cg as a64_cg;
+import a64.func as a64_func;
+import a64.profile as a64_profile;
+import a64.roles as a64_roles;
 import ir.bytes;
 import ir.canon;
 import ir.features;
 import ir.load;
 import ir.model;
+import obj.image;
+import obj.reloc;
 import std.io;
 import std.string;
 import std.vec;
-import x64.asm;
-import x64.cg;
-import x64.func;
-import x64.roles;
+import x64.asm as x64_asm;
+import x64.cg as x64_cg;
+import x64.func as x64_func;
+import x64.roles as x64_roles;
 
 fn push_line(out: &mut vec.Vec<u8>, kw: &str, a: u32, b: u32, c: u32, d: u32) {
     bytes.push_str(out, kw);
@@ -30,61 +37,156 @@ fn push_line(out: &mut vec.Vec<u8>, kw: &str, a: u32, b: u32, c: u32, d: u32) {
     out.push(10);
 }
 
-// The record of fn f.
-fn push_fn(m: &model.Module, cx: &cg.Ctx, f: u32, out: &mut vec.Vec<u8>) {
+fn push_fn_head(out: &mut vec.Vec<u8>, f: u32, code: &[u8]) {
     bytes.push_str(out, "fn ");
     bytes.push_u32(out, f);
-    match func.compile(m, cx, f) {
+    out.push(32);
+    bytes.push_u32(out, code.len() as% u32);
+    out.push(10);
+    let mut at: usize = 0;
+    while at < code.len() {
+        let end = if at + 64 < code.len() then at + 64 else code.len();
+        bytes.push_str(out, "hex ");
+        for k in at..end {
+            bytes.push_hex(out, code[k] as u64, 2);
+        }
+        out.push(10);
+        at = end;
+    }
+}
+
+fn push_reloc(m: &model.Module, is_a64: bool, off: u32, rkind: u8, sym: u32, addend: i64, out: &mut vec.Vec<u8>) {
+    bytes.push_str(out, "reloc ");
+    bytes.push_u32(out, off);
+    out.push(32);
+    let kname = reloc.name(rkind);
+    if kname.len() > 0 {
+        out.extend_from_slice(kname);
+    } else {
+        out.push(63);
+    }
+    out.push(32);
+    if is_a64 { a64_roles.push_role(m, sym, out); } else { x64_roles.push_role(m, sym, out); }
+    out.push(32);
+    x64_asm.push_i64(out, addend);
+    out.push(10);
+}
+
+fn push_stack(out: &mut vec.Vec<u8>, frame: u32, traps: bool) {
+    bytes.push_str(out, "stack ");
+    bytes.push_u32(out, frame);
+    bytes.push_str(out, if traps then " 1\n" else " 0\n");
+}
+
+fn push_fn_err(out: &mut vec.Vec<u8>, f: u32, kind: u8, msg: &[u8], fault_text: &[u8]) {
+    bytes.push_str(out, "fn ");
+    bytes.push_u32(out, f);
+    if kind == x64_cg.FK_NOT_BUILT {
+        bytes.push_str(out, " unsupported ");
+        bytes.quote(out, msg);
+    } else {
+        bytes.push_str(out, " fault ");
+        bytes.quote(out, fault_text);
+    }
+    out.push(10);
+}
+
+fn x64_reloc_kind(k: x64_asm.RelocKind) -> u8 {
+    return match k {
+        x64_asm.RelocKind.X86Pc32 => image.R_X86_PC32,
+        x64_asm.RelocKind.Abs64 => image.R_ABS64,
+    };
+}
+
+// The record of fn f for x86-64.
+fn push_fn_x64(m: &model.Module, cx: &x64_cg.Ctx, f: u32, out: &mut vec.Vec<u8>) {
+    match x64_func.compile(m, cx, f) {
         Result.Ok(c) => {
-            let code = c.code.code.as_slice();
-            out.push(32);
-            bytes.push_u32(out, code.len() as% u32);
-            out.push(10);
-            let mut at: usize = 0;
-            while at < code.len() {
-                let end = if at + 64 < code.len() then at + 64 else code.len();
-                bytes.push_str(out, "hex ");
-                for k in at..end {
-                    bytes.push_hex(out, code[k] as u64, 2);
-                }
-                out.push(10);
-                at = end;
-            }
+            push_fn_head(out, f, c.code.code.as_slice());
             let rs = c.code.relocs.as_slice();
             for k in 0..rs.len() {
                 let r = rs[k];
-                bytes.push_str(out, "reloc ");
-                bytes.push_u32(out, r.offset);
-                match r.kind {
-                    asm.RelocKind.X86Pc32 => { bytes.push_str(out, " x86_pc32 "); }
-                    asm.RelocKind.Abs64 => { bytes.push_str(out, " abs64 "); }
-                }
-                roles.push_role(m, r.sym, out);
-                out.push(32);
-                asm.push_i64(out, r.addend);
-                out.push(10);
+                push_reloc(m, false, r.offset, x64_reloc_kind(r.kind), r.sym, r.addend, out);
             }
             let ls = c.code.lines.as_slice();
             for k in 0..ls.len() {
                 push_line(out, "row ", ls[k].offset, ls[k].file, ls[k].line, ls[k].column);
             }
-            bytes.push_str(out, "stack ");
-            bytes.push_u32(out, c.stack.frame);
-            bytes.push_str(out, if c.stack.traps then " 1\n" else " 0\n");
+            push_stack(out, c.stack.frame, c.stack.traps);
         }
         Result.Err(e) => {
-            if e.kind == cg.FK_NOT_BUILT {
-                bytes.push_str(out, " unsupported ");
-                bytes.quote(out, e.msg.as_slice());
-            } else {
-                let mut t = vec.Vec::<u8>.new();
-                cg.push_fault(&mut t, &e, f);
-                bytes.push_str(out, " fault ");
-                bytes.quote(out, t.as_slice());
-            }
-            out.push(10);
+            let mut t = vec.Vec::<u8>.new();
+            if e.kind != x64_cg.FK_NOT_BUILT { x64_cg.push_fault(&mut t, &e, f); }
+            push_fn_err(out, f, e.kind, e.msg.as_slice(), t.as_slice());
         }
     }
+}
+
+// The record of fn f for AArch64.
+fn push_fn_a64(m: &model.Module, cx: &a64_cg.Ctx, f: u32, out: &mut vec.Vec<u8>) {
+    match a64_func.compile(m, cx, f) {
+        Result.Ok(c) => {
+            push_fn_head(out, f, c.code.code.as_slice());
+            let rs = c.code.relocs.as_slice();
+            for k in 0..rs.len() {
+                let r = rs[k];
+                push_reloc(m, true, r.offset, r.kind.obj_kind(), r.sym, r.addend, out);
+            }
+            let ls = c.code.lines.as_slice();
+            for k in 0..ls.len() {
+                push_line(out, "row ", ls[k].offset, ls[k].file, ls[k].line, ls[k].column);
+            }
+            push_stack(out, c.stack.frame, c.stack.traps);
+        }
+        Result.Err(e) => {
+            let mut t = vec.Vec::<u8>.new();
+            if e.kind != a64_cg.FK_NOT_BUILT { a64_cg.push_fault(&mut t, &e, f); }
+            push_fn_err(out, f, e.kind, e.msg.as_slice(), t.as_slice());
+        }
+    }
+}
+
+fn flush_chunk(out: &mut vec.Vec<u8>, stream_fd: i32) {
+    if stream_fd >= 0 && out.len() > 0x10_0000 {
+        let _ = io.write_all(stream_fd, out.as_slice());
+        out.clear();
+    }
+}
+
+pub fn fns_src(file: &[u8], src: &[u8], out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>, stream_fd: i32) -> i32 {
+    let mut ld = load.load(src);
+    if !ld.ok() {
+        let msg = ld.errs.render(file);
+        err.extend_from_slice(msg.as_slice());
+        return 1;
+    }
+    // the canonical module, as stage0 builds from: ids of a text that is not canonical differ
+    canon.canon(&mut ld.m);
+    let is_a64 = a64_profile.is_a64_target(ld.m.target);
+    if ld.m.target > 2 && !is_a64 {
+        bytes.push_str(err, "betool: fns: not built: a target of another arch\n");
+        return 2;
+    }
+    let release = ld.m.mode == model.MODE_RELEASE;
+    let base = features.baseline(ld.m.target);
+    bytes.push_str(out, "fns 1\n");
+    if is_a64 {
+        let cx = a64_cg.Ctx.new(&ld.m, release, base);
+        for f in 0..ld.m.fns() {
+            if !ld.m.has_body(f) { continue; }
+            push_fn_a64(&ld.m, &cx, f as% u32, out);
+            flush_chunk(out, stream_fd);
+        }
+    } else {
+        let cx = x64_roles.ctx(&ld.m, release, base);
+        for f in 0..ld.m.fns() {
+            if !ld.m.has_body(f) { continue; }
+            push_fn_x64(&ld.m, &cx, f as% u32, out);
+            flush_chunk(out, stream_fd);
+        }
+    }
+    bytes.push_str(out, "end\n");
+    return 0;
 }
 
 pub fn run(args: &[string.String]) -> i32 {
@@ -94,33 +196,11 @@ pub fn run(args: &[string.String]) -> i32 {
     }
     let file = &args[2];
     let mut src = vec.Vec::<u8>.new();
-    match io.read_file(file.as_str()) {
-        Result.Ok(b) => { src = b; }
-        Result.Err(e) => {
-            io.eprint(f"betool: cannot read {file}: {e}\n");
-            return 2;
-        }
-    }
-    let mut ld = load.load(src.as_slice());
-    if !ld.ok() {
-        let msg = ld.errs.render(file.as_bytes());
-        let _ = io.write_all(2, msg.as_slice());
-        return 1;
-    }
-    // the canonical module, as stage0 builds from: ids of a text that is not canonical differ
-    canon.canon(&mut ld.m);
-    let cx = roles.ctx(&ld.m, ld.m.mode == model.MODE_RELEASE, features.baseline(ld.m.target));
+    if !cmd_objin.read_input(file, &mut src) { return 2; }
     let mut out = vec.Vec::<u8>.new();
-    bytes.push_str(&mut out, "fns 1\n");
-    for f in 0..ld.m.fns() {
-        if !ld.m.has_body(f) { continue; }
-        push_fn(&ld.m, &cx, f as% u32, &mut out);
-        if out.len() > 0x10_0000 {
-            let _ = io.write_all(1, out.as_slice());
-            out.clear();
-        }
-    }
-    bytes.push_str(&mut out, "end\n");
-    let _ = io.write_all(1, out.as_slice());
-    return 0;
+    let mut err = vec.Vec::<u8>.new();
+    let code = fns_src(file.as_bytes(), src.as_slice(), &mut out, &mut err, 1);
+    if err.len() > 0 { let _ = io.write_all(2, err.as_slice()); }
+    if code == 0 && out.len() > 0 { let _ = io.write_all(1, out.as_slice()); }
+    return code;
 }
