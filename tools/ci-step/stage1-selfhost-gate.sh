@@ -16,22 +16,49 @@
 #   to `stage1 ir opt 0/ir.txt`) across representative conformance runs.
 #
 #   tools/ci-step/run.sh stage1-selfhost-gate
+# Env:
+#   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
+#     record/check/measure stage1's outputs under tests/golden/selfhost/ without running stage0.
+#   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary used as stage1_0 (skips stage0
+#     build when STAVE_GOLDEN is non-off).
 set -eu
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+. "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-selfhost-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 export STAVE_STD_DIR="$ROOT"
 
-if [ "$PROFILE" = release ]; then
-  cargo build -q --locked --release -p stave-cli
+mkdir -p "$ROOT/target"
+PREBUILT=""
+if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  case "$STAVE_STAGE1_BIN" in
+    /*) _s1_bin="$STAVE_STAGE1_BIN" ;;
+    *) _s1_bin="$CALLER/$STAVE_STAGE1_BIN" ;;
+  esac
+  if [ ! -x "$_s1_bin" ]; then
+    echo "stage1-selfhost-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
+    exit 2
+  fi
+  PREBUILT="$ROOT/target/.stage1-selfhost-prebuilt.$$"
+  cp "$_s1_bin" "$PREBUILT"
+  chmod 0755 "$PREBUILT"
 else
-  cargo build -q --locked -p stave-cli
+  if [ "$PROFILE" = release ]; then
+    cargo build -q --locked --release -p stave-cli
+  else
+    cargo build -q --locked -p stave-cli
+  fi
 fi
 
 rm -rf "$OUT"
 mkdir -p "$OUT/debug" "$OUT/release" "$OUT/spot"
+if [ -n "$PREBUILT" ]; then
+  mv "$PREBUILT" "$OUT/stage1_0"
+  PREBUILT="$OUT/stage1_0"
+fi
 
 run_s1_t() {
   secs="$1"
@@ -50,13 +77,19 @@ for mode in debug release; do
     flag="--release"
   fi
   d="$OUT/$mode"
-  echo "stage1-selfhost-gate: [$mode] stage0 -> stage1_0"
-  timeout 1800 "$S0" build $flag "$ROOT/stage1" -o "$d/stage1_0" >"$d/b0.log" 2>&1 || {
-    cat "$d/b0.log" >&2
-    exit 1
-  }
+  if [ -n "$PREBUILT" ]; then
+    s1_0="$PREBUILT"
+    echo "stage1-selfhost-gate: [$mode] stage1_0 = STAVE_STAGE1_BIN"
+  else
+    s1_0="$d/stage1_0"
+    echo "stage1-selfhost-gate: [$mode] stage0 -> stage1_0"
+    timeout 1800 "$S0" build $flag "$ROOT/stage1" -o "$s1_0" >"$d/b0.log" 2>&1 || {
+      cat "$d/b0.log" >&2
+      exit 1
+    }
+  fi
   echo "stage1-selfhost-gate: [$mode] stage1_0 -> stage1_1"
-  run_s1_t 1800 "$d/stage1_0" build $flag "$ROOT/stage1" -o "$d/stage1_1" >"$d/b1.log" 2>&1 || {
+  run_s1_t 1800 "$s1_0" build $flag "$ROOT/stage1" -o "$d/stage1_1" >"$d/b1.log" 2>&1 || {
     cat "$d/b1.log" >&2
     exit 1
   }
@@ -70,7 +103,7 @@ for mode in debug release; do
     cmp -l "$d/stage1_1" "$d/stage1_2" | head -n 5 >&2 || true
     exit 1
   fi
-  if cmp -s "$d/stage1_0" "$d/stage1_1"; then
+  if cmp -s "$s1_0" "$d/stage1_1"; then
     echo "stage1-selfhost-gate: [$mode] fixed point ok (and stage1_0 == stage1_1)"
   else
     echo "stage1-selfhost-gate: [$mode] fixed point ok (stage1_1 == stage1_2)"
@@ -105,7 +138,12 @@ if [ "$nm_b" != 1 ] || ! grep -q 'E0108' "$OUT/spot/nm.err"; then
 fi
 run_s1 "$S1_DBG" check "$e0108_src"
 
-# Compare compiled executable output and `--dump=mir,flow,borrow,lir,ir,opt,diags` against stage0.
+# Compare compiled executable output and `--dump=mir,flow,borrow,lir,ir,opt,diags` against stage0
+# (or against human expectations + tests/golden/selfhost/ when STAVE_GOLDEN != off).
+fail=0
+if [ "$STAVE_GOLDEN" != off ]; then
+  golden_manifest_init "$OUT/spot/dumps.tmp"
+fi
 for name in bounds_ok arena atomic_ops assign_target_roots bounds_empty; do
   src="$ROOT/tests/conformance/run/$name.stv"
   for mode in debug release; do
@@ -119,50 +157,114 @@ for name in bounds_ok arena atomic_ops assign_target_roots bounds_empty; do
     fi
     sd="$OUT/spot/$name-$mode"
     mkdir -p "$sd/0" "$sd/1"
-    s0_rc=0
     s1_rc=0
-    timeout 300 "$S0" build $flag "$src" -o "$sd/exe0" --dump="$dumps" --dump-dir "$sd/0" >"$sd/s0.err" 2>&1 || s0_rc=$?
     run_s1 "$s1" build $flag "$src" -o "$sd/exe1" --dump="$dumps" --dump-dir "$sd/1" >"$sd/s1.err" 2>&1 || s1_rc=$?
-    if [ "$s0_rc" != "$s1_rc" ]; then
-      echo "FAIL [$mode] $name build exit stage0=$s0_rc stage1=$s1_rc" >&2
-      cat "$sd/s0.err" "$sd/s1.err" >&2
-      exit 1
-    fi
-    for f in mir flow borrow lir ir diags; do
-      if [ -f "$sd/0/$f.txt" ] && ! cmp -s "$sd/0/$f.txt" "$sd/1/$f.txt"; then
-        echo "DIFF [$mode] $name $f.txt" >&2
+    if [ "$STAVE_GOLDEN" = off ]; then
+      s0_rc=0
+      timeout 300 "$S0" build $flag "$src" -o "$sd/exe0" --dump="$dumps" --dump-dir "$sd/0" >"$sd/s0.err" 2>&1 || s0_rc=$?
+      if [ "$s0_rc" != "$s1_rc" ]; then
+        echo "FAIL [$mode] $name build exit stage0=$s0_rc stage1=$s1_rc" >&2
+        cat "$sd/s0.err" "$sd/s1.err" >&2
         exit 1
       fi
-    done
-    if [ "$mode" = release ] && [ -f "$sd/0/opt.txt" ]; then
-      if [ ! -f "$sd/0/ir.txt" ] || [ ! -f "$sd/1/opt.txt" ]; then
-        echo "FAIL [release] $name missing ir/opt dump" >&2
+      for f in mir flow borrow lir ir diags; do
+        if [ -f "$sd/0/$f.txt" ] && ! cmp -s "$sd/0/$f.txt" "$sd/1/$f.txt"; then
+          echo "DIFF [$mode] $name $f.txt" >&2
+          exit 1
+        fi
+      done
+      if [ "$mode" = release ] && [ -f "$sd/0/opt.txt" ]; then
+        if [ ! -f "$sd/0/ir.txt" ] || [ ! -f "$sd/1/opt.txt" ]; then
+          echo "FAIL [release] $name missing ir/opt dump" >&2
+          exit 1
+        fi
+        run_s1 "$S1_REL" ir opt "$sd/0/ir.txt" >"$sd/s1.opt.txt" 2>"$sd/s1.opt.err" || {
+          cat "$sd/s1.opt.err" >&2
+          exit 1
+        }
+        if ! cmp -s "$sd/s1.opt.txt" "$sd/1/opt.txt"; then
+          echo "DIFF [release] $name opt.txt" >&2
+          exit 1
+        fi
+      fi
+      if [ "$s0_rc" = 0 ]; then
+        r0=0
+        r1=0
+        (cd "$ROOT/tests/conformance/run" && timeout 300 "$sd/exe0" </dev/null >"$sd/run0.out" 2>"$sd/run0.err") || r0=$?
+        (cd "$ROOT/tests/conformance/run" && timeout 300 "$sd/exe1" </dev/null >"$sd/run1.out" 2>"$sd/run1.err") || r1=$?
+        if [ "$r0" != "$r1" ]; then
+          echo "DIFF [$mode] $name run exit stage0=$r0 stage1=$r1" >&2
+          exit 1
+        fi
+        if ! cmp -s "$sd/run0.out" "$sd/run1.out"; then
+          echo "DIFF [$mode] $name run stdout" >&2
+          exit 1
+        fi
+      fi
+    else
+      if [ "$s1_rc" != 0 ]; then
+        echo "FAIL [$mode] $name build exited $s1_rc" >&2
+        cat "$sd/s1.err" >&2
         exit 1
       fi
-      run_s1 "$S1_REL" ir opt "$sd/0/ir.txt" >"$sd/s1.opt.txt" 2>"$sd/s1.opt.err" || {
-        cat "$sd/s1.opt.err" >&2
-        exit 1
-      }
-      if ! cmp -s "$sd/s1.opt.txt" "$sd/1/opt.txt"; then
-        echo "DIFF [release] $name opt.txt" >&2
-        exit 1
+      for f in mir flow borrow lir ir diags; do
+        if [ ! -f "$sd/1/$f.txt" ]; then
+          echo "FAIL [$mode] $name missing $f.txt dump" >&2
+          fail=1
+        else
+          golden_manifest_add "$OUT/spot/dumps.tmp" "$name/$mode/$f.txt" "$sd/1/$f.txt" || fail=1
+        fi
+      done
+      if [ "$mode" = release ]; then
+        if [ ! -f "$sd/1/ir.txt" ] || [ ! -f "$sd/1/opt.txt" ]; then
+          echo "FAIL [release] $name missing ir/opt dump" >&2
+          exit 1
+        fi
+        run_s1 "$S1_REL" ir opt "$sd/1/ir.txt" >"$sd/s1.opt.txt" 2>"$sd/s1.opt.err" || {
+          cat "$sd/s1.opt.err" >&2
+          exit 1
+        }
+        if ! cmp -s "$sd/s1.opt.txt" "$sd/1/opt.txt"; then
+          echo "DIFF [release] $name opt.txt" >&2
+          exit 1
+        fi
+        golden_manifest_add "$OUT/spot/dumps.tmp" "$name/$mode/opt.txt" "$sd/1/opt.txt" || fail=1
       fi
-    fi
-    if [ "$s0_rc" = 0 ]; then
-      r0=0
       r1=0
-      (cd "$ROOT/tests/conformance/run" && timeout 300 "$sd/exe0" </dev/null >"$sd/run0.out" 2>"$sd/run0.err") || r0=$?
       (cd "$ROOT/tests/conformance/run" && timeout 300 "$sd/exe1" </dev/null >"$sd/run1.out" 2>"$sd/run1.err") || r1=$?
-      if [ "$r0" != "$r1" ]; then
-        echo "DIFF [$mode] $name run exit stage0=$r0 stage1=$r1" >&2
+      printf '%s\n' "$r1" >"$sd/run1.rc"
+      exp_rc=$(sed -n 's|^//~ EXIT \([0-9][0-9]*\).*|\1|p' "$src" | head -n 1)
+      [ -n "$exp_rc" ] || exp_rc=0
+      if [ "$r1" != "$exp_rc" ]; then
+        echo "FAIL [$mode] $name run exit $r1, expected $exp_rc" >&2
+        cat "$sd/run1.err" >&2
         exit 1
       fi
-      if ! cmp -s "$sd/run0.out" "$sd/run1.out"; then
-        echo "DIFF [$mode] $name run stdout" >&2
+      exp_out=$(sed -n 's|^//~ STDOUT \([^[:space:]]*\).*|\1|p' "$src" | head -n 1)
+      if [ -n "$exp_out" ] && ! cmp -s "$sd/run1.out" "$ROOT/tests/conformance/run/$exp_out"; then
+        echo "FAIL [$mode] $name run stdout != $exp_out" >&2
+        diff -u "$ROOT/tests/conformance/run/$exp_out" "$sd/run1.out" | head -n 20 >&2 || true
         exit 1
       fi
+      if [ "$name" = bounds_empty ]; then
+        if ! grep -qF 'panic: Bounds at bounds_empty.stv:5:14 in main.first (thread 0)' "$sd/run1.err"; then
+          echo "FAIL [$mode] $name run stderr missing expected panic" >&2
+          cat "$sd/run1.err" >&2
+          exit 1
+        fi
+      fi
+      golden_text selfhost "spot/$name-$mode.rc" "$sd/run1.rc" || fail=1
+      golden_text selfhost "spot/$name-$mode.out" "$sd/run1.out" || fail=1
     fi
   done
 done
+
+if [ "$STAVE_GOLDEN" != off ]; then
+  golden_manifest_finish selfhost dumps.sha "$OUT/spot/dumps.tmp" || fail=1
+fi
+if [ "$fail" != 0 ]; then
+  echo "stage1-selfhost-gate: FAILED" >&2
+  exit 1
+fi
 
 echo "stage1-selfhost-gate: ok"
