@@ -12,6 +12,10 @@ mkdir -p "$objdyn_dir"
 objdyn_n=0
 objdyn_eq=0
 objdyn_ran=0
+if [ "$STAVE_GOLDEN" != off ]; then
+  golden_manifest_init "$objdyn_dir/manifest.tmp"
+  : > "$objdyn_dir/transcript.txt"
+fi
 
 # objdyn_want T: one extended regular expression per line, which lines of R match in this order;
 # a line `!RE`: no line of R matches RE.
@@ -142,9 +146,24 @@ for objdyn_f in "$ROOT"/tests/objin/*.objin; do
     fi
   fi
   if [ "$objdyn_ok" = 1 ]; then objdyn_eq=$((objdyn_eq + 1)); else fail=1; fi
+  if [ "$STAVE_GOLDEN" != off ]; then
+    golden_manifest_add "$objdyn_dir/manifest.tmp" "$objdyn_t.rt.objin" "$objdyn_b.rt.objin" || fail=1
+    golden_manifest_add "$objdyn_dir/manifest.tmp" "$objdyn_t.elf" "$objdyn_b" || fail=1
+    golden_manifest_add "$objdyn_dir/manifest.tmp" "$objdyn_t.readelf" "$objdyn_b.all" || fail=1
+    if [ "$(uname -m)" = x86_64 ]; then
+      printf '%s ok=%s run=%s\n' "$objdyn_t" "$objdyn_ok" "$objdyn_s" >> "$objdyn_dir/transcript.txt"
+    else
+      printf '%s ok=%s\n' "$objdyn_t" "$objdyn_ok" >> "$objdyn_dir/transcript.txt"
+    fi
+  fi
 done
 if [ "$objdyn_n" = 0 ]; then
   echo "stage1-be-gate: objdyn: no text under tests/objin"
   fail=1
 fi
 echo "stage1-be-gate: objdyn: $objdyn_n compared, $objdyn_eq equal, $objdyn_ran ran"
+if [ "$STAVE_GOLDEN" != off ]; then
+  printf 'stage1-be-gate: objdyn: %s compared, %s equal, %s ran\n' "$objdyn_n" "$objdyn_eq" "$objdyn_ran" >> "$objdyn_dir/transcript.txt"
+  golden_manifest_add "$objdyn_dir/manifest.tmp" "transcript.txt" "$objdyn_dir/transcript.txt" || fail=1
+  golden_manifest_finish be objdyn.sha "$objdyn_dir/manifest.tmp" || fail=1
+fi
