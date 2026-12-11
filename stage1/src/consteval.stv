@@ -3205,6 +3205,7 @@ fn tuple_hint(tab: &types.Table, h: u32, n: usize, k: usize) -> u32 {
 }
 
 fn arr_len(tab: &types.Table, t: u32) -> u64 {
+    if t == NONE || t == types.ERR || tab.tag_of(t) != types.TK_ARRAY { return NO_TY; }
     let xs = tab.x(t);
     if xs.len() < 3 || xs[0] != types.GA_VALUE { return NO_TY; }
     return ((xs[1] as u64) << 32) | xs[2] as u64;
@@ -5243,6 +5244,7 @@ rec fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet
                     let c0 = base + ks[0] as usize - ev.lo;
                     let elem_v = ev.vid.as_slice()[c0];
                     let len = arr_len(&cx.tab, tt);
+                    if len == NO_TY { return CV_FAIL; }
                     ev.vid.as_mut_slice()[x] = cx.consts.push_rep(elem_v, len);
                 } else {
                     let mut kids = vec.Vec::<u32>.with_capacity(ks.len());

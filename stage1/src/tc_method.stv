@@ -889,7 +889,9 @@ impl tc_rows.Typeck {
                 if q[3 * i] == types.GA_ERROR || q[3 * i] == types.GA_TYPE && (q[3 * i + 1] == ERR || q[3 * i + 1] == NONE) { return (NONE, NONE, NONE); }
                 tab.push_garg(q[3 * i], q[3 * i + 1], q[3 * i + 2]);
             }
-            return (m, tab.intern(types.TK_ADT, imp, 0), NONE);
+            let inst = tab.intern(types.TK_ADT, imp, 0);
+            if inst == ERR { return (NONE, NONE, NONE); }
+            return (m, inst, NONE);
         }
         let b = self.binds.len();
         for i in 0..np {

@@ -551,3 +551,14 @@ test fn consteval_resolves_type_alias_ctors() {
         debug.assert(st == consteval.CV_OK, "alias ctor const evaluates cleanly");
     }
 }
+
+// A repeat-array const whose type annotation fails the type-depth limit arrives in evaluation as
+// `types.ERR`; `arr_len` must return `NO_TY` rather than indexing `Table.extra`.
+test fn repeat_array_over_type_depth_limit_does_not_panic() {
+    let (_, _, d, _) = eval_src("struct W<T> { pub v: T }\ntype A0<T> = W<T>;\ntype A1<T> = A0<A0<T>>;\ntype A2<T> = A1<A1<T>>;\ntype A3<T> = A2<A2<T>>;\ntype A4<T> = A3<A3<T>>;\ntype A5<T> = A4<A4<T>>;\ntype A6<T> = A5<A5<T>>;\ntype A7<T> = A6<A6<T>>;\ntype A8<T> = A7<A7<T>>;\ntype A9<T> = A8<A8<T>>;\nconst A: [A1<A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>>; 2] = [0u8; 2];\nfn main() -> i32 { return 0; }\n");
+    let mut e0005: usize = 0;
+    for i in 0..d.len() {
+        if d.code.as_slice()[i] == 5 { e0005 = e0005 + 1; }
+    }
+    debug.assert(e0005 > 0, "E0005 reported for depth-exceeding repeat array const");
+}
