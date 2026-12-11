@@ -12,7 +12,7 @@
 # (error diagnostics), or 2 (not implemented): any other status is a compiler bug (3, or a crash)
 # and fails the gate, whether the run wrote a text or not.
 #
-# Mutants: STAVE_IR_MUTANTS (default 4000) mutants of the round trip's texts of at most 64 KiB,
+# Mutants: STAVE_IR_MUTANTS (default 4000) mutants of the round trip's texts of at most 128 KiB,
 # written by `stage1/irmut` and, with stage0's verdicts, by the ignored stave-ir test
 # `ir_text_mutants` (the reader fuzz test's mutator): the two sets are equal byte for byte, and
 # `stage1 ir check` on each of irmut's must agree: accepted, refused in lines or structure (an
@@ -420,7 +420,7 @@ fi
 # mutants
 MDIR="$OUT/mutants"
 mkdir -p "$MDIR"
-awk '$1 == "SAME" && $5 <= 65536 { print $6 }' "$OUT/result.txt" | LC_ALL=C sort > "$OUT/mutant-inputs.txt"
+awk '$1 == "SAME" && $5 <= 131072 { print $6 }' "$OUT/result.txt" | LC_ALL=C sort > "$OUT/mutant-inputs.txt"
 STAVE_IR_MUTANTS_LIST="$OUT/mutant-inputs.txt" STAVE_IR_MUTANTS_OUT="$MDIR" STAVE_IR_MUTANTS="$MUTANTS" \
   cargo test -q --locked -p stave-ir --test ir_text_mutants -- --ignored >"$OUT/mutants.log" 2>&1 \
   || { cat "$OUT/mutants.log"; exit 1; }
