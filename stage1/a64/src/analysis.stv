@@ -421,10 +421,11 @@ impl Analysis {
                 if self.ancestor(h, p as usize) { self.work.push(p); }
             }
             while !self.work.is_empty() {
-                let x = match self.work.pop() {
-                    Option.Some(v) => v as usize,
+                let mut x: usize = 0;
+                match self.work.pop() {
+                    Option.Some(v) => { x = v as usize; }
                     Option.None => { break; }
-                };
+                }
                 if x == h { continue; }
                 let xr = self.rpo_of.as_slice()[x] as usize;
                 if xr < hr || !self.ancestor(h, x) {

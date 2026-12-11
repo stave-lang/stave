@@ -32,10 +32,11 @@ fn arg_is_val(g: &cg.Cg, a: cg.Args, idx: u32, p: u32) -> bool {
 
 // Returns whether value `p` may share its vector register with the destination of `k`.
 pub fn in_place(g: &cg.Cg, op: u16, k: u32, p: u32) -> bool {
-    let vt = match vec_ty(g.cx.ty(g.ins_ty(k))) {
-        Result.Ok(v) => v,
+    let mut vt = abi.VTy.{ size: 0u8, lane: 0u8, kind: abi.LaneKind.Mask };
+    match vec_ty(g.cx.ty(g.ins_ty(k))) {
+        Result.Ok(v) => { vt = v; }
         Result.Err(_) => { return false; }
-    };
+    }
     if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR {
         return true;
     }
@@ -54,16 +55,16 @@ pub fn in_place(g: &cg.Cg, op: u16, k: u32, p: u32) -> bool {
 }
 
 fn vec_ty(t: abi.Ty) -> Result<abi.VTy, cg.Fault> {
-    return match t {
+    match t {
         abi.Ty.Vec(vt) => {
             if vt.size > 16 || (vt.size != 2 && vt.size != 4 && vt.size != 8 && vt.size != 16) {
                 return Result.Err(cg.unsup("vector wider than 128 bits"));
             }
             return Result.Ok(vt);
         }
-        abi.Ty.Bad(code) => Result.Err(abi.ty_fault(code)),
-        _ => Result.Err(cg.bad("expected vector or mask type")),
-    };
+        abi.Ty.Bad(code) => { return Result.Err(abi.ty_fault(code)); }
+        _ => { return Result.Err(cg.bad("expected vector or mask type")); }
+    }
 }
 
 fn otype_vec(g: &cg.Cg, o: cg.Opnd) -> Result<abi.VTy, cg.Fault> {
@@ -864,10 +865,11 @@ fn emit_div_const(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     require_int_vec(vt, "div_const requires integer vector")?;
     let va = g.use_vec(g.arg(args, 0u32)?, vt)?;
     let arg1 = g.arg(args, 1u32)?;
-    let ic = match g.int_const(arg1) {
-        Option.Some(c) => c,
+    let mut ic = arith.I128_ZERO;
+    match g.int_const(arg1) {
+        Option.Some(c) => { ic = c; }
         Option.None => { return Result.Err(cg.bad("div_const divisor must be integer constant")); }
-    };
+    }
     let bits = abi.lane_bits(vt.lane);
     let signed = vt.signed();
     let ity = arith.IntTy.new(bits as% u8, signed);
@@ -1496,10 +1498,11 @@ fn emit_permute(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let mut idx: [u8; 16] = [0xffu8; 16];
     for j in 0u32..n {
         let ko = g.arg(args, j + 1u32)?;
-        let ic = match g.int_const(ko) {
-            Option.Some(c) => c,
+        let mut ic = arith.I128_ZERO;
+        match g.int_const(ko) {
+            Option.Some(c) => { ic = c; }
             Option.None => { return Result.Err(cg.bad("permute index must be constant")); }
-        };
+        }
         if ic.hi != 0u64 || ic.lo >= flanes {
             return Result.Err(cg.bad("permute index out of range"));
         }

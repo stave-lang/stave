@@ -241,32 +241,56 @@ impl Ctx {
     pub fn from_roles(m: &model.Module, r: roles.Roles) -> Ctx {
         let layouts = layout.Layouts.compute(m);
         let tys = abi.classify_all(m, &layouts);
+        let roles.Roles.{
+            release,
+            baseline,
+            func_sym,
+            static_sym,
+            str_off,
+            str_blob_len,
+            strings_sym,
+            trap_sym,
+            cpu_init_sym,
+            main_sym,
+            signal_sym,
+            thread_sym,
+            site_table_sym,
+            pc_table_sym,
+            stack_table_sym,
+            reserve_sym,
+            fmod_sym,
+            fn_sites,
+            line_file,
+            line_line,
+            line_col,
+            file_count,
+        } = r;
         return Ctx.{
-            release: r.release,
-            fx: profile.Feats.of(r.baseline),
+            release: release,
+            fx: profile.Feats.of(baseline),
             layouts: layouts,
             tys: tys,
             reserve_slots: vec.Vec::<u32>.new(),
-            func_sym: r.func_sym,
-            static_sym: r.static_sym,
-            str_off: r.str_off,
-            str_blob_len: r.str_blob_len,
-            strings_sym: r.strings_sym,
-            trap_sym: r.trap_sym,
-            cpu_init_sym: r.cpu_init_sym,
-            main_sym: r.main_sym,
-            signal_sym: r.signal_sym,
-            thread_sym: r.thread_sym,
-            site_table_sym: r.site_table_sym,
-            pc_table_sym: r.pc_table_sym,
-            stack_table_sym: r.stack_table_sym,
-            reserve_sym: r.reserve_sym,
-            fmod_sym: r.fmod_sym,
-            fn_sites: r.fn_sites,
-            line_file: r.line_file,
-            line_line: r.line_line,
-            line_col: r.line_col,
-            file_count: r.file_count,
+            func_sym: func_sym,
+            static_sym: static_sym,
+            str_off: str_off,
+            str_blob_len: str_blob_len,
+            strings_sym: strings_sym,
+            trap_sym: trap_sym,
+            cpu_init_sym: cpu_init_sym,
+            main_sym: main_sym,
+            signal_sym: signal_sym,
+            thread_sym: thread_sym,
+            site_table_sym: site_table_sym,
+            pc_table_sym: pc_table_sym,
+            stack_table_sym: stack_table_sym,
+            reserve_sym: reserve_sym,
+            fmod_sym: fmod_sym,
+            fn_sites: fn_sites,
+            line_file: line_file,
+            line_line: line_line,
+            line_col: line_col,
+            file_count: file_count,
         };
     }
 
@@ -603,7 +627,7 @@ impl Cg {
     // `rd = rn + imm` (`|imm| >= 16 MiB` uses `rd` or `x17` when `rd == rn` or `sp`).
     pub fn add_imm(&mut self, rd: asm.Reg, rn: asm.Reg, imm: i64) -> Result<(), Fault> {
         let op = if imm >= 0 then inst.AddSub.Add else inst.AddSub.Sub;
-        let mag = if imm >= 0 then imm as u64 else 0u64 -% (imm as% u64);
+        let mag = if imm >= 0 then imm as% u64 else 0u64 -% (imm as% u64);
         if mag < 4096 {
             if mag == 0 && rd.num() == rn.num() { return Result.Ok(()); }
             ck(self.a.addsub_imm(op, X, rd, rn, mag))?;
@@ -1108,10 +1132,11 @@ impl Cg {
 
     pub fn release(&mut self, v: u32) {
         if self.owned(v).is_some() { return; }
-        let r = match self.cached(v) {
-            Option.Some(x) => x,
+        let mut r: u8 = 0;
+        match self.cached(v) {
+            Option.Some(x) => { r = x; }
             Option.None => { return; }
-        };
+        }
         let is_fpr = match self.vkind(v) {
             analysis.Vk.Fpr(_) => true,
             _ => false,
@@ -1287,10 +1312,11 @@ impl Cg {
                         _ => { return Result.Err(bad_v_use(o.id, k, "as a scalar")); }
                     }
                 } else if o.kind == model.O_CONST {
-                    let bits = match self.scalar_const_bits(o) {
-                        Option.Some(b) => b,
+                    let mut bits: u64 = 0;
+                    match self.scalar_const_bits(o) {
+                        Option.Some(b) => { bits = b; }
                         Option.None => { return Result.Err(bad("constant")); }
-                    };
+                    }
                     if bits == 0 { return self.st(sz, ZR, base, off); }
                     ck(self.a.mov_imm(X, s15(), bits))?;
                 } else if o.kind == model.O_FUNC {

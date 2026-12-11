@@ -77,14 +77,14 @@ pub fn rodata(img: &mut image.Image, name: &[u8], b: &[u8], al: u32) -> Result<u
 }
 
 pub fn finish(a: asm.Asm) -> Result<asm.FuncCode, cg.Fault> {
-    return match a.finish() {
-        Result.Ok(c) => Result.Ok(c),
+    match a.finish() {
+        Result.Ok(c) => { return Result.Ok(c); }
         Result.Err(e) => {
             let mut msg = vec.Vec::<u8>.new();
             asm.push_error(&mut msg, &e);
-            Result.Err(cg.fault_bytes(cg.FK_ENCODE, msg))
+            return Result.Err(cg.fault_bytes(cg.FK_ENCODE, msg));
         }
-    };
+    }
 }
 
 // Emits the single `__stave_strings` pool (even if empty) and returns `(sym, str_off)`.
@@ -117,8 +117,9 @@ pub fn statics(m: &model.Module, l: &layout.Layouts, str_sym: u32, str_off: &[u3
     for i in 0..ns {
         let sym = out.as_slice()[i];
         let t = m.st_ty.as_slice()[i];
-        let sz = match l.size_of(t) {
-            Option.Some(s) => s,
+        let mut sz: u64 = 0;
+        match l.size_of(t) {
+            Option.Some(s) => { sz = s; }
             Option.None => {
                 let mut msg = vec.Vec::<u8>.new();
                 bytes.push_str(&mut msg, "static ");
@@ -127,7 +128,7 @@ pub fn statics(m: &model.Module, l: &layout.Layouts, str_sym: u32, str_off: &[u3
                 bytes.push_str(&mut msg, layout.error_msg(l.err(t)));
                 return Result.Err(cg.fault_bytes(cg.FK_UNSUPPORTED, msg));
             }
-        };
+        }
         let al0 = l.alignment(t);
         let al = if al0 == 0 then 1u64 else al0;
         if al > 0xffff_ffffu64 { return Result.Err(cg.unsup("static alignment")); }

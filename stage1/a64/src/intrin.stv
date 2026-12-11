@@ -114,10 +114,11 @@ fn unsup_not_emitted(what: &str) -> cg.Fault {
 fn load_arg_x(g: &mut cg.Cg, args: cg.Args, idx: u32, rd: asm.Reg) -> Result<(), cg.Fault> {
     let o = g.arg(args, idx)?;
     if o.kind == model.O_CONST {
-        let bits = match g.scalar_const_bits(o) {
-            Option.Some(b) => b,
+        let mut bits: u64 = 0;
+        match g.scalar_const_bits(o) {
+            Option.Some(b) => { bits = b; }
             Option.None => { return Result.Err(cg.bad("constant")); }
-        };
+        }
         return cg.ck(g.a.mov_imm(cg.X, rd, bits));
     }
     if o.kind == model.O_FUNC {
@@ -342,10 +343,11 @@ fn emit_static_addr(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fau
     if args.n == 0 { return Result.Err(cg.bad("static_addr index")); }
     if args.n != 1 { return Result.Err(cg.bad("static_addr argument count")); }
     let o0 = g.arg(args, 0)?;
-    let c = match g.int_const(o0) {
-        Option.Some(v) => v,
+    let mut c = arith.I128_ZERO;
+    match g.int_const(o0) {
+        Option.Some(v) => { c = v; }
         Option.None => { return Result.Err(cg.bad("static_addr index")); }
-    };
+    }
     if c.hi != 0 || c.lo >= (g.cx.static_sym.len() as u64) {
         return Result.Err(cg.bad("static index out of range"));
     }

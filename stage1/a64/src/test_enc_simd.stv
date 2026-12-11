@@ -1070,7 +1070,7 @@ test fn int_three_same() {
     }
     debug.assert(b.ok_n == 165 && b.err_n == 10, "25 VBin ops x 7 Arr");
     let fc = b.a.finish().unwrap();
-    debug.assert(fc.code.len() == (165 * 4) as usize, "int three-same code size");
+    debug.assert(fc.code.len() == 165usize * 4usize, "int three-same code size");
 }
 
 test fn bitwise() {
@@ -1492,7 +1492,7 @@ test fn immediates() {
     let be2 = b.a.offset();
     let re2 = b.a.movi_2d(vr(0), 0x0100_0000_0000_0000u64);
     b.check(false, be2, re2);
-    let vals = [1.0, -0.5, 31.0, 0.125, 2.0, -31.0, 0.0, 0.1, 32.0];
+    let vals: [f64; 9] = [1.0, -0.5, 31.0, 0.125, 2.0, -31.0, 0.0, 0.1, 32.0];
     for ai in 0..7usize {
         let arr = enc.ARR_ALL[ai];
         let is_fp = (lane_bit(arr) & FP) != 0;

@@ -7,7 +7,6 @@ import analysis;
 import asm;
 import cg;
 import intrin;
-import roles;
 import be.layout;
 import ir.features;
 import ir.generated.ir_text_terminals as tk;
@@ -70,14 +69,14 @@ fn run_intrin_fn(ld: &read.Loaded, cx: &cg.Ctx, f: u32, release: bool) -> Result
     g.flush_all()?;
     let mut a = asm.Asm.new();
     mem.swap(&mut a, &mut g.a);
-    return match a.finish() {
-        Result.Ok(c) => Result.Ok(c),
+    match a.finish() {
+        Result.Ok(c) => { return Result.Ok(c); }
         Result.Err(e) => {
             let mut msg = vec.Vec::<u8>.new();
             asm.push_error(&mut msg, &e);
-            Result.Err(cg.fault_bytes(cg.FK_ENCODE, msg))
+            return Result.Err(cg.fault_bytes(cg.FK_ENCODE, msg));
         }
-    };
+    }
 }
 
 fn emit_ok(ld: &read.Loaded, cx: &cg.Ctx, f: u32, release: bool) -> asm.FuncCode {
@@ -225,7 +224,7 @@ test fn syscalls_0_through_6_exact_words_and_clobbers() {
         "}",
     ];
     let ld = load_ir(&lines, true);
-    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
 
     let c1 = emit_ok(&ld, &cx, 1, false);
     // syscall0(10): mov x8, #10; svc #0
@@ -253,7 +252,7 @@ test fn syscalls_0_through_6_exact_words_and_clobbers() {
     debug.assert(has_words(c3.code.as_slice(), &s6_seq), "syscall6 loads x0..x5 then x8 then svc");
 
     // Release mode: cross-block %1 owns callee-saved x19 (`mov x19, x0` after syscall0, `mov x0, x19` in syscall1).
-    let cx_rel = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let cx_rel = cg.Ctx.new(&ld.m, true, features.baseline(ld.m.target));
     let c4 = emit_ok(&ld, &cx_rel, 4, true);
     // svc #0; mov x19, x0
     let rel_bind: [u32; 2] = [0xd400_0001, 0xaa00_03f3];
@@ -271,7 +270,7 @@ test fn syscalls_0_through_6_exact_words_and_clobbers() {
         "}",
     ];
     let no_res_ld = load_ir(&no_res_lines, false);
-    let no_res_cx = roles.ctx(&no_res_ld.m, false, features.baseline(no_res_ld.m.target));
+    let no_res_cx = cg.Ctx.new(&no_res_ld.m, false, features.baseline(no_res_ld.m.target));
     let c_nores = emit_ok(&no_res_ld, &no_res_cx, 0, false);
     debug.assert(has_word(c_nores.code.as_slice(), 0xd400_0001), "effect-only syscall emits svc");
 }
@@ -303,7 +302,7 @@ test fn ccall_0_through_12_aapcs64_regs_and_stack() {
         "}",
     ];
     let ld = load_ir(&lines, true);
-    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
 
     let c2 = emit_ok(&ld, &cx, 2, false);
     debug.assert(count_word(c2.code.as_slice(), 0xd63f_0200) == 3, "ccall0, ccall3, ccall8 emit 3 blr x16 instructions");
@@ -334,9 +333,9 @@ test fn ccall_0_through_12_aapcs64_regs_and_stack() {
         "}",
     ];
     let fn_ld = load_ir(&fn_lines, false);
-    let fn_cx = roles.ctx(&fn_ld.m, false, features.baseline(fn_ld.m.target));
+    let fn_cx = cg.Ctx.new(&fn_ld.m, false, features.baseline(fn_ld.m.target));
     let c_fn = emit_ok(&fn_ld, &fn_cx, 2, false);
-    debug.assert(has_sym_addr_reloc(c_fn.code.relocs.as_slice(), fn_cx.func_sym.as_slice()[1], 0), "ccall0 resolves O_FUNC target into x16");
+    debug.assert(has_sym_addr_reloc(c_fn.relocs.as_slice(), fn_cx.func_sym.as_slice()[1], 0), "ccall0 resolves O_FUNC target into x16");
     debug.assert(has_word(c_fn.code.as_slice(), 0xd63f_0200), "ccall0 O_FUNC emits blr x16");
 
     let c3 = emit_ok(&ld, &cx, 3, false);
@@ -389,14 +388,14 @@ test fn call_on_stack_switches_sp_and_preserves_x19_arg() {
         "}",
     ];
     let ld = load_ir(&lines, true);
-    let cx_dbg = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let cx_dbg = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
     let c1 = emit_ok(&ld, &cx_dbg, 1, false);
     // call_on_stack sequence: stp x19, x30, [sp, #-16]!; mov x19, sp; mov sp, x17; blr x16; mov sp, x19; ldp x19, x30, [sp], #16
     let cos_seq: [u32; 6] = [0xa9bf_7bf3, 0x9100_03f3, 0x9100_023f, 0xd63f_0200, 0x9100_027f, 0xa8c1_7bf3];
     debug.assert(has_words(c1.code.as_slice(), &cos_seq), "call_on_stack emits exact SP switch and x19/lr save-restore");
 
     // Release mode: %0 is held in x19 and loaded before `stp x19, x30`.
-    let cx_rel = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    let cx_rel = cg.Ctx.new(&ld.m, true, features.baseline(ld.m.target));
     let c2 = emit_ok(&ld, &cx_rel, 2, true);
     let cos_arg: [u32; 9] = [
         0xaa13_03f0, // mov x16, x19
@@ -443,9 +442,9 @@ test fn call_on_stack_switches_sp_and_preserves_x19_arg() {
         "}",
     ];
     let raw_ld = load_ir(&raw_lines, false);
-    let raw_cx = roles.ctx(&raw_ld.m, false, features.baseline(raw_ld.m.target));
+    let raw_cx = cg.Ctx.new(&raw_ld.m, false, features.baseline(raw_ld.m.target));
     let c_raw = emit_ok(&raw_ld, &raw_cx, 1, false);
-    debug.assert(has_sym_addr_reloc(c_raw.code.relocs.as_slice(), raw_cx.func_sym.as_slice()[0], 0), "call_on_stack resolves O_FUNC callee");
+    debug.assert(has_sym_addr_reloc(c_raw.relocs.as_slice(), raw_cx.func_sym.as_slice()[0], 0), "call_on_stack resolves O_FUNC callee");
     debug.assert(has_words(c_raw.code.as_slice(), &cos_seq), "call_on_stack emits exact sequence with O_FUNC and Slot");
 }
 
@@ -502,7 +501,7 @@ test fn atomics_u32_u64_exact_words_and_labels() {
         "}",
     ];
     let ld = load_ir(&lines, true);
-    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
 
     let c1 = emit_ok(&ld, &cx, 1, false);
     debug.assert(has_word(c1.code.as_slice(), 0x88df_fc20), "atomic_load_u32 emits ldar w0, [x1]");
@@ -561,10 +560,10 @@ test fn tpidr_el0_thread_clone_cpu_init_copy_bytes_and_link_dynamic() {
         "}",
     ];
     let ld = load_ir(&lines, true);
-    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
     let c4 = emit_ok(&ld, &cx, 4, false);
     let code = c4.code.as_slice();
-    let rs = c4.code.relocs.as_slice();
+    let rs = c4.relocs.as_slice();
 
     // set_thread_block: msr tpidr_el0, x0 (0xd51b_d040); thread_block: mrs x0, tpidr_el0 (0xd53b_d040)
     debug.assert(has_word(code, 0xd51b_d040), "set_thread_block emits msr tpidr_el0, x0");
@@ -602,9 +601,9 @@ test fn tpidr_el0_thread_clone_cpu_init_copy_bytes_and_link_dynamic() {
         "}",
     ];
     let no_cpu_ld = load_ir(&no_cpu_lines, true);
-    let no_cpu_cx = roles.ctx(&no_cpu_ld.m, false, features.baseline(no_cpu_ld.m.target));
+    let no_cpu_cx = cg.Ctx.new(&no_cpu_ld.m, false, features.baseline(no_cpu_ld.m.target));
     let c_nocpu = emit_ok(&no_cpu_ld, &no_cpu_cx, 0, false);
-    debug.assert(c_nocpu.code.len() == 0 && c_nocpu.code.relocs.len() == 0, "cpu_init emits nothing when runtime.cpu.init absent");
+    debug.assert(c_nocpu.code.len() == 0 && c_nocpu.relocs.len() == 0, "cpu_init emits nothing when runtime.cpu.init absent");
 
     // link_dynamic flushes cached registers, emits `mov x0, #0`, and binds via `bind_x0`.
     let ld_lines = [
@@ -626,12 +625,12 @@ test fn tpidr_el0_thread_clone_cpu_init_copy_bytes_and_link_dynamic() {
         "}",
     ];
     let dyn_ld = load_ir(&ld_lines, false);
-    let dyn_cx = roles.ctx(&dyn_ld.m, false, features.baseline(dyn_ld.m.target));
+    let dyn_cx = cg.Ctx.new(&dyn_ld.m, false, features.baseline(dyn_ld.m.target));
     let c_dyn = emit_ok(&dyn_ld, &dyn_cx, 0, false);
     let dyn_seq: [u32; 3] = [0xd280_0000, 0xf900_03e0, 0xd280_0000];
     debug.assert(c_dyn.code.len() == 12 && has_words(c_dyn.code.as_slice(), &dyn_seq), "link_dynamic flushes x0 and yields 0 in x0");
 
-    let dyn_cx_rel = roles.ctx(&dyn_ld.m, true, features.baseline(dyn_ld.m.target));
+    let dyn_cx_rel = cg.Ctx.new(&dyn_ld.m, true, features.baseline(dyn_ld.m.target));
     let c_dyn_rel = emit_ok(&dyn_ld, &dyn_cx_rel, 1, true);
     let dyn_rel_seq: [u32; 2] = [0xd280_0000, 0xaa00_03f3];
     debug.assert(has_words(c_dyn_rel.code.as_slice(), &dyn_rel_seq), "link_dynamic release binds x0 into owned x19");
@@ -674,9 +673,9 @@ test fn table_and_symbol_address_intrinsics() {
         "}",
     ];
     let ld = load_ir(&lines, true);
-    let cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    let cx = cg.Ctx.new(&ld.m, false, features.baseline(ld.m.target));
     let c3 = emit_ok(&ld, &cx, 3, false);
-    let rs = c3.code.relocs.as_slice();
+    let rs = c3.relocs.as_slice();
     debug.assert(rs.len() == 16, "8 address intrinsics emit 8 adrp+add pairs");
     debug.assert(has_sym_addr_reloc(rs, cx.main_sym, 0), "main_addr targets __stave_main");
     debug.assert(has_sym_addr_reloc(rs, cx.signal_sym, 0), "signal_handler_addr targets __stave_signal");
@@ -853,7 +852,7 @@ test fn x86_ptx_cpu_baseline_and_error_arms() {
         "}",
     ];
     let ld_b = load_ir(&bad_lines, false);
-    let cx_b = roles.ctx(&ld_b.m, false, features.baseline(ld_b.m.target));
+    let cx_b = cg.Ctx.new(&ld_b.m, false, features.baseline(ld_b.m.target));
     debug.assert(emit_err(&ld_b, &cx_b, 0, cg.FK_MALFORMED, "syscall argument count"), "syscall arity");
     debug.assert(emit_err(&ld_b, &cx_b, 1, cg.FK_MALFORMED, "ccall argument count"), "ccall arity");
     debug.assert(emit_err(&ld_b, &cx_b, 2, cg.FK_MALFORMED, "call_on_stack argument count"), "call_on_stack arity");

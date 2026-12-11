@@ -90,19 +90,20 @@ fn run_loaded(ld: &read.Loaded, release: bool, use_cast_entry: bool) -> EmitRes 
     }
     let mut a = asm.Asm.new();
     mem.swap(&mut a, &mut g.a);
-    let fc = match a.finish() {
-        Result.Ok(c) => c,
+    match a.finish() {
+        Result.Ok(fc) => {
+            let words = decode_words(fc.code.as_slice());
+            return EmitRes.{
+                ok: true,
+                fkind: 255u8,
+                msg: vec.Vec::<u8>.new(),
+                words: words,
+                traps: traps,
+                relocs: fc.relocs.len(),
+            };
+        }
         Result.Err(_) => { return empty_res(cg.FK_ENCODE, vec.Vec::<u8>.new()); }
-    };
-    let words = decode_words(fc.code.as_slice());
-    return EmitRes.{
-        ok: true,
-        fkind: 255u8,
-        msg: vec.Vec::<u8>.new(),
-        words: words,
-        traps: traps,
-        relocs: fc.relocs.len(),
-    };
+    }
 }
 
 fn emit_verified(lines: &[&str], release: bool) -> EmitRes {
@@ -135,16 +136,17 @@ fn contains_trap(r: &EmitRes, kind: u8) -> bool {
 }
 
 fn one_word_asm(r: asm.Asm) -> u32 {
-    let fc = match r.finish() {
-        Result.Ok(c) => c,
+    match r.finish() {
+        Result.Ok(fc) => {
+            let ws = decode_words(fc.code.as_slice());
+            debug.assert(ws.len() == 1, "expected 1 reference instruction");
+            return ws.as_slice()[0];
+        }
         Result.Err(_) => {
             debug.assert(false, "reference asm finish failed");
             return 0u32;
         }
-    };
-    let ws = decode_words(fc.code.as_slice());
-    debug.assert(ws.len() == 1, "expected 1 reference instruction");
-    return ws.as_slice()[0];
+    }
 }
 
 fn has_op(ws: &[u32], r: asm.Asm, mask: u32) -> bool {

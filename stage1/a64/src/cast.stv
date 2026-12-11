@@ -165,10 +165,11 @@ fn convert_int_const(kind: u8, val: arith.I128, to: abi.Sc) -> Option<u64> {
         _ => {}
     }
     let neg = arith.i128_is_neg(val);
-    let tf = match to.float_fmt() {
-        Option.Some(f) => f,
+    let mut tf: u32 = 0;
+    match to.float_fmt() {
+        Option.Some(f) => { tf = f; }
         Option.None => { return Option.None; }
-    };
+    }
     if tf == vtypes.BF16 {
         let (bits, is_exact) = int_to_bf16_const(neg, val.lo);
         if (kind == vtypes.C_EXACT || kind == vtypes.C_TRY) && !is_exact { return Option.None; }
@@ -837,10 +838,11 @@ pub fn option_const(g: &mut cg.Cg, v: u32, t: u32, none: u32, some: u32, payload
     }
     match r {
         Option.Some(bits) => {
-            let ps = match g.cx.ty(payload_tid) {
-                abi.Ty.Sc(s) => s,
+            let mut ps = abi.Sc.Ptr;
+            match g.cx.ty(payload_tid) {
+                abi.Ty.Sc(s) => { ps = s; }
                 _ => { return Result.Err(cg.bad("option payload")); }
-            };
+            }
             if bits != 0 {
                 cg.ck(g.a.mov_imm(cg.X, cg.s15(), bits))?;
                 g.st(cg.mem_size(ps.msize_code()), cg.s15(), cg.SP, h + off)?;
@@ -855,14 +857,15 @@ pub fn option_const(g: &mut cg.Cg, v: u32, t: u32, none: u32, some: u32, payload
 pub fn option_write(g: &mut cg.Cg, v: u32, t: u32, some: u32, ok: asm.Reg, p: Payload, ps: abi.Sc) -> Result<(), cg.Fault> {
     let (size, off) = option_layout(g, t, some)?;
     let h = g.home(v);
-    let pv = match p {
-        Payload.G(r) => r,
+    let mut pv = cg.ZR;
+    match p {
+        Payload.G(r) => { pv = r; }
         Payload.F(f, fp) => {
             let r = g.tmp_g()?;
             cg.ck(g.a.fmov_to_gpr(fp, r, f))?;
-            r
+            pv = r;
         }
-    };
+    }
     let tag = g.tmp_g()?;
     if some == 1 {
         cg.ck(g.a.mov(cg.W, tag, ok))?;
@@ -900,22 +903,24 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
             Option.None => { return Result.Err(cg.bad("cast.try result")); }
         }
     }
-    let to = match g.cx.ty(to_t) {
-        abi.Ty.Sc(s) => s,
+    let mut to = abi.Sc.Ptr;
+    match g.cx.ty(to_t) {
+        abi.Ty.Sc(s) => { to = s; }
         abi.Ty.Bad(why) => { return Result.Err(abi.ty_fault(why)); }
         _ => { return Result.Err(cg.bad("cast to a non-scalar")); }
-    };
+    }
     if x.kind == model.O_CONST {
         let mut r: Option<u64> = Option.None;
         let (ck, bits) = g.konst(x);
         if ck == model.C_INT {
-            let val = match g.int_const(x) {
+            let mut val = arith.I128_ZERO;
+            match g.int_const(x) {
                 Option.Some(c) => {
                     let neg = vtypes.is_neg(c.hi);
-                    arith.IntTy.new(64, neg).value(c.lo)
+                    val = arith.IntTy.new(64, neg).value(c.lo);
                 }
                 Option.None => { return Result.Err(cg.bad("constant out of range")); }
-            };
+            }
             r = convert_int_const(kind, val, to);
         } else if ck == model.C_F16 {
             r = convert_float_const(kind, vtypes.F16, bits & 0xffffu64, to);
@@ -952,9 +957,10 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         return Result.Ok(());
     }
     let dst = if to.is_fp() then Payload.F(g.tmp_f()?, to.fp()) else Payload.G(g.tmp_g()?);
-    let ok = match cast_core(g, kind, src_sc, to, src, dst)? {
-        Option.Some(r) => r,
+    let mut ok = cg.ZR;
+    match cast_core(g, kind, src_sc, to, src, dst)? {
+        Option.Some(r) => { ok = r; }
         Option.None => { return Result.Err(cg.bad("cast.try")); }
-    };
+    }
     return option_write(g, v, t, some, ok, dst, to);
 }

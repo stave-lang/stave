@@ -22,8 +22,8 @@ use std::collections::HashSet;
 use std::fmt::{Debug, Write as _};
 
 use stave_codegen_a64::enc::{
-    AddSub, Addr, Asm, Cond, EncError, Ext, FcvtRound, Fp, FpBin, FpFma, FpUn, IdxExt, Label, Logic,
-    MemSize, Reg, Shift, VReg, VecSize, Width,
+    AddSub, Addr, Asm, Cond, EncError, Ext, FcvtRound, Fp, FpBin, FpFma, FpUn, IdxExt, Label, Logic, MemSize,
+    Reg, Shift, VReg, VecSize, Width,
 };
 use stave_obj::{FileId, RelocKind, SymbolId};
 
@@ -846,11 +846,13 @@ fn branch_reloc_cases(c: &mut Cases) {
         c.add(format!("labels 1 ; bind L0 ; nops {back} ; ldr_lit x x0 L0"));
         c.add(format!("labels 1 ; bind L0 ; nops {back} ; ldr_fp_lit d v0 L0"));
     }
-    c.add(concat!(
-        "labels 1 ; long_branches ; b_cond eq L0 ; cbz x x0 L0 ; cbnz w x1 L0 ; ",
-        "tbz x2 3 L0 ; tbnz x2 40 L0 ; b_cond al L0 ; b_cond nv L0 ; nops 262145 ; bind L0"
-    )
-    .into());
+    c.add(
+        concat!(
+            "labels 1 ; long_branches ; b_cond eq L0 ; cbz x x0 L0 ; cbnz w x1 L0 ; ",
+            "tbz x2 3 L0 ; tbnz x2 40 L0 ; b_cond al L0 ; b_cond nv L0 ; nops 262145 ; bind L0"
+        )
+        .into(),
+    );
     // label errors, line rows, raw words, and invalid operand errors
     c.add("labels 1 ; bind L0 ; bind L0".into());
     c.add("labels 1 ; bind L5".into());

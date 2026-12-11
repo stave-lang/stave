@@ -19,8 +19,8 @@ use scalar::{
     Rng, Run, addr, f64_bits, fcvt_round, find_op, fp, int, name, reg, run_with, vec_size, vreg, width,
 };
 use stave_codegen_a64::enc::{
-    Across, Arr, Asm, CmpZ, EncError, ImmShift, Lane, Narrow, Perm, PrefKind, PrefLevel, Prefetch, Rev,
-    Sign, Tbl, VBin, VFpBin, VFpUn, VIntUn, VLogic, VShift, VecAddr,
+    Across, Arr, Asm, CmpZ, EncError, ImmShift, Lane, Narrow, Perm, PrefKind, PrefLevel, Prefetch, Rev, Sign,
+    Tbl, VBin, VFpBin, VFpUn, VIntUn, VLogic, VShift, VecAddr,
 };
 
 const SIMD_REGS: [&str; 33] = [
@@ -63,16 +63,8 @@ const VBINS: [VBin; 25] = [
     VBin::Ushl,
     VBin::Uhadd,
 ];
-const VLOGICS: [VLogic; 8] = [
-    VLogic::And,
-    VLogic::Bic,
-    VLogic::Orr,
-    VLogic::Orn,
-    VLogic::Eor,
-    VLogic::Bsl,
-    VLogic::Bit,
-    VLogic::Bif,
-];
+const VLOGICS: [VLogic; 8] =
+    [VLogic::And, VLogic::Bic, VLogic::Orr, VLogic::Orn, VLogic::Eor, VLogic::Bsl, VLogic::Bit, VLogic::Bif];
 const VFP_BINS: [VFpBin; 21] = [
     VFpBin::Add,
     VFpBin::Sub,

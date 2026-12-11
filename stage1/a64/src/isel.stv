@@ -458,10 +458,15 @@ fn mul_wide(g: &mut cg.Cg, i: u32, a: cg.Opnd, bo: cg.Opnd) -> Result<(), cg.Fau
     let (ok0, o0, et) = abi.field(&g.cx.layouts, t, 0);
     let (ok1, o1, _) = abi.field(&g.cx.layouts, t, 1);
     if !ok0 || !ok1 { return Result.Err(cg.bad("mul.wide result")); }
-    let (wide, signed) = match g.cx.ty(et) {
-        abi.Ty.Sc(abi.Sc.Int.{ bits, signed }) => (bits == 64, signed),
+    let mut wide = false;
+    let mut signed = false;
+    match g.cx.ty(et) {
+        abi.Ty.Sc(abi.Sc.Int.{ bits, signed: s }) => {
+            wide = bits == 64;
+            signed = s;
+        }
         _ => { return Result.Err(cg.bad("mul.wide operand")); }
-    };
+    }
     let ra = g.use_g(a)?;
     let rb = g.use_g(bo)?;
     let lo = g.tmp_g()?;
@@ -527,10 +532,11 @@ pub fn compare_flags(g: &mut cg.Cg, i: u32) -> Result<asm.Cond, cg.Fault> {
         Option.Some(t) => Option.Some(t),
         Option.None => g.otype(bo),
     };
-    let s = match ot {
-        Option.Some(abi.Ty.Sc(s)) => s,
+    let mut s = abi.Sc.Ptr;
+    match ot {
+        Option.Some(abi.Ty.Sc(sc)) => { s = sc; }
         _ => { return Result.Err(cg.bad("fused compare of a non-scalar")); }
-    };
+    }
     if s.float_fmt().is_some() {
         let (fa, fp) = cast.float_in(g, a, s)?;
         let (fb, _) = cast.float_in(g, bo, s)?;
@@ -573,14 +579,16 @@ fn compare(g: &mut cg.Cg, op_in: u16, a_in: cg.Opnd, bo_in: cg.Opnd, v: u32) -> 
     };
     match ot {
         Option.None => {
-            let x = match g.int_const(a_in) {
-                Option.Some(c) => c,
+            let mut x = arith.I128_ZERO;
+            match g.int_const(a_in) {
+                Option.Some(c) => { x = c; }
                 Option.None => { return Result.Err(cg.bad("compare operands")); }
-            };
-            let y = match g.int_const(bo_in) {
-                Option.Some(c) => c,
+            }
+            let mut y = arith.I128_ZERO;
+            match g.int_const(bo_in) {
+                Option.Some(c) => { y = c; }
                 Option.None => { return Result.Err(cg.bad("compare operands")); }
-            };
+            }
             let mut r = false;
             if op_in == tk.IR_T_KW_EQ {
                 r = arith.i128_eq(x, y);
@@ -688,7 +696,7 @@ fn select_tail(g: &mut cg.Cg, ab: asm.Reg, ao: i64, bb: asm.Reg, bo: i64, db: as
     let mut k = start_off;
     let szs: [i64; 3] = [4, 2, 1];
     let mszs: [inst.MemSize; 3] = [inst.MemSize.W, inst.MemSize.H, inst.MemSize.B];
-    for idx in 0..3 {
+    for idx in 0..3usize {
         let c = szs[idx];
         if (size as i64) - k < c { continue; }
         let sz = mszs[idx];
@@ -822,16 +830,18 @@ fn bounds_reg(g: &mut cg.Cg, ri: asm.Reg, len: u64, site: u32) -> Result<(), cg.
 fn get_set(g: &mut cg.Cg, op: u16, i: u32, site: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
     let v = res_of(g, i)?;
-    let agg = match g.arg(args, 0) {
-        Result.Ok(o) => o,
+    let mut agg = cg.Opnd.{ kind: 0, id: 0 };
+    match g.arg(args, 0) {
+        Result.Ok(o) => { agg = o; }
         Result.Err(_) => { return Result.Err(cg.bad("get operand")); }
-    };
+    }
     if agg.kind != model.O_VALUE { return Result.Err(cg.bad("get of a non-value")); }
     let at = value_tid(g, agg)?;
-    let idx = match g.arg(args, 1) {
-        Result.Ok(o) => o,
+    let mut idx = cg.Opnd.{ kind: 0, id: 0 };
+    match g.arg(args, 1) {
+        Result.Ok(o) => { idx = o; }
         Result.Err(_) => { return Result.Err(cg.bad("index")); }
-    };
+    }
     cast.check_layout(g, at)?;
     let size = g.cx.layouts.size(at) as% u32;
     let ha = g.home(agg.id);
@@ -880,10 +890,11 @@ fn get_set(g: &mut cg.Cg, op: u16, i: u32, site: u32) -> Result<(), cg.Fault> {
         index_addr(g, base, ri, stride)?;
         return g.take(v, ft, base, 0);
     }
-    let val = match g.arg(args, 2) {
-        Result.Ok(o) => o,
+    let mut val = cg.Opnd.{ kind: 0, id: 0 };
+    match g.arg(args, 2) {
+        Result.Ok(o) => { val = o; }
         Result.Err(_) => { return Result.Err(cg.bad("set value")); }
-    };
+    }
     if !dynamic {
         g.memcpy(cg.SP, hv, cg.SP, ha, size)?;
         return g.put(val, ft, cg.SP, hv + off);
@@ -986,14 +997,16 @@ fn prefetch_op(g: &mut cg.Cg, op: u16, p: cg.Opnd, idx: cg.Opnd) -> Result<(), c
 fn elem_addr(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let args = g.args(i);
     let v = res_of(g, i)?;
-    let p = match g.arg(args, 0) {
-        Result.Ok(o) => o,
+    let mut p = cg.Opnd.{ kind: 0, id: 0 };
+    match g.arg(args, 0) {
+        Result.Ok(o) => { p = o; }
         Result.Err(_) => { return Result.Err(cg.bad("addr.elem pointer")); }
-    };
-    let idx = match g.arg(args, 1) {
-        Result.Ok(o) => o,
+    }
+    let mut idx = cg.Opnd.{ kind: 0, id: 0 };
+    match g.arg(args, 1) {
+        Result.Ok(o) => { idx = o; }
         Result.Err(_) => { return Result.Err(cg.bad("addr.elem index")); }
-    };
+    }
     let pt = value_tid(g, p)?;
     let (ok_p, inner) = abi.pointee(g.m, pt);
     if !ok_p { return Result.Err(cg.bad("addr.elem of a non-pointer")); }
@@ -1191,10 +1204,11 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     if op == tk.IR_T_ENUM_DOT_MAKE {
         let v = res_of(g, i)?;
         if ty == cg.NONE { return Result.Err(cg.bad("enum.make type")); }
-        let var_c = match g.int_const(g.arg(args, 0)?) {
-            Option.Some(c) => c,
+        let mut var_c = arith.I128_ZERO;
+        match g.int_const(g.arg(args, 0)?) {
+            Option.Some(c) => { var_c = c; }
             Option.None => { return Result.Err(cg.bad("variant index")); }
-        };
+        }
         cast.check_layout(g, ty)?;
         if g.cx.layouts.shape(ty) != layout.SH_ENUM {
             return Result.Err(cg.bad("enum.make of a non-enum"));
@@ -1231,14 +1245,16 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         let eo = g.arg(args, 0)?;
         if eo.kind != model.O_VALUE { return Result.Err(cg.bad("enum.get of a non-value")); }
         let et = value_tid(g, eo)?;
-        let vi = match g.int_const(g.arg(args, 1)?) {
-            Option.Some(c) => c,
+        let mut vi = arith.I128_ZERO;
+        match g.int_const(g.arg(args, 1)?) {
+            Option.Some(c) => { vi = c; }
             Option.None => { return Result.Err(cg.bad("variant index")); }
-        };
-        let fi = match g.int_const(g.arg(args, 2)?) {
-            Option.Some(c) => c,
+        }
+        let mut fi = arith.I128_ZERO;
+        match g.int_const(g.arg(args, 2)?) {
+            Option.Some(c) => { fi = c; }
             Option.None => { return Result.Err(cg.bad("field index")); }
-        };
+        }
         cast.check_layout(g, et)?;
         if vi.hi != 0 || fi.hi != 0 || vi.lo > 0xffff_ffffu64 {
             return Result.Err(cg.bad("enum field"));
@@ -1284,23 +1300,26 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         cast.check_layout(g, inner)?;
         let mut off: u64 = 0;
         if op == tk.IR_T_ADDR_DOT_FIELD {
-            let k = match g.int_const(g.arg(args, 1)?) {
-                Option.Some(c) => c,
+            let mut k = arith.I128_ZERO;
+            match g.int_const(g.arg(args, 1)?) {
+                Option.Some(c) => { k = c; }
                 Option.None => { return Result.Err(cg.bad("field index")); }
-            };
+            }
             if k.hi != 0 { return Result.Err(cg.bad("field")); }
             let (ok_f, foff, _) = abi.field(&g.cx.layouts, inner, k.lo as usize);
             if !ok_f { return Result.Err(cg.bad("field")); }
             off = foff;
         } else {
-            let vi = match g.int_const(g.arg(args, 1)?) {
-                Option.Some(c) => c,
+            let mut vi = arith.I128_ZERO;
+            match g.int_const(g.arg(args, 1)?) {
+                Option.Some(c) => { vi = c; }
                 Option.None => { return Result.Err(cg.bad("variant index")); }
-            };
-            let fi = match g.int_const(g.arg(args, 2)?) {
-                Option.Some(c) => c,
+            }
+            let mut fi = arith.I128_ZERO;
+            match g.int_const(g.arg(args, 2)?) {
+                Option.Some(c) => { fi = c; }
                 Option.None => { return Result.Err(cg.bad("field index")); }
-            };
+            }
             if vi.hi != 0 || fi.hi != 0 || vi.lo > 0xffff_ffffu64 {
                 return Result.Err(cg.bad("enum field"));
             }

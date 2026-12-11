@@ -211,13 +211,13 @@ fn compile_inner(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.F
     let traps2 = run_body(&mut g2)?;
     let mut a2 = asm.Asm.new();
     mem.swap(&mut a2, &mut g2.a);
-    return match a2.finish() {
+    match a2.finish() {
         Result.Ok(code) => {
             let total = saturating_add_u32(saturating_add_u32(16u32, frame_locals), below as% u32);
-            Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps2 } })
+            return Result.Ok(Compiled.{ code: code, stack: cg.StackUse.{ frame: total, traps: traps2 } });
         }
-        Result.Err(e) => Result.Err(enc_to_fault(&e, f)),
-    };
+        Result.Err(e) => { return Result.Err(enc_to_fault(&e, f)); }
+    }
 }
 
 // Emits prologue, all blocks in `an.emit` order, and out-of-line trap stubs. Returns whether the
@@ -527,10 +527,11 @@ fn edge_hint(g: &cg.Cg, blk: usize, k: u32) -> u8 {
     let tb_row = (g.blk_lo as usize) + tb;
     if found_j >= g.m.blk_param_n.as_slice()[tb_row] { return cg.NOREG; }
     let p = g.m.blk_val_lo.as_slice()[tb_row] + found_j;
-    let rp = match g.owned(p) {
-        Option.Some(r) => r,
+    let mut rp: u8 = 0;
+    match g.owned(p) {
+        Option.Some(r) => { rp = r; }
         Option.None => { return cg.NOREG; }
-    };
+    }
     let at = g.at as% u32;
     if (p as usize) >= g.an.own_first.len() || (p as usize) >= g.an.own_last.len() { return cg.NOREG; }
     if g.an.own_first.as_slice()[p as usize] > at || at > g.an.own_last.as_slice()[p as usize] {
@@ -616,14 +617,16 @@ fn has_copies(g: &cg.Cg, t: usize) -> bool {
             _ => false,
         };
         if is_dead { continue; }
-        let rp = match g.owned(p) {
-            Option.Some(r) => r,
+        let mut rp: u8 = 0;
+        match g.owned(p) {
+            Option.Some(r) => { rp = r; }
             Option.None => { return true; }
-        };
-        let src = match psrc(g, o) {
-            Result.Ok(s) => s,
+        }
+        let mut src = PSrc.Imm(0);
+        match psrc(g, o) {
+            Result.Ok(s) => { src = s; }
             Result.Err(_) => { return true; }
-        };
+        }
         let same = match g.vkind(p) {
             analysis.Vk.Fpr(_) | analysis.Vk.Mem(abi.Ty.Vec(_)) => same_psrc_ploc(src, PLoc.F(rp)),
             analysis.Vk.Gpr(_) => same_psrc_ploc(src, PLoc.G(rp)),
@@ -817,8 +820,9 @@ fn par_moves(g: &mut cg.Cg, ms: &mut vec.Vec<PMove>) -> Result<(), cg.Fault> {
 }
 
 fn emit_move(g: &mut cg.Cg, dst: PLoc, src: PSrc, ty: PTy) -> Result<(), cg.Fault> {
-    let sc = match ty {
-        PTy.Sc(s) => s,
+    let mut sc = abi.Sc.Ptr;
+    match ty {
+        PTy.Sc(s) => { sc = s; }
         PTy.Vec(vt) => {
             let vs = cg.vec_size(vt.home_vsize());
             match dst {
@@ -842,7 +846,7 @@ fn emit_move(g: &mut cg.Cg, dst: PLoc, src: PSrc, ty: PTy) -> Result<(), cg.Faul
                 _ => { return Result.Err(cg.bad("parallel move of a vector")); }
             }
         }
-    };
+    }
     let fsize = if sc.is_fp() then cg.vec_size(sc.vsize_code()) else inst.VecSize.D;
     match dst {
         PLoc.G(d) => {
@@ -1119,10 +1123,11 @@ pub fn load_to_x(g: &mut cg.Cg, rd: asm.Reg, o: cg.Opnd) -> Result<(), cg.Fault>
         };
     }
     if o.kind == model.O_CONST {
-        let bits = match g.scalar_const_bits(o) {
-            Option.Some(b) => b,
+        let mut bits: u64 = 0;
+        match g.scalar_const_bits(o) {
+            Option.Some(b) => { bits = b; }
             Option.None => { return Result.Err(cg.bad("constant")); }
-        };
+        }
         return cg.ck(g.a.mov_imm(cg.X, rd, bits));
     }
     if o.kind == model.O_FUNC {
@@ -1188,7 +1193,7 @@ pub fn call(
     for k in 0..params.len() {
         pass_reg_arg(g, locs.as_slice()[k].loc, g.cx.ty(params[k]), g.opnd(args.lo + (k as% u32)))?;
     }
-    let rt = if ret_tid == cg.NONE then Option.None else Option.Some(g.cx.ty(ret_tid));
+    let rt: Option<abi.Ty> = if ret_tid == cg.NONE then Option.None else Option.Some(g.cx.ty(ret_tid));
     let rk = abi.ret(rt);
     let is_ind = match rk {
         abi.Ret.Indirect => true,
@@ -1265,7 +1270,7 @@ pub fn call_env(
         }
         _ => {}
     }
-    let rt = if ret_tid == cg.NONE then Option.None else Option.Some(g.cx.ty(ret_tid));
+    let rt: Option<abi.Ty> = if ret_tid == cg.NONE then Option.None else Option.Some(g.cx.ty(ret_tid));
     let rk = abi.ret(rt);
     let is_ind = match rk {
         abi.Ret.Indirect => true,

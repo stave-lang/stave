@@ -18,7 +18,8 @@ fn load_ir(lines: &[&str]) -> model.Module {
     }
     let ld = read.read(src.as_slice());
     debug.assert(ld.ok(), "test IR must parse cleanly");
-    return ld.m;
+    let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
+    return m;
 }
 
 fn check_args(got: &[abi.Arg], want: &[abi.Arg], msg: &str) {

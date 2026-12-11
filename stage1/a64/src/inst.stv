@@ -628,16 +628,17 @@ impl asm.Asm {
 
     // `sxtb/sxth/sxtw rd, rn` (`sxtw` needs `X`).
     pub fn sxt(&mut self, w: asm.Width, rd: asm.Reg, rn: asm.Reg, src_ext: Ext) -> Result<(), asm.EncError> {
-        let top: u32 = match src_ext {
-            Ext.B => 7u32,
-            Ext.H => 15u32,
+        let mut top: u32 = 0;
+        match src_ext {
+            Ext.B => { top = 7u32; }
+            Ext.H => { top = 15u32; }
             Ext.W => {
                 if !is_x(w) {
                     return Result.Err(asm.EncError.Invalid("sxtw needs a 64-bit destination"));
                 }
-                31u32
+                top = 31u32;
             }
-        };
+        }
         return self.sbfm(w, rd, rn, 0, top);
     }
 
