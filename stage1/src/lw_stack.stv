@@ -333,7 +333,7 @@ const B_FOREIGN: u8 = 3;
 // Node u of `cg` as a fn without a body of its own in this build, 0 for any other node: an
 // `extern "stave-intrinsic"` fn (B_INTRINSIC), another imported fn (B_IMPORT), or a fn needing
 // another architecture's features (B_FOREIGN; `x86`: the target's), which is not compiled.
-fn bodiless(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, u: usize) -> u8 {
+fn bodiless(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, target: u32, has_target: bool, u: usize) -> u8 {
     if cg.kind.as_slice()[u] != callgraph.NK_FN { return 0; }
     let d = cg.decl.as_slice()[u];
     if d == NONE || (d as usize) >= ds.decls() || (d as usize) >= sg.sflags.len() || (d as usize) >= sg.feats.len() { return 0; }
@@ -341,7 +341,8 @@ fn bodiless(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, u
     if ds.flags.as_slice()[du] & decls.F_EXTERN_IMPORT != 0 {
         return if sg.sflags.as_slice()[du] & sigs.SF_ABI_INTRINSIC != 0 then B_INTRINSIC else B_IMPORT;
     }
-    return if sigs.built_on(sg.feats.as_slice()[du], x86) then 0 else B_FOREIGN;
+    let built = if has_target then sigs.built_on_target(sg.feats.as_slice()[du], target) else sigs.built_on(sg.feats.as_slice()[du], x86);
+    return if built then 0 else B_FOREIGN;
 }
 
 // Per node of `cg`, its number in the stack section, NONE for a node the section leaves out; the
@@ -352,12 +353,21 @@ fn bodiless(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, u
 // a node the section keeps has an edge to it. A closure or `spawn` body of a fn needing another
 // architecture's features is no node (that fn has no body).
 pub fn section_ids(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, fn_nodes: &ragged.Ragged<u32>) -> vec.Vec<u32> {
+    return section_ids_in(cg, ds, sg, x86, 0, false, fn_nodes);
+}
+
+// Stack-section node ids for target row `target` (`ir.bytes.TARGETS`).
+pub fn section_ids_for(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, target: u32, fn_nodes: &ragged.Ragged<u32>) -> vec.Vec<u32> {
+    return section_ids_in(cg, ds, sg, target < 3, target, true, fn_nodes);
+}
+
+fn section_ids_in(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, target: u32, has_target: bool, fn_nodes: &ragged.Ragged<u32>) -> vec.Vec<u32> {
     let nn = cg.nodes();
     let mut kind = vec.Vec::<u8>.with_capacity(nn);
     for u in 0..nn {
         let up = cg.up.as_slice()[u];
-        let b = bodiless(cg, ds, sg, x86, u);
-        let in_foreign = up != NONE && (up as usize) < nn && bodiless(cg, ds, sg, x86, up as usize) == B_FOREIGN;
+        let b = bodiless(cg, ds, sg, x86, target, has_target, u);
+        let in_foreign = up != NONE && (up as usize) < nn && bodiless(cg, ds, sg, x86, target, has_target, up as usize) == B_FOREIGN;
         kind.push(if in_foreign then B_FOREIGN else b);
     }
     let mut named = col.filled(nn, false);
@@ -392,8 +402,17 @@ pub fn section_ids(cg: &callgraph.Graph, ds: &decls.Decls, sg: &sigs.Sigs, x86: 
 // Attaches the IR stack section (`stack` lines and `F_ALTSTACK` fn flags) to `m`, its node
 // numbers those of `section_ids` (`x86`: the target is x86-64, else AArch64).
 pub fn attach_stack(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, kn: &lw_known.Known, fn_nodes: &ragged.Ragged<u32>, has_run: bool, run_stack: u64) {
+    attach_stack_in(m, cg, ce, ds, sg, x86, 0, false, kn, fn_nodes, has_run, run_stack);
+}
+
+// Attaches stack section using target row `target` (`ir.bytes.TARGETS`).
+pub fn attach_stack_for(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, sg: &sigs.Sigs, target: u32, kn: &lw_known.Known, fn_nodes: &ragged.Ragged<u32>, has_run: bool, run_stack: u64) {
+    attach_stack_in(m, cg, ce, ds, sg, target < 3, target, true, kn, fn_nodes, has_run, run_stack);
+}
+
+fn attach_stack_in(m: &mut model.Module, cg: &callgraph.Graph, ce: &cg_ext.CgExt, ds: &decls.Decls, sg: &sigs.Sigs, x86: bool, target: u32, has_target: bool, kn: &lw_known.Known, fn_nodes: &ragged.Ragged<u32>, has_run: bool, run_stack: u64) {
     let nn = cg.nodes();
-    let ids = section_ids(cg, ds, sg, x86, fn_nodes);
+    let ids = section_ids_in(cg, ds, sg, x86, target, has_target, fn_nodes);
     m.has_stack = true;
     m.has_runstack = has_run;
     m.runstack = if has_run then run_stack else 0u64;

@@ -10,9 +10,11 @@ import modules;
 import sigs;
 import tc_facts;
 import tc_rows;
+import ir.bytes;
 import ir.features;
 import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals as irt;
+import ir.intrinsics;
 import ir.model;
 import ir.types;
 import prims.col;
@@ -28,36 +30,9 @@ const CA_TRAIT_OP: u8 = lw_chain_st.CA_TRAIT_OP;
 const CA_FN_VAL: u8 = lw_chain_st.CA_FN_VAL;
 const CA_STRUCT: u8 = lw_chain_st.CA_STRUCT;
 
-// Binary search for intrinsic name bytes in `intrinsic_table.INTR_NAME` (sorted ASCII order).
+// Lookup for intrinsic name bytes in `intrinsic_table` and WASM intrinsics.
 pub fn find_intrinsic(name: &[u8]) -> u32 {
-    let mut lo: usize = 0;
-    let mut hi: usize = intrinsic_table.INTR_N;
-    let offs = intrinsic_table.INTR_NAME_OFF;
-    let buf = intrinsic_table.INTR_NAME;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let a = offs[mid] as usize;
-        let b = offs[mid + 1] as usize;
-        let entry = &buf[a..b];
-        if entry.eq(name) { return mid as% u32; }
-        let mut lt = false;
-        let n = if entry.len() < name.len() then entry.len() else name.len();
-        let mut decided = false;
-        for i in 0..n {
-            if entry[i] != name[i] {
-                lt = entry[i] < name[i];
-                decided = true;
-                break;
-            }
-        }
-        if !decided { lt = entry.len() < name.len(); }
-        if lt {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return NONE;
+    return intrinsics.find(name);
 }
 
 // IR instruction and trapping flag for operator trait position `pos` (`traits.OPS` 0..19).
@@ -441,7 +416,8 @@ impl lw.Lower {
             self.value(bv, ret);
             return;
         }
-        if name.eq(mem.str_bytes("cpu_init")) && x.base != features.baseline(if x.x86 then 0u32 else 3u32) && x.kn.cpu_init != NONE {
+        let min_base = if bytes.is_wasm_target(x.target) then features.baseline(x.target) else features.baseline(if x.x86 then 0u32 else 3u32);
+        if name.eq(mem.str_bytes("cpu_init")) && x.base != min_base && x.kn.cpu_init != NONE {
             let empty = vec.Vec::<u32>.new();
             let _ = self.req_inst(x, x.kn.cpu_init, empty.as_slice());
         }

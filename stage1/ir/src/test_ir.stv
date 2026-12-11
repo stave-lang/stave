@@ -3,8 +3,10 @@
 import bytes;
 import canon;
 import errs;
+import features;
 import generated.known_items;
 import generated.opt_table;
+import intrinsics;
 import load;
 import model;
 import print;
@@ -683,4 +685,64 @@ test fn variadic_int_consts_and_vec_fma_lanes() {
     debug.assert(first_has(&load.load(text(&bool_cast_wrap).as_slice()), "constant cannot be cast to"), "cast.wrap -> bool rejected");
     let bool_cast_int = [hdr, "type t0 int s 32", "type t1 bool", "fn @0 a.f(t0) -> t1 {", "b0(%0: t0):", "  %1 = cast t1 %0", "  ret %1", "}"];
     debug.assert(first_has(&load.load(text(&bool_cast_int).as_slice()), "cast not allowed to"), "int value -> bool rejected");
+}
+
+test fn wasm32_targets_simd128_and_intrinsics() {
+    debug.assert(bytes.N_TARGETS == 9, "9 target rows including wasm32 and wasm32+simd128");
+    debug.assert(bytes.target_row(mem.str_bytes("wasm32")) == 7 && bytes.target_row(mem.str_bytes("wasm32+simd128")) == 8, "wasm32 target rows");
+    debug.assert(bytes.is_wasm_target(7) && bytes.is_wasm_target(8) && !bytes.is_wasm_target(6) && !bytes.is_wasm_target(0), "is_wasm_target");
+    debug.assert(features.COUNT == 25 && features.index(mem.str_bytes("simd128")) == 24, "simd128 feature index 24");
+    debug.assert(features.baseline(7) == 0 && features.baseline(8) == 0x100_0000, "wasm32 baselines");
+    debug.assert(intrinsics.ARCH_WASM == 4, "ARCH_WASM constant");
+    debug.assert(intrinsics.target_arch(bytes.target_row(mem.str_bytes("wasm32"))) == intrinsics.ARCH_WASM && intrinsics.target_arch(bytes.target_row(mem.str_bytes("wasm32+simd128"))) == intrinsics.ARCH_WASM, "wasm32 target_arch");
+
+    let ok_wasm = [
+        "stave.ir 4 \"wasm32\" debug checked",
+        "type t0 int u 32",
+        "type t1 int u size",
+        "fn @0 a.mem() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.wasm_memory_size t0",
+        "  %1 = intrinsic.wasm_memory_grow t0 %0",
+        "  ret %1",
+        "}",
+        "fn @1 a.heap() -> t1 {",
+        "b0():",
+        "  %0 = intrinsic.wasm_heap_base t1",
+        "  ret %0",
+        "}",
+        "fn @2 a.trap() {",
+        "b0():",
+        "  intrinsic.wasm_unreachable ()",
+        "  unreachable",
+        "}",
+        "fn @3 a.vec_fn() needs (simd128) {",
+        "b0():",
+        "  ret",
+        "}",
+    ];
+    debug.assert(load.load(text(&ok_wasm).as_slice()).ok(), "wasm32 intrinsics and simd128 feature load and verify");
+
+    let simd_hdr = [
+        "stave.ir 4 \"wasm32+simd128\" debug checked",
+        "type t0 int u 32",
+        "fn @0 a.f() -> t0 {",
+        "b0():",
+        "  %0 = intrinsic.wasm_memory_size t0",
+        "  ret %0",
+        "}",
+    ];
+    debug.assert(load.load(text(&simd_hdr).as_slice()).ok(), "wasm32+simd128 header verifies");
+
+    let bad_x86 = ["stave.ir 4 \"x86_64-linux-v2\" debug checked", "type t0 int u 32", "fn @0 a.m() -> t0 {", "b0():", "  %0 = intrinsic.wasm_memory_size t0", "  ret %0", "}"];
+    debug.assert(first_has(&load.load(text(&bad_x86).as_slice()), "not built for the target arch x86-64"), "wasm intrinsic rejected on x86-64");
+
+    let bad_gpu = ["stave.ir 4 \"gpu-sm86\" debug checked", "type t0 int u size", "fn @0 a.h() -> t0 {", "b0():", "  %0 = intrinsic.wasm_heap_base t0", "  ret %0", "}"];
+    debug.assert(first_has(&load.load(text(&bad_gpu).as_slice()), "not built for the target arch gpu-sm86"), "wasm intrinsic rejected on gpu-sm86");
+
+    let bad_ret = ["stave.ir 4 \"wasm32\" debug checked", "type t0 int u 64", "type t1 int u 32", "fn @0 a.m(t1) -> t0 {", "b0(%0: t1):", "  %1 = intrinsic.wasm_memory_size t0", "  ret %1", "}"];
+    debug.assert(first_has(&load.load(text(&bad_ret).as_slice()), "wrong result type"), "wasm_memory_size result type checked");
+
+    let bad_unreach = ["stave.ir 4 \"wasm32\" debug checked", "type t0 int u 32", "fn @0 a.t() -> t0 {", "b0():", "  %0 = intrinsic.wasm_unreachable t0", "  ret %0", "}"];
+    debug.assert(first_has(&load.load(text(&bad_unreach).as_slice()), "must have no result"), "wasm_unreachable must have no result");
 }

@@ -926,9 +926,9 @@ fn expand_fn(s: &mut cg_meta_st.State, ix: &inst.In, md: &modules.Modules, loc: 
     finish_fn_body(s, ix, md, tab, tq, bk, loc, d, n, it, base, lo, top, cl_lo.as_slice(), cl_hi.as_slice(), cl_node.as_slice(), cl_up.as_slice(), d_own.as_slice(), d_lo.as_slice(), d_hi.as_slice(), pos.as_slice(), ft_s.as_slice(), fr_s.as_slice(), fc_s.as_slice(), s_sorted.as_slice());
 }
 
-fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &mut bkinds.BKinds, bk_ro: &bkinds.BKinds, tab: &mut types.Table, tq: &mut tc_traits.Tq, lang_drop: u32, drop_name: u32, x86: bool) -> cg_meta_st.RankGraph {
+fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &mut bkinds.BKinds, bk_ro: &bkinds.BKinds, tab: &mut types.Table, tq: &mut tc_traits.Tq, lang_drop: u32, drop_name: u32, x86: bool, target: u32, has_target: bool) -> cg_meta_st.RankGraph {
     let ix = inst.In.make(sg, ds, md, fl, tree, t, &tc.fx, bk_ro, nm, cut, lang_drop, drop_name);
-    let mut s = cg_meta_st.new_state(ds, fl, md, nm, &tc.fx, tab.len(), x86);
+    let mut s = if has_target then cg_meta_st.new_state_for(ds, fl, md, nm, &tc.fx, tab.len(), target) else cg_meta_st.new_state(ds, fl, md, nm, &tc.fx, tab.len(), x86);
     for d in 0..ds.decls() {
         let dk = ds.kind.as_slice()[d];
         if (dk != decls.DK_FN && dk != decls.DK_METHOD) || !s.body_ok.as_slice()[d] { continue; }
@@ -953,11 +953,20 @@ fn build_in(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.
 // Builds the rank-oriented whole-program call graph, extending `sg.cx.tab`, `tc.tq`, and `bk`
 // with concrete instantiated types.
 pub fn build(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool) -> cg_meta_st.RankGraph {
+    return build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, x86, 0, false);
+}
+
+// Builds the rank-oriented call graph for target row `target` (`ir.bytes.TARGETS`).
+pub fn build_for(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, target: u32) -> cg_meta_st.RankGraph {
+    return build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, target < 3, target, true);
+}
+
+fn build_mode(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, x86: bool, target: u32, has_target: bool) -> cg_meta_st.RankGraph {
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     let mut tq = mem.replace(&mut tc.tq, tc_traits.new(sg, ds, fl, md, nm));
     let bk_ro = bkinds.BKinds.empty();
     let (lang_drop, drop_name) = inst.drop_words(ds, tc);
-    let rg = build_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, &bk_ro, &mut tab, &mut tq, lang_drop, drop_name, x86);
+    let rg = build_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, &bk_ro, &mut tab, &mut tq, lang_drop, drop_name, x86, target, has_target);
     mem.swap(&mut sg.cx.tab, &mut tab);
     mem.swap(&mut tc.tq, &mut tq);
     return rg;

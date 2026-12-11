@@ -1,7 +1,25 @@
-// The intrinsic table (`generated.intrinsic_table`): row lookup and PTX arch queries.
+// The intrinsic table (`generated.intrinsic_table`): row lookup, WASM intrinsics, and target arch queries.
+import bytes;
 import generated.intrinsic_table;
+import generated.known_items;
 import grammar;
 import std.idx;
+import std.mem;
+
+pub const ARCH_WASM: u8 = 4;
+pub const ITY_NEVER: u8 = 9;
+pub const WASM_BASE: u32 = 0x1000;
+pub const WASM_N: usize = 4;
+
+const WASM_RET: [u8; 4] = [known_items.ITY_USIZE, known_items.ITY_U32, known_items.ITY_U32, ITY_NEVER];
+
+pub fn wasm_name(id: u32) -> &str {
+    let w = id - WASM_BASE;
+    if w == 0 { return "wasm_heap_base"; }
+    if w == 1 { return "wasm_memory_grow"; }
+    if w == 2 { return "wasm_memory_size"; }
+    return "wasm_unreachable";
+}
 
 // The row index of `name` in `intrinsic_table.INTR_NAME` (sorted by bytes), or `idx.NONE`.
 pub fn row(name: &[u8]) -> u32 {
@@ -20,6 +38,85 @@ pub fn row(name: &[u8]) -> u32 {
         }
     }
     return idx.NONE;
+}
+
+// The index (0..WASM_N) of a WebAssembly intrinsic named `name`, or `idx.NONE`.
+pub fn wasm_row(name: &[u8]) -> u32 {
+    for i in 0..WASM_N {
+        if mem.str_bytes(wasm_name(WASM_BASE + (i as% u32))).eq(name) { return i as% u32; }
+    }
+    return idx.NONE;
+}
+
+// Whether `name` is a WebAssembly intrinsic.
+pub fn is_wasm(name: &[u8]) -> bool {
+    return wasm_row(name) != idx.NONE;
+}
+
+// Lookup across both the generated intrinsic table and WebAssembly intrinsics (`WASM_BASE + 0..WASM_N`).
+pub fn find(name: &[u8]) -> u32 {
+    let r = row(name);
+    if r != idx.NONE { return r; }
+    let w = wasm_row(name);
+    if w != idx.NONE { return WASM_BASE + w; }
+    return idx.NONE;
+}
+
+pub fn arch_of(id: u32) -> u8 {
+    if id >= WASM_BASE && ((id - WASM_BASE) as usize) < WASM_N { return ARCH_WASM; }
+    return intrinsic_table.INTR_ARCH[id as usize];
+}
+
+pub fn ret_of(id: u32) -> u8 {
+    if id >= WASM_BASE && ((id - WASM_BASE) as usize) < WASM_N { return WASM_RET[(id - WASM_BASE) as usize]; }
+    return intrinsic_table.INTR_RET[id as usize];
+}
+
+pub fn param_count(id: u32) -> usize {
+    if id >= WASM_BASE && ((id - WASM_BASE) as usize) < WASM_N {
+        return if id - WASM_BASE == 1 then 1usize else 0usize;
+    }
+    let lo = intrinsic_table.INTR_PARAM_OFF[id as usize] as usize;
+    let hi = intrinsic_table.INTR_PARAM_OFF[id as usize + 1] as usize;
+    return hi - lo;
+}
+
+pub fn param_of(id: u32, p: usize) -> u8 {
+    if id >= WASM_BASE && ((id - WASM_BASE) as usize) < WASM_N { return known_items.ITY_U32; }
+    let lo = intrinsic_table.INTR_PARAM_OFF[id as usize] as usize;
+    return intrinsic_table.INTR_PARAM[lo + p];
+}
+
+// ASCII-sorted rank across `intrinsic_table` and WASM intrinsics (`wasm_*` falls between `vote_ballot` and `xgetbv`).
+pub fn sort_rank(id: u32) -> u32 {
+    if id >= WASM_BASE && ((id - WASM_BASE) as usize) < WASM_N { return 120 + (id - WASM_BASE); }
+    if id == 120 { return 120 + WASM_N as% u32; }
+    return id;
+}
+
+pub fn target_arch(t: u32) -> u8 {
+    if t <= 2 { return intrinsic_table.ARCH_X86; }
+    if t <= 5 { return intrinsic_table.ARCH_A64; }
+    if t == 6 { return intrinsic_table.ARCH_PTX; }
+    if bytes.is_wasm_target(t) { return ARCH_WASM; }
+    return 255;
+}
+
+// Whether an arch-neutral compiler intrinsic is permitted on `ARCH_WASM`.
+pub fn is_wasm_neutral(name: &[u8]) -> bool {
+    let allowed = ["site_table", "pc_table", "cpu_baseline", "copy_bytes", "static_addr"];
+    for i in 0..allowed.len() {
+        if mem.str_bytes(allowed[i]).eq(name) { return true; }
+    }
+    return false;
+}
+
+pub fn built_for(intr_arch: u8, name: &[u8], target_arch: u8) -> bool {
+    if target_arch == ARCH_WASM {
+        return intr_arch == ARCH_WASM || is_wasm_neutral(name);
+    }
+    if intr_arch == target_arch { return true; }
+    return intr_arch == intrinsic_table.ARCH_BOTH && (target_arch == intrinsic_table.ARCH_X86 || target_arch == intrinsic_table.ARCH_A64);
 }
 
 // Whether `name` is a PTX row of the table (`INTR_ARCH` is `ARCH_PTX`).

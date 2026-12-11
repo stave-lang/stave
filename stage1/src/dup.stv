@@ -316,7 +316,7 @@ fn lower_checked_program(lo: &mut lw.Lower, module: &mut model.Module, sg: &sigs
             if it == NONE || ds.node.as_slice()[d] == NONE || !tree.ok(it as usize) { continue; }
             let bfl = tc.fx.body.as_slice()[d];
             if (bfl & tc_facts.B_CHECKED) == 0 || (bfl & tc_facts.B_ERROR) != 0 { continue; }
-            if !typeck.is_body(sg, ds, tree, d, x86) { continue; }
+            if !typeck.is_body_for(sg, ds, tree, d, target) { continue; }
             let (par, own) = ii.gens(d as% u32);
             if par + own == 0 { seeds.push(d as% u32); }
         }

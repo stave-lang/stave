@@ -190,6 +190,8 @@ pub struct Graph {
     // nodes whose expansion met a type nested past the table limit (e.g. pointer cast ADTs)
     pub refused: vec.Vec<u32>,
     pub x86: bool,
+    pub has_target: bool,
+    pub target: u32,
     pub whole: bool,
     // the first reason `whole` is false (`W_*`)
     pub why: u8,
@@ -262,6 +264,15 @@ pub const NK_TABLE: u8 = 3;
 impl Graph {
     // A graph with no nodes over nd decls for the x86 (else AArch64) target.
     pub fn empty(nd: usize, x86: bool) -> Graph {
+        return Graph.empty_with(nd, x86, 0, false);
+    }
+
+    // A graph with no nodes over nd decls for target row `target` (`ir.bytes.TARGETS`).
+    pub fn empty_for(nd: usize, target: u32) -> Graph {
+        return Graph.empty_with(nd, target < 3, target, true);
+    }
+
+    fn empty_with(nd: usize, x86: bool, target: u32, has_target: bool) -> Graph {
         return Graph.{
             decl: vec.Vec::<u32>.new(),
             tok: vec.Vec::<u32>.new(),
@@ -291,6 +302,8 @@ impl Graph {
             rec_generic: vec.Vec::<u32>.new(),
             refused: vec.Vec::<u32>.new(),
             x86: x86,
+            has_target: has_target,
+            target: target,
             whole: true,
             why: W_NONE,
             unplaced: false,
@@ -309,7 +322,16 @@ impl Graph {
     // The graph of a program whose instantiation depth check found an instance past its depth
     // (E0902): stage0 builds none, and no check of it has an answer.
     pub fn deep(nd: usize, x86: bool) -> Graph {
-        let mut g = Graph.empty(nd, x86);
+        return Graph.deep_with(nd, x86, 0, false);
+    }
+
+    // `deep` for target row `target` (`ir.bytes.TARGETS`).
+    pub fn deep_for(nd: usize, target: u32) -> Graph {
+        return Graph.deep_with(nd, target < 3, target, true);
+    }
+
+    fn deep_with(nd: usize, x86: bool, target: u32, has_target: bool) -> Graph {
+        let mut g = Graph.empty_with(nd, x86, target, has_target);
         g.unknown(W_DEEP);
         g.truncated = true;
         g.capped = true;
@@ -405,6 +427,8 @@ view struct In {
     // the tables the instance facts read
     ix: inst.In,
     x86: bool,
+    target: u32,
+    has_target: bool,
     whole_builtins: bool,
 }
 
@@ -831,7 +855,13 @@ fn std_words(x: &In, st: &mut St, w: &[u32]) -> bool {
 // kinds); `sizes`, `aligns`: the bytes and alignment of each type `kinds` laid out (`NO_SIZE`
 // for the rest).
 pub fn build(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool) -> Graph {
-    let (g, _) = build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, x86, false, NODE_BUDGET);
+    let (g, _) = build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, x86, 0, false, false, NODE_BUDGET);
+    return g;
+}
+
+// `build` for target row `target` (`ir.bytes.TARGETS`).
+pub fn build_for(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], target: u32) -> Graph {
+    let (g, _) = build_mode(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, target < 3, target, true, false, NODE_BUDGET);
     return g;
 }
 
@@ -847,11 +877,25 @@ pub fn build_all(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: 
     return build_all_within(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, x86, NODE_BUDGET);
 }
 
+// `build_all` for target row `target` (`ir.bytes.TARGETS`).
+pub fn build_all_for(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], target: u32) -> Graph {
+    return build_all_within_for(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, target, NODE_BUDGET);
+}
+
 // `build_all` with at most budget nodes.
 pub fn build_all_within(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, budget: usize) -> Graph {
+    return build_all_within_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, x86, 0, false, budget);
+}
+
+// `build_all_within` for target row `target` (`ir.bytes.TARGETS`).
+pub fn build_all_within_for(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], target: u32, budget: usize) -> Graph {
+    return build_all_within_in(sg, ds, fl, md, nm, t, cut, tree, tc, bk, sizes, aligns, target < 3, target, true, budget);
+}
+
+fn build_all_within_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, target: u32, has_target: bool, budget: usize) -> Graph {
     let mut last: usize = 0;
     loop {
-        let (mut g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, true, budget);
+        let (mut g, mk) = build_mode(sg, ds, fl, md, nm, t, cut, tree, &*tc, &*bk, sizes, aligns, x86, target, has_target, true, budget);
         // a read that asks for types the table lacks may lack nodes before its first cut; a read
         // with no node more than the last one: what it asks for is not made by asking. A want
         // still outstanding when the reads stop is a node or edge the graph lacks with no open
@@ -1037,12 +1081,12 @@ fn row_callee(ix: &inst.In, fx: &tc_facts.Facts, r: usize) -> (u32, bool) {
     return (c, recv);
 }
 
-fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, whole_builtins: bool, budget: usize) -> (Graph, Wants) {
+fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds, sizes: &[u64], aligns: &[u64], x86: bool, target: u32, has_target: bool, whole_builtins: bool, budget: usize) -> (Graph, Wants) {
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
-    let x = In.{ sg: sg, ds: ds, tree: tree, t: t, fx: &tc.fx, loc: tc.loc.as_slice(), nty: tc.nty.as_slice(), bk: bk, pa: &tc.tq.pa, nm: nm, ix: ix, x86: x86, whole_builtins: whole_builtins };
+    let x = In.{ sg: sg, ds: ds, tree: tree, t: t, fx: &tc.fx, loc: tc.loc.as_slice(), nty: tc.nty.as_slice(), bk: bk, pa: &tc.tq.pa, nm: nm, ix: ix, x86: x86, target: target, has_target: has_target, whole_builtins: whole_builtins };
     let nd = ds.decls();
     let nt = sg.cx.tab.len();
-    let mut g = Graph.empty(nd, x86);
+    let mut g = Graph.empty_with(nd, x86, target, has_target);
     g.budget = budget;
     let mut st = St.{
         e_from: vec.Vec::<u32>.new(),
@@ -1478,7 +1522,11 @@ fn node_for_call(x: &In, g: &mut Graph, st: &mut St, c: u32, w: &[u32], lib: boo
     out.clear();
     if x.whole_builtins && c != NONE && (c as usize) < x.ds.decls() && (x.ds.flags.as_slice()[c as usize] & decls.F_DISPATCH) != 0 {
         let mut arms = vec.Vec::<u32>.new();
-        cg_whole.dispatch_arm_decls(x.sg, x.ds, x.tree, x.nm, c, x.x86, &mut arms);
+        if x.has_target {
+            cg_whole.dispatch_arm_decls_for(x.sg, x.ds, x.tree, x.nm, c, x.target, &mut arms);
+        } else {
+            cg_whole.dispatch_arm_decls(x.sg, x.ds, x.tree, x.nm, c, x.x86, &mut arms);
+        }
         let empty_w = vec.Vec::<u32>.new();
         for ai in 0..arms.len() {
             let a = arms.as_slice()[ai];
@@ -1632,7 +1680,8 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
     let d = g.decl.as_slice()[n as usize];
     let ds = x.ds;
     let inst = g.args(n).len() > 0;
-    if !typeck.is_body(x.sg, ds, x.tree, d as usize, x86) { return; }
+    let has_b = if x.has_target then typeck.is_body_for(x.sg, ds, x.tree, d as usize, x.target) else typeck.is_body(x.sg, ds, x.tree, d as usize, x86);
+    if !has_b { return; }
     let it = ds.item.as_slice()[d as usize];
     if it == NONE || ds.node.as_slice()[d as usize] == NONE || !x.tree.ok(it as usize) {
         g.open.as_mut_slice()[n as usize] = true;
@@ -2756,7 +2805,11 @@ fn target(x: &In, g: &mut Graph, st: &mut St, o: u32, r: usize, c: u32, site: u3
 fn no_arms(x: &In, c: u32) -> bool {
     if c == NONE || (c as usize) >= x.ds.decls() || (x.ds.flags.as_slice()[c as usize] & decls.F_DISPATCH) == 0 { return false; }
     let mut arms = vec.Vec::<u32>.new();
-    cg_whole.dispatch_arm_decls(x.sg, x.ds, x.tree, x.nm, c, x.x86, &mut arms);
+    if x.has_target {
+        cg_whole.dispatch_arm_decls_for(x.sg, x.ds, x.tree, x.nm, c, x.target, &mut arms);
+    } else {
+        cg_whole.dispatch_arm_decls(x.sg, x.ds, x.tree, x.nm, c, x.x86, &mut arms);
+    }
     return arms.len() == 0;
 }
 

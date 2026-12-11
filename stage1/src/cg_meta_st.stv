@@ -147,6 +147,8 @@ pub struct State {
     pub consts_ns: vec.Vec<vec.Vec<u32>>,
     pub body_ok: vec.Vec<bool>,
     pub x86: bool,
+    pub has_target: bool,
+    pub target: u32,
 }
 
 pub struct RankGraph {
@@ -180,6 +182,15 @@ fn find_spec_in(ag: &callgraph.Graph, ss: &ragged.Ragged<u32>, smap: &umap.Map, 
 }
 
 pub fn new_state(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, fx: &tc_facts.Facts, ntypes: usize, x86: bool) -> State {
+    return new_state_in(ds, fl, md, nm, fx, ntypes, x86, 0, false);
+}
+
+// Initializes `State` for target row `target` (`ir.bytes.TARGETS`).
+pub fn new_state_for(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, fx: &tc_facts.Facts, ntypes: usize, target: u32) -> State {
+    return new_state_in(ds, fl, md, nm, fx, ntypes, target < 3, target, true);
+}
+
+fn new_state_in(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, fx: &tc_facts.Facts, ntypes: usize, x86: bool, target: u32, has_target: bool) -> State {
     let nd = ds.decls();
     let nr = fx.rows();
     let mut rlo = col.filled(nd + 1, 0u32);
@@ -223,8 +234,9 @@ pub fn new_state(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm
         let bfl = fx.body.as_slice()[d];
         body_ok.as_mut_slice()[d] = (bfl & tc_facts.B_CHECKED) != 0 && (bfl & tc_facts.B_ERROR) == 0;
     }
+    let ag = if has_target then callgraph.Graph.empty_for(nd, target) else callgraph.Graph.empty(nd, x86);
     return State.{
-        ag: callgraph.Graph.empty(nd, x86), ss: ragged.Ragged::<u32>.new(), smap: umap.Map.new(), snext: vec.Vec::<u32>.new(),
+        ag: ag, ss: ragged.Ragged::<u32>.new(), smap: umap.Map.new(), snext: vec.Vec::<u32>.new(),
         icnt: umap.Map.new(), icnt_vals: vec.Vec::<u32>.new(), src_node: vec.Vec::<u32>.new(), cl_idx: vec.Vec::<u32>.new(),
         taken_rows: vec.Vec::<vec.Vec<bool>>.new(), node_pbinds: vec.Vec::<vec.Vec<u32>>.new(),
         glue_of: umap.Map.new(), gsite: umap.Map.new(), arms: umap.Map.new(), arm_nodes: ragged.Ragged::<u32>.new(),
@@ -234,6 +246,7 @@ pub fn new_state(ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm
         calls: vec.Vec::<(u32, u32, u32)>.new(), flow: cg_flow.FlowState.new(ds), sites: vec.Vec::<ValueSite>.new(),
         st: inst.St.new(ntypes, ds), rlo: rlo, rows: sorted_rows, locks: find_locks(fl, md, ds, nm),
         consts_b: vec.Vec::<u32>.new(), consts_ns: vec.Vec::<vec.Vec<u32>>.new(), body_ok: body_ok, x86: x86,
+        has_target: has_target, target: target,
     };
 }
 
@@ -450,7 +463,8 @@ pub fn fn_targets(s: &mut State, ix: &inst.In, decl: u32, cargs: &[u32], sp_arg:
                         }
                     }
                 }
-                if nm_node == NONE as usize || !sigs.built_on(own | fs, s.x86) { continue; }
+                let arm_ok = if s.has_target then sigs.built_on_target(own | fs, s.target) else sigs.built_on(own | fs, s.x86);
+                if nm_node == NONE as usize || !arm_ok { continue; }
                 let u = ix.sg.cx.uses.last(it, (nm_node - base) as% u32);
                 if u != NONE && ix.sg.cx.uses.tag.as_slice()[u as usize] == resolve.TAG_DECL {
                     let _ = cg_flow.push_unique_u32(&mut arm_decls, ix.sg.cx.uses.target.as_slice()[u as usize]);

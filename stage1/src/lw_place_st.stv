@@ -2,6 +2,7 @@
 // read or write it; whoever writes them owns this file and adds what they need here (a
 // field with its value in `new` and in `reset`), never to `lw.Lower`.
 import ir.generated.intrinsic_table;
+import ir.intrinsics;
 import ir.umap;
 import prims.col;
 import std.idx;
@@ -27,6 +28,7 @@ pub struct St {
     pub str_at: umap.Map,
     pub site_at: umap.Map,
     pub intr_at: vec.Vec<u32>,
+    pub wasm_intr_at: vec.Vec<u32>,
 }
 
 pub fn new() -> St {
@@ -42,6 +44,7 @@ pub fn new() -> St {
         str_at: umap.Map.new(),
         site_at: umap.Map.new(),
         intr_at: col.filled(intrinsic_table.INTR_N, idx.NONE),
+        wasm_intr_at: col.filled(intrinsics.WASM_N, idx.NONE),
     };
 }
 
@@ -61,6 +64,10 @@ impl St {
         let at = self.intr_at.as_mut_slice();
         for i in 0..at.len() {
             at[i] = idx.NONE;
+        }
+        let wat = self.wasm_intr_at.as_mut_slice();
+        for i in 0..wat.len() {
+            wat[i] = idx.NONE;
         }
     }
 }

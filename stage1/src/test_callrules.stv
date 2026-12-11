@@ -15,6 +15,7 @@ import tc_facts;
 import tc_rows;
 import test_kit;
 import typeck;
+import ir.bytes;
 import std.debug;
 import std.mem;
 import std.vec;
@@ -49,7 +50,8 @@ fn run_all(main_src: &str, iters_src: &str, std_src: &str, target_name: &str) ->
     let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
     let tb = mem.str_bytes(target_name);
     let x86 = tb[0] == 120;
-    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, sigs.baseline(tb));
+    let target_row = if tb.eq(mem.str_bytes("x86_64-linux")) then 0u32 else bytes.target_row(tb);
+    let mut tc = typeck.build_for(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, x86, target_row, sigs.baseline(tb));
     diag_tc.typeck_diags(&mut pre, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
     let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
     let mut d = diag.Diags.new();
@@ -132,4 +134,25 @@ test fn cpu_intrinsics_rejected_on_gpu() {
 
     let (na, ma, _, _) = run_all("import std.probe;\nfn main() {}\n", "", INTR_PROBE, "aarch64-linux");
     debug.assert(na == 2 && test_kit.has(ma.as_slice(), "E0704 `std.probe.xgetbv` needs `x86_64`") && test_kit.has(ma.as_slice(), "E0704 `std.probe.tid_x` needs `ptx`"), "a64 accepts ARCH_BOTH and ARCH_A64");
+}
+
+const WASM_INTR_PROBE: &str = "extern \"stave-intrinsic\" {\n    fn wasm_memory_size() -> u32;\n    fn wasm_memory_grow(delta: u32) -> u32;\n    fn wasm_heap_base() -> usize;\n    fn wasm_unreachable() -> never;\n    fn link_dynamic() -> usize;\n}\npub fn call_wasm() -> u32 {\n    let a = unsafe(\"test\") wasm_memory_size();\n    let b = unsafe(\"test\") wasm_memory_grow(1u32);\n    let c = unsafe(\"test\") wasm_heap_base();\n    return a + b + (c as% u32);\n}\npub fn call_trap() -> never {\n    unsafe(\"test\") { wasm_unreachable(); }\n}\npub fn call_cpu() -> usize {\n    return unsafe(\"test\") link_dynamic();\n}\n";
+
+test fn wasm_intrinsics_target_gated() {
+    let (nw, mw, _, _) = run_all("import std.probe;\nfn main() {}\n", "", WASM_INTR_PROBE, "wasm32");
+    debug.assert(nw == 1 && test_kit.has(mw.as_slice(), "E0704 `std.probe.link_dynamic` needs `cpu`"), "wasm32 accepts the 4 wasm intrinsics and rejects cpu intrinsics");
+
+    let (nws, mws, _, _) = run_all("import std.probe;\nfn main() {}\n", "", WASM_INTR_PROBE, "wasm32+simd128");
+    debug.assert(nws == 1 && test_kit.has(mws.as_slice(), "E0704 `std.probe.link_dynamic` needs `cpu`"), "wasm32+simd128 accepts the 4 wasm intrinsics");
+
+    let (nx, mx, _, _) = run_all("import std.probe;\nfn main() {}\n", "", WASM_INTR_PROBE, "x86_64-linux");
+    let mxs = mx.as_slice();
+    debug.assert(nx == 4, "x86_64 rejects all 4 wasm intrinsics");
+    debug.assert(test_kit.has(mxs, "E0704 `std.probe.wasm_memory_size` needs `wasm32`"), "x86 wasm_memory_size E0704");
+    debug.assert(test_kit.has(mxs, "E0704 `std.probe.wasm_memory_grow` needs `wasm32`"), "x86 wasm_memory_grow E0704");
+    debug.assert(test_kit.has(mxs, "E0704 `std.probe.wasm_heap_base` needs `wasm32`"), "x86 wasm_heap_base E0704");
+    debug.assert(test_kit.has(mxs, "E0704 `std.probe.wasm_unreachable` needs `wasm32`"), "x86 wasm_unreachable E0704");
+
+    let (ng, mg, _, _) = run_all("import std.probe;\nfn main() {}\n", "", WASM_INTR_PROBE, "gpu-sm86");
+    debug.assert(ng == 5 && test_kit.has(mg.as_slice(), "needs `wasm32`") && test_kit.has(mg.as_slice(), "needs `cpu`"), "gpu-sm86 rejects wasm and cpu intrinsics");
 }

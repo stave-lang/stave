@@ -168,13 +168,21 @@ pub fn feature_of(b: &[u8]) -> (bool, u64) {
     return (false, 0);
 }
 
-// Target features owned by one architecture: x86-64 0..=16, AArch64 17..=22 (`cuda` 23 belongs to both).
+// Target features owned by one architecture: x86-64 0..=16, AArch64 17..=22, wasm32 24 (`cuda` 23 belongs to all).
 const X86_FEATS: u64 = 0x1ffff;
 const A64_FEATS: u64 = 0x7e_0000;
+const WASM_FEATS: u64 = 0x100_0000;
 
 // Whether a fn needing feature bits `feats` is owned by the build target architecture.
 pub fn built_on(feats: u64, x86: bool) -> bool {
-    return if x86 then feats & A64_FEATS == 0 else feats & X86_FEATS == 0;
+    return if x86 then feats & (A64_FEATS | WASM_FEATS) == 0 else feats & (X86_FEATS | WASM_FEATS) == 0;
+}
+
+// Whether a fn needing feature bits `feats` is owned by target row `target` (`ir.bytes.TARGETS`).
+pub fn built_on_target(feats: u64, target: u32) -> bool {
+    if bytes.is_wasm_target(target) { return feats & (X86_FEATS | A64_FEATS) == 0; }
+    if target == 6 { return feats & (X86_FEATS | A64_FEATS | WASM_FEATS) == 0; }
+    return built_on(feats, target < 3);
 }
 
 // The features every program built for target `name` may assume (closed), or 0 for an unknown

@@ -15,6 +15,7 @@ import modules;
 import sigs;
 import source;
 import text;
+import ir.features;
 import ir.types;
 import prims.col;
 import prims.sort;
@@ -180,7 +181,7 @@ pub fn fn_clauses(out: &mut vec.Vec<u8>, tab: &types.Table, t: u32) {
     if feats != 0 {
         out.extend_from_slice(mem.str_bytes(" needs("));
         let mut first = true;
-        for f in 0..24usize {
+        for f in 0..features.COUNT {
             if (feats >> f as u64) & 1 == 0 { continue; }
             if !first { out.extend_from_slice(mem.str_bytes(", ")); }
             sigs.push_feature(out, f);

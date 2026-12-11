@@ -354,15 +354,29 @@ test fn slice_alignment_cases() {
 test fn target_baselines_match_ir_table() {
     let x86_v2 = sigs.baseline(mem.str_bytes("x86_64-linux"));
     debug.assert(x86_v2 == features.baseline(0) && x86_v2 == 0x1, "x86_64-linux alias");
-    let names = ["x86_64-linux-v2", "x86_64-linux-v3", "x86_64-linux-v4", "aarch64-linux", "aarch64-linux+sve", "aarch64-linux+sve2", "gpu-sm86"];
-    let want: [u64; 7] = [0x1, 0x3f, 0x7ff, 0x2_0000, 0x26_0000, 0x66_0000, 0x80_0000];
-    for t in 0..7usize {
+    let names = ["x86_64-linux-v2", "x86_64-linux-v3", "x86_64-linux-v4", "aarch64-linux", "aarch64-linux+sve", "aarch64-linux+sve2", "gpu-sm86", "wasm32", "wasm32+simd128"];
+    let want: [u64; 9] = [0x1, 0x3f, 0x7ff, 0x2_0000, 0x26_0000, 0x66_0000, 0x80_0000, 0x0, 0x100_0000];
+    for t in 0..9usize {
         let b = mem.str_bytes(names[t]);
         debug.assert(bytes.target_row(b) == t as% u32, "target row matches bytes.TARGETS");
         let got = sigs.baseline(b);
         debug.assert(got == features.baseline(t as% u32) && got == want[t], "target baseline matches closed features");
     }
     debug.assert(sigs.baseline(mem.str_bytes("unknown-target")) == 0, "unknown target baseline is 0");
+}
+
+test fn simd128_feature_ownership() {
+    debug.assert(features.COUNT == 25, "feature count is 25");
+    debug.assert(features.index(mem.str_bytes("simd128")) == 24, "simd128 is bit 24");
+    let simd128 = 1u64 << 24;
+    let cuda = 1u64 << 23;
+    let sse42 = 1u64 << 0;
+    let neon = 1u64 << 17;
+    debug.assert(sigs.built_on_target(simd128, 7) && sigs.built_on_target(simd128, 8), "simd128 owned by wasm32 targets");
+    debug.assert(!sigs.built_on_target(simd128, 0) && !sigs.built_on_target(simd128, 3) && !sigs.built_on_target(simd128, 6), "simd128 rejected on x86/a64/gpu");
+    debug.assert(!sigs.built_on(simd128, true) && !sigs.built_on(simd128, false), "built_on rejects simd128 on x86 and a64");
+    debug.assert(sigs.built_on_target(cuda, 7) && sigs.built_on_target(cuda, 8), "cuda shared across targets");
+    debug.assert(!sigs.built_on_target(sse42, 7) && !sigs.built_on_target(neon, 7), "wasm32 rejects x86 and a64 features");
 }
 
 // E0005 case `type` of a signature whose generic argument `[ELEM; 1]` holds an element past the

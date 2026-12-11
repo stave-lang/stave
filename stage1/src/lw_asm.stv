@@ -32,6 +32,7 @@ import ir.model;
 import ir.types;
 import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals as irt;
+import ir.intrinsics;
 import prims.col;
 import prims.perm;
 import prims.ragged;
@@ -1198,17 +1199,28 @@ fn string_table(m: &mut model.Module, jobs: &lw_job_st.Jobs, x: &lw.In, st_decl:
 // the intrinsic table are). Per row of the jobs' intrinsic pool its row in the module.
 fn intrinsic_rows(m: &mut model.Module, jobs: &lw_job_st.Jobs) -> vec.Vec<u32> {
     let n = jobs.intrs.len();
-    let order = sort.sort_perm(jobs.intrs.as_slice());
+    let mut ranks = vec.Vec::<u32>.with_capacity(n);
+    for i in 0..n {
+        let r = jobs.intrs.as_slice()[i];
+        let is_wasm = r >= intrinsics.WASM_BASE && ((r - intrinsics.WASM_BASE) as usize) < intrinsics.WASM_N;
+        ranks.push(if is_wasm || (r as usize) < intrinsic_table.INTR_N then intrinsics.sort_rank(r) else NONE);
+    }
+    let order = sort.sort_perm(ranks.as_slice());
     let mut map = col.filled(n, NONE);
     let mut last = NONE;
     for k in 0..order.len() {
         let q = order.as_slice()[k] as usize;
         let r = jobs.intrs.as_slice()[q];
-        if r as usize >= intrinsic_table.INTR_N { continue; }
+        let is_wasm = r >= intrinsics.WASM_BASE && ((r - intrinsics.WASM_BASE) as usize) < intrinsics.WASM_N;
+        if !is_wasm && (r as usize) >= intrinsic_table.INTR_N { continue; }
         if r != last {
-            let lo = intrinsic_table.INTR_NAME_OFF[r as usize] as usize;
-            let hi = intrinsic_table.INTR_NAME_OFF[r as usize + 1] as usize;
-            m.intr.push_row(&intrinsic_table.INTR_NAME[lo..hi]);
+            if is_wasm {
+                m.intr.push_row(mem.str_bytes(intrinsics.wasm_name(r)));
+            } else {
+                let lo = intrinsic_table.INTR_NAME_OFF[r as usize] as usize;
+                let hi = intrinsic_table.INTR_NAME_OFF[r as usize + 1] as usize;
+                m.intr.push_row(&intrinsic_table.INTR_NAME[lo..hi]);
+            }
             last = r;
         }
         map.as_mut_slice()[q] = (m.intr.rows() - 1) as% u32;

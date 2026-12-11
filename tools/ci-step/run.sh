@@ -15,7 +15,7 @@ cd "$(dirname "$0")/../.."
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-debug-elf-gate|stage1-guards [SECTION...]|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-debug-elf-gate|stage1-guards [SECTION...]|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # One tree always tests the same random cases in `test` and `test-shard`: proptest draws them from
@@ -28,7 +28,7 @@ rand_part() {
 }
 case "$step" in
   fmt)     cargo fmt --all --check ;;
-  stave-fmt) cargo run -q --locked -p stave-cli -- fmt --check std runtime stage1/src stage1/prims stage1/ir stage1/opt stage1/obj stage1/be stage1/x64 stage1/ptx stage1/betool stage1/irmut stage1/gpu_front stage1/gpu_sema stage1/gpu_opt stage1/daemon ;;
+  stave-fmt) cargo run -q --locked -p stave-cli -- fmt --check std runtime runtime-wasm stage1/src stage1/prims stage1/ir stage1/opt stage1/obj stage1/be stage1/x64 stage1/ptx stage1/wasm stage1/betool stage1/irmut stage1/gpu_front stage1/gpu_sema stage1/gpu_opt stage1/daemon ;;
   clippy)  cargo clippy --locked --workspace --all-targets -- -D warnings ;;
   build)   cargo build --locked --workspace "$@" ;;
   test)    fixed_seed; cargo test --locked --workspace "$@" ;;
@@ -83,7 +83,7 @@ case "$step" in
            cargo run -q --locked -p diaggen
            cargo run -q --locked -p gen-tables ;;
   # stage1 dumps and diagnostics against stage0's on the conformance corpus and stage1 itself.
-  stage1-gate) sh tools/ci-step/stage1-gate.sh ;;
+  stage1-gate) sh tools/ci-step/stage1-gate.sh "$@" ;;
   # stage1's `fmt` against stage0's on every `.stv` file of std, runtime, stage1, tests, bench.
   stage1-fmt-gate) sh tools/ci-step/stage1-fmt-gate.sh ;;
   # stage1's IR library against stage0's IR text: round trip of every dumped text, mutant verdicts.
@@ -124,7 +124,7 @@ case "$step" in
   # `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
   seed) sh tools/ci-step/seed.sh "$@" ;;
   # The unit tests of the stage1 library packages and of stage1 itself.
-  stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/prims/gpu && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1/obj && cargo run -q --locked -p stave-cli -- test stage1/be && cargo run -q --locked -p stave-cli -- test stage1/x64 && cargo run -q --locked -p stave-cli -- test stage1/ptx && cargo run -q --locked -p stave-cli -- test stage1/betool && cargo run -q --locked -p stave-cli -- test stage1/irmut && cargo run -q --locked -p stave-cli -- test stage1/gpu_front && cargo run -q --locked -p stave-cli -- test stage1/gpu_sema && cargo run -q --locked -p stave-cli -- test stage1/gpu_opt && cargo run -q --locked -p stave-cli -- test stage1/daemon && cargo run -q --locked -p stave-cli -- test stage1 ;;
+  stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/prims/gpu && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1/obj && cargo run -q --locked -p stave-cli -- test stage1/be && cargo run -q --locked -p stave-cli -- test stage1/x64 && cargo run -q --locked -p stave-cli -- test stage1/ptx && cargo run -q --locked -p stave-cli -- test stage1/wasm && cargo run -q --locked -p stave-cli -- test stage1/betool && cargo run -q --locked -p stave-cli -- test stage1/irmut && cargo run -q --locked -p stave-cli -- test stage1/gpu_front && cargo run -q --locked -p stave-cli -- test stage1/gpu_sema && cargo run -q --locked -p stave-cli -- test stage1/gpu_opt && cargo run -q --locked -p stave-cli -- test stage1/daemon && cargo run -q --locked -p stave-cli -- test stage1 ;;
   # LANG.md is at most 18000 tokens, ceil(bytes / 4) (no build).
   lang-budget) sh tools/ci-step/lang-budget.sh LANG.md 18000 ;;
   # No new class of fns with the same code in the shipped trees (stage1 with ir, prims, std, runtime
@@ -160,6 +160,7 @@ case "$step" in
   gpu-ptx-gate|ptx-gate) sh tools/ci-step/gpu-ptx-gate.sh ;;
   gpu-run) sh tools/ci-step/gpu-run.sh ;;
   gpu-sanitize) sh tools/ci-step/gpu-sanitize.sh ;;
+  wasm-gate) sh tools/ci-step/wasm-gate.sh ;;
   # Scores a directory of answers (`--answers DIR`, `DIR/<task>/answer.stv`) against
   # tests/agent-eval with the release compiler; the result goes to target/agent-eval/. `test`
   # runs the self-test over the reference answers.

@@ -40,6 +40,7 @@ import kinds;
 import lex;
 import modules;
 import paths;
+import ir.features;
 import resolve;
 import sigs;
 import source;
@@ -488,7 +489,7 @@ pub fn key_text(buf: &mut vec.Vec<u8>, tab: &types.Table, t: u32, num: &[u32], n
         push_str(buf, " -> ");
         push_ty(buf, xs[np], num, nt);
         let feats = sigs.feature_maximal(((xs[np + 1] as u64) << 32) | (xs[np + 2] as u64));
-        for f in 0..24usize {
+        for f in 0..features.COUNT {
             if (feats >> f as u64) & 1 == 1 {
                 buf.push(32);
                 sigs.push_feature(buf, f);
@@ -678,7 +679,7 @@ fn decl_line(buf: &mut vec.Vec<u8>, sg: &sigs.Sigs, ds: &decls.Decls, md: &modul
             push_str(buf, " needs[");
             let feats = sigs.feature_maximal(sg.feats.as_slice()[d]);
             let mut first = true;
-            for f in 0..24usize {
+            for f in 0..features.COUNT {
                 if (feats >> f as u64) & 1 == 1 {
                     if !first { buf.push(32); }
                     sigs.push_feature(buf, f);

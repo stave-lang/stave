@@ -1,0 +1,75 @@
+// `betool wasm FILE [-o OUT]`: loads IR text FILE (lines, structure, verification) and emits a
+// standalone WebAssembly `.wasm` binary (`wasm.module.emit`) to OUT, or stdout when `-o` is
+// omitted. Exits 0 on success, 1 when the IR or wasm backend refuses the module, and 2 on usage or
+// file I/O errors.
+import ir.load;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+import wasm.module;
+
+fn usage() -> i32 {
+    io.eprint("betool: usage: betool wasm FILE [-o OUT]\n");
+    return 2;
+}
+
+pub fn run(args: &[string.String]) -> i32 {
+    let mut file_idx: usize = 0;
+    let mut has_file = false;
+    let mut out_idx: usize = 0;
+    let mut has_out = false;
+    let mut i: usize = 2;
+    while i < args.len() {
+        let a = args[i].as_bytes();
+        if a.eq(mem.str_bytes("-o")) {
+            if has_out || i + 1 >= args.len() { return usage(); }
+            has_out = true;
+            out_idx = i + 1;
+            i = i + 2;
+        } else {
+            if has_file { return usage(); }
+            has_file = true;
+            file_idx = i;
+            i = i + 1;
+        }
+    }
+    if !has_file { return usage(); }
+    let file = &args[file_idx];
+    let mut src = vec.Vec::<u8>.new();
+    match io.read_file(file.as_str()) {
+        Result.Ok(b) => { src = b; }
+        Result.Err(e) => {
+            io.eprint(f"betool: cannot read {file}: {e}\n");
+            return 2;
+        }
+    }
+    let ld = load.load(src.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(file.as_bytes());
+        let _ = io.write_all(2, msg.as_slice());
+        return 1;
+    }
+    let mut out = vec.Vec::<u8>.new();
+    match module.emit(&ld.m, &mut out) {
+        Result.Ok(()) => {}
+        Result.Err(why) => {
+            io.eprint("betool: wasm: ");
+            let _ = io.write_all(2, why.as_slice());
+            io.eprint("\n");
+            return 1;
+        }
+    }
+    if has_out {
+        let out_path = &args[out_idx];
+        match io.write_file_atomic(out_path.as_str(), out.as_slice(), 420) {
+            Result.Ok(()) => { return 0; }
+            Result.Err(e) => {
+                io.eprint(f"betool: cannot write {out_path}: {e}\n");
+                return 2;
+            }
+        }
+    }
+    let _ = io.write_all(1, out.as_slice());
+    return 0;
+}

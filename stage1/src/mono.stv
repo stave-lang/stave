@@ -27,6 +27,7 @@ import tc_rows;
 import traits;
 import generated.node_kinds;
 import generated.terminals;
+import ir.bytes;
 import ir.features;
 import ir.types;
 import ir.umap;
@@ -45,9 +46,10 @@ pub const UNBUILT_TRAP: u8 = 1;
 pub const UNBUILT_DECLARED: u8 = 2;
 
 // Feature bitmasks by owning architecture (`ir.features` bit order): x86-64 (0..16),
-// AArch64 (17..22); `cuda` (23) is owned by every arch. Target row 6 is `gpu-sm86`.
+// AArch64 (17..22), wasm32 (24); `cuda` (23) is owned by every arch. Target row 6 is `gpu-sm86`.
 const X86_FEATS: u64 = 0x1ffff;
 const A64_FEATS: u64 = 0x7e_0000;
+const WASM_FEATS: u64 = 0x100_0000;
 const TARGET_GPU: u32 = 6;
 // Features whose registers hold 256-bit (`avx2`) and 512-bit (`avx512f|bw|vl|dq|cd`) vectors.
 const F_AVX2: u64 = 0x4;
@@ -429,6 +431,18 @@ impl lw.Lower {
                 if d == NONE || taken.as_slice()[d as usize] || !root_fn(x, &ii, d as usize) { continue; }
                 fixed.push(d);
                 taken.as_mut_slice()[d as usize] = true;
+            }
+            if bytes.is_wasm_target(x.target) {
+                let wasm_mods = ["runtime.start", "runtime.panic", "runtime.panic"];
+                let wasm_items = ["entry_wasm", "stave_last_panic_ptr", "stave_last_panic_len"];
+                for k in 0..wasm_mods.len() {
+                    let m = sigs.builtin_module(x.fl, x.md, mem.str_bytes(wasm_mods[k]));
+                    let s = modules.lookup(&x.nm.tab, mem.str_bytes(wasm_items[k]));
+                    let d = if m == NONE || s == NONE then NONE else x.ds.module_item(m, s);
+                    if d == NONE || taken.as_slice()[d as usize] || !root_fn(x, &ii, d as usize) { continue; }
+                    fixed.push(d);
+                    taken.as_mut_slice()[d as usize] = true;
+                }
             }
         }
         let none = vec.Vec::<u32>.new();
@@ -1666,8 +1680,9 @@ fn subst_safe(tab: &mut types.Table, t: u32, args: &[u32]) -> u32 {
 
 // Whether every feature in `feats` is owned by the target's architecture.
 pub fn built_on(feats: u64, x86: bool, target: u32) -> bool {
-    if target == TARGET_GPU { return feats & (X86_FEATS | A64_FEATS) == 0; }
-    return if x86 then feats & A64_FEATS == 0 else feats & X86_FEATS == 0;
+    if target == TARGET_GPU { return feats & (X86_FEATS | A64_FEATS | WASM_FEATS) == 0; }
+    if bytes.is_wasm_target(target) { return feats & (X86_FEATS | A64_FEATS) == 0; }
+    return if x86 then feats & (A64_FEATS | WASM_FEATS) == 0 else feats & (X86_FEATS | WASM_FEATS) == 0;
 }
 
 // The widest vector or mask, in bits, that a target with baseline features `base` can pass

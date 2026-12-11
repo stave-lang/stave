@@ -40,6 +40,7 @@ import std.mem;
 import std.string;
 import std.time;
 import std.vec;
+import wasm.module as wasm_module;
 import x64.cg;
 import x64.module;
 import x64.stubs;
@@ -513,6 +514,19 @@ pub fn emit_and_link(rm: &model.Module, err: &mut vec.Vec<u8>) -> Result<vec.Vec
 // `emit_and_link`, filling `out`.
 pub fn emit_and_link_ex(rm: &model.Module, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
     let t_start = time.now_ns();
+    if bytes.is_wasm_target(rm.target) {
+        let mut wasm_bytes = vec.Vec::<u8>.new();
+        match wasm_module.emit(rm, &mut wasm_bytes) {
+            Result.Ok(()) => {
+                out.codegen_ns = time.now_ns() - t_start;
+                return Result.Ok(wasm_bytes);
+            }
+            Result.Err(why) => {
+                fmt_cmd.push_refusal(err, "codegen", why.as_slice());
+                return Result.Err(EXIT_USAGE);
+            }
+        }
+    }
     let release = rm.mode == model.MODE_RELEASE;
     let mut graph: Option<stack.Graph> = Option.None;
     let mut reserve_slots = vec.Vec::<u32>.new();
@@ -620,8 +634,15 @@ pub fn emit_and_link_ex(rm: &model.Module, err: &mut vec.Vec<u8>, out: &mut Emit
     }
 }
 
+fn has_symbol_export(m: &model.Module) -> bool {
+    for f in 0..m.fns() {
+        if m.has_body(f) && (m.fn_flags.as_slice()[f] & model.F_SYMBOL) != 0 { return true; }
+    }
+    return false;
+}
+
 // Compiles a loaded IR module `m` (`base_pass` runs the base release passes on `release checked`
-// text), writing errors into `err` and returning the linked static ELF64 image bytes.
+// text), writing errors into `err` and returning the linked static ELF64 or `.wasm` image bytes.
 pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) -> i32, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
     if m.level == model.LEVEL_LOWERED {
         canon.canon(m);
@@ -631,12 +652,13 @@ pub fn compile_loaded(file: &string.String, m: &mut model.Module, base_pass: fn(
         let rc = lower_to_checked(file.as_bytes(), m, &pre, false, &mut unused, err);
         if rc != EXIT_OK { return Result.Err(rc); }
     }
-    if m.main == model.NONE {
+    let is_wasm = bytes.is_wasm_target(m.target);
+    if m.main == model.NONE && !(is_wasm && has_symbol_export(&*m)) {
         let s = f"{file}:1: error: the file has no `main` line: nothing to build\n";
         err.extend_from_slice(s.as_bytes());
         return Result.Err(EXIT_USER);
     }
-    if m.target > 2 {
+    if m.target > 2 && !is_wasm {
         bytes.push_str(err, "stage1: target `");
         bytes.push_target(err, m.target);
         bytes.push_str(err, "` is not supported by stage1\n");
@@ -705,9 +727,11 @@ pub fn run(base_pass: fn(&string.String, &mut model.Module, &mut vec.Vec<u8>) ->
             }
         }
     }
+    let is_wasm = bytes.is_wasm_target(m.target);
+    let mode: u32 = if is_wasm then 420 else 493;
     match compile_loaded(&file, &mut m, base_pass, &mut err) {
         Result.Ok(elf_bytes) => {
-            match io.write_file_atomic(out_path.as_str(), elf_bytes.as_slice(), 493) {
+            match io.write_file_atomic(out_path.as_str(), elf_bytes.as_slice(), mode) {
                 Result.Ok(_) => { return EXIT_OK; }
                 Result.Err(e) => {
                     let msg = fmt_cmd.os_message(e);

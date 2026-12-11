@@ -1,0 +1,58 @@
+// runtime.thread: single-threaded WebAssembly stubs matching the runtime.thread surface.
+
+import runtime.panic;
+import runtime.state;
+import runtime.errtrace;
+
+struct Thread {
+    tid: u32,
+    queued: u32,
+    code: usize,
+    env: usize,
+    map: usize,
+    map_len: usize,
+    alt: usize,
+    alt_len: usize,
+    entry: usize,
+    next: usize,
+    blk: state.Block,
+}
+
+pub unsafe("f and everything it captures stay valid until join(handle) returns")
+fn start(f: fn()) -> usize {
+    panic.abort(panic.str_bytes("cannot create thread"));
+}
+
+unsafe("th is a live record")
+fn run_queued(th: *mut Thread) {
+    let w: [usize; 2] = unsafe("th is a live record holding code and env") [(*th).code, (*th).env];
+    let f = unsafe("w holds the two words of a fn value") *(&w as *const [usize; 2] as *const fn());
+    let saved = errtrace.save();
+    errtrace.clear();
+    f();
+    errtrace.restore(&saved);
+}
+
+pub unsafe("h came from start and is joined once")
+fn join(h: usize) {
+    if h == 0 { return; }
+}
+
+pub unsafe("f's captures stay valid until scope_join(list) returns")
+fn scope_spawn(list: &mut usize, f: fn()) {
+    let _ = unsafe("traps before spawning") start(f);
+}
+
+pub unsafe("*list is 0 or the head of a chain built only by scope_spawn")
+fn scope_join(list: &mut usize) {
+    *list = 0;
+}
+
+pub unsafe("arg is a thread start record")
+fn entry(arg: usize) -> usize {
+    return 0;
+}
+
+pub fn cpu_count() -> usize {
+    return 1;
+}

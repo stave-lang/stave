@@ -223,6 +223,15 @@ pub fn make_cast_adts(
 // Appends unique arm target decl ids of `dispatch fn` `d` owned by the build architecture in
 // source order into `out`.
 pub fn dispatch_arm_decls(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, nm: &intern.Interned, d: u32, x86: bool, out: &mut vec.Vec<u32>) {
+    dispatch_arm_decls_in(sg, ds, tree, nm, d, x86, 0, false, out);
+}
+
+// Appends unique arm target decl ids of `dispatch fn` `d` owned by target row `target` into `out`.
+pub fn dispatch_arm_decls_for(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, nm: &intern.Interned, d: u32, target: u32, out: &mut vec.Vec<u32>) {
+    dispatch_arm_decls_in(sg, ds, tree, nm, d, target < 3, target, true, out);
+}
+
+fn dispatch_arm_decls_in(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, nm: &intern.Interned, d: u32, x86: bool, target: u32, has_target: bool, out: &mut vec.Vec<u32>) {
     out.clear();
     if d == NONE || (d as usize) >= ds.decls() || (ds.flags.as_slice()[d as usize] & decls.F_DISPATCH) == 0 { return; }
     let it = ds.item.as_slice()[d as usize];
@@ -256,7 +265,8 @@ pub fn dispatch_arm_decls(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, nm: 
                 }
             }
         }
-        if nm_node == NONE as usize || !sigs.built_on(own | arm_fs, x86) { continue; }
+        let arm_ok = if has_target then sigs.built_on_target(own | arm_fs, target) else sigs.built_on(own | arm_fs, x86);
+        if nm_node == NONE as usize || !arm_ok { continue; }
         let u = uses.last(it, (nm_node - d_base) as% u32);
         if u != NONE && uses.tag.as_slice()[u as usize] == resolve.TAG_DECL {
             let td = uses.target.as_slice()[u as usize];

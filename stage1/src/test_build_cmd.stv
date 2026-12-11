@@ -11,10 +11,12 @@ import generated.version;
 import ir_emit;
 import loops_cmd;
 import lw;
+import manifest;
 import mir;
 import source;
 import test_kit;
 import text;
+import ir.bytes;
 import std.debug;
 import std.env;
 import std.io;
@@ -1725,4 +1727,64 @@ test fn body_diags_at_fn_name_cover_body_error_without_hiding_other_decl_errors(
     let nb = run_cli("app", false, "", "", non_body, &cli);
     let st = fmt_cmd.refused_stage(nb.err.as_slice());
     debug.assert(nb.code == fmt_cmd.EXIT_USAGE && test_kit.has(nb.err.as_slice(), "E0812") && st.is_some() && text.eq_str(st.unwrap().as_bytes(), "typeck"), "non-body error at fn name does not mask unworded body error");
+}
+
+test fn wasm32_targets_reactor_roots_and_emit() {
+    let wt = loops_cmd.target_of("wasm32").unwrap();
+    let wst = loops_cmd.target_of("wasm32+simd128").unwrap();
+    debug.assert(text.eq_str(wt.name.as_bytes(), "wasm32") && text.eq_str(wt.alias.as_bytes(), "wasm32"), "wasm32 target alias");
+    debug.assert(text.eq_str(wst.name.as_bytes(), "wasm32+simd128") && text.eq_str(wst.alias.as_bytes(), "wasm32"), "wasm32+simd128 target alias");
+    debug.assert(text.eq_str(loops_cmd.runtime_dir("/sdk", &wt).as_bytes(), "/sdk/runtime-wasm"), "wasm runtime_dir");
+    debug.assert(text.eq_str(loops_cmd.runtime_dir("/sdk", &loops_cmd.target_of("x86_64-linux").unwrap()).as_bytes(), "/sdk/runtime"), "host runtime_dir");
+    debug.assert(manifest.known_target(mem.str_bytes("wasm32")) && manifest.known_target(mem.str_bytes("wasm32+simd128")), "manifest known_target accepts wasm32");
+
+    let rt_wasm_start = "pub fn entry_wasm() {}\n";
+    let rt_wasm_panic = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\npub extern \"C\" fn stave_last_panic_ptr() -> usize { return 0; }\npub extern \"C\" fn stave_last_panic_len() -> usize { return 0; }\n";
+    let reactor_src = "pub extern \"C\" fn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n";
+
+    let mut k = test_kit.kit();
+    let m = k.package("app", false, true, false);
+    let r = k.package("runtime", true, false, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "runtime", r);
+    k.dep(m, "std", s);
+    k.dep(r, "std", s);
+    k.file(m, "main", reactor_src);
+    k.file(r, "panic", rt_wasm_panic);
+    k.file(r, "start", rt_wasm_start);
+    k.file(r, "thread", RT_THREAD);
+    k.file(s, "cell", STD_CELL);
+    k.file(s, "core", STD_CORE);
+    k.file(s, "string", STD_STRING);
+    k.file(s, "sync", STD_SYNC);
+    k.file(s, "thread", STD_THREAD);
+    k.file(s, "util", STD_UTIL);
+    let o = k.run();
+
+    let mut cli_emit = build_cmd.Cli.defaults(true);
+    cli_emit.emit = true;
+    cli_emit.release = true;
+    cli_emit.root = string.String.from_str("app");
+    cli_emit.target = string.String.from_str("wasm32");
+    let em = build_cmd.execute_set(&cli_emit, &o.fl, &o.set, &wt);
+    debug.assert(em.code == fmt_cmd.EXIT_OK && em.has_elf, "reactor ir emit --release --target wasm32 succeeds without fn main");
+    debug.assert(test_kit.has(em.elf.as_slice(), "stave.ir 4 \"wasm32\" release checked"), "wasm32 IR header");
+    debug.assert(test_kit.has(em.elf.as_slice(), "main.add"), "extern C export root kept");
+    debug.assert(test_kit.has(em.elf.as_slice(), "runtime.start.entry_wasm"), "entry_wasm root kept");
+    debug.assert(test_kit.has(em.elf.as_slice(), "runtime.panic.stave_last_panic_ptr"), "panic ptr root kept");
+    debug.assert(test_kit.has(em.elf.as_slice(), "runtime.panic.stave_last_panic_len"), "panic len root kept");
+
+    let mut cli_bld = build_cmd.Cli.defaults(true);
+    cli_bld.root = string.String.from_str("app");
+    cli_bld.target = string.String.from_str("wasm32");
+    let bld = build_cmd.execute_set(&cli_bld, &o.fl, &o.set, &wt);
+    debug.assert(bld.code == fmt_cmd.EXIT_OK && bld.has_elf && !test_kit.has(bld.err.as_slice(), "E0108"), "wasm32 build skips E0108 for reactor and emits wasm binary");
+    debug.assert(bld.elf.len() >= 8 && bld.elf.as_slice()[0] == 0x00 && bld.elf.as_slice()[1] == 0x61 && bld.elf.as_slice()[2] == 0x73 && bld.elf.as_slice()[3] == 0x6d, "wasm magic header");
+    debug.assert(test_kit.has(bld.elf.as_slice(), "add") && test_kit.has(bld.elf.as_slice(), "memory") && test_kit.has(bld.elf.as_slice(), "stave_last_panic_ptr") && test_kit.has(bld.elf.as_slice(), "stave_last_panic_len"), "wasm reactor exports add, memory, and panic getters");
+
+    let lib_emit = run_with("app", true, "", "", "pub fn inc(x: i32) -> i32 { return x + 1; }\n", true, true, false, "wasm32+simd128", Option.None, 0, "", true);
+    debug.assert(lib_emit.code == fmt_cmd.EXIT_OK && lib_emit.has_elf && test_kit.has(lib_emit.elf.as_slice(), "stave.ir 4 \"wasm32+simd128\" debug checked"), "wasm32+simd128 lib allowed for ir emit");
+
+    let no_main = run_with("app", false, "", "", "fn helper() -> i32 { return 7; }\n", true, false, false, "wasm32", Option.None, 0, "", true);
+    debug.assert(no_main.code == fmt_cmd.EXIT_USER && test_kit.has(no_main.err.as_slice(), "\"code\":\"E0108\""), "wasm32 bin without main or extern C export reports E0108");
 }

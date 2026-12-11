@@ -1,0 +1,300 @@
+// runtime.panic: zero-import WebAssembly panic formatter.
+//
+// Writes the formatted panic line (`panic: <Kind> at <file>:<line>:<col> in <fn> (thread <n>)`),
+// optional message line, and optional error trace into a static 4096-byte buffer (`PANIC_BUF`),
+// exposes `stave_last_panic_ptr` and `stave_last_panic_len` to hosts, and halts via
+// `wasm_unreachable()`.
+
+import runtime.state;
+import runtime.config;
+import runtime.errtrace;
+
+extern "stave-intrinsic" {
+    fn site_table() -> usize;
+    fn pc_table() -> usize;
+    fn wasm_unreachable() -> never;
+}
+
+pub const KIND_BOUNDS: u32 = 0;
+pub const KIND_OVERFLOW: u32 = 1;
+pub const KIND_DIV_BY_ZERO: u32 = 2;
+pub const KIND_ASSERT: u32 = 3;
+pub const KIND_OUT_OF_MEMORY: u32 = 4;
+pub const KIND_STACK_OVERFLOW: u32 = 5;
+pub const KIND_UNWRAP: u32 = 6;
+pub const KIND_UNSUPPORTED_CPU: u32 = 7;
+pub const KIND_DEADLOCK: u32 = 8;
+pub const KIND_CONTRACT: u32 = 9;
+pub const NKIND: u32 = 10;
+
+pub const SITE_NONE: u32 = 0xFFFF_FFFF;
+
+pub const EXIT_PANIC: i32 = 101;
+
+const SITE_ROW: usize = 32;
+const PC_ROW: usize = 16;
+const PANIC_CAP: usize = 4096;
+
+static mut PANIC_BUF: [u8; PANIC_CAP] = [0u8; PANIC_CAP];
+static mut PANIC_LEN: u32 = 0;
+static mut PANIC_ACTIVE: u32 = 0;
+
+pub extern "C" fn stave_last_panic_ptr() -> *const u8 {
+    return unsafe("PANIC_BUF is static storage") &PANIC_BUF as *const [u8; PANIC_CAP] as *const u8;
+}
+
+pub extern "C" fn stave_last_panic_len() -> u32 {
+    return unsafe("PANIC_LEN holds the byte count written into PANIC_BUF") PANIC_LEN;
+}
+
+pub fn set_user_site(site: u32) {
+    let b = state.block();
+    unsafe("b is this thread's block; only this thread uses it") { (*b).user_site = site; }
+}
+
+pub fn user_site() -> u32 {
+    let b = state.block();
+    return unsafe("b is this thread's block; only this thread uses it") (*b).user_site;
+}
+
+pub fn thread_id() -> u64 {
+    let b = state.block();
+    return unsafe("b is this thread's block; only this thread uses it") (*b).thread_id;
+}
+
+pub fn str_bytes(s: &str) -> &[u8] from s {
+    return unsafe("&str and &[u8] are both (data pointer, byte length); str holds UTF-8 bytes") *(&s as *const &str as *const &[u8]);
+}
+
+unsafe("a is 4-byte aligned and readable") fn ld32(a: usize) -> u32 {
+    return unsafe("a is 4-byte aligned and readable (caller)") *(a as *const u32);
+}
+
+unsafe("a is 8-byte aligned and readable") fn ld64(a: usize) -> u64 {
+    return unsafe("a is 8-byte aligned and readable (caller)") *(a as *const u64);
+}
+
+fn buf_byte(c: u8) {
+    let n = unsafe("single-threaded panic buffer") PANIC_LEN as usize;
+    if n < PANIC_CAP {
+        unsafe("n < PANIC_CAP: inside PANIC_BUF") {
+            PANIC_BUF[n] = c;
+            PANIC_LEN = (n + 1) as% u32;
+        }
+    }
+}
+
+fn buf_bytes(s: &[u8]) {
+    for i in 0..s.len() { buf_byte(s[i]); }
+}
+
+fn buf_lit(s: &str) {
+    buf_bytes(str_bytes(s));
+}
+
+unsafe("a..a+len is readable") fn buf_raw(a: usize, len: usize) {
+    if a == 0 { return; }
+    for i in 0..len {
+        let c = unsafe("a..a+len is readable (caller)") *((a + i) as *const u8);
+        buf_byte(c);
+    }
+}
+
+fn buf_dec(v: u64) {
+    let mut t: [u8; 20] = [0u8; 20];
+    let mut n: usize = 0;
+    let mut x = v;
+    loop {
+        t[n] = 48 + ((x % 10) as% u8);
+        x = x / 10;
+        n = n + 1;
+        if x == 0 { break; }
+    }
+    while n > 0 {
+        n = n - 1;
+        buf_byte(t[n]);
+    }
+}
+
+fn put_kind(kind: u32) {
+    if kind == KIND_BOUNDS { buf_lit("Bounds"); }
+    else if kind == KIND_OVERFLOW { buf_lit("Overflow"); }
+    else if kind == KIND_DIV_BY_ZERO { buf_lit("DivByZero"); }
+    else if kind == KIND_ASSERT { buf_lit("Assert"); }
+    else if kind == KIND_OUT_OF_MEMORY { buf_lit("OutOfMemory"); }
+    else if kind == KIND_STACK_OVERFLOW { buf_lit("StackOverflow"); }
+    else if kind == KIND_UNWRAP { buf_lit("Unwrap"); }
+    else if kind == KIND_UNSUPPORTED_CPU { buf_lit("UnsupportedCpu"); }
+    else if kind == KIND_DEADLOCK { buf_lit("Deadlock"); }
+    else if kind == KIND_CONTRACT { buf_lit("Contract"); }
+    else { buf_lit("Unknown"); }
+}
+
+pub fn site_row(site: u32) -> usize {
+    let t = unsafe("intrinsic: address of the compiler-emitted site table") site_table();
+    if t == 0 { return 0; }
+    let count = unsafe("the site table is compiler-emitted read-only data, 8-byte aligned") ld64(t);
+    if site == SITE_NONE || (site as u64) >= count {
+        return 0;
+    }
+    return t + 8 + (site as usize) * SITE_ROW;
+}
+
+fn put_site(site: u32) {
+    let row = site_row(site);
+    if row == 0 {
+        buf_lit("<unknown>:0:0 in <unknown>");
+        return;
+    }
+    unsafe("row is inside the site table; its string addresses point to read-only UTF-8 bytes") {
+        let file = ld64(row) as usize;
+        let file_len = ld32(row + 8) as usize;
+        let line = ld32(row + 12);
+        let func = ld64(row + 16) as usize;
+        let func_len = ld32(row + 24) as usize;
+        let col = ld32(row + 28);
+        buf_raw(file, file_len);
+        buf_byte(58);
+        buf_dec(line as u64);
+        buf_byte(58);
+        buf_dec(col as u64);
+        buf_lit(" in ");
+        buf_raw(func, func_len);
+    }
+}
+
+fn halt() -> never {
+    unsafe("terminates execution via WASM unreachable") { wasm_unreachable(); }
+}
+
+fn begin() {
+    let active = unsafe("single-threaded wasm32 panic reentrancy guard") PANIC_ACTIVE;
+    if active != 0 {
+        halt();
+    }
+    unsafe("single-threaded wasm32 panic reentrancy guard") {
+        PANIC_ACTIVE = 1;
+        PANIC_LEN = 0;
+    }
+}
+
+fn head(kind: u32, site: u32) {
+    buf_lit("panic: ");
+    put_kind(kind);
+    buf_lit(" at ");
+    put_site(site);
+    buf_lit(" (thread ");
+    buf_dec(thread_id());
+    buf_lit(")\n");
+}
+
+pub fn trap(kind: u32, site: u32) -> never {
+    begin();
+    head(kind, site);
+    halt();
+}
+
+pub fn trap_msg(kind: u32, site: u32, msg: &[u8]) -> never {
+    begin();
+    head(kind, site);
+    buf_bytes(msg);
+    buf_byte(10);
+    halt();
+}
+
+pub fn trap_err(kind: u32, site: u32) -> never {
+    begin();
+    head(kind, site);
+    put_trace();
+    halt();
+}
+
+fn put_trace() {
+    let t = errtrace.save();
+    if t.origin != SITE_NONE {
+        buf_lit("  from ");
+        put_site(t.origin);
+        buf_byte(10);
+    }
+    let cap = state.NRING as% u32;
+    let kept = if t.count > cap then cap else t.count;
+    if t.count > cap {
+        buf_lit("  (");
+        buf_dec((t.count -% cap) as u64);
+        buf_lit(" earlier via sites not kept)\n");
+    }
+    let mut k = t.count -% kept;
+    while k != t.count {
+        buf_lit("  via ");
+        put_site(t.ring[(k as usize) % state.NRING]);
+        buf_byte(10);
+        k = k +% 1;
+    }
+}
+
+pub fn requires_failed(clause: &str) -> never {
+    trap_msg(KIND_CONTRACT, user_site(), str_bytes(clause));
+}
+
+pub fn ensures_failed(site: u32, clause: &str) -> never {
+    trap_msg(KIND_CONTRACT, site, str_bytes(clause));
+}
+
+pub fn test_input() {}
+
+pub fn test_skip() {}
+
+pub fn abort(msg: &[u8]) -> never {
+    trap_msg(KIND_ASSERT, user_site(), msg);
+}
+
+pub fn site_for_pc(pc: usize) -> u32 {
+    let t = unsafe("intrinsic: address of the compiler-emitted PC table") pc_table();
+    if t == 0 { return SITE_NONE; }
+    let count = unsafe("the PC table is compiler-emitted read-only data, 8-byte aligned") ld64(t) as usize;
+    let mut lo: usize = 0;
+    let mut hi: usize = count;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let start = unsafe("mid < count: inside the PC table") ld64(t + 8 + mid * PC_ROW) as usize;
+        if start <= pc { lo = mid + 1; } else { hi = mid; }
+    }
+    if lo == 0 { return SITE_NONE; }
+    return unsafe("lo - 1 < count: inside the PC table") ld32(t + 8 + (lo - 1) * PC_ROW + 8);
+}
+
+pub fn alt_len(page: usize) -> usize {
+    return page + round_up(config.REPORT_STACK, page) + page + round_up(config.ALTSTACK, page);
+}
+
+pub fn report_top(base: usize, page: usize) -> usize {
+    return base + page + round_up(config.REPORT_STACK, page);
+}
+
+pub fn signal_base(base: usize, page: usize) -> usize {
+    return report_top(base, page) + page;
+}
+
+pub unsafe("base..base+alt_len(page) is a fresh region")
+fn alt_guards(base: usize, page: usize) -> bool {
+    return true;
+}
+
+pub unsafe("called before main")
+fn install() -> bool {
+    return true;
+}
+
+pub unsafe("base..base+size is a signal stack")
+fn set_altstack(base: usize, size: usize) -> bool {
+    return true;
+}
+
+fn round_up(x: usize, page: usize) -> usize {
+    return (x + page - 1) / page * page;
+}
+
+pub unsafe("sig, info, uctx are signal handler arguments")
+fn on_signal(sig: usize, info: usize, uctx: usize) -> never {
+    halt();
+}

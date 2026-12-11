@@ -215,9 +215,19 @@ pub fn fns(ds: &decls.Decls) -> u64 {
 
 // The bodies the checker visits.
 pub fn bodies(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x86: bool) -> u64 {
+    return bodies_in(sg, ds, tree, x86, 0, false);
+}
+
+// The bodies the checker visits for target row `target`.
+pub fn bodies_for(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, target: u32) -> u64 {
+    return bodies_in(sg, ds, tree, target < 3, target, true);
+}
+
+fn bodies_in(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x86: bool, target: u32, has_target: bool) -> u64 {
     let mut n: u64 = 0;
     for d in 0..ds.decls() {
-        if typeck.is_body(sg, ds, tree, d, x86) { n = n + 1; }
+        let keep = if has_target then typeck.is_body_for(sg, ds, tree, d, target) else typeck.is_body(sg, ds, tree, d, x86);
+        if keep { n = n + 1; }
     }
     return n;
 }
@@ -226,11 +236,21 @@ pub fn bodies(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, x86: bool) -> u6
 // as stage0's does (`held_clean[d]`: decl d's error is only `tc_facts.B_HELD_ERR`'s).
 // `(count, known)`: `known` is false when a body's error state is not decided here.
 pub fn checked(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, x86: bool, held_clean: &[bool]) -> (u64, bool) {
+    return checked_in(sg, ds, tree, tc, x86, 0, false, held_clean);
+}
+
+// Borrow-checked body count for target row `target`.
+pub fn checked_for(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, target: u32, held_clean: &[bool]) -> (u64, bool) {
+    return checked_in(sg, ds, tree, tc, target < 3, target, true, held_clean);
+}
+
+fn checked_in(sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, tc: &tc_rows.Typeck, x86: bool, target: u32, has_target: bool, held_clean: &[bool]) -> (u64, bool) {
     let mut n: u64 = 0;
     for d in 0..ds.decls() {
         let k = ds.kind.as_slice()[d];
         if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
-        if !typeck.is_body(sg, ds, tree, d, x86) { continue; }
+        let keep = if has_target then typeck.is_body_for(sg, ds, tree, d, target) else typeck.is_body(sg, ds, tree, d, x86);
+        if !keep { continue; }
         let b = tc.fx.body.as_slice()[d];
         if (b & (tc_facts.B_UNKNOWN | tc_facts.B_ERROR_UNK)) != 0 { return (0, false); }
         if (b & tc_facts.B_ERROR) == 0 || held_clean[d] { n = n + 1; }

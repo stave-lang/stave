@@ -18,6 +18,7 @@ import lw_job_st;
 import tc_facts;
 import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals;
+import ir.intrinsics;
 import ir.model;
 import prims.xxhash;
 import std.mem;
@@ -97,9 +98,19 @@ impl lw.Lower {
         return self.s_place.str_at.insert(k, i);
     }
 
-    // The intrinsic whose name is row k of the IR text grammar's intrinsic names: its
-    // index in the job.
+    // The intrinsic whose name is row k of the IR text grammar's intrinsic names (or `intrinsics.WASM_BASE + i`):
+    // its index in the job.
     pub fn intrinsic(&mut self, x: &lw.In, k: u32) -> u32 {
+        if k >= intrinsics.WASM_BASE && ((k - intrinsics.WASM_BASE) as usize) < intrinsics.WASM_N {
+            let wi = (k - intrinsics.WASM_BASE) as usize;
+            let at = self.s_place.wasm_intr_at.as_slice()[wi];
+            if at != NONE { return at; }
+            let lo = self.jobs.intr_lo.as_slice()[self.jobs.intr_lo.len() - 1] as usize;
+            let i = (self.jobs.intrs.len() - lo) as% u32;
+            self.jobs.intrs.push(k);
+            self.s_place.wasm_intr_at.as_mut_slice()[wi] = i;
+            return i;
+        }
         if k as usize >= intrinsic_table.INTR_N {
             self.internal(NONE, "an intrinsic without a name row");
             return NONE;

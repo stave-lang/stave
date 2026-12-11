@@ -1,0 +1,637 @@
+// Structured WebAssembly control flow and function body emission.
+//
+// - Single-block functions ending in `ret` or `unreachable` emit directly with zero loop
+//   overhead.
+// - Multi-block and cyclic functions lower to a structured `loop` + `br_table` `$pc` dispatcher
+//   (chunked into a binary tree above 32 blocks per group to bound control nesting depth).
+// - Branch arguments are transferred in parallel using the WebAssembly operand stack for
+//   scalars/fat-pointers and a frame scratch buffer for aliased aggregate parameters.
+import abi;
+import isel;
+import leb;
+import be.blocks;
+import be.layout;
+import ir.model;
+import ir.vtypes;
+import ir.generated.ir_text_terminals as tk;
+import prims.col;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = model.NONE;
+
+// Emits function `f` into `out` as a WebAssembly Code section body (local declarations + code + end).
+pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+    let mut cx = isel.Cx.new(env, sigs, f);
+    let m = cx.m;
+    let bd = blocks.body(m, f);
+    let ord = blocks.order(m, f);
+    if ord.len() == 0 {
+        cx.fail("function has no reachable blocks");
+        return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new()));
+    }
+    let b0 = ord.as_slice()[0] as usize;
+    let b0_tk = m.blk_tkind.as_slice()[bd.blo + b0];
+    let single_fast = ord.len() == 1 && (b0_tk == model.TM_RET || b0_tk == model.TM_UNREACHABLE);
+
+    setup_locals_and_frame(&mut cx, &bd, ord.as_slice());
+    if cx.failed() { return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new())); }
+
+    if !single_fast {
+        cx.pc_local = cx.alloc_local(abi.VT_I32);
+    }
+    if cx.frame_size > 0 {
+        cx.sp32_local = cx.alloc_local(abi.VT_I32);
+        cx.fp64_local = cx.alloc_local(abi.VT_I64);
+    }
+
+    // Prologue: allocate shadow stack frame and guard against stack underflow.
+    if cx.frame_size > 0 {
+        let aligned = (cx.frame_size + 15) / 16 * 16;
+        cx.op_u32(isel.OP_GLOBAL_GET, 0);
+        cx.i32_const(aligned as% i32);
+        cx.op(isel.OP_I32_SUB);
+        cx.local_tee(cx.sp32_local);
+        cx.i32_const(cx.env.stack_guard as% i32);
+        cx.op(isel.OP_I32_LT_U);
+        cx.begin_block(isel.OP_IF);
+        cx.op(isel.OP_UNREACHABLE);
+        cx.end_block();
+        cx.local_get(cx.sp32_local);
+        cx.op_u32(isel.OP_GLOBAL_SET, 0);
+        cx.local_get(cx.sp32_local);
+        cx.op(isel.OP_I64_EXTEND_I32_U);
+        cx.local_set(cx.fp64_local);
+    }
+
+    // Copy any aggregate entry parameters into their local frame homes.
+    let (p0, pn) = bd.params(m, 0);
+    for k in 0..pn as usize {
+        let p = (p0 as usize) + k;
+        let ptr_loc = cx.param_ptr_local.as_slice()[p];
+        if ptr_loc != NONE {
+            let pr = abi.repr_of(m, cx.l, cx.vty(p as% u32));
+            let dst_off = cx.frame_off.as_slice()[p];
+            cx.push_frame_addr32(dst_off);
+            cx.local_get(ptr_loc);
+            cx.op(isel.OP_I32_WRAP_I64);
+            cx.i32_const(pr.size as% i32);
+            cx.emit_memory_copy();
+        }
+    }
+
+    let mut disp_of = col.filled(bd.nb, NONE);
+    for j in 0..ord.len() {
+        let bi = ord.as_slice()[j] as usize;
+        if bi < bd.nb { disp_of.as_mut_slice()[bi] = j as% u32; }
+    }
+
+    if single_fast {
+        emit_block(&mut cx, &bd, b0, disp_of.as_slice());
+    } else {
+        cx.i32_const(0);
+        cx.local_set(cx.pc_local);
+        cx.begin_block(isel.OP_LOOP);
+        cx.dispatch_depth = cx.ctrl_depth;
+        emit_dispatch_range(&mut cx, &bd, ord.as_slice(), disp_of.as_slice(), 0, ord.len());
+        cx.end_block();
+        cx.op(isel.OP_UNREACHABLE);
+    }
+
+    if cx.failed() { return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new())); }
+    encode_locals(cx.decl_locals.as_slice(), out);
+    out.extend_from_slice(cx.out.as_slice());
+    out.push(isel.OP_END);
+    return Result.Ok(());
+}
+
+fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
+    let m = cx.m;
+    let l = cx.l;
+    let f = cx.f;
+    let ps = m.fn_params.row(f);
+    let ret = m.fn_ret.as_slice()[f];
+    let sig_opt = abi.internal_sig(m, l, ps, ret, false);
+    if sig_opt.is_none() {
+        cx.fail("function signature has unsupported type");
+        return;
+    }
+    let sig = sig_opt.unwrap();
+    cx.has_sret = sig.has_sret;
+    if cx.has_sret {
+        cx.sret_local = 0;
+        cx.n_params = 1;
+    }
+    let (p0, pn) = bd.params(m, 0);
+    if pn as usize != ps.len() {
+        cx.fail("entry block params differ from function params");
+        return;
+    }
+    for k in 0..ps.len() {
+        let p = (p0 as usize) + k;
+        let pr = abi.repr_of(m, l, ps[k]);
+        if pr.kind == abi.RK_ZERO { continue; }
+        if pr.kind == abi.RK_FAT {
+            cx.val_local.as_mut_slice()[p] = cx.n_params;
+            cx.n_params = cx.n_params + 2;
+        } else if pr.kind == abi.RK_MEM {
+            cx.param_ptr_local.as_mut_slice()[p] = cx.n_params;
+            cx.n_params = cx.n_params + 1;
+            let off = cx.alloc_frame(pr.size, pr.al);
+            cx.frame_off.as_mut_slice()[p] = off;
+        } else {
+            cx.val_local.as_mut_slice()[p] = cx.n_params;
+            cx.n_params = cx.n_params + 1;
+        }
+    }
+
+    for v in 0..cx.nv {
+        if v >= (p0 as usize) && v < (p0 as usize) + (pn as usize) { continue; }
+        let vr = abi.repr_of(m, l, cx.vty(v as% u32));
+        if vr.kind == abi.RK_BAD {
+            cx.fail("value has unsupported type");
+            return;
+        }
+        if vr.kind == abi.RK_ZERO { continue; }
+        if vr.kind == abi.RK_FAT {
+            let loc = cx.alloc_fat_local();
+            cx.val_local.as_mut_slice()[v] = loc;
+        } else if vr.kind == abi.RK_MEM {
+            let off = cx.alloc_frame(vr.size, vr.al);
+            cx.frame_off.as_mut_slice()[v] = off;
+        } else {
+            let loc = cx.alloc_local(vr.vt);
+            cx.val_local.as_mut_slice()[v] = loc;
+        }
+    }
+
+    // Reserve shadow stack slots for `slot`, `sret` scratch, and aliased aggregate block args.
+    let mut need_sret_sz: u32 = 0;
+    let mut need_sret_al: u32 = 1;
+    let mut max_agg_scr: u32 = 0;
+    for j in 0..ord.len() {
+        let bi = ord[j] as usize;
+        let (il, ih) = bd.insts(m, bi);
+        for i in il..ih {
+            let op = m.ins_op.as_slice()[i];
+            if op == tk.IR_T_KW_SLOT {
+                let res = m.ins_res.as_slice()[i];
+                let pt = m.ins_ty.as_slice()[i];
+                let inner = if pt != NONE then vtypes.pointee(m, pt) else NONE;
+                if inner == NONE || l.err(inner) != layout.E_OK {
+                    cx.fail("slot of unsized type");
+                    return;
+                }
+                let sz = l.size(inner);
+                let al = l.alignment(inner);
+                let eff_sz: u32 = if sz == 0 then 1 else sz as% u32;
+                let eff_al: u32 = if al == 0 then 1 else al as% u32;
+                let off = cx.alloc_frame(eff_sz, eff_al);
+                cx.frame_off.as_mut_slice()[res as usize] = off;
+            } else if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND {
+                let rty = m.ins_ty.as_slice()[i];
+                let rr = abi.repr_of(m, l, rty);
+                let res = m.ins_res.as_slice()[i];
+                if rr.kind == abi.RK_FAT || (rr.kind == abi.RK_MEM && res == NONE) {
+                    if rr.size > need_sret_sz { need_sret_sz = rr.size; }
+                    if rr.al > need_sret_al { need_sret_al = rr.al; }
+                }
+            }
+        }
+        let (tl, th) = bd.targets(m, bi);
+        for t in tl..th {
+            let tb = m.tgt_blk.as_slice()[t] as usize;
+            let (tpl, tpn) = bd.params(m, tb);
+            let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            let mut scr_sz: u32 = 0;
+            for k in 0..tpn as usize {
+                let pv = tpl + (k as% u32);
+                let pr = abi.repr_of(m, l, cx.vty(pv));
+                if pr.kind != abi.RK_MEM { continue; }
+                if m.opnd_kind.as_slice()[tol + k] == model.O_VALUE {
+                    let sv = m.opnd_id.as_slice()[tol + k];
+                    if sv >= tpl && sv < tpl + tpn && sv != pv {
+                        scr_sz = (scr_sz + 7) / 8 * 8 + pr.size;
+                    }
+                }
+            }
+            if scr_sz > max_agg_scr { max_agg_scr = scr_sz; }
+        }
+    }
+    if need_sret_sz > 0 {
+        cx.sret_scratch_off = cx.alloc_frame(need_sret_sz, need_sret_al);
+    }
+    if max_agg_scr > 0 {
+        cx.agg_scratch_off = cx.alloc_frame(max_agg_scr, 8);
+        cx.agg_scratch_size = max_agg_scr;
+    }
+}
+
+struct RangeStep {
+    kind: u8,
+    lo: usize,
+    hi: usize,
+}
+
+impl Copy for RangeStep {}
+
+fn emit_dispatch_range(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], disp_of: &[u32], lo0: usize, hi0: usize) {
+    let mut stack = vec.Vec::<RangeStep>.new();
+    stack.push(RangeStep.{ kind: 0, lo: lo0, hi: hi0 });
+    while stack.len() > 0 {
+        let step = stack.pop().unwrap();
+        if step.kind == 1 {
+            cx.emit_else();
+            continue;
+        }
+        if step.kind == 2 {
+            cx.end_block();
+            continue;
+        }
+        let lo = step.lo;
+        let hi = step.hi;
+        let n = hi - lo;
+        if n == 1 {
+            emit_block(cx, bd, ord[lo] as usize, disp_of);
+            if cx.failed() { return; }
+            continue;
+        }
+        if n <= 32 {
+            for _ in 0..n {
+                cx.begin_block(isel.OP_BLOCK);
+            }
+            cx.local_get(cx.pc_local);
+            if lo > 0 {
+                cx.i32_const(lo as% i32);
+                cx.op(isel.OP_I32_SUB);
+            }
+            cx.op(isel.OP_BR_TABLE);
+            leb.push_u32(&mut cx.out, n as% u32);
+            for j in 0..n {
+                leb.push_u32(&mut cx.out, j as% u32);
+            }
+            leb.push_u32(&mut cx.out, (n - 1) as% u32);
+            for j in 0..n {
+                cx.end_block();
+                emit_block(cx, bd, ord[lo + j] as usize, disp_of);
+                if cx.failed() { return; }
+            }
+            continue;
+        }
+        let mid = lo + n / 2;
+        cx.local_get(cx.pc_local);
+        cx.i32_const(mid as% i32);
+        cx.op(isel.OP_I32_LT_U);
+        cx.begin_block(isel.OP_IF);
+        stack.push(RangeStep.{ kind: 2, lo: 0, hi: 0 });
+        stack.push(RangeStep.{ kind: 0, lo: mid, hi: hi });
+        stack.push(RangeStep.{ kind: 1, lo: 0, hi: 0 });
+        stack.push(RangeStep.{ kind: 0, lo: lo, hi: mid });
+    }
+}
+
+fn emit_block(cx: &mut isel.Cx, bd: &blocks.Body, bi: usize, disp_of: &[u32]) {
+    let (il, ih) = bd.insts(cx.m, bi);
+    for i in il..ih {
+        isel.select(cx, i);
+        if cx.failed() { return; }
+    }
+    emit_term(cx, bd, bi, disp_of);
+}
+
+fn emit_jump(cx: &mut isel.Cx, bd: &blocks.Body, t: usize, disp_of: &[u32]) {
+    emit_edge(cx, bd, t);
+    if cx.failed() { return; }
+    let tb = cx.m.tgt_blk.as_slice()[t] as usize;
+    if tb >= disp_of.len() || disp_of[tb] == NONE {
+        cx.fail("branch to unreachable block");
+        return;
+    }
+    cx.i32_const(disp_of[tb] as% i32);
+    cx.local_set(cx.pc_local);
+    cx.op_u32(isel.OP_BR, cx.ctrl_depth - cx.dispatch_depth);
+}
+
+// Parallel copy of branch arguments for target row `t` into the target block's parameters.
+fn emit_edge(cx: &mut isel.Cx, bd: &blocks.Body, t: usize) {
+    let m = cx.m;
+    let tb = m.tgt_blk.as_slice()[t] as usize;
+    let (pl, pn) = bd.params(m, tb);
+    let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+    let on = m.tgt_opnd_n.as_slice()[t] as usize;
+    if pn as usize != on {
+        cx.fail("branch argument count differs from target params");
+        return;
+    }
+    if pn == 0 { return; }
+
+    // 1. Copy any aliased `RK_MEM` sources into the frame scratch region, then move all `RK_MEM` params.
+    let mut has_mem = false;
+    let mut scr_offs = vec.Vec::<u32>.with_capacity(on);
+    let mut cur_scr: u32 = 0;
+    for k in 0..on {
+        let pv = pl + (k as% u32);
+        let pr = abi.repr_of(m, cx.l, cx.vty(pv));
+        if pr.kind == abi.RK_MEM { has_mem = true; }
+        let mut saved = NONE;
+        if pr.kind == abi.RK_MEM && m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+            let sv = m.opnd_id.as_slice()[ol + k];
+            if sv >= pl && sv < pl + pn && sv != pv {
+                cur_scr = (cur_scr + 7) / 8 * 8;
+                saved = cx.agg_scratch_off + cur_scr;
+                cur_scr = cur_scr + pr.size;
+                let src_off = cx.frame_off.as_slice()[sv as usize];
+                cx.push_frame_addr32(saved);
+                cx.push_frame_addr32(src_off);
+                cx.i32_const(pr.size as% i32);
+                cx.emit_memory_copy();
+            }
+        }
+        scr_offs.push(saved);
+    }
+    if has_mem {
+        for k in 0..on {
+            let pv = pl + (k as% u32);
+            let pr = abi.repr_of(m, cx.l, cx.vty(pv));
+            if pr.kind != abi.RK_MEM { continue; }
+            if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE && m.opnd_id.as_slice()[ol + k] == pv { continue; }
+            let dst_off = cx.frame_off.as_slice()[pv as usize];
+            let scr = scr_offs.as_slice()[k];
+            let mut src_off = scr;
+            if src_off == NONE {
+                if m.opnd_kind.as_slice()[ol + k] != model.O_VALUE {
+                    cx.fail("branch aggregate arg must be a value");
+                    return;
+                }
+                src_off = cx.frame_off.as_slice()[m.opnd_id.as_slice()[ol + k] as usize];
+            }
+            cx.push_frame_addr32(dst_off);
+            cx.push_frame_addr32(src_off);
+            cx.i32_const(pr.size as% i32);
+            cx.emit_memory_copy();
+        }
+    }
+
+    // 2. Push all scalar and fat-pointer sources onto the operand stack, then store in reverse order.
+    for k in 0..on {
+        let pv = pl + (k as% u32);
+        let pty = cx.vty(pv);
+        let pr = abi.repr_of(m, cx.l, pty);
+        if pr.kind == abi.RK_ZERO || pr.kind == abi.RK_MEM { continue; }
+        if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE && m.opnd_id.as_slice()[ol + k] == pv { continue; }
+        if pr.kind == abi.RK_FAT {
+            cx.push_fat(ol + k);
+        } else {
+            cx.push_scalar(ol + k, pty);
+        }
+    }
+    let mut k = on;
+    while k > 0 {
+        k = k - 1;
+        let pv = pl + (k as% u32);
+        let pr = abi.repr_of(m, cx.l, cx.vty(pv));
+        if pr.kind == abi.RK_ZERO || pr.kind == abi.RK_MEM { continue; }
+        if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE && m.opnd_id.as_slice()[ol + k] == pv { continue; }
+        let dst = cx.val_local.as_slice()[pv as usize];
+        if pr.kind == abi.RK_FAT {
+            cx.local_set(dst + 1);
+            cx.local_set(dst);
+        } else {
+            cx.local_set(dst);
+        }
+    }
+}
+
+fn emit_term(cx: &mut isel.Cx, bd: &blocks.Body, bi: usize, disp_of: &[u32]) {
+    let m = cx.m;
+    let b = bd.blo + bi;
+    let kind = m.blk_tkind.as_slice()[b];
+    let (tl, th) = bd.targets(m, bi);
+    let top = m.blk_topnd.as_slice()[b];
+
+    if kind == model.TM_UNREACHABLE {
+        cx.op(isel.OP_UNREACHABLE);
+        return;
+    }
+    if kind == model.TM_RET {
+        if top != NONE {
+            let rr = abi.repr_of(m, cx.l, cx.ret_ty);
+            if rr.kind == abi.RK_FAT {
+                let sret32 = cx.scratch_i32();
+                let w0 = cx.scratch_i64();
+                let w1 = cx.scratch_i64();
+                cx.local_get(cx.sret_local);
+                cx.op(isel.OP_I32_WRAP_I64);
+                cx.local_set(sret32);
+                cx.push_fat(top as usize);
+                cx.local_set(w1);
+                cx.local_set(w0);
+                cx.local_get(sret32);
+                cx.local_get(w0);
+                cx.memarg(isel.OP_I64_STORE, 3, 0);
+                cx.local_get(sret32);
+                cx.local_get(w1);
+                cx.memarg(isel.OP_I64_STORE, 3, 8);
+            } else if rr.kind == abi.RK_MEM {
+                let sv = m.opnd_id.as_slice()[top as usize] as usize;
+                let src_off = cx.frame_off.as_slice()[sv];
+                cx.local_get(cx.sret_local);
+                cx.op(isel.OP_I32_WRAP_I64);
+                cx.push_frame_addr32(src_off);
+                cx.i32_const(rr.size as% i32);
+                cx.emit_memory_copy();
+            } else if rr.kind != abi.RK_ZERO {
+                cx.push_scalar(top as usize, cx.ret_ty);
+            }
+        }
+        cx.emit_epilogue_restore();
+        cx.op(isel.OP_RETURN);
+        return;
+    }
+    if kind == model.TM_BR {
+        if th != tl + 1 {
+            cx.fail("br: expected 1 target");
+            return;
+        }
+        emit_jump(cx, bd, tl, disp_of);
+        return;
+    }
+    if kind == model.TM_CBR {
+        if th != tl + 2 || top == NONE {
+            cx.fail("cbr: expected condition and 2 targets");
+            return;
+        }
+        let (kc, _, klo) = cx.int_const(top as usize);
+        if kc {
+            emit_jump(cx, bd, if klo != 0 then tl else tl + 1, disp_of);
+            return;
+        }
+        cx.push_scalar(top as usize, cx.oty(top as usize));
+        cx.begin_block(isel.OP_IF);
+        emit_jump(cx, bd, tl, disp_of);
+        cx.emit_else();
+        emit_jump(cx, bd, tl + 1, disp_of);
+        cx.end_block();
+        return;
+    }
+    if kind == model.TM_SWITCH {
+        emit_switch(cx, bd, tl, th, top, disp_of);
+        return;
+    }
+    cx.fail("unsupported terminator");
+}
+
+fn emit_switch(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, th: usize, top: u32, disp_of: &[u32]) {
+    let m = cx.m;
+    if th <= tl || top == NONE {
+        cx.fail("switch: expected scrutinee and default");
+        return;
+    }
+    let ncase = th - tl - 1;
+    let def_t = th - 1;
+    let (sc, shi, slo) = cx.int_const(top as usize);
+    if sc {
+        for t in tl..def_t {
+            let w = m.tgt_case.as_slice()[t] as usize;
+            if m.wide.hi.as_slice()[w] == shi && m.wide.lo.as_slice()[w] == slo {
+                emit_jump(cx, bd, t, disp_of);
+                return;
+            }
+        }
+        emit_jump(cx, bd, def_t, disp_of);
+        return;
+    }
+    let st = cx.oty(top as usize);
+    let r = abi.repr_of(m, cx.l, st);
+    let is64 = r.kind == abi.RK_I64;
+    let c = vtypes.classify(m, st);
+    let signed = c.k == vtypes.K_INT && c.signed;
+    let scrut = if is64 then cx.scratch_i64() else cx.scratch_i32();
+    cx.push_scalar(top as usize, st);
+    cx.local_set(scrut);
+
+    if ncase <= 16 {
+        for t in tl..def_t {
+            let w = m.tgt_case.as_slice()[t] as usize;
+            let cv = m.wide.lo.as_slice()[w];
+            cx.local_get(scrut);
+            if is64 {
+                cx.i64_const(cv as% i64);
+                cx.op(isel.OP_I64_EQ);
+            } else {
+                cx.i32_const(cv as% i32);
+                cx.op(isel.OP_I32_EQ);
+            }
+            cx.begin_block(isel.OP_IF);
+            emit_jump(cx, bd, t, disp_of);
+            cx.end_block();
+        }
+        emit_jump(cx, bd, def_t, disp_of);
+        return;
+    }
+
+    // Sort cases stably for binary search when `ncase > 16`.
+    let mut vals = vec.Vec::<u64>.with_capacity(ncase);
+    let mut order = vec.Vec::<u32>.with_capacity(ncase);
+    for k in 0..ncase {
+        let w = m.tgt_case.as_slice()[tl + k] as usize;
+        vals.push(m.wide.lo.as_slice()[w]);
+        order.push(k as% u32);
+        let mut j = k;
+        while j > 0 {
+            let xv = vals.as_slice()[order.as_slice()[j - 1] as usize];
+            let yv = vals.as_slice()[order.as_slice()[j] as usize];
+            let less = if signed then (yv as% i64) < (xv as% i64) else yv < xv;
+            if !less { break; }
+            order.swap(j - 1, j);
+            j = j - 1;
+        }
+    }
+    emit_switch_tree(cx, bd, tl, def_t, scrut, is64, signed, vals.as_slice(), order.as_slice(), 0, ncase, disp_of);
+}
+
+fn emit_switch_tree(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, def_t: usize, scrut: u32, is64: bool, signed: bool, vals: &[u64], order: &[u32], lo0: usize, hi0: usize, disp_of: &[u32]) {
+    let mut stack = vec.Vec::<RangeStep>.new();
+    stack.push(RangeStep.{ kind: 0, lo: lo0, hi: hi0 });
+    while stack.len() > 0 {
+        let step = stack.pop().unwrap();
+        if step.kind == 1 {
+            cx.emit_else();
+            continue;
+        }
+        if step.kind == 2 {
+            cx.end_block();
+            continue;
+        }
+        let lo = step.lo;
+        let hi = step.hi;
+        if hi - lo <= 8 {
+            for k in lo..hi {
+                let c = order[k] as usize;
+                let cv = vals[c];
+                cx.local_get(scrut);
+                if is64 {
+                    cx.i64_const(cv as% i64);
+                    cx.op(isel.OP_I64_EQ);
+                } else {
+                    cx.i32_const(cv as% i32);
+                    cx.op(isel.OP_I32_EQ);
+                }
+                cx.begin_block(isel.OP_IF);
+                emit_jump(cx, bd, tl + c, disp_of);
+                cx.end_block();
+            }
+            emit_jump(cx, bd, def_t, disp_of);
+            continue;
+        }
+        let mid = lo + (hi - lo) / 2;
+        let c = order[mid] as usize;
+        let cv = vals[c];
+        cx.local_get(scrut);
+        if is64 {
+            cx.i64_const(cv as% i64);
+            cx.op(isel.OP_I64_EQ);
+        } else {
+            cx.i32_const(cv as% i32);
+            cx.op(isel.OP_I32_EQ);
+        }
+        cx.begin_block(isel.OP_IF);
+        emit_jump(cx, bd, tl + c, disp_of);
+        cx.end_block();
+        cx.local_get(scrut);
+        if is64 {
+            cx.i64_const(cv as% i64);
+            cx.op(if signed then isel.OP_I64_LT_S else isel.OP_I64_LT_U);
+        } else {
+            cx.i32_const(cv as% i32);
+            cx.op(if signed then isel.OP_I32_LT_S else isel.OP_I32_LT_U);
+        }
+        cx.begin_block(isel.OP_IF);
+        stack.push(RangeStep.{ kind: 2, lo: 0, hi: 0 });
+        stack.push(RangeStep.{ kind: 0, lo: mid + 1, hi: hi });
+        stack.push(RangeStep.{ kind: 1, lo: 0, hi: 0 });
+        stack.push(RangeStep.{ kind: 0, lo: lo, hi: mid });
+    }
+}
+
+// Encodes RLE-compressed non-parameter local declarations for a Code section body.
+pub fn encode_locals(locals: &[u8], out: &mut vec.Vec<u8>) {
+    let mut counts = vec.Vec::<u32>.new();
+    let mut types = vec.Vec::<u8>.new();
+    for i in 0..locals.len() {
+        let t = locals[i];
+        let n = types.len();
+        if n > 0 && types.as_slice()[n - 1] == t {
+            let cur = counts.as_slice()[n - 1];
+            counts.as_mut_slice()[n - 1] = cur + 1;
+        } else {
+            counts.push(1);
+            types.push(t);
+        }
+    }
+    leb.push_u32(out, types.len() as% u32);
+    for i in 0..types.len() {
+        leb.push_u32(out, counts.as_slice()[i]);
+        out.push(types.as_slice()[i]);
+    }
+}

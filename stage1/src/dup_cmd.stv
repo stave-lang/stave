@@ -260,7 +260,7 @@ pub fn run() -> i32 {
         }
     }
     let std_dir = paths.join(lib.as_str(), "std");
-    let runtime_dir = paths.join(lib.as_str(), "runtime");
+    let runtime_dir = loops_cmd.runtime_dir(lib.as_str(), &target);
     let fl = files.discover(a.root.as_str(), std_dir.as_str(), runtime_dir.as_str(), &target);
     let set = source.read_all(&fl);
     let lx = lex.Lexer.new();
@@ -289,6 +289,7 @@ pub fn run() -> i32 {
         diag_kinds.impl_diags(&mut d, &mut sg, &ds, &md, &nm, &fl, &lx, &set, &toks, &tree);
     }
     let sigs_ok = sg.cx.skip == consteval.CV_NONE;
+    let target_row = bytes.target_row(target.name.as_bytes());
     let x86 = target.alias.as_bytes()[0] == 120;
     let base = sigs.baseline(target.name.as_bytes());
     let mut tc: Option<tc_rows.Typeck> = Option.None;
@@ -302,7 +303,7 @@ pub fn run() -> i32 {
         let (sz, al) = kinds.sizes(&k, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
         sizes = sz;
         aligns = al;
-        let mut c = typeck.build(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, base);
+        let mut c = typeck.build_for(&mut sg, &ds, &fl, &md, &nm, &set, &toks, &cut, &tree, x86, target_row, base);
         let _ = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, &fl, &nm, &lx, &set, &toks, &cut, &tree, target.name.as_bytes());
         testgen.check_tests(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, &set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
@@ -320,14 +321,14 @@ pub fn run() -> i32 {
             let st = stmts.build(&nm, &toks, &cut, &tree);
             let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, c);
             let mut bk = bkinds.build(c, &mut sg, &ds, &md, &tree);
-            let mr = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, &set);
+            let mr = mb.build_src_for(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, target_row, &set);
             let src = diag_moved.Src.{ m: &mr, tc: c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
             let _ = diag_moved.moved_diags(&mut d, &src);
-            loops_cmd.check_recursion_graph(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86, &mut refusal_line);
+            loops_cmd.check_recursion_graph_for(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), target_row, &mut refusal_line);
             let so_far = d.order(ft.rank.as_slice());
             if !d.has_errors(so_far.as_slice()) && refusal_line.len() == 0 {
                 let dopts = dup.Options.{ all: a.all, min_size: a.min_size };
-                out_rep = Option.Some(dup.report(&mut sg, &ds, &fl, &ft, &md, &nm, &set, &toks, &cut, &tree, c, &st, &cp, bk, &mr, x86, bytes.target_row(target.name.as_bytes()), base, dopts));
+                out_rep = Option.Some(dup.report(&mut sg, &ds, &fl, &ft, &md, &nm, &set, &toks, &cut, &tree, c, &st, &cp, bk, &mr, x86, target_row, base, dopts));
             }
         }
         Option.None => {}

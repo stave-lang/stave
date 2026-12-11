@@ -869,7 +869,20 @@ fn resolve_out_path(cli: &Cli, single: bool, pkg_name: &str) -> Result<string.St
     return Result.Ok(string.String.from_str(pkg_name));
 }
 
-fn emit_no_main(d: &mut diag.Diags, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned) {
+fn has_root_extern_c(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, sg: &sigs.Sigs) -> bool {
+    let rp = files.root_pkg_idx(fl);
+    if rp >= fl.pkg_lib.len() { return false; }
+    for d in 0..ds.decls() {
+        if ds.kind.as_slice()[d] != decls.DK_FN { continue; }
+        if ds.flags.as_slice()[d] & decls.F_EXTERN_EXPORT == 0 { continue; }
+        if sg.sflags.as_slice()[d] & sigs.SF_ABI_C == 0 { continue; }
+        let m = ds.module.as_slice()[d] as usize;
+        if m < md.mod_pkg.len() && md.mod_pkg.as_slice()[m] as usize == rp { return true; }
+    }
+    return false;
+}
+
+fn emit_no_main(d: &mut diag.Diags, fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, sg: &sigs.Sigs, nm: &intern.Interned, is_wasm: bool) {
     let rp = files.root_pkg_idx(fl);
     if rp >= fl.pkg_lib.len() || fl.pkg_lib.as_slice()[rp] || rp >= md.pkg_root_mod.len() { return; }
     let rmod = md.pkg_root_mod.as_slice()[rp];
@@ -877,6 +890,7 @@ fn emit_no_main(d: &mut diag.Diags, fl: &files.FileList, md: &modules.Modules, d
     let sym = modules.lookup(&nm.tab, mem.str_bytes("main"));
     let dm = if sym == modules.NONE then decls.NONE else ds.module_item(rmod, sym);
     if dm == decls.NONE || ds.kind.as_slice()[dm as usize] != decls.DK_FN {
+        if is_wasm && has_root_extern_c(fl, md, ds, sg) { return; }
         let f = md.mod_file.as_slice()[rmod as usize];
         d.begin(108, "");
         d.end(f, 0, 0);
@@ -1040,7 +1054,7 @@ fn lower_and_emit(
     }
     if !cli.is_build && !cli.tests { return; }
     if cli.emit {
-        stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, x86, has_run, run_stack);
+        stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
         let t = print.print(&module);
         if !ir_build.verify_final(&module, t.as_slice(), false, ir_err) {
             *ir_err_code = fmt_cmd.EXIT_BUG;
@@ -1050,7 +1064,8 @@ fn lower_and_emit(
         *elf_bytes = t;
         return;
     }
-    if !x86 {
+    let is_wasm = bytes.is_wasm_target(target_row);
+    if !x86 && (!is_wasm || cli.tests) {
         let tn = cli.target.as_str();
         let why = f"target `{tn}` is not supported for codegen by stage1";
         fmt_cmd.push_refusal(ir_err, "codegen", why.as_bytes());
@@ -1070,7 +1085,7 @@ fn lower_and_emit(
         }
         Result.Ok(op) => {
             *out_path = op;
-            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, x86, has_run, run_stack);
+            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
             let mut em = ir_build.Emit.new();
             match ir_build.emit_and_link_ex(&module, ir_err, &mut em) {
                 Result.Ok(eb) => {
@@ -1078,7 +1093,7 @@ fn lower_and_emit(
                     *elf_bytes = eb;
                     stats.add_timed(dump_stats.S_CODEGEN, em.codegen_ns, module.fns() as u64);
                     stats.add_timed(dump_stats.S_LINK, em.link_ns, module.fns() as u64);
-                    if cli.summary { stack_summary(stack_out, &em, &module, &fn_nodes, cg, &*sg, ds, fl, md, nm, cli.root.as_str(), lx, set, toks, x86); }
+                    if cli.summary { stack_summary(stack_out, &em, &module, &fn_nodes, cg, &*sg, ds, fl, md, nm, cli.root.as_str(), lx, set, toks, target_row); }
                 }
                 Result.Err(ec) => { *ir_err_code = ec; }
             }
@@ -1102,13 +1117,13 @@ fn stack_summary(
     lx: &lex.Lexer,
     set: &source.SourceSet,
     toks: &lex.Tokens,
-    x86: bool,
+    target_row: u32,
 ) {
     match &em.rep {
         Option.Some(r) => {
             match &em.graph {
                 Option.Some(g) => {
-                    let inv = build_summary.nodes_of_section(lw_stack.section_ids(cg, ds, sg, x86, fn_nodes).as_slice());
+                    let inv = build_summary.nodes_of_section(lw_stack.section_ids_for(cg, ds, sg, target_row, fn_nodes).as_slice());
                     let cl = build_summary.closure_index(cg);
                     let env = build_summary.Env.{ g: g, m: module, inv: &inv, cg: cg, cl: &cl, sg: sg, ds: ds, md: md, nm: nm };
                     build_summary.render(out, &env, r, fl, root, lx, set, toks);
@@ -1137,12 +1152,12 @@ fn stack_section(
     c: &tc_rows.Typeck,
     lo: &lw.Lower,
     kn: &lw_known.Known,
-    x86: bool,
+    target_row: u32,
     has_run: bool,
     run_stack: u64,
 ) {
     let ce = cg_ext.build_ext(cg, sg, ds, fl, md, nm, toks, cut, tree, c, &lo.bk);
-    lw_stack.attach_stack(module, cg, &ce, ds, sg, x86, kn, fn_nodes, has_run, run_stack);
+    lw_stack.attach_stack_for(module, cg, &ce, ds, sg, target_row, kn, fn_nodes, has_run, run_stack);
 }
 
 // Why the diagnostics of a run may be short of stage0's: a set of reasons, each the refusal line
@@ -1410,8 +1425,11 @@ fn parsed(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, d: &diag.Diags
 
 // Executes the compiler pipeline over an already-discovered `FileList` and `SourceSet`.
 pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, target: &files.Target) -> BuildOut {
+    let target_row = bytes.target_row(target.name.as_bytes());
     let x86 = target.alias.as_bytes()[0] == 120;
+    let is_wasm = bytes.is_wasm_target(target_row);
     let (is_lib, single, pkg_name, has_run, run_stack) = files.root_meta(fl, cli.root.as_str());
+    let lib_refused = cli.is_build && is_lib && !is_wasm;
     let mut stats = dump_stats.Stats.new();
     let mut clock = time.now_ns();
     let lines = dump_stats.lines(set);
@@ -1469,14 +1487,14 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         aligns = al;
         kd = Option.Some(k);
         let base = sigs.baseline(target.name.as_bytes());
-        let mut c = typeck.build(&mut sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, x86, base);
+        let mut c = typeck.build_for(&mut sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, x86, target_row, base);
         let (gap, open) = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, target.name.as_bytes());
         sig_gap = gap;
         clause_open = open;
         value_open = c.fx.open_reasons(c.last_pass.as_slice());
         doms = testgen.test_domains(&mut d, &mut c, &mut sg, &ds, &md, &nm, &lx, set, &toks, &cut, &tree);
         typing = holds.typing_errors(&c, &ds, &tree);
-        stats.mark(dump_stats.S_TYPECK, &mut clock, dump_stats.bodies(&sg, &ds, &tree, x86));
+        stats.mark(dump_stats.S_TYPECK, &mut clock, dump_stats.bodies_for(&sg, &ds, &tree, target_row));
         tc = Option.Some(c);
     }
     if over { stats.mark(dump_stats.S_TYPECK, &mut clock, 0); }
@@ -1485,9 +1503,9 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         diag_sigs.eval_diags_in(&mut d, &sg, &ds, &md, &nm, &lx, set, &toks, &cut);
         if sigs_ok {
             let ds_src = dispcheck.Src.{ md: &md, ds: &ds, nm: &nm, lx: &lx, set: set, t: &toks, tree: &tree };
-            dispcheck.check(&mut d, &mut sg, fl, &ds_src, x86, sigs.baseline(target.name.as_bytes()));
+            dispcheck.check_for(&mut d, &mut sg, fl, &ds_src, target_row, sigs.baseline(target.name.as_bytes()));
         }
-        gates.check(&mut d, &mut sg, &mut tc, &ds, &nm, &lx, set, &toks, &cut, &tree, x86, sigs.baseline(target.name.as_bytes()));
+        gates.check_for(&mut d, &mut sg, &mut tc, &ds, &nm, &lx, set, &toks, &cut, &tree, x86, target_row, sigs.baseline(target.name.as_bytes()));
     }
     let ft = diag_out.file_table(fl, loops_cmd.root_dir(cli.root.as_str()).as_str());
     let mut err_buf = vec.Vec::<u8>.new();
@@ -1539,7 +1557,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             callrules.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk, callrules.target_arch(target.name.as_bytes()));
             ffi_check.variadic_diags(&mut d, c, &sg, &ds, &nm, &lx, set, &toks, &tree);
             threads.check(&mut d, c, &mut sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, &cp);
-            let (mut m, dg) = mb.build_diag(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, x86, set);
+            let (mut m, dg) = mb.build_diag_for(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, target_row, set);
             let (ice_b, unsup_b, unk_b) = mir_scan(&m);
             mir_ice = ice_b != mir.NONE;
             mir_unsup = unsup_b != mir.NONE;
@@ -1551,19 +1569,19 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
             borrow_unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, cli.wants(D_FLOW), cli.wants(D_BORROW), &mut flow_out, &mut borrow_out);
             let held = held_clean(&d, c, &ds, &tree, &lx, set, &toks);
-            let (n_checked, checked_known) = dump_stats.checked(&sg, &ds, &tree, c, x86, held.as_slice());
+            let (n_checked, checked_known) = dump_stats.checked_for(&sg, &ds, &tree, c, target_row, held.as_slice());
             if checked_known {
                 stats.mark(dump_stats.S_BORROWCK, &mut clock, n_checked);
             } else {
                 // the stage ran, its count is not known: `--timings` words it with the bodies it visits
-                stats.add_timed(dump_stats.S_BORROWCK, time.now_ns() - clock, dump_stats.bodies(&sg, &ds, &tree, x86));
+                stats.add_timed(dump_stats.S_BORROWCK, time.now_ns() - clock, dump_stats.bodies_for(&sg, &ds, &tree, target_row));
                 clock = time.now_ns();
                 no_borrowck_line = true;
             }
             // after the dumps of the checker's tables are taken: the graph may make types
             // stage0's checker ends in the instantiation depth check, then builds the call graph
             // only when it found no instance past the depth
-            let dp = inst_depth.check(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, x86);
+            let dp = inst_depth.check_for(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, target_row);
             // its E0902s are printed only where they are stage0's (`answered`), else the program is
             // refused
             if dp.fired() {
@@ -1573,7 +1591,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     short.add("typeck", mem.str_bytes(inst_depth.REFUSAL));
                 }
             }
-            let cg = if dp.fired() then callgraph.Graph.deep(ds.decls(), x86) else callgraph.build_all(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86);
+            let cg = if dp.fired() then callgraph.Graph.deep_for(ds.decls(), target_row) else callgraph.build_all_for(&mut sg, &ds, fl, &md, &nm, &toks, &cut, &tree, c, &mut bk, sizes.as_slice(), aligns.as_slice(), target_row);
             // a graph that cut an instance: no check of it has an answer, and none runs on it;
             // stage0 rejects the program at its first cut (E0902 case `graph`), worded when this
             // cut is stage0's first and the depth check answered (else stage0 may have found an
@@ -1628,11 +1646,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
             let mut lo_opt: Option<lw.Lower> = Option.None;
             let mut bk_opt: Option<bkinds.BKinds> = Option.Some(bk);
-            let target_row = bytes.target_row(target.name.as_bytes());
             let base = sigs.baseline(target.name.as_bytes());
             let inh_short = inherited.check(&mut d, &mut bk_opt, &cg, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &st, &cp, &m, x86, target_row, base);
             let pre_main = d.order(ft.rank.as_slice());
-            if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &nm); }
+            if cli.is_build && !d.has_errors(pre_main.as_slice()) { emit_no_main(&mut d, fl, &md, &ds, &sg, &nm, is_wasm); }
             let so_far = d.order(ft.rank.as_slice());
             let err_now = d.has_errors(so_far.as_slice());
             let body_err = effects_ir.any_body_error(c);
@@ -1654,7 +1671,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                                 lir_stage = string.String.from_str("recursion");
                                 lir_msg.extend_from_slice(mem.str_bytes(recursion.REFUSAL));
                             } else {
-                                effects_out = Option.Some(effects_report.render(&cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &ft, x86, cli.json));
+                                effects_out = Option.Some(effects_report.render_for(&cg, sx, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &ft, target_row, cli.json));
                             }
                         }
                     }
@@ -1676,10 +1693,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let mut rank_lost = ranks.LOST_NONE;
             if !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx != recursion.FX_STOP && lir_state == lw.S_OK && !d.has_errors(after_fx.as_slice()) && !body_err && !cg.capped {
                 match &mut bk_opt {
-                    Option.Some(b) => { rank_lost = ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, b, &ek, &m, &dg, x86); }
+                    Option.Some(b) => { rank_lost = ranks.check_for(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, b, &ek, &m, &dg, target_row); }
                     Option.None => {
                         match &mut lo_opt {
-                            Option.Some(lo) => { rank_lost = ranks.check(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &mut lo.bk, &ek, &m, &dg, x86); }
+                            Option.Some(lo) => { rank_lost = ranks.check_for(&mut d, &mut sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &mut lo.bk, &ek, &m, &dg, target_row); }
                             Option.None => {}
                         }
                     }
@@ -1729,7 +1746,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             }
             // `check` lowers too: lowering decides checks stage0's checker makes
             // (`lower_and_emit`); `effects` lowers in its own pass
-            let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !(cli.is_build && is_lib);
+            let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !lib_refused;
             if can_lower {
                 no_lower_lines = cli.is_build;
                 lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &lx, &mut stats, &mut stack_out);
@@ -1768,7 +1785,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     if cli.dump_dir.len() > 0 && !dump.write_dir(cli.dump_dir.as_str(), cli.dumps, past == holds.OVER_SIGS, over, sigs_ok, has_errs || typeck_gap || rec_fx != recursion.FX_REPORT, &lx, &toks, &cut, &tree, &nm, &res, &sg, &ds, &md, &kd, &tc, &mir_out, &flow_out, &borrow_out, &lir_out, &ir_out, &opt_out, &diags_dump, &stats_dump, &mut not_run, &mut err_buf) {
         return BuildOut.{ code: fmt_cmd.EXIT_USAGE, err: err_buf, has_elf: false, elf: vec.Vec::<u8>.new(), out_path: string.String.new(), lir: lir_out, ir: ir_out, opt: opt_out, diags: diags_dump, effects: Option.None, lines: vec.Vec::<u8>.new(), stats: stats, shown: n_shown, observed: observed, tests: harness.TestSet.new() };
     }
-    let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, is_lib && cli.is_build, sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
+    let final_code = resolve_status(cli.is_build || cli.tests, cli.conformance, lib_refused, sigs_ok, over, has_errs, worded, borrow_unsolved, mir_ice, mir_unsup, mir_unk, mir_why.as_str(), unk_why.as_str(), typeck_gap, &short, lir_state, lir_stage.as_str(), lir_msg.as_slice(), ir_err_code, ir_err.as_slice(), not_run.as_str(), &mut err_buf);
     // the summary's lines, left out under `--diagnostics json`
     let mut lines_out = vec.Vec::<u8>.new();
     if cli.summary && !cli.json {
@@ -1804,7 +1821,10 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
 pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, string.String> {
     let lib = loops_cmd.library_dir()?;
     let std_dir = paths.join(lib.as_str(), "std");
-    let runtime_dir = paths.join(lib.as_str(), "runtime");
+    let runtime_dir = loops_cmd.runtime_dir(lib.as_str(), target);
+    if bytes.is_wasm_target(bytes.target_row(target.name.as_bytes())) && !files.is_dir(runtime_dir.as_str()) {
+        return Result.Err(f"missing runtime directory `{runtime_dir}`");
+    }
     let t_read = time.now_ns();
     let fl = files.discover(cli.root.as_str(), std_dir.as_str(), runtime_dir.as_str(), target);
     let set = source.read_all(&fl);
@@ -1836,7 +1856,8 @@ pub fn run() -> i32 {
         Result.Ok(res) => {
             let mut code = res.code;
             if code == fmt_cmd.EXIT_OK && res.has_elf {
-                match io.write_file_atomic(res.out_path.as_str(), res.elf.as_slice(), 493) {
+                let mode: u32 = if !cli.emit && bytes.is_wasm_target(bytes.target_row(cli.target.as_bytes())) then 420 else 493;
+                match io.write_file_atomic(res.out_path.as_str(), res.elf.as_slice(), mode) {
                     Result.Ok(_) => {}
                     Result.Err(e) => {
                         let msg = fmt_cmd.os_message(e);

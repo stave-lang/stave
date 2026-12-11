@@ -1041,8 +1041,23 @@ pub fn build_src(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex
     return m;
 }
 
+// `build_src` for target row `target` (`ir.bytes.TARGETS`).
+pub fn build_src_for(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, target: u32, set: &source.SourceSet) -> mir.Mir {
+    let (m, _) = build_diag_for(sg, ds, nm, t, cut, tree, tc, st, cp, bk, target, set);
+    return m;
+}
+
 // `build_src` plus collected borrow-diagnostic columns (`MirDiag`).
 pub fn build_diag(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool, set: &source.SourceSet) -> (mir.Mir, mir_ext.MirDiag) {
+    return build_diag_in(sg, ds, nm, t, cut, tree, tc, st, cp, bk, x86, 0, false, set);
+}
+
+// `build_diag` for target row `target` (`ir.bytes.TARGETS`).
+pub fn build_diag_for(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, target: u32, set: &source.SourceSet) -> (mir.Mir, mir_ext.MirDiag) {
+    return build_diag_in(sg, ds, nm, t, cut, tree, tc, st, cp, bk, target < 3, target, true, set);
+}
+
+fn build_diag_in(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, st: &stmts.Stmts, cp: &captures.Captures, bk: &bkinds.BKinds, x86: bool, target: u32, has_target: bool, set: &source.SourceSet) -> (mir.Mir, mir_ext.MirDiag) {
     let mut bad = vec.Vec::<u32>.new();
     for r in 0..sg.rows.len() {
         let c = sg.rows.code.as_slice()[r];
@@ -1078,7 +1093,8 @@ pub fn build_diag(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &le
     let mut m = mir.new(ds.decls());
     let mut b = builder();
     for d in 0..ds.decls() {
-        if !typeck.is_cfg_body(sg, ds, tree, d, x86) { continue; }
+        let keep = if has_target then typeck.is_cfg_body_for(sg, ds, tree, d, target) else typeck.is_cfg_body(sg, ds, tree, d, x86);
+        if !keep { continue; }
         let it = ds.item.as_slice()[d];
         let base = tree.item_node.as_slice()[it as usize] as usize;
         let g = base + ds.node.as_slice()[d] as usize;

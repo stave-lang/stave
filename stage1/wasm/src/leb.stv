@@ -1,0 +1,134 @@
+// WebAssembly binary encoding primitives: magic header, unsigned and signed LEB128, fixed-width
+// little-endian integers, IEEE-754 float bit encodings, UTF-8 names, and section framing.
+import std.mem;
+import std.vec;
+
+// WebAssembly binary section identifiers in specification order (DataCount precedes Code).
+pub const SEC_CUSTOM: u8 = 0;
+pub const SEC_TYPE: u8 = 1;
+pub const SEC_IMPORT: u8 = 2;
+pub const SEC_FUNCTION: u8 = 3;
+pub const SEC_TABLE: u8 = 4;
+pub const SEC_MEMORY: u8 = 5;
+pub const SEC_GLOBAL: u8 = 6;
+pub const SEC_EXPORT: u8 = 7;
+pub const SEC_START: u8 = 8;
+pub const SEC_ELEMENT: u8 = 9;
+pub const SEC_CODE: u8 = 10;
+pub const SEC_DATA: u8 = 11;
+pub const SEC_DATACOUNT: u8 = 12;
+
+// Appends the 8-byte WebAssembly binary magic ("\0asm") and version (1).
+pub fn push_header(out: &mut vec.Vec<u8>) {
+    out.push(0x00);
+    out.push(0x61);
+    out.push(0x73);
+    out.push(0x6d);
+    out.push(0x01);
+    out.push(0x00);
+    out.push(0x00);
+    out.push(0x00);
+}
+
+// Appends unsigned LEB128 for a u64.
+pub fn push_u64(out: &mut vec.Vec<u8>, v: u64) {
+    let mut x = v;
+    while x >= 0x80 {
+        out.push(((x & 0x7f) | 0x80) as% u8);
+        x = x >> 7;
+    }
+    out.push((x & 0x7f) as% u8);
+}
+
+// Appends unsigned LEB128 for a u32.
+pub fn push_u32(out: &mut vec.Vec<u8>, v: u32) {
+    push_u64(out, v as u64);
+}
+
+// Appends signed LEB128 for an i64.
+pub fn push_i64(out: &mut vec.Vec<u8>, v: i64) {
+    let mut x = v;
+    loop {
+        let b = (x as% u8) & 0x7f;
+        x = x >> 7;
+        let done = (x == 0 && (b & 0x40) == 0) || (x == -1 && (b & 0x40) != 0);
+        if done {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+// Appends signed LEB128 for an i32.
+pub fn push_i32(out: &mut vec.Vec<u8>, v: i32) {
+    let mut x = v;
+    loop {
+        let b = (x as% u8) & 0x7f;
+        x = x >> 7;
+        let done = (x == 0 && (b & 0x40) == 0) || (x == -1 && (b & 0x40) != 0);
+        if done {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+// Appends 4 bytes in little-endian order.
+pub fn push_le32(out: &mut vec.Vec<u8>, v: u32) {
+    out.push((v & 0xff) as% u8);
+    out.push(((v >> 8) & 0xff) as% u8);
+    out.push(((v >> 16) & 0xff) as% u8);
+    out.push(((v >> 24) & 0xff) as% u8);
+}
+
+// Appends 8 bytes in little-endian order.
+pub fn push_le64(out: &mut vec.Vec<u8>, v: u64) {
+    out.push((v & 0xff) as% u8);
+    out.push(((v >> 8) & 0xff) as% u8);
+    out.push(((v >> 16) & 0xff) as% u8);
+    out.push(((v >> 24) & 0xff) as% u8);
+    out.push(((v >> 32) & 0xff) as% u8);
+    out.push(((v >> 40) & 0xff) as% u8);
+    out.push(((v >> 48) & 0xff) as% u8);
+    out.push(((v >> 56) & 0xff) as% u8);
+}
+
+// Appends raw IEEE-754 f32 bits in little-endian order.
+pub fn push_f32_bits(out: &mut vec.Vec<u8>, bits: u32) {
+    push_le32(out, bits);
+}
+
+// Appends raw IEEE-754 f64 bits in little-endian order.
+pub fn push_f64_bits(out: &mut vec.Vec<u8>, bits: u64) {
+    push_le64(out, bits);
+}
+
+// Appends an f32 value as IEEE-754 little-endian bytes.
+pub fn push_f32(out: &mut vec.Vec<u8>, x: f32) {
+    push_le32(out, mem.f32_bits(x));
+}
+
+// Appends an f64 value as IEEE-754 little-endian bytes.
+pub fn push_f64(out: &mut vec.Vec<u8>, x: f64) {
+    push_le64(out, mem.f64_bits(x));
+}
+
+// Appends a length-prefixed byte name (u32 LEB length followed by bytes).
+pub fn push_name(out: &mut vec.Vec<u8>, b: &[u8]) {
+    push_u32(out, b.len() as% u32);
+    out.extend_from_slice(b);
+}
+
+// Appends a length-prefixed string name.
+pub fn push_name_str(out: &mut vec.Vec<u8>, s: &str) {
+    push_name(out, mem.str_bytes(s));
+}
+
+// Appends a WebAssembly section with id, LEB128 byte length, and payload.
+pub fn push_section(out: &mut vec.Vec<u8>, id: u8, payload: &[u8]) {
+    out.push(id);
+    push_u32(out, payload.len() as% u32);
+    out.extend_from_slice(payload);
+}
