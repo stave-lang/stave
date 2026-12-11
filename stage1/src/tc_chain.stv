@@ -1068,8 +1068,9 @@ impl tc_rows.Typeck {
                 if closed != NONE {
                     // all arguments given: the fields are the params of a call through a fn value
                     inst = self.lit_fn(sg, ds, d, b as usize, closed, tree.kids.row(c as usize).len());
-                    d = if inst == UNK then NONE else FN_VALUE;
-                    b = if inst == UNK then UNK else NONE;
+                    let bad = inst == UNK || inst == ERR;
+                    d = if bad then NONE else FN_VALUE;
+                    b = if bad then UNK else NONE;
                 }
                 self.set_chain(r, S_VAL, UNK);
                 self.pos.as_mut_slice()[r] = close + 1;
@@ -1629,6 +1630,7 @@ impl tc_rows.Typeck {
     // all given (its type ty): the types of the fields its nk expressions name (in `binds` after
     // the row at b), with those arguments, to ty. UNK when a field type does not lower.
     fn lit_fn(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, d: u32, b: usize, ty: u32, nk: usize) -> u32 {
+        if ty == ERR || ty == NONE || (ty as usize) >= sg.cx.tab.len() { return UNK; }
         let n = self.call_n(sg, ds, d);
         self.args.clear();
         self.args.extend_from_slice(sg.cx.tab.x(ty));
@@ -1637,7 +1639,9 @@ impl tc_rows.Typeck {
             let f = self.binds.as_slice()[b + n + j] & ~tc_rows.WHY_DECL;
             let ft = sg.cx.ty.as_slice()[f as usize];
             if ft == ERR || ft == NONE { return UNK; }
-            ps.push(sg.cx.tab.subst(ft, self.args.as_slice()));
+            let sub = sg.cx.tab.subst(ft, self.args.as_slice());
+            if sub == ERR { return UNK; }
+            ps.push(sub);
         }
         let tab = &mut sg.cx.tab;
         tab.begin();
@@ -1648,7 +1652,8 @@ impl tc_rows.Typeck {
         tab.push(0);
         tab.push(0);
         tab.push(0);
-        return tab.intern(types.TK_FN, nk as% u32, 0);
+        let fty = tab.intern(types.TK_FN, nk as% u32, 0);
+        return if fty == ERR then UNK else fty;
     }
 
     // The use resolved at token seg of the chain whose head is row head, or NONE.
@@ -1857,6 +1862,10 @@ impl tc_rows.Typeck {
             return UNK;
         }
         if callee == FN_VALUE {
+            if inst == NONE || inst == UNK || inst == ERR || sg.cx.tab.tag_of(inst) != types.TK_FN {
+                if args != NONE { self.poison_kids(tree, args as usize); }
+                return UNK;
+            }
             let np = sg.cx.tab.a_of(inst) as usize;
             let n = if args == NONE then 0usize else tree.kids.row(args as usize).len();
             if n != np { return self.arity(sg, tree, args, paren, at, np, n, NONE); }
@@ -1907,6 +1916,7 @@ impl tc_rows.Typeck {
     // Type ty with the generic arguments of type inst (NONE: ty as is).
     fn inst_of(&mut self, sg: &mut sigs.Sigs, ty: u32, inst: u32) -> u32 {
         if inst == NONE || ty == ERR || ty == NONE { return ty; }
+        if inst == ERR || inst == UNK || (inst as usize) >= sg.cx.tab.len() { return ERR; }
         self.args.clear();
         self.args.extend_from_slice(sg.cx.tab.x(inst));
         return sg.cx.tab.subst(ty, self.args.as_slice());
@@ -2529,6 +2539,7 @@ impl tc_rows.Typeck {
         if callee == ERR_CALL { return NONE; }
         if callee == FN_VALUE {
             let inst = self.pos.as_slice()[r];
+            if inst == NONE || inst == UNK || inst == ERR || sg.cx.tab.tag_of(inst) != types.TK_FN { return UNK; }
             let np = sg.cx.tab.a_of(inst) as usize;
             return if j < np && n == np then sg.cx.tab.x(inst)[j] else NONE;
         }
