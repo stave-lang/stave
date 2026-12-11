@@ -1,6 +1,7 @@
 // `stage1 loops [PKG_DIR] [--target T] [--json] [--all]` (contracts/cli-stage1.md): stage0's
 // `stave loops` report over stage1's front end, with `--target T` selecting the target's packages
 // and baseline features (default `x86_64-linux`).
+import ast;
 import bkinds;
 import callgraph;
 import captures;
@@ -20,6 +21,7 @@ import dump;
 import files;
 import fmt_cmd;
 import holds;
+import inst_depth;
 import intern;
 import items;
 import kinds;
@@ -388,6 +390,83 @@ pub fn render(rows: &[loops.LoopInfo], fl: &files.FileList, ft: &diag_out.FileTa
     return out;
 }
 
+// Runs the instantiation-depth check, whole-program call graph, and recursion check, recording
+// any refusal line in `refusal_line` when stage1 cannot certify the full diagnostic set.
+pub fn check_recursion_graph(
+    d: &mut diag.Diags,
+    sg: &mut sigs.Sigs,
+    ds: &decls.Decls,
+    fl: &files.FileList,
+    md: &modules.Modules,
+    nm: &intern.Interned,
+    lx: &lex.Lexer,
+    set: &source.SourceSet,
+    toks: &lex.Tokens,
+    cut: &items.Items,
+    tree: &ast.Ast,
+    c: &mut tc_rows.Typeck,
+    bk: &mut bkinds.BKinds,
+    sizes: &[u64],
+    aligns: &[u64],
+    x86: bool,
+    refusal_line: &mut vec.Vec<u8>,
+) {
+    let dp = inst_depth.check(sg, ds, fl, md, nm, toks, cut, tree, c, bk, x86);
+    if dp.fired() {
+        if dp.answered() {
+            inst_depth.report(d, &dp, ds, md, nm, lx, set, toks);
+        } else if refusal_line.len() == 0 {
+            fmt_cmd.push_refusal(refusal_line, "typeck", mem.str_bytes(inst_depth.REFUSAL));
+        }
+    }
+    let cg = if dp.fired() then callgraph.Graph.deep(ds.decls(), x86) else callgraph.build_all(sg, ds, fl, md, nm, toks, cut, tree, c, bk, sizes, aligns, x86);
+    if cg.capped && !dp.fired() {
+        if dp.answered() && cg.cut_is_stage0s() {
+            inst_depth.report_cut(d, &cg, ds, md, nm, lx, set, toks);
+        } else if refusal_line.len() == 0 {
+            let over_budget = cg.nodes() >= cg.budget;
+            let st = if over_budget then "callgraph" else "typeck";
+            let msg = if over_budget then "the call graph is not whole: past its node budget" else "the call graph is not whole: an instance past stage0's instantiation limits";
+            fmt_cmd.push_refusal(refusal_line, st, mem.str_bytes(msg));
+        }
+    }
+    if !cg.capped && !dp.fired() && ((dp.unknown && cg.max_instances() > inst_depth.INST_DEPTH) || (!dp.unknown && !dp.answered())) {
+        if refusal_line.len() == 0 {
+            fmt_cmd.push_refusal(refusal_line, "typeck", mem.str_bytes(inst_depth.REFUSAL));
+        }
+    }
+    let (_, rec_short, _) = recursion.check_all(d, &cg, sg, ds, md, nm, lx, set, toks);
+    if rec_short {
+        if refusal_line.len() == 0 {
+            fmt_cmd.push_refusal(refusal_line, "recursion", mem.str_bytes(recursion.REFUSAL));
+        }
+    } else if cg.unresolved && refusal_line.len() == 0 {
+        fmt_cmd.push_refusal(refusal_line, "typeck", mem.str_bytes("the call graph is not whole: a call whose callee is not resolved"));
+    }
+}
+
+// Renders any error diagnostics (`d.has_errors(diag_rows)`) and any `refusal_line` into `err_out`
+// and returns the exit status (`3 > 2 > 1`), or `Option.None` when the command may print its report.
+pub fn render_diags_or_refusal(d: &diag.Diags, diag_rows: &[u32], ft: &diag_out.FileTable, set: &source.SourceSet, json: bool, refusal_line: &[u8], err_out: &mut vec.Vec<u8>) -> Option<i32> {
+    let has_errs = d.has_errors(diag_rows);
+    if has_errs {
+        let shown = diag_out.render(d, diag_rows, ft, set, json);
+        if d.bad.get() {
+            bytes.push_str(err_out, "stage1: internal compiler error: a diagnostic could not be built from its registry template\nnote: this is a bug in Stave (exit status 3), never in your program.\n");
+            return Option.Some(fmt_cmd.EXIT_BUG);
+        }
+        err_out.extend_from_slice(shown.as_slice());
+    }
+    if refusal_line.len() > 0 {
+        err_out.extend_from_slice(refusal_line);
+        return Option.Some(fmt_cmd.EXIT_USAGE);
+    }
+    if has_errs {
+        return Option.Some(fmt_cmd.EXIT_USER);
+    }
+    return Option.None;
+}
+
 pub fn run() -> i32 {
     let n = env.count();
     let mut args = vec.Vec::<string.String>.new();
@@ -470,6 +549,7 @@ pub fn run() -> i32 {
     let sigs_ok = sg.cx.skip == consteval.CV_NONE;
     let mut tc: Option<tc_rows.Typeck> = Option.None;
     let mut typing = vec.Vec::<u64>.new();
+    let mut refusal_line = vec.Vec::<u8>.new();
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, &fl, &md, &nm, order.as_slice());
@@ -483,12 +563,11 @@ pub fn run() -> i32 {
         typing = holds.typing_errors(&c, &ds, &tree);
         let st = stmts.build(&nm, &toks, &cut, &tree);
         let cp = captures.build(&sg, &ds, &set, &toks, &cut, &tree, &c);
-        let bk = bkinds.build(&mut c, &mut sg, &ds, &md, &tree);
-        let cg = callgraph.build(&sg, &ds, &fl, &md, &nm, &toks, &cut, &tree, &c, &bk, sizes.as_slice(), aligns.as_slice(), x86);
-        let _ = recursion.check(&mut d, &cg, &sg, &ds, &md, &nm, &lx, &set, &toks);
+        let mut bk = bkinds.build(&mut c, &mut sg, &ds, &md, &tree);
         let m = mb.build_src(&sg, &ds, &nm, &toks, &cut, &tree, &c, &st, &cp, &bk, x86, &set);
         let msrc = diag_moved.Src.{ m: &m, tc: &c, ds: &ds, nm: &nm, tab: &sg.cx.tab, tree: &tree, t: &toks, lx: &lx, set: &set };
         let _ = diag_moved.moved_diags(&mut d, &msrc);
+        check_recursion_graph(&mut d, &mut sg, &ds, &fl, &md, &nm, &lx, &set, &toks, &cut, &tree, &mut c, &mut bk, sizes.as_slice(), aligns.as_slice(), x86, &mut refusal_line);
         tc = Option.Some(c);
     }
     if !over {
@@ -497,13 +576,13 @@ pub fn run() -> i32 {
     }
     let ft = diag_out.file_table(&fl, root_dir(root.as_str()).as_str());
     let diag_rows = d.order(ft.rank.as_slice());
-    if d.has_errors(diag_rows.as_slice()) {
-        let shown = diag_out.render(&d, diag_rows.as_slice(), &ft, &set, json);
-        if d.bad.get() {
-            return fmt_cmd.internal_error("a diagnostic could not be built from its registry template");
+    let mut err_out = vec.Vec::<u8>.new();
+    match render_diags_or_refusal(&d, diag_rows.as_slice(), &ft, &set, json, refusal_line.as_slice(), &mut err_out) {
+        Option.Some(code) => {
+            let _ = io.write_all(2, err_out.as_slice());
+            return code;
         }
-        let _ = io.write_all(2, shown.as_slice());
-        return fmt_cmd.EXIT_USER;
+        Option.None => {}
     }
     // the checker did not run: refused as `build` refuses it
     if !sigs_ok {
