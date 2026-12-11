@@ -535,3 +535,26 @@ test fn direct_dispatch_and_reaches_requires_parity() {
     debug.assert(has_call_in(sr, "main.call_disp_wrapper(", "main.pick_req(") && has_call_in(sr, "main.call_disp_wrapper(", "runtime.panic.set_user_site("), "dispatch wrapper call emits set_user_site");
     debug.assert(has_call_in(sr, "main.call_disp_static(", "main.fast_clean(") && !has_call_in(sr, "main.call_disp_static(", "main.pick_req(") && !has_call_in(sr, "main.call_disp_static(", "runtime.panic.set_user_site("), "static dispatch to non-requires arm omits set_user_site");
 }
+
+test fn dispatch_group_masks_and_single_source_validation() {
+    // `v4` and `v3` masks in `disp_plan` come from `dispcheck.arms_of` (`sigs.feature_of`).
+    let grp_src = "fn fv4(x: u32) -> u32 needs(v4) { return x + 4; }\nfn fv3(x: u32) -> u32 needs(v3) { return x + 3; }\nfn base(x: u32) -> u32 { return x; }\ndispatch fn pick_grp(x: u32) -> u32 {\n    v4 => fv4,\n    v3 => fv3,\n    _ => base,\n}\ndispatch fn pick_v3(x: u32) -> u32 {\n    v3 => fv3,\n    _ => base,\n}\nfn call_v3(x: u32) -> u32 needs(v3) { return pick_v3(x); }\nfn call_v4(x: u32) -> u32 needs(v4) { return pick_grp(x); }\nfn main() -> i32 { return (pick_grp(1) + call_v3(2) + call_v4(3)) as% i32; }\n";
+    let (okg, partg, whyg, irg) = lower_ir(grp_src, true, 0, &["main"]);
+    let sg = irg.as_slice();
+    debug.assert(okg && !partg && whyg == 0, "group dispatch lowers cleanly");
+    debug.assert(has_in_fn(sg, "main.pick_grp(", "2047") && has_in_fn(sg, "main.pick_grp(", "63"), "pick_grp tests closed v4 (2047) and v3 (63) masks");
+    debug.assert(has_call_in(sg, "main.call_v3(", "main.fv3(") && !has_call_in(sg, "main.call_v3(", "main.pick_v3("), "v3 caller resolves pick_v3 directly to fv3");
+    debug.assert(has_call_in(sg, "main.call_v4(", "main.fv4(") && !has_call_in(sg, "main.call_v4(", "main.pick_grp("), "v4 caller resolves pick_grp directly to fv4");
+
+    // Unknown feature arm and mismatched `from` clause refuse lowering with U_DISPATCH.
+    let (eb, mut lob) = make_env("view struct V { r: &u32 }\nfn ok(v: &mut V from x, x: &u32) { v.r = x; }\nfn bad_from(v: &mut V, x: &u32) {}\nfn fast(x: u32) -> u32 needs(avx2) { return x; }\nfn slow(x: u32) -> u32 { return x; }\ndispatch fn unk_arm(x: u32) -> u32 { nope => fast, _ => slow, }\ndispatch fn bad_pfrom(v: &mut V from x, x: &u32) { avx2 => bad_from, _ => ok, }\nfn main() -> i32 { return 0; }\n", true, 0);
+    let xb = make_in(&eb, true, 0);
+    let mut mb = model.Module.new();
+    let empty = vec.Vec::<u32>.new();
+    let d_unk = find_fn_decl(&eb, "unk_arm");
+    let j_unk = lob.inst_job(d_unk, empty.as_slice(), NONE) as usize;
+    debug.assert(lob.lower_job(&xb, &mut mb, j_unk) && lob.jobs.done.as_slice()[j_unk] == lw_job_st.D_REFUSED && lob.jobs.why.as_slice()[j_unk] == lw.U_DISPATCH, "unknown arm feature refuses U_DISPATCH");
+    let d_pf = find_fn_decl(&eb, "bad_pfrom");
+    let j_pf = lob.inst_job(d_pf, empty.as_slice(), NONE) as usize;
+    debug.assert(lob.lower_job(&xb, &mut mb, j_pf) && lob.jobs.done.as_slice()[j_pf] == lw_job_st.D_REFUSED && lob.jobs.why.as_slice()[j_pf] == lw.U_DISPATCH, "mismatched param from clause refuses U_DISPATCH");
+}
