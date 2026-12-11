@@ -259,8 +259,7 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
                         if let Some(adt) = target_adt
                             && ck.prog.decl(adt).is_some_and(|x| x.kind == DeclKind::Enum)
                             && let Some(vd) = ck.prog.members.get(&(adt, icx.sym(vtok))).copied()
-                            && let Some(vdecl) =
-                                ck.prog.decl(vd).filter(|x| x.kind == DeclKind::Variant)
+                            && let Some(vdecl) = ck.prog.decl(vd).filter(|x| x.kind == DeclKind::Variant)
                         {
                             (adt, vdecl.index as usize, true, Some((generics, target)))
                         } else {
@@ -339,8 +338,7 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
                     let through_module = all.len() >= 2
                         && matches!(all[all.len() - 2].res, Res::Decl(m)
                             if ck.prog.decl(m).is_some_and(|m| m.kind == DeclKind::Module));
-                    let path_reported =
-                        through_module && !decl.is_pub() && decl.module != icx.res_module();
+                    let path_reported = through_module && !decl.is_pub() && decl.module != icx.res_module();
                     if !path_reported {
                         let adt_name = ck.prog.decl(adt).map_or(decl.name, |x| x.name);
                         let tn = ck.prog.strings.get(adt_name).to_string();

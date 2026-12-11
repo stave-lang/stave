@@ -2814,7 +2814,7 @@ impl<'a> FnCx<'a> {
         };
         let Some((dp, pm)) = self.peel(place, mode) else { return false };
         match target {
-            crate::patterns::PatTarget::Variant { index, .. } | crate::patterns::PatTarget::Struct(_) => {
+            crate::patterns::PatTarget::Variant { .. } | crate::patterns::PatTarget::Struct(_) => {
                 let is_variant = matches!(target, crate::patterns::PatTarget::Variant { .. });
                 let vi = match target {
                     crate::patterns::PatTarget::Variant { index, .. } => index,
