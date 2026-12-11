@@ -405,3 +405,22 @@ test fn too_deep_array_argument_element() {
     debug.assert(n == 1, "one E0005 row");
     debug.assert(o.toks.start.as_slice()[lo as usize] as usize == at, "at the element, not the impl");
 }
+
+// Aliases that depend on an alias which only discards a cyclic alias operand resolve regardless
+// of declaration order, and a non-cyclic operand hitting resolve-phase E0101 clears fail_cover.
+test fn discarded_cycle_alias_order_and_unresolved_cover() {
+    let (o, mut sg) = build("type W = Y;\ntype Y = Wrapper<Z>;\ntype Wrapper<T> = u32;\ntype Z = (u8, Z);\nconst K: W = 1;\nfn main() {}\n");
+    let m = o.module("main");
+    let w = o.item(m, "W");
+    let y = o.item(m, "Y");
+    let k = o.item(m, "K");
+    let u32_t = sg.cx.tab.int(false, types.W_32);
+    debug.assert(sg.cx.ty.as_slice()[y as usize] == u32_t, "Y lowers to u32");
+    debug.assert(sg.cx.ty.as_slice()[w as usize] == u32_t, "W lowers to u32 even when ordered before Y");
+    debug.assert(sg.cx.ty.as_slice()[k as usize] == u32_t, "K sees W as u32");
+    debug.assert(sg.cx.consts.state.as_slice()[k as usize] == consteval.CV_OK, "K evaluates cleanly");
+    debug.assert(sg.cx.fail_cover.as_slice()[w as usize] == NONE && sg.cx.fail_cover.as_slice()[y as usize] == NONE, "non-cyclic aliases have no fail_cover");
+    let (o2, sg2) = build("type A = (Missing, Z);\ntype Z = (u8, Z);\nfn main() {}\n");
+    let a = o2.item(o2.module("main"), "A");
+    debug.assert(sg2.cx.fail_cover.as_slice()[a as usize] == NONE, "resolve-phase E0101 clears fail_cover");
+}
