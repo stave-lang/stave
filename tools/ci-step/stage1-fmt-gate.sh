@@ -28,6 +28,7 @@ DIRS="std runtime stage1 tests bench"
 export STAVE_STD_DIR="$ROOT"
 
 mkdir -p "$OUT"
+golden_measure_setup "$OUT/golden-measure.log"
 if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
   if [ ! -x "$STAVE_STAGE1_BIN" ]; then
     echo "stage1-fmt-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
@@ -125,6 +126,7 @@ if [ -s "$OUT/again.1.out" ]; then
   head -20 "$OUT/again.1.out"
   fail=1
 fi
+golden_measure_summary "${GOLDEN_MEASURE_LOG:-}" fmt || fail=1
 
 if [ "$fail" != 0 ]; then
   echo "stage1-fmt-gate: FAILED" >&2

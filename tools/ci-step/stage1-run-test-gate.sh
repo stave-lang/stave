@@ -85,6 +85,9 @@ else
     exit 1
   }
 fi
+if [ "$MODE" = gate ]; then
+  golden_measure_setup "$OUT/golden-measure.log"
+fi
 
 # Packages with every kind of `test fn` result.
 pkg() {
@@ -494,6 +497,7 @@ done
 if [ "$STAVE_GOLDEN" != off ]; then
   golden_text run-test cases.txt "$OUT/cases.txt" || fail=1
 fi
+golden_measure_summary "${GOLDEN_MEASURE_LOG:-}" run-test || fail=1
 
 if [ "$fail" != 0 ]; then
   echo "stage1-run-test-gate: FAILED" >&2

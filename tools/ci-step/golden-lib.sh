@@ -1,7 +1,9 @@
 # Shared golden helper library for CI gate scripts (POSIX /bin/sh, sourced).
 # Callers set ROOT before invoking golden_text or golden_manifest_finish.
 # Mode is controlled by STAVE_GOLDEN=off|write|check|measure (default: off).
-# Optional GOLDEN_MEASURE_LOG redirects measure output from stdout to a file.
+# Optional GOLDEN_MEASURE_LOG redirects measure output from stdout to a file;
+# golden_measure_setup sets a default log when unset, and golden_measure_summary
+# prints per-gate and per-kind byte totals.
 
 STAVE_GOLDEN="${STAVE_GOLDEN:-off}"
 
@@ -193,6 +195,8 @@ golden_manifest_finish() {
       rm -f "$_golden_sorted"
       ;;
     measure)
+      mkdir -p "$(dirname "$_golden_path")"
+      cp "$_golden_sorted" "$_golden_path"
       _golden_mbytes=$(wc -c < "$_golden_sorted")
       _golden_mbytes=$((_golden_mbytes))
       _golden_stats=$(LC_ALL=C awk '{ sum += $3; cnt++ } END { printf "%d %d\n", sum + 0, cnt + 0 }' "$_golden_sorted")
@@ -243,4 +247,165 @@ golden_check_trailer() {
     return 1
   fi
   return 0
+}
+
+# golden_measure_setup DEFAULT_LOG: initializes GOLDEN_MEASURE_LOG in measure mode.
+# Preserves an externally set GOLDEN_MEASURE_LOG so multiple gates can append to one log.
+golden_measure_setup() {
+  golden_mode_check
+  if [ "${STAVE_GOLDEN:-off}" != measure ]; then
+    return 0
+  fi
+  _golden_def_log="${1:-}"
+  if [ -z "${GOLDEN_MEASURE_LOG:-}" ]; then
+    if [ -z "$_golden_def_log" ]; then
+      printf 'golden_measure_setup: DEFAULT_LOG is required when GOLDEN_MEASURE_LOG is unset\n' >&2
+      return 1
+    fi
+    GOLDEN_MEASURE_LOG="$_golden_def_log"
+    export GOLDEN_MEASURE_LOG
+    mkdir -p "$(dirname "$GOLDEN_MEASURE_LOG")"
+    : > "$GOLDEN_MEASURE_LOG"
+  else
+    mkdir -p "$(dirname "$GOLDEN_MEASURE_LOG")"
+  fi
+}
+
+# golden_measure_summary [LOG_FILE] [GATE]: prints per-gate and per-kind byte totals in measure mode.
+golden_measure_summary() {
+  golden_mode_check
+  if [ "${STAVE_GOLDEN:-off}" != measure ]; then
+    return 0
+  fi
+  _golden_log="${1:-${GOLDEN_MEASURE_LOG:-}}"
+  _golden_filter_gate="${2:-}"
+  if [ -z "$_golden_log" ] || [ ! -f "$_golden_log" ]; then
+    printf 'golden_measure_summary: measure log not found: %s\n' "$_golden_log" >&2
+    return 1
+  fi
+  GOLDEN_SUMMARY_GATE="$_golden_filter_gate" LC_ALL=C awk '
+    function sort_arr(arr, n,    i, j, tmp) {
+      for (i = 2; i <= n; i++) {
+        tmp = arr[i]
+        j = i - 1
+        while (j >= 1 && arr[j] > tmp) {
+          arr[j + 1] = arr[j]
+          j--
+        }
+        arr[j + 1] = tmp
+      }
+    }
+    BEGIN {
+      filter_gate = ENVIRON["GOLDEN_SUMMARY_GATE"]
+    }
+    NF >= 2 {
+      b = $1 + 0
+      slash = index($2, "/")
+      if (slash == 0) next
+      gate = substr($2, 1, slash - 1)
+      rel = substr($2, slash + 1)
+      if (filter_gate != "" && gate != filter_gate) next
+
+      sub_slash = index(rel, "/")
+      if (sub_slash > 0) {
+        top = substr(rel, 1, sub_slash - 1)
+        base = rel
+        sub(/^.*\//, "", base)
+        if (match(base, /\.[^.]+$/)) {
+          kind = top "/*" substr(base, RSTART, RLENGTH)
+        } else {
+          kind = top "/*"
+        }
+      } else {
+        kind = rel
+      }
+
+      pbytes = 0
+      mcnt = 0
+      is_manifest = 0
+      for (i = 3; i <= NF; i++) {
+        if (substr($i, 1, 8) == "payload=") {
+          pbytes = substr($i, 9) + 0
+          is_manifest = 1
+        } else if (substr($i, 1, 8) == "entries=") {
+          mcnt = substr($i, 9) + 0
+          is_manifest = 1
+        }
+      }
+
+      if (!(gate in seen_gate)) {
+        seen_gate[gate] = 1
+        gates[++n_gates] = gate
+      }
+      gk = gate SUBSEP kind
+      if (!(gk in seen_gk)) {
+        seen_gk[gk] = 1
+        gate_kind_cnt[gate]++
+        gate_kinds[gate, gate_kind_cnt[gate]] = kind
+      }
+
+      gk_files[gk]++
+      gk_bytes[gk] += b
+      gk_payload[gk] += pbytes
+      gk_entries[gk] += mcnt
+      gk_manifests[gk] += is_manifest
+
+      g_files[gate]++
+      g_bytes[gate] += b
+      g_payload[gate] += pbytes
+      g_entries[gate] += mcnt
+      g_manifests[gate] += is_manifest
+
+      all_files++
+      all_bytes += b
+      all_payload += pbytes
+      all_entries += mcnt
+      all_manifests += is_manifest
+    }
+    END {
+      if (n_gates == 0) {
+        if (filter_gate != "") {
+          printf "golden-measure: gate=%s (0 artifacts, 0 bytes)\n", filter_gate
+        } else {
+          print "golden-measure: (0 artifacts, 0 bytes)"
+        }
+        exit 0
+      }
+      sort_arr(gates, n_gates)
+      for (gi = 1; gi <= n_gates; gi++) {
+        g = gates[gi]
+        printf "golden-measure: gate=%s\n", g
+        nk = gate_kind_cnt[g]
+        for (ki = 1; ki <= nk; ki++) tmp_k[ki] = gate_kinds[g, ki]
+        sort_arr(tmp_k, nk)
+        for (ki = 1; ki <= nk; ki++) {
+          k = tmp_k[ki]
+          gk = g SUBSEP k
+          if (gk_manifests[gk] > 0) {
+            printf "  %s/%s: %d manifest(s), %d bytes (payload=%d bytes, entries=%d)\n",
+              g, k, gk_files[gk], gk_bytes[gk], gk_payload[gk], gk_entries[gk]
+          } else {
+            printf "  %s/%s: %d file(s), %d bytes\n",
+              g, k, gk_files[gk], gk_bytes[gk]
+          }
+        }
+        if (g_manifests[g] > 0) {
+          printf "  total %s: %d artifact(s), %d bytes (manifest_payload=%d bytes, entries=%d)\n",
+            g, g_files[g], g_bytes[g], g_payload[g], g_entries[g]
+        } else {
+          printf "  total %s: %d artifact(s), %d bytes\n",
+            g, g_files[g], g_bytes[g]
+        }
+      }
+      if (n_gates > 1) {
+        if (all_manifests > 0) {
+          printf "golden-measure: total all: %d artifact(s), %d bytes (manifest_payload=%d bytes, entries=%d)\n",
+            all_files, all_bytes, all_payload, all_entries
+        } else {
+          printf "golden-measure: total all: %d artifact(s), %d bytes\n",
+            all_files, all_bytes
+        }
+      }
+    }
+  ' "$_golden_log"
 }
