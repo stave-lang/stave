@@ -2748,7 +2748,7 @@ impl<'a, 'b> Builder<'a, 'b> {
                     &icx,
                     self.tys.sigs,
                     |t| match self.tys.kind(t) {
-                        TypeKind::Adt { def, .. } => Some(*def),
+                        TypeKind::Adt { def, .. } => Some(def),
                         _ => None,
                     },
                     q,
@@ -2922,7 +2922,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             &icx,
             self.tys.sigs,
             |t| match self.tys.kind(t) {
-                TypeKind::Adt { def, .. } => Some(*def),
+                TypeKind::Adt { def, .. } => Some(def),
                 _ => None,
             },
             p,

@@ -2304,16 +2304,17 @@ impl<'a> Ck<'a> {
         }
         if let TypeKind::Adt { def, args } = self.tys.kind(base).clone()
             && self.prog.decl(def).is_some_and(|d| d.kind == DeclKind::Enum)
-            && let Some((vd, vi)) = self.prog.members.get(&(def, name)).copied().and_then(|d| {
-                self.prog.decl(d).filter(|x| x.kind == DeclKind::Variant).map(|x| (d, x.index))
-            })
+            && let Some((vd, vi)) = self
+                .prog
+                .member(def, name)
+                .and_then(|d| self.prog.decl(d).filter(|x| x.kind == DeclKind::Variant).map(|x| (d, x.index)))
         {
             if let Some(g) = targs {
                 let nm = text.to_string();
                 self.no_generic_args(&nm, g);
                 return St::Err;
             }
-            return St::Variant { decl: vd, adt: def, index: vi, args: Some(args) };
+            return St::Variant { decl: vd, adt: def, index: vi, args: Some(args.to_vec()) };
         }
         let genv = self.genv();
         // trait `Self` in a trait body: methods of the trait itself

@@ -1318,7 +1318,7 @@ impl<'e, 'a, E: CEnv> Ev<'e, 'a, E> {
         if !adt.is_enum {
             return None;
         }
-        let vd = self.env.prog().members.get(&(adt_decl, vname)).copied()?;
+        let vd = self.env.prog().member(adt_decl, vname)?;
         self.env.prog().decl(vd).is_some_and(|x| x.kind == DeclKind::Variant).then_some(vd)
     }
 

@@ -73,7 +73,7 @@ pub fn pat_target(
                 if !icx.prog.decl(adt).is_some_and(|x| x.kind == DeclKind::Enum) {
                     return None;
                 }
-                let vd = icx.prog.members.get(&(adt, icx.sym(step))).copied()?;
+                let vd = icx.prog.member(adt, icx.sym(step))?;
                 let vdecl = icx.prog.decl(vd).filter(|x| x.kind == DeclKind::Variant)?;
                 Some(PatTarget::Variant { decl: vd, adt, index: vdecl.index })
             } else if u.token == e && sigs.adt(adt).is_some_and(|x| !x.is_enum) {
@@ -246,7 +246,7 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
                     if ck.tys.has_error(target) {
                         return sub_err(ck, &kids);
                     }
-                    let step = pat_step_is_type_rel(icx, p, u.token, e);
+                    let step = pat_step_is_type_rel(&icx, p, u.token, e);
                     if step.is_none() && u.token != e {
                         not_value_pat(ck, p);
                         return sub_err(ck, &kids);
@@ -258,7 +258,7 @@ fn pattern_inner(ck: &mut Ck<'_>, p: u32, t: TypeId, mode: Mode) -> Pat {
                     if let Some(vtok) = step {
                         if let Some(adt) = target_adt
                             && ck.prog.decl(adt).is_some_and(|x| x.kind == DeclKind::Enum)
-                            && let Some(vd) = ck.prog.members.get(&(adt, icx.sym(vtok))).copied()
+                            && let Some(vd) = ck.prog.member(adt, icx.sym(vtok))
                             && let Some(vdecl) = ck.prog.decl(vd).filter(|x| x.kind == DeclKind::Variant)
                         {
                             (adt, vdecl.index as usize, true, Some((generics, target)))

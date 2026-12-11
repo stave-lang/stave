@@ -3696,7 +3696,6 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 if u != NONE {
                     alias_var = NONE;
                     alias_d = NONE;
-                    targs = NONE;
                     path_u = u;
                     p = p + 2;
                     if p < end && tk(t, p) == terminals.T_COLON_COLON {
@@ -3716,7 +3715,8 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 if alias_var == NONE && path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_DECL {
                     let ad = cx.uses.target.as_slice()[path_u as usize];
                     if ds.kind.as_slice()[ad as usize] == decls.DK_TYPE_ALIAS && !(p + 2 < end && tk(t, p + 2) == terminals.T_COLON_COLON) {
-                        let vd = alias_enum_variant(cx, tree, t, nm, set, cut, ds, ce, it, cx.sc, ad, name_of(nm, seg), targs);
+                        let sc = cx.sc;
+                        let vd = alias_enum_variant(cx, tree, t, nm, set, cut, ds, ce, it, sc, ad, name_of(nm, seg), targs);
                         if vd != NONE {
                             alias_var = vd;
                             alias_d = ad;

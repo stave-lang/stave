@@ -8,14 +8,12 @@
 use stave_ir::{Block, FuncBuilder, Op, Operand, Value, VecOp};
 use stave_syntax::{NodeKind, Term};
 
-use crate::decls::DeclKind;
 use crate::drops::{Made, Mode, Owner, Point, Shape, Step, Sub};
 use crate::loops::ForKind;
 use crate::lower_fn::{
     Base, E, Env, FnCx, FnOut, FnState, Home, Init, LocalInfo, LoopCx, LoopKind, Place, Proj, Ty, WriteBack,
 };
 use crate::mono::{InstKey, Req, Resolved};
-use crate::resolve::Res;
 use crate::typeck::{Coercion, Target};
 use crate::types::{GArg, Interner, TypeId, TypeKind};
 

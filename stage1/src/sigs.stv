@@ -472,11 +472,13 @@ pub struct Sites {
     pub a_lo: vec.Vec<u32>,
     pub args: vec.Vec<u32>,
     pub defer: vec.Vec<bool>,
+    pub pass: vec.Vec<u32>,
+    pub cur_pass: u32,
 }
 
 impl Sites {
     pub fn new() -> Sites {
-        return Sites.{ it: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), of_alias: vec.Vec::<bool>.new(), owner: vec.Vec::<u32>.new(), alias: vec.Vec::<bool>.new(), a_lo: vec.Vec::<u32>.new(), args: vec.Vec::<u32>.new(), defer: vec.Vec::<bool>.new() };
+        return Sites.{ it: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), decl: vec.Vec::<u32>.new(), of_alias: vec.Vec::<bool>.new(), owner: vec.Vec::<u32>.new(), alias: vec.Vec::<bool>.new(), a_lo: vec.Vec::<u32>.new(), args: vec.Vec::<u32>.new(), defer: vec.Vec::<bool>.new(), pass: vec.Vec::<u32>.new(), cur_pass: 0 };
     }
 
     pub fn len(&self) -> usize {
@@ -494,6 +496,7 @@ impl Sites {
         self.a_lo.push(self.args.len() as% u32);
         self.args.extend_from_slice(args);
         self.defer.push(false);
+        self.pass.push(self.cur_pass);
     }
 
     // Site k's root left to the step after it (`on`) or checked at the site.

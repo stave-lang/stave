@@ -2064,7 +2064,7 @@ impl tc_rows.Typeck {
     }
 
     // Type p with the call's bindings for its params (unbound ones stay params).
-    fn subst_binds(&mut self, sg: &mut sigs.Sigs, p: u32, b: usize, n: usize) -> u32 {
+    pub fn subst_binds(&mut self, sg: &mut sigs.Sigs, p: u32, b: usize, n: usize) -> u32 {
         self.args.clear();
         for i in 0..n {
             let v = self.binds.as_slice()[b + i];
@@ -2136,7 +2136,7 @@ impl tc_rows.Typeck {
 
     // stage0's `match_ty`: matches pattern type p against t, binding the call's params; on a
     // mismatch the bindings made here are undone.
-    fn match_ty(&mut self, tab: &types.Table, p: u32, t: u32, b: usize, n: usize) -> bool {
+    pub fn match_ty(&mut self, tab: &types.Table, p: u32, t: u32, b: usize, n: usize) -> bool {
         self.mt_p.clear();
         self.mt_x.clear();
         self.mt_new.clear();

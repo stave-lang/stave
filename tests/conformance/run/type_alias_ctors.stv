@@ -82,7 +82,7 @@ const C_NODE1: Node = NodeAlias.Leaf(11);
 const C_NODE2: Node = NodeAlias.Pair.{ left: 3, right: 7 };
 const C_RES: Outcome<i32, Err> = Res::<i32>.Ok(42);
 
-fn eval_tree(nodes: &[TreeNode], idx: usize) -> i32 {
+rec fn eval_tree(nodes: &[TreeNode], idx: usize) -> i32 {
     return match &nodes[idx] {
         TreeAlias.Lit(v) => *v,
         TreeAlias.Add.{ lhs, rhs } => eval_tree(nodes, *lhs) + eval_tree(nodes, *rhs),

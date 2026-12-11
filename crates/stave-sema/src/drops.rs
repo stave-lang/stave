@@ -43,11 +43,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use stave_syntax::{NodeKind, Term};
 
 use crate::Program;
-use crate::decls::DeclKind;
 use crate::ids::DeclId;
 use crate::itemcx::ItemCx;
 use crate::mono::InstKey;
-use crate::resolve::Res;
 use crate::sigs::Sigs;
 use crate::traits::World;
 use crate::types::{ConstArg, Interner, TypeId, TypeKind};
@@ -720,7 +718,7 @@ pub fn pat_shape<'a, C: PatCx<'a> + ?Sized>(cx: &mut C, p: u32, t: TypeId, mode:
         return Shape::Name(p);
     }
     let Some(target) = crate::patterns::pat_target(
-        icx,
+        &icx,
         cx.sigs(),
         |t| match cx.kind(t) {
             TypeKind::Adt { def, .. } => Some(def),
