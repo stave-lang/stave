@@ -6,6 +6,7 @@
 // hidden names excluded; the files of a nested package (a subdirectory with its own
 // `stave.toml`) count only for located `ERROR` and `WARNING` annotations.
 import conf_annot;
+import diag_reg;
 import files;
 import fmt_cmd;
 import harness;
@@ -23,13 +24,26 @@ const MAX_DIR_DEPTH: usize = 64;
 
 pub struct Case {
     pub path: string.String,
+    // raw OS bytes of the path (empty when constructed in unit tests from UTF-8 `path`)
+    pub raw_path: vec.Vec<u8>,
     pub name: string.String,
     pub package: bool,
-    // false: the path is not UTF-8, so stage1 cannot open it (`path` is empty, `name` lossy)
+    // true when the path is valid UTF-8 and can be passed via argv
     pub utf8: bool,
 }
 
 impl Case {
+    // Raw OS path bytes of this case.
+    pub fn raw(&self) -> &[u8] from self {
+        return if self.raw_path.len() > 0 then self.raw_path.as_slice() else self.path.as_bytes();
+    }
+
+    // Raw OS bytes of the base directory (the package directory, or the directory holding the file).
+    pub fn base_dir_bytes(&self) -> vec.Vec<u8> {
+        let r = self.raw();
+        return if self.package then diag_reg.column(r) else paths.parent_bytes(r);
+    }
+
     // The directory diagnostic paths and `STDOUT` paths are relative to, and the test's run
     // directory: the package directory, or the directory holding the file.
     pub fn base_dir(&self) -> string.String {
@@ -44,6 +58,7 @@ impl Case {
 pub struct Spec {
     pub expected: harness.Observed,
     pub stdout: Option<string.String>,
+    pub stdout_raw: vec.Vec<u8>,
     pub stdout_key: string.String,
     pub stderr_contains: vec.Vec<string.String>,
     pub exit: Option<u8>,
@@ -57,7 +72,7 @@ pub struct Spec {
 
 impl Spec {
     pub fn new() -> Spec {
-        return Spec.{ expected: harness.Observed.new(), stdout: Option.None, stdout_key: string.String.new(), stderr_contains: vec.Vec::<string.String>.new(), exit: Option.None, targets: vec.Vec::<string.String>.new(), args: vec.Vec::<string.String>.new(), check_only: false, parse_only: false, resource_limit: false, interp_report: Option.None };
+        return Spec.{ expected: harness.Observed.new(), stdout: Option.None, stdout_raw: vec.Vec::<u8>.new(), stdout_key: string.String.new(), stderr_contains: vec.Vec::<string.String>.new(), exit: Option.None, targets: vec.Vec::<string.String>.new(), args: vec.Vec::<string.String>.new(), check_only: false, parse_only: false, resource_limit: false, interp_report: Option.None };
     }
 
     // At least one `ERROR` annotation.
@@ -74,24 +89,28 @@ impl Spec {
     }
 }
 
-fn name_of(p: &str) -> string.String {
-    return match paths.file_name(p) {
-        Option.Some(s) => s,
+fn name_of_bytes(p: &[u8]) -> string.String {
+    return match paths.file_name_bytes(p) {
+        Option.Some(s) => text.lossy_str(s.as_slice()),
         Option.None => string.String.new(),
     };
 }
 
-// The entries of a directory in name (byte) order: names, and whether each is a directory or a
-// file (symlinks followed: `walk` drops links itself).
+// The entries of a directory in lossy-UTF-8 name order: raw names, and whether each is a
+// directory or a file (symlinks followed: `walk` checks `lkind_bytes` itself).
 struct Entries {
     names: ragged.Ragged<u8>,
     dir: vec.Vec<bool>,
     file: vec.Vec<bool>,
 }
 
-fn sorted_entries(dir: &str) -> Result<Entries, io.Error> {
-    let es = io.read_dir(dir)?;
-    let order = text.sorted(es.len(), fn(a: u32, b: u32) -> bool { return text.cmp(es.as_slice()[a as usize].name.as_slice(), es.as_slice()[b as usize].name.as_slice()) < 0; });
+fn sorted_entries_bytes(dir: &[u8]) -> Result<Entries, io.Error> {
+    let es = io.read_dir_bytes(dir)?;
+    let mut lossy_names = ragged.Ragged::<u8>.new();
+    for k in 0..es.len() {
+        lossy_names.push_row(text.lossy(es.as_slice()[k].name.as_slice()).as_slice());
+    }
+    let order = text.sorted(es.len(), fn(a: u32, b: u32) -> bool { return text.cmp(lossy_names.row(a as usize), lossy_names.row(b as usize)) < 0; });
     let mut out = Entries.{ names: ragged.Ragged::<u8>.new(), dir: vec.Vec::<bool>.new(), file: vec.Vec::<bool>.new() };
     for k in 0..order.len() {
         let e = &es.as_slice()[order.as_slice()[k] as usize];
@@ -105,43 +124,31 @@ fn sorted_entries(dir: &str) -> Result<Entries, io.Error> {
 // Every test under root, in name order. A `.stv` file or a package directory as root is the one
 // test, named by its last path component.
 pub fn discover(root: &str) -> Result<vec.Vec<Case>, io.Error> {
-    let k = io.kind(root)?;
+    let rb = mem.str_bytes(root);
+    let k = io.kind_bytes(rb)?;
     let mut out = vec.Vec::<Case>.new();
-    let m = paths.join(root, "stave.toml");
-    if k.is_file() || files.is_file(m.as_str()) {
-        out.push(Case.{ path: string.String.from_str(root), name: name_of(root), package: !k.is_file(), utf8: true });
+    let m = paths.join_bytes(rb, mem.str_bytes("stave.toml"));
+    if k.is_file() || files.is_file_bytes(m.as_slice()) {
+        out.push(Case.{ path: string.String.from_str(root), raw_path: diag_reg.column(rb), name: name_of_bytes(rb), package: !k.is_file(), utf8: true });
         return Result.Ok(out);
     }
-    walk(root, &mut out)?;
+    walk(rb, &mut out)?;
     let order = text.sorted(out.len(), fn(a: u32, b: u32) -> bool { return text.cmp(out.as_slice()[a as usize].name.as_bytes(), out.as_slice()[b as usize].name.as_bytes()) < 0; });
     let mut sorted = vec.Vec::<Case>.with_capacity(out.len());
     for i in 0..order.len() {
         let c = &out.as_slice()[order.as_slice()[i] as usize];
-        sorted.push(Case.{ path: text.string_of(c.path.as_bytes()), name: text.string_of(c.name.as_bytes()), package: c.package, utf8: c.utf8 });
+        sorted.push(Case.{ path: text.string_of(c.path.as_bytes()), raw_path: diag_reg.column(c.raw_path.as_slice()), name: text.string_of(c.name.as_bytes()), package: c.package, utf8: c.utf8 });
     }
     return Result.Ok(sorted);
 }
 
 fn is_utf8(b: &[u8]) -> bool {
-    let mut v = vec.Vec::<u8>.with_capacity(b.len());
-    v.extend_from_slice(b);
-    return string.String.from_utf8(v).is_ok();
+    return string.valid_utf8(b);
 }
 
-fn is_link(path: &str) -> bool {
-    return match io.read_link(path) {
-        Result.Ok(t) => t.is_some(),
-        // only a link has a target that is not UTF-8
-        Result.Err(e) => match e {
-            io.Error.InvalidData => true,
-            _ => false,
-        },
-    };
-}
-
-// A directory being walked: its entries and the next one to visit.
+// A directory being walked: its raw path bytes, relative lossy name, entries, and next index.
 struct Frame {
-    dir: string.String,
+    dir: vec.Vec<u8>,
     rel: string.String,
     es: Entries,
     k: usize,
@@ -150,21 +157,21 @@ struct Frame {
 }
 
 // Every test below root, depth first in name order (an explicit stack).
-fn walk(root: &str, out: &mut vec.Vec<Case>) -> Result<(), io.Error> {
+fn walk(root: &[u8], out: &mut vec.Vec<Case>) -> Result<(), io.Error> {
     let mut stack = vec.Vec::<Frame>.new();
-    let es = sorted_entries(root)?;
-    stack.push(Frame.{ dir: string.String.from_str(root), rel: string.String.new(), es: es, k: 0, depth: 0, nested: false });
+    let es = sorted_entries_bytes(root)?;
+    stack.push(Frame.{ dir: diag_reg.column(root), rel: string.String.new(), es: es, k: 0, depth: 0, nested: false });
     while stack.len() > 0 {
         let top = stack.len() - 1;
         if stack.as_slice()[top].k >= stack.as_slice()[top].es.names.rows() {
             stack.truncate(top);
             continue;
         }
-        let next = walk_entry(&mut stack.as_mut_slice()[top], out);
+        let next = walk_entry(&mut stack.as_mut_slice()[top], out)?;
         match next {
             Option.Some(sub) => {
                 let (p, r) = sub;
-                let es = sorted_entries(p.as_str())?;
+                let es = sorted_entries_bytes(p.as_slice())?;
                 stack.push(Frame.{ dir: p, rel: r, es: es, k: 0, depth: 0, nested: false });
             }
             Option.None => {}
@@ -173,60 +180,56 @@ fn walk(root: &str, out: &mut vec.Vec<Case>) -> Result<(), io.Error> {
     return Result.Ok(());
 }
 
-// Visits f's next entry, pushing its test to out; the directory to walk next `(path, rel)`, if
-// it is one that is no package.
-fn walk_entry(f: &mut Frame, out: &mut vec.Vec<Case>) -> Option<(string.String, string.String)> {
+// Visits f's next entry, pushing its test to out; the directory to walk next `(raw_path, rel)`,
+// if it is a non-package directory. Symlinks are skipped before inspection, matching stage0's
+// `DirEntry::file_type()`.
+fn walk_entry(f: &mut Frame, out: &mut vec.Vec<Case>) -> Result<Option<(vec.Vec<u8>, string.String)>, io.Error> {
     let k = f.k;
     f.k = k + 1;
-    let dir = f.dir.as_str();
     let rel = f.rel.as_str();
     let nb = f.es.names.row(k);
-    if nb.len() == 0 || nb[0] == 46 || nb[0] == 95 { return Option.None; }
-    if !is_utf8(nb) {
-        // stage0 runs it under its lossy name; stage1's paths are UTF-8
-        if f.es.dir.as_slice()[k] || (f.es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv"))) {
-            let mut r = text.string_of(text.lossy(nb).as_slice());
-            if mem.str_bytes(rel).len() > 0 { r = paths.join(rel, r.as_str()); }
-            out.push(Case.{ path: string.String.new(), name: r, package: false, utf8: false });
-        }
-        return Option.None;
+    if nb.len() == 0 || nb[0] == 46 || nb[0] == 95 { return Result.Ok(Option.None); }
+    let path_b = paths.join_bytes(f.dir.as_slice(), nb);
+    let kind = io.lkind_bytes(path_b.as_slice())?;
+    let name = text.lossy_str(nb);
+    let r = if mem.str_bytes(rel).len() == 0 then name else paths.join(rel, name.as_str());
+    if kind.is_dir() {
+        let m_b = paths.join_bytes(path_b.as_slice(), mem.str_bytes("stave.toml"));
+        if !files.is_file_bytes(m_b.as_slice()) { return Result.Ok(Option.Some((path_b, r))); }
+        let u = is_utf8(path_b.as_slice());
+        out.push(Case.{ path: text.lossy_str(path_b.as_slice()), raw_path: path_b, name: r, package: true, utf8: u });
+    } else if kind.is_file() && text.ends_with(nb, mem.str_bytes(".stv")) {
+        let u = is_utf8(path_b.as_slice());
+        out.push(Case.{ path: text.lossy_str(path_b.as_slice()), raw_path: path_b, name: r, package: false, utf8: u });
     }
-    let name = text.string_of(nb);
-    let path = paths.join(dir, name.as_str());
-    let r = if mem.str_bytes(rel).len() == 0 then text.string_of(nb) else paths.join(rel, name.as_str());
-    // a symbolic link below the root is no test, as in stage0's walk (a package's own files
-    // are read through links)
-    if is_link(path.as_str()) { return Option.None; }
-    if f.es.dir.as_slice()[k] {
-        let m = paths.join(path.as_str(), "stave.toml");
-        if !files.is_file(m.as_str()) { return Option.Some((path, r)); }
-        out.push(Case.{ path: path, name: r, package: true, utf8: true });
-    } else if f.es.file.as_slice()[k] && text.ends_with(nb, mem.str_bytes(".stv")) {
-        out.push(Case.{ path: path, name: r, package: false, utf8: true });
-    }
-    return Option.None;
+    return Result.Ok(Option.None);
 }
 
-// The files of a package test: key (relative to the package, `/`-separated), whether it is a
-// manifest, whether it belongs to a nested package.
+// The files of a package test: key (relative to the package, `/`-separated), raw path bytes,
+// whether it is a manifest, whether it belongs to a nested package.
 pub struct PackageFiles {
     pub keys: ragged.Ragged<u8>,
+    pub raw_paths: ragged.Ragged<u8>,
     pub manifest: vec.Vec<bool>,
     pub nested: vec.Vec<bool>,
 }
 
-pub fn package_files(dir: &str) -> Result<PackageFiles, io.Error> {
-    let _ = io.read_dir(dir)?;
-    let mut pf = PackageFiles.{ keys: ragged.Ragged::<u8>.new(), manifest: vec.Vec::<bool>.new(), nested: vec.Vec::<bool>.new() };
+pub fn package_files_bytes(dir: &[u8]) -> Result<PackageFiles, io.Error> {
+    let _ = io.read_dir_bytes(dir)?;
+    let mut pf = PackageFiles.{ keys: ragged.Ragged::<u8>.new(), raw_paths: ragged.Ragged::<u8>.new(), manifest: vec.Vec::<bool>.new(), nested: vec.Vec::<bool>.new() };
     tree(dir, &mut pf);
     return Result.Ok(pf);
 }
 
+pub fn package_files(dir: &str) -> Result<PackageFiles, io.Error> {
+    return package_files_bytes(mem.str_bytes(dir));
+}
+
 // The files below root, depth first in name order (an explicit stack). Hidden names are
 // skipped: the files below them are excluded.
-fn tree(root: &str, pf: &mut PackageFiles) {
+fn tree(root: &[u8], pf: &mut PackageFiles) {
     let mut stack = vec.Vec::<Frame>.new();
-    push_tree(&mut stack, string.String.from_str(root), string.String.new(), 0, false);
+    push_tree(&mut stack, diag_reg.column(root), string.String.new(), 0, false);
     while stack.len() > 0 {
         let top = stack.len() - 1;
         if stack.as_slice()[top].k >= stack.as_slice()[top].es.names.rows() {
@@ -246,32 +249,33 @@ fn tree(root: &str, pf: &mut PackageFiles) {
 }
 
 // Pushes the frame of dir, unless it lies too deep or cannot be listed.
-fn push_tree(stack: &mut vec.Vec<Frame>, dir: string.String, rel: string.String, depth: usize, nested: bool) {
+fn push_tree(stack: &mut vec.Vec<Frame>, dir: vec.Vec<u8>, rel: string.String, depth: usize, nested: bool) {
     if depth > MAX_DIR_DEPTH { return; }
-    match sorted_entries(dir.as_str()) {
+    match sorted_entries_bytes(dir.as_slice()) {
         Result.Ok(es) => { stack.push(Frame.{ dir: dir, rel: rel, es: es, k: 0, depth: depth, nested: nested }); }
         Result.Err(_) => {}
     }
 }
 
-// Visits f's next entry, pushing its file to pf; the directory to list next `(path, rel,
+// Visits f's next entry, pushing its file to pf; the directory to list next `(raw_path, rel,
 // nested)`, if it is one.
-fn tree_entry(f: &mut Frame, pf: &mut PackageFiles) -> Option<(string.String, string.String, bool)> {
+fn tree_entry(f: &mut Frame, pf: &mut PackageFiles) -> Option<(vec.Vec<u8>, string.String, bool)> {
     let k = f.k;
     f.k = k + 1;
     let nb = f.es.names.row(k);
     if nb.len() == 0 || nb[0] == 46 { return Option.None; }
-    let name = text.string_of(nb);
-    let path = paths.join(f.dir.as_str(), name.as_str());
-    let r = if f.rel.len() == 0 then text.string_of(nb) else paths.join(f.rel.as_str(), name.as_str());
+    let name = text.lossy_str(nb);
+    let path_b = paths.join_bytes(f.dir.as_slice(), nb);
+    let r = if f.rel.len() == 0 then name else paths.join(f.rel.as_str(), name.as_str());
     if f.es.dir.as_slice()[k] {
-        let m = paths.join(path.as_str(), "stave.toml");
-        let nested = f.nested || files.is_file(m.as_str());
-        return Option.Some((path, r, nested));
+        let m_b = paths.join_bytes(path_b.as_slice(), mem.str_bytes("stave.toml"));
+        let nested = f.nested || files.is_file_bytes(m_b.as_slice());
+        return Option.Some((path_b, r, nested));
     }
     let manifest = text.eq_str(nb, "stave.toml");
     if (manifest || text.ends_with(nb, mem.str_bytes(".stv"))) && f.es.file.as_slice()[k] {
         pf.keys.push_row(r.as_bytes());
+        pf.raw_paths.push_row(path_b.as_slice());
         pf.manifest.push(manifest);
         pf.nested.push(f.nested);
     }
@@ -316,21 +320,22 @@ pub fn rel_key(p: &str) -> string.String {
     return text.string_of(out.as_slice());
 }
 
-fn read_text(p: &str, errs: &mut vec.Vec<string.String>) -> Option<vec.Vec<u8>> {
-    match io.read_file(p) {
+fn read_text_bytes(p: &[u8], errs: &mut vec.Vec<string.String>) -> Option<vec.Vec<u8>> {
+    match io.read_file_bytes(p) {
         Result.Ok(b) => { return Option.Some(b); }
         Result.Err(e) => {
             let m = fmt_cmd.os_message(e);
-            errs.push(f"{p}: cannot read: {m}");
+            let ps = text.lossy_str(p);
+            errs.push(f"{ps}: cannot read: {m}");
             return Option.None;
         }
     }
 }
 
-// The annotations of one file (path to read, key in the test) into spec; seen: the bit of each
-// non-repeatable directive given so far.
-fn spec_file(path: &str, key: &str, toml: bool, nested: bool, is_root: bool, single: bool, ts: &mut Spec, seen: &mut u32, errs: &mut vec.Vec<string.String>) {
-    let got = read_text(path, errs);
+// The annotations of one file (raw path bytes to read, key in the test) into spec; seen: the bit
+// of each non-repeatable directive given so far.
+fn spec_file(path: &[u8], key: &str, toml: bool, nested: bool, is_root: bool, single: bool, ts: &mut Spec, seen: &mut u32, errs: &mut vec.Vec<string.String>) {
+    let got = read_text_bytes(path, errs);
     if got.is_none() { return; }
     let src = got.unwrap();
     // an empty file cannot hold an annotation: it is a PARSE-ONLY positive
@@ -378,8 +383,10 @@ fn spec_file(path: &str, key: &str, toml: bool, nested: bool, is_root: bool, sin
         }
         let a = text.string_of(arg);
         if w == conf_annot.A_STDOUT {
-            let dir = paths.parent(path);
-            ts.stdout = Option.Some(paths.join(dir.as_str(), a.as_str()));
+            let dir_b = paths.parent_bytes(path);
+            let joined_b = paths.join_bytes(dir_b.as_slice(), a.as_bytes());
+            ts.stdout_raw = diag_reg.column(joined_b.as_slice());
+            ts.stdout = Option.Some(text.lossy_str(joined_b.as_slice()));
             let kd = paths.parent(key);
             let joined = paths.join(kd.as_str(), a.as_str());
             ts.stdout_key = rel_key(joined.as_str());
@@ -415,16 +422,17 @@ fn spec_file(path: &str, key: &str, toml: bool, nested: bool, is_root: bool, sin
 }
 
 // The `expected.stdout` and `expected.exit` files of a package test.
-fn expected_files(base: &str, ts: &mut Spec, errs: &mut vec.Vec<string.String>) {
-    let golden = paths.join(base, "expected.stdout");
-    if files.is_file(golden.as_str()) {
+fn expected_files(base: &[u8], ts: &mut Spec, errs: &mut vec.Vec<string.String>) {
+    let golden_b = paths.join_bytes(base, mem.str_bytes("expected.stdout"));
+    if files.is_file_bytes(golden_b.as_slice()) {
         if ts.stdout.is_some() { errs.push(string.String.from_str("both expected.stdout and a STDOUT annotation")); }
-        ts.stdout = Option.Some(golden);
+        ts.stdout = Option.Some(text.lossy_str(golden_b.as_slice()));
+        ts.stdout_raw = golden_b;
         ts.stdout_key = string.String.from_str("expected.stdout");
     }
-    let exit_file = paths.join(base, "expected.exit");
-    if !files.is_file(exit_file.as_str()) { return; }
-    let got = read_text(exit_file.as_str(), errs);
+    let exit_b = paths.join_bytes(base, mem.str_bytes("expected.exit"));
+    if !files.is_file_bytes(exit_b.as_slice()) { return; }
+    let got = read_text_bytes(exit_b.as_slice(), errs);
     if got.is_none() { return; }
     let raw = text.lossy(got.unwrap().as_slice());
     let (lo, hi) = text.trim_range(raw.as_slice());
@@ -446,28 +454,29 @@ pub fn load_spec(c: &Case) -> Result<Spec, vec.Vec<string.String>> {
     let mut errs = vec.Vec::<string.String>.new();
     let mut ts = Spec.new();
     let mut seen: u32 = 0;
-    let base = c.base_dir();
+    let raw = c.raw();
+    let base_b = c.base_dir_bytes();
     if !c.package {
-        let key = name_of(c.path.as_str());
-        spec_file(c.path.as_str(), key.as_str(), false, false, true, true, &mut ts, &mut seen, &mut errs);
+        let key = name_of_bytes(raw);
+        spec_file(raw, key.as_str(), false, false, true, true, &mut ts, &mut seen, &mut errs);
     } else {
-        match package_files(c.path.as_str()) {
+        match package_files_bytes(raw) {
             Result.Ok(pf) => {
                 for k in 0..pf.keys.rows() {
                     let key = text.string_of(pf.keys.row(k));
-                    let path = paths.join(c.path.as_str(), key.as_str());
+                    let path_b = pf.raw_paths.row(k);
                     let root = text.eq_str(key.as_bytes(), "src/main.stv") || text.eq_str(key.as_bytes(), "src/lib.stv");
-                    spec_file(path.as_str(), key.as_str(), pf.manifest.as_slice()[k], pf.nested.as_slice()[k], root, false, &mut ts, &mut seen, &mut errs);
+                    spec_file(path_b, key.as_str(), pf.manifest.as_slice()[k], pf.nested.as_slice()[k], root, false, &mut ts, &mut seen, &mut errs);
                 }
             }
             Result.Err(e) => {
                 let m = fmt_cmd.os_message(e);
-                let p = c.path.as_str();
+                let p = text.lossy_str(raw);
                 errs.push(f"{p}: cannot list: {m}");
                 return Result.Err(errs);
             }
         }
-        expected_files(base.as_str(), &mut ts, &mut errs);
+        expected_files(base_b.as_slice(), &mut ts, &mut errs);
     }
     let run = ts.is_run();
     if ts.negative() && run { errs.push(string.String.from_str("a negative test (ERROR annotations) cannot have run expectations")); }

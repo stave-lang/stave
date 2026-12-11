@@ -131,12 +131,19 @@ test fn run_image_reports_status_output_cwd_and_limit() {
     args.push(string.String.from_str("spin"));
     let s = process.run_image("child", img.as_slice(), args.as_slice(), "", true, 200).unwrap();
     debug.assert(s.timed_out && s.exit == 137, "killed at the limit: 128 + SIGKILL");
+    let children = io.read_file("/proc/thread-self/children").unwrap();
+    debug.assert(children.len() == 0, "timed-out child is killed and reaped with no zombie or orphan left");
     args.clear();
     args.push(string.String.from_str("cwd"));
     let c = process.run_image("child", img.as_slice(), args.as_slice(), "/", true, 60000).unwrap();
     debug.assert(c.exit == 0 && text.eq_str(c.stdout.as_slice(), "no manifest\n"), "runs in cwd");
+    let none_env = vec.Vec::<string.String>.new();
+    let cb = process.run_image_cwd_bytes("child", img.as_slice(), args.as_slice(), mem.str_bytes("/"), none_env.as_slice(), true, 60000).unwrap();
+    debug.assert(cb.exit == 0 && text.eq_str(cb.stdout.as_slice(), "no manifest\n"), "run_image_cwd_bytes runs in cwd");
     let bad = process.run_image("child", img.as_slice(), args.as_slice(), "/no/such/dir", true, 60000);
     debug.assert(bad.is_err(), "a working directory that does not exist is an error");
+    let bad_raw = process.run_image_cwd_bytes("child", img.as_slice(), args.as_slice(), &[47u8, 110, 111, 255], none_env.as_slice(), true, 60000);
+    debug.assert(bad_raw.is_err(), "a non-UTF-8 missing cwd is an error");
     let nul = process.run_image("ch\0ld", img.as_slice(), args.as_slice(), "", true, 60000);
     debug.assert(nul.is_err(), "a NUL byte in the name is an error");
     let junk: [u8; 4] = [1, 2, 3, 4];
@@ -147,6 +154,25 @@ test fn run_image_reports_status_output_cwd_and_limit() {
     let name = text.string_of(long.as_slice());
     let l = process.run_image(name.as_str(), img.as_slice(), args.as_slice(), "/", true, 60000).unwrap();
     debug.assert(l.exit == 0 && text.eq_str(l.stdout.as_slice(), "no manifest\n"), "a name past the kernel's label limit still runs");
+}
+
+test fn run_built_test_records_run_image_error_without_aborting() {
+    let mut rep = harness.TestFnReport.new();
+    let empty_buf = [0u8; 1];
+    let empty = &empty_buf[0..0];
+    rep.push_simple(mem.str_bytes("main.first_ok"), harness.OUT_PASSED, 0, empty, empty, empty);
+    let junk: [u8; 4] = [1, 2, 3, 4];
+    test_cmd.run_built_test("/", false, "x86_64-linux-v2", 1, mem.str_bytes("main.bad_exec"), &junk, 60000, Option.Some(60), &mut rep);
+    test_cmd.run_built_test("/no/such/stave-test-dir", false, "x86_64-linux-v2", 2, mem.str_bytes("main.bad_cwd"), &junk, 60000, Option.Some(60), &mut rep);
+    rep.push_simple(mem.str_bytes("main.last_ok"), harness.OUT_PASSED, 0, empty, empty, empty);
+    let rendered = rep.render();
+    let rb = rendered.as_bytes();
+    debug.assert(rep.failed() == 2, "two failed");
+    debug.assert(test_kit.has(rb, "ok        test main.first_ok\n"), "prior passing test kept");
+    debug.assert(test_kit.has(rb, "FAILED    test main.bad_exec:"), "exec failure recorded");
+    debug.assert(test_kit.has(rb, "FAILED    test main.bad_cwd:"), "cwd failure recorded");
+    debug.assert(test_kit.has(rb, "ok        test main.last_ok\n"), "subsequent test still runs");
+    debug.assert(test_kit.has(rb, "test fns: 2 passed, 2 failed, 0 not run\n"), "summary printed");
 }
 
 test fn output_tails_decode_invalid_utf8_lossily() {
@@ -275,7 +301,7 @@ test fn wasm32_test_fns_and_conformance_end_to_end_with_node() {
     // Only test conf_run if STAVE_STD_DIR or adjacent library_dir resolves (e.g. via std_dir parent).
     if files.is_file("std/core.stv") || files.is_file("../std/core.stv") {
         let mut crep = conf_run.Report.new();
-        let c = conf_spec.Case.{ path: text.string_of(conf_stv.as_bytes()), name: string.String.from_str("conf_ok.stv"), package: false, utf8: true };
+        let c = conf_spec.Case.{ path: text.string_of(conf_stv.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("conf_ok.stv"), package: false, utf8: true };
         let r_opt = Option.Some(text.string_of(runner_cmd.as_bytes()));
         conf_run.run_here_with_runner(&c, "wasm32", &r_opt, 10000, &mut crep);
         // When run inside `stave test` without STAVE_STD_DIR, library_dir walks ancestors of the memfd exe and may not find std; accept O_PASSED or missing library_dir when old_std is None.

@@ -122,6 +122,11 @@ pub fn utf8_valid_up_to(b: &[u8]) -> (usize, usize) {
     return (n, 0);
 }
 
+// Lossy UTF-8 string of b (invalid sequences become U+FFFD).
+pub fn lossy_str(b: &[u8]) -> string.String {
+    return string_of(lossy(b).as_slice());
+}
+
 // `String::from_utf8_lossy`: every maximal invalid sequence becomes one U+FFFD.
 pub fn lossy(b: &[u8]) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();
