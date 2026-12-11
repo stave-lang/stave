@@ -1,0 +1,68 @@
+// Shared deterministic PRNG and column builders for primitive tests.
+import std.vec;
+
+pub const SIZES: [usize; 14] = [0, 1, 2, 3, 4, 5, 15, 16, 17, 31, 33, 64, 100, 257];
+pub const PAR_SIZES: [usize; 11] = [0, 1, 31, 32, 33, 1024, 2047, 2048, 4096, 4097, 8192];
+
+pub struct Rng {
+    s: u64,
+}
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        return Rng.{ s: seed | 1 };
+    }
+
+    pub fn next(&mut self) -> u64 {
+        let mut x = self.s;
+        x = x ^ (x >> 12);
+        x = x ^ (x << 25);
+        x = x ^ (x >> 27);
+        self.s = x;
+        return x *% 0x2545_f491_4f6c_dd1d;
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        return (self.next() >> 11) % n;
+    }
+}
+
+pub fn keys_u8(r: &mut Rng, n: usize, range: u64) -> vec.Vec<u8> {
+    let mut v = vec.Vec::<u8>.with_capacity(n);
+    for _ in 0..n {
+        v.push(r.below(range) as% u8);
+    }
+    return v;
+}
+
+pub fn keys_u16(r: &mut Rng, n: usize, range: u64) -> vec.Vec<u16> {
+    let mut v = vec.Vec::<u16>.with_capacity(n);
+    for _ in 0..n {
+        v.push(r.below(range) as% u16);
+    }
+    return v;
+}
+
+pub fn keys_u32(r: &mut Rng, n: usize, range: u64) -> vec.Vec<u32> {
+    let mut v = vec.Vec::<u32>.with_capacity(n);
+    for _ in 0..n {
+        v.push(r.below(range) as% u32);
+    }
+    return v;
+}
+
+pub fn keys_u64(r: &mut Rng, n: usize, range: u64) -> vec.Vec<u64> {
+    let mut v = vec.Vec::<u64>.with_capacity(n);
+    for _ in 0..n {
+        v.push(r.below(range));
+    }
+    return v;
+}
+
+pub fn flags_vec(r: &mut Rng, n: usize, one_in: u64) -> vec.Vec<bool> {
+    let mut v = vec.Vec::<bool>.with_capacity(n);
+    for _ in 0..n {
+        v.push(r.below(one_in) == 0);
+    }
+    return v;
+}

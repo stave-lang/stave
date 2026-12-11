@@ -1,0 +1,1712 @@
+// Parallel bottom-up tree-level type checker over flat postorder, depth-annotated expression
+// tables. Uses `prims.seg_scan` / `prims.select` for depth bucketing and `std.thread.par_for`
+// for alternating top-down context propagation and bottom-up type synthesis until convergence,
+// emitting canonically sorted `(file, offset)` type diagnostics (`E0201`, `E0202`, `E0204`).
+import prims.col;
+import prims.perm;
+import prims.search;
+import prims.seg_scan;
+import prims.select;
+import prims.sort;
+import std.atomic;
+import std.debug;
+import std.idx;
+import std.thread;
+import std.vec;
+
+pub const NONE: u32 = idx.NONE;
+pub const ERR: u32 = 0xffff_fffe;
+pub const UNK: u32 = 0xffff_fffd;
+pub const LIT_INT: u32 = 0xffff_fff0;
+pub const LIT_FLOAT: u32 = 0xffff_fff1;
+
+pub const DIAG_MISMATCH: u16 = 201;
+pub const DIAG_LIT_NO_CONTEXT: u16 = 202;
+pub const DIAG_BAD_CAST: u16 = 204;
+
+// Canonical type tags aligned with `ir.types`.
+pub const TK_INT: u8 = 0;
+pub const TK_FLOAT: u8 = 1;
+pub const TK_BOOL: u8 = 2;
+pub const TK_CHAR: u8 = 3;
+pub const TK_STR: u8 = 4;
+pub const TK_REF: u8 = 5;
+pub const TK_PTR: u8 = 6;
+pub const TK_ARRAY: u8 = 7;
+pub const TK_SLICE: u8 = 8;
+pub const TK_TUPLE: u8 = 9;
+pub const TK_ADT: u8 = 10;
+pub const TK_FN: u8 = 11;
+pub const TK_NEVER: u8 = 16;
+pub const TK_RANGE: u8 = 17;
+
+pub const W_8: u32 = 0;
+pub const W_16: u32 = 1;
+pub const W_32: u32 = 2;
+pub const W_64: u32 = 3;
+pub const W_SIZE: u32 = 4;
+
+pub const F_16: u32 = 0;
+pub const F_32: u32 = 1;
+pub const F_64: u32 = 2;
+
+// AST node kinds for flat expression/statement tables.
+pub const NK_INT_LIT: u8 = 0;
+pub const NK_FLOAT_LIT: u8 = 1;
+pub const NK_BOOL_LIT: u8 = 2;
+pub const NK_CHAR_LIT: u8 = 3;
+pub const NK_STR_LIT: u8 = 4;
+pub const NK_UNIT: u8 = 5;
+pub const NK_LOCAL: u8 = 6;
+pub const NK_UNARY: u8 = 7;
+pub const NK_BINARY: u8 = 8;
+pub const NK_CAST: u8 = 9;
+pub const NK_CALL: u8 = 10;
+pub const NK_IF: u8 = 11;
+pub const NK_IF_STMT: u8 = 12;
+pub const NK_MATCH: u8 = 13;
+pub const NK_STRUCT_LIT: u8 = 14;
+pub const NK_FIELD: u8 = 15;
+pub const NK_ARRAY: u8 = 16;
+pub const NK_INDEX: u8 = 17;
+pub const NK_LET: u8 = 18;
+pub const NK_ASSIGN: u8 = 19;
+pub const NK_RETURN: u8 = 20;
+pub const NK_EXPR_STMT: u8 = 21;
+pub const NK_BLOCK: u8 = 22;
+
+// Unary operators (`NK_UNARY`).
+pub const OP_NEG: u8 = 0;
+pub const OP_NOT: u8 = 1;
+pub const OP_BIT_NOT: u8 = 2;
+pub const OP_REF: u8 = 3;
+pub const OP_REF_MUT: u8 = 4;
+pub const OP_DEREF: u8 = 5;
+
+// Binary operators (`NK_BINARY`).
+pub const OP_ADD: u8 = 10;
+pub const OP_SUB: u8 = 11;
+pub const OP_MUL: u8 = 12;
+pub const OP_DIV: u8 = 13;
+pub const OP_REM: u8 = 14;
+pub const OP_WRAP_ADD: u8 = 15;
+pub const OP_WRAP_SUB: u8 = 16;
+pub const OP_WRAP_MUL: u8 = 17;
+pub const OP_SAT_ADD: u8 = 18;
+pub const OP_SAT_SUB: u8 = 19;
+pub const OP_SAT_MUL: u8 = 20;
+pub const OP_BIT_AND: u8 = 21;
+pub const OP_BIT_OR: u8 = 22;
+pub const OP_BIT_XOR: u8 = 23;
+pub const OP_SHL: u8 = 24;
+pub const OP_SHR: u8 = 25;
+pub const OP_WRAP_SHL: u8 = 26;
+pub const OP_CMP_EQ: u8 = 27;
+pub const OP_CMP_NE: u8 = 28;
+pub const OP_CMP_LT: u8 = 29;
+pub const OP_CMP_LE: u8 = 30;
+pub const OP_CMP_GT: u8 = 31;
+pub const OP_CMP_GE: u8 = 32;
+pub const OP_LOG_AND: u8 = 33;
+pub const OP_LOG_OR: u8 = 34;
+
+// Cast modes (`NK_CAST`).
+pub const CAST_AS: u8 = 0;
+pub const CAST_WRAP: u8 = 1;
+pub const CAST_SAT: u8 = 2;
+pub const CAST_FLOAT: u8 = 3;
+
+// Node sub-modes.
+pub const CALL_DIRECT: u8 = 0;
+pub const CALL_FN_VAL: u8 = 1;
+pub const MATCH_VALUE: u8 = 0;
+pub const MATCH_STMT: u8 = 1;
+pub const ARR_LIST: u8 = 0;
+pub const ARR_REPEAT: u8 = 1;
+pub const FIELD_BY_IDX: u8 = 0;
+pub const FIELD_BY_SYM: u8 = 1;
+
+fn hash_type_key(tag: u8, a: u32, b: u32) -> u64 {
+    let x = ((tag as u64) *% 0x9e37_79b9_7f4a_7c15) ^ ((a as u64) *% 0xbf58_476d_1ce4_e5b9) ^ ((b as u64) *% 0x94d0_49bb_1331_11eb);
+    return x ^ (x >> 31);
+}
+
+// Interned type table plus function signatures and struct field tables.
+pub struct TypeTable {
+    pub tag: vec.Vec<u8>,
+    pub a: vec.Vec<u32>,
+    pub b: vec.Vec<u32>,
+    slots: vec.Vec<u32>,
+    hashes: vec.Vec<u64>,
+    pub fn_param_off: vec.Vec<u32>,
+    pub fn_params: vec.Vec<u32>,
+    pub fn_ret: vec.Vec<u32>,
+    pub fn_ty: vec.Vec<u32>,
+    pub st_decl: vec.Vec<u32>,
+    pub st_field_off: vec.Vec<u32>,
+    pub st_field_sym: vec.Vec<u32>,
+    pub st_field_ty: vec.Vec<u32>,
+    pub st_ty: vec.Vec<u32>,
+    pub t_unit: u32,
+    pub t_bool: u32,
+    pub t_char: u32,
+    pub t_str: u32,
+    pub t_never: u32,
+    pub t_i8: u32,
+    pub t_i16: u32,
+    pub t_i32: u32,
+    pub t_i64: u32,
+    pub t_isize: u32,
+    pub t_u8: u32,
+    pub t_u16: u32,
+    pub t_u32: u32,
+    pub t_u64: u32,
+    pub t_usize: u32,
+    pub t_f32: u32,
+    pub t_f64: u32,
+    pub t_ref_str: u32,
+}
+
+impl TypeTable {
+    pub fn new() -> TypeTable {
+        let mut fn_off = vec.Vec::<u32>.new();
+        fn_off.push(0);
+        let mut st_off = vec.Vec::<u32>.new();
+        st_off.push(0);
+        let mut tt = TypeTable.{
+            tag: vec.Vec::<u8>.new(),
+            a: vec.Vec::<u32>.new(),
+            b: vec.Vec::<u32>.new(),
+            slots: col.filled(64, NONE),
+            hashes: vec.Vec::<u64>.new(),
+            fn_param_off: fn_off,
+            fn_params: vec.Vec::<u32>.new(),
+            fn_ret: vec.Vec::<u32>.new(),
+            fn_ty: vec.Vec::<u32>.new(),
+            st_decl: vec.Vec::<u32>.new(),
+            st_field_off: st_off,
+            st_field_sym: vec.Vec::<u32>.new(),
+            st_field_ty: vec.Vec::<u32>.new(),
+            st_ty: vec.Vec::<u32>.new(),
+            t_unit: NONE,
+            t_bool: NONE,
+            t_char: NONE,
+            t_str: NONE,
+            t_never: NONE,
+            t_i8: NONE,
+            t_i16: NONE,
+            t_i32: NONE,
+            t_i64: NONE,
+            t_isize: NONE,
+            t_u8: NONE,
+            t_u16: NONE,
+            t_u32: NONE,
+            t_u64: NONE,
+            t_usize: NONE,
+            t_f32: NONE,
+            t_f64: NONE,
+            t_ref_str: NONE,
+        };
+        tt.t_unit = tt.intern(TK_TUPLE, 0, 0);
+        tt.t_bool = tt.intern(TK_BOOL, 0, 0);
+        tt.t_char = tt.intern(TK_CHAR, 0, 0);
+        tt.t_str = tt.intern(TK_STR, 0, 0);
+        tt.t_never = tt.intern(TK_NEVER, 0, 0);
+        tt.t_i8 = tt.intern(TK_INT, 1, W_8);
+        tt.t_i16 = tt.intern(TK_INT, 1, W_16);
+        tt.t_i32 = tt.intern(TK_INT, 1, W_32);
+        tt.t_i64 = tt.intern(TK_INT, 1, W_64);
+        tt.t_isize = tt.intern(TK_INT, 1, W_SIZE);
+        tt.t_u8 = tt.intern(TK_INT, 0, W_8);
+        tt.t_u16 = tt.intern(TK_INT, 0, W_16);
+        tt.t_u32 = tt.intern(TK_INT, 0, W_32);
+        tt.t_u64 = tt.intern(TK_INT, 0, W_64);
+        tt.t_usize = tt.intern(TK_INT, 0, W_SIZE);
+        tt.t_f32 = tt.intern(TK_FLOAT, F_32, 0);
+        tt.t_f64 = tt.intern(TK_FLOAT, F_64, 0);
+        tt.t_ref_str = tt.intern(TK_REF, 0, tt.t_str);
+        return tt;
+    }
+
+    fn rebuild_slots(&mut self, new_cap: usize) {
+        let mask = new_cap - 1;
+        let mut buf = col.filled(new_cap, NONE);
+        let bw = buf.as_mut_slice();
+        let hs = self.hashes.as_slice();
+        for i in 0..hs.len() {
+            let mut at = (hs[i] as usize) & mask;
+            while bw[at] != NONE {
+                at = (at + 1) & mask;
+            }
+            bw[at] = i as% u32;
+        }
+        self.slots = buf;
+    }
+
+    pub fn find(&self, tag: u8, a: u32, b: u32) -> u32 {
+        let h = hash_type_key(tag, a, b);
+        let mask = self.slots.len() - 1;
+        let sl = self.slots.as_slice();
+        let ts = self.tag.as_slice();
+        let aa = self.a.as_slice();
+        let bb = self.b.as_slice();
+        let hs = self.hashes.as_slice();
+        let mut at = (h as usize) & mask;
+        loop {
+            let s = sl[at];
+            if s == NONE { return NONE; }
+            let si = s as usize;
+            if hs[si] == h && ts[si] == tag && aa[si] == a && bb[si] == b { return s; }
+            at = (at + 1) & mask;
+        }
+    }
+
+    pub fn intern(&mut self, tag: u8, a: u32, b: u32) -> u32 {
+        let existing = self.find(tag, a, b);
+        if existing != NONE { return existing; }
+        let h = hash_type_key(tag, a, b);
+        let id = col.ids(self.tag.len());
+        self.tag.push(tag);
+        self.a.push(a);
+        self.b.push(b);
+        self.hashes.push(h);
+        let mask = self.slots.len() - 1;
+        let mut at = (h as usize) & mask;
+        while self.slots.as_slice()[at] != NONE {
+            at = (at + 1) & mask;
+        }
+        self.slots.as_mut_slice()[at] = id;
+        if self.tag.len() * 2 > self.slots.len() { self.rebuild_slots(self.slots.len() * 2); }
+        return id;
+    }
+
+    fn mk_ind(&mut self, tag: u8, mutable: bool, inner: u32) -> u32 {
+        if inner == ERR { return ERR; }
+        return self.intern(tag, if mutable then 1u32 else 0u32, inner);
+    }
+
+    pub fn mk_ref(&mut self, mutable: bool, inner: u32) -> u32 {
+        return self.mk_ind(TK_REF, mutable, inner);
+    }
+
+    pub fn mk_ptr(&mut self, mutable: bool, inner: u32) -> u32 {
+        return self.mk_ind(TK_PTR, mutable, inner);
+    }
+
+    pub fn mk_array(&mut self, elem: u32, len: u32) -> u32 {
+        if elem == ERR { return ERR; }
+        return self.intern(TK_ARRAY, elem, len);
+    }
+
+    pub fn mk_slice(&mut self, elem: u32) -> u32 {
+        if elem == ERR { return ERR; }
+        return self.intern(TK_SLICE, elem, 0);
+    }
+
+    pub fn add_fn_sig(&mut self, params: &[u32], ret: u32) -> (u32, u32) {
+        let sid = col.ids(self.fn_ret.len());
+        self.fn_params.extend_from_slice(params);
+        self.fn_param_off.push(col.ids(self.fn_params.len()));
+        self.fn_ret.push(ret);
+        let fty = self.intern(TK_FN, sid, 0);
+        self.fn_ty.push(fty);
+        return (sid, fty);
+    }
+
+    pub fn add_struct(&mut self, decl_id: u32, field_syms: &[u32], field_tys: &[u32]) -> (u32, u32) {
+        debug.assert(field_syms.len() == field_tys.len(), "ptypeck: struct field lengths differ");
+        let sid = col.ids(self.st_decl.len());
+        self.st_decl.push(decl_id);
+        self.st_field_sym.extend_from_slice(field_syms);
+        self.st_field_ty.extend_from_slice(field_tys);
+        self.st_field_off.push(col.ids(self.st_field_ty.len()));
+        let sty = self.intern(TK_ADT, decl_id, 0);
+        self.st_ty.push(sty);
+        return (sid, sty);
+    }
+
+    pub fn find_struct_by_decl(&self, decl_id: u32) -> u32 {
+        let ds = self.st_decl.as_slice();
+        for i in 0..ds.len() {
+            if ds[i] == decl_id { return i as% u32; }
+        }
+        return NONE;
+    }
+
+    pub fn tag_of(&self, t: u32) -> u8 {
+        if t == NONE || t == ERR || t == UNK || t == LIT_INT || t == LIT_FLOAT || (t as usize) >= self.tag.len() { return 255u8; }
+        return self.tag.as_slice()[t as usize];
+    }
+
+    pub fn a_of(&self, t: u32) -> u32 {
+        return self.a.as_slice()[t as usize];
+    }
+
+    pub fn b_of(&self, t: u32) -> u32 {
+        return self.b.as_slice()[t as usize];
+    }
+
+    pub fn is_concrete(&self, t: u32) -> bool {
+        return t != NONE && t != ERR && t != UNK && t != LIT_INT && t != LIT_FLOAT && (t as usize) < self.tag.len();
+    }
+
+    pub fn is_int(&self, t: u32) -> bool {
+        return self.tag_of(t) == TK_INT;
+    }
+
+    pub fn is_signed(&self, t: u32) -> bool {
+        return self.is_int(t) && self.a_of(t) != 0;
+    }
+
+    pub fn int_bits(&self, t: u32) -> u32 {
+        if !self.is_int(t) { return 0; }
+        let w = self.b_of(t);
+        return if w >= W_SIZE then 64u32 else (8u32 << w);
+    }
+
+    pub fn is_float(&self, t: u32) -> bool {
+        return self.tag_of(t) == TK_FLOAT;
+    }
+
+    pub fn float_digits(&self, t: u32) -> u32 {
+        let f = self.a_of(t);
+        if f == F_16 { return 11; }
+        if f == F_32 { return 24; }
+        if f == F_64 { return 53; }
+        return 8;
+    }
+
+    pub fn is_numeric(&self, t: u32) -> bool {
+        let k = self.tag_of(t);
+        return k == TK_INT || k == TK_FLOAT;
+    }
+
+    pub fn peel_refs(&self, t: u32) -> u32 {
+        let mut cur = t;
+        for _ in 0usize..16 {
+            if self.tag_of(cur) != TK_REF { break; }
+            cur = self.b_of(cur);
+        }
+        return cur;
+    }
+
+    pub fn cast_ok(&self, op: u8, src: u32, dst: u32) -> bool {
+        let fk = self.tag_of(src);
+        let tk = self.tag_of(dst);
+        if fk == 255 || tk == 255 { return false; }
+        if op == CAST_AS {
+            let ident = src == dst && (fk == TK_INT || fk == TK_FLOAT || fk == TK_BOOL || fk == TK_CHAR || fk == TK_REF || fk == TK_PTR);
+            if ident { return true; }
+            if fk == TK_REF && tk == TK_PTR {
+                return self.b_of(src) == self.b_of(dst) && (self.a_of(src) == 1 || self.a_of(dst) == 0);
+            }
+            if fk == TK_PTR && tk == TK_PTR {
+                return self.b_of(src) == self.b_of(dst);
+            }
+            if fk == TK_INT && tk == TK_INT {
+                let fs = self.is_signed(src);
+                let ts = self.is_signed(dst);
+                let fb = self.int_bits(src);
+                let tb = self.int_bits(dst);
+                return (fs == ts && tb >= fb) || (!fs && ts && tb > fb);
+            }
+            if fk == TK_BOOL && tk == TK_INT { return true; }
+            if fk == TK_CHAR && tk == TK_INT {
+                let w = self.b_of(dst);
+                if self.a_of(dst) == 0 { return w == W_32 || w == W_64 || w == W_SIZE; }
+                return w == W_64 || w == W_SIZE;
+            }
+            if fk == TK_INT && self.a_of(src) == 0 && self.b_of(src) == W_8 && tk == TK_CHAR { return true; }
+            if fk == TK_INT && tk == TK_FLOAT {
+                let fb = self.int_bits(src);
+                let need = if self.is_signed(src) then fb - 1 else fb;
+                return need <= self.float_digits(dst);
+            }
+            if fk == TK_FLOAT && tk == TK_FLOAT {
+                let f = self.a_of(src);
+                let g = self.a_of(dst);
+                return ((f == F_16 || f == 3) && (g == F_32 || g == F_64)) || (f == F_32 && g == F_64);
+            }
+            if (fk == TK_PTR && tk == TK_INT && self.int_bits(dst) == 64) || (fk == TK_INT && self.int_bits(src) == 64 && tk == TK_PTR) { return true; }
+            return false;
+        }
+        if op == CAST_WRAP { return tk == TK_INT && (fk == TK_INT || fk == TK_BOOL || fk == TK_CHAR || fk == TK_PTR); }
+        if op == CAST_SAT { return tk == TK_INT && (fk == TK_INT || fk == TK_FLOAT || fk == TK_CHAR); }
+        if op == CAST_FLOAT { return tk == TK_FLOAT && (fk == TK_INT || fk == TK_FLOAT); }
+        return false;
+    }
+}
+
+// Flat postorder, depth-annotated expression table.
+pub struct ExprAst {
+    pub kind: vec.Vec<u8>,
+    pub op: vec.Vec<u8>,
+    pub extra0: vec.Vec<u32>,
+    pub extra1: vec.Vec<u32>,
+    pub depth: vec.Vec<u32>,
+    pub parent: vec.Vec<u32>,
+    pub file: vec.Vec<u32>,
+    pub off: vec.Vec<u32>,
+    pub kid_off: vec.Vec<u32>,
+    pub kids: vec.Vec<u32>,
+    pub local_init: vec.Vec<u32>,
+}
+
+impl ExprAst {
+    pub fn len(&self) -> usize {
+        return self.kind.len();
+    }
+
+    pub fn node_kids(&self, i: usize) -> &[u32] from self {
+        let ko = self.kid_off.as_slice();
+        return &self.kids.as_slice()[ko[i] as usize..ko[i + 1] as usize];
+    }
+
+    // Derives node depths top-down from `parent` links (postorder guarantees parents follow kids).
+    pub fn annotate_depths(&mut self) {
+        let n = self.kind.len();
+        self.depth.clear();
+        for _ in 0..n {
+            self.depth.push(0);
+        }
+        let ps = self.parent.as_slice();
+        let ds = self.depth.as_mut_slice();
+        let mut i = n;
+        while i > 0 {
+            i = i - 1;
+            let p = ps[i];
+            if p != NONE && (p as usize) < n {
+                ds[i] = ds[p as usize] + 1;
+            }
+        }
+    }
+}
+
+// Builder producing valid postorder, CSR, depth-annotated `ExprAst` tables.
+pub struct ExprBuilder {
+    ast: ExprAst,
+}
+
+impl ExprBuilder {
+    pub fn new() -> ExprBuilder {
+        let mut ko = vec.Vec::<u32>.new();
+        ko.push(0);
+        return ExprBuilder.{
+            ast: ExprAst.{
+                kind: vec.Vec::<u8>.new(),
+                op: vec.Vec::<u8>.new(),
+                extra0: vec.Vec::<u32>.new(),
+                extra1: vec.Vec::<u32>.new(),
+                depth: vec.Vec::<u32>.new(),
+                parent: vec.Vec::<u32>.new(),
+                file: vec.Vec::<u32>.new(),
+                off: vec.Vec::<u32>.new(),
+                kid_off: ko,
+                kids: vec.Vec::<u32>.new(),
+                local_init: vec.Vec::<u32>.new(),
+            },
+        };
+    }
+
+    pub fn add_local_slot(&mut self, init_ty: u32) -> u32 {
+        let id = col.ids(self.ast.local_init.len());
+        self.ast.local_init.push(init_ty);
+        return id;
+    }
+
+    pub fn push_node(&mut self, kind: u8, op: u8, extra0: u32, extra1: u32, kids: &[u32], file: u32, off: u32) -> u32 {
+        let id = col.ids(self.ast.kind.len());
+        self.ast.kind.push(kind);
+        self.ast.op.push(op);
+        self.ast.extra0.push(extra0);
+        self.ast.extra1.push(extra1);
+        self.ast.depth.push(0);
+        self.ast.parent.push(NONE);
+        self.ast.file.push(file);
+        self.ast.off.push(off);
+        self.ast.kids.extend_from_slice(kids);
+        self.ast.kid_off.push(col.ids(self.ast.kids.len()));
+        let ps = self.ast.parent.as_mut_slice();
+        for j in 0..kids.len() {
+            let k = kids[j] as usize;
+            debug.assert(k < (id as usize), "ptypeck: children must precede parent in postorder");
+            debug.assert(ps[k] == NONE, "ptypeck: child node cannot belong to multiple parents");
+            ps[k] = id;
+        }
+        return id;
+    }
+
+    pub fn finish(self) -> ExprAst {
+        let ExprBuilder.{ ast: mut out } = self;
+        out.annotate_depths();
+        return out;
+    }
+}
+
+// Nodes bucketed by tree depth using `prims.sort`, `prims.seg_scan`, and `prims.select`.
+pub struct DepthBuckets {
+    pub ord: vec.Vec<u32>,
+    pub starts: vec.Vec<u32>,
+    pub depths: vec.Vec<u32>,
+    pub bucket_rank: vec.Vec<u32>,
+}
+
+impl DepthBuckets {
+    pub fn num_buckets(&self) -> usize {
+        return self.starts.len();
+    }
+
+    pub fn bucket_range(&self, b: usize) -> (usize, usize) {
+        let n = self.ord.len();
+        let lo = self.starts.as_slice()[b] as usize;
+        let hi = if b + 1 < self.starts.len() then self.starts.as_slice()[b + 1] as usize else n;
+        return (lo, hi);
+    }
+}
+
+pub fn bucket_by_depth(depth: &[u32]) -> DepthBuckets {
+    let n = depth.len();
+    if n == 0 {
+        return DepthBuckets.{
+            ord: vec.Vec::<u32>.new(),
+            starts: vec.Vec::<u32>.new(),
+            depths: vec.Vec::<u32>.new(),
+            bucket_rank: vec.Vec::<u32>.new(),
+        };
+    }
+    let ord = sort.sort_perm(depth);
+    let sdepth = perm.gather(depth, ord.as_slice());
+    let hflags = seg_scan.head_flags_from_keys(sdepth.as_slice());
+    let ones = col.filled(n, 1u32);
+    let bucket_rank = seg_scan.exclusive(ones.as_slice(), hflags.as_slice());
+    let starts = select.indices(hflags.as_slice());
+    let depths = select.select(sdepth.as_slice(), hflags.as_slice());
+    return DepthBuckets.{ ord: ord, starts: starts, depths: depths, bucket_rank: bucket_rank };
+}
+
+pub struct TypeDiag {
+    pub code: vec.Vec<u16>,
+    pub file: vec.Vec<u32>,
+    pub off: vec.Vec<u32>,
+    pub node: vec.Vec<u32>,
+    pub expected: vec.Vec<u32>,
+    pub found: vec.Vec<u32>,
+}
+
+impl TypeDiag {
+    pub fn with_cap(cap: usize) -> TypeDiag {
+        return TypeDiag.{
+            code: vec.Vec::<u16>.with_capacity(cap),
+            file: vec.Vec::<u32>.with_capacity(cap),
+            off: vec.Vec::<u32>.with_capacity(cap),
+            node: vec.Vec::<u32>.with_capacity(cap),
+            expected: vec.Vec::<u32>.with_capacity(cap),
+            found: vec.Vec::<u32>.with_capacity(cap),
+        };
+    }
+
+    pub fn new() -> TypeDiag {
+        return TypeDiag.with_cap(0);
+    }
+
+    pub fn len(&self) -> usize {
+        return self.code.len();
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let mut e201: usize = 0;
+        let mut e202: usize = 0;
+        let mut e204: usize = 0;
+        let cs = self.code.as_slice();
+        for i in 0..cs.len() {
+            if cs[i] == DIAG_MISMATCH {
+                e201 = e201 + 1;
+            } else if cs[i] == DIAG_LIT_NO_CONTEXT {
+                e202 = e202 + 1;
+            } else if cs[i] == DIAG_BAD_CAST {
+                e204 = e204 + 1;
+            }
+        }
+        return (e201, e202, e204);
+    }
+}
+
+pub struct CheckResult {
+    pub node_ty: vec.Vec<u32>,
+    pub local_ty: vec.Vec<u32>,
+    pub diags: TypeDiag,
+    pub rounds: u32,
+}
+
+fn is_lit_ty(t: u32) -> bool {
+    return t == LIT_INT || t == LIT_FLOAT;
+}
+
+fn lit_matches_type(env: &TypeTable, lit: u32, ty: u32) -> bool {
+    if lit == LIT_INT { return env.is_int(ty); }
+    if lit == LIT_FLOAT { return env.is_float(ty); }
+    return false;
+}
+
+fn coerce_ok(env: &TypeTable, found: u32, expected: u32) -> bool {
+    if expected == NONE || expected == UNK || expected == ERR { return true; }
+    if found == NONE || found == UNK || found == ERR || found == env.t_never { return true; }
+    if found == expected { return true; }
+    if is_lit_ty(found) { return lit_matches_type(env, found, expected); }
+    return false;
+}
+
+fn binop_accepts(env: &TypeTable, op: u8, t: u32) -> bool {
+    if t == ERR || t == UNK || t == NONE { return true; }
+    if op >= OP_ADD && op <= OP_REM {
+        return env.is_numeric(t) || is_lit_ty(t);
+    }
+    if op >= OP_WRAP_ADD && op <= OP_SAT_MUL {
+        return env.is_int(t) || t == LIT_INT;
+    }
+    if op >= OP_BIT_AND && op <= OP_BIT_XOR {
+        return env.is_int(t) || t == env.t_bool || t == LIT_INT;
+    }
+    if op >= OP_SHL && op <= OP_WRAP_SHL {
+        return env.is_int(t) || t == LIT_INT;
+    }
+    if op == OP_CMP_EQ || op == OP_CMP_NE {
+        return env.is_numeric(t) || t == env.t_bool || t == env.t_char || t == env.t_ref_str || t == env.t_str || is_lit_ty(t);
+    }
+    if op >= OP_CMP_LT && op <= OP_CMP_GE {
+        return env.is_numeric(t) || t == env.t_char || is_lit_ty(t);
+    }
+    if op == OP_LOG_AND || op == OP_LOG_OR {
+        return t == env.t_bool;
+    }
+    return false;
+}
+
+// Leftmost literal representative by `(file, off, node_id)`.
+fn pick_left_lit(file: &[u32], off: &[u32], a: u32, b: u32) -> u32 {
+    if a == NONE { return b; }
+    if b == NONE { return a; }
+    let fa = file[a as usize];
+    let fb = file[b as usize];
+    if fa < fb { return a; }
+    if fb < fa { return b; }
+    let oa = off[a as usize];
+    let ob = off[b as usize];
+    if oa < ob { return a; }
+    if ob < oa { return b; }
+    return if a <= b then a else b;
+}
+
+fn unify_pair(env: &TypeTable, ta: u32, tb: u32) -> u32 {
+    if ta == ERR || tb == ERR { return ERR; }
+    if ta == UNK || tb == UNK { return UNK; }
+    if ta == NONE || tb == NONE { return ERR; }
+    if ta == env.t_never { return tb; }
+    if tb == env.t_never { return ta; }
+    if ta == tb { return ta; }
+    if is_lit_ty(ta) && env.is_concrete(tb) {
+        return if lit_matches_type(env, ta, tb) then tb else ERR;
+    }
+    if is_lit_ty(tb) && env.is_concrete(ta) {
+        return if lit_matches_type(env, tb, ta) then ta else ERR;
+    }
+    return ERR;
+}
+
+fn find_list_target(env: &TypeTable, nty: &[atomic.U32], kids: &[u32], lo: usize, hint_ty: u32) -> u32 {
+    if env.is_concrete(hint_ty) { return hint_ty; }
+    for j in lo..kids.len() {
+        let t = nty[kids[j] as usize].load();
+        if env.is_concrete(t) && t != env.t_never { return t; }
+    }
+    return NONE;
+}
+
+fn resolve_call_sig(env: &TypeTable, nty: &[atomic.U32], op: u8, extra0: u32, kids: &[u32]) -> (u32, usize) {
+    if op == CALL_DIRECT {
+        if (extra0 as usize) >= env.fn_ret.len() { return (NONE, 0); }
+        return (extra0, 0);
+    }
+    if kids.len() == 0 { return (NONE, 0); }
+    let ct = nty[kids[0] as usize].load();
+    if env.tag_of(ct) != TK_FN { return (NONE, 1); }
+    return (env.a_of(ct), 1);
+}
+
+fn find_field_ty(env: &TypeTable, struct_id: u32, op: u8, extra0: u32) -> u32 {
+    let f_lo = env.st_field_off.as_slice()[struct_id as usize] as usize;
+    let f_hi = env.st_field_off.as_slice()[struct_id as usize + 1] as usize;
+    let f_tys = env.st_field_ty.as_slice();
+    if op == FIELD_BY_IDX {
+        let idx_f = extra0 as usize;
+        if f_lo + idx_f >= f_hi { return NONE; }
+        return f_tys[f_lo + idx_f];
+    }
+    let f_syms = env.st_field_sym.as_slice();
+    for j in f_lo..f_hi {
+        if f_syms[j] == extra0 { return f_tys[j]; }
+    }
+    return NONE;
+}
+
+fn push_hint(env: &TypeTable, hint: &[atomic.U32], changed: &atomic.U32, child: u32, ty: u32) {
+    if !env.is_concrete(ty) { return; }
+    let c = child as usize;
+    if hint[c].load() == NONE {
+        hint[c].store(ty);
+        changed.store(1);
+    }
+}
+
+fn push_top_lit(top_lit: &[atomic.U32], child: u32, rep: u32) {
+    if rep != NONE { top_lit[child as usize].store(rep); }
+}
+
+fn top_down_node(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32], hint: &[atomic.U32], top_lit: &[atomic.U32], changed: &atomic.U32) {
+    let k = ast.kind.as_slice()[i];
+    let op = ast.op.as_slice()[i];
+    let e0 = ast.extra0.as_slice()[i];
+    let e1 = ast.extra1.as_slice()[i];
+    let ks = ast.node_kids(i);
+    let h = hint[i].load();
+    let cur_ty = nty[i].load();
+    let my_rep = top_lit[i].load();
+
+    if k == NK_LET && ks.len() >= 1 {
+        if e1 != NONE { push_hint(env, hint, changed, ks[0], e1); }
+        return;
+    }
+    if k == NK_RETURN && ks.len() >= 1 {
+        if e0 != NONE { push_hint(env, hint, changed, ks[0], e0); }
+        return;
+    }
+    if k == NK_ASSIGN && ks.len() >= 2 {
+        let lt = nty[ks[0] as usize].load();
+        if env.is_concrete(lt) { push_hint(env, hint, changed, ks[1], lt); }
+        return;
+    }
+    if k == NK_UNARY && ks.len() >= 1 {
+        if op == OP_NOT {
+            push_hint(env, hint, changed, ks[0], env.t_bool);
+        } else if op == OP_NEG || op == OP_BIT_NOT {
+            push_hint(env, hint, changed, ks[0], h);
+            if is_lit_ty(cur_ty) { push_top_lit(top_lit, ks[0], my_rep); }
+        } else if (op == OP_REF || op == OP_REF_MUT) && env.tag_of(h) == TK_REF {
+            push_hint(env, hint, changed, ks[0], env.b_of(h));
+        }
+        return;
+    }
+    if k == NK_BINARY && ks.len() >= 2 {
+        let lt = nty[ks[0] as usize].load();
+        let rt = nty[ks[1] as usize].load();
+        if op == OP_LOG_AND || op == OP_LOG_OR {
+            push_hint(env, hint, changed, ks[0], env.t_bool);
+            push_hint(env, hint, changed, ks[1], env.t_bool);
+            return;
+        }
+        if op >= OP_SHL && op <= OP_WRAP_SHL {
+            push_hint(env, hint, changed, ks[0], h);
+            if env.is_concrete(lt) { push_hint(env, hint, changed, ks[1], lt); }
+            if is_lit_ty(cur_ty) {
+                push_top_lit(top_lit, ks[0], my_rep);
+                if rt == LIT_INT { push_top_lit(top_lit, ks[1], my_rep); }
+            }
+            return;
+        }
+        if env.is_concrete(lt) {
+            push_hint(env, hint, changed, ks[1], lt);
+        } else if env.is_concrete(rt) {
+            push_hint(env, hint, changed, ks[0], rt);
+        } else if !(op >= OP_CMP_EQ && op <= OP_CMP_GE) && env.is_concrete(h) {
+            push_hint(env, hint, changed, ks[0], h);
+            push_hint(env, hint, changed, ks[1], h);
+        }
+        if is_lit_ty(cur_ty) {
+            push_top_lit(top_lit, ks[0], my_rep);
+            push_top_lit(top_lit, ks[1], my_rep);
+        } else if (op >= OP_CMP_EQ && op <= OP_CMP_GE) && lt == rt && is_lit_ty(lt) {
+            let cmp_rep = pick_left_lit(ast.file.as_slice(), ast.off.as_slice(), top_lit[ks[0] as usize].load(), top_lit[ks[1] as usize].load());
+            push_top_lit(top_lit, ks[0], cmp_rep);
+            push_top_lit(top_lit, ks[1], cmp_rep);
+        }
+        return;
+    }
+    if k == NK_CALL {
+        let (sig, arg0) = resolve_call_sig(env, nty, op, e0, ks);
+        if sig == NONE { return; }
+        let p_lo = env.fn_param_off.as_slice()[sig as usize] as usize;
+        let p_hi = env.fn_param_off.as_slice()[sig as usize + 1] as usize;
+        if ks.len() - arg0 != p_hi - p_lo { return; }
+        let ps = env.fn_params.as_slice();
+        for j in 0..(p_hi - p_lo) {
+            push_hint(env, hint, changed, ks[arg0 + j], ps[p_lo + j]);
+        }
+        return;
+    }
+    if k == NK_STRUCT_LIT && (e0 as usize) < env.st_decl.len() {
+        let f_lo = env.st_field_off.as_slice()[e0 as usize] as usize;
+        let f_hi = env.st_field_off.as_slice()[e0 as usize + 1] as usize;
+        if ks.len() != f_hi - f_lo { return; }
+        let ftys = env.st_field_ty.as_slice();
+        for j in 0..ks.len() {
+            push_hint(env, hint, changed, ks[j], ftys[f_lo + j]);
+        }
+        return;
+    }
+    if k == NK_IF && ks.len() >= 3 {
+        push_hint(env, hint, changed, ks[0], env.t_bool);
+        let bh = find_list_target(env, nty, ks, 1, h);
+        if bh != NONE {
+            push_hint(env, hint, changed, ks[1], bh);
+            push_hint(env, hint, changed, ks[2], bh);
+        }
+        if is_lit_ty(cur_ty) {
+            push_top_lit(top_lit, ks[1], my_rep);
+            push_top_lit(top_lit, ks[2], my_rep);
+        }
+        return;
+    }
+    if k == NK_IF_STMT && ks.len() >= 1 {
+        push_hint(env, hint, changed, ks[0], env.t_bool);
+        return;
+    }
+    if k == NK_MATCH && op == MATCH_VALUE && ks.len() >= 2 {
+        let ah = find_list_target(env, nty, ks, 1, h);
+        if ah != NONE {
+            for j in 1..ks.len() {
+                push_hint(env, hint, changed, ks[j], ah);
+            }
+        }
+        if is_lit_ty(cur_ty) {
+            for j in 1..ks.len() {
+                push_top_lit(top_lit, ks[j], my_rep);
+            }
+        }
+        return;
+    }
+    if k == NK_ARRAY {
+        let elem_h = if env.tag_of(h) == TK_ARRAY then env.a_of(h) else NONE;
+        if op == ARR_REPEAT && ks.len() >= 2 {
+            push_hint(env, hint, changed, ks[1], env.t_usize);
+            if elem_h != NONE { push_hint(env, hint, changed, ks[0], elem_h); }
+            if is_lit_ty(cur_ty) { push_top_lit(top_lit, ks[0], my_rep); }
+        } else if op == ARR_LIST && ks.len() > 0 {
+            let eh = find_list_target(env, nty, ks, 0, elem_h);
+            if eh != NONE {
+                for j in 0..ks.len() {
+                    push_hint(env, hint, changed, ks[j], eh);
+                }
+            }
+            if is_lit_ty(cur_ty) {
+                for j in 0..ks.len() {
+                    push_top_lit(top_lit, ks[j], my_rep);
+                }
+            }
+        }
+        return;
+    }
+    if k == NK_INDEX && ks.len() >= 2 {
+        push_hint(env, hint, changed, ks[1], env.t_usize);
+    }
+}
+
+fn run_top_down(env: &TypeTable, ast: &ExprAst, buckets: &DepthBuckets, ch: usize, nty: &[atomic.U32], hint: &[atomic.U32], lit_rep: &[atomic.U32], top_lit: &[atomic.U32], changed: &atomic.U32) {
+    let n = ast.len();
+    let nc_all = (n - 1) / ch + 1;
+    thread.par_for(0, nc_all, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
+            top_lit[i].store(lit_rep[i].load());
+        }
+    });
+    let nb = buckets.num_buckets();
+    let ord = buckets.ord.as_slice();
+    for b in 0..nb {
+        let (blo, bhi) = buckets.bucket_range(b);
+        let blen = bhi - blo;
+        let ncb = (blen - 1) / ch + 1;
+        thread.par_for(0, ncb, fn(c: usize) {
+            let lo = c * ch;
+            let hi = if blen - lo < ch then blen else lo + ch;
+            for off_k in lo..hi {
+                let node = ord[blo + off_k] as usize;
+                top_down_node(env, ast, node, nty, hint, top_lit, changed);
+            }
+        });
+    }
+}
+
+fn eval_bottom_up_node(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32], hint: &[atomic.U32], lit_rep: &[atomic.U32], local_ty: &[atomic.U32], req_tag: &[atomic.U32], req_a: &[atomic.U32], req_b: &[atomic.U32], has_req: &[atomic.U32], level_req: &atomic.U32) -> (u32, u32) {
+    let k = ast.kind.as_slice()[i];
+    let op = ast.op.as_slice()[i];
+    let e0 = ast.extra0.as_slice()[i];
+    let ks = ast.node_kids(i);
+    let h = hint[i].load();
+    let fs = ast.file.as_slice();
+    let os = ast.off.as_slice();
+
+    if k == NK_INT_LIT {
+        if e0 != NONE { return (e0, NONE); }
+        if env.is_int(h) { return (h, NONE); }
+        return (LIT_INT, i as% u32);
+    }
+    if k == NK_FLOAT_LIT {
+        if e0 != NONE { return (e0, NONE); }
+        if env.is_float(h) { return (h, NONE); }
+        return (LIT_FLOAT, i as% u32);
+    }
+    if k == NK_BOOL_LIT { return (env.t_bool, NONE); }
+    if k == NK_CHAR_LIT { return (env.t_char, NONE); }
+    if k == NK_STR_LIT { return (env.t_ref_str, NONE); }
+    if k == NK_UNIT { return (env.t_unit, NONE); }
+    if k == NK_LOCAL {
+        if (e0 as usize) >= local_ty.len() { return (ERR, NONE); }
+        return (local_ty[e0 as usize].load(), NONE);
+    }
+    if k == NK_UNARY {
+        if ks.len() == 0 { return (ERR, NONE); }
+        let ct = nty[ks[0] as usize].load();
+        let crep = lit_rep[ks[0] as usize].load();
+        if op == OP_NEG {
+            if ct == ERR || ct == UNK { return (ct, NONE); }
+            if env.is_numeric(ct) || is_lit_ty(ct) { return (ct, crep); }
+            return (ERR, NONE);
+        }
+        if op == OP_NOT { return (env.t_bool, NONE); }
+        if op == OP_BIT_NOT {
+            if ct == ERR || ct == UNK { return (ct, NONE); }
+            if env.is_int(ct) || ct == LIT_INT { return (ct, crep); }
+            return (ERR, NONE);
+        }
+        if op == OP_REF || op == OP_REF_MUT {
+            if ct == ERR || ct == UNK || is_lit_ty(ct) || ct == NONE { return (if is_lit_ty(ct) then UNK else ct, NONE); }
+            let mut_f = if op == OP_REF_MUT then 1u32 else 0u32;
+            let ex = env.find(TK_REF, mut_f, ct);
+            if ex != NONE { return (ex, NONE); }
+            req_tag[i].store(TK_REF as u32);
+            req_a[i].store(mut_f);
+            req_b[i].store(ct);
+            has_req[i].store(1);
+            level_req.store(1);
+            return (nty[i].load(), NONE);
+        }
+        if op == OP_DEREF {
+            if ct == ERR || ct == UNK { return (ct, NONE); }
+            let tg = env.tag_of(ct);
+            if tg == TK_REF || tg == TK_PTR { return (env.b_of(ct), NONE); }
+            return (ERR, NONE);
+        }
+        return (ERR, NONE);
+    }
+    if k == NK_BINARY {
+        if ks.len() < 2 { return (ERR, NONE); }
+        let lt = nty[ks[0] as usize].load();
+        let rt = nty[ks[1] as usize].load();
+        let lrep = lit_rep[ks[0] as usize].load();
+        let rrep = lit_rep[ks[1] as usize].load();
+        if op == OP_LOG_AND || op == OP_LOG_OR { return (env.t_bool, NONE); }
+        if op >= OP_SHL && op <= OP_WRAP_SHL {
+            if lt == ERR { return (ERR, NONE); }
+            if lt == UNK { return (UNK, NONE); }
+            if !binop_accepts(env, op, lt) { return (ERR, NONE); }
+            if !binop_accepts(env, op, rt) { return (ERR, NONE); }
+            if env.is_concrete(lt) {
+                return (if rt == ERR then ERR else if rt == UNK then UNK else if coerce_ok(env, rt, lt) then lt else ERR, NONE);
+            }
+            if rt == UNK { return (UNK, NONE); }
+            if rt == ERR { return (ERR, NONE); }
+            return (LIT_INT, pick_left_lit(fs, os, lrep, rrep));
+        }
+        let cmp = op >= OP_CMP_EQ && op <= OP_CMP_GE;
+        if !binop_accepts(env, op, lt) || !binop_accepts(env, op, rt) {
+            return (if cmp then env.t_bool else ERR, NONE);
+        }
+        let u = unify_pair(env, lt, rt);
+        if cmp { return (env.t_bool, NONE); }
+        if is_lit_ty(u) { return (u, pick_left_lit(fs, os, lrep, rrep)); }
+        return (u, NONE);
+    }
+    if k == NK_CAST {
+        if ks.len() == 0 || !env.is_concrete(e0) { return (ERR, NONE); }
+        let ct = nty[ks[0] as usize].load();
+        if ct == ERR { return (e0, NONE); }
+        if ct == UNK { return (UNK, NONE); }
+        if is_lit_ty(ct) { return (ERR, NONE); }
+        return (if env.cast_ok(op, ct, e0) then e0 else ERR, NONE);
+    }
+    if k == NK_CALL {
+        let (sig, arg0) = resolve_call_sig(env, nty, op, e0, ks);
+        if sig == NONE {
+            if op == CALL_FN_VAL && ks.len() > 0 && nty[ks[0] as usize].load() == UNK { return (UNK, NONE); }
+            return (ERR, NONE);
+        }
+        let p_lo = env.fn_param_off.as_slice()[sig as usize] as usize;
+        let p_hi = env.fn_param_off.as_slice()[sig as usize + 1] as usize;
+        if ks.len() - arg0 != p_hi - p_lo { return (ERR, NONE); }
+        return (env.fn_ret.as_slice()[sig as usize], NONE);
+    }
+    if k == NK_IF {
+        if ks.len() < 3 { return (ERR, NONE); }
+        let tt = nty[ks[1] as usize].load();
+        let et = nty[ks[2] as usize].load();
+        let u = unify_pair(env, tt, et);
+        if is_lit_ty(u) {
+            return (u, pick_left_lit(fs, os, lit_rep[ks[1] as usize].load(), lit_rep[ks[2] as usize].load()));
+        }
+        return (u, NONE);
+    }
+    if k == NK_IF_STMT {
+        if ks.len() < 3 { return (env.t_unit, NONE); }
+        let tt = nty[ks[1] as usize].load();
+        let et = nty[ks[2] as usize].load();
+        return (if tt == env.t_never && et == env.t_never then env.t_never else env.t_unit, NONE);
+    }
+    if k == NK_MATCH {
+        if op == MATCH_STMT { return (env.t_unit, NONE); }
+        if ks.len() < 2 { return (env.t_never, NONE); }
+        let mut acc = env.t_never;
+        let mut rep = NONE;
+        for j in 1..ks.len() {
+            let at = nty[ks[j] as usize].load();
+            acc = unify_pair(env, acc, at);
+            if is_lit_ty(at) { rep = pick_left_lit(fs, os, rep, lit_rep[ks[j] as usize].load()); }
+        }
+        return (acc, if is_lit_ty(acc) then rep else NONE);
+    }
+    if k == NK_STRUCT_LIT {
+        if (e0 as usize) >= env.st_decl.len() { return (ERR, NONE); }
+        let f_lo = env.st_field_off.as_slice()[e0 as usize] as usize;
+        let f_hi = env.st_field_off.as_slice()[e0 as usize + 1] as usize;
+        if ks.len() != f_hi - f_lo { return (ERR, NONE); }
+        return (env.st_ty.as_slice()[e0 as usize], NONE);
+    }
+    if k == NK_FIELD {
+        if ks.len() == 0 { return (ERR, NONE); }
+        let rt = env.peel_refs(nty[ks[0] as usize].load());
+        if rt == UNK || rt == ERR { return (rt, NONE); }
+        if env.tag_of(rt) != TK_ADT { return (ERR, NONE); }
+        let sid = env.find_struct_by_decl(env.a_of(rt));
+        if sid == NONE { return (ERR, NONE); }
+        let fty = find_field_ty(env, sid, op, e0);
+        return (if fty == NONE then ERR else fty, NONE);
+    }
+    if k == NK_ARRAY {
+        if op == ARR_REPEAT {
+            if ks.len() < 2 { return (ERR, NONE); }
+            let et = nty[ks[0] as usize].load();
+            if et == ERR || et == UNK { return (et, NONE); }
+            if is_lit_ty(et) { return (et, lit_rep[ks[0] as usize].load()); }
+            if !env.is_concrete(et) { return (ERR, NONE); }
+            let ex = env.find(TK_ARRAY, et, e0);
+            if ex != NONE { return (ex, NONE); }
+            req_tag[i].store(TK_ARRAY as u32);
+            req_a[i].store(et);
+            req_b[i].store(e0);
+            has_req[i].store(1);
+            level_req.store(1);
+            return (nty[i].load(), NONE);
+        }
+        if ks.len() == 0 {
+            if env.tag_of(h) == TK_ARRAY && env.b_of(h) == 0 { return (h, NONE); }
+            return (UNK, NONE);
+        }
+        let elem_h = if env.tag_of(h) == TK_ARRAY then env.a_of(h) else NONE;
+        let mut elem = if env.is_concrete(elem_h) then elem_h else env.t_never;
+        let mut rep = NONE;
+        for j in 0..ks.len() {
+            let et = nty[ks[j] as usize].load();
+            elem = unify_pair(env, elem, et);
+            if is_lit_ty(et) { rep = pick_left_lit(fs, os, rep, lit_rep[ks[j] as usize].load()); }
+        }
+        if elem == ERR || elem == UNK { return (elem, NONE); }
+        if is_lit_ty(elem) { return (elem, rep); }
+        let alen = col.ids(ks.len());
+        let ex = env.find(TK_ARRAY, elem, alen);
+        if ex != NONE { return (ex, NONE); }
+        req_tag[i].store(TK_ARRAY as u32);
+        req_a[i].store(elem);
+        req_b[i].store(alen);
+        has_req[i].store(1);
+        level_req.store(1);
+        return (nty[i].load(), NONE);
+    }
+    if k == NK_INDEX {
+        if ks.len() < 2 { return (ERR, NONE); }
+        let arr_t = env.peel_refs(nty[ks[0] as usize].load());
+        if arr_t == UNK || arr_t == ERR { return (arr_t, NONE); }
+        let tg = env.tag_of(arr_t);
+        if tg == TK_ARRAY || tg == TK_SLICE { return (env.a_of(arr_t), NONE); }
+        return (ERR, NONE);
+    }
+    if k == NK_LET || k == NK_ASSIGN { return (env.t_unit, NONE); }
+    if k == NK_RETURN { return (env.t_never, NONE); }
+    if k == NK_EXPR_STMT {
+        if ks.len() == 0 { return (env.t_unit, NONE); }
+        return (if nty[ks[0] as usize].load() == env.t_never then env.t_never else env.t_unit, NONE);
+    }
+    if k == NK_BLOCK {
+        for j in 0..ks.len() {
+            if nty[ks[j] as usize].load() == env.t_never { return (env.t_never, NONE); }
+        }
+        return (env.t_unit, NONE);
+    }
+    return (ERR, NONE);
+}
+
+fn record_diag(d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32], idx_n: u32, code: u16, expected: u32, found: u32) {
+    let k = idx_n as usize;
+    d_code[k].store(code as u32);
+    d_exp[k].store(expected);
+    d_fnd[k].store(found);
+}
+
+fn suppress_lit_node(lit_rep: &[atomic.U32], top_lit: &[atomic.U32], child: u32) {
+    top_lit[child as usize].store(NONE);
+    let rep = lit_rep[child as usize].load();
+    if rep != NONE { top_lit[rep as usize].store(NONE); }
+}
+
+fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32], hint: &[atomic.U32], lit_rep: &[atomic.U32], top_lit: &[atomic.U32], d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32]) {
+    let k = ast.kind.as_slice()[i];
+    let op = ast.op.as_slice()[i];
+    let e0 = ast.extra0.as_slice()[i];
+    let e1 = ast.extra1.as_slice()[i];
+    let ks = ast.node_kids(i);
+    let h = hint[i].load();
+
+    if k == NK_LET && ks.len() >= 1 && e1 != NONE {
+        let ct = nty[ks[0] as usize].load();
+        if !coerce_ok(env, ct, e1) { record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, e1, ct); }
+        return;
+    }
+    if k == NK_RETURN && ks.len() >= 1 && e0 != NONE {
+        let ct = nty[ks[0] as usize].load();
+        if !coerce_ok(env, ct, e0) { record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, e0, ct); }
+        return;
+    }
+    if k == NK_ASSIGN && ks.len() >= 2 {
+        let lt = nty[ks[0] as usize].load();
+        let rt = nty[ks[1] as usize].load();
+        if env.is_concrete(lt) && !coerce_ok(env, rt, lt) {
+            record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, lt, rt);
+        }
+        return;
+    }
+    if k == NK_UNARY && ks.len() >= 1 {
+        let ct = nty[ks[0] as usize].load();
+        if op == OP_NOT && !coerce_ok(env, ct, env.t_bool) {
+            record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, env.t_bool, ct);
+        } else if op == OP_NEG && env.is_concrete(ct) && !env.is_numeric(ct) {
+            record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, NONE, ct);
+        } else if op == OP_BIT_NOT && (env.is_concrete(ct) || is_lit_ty(ct)) && !env.is_int(ct) && ct != LIT_INT {
+            record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, NONE, ct);
+        }
+        return;
+    }
+    if k == NK_BINARY && ks.len() >= 2 {
+        let lt = nty[ks[0] as usize].load();
+        let rt = nty[ks[1] as usize].load();
+        if op == OP_LOG_AND || op == OP_LOG_OR {
+            if !coerce_ok(env, lt, env.t_bool) { record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, env.t_bool, lt); }
+            if !coerce_ok(env, rt, env.t_bool) { record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, env.t_bool, rt); }
+            return;
+        }
+        let l_bad = (env.is_concrete(lt) || is_lit_ty(lt)) && !binop_accepts(env, op, lt);
+        if l_bad { record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, NONE, lt); }
+        let r_bad = (env.is_concrete(rt) || is_lit_ty(rt)) && !binop_accepts(env, op, rt);
+        if r_bad {
+            record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, NONE, rt);
+        } else if !l_bad {
+            if env.is_concrete(lt) && !coerce_ok(env, rt, lt) {
+                record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, lt, rt);
+            } else if is_lit_ty(lt) && env.is_concrete(rt) && !(op >= OP_SHL && op <= OP_WRAP_SHL) && !lit_matches_type(env, lt, rt) {
+                record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, rt, lt);
+            } else if is_lit_ty(lt) && is_lit_ty(rt) && lt != rt && !(op >= OP_SHL && op <= OP_WRAP_SHL) {
+                record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, lt, rt);
+                suppress_lit_node(lit_rep, top_lit, ks[0]);
+            }
+        }
+        return;
+    }
+    if k == NK_IF && ks.len() >= 3 {
+        let ct = nty[ks[0] as usize].load();
+        if !coerce_ok(env, ct, env.t_bool) { record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, env.t_bool, ct); }
+        let tt = nty[ks[1] as usize].load();
+        let et = nty[ks[2] as usize].load();
+        if env.is_concrete(tt) && tt != env.t_never && !coerce_ok(env, et, tt) {
+            record_diag(d_code, d_exp, d_fnd, ks[2], DIAG_MISMATCH, tt, et);
+        } else if is_lit_ty(tt) && env.is_concrete(et) && et != env.t_never && !lit_matches_type(env, tt, et) {
+            record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, et, tt);
+        } else if is_lit_ty(tt) && is_lit_ty(et) && tt != et {
+            record_diag(d_code, d_exp, d_fnd, ks[2], DIAG_MISMATCH, tt, et);
+            suppress_lit_node(lit_rep, top_lit, ks[1]);
+        }
+        return;
+    }
+    if k == NK_IF_STMT && ks.len() >= 1 {
+        let ct = nty[ks[0] as usize].load();
+        if !coerce_ok(env, ct, env.t_bool) { record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, env.t_bool, ct); }
+        return;
+    }
+    if k == NK_MATCH && op == MATCH_VALUE && ks.len() >= 2 {
+        let target = find_list_target(env, nty, ks, 1, h);
+        if env.is_concrete(target) {
+            for j in 1..ks.len() {
+                let at = nty[ks[j] as usize].load();
+                if !coerce_ok(env, at, target) { record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, target, at); }
+            }
+        } else {
+            let mut first_lit = NONE;
+            let mut conflict = false;
+            for j in 1..ks.len() {
+                let at = nty[ks[j] as usize].load();
+                if is_lit_ty(at) {
+                    if first_lit == NONE {
+                        first_lit = at;
+                    } else if at != first_lit {
+                        record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, first_lit, at);
+                        conflict = true;
+                    }
+                }
+            }
+            if conflict {
+                for j in 1..ks.len() {
+                    if nty[ks[j] as usize].load() == first_lit { suppress_lit_node(lit_rep, top_lit, ks[j]); }
+                }
+            }
+        }
+        return;
+    }
+    if k == NK_CALL {
+        let (sig, arg0) = resolve_call_sig(env, nty, op, e0, ks);
+        if sig == NONE { return; }
+        let p_lo = env.fn_param_off.as_slice()[sig as usize] as usize;
+        let p_hi = env.fn_param_off.as_slice()[sig as usize + 1] as usize;
+        if ks.len() - arg0 != p_hi - p_lo { return; }
+        let ps = env.fn_params.as_slice();
+        for j in 0..(p_hi - p_lo) {
+            let at = nty[ks[arg0 + j] as usize].load();
+            let want = ps[p_lo + j];
+            if !coerce_ok(env, at, want) { record_diag(d_code, d_exp, d_fnd, ks[arg0 + j], DIAG_MISMATCH, want, at); }
+        }
+        return;
+    }
+    if k == NK_STRUCT_LIT && (e0 as usize) < env.st_decl.len() {
+        let f_lo = env.st_field_off.as_slice()[e0 as usize] as usize;
+        let f_hi = env.st_field_off.as_slice()[e0 as usize + 1] as usize;
+        if ks.len() != f_hi - f_lo { return; }
+        let ftys = env.st_field_ty.as_slice();
+        for j in 0..ks.len() {
+            let ft = nty[ks[j] as usize].load();
+            let want = ftys[f_lo + j];
+            if !coerce_ok(env, ft, want) { record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, want, ft); }
+        }
+        return;
+    }
+    if k == NK_ARRAY {
+        let elem_h = if env.tag_of(h) == TK_ARRAY then env.a_of(h) else NONE;
+        if op == ARR_REPEAT && ks.len() >= 2 {
+            let cnt = nty[ks[1] as usize].load();
+            if !coerce_ok(env, cnt, env.t_usize) { record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, env.t_usize, cnt); }
+            if env.is_concrete(elem_h) {
+                let et = nty[ks[0] as usize].load();
+                if !coerce_ok(env, et, elem_h) { record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, elem_h, et); }
+            }
+        } else if op == ARR_LIST && ks.len() > 0 {
+            let target = find_list_target(env, nty, ks, 0, elem_h);
+            if env.is_concrete(target) {
+                for j in 0..ks.len() {
+                    let et = nty[ks[j] as usize].load();
+                    if !coerce_ok(env, et, target) { record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, target, et); }
+                }
+            } else {
+                let first_t = nty[ks[0] as usize].load();
+                if is_lit_ty(first_t) {
+                    let mut conflict = false;
+                    for j in 1..ks.len() {
+                        let et = nty[ks[j] as usize].load();
+                        if is_lit_ty(et) && et != first_t {
+                            record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, first_t, et);
+                            conflict = true;
+                        }
+                    }
+                    if conflict {
+                        for j in 0..ks.len() {
+                            if nty[ks[j] as usize].load() == first_t { suppress_lit_node(lit_rep, top_lit, ks[j]); }
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if k == NK_INDEX && ks.len() >= 2 {
+        let idx_t = nty[ks[1] as usize].load();
+        if !coerce_ok(env, idx_t, env.t_usize) { record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, env.t_usize, idx_t); }
+        let arr_t = nty[ks[0] as usize].load();
+        let peeled = env.peel_refs(arr_t);
+        if env.is_concrete(peeled) && env.tag_of(peeled) != TK_ARRAY && env.tag_of(peeled) != TK_SLICE {
+            record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, NONE, arr_t);
+        }
+    }
+}
+
+fn ancestor_reported_lit(ast: &ExprAst, nty: &[atomic.U32], d_code: &[atomic.U32], i: usize) -> bool {
+    let ps = ast.parent.as_slice();
+    let mut cur = ps[i];
+    let n = ast.len();
+    for _ in 0..n {
+        if cur == NONE || (cur as usize) >= n { break; }
+        let cu = cur as usize;
+        if d_code[cu].load() != 0 { return true; }
+        let t = nty[cu].load();
+        if !is_lit_ty(t) && t != ERR { break; }
+        cur = ps[cu];
+    }
+    return false;
+}
+
+fn emit_self_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32], top_lit: &[atomic.U32], d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32]) {
+    if d_code[i].load() != 0 { return; }
+    let k = ast.kind.as_slice()[i];
+    let op = ast.op.as_slice()[i];
+    let e0 = ast.extra0.as_slice()[i];
+    let ks = ast.node_kids(i);
+    let ty = nty[i].load();
+    let iu = i as% u32;
+
+    if k == NK_CAST {
+        if !env.is_concrete(e0) {
+            record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, NONE, ERR);
+            return;
+        }
+        if ks.len() > 0 {
+            let ct = nty[ks[0] as usize].load();
+            if env.is_concrete(ct) && !env.cast_ok(op, ct, e0) {
+                record_diag(d_code, d_exp, d_fnd, iu, DIAG_BAD_CAST, e0, ct);
+            }
+        }
+        return;
+    }
+    if k == NK_CALL {
+        if op == CALL_DIRECT {
+            if (e0 as usize) >= env.fn_ret.len() || ks.len() != (env.fn_param_off.as_slice()[e0 as usize + 1] - env.fn_param_off.as_slice()[e0 as usize]) as usize {
+                record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, NONE, ERR);
+            }
+        } else if ks.len() == 0 {
+            record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, NONE, ERR);
+        } else {
+            let ct = nty[ks[0] as usize].load();
+            if env.is_concrete(ct) && env.tag_of(ct) != TK_FN {
+                record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, NONE, ct);
+            } else if env.tag_of(ct) == TK_FN {
+                let sig = env.a_of(ct) as usize;
+                let np = (env.fn_param_off.as_slice()[sig + 1] - env.fn_param_off.as_slice()[sig]) as usize;
+                if ks.len() - 1 != np { record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, NONE, ct); }
+            }
+        }
+        return;
+    }
+    if k == NK_STRUCT_LIT {
+        if (e0 as usize) >= env.st_decl.len() || ks.len() != (env.st_field_off.as_slice()[e0 as usize + 1] - env.st_field_off.as_slice()[e0 as usize]) as usize {
+            record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, NONE, ERR);
+        }
+        return;
+    }
+    if k == NK_FIELD && ks.len() > 0 {
+        let rt = env.peel_refs(nty[ks[0] as usize].load());
+        if env.is_concrete(rt) {
+            if env.tag_of(rt) != TK_ADT {
+                record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, NONE, rt);
+            } else {
+                let sid = env.find_struct_by_decl(env.a_of(rt));
+                if sid == NONE || find_field_ty(env, sid, op, e0) == NONE {
+                    record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, NONE, rt);
+                }
+            }
+        }
+        return;
+    }
+    if k == NK_UNARY && op == OP_DEREF && ks.len() > 0 {
+        let ct = nty[ks[0] as usize].load();
+        if env.is_concrete(ct) && env.tag_of(ct) != TK_REF && env.tag_of(ct) != TK_PTR {
+            record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, NONE, ct);
+        }
+        return;
+    }
+    if k == NK_RETURN && ks.len() == 0 && e0 != NONE && e0 != env.t_unit && e0 != env.t_never && e0 != ERR {
+        record_diag(d_code, d_exp, d_fnd, iu, DIAG_MISMATCH, e0, env.t_unit);
+        return;
+    }
+    if k == NK_ARRAY && op == ARR_LIST && ks.len() == 0 && (ty == UNK || ty == ERR) {
+        record_diag(d_code, d_exp, d_fnd, iu, DIAG_LIT_NO_CONTEXT, NONE, NONE);
+        return;
+    }
+    if (k == NK_INT_LIT || k == NK_FLOAT_LIT) && is_lit_ty(ty) && top_lit[i].load() == iu && !ancestor_reported_lit(ast, nty, d_code, i) {
+        record_diag(d_code, d_exp, d_fnd, iu, DIAG_LIT_NO_CONTEXT, NONE, ty);
+    }
+}
+
+fn run_diag_passes(env: &TypeTable, ast: &ExprAst, ch: usize, nty: &[atomic.U32], hint: &[atomic.U32], lit_rep: &[atomic.U32], top_lit: &[atomic.U32], d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32]) {
+    let n = ast.len();
+    let nc_all = (n - 1) / ch + 1;
+    thread.par_for(0, nc_all, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
+            emit_child_diags(env, ast, i, nty, hint, lit_rep, top_lit, d_code, d_exp, d_fnd);
+        }
+    });
+    thread.par_for(0, nc_all, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
+            emit_self_diags(env, ast, i, nty, top_lit, d_code, d_exp, d_fnd);
+        }
+    });
+}
+
+// Since each node contributes at most one diagnostic in ascending `node` order, stable sort
+// by `(file, off)` produces canonical `(file, off, node, code)` order in a single radix pass.
+fn sort_type_diags(d: &TypeDiag) -> TypeDiag {
+    let n = d.len();
+    if n == 0 { return TypeDiag.new(); }
+    let mut fo = vec.Vec::<u64>.with_capacity(n);
+    let fs = d.file.as_slice();
+    let os = d.off.as_slice();
+    for i in 0..n {
+        fo.push(search.pair(fs[i], os[i]));
+    }
+    let p = sort.sort_perm(fo.as_slice());
+    let ps = p.as_slice();
+    return TypeDiag.{
+        code: perm.gather(d.code.as_slice(), ps),
+        file: perm.gather(d.file.as_slice(), ps),
+        off: perm.gather(d.off.as_slice(), ps),
+        node: perm.gather(d.node.as_slice(), ps),
+        expected: perm.gather(d.expected.as_slice(), ps),
+        found: perm.gather(d.found.as_slice(), ps),
+    };
+}
+
+pub fn check(ast: &ExprAst, env: &mut TypeTable) -> CheckResult {
+    return check_chunked(ast, env, 0);
+}
+
+pub fn check_chunked(ast: &ExprAst, env: &mut TypeTable, chunk_size: usize) -> CheckResult {
+    let n = ast.len();
+    let nl = ast.local_init.len();
+    debug.assert(ast.op.len() == n && ast.extra0.len() == n && ast.extra1.len() == n && ast.depth.len() == n && ast.parent.len() == n && ast.file.len() == n && ast.off.len() == n && ast.kid_off.len() == n + 1, "ptypeck: ExprAst column lengths differ");
+
+    if n == 0 {
+        let mut lt_out = vec.Vec::<u32>.with_capacity(nl);
+        let li = ast.local_init.as_slice();
+        for j in 0..nl {
+            lt_out.push(if li[j] == NONE then UNK else li[j]);
+        }
+        return CheckResult.{
+            node_ty: vec.Vec::<u32>.new(),
+            local_ty: lt_out,
+            diags: TypeDiag.new(),
+            rounds: 0,
+        };
+    }
+
+    let buckets = bucket_by_depth(ast.depth.as_slice());
+    let nb = buckets.num_buckets();
+    let ch = if chunk_size == 0 then 1usize else chunk_size;
+
+    let mut nty = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut hint = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut lit_rep = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut top_lit = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut req_tag = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut req_a = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut req_b = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut has_req = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut d_code = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut d_exp = vec.Vec::<atomic.U32>.with_capacity(n);
+    let mut d_fnd = vec.Vec::<atomic.U32>.with_capacity(n);
+    {
+        let ks = ast.kind.as_slice();
+        let e0s = ast.extra0.as_slice();
+        for i in 0..n {
+            let k = ks[i];
+            let e0 = e0s[i];
+            let mut init_t = UNK;
+            let mut init_r = NONE;
+            if k == NK_INT_LIT {
+                if e0 != NONE {
+                    init_t = e0;
+                } else {
+                    init_t = LIT_INT;
+                    init_r = i as% u32;
+                }
+            } else if k == NK_FLOAT_LIT {
+                if e0 != NONE {
+                    init_t = e0;
+                } else {
+                    init_t = LIT_FLOAT;
+                    init_r = i as% u32;
+                }
+            } else if k == NK_BOOL_LIT {
+                init_t = env.t_bool;
+            } else if k == NK_CHAR_LIT {
+                init_t = env.t_char;
+            } else if k == NK_STR_LIT {
+                init_t = env.t_ref_str;
+            } else if k == NK_UNIT {
+                init_t = env.t_unit;
+            }
+            nty.push(atomic.U32.new(init_t));
+            hint.push(atomic.U32.new(NONE));
+            lit_rep.push(atomic.U32.new(init_r));
+            top_lit.push(atomic.U32.new(init_r));
+            req_tag.push(atomic.U32.new(0));
+            req_a.push(atomic.U32.new(0));
+            req_b.push(atomic.U32.new(0));
+            has_req.push(atomic.U32.new(0));
+            d_code.push(atomic.U32.new(0));
+            d_exp.push(atomic.U32.new(0));
+            d_fnd.push(atomic.U32.new(0));
+        }
+    }
+
+    let mut local_ty = vec.Vec::<atomic.U32>.with_capacity(nl);
+    {
+        let li = ast.local_init.as_slice();
+        for j in 0..nl {
+            local_ty.push(atomic.U32.new(if li[j] == NONE then UNK else li[j]));
+        }
+    }
+
+    let max_rounds = buckets.num_buckets() + nl + 4;
+    let mut rounds: u32 = 0;
+    for _ in 0..max_rounds {
+        rounds = rounds + 1;
+        let round_changed = atomic.U32.new(0);
+        run_top_down(&*env, ast, &buckets, ch, nty.as_slice(), hint.as_slice(), lit_rep.as_slice(), top_lit.as_slice(), &round_changed);
+
+        // Bottom-up type synthesis across depth buckets (nb - 1 ..= 0).
+        let mut b = nb;
+        while b > 0 {
+            b = b - 1;
+            let (blo, bhi) = buckets.bucket_range(b);
+            let blen = bhi - blo;
+            let ncb = (blen - 1) / ch + 1;
+            let level_req = atomic.U32.new(0);
+            {
+                let ord = buckets.ord.as_slice();
+                let nt = nty.as_slice();
+                let hn = hint.as_slice();
+                let lrs = lit_rep.as_slice();
+                let lts = local_ty.as_slice();
+                let rtg = req_tag.as_slice();
+                let ra = req_a.as_slice();
+                let rb = req_b.as_slice();
+                let hr = has_req.as_slice();
+                let er = &*env;
+                thread.par_for(0, ncb, fn(c: usize) {
+                    let lo = c * ch;
+                    let hi = if blen - lo < ch then blen else lo + ch;
+                    for off_k in lo..hi {
+                        let node = ord[blo + off_k] as usize;
+                        let old_t = nt[node].load();
+                        let old_r = lrs[node].load();
+                        let (new_t, new_r) = eval_bottom_up_node(er, ast, node, nt, hn, lrs, lts, rtg, ra, rb, hr, &level_req);
+                        if hr[node].load() == 0 && new_t != old_t {
+                            nt[node].store(new_t);
+                            round_changed.store(1);
+                        }
+                        if new_r != old_r { lrs[node].store(new_r); }
+                        if ast.kind.as_slice()[node] == NK_LET {
+                            let slot = ast.extra0.as_slice()[node] as usize;
+                            let ann = ast.extra1.as_slice()[node];
+                            let ks = ast.node_kids(node);
+                            if slot < lts.len() {
+                                let target = if ann != NONE then ann else if ks.len() > 0 && (er.is_concrete(nt[ks[0] as usize].load()) || nt[ks[0] as usize].load() == ERR) then nt[ks[0] as usize].load() else UNK;
+                                if target != UNK && lts[slot].load() != target {
+                                    lts[slot].store(target);
+                                    round_changed.store(1);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+            if level_req.load() != 0 {
+                let ord = buckets.ord.as_slice();
+                let nt = nty.as_slice();
+                let rtg = req_tag.as_slice();
+                let ra = req_a.as_slice();
+                let rb = req_b.as_slice();
+                let hr = has_req.as_slice();
+                for idx_k in blo..bhi {
+                    let node = ord[idx_k] as usize;
+                    if hr[node].load() != 0 {
+                        hr[node].store(0);
+                        let new_t = env.intern(rtg[node].load() as% u8, ra[node].load(), rb[node].load());
+                        if nt[node].load() != new_t {
+                            nt[node].store(new_t);
+                            round_changed.store(1);
+                        }
+                    }
+                }
+            }
+        }
+        if round_changed.load() == 0 { break; }
+    }
+
+    let dummy = atomic.U32.new(0);
+    run_top_down(&*env, ast, &buckets, ch, nty.as_slice(), hint.as_slice(), lit_rep.as_slice(), top_lit.as_slice(), &dummy);
+    run_diag_passes(&*env, ast, ch, nty.as_slice(), hint.as_slice(), lit_rep.as_slice(), top_lit.as_slice(), d_code.as_slice(), d_exp.as_slice(), d_fnd.as_slice());
+
+    let mut out_ty = vec.Vec::<u32>.with_capacity(n);
+    let mut has_diag = vec.Vec::<bool>.with_capacity(n);
+    {
+        let nt = nty.as_slice();
+        let dc = d_code.as_slice();
+        for i in 0..n {
+            let t = nt[i].load();
+            out_ty.push(if is_lit_ty(t) || t == UNK then ERR else t);
+            has_diag.push(dc[i].load() != 0);
+        }
+    }
+
+    let mut out_loc = vec.Vec::<u32>.with_capacity(nl);
+    {
+        let lts = local_ty.as_slice();
+        for j in 0..nl {
+            let t = lts[j].load();
+            out_loc.push(if is_lit_ty(t) || t == UNK then ERR else t);
+        }
+    }
+
+    let diag_ids = select.indices(has_diag.as_slice());
+    let mut raw_diags = TypeDiag.new();
+    {
+        let dis = diag_ids.as_slice();
+        let fs = ast.file.as_slice();
+        let os = ast.off.as_slice();
+        let dc = d_code.as_slice();
+        let de = d_exp.as_slice();
+        let df = d_fnd.as_slice();
+        for k in 0..dis.len() {
+            let i = dis[k] as usize;
+            raw_diags.code.push(dc[i].load() as% u16);
+            raw_diags.file.push(fs[i]);
+            raw_diags.off.push(os[i]);
+            raw_diags.node.push(dis[k]);
+            raw_diags.expected.push(de[i].load());
+            raw_diags.found.push(df[i].load());
+        }
+    }
+
+    return CheckResult.{
+        node_ty: out_ty,
+        local_ty: out_loc,
+        diags: sort_type_diags(&raw_diags),
+        rounds: rounds,
+    };
+}

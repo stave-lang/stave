@@ -1,0 +1,90 @@
+// Lookup-only hash index: exact probe and duplicate chain order across parallel builds.
+import hindex;
+import test_util;
+import std.debug;
+import std.idx;
+import std.vec;
+
+fn check_index_dense(keys: &[u64], range: usize, what: &str) {
+    let hi = hindex.HashIndex.build(keys);
+    debug.assert(hi.len() == keys.len(), what);
+
+    let mut buckets = vec.Vec::<vec.Vec<u32>>.with_capacity(range);
+    for _ in 0..range {
+        buckets.push(vec.Vec::<u32>.new());
+    }
+    for i in 0..keys.len() {
+        buckets.as_mut_slice()[keys[i] as usize].push(i as% u32);
+    }
+
+    for k in 0..range {
+        let exp = buckets.get_ref(k).as_slice();
+        let mut got = hi.probe(k as u64);
+        for j in 0..exp.len() {
+            debug.assert(got == exp[j], what);
+            got = hi.probe_after(k as u64, got);
+        }
+        debug.assert(got == idx.NONE, what);
+    }
+    debug.assert(hi.probe(range as u64 + 999) == idx.NONE, what);
+    debug.assert(hi.probe_after(0, idx.NONE) == idx.NONE, what);
+}
+
+test fn empty() {
+    let hi = hindex.HashIndex.build(&[0u64; 0]);
+    debug.assert(hi.len() == 0, "empty len");
+    debug.assert(hi.probe(0) == idx.NONE && hi.probe(42) == idx.NONE, "empty probe");
+    debug.assert(hi.probe_after(0, 0) == idx.NONE, "empty probe_after");
+}
+
+test fn one_key() {
+    let hi = hindex.HashIndex.build(&[12345u64]);
+    debug.assert(hi.len() == 1, "one len");
+    debug.assert(hi.probe(12345) == 0, "one hit");
+    debug.assert(hi.probe(99999) == idx.NONE, "one miss");
+    debug.assert(hi.probe_after(12345, 0) == idx.NONE, "one after");
+}
+
+test fn extreme_keys() {
+    let ks = [0u64, ~0u64, 0, ~0u64, 0x8000_0000_0000_0000u64];
+    let hi = hindex.HashIndex.build(&ks);
+    debug.assert(hi.probe(0) == 0 && hi.probe_after(0, 0) == 2 && hi.probe_after(0, 2) == idx.NONE, "zero chain");
+    debug.assert(hi.probe(~0u64) == 1 && hi.probe_after(~0u64, 1) == 3 && hi.probe_after(~0u64, 3) == idx.NONE, "max chain");
+    debug.assert(hi.probe(0x8000_0000_0000_0000u64) == 4, "msb key");
+}
+
+test fn duplicates_in_order() {
+    let ks = [9u64, 3, 9, 5, 9, 3, 9];
+    let hi = hindex.HashIndex.build(&ks);
+    debug.assert(hi.probe(9) == 0, "first 9");
+    debug.assert(hi.probe_after(9, 0) == 2, "second 9");
+    debug.assert(hi.probe_after(9, 1) == 2, "after gap");
+    debug.assert(hi.probe_after(9, 2) == 4, "third 9");
+    debug.assert(hi.probe_after(9, 4) == 6, "fourth 9");
+    debug.assert(hi.probe_after(9, 6) == idx.NONE, "end of 9");
+}
+
+test fn random_columns() {
+    let mut r = test_util.Rng.new(0x41ad_e001_5555_6666);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let ks = test_util.keys_u64(&mut r, n, 128);
+        check_index_dense(ks.as_slice(), 128, "par dense hindex");
+    }
+}
+
+test fn many_keys() {
+    let mut r = test_util.Rng.new(0x41ad_e002_7777_8888);
+    let n: usize = 8192;
+    let ks = test_util.keys_u64(&mut r, n, 1_000_000_000);
+    let hi = hindex.HashIndex.build(ks.as_slice());
+    debug.assert(hi.len() == n, "many_keys len");
+    let mut i: usize = 0;
+    while i < n {
+        let key = ks.as_slice()[i];
+        let p = hi.probe(key);
+        debug.assert(p <= (i as% u32) && ks.as_slice()[p as usize] == key, "many_keys hit");
+        i = i + 13;
+    }
+    debug.assert(hi.probe(1_000_000_001) == idx.NONE, "many_keys miss");
+}

@@ -1,0 +1,118 @@
+// Prefix sums over unsigned columns. Sums trap `Overflow` like `+`; for unsigned values that
+// happens iff the total does not fit, whatever order the parts are added in.
+//
+// Above PAR_THRESHOLD, a two-level chunked scan sums disjoint chunks in parallel, scans the
+// chunk totals sequentially, and distributes the chunk prefixes in parallel.
+import col;
+import word;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+fn seq_scan<T: word.Word + Copy>(xs: &mut [T], inclusive: bool) -> T {
+    let mut acc = T.zero();
+    for i in 0..xs.len() {
+        let x = xs[i];
+        if inclusive {
+            acc = acc.plus(x);
+            xs[i] = acc;
+        } else {
+            xs[i] = acc;
+            acc = acc.plus(x);
+        }
+    }
+    return acc;
+}
+
+fn scan_in_place<T: word.Word + Copy>(xs: &mut [T], inclusive: bool) -> T {
+    let n = xs.len();
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || sz == 0 {
+        return seq_scan(xs, inclusive);
+    }
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let mut chunk_sums = col.filled(num_chunks, T.zero());
+    let xs_base = mem.slice_ptr_mut(xs) as usize;
+    let sums_base = mem.slice_ptr_mut(chunk_sums.as_mut_slice()) as usize;
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut s = T.zero();
+        for i in lo..hi {
+            let x = unsafe("xs[lo..hi] lies inside borrowed xs and stays immutable in pass 1") *((xs_base + i * sz) as *const T);
+            s = s.plus(x);
+        }
+        let dst = (sums_base + c * sz) as *mut T;
+        unsafe("chunk c exclusively owns chunk_sums[c]") { *dst = s; }
+    });
+    let total = seq_scan(chunk_sums.as_mut_slice(), false);
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut acc = unsafe("chunk_sums[c] is read-only in pass 3") *((sums_base + c * sz) as *const T);
+        for i in lo..hi {
+            let p = (xs_base + i * sz) as *mut T;
+            let x = unsafe("chunk c exclusively owns xs[lo..hi] in pass 3") *p;
+            if inclusive {
+                acc = acc.plus(x);
+                unsafe("chunk c exclusively owns xs[lo..hi] in pass 3") { *p = acc; }
+            } else {
+                unsafe("chunk c exclusively owns xs[lo..hi] in pass 3") { *p = acc; }
+                if i + 1 < hi { acc = acc.plus(x); }
+            }
+        }
+    });
+    return total;
+}
+
+// xs[i] becomes the sum of xs[0..i] (xs[0] becomes zero); returns the total of all of xs.
+pub fn exclusive_in_place<T: word.Word + Copy>(xs: &mut [T]) -> T {
+    return scan_in_place(xs, false);
+}
+
+// xs[i] becomes the sum of xs[0..=i]; returns the total (zero for an empty column).
+pub fn inclusive_in_place<T: word.Word + Copy>(xs: &mut [T]) -> T {
+    return scan_in_place(xs, true);
+}
+
+// out[i] = sum of xs[0..i]; the same length as xs.
+pub fn exclusive<T: word.Word + Copy>(xs: &[T]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    let _ = exclusive_in_place(out.as_mut_slice());
+    return out;
+}
+
+// out[i] = sum of xs[0..=i]; the same length as xs.
+pub fn inclusive<T: word.Word + Copy>(xs: &[T]) -> vec.Vec<T> {
+    let mut out = vec.Vec::<T>.with_capacity(xs.len());
+    out.extend_from_slice(xs);
+    let _ = inclusive_in_place(out.as_mut_slice());
+    return out;
+}
+
+// Row offsets from row lengths: n + 1 entries, out[0] = 0, out[i + 1] = out[i] + counts[i]; row i
+// is out[i]..out[i + 1] and out[n] is the total.
+pub fn offsets<T: word.Word + Copy>(counts: &[T]) -> vec.Vec<T> {
+    let n = counts.len();
+    let mut out = vec.Vec::<T>.with_capacity(n + 1);
+    if n < PAR_THRESHOLD {
+        let mut acc = T.zero();
+        out.push(acc);
+        for i in 0..n {
+            acc = acc.plus(counts[i]);
+            out.push(acc);
+        }
+        return out;
+    }
+    out.extend_from_slice(counts);
+    out.push(T.zero());
+    let total = exclusive_in_place(&mut out.as_mut_slice()[0..n]);
+    out.as_mut_slice()[n] = total;
+    return out;
+}

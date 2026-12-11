@@ -1,0 +1,66 @@
+// Columns: construction and the length rule shared by the other modules.
+import std.debug;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+// A column of n copies of x. Above PAR_THRESHOLD, workers fill disjoint chunks of 1..n from
+// slot 0; the output depends only on n and x, never on worker scheduling.
+pub fn filled<T: Copy>(n: usize, x: T) -> vec.Vec<T> {
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || sz == 0 {
+        let mut v = vec.Vec::<T>.with_capacity(n);
+        let blk = [x; 64];
+        let mut k = n;
+        while k >= 64 {
+            v.extend_from_slice(&blk);
+            k = k - 64;
+        }
+        v.extend_from_slice(&blk[0..k]);
+        return v;
+    }
+    let mut v = vec.Vec::<T>.with_capacity(n);
+    v.push(x);
+    let base = mem.slice_ptr_mut(v.as_mut_slice()) as usize;
+    let rem = n - 1;
+    let ch = if rem <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (rem + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (rem + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = 1 + c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let val = unsafe("slot 0 holds initialized x and stays read-only while par_for runs") *(base as *const T);
+        for i in lo..hi {
+            let p = (base + i * sz) as *mut T;
+            unsafe("slots 1..n are disjoint across chunks and within allocated capacity") { p.write(val); }
+        }
+    });
+    unsafe("all n slots 0..n were initialized within capacity") { v.set_len(n); }
+    return v;
+}
+
+// The ids 0..n in order. Parallelized above PAR_THRESHOLD; each slot is written by its index.
+pub fn iota(n: usize) -> vec.Vec<u32> {
+    let _ = ids(n);
+    let mut v = filled(n, 0u32);
+    if n < PAR_THRESHOLD {
+        let s = v.as_mut_slice();
+        for i in 0..s.len() {
+            s[i] = i as% u32;
+        }
+        return v;
+    }
+    thread.par_for_mut(v.as_mut_slice(), fn(i: usize, dst: &mut u32) {
+        *dst = i as% u32;
+    });
+    return v;
+}
+
+// n as an id or offset: traps `Assert` unless n <= u32::MAX.
+pub fn ids(n: usize) -> u32 {
+    debug.assert(n <= 0xffff_ffff, "length does not fit a u32 id");
+    return n as% u32;
+}

@@ -1,0 +1,1312 @@
+// Chunked data-parallel Stave lexer using `std.thread` + `prims.scan` with DFA carry-state
+// propagation across arbitrary byte boundaries. Produces deterministic `(kind, start, end, line)`
+// token columns and lexical errors matching `stage1/src/lex.stv` and `terminals` regardless of
+// chunk count.
+import tables;
+import prims.col;
+import prims.scan;
+import std.debug;
+import std.mem;
+import std.thread;
+import std.vec;
+
+pub const KIND_ERROR: u16 = tables.NTERM as% u16;
+pub const NO_KIND: u16 = 255;
+
+pub const E_INVALID_UTF8: u16 = 1;
+pub const E_TOO_LARGE: u16 = 2;
+pub const E_EOF_IN_LITERAL: u16 = 3;
+pub const E_BAD_HOLE: u16 = 6;
+pub const E_NEWLINE_IN_LITERAL: u16 = 15;
+pub const E_BOM: u16 = 17;
+pub const E_BAD_CHAR: u16 = 18;
+pub const E_LIFETIME: u16 = 24;
+pub const E_BLOCK_COMMENT: u16 = 29;
+
+pub const STOP_NONE: u8 = 0;
+pub const STOP_TOO_LARGE: u8 = 1;
+pub const STOP_INVALID_UTF8: u8 = 2;
+
+const MAX_FILE_LEN: usize = 0xffff_ffff;
+const OPEN_PRIOR: u32 = 0xffff_fffe;
+const NONE: u32 = 0xffff_ffff;
+
+// Byte classes.
+const C_IDCONT: u8 = 1;
+const C_IDSTART: u8 = 2;
+const C_DIGIT: u8 = 4;
+const C_WS: u8 = 8;
+const C_BAD: u8 = 16;
+
+// ASCII byte constants.
+const B_TAB: u8 = 9;
+const B_NL: u8 = 10;
+const B_CR: u8 = 13;
+const B_SPACE: u8 = 32;
+const B_BANG: u8 = 33;
+const B_DQUOTE: u8 = 34;
+const B_HASH: u8 = 35;
+const B_PERCENT: u8 = 37;
+const B_AMP: u8 = 38;
+const B_QUOTE: u8 = 39;
+const B_LPAREN: u8 = 40;
+const B_RPAREN: u8 = 41;
+const B_STAR: u8 = 42;
+const B_PLUS: u8 = 43;
+const B_COMMA: u8 = 44;
+const B_MINUS: u8 = 45;
+const B_DOT: u8 = 46;
+const B_SLASH: u8 = 47;
+const B_0: u8 = 48;
+const B_9: u8 = 57;
+const B_COLON: u8 = 58;
+const B_SEMI: u8 = 59;
+const B_LT: u8 = 60;
+const B_EQ: u8 = 61;
+const B_GT: u8 = 62;
+const B_QUESTION: u8 = 63;
+const B_UPPER_E: u8 = 69;
+const B_LBRACKET: u8 = 91;
+const B_BACKSLASH: u8 = 92;
+const B_RBRACKET: u8 = 93;
+const B_CARET: u8 = 94;
+const B_UNDERSCORE: u8 = 95;
+const B_A: u8 = 97;
+const B_B: u8 = 98;
+const B_E: u8 = 101;
+const B_F: u8 = 102;
+const B_O: u8 = 111;
+const B_S: u8 = 115;
+const B_X: u8 = 120;
+const B_LBRACE: u8 = 123;
+const B_PIPE: u8 = 124;
+const B_RBRACE: u8 = 125;
+const B_TILDE: u8 = 126;
+
+// DFA states.
+const S_CODE: u8 = 0;
+const S_CODE_DOT: u8 = 1;
+const S_LINE_COMMENT: u8 = 2;
+const S_BLOCK_COMMENT: u8 = 3;
+const S_BLOCK_COMMENT_STAR: u8 = 4;
+const S_STR: u8 = 5;
+const S_STR_ESC: u8 = 6;
+const S_FMT: u8 = 7;
+const S_FMT_ESC: u8 = 8;
+const S_FMT_HOLE: u8 = 9;
+const S_FMT_HOLE_ESC: u8 = 10;
+const S_CHAR_HEAD: u8 = 11;
+const S_CHAR: u8 = 12;
+const S_CHAR_ESC: u8 = 13;
+const S_CHAR_MAYBE_LIFE: u8 = 14;
+const S_W_A: u8 = 15;
+const S_W_AS: u8 = 16;
+const S_W_F: u8 = 17;
+const S_WORD: u8 = 18;
+const S_NUM_ZERO: u8 = 19;
+const S_NUM_DEC: u8 = 20;
+const S_NUM_DEC_DOT: u8 = 21;
+const S_NUM_DEC_E: u8 = 22;
+const S_NUM_DEC_E_PLUS: u8 = 23;
+const S_NUM_DEC_E_MINUS: u8 = 24;
+const S_NUM_INT_SUF: u8 = 25;
+const S_NUM_FRAC: u8 = 26;
+const S_NUM_FLOAT_E: u8 = 27;
+const S_NUM_FLOAT_E_PLUS: u8 = 28;
+const S_NUM_FLOAT_E_MINUS: u8 = 29;
+const S_NUM_FLOAT_EXP: u8 = 30;
+const S_NUM_FLOAT_SUF: u8 = 31;
+const S_P_BANG: u8 = 32;
+const S_P_PCT: u8 = 33;
+const S_P_AMP: u8 = 34;
+const S_P_STAR: u8 = 35;
+const S_P_PLUS: u8 = 36;
+const S_P_MINUS: u8 = 37;
+const S_P_OP_PCT: u8 = 38;
+const S_P_OP_PIPE: u8 = 39;
+const S_P_DOT: u8 = 40;
+const S_P_DOT2: u8 = 41;
+const S_P_SLASH: u8 = 42;
+const S_P_COLON: u8 = 43;
+const S_P_LT: u8 = 44;
+const S_P_LTLT: u8 = 45;
+const S_P_LTLTP: u8 = 46;
+const S_P_EQ: u8 = 47;
+const S_P_GT: u8 = 48;
+const S_P_GTGT: u8 = 49;
+const S_P_CARET: u8 = 50;
+const S_P_PIPE: u8 = 51;
+const S_BAD: u8 = 52;
+const NSTATES: usize = 53;
+
+// Packed DFA transition actions (high byte of trans[s * 256 + b]).
+const ACT_CONT: u8 = 0;
+const ACT_START: u8 = 1;
+const ACT_EMIT1: u8 = 2;
+const ACT_FINISH: u8 = 3;
+const ACT_COMMENT: u8 = 4;
+const ACT_B0_CODE: u8 = 5;
+const ACT_B0_DOT: u8 = 6;
+const ACT_B1_DOT: u8 = 7;
+const ACT_B1_PLUS: u8 = 8;
+const ACT_B1_MINUS: u8 = 9;
+
+pub struct LexOut {
+    pub kind: vec.Vec<u16>,
+    pub start: vec.Vec<u32>,
+    pub end: vec.Vec<u32>,
+    pub line: vec.Vec<u32>,
+    pub err_code: vec.Vec<u16>,
+    pub err_start: vec.Vec<u32>,
+    pub err_end: vec.Vec<u32>,
+    pub stop: u8,
+    pub chunks_used: usize,
+    pub fallbacks: usize,
+}
+
+impl LexOut {
+    pub fn len(&self) -> usize {
+        return self.kind.len();
+    }
+
+    pub fn tokens_eq(&self, other: &LexOut) -> bool {
+        return self.stop == other.stop
+            && self.kind.as_slice().eq(other.kind.as_slice())
+            && self.start.as_slice().eq(other.start.as_slice())
+            && self.end.as_slice().eq(other.end.as_slice())
+            && self.line.as_slice().eq(other.line.as_slice())
+            && self.err_code.as_slice().eq(other.err_code.as_slice())
+            && self.err_start.as_slice().eq(other.err_start.as_slice())
+            && self.err_end.as_slice().eq(other.err_end.as_slice());
+    }
+}
+
+pub struct Dfa {
+    trans: vec.Vec<u16>,
+    class: [u8; 256],
+    first_lo: [u16; 256],
+    first_hi: [u16; 256],
+    text: vec.Vec<u8>,
+    text_off: vec.Vec<u32>,
+    is_class: vec.Vec<bool>,
+}
+
+fn tr(act: u8, st: u8) -> u16 {
+    return ((act as u16) << 8) | (st as u16);
+}
+
+fn is_punct(b: u8) -> bool {
+    return match b {
+        33 | 37 | 38 | 40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 58 | 59 | 60 | 61 | 62 | 63 | 91 | 93 | 94 | 123 | 124 | 125 | 126 => true,
+        _ => false,
+    };
+}
+
+fn class_table() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    for i in 0usize..256 {
+        let b = i as% u8;
+        let mut c: u8 = 0;
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == B_UNDERSCORE { c = c | C_IDSTART | C_IDCONT; }
+        if b >= B_0 && b <= B_9 { c = c | C_DIGIT | C_IDCONT; }
+        if b == B_SPACE || b == B_TAB || b == B_CR || b == B_NL { c = c | C_WS; }
+        if c == 0 && !is_punct(b) && b != B_DQUOTE && b != B_QUOTE { c = c | C_BAD; }
+        t[i] = c;
+    }
+    return t;
+}
+
+fn set_row(trans: &mut [u16], st: u8, val: u16) {
+    let base = (st as usize) * 256;
+    for b in 0usize..256 {
+        trans[base + b] = val;
+    }
+}
+
+fn set_tr(trans: &mut [u16], st: u8, b: u8, val: u16) {
+    trans[(st as usize) * 256 + (b as usize)] = val;
+}
+
+fn fill_code_row(trans: &mut [u16], cls: &[u8; 256], st: u8, after_dot: bool) {
+    let base = (st as usize) * 256;
+    for i in 0usize..256 {
+        let b = i as% u8;
+        let c = cls[i];
+        let mut v: u16 = tr(ACT_EMIT1, S_CODE);
+        if c & C_WS != 0 {
+            v = tr(ACT_CONT, S_CODE);
+        } else if c & C_DIGIT != 0 {
+            if after_dot {
+                v = tr(ACT_START, S_NUM_INT_SUF);
+            } else if b == B_0 {
+                v = tr(ACT_START, S_NUM_ZERO);
+            } else {
+                v = tr(ACT_START, S_NUM_DEC);
+            }
+        } else if c & C_IDSTART != 0 {
+            if b == B_A {
+                v = tr(ACT_START, S_W_A);
+            } else if b == B_F {
+                v = tr(ACT_START, S_W_F);
+            } else {
+                v = tr(ACT_START, S_WORD);
+            }
+        } else if c & C_BAD != 0 {
+            v = tr(ACT_START, S_BAD);
+        } else if b == B_DQUOTE {
+            v = tr(ACT_START, S_STR);
+        } else if b == B_QUOTE {
+            v = tr(ACT_START, S_CHAR_HEAD);
+        } else if b == B_BANG {
+            v = tr(ACT_START, S_P_BANG);
+        } else if b == B_PERCENT {
+            v = tr(ACT_START, S_P_PCT);
+        } else if b == B_AMP {
+            v = tr(ACT_START, S_P_AMP);
+        } else if b == B_STAR {
+            v = tr(ACT_START, S_P_STAR);
+        } else if b == B_PLUS {
+            v = tr(ACT_START, S_P_PLUS);
+        } else if b == B_MINUS {
+            v = tr(ACT_START, S_P_MINUS);
+        } else if b == B_DOT {
+            v = tr(ACT_START, S_P_DOT);
+        } else if b == B_SLASH {
+            v = tr(ACT_START, S_P_SLASH);
+        } else if b == B_COLON {
+            v = tr(ACT_START, S_P_COLON);
+        } else if b == B_LT {
+            v = tr(ACT_START, S_P_LT);
+        } else if b == B_EQ {
+            v = tr(ACT_START, S_P_EQ);
+        } else if b == B_GT {
+            v = tr(ACT_START, S_P_GT);
+        } else if b == B_CARET {
+            v = tr(ACT_START, S_P_CARET);
+        } else if b == B_PIPE {
+            v = tr(ACT_START, S_P_PIPE);
+        }
+        trans[base + i] = v;
+    }
+}
+
+fn fill_idcont(trans: &mut [u16], cls: &[u8; 256], st: u8, cont_st: u8) {
+    set_row(trans, st, tr(ACT_B0_CODE, 0));
+    for i in 0usize..256 {
+        if cls[i] & C_IDCONT != 0 {
+            set_tr(trans, st, i as% u8, tr(ACT_CONT, cont_st));
+        }
+    }
+}
+
+fn fill_digits_or_suf(trans: &mut [u16], cls: &[u8; 256], st: u8, digit_st: u8, suf_st: u8, is_dec: bool) {
+    set_row(trans, st, tr(ACT_B0_CODE, 0));
+    for i in 0usize..256 {
+        let b = i as% u8;
+        if cls[i] & C_DIGIT != 0 || b == B_UNDERSCORE {
+            set_tr(trans, st, b, tr(ACT_CONT, digit_st));
+        } else if cls[i] & C_IDCONT != 0 {
+            set_tr(trans, st, b, tr(ACT_CONT, suf_st));
+        }
+    }
+    if is_dec {
+        set_tr(trans, st, B_DOT, tr(ACT_CONT, S_NUM_DEC_DOT));
+        set_tr(trans, st, B_E, tr(ACT_CONT, S_NUM_DEC_E));
+        set_tr(trans, st, B_UPPER_E, tr(ACT_CONT, S_NUM_DEC_E));
+    }
+}
+
+fn fill_exp_e(trans: &mut [u16], cls: &[u8; 256], st: u8, plus_st: u8, minus_st: u8, suf_st: u8) {
+    set_row(trans, st, tr(ACT_B0_CODE, 0));
+    for i in 0usize..256 {
+        let b = i as% u8;
+        if cls[i] & C_DIGIT != 0 {
+            set_tr(trans, st, b, tr(ACT_CONT, S_NUM_FLOAT_EXP));
+        } else if cls[i] & C_IDCONT != 0 {
+            set_tr(trans, st, b, tr(ACT_CONT, suf_st));
+        }
+    }
+    set_tr(trans, st, B_PLUS, tr(ACT_CONT, plus_st));
+    set_tr(trans, st, B_MINUS, tr(ACT_CONT, minus_st));
+}
+
+fn fill_exp_sign(trans: &mut [u16], cls: &[u8; 256], st: u8, b1_act: u8) {
+    set_row(trans, st, tr(b1_act, 0));
+    for i in 0usize..256 {
+        if cls[i] & C_DIGIT != 0 {
+            set_tr(trans, st, i as% u8, tr(ACT_CONT, S_NUM_FLOAT_EXP));
+        }
+    }
+}
+
+fn build_trans(cls: &[u8; 256]) -> vec.Vec<u16> {
+    let mut trans = col.filled(NSTATES * 256, 0u16);
+    let t = trans.as_mut_slice();
+
+    fill_code_row(t, cls, S_CODE, false);
+    fill_code_row(t, cls, S_CODE_DOT, true);
+
+    set_row(t, S_LINE_COMMENT, tr(ACT_CONT, S_LINE_COMMENT));
+    set_tr(t, S_LINE_COMMENT, B_NL, tr(ACT_CONT, S_CODE));
+
+    set_row(t, S_BLOCK_COMMENT, tr(ACT_CONT, S_BLOCK_COMMENT));
+    set_tr(t, S_BLOCK_COMMENT, B_STAR, tr(ACT_CONT, S_BLOCK_COMMENT_STAR));
+    set_tr(t, S_BLOCK_COMMENT, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_BLOCK_COMMENT_STAR, tr(ACT_CONT, S_BLOCK_COMMENT));
+    set_tr(t, S_BLOCK_COMMENT_STAR, B_SLASH, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_BLOCK_COMMENT_STAR, B_STAR, tr(ACT_CONT, S_BLOCK_COMMENT_STAR));
+    set_tr(t, S_BLOCK_COMMENT_STAR, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_STR, tr(ACT_CONT, S_STR));
+    set_tr(t, S_STR, B_DQUOTE, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_STR, B_BACKSLASH, tr(ACT_CONT, S_STR_ESC));
+    set_tr(t, S_STR, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_STR_ESC, tr(ACT_CONT, S_STR));
+    set_tr(t, S_STR_ESC, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_FMT, tr(ACT_CONT, S_FMT));
+    set_tr(t, S_FMT, B_DQUOTE, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_FMT, B_BACKSLASH, tr(ACT_CONT, S_FMT_ESC));
+    set_tr(t, S_FMT, B_LBRACE, tr(ACT_CONT, S_FMT_HOLE));
+    set_tr(t, S_FMT, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_FMT_ESC, tr(ACT_CONT, S_FMT));
+    set_tr(t, S_FMT_ESC, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_FMT_HOLE, tr(ACT_CONT, S_FMT_HOLE));
+    set_tr(t, S_FMT_HOLE, B_RBRACE, tr(ACT_CONT, S_FMT));
+    set_tr(t, S_FMT_HOLE, B_DQUOTE, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_FMT_HOLE, B_BACKSLASH, tr(ACT_CONT, S_FMT_HOLE_ESC));
+    set_tr(t, S_FMT_HOLE, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_FMT_HOLE_ESC, tr(ACT_CONT, S_FMT_HOLE));
+    set_tr(t, S_FMT_HOLE_ESC, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_CHAR_HEAD, tr(ACT_CONT, S_CHAR));
+    for i in 0usize..256 {
+        if cls[i] & C_IDSTART != 0 {
+            set_tr(t, S_CHAR_HEAD, i as% u8, tr(ACT_CONT, S_CHAR_MAYBE_LIFE));
+        }
+    }
+    set_tr(t, S_CHAR_HEAD, B_QUOTE, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_CHAR_HEAD, B_BACKSLASH, tr(ACT_CONT, S_CHAR_ESC));
+    set_tr(t, S_CHAR_HEAD, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_CHAR, tr(ACT_CONT, S_CHAR));
+    set_tr(t, S_CHAR, B_QUOTE, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_CHAR, B_BACKSLASH, tr(ACT_CONT, S_CHAR_ESC));
+    set_tr(t, S_CHAR, B_NL, tr(ACT_B0_CODE, 0));
+
+    set_row(t, S_CHAR_ESC, tr(ACT_CONT, S_CHAR));
+    set_tr(t, S_CHAR_ESC, B_NL, tr(ACT_B0_CODE, 0));
+
+    fill_idcont(t, cls, S_CHAR_MAYBE_LIFE, S_CHAR_MAYBE_LIFE);
+    set_tr(t, S_CHAR_MAYBE_LIFE, B_QUOTE, tr(ACT_FINISH, S_CODE));
+
+    fill_idcont(t, cls, S_W_A, S_WORD);
+    set_tr(t, S_W_A, B_S, tr(ACT_CONT, S_W_AS));
+
+    fill_idcont(t, cls, S_W_AS, S_WORD);
+    set_tr(t, S_W_AS, B_PERCENT, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_W_AS, B_PIPE, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_W_AS, B_QUESTION, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_W_AS, B_TILDE, tr(ACT_FINISH, S_CODE));
+
+    fill_idcont(t, cls, S_W_F, S_WORD);
+    set_tr(t, S_W_F, B_DQUOTE, tr(ACT_CONT, S_FMT));
+
+    fill_idcont(t, cls, S_WORD, S_WORD);
+
+    fill_digits_or_suf(t, cls, S_NUM_ZERO, S_NUM_DEC, S_NUM_INT_SUF, true);
+    set_tr(t, S_NUM_ZERO, B_X, tr(ACT_CONT, S_NUM_INT_SUF));
+    set_tr(t, S_NUM_ZERO, B_B, tr(ACT_CONT, S_NUM_INT_SUF));
+    set_tr(t, S_NUM_ZERO, B_O, tr(ACT_CONT, S_NUM_INT_SUF));
+
+    fill_digits_or_suf(t, cls, S_NUM_DEC, S_NUM_DEC, S_NUM_INT_SUF, true);
+
+    set_row(t, S_NUM_DEC_DOT, tr(ACT_B1_DOT, 0));
+    for i in 0usize..256 {
+        if cls[i] & C_DIGIT != 0 {
+            set_tr(t, S_NUM_DEC_DOT, i as% u8, tr(ACT_CONT, S_NUM_FRAC));
+        }
+    }
+
+    fill_exp_e(t, cls, S_NUM_DEC_E, S_NUM_DEC_E_PLUS, S_NUM_DEC_E_MINUS, S_NUM_INT_SUF);
+    fill_exp_sign(t, cls, S_NUM_DEC_E_PLUS, ACT_B1_PLUS);
+    fill_exp_sign(t, cls, S_NUM_DEC_E_MINUS, ACT_B1_MINUS);
+    fill_idcont(t, cls, S_NUM_INT_SUF, S_NUM_INT_SUF);
+
+    fill_digits_or_suf(t, cls, S_NUM_FRAC, S_NUM_FRAC, S_NUM_FLOAT_SUF, false);
+    set_tr(t, S_NUM_FRAC, B_E, tr(ACT_CONT, S_NUM_FLOAT_E));
+    set_tr(t, S_NUM_FRAC, B_UPPER_E, tr(ACT_CONT, S_NUM_FLOAT_E));
+
+    fill_exp_e(t, cls, S_NUM_FLOAT_E, S_NUM_FLOAT_E_PLUS, S_NUM_FLOAT_E_MINUS, S_NUM_FLOAT_SUF);
+    fill_exp_sign(t, cls, S_NUM_FLOAT_E_PLUS, ACT_B1_PLUS);
+    fill_exp_sign(t, cls, S_NUM_FLOAT_E_MINUS, ACT_B1_MINUS);
+    fill_digits_or_suf(t, cls, S_NUM_FLOAT_EXP, S_NUM_FLOAT_EXP, S_NUM_FLOAT_SUF, false);
+    fill_idcont(t, cls, S_NUM_FLOAT_SUF, S_NUM_FLOAT_SUF);
+
+    set_row(t, S_P_BANG, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_BANG, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_PCT, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_PCT, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_AMP, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_AMP, B_AMP, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_P_AMP, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_STAR, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_STAR, B_PERCENT, tr(ACT_CONT, S_P_OP_PCT));
+    set_tr(t, S_P_STAR, B_PIPE, tr(ACT_CONT, S_P_OP_PIPE));
+    set_tr(t, S_P_STAR, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_PLUS, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_PLUS, B_PERCENT, tr(ACT_CONT, S_P_OP_PCT));
+    set_tr(t, S_P_PLUS, B_PIPE, tr(ACT_CONT, S_P_OP_PIPE));
+    set_tr(t, S_P_PLUS, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_MINUS, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_MINUS, B_PERCENT, tr(ACT_CONT, S_P_OP_PCT));
+    set_tr(t, S_P_MINUS, B_PIPE, tr(ACT_CONT, S_P_OP_PIPE));
+    set_tr(t, S_P_MINUS, B_EQ, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_P_MINUS, B_GT, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_OP_PCT, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_OP_PCT, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_OP_PIPE, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_OP_PIPE, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_DOT, tr(ACT_B0_DOT, 0));
+    set_tr(t, S_P_DOT, B_DOT, tr(ACT_CONT, S_P_DOT2));
+    set_tr(t, S_P_DOT, B_LBRACE, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_DOT2, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_DOT2, B_DOT, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_P_DOT2, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_SLASH, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_SLASH, B_SLASH, tr(ACT_COMMENT, S_LINE_COMMENT));
+    set_tr(t, S_P_SLASH, B_STAR, tr(ACT_CONT, S_BLOCK_COMMENT));
+    set_tr(t, S_P_SLASH, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_COLON, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_COLON, B_COLON, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_LT, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_LT, B_LT, tr(ACT_CONT, S_P_LTLT));
+    set_tr(t, S_P_LT, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_LTLT, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_LTLT, B_PERCENT, tr(ACT_CONT, S_P_LTLTP));
+    set_tr(t, S_P_LTLT, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_LTLTP, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_LTLTP, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_EQ, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_EQ, B_EQ, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_P_EQ, B_GT, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_GT, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_GT, B_GT, tr(ACT_CONT, S_P_GTGT));
+    set_tr(t, S_P_GT, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_GTGT, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_GTGT, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_CARET, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_CARET, B_EQ, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_P_PIPE, tr(ACT_B0_CODE, 0));
+    set_tr(t, S_P_PIPE, B_EQ, tr(ACT_FINISH, S_CODE));
+    set_tr(t, S_P_PIPE, B_PIPE, tr(ACT_FINISH, S_CODE));
+
+    set_row(t, S_BAD, tr(ACT_B0_CODE, 0));
+    for i in 0usize..256 {
+        if cls[i] & C_BAD != 0 {
+            set_tr(t, S_BAD, i as% u8, tr(ACT_CONT, S_BAD));
+        }
+    }
+
+    // Resolve B0 actions so bits 0..7 hold the final next state after byte b.
+    for s in 0usize..NSTATES {
+        let row = s * 256;
+        for b in 0usize..256 {
+            let v = t[row + b];
+            let act = (v >> 8) as% u8;
+            if act == ACT_B0_CODE {
+                let ns = (t[(S_CODE as usize) * 256 + b] & 0xff) as% u8;
+                t[row + b] = tr(ACT_B0_CODE, ns);
+            } else if act == ACT_B0_DOT {
+                let ns = (t[(S_CODE_DOT as usize) * 256 + b] & 0xff) as% u8;
+                t[row + b] = tr(ACT_B0_DOT, ns);
+            }
+        }
+    }
+    // Resolve B1 actions after B0 actions are resolved on S_P_DOT, S_P_PLUS, and S_P_MINUS.
+    for s in 0usize..NSTATES {
+        let row = s * 256;
+        for b in 0usize..256 {
+            let v = t[row + b];
+            let act = (v >> 8) as% u8;
+            if act == ACT_B1_DOT {
+                let ns = (t[(S_P_DOT as usize) * 256 + b] & 0xff) as% u8;
+                t[row + b] = tr(ACT_B1_DOT, ns);
+            } else if act == ACT_B1_PLUS {
+                let ns = (t[(S_P_PLUS as usize) * 256 + b] & 0xff) as% u8;
+                t[row + b] = tr(ACT_B1_PLUS, ns);
+            } else if act == ACT_B1_MINUS {
+                let ns = (t[(S_P_MINUS as usize) * 256 + b] & 0xff) as% u8;
+                t[row + b] = tr(ACT_B1_MINUS, ns);
+            }
+        }
+    }
+
+    return trans;
+}
+
+pub fn dfa() -> Dfa {
+    let cls = class_table();
+    let trans = build_trans(&cls);
+    let mut text = vec.Vec::<u8>.new();
+    text.extend_from_slice(&tables.TERM_TEXT);
+    let mut off = vec.Vec::<u32>.new();
+    off.extend_from_slice(&tables.TERM_TEXT_OFF);
+    let mut is_cls = vec.Vec::<bool>.new();
+    is_cls.extend_from_slice(&tables.TERM_IS_CLASS);
+    let mut lo = [0u16; 256];
+    let mut hi = [0u16; 256];
+    for id in 0..tables.NTERM {
+        let a = off.as_slice()[id] as usize;
+        let f = text.as_slice()[a] as usize;
+        if hi[f] == 0 { lo[f] = id as% u16; }
+        hi[f] = (id + 1) as% u16;
+    }
+    return Dfa.{
+        trans: trans,
+        class: cls,
+        first_lo: lo,
+        first_hi: hi,
+        text: text,
+        text_off: off,
+        is_class: is_cls,
+    };
+}
+
+impl Dfa {
+    pub fn spelling(&self, id: usize) -> &[u8] from self {
+        let o = self.text_off.as_slice();
+        let a = o[id] as usize;
+        let b = o[id + 1] as usize;
+        return &self.text.as_slice()[a..b];
+    }
+
+    pub fn kind_name(&self, kind: u16) -> &[u8] from self {
+        if kind >= KIND_ERROR { return mem.str_bytes("ERROR"); }
+        return self.spelling(kind as usize);
+    }
+
+    fn is_idstart(&self, b: u8) -> bool {
+        return self.class[b as usize] & C_IDSTART != 0;
+    }
+
+    fn is_idcont(&self, b: u8) -> bool {
+        return self.class[b as usize] & C_IDCONT != 0;
+    }
+
+    fn lookup_fixed(&self, s: &[u8]) -> u16 {
+        if s.len() == 0 { return NO_KIND; }
+        let f = s[0] as usize;
+        let cls = self.is_class.as_slice();
+        for id in self.first_lo[f]..self.first_hi[f] {
+            let k = id as usize;
+            if !cls[k] && self.spelling(k).eq(s) { return id; }
+        }
+        return NO_KIND;
+    }
+
+    fn valid_hole(&self, src: &[u8], h: usize, end_lim: usize) -> usize {
+        let mut k = h + 1;
+        let mut head = true;
+        loop {
+            if k >= end_lim || !self.is_idstart(src[k]) { return 0; }
+            let s = k;
+            k = k + 1;
+            while k < end_lim && self.is_idcont(src[k]) { k = k + 1; }
+            if k == s + 1 && src[s] == B_UNDERSCORE { return 0; }
+            let kw = self.lookup_fixed(&src[s..k]);
+            if kw != NO_KIND && !(head && kw == (tables.T_KW_SELF as u16)) { return 0; }
+            head = false;
+            if k >= end_lim { return 0; }
+            let b = src[k];
+            if b == B_DOT {
+                k = k + 1;
+            } else if b == B_RBRACE {
+                return k + 1;
+            } else {
+                return 0;
+            }
+        }
+    }
+}
+
+fn hole_end_bounded(src: &[u8], h: usize, end_lim: usize) -> (usize, usize) {
+    let mut e = h + 1;
+    let mut text_end = end_lim;
+    let mut resume = end_lim;
+    loop {
+        if e >= end_lim { break; }
+        let b = src[e];
+        if b == B_RBRACE {
+            text_end = e;
+            resume = e + 1;
+            break;
+        }
+        if b == B_DQUOTE || b == B_NL {
+            text_end = e;
+            resume = e;
+            break;
+        }
+        e = e + (if b == B_BACKSLASH && e + 1 < end_lim && src[e + 1] != B_NL then 2 else 1);
+    }
+    return (text_end, resume);
+}
+
+fn line_end(src: &[u8], j: usize) -> usize {
+    let n = src.len();
+    if j >= n { return n; }
+    return match src[j..n].find_byte(B_NL) {
+        Option.Some(p) => j + p,
+        Option.None => n,
+    };
+}
+
+fn is_utf8_cont(b: u8) -> bool {
+    return b >= 0x80 && b <= 0xbf;
+}
+
+// Checks one UTF-8 character at src[i]; returns (ok, width_or_bad_len).
+fn utf8_step(src: &[u8], i: usize) -> (bool, usize) {
+    let n = src.len();
+    let c = src[i];
+    if c < 128 { return (true, 1); }
+    let w: usize = if c >= 0xc2 && c <= 0xdf then 2 else if c >= 0xe0 && c <= 0xef then 3 else if c >= 0xf0 && c <= 0xf4 then 4 else 0;
+    if w == 0 { return (false, 1); }
+    if i + 1 >= n { return (false, n - i); }
+    let c1 = src[i + 1];
+    let ok1 = if w == 2 then c1 >= 0x80 && c1 <= 0xbf else if c == 0xe0 then c1 >= 0xa0 && c1 <= 0xbf else if c == 0xed then c1 >= 0x80 && c1 <= 0x9f else if c == 0xf0 then c1 >= 0x90 && c1 <= 0xbf else if c == 0xf4 then c1 >= 0x80 && c1 <= 0x8f else c1 >= 0x80 && c1 <= 0xbf;
+    if !ok1 { return (false, 1); }
+    for k in 2..w {
+        if i + k >= n { return (false, n - i); }
+        let ck = src[i + k];
+        if ck < 128 || ck > 191 { return (false, k); }
+    }
+    return (true, w);
+}
+
+struct Utf8Res {
+    pos: usize,
+    bad_len: usize,
+}
+
+impl Copy for Utf8Res {}
+
+fn skip_leading_cont(src: &[u8], lo: usize) -> usize {
+    if lo == 0 || !is_utf8_cont(src[lo]) { return lo; }
+    let mut k: usize = 1;
+    while k <= 3 && k <= lo {
+        let p = lo - k;
+        if !is_utf8_cont(src[p]) {
+            let (ok, w) = utf8_step(src, p);
+            if ok && p + w > lo { return p + w; }
+            return lo;
+        }
+        k = k + 1;
+    }
+    return lo;
+}
+
+fn find_utf8_limit(src: &[u8], chunk_count: usize) -> (usize, usize) {
+    let n = src.len();
+    if n == 0 { return (0, 0); }
+    let mut m = if chunk_count == 0 then 1 else chunk_count;
+    if m > n { m = n; }
+    let mut res = col.filled(m, Utf8Res.{ pos: n, bad_len: 0 });
+    thread.par_for_mut(res.as_mut_slice(), fn(c: usize, out: &mut Utf8Res) {
+        let lo = (c * n) / m;
+        let hi = ((c + 1) * n) / m;
+        let mut i = if c == 0 then 0 else skip_leading_cont(src, lo);
+        while i < hi {
+            let (ok, w) = utf8_step(src, i);
+            if !ok {
+                *out = Utf8Res.{ pos: i, bad_len: w };
+                return;
+            }
+            i = i + w;
+        }
+        *out = Utf8Res.{ pos: n, bad_len: 0 };
+    });
+    let rs = res.as_slice();
+    let mut best_pos = n;
+    let mut best_len: usize = 0;
+    for c in 0..m {
+        if rs[c].pos < best_pos {
+            best_pos = rs[c].pos;
+            best_len = rs[c].bad_len;
+        }
+    }
+    return (best_pos, best_len);
+}
+
+struct ChunkSummary {
+    nl: u32,
+    map: [u8; 53],
+}
+
+impl Copy for ChunkSummary {}
+
+struct ChunkOut {
+    kind: vec.Vec<u16>,
+    start: vec.Vec<u32>,
+    end: vec.Vec<u32>,
+    line: vec.Vec<u32>,
+    err_code: vec.Vec<u16>,
+    err_start: vec.Vec<u32>,
+    err_end: vec.Vec<u32>,
+}
+
+fn empty_chunk_out() -> ChunkOut {
+    return ChunkOut.{
+        kind: vec.Vec::<u16>.new(),
+        start: vec.Vec::<u32>.new(),
+        end: vec.Vec::<u32>.new(),
+        line: vec.Vec::<u32>.new(),
+        err_code: vec.Vec::<u16>.new(),
+        err_start: vec.Vec::<u32>.new(),
+        err_end: vec.Vec::<u32>.new(),
+    };
+}
+
+fn summarize_chunk(d: &Dfa, src: &[u8], lo: usize, hi: usize) -> ChunkSummary {
+    let trans = d.trans.as_slice();
+    let mut nl: u32 = 0;
+    let mut k = NSTATES;
+    let mut slots = [0u8; 53];
+    let mut owner = [0u8; 53];
+    for s in 0..NSTATES {
+        slots[s] = s as% u8;
+        owner[s] = s as% u8;
+    }
+    let mut seen = [255u8; 53];
+    let mut i = lo;
+    while i < hi && k > 1 {
+        let b = src[i];
+        if b == B_NL { nl = nl + 1; }
+        let bu = b as usize;
+        let mut new_k: usize = 0;
+        let mut remap = [0u8; 53];
+        for r in 0..k {
+            let ns = (trans[(slots[r] as usize) * 256 + bu] & 0xff) as% u8;
+            let mut slot = seen[ns as usize];
+            if slot == 255 {
+                slot = new_k as% u8;
+                seen[ns as usize] = slot;
+                slots[new_k] = ns;
+                new_k = new_k + 1;
+            }
+            remap[r] = slot;
+        }
+        for r in 0..new_k {
+            seen[slots[r] as usize] = 255;
+        }
+        for s in 0..NSTATES {
+            owner[s] = remap[owner[s] as usize];
+        }
+        k = new_k;
+        i = i + 1;
+    }
+    if k == 1 {
+        let mut cur = slots[0];
+        while i < hi {
+            let b = src[i];
+            if b == B_NL { nl = nl + 1; }
+            cur = (trans[(cur as usize) * 256 + (b as usize)] & 0xff) as% u8;
+            i = i + 1;
+        }
+        return ChunkSummary.{ nl: nl, map: [cur; 53] };
+    }
+    let mut map = [0u8; 53];
+    for s in 0..NSTATES {
+        map[s] = slots[owner[s] as usize];
+    }
+    return ChunkSummary.{ nl: nl, map: map };
+}
+
+fn push_tok(out: &mut ChunkOut, k: u16, s: usize, e: usize, ln: u32) {
+    out.kind.push(k);
+    out.start.push(s as% u32);
+    out.end.push(e as% u32);
+    out.line.push(ln);
+}
+
+fn push_err(out: &mut ChunkOut, code: u16, s: usize, e: usize) {
+    out.err_code.push(code);
+    out.err_start.push(s as% u32);
+    out.err_end.push(e as% u32);
+}
+
+fn classify_fmt(d: &Dfa, src: &[u8], s: usize, e: usize, eof_lim: usize, at_eof: bool, out: &mut ChunkOut) -> u16 {
+    let mut j = s + 2;
+    let mut bad = false;
+    let err_mark = out.err_code.len();
+    loop {
+        if j >= e {
+            if at_eof && e == eof_lim {
+                push_err(out, E_EOF_IN_LITERAL, s, e);
+            } else {
+                push_err(out, E_NEWLINE_IN_LITERAL, s, e);
+            }
+            sort_chunk_errs(out, err_mark);
+            return KIND_ERROR;
+        }
+        let b = src[j];
+        if b == B_DQUOTE {
+            sort_chunk_errs(out, err_mark);
+            return if bad then KIND_ERROR else (tables.T_FMT_LIT as u16);
+        }
+        if b == B_BACKSLASH {
+            j = j + (if j + 1 < e && src[j + 1] != B_NL then 2 else 1);
+        } else if b == B_LBRACE {
+            let after = d.valid_hole(src, j, e);
+            if after != 0 {
+                j = after;
+            } else {
+                bad = true;
+                let (_, resume) = hole_end_bounded(src, j, e);
+                push_err(out, E_BAD_HOLE, j, resume);
+                j = resume;
+            }
+        } else {
+            j = j + 1;
+        }
+    }
+}
+
+fn sort_chunk_errs(out: &mut ChunkOut, start_idx: usize) {
+    let n = out.err_code.len();
+    if n <= start_idx + 1 { return; }
+    let mut i = start_idx + 1;
+    while i < n {
+        let mut j = i;
+        while j > start_idx && out.err_start.as_slice()[j] < out.err_start.as_slice()[j - 1] {
+            out.err_code.swap(j, j - 1);
+            out.err_start.swap(j, j - 1);
+            out.err_end.swap(j, j - 1);
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+}
+
+fn close_token(d: &Dfa, src: &[u8], state: u8, s: usize, e: usize, ln: u32, closed_by_quote: bool, at_eof: bool, eof_lim: usize, out: &mut ChunkOut) {
+    if state == S_WORD || state == S_W_A || state == S_W_AS || state == S_W_F {
+        if e - s == 1 && src[s] == B_UNDERSCORE {
+            push_tok(out, tables.T_UNDERSCORE as u16, s, e, ln);
+            return;
+        }
+        if e - s == 3 && src[s] == B_A && src[s + 1] == B_S {
+            let op = match src[s + 2] {
+                37 => tables.T_AS_PERCENT as u16,
+                124 => tables.T_AS_PIPE as u16,
+                63 => tables.T_AS_QUESTION as u16,
+                126 => tables.T_AS_TILDE as u16,
+                _ => NO_KIND,
+            };
+            if op != NO_KIND {
+                push_tok(out, op, s, e, ln);
+                return;
+            }
+        }
+        let kw = d.lookup_fixed(&src[s..e]);
+        push_tok(out, if kw == NO_KIND then (tables.T_IDENT as u16) else kw, s, e, ln);
+        return;
+    }
+    if state == S_NUM_ZERO || state == S_NUM_DEC || state == S_NUM_DEC_DOT || state == S_NUM_DEC_E || state == S_NUM_DEC_E_PLUS || state == S_NUM_DEC_E_MINUS || state == S_NUM_INT_SUF {
+        push_tok(out, tables.T_INT_LIT as u16, s, e, ln);
+        return;
+    }
+    if state == S_NUM_FRAC || state == S_NUM_FLOAT_E || state == S_NUM_FLOAT_E_PLUS || state == S_NUM_FLOAT_E_MINUS || state == S_NUM_FLOAT_EXP || state == S_NUM_FLOAT_SUF {
+        push_tok(out, tables.T_FLOAT_LIT as u16, s, e, ln);
+        return;
+    }
+    if state == S_STR || state == S_STR_ESC {
+        if closed_by_quote {
+            push_tok(out, tables.T_STR_LIT as u16, s, e, ln);
+        } else {
+            push_err(out, if at_eof then E_EOF_IN_LITERAL else E_NEWLINE_IN_LITERAL, s, e);
+            push_tok(out, KIND_ERROR, s, e, ln);
+        }
+        return;
+    }
+    if state == S_FMT || state == S_FMT_ESC || state == S_FMT_HOLE || state == S_FMT_HOLE_ESC {
+        let k = classify_fmt(d, src, s, e, eof_lim, at_eof, out);
+        push_tok(out, k, s, e, ln);
+        return;
+    }
+    if state == S_CHAR_HEAD || state == S_CHAR || state == S_CHAR_ESC {
+        if closed_by_quote {
+            push_tok(out, tables.T_CHAR_LIT as u16, s, e, ln);
+        } else {
+            push_err(out, if at_eof then E_EOF_IN_LITERAL else E_NEWLINE_IN_LITERAL, s, e);
+            push_tok(out, KIND_ERROR, s, e, ln);
+        }
+        return;
+    }
+    if state == S_CHAR_MAYBE_LIFE {
+        if closed_by_quote {
+            push_tok(out, tables.T_CHAR_LIT as u16, s, e, ln);
+        } else {
+            push_err(out, E_LIFETIME, s, e);
+            push_tok(out, KIND_ERROR, s, e, ln);
+        }
+        return;
+    }
+    if state == S_BLOCK_COMMENT || state == S_BLOCK_COMMENT_STAR {
+        push_err(out, E_BLOCK_COMMENT, s, s + 2);
+        push_tok(out, KIND_ERROR, s, e, ln);
+        return;
+    }
+    if state == S_BAD {
+        push_err(out, E_BAD_CHAR, s, e);
+        push_tok(out, KIND_ERROR, s, e, ln);
+        return;
+    }
+    let pk = d.lookup_fixed(&src[s..e]);
+    push_tok(out, if pk == NO_KIND then KIND_ERROR else pk, s, e, ln);
+}
+
+fn is_b1_state(state: u8) -> bool {
+    return state == S_NUM_DEC_DOT
+        || state == S_NUM_DEC_E_PLUS
+        || state == S_NUM_DEC_E_MINUS
+        || state == S_NUM_FLOAT_E_PLUS
+        || state == S_NUM_FLOAT_E_MINUS;
+}
+
+fn emit_fixed_byte(d: &Dfa, src: &[u8], i: usize, cur_line: u32, out: &mut ChunkOut) {
+    let k = d.lookup_fixed(&src[i..i + 1]);
+    push_tok(out, if k == NO_KIND then KIND_ERROR else k, i, i + 1, cur_line);
+}
+
+fn start_code_byte(d: &Dfa, src: &[u8], trans: &[u16], base: u8, b: u8, i: usize, lo: usize, hi: usize, cur_line: u32, tok_line: u32, out: &mut ChunkOut) -> (u32, u32) {
+    let v = trans[(base as usize) * 256 + (b as usize)];
+    let act = (v >> 8) as% u8;
+    if act == ACT_START {
+        return (i as% u32, cur_line);
+    }
+    if act == ACT_EMIT1 && i >= lo && i < hi {
+        emit_fixed_byte(d, src, i, cur_line, out);
+    }
+    return (NONE, tok_line);
+}
+
+fn owned(ts: u32, lo: usize, hi: usize) -> bool {
+    return ts != NONE && ts != OPEN_PRIOR && (ts as usize) >= lo && (ts as usize) < hi;
+}
+
+fn scan_chunk_tokens(d: &Dfa, src: &[u8], lo: usize, hi: usize, limit: usize, stopped: bool, entry_state: u8, base_line: u32, out: &mut ChunkOut) {
+    let trans = d.trans.as_slice();
+    let mut state = entry_state;
+    let mut cur_line = base_line;
+    let mut tok_start: u32 = if state == S_CODE || state == S_CODE_DOT || state == S_LINE_COMMENT then NONE else OPEN_PRIOR;
+    let mut tok_line: u32 = base_line;
+    let mut i = lo;
+    loop {
+        if i >= hi {
+            let p_owned = is_b1_state(state) && i - 1 >= lo && i - 1 < hi;
+            if !owned(tok_start, lo, hi) && !p_owned { break; }
+            if i >= limit { break; }
+        }
+        let b = src[i];
+        let v = trans[(state as usize) * 256 + (b as usize)];
+        let act = (v >> 8) as% u8;
+        let next_st = (v & 0xff) as% u8;
+        if act == ACT_CONT {
+            state = next_st;
+        } else if act == ACT_START {
+            tok_start = i as% u32;
+            tok_line = cur_line;
+            state = next_st;
+        } else if act == ACT_EMIT1 {
+            if i >= lo && i < hi {
+                emit_fixed_byte(d, src, i, cur_line, out);
+            }
+            tok_start = NONE;
+            state = next_st;
+        } else if act == ACT_FINISH {
+            if owned(tok_start, lo, hi) {
+                close_token(d, src, state, tok_start as usize, i + 1, tok_line, true, false, limit, out);
+            }
+            tok_start = NONE;
+            state = next_st;
+        } else if act == ACT_COMMENT {
+            tok_start = NONE;
+            state = next_st;
+        } else if act == ACT_B0_CODE || act == ACT_B0_DOT {
+            if owned(tok_start, lo, hi) {
+                close_token(d, src, state, tok_start as usize, i, tok_line, false, false, limit, out);
+            }
+            let base = if act == ACT_B0_DOT then S_CODE_DOT else S_CODE;
+            let (ts, tl) = start_code_byte(d, src, trans, base, b, i, lo, hi, cur_line, tok_line, out);
+            tok_start = ts;
+            tok_line = tl;
+            state = next_st;
+        } else {
+            // ACT_B1_DOT, ACT_B1_PLUS, or ACT_B1_MINUS: previous number ended at i - 1.
+            if owned(tok_start, lo, hi) {
+                close_token(d, src, state, tok_start as usize, i - 1, tok_line, false, false, limit, out);
+            }
+            let p_base = if act == ACT_B1_DOT then S_P_DOT else if act == ACT_B1_PLUS then S_P_PLUS else S_P_MINUS;
+            let p_start = i - 1;
+            let p_line = cur_line;
+            let pv = trans[(p_base as usize) * 256 + (b as usize)];
+            let p_act = (pv >> 8) as% u8;
+            if p_act == ACT_CONT {
+                tok_start = if p_start < lo then OPEN_PRIOR else p_start as% u32;
+                tok_line = p_line;
+            } else if p_act == ACT_FINISH {
+                if p_start >= lo && p_start < hi {
+                    close_token(d, src, p_base, p_start, i + 1, p_line, true, false, limit, out);
+                }
+                tok_start = NONE;
+            } else if p_act == ACT_COMMENT {
+                tok_start = NONE;
+            } else {
+                // B0 out of S_P_DOT / S_P_PLUS / S_P_MINUS
+                if p_start >= lo && p_start < hi {
+                    close_token(d, src, p_base, p_start, i, p_line, false, false, limit, out);
+                }
+                let c_base = if p_act == ACT_B0_DOT then S_CODE_DOT else S_CODE;
+                let (ts, tl) = start_code_byte(d, src, trans, c_base, b, i, lo, hi, cur_line, tok_line, out);
+                tok_start = ts;
+                tok_line = tl;
+            }
+            state = next_st;
+        }
+        if b == B_NL { cur_line = cur_line + 1; }
+        i = i + 1;
+    }
+
+    // Flush an open token owned by this chunk that reached `limit` (EOF / invalid UTF-8),
+    // and any trailing B1 operator token starting at `limit - 1` owned by this chunk.
+    if i == limit {
+        let is_b1 = is_b1_state(state);
+        if is_b1 {
+            if owned(tok_start, lo, hi) {
+                close_token(d, src, state, tok_start as usize, limit - 1, tok_line, false, true, limit, out);
+            }
+            let p_start = limit - 1;
+            if p_start >= lo && p_start < hi {
+                let k = d.lookup_fixed(&src[p_start..limit]);
+                push_tok(out, if k == NO_KIND then KIND_ERROR else k, p_start, limit, cur_line);
+            }
+        } else if owned(tok_start, lo, hi) {
+            let s = tok_start as usize;
+            if stopped {
+                if state == S_BAD {
+                    push_err(out, E_BAD_CHAR, s, limit);
+                    push_tok(out, KIND_ERROR, s, limit, tok_line);
+                } else if state == S_CHAR_MAYBE_LIFE {
+                    push_err(out, E_LIFETIME, s, limit);
+                    push_tok(out, KIND_ERROR, s, limit, tok_line);
+                } else if state >= S_W_A && state <= S_P_PIPE {
+                    close_token(d, src, state, s, limit, tok_line, false, true, limit, out);
+                }
+            } else if state != S_LINE_COMMENT && state != S_CODE && state != S_CODE_DOT {
+                close_token(d, src, state, s, limit, tok_line, false, true, limit, out);
+            }
+        }
+    }
+}
+
+pub fn lex_with(d: &Dfa, src: &[u8], chunk_count: usize) -> LexOut {
+    let n = src.len();
+    let mut kind = vec.Vec::<u16>.new();
+    let mut start = vec.Vec::<u32>.new();
+    let mut end = vec.Vec::<u32>.new();
+    let mut line = vec.Vec::<u32>.new();
+    let mut err_code = vec.Vec::<u16>.new();
+    let mut err_start = vec.Vec::<u32>.new();
+    let mut err_end = vec.Vec::<u32>.new();
+
+    if n > MAX_FILE_LEN {
+        kind.push(tables.T_EOF as u16);
+        start.push(0);
+        end.push(0);
+        line.push(1);
+        err_code.push(E_TOO_LARGE);
+        err_start.push(0);
+        err_end.push(0);
+        return LexOut.{
+            kind: kind,
+            start: start,
+            end: end,
+            line: line,
+            err_code: err_code,
+            err_start: err_start,
+            err_end: err_end,
+            stop: STOP_TOO_LARGE,
+            chunks_used: 1,
+            fallbacks: 0,
+        };
+    }
+
+    let req_chunks = if chunk_count == 0 then thread.workers() else chunk_count;
+    let (limit, bad_len) = find_utf8_limit(src, req_chunks);
+    let stopped = limit < n;
+
+    let mut start_off: usize = 0;
+    if n >= 3 && src[0] == 0xef && src[1] == 0xbb && src[2] == 0xbf {
+        err_code.push(E_BOM);
+        err_start.push(0);
+        err_end.push(3);
+        start_off = 3;
+    } else if n >= 2 && src[0] == B_HASH && src[1] == B_BANG {
+        start_off = line_end(src, 2);
+        if start_off > limit { start_off = limit; }
+    }
+
+    let body_len = if limit > start_off then limit - start_off else 0;
+    if body_len == 0 {
+        kind.push(tables.T_EOF as u16);
+        start.push(limit as% u32);
+        end.push(limit as% u32);
+        line.push(1);
+        if stopped {
+            err_code.push(E_INVALID_UTF8);
+            err_start.push(limit as% u32);
+            err_end.push((limit + bad_len) as% u32);
+        }
+        return LexOut.{
+            kind: kind,
+            start: start,
+            end: end,
+            line: line,
+            err_code: err_code,
+            err_start: err_start,
+            err_end: err_end,
+            stop: if stopped then STOP_INVALID_UTF8 else STOP_NONE,
+            chunks_used: 1,
+            fallbacks: 0,
+        };
+    }
+
+    let m = if req_chunks > body_len then body_len else if req_chunks == 0 then 1 else req_chunks;
+    let mut summaries = col.filled(m, ChunkSummary.{ nl: 0, map: [0u8; 53] });
+    thread.par_for_mut(summaries.as_mut_slice(), fn(c: usize, out: &mut ChunkSummary) {
+        let lo = start_off + (c * body_len) / m;
+        let hi = start_off + ((c + 1) * body_len) / m;
+        *out = summarize_chunk(d, src, lo, hi);
+    });
+
+    let mut nl_counts = vec.Vec::<u32>.with_capacity(m);
+    let mut entry_states = col.filled(m, S_CODE);
+    {
+        let ss = summaries.as_slice();
+        let es = entry_states.as_mut_slice();
+        let mut st = S_CODE;
+        for c in 0..m {
+            nl_counts.push(ss[c].nl);
+            es[c] = st;
+            st = ss[c].map[st as usize];
+        }
+    }
+    let base_nls = scan.exclusive(nl_counts.as_slice());
+    let total_nl = base_nls.as_slice()[m - 1] + nl_counts.as_slice()[m - 1];
+
+    let mut chunk_outs = vec.Vec::<ChunkOut>.with_capacity(m);
+    for _ in 0..m {
+        chunk_outs.push(empty_chunk_out());
+    }
+    let es_slice = entry_states.as_slice();
+    let bn_slice = base_nls.as_slice();
+    thread.par_for_mut(chunk_outs.as_mut_slice(), fn(c: usize, out: &mut ChunkOut) {
+        let lo = start_off + (c * body_len) / m;
+        let hi = start_off + ((c + 1) * body_len) / m;
+        scan_chunk_tokens(d, src, lo, hi, limit, stopped, es_slice[c], 1 + bn_slice[c], out);
+    });
+
+    let mut tok_counts = vec.Vec::<u32>.with_capacity(m);
+    let mut err_counts = vec.Vec::<u32>.with_capacity(m);
+    for c in 0..m {
+        let co = chunk_outs.get_ref(c);
+        tok_counts.push(co.kind.len() as% u32);
+        err_counts.push(co.err_code.len() as% u32);
+    }
+    let tok_off = scan.offsets(tok_counts.as_slice());
+    let err_off = scan.offsets(err_counts.as_slice());
+    let total_toks = tok_off.as_slice()[m] as usize;
+    let total_chunk_errs = err_off.as_slice()[m] as usize;
+
+    kind.reserve(total_toks + 1);
+    start.reserve(total_toks + 1);
+    end.reserve(total_toks + 1);
+    line.reserve(total_toks + 1);
+    err_code.reserve(total_chunk_errs + 1);
+    err_start.reserve(total_chunk_errs + 1);
+    err_end.reserve(total_chunk_errs + 1);
+
+    let to_s = tok_off.as_slice();
+    let eo_s = err_off.as_slice();
+    let pre_errs = err_code.len();
+    for c in 0..m {
+        debug.assert(kind.len() == (to_s[c] as usize), "plex: token compaction offset mismatch");
+        debug.assert(err_code.len() - pre_errs == (eo_s[c] as usize), "plex: error compaction offset mismatch");
+        let co = chunk_outs.get_ref(c);
+        kind.extend_from_slice(co.kind.as_slice());
+        start.extend_from_slice(co.start.as_slice());
+        end.extend_from_slice(co.end.as_slice());
+        line.extend_from_slice(co.line.as_slice());
+        err_code.extend_from_slice(co.err_code.as_slice());
+        err_start.extend_from_slice(co.err_start.as_slice());
+        err_end.extend_from_slice(co.err_end.as_slice());
+    }
+
+    kind.push(tables.T_EOF as u16);
+    start.push(limit as% u32);
+    end.push(limit as% u32);
+    line.push(1 + total_nl);
+
+    if stopped {
+        err_code.push(E_INVALID_UTF8);
+        err_start.push(limit as% u32);
+        err_end.push((limit + bad_len) as% u32);
+    }
+
+    return LexOut.{
+        kind: kind,
+        start: start,
+        end: end,
+        line: line,
+        err_code: err_code,
+        err_start: err_start,
+        err_end: err_end,
+        stop: if stopped then STOP_INVALID_UTF8 else STOP_NONE,
+        chunks_used: m,
+        fallbacks: 0,
+    };
+}
+
+pub fn lex_chunked(src: &[u8], chunk_count: usize) -> LexOut {
+    let d = dfa();
+    return lex_with(&d, src, chunk_count);
+}
+
+pub fn lex(src: &[u8]) -> LexOut {
+    let d = dfa();
+    return lex_with(&d, src, 0);
+}

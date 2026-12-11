@@ -1,0 +1,63 @@
+// Stream compaction (`select`, `indices`, `count`) across edge shapes and multi-chunk sizes.
+import select;
+import test_util;
+import std.debug;
+import std.vec;
+
+fn check_select(xs: &[u64], keep: &[bool], what: &str) {
+    let mut exp_vals = vec.Vec::<u64>.new();
+    let mut exp_idx = vec.Vec::<u32>.new();
+    for i in 0..keep.len() {
+        if keep[i] {
+            exp_vals.push(xs[i]);
+            exp_idx.push(i as% u32);
+        }
+    }
+    let cnt = select.count(keep);
+    let got_vals = select.select(xs, keep);
+    let got_idx = select.indices(keep);
+    debug.assert(cnt == exp_idx.len(), what);
+    debug.assert(got_vals.as_slice().eq(exp_vals.as_slice()), what);
+    debug.assert(got_idx.as_slice().eq(exp_idx.as_slice()), what);
+}
+
+test fn edge_shapes() {
+    check_select(&[0u64; 0], &[false; 0], "empty");
+    check_select(&[7u64], &[false], "single drop");
+    check_select(&[7u64], &[true], "single keep");
+
+    let mut all_false = vec.Vec::<bool>.with_capacity(4097);
+    let mut all_true = vec.Vec::<bool>.with_capacity(4097);
+    let mut vals = vec.Vec::<u64>.with_capacity(4097);
+    for i in 0usize..4097 {
+        all_false.push(false);
+        all_true.push(true);
+        vals.push((i as u64) * 3 + 1);
+    }
+    check_select(vals.as_slice(), all_false.as_slice(), "all false par");
+    check_select(vals.as_slice(), all_true.as_slice(), "all true par");
+}
+
+test fn random_flags() {
+    let mut r = test_util.Rng.new(0x5a1e_c700_0001_0002);
+    for si in 0..test_util.SIZES.len() {
+        let n = test_util.SIZES[si];
+        let xs = test_util.keys_u64(&mut r, n, 100_000);
+        let keep = test_util.flags_vec(&mut r, n, 3);
+        check_select(xs.as_slice(), keep.as_slice(), "seq random select");
+    }
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let xs = test_util.keys_u64(&mut r, n, 1_000_000);
+        let keep = test_util.flags_vec(&mut r, n, 4);
+        check_select(xs.as_slice(), keep.as_slice(), "par random select");
+    }
+}
+
+test fn values_keep_their_order_and_type() {
+    let xs = [10u8, 20, 30, 40, 50];
+    let keep = [false, true, false, true, true];
+    let got = select.select(&xs, &keep);
+    let exp = [20u8, 40, 50];
+    debug.assert(got.as_slice().eq(&exp), "select u8 keeps order");
+}

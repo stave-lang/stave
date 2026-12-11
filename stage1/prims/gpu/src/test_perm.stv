@@ -1,0 +1,145 @@
+// Columns (`filled`, `iota`, `ids`) and permutation primitives (`gather`, `scatter`, `invert`, `is_perm`).
+import col;
+import perm;
+import test_util;
+import std.debug;
+import std.idx;
+import std.vec;
+
+test fn gather_picks_and_repeats() {
+    let src = [100u64, 200, 300, 400];
+    let idx_small = [3u32, 0, 3, 1, 2, 2];
+    let got_small = perm.gather(&src, &idx_small);
+    let exp_small = [400u64, 100, 400, 200, 300, 300];
+    debug.assert(got_small.as_slice().eq(&exp_small), "gather small");
+
+    let mut r = test_util.Rng.new(0x6a74_e001_0002_0003);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let src_v = test_util.keys_u64(&mut r, n + 5, 1_000_000);
+        let pick = test_util.keys_u32(&mut r, n, (n + 5) as u64);
+        let got = perm.gather(src_v.as_slice(), pick.as_slice());
+        debug.assert(got.len() == n, "gather par len");
+        for i in 0..n {
+            debug.assert(got.as_slice()[i] == src_v.as_slice()[pick.as_slice()[i] as usize], "gather par val");
+        }
+    }
+}
+
+test fn scatter_places_values() {
+    let mut dst = col.filled(6, 9u32);
+    let ids = [4u32, 1, 3];
+    let vals = [40u32, 10, 30];
+    perm.scatter(dst.as_mut_slice(), &ids, &vals);
+    let exp = [9u32, 10, 9, 30, 40, 9];
+    debug.assert(dst.as_slice().eq(&exp), "scatter seq");
+
+    // Sparse destination path (dlen > m * 8) with distinct indices above PAR_THRESHOLD.
+    let m: usize = 4097;
+    let dlen = m * 12;
+    let mut s_dst = col.filled(dlen, 0u64);
+    let mut s_exp = col.filled(dlen, 0u64);
+    let mut s_idx = vec.Vec::<u32>.with_capacity(m);
+    let mut s_vals = vec.Vec::<u64>.with_capacity(m);
+    for i in 0..m {
+        let pos = i * 11 + 3;
+        s_idx.push(pos as% u32);
+        s_vals.push((i as u64) * 7 + 5);
+        s_exp.as_mut_slice()[pos] = (i as u64) * 7 + 5;
+    }
+    perm.scatter(s_dst.as_mut_slice(), s_idx.as_slice(), s_vals.as_slice());
+    debug.assert(s_dst.as_slice().eq(s_exp.as_slice()), "scatter sparse par");
+}
+
+test fn scatter_duplicates_highest_position_wins() {
+    let mut r = test_util.Rng.new(0x5ca7_7e72_1111_2222);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let m = test_util.PAR_SIZES[si];
+        let dlen = if m == 0 then 0 else m / 2 + 17;
+        let ids = if dlen == 0 then vec.Vec::<u32>.new() else test_util.keys_u32(&mut r, m, dlen as u64);
+        let vals = test_util.keys_u64(&mut r, m, 1_000_000);
+        let mut got = col.filled(dlen, 0u64);
+        let mut exp = col.filled(dlen, 0u64);
+        for i in 0..m {
+            exp.as_mut_slice()[ids.as_slice()[i] as usize] = vals.as_slice()[i];
+        }
+        perm.scatter(got.as_mut_slice(), ids.as_slice(), vals.as_slice());
+        debug.assert(got.as_slice().eq(exp.as_slice()), "scatter dense duplicates");
+    }
+
+    // Sparse duplicate scatter (dlen > m * 8) must also resolve ties to highest index.
+    let m: usize = 3000;
+    let dlen = m * 10;
+    let mut ids = vec.Vec::<u32>.with_capacity(m);
+    let mut vals = vec.Vec::<u64>.with_capacity(m);
+    for i in 0..m {
+        ids.push(((i % 512) * 19 + 1) as% u32);
+        vals.push((i as u64) + 100);
+    }
+    let mut got = col.filled(dlen, 0u64);
+    let mut exp = col.filled(dlen, 0u64);
+    for i in 0..m {
+        exp.as_mut_slice()[ids.as_slice()[i] as usize] = vals.as_slice()[i];
+    }
+    perm.scatter(got.as_mut_slice(), ids.as_slice(), vals.as_slice());
+    debug.assert(got.as_slice().eq(exp.as_slice()), "scatter sparse duplicates");
+}
+
+test fn invert_is_the_rank() {
+    let mut r = test_util.Rng.new(0x140e_7700_3333_4444);
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let mut p = col.iota(n);
+        {
+            let ps = p.as_mut_slice();
+            for i in 0..n {
+                let j = i + (r.below((n - i) as u64) as usize);
+                let tmp = ps[i];
+                ps[i] = ps[j];
+                ps[j] = tmp;
+            }
+        }
+        debug.assert(perm.is_perm(p.as_slice()), "shuffled iota is perm");
+        let inv = perm.invert(p.as_slice());
+        debug.assert(perm.is_perm(inv.as_slice()), "inverse is perm");
+        let comp = perm.gather(p.as_slice(), inv.as_slice());
+        let id = col.iota(n);
+        debug.assert(comp.as_slice().eq(id.as_slice()), "p[inv[i]] == i");
+    }
+}
+
+test fn invert_of_non_permutations() {
+    debug.assert(!perm.is_perm(&[0u32, 0]), "dup not perm");
+    debug.assert(!perm.is_perm(&[0u32, 2]), "oob not perm");
+    let inv_small = perm.invert(&[2u32, 0, 2, 0]);
+    let exp_small = [3u32, idx.NONE, 2, idx.NONE];
+    debug.assert(inv_small.as_slice().eq(&exp_small), "non-perm seq invert");
+
+    let n: usize = 4097;
+    let mut p = vec.Vec::<u32>.with_capacity(n);
+    for i in 0..n {
+        p.push(((i * 3) % (n - 5)) as% u32);
+    }
+    debug.assert(!perm.is_perm(p.as_slice()), "par non-perm duplicate");
+    let got = perm.invert(p.as_slice());
+    let mut exp = col.filled(n, idx.NONE);
+    for i in 0..n {
+        exp.as_mut_slice()[p.as_slice()[i] as usize] = i as% u32;
+    }
+    debug.assert(got.as_slice().eq(exp.as_slice()), "par non-perm invert");
+}
+
+test fn filled_and_iota() {
+    for si in 0..test_util.PAR_SIZES.len() {
+        let n = test_util.PAR_SIZES[si];
+        let f = col.filled(n, 0xabcd_1234u32);
+        let io = col.iota(n);
+        debug.assert(f.len() == n && io.len() == n, "col lens");
+        for i in 0..n {
+            debug.assert(f.as_slice()[i] == 0xabcd_1234, "col filled val");
+            debug.assert(io.as_slice()[i] == col.ids(i), "col iota val");
+        }
+    }
+    let z = col.filled(4097, ());
+    debug.assert(z.len() == 4097, "zst col filled");
+}

@@ -1,0 +1,140 @@
+// A lookup-only hash index: built once from a column of u64 keys, id i is the position of key i;
+// `probe` returns the id of a key or `idx.NONE`. Open addressing with linear probing, no
+// deletion, no growth. The table has at least twice as many slots as keys, so a probe always
+// reaches an empty slot.
+//
+// Keys need not be distinct. `probe` returns the lowest id holding the key and `probe_after`
+// the next higher one, so a caller whose key is a hash can compare the real values of each
+// candidate. Above PAR_THRESHOLD, parallel insertion swaps smaller ids ahead of larger ids with
+// the same key along the linear probe path, so equal keys always appear in strictly ascending id
+// order and every probe matches the sequential build bit for bit.
+import col;
+import std.atomic;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+pub struct HashIndex {
+    keys: vec.Vec<u64>,
+    slots: vec.Vec<u32>,
+    mask: usize,
+}
+
+// The 64-bit finalizer of MurmurHash3.
+fn mix(k: u64) -> u64 {
+    let mut x = k;
+    x = x ^ (x >> 33);
+    x = x *% 0xff51afd7ed558ccd;
+    x = x ^ (x >> 33);
+    x = x *% 0xc4ceb9fe1a85ec53;
+    return x ^ (x >> 33);
+}
+
+impl HashIndex {
+    // The index of `keys` (fewer than u32::MAX of them: `idx.NONE` is no id).
+    pub fn build(keys: &[u64]) -> HashIndex {
+        let n = keys.len();
+        debug.assert(n < 0xffff_ffff, "hindex: too many keys for u32 ids");
+        let mut cap: usize = 8;
+        while cap < 2 * n {
+            cap = cap * 2;
+        }
+        let mask = cap - 1;
+        let mut own = vec.Vec::<u64>.with_capacity(n);
+        own.extend_from_slice(keys);
+        if n < PAR_THRESHOLD {
+            let mut slots = col.filled(cap, idx.NONE);
+            let s = slots.as_mut_slice();
+            for i in 0..n {
+                let mut at = (mix(keys[i]) as usize) & mask;
+                while s[at] != idx.NONE {
+                    at = (at + 1) & mask;
+                }
+                s[at] = i as% u32;
+            }
+            return HashIndex.{ keys: own, slots: slots, mask: mask };
+        }
+        let mut aslots = vec.Vec::<atomic.U32>.with_capacity(cap);
+        let abase = aslots.spare_ptr() as usize;
+        let asz = mem.type_size::<atomic.U32>();
+        let ach = if cap <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (cap + MAX_CHUNKS - 1) / MAX_CHUNKS;
+        let achunks = (cap + ach - 1) / ach;
+        thread.par_for(0, achunks, fn(c: usize) {
+            let lo = c * ach;
+            let hi = if cap - lo < ach then cap else lo + ach;
+            for i in lo..hi {
+                let p = (abase + i * asz) as *mut atomic.U32;
+                unsafe("slots lo..hi are disjoint inside allocated capacity cap") { p.write(atomic.U32.new(idx.NONE)); }
+            }
+        });
+        unsafe("all cap slots were initialized within capacity") { aslots.set_len(cap); }
+
+        let own_s = own.as_slice();
+        let as_s = aslots.as_slice();
+        let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+        let chunks = (n + ch - 1) / ch;
+        thread.par_for(0, chunks, fn(c: usize) {
+            let lo = c * ch;
+            let hi = if n - lo < ch then n else lo + ch;
+            for i in lo..hi {
+                let key = own_s[i];
+                let mut cur_id = i as% u32;
+                let mut at = (mix(key) as usize) & mask;
+                loop {
+                    let cur = as_s[at].load();
+                    if cur == idx.NONE {
+                        if as_s[at].compare_exchange(idx.NONE, cur_id).is_ok() { break; }
+                    } else if own_s[cur as usize] == key && cur_id < cur {
+                        if as_s[at].compare_exchange(cur, cur_id).is_ok() {
+                            cur_id = cur;
+                            at = (at + 1) & mask;
+                        }
+                    } else {
+                        at = (at + 1) & mask;
+                    }
+                }
+            }
+        });
+
+        let mut slots = col.filled(cap, idx.NONE);
+        thread.par_for_mut(slots.as_mut_slice(), fn(j: usize, dst: &mut u32) {
+            *dst = as_s[j].load();
+        });
+        return HashIndex.{ keys: own, slots: slots, mask: mask };
+    }
+
+    // The number of keys.
+    pub fn len(&self) -> usize {
+        return self.keys.len();
+    }
+
+    // The lowest id whose key is `key`, else `idx.NONE`.
+    pub fn probe(&self, key: u64) -> u32 {
+        return self.find(key, 0);
+    }
+
+    // The lowest id above `after` whose key is `key`, else `idx.NONE`.
+    pub fn probe_after(&self, key: u64, after: u32) -> u32 {
+        if after == idx.NONE { return idx.NONE; }
+        return self.find(key, after + 1);
+    }
+
+    // The first id >= lo on the probe path of `key` whose key is `key`.
+    fn find(&self, key: u64, lo: u32) -> u32 {
+        let s = self.slots.as_slice();
+        let ks = self.keys.as_slice();
+        let mut at = (mix(key) as usize) & self.mask;
+        while s[at] != idx.NONE {
+            let id = s[at];
+            if id >= lo && ks[id as usize] == key { return id; }
+            at = (at + 1) & self.mask;
+        }
+        return idx.NONE;
+    }
+}

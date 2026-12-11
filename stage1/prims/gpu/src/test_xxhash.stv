@@ -1,0 +1,108 @@
+// Reference vectors, stripe boundary checks, and window invariance for xxhash.hash32.
+import xxhash;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn ref_hash32(b: &[u8], seed: u32) -> u32 {
+    let p1: u32 = 0x9e37_79b1;
+    let p2: u32 = 0x85eb_ca77;
+    let p3: u32 = 0xc2b2_ae3d;
+    let p4: u32 = 0x27d4_eb2f;
+    let p5: u32 = 0x1656_67b1;
+    let n = b.len();
+    let mut i: usize = 0;
+    let mut h: u32 = seed +% p5;
+    if n >= 16 {
+        let mut v1 = (seed +% p1) +% p2;
+        let mut v2 = seed +% p2;
+        let mut v3 = seed;
+        let mut v4 = seed -% p1;
+        while i + 16 <= n {
+            let mut lane: usize = 0;
+            while lane < 4 {
+                let off = i + lane * 4;
+                let w = (b[off] as u32) | ((b[off + 1] as u32) << 8) | ((b[off + 2] as u32) << 16) | ((b[off + 3] as u32) << 24);
+                let prev = if lane == 0 then v1 else if lane == 1 then v2 else if lane == 2 then v3 else v4;
+                let s = prev +% (w *% p2);
+                let nxt = ((s <<% 13) | (s >> 19)) *% p1;
+                if lane == 0 {
+                    v1 = nxt;
+                } else if lane == 1 {
+                    v2 = nxt;
+                } else if lane == 2 {
+                    v3 = nxt;
+                } else {
+                    v4 = nxt;
+                }
+                lane = lane + 1;
+            }
+            i = i + 16;
+        }
+        let r1 = (v1 <<% 1) | (v1 >> 31);
+        let r2 = (v2 <<% 7) | (v2 >> 25);
+        let r3 = (v3 <<% 12) | (v3 >> 20);
+        let r4 = (v4 <<% 18) | (v4 >> 14);
+        h = ((r1 +% r2) +% r3) +% r4;
+    }
+    h = h +% (n as% u32);
+    while i + 4 <= n {
+        let w = (b[i] as u32) | ((b[i + 1] as u32) << 8) | ((b[i + 2] as u32) << 16) | ((b[i + 3] as u32) << 24);
+        let s = h +% (w *% p3);
+        h = ((s <<% 17) | (s >> 15)) *% p4;
+        i = i + 4;
+    }
+    while i < n {
+        let s = h +% ((b[i] as u32) *% p5);
+        h = ((s <<% 11) | (s >> 21)) *% p1;
+        i = i + 1;
+    }
+    h = h ^ (h >> 15);
+    h = h *% p2;
+    h = h ^ (h >> 13);
+    h = h *% p3;
+    return h ^ (h >> 16);
+}
+
+test fn published_vectors() {
+    debug.assert(xxhash.hash32(&[0u8; 0], 0) == 0x02cc_5d05, "empty seed 0");
+    debug.assert(xxhash.hash32(&[0u8; 0], 0x9e37_79b1) == 0x36b7_8ae7, "empty prime seed");
+    debug.assert(xxhash.hash32(mem.str_bytes("a"), 0) == 0x550d_7456, "single char");
+    debug.assert(xxhash.hash32(mem.str_bytes("abc"), 0) == 0x32d1_53ff, "three chars");
+    debug.assert(xxhash.hash32(mem.str_bytes("abcd"), 0) == 0xa364_3705, "four chars");
+}
+
+test fn published_strings() {
+    let msg = "Nobody inspects the spammish repetition";
+    debug.assert(xxhash.hash32(mem.str_bytes(msg), 0) == 0xe229_3b2f, "standard phrase");
+    debug.assert(xxhash.hash32(mem.str_bytes("0123456789abcdef"), 0) == 0xc2c4_5b69, "exact 16B stripe");
+    debug.assert(xxhash.hash32(mem.str_bytes("0123456789abcdef0"), 0x7b) == 0x7050_940a, "17B seeded");
+}
+
+test fn lengths_around_the_stripe() {
+    let mut buf = vec.Vec::<u8>.with_capacity(96);
+    for i in 0usize..96 {
+        buf.push(((i * 37 + 11) & 0xff) as% u8);
+    }
+    let bs = buf.as_slice();
+    for len in 0usize..=64 {
+        let got0 = xxhash.hash32(&bs[0..len], 0);
+        let exp0 = ref_hash32(&bs[0..len], 0);
+        debug.assert(got0 == exp0, "stripe length seed 0");
+        let got1 = xxhash.hash32(&bs[0..len], 0xdead_beef);
+        let exp1 = ref_hash32(&bs[0..len], 0xdead_beef);
+        debug.assert(got1 == exp1, "stripe length seeded");
+    }
+}
+
+test fn unaligned_window() {
+    let mut buf = vec.Vec::<u8>.with_capacity(128);
+    for i in 0usize..128 {
+        buf.push(((i * 73 + 5) & 0xff) as% u8);
+    }
+    let bs = buf.as_slice();
+    for off in 1usize..8 {
+        let w = &bs[off..off + 37];
+        debug.assert(xxhash.hash32(w, 42) == ref_hash32(w, 42), "unaligned window matches ref");
+    }
+}

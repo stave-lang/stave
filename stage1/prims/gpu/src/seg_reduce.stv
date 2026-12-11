@@ -1,0 +1,1214 @@
+// Segmented reductions (sum, min, max, bitwise or, argmin, argmax, keyed min) with
+// deterministic tie-breaking. Supports contiguous segments by `head_flags`, CSR ranges by
+// `offsets`, and arbitrary dense bucket `seg_ids` in `0..num_segs`.
+//
+// Argmin/argmax ties always resolve to the smallest element index; keyed min resolves ties to
+// the smallest `(key, val, index)`, so outputs depend strictly on input values, never worker
+// scheduling or visit order.
+import col;
+import perm;
+import seg_scan;
+import select;
+import sort;
+import word;
+import std.atomic;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+const SMALL_SEGS: usize = 256;
+const ID_CHUNKS: usize = 32;
+
+fn check_offsets(offsets: &[u32], data_len: usize) {
+    debug.assert(offsets.len() >= 1, "seg_reduce: offsets must not be empty");
+    for s in 0..offsets.len() - 1 {
+        debug.assert(offsets[s] <= offsets[s + 1], "seg_reduce: offsets must be non-decreasing");
+    }
+    debug.assert((offsets[offsets.len() - 1] as usize) <= data_len, "seg_reduce: offset out of range");
+}
+
+fn check_seg_ids(num_segs: usize, seg_ids: &[u32]) {
+    let n = seg_ids.len();
+    if n < PAR_THRESHOLD {
+        for i in 0..n {
+            debug.assert((seg_ids[i] as usize) < num_segs, "seg_reduce: seg_id out of range");
+        }
+        return;
+    }
+    let bad = atomic.Bool.new(false);
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (n + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
+            if (seg_ids[i] as usize) >= num_segs {
+                bad.store(true);
+                return;
+            }
+        }
+    });
+    debug.assert(!bad.load(), "seg_reduce: seg_id out of range");
+}
+
+// Atomic helpers are unnecessary: small segment counts merge per-chunk locals and larger counts
+// sort stably by `seg_ids` and delegate to the contiguous flag-based reduction.
+
+fn gather_or_default<T: Copy>(xs: &[T], indices: &[u32], empty_val: T) -> vec.Vec<T> {
+    let m = indices.len();
+    let sz = mem.type_size::<T>();
+    if m < PAR_THRESHOLD || sz == 0 {
+        let mut out = vec.Vec::<T>.with_capacity(m);
+        for s in 0..m {
+            let k = indices[s];
+            out.push(if k == idx.NONE then empty_val else xs[k as usize]);
+        }
+        return out;
+    }
+    let mut out = col.filled(m, empty_val);
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let ch = if m <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (m + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (m + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if m - lo < ch then m else lo + ch;
+        for s in lo..hi {
+            let k = indices[s];
+            if k != idx.NONE {
+                let v = unsafe("k < xs.len()") *((xs_base + (k as usize) * sz) as *const T);
+                let dst = (out_base + s * sz) as *mut T;
+                unsafe("chunk c exclusively owns out[lo..hi]") { *dst = v; }
+            }
+        }
+    });
+    return out;
+}
+
+// Computes output segment index of the first head starting in each chunk and total segment count.
+fn flag_chunk_starts(head_flags: &[bool], ch: usize, num_chunks: usize) -> (vec.Vec<usize>, usize) {
+    let n = head_flags.len();
+    let mut seg_off = col.filled(num_chunks, 0usize);
+    thread.par_for_mut(seg_off.as_mut_slice(), fn(c: usize, slot: &mut usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut cnt: usize = 0;
+        for i in lo..hi {
+            if i == 0 || head_flags[i] { cnt = cnt + 1; }
+        }
+        *slot = cnt;
+    });
+    let mut sc: usize = 0;
+    let ss = seg_off.as_mut_slice();
+    for c in 0..num_chunks {
+        let v = ss[c];
+        ss[c] = sc;
+        sc = sc + v;
+    }
+    return (seg_off, sc);
+}
+
+// Number of segments defined by `head_flags` (0 when empty; position 0 starts segment 0).
+pub fn segment_count(head_flags: &[bool]) -> usize {
+    let n = head_flags.len();
+    if n == 0 { return 0; }
+    return 1 + select.count(&head_flags[1..n]);
+}
+
+// ---- Reductions by head_flags ----
+
+pub fn sum_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    debug.assert(xs.len() == head_flags.len(), "seg_reduce: xs and head_flags differ in length");
+    let n = xs.len();
+    if n == 0 { return vec.Vec::<T>.new(); }
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || sz == 0 {
+        let mut out = vec.Vec::<T>.new();
+        let mut acc = xs[0];
+        for i in 1..n {
+            if head_flags[i] {
+                out.push(acc);
+                acc = xs[i];
+            } else {
+                acc = acc.plus(xs[i]);
+            }
+        }
+        out.push(acc);
+        return out;
+    }
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let (seg_off, sc) = flag_chunk_starts(head_flags, ch, num_chunks);
+    let mut out = col.filled(sc, T.zero());
+    let mut head_has = col.filled(num_chunks, false);
+    let mut head_acc = col.filled(num_chunks, T.zero());
+    let mut tail_has = col.filled(num_chunks, false);
+    let mut tail_idx = col.filled(num_chunks, 0usize);
+    let mut tail_acc = col.filled(num_chunks, T.zero());
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let hh_base = mem.slice_ptr_mut(head_has.as_mut_slice()) as usize;
+    let ha_base = mem.slice_ptr_mut(head_acc.as_mut_slice()) as usize;
+    let th_base = mem.slice_ptr_mut(tail_has.as_mut_slice()) as usize;
+    let ti_base = mem.slice_ptr_mut(tail_idx.as_mut_slice()) as usize;
+    let ta_base = mem.slice_ptr_mut(tail_acc.as_mut_slice()) as usize;
+    let soff = seg_off.as_slice();
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut has_open = false;
+        let mut open_idx: usize = 0;
+        let mut open_acc = T.zero();
+        let mut h_any = false;
+        let mut h_val = T.zero();
+        let mut next_seg = soff[c];
+        for i in lo..hi {
+            let x = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+            if i == 0 || head_flags[i] {
+                if has_open {
+                    unsafe("open_idx is unique to chunk c") { *((out_base + open_idx * sz) as *mut T) = open_acc; }
+                }
+                has_open = true;
+                open_idx = next_seg;
+                next_seg = next_seg + 1;
+                open_acc = x;
+            } else if has_open {
+                open_acc = open_acc.plus(x);
+            } else {
+                h_val = if h_any then h_val.plus(x) else x;
+                h_any = true;
+            }
+        }
+        unsafe("chunk c exclusively owns slot c in metadata arrays") {
+            *((hh_base + c) as *mut bool) = h_any;
+            *((ha_base + c * sz) as *mut T) = h_val;
+        }
+        if has_open {
+            if hi == n || head_flags[hi] {
+                unsafe("open_idx is unique to chunk c") { *((out_base + open_idx * sz) as *mut T) = open_acc; }
+                unsafe("chunk c exclusively owns tail_has[c]") { *((th_base + c) as *mut bool) = false; }
+            } else {
+                unsafe("chunk c exclusively owns tail slot c") {
+                    *((th_base + c) as *mut bool) = true;
+                    *((ti_base + c * 8) as *mut usize) = open_idx;
+                    *((ta_base + c * sz) as *mut T) = open_acc;
+                }
+            }
+        } else {
+            unsafe("chunk c exclusively owns tail_has[c]") { *((th_base + c) as *mut bool) = false; }
+        }
+    });
+    let hhs = head_has.as_slice();
+    let has = head_acc.as_slice();
+    let ths = tail_has.as_slice();
+    let tis = tail_idx.as_slice();
+    let tas = tail_acc.as_slice();
+    let os = out.as_mut_slice();
+    let mut cur_open = false;
+    let mut cur_idx: usize = 0;
+    let mut cur_acc = T.zero();
+    for c in 0..num_chunks {
+        let hi = if n - c * ch < ch then n else (c + 1) * ch;
+        let seg_end = if c + 1 < num_chunks then soff[c + 1] else sc;
+        let has_new = seg_end > soff[c];
+        if hhs[c] { cur_acc = cur_acc.plus(has[c]); }
+        if cur_open && (has_new || hi == n || head_flags[hi]) {
+            os[cur_idx] = cur_acc;
+            cur_open = false;
+        }
+        if ths[c] {
+            cur_open = true;
+            cur_idx = tis[c];
+            cur_acc = tas[c];
+        }
+    }
+    return out;
+}
+
+pub fn or_by_flags<T: word.Word + BitOr + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    debug.assert(xs.len() == head_flags.len(), "seg_reduce: xs and head_flags differ in length");
+    let n = xs.len();
+    if n == 0 { return vec.Vec::<T>.new(); }
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || sz == 0 {
+        let mut out = vec.Vec::<T>.new();
+        let mut acc = xs[0];
+        for i in 1..n {
+            if head_flags[i] {
+                out.push(acc);
+                acc = xs[i];
+            } else {
+                acc = acc | xs[i];
+            }
+        }
+        out.push(acc);
+        return out;
+    }
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let (seg_off, sc) = flag_chunk_starts(head_flags, ch, num_chunks);
+    let mut out = col.filled(sc, T.zero());
+    let mut head_has = col.filled(num_chunks, false);
+    let mut head_acc = col.filled(num_chunks, T.zero());
+    let mut tail_has = col.filled(num_chunks, false);
+    let mut tail_idx = col.filled(num_chunks, 0usize);
+    let mut tail_acc = col.filled(num_chunks, T.zero());
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let hh_base = mem.slice_ptr_mut(head_has.as_mut_slice()) as usize;
+    let ha_base = mem.slice_ptr_mut(head_acc.as_mut_slice()) as usize;
+    let th_base = mem.slice_ptr_mut(tail_has.as_mut_slice()) as usize;
+    let ti_base = mem.slice_ptr_mut(tail_idx.as_mut_slice()) as usize;
+    let ta_base = mem.slice_ptr_mut(tail_acc.as_mut_slice()) as usize;
+    let soff = seg_off.as_slice();
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut has_open = false;
+        let mut open_idx: usize = 0;
+        let mut open_acc = T.zero();
+        let mut h_any = false;
+        let mut h_val = T.zero();
+        let mut next_seg = soff[c];
+        for i in lo..hi {
+            let x = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+            if i == 0 || head_flags[i] {
+                if has_open {
+                    unsafe("open_idx is unique to chunk c") { *((out_base + open_idx * sz) as *mut T) = open_acc; }
+                }
+                has_open = true;
+                open_idx = next_seg;
+                next_seg = next_seg + 1;
+                open_acc = x;
+            } else if has_open {
+                open_acc = open_acc | x;
+            } else {
+                h_val = if h_any then h_val | x else x;
+                h_any = true;
+            }
+        }
+        unsafe("chunk c exclusively owns slot c in metadata arrays") {
+            *((hh_base + c) as *mut bool) = h_any;
+            *((ha_base + c * sz) as *mut T) = h_val;
+        }
+        if has_open {
+            if hi == n || head_flags[hi] {
+                unsafe("open_idx is unique to chunk c") { *((out_base + open_idx * sz) as *mut T) = open_acc; }
+                unsafe("chunk c exclusively owns tail_has[c]") { *((th_base + c) as *mut bool) = false; }
+            } else {
+                unsafe("chunk c exclusively owns tail slot c") {
+                    *((th_base + c) as *mut bool) = true;
+                    *((ti_base + c * 8) as *mut usize) = open_idx;
+                    *((ta_base + c * sz) as *mut T) = open_acc;
+                }
+            }
+        } else {
+            unsafe("chunk c exclusively owns tail_has[c]") { *((th_base + c) as *mut bool) = false; }
+        }
+    });
+    let hhs = head_has.as_slice();
+    let has = head_acc.as_slice();
+    let ths = tail_has.as_slice();
+    let tis = tail_idx.as_slice();
+    let tas = tail_acc.as_slice();
+    let os = out.as_mut_slice();
+    let mut cur_open = false;
+    let mut cur_idx: usize = 0;
+    let mut cur_acc = T.zero();
+    for c in 0..num_chunks {
+        let hi = if n - c * ch < ch then n else (c + 1) * ch;
+        let seg_end = if c + 1 < num_chunks then soff[c + 1] else sc;
+        let has_new = seg_end > soff[c];
+        if hhs[c] { cur_acc = cur_acc | has[c]; }
+        if cur_open && (has_new || hi == n || head_flags[hi]) {
+            os[cur_idx] = cur_acc;
+            cur_open = false;
+        }
+        if ths[c] {
+            cur_open = true;
+            cur_idx = tis[c];
+            cur_acc = tas[c];
+        }
+    }
+    return out;
+}
+
+fn better_ext<T: word.Word + Copy>(cand: T, cur: T, find_max: bool) -> bool {
+    return if find_max then cur.less(cand) else cand.less(cur);
+}
+
+fn argext_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool], find_max: bool) -> vec.Vec<u32> {
+    debug.assert(xs.len() == head_flags.len(), "seg_reduce: xs and head_flags differ in length");
+    let n = xs.len();
+    debug.assert(n < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    if n == 0 { return vec.Vec::<u32>.new(); }
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || sz == 0 {
+        let mut out = vec.Vec::<u32>.new();
+        let mut best: usize = 0;
+        for i in 1..n {
+            if head_flags[i] {
+                out.push(best as% u32);
+                best = i;
+            } else if better_ext(xs[i], xs[best], find_max) {
+                best = i;
+            }
+        }
+        out.push(best as% u32);
+        return out;
+    }
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let (seg_off, sc) = flag_chunk_starts(head_flags, ch, num_chunks);
+    let mut out = col.filled(sc, idx.NONE);
+    let mut head_best = col.filled(num_chunks, idx.NONE);
+    let mut tail_has = col.filled(num_chunks, false);
+    let mut tail_idx = col.filled(num_chunks, 0usize);
+    let mut tail_best = col.filled(num_chunks, idx.NONE);
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let hb_base = mem.slice_ptr_mut(head_best.as_mut_slice()) as usize;
+    let th_base = mem.slice_ptr_mut(tail_has.as_mut_slice()) as usize;
+    let ti_base = mem.slice_ptr_mut(tail_idx.as_mut_slice()) as usize;
+    let tb_base = mem.slice_ptr_mut(tail_best.as_mut_slice()) as usize;
+    let soff = seg_off.as_slice();
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut has_open = false;
+        let mut open_idx: usize = 0;
+        let mut open_best: usize = 0;
+        let mut h_best = idx.NONE;
+        let mut next_seg = soff[c];
+        for i in lo..hi {
+            let x = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+            if i == 0 || head_flags[i] {
+                if has_open {
+                    unsafe("open_idx is unique to chunk c") { *((out_base + open_idx * 4) as *mut u32) = open_best as% u32; }
+                }
+                has_open = true;
+                open_idx = next_seg;
+                next_seg = next_seg + 1;
+                open_best = i;
+            } else if has_open {
+                let b = unsafe("open_best < xs.len()") *((xs_base + open_best * sz) as *const T);
+                if better_ext(x, b, find_max) { open_best = i; }
+            } else if h_best == idx.NONE {
+                h_best = i as% u32;
+            } else {
+                let b = unsafe("h_best < xs.len()") *((xs_base + (h_best as usize) * sz) as *const T);
+                if better_ext(x, b, find_max) { h_best = i as% u32; }
+            }
+        }
+        unsafe("chunk c exclusively owns head_best[c]") { *((hb_base + c * 4) as *mut u32) = h_best; }
+        if has_open {
+            if hi == n || head_flags[hi] {
+                unsafe("open_idx is unique to chunk c") { *((out_base + open_idx * 4) as *mut u32) = open_best as% u32; }
+                unsafe("chunk c exclusively owns tail_has[c]") { *((th_base + c) as *mut bool) = false; }
+            } else {
+                unsafe("chunk c exclusively owns tail slot c") {
+                    *((th_base + c) as *mut bool) = true;
+                    *((ti_base + c * 8) as *mut usize) = open_idx;
+                    *((tb_base + c * 4) as *mut u32) = open_best as% u32;
+                }
+            }
+        } else {
+            unsafe("chunk c exclusively owns tail_has[c]") { *((th_base + c) as *mut bool) = false; }
+        }
+    });
+    let hbs = head_best.as_slice();
+    let ths = tail_has.as_slice();
+    let tis = tail_idx.as_slice();
+    let tbs = tail_best.as_slice();
+    let os = out.as_mut_slice();
+    let mut cur_open = false;
+    let mut cur_idx: usize = 0;
+    let mut cur_best: u32 = idx.NONE;
+    for c in 0..num_chunks {
+        let hi = if n - c * ch < ch then n else (c + 1) * ch;
+        let seg_end = if c + 1 < num_chunks then soff[c + 1] else sc;
+        let has_new = seg_end > soff[c];
+        if hbs[c] != idx.NONE {
+            let hb = hbs[c] as usize;
+            if cur_best == idx.NONE || better_ext(xs[hb], xs[cur_best as usize], find_max) {
+                cur_best = hbs[c];
+            }
+        }
+        if cur_open && (has_new || hi == n || head_flags[hi]) {
+            os[cur_idx] = cur_best;
+            cur_open = false;
+        }
+        if ths[c] {
+            cur_open = true;
+            cur_idx = tis[c];
+            cur_best = tbs[c];
+        }
+    }
+    return out;
+}
+
+pub fn argmin_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<u32> {
+    return argext_by_flags(xs, head_flags, false);
+}
+
+pub fn argmax_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<u32> {
+    return argext_by_flags(xs, head_flags, true);
+}
+
+pub fn min_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    let idx_out = argmin_by_flags(xs, head_flags);
+    return perm.gather(xs, idx_out.as_slice());
+}
+
+pub fn max_by_flags<T: word.Word + Copy>(xs: &[T], head_flags: &[bool]) -> vec.Vec<T> {
+    let idx_out = argmax_by_flags(xs, head_flags);
+    return perm.gather(xs, idx_out.as_slice());
+}
+
+fn better_keyed<K: word.Word + Copy, V: word.Word + Copy>(ka: K, va: V, kb: K, vb: V) -> bool {
+    return ka.less(kb) || (ka.same(kb) && va.less(vb));
+}
+
+pub fn argmin_keyed_by_flags<K: word.Word + Copy, V: word.Word + Copy>(keys: &[K], vals: &[V], head_flags: &[bool]) -> vec.Vec<u32> {
+    debug.assert(keys.len() == vals.len() && keys.len() == head_flags.len(), "seg_reduce: input lengths differ");
+    let n = keys.len();
+    debug.assert(n < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    if n == 0 { return vec.Vec::<u32>.new(); }
+    let ksz = mem.type_size::<K>();
+    let vsz = mem.type_size::<V>();
+    if n < PAR_THRESHOLD || ksz == 0 || vsz == 0 {
+        let mut out = vec.Vec::<u32>.new();
+        let mut best: usize = 0;
+        for i in 1..n {
+            if head_flags[i] {
+                out.push(best as% u32);
+                best = i;
+            } else if better_keyed(keys[i], vals[i], keys[best], vals[best]) {
+                best = i;
+            }
+        }
+        out.push(best as% u32);
+        return out;
+    }
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let num_chunks = (n + ch - 1) / ch;
+    let (seg_off, sc) = flag_chunk_starts(head_flags, ch, num_chunks);
+    let mut out = col.filled(sc, idx.NONE);
+    let mut head_best = col.filled(num_chunks, idx.NONE);
+    let mut tail_has = col.filled(num_chunks, false);
+    let mut tail_idx = col.filled(num_chunks, 0usize);
+    let mut tail_best = col.filled(num_chunks, idx.NONE);
+    let k_base = mem.slice_ptr(keys) as usize;
+    let v_base = mem.slice_ptr(vals) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let hb_base = mem.slice_ptr_mut(head_best.as_mut_slice()) as usize;
+    let th_base = mem.slice_ptr_mut(tail_has.as_mut_slice()) as usize;
+    let ti_base = mem.slice_ptr_mut(tail_idx.as_mut_slice()) as usize;
+    let tb_base = mem.slice_ptr_mut(tail_best.as_mut_slice()) as usize;
+    let soff = seg_off.as_slice();
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        let mut has_open = false;
+        let mut open_idx: usize = 0;
+        let mut open_best: usize = 0;
+        let mut h_best = idx.NONE;
+        let mut next_seg = soff[c];
+        for i in lo..hi {
+            let ki = unsafe("i < keys.len()") *((k_base + i * ksz) as *const K);
+            let vi = unsafe("i < vals.len()") *((v_base + i * vsz) as *const V);
+            if i == 0 || head_flags[i] {
+                if has_open {
+                    unsafe("open_idx is unique to chunk c") { *((out_base + open_idx * 4) as *mut u32) = open_best as% u32; }
+                }
+                has_open = true;
+                open_idx = next_seg;
+                next_seg = next_seg + 1;
+                open_best = i;
+            } else if has_open {
+                let kb = unsafe("open_best < keys.len()") *((k_base + open_best * ksz) as *const K);
+                let vb = unsafe("open_best < vals.len()") *((v_base + open_best * vsz) as *const V);
+                if better_keyed(ki, vi, kb, vb) { open_best = i; }
+            } else if h_best == idx.NONE {
+                h_best = i as% u32;
+            } else {
+                let hb = h_best as usize;
+                let kb = unsafe("hb < keys.len()") *((k_base + hb * ksz) as *const K);
+                let vb = unsafe("hb < vals.len()") *((v_base + hb * vsz) as *const V);
+                if better_keyed(ki, vi, kb, vb) { h_best = i as% u32; }
+            }
+        }
+        unsafe("chunk c exclusively owns head_best[c]") { *((hb_base + c * 4) as *mut u32) = h_best; }
+        if has_open {
+            if hi == n || head_flags[hi] {
+                unsafe("open_idx is unique to chunk c") { *((out_base + open_idx * 4) as *mut u32) = open_best as% u32; }
+                unsafe("chunk c exclusively owns tail_has[c]") { *((th_base + c) as *mut bool) = false; }
+            } else {
+                unsafe("chunk c exclusively owns tail slot c") {
+                    *((th_base + c) as *mut bool) = true;
+                    *((ti_base + c * 8) as *mut usize) = open_idx;
+                    *((tb_base + c * 4) as *mut u32) = open_best as% u32;
+                }
+            }
+        } else {
+            unsafe("chunk c exclusively owns tail_has[c]") { *((th_base + c) as *mut bool) = false; }
+        }
+    });
+    let hbs = head_best.as_slice();
+    let ths = tail_has.as_slice();
+    let tis = tail_idx.as_slice();
+    let tbs = tail_best.as_slice();
+    let os = out.as_mut_slice();
+    let mut cur_open = false;
+    let mut cur_idx: usize = 0;
+    let mut cur_best: u32 = idx.NONE;
+    for c in 0..num_chunks {
+        let hi = if n - c * ch < ch then n else (c + 1) * ch;
+        let seg_end = if c + 1 < num_chunks then soff[c + 1] else sc;
+        let has_new = seg_end > soff[c];
+        if hbs[c] != idx.NONE {
+            let hb = hbs[c] as usize;
+            if cur_best == idx.NONE || better_keyed(keys[hb], vals[hb], keys[cur_best as usize], vals[cur_best as usize]) {
+                cur_best = hbs[c];
+            }
+        }
+        if cur_open && (has_new || hi == n || head_flags[hi]) {
+            os[cur_idx] = cur_best;
+            cur_open = false;
+        }
+        if ths[c] {
+            cur_open = true;
+            cur_idx = tis[c];
+            cur_best = tbs[c];
+        }
+    }
+    return out;
+}
+
+pub fn min_keyed_by_flags<K: word.Word + Copy, V: word.Word + Copy>(keys: &[K], vals: &[V], head_flags: &[bool]) -> vec.Vec<V> {
+    let idx_out = argmin_keyed_by_flags(keys, vals, head_flags);
+    return perm.gather(vals, idx_out.as_slice());
+}
+
+// ---- Reductions by CSR offsets ----
+
+pub fn sum_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32]) -> vec.Vec<T> {
+    check_offsets(offsets, xs.len());
+    let m = offsets.len() - 1;
+    let sz = mem.type_size::<T>();
+    if m == 0 { return vec.Vec::<T>.new(); }
+    if m < PAR_THRESHOLD || sz == 0 {
+        let mut out = vec.Vec::<T>.with_capacity(m);
+        for s in 0..m {
+            let a = offsets[s] as usize;
+            let b = offsets[s + 1] as usize;
+            let len = b - a;
+            if len >= PAR_THRESHOLD && sz > 0 {
+                let ch = if len <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (len + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (len + ch - 1) / ch;
+                let mut part = col.filled(chunks, T.zero());
+                let xs_base = mem.slice_ptr(xs) as usize;
+                let p_base = mem.slice_ptr_mut(part.as_mut_slice()) as usize;
+                thread.par_for(0, chunks, fn(c: usize) {
+                    let lo = a + c * ch;
+                    let hi = if b - lo < ch then b else lo + ch;
+                    let mut acc = T.zero();
+                    for i in lo..hi {
+                        let v = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+                        acc = acc.plus(v);
+                    }
+                    unsafe("chunk c exclusively owns part[c]") { *((p_base + c * sz) as *mut T) = acc; }
+                });
+                let ps = part.as_slice();
+                let mut acc = T.zero();
+                for c in 0..chunks { acc = acc.plus(ps[c]); }
+                out.push(acc);
+            } else {
+                let mut acc = T.zero();
+                for i in a..b { acc = acc.plus(xs[i]); }
+                out.push(acc);
+            }
+        }
+        return out;
+    }
+    let mut out = col.filled(m, T.zero());
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let ch = if m <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (m + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (m + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if m - lo < ch then m else lo + ch;
+        for s in lo..hi {
+            let a = offsets[s] as usize;
+            let b = offsets[s + 1] as usize;
+            let mut acc = T.zero();
+            for i in a..b {
+                let v = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+                acc = acc.plus(v);
+            }
+            unsafe("chunk c exclusively owns out[lo..hi]") { *((out_base + s * sz) as *mut T) = acc; }
+        }
+    });
+    return out;
+}
+
+pub fn or_by_offsets<T: word.Word + BitOr + Copy>(xs: &[T], offsets: &[u32]) -> vec.Vec<T> {
+    check_offsets(offsets, xs.len());
+    let m = offsets.len() - 1;
+    let sz = mem.type_size::<T>();
+    if m == 0 { return vec.Vec::<T>.new(); }
+    if m < PAR_THRESHOLD || sz == 0 {
+        let mut out = vec.Vec::<T>.with_capacity(m);
+        for s in 0..m {
+            let a = offsets[s] as usize;
+            let b = offsets[s + 1] as usize;
+            let len = b - a;
+            if len >= PAR_THRESHOLD && sz > 0 {
+                let ch = if len <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (len + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (len + ch - 1) / ch;
+                let mut part = col.filled(chunks, T.zero());
+                let xs_base = mem.slice_ptr(xs) as usize;
+                let p_base = mem.slice_ptr_mut(part.as_mut_slice()) as usize;
+                thread.par_for(0, chunks, fn(c: usize) {
+                    let lo = a + c * ch;
+                    let hi = if b - lo < ch then b else lo + ch;
+                    let mut acc = T.zero();
+                    for i in lo..hi {
+                        let v = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+                        acc = acc | v;
+                    }
+                    unsafe("chunk c exclusively owns part[c]") { *((p_base + c * sz) as *mut T) = acc; }
+                });
+                let ps = part.as_slice();
+                let mut acc = T.zero();
+                for c in 0..chunks { acc = acc | ps[c]; }
+                out.push(acc);
+            } else {
+                let mut acc = T.zero();
+                for i in a..b { acc = acc | xs[i]; }
+                out.push(acc);
+            }
+        }
+        return out;
+    }
+    let mut out = col.filled(m, T.zero());
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let ch = if m <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (m + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (m + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if m - lo < ch then m else lo + ch;
+        for s in lo..hi {
+            let a = offsets[s] as usize;
+            let b = offsets[s + 1] as usize;
+            let mut acc = T.zero();
+            for i in a..b {
+                let v = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+                acc = acc | v;
+            }
+            unsafe("chunk c exclusively owns out[lo..hi]") { *((out_base + s * sz) as *mut T) = acc; }
+        }
+    });
+    return out;
+}
+
+fn argext_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32], find_max: bool) -> vec.Vec<u32> {
+    debug.assert(xs.len() < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    check_offsets(offsets, xs.len());
+    let m = offsets.len() - 1;
+    let sz = mem.type_size::<T>();
+    if m == 0 { return vec.Vec::<u32>.new(); }
+    if m < PAR_THRESHOLD || sz == 0 {
+        let mut out = vec.Vec::<u32>.with_capacity(m);
+        for s in 0..m {
+            let a = offsets[s] as usize;
+            let b = offsets[s + 1] as usize;
+            if a == b {
+                out.push(idx.NONE);
+                continue;
+            }
+            let len = b - a;
+            if len >= PAR_THRESHOLD && sz > 0 {
+                let ch = if len <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (len + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (len + ch - 1) / ch;
+                let mut part = col.filled(chunks, idx.NONE);
+                let xs_base = mem.slice_ptr(xs) as usize;
+                thread.par_for_mut(part.as_mut_slice(), fn(c: usize, slot: &mut u32) {
+                    let lo = a + c * ch;
+                    let hi = if b - lo < ch then b else lo + ch;
+                    let mut best = lo;
+                    let mut bval = unsafe("lo < xs.len()") *((xs_base + lo * sz) as *const T);
+                    for i in lo + 1..hi {
+                        let v = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+                        if better_ext(v, bval, find_max) {
+                            best = i;
+                            bval = v;
+                        }
+                    }
+                    *slot = best as% u32;
+                });
+                let ps = part.as_slice();
+                let mut best = ps[0] as usize;
+                for c in 1..chunks {
+                    let cand = ps[c] as usize;
+                    if better_ext(xs[cand], xs[best], find_max) { best = cand; }
+                }
+                out.push(best as% u32);
+            } else {
+                let mut best = a;
+                for i in a + 1..b {
+                    if better_ext(xs[i], xs[best], find_max) { best = i; }
+                }
+                out.push(best as% u32);
+            }
+        }
+        return out;
+    }
+    let mut out = col.filled(m, idx.NONE);
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let ch = if m <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (m + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (m + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if m - lo < ch then m else lo + ch;
+        for s in lo..hi {
+            let a = offsets[s] as usize;
+            let b = offsets[s + 1] as usize;
+            if a == b { continue; }
+            let mut best = a;
+            let mut bval = unsafe("a < xs.len()") *((xs_base + a * sz) as *const T);
+            for i in a + 1..b {
+                let v = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+                if better_ext(v, bval, find_max) {
+                    best = i;
+                    bval = v;
+                }
+            }
+            unsafe("chunk c exclusively owns out[lo..hi]") { *((out_base + s * 4) as *mut u32) = best as% u32; }
+        }
+    });
+    return out;
+}
+
+pub fn argmin_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32]) -> vec.Vec<u32> {
+    return argext_by_offsets(xs, offsets, false);
+}
+
+pub fn argmax_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32]) -> vec.Vec<u32> {
+    return argext_by_offsets(xs, offsets, true);
+}
+
+pub fn min_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32], empty_val: T) -> vec.Vec<T> {
+    let idx_out = argmin_by_offsets(xs, offsets);
+    return gather_or_default(xs, idx_out.as_slice(), empty_val);
+}
+
+pub fn max_by_offsets<T: word.Word + Copy>(xs: &[T], offsets: &[u32], empty_val: T) -> vec.Vec<T> {
+    let idx_out = argmax_by_offsets(xs, offsets);
+    return gather_or_default(xs, idx_out.as_slice(), empty_val);
+}
+
+pub fn argmin_keyed_by_offsets<K: word.Word + Copy, V: word.Word + Copy>(keys: &[K], vals: &[V], offsets: &[u32]) -> vec.Vec<u32> {
+    debug.assert(keys.len() == vals.len(), "seg_reduce: keys and vals differ in length");
+    debug.assert(keys.len() < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    check_offsets(offsets, keys.len());
+    let m = offsets.len() - 1;
+    let ksz = mem.type_size::<K>();
+    let vsz = mem.type_size::<V>();
+    if m == 0 { return vec.Vec::<u32>.new(); }
+    if m < PAR_THRESHOLD || ksz == 0 || vsz == 0 {
+        let mut out = vec.Vec::<u32>.with_capacity(m);
+        for s in 0..m {
+            let a = offsets[s] as usize;
+            let b = offsets[s + 1] as usize;
+            if a == b {
+                out.push(idx.NONE);
+                continue;
+            }
+            let len = b - a;
+            if len >= PAR_THRESHOLD && ksz > 0 && vsz > 0 {
+                let ch = if len <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (len + MAX_CHUNKS - 1) / MAX_CHUNKS;
+                let chunks = (len + ch - 1) / ch;
+                let mut part = col.filled(chunks, idx.NONE);
+                let k_base = mem.slice_ptr(keys) as usize;
+                let v_base = mem.slice_ptr(vals) as usize;
+                thread.par_for_mut(part.as_mut_slice(), fn(c: usize, slot: &mut u32) {
+                    let lo = a + c * ch;
+                    let hi = if b - lo < ch then b else lo + ch;
+                    let mut best = lo;
+                    let mut bk = unsafe("lo < keys.len()") *((k_base + lo * ksz) as *const K);
+                    let mut bv = unsafe("lo < vals.len()") *((v_base + lo * vsz) as *const V);
+                    for i in lo + 1..hi {
+                        let ki = unsafe("i < keys.len()") *((k_base + i * ksz) as *const K);
+                        let vi = unsafe("i < vals.len()") *((v_base + i * vsz) as *const V);
+                        if better_keyed(ki, vi, bk, bv) {
+                            best = i;
+                            bk = ki;
+                            bv = vi;
+                        }
+                    }
+                    *slot = best as% u32;
+                });
+                let ps = part.as_slice();
+                let mut best = ps[0] as usize;
+                for c in 1..chunks {
+                    let cand = ps[c] as usize;
+                    if better_keyed(keys[cand], vals[cand], keys[best], vals[best]) { best = cand; }
+                }
+                out.push(best as% u32);
+            } else {
+                let mut best = a;
+                for i in a + 1..b {
+                    if better_keyed(keys[i], vals[i], keys[best], vals[best]) { best = i; }
+                }
+                out.push(best as% u32);
+            }
+        }
+        return out;
+    }
+    let mut out = col.filled(m, idx.NONE);
+    let k_base = mem.slice_ptr(keys) as usize;
+    let v_base = mem.slice_ptr(vals) as usize;
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let ch = if m <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (m + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (m + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if m - lo < ch then m else lo + ch;
+        for s in lo..hi {
+            let a = offsets[s] as usize;
+            let b = offsets[s + 1] as usize;
+            if a == b { continue; }
+            let mut best = a;
+            let mut bk = unsafe("a < keys.len()") *((k_base + a * ksz) as *const K);
+            let mut bv = unsafe("a < vals.len()") *((v_base + a * vsz) as *const V);
+            for i in a + 1..b {
+                let ki = unsafe("i < keys.len()") *((k_base + i * ksz) as *const K);
+                let vi = unsafe("i < vals.len()") *((v_base + i * vsz) as *const V);
+                if better_keyed(ki, vi, bk, bv) {
+                    best = i;
+                    bk = ki;
+                    bv = vi;
+                }
+            }
+            unsafe("chunk c exclusively owns out[lo..hi]") { *((out_base + s * 4) as *mut u32) = best as% u32; }
+        }
+    });
+    return out;
+}
+
+pub fn min_keyed_by_offsets<K: word.Word + Copy, V: word.Word + Copy>(keys: &[K], vals: &[V], offsets: &[u32], empty_val: V) -> vec.Vec<V> {
+    let idx_out = argmin_keyed_by_offsets(keys, vals, offsets);
+    return gather_or_default(vals, idx_out.as_slice(), empty_val);
+}
+
+// ---- Reductions by arbitrary bucket seg_ids in 0..num_segs ----
+
+pub fn sum_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32]) -> vec.Vec<T> {
+    debug.assert(xs.len() == seg_ids.len(), "seg_reduce: xs and seg_ids differ in length");
+    check_seg_ids(num_segs, seg_ids);
+    let n = xs.len();
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || num_segs == 0 || sz == 0 {
+        let mut out = col.filled(num_segs, T.zero());
+        let os = out.as_mut_slice();
+        for i in 0..n {
+            let s = seg_ids[i] as usize;
+            let cur = os[s];
+            os[s] = cur.plus(xs[i]);
+        }
+        return out;
+    }
+    if num_segs <= SMALL_SEGS {
+        let mut chunks = n / MIN_CHUNK;
+        if chunks > ID_CHUNKS { chunks = ID_CHUNKS; }
+        if chunks < 2 { chunks = 2; }
+        let ch = (n + chunks - 1) / chunks;
+        let num_chunks = (n + ch - 1) / ch;
+        let mut partials = col.filled(num_chunks * num_segs, T.zero());
+        let xs_base = mem.slice_ptr(xs) as usize;
+        let p_base = mem.slice_ptr_mut(partials.as_mut_slice()) as usize;
+        thread.par_for(0, num_chunks, fn(c: usize) {
+            let lo = c * ch;
+            let hi = if n - lo < ch then n else lo + ch;
+            let off = c * num_segs;
+            for i in lo..hi {
+                let s = seg_ids[i] as usize;
+                let v = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+                let dst = (p_base + (off + s) * sz) as *mut T;
+                unsafe("chunk c exclusively owns partials[c*num_segs..(c+1)*num_segs]") { *dst = (*dst).plus(v); }
+            }
+        });
+        let mut out = col.filled(num_segs, T.zero());
+        let ps = partials.as_slice();
+        let os = out.as_mut_slice();
+        for s in 0..num_segs {
+            let mut acc = T.zero();
+            for c in 0..num_chunks {
+                acc = acc.plus(ps[c * num_segs + s]);
+            }
+            os[s] = acc;
+        }
+        return out;
+    }
+    let ord = sort.sort_perm(seg_ids);
+    let s_ids = perm.gather(seg_ids, ord.as_slice());
+    let s_xs = perm.gather(xs, ord.as_slice());
+    let flags = seg_scan.head_flags_from_ids(s_ids.as_slice());
+    let red = sum_by_flags(s_xs.as_slice(), flags.as_slice());
+    let uniq_ids = select.select(s_ids.as_slice(), flags.as_slice());
+    let mut out = col.filled(num_segs, T.zero());
+    perm.scatter(out.as_mut_slice(), uniq_ids.as_slice(), red.as_slice());
+    return out;
+}
+
+pub fn or_by_id<T: word.Word + BitOr + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32]) -> vec.Vec<T> {
+    debug.assert(xs.len() == seg_ids.len(), "seg_reduce: xs and seg_ids differ in length");
+    check_seg_ids(num_segs, seg_ids);
+    let n = xs.len();
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || num_segs == 0 || sz == 0 {
+        let mut out = col.filled(num_segs, T.zero());
+        let os = out.as_mut_slice();
+        for i in 0..n {
+            let s = seg_ids[i] as usize;
+            let cur = os[s];
+            os[s] = cur | xs[i];
+        }
+        return out;
+    }
+    if num_segs <= SMALL_SEGS {
+        let mut chunks = n / MIN_CHUNK;
+        if chunks > ID_CHUNKS { chunks = ID_CHUNKS; }
+        if chunks < 2 { chunks = 2; }
+        let ch = (n + chunks - 1) / chunks;
+        let num_chunks = (n + ch - 1) / ch;
+        let mut partials = col.filled(num_chunks * num_segs, T.zero());
+        let xs_base = mem.slice_ptr(xs) as usize;
+        let p_base = mem.slice_ptr_mut(partials.as_mut_slice()) as usize;
+        thread.par_for(0, num_chunks, fn(c: usize) {
+            let lo = c * ch;
+            let hi = if n - lo < ch then n else lo + ch;
+            let off = c * num_segs;
+            for i in lo..hi {
+                let s = seg_ids[i] as usize;
+                let v = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+                let dst = (p_base + (off + s) * sz) as *mut T;
+                unsafe("chunk c exclusively owns partials[c*num_segs..(c+1)*num_segs]") { *dst = (*dst) | v; }
+            }
+        });
+        let mut out = col.filled(num_segs, T.zero());
+        let ps = partials.as_slice();
+        let os = out.as_mut_slice();
+        for s in 0..num_segs {
+            let mut acc = T.zero();
+            for c in 0..num_chunks {
+                acc = acc | ps[c * num_segs + s];
+            }
+            os[s] = acc;
+        }
+        return out;
+    }
+    let ord = sort.sort_perm(seg_ids);
+    let s_ids = perm.gather(seg_ids, ord.as_slice());
+    let s_xs = perm.gather(xs, ord.as_slice());
+    let flags = seg_scan.head_flags_from_ids(s_ids.as_slice());
+    let red = or_by_flags(s_xs.as_slice(), flags.as_slice());
+    let uniq_ids = select.select(s_ids.as_slice(), flags.as_slice());
+    let mut out = col.filled(num_segs, T.zero());
+    perm.scatter(out.as_mut_slice(), uniq_ids.as_slice(), red.as_slice());
+    return out;
+}
+
+fn argext_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32], find_max: bool) -> vec.Vec<u32> {
+    debug.assert(xs.len() == seg_ids.len(), "seg_reduce: xs and seg_ids differ in length");
+    let n = xs.len();
+    debug.assert(n < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    check_seg_ids(num_segs, seg_ids);
+    let sz = mem.type_size::<T>();
+    if n < PAR_THRESHOLD || num_segs == 0 || sz == 0 {
+        let mut out = col.filled(num_segs, idx.NONE);
+        let os = out.as_mut_slice();
+        for i in 0..n {
+            let s = seg_ids[i] as usize;
+            let best = os[s];
+            if best == idx.NONE || better_ext(xs[i], xs[best as usize], find_max) {
+                os[s] = i as% u32;
+            }
+        }
+        return out;
+    }
+    if num_segs <= SMALL_SEGS {
+        let mut chunks = n / MIN_CHUNK;
+        if chunks > ID_CHUNKS { chunks = ID_CHUNKS; }
+        if chunks < 2 { chunks = 2; }
+        let ch = (n + chunks - 1) / chunks;
+        let num_chunks = (n + ch - 1) / ch;
+        let mut partials = col.filled(num_chunks * num_segs, idx.NONE);
+        let xs_base = mem.slice_ptr(xs) as usize;
+        let p_base = mem.slice_ptr_mut(partials.as_mut_slice()) as usize;
+        thread.par_for(0, num_chunks, fn(c: usize) {
+            let lo = c * ch;
+            let hi = if n - lo < ch then n else lo + ch;
+            let off = c * num_segs;
+            for i in lo..hi {
+                let s = seg_ids[i] as usize;
+                let dst = (p_base + (off + s) * 4) as *mut u32;
+                let cur = unsafe("chunk c exclusively owns partials[c*num_segs..(c+1)*num_segs]") *dst;
+                let xi = unsafe("i < xs.len()") *((xs_base + i * sz) as *const T);
+                let win = if cur == idx.NONE then true else better_ext(xi, unsafe("cur < xs.len()") *((xs_base + (cur as usize) * sz) as *const T), find_max);
+                if win {
+                    unsafe("chunk c exclusively owns partials[c*num_segs..(c+1)*num_segs]") { *dst = i as% u32; }
+                }
+            }
+        });
+        let mut out = col.filled(num_segs, idx.NONE);
+        {
+            let ps = partials.as_slice();
+            let os = out.as_mut_slice();
+            for s in 0..num_segs {
+                let mut best = idx.NONE;
+                for c in 0..num_chunks {
+                    let cand = ps[c * num_segs + s];
+                    if cand != idx.NONE {
+                        if best == idx.NONE || better_ext(xs[cand as usize], xs[best as usize], find_max) {
+                            best = cand;
+                        }
+                    }
+                }
+                os[s] = best;
+            }
+        }
+        return out;
+    }
+    let ord = sort.sort_perm(seg_ids);
+    let s_ids = perm.gather(seg_ids, ord.as_slice());
+    let s_xs = perm.gather(xs, ord.as_slice());
+    let flags = seg_scan.head_flags_from_ids(s_ids.as_slice());
+    let win_sorted = argext_by_flags(s_xs.as_slice(), flags.as_slice(), find_max);
+    let win_orig = perm.gather(ord.as_slice(), win_sorted.as_slice());
+    let uniq_ids = select.select(s_ids.as_slice(), flags.as_slice());
+    let mut out = col.filled(num_segs, idx.NONE);
+    perm.scatter(out.as_mut_slice(), uniq_ids.as_slice(), win_orig.as_slice());
+    return out;
+}
+
+pub fn argmin_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32]) -> vec.Vec<u32> {
+    return argext_by_id(num_segs, xs, seg_ids, false);
+}
+
+pub fn argmax_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32]) -> vec.Vec<u32> {
+    return argext_by_id(num_segs, xs, seg_ids, true);
+}
+
+pub fn min_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32], empty_val: T) -> vec.Vec<T> {
+    let idx_out = argmin_by_id(num_segs, xs, seg_ids);
+    return gather_or_default(xs, idx_out.as_slice(), empty_val);
+}
+
+pub fn max_by_id<T: word.Word + Copy>(num_segs: usize, xs: &[T], seg_ids: &[u32], empty_val: T) -> vec.Vec<T> {
+    let idx_out = argmax_by_id(num_segs, xs, seg_ids);
+    return gather_or_default(xs, idx_out.as_slice(), empty_val);
+}
+
+pub fn argmin_keyed_by_id<K: word.Word + Copy, V: word.Word + Copy>(num_segs: usize, keys: &[K], vals: &[V], seg_ids: &[u32]) -> vec.Vec<u32> {
+    debug.assert(keys.len() == vals.len() && keys.len() == seg_ids.len(), "seg_reduce: input lengths differ");
+    let n = keys.len();
+    debug.assert(n < 0xffff_ffff, "seg_reduce: too many elements for u32 indices");
+    check_seg_ids(num_segs, seg_ids);
+    let ksz = mem.type_size::<K>();
+    let vsz = mem.type_size::<V>();
+    if n < PAR_THRESHOLD || num_segs == 0 || ksz == 0 || vsz == 0 {
+        let mut out = col.filled(num_segs, idx.NONE);
+        let os = out.as_mut_slice();
+        for i in 0..n {
+            let s = seg_ids[i] as usize;
+            let best = os[s];
+            if best == idx.NONE {
+                os[s] = i as% u32;
+            } else {
+                let b = best as usize;
+                if better_keyed(keys[i], vals[i], keys[b], vals[b]) {
+                    os[s] = i as% u32;
+                }
+            }
+        }
+        return out;
+    }
+    if num_segs <= SMALL_SEGS {
+        let mut chunks = n / MIN_CHUNK;
+        if chunks > ID_CHUNKS { chunks = ID_CHUNKS; }
+        if chunks < 2 { chunks = 2; }
+        let ch = (n + chunks - 1) / chunks;
+        let num_chunks = (n + ch - 1) / ch;
+        let mut partials = col.filled(num_chunks * num_segs, idx.NONE);
+        let k_base = mem.slice_ptr(keys) as usize;
+        let v_base = mem.slice_ptr(vals) as usize;
+        let p_base = mem.slice_ptr_mut(partials.as_mut_slice()) as usize;
+        thread.par_for(0, num_chunks, fn(c: usize) {
+            let lo = c * ch;
+            let hi = if n - lo < ch then n else lo + ch;
+            let off = c * num_segs;
+            for i in lo..hi {
+                let s = seg_ids[i] as usize;
+                let dst = (p_base + (off + s) * 4) as *mut u32;
+                let cur = unsafe("chunk c exclusively owns partials[c*num_segs..(c+1)*num_segs]") *dst;
+                let ki = unsafe("i < keys.len()") *((k_base + i * ksz) as *const K);
+                let vi = unsafe("i < vals.len()") *((v_base + i * vsz) as *const V);
+                let mut win = true;
+                if cur != idx.NONE {
+                    let b = cur as usize;
+                    let kb = unsafe("b < keys.len()") *((k_base + b * ksz) as *const K);
+                    let vb = unsafe("b < vals.len()") *((v_base + b * vsz) as *const V);
+                    win = better_keyed(ki, vi, kb, vb);
+                }
+                if win {
+                    unsafe("chunk c exclusively owns partials[c*num_segs..(c+1)*num_segs]") { *dst = i as% u32; }
+                }
+            }
+        });
+        let mut out = col.filled(num_segs, idx.NONE);
+        {
+            let ps = partials.as_slice();
+            let os = out.as_mut_slice();
+            for s in 0..num_segs {
+                let mut best = idx.NONE;
+                for c in 0..num_chunks {
+                    let cand = ps[c * num_segs + s];
+                    if cand != idx.NONE {
+                        let k = cand as usize;
+                        if best == idx.NONE || better_keyed(keys[k], vals[k], keys[best as usize], vals[best as usize]) {
+                            best = cand;
+                        }
+                    }
+                }
+                os[s] = best;
+            }
+        }
+        return out;
+    }
+    let ord = sort.sort_perm(seg_ids);
+    let s_ids = perm.gather(seg_ids, ord.as_slice());
+    let s_keys = perm.gather(keys, ord.as_slice());
+    let s_vals = perm.gather(vals, ord.as_slice());
+    let flags = seg_scan.head_flags_from_ids(s_ids.as_slice());
+    let win_sorted = argmin_keyed_by_flags(s_keys.as_slice(), s_vals.as_slice(), flags.as_slice());
+    let win_orig = perm.gather(ord.as_slice(), win_sorted.as_slice());
+    let uniq_ids = select.select(s_ids.as_slice(), flags.as_slice());
+    let mut out = col.filled(num_segs, idx.NONE);
+    perm.scatter(out.as_mut_slice(), uniq_ids.as_slice(), win_orig.as_slice());
+    return out;
+}
+
+pub fn min_keyed_by_id<K: word.Word + Copy, V: word.Word + Copy>(num_segs: usize, keys: &[K], vals: &[V], seg_ids: &[u32], empty_val: V) -> vec.Vec<V> {
+    let idx_out = argmin_keyed_by_id(num_segs, keys, vals, seg_ids);
+    return gather_or_default(vals, idx_out.as_slice(), empty_val);
+}

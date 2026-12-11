@@ -1,0 +1,271 @@
+// Segmented reductions (by flags, CSR offsets, and dense seg_ids) with deterministic ties.
+import perm;
+import seg_reduce;
+import test_util;
+import word;
+import std.debug;
+import std.idx;
+import std.vec;
+
+fn ref_by_flags<T: word.Word + BitOr + Copy>(xs: &[T], vals: &[u32], flags: &[bool], what: &str) {
+    let n = xs.len();
+    let cnt = seg_reduce.segment_count(flags);
+    let got_sum = seg_reduce.sum_by_flags(xs, flags);
+    let got_or = seg_reduce.or_by_flags(xs, flags);
+    let got_amin = seg_reduce.argmin_by_flags(xs, flags);
+    let got_amax = seg_reduce.argmax_by_flags(xs, flags);
+    let got_min = seg_reduce.min_by_flags(xs, flags);
+    let got_max = seg_reduce.max_by_flags(xs, flags);
+    let got_ak = seg_reduce.argmin_keyed_by_flags(xs, vals, flags);
+    let got_mk = seg_reduce.min_keyed_by_flags(xs, vals, flags);
+
+    if n == 0 {
+        debug.assert(cnt == 0 && got_sum.len() == 0 && got_amin.len() == 0 && got_ak.len() == 0, what);
+        return;
+    }
+
+    let mut exp_sum = vec.Vec::<T>.new();
+    let mut exp_or = vec.Vec::<T>.new();
+    let mut exp_amin = vec.Vec::<u32>.new();
+    let mut exp_amax = vec.Vec::<u32>.new();
+    let mut exp_ak = vec.Vec::<u32>.new();
+
+    let mut s_sum = xs[0];
+    let mut s_or = xs[0];
+    let mut s_amin: usize = 0;
+    let mut s_amax: usize = 0;
+    let mut s_ak: usize = 0;
+    for i in 1..n {
+        if flags[i] {
+            exp_sum.push(s_sum);
+            exp_or.push(s_or);
+            exp_amin.push(s_amin as% u32);
+            exp_amax.push(s_amax as% u32);
+            exp_ak.push(s_ak as% u32);
+            s_sum = xs[i];
+            s_or = xs[i];
+            s_amin = i;
+            s_amax = i;
+            s_ak = i;
+        } else {
+            s_sum = s_sum.plus(xs[i]);
+            s_or = s_or | xs[i];
+            if xs[i].less(xs[s_amin]) { s_amin = i; }
+            if xs[s_amax].less(xs[i]) { s_amax = i; }
+            if xs[i].less(xs[s_ak]) || (xs[i].same(xs[s_ak]) && vals[i] < vals[s_ak]) { s_ak = i; }
+        }
+    }
+    exp_sum.push(s_sum);
+    exp_or.push(s_or);
+    exp_amin.push(s_amin as% u32);
+    exp_amax.push(s_amax as% u32);
+    exp_ak.push(s_ak as% u32);
+
+    debug.assert(cnt == exp_sum.len(), what);
+    debug.assert(got_amin.as_slice().eq(exp_amin.as_slice()), what);
+    debug.assert(got_amax.as_slice().eq(exp_amax.as_slice()), what);
+    debug.assert(got_ak.as_slice().eq(exp_ak.as_slice()), what);
+    for s in 0..cnt {
+        debug.assert(got_sum.as_slice()[s].same(exp_sum.as_slice()[s]), what);
+        debug.assert(got_or.as_slice()[s].same(exp_or.as_slice()[s]), what);
+        debug.assert(got_min.as_slice()[s].same(xs[exp_amin.as_slice()[s] as usize]), what);
+        debug.assert(got_max.as_slice()[s].same(xs[exp_amax.as_slice()[s] as usize]), what);
+        debug.assert(got_mk.as_slice()[s] == vals[exp_ak.as_slice()[s] as usize], what);
+    }
+}
+
+fn ref_by_offsets<T: word.Word + BitOr + Copy>(xs: &[T], vals: &[u32], offsets: &[u32], empty_t: T, empty_v: u32, what: &str) {
+    let m = offsets.len() - 1;
+    let got_sum = seg_reduce.sum_by_offsets(xs, offsets);
+    let got_or = seg_reduce.or_by_offsets(xs, offsets);
+    let got_amin = seg_reduce.argmin_by_offsets(xs, offsets);
+    let got_amax = seg_reduce.argmax_by_offsets(xs, offsets);
+    let got_min = seg_reduce.min_by_offsets(xs, offsets, empty_t);
+    let got_max = seg_reduce.max_by_offsets(xs, offsets, empty_t);
+    let got_ak = seg_reduce.argmin_keyed_by_offsets(xs, vals, offsets);
+    let got_mk = seg_reduce.min_keyed_by_offsets(xs, vals, offsets, empty_v);
+
+    debug.assert(got_sum.len() == m && got_amin.len() == m && got_ak.len() == m, what);
+    for s in 0..m {
+        let a = offsets[s] as usize;
+        let b = offsets[s + 1] as usize;
+        if a == b {
+            debug.assert(got_sum.as_slice()[s].same(T.zero()), what);
+            debug.assert(got_or.as_slice()[s].same(T.zero()), what);
+            debug.assert(got_amin.as_slice()[s] == idx.NONE && got_amax.as_slice()[s] == idx.NONE && got_ak.as_slice()[s] == idx.NONE, what);
+            debug.assert(got_min.as_slice()[s].same(empty_t) && got_max.as_slice()[s].same(empty_t), what);
+            debug.assert(got_mk.as_slice()[s] == empty_v, what);
+        } else {
+            let mut sum = T.zero();
+            let mut or_v = T.zero();
+            let mut amin = a;
+            let mut amax = a;
+            let mut ak = a;
+            for i in a..b {
+                sum = sum.plus(xs[i]);
+                or_v = or_v | xs[i];
+                if i > a {
+                    if xs[i].less(xs[amin]) { amin = i; }
+                    if xs[amax].less(xs[i]) { amax = i; }
+                    if xs[i].less(xs[ak]) || (xs[i].same(xs[ak]) && vals[i] < vals[ak]) { ak = i; }
+                }
+            }
+            debug.assert(got_sum.as_slice()[s].same(sum) && got_or.as_slice()[s].same(or_v), what);
+            debug.assert(got_amin.as_slice()[s] == (amin as% u32) && got_amax.as_slice()[s] == (amax as% u32), what);
+            debug.assert(got_min.as_slice()[s].same(xs[amin]) && got_max.as_slice()[s].same(xs[amax]), what);
+            debug.assert(got_ak.as_slice()[s] == (ak as% u32) && got_mk.as_slice()[s] == vals[ak], what);
+        }
+    }
+}
+
+fn ref_by_id<T: word.Word + BitOr + Copy>(num_segs: usize, xs: &[T], vals: &[u32], seg_ids: &[u32], empty_t: T, empty_v: u32, what: &str) {
+    let got_sum = seg_reduce.sum_by_id(num_segs, xs, seg_ids);
+    let got_or = seg_reduce.or_by_id(num_segs, xs, seg_ids);
+    let got_amin = seg_reduce.argmin_by_id(num_segs, xs, seg_ids);
+    let got_amax = seg_reduce.argmax_by_id(num_segs, xs, seg_ids);
+    let got_min = seg_reduce.min_by_id(num_segs, xs, seg_ids, empty_t);
+    let got_max = seg_reduce.max_by_id(num_segs, xs, seg_ids, empty_t);
+    let got_ak = seg_reduce.argmin_keyed_by_id(num_segs, xs, vals, seg_ids);
+    let got_mk = seg_reduce.min_keyed_by_id(num_segs, xs, vals, seg_ids, empty_v);
+
+    let mut exp_sum = vec.Vec::<T>.with_capacity(num_segs);
+    let mut exp_or = vec.Vec::<T>.with_capacity(num_segs);
+    let mut exp_amin = vec.Vec::<u32>.with_capacity(num_segs);
+    let mut exp_amax = vec.Vec::<u32>.with_capacity(num_segs);
+    let mut exp_ak = vec.Vec::<u32>.with_capacity(num_segs);
+    for _ in 0..num_segs {
+        exp_sum.push(T.zero());
+        exp_or.push(T.zero());
+        exp_amin.push(idx.NONE);
+        exp_amax.push(idx.NONE);
+        exp_ak.push(idx.NONE);
+    }
+
+    for i in 0..xs.len() {
+        let s = seg_ids[i] as usize;
+        let prev_sum = exp_sum.as_slice()[s];
+        exp_sum.as_mut_slice()[s] = prev_sum.plus(xs[i]);
+        let prev_or = exp_or.as_slice()[s];
+        exp_or.as_mut_slice()[s] = prev_or | xs[i];
+        let cur_min = exp_amin.as_slice()[s];
+        if cur_min == idx.NONE || xs[i].less(xs[cur_min as usize]) {
+            exp_amin.as_mut_slice()[s] = i as% u32;
+        }
+        let cur_max = exp_amax.as_slice()[s];
+        if cur_max == idx.NONE || xs[cur_max as usize].less(xs[i]) {
+            exp_amax.as_mut_slice()[s] = i as% u32;
+        }
+        let cur_ak = exp_ak.as_slice()[s];
+        if cur_ak == idx.NONE || xs[i].less(xs[cur_ak as usize]) || (xs[i].same(xs[cur_ak as usize]) && vals[i] < vals[cur_ak as usize]) {
+            exp_ak.as_mut_slice()[s] = i as% u32;
+        }
+    }
+
+    debug.assert(got_amin.as_slice().eq(exp_amin.as_slice()), what);
+    debug.assert(got_amax.as_slice().eq(exp_amax.as_slice()), what);
+    debug.assert(got_ak.as_slice().eq(exp_ak.as_slice()), what);
+    for s in 0..num_segs {
+        debug.assert(got_sum.as_slice()[s].same(exp_sum.as_slice()[s]), what);
+        debug.assert(got_or.as_slice()[s].same(exp_or.as_slice()[s]), what);
+        let mn = exp_amin.as_slice()[s];
+        let mx = exp_amax.as_slice()[s];
+        let ak = exp_ak.as_slice()[s];
+        debug.assert(got_min.as_slice()[s].same(if mn == idx.NONE then empty_t else xs[mn as usize]), what);
+        debug.assert(got_max.as_slice()[s].same(if mx == idx.NONE then empty_t else xs[mx as usize]), what);
+        debug.assert(got_mk.as_slice()[s] == (if ak == idx.NONE then empty_v else vals[ak as usize]), what);
+    }
+}
+
+test fn empty_and_single() {
+    ref_by_flags(&[0u32; 0], &[0u32; 0], &[false; 0], "empty flags");
+    ref_by_flags(&[15u32], &[99u32], &[false], "single flag false");
+    ref_by_offsets(&[0u32; 0], &[0u32; 0], &[0u32], 77u32, 88u32, "zero offsets");
+    ref_by_offsets(&[15u32], &[99u32], &[0u32, 1], 77u32, 88u32, "single offset");
+    ref_by_id(0, &[0u32; 0], &[0u32; 0], &[0u32; 0], 77u32, 88u32, "zero segs");
+    ref_by_id(3, &[0u32; 0], &[0u32; 0], &[0u32; 0], 77u32, 88u32, "all empty id segs");
+}
+
+test fn empty_segments_and_extremes() {
+    let xs = [~0u64, 0, 5, 5];
+    let vals = [10u32, 20, 30, 5];
+    let offs = [0u32, 0, 2, 2, 4, 4];
+    ref_by_offsets(&xs, &vals, &offs, 12345u64, 999u32, "empty csr gaps and u64 extremes");
+}
+
+test fn deterministic_tie_breaking_and_pick_loan() {
+    // Ties in by_flags / by_id must pick the lowest index in the segment and lowest (key, val, index).
+    let keys = [5u32, 5, 5, 5, 8, 8];
+    let vals = [20u32, 10, 10, 5, 2, 2];
+    let flags = [true, false, false, false, true, false];
+    debug.assert(seg_reduce.argmin_by_flags(&keys, &flags).as_slice().eq(&[0u32, 4]), "tie argmin flags");
+    debug.assert(seg_reduce.argmax_by_flags(&keys, &flags).as_slice().eq(&[0u32, 4]), "tie argmax flags");
+    debug.assert(seg_reduce.argmin_keyed_by_flags(&keys, &vals, &flags).as_slice().eq(&[3u32, 4]), "tie keyed flags");
+
+    let n: usize = 4097;
+    let mut big_k = vec.Vec::<u32>.with_capacity(n);
+    let mut big_v = vec.Vec::<u32>.with_capacity(n);
+    let mut big_f = vec.Vec::<bool>.with_capacity(n);
+    let mut big_id = vec.Vec::<u32>.with_capacity(n);
+    for i in 0..n {
+        big_k.push(42u32);
+        big_v.push(if i == 2500 || i == 3900 then 1u32 else 9u32);
+        big_f.push(false);
+        big_id.push(0u32);
+    }
+    debug.assert(seg_reduce.argmin_by_flags(big_k.as_slice(), big_f.as_slice()).as_slice()[0] == 0, "par tie argmin flags");
+    debug.assert(seg_reduce.argmin_keyed_by_flags(big_k.as_slice(), big_v.as_slice(), big_f.as_slice()).as_slice()[0] == 2500, "par tie keyed flags");
+    debug.assert(seg_reduce.argmin_keyed_by_id(4, big_k.as_slice(), big_v.as_slice(), big_id.as_slice()).as_slice()[0] == 2500, "par tie keyed id");
+}
+
+test fn permutation_invariance_by_id() {
+    let xs = [3u32, 7, 2, 9, 2, 8];
+    let vals = [4u32, 1, 5, 0, 5, 2];
+    let ids = [2u32, 0, 2, 0, 2, 1];
+    let p = [5u32, 3, 1, 4, 2, 0];
+    let pxs = perm.gather(&xs, &p);
+    let pids = perm.gather(&ids, &p);
+    let s1 = seg_reduce.sum_by_id(3, &xs, &ids);
+    let s2 = seg_reduce.sum_by_id(3, pxs.as_slice(), pids.as_slice());
+    let m1 = seg_reduce.min_by_id(3, &xs, &ids, 0u32);
+    let m2 = seg_reduce.min_by_id(3, pxs.as_slice(), pids.as_slice(), 0u32);
+    debug.assert(s1.as_slice().eq(s2.as_slice()), "sum_by_id permutation invariant");
+    debug.assert(m1.as_slice().eq(m2.as_slice()), "min_by_id permutation invariant");
+    let _ = vals;
+}
+
+test fn random_reductions() {
+    let mut r = test_util.Rng.new(0x5e6e_d001_0001_0002);
+    let par_n = [0usize, 1, 31, 32, 33, 1024, 2047, 2048, 4096, 4097];
+    for si in 0..par_n.len() {
+        let n = par_n[si];
+        let xs = test_util.keys_u32(&mut r, n, 200);
+        let vals = test_util.keys_u32(&mut r, n, 200);
+        let fl = test_util.flags_vec(&mut r, n, 9);
+        ref_by_flags(xs.as_slice(), vals.as_slice(), fl.as_slice(), "random flags");
+
+        // Small num_segs <= 256 (hits per-chunk partial table path) and > 256 (hits sort+scatter path).
+        let ids_small = test_util.keys_u32(&mut r, n, 17);
+        ref_by_id(20, xs.as_slice(), vals.as_slice(), ids_small.as_slice(), 999_999u32, 888_888u32, "random small num_segs");
+        if n >= 1024 {
+            let ids_big = test_util.keys_u32(&mut r, n, 600);
+            ref_by_id(640, xs.as_slice(), vals.as_slice(), ids_big.as_slice(), 999_999u32, 888_888u32, "random large num_segs");
+        }
+    }
+
+    // CSR offsets: both few huge segments (m = 3, inner len >= PAR_THRESHOLD) and many small segments (m = 4097).
+    let long_xs = test_util.keys_u32(&mut r, 4500, 100);
+    let long_vs = test_util.keys_u32(&mut r, 4500, 50);
+    let few_offs = [0u32, 4100, 4100, 4500];
+    ref_by_offsets(long_xs.as_slice(), long_vs.as_slice(), &few_offs, 777u32, 666u32, "few huge csr rows");
+
+    let mut many_offs = vec.Vec::<u32>.with_capacity(4098);
+    let mut off: u32 = 0;
+    many_offs.push(0);
+    for _ in 0usize..4097 {
+        off = off + (r.below(4) as% u32);
+        many_offs.push(off);
+    }
+    let mxs = test_util.keys_u32(&mut r, off as usize, 500);
+    let mvs = test_util.keys_u32(&mut r, off as usize, 100);
+    ref_by_offsets(mxs.as_slice(), mvs.as_slice(), many_offs.as_slice(), 777u32, 666u32, "many csr rows par");
+}

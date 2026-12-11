@@ -1,0 +1,11 @@
+//~ CHECK-ONLY
+// gpu_sema: data-parallel scope resolution and bottom-up tree-level type checking over flat
+// SoA tables, composed from `prims` bulk operations and `std.thread.par_for`.
+//
+// Modules:
+//   presolve  parallel scope-level name resolution: sorted `(scope_id, sym_id) -> decl_id`
+//             tables, parallel pointer jumping along parent scope links, bounded level-matching
+//             lookup rounds, and deterministic `(file, offset)` diagnostics (`E0101`, `E0105`)
+//   ptypeck   parallel bottom-up tree-level type checking: `prims.seg_scan` / `prims.select` depth
+//             bucketing, alternating top-down/bottom-up per-level propagation via `par_for`, and
+//             deterministic `(file, offset)` type diagnostics (`E0201`, `E0202`, `E0204`)

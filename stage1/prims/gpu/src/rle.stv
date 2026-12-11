@@ -1,0 +1,122 @@
+// Run-length encoding: maximal runs of equal neighbours. A position starts a run iff it is the
+// first or differs from its predecessor; the runs are the compaction of those flags.
+import col;
+import select;
+import word;
+import std.mem;
+import std.thread;
+import std.vec;
+
+const PAR_THRESHOLD: usize = 2048;
+const MIN_CHUNK: usize = 256;
+const MAX_CHUNKS: usize = 256;
+
+// Run r holds `value[r]` at positions start[r]..start[r + 1]. `start` has one entry more than
+// `value` (the last is the length of the input), so it is a row-offset column: empty input is
+// no runs and start = [0].
+pub struct Runs<T> {
+    pub value: vec.Vec<T>,
+    pub start: vec.Vec<u32>,
+}
+
+impl<T> Runs<T> {
+    pub fn len(&self) -> usize {
+        return self.value.len();
+    }
+
+    // The number of positions of run r.
+    pub fn run_len(&self, r: usize) -> usize {
+        let s = self.start.as_slice();
+        return (s[r + 1] - s[r]) as usize;
+    }
+}
+
+impl<T: Copy> Runs<T> {
+    // The input again: each value repeated for its run. Above PAR_THRESHOLD decoded elements,
+    // each chunk binary-searches `start` for its initial run and writes disjoint output slots.
+    pub fn decode(&self) -> vec.Vec<T> {
+        let m = self.value.len();
+        if m == 0 { return vec.Vec::<T>.new(); }
+        let s = self.start.as_slice();
+        let vs = self.value.as_slice();
+        let total = s[m] as usize;
+        let sz = mem.type_size::<T>();
+        if total < PAR_THRESHOLD || sz == 0 {
+            let mut out = vec.Vec::<T>.with_capacity(total);
+            for r in 0..m {
+                let x = vs[r];
+                for _ in 0..self.run_len(r) {
+                    out.push(x);
+                }
+            }
+            return out;
+        }
+        let mut out = vec.Vec::<T>.with_capacity(total);
+        let vs_base = mem.slice_ptr(vs) as usize;
+        let out_base = out.spare_ptr() as usize;
+        let ch = if total <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (total + MAX_CHUNKS - 1) / MAX_CHUNKS;
+        let chunks = (total + ch - 1) / ch;
+        thread.par_for(0, chunks, fn(c: usize) {
+            let lo = c * ch;
+            let hi = if total - lo < ch then total else lo + ch;
+            let mut blo: usize = 0;
+            let mut bhi = m + 1;
+            while blo < bhi {
+                let mid = blo + (bhi - blo) / 2;
+                if (s[mid] as usize) <= lo {
+                    blo = mid + 1;
+                } else {
+                    bhi = mid;
+                }
+            }
+            let mut r = blo - 1;
+            let mut x = unsafe("r < m lies inside borrowed self.value") *((vs_base + r * sz) as *const T);
+            for i in lo..hi {
+                while i >= (s[r + 1] as usize) {
+                    r = r + 1;
+                    x = unsafe("r < m lies inside borrowed self.value") *((vs_base + r * sz) as *const T);
+                }
+                let dst = (out_base + i * sz) as *mut T;
+                unsafe("chunk c exclusively writes disjoint range lo..hi") { dst.write(x); }
+            }
+        });
+        unsafe("all total slots 0..total were initialized within capacity") { out.set_len(total); }
+        return out;
+    }
+}
+
+pub fn encode<T: word.Word + Copy>(xs: &[T]) -> Runs<T> {
+    let n = xs.len();
+    let end = col.ids(n);
+    if n < PAR_THRESHOLD {
+        let mut value = vec.Vec::<T>.new();
+        let mut start = vec.Vec::<u32>.new();
+        for i in 0..n {
+            if i == 0 || !xs[i].same(xs[i - 1]) {
+                value.push(xs[i]);
+                start.push(i as% u32);
+            }
+        }
+        start.push(end);
+        return Runs.{ value: value, start: start };
+    }
+    let mut flags = col.filled(n, false);
+    let xs_base = mem.slice_ptr(xs) as usize;
+    let f_base = mem.slice_ptr_mut(flags.as_mut_slice()) as usize;
+    let sz = mem.type_size::<T>();
+    let ch = if n <= MIN_CHUNK * MAX_CHUNKS then MIN_CHUNK else (n + MAX_CHUNKS - 1) / MAX_CHUNKS;
+    let chunks = (n + ch - 1) / ch;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let lo = c * ch;
+        let hi = if n - lo < ch then n else lo + ch;
+        for i in lo..hi {
+            let head = if i == 0 then true else !unsafe("i < n lies inside xs") (*((xs_base + i * sz) as *const T)).same(*((xs_base + (i - 1) * sz) as *const T));
+            let dst = (f_base + i) as *mut bool;
+            unsafe("chunk c exclusively owns flags[lo..hi]") { *dst = head; }
+        }
+    });
+    let value = select.select(xs, flags.as_slice());
+    let mut start = select.indices(flags.as_slice());
+    start.push(end);
+    return Runs.{ value: value, start: start };
+}
