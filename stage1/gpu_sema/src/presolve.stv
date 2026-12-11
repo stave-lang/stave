@@ -384,10 +384,10 @@ impl ScopeTable {
         let u_lo = select.select(s_lo.as_slice(), keep.as_slice());
         let u_hi = select.select(s_hi.as_slice(), keep.as_slice());
 
-        let active_scopes = rle.encode(u_scope.as_slice()).value;
+        let rle.Runs.{ value: active_scopes, start: _ } = rle.encode(u_scope.as_slice());
         let sym_perm = sort.sort_perm(u_sym.as_slice());
         let sym_sorted = perm.gather(u_sym.as_slice(), sym_perm.as_slice());
-        let active_syms = rle.encode(sym_sorted.as_slice()).value;
+        let rle.Runs.{ value: active_syms, start: _ } = rle.encode(sym_sorted.as_slice());
 
         let tbl = ScopeTable.{
             keys: u_keys,
