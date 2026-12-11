@@ -1,0 +1,261 @@
+// runtime.gpu_module: lookup of `.stave.gpu` kernel descriptors and lazy `(ctx, k_idx) -> CUfunction` cache.
+
+import runtime.alloc;
+import runtime.atomic;
+import runtime.gpu_driver;
+
+extern "stave-intrinsic" {
+    fn gpu_table() -> usize;
+}
+
+pub const FLAG_2D: u32 = 1;
+pub const FLAG_COLLECTIVE: u32 = 2;
+
+pub const CHECK_BOUNDS: u32 = 0;
+pub const CHECK_OVERFLOW: u32 = 1;
+pub const CHECK_DIV_ZERO: u32 = 2;
+pub const CHECK_SHIFT: u32 = 3;
+
+pub const OP_OK: u8 = 0;
+pub const OP_CTX: u8 = 1;
+pub const OP_LOAD_MOD: u8 = 2;
+pub const OP_GET_FUNC: u8 = 3;
+pub const OP_BAD_DESC: u8 = 4;
+
+// 16-byte header at `__stave_gpu_table`.
+pub struct GpuTableHeader {
+    pub count: u64,
+    pub reserved: u64,
+}
+
+// 72-byte kernel descriptor stored in `.stave.gpu`.
+pub struct KernelDesc {
+    pub ptx_ptr: u64,
+    pub entry_ptr: u64,
+    pub name_ptr: u64,
+    pub name_len: u32,
+    pub flags: u32,
+    pub n_params: u32,
+    pub shared_bytes: u32,
+    pub sites_ptr: u64,
+    pub n_sites: u32,
+    pub entry_len: u32,
+    pub ptx_len: u64,
+    pub reserved: u64,
+}
+
+// 24-byte kernel site row in `.stave.gpu`.
+pub struct KernelSiteRow {
+    pub file_ptr: u64,
+    pub file_len: u32,
+    pub line: u32,
+    pub col: u32,
+    pub check_kind: u32,
+}
+
+struct ModEntry {
+    ctx_id: u64,
+    k_idx: usize,
+    cu_mod: usize,
+    cu_func: usize,
+}
+
+struct ModCache {
+    lock: u32,
+    len: usize,
+    cap: usize,
+    entries: usize,
+}
+
+static mut CACHE: ModCache = ModCache.{
+    lock: 0,
+    len: 0,
+    cap: 0,
+    entries: 0,
+};
+
+pub fn table_count() -> usize {
+    let base = unsafe("gpu_table() reads the static .stave.gpu GpuTableHeader") gpu_table();
+    if base == 0 {
+        return 0;
+    }
+    let hdr = base as *const GpuTableHeader;
+    return unsafe("gpu_table() returns the static .stave.gpu GpuTableHeader") (*hdr).count as% usize;
+}
+
+pub fn desc_at(k_idx: usize) -> *const KernelDesc {
+    let base = unsafe("gpu_table() reads the static .stave.gpu GpuTableHeader") gpu_table();
+    if base == 0 {
+        return 0usize as *const KernelDesc;
+    }
+    let hdr = base as *const GpuTableHeader;
+    let cnt = unsafe("gpu_table() returns the static .stave.gpu GpuTableHeader") (*hdr).count as% usize;
+    if k_idx >= cnt {
+        return 0usize as *const KernelDesc;
+    }
+    return (base + 16 + k_idx * 72) as *const KernelDesc;
+}
+
+pub fn site_at(desc: *const KernelDesc, site_id: u32) -> *const KernelSiteRow {
+    if desc == 0usize as *const KernelDesc {
+        return 0usize as *const KernelSiteRow;
+    }
+    let n = unsafe("desc points to a static KernelDesc in .stave.gpu") (*desc).n_sites;
+    let sp = unsafe("desc points to a static KernelDesc in .stave.gpu") (*desc).sites_ptr;
+    if sp == 0 || site_id >= n {
+        return 0usize as *const KernelSiteRow;
+    }
+    return ((sp as usize) + (site_id as usize) * 24) as *const KernelSiteRow;
+}
+
+pub fn driver_call_name(op: u8) -> &str {
+    if op == OP_CTX { return "cuCtxSetCurrent"; }
+    if op == OP_LOAD_MOD { return "cuModuleLoadDataEx"; }
+    if op == OP_GET_FUNC { return "cuModuleGetFunction"; }
+    return "gpuModule";
+}
+
+unsafe("CACHE.lock is held")
+fn find_entry_locked(ctx_id: u64, k_idx: usize) -> usize {
+    unsafe("CACHE.lock is held") {
+        let len = CACHE.len;
+        let ptr = CACHE.entries;
+        for i in 0..len {
+            let e = (ptr + i * 32) as *const ModEntry;
+            if (*e).ctx_id == ctx_id && (*e).k_idx == k_idx {
+                return (*e).cu_func;
+            }
+        }
+        return 0;
+    }
+}
+
+unsafe("CACHE.lock is held")
+fn prune_dead_ctxs_locked() {
+    unsafe("CACHE.lock is held") {
+        let esz: usize = 32;
+        let mut i: usize = 0;
+        while i < CACHE.len {
+            let e = (CACHE.entries + i * esz) as *const ModEntry;
+            if !gpu_driver.ctx_is_live((*e).ctx_id) {
+                let last = CACHE.len - 1;
+                if i != last {
+                    let dst = (CACHE.entries + i * esz) as *mut ModEntry;
+                    let src = (CACHE.entries + last * esz) as *const ModEntry;
+                    (*dst).ctx_id = (*src).ctx_id;
+                    (*dst).k_idx = (*src).k_idx;
+                    (*dst).cu_mod = (*src).cu_mod;
+                    (*dst).cu_func = (*src).cu_func;
+                }
+                CACHE.len = last;
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+}
+
+unsafe("CACHE.lock is held and desc is valid")
+fn insert_entry_locked(ctx_id: u64, k_idx: usize, cu_mod: usize, cu_func: usize) {
+    unsafe("CACHE.lock is held") {
+        let esz: usize = 32;
+        if CACHE.len == CACHE.cap {
+            prune_dead_ctxs_locked();
+        }
+        if CACHE.len == CACHE.cap {
+            let ncap = if CACHE.cap == 0 then 16usize else CACHE.cap * 2;
+            let nbuf = alloc.alloc(ncap * esz, 8) as usize;
+            if CACHE.len > 0 && CACHE.entries != 0 {
+                let dst = nbuf as *mut u8;
+                let src = CACHE.entries as *const u8;
+                for i in 0..(CACHE.len * esz) {
+                    *((dst as usize + i) as *mut u8) = *((src as usize + i) as *const u8);
+                }
+                alloc.free(CACHE.entries as *mut u8, CACHE.cap * esz, 8);
+            }
+            CACHE.entries = nbuf;
+            CACHE.cap = ncap;
+        }
+        let slot = (CACHE.entries + CACHE.len * esz) as *mut ModEntry;
+        slot.write(ModEntry.{
+            ctx_id: ctx_id,
+            k_idx: k_idx,
+            cu_mod: cu_mod,
+            cu_func: cu_func,
+        });
+        CACHE.len = CACHE.len + 1;
+    }
+}
+
+// Resolves `CUfunction` for `(ctx_id, k_idx)`, compiling the kernel's PTX once per context.
+pub fn resolve_func_log(
+    cu_ctx: usize,
+    ctx_id: u64,
+    k_idx: usize,
+    desc: *const KernelDesc,
+    out_func: &mut usize,
+    out_code: &mut i32,
+    out_log: &mut [u8],
+    out_log_len: &mut usize,
+) -> u8 {
+    *out_func = 0;
+    *out_code = gpu_driver.CUDA_SUCCESS;
+    *out_log_len = 0;
+    if desc == 0usize as *const KernelDesc {
+        *out_code = gpu_driver.CUDA_ERROR_INVALID_VALUE;
+        return OP_BAD_DESC;
+    }
+    let cr = gpu_driver.ensure_ctx(cu_ctx, ctx_id);
+    if cr != gpu_driver.CUDA_SUCCESS {
+        *out_code = cr;
+        return OP_CTX;
+    }
+    let lp = unsafe("CACHE is static") &mut CACHE.lock as *mut u32;
+    unsafe("lp is CACHE.lock") { atomic.lock(lp); }
+    let existing = unsafe("CACHE.lock is held") find_entry_locked(ctx_id, k_idx);
+    if existing != 0 {
+        unsafe("lp is held") { atomic.unlock(lp); }
+        *out_func = existing;
+        return OP_OK;
+    }
+    let ptx_ptr = unsafe("desc points to valid KernelDesc") (*desc).ptx_ptr as usize;
+    let entry_ptr = unsafe("desc points to valid KernelDesc") (*desc).entry_ptr as usize;
+    let mut cu_mod: usize = 0;
+    let lr = unsafe("ptx_ptr is NUL-terminated PTX text in .stave.gpu") gpu_driver.module_load_data_ex(
+        &mut cu_mod,
+        ptx_ptr,
+        out_log,
+        out_log_len,
+    );
+    if lr != gpu_driver.CUDA_SUCCESS {
+        unsafe("lp is held") { atomic.unlock(lp); }
+        *out_code = lr;
+        return OP_LOAD_MOD;
+    }
+    *out_log_len = 0;
+    let mut cu_func: usize = 0;
+    let fr = unsafe("cu_mod is valid CUmodule and entry_ptr is NUL-terminated") gpu_driver.module_get_function(&mut cu_func, cu_mod, entry_ptr);
+    if fr != gpu_driver.CUDA_SUCCESS {
+        let _u = gpu_driver.module_unload(cu_mod);
+        unsafe("lp is held") { atomic.unlock(lp); }
+        *out_code = fr;
+        return OP_GET_FUNC;
+    }
+    unsafe("CACHE.lock is held") { insert_entry_locked(ctx_id, k_idx, cu_mod, cu_func); }
+    unsafe("lp is held") { atomic.unlock(lp); }
+    *out_func = cu_func;
+    return OP_OK;
+}
+
+pub fn resolve_func(
+    cu_ctx: usize,
+    ctx_id: u64,
+    k_idx: usize,
+    desc: *const KernelDesc,
+    out_func: &mut usize,
+    out_code: &mut i32,
+) -> u8 {
+    let mut empty: [u8; 0] = [];
+    let mut dummy: usize = 0;
+    return resolve_func_log(cu_ctx, ctx_id, k_idx, desc, out_func, out_code, &mut empty, &mut dummy);
+}

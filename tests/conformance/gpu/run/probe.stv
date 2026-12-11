@@ -1,0 +1,40 @@
+//~ STDOUT probe.stdout
+import std.gpu;
+import std.io;
+
+fn check_dev(dev: &gpu.Device) -> i32 {
+    let (maj, min) = dev.compute_capability();
+    if maj < 8u32 || (maj == 8u32 && min < 6u32) {
+        io.eprint(f"unexpected cc: {maj}.{min}\n");
+        return 1;
+    }
+    if dev.warp_size() != 32u32 || dev.max_threads_per_block() == 0u32 || dev.shared_mem_per_block() == 0u32 {
+        io.eprint("invalid device limits\n");
+        return 1;
+    }
+    if dev.ordinal() != 0u32 || dev.name().len() == 0 {
+        io.eprint("invalid device metadata\n");
+        return 1;
+    }
+    io.print("probe ok\n");
+    return 0;
+}
+
+fn main() -> i32 {
+    match gpu.probe() {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            io.eprint(f"probe failed: {e}\n");
+            return 1;
+        }
+    }
+    match gpu.Device.open(0) {
+        Result.Ok(dev) => {
+            return check_dev(&dev);
+        }
+        Result.Err(e) => {
+            io.eprint(f"open(0) failed: {e}\n");
+            return 1;
+        }
+    }
+}

@@ -737,6 +737,15 @@ pub fn sigs_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, nm: &int
             d.arg("type", buf.as_slice());
             let adt = r.b.as_slice()[k];
             d.arg("adt", nm.tab.text(ds.name.as_slice()[adt as usize] as usize));
+        } else if code == sigs.D_E1108_BASE || code == sigs.D_E1108_NONE || code == sigs.D_E1108_RET || code == sigs.D_E1108_NEEDS || code == sigs.D_E1108_GENERIC || code == sigs.D_E1108_PARAM {
+            let cs = if code == sigs.D_E1108_NONE then "none" else if code == sigs.D_E1108_RET then "return" else if code == sigs.D_E1108_NEEDS then "needs" else if code == sigs.D_E1108_GENERIC then "generic" else if code == sigs.D_E1108_PARAM then "param" else "";
+            d.begin(1108, cs);
+            d.arg("name", nm.tab.text(ds.name.as_slice()[a as usize] as usize));
+            if code == sigs.D_E1108_RET || code == sigs.D_E1108_PARAM {
+                buf.clear();
+                display(&mut buf, sg, ds, nm, sc, r.ty.as_slice()[k]);
+                d.arg("type", buf.as_slice());
+            }
         } else {
             debug.assert(false, "a sigs row with no diagnostic");
         }

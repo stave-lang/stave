@@ -40,6 +40,10 @@ import fmt_cmd;
 import gates;
 import generated.node_kinds;
 import generated.version;
+import gpu_borrow;
+import gpu_reach;
+import gpu_space;
+import gpu_uniform;
 import harness;
 import holds;
 import inherited;
@@ -52,6 +56,7 @@ import kinds;
 import lex;
 import loops_cmd;
 import lw;
+import lw_gpu;
 import lw_job_st;
 import lw_known;
 import lw_stack;
@@ -959,6 +964,7 @@ fn lower_and_emit(
     cg: &callgraph.Graph,
     m: &mut mir.Mir,
     dg: &mir_ext.MirDiag,
+    kr: &gpu_reach.KernelReach,
     kn_opt: Option<lw_known.Known>,
     lo_opt: Option<lw.Lower>,
     bk_opt: Option<bkinds.BKinds>,
@@ -981,6 +987,7 @@ fn lower_and_emit(
     ir_err: &mut vec.Vec<u8>,
     ir_err_code: &mut i32,
     kept: &mut Option<model.Module>,
+    kept_gpu: &mut lw_gpu.GpuData,
     lx: &lex.Lexer,
     stats: &mut dump_stats.Stats,
     stack_out: &mut vec.Vec<u8>,
@@ -1005,8 +1012,24 @@ fn lower_and_emit(
     let mut module = model.Module.new();
     let t_lower = time.now_ns();
     let done = lw.lower_mode(&mut lo, &mut module, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86, target_row, base, cli.release);
+    let gpu_kernels = mem.replace(&mut lo.gpu_kernels, vec.Vec::<u32>.new());
+    let mut gpu_data = lw_gpu.GpuData.empty();
+    let mut gpu_ok = true;
+    if done && (cli.is_build || cli.tests) && !cli.emit && gpu_kernels.len() > 0 {
+        match lw_gpu.compile_all(&mut lo, gpu_kernels.as_slice(), kr, cg, &*sg, ds, fl, md, nm, set, toks, cut, tree, c, st, cp, &*m, &kn, x86) {
+            Result.Ok(g) => { gpu_data = g; }
+            Result.Err(msg) => {
+                bytes.push_str(ir_err, "stage1: gpu compile failed: ");
+                ir_err.extend_from_slice(msg.as_slice());
+                ir_err.push(10);
+                *ir_err_code = fmt_cmd.EXIT_BUG;
+                gpu_ok = false;
+            }
+        }
+    }
     lo.adopt(&mut sg.cx.tab);
     mem.swap(&mut c.tq, &mut lo.tq);
+    if !gpu_ok { return; }
     // a `check` lowers to find what its checker leaves to lowering; stage0's has no `lower` line
     if done && cli.wants_ir_pipeline() { stats.add_timed(dump_stats.S_LOWER, time.now_ns() - t_lower, module.fns() as u64); }
     let part = done && dump_lir.partial(&lo);
@@ -1075,6 +1098,7 @@ fn lower_and_emit(
     // the harness links one executable per test: no stack section (each test's entry is its own)
     if cli.tests {
         *kept = Option.Some(module);
+        *kept_gpu = gpu_data;
         return;
     }
     match resolve_out_path(cli, single, pkg_name) {
@@ -1087,7 +1111,7 @@ fn lower_and_emit(
             *out_path = op;
             stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
             let mut em = ir_build.Emit.new();
-            match ir_build.emit_and_link_ex(&module, ir_err, &mut em) {
+            match ir_build.emit_and_link_gpu_ex(&module, &gpu_data, ir_err, &mut em) {
                 Result.Ok(eb) => {
                     *has_elf = true;
                     *elf_bytes = eb;
@@ -1478,6 +1502,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut clause_open = false;
     // why the checker left a check undecided where stage0 reports (`tc_facts.Facts.open_why`)
     let mut value_open: u8 = 0;
+    let mut gpu_err = vec.Vec::<u32>.new();
     if sigs_ok && !over {
         let (_, order) = dump.sigs_order(&sg, &ds);
         let k = kinds.build(&mut sg, &ds, fl, &md, &nm, order.as_slice());
@@ -1488,7 +1513,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
         kd = Option.Some(k);
         let base = sigs.baseline(target.name.as_bytes());
         let mut c = typeck.build_for(&mut sg, &ds, fl, &md, &nm, set, &toks, &cut, &tree, x86, target_row, base);
-        let (gap, open) = checker_diags.report(&mut d, &mut c, &mut sg, &rows, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, target.name.as_bytes());
+        let (gap, open, g_err) = checker_diags.report_with(&mut d, &mut c, &mut sg, &rows, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, target.name.as_bytes(), false);
+        gpu_err = g_err;
         sig_gap = gap;
         clause_open = open;
         value_open = c.fx.open_reasons(c.last_pass.as_slice());
@@ -1546,6 +1572,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let mut elf_bytes = vec.Vec::<u8>.new();
     let mut out_path = string.String.new();
     let mut kept: Option<model.Module> = Option.None;
+    let mut kept_gpu = lw_gpu.GpuData.empty();
     let mut stack_out = vec.Vec::<u8>.new();
     match &mut tc {
         Option.Some(c) => {
@@ -1557,6 +1584,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             callrules.check(&mut d, c, &sg, &ds, &md, fl, &nm, &lx, set, &toks, &cut, &tree, &bk, callrules.target_arch(target.name.as_bytes()));
             ffi_check.variadic_diags(&mut d, c, &sg, &ds, &nm, &lx, set, &toks, &tree);
             threads.check(&mut d, c, &mut sg, &ds, &md, fl, &nm, &lx, set, &toks, &tree, &cp);
+            gpu_err.extend_from_slice(gpu_borrow.collect_witness_captures(&mut d, c, &sg, &ds, &lx, set, &toks, &cp, &bk).as_slice());
             let (mut m, dg) = mb.build_diag_for(&sg, &ds, &nm, &toks, &cut, &tree, c, &st, &cp, &bk, target_row, set);
             let (ice_b, unsup_b, unk_b) = mir_scan(&m);
             mir_ice = ice_b != mir.NONE;
@@ -1568,6 +1596,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if cli.wants(D_MIR) { mir_out = Option.Some(dump_mir.mir_txt_diag(&m, &dg, &sg, &ds, &cut, &toks, &tree)); }
             let ek = bkinds_ext.build_ext(&bk, &c.tq, &sg, &ds, &nm);
             borrow_unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, cli.wants(D_FLOW), cli.wants(D_BORROW), &mut flow_out, &mut borrow_out);
+            gpu_err.extend_from_slice(gpu_borrow.collect_mir_rules(&mut d, &m, &dg, &ek, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set, &bk).as_slice());
             let held = held_clean(&d, c, &ds, &tree, &lx, set, &toks);
             let (n_checked, checked_known) = dump_stats.checked_for(&sg, &ds, &tree, c, target_row, held.as_slice());
             if checked_known {
@@ -1638,7 +1667,14 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             if !cg.capped && !dp.fired() && ((dp.unknown && cg.max_instances() > inst_depth.INST_DEPTH) || (!dp.unknown && !dp.answered())) {
                 short.add("typeck", mem.str_bytes(inst_depth.REFUSAL));
             }
-            let (fx, rec_short, lone_short) = recursion.check_all(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks);
+            let kr = if sg.gpu.gt.present() && !dp.fired() && !cg.capped then gpu_reach.check(&mut d, &cg, &sg, &ds, fl, &md, &nm, &lx, set, &toks, &cut, &tree, c, &bk, sizes.as_slice(), aligns.as_slice()) else gpu_reach.KernelReach.empty(0);
+            if sg.gpu.gt.present() && !dp.fired() && !cg.capped {
+                gpu_err.extend_from_slice(gpu_space.collect_shared_limit(&mut d, &cg, &kr, &sg, &ds, &md, &lx, set, &toks).as_slice());
+                gpu_err.extend_from_slice(gpu_borrow.collect_tiles(&mut d, &m, &dg, &ek, &cg, &kr, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set).as_slice());
+                gpu_uniform.check(&mut d, &m, &dg, &cg, &kr, &sg, &ds, &nm, c, &tree, &toks, &cut, &lx, set);
+            }
+            unsafety.mark(c, gpu_err.as_slice(), tc_facts.B_ERROR);
+            let (fx, rec_short, lone_short) = recursion.check_all_except(&mut d, &cg, &sg, &ds, &md, &nm, &lx, set, &toks, kr.in_device.as_slice());
             rec_fx = fx;
             // stage0 may report a recursion error this run does not word
             if rec_short {
@@ -1749,7 +1785,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !lib_refused;
             if can_lower {
                 no_lower_lines = cli.is_build;
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &lx, &mut stats, &mut stack_out);
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, &kr, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &mut kept_gpu, &lx, &mut stats, &mut stack_out);
             }
         }
         Option.None => {
@@ -1805,6 +1841,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     let dk = decls_of.as_slice()[k] as usize;
                     tests.doms.push(if dk < doms.len() then mem.replace(&mut doms.as_mut_slice()[dk], Option.None) else Option.None);
                 }
+                tests.gpu = kept_gpu;
                 tests.module = Option.Some(module);
             }
             Option.None => {}

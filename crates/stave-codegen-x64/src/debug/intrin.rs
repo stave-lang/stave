@@ -252,7 +252,7 @@ impl Cg<'_, '_> {
                     None => Ok(()),
                 }
             }
-            IKind::LinkDynamic => {
+            IKind::LinkDynamic | IKind::GpuTable => {
                 arity(0)?;
                 self.reserve_g(RAX)?;
                 self.a.raw(&[0x31, 0xC0]); // xor eax, eax

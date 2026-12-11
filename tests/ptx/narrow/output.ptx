@@ -6,16 +6,32 @@
 	.param .u64 main$2enarrow_param_0,
 	.param .u64 main$2enarrow_param_1,
 	.param .s8 main$2enarrow_param_2,
-	.param .f64 main$2enarrow_param_3
+	.param .f64 main$2enarrow_param_3,
+	.param .u64 main$2enarrow_param_error_record,
+	.param .u64 main$2enarrow_param_launch_seq
 )
 {
-	.reg .pred %p<2>;
+	.reg .pred %p<3>;
 	.reg .b16 %rs<6>;
-	.reg .b32 %r<1>;
-	.reg .b64 %rd<3>;
+	.reg .b32 %r<3>;
+	.reg .b64 %rd<5>;
 	.reg .f32 %f<4>;
 	.reg .f64 %fd<4>;
 
+	ld.param.u64 %rd3, [main$2enarrow_param_error_record];
+	ld.param.u64 %rd4, [main$2enarrow_param_launch_seq];
+	cvt.u32.u64 %r1, %rd4;
+	setp.eq.u64 %p2, %rd3, 0;
+	@%p2 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p2, %r1, 0xffffffff;
+	@%p2 exit;
+	ld.relaxed.gpu.global.u32 %r2, [%rd3+8];
+	setp.eq.u32 %p2, %r2, 0xffffffff;
+	@%p2 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p2, %r2, %r1;
+	@%p2 bra $L__PROLOGUE_DONE;
+	exit;
+$L__PROLOGUE_DONE:
 	ld.param.u64 %rd0, [main$2enarrow_param_0];
 	ld.param.u64 %rd1, [main$2enarrow_param_1];
 	ld.param.s8 %rs0, [main$2enarrow_param_2];

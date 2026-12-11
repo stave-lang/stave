@@ -219,7 +219,7 @@ fn find(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modu
 // For body b, per token a..=z: how many `unsafe(..)` blocks and expressions hold it (a
 // statement or a unary expression whose first token is `unsafe`), as starts and ends counted
 // then summed.
-fn contexts(depth: &mut vec.Vec<u32>, t: &lex.Tokens, tree: &ast.Ast, b: Body) {
+pub fn contexts(depth: &mut vec.Vec<u32>, t: &lex.Tokens, tree: &ast.Ast, b: Body) {
     let n = (b.z - b.a + 1) as usize;
     let mut open = col.filled(n, 0u32);
     let mut shut = col.filled(n, 0u32);
@@ -243,7 +243,7 @@ fn contexts(depth: &mut vec.Vec<u32>, t: &lex.Tokens, tree: &ast.Ast, b: Body) {
 }
 
 // Whether token tok of body b is inside an `unsafe(..)` context (`contexts`).
-fn inside(depth: &[u32], b: Body, tok: u32) -> bool {
+pub fn inside(depth: &[u32], b: Body, tok: u32) -> bool {
     if tok < b.a || tok > b.z { return false; }
     return depth[(tok - b.a) as usize] > 0;
 }

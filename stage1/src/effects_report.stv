@@ -145,6 +145,7 @@ fn render_in(
     json: bool,
 ) -> vec.Vec<u8> {
     let nn = cg.nodes();
+    let dev = callgraph.device_only(cg, ds);
     let cl_idx = effects.cl_index_table(cg);
     let (ilo, _) = callgraph.transpose(nn, cg.lo.as_slice(), cg.to.as_slice());
     // One group per fn instance, and per closure of one: the first used node is the row's node.
@@ -152,6 +153,7 @@ fn render_in(
     let mut first = vec.Vec::<u32>.new();
     let mut union = vec.Vec::<u8>.new();
     for i in 0..nn {
+        if dev.as_slice()[i] { continue; }
         let k = cg.kind.as_slice()[i];
         let mut holder = NONE;
         let mut which = NONE;

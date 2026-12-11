@@ -12,9 +12,10 @@
 //
 // Thread blocks: each thread has one `Block`, reached through the thread pointer (`block()`, the
 // `thread_block` intrinsic): main's is `STATE.main_block`, set by runtime.start.entry; another
-// thread's lies in its record page (runtime.thread) and is set by the clone (CLONE_SETTLS). Only
+// thread's lies in its record page (runtime.thread) and is set by CLONE_SETTLS on static builds or
+// by runtime.thread.entry via ARCH_SET_GS on dynamic x86-64 builds (where glibc owns FS). Only
 // its own thread reads or writes a block, so its fields need no lock. The first word is the
-// block's own address: x86-64 reads the thread pointer as `fs:[0]`.
+// block's own address: x86-64 reads the thread pointer as `fs:[0]` (static) or `gs:[0]` (dynamic).
 
 // Number of allocator size classes (runtime.alloc CLASS).
 pub const NCLASS: usize = 23;
@@ -32,7 +33,7 @@ pub const NRING: usize = 32;
 // A site-table row that names no site (runtime.panic SITE_NONE).
 pub const NO_SITE: u32 = 0xFFFF_FFFF;
 
-// 392 bytes, the same on every target. The compiler reads `alt_top` and `alt_size` at offsets
+// 400 bytes, the same on every target. The compiler reads `alt_top` and `alt_size` at offsets
 // 160 and 168 (contracts/intrinsics.md "Alternate stack").
 pub struct Block {
     // this block's address
@@ -59,6 +60,8 @@ pub struct Block {
     // per-thread small-bin free-list heads (0 = empty) and cached counts (runtime.alloc)
     pub tls_bins: [usize; NCLASS],
     pub tls_counts: [u8; NCLASS],
+    // runtime.gpu_driver context id cached on this thread (0: none bound through Stave)
+    pub gpu_ctx_id: u64,
 }
 
 extern "stave-intrinsic" {
@@ -145,6 +148,7 @@ static mut STATE: State = State.{
         use_tls_cache: 0,
         tls_bins: [0; NCLASS],
         tls_counts: [0; NCLASS],
+        gpu_ctx_id: 0,
     },
     free: [0; NCLASS],
     arena_cur: 0,

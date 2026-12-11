@@ -32,9 +32,9 @@
 // whose targets this graph does not follow: a call through a fn value the flow does not decide
 // (any in an instance), a call of a `dispatch` fn or of a generic that is no node here, an
 // instance whose arguments are not known, a trait method whose impl is not fixed here, a
-// `Display` hole naming a user type, a `spawn`, a constant `if` condition of a fn (one arm makes
+// a `Display` hole naming a user type, a `spawn`, a constant `if` condition of a fn (one arm makes
 // no edge), a fn-typed param (calls passing known fn values reach a node of their own, and so do
-// its closures), a call step without a target, a `kernel`. An instance that a body stage0 may not
+// its closures), a call step without a target. An instance that a body stage0 may not
 // expand as read here asks for, and nothing else does, may not exist there: it is open too.
 //
 // An exit is a node with a call stage0 has and this graph does not follow but which reaches no
@@ -177,6 +177,7 @@ pub struct Graph {
     pub err_unsure: vec.Vec<u32>,
     // per CSR edge in `to`: true for `spawn` / `thread.start` spawn edges
     pub e_spawn: vec.Vec<bool>,
+    pub e_direct: vec.Vec<bool>,
     // per CSR edge: a value site made it (a call through a fn value, a fn value passed to a
     // built-in method or a call no row stands for), and the `without(..)` bits every such site
     // of the pair shares (the deny of each site's fn type, intersected; 0 when no site made it)
@@ -296,6 +297,7 @@ impl Graph {
             err_fns: vec.Vec::<u32>.new(),
             err_unsure: vec.Vec::<u32>.new(),
             e_spawn: vec.Vec::<bool>.new(),
+            e_direct: vec.Vec::<bool>.new(),
             e_value: vec.Vec::<bool>.new(),
             e_deny: vec.Vec::<u8>.new(),
             value_calls: vec.Vec::<(u32, u32, u32)>.new(),
@@ -439,6 +441,7 @@ struct St {
     e_to: vec.Vec<u32>,
     e_site: vec.Vec<u32>,
     e_spawn: vec.Vec<bool>,
+    e_direct: vec.Vec<bool>,
     e_value: vec.Vec<bool>,
     e_deny: vec.Vec<u8>,
     node_from: vec.Vec<u32>,
@@ -1093,6 +1096,7 @@ fn build_mode(sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &module
         e_to: vec.Vec::<u32>.new(),
         e_site: vec.Vec::<u32>.new(),
         e_spawn: vec.Vec::<bool>.new(),
+        e_direct: vec.Vec::<bool>.new(),
         e_value: vec.Vec::<bool>.new(),
         e_deny: vec.Vec::<u8>.new(),
         node_from: vec.Vec::<u32>.new(),
@@ -1487,6 +1491,7 @@ fn push_edge(st: &mut St, src_n: u32, to: u32, site: u32, is_spawn: bool) {
     st.e_to.push(to);
     st.e_site.push(site);
     st.e_spawn.push(is_spawn);
+    st.e_direct.push(true);
     st.e_value.push(false);
     st.e_deny.push(0);
 }
@@ -1496,6 +1501,7 @@ fn push_value_edge(g: &mut Graph, st: &mut St, fl: &cg_vflow.Fl, i: usize, to: u
     let o = fl.s_from.as_slice()[i];
     push_edge(st, o, to, fl.s_site.as_slice()[i], false);
     let last = st.e_value.len() - 1;
+    st.e_direct.as_mut_slice()[last] = false;
     st.e_value.as_mut_slice()[last] = true;
     st.e_deny.as_mut_slice()[last] = fl.s_deny.as_slice()[i];
     g.value_calls.push((o, fl.s_tok.as_slice()[i], to));
@@ -1714,13 +1720,13 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
     // known here is that of a clean body, its out-edges those of its rows when they are complete
     // (no `B_ROWS_UNK`)
     let clean = fl0 & tc_facts.B_ERROR_UNK == 0 || (!inst && x.pkg_kind(d) == PK_BUILTIN && fl0 & tc_facts.B_ROWS_UNK == 0);
-    let sure = clean && ds.flags.as_slice()[d as usize] & decls.F_KERNEL == 0 && cg_drops.within_limits(x.sg, ds, x.tree, &x.ix, &mut st.ix, x.loc, x.nty, ub, d);
+    let sure = clean && cg_drops.within_limits(x.sg, ds, x.tree, &x.ix, &mut st.ix, x.loc, x.nty, ub, d);
     if x.whole_builtins && inst { want_fn_types(x, g, st, d, rows); }
-    // a body stage0 may reject, every edge of it read here: doubted, not open. Not a kernel's
-    // (its calls are not followed), nor one the checker marked for a form where it may have left
-    // a target row out (`B_ROWS_UNK`, e.g. a `for` loop whose `next` it does not find)
+    // a body stage0 may reject, every edge of it read here: doubted, not open, unless the checker
+    // marked it for a form where it may have left a target row out (`B_ROWS_UNK`, e.g. a `for` loop
+    // whose `next` it does not find)
     let rows_whole = fl0 & tc_facts.B_ERROR_UNK == 0 || fl0 & tc_facts.B_ROWS_UNK == 0;
-    let defer = !sure && x.whole_builtins && rows_whole && ds.flags.as_slice()[d as usize] & decls.F_KERNEL == 0;
+    let defer = !sure && x.whole_builtins && rows_whole;
     st.cur = n;
     st.sure_ctx = sure;
     st.doubt_ctx = defer;
@@ -1733,8 +1739,7 @@ fn expand_fn(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, tc: &tc_r
             if x.pkg_kind(d) == PK_USER { g.sure_fn.as_mut_slice()[n as usize] = true; }
         }
     } else {
-        // stage0's body may have an error (no edges) or not (these), and a kernel's calls are
-        // not followed: its fn values are among the rows, its edges unknown
+        // stage0's body may have an error (no edges) or not (these)
         if defer { st.doubt.push(n); } else { g.open.as_mut_slice()[n as usize] = true; }
         for c in first..g.nodes() {
             if g.kind.as_slice()[c] != NK_CLOSURE { continue; }
@@ -2521,7 +2526,7 @@ fn call_steps(x: &In, g: &mut Graph, st: &St, n: u32, base: usize, r: usize) {
                 let (lo2, hi2) = x.fx.at(name);
                 for q in lo2..hi2 {
                     let rk = x.fx.kind.as_slice()[q];
-                    if rk == tc_facts.T_METHOD || rk == tc_facts.T_BUILTIN { ok = true; }
+                    if rk == tc_facts.T_METHOD || rk == tc_facts.T_BUILTIN || rk == tc_facts.T_KERNEL_LAUNCH { ok = true; }
                 }
             }
             if !ok {
@@ -3077,11 +3082,13 @@ fn finish(g: &mut Graph, st: &mut St) {
     for j in 0..perm.len() {
         let i = perm.as_slice()[j] as usize;
         let key = keys.as_slice()[i];
+        let is_direct = st.e_direct.as_slice()[i];
         let is_value = st.e_value.as_slice()[i];
         let deny = st.e_deny.as_slice()[i];
         if key == last {
             // the pair's deny is what all its value sites deny
             let e = g.e_value.len() - 1;
+            if is_direct { g.e_direct.as_mut_slice()[e] = true; }
             if is_value {
                 let d = if g.e_value.as_slice()[e] then g.e_deny.as_slice()[e] & deny else deny;
                 g.e_deny.as_mut_slice()[e] = d;
@@ -3094,6 +3101,7 @@ fn finish(g: &mut Graph, st: &mut St) {
         g.to.push(st.e_to.as_slice()[i]);
         g.site.push(st.e_site.as_slice()[i]);
         g.e_spawn.push(st.e_spawn.as_slice()[i]);
+        g.e_direct.push(is_direct);
         g.e_value.push(is_value);
         g.e_deny.push(if is_value then deny else 0u8);
         let c = g.lo.as_slice()[f + 1] + 1;
@@ -3222,4 +3230,120 @@ pub fn transpose(n: usize, lo: &[u32], to: &[u32]) -> (vec.Vec<u32>, vec.Vec<u32
         }
     }
     return (ilo, src);
+}
+
+// Per-node CSR `(cl_lo, cl_nodes)` of direct `NK_CLOSURE` children by enclosing `up` node.
+pub fn child_closures(g: &Graph) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let nn = g.nodes();
+    let mut cl_lo = col.filled(nn + 1, 0u32);
+    for i in 0..nn {
+        if g.kind.as_slice()[i] != NK_CLOSURE { continue; }
+        let p = g.up.as_slice()[i] as usize;
+        if p < nn {
+            let c = cl_lo.as_slice()[p + 1] + 1;
+            cl_lo.as_mut_slice()[p + 1] = c;
+        }
+    }
+    for i in 0..nn {
+        let c = cl_lo.as_slice()[i + 1] + cl_lo.as_slice()[i];
+        cl_lo.as_mut_slice()[i + 1] = c;
+    }
+    let mut cl_fill = col.filled(nn, 0u32);
+    let mut cl_nodes = col.filled(cl_lo.as_slice()[nn] as usize, 0u32);
+    for i in 0..nn {
+        if g.kind.as_slice()[i] != NK_CLOSURE { continue; }
+        let p = g.up.as_slice()[i] as usize;
+        if p < nn {
+            let cf = cl_fill.as_slice()[p];
+            let at = cl_lo.as_slice()[p] + cf;
+            cl_nodes.as_mut_slice()[at as usize] = i as% u32;
+            cl_fill.as_mut_slice()[p] = cf + 1;
+        }
+    }
+    return (cl_lo, cl_nodes);
+}
+
+// Whether node `v` is an `NK_FN` for a `kernel` declaration.
+pub fn node_is_kernel(g: &Graph, ds: &decls.Decls, v: u32) -> bool {
+    if (v as usize) >= g.nodes() || g.kind.as_slice()[v as usize] != NK_FN { return false; }
+    let d = g.decl.as_slice()[v as usize];
+    return d != NONE && (d as usize) < ds.decls() && (ds.flags.as_slice()[d as usize] & decls.F_KERNEL) != 0;
+}
+
+fn node_is_dispatch(g: &Graph, ds: &decls.Decls, v: u32) -> bool {
+    if (v as usize) >= g.nodes() || g.kind.as_slice()[v as usize] != NK_FN { return false; }
+    let d = g.decl.as_slice()[v as usize];
+    return d != NONE && (d as usize) < ds.decls() && (ds.flags.as_slice()[d as usize] & decls.F_DISPATCH) != 0;
+}
+
+// Nodes belonging to `kernel` functions or only reachable from `kernel` functions (not reached
+// from any non-kernel host node), used so host analyses exclude kernels even without `std.gpu`.
+pub fn device_only(g: &Graph, ds: &decls.Decls) -> vec.Vec<bool> {
+    let nn = g.nodes();
+    let mut out = col.filled(nn, false);
+    if nn == 0 { return out; }
+    let mut from_k = col.filled(nn, false);
+    let mut q = vec.Vec::<u32>.new();
+    for i in 0..nn {
+        if node_is_kernel(g, ds, i as% u32) {
+            from_k.as_mut_slice()[i] = true;
+            q.push(i as% u32);
+        }
+    }
+    if q.len() == 0 { return out; }
+    let (cl_lo, cl_nodes) = child_closures(g);
+    let mut head: usize = 0;
+    while head < q.len() {
+        let u = q.as_slice()[head] as usize;
+        head = head + 1;
+        for ci in cl_lo.as_slice()[u] as usize..cl_lo.as_slice()[u + 1] as usize {
+            let cn = cl_nodes.as_slice()[ci];
+            if (cn as usize) < nn && !from_k.as_slice()[cn as usize] {
+                from_k.as_mut_slice()[cn as usize] = true;
+                q.push(cn);
+            }
+        }
+        if node_is_dispatch(g, ds, u as% u32) { continue; }
+        for ei in g.lo.as_slice()[u] as usize..g.lo.as_slice()[u + 1] as usize {
+            let v = g.to.as_slice()[ei];
+            if (v as usize) >= nn { continue; }
+            if g.kind.as_slice()[v as usize] == NK_TABLE || node_is_dispatch(g, ds, v) { continue; }
+            if !from_k.as_slice()[v as usize] {
+                from_k.as_mut_slice()[v as usize] = true;
+                q.push(v);
+            }
+        }
+    }
+    let mut host = col.filled(nn, false);
+    q.clear();
+    for i in 0..nn {
+        if !from_k.as_slice()[i] && g.kind.as_slice()[i] != NK_TABLE {
+            host.as_mut_slice()[i] = true;
+            q.push(i as% u32);
+        }
+    }
+    head = 0;
+    while head < q.len() {
+        let u = q.as_slice()[head] as usize;
+        head = head + 1;
+        for ci in cl_lo.as_slice()[u] as usize..cl_lo.as_slice()[u + 1] as usize {
+            let cn = cl_nodes.as_slice()[ci];
+            if (cn as usize) < nn && !host.as_slice()[cn as usize] {
+                host.as_mut_slice()[cn as usize] = true;
+                q.push(cn);
+            }
+        }
+        for ei in g.lo.as_slice()[u] as usize..g.lo.as_slice()[u + 1] as usize {
+            let v = g.to.as_slice()[ei];
+            if (v as usize) >= nn || node_is_kernel(g, ds, v) { continue; }
+            if !host.as_slice()[v as usize] {
+                host.as_mut_slice()[v as usize] = true;
+                q.push(v);
+            }
+        }
+    }
+    for i in 0..nn {
+        out.as_mut_slice()[i] = from_k.as_slice()[i] && !host.as_slice()[i];
+    }
+    return out;
 }

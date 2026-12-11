@@ -4,6 +4,7 @@
 import consteval;
 import decls;
 import generated.node_kinds;
+import gpu_types;
 import lw;
 import lw_chain_st;
 import modules;
@@ -29,6 +30,7 @@ const CA_VARIANT: u8 = lw_chain_st.CA_VARIANT;
 const CA_TRAIT_OP: u8 = lw_chain_st.CA_TRAIT_OP;
 const CA_FN_VAL: u8 = lw_chain_st.CA_FN_VAL;
 const CA_STRUCT: u8 = lw_chain_st.CA_STRUCT;
+const CA_KERNEL: u8 = lw_chain_st.CA_KERNEL;
 
 // Lookup for intrinsic name bytes in `intrinsic_table` and WASM intrinsics.
 pub fn find_intrinsic(name: &[u8]) -> u32 {
@@ -376,6 +378,8 @@ impl lw.Lower {
                 let made = self.opn(ir_op, ty, ops.as_slice());
                 self.value(made, ty);
             }
+        } else if kind == CA_KERNEL {
+            self.finish_kernel_launch(x, decl, aux != 0, tok, vs.as_slice());
         }
         self.s_chain.gargs.truncate(glo);
         self.s_chain.fidxs.truncate(flo);
@@ -414,6 +418,11 @@ impl lw.Lower {
         if intr_id == intrinsic_table.INTR_CPU_BASELINE {
             let bv = self.int(x.base);
             self.value(bv, ret);
+            return;
+        }
+        if name.eq(mem.str_bytes("link_dynamic")) {
+            let lv = self.int(if self.link_dyn then 1u64 else 0u64);
+            self.value(lv, ret);
             return;
         }
         let min_base = if bytes.is_wasm_target(x.target) then features.baseline(x.target) else features.baseline(if x.x86 then 0u32 else 3u32);
@@ -861,5 +870,159 @@ impl lw.Lower {
             return self.addr(x, e, w);
         }
         return self.read(x, e);
+    }
+
+    fn gpu_adt0(&mut self, decl: u32) -> u32 {
+        self.tab.begin();
+        return self.tab.intern(types.TK_ADT, decl, 0);
+    }
+
+    fn gpu_adt1(&mut self, decl: u32, a0: u32) -> u32 {
+        self.tab.begin();
+        self.tab.push(types.GA_TYPE);
+        self.tab.push(a0);
+        self.tab.push(0);
+        return self.tab.intern(types.TK_ADT, decl, 0);
+    }
+
+    fn gpu_adt2(&mut self, decl: u32, a0: u32, a1: u32) -> u32 {
+        self.tab.begin();
+        self.tab.push(types.GA_TYPE);
+        self.tab.push(a0);
+        self.tab.push(0);
+        self.tab.push(types.GA_TYPE);
+        self.tab.push(a1);
+        self.tab.push(0);
+        return self.tab.intern(types.TK_ADT, decl, 0);
+    }
+
+    fn gpu_array(&mut self, elem: u32, n: u64) -> u32 {
+        self.tab.begin();
+        self.tab.push(types.GA_VALUE);
+        self.tab.push((n >> 32) as% u32);
+        self.tab.push(n as% u32);
+        return self.tab.intern(types.TK_ARRAY, elem, 0);
+    }
+
+    pub fn start_kernel_launch(&mut self, x: &lw.In, top: usize, cid: usize, paren: u32, seg: u32, args_node: u32, row: u32) -> bool {
+        let _ = paren;
+        self.cur_tok = seg;
+        let kdecl = x.fx.decl.as_slice()[row as usize];
+        let kp = x.sg.params.row(kdecl as usize);
+        let (stream_d, g1_d, g2_d, in_d, out_d, ao_d, buf_d, launch_d, err_d, t2_d) = (x.sg.gpu.gt.stream, x.sg.gpu.gt.grid1, x.sg.gpu.gt.grid2, x.sg.gpu.gt.in_ty, x.sg.gpu.gt.out_ty, x.sg.gpu.gt.atomic_out, x.sg.gpu.gt.buf, x.sg.gpu.gt.launch, x.sg.gpu.gt.error_ty, x.sg.gpu.gt.thread2);
+        if kp.len() == 0 || stream_d == NONE || g1_d == NONE || g2_d == NONE || launch_d == NONE || err_d == NONE || x.kn.t_result == NONE {
+            self.internal(seg, "kernel launch without gpu types");
+            return false;
+        }
+        let p0 = self.sub(x, kp[0]);
+        if !self.going() { return false; }
+        let is_2d = self.tab.tag_of(p0) == types.TK_ADT && self.tab.a_of(p0) == t2_d;
+        let s_ty = self.gpu_adt0(stream_d);
+        let grid_ty = self.gpu_adt0(if is_2d then g2_d else g1_d);
+        let rs_ty = self.t_ref(false, s_ty);
+        self.sig.clear();
+        self.sig.push(rs_ty);
+        self.sig.push(grid_ty);
+        for j in 1..kp.len() {
+            let pt = self.sub(x, kp[j]);
+            if !self.going() { return false; }
+            if self.tab.tag_of(pt) == types.TK_ADT {
+                let ad = self.tab.a_of(pt);
+                if ad == in_d || ad == out_d || ad == ao_d {
+                    let xs = self.tab.x(pt);
+                    if xs.len() >= 3 && xs[0] == types.GA_TYPE {
+                        let bty = self.gpu_adt1(buf_d, xs[1]);
+                        let rb_ty = self.t_ref(ad != in_d, bty);
+                        self.sig.push(rb_ty);
+                        continue;
+                    }
+                }
+            }
+            self.sig.push(pt);
+        }
+        let l_ty = self.gpu_adt0(launch_d);
+        let e_ty = self.gpu_adt0(err_d);
+        let ret = self.gpu_adt2(x.kn.t_result, l_ty, e_ty);
+        let glo = self.s_chain.gargs.len();
+        return self.launch_args_call(x, top, cid, CA_KERNEL, kdecl, seg, ret, if is_2d then 1u32 else 0u32, lw.NO, false, glo, 0, args_node);
+    }
+
+    fn finish_kernel_launch(&mut self, x: &lw.In, kdecl: u32, is_2d: bool, tok: u32, vs: &[u64]) {
+        if x.kn.gpu_rt_launch == NONE {
+            self.internal(tok, "std.gpu.rt_launch not found");
+            self.never_value();
+            return;
+        }
+        let mut k_idx: usize = self.gpu_kernels.len();
+        for ki in 0..self.gpu_kernels.len() {
+            if self.gpu_kernels.as_slice()[ki] == kdecl {
+                k_idx = ki;
+                break;
+            }
+        }
+        if k_idx == self.gpu_kernels.len() { self.gpu_kernels.push(kdecl); }
+        let s_val = vs[0];
+        let g_val = vs[1];
+        let us = self.t_usize();
+        let u32_t = self.t_u32();
+        let u64_t = self.t_int(false, types.W_64);
+        let z0 = self.int(0);
+        let i1 = self.int(1);
+        let idx_bx = self.int(if is_2d then 2 else 1);
+        let idx_by = self.int(3);
+        let nx = self.op2(irt.IR_T_KW_GET, us, g_val, z0);
+        let ny = if is_2d then self.op2(irt.IR_T_KW_GET, us, g_val, i1) else i1;
+        let bx = self.op2(irt.IR_T_KW_GET, u32_t, g_val, idx_bx);
+        let by = if is_2d then self.op2(irt.IR_T_KW_GET, u32_t, g_val, idx_by) else i1;
+        let kp = x.sg.params.row(kdecl as usize);
+        let n_user = if vs.len() >= 2 then vs.len() - 2 else 0;
+        let mut slot_addrs = vec.Vec::<u64>.with_capacity(n_user);
+        let (in_d, out_d, ao_d) = (x.sg.gpu.gt.in_ty, x.sg.gpu.gt.out_ty, x.sg.gpu.gt.atomic_out);
+        let ref_u64 = self.t_ref(false, u64_t);
+        let ref_us = self.t_ref(false, us);
+        for m in 0..n_user {
+            let arg_v = vs[2 + m];
+            let kp_ty = self.sub(x, kp[1 + m]);
+            if !self.going() {
+                self.never_value();
+                return;
+            }
+            let mut packed = arg_v;
+            if self.tab.tag_of(kp_ty) == types.TK_ADT {
+                let ad = self.tab.a_of(kp_ty);
+                if ad == in_d || ad == out_d || ad == ao_d {
+                    let elem = self.tab.x(kp_ty)[1];
+                    let p_dptr = self.op2(irt.IR_T_ADDR_DOT_FIELD, ref_u64, arg_v, z0);
+                    let dptr_v = self.op1(irt.IR_T_KW_LOAD, u64_t, p_dptr);
+                    let p_len = self.op2(irt.IR_T_ADDR_DOT_FIELD, ref_us, arg_v, i1);
+                    let len_v = self.op1(irt.IR_T_KW_LOAD, us, p_len);
+                    let ptr_ty = self.t_ptr(ad != in_d, elem);
+                    let ptr_v = self.op1(irt.IR_T_KW_CAST, ptr_ty, dptr_v);
+                    if ad == out_d {
+                        packed = self.opn(irt.IR_T_KW_MAKE, kp_ty, &[ptr_v, len_v, nx, ny]);
+                    } else {
+                        packed = self.opn(irt.IR_T_KW_MAKE, kp_ty, &[ptr_v, len_v]);
+                    }
+                }
+            }
+            let sl = self.new_slot(kp_ty);
+            let _ = self.inst(irt.IR_T_KW_STORE, NONE, NONE, &[sl, packed]);
+            slot_addrs.push(self.op1(irt.IR_T_KW_CAST, us, sl));
+        }
+        let arr_ty = self.gpu_array(us, (n_user + 2) as u64);
+        let ptrs_sl = self.new_slot(arr_ty);
+        let ref_mut_us = self.t_ref(true, us);
+        for m in 0..n_user {
+            let m_op = self.int(m as u64);
+            let ep = self.op2(irt.IR_T_ADDR_DOT_ELEM, ref_mut_us, ptrs_sl, m_op);
+            let _ = self.inst(irt.IR_T_KW_STORE, NONE, NONE, &[ep, slot_addrs.as_slice()[m]]);
+        }
+        let mut_us_ptr = self.t_ptr(true, us);
+        let params_ptr = self.op1(irt.IR_T_KW_CAST, mut_us_ptr, ptrs_sl);
+        let k_op = self.int(k_idx as u64);
+        let d2_op = self.int(if is_2d then 1u64 else 0u64);
+        let n_op = self.int(n_user as u64);
+        let empty = vec.Vec::<u32>.new();
+        self.call_inst(x, x.kn.gpu_rt_launch, empty.as_slice(), &[s_val, k_op, d2_op, nx, ny, bx, by, params_ptr, n_op], tok);
     }
 }

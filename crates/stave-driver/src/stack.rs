@@ -428,6 +428,7 @@ fn calls_of(m: &Module, f: FuncId, called: &IntrinsicCalls, made: &mut [bool]) -
                         | IntrKind::MainAddr
                         | IntrKind::SignalHandlerAddr
                         | IntrKind::SiteTable
+                        | IntrKind::GpuTable
                         | IntrKind::PcTable
                         | IntrKind::StackTable
                         | IntrKind::ThreadBlock

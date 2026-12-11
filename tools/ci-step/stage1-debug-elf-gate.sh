@@ -101,6 +101,7 @@ find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | LC_ALL=C sort >"$OUT/pk
 # todo SRC ANNOTATED_FILE: one program per target it names, or a skip with its reason.
 todo() {
   case "$1" in "$CONF"/_selftest/*) echo "runner self-test" >>"$OUT/skips.txt"; return 0 ;; esac
+  case "$1" in "$CONF"/gpu/run/*|"$CONF"/gpu/run-nodev/*) echo "GPU host run test" >>"$OUT/skips.txt"; return 0 ;; esac
   if grep -q '^//~ \(CHECK-ONLY\|PARSE-ONLY\|RESOURCE-LIMIT\)' "$2"; then
     echo "check-only, parse-only, or resource-limit" >>"$OUT/skips.txt"
     return 0

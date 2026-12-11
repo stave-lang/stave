@@ -1,0 +1,17 @@
+//~ CHECK-ONLY
+// E1108 case `param`: later parameter of a `std.gpu` type other than `In`, `Out`, `AtomicOut`.
+import std.gpu;
+
+kernel fn bad_later(
+    t: gpu.Thread1,
+    g: gpu.Grid1, //~ ERROR E1108
+    g2: gpu.Grid2, //~ ERROR E1108
+    m: gpu.WarpMask, //~ ERROR E1108
+    b: gpu.Buf<f32>, //~ ERROR E1108
+    l: gpu.Launch, //~ ERROR E1108
+    sh: gpu.Shared<f32>, //~ ERROR E1108
+    ti: gpu.Tile<f32, 4>, //~ ERROR E1108
+    t2: gpu.Thread2, //~ ERROR E1108
+) {}
+
+fn main() {}

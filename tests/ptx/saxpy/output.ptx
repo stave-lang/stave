@@ -6,13 +6,30 @@
 	.param .u64 main$2esaxpy_param_0,
 	.param .u64 main$2esaxpy_param_1,
 	.param .f32 main$2esaxpy_param_2,
-	.param .u64 main$2esaxpy_param_3
+	.param .u64 main$2esaxpy_param_3,
+	.param .u64 main$2esaxpy_param_error_record,
+	.param .u64 main$2esaxpy_param_launch_seq
 )
 {
-	.reg .pred %p<1>;
-	.reg .b64 %rd<7>;
+	.reg .pred %p<2>;
+	.reg .b32 %r<2>;
+	.reg .b64 %rd<9>;
 	.reg .f32 %f<5>;
 
+	ld.param.u64 %rd7, [main$2esaxpy_param_error_record];
+	ld.param.u64 %rd8, [main$2esaxpy_param_launch_seq];
+	cvt.u32.u64 %r0, %rd8;
+	setp.eq.u64 %p1, %rd7, 0;
+	@%p1 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p1, %r0, 0xffffffff;
+	@%p1 exit;
+	ld.relaxed.gpu.global.u32 %r1, [%rd7+8];
+	setp.eq.u32 %p1, %r1, 0xffffffff;
+	@%p1 bra $L__PROLOGUE_DONE;
+	setp.eq.u32 %p1, %r1, %r0;
+	@%p1 bra $L__PROLOGUE_DONE;
+	exit;
+$L__PROLOGUE_DONE:
 	ld.param.u64 %rd0, [main$2esaxpy_param_0];
 	ld.param.u64 %rd1, [main$2esaxpy_param_1];
 	ld.param.f32 %f0, [main$2esaxpy_param_2];

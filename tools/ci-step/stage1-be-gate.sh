@@ -111,7 +111,7 @@ for u in $run_units; do
 done
 if [ "$need_corpus" = 1 ]; then
   LIST="$OUT/roots.txt"
-  corpus_roots "$OUT" | awk '{ print NR, $0 }' > "$LIST"
+  corpus_roots "$OUT" | grep -v -E '/tests/conformance/gpu(/|$)' | awk '{ print NR, $0 }' > "$LIST"
   start=$(date +%s)
   if [ "${STAVE_BE_CORPUS:-}" = keep ] && [ -d "$OUT/w" ] && [ -f "$OUT/result.txt" ]; then
     kept_src=missing

@@ -1,0 +1,77 @@
+//~ CHECK-ONLY
+// E1104 (gpu.Launch dropped/exited without wait) and E0501 (launch borrow conflicts on argument buffers).
+import std.gpu;
+import std.mem;
+
+kernel fn k(t: gpu.Thread1, x: gpu.In<u32>, y: gpu.Out<u32>) {
+    let v = x.get(0);
+    match y.at(t) {
+        Option.Some(p) => { *p = v; }
+        Option.None => {}
+    }
+}
+
+fn may_err(ok: bool) -> Result<u32, gpu.Error> {
+    if !ok { return Result.Err(gpu.Error.NoDevice); }
+    return Result.Ok(1u32);
+}
+
+fn bad_drop(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {
+    let g = gpu.Grid1.cover(dx.len(), 256);
+    let _l = k.launch(s, g, dx, dy)?;
+    return Result.Ok(()); //~ ERROR E1104
+}
+
+fn bad_try_after(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>, ok: bool) -> Result<(), gpu.Error> {
+    let g = gpu.Grid1.cover(dx.len(), 256);
+    let l1 = k.launch(s, g, dx, dy)?;
+    let _ = may_err(ok)?; //~ ERROR E1104
+    l1.wait()?;
+    return Result.Ok(());
+}
+
+fn bad_branch(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>, b: bool) -> Result<(), gpu.Error> {
+    let g = gpu.Grid1.cover(dx.len(), 256);
+    let l = k.launch(s, g, dx, dy)?;
+    if b { l.wait()?; }
+    return Result.Ok(()); //~ ERROR E1104
+}
+
+fn bad_loop(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {
+    let g = gpu.Grid1.cover(dx.len(), 256);
+    let mut l = k.launch(s, g, dx, dy)?;
+    for _ in 0usize..2usize {
+        match k.launch(s, g, dx, dy) { //~ ERROR E0501
+            Result.Ok(v) => { l = v; } //~ ERROR E1104
+            Result.Err(e) => {
+                let _ = l.wait();
+                return Result.Err(e);
+            }
+        }
+    }
+    l.wait()?;
+    return Result.Ok(());
+}
+
+fn bad_borrows(s: &gpu.Stream, dx: gpu.Buf<u32>, dy: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {
+    let g = gpu.Grid1.cover(dx.len(), 256);
+    let l1 = k.launch(s, g, &dx, dy)?;
+    let _ = dy.len();                  //~ ERROR E0501
+    match k.launch(s, g, &dx, dy) {    //~ ERROR E0501
+        Result.Ok(l2) => {
+            mem.drop(dx);              //~ ERROR E0501
+            let r1 = l1.wait();
+            l2.wait()?;
+            r1?;
+        }
+        Result.Err(e) => {
+            let _ = l1.wait();
+            return Result.Err(e);
+        }
+    }
+    return Result.Ok(());
+}
+
+fn main() {
+    let _ = (bad_drop, bad_try_after, bad_branch, bad_loop, bad_borrows);
+}

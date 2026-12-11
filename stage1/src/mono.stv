@@ -194,6 +194,7 @@ fn push_unique_u32(v: &mut vec.Vec<u32>, x: u32) {
 fn root_fn(x: &lw.In, ii: &inst.In, d: usize) -> bool {
     let k = x.ds.kind.as_slice()[d];
     if k != decls.DK_FN && k != decls.DK_METHOD { return false; }
+    if (x.ds.flags.as_slice()[d] & decls.F_KERNEL) != 0 { return false; }
     let fl = x.fx.body.as_slice()[d];
     if fl & tc_facts.B_CHECKED == 0 || fl & tc_facts.B_ERROR != 0 { return false; }
     let (par, own) = ii.gens(d as% u32);
@@ -252,6 +253,7 @@ impl lw.Lower {
     // in decl order; of either only those with a value (a const or static the evaluator fails
     // on as stage0's has none; one it does not evaluate has one in a program without errors).
     pub fn static_list(&mut self, x: &lw.In) {
+        if x.target == 6 { return; }
         for d in 0..x.ds.decls() {
             let k = x.ds.kind.as_slice()[d];
             if k != decls.DK_STATIC && k != decls.DK_CONST { continue; }

@@ -1,0 +1,54 @@
+//~ CHECK-ONLY
+// Valid must-consume gpu.Launch patterns, concurrent shared-In launches, and safe tile reuse across collectives.
+import std.gpu;
+
+kernel fn k_scale(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, k: f32) {
+    let t1 = gpu.tile_load::<f32, 16>(&t, x, 0);
+    let cached = t1.get(0);
+    let mut sum = gpu.block_reduce_add(&t, cached) * k;
+    for i in 0usize..2usize {
+        let t_it = gpu.tile_load::<f32, 16>(&t, x, i * 16);
+        let cur = t_it.get(0);
+        sum = sum + gpu.block_reduce_add(&t, cur);
+    }
+    let _unused = gpu.tile_load::<f32, 4>(&t, x, 0);
+    unsafe("barrier") { gpu.barrier(); }
+    match y.at(t) {
+        Option.Some(p) => { *p = sum; }
+        Option.None => {}
+    }
+}
+
+fn ok_host_launch(
+    s: &gpu.Stream,
+    dx: &gpu.Buf<f32>,
+    dy1: &mut gpu.Buf<f32>,
+    dy2: &mut gpu.Buf<f32>,
+    host: &mut [f32],
+    flag: bool,
+) -> Result<(), gpu.Error> {
+    let g = gpu.Grid1.cover(dx.len(), 256);
+    let l1 = k_scale.launch(s, g, dx, dy1, 2.0f32)?;
+    match k_scale.launch(s, g, dx, dy2, 3.0f32) {
+        Result.Ok(l2) => {
+            host[0] = 1.0f32;
+            let r1 = if flag then l1.wait() else l1.wait();
+            l2.wait()?;
+            r1?;
+        }
+        Result.Err(e) => {
+            let _ = l1.wait();
+            return Result.Err(e);
+        }
+    }
+    for _ in 0usize..2usize {
+        let li = k_scale.launch(s, g, dx, dy1, 1.0f32)?;
+        li.wait()?;
+    }
+    dy1.to_host(host)?;
+    return Result.Ok(());
+}
+
+fn main() {
+    let _ = ok_host_launch;
+}

@@ -1,0 +1,20 @@
+//~ CHECK-ONLY
+// E1112 warning: divergent branch inside a natural loop of an in-device function.
+import std.gpu;
+
+kernel fn warn_loop(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, n: usize) {
+    let mut acc = 0.0f32;
+    let mut i: usize = 0;
+    while i < n {
+        if x.get(t.global()) > 0.0f32 { //~ WARNING E1112
+            acc = acc + 1.0f32;
+        }
+        i = i + 1;
+    }
+    match y.at(t) {
+        Option.Some(p) => { *p = acc; }
+        Option.None => {}
+    }
+}
+
+fn main() {}
