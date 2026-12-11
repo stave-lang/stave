@@ -1,0 +1,656 @@
+// The A64 assembler core: the 32-bit little-endian instruction buffer of one function with its
+// labels, branch/adr fixups, AArch64 ELF relocations, line rows, and feature record; register
+// wrappers, condition codes, and bitmask / fp8 immediate encodings. Every invalid operand or out-
+// of-range label is an `EncError` and emits no bytes.
+import ir.bytes;
+import ir.features;
+import obj.image;
+import std.mem;
+import std.vec;
+
+// Largest single-function code buffer: 1 GiB.
+const MAX_CODE: usize = 0x4000_0000;
+
+// Operand width of an integer instruction (`sf`).
+pub enum Width {
+    W,
+    X,
+}
+
+impl Copy for Width {}
+
+impl Width {
+    pub fn bits(self) -> u32 {
+        return match self {
+            Width.W => 32u32,
+            Width.X => 64u32,
+        };
+    }
+
+    pub fn sf(self) -> u32 {
+        return match self {
+            Width.W => 0u32,
+            Width.X => 1u32 << 31,
+        };
+    }
+}
+
+// Scalar floating-point precision (`ftype`): single or double.
+pub enum Fp {
+    S,
+    D,
+}
+
+impl Copy for Fp {}
+
+impl Fp {
+    pub fn ftype(self) -> u32 {
+        return match self {
+            Fp.S => 0u32,
+            Fp.D => 1u32 << 22,
+        };
+    }
+}
+
+// General-purpose register `x0`..`x30`, `ZR` (`xzr`/`wzr`, id 31), or `SP` (`sp`/`wsp`, id 32).
+// Register 31 in hardware means `sp` or `xzr` depending on the instruction operand; keeping them
+// distinct lets every encoder reject the invalid form.
+pub struct Reg {
+    n: u8,
+}
+
+impl Copy for Reg {}
+
+impl Reg {
+    // `x<n>` for n in 0..=30.
+    pub fn x(n: u8) -> Option<Reg> {
+        return if n <= 30 then Option.Some(Reg.{ n: n }) else Option.None;
+    }
+
+    // `x<n>` clamped to 0..=30 for constant register numbers.
+    pub fn xn(n: u8) -> Reg {
+        return Reg.{ n: if n > 30 then 30 else n };
+    }
+
+    pub fn is_sp(self) -> bool {
+        return self.n == 32;
+    }
+
+    pub fn is_zr(self) -> bool {
+        return self.n == 31;
+    }
+
+    pub fn is_gpr(self) -> bool {
+        return self.n <= 30;
+    }
+
+    // Hardware register number (31 for both `sp` and `zr`).
+    pub fn num(self) -> u8 {
+        return if self.n > 31 then 31 else self.n;
+    }
+
+    pub fn raw(self) -> u8 {
+        return self.n;
+    }
+
+    pub fn push_name(self, w: Width, buf: &mut vec.Vec<u8>) {
+        let is_w = match w {
+            Width.W => true,
+            Width.X => false,
+        };
+        if self.n == 31 {
+            bytes.push_str(buf, if is_w then "wzr" else "xzr");
+            return;
+        }
+        if self.n == 32 {
+            bytes.push_str(buf, if is_w then "wsp" else "sp");
+            return;
+        }
+        buf.push(if is_w then 119u8 else 120u8);
+        bytes.push_u32(buf, self.n as u32);
+    }
+}
+
+pub const FP: Reg = Reg.{ n: 29 };
+pub const LR: Reg = Reg.{ n: 30 };
+pub const ZR: Reg = Reg.{ n: 31 };
+pub const SP: Reg = Reg.{ n: 32 };
+
+// SIMD/FP register `v0`..`v31` (`s<n>`, `d<n>`, `q<n>`).
+pub struct VReg {
+    n: u8,
+}
+
+impl Copy for VReg {}
+
+impl VReg {
+    pub fn new(n: u8) -> Option<VReg> {
+        return if n < 32 then Option.Some(VReg.{ n: n }) else Option.None;
+    }
+
+    pub fn vn(n: u8) -> VReg {
+        return VReg.{ n: n & 31 };
+    }
+
+    pub fn num(self) -> u8 {
+        return self.n;
+    }
+}
+
+// Reserved SVE scalable vector register wrapper (`z0`..`z31`).
+pub struct ZReg {
+    n: u8,
+}
+
+impl Copy for ZReg {}
+
+impl ZReg {
+    pub fn new(n: u8) -> Option<ZReg> {
+        return if n < 32 then Option.Some(ZReg.{ n: n }) else Option.None;
+    }
+
+    pub fn zn(n: u8) -> ZReg {
+        return ZReg.{ n: n & 31 };
+    }
+
+    pub fn num(self) -> u8 {
+        return self.n;
+    }
+
+    pub fn to_vreg(self) -> VReg {
+        return VReg.{ n: self.n };
+    }
+}
+
+// Reserved SVE predicate register wrapper (`p0`..`p15`; `p0`..`p7` are governing predicates).
+pub struct PReg {
+    n: u8,
+}
+
+impl Copy for PReg {}
+
+impl PReg {
+    pub fn new(n: u8) -> Option<PReg> {
+        return if n < 16 then Option.Some(PReg.{ n: n }) else Option.None;
+    }
+
+    pub fn pn(n: u8) -> PReg {
+        return PReg.{ n: n & 15 };
+    }
+
+    pub fn num(self) -> u8 {
+        return self.n;
+    }
+
+    pub fn is_governing(self) -> bool {
+        return self.n < 8;
+    }
+}
+
+// AArch64 condition codes.
+pub enum Cond {
+    Eq,
+    Ne,
+    Hs,
+    Lo,
+    Mi,
+    Pl,
+    Vs,
+    Vc,
+    Hi,
+    Ls,
+    Ge,
+    Lt,
+    Gt,
+    Le,
+    Al,
+    Nv,
+}
+
+impl Copy for Cond {}
+
+impl Cond {
+    pub fn code(self) -> u32 {
+        return match self {
+            Cond.Eq => 0u32,
+            Cond.Ne => 1u32,
+            Cond.Hs => 2u32,
+            Cond.Lo => 3u32,
+            Cond.Mi => 4u32,
+            Cond.Pl => 5u32,
+            Cond.Vs => 6u32,
+            Cond.Vc => 7u32,
+            Cond.Hi => 8u32,
+            Cond.Ls => 9u32,
+            Cond.Ge => 10u32,
+            Cond.Lt => 11u32,
+            Cond.Gt => 12u32,
+            Cond.Le => 13u32,
+            Cond.Al => 14u32,
+            Cond.Nv => 15u32,
+        };
+    }
+
+    pub fn of_code(c: u32) -> Cond {
+        return match c & 15 {
+            0 => Cond.Eq,
+            1 => Cond.Ne,
+            2 => Cond.Hs,
+            3 => Cond.Lo,
+            4 => Cond.Mi,
+            5 => Cond.Pl,
+            6 => Cond.Vs,
+            7 => Cond.Vc,
+            8 => Cond.Hi,
+            9 => Cond.Ls,
+            10 => Cond.Ge,
+            11 => Cond.Lt,
+            12 => Cond.Gt,
+            13 => Cond.Le,
+            14 => Cond.Al,
+            _ => Cond.Nv,
+        };
+    }
+
+    // Opposite condition (`Al` and `Nv` map to each other).
+    pub fn negate(self) -> Cond {
+        return Cond.of_code(self.code() ^ 1);
+    }
+}
+
+// A position in the code buffer, bound once with `Asm.bind`.
+pub struct Label {
+    id: u32,
+}
+
+impl Copy for Label {}
+
+impl Label {
+    pub fn id(self) -> u32 {
+        return self.id;
+    }
+
+    pub fn from_raw(id: u32) -> Label {
+        return Label.{ id: id };
+    }
+}
+
+// Encoding errors.
+pub view enum EncError {
+    Invalid(&str),
+    ImmRange { imm: i64, bits: u32 },
+    BranchRange(Label),
+    LabelRebound(Label),
+    UnknownLabel(Label),
+    LabelUnbound(Label),
+    TooLarge,
+}
+
+// Appends the stage0 diagnostic text for an encoding error.
+pub fn push_error(buf: &mut vec.Vec<u8>, e: &EncError) {
+    match e {
+        EncError.Invalid(w) => {
+            bytes.push_str(buf, "invalid operands: ");
+            bytes.push_str(buf, *w);
+        }
+        EncError.ImmRange.{ imm, bits } => {
+            bytes.push_str(buf, "immediate ");
+            let iv = *imm;
+            let hi: u64 = if iv < 0 then 0xffff_ffff_ffff_ffff else 0;
+            bytes.push_i128(buf, hi, iv as% u64);
+            bytes.push_str(buf, " not encodable in ");
+            bytes.push_u32(buf, *bits);
+            bytes.push_str(buf, " bits");
+        }
+        EncError.BranchRange(l) => {
+            bytes.push_str(buf, "label ");
+            bytes.push_u32(buf, l.id);
+            bytes.push_str(buf, " out of branch range");
+        }
+        EncError.LabelRebound(l) => {
+            bytes.push_str(buf, "label ");
+            bytes.push_u32(buf, l.id);
+            bytes.push_str(buf, " bound twice");
+        }
+        EncError.UnknownLabel(l) => {
+            bytes.push_str(buf, "unknown label ");
+            bytes.push_u32(buf, l.id);
+        }
+        EncError.LabelUnbound(l) => {
+            bytes.push_str(buf, "label ");
+            bytes.push_u32(buf, l.id);
+            bytes.push_str(buf, " never bound");
+        }
+        EncError.TooLarge => {
+            bytes.push_str(buf, "function too large");
+        }
+    }
+}
+
+// Label fixup instruction forms.
+pub enum FixKind {
+    // `B` / `BL` imm26 (bits 25:0, word offset).
+    B26,
+    // `B.cond`, `CBZ`, `CBNZ`, `LDR (literal)` imm19 (bits 23:5, word offset).
+    B19,
+    // `TBZ` / `TBNZ` imm14 (bits 18:5, word offset).
+    B14,
+    // `ADR` 21-bit signed byte offset (`immlo` 30:29, `immhi` 23:5).
+    Adr21,
+}
+
+impl Copy for FixKind {}
+
+struct Fixup {
+    at: u32,
+    label: Label,
+    kind: FixKind,
+}
+
+impl Copy for Fixup {}
+
+// AArch64 relocation kinds matching `obj.image` (`M_AARCH64`).
+pub enum RelocKind {
+    Abs64,
+    Abs64Body,
+    A64Branch26,
+    A64AdrPage21,
+    A64AddLo12,
+    A64LdstLo12(u8),
+}
+
+impl Copy for RelocKind {}
+
+impl RelocKind {
+    // Maps to the `obj.image.R_*` constant, or `image.N_RELOC_KINDS` if shift > 4.
+    pub fn obj_kind(self) -> u8 {
+        return match self {
+            RelocKind.Abs64 => image.R_ABS64,
+            RelocKind.Abs64Body => image.R_ABS64_BODY,
+            RelocKind.A64Branch26 => image.R_A64_BRANCH26,
+            RelocKind.A64AdrPage21 => image.R_A64_ADR_PAGE21,
+            RelocKind.A64AddLo12 => image.R_A64_ADD_LO12,
+            RelocKind.A64LdstLo12(shift) => if shift <= 4 then image.R_A64_LDST_LO12 + shift else image.N_RELOC_KINDS,
+        };
+    }
+
+    pub fn is_valid(self) -> bool {
+        return self.obj_kind() < image.N_RELOC_KINDS;
+    }
+}
+
+// A relocation against symbol `sym` at byte `offset` in the function code buffer.
+pub struct Reloc {
+    pub offset: u32,
+    pub kind: RelocKind,
+    pub sym: u32,
+    pub addend: i64,
+}
+
+impl Copy for Reloc {}
+
+// Source line table row emitted at `offset`.
+pub struct LineRow {
+    pub offset: u32,
+    pub file: u32,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl Copy for LineRow {}
+
+// Finished machine code of one function with resolved fixups, relocations, and line rows.
+pub struct FuncCode {
+    pub code: vec.Vec<u8>,
+    pub relocs: vec.Vec<Reloc>,
+    pub lines: vec.Vec<LineRow>,
+}
+
+// Code buffer of one AArch64 function.
+pub struct Asm {
+    buf: vec.Vec<u8>,
+    labels: vec.Vec<Option<u32>>,
+    fixups: vec.Vec<Fixup>,
+    relocs: vec.Vec<Reloc>,
+    lines: vec.Vec<LineRow>,
+    long_branches: bool,
+    used: u64,
+}
+
+impl Asm {
+    pub fn new() -> Asm {
+        return Asm.with_capacity(0, 0);
+    }
+
+    pub fn with_capacity(n_bytes: usize, n_labels: usize) -> Asm {
+        return Asm.{
+            buf: vec.Vec::<u8>.with_capacity(n_bytes),
+            labels: vec.Vec::<Option<u32>>.with_capacity(n_labels),
+            fixups: vec.Vec::<Fixup>.new(),
+            relocs: vec.Vec::<Reloc>.new(),
+            lines: vec.Vec::<LineRow>.new(),
+            long_branches: false,
+            used: 0,
+        };
+    }
+
+    // Long-branch mode emits conditional branches as an inverted branch over `b` (+-128 MiB).
+    pub fn set_long_branches(&mut self, on: bool) {
+        self.long_branches = on;
+    }
+
+    pub fn is_long_branches(&self) -> bool {
+        return self.long_branches;
+    }
+
+    // Closed feature set of instructions emitted so far beyond the baseline.
+    pub fn features(&self) -> u64 {
+        return self.used;
+    }
+
+    // Records feature bit `f` from `ir.features`.
+    pub fn note(&mut self, f: usize) {
+        self.used = features.closure(self.used | (1u64 << (f as u64)));
+    }
+
+    // Current byte offset in the code buffer.
+    pub fn offset(&self) -> u32 {
+        return self.buf.len() as| u32;
+    }
+
+    pub fn bytes(&self) -> &[u8] from self {
+        return self.buf.as_slice();
+    }
+
+    pub fn relocs(&self) -> &[Reloc] from self {
+        return self.relocs.as_slice();
+    }
+
+    pub fn lines(&self) -> &[LineRow] from self {
+        return self.lines.as_slice();
+    }
+
+    // Emits one 32-bit instruction word in little-endian byte order.
+    pub fn word(&mut self, w: u32) {
+        self.buf.push(w as% u8);
+        self.buf.push((w >> 8) as% u8);
+        self.buf.push((w >> 16) as% u8);
+        self.buf.push((w >> 24) as% u8);
+    }
+
+    pub fn new_label(&mut self) -> Label {
+        self.labels.push(Option.None);
+        return Label.{ id: (self.labels.len() - 1) as% u32 };
+    }
+
+    pub fn bind(&mut self, l: Label) -> Result<(), EncError> {
+        let off = self.offset();
+        let idx = l.id as usize;
+        if idx >= self.labels.len() { return Result.Err(EncError.UnknownLabel(l)); }
+        match self.labels.as_slice()[idx] {
+            Option.Some(_) => { return Result.Err(EncError.LabelRebound(l)); }
+            Option.None => { self.labels.as_mut_slice()[idx] = Option.Some(off); }
+        }
+        return Result.Ok(());
+    }
+
+    pub fn label_offset(&self, l: Label) -> Option<u32> {
+        let idx = l.id as usize;
+        if idx >= self.labels.len() { return Option.None; }
+        return self.labels.as_slice()[idx];
+    }
+
+    pub fn check_label(&self, l: Label) -> Result<(), EncError> {
+        if (l.id as usize) >= self.labels.len() { return Result.Err(EncError.UnknownLabel(l)); }
+        return Result.Ok(());
+    }
+
+    // Starts a line-table row at the current offset; replaces any existing row at the same offset.
+    pub fn line(&mut self, file: u32, line: u32, column: u32) {
+        let row = LineRow.{ offset: self.offset(), file: file, line: line, column: column };
+        let n = self.lines.len();
+        if n > 0 && self.lines.as_slice()[n - 1].offset == row.offset {
+            self.lines.as_mut_slice()[n - 1] = row;
+            return;
+        }
+        self.lines.push(row);
+    }
+
+    // Emits a word with a label fixup resolved by `finish`.
+    pub fn word_fix(&mut self, w: u32, l: Label, kind: FixKind) -> Result<(), EncError> {
+        self.check_label(l)?;
+        let at = self.offset();
+        self.fixups.push(Fixup.{ at: at, label: l, kind: kind });
+        self.word(w);
+        return Result.Ok(());
+    }
+
+    // Emits a word and records an AArch64 ELF relocation against `sym + addend`.
+    pub fn word_reloc(&mut self, w: u32, kind: RelocKind, sym: u32, addend: i64) {
+        let off = self.offset();
+        self.relocs.push(Reloc.{ offset: off, kind: kind, sym: sym, addend: addend });
+        self.word(w);
+    }
+
+    // Resolves all label fixups and returns the finished code, relocations, and line rows.
+    pub fn finish(self) -> Result<FuncCode, EncError> {
+        let Asm.{ buf, labels, fixups, relocs, lines, long_branches: _, used: _ } = self;
+        let mut code = buf;
+        if code.len() > MAX_CODE { return Result.Err(EncError.TooLarge); }
+        let fs = fixups.as_slice();
+        let ls = labels.as_slice();
+        let c = code.as_mut_slice();
+        for k in 0..fs.len() {
+            let f = fs[k];
+            let mut target: u32 = 0;
+            match ls[f.label.id as usize] {
+                Option.Some(t) => { target = t; }
+                Option.None => { return Result.Err(EncError.LabelUnbound(f.label)); }
+            }
+            let d = (target as i64) - (f.at as i64);
+            let at = f.at as usize;
+            if at + 4 > c.len() { return Result.Err(EncError.TooLarge); }
+            let mut w: u32 = (c[at] as u32) | ((c[at + 1] as u32) << 8) | ((c[at + 2] as u32) << 16) | ((c[at + 3] as u32) << 24);
+            match f.kind {
+                FixKind.B26 => {
+                    if (d & 3) != 0 || d < -0x800_0000 || d >= 0x800_0000 { return Result.Err(EncError.BranchRange(f.label)); }
+                    w = w | (((d >> 2) as% u32) & 0x03ff_ffff);
+                }
+                FixKind.B19 => {
+                    if (d & 3) != 0 || d < -0x10_0000 || d >= 0x10_0000 { return Result.Err(EncError.BranchRange(f.label)); }
+                    w = w | ((((d >> 2) as% u32) & 0x7ffff) << 5);
+                }
+                FixKind.B14 => {
+                    if (d & 3) != 0 || d < -0x8000 || d >= 0x8000 { return Result.Err(EncError.BranchRange(f.label)); }
+                    w = w | ((((d >> 2) as% u32) & 0x3fff) << 5);
+                }
+                FixKind.Adr21 => {
+                    if d < -0x10_0000 || d >= 0x10_0000 { return Result.Err(EncError.BranchRange(f.label)); }
+                    let v = d as% u32;
+                    w = w | ((v & 3) << 29) | (((v >> 2) & 0x7ffff) << 5);
+                }
+            }
+            c[at] = w as% u8;
+            c[at + 1] = (w >> 8) as% u8;
+            c[at + 2] = (w >> 16) as% u8;
+            c[at + 3] = (w >> 24) as% u8;
+        }
+        return Result.Ok(FuncCode.{ code: code, relocs: relocs, lines: lines });
+    }
+}
+
+// Encodes `imm` as a logical bitmask immediate `(N, immr, imms)` for `width` (32 or 64).
+pub fn encode_logical(imm: u64, width: u32) -> Option<(u32, u32, u32)> {
+    let mut v = imm;
+    if width == 32 {
+        let lo = imm & 0xffff_ffff;
+        if lo != imm && (imm >> 32) != 0 { return Option.None; }
+        v = lo | (lo << 32);
+    } else if width != 64 {
+        return Option.None;
+    }
+    if v == 0 || v == 0xffff_ffff_ffff_ffff { return Option.None; }
+    let mut size: u32 = 64;
+    while size > 2 {
+        let half = size / 2;
+        let mask = (1u64 << (half as u64)) - 1;
+        if (v & mask) != ((v >> (half as u64)) & mask) { break; }
+        size = half;
+    }
+    let mask = if size == 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << (size as u64)) - 1;
+    let elt = v & mask;
+    let ones = elt.popcount() as% u32;
+    if ones == 0 || ones >= size { return Option.None; }
+    let pattern = (1u64 << (ones as u64)) - 1;
+    let mut rot: u32 = size;
+    for r in 0..size {
+        let rotated = if r == 0 then pattern else ((pattern >> (r as u64)) | (pattern << ((size - r) as u64))) & mask;
+        if rotated == elt {
+            rot = r;
+            break;
+        }
+    }
+    if rot == size { return Option.None; }
+    let size_bits: u32 = if size == 64 || size == 32 then 0u32 else if size == 16 then 0x20u32 else if size == 8 then 0x30u32 else if size == 4 then 0x38u32 else 0x3cu32;
+    let n: u32 = if size == 64 then 1 else 0;
+    return Option.Some((n, rot, size_bits | (ones - 1)));
+}
+
+// Decodes `(N, immr, imms)` for `width` (32 or 64) per Arm ARM `DecodeBitMasks`.
+pub fn decode_logical(n: u32, immr: u32, imms: u32, width: u32) -> Option<u64> {
+    if n > 1 || (width != 32 && width != 64) { return Option.None; }
+    let combined = (n << 6) | (~imms & 0x3f);
+    if combined == 0 { return Option.None; }
+    let len = 31 - (combined.clz() as u32);
+    if len < 1 || (width == 32 && n == 1) { return Option.None; }
+    let size = 1u32 << len;
+    let levels = size - 1;
+    let s = imms & levels;
+    let r = immr & levels;
+    if s == levels { return Option.None; }
+    let mask = if size == 64 then 0xffff_ffff_ffff_ffffu64 else (1u64 << (size as u64)) - 1;
+    let welem = (1u64 << ((s + 1) as u64)) - 1;
+    let rot = if r == 0 then welem else ((welem >> (r as u64)) | (welem << ((size - r) as u64))) & mask;
+    let mut v: u64 = 0;
+    let mut i: u32 = 0;
+    while i < 64 {
+        v = v | (rot << (i as u64));
+        i = i + size;
+    }
+    return Option.Some(if width == 32 then v & 0xffff_ffff else v);
+}
+
+// Encodes `v` as an 8-bit `FMOV` immediate (`+-(16 + m)/16 * 2^e`), or `None` if unrepresentable.
+pub fn encode_fp8(v: f64) -> Option<u32> {
+    let bits = mem.f64_bits(v);
+    let sign = (bits >> 63) as% u32;
+    let exp = ((bits >> 52) & 0x7ff) as% u32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if (frac & ((1u64 << 48) - 1)) != 0 { return Option.None; }
+    let b = (exp >> 9) & 1;
+    let rep = (exp >> 2) & 0xff;
+    let rep_want: u32 = if b == 1 then 0xff else 0;
+    if ((exp >> 10) & 1) == b || rep != rep_want { return Option.None; }
+    let cd = exp & 3;
+    return Option.Some((sign << 7) | (b << 6) | (cd << 4) | ((frac >> 48) as% u32));
+}

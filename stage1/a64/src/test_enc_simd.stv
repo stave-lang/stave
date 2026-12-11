@@ -1,0 +1,1749 @@
+// Unit tests and golden-case replay for the Advanced SIMD (NEON) encoders (`enc.stv`).
+//
+// A golden case line is `STEPS => RESULT`:
+//   STEPS  ` ; `-separated steps, each a method name in `enc.stv` and its space-separated operands,
+//          or `try STEP` (runs STEP and discards any `EncError`, so zero-emission on failure is
+//          checked).
+//   Operands:
+//     arr      8b 16b 4h 8h 2s 4s 2d
+//     lane     b h s d
+//     sign     signed unsigned
+//     vreg     v0..v31
+//     reg      x0..x30 zr sp
+//     fp       s d
+//     width    w x
+//     vecsize  s d q
+//     immshift lsl:<u8> | msl:<u8>
+//     vec_addr b:<reg> | pi:<reg> | pr:<base>:<index>
+//     addr     off:<reg>:<i64> | pre:<reg>:<i64> | post:<reg>:<i64> | idx:<base>:<index>:<ext>:<0|1>
+//     prefetch <pld|pli|pst> <l1|l2|l3> <keep|strm>
+//   RESULT `!` followed by `EncError` Display text when any step or `finish` fails; else lowercase
+//          hex of the emitted bytes (`-` when empty) with optional relocs, lines, and `f:BITS`.
+//
+// `golden` reads `STAVE_A64SIMD_GOLD` when set, else the embedded `sample` lines; when
+// `STAVE_A64SIMD_OUT` is set it writes the report (`compared N equal M`, per-key `fn` tallies, and
+// any `diff`/`got` pairs) there.
+import asm;
+import enc;
+import inst;
+import ir.bytes;
+import obj.reloc;
+import std.debug;
+import std.env;
+import std.io;
+import std.mem;
+import std.num;
+import std.string;
+import std.vec;
+
+const NONE: u32 = 0xffff_ffff;
+const B: u8 = 1;
+const H: u8 = 2;
+const S: u8 = 4;
+const D: u8 = 8;
+const BHS: u8 = B | H | S;
+const BHSD: u8 = BHS | D;
+const FP: u8 = S | D;
+
+const ARRS: &str = "8b 16b 4h 8h 2s 4s 2d";
+const LANES: &str = "b h s d";
+const SIGNS: &str = "signed unsigned";
+const VBINS: &str = "add sub mul sqadd uqadd sqsub uqsub smax umax smin umin addp smaxp umaxp sminp uminp cmeq cmgt cmge cmhi cmhs cmtst sshl ushl uhadd";
+const VLOGICS: &str = "and bic orr orn eor bsl bit bif";
+const VFPBINS: &str = "add sub mul div max min maxnm minnm fmla fmls addp maxp minp maxnmp minnmp cmeq cmge cmgt acge acgt abd";
+const VINTUNS: &str = "abs neg cls clz cnt not";
+const VFPUNS: &str = "abs neg sqrt rintn rintm rintp rintz rinta rintx rinti";
+const CMPZS: &str = "eq gt ge lt le";
+const REVS: &str = "r16 r32 r64";
+const VSHIFTS: &str = "shl sshr ushr sli sri usra";
+const NARROWS: &str = "xtn sqxtn uqxtn sqxtun";
+const ACROSSES: &str = "addv saddlv uaddlv smaxv umaxv sminv uminv fmaxv fminv fmaxnmv fminnmv";
+const PERMS: &str = "uzp1 trn1 zip1 uzp2 trn2 zip2";
+const TBLS: &str = "tbl tbx";
+const FCVTROUNDS: &str = "ns nu as au ps pu ms mu zs zu";
+const FPS: &str = "s d";
+const WIDTHS: &str = "w x";
+const VECSIZES: &str = "s d q";
+const IDXEXTS: &str = "lsl uxtw sxtw sxtx";
+const PREFKINDS: &str = "pld pli pst";
+const PREFLEVELS: &str = "l1 l2 l3";
+
+fn sample_line(t: &mut vec.Vec<u8>, l: &str) {
+    bytes.push_str(t, l);
+    t.push(10);
+}
+
+fn sample(t: &mut vec.Vec<u8>) {
+    sample_line(t, "vbin add 16b v0 v1 v2 => 2084224e");
+    sample_line(t, "vbin sub 8b v7 v16 v31 => 07863f2e");
+    sample_line(t, "vbin mul 2d v0 v1 v2 => !invalid operands: integer vector op does not exist for this arrangement");
+    sample_line(t, "vbin sqadd 2d v0 v1 v2 => 200ce24e");
+    sample_line(t, "vlogic bsl 16b v3 v4 v5 => 831c656e");
+    sample_line(t, "vlogic and 4s v0 v1 v2 => !invalid operands: bitwise vector op needs 8b or 16b");
+    sample_line(t, "vmov 16b v1 v2 => 411ca24e");
+    sample_line(t, "vfp_bin add 4s v0 v1 v2 => 20d4224e");
+    sample_line(t, "vfp_bin fmla 2d v7 v16 v31 => 07ce7f4e");
+    sample_line(t, "vfp_bin add 8h v0 v1 v2 => !invalid operands: floating-point op needs 2s, 4s or 2d");
+    sample_line(t, "vext 16b v0 v1 v2 8 => 2040026e");
+    sample_line(t, "vext 8b v0 v1 v2 8 => !immediate 8 not encodable in 4 bits");
+    sample_line(t, "vperm zip1 4s v0 v1 v2 => 2038824e");
+    sample_line(t, "vtbl tbl 16b v0 v30 4 v1 => c063014e");
+    sample_line(t, "vtbl tbx 8b v0 v1 5 v2 => !immediate 5 not encodable in 2 bits");
+    sample_line(t, "vint_un cnt 16b v0 v1 => 2058204e");
+    sample_line(t, "vaddlp unsigned 4s v0 v1 => 2028a06e");
+    sample_line(t, "vrev r64 4s v0 v1 => 2008a04e");
+    sample_line(t, "vfp_un sqrt 4s v0 v1 => 20f8a16e");
+    sample_line(t, "vcmp_zero eq 2d v0 v1 => 2098e04e");
+    sample_line(t, "vfcmp_zero lt 4s v0 v1 => 20e8a04e");
+    sample_line(t, "scvtf_v 4s v0 v1 => 20d8214e");
+    sample_line(t, "ucvtf_v 2d v0 v1 => 20d8616e");
+    sample_line(t, "fcvt_v zs 4s v0 v1 => 20b8a14e");
+    sample_line(t, "fcvtl 4s v0 v1 => 2078614e");
+    sample_line(t, "fcvtn 2s v0 v1 => 2068610e");
+    sample_line(t, "vwiden signed 8b v0 v1 => 20a4080f");
+    sample_line(t, "sxtl 8b v0 v1 => 20a4080f");
+    sample_line(t, "uxtl 16b v0 v1 => 20a4086f");
+    sample_line(t, "vshll unsigned 16b v0 v1 7 => 20a40f6f");
+    sample_line(t, "vnarrow xtn 4s v0 v1 => 2028a14e");
+    sample_line(t, "vshrn 0 4h v0 v1 8 => 2084180f");
+    sample_line(t, "addhn 8h v0 v1 v2 => 2040624e");
+    sample_line(t, "vmull unsigned 4s v0 v1 v2 => 20c0a26e");
+    sample_line(t, "vacross addv 4s v0 v1 => 20b8b14e");
+    sample_line(t, "vacross fmaxnmv 4s v0 v1 => 20c8306e");
+    sample_line(t, "addp_scalar v0 v1 => 20b8f15e");
+    sample_line(t, "faddp_scalar d v0 v1 => 20d8707e");
+    sample_line(t, "vshift shl 4s v0 v1 3 => 2054234f");
+    sample_line(t, "vshift ushr 2d v0 v1 64 => 2004406f");
+    sample_line(t, "dup_gpr 4s v0 x1 => 200c044e");
+    sample_line(t, "dup_elem 4s v0 v1 3 => 20041c4e");
+    sample_line(t, "dup_scalar d v0 v1 1 => 2004185e");
+    sample_line(t, "ins_gpr s v0 2 x3 => 601c144e");
+    sample_line(t, "ins_elem h v0 1 v2 7 => 4074066e");
+    sample_line(t, "umov d x0 v1 1 => 203c184e");
+    sample_line(t, "smov s x x0 v1 2 => 202c144e");
+    sample_line(t, "movi 4s v0 255 lsl:16 => e047074f");
+    sample_line(t, "mvni 8h v0 1 lsl:8 => 20a4006f");
+    sample_line(t, "movi_2d v0 0xff00ff00ff00ff00 => 40e5056f");
+    sample_line(t, "fmov_vec 4s v0 1.0 => 00f6034f");
+    sample_line(t, "ld1 16b v0 2 pi:sp => e0a3df4c");
+    sample_line(t, "st1 4s v3 1 pr:x1:x2 => 2378824c");
+    sample_line(t, "ld1r 2d v5 b:x3 => 65cc404d");
+    sample_line(t, "ldnp_fp q v0 v1 x2 32 => 400441ac");
+    sample_line(t, "stnp_fp s v4 v5 sp -16 => e4173e2c");
+    sample_line(t, "prfm pld l1 keep off:x1:8 => 200480f9");
+    sample_line(t, "prfm pst l3 strm idx:x1:x2:sxtw:1 => 35d8a2f8");
+    sample_line(t, "try vbin mul 2d v0 v1 v2 ; try ldnp_fp q v0 v0 x2 0 ; try prfm pld l1 keep pre:x1:8 ; vmov 16b v1 v2 => 411ca24e");
+    sample_line(t, "try vshift shl 8b v0 v1 8 => -");
+}
+
+struct Span {
+    a: usize,
+    b: usize,
+}
+
+impl Copy for Span {}
+
+fn index_in(t: &[u8], list: &str) -> u32 {
+    let w = mem.str_bytes(list);
+    let mut at: usize = 0;
+    let mut k: u32 = 0;
+    for i in 0..w.len() + 1 {
+        if i == w.len() || w[i] == 32 {
+            if (&w[at..i]).eq(t) { return k; }
+            k = k + 1;
+            at = i + 1;
+        }
+    }
+    return NONE;
+}
+
+// Splits `s[a..b]` on single byte `sep`, or ` ; ` when `sep == 0`.
+fn split(s: &[u8], a: usize, b: usize, sep: u8, out: &mut vec.Vec<Span>) {
+    out.clear();
+    let mut at = a;
+    let mut i = a;
+    while i < b {
+        if sep != 0 && s[i] == sep {
+            out.push(Span.{ a: at, b: i });
+            at = i + 1;
+        } else if sep == 0 && i + 3 <= b && s[i] == 32 && s[i + 1] == 59 && s[i + 2] == 32 {
+            out.push(Span.{ a: at, b: i });
+            at = i + 3;
+            i = i + 2;
+        }
+        i = i + 1;
+    }
+    out.push(Span.{ a: at, b: b });
+}
+
+fn parse_int(t: &[u8]) -> Option<i64> {
+    let neg = t.len() > 0 && t[0] == 45;
+    let start: usize = if neg then 1 else 0;
+    if t.len() == start || t.len() - start > 19 { return Option.None; }
+    let mut v: u64 = 0;
+    for i in start..t.len() {
+        if t[i] < 48 || t[i] > 57 { return Option.None; }
+        v = v *% 10 +% ((t[i] - 48) as u64);
+    }
+    if neg {
+        if v > 0x8000_0000_0000_0000 { return Option.None; }
+        return Option.Some((0u64 -% v) as% i64);
+    }
+    if v > 0x7fff_ffff_ffff_ffff { return Option.None; }
+    return Option.Some(v as% i64);
+}
+
+fn hex_nibble(c: u8) -> Option<u64> {
+    if c >= 48 && c <= 57 { return Option.Some((c - 48) as u64); }
+    if c >= 97 && c <= 102 { return Option.Some((c - 87) as u64); }
+    if c >= 65 && c <= 70 { return Option.Some((c - 55) as u64); }
+    return Option.None;
+}
+
+fn parse_u64(t: &[u8]) -> Option<u64> {
+    if t.len() == 0 { return Option.None; }
+    if t.len() >= 3 && t[0] == 48 && (t[1] == 120 || t[1] == 88) {
+        if t.len() - 2 > 16 { return Option.None; }
+        let mut v: u64 = 0;
+        for i in 2..t.len() {
+            match hex_nibble(t[i]) {
+                Option.Some(d) => { v = (v << 4) | d; }
+                Option.None => { return Option.None; }
+            }
+        }
+        return Option.Some(v);
+    }
+    let mut v: u64 = 0;
+    for i in 0..t.len() {
+        if t[i] < 48 || t[i] > 57 { return Option.None; }
+        let d = (t[i] - 48) as u64;
+        if v > (0xffff_ffff_ffff_ffffu64 - d) / 10 { return Option.None; }
+        v = v * 10 + d;
+    }
+    return Option.Some(v);
+}
+
+view struct Parse {
+    s: &[u8],
+    toks: vec.Vec<Span>,
+    parts: vec.Vec<Span>,
+    bad: bool,
+}
+
+impl Parse {
+    fn tok(&self, i: usize) -> Span {
+        if i >= self.toks.len() { return Span.{ a: 0, b: 0 }; }
+        return self.toks.as_slice()[i];
+    }
+
+    fn arity(&mut self, n: usize) {
+        if self.toks.len() != n { self.bad = true; }
+    }
+
+    fn is(&self, i: usize, w: &str) -> bool {
+        let t = self.tok(i);
+        return (&self.s[t.a..t.b]).eq(mem.str_bytes(w));
+    }
+
+    fn pick(&mut self, i: usize, list: &str) -> u32 {
+        let t = self.tok(i);
+        let k = index_in(&self.s[t.a..t.b], list);
+        if k == NONE {
+            self.bad = true;
+            return 0;
+        }
+        return k;
+    }
+
+    fn pick_span(&mut self, sp: Span, list: &str) -> u32 {
+        let k = index_in(&self.s[sp.a..sp.b], list);
+        if k == NONE {
+            self.bad = true;
+            return 0;
+        }
+        return k;
+    }
+
+    fn int_at(&mut self, a: usize, b: usize) -> i64 {
+        match parse_int(&self.s[a..b]) {
+            Option.Some(v) => { return v; }
+            Option.None => {
+                self.bad = true;
+                return 0;
+            }
+        }
+    }
+
+    fn int(&mut self, i: usize) -> i64 {
+        let t = self.tok(i);
+        return self.int_at(t.a, t.b);
+    }
+
+    fn u64_tok(&mut self, i: usize) -> u64 {
+        let t = self.tok(i);
+        match parse_u64(&self.s[t.a..t.b]) {
+            Option.Some(v) => { return v; }
+            Option.None => {
+                self.bad = true;
+                return 0;
+            }
+        }
+    }
+
+    fn u32_tok(&mut self, i: usize) -> u32 {
+        let v = self.u64_tok(i);
+        if v > 0xffff_ffff {
+            self.bad = true;
+            return 0;
+        }
+        return v as% u32;
+    }
+
+    fn u8_tok(&mut self, i: usize) -> u8 {
+        let v = self.u64_tok(i);
+        if v > 255 {
+            self.bad = true;
+            return 0;
+        }
+        return v as% u8;
+    }
+
+    fn f64_tok(&mut self, i: usize) -> f64 {
+        let t = self.tok(i);
+        if t.b - t.a >= 3 && self.s[t.a] == 48 && (self.s[t.a + 1] == 120 || self.s[t.a + 1] == 88) {
+            return mem.f64_from_bits(self.u64_tok(i));
+        }
+        let mut buf = vec.Vec::<u8>.with_capacity(t.b - t.a);
+        buf.extend_from_slice(&self.s[t.a..t.b]);
+        match string.String.from_utf8(buf) {
+            Result.Ok(st) => {
+                match num.parse_f64(st.as_str()) {
+                    Option.Some(v) => { return v; }
+                    Option.None => {}
+                }
+            }
+            Result.Err(_) => {}
+        }
+        self.bad = true;
+        return 0.0;
+    }
+
+    fn reg_span(&mut self, sp: Span) -> asm.Reg {
+        let seg = &self.s[sp.a..sp.b];
+        if seg.eq(mem.str_bytes("zr")) { return asm.ZR; }
+        if seg.eq(mem.str_bytes("sp")) { return asm.SP; }
+        if seg.len() >= 2 && seg[0] == 120 {
+            let n = self.int_at(sp.a + 1, sp.b);
+            if n >= 0 && n <= 30 { return asm.Reg.xn(n as% u8); }
+        }
+        self.bad = true;
+        return asm.Reg.xn(0);
+    }
+
+    fn reg(&mut self, i: usize) -> asm.Reg {
+        return self.reg_span(self.tok(i));
+    }
+
+    fn vreg(&mut self, i: usize) -> asm.VReg {
+        let t = self.tok(i);
+        if t.b - t.a >= 2 && self.s[t.a] == 118 {
+            let n = self.int_at(t.a + 1, t.b);
+            if n >= 0 && n <= 31 { return asm.VReg.vn(n as% u8); }
+        }
+        self.bad = true;
+        return asm.VReg.vn(0);
+    }
+
+    fn part(&self, k: usize) -> Span {
+        let ps = self.parts.as_slice();
+        return if k < ps.len() then ps[k] else Span.{ a: 0, b: 0 };
+    }
+
+    fn part_is(&self, k: usize, w: &str) -> bool {
+        let p = self.part(k);
+        return (&self.s[p.a..p.b]).eq(mem.str_bytes(w));
+    }
+
+    fn arr(&mut self, i: usize) -> enc.Arr {
+        return enc.ARR_ALL[self.pick(i, ARRS) as usize];
+    }
+
+    fn lane(&mut self, i: usize) -> enc.Lane {
+        return enc.LANE_ALL[self.pick(i, LANES) as usize];
+    }
+
+    fn sign(&mut self, i: usize) -> enc.Sign {
+        return enc.SIGN_ALL[self.pick(i, SIGNS) as usize];
+    }
+
+    fn vbin(&mut self, i: usize) -> enc.VBin {
+        return enc.VBIN_ALL[self.pick(i, VBINS) as usize];
+    }
+
+    fn vlogic(&mut self, i: usize) -> enc.VLogic {
+        return enc.VLOGIC_ALL[self.pick(i, VLOGICS) as usize];
+    }
+
+    fn vfp_bin(&mut self, i: usize) -> enc.VFpBin {
+        return enc.VFPBIN_ALL[self.pick(i, VFPBINS) as usize];
+    }
+
+    fn vint_un(&mut self, i: usize) -> enc.VIntUn {
+        return enc.VINTUN_ALL[self.pick(i, VINTUNS) as usize];
+    }
+
+    fn vfp_un(&mut self, i: usize) -> enc.VFpUn {
+        return enc.VFPUN_ALL[self.pick(i, VFPUNS) as usize];
+    }
+
+    fn cmp_z(&mut self, i: usize) -> enc.CmpZ {
+        return enc.CMPZ_ALL[self.pick(i, CMPZS) as usize];
+    }
+
+    fn rev(&mut self, i: usize) -> enc.Rev {
+        return enc.REV_ALL[self.pick(i, REVS) as usize];
+    }
+
+    fn vshift(&mut self, i: usize) -> enc.VShift {
+        return enc.VSHIFT_ALL[self.pick(i, VSHIFTS) as usize];
+    }
+
+    fn narrow(&mut self, i: usize) -> enc.Narrow {
+        return enc.NARROW_ALL[self.pick(i, NARROWS) as usize];
+    }
+
+    fn across(&mut self, i: usize) -> enc.Across {
+        return enc.ACROSS_ALL[self.pick(i, ACROSSES) as usize];
+    }
+
+    fn perm(&mut self, i: usize) -> enc.Perm {
+        return enc.PERM_ALL[self.pick(i, PERMS) as usize];
+    }
+
+    fn tbl(&mut self, i: usize) -> enc.Tbl {
+        return enc.TBL_ALL[self.pick(i, TBLS) as usize];
+    }
+
+    fn fcvt_round(&mut self, i: usize) -> inst.FcvtRound {
+        return inst.FCVTROUND_ALL[self.pick(i, FCVTROUNDS) as usize];
+    }
+
+    fn fp(&mut self, i: usize) -> asm.Fp {
+        return if self.pick(i, FPS) == 0 then asm.Fp.S else asm.Fp.D;
+    }
+
+    fn width(&mut self, i: usize) -> asm.Width {
+        return if self.pick(i, WIDTHS) == 0 then asm.Width.W else asm.Width.X;
+    }
+
+    fn vec_size(&mut self, i: usize) -> inst.VecSize {
+        return inst.VECSIZE_ALL[self.pick(i, VECSIZES) as usize];
+    }
+
+    fn bool_tok(&mut self, i: usize) -> bool {
+        return self.pick(i, "0 1") == 1;
+    }
+
+    fn imm_shift(&mut self, i: usize) -> enc.ImmShift {
+        let t = self.tok(i);
+        split(self.s, t.a, t.b, 58, &mut self.parts);
+        if self.parts.len() != 2 {
+            self.bad = true;
+            return enc.ImmShift.Lsl(0);
+        }
+        let p1 = self.part(1);
+        let mut amt: u8 = 0;
+        match parse_u64(&self.s[p1.a..p1.b]) {
+            Option.Some(v) => {
+                if v > 255 {
+                    self.bad = true;
+                    return enc.ImmShift.Lsl(0);
+                }
+                amt = v as% u8;
+            }
+            Option.None => {
+                self.bad = true;
+                return enc.ImmShift.Lsl(0);
+            }
+        }
+        if self.part_is(0, "lsl") { return enc.ImmShift.Lsl(amt); }
+        if self.part_is(0, "msl") { return enc.ImmShift.Msl(amt); }
+        self.bad = true;
+        return enc.ImmShift.Lsl(0);
+    }
+
+    fn vec_addr(&mut self, i: usize) -> enc.VecAddr {
+        let t = self.tok(i);
+        split(self.s, t.a, t.b, 58, &mut self.parts);
+        let n = self.parts.len();
+        if n == 2 && self.part_is(0, "b") { return enc.VecAddr.Base(self.reg_span(self.part(1))); }
+        if n == 2 && self.part_is(0, "pi") { return enc.VecAddr.PostImm(self.reg_span(self.part(1))); }
+        if n == 3 && self.part_is(0, "pr") { return enc.VecAddr.PostReg.{ base: self.reg_span(self.part(1)), index: self.reg_span(self.part(2)) }; }
+        self.bad = true;
+        return enc.VecAddr.Base(asm.Reg.xn(0));
+    }
+
+    fn addr(&mut self, i: usize) -> inst.Addr {
+        let t = self.tok(i);
+        split(self.s, t.a, t.b, 58, &mut self.parts);
+        let n = self.parts.len();
+        let (p1, p2) = (self.part(1), self.part(2));
+        if n == 3 && self.part_is(0, "off") { return inst.Addr.Off(self.reg_span(p1), self.int_at(p2.a, p2.b)); }
+        if n == 3 && self.part_is(0, "pre") { return inst.Addr.Pre(self.reg_span(p1), self.int_at(p2.a, p2.b)); }
+        if n == 3 && self.part_is(0, "post") { return inst.Addr.Post(self.reg_span(p1), self.int_at(p2.a, p2.b)); }
+        if n == 5 && self.part_is(0, "idx") {
+            let ext = inst.IDXEXT_ALL[self.pick_span(self.part(3), IDXEXTS) as usize];
+            let sc = self.pick_span(self.part(4), "0 1") == 1;
+            return inst.Addr.Idx.{ base: self.reg_span(p1), index: self.reg_span(p2), ext: ext, scaled: sc };
+        }
+        self.bad = true;
+        return inst.Addr.Off(asm.Reg.xn(0), 0);
+    }
+
+    fn prefetch(&mut self, i: usize) -> enc.Prefetch {
+        let kind = enc.PREFKIND_ALL[self.pick(i, PREFKINDS) as usize];
+        let level = enc.PREFLEVEL_ALL[self.pick(i + 1, PREFLEVELS) as usize];
+        let stream = self.pick(i + 2, "keep strm") == 1;
+        return enc.Prefetch.{ kind: kind, level: level, stream: stream };
+    }
+}
+
+fn step(a: &mut asm.Asm, p: &mut Parse) -> Result<(), asm.EncError> {
+    if p.is(0, "try") {
+        let s = p.s;
+        let n = p.toks.len();
+        if n < 2 {
+            p.bad = true;
+            return Result.Ok(());
+        }
+        let (lo, hi) = (p.tok(1).a, p.tok(n - 1).b);
+        split(s, lo, hi, 32, &mut p.toks);
+        let _ = simd_word(a, p);
+        return Result.Ok(());
+    }
+    return simd_word(a, p);
+}
+
+fn simd_word(a: &mut asm.Asm, p: &mut Parse) -> Result<(), asm.EncError> {
+    if p.is(0, "vbin") {
+        p.arity(6);
+        return a.vbin(p.vbin(1), p.arr(2), p.vreg(3), p.vreg(4), p.vreg(5));
+    }
+    if p.is(0, "vlogic") {
+        p.arity(6);
+        return a.vlogic(p.vlogic(1), p.arr(2), p.vreg(3), p.vreg(4), p.vreg(5));
+    }
+    if p.is(0, "vmov") {
+        p.arity(4);
+        return a.vmov(p.arr(1), p.vreg(2), p.vreg(3));
+    }
+    if p.is(0, "vfp_bin") {
+        p.arity(6);
+        return a.vfp_bin(p.vfp_bin(1), p.arr(2), p.vreg(3), p.vreg(4), p.vreg(5));
+    }
+    if p.is(0, "vext") {
+        p.arity(6);
+        return a.vext(p.arr(1), p.vreg(2), p.vreg(3), p.vreg(4), p.u32_tok(5));
+    }
+    if p.is(0, "vperm") {
+        p.arity(6);
+        return a.vperm(p.perm(1), p.arr(2), p.vreg(3), p.vreg(4), p.vreg(5));
+    }
+    if p.is(0, "vtbl") {
+        p.arity(7);
+        return a.vtbl(p.tbl(1), p.arr(2), p.vreg(3), p.vreg(4), p.u8_tok(5), p.vreg(6));
+    }
+    if p.is(0, "vint_un") {
+        p.arity(5);
+        return a.vint_un(p.vint_un(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "vaddlp") {
+        p.arity(5);
+        return a.vaddlp(p.sign(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "vrev") {
+        p.arity(5);
+        return a.vrev(p.rev(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "vfp_un") {
+        p.arity(5);
+        return a.vfp_un(p.vfp_un(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "vcmp_zero") {
+        p.arity(5);
+        return a.vcmp_zero(p.cmp_z(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "vfcmp_zero") {
+        p.arity(5);
+        return a.vfcmp_zero(p.cmp_z(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "scvtf_v") {
+        p.arity(4);
+        return a.scvtf_v(p.arr(1), p.vreg(2), p.vreg(3));
+    }
+    if p.is(0, "ucvtf_v") {
+        p.arity(4);
+        return a.ucvtf_v(p.arr(1), p.vreg(2), p.vreg(3));
+    }
+    if p.is(0, "fcvt_v") {
+        p.arity(5);
+        return a.fcvt_v(p.fcvt_round(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "fcvtl") {
+        p.arity(4);
+        return a.fcvtl(p.arr(1), p.vreg(2), p.vreg(3));
+    }
+    if p.is(0, "fcvtn") {
+        p.arity(4);
+        return a.fcvtn(p.arr(1), p.vreg(2), p.vreg(3));
+    }
+    if p.is(0, "vwiden") {
+        p.arity(5);
+        return a.vwiden(p.sign(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "sxtl") {
+        p.arity(4);
+        return a.sxtl(p.arr(1), p.vreg(2), p.vreg(3));
+    }
+    if p.is(0, "uxtl") {
+        p.arity(4);
+        return a.uxtl(p.arr(1), p.vreg(2), p.vreg(3));
+    }
+    if p.is(0, "vshll") {
+        p.arity(6);
+        return a.vshll(p.sign(1), p.arr(2), p.vreg(3), p.vreg(4), p.u32_tok(5));
+    }
+    if p.is(0, "vnarrow") {
+        p.arity(5);
+        return a.vnarrow(p.narrow(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "vshrn") {
+        p.arity(6);
+        return a.vshrn(p.bool_tok(1), p.arr(2), p.vreg(3), p.vreg(4), p.u32_tok(5));
+    }
+    if p.is(0, "addhn") {
+        p.arity(5);
+        return a.addhn(p.arr(1), p.vreg(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "vmull") {
+        p.arity(6);
+        return a.vmull(p.sign(1), p.arr(2), p.vreg(3), p.vreg(4), p.vreg(5));
+    }
+    if p.is(0, "vacross") {
+        p.arity(5);
+        return a.vacross(p.across(1), p.arr(2), p.vreg(3), p.vreg(4));
+    }
+    if p.is(0, "addp_scalar") {
+        p.arity(3);
+        return a.addp_scalar(p.vreg(1), p.vreg(2));
+    }
+    if p.is(0, "faddp_scalar") {
+        p.arity(4);
+        return a.faddp_scalar(p.fp(1), p.vreg(2), p.vreg(3));
+    }
+    if p.is(0, "vshift") {
+        p.arity(6);
+        return a.vshift(p.vshift(1), p.arr(2), p.vreg(3), p.vreg(4), p.u32_tok(5));
+    }
+    if p.is(0, "dup_gpr") {
+        p.arity(4);
+        return a.dup_gpr(p.arr(1), p.vreg(2), p.reg(3));
+    }
+    if p.is(0, "dup_elem") {
+        p.arity(5);
+        return a.dup_elem(p.arr(1), p.vreg(2), p.vreg(3), p.u32_tok(4));
+    }
+    if p.is(0, "dup_scalar") {
+        p.arity(5);
+        return a.dup_scalar(p.lane(1), p.vreg(2), p.vreg(3), p.u32_tok(4));
+    }
+    if p.is(0, "ins_gpr") {
+        p.arity(5);
+        return a.ins_gpr(p.lane(1), p.vreg(2), p.u32_tok(3), p.reg(4));
+    }
+    if p.is(0, "ins_elem") {
+        p.arity(6);
+        return a.ins_elem(p.lane(1), p.vreg(2), p.u32_tok(3), p.vreg(4), p.u32_tok(5));
+    }
+    if p.is(0, "umov") {
+        p.arity(5);
+        return a.umov(p.lane(1), p.reg(2), p.vreg(3), p.u32_tok(4));
+    }
+    if p.is(0, "smov") {
+        p.arity(6);
+        return a.smov(p.lane(1), p.width(2), p.reg(3), p.vreg(4), p.u32_tok(5));
+    }
+    if p.is(0, "movi") {
+        p.arity(5);
+        return a.movi(p.arr(1), p.vreg(2), p.u8_tok(3), p.imm_shift(4));
+    }
+    if p.is(0, "mvni") {
+        p.arity(5);
+        return a.mvni(p.arr(1), p.vreg(2), p.u8_tok(3), p.imm_shift(4));
+    }
+    if p.is(0, "movi_2d") {
+        p.arity(3);
+        return a.movi_2d(p.vreg(1), p.u64_tok(2));
+    }
+    if p.is(0, "fmov_vec") {
+        p.arity(4);
+        return a.fmov_vec(p.arr(1), p.vreg(2), p.f64_tok(3));
+    }
+    if p.is(0, "ld1") {
+        p.arity(5);
+        return a.ld1(p.arr(1), p.vreg(2), p.u8_tok(3), p.vec_addr(4));
+    }
+    if p.is(0, "st1") {
+        p.arity(5);
+        return a.st1(p.arr(1), p.vreg(2), p.u8_tok(3), p.vec_addr(4));
+    }
+    if p.is(0, "ld1r") {
+        p.arity(4);
+        return a.ld1r(p.arr(1), p.vreg(2), p.vec_addr(3));
+    }
+    if p.is(0, "ldnp_fp") {
+        p.arity(6);
+        return a.ldnp_fp(p.vec_size(1), p.vreg(2), p.vreg(3), p.reg(4), p.int(5));
+    }
+    if p.is(0, "stnp_fp") {
+        p.arity(6);
+        return a.stnp_fp(p.vec_size(1), p.vreg(2), p.vreg(3), p.reg(4), p.int(5));
+    }
+    if p.is(0, "prfm") {
+        p.arity(5);
+        return a.prfm(p.prefetch(1), p.addr(4));
+    }
+    p.bad = true;
+    return Result.Ok(());
+}
+
+fn push_i64(buf: &mut vec.Vec<u8>, v: i64) {
+    if v < 0 {
+        buf.push(45);
+        bytes.push_u64(buf, (0i64 -% v) as% u64);
+    } else {
+        bytes.push_u64(buf, v as% u64);
+    }
+}
+
+fn push_hex_min(buf: &mut vec.Vec<u8>, v: u64) {
+    let digits: usize = if v == 0 then 1 else ((67 - (v.clz() as usize)) / 4);
+    bytes.push_hex(buf, v, digits);
+}
+
+fn push_result(asmb: asm.Asm, out: &mut vec.Vec<u8>) {
+    let feats = asmb.features();
+    match asmb.finish() {
+        Result.Err(e) => {
+            out.push(33);
+            asm.push_error(out, &e);
+        }
+        Result.Ok(fc) => {
+            let code = fc.code.as_slice();
+            if code.len() == 0 { out.push(45); }
+            for i in 0..code.len() {
+                bytes.push_hex(out, code[i] as u64, 2);
+            }
+            let rs = fc.relocs.as_slice();
+            for i in 0..rs.len() {
+                let r = rs[i];
+                bytes.push_str(out, " r:");
+                bytes.push_u32(out, r.offset);
+                match r.kind {
+                    asm.RelocKind.Abs64 => { bytes.push_str(out, ":abs64:"); }
+                    asm.RelocKind.Abs64Body => { bytes.push_str(out, ":abs64_body:"); }
+                    asm.RelocKind.A64Branch26 => { bytes.push_str(out, ":a64_branch26:"); }
+                    asm.RelocKind.A64AdrPage21 => { bytes.push_str(out, ":a64_adr_page21:"); }
+                    asm.RelocKind.A64AddLo12 => { bytes.push_str(out, ":a64_add_lo12:"); }
+                    asm.RelocKind.A64LdstLo12(sh) => {
+                        bytes.push_str(out, ":a64_ldst_lo12_");
+                        bytes.push_u32(out, sh as u32);
+                        out.push(58);
+                    }
+                }
+                bytes.push_u32(out, r.sym);
+                out.push(58);
+                push_i64(out, r.addend);
+            }
+            let ls = fc.lines.as_slice();
+            for i in 0..ls.len() {
+                let l = ls[i];
+                bytes.push_str(out, " l:");
+                bytes.push_u32(out, l.offset);
+                out.push(58);
+                bytes.push_u32(out, l.file);
+                out.push(58);
+                bytes.push_u32(out, l.line);
+                out.push(58);
+                bytes.push_u32(out, l.column);
+            }
+            if feats != 0 {
+                bytes.push_str(out, " f:");
+                push_hex_min(out, feats);
+            }
+        }
+    }
+}
+
+fn run_case(s: &[u8], a: usize, b: usize, out: &mut vec.Vec<u8>) {
+    let mut p = Parse.{ s: s, toks: vec.Vec::<Span>.new(), parts: vec.Vec::<Span>.new(), bad: false };
+    let mut steps = vec.Vec::<Span>.new();
+    split(s, a, b, 0, &mut steps);
+    let mut asmb = asm.Asm.new();
+    for k in 0..steps.len() {
+        let st = steps.as_slice()[k];
+        split(s, st.a, st.b, 32, &mut p.toks);
+        let r = step(&mut asmb, &mut p);
+        if p.bad {
+            bytes.push_str(out, "?malformed step");
+            return;
+        }
+        match r {
+            Result.Ok(_) => {}
+            Result.Err(e) => {
+                out.push(33);
+                asm.push_error(out, &e);
+                return;
+            }
+        }
+    }
+    push_result(asmb, out);
+}
+
+fn case_key(s: &[u8], a: usize, b: usize, key: &mut vec.Vec<u8>) {
+    key.clear();
+    let mut steps = vec.Vec::<Span>.new();
+    split(s, a, b, 0, &mut steps);
+    if steps.len() == 0 {
+        bytes.push_str(key, "-");
+        return;
+    }
+    let st = steps.as_slice()[0];
+    let mut e = st.a;
+    while e < st.b && s[e] != 32 {
+        e = e + 1;
+    }
+    if e == st.a {
+        bytes.push_str(key, "-");
+        return;
+    }
+    key.extend_from_slice(&s[st.a..e]);
+}
+
+struct Tally {
+    names: vec.Vec<u8>,
+    ends: vec.Vec<usize>,
+    n: vec.Vec<u32>,
+    eq: vec.Vec<u32>,
+}
+
+impl Tally {
+    fn add(&mut self, key: &[u8], same: bool) {
+        let mut at: usize = 0;
+        let mut found = self.ends.len();
+        for i in 0..self.ends.len() {
+            let e = self.ends.as_slice()[i];
+            if (&self.names.as_slice()[at..e]).eq(key) {
+                found = i;
+                break;
+            }
+            at = e;
+        }
+        if found == self.ends.len() {
+            self.names.extend_from_slice(key);
+            let e = self.names.len();
+            self.ends.push(e);
+            self.n.push(0);
+            self.eq.push(0);
+        }
+        let c = self.n.as_slice()[found];
+        self.n.as_mut_slice()[found] = c + 1;
+        if same {
+            let q = self.eq.as_slice()[found];
+            self.eq.as_mut_slice()[found] = q + 1;
+        }
+    }
+}
+
+fn compare(text: &[u8], report: &mut vec.Vec<u8>) -> (u32, u32) {
+    let mut diffs = vec.Vec::<u8>.new();
+    let mut tally = Tally.{ names: vec.Vec::<u8>.new(), ends: vec.Vec::<usize>.new(), n: vec.Vec::<u32>.new(), eq: vec.Vec::<u32>.new() };
+    let mut got = vec.Vec::<u8>.new();
+    let mut key = vec.Vec::<u8>.new();
+    let mut n: u32 = 0;
+    let mut same: u32 = 0;
+    let mut at: usize = 0;
+    while at < text.len() {
+        let mut e = at;
+        while e < text.len() && text[e] != 10 {
+            e = e + 1;
+        }
+        let mut m = at;
+        while m + 4 <= e && !(text[m] == 32 && text[m + 1] == 61 && text[m + 2] == 62 && text[m + 3] == 32) {
+            m = m + 1;
+        }
+        if e > at {
+            got.clear();
+            if m + 4 > e {
+                bytes.push_str(&mut got, "?no result");
+            } else {
+                run_case(text, at, m, &mut got);
+            }
+            let ok = m + 4 <= e && got.as_slice().eq(&text[m + 4..e]);
+            n = n + 1;
+            if ok { same = same + 1; }
+            if !ok {
+                bytes.push_str(&mut diffs, "diff ");
+                diffs.extend_from_slice(&text[at..e]);
+                bytes.push_str(&mut diffs, "\ngot ");
+                diffs.extend_from_slice(got.as_slice());
+                diffs.push(10);
+            }
+            case_key(text, at, if m + 4 > e then e else m, &mut key);
+            tally.add(key.as_slice(), ok);
+        }
+        at = e + 1;
+    }
+    bytes.push_str(report, "compared ");
+    bytes.push_u32(report, n);
+    bytes.push_str(report, " equal ");
+    bytes.push_u32(report, same);
+    report.push(10);
+    let mut k0: usize = 0;
+    for i in 0..tally.ends.len() {
+        let e = tally.ends.as_slice()[i];
+        bytes.push_str(report, "fn ");
+        report.extend_from_slice(&tally.names.as_slice()[k0..e]);
+        report.push(32);
+        bytes.push_u32(report, tally.n.as_slice()[i]);
+        report.push(32);
+        bytes.push_u32(report, tally.eq.as_slice()[i]);
+        report.push(10);
+        k0 = e;
+    }
+    report.extend_from_slice(diffs.as_slice());
+    return (n, same);
+}
+
+test fn golden() {
+    let mut text = vec.Vec::<u8>.new();
+    sample(&mut text);
+    match env.var("STAVE_A64SIMD_GOLD") {
+        Option.Some(path) => {
+            match io.read_file(path.as_str()) {
+                Result.Ok(t) => { text = t; }
+                Result.Err(_) => { debug.assert(false, "the golden file is not readable"); }
+            }
+        }
+        Option.None => {}
+    }
+    let mut report = vec.Vec::<u8>.new();
+    let (n, same) = compare(text.as_slice(), &mut report);
+    match env.var("STAVE_A64SIMD_OUT") {
+        Option.Some(path) => {
+            match io.write_file(path.as_str(), report.as_slice()) {
+                Result.Ok(_) => {}
+                Result.Err(_) => { debug.assert(false, "cannot write the report"); }
+            }
+        }
+        Option.None => {}
+    }
+    if n != same {
+        let _ = io.write_all(1, report.as_slice());
+    }
+    debug.assert(n > 0 && n == same, "SIMD encodings differ from stage0's");
+}
+
+test fn compare_counts_every_difference() {
+    let mut t = vec.Vec::<u8>.new();
+    sample_line(&mut t, "vmov 16b v1 v2 => 411ca24e");
+    sample_line(&mut t, "vmov 16b v1 v2 => 411ca24e f:1");
+    sample_line(&mut t, "vmov 16b v1 v2 ; bogus => 411ca24e");
+    sample_line(&mut t, "vbin mul 2d v0 v1 v2 ; vmov 16b v1 v2 => !invalid operands: integer vector op does not exist for this arrangement");
+    sample_line(&mut t, "vbin mul 2d v0 v1 v2 => 00000000");
+    sample_line(&mut t, "vmov 16b v1 v2");
+    let mut report = vec.Vec::<u8>.new();
+    let (n, same) = compare(t.as_slice(), &mut report);
+    debug.assert(n == 6 && same == 2, "every difference counts");
+}
+
+// ---- exhaustive unit tests matching crates/stave-codegen-a64/src/enc/tests/simd.rs ----
+
+struct Batch {
+    a: asm.Asm,
+    next: usize,
+    ok_n: u32,
+    err_n: u32,
+}
+
+impl Batch {
+    fn new() -> Batch {
+        return Batch.{ a: asm.Asm.new(), next: 0, ok_n: 0, err_n: 0 };
+    }
+
+    fn regs(&mut self) -> (u8, u8, u8) {
+        let rs = [0u8, 7u8, 16u8, 31u8];
+        let i = self.next;
+        self.next = i + 1;
+        return (rs[i % 4], rs[(i + 1) % 4], rs[(i + 2) % 4]);
+    }
+
+    fn check(&mut self, valid: bool, before: u32, r: Result<(), asm.EncError>) {
+        if valid {
+            debug.assert(r.is_ok(), "expected valid NEON encoding");
+            debug.assert(self.a.offset() == before + 4, "valid NEON encoding must emit 4 bytes");
+            self.ok_n = self.ok_n + 1;
+        } else {
+            debug.assert(r.is_err(), "expected NEON encoding error");
+            debug.assert(self.a.offset() == before, "rejected NEON encoding must emit nothing");
+            self.err_n = self.err_n + 1;
+        }
+    }
+
+    fn check_word(&mut self, valid: bool, before: u32, r: Result<(), asm.EncError>, want: u32) {
+        self.check(valid, before, r);
+        if valid {
+            debug.assert(reloc.rd32(self.a.bytes(), before as usize) == want, "encoded instruction word mismatch");
+        }
+    }
+}
+
+fn lane_bit(a: enc.Arr) -> u8 {
+    return 1u8 << (a.lane().code() as% u8);
+}
+
+fn vr(n: u8) -> asm.VReg {
+    return asm.VReg.vn(n);
+}
+
+fn xreg(n: u8) -> asm.Reg {
+    return asm.Reg.xn(n);
+}
+
+fn enc_err_is(r: Result<(), asm.EncError>, want: &str) -> bool {
+    match r {
+        Result.Ok(_) => { return false; }
+        Result.Err(e) => {
+            let mut b = vec.Vec::<u8>.new();
+            asm.push_error(&mut b, &e);
+            return b.as_slice().eq(mem.str_bytes(want));
+        }
+    }
+}
+
+test fn arrangements_and_lanes() {
+    let bits = [8u32, 16u32, 32u32, 64u32];
+    let arrs = [enc.Arr.B16, enc.Arr.H8, enc.Arr.S4, enc.Arr.D2];
+    for i in 0..4usize {
+        let l = enc.LANE_ALL[i];
+        debug.assert(l.bits() == bits[i], "Lane.bits");
+        debug.assert(l.arr().lanes() == enc.ARR_ALL[if i == 3 then 6 else i * 2 + 1].lanes(), "Lane.arr");
+        debug.assert(arrs[i].is_q() && arrs[i].lane().bits() == bits[i], "128-bit Arr");
+    }
+    let want_lanes = [8u32, 16u32, 4u32, 8u32, 2u32, 4u32, 2u32];
+    let want_q = [false, true, false, true, false, true, true];
+    for i in 0..7usize {
+        let a = enc.ARR_ALL[i];
+        debug.assert(a.lanes() == want_lanes[i] && a.is_q() == want_q[i], "Arr.lanes / is_q");
+        if i == 6 {
+            debug.assert(a.widened().is_none(), "D2 cannot widen");
+        } else {
+            let w = a.widened().unwrap();
+            debug.assert(w.lane().bits() == a.lane().bits() * 2, "widened doubles lane bits");
+        }
+    }
+}
+
+test fn int_three_same() {
+    let masks = [BHSD, BHSD, BHS, BHSD, BHSD, BHSD, BHSD, BHS, BHS, BHS, BHS, BHSD, BHS, BHS, BHS, BHS, BHSD, BHSD, BHSD, BHSD, BHSD, BHSD, BHSD, BHSD, BHS];
+    let mut b = Batch.new();
+    for oi in 0..25usize {
+        let op = enc.VBIN_ALL[oi];
+        let mask = masks[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let (d, n, m) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vbin(op, arr, vr(d), vr(n), vr(m));
+            b.check((lane_bit(arr) & mask) != 0, before, r);
+        }
+    }
+    debug.assert(b.ok_n == 165 && b.err_n == 10, "25 VBin ops x 7 Arr");
+    let Batch.{ a, next: _, ok_n: _, err_n: _ } = b;
+    let fc = a.finish().unwrap();
+    debug.assert(fc.code.len() == 165usize * 4usize, "int three-same code size");
+}
+
+test fn bitwise() {
+    let mut b = Batch.new();
+    for oi in 0..8usize {
+        let op = enc.VLOGIC_ALL[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let (d, n, m) = b.regs();
+            let before = b.a.offset();
+            let valid = match arr {
+                enc.Arr.B8 | enc.Arr.B16 => true,
+                _ => false,
+            };
+            let r = b.a.vlogic(op, arr, vr(d), vr(n), vr(m));
+            b.check(valid, before, r);
+        }
+    }
+    for ai in 0..7usize {
+        let arr = enc.ARR_ALL[ai];
+        let valid = match arr {
+            enc.Arr.B8 | enc.Arr.B16 => true,
+            _ => false,
+        };
+        let (d1, n1, _) = b.regs();
+        let before1 = b.a.offset();
+        let r1 = b.a.vmov(arr, vr(d1), vr(n1));
+        b.check(valid, before1, r1);
+        let (d2, n2, _) = b.regs();
+        let before2 = b.a.offset();
+        let r2 = b.a.vint_un(enc.VIntUn.Not, arr, vr(d2), vr(n2));
+        b.check(valid, before2, r2);
+    }
+    debug.assert(b.ok_n == 20 && b.err_n == 50, "bitwise counts");
+}
+
+test fn fp_three_same() {
+    let mut b = Batch.new();
+    for oi in 0..21usize {
+        let op = enc.VFPBIN_ALL[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let (d, n, m) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vfp_bin(op, arr, vr(d), vr(n), vr(m));
+            b.check((lane_bit(arr) & FP) != 0, before, r);
+        }
+    }
+    debug.assert(b.ok_n == 63 && b.err_n == 84, "21 VFpBin ops x 7 Arr");
+}
+
+test fn two_register_misc() {
+    let int_masks = [BHSD, BHSD, BHS, BHS, B];
+    let rev_masks = [B, B | H, BHS];
+    let mut b = Batch.new();
+    for oi in 0..5usize {
+        let op = enc.VINTUN_ALL[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let (d, n, _) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vint_un(op, arr, vr(d), vr(n));
+            b.check((lane_bit(arr) & int_masks[oi]) != 0, before, r);
+        }
+    }
+    for si in 0..2usize {
+        let sign = enc.SIGN_ALL[si];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let (d, n, _) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vaddlp(sign, arr, vr(d), vr(n));
+            b.check((lane_bit(arr) & BHS) != 0, before, r);
+        }
+    }
+    for oi in 0..3usize {
+        let op = enc.REV_ALL[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let (d, n, _) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vrev(op, arr, vr(d), vr(n));
+            b.check((lane_bit(arr) & rev_masks[oi]) != 0, before, r);
+        }
+    }
+    for oi in 0..10usize {
+        let op = enc.VFPUN_ALL[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let (d, n, _) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vfp_un(op, arr, vr(d), vr(n));
+            b.check((lane_bit(arr) & FP) != 0, before, r);
+        }
+    }
+    for oi in 0..5usize {
+        let op = enc.CMPZ_ALL[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let (d1, n1, _) = b.regs();
+            let before1 = b.a.offset();
+            let r1 = b.a.vcmp_zero(op, arr, vr(d1), vr(n1));
+            b.check(true, before1, r1);
+            let (d2, n2, _) = b.regs();
+            let before2 = b.a.offset();
+            let r2 = b.a.vfcmp_zero(op, arr, vr(d2), vr(n2));
+            b.check((lane_bit(arr) & FP) != 0, before2, r2);
+        }
+    }
+    debug.assert(b.ok_n == 132 && b.err_n == 78, "two-register misc counts");
+}
+
+test fn float_integer_conversions() {
+    let mut b = Batch.new();
+    for ai in 0..7usize {
+        let arr = enc.ARR_ALL[ai];
+        let fp = (lane_bit(arr) & FP) != 0;
+        let (d1, n1, _) = b.regs();
+        let before1 = b.a.offset();
+        let r1 = b.a.scvtf_v(arr, vr(d1), vr(n1));
+        b.check(fp, before1, r1);
+        let (d2, n2, _) = b.regs();
+        let before2 = b.a.offset();
+        let r2 = b.a.ucvtf_v(arr, vr(d2), vr(n2));
+        b.check(fp, before2, r2);
+        for ri in 0..10usize {
+            let (d3, n3, _) = b.regs();
+            let before3 = b.a.offset();
+            let r3 = b.a.fcvt_v(inst.FCVTROUND_ALL[ri], arr, vr(d3), vr(n3));
+            b.check(fp, before3, r3);
+        }
+        let narrow_ok = match arr {
+            enc.Arr.H4 | enc.Arr.H8 | enc.Arr.S2 | enc.Arr.S4 => true,
+            _ => false,
+        };
+        let (d4, n4, _) = b.regs();
+        let before4 = b.a.offset();
+        let r4 = b.a.fcvtl(arr, vr(d4), vr(n4));
+        b.check(narrow_ok, before4, r4);
+        let (d5, n5, _) = b.regs();
+        let before5 = b.a.offset();
+        let r5 = b.a.fcvtn(arr, vr(d5), vr(n5));
+        b.check(narrow_ok, before5, r5);
+    }
+    debug.assert(b.ok_n == 44 && b.err_n == 54, "float conversion counts");
+}
+
+test fn widen_narrow() {
+    let mut b = Batch.new();
+    for ai in 0..7usize {
+        let arr = enc.ARR_ALL[ai];
+        let ok = match arr.lane() {
+            enc.Lane.D => false,
+            _ => true,
+        };
+        let esize = arr.lane().bits();
+        for si in 0..2usize {
+            let sign = enc.SIGN_ALL[si];
+            let (d1, n1, _) = b.regs();
+            let before1 = b.a.offset();
+            let r1 = b.a.vwiden(sign, arr, vr(d1), vr(n1));
+            b.check(ok, before1, r1);
+            let shifts = [1u32, esize / 2, esize - 1, esize];
+            for k in 0..4usize {
+                let sh = shifts[k];
+                let (d2, n2, _) = b.regs();
+                let before2 = b.a.offset();
+                let r2 = b.a.vshll(sign, arr, vr(d2), vr(n2), sh);
+                b.check(ok && sh < esize, before2, r2);
+            }
+        }
+        let (ds, ns, _) = b.regs();
+        let bs = b.a.offset();
+        let rs = b.a.sxtl(arr, vr(ds), vr(ns));
+        b.check(ok, bs, rs);
+        let (du, nu, _) = b.regs();
+        let bu = b.a.offset();
+        let ru = b.a.uxtl(arr, vr(du), vr(nu));
+        b.check(ok, bu, ru);
+        for ni in 0..4usize {
+            let (dn, nn, _) = b.regs();
+            let bn = b.a.offset();
+            let rn = b.a.vnarrow(enc.NARROW_ALL[ni], arr, vr(dn), vr(nn));
+            b.check(ok, bn, rn);
+        }
+        let rshifts = [0u32, 1u32, esize / 2, esize, esize + 1];
+        for ri in 0..2usize {
+            let round = ri == 1;
+            for k in 0..5usize {
+                let sh = rshifts[k];
+                let (dr, nr, _) = b.regs();
+                let br = b.a.offset();
+                let rr = b.a.vshrn(round, arr, vr(dr), vr(nr), sh);
+                b.check(ok && sh >= 1 && sh <= esize, br, rr);
+            }
+        }
+        let (da, na, ma) = b.regs();
+        let ba = b.a.offset();
+        let ra = b.a.addhn(arr, vr(da), vr(na), vr(ma));
+        b.check(ok, ba, ra);
+        for si in 0..2usize {
+            let (dm, nm, mm) = b.regs();
+            let bm = b.a.offset();
+            let rm = b.a.vmull(enc.SIGN_ALL[si], arr, vr(dm), vr(nm), vr(mm));
+            b.check(ok, bm, rm);
+        }
+    }
+    let b0 = b.a.offset();
+    let r0 = b.a.vshll(enc.Sign.Signed, enc.Arr.B8, vr(0), vr(1), 0);
+    b.check_word(true, b0, r0, 0x0f08_a420);
+    debug.assert(b.ok_n == 139 && b.err_n == 65, "widen/narrow counts");
+}
+
+test fn reductions() {
+    let mut b = Batch.new();
+    for oi in 0..7usize {
+        let op = enc.ACROSS_ALL[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let valid = match arr {
+                enc.Arr.S2 | enc.Arr.D2 => false,
+                _ => true,
+            };
+            let (d, n, _) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vacross(op, arr, vr(d), vr(n));
+            b.check(valid, before, r);
+        }
+    }
+    for oi in 7..11usize {
+        let op = enc.ACROSS_ALL[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let valid = match arr {
+                enc.Arr.S4 => true,
+                _ => false,
+            };
+            let (d, n, _) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vacross(op, arr, vr(d), vr(n));
+            b.check(valid, before, r);
+        }
+    }
+    let (d1, n1, _) = b.regs();
+    let b1 = b.a.offset();
+    let r1 = b.a.addp_scalar(vr(d1), vr(n1));
+    b.check_word(true, b1, r1, 0x5ef1_b800 | ((n1 as u32) << 5) | (d1 as u32));
+    let (d2, n2, _) = b.regs();
+    let b2 = b.a.offset();
+    let r2 = b.a.faddp_scalar(asm.Fp.S, vr(d2), vr(n2));
+    b.check_word(true, b2, r2, 0x7e30_d800 | ((n2 as u32) << 5) | (d2 as u32));
+    let (d3, n3, _) = b.regs();
+    let b3 = b.a.offset();
+    let r3 = b.a.faddp_scalar(asm.Fp.D, vr(d3), vr(n3));
+    b.check_word(true, b3, r3, 0x7e70_d800 | ((n3 as u32) << 5) | (d3 as u32));
+    debug.assert(b.ok_n == 42 && b.err_n == 38, "reduction counts");
+}
+
+test fn shifts_by_immediate() {
+    let left_flag = [true, false, false, true, false, false];
+    let mut b = Batch.new();
+    for oi in 0..6usize {
+        let op = enc.VSHIFT_ALL[oi];
+        let left = left_flag[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let e = arr.lane().bits();
+            let imms = [0u32, 1u32, e / 2, e - 1, e, e + 1];
+            for k in 0..6usize {
+                let imm = imms[k];
+                let valid = if left then imm < e else imm >= 1 && imm <= e;
+                let (d, n, _) = b.regs();
+                let before = b.a.offset();
+                let r = b.a.vshift(op, arr, vr(d), vr(n), imm);
+                b.check(valid, before, r);
+            }
+        }
+    }
+    debug.assert(b.ok_n == 168 && b.err_n == 84, "shift counts");
+}
+
+test fn element_moves() {
+    let mut b = Batch.new();
+    for ai in 0..7usize {
+        let arr = enc.ARR_ALL[ai];
+        let l = arr.lane();
+        let (d1, n1, _) = b.regs();
+        let b1 = b.a.offset();
+        let r1 = b.a.dup_gpr(arr, vr(d1), xreg(n1));
+        b.check(true, b1, r1);
+        let (d2, _, _) = b.regs();
+        let b2 = b.a.offset();
+        let r2 = b.a.dup_gpr(arr, vr(d2), asm.ZR);
+        b.check(true, b2, r2);
+        let (d3, _, _) = b.regs();
+        let b3 = b.a.offset();
+        let r3 = b.a.dup_gpr(arr, vr(d3), asm.SP);
+        b.check(false, b3, r3);
+        let max = 15u32 >> l.code();
+        let idxs = [0u32, if max < 1 then max else 1u32, max, max + 1];
+        for k in 0..4usize {
+            let (d4, n4, _) = b.regs();
+            let b4 = b.a.offset();
+            let r4 = b.a.dup_elem(arr, vr(d4), vr(n4), idxs[k]);
+            b.check(idxs[k] <= max, b4, r4);
+        }
+    }
+    for li in 0..4usize {
+        let l = enc.LANE_ALL[li];
+        let max = 15u32 >> l.code();
+        let idxs = [0u32, 1u32, max, max + 1];
+        for k in 0..4usize {
+            let idx = idxs[k];
+            let valid = idx <= max;
+            let (d1, n1, _) = b.regs();
+            let b1 = b.a.offset();
+            let r1 = b.a.dup_scalar(l, vr(d1), vr(n1), idx);
+            b.check(valid, b1, r1);
+            let (d2, n2, _) = b.regs();
+            let b2 = b.a.offset();
+            let r2 = b.a.ins_gpr(l, vr(d2), idx, xreg(n2));
+            b.check(valid, b2, r2);
+            let (d3, _, _) = b.regs();
+            let b3 = b.a.offset();
+            let r3 = b.a.ins_gpr(l, vr(d3), idx, asm.ZR);
+            b.check(valid, b3, r3);
+            let rev = if max >= idx then max - idx else 0u32;
+            let (d4, n4, _) = b.regs();
+            let b4 = b.a.offset();
+            let r4 = b.a.ins_elem(l, vr(d4), idx, vr(n4), rev);
+            b.check(valid, b4, r4);
+            let (d5, n5, _) = b.regs();
+            let b5 = b.a.offset();
+            let r5 = b.a.ins_elem(l, vr(d5), rev, vr(n5), idx);
+            b.check(valid, b5, r5);
+            let (d6, n6, _) = b.regs();
+            let b6 = b.a.offset();
+            let r6 = b.a.umov(l, xreg(n6), vr(d6), idx);
+            b.check(valid, b6, r6);
+            let (d7, _, _) = b.regs();
+            let b7 = b.a.offset();
+            let r7 = b.a.umov(l, asm.ZR, vr(d7), idx);
+            b.check(valid, b7, r7);
+            for wi in 0..2usize {
+                let w = if wi == 0 then asm.Width.W else asm.Width.X;
+                let wok = match (l, w) {
+                    (enc.Lane.D, _) | (enc.Lane.S, asm.Width.W) => false,
+                    _ => true,
+                };
+                let (d8, n8, _) = b.regs();
+                let b8 = b.a.offset();
+                let r8 = b.a.smov(l, w, xreg(n8), vr(d8), idx);
+                b.check(valid && wok, b8, r8);
+            }
+        }
+    }
+    let bi = b.a.offset();
+    let ri = b.a.ins_gpr(enc.Lane.S, vr(0), 0, asm.SP);
+    b.check(false, bi, ri);
+    let bu = b.a.offset();
+    let ru = b.a.umov(enc.Lane.S, asm.SP, vr(0), 0);
+    b.check(false, bu, ru);
+    debug.assert(b.ok_n == 134 && b.err_n == 61, "element move counts");
+}
+
+test fn immediates() {
+    let imms = [0u8, 1u8, 0x7fu8, 0x80u8, 0xffu8];
+    let shifts = [
+        enc.ImmShift.Lsl(0),
+        enc.ImmShift.Lsl(8),
+        enc.ImmShift.Lsl(16),
+        enc.ImmShift.Lsl(24),
+        enc.ImmShift.Lsl(4),
+        enc.ImmShift.Msl(8),
+        enc.ImmShift.Msl(16),
+        enc.ImmShift.Msl(0),
+        enc.ImmShift.Msl(24),
+    ];
+    let mut b = Batch.new();
+    for ai in 0..7usize {
+        let arr = enc.ARR_ALL[ai];
+        let lane = arr.lane();
+        for ii in 0..5usize {
+            let imm = imms[ii];
+            for si in 0..9usize {
+                let sh = shifts[si];
+                let valid = match (lane, sh) {
+                    (enc.Lane.B, enc.ImmShift.Lsl(0)) => true,
+                    (enc.Lane.H, enc.ImmShift.Lsl(0)) | (enc.Lane.H, enc.ImmShift.Lsl(8)) => true,
+                    (enc.Lane.S, enc.ImmShift.Lsl(0)) | (enc.Lane.S, enc.ImmShift.Lsl(8)) | (enc.Lane.S, enc.ImmShift.Lsl(16)) | (enc.Lane.S, enc.ImmShift.Lsl(24)) | (enc.Lane.S, enc.ImmShift.Msl(8)) | (enc.Lane.S, enc.ImmShift.Msl(16)) => true,
+                    _ => false,
+                };
+                let is_b = match lane {
+                    enc.Lane.B => true,
+                    _ => false,
+                };
+                let (d1, _, _) = b.regs();
+                let b1 = b.a.offset();
+                let r1 = b.a.movi(arr, vr(d1), imm, sh);
+                b.check(valid, b1, r1);
+                let (d2, _, _) = b.regs();
+                let b2 = b.a.offset();
+                let r2 = b.a.mvni(arr, vr(d2), imm, sh);
+                b.check(valid && !is_b, b2, r2);
+            }
+        }
+    }
+    let masks = [0u64, 0xffff_ffff_ffff_ffffu64, 0xff00_ff00_ff00_ff00u64, 0x0000_0000_ffff_ffffu64, 0x00ff_0000_0000_00ffu64, 0x8000_0000_0000_0001u64];
+    for mi in 0..6usize {
+        let m = masks[mi];
+        let (d, _, _) = b.regs();
+        let bm = b.a.offset();
+        let rm = b.a.movi_2d(vr(d), m);
+        b.check(m != 0x8000_0000_0000_0001u64, bm, rm);
+    }
+    let be1 = b.a.offset();
+    let re1 = b.a.movi_2d(vr(0), 1u64);
+    b.check(false, be1, re1);
+    let be2 = b.a.offset();
+    let re2 = b.a.movi_2d(vr(0), 0x0100_0000_0000_0000u64);
+    b.check(false, be2, re2);
+    let vals: [f64; 9] = [1.0, -0.5, 31.0, 0.125, 2.0, -31.0, 0.0, 0.1, 32.0];
+    for ai in 0..7usize {
+        let arr = enc.ARR_ALL[ai];
+        let is_fp = (lane_bit(arr) & FP) != 0;
+        for vi in 0..9usize {
+            let (d, _, _) = b.regs();
+            let bf = b.a.offset();
+            let rf = b.a.fmov_vec(arr, vr(d), vals[vi]);
+            b.check(is_fp && vi < 6, bf, rf);
+        }
+    }
+    debug.assert(b.ok_n == 193 && b.err_n == 508, "immediates counts");
+}
+
+test fn permutes_and_tables() {
+    let mut b = Batch.new();
+    for oi in 0..6usize {
+        let op = enc.PERM_ALL[oi];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let (d, n, m) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vperm(op, arr, vr(d), vr(n), vr(m));
+            b.check(true, before, r);
+        }
+    }
+    for ai in 0..7usize {
+        let arr = enc.ARR_ALL[ai];
+        let len = arr.lanes();
+        let is_b = match arr {
+            enc.Arr.B8 | enc.Arr.B16 => true,
+            _ => false,
+        };
+        let idxs = [0u32, 1u32, len / 2, len - 1, len, 15u32, 16u32];
+        for k in 0..7usize {
+            let idx = idxs[k];
+            let (d, n, m) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.vext(arr, vr(d), vr(n), vr(m), idx);
+            b.check(is_b && idx < len, before, r);
+        }
+    }
+    for ti in 0..2usize {
+        let op = enc.TBL_ALL[ti];
+        for ai in 0..7usize {
+            let arr = enc.ARR_ALL[ai];
+            let is_b = match arr {
+                enc.Arr.B8 | enc.Arr.B16 => true,
+                _ => false,
+            };
+            for n_regs in 0u8..=5u8 {
+                let (d, n, m) = b.regs();
+                let before = b.a.offset();
+                let r = b.a.vtbl(op, arr, vr(d), vr(n), n_regs, vr(m));
+                b.check(is_b && n_regs >= 1 && n_regs <= 4, before, r);
+            }
+        }
+    }
+    debug.assert(b.ok_n == 67 && b.err_n == 108, "permutes and tables counts");
+}
+
+test fn structure_loads_and_stores() {
+    let addrs = [
+        enc.VecAddr.Base(xreg(1)),
+        enc.VecAddr.Base(asm.SP),
+        enc.VecAddr.PostImm(xreg(2)),
+        enc.VecAddr.PostImm(asm.SP),
+        enc.VecAddr.PostReg.{ base: xreg(3), index: xreg(30) },
+    ];
+    let mut b = Batch.new();
+    for ai in 0..7usize {
+        let arr = enc.ARR_ALL[ai];
+        for n_regs in 0u8..=5u8 {
+            let valid = n_regs >= 1 && n_regs <= 4;
+            for ki in 0..5usize {
+                let addr = addrs[ki];
+                let (d1, _, _) = b.regs();
+                let b1 = b.a.offset();
+                let r1 = b.a.ld1(arr, vr(d1), n_regs, addr);
+                b.check(valid, b1, r1);
+                let (d2, _, _) = b.regs();
+                let b2 = b.a.offset();
+                let r2 = b.a.st1(arr, vr(d2), n_regs, addr);
+                b.check(valid, b2, r2);
+            }
+        }
+        for ki in 0..5usize {
+            let (d, _, _) = b.regs();
+            let before = b.a.offset();
+            let r = b.a.ld1r(arr, vr(d), addrs[ki]);
+            b.check(true, before, r);
+        }
+        let b_e1 = b.a.offset();
+        let r_e1 = b.a.ld1(arr, vr(0), 1, enc.VecAddr.Base(asm.ZR));
+        b.check(false, b_e1, r_e1);
+        let b_e2 = b.a.offset();
+        let r_e2 = b.a.st1(arr, vr(0), 1, enc.VecAddr.PostReg.{ base: xreg(1), index: asm.SP });
+        b.check(false, b_e2, r_e2);
+        let b_e3 = b.a.offset();
+        let r_e3 = b.a.ld1r(arr, vr(0), enc.VecAddr.PostReg.{ base: xreg(1), index: asm.ZR });
+        b.check(false, b_e3, r_e3);
+    }
+    debug.assert(b.ok_n == 315 && b.err_n == 161, "structure loads and stores counts");
+}
+
+test fn non_temporal_pairs() {
+    let units = [4i64, 8i64, 16i64];
+    let mut b = Batch.new();
+    for vi in 0..3usize {
+        let vs = inst.VECSIZE_ALL[vi];
+        let unit = units[vi];
+        let offs = [0i64, unit, 63 * unit, -64 * unit, 64 * unit, -65 * unit, unit + 1];
+        for oi in 0..7usize {
+            let off = offs[oi];
+            let valid = (off % unit) == 0 && off >= -64 * unit && off <= 63 * unit;
+            let (d1, n1, _) = b.regs();
+            let b1 = b.a.offset();
+            let r1 = b.a.ldnp_fp(vs, vr(d1), vr(n1), xreg(1), off);
+            b.check(valid, b1, r1);
+            let (d2, n2, _) = b.regs();
+            let b2 = b.a.offset();
+            let r2 = b.a.stnp_fp(vs, vr(d2), vr(n2), asm.SP, off);
+            b.check(valid, b2, r2);
+        }
+        let b_zr = b.a.offset();
+        let r_zr = b.a.ldnp_fp(vs, vr(0), vr(1), asm.ZR, 0);
+        b.check(false, b_zr, r_zr);
+        let b_same_ld = b.a.offset();
+        let r_same_ld = b.a.ldnp_fp(vs, vr(2), vr(2), xreg(1), 0);
+        b.check(false, b_same_ld, r_same_ld);
+        let b_same_st = b.a.offset();
+        let r_same_st = b.a.stnp_fp(vs, vr(2), vr(2), xreg(1), 0);
+        b.check(true, b_same_st, r_same_st);
+    }
+    debug.assert(b.ok_n == 27 && b.err_n == 24, "non-temporal pair counts");
+}
+
+test fn prefetch() {
+    let mut b = Batch.new();
+    for ki in 0..3usize {
+        for li in 0..3usize {
+            for si in 0..2usize {
+                let op = enc.Prefetch.{ kind: enc.PREFKIND_ALL[ki], level: enc.PREFLEVEL_ALL[li], stream: si == 1 };
+                let before = b.a.offset();
+                let r = b.a.prfm(op, inst.Addr.Off(xreg(1), 0));
+                b.check(true, before, r);
+            }
+        }
+    }
+    let op = enc.Prefetch.{ kind: enc.PrefKind.Pld, level: enc.PrefLevel.L1, stream: false };
+    let ps = enc.Prefetch.{ kind: enc.PrefKind.Pst, level: enc.PrefLevel.L3, stream: true };
+    let offs = [8i64, 32760i64, 3i64, -256i64, 255i64];
+    let want_offs = [0xf980_0420u32, 0xf9bf_fc20u32, 0xf880_3020u32, 0xf890_0020u32, 0xf88f_f020u32];
+    for oi in 0..5usize {
+        let before = b.a.offset();
+        let r = b.a.prfm(op, inst.Addr.Off(xreg(1), offs[oi]));
+        b.check_word(true, before, r, want_offs[oi]);
+    }
+    let b_sp = b.a.offset();
+    let r_sp = b.a.prfm(ps, inst.Addr.Off(asm.SP, 16));
+    b.check_word(true, b_sp, r_sp, 0xf980_0bf5u32);
+    let be1 = b.a.offset();
+    let re1 = b.a.prfm(op, inst.Addr.Off(xreg(1), 32768));
+    b.check(false, be1, re1);
+    let be2 = b.a.offset();
+    let re2 = b.a.prfm(op, inst.Addr.Off(xreg(1), -257));
+    b.check(false, be2, re2);
+    let be3 = b.a.offset();
+    let re3 = b.a.prfm(op, inst.Addr.Pre(xreg(1), 8));
+    b.check(false, be3, re3);
+    let be4 = b.a.offset();
+    let re4 = b.a.prfm(op, inst.Addr.Post(xreg(1), 8));
+    b.check(false, be4, re4);
+    let be5 = b.a.offset();
+    let re5 = b.a.prfm(op, inst.Addr.Off(asm.ZR, 0));
+    b.check(false, be5, re5);
+    let be6 = b.a.offset();
+    let re6 = b.a.prfm(op, inst.Addr.Idx.{ base: xreg(1), index: asm.SP, ext: inst.IdxExt.Lsl, scaled: false });
+    b.check(false, be6, re6);
+    let bi1 = b.a.offset();
+    let ri1 = b.a.prfm(op, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Lsl, scaled: false });
+    b.check_word(true, bi1, ri1, 0xf8a2_6820u32);
+    let bi2 = b.a.offset();
+    let ri2 = b.a.prfm(op, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Lsl, scaled: true });
+    b.check_word(true, bi2, ri2, 0xf8a2_7820u32);
+    let bi3 = b.a.offset();
+    let ri3 = b.a.prfm(ps, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Uxtw, scaled: false });
+    b.check_word(true, bi3, ri3, 0xf8a2_4835u32);
+    let bi4 = b.a.offset();
+    let ri4 = b.a.prfm(ps, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Sxtw, scaled: true });
+    b.check_word(true, bi4, ri4, 0xf8a2_d835u32);
+    let bi5 = b.a.offset();
+    let ri5 = b.a.prfm(op, inst.Addr.Idx.{ base: xreg(1), index: xreg(2), ext: inst.IdxExt.Sxtx, scaled: false });
+    b.check_word(true, bi5, ri5, 0xf8a2_e820u32);
+    debug.assert(b.ok_n == 29 && b.err_n == 6, "prefetch counts");
+}
+
+test fn rejected_forms_write_nothing() {
+    let mut a = asm.Asm.new();
+    let v0 = vr(0);
+    let v1 = vr(1);
+    let v2 = vr(2);
+    let x1 = xreg(1);
+
+    debug.assert(enc_err_is(a.vbin(enc.VBin.Mul, enc.Arr.D2, v0, v1, v2), "invalid operands: integer vector op does not exist for this arrangement"), "vbin mul 2d");
+    debug.assert(enc_err_is(a.vlogic(enc.VLogic.And, enc.Arr.S4, v0, v1, v2), "invalid operands: bitwise vector op needs 8b or 16b"), "vlogic 4s");
+    debug.assert(enc_err_is(a.vmov(enc.Arr.H8, v0, v1), "invalid operands: bitwise vector op needs 8b or 16b"), "vmov 8h");
+    debug.assert(enc_err_is(a.vfp_bin(enc.VFpBin.Add, enc.Arr.B16, v0, v1, v2), "invalid operands: floating-point op needs 2s, 4s or 2d"), "vfp_bin 16b");
+    debug.assert(enc_err_is(a.vext(enc.Arr.H4, v0, v1, v2, 0), "invalid operands: ext needs 8b or 16b"), "vext 4h");
+    debug.assert(enc_err_is(a.vext(enc.Arr.B8, v0, v1, v2, 8), "immediate 8 not encodable in 4 bits"), "vext range");
+    debug.assert(enc_err_is(a.vtbl(enc.Tbl.Tbl, enc.Arr.S4, v0, v1, 1, v2), "invalid operands: tbl/tbx need 8b or 16b"), "vtbl 4s");
+    debug.assert(enc_err_is(a.vtbl(enc.Tbl.Tbx, enc.Arr.B16, v0, v1, 5, v2), "immediate 5 not encodable in 2 bits"), "vtbl n");
+    debug.assert(enc_err_is(a.vint_un(enc.VIntUn.Clz, enc.Arr.D2, v0, v1), "invalid operands: integer vector op does not exist for this arrangement"), "clz 2d");
+    debug.assert(enc_err_is(a.vaddlp(enc.Sign.Signed, enc.Arr.D2, v0, v1), "invalid operands: pairwise long add needs 8-, 16- or 32-bit source lanes"), "vaddlp 2d");
+    debug.assert(enc_err_is(a.vrev(enc.Rev.R32, enc.Arr.S4, v0, v1), "invalid operands: rev container is not wider than the lanes"), "vrev32 4s");
+    debug.assert(enc_err_is(a.vfp_un(enc.VFpUn.Sqrt, enc.Arr.H8, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "vfp_un 8h");
+    debug.assert(enc_err_is(a.vfcmp_zero(enc.CmpZ.Eq, enc.Arr.B8, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "vfcmp_zero 8b");
+    debug.assert(enc_err_is(a.scvtf_v(enc.Arr.H8, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "scvtf_v 8h");
+    debug.assert(enc_err_is(a.ucvtf_v(enc.Arr.B16, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "ucvtf_v 16b");
+    debug.assert(enc_err_is(a.fcvt_v(inst.FcvtRound.Zs, enc.Arr.H4, v0, v1), "invalid operands: floating-point op needs 2s, 4s or 2d"), "fcvt_v 4h");
+    debug.assert(enc_err_is(a.fcvtl(enc.Arr.D2, v0, v1), "invalid operands: fcvtl/fcvtn narrow side is 4h, 8h, 2s or 4s"), "fcvtl 2d");
+    debug.assert(enc_err_is(a.fcvtn(enc.Arr.B16, v0, v1), "invalid operands: fcvtl/fcvtn narrow side is 4h, 8h, 2s or 4s"), "fcvtn 16b");
+    debug.assert(enc_err_is(a.vwiden(enc.Sign.Signed, enc.Arr.D2, v0, v1), "invalid operands: widening needs 8-, 16- or 32-bit source lanes"), "vwiden 2d");
+    debug.assert(enc_err_is(a.sxtl(enc.Arr.D2, v0, v1), "invalid operands: widening needs 8-, 16- or 32-bit source lanes"), "sxtl 2d");
+    debug.assert(enc_err_is(a.uxtl(enc.Arr.D2, v0, v1), "invalid operands: widening needs 8-, 16- or 32-bit source lanes"), "uxtl 2d");
+    debug.assert(enc_err_is(a.vshll(enc.Sign.Unsigned, enc.Arr.B8, v0, v1, 8), "immediate 8 not encodable in 3 bits"), "vshll shift");
+    debug.assert(enc_err_is(a.vnarrow(enc.Narrow.Xtn, enc.Arr.D2, v0, v1), "invalid operands: narrowing needs 8-, 16- or 32-bit destination lanes"), "vnarrow 2d");
+    debug.assert(enc_err_is(a.vshrn(false, enc.Arr.B16, v0, v1, 0), "immediate 0 not encodable in 4 bits"), "vshrn shift");
+    debug.assert(enc_err_is(a.addhn(enc.Arr.D2, v0, v1, v2), "invalid operands: narrowing needs 8-, 16- or 32-bit destination lanes"), "addhn 2d");
+    debug.assert(enc_err_is(a.vmull(enc.Sign.Signed, enc.Arr.D2, v0, v1, v2), "invalid operands: widening multiply needs 8-, 16- or 32-bit source lanes"), "vmull 2d");
+    debug.assert(enc_err_is(a.vacross(enc.Across.Addv, enc.Arr.S2, v0, v1), "invalid operands: reduction needs 8b, 16b, 4h, 8h or 4s"), "vacross int 2s");
+    debug.assert(enc_err_is(a.vacross(enc.Across.Fmaxv, enc.Arr.S2, v0, v1), "invalid operands: floating-point reduction needs 4s"), "vacross fp 2s");
+    debug.assert(enc_err_is(a.vshift(enc.VShift.Shl, enc.Arr.B16, v0, v1, 8), "immediate 8 not encodable in 6 bits"), "vshift left");
+    debug.assert(enc_err_is(a.vshift(enc.VShift.Ushr, enc.Arr.B16, v0, v1, 0), "immediate 0 not encodable in 7 bits"), "vshift right");
+    debug.assert(enc_err_is(a.dup_gpr(enc.Arr.S4, v0, asm.SP), "invalid operands: sp is not allowed here (register 31 is xzr)"), "dup_gpr sp");
+    debug.assert(enc_err_is(a.dup_elem(enc.Arr.D2, v0, v1, 2), "immediate 2 not encodable in 4 bits"), "dup_elem idx");
+    debug.assert(enc_err_is(a.dup_scalar(enc.Lane.S, v0, v1, 4), "immediate 4 not encodable in 4 bits"), "dup_scalar idx");
+    debug.assert(enc_err_is(a.ins_gpr(enc.Lane.B, v0, 0, asm.SP), "invalid operands: sp is not allowed here (register 31 is xzr)"), "ins_gpr sp");
+    debug.assert(enc_err_is(a.ins_elem(enc.Lane.H, v0, 0, v1, 8), "immediate 8 not encodable in 4 bits"), "ins_elem src_idx");
+    debug.assert(enc_err_is(a.umov(enc.Lane.D, asm.SP, v0, 0), "invalid operands: sp is not allowed here (register 31 is xzr)"), "umov sp");
+    debug.assert(enc_err_is(a.smov(enc.Lane.S, asm.Width.W, x1, v0, 0), "invalid operands: smov must widen"), "smov s->w");
+    debug.assert(enc_err_is(a.mvni(enc.Arr.B16, v0, 1, enc.ImmShift.Lsl(0)), "invalid operands: no movi/mvni form for this arrangement and shift"), "mvni 16b");
+    debug.assert(enc_err_is(a.movi_2d(v0, 1u64), "invalid operands: movi 2d bytes must be 0x00 or 0xff"), "movi_2d byte");
+    debug.assert(enc_err_is(a.fmov_vec(enc.Arr.S4, v0, 0.1), "immediate 0 not encodable in 8 bits"), "fmov_vec unencodable");
+    debug.assert(enc_err_is(a.ld1(enc.Arr.B16, v0, 0, enc.VecAddr.Base(x1)), "immediate 0 not encodable in 2 bits"), "ld1 n=0");
+    debug.assert(enc_err_is(a.st1(enc.Arr.B16, v0, 1, enc.VecAddr.PostReg.{ base: x1, index: asm.SP }), "invalid operands: needs x0..x30"), "st1 sp index");
+    debug.assert(enc_err_is(a.ld1r(enc.Arr.B16, v0, enc.VecAddr.Base(asm.ZR)), "invalid operands: xzr is not allowed here (register 31 is sp)"), "ld1r zr base");
+    debug.assert(enc_err_is(a.ldnp_fp(inst.VecSize.Q, v0, v1, x1, 8), "immediate 8 not encodable in 7 bits"), "ldnp_fp align");
+    debug.assert(enc_err_is(a.ldnp_fp(inst.VecSize.Q, v0, v0, x1, 0), "invalid operands: ldp with the same register twice"), "ldnp_fp same reg");
+    debug.assert(enc_err_is(a.stnp_fp(inst.VecSize.S, v0, v1, asm.ZR, 0), "invalid operands: xzr is not allowed here (register 31 is sp)"), "stnp_fp zr base");
+    debug.assert(enc_err_is(a.prfm(enc.Prefetch.{ kind: enc.PrefKind.Pld, level: enc.PrefLevel.L1, stream: false }, inst.Addr.Pre(x1, 8)), "invalid operands: prfm has no writeback form"), "prfm pre");
+    debug.assert(enc_err_is(a.prfm(enc.Prefetch.{ kind: enc.PrefKind.Pld, level: enc.PrefLevel.L1, stream: false }, inst.Addr.Off(x1, 32768)), "immediate 32768 not encodable in 12 bits"), "prfm off");
+    debug.assert(a.offset() == 0 && a.relocs().len() == 0 && a.features() == 0, "rejected encodings emit zero bytes, relocs, and features");
+}

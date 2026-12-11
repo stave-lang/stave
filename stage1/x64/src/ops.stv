@@ -14,6 +14,7 @@ import inst;
 import lay;
 import vex_ops;
 import be.layout;
+import be.opfam as be_opfam;
 import ir.arith;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
@@ -55,14 +56,6 @@ fn const_elem(k: Option<arith.I128>, len: u64) -> Option<u64> {
         }
         Option.None => { return Option.None; }
     }
-}
-
-fn mirror(op: u16) -> u16 {
-    if op == tk.IR_T_KW_LT { return tk.IR_T_KW_GT; }
-    if op == tk.IR_T_KW_LE { return tk.IR_T_KW_GE; }
-    if op == tk.IR_T_KW_GT { return tk.IR_T_KW_LT; }
-    if op == tk.IR_T_KW_GE { return tk.IR_T_KW_LE; }
-    return op;
 }
 
 fn bin_alu(op: u16) -> Result<inst.AluOp, cg.Fault> {
@@ -837,7 +830,7 @@ impl cg.Cg {
         if a.kind == model.O_CONST && b.kind != model.O_CONST {
             lhs = b;
             rhs = a;
-            cop = mirror(op);
+            cop = be_opfam.mirror_cmp(op);
         }
         let ar = self.read_g(lhs)?;
         let bo = self.read_gi(rhs)?;
