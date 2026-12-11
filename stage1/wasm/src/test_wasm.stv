@@ -6,6 +6,7 @@ import abi;
 import isel;
 import leb;
 import module;
+import simd;
 import ir.bytes;
 import ir.load;
 import ir.read;
@@ -43,17 +44,21 @@ fn ir_bytes(lines: &[&str]) -> vec.Vec<u8> {
     return o;
 }
 
-fn emit_ir(lines: &[&str], verify_ir: bool) -> vec.Vec<u8> {
+fn emit_ir_target(lines: &[&str], verify_ir: bool, target: u32) -> vec.Vec<u8> {
     let src = ir_bytes(lines);
     let mut ld = if verify_ir then load.load(src.as_slice()) else read.read(src.as_slice());
     debug.assert(ld.ok(), "test IR loads");
-    ld.m.target = 7;
+    ld.m.target = target;
     let mut out = vec.Vec::<u8>.new();
     match module.emit(&ld.m, &mut out) {
         Result.Ok(()) => {}
         Result.Err(_) => { debug.assert(false, "wasm module emit succeeds"); }
     }
     return out;
+}
+
+fn emit_ir(lines: &[&str], verify_ir: bool) -> vec.Vec<u8> {
+    return emit_ir_target(lines, verify_ir, 7);
 }
 
 // Parses section headers and returns `(section_ids, section_offsets, section_lens)`.
@@ -332,4 +337,88 @@ test fn data_segment_relocs_imports_and_intrinsics() {
     debug.assert(has_bytes(code_slice, &[isel.OP_MEM_SIZE, 0x00]), "wasm_memory_size lowered");
     debug.assert(has_bytes(code_slice, &[isel.OP_MEM_GROW, 0x00]), "wasm_memory_grow lowered");
     debug.assert(has_bytes(code_slice, &[isel.OP_PREFIX_FC, 10, 0x00, 0x00]), "copy_bytes lowered to memory.copy");
+}
+
+test fn simd128_v128_encoding_and_plain_fallback() {
+    let lines: [&str; 30] = [
+        "type t0 int u 8",
+        "type t1 float 32",
+        "type t2 vec t0 16",
+        "type t3 vec t1 4",
+        "type t4 mask 8 16",
+        "type t5 int u 16",
+        "type t6 ptr mut t0",
+        "type t7 int u size",
+        "fn @0 app.vhelper(t2, t2) -> t2 {",
+        "b0(%0: t2, %1: t2):",
+        "  %2 = vec.add.wrap t2 %0 %1",
+        "  %3 = vec.and t2 %2 %0",
+        "  %4 = vec.eq t4 %3 %1",
+        "  %5 = mask.select t2 %4 %2 %3",
+        "  ret %5",
+        "}",
+        "fn @1 app.simd_test(t6, t1) -> t5 symbol \"simd_test\" {",
+        "b0(%0: t6, %1: t1):",
+        "  %2 = vec.load t2 %0 0",
+        "  %3 = vec.splat t2 3",
+        "  %4 = call t2 @0 %2 %3",
+        "  %5 = vec.lookup t2 %4 %3",
+        "  vec.store () %0 0 %5",
+        "  %6 = vec.eq t4 %4 %5",
+        "  %7 = vec.splat t3 %1",
+        "  %8 = vec.mul t3 %7 %7",
+        "  %9 = mask.to_bits t5 %6",
+        "  %10 = vec.reduce_add_ordered t1 %8 %1",
+        "  ret %9",
+        "}",
+    ];
+    let w_simd = emit_ir_target(&lines, false, 8);
+    let (ids1, offs1, lens1) = parse_sections(w_simd.as_slice());
+    assert_valid_section_order(ids1.as_slice());
+    let (has_ty1, ty_off1, ty_len1) = find_section(ids1.as_slice(), offs1.as_slice(), lens1.as_slice(), leb.SEC_TYPE);
+    let (has_cd1, cd_off1, cd_len1) = find_section(ids1.as_slice(), offs1.as_slice(), lens1.as_slice(), leb.SEC_CODE);
+    debug.assert(has_ty1 && has_cd1, "simd128 module has type and code sections");
+    debug.assert(has_bytes(&w_simd.as_slice()[ty_off1..ty_off1 + ty_len1], &[abi.VT_V128]), "simd128 uses v128 signature type");
+    let cd1 = &w_simd.as_slice()[cd_off1..cd_off1 + cd_len1];
+    debug.assert(has_bytes(cd1, &[isel.OP_PREFIX_FD, simd.FD_I8X16_ADD as% u8]), "i8x16.add emitted");
+    debug.assert(has_bytes(cd1, &[isel.OP_PREFIX_FD, simd.FD_V128_AND as% u8]), "v128.and emitted");
+    debug.assert(has_bytes(cd1, &[isel.OP_PREFIX_FD, simd.FD_I8X16_EQ as% u8]), "i8x16.eq emitted");
+    debug.assert(has_bytes(cd1, &[isel.OP_PREFIX_FD, simd.FD_V128_BITSELECT as% u8]), "v128.bitselect emitted");
+    debug.assert(has_bytes(cd1, &[isel.OP_PREFIX_FD, simd.FD_I8X16_BITMASK as% u8]), "i8x16.bitmask emitted");
+    debug.assert(has_bytes(cd1, &[isel.OP_PREFIX_FD, simd.FD_I8X16_SWIZZLE as% u8]), "i8x16.swizzle emitted");
+
+    let w_plain = emit_ir_target(&lines, false, 7);
+    let (ids0, offs0, lens0) = parse_sections(w_plain.as_slice());
+    assert_valid_section_order(ids0.as_slice());
+    let (has_cd0, cd_off0, cd_len0) = find_section(ids0.as_slice(), offs0.as_slice(), lens0.as_slice(), leb.SEC_CODE);
+    debug.assert(has_cd0, "plain wasm32 has code section");
+    let cd0 = &w_plain.as_slice()[cd_off0..cd_off0 + cd_len0];
+    debug.assert(!has_bytes(cd0, &[isel.OP_PREFIX_FD]), "plain wasm32 emits zero 0xFD instructions");
+}
+
+test fn sub128_and_super128_vec_and_mask_lowering() {
+    let lines: [&str; 17] = [
+        "type t0 int u 8",
+        "type t1 vec t0 4",
+        "type t2 vec t0 32",
+        "type t3 mask 8 4",
+        "type t4 mask 8 32",
+        "fn @0 app.mixed() -> t0 symbol \"mixed\" {",
+        "b0():",
+        "  %0 = vec.splat t1 5",
+        "  %1 = vec.add.wrap t1 %0 %0",
+        "  %2 = vec.eq t3 %1 %0",
+        "  %3 = mask.to_bits t0 %2",
+        "  %4 = vec.splat t2 2",
+        "  %5 = vec.add.sat t2 %4 %4",
+        "  %6 = vec.reduce_add_wrap t0 %5",
+        "  %7 = add.wrap t0 %3 %6",
+        "  ret %7",
+        "}",
+    ];
+    for target in [7u32, 8u32] {
+        let wasm = emit_ir_target(&lines, true, target);
+        let (ids, _, _) = parse_sections(wasm.as_slice());
+        assert_valid_section_order(ids.as_slice());
+    }
 }

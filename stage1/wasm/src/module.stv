@@ -10,6 +10,7 @@ import abi;
 import cfg;
 import isel;
 import leb;
+import simd;
 import be.layout;
 import be.link;
 import ir.bytes;
@@ -170,6 +171,8 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
     let mut any_call_indirect = false;
     let mut need_fmod32 = false;
     let mut need_fmod64 = false;
+    let mut need_fma32 = false;
+    let mut need_fma64 = false;
 
     let mut qhead: usize = 0;
     while qhead < queue.len() {
@@ -197,6 +200,12 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
                     let ty = m.ins_ty.as_slice()[i];
                     if ty != NONE && m.types.tag_of(ty) == types.TK_FLOAT {
                         if m.types.a_of(ty) == vtypes.F32 { need_fmod32 = true; } else { need_fmod64 = true; }
+                    }
+                } else if op == tk.IR_T_VEC_DOT_FMA {
+                    let ty = m.ins_ty.as_slice()[i];
+                    if ty != NONE && m.types.tag_of(ty) == types.TK_VECTOR {
+                        let lane = m.types.a_of(ty);
+                        if lane != NONE && m.types.a_of(lane) == vtypes.F32 { need_fma32 = true; } else { need_fma64 = true; }
                     }
                 } else if op == tk.IR_T_CALL_DOT_IND && on > 0 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                     any_call_indirect = true;
@@ -428,11 +437,15 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
         }
     }
 
-    // 5. Optional float remainder helpers.
+    // 5. Optional float remainder and FMA helpers.
     let mut fmod32_func = NONE;
     let mut fmod64_func = NONE;
     let mut fmod32_sig = NONE;
     let mut fmod64_sig = NONE;
+    let mut fma32_func = NONE;
+    let mut fma64_func = NONE;
+    let mut fma32_sig = NONE;
+    let mut fma64_sig = NONE;
     if need_fmod32 {
         fmod32_func = next_func_idx;
         next_func_idx = next_func_idx + 1;
@@ -442,6 +455,16 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
         fmod64_func = next_func_idx;
         next_func_idx = next_func_idx + 1;
         fmod64_sig = sigs.intern(&[abi.VT_F64, abi.VT_F64], &[abi.VT_F64]);
+    }
+    if need_fma32 {
+        fma32_func = next_func_idx;
+        next_func_idx = next_func_idx + 1;
+        fma32_sig = sigs.intern(&[abi.VT_F32, abi.VT_F32, abi.VT_F32], &[abi.VT_F32]);
+    }
+    if need_fma64 {
+        fma64_func = next_func_idx;
+        next_func_idx = next_func_idx + 1;
+        fma64_sig = sigs.intern(&[abi.VT_F64, abi.VT_F64, abi.VT_F64], &[abi.VT_F64]);
     }
 
     // 6. Optional `_start` entrypoint when `main` or `runtime.start.entry_wasm` exists.
@@ -500,6 +523,8 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
         cpu_init_func: cpu_init_wasm,
         fmod32_func: fmod32_func,
         fmod64_func: fmod64_func,
+        fma32_func: fma32_func,
+        fma64_func: fma64_func,
         stack_guard: opts.stack_guard,
     };
 
@@ -547,6 +572,18 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
         final_def_sigs.push(fmod64_sig);
         body_buf.clear();
         emit_fmod_body(true, &mut body_buf);
+        bodies.push_row(body_buf.as_slice());
+    }
+    if need_fma32 {
+        final_def_sigs.push(fma32_sig);
+        body_buf.clear();
+        simd.emit_fma_body(false, &mut body_buf);
+        bodies.push_row(body_buf.as_slice());
+    }
+    if need_fma64 {
+        final_def_sigs.push(fma64_sig);
+        body_buf.clear();
+        simd.emit_fma_body(true, &mut body_buf);
         bodies.push_row(body_buf.as_slice());
     }
 

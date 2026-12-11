@@ -2,6 +2,8 @@
 // external C pointers), signature mapping, and Type section deduplication.
 import leb;
 import be.layout;
+import ir.bytes;
+import ir.features;
 import ir.model;
 import ir.types;
 import ir.vtypes;
@@ -26,6 +28,13 @@ pub const RK_F64: u8 = 4;
 pub const RK_FAT: u8 = 5;
 pub const RK_MEM: u8 = 6;
 pub const RK_BAD: u8 = 7;
+pub const RK_V128: u8 = 8;
+
+pub fn has_v128(m: &model.Module) -> bool {
+    if m.target == 8 { return true; }
+    if (m.target as usize) >= (bytes.N_TARGETS as usize) { return false; }
+    return (features.baseline(m.target) & (1u64 << 24)) != 0;
+}
 
 // Maximum aggregate size supported by value on the shadow stack.
 pub const MAX_VALUE_SIZE: u64 = 0x1000_0000;
@@ -82,6 +91,9 @@ pub fn repr_of(m: &model.Module, l: &layout.Layouts, t: u32) -> ValRepr {
     }
     let sz = l.size(t);
     let al = l.alignment(t);
+    if has_v128(m) && (tag == types.TK_VECTOR || tag == types.TK_MASK) && sz == 16 {
+        return ValRepr.{ kind: RK_V128, vt: VT_V128, size: 16, al: 16 };
+    }
     if sz == 0 {
         return ValRepr.{ kind: RK_ZERO, vt: VT_VOID, size: 0, al: 1 };
     }
