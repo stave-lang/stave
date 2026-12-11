@@ -27,6 +27,7 @@ pub const C_BUILTIN_DEP: u8 = 11;
 pub const C_BUILTIN_NAME: u8 = 12;
 pub const C_UNREADABLE: u8 = 13;
 pub const C_STACK: u8 = 14;
+pub const C_WASM_VAL: u8 = 15;
 
 // The registry's name of a case ("" for the base shape). A number that is no case has no name
 // the registry knows, so its row is an internal error, not a diagnostic.
@@ -46,6 +47,7 @@ pub fn case_name(c: u8) -> &str {
     if c == C_BUILTIN_NAME { return "builtin-name"; }
     if c == C_UNREADABLE { return "unreadable"; }
     if c == C_STACK { return "stack"; }
+    if c == C_WASM_VAL { return ""; }
     return "no such case";
 }
 
@@ -219,6 +221,61 @@ fn run_stack(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
     }
 }
 
+fn expect_wasm_int(d: &manifest.Doc, c: &Ctx, out: &mut Issues, e: usize) -> Option<i64> {
+    if d.e_kind.as_slice()[e] == manifest.V_OTHER {
+        let (lo, hi) = d.value_span(e);
+        if (lo as usize) < (hi as usize) && (hi as usize) <= c.src.len() {
+            match manifest.parse_i64(&c.src[(lo as usize)..(hi as usize)]) {
+                Option.Some(v) => { return Option.Some(v); }
+                Option.None => {}
+            }
+        }
+    }
+    wrong_type(d, c, out, e, "integer");
+    return Option.None;
+}
+
+// Validates `[wasm]` entries: optional `initial_pages` and `max_pages` positive integers in
+// `1..=65536` with `initial_pages <= max_pages`.
+fn wasm_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
+    let es = d.entries(t);
+    let mut init_val: Option<i64> = Option.None;
+    let mut max_val: Option<i64> = Option.None;
+    let mut max_entry: usize = 0;
+    for i in 0..es.len() {
+        let e = es.as_slice()[i];
+        let key = d.e_key.get_ref(e).as_slice();
+        if text.eq_str(key, "initial_pages") || text.eq_str(key, "max_pages") {
+            let is_init = text.eq_str(key, "initial_pages");
+            match expect_wasm_int(d, c, out, e) {
+                Option.Some(v) => {
+                    if v < 1 || v > 65536 {
+                        let (lo, hi) = d.value_span(e);
+                        out.add(c.man, 1203, C_WASM_VAL, lo, hi, key, mem.str_bytes(""));
+                    } else if is_init {
+                        init_val = Option.Some(v);
+                    } else {
+                        max_val = Option.Some(v);
+                        max_entry = e;
+                    }
+                }
+                Option.None => {}
+            }
+        } else {
+            unknown(d, c, out, e);
+        }
+    }
+    match (init_val, max_val) {
+        (Option.Some(iv), Option.Some(mv)) => {
+            if iv > mv {
+                let (lo, hi) = d.value_span(max_entry);
+                out.add(c.man, 1203, C_WASM_VAL, lo, hi, mem.str_bytes("max_pages"), mem.str_bytes(""));
+            }
+        }
+        _ => {}
+    }
+}
+
 // One plain path component: not empty, `.`, or `..`, no `/`, `\`, or NUL, no leading `-`.
 fn valid_name(n: &[u8]) -> bool {
     if n.len() == 0 || text.eq_str(n, ".") || text.eq_str(n, "..") || n[0] == 45 { return false; }
@@ -275,6 +332,11 @@ fn root(d: &manifest.Doc, c: &Ctx, out: &mut Issues) {
         } else if text.eq_str(key, "run") {
             match expect_table(d, c, out, e) {
                 Option.Some(t) => { run_stack(d, c, out, t); }
+                Option.None => {}
+            }
+        } else if text.eq_str(key, "wasm") {
+            match expect_table(d, c, out, e) {
+                Option.Some(t) => { wasm_table(d, c, out, t); }
                 Option.None => {}
             }
         } else if text.eq_str(key, "gpu") || text.eq_str(key, "compiler") {

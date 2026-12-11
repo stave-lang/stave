@@ -513,10 +513,27 @@ pub fn emit_and_link(rm: &model.Module, err: &mut vec.Vec<u8>) -> Result<vec.Vec
 
 // `emit_and_link`, filling `out`.
 pub fn emit_and_link_ex(rm: &model.Module, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
+    return emit_and_link_wasm(rm, Option.None, Option.None, err, out);
+}
+
+// `emit_and_link_ex`, applying optional `[wasm]` memory page bounds and trimming the site table
+// in `--release` builds.
+pub fn emit_and_link_wasm(rm: &model.Module, wasm_init: Option<u32>, wasm_max: Option<u32>, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
     let t_start = time.now_ns();
+    let release = rm.mode == model.MODE_RELEASE;
     if bytes.is_wasm_target(rm.target) {
+        let mut opts = wasm_module.default_opts();
+        match wasm_init {
+            Option.Some(p) => { opts.initial_pages_min = p; }
+            Option.None => {}
+        }
+        match wasm_max {
+            Option.Some(p) => { opts.max_pages = p; }
+            Option.None => {}
+        }
+        opts.emit_site_table = !release;
         let mut wasm_bytes = vec.Vec::<u8>.new();
-        match wasm_module.emit(rm, &mut wasm_bytes) {
+        match wasm_module.emit_with_opts(rm, opts, &mut wasm_bytes) {
             Result.Ok(()) => {
                 out.codegen_ns = time.now_ns() - t_start;
                 return Result.Ok(wasm_bytes);
@@ -527,7 +544,6 @@ pub fn emit_and_link_ex(rm: &model.Module, err: &mut vec.Vec<u8>, out: &mut Emit
             }
         }
     }
-    let release = rm.mode == model.MODE_RELEASE;
     let mut graph: Option<stack.Graph> = Option.None;
     let mut reserve_slots = vec.Vec::<u32>.new();
     if rm.has_stack {

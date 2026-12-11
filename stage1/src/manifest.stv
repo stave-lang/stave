@@ -618,6 +618,56 @@ fn is_int(t: &[u8]) -> bool {
     return seen;
 }
 
+// Parses a TOML integer (`is_int`) into a signed 64-bit integer; returns None for non-integers
+// or malformed inner signs.
+pub fn parse_i64(t: &[u8]) -> Option<i64> {
+    if !is_int(t) { return Option.None; }
+    let neg = t[0] == 45;
+    let signed = neg || t[0] == 43;
+    let body = if signed then &t[1..t.len()] else t;
+    let mut radix: u64 = 10;
+    let mut digits = body;
+    if body.len() >= 2 && body[0] == 48 && (body[1] == 120 || body[1] == 111 || body[1] == 98) {
+        radix = if body[1] == 120 then 16 else if body[1] == 111 then 8 else 2;
+        digits = &body[2..body.len()];
+    }
+    let mut v: u64 = 0;
+    for k in 0..digits.len() {
+        let c = digits[k];
+        if c == 95 { continue; }
+        if c == 43 || c == 45 { return Option.None; }
+        v = v * radix + (digit_value(c) as u64);
+    }
+    if neg { return Option.Some((0u64 -% v) as% i64); }
+    return Option.Some(v as% i64);
+}
+
+fn read_wasm_page(d: &Doc, src: &[u8], wt: u32, key: &str) -> Option<u32> {
+    let e = d.find(wt, mem.str_bytes(key))?;
+    if d.e_kind.as_slice()[e] != V_OTHER { return Option.None; }
+    let (lo, hi) = d.value_span(e);
+    if (lo as usize) >= (hi as usize) || (hi as usize) > src.len() { return Option.None; }
+    let v = parse_i64(&src[(lo as usize)..(hi as usize)])?;
+    if v < 1 || v > 65536 { return Option.None; }
+    return Option.Some(v as% u32);
+}
+
+// Reads optional `[wasm]` `initial_pages` and `max_pages` (`1..=65536`) from `stave.toml` bytes.
+pub fn read_wasm_pages(src: &[u8]) -> (Option<u32>, Option<u32>) {
+    let (doc, _) = read(src);
+    let mut we: usize = 0;
+    match doc.find(0, mem.str_bytes("wasm")) {
+        Option.Some(x) => { we = x; }
+        Option.None => { return (Option.None, Option.None); }
+    }
+    let mut wt: u32 = 0;
+    match doc.sub_table(we) {
+        Option.Some(x) => { wt = x; }
+        Option.None => { return (Option.None, Option.None); }
+    }
+    return (read_wasm_page(&doc, src, wt, "initial_pages"), read_wasm_page(&doc, src, wt, "max_pages"));
+}
+
 // stage0's float rule: `inf` / `nan` after an optional sign, or (without `_`) a decimal starting
 // with a digit and holding `.`, `e`, or `E` that Rust's f64 parser accepts:
 // `D+ ('.' D*)? ([eE] [+-]? D+)?`.

@@ -671,3 +671,14 @@ pub fn root_meta(fl: &FileList, root: &str) -> (bool, bool, string.String, bool,
     let (has_run, run_stack) = manifest_run_stack(fl, single, pkg_name.as_str());
     return (is_lib, single, pkg_name, has_run, run_stack);
 }
+
+// Returns optional `(initial_pages, max_pages)` from `[wasm]` of the root package's manifest.
+pub fn root_wasm_pages(fl: &FileList, single: bool, pkg_name: &str) -> (Option<u32>, Option<u32>) {
+    if single || fl.man_pkg.len() == 0 || fl.man_off.len() < 2 || !text.eq(fl.man_pkg.get_ref(0).as_bytes(), mem.str_bytes(pkg_name)) {
+        return (Option.None, Option.None);
+    }
+    let lo = fl.man_off.as_slice()[0] as usize;
+    let hi = fl.man_off.as_slice()[1] as usize;
+    if hi > fl.man_bytes.len() || lo >= hi { return (Option.None, Option.None); }
+    return manifest.read_wasm_pages(&fl.man_bytes.as_slice()[lo..hi]);
+}
