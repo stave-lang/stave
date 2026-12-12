@@ -1,0 +1,168 @@
+// End-to-end test assembling an AArch64 program (`hi`) via `asm`/`inst`/`stubs` and linking
+// static ELF64 executables through `obj.elf.link` in both release and debug modes.
+import asm;
+import inst;
+import stubs;
+import obj.elf;
+import obj.image;
+import obj.stub;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn rd16(b: &[u8], at: usize) -> u16 {
+    return (b[at] as u16) | ((b[at + 1] as u16) << 8u16);
+}
+
+fn rd32(b: &[u8], at: usize) -> u32 {
+    return (b[at] as u32) | ((b[at + 1] as u32) << 8u32) | ((b[at + 2] as u32) << 16u32) | ((b[at + 3] as u32) << 24u32);
+}
+
+fn rd64(b: &[u8], at: usize) -> u64 {
+    return (rd32(b, at) as u64) | ((rd32(b, at + 4) as u64) << 32u64);
+}
+
+fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.len() == 0 { return true; }
+    if hay.len() < needle.len() { return false; }
+    let lim = hay.len() - needle.len() + 1;
+    for i in 0..lim {
+        if hay[i..i + needle.len()].eq(needle) { return true; }
+    }
+    return false;
+}
+
+fn xr(n: u8) -> asm.Reg {
+    return asm.Reg.xn(n);
+}
+
+fn build_hi_image(opts: image.Options) -> image.Image {
+    let mut img = image.Image.new(image.M_AARCH64, opts);
+    let file = img.add_file(mem.str_bytes("src"), mem.str_bytes("hi.stv"));
+    let entry = img.declare(mem.str_bytes(stub.RUNTIME_ENTRY));
+    let write_msg = img.declare(mem.str_bytes("hi.write_msg"));
+    let msg = stubs.rodata(&mut img, mem.str_bytes("hi.msg"), mem.str_bytes("hi\n"), 1);
+    debug.assert(msg.is_ok(), "hi.msg");
+    let msg_sym = match msg {
+        Result.Ok(s) => s,
+        Result.Err(_) => 0u32,
+    };
+
+    let ten_bytes = [10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let ten = img.declare(mem.str_bytes("hi.ten"));
+    debug.assert(img.define_data(ten, &ten_bytes, 8) == image.DEF_OK, "hi.ten");
+
+    let fp_bytes = [0u8; 8];
+    let fnptr = img.declare(mem.str_bytes("hi.fnptr"));
+    debug.assert(img.define_data(fnptr, &fp_bytes, 8) == image.DEF_OK, "hi.fnptr");
+    debug.assert(img.add_reloc(0, image.R_ABS64, write_msg, 0), "hi.fnptr reloc");
+
+    let argc = img.declare(mem.str_bytes("hi.argc"));
+    debug.assert(img.define_bss(argc, 8, 8) == image.DEF_OK, "hi.argc");
+    debug.assert(stub.add_start(&mut img, entry) == image.DEF_OK, "_start");
+
+    let w64 = asm.Width.X;
+    let sp = asm.SP;
+    let mut a = asm.Asm.new();
+    let trap = a.new_label();
+    a.line(file, 1, 1);
+    debug.assert(a.stp(w64, asm.FP, asm.LR, inst.Addr.Pre(sp, -32)).is_ok(), "stp");
+    debug.assert(a.mov(w64, asm.FP, sp).is_ok(), "mov fp");
+    debug.assert(a.str(inst.MemSize.X, xr(19), inst.Addr.Off(sp, 16)).is_ok(), "save x19");
+    a.line(file, 2, 5);
+    debug.assert(a.ldr(inst.MemSize.X, xr(19), inst.Addr.Off(xr(0), 0)).is_ok(), "load argc");
+    debug.assert(a.addr_of_sym(xr(9), argc, 0).is_ok(), "addr argc");
+    debug.assert(a.str(inst.MemSize.X, xr(19), inst.Addr.Off(xr(9), 0)).is_ok(), "store argc");
+    a.line(file, 3, 5);
+    debug.assert(a.mov_imm(w64, xr(8), 64).is_ok(), "nr_write");
+    debug.assert(a.mov_imm(w64, xr(0), 1).is_ok(), "fd 1");
+    debug.assert(a.addr_of_sym(xr(1), msg_sym, 0).is_ok(), "addr msg");
+    debug.assert(a.mov_imm(w64, xr(2), 3).is_ok(), "len 3");
+    a.svc(0);
+    a.line(file, 4, 5);
+    debug.assert(a.addr_of_sym(xr(0), msg_sym, 0).is_ok(), "arg0 msg");
+    debug.assert(a.mov_imm(w64, xr(1), 3).is_ok(), "arg1 3");
+    a.bl_sym(write_msg);
+    debug.assert(a.adrp_sym(xr(16), fnptr, 0).is_ok(), "adrp fnptr");
+    debug.assert(a.ldr_lo12_sym(inst.MemSize.X, xr(16), xr(16), fnptr, 0).is_ok(), "ldr fnptr");
+    debug.assert(a.addr_of_sym(xr(0), msg_sym, 0).is_ok(), "arg0 msg 2");
+    debug.assert(a.mov_imm(w64, xr(1), 3).is_ok(), "arg1 3 2");
+    debug.assert(a.blr(xr(16)).is_ok(), "blr fnptr");
+    a.line(file, 5, 5);
+    debug.assert(a.adrp_sym(xr(9), argc, 0).is_ok(), "adrp argc");
+    debug.assert(a.ldr_lo12_sym(inst.MemSize.X, xr(0), xr(9), argc, 0).is_ok(), "ldr argc");
+    debug.assert(a.adrp_sym(xr(10), ten, 0).is_ok(), "adrp ten");
+    debug.assert(a.ldr_lo12_sym(inst.MemSize.X, xr(10), xr(10), ten, 0).is_ok(), "ldr ten");
+    debug.assert(a.addsub_reg(inst.AddSub.Adds, w64, xr(0), xr(0), xr(10), inst.Shift.Lsl, 0).is_ok(), "adds");
+    debug.assert(a.b_cond(asm.Cond.Vs, trap).is_ok(), "b.vs");
+    debug.assert(a.mov_imm(w64, xr(8), 94).is_ok(), "nr_exit_group");
+    a.svc(0);
+    debug.assert(a.bind(trap).is_ok(), "bind trap");
+    a.brk(1);
+    let ecode = stubs.finish(a);
+    debug.assert(ecode.is_ok(), "entry finishes");
+    match ecode {
+        Result.Ok(c) => {
+            debug.assert(c.lines.len() == 5, "5 line rows for entry");
+            debug.assert(stubs.define_code(&mut img, entry, &c).is_ok(), "define entry");
+        }
+        Result.Err(_) => {}
+    }
+
+    let mut w = asm.Asm.new();
+    w.line(file, 8, 1);
+    debug.assert(w.mov(w64, xr(2), xr(1)).is_ok(), "mov x2");
+    debug.assert(w.mov(w64, xr(1), xr(0)).is_ok(), "mov x1");
+    debug.assert(w.mov_imm(w64, xr(0), 1).is_ok(), "fd 1");
+    debug.assert(w.mov_imm(w64, xr(8), 64).is_ok(), "nr_write");
+    w.svc(0);
+    w.ret();
+    let wcode = stubs.finish(w);
+    debug.assert(wcode.is_ok(), "write_msg finishes");
+    match wcode {
+        Result.Ok(c) => {
+            debug.assert(c.lines.len() == 1, "1 line row for write_msg");
+            debug.assert(stubs.define_code(&mut img, write_msg, &c).is_ok(), "define write_msg");
+        }
+        Result.Err(_) => {}
+    }
+    return img;
+}
+
+fn check_elf(b: &[u8], expect_debug: bool) {
+    debug.assert(b.len() > 64, "ELF header present");
+    debug.assert(b[0] == 0x7f && b[1] == 69 && b[2] == 76 && b[3] == 70, "ELF magic");
+    debug.assert(b[4] == 2 && b[5] == 1, "ELF64 little-endian");
+    debug.assert(rd16(b, 16) == 2, "ET_EXEC");
+    debug.assert(rd16(b, 18) == 183, "EM_AARCH64");
+    debug.assert(rd64(b, 24) != 0, "nonzero entry point");
+    let phoff = rd64(b, 32) as usize;
+    let phentsize = rd16(b, 54) as usize;
+    let phnum = rd16(b, 56) as usize;
+    debug.assert(phoff == 64 && phentsize == 56 && phnum >= 2, "program headers");
+    let mut loads: u32 = 0;
+    for i in 0..phnum {
+        let ptype = rd32(b, phoff + i * phentsize);
+        if ptype == 1 { loads = loads + 1; }
+        debug.assert(ptype != 2 && ptype != 3, "static executable: no PT_DYNAMIC or PT_INTERP");
+    }
+    debug.assert(loads >= 2, "PT_LOAD segments present");
+    debug.assert(has_bytes(b, mem.str_bytes("hi\n")), "rodata bytes present");
+    if expect_debug {
+        debug.assert(has_bytes(b, mem.str_bytes(".debug_line")), "DWARF line section emitted");
+        debug.assert(has_bytes(b, mem.str_bytes(".debug_info")), "DWARF info section emitted");
+    }
+}
+
+test fn hi_static_elf_links_release_and_debug() {
+    let img_rel = build_hi_image(image.Options.release(image.M_AARCH64));
+    match elf.link(&img_rel) {
+        Result.Ok(bytes) => { check_elf(bytes.as_slice(), false); }
+        Result.Err(_) => { debug.assert(false, "release ELF links"); }
+    }
+    let img_dbg = build_hi_image(image.Options.debug(image.M_AARCH64));
+    match elf.link(&img_dbg) {
+        Result.Ok(bytes) => { check_elf(bytes.as_slice(), true); }
+        Result.Err(_) => { debug.assert(false, "debug ELF links"); }
+    }
+}

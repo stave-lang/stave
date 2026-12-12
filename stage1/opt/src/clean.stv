@@ -213,11 +213,6 @@ fn take(m: &model.Module, f: usize) -> Body {
     return b;
 }
 
-// Whether instruction op `op` is one of the six compares.
-fn is_compare(op: u16) -> bool {
-    return op == term.IR_T_KW_EQ || op == term.IR_T_KW_NE || op == term.IR_T_KW_LT || op == term.IR_T_KW_LE || op == term.IR_T_KW_GT || op == term.IR_T_KW_GE;
-}
-
 fn is_shift(op: u16) -> bool {
     return op == term.IR_T_KW_SHL || op == term.IR_T_KW_SHR || op == term.IR_T_SHL_DOT_WRAP;
 }
@@ -273,7 +268,7 @@ fn evaluate(m: &model.Module, op: u16, ty: u32, a: arith.I128, b: arith.I128, n:
         if n != 1 { return Option.None; }
         return cast_value(m, op, ty, a);
     }
-    if is_compare(op) {
+    if vtypes.is_compare(op) {
         if n != 2 || !vtypes.is_bool(m, ty) { return Option.None; }
         return value_of(arith.IntTy.new(1, false), arith.wide_cmp(op, a, b));
     }

@@ -1,0 +1,614 @@
+// Unit tests for AArch64 scalar instruction selection across arithmetic, floats, compares,
+// fused compare flags, select (scalar, vector, unrolled/looped memory), aggregates, enums, and mem ops.
+import analysis;
+import asm;
+import cg;
+import isel;
+import be.layout;
+import ir.bytes;
+import ir.features;
+import ir.generated.ir_text_terminals as tk;
+import ir.load;
+import ir.model;
+import ir.read;
+import std.debug;
+import std.mem;
+import std.vec;
+
+fn parse_ir(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = load.load(o.as_slice());
+    debug.assert(ld.ok(), "IR text verifies");
+    return ld;
+}
+
+fn parse_raw_ir(lines: &[&str]) -> read.Loaded {
+    let mut o = vec.Vec::<u8>.new();
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    let ld = read.read(o.as_slice());
+    debug.assert(ld.ok(), "raw IR text reads");
+    return ld;
+}
+
+fn is_term(op: u16) -> bool {
+    return op == tk.IR_T_KW_RET || op == tk.IR_T_KW_BR || op == tk.IR_T_KW_CBR || op == tk.IR_T_KW_SWITCH || op == tk.IR_T_KW_UNREACHABLE;
+}
+
+fn compile_isel(m: &model.Module, f: usize, release: bool) -> Result<(asm.FuncCode, usize, vec.Vec<asm.Cond>), cg.Fault> {
+    let cx = cg.Ctx.new(m, release, features.baseline(m.target));
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    an.run(m, &cx.layouts, &mut walk, cx.tys.as_slice(), release, f)?;
+    let mut g = cg.Cg.with_analysis(m, &cx, f as% u32, an, false);
+    let nemit = g.an.emit.len();
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    for _ in 0..nb {
+        let l = g.a.new_label();
+        g.labels.push(l);
+    }
+    let mut fused_conds = vec.Vec::<asm.Cond>.new();
+    for at in 0..nemit {
+        let blk = g.an.emit.as_slice()[at] as usize;
+        g.at = at;
+        g.cur = g.an.rpo_of.as_slice()[blk];
+        g.forget_all();
+        let bl = g.labels.as_slice()[blk];
+        cg.ck(g.a.bind(bl))?;
+        let b = (g.blk_lo as usize) + blk;
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let in_n = m.blk_ins_n.as_slice()[b] as usize;
+        let fused = g.fused_of(blk);
+        for k in il..il + in_n {
+            let ku = k as% u32;
+            if ku == fused {
+                let c = isel.compare_flags(&mut g, ku)?;
+                fused_conds.push(c);
+                g.end_inst(ku, g.ins_res(ku));
+                continue;
+            }
+            if is_term(g.op(ku)) {
+                g.end_inst(ku, cg.NONE);
+                continue;
+            }
+            isel.emit(&mut g, ku)?;
+            g.end_inst(ku, g.ins_res(ku));
+        }
+    }
+    let ntraps = g.traps.len();
+    for t in 0..ntraps {
+        let tr = g.traps.as_slice()[t];
+        cg.ck(g.a.bind(tr.label))?;
+        g.a.brk((0x100u32 + (tr.kind as u32)) as% u16);
+    }
+    let mut a = asm.Asm.new();
+    mem.swap(&mut a, &mut g.a);
+    return match a.finish() {
+        Result.Ok(code) => Result.Ok((code, ntraps, fused_conds)),
+        Result.Err(_) => Result.Err(cg.bad("asm finish failed")),
+    };
+}
+
+fn word_at(code: &[u8], idx: usize) -> u32 {
+    let o = idx * 4;
+    return (code[o] as u32) | ((code[o + 1] as u32) << 8) | ((code[o + 2] as u32) << 16) | ((code[o + 3] as u32) << 24);
+}
+
+fn has_masked_word(code: &[u8], mask: u32, val: u32) -> bool {
+    let n = code.len() / 4;
+    for i in 0..n {
+        if (word_at(code, i) & mask) == val { return true; }
+    }
+    return false;
+}
+
+fn has_word(code: &[u8], want: u32) -> bool {
+    let n = code.len() / 4;
+    for i in 0..n {
+        if word_at(code, i) == want { return true; }
+    }
+    return false;
+}
+
+fn has_movz_imm16(code: &[u8], imm16: u64) -> bool {
+    let n = code.len() / 4;
+    for i in 0..n {
+        let w = word_at(code, i);
+        if (w & 0x7fe0_0000u32) == 0x5280_0000u32 && (((w >> 5) & 0xffffu32) as u64) == imm16 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn is_fault(r: Result<(asm.FuncCode, usize, vec.Vec<asm.Cond>), cg.Fault>, kind: u8, want: &str) -> bool {
+    return match r {
+        Result.Ok(_) => false,
+        Result.Err(e) => e.kind == kind && e.msg.as_slice().eq(mem.str_bytes(want)),
+    };
+}
+
+test fn int_alu_wrap_sat_shift_count_and_mul_wide() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int s 8",
+        "type t1 int u 8",
+        "type t2 int s 16",
+        "type t3 int u 16",
+        "type t4 int s 32",
+        "type t5 int u 32",
+        "type t6 int s 64",
+        "type t7 int u 64",
+        "type t8 bool",
+        "type t9 float 16",
+        "type t10 float b16",
+        "type t11 float 32",
+        "type t12 float 64",
+        "type t13 tuple t4 t4",
+        "type t14 tuple t5 t5",
+        "type t15 tuple t6 t6",
+        "type t16 tuple t7 t7",
+        "site 0 \"src/a.stv\" 1 1 t.op",
+        "site 1 \"src/a.stv\" 2 1 t.op",
+        "site 2 \"src/a.stv\" 3 1 t.op",
+        "site 3 \"src/a.stv\" 4 1 t.op",
+        "site 4 \"src/a.stv\" 5 1 t.op",
+        "site 5 \"src/a.stv\" 6 1 t.op",
+        "site 6 \"src/a.stv\" 7 1 t.op",
+        "site 7 \"src/a.stv\" 8 1 t.op",
+        "site 8 \"src/a.stv\" 9 1 t.op",
+        "site 9 \"src/a.stv\" 10 1 t.op",
+        "site 10 \"src/a.stv\" 11 1 t.op",
+        "site 11 \"src/a.stv\" 12 1 t.op",
+        "fn @0 t.checked_arith(t6, t6, t7, t7, t4, t4, t5, t5, t0, t0) -> t6 {",
+        "b0(%0: t6, %1: t6, %2: t7, %3: t7, %4: t4, %5: t4, %6: t5, %7: t5, %8: t0, %9: t0):",
+        "  %10 = add t6 %0 42 !0",
+        "  %11 = sub t6 %0 %1 !1",
+        "  %12 = mul t6 %0 %1 !2",
+        "  %13 = mul t7 %2 %3 !3",
+        "  %14 = mul t4 %4 %5 !4",
+        "  %15 = mul t5 %6 %7 !5",
+        "  %16 = mul t0 %8 %9 !6",
+        "  %17 = div t6 %0 %1 !7",
+        "  %18 = rem t7 %2 %3 !8",
+        "  %19 = neg t6 %0 !9",
+        "  %20 = neg t4 %4 !10",
+        "  %21 = neg t0 %8 !11",
+        "  ret %10",
+        "}",
+        "fn @1 t.wrap_sat_bit_count(t6, t6, t7, t7, t4, t3, t1, t8) -> t6 {",
+        "b0(%0: t6, %1: t6, %2: t7, %3: t7, %4: t4, %5: t3, %6: t1, %7: t8):",
+        "  %8 = add.wrap t4 %4 %4",
+        "  %9 = sub.wrap t1 %6 %6",
+        "  %10 = mul.wrap t6 %0 %1",
+        "  %11 = add.sat t6 %0 %1",
+        "  %12 = sub.sat t6 %0 %1",
+        "  %13 = mul.sat t6 %0 %1",
+        "  %14 = add.sat t7 %2 %3",
+        "  %15 = sub.sat t7 %2 %3",
+        "  %16 = mul.sat t7 %2 %3",
+        "  %17 = add.sat t3 %5 %5",
+        "  %18 = sub.sat t1 %6 %6",
+        "  %19 = mul.sat t4 %4 %4",
+        "  %20 = shl.wrap t3 %5 %5",
+        "  %21 = shl.wrap t6 %0 -1",
+        "  %22 = shl.wrap t4 %4 %4",
+        "  %23 = and t6 255 %0",
+        "  %24 = or t6 %0 %1",
+        "  %25 = xor t6 %0 12345",
+        "  %26 = not t8 %7",
+        "  %27 = not t1 %6",
+        "  %28 = popcount t6 %0",
+        "  %29 = popcount t1 %6",
+        "  %30 = clz t4 %4",
+        "  %31 = clz t3 %5",
+        "  %32 = ctz t6 %0",
+        "  %33 = ctz t4 %4",
+        "  %34 = ctz t1 %6",
+        "  ret %10",
+        "}",
+        "fn @2 t.shifts_and_neg_float(t6, t6, t4, t11, t12) -> t6 {",
+        "b0(%0: t6, %1: t6, %2: t4, %3: t11, %4: t12):",
+        "  %5 = shl t6 %0 3",
+        "  %6 = shr t4 %2 31",
+        "  %7 = shl t6 %0 99 !0",
+        "  %8 = shr t6 %0 %1 !1",
+        "  %9 = neg t11 %3",
+        "  %10 = neg t12 %4",
+        "  ret %5",
+        "}",
+        "fn @3 t.mul_wide_all(t4, t4, t5, t5, t6, t6, t7, t7) -> t13 {",
+        "b0(%0: t4, %1: t4, %2: t5, %3: t5, %4: t6, %5: t6, %6: t7, %7: t7):",
+        "  %8 = mul.wide t13 %0 %1",
+        "  %9 = mul.wide t14 %2 %3",
+        "  %10 = mul.wide t15 %4 %5",
+        "  %11 = mul.wide t16 %6 %7",
+        "  ret %8",
+        "}",
+    ]);
+    let (c0, tr0, _) = compile_isel(&ld.m, 0, false).unwrap();
+    debug.assert(tr0 == 13, "13 overflow/div0 traps for checked ops (signed div emits 2)");
+    debug.assert(has_masked_word(c0.code.as_slice(), 0xffe0_fc00u32, 0x9b40_7c00u32), "i64 mul emits smulh");
+    debug.assert(has_masked_word(c0.code.as_slice(), 0xffe0_fc00u32, 0x9bc0_7c00u32), "u64 mul emits umulh");
+    debug.assert(has_masked_word(c0.code.as_slice(), 0xffe0_fc00u32, 0x9b20_7c00u32), "i32 mul emits smull");
+    debug.assert(has_masked_word(c0.code.as_slice(), 0xffe0_fc00u32, 0x9ba0_7c00u32), "u32 mul emits umull");
+    debug.assert(has_masked_word(c0.code.as_slice(), 0xffe0_fc00u32, 0x9ac0_0c00u32), "i64 div emits sdiv");
+    debug.assert(has_masked_word(c0.code.as_slice(), 0xffe0_fc00u32, 0x9ac0_0800u32), "u64 rem emits udiv");
+
+    let (c1, tr1, _) = compile_isel(&ld.m, 1, false).unwrap();
+    debug.assert(tr1 == 0, "wrap/sat/bit/count ops emit 0 traps");
+    debug.assert(has_word(c1.code.as_slice(), 0x0e20_5bffu32), "popcount emits cnt v31.8b");
+    debug.assert(has_word(c1.code.as_slice(), 0x0e31_bbffu32), "popcount emits addv b31, v31.8b");
+
+    let (_, tr2, _) = compile_isel(&ld.m, 2, false).unwrap();
+    debug.assert(tr2 == 2, "checked shift emits overflow traps for const>=bits and dynamic");
+    let raw_half_neg = parse_raw_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 float 16",
+        "type t1 float b16",
+        "fn @0 t.half_neg(t0, t1) -> t0 {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = neg t0 %0",
+        "  %3 = neg t1 %1",
+        "  ret %2",
+        "}",
+    ]);
+    let (c2_half, tr2_half, _) = compile_isel(&raw_half_neg.m, 0, false).unwrap();
+    debug.assert(tr2_half == 0 && has_masked_word(c2_half.code.as_slice(), 0xff80_0000u32, 0xd200_0000u32) && has_masked_word(c2_half.code.as_slice(), 0xffff_fc00u32, 0x5300_3c00u32), "half neg flips bit 15 and zero-extends");
+
+    let (c3, tr3, _) = compile_isel(&ld.m, 3, false).unwrap();
+    debug.assert(tr3 == 0, "mul.wide never traps");
+    debug.assert(has_masked_word(c3.code.as_slice(), 0xffe0_fc00u32, 0x9b20_7c00u32), "mul.wide i32 uses smull");
+    debug.assert(has_masked_word(c3.code.as_slice(), 0xffe0_fc00u32, 0x9ba0_7c00u32), "mul.wide u32 uses umull");
+    debug.assert(has_masked_word(c3.code.as_slice(), 0xffe0_fc00u32, 0x9b40_7c00u32), "mul.wide i64 uses smulh");
+    debug.assert(has_masked_word(c3.code.as_slice(), 0xffe0_fc00u32, 0x9bc0_7c00u32), "mul.wide u64 uses umulh");
+}
+
+test fn float_ops_fmod_compare_and_compare_flags() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 float 32",
+        "type t1 float 64",
+        "type t2 float 16",
+        "type t3 float b16",
+        "type t4 int s 64",
+        "type t5 int u 64",
+        "type t6 bool",
+        "type t7 fntype t4 -> t4",
+        "fn @0 t.callee(t4) -> t4 {",
+        "b0(%0: t4):",
+        "  ret %0",
+        "}",
+        "fn @1 t.f32_f64_ops(t0, t0, t1, t1) -> t1 {",
+        "b0(%0: t0, %1: t0, %2: t1, %3: t1):",
+        "  %4 = add t0 %0 %1",
+        "  %5 = sub t0 %4 %1",
+        "  %6 = mul t1 %2 %3",
+        "  %7 = div t1 %6 %3",
+        "  %8 = rem t0 %4 %1",
+        "  %9 = rem t1 %7 %3",
+        "  ret %9",
+        "}",
+        "fn @2 t.compares(t4, t4, t5, t5, t0, t0, t2, t2, t3, t3, t7) -> t6 {",
+        "b0(%0: t4, %1: t4, %2: t5, %3: t5, %4: t0, %5: t0, %6: t2, %7: t2, %8: t3, %9: t3, %10: t7):",
+        "  %11 = eq t6 10 20",
+        "  %12 = lt t6 -5 2",
+        "  %13 = lt t6 10 %0",
+        "  %14 = ge t6 %0 -4095",
+        "  %15 = ne t6 %2 100000",
+        "  %16 = lt t6 %2 %3",
+        "  %17 = le t6 %4 %5",
+        "  %18 = gt t6 %6 0x3c00",
+        "  %19 = eq t6 %8 bf16 0x3f80",
+        "  %20 = eq t6 %10 @0",
+        "  %21 = ne t6 @0 %10",
+        "  ret %21",
+        "}",
+        "fn @3 t.rel_fused(t4, t0) -> t4 {",
+        "b0(%0: t4, %1: t0):",
+        "  %2 = lt t6 -42 %0",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  %3 = lt t6 %1 0x3f800000",
+        "  cbr %3 b2() b3()",
+        "b2():",
+        "  ret 1",
+        "b3():",
+        "  ret 0",
+        "}",
+    ]);
+    let (c1, tr1, _) = compile_isel(&ld.m, 1, false).unwrap();
+    debug.assert(tr1 == 0 && c1.relocs.len() == 2, "two float rem calls emit two bl __stave_fmod relocs");
+
+    let (c2, tr2, _) = compile_isel(&ld.m, 2, false).unwrap();
+    debug.assert(tr2 == 0 && c2.relocs.len() == 4, "fn eq/ne emits addr_of_sym relocs");
+    debug.assert(has_movz_imm16(c2.code.as_slice(), 0x7fc0) || has_movz_imm16(c2.code.as_slice(), 0), "const compare and bf16 compare lower cleanly");
+
+    let (_, _, fconds) = compile_isel(&ld.m, 3, true).unwrap();
+    debug.assert(fconds.len() == 2, "release mode fused both compares");
+    // `-42 < %0` mirrors to `%0 > -42` -> signed Gt (`Cond.Gt`); `f32 < 1.0` -> `Cond.Mi`.
+    let c0_is_gt = match fconds.as_slice()[0] {
+        asm.Cond.Gt => true,
+        _ => false,
+    };
+    let c1_is_mi = match fconds.as_slice()[1] {
+        asm.Cond.Mi => true,
+        _ => false,
+    };
+    debug.assert(c0_is_gt && c1_is_mi, "mirrored negative imm compare gives Gt and float lt gives Mi");
+
+    let raw_half = parse_raw_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 float 16",
+        "type t1 float b16",
+        "fn @0 t.f16_arith_err(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = add t0 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @1 t.bf16_arith_err(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = mul t1 %0 %1",
+        "  ret %2",
+        "}",
+    ]);
+    debug.assert(is_fault(compile_isel(&raw_half.m, 0, false), cg.FK_UNSUPPORTED, "f16/bf16 scalar arithmetic"), "f16 scalar add rejected");
+    debug.assert(is_fault(compile_isel(&raw_half.m, 1, false), cg.FK_UNSUPPORTED, "f16/bf16 scalar arithmetic"), "bf16 scalar mul rejected");
+}
+
+test fn select_scalar_vec_and_mem_unrolled_looped() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 bool",
+        "type t1 int s 64",
+        "type t2 float 32",
+        "type t3 int u 8",
+        "type t4 vec t3 16",
+        "type t5 array t3 19",
+        "type t6 array t1 70",
+        "type t7 array t3 523",
+        "type t8 str",
+        "type t9 ref t8",
+        "str s0 \"abc\"",
+        "str s1 \"xyz\"",
+        "fn @0 t.sel_all(t0, t1, t1, t2, t2, t4, t4, t5, t5, t6, t6, t7, t7) -> t1 {",
+        "b0(%0: t0, %1: t1, %2: t1, %3: t2, %4: t2, %5: t4, %6: t4, %7: t5, %8: t5, %9: t6, %10: t6, %11: t7, %12: t7):",
+        "  %13 = select t1 1 %1 %2",
+        "  %14 = select t2 0 %3 %4",
+        "  %15 = select t1 %0 %1 %2",
+        "  %16 = select t2 %0 %3 %4",
+        "  %17 = select t4 %0 %5 %6",
+        "  %18 = select t9 %0 s0 s1",
+        "  %19 = select t5 %0 %7 %8",
+        "  %20 = select t6 %0 %9 %10",
+        "  %21 = select t7 %0 %11 %12",
+        "  ret %15",
+        "}",
+    ]);
+    let (c0, tr0, _) = compile_isel(&ld.m, 0, false).unwrap();
+    debug.assert(tr0 == 0, "select never traps");
+    // Looped `select_mem` emits `cbnz x17, top` (`0xb5...11` where imm19 negative and rt=17).
+    debug.assert(has_masked_word(c0.code.as_slice(), 0xff00_001fu32, 0xb500_0011u32), "large select_mem emits cbnz x17 loop");
+    debug.assert(c0.relocs.len() == 4, "str s0/s1 select_mem mchunk emits 2 adrp+add relocs each");
+    // Release mode keeps vectors in V registers so `u8x16` select emits vector BSL (`0x6e60_1c00`).
+    let (c0_rel, tr0_rel, _) = compile_isel(&ld.m, 0, true).unwrap();
+    debug.assert(tr0_rel == 0 && has_masked_word(c0_rel.code.as_slice(), 0xffe0_fc00u32, 0x6e60_1c00u32), "vec select emits bsl");
+}
+
+test fn aggregates_enums_mem_slices_fn_bounds_and_prefetches() {
+    let ld = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "decl d0 struct t.Rec",
+        "decl d1 enum t.En",
+        "decl d2 struct t.WithMask",
+        "type t0 int u 8",
+        "type t1 int s 64",
+        "type t2 int u size",
+        "type t3 array t0 3",
+        "type t4 array t3 4",
+        "type t5 adt d0",
+        "type t6 adt d1",
+        "type t7 ref mut t5",
+        "type t8 ref mut t0",
+        "type t9 ref mut t6",
+        "type t10 ref mut t1",
+        "type t11 ptr mut t3",
+        "type t12 slice t1",
+        "type t13 ptr const t1",
+        "type t14 ref mut t12",
+        "type t15 fntype t1 -> t1",
+        "type t16 mask 8 4",
+        "type t17 adt d2",
+        "type t18 ptr const t17",
+        "type t19 tuple",
+        "type t20 array t19 4",
+        "type t21 ptr const t19",
+        "type t22 ptr mut t4",
+        "type t23 ptr mut t0",
+        "type t24 ref t12",
+        "type t25 ptr const t0",
+        "type t26 ptr const t11",
+        "type t27 ptr const t21",
+        "type t28 ptr const t22",
+        "shape t5 struct t0 t1",
+        "shape t6 enum | | t0 t1",
+        "shape t17 struct t16 t0",
+        "str s0 \"hello\"",
+        "site 0 \"src/a.stv\" 10 2 t.suite",
+        "site 1 \"src/a.stv\" 11 2 t.suite",
+        "site 2 \"src/a.stv\" 12 2 t.suite",
+        "site 3 \"src/a.stv\" 13 2 t.suite",
+        "site 4 \"src/a.stv\" 14 2 t.suite",
+        "site 5 \"src/a.stv\" 15 2 t.suite",
+        "site 6 \"src/a.stv\" 16 2 t.suite",
+        "site 7 \"src/a.stv\" 17 2 t.suite",
+        "site 8 \"src/a.stv\" 18 2 t.suite",
+        "site 9 \"src/a.stv\" 19 2 t.suite",
+        "fn @0 t.helper(t1, t2) -> t1 {",
+        "b0(%0: t1, %1: t2):",
+        "  ret %0",
+        "}",
+        "fn @1 t.ops_all(t0, t1, t2, t8, t26, t13, t14, t18, t19, t27, t28, t2) -> t1 {",
+        "b0(%0: t0, %1: t1, %2: t2, %3: t8, %4: t26, %5: t13, %6: t14, %7: t18, %8: t19, %9: t27, %10: t28, %11: t2):",
+        "  %12 = slot t7",
+        "  %13 = slot t9",
+        "  %14 = load t11 %4",
+        "  %15 = load t21 %9",
+        "  %16 = load t22 %10",
+        "  %17 = make t5 %0 %1",
+        "  %18 = get t1 %17 1",
+        "  %19 = set t5 %17 0 7",
+        "  %20 = make t3 %0 %0 %0",
+        "  %21 = make t4 %20 %20 %20 %20",
+        "  %22 = get t0 %20 1",
+        "  check.bounds () %2 3 !0",
+        "  %23 = get t0 %20 %2 !1",
+        "  %24 = set t3 %20 %2 %0 !2",
+        "  %25 = make t20 %8 %8 %8 %8",
+        "  check.bounds () %2 4 !3",
+        "  %26 = get t19 %25 %2 !4",
+        "  %27 = enum.make t6 0",
+        "  %28 = enum.make t6 1 %0 %1",
+        "  %29 = enum.tag t2 %28",
+        "  %30 = enum.get t1 %28 1 1",
+        "  store () %12 %19",
+        "  %31 = load t5 %12",
+        "  %32 = addr.field t10 %12 1",
+        "  mem.store_stream () %32 %18",
+        "  mem.fence_stream ()",
+        "  store () %13 %28",
+        "  %33 = addr.enum_field t10 %13 1 1",
+        "  %34 = addr.elem t23 %14 %2",
+        "  %35 = addr.elem t11 %16 %2",
+        "  %36 = addr.elem t23 %14 2",
+        "  %37 = slice.len t2 %6",
+        "  check.bounds () %2 %37 !5",
+        "  %38 = addr.elem t10 %6 %2",
+        "  %39 = addr.elem t21 %15 %2",
+        "  %40 = slice.make t24 %5 %2",
+        "  %41 = slice.len t2 %40",
+        "  %42 = slice.ptr t13 %40",
+        "  %43 = slice.len t2 s0",
+        "  %44 = slice.ptr t25 s0",
+        "  %45 = fn.make t15 @0 %2",
+        "  check.bounds () 1 4 !0",
+        "  check.bounds () 4 4 !6",
+        "  check.bounds () %2 8 !7",
+        "  check.bounds () 3 %2 !8",
+        "  check.bounds () %2 %11 !9",
+        "  mem.prefetch_read_l1 () %44 0",
+        "  mem.prefetch_read_l2 () %42 0",
+        "  mem.prefetch_read_l3 () %5 %2",
+        "  mem.prefetch_read_nta () %15 %2",
+        "  mem.prefetch_write_l1 () %14 %2",
+        "  mem.prefetch_write_l2 () %14 2",
+        "  mem.prefetch_write_l3 () %5 0",
+        "  mem.prefetch_write_nta () %3 4",
+        "  %46 = load t17 %7",
+        "  ret %18",
+        "}",
+    ]);
+    let (c1, tr1, _) = compile_isel(&ld.m, 1, false).unwrap();
+    // Traps: %23, %24, %26 (3 get/set bounds) + 7 check.bounds = 10 traps.
+    debug.assert(tr1 == 10, "get/set and check.bounds emit expected bounds traps");
+    // Relocs: `slice.ptr s0` (2) + `fn.make @0` (2) = 4 relocs.
+    debug.assert(c1.relocs.len() == 4, "slice.ptr s0 and fn.make @0 emit 4 relocs");
+    // Non-power-of-2 stride (3 bytes for t3) emits `prfm` and `madd` with non-ZR ra.
+    debug.assert(has_masked_word(c1.code.as_slice(), 0xffc0_0000u32, 0xf980_0000u32), "prefetch emits prfm");
+    let mut saw_madd = false;
+    let nw = c1.code.len() / 4;
+    for i in 0..nw {
+        let w = word_at(c1.code.as_slice(), i);
+        if (w & 0xffe0_8000u32) == 0x9b00_0000u32 && ((w >> 10) & 31u32) != 31u32 {
+            saw_madd = true;
+        }
+    }
+    debug.assert(saw_madd, "stride=3 addr.elem/prefetch emits madd");
+
+    // Constant out-of-range array `get` is legal at IR level `opt` and lowers to a bounds trap.
+    let ld_opt = parse_ir(&[
+        "stave.ir 4 \"aarch64-linux\" release opt",
+        "type t0 int u 8",
+        "type t1 array t0 3",
+        "site 0 \"src/a.stv\" 20 2 t.oob_get",
+        "fn @0 t.oob_get(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = get t0 %0 9 !0",
+        "  ret %1",
+        "}",
+    ]);
+    let (_, tr_opt, _) = compile_isel(&ld_opt.m, 0, false).unwrap();
+    debug.assert(tr_opt == 1, "constant OOB get at opt level emits bounds trap");
+}
+
+test fn isel_fault_paths() {
+    debug.assert(isel.is_op(tk.IR_T_KW_ADD), "add is scalar op");
+    debug.assert(isel.is_op(tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA), "prefetch is scalar op");
+    debug.assert(!isel.is_op(tk.IR_T_KW_CAST), "cast is not isel op");
+    debug.assert(!isel.is_op(tk.IR_T_KW_RET), "ret is not isel op");
+
+    let ld = parse_raw_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "decl d0 struct t.S",
+        "type t0 int s 64",
+        "type t1 adt d0",
+        "type t2 ptr mut t1",
+        "type t3 bool",
+        "shape t1 struct t0 t0",
+        "fn @0 t.bad_agg_cmp(t1, t1) -> t3 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = eq t3 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @1 t.bad_enum_make(t0) -> t1 {",
+        "b0(%0: t0):",
+        "  %1 = enum.make t1 0 %0",
+        "  ret %1",
+        "}",
+        "fn @2 t.bad_addr_non_ptr(t0) -> t2 {",
+        "b0(%0: t0):",
+        "  %1 = addr.field t2 %0 0",
+        "  ret %1",
+        "}",
+        "fn @3 t.bad_field_idx(t1) -> t0 {",
+        "b0(%0: t1):",
+        "  %1 = get t0 %0 9",
+        "  ret %1",
+        "}",
+        "fn @4 t.bad_op(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = cast t0 %0",
+        "  ret %1",
+        "}",
+        "fn @5 t.bad_cmp_flags(t1, t1) -> t3 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = eq t3 %0 %1",
+        "  ret %2",
+        "}",
+    ]);
+    debug.assert(is_fault(compile_isel(&ld.m, 0, false), cg.FK_MALFORMED, "compare of an aggregate"), "aggregate compare rejected");
+    debug.assert(is_fault(compile_isel(&ld.m, 1, false), cg.FK_MALFORMED, "enum.make of a non-enum"), "enum.make on struct rejected");
+    debug.assert(is_fault(compile_isel(&ld.m, 2, false), cg.FK_MALFORMED, "addr through a non-pointer"), "addr.field on non-ptr rejected");
+    debug.assert(is_fault(compile_isel(&ld.m, 3, false), cg.FK_MALFORMED, "field"), "out-of-bounds struct field rejected");
+    debug.assert(is_fault(compile_isel(&ld.m, 4, false), cg.FK_MALFORMED, "not a scalar op"), "non-scalar op rejected");
+
+    let cx = cg.Ctx.new(&ld.m, true, features.baseline(ld.m.target));
+    let mut an = analysis.Analysis.new();
+    let mut walk = layout.MaskWalk.new();
+    an.run(&ld.m, &cx.layouts, &mut walk, cx.tys.as_slice(), true, 5).unwrap();
+    let mut g = cg.Cg.with_analysis(&ld.m, &cx, 5, an, false);
+    let g_box_b = g.blk_lo as usize;
+    let first_inst = ld.m.blk_ins_lo.as_slice()[g_box_b];
+    let cf_res = isel.compare_flags(&mut g, first_inst);
+    let cf_bad = match cf_res {
+        Result.Ok(_) => false,
+        Result.Err(e) => e.kind == cg.FK_MALFORMED && e.msg.as_slice().eq(mem.str_bytes("fused compare of a non-scalar")),
+    };
+    debug.assert(cf_bad, "compare_flags rejects aggregate operands");
+}

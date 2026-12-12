@@ -1,0 +1,691 @@
+// AAPCS64 calling convention, IR type classification, and layout accessors for AArch64.
+import asm;
+import profile;
+import be.layout;
+import ir.arith;
+import ir.model;
+import ir.types;
+import ir.vtypes;
+import std.vec;
+
+pub const NONE: u32 = model.NONE;
+
+pub const MAX_VALUE_SIZE: u64 = 0x7fff_ffff;
+pub const MAX_ALIGN: u64 = profile.MAX_AGG_ALIGN as u64;
+
+// Memory access sizes matching A64 instruction size encodings (1, 2, 4, 8 bytes).
+pub const MS_B: u8 = 0;
+pub const MS_H: u8 = 1;
+pub const MS_W: u8 = 2;
+pub const MS_X: u8 = 3;
+
+// VFP / vector home access sizes (4, 8, 16 bytes).
+pub const VS_S: u8 = 0;
+pub const VS_D: u8 = 1;
+pub const VS_Q: u8 = 2;
+
+// Vector lane sizes (1, 2, 4, 8 bytes).
+pub const LANE_B: u8 = 0;
+pub const LANE_H: u8 = 1;
+pub const LANE_S: u8 = 2;
+pub const LANE_D: u8 = 3;
+
+// NEON arrangement encodings.
+pub const ARR_B8: u8 = 0;
+pub const ARR_B16: u8 = 1;
+pub const ARR_H4: u8 = 2;
+pub const ARR_H8: u8 = 3;
+pub const ARR_S2: u8 = 4;
+pub const ARR_S4: u8 = 5;
+pub const ARR_D2: u8 = 6;
+
+// Classification rejection codes mapped to human-readable diagnostics by `bad_msg`.
+pub const BAD_TYPE_ID: u8 = 0;
+pub const BAD_GENERIC: u8 = 1;
+pub const BAD_VEC_TOO_WIDE: u8 = 2;
+pub const BAD_VEC_SHAPE: u8 = 3;
+pub const BAD_VEC_LANE: u8 = 4;
+pub const BAD_NOT_VEC: u8 = 5;
+pub const BAD_UNSIZED: u8 = 6;
+pub const BAD_NO_LAYOUT: u8 = 7;
+pub const BAD_AGG_LIMIT: u8 = 8;
+
+pub fn bad_msg(code: u8) -> &str {
+    if code == BAD_TYPE_ID { return "type id out of range"; }
+    if code == BAD_GENERIC { return "generic parameter type"; }
+    if code == BAD_VEC_TOO_WIDE { return "vectors wider than 128 bits"; }
+    if code == BAD_VEC_SHAPE { return "vector shape"; }
+    if code == BAD_VEC_LANE { return "vector lane type"; }
+    if code == BAD_NOT_VEC { return "not a vector or mask type"; }
+    if code == BAD_UNSIZED { return "unsized value"; }
+    if code == BAD_NO_LAYOUT { return "aggregate without a layout"; }
+    return "aggregate too large or over-aligned";
+}
+
+pub fn ty_fault(code: u8) -> profile.Fault {
+    return profile.unsup(bad_msg(code));
+}
+
+pub fn align_up32(x: u32, a: u32) -> u32 {
+    let al = if a == 0 then 1u32 else a;
+    if x == 0 { return 0; }
+    return ((x - 1) / al + 1) * al;
+}
+
+pub fn msize_bytes(code: u8) -> u32 {
+    if code <= MS_X { return 1u32 << (code as u32); }
+    return 8;
+}
+
+pub fn vsize_bytes(code: u8) -> u32 {
+    if code == VS_S { return 4; }
+    if code == VS_D { return 8; }
+    return 16;
+}
+
+pub fn lane_bits(lane: u8) -> u32 {
+    if lane <= LANE_D { return 8u32 << (lane as u32); }
+    return 64;
+}
+
+pub fn lane_of(bytes: u32) -> u8 {
+    if bytes == 1 { return LANE_B; }
+    if bytes == 2 { return LANE_H; }
+    if bytes == 4 { return LANE_S; }
+    return LANE_D;
+}
+
+pub fn half_arr(lane: u8) -> u8 {
+    if lane == LANE_B { return ARR_B8; }
+    if lane == LANE_H { return ARR_H4; }
+    if lane == LANE_S { return ARR_S2; }
+    return ARR_D2;
+}
+
+pub fn full_arr(lane: u8) -> u8 {
+    if lane == LANE_B { return ARR_B16; }
+    if lane == LANE_H { return ARR_H8; }
+    if lane == LANE_S { return ARR_S4; }
+    return ARR_D2;
+}
+
+// A scalar kept in a single general-purpose or floating-point register.
+pub enum Sc {
+    Int {
+        bits: u8,
+        signed: bool,
+    },
+    Bool,
+    Char,
+    Ptr,
+    F16,
+    BF16,
+    F32,
+    F64,
+}
+
+impl Copy for Sc {}
+
+impl Sc {
+    pub fn usize_t() -> Sc {
+        return Sc.Int.{ bits: 64, signed: false };
+    }
+
+    pub fn u32_t() -> Sc {
+        return Sc.Int.{ bits: 32, signed: false };
+    }
+
+    pub fn is_fp(self) -> bool {
+        return match self {
+            Sc.F32 | Sc.F64 => true,
+            _ => false,
+        };
+    }
+
+    pub fn is_half(self) -> bool {
+        return match self {
+            Sc.F16 | Sc.BF16 => true,
+            _ => false,
+        };
+    }
+
+    pub fn float_fmt(self) -> Option<u32> {
+        return match self {
+            Sc.F16 => Option.Some(vtypes.F16),
+            Sc.BF16 => Option.Some(vtypes.BF16),
+            Sc.F32 => Option.Some(vtypes.F32),
+            Sc.F64 => Option.Some(vtypes.F64),
+            _ => Option.None,
+        };
+    }
+
+    pub fn fp(self) -> asm.Fp {
+        return match self {
+            Sc.F32 => asm.Fp.S,
+            _ => asm.Fp.D,
+        };
+    }
+
+    pub fn vsize_code(self) -> u8 {
+        return match self {
+            Sc.F32 => VS_S,
+            _ => VS_D,
+        };
+    }
+
+    pub fn bits(self) -> u8 {
+        return match self {
+            Sc.Int.{ bits, signed: _ } => bits,
+            Sc.Bool => 1,
+            Sc.F16 | Sc.BF16 => 16,
+            Sc.Char | Sc.F32 => 32,
+            Sc.Ptr | Sc.F64 => 64,
+        };
+    }
+
+    pub fn signed(self) -> bool {
+        return match self {
+            Sc.Int.{ bits: _, signed } => signed,
+            _ => false,
+        };
+    }
+
+    pub fn msize_code(self) -> u8 {
+        return match self {
+            Sc.Bool => MS_B,
+            Sc.Int.{ bits, signed: _ } => if bits == 8 then MS_B else if bits == 16 then MS_H else if bits == 32 then MS_W else MS_X,
+            Sc.F16 | Sc.BF16 => MS_H,
+            Sc.Char | Sc.F32 => MS_W,
+            Sc.Ptr | Sc.F64 => MS_X,
+        };
+    }
+
+    pub fn cast_ty(self) -> arith.CastTy {
+        return match self {
+            Sc.Int.{ bits, signed } => arith.CastTy.int(arith.IntTy.new(bits, signed)),
+            Sc.Bool => arith.CastTy.of_class(arith.CT_BOOL),
+            Sc.Char => arith.CastTy.of_class(arith.CT_CHAR),
+            Sc.Ptr => arith.CastTy.of_class(arith.CT_PTR),
+            _ => arith.CastTy.of_class(arith.CT_FLOAT),
+        };
+    }
+
+    pub fn range(self) -> (arith.I128, arith.I128) {
+        return arith.i128_int_range(self.bits(), self.signed());
+    }
+
+    pub fn eq(self, other: Sc) -> bool {
+        return match (self, other) {
+            (Sc.Int.{ bits: b0, signed: s0 }, Sc.Int.{ bits: b1, signed: s1 }) => b0 == b1 && s0 == s1,
+            (Sc.Bool, Sc.Bool) => true,
+            (Sc.Char, Sc.Char) => true,
+            (Sc.Ptr, Sc.Ptr) => true,
+            (Sc.F16, Sc.F16) => true,
+            (Sc.BF16, Sc.BF16) => true,
+            (Sc.F32, Sc.F32) => true,
+            (Sc.F64, Sc.F64) => true,
+            _ => false,
+        };
+    }
+}
+
+pub enum LaneKind {
+    Int {
+        signed: bool,
+    },
+    Float(u32),
+    Mask,
+}
+
+impl Copy for LaneKind {}
+
+impl LaneKind {
+    pub fn eq(self, other: LaneKind) -> bool {
+        return match (self, other) {
+            (LaneKind.Int.{ signed: a }, LaneKind.Int.{ signed: b }) => a == b,
+            (LaneKind.Float(a), LaneKind.Float(b)) => a == b,
+            (LaneKind.Mask, LaneKind.Mask) => true,
+            _ => false,
+        };
+    }
+}
+
+// Fixed-width vector or mask of at most 128 bits (`size` is 2, 4, 8, or 16 bytes).
+pub struct VTy {
+    pub size: u8,
+    pub lane: u8,
+    pub kind: LaneKind,
+}
+
+impl Copy for VTy {}
+
+impl VTy {
+    pub fn lane_bytes(self) -> u32 {
+        return 1u32 << (self.lane as u32);
+    }
+
+    pub fn lanes(self) -> u32 {
+        return (self.size as u32) / self.lane_bytes();
+    }
+
+    pub fn arr_code(self) -> u8 {
+        if self.size == 16 { return full_arr(self.lane); }
+        return half_arr(self.lane);
+    }
+
+    pub fn signed(self) -> bool {
+        return match self.kind {
+            LaneKind.Int.{ signed } => signed,
+            _ => false,
+        };
+    }
+
+    pub fn is_float(self) -> bool {
+        return match self.kind {
+            LaneKind.Float(_) => true,
+            _ => false,
+        };
+    }
+
+    pub fn float_fmt(self) -> Option<u32> {
+        return match self.kind {
+            LaneKind.Float(f) => Option.Some(f),
+            _ => Option.None,
+        };
+    }
+
+    pub fn is_half(self) -> bool {
+        return match self.kind {
+            LaneKind.Float(f) => f == vtypes.F16 || f == vtypes.BF16,
+            _ => false,
+        };
+    }
+
+    pub fn sc(self) -> Sc {
+        return match self.kind {
+            LaneKind.Float(f) => if f == vtypes.F16 then Sc.F16 else if f == vtypes.BF16 then Sc.BF16 else if f == vtypes.F32 then Sc.F32 else Sc.F64,
+            _ => Sc.Int.{ bits: lane_bits(self.lane) as% u8, signed: self.signed() },
+        };
+    }
+
+    pub fn home_vsize(self) -> u8 {
+        if self.size == 16 { return VS_Q; }
+        return VS_D;
+    }
+
+    pub fn eq(self, other: VTy) -> bool {
+        return self.size == other.size && self.lane == other.lane && self.kind.eq(other.kind);
+    }
+}
+
+// Machine representation of an IR type.
+pub enum Ty {
+    Sc(Sc),
+    Fat,
+    Vec(VTy),
+    Mem {
+        size: u32,
+        al: u32,
+    },
+    Bad(u8),
+}
+
+impl Copy for Ty {}
+
+impl Ty {
+    pub fn size(self) -> u32 {
+        return match self {
+            Ty.Sc(s) => msize_bytes(s.msize_code()),
+            Ty.Fat => 16,
+            Ty.Vec(v) => v.size as u32,
+            Ty.Mem.{ size, al: _ } => size,
+            Ty.Bad(_) => 0,
+        };
+    }
+
+    pub fn is_bad(self) -> bool {
+        return match self {
+            Ty.Bad(_) => true,
+            _ => false,
+        };
+    }
+
+    pub fn eq(self, other: Ty) -> bool {
+        return match (self, other) {
+            (Ty.Sc(a), Ty.Sc(b)) => a.eq(b),
+            (Ty.Fat, Ty.Fat) => true,
+            (Ty.Vec(a), Ty.Vec(b)) => a.eq(b),
+            (Ty.Mem.{ size: s0, al: a0 }, Ty.Mem.{ size: s1, al: a1 }) => s0 == s1 && a0 == a1,
+            (Ty.Bad(a), Ty.Bad(b)) => a == b,
+            _ => false,
+        };
+    }
+}
+
+fn classify_vec(m: &model.Module, t: u32, tag: u8) -> Ty {
+    let mut bits = 0u32;
+    let mut n = 0u32;
+    let mut kind = LaneKind.Mask;
+    if tag == types.TK_VECTOR {
+        n = m.types.b_of(t);
+        let (ok, lc) = vtypes.lane_cls(m, m.types.a_of(t));
+        if !ok { return Ty.Bad(BAD_VEC_LANE); }
+        bits = vtypes.lane_bits(lc);
+        if lc.k == vtypes.K_INT {
+            kind = LaneKind.Int.{ signed: lc.signed };
+        } else if lc.k == vtypes.K_FLOAT {
+            kind = LaneKind.Float(lc.fmt);
+        } else {
+            return Ty.Bad(BAD_VEC_LANE);
+        }
+    } else if tag == types.TK_MASK {
+        bits = m.types.a_of(t);
+        n = m.types.b_of(t);
+        kind = LaneKind.Mask;
+    } else {
+        return Ty.Bad(BAD_NOT_VEC);
+    }
+    if !vtypes.valid_lanes(n) || (bits != 8 && bits != 16 && bits != 32 && bits != 64) {
+        return Ty.Bad(BAD_VEC_SHAPE);
+    }
+    if (bits as u64) * (n as u64) > (profile.MAX_VEC_BITS as u64) {
+        return Ty.Bad(BAD_VEC_TOO_WIDE);
+    }
+    return Ty.Vec(VTy.{ size: (bits * n / 8) as% u8, lane: lane_of(bits / 8), kind: kind });
+}
+
+pub fn classify(m: &model.Module, l: &layout.Layouts, t: u32) -> Ty {
+    if !vtypes.in_range(m, t) { return Ty.Bad(BAD_TYPE_ID); }
+    let tag = m.types.tag_of(t);
+    if tag == types.TK_INT {
+        let w = m.types.b_of(t);
+        let bits: u8 = if w == types.W_8 then 8u8 else if w == types.W_16 then 16u8 else if w == types.W_32 then 32u8 else 64u8;
+        return Ty.Sc(Sc.Int.{ bits: bits, signed: m.types.a_of(t) == 1 });
+    }
+    if tag == types.TK_FLOAT {
+        let f = m.types.a_of(t);
+        if f == vtypes.F16 { return Ty.Sc(Sc.F16); }
+        if f == vtypes.BF16 { return Ty.Sc(Sc.BF16); }
+        if f == vtypes.F32 { return Ty.Sc(Sc.F32); }
+        if f == vtypes.F64 { return Ty.Sc(Sc.F64); }
+        return Ty.Bad(BAD_TYPE_ID);
+    }
+    if tag == types.TK_BOOL { return Ty.Sc(Sc.Bool); }
+    if tag == types.TK_CHAR { return Ty.Sc(Sc.Char); }
+    if tag == types.TK_REF || tag == types.TK_PTR {
+        if vtypes.is_unsized_pointee(m, m.types.b_of(t)) { return Ty.Fat; }
+        return Ty.Sc(Sc.Ptr);
+    }
+    if tag == types.TK_FN { return Ty.Fat; }
+    if tag == types.TK_ARRAY || tag == types.TK_TUPLE || tag == types.TK_ADT {
+        if l.err(t) != layout.E_OK { return Ty.Bad(BAD_NO_LAYOUT); }
+        let sz = l.size(t);
+        let al = l.alignment(t);
+        if sz > MAX_VALUE_SIZE || al > MAX_ALIGN { return Ty.Bad(BAD_AGG_LIMIT); }
+        let clamped_al = if al == 0 then 1u64 else al;
+        return Ty.Mem.{ size: sz as% u32, al: clamped_al as% u32 };
+    }
+    if tag == types.TK_STR || tag == types.TK_SLICE { return Ty.Bad(BAD_UNSIZED); }
+    if tag == types.TK_VECTOR || tag == types.TK_MASK { return classify_vec(m, t, tag); }
+    if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM { return Ty.Bad(BAD_GENERIC); }
+    return Ty.Bad(BAD_NO_LAYOUT);
+}
+
+pub fn classify_all(m: &model.Module, l: &layout.Layouts) -> vec.Vec<Ty> {
+    let n = m.types.len();
+    let mut out = vec.Vec::<Ty>.with_capacity(n);
+    for i in 0..n {
+        out.push(classify(m, l, i as% u32));
+    }
+    return out;
+}
+
+// Layout accessors for well-typed aggregate and pointer operations.
+pub fn lay_ok(l: &layout.Layouts, t: u32) -> bool {
+    return (t as usize) < l.len() && l.err(t) == layout.E_OK;
+}
+
+pub fn lay_of(l: &layout.Layouts, t: u32) -> (bool, u64, u64, u8) {
+    if !lay_ok(l, t) { return (false, 0, 1, layout.SH_NONE); }
+    let al = l.alignment(t);
+    return (true, l.size(t), if al == 0 then 1u64 else al, l.shape(t));
+}
+
+pub fn fields(l: &layout.Layouts, t: u32) -> usize {
+    if !lay_ok(l, t) || l.shape(t) != layout.SH_FIELDS { return 0; }
+    return match l.field_tys(t) {
+        Option.Some(ts) => ts.len(),
+        Option.None => 0,
+    };
+}
+
+pub fn field(l: &layout.Layouts, t: u32, k: usize) -> (bool, u64, u32) {
+    if !lay_ok(l, t) || l.shape(t) != layout.SH_FIELDS { return (false, 0, NONE); }
+    match (l.field_offs(t), l.field_tys(t)) {
+        (Option.Some(os), Option.Some(ts)) => {
+            if k >= ts.len() || k >= os.len() { return (false, 0, NONE); }
+            return (true, os[k], ts[k]);
+        }
+        _ => { return (false, 0, NONE); }
+    }
+}
+
+pub fn variants(l: &layout.Layouts, t: u32) -> u32 {
+    if !lay_ok(l, t) || l.shape(t) != layout.SH_ENUM { return 0; }
+    return l.variants(t);
+}
+
+pub fn variant_fields(l: &layout.Layouts, t: u32, v: u32) -> usize {
+    if !lay_ok(l, t) || l.shape(t) != layout.SH_ENUM { return 0; }
+    return match l.variant_tys(t, v) {
+        Option.Some(ts) => ts.len(),
+        Option.None => 0,
+    };
+}
+
+pub fn variant_field(l: &layout.Layouts, t: u32, v: u32, k: usize) -> (bool, u64, u32) {
+    if !lay_ok(l, t) || l.shape(t) != layout.SH_ENUM { return (false, 0, NONE); }
+    match (l.variant_offs(t, v), l.variant_tys(t, v)) {
+        (Option.Some(os), Option.Some(ts)) => {
+            if k >= ts.len() || k >= os.len() { return (false, 0, NONE); }
+            return (true, os[k], ts[k]);
+        }
+        _ => { return (false, 0, NONE); }
+    }
+}
+
+pub fn array(l: &layout.Layouts, m: &model.Module, t: u32) -> (bool, u32, u64, u64) {
+    if !lay_ok(l, t) { return (false, NONE, 0, 0); }
+    return match l.array(m, t) {
+        Option.Some((e, s, n)) => (true, e, s, n),
+        Option.None => (false, NONE, 0, 0),
+    };
+}
+
+pub fn pointee(m: &model.Module, t: u32) -> (bool, u32) {
+    if !vtypes.in_range(m, t) { return (false, NONE); }
+    let p = vtypes.pointee(m, t);
+    if p == NONE { return (false, NONE); }
+    return (true, p);
+}
+
+// Returns `(none_tag, some_tag, payload_ty)` for an `Option`-shaped two-variant enum.
+pub fn option_shape(m: &model.Module, sh: &[u32], t: u32) -> Option<(u32, u32, u32)> {
+    let (ok, vars) = vtypes.enum_variants(m, sh, t);
+    if !ok || vars.len() != 2 { return Option.None; }
+    let a = m.var_fields.row(vars[0] as usize);
+    let b = m.var_fields.row(vars[1] as usize);
+    if a.len() == 0 && b.len() == 1 { return Option.Some((0u32, 1u32, b[0])); }
+    if a.len() == 1 && b.len() == 0 { return Option.Some((1u32, 0u32, a[0])); }
+    return Option.None;
+}
+
+// Where a single argument travels under AAPCS64 (`X`, `V`, `XPair`, or outgoing `Stack` offset).
+pub enum Loc {
+    X(u8),
+    V(u8),
+    XPair(u8),
+    Stack(u32),
+}
+
+impl Copy for Loc {}
+
+impl Loc {
+    pub fn eq(self, other: Loc) -> bool {
+        return match (self, other) {
+            (Loc.X(a), Loc.X(b)) => a == b,
+            (Loc.V(a), Loc.V(b)) => a == b,
+            (Loc.XPair(a), Loc.XPair(b)) => a == b,
+            (Loc.Stack(a), Loc.Stack(b)) => a == b,
+            _ => false,
+        };
+    }
+}
+
+pub struct Arg {
+    pub loc: Loc,
+    pub by_ref: bool,
+}
+
+impl Copy for Arg {}
+
+impl Arg {
+    pub fn eq(self, other: Arg) -> bool {
+        return self.by_ref == other.by_ref && self.loc.eq(other.loc);
+    }
+}
+
+struct AbiCounters {
+    ngrn: u8,
+    nsrn: u8,
+    nsaa: u32,
+}
+
+fn next_arg(st: &mut AbiCounters, t: Ty) -> Arg {
+    match t {
+        Ty.Sc(s) if s.is_fp() => {
+            if st.nsrn < profile.NSRN_MAX {
+                let r = st.nsrn;
+                st.nsrn = st.nsrn + 1;
+                return Arg.{ loc: Loc.V(r), by_ref: false };
+            }
+            let off = st.nsaa;
+            st.nsaa = st.nsaa + 8;
+            return Arg.{ loc: Loc.Stack(off), by_ref: false };
+        }
+        Ty.Vec(v) => {
+            if st.nsrn < profile.NSRN_MAX {
+                let r = st.nsrn;
+                st.nsrn = st.nsrn + 1;
+                return Arg.{ loc: Loc.V(r), by_ref: false };
+            }
+            if v.size == 16 {
+                let off = align_up32(st.nsaa, 16);
+                st.nsaa = off + 16;
+                return Arg.{ loc: Loc.Stack(off), by_ref: false };
+            }
+            let off = st.nsaa;
+            st.nsaa = st.nsaa + 8;
+            return Arg.{ loc: Loc.Stack(off), by_ref: false };
+        }
+        Ty.Fat => {
+            if st.ngrn <= 6 {
+                let r = st.ngrn;
+                st.ngrn = st.ngrn + 2;
+                return Arg.{ loc: Loc.XPair(r), by_ref: false };
+            }
+            st.ngrn = profile.NGRN_MAX;
+            let off = st.nsaa;
+            st.nsaa = st.nsaa + 16;
+            return Arg.{ loc: Loc.Stack(off), by_ref: false };
+        }
+        _ => {
+            let by_ref = match t {
+                Ty.Mem.{ size: _, al: _ } => true,
+                _ => false,
+            };
+            if st.ngrn < profile.NGRN_MAX {
+                let r = st.ngrn;
+                st.ngrn = st.ngrn + 1;
+                return Arg.{ loc: Loc.X(r), by_ref: by_ref };
+            }
+            let off = st.nsaa;
+            st.nsaa = st.nsaa + 8;
+            return Arg.{ loc: Loc.Stack(off), by_ref: by_ref };
+        }
+    }
+}
+
+// Assigns argument locations in order (AAPCS64 NGRN / NSRN / NSAA); returns outgoing stack bytes.
+pub fn classify_args(tys: &[Ty], out: &mut vec.Vec<Arg>) -> u32 {
+    out.clear();
+    let mut st = AbiCounters.{ ngrn: 0, nsrn: 0, nsaa: 0 };
+    for i in 0..tys.len() {
+        out.push(next_arg(&mut st, tys[i]));
+    }
+    return st.nsaa;
+}
+
+// Classifies IR parameter type ids directly from the cached type table, optionally appending the
+// trailing closure environment word.
+pub fn classify_param_ids(all_tys: &[Ty], params: &[u32], trailing_env: bool, out: &mut vec.Vec<Arg>) -> u32 {
+    out.clear();
+    let mut st = AbiCounters.{ ngrn: 0, nsrn: 0, nsaa: 0 };
+    for i in 0..params.len() {
+        let tid = params[i] as usize;
+        let t = if tid < all_tys.len() then all_tys[tid] else Ty.Bad(BAD_TYPE_ID);
+        out.push(next_arg(&mut st, t));
+    }
+    if trailing_env {
+        out.push(next_arg(&mut st, Ty.Sc(Sc.usize_t())));
+    }
+    return st.nsaa;
+}
+
+// Where a function result travels.
+pub enum Ret {
+    None,
+    X0,
+    V0,
+    Q0,
+    X0X1,
+    Indirect,
+}
+
+impl Copy for Ret {}
+
+impl Ret {
+    pub fn eq(self, other: Ret) -> bool {
+        return match (self, other) {
+            (Ret.None, Ret.None) => true,
+            (Ret.X0, Ret.X0) => true,
+            (Ret.V0, Ret.V0) => true,
+            (Ret.Q0, Ret.Q0) => true,
+            (Ret.X0X1, Ret.X0X1) => true,
+            (Ret.Indirect, Ret.Indirect) => true,
+            _ => false,
+        };
+    }
+}
+
+pub fn ret(t: Option<Ty>) -> Ret {
+    return match t {
+        Option.None => Ret.None,
+        Option.Some(Ty.Sc(s)) if s.is_fp() => Ret.V0,
+        Option.Some(Ty.Sc(_)) => Ret.X0,
+        Option.Some(Ty.Fat) => Ret.X0X1,
+        Option.Some(Ty.Vec(_)) => Ret.Q0,
+        Option.Some(_) => Ret.Indirect,
+    };
+}
+
+pub fn ret_of(all_tys: &[Ty], rt: u32) -> Result<Ret, profile.Fault> {
+    if rt == NONE { return Result.Ok(Ret.None); }
+    let idx = rt as usize;
+    if idx >= all_tys.len() { return Result.Err(profile.bad("return type out of range")); }
+    let t = all_tys[idx];
+    return match t {
+        Ty.Bad(code) => Result.Err(ty_fault(code)),
+        _ => Result.Ok(ret(Option.Some(t))),
+    };
+}

@@ -296,6 +296,11 @@ pub fn cast_kind(op: u16) -> u8 {
     return 255;
 }
 
+// Whether op `op` is one of the six comparison operations.
+pub fn is_compare(op: u16) -> bool {
+    return op == ir_text_terminals.IR_T_KW_EQ || op == ir_text_terminals.IR_T_KW_NE || op == ir_text_terminals.IR_T_KW_LT || op == ir_text_terminals.IR_T_KW_LE || op == ir_text_terminals.IR_T_KW_GT || op == ir_text_terminals.IR_T_KW_GE;
+}
+
 // The significand digits of a float format.
 pub fn digits(f: u32) -> u32 {
     return if f == F16 then 11u32 else if f == BF16 then 8u32 else if f == F32 then 24u32 else 53u32;

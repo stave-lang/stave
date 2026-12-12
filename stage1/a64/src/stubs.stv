@@ -1,0 +1,486 @@
+// AArch64 compiler-emitted symbols and object-image helpers: string pool, static objects,
+// site/PC tables, `__stave_main`, `__stave_signal`, `__stave_thread_start`, and `__stave_fmod`.
+import asm;
+import cg;
+import inst;
+import be.layout;
+import be.link;
+import ir.bytes;
+import ir.model;
+import ir.types;
+import obj.dwarf;
+import obj.image;
+import obj.stub;
+import prims.col;
+import prims.xxhash;
+import std.mem;
+import std.vec;
+
+pub const MAIN: &str = "__stave_main";
+pub const SIGNAL: &str = "__stave_signal";
+pub const THREAD: &str = "__stave_thread_start";
+pub const SITE_TABLE: &str = "__stave_site_table";
+pub const SITE_STRINGS: &str = "__stave_site_strings";
+pub const PC_TABLE: &str = "__stave_pc_table";
+pub const FMOD: &str = "__stave_fmod";
+pub const STRINGS: &str = "__stave_strings";
+
+pub fn defined(img: &image.Image, r: u8, id: u32) -> Result<(), cg.Fault> {
+    if r == image.DEF_OK { return Result.Ok(()); }
+    let mut msg = vec.Vec::<u8>.new();
+    if r == image.DEF_UNKNOWN {
+        bytes.push_str(&mut msg, "unknown symbol id ");
+        bytes.push_u32(&mut msg, id);
+    } else if r == image.DEF_TWICE {
+        bytes.push_str(&mut msg, "symbol `");
+        if (id as usize) < img.len() { msg.extend_from_slice(img.name(id as usize)); }
+        bytes.push_str(&mut msg, "` defined twice");
+    } else {
+        bytes.push_str(&mut msg, "invalid option: alignment must be a power of two");
+    }
+    return Result.Err(cg.fault_bytes(cg.FK_OBJ, msg));
+}
+
+// Defines function symbol `id` with encoded body `code`, its relocations, and its source line rows.
+pub fn define_code(img: &mut image.Image, id: u32, code: &asm.FuncCode) -> Result<(), cg.Fault> {
+    let r = img.define_func(id, code.code.as_slice());
+    defined(img, r, id)?;
+    let rs = code.relocs.as_slice();
+    for k in 0..rs.len() {
+        let rc = rs[k];
+        if !rc.kind.is_valid() {
+            return Result.Err(cg.fault(cg.FK_OBJ, "bad relocation kind"));
+        }
+        if !img.add_reloc(rc.offset, rc.kind.obj_kind(), rc.sym, rc.addend) {
+            return Result.Err(cg.fault(cg.FK_OBJ, "relocation outside open body"));
+        }
+    }
+    let ls = code.lines.as_slice();
+    for k in 0..ls.len() {
+        let lr = ls[k];
+        let _ = img.add_row(lr.offset, lr.file, lr.line, lr.column);
+    }
+    return Result.Ok(());
+}
+
+pub fn func(img: &mut image.Image, name: &[u8], code: &asm.FuncCode) -> Result<u32, cg.Fault> {
+    let id = img.declare(name);
+    define_code(img, id, code)?;
+    return Result.Ok(id);
+}
+
+pub fn rodata(img: &mut image.Image, name: &[u8], b: &[u8], al: u32) -> Result<u32, cg.Fault> {
+    let id = img.declare(name);
+    let r = img.define_rodata(id, b, al);
+    defined(img, r, id)?;
+    return Result.Ok(id);
+}
+
+pub fn finish(a: asm.Asm) -> Result<asm.FuncCode, cg.Fault> {
+    match a.finish() {
+        Result.Ok(c) => { return Result.Ok(c); }
+        Result.Err(e) => {
+            let mut msg = vec.Vec::<u8>.new();
+            asm.push_error(&mut msg, &e);
+            return Result.Err(cg.fault_bytes(cg.FK_ENCODE, msg));
+        }
+    }
+}
+
+// Emits the single `__stave_strings` pool (even if empty) and returns `(sym, str_off)`.
+pub fn strings(m: &model.Module, img: &mut image.Image) -> Result<(u32, vec.Vec<u32>), cg.Fault> {
+    let ns = m.strs.rows();
+    let mut offs = vec.Vec::<u32>.with_capacity(ns);
+    let mut blob = vec.Vec::<u8>.new();
+    for s in 0..ns {
+        offs.push(blob.len() as% u32);
+        blob.extend_from_slice(m.strs.row(s));
+    }
+    let sym = rodata(img, mem.str_bytes(STRINGS), blob.as_slice(), 1)?;
+    return Result.Ok((sym, offs));
+}
+
+// Declares every static first so address words may target later statics, then defines `.bss`/`.data`.
+pub fn statics(m: &model.Module, l: &layout.Layouts, str_sym: u32, str_off: &[u32], img: &mut image.Image) -> Result<vec.Vec<u32>, cg.Fault> {
+    let ns = m.st_ty.len();
+    let mut out = vec.Vec::<u32>.with_capacity(ns);
+    let mut name = vec.Vec::<u8>.new();
+    for i in 0..ns {
+        name.clear();
+        link.static_symbol(m, i, false, &mut name);
+        if img.lookup(name.as_slice()) != image.NONE {
+            name.clear();
+            link.static_symbol(m, i, true, &mut name);
+        }
+        out.push(img.declare(name.as_slice()));
+    }
+    for i in 0..ns {
+        let sym = out.as_slice()[i];
+        let t = m.st_ty.as_slice()[i];
+        let mut sz: u64 = 0;
+        match l.size_of(t) {
+            Option.Some(s) => { sz = s; }
+            Option.None => {
+                let mut msg = vec.Vec::<u8>.new();
+                bytes.push_str(&mut msg, "static ");
+                msg.extend_from_slice(m.st_path.row(i));
+                bytes.push_str(&mut msg, ": ");
+                bytes.push_str(&mut msg, layout.error_msg(l.err(t)));
+                return Result.Err(cg.fault_bytes(cg.FK_UNSUPPORTED, msg));
+            }
+        }
+        let al0 = l.alignment(t);
+        let al = if al0 == 0 then 1u64 else al0;
+        if al > 0xffff_ffffu64 { return Result.Err(cg.unsup("static alignment")); }
+        let n = if sz == 0 then 1u64 else sz;
+        let nref = m.st_ref_n.as_slice()[i] as usize;
+        let dl = m.st_data_lo.as_slice()[i] as usize;
+        let dn = m.st_data_n.as_slice()[i] as usize;
+        let mut b = vec.Vec::<u8>.with_capacity(n as usize);
+        for _ in 0..n {
+            b.push(0);
+        }
+        for r in dl..dl + dn {
+            let at = m.data_off.as_slice()[r] as usize;
+            let d = m.data_bytes.row(r);
+            for k in 0..d.len() {
+                if at + k < b.len() { b.as_mut_slice()[at + k] = d[k]; }
+            }
+        }
+        let mut zero = true;
+        for k in 0..b.len() {
+            if b.as_slice()[k] != 0 {
+                zero = false;
+                break;
+            }
+        }
+        if nref == 0 && zero {
+            let r = img.define_bss(sym, n, al as% u32);
+            defined(img, r, sym)?;
+            continue;
+        }
+        let rl = m.st_ref_lo.as_slice()[i] as usize;
+        let mut tgts = vec.Vec::<u32>.with_capacity(nref);
+        let mut adds = vec.Vec::<i64>.with_capacity(nref);
+        for r in rl..rl + nref {
+            let to = m.ref_to.as_slice()[r] as usize;
+            let rk = m.ref_kind.as_slice()[r];
+            let ra = m.ref_add.as_slice()[r] as i64;
+            if rk == model.REF_STR {
+                if to >= str_off.len() { return Result.Err(cg.unsup("static address word target")); }
+                tgts.push(str_sym);
+                adds.push((str_off[to] as i64) + ra);
+            } else {
+                if to >= ns { return Result.Err(cg.unsup("static address word target")); }
+                tgts.push(out.as_slice()[to]);
+                adds.push(ra);
+            }
+        }
+        let r = img.define_data(sym, b.as_slice(), al as% u32);
+        defined(img, r, sym)?;
+        for k in 0..nref {
+            let row = rl + k;
+            let _ = img.add_reloc(m.ref_off.as_slice()[row], image.R_ABS64, tgts.as_slice()[k], adds.as_slice()[k]);
+        }
+    }
+    return Result.Ok(out);
+}
+
+// Appends the normalized file path used by DWARF directory/name splitting.
+pub fn push_file_path(out: &mut vec.Vec<u8>, p: &[u8]) {
+    let at = link.split_file(p);
+    let dir = if at == 0 then mem.str_bytes(".") else &p[0..at - 1];
+    let name = &p[at..p.len()];
+    if !dir.eq(mem.str_bytes(".")) && dir.len() > 0 {
+        out.extend_from_slice(dir);
+        out.push(47);
+    }
+    out.extend_from_slice(name);
+}
+
+struct StrPool {
+    blob: vec.Vec<u8>,
+    offs: vec.Vec<u32>,
+    lens: vec.Vec<u32>,
+    slots: vec.Vec<u32>,
+}
+
+impl StrPool {
+    fn new() -> StrPool {
+        return StrPool.{
+            blob: vec.Vec::<u8>.new(),
+            offs: vec.Vec::<u32>.new(),
+            lens: vec.Vec::<u32>.new(),
+            slots: col.filled(128, cg.NONE),
+        };
+    }
+
+    fn intern(&mut self, s: &[u8]) -> u32 {
+        let mask = self.slots.len() - 1;
+        let mut at = (xxhash.hash32(s, 0) as usize) & mask;
+        loop {
+            let id = self.slots.as_slice()[at];
+            if id == cg.NONE { break; }
+            let o = self.offs.as_slice()[id as usize] as usize;
+            let n = self.lens.as_slice()[id as usize] as usize;
+            if self.blob.as_slice()[o..o + n].eq(s) { return o as% u32; }
+            at = (at + 1) & mask;
+        }
+        let off = self.blob.len() as% u32;
+        let len = s.len() as% u32;
+        let id = self.offs.len() as% u32;
+        self.offs.push(off);
+        self.lens.push(len);
+        self.blob.extend_from_slice(s);
+        self.slots.as_mut_slice()[at] = id;
+        if self.offs.len() * 2 > self.slots.len() {
+            let cap = self.slots.len() * 2;
+            let nm = cap - 1;
+            let mut next = col.filled(cap, cg.NONE);
+            for k in 0..self.offs.len() {
+                let ko = self.offs.as_slice()[k] as usize;
+                let kn = self.lens.as_slice()[k] as usize;
+                let mut p = (xxhash.hash32(&self.blob.as_slice()[ko..ko + kn], 0) as usize) & nm;
+                while next.as_slice()[p] != cg.NONE {
+                    p = (p + 1) & nm;
+                }
+                next.as_mut_slice()[p] = k as% u32;
+            }
+            self.slots = next;
+        }
+        return off;
+    }
+}
+
+// Declares `__stave_site_strings` and `__stave_site_table`, interns all site strings, records
+// `img.add_file` line-table positions, and defines both read-only tables.
+pub fn site_table(m: &model.Module, img: &mut image.Image) -> Result<(u32, vec.Vec<u32>, vec.Vec<u32>, vec.Vec<u32>), cg.Fault> {
+    let ns = m.site_line.len();
+    let mut lf = vec.Vec::<u32>.with_capacity(ns);
+    let mut ll = vec.Vec::<u32>.with_capacity(ns);
+    let mut lc = vec.Vec::<u32>.with_capacity(ns);
+    let mut pool = StrPool.new();
+    let mut rows = vec.Vec::<u8>.with_capacity(8 + 32 * ns);
+    stub.push64(&mut rows, ns as u64);
+    let mut rel_off = vec.Vec::<u32>.with_capacity(2 * ns);
+    let mut rel_add = vec.Vec::<i64>.with_capacity(2 * ns);
+    let site_strs = img.declare(mem.str_bytes(SITE_STRINGS));
+    for s in 0..ns {
+        let fpath = m.site_file.row(s);
+        let split = link.split_file(fpath);
+        let dir = if split == 0 then mem.str_bytes(".") else &fpath[0..split - 1];
+        let name = &fpath[split..fpath.len()];
+        lf.push(img.add_file(dir, name));
+        ll.push(m.site_line.as_slice()[s]);
+        lc.push(m.site_col.as_slice()[s]);
+        let fn_name = m.site_fn.row(s);
+        let fo = pool.intern(fpath);
+        let no = pool.intern(fn_name);
+        let at = rows.len() as% u32;
+        rel_off.push(at);
+        rel_add.push(fo as i64);
+        rel_off.push(at + 16);
+        rel_add.push(no as i64);
+        stub.push64(&mut rows, 0);
+        dwarf.push32(&mut rows, fpath.len() as% u32);
+        dwarf.push32(&mut rows, m.site_line.as_slice()[s]);
+        stub.push64(&mut rows, 0);
+        dwarf.push32(&mut rows, fn_name.len() as% u32);
+        dwarf.push32(&mut rows, m.site_col.as_slice()[s]);
+    }
+    let rs = img.define_rodata(site_strs, pool.blob.as_slice(), 1);
+    defined(img, rs, site_strs)?;
+    let tbl = rodata(img, mem.str_bytes(SITE_TABLE), rows.as_slice(), 8)?;
+    for k in 0..rel_off.len() {
+        let _ = img.add_reloc(rel_off.as_slice()[k], image.R_ABS64, site_strs, rel_add.as_slice()[k]);
+    }
+    return Result.Ok((tbl, lf, ll, lc));
+}
+
+// Defines `__stave_pc_table` with `R_ABS64_BODY` relocations so rows point past jump stubs.
+pub fn pc_table(img: &mut image.Image, row_sym: &[u32], row_site: &[u32]) -> Result<u32, cg.Fault> {
+    let n = row_sym.len();
+    let mut b = vec.Vec::<u8>.with_capacity(8 + 16 * n);
+    stub.push64(&mut b, n as u64);
+    for k in 0..n {
+        stub.push64(&mut b, 0);
+        dwarf.push32(&mut b, row_site[k]);
+        dwarf.push32(&mut b, 0);
+    }
+    let id = rodata(img, mem.str_bytes(PC_TABLE), b.as_slice(), 8)?;
+    for k in 0..n {
+        let _ = img.add_reloc((8 + 16 * k) as% u32, image.R_ABS64_BODY, row_sym[k], 0);
+    }
+    return Result.Ok(id);
+}
+
+// `__stave_main(arg) -> usize`: calls `main`, sign-extending `i32` or returning 0 for unit.
+pub fn stave_main(m: &model.Module, img: &mut image.Image, f: u32, sym: u32) -> Result<u32, cg.Fault> {
+    if sym == cg.NONE { return Result.Err(cg.bad("main has no symbol")); }
+    if (f as usize) >= m.fns() { return Result.Err(cg.bad("unknown main")); }
+    if m.fn_params.row_len(f as usize) != 0 { return Result.Err(cg.unsup("main with parameters")); }
+    let ret = m.fn_ret.as_slice()[f as usize];
+    let mut a = asm.Asm.new();
+    cg.ck(a.stp(cg.X, asm.FP, asm.LR, inst.Addr.Pre(cg.SP, -16)))?;
+    cg.ck(a.mov(cg.X, asm.FP, cg.SP))?;
+    a.bl_sym(sym);
+    if ret == cg.NONE {
+        cg.ck(a.mov_imm(cg.X, cg.xr(0), 0))?;
+    } else {
+        let tag = m.types.tag_of(ret);
+        if tag == types.TK_TUPLE && m.types.x(ret).len() == 0 {
+            cg.ck(a.mov_imm(cg.X, cg.xr(0), 0))?;
+        } else if tag == types.TK_INT {
+            if m.types.is_signed(ret) && m.types.int_bits(ret) == 32 {
+                cg.ck(a.sxt(cg.X, cg.xr(0), cg.xr(0), inst.Ext.W))?;
+            }
+        } else {
+            return Result.Err(cg.unsup("main must return an integer or unit"));
+        }
+    }
+    cg.ck(a.ldp(cg.X, asm.FP, asm.LR, inst.Addr.Post(cg.SP, 16)))?;
+    a.ret();
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(MAIN), &code);
+}
+
+pub fn signal_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
+    let mut a = asm.Asm.new();
+    cg.ck(a.mov(cg.W, cg.xr(0), cg.xr(0)))?;
+    a.b_sym(target);
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(SIGNAL), &code);
+}
+
+pub fn thread_stub(img: &mut image.Image, target: u32) -> Result<u32, cg.Fault> {
+    let mut a = asm.Asm.new();
+    a.b_sym(target);
+    let code = finish(a)?;
+    return func(img, mem.str_bytes(THREAD), &code);
+}
+
+// `__stave_fmod(x: f64, y: f64) -> f64` in `d0`, clobbering `x0..x10` and `v2`.
+pub fn fmod_code() -> Result<asm.FuncCode, cg.Fault> {
+    let mut a = asm.Asm.new();
+    let ux = cg.xr(0);
+    let uy = cg.xr(1);
+    let ex = cg.xr(2);
+    let ey = cg.xr(3);
+    let sx = cg.xr(4);
+    let t5 = cg.xr(5);
+    let t6 = cg.xr(6);
+    let t7 = cg.xr(7);
+    let t9 = cg.xr(9);
+    let t10 = cg.xr(10);
+    let d0 = cg.vr(0);
+    let d1 = cg.vr(1);
+    let d2 = cg.vr(2);
+    let w64 = cg.X;
+    let l_nan = a.new_label();
+    let l_zero = a.new_label();
+    let l_ret = a.new_label();
+    let l_main = a.new_label();
+    cg.ck(a.fmov_to_gpr(asm.Fp.D, ux, d0))?;
+    cg.ck(a.fmov_to_gpr(asm.Fp.D, uy, d1))?;
+    cg.ck(a.ubfm(w64, ex, ux, 52, 62))?;
+    cg.ck(a.ubfm(w64, ey, uy, 52, 62))?;
+    cg.ck(a.shift_imm(inst.Shift.Lsr, w64, sx, ux, 63))?;
+    cg.ck(a.shift_imm(inst.Shift.Lsl, w64, t5, uy, 1))?;
+    cg.ck(a.cbz(w64, t5, l_nan))?;
+    cg.ck(a.mov_imm(w64, t6, 0xffe0_0000_0000_0000u64))?;
+    cg.ck(a.cmp(w64, t5, t6))?;
+    cg.ck(a.b_cond(asm.Cond.Hi, l_nan))?;
+    cg.ck(a.cmp_imm(w64, ex, 0x7ff))?;
+    cg.ck(a.b_cond(asm.Cond.Eq, l_nan))?;
+    cg.ck(a.shift_imm(inst.Shift.Lsl, w64, t7, ux, 1))?;
+    cg.ck(a.cmp(w64, t7, t5))?;
+    cg.ck(a.b_cond(asm.Cond.Hi, l_main))?;
+    cg.ck(a.b_cond(asm.Cond.Eq, l_zero))?;
+    cg.ck(a.b(l_ret))?;
+    cg.ck(a.bind(l_main))?;
+    for k in 0..2usize {
+        let u = if k == 0 then ux else uy;
+        let e = if k == 0 then ex else ey;
+        let l_norm = a.new_label();
+        let l_ok = a.new_label();
+        let l_loop = a.new_label();
+        let l_done = a.new_label();
+        cg.ck(a.cbnz(w64, e, l_norm))?;
+        cg.ck(a.shift_imm(inst.Shift.Lsl, w64, t9, u, 12))?;
+        cg.ck(a.bind(l_loop))?;
+        cg.ck(a.tbnz(t9, 63, l_done))?;
+        cg.ck(a.addsub_imm(inst.AddSub.Sub, w64, e, e, 1))?;
+        cg.ck(a.shift_imm(inst.Shift.Lsl, w64, t9, t9, 1))?;
+        cg.ck(a.b(l_loop))?;
+        cg.ck(a.bind(l_done))?;
+        cg.ck(a.neg(w64, t10, e))?;
+        cg.ck(a.addsub_imm(inst.AddSub.Add, w64, t10, t10, 1))?;
+        cg.ck(a.shift_reg(inst.Shift.Lsl, w64, u, u, t10))?;
+        cg.ck(a.b(l_ok))?;
+        cg.ck(a.bind(l_norm))?;
+        cg.ck(a.logic_imm(inst.Logic.And, w64, u, u, 0x000f_ffff_ffff_ffffu64))?;
+        cg.ck(a.logic_imm(inst.Logic.Orr, w64, u, u, 0x0010_0000_0000_0000u64))?;
+        cg.ck(a.bind(l_ok))?;
+    }
+    let l_loop = a.new_label();
+    let l_after = a.new_label();
+    let l_skip = a.new_label();
+    cg.ck(a.bind(l_loop))?;
+    cg.ck(a.cmp(w64, ex, ey))?;
+    cg.ck(a.b_cond(asm.Cond.Le, l_after))?;
+    cg.ck(a.addsub_reg(inst.AddSub.Subs, w64, t9, ux, uy, inst.Shift.Lsl, 0))?;
+    cg.ck(a.b_cond(asm.Cond.Mi, l_skip))?;
+    cg.ck(a.cbz(w64, t9, l_zero))?;
+    cg.ck(a.mov(w64, ux, t9))?;
+    cg.ck(a.bind(l_skip))?;
+    cg.ck(a.shift_imm(inst.Shift.Lsl, w64, ux, ux, 1))?;
+    cg.ck(a.addsub_imm(inst.AddSub.Sub, w64, ex, ex, 1))?;
+    cg.ck(a.b(l_loop))?;
+    cg.ck(a.bind(l_after))?;
+    let l_2 = a.new_label();
+    cg.ck(a.addsub_reg(inst.AddSub.Subs, w64, t9, ux, uy, inst.Shift.Lsl, 0))?;
+    cg.ck(a.b_cond(asm.Cond.Mi, l_2))?;
+    cg.ck(a.cbz(w64, t9, l_zero))?;
+    cg.ck(a.mov(w64, ux, t9))?;
+    cg.ck(a.bind(l_2))?;
+    let l_nl = a.new_label();
+    let l_3 = a.new_label();
+    cg.ck(a.bind(l_nl))?;
+    cg.ck(a.shift_imm(inst.Shift.Lsr, w64, t9, ux, 52))?;
+    cg.ck(a.cbnz(w64, t9, l_3))?;
+    cg.ck(a.shift_imm(inst.Shift.Lsl, w64, ux, ux, 1))?;
+    cg.ck(a.addsub_imm(inst.AddSub.Sub, w64, ex, ex, 1))?;
+    cg.ck(a.b(l_nl))?;
+    cg.ck(a.bind(l_3))?;
+    let l_sub = a.new_label();
+    let l_sign = a.new_label();
+    cg.ck(a.cmp_imm(w64, ex, 0))?;
+    cg.ck(a.b_cond(asm.Cond.Le, l_sub))?;
+    cg.ck(a.mov_imm(w64, t9, 1u64 << 52u64))?;
+    cg.ck(a.sub(w64, ux, ux, t9))?;
+    cg.ck(a.logic_reg(inst.Logic.Orr, w64, ux, ux, ex, inst.Shift.Lsl, 52))?;
+    cg.ck(a.b(l_sign))?;
+    cg.ck(a.bind(l_sub))?;
+    cg.ck(a.neg(w64, t9, ex))?;
+    cg.ck(a.addsub_imm(inst.AddSub.Add, w64, t9, t9, 1))?;
+    cg.ck(a.shift_reg(inst.Shift.Lsr, w64, ux, ux, t9))?;
+    cg.ck(a.bind(l_sign))?;
+    cg.ck(a.logic_reg(inst.Logic.Orr, w64, ux, ux, sx, inst.Shift.Lsl, 63))?;
+    cg.ck(a.fmov_from_gpr(asm.Fp.D, d0, ux))?;
+    a.ret();
+    cg.ck(a.bind(l_nan))?;
+    a.fp_bin(inst.FpBin.Mul, asm.Fp.D, d2, d0, d1);
+    a.fp_bin(inst.FpBin.Div, asm.Fp.D, d0, d2, d2);
+    a.ret();
+    cg.ck(a.bind(l_zero))?;
+    cg.ck(a.fmov_from_gpr(asm.Fp.D, d2, asm.ZR))?;
+    a.fp_bin(inst.FpBin.Mul, asm.Fp.D, d0, d2, d0);
+    cg.ck(a.bind(l_ret))?;
+    a.ret();
+    return finish(a);
+}
+
+pub fn fmod(img: &mut image.Image) -> Result<u32, cg.Fault> {
+    let code = fmod_code()?;
+    return func(img, mem.str_bytes(FMOD), &code);
+}

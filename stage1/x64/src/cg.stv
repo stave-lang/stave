@@ -29,6 +29,7 @@ import asm;
 import inst;
 import lay;
 import be.layout;
+import be.link;
 import ir.arith;
 import ir.bytes;
 import ir.features;
@@ -315,20 +316,7 @@ pub struct Opnd {
 impl Copy for Opnd {}
 
 // A run of operands: rows `lo .. lo + n` of the module's operand columns.
-pub struct Args {
-    pub lo: u32,
-    pub n: u32,
-}
-
-impl Copy for Args {}
-
-impl Args {
-    // The run without its first `k` operands (empty when it has no more).
-    pub fn rest(self, k: u32) -> Args {
-        if k >= self.n { return Args.{ lo: self.lo + self.n, n: 0 }; }
-        return Args.{ lo: self.lo + k, n: self.n - k };
-    }
-}
+pub type Args = link.Args;
 
 // A register of one of the three files; a mask register is its number.
 pub enum R {
@@ -726,16 +714,16 @@ impl Cg {
     // ---- instructions and operands
 
     pub fn op(&self, i: u32) -> u16 {
-        return self.m.ins_op.as_slice()[i as usize];
+        return link.ins_op(self.m, i);
     }
 
     // The result type and result value of instruction i (`NONE`: none).
     pub fn ins_ty(&self, i: u32) -> u32 {
-        return self.m.ins_ty.as_slice()[i as usize];
+        return link.ins_ty(self.m, i);
     }
 
     pub fn ins_res(&self, i: u32) -> u32 {
-        return self.m.ins_res.as_slice()[i as usize];
+        return link.ins_res(self.m, i);
     }
 
     pub fn args(&self, i: u32) -> Args {
