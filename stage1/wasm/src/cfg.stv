@@ -9,6 +9,7 @@
 import abi;
 import isel;
 import leb;
+import simd;
 import be.blocks;
 import be.layout;
 import ir.model;
@@ -225,6 +226,9 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
         cx.agg_scratch_off = cx.alloc_frame(max_agg_scr, 8);
         cx.agg_scratch_size = max_agg_scr;
     }
+    if simd.fn_needs_vec_scratch(m, bd, ord) {
+        cx.vec_scratch_off = cx.alloc_frame(128, 16);
+    }
 }
 
 struct RangeStep {
@@ -293,7 +297,17 @@ fn emit_dispatch_range(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], disp_of:
 fn emit_block(cx: &mut isel.Cx, bd: &blocks.Body, bi: usize, disp_of: &[u32]) {
     let (il, ih) = bd.insts(cx.m, bi);
     for i in il..ih {
-        isel.select(cx, i);
+        let op = cx.m.ins_op.as_slice()[i];
+        if simd.is_vec_op(op) {
+            simd.select_vec(cx, i);
+        } else {
+            isel.select(cx, i);
+            if op == tk.IR_T_KW_LOAD && !cx.failed() {
+                let lty = cx.m.ins_ty.as_slice()[i];
+                let lres = cx.m.ins_res.as_slice()[i];
+                simd.norm_loaded_masks(cx, lty, lres);
+            }
+        }
         if cx.failed() { return; }
     }
     emit_term(cx, bd, bi, disp_of);

@@ -59,6 +59,11 @@ EOF
 
 cat > "$OUT/prog/src/main.stv" <<'EOF'
 import std.debug;
+import std.fmt;
+import std.hash;
+import std.map;
+import std.mem;
+import std.slice;
 import std.string;
 import std.vec;
 
@@ -98,11 +103,63 @@ fn main() {
     debug.assert(sw == 104, "switch check");
     let s = f"sum={total} sw={sw}";
     debug.assert(s.len() > 0, "fstring check");
+
+    // std.slice, std.map, std.string, std.fmt, std.hash + user SIMD checks.
+    let mut b1 = [0u8; 40];
+    (&mut b1[0..40]).fill(0x5a);
+    let mut b2 = [0u8; 40];
+    (&mut b2[0..40]).copy_from(&b1[0..40]);
+    debug.assert((&b1[0..40]).eq(&b2[0..40]), "slice fill/eq/copy_from");
+    b2[37] = 0x99;
+    debug.assert(!(&b1[0..40]).eq(&b2[0..40]), "slice neq tail");
+    match (&b2[0..40]).find(0x99) {
+        Option.Some(pos) => { debug.assert(pos == 37, "slice find"); }
+        Option.None => { debug.assert(false, "slice find expected Some"); }
+    }
+
+    let mut mp = map.HashMap::<u32, u64>.new();
+    let _ = mp.insert(7, 700);
+    let _ = mp.insert(42, 4200);
+    debug.assert(mp.contains_key(&7) && *mp.get(&42).unwrap() == 4200, "map get");
+
+    let mut h = hash.Hasher.new();
+    h.write_u32(42);
+    h.write_bytes(mem.str_bytes("wasm-p1"));
+    debug.assert(h.finish() != 0, "hash finish");
+
+    let mut sb = string.String.new();
+    fmt.write_i64(&mut sb, -12345);
+    debug.assert(mem.str_bytes(sb.as_str()).eq(mem.str_bytes("-12345")), "fmt write_i64");
+
+    // Explicit SIMD types: u8x16, u16x8, u32x4, i32x4, f32x4, u8x4, mask.
+    let va = u8x16.splat(200);
+    let vb = u8x16.splat(100);
+    let vsat = va +| vb;
+    let vwrap = va +% vb;
+    let mut u8out = [0u8; 16];
+    vsat.store(&mut u8out[0..16], 0);
+    debug.assert(u8out[0] == 255 && vwrap.reduce_min() == 44, "u8x16 sat/wrap");
+    let ma = vsat == u8x16.splat(255);
+    let mb = ma ^ mask8x16.none();
+    debug.assert(ma.to_bits() == 0xffff && mb.to_bits() == 0xffff && (ma & mask8x16.all()).to_bits() == 0xffff, "mask checks");
+
+    let fin = [1.0f32, 4.0f32, 9.0f32, 16.0f32];
+    let f0 = f32x4.load(&fin[0..4], 0);
+    let fs = f0.sqrt();
+    let mut fout = [0.0f32; 4];
+    fs.store(&mut fout[0..4], 0);
+    debug.assert(fout[0] == 1.0f32 && fout[3] == 4.0f32, "f32x4 sqrt");
+
+    let s4 = u8x4.splat(10) +% u8x4.splat(20);
+    let mut s4out = [0u8; 4];
+    s4.store(&mut s4out[0..4], 0);
+    debug.assert(s4out[2] == 30, "u8x4 sub-128 fallback");
 }
 EOF
 
 "$S1" check "$OUT/prog" --target wasm32
 "$S1" build "$OUT/prog" --target wasm32 -o "$OUT/prog-dbg.wasm"
+"$S1" build "$OUT/prog" --target wasm32+simd128 -o "$OUT/prog-simd128.wasm"
 "$S1" build "$OUT/prog" --release --target wasm32 -o "$OUT/prog-rel.wasm"
 "$S1" ir emit "$OUT/prog" --target wasm32 -o "$OUT/prog.ir"
 "$S1" ir build "$OUT/prog.ir" -o "$OUT/prog-ir.wasm"
@@ -116,7 +173,12 @@ EOF
 
 cat > "$OUT/reactor/src/lib.stv" <<'EOF'
 import std.debug;
+import std.fmt;
+import std.hash;
+import std.map;
 import std.mem;
+import std.slice;
+import std.string;
 import std.sync;
 import std.vec;
 
@@ -273,6 +335,51 @@ pub extern "C" fn panic_bounds(idx: u32) -> u32 {
 pub extern "C" fn panic_overflow(a: i32, b: i32) -> i32 {
     return a + b;
 }
+
+pub extern "C" fn simd_exercise(seed: u32) -> u32 {
+    let u8a = u8x16.splat((seed & 0xff) as% u8);
+    let u8b = u8x16.splat(30u8);
+    let u8_s = (u8a +| u8b) +% u8x16.splat(1u8);
+    let m8 = u8_s == u8a;
+    let picked8 = m8.select(u8_s, u8x16.splat(7u8));
+
+    let u16a = u16x8.splat(1000u16);
+    let u16b = u16x8.splat(200u16);
+    let u16c = u16a +% u16b;
+
+    let u32a = u32x4.splat(seed +% 10u32);
+    let u32b = u32x4.splat(3u32);
+    let u32c = u32a *% u32b;
+
+    let i32a = i32x4.splat(-5i32);
+    let i32b = i32a.abs_wrap() +% i32x4.splat(2i32);
+
+    let fin = [1.25f32, 4.75f32, 9.0f32, 16.0f32];
+    let f32a = f32x4.load(&fin[0..4], 0);
+    let f32b = f32a.floor() + f32x4.splat(0.5f32);
+    let f32c = f32b.min(f32x4.splat(10.0f32)).max(f32x4.splat(2.0f32));
+
+    let sub4 = u8x4.splat(11u8) +% u8x4.splat(22u8);
+
+    // Exercise std.slice + std.map + std.string + std.fmt + std.hash.
+    let mut sbuf = [0u8; 48];
+    (&mut sbuf[0..48]).fill(0x2a);
+    let mut cbuf = [0u8; 48];
+    (&mut cbuf[0..48]).copy_from(&sbuf[0..48]);
+    debug.assert((&sbuf[0..48]).eq(&cbuf[0..48]), "reactor slice eq");
+    cbuf[41] = 0x7e;
+    debug.assert((&cbuf[0..48]).find(0x7e).unwrap() == 41, "reactor slice find");
+
+    let mut mp = map.HashMap::<u32, u32>.new();
+    let _ = mp.insert(seed, u32c.reduce_min());
+    let mut strb = string.String.new();
+    fmt.write_u64(&mut strb, (*mp.get(&seed).unwrap()) as u64);
+    let mut h = hash.Hasher.new();
+    h.write_bytes(mem.str_bytes(strb.as_str()));
+    let hv = (h.finish() & 0xffff) as% u32;
+
+    return (picked8.reduce_add_wrap() as u32) +% (u16c.reduce_add_wrap() as u32) +% (i32b.reduce_add_wrap() as% u32) +% ((f32c.reduce_add() as| i32) as% u32) +% (sub4.reduce_add_wrap() as u32) +% (m8.to_bits() as u32) +% hv;
+}
 EOF
 
 "$S1" check "$OUT/reactor" --target wasm32
@@ -298,7 +405,86 @@ function loadWasm(name) {
   return mod;
 }
 
-for (const progName of ['prog-dbg.wasm', 'prog-rel.wasm', 'prog-ir.wasm', 'prog-betool.wasm']) {
+function readUleb(bytes, pos) {
+  let res = 0;
+  let shift = 0;
+  while (true) {
+    const b = bytes[pos.i++];
+    res |= (b & 0x7f) << shift;
+    if ((b & 0x80) === 0) return res >>> 0;
+    shift += 7;
+  }
+}
+
+function hasSimd128InCode(bytes) {
+  let pos = 8;
+  while (pos < bytes.length) {
+    const id = bytes[pos++];
+    const size = readUleb(bytes, { get i() { return pos; }, set i(v) { pos = v; } });
+    const end = pos + size;
+    if (id === 10) {
+      // Quick, exact scan of function bodies after local decls: walk WASM instructions.
+      let p = pos;
+      const fnCount = readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+      for (let f = 0; f < fnCount; f++) {
+        const bSize = readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+        const bEnd = p + bSize;
+        const declCnt = readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+        for (let d = 0; d < declCnt; d++) {
+          readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+          p++; // valtype
+        }
+        while (p < bEnd) {
+          const op = bytes[p++];
+          if (op === 0xfd) return true;
+          if (op === 0x02 || op === 0x03 || op === 0x04) {
+            // blocktype (s33 LEB; single byte 0x40 / 0x7x)
+            const bt = bytes[p++];
+            if ((bt & 0x80) !== 0 && bt !== 0x40 && bt < 0x70) { while (bytes[p++] & 0x80) {} }
+          } else if (op === 0x0c || op === 0x0d || op === 0x10 || (op >= 0x20 && op <= 0x24) || op === 0x3f || op === 0x40) {
+            readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+          } else if (op === 0x0e) {
+            const n = readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+            for (let k = 0; k <= n; k++) readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+          } else if (op === 0x11) {
+            readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+            readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+          } else if (op === 0x1c) {
+            const n = readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+            p += n;
+          } else if (op >= 0x28 && op <= 0x3e) {
+            readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+            readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+          } else if (op === 0x41 || op === 0x42) {
+            while (bytes[p++] & 0x80) {}
+          } else if (op === 0x43) {
+            p += 4;
+          } else if (op === 0x44) {
+            p += 8;
+          } else if (op === 0xfc) {
+            const sub = readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } });
+            if (sub === 10 || sub === 11) { p += 2; }
+            else if (sub === 8 || sub === 12) { readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } }); p++; }
+            else if (sub === 9 || sub === 13 || sub === 14) { readUleb(bytes, { get i() { return p; }, set i(v) { p = v; } }); }
+          }
+        }
+        p = bEnd;
+      }
+      return false;
+    }
+    pos = end;
+  }
+  return false;
+}
+
+for (const progName of ['prog-dbg.wasm', 'prog-simd128.wasm', 'prog-rel.wasm', 'prog-ir.wasm', 'prog-betool.wasm']) {
+  const bytes = fs.readFileSync(`${dir}/${progName}`);
+  const hasFd = hasSimd128InCode(bytes);
+  if (progName === 'prog-simd128.wasm') {
+    assert.equal(hasFd, true, `${progName}: expected 0xFD SIMD instructions`);
+  } else if (progName === 'prog-dbg.wasm') {
+    assert.equal(hasFd, false, `${progName}: expected zero 0xFD instructions on plain wasm32`);
+  }
   const mod = loadWasm(progName);
   const inst = new WebAssembly.Instance(mod, { env: {} });
   assert.ok(inst.exports.memory instanceof WebAssembly.Memory, `${progName}: memory export`);
@@ -316,6 +502,12 @@ for (const rName of [
   'reactor-ir.wasm',
   'reactor-betool.wasm',
 ]) {
+  const rBytes = fs.readFileSync(`${dir}/${rName}`);
+  if (rName === 'reactor-simd128.wasm') {
+    assert.equal(hasSimd128InCode(rBytes), true, `${rName}: expected 0xFD SIMD instructions`);
+  } else if (rName === 'reactor-dbg.wasm') {
+    assert.equal(hasSimd128InCode(rBytes), false, `${rName}: expected zero 0xFD instructions on plain wasm32`);
+  }
   const mod = loadWasm(rName);
   const inst = new WebAssembly.Instance(mod, { env: {} });
   const ex = inst.exports;
@@ -332,6 +524,9 @@ for (const rName of [
 
   assert.equal(ex.add_u32(0xffffffff, 2) >>> 0, 1, `${rName}: add_u32 wrap`);
   assert.ok(Math.abs(ex.mix_f32(1.5, 0.25) - 4.0) < 1e-6, `${rName}: mix_f32`);
+  const simdRes = ex.simd_exercise(100) >>> 0;
+  assert.ok(simdRes !== 0, `${rName}: simd_exercise returned ${simdRes}`);
+  assert.equal(simdRes, ex.simd_exercise(100) >>> 0, `${rName}: simd_exercise deterministic`);
 
   // Saturating float-to-int casts (`as|`).
   assert.equal(ex.sat_f32_i32(NaN), 0, `${rName}: NaN as| i32 == 0`);

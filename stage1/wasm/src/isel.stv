@@ -142,19 +142,35 @@ pub const OP_I64_SHL: u8 = 0x86;
 pub const OP_I64_SHR_S: u8 = 0x87;
 pub const OP_I64_SHR_U: u8 = 0x88;
 
+pub const OP_F32_ABS: u8 = 0x8b;
 pub const OP_F32_NEG: u8 = 0x8c;
+pub const OP_F32_CEIL: u8 = 0x8d;
+pub const OP_F32_FLOOR: u8 = 0x8e;
 pub const OP_F32_TRUNC: u8 = 0x8f;
+pub const OP_F32_NEAREST: u8 = 0x90;
+pub const OP_F32_SQRT: u8 = 0x91;
 pub const OP_F32_ADD: u8 = 0x92;
 pub const OP_F32_SUB: u8 = 0x93;
 pub const OP_F32_MUL: u8 = 0x94;
 pub const OP_F32_DIV: u8 = 0x95;
+pub const OP_F32_MIN: u8 = 0x96;
+pub const OP_F32_MAX: u8 = 0x97;
+pub const OP_F32_COPYSIGN: u8 = 0x98;
 
+pub const OP_F64_ABS: u8 = 0x99;
 pub const OP_F64_NEG: u8 = 0x9a;
+pub const OP_F64_CEIL: u8 = 0x9b;
+pub const OP_F64_FLOOR: u8 = 0x9c;
 pub const OP_F64_TRUNC: u8 = 0x9d;
+pub const OP_F64_NEAREST: u8 = 0x9e;
+pub const OP_F64_SQRT: u8 = 0x9f;
 pub const OP_F64_ADD: u8 = 0xa0;
 pub const OP_F64_SUB: u8 = 0xa1;
 pub const OP_F64_MUL: u8 = 0xa2;
 pub const OP_F64_DIV: u8 = 0xa3;
+pub const OP_F64_MIN: u8 = 0xa4;
+pub const OP_F64_MAX: u8 = 0xa5;
+pub const OP_F64_COPYSIGN: u8 = 0xa6;
 
 pub const OP_I32_WRAP_I64: u8 = 0xa7;
 pub const OP_I64_EXTEND_I32_S: u8 = 0xac;
@@ -169,11 +185,16 @@ pub const OP_F64_CONVERT_I32_U: u8 = 0xb8;
 pub const OP_F64_CONVERT_I64_S: u8 = 0xb9;
 pub const OP_F64_CONVERT_I64_U: u8 = 0xba;
 pub const OP_F64_PROMOTE_F32: u8 = 0xbb;
+pub const OP_I32_REINTERPRET_F32: u8 = 0xbc;
+pub const OP_I64_REINTERPRET_F64: u8 = 0xbd;
+pub const OP_F32_REINTERPRET_I32: u8 = 0xbe;
+pub const OP_F64_REINTERPRET_I64: u8 = 0xbf;
 
 pub const OP_I32_EXTEND8_S: u8 = 0xc0;
 pub const OP_I32_EXTEND16_S: u8 = 0xc1;
 
 pub const OP_PREFIX_FC: u8 = 0xfc;
+pub const OP_PREFIX_FD: u8 = 0xfd;
 pub const FC_I32_TRUNC_SAT_F32_S: u32 = 0;
 pub const FC_I32_TRUNC_SAT_F32_U: u32 = 1;
 pub const FC_I32_TRUNC_SAT_F64_S: u32 = 2;
@@ -200,6 +221,8 @@ pub view struct ModEnv {
     pub cpu_init_func: u32,
     pub fmod32_func: u32,
     pub fmod64_func: u32,
+    pub fma32_func: u32,
+    pub fma64_func: u32,
     pub stack_guard: u32,
 }
 
@@ -210,6 +233,7 @@ pub view struct Cx {
     pub env: &ModEnv,
     pub sigs: &mut abi.SigTable,
     pub f: usize,
+    pub has_simd128: bool,
     pub blo: usize,
     pub vlo: usize,
     pub clo: usize,
@@ -220,7 +244,7 @@ pub view struct Cx {
     pub sret_local: u32,
     // Non-parameter local types declared in the Code section header.
     pub decl_locals: vec.Vec<u8>,
-    // Per IR value v: WASM local index (`RK_I32..RK_F64`, or first of 2 for `RK_FAT`, or `i64` ptr for `slot`), or NONE.
+    // Per IR value v: WASM local index (`RK_I32..RK_F64`, `RK_V128`, first of 2 for `RK_FAT`, or `i64` ptr for `slot`), or NONE.
     pub val_local: vec.Vec<u32>,
     // Per IR value v: frame offset from `$fp` for `RK_MEM` values and `slot` targets, or NONE.
     pub frame_off: vec.Vec<u32>,
@@ -235,15 +259,19 @@ pub view struct Cx {
     pub sret_scratch_off: u32,
     pub agg_scratch_off: u32,
     pub agg_scratch_size: u32,
+    pub vec_scratch_off: u32,
     // Reusable scratch locals.
     scr_i32: vec.Vec<u32>,
     scr_i64: vec.Vec<u32>,
     scr_f32: vec.Vec<u32>,
     scr_f64: vec.Vec<u32>,
+    scr_v128: vec.Vec<u32>,
     scr_i32_used: usize,
     scr_i64_used: usize,
     scr_f32_used: usize,
     scr_f64_used: usize,
+    scr_v128_used: usize,
+    pub walk: layout.MaskWalk,
     // Control nesting depth for structured CFG branches.
     pub ctrl_depth: u32,
     pub dispatch_depth: u32,
@@ -262,6 +290,7 @@ impl Cx {
             env: env,
             sigs: sigs,
             f: f,
+            has_simd128: abi.has_v128(m),
             blo: m.fn_blk_lo.as_slice()[f] as usize,
             vlo: m.fn_val_lo.as_slice()[f] as usize,
             clo: m.fn_const_lo.as_slice()[f] as usize,
@@ -282,14 +311,18 @@ impl Cx {
             sret_scratch_off: NONE,
             agg_scratch_off: NONE,
             agg_scratch_size: 0,
+            vec_scratch_off: NONE,
             scr_i32: vec.Vec::<u32>.new(),
             scr_i64: vec.Vec::<u32>.new(),
             scr_f32: vec.Vec::<u32>.new(),
             scr_f64: vec.Vec::<u32>.new(),
+            scr_v128: vec.Vec::<u32>.new(),
             scr_i32_used: 0,
             scr_i64_used: 0,
             scr_f32_used: 0,
             scr_f64_used: 0,
+            scr_v128_used: 0,
+            walk: layout.MaskWalk.new(),
             ctrl_depth: 0,
             dispatch_depth: 0,
             cur_site: 0,
@@ -335,6 +368,7 @@ impl Cx {
         self.scr_i64_used = 0;
         self.scr_f32_used = 0;
         self.scr_f64_used = 0;
+        self.scr_v128_used = 0;
     }
 
     pub fn scratch_i32(&mut self) -> u32 {
@@ -370,6 +404,15 @@ impl Cx {
         if k < self.scr_f64.len() { return self.scr_f64.as_slice()[k]; }
         let l = self.alloc_local(abi.VT_F64);
         self.scr_f64.push(l);
+        return l;
+    }
+
+    pub fn scratch_v128(&mut self) -> u32 {
+        let k = self.scr_v128_used;
+        self.scr_v128_used = k + 1;
+        if k < self.scr_v128.len() { return self.scr_v128.as_slice()[k]; }
+        let l = self.alloc_local(abi.VT_V128);
+        self.scr_v128.push(l);
         return l;
     }
 
@@ -413,6 +456,32 @@ impl Cx {
     pub fn op_fc(&mut self, sub: u32) {
         self.out.push(OP_PREFIX_FC);
         leb.push_u32(&mut self.out, sub);
+    }
+
+    pub fn op_fd(&mut self, sub: u32) {
+        self.out.push(OP_PREFIX_FD);
+        leb.push_u32(&mut self.out, sub);
+    }
+
+    pub fn v128_memarg(&mut self, sub: u32, al: u32, off: u32) {
+        self.op_fd(sub);
+        leb.push_u32(&mut self.out, al);
+        leb.push_u32(&mut self.out, off);
+    }
+
+    pub fn v128_lane(&mut self, sub: u32, lane: u8) {
+        self.op_fd(sub);
+        self.out.push(lane);
+    }
+
+    pub fn v128_const16(&mut self, b: &[u8]) {
+        self.op_fd(0x0c);
+        self.out.extend_from_slice(b);
+    }
+
+    pub fn v128_shuffle(&mut self, idx: &[u8]) {
+        self.op_fd(0x0d);
+        self.out.extend_from_slice(idx);
     }
 
     pub fn i32_const(&mut self, v: i32) {
@@ -697,6 +766,12 @@ impl Cx {
             self.memarg(OP_F64_STORE, 3, disp);
             return;
         }
+        if r.kind == abi.RK_V128 {
+            self.local_get(addr32);
+            self.push_scalar(o, ty);
+            self.v128_memarg(0x0b, 0, disp);
+            return;
+        }
         if r.kind == abi.RK_FAT {
             let w0 = self.scratch_i64();
             let w1 = self.scratch_i64();
@@ -775,6 +850,13 @@ impl Cx {
             let dst = self.val_local.as_slice()[res as usize];
             self.local_get(addr32);
             self.memarg(OP_F64_LOAD, 3, disp);
+            self.local_set(dst);
+            return;
+        }
+        if r.kind == abi.RK_V128 {
+            let dst = self.val_local.as_slice()[res as usize];
+            self.local_get(addr32);
+            self.v128_memarg(0x00, 0, disp);
             self.local_set(dst);
             return;
         }
@@ -1138,41 +1220,71 @@ fn emit_bin_i32(cx: &mut Cx, op: u16, bits: u32, signed: bool, dst: u32, ol: usi
         cx.push_scalar(ol, ty);
         cx.local_set(sa);
         cx.push_scalar(ol + 1, ty);
-        cx.local_tee(sb);
-        cx.op(OP_I32_EQZ);
-        cx.trap_if_nz(PK_DIV_BY_ZERO);
-        if signed {
-            let min_v: i32 = if bits == 8 then -128 else if bits == 16 then -32768 else -0x7fff_ffff - 1;
-            cx.local_get(sb);
-            cx.i32_const(-1);
-            cx.op(OP_I32_EQ);
-            cx.local_get(sa);
-            cx.i32_const(min_v);
-            cx.op(OP_I32_EQ);
-            cx.op(OP_I32_AND);
-            cx.trap_if_nz(PK_OVERFLOW);
-        }
-        cx.local_get(sa);
-        cx.local_get(sb);
-        if op == tk.IR_T_KW_DIV {
-            cx.op(if signed then OP_I32_DIV_S else OP_I32_DIV_U);
-        } else {
-            cx.op(if signed then OP_I32_REM_S else OP_I32_REM_U);
-        }
+        cx.local_set(sb);
+        emit_div_rem_i32_vals(cx, op == tk.IR_T_KW_DIV, signed, bits, sa, sb);
         cx.local_set(dst);
         return;
     }
     if op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT {
-        let t64 = cx.scratch_i64();
+        let sa = cx.scratch_i32();
+        let sb = cx.scratch_i32();
         cx.push_scalar(ol, ty);
-        cx.op(if signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
+        cx.local_set(sa);
         cx.push_scalar(ol + 1, ty);
-        cx.op(if signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
-        cx.op(if op == tk.IR_T_ADD_DOT_SAT then OP_I64_ADD else if op == tk.IR_T_SUB_DOT_SAT then OP_I64_SUB else OP_I64_MUL);
-        cx.local_set(t64);
-        let it = arith.IntTy.new(bits as% u8, signed);
-        let min_v = it.min().lo as% i64;
-        let max_v = it.max().lo as% i64;
+        cx.local_set(sb);
+        let kind: u8 = if op == tk.IR_T_ADD_DOT_SAT then 0 else if op == tk.IR_T_SUB_DOT_SAT then 1 else 2;
+        emit_sat_i32_vals(cx, kind, bits, signed, sa, sb);
+        cx.local_set(dst);
+        return;
+    }
+    let sa = cx.scratch_i32();
+    let sb = cx.scratch_i32();
+    cx.push_scalar(ol, ty);
+    cx.local_set(sa);
+    cx.push_scalar(ol + 1, ty);
+    cx.local_set(sb);
+    let kind: u8 = if op == tk.IR_T_KW_ADD then 0 else if op == tk.IR_T_KW_SUB then 1 else 2;
+    emit_checked_i32_vals(cx, kind, bits, signed, sa, sb);
+    cx.local_set(dst);
+}
+
+pub fn emit_div_rem_i32_vals(cx: &mut Cx, is_div: bool, signed: bool, bits: u32, sa: u32, sb: u32) {
+    cx.local_get(sb);
+    cx.op(OP_I32_EQZ);
+    cx.trap_if_nz(PK_DIV_BY_ZERO);
+    if signed {
+        let min_v: i32 = if bits == 8 then -128 else if bits == 16 then -32768 else -0x7fff_ffff - 1;
+        cx.local_get(sb);
+        cx.i32_const(-1);
+        cx.op(OP_I32_EQ);
+        cx.local_get(sa);
+        cx.i32_const(min_v);
+        cx.op(OP_I32_EQ);
+        cx.op(OP_I32_AND);
+        cx.trap_if_nz(PK_OVERFLOW);
+    }
+    cx.local_get(sa);
+    cx.local_get(sb);
+    if is_div {
+        cx.op(if signed then OP_I32_DIV_S else OP_I32_DIV_U);
+    } else {
+        cx.op(if signed then OP_I32_REM_S else OP_I32_REM_U);
+    }
+}
+
+// `kind`: 0 = add, 1 = sub, 2 = mul.
+pub fn emit_sat_i32_vals(cx: &mut Cx, kind: u8, bits: u32, signed: bool, sa: u32, sb: u32) {
+    let t64 = cx.scratch_i64();
+    cx.local_get(sa);
+    cx.op(if signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
+    cx.local_get(sb);
+    cx.op(if signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
+    cx.op(if kind == 0 then OP_I64_ADD else if kind == 1 then OP_I64_SUB else OP_I64_MUL);
+    cx.local_set(t64);
+    let it = arith.IntTy.new(bits as% u8, signed);
+    let min_v = it.min().lo as% i64;
+    let max_v = it.max().lo as% i64;
+    if signed {
         cx.local_get(t64);
         cx.i64_const(max_v);
         cx.op(OP_I64_GT_S);
@@ -1187,33 +1299,48 @@ fn emit_bin_i32(cx: &mut Cx, op: u16, bits: u32, signed: bool, dst: u32, ol: usi
         cx.i64_const(min_v);
         cx.local_set(t64);
         cx.end_block();
+    } else if kind == 1 {
         cx.local_get(t64);
-        cx.op(OP_I32_WRAP_I64);
-        cx.local_set(dst);
-        return;
+        cx.i64_const(0);
+        cx.op(OP_I64_LT_S);
+        cx.begin_block(OP_IF);
+        cx.i64_const(0);
+        cx.local_set(t64);
+        cx.end_block();
+    } else {
+        cx.local_get(t64);
+        cx.i64_const(max_v);
+        cx.op(OP_I64_GT_U);
+        cx.begin_block(OP_IF);
+        cx.i64_const(max_v);
+        cx.local_set(t64);
+        cx.end_block();
     }
-    // Trapping add / sub / mul on 8, 16, or 32 bits.
+    cx.local_get(t64);
+    cx.op(OP_I32_WRAP_I64);
+}
+
+// `kind`: 0 = add, 1 = sub, 2 = mul.
+pub fn emit_checked_i32_vals(cx: &mut Cx, kind: u8, bits: u32, signed: bool, sa: u32, sb: u32) {
     if bits < 32 {
         let r32 = cx.scratch_i32();
-        cx.push_scalar(ol, ty);
-        cx.push_scalar(ol + 1, ty);
-        cx.op(if op == tk.IR_T_KW_ADD then OP_I32_ADD else if op == tk.IR_T_KW_SUB then OP_I32_SUB else OP_I32_MUL);
+        cx.local_get(sa);
+        cx.local_get(sb);
+        cx.op(if kind == 0 then OP_I32_ADD else if kind == 1 then OP_I32_SUB else OP_I32_MUL);
         cx.local_tee(r32);
         cx.local_get(r32);
         cx.norm_i32(bits, signed);
         cx.op(OP_I32_NE);
         cx.trap_if_nz(PK_OVERFLOW);
         cx.local_get(r32);
-        cx.local_set(dst);
         return;
     }
-    // 32-bit trapping add / sub / mul via 64-bit widening check.
     let r64 = cx.scratch_i64();
-    cx.push_scalar(ol, ty);
+    cx.local_get(sa);
     cx.op(if signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
-    cx.push_scalar(ol + 1, ty);
+    cx.local_get(sb);
     cx.op(if signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U);
-    cx.op(if op == tk.IR_T_KW_ADD then OP_I64_ADD else if op == tk.IR_T_KW_SUB then OP_I64_SUB else OP_I64_MUL);
+    cx.op(if kind == 0 then OP_I64_ADD else if kind == 1 then OP_I64_SUB else OP_I64_MUL);
     cx.local_tee(r64);
     cx.local_get(r64);
     cx.op(OP_I32_WRAP_I64);
@@ -1222,7 +1349,6 @@ fn emit_bin_i32(cx: &mut Cx, op: u16, bits: u32, signed: bool, dst: u32, ol: usi
     cx.trap_if_nz(PK_OVERFLOW);
     cx.local_get(r64);
     cx.op(OP_I32_WRAP_I64);
-    cx.local_set(dst);
 }
 
 fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32) {
@@ -1239,37 +1365,50 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
         cx.push_scalar(ol, ty);
         cx.local_set(sa);
         cx.push_scalar(ol + 1, ty);
-        cx.local_tee(sb);
-        cx.op(OP_I64_EQZ);
-        cx.trap_if_nz(PK_DIV_BY_ZERO);
-        if signed {
-            cx.local_get(sb);
-            cx.i64_const(-1);
-            cx.op(OP_I64_EQ);
-            cx.local_get(sa);
-            cx.i64_const(-0x7fff_ffff_ffff_ffff - 1);
-            cx.op(OP_I64_EQ);
-            cx.op(OP_I64_AND);
-            cx.trap_if_nz(PK_OVERFLOW);
-        }
-        cx.local_get(sa);
-        cx.local_get(sb);
-        if op == tk.IR_T_KW_DIV {
-            cx.op(if signed then OP_I64_DIV_S else OP_I64_DIV_U);
-        } else {
-            cx.op(if signed then OP_I64_REM_S else OP_I64_REM_U);
-        }
+        cx.local_set(sb);
+        emit_div_rem_i64_vals(cx, op == tk.IR_T_KW_DIV, signed, sa, sb);
         cx.local_set(dst);
         return;
     }
     let sa = cx.scratch_i64();
     let sb = cx.scratch_i64();
-    let sr = cx.scratch_i64();
     cx.push_scalar(ol, ty);
     cx.local_set(sa);
     cx.push_scalar(ol + 1, ty);
     cx.local_set(sb);
-    if op == tk.IR_T_KW_ADD || op == tk.IR_T_ADD_DOT_SAT {
+    let kind: u8 = if op == tk.IR_T_KW_ADD || op == tk.IR_T_ADD_DOT_SAT then 0 else if op == tk.IR_T_KW_SUB || op == tk.IR_T_SUB_DOT_SAT then 1 else 2;
+    let trap_ovf = op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL;
+    emit_i64_checked_or_sat_vals(cx, kind, signed, trap_ovf, sa, sb);
+    cx.local_set(dst);
+}
+
+pub fn emit_div_rem_i64_vals(cx: &mut Cx, is_div: bool, signed: bool, sa: u32, sb: u32) {
+    cx.local_get(sb);
+    cx.op(OP_I64_EQZ);
+    cx.trap_if_nz(PK_DIV_BY_ZERO);
+    if signed {
+        cx.local_get(sb);
+        cx.i64_const(-1);
+        cx.op(OP_I64_EQ);
+        cx.local_get(sa);
+        cx.i64_const(-0x7fff_ffff_ffff_ffff - 1);
+        cx.op(OP_I64_EQ);
+        cx.op(OP_I64_AND);
+        cx.trap_if_nz(PK_OVERFLOW);
+    }
+    cx.local_get(sa);
+    cx.local_get(sb);
+    if is_div {
+        cx.op(if signed then OP_I64_DIV_S else OP_I64_DIV_U);
+    } else {
+        cx.op(if signed then OP_I64_REM_S else OP_I64_REM_U);
+    }
+}
+
+// `kind`: 0 = add, 1 = sub, 2 = mul.
+pub fn emit_i64_checked_or_sat_vals(cx: &mut Cx, kind: u8, signed: bool, trap_ovf: bool, sa: u32, sb: u32) {
+    let sr = cx.scratch_i64();
+    if kind == 0 {
         cx.local_get(sa);
         cx.local_get(sb);
         cx.op(OP_I64_ADD);
@@ -1290,7 +1429,7 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
             cx.local_get(sa);
             cx.op(OP_I64_LT_U);
         }
-        if op == tk.IR_T_KW_ADD {
+        if trap_ovf {
             cx.trap_if_nz(PK_OVERFLOW);
         } else {
             cx.begin_block(OP_IF);
@@ -1307,10 +1446,9 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
             cx.end_block();
         }
         cx.local_get(sr);
-        cx.local_set(dst);
         return;
     }
-    if op == tk.IR_T_KW_SUB || op == tk.IR_T_SUB_DOT_SAT {
+    if kind == 1 {
         cx.local_get(sa);
         cx.local_get(sb);
         cx.op(OP_I64_SUB);
@@ -1331,7 +1469,7 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
             cx.local_get(sb);
             cx.op(OP_I64_LT_U);
         }
-        if op == tk.IR_T_KW_SUB {
+        if trap_ovf {
             cx.trap_if_nz(PK_OVERFLOW);
         } else {
             cx.begin_block(OP_IF);
@@ -1348,10 +1486,8 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
             cx.end_block();
         }
         cx.local_get(sr);
-        cx.local_set(dst);
         return;
     }
-    // 64-bit trapping / saturating multiply.
     cx.local_get(sa);
     cx.local_get(sb);
     cx.op(OP_I64_MUL);
@@ -1360,7 +1496,6 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
     cx.i64_const(0);
     cx.op(OP_I64_NE);
     cx.begin_block(OP_IF);
-    let mut ovf = false;
     if signed {
         cx.local_get(sb);
         cx.i64_const(-1);
@@ -1370,7 +1505,7 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
         cx.op(OP_I64_EQ);
         cx.op(OP_I32_AND);
         cx.begin_block(OP_IF);
-        if op == tk.IR_T_KW_MUL {
+        if trap_ovf {
             cx.emit_trap(PK_OVERFLOW);
         } else {
             cx.i64_const(0x7fff_ffff_ffff_ffff);
@@ -1383,7 +1518,7 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
         cx.local_get(sa);
         cx.op(OP_I64_NE);
         cx.begin_block(OP_IF);
-        if op == tk.IR_T_KW_MUL {
+        if trap_ovf {
             cx.emit_trap(PK_OVERFLOW);
         } else {
             cx.local_get(sa);
@@ -1397,16 +1532,14 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
         }
         cx.end_block();
         cx.end_block();
-        ovf = true;
-    }
-    if !ovf {
+    } else {
         cx.local_get(sr);
         cx.local_get(sb);
         cx.op(OP_I64_DIV_U);
         cx.local_get(sa);
         cx.op(OP_I64_NE);
         cx.begin_block(OP_IF);
-        if op == tk.IR_T_KW_MUL {
+        if trap_ovf {
             cx.emit_trap(PK_OVERFLOW);
         } else {
             cx.i64_const(-1);
@@ -1416,7 +1549,6 @@ fn emit_bin_i64(cx: &mut Cx, op: u16, signed: bool, dst: u32, ol: usize, ty: u32
     }
     cx.end_block();
     cx.local_get(sr);
-    cx.local_set(dst);
 }
 
 fn emit_neg(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
@@ -1657,6 +1789,22 @@ fn emit_mul_wide(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
     // 64-bit widening multiply via 32-bit limbs.
     let a = cx.scratch_i64();
     let b = cx.scratch_i64();
+    let lo = cx.scratch_i64();
+    let hi = cx.scratch_i64();
+    cx.push_scalar(ol, et);
+    cx.local_set(a);
+    cx.push_scalar(ol + 1, et);
+    cx.local_set(b);
+    emit_mul_wide64_vals(cx, c.signed, a, b, hi, lo);
+    cx.push_frame_addr32(o0);
+    cx.local_get(hi);
+    cx.memarg(OP_I64_STORE, 3, 0);
+    cx.push_frame_addr32(o1);
+    cx.local_get(lo);
+    cx.memarg(OP_I64_STORE, 3, 0);
+}
+
+pub fn emit_mul_wide64_vals(cx: &mut Cx, signed: bool, a: u32, b: u32, hi: u32, lo: u32) {
     let al = cx.scratch_i64();
     let ah = cx.scratch_i64();
     let bl = cx.scratch_i64();
@@ -1665,12 +1813,6 @@ fn emit_mul_wide(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
     let p1 = cx.scratch_i64();
     let p2 = cx.scratch_i64();
     let mid = cx.scratch_i64();
-    let lo = cx.scratch_i64();
-    let hi = cx.scratch_i64();
-    cx.push_scalar(ol, et);
-    cx.local_set(a);
-    cx.push_scalar(ol + 1, et);
-    cx.local_set(b);
     cx.local_get(a);
     cx.i64_const(0xffff_ffff);
     cx.op(OP_I64_AND);
@@ -1737,7 +1879,7 @@ fn emit_mul_wide(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
     cx.i64_const(32);
     cx.op(OP_I64_SHR_U);
     cx.op(OP_I64_ADD);
-    if c.signed {
+    if signed {
         // Signed adjustment: hi -= ((a >>s 63) & b) + ((b >>s 63) & a)
         cx.local_get(a);
         cx.i64_const(63);
@@ -1753,12 +1895,6 @@ fn emit_mul_wide(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
         cx.op(OP_I64_SUB);
     }
     cx.local_set(hi);
-    cx.push_frame_addr32(o0);
-    cx.local_get(hi);
-    cx.memarg(OP_I64_STORE, 3, 0);
-    cx.push_frame_addr32(o1);
-    cx.local_get(lo);
-    cx.memarg(OP_I64_STORE, 3, 0);
 }
 
 fn emit_compare(cx: &mut Cx, op: u16, res: u32, ol: usize) {
@@ -1932,6 +2068,22 @@ fn emit_select(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
         return;
     }
     let dst = cx.val_local.as_slice()[res as usize];
+    if r.kind == abi.RK_V128 {
+        cx.push_scalar(ol + 1, ty);
+        cx.push_scalar(ol + 2, ty);
+        cx.i32_const(0);
+        if bool_ty != NONE {
+            cx.push_scalar(ol, bool_ty);
+        } else {
+            let (_, _, clo) = cx.int_const(ol);
+            cx.i32_const((clo & 1) as% i32);
+        }
+        cx.op(OP_I32_SUB);
+        cx.op_fd(0x11);
+        cx.op_fd(0x52);
+        cx.local_set(dst);
+        return;
+    }
     cx.push_scalar(ol + 1, ty);
     cx.push_scalar(ol + 2, ty);
     if bool_ty != NONE {
@@ -2053,17 +2205,7 @@ fn emit_cast(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
     // Float -> Int (cast.sat via non-trapping trunc_sat)
     if sc.k == vtypes.K_FLOAT && dc.k == vtypes.K_INT {
         cx.push_scalar(ol, st);
-        if dc.bits == 64 {
-            let sub = if sc.fmt == vtypes.F32 then (if dc.signed then FC_I64_TRUNC_SAT_F32_S else FC_I64_TRUNC_SAT_F32_U) else (if dc.signed then FC_I64_TRUNC_SAT_F64_S else FC_I64_TRUNC_SAT_F64_U);
-            cx.op_fc(sub);
-            cx.local_set(dst);
-            return;
-        }
-        let sub = if sc.fmt == vtypes.F32 then (if dc.signed || dc.bits < 32 then FC_I32_TRUNC_SAT_F32_S else FC_I32_TRUNC_SAT_F32_U) else (if dc.signed || dc.bits < 32 then FC_I32_TRUNC_SAT_F64_S else FC_I32_TRUNC_SAT_F64_U);
-        cx.op_fc(sub);
-        if dc.bits < 32 {
-            clamp_i32_to(cx, dc.bits, dc.signed);
-        }
+        emit_float_to_int_sat_val(cx, sc.fmt == vtypes.F64, dc.bits, dc.signed);
         cx.local_set(dst);
         return;
     }
@@ -2096,7 +2238,20 @@ fn float_to_int_sat_const(x: f64, t: arith.IntTy) -> u64 {
     return t.norm((x as| i64) as% u64);
 }
 
-fn clamp_i32_to(cx: &mut Cx, bits: u32, signed: bool) {
+pub fn emit_float_to_int_sat_val(cx: &mut Cx, is_f64: bool, db: u32, ds: bool) {
+    if db == 64 {
+        let sub = if !is_f64 then (if ds then FC_I64_TRUNC_SAT_F32_S else FC_I64_TRUNC_SAT_F32_U) else (if ds then FC_I64_TRUNC_SAT_F64_S else FC_I64_TRUNC_SAT_F64_U);
+        cx.op_fc(sub);
+        return;
+    }
+    let sub = if !is_f64 then (if ds || db < 32 then FC_I32_TRUNC_SAT_F32_S else FC_I32_TRUNC_SAT_F32_U) else (if ds || db < 32 then FC_I32_TRUNC_SAT_F64_S else FC_I32_TRUNC_SAT_F64_U);
+    cx.op_fc(sub);
+    if db < 32 {
+        clamp_i32_to(cx, db, ds);
+    }
+}
+
+pub fn clamp_i32_to(cx: &mut Cx, bits: u32, signed: bool) {
     let it = arith.IntTy.new(bits as% u8, signed);
     let min_v = it.min().lo as% i32;
     let max_v = it.max().lo as% i32;
@@ -2120,13 +2275,17 @@ fn clamp_i32_to(cx: &mut Cx, bits: u32, signed: bool) {
 }
 
 fn emit_int_sat_cast(cx: &mut Cx, ol: usize, st: u32, sb: u32, ss: bool, db: u32, ds: bool, dst: u32) {
-    let src_t = arith.IntTy.new(sb as% u8, ss);
-    let dst_t = arith.IntTy.new(db as% u8, ds);
-    let sr64 = sb == 64;
     let s = cx.scratch_i64();
     cx.push_scalar(ol, st);
-    if !sr64 { cx.op(if ss then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U); }
+    if sb < 64 { cx.op(if ss then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U); }
     cx.local_set(s);
+    emit_int_sat_cast_vals(cx, s, sb, ss, db, ds);
+    cx.local_set(dst);
+}
+
+pub fn emit_int_sat_cast_vals(cx: &mut Cx, s: u32, sb: u32, ss: bool, db: u32, ds: bool) {
+    let src_t = arith.IntTy.new(sb as% u8, ss);
+    let dst_t = arith.IntTy.new(db as% u8, ds);
     // Clamp in 64-bit space when ranges fit i64/u64.
     let need_hi = arith.i128_lt(dst_t.max(), src_t.max());
     let need_lo = ss && arith.i128_lt(src_t.min(), dst_t.min());
@@ -2155,7 +2314,6 @@ fn emit_int_sat_cast(cx: &mut Cx, ol: usize, st: u32, sb: u32, ss: bool, db: u32
         cx.op(OP_I32_WRAP_I64);
         cx.norm_i32(db, ds);
     }
-    cx.local_set(dst);
 }
 
 fn emit_cast_try(cx: &mut Cx, rt: u32, res: u32, ol: usize) {
@@ -2211,6 +2369,32 @@ fn emit_cast_try(cx: &mut Cx, rt: u32, res: u32, ol: usize) {
                 cx.push_frame_addr32(dst_off + pay_off);
                 cx.i32_const(lo as% i32);
                 cx.memarg(OP_I32_STORE, 2, 0);
+                return;
+            }
+            if dc.k == vtypes.K_FLOAT {
+                let neg = vtypes.is_neg(hi);
+                let x: f64 = if neg then ((lo as% i64) as~ f64) else (lo as~ f64);
+                let mut is_exact = false;
+                if dc.fmt == vtypes.F64 {
+                    is_exact = if neg then x >= -9223372036854775808.0 && x < 9223372036854775808.0 && (x as| i64) == (lo as% i64) else x >= 0.0 && x < 18446744073709551616.0 && (x as| u64) == lo;
+                } else {
+                    let f = x as~ f32;
+                    let d = f as f64;
+                    is_exact = if neg then d >= -9223372036854775808.0 && d < 9223372036854775808.0 && (d as| i64) == (lo as% i64) else d >= 0.0 && d < 18446744073709551616.0 && (d as| u64) == lo;
+                }
+                if is_exact {
+                    cx.push_frame_addr32(dst_off);
+                    cx.i32_const(some_var as% i32);
+                    cx.memarg(OP_I32_STORE, 2, 0);
+                    cx.push_frame_addr32(dst_off + pay_off);
+                    if dc.fmt == vtypes.F64 {
+                        cx.f64_const_bits(mem.f64_bits(x));
+                        cx.memarg(OP_F64_STORE, 3, 0);
+                    } else {
+                        cx.f32_const_bits(mem.f32_bits(x as~ f32));
+                        cx.memarg(OP_F32_STORE, 2, 0);
+                    }
+                }
                 return;
             }
         }
@@ -2378,6 +2562,68 @@ fn emit_cast_try(cx: &mut Cx, rt: u32, res: u32, ol: usize) {
             cx.memarg(OP_F64_STORE, 3, 0);
         } else {
             cx.memarg(OP_F32_STORE, 2, 0);
+        }
+        return;
+    }
+    if (sc.k == vtypes.K_INT || sc.k == vtypes.K_BOOL || sc.k == vtypes.K_CHAR) && dc.k == vtypes.K_FLOAT {
+        let s_signed = sc.k == vtypes.K_INT && sc.signed;
+        let s_bits = if sc.k == vtypes.K_INT then sc.bits else if sc.k == vtypes.K_BOOL then 1u32 else 32u32;
+        let s64 = cx.scratch_i64();
+        cx.push_scalar(ol, st);
+        if s_bits < 64 { cx.op(if s_signed then OP_I64_EXTEND_I32_S else OP_I64_EXTEND_I32_U); }
+        cx.local_set(s64);
+        if dc.fmt == vtypes.F64 && s_bits <= 32 {
+            cx.push_frame_addr32(dst_off);
+            cx.i32_const(some_var as% i32);
+            cx.memarg(OP_I32_STORE, 2, 0);
+            cx.push_frame_addr32(dst_off + pay_off);
+            cx.local_get(s64);
+            cx.op(if s_signed then OP_F64_CONVERT_I64_S else OP_F64_CONVERT_I64_U);
+            cx.memarg(OP_F64_STORE, 3, 0);
+            return;
+        }
+        if dc.fmt == vtypes.F64 {
+            let fv = cx.scratch_f64();
+            cx.local_get(s64);
+            cx.op(if s_signed then OP_F64_CONVERT_I64_S else OP_F64_CONVERT_I64_U);
+            cx.local_tee(fv);
+            cx.f64_const_bits(if s_signed then 0x43e0_0000_0000_0000u64 else 0x43f0_0000_0000_0000u64);
+            cx.op(OP_F64_LT);
+            cx.begin_block(OP_IF);
+            cx.local_get(fv);
+            cx.op_fc(if s_signed then FC_I64_TRUNC_SAT_F64_S else FC_I64_TRUNC_SAT_F64_U);
+            cx.local_get(s64);
+            cx.op(OP_I64_EQ);
+            cx.begin_block(OP_IF);
+            cx.push_frame_addr32(dst_off);
+            cx.i32_const(some_var as% i32);
+            cx.memarg(OP_I32_STORE, 2, 0);
+            cx.push_frame_addr32(dst_off + pay_off);
+            cx.local_get(fv);
+            cx.memarg(OP_F64_STORE, 3, 0);
+            cx.end_block();
+            cx.end_block();
+        } else {
+            let fv = cx.scratch_f32();
+            cx.local_get(s64);
+            cx.op(if s_signed then OP_F32_CONVERT_I64_S else OP_F32_CONVERT_I64_U);
+            cx.local_tee(fv);
+            cx.f32_const_bits(if s_signed then 0x5f00_0000u32 else 0x5f80_0000u32);
+            cx.op(OP_F32_LT);
+            cx.begin_block(OP_IF);
+            cx.local_get(fv);
+            cx.op_fc(if s_signed then FC_I64_TRUNC_SAT_F32_S else FC_I64_TRUNC_SAT_F32_U);
+            cx.local_get(s64);
+            cx.op(OP_I64_EQ);
+            cx.begin_block(OP_IF);
+            cx.push_frame_addr32(dst_off);
+            cx.i32_const(some_var as% i32);
+            cx.memarg(OP_I32_STORE, 2, 0);
+            cx.push_frame_addr32(dst_off + pay_off);
+            cx.local_get(fv);
+            cx.memarg(OP_F32_STORE, 2, 0);
+            cx.end_block();
+            cx.end_block();
         }
         return;
     }
