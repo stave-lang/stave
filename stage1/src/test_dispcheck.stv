@@ -104,3 +104,39 @@ test fn targets_no_value_may_name() {
     debug.assert(test_kit.has(out.as_slice(), "E0807 `extern \"C\"` export `main.exported` cannot become a fn value"), "case `extern`");
     debug.assert(count(out.as_slice(), "E0") == 2, "the dispatch keeps a parameter `from` clause; no E0705 after E0807");
 }
+
+test fn shadowing_arm_and_same_shape_helpers() {
+    let o = test_kit.single("fn ok(x: u32) -> u32 { return x; }\nfn fast(x: u32) -> u32 needs(avx2) { return x; }\nfn wide(x: u32) -> u32 needs(v4) { return x; }\nfn gen<T>(x: T) -> T { return x; }\nfn diff_param(x: u64) -> u32 { return 0; }\ndispatch fn dp(x: u32) -> u32 { avx2 => fast, v4 => wide, avx2 + nope => fast, _ => ok, }\nfn main() -> i32 { return 0; }\n");
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut dp: usize = 0;
+    let mut f_ok: u32 = 0;
+    let mut f_fast: u32 = 0;
+    let mut f_gen: u32 = 0;
+    let mut f_diff: u32 = 0;
+    for k in 0..o.ds.decls() {
+        let nm = o.nm.tab.text(o.ds.name.as_slice()[k] as usize);
+        if nm.eq(mem.str_bytes("dp")) {
+            dp = k;
+        } else if nm.eq(mem.str_bytes("ok")) {
+            f_ok = k as% u32;
+        } else if nm.eq(mem.str_bytes("fast")) {
+            f_fast = k as% u32;
+        } else if nm.eq(mem.str_bytes("gen")) {
+            f_gen = k as% u32;
+        } else if nm.eq(mem.str_bytes("diff_param")) {
+            f_diff = k as% u32;
+        }
+    }
+    let it = o.ds.item.as_slice()[dp] as usize;
+    let ib = o.tree.item_node.as_slice()[it] as usize;
+    let arms = dispcheck.arms_of(&o.tree, &o.nm, ib, ib + o.ds.node.as_slice()[dp] as usize);
+    let own = sg.feats.as_slice()[dp];
+    debug.assert(dispcheck.shadowing_arm(own, &arms, 0) == arms.len(), "first arm is not shadowed");
+    debug.assert(dispcheck.shadowing_arm(own, &arms, 1) == 0, "v4 arm is shadowed by earlier avx2 arm");
+    debug.assert(dispcheck.shadowing_arm(own, &arms, 2) == arms.len(), "unknown-feature arm does not participate in shadowing");
+    debug.assert(dispcheck.shadowing_arm(own, &arms, 3) == arms.len(), "wildcard arm is never shadowed");
+    debug.assert(dispcheck.same_shape(&sg, &o.ds, dp as% u32, f_ok), "matching signature passes same_shape");
+    debug.assert(dispcheck.same_shape(&sg, &o.ds, dp as% u32, f_fast), "same_shape ignores feature needs");
+    debug.assert(!dispcheck.same_shape(&sg, &o.ds, dp as% u32, f_gen), "generic fn fails same_shape");
+    debug.assert(!dispcheck.same_shape(&sg, &o.ds, dp as% u32, f_diff), "mismatched param type fails same_shape");
+}

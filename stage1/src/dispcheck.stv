@@ -126,7 +126,7 @@ fn known_decls(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
 
 // Whether fn decl x has dispatch d's signature apart from the features: no generics, the same
 // params, return, `from` clauses, `unsafe`, and not variadic.
-fn same_shape(sg: &sigs.Sigs, ds: &decls.Decls, d: u32, x: u32) -> bool {
+pub fn same_shape(sg: &sigs.Sigs, ds: &decls.Decls, d: u32, x: u32) -> bool {
     let sc = sigs.scope_of(&sg.cx, ds, x, NONE);
     if sc.par_hi - sc.par_lo + sc.own_hi - sc.own_lo != 0 { return false; }
     let du = d as usize;
@@ -190,21 +190,27 @@ fn arm_span(s: &Src, a: u32, n: u32) -> (u32, u32, u32) {
     return diag_tc.tok_range(s.lx, s.set, s.t, s.tree.tok.as_slice()[a as usize], s.tree.tok.as_slice()[n as usize]);
 }
 
+// Index of the first earlier arm that shadows arm `j` (with the dispatch's `own`), or `arms.len()`.
+pub fn shadowing_arm(own: u64, arms: &Arms, j: usize) -> usize {
+    if arms.wild.as_slice()[j] || arms.unk.as_slice()[j] { return arms.len(); }
+    let sj = own | arms.fs.as_slice()[j];
+    for i in 0..j {
+        if arms.wild.as_slice()[i] || arms.unk.as_slice()[i] { continue; }
+        if (own | arms.fs.as_slice()[i]) & ~sj == 0 { return i; }
+    }
+    return arms.len();
+}
+
 // E0718 for each feature arm whose features (with the dispatch's `own`) include an earlier arm's.
 fn shadowed(d: &mut diag.Diags, s: &Src, own: u64, arms: &Arms) {
     for j in 0..arms.len() {
-        if arms.wild.as_slice()[j] || arms.unk.as_slice()[j] { continue; }
-        let sj = own | arms.fs.as_slice()[j];
-        for i in 0..j {
-            if arms.wild.as_slice()[i] || arms.unk.as_slice()[i] { continue; }
-            if (own | arms.fs.as_slice()[i]) & ~sj != 0 { continue; }
-            d.begin(718, "");
-            let (ef, es, ez) = arm_span(s, arms.node.as_slice()[i], arms.name.as_slice()[i]);
-            d.role("earlier", ef, es, ez);
-            let (f, at, z) = arm_span(s, arms.node.as_slice()[j], arms.name.as_slice()[j]);
-            d.end(f, at, z);
-            break;
-        }
+        let i = shadowing_arm(own, arms, j);
+        if i >= arms.len() { continue; }
+        d.begin(718, "");
+        let (ef, es, ez) = arm_span(s, arms.node.as_slice()[i], arms.name.as_slice()[i]);
+        d.role("earlier", ef, es, ez);
+        let (f, at, z) = arm_span(s, arms.node.as_slice()[j], arms.name.as_slice()[j]);
+        d.end(f, at, z);
     }
 }
 

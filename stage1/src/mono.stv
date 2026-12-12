@@ -22,6 +22,7 @@ import lw;
 import lw_job_st;
 import modules;
 import sigs;
+import tc_builtins;
 import tc_facts;
 import tc_rows;
 import traits;
@@ -897,7 +898,7 @@ impl lw.Lower {
             let tag = self.tab.tag_of(u);
             let mut b: u32 = 0;
             if tag == types.TK_VECTOR {
-                b = lane_bits(&self.tab, self.tab.a_of(u)) * self.tab.b_of(u);
+                b = tc_builtins.lane_bits(&self.tab, self.tab.a_of(u)) * self.tab.b_of(u);
             } else if tag == types.TK_MASK {
                 b = self.tab.a_of(u) * self.tab.b_of(u);
             } else if tag == types.TK_TUPLE {
@@ -1101,7 +1102,7 @@ impl lw.Lower {
             }
             let tag = self.tab.tag_of(u);
             if tag == types.TK_VECTOR {
-                let b = lane_bits(&self.tab, self.tab.a_of(u)) * self.tab.b_of(u);
+                let b = tc_builtins.lane_bits(&self.tab, self.tab.a_of(u)) * self.tab.b_of(u);
                 if b > best { best = b; }
             } else if tag == types.TK_MASK {
                 let b = self.tab.a_of(u) * self.tab.b_of(u);
@@ -1693,18 +1694,6 @@ pub fn max_vector_bits(base: u64) -> u32 {
     return 128;
 }
 
-// Width in bits of a scalar vector lane type (0 for any other type).
-fn lane_bits(tab: &types.Table, lane: u32) -> u32 {
-    if lane == NONE || lane == ERR || lane as usize >= tab.len() { return 0; }
-    let tag = tab.tag_of(lane);
-    if tag == types.TK_INT { return tab.int_bits(lane); }
-    if tag == types.TK_FLOAT {
-        let f = tab.a_of(lane);
-        return if f == 1 then 32u32 else if f == 2 then 64u32 else 16u32;
-    }
-    return 0;
-}
-
 // Whether type t contains a fixed vector or mask wider than `max` bits (looking through
 // refs, pointers, arrays, slices, tuples, and ADT generic type arguments, not into fn types).
 fn has_wide_part(tab: &types.Table, t: u32, max: u32) -> bool {
@@ -1720,7 +1709,7 @@ fn has_wide_part(tab: &types.Table, t: u32, max: u32) -> bool {
         let _ = seen.insert(u as u64, 1);
         let tag = tab.tag_of(u);
         if tag == types.TK_VECTOR {
-            if lane_bits(tab, tab.a_of(u)) * tab.b_of(u) > max { return true; }
+            if tc_builtins.lane_bits(tab, tab.a_of(u)) * tab.b_of(u) > max { return true; }
         } else if tag == types.TK_MASK {
             if tab.a_of(u) * tab.b_of(u) > max { return true; }
         } else if tag == types.TK_REF || tag == types.TK_PTR {

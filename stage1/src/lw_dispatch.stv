@@ -1,7 +1,6 @@
 // Dispatch plan bodies (`F_DISPATCH`) and trap bodies for unbuilt fns (`F_UNBUILT`).
-import consteval;
 import decls;
-import generated.node_kinds;
+import dispcheck;
 import inst;
 import lw;
 import lw_job_st;
@@ -9,7 +8,6 @@ import mono;
 import resolve;
 import sigs;
 import tc_facts;
-import ir.features;
 import ir.generated.intrinsic_table;
 import ir.generated.ir_text_terminals as irt;
 import ir.model;
@@ -46,13 +44,13 @@ fn valid_disp_arm(x: &lw.In, ii: &inst.In, d: u32, t: u32, d_params: &[u32], d_r
     if x.kn.tr_drop != NONE && (par == x.kn.tr_drop || (par != NONE && (par as usize) < x.sg.trait_ref.len() && x.sg.trait_ref.as_slice()[par as usize] != NONE && x.sg.b_trait.as_slice()[x.sg.trait_ref.as_slice()[par as usize] as usize] == x.kn.tr_drop)) {
         return false;
     }
+    if !dispcheck.same_shape(x.sg, x.ds, d, t) { return false; }
     let tp = x.sg.params.row(tu);
     if tp.len() != d_params.len() { return false; }
     for i in 0..tp.len() {
         if tp[i] != d_params[i] { return false; }
     }
     if x.sg.cx.ty.as_slice()[tu] != d_ret { return false; }
-    if !x.sg.rfrom.row(tu).eq(x.sg.rfrom.row(d as usize)) || !x.sg.pfrom.row(tu).eq(x.sg.pfrom.row(d as usize)) { return false; }
     let have = x.sg.feats.as_slice()[tu];
     if wild { return (have & ~(want | x.base)) == 0; }
     return have == want;
@@ -217,7 +215,7 @@ impl lw.Lower {
         }
         let it = x.ds.item.as_slice()[du];
         let nd = x.ds.node.as_slice()[du];
-        if x.ds.kind.as_slice()[du] != decls.DK_FN || (x.ds.flags.as_slice()[du] & decls.F_DISPATCH) == 0 || it == NONE || nd == NONE {
+        if x.ds.kind.as_slice()[du] != decls.DK_FN || (x.ds.flags.as_slice()[du] & decls.F_DISPATCH) == 0 || it == NONE || nd == NONE || !x.tree.ok(it as usize) {
             if validate { self.unsupported(lw.U_DISPATCH, "dispatch"); }
             return NONE;
         }
@@ -226,83 +224,27 @@ impl lw.Lower {
         let own = x.sg.feats.as_slice()[du];
         let known = x.base | own;
 
-        let mut arm_fs = vec.Vec::<u64>.new();
-        let mut arm_wild = vec.Vec::<bool>.new();
-        let mut arm_unk = vec.Vec::<bool>.new();
-        let mut arm_nm = vec.Vec::<u32>.new();
-        let gks = x.tree.kids.row(d_g);
-        for j in 0..gks.len() {
-            let c = d_base + gks[j] as usize;
-            let k = x.tree.kind.as_slice()[c];
-            if k == node_kinds.KIND_DISP_ARM {
-                let mut fs: u64 = 0;
-                let mut nm = NONE;
-                let mut unk = false;
-                let cks = x.tree.kids.row(c);
-                for q in 0..cks.len() {
-                    let y = d_base + cks[q] as usize;
-                    let yk = x.tree.kind.as_slice()[y];
-                    if yk == node_kinds.KIND_FEATURE {
-                        let s = x.nm.tok_str.as_slice()[x.tree.tok.as_slice()[y] as usize];
-                        if s == NONE {
-                            unk = true;
-                        } else {
-                            let b = x.nm.tab.text(s as usize);
-                            let fi = features.index(b);
-                            if fi != NONE {
-                                fs = fs | features.closure(1u64 << fi as u64);
-                            } else if b.eq(mem.str_bytes("v3")) {
-                                fs = fs | features.closure(60u64);
-                            } else if b.eq(mem.str_bytes("v4")) {
-                                fs = fs | features.closure(2040u64);
-                            } else {
-                                unk = true;
-                            }
-                        }
-                    } else if yk == node_kinds.KIND_NAME {
-                        nm = y as% u32;
-                    }
-                }
-                if nm != NONE {
-                    arm_fs.push(fs);
-                    arm_wild.push(false);
-                    arm_unk.push(unk);
-                    arm_nm.push(nm);
-                }
-            } else if k == node_kinds.KIND_NAME {
-                arm_fs.push(0);
-                arm_wild.push(true);
-                arm_unk.push(false);
-                arm_nm.push(c as% u32);
-            }
-        }
-
+        let arms = dispcheck.arms_of(x.tree, x.nm, d_base, d_g);
         if validate {
-            for j in 0..arm_fs.len() {
-                if arm_wild.as_slice()[j] || arm_unk.as_slice()[j] { continue; }
-                let sj = own | arm_fs.as_slice()[j];
-                for i in 0..j {
-                    if arm_wild.as_slice()[i] || arm_unk.as_slice()[i] { continue; }
-                    let si = own | arm_fs.as_slice()[i];
-                    if (si & ~sj) == 0 {
-                        self.unsupported(lw.U_DISPATCH, "dispatch");
-                        return NONE;
-                    }
+            for j in 0..arms.len() {
+                if dispcheck.shadowing_arm(own, &arms, j) < arms.len() {
+                    self.unsupported(lw.U_DISPATCH, "dispatch");
+                    return NONE;
                 }
             }
         }
 
         let ii = lw.inst_in(x, &self.bk);
-        for i in 0..arm_fs.len() {
-            let fs = arm_fs.as_slice()[i];
-            let wild = arm_wild.as_slice()[i];
-            if validate && arm_unk.as_slice()[i] {
+        for i in 0..arms.len() {
+            let fs = arms.fs.as_slice()[i];
+            let wild = arms.wild.as_slice()[i];
+            if validate && arms.unk.as_slice()[i] {
                 self.unsupported(lw.U_DISPATCH, "dispatch");
                 return NONE;
             }
             let want = own | fs;
             if !mono.built_on(want, x.x86, x.target) { continue; }
-            let nm_node = arm_nm.as_slice()[i];
+            let nm_node = arms.name.as_slice()[i];
             let u = x.sg.cx.uses.last(it, nm_node - d_base as% u32);
             if u == NONE || x.sg.cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL {
                 if validate { self.unsupported(lw.U_DISPATCH, "dispatch"); }
