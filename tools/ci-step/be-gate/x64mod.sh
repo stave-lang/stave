@@ -37,6 +37,7 @@
 # fixed texts, texts refused by both, and records compared per kind), and above the ceiling of
 # texts not built: a refusal that turned into `not built` lowers the first, a text that newly
 # answers `not built` raises the second.
+if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>&1; then . "$ROOT/tools/ci-step/golden-lib.sh"; fi
 . "$ROOT/tools/ci-step/be-gate/lib.sh"
 xm_min_debug=507
 xm_min_release=508
@@ -60,6 +61,7 @@ cp "$ROOT"/tools/ci-step/be-gate/x64mod-texts/accept/*.ir "$xm_fixed/accept/"
 cp "$ROOT"/tools/ci-step/be-gate/x64mod-texts/refuse/*.ir "$xm_fixed/refuse/"
 
 xm_s0=$(date +%s)
+if [ "$STAVE_GOLDEN" = off ]; then
 be_objin x86_64-linux debug ir
 be_objin x86_64-linux release opt
 {
@@ -264,6 +266,166 @@ done < "$xm_dir/inputs.txt"
 xm_s3=$(date +%s)
 xm_n=$(grep -c . "$xm_dir/inputs.txt")
 echo "stage1-be-gate: x64mod: $xm_n compared, $xm_eq equal (debug $xm_n_debug, release $xm_n_release, fixed $xm_fa); refused by both $xm_both (fixed $xm_fr); refused by stage0 in a fn body betool marks $xm_body; not built $xm_nb; $((xm_s1 - xm_s0)) s stage0 dump, $((xm_s2 - xm_s1)) s betool, $((xm_s3 - xm_s2)) s summary"
+else
+{
+  corpus_texts x86_64-linux debug ir | sed 's/^/debug /'
+  corpus_texts x86_64-linux release opt | sed 's/^/release /'
+  find "$xm_fixed/accept" -name '*.ir' | LC_ALL=C sort | sed 's/^/accept /'
+  find "$xm_fixed/refuse" -name '*.ir' | LC_ALL=C sort | sed 's/^/refuse /'
+} > "$xm_dir/inputs.txt"
+cat > "$xm_dir/count.awk" <<'EOF'
+function qname(s,   i, c, out) {
+  i = index(s, "\"")
+  if (i == 0) return ""
+  out = "\""
+  for (i = i + 1; i <= length(s); i++) {
+    c = substr(s, i, 1)
+    out = out c
+    if (c == "\\") { i++; out = out substr(s, i, 1); continue }
+    if (c == "\"") break
+  }
+  return out
+}
+function kind(h,   w, n) {
+  split(h, w, " ")
+  if (w[1] == "unsupported") return "fn-masked"
+  if (w[1] == "file" || w[1] == "entry" || w[1] == "end" || w[1] == "undef" || w[1] == "data" || w[1] == "bss") return w[1]
+  n = qname(h)
+  if (w[1] == "func") return (n in STUB) ? "stub." STUB[n] : "fn"
+  if (w[1] == "rodata") {
+    if (n ~ /^"__stave_str\./) return "str"
+    if (n ~ /^"__stave_file\./) return "site-file"
+    if (n ~ /^"__stave_fnpath\./) return "fnpath"
+    if (n == "\"__stave_site_table\"") return "site-table"
+    if (n == "\"__stave_pc_table\"") return "pc-table"
+    if (n == "\"__stave_stack_table\"") return "stack-table"
+    if (n == "\"__stave_reserve_table\"") return "reserve-table"
+    if (n == "\"__stave_panic_names\"") return "panic-names"
+    return "rodata"
+  }
+  return "option"
+}
+BEGIN {
+  split("__stave_main __stave_signal __stave_thread_start __stave_panic_fallback __stave_fma32 __stave_fma64 _start", s, " ")
+  split("main signal thread fallback fma32 fma64 start", t, " ")
+  for (i in s) STUB["\"" s[i] "\""] = t[i]
+}
+/^(hex|reloc|row) / { next }
+{ print "R " kind($0) " 1" }
+EOF
+xm_s1=$(date +%s)
+cut -d' ' -f2 "$xm_dir/inputs.txt" | XM_CNT="$xm_dir/count.awk" xargs -P "$(nproc)" -n 1 sh -c '
+  b="${1%.*}"
+  rm -f "$b.s1.objin" "$b.s1.err" "$b.s1.exit" "$b.xm.cmp"
+  s=0
+  timeout 300 "$0" emit "$1" > "$b.s1.objin" 2> "$b.s1.err" || s=$?
+  echo "$s" > "$b.s1.exit"
+  if [ "$s" = 0 ]; then
+    awk -f "$XM_CNT" "$b.s1.objin" > "$b.xm.cmp"
+  fi' "$BETOOL"
+xm_s2=$(date +%s)
+if [ -f "$OUT/roots.txt" ]; then
+  awk -v root="$ROOT/" -v w="$OUT/w/" '
+    FILENAME == ARGV[1] { r = $2; if (index(r, root) == 1) r = substr(r, length(root) + 1); roots[$1] = r; next }
+    {
+      set = $1; p = $2
+      if (set == "debug" || set == "release") {
+        rel = p; if (index(rel, w) == 1) rel = substr(rel, length(w) + 1)
+        split(rel, a, "/"); id = a[1]; tm = a[2]; lvl = a[3]; sub(/\.txt$/, "", lvl)
+        n = split(tm, b, "-"); mode = b[n]; tgt = substr(tm, 1, length(tm) - length(mode) - 1)
+        rpath = (id in roots) ? roots[id] : id
+        key = tgt "/" mode "/" rpath "/" lvl
+      } else {
+        m = split(p, c, "/"); fname = c[m]; sub(/\.ir$/, "", fname)
+        key = "fixed/" set "/" fname
+      }
+      print set, p, key
+    }' "$OUT/roots.txt" "$xm_dir/inputs.txt" > "$xm_dir/keys.txt"
+else
+  awk -v w="$OUT/w/" '
+    {
+      set = $1; p = $2
+      if (set == "debug" || set == "release") {
+        rel = p; if (index(rel, w) == 1) rel = substr(rel, length(w) + 1)
+        split(rel, a, "/"); id = a[1]; tm = a[2]; lvl = a[3]; sub(/\.txt$/, "", lvl)
+        n = split(tm, b, "-"); mode = b[n]; tgt = substr(tm, 1, length(tm) - length(mode) - 1)
+        key = tgt "/" mode "/" id "/" lvl
+      } else {
+        m = split(p, c, "/"); fname = c[m]; sub(/\.ir$/, "", fname)
+        key = "fixed/" set "/" fname
+      }
+      print set, p, key
+    }' "$xm_dir/inputs.txt" > "$xm_dir/keys.txt"
+fi
+xm_manifest="$xm_dir/manifest.tmp"
+golden_manifest_init "$xm_manifest"
+: > "$xm_dir/records.txt"
+: > "$xm_dir/notbuilt.txt"
+xm_n_debug=0
+xm_n_release=0
+xm_eq=0
+xm_both=0
+xm_nb=0
+xm_fa=0
+xm_fr=0
+xm_msg() {
+  head -n 1 "$1" 2>/dev/null | sed -e 's/^stave: //' -e 's/^betool: //'
+}
+while read -r xm_set xm_f xm_key; do
+  [ -n "$xm_f" ] || continue
+  xm_b="${xm_f%.*}"
+  xm_x=$(cat "$xm_b.s1.exit" 2>/dev/null || echo none)
+  case "$xm_set:$xm_x" in
+    accept:0)
+      if [ ! -s "$xm_b.s1.objin" ] || grep -q '^unsupported ' "$xm_b.s1.objin"; then
+        echo "stage1-be-gate: x64mod: $xm_f: fixed accept empty or unsupported"
+        fail=1
+      else
+        grep '^R ' "$xm_b.xm.cmp" >> "$xm_dir/records.txt" 2>/dev/null || true
+        xm_fa=$((xm_fa + 1))
+        xm_eq=$((xm_eq + 1))
+        golden_manifest_add "$xm_manifest" "$xm_key.s1.objin" "$xm_b.s1.objin" || fail=1
+      fi
+      ;;
+    refuse:1)
+      xm_fr=$((xm_fr + 1))
+      xm_both=$((xm_both + 1))
+      awk -v old="$xm_f" -v rep="$xm_key.ir" '
+        { while ((idx = index($0, old)) > 0) $0 = substr($0, 1, idx - 1) rep substr($0, idx + length(old)); print }' "$xm_b.s1.err" > "$xm_b.s1.err.norm"
+      golden_manifest_add "$xm_manifest" "$xm_key.err" "$xm_b.s1.err.norm" || fail=1
+      ;;
+    debug:0 | release:0)
+      if [ ! -s "$xm_b.s1.objin" ]; then
+        echo "stage1-be-gate: x64mod: $xm_f: empty objin on exit 0"
+        fail=1
+      else
+        grep '^R ' "$xm_b.xm.cmp" >> "$xm_dir/records.txt" 2>/dev/null || true
+        if [ "$xm_set" = debug ]; then xm_n_debug=$((xm_n_debug + 1)); else xm_n_release=$((xm_n_release + 1)); fi
+        xm_eq=$((xm_eq + 1))
+        golden_manifest_add "$xm_manifest" "$xm_key.s1.objin" "$xm_b.s1.objin" || fail=1
+      fi
+      ;;
+    debug:1 | release:1)
+      xm_both=$((xm_both + 1))
+      awk -v old="$xm_f" -v rep="$xm_key" '
+        { while ((idx = index($0, old)) > 0) $0 = substr($0, 1, idx - 1) rep substr($0, idx + length(old)); print }' "$xm_b.s1.err" > "$xm_b.s1.err.norm"
+      golden_manifest_add "$xm_manifest" "$xm_key.err" "$xm_b.s1.err.norm" || fail=1
+      ;;
+    debug:2 | release:2)
+      xm_nb=$((xm_nb + 1))
+      xm_msg "$xm_b.s1.err" >> "$xm_dir/notbuilt.txt"
+      ;;
+    *)
+      echo "stage1-be-gate: x64mod: $xm_f ($xm_set): betool exit $xm_x: $(xm_msg "$xm_b.s1.err")"
+      fail=1
+      ;;
+  esac
+done < "$xm_dir/keys.txt"
+golden_manifest_finish be x64mod.sha "$xm_manifest" || fail=1
+xm_s3=$(date +%s)
+xm_n=$(grep -c . "$xm_dir/inputs.txt")
+echo "stage1-be-gate: x64mod: $xm_n checked, $xm_eq built (debug $xm_n_debug, release $xm_n_release, fixed $xm_fa); refused $xm_both (fixed $xm_fr); not built $xm_nb; $((xm_s2 - xm_s1)) s betool, $((xm_s3 - xm_s2)) s golden"
+fi
 awk '{ n[$2]++; e[$2] += $3 } END { for (k in n) print k, n[k], e[k] }' "$xm_dir/records.txt" | sort > "$xm_dir/kinds.txt"
 echo "stage1-be-gate: x64mod: records (kind compared equal): $(tr '\n' ';' < "$xm_dir/kinds.txt" | sed 's/;$//; s/;/; /g')"
 if [ -s "$xm_dir/notbuilt.txt" ]; then
