@@ -1,19 +1,27 @@
 // `betool plan TEXT DUMP`: the release plan of every fn of the IR text TEXT, computed by `be` from
 // the body and the input lines of DUMP (the format: tools/ci-step/be-gate/plan.sh). DUMP holds
 // `plan 1`, then per fn with a body, in FuncId order, its `fn` line and its `in` lines, then
-// `end`; an `out` line is refused, so no output can come from the dump. Prints `plan 1`, per fn
-// its `fn` line (number and path from TEXT) and its `out` lines, then `end`. Exit 0 printed; 1
-// TEXT or DUMP refused (`FILE:LINE: error: MSG`); 2 usage, or a file that cannot be read.
+// `end`; an `out` line is refused, so no output can come from the dump.
+// `betool plan --self TEXT`: computes the `in` columns from `x64.func.plan_inputs` directly.
+// Prints `plan 1`, per fn its `fn` line (number and path from TEXT) and its `out` lines, then
+// `end`. Exit 0 printed; 1 TEXT or DUMP refused (`FILE:LINE: error: MSG`); 2 usage, or a file that
+// cannot be read.
 import be.blocks;
 import be.inplace;
 import be.regalloc;
+import cmd_objin;
 import ir.bytes;
+import ir.canon;
+import ir.features;
 import ir.load;
 import ir.model;
 import std.io;
 import std.mem;
 import std.string;
 import std.vec;
+import x64.cg;
+import x64.func;
+import x64.regs;
 
 const NONE: u32 = blocks.NONE;
 const OUT_LINE: &str = "an `out` line: the input of the plan holds no output";
@@ -160,10 +168,87 @@ fn plan_fn(m: &model.Module, f: usize, reg: &[bool], clobber: &[bool], pools: &[
     }
 }
 
+fn append_pass(pools: &mut vec.Vec<regalloc.Pools>, class: &mut vec.Vec<u8>, p: regalloc.Pools, src: &[u8]) {
+    pools.push(p);
+    class.extend_from_slice(src);
+}
+
+fn run_self(file: &string.String) -> i32 {
+    let mut text = vec.Vec::<u8>.new();
+    if !cmd_objin.read_input(file, &mut text) { return 2; }
+    let mut ld = load.load(text.as_slice());
+    if !ld.ok() {
+        let r = ld.errs.render(file.as_bytes());
+        let _ = io.write_all(2, r.as_slice());
+        return 1;
+    }
+    canon.canon(&mut ld.m);
+    let m = &ld.m;
+    let cx = cg.Ctx.new(m, true, features.baseline(m.target));
+    let x64 = regalloc.Pools.{
+        int_saved: regs.CALLEE_SAVED.len() as% u8,
+        int_scratch: regs.OWN_G_SCRATCH.len() as% u8,
+        float_saved: 0,
+        float_scratch: regs.OWN_X_COUNT,
+        vec_saved: 0,
+    };
+    let kpool = regalloc.Pools.{ int_saved: 0, int_scratch: regs.OWN_K_COUNT, float_saved: 0, float_scratch: 0, vec_saved: 0 };
+    let a64 = regalloc.Pools.{ int_saved: 10, int_scratch: 0, float_saved: 8, float_scratch: 0, vec_saved: 0 };
+    let tight = regalloc.Pools.{ int_saved: 1, int_scratch: 1, float_saved: 2, float_scratch: 1, vec_saved: 1 };
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "plan 1\n");
+    let mut reg = vec.Vec::<bool>.new();
+    let mut plain = vec.Vec::<u8>.new();
+    let mut masks = vec.Vec::<u8>.new();
+    let mut pools = vec.Vec::<regalloc.Pools>.new();
+    let mut class = vec.Vec::<u8>.new();
+    for f in 0..m.fn_flags.len() {
+        if m.fn_flags.as_slice()[f] & model.F_BODY == 0 { continue; }
+        let bd = blocks.body(m, f);
+        if !bd.contiguous(m) { return refuse(file, 1, "the body's instructions are not in block order"); }
+        let (cls, clobber) = func.plan_inputs(m, &cx, f as% u32);
+        let cs = cls.as_slice();
+        reg.clear();
+        plain.clear();
+        let mut has_pred = false;
+        for v in 0..cs.len() {
+            let c = cs[v];
+            reg.push(c != regalloc.CLASS_NONE);
+            if c == func.CLASS_PRED {
+                has_pred = true;
+                plain.push(regalloc.CLASS_NONE);
+            } else {
+                plain.push(c);
+            }
+        }
+        pools.clear();
+        class.clear();
+        append_pass(&mut pools, &mut class, x64, plain.as_slice());
+        if has_pred {
+            masks.clear();
+            for v in 0..cs.len() {
+                masks.push(if cs[v] == func.CLASS_PRED then regalloc.CLASS_INT else regalloc.CLASS_NONE);
+            }
+            append_pass(&mut pools, &mut class, kpool, masks.as_slice());
+        }
+        append_pass(&mut pools, &mut class, a64, plain.as_slice());
+        append_pass(&mut pools, &mut class, tight, plain.as_slice());
+        plan_fn(m, f, reg.as_slice(), clobber.as_slice(), pools.as_slice(), class.as_slice(), &mut o);
+    }
+    bytes.push_str(&mut o, "end\n");
+    match io.write_all(1, o.as_slice()) {
+        Result.Ok(_) => { return 0; }
+        Result.Err(_) => { return 2; }
+    }
+}
+
 pub fn run(args: &[string.String]) -> i32 {
     if args.len() != 4 {
-        io.eprint("betool: usage: betool plan TEXT DUMP\n");
+        io.eprint("betool: usage: betool plan TEXT DUMP | betool plan --self TEXT\n");
         return 2;
+    }
+    if args[2].as_bytes().eq(mem.str_bytes("--self")) {
+        return run_self(&args[3]);
     }
     let mut text = vec.Vec::<u8>.new();
     let mut src = vec.Vec::<u8>.new();

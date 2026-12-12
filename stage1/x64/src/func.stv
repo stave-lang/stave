@@ -27,7 +27,7 @@ import std.mem;
 import std.vec;
 
 // Register class for mask values in K mode, assigned in a pass of their own.
-const CLASS_PRED: u8 = 4;
+pub const CLASS_PRED: u8 = 4;
 
 pub struct Compiled {
     pub code: asm.FuncCode,
@@ -168,6 +168,13 @@ pub fn compile(m: &model.Module, cx: &cg.Ctx, f: u32) -> Result<Compiled, cg.Fau
             return Result.Err(at);
         }
     }
+}
+
+// Per value its register class (`CLASS_PRED` for AVX-512 masks) and per instruction whether
+// it clobbers the scratch registers.
+pub fn plan_inputs(m: &model.Module, cx: &cg.Ctx, f: u32) -> (vec.Vec<u8>, vec.Vec<bool>) {
+    let g = cg.Cg.new(m, cx, f);
+    return reg_classes(&g, cx.cls_of(g.fx));
 }
 
 // Per value its register class and per instruction whether it clobbers the scratch registers.
