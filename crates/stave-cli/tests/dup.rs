@@ -16,7 +16,7 @@ fn repo() -> PathBuf {
 }
 
 fn case() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/dup/report")
+    repo().join("tests/dup/report")
 }
 
 fn stave(args: &[&str], threads: Option<&str>) -> (i32, String, String) {
