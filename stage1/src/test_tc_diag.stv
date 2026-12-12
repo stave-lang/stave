@@ -165,7 +165,7 @@ test fn error_type_values() {
 
 test fn error_type_without_a_rule() {
     let (_, _, ty) = run("fn f(b: bool) {\n    let a = b + b;\n    let r = [a; 2];\n}\nfn main() {}\n");
-    debug.assert(test_kit.has(ty.as_slice(), " ?\n"), "an array of elements of the error type stays undecided");
+    debug.assert(decided(ty.as_slice()) && test_kit.has(ty.as_slice(), " -\n"), "an array repeat of elements of the error type is of the error type");
 }
 
 test fn unbound_param_gives_the_error_type() {
@@ -1616,4 +1616,14 @@ test fn polyrec_patterns_describe_fields_and_claim_tall_refusal() {
         }
     }
     debug.assert(e0005 == 2 && let_len == 40 && match_len == 56, "E0005 reported once per irrefutable let stmt and match statement with exact spans");
+}
+
+test fn error_const_and_repeat_stay_err_not_unk() {
+    let (_, _, ty_cyc) = run("const A: usize = B.len();\nconst B: [u8; A] = [0u8; 3];\nconst D: usize = E[0] as usize;\nconst E: [u8; D] = [0u8; 2];\nfn main() -> i32 { return 0; }\n");
+    let t1 = ty_cyc.as_slice();
+    debug.assert(decided(t1), "ERR-typed consts in chains and casts emit no UNK");
+    debug.assert(test_kit.has(t1, "0 2 -\n") && test_kit.has(t1, "0 3 -\n") && test_kit.has(t1, "2 2 -\n") && test_kit.has(t1, "2 4 -\n") && test_kit.has(t1, " int u size\n") && !test_kit.has(t1, "2 7 -\n"), "const chains propagate ERR and cast produces usize");
+
+    let (_, _, ty_rep) = run("static S: usize = 1;\nstatic BAD: [u8; X] = [0; 1];\nconst X: usize = BAD.len();\nfn g<const N: usize>() -> usize {\n    let a = [0u8; N + 1];\n    return a.len();\n}\nfn f<T>() -> usize {\n    let b = [0u8; size_of::<T>()];\n    let c = [0u8; S];\n    return b.len() + c.len();\n}\nfn main() -> i32 { return 0; }\n");
+    debug.assert(decided(ty_rep.as_slice()), "array repeats with failed counts or elements emit ERR, never UNK");
 }
