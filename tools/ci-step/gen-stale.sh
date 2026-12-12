@@ -10,7 +10,12 @@ set -eu
 cd "$(dirname "$0")/../.."
 fail=0
 n=0
-files=$(find crates stage1 -path '*/src/generated/*' -type f \( -name '*.rs' -o -name '*.stv' \) | LC_ALL=C sort)
+roots=""
+[ -d crates ] && roots="$roots crates"
+[ -d stage1 ] && roots="$roots stage1"
+[ -n "$roots" ] || { echo "gen-stale: no source root found" >&2; exit 1; }
+# shellcheck disable=SC2086
+files=$(find $roots -path '*/src/generated/*' -type f \( -name '*.rs' -o -name '*.stv' \) | LC_ALL=C sort)
 [ -n "$files" ] || { echo "gen-stale: no generated file found" >&2; exit 1; }
 for f in $files; do
   n=$((n + 1))
