@@ -29,17 +29,29 @@
 #   tools/ci-step/run.sh stage1-be-gate [UNIT...]
 # STAVE_BE_CORPUS=keep reuses the corpus an earlier run left (for work on one unit: the texts
 # stay valid until their source compiler, std, or a root changes). A gate run leaves it unset.
-# STAVE_BE_CORPUS_SRC=stage0|stage1 (default stage0) selects which compiler dumps `$OUT/w`
-# (`stage1` builds `$STAGE1` first when needed; `$OUT/corpus.src` records the source so `keep`
-# never mixes corpora).
+#   STAVE_BE_CORPUS_SRC=stage0|stage1 (default stage0) selects which compiler dumps `$OUT/w`
+#   (`stage1` builds `$STAGE1` first when needed; `$OUT/corpus.src` records the source so `keep`
+#   never mixes corpora).
+#   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
+#     record/check/measure supported units under tests/golden/be/.
+#   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips cargo/stage0 build
+#     when STAVE_GOLDEN is non-off; builds $BETOOL and supplies $STAGE1).
 # Internal: stage1-be-gate.sh --one N ROOT makes the texts of one root (run in parallel by xargs).
 set -eu
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+. "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-be-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 STAGE1="$OUT/stage1"
+if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  if [ ! -x "$STAVE_STAGE1_BIN" ]; then
+    echo "stage1-be-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
+    exit 2
+  fi
+  STAGE1="$STAVE_STAGE1_BIN"
+fi
 BETOOL="$OUT/betool"
 TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
 UNITS="obj objdyn layout plan stack x64enc x64vex x64evex x64mod x64fn irbuild"
@@ -85,9 +97,13 @@ for u in $run_units; do
   esac
 done
 
-if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
 mkdir -p "$OUT"
-"$S0" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  "$STAGE1" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+else
+  if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
+  "$S0" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+fi
 
 fail=0
 # be_stage1: builds `stage1` with stage0 as $STAGE1, once per run (units `irbuild` and `stack`, and
@@ -95,6 +111,10 @@ fail=0
 be_stage1_built=0
 be_stage1() {
   if [ "$be_stage1_built" = 1 ]; then return 0; fi
+  if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+    be_stage1_built=1
+    return 0
+  fi
   "$S0" build "$ROOT/stage1" -o "$STAGE1" > "$OUT/stage1-build.log" 2>&1 || {
     cat "$OUT/stage1-build.log"
     exit 1
