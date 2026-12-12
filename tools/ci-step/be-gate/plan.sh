@@ -32,10 +32,12 @@
 # stage0 refuses no corpus text: a text its dump cannot read fails the dump test. Failures: the
 # dump test, a missing T.plan, a betool exit other than 0, each difference (with the first fn that
 # differs), fewer than 560 texts or 79000 fns compared.
+if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>&1; then . "$ROOT/tools/ci-step/golden-lib.sh"; fi
 plan_dir="$OUT/plan"
 plan_t=x86_64-linux
 mkdir -p "$plan_dir"
 corpus_texts "$plan_t" release opt > "$plan_dir/texts.txt"
+if [ "$STAVE_GOLDEN" = off ]; then
 plan_t0=$(date +%s)
 while read -r plan_f; do
   rm -f "${plan_f%.txt}.plan" "${plan_f%.txt}.plan.in" "${plan_f%.txt}.plan.out" "${plan_f%.txt}.s1.plan" "${plan_f%.txt}.plan.err" "${plan_f%.txt}.plan.exit"
@@ -104,3 +106,57 @@ if [ "$plan_n" -lt 560 ] || [ "$plan_fns" -lt 79000 ]; then
   fail=1
 fi
 echo "stage1-be-gate: plan: $plan_n compared, $plan_eq equal"
+else
+plan_t1=$(date +%s)
+xargs -P "$(nproc)" -n 1 sh -c '
+  b="${1%.txt}"
+  rm -f "$b.s1.plan" "$b.plan.err" "$b.plan.exit"
+  s=0
+  timeout 300 "$0" plan --self "$1" > "$b.s1.plan" 2> "$b.plan.err" || s=$?
+  echo "$s" > "$b.plan.exit"' "$BETOOL" < "$plan_dir/texts.txt"
+plan_t2=$(date +%s)
+if [ -f "$OUT/roots.txt" ]; then
+  awk -v root="$ROOT/" -v w="$OUT/w/" '
+    FILENAME == ARGV[1] { r = $2; if (index(r, root) == 1) r = substr(r, length(root) + 1); roots[$1] = r; next }
+    {
+      p = $0; rel = p; if (index(rel, w) == 1) rel = substr(rel, length(w) + 1)
+      split(rel, a, "/"); id = a[1]; tm = a[2]; lvl = a[3]; sub(/\.txt$/, "", lvl)
+      n = split(tm, b, "-"); mode = b[n]; tgt = substr(tm, 1, length(tm) - length(mode) - 1)
+      rpath = (id in roots) ? roots[id] : id
+      printf "%s %s/%s/%s/%s\n", p, tgt, mode, rpath, lvl
+    }' "$OUT/roots.txt" "$plan_dir/texts.txt" > "$plan_dir/keys.txt"
+else
+  awk -v w="$OUT/w/" '
+    {
+      p = $0; rel = p; if (index(rel, w) == 1) rel = substr(rel, length(w) + 1)
+      split(rel, a, "/"); id = a[1]; tm = a[2]; lvl = a[3]; sub(/\.txt$/, "", lvl)
+      n = split(tm, b, "-"); mode = b[n]; tgt = substr(tm, 1, length(tm) - length(mode) - 1)
+      printf "%s %s/%s/%s/%s\n", p, tgt, mode, id, lvl
+    }' "$plan_dir/texts.txt" > "$plan_dir/keys.txt"
+fi
+plan_manifest="$plan_dir/manifest.tmp"
+golden_manifest_init "$plan_manifest"
+plan_n=0
+plan_fns=0
+while read -r plan_f plan_key; do
+  [ -n "$plan_f" ] || continue
+  plan_b="${plan_f%.txt}"
+  plan_s=$(cat "$plan_b.plan.exit" 2>/dev/null || echo none)
+  if [ "$plan_s" != 0 ] || [ ! -s "$plan_b.s1.plan" ]; then
+    echo "stage1-be-gate: plan: betool exit $plan_s on $plan_f: $(head -c 300 "$plan_b.plan.err" 2>/dev/null | tr '\n' ' ')"
+    fail=1
+    continue
+  fi
+  plan_n=$((plan_n + 1))
+  plan_k=$(grep -c '^fn ' "$plan_b.s1.plan" || true)
+  plan_fns=$((plan_fns + plan_k))
+  golden_manifest_add "$plan_manifest" "$plan_key.plan" "$plan_b.s1.plan" || fail=1
+done < "$plan_dir/keys.txt"
+if [ "$plan_n" -lt 560 ] || [ "$plan_fns" -lt 79000 ]; then
+  echo "stage1-be-gate: plan: $plan_n texts and $plan_fns fns compared, the floor is 560 texts and 79000 fns"
+  fail=1
+fi
+golden_manifest_finish be plan.sha "$plan_manifest" || fail=1
+plan_t3=$(date +%s)
+echo "stage1-be-gate: plan: $plan_t: $plan_n texts, $plan_fns fns ($((plan_t2 - plan_t1)) s run, $((plan_t3 - plan_t2)) s manifest)"
+fi
