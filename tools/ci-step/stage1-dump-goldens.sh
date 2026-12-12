@@ -15,15 +15,30 @@
 # than its `cap`, on any dump that differs or is missing without a refusal, and on any exit above
 # 2. The list only shrinks: STAVE_BLESS=1 rewrites it (never past its `cap`, never while a dump
 # differs). Prints a table of the files: equal, refused, different.
-# STAGE1=PATH uses that stage1 binary instead of building one.
+# STAGE1=PATH or STAVE_STAGE1_BIN=PATH uses that stage1 binary instead of building one; when
+# neither is set and crates/stave-cli is absent, builds stage1 with the pinned seed.
+# STAVE_GOLDEN=off|write|check|measure: off/check/write run the check (write notes that
+# tests/conformance/dumps/ goldens are existing hand-maintained files); measure also prints the
+# golden .txt file count and total byte size.
 #   tools/ci-step/run.sh stage1-dump-goldens
 set -eu
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+. "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-dump-goldens"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
-S1="${STAGE1:-$OUT/stage1}"
+S1_BIN="${STAVE_STAGE1_BIN:-${STAGE1:-}}"
+if [ -n "$S1_BIN" ]; then
+  case "$S1_BIN" in /*) S1="$S1_BIN" ;; *) S1="$CALLER/$S1_BIN" ;; esac
+  if [ ! -x "$S1" ]; then
+    echo "stage1-dump-goldens: STAVE_STAGE1_BIN is not executable: $S1" >&2
+    exit 2
+  fi
+else
+  S1="$OUT/stage1"
+fi
 DUMPS="$ROOT/tests/conformance/dumps"
 KNOWN="$ROOT/tools/ci-step/stage1-dump-goldens-known.txt"
 CASES_MIN=39
@@ -39,12 +54,24 @@ esac
 
 rm -rf "$OUT/w"
 mkdir -p "$OUT/w"
-if [ -z "${STAGE1:-}" ]; then
-  if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-  STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
-    cat "$OUT/build.log" >&2
-    exit 1
-  }
+if [ -z "$S1_BIN" ]; then
+  if [ -d "$ROOT/crates/stave-cli" ]; then
+    if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
+    STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+      cat "$OUT/build.log" >&2
+      exit 1
+    }
+  else
+    seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+      cat "$OUT/build.log" >&2
+      exit 1
+    }
+  fi
+fi
+
+if [ "$STAVE_GOLDEN" = write ]; then
+  echo "stage1-dump-goldens: note: tests/conformance/dumps/ goldens are existing hand-maintained files; running check"
 fi
 
 rec="$OUT/records.txt"
@@ -181,3 +208,13 @@ if [ "$fail" != 0 ]; then
   exit 1
 fi
 echo "stage1-dump-goldens: ok ($now known refusals, cap $cap)"
+if [ "$STAVE_GOLDEN" = measure ]; then
+  m_stats=$(for f in "$DUMPS"/*/*.txt; do [ -f "$f" ] && wc -c < "$f"; done | awk '{ b += $1; n++ } END { printf "%d %d\n", n + 0, b + 0 }')
+  m_files="${m_stats%% *}"
+  m_bytes="${m_stats#* }"
+  echo "stage1-dump-goldens: measure: $m_files golden .txt files, $m_bytes bytes under tests/conformance/dumps/*/"
+  if [ -n "${GOLDEN_MEASURE_LOG:-}" ]; then
+    mkdir -p "$(dirname "$GOLDEN_MEASURE_LOG")"
+    printf '%s dump-goldens/dumps files=%s\n' "$m_bytes" "$m_files" >> "$GOLDEN_MEASURE_LOG"
+  fi
+fi
