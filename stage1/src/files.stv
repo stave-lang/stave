@@ -25,6 +25,7 @@ import manifest;
 import manifest_check;
 import paths;
 import prims.col;
+import prims.ragged;
 import prims.scan;
 import text;
 import std.idx;
@@ -54,6 +55,8 @@ pub struct FileList {
     pub package: vec.Vec<string.String>,
     pub rel_path: vec.Vec<string.String>,
     pub abs_path: vec.Vec<string.String>,
+    // raw OS path bytes corresponding to abs_path (empty when built from UTF-8 test fixtures)
+    pub raw_abs: ragged.Ragged<u8>,
     // the module path of each file, `/`-separated (`a/b` is `a.b`)
     pub module: vec.Vec<string.String>,
     // the name of every package of the build, files or not, in package rank order
@@ -88,6 +91,7 @@ impl FileList {
             package: vec.Vec::<string.String>.new(),
             rel_path: vec.Vec::<string.String>.new(),
             abs_path: vec.Vec::<string.String>.new(),
+            raw_abs: ragged.Ragged::<u8>.new(),
             module: vec.Vec::<string.String>.new(),
             pkg_name: vec.Vec::<string.String>.new(),
             file_pkg: vec.Vec::<u32>.new(),
@@ -109,6 +113,7 @@ impl FileList {
 struct Loader {
     name: vec.Vec<string.String>,
     dir: vec.Vec<string.String>,
+    dir_raw: ragged.Ragged<u8>,
     canonical: vec.Vec<string.String>,
     builtin: vec.Vec<bool>,
     root: vec.Vec<bool>,
@@ -122,6 +127,7 @@ struct Loader {
     f_pkg: vec.Vec<u32>,
     f_rel: vec.Vec<string.String>,
     f_abs: vec.Vec<string.String>,
+    f_abs_raw: ragged.Ragged<u8>,
     f_mod: vec.Vec<string.String>,
     // the manifests: the package each belongs to (loader index), its path, its text; per package
     // its manifest (NONE when it has none) and the spans of its `name` and `kind` values
@@ -135,11 +141,15 @@ struct Loader {
     iss: manifest_check.Issues,
 }
 
-pub fn is_file(p: &str) -> bool {
-    return match io.kind(p) {
+pub fn is_file_bytes(p: &[u8]) -> bool {
+    return match io.kind_bytes(p) {
         Result.Ok(k) => k.is_file(),
         Result.Err(_) => false,
     };
+}
+
+pub fn is_file(p: &str) -> bool {
+    return is_file_bytes(mem.str_bytes(p));
 }
 
 pub fn is_dir(p: &str) -> bool {
@@ -229,7 +239,7 @@ pub fn dir_key(p: &str, cwd: &str) -> string.String {
 }
 
 // Every `.stv` file below dir, as `/`-separated relative paths in byte order.
-fn stave_files(dir: &str) -> vec.Vec<string.String> {
+fn stave_files_bytes(dir: &[u8]) -> vec.Vec<string.String> {
     let mut out = vec.Vec::<string.String>.new();
     walk(dir, "", 0, &mut out);
     let order = text.sorted(out.len(), fn(a: u32, b: u32) -> bool {
@@ -243,9 +253,9 @@ fn stave_files(dir: &str) -> vec.Vec<string.String> {
     return sorted;
 }
 
-rec fn walk(dir: &str, prefix: &str, depth: usize, out: &mut vec.Vec<string.String>) {
+rec fn walk(dir: &[u8], prefix: &str, depth: usize, out: &mut vec.Vec<string.String>) {
     if depth > MAX_DIR_DEPTH { return; }
-    let entries = match io.read_dir(dir) {
+    let entries = match io.read_dir_bytes(dir) {
         Result.Ok(v) => v,
         Result.Err(_) => vec.Vec::<io.DirEntry>.new(),
     };
@@ -273,8 +283,8 @@ rec fn walk(dir: &str, prefix: &str, depth: usize, out: &mut vec.Vec<string.Stri
         let kind = *kinds.get_ref(i);
         let rel = if mem.str_bytes(prefix).len() == 0 then dup(name) else paths.join(prefix, name.as_str());
         if kind.is_dir() {
-            let sub = paths.join(dir, name.as_str());
-            walk(sub.as_str(), rel.as_str(), depth + 1, out);
+            let sub = paths.join_bytes(dir, name.as_bytes());
+            walk(sub.as_slice(), rel.as_str(), depth + 1, out);
         } else if kind.is_file() && text.ends_with(name.as_bytes(), mem.str_bytes(".stv")) {
             out.push(rel);
         }
@@ -284,7 +294,7 @@ rec fn walk(dir: &str, prefix: &str, depth: usize, out: &mut vec.Vec<string.Stri
 // The files of a built-in package directory: its `.stv` files minus those inside a
 // subdirectory that holds a `stave.toml`.
 fn builtin_files(dir: &str) -> vec.Vec<string.String> {
-    let all = stave_files(dir);
+    let all = stave_files_bytes(mem.str_bytes(dir));
     let mut seen = vec.Vec::<string.String>.new();
     let mut seen_pkg = vec.Vec::<bool>.new();
     let mut out = vec.Vec::<string.String>.new();
@@ -326,6 +336,7 @@ impl Loader {
         return Loader.{
             name: vec.Vec::<string.String>.new(),
             dir: vec.Vec::<string.String>.new(),
+            dir_raw: ragged.Ragged::<u8>.new(),
             canonical: vec.Vec::<string.String>.new(),
             builtin: vec.Vec::<bool>.new(),
             root: vec.Vec::<bool>.new(),
@@ -337,6 +348,7 @@ impl Loader {
             f_pkg: vec.Vec::<u32>.new(),
             f_rel: vec.Vec::<string.String>.new(),
             f_abs: vec.Vec::<string.String>.new(),
+            f_abs_raw: ragged.Ragged::<u8>.new(),
             f_mod: vec.Vec::<string.String>.new(),
             m_pkg: vec.Vec::<u32>.new(),
             m_abs: vec.Vec::<string.String>.new(),
@@ -365,10 +377,12 @@ impl Loader {
 
     // Adds the package in dir, of directory key key: its manifest (required unless built in), its
     // dependency specs, and its module files. Returns its index.
-    fn add_package(&mut self, dir: &str, key: string.String, builtin: bool, root: bool, t: &Target) -> u32 {
+    fn add_package(&mut self, dir: &[u8], key: string.String, builtin: bool, root: bool, t: &Target) -> u32 {
         let id = self.name.len() as% u32;
-        let mpath = paths.join(dir, "stave.toml");
-        let has_manifest = !builtin || is_file(mpath.as_str());
+        let dir_lossy = text.lossy_str(dir);
+        let mpath_b = paths.join_bytes(dir, mem.str_bytes("stave.toml"));
+        let mpath = text.lossy_str(mpath_b.as_slice());
+        let has_manifest = !builtin || is_file_bytes(mpath_b.as_slice());
         let mut m = manifest.parse(mem.str_bytes(""));
         let mut mi = NONE;
         let mut unreadable = false;
@@ -376,7 +390,7 @@ impl Loader {
             mi = self.m_pkg.len() as% u32;
             self.m_pkg.push(id);
             self.m_abs.push(dup(&mpath));
-            match io.read_file(mpath.as_str()) {
+            match io.read_file_bytes(mpath_b.as_slice()) {
                 Result.Ok(b) => {
                     self.m_bytes.extend_from_slice(b.as_slice());
                     self.m_off.push(self.m_bytes.len() as u64);
@@ -395,13 +409,14 @@ impl Loader {
         self.specs.push(manifest.effective_deps(&m, t.name.as_str(), t.alias.as_str()));
         let name = match mem.replace(&mut m.name, Option.None) {
             Option.Some(n) => n,
-            Option.None => match paths.file_name(dir) {
-                Option.Some(d) => d,
+            Option.None => match paths.file_name_bytes(dir) {
+                Option.Some(d) => text.lossy_str(d.as_slice()),
                 Option.None => string.String.from_str("main"),
             },
         };
         self.name.push(name);
-        self.dir.push(string.String.from_str(dir));
+        self.dir.push(dup(&dir_lossy));
+        self.dir_raw.push_row(dir);
         self.canonical.push(key);
         self.builtin.push(builtin);
         self.root.push(root);
@@ -411,18 +426,20 @@ impl Loader {
         };
         if builtin {
             self.lib.push(false);
-            let fs = builtin_files(dir);
+            let fs = builtin_files(dir_lossy.as_str());
             for k in 0..fs.len() {
                 let rel = fs.get_ref(k);
+                let abs_b = paths.join_bytes(dir, rel.as_bytes());
                 self.f_pkg.push(id);
-                self.f_abs.push(paths.join(dir, rel.as_str()));
+                self.f_abs.push(text.lossy_str(abs_b.as_slice()));
+                self.f_abs_raw.push_row(abs_b.as_slice());
                 self.f_rel.push(dup(rel));
                 self.f_mod.push(module_of(rel.as_str()));
             }
             return id;
         }
-        let src = paths.join(dir, "src");
-        let fs = stave_files(src.as_str());
+        let src_b = paths.join_bytes(dir, mem.str_bytes("src"));
+        let fs = stave_files_bytes(src_b.as_slice());
         let mut has_lib = false;
         let mut has_main = false;
         for k in 0..fs.len() {
@@ -441,8 +458,10 @@ impl Loader {
             let rel = fs.get_ref(k);
             let mut r = string.String.from_str("src/");
             r.push_str(rel.as_str());
+            let abs_b = paths.join_bytes(src_b.as_slice(), rel.as_bytes());
             self.f_pkg.push(id);
-            self.f_abs.push(paths.join(src.as_str(), rel.as_str()));
+            self.f_abs.push(text.lossy_str(abs_b.as_slice()));
+            self.f_abs_raw.push_row(abs_b.as_slice());
             self.f_rel.push(r);
             self.f_mod.push(module_of(rel.as_str()));
         }
@@ -455,15 +474,19 @@ fn is_builtin_name(n: &str) -> bool {
     return text.eq_str(b, "std") || text.eq_str(b, "runtime");
 }
 
-// The files of the build of root with the built-in packages in std_dir and runtime_dir.
-pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> FileList {
+// The files of the build of root (raw path bytes) with the built-in packages in std_dir and
+// runtime_dir.
+pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target) -> FileList {
     let mut l = Loader.new();
     let mut queue = vec.Vec::<u32>.new();
     let cwd = working_dir();
-    if paths.has_extension(root, "stv") && is_file(root) {
+    let root_lossy = text.lossy_str(root);
+    if paths.has_extension_bytes(root, "stv") && is_file_bytes(root) {
         l.name.push(string.String.from_str("main"));
-        l.dir.push(paths.parent(root));
-        l.canonical.push(dir_key(root, cwd.as_str()));
+        let pdir_b = paths.parent_bytes(root);
+        l.dir.push(text.lossy_str(pdir_b.as_slice()));
+        l.dir_raw.push_row(pdir_b.as_slice());
+        l.canonical.push(dir_key(root_lossy.as_str(), cwd.as_str()));
         l.builtin.push(false);
         l.root.push(true);
         l.lib.push(false);
@@ -472,20 +495,21 @@ pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> Fil
         l.name_lo.push(manifest.NO_SPAN);
         l.name_hi.push(manifest.NO_SPAN);
         l.f_pkg.push(0);
-        let fname = match paths.file_name(root) {
-            Option.Some(n) => n,
+        let fname = match paths.file_name_bytes(root) {
+            Option.Some(n) => text.lossy_str(n.as_slice()),
             Option.None => string.String.new(),
         };
         l.f_rel.push(fname);
-        l.f_abs.push(string.String.from_str(root));
+        l.f_abs.push(dup(&root_lossy));
+        l.f_abs_raw.push_row(root);
         l.f_mod.push(string.String.from_str("main"));
     } else {
-        queue.push(l.add_package(root, dir_key(root, cwd.as_str()), false, true, t));
+        queue.push(l.add_package(root, dir_key(root_lossy.as_str(), cwd.as_str()), false, true, t));
     }
-    let s = l.add_package(std_dir, dir_key(std_dir, cwd.as_str()), true, false, t);
+    let s = l.add_package(mem.str_bytes(std_dir), dir_key(std_dir, cwd.as_str()), true, false, t);
     *l.name.get_mut(s as usize) = string.String.from_str("std");
     queue.push(s);
-    let r = l.add_package(runtime_dir, dir_key(runtime_dir, cwd.as_str()), true, false, t);
+    let r = l.add_package(mem.str_bytes(runtime_dir), dir_key(runtime_dir, cwd.as_str()), true, false, t);
     *l.name.get_mut(r as usize) = string.String.from_str("runtime");
     queue.push(r);
     l.bind(s, "runtime", r);
@@ -509,17 +533,18 @@ pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> Fil
                 Option.Some(x) => dup(x),
                 Option.None => string.String.new(),
             };
-            let joined = paths.join(l.dir.get_ref(p).as_str(), path.as_str());
-            let dir = paths.normalize(joined.as_str());
-            let m = paths.join(dir.as_str(), "stave.toml");
-            if !is_file(m.as_str()) {
+            let joined_b = paths.join_bytes(l.dir_raw.row(p), path.as_bytes());
+            let dir_b = paths.normalize_bytes(joined_b.as_slice());
+            let dir_s = text.lossy_str(dir_b.as_slice());
+            let m_b = paths.join_bytes(dir_b.as_slice(), mem.str_bytes("stave.toml"));
+            if !is_file_bytes(m_b.as_slice()) {
                 if mi != NONE { l.iss.add(mi, 1002, manifest_check.C_MISSING_DEP, d.path_lo, d.path_hi, d.name.as_bytes(), mem.str_bytes("")); }
                 continue;
             }
-            let canon = dir_key(dir.as_str(), cwd.as_str());
+            let canon = dir_key(dir_s.as_str(), cwd.as_str());
             let mut id = l.find_canonical(canon.as_str());
             if id == NONE {
-                id = l.add_package(dir.as_str(), canon, builtin, false, t);
+                id = l.add_package(dir_b.as_slice(), canon, builtin, false, t);
                 queue.push(id);
             }
             if !builtin && *l.builtin.get_ref(id as usize) {
@@ -549,6 +574,11 @@ pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> Fil
     out.man_bytes = mem.replace(&mut l.m_bytes, vec.Vec::<u8>.new());
     out.issues = mem.replace(&mut l.iss, manifest_check.Issues.new());
     return out;
+}
+
+// The files of the build of root with the built-in packages in std_dir and runtime_dir.
+pub fn discover(root: &str, std_dir: &str, runtime_dir: &str, t: &Target) -> FileList {
+    return discover_bytes(mem.str_bytes(root), std_dir, runtime_dir, t);
 }
 
 // The files in F order: packages ranked by (name, directory), files by (package name, path,
@@ -615,6 +645,7 @@ fn ordered(l: &Loader) -> FileList {
         out.file_pkg.push(rank.as_slice()[p]);
         out.rel_path.push(dup(l.f_rel.get_ref(f)));
         out.abs_path.push(dup(l.f_abs.get_ref(f)));
+        out.raw_abs.push_row(l.f_abs_raw.row(f));
         out.module.push(dup(l.f_mod.get_ref(f)));
     }
     return out;

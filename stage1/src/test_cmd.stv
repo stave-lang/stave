@@ -211,38 +211,61 @@ fn link(m: &mut model.Module, p: &Plan, main: u32) -> Result<vec.Vec<u8>, i32> {
     return r;
 }
 
-// Runs the executable of test name (process name `test{k}`); Err: the exit status, its message
-// printed.
-fn run_test_bin(p: &Plan, k: usize, name: &[u8], bin: &[u8]) -> Result<process.Ran, i32> {
-    let mut res: Result<process.Ran, io.Error> = Result.Err(io.Error.InvalidInput);
+// Runs the executable of test name (process name `test{k}`); Err: OS error message.
+fn run_elf(root: &str, k: usize, limit_ms: u64, elf: &[u8]) -> Result<process.Ran, string.String> {
+    let none = vec.Vec::<string.String>.new();
+    let pname = f"test{k}";
+    return match process.run_image(pname.as_str(), elf, none.as_slice(), root, true, limit_ms) {
+        Result.Ok(r) => Result.Ok(r),
+        Result.Err(e) => Result.Err(fmt_cmd.os_message(e)),
+    };
+}
+
+fn run_test_bin(p: &Plan, k: usize, bin: &[u8]) -> Result<process.Ran, string.String> {
     if p.is_wasm {
         let rcmd = match &p.runner { Option.Some(s) => s.as_str(), Option.None => "" };
-        res = wasm_runner.run_wasm(rcmd, bin, p.root.as_str(), p.limit_ms);
-    } else {
-        let none = vec.Vec::<string.String>.new();
-        let pname = f"test{k}";
-        res = process.run_image(pname.as_str(), bin, none.as_slice(), p.root.as_str(), true, p.limit_ms);
+        return match wasm_runner.run_wasm(rcmd, bin, p.root.as_str(), p.limit_ms) {
+            Result.Ok(r) => Result.Ok(r),
+            Result.Err(e) => Result.Err(fmt_cmd.os_message(e)),
+        };
     }
+    return run_elf(p.root.as_str(), k, p.limit_ms, bin);
+}
+
+fn record_run_err(rep: &mut harness.TestFnReport, name: &[u8], m: &str) {
+    let nm = text.string_of(name);
+    io.eprint(f"stage1: test fns: test {nm}: {m}\n");
+    rep.push_simple(name, harness.OUT_INCOMPLETE, 0, &[0u8][0..0], &[0u8][0..0], mem.str_bytes(m));
+}
+
+fn record_built_outcome(root: &str, release: bool, target: &str, name: &[u8], res: Result<process.Ran, string.String>, timeout_secs: Option<u64>, rep: &mut harness.TestFnReport) {
     match res {
-        Result.Ok(r) => { return Result.Ok(r); }
-        Result.Err(e) => {
-            let m = fmt_cmd.os_message(e);
-            let nm = text.string_of(name);
-            io.eprint(f"stage1: test fns: test {nm}: {m}\n");
-            return Result.Err(fmt_cmd.EXIT_USER);
+        Result.Ok(r) => {
+            if !r.timed_out && r.exit == 0 {
+                rep.push_simple(name, harness.OUT_PASSED, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
+            } else {
+                push_failed(rep, timeout_secs, root, release, target, name, &r, false, 0, 0, 0, NO_IDX, &[0u8][0..0], &[0u8][0..0]);
+            }
         }
+        Result.Err(m) => { record_run_err(rep, name, m.as_str()); }
     }
 }
 
 // The failure row of a test process that ran as r.
-fn push_failed(rep: &mut harness.TestFnReport, p: &Plan, name: &[u8], r: &process.Ran, inputs: bool, total: usize, started: usize, skipped: usize, failing: usize, shown: &[u8], replay: &[u8]) {
+fn push_failed(rep: &mut harness.TestFnReport, timeout_secs: Option<u64>, root: &str, release: bool, target: &str, name: &[u8], r: &process.Ran, inputs: bool, total: usize, started: usize, skipped: usize, failing: usize, shown: &[u8], replay: &[u8]) {
     let so = harness.tail_text(harness.without_markers(r.stdout.as_slice()).as_slice());
-    let (kind, code, se) = if r.timed_out then (harness.OUT_FAILED_TIMEOUT, (match p.timeout_secs { Option.Some(s) => s, Option.None => 0 }) as% i64, harness.tail_text(r.stderr.as_slice())) else (harness.OUT_FAILED_EXIT, r.exit as i64, text.string_of(text.lossy(r.stderr.as_slice()).as_slice()));
+    let (kind, code, se) = if r.timed_out then (harness.OUT_FAILED_TIMEOUT, (match timeout_secs { Option.Some(s) => s, Option.None => 0 }) as% i64, harness.tail_text(r.stderr.as_slice())) else (harness.OUT_FAILED_EXIT, r.exit as i64, text.string_of(text.lossy(r.stderr.as_slice()).as_slice()));
     if !inputs {
         rep.push_simple(name, kind, code, so.as_bytes(), se.as_bytes(), &[0u8][0..0]);
         return;
     }
     rep.push_with_inputs(name, kind, code, so.as_bytes(), se.as_bytes(), &[0u8][0..0], total, started, skipped, failing != NO_IDX, if failing == NO_IDX then 0usize else failing, shown, replay);
+}
+
+// Runs a linked zero-parameter `test fn` image and records its outcome into rep without aborting
+// the test run on a `run_image` error.
+pub fn run_built_test(root: &str, release: bool, target: &str, k: usize, name: &[u8], elf: &[u8], limit_ms: u64, timeout_secs: Option<u64>, rep: &mut harness.TestFnReport) {
+    record_built_outcome(root, release, target, name, run_elf(root, k, limit_ms, elf), timeout_secs, rep);
 }
 
 // Builds and runs test k (name, fn f, domain dom) into rep. Err: the run stops with this status.
@@ -260,12 +283,7 @@ fn run_plain(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, rep:
         rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
         return Result.Ok(());
     }
-    let r = run_test_bin(p, k, name, bin.as_slice())?;
-    if !r.timed_out && r.exit == 0 {
-        rep.push_simple(name, harness.OUT_PASSED, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
-    } else {
-        push_failed(rep, p, name, &r, false, 0, 0, 0, NO_IDX, &[0u8][0..0], &[0u8][0..0]);
-    }
+    record_built_outcome(p.root.as_str(), p.release, p.target.as_str(), name, run_test_bin(p, k, bin.as_slice()), p.timeout_secs, rep);
     return Result.Ok(());
 }
 
@@ -305,7 +323,15 @@ fn run_inputs(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, d: 
         rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
         return Result.Ok(());
     }
-    let r = run_test_bin(p, k, name, bin.as_slice())?;
+    let mut ran: Option<process.Ran> = Option.None;
+    match run_test_bin(p, k, bin.as_slice()) {
+        Result.Ok(r) => { ran = Option.Some(r); }
+        Result.Err(m) => {
+            record_run_err(rep, name, m.as_str());
+            return Result.Ok(());
+        }
+    }
+    let r = ran.unwrap();
     let started = harness.count_marker(r.stdout.as_slice(), mem.str_bytes(harness.INPUT_MARKER));
     let skipped = harness.count_marker(r.stdout.as_slice(), mem.str_bytes(harness.SKIP_MARKER));
     let n = chosen.len();
@@ -331,7 +357,7 @@ fn run_inputs(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, d: 
         let r_opt = match &p.runner { Option.Some(s) => Option.Some(s.as_str()), Option.None => Option.None };
         replay = harness.replay_cmd(p.root.as_bytes(), name, failing, p.release, p.target.as_bytes(), r_opt, p.timeout_secs);
     }
-    push_failed(rep, p, name, &r, true, n, started, skipped, failing, shown.as_bytes(), replay.as_bytes());
+    push_failed(rep, p.timeout_secs, p.root.as_str(), p.release, p.target.as_str(), name, &r, true, n, started, skipped, failing, shown.as_bytes(), replay.as_bytes());
     return Result.Ok(());
 }
 
@@ -496,7 +522,7 @@ pub fn run() -> i32 {
             }
             Option.None => {}
         }
-        match conf_run.run_children(&cases, &cli.filter, cli.whole, extra.as_slice(), &mut rep) {
+        match conf_run.run_children(&cases, &cli.filter, cli.whole, shown_target, limit_ms, extra.as_slice(), &mut rep) {
             Result.Ok(_) => {}
             Result.Err(m) => {
                 io.eprint(f"stage1: {m}\n");
@@ -504,7 +530,7 @@ pub fn run() -> i32 {
             }
         }
     } else {
-        let mut c = conf_spec.Case.{ path: text.string_of(cli.root.as_bytes()), name: string.String.new(), package: package, utf8: true };
+        let mut c = conf_spec.Case.{ path: text.string_of(cli.root.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.new(), package: package, utf8: true };
         match &cli.case {
             Option.Some(nm) => { c.name = text.string_of(nm.as_bytes()); }
             Option.None => {

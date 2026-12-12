@@ -132,8 +132,7 @@ pub fn read_all(fd: i32) -> Result<vec.Vec<u8>, Error> {
 
 // The NUL-terminated copy of path for the kernel. A path with a NUL byte is `InvalidInput`: the
 // kernel would see only the part before it.
-fn c_path(path: &str) -> Result<vec.Vec<u8>, Error> {
-    let pb = mem.str_bytes(path);
+pub fn c_path_bytes(pb: &[u8]) -> Result<vec.Vec<u8>, Error> {
     for i in 0..pb.len() {
         if pb[i] == 0 { return Result.Err(made(Error.InvalidInput)); }
     }
@@ -141,6 +140,10 @@ fn c_path(path: &str) -> Result<vec.Vec<u8>, Error> {
     z.extend_from_slice(pb);
     z.push(0);
     return Result.Ok(z);
+}
+
+fn c_path(path: &str) -> Result<vec.Vec<u8>, Error> {
+    return c_path_bytes(mem.str_bytes(path));
 }
 
 unsafe("path points to a NUL-terminated byte string")
@@ -151,25 +154,31 @@ fn openat_retry(dirfd: i32, path: *const u8, flags: u32, mode: u32) -> isize {
     }
 }
 
-// Opens path (relative to the working directory) with flags and, for O_CREAT, mode.
-fn open_with(path: &str, flags: u32, mode: u32) -> Result<i32, Error> {
-    let z = c_path(path)?;
+// Opens path bytes (relative to the working directory) with flags and, for O_CREAT, mode.
+fn open_bytes(path: &[u8], flags: u32, mode: u32) -> Result<i32, Error> {
+    let z = c_path_bytes(path)?;
     let zp = mem.slice_ptr(z.as_slice());
     let fd = unsafe("z is NUL-terminated and alive during the call") openat_retry(os.AT_FDCWD, zp, flags | os.O_CLOEXEC, mode);
     if fd < 0 { return Result.Err(made(error_of(fd))); }
     return Result.Ok(fd as% i32);
 }
 
-fn open_read(path: &str) -> Result<i32, Error> {
-    return open_with(path, os.O_RDONLY, 0);
+// Opens path (relative to the working directory) with flags and, for O_CREAT, mode.
+fn open_with(path: &str, flags: u32, mode: u32) -> Result<i32, Error> {
+    return open_bytes(mem.str_bytes(path), flags, mode);
+}
+
+// The whole file at path bytes (openat, read, close).
+pub fn read_file_bytes(path: &[u8]) -> Result<vec.Vec<u8>, Error> {
+    let fd = open_bytes(path, os.O_RDONLY, 0)?;
+    let r = read_all(fd);
+    let c = os.close(fd);
+    return r;
 }
 
 // The whole file at path (openat, read, close).
 pub fn read_file(path: &str) -> Result<vec.Vec<u8>, Error> {
-    let fd = open_read(path)?;
-    let r = read_all(fd);
-    let c = os.close(fd);
-    return r;
+    return read_file_bytes(mem.str_bytes(path));
 }
 
 // The whole file at path as UTF-8 text.
@@ -339,22 +348,39 @@ fn fstat_mode(fd: i32) -> isize {
     }
 }
 
-// What path names, following symlinks (a dangling one is `NotFound`).
-pub fn kind(path: &str) -> Result<Kind, Error> {
-    let fd = open_with(path, os.O_PATH, 0)?;
+// What path bytes name, following symlinks (a dangling one is `NotFound`).
+pub fn kind_bytes(path: &[u8]) -> Result<Kind, Error> {
+    let fd = open_bytes(path, os.O_PATH, 0)?;
     let m = fstat_mode(fd);
     let c = os.close(fd);
     if m < 0 { return Result.Err(made(error_of(m))); }
     return Result.Ok(kind_of_mode(m as% u32));
 }
 
+// What path names, following symlinks (a dangling one is `NotFound`).
+pub fn kind(path: &str) -> Result<Kind, Error> {
+    return kind_bytes(mem.str_bytes(path));
+}
+
+// What path bytes name without following symlinks (`Other` for a symlink).
+pub fn lkind_bytes(path: &[u8]) -> Result<Kind, Error> {
+    let z = c_path_bytes(path)?;
+    let mut probe = [0u8; 1];
+    let mut r: isize = 0;
+    loop {
+        r = unsafe("z is NUL-terminated and alive during the call; probe is a 1-byte writable buffer") os.readlinkat(os.AT_FDCWD, mem.slice_ptr(z.as_slice()), mem.slice_ptr_mut(&mut probe), 1);
+        if r != -os.EINTR { break; }
+    }
+    if r >= 0 { return Result.Ok(Kind.Other); }
+    if r != -os.EINVAL { return Result.Err(made(error_of(r))); }
+    return kind_bytes(path);
+}
+
 const LINK_MAX: usize = 4096;
 
-// The target of the symlink at path as stored (not resolved, maybe relative to the link's
-// directory); `None` when path names something that is not a symlink. A target that is not
-// UTF-8 is `InvalidData`.
-pub fn read_link(path: &str) -> Result<Option<string.String>, Error> {
-    let z = c_path(path)?;
+// The target of the symlink at path bytes as stored; `None` when path is not a symlink.
+pub fn read_link_bytes(path: &[u8]) -> Result<Option<vec.Vec<u8>>, Error> {
+    let z = c_path_bytes(path)?;
     let mut buf = vec.Vec::<u8>.with_capacity(LINK_MAX);
     let mut r: isize = 0;
     loop {
@@ -366,7 +392,16 @@ pub fn read_link(path: &str) -> Result<Option<string.String>, Error> {
     // a target that fills the buffer may have been cut
     if r as% usize >= LINK_MAX { return Result.Err(made(Error.Os(os.ENAMETOOLONG as% i32))); }
     unsafe("the kernel initialized r bytes, fewer than LINK_MAX = capacity") { buf.set_len(r as% usize); }
-    return match string.String.from_utf8(buf) {
+    return Result.Ok(Option.Some(buf));
+}
+
+// The target of the symlink at path as stored (not resolved, maybe relative to the link's
+// directory); `None` when path names something that is not a symlink. A target that is not
+// UTF-8 is `InvalidData`.
+pub fn read_link(path: &str) -> Result<Option<string.String>, Error> {
+    let got = read_link_bytes(mem.str_bytes(path))?;
+    if got.is_none() { return Result.Ok(Option.None); }
+    return match string.String.from_utf8(got.unwrap()) {
         Result.Ok(s) => Result.Ok(Option.Some(s)),
         Result.Err(_) => Result.Err(made(Error.InvalidData)),
     };
@@ -385,13 +420,18 @@ fn u16_at(b: &[u8], i: usize) -> usize {
     return (b[i] as usize) | ((b[i + 1] as usize) << 8);
 }
 
-// The entries of directory path except `.` and `..`, in the kernel's order (unsorted). The open
-// never waits: a FIFO path fails at the read instead.
-pub fn read_dir(path: &str) -> Result<vec.Vec<DirEntry>, Error> {
-    let fd = open_with(path, os.O_RDONLY | os.O_NONBLOCK, 0)?;
+// The entries of directory path bytes except `.` and `..`, in the kernel's order (unsorted).
+pub fn read_dir_bytes(path: &[u8]) -> Result<vec.Vec<DirEntry>, Error> {
+    let fd = open_bytes(path, os.O_RDONLY | os.O_NONBLOCK, 0)?;
     let r = read_entries(fd);
     let c = os.close(fd);
     return r;
+}
+
+// The entries of directory path except `.` and `..`, in the kernel's order (unsorted). The open
+// never waits: a FIFO path fails at the read instead.
+pub fn read_dir(path: &str) -> Result<vec.Vec<DirEntry>, Error> {
+    return read_dir_bytes(mem.str_bytes(path));
 }
 
 fn read_entries(fd: i32) -> Result<vec.Vec<DirEntry>, Error> {
