@@ -124,7 +124,7 @@ for gate in $GATES; do
   echo "golden-measure: running $gate" >&2
   case "$gate" in
     stage1-be-gate)
-      sh "$ROOT/tools/ci-step/run.sh" stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex || fail=1
+      sh "$ROOT/tools/ci-step/run.sh" stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn || fail=1
       ;;
     *)
       sh "$ROOT/tools/ci-step/run.sh" "$gate" || fail=1
