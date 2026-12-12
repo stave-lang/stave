@@ -45,15 +45,28 @@
 # sixth of all bytes and which alone runs for minutes, weighs 250. It is dealt first and starts
 # first, so the other roots run beside it. Each shard runs all the optimizer goldens and command
 # line cases, and its own STAVE_IR_MUTANTS mutants.
+# Env:
+#   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
+#     record/check/measure stage1's outputs under tests/golden/ir/ without running stage0.
+#   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
+#     when STAVE_GOLDEN is non-off).
 #   tools/ci-step/run.sh stage1-ir-gate [K/N]
 # Internal: stage1-ir-gate.sh --one N ROOT compares one root (run in parallel by xargs).
 set -eu
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+. "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-ir-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 S1="$OUT/stage1"
+if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  if [ ! -x "$STAVE_STAGE1_BIN" ]; then
+    echo "stage1-ir-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
+    exit 2
+  fi
+  S1="$STAVE_STAGE1_BIN"
+fi
 export STAVE_STD_DIR="$ROOT"
 . "$ROOT/tools/ci-step/corpus-lib.sh"
 MUTANTS="${STAVE_IR_MUTANTS:-4000}"
@@ -68,8 +81,13 @@ if [ "${1:-}" = "--one" ]; then
     done
     for m in debug release; do
       if [ "$m" = release ]; then flags="--release --dump=lir,ir,opt"; else flags="--dump=lir,ir"; fi
-      # shellcheck disable=SC2086
-      corpus_dump "$S0" "$root" "$d/$t-$m" "$t" "$m" $flags
+      if [ "$STAVE_GOLDEN" = off ]; then
+        # shellcheck disable=SC2086
+        corpus_dump "$S0" "$root" "$d/$t-$m" "$t" "$m" $flags
+      else
+        # shellcheck disable=SC2086
+        corpus_dump_as stage1 "$S1" "$root" "$d/$t-$m" "$t" "$m" $flags
+      fi
     done
     for m in debug release; do
       for lv in lir ir opt; do
@@ -101,11 +119,26 @@ if [ "$SHARD" != "$K/$N" ] || ! [ "$K" -ge 1 ] 2>/dev/null || ! [ "$K" -le "$N" 
   echo "stage1-ir-gate: bad shard \`$SHARD\`: want K/N with 1 <= K <= N" >&2
   exit 2
 fi
+if [ "$N" -eq 1 ]; then
+  RT_MANIFEST="roundtrip.sha"
+  MUT_FILE="mutants.txt"
+else
+  RT_MANIFEST="roundtrip-$K-of-$N.sha"
+  MUT_FILE="mutants-$K-of-$N.txt"
+fi
 
-if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
 mkdir -p "$OUT"
-"$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
-"$S0" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  "$S1" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+else
+  if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
+  "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  if [ "$STAVE_GOLDEN" = off ]; then
+    "$S0" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+  else
+    "$S1" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+  fi
+fi
 
 # Optimizer goldens (opt-passes.md "Gates").
 fail=0
@@ -141,7 +174,7 @@ phase_ok() {
     "$S1" ir fmt "$1/input.ir" > "$o.fmt" &&
     "$S1" ir opt --dump-phase="$2" --verify-phases $lims "$o.fmt" > "$o.fmt.ir" 2>> "$o.err" &&
     cmp -s "$exp" "$o.ir" && cmp -s "$exp" "$o.fmt.ir" &&
-    "$S0" ir check "$o.ir" 2>> "$o.err"
+    { [ "$STAVE_GOLDEN" != off ] || "$S0" ir check "$o.ir" 2>> "$o.err"; }
 }
 phase_fail() {
   echo "OPT $2 DIFF $(basename "$1") ($(diff "$3" "$OUT/opt-$(basename "$1").$2.ir" 2>&1 | head -3 | tr '\n' ' ')$(head -c 200 "$OUT/opt-$(basename "$1").$2.err"))"
@@ -167,8 +200,13 @@ for c in "$ROOT"/tests/opt/*/; do
     fail=1
   fi
 done
-echo "stage1-ir-gate: opt modules after X $xsame / $xcases equal, verified, loaded by stage0"
-echo "stage1-ir-gate: opt modules after C* $csame / $((ccases - cver)) equal, $cver of $ccases without an expected text verified, all loaded by stage0"
+if [ "$STAVE_GOLDEN" = off ]; then
+  echo "stage1-ir-gate: opt modules after X $xsame / $xcases equal, verified, loaded by stage0"
+  echo "stage1-ir-gate: opt modules after C* $csame / $((ccases - cver)) equal, $cver of $ccases without an expected text verified, all loaded by stage0"
+else
+  echo "stage1-ir-gate: opt modules after X $xsame / $xcases equal, verified"
+  echo "stage1-ir-gate: opt modules after C* $csame / $((ccases - cver)) equal, $cver of $ccases without an expected text verified"
+fi
 
 # plain_ok CASE: the plain output (every pass, rule P1), verified by stage1, on the input and on its
 # fmt text, equals output.ir (none: the two runs agree); stage0 loads it.
@@ -182,7 +220,7 @@ plain_ok() {
     "$S1" ir fmt "$1/input.ir" > "$o.fmt" &&
     "$S1" ir opt $lims "$o.fmt" > "$o.fmt.ir" 2>> "$o.err" &&
     cmp -s "$exp" "$o.ir" && cmp -s "$exp" "$o.fmt.ir" &&
-    "$S0" ir check "$o.ir" 2>> "$o.err"
+    { [ "$STAVE_GOLDEN" != off ] || "$S0" ir check "$o.ir" 2>> "$o.err"; }
 }
 pcases=0
 psame=0
@@ -198,7 +236,11 @@ for c in "$ROOT"/tests/opt/*/; do
     fail=1
   fi
 done
-echo "stage1-ir-gate: opt plain outputs $psame / $((pcases - pnone)) equal output.ir, $pnone of $pcases without one verified, all loaded by stage0"
+if [ "$STAVE_GOLDEN" = off ]; then
+  echo "stage1-ir-gate: opt plain outputs $psame / $((pcases - pnone)) equal output.ir, $pnone of $pcases without one verified, all loaded by stage0"
+else
+  echo "stage1-ir-gate: opt plain outputs $psame / $((pcases - pnone)) equal output.ir, $pnone of $pcases without one verified"
+fi
 
 # The command line of `stage1 ir opt` (cli-stage1.md): each case `EXIT|MESSAGE|ARGS` exits EXIT
 # with MESSAGE in its stderr (none: empty stderr, a dump on stdout). @IN@ is a `release checked`
@@ -294,8 +336,38 @@ empty=$(grep -c '^EMPTY' "$OUT/result.txt" || true)
 ices=$(grep -c '^ICE' "$OUT/result.txt" || true)
 same=$(grep -c '^SAME' "$OUT/result.txt" || true)
 bytes=$(awk '$1 == "SAME" { s += $5 } END { print s + 0 }' "$OUT/result.txt")
-echo "stage1-ir-gate: round trip $same / $total texts equal ($bytes bytes) from $runs roots (shard $SHARD), $((end - start)) s; $empty empty files stage0 wrote (no text); $ices stage0 runs ended in a compiler bug"
+if [ "$STAVE_GOLDEN" = off ]; then
+  echo "stage1-ir-gate: round trip $same / $total texts equal ($bytes bytes) from $runs roots (shard $SHARD), $((end - start)) s; $empty empty files stage0 wrote (no text); $ices stage0 runs ended in a compiler bug"
+else
+  echo "stage1-ir-gate: round trip $same / $total texts idempotent ($bytes bytes) from $runs roots (shard $SHARD), $((end - start)) s; $empty empty files stage1 wrote (no text); $ices stage1 runs ended in a compiler bug"
+fi
 if grep -v '^SAME\|^EMPTY' "$OUT/result.txt"; then fail=1; fi
+if [ "$STAVE_GOLDEN" != off ]; then
+  golden_manifest_init "$OUT/roundtrip.tmp"
+  LC_ALL=C awk -v root="$ROOT/" -v out="$OUT/w/" '
+    NR == FNR {
+      r = $1
+      sub(/^[^ ]+ /, "", $0)
+      if (index($0, root) == 1) $0 = substr($0, length(root) + 1)
+      name[r] = $0
+      next
+    }
+    $1 == "SAME" {
+      f = $6
+      rel = f
+      if (index(rel, out) == 1) rel = substr(rel, length(out) + 1)
+      slash = index(rel, "/")
+      r = substr(rel, 1, slash - 1)
+      rest = substr(rel, slash + 1)
+      print name[r] "/" rest "\t" f
+    }
+  ' "$LIST" "$OUT/result.txt" | LC_ALL=C sort > "$OUT/roundtrip.list"
+  while IFS='	' read -r key file; do
+    [ -n "$key" ] || continue
+    golden_manifest_add "$OUT/roundtrip.tmp" "$key" "$file" || fail=1
+  done < "$OUT/roundtrip.list"
+  golden_manifest_finish ir "$RT_MANIFEST" "$OUT/roundtrip.tmp" || fail=1
+fi
 
 # Lowered -> checked (`stage1 ir elide`): on every non-empty `lir.txt` of the round trip that has
 # stage0's `ir.txt` dump beside it, `stage1 ir elide` exits 0 and equals `ir.txt` byte for byte.
@@ -324,7 +396,11 @@ for t in x86_64-linux aarch64-linux; do
     n=$(awk -v t="$t" -v m="$m" '$2 == t && $3 == m' "$OUT/elide.txt" | wc -l)
     [ "$n" -gt 0 ] || continue
     s=$(awk -v t="$t" -v m="$m" '$1 == "SAME" && $2 == t && $3 == m' "$OUT/elide.txt" | wc -l)
-    echo "stage1-ir-gate: lowered -> checked $t $m: $s / $n texts equal stage0's ir dump"
+    if [ "$STAVE_GOLDEN" = off ]; then
+      echo "stage1-ir-gate: lowered -> checked $t $m: $s / $n texts equal stage0's ir dump"
+    else
+      echo "stage1-ir-gate: lowered -> checked $t $m: $s / $n texts equal stage1's ir dump"
+    fi
   done
 done
 etotal=$(wc -l < "$OUT/elide.txt")
@@ -337,15 +413,25 @@ if grep -v '^SAME' "$OUT/elide.txt"; then fail=1; fi
 # `ir` text of the round trip that has stage0's `opt` dump beside it equals that dump byte for
 # byte; on every tests/opt case with a `passes` file it equals the case's `output.ir`.
 find "$OUT/w" -path '*-release/ir.txt' -size +0 | LC_ALL=C sort > "$OUT/base-inputs.txt"
-xargs -P "$(nproc)" -I '{}' sh -c '
-  o="$(dirname "$2")/opt.txt"
-  [ -s "$o" ] || exit 0
-  t=$(basename "$(dirname "$2")" | sed "s/-release\$//")
-  if "$1" ir opt --passes=base "$2" > "$2.base" 2> "$2.base.err"; then
-    if cmp -s "$o" "$2.base"; then echo "SAME $t $(wc -c < "$2") $2"; else echo "DIFF $t $2 (first: $(cmp "$o" "$2.base" 2>&1 | head -1))"; fi
-  else
-    echo "FAIL $t $2 ($(head -c 300 "$2.base.err"))"
-  fi' sh "$S1" '{}' < "$OUT/base-inputs.txt" > "$OUT/base.txt"
+if [ "$STAVE_GOLDEN" = off ]; then
+  xargs -P "$(nproc)" -I '{}' sh -c '
+    o="$(dirname "$2")/opt.txt"
+    [ -s "$o" ] || exit 0
+    t=$(basename "$(dirname "$2")" | sed "s/-release\$//")
+    if "$1" ir opt --passes=base "$2" > "$2.base" 2> "$2.base.err"; then
+      if cmp -s "$o" "$2.base"; then echo "SAME $t $(wc -c < "$2") $2"; else echo "DIFF $t $2 (first: $(cmp "$o" "$2.base" 2>&1 | head -1))"; fi
+    else
+      echo "FAIL $t $2 ($(head -c 300 "$2.base.err"))"
+    fi' sh "$S1" '{}' < "$OUT/base-inputs.txt" > "$OUT/base.txt"
+else
+  xargs -P "$(nproc)" -I '{}' sh -c '
+    t=$(basename "$(dirname "$2")" | sed "s/-release\$//")
+    if "$1" ir opt --passes=base "$2" > "$2.base" 2> "$2.base.err"; then
+      echo "SAME $t $(wc -c < "$2") $2"
+    else
+      echo "FAIL $t $2 ($(head -c 300 "$2.base.err"))"
+    fi' sh "$S1" '{}' < "$OUT/base-inputs.txt" > "$OUT/base.txt"
+fi
 bcases=0
 bsame=0
 for c in "$ROOT"/tests/opt/*/; do
@@ -362,18 +448,29 @@ done
 for t in x86_64-linux aarch64-linux; do
   n=$(awk -v t="$t" '$2 == t' "$OUT/base.txt" | wc -l)
   s=$(awk -v t="$t" '$1 == "SAME" && $2 == t' "$OUT/base.txt" | wc -l)
-  echo "stage1-ir-gate: base passes $t: $s / $n release texts equal stage0's opt dump"
+  if [ "$STAVE_GOLDEN" = off ]; then
+    echo "stage1-ir-gate: base passes $t: $s / $n release texts equal stage0's opt dump"
+  else
+    echo "stage1-ir-gate: base passes $t: $s / $n release texts verified"
+  fi
 done
 echo "stage1-ir-gate: base passes cases $bsame / $bcases equal output.ir"
 if grep -v '^SAME' "$OUT/base.txt"; then fail=1; fi
-bbig=$(awk '$1 == "SAME" { print $3, $4 }' "$OUT/base.txt" | sort -n | tail -1 | cut -d' ' -f2)
+bbig=$(awk '$1 == "SAME" { print $3, $4 }' "$OUT/base.txt" | LC_ALL=C sort -n | tail -1 | cut -d' ' -f2)
 if [ -n "$bbig" ]; then
-  t0=$(date +%s%N)
-  "$S0" ir opt "$bbig" > "$OUT/bbig.s0" 2>/dev/null || true
-  t1=$(date +%s%N)
-  "$S1" ir opt --passes=base "$bbig" > "$OUT/bbig.s1"
-  t2=$(date +%s%N)
-  echo "stage1-ir-gate: base passes on the largest release text $(wc -c < "$bbig") bytes ($bbig): stage0 ir opt $(( (t1 - t0) / 1000000 )) ms, stage1 ir opt --passes=base $(( (t2 - t1) / 1000000 )) ms"
+  if [ "$STAVE_GOLDEN" = off ]; then
+    t0=$(date +%s%N)
+    "$S0" ir opt "$bbig" > "$OUT/bbig.s0" 2>/dev/null || true
+    t1=$(date +%s%N)
+    "$S1" ir opt --passes=base "$bbig" > "$OUT/bbig.s1"
+    t2=$(date +%s%N)
+    echo "stage1-ir-gate: base passes on the largest release text $(wc -c < "$bbig") bytes ($bbig): stage0 ir opt $(( (t1 - t0) / 1000000 )) ms, stage1 ir opt --passes=base $(( (t2 - t1) / 1000000 )) ms"
+  else
+    t1=$(date +%s%N)
+    "$S1" ir opt --passes=base "$bbig" > "$OUT/bbig.s1"
+    t2=$(date +%s%N)
+    echo "stage1-ir-gate: base passes on the largest release text $(wc -c < "$bbig") bytes ($bbig): stage1 ir opt --passes=base $(( (t2 - t1) / 1000000 )) ms"
+  fi
 fi
 
 # Pipeline on the corpus (opt-passes.md section 9 "Gates"): on every `release` `checked` text of
@@ -385,21 +482,29 @@ for set in table "rounds=3 threshold=100 cap=20000"; do
   if [ "$set" != table ]; then for l in $set; do lims="$lims --limit $l"; done; fi
   for module in "after C*" output; do
     flags="$lims"
-    checked="exit 0, loaded by stage0"
-    if [ "$module" != output ]; then
-      flags="--dump-phase=clean --verify-phases$lims"
-      checked="exit 0, verified at every phase, loaded by stage0"
+    if [ "$STAVE_GOLDEN" = off ]; then
+      checked="exit 0, loaded by stage0"
+      if [ "$module" != output ]; then
+        flags="--dump-phase=clean --verify-phases$lims"
+        checked="exit 0, verified at every phase, loaded by stage0"
+      fi
+    else
+      checked="exit 0"
+      if [ "$module" != output ]; then
+        flags="--dump-phase=clean --verify-phases$lims"
+        checked="exit 0, verified at every phase"
+      fi
     fi
     start=$(date +%s)
     xargs -P "$(nproc)" -I '{}' sh -c '
       o="$2.pipe"
       # shellcheck disable=SC2086
-      if "$1" ir opt $4 "$2" > "$o" 2> "$o.err" && "$3" ir check "$o" 2>> "$o.err"; then
+      if "$1" ir opt $4 "$2" > "$o" 2> "$o.err" && { [ "$5" != off ] || "$3" ir check "$o" 2>> "$o.err"; }; then
         echo "OK $2"
       else
         echo "FAIL $2 (ir opt $4: $(head -c 300 "$o.err" | tr "\n" " "))"
       fi
-      rm -f "$o"' sh "$S1" '{}' "$S0" "$flags" < "$OUT/base-inputs.txt" > "$OUT/pipe.txt"
+      rm -f "$o"' sh "$S1" '{}' "$S0" "$flags" "$STAVE_GOLDEN" < "$OUT/base-inputs.txt" > "$OUT/pipe.txt"
     end=$(date +%s)
     echo "stage1-ir-gate: opt pipeline ($set limits) on the corpus, module $module: $(grep -c '^OK' "$OUT/pipe.txt" || true) / $(wc -l < "$OUT/base-inputs.txt") release texts $checked, $((end - start)) s"
     if grep -v '^OK' "$OUT/pipe.txt"; then fail=1; fi
@@ -407,41 +512,65 @@ for set in table "rounds=3 threshold=100 cap=20000"; do
 done
 
 # the largest text: stage1 read + print against stage0's
-big=$(awk '$1 == "SAME" { print $5, $6 }' "$OUT/result.txt" | sort -n | tail -1 | cut -d' ' -f2)
+big=$(awk '$1 == "SAME" { print $5, $6 }' "$OUT/result.txt" | LC_ALL=C sort -n | tail -1 | cut -d' ' -f2)
 if [ -n "$big" ]; then
-  t0=$(date +%s%N)
-  "$S0" ir fmt "$big" > "$OUT/big.s0" 2>/dev/null || true
-  t1=$(date +%s%N)
-  "$S1" ir fmt "$big" > "$OUT/big.s1"
-  t2=$(date +%s%N)
-  echo "stage1-ir-gate: largest text $(wc -c < "$big") bytes ($big): stage0 ir fmt $(( (t1 - t0) / 1000000 )) ms, stage1 ir fmt $(( (t2 - t1) / 1000000 )) ms"
+  if [ "$STAVE_GOLDEN" = off ]; then
+    t0=$(date +%s%N)
+    "$S0" ir fmt "$big" > "$OUT/big.s0" 2>/dev/null || true
+    t1=$(date +%s%N)
+    "$S1" ir fmt "$big" > "$OUT/big.s1"
+    t2=$(date +%s%N)
+    echo "stage1-ir-gate: largest text $(wc -c < "$big") bytes ($big): stage0 ir fmt $(( (t1 - t0) / 1000000 )) ms, stage1 ir fmt $(( (t2 - t1) / 1000000 )) ms"
+  else
+    t1=$(date +%s%N)
+    "$S1" ir fmt "$big" > "$OUT/big.s1"
+    t2=$(date +%s%N)
+    echo "stage1-ir-gate: largest text $(wc -c < "$big") bytes ($big): stage1 ir fmt $(( (t2 - t1) / 1000000 )) ms"
+  fi
 fi
 
 # mutants
 MDIR="$OUT/mutants"
 mkdir -p "$MDIR"
 awk '$1 == "SAME" && $5 <= 65536 { print $6 }' "$OUT/result.txt" | LC_ALL=C sort > "$OUT/mutant-inputs.txt"
-STAVE_IR_MUTANTS_LIST="$OUT/mutant-inputs.txt" STAVE_IR_MUTANTS_OUT="$MDIR" STAVE_IR_MUTANTS="$MUTANTS" \
-  cargo test -q --locked -p stave-ir --test ir_text_mutants -- --ignored >"$OUT/mutants.log" 2>&1 \
-  || { cat "$OUT/mutants.log"; exit 1; }
 M1="$OUT/mutants-s1"
-"$OUT/irmut" "$OUT/mutant-inputs.txt" "$M1" "$MUTANTS" 2>"$OUT/irmut.log" || { cat "$OUT/irmut.log"; exit 1; }
-sh "$ROOT/tools/ci-step/stage1-irmut.sh" --same "$MDIR" "$M1" "$MUTANTS" || fail=1
+rm -rf "$M1"
+if [ "$STAVE_GOLDEN" = off ]; then
+  STAVE_IR_MUTANTS_LIST="$OUT/mutant-inputs.txt" STAVE_IR_MUTANTS_OUT="$MDIR" STAVE_IR_MUTANTS="$MUTANTS" \
+    cargo test -q --locked -p stave-ir --test ir_text_mutants -- --ignored >"$OUT/mutants.log" 2>&1 \
+    || { cat "$OUT/mutants.log"; exit 1; }
+  "$OUT/irmut" "$OUT/mutant-inputs.txt" "$M1" "$MUTANTS" 2>"$OUT/irmut.log" || { cat "$OUT/irmut.log"; exit 1; }
+  sh "$ROOT/tools/ci-step/stage1-irmut.sh" --same "$MDIR" "$M1" "$MUTANTS" || fail=1
+else
+  "$OUT/irmut" "$OUT/mutant-inputs.txt" "$M1" "$MUTANTS" 2>"$OUT/irmut.log" || { cat "$OUT/irmut.log"; exit 1; }
+fi
 seq 0 $((MUTANTS - 1)) | xargs -P "$(nproc)" -I K sh -c '
   if "$1" ir check "$2/K.ir" >/dev/null 2>"$2/K.err"; then v=accept
   elif grep -q ": verify: " "$2/K.err"; then v=verify
   elif grep -q ": error: " "$2/K.err"; then v=error
   else v="crash"; fi
-  echo "K $v"' sh "$S1" "$M1" | sort > "$MDIR/stage1.txt"
-awk '{ v = $2; if (v == "audit") v = "verify"; if (v == "syntax" || v == "structure") v = "error"; print $1, v }' \
-  "$MDIR/verdicts.txt" | sort > "$MDIR/stage0.txt"
-agree=$(join "$MDIR/stage0.txt" "$MDIR/stage1.txt" | awk '$2 == $3' | wc -l)
-acc0=$(awk '$2 == "accept"' "$MDIR/stage0.txt" | wc -l)
-acc1=$(awk '$2 == "accept"' "$MDIR/stage1.txt" | wc -l)
-echo "stage1-ir-gate: mutants $agree / $MUTANTS verdicts agree (accepted: stage0 $acc0, stage1 $acc1; $(wc -l < "$OUT/mutant-inputs.txt") inputs)"
-if [ "$agree" != "$MUTANTS" ]; then
-  join "$MDIR/stage0.txt" "$MDIR/stage1.txt" | awk '$2 != $3 { print "MUTANT " $1 ".ir stage0 " $2 " stage1 " $3 }' | head -20
-  fail=1
+  echo "K $v"' sh "$S1" "$M1" | LC_ALL=C sort > "$MDIR/stage1.txt"
+if [ "$STAVE_GOLDEN" = off ]; then
+  awk '{ v = $2; if (v == "audit") v = "verify"; if (v == "syntax" || v == "structure") v = "error"; print $1, v }' \
+    "$MDIR/verdicts.txt" | LC_ALL=C sort > "$MDIR/stage0.txt"
+  agree=$(LC_ALL=C join "$MDIR/stage0.txt" "$MDIR/stage1.txt" | awk '$2 == $3' | wc -l)
+  acc0=$(awk '$2 == "accept"' "$MDIR/stage0.txt" | wc -l)
+  acc1=$(awk '$2 == "accept"' "$MDIR/stage1.txt" | wc -l)
+  echo "stage1-ir-gate: mutants $agree / $MUTANTS verdicts agree (accepted: stage0 $acc0, stage1 $acc1; $(wc -l < "$OUT/mutant-inputs.txt") inputs)"
+  if [ "$agree" != "$MUTANTS" ]; then
+    LC_ALL=C join "$MDIR/stage0.txt" "$MDIR/stage1.txt" | awk '$2 != $3 { print "MUTANT " $1 ".ir stage0 " $2 " stage1 " $3 }' | head -20
+    fail=1
+  fi
+else
+  acc1=$(awk '$2 == "accept"' "$MDIR/stage1.txt" | wc -l)
+  crash1=$(awk '$2 == "crash"' "$MDIR/stage1.txt" | wc -l)
+  echo "stage1-ir-gate: mutants $MUTANTS verdicts (accepted: stage1 $acc1, crash: $crash1; $(wc -l < "$OUT/mutant-inputs.txt") inputs)"
+  if [ "$crash1" != 0 ]; then
+    awk '$2 == "crash" { print "MUTANT " $1 ".ir stage1 crash" }' "$MDIR/stage1.txt" | head -20
+    fail=1
+  else
+    golden_text ir "$MUT_FILE" "$MDIR/stage1.txt" || fail=1
+  fi
 fi
 if [ "$fail" != 0 ]; then
   echo "stage1-ir-gate: FAILED" >&2
