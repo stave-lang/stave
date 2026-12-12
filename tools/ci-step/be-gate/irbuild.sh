@@ -46,21 +46,25 @@ ib_t0=$(date +%s)
   printf 'stage1 %s/stage1\n' "$ROOT"
 } | awk '!seen[$2]++' > "$ib_dir/extra-roots.txt"
 
-IB_S0="$ib_gen" IB_S1="$STAGE1" IB_EDIR="$ib_dir/extras" xargs -P "$(nproc)" -L 1 sh -c '
+ROOT="$ROOT" STAVE_GOLDEN="$STAVE_GOLDEN" IB_S0="$ib_gen" IB_S1="$STAGE1" IB_EDIR="$ib_dir/extras" xargs -P "$(nproc)" -L 1 sh -c '
+  . "$ROOT/tools/ci-step/corpus-lib.sh"
   id="$1"; root="$2"
   d="$IB_EDIR/$id"
   mkdir -p "$d" "$d/dlir" "$d/chk"
   timeout 120 "$IB_S0" check --dump=lir --dump-dir "$d/dlir" "$root" > /dev/null 2>&1 && mv "$d/dlir/lir.txt" "$d/debug.lir" || rm -f "$d/debug.lir"
   rm -rf "$d/dlir"
-  [ -s "$d/debug.lir" ] || rm -f "$d/debug.lir"
+  [ -s "$d/debug.lir" ] && corpus_norm_root "$d/debug.lir" || rm -f "$d/debug.lir"
   timeout 120 "$IB_S0" check --release --dump=lir,ir --dump-dir "$d/chk" "$root" > /dev/null 2>&1 || true
   [ -s "$d/chk/lir.txt" ] && mv "$d/chk/lir.txt" "$d/rel.lir" || rm -f "$d/rel.lir"
   [ -s "$d/chk/ir.txt" ] && mv "$d/chk/ir.txt" "$d/rel.checked.ir" || rm -f "$d/rel.checked.ir"
   rm -rf "$d/chk"
+  [ -s "$d/rel.lir" ] && corpus_norm_root "$d/rel.lir" || rm -f "$d/rel.lir"
+  [ -s "$d/rel.checked.ir" ] && corpus_norm_root "$d/rel.checked.ir" || rm -f "$d/rel.checked.ir"
   timeout 120 "$IB_S0" ir emit "$root" -o "$d/emit.debug.ir" > /dev/null 2>&1 || rm -f "$d/emit.debug.ir"
-  [ -s "$d/emit.debug.ir" ] || rm -f "$d/emit.debug.ir"
+  [ -s "$d/emit.debug.ir" ] && corpus_norm_root "$d/emit.debug.ir" || rm -f "$d/emit.debug.ir"
   timeout 120 "$IB_S0" ir emit --release "$root" -o "$d/emit.rel.ir" > /dev/null 2>&1 || rm -f "$d/emit.rel.ir"
   if [ -s "$d/emit.rel.ir" ]; then
+    corpus_norm_root "$d/emit.rel.ir"
     timeout 120 "$IB_S1" ir opt "$d/emit.rel.ir" > "$d/emit.opt.ir" 2>/dev/null || rm -f "$d/emit.opt.ir"
     [ -s "$d/emit.opt.ir" ] || rm -f "$d/emit.opt.ir"
   else

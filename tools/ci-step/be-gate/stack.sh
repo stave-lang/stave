@@ -460,18 +460,20 @@ else
   mkdir -p "$stk_w"
   corpus_roots "$stk_dir" | awk -v ts="$TARGETS" '{ n = split(ts, t, " "); for (i = 1; i <= n; i++) {
     print NR, t[i], "debug", $0; print NR, t[i], "release", $0 } }' > "$stk_dir/jobs.txt"
-  xargs -P "$(nproc)" -L 1 sh -c '
+  ROOT="$ROOT" STAVE_GOLDEN="$STAVE_GOLDEN" xargs -P "$(nproc)" -L 1 sh -c '
+    . "$ROOT/tools/ci-step/corpus-lib.sh"
     s1="$0"; d="$1/$2/$3-$4"; root="$5"
     mkdir -p "$d"
     s=0
     if [ "$4" = debug ]; then
       timeout 300 "$s1" ir emit "$root" --target "$3" -o "$d/ir.txt" > /dev/null 2> "$d/emit.err" || s=$?
       echo "$s" > "$d/emit.exit"
-      [ "$s" = 0 ] || rm -f "$d/ir.txt"
+      if [ "$s" = 0 ]; then corpus_norm_root "$d/ir.txt"; else rm -f "$d/ir.txt"; fi
     else
       timeout 300 "$s1" ir emit "$root" --release --target "$3" -o "$d/emit.txt" > /dev/null 2> "$d/emit.err" || s=$?
       echo "$s" > "$d/emit.exit"
       if [ "$s" = 0 ]; then
+        corpus_norm_root "$d/emit.txt"
         timeout 300 "$s1" ir opt "$d/emit.txt" > "$d/opt.txt" 2> "$d/opt.err" || s=$?
         [ "$s" = 0 ] || { rm -f "$d/opt.txt"; echo "OPT $3 $4 $root: ir opt exit $s ($(head -c 300 "$d/opt.err" | tr "\n" " "))"; }
       else
