@@ -23,8 +23,16 @@ jobs:
     timeout-minutes: 5
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      has_seed: ${{ steps.seed_check.outputs.has_seed }}
     steps:
       - uses: actions/checkout@v4
+      - id: seed_check
+        run: |
+          if [ -f tools/seed/SEED ]; then
+            echo has_seed=true >> "$GITHUB_OUTPUT"
+          else
+            echo has_seed=false >> "$GITHUB_OUTPUT"
+          fi
       - id: scope
         if: github.event_name == 'pull_request'
         env:
@@ -36,12 +44,26 @@ jobs:
             ! printf '%s\n' "$files" | grep -qE '^(LANG\.md$|contracts/)'; then
             echo docs_only=true >> "$GITHUB_OUTPUT"
           fi
+  # Verify the pinned seed fixed point and share the built stage1 binary when tools/seed/SEED is present.
+  seed:
+    needs: scope
+    if: needs.scope.outputs.docs_only != 'true' && needs.scope.outputs.has_seed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh tools/ci-step/run.sh seed verify release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage1-bin
+          path: target/seed/verify/release/B
+          retention-days: 1
   # The parts of `run.sh check` run side by side: one after another they are longer than a job
   # may take on a slow runner. The matrices of `test` and `gates` together list every part, and
   # the shards of one step list every K of the same N. A failing leg does not cancel the others.
   test:
-    needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    needs: [scope, seed]
+    if: always() && needs.scope.result == 'success' && needs.scope.outputs.docs_only != 'true' && (needs.seed.result == 'success' || needs.seed.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -50,12 +72,21 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
+      - if: needs.seed.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-bin
+          path: target/seed-bin
+      - if: needs.seed.result == 'success'
+        run: |
+          chmod +x target/seed-bin/B
+          echo "STAVE_STAGE1_BIN=$PWD/target/seed-bin/B" >> "$GITHUB_ENV"
       # AArch64 programs built by the tests run under user-mode emulation.
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
       - run: sh tools/ci-step/run.sh check-test ${{ matrix.shard }}
   gates:
-    needs: scope
-    if: needs.scope.outputs.docs_only != 'true'
+    needs: [scope, seed]
+    if: always() && needs.scope.result == 'success' && needs.scope.outputs.docs_only != 'true' && (needs.seed.result == 'success' || needs.seed.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -64,13 +95,22 @@ jobs:
         step: [check-gates-rest, stage1-gate, stage1-test, stage1-ir-gate 1/2, stage1-ir-gate 2/2, stage1-opt-gate, stage1-selfhost-gate, stage1-run-test-gate, stage1-dump-goldens, stage1-be-gate obj plan layout x64fn x64mod, stage1-be-gate irbuild, stage1-be-gate stack, stage1-be-gate x64enc x64vex x64evex, stage1-be-gate a64mod a64fn, stage1-be-gate a64enc a64simd, wasm-gate]
     steps:
       - uses: actions/checkout@v4
+      - if: needs.seed.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-bin
+          path: target/seed-bin
+      - if: needs.seed.result == 'success'
+        run: |
+          chmod +x target/seed-bin/B
+          echo "STAVE_STAGE1_BIN=$PWD/target/seed-bin/B" >> "$GITHUB_ENV"
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
       - run: sh tools/ci-step/run.sh ${{ matrix.step }}
   # The required status check is this job: it runs on every event and succeeds only when the
   # scope is known and every leg either passed or was left out for a markdown-only diff. The
   # result of a matrix job is `success` only when each of its legs succeeded.
   check:
-    needs: [scope, test, gates]
+    needs: [scope, seed, test, gates]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -78,13 +118,20 @@ jobs:
       - env:
           SCOPE: ${{ needs.scope.result }}
           DOCS_ONLY: ${{ needs.scope.outputs.docs_only }}
+          HAS_SEED: ${{ needs.scope.outputs.has_seed }}
+          SEED: ${{ needs.seed.result }}
           TEST: ${{ needs.test.result }}
           GATES: ${{ needs.gates.result }}
         run: |
-          echo "scope=$SCOPE docs_only=$DOCS_ONLY test=$TEST gates=$GATES"
+          echo "scope=$SCOPE docs_only=$DOCS_ONLY has_seed=$HAS_SEED seed=$SEED test=$TEST gates=$GATES"
           [ "$SCOPE" = success ] || exit 1
           if [ "$DOCS_ONLY" = true ]; then
-            [ "$TEST" = skipped ] && [ "$GATES" = skipped ]
+            [ "$SEED" = skipped ] && [ "$TEST" = skipped ] && [ "$GATES" = skipped ]
           else
+            if [ "$HAS_SEED" = true ]; then
+              [ "$SEED" = success ] || exit 1
+            else
+              [ "$SEED" = skipped ] || exit 1
+            fi
             [ "$TEST" = success ] && [ "$GATES" = success ]
           fi
