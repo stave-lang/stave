@@ -214,10 +214,11 @@ pub fn stage0_only(cmd: &str, flag: &[u8]) -> bool {
     if text.eq_str(flag, "--timings") { return !text.eq_str(c, "build") && !text.eq_str(c, "check"); }
     if text.eq_str(c, "build") { return text.eq_str(flag, "--watch"); }
     if text.eq_str(c, "check") { return false; }
-    let more = ["--dump", "--dump-dir", "--interp", "--runner"];
+    let more = ["--dump", "--dump-dir", "--interp"];
     for k in 0..more.len() {
         if text.eq_str(flag, more[k]) { return true; }
     }
+    if text.eq_str(flag, "--runner") { return text.eq_str(c, "run"); }
     return text.eq_str(flag, "--diagnostics") && text.eq_str(c, "test");
 }
 
@@ -969,6 +970,8 @@ fn lower_and_emit(
     pkg_name: &str,
     has_run: bool,
     run_stack: u64,
+    wasm_init: Option<u32>,
+    wasm_max: Option<u32>,
     lir_state: &mut u8,
     lir_stage: &mut string.String,
     lir_msg: &mut vec.Vec<u8>,
@@ -1065,7 +1068,7 @@ fn lower_and_emit(
         return;
     }
     let is_wasm = bytes.is_wasm_target(target_row);
-    if !x86 && (!is_wasm || cli.tests) {
+    if !x86 && !is_wasm {
         let tn = cli.target.as_str();
         let why = f"target `{tn}` is not supported for codegen by stage1";
         fmt_cmd.push_refusal(ir_err, "codegen", why.as_bytes());
@@ -1087,7 +1090,7 @@ fn lower_and_emit(
             *out_path = op;
             stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
             let mut em = ir_build.Emit.new();
-            match ir_build.emit_and_link_ex(&module, ir_err, &mut em) {
+            match ir_build.emit_and_link_wasm(&module, wasm_init, wasm_max, ir_err, &mut em) {
                 Result.Ok(eb) => {
                     *has_elf = true;
                     *elf_bytes = eb;
@@ -1429,6 +1432,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
     let x86 = target.alias.as_bytes()[0] == 120;
     let is_wasm = bytes.is_wasm_target(target_row);
     let (is_lib, single, pkg_name, has_run, run_stack) = files.root_meta(fl, cli.root.as_str());
+    let (wasm_init, wasm_max) = files.root_wasm_pages(fl, single, pkg_name.as_str());
     let lib_refused = cli.is_build && is_lib && !is_wasm;
     let mut stats = dump_stats.Stats.new();
     let mut clock = time.now_ns();
@@ -1749,7 +1753,7 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
             let can_lower = (cli.wants_ir_pipeline() || !cli.effects) && !borrow_unsolved && !mir_ice && !typeck_gap && !mir_unsup && rec_fx == recursion.FX_REPORT && !((cli.is_build || cli.tests) && mir_unk) && lir_state == lw.S_OK && !short.any() && !d.has_errors(after_ranks.as_slice()) && !lib_refused;
             if can_lower {
                 no_lower_lines = cli.is_build;
-                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &lx, &mut stats, &mut stack_out);
+                lower_and_emit(cli, fl, &md, &ds, &nm, set, &toks, &cut, &tree, &mut sg, c, &st, &cp, &cg, &mut m, &dg, kn_opt, lo_opt, bk_opt, x86, target_row, base, single, pkg_name.as_str(), has_run, run_stack, wasm_init, wasm_max, &mut lir_state, &mut lir_stage, &mut lir_msg, &mut lir_out, &mut ir_out, &mut opt_out, &mut has_elf, &mut elf_bytes, &mut out_path, &mut ir_err, &mut ir_err_code, &mut kept, &lx, &mut stats, &mut stack_out);
             }
         }
         Option.None => {
@@ -1806,6 +1810,8 @@ pub fn execute_set(cli: &Cli, fl: &files.FileList, set: &source.SourceSet, targe
                     tests.doms.push(if dk < doms.len() then mem.replace(&mut doms.as_mut_slice()[dk], Option.None) else Option.None);
                 }
                 tests.module = Option.Some(module);
+                tests.wasm_init = wasm_init;
+                tests.wasm_max = wasm_max;
             }
             Option.None => {}
         }

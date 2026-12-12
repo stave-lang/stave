@@ -1,0 +1,84 @@
+// External runner execution for compiled `.wasm` test binaries: writes the binary to a unique
+// temporary `.wasm` file, runs the `--runner CMD` words with that file path appended in the
+// test's working directory via `/bin/sh -c 'exec "$@"'` under `std.process.run_image` (capturing
+// stdout/stderr and enforcing `--timeout`), and always deletes the temporary file on return.
+import text;
+import std.atomic;
+import std.env;
+import std.io;
+import std.mem;
+import std.process;
+import std.string;
+import std.time;
+import std.vec;
+
+static TEMP_SEQ: atomic.U32 = atomic.U32.new(0);
+
+// Splits a command string at whitespace, matching `str::split_whitespace`.
+pub fn split_words(cmd: &str) -> vec.Vec<string.String> {
+    let b = mem.str_bytes(cmd);
+    let mut out = vec.Vec::<string.String>.new();
+    let mut i: usize = 0;
+    while i < b.len() {
+        while i < b.len() {
+            let w = text.white_len(b, i);
+            if w == 0 { break; }
+            i = i + w;
+        }
+        let lo = i;
+        while i < b.len() && text.white_len(b, i) == 0 { i = i + 1; }
+        if i > lo { out.push(text.string_of(&b[lo..i])); }
+    }
+    return out;
+}
+
+pub fn has_words(r: &Option<string.String>) -> bool {
+    return match r {
+        Option.Some(s) => split_words(s.as_str()).len() > 0,
+        Option.None => false,
+    };
+}
+
+fn create_temp_wasm(wasm_bytes: &[u8]) -> Result<string.String, io.Error> {
+    let mut dir = string.String.from_str("/tmp");
+    match env.var("TMPDIR") {
+        Option.Some(d) => {
+            if d.len() > 0 && d.as_bytes().find_byte(0).is_none() { dir = d; }
+        }
+        Option.None => {}
+    }
+    let db = dir.as_bytes();
+    let mut dend = db.len();
+    while dend > 1 && db[dend - 1] == 47 { dend = dend - 1; }
+    let base = text.string_of(&db[0..dend]);
+    loop {
+        let ts = time.now_ns();
+        let seq = TEMP_SEQ.fetch_add(1);
+        let path = f"{base}/stave-wasm-test-{ts}-{seq}.wasm";
+        if io.kind(path.as_str()).is_ok() { continue; }
+        io.write_file_mode(path.as_str(), wasm_bytes, 384)?;
+        return Result.Ok(path);
+    }
+}
+
+// Writes `wasm_bytes` to a temporary `.wasm` file, runs `runner_cmd` with that file path as its
+// trailing argument in `cwd` (capturing output and enforcing `limit_ms`), and removes the file.
+pub fn run_wasm(runner_cmd: &str, wasm_bytes: &[u8], cwd: &str, limit_ms: u64) -> Result<process.Ran, io.Error> {
+    let words = split_words(runner_cmd);
+    if words.len() == 0 { return Result.Err(io.Error.InvalidInput); }
+    for i in 0..words.len() {
+        if words.as_slice()[i].as_bytes().find_byte(0).is_some() { return Result.Err(io.Error.InvalidInput); }
+    }
+    if mem.str_bytes(cwd).find_byte(0).is_some() { return Result.Err(io.Error.InvalidInput); }
+    let sh_img = io.read_file("/bin/sh")?;
+    let tmp = create_temp_wasm(wasm_bytes)?;
+    let mut args = vec.Vec::<string.String>.with_capacity(words.len() + 4);
+    args.push(string.String.from_str("-c"));
+    args.push(string.String.from_str("exec \"$@\""));
+    args.push(string.String.from_str("_"));
+    for i in 0..words.len() { args.push(text.string_of(words.as_slice()[i].as_bytes())); }
+    args.push(text.string_of(tmp.as_bytes()));
+    let res = process.run_image("sh", sh_img.as_slice(), args.as_slice(), cwd, true, limit_ms);
+    let _ = io.remove_file(tmp.as_str());
+    return res;
+}

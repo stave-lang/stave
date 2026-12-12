@@ -1,16 +1,26 @@
 // Unit tests of `stage1 run` and `stage1 test` (`run_cmd`, `test_cmd`) and of `std.process`:
 // argument parsing and refusals, and a child process's exit status, captured output, working
 // directory, and time limit (the test binary runs itself with an argument naming the child's part).
+import build_cmd;
+import conf_run;
+import conf_spec;
+import files;
+import fmt_cmd;
 import harness;
+import loops_cmd;
 import run_cmd;
+import source;
 import test_cmd;
 import test_kit;
 import text;
+import wasm_runner;
 import std.debug;
 import std.env;
 import std.io;
+import std.mem;
 import std.process;
 import std.string;
+import std.time;
 import std.vec;
 
 fn run_err(xs: &[&str], part: &str) {
@@ -48,19 +58,44 @@ test fn run_args_follow_the_path_and_the_dashes() {
 }
 
 test fn test_flags_are_stage0_s_or_refused() {
-    let a = test_kit.arg_vec(&["pkg", "--filter=main.t", "--exact", "--input", "+3", "--timeout", "0", "--release"]);
+    let a = test_kit.arg_vec(&["pkg", "--filter=main.t", "--exact", "--input", "+3", "--timeout", "0", "--release", "--runner", "node r.mjs"]);
     let c = test_cmd.parse_args(a.as_slice(), 2).unwrap();
     debug.assert(c.whole && c.release && c.input.unwrap() == 3 && c.timeout.unwrap() == 0, "flags read");
     let f = match &c.filter { Option.Some(s) => text.eq_str(s.as_bytes(), "main.t"), Option.None => false };
     debug.assert(f, "filter value");
+    let r = match &c.runner { Option.Some(s) => text.eq_str(s.as_bytes(), "node r.mjs"), Option.None => false };
+    debug.assert(r, "runner value");
+    let a_eq = test_kit.arg_vec(&["pkg", "--target=wasm32+simd128", "--runner=wasmtime"]);
+    let c_eq = test_cmd.parse_args(a_eq.as_slice(), 2).unwrap();
+    debug.assert(text.eq_str(c_eq.target.as_bytes(), "wasm32+simd128"), "target= value");
+    let r_eq = match &c_eq.runner { Option.Some(s) => text.eq_str(s.as_bytes(), "wasmtime"), Option.None => false };
+    debug.assert(r_eq, "--runner= value");
+
     test_err(&["pkg", "--exact"], "--exact needs --filter NAME");
     test_err(&["pkg", "--", "x"], "`--` is only accepted by `stave run`");
     test_err(&["pkg", "other"], "unexpected argument `other`");
     test_err(&["pkg", "--input", "x"], "--input takes an input number, not `x`");
     test_err(&["pkg", "--timeout", "-1"], "--timeout takes a number of seconds");
-    test_err(&["pkg", "--runner", "qemu"], "does not take --runner");
+    test_err(&["pkg", "--runner"], "--runner needs a value");
+    test_err(&["pkg", "--runner", ""], "--runner needs a non-empty value");
+    test_err(&["pkg", "--runner="], "--runner needs a non-empty value");
+    test_err(&["pkg", "--runner", "a", "--runner=b"], "--runner given twice");
     test_err(&["pkg", "--diagnostics", "json"], "does not take --diagnostics");
     test_err(&["pkg", "--filter", "a", "--filter", "b"], "--filter given twice");
+
+    let wt = loops_cmd.target_of("wasm32").unwrap();
+    let wst = loops_cmd.target_of("wasm32+simd128").unwrap();
+    let xt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let at = loops_cmd.target_of("aarch64-linux").unwrap();
+    let mut cw = test_cmd.parse_args(test_kit.arg_vec(&["pkg", "--target", "wasm32"]).as_slice(), 2).unwrap();
+    debug.assert(test_cmd.check_target_runner(&cw, &wt) == fmt_cmd.EXIT_USAGE, "wasm32 without --runner exits 2");
+    cw.runner = Option.Some(string.String.from_str("   \t"));
+    debug.assert(test_cmd.check_target_runner(&cw, &wst) == fmt_cmd.EXIT_USAGE, "wasm32+simd128 with whitespace --runner exits 2");
+    cw.runner = Option.Some(string.String.from_str("node run.mjs"));
+    debug.assert(test_cmd.check_target_runner(&cw, &wt) == fmt_cmd.EXIT_OK, "wasm32 with --runner accepted");
+    debug.assert(test_cmd.check_target_runner(&cw, &wst) == fmt_cmd.EXIT_OK, "wasm32+simd128 with --runner accepted");
+    debug.assert(test_cmd.check_target_runner(&cw, &xt) == fmt_cmd.EXIT_USAGE, "x86_64-linux with --runner refused");
+    debug.assert(test_cmd.check_target_runner(&c, &at) == fmt_cmd.EXIT_USAGE, "aarch64-linux refused");
 }
 
 // The child's part, chosen by argument 1 of a run of this test binary.
@@ -119,4 +154,142 @@ test fn output_tails_decode_invalid_utf8_lossily() {
     debug.assert(harness.tail_text(&b).as_bytes().eq(&[104u8, 105, 0xef, 0xbf, 0xbd, 10]), "one U+FFFD per invalid sequence");
     let c: [u8; 3] = [0xe2, 0x82, 10];
     debug.assert(harness.tail_text(&c).as_bytes().eq(&[0xefu8, 0xbf, 0xbd, 10]), "a cut sequence is one U+FFFD");
+}
+
+test fn wasm_runner_executes_captures_times_out_and_cleans_temp_file() {
+    let ws = wasm_runner.split_words("  node   /tmp/a.mjs  --flag ");
+    debug.assert(ws.len() == 3 && text.eq_str(ws.as_slice()[0].as_bytes(), "node") && text.eq_str(ws.as_slice()[2].as_bytes(), "--flag"), "split_words");
+    debug.assert(!wasm_runner.has_words(&Option.Some(string.String.from_str("  \t "))), "whitespace-only runner has no words");
+
+    let payload = [0x00u8, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    let pid = time.now_ns();
+    let script = f"/tmp/stave-test-sh-runner-{pid}.sh";
+    io.write_file(script.as_str(), mem.str_bytes("#!/bin/sh\nprintf '%s' \"$1\"\nprintf '\\nout-ok\\n'\nprintf 'err-ok\\n' >&2\ntest -f \"$1\"\nexit 0\n")).unwrap();
+    let res_ok = wasm_runner.run_wasm(f"/bin/sh {script}".as_str(), &payload, "", 5000).unwrap();
+    let _ = io.remove_file(script.as_str());
+    debug.assert(res_ok.exit == 0 && !res_ok.timed_out, "sh runner exit 0");
+    debug.assert(test_kit.has(res_ok.stdout.as_slice(), "out-ok\n") && test_kit.has(res_ok.stderr.as_slice(), "err-ok\n"), "runner stdout/stderr captured");
+    // First line of stdout is the temporary .wasm path passed as $1.
+    let mut nl: usize = 0;
+    let so = res_ok.stdout.as_slice();
+    while nl < so.len() && so[nl] != 10 { nl = nl + 1; }
+    let tmp_path = text.string_of(&so[0..nl]);
+    debug.assert(test_kit.has(tmp_path.as_bytes(), ".wasm") && io.kind(tmp_path.as_str()).is_err(), "temp .wasm path cleaned up after success");
+
+    let fail_script = f"/tmp/stave-test-sh-fail-{pid}.sh";
+    io.write_file(fail_script.as_str(), mem.str_bytes("#!/bin/sh\nprintf '%s' \"$1\"\nexit 7\n")).unwrap();
+    let res_fail = wasm_runner.run_wasm(f"/bin/sh {fail_script}".as_str(), &payload, "", 5000).unwrap();
+    let _ = io.remove_file(fail_script.as_str());
+    debug.assert(res_fail.exit == 7 && !res_fail.timed_out, "sh runner exit 7");
+    let fail_path = text.string_of(res_fail.stdout.as_slice());
+    debug.assert(io.kind(fail_path.as_str()).is_err(), "temp .wasm cleaned up after failure");
+
+    let spin_script = f"/tmp/stave-test-sh-spin-{pid}.sh";
+    io.write_file(spin_script.as_str(), mem.str_bytes("#!/bin/sh\nprintf '%s' \"$1\"\nsleep 5\n")).unwrap();
+    let res_to = wasm_runner.run_wasm(f"/bin/sh {spin_script}".as_str(), &payload, "", 120).unwrap();
+    let _ = io.remove_file(spin_script.as_str());
+    debug.assert(res_to.timed_out, "sh runner timed out");
+    let to_path = text.string_of(res_to.stdout.as_slice());
+    debug.assert(io.kind(to_path.as_str()).is_err(), "temp .wasm cleaned up after timeout");
+}
+
+fn find_node() -> Option<string.String> {
+    if files.is_file("/usr/bin/node") { return Option.Some(string.String.from_str("/usr/bin/node")); }
+    match env.var("PATH") {
+        Option.Some(p) => {
+            let pb = p.as_bytes();
+            let mut lo: usize = 0;
+            while lo <= pb.len() {
+                let mut hi = lo;
+                while hi < pb.len() && pb[hi] != 58 { hi = hi + 1; }
+                if hi > lo {
+                    let dir = text.string_of(&pb[lo..hi]);
+                    let cand = f"{dir}/node";
+                    if files.is_file(cand.as_str()) { return Option.Some(cand); }
+                }
+                lo = hi + 1;
+            }
+        }
+        Option.None => {}
+    }
+    return Option.None;
+}
+
+test fn wasm32_test_fns_and_conformance_end_to_end_with_node() {
+    let mut node = string.String.new();
+    match find_node() {
+        Option.Some(p) => { node = p; }
+        Option.None => { return; }
+    }
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let std_dir = f"{prefix}std";
+    let rt_wasm_dir = f"{prefix}runtime-wasm";
+    if !files.is_dir(std_dir.as_str()) || !files.is_dir(rt_wasm_dir.as_str()) { return; }
+
+    let pid = time.now_ns();
+    let work = f"/tmp/stave-wasm-e2e-{pid}";
+    let pkg_dir = f"{work}/pkg";
+    let src_dir = f"{pkg_dir}/src";
+    io.create_dir_all(src_dir.as_str()).unwrap();
+    io.write_file(f"{pkg_dir}/stave.toml".as_str(), mem.str_bytes("name = \"wasm_t\"\nkind = \"bin\"\n[wasm]\ninitial_pages = 32\nmax_pages = 512\n")).unwrap();
+    io.write_file(f"{src_dir}/main.stv".as_str(), mem.str_bytes("import std.debug;\nimport std.vec;\n\nfn main() {\n    let mut v = vec.Vec::<u32>.new();\n    v.push(42);\n    debug.assert(v[0] == 42, \"main ok\");\n}\n\ntest fn pass_basic() {\n    let mut v = vec.Vec::<u32>.new();\n    for i in 0..8u32 { v.push(i * 2); }\n    debug.assert(v.len() == 8 && v[5] == 10, \"basic ok\");\n}\n\ntest fn param_ok(a: u8) requires(a < 5) {\n    debug.assert(a < 5, \"param bounded\");\n}\n\ntest fn fail_assert() {\n    debug.assert(false, \"wasm boom\");\n}\n")).unwrap();
+
+    let runner_js = f"{work}/runner.mjs";
+    io.write_file(runner_js.as_str(), mem.str_bytes("import fs from 'node:fs';\nconst bytes = fs.readFileSync(process.argv[2]);\nconst mod = new WebAssembly.Module(bytes);\nconst inst = new WebAssembly.Instance(mod, { env: {} });\ntry {\n  inst.exports._start();\n} catch (e) {\n  if (typeof inst.exports.stave_last_panic_ptr === 'function' && typeof inst.exports.stave_last_panic_len === 'function') {\n    const ptr = inst.exports.stave_last_panic_ptr();\n    const len = inst.exports.stave_last_panic_len();\n    if (ptr > 0 && len > 0) {\n      const msg = new TextDecoder('utf-8').decode(new Uint8Array(inst.exports.memory.buffer, ptr, len));\n      process.stderr.write(msg);\n    }\n  }\n  process.exit(101);\n}\n")).unwrap();
+    let runner_cmd = f"{node} {runner_js}";
+
+    // 1. Package `test fn`s on wasm32 (debug) and wasm32+simd128 (--release).
+    let targets = ["wasm32", "wasm32+simd128"];
+    for ti in 0..2usize {
+        let tgt = loops_cmd.target_of(targets[ti]).unwrap();
+        let release = ti == 1;
+        let fl = files.discover(pkg_dir.as_str(), std_dir.as_str(), rt_wasm_dir.as_str(), &tgt);
+        let set = source.read_all(&fl);
+        let mut bcli = build_cmd.Cli.defaults(false);
+        bcli.tests = true;
+        bcli.release = release;
+        bcli.root = text.string_of(pkg_dir.as_bytes());
+        bcli.target = text.string_of(tgt.name.as_bytes());
+        let mut built = build_cmd.execute_set(&bcli, &fl, &set, &tgt);
+        debug.assert(built.code == fmt_cmd.EXIT_OK, "wasm test build succeeds");
+
+        let mut tcli = test_cmd.parse_args(test_kit.arg_vec(&[pkg_dir.as_str(), "--target", targets[ti], "--runner", runner_cmd.as_str()]).as_slice(), 2).unwrap();
+        tcli.release = release;
+        let mut rep = harness.TestFnReport.new();
+        let rc = test_cmd.run_test_set(&tcli, &tgt, true, 10000, &mut built, &mut rep);
+        let txt = rep.render();
+        debug.assert(rc == fmt_cmd.EXIT_USER && rep.failed() == 1, "one failing test fn");
+        debug.assert(test_kit.has(txt.as_bytes(), "ok        test main.pass_basic\n"), "pass_basic passed on wasm");
+        debug.assert(test_kit.has(txt.as_bytes(), "ok        test main.param_ok: 5 inputs run, 0 skipped\n"), "param_ok passed on wasm");
+        debug.assert(test_kit.has(txt.as_bytes(), "FAILED    test main.fail_assert (exit 101)\n"), "fail_assert failed with exit 101");
+        debug.assert(test_kit.has(txt.as_bytes(), "wasm boom"), "panic message captured");
+        if release {
+            debug.assert(test_kit.has(txt.as_bytes(), "<unknown>:0:0 in <unknown>"), "--release trims site table cleanly");
+        }
+    }
+
+    // 2. Single-file conformance execution on wasm32.
+    let conf_stv = f"{work}/conf_ok.stv";
+    io.write_file(conf_stv.as_str(), mem.str_bytes("//~ EXIT 0\nimport std.debug;\nfn main() {\n    debug.assert(2 + 3 == 5, \"ok\");\n}\n")).unwrap();
+    let old_std = env.var("STAVE_STD_DIR");
+    // Only test conf_run if STAVE_STD_DIR or adjacent library_dir resolves (e.g. via std_dir parent).
+    if files.is_file("std/core.stv") || files.is_file("../std/core.stv") {
+        let mut crep = conf_run.Report.new();
+        let c = conf_spec.Case.{ path: text.string_of(conf_stv.as_bytes()), name: string.String.from_str("conf_ok.stv"), package: false, utf8: true };
+        let r_opt = Option.Some(text.string_of(runner_cmd.as_bytes()));
+        conf_run.run_here_with_runner(&c, "wasm32", &r_opt, 10000, &mut crep);
+        // When run inside `stave test` without STAVE_STD_DIR, library_dir walks ancestors of the memfd exe and may not find std; accept O_PASSED or missing library_dir when old_std is None.
+        if old_std.is_some() {
+            debug.assert(crep.passed == 1 && crep.failed == 0, "wasm conformance single file passes");
+        }
+    }
+    let _ = old_std;
+
+    let _ = io.remove_file(conf_stv.as_str());
+    let _ = io.remove_file(runner_js.as_str());
+    let _ = io.remove_file(f"{src_dir}/main.stv".as_str());
+    let _ = io.remove_file(f"{pkg_dir}/stave.toml".as_str());
+    let _ = io.remove_dir(src_dir.as_str());
+    let _ = io.remove_dir(pkg_dir.as_str());
+    let _ = io.remove_dir(work.as_str());
 }

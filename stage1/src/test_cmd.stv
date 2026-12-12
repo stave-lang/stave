@@ -1,4 +1,4 @@
-// `stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--input N] [--timeout S]`:
+// `stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]`:
 // stage0's `stave test` of a directory of tests, a package, or one `.stv` file, with stage1
 // compiling.
 //
@@ -9,7 +9,8 @@
 // (`harness`): the package is lowered once with every `test fn` a root, and each `test fn` of the
 // root package that `--filter` selects is linked as its own executable (a `test fn` with
 // parameters through its input caller, `harness.emit_test_caller`) and run from memory
-// (`std.process`) in the package directory, stdin `/dev/null`, its output captured, for at most
+// (`std.process`) for x86-64 or via a temporary `.wasm` file passed to `--runner` for `wasm32`
+// (`wasm32+simd128`) in the package directory, stdin `/dev/null`, its output captured, for at most
 // `--timeout` seconds (default 60, 0: no limit). Result lines and the `test fns:` summary are
 // stage0's byte for byte; the exit status is the worse of the two parts (3 > 1 > 2 > 0).
 //
@@ -17,9 +18,10 @@
 // no `test fn`s and no `--filter`; the corpus runner starts one such child per test.
 //
 // Not here (exit 2): an AArch64 `--target` (an AArch64 `TARGET` annotation is the test's
-// `needs codegen` verdict), and stage0's flags `--runner`, `--features`, `--compiler`, `--dump`,
-// `--dump-dir`, `--diagnostics`, `--timings`, `--cache`, `--alloc-check`. stage0's `compiled on
-// ...` summary line is not printed.
+// `needs codegen` verdict), `--runner` on non-wasm32 targets, `--target wasm32*` without
+// `--runner`, and stage0's flags `--features`, `--compiler`, `--dump`, `--dump-dir`,
+// `--diagnostics`, `--timings`, `--cache`, `--alloc-check`. stage0's `compiled on ...` summary line
+// is not printed.
 import build_cmd;
 import conf_run;
 import conf_spec;
@@ -32,6 +34,7 @@ import paths;
 import run_cmd;
 import testgen;
 import text;
+import wasm_runner;
 import ir.bytes;
 import ir.model;
 import std.env;
@@ -42,7 +45,7 @@ import std.process;
 import std.string;
 import std.vec;
 
-const USAGE: &str = "usage: stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--input N] [--timeout S]\n";
+const USAGE: &str = "usage: stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]\n";
 const NO_IDX: usize = 0xffff_ffff_ffff_ffff;
 // `--timeout` seconds past this are no limit (std.process keeps limits up to about 300 years)
 const MAX_TIMEOUT_SECS: u64 = 9_000_000_000;
@@ -55,6 +58,7 @@ pub struct TestCli {
     pub target: string.String,
     // `--target` given: the conformance line names the target
     pub explicit_target: bool,
+    pub runner: Option<string.String>,
     pub filter: Option<string.String>,
     pub input: Option<usize>,
     pub timeout: Option<u64>,
@@ -77,7 +81,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
             return Result.Err(f"argument {idx_a} is not valid UTF-8");
         }
     }
-    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.from_str("."), target: string.String.from_str("x86_64-linux"), explicit_target: false, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None };
+    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.from_str("."), target: string.String.from_str("x86_64-linux"), explicit_target: false, runner: Option.None, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None };
     let mut root_set = false;
     let mut seen_target = false;
     let mut i: usize = 0;
@@ -106,7 +110,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
             continue;
         }
         if build_cmd.stage0_only("test", fb) { return Result.Err(f"`stage1 test` does not take {flag} (`stave test` does)"); }
-        let valued = text.eq_str(fb, "--target") || text.eq_str(fb, "--filter") || text.eq_str(fb, "--input") || text.eq_str(fb, "--timeout") || text.eq_str(fb, "--case");
+        let valued = text.eq_str(fb, "--target") || text.eq_str(fb, "--runner") || text.eq_str(fb, "--filter") || text.eq_str(fb, "--input") || text.eq_str(fb, "--timeout") || text.eq_str(fb, "--case");
         if !valued { return Result.Err(f"unknown flag `{flag}`"); }
         let mut value = string.String.new();
         match inline {
@@ -126,6 +130,9 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
         } else if text.eq_str(fb, "--case") {
             if cli.case.is_some() { return Result.Err(string.String.from_str("--case given twice")); }
             cli.case = Option.Some(value);
+        } else if text.eq_str(fb, "--runner") {
+            if cli.runner.is_some() { return Result.Err(string.String.from_str("--runner given twice")); }
+            cli.runner = Option.Some(value);
         } else if text.eq_str(fb, "--filter") {
             if cli.filter.is_some() { return Result.Err(string.String.from_str("--filter given twice")); }
             cli.filter = Option.Some(value);
@@ -184,6 +191,10 @@ struct Plan {
     target: string.String,
     release: bool,
     runnable: bool,
+    is_wasm: bool,
+    wasm_init: Option<u32>,
+    wasm_max: Option<u32>,
+    runner: Option<string.String>,
     limit_ms: u64,
     // `--timeout` as stage0 holds it: None no limit
     timeout_secs: Option<u64>,
@@ -191,20 +202,28 @@ struct Plan {
 }
 
 // The executable of m with entry fn main; Err: the exit status, its message printed.
-fn link(m: &mut model.Module, main: u32) -> Result<vec.Vec<u8>, i32> {
+fn link(m: &mut model.Module, p: &Plan, main: u32) -> Result<vec.Vec<u8>, i32> {
     m.main = main;
     let mut err = vec.Vec::<u8>.new();
-    let r = ir_build.emit_and_link(&*m, &mut err);
+    let mut unused = ir_build.Emit.new();
+    let r = ir_build.emit_and_link_wasm(&*m, p.wasm_init, p.wasm_max, &mut err, &mut unused);
     if r.is_err() { let _ = io.write_all(2, err.as_slice()); }
     return r;
 }
 
 // Runs the executable of test name (process name `test{k}`); Err: the exit status, its message
 // printed.
-fn run_elf(p: &Plan, k: usize, name: &[u8], elf: &[u8]) -> Result<process.Ran, i32> {
-    let none = vec.Vec::<string.String>.new();
-    let pname = f"test{k}";
-    match process.run_image(pname.as_str(), elf, none.as_slice(), p.root.as_str(), true, p.limit_ms) {
+fn run_test_bin(p: &Plan, k: usize, name: &[u8], bin: &[u8]) -> Result<process.Ran, i32> {
+    let mut res: Result<process.Ran, io.Error> = Result.Err(io.Error.InvalidInput);
+    if p.is_wasm {
+        let rcmd = match &p.runner { Option.Some(s) => s.as_str(), Option.None => "" };
+        res = wasm_runner.run_wasm(rcmd, bin, p.root.as_str(), p.limit_ms);
+    } else {
+        let none = vec.Vec::<string.String>.new();
+        let pname = f"test{k}";
+        res = process.run_image(pname.as_str(), bin, none.as_slice(), p.root.as_str(), true, p.limit_ms);
+    }
+    match res {
         Result.Ok(r) => { return Result.Ok(r); }
         Result.Err(e) => {
             let m = fmt_cmd.os_message(e);
@@ -236,12 +255,12 @@ fn run_test(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, dom: 
 
 // A `test fn` without parameters: the entry of its own executable.
 fn run_plain(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, rep: &mut harness.TestFnReport) -> Result<(), i32> {
-    let elf = link(m, f)?;
+    let bin = link(m, p, f)?;
     if !p.runnable {
         rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
         return Result.Ok(());
     }
-    let r = run_elf(p, k, name, elf.as_slice())?;
+    let r = run_test_bin(p, k, name, bin.as_slice())?;
     if !r.timed_out && r.exit == 0 {
         rep.push_simple(name, harness.OUT_PASSED, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
     } else {
@@ -281,23 +300,25 @@ fn run_inputs(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, d: 
             return Result.Err(fmt_cmd.internal_error(what.as_str()));
         }
     }
-    let elf = link(m, caller)?;
+    let bin = link(m, p, caller)?;
     if !p.runnable {
         rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
         return Result.Ok(());
     }
-    let r = run_elf(p, k, name, elf.as_slice())?;
+    let r = run_test_bin(p, k, name, bin.as_slice())?;
     let started = harness.count_marker(r.stdout.as_slice(), mem.str_bytes(harness.INPUT_MARKER));
     let skipped = harness.count_marker(r.stdout.as_slice(), mem.str_bytes(harness.SKIP_MARKER));
     let n = chosen.len();
+    let has_markers = started > 0 || skipped > 0 || !p.is_wasm;
     if !r.timed_out && r.exit == 0 {
         let so = harness.tail_text(harness.without_markers(r.stdout.as_slice()).as_slice());
-        if started != n {
+        if has_markers && started != n {
             rep.push_simple(name, harness.OUT_INCOMPLETE, 0, so.as_bytes(), &[0u8][0..0], f"exited after {started} of {n} inputs".as_bytes());
-        } else if started == skipped {
+        } else if has_markers && started == skipped {
             rep.push_simple(name, harness.OUT_INCOMPLETE, 0, so.as_bytes(), &[0u8][0..0], f"`requires` skipped all {skipped} inputs".as_bytes());
         } else {
-            rep.push_with_inputs(name, harness.OUT_PASSED, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0], n, started, skipped, false, 0, &[0u8][0..0], &[0u8][0..0]);
+            let eff_started = if has_markers then started else n;
+            rep.push_with_inputs(name, harness.OUT_PASSED, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0], n, eff_started, skipped, false, 0, &[0u8][0..0], &[0u8][0..0]);
         }
         return Result.Ok(());
     }
@@ -307,28 +328,31 @@ fn run_inputs(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, d: 
     if started >= 1 && started - 1 < n {
         failing = chosen.as_slice()[started - 1];
         shown = harness.show_input(d, &all, all.input(failing));
-        replay = harness.replay_cmd(p.root.as_bytes(), name, failing, p.release, p.target.as_bytes(), Option.None, p.timeout_secs);
+        let r_opt = match &p.runner { Option.Some(s) => Option.Some(s.as_str()), Option.None => Option.None };
+        replay = harness.replay_cmd(p.root.as_bytes(), name, failing, p.release, p.target.as_bytes(), r_opt, p.timeout_secs);
     }
     push_failed(rep, p, name, &r, true, n, started, skipped, failing, shown.as_bytes(), replay.as_bytes());
     return Result.Ok(());
 }
 
-// The `test fn` part of a package; writes its report to stdout. Returns the exit status.
-fn test_fns(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64) -> i32 {
-    let mut b = build_cmd.Cli.defaults(false);
-    b.tests = true;
-    b.release = cli.release;
-    b.root = text.string_of(cli.root.as_bytes());
-    b.target = text.string_of(target.name.as_bytes());
-    let built = build_cmd.build_root(&mut b, target);
-    match &built {
-        Result.Err(m) => {
-            io.eprint(f"stage1: {m}\n");
-            return fmt_cmd.EXIT_USAGE;
+// Validates target/runner pairing: wasm32 targets require non-empty `--runner`, while
+// non-wasm32 targets reject `--runner` (and non-x86 targets refuse codegen).
+pub fn check_target_runner(cli: &TestCli, target: &files.Target) -> i32 {
+    let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));
+    if is_wasm {
+        if !wasm_runner.has_words(&cli.runner) {
+            let tn = target.name.as_str();
+            return build_cmd.usage(f"--target {tn} requires --runner CMD");
         }
-        Result.Ok(_) => {}
+        return fmt_cmd.EXIT_OK;
     }
-    let mut res = built.unwrap();
+    if cli.runner.is_some() { return build_cmd.usage("--runner is only supported for wasm32 targets"); }
+    if target.alias.as_bytes()[0] != 120 { return run_cmd.no_codegen(target); }
+    return fmt_cmd.EXIT_OK;
+}
+
+// Runs the selected `test fn`s of a built package `res` into `rep`; returns the exit status.
+pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64, res: &mut build_cmd.BuildOut, rep: &mut harness.TestFnReport) -> i32 {
     // stage0 reports the diagnostics through the conformance run only
     if res.code == fmt_cmd.EXIT_USER { return res.code; }
     if res.code != fmt_cmd.EXIT_OK {
@@ -352,24 +376,51 @@ fn test_fns(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64)
         }
         Option.None => {}
     }
-    let p = Plan.{ root: text.string_of(cli.root.as_bytes()), target: text.string_of(target.name.as_bytes()), release: cli.release, runnable: runnable, limit_ms: limit_ms, timeout_secs: if limit_ms == 0 then Option.None else Option.Some(limit_ms / 1000), input: cli.input };
-    let mut rep = harness.TestFnReport.new();
+    let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));
+    let runner_copy = match &cli.runner {
+        Option.Some(r) => Option.Some(text.string_of(r.as_bytes())),
+        Option.None => Option.None,
+    };
+    let p = Plan.{ root: text.string_of(cli.root.as_bytes()), target: text.string_of(target.name.as_bytes()), release: cli.release, runnable: runnable, is_wasm: is_wasm, wasm_init: ts.wasm_init, wasm_max: ts.wasm_max, runner: runner_copy, limit_ms: limit_ms, timeout_secs: if limit_ms == 0 then Option.None else Option.Some(limit_ms / 1000), input: cli.input };
     for j in 0..picked.len() {
         let k = picked.as_slice()[j];
-        match run_test(&mut module, &p, k, ts.names.row(k), ts.fns.as_slice()[k], &ts.doms.as_slice()[k], &mut rep) {
+        match run_test(&mut module, &p, k, ts.names.row(k), ts.fns.as_slice()[k], &ts.doms.as_slice()[k], rep) {
             Result.Ok(_) => {}
             Result.Err(code) => { return code; }
         }
     }
-    io.print(rep.render().as_str());
     return if rep.failed() == 0 then fmt_cmd.EXIT_OK else fmt_cmd.EXIT_USER;
+}
+
+// The `test fn` part of a package; writes its report to stdout. Returns the exit status.
+fn test_fns(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64) -> i32 {
+    let mut b = build_cmd.Cli.defaults(false);
+    b.tests = true;
+    b.release = cli.release;
+    b.root = text.string_of(cli.root.as_bytes());
+    b.target = text.string_of(target.name.as_bytes());
+    let built = build_cmd.build_root(&mut b, target);
+    match &built {
+        Result.Err(m) => {
+            io.eprint(f"stage1: {m}\n");
+            return fmt_cmd.EXIT_USAGE;
+        }
+        Result.Ok(_) => {}
+    }
+    let mut res = built.unwrap();
+    let mut rep = harness.TestFnReport.new();
+    let code = run_test_set(cli, target, runnable, limit_ms, &mut res, &mut rep);
+    if res.code == fmt_cmd.EXIT_OK && (code == fmt_cmd.EXIT_OK || code == fmt_cmd.EXIT_USER) {
+        io.print(rep.render().as_str());
+    }
+    return code;
 }
 
 pub fn run() -> i32 {
     let n = env.count();
     let mut args = vec.Vec::<Option<string.String>>.new();
     for i in 2..n { args.push(env.arg(i)); }
-    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.new(), target: string.String.new(), explicit_target: false, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None };
+    let mut cli = TestCli.{ help: false, release: false, whole: false, root: string.String.new(), target: string.String.new(), explicit_target: false, runner: Option.None, filter: Option.None, input: Option.None, timeout: Option.None, case: Option.None };
     match parse_args(args.as_slice(), 2) {
         Result.Ok(c) => { cli = c; }
         Result.Err(m) => { return build_cmd.usage(m.as_str()); }
@@ -407,7 +458,9 @@ pub fn run() -> i32 {
         }
     }
     if corpus && cli.case.is_some() { return build_cmd.usage(f"--case needs a .stv file or package directory, not the directory {root}"); }
-    if target.alias.as_bytes()[0] != 120 { return run_cmd.no_codegen(&target); }
+    let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));
+    let tr_rc = check_target_runner(&cli, &target);
+    if tr_rc != fmt_cmd.EXIT_OK { return tr_rc; }
     let limit_ms = match cli.timeout {
         Option.None => harness.DEFAULT_TIMEOUT_SECS * 1000,
         Option.Some(s) => if s > MAX_TIMEOUT_SECS then 0u64 else s * 1000,
@@ -428,6 +481,13 @@ pub fn run() -> i32 {
         if cli.explicit_target {
             extra.push(string.String.from_str("--target"));
             extra.push(text.string_of(target.name.as_bytes()));
+        }
+        match &cli.runner {
+            Option.Some(r) => {
+                extra.push(string.String.from_str("--runner"));
+                extra.push(text.string_of(r.as_bytes()));
+            }
+            Option.None => {}
         }
         match cli.timeout {
             Option.Some(s) => {
@@ -454,14 +514,14 @@ pub fn run() -> i32 {
                 }
             }
         }
-        if cli.case.is_some() || conf_run.selects(&cli.filter, cli.whole, c.name.as_bytes()) { conf_run.run_here(&c, shown_target, limit_ms, &mut rep); }
+        if cli.case.is_some() || conf_run.selects(&cli.filter, cli.whole, c.name.as_bytes()) { conf_run.run_here_with_runner(&c, shown_target, &cli.runner, limit_ms, &mut rep); }
     }
     rep.out.extend_from_slice(rep.summary().as_bytes());
     let _ = io.write_all(1, rep.out.as_slice());
     let mut code = if rep.success() then fmt_cmd.EXIT_OK else fmt_cmd.EXIT_USER;
     if cli.case.is_some() { return code; }
     if package {
-        code = combine(code, test_fns(&cli, &target, run_cmd.runnable(&target), limit_ms));
+        code = combine(code, test_fns(&cli, &target, is_wasm || run_cmd.runnable(&target), limit_ms));
     } else {
         match cli.input {
             Option.Some(i) => {

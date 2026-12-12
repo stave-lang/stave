@@ -34,6 +34,7 @@ import harness;
 import loops_cmd;
 import run_cmd;
 import text;
+import wasm_runner;
 import ir.bytes;
 import std.env;
 import std.io;
@@ -549,28 +550,7 @@ pub fn debug_text(b: &[u8]) -> string.String {
 }
 
 // The run part of a positive run test whose build passed.
-fn judge_run(c: &conf_spec.Case, ts: &conf_spec.Spec, elf: &[u8], limit_ms: u64) -> Verdict {
-    let mut safe = vec.Vec::<u8>.new();
-    bytes.push_str(&mut safe, "s1-");
-    let nb = c.name.as_bytes();
-    for i in 0..nb.len() {
-        let ch = nb[i];
-        let alnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
-        safe.push(if alnum then ch else 95u8);
-    }
-    let argv0 = text.string_of(safe.as_slice());
-    let none = vec.Vec::<string.String>.new();
-    let extra_env = extra_env_for(case_gpu_kind(c));
-    let base = c.base_dir();
-    let mut ran: Option<process.Ran> = Option.None;
-    match process.run_image_env(argv0.as_str(), elf, none.as_slice(), base.as_str(), extra_env.as_slice(), true, limit_ms) {
-        Result.Ok(x) => { ran = Option.Some(x); }
-        Result.Err(e) => {
-            let m = fmt_cmd.os_message(e);
-            return verdict(O_FAILED, f"harness: cannot run {argv0}: {m}");
-        }
-    }
-    let r = ran.unwrap();
+fn judge_ran(c: &conf_spec.Case, ts: &conf_spec.Spec, r: &process.Ran, limit_ms: u64) -> Verdict {
     // a killed run has no status or output to compare
     if r.timed_out {
         let secs = limit_ms / 1000;
@@ -623,8 +603,42 @@ fn judge_run(c: &conf_spec.Case, ts: &conf_spec.Spec, elf: &[u8], limit_ms: u64)
     return Verdict.{ o: O_FAILED, details: fails };
 }
 
+fn judge_run(c: &conf_spec.Case, ts: &conf_spec.Spec, elf: &[u8], limit_ms: u64) -> Verdict {
+    let mut safe = vec.Vec::<u8>.new();
+    bytes.push_str(&mut safe, "s1-");
+    let nb = c.name.as_bytes();
+    for i in 0..nb.len() {
+        let ch = nb[i];
+        let alnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+        safe.push(if alnum then ch else 95u8);
+    }
+    let argv0 = text.string_of(safe.as_slice());
+    let none = vec.Vec::<string.String>.new();
+    let extra_env = extra_env_for(case_gpu_kind(c));
+    let base = c.base_dir();
+    match process.run_image_env(argv0.as_str(), elf, none.as_slice(), base.as_str(), extra_env.as_slice(), true, limit_ms) {
+        Result.Ok(r) => { return judge_ran(c, ts, &r, limit_ms); }
+        Result.Err(e) => {
+            let m = fmt_cmd.os_message(e);
+            return verdict(O_FAILED, f"harness: cannot run {argv0}: {m}");
+        }
+    }
+}
+
+fn judge_run_wasm(c: &conf_spec.Case, ts: &conf_spec.Spec, runner: &str, wasm: &[u8], limit_ms: u64) -> Verdict {
+    let base = c.base_dir();
+    match wasm_runner.run_wasm(runner, wasm, base.as_str(), limit_ms) {
+        Result.Ok(r) => { return judge_ran(c, ts, &r, limit_ms); }
+        Result.Err(e) => {
+            let m = fmt_cmd.os_message(e);
+            let nm = c.name.as_str();
+            return verdict(O_FAILED, f"harness: cannot run {nm}: {m}");
+        }
+    }
+}
+
 // Builds test c for target tname ("": the host baseline) and judges it.
-fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) -> Verdict {
+fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option<string.String>, limit_ms: u64) -> Verdict {
     let tb = mem.str_bytes(tname);
     let to = loops_cmd.target_of(if tb.len() == 0 then "x86_64-linux-v2" else tname);
     // A target stage1 has no front end for (`gpu-sm86`): the test is lexed and parsed, which no
@@ -656,17 +670,31 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, limit_ms: u64) 
     if v.o != O_PASSED || ts.negative() || ts.check_only || ts.parse_only { return v; }
     let gated = gate_gpu_run(case_gpu_kind(c), gpu_run_enabled(), v);
     if gated.o != O_PASSED || !ts.is_run() { return gated; }
-    if !run_cmd.runnable(&target) {
+    let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));
+    let has_runner = wasm_runner.has_words(runner);
+    if !run_cmd.runnable(&target) && !(is_wasm && has_runner) {
         let tn = target.name.as_str();
         return verdict(O_NOT_RUN, f"E1001: target {tn} is not runnable on this host (binary built; pass --runner to run it)");
     }
     if !res.has_elf { return verdict(O_FAILED, string.String.from_str("harness: no binary was built")); }
+    if is_wasm {
+        let rcmd = match runner {
+            Option.Some(s) => s.as_str(),
+            Option.None => "",
+        };
+        return judge_run_wasm(c, ts, rcmd, res.elf.as_slice(), limit_ms);
+    }
     return judge_run(c, ts, res.elf.as_slice(), limit_ms);
 }
 
 // Runs test c of expectations spec once per target into rep. cli_target: `--target` ("": none);
 // the result lines of a run name its target when the test or `--target` names one.
 pub fn run_case(c: &conf_spec.Case, ts: &conf_spec.Spec, cli_target: &str, limit_ms: u64, rep: &mut Report) {
+    let none: Option<string.String> = Option.None;
+    run_case_with_runner(c, ts, cli_target, &none, limit_ms, rep);
+}
+
+pub fn run_case_with_runner(c: &conf_spec.Case, ts: &conf_spec.Spec, cli_target: &str, runner: &Option<string.String>, limit_ms: u64, rep: &mut Report) {
     if ts.negative() { rep.negative = rep.negative + 1; } else { rep.positive = rep.positive + 1; }
     rep.count_gpu(case_gpu_kind(c));
     let n = if ts.targets.len() == 0 then 1usize else ts.targets.len();
@@ -678,19 +706,24 @@ pub fn run_case(c: &conf_spec.Case, ts: &conf_spec.Spec, cli_target: &str, limit
             shown.push_str(t);
             shown.push_str("]");
         }
-        let v = run_one(c, ts, t, limit_ms);
+        let v = run_one(c, ts, t, runner, limit_ms);
         rep.push(shown.as_bytes(), v.o, v.details.as_slice());
     }
 }
 
 // Loads and runs test c in this process into rep.
 pub fn run_here(c: &conf_spec.Case, cli_target: &str, limit_ms: u64, rep: &mut Report) {
+    let none: Option<string.String> = Option.None;
+    run_here_with_runner(c, cli_target, &none, limit_ms, rep);
+}
+
+pub fn run_here_with_runner(c: &conf_spec.Case, cli_target: &str, runner: &Option<string.String>, limit_ms: u64, rep: &mut Report) {
     if !c.utf8 {
         rep.push(c.name.as_bytes(), O_NOT_RUN, &[string.String.from_str("its path is not UTF-8, and stage1 opens UTF-8 paths only")]);
         return;
     }
     match conf_spec.load_spec(c) {
-        Result.Ok(ts) => { run_case(c, &ts, cli_target, limit_ms, rep); }
+        Result.Ok(ts) => { run_case_with_runner(c, &ts, cli_target, runner, limit_ms, rep); }
         Result.Err(errs) => { rep.push(c.name.as_bytes(), O_MALFORMED, errs.as_slice()); }
     }
 }

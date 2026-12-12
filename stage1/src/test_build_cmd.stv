@@ -12,6 +12,7 @@ import ir_emit;
 import loops_cmd;
 import lw;
 import manifest;
+import manifest_check;
 import mir;
 import source;
 import test_kit;
@@ -1787,4 +1788,108 @@ test fn wasm32_targets_reactor_roots_and_emit() {
 
     let no_main = run_with("app", false, "", "", "fn helper() -> i32 { return 7; }\n", true, false, false, "wasm32", Option.None, 0, "", true);
     debug.assert(no_main.code == fmt_cmd.EXIT_USER && test_kit.has(no_main.err.as_slice(), "\"code\":\"E0108\""), "wasm32 bin without main or extern C export reports E0108");
+}
+
+fn read_wasm_uleb(b: &[u8], pos: &mut usize) -> u64 {
+    let mut res: u64 = 0;
+    let mut shift: u64 = 0;
+    let mut cont = true;
+    while cont {
+        let byte = b[*pos];
+        *pos = *pos + 1;
+        res = res | (((byte & 0x7f) as u64) << shift);
+        cont = (byte & 0x80) != 0;
+        shift = shift + 7;
+    }
+    return res;
+}
+
+fn wasm_section_bytes(wasm: &[u8], want_id: u8) -> (bool, usize, usize) {
+    let mut pos: usize = 8;
+    while pos < wasm.len() {
+        let id = wasm[pos];
+        pos = pos + 1;
+        let sz = read_wasm_uleb(wasm, &mut pos) as usize;
+        if id == want_id { return (true, pos, sz); }
+        pos = pos + sz;
+    }
+    return (false, 0, 0);
+}
+
+fn wasm_memory_limits(wasm: &[u8]) -> (u64, u64) {
+    let (ok, off, _) = wasm_section_bytes(wasm, 5);
+    debug.assert(ok, "memory section present");
+    let mut pos = off;
+    let _cnt = read_wasm_uleb(wasm, &mut pos);
+    let flags = wasm[pos];
+    pos = pos + 1;
+    let min_p = read_wasm_uleb(wasm, &mut pos);
+    let max_p = if flags == 1 then read_wasm_uleb(wasm, &mut pos) else 0u64;
+    return (min_p, max_p);
+}
+
+test fn wasm_manifest_memory_limits_and_release_site_table() {
+    let src = "fn check_val(x: i32) -> i32 {\n    if x < 0 { return 0 - x; }\n    return x;\n}\npub extern \"C\" fn entry_op(a: i32, b: i32) -> i32 {\n    return check_val(a + b);\n}\nfn main() -> i32 {\n    return entry_op(2, 3) - 5;\n}\n";
+
+    let wt = loops_cmd.target_of("wasm32").unwrap();
+    let rt_wasm_start = "pub fn entry_wasm() {}\n";
+    let rt_wasm_panic = "pub fn set_user_site(site: u32) {}\npub fn requires_failed(clause: &str) -> never { loop {} }\npub fn ensures_failed(site: u32, clause: &str) -> never { loop {} }\npub fn test_input() {}\npub fn test_skip() {}\npub extern \"C\" fn stave_last_panic_ptr() -> usize { return 0; }\npub extern \"C\" fn stave_last_panic_len() -> usize { return 0; }\n";
+
+    let build_with_man = fn(man: &str, release: bool) -> build_cmd.BuildOut {
+        let mut k = test_kit.kit();
+        let m = k.package("app", false, true, false);
+        let r = k.package("runtime", true, false, false);
+        let s = k.package("std", true, false, false);
+        k.dep(m, "runtime", r);
+        k.dep(m, "std", s);
+        k.dep(r, "std", s);
+        k.file(m, "main", src);
+        k.file(r, "panic", rt_wasm_panic);
+        k.file(r, "start", rt_wasm_start);
+        k.file(r, "thread", RT_THREAD);
+        k.file(s, "cell", STD_CELL);
+        k.file(s, "core", STD_CORE);
+        k.file(s, "string", STD_STRING);
+        k.file(s, "sync", STD_SYNC);
+        k.file(s, "thread", STD_THREAD);
+        k.file(s, "util", STD_UTIL);
+        let mut o = k.run();
+        if mem.str_bytes(man).len() > 0 {
+            o.fl.man_pkg.push(string.String.from_str("app"));
+            o.fl.man_abs.push(string.String.from_str("stave.toml"));
+            o.fl.man_bytes.extend_from_slice(mem.str_bytes(man));
+            o.fl.man_off.push(o.fl.man_bytes.len() as u64);
+            let mut is = manifest_check.Issues.new();
+            let _ = manifest_check.read(mem.str_bytes(man), 0, &mut is);
+            o.fl.issues = is;
+        }
+        let mut cli = build_cmd.Cli.defaults(true);
+        cli.root = string.String.from_str("app");
+        cli.target = string.String.from_str("wasm32");
+        cli.release = release;
+        return build_cmd.execute_set(&cli, &o.fl, &o.set, &wt);
+    };
+
+    let def_b = build_with_man("name = \"app\"\n", false);
+    debug.assert(def_b.code == fmt_cmd.EXIT_OK && def_b.has_elf, "default wasm build succeeds");
+    let (d_min, d_max) = wasm_memory_limits(def_b.elf.as_slice());
+    debug.assert(d_min == 256 && d_max == 32768, "default wasm memory limits 256..32768");
+
+    let cfg_b = build_with_man("name = \"app\"\n[wasm]\ninitial_pages = 300\nmax_pages = 4096\n", false);
+    debug.assert(cfg_b.code == fmt_cmd.EXIT_OK && cfg_b.has_elf, "configured wasm build succeeds");
+    let (c_min, c_max) = wasm_memory_limits(cfg_b.elf.as_slice());
+    debug.assert(c_min == 300 && c_max == 4096, "manifest [wasm] initial_pages/max_pages threaded to binary");
+
+    let rel_b = build_with_man("name = \"app\"\n[wasm]\ninitial_pages = 512\n", true);
+    debug.assert(rel_b.code == fmt_cmd.EXIT_OK && rel_b.has_elf, "release wasm build succeeds");
+    let (r_min, r_max) = wasm_memory_limits(rel_b.elf.as_slice());
+    debug.assert(r_min == 512 && r_max == 32768, "partial [wasm] falls back to default max_pages");
+
+    let (_, _, dbg_data_sz) = wasm_section_bytes(def_b.elf.as_slice(), 11);
+    let (_, _, rel_data_sz) = wasm_section_bytes(rel_b.elf.as_slice(), 11);
+    debug.assert(rel_data_sz < dbg_data_sz, "--release trims site table in wasm data section");
+    debug.assert(rel_b.elf.len() < def_b.elf.len(), "--release wasm binary smaller than debug");
+
+    let bad_b = build_with_man("name = \"app\"\n[wasm]\ninitial_pages = 512\nmax_pages = 256\n", false);
+    debug.assert(bad_b.code == fmt_cmd.EXIT_USER && test_kit.has(bad_b.err.as_slice(), "E1203"), "invalid [wasm] initial_pages > max_pages fails build");
 }

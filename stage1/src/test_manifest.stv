@@ -249,7 +249,7 @@ test fn the_dependencies_carry_their_spans() {
 // The human text of one row `case` of manifest `p`/stave.toml (ten bytes of text, no newline).
 fn render_row(case: u8, key: &str, extra: &str) -> (bool, vec.Vec<u8>) {
     let mut fl = files.FileList.empty();
-    let code = if case == manifest_check.C_STACK then 1203u16 else 1002u16;
+    let code = if case == manifest_check.C_STACK || case == manifest_check.C_WASM_VAL then 1203u16 else 1002u16;
     fl.issues.add(0, code, case, 2, 5, mem.str_bytes(key), mem.str_bytes(extra));
     fl.man_pkg.push(string.String.from_str("p"));
     fl.man_abs.push(string.String.from_str("stave.toml"));
@@ -278,6 +278,35 @@ test fn every_case_builds_from_its_template() {
     debug.assert(test_kit.has(out.as_slice(), "write `k = { path = \"<dir>\" }`"), "braces in a fix");
     let (ok, out) = render_row(manifest_check.C_MISSING_ROOT, "", "src/lib.stv");
     debug.assert(test_kit.has(out.as_slice(), "the package has no root module `src/lib.stv`\n"), "missing-root message");
+    let (ok, out) = render_row(manifest_check.C_WASM_VAL, "initial_pages", "");
+    debug.assert(ok && test_kit.has(out.as_slice(), "invalid value for `initial_pages` in `stave.toml`\n"), "wasm value E1203 message");
     let (ok, out) = render_row(99, "k", "");
     debug.assert(!ok, "a number that is no case is an internal error");
+}
+
+test fn wasm_manifest_table_and_pages_validation() {
+    expect("[wasm]\n", "");
+    expect("[wasm]\ninitial_pages = 32\nmax_pages = 1024\n", "");
+    expect("[wasm]\ninitial_pages = 1\nmax_pages = 65536\n", "");
+    expect("[wasm]\ninitial_pages = 0x100\nmax_pages = 1_024\n", "");
+    expect("[wasm]\ninitial_pages = 64\n", "");
+    expect("[wasm]\nmax_pages = 512\n", "");
+    expect("wasm = 1\n", "wrong-type|wasm|table|7-8\n");
+    expect("[wasm]\nfoo = 1\n", "|foo||7-10\n");
+    expect("[wasm]\ninitial_pages = \"16\"\n", "wrong-type|initial_pages|integer|23-27\n");
+    expect("[wasm]\ninitial_pages = 1.5\n", "wrong-type|initial_pages|integer|23-26\n");
+    expect("[wasm]\nmax_pages = true\n", "wrong-type|max_pages|integer|19-23\n");
+    expect("[wasm]\ninitial_pages = 0\n", "|initial_pages||23-24\n");
+    expect("[wasm]\ninitial_pages = -5\n", "|initial_pages||23-25\n");
+    expect("[wasm]\nmax_pages = 0\n", "|max_pages||19-20\n");
+    expect("[wasm]\nmax_pages = 65537\n", "|max_pages||19-24\n");
+    expect("[wasm]\ninitial_pages = 65537\n", "|initial_pages||23-28\n");
+    expect("[wasm]\ninitial_pages = 512\nmax_pages = 256\n", "|max_pages||39-42\n");
+
+    let (i0, m0) = manifest.read_wasm_pages(mem.str_bytes("name = \"a\"\n"));
+    debug.assert(i0.is_none() && m0.is_none(), "omitted [wasm]");
+    let (i1, m1) = manifest.read_wasm_pages(mem.str_bytes("name = \"a\"\n[wasm]\ninitial_pages = 16\nmax_pages = 1_024\n"));
+    debug.assert(i1.unwrap() == 16 && m1.unwrap() == 1024, "read_wasm_pages reads valid values");
+    let (i2, m2) = manifest.read_wasm_pages(mem.str_bytes("name = \"a\"\n[wasm]\ninitial_pages = 0\nmax_pages = 70000\n"));
+    debug.assert(i2.is_none() && m2.is_none(), "read_wasm_pages ignores out-of-range values");
 }
