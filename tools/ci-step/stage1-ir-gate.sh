@@ -53,6 +53,7 @@
 #   tools/ci-step/run.sh stage1-ir-gate [K/N]
 # Internal: stage1-ir-gate.sh --one N ROOT compares one root (run in parallel by xargs).
 set -eu
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 . "$ROOT/tools/ci-step/golden-lib.sh"
@@ -61,11 +62,12 @@ PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 S1="$OUT/stage1"
 if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
-  if [ ! -x "$STAVE_STAGE1_BIN" ]; then
+  case "$STAVE_STAGE1_BIN" in /*) S1="$STAVE_STAGE1_BIN" ;; *) S1="$CALLER/$STAVE_STAGE1_BIN" ;; esac
+  if [ ! -x "$S1" ]; then
     echo "stage1-ir-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
     exit 2
   fi
-  S1="$STAVE_STAGE1_BIN"
+  export STAVE_STAGE1_BIN="$S1"
 fi
 export STAVE_STD_DIR="$ROOT"
 . "$ROOT/tools/ci-step/corpus-lib.sh"
@@ -129,6 +131,10 @@ fi
 
 mkdir -p "$OUT"
 if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  "$S1" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
   "$S1" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
 else
   if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi

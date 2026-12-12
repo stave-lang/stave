@@ -216,10 +216,15 @@ fi
 
 fail=0
 if [ "$STAVE_GOLDEN" = off ] || [ -z "${STAVE_STAGE1_BIN:-}" ]; then
-  if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
   rm -rf "$OUT"
   mkdir -p "$OUT"
-  "$S0" build "$ROOT/stage1" -o "$S1" > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  if [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
+    seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  else
+    if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
+    "$S0" build "$ROOT/stage1" -o "$S1" > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  fi
 else
   mkdir -p "$OUT"
   rm -rf "$OUT/w" "$OUT/dump" "$OUT/stage1.ir" "$OUT/stage1.opt.ir" "$OUT/stage1.opt.fast.ir" "$FAST" "$OUT/stage1-fast.2" "$OUT/elf.tmp" "$OUT/elf.tmp.sorted"

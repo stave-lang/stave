@@ -17,6 +17,7 @@
 #     when STAVE_GOLDEN is non-off).
 #   tools/ci-step/run.sh stage1-fmt-gate
 set -eu
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 . "$ROOT/tools/ci-step/golden-lib.sh"
@@ -30,11 +31,14 @@ export STAVE_STD_DIR="$ROOT"
 mkdir -p "$OUT"
 golden_measure_setup "$OUT/golden-measure.log"
 if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
-  if [ ! -x "$STAVE_STAGE1_BIN" ]; then
+  case "$STAVE_STAGE1_BIN" in /*) S1="$STAVE_STAGE1_BIN" ;; *) S1="$CALLER/$STAVE_STAGE1_BIN" ;; esac
+  if [ ! -x "$S1" ]; then
     echo "stage1-fmt-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
     exit 2
   fi
-  S1="$STAVE_STAGE1_BIN"
+elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 else
   if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
   "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
