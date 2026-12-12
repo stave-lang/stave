@@ -135,6 +135,7 @@ fn copy_bounds(out: &mut vec.Vec<u8>, sg: &sigs.Sigs, nm: &intern.Interned, sc: 
     while st.len() > 0 {
         let x = st.as_slice()[st.len() - 1];
         st.truncate(st.len() - 1);
+        if x == types.ERR || x == NONE || (x as usize) >= tab.len() { continue; }
         if tab.tag_of(x) == types.TK_PARAM {
             let p = tab.a_of(x) as usize;
             while seen.len() <= p { seen.push(false); }
