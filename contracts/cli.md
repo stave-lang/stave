@@ -420,10 +420,10 @@ Common flags come after the subcommand (`stave build --release`, not `stave --re
 - `--alloc-check`: device allocator checks for `gpu-sm86` builds
   ([gpu-program.md](gpu-program.md) "Allocation checker"); with any other target it is a usage
   error (exit 2).
-- `--compiler auto|cpu|gpu`: which compiler runs. `auto` (default): stage1 if a usable
-  GPU and a matching stage1 image exist, otherwise stage0. `cpu`: always stage0. `gpu`: stage1, or
-  E1302 (no usable GPU) / E1303 (target not supported by stage1). Probe order (`auto` and `gpu`),
-  stopping at the first failing step, whose reason is reported:
+- `--compiler auto|cpu|gpu`: which compiler runs. `auto` (default): stage1 on GPU if a usable
+  GPU and a matching stage1 image exist, otherwise stage1 on CPU. `cpu`: stage1 on CPU. `gpu`:
+  stage1 on GPU, or E1302 (no usable GPU) / E1303 (target not supported by stage1). Probe order
+  (`auto` and `gpu`), stopping at the first failing step, whose reason is reported:
 
   | Step | Check | Reason on failure | `gpu` reports |
   |---|---|---|---|
