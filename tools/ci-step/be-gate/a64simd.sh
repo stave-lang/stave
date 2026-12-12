@@ -6,6 +6,7 @@ D="$OUT/a64simd"
 mkdir -p "$D"
 rm -f "$D/gold.txt" "$D/report.txt" "$D/test.log" "$D/unit.log" "$D/gen.log"
 
+if [ "$STAVE_GOLDEN" = off ]; then
 GOLD="${STAVE_A64SIMD_GOLD:-$ROOT/tests/golden/a64/enc_simd.txt}"
 if [ ! -s "$GOLD" ] && [ -f "$ROOT/crates/stave-codegen-a64/tests/enc_gold_simd.rs" ]; then
   GOLD="$D/gold.txt"
@@ -53,4 +54,34 @@ elif ! grep -q '^ok *test test_enc_simd\.rejected_forms_write_nothing$' "$D/unit
   cat "$D/unit.log"
   echo "stage1-be-gate: a64simd: a rejected encoding wrote bytes or relocations"
   fail=1
+fi
+else
+  be_stage1
+  if ! { env -u STAVE_A64SIMD_GOLD STAVE_A64SIMD_OUT="$D/report.txt" \
+    "$STAGE1" test "$ROOT/stage1/a64" --filter test_enc_simd.golden --exact >"$D/test.log" 2>&1 || true
+    [ -s "$D/report.txt" ]; }; then
+    cat "$D/test.log"
+    echo "stage1-be-gate: a64simd: the stage1 comparison did not run"
+    fail=1
+  else
+    read -r _ n _ m < "$D/report.txt"
+    echo "stage1-be-gate: a64simd: $n compared, $m equal"
+    case "$n" in '' | *[!0-9]*) n=0 ;; esac
+    if [ "$n" = 0 ] || [ "$n" != "$m" ]; then
+      grep -E '^(diff|got) ' "$D/report.txt" | head -200
+      k=$(grep -c '^diff ' "$D/report.txt" || true)
+      [ "$k" -le 100 ] || echo "stage1-be-gate: a64simd: $k differences, all in $D/report.txt"
+      fail=1
+    fi
+    golden_text be a64simd.txt "$D/report.txt" || fail=1
+  fi
+  if ! (unset STAVE_A64SIMD_GOLD STAVE_A64SIMD_OUT; exec "$STAGE1" test "$ROOT/stage1/a64" --filter test_enc_simd >"$D/unit.log" 2>&1); then
+    cat "$D/unit.log"
+    echo "stage1-be-gate: a64simd: unit tests failed"
+    fail=1
+  elif ! grep -q '^ok *test test_enc_simd\.rejected_forms_write_nothing$' "$D/unit.log"; then
+    cat "$D/unit.log"
+    echo "stage1-be-gate: a64simd: a rejected encoding wrote bytes or relocations"
+    fail=1
+  fi
 fi
