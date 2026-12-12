@@ -744,6 +744,8 @@ pub struct Cx {
     // left consts were left unmodeled by `sigs` cycle analysis.
     pub cur_decl: u32,
     pub fail_cover: vec.Vec<u32>,
+    pub unres_hit: bool,
+    pub unready_hit: bool,
     pub const_end_only: vec.Vec<bool>,
     pub unm_cycle: vec.Vec<bool>,
     // Struct declaration fields (`fields_of`).
@@ -2616,6 +2618,7 @@ fn ce_lower(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
                 continue;
             }
             if cx.uses.unresolved(it, (g - base) as% u32) {
+                cx.unres_hit = true;
                 vals.push(types.ERR);
                 continue;
             }
@@ -2642,6 +2645,7 @@ fn ce_lower(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, s
             let dk = ds.kind.as_slice()[id as usize];
             if dk == decls.DK_STRUCT || dk == decls.DK_ENUM || dk == decls.DK_TYPE_ALIAS {
                 if dk == decls.DK_TYPE_ALIAS && !cx.ready.as_slice()[id as usize] {
+                    cx.unready_hit = true;
                     vals.push(types.ERR);
                     continue;
                 }
@@ -3220,6 +3224,7 @@ fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
         if tree.tok_end.as_slice()[n] == a + 1 && s != NONE && ds.is_prim.as_slice()[s as usize] && !cx.uses.unresolved(ev.it, (n - ev.base) as% u32) {
             ev.form(cx, tree, n, W_NON_CONST);
         } else {
+            if cx.uses.unresolved(ev.it, (n - ev.base) as% u32) { cx.unres_hit = true; }
             ev.fail(CV_FAIL);
         }
         return NONE;
@@ -3242,6 +3247,7 @@ fn plan_head_path(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Inter
     let dk = ds.kind.as_slice()[target as usize];
     if dk == decls.DK_CONST {
         let st = cx.consts.state.as_slice()[target as usize];
+        if st == CV_NONE { cx.unready_hit = true; }
         if st == CV_HOLD { cx.held.push(target); }
         if st != CV_OK {
             if !cx.typing_only && st != CV_LAYOUT && cx.cur_decl != NONE {
@@ -3641,6 +3647,7 @@ fn plan_postfix(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interne
         ev.push_step(SK_NODE, (prim - ev.lo) as% u32, 0, 0);
     } else {
         if cx.uses.unresolved(it, (prim - base) as% u32) {
+            cx.unres_hit = true;
             // the name has its own error; a call of the unresolved segment (the first without a
             // use) or a struct literal of it is still no const-expr
             let end = tree.tok_end.as_slice()[g];
@@ -4530,11 +4537,13 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                                     let dep = cx.uses.target.as_slice()[uk];
                                     let dk2 = ds.kind.as_slice()[dep as usize];
                                     if dk2 == decls.DK_TYPE_ALIAS && (!cx.ready.as_slice()[dep as usize] || has_error(&cx.tab, cx.ty.as_slice()[dep as usize])) {
+                                        if !cx.ready.as_slice()[dep as usize] { cx.unready_hit = true; }
                                         let d = cx.cur_decl;
                                         cx.note_cover(d, dep);
                                         break;
                                     }
                                     if dk2 == decls.DK_CONST && cx.consts.state.as_slice()[dep as usize] != CV_OK {
+                                        if cx.consts.state.as_slice()[dep as usize] == CV_NONE { cx.unready_hit = true; }
                                         let d = cx.cur_decl;
                                         cx.note_cover(d, dep);
                                         break;

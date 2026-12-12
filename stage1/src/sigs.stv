@@ -493,6 +493,19 @@ impl Sites {
         return self.lo.len();
     }
 
+    pub fn truncate(&mut self, n: usize, args_n: usize) {
+        self.it.truncate(n);
+        self.lo.truncate(n);
+        self.hi.truncate(n);
+        self.decl.truncate(n);
+        self.of_alias.truncate(n);
+        self.owner.truncate(n);
+        self.alias.truncate(n);
+        self.a_lo.truncate(n);
+        self.args.truncate(args_n);
+        self.defer.truncate(n);
+    }
+
     pub fn add(&mut self, it: u32, lo: u32, hi: u32, decl: u32, of_alias: bool, owner: u32, alias: bool, args: &[u32]) {
         self.it.push(it);
         self.lo.push(lo);
@@ -600,11 +613,12 @@ pub struct Lw {
     // around it: a written type, else a body node or the declaration whose signature is built)
     nest: u32,
     pub claimed: u32,
+    unready_hit: bool,
 }
 
 impl Lw {
     pub fn new() -> Lw {
-        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), sites: Sites.new(), nest: 0, claimed: 0 };
+        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), sites: Sites.new(), nest: 0, claimed: 0, unready_hit: false };
     }
 
     // Claims the refusals (the table's count is `now`) made since `start` that no owner inside
@@ -1089,6 +1103,7 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
     let gargs = child(tree, base, g, K_GENERIC_ARGS);
     let (r, id) = path_res(cx, tree, t, nm, ds, it, base, g);
     if r == R_UNRES {
+        cx.unres_hit = true;
         lw.vals.push(ERR);
         return;
     }
@@ -1177,8 +1192,11 @@ fn visit(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm:
     let dk = ds.kind.as_slice()[id as usize];
     if dk == decls.DK_STRUCT || dk == decls.DK_ENUM || dk == decls.DK_TYPE_ALIAS {
         if dk == decls.DK_TYPE_ALIAS && !cx.ready.as_slice()[id as usize] {
-            let cur = cx.cur_decl;
-            if cur != NONE { cx.note_cover(cur, id); }
+            if lw.discard == 0 {
+                lw.unready_hit = true;
+                let cur = cx.cur_decl;
+                if cur != NONE { cx.note_cover(cur, id); }
+            }
             lw.vals.push(ERR);
             return;
         }
@@ -1281,6 +1299,7 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
                 let (lo, hi) = cx.uses.range(it, (c as usize - base) as% u32);
                 if lo < hi && cx.uses.unresolved(it, (c as usize - base) as% u32) {
                     // a later step the resolver did not resolve (its E0101): the error, no report
+                    cx.unres_hit = true;
                     lw.garg(types.GA_ERROR, 0, 0);
                     return;
                 }
@@ -1305,6 +1324,7 @@ fn visit_garg(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens
                 } else {
                     let s = nm.tok_str.as_slice()[tree.tok.as_slice()[c as usize] as usize];
                     if s != NONE && !ds.is_prim.as_slice()[s as usize] && ds.builtin.as_slice()[s as usize] == 0 {
+                        cx.unres_hit = true;
                         lw.garg(types.GA_ERROR, 0, 0);
                         return;
                     }
@@ -2503,6 +2523,8 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         held_at: vec.Vec::<u32>.new(),
         cur_decl: NONE,
         fail_cover: col.filled(n, NONE),
+        unres_hit: false,
+        unready_hit: false,
         const_end_only: col.filled(n, false),
         unm_cycle: col.filled(n, false),
         sf_lo: vec.Vec::<u32>.new(),
@@ -2628,41 +2650,56 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     let mut bad_view = col.filled(n, false);
     let mut stamp: u32 = 0;
     loop {
-        round.clear();
+        loop {
+            round.clear();
+            for j in 0..pend.len() {
+                let d = pend.as_slice()[j];
+                if done.as_slice()[d as usize] { continue; }
+                let ready = if sg.cx.is_const_ctor(d) then ctor_deps_done(&sg.cx, tree, ds, done.as_slice(), d) else deps_done(&sg.cx, ds, done.as_slice(), ds.item.as_slice()[d as usize]) && type_expr_deps_done(&sg.cx, tree, ds, done.as_slice(), d);
+                if ready { round.push(d); }
+            }
+            if round.len() == 0 { break; }
+            let mut moved = false;
+            for j in 0..round.len() {
+                let d = round.as_slice()[j];
+                let h0 = sg.cx.hits;
+                let mut ok = true;
+                let dk = ds.kind.as_slice()[d as usize];
+                lw.cur = d;
+                sg.cx.cur_decl = d;
+                if dk == decls.DK_STRUCT || dk == decls.DK_ENUM {
+                    adt_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, m_keys.as_slice(), m_ids.as_slice(), &mut tup_lo, &mut tup_n, &mut tup_pool, d);
+                } else if sg.cx.is_const_ctor(d) {
+                    ctor_sig_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, d);
+                } else {
+                    stamp = stamp + 1;
+                    lw.rec_alias = dk == decls.DK_TYPE_ALIAS;
+                    ok = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, false);
+                    lw.rec_alias = false;
+                }
+                sg.cx.cur_decl = NONE;
+                if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
+                if ok {
+                    done.as_mut_slice()[d as usize] = true;
+                    if ds.kind.as_slice()[d as usize] == decls.DK_TYPE_ALIAS { al_order.push(d); }
+                    moved = true;
+                }
+            }
+            if !moved { break; }
+        }
+        // resolve non-cyclic aliases that only discard cyclic alias operands before `left`
+        // consts are frozen so dependent consts/statics still see their types in the main loop
+        let mut alias_progress = false;
         for j in 0..pend.len() {
             let d = pend.as_slice()[j];
-            if done.as_slice()[d as usize] { continue; }
-            let ready = if sg.cx.is_const_ctor(d) then ctor_deps_done(&sg.cx, tree, ds, done.as_slice(), d) else deps_done(&sg.cx, ds, done.as_slice(), ds.item.as_slice()[d as usize]) && type_expr_deps_done(&sg.cx, tree, ds, done.as_slice(), d);
-            if ready { round.push(d); }
-        }
-        if round.len() == 0 { break; }
-        let mut moved = false;
-        for j in 0..round.len() {
-            let d = round.as_slice()[j];
-            let h0 = sg.cx.hits;
-            let mut ok = true;
-            let dk = ds.kind.as_slice()[d as usize];
-            lw.cur = d;
-            sg.cx.cur_decl = d;
-            if dk == decls.DK_STRUCT || dk == decls.DK_ENUM {
-                adt_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, m_keys.as_slice(), m_ids.as_slice(), &mut tup_lo, &mut tup_n, &mut tup_pool, d);
-            } else if sg.cx.is_const_ctor(d) {
-                ctor_sig_now(&mut sg, &mut lw, ds, nm, set, t, cut, tree, d);
-            } else {
-                stamp = stamp + 1;
-                lw.rec_alias = dk == decls.DK_TYPE_ALIAS;
-                ok = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, false);
-                lw.rec_alias = false;
-            }
-            sg.cx.cur_decl = NONE;
-            if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
-            if ok {
-                done.as_mut_slice()[d as usize] = true;
-                if ds.kind.as_slice()[d as usize] == decls.DK_TYPE_ALIAS { al_order.push(d); }
-                moved = true;
+            if done.as_slice()[d as usize] || ds.kind.as_slice()[d as usize] != decls.DK_TYPE_ALIAS { continue; }
+            stamp = stamp + 1;
+            if try_alias_post(&mut sg, &mut lw, ds, nm, set, t, cut, tree, &mut done, seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, false) {
+                al_order.push(d);
+                alias_progress = true;
             }
         }
-        if !moved { break; }
+        if !alias_progress { break; }
     }
     // what a cycle leaves: no const value, an alias of the error type; the types of the consts
     // and statics left are lowered with that, each recording the left consts it demands
@@ -2739,24 +2776,27 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     }
     let (c_lo, c_hi, c_deps) = cycle_edges(left.as_slice(), unm.as_slice(), up.as_slice(), sg.cx.unm_cycle.as_mut_slice(), dep_lo.as_slice(), dep_hi.as_slice(), deps.as_slice(), xdep_lo.as_slice(), xdep_hi.as_slice(), xdeps.as_slice());
     const_cycles(&mut sg.rows, sg.cx.fail_cover.as_mut_slice(), ds, t, cut, left.as_slice(), c_lo.as_slice(), c_hi.as_slice(), c_deps.as_slice());
-    // aliases left after the cycle pass still lower their own expressions once failed consts have CV_FAIL
+    // aliases left after the cycle pass: resolve iteratively until fixpoint so non-cyclic
+    // aliases whose dependencies only discarded cyclic operands become ready for dependents,
+    // then lower any remaining cyclic aliases once
+    loop {
+        let mut progress = false;
+        for j in 0..pend.len() {
+            let d = pend.as_slice()[j];
+            if done.as_slice()[d as usize] || ds.kind.as_slice()[d as usize] != decls.DK_TYPE_ALIAS { continue; }
+            stamp = stamp + 1;
+            if try_alias_post(&mut sg, &mut lw, ds, nm, set, t, cut, tree, &mut done, seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, false) {
+                al_order.push(d);
+                progress = true;
+            }
+        }
+        if !progress { break; }
+    }
     for j in 0..pend.len() {
         let d = pend.as_slice()[j];
         if done.as_slice()[d as usize] || ds.kind.as_slice()[d as usize] != decls.DK_TYPE_ALIAS { continue; }
-        let h0 = sg.cx.hits;
-        let rep0 = sg.cx.rep.len();
-        let row0 = sg.rows.len();
         stamp = stamp + 1;
-        lw.cur = d;
-        lw.rec_alias = true;
-        sg.cx.cur_decl = d;
-        let _ = alias_or_const(&mut sg, &mut lw, ds, nm, set, t, cut, tree, done.as_slice(), seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, true);
-        sg.cx.cur_decl = NONE;
-        lw.rec_alias = false;
-        if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
-        if sg.cx.rep.len() > rep0 || sg.rows.len() > row0 {
-            sg.cx.fail_cover.as_mut_slice()[d as usize] = NONE;
-        }
+        let _ = try_alias_post(&mut sg, &mut lw, ds, nm, set, t, cut, tree, &mut done, seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, true);
         al_order.push(d);
     }
     // 4. impl self types and traits
@@ -3933,5 +3973,69 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
     c.mag.as_mut_slice()[du] = mag;
     c.val.as_mut_slice()[du] = vid;
     c.dfr.as_mut_slice()[du] = dfr;
+    return true;
+}
+
+// Lowers deferred alias `d` once `rec_alias` is active. When `force_unready` is false, hitting an
+// unready alias operand rolls back all emitted state so later iterations can resolve `d` once that
+// dependency becomes ready.
+fn try_alias_post(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, done: &mut vec.Vec<bool>, seen: &mut [u32], typed: &mut [bool], bad_view: &mut [bool], stamp: u32, d: u32, force_unready: bool) -> bool {
+    let h0 = sg.cx.hits;
+    let rep0 = sg.cx.rep.len();
+    let row0 = sg.rows.len();
+    let lay0 = sg.cx.lay.len();
+    let fc0 = sg.cx.fail_cover.as_slice()[d as usize];
+    let refused0 = sg.cx.tab.refused;
+    let ev0 = lw.ev_it.len();
+    let ta0 = lw.ta_it.len();
+    let td0 = lw.td_it.len();
+    let sites0 = lw.sites.len();
+    let sargs0 = lw.sites.args.len();
+    let raw0 = lw.raw_owner.len();
+    let rargs0 = lw.raw_args.len();
+    let claimed0 = lw.claimed;
+    lw.cur = d;
+    lw.rec_alias = true;
+    lw.unready_hit = false;
+    sg.cx.unres_hit = false;
+    sg.cx.unready_hit = false;
+    sg.cx.cur_decl = d;
+    let _ = alias_or_const(sg, lw, ds, nm, set, t, cut, tree, done.as_slice(), seen, typed, bad_view, stamp, d, true);
+    sg.cx.cur_decl = NONE;
+    lw.rec_alias = false;
+    if !force_unready && (lw.unready_hit || sg.cx.unready_hit) {
+        sg.cx.ty.as_mut_slice()[d as usize] = ERR;
+        sg.cx.ready.as_mut_slice()[d as usize] = false;
+        sg.cx.hits = h0;
+        sg.cx.rep.truncate(rep0);
+        sg.cx.lay.truncate(lay0);
+        sg.cx.fail_cover.as_mut_slice()[d as usize] = fc0;
+        sg.cx.tab.refused = refused0;
+        lw.ev_it.truncate(ev0);
+        lw.ev_tok.truncate(ev0);
+        lw.ev_ty.truncate(ev0);
+        lw.ta_it.truncate(ta0);
+        lw.ta_lo.truncate(ta0);
+        lw.ta_hi.truncate(ta0);
+        lw.ta_count.truncate(ta0);
+        lw.ta_given.truncate(ta0);
+        lw.td_it.truncate(td0);
+        lw.td_lo.truncate(td0);
+        lw.td_hi.truncate(td0);
+        lw.sites.truncate(sites0, sargs0);
+        lw.raw_owner.truncate(raw0);
+        lw.raw_alias.truncate(raw0);
+        lw.raw_dsc.truncate(raw0);
+        lw.raw_decl.truncate(raw0);
+        lw.raw_lo.truncate(raw0);
+        lw.raw_args.truncate(rargs0);
+        lw.claimed = claimed0;
+        return false;
+    }
+    done.as_mut_slice()[d as usize] = true;
+    if sg.cx.hits > h0 { sg.cx.wait.as_mut_slice()[d as usize] = true; }
+    if sg.cx.rep.len() > rep0 || sg.rows.len() > row0 || sg.cx.unres_hit {
+        sg.cx.fail_cover.as_mut_slice()[d as usize] = NONE;
+    }
     return true;
 }

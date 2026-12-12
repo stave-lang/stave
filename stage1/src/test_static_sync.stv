@@ -13,9 +13,11 @@ import tc_facts;
 import tc_rows;
 import test_ffi_check;
 import test_kit;
+import text;
 import typeck;
 import std.debug;
 import std.mem;
+import std.vec;
 
 const CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub unsafe(\"sent\") trait Send {}\npub unsafe(\"shared\") trait Sync {}\n";
 
@@ -86,4 +88,29 @@ test fn the_error_flag_hides_the_deferred_size() {
     debug.assert(d.len() == 1 && d.code.as_slice()[0] == 417 && has_error(&tc, &o, "A"), "E0417 only: the data size is not reported");
     let (d2, tc2, o2) = run("static A: ([u8; 1099511627776], u8) = ([0; 1099511627776], 0);\nfn main() {}\n");
     debug.assert(test_ffi_check.count(&d2, 417) == 0 && test_ffi_check.count(&d2, 904) == 1 && has_error(&tc2, &o2, "A"), "a Sync twin: the deferred E0904");
+}
+
+// A static whose type fits the 1,000-level limit while an enum variant field exceeds it matches
+// stage0: no panic and no E0417 on the too-deep field.
+test fn tall_enum_field_does_not_panic_or_emit_e0417() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("enum E<T> { A, B(Option<Option<Option<T>>>) }\nstatic S: E<"));
+    for _ in 0..997u32 {
+        src.extend_from_slice(mem.str_bytes("Option<"));
+    }
+    src.extend_from_slice(mem.str_bytes("u8"));
+    for _ in 0..997u32 {
+        src.push(62);
+    }
+    src.extend_from_slice(mem.str_bytes("> = E::<"));
+    for _ in 0..997u32 {
+        src.extend_from_slice(mem.str_bytes("Option<"));
+    }
+    src.extend_from_slice(mem.str_bytes("u8"));
+    for _ in 0..997u32 {
+        src.push(62);
+    }
+    src.extend_from_slice(mem.str_bytes(">.A;\nfn main() {}\n"));
+    let (d, _, _) = run(text.string_of(src.as_slice()).as_str());
+    debug.assert(test_ffi_check.count(&d, 417) == 0, "no E0417 on too-deep enum field");
 }

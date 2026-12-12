@@ -284,3 +284,16 @@ test fn type_alias_ctors_and_patterns_diags() {
     debug.assert(test_ffi_check.count(&derr, 300) >= 1, "E0300 exhaustiveness reports on incomplete alias arms");
     debug.assert(test_ffi_check.count(&derr, 301) >= 1, "E0301 unreachable arm reports after alias arm");
 }
+
+// Under an error `for` annotation, the source gets no hint instead of `UNK` so literal and
+// invalid sources are still typed and emit E0219, E0202, and E0201 (`E0101` is in `o.rows`).
+test fn for_error_annotation_types_source_without_hint() {
+    let (d1, _) = check_diags("fn f() { for x: Missing in (1u32, 2u32) {} }\nfn main() {}\n");
+    debug.assert(d1.len() == 1 && test_ffi_check.count(&d1, 219) == 1, "E0219 for tuple source");
+    let (d2, _) = check_diags("fn f() { for x: Missing in 5 {} }\nfn main() {}\n");
+    debug.assert(d2.len() == 1 && test_ffi_check.count(&d2, 202) == 1, "E0202 for int literal source");
+    let (d3, _) = check_diags("fn f() { for x: Missing in [1u32, 2u8] {} }\nfn main() {}\n");
+    debug.assert(d3.len() == 1 && test_ffi_check.count(&d3, 201) == 1, "E0201 for mismatched array source");
+    let (d4, _) = check_diags("fn f() { for x: Missing in 0..3 {} }\nfn main() {}\n");
+    debug.assert(d4.len() == 1 && test_ffi_check.count(&d4, 202) == 1, "E0202 for untyped range source");
+}

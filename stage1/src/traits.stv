@@ -675,7 +675,7 @@ fn match_ty(tab: &types.Table, comp: &Comp, pat: u32, t: u32, bk: &mut vec.Vec<u
         let x = stack.as_slice()[n - 1];
         let p = stack.as_slice()[n - 2];
         stack.truncate(n - 2);
-        if p == x && !comp.hasp.as_slice()[p as usize] { continue; }
+        if p == x && (p as usize) < comp.hasp.len() && !comp.hasp.as_slice()[p as usize] { continue; }
         if !real(x) { continue; }
         let tp = tab.tag_of(p);
         if tp == types.TK_PARAM {
@@ -855,9 +855,11 @@ impl Traits {
         for k in 0..hi - lo {
             if args.as_slice()[3 * k] != types.GA_TYPE { continue; }
             let a = args.as_slice()[3 * k + 1];
+            if lo + k >= sg.gp_bounds.rows() { continue; }
             let bs = sg.gp_bounds.row(lo + k);
             for j in 0..bs.len() {
                 let r = bs[j] as usize;
+                if r >= sg.b_args.rows() { continue; }
                 bargs.clear();
                 sigs.subst_args(tab, sg.b_args.row(r), args.as_slice(), bargs);
                 let g = self.goal(a, sg.b_trait.as_slice()[r], bargs.as_slice());
@@ -896,7 +898,8 @@ impl Traits {
 
     // Whether query q holds (after `solve`).
     pub fn holds(&self, q: u32) -> bool {
-        if !self.q_ok.as_slice()[q as usize] { return false; }
+        if (q as usize) >= self.q_ok.len() || !self.q_ok.as_slice()[q as usize] { return false; }
+        if (q as usize) >= self.q_mem.rows() { return false; }
         let ms = self.q_mem.row(q as usize);
         for k in 0..ms.len() {
             if !self.val.as_slice()[ms[k] as usize] { return false; }
@@ -938,7 +941,7 @@ impl Traits {
             if !self.applies(tab, sg, i, t, &mut ms, &mut args) { continue; }
             // the trait args must match after substitution
             let r = sg.trait_ref.as_slice()[i as usize];
-            if r == NONE { continue; }
+            if r == NONE || (r as usize) >= sg.b_args.rows() { continue; }
             sub.clear();
             if tr != self.lang.copy_tr { sigs.subst_args(tab, sg.b_args.row(r as usize), args.as_slice(), &mut sub); }
             if !sub.as_slice().eq(targs) { continue; }
@@ -1267,12 +1270,14 @@ impl Traits {
         let n = np + (ob - oa) as usize;
         for k in 0..n {
             let r = if k < np then pa as usize + k else oa as usize + k - np;
+            if r >= sg.cx.gens.is_view.len() || r >= sg.gp_bounds.rows() { continue; }
             let v = sg.cx.gens.is_view.as_slice()[r];
             let bs = sg.gp_bounds.row(r);
             w.push(if v then 1u32 else 0u32);
             w.push(bs.len() as% u32);
             for j in 0..bs.len() {
                 let x = bs[j] as usize;
+                if x >= sg.b_args.rows() { continue; }
                 let args = sg.b_args.row(x);
                 w.push(sg.b_trait.as_slice()[x]);
                 w.push(args.len() as% u32);
@@ -1287,13 +1292,14 @@ impl Traits {
 
     // The words of environment e (not the empty one).
     pub fn env_words(&self, e: u32) -> &[u32] from self {
+        if e == 0 || (e as usize) > self.envs.rows.rows() { return &self.w.as_slice()[0..0]; }
         return self.envs.rows.row((e - 1) as usize);
     }
 
     // The facts of param p in environment e: its bounds are the words `lo..hi` of `env_words`,
     // and its `view` flag.
     fn env_param(&self, e: u32, p: u32) -> (usize, usize, bool) {
-        if e == 0 { return (0, 0, false); }
+        if e == 0 || (e as usize) > self.envs.rows.rows() { return (0, 0, false); }
         let w = self.envs.rows.row((e - 1) as usize);
         let mut at: usize = 0;
         let mut k: u32 = 0;
@@ -1336,7 +1342,7 @@ impl Traits {
     // Whether param p implements tr with targs in environment e (a bound names them, or tr is
     // Frozen and a bound is Flat).
     fn env_holds_in(&self, e: u32, p: u32, tr: u32, targs: &[u32]) -> bool {
-        if e == 0 || tr == NONE { return false; }
+        if e == 0 || (e as usize) > self.envs.rows.rows() || tr == NONE { return false; }
         let (lo, hi, _) = self.env_param(e, p);
         let w = self.envs.rows.row((e - 1) as usize);
         let l = &self.lang;
@@ -1417,7 +1423,7 @@ impl Traits {
     // each, into out.
     pub fn bound_methods(&self, ds: &decls.Decls, e: u32, p: u32, s: u32, out: &mut vec.Vec<u32>) {
         out.clear();
-        if e == 0 || s == NONE { return; }
+        if e == 0 || (e as usize) > self.envs.rows.rows() || s == NONE { return; }
         let (lo, hi, _) = self.env_param(e, p);
         let w = self.envs.rows.row((e - 1) as usize);
         let mut at = lo;

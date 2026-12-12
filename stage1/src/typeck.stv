@@ -2175,8 +2175,8 @@ impl tc_rows.Typeck {
         if is_expr(ck) {
             let b = self.acc.as_slice()[r];
             let tag = if b == NONE || b == UNK then types.TK_NEVER else sg.cx.tab.tag_of(b);
-            // a vector or reference binding gives its source no context
-            let h = if b == UNK || b == ERR then UNK else if b == NONE || tag == types.TK_VECTOR || tag == types.TK_REF then NONE else sg.cx.tab.key(types.TK_RANGE, b, 0);
+            // a vector, reference, or error binding gives its source no context
+            let h = if b == UNK then UNK else if b == NONE || b == ERR || tag == types.TK_VECTOR || tag == types.TK_REF then NONE else sg.cx.tab.key(types.TK_RANGE, b, 0);
             self.set_hint(c, h);
             return true;
         }

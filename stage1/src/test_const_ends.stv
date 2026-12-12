@@ -55,6 +55,9 @@ test fn unused_initializer_shifts() {
     }
     debug.assert(seen == 7, "at each amount: the deferred value, a negative one, the checker's literal");
     debug.assert(test_static_sync.has_error(&tc, &o, "A") && test_static_sync.has_error(&tc, &o, "B") && test_static_sync.has_error(&tc, &o, "C") && !test_static_sync.has_error(&tc, &o, "D"), "each failed initializer has an error, a valid one none");
+    let (d2, tc2, o2) = run("static K: u32 = 8 >> 32;\nconst M: u32 = 8 >> 32;\nfn main() {}\n");
+    debug.assert(d2.len() == 2 && d2.code.as_slice()[0] == 205 && d2.code.as_slice()[1] == 205, "E0205 for unused static and const shifts");
+    debug.assert(test_static_sync.has_error(&tc2, &o2, "K") && test_static_sync.has_error(&tc2, &o2, "M"), "both shift initializers have an error");
 }
 
 test fn a_failed_initializer_without_its_diagnostic_keeps_its_error() {
