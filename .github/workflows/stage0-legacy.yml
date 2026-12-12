@@ -1,0 +1,58 @@
+name: stage0-legacy
+on:
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: stage0-legacy-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  CI: "1"
+jobs:
+  detect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      has_stage0: ${{ steps.detect.outputs.has_stage0 }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: detect
+        run: |
+          if [ -f crates/stave-cli/Cargo.toml ]; then
+            echo has_stage0=true >> "$GITHUB_OUTPUT"
+          fi
+  lint:
+    needs: detect
+    if: needs.detect.outputs.has_stage0 == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh tools/ci-step/run.sh fmt
+      - run: sh tools/ci-step/run.sh clippy
+      - run: sh tools/ci-step/run.sh gen-check
+  test:
+    needs: detect
+    if: needs.detect.outputs.has_stage0 == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      STAVE_REQUIRE_LEGS: v2,v3,aarch64
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-user binutils-aarch64-linux-gnu
+      - run: sh tools/ci-step/run.sh test-shard ${{ matrix.shard }}
+  interp-gate:
+    needs: detect
+    if: needs.detect.outputs.has_stage0 == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - run: sh tools/ci-step/run.sh interp-gate
