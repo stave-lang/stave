@@ -2,14 +2,13 @@
 
 | Flag / command | Meaning |
 |---|---|
-| `--compiler auto\|cpu\|gpu` | `auto` (default): stage1 if a usable GPU and a matching stage1 image exist, otherwise stage0. `gpu` without a usable GPU → E1302, exit 1. `cpu` always runs stage0 |
+| `--compiler auto\|cpu\|gpu` | `auto` (default): stage1 on GPU if a usable GPU and a matching stage1 image exist, otherwise stage1 on CPU. `gpu` without a usable GPU → E1302, exit 1. `cpu` runs stage1 on CPU |
 | `--dump=STAGE,...` `--dump-dir DIR` | Stage dumps ([stage-gates.md](stage-gates.md)), implemented identically by both compilers |
 | `stave daemon status\|stop\|evict [PKG_DIR]` | Show or stop the resident stage1 daemon, or drop its sessions for one package root ([resident-protocol.md](resident-protocol.md)). Run `stave daemon stop` before GPU benchmarks: an idle daemon still holds device memory |
 | `-V` / `--version` | Only as the first argument, as for stage0 (anywhere else it is an unknown flag, exit 2); the arguments after it are ignored, and an argument that is not UTF-8 is still exit 2. Prints `stave <version> (stage1)` and a newline on stdout, exit 0, nothing on stderr: stage0's line with its own name in the parentheses. `<version>` is the workspace version, the same number stage0 prints; stage1 takes it from `stage1/src/generated/version.stv`, which the `gen` step writes from `[workspace.package] version` in the root `Cargo.toml` |
 | `--timings` | Adds `compiler: gpu (stage1, <device>)`, `compiler: cpu (stage0)`, or `compiler: cpu (stage1)` (the stage1 binary run directly), and per stage `ms`, `items`, `rounds`, `fallbacks`. Fallbacks are the number of times a stage left its parallel path for a slower one, always on the device (dense lexer rerun, chunk-local error re-parse, forward-backward SCC, warp worklist, match-task split) |
 
-**`stage1 ir check|fmt|elide FILE`** (the stage1 binary's IR text verbs, run directly; `stave ir`
-stays stage0's): load FILE as `stave ir` does ([checked-ir.md](checked-ir.md) "Loading" steps 1–5:
+**`stage1 ir check|fmt|elide FILE`** (the stage1 binary's IR text verbs): load FILE as `stave ir` does ([checked-ir.md](checked-ir.md) "Loading" steps 1–5:
 lines, structure, verification, bounds audit below level `opt`, canonical numbering, and at level
 `lowered` the removal of proven checks via isolated witness validation, non-generic refuted
 `E0215`/`E0217`/`E0218` contract/call errors, and post-removal verification + audit) with stage1's
@@ -25,8 +24,7 @@ byte for byte, `elide` on every dumped `lir.txt` to stage0's `ir.txt` byte for b
 stage0's verdict (including the bounds audit) on mutated text; a stage0 run behind those texts that
 ends in an internal compiler error or a crash fails it.
 
-**`stage1 fmt [PKG_DIR | FILE...] [--check]`** (the stage1 binary's source formatter, run
-directly; `stave fmt` stays stage0's): [cli.md](cli.md) `stave fmt`, byte for byte. The same
+**`stage1 fmt [PKG_DIR | FILE...] [--check]`** (the stage1 binary's source formatter): [cli.md](cli.md) `stave fmt`, byte for byte. The same
 layout (the rules of `crates/stave-syntax/src/print.rs`, carried by `stage1/src/pretty.stv`), the
 same files in the same order (an argument is a file, or a directory standing for every `.stv`
 file below it, hidden directories and symbolic links below it skipped; none means `.`; files in
@@ -46,7 +44,7 @@ writing, to stage0's stdout, stderr, exit status, and written bytes over every `
 `std`, `runtime`, `stage1`, `tests`, and `bench`, and the written trees to a fixed point.
 
 **`stage1 loops [PKG_DIR] [--target T] [--json] [--all]`** (the stage1 binary's loop-classification
-report, run directly; `stave loops` stays stage0's): [cli.md](cli.md) `stave loops` over stage1's
+report): [cli.md](cli.md) `stave loops` over stage1's
 front end, with `--target T` (default `x86_64-linux`) selecting the target's package tables,
 `needs(...)` availability, and baseline SIMD widths (an unsupported target exits 2). Prints one row
 per loop of the root package (`--all`: of every package) in canonical `(file, offset)` order, then
@@ -58,8 +56,7 @@ stderr (in `--json` or human form) with nothing on stdout and exit 1; bad argume
 invalid root/library paths exit 2, and an unsupported signature const form is refused (the
 `sigs` refusal of `stage1 build`, exit 2); internal errors exit 3.
 
-**`stage1 effects [PKG_DIR] [--json]`** (the stage1 binary's effect report, run directly; `stave
-effects` stays stage0's): [cli.md](cli.md) `stave effects`, byte for byte. The program is checked
+**`stage1 effects [PKG_DIR] [--json]`** (the stage1 binary's effect report): [cli.md](cli.md) `stave effects`, byte for byte. The program is checked
 as `stage1 check` does for the host's baseline target (`x86_64-linux` or `aarch64-linux`, as
 stage0), with `trap` read from the checked IR of every node, and the report is
 printed from the effect sets the pass stored: the same rows (one per fn and closure of the root
@@ -81,8 +78,7 @@ and a program stage1 cannot check yet exit 2; messages start `stage1:` where sta
 `stave:`; internal errors exit 3. `-h`/`--help` prints a usage line and exits 0.
 
 **`stage1 dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE |
---write-baseline FILE]`** (the stage1 binary's duplicate detector, run directly; `stave dup` stays
-stage0's): [cli.md](cli.md) `stave dup`, byte for byte. Checks the program as `stave check` does,
+--write-baseline FILE]`** (the stage1 binary's duplicate detector): [cli.md](cli.md) `stave dup`, byte for byte. Checks the program as `stave check` does,
 lowers every fn instance with a checked body to canonical `lowered` IR, groups fns by exact and
 up-to-`Self` duplicate forms (`stage1/ir` `form`: `same_code` callee fixpoint, closures included,
 conflicting generic fns and `test fn`s excluded, default `--min-size 5`, `--all` keeping built-in
@@ -93,8 +89,7 @@ written, 1 compile diagnostics or new duplicates not in `FILE`, 2 bad command li
 unsupported target, 2 a refusal (an unsupported signature const form or a program the lowering
 does not take: one refusal line, as `stage1 build` names the stage), 3 internal compiler error.
 
-**`stage1 explain EXXXX [--json]`** (the stage1 binary's registry lookup, run directly; `stave
-explain` stays stage0's): [cli.md](cli.md) `stave explain`, byte for byte, for every code of the
+**`stage1 explain EXXXX [--json]`** (the stage1 binary's registry lookup): [cli.md](cli.md) `stave explain`, byte for byte, for every code of the
 registry (live and retired), in both forms. It reads no package and needs no library; the text is
 built from the tables of `generated/diag_templates` (the rule and area of each code included). The
 command line is stage0's for `explain`: `--json` and `--compiler auto|cpu|gpu` (read, changes
@@ -108,8 +103,7 @@ stage1-explain-gate`) holds stdout, stderr (`stage1:` read as `stave:`), and exi
 stage0's over every code of the registry in both forms, and over the negative command lines.
 
 **`stage1 ir opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base]
-[--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer, run directly; `stave ir opt` stays
-stage0's base passes): loads FILE with stage1's IR library (checked-ir.md "Loading" steps 1–3 and step 5, the bounds audit below level `opt`);
+[--verify-phases] [--limit NAME=N]... FILE`** (the stage1 binary's optimizer): loads FILE with stage1's IR library (checked-ir.md "Loading" steps 1–3 and step 5, the bounds audit below level `opt`);
 the header must say `release` and level `checked` (exit 1 otherwise). FILE's module is made
 canonical (checked-ir.md "Canonical module") before the first round. It runs the release passes
 of [opt-passes.md](opt-passes.md), `full` (the default: rule P1) or `base` (rule P3), and prints
