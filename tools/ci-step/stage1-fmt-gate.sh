@@ -11,8 +11,8 @@
 # two compilers of a step run at the same time.
 # Fails on any difference; on a byte difference it lists the files that differ.
 # Env:
-#   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
-#     record/check/measure stage1's outputs under tests/golden/fmt/ without running stage0.
+#   STAVE_GOLDEN=off|write|check|measure  check (default) compares against tests/golden/fmt/;
+#     off compares against stage0.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
 #     when STAVE_GOLDEN is non-off).
 #   tools/ci-step/run.sh stage1-fmt-gate
@@ -20,6 +20,7 @@ set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
 . "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-fmt-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
