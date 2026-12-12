@@ -228,10 +228,15 @@ golden_check_trailer() {
     BEGIN {
       vals = ENVIRON["GOLDEN_TRAILER_VALS"]
       kinds = ENVIRON["GOLDEN_TRAILER_KINDS"]
-      gsub(/,/, " ", vals)
-      n = split(vals, a)
-      for (i = 1; i <= n; i++) {
-        if (a[i] != "") covered[a[i]] = 1
+      nl = split(vals, lines, "\n")
+      for (li = 1; li <= nl; li++) {
+        line = lines[li]
+        sub(/:.*/, "", line)
+        gsub(/,/, " ", line)
+        n = split(line, a)
+        for (i = 1; i <= n; i++) {
+          if (a[i] != "") covered[a[i]] = 1
+        }
       }
       m = split(kinds, b)
       for (i = 1; i <= m; i++) {
