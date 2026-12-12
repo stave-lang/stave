@@ -7,6 +7,7 @@
 D="$OUT/a64enc"
 mkdir -p "$D"
 rm -f "$D/gold.txt" "$D/report.txt"
+if [ "$STAVE_GOLDEN" = off ]; then
 GOLD="$ROOT/tests/golden/a64/enc_scalar.txt"
 if [ ! -s "$GOLD" ]; then
   GOLD="$D/gold.txt"
@@ -51,4 +52,31 @@ if ! grep -q '^ok *test test_enc_scalar.rejected_forms_write_nothing$' "$D/unit.
   cat "$D/unit.log"
   echo "stage1-be-gate: a64enc: a rejected encoding wrote bytes or relocations"
   fail=1
+fi
+else
+  be_stage1
+  if ! { env -u STAVE_A64ENC_GOLD STAVE_A64ENC_OUT="$D/report.txt" \
+    "$STAGE1" test "$ROOT/stage1/a64" --filter test_enc_scalar.golden --exact >"$D/test.log" 2>&1 || true
+    [ -s "$D/report.txt" ]; }; then
+    cat "$D/test.log"
+    echo "stage1-be-gate: a64enc: the stage1 comparison did not run"
+    fail=1
+  else
+    read -r _ n _ m < "$D/report.txt"
+    echo "stage1-be-gate: a64enc: $n compared, $m equal"
+    case "$n" in '' | *[!0-9]*) n=0 ;; esac
+    if [ "$n" = 0 ] || [ "$n" != "$m" ]; then
+      grep -E '^(diff|got) ' "$D/report.txt" | head -200
+      k=$(grep -c '^diff ' "$D/report.txt" || true)
+      [ "$k" -le 100 ] || echo "stage1-be-gate: a64enc: $k differences, all in $D/report.txt"
+      fail=1
+    fi
+    golden_text be a64enc.txt "$D/report.txt" || fail=1
+  fi
+  "$STAGE1" test "$ROOT/stage1/a64" --filter test_enc_scalar.rejected_forms_write_nothing --exact >"$D/unit.log" 2>&1 || true
+  if ! grep -q '^ok *test test_enc_scalar.rejected_forms_write_nothing$' "$D/unit.log"; then
+    cat "$D/unit.log"
+    echo "stage1-be-gate: a64enc: a rejected encoding wrote bytes or relocations"
+    fail=1
+  fi
 fi
