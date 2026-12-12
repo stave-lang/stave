@@ -9,6 +9,7 @@ import diag_tc;
 import dump;
 import generated.node_kinds;
 import generated.terminals;
+import holds;
 import intern;
 import kinds;
 import sigs;
@@ -17,6 +18,7 @@ import tc_facts;
 import tc_rows;
 import test_ffi_check;
 import test_kit;
+import text;
 import typeck;
 import ir.types;
 import std.debug;
@@ -296,4 +298,33 @@ test fn for_error_annotation_types_source_without_hint() {
     debug.assert(d3.len() == 1 && test_ffi_check.count(&d3, 201) == 1, "E0201 for mismatched array source");
     let (d4, _) = check_diags("fn f() { for x: Missing in 0..3 {} }\nfn main() {}\n");
     debug.assert(d4.len() == 1 && test_ffi_check.count(&d4, 202) == 1, "E0202 for untyped range source");
+}
+
+// Generic struct literals, call hints, and const-generic impl calls past the type-depth limit
+// must reject cleanly with E0005 without panicking in type-table lookups.
+test fn struct_lit_and_method_over_type_depth_limit() {
+    let o = test_kit.single("struct W<T> { pub v: T }\ntype A0<T> = W<T>;\ntype A1<T> = A0<A0<T>>;\ntype A2<T> = A1<A1<T>>;\ntype A3<T> = A2<A2<T>>;\ntype A4<T> = A3<A3<T>>;\ntype A5<T> = A4<A4<T>>;\ntype A6<T> = A5<A5<T>>;\ntype A7<T> = A6<A6<T>>;\ntype A8<T> = A7<A7<T>>;\ntype A9<T> = A8<A8<T>>;\nstruct P<U> { pub p: *const U, pub n: u8 }\nstruct C<U, const N: usize> { pub v: W<W<U>>, pub n: u8 }\nimpl<U, const N: usize> C<U, N> {\n    fn id(&self) -> u8 { return self.n; }\n}\nfn f() {\n    let q = 0usize as *const A0<A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>>;\n    let _a = P::<A0<A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>>>.{ p: q, n: 0u8 };\n    let c = C::<A9<A8<A7<A6<A5<A2<A1<u8>>>>>>>, 1>.{ v: W.{ v: W.{ v: 0u8 } }, n: 0u8 };\n    let _b = c.id();\n}\nfn main() {}\n");
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    let _ = holds.holds_itself(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d, &tc, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.tree);
+    holds.body_depths(&mut d, &mut tc, &mut sg, &o.ds, &o.md, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(!d.bad.get(), "valid diagnostic rows");
+    debug.assert(test_ffi_check.count(&d, 5) > 0, "E0005 reported when generic literal or field exceeds type depth limit");
+}
+
+test fn diag_display_handles_sentinel_types() {
+    let (o, sg, _, _) = check_tc_full("fn main() {}\n");
+    let sc = [0u32, 0, 0, 0];
+    let sentinels = [types.ERR, tc_rows.NONE, tc_rows.UNK, types.ERR - 1];
+    let mut out = vec.Vec::<u8>.new();
+    for i in 0..sentinels.len() {
+        out.clear();
+        diag_sigs.display(&mut out, &sg, &o.ds, &o.nm, &sc, sentinels[i]);
+        debug.assert(text.eq_str(out.as_slice(), "_"), "sentinel type displays as _");
+    }
 }
