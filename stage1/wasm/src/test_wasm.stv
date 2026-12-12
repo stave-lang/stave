@@ -422,3 +422,26 @@ test fn sub128_and_super128_vec_and_mask_lowering() {
         assert_valid_section_order(ids.as_slice());
     }
 }
+
+test fn signed_i64_div_rem_overflow_uses_i32_and() {
+    let lines: [&str; 8] = [
+        "type t0 int s 64",
+        "fn @0 app.divrem(t0, t0) -> t0 symbol \"divrem\" {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = div t0 %0 %1",
+        "  %3 = rem t0 %0 %1",
+        "  %4 = add.wrap t0 %2 %3",
+        "  ret %4",
+        "}",
+    ];
+    for target in [7u32, 8u32] {
+        let wasm = emit_ir_target(&lines, true, target);
+        let (ids, offs, lens) = parse_sections(wasm.as_slice());
+        assert_valid_section_order(ids.as_slice());
+        let (has_cd, cd_off, cd_len) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_CODE);
+        debug.assert(has_cd, "code section present");
+        let cd = &wasm.as_slice()[cd_off..cd_off + cd_len];
+        debug.assert(has_bytes(cd, &[isel.OP_I64_EQ, isel.OP_I32_AND]), "signed i64 div/rem combines i64.eq with i32.and");
+        debug.assert(!has_bytes(cd, &[isel.OP_I64_EQ, isel.OP_I64_AND]), "signed i64 div/rem must not emit i64.and on i64.eq");
+    }
+}

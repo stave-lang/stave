@@ -336,6 +336,14 @@ pub extern "C" fn panic_overflow(a: i32, b: i32) -> i32 {
     return a + b;
 }
 
+pub extern "C" fn div_i64(a: i64, b: i64) -> i64 {
+    return a / b;
+}
+
+pub extern "C" fn rem_i64(a: i64, b: i64) -> i64 {
+    return a % b;
+}
+
 pub extern "C" fn simd_exercise(seed: u32) -> u32 {
     let u8a = u8x16.splat((seed & 0xff) as% u8);
     let u8b = u8x16.splat(30u8);
@@ -523,6 +531,8 @@ for (const rName of [
   assert.equal(ex.check_ops(0, 7), 0, `${rName}: check_ops(0, 7) Option.None`);
 
   assert.equal(ex.add_u32(0xffffffff, 2) >>> 0, 1, `${rName}: add_u32 wrap`);
+  assert.equal(ex.div_i64(-42n, 5n), -8n, `${rName}: div_i64(-42, 5)`);
+  assert.equal(ex.rem_i64(-42n, 5n), -2n, `${rName}: rem_i64(-42, 5)`);
   assert.ok(Math.abs(ex.mix_f32(1.5, 0.25) - 4.0) < 1e-6, `${rName}: mix_f32`);
   const simdRes = ex.simd_exercise(100) >>> 0;
   assert.ok(simdRes !== 0, `${rName}: simd_exercise returned ${simdRes}`);
@@ -592,6 +602,12 @@ for (const rName of [
     assert.throws(() => pInst.exports.panic_overflow(2147483647, 1), WebAssembly.RuntimeError);
     const msg = readPanic(pInst);
     assert.match(msg, /^panic: Overflow at /, `${rName}: Overflow panic header: ${msg}`);
+  }
+  {
+    const pInst = new WebAssembly.Instance(mod, { env: {} });
+    assert.throws(() => pInst.exports.div_i64(-9223372036854775808n, -1n), WebAssembly.RuntimeError);
+    const msg = readPanic(pInst);
+    assert.match(msg, /^panic: Overflow at /, `${rName}: i64 div Overflow panic header: ${msg}`);
   }
   passed++;
 }

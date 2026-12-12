@@ -1393,7 +1393,7 @@ pub fn emit_div_rem_i64_vals(cx: &mut Cx, is_div: bool, signed: bool, sa: u32, s
         cx.local_get(sa);
         cx.i64_const(-0x7fff_ffff_ffff_ffff - 1);
         cx.op(OP_I64_EQ);
-        cx.op(OP_I64_AND);
+        cx.op(OP_I32_AND);
         cx.trap_if_nz(PK_OVERFLOW);
     }
     cx.local_get(sa);
