@@ -45,6 +45,11 @@ if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
   PREBUILT="$ROOT/target/.stage1-selfhost-prebuilt.$$"
   cp "$_s1_bin" "$PREBUILT"
   chmod 0755 "$PREBUILT"
+elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
+  _s1_bin=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PREBUILT="$ROOT/target/.stage1-selfhost-prebuilt.$$"
+  cp "$_s1_bin" "$PREBUILT"
+  chmod 0755 "$PREBUILT"
 else
   if [ "$PROFILE" = release ]; then
     cargo build -q --locked --release -p stave-cli
@@ -79,7 +84,7 @@ for mode in debug release; do
   d="$OUT/$mode"
   if [ -n "$PREBUILT" ]; then
     s1_0="$PREBUILT"
-    echo "stage1-selfhost-gate: [$mode] stage1_0 = STAVE_STAGE1_BIN"
+    echo "stage1-selfhost-gate: [$mode] stage1_0 = ${STAVE_STAGE1_BIN:+STAVE_STAGE1_BIN}${STAVE_STAGE1_BIN:-seed}"
   else
     s1_0="$d/stage1_0"
     echo "stage1-selfhost-gate: [$mode] stage0 -> stage1_0"

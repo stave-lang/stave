@@ -29,6 +29,7 @@
 #     when STAVE_GOLDEN is non-off).
 set -eu
 MODE="${1:-gate}"
+CALLER="$PWD"
 
 # known_of DIR OUT0 EXIT0 OUT1 EXIT1: the known-difference lines of directory DIR, whose reports
 # by stage0 and stage1 are OUT0 and OUT1 with exit statuses EXIT0 and EXIT1: `DIR: <result>` for
@@ -63,13 +64,22 @@ S0="$ROOT/target/$PROFILE/stave"
 export STAVE_STD_DIR="$ROOT"
 
 if [ "$MODE" = gate ] && [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
-  if [ ! -x "$STAVE_STAGE1_BIN" ]; then
+  case "$STAVE_STAGE1_BIN" in /*) S1="$STAVE_STAGE1_BIN" ;; *) S1="$CALLER/$STAVE_STAGE1_BIN" ;; esac
+  if [ ! -x "$S1" ]; then
     echo "stage1-run-test-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
     exit 2
   fi
   rm -rf "$OUT"
   mkdir -p "$OUT/pkg" "$OUT/cmp"
-  S1="$STAVE_STAGE1_BIN"
+elif [ "$MODE" = gate ] && [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
+  rm -rf "$OUT"
+  mkdir -p "$OUT/pkg" "$OUT/cmp"
+  S1="$OUT/stage1"
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+    cat "$OUT/build.log" >&2
+    exit 1
+  }
 else
   if [ "$PROFILE" = release ]; then
     cargo build -q --locked --release -p stave-cli

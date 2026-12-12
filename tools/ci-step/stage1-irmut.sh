@@ -51,6 +51,11 @@ fi
 
 if [ "$STAVE_GOLDEN" != off ] && [ -n "$S1_BIN" ]; then
   BUILDER="$S1"
+elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  mkdir -p "$OUT"
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$OUT/stage1" >"$OUT/build-stage1.log" 2>&1 || { cat "$OUT/build-stage1.log"; exit 1; }
+  BUILDER="$OUT/stage1"
 else
   if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
   BUILDER="$S0"
