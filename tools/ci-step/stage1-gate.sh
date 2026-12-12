@@ -180,14 +180,33 @@
 # itself, and the stage1 package for aarch64-linux (the other arch package). Paths are absolute.
 # Fails on any difference, a missing dump, or a stage1 exit that does not follow its diagnostics.
 #   tools/ci-step/run.sh stage1-gate
+# STAVE_STAGE1_BIN=PATH uses a pre-built stage1 binary instead of building from stage0 (or seed
+# when crates/stave-cli is absent and STAVE_GOLDEN != off).
+# STAVE_GOLDEN=off|write|check|measure:
+#   off (default): compares stage1 outputs/dumps against stage0 and enforces ratchets.
+#   write|check|measure: stage0-free golden mode recording/checking/measuring stage1 outputs under
+#     tests/golden/gate/ (exit.txt, stats.txt, effects.txt, a64-diags.txt, diags/*.txt, dumps.sha).
 # Internal: stage1-gate.sh --one N ROOT [TARGET] compares one root (run in parallel by xargs).
 set -eu
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+export ROOT
+. "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
-S1="$OUT/stage1"
+S1_BIN="${STAVE_STAGE1_BIN:-}"
+if [ -n "$S1_BIN" ]; then
+  case "$S1_BIN" in /*) S1="$S1_BIN" ;; *) S1="$CALLER/$S1_BIN" ;; esac
+  if [ ! -x "$S1" ]; then
+    echo "stage1-gate: STAVE_STAGE1_BIN is not executable: $S1" >&2
+    exit 2
+  fi
+  export STAVE_STAGE1_BIN="$S1"
+else
+  S1="$OUT/stage1"
+fi
 export STAVE_STD_DIR="$ROOT"
 # Codes of the stages stage1 has so far; add a stage's codes with its dump. E0005 is stage1's
 # whole as the bracket depth form (the item cut) and the expression form (the body checker); its
@@ -931,12 +950,73 @@ graph_refused() {
   [ "$2" = 1 ] && [ "$3" = 2 ] || return 1
   [ "$(grep '^stage1: ' "$1/stage1.err" | grep -v '^stage1: dump `stats`: ')" = "$4" ]
 }
+
+# root_key ROOT [TARGET]: deterministic key for ROOT under golden manifests/files.
+root_key() {
+  case "$1" in
+    "$ROOT/tests/conformance/"*) _rk="conformance/${1#"$ROOT/tests/conformance/"}" ;;
+    "$OUT/gen/"*) _rk="gen/${1#"$OUT/gen/"}" ;;
+    "$ROOT/stage1") _rk="stage1" ;;
+    *) _rk="$1" ;;
+  esac
+  if [ -n "${2:-}" ]; then
+    printf '%s@%s\n' "$_rk" "$2"
+  else
+    printf '%s\n' "$_rk"
+  fi
+}
+
+# root_group KEY: top-level group name for splitting gate diagnostics goldens by directory.
+root_group() {
+  case "$1" in
+    conformance/*/*)
+      _rg="${1#conformance/}"
+      printf '%s\n' "${_rg%%/*}"
+      ;;
+    conformance/*) printf '_top\n' ;;
+    gen/*) printf 'gen\n' ;;
+    stage1*) printf 'stage1\n' ;;
+    *) printf 'other\n' ;;
+  esac
+}
+
+# norm_root: replaces literal $ROOT prefixes on stdin with <ROOT>.
+norm_root() {
+  LC_ALL=C awk '
+    BEGIN { r = ENVIRON["ROOT"]; n = length(r) }
+    {
+      if (n > 0) {
+        out = ""
+        s = $0
+        while ((p = index(s, r)) > 0) {
+          out = out substr(s, 1, p - 1) "<ROOT>"
+          s = substr(s, p + n)
+        }
+        print out s
+      } else {
+        print
+      }
+    }'
+}
+
 # Internal: stage1-gate.sh --a64 N ROOT compares the S1_CODES lines of one root on aarch64-linux:
 # SAME (equal), PART (stage1 has some of them), or a DIFF line (one stage0 lacks).
 if [ "${1:-}" = "--a64" ]; then
   d="$OUT/a64/$2"
   mkdir -p "$d"
   root="$3"
+  if [ "$STAVE_GOLDEN" != off ]; then
+    gkey=$(root_key "$root" "aarch64-linux")
+    "$S1" check "$root" --target aarch64-linux --diagnostics json > "$d/1.txt" 2>&1 || true
+    pat="^\{\"kind\":\"diagnostic\",\"code\":\"($S1_CODES)\""
+    { grep -E "$pat" "$d/1.txt" || true; } | norm_root | LC_ALL=C sort > "$d/golden.a64.body"
+    {
+      echo "=== $gkey"
+      cat "$d/golden.a64.body"
+    } > "$d/golden.a64"
+    echo "SAME $root"
+    exit 0
+  fi
   "$S0" check "$root" --target aarch64-linux --diagnostics json > "$d/0.txt" 2>&1 || true
   "$S1" check "$root" --target aarch64-linux --diagnostics json > "$d/1.txt" 2>&1 || true
   pat="^\{\"kind\":\"diagnostic\",\"code\":\"($S1_CODES)\""
@@ -973,6 +1053,57 @@ if [ "${1:-}" = "--one" ]; then
   # the root relative to tests/conformance
   rel="${root#"$ROOT/tests/conformance/"}"
   : > "$d/lir.reasons"
+  if [ "$STAVE_GOLDEN" != off ]; then
+    rm -f "$d/golden.exit" "$d/golden.diags" "$d/golden.stats" "$d/golden.eff" "$d/golden.dumps.sha" "$d/golden.group"
+    if [ "$#" -gt 0 ] && [ "$1" = "--target" ]; then
+      gkey=$(root_key "$root" "$2")
+    else
+      gkey=$(root_key "$root" "")
+    fi
+    root_group "$gkey" > "$d/golden.group"
+    "$S1" check "$root" "$@" --dump=$dumps --dump-dir "$d/1" >"$d/stage1.err" 2>&1 || s1=$?
+    if [ "$s1" -gt 2 ]; then
+      echo "FAIL stage1 exit $s1: $root $* ($(head -c 200 "$d/stage1.err"))"
+      exit 0
+    fi
+    printf '%s %s\n' "$gkey" "$s1" > "$d/golden.exit"
+    : > "$d/golden.diags"
+    if [ -s "$d/1/diags.txt" ]; then
+      {
+        echo "=== $gkey"
+        norm_root < "$d/1/diags.txt"
+      } > "$d/golden.diags"
+    fi
+    : > "$d/golden.stats"
+    if [ -f "$d/1/stats.txt" ]; then
+      {
+        echo "=== $gkey"
+        awk '{ $2 = "X"; print }' "$d/1/stats.txt"
+      } > "$d/golden.stats"
+    fi
+    : > "$d/golden.eff"
+    if [ "$deftgt" = 1 ] && [ "$rel" != "$root" ]; then
+      fx1=0
+      "$S1" effects "$root" >"$d/eff.o1" 2>"$d/eff.e1" || fx1=$?
+      {
+        echo "=== $gkey exit $fx1"
+        norm_root < "$d/eff.o1"
+        if [ -s "$d/eff.e1" ]; then
+          echo "-- stderr --"
+          norm_root < "$d/eff.e1"
+        fi
+      } > "$d/golden.eff"
+    fi
+    golden_manifest_init "$d/golden.dumps.sha"
+    for kind in tokens items ast strings names sigs kinds types mir flow borrow lir; do
+      if [ -f "$d/1/${kind}.txt" ]; then
+        golden_manifest_add "$d/golden.dumps.sha" "${gkey}:${kind}" "$d/1/${kind}.txt"
+      fi
+    done
+    [ "${STAVE_GATE_KEEP:-}" = 1 ] || rm -f "$d/eff.o1" "$d/eff.e1" "$d/1/mir.txt" "$d/1/flow.txt" "$d/1/borrow.txt" "$d/1/lir.txt"
+    echo "SAME $gkey"
+    exit 0
+  fi
   "$S0" build "$root" "$@" -o "$d/exe" --dump=$dumps --dump-dir "$d/0" >"$d/stage0.err" 2>&1 || s0=$?
   # On NO_MAIN roots (`E0108` without `0/lir.txt`), run `stage1 build` without `,lir` so
   # `E0108` matches stage0 before `effects`/`ranks` (e.g. `CHECK-ONLY` roots omitting `main`)
@@ -1141,9 +1272,16 @@ if [ "${1:-}" = "--one" ]; then
   exit 0
 fi
 
-if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
 mkdir -p "$OUT"
-"$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+if [ -n "$S1_BIN" ]; then
+  :
+elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+else
+  if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
+  "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+fi
 
 GEN="$OUT/gen"
 gen() {
@@ -1208,6 +1346,61 @@ end=$(date +%s)
 awk -v c="$CONF" 'NF == 2 && (index($2, c "/simd/") == 1 || index($2, c "/dispatch/") == 1)' "$LIST" > "$OUT/a64-roots.txt"
 xargs -P "$(nproc)" -L 1 sh "$0" --a64 < "$OUT/a64-roots.txt" > "$OUT/a64.txt"
 a64end=$(date +%s)
+if [ "$STAVE_GOLDEN" != off ]; then
+  gfail=0
+  if grep -v '^SAME' "$OUT/result.txt"; then gfail=1; fi
+  if grep -v '^SAME' "$OUT/a64.txt"; then gfail=1; fi
+  if [ "$gfail" != 0 ]; then
+    echo "stage1-gate: FAILED ($STAVE_GOLDEN mode)" >&2
+    exit 1
+  fi
+  golden_measure_setup "$OUT/golden-measure.log"
+  GDIR="$OUT/golden"
+  rm -rf "$GDIR"
+  mkdir -p "$GDIR/diags"
+  : > "$GDIR/exit.txt"
+  : > "$GDIR/stats.txt"
+  : > "$GDIR/effects.txt"
+  : > "$GDIR/a64-diags.txt"
+  golden_manifest_init "$GDIR/dumps.sha.raw"
+  while read -r n _; do
+    d="$OUT/w/$n"
+    [ -f "$d/golden.exit" ] && cat "$d/golden.exit" >> "$GDIR/exit.txt"
+    [ -f "$d/golden.stats" ] && cat "$d/golden.stats" >> "$GDIR/stats.txt"
+    [ -f "$d/golden.eff" ] && cat "$d/golden.eff" >> "$GDIR/effects.txt"
+    [ -f "$d/golden.dumps.sha" ] && cat "$d/golden.dumps.sha" >> "$GDIR/dumps.sha.raw"
+    grp=$(cat "$d/golden.group")
+    if [ ! -f "$GDIR/diags/${grp}.txt" ]; then
+      printf '# diags %s\n' "$grp" > "$GDIR/diags/${grp}.txt"
+    fi
+    [ -s "$d/golden.diags" ] && cat "$d/golden.diags" >> "$GDIR/diags/${grp}.txt"
+  done < "$LIST"
+  while read -r n _; do
+    d="$OUT/a64/$n"
+    [ -f "$d/golden.a64" ] && cat "$d/golden.a64" >> "$GDIR/a64-diags.txt"
+  done < "$OUT/a64-roots.txt"
+
+  golden_text gate exit.txt "$GDIR/exit.txt" || gfail=1
+  golden_text gate stats.txt "$GDIR/stats.txt" || gfail=1
+  golden_text gate effects.txt "$GDIR/effects.txt" || gfail=1
+  golden_text gate a64-diags.txt "$GDIR/a64-diags.txt" || gfail=1
+  for gf in $(LC_ALL=C ls "$GDIR/diags"/*.txt 2>/dev/null || true); do
+    golden_text gate "diags/$(basename "$gf")" "$gf" || gfail=1
+  done
+  golden_manifest_finish gate dumps.sha "$GDIR/dumps.sha.raw" || gfail=1
+
+  runs=$(wc -l < "$LIST")
+  a64runs=$(wc -l < "$OUT/a64-roots.txt")
+  if [ "$STAVE_GOLDEN" = measure ]; then
+    golden_measure_summary "$OUT/golden-measure.log" gate
+  fi
+  if [ "$gfail" != 0 ]; then
+    echo "stage1-gate: FAILED ($STAVE_GOLDEN mode)" >&2
+    exit 1
+  fi
+  echo "stage1-gate: golden $STAVE_GOLDEN ok ($runs roots, $a64runs a64 roots, $((a64end - start)) s)"
+  exit 0
+fi
 a64same=$(grep -c '^SAME' "$OUT/a64.txt" || true)
 a64runs=$(wc -l < "$OUT/a64-roots.txt")
 runs=$(wc -l < "$LIST")
