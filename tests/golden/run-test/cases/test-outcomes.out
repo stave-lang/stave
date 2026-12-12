@@ -1,0 +1,50 @@
+ok        outcomes
+conformance: 0 negative, 1 positive; 1 passed, 0 failed, 0 malformed, 0 not run, 0 not run (stage not implemented)
+FAILED    test main.many_lines (exit 101)
+    stdout: out 10
+    stdout: out 11
+    stdout: out 12
+    stdout: out 13
+    stdout: out 14
+    stdout: out 15
+    stdout: out 16
+    stdout: out 17
+    stdout: out 18
+    stdout: out 19
+    stdout: out 20
+    stdout: out 21
+    stdout: out 22
+    stdout: out 23
+    stdout: out 24
+    stdout: out 25
+    stdout: out 26
+    stdout: out 27
+    stdout: out 28
+    stdout: out 29
+    panic: Assert at src/main.stv:38:11 in main.many_lines (thread 0)
+    after thirty lines
+ok        test main.inputs_pass: 290 inputs run, 0 skipped
+FAILED    test main.inputs_fail (exit 101) at input 24 (25 of 244 started)
+    panic: Assert at src/main.stv:52:11 in main.inputs_fail (thread 0)
+    x below 500
+    input 24: x = 511u32
+    replay: stave test outcomes --filter main.inputs_fail --exact --input 24 --target x86_64-linux-v2 --timeout 2
+FAILED    test main.traps_bounds (exit 101)
+    panic: Bounds at src/main.stv:9:63 in main.at (thread 0)
+TIMEOUT   test main.spins after 2 s
+    stdout: before the loop
+FAILED    test main.traps_overflow (exit 101)
+    panic: Overflow at src/main.stv:11:40 in main.grow (thread 0)
+ok        test main.passes
+ok        test main.inputs_skipped: 1 input run, 350 skipped
+    note: `requires` skipped 350 of 351 inputs; only comparisons of a parameter, its int fields, or `p.len()` with a constant narrow the inputs
+FAILED    test main.asserts (exit 101)
+    stdout: line one
+    to stderr
+    panic: Assert at src/main.stv:21:11 in main.asserts (thread 0)
+    arithmetic
+FAILED    test main.bad_utf8_stdout (exit 101)
+    stdout: hi�
+    panic: Assert at src/main.stv:62:11 in main.bad_utf8_stdout (thread 0)
+    not UTF-8
+test fns: 3 passed, 7 failed, 0 not run

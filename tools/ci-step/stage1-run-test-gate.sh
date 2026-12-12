@@ -23,8 +23,8 @@
 #                                             (the known-difference lines of one directory's two
 #                                             reports, as mode `corpus` makes them)
 # Env (mode `gate` only; `known-of` and `corpus` ignore these):
-#   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
-#     record/check/measure stage1's outputs under tests/golden/run-test/ without running stage0.
+#   STAVE_GOLDEN=off|write|check|measure  check (default) compares against tests/golden/run-test/;
+#     off compares against stage0.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
 #     when STAVE_GOLDEN is non-off).
 set -eu
@@ -57,6 +57,7 @@ fi
 
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
 . "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-run-test-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"

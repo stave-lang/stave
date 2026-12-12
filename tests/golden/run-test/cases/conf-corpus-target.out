@@ -1,0 +1,65 @@
+FAILED    build_fail.stv [x86_64-linux-v3]
+    compiler exit 1, expected 0
+    unexpected: error E0201 at build_fail.stv:4
+ok        check_a64.stv [aarch64-linux]
+FAILED    check_only.stv [x86_64-linux-v3]
+    missing: warning E1205 at check_only.stv:2
+FAILED    lib_root [x86_64-linux-v3]
+    compiler: the program has no `fn main` in its root module: nothing to build
+    compiler exit 2, expected 0
+ok        links/real.stv [x86_64-linux-v3]
+MALFORMED malformed_forms.stv
+    malformed_forms.stv:5: malformed annotation: EXIT takes a decimal exit status 0..=255, found `256`
+    malformed_forms.stv:6: malformed annotation: STDERR-CONTAINS takes one "quoted" string (escapes \\ \" \n \t), found `"bad \q"`
+    malformed_forms.stv:7: malformed annotation: STDOUT path `/abs/path` must be relative to the test file's directory
+    malformed_forms.stv:8: malformed annotation: NOLOC takes ERROR or WARNING, found `E0201`
+    malformed_forms.stv:9: malformed annotation: `^` applies only to located annotations, not PARSE-ONLY
+    malformed_forms.stv:10: malformed annotation: INTERP-REPORT takes one report class (`use-after-free`), found `Bad`
+    malformed_forms.stv:11: malformed annotation: ARGS takes at least one flag
+    malformed_forms.stv:12: malformed annotation: unknown annotation `error`
+    malformed_forms.stv:13: malformed annotation: an annotation is `//~ KEYWORD ...` (one space after `~` or `^`)
+    malformed_forms.stv:2: CHECK-ONLY given twice
+    malformed_forms.stv:4: TARGET x86_64-linux-v2 given twice
+    malformed_forms.stv:15: E9999 is not in the diagnostic registry
+MALFORMED malformed_mix.stv
+    a negative test (ERROR annotations) cannot have run expectations
+    CHECK-ONLY cannot be combined with run expectations
+    PARSE-ONLY cannot be combined with run expectations
+    INTERP-REPORT needs a positive run test
+    PARSE-ONLY and CHECK-ONLY cannot be combined
+MALFORMED malformed_pkg
+    both expected.stdout and a STDOUT annotation
+    expected.exit: one decimal exit status 0..=255, found `two`
+MALFORMED malformed_registry.stv
+    malformed_registry.stv:2: E9999 is not in the diagnostic registry
+MALFORMED malformed_unknown.stv
+    malformed_unknown.stv:4: malformed annotation: unknown annotation `EROR`
+ok        neg_basic.stv [x86_64-linux-v3]
+FAILED    neg_located.stv [x86_64-linux-v3]
+    missing: error E0201 at neg_located.stv:6
+    missing: error E1302 (no location)
+    missing: warning E1205 (no location)
+    missing: warning E1206 at neg_located.stv:9
+ok        parse_only.stv [x86_64-linux-v3]
+MALFORMED pkg_bad_directive
+    src/other.stv:1: EXIT is allowed only in the root module (src/main.stv or src/lib.stv)
+ok        pkg_manifest [x86_64-linux-v3]
+ok        pkg_nested [x86_64-linux-v3]
+FAILED    pkg_run [x86_64-linux-v3]
+    missing: warning E1205 at src/util.stv:1
+ok        pos_plain.stv [x86_64-linux-v3]
+ok        run_all.stv [x86_64-linux-v2]
+ok        run_all.stv [x86_64-linux-v3]
+FAILED    run_directives.stv [x86_64-linux-v3]
+    missing: warning E1206 at run_directives.stv:11
+FAILED    run_fail.stv [x86_64-linux-v3]
+    exit status 2, expected 0
+    stdout differs from run_fail.stdout (6 bytes expected, 5 bytes got, first difference at byte 3)
+    stderr does not contain "never \"said\"\t"
+FAILED    run_golden.stv [x86_64-linux-v3]
+    compiler exit 1, expected 0
+    unexpected: error E1402 at run_golden.stv:6
+FAILED    run_spin.stv [x86_64-linux-v3]
+    timed out: killed after 2 s
+ok        run_target.stv [x86_64-linux-v3]
+conformance: 5 negative, 13 positive; 10 passed, 9 failed, 6 malformed, 0 not run, 0 not run (stage not implemented)
