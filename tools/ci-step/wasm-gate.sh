@@ -344,6 +344,50 @@ pub extern "C" fn rem_i64(a: i64, b: i64) -> i64 {
     return a % b;
 }
 
+fn pick_idx(i: usize, n: usize) -> usize
+    requires(i < n)
+    ensures(result < n)
+{
+    return i;
+}
+
+fn sum_bounded(xs: &[u32], n: usize) -> u32
+    requires(n <= xs.len())
+    ensures(result <= 100000)
+{
+    let mut s: u32 = 0;
+    let mut i: usize = 0;
+    while i < n {
+        s = s +% xs[i];
+        i = i + 1;
+    }
+    return s & 0xffff;
+}
+
+pub extern "C" fn contract_elided(idx: u32) -> u32 {
+    let arr: [u32; 4] = [10, 20, 30, 40];
+    let s = &arr[0..4];
+    let k = (idx as usize) & 3;
+    let p = pick_idx(k, s.len());
+    return s[p] +% sum_bounded(s, k + 1);
+}
+
+pub extern "C" fn contract_requires_trap(idx: u32) -> u32 {
+    return pick_idx(idx as usize, 4) as% u32;
+}
+
+pub extern "C" fn contract_export_requires(x: u32) -> u32
+    requires(x < 10)
+{
+    return x +% 1;
+}
+
+pub extern "C" fn contract_ensures_trap(x: u32) -> u32
+    ensures(result < 10)
+{
+    return x;
+}
+
 pub extern "C" fn simd_exercise(seed: u32) -> u32 {
     let u8a = u8x16.splat((seed & 0xff) as% u8);
     let u8b = u8x16.splat(30u8);
@@ -503,6 +547,53 @@ for (const progName of ['prog-dbg.wasm', 'prog-simd128.wasm', 'prog-rel.wasm', '
   passed++;
 }
 
+// Verify static contract discharge and unchecked entry retargeting in reactor.ir.
+{
+  const ir = fs.readFileSync(`${dir}/reactor.ir`, 'utf8');
+  const fns = new Map();
+  const re = /^fn @(\d+)(\.u)? (\S+)\(/gm;
+  let m;
+  while ((m = re.exec(ir)) !== null) {
+    const start = m.index;
+    const end = ir.indexOf('\n}', start);
+    assert.ok(end > start, `unterminated IR fn ${m[3]}`);
+    const key = m[2] ? `${m[3]}.u` : m[3];
+    fns.set(key, { id: m[1] + (m[2] || ''), body: ir.slice(start, end + 2) });
+  }
+  const hasCall = (body, id) =>
+    new RegExp(`\\bcall \\S+ @${id.replace('.', '\\.')}(?:\\s|$)`).test(body);
+
+  const reqFail = fns.get('runtime.panic.requires_failed');
+  const ensFail = fns.get('runtime.panic.ensures_failed');
+  assert.ok(reqFail, 'reactor.ir: missing runtime.panic.requires_failed');
+  assert.ok(ensFail, 'reactor.ir: missing runtime.panic.ensures_failed');
+
+  const pick = fns.get('lib.pick_idx');
+  const pickU = fns.get('lib.pick_idx.u');
+  assert.ok(pick, 'reactor.ir: missing checked lib.pick_idx');
+  assert.ok(pickU, 'reactor.ir: missing unchecked clone lib.pick_idx.u');
+  assert.equal(hasCall(pickU.body, reqFail.id), false, 'pick_idx.u kept requires_failed');
+  assert.equal(hasCall(pickU.body, ensFail.id), false, 'pick_idx.u kept ensures_failed');
+
+  const sumU = fns.get('lib.sum_bounded.u');
+  assert.ok(sumU, 'reactor.ir: missing unchecked clone lib.sum_bounded.u');
+  assert.equal(/\bcheck\.bounds\b/.test(sumU.body), false, 'sum_bounded.u kept check.bounds');
+  assert.equal(hasCall(sumU.body, reqFail.id), false, 'sum_bounded.u kept requires_failed');
+  assert.equal(hasCall(sumU.body, ensFail.id), false, 'sum_bounded.u kept ensures_failed');
+
+  const elided = fns.get('lib.contract_elided');
+  assert.ok(elided, 'reactor.ir: missing lib.contract_elided');
+  assert.equal(hasCall(elided.body, pickU.id), true, `contract_elided did not call @${pickU.id}`);
+  assert.equal(hasCall(elided.body, sumU.id), true, `contract_elided did not call @${sumU.id}`);
+  assert.equal(/\bcheck\.bounds\b/.test(elided.body), false, 'contract_elided kept check.bounds');
+  assert.equal(hasCall(elided.body, reqFail.id), false, 'contract_elided kept requires_failed');
+  assert.equal(hasCall(elided.body, ensFail.id), false, 'contract_elided kept ensures_failed');
+
+  const reqTrap = fns.get('lib.contract_requires_trap');
+  assert.ok(reqTrap, 'reactor.ir: missing lib.contract_requires_trap');
+  assert.equal(hasCall(reqTrap.body, pick.id), true, `contract_requires_trap did not call checked @${pick.id}`);
+}
+
 for (const rName of [
   'reactor-dbg.wasm',
   'reactor-rel.wasm',
@@ -533,6 +624,12 @@ for (const rName of [
   assert.equal(ex.add_u32(0xffffffff, 2) >>> 0, 1, `${rName}: add_u32 wrap`);
   assert.equal(ex.div_i64(-42n, 5n), -8n, `${rName}: div_i64(-42, 5)`);
   assert.equal(ex.rem_i64(-42n, 5n), -2n, `${rName}: rem_i64(-42, 5)`);
+  assert.equal(ex.contract_elided(0), 20, `${rName}: contract_elided(0)`);
+  assert.equal(ex.contract_elided(3), 140, `${rName}: contract_elided(3)`);
+  assert.equal(ex.contract_elided(7), 140, `${rName}: contract_elided(7)`);
+  assert.equal(ex.contract_requires_trap(2), 2, `${rName}: contract_requires_trap(2)`);
+  assert.equal(ex.contract_export_requires(3), 4, `${rName}: contract_export_requires(3)`);
+  assert.equal(ex.contract_ensures_trap(5), 5, `${rName}: contract_ensures_trap(5)`);
   assert.ok(Math.abs(ex.mix_f32(1.5, 0.25) - 4.0) < 1e-6, `${rName}: mix_f32`);
   const simdRes = ex.simd_exercise(100) >>> 0;
   assert.ok(simdRes !== 0, `${rName}: simd_exercise returned ${simdRes}`);
@@ -608,6 +705,27 @@ for (const rName of [
     assert.throws(() => pInst.exports.div_i64(-9223372036854775808n, -1n), WebAssembly.RuntimeError);
     const msg = readPanic(pInst);
     assert.match(msg, /^panic: Overflow at /, `${rName}: i64 div Overflow panic header: ${msg}`);
+  }
+  {
+    const pInst = new WebAssembly.Instance(mod, { env: {} });
+    assert.throws(() => pInst.exports.contract_requires_trap(4), WebAssembly.RuntimeError);
+    const msg = readPanic(pInst);
+    assert.match(msg, /^panic: Contract at /, `${rName}: Contract requires_trap header: ${msg}`);
+    assert.match(msg, /i < n/, `${rName}: Contract requires_trap clause: ${msg}`);
+  }
+  {
+    const pInst = new WebAssembly.Instance(mod, { env: {} });
+    assert.throws(() => pInst.exports.contract_export_requires(10), WebAssembly.RuntimeError);
+    const msg = readPanic(pInst);
+    assert.match(msg, /^panic: Contract at /, `${rName}: Contract export_requires header: ${msg}`);
+    assert.match(msg, /x < 10/, `${rName}: Contract export_requires clause: ${msg}`);
+  }
+  {
+    const pInst = new WebAssembly.Instance(mod, { env: {} });
+    assert.throws(() => pInst.exports.contract_ensures_trap(10), WebAssembly.RuntimeError);
+    const msg = readPanic(pInst);
+    assert.match(msg, /^panic: Contract at /, `${rName}: Contract ensures_trap header: ${msg}`);
+    assert.match(msg, /result < 10/, `${rName}: Contract ensures_trap clause: ${msg}`);
   }
   passed++;
 }
