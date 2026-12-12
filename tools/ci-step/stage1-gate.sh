@@ -182,8 +182,8 @@
 #   tools/ci-step/run.sh stage1-gate
 # STAVE_STAGE1_BIN=PATH uses a pre-built stage1 binary instead of building from stage0 (or seed
 # when crates/stave-cli is absent and STAVE_GOLDEN != off).
-# STAVE_GOLDEN=off|write|check|measure:
-#   off (default): compares stage1 outputs/dumps against stage0 and enforces ratchets.
+# STAVE_GOLDEN=off|write|check|measure (default: check):
+#   off: compares stage1 outputs/dumps against stage0 and enforces ratchets.
 #   write|check|measure: stage0-free golden mode recording/checking/measuring stage1 outputs under
 #     tests/golden/gate/ (exit.txt, stats.txt, effects.txt, a64-diags.txt, diags/*.txt, dumps.sha).
 # Internal: stage1-gate.sh --one N ROOT [TARGET] compares one root (run in parallel by xargs).
@@ -192,6 +192,7 @@ CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 export ROOT
+STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
 . "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
@@ -1273,14 +1274,16 @@ if [ "${1:-}" = "--one" ]; then
 fi
 
 mkdir -p "$OUT"
-if [ -n "$S1_BIN" ]; then
+if [ "$STAVE_GOLDEN" != off ] && [ -n "$S1_BIN" ]; then
   :
 elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
   PATH="/bin:/usr/bin" "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 else
   if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-  "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  if [ -z "$S1_BIN" ]; then
+    "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  fi
 fi
 
 GEN="$OUT/gen"

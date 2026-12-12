@@ -17,14 +17,16 @@
 #
 #   tools/ci-step/run.sh stage1-selfhost-gate
 # Env:
-#   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
-#     record/check/measure stage1's outputs under tests/golden/selfhost/ without running stage0.
+#   STAVE_GOLDEN=off|write|check|measure  check (default) checks stage1 outputs against
+#     tests/golden/selfhost/ without running stage0; off compares against stage0; write|measure
+#     record/measure stage1's outputs under tests/golden/selfhost/ without running stage0.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary used as stage1_0 (skips stage0
 #     build when STAVE_GOLDEN is non-off).
 set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
 . "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-selfhost-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
