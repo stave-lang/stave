@@ -1,44 +1,117 @@
 // `betool stack FILE USES`: loads IR text FILE (lines, structure, verification) and the INPUT
 // part USES (what code generation reports per fn), computes the stack bound, and prints the
-// OUTPUT part, `be.stack.dump`, on stdout. A text the loader refuses, one without a stack section
-// or a `main` line, a `release` text below level `opt` (the bound reads the optimizer's output),
-// or a USES that is not one line per fn of FILE prints why on stderr and exits 1; an unreadable
-// file or a bad command line exits 2.
+// OUTPUT part, `be.stack.dump`, on stdout.
+// `betool stack --self FILE`: runs x86-64 code generation on canonicalized FILE to obtain `USES`,
+// then computes and prints `be.stack.dump` without stage0.
+// A text the loader refuses, one without a stack section or a `main` line, a `release` text below
+// level `opt` (the bound reads the optimizer's output), or a USES that is not one line per fn of
+// FILE prints why on stderr and exits 1; an unreadable file, another arch, or a bad command line
+// exits 2; an unsupported reference exits 3 in `--self` mode.
 import be.stack;
+import cmd_objin;
+import ir.bytes;
+import ir.canon;
+import ir.features;
 import ir.load;
 import ir.model;
+import obj.image;
+import prims.ragged;
 import std.io;
+import std.mem;
 import std.string;
 import std.vec;
+import x64.cg;
+import x64.module;
 
 fn refuse(file: &string.String, why: &str) -> i32 {
     io.eprint(f"betool: {file}: {why}\n");
     return 1;
 }
 
+fn err_line(kind: &str, msg: &[u8], code: i32) -> i32 {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "betool: stack: ");
+    bytes.push_str(&mut b, kind);
+    b.extend_from_slice(msg);
+    b.push(10);
+    let _ = io.write_all(2, b.as_slice());
+    return code;
+}
+
+fn run_self(file: &string.String) -> i32 {
+    let mut src = vec.Vec::<u8>.new();
+    if !cmd_objin.read_input(file, &mut src) { return 2; }
+    let mut ld = load.load(src.as_slice());
+    if !ld.ok() {
+        let msg = ld.errs.render(file.as_bytes());
+        let _ = io.write_all(2, msg.as_slice());
+        return 1;
+    }
+    canon.canon(&mut ld.m);
+    let m = &ld.m;
+    if !m.has_stack { return refuse(file, "no stack section"); }
+    if m.main == model.NONE { return refuse(file, "no `main` line"); }
+    if m.mode == model.MODE_RELEASE && m.level != model.LEVEL_OPT { return refuse(file, "a `release` text below level `opt`"); }
+    if m.target > 2 { return err_line("not built: ", mem.str_bytes("a target of another arch"), 2); }
+    let g = stack.graph(m);
+    let release = m.mode == model.MODE_RELEASE;
+    let opts = if release then image.Options.release(image.M_X86_64) else image.Options.debug(image.M_X86_64);
+    let mut img = image.Image.new(image.M_X86_64, opts);
+    let mut emitted = module.Emitted.{
+        func_syms: vec.Vec::<u32>.new(),
+        pc_table: cg.NONE,
+        pc_row_sym: vec.Vec::<u32>.new(),
+        pc_row_site: vec.Vec::<u32>.new(),
+        stack: vec.Vec::<cg.StackUse>.new(),
+        stack_table: cg.NONE,
+        reserve_table: cg.NONE,
+        reserve_count: 0,
+        pending: vec.Vec::<u32>.new(),
+        pending_entry: ragged.Ragged::<u8>.new(),
+    };
+    match module.emit(m, release, features.baseline(m.target), g.slots.as_slice(), &mut img) {
+        Result.Ok(x) => { emitted = x; }
+        Result.Err(f) => {
+            if f.kind == cg.FK_NOT_BUILT { return err_line("not built: ", f.msg.as_slice(), 2); }
+            if f.kind == cg.FK_UNSUPPORTED { return err_line("codegen unsupported: ", f.msg.as_slice(), 3); }
+            return err_line("codegen failed: ", f.msg.as_slice(), 1);
+        }
+    }
+    if emitted.pending.len() > 0 {
+        return err_line("not built: ", emitted.pending_entry.row(0), 2);
+    }
+    let nf = m.fns();
+    let mut frame = vec.Vec::<u32>.with_capacity(nf);
+    let mut traps = vec.Vec::<bool>.with_capacity(nf);
+    let mut sym = vec.Vec::<bool>.with_capacity(nf);
+    let ss = emitted.stack.as_slice();
+    let fs = emitted.func_syms.as_slice();
+    for f in 0..nf {
+        frame.push(ss[f].frame);
+        traps.push(ss[f].traps);
+        sym.push(fs[f] != cg.NONE);
+    }
+    let r = stack.compute(&g, m, frame.as_slice(), traps.as_slice(), m.main);
+    let mut out = vec.Vec::<u8>.new();
+    stack.dump(&g, m, &r, sym.as_slice(), &mut out);
+    let _ = io.write_all(1, out.as_slice());
+    return 0;
+}
+
 pub fn run(args: &[string.String]) -> i32 {
     if args.len() != 4 {
-        io.eprint("betool: usage: betool stack FILE USES\n");
+        io.eprint("betool: usage: betool stack FILE USES | betool stack --self FILE\n");
         return 2;
+    }
+    if args[2].as_bytes().eq(mem.str_bytes("--self")) {
+        return run_self(&args[3]);
     }
     let file = &args[2];
     let ufile = &args[3];
     let mut src = vec.Vec::<u8>.new();
-    match io.read_file(file.as_str()) {
-        Result.Ok(b) => { src = b; }
-        Result.Err(e) => {
-            io.eprint(f"betool: cannot read {file}: {e}\n");
-            return 2;
-        }
-    }
+    if !cmd_objin.read_input(file, &mut src) { return 2; }
     let mut usrc = vec.Vec::<u8>.new();
-    match io.read_file(ufile.as_str()) {
-        Result.Ok(b) => { usrc = b; }
-        Result.Err(e) => {
-            io.eprint(f"betool: cannot read {ufile}: {e}\n");
-            return 2;
-        }
-    }
+    if !cmd_objin.read_input(ufile, &mut usrc) { return 2; }
     let ld = load.load(src.as_slice());
     if !ld.ok() {
         let msg = ld.errs.render(file.as_bytes());
