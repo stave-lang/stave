@@ -1,6 +1,7 @@
 #!/bin/sh
 # End-to-end WebAssembly (`wasm32`, `wasm32+simd128`) gate:
-#   - builds `stage1` and `betool` (using `STAVE_GATE_PROFILE`, default `debug`)
+#   - builds `stage1` and `betool` (using `STAVE_GATE_PROFILE`, default `debug`), or uses
+#     `STAVE_STAGE1_BIN=PATH` / the pinned seed when `crates/stave-cli` is absent
 #   - compiles and executes standalone `.wasm` binaries in Node.js with zero host imports `{ env: {} }`:
 #     1) `fn main()` program mode (debug + `--release`), plus `stage1 check`, `ir emit`, `ir build`,
 #        and `betool wasm`
@@ -12,6 +13,7 @@
 #        `stave_last_panic_ptr` / `stave_last_panic_len`.
 #   tools/ci-step/run.sh wasm-gate
 set -eu
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 OUT="$ROOT/target/wasm-gate"
@@ -36,20 +38,42 @@ export STAVE_STD_DIR="$ROOT"
 rm -rf "$OUT"
 mkdir -p "$OUT/prog/src" "$OUT/reactor/src"
 
-if [ "$PROFILE" = release ]; then
-  cargo build -q --locked --release -p stave-cli
+if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  case "$STAVE_STAGE1_BIN" in /*) S1="$STAVE_STAGE1_BIN" ;; *) S1="$CALLER/$STAVE_STAGE1_BIN" ;; esac
+  if [ ! -x "$S1" ]; then
+    echo "wasm-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
+    exit 2
+  fi
+  timeout 1800 "$S1" build "$ROOT/stage1/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
+    cat "$OUT/build-betool.log" >&2
+    exit 1
+  }
+elif [ ! -d "$ROOT/crates/stave-cli" ]; then
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" > "$OUT/build-stage1.log" 2>&1 || {
+    cat "$OUT/build-stage1.log" >&2
+    exit 1
+  }
+  timeout 1800 "$S1" build "$ROOT/stage1/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
+    cat "$OUT/build-betool.log" >&2
+    exit 1
+  }
 else
-  cargo build -q --locked -p stave-cli
-fi
+  if [ "$PROFILE" = release ]; then
+    cargo build -q --locked --release -p stave-cli
+  else
+    cargo build -q --locked -p stave-cli
+  fi
 
-timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" > "$OUT/build-stage1.log" 2>&1 || {
-  cat "$OUT/build-stage1.log" >&2
-  exit 1
-}
-timeout 1800 "$S0" build "$ROOT/stage1/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
-  cat "$OUT/build-betool.log" >&2
-  exit 1
-}
+  timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" > "$OUT/build-stage1.log" 2>&1 || {
+    cat "$OUT/build-stage1.log" >&2
+    exit 1
+  }
+  timeout 1800 "$S0" build "$ROOT/stage1/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
+    cat "$OUT/build-betool.log" >&2
+    exit 1
+  }
+fi
 
 # 1. Program mode package (`fn main()`).
 cat > "$OUT/prog/stave.toml" <<'EOF'

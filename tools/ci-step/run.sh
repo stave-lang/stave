@@ -11,7 +11,12 @@ if [ "$(uname -s)" != Linux ]; then
   echo "run.sh: refusing to run on $(uname -s): steps run on Linux" >&2
   exit 2
 fi
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
+if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  case "$STAVE_STAGE1_BIN" in /*) ;; *) STAVE_STAGE1_BIN="$CALLER/$STAVE_STAGE1_BIN" ;; esac
+  export STAVE_STAGE1_BIN
+fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
@@ -26,9 +31,29 @@ rand_part() {
   cases=$(($1 * scale)); shift
   PROPTEST_CASES="$cases" cargo test --locked "$@" || rc=1
 }
+# Run a stave CLI command via STAVE_STAGE1_BIN, a seed-built stage1 when crates/ is absent, or stage0.
+run_stave() {
+  if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+    if [ ! -x "$STAVE_STAGE1_BIN" ]; then
+      echo "run.sh: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
+      exit 2
+    fi
+    STAVE_STD_DIR="$PWD" "$STAVE_STAGE1_BIN" "$@"
+  elif [ ! -d "$PWD/crates/stave-cli" ]; then
+    _s1="$PWD/target/stage1-run/stage1"
+    if [ ! -x "$_s1" ]; then
+      mkdir -p "$PWD/target/stage1-run"
+      _seed=$(sh "$PWD/tools/ci-step/seed.sh" fetch) || exit 1
+      PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/stage1" -o "$_s1" || exit 1
+    fi
+    STAVE_STD_DIR="$PWD" "$_s1" "$@"
+  else
+    cargo run -q --locked -p stave-cli -- "$@"
+  fi
+}
 case "$step" in
   fmt)     cargo fmt --all --check ;;
-  stave-fmt) cargo run -q --locked -p stave-cli -- fmt --check std runtime runtime-wasm stage1/src stage1/prims stage1/ir stage1/opt stage1/obj stage1/be stage1/x64 stage1/ptx stage1/wasm stage1/a64 stage1/betool stage1/irmut stage1/gpu_front stage1/gpu_sema stage1/gpu_opt stage1/daemon ;;
+  stave-fmt) run_stave fmt --check std runtime runtime-wasm stage1/src stage1/prims stage1/ir stage1/opt stage1/obj stage1/be stage1/x64 stage1/ptx stage1/wasm stage1/a64 stage1/betool stage1/irmut stage1/gpu_front stage1/gpu_sema stage1/gpu_opt stage1/daemon ;;
   clippy)  cargo clippy --locked --workspace --all-targets -- -D warnings ;;
   build)   cargo build --locked --workspace "$@" ;;
   test)    fixed_seed; cargo test --locked --workspace "$@" ;;
@@ -124,7 +149,7 @@ case "$step" in
   # `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
   seed) sh tools/ci-step/seed.sh "$@" ;;
   # The unit tests of the stage1 library packages and of stage1 itself.
-  stage1-test) cargo run -q --locked -p stave-cli -- test stage1/prims/seq && cargo run -q --locked -p stave-cli -- test stage1/prims/gpu && cargo run -q --locked -p stave-cli -- test stage1/ir && cargo run -q --locked -p stave-cli -- test stage1/opt && cargo run -q --locked -p stave-cli -- test stage1/obj && cargo run -q --locked -p stave-cli -- test stage1/be && cargo run -q --locked -p stave-cli -- test stage1/x64 && cargo run -q --locked -p stave-cli -- test stage1/ptx && cargo run -q --locked -p stave-cli -- test stage1/wasm && cargo run -q --locked -p stave-cli -- test stage1/a64 && cargo run -q --locked -p stave-cli -- test stage1/betool && cargo run -q --locked -p stave-cli -- test stage1/irmut && cargo run -q --locked -p stave-cli -- test stage1/gpu_front && cargo run -q --locked -p stave-cli -- test stage1/gpu_sema && cargo run -q --locked -p stave-cli -- test stage1/gpu_opt && cargo run -q --locked -p stave-cli -- test stage1/daemon && cargo run -q --locked -p stave-cli -- test stage1 ;;
+  stage1-test) run_stave test stage1/prims/seq && run_stave test stage1/prims/gpu && run_stave test stage1/ir && run_stave test stage1/opt && run_stave test stage1/obj && run_stave test stage1/be && run_stave test stage1/x64 && run_stave test stage1/ptx && run_stave test stage1/wasm && run_stave test stage1/a64 && run_stave test stage1/betool && run_stave test stage1/irmut && run_stave test stage1/gpu_front && run_stave test stage1/gpu_sema && run_stave test stage1/gpu_opt && run_stave test stage1/daemon && run_stave test stage1 ;;
   # LANG.md is at most 18000 tokens, ceil(bytes / 4) (no build).
   lang-budget) sh tools/ci-step/lang-budget.sh LANG.md 18000 ;;
   # No new class of fns with the same code in the shipped trees (stage1 with ir, prims, std, runtime
@@ -134,9 +159,9 @@ case "$step" in
   dup-gate)
            for dup_pkg in stage1:dup-baseline.txt stage1/betool:dup-baseline-be.txt; do
              if [ -n "${STAVE_BLESS:-}" ]; then
-               cargo run -q --locked -p stave-cli -- dup "${dup_pkg%%:*}" --all --target x86_64-linux --write-baseline "tools/ci-step/${dup_pkg#*:}"
+               run_stave dup "${dup_pkg%%:*}" --all --target x86_64-linux --write-baseline "tools/ci-step/${dup_pkg#*:}"
              else
-               cargo run -q --locked -p stave-cli -- dup "${dup_pkg%%:*}" --all --target x86_64-linux --baseline "tools/ci-step/${dup_pkg#*:}"
+               run_stave dup "${dup_pkg%%:*}" --all --target x86_64-linux --baseline "tools/ci-step/${dup_pkg#*:}"
              fi
            done ;;
   # `check` in parts that need nothing from each other, so each can run on its own machine:

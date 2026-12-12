@@ -39,6 +39,7 @@
 #     when STAVE_GOLDEN is non-off; builds $BETOOL and supplies $STAGE1).
 # Internal: stage1-be-gate.sh --one N ROOT makes the texts of one root (run in parallel by xargs).
 set -eu
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 . "$ROOT/tools/ci-step/golden-lib.sh"
@@ -47,11 +48,12 @@ PROFILE="${STAVE_GATE_PROFILE:-debug}"
 S0="$ROOT/target/$PROFILE/stave"
 STAGE1="$OUT/stage1"
 if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
-  if [ ! -x "$STAVE_STAGE1_BIN" ]; then
+  case "$STAVE_STAGE1_BIN" in /*) STAGE1="$STAVE_STAGE1_BIN" ;; *) STAGE1="$CALLER/$STAVE_STAGE1_BIN" ;; esac
+  if [ ! -x "$STAGE1" ]; then
     echo "stage1-be-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
     exit 2
   fi
-  STAGE1="$STAVE_STAGE1_BIN"
+  export STAVE_STAGE1_BIN="$STAGE1"
 fi
 BETOOL="$OUT/betool"
 TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
@@ -99,7 +101,14 @@ for u in $run_units; do
 done
 
 mkdir -p "$OUT"
+be_stage1_built=0
 if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  "$STAGE1" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  be_stage1_built=1
+elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
+  seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$STAGE1" >"$OUT/stage1-build.log" 2>&1 || { cat "$OUT/stage1-build.log"; exit 1; }
+  be_stage1_built=1
   "$STAGE1" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 else
   if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
@@ -109,7 +118,6 @@ fi
 fail=0
 # be_stage1: builds `stage1` with stage0 as $STAGE1, once per run (units `irbuild` and `stack`, and
 # corpus generation when STAVE_BE_CORPUS_SRC=stage1).
-be_stage1_built=0
 be_stage1() {
   if [ "$be_stage1_built" = 1 ]; then return 0; fi
   if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
