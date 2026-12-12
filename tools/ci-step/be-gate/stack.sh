@@ -44,6 +44,7 @@
 # in them, texts refused by both, and the shapes the compared dumps hold), above the ceiling of
 # texts not built, when stage0's dump did not build, run, or write a file for a text, and on each
 # difference.
+if [ -z "${STAVE_GOLDEN:-}" ] || ! command -v golden_manifest_init >/dev/null 2>&1; then . "$ROOT/tools/ci-step/golden-lib.sh"; fi
 stk_min_compared=2112
 stk_min_fns=323070
 stk_min_refused=4
@@ -53,6 +54,7 @@ stk_min_shapes="84 162 230 230 82 80"
 stk_dir="$OUT/stack"
 stk_w="$stk_dir/w"
 mkdir -p "$stk_dir"
+if [ "$STAVE_GOLDEN" = off ]; then
 stk_c0=$(date +%s)
 if [ "${STAVE_STACK_CORPUS:-}" = keep ] && [ -d "$stk_w" ] && [ -f "$stk_dir/result.txt" ]; then
   echo "stage1-be-gate: stack: corpus of an earlier run kept"
@@ -444,4 +446,199 @@ if [ "$emt_unl_roots" != "$emt_unlowered" ]; then
   echo "stage1-be-gate: stack: emit: $emt_unl_roots programs stage1 does not lower, not the $emt_unlowered expected (emt_unlowered)"
   grep '^UNLOWERED ' "$stk_dir/emit.txt" | head -n 30
   fail=1
+fi
+else
+# Golden mode: stage1 generates the emit/opt stack corpus, `betool stack --self` computes the
+# bound from x86-64 codegen without stage0, and both stack dumps and sampled `ir emit` texts
+# are frozen into tests/golden/be/stack.sha.
+be_stage1
+stk_c0=$(date +%s)
+if [ "${STAVE_STACK_CORPUS:-}" = keep ] && [ -d "$stk_w" ] && [ -f "$stk_dir/result.txt" ] && [ -f "$stk_dir/jobs.txt" ]; then
+  echo "stage1-be-gate: stack: corpus of an earlier run kept"
+else
+  rm -rf "$stk_w"
+  mkdir -p "$stk_w"
+  corpus_roots "$stk_dir" | awk -v ts="$TARGETS" '{ n = split(ts, t, " "); for (i = 1; i <= n; i++) {
+    print NR, t[i], "debug", $0; print NR, t[i], "release", $0 } }' > "$stk_dir/jobs.txt"
+  xargs -P "$(nproc)" -L 1 sh -c '
+    s1="$0"; d="$1/$2/$3-$4"; root="$5"
+    mkdir -p "$d"
+    s=0
+    if [ "$4" = debug ]; then
+      timeout 300 "$s1" ir emit "$root" --target "$3" -o "$d/ir.txt" > /dev/null 2> "$d/emit.err" || s=$?
+      echo "$s" > "$d/emit.exit"
+      [ "$s" = 0 ] || rm -f "$d/ir.txt"
+    else
+      timeout 300 "$s1" ir emit "$root" --release --target "$3" -o "$d/emit.txt" > /dev/null 2> "$d/emit.err" || s=$?
+      echo "$s" > "$d/emit.exit"
+      if [ "$s" = 0 ]; then
+        timeout 300 "$s1" ir opt "$d/emit.txt" > "$d/opt.txt" 2> "$d/opt.err" || s=$?
+        [ "$s" = 0 ] || { rm -f "$d/opt.txt"; echo "OPT $3 $4 $root: ir opt exit $s ($(head -c 300 "$d/opt.err" | tr "\n" " "))"; }
+      else
+        rm -f "$d/emit.txt"
+      fi
+    fi
+    case "$s" in
+      0 | 1 | 2) ;;
+      *) echo "ICE $3 $4 $root: stage1 exit $s ($(tail -n 3 "$d/emit.err" | tr "\n" " " | head -c 300))" ;;
+    esac' "$STAGE1" "$stk_w" < "$stk_dir/jobs.txt" > "$stk_dir/result.txt"
+fi
+stk_c1=$(date +%s)
+stk_bad=$(grep -c '^ICE\|^OPT' "$stk_dir/result.txt" || true)
+echo "stage1-be-gate: stack: corpus from $(wc -l < "$stk_dir/jobs.txt" 2>/dev/null || echo '?') jobs, $((stk_c1 - stk_c0)) s; $stk_bad stage1 runs failed"
+if [ "$stk_bad" != 0 ]; then
+  grep '^ICE\|^OPT' "$stk_dir/result.txt" | head -n 20
+  fail=1
+fi
+mkdir -p "$stk_w/fixed-nomain/x86_64-linux-debug" "$stk_w/fixed-nomain/x86_64-linux-release" \
+  "$stk_w/fixed-nostack/x86_64-linux-debug" "$stk_w/fixed-nostack/x86_64-linux-release"
+printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" debug checked' 'node 0' 'nodes @0 0' 'fn @0 app.f() {' 'b0():' '  ret' '}' \
+  > "$stk_w/fixed-nomain/x86_64-linux-debug/ir.txt"
+printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" release opt' 'node 0' 'nodes @0 0' 'fn @0 app.f() {' 'b0():' '  ret' '}' \
+  > "$stk_w/fixed-nomain/x86_64-linux-release/opt.txt"
+printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" debug checked' 'main @0' 'fn @0 main.main() {' 'b0():' '  ret' '}' \
+  > "$stk_w/fixed-nostack/x86_64-linux-debug/ir.txt"
+printf '%s\n' 'stave.ir 4 "x86_64-linux-v2" release opt' 'main @0' 'fn @0 main.main() {' 'b0():' '  ret' '}' \
+  > "$stk_w/fixed-nostack/x86_64-linux-release/opt.txt"
+
+stk_keys="$stk_dir/keys.txt"
+# Build key table: FILE TARGET MODE STACK_KEY EMIT_KEY JOB_NO
+awk -v root="$ROOT/" -v w="$stk_w" '
+  {
+    n = $1; t = $2; m = $3;
+    r = $4; if (index(r, root) == 1) r = substr(r, length(root) + 1);
+    lvl = (m == "debug") ? "ir" : "opt";
+    printf "%s/%s/%s-%s/%s.txt %s %s %s/%s/%s/%s %s/%s/%s/emit %s\n", w, n, t, m, lvl, t, m, t, m, r, lvl, t, m, r, n
+  }' "$stk_dir/jobs.txt" > "$stk_dir/all_keys.txt"
+for stk_syn in fixed-nomain fixed-nostack; do
+  printf '%s/x86_64-linux-debug/ir.txt x86_64-linux debug x86_64-linux/debug/%s/ir - 0\n' "$stk_w/$stk_syn" "$stk_syn"
+  printf '%s/x86_64-linux-release/opt.txt x86_64-linux release x86_64-linux/release/%s/opt - 0\n' "$stk_w/$stk_syn" "$stk_syn"
+done >> "$stk_dir/all_keys.txt"
+: > "$stk_keys"
+: > "$stk_dir/texts.txt"
+while read -r stk_f stk_t stk_m stk_key stk_ekey stk_nr; do
+  [ -s "$stk_f" ] || continue
+  rm -f "${stk_f%.txt}.stack1" "${stk_f%.txt}.stack1.exit" "${stk_f%.txt}.stack1.err"
+  printf '%s\n' "$stk_f" >> "$stk_dir/texts.txt"
+  printf '%s %s %s %s %s %s\n' "$stk_f" "$stk_t" "$stk_m" "$stk_key" "$stk_ekey" "$stk_nr" >> "$stk_keys"
+done < "$stk_dir/all_keys.txt"
+
+stk_s2=$(date +%s)
+xargs -P "$(nproc)" -n 1 sh -c '
+  b="${1%.txt}"
+  s=0
+  timeout 300 "$0" stack --self "$1" > "$b.stack1" 2> "$b.stack1.err" || s=$?
+  echo "$s" > "$b.stack1.exit"' "$BETOOL" < "$stk_dir/texts.txt"
+stk_s3=$(date +%s)
+
+stk_manifest="$stk_dir/manifest.tmp"
+golden_manifest_init "$stk_manifest"
+stk_all=0
+stk_ref=0
+stk_cg=0
+stk_arch=0
+emt_release_every=4
+emt_n=0
+: > "$stk_dir/compared.txt"
+while read -r stk_f stk_t stk_m stk_key stk_ekey stk_nr; do
+  stk_d=$(dirname "$stk_f")
+  stk_b="${stk_f%.txt}"
+  stk_x=$(cat "$stk_b.stack1.exit" 2>/dev/null || echo none)
+  if [ "$stk_nr" != 0 ] && [ "$stk_ekey" != "-" ]; then
+    if [ "$stk_m" = debug ]; then
+      emt_n=$((emt_n + 1))
+      golden_manifest_add "$stk_manifest" "$stk_ekey" "$stk_d/ir.txt" || fail=1
+    elif [ $((stk_nr % emt_release_every)) = 0 ] && [ -s "$stk_d/emit.txt" ]; then
+      emt_n=$((emt_n + 1))
+      golden_manifest_add "$stk_manifest" "$stk_ekey" "$stk_d/emit.txt" || fail=1
+    fi
+  fi
+  case "$stk_key" in
+    */fixed-nomain/* | */fixed-nostack/*)
+      case "$stk_key" in
+        */fixed-nomain/*) stk_why='no `main` line' ;;
+        *) stk_why='no stack section' ;;
+      esac
+      if [ "$stk_x" = 1 ] && grep -qF "$stk_why" "$stk_b.stack1.err"; then
+        stk_ref=$((stk_ref + 1))
+      else
+        echo "stage1-be-gate: stack: $stk_key exit $stk_x: $(head -c 200 "$stk_b.stack1.err" | tr '\n' ' ')"
+        fail=1
+      fi
+      continue
+      ;;
+  esac
+  case "$stk_x" in
+    0)
+      stk_all=$((stk_all + 1))
+      printf '%s\n' "$stk_b.stack1" >> "$stk_dir/compared.txt"
+      golden_manifest_add "$stk_manifest" "$stk_key.stack" "$stk_b.stack1" || fail=1
+      ;;
+    1)
+      if grep -qE 'no `main` line|no stack section' "$stk_b.stack1.err"; then
+        stk_ref=$((stk_ref + 1))
+      else
+        echo "stage1-be-gate: stack: betool refused $stk_f: $(head -c 200 "$stk_b.stack1.err" | tr '\n' ' ')"
+        fail=1
+      fi
+      ;;
+    2)
+      case "$stk_t" in
+        x86_64*)
+          echo "stage1-be-gate: stack: betool exit 2 on $stk_f: $(head -c 300 "$stk_b.stack1.err" | tr '\n' ' ')"
+          fail=1
+          ;;
+        *)
+          stk_arch=$((stk_arch + 1))
+          ;;
+      esac
+      ;;
+    3)
+      if grep -q 'without a body' "$stk_b.stack1.err"; then
+        stk_cg=$((stk_cg + 1))
+      else
+        echo "stage1-be-gate: stack: betool exit 3 on $stk_f: $(head -c 300 "$stk_b.stack1.err" | tr '\n' ' ')"
+        fail=1
+      fi
+      ;;
+    *)
+      echo "stage1-be-gate: stack: betool exit $stk_x on $stk_f: $(head -c 300 "$stk_b.stack1.err" | tr '\n' ' ')"
+      fail=1
+      ;;
+  esac
+done < "$stk_keys"
+xargs cat < "$stk_dir/compared.txt" > "$stk_dir/all.txt" 2>/dev/null || true
+stk_fns=$(awk '$1 == "fns" { s += $2 } END { print s + 0 }' "$stk_dir/all.txt")
+stk_shapes=$(awk '$1 == "members" && $2 > 0 { mem++ } $1 == "slot" { slot++ } $1 == "thread" { th++ }
+  $1 == "main" && $2 ~ /^!/ { unb++ } $1 == "main" && $3 != "-" { acy++ } $1 == "row" { row++ }
+  END { print mem + 0, slot + 0, th + 0, row + 0, unb + 0, acy + 0 }' "$stk_dir/all.txt")
+stk_cov=$(echo "$stk_shapes" | awk '{ printf "%d with members, %d slots, %d threads, %d table rows, %d mains unbounded (%d with an acyclic bound)",
+  $1, $2, $3, $4, $5, $6 }')
+stk_g_floors="42 80 115 115 40 40"
+stk_short=$(echo "$stk_shapes $stk_g_floors" | awk '{ for (i = 1; i <= 6; i++) if ($i < $(i + 6)) printf " %s %d < %d", i, $i, $(i + 6) }')
+golden_manifest_finish be stack.sha "$stk_manifest" || fail=1
+stk_s4=$(date +%s)
+echo "stage1-be-gate: stack: $stk_all bound, $stk_ref refused, $stk_cg unbuilt, $stk_arch other-arch, $emt_n emit texts"
+echo "stage1-be-gate: stack: $stk_fns fns; $stk_cov"
+echo "stage1-be-gate: stack: time: corpus $((stk_c1 - stk_c0)) s, betool $((stk_s3 - stk_s2)) s, manifest $((stk_s4 - stk_s3)) s"
+if [ "$stk_all" -lt 1050 ]; then
+  echo "stage1-be-gate: stack: $stk_all texts, fewer than the floor 1050"
+  fail=1
+fi
+if [ "$stk_fns" -lt 160000 ]; then
+  echo "stage1-be-gate: stack: $stk_fns fns, fewer than the floor 160000"
+  fail=1
+fi
+if [ "$stk_ref" -lt 4 ]; then
+  echo "stage1-be-gate: stack: $stk_ref refused texts, fewer than the floor 4"
+  fail=1
+fi
+if [ "$stk_cg" -gt 30 ]; then
+  echo "stage1-be-gate: stack: $stk_cg unbuilt texts, more than the ceiling 30"
+  fail=1
+fi
+if [ -n "$stk_short" ]; then
+  echo "stage1-be-gate: stack: shapes below their floors (field: count < floor):$stk_short"
+  fail=1
+fi
 fi
