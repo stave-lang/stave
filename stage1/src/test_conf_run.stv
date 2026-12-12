@@ -269,6 +269,7 @@ test fn report_lines_and_counts_are_stage0_s() {
     debug.assert(conf_run.counts_of(mem.str_bytes("conformance: 1 negative")).is_none(), "a short line is no report");
     debug.assert(text.eq_str(conf_run.debug_text(mem.str_bytes("a\"b\\\n\t\x01")).as_bytes(), "\"a\\\"b\\\\\\n\\t\\u{1}\""), "Rust's {:?}");
     debug.assert(text.eq_str(conf_run.debug_text(mem.str_bytes("a\u{200b}b\u{e9}\u{1}\u{a0}\u{301}\u{7f}\u{9f}\u{feff}\u{e000}\u{4e2d}")).as_bytes(), "\"a\\u{200b}b\u{e9}\\u{1}\\u{a0}\\u{301}\\u{7f}\\u{9f}\\u{feff}\\u{e000}\u{4e2d}\""), "Rust's {:?} of non-ASCII: format, space, mark, control, private use escaped; letters kept");
+    debug.assert(text.eq_str(conf_run.debug_text(mem.str_bytes("qe\u{301}q\u{378}q\u{1f600}q\u{a0}q\u{2028}q\u{1dc0}q\u{a670}q\u{902}q\u{e0001}q\u{ad}q\u{feff}q\u{8000}q\u{65e5}q\u{40000}")).as_bytes(), "\"qe\\u{301}q\\u{378}q\u{1f600}q\\u{a0}q\\u{2028}q\\u{1dc0}q\\u{a670}q\\u{902}q\\u{e0001}q\\u{ad}q\\u{feff}q\u{8000}q\u{65e5}q\\u{40000}\""), "Rust's {:?} escapes unassigned code points and all grapheme extenders");
 }
 
 fn verdict_of(o: u8) -> conf_run.Verdict {
@@ -285,7 +286,7 @@ test fn gpu_directory_classification_and_env() {
     debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/other.stv")) == conf_run.GPU_NONE, "other file under gpu/");
     debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/run.stv")) == conf_run.GPU_NONE, "gpu/run.stv is not under run/");
     debug.assert(conf_run.gpu_dir_kind(mem.str_bytes("tests/conformance/gpu/run/")) == conf_run.GPU_NONE, "directory itself has no case component");
-    let c = conf_spec.Case.{ path: string.String.from_str("probe.stv"), name: string.String.from_str("gpu/run-nodev/probe.stv"), package: false, utf8: true };
+    let c = conf_spec.Case.{ path: string.String.from_str("probe.stv"), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("gpu/run-nodev/probe.stv"), package: false, utf8: true };
     debug.assert(conf_run.case_gpu_kind(&c) == conf_run.GPU_RUN_NODEV, "falls back to relative case name");
     let ev_nodev = conf_run.extra_env_for(conf_run.GPU_RUN_NODEV);
     debug.assert(lines_are(&ev_nodev, &["CUDA_VISIBLE_DEVICES="]), "run-nodev hides CUDA devices");

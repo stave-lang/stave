@@ -215,6 +215,55 @@ test fn order_relative() {
     before(".", "..", "`.` before `..`");
 }
 
+test fn discover_orders_same_named_packages_by_components() {
+    let base = "/tmp/stave-test-files-d3";
+    let root = "/tmp/stave-test-files-d3/root";
+    let pq_slash = "/tmp/stave-test-files-d3/libs/p/q";
+    let pq_dash = "/tmp/stave-test-files-d3/libs/p-q";
+    let _ = io.create_dir_all("/tmp/stave-test-files-d3/root/src");
+    let _ = io.create_dir_all("/tmp/stave-test-files-d3/libs/p/q/src");
+    let _ = io.create_dir_all("/tmp/stave-test-files-d3/libs/p-q/src");
+    let _ = io.write_file("/tmp/stave-test-files-d3/root/stave.toml", mem.str_bytes("name = \"root\"\nkind = \"bin\"\nversion = \"0.1.0\"\n[dependencies]\nxdash = { path = \"../libs/p-q\" }\nxslash = { path = \"../libs/p/q\" }\n"));
+    let _ = io.write_file("/tmp/stave-test-files-d3/root/src/main.stv", mem.str_bytes("fn main() -> i32 { return 0; }\n"));
+    let _ = io.write_file("/tmp/stave-test-files-d3/libs/p/q/stave.toml", mem.str_bytes("name = \"x\"\nkind = \"lib\"\nversion = \"0.1.0\"\n"));
+    let _ = io.write_file("/tmp/stave-test-files-d3/libs/p/q/src/lib.stv", mem.str_bytes("pub fn q() -> i32 { return 1; }\n"));
+    let _ = io.write_file("/tmp/stave-test-files-d3/libs/p-q/stave.toml", mem.str_bytes("name = \"x\"\nkind = \"lib\"\nversion = \"0.1.0\"\n"));
+    let _ = io.write_file("/tmp/stave-test-files-d3/libs/p-q/src/lib.stv", mem.str_bytes("pub fn p() -> i32 { return 2; }\n"));
+    let std_dir = if files.is_dir("std") then "std" else "../std";
+    let rt_dir = if files.is_dir("runtime") then "runtime" else "../runtime";
+    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux") };
+    let fl = files.discover(root, std_dir, rt_dir, &t);
+    let mut saw_slash = false;
+    let mut saw_dash = false;
+    let mut slash_before_dash = false;
+    for f in 0..fl.abs_path.len() {
+        let abs = fl.abs_path.get_ref(f).as_bytes();
+        if text.ends_with(abs, mem.str_bytes("/libs/p/q/src/lib.stv")) {
+            saw_slash = true;
+            if !saw_dash { slash_before_dash = true; }
+        }
+        if text.ends_with(abs, mem.str_bytes("/libs/p-q/src/lib.stv")) {
+            saw_dash = true;
+        }
+    }
+    let _ = io.remove_file("/tmp/stave-test-files-d3/root/src/main.stv");
+    let _ = io.remove_file("/tmp/stave-test-files-d3/root/stave.toml");
+    let _ = io.remove_file("/tmp/stave-test-files-d3/libs/p/q/src/lib.stv");
+    let _ = io.remove_file("/tmp/stave-test-files-d3/libs/p/q/stave.toml");
+    let _ = io.remove_file("/tmp/stave-test-files-d3/libs/p-q/src/lib.stv");
+    let _ = io.remove_file("/tmp/stave-test-files-d3/libs/p-q/stave.toml");
+    let _ = io.remove_dir("/tmp/stave-test-files-d3/root/src");
+    let _ = io.remove_dir(root);
+    let _ = io.remove_dir("/tmp/stave-test-files-d3/libs/p/q/src");
+    let _ = io.remove_dir(pq_slash);
+    let _ = io.remove_dir("/tmp/stave-test-files-d3/libs/p");
+    let _ = io.remove_dir("/tmp/stave-test-files-d3/libs/p-q/src");
+    let _ = io.remove_dir(pq_dash);
+    let _ = io.remove_dir("/tmp/stave-test-files-d3/libs");
+    let _ = io.remove_dir(base);
+    debug.assert(saw_slash && saw_dash && slash_before_dash, "same-named package p/q ranks before p-q");
+}
+
 // Every pair of keys (and some spellings no key has) in Rust's `Path` order, as std computes it.
 test fn order_equals_rust_path_order() {
     let keys = ["", "/", "/a", "/a/b", "/a/b/c", "/a-b", "/a.b", "/a b", "/a+b", "/a,b", "/a0", "/a~", "/aé", "/aê", "/ab", "/.a", "/..", "/../a", "/..a", "/...", "..", "../a", "../..", "../../a", "../-a", "-a", "+a", " a", ".a", "...", "a", "a/b", "a-b", "a/..", ".", "./a", "/p/q", "/p-q", "/p", "/p/q/r", "/~", "/\u{7f}", "/a/b/", "/a//b", "a/./b", "/a/.", "~", "é"];

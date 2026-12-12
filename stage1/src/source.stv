@@ -44,7 +44,8 @@ pub fn read_all(fl: &files.FileList) -> SourceSet {
     let mut s = SourceSet.{ bytes: vec.Vec::<u8>.new(), file_off: vec.Vec::<u64>.new(), read_err: vec.Vec::<u8>.new() };
     s.file_off.push(0);
     for f in 0..fl.abs_path.len() {
-        match io.read_file(fl.abs_path.get_ref(f).as_str()) {
+        let got = if f < fl.raw_abs.rows() && fl.raw_abs.row(f).len() > 0 then io.read_file_bytes(fl.raw_abs.row(f)) else io.read_file(fl.abs_path.get_ref(f).as_str());
+        match got {
             Result.Ok(b) => {
                 s.bytes.extend_from_slice(b.as_slice());
                 s.read_err.push(READ_OK);
