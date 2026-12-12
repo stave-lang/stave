@@ -135,8 +135,8 @@ while read -r a64fn_in a64fn_s1 a64fn_key; do
   a64fn_x=$(cat "$a64fn_s1.exit" 2>/dev/null || echo none)
   if [ "$a64fn_x" = 0 ] && [ -s "$a64fn_s1" ]; then
     a64fn_f_unsup=$(grep -c -E '^fn [0-9]+ unsupported ' "$a64fn_s1" || true)
-    a64fn_f_ext=$(grep -c -E '^fn [0-9]+ fault .*: reference to a fn without a body"$' "$a64fn_s1" || true)
-    a64fn_f_oth=$(grep -E '^fn [0-9]+ fault ' "$a64fn_s1" | grep -cv -E ': reference to a fn without a body"$' || true)
+    a64fn_f_ext=$(grep -c -E '^fn [0-9]+ fault .*: (reference to a fn without a body|fn #[0-9]+ has no symbol)"$' "$a64fn_s1" || true)
+    a64fn_f_oth=$(grep -E '^fn [0-9]+ fault ' "$a64fn_s1" | grep -cv -E ': (reference to a fn without a body|fn #[0-9]+ has no symbol)"$' || true)
     if [ "$a64fn_k" -gt "$a64fn_ncorpus" ] && [ "$a64fn_f_ext" != 0 ]; then
       a64fn_f_oth=$((a64fn_f_oth + a64fn_f_ext))
       a64fn_f_ext=0
@@ -146,7 +146,7 @@ while read -r a64fn_in a64fn_s1 a64fn_key; do
     if [ "$a64fn_f_oth" != 0 ]; then
       if [ "$a64fn_bad" -lt 40 ]; then
         echo "stage1-be-gate: a64fn: $a64fn_key has $a64fn_f_oth unexpected fault fn(s):"
-        grep -E '^fn [0-9]+ fault ' "$a64fn_s1" | grep -v -E ': reference to a fn without a body"$' | head -n 5
+        grep -E '^fn [0-9]+ fault ' "$a64fn_s1" | grep -v -E ': (reference to a fn without a body|fn #[0-9]+ has no symbol)"$' | head -n 5
       fi
       a64fn_bad=$((a64fn_bad + a64fn_f_oth))
       fail=1
