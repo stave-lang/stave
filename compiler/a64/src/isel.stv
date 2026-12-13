@@ -13,13 +13,14 @@ import ir.arith;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
+import ir.vtypes;
 import obj.image;
 
 const SELECT_UNROLL: i64 = 64;
 
 pub fn is_op(op: u16) -> bool {
     if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM || op == tk.IR_T_KW_NEG { return true; }
-    if is_float_math(op) { return true; }
+    if vtypes.is_float_math(op) { return true; }
     if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return true; }
     if op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT { return true; }
     if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP { return true; }
@@ -35,11 +36,6 @@ pub fn is_op(op: u16) -> bool {
     if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA { return true; }
     if op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA { return true; }
     return false;
-}
-
-fn is_float_math(op: u16) -> bool {
-    if op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC { return true; }
-    return op == tk.IR_T_KW_COPYSIGN || op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX || op == tk.IR_T_KW_MIN_NUM || op == tk.IR_T_KW_MAX_NUM || op == tk.IR_T_KW_FMA;
 }
 
 fn sc_of(g: &cg.Cg, t: u32) -> Result<abi.Sc, cg.Fault> {
@@ -1206,7 +1202,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         cg.ck(g.a.neg(cg.X, rd, ra))?;
         return cast.range_check(g, rd, s, l);
     }
-    if is_float_math(op) {
+    if vtypes.is_float_math(op) {
         let s = sc_of(g, ty)?;
         if !s.is_fp() { return Result.Err(cg.bad("float op on a non-float type")); }
         if s.is_half() { return Result.Err(cg.unsup("f16/bf16 scalar float op")); }

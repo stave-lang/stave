@@ -70,7 +70,7 @@ rm -rf "$OUT/s0" "$OUT/s1"
 "$BUILDER" build "$ROOT/compiler/irmut" -o "$OUT/irmut" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 
 for f in "$ROOT"/tests/conformance/dumps/*/*.txt "$ROOT"/tests/ir/print_golden/*.ir; do
-  [ -f "$f" ] && [ "$(wc -c < "$f")" -le 65536 ] && [ "$(head -c 9 "$f")" = "stave.ir " ] && echo "$f"
+  [ -f "$f" ] && [ "$(wc -c < "$f")" -le 131072 ] && [ "$(head -c 9 "$f")" = "stave.ir " ] && echo "$f"
 done | LC_ALL=C sort > "$OUT/inputs.txt"
 
 if [ "$STAVE_GOLDEN" = off ]; then

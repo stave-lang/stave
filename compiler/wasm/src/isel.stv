@@ -985,7 +985,7 @@ pub fn select(cx: &mut Cx, i: usize) {
         emit_neg(cx, ty, res, ol);
         return;
     }
-    if is_float_math(op) {
+    if vtypes.is_float_math(op) {
         emit_float_math(cx, op, ty, res, ol);
         return;
     }
@@ -1207,11 +1207,6 @@ fn emit_float_bin(cx: &mut Cx, op: u16, is64: bool, res: u32, ol: usize) {
     let wop = if is64 then (if op == tk.IR_T_KW_ADD then OP_F64_ADD else if op == tk.IR_T_KW_SUB then OP_F64_SUB else if op == tk.IR_T_KW_MUL then OP_F64_MUL else OP_F64_DIV) else (if op == tk.IR_T_KW_ADD then OP_F32_ADD else if op == tk.IR_T_KW_SUB then OP_F32_SUB else if op == tk.IR_T_KW_MUL then OP_F32_MUL else OP_F32_DIV);
     cx.op(wop);
     cx.local_set(dst);
-}
-
-fn is_float_math(op: u16) -> bool {
-    if op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC { return true; }
-    return op == tk.IR_T_KW_COPYSIGN || op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX || op == tk.IR_T_KW_MIN_NUM || op == tk.IR_T_KW_MAX_NUM || op == tk.IR_T_KW_FMA;
 }
 
 fn emit_float_math(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {

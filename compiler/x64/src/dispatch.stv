@@ -21,15 +21,10 @@ fn is_wrap_sat(op: u16) -> bool {
     return op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT;
 }
 
-fn is_float_math(op: u16) -> bool {
-    if op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC { return true; }
-    return op == tk.IR_T_KW_COPYSIGN || op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX || op == tk.IR_T_KW_MIN_NUM || op == tk.IR_T_KW_MAX_NUM || op == tk.IR_T_KW_FMA;
-}
-
 // Never traps and has no effect besides its result. `float`: the result is a float; `fixed`: a
 // `get` / `set` that cannot trap.
 fn is_pure(op: u16, float: bool, fixed: bool) -> bool {
-    if is_arith(op) || is_float_math(op) { return float; }
+    if is_arith(op) || vtypes.is_float_math(op) { return float; }
     if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET { return fixed; }
     if is_wrap_sat(op) || vtypes.is_compare(op) || opfam.is_cast(op) { return true; }
     if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
@@ -107,7 +102,7 @@ impl cg.Cg {
             if is_pure(op, float, fixed) { return Result.Ok(()); }
         }
         if is_arith(op) || is_wrap_sat(op) || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR { return self.inst_arith(i, op, a); }
-        if is_float_math(op) { return self.inst_float_math(i, op, a); }
+        if vtypes.is_float_math(op) { return self.inst_float_math(i, op, a); }
         if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
             let rt = self.need_ty(i)?;
             match self.sk(rt) {

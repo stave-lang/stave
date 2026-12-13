@@ -1079,7 +1079,7 @@ fix = { description = "remove the `forget` call and let the view go out of scope
 code = "E0413"
 severity = "error"
 area = "kinds"
-rule = "view or reference in a `const`, `static`, or `static mut` (except static `&str`, embedded `&[u8]`, and aggregates whose only reference/view leaves are those static-data slices); case `drop`: a `const` whose type has drop glue (a `Drop` impl anywhere inside, not behind a pointer): a const is a new copy of its value at each use, so a destructor would run at each use; one value with a destructor is a `static`"
+rule = "view or reference in a `const` or `static` (except static `&str`, embedded `&[u8]`, and aggregates whose only reference/view leaves are those static-data slices), or in a `static mut`; case `drop`: a `const` whose type has drop glue (a `Drop` impl anywhere inside, not behind a pointer): a const is a new copy of its value at each use, so a destructor would run at each use; one value with a destructor is a `static`"
 holes = { name = "name", type = "type" }
 message = "const `{name}` has reference or view type `{type}`"
 labels = [{ at = "primary", text = "borrowed type in a const" }]
@@ -2341,7 +2341,7 @@ fix = { description = "make the file readable (check that it exists and its perm
 code = "E1004"
 severity = "error"
 area = "driver"
-rule = "an `embed_bytes(\"..\")` call cannot embed the file: missing or unreadable file, directory, invalid or escaping path (empty, leading `/`, `\\`, NUL, or `..` past the package root), file over 67,108,864 bytes, or non-literal argument"
+rule = "an `embed_bytes(\"..\")` call cannot embed the file: missing or unreadable file, directory, invalid, symlinked, or escaping path (empty, leading `/`, `\\`, NUL, or `..` past the package root), file over 67,108,864 bytes, or non-literal argument"
 holes = { reason = "text-literal", path = "source", bytes = "int" }
 choices = { reason = ["not found", "permission denied", "is a directory", "read error", "empty path", "absolute path", "contains a backslash", "contains a NUL byte", "escapes package root"] }
 message = "cannot embed `{path}`: {reason}"

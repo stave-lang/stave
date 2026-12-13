@@ -767,15 +767,6 @@ pub fn resolve_embed_path(base_rel_dir: &[u8], rel: &[u8]) -> (u8, vec.Vec<u8>) 
     return (EM_OK, out);
 }
 
-fn map_io_err(e: io.Error) -> u8 {
-    return match e {
-        io.Error.NotFound => EM_NOT_FOUND,
-        io.Error.PermissionDenied => EM_DENIED,
-        io.Error.IsDirectory => EM_IS_DIR,
-        _ => EM_READ_ERR,
-    };
-}
-
 // Validates and reads (with memoization in `emb`) the decoded string argument `rel` of an
 // `embed_bytes` call inside file `f`: returns `(EM_OK, cache_id, len)` or `(EM_*, NONE, bytes)`.
 pub fn embed_load_bytes(emb: &mut EmbedCache, f: usize, rel: &[u8]) -> (u8, u32, u64) {
@@ -791,28 +782,57 @@ pub fn embed_load_bytes(emb: &mut EmbedCache, f: usize, rel: &[u8]) -> (u8, u32,
             return (emb.status.as_slice()[i], i as% u32, emb.size.as_slice()[i]);
         }
     }
-    let os_path = if pkg_rel.len() == 0 then (if pkg_dir.len() > 0 then dup_bytes(pkg_dir) else dup_bytes(std_bytes("."))) else if pkg_dir.len() > 0 then paths.join_bytes(pkg_dir, pkg_rel.as_slice()) else dup_bytes(pkg_rel.as_slice());
+    let pr = pkg_rel.as_slice();
+    let mut end = pr.len();
+    while end > 0 && pr[end - 1] == 47 { end = end - 1; }
+    let has_slash_tail = end < pr.len();
+    let os_path = if pr.len() == 0 then (if pkg_dir.len() > 0 then vec.Vec::<u8>.from_slice(pkg_dir) else vec.Vec::<u8>.from_slice(std_bytes("."))) else if pkg_dir.len() > 0 then paths.join_bytes(pkg_dir, &pr[0..end]) else vec.Vec::<u8>.from_slice(&pr[0..end]);
     let mut st = EM_OK;
     let mut sz: u64 = 0;
     let mut body = vec.Vec::<u8>.new();
-    match io.kind_bytes(os_path.as_slice()) {
-        Result.Err(e) => { st = map_io_err(e); }
-        Result.Ok(k) => {
-            if k.is_dir() {
-                st = EM_IS_DIR;
-            } else if !k.is_file() {
-                st = EM_READ_ERR;
-            } else {
-                match io.read_file_bytes(os_path.as_slice()) {
-                    Result.Err(e) => { st = map_io_err(e); }
-                    Result.Ok(b) => {
-                        sz = b.len() as u64;
-                        if sz > MAX_DATA_BYTES {
-                            st = EM_TOO_LARGE;
-                        } else {
-                            body = b;
-                        }
+    // Reject symlinks on every relative segment inside the package root so links cannot escape it.
+    if end == 0 {
+        match io.kind_bytes(os_path.as_slice()) {
+            Result.Err(e) => { st = source.read_error(e); }
+            Result.Ok(k) => { st = if k.is_dir() then EM_IS_DIR else EM_READ_ERR; }
+        }
+    } else {
+        for i in 1..end + 1 {
+            if i < end && pr[i] != 47 { continue; }
+            let sub = &pr[0..i];
+            let seg_os = if pkg_dir.len() > 0 then paths.join_bytes(pkg_dir, sub) else vec.Vec::<u8>.from_slice(sub);
+            match io.lkind_bytes(seg_os.as_slice()) {
+                Result.Err(e) => {
+                    st = source.read_error(e);
+                    break;
+                }
+                Result.Ok(k) => {
+                    if !k.is_dir() && !k.is_file() {
+                        st = EM_ESCAPE;
+                        break;
                     }
+                    if i < end || has_slash_tail {
+                        if !k.is_dir() {
+                            st = if i == end && has_slash_tail && k.is_file() then EM_NOT_FOUND else EM_READ_ERR;
+                            break;
+                        }
+                    } else if k.is_dir() {
+                        st = EM_IS_DIR;
+                    }
+                }
+            }
+        }
+        if st == EM_OK && has_slash_tail { st = EM_IS_DIR; }
+    }
+    if st == EM_OK {
+        match io.read_file_bytes(os_path.as_slice()) {
+            Result.Err(e) => { st = source.read_error(e); }
+            Result.Ok(b) => {
+                sz = b.len() as u64;
+                if sz > MAX_DATA_BYTES {
+                    st = EM_TOO_LARGE;
+                } else {
+                    body = b;
                 }
             }
         }
@@ -823,12 +843,6 @@ pub fn embed_load_bytes(emb: &mut EmbedCache, f: usize, rel: &[u8]) -> (u8, u32,
     emb.size.push(sz);
     emb.data.push_row(body.as_slice());
     return (st, id, sz);
-}
-
-fn dup_bytes(b: &[u8]) -> vec.Vec<u8> {
-    let mut out = vec.Vec::<u8>.with_capacity(b.len());
-    out.extend_from_slice(b);
-    return out;
 }
 
 // Validates and loads the string literal AST node `arg` of an `embed_bytes` call inside item `it`.
@@ -3337,7 +3351,7 @@ fn adt_variant_idx(cx: &Cx, adt_d: u32, var_d: u32) -> u32 {
     return NONE;
 }
 
-fn use_at(cx: &Cx, it: u32, n: u32, off: u32) -> u32 {
+pub fn use_at(cx: &Cx, it: u32, n: u32, off: u32) -> u32 {
     let (lo, hi) = cx.uses.range(it, n);
     for k in lo..hi {
         if cx.uses.off.as_slice()[k] == off { return k as% u32; }

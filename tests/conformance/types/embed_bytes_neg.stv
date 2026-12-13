@@ -18,6 +18,8 @@ const BAD_VIEW: BadView = BadView.{ p: &VAL, s: "a" }; //~ ERROR E0413
 const BAD_FN_ARR: [fn() -> u32; 1] = [one_fn]; //~ ERROR E0413
 const BAD_CALL_ARR: [&str; 1] = [mk_str()]; //~ ERROR E0413
 const BAD_IF_SLICE: &[u8] = if true then embed_bytes("embed_bytes_neg.stv") else &[1u8]; //~ ERROR E0413
+static mut BAD_SMUT_STR: &str = "a"; //~ ERROR E0413
+//~^ ERROR E0809
 static mut BAD_SMUT_ARR: [&str; 1] = ["a"]; //~ ERROR E0413
 //~^ ERROR E0809
 

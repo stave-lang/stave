@@ -3033,14 +3033,6 @@ fn static_scalar_view(tab: &types.Table, ty: u32) -> bool {
     return is_ref_str(tab, ty) || consteval.is_ref_u8_slice(tab, ty);
 }
 
-fn use_at_off(cx: &consteval.Cx, it: u32, n: u32, off: u32) -> u32 {
-    let (lo, hi) = cx.uses.range(it, n);
-    for k in lo..hi {
-        if cx.uses.off.as_slice()[k] == off { return k as% u32; }
-    }
-    return NONE;
-}
-
 // Whether concrete type `ty` is allowed in a `const` or immutable `static`: every reference or
 // view leaf must be `&str` or `&[u8]` (no `&mut`, no `fn` values, no other `&T`, no generic
 // params, and every ADT inside must already have its variant/field layout built).
@@ -3131,7 +3123,7 @@ fn static_path_target(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &in
     let pa = tree.tok.as_slice()[prim];
     if tk(t, pa) != terminals.T_IDENT { return (NONE, NONE); }
     if cx.uses.unresolved(it, (prim - base) as% u32) { return (NONE, NONE); }
-    let mut path_u = use_at_off(cx, it, (prim - base) as% u32, t.start.as_slice()[pa as usize]);
+    let mut path_u = consteval.use_at(cx, it, (prim - base) as% u32, t.start.as_slice()[pa as usize]);
     let mut cur_d = if path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_DECL then cx.uses.target.as_slice()[path_u as usize] else NONE;
     let mut p = tree.tok_end.as_slice()[prim];
     let end = tree.tok_end.as_slice()[g];
@@ -3147,7 +3139,7 @@ fn static_path_target(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &in
         }
         if tkp == terminals.T_DOT && p + 1 < end && tk(t, p + 1) == terminals.T_IDENT {
             let seg = p + 1;
-            let u = use_at_off(cx, it, (prim - base) as% u32, t.start.as_slice()[seg as usize]);
+            let u = consteval.use_at(cx, it, (prim - base) as% u32, t.start.as_slice()[seg as usize]);
             if u != NONE {
                 if cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { return (NONE, NONE); }
                 path_u = u;
@@ -4286,7 +4278,7 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
     }
     if !force && waits_on_adt(sg, ds, tree, t, done, seen, stamp, it, e as usize, ty) { return false; }
     if is_view_in(&sg.cx, ds, ty, consteval.no_scope()) {
-        let mut ok_v = ds.flags.as_slice()[du] & decls.F_MUT == 0 || is_ref_str(&sg.cx.tab, ty);
+        let mut ok_v = ds.flags.as_slice()[du] & decls.F_MUT == 0;
         if ok_v {
             ok_v = static_view_init(&mut sg.cx, tree, t, nm, cut, ds, bad_view, it, base, e as usize, ty);
         }

@@ -301,6 +301,12 @@ pub fn is_compare(op: u16) -> bool {
     return op == ir_text_terminals.IR_T_KW_EQ || op == ir_text_terminals.IR_T_KW_NE || op == ir_text_terminals.IR_T_KW_LT || op == ir_text_terminals.IR_T_KW_LE || op == ir_text_terminals.IR_T_KW_GT || op == ir_text_terminals.IR_T_KW_GE;
 }
 
+// Whether op `op` is one of the scalar IEEE float math ops.
+pub fn is_float_math(op: u16) -> bool {
+    if op == ir_text_terminals.IR_T_KW_ABS || op == ir_text_terminals.IR_T_KW_SQRT || op == ir_text_terminals.IR_T_KW_FLOOR || op == ir_text_terminals.IR_T_KW_CEIL || op == ir_text_terminals.IR_T_KW_ROUND || op == ir_text_terminals.IR_T_KW_TRUNC { return true; }
+    return op == ir_text_terminals.IR_T_KW_COPYSIGN || op == ir_text_terminals.IR_T_KW_MIN || op == ir_text_terminals.IR_T_KW_MAX || op == ir_text_terminals.IR_T_KW_MIN_NUM || op == ir_text_terminals.IR_T_KW_MAX_NUM || op == ir_text_terminals.IR_T_KW_FMA;
+}
+
 // The significand digits of a float format.
 pub fn digits(f: u32) -> u32 {
     return if f == F16 then 11u32 else if f == BF16 then 8u32 else if f == F32 then 24u32 else 53u32;
