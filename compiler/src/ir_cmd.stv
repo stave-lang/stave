@@ -46,7 +46,7 @@ pub fn run() -> i32 {
     if n > 2 && text.eq_str(a[2].as_bytes(), "opt") { return opt_run(a); }
     if n > 2 && text.eq_str(a[2].as_bytes(), "build") { return ir_build.run(base_pass); }
     if n != 4 {
-        io.eprint("stage1: usage: stage1 ir check|fmt|elide FILE, stage1 ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE, stage1 ir build FILE [-o OUT], stage1 ir emit [ROOT] [--release] [--target T] [-o FILE]\n");
+        io.eprint("stave: usage: stave ir check|fmt|elide FILE, stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE, stave ir build FILE [-o OUT], stave ir emit [ROOT] [--release] [--target T] [-o FILE]\n");
         return 2;
     }
     let verb = a[2].as_bytes();
@@ -54,7 +54,7 @@ pub fn run() -> i32 {
     let elide = text.eq_str(verb, "elide");
     if !fmt && !elide && !text.eq_str(verb, "check") {
         let v = &a[2];
-        io.eprint(f"stage1: unknown ir verb `{v}` (stage1 runs ir check, ir fmt, ir elide, ir opt, ir build, and ir emit)\n");
+        io.eprint(f"stave: unknown ir verb `{v}` (stave runs ir check, ir fmt, ir elide, ir opt, ir build, and ir emit)\n");
         return 2;
     }
     let file = &a[3];
@@ -129,26 +129,26 @@ fn opt_run(a: &[string.String]) -> i32 {
             k = k + 1;
             if !set_limit(&mut lim, a[k].as_bytes()) {
                 let s = &a[k];
-                io.eprint(f"stage1: ir opt: bad --limit `{s}` (NAME=N, NAME one of threshold cap call_saved slot_callee slot_caller rounds, within opt-passes.md K3)\n");
+                io.eprint(f"stave: ir opt: bad --limit `{s}` (NAME=N, NAME one of threshold cap call_saved slot_callee slot_caller rounds, within opt-passes.md K3)\n");
                 return 2;
             }
         } else {
             let s = &a[k];
-            io.eprint(f"stage1: ir opt: unknown or repeated flag `{s}`\n");
+            io.eprint(f"stave: ir opt: unknown or repeated flag `{s}`\n");
             return 2;
         }
         k = k + 1;
     }
     if k + 1 != a.len() || text.starts_with(a[k].as_bytes(), mem.str_bytes("--")) {
-        io.eprint("stage1: usage: stage1 ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE\n");
+        io.eprint("stave: usage: stave ir opt [--passes=base|full] [--dump=inline|--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE\n");
         return 2;
     }
     if dump && phased {
-        io.eprint("stage1: ir opt: --dump and --dump-phase exclude each other\n");
+        io.eprint("stave: ir opt: --dump and --dump-phase exclude each other\n");
         return 2;
     }
     if only_base && (dump || show == SHOW_INLINE || show == SHOW_CLEAN) {
-        io.eprint("stage1: ir opt: --passes=base runs no decision, expansion, or clean-up: --dump=inline and --dump-phase=inline|clean need --passes=full\n");
+        io.eprint("stave: ir opt: --passes=base runs no decision, expansion, or clean-up: --dump=inline and --dump-phase=inline|clean need --passes=full\n");
         return 2;
     }
     if dump { show = SHOW_DUMP; }

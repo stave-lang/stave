@@ -111,7 +111,7 @@ a64_enc_gate() {
     return 0
   fi
   if ! { env "$_a64_genv=$_a64_gold" "$_a64_oenv=$_a64_dir/report.txt" \
-    "${A64_TEST_BIN:-$S0}" test "$ROOT/stage1/a64" --filter "$_a64_filter" --exact >"$_a64_dir/test.log" 2>&1 || true
+    "${A64_TEST_BIN:-$S0}" test "$ROOT/compiler/a64" --filter "$_a64_filter" --exact >"$_a64_dir/test.log" 2>&1 || true
     [ -s "$_a64_dir/report.txt" ]; }; then
     cat "$_a64_dir/test.log"
     echo "stage1-be-gate: $_a64_unit: the stage1 comparison did not run"

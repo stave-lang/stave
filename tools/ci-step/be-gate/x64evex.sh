@@ -15,7 +15,7 @@ if [ "$STAVE_GOLDEN" = off ]; then
     echo "stage1-be-gate: x64evex: stage0 wrote no golden cases"
     fail=1
   elif ! { STAVE_X64EVEX_GOLD="$D/gold.txt" STAVE_X64EVEX_OUT="$D/report.txt" \
-    "$S0" test "$ROOT/stage1/x64" --filter test_enc_evex.golden --exact >"$D/test.log" 2>&1 || true
+    "$S0" test "$ROOT/compiler/x64" --filter test_enc_evex.golden --exact >"$D/test.log" 2>&1 || true
     [ -s "$D/report.txt" ]; }; then
     cat "$D/test.log"
     echo "stage1-be-gate: x64evex: the stage1 comparison did not run"
@@ -40,7 +40,7 @@ if [ "$STAVE_GOLDEN" = off ]; then
 else
   be_stage1
   if ! { env -u STAVE_X64EVEX_GOLD STAVE_X64EVEX_OUT="$D/report.txt" \
-    "$STAGE1" test "$ROOT/stage1/x64" --filter test_enc_evex.golden --exact >"$D/test.log" 2>&1 || true
+    "$STAGE1" test "$ROOT/compiler/x64" --filter test_enc_evex.golden --exact >"$D/test.log" 2>&1 || true
     [ -s "$D/report.txt" ]; }; then
     cat "$D/test.log"
     echo "stage1-be-gate: x64evex: the stage1 comparison did not run"

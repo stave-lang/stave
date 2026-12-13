@@ -156,15 +156,15 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     bad_cli(&["build", "--", "extra"], "`--` is only accepted by `stave run`");
     bad_cli(&["build", "--release=1"], "--release takes no value");
     bad_cli(&["build", "--release", "--release"], "--release given twice");
-    bad_cli(&["check", "-o", "bin"], "`stage1 check` does not take -o");
-    bad_cli(&["build", "--features", "a,b"], "`stage1 build` does not take --features (`stave build` does)");
-    bad_cli(&["check", "--features=a"], "`stage1 check` does not take --features (`stave check` does)");
+    bad_cli(&["check", "-o", "bin"], "`stave check` does not take -o");
+    bad_cli(&["build", "--features", "a,b"], "`stave build` does not take --features");
+    bad_cli(&["check", "--features=a"], "`stave check` does not take --features");
     bad_cli(&["build", "--compiler", "stage1"], "does not take --compiler");
     bad_cli(&["check", "--timings=1"], "--timings takes no value");
     bad_cli(&["build", "--timings", "--timings"], "--timings given twice");
     bad_cli(&["build", "--cache", "d"], "does not take --cache");
     bad_cli(&["check", "--alloc-check"], "does not take --alloc-check");
-    bad_cli(&["build", "--watch"], "`stage1 build` does not take --watch");
+    bad_cli(&["build", "--watch"], "`stave build` does not take --watch");
     bad_cli(&["check", "--watch"], "unknown or unsupported flag `--watch`");
     bad_cli(&["build", "--interp"], "unknown or unsupported flag `--interp`");
     bad_cli(&["check", "--json"], "unknown or unsupported flag `--json`");
@@ -176,7 +176,7 @@ test fn cli_parses_build_check_and_rejects_invalid_args() {
     bad_cli(&["build", "--dump=lir"], "--dump needs --dump-dir");
     bad_cli(&["build", "--dump-dir", "d"], "--dump-dir needs --dump");
     bad_cli(&["build", "--diagnostics=yaml"], "--diagnostics takes human or json");
-    bad_cli(&["build", "--dump=asm", "--dump-dir", "d"], "not implemented in stage1");
+    bad_cli(&["build", "--dump=asm", "--dump-dir", "d"], "dump `asm` is not implemented");
 }
 
 test fn version_flag_is_the_first_argument_and_ignores_the_rest() {
@@ -208,9 +208,9 @@ test fn version_flag_is_the_first_argument_and_ignores_the_rest() {
     }
 
     let v: &str = version.VERSION;
-    let want = f"stave {v} (stage1)\n";
+    let want = f"stave {v}\n";
     let got = build_cmd.version_text();
-    debug.assert(mem.str_bytes(v).len() > 0 && text.eq_str(got.as_bytes(), want.as_str()), "version line is `stave <version> (stage1)`");
+    debug.assert(mem.str_bytes(v).len() > 0 && text.eq_str(got.as_bytes(), want.as_str()), "version line is `stave <version>`");
 }
 
 test fn refuses_non_x86_lib_invalid_default_out_and_extern_c() {
@@ -244,7 +244,7 @@ test fn refuses_non_x86_lib_invalid_default_out_and_extern_c() {
     // stage1 reports no diagnostic for yet.
     let gap_src = "type A = [u8; size_of::<u32, u32>()];\nconst K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n";
     let gap_c = run_pkg("app", false, "", gap_src, false, false, "x86_64-linux", Option.None, build_cmd.D_LIR, false);
-    debug.assert(gap_c.code == fmt_cmd.EXIT_USAGE && gap_c.lir.is_none() && test_kit.has(gap_c.err.as_slice(), "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n"), "check of an undiagnosed body error lowers nothing and refuses");
+    debug.assert(gap_c.code == fmt_cmd.EXIT_USAGE && gap_c.lir.is_none() && test_kit.has(gap_c.err.as_slice(), "stave: `typeck` is not implemented yet for this program: a body error without its diagnostic\n"), "check of an undiagnosed body error lowers nothing and refuses");
     let gap_b = run_pkg("app", false, "", gap_src, true, false, "x86_64-linux", Option.None, 0, false);
     debug.assert(gap_b.code == fmt_cmd.EXIT_USAGE && !gap_b.has_elf && test_kit.has(gap_b.err.as_slice(), "`typeck` is not implemented yet"), "build of an undiagnosed body error refuses with exit 2");
 }
@@ -390,7 +390,7 @@ test fn release_roots_status_precedence_and_dump_errors() {
     eb.clear();
     debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE, "mir S_UNKNOWN exits 2 on build");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "stage1: `mir` is not implemented yet for this program: match\n"), "mir S_UNKNOWN exits 2 on check too");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, false, false, false, false, false, true, "", "match", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "stave: `mir` is not implemented yet for this program: match\n"), "mir S_UNKNOWN exits 2 on check too");
     eb.clear();
     debug.assert(build_cmd.resolve_status(true, false, false, false, false, false, false, false, false, false, false, "", "", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "sigs", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`sigs` is not implemented yet"), "!sigs_ok without error exits 2");
     eb.clear();
@@ -408,7 +408,7 @@ test fn release_roots_status_precedence_and_dump_errors() {
     two.add("lower", mem.str_bytes("a lock-rank path"));
     two.add("inherited", mem.str_bytes("a call"));
     // every command: the reason naming the earliest stage, of `Short` and the refusals after it
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, false, "", "", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `inherited` is not implemented yet for this program: a call\n"), "several reasons: the earliest stage is said, once");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, false, "", "", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stave: `inherited` is not implemented yet for this program: a call\n"), "several reasons: the earliest stage is said, once");
     eb.clear();
     debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, false, "", "", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "inherited") && !test_kit.has(eb.as_slice(), "`lower`"), "runner: `inherited` before `lower`");
     eb.clear();
@@ -420,12 +420,12 @@ test fn release_roots_status_precedence_and_dump_errors() {
     debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, false, false, "", "", false, &tie, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && test_kit.has(eb.as_slice(), "`typeck` is not implemented yet for this program: a call whose callee") && !test_kit.has(eb.as_slice(), "`inherited`"), "a tie of `Short` reasons: the first found");
     eb.clear();
     // `inherited` next to a body MIR building did not judge: borrowck's codes are not final either
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, true, "", "for", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `typeck` is not implemented yet for this program: a call\n"), "runner: `inherited` beside `mir` said as `typeck`");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, true, true, false, false, false, true, "", "for", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stave: `typeck` is not implemented yet for this program: a call\n"), "runner: `inherited` beside `mir` said as `typeck`");
     eb.clear();
     // a body the checker left a type unknown in may hold a type-check code: `typeck`, not `mir`
-    debug.assert(build_cmd.resolve_status(false, true, false, true, false, false, false, false, false, false, true, "", "type", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `typeck` is not implemented yet for this program: type\n"), "runner: a checker gap is refused as `typeck`");
+    debug.assert(build_cmd.resolve_status(false, true, false, true, false, false, false, false, false, false, true, "", "type", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stave: `typeck` is not implemented yet for this program: type\n"), "runner: a checker gap is refused as `typeck`");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, false, true, "", "not-checked", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `typeck` is not implemented yet for this program: not-checked\n"), "build: a body not checked is refused as `typeck`");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, false, false, false, false, false, true, "", "not-checked", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stave: `typeck` is not implemented yet for this program: not-checked\n"), "build: a body not checked is refused as `typeck`");
     eb.clear();
     let mut lower_only = build_cmd.Short.new();
     lower_only.add("lower", mem.str_bytes("a cut graph"));
@@ -438,17 +438,17 @@ test fn release_roots_status_precedence_and_dump_errors() {
     eb.clear();
     // beside a body MIR building did not judge, whose line the command line with errors does not
     // say, `inherited` is said as `typeck`, as the runner says it
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, true, "", "for", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `typeck` is not implemented yet for this program: a call\n"), "the command line with errors: `inherited` beside `mir` said as `typeck`");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, true, "", "for", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stave: `typeck` is not implemented yet for this program: a call\n"), "the command line with errors: `inherited` beside `mir` said as `typeck`");
     eb.clear();
     debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, true, false, "u", "", false, &two, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "typeck"), "the same beside `borrowck`");
     eb.clear();
     // E0108 alone: every gap refuses past it
     debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, false, false, "", "", true, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(fmt_cmd.refused_stage(eb.as_slice()).unwrap().as_bytes(), "typeck"), "E0108 alone: the body's gap refuses");
     eb.clear();
-    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, false, true, "", "for", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `mir` is not implemented yet for this program: for\n"), "E0108 alone: the mir gap refuses");
+    debug.assert(build_cmd.resolve_status(true, false, false, true, false, true, false, false, false, false, true, "", "for", false, &none, lw.S_OK, "lower", &empty_u8, 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stave: `mir` is not implemented yet for this program: for\n"), "E0108 alone: the mir gap refuses");
     eb.clear();
     // a refused report or lowered program is said after worded errors, with exit 2
-    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, false, "", "", false, &none, lw.S_REFUSED, "effects", mem.str_bytes("the call graph is not whole"), 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stage1: `effects` is not implemented yet for this program: the call graph is not whole\n"), "a refused report after errors: exit 2");
+    debug.assert(build_cmd.resolve_status(false, false, false, true, false, true, true, false, false, false, false, "", "", false, &none, lw.S_REFUSED, "effects", mem.str_bytes("the call graph is not whole"), 0, &empty_u8, "", &mut eb) == fmt_cmd.EXIT_USAGE && text.eq_str(eb.as_slice(), "stave: `effects` is not implemented yet for this program: the call graph is not whole\n"), "a refused report after errors: exit 2");
 }
 
 // A cycle through a fn value made by another fn, on an unmarked fn: stage0 reports E1402.
@@ -712,7 +712,7 @@ test fn a_lowered_module_the_verifier_rejects_is_not_lowered_yet() {
     debug.assert(bo.code == fmt_cmd.EXIT_USER && !bo.has_elf && fmt_cmd.refused_stage(bo.err.as_slice()).is_none() && test_kit.has(bo.err.as_slice(), "E0911"), "build: exit 1 on E0911, no ELF");
     // an unworded body error (`typeck`): refused cleanly on both ir emit and build
     let gap = "type A = [u8; size_of::<u32, u32>()];\nconst K: usize = size_of::<A>();\nfn main() -> i32 {\n    return 0;\n}\n";
-    let want = "stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic\n";
+    let want = "stave: `typeck` is not implemented yet for this program: a body error without its diagnostic\n";
     let e = emit_pkg(gap, "", false, false, "x86_64-linux", 0);
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && !e.has_elf && e.elf.len() == 0 && test_kit.has(e.err.as_slice(), want), "ir emit: exit 2, the not-lowered line, no text");
     let b = run_with("app", false, "", "", gap, true, false, false, "x86_64-linux", Option.None, 0, "", false);
@@ -884,7 +884,7 @@ test fn an_undecided_cycle_refuses_check_and_effects() {
     // an unmarked recursion in a program with a user generic type: a graph without an answer,
     // where the cycle stage0 reports gets no diagnostic of its own
     let src = "struct W<T> {\n    v: T,\n}\nfn walk(n: u32) -> u32 {\n    let w = W::<u32>.{ v: n };\n    if n == 0u32 { return 0u32; }\n    return walk(n -% 1u32);\n}\nfn main() {\n    let x = walk(3u32);\n}\n";
-    let line = "stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
+    let line = "stave: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses, never exit 0");
     let e = run_disk(src, true);
@@ -919,7 +919,7 @@ test fn a_short_run_with_errors_is_refused_by_check_and_effects() {
     // a type error beside a recursion reason: each command prints the error, then the reason,
     // and exits 2; beside an instance past stage0's depth: both errors, exit 1 (stage0's)
     let rec_src = "struct W<T> {\n    v: T,\n}\nfn walk(n: u32) -> u32 {\n    let w = W::<u32>.{ v: n };\n    if n == 0u32 { return 0u32; }\n    return walk(n -% 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let x = walk(3u32);\n}\n";
-    let rec_line = "stage1: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
+    let rec_line = "stave: `recursion` is not implemented yet for this program: a call cycle stage0 may reject, without its diagnostic\n";
     let cut_src = "fn f<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return f((x, 1u8), n - 1u32);\n}\nfn oops() {\n    let b: u32 = 1u8;\n}\nfn main() {\n    let r = f(1u8, 3u32);\n}\n";
     for k in 0u32..4u32 {
         let src = if k < 2u32 then rec_src else cut_src;
@@ -930,7 +930,7 @@ test fn a_short_run_with_errors_is_refused_by_check_and_effects() {
             debug.assert(end_of(err, "error[E0201]") <= err.len() && text.ends_with(err, mem.str_bytes(rec_line)), "the error printed, the reason said after it");
         } else {
             debug.assert(r.code == fmt_cmd.EXIT_USER && r.effects.is_none(), "rejected: exit 1, no report");
-            debug.assert(end_of(err, "error[E0201]") <= err.len() && end_of(err, "error[E0902]") <= err.len() && end_of(err, "stage1:") > err.len(), "both errors printed, no reason");
+            debug.assert(end_of(err, "error[E0201]") <= err.len() && end_of(err, "error[E0902]") <= err.len() && end_of(err, "stave:") > err.len(), "both errors printed, no reason");
         }
     }
 }
@@ -957,14 +957,14 @@ test fn the_clause_and_cut_reasons_are_said_once_after_the_errors() {
     // clause's reason, once
     let clause_src = "fn id<T: Copy>(x: T) -> T { return x; }\nfn f(n: u32) -> u32 requires(id(nope) > 0u32) { return n; }\nfn main() {\n    let r = f(1u32);\n}\n";
     let both_src = "fn id<T: Copy>(x: T) -> T { return x; }\nfn f(n: u32) -> u32 requires(id(nope) > 0u32) { return n; }\nfn g<T>(x: T, n: u32) -> u32 {\n    if n == 0u32 { return 0u32; }\n    return g((x, 1u8), n - 1u32);\n}\nfn main() {\n    let r = f(1u32) + g(1u8, 3u32);\n}\n";
-    let clause_line = "stage1: `typeck` is not implemented yet for this program: a contract clause stage0 may reject, without its diagnostic\n";
+    let clause_line = "stave: `typeck` is not implemented yet for this program: a contract clause stage0 may reject, without its diagnostic\n";
     for k in 0u32..4u32 {
         let src = if k < 2u32 then clause_src else both_src;
         let r = run_disk(src, k % 2u32 == 1u32);
         let err = r.err.as_slice();
         debug.assert(r.code == fmt_cmd.EXIT_USAGE && r.effects.is_none(), "refused: exit 2, no report");
         debug.assert(times(err, "error[E0101]") == 1 && text.ends_with(err, mem.str_bytes(clause_line)), "the error printed, the reason said after it");
-        debug.assert(times(err, "stage1: ") == 1, "one reason, once");
+        debug.assert(times(err, "stave: ") == 1, "one reason, once");
     }
 }
 
@@ -1088,7 +1088,7 @@ test fn a_rank_note_at_an_unknown_site_refuses() {
     // two types as written that the instance makes one: the drop's site on the lock-rank path is
     // stage0's numbering
     let src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let g = LO.lock();\n    }\n}\nfn hold<T>(x: T) {\n    let b: Option<(T, u8)> = Option.Some((x, 1u8));\n    let a: Option<(N, u8)> = Option.None;\n}\nfn main() {\n    let h = HI.lock();\n    hold::<N>(N.{ k: 0u32 });\n}\n";
-    let line = "stage1: `lower` is not implemented yet for this program: a lock-rank path through a call or drop whose site is not known\n";
+    let line = "stave: `lower` is not implemented yet for this program: a lock-rank path through a call or drop whose site is not known\n";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses: no E1405 with a note stage0 does not print");
 }
@@ -1098,17 +1098,17 @@ test fn a_left_out_diagnostic_refuses_next_to_printed_ones() {
     // printed E1405 is not all of stage0's
     let ranks_src = "import std.sync;\nstatic LO: sync.Mutex<u32, 1> = sync.Mutex::<u32, 1>.new(0u32);\nstatic HI: sync.Mutex<u32, 2> = sync.Mutex::<u32, 2>.new(0u32);\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let g = LO.lock();\n    }\n}\nfn hold<T>(x: T) {\n    let b: Option<(T, u8)> = Option.Some((x, 1u8));\n    let a: Option<(N, u8)> = Option.None;\n}\nfn direct() {\n    let h = HI.lock();\n    let g = LO.lock();\n}\nfn main() {\n    let h = HI.lock();\n    hold::<N>(N.{ k: 0u32 });\n    direct();\n}\n";
     let c = run_disk(ranks_src, false);
-    debug.assert(c.code == fmt_cmd.EXIT_USAGE && test_kit.has(c.err.as_slice(), "error[E1405]") && test_kit.has(c.err.as_slice(), "stage1: `lower` is not implemented yet for this program: a lock-rank path through a call or drop whose site is not known\n"), "check refuses after the E1405 it words");
+    debug.assert(c.code == fmt_cmd.EXIT_USAGE && test_kit.has(c.err.as_slice(), "error[E1405]") && test_kit.has(c.err.as_slice(), "stave: `lower` is not implemented yet for this program: a lock-rank path through a call or drop whose site is not known\n"), "check refuses after the E1405 it words");
     // the same with a deny path and a direct E1401
     let deny_src = "import std.vec;\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let mut v = vec.Vec::<u32>.new();\n        v.push(self.k);\n    }\n}\nfn hold<T>() {\n    let b: Option<(T, u8)> = Option.None;\n    let a: Option<(N, u8)> = Option.None;\n}\nfn hot() without(alloc) {\n    hold::<N>();\n}\nfn hot2() without(alloc) {\n    let mut v = vec.Vec::<u32>.new();\n    v.push(1u32);\n}\nfn main() {\n    hot();\n    hot2();\n}\n";
     let e = run_disk(deny_src, false);
-    debug.assert(e.code == fmt_cmd.EXIT_USAGE && test_kit.has(e.err.as_slice(), "error[E1401]") && test_kit.has(e.err.as_slice(), "stage1: `lower` is not implemented yet for this program: a deny-clause path through a call or drop whose site is not known\n"), "check refuses after the E1401 it words");
+    debug.assert(e.code == fmt_cmd.EXIT_USAGE && test_kit.has(e.err.as_slice(), "error[E1401]") && test_kit.has(e.err.as_slice(), "stave: `lower` is not implemented yet for this program: a deny-clause path through a call or drop whose site is not known\n"), "check refuses after the E1401 it words");
 }
 
 test fn a_deny_path_through_an_unknown_site_refuses() {
     // two types as written that the instance makes one: the glue's site is stage0's numbering
     let src = "import std.vec;\nstruct N {\n    k: u32,\n}\nimpl Drop for N {\n    fn drop(&mut self) {\n        let mut v = vec.Vec::<u32>.new();\n        v.push(self.k);\n    }\n}\nfn hold<T>() {\n    let b: Option<(T, u8)> = Option.None;\n    let a: Option<(N, u8)> = Option.None;\n}\nfn take() -> u32 without(alloc) {\n    hold::<N>();\n    return 1u32;\n}\nfn main() {\n    let r = take();\n}\n";
-    let line = "stage1: `lower` is not implemented yet for this program: a deny-clause path through a call or drop whose site is not known\n";
+    let line = "stave: `lower` is not implemented yet for this program: a deny-clause path through a call or drop whose site is not known\n";
     let c = run_disk(src, false);
     debug.assert(c.code == fmt_cmd.EXIT_USAGE && text.eq_str(c.err.as_slice(), line), "check refuses: no E1401 with notes stage0 does not print");
 }
@@ -1120,7 +1120,7 @@ test fn a_call_no_impl_answers_is_reported() {
     let c = run_disk(src, false);
     let ce = c.err.as_slice();
     debug.assert(c.code == fmt_cmd.EXIT_USER && test_kit.has(ce, "error[E0901]: `T` does not implement `Has`") && test_kit.has(ce, "error[E0901]: `A` does not implement `Has`"), "check reports both calls");
-    debug.assert(!test_kit.has(ce, "stage1: "), "no refusal");
+    debug.assert(!test_kit.has(ce, "stave: "), "no refusal");
     let e = run_disk(src, true);
     debug.assert(e.code == fmt_cmd.EXIT_USER && e.effects.is_none(), "effects reports them: no report");
 }
@@ -1151,7 +1151,7 @@ test fn a_refused_report_follows_the_errors() {
     let e = run_disk(src, true);
     let b = e.err.as_slice();
     let at_err = end_of(b, "error[E1401]");
-    let at_line = end_of(b, "stage1: `effects` is not implemented yet for this program: the call graph is not whole: a user generic type, impl, or method\n");
+    let at_line = end_of(b, "stave: `effects` is not implemented yet for this program: the call graph is not whole: a user generic type, impl, or method\n");
     debug.assert(e.code == fmt_cmd.EXIT_USAGE && e.effects.is_none(), "a refusal: exit 2 next to the E1401, no report");
     debug.assert(at_err < b.len() && at_line == b.len() && at_err < at_line, "the refusal line follows the errors, last");
 }
@@ -1258,7 +1258,7 @@ test fn inherited_wide_type_not_held_builds() {
 // `build` both refuse the program (exit 2, no ELF), never exit 1 with a part of stage0's lines.
 test fn inherited_refusal_whatever_else_is_printed() {
     let held = with_holds("fn holds2<A, B>() -> usize {\n    let a: Option<A> = Option.None;\n    let b: Option<B> = Option.None;\n    return 1;\n}\nfn c1() -> usize needs(fma) {\n    return holds2::<f32x32, i32x32>();\n}\nfn c2() -> usize needs(fma) {\n    return holds::<i32x8>();\n}\nfn bad() -> u32 {\n    let x: u32 = 1u64;\n    return x;\n}\nfn main() -> i32 {\n    return 0;\n}\n");
-    let line = "stage1: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic\n";
+    let line = "stave: `inherited` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic\n";
     for i in 0..2usize {
         let r = run_disk_as(held.as_str(), false, true, i == 1);
         let e = r.err.as_slice();
@@ -1459,11 +1459,11 @@ test fn timings_text_has_stage0_forms() {
     st.add(dump_stats.S_ITEMS, 250000u64, 3u64);
     st.add_timed(dump_stats.S_LOWER, 7000u64, 65u64);
     debug.assert(text.eq_str(st.text().as_slice(), "read 1.500 10 - - -\nitems 0.250 3 - - -\n"), "a timing-only line is not in the `stats` dump");
-    let h = st.timings(2000000u64, false, "cpu (stage1)");
-    let want = "compiler: cpu (stage1)\n  read            1.500 ms         10 lines\n  items           0.250 ms          3 items\n  lower           0.007 ms         65 fns\n  total           2.000 ms\n";
+    let h = st.timings(2000000u64, false, "cpu");
+    let want = "compiler: cpu\n  read            1.500 ms         10 lines\n  items           0.250 ms          3 items\n  lower           0.007 ms         65 fns\n  total           2.000 ms\n";
     debug.assert(text.eq_str(h.as_slice(), want), "the human text");
-    let j = st.timings(2000000u64, true, "cpu (stage1)");
-    let want_j = "{\"kind\":\"timings\",\"stages\":[{\"stage\":\"read\",\"ms\":1.500,\"items\":10},{\"stage\":\"items\",\"ms\":0.250,\"items\":3},{\"stage\":\"lower\",\"ms\":0.007,\"items\":65}],\"compiler\":\"cpu (stage1)\"}\n";
+    let j = st.timings(2000000u64, true, "cpu");
+    let want_j = "{\"kind\":\"timings\",\"stages\":[{\"stage\":\"read\",\"ms\":1.500,\"items\":10},{\"stage\":\"items\",\"ms\":0.250,\"items\":3},{\"stage\":\"lower\",\"ms\":0.007,\"items\":65}],\"compiler\":\"cpu\"}\n";
     debug.assert(text.eq_str(j.as_slice(), want_j), "the json line");
 }
 
@@ -1479,8 +1479,8 @@ test fn summary_lists_stages_emulated_and_stack_lines() {
     debug.assert(b.code == fmt_cmd.EXIT_OK && b.has_elf, "builds");
     let t = build_cmd.summary_text(&c, &b, 3000000u64);
     let s = t.as_slice();
-    debug.assert(text.eq_str(&s[0..23], "compiler: cpu (stage1)\n"), "the compiler line comes first");
-    let words = ["  read ", "  lex ", "  items ", "  parse ", "  intern ", "  resolve ", "  typeck ", "  borrowck ", "  lower ", "  codegen ", "  link ", "  total           3.000 ms\n", "emulated: ", "main.stv:2:24: vec.div_lanes on i32x4 (x86_64-linux", "stack: main: ", "compiled on CPU (stage1) in 3 ms\n"];
+    debug.assert(text.eq_str(&s[0..14], "compiler: cpu\n"), "the compiler line comes first");
+    let words = ["  read ", "  lex ", "  items ", "  parse ", "  intern ", "  resolve ", "  typeck ", "  borrowck ", "  lower ", "  codegen ", "  link ", "  total           3.000 ms\n", "emulated: ", "main.stv:2:24: vec.div_lanes on i32x4 (x86_64-linux", "stack: main: ", "compiled on CPU in 3 ms\n"];
     for k in 0..words.len() {
         let w = words[k];
         debug.assert(test_kit.has(s, w), f"summary has `{w}`".as_str());
@@ -1900,10 +1900,10 @@ test fn effects_and_build_lower_refusal_include_location_and_fn() {
     cli_fx.root = string.String.from_str("app");
     cli_fx.effects = true;
     let r_fx = run_cli("app", false, "", "", src, &cli_fx);
-    debug.assert(r_fx.code == fmt_cmd.EXIT_USAGE && test_kit.has(r_fx.err.as_slice(), "stage1: `lower` is not implemented yet for this program: main:2:25: in main.count: f16/bf16 literals are not supported by the IR yet\n"), "effects refusal includes file:line:col and fn path");
+    debug.assert(r_fx.code == fmt_cmd.EXIT_USAGE && test_kit.has(r_fx.err.as_slice(), "stave: `lower` is not implemented yet for this program: main:2:25: in main.count: f16/bf16 literals are not supported by the IR yet\n"), "effects refusal includes file:line:col and fn path");
 
     let mut cli_bd = build_cmd.Cli.defaults(true);
     cli_bd.root = string.String.from_str("app");
     let r_bd = run_cli("app", false, "", "", src, &cli_bd);
-    debug.assert(r_bd.code == fmt_cmd.EXIT_USAGE && test_kit.has(r_bd.err.as_slice(), "stage1: `lower` is not implemented yet for this program: main:2:25: in main.count: f16/bf16 literals are not supported by the IR yet\n"), "build refusal includes file:line:col and fn path");
+    debug.assert(r_bd.code == fmt_cmd.EXIT_USAGE && test_kit.has(r_bd.err.as_slice(), "stave: `lower` is not implemented yet for this program: main:2:25: in main.count: f16/bf16 literals are not supported by the IR yet\n"), "build refusal includes file:line:col and fn path");
 }

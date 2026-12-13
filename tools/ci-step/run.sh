@@ -28,11 +28,11 @@ run_stave() {
     fi
     STAVE_STD_DIR="$PWD" "$STAVE_STAGE1_BIN" "$@"
   else
-    _s1="$PWD/target/stage1-run/stage1"
+    _s1="$PWD/target/stage1-run/stave"
     if [ ! -x "$_s1" ]; then
       mkdir -p "$PWD/target/stage1-run"
       _seed=$(sh "$PWD/tools/ci-step/seed.sh" fetch) || exit 1
-      PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/stage1" -o "$_s1" || exit 1
+      PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/compiler" -o "$_s1" || exit 1
     fi
     STAVE_STD_DIR="$PWD" "$_s1" "$@"
   fi
@@ -47,7 +47,7 @@ ensure_stage1_bin() {
 }
 case "$step" in
   fmt)     cargo fmt --all --check ;;
-  stave-fmt) run_stave fmt --check std runtime runtime-wasm stage1/src stage1/prims stage1/ir stage1/opt stage1/obj stage1/be stage1/x64 stage1/ptx stage1/wasm stage1/a64 stage1/betool stage1/irmut stage1/gpu_front stage1/gpu_sema stage1/gpu_opt stage1/daemon ;;
+  stave-fmt) run_stave fmt --check std runtime runtime-wasm compiler/src compiler/prims compiler/ir compiler/opt compiler/obj compiler/be compiler/x64 compiler/ptx compiler/wasm compiler/a64 compiler/betool compiler/irmut compiler/gpu_front compiler/gpu_sema compiler/gpu_opt compiler/daemon ;;
   clippy)  cargo clippy --locked --workspace --all-targets -- -D warnings ;;
   build)   cargo build --locked --workspace "$@" ;;
   test)    cargo test --locked --workspace "$@" ;;
@@ -100,7 +100,7 @@ case "$step" in
   # `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
   seed) sh tools/ci-step/seed.sh "$@" ;;
   # The unit tests of the stage1 library packages and of stage1 itself.
-  stage1-test) run_stave test stage1/prims/seq && run_stave test stage1/prims/gpu && run_stave test stage1/ir && run_stave test stage1/opt && run_stave test stage1/obj && run_stave test stage1/be && run_stave test stage1/x64 && run_stave test stage1/ptx && run_stave test stage1/wasm && run_stave test stage1/a64 && run_stave test stage1/betool && run_stave test stage1/irmut && run_stave test stage1/gpu_front && run_stave test stage1/gpu_sema && run_stave test stage1/gpu_opt && run_stave test stage1/daemon && run_stave test stage1 ;;
+  stage1-test) run_stave test compiler/prims/seq && run_stave test compiler/prims/gpu && run_stave test compiler/ir && run_stave test compiler/opt && run_stave test compiler/obj && run_stave test compiler/be && run_stave test compiler/x64 && run_stave test compiler/ptx && run_stave test compiler/wasm && run_stave test compiler/a64 && run_stave test compiler/betool && run_stave test compiler/irmut && run_stave test compiler/gpu_front && run_stave test compiler/gpu_sema && run_stave test compiler/gpu_opt && run_stave test compiler/daemon && run_stave test compiler ;;
   # LANG.md is at most 18000 tokens, ceil(bytes / 4) (no build).
   lang-budget) sh tools/ci-step/lang-budget.sh LANG.md 18000 ;;
   # No new class of fns with the same code in the shipped trees (stage1 with ir, prims, std, runtime
@@ -108,7 +108,7 @@ case "$step" in
   # `stage1/betool` (with `be`, `obj`, `x64`, `ptx`, `a64`) beyond tools/ci-step/dup-baseline-be.txt;
   # STAVE_BLESS=1 rewrites both baselines (review the diff: a new line is a new duplicate).
   dup-gate)
-           for dup_pkg in stage1:dup-baseline.txt stage1/betool:dup-baseline-be.txt; do
+           for dup_pkg in compiler:dup-baseline.txt compiler/betool:dup-baseline-be.txt; do
              if [ -n "${STAVE_BLESS:-}" ]; then
                run_stave dup "${dup_pkg%%:*}" --all --target x86_64-linux --write-baseline "tools/ci-step/${dup_pkg#*:}"
              else
@@ -135,11 +135,11 @@ case "$step" in
   agent-eval)
            cargo build -q --locked --release -p agent-eval
            ensure_stage1_bin
-           _s1="${STAVE_STAGE1_BIN:-$PWD/target/stage1-run/stage1}"
+           _s1="${STAVE_STAGE1_BIN:-$PWD/target/stage1-run/stave}"
            if [ ! -x "$_s1" ]; then
              mkdir -p "$PWD/target/stage1-run"
              _seed=$(sh "$PWD/tools/ci-step/seed.sh" fetch) || exit 1
-             PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/stage1" -o "$_s1" || exit 1
+             PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/compiler" -o "$_s1" || exit 1
            fi
            STAVE_STD_DIR="$PWD" target/release/agent-eval --stave "$_s1" --out target/agent-eval/result.json \
              --work target/agent-eval/work "$@" ;;

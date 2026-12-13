@@ -1,5 +1,5 @@
-//! The intrinsic table (`contracts/tables/intrinsics.toml`): stage1's generated table
-//! (`stage1/ir/src/generated/intrinsic_table.stv`), listing names, arches, and signatures.
+//! The intrinsic table (`contracts/tables/intrinsics.toml`): generated table
+//! (`compiler/ir/src/generated/intrinsic_table.stv`), listing names, arches, and signatures.
 
 use std::fmt::Write;
 
@@ -8,7 +8,7 @@ use serde::Deserialize;
 use crate::known::ITYS;
 
 pub const TABLE: &str = "contracts/tables/intrinsics.toml";
-pub const STAVE_OUT: &str = "stage1/ir/src/generated/intrinsic_table.stv";
+pub const STAVE_OUT: &str = "compiler/ir/src/generated/intrinsic_table.stv";
 
 const ARCHES: [(&str, &str); 4] = [("x86", "X86"), ("a64", "A64"), ("both", "Both"), ("ptx", "Ptx")];
 

@@ -140,11 +140,11 @@ fn check_allowed_imports(code: &[u8], banned: &[&str]) {
     }
 }
 test fn the_checker_shares_no_code_with_the_pass() {
-    let data = strip_comments_and_strings(read_src("stage1/ir/src/witness.stv", "src/witness.stv").as_slice());
+    let data = strip_comments_and_strings(read_src("compiler/ir/src/witness.stv", "src/witness.stv").as_slice());
     debug.assert(!has_word(data.as_slice(), mem.str_bytes("fn")), "witness.stv has zero fn definitions");
     let banned = ["bfacts", "bsummary", "baudit", "bprove", "bfindings", "traps", "verify", "arith", "vtypes", "canon", "cfg", ".width("];
-    check_allowed_imports(strip_comments_and_strings(read_src("stage1/ir/src/wcheck.stv", "src/wcheck.stv").as_slice()).as_slice(), &banned);
-    check_allowed_imports(strip_comments_and_strings(read_src("stage1/ir/src/wremove.stv", "src/wremove.stv").as_slice()).as_slice(), &banned);
+    check_allowed_imports(strip_comments_and_strings(read_src("compiler/ir/src/wcheck.stv", "src/wcheck.stv").as_slice()).as_slice(), &banned);
+    check_allowed_imports(strip_comments_and_strings(read_src("compiler/ir/src/wremove.stv", "src/wremove.stv").as_slice()).as_slice(), &banned);
 }
 
 test fn int_widths_match_vtypes() {

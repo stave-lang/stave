@@ -45,7 +45,7 @@ import std.process;
 import std.string;
 import std.vec;
 
-const USAGE: &str = "usage: stage1 test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]\n";
+const USAGE: &str = "usage: stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]\n";
 const NO_IDX: usize = 0xffff_ffff_ffff_ffff;
 // `--timeout` seconds past this are no limit (std.process keeps limits up to about 300 years)
 const MAX_TIMEOUT_SECS: u64 = 9_000_000_000;
@@ -109,7 +109,7 @@ pub fn parse_args(args: &[Option<string.String>], base_idx: usize) -> Result<Tes
             if text.eq_str(fb, "--release") { cli.release = true; } else { cli.whole = true; }
             continue;
         }
-        if build_cmd.stage0_only("test", fb) { return Result.Err(f"`stage1 test` does not take {flag} (`stave test` does)"); }
+        if build_cmd.stage0_only("test", fb) { return Result.Err(f"`stave test` does not take {flag}"); }
         let valued = text.eq_str(fb, "--target") || text.eq_str(fb, "--runner") || text.eq_str(fb, "--filter") || text.eq_str(fb, "--input") || text.eq_str(fb, "--timeout") || text.eq_str(fb, "--case");
         if !valued { return Result.Err(f"unknown flag `{flag}`"); }
         let mut value = string.String.new();
@@ -234,7 +234,7 @@ fn run_test_bin(p: &Plan, k: usize, bin: &[u8]) -> Result<process.Ran, string.St
 
 fn record_run_err(rep: &mut harness.TestFnReport, name: &[u8], m: &str) {
     let nm = text.string_of(name);
-    io.eprint(f"stage1: test fns: test {nm}: {m}\n");
+    io.eprint(f"stave: test fns: test {nm}: {m}\n");
     rep.push_simple(name, harness.OUT_INCOMPLETE, 0, &[0u8][0..0], &[0u8][0..0], mem.str_bytes(m));
 }
 
@@ -396,7 +396,7 @@ pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_
         Option.Some(i) => {
             let why = input_misuse(cli, ts, picked.as_slice(), i);
             if why.len() > 0 {
-                io.eprint(f"stage1: {why}\n");
+                io.eprint(f"stave: {why}\n");
                 return fmt_cmd.EXIT_USAGE;
             }
         }
@@ -428,7 +428,7 @@ fn test_fns(cli: &TestCli, target: &files.Target, runnable: bool, limit_ms: u64)
     let built = build_cmd.build_root(&mut b, target);
     match &built {
         Result.Err(m) => {
-            io.eprint(f"stage1: {m}\n");
+            io.eprint(f"stave: {m}\n");
             return fmt_cmd.EXIT_USAGE;
         }
         Result.Ok(_) => {}
@@ -460,7 +460,7 @@ pub fn run() -> i32 {
         Option.Some(t) => { target = t; }
         Option.None => {
             let t = cli.target.as_str();
-            return build_cmd.usage(f"target {t} is not supported by stage1");
+            return build_cmd.usage(f"target {t} is not supported");
         }
     }
     let root = cli.root.as_str();
@@ -473,13 +473,13 @@ pub fn run() -> i32 {
                 package = files.is_file(m.as_str());
                 corpus = !package;
             } else if !paths.has_extension(root, "stv") {
-                io.eprint(f"stage1: {root}: not a .stv file or package directory\n");
+                io.eprint(f"stave: {root}: not a .stv file or package directory\n");
                 return fmt_cmd.EXIT_USAGE;
             }
         }
         Result.Err(e) => {
             let m = fmt_cmd.os_message(e);
-            io.eprint(f"stage1: {root}: {m}\n");
+            io.eprint(f"stave: {root}: {m}\n");
             return fmt_cmd.EXIT_USAGE;
         }
     }
@@ -499,7 +499,7 @@ pub fn run() -> i32 {
             Result.Ok(v) => { cases = v; }
             Result.Err(e) => {
                 let m = fmt_cmd.os_message(e);
-                io.eprint(f"stage1: {root}: {m}\n");
+                io.eprint(f"stave: {root}: {m}\n");
                 return fmt_cmd.EXIT_USAGE;
             }
         }
@@ -525,7 +525,7 @@ pub fn run() -> i32 {
         match conf_run.run_children(&cases, &cli.filter, cli.whole, shown_target, limit_ms, extra.as_slice(), &mut rep) {
             Result.Ok(_) => {}
             Result.Err(m) => {
-                io.eprint(f"stage1: {m}\n");
+                io.eprint(f"stave: {m}\n");
                 return fmt_cmd.EXIT_USAGE;
             }
         }
@@ -551,7 +551,7 @@ pub fn run() -> i32 {
     } else {
         match cli.input {
             Option.Some(i) => {
-                io.eprint(f"stage1: --input {i}: {root} is not a package, so it has no test fn\n");
+                io.eprint(f"stave: --input {i}: {root} is not a package, so it has no test fn\n");
                 code = combine(code, fmt_cmd.EXIT_USAGE);
             }
             Option.None => {}

@@ -38,19 +38,19 @@ pub fn known_flag(f: &[u8]) -> bool {
 }
 
 pub fn usage_error(msg: &str) -> i32 {
-    io.eprint(f"stage1: {msg}\nrun `stave --help` for usage\n");
+    io.eprint(f"stave: {msg}\nrun `stave --help` for usage\n");
     return EXIT_USAGE;
 }
 
 pub fn internal_error(msg: &str) -> i32 {
-    io.eprint(f"stage1: internal compiler error: {msg}\nnote: this is a bug in Stave (exit status 3), never in your program.\n");
+    io.eprint(f"stave: internal compiler error: {msg}\nnote: this is a bug in Stave (exit status 3), never in your program.\n");
     return EXIT_BUG;
 }
 
-// A refusal (exit 2): stage1 lacks `stage` for this program where stage0 goes on. This is the one
+// A refusal (exit 2): `stave` lacks `stage` for this program. This is the one
 // form of its line; `refused_stage` reads it back, so the conformance runner can tell this
 // compiler's own gap (`needs <stage>`) from every other exit 2 (a failure).
-const REFUSAL_HEAD: &str = "stage1: `";
+const REFUSAL_HEAD: &str = "stave: `";
 const REFUSAL_TAIL: &str = "` is not implemented yet for this program: ";
 
 pub fn push_refusal(err: &mut vec.Vec<u8>, stage: &str, why: &[u8]) {
@@ -264,7 +264,7 @@ pub fn run() -> i32 {
     match parse_args(&mut roots, &mut check) {
         Result.Ok(help) => {
             if help {
-                io.print("usage: stage1 fmt [PKG_DIR | FILE...] [--check]\n");
+                io.print("usage: stave fmt [PKG_DIR | FILE...] [--check]\n");
                 return EXIT_OK;
             }
         }
@@ -278,7 +278,7 @@ pub fn run() -> i32 {
             Result.Ok(_) => {}
             Result.Err(e) => {
                 let m = os_message(e);
-                io.eprint(f"stage1: {root}: {m}\n");
+                io.eprint(f"stave: {root}: {m}\n");
                 return EXIT_USAGE;
             }
         }
@@ -296,7 +296,7 @@ pub fn run() -> i32 {
             Result.Ok(b) => { src = b; }
             Result.Err(e) => {
                 let m = os_message(e);
-                io.eprint(f"stage1: {name}: {m}\n");
+                io.eprint(f"stave: {name}: {m}\n");
                 return EXIT_USAGE;
             }
         }
@@ -328,7 +328,7 @@ pub fn run() -> i32 {
             Result.Ok(_) => {}
             Result.Err(e) => {
                 let m = os_message(e);
-                io.eprint(f"stage1: {name}: {m}\n");
+                io.eprint(f"stave: {name}: {m}\n");
                 return EXIT_USAGE;
             }
         }

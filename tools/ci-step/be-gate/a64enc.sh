@@ -21,7 +21,7 @@ if [ ! -s "$GOLD" ]; then
 fi
 if [ -n "$GOLD" ]; then
   if ! { STAVE_A64ENC_GOLD="$GOLD" STAVE_A64ENC_OUT="$D/report.txt" \
-    "$S0" test "$ROOT/stage1/a64" --filter test_enc_scalar.golden --exact >"$D/test.log" 2>&1 || true
+    "$S0" test "$ROOT/compiler/a64" --filter test_enc_scalar.golden --exact >"$D/test.log" 2>&1 || true
     [ -s "$D/report.txt" ]; }; then
     cat "$D/test.log"
     echo "stage1-be-gate: a64enc: the stage1 comparison did not run"
@@ -47,7 +47,7 @@ if [ -n "$GOLD" ]; then
 fi
 # A case ends at its first error, so the golden text cannot show what a rejected step wrote: the
 # test fn below runs every encoder on operands it rejects and checks that nothing was written.
-"$S0" test "$ROOT/stage1/a64" --filter test_enc_scalar.rejected_forms_write_nothing --exact >"$D/unit.log" 2>&1 || true
+"$S0" test "$ROOT/compiler/a64" --filter test_enc_scalar.rejected_forms_write_nothing --exact >"$D/unit.log" 2>&1 || true
 if ! grep -q '^ok *test test_enc_scalar.rejected_forms_write_nothing$' "$D/unit.log"; then
   cat "$D/unit.log"
   echo "stage1-be-gate: a64enc: a rejected encoding wrote bytes or relocations"
@@ -56,7 +56,7 @@ fi
 else
   be_stage1
   if ! { env -u STAVE_A64ENC_GOLD STAVE_A64ENC_OUT="$D/report.txt" \
-    "$STAGE1" test "$ROOT/stage1/a64" --filter test_enc_scalar.golden --exact >"$D/test.log" 2>&1 || true
+    "$STAGE1" test "$ROOT/compiler/a64" --filter test_enc_scalar.golden --exact >"$D/test.log" 2>&1 || true
     [ -s "$D/report.txt" ]; }; then
     cat "$D/test.log"
     echo "stage1-be-gate: a64enc: the stage1 comparison did not run"
@@ -73,7 +73,7 @@ else
     fi
     golden_text be a64enc.txt "$D/report.txt" || fail=1
   fi
-  "$STAGE1" test "$ROOT/stage1/a64" --filter test_enc_scalar.rejected_forms_write_nothing --exact >"$D/unit.log" 2>&1 || true
+  "$STAGE1" test "$ROOT/compiler/a64" --filter test_enc_scalar.rejected_forms_write_nothing --exact >"$D/unit.log" 2>&1 || true
   if ! grep -q '^ok *test test_enc_scalar.rejected_forms_write_nothing$' "$D/unit.log"; then
     cat "$D/unit.log"
     echo "stage1-be-gate: a64enc: a rejected encoding wrote bytes or relocations"

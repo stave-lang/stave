@@ -77,7 +77,7 @@ elif [ "$MODE" = gate ] && [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/st
   mkdir -p "$OUT/pkg" "$OUT/cmp"
   S1="$OUT/stage1"
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
     cat "$OUT/build.log" >&2
     exit 1
   }
@@ -91,7 +91,7 @@ else
   rm -rf "$OUT"
   mkdir -p "$OUT/pkg" "$OUT/cmp"
   S1="$OUT/stage1"
-  timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+  timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
     cat "$OUT/build.log" >&2
     exit 1
   }
@@ -305,7 +305,7 @@ if [ "$MODE" = corpus ]; then
 fi
 
 for t in prims/seq obj x64; do
-  same "test-$(echo "$t" | tr / _)" "$ROOT" test "stage1/$t"
+  same "test-$(echo "$t" | tr / _)" "$ROOT" test "compiler/$t"
 done
 P="$OUT/pkg"
 same test-outcomes "$P" test outcomes --timeout 2

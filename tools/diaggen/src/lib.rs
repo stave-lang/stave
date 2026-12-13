@@ -1,5 +1,5 @@
 //! diaggen: checks `contracts/diagnostics.toml` against the human code tables and generates the
-//! template table of stage1 (Stave).
+//! template table of `compiler/` (Stave).
 
 pub mod emit_stave;
 pub mod md;
@@ -17,7 +17,7 @@ pub const REGISTRY: &str = "contracts/diagnostics.toml";
 pub const TABLES: [&str; 3] =
     ["contracts/diagnostic-codes.md", "contracts/gpu-diagnostics.md", "contracts/gpu-program-diagnostics.md"];
 /// Generated file, relative to the repository root.
-pub const STAVE_OUT: &str = "stage1/src/generated/diag_templates.stv";
+pub const STAVE_OUT: &str = "compiler/src/generated/diag_templates.stv";
 
 /// Finds the repository root: the first ancestor of this crate's manifest directory that holds
 /// the registry (as ll1gen does with the grammar), whatever the current directory.

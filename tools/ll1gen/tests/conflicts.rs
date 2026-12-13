@@ -290,7 +290,7 @@ fn cli_check_detects_stale_files() {
     let out = run(true);
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("stage1/src/generated/terminals.stv"), "{err}");
+    assert!(err.contains("compiler/src/generated/terminals.stv"), "{err}");
     assert!(!err.contains("ll1_table.stv"), "{err}");
 }
 

@@ -55,7 +55,7 @@ if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
   fi
   export STAVE_STAGE1_BIN="$S1"
 fi
-FAST="$OUT/stage1-fast"
+FAST="$OUT/stave-fast"
 LIMIT="${STAVE_OPT_GATE_LIMIT:-120}"
 JOBS="${STAVE_OPT_GATE_JOBS:-6}"
 CONF="$ROOT/tests/conformance"
@@ -221,10 +221,10 @@ if [ "$STAVE_GOLDEN" = off ] || [ -z "${STAVE_STAGE1_BIN:-}" ]; then
   mkdir -p "$OUT"
   if [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
     seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
   else
     if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-    "$S0" build "$ROOT/stage1" -o "$S1" > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+    "$S0" build "$ROOT/compiler" -o "$S1" > "$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
   fi
 else
   mkdir -p "$OUT"
@@ -236,9 +236,9 @@ ms() { echo $(( ($2 - $1) / 1000000 )); }
 # Self build.
 t0=$(date +%s%N)
 if [ "$STAVE_GOLDEN" = off ]; then
-  lim 1800 "$S0" ir emit --release "$ROOT/stage1" -o "$OUT/stage1.ir" > /dev/null 2> "$OUT/emit.err" || { echo "stage1-opt-gate: stave ir emit --release stage1 failed: $(head -c 400 "$OUT/emit.err")"; exit 1; }
+  lim 1800 "$S0" ir emit --release "$ROOT/compiler" -o "$OUT/stage1.ir" > /dev/null 2> "$OUT/emit.err" || { echo "stage1-opt-gate: stave ir emit --release stage1 failed: $(head -c 400 "$OUT/emit.err")"; exit 1; }
 else
-  lim 1800 "$S1" ir emit --release "$ROOT/stage1" -o "$OUT/stage1.ir" > /dev/null 2> "$OUT/emit.err" || { echo "stage1-opt-gate: stage1 ir emit --release stage1 failed: $(head -c 400 "$OUT/emit.err")"; exit 1; }
+  lim 1800 "$S1" ir emit --release "$ROOT/compiler" -o "$OUT/stage1.ir" > /dev/null 2> "$OUT/emit.err" || { echo "stage1-opt-gate: stave ir emit --release compiler failed: $(head -c 400 "$OUT/emit.err")"; exit 1; }
 fi
 t1=$(date +%s%N)
 lim 1800 "$S1" ir opt "$OUT/stage1.ir" > "$OUT/stage1.opt.ir" 2> "$OUT/opt.err" || { echo "stage1-opt-gate: stage1 ir opt failed on the stage1 text (exit $?): $(head -c 400 "$OUT/opt.err")"; exit 1; }
@@ -353,7 +353,7 @@ if [ "$STAVE_GOLDEN" != off ]; then
     echo "stage1-opt-gate: not writing golden manifest after earlier failures" >&2
   else
     golden_manifest_init "$OUT/elf.tmp"
-    golden_manifest_add "$OUT/elf.tmp" "stage1-fast" "$FAST" || fail=1
+    golden_manifest_add "$OUT/elf.tmp" "stave-fast" "$FAST" || fail=1
     while read -r n kind src target want; do
       name="${src#"$CONF"/}"
       [ "$target" = "-" ] || name="$name@$target"
@@ -368,7 +368,7 @@ if [ "$STAVE_GOLDEN" != off ]; then
 fi
 
 # Times.
-SRCS="$ROOT/stage1"
+SRCS="$ROOT/compiler"
 best() {
   b=""
   for i in 1 2 3; do

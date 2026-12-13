@@ -42,8 +42,8 @@ ib_t0=$(date +%s)
 {
   head -n 15 "$OUT/roots.txt"
   awk '$2 ~ /\/conformance\/effects\// || $2 ~ /\/conformance\/run\/(bounds_|contract_)/' "$OUT/roots.txt"
-  printf 'betool %s/stage1/betool\n' "$ROOT"
-  printf 'stage1 %s/stage1\n' "$ROOT"
+  printf 'betool %s/compiler/betool\n' "$ROOT"
+  printf 'compiler %s/compiler\n' "$ROOT"
 } | awk '!seen[$2]++' > "$ib_dir/extra-roots.txt"
 
 ROOT="$ROOT" STAVE_GOLDEN="$STAVE_GOLDEN" IB_S0="$ib_gen" IB_S1="$STAGE1" IB_EDIR="$ib_dir/extras" xargs -P "$(nproc)" -L 1 sh -c '

@@ -1,5 +1,5 @@
-//! The compiler-known items (`contracts/tables/known.toml`): stage1's table
-//! (`stage1/ir/src/generated/known_items.stv`) of paths, panic report entries, ABI signatures, and
+//! The compiler-known items (`contracts/tables/known.toml`): generated table
+//! (`compiler/ir/src/generated/known_items.stv`) of paths, panic report entries, ABI signatures, and
 //! the items the release optimizer inlines.
 
 use std::fmt::Write;
@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 pub const TABLE: &str = "contracts/tables/known.toml";
-pub const STAVE_OUT: &str = "stage1/ir/src/generated/known_items.stv";
+pub const STAVE_OUT: &str = "compiler/ir/src/generated/known_items.stv";
 
 /// The ABI types, in their Stave code order (`ITY_*`), with their type names.
 pub const ITYS: [(&str, &str); 9] = [

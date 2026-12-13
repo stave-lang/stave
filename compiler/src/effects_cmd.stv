@@ -102,7 +102,7 @@ pub fn run() -> i32 {
     match parse_effects_args(args.as_slice(), &mut root, &mut json) {
         Result.Ok(help) => {
             if help {
-                io.print("usage: stage1 effects [PKG_DIR] [--json]\n");
+                io.print("usage: stave effects [PKG_DIR] [--json]\n");
                 return fmt_cmd.EXIT_OK;
             }
         }
@@ -111,7 +111,7 @@ pub fn run() -> i32 {
     match loops_cmd.check_root(root.as_str()) {
         Result.Ok(_) => {}
         Result.Err(m) => {
-            io.eprint(f"stage1: {m}\n");
+            io.eprint(f"stave: {m}\n");
             return fmt_cmd.EXIT_USAGE;
         }
     }
@@ -120,7 +120,7 @@ pub fn run() -> i32 {
     match loops_cmd.library_dir() {
         Result.Ok(d) => { lib = d; }
         Result.Err(m) => {
-            io.eprint(f"stage1: {m}\n");
+            io.eprint(f"stave: {m}\n");
             return fmt_cmd.EXIT_USAGE;
         }
     }

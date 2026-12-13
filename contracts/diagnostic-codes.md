@@ -32,7 +32,7 @@ terminal order of the generated parse table (`tools/ll1gen`).
 | E10xx | build and driver (packages, targets, cache) |
 | E11xx | GPU kernels ([gpu-diagnostics.md](gpu-diagnostics.md)) |
 | E12xx | GPU programs, target `gpu-sm86` ([gpu-program-diagnostics.md](gpu-program-diagnostics.md)) |
-| E13xx | GPU compiler, stage1 ([cli-stage1.md](cli-stage1.md)); listed below |
+| E13xx | GPU compiler ([cli.md](cli.md)); listed below |
 | E14xx | effects, recursion, stack, ranks, flat, frozen; listed below |
 
 | Code | Rule |

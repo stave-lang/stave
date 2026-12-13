@@ -1,4 +1,4 @@
-//! Emits `stage1/src/generated/diag_templates.stv`: the same table as stage0's, as Stave v0.4
+//! Emits `compiler/src/generated/diag_templates.stv`: Stave v0.4
 //! top-level `pub const` items (parallel arrays plus `_FIRST` range tables).
 
 use std::fmt::Write;

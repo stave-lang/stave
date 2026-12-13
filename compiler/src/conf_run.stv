@@ -348,7 +348,7 @@ fn compiler_error(err: &[u8]) -> string.String {
     let mut lo = end;
     while lo > 0 && err[lo - 1] != 10 { lo = lo - 1; }
     let line = &err[lo..end];
-    let p = mem.str_bytes("stage1: ");
+    let p = mem.str_bytes("stave: ");
     return text.string_of(if text.starts_with(line, p) then &line[p.len()..line.len()] else line);
 }
 
@@ -382,7 +382,7 @@ pub fn release_from_args(args: &[string.String]) -> Result<bool, string.String> 
                 all.extend_from_slice(args[k].as_bytes());
             }
             let s = text.string_of(all.as_slice());
-            return Result.Err(f"ARGS `{s}`: not supported by the stage1 test compiler");
+            return Result.Err(f"ARGS `{s}`: not supported by the test compiler");
         }
     }
     return Result.Ok(release);
@@ -442,7 +442,7 @@ pub fn judge_parsed_only(ts: &conf_spec.Spec, tname: &str, code: i32, status: &[
     let mut why = vec.Vec::<u8>.new();
     bytes.push_str(&mut why, "target `");
     bytes.push_str(&mut why, tname);
-    bytes.push_str(&mut why, "` has no stage1 front end");
+    bytes.push_str(&mut why, "` has no front end");
     let mut line = vec.Vec::<u8>.new();
     line.extend_from_slice(status);
     fmt_cmd.push_refusal(&mut line, "resolve", why.as_slice());
@@ -905,7 +905,7 @@ fn absorb(name: &[u8], r: &process.Ran, rep: &mut Report) {
         Option.None => {
             let mut d = vec.Vec::<string.String>.new();
             let x = r.exit;
-            d.push(f"harness: stage1 exited with status {x} without a report");
+            d.push(f"harness: stave exited with status {x} without a report");
             let err = text.lossy(r.stderr.as_slice());
             let last = compiler_error(err.as_slice());
             if last.len() > 0 { d.push(last); }
@@ -957,7 +957,7 @@ pub fn run_children(cases: &vec.Vec<conf_spec.Case>, filter: &Option<string.Stri
             Result.Ok(r) => { absorb(c.name.as_bytes(), &r, rep); }
             Result.Err(e) => {
                 let m = fmt_cmd.os_message(e);
-                rep.push(c.name.as_bytes(), O_FAILED, &[f"harness: cannot start stage1: {m}"]);
+                rep.push(c.name.as_bytes(), O_FAILED, &[f"harness: cannot start stave: {m}"]);
             }
         }
     }

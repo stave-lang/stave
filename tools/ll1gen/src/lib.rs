@@ -263,7 +263,7 @@ pub struct Profile {
 }
 
 /// Path of the language grammar's generated files, relative to the repository root.
-pub const STAVE_DIR: &str = "stage1/src/generated";
+pub const STAVE_DIR: &str = "compiler/src/generated";
 
 /// `contracts/grammar.ebnf`.
 pub const LANGUAGE: Profile = Profile {
@@ -310,7 +310,7 @@ pub const IR_TEXT: Profile = Profile {
     name: "ir-text",
     grammar: "contracts/ir-text.ebnf",
     config: Config::ir_text(),
-    stave_dir: "stage1/ir/src/generated",
+    stave_dir: "compiler/ir/src/generated",
     file_prefix: "ir_text_",
     symbol_prefix: "IR_",
     order_note: "",

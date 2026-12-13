@@ -1,5 +1,5 @@
-//! stage1's form of the SIMD lowering tables (`stage1/src/generated/simd_classes.stv`): per entry
-//! its op, form, and keys, per cell its tier, extra feature, and class, so stage1's lowering
+//! The SIMD lowering tables (`compiler/src/generated/simd_classes.stv`): per entry
+//! its op, form, and keys, per cell its tier, extra feature, and class, so lowering
 //! gates (E0700, E0701) read the declared classes per target tier.
 
 use std::fmt::Write;
@@ -7,7 +7,7 @@ use std::fmt::Write;
 use crate::intrinsics::{array, strings};
 use crate::{Arch, Entry};
 
-pub const STAVE_OUT: &str = "stage1/src/generated/simd_classes.stv";
+pub const STAVE_OUT: &str = "compiler/src/generated/simd_classes.stv";
 
 /// The forms an entry may have, in id order.
 const FORMS: [&str; 3] = ["", "const", "vector"];

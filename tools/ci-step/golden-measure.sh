@@ -102,10 +102,10 @@ else
   S1="$OUT/stage1"
   if [ -d "$ROOT/crates/stave-cli" ]; then
     cargo build -q --locked --release -p stave-cli
-    STAVE_STD_DIR="$ROOT" timeout 1800 "$ROOT/target/release/stave" build --release "$ROOT/stage1" -o "$S1"
+    STAVE_STD_DIR="$ROOT" timeout 1800 "$ROOT/target/release/stave" build --release "$ROOT/compiler" -o "$S1"
   else
     seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build --release "$ROOT/stage1" -o "$S1"
+    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build --release "$ROOT/compiler" -o "$S1"
   fi
 fi
 

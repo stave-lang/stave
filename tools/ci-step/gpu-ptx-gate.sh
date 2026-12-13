@@ -22,7 +22,7 @@ find "$PTX_DIR" -type f -name '*.ir' | LC_ALL=C sort > "$OUT/ir.txt"
 find "$PTX_DIR" -type f -name '*.ptx' | LC_ALL=C sort > "$OUT/ptx.txt"
 
 has_ir=0
-if [ -s "$OUT/ir.txt" ] && [ -f "$ROOT/stage1/betool/src/cmd_ptx.stv" ]; then
+if [ -s "$OUT/ir.txt" ] && [ -f "$ROOT/compiler/betool/src/cmd_ptx.stv" ]; then
   has_ir=1
 fi
 
@@ -49,7 +49,7 @@ if [ "$has_ir" = 1 ]; then
     else
       cargo build -q --locked -p stave-cli
     fi
-    STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/stage1/betool" -o "$BETOOL_BIN" > "$OUT/betool.log" 2>&1 || {
+    STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/compiler/betool" -o "$BETOOL_BIN" > "$OUT/betool.log" 2>&1 || {
       cat "$OUT/betool.log" >&2
       exit 1
     }

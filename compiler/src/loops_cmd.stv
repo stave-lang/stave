@@ -511,7 +511,7 @@ pub fn render_diags_or_refusal(d: &diag.Diags, diag_rows: &[u32], ft: &diag_out.
     if has_errs {
         let shown = diag_out.render(d, diag_rows, ft, set, json);
         if d.bad.get() {
-            bytes.push_str(err_out, "stage1: internal compiler error: a diagnostic could not be built from its registry template\nnote: this is a bug in Stave (exit status 3), never in your program.\n");
+            bytes.push_str(err_out, "stave: internal compiler error: a diagnostic could not be built from its registry template\nnote: this is a bug in Stave (exit status 3), never in your program.\n");
             return Option.Some(fmt_cmd.EXIT_BUG);
         }
         err_out.extend_from_slice(shown.as_slice());
@@ -545,7 +545,7 @@ pub fn run() -> i32 {
     match parse_loops_args(args.as_slice(), &mut root, &mut target_s, &mut json, &mut all) {
         Result.Ok(help) => {
             if help {
-                io.print("usage: stage1 loops [PKG_DIR] [--target T] [--json] [--all]\n");
+                io.print("usage: stave loops [PKG_DIR] [--target T] [--json] [--all]\n");
                 return fmt_cmd.EXIT_OK;
             }
         }
@@ -556,14 +556,14 @@ pub fn run() -> i32 {
         Option.Some(t) => { target = t; }
         Option.None => {
             let t = target_s.as_str();
-            let msg = f"target {t} is not supported by stage1";
+            let msg = f"target {t} is not supported";
             return fmt_cmd.usage_error(msg.as_str());
         }
     }
     match check_root(root.as_str()) {
         Result.Ok(_) => {}
         Result.Err(m) => {
-            io.eprint(f"stage1: {m}\n");
+            io.eprint(f"stave: {m}\n");
             return fmt_cmd.EXIT_USAGE;
         }
     }
@@ -572,7 +572,7 @@ pub fn run() -> i32 {
     match library_dir() {
         Result.Ok(d) => { lib = d; }
         Result.Err(m) => {
-            io.eprint(f"stage1: {m}\n");
+            io.eprint(f"stave: {m}\n");
             return fmt_cmd.EXIT_USAGE;
         }
     }
