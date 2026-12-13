@@ -30,11 +30,11 @@
 #   tools/ci-step/run.sh stage1-be-gate [UNIT...]
 # STAVE_BE_CORPUS=keep reuses the corpus an earlier run left (for work on one unit: the texts
 # stay valid until their source compiler, std, or a root changes). A gate run leaves it unset.
-#   STAVE_BE_CORPUS_SRC=stage0|stage1 (default stage0) selects which compiler dumps `$OUT/w`
-#   (`stage1` builds `$STAGE1` first when needed; `$OUT/corpus.src` records the source so `keep`
-#   never mixes corpora).
-#   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
-#     record/check/measure supported units under tests/golden/be/.
+#   STAVE_BE_CORPUS_SRC=stage0|stage1 (default stage1 when STAVE_GOLDEN != off, else stage0)
+#   selects which compiler dumps `$OUT/w` (`stage1` builds `$STAGE1` first when needed;
+#   `$OUT/corpus.src` records the source so `keep` never mixes corpora).
+#   STAVE_GOLDEN=off|write|check|measure  check (default) compares supported units against
+#     tests/golden/be/; off compares against stage0; write/measure record/measure goldens.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips cargo/stage0 build
 #     when STAVE_GOLDEN is non-off; builds $BETOOL and supplies $STAGE1).
 # Internal: stage1-be-gate.sh --one N ROOT makes the texts of one root (run in parallel by xargs).
@@ -42,6 +42,7 @@ set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
 . "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-be-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
@@ -60,7 +61,13 @@ TARGETS="${STAVE_BE_TARGETS:-x86_64-linux aarch64-linux}"
 UNITS="obj objdyn layout plan stack x64enc x64vex x64evex a64enc a64simd x64mod x64fn a64mod a64fn irbuild"
 # units whose gate reads no text of this corpus (`stack` makes texts of its own)
 NO_CORPUS="x64enc x64vex x64evex a64enc a64simd stack objdyn"
-CORPUS_SRC="${STAVE_BE_CORPUS_SRC:-stage0}"
+if [ -n "${STAVE_BE_CORPUS_SRC:-}" ]; then
+  CORPUS_SRC="$STAVE_BE_CORPUS_SRC"
+elif [ "$STAVE_GOLDEN" != off ]; then
+  CORPUS_SRC="stage1"
+else
+  CORPUS_SRC="stage0"
+fi
 case "$CORPUS_SRC" in
   stage0 | stage1) ;;
   *)
