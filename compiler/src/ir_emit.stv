@@ -12,7 +12,7 @@ import std.io;
 import std.string;
 import std.vec;
 
-const USAGE: &str = "usage: stage1 ir emit [ROOT] [--release] [--target T] [-o FILE]\n";
+const USAGE: &str = "usage: stave ir emit [ROOT] [--release] [--target T] [-o FILE]\n";
 
 // The arguments from `emit` on (`base_idx`: the position of `emit` among the process's arguments)
 // as a `build` command line with `emit` set. Messages are stage0's.
@@ -111,7 +111,7 @@ pub fn run() -> i32 {
         Result.Ok(res) => {
             if res.code != fmt_cmd.EXIT_OK { return res.code; }
             if !res.has_elf {
-                io.eprint("stage1: internal compiler error: ir emit: the run made no IR text\n");
+                io.eprint("stave: internal compiler error: ir emit: the run made no IR text\n");
                 return fmt_cmd.EXIT_BUG;
             }
             return write_text(&cli.out, res.elf.as_slice());
@@ -127,7 +127,7 @@ fn write_text(out: &Option<string.String>, t: &[u8]) -> i32 {
                 Result.Ok(_) => { return fmt_cmd.EXIT_OK; }
                 Result.Err(e) => {
                     let msg = fmt_cmd.os_message(e);
-                    io.eprint(f"stage1: cannot write {p}: {msg}\n");
+                    io.eprint(f"stave: cannot write {p}: {msg}\n");
                     return fmt_cmd.EXIT_USAGE;
                 }
             }
@@ -137,7 +137,7 @@ fn write_text(out: &Option<string.String>, t: &[u8]) -> i32 {
                 Result.Ok(_) => { return fmt_cmd.EXIT_OK; }
                 Result.Err(e) => {
                     let msg = fmt_cmd.os_message(e);
-                    io.eprint(f"stage1: cannot write the output: {msg}\n");
+                    io.eprint(f"stave: cannot write the output: {msg}\n");
                     return fmt_cmd.EXIT_USAGE;
                 }
             }

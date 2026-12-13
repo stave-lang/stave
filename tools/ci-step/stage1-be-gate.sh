@@ -110,20 +110,20 @@ done
 mkdir -p "$OUT"
 be_stage1_built=0
 if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
-  "$STAGE1" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  "$STAGE1" build "$ROOT/compiler/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
   be_stage1_built=1
 elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$STAGE1" >"$OUT/stage1-build.log" 2>&1 || { cat "$OUT/stage1-build.log"; exit 1; }
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$STAGE1" >"$OUT/stage1-build.log" 2>&1 || { cat "$OUT/stage1-build.log"; exit 1; }
   be_stage1_built=1
-  "$STAGE1" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  "$STAGE1" build "$ROOT/compiler/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 else
   if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-  "$S0" build "$ROOT/stage1/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  "$S0" build "$ROOT/compiler/betool" -o "$BETOOL" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 fi
 
 fail=0
-# be_stage1: builds `stage1` with stage0 as $STAGE1, once per run (units `irbuild` and `stack`, and
+# be_stage1: builds `compiler` with stage0 as $STAGE1, once per run (units `irbuild` and `stack`, and
 # corpus generation when STAVE_BE_CORPUS_SRC=stage1).
 be_stage1() {
   if [ "$be_stage1_built" = 1 ]; then return 0; fi
@@ -131,7 +131,7 @@ be_stage1() {
     be_stage1_built=1
     return 0
   fi
-  "$S0" build "$ROOT/stage1" -o "$STAGE1" > "$OUT/stage1-build.log" 2>&1 || {
+  "$S0" build "$ROOT/compiler" -o "$STAGE1" > "$OUT/stage1-build.log" 2>&1 || {
     cat "$OUT/stage1-build.log"
     exit 1
   }

@@ -203,7 +203,7 @@ pub fn run() -> i32 {
     match parse_slice(argv.as_slice(), &mut a) {
         Result.Ok(help) => {
             if help {
-                io.print("usage: stage1 dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE | --write-baseline FILE]\n");
+                io.print("usage: stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json] [--baseline FILE | --write-baseline FILE]\n");
                 return fmt_cmd.EXIT_OK;
             }
         }
@@ -212,7 +212,7 @@ pub fn run() -> i32 {
     match loops_cmd.check_root(a.root.as_str()) {
         Result.Ok(_) => {}
         Result.Err(m) => {
-            io.eprint(f"stage1: {m}\n");
+            io.eprint(f"stave: {m}\n");
             return fmt_cmd.EXIT_USAGE;
         }
     }
@@ -224,20 +224,20 @@ pub fn run() -> i32 {
                 let (valid, _) = text.utf8_valid_up_to(raw.as_slice());
                 if valid < raw.len() {
                     let m = fmt_cmd.os_message(io.Error.InvalidData);
-                    io.eprint(f"stage1: baseline {bp}: {m}\n");
+                    io.eprint(f"stave: baseline {bp}: {m}\n");
                     return fmt_cmd.EXIT_USAGE;
                 }
                 match dup_out.parse_baseline(raw.as_slice()) {
                     Result.Ok(b) => { base_parsed = Option.Some(b); }
                     Result.Err(e) => {
-                        io.eprint(f"stage1: baseline {bp}: {e}\n");
+                        io.eprint(f"stave: baseline {bp}: {e}\n");
                         return fmt_cmd.EXIT_USAGE;
                     }
                 }
             }
             Result.Err(e) => {
                 let m = fmt_cmd.os_message(e);
-                io.eprint(f"stage1: baseline {bp}: {m}\n");
+                io.eprint(f"stave: baseline {bp}: {m}\n");
                 return fmt_cmd.EXIT_USAGE;
             }
         }
@@ -247,7 +247,7 @@ pub fn run() -> i32 {
         Option.Some(t) => { target = t; }
         Option.None => {
             let t = a.target.as_str();
-            io.eprint(f"stage1: target {t} is not supported by stage1\n");
+            io.eprint(f"stave: target {t} is not supported\n");
             return fmt_cmd.EXIT_USAGE;
         }
     }
@@ -255,7 +255,7 @@ pub fn run() -> i32 {
     match loops_cmd.library_dir() {
         Result.Ok(d) => { lib = d; }
         Result.Err(m) => {
-            io.eprint(f"stage1: {m}\n");
+            io.eprint(f"stave: {m}\n");
             return fmt_cmd.EXIT_USAGE;
         }
     }
@@ -367,7 +367,7 @@ pub fn run() -> i32 {
             Result.Ok(_) => { return fmt_cmd.EXIT_OK; }
             Result.Err(e) => {
                 let m = fmt_cmd.os_message(e);
-                io.eprint(f"stage1: cannot write {wp}: {m}\n");
+                io.eprint(f"stave: cannot write {wp}: {m}\n");
                 return fmt_cmd.EXIT_USAGE;
             }
         }

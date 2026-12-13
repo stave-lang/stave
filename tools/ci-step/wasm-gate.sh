@@ -44,17 +44,17 @@ if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
     echo "wasm-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
     exit 2
   fi
-  timeout 1800 "$S1" build "$ROOT/stage1/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
+  timeout 1800 "$S1" build "$ROOT/compiler/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
     cat "$OUT/build-betool.log" >&2
     exit 1
   }
 elif [ ! -d "$ROOT/crates/stave-cli" ]; then
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" > "$OUT/build-stage1.log" 2>&1 || {
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" > "$OUT/build-stage1.log" 2>&1 || {
     cat "$OUT/build-stage1.log" >&2
     exit 1
   }
-  timeout 1800 "$S1" build "$ROOT/stage1/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
+  timeout 1800 "$S1" build "$ROOT/compiler/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
     cat "$OUT/build-betool.log" >&2
     exit 1
   }
@@ -65,11 +65,11 @@ else
     cargo build -q --locked -p stave-cli
   fi
 
-  timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" > "$OUT/build-stage1.log" 2>&1 || {
+  timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" > "$OUT/build-stage1.log" 2>&1 || {
     cat "$OUT/build-stage1.log" >&2
     exit 1
   }
-  timeout 1800 "$S0" build "$ROOT/stage1/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
+  timeout 1800 "$S0" build "$ROOT/compiler/betool" -o "$BETOOL" > "$OUT/build-betool.log" 2>&1 || {
     cat "$OUT/build-betool.log" >&2
     exit 1
   }

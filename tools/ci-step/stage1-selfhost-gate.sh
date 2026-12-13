@@ -90,18 +90,18 @@ for mode in debug release; do
   else
     s1_0="$d/stage1_0"
     echo "stage1-selfhost-gate: [$mode] stage0 -> stage1_0"
-    timeout 1800 "$S0" build $flag "$ROOT/stage1" -o "$s1_0" >"$d/b0.log" 2>&1 || {
+    timeout 1800 "$S0" build $flag "$ROOT/compiler" -o "$s1_0" >"$d/b0.log" 2>&1 || {
       cat "$d/b0.log" >&2
       exit 1
     }
   fi
   echo "stage1-selfhost-gate: [$mode] stage1_0 -> stage1_1"
-  run_s1_t 1800 "$s1_0" build $flag "$ROOT/stage1" -o "$d/stage1_1" >"$d/b1.log" 2>&1 || {
+  run_s1_t 1800 "$s1_0" build $flag "$ROOT/compiler" -o "$d/stage1_1" >"$d/b1.log" 2>&1 || {
     cat "$d/b1.log" >&2
     exit 1
   }
   echo "stage1-selfhost-gate: [$mode] stage1_1 -> stage1_2"
-  run_s1_t 1800 "$d/stage1_1" build $flag "$ROOT/stage1" -o "$d/stage1_2" >"$d/b2.log" 2>&1 || {
+  run_s1_t 1800 "$d/stage1_1" build $flag "$ROOT/compiler" -o "$d/stage1_2" >"$d/b2.log" 2>&1 || {
     cat "$d/b2.log" >&2
     exit 1
   }
@@ -121,17 +121,17 @@ S1_DBG="$OUT/debug/stage1_1"
 S1_REL="$OUT/release/stage1_1"
 
 # Spot-check fmt, check, and lib refusal on `stage1/prims/seq`.
-run_s1 "$S1_DBG" fmt --check "$ROOT/stage1/prims/seq"
-run_s1 "$S1_DBG" check "$ROOT/stage1/prims/seq"
+run_s1 "$S1_DBG" fmt --check "$ROOT/compiler/prims/seq"
+run_s1 "$S1_DBG" check "$ROOT/compiler/prims/seq"
 lib_rc=0
-run_s1 "$S1_DBG" build "$ROOT/stage1/prims/seq" -o "$OUT/spot/seq_lib" >"$OUT/spot/seq_lib.err" 2>&1 || lib_rc=$?
+run_s1 "$S1_DBG" build "$ROOT/compiler/prims/seq" -o "$OUT/spot/seq_lib" >"$OUT/spot/seq_lib.err" 2>&1 || lib_rc=$?
 if [ "$lib_rc" != 2 ]; then
   echo "FAIL: stage1_1 build lib exited $lib_rc, expected 2" >&2
   cat "$OUT/spot/seq_lib.err" >&2
   exit 1
 fi
 if run_s1 "$S1_DBG" test --help >/dev/null 2>&1; then
-  run_s1 "$S1_DBG" test "$ROOT/stage1/prims/seq"
+  run_s1 "$S1_DBG" test "$ROOT/compiler/prims/seq"
 fi
 
 # Spot-check E0108 precedence vs check.

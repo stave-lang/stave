@@ -169,7 +169,7 @@ build_with() {
   bw_flag=""
   [ "$2" != release ] || bw_flag="--release"
   # shellcheck disable=SC2086
-  if ! run 1800 "$1" build $bw_flag "$ROOT/stage1" -o "$3" >"$4" 2>&1; then
+  if ! run 1800 "$1" build $bw_flag "$ROOT/compiler" -o "$3" >"$4" 2>&1; then
     tail -n 40 "$4" >&2
     return 1
   fi
@@ -228,8 +228,8 @@ cmd_make() {
   need_host
   command -v xz >/dev/null 2>&1 || die "xz not found"
   if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    s_dirty=$(git status --porcelain -- stage1 std runtime) || die "git status failed"
-    [ -z "$s_dirty" ] || die "stage1, std, or runtime have uncommitted changes: the seed ships with a committed tree"
+    s_dirty=$(git status --porcelain -- compiler std runtime) || die "git status failed"
+    [ -z "$s_dirty" ] || die "compiler, std, or runtime have uncommitted changes: the seed ships with a committed tree"
     source=$(git rev-parse HEAD)
     if [ -n "${STAVE_SEED_SOURCE:-}" ] && [ "$STAVE_SEED_SOURCE" != "$source" ]; then
       die "STAVE_SEED_SOURCE=$STAVE_SEED_SOURCE does not match HEAD ($source)"
@@ -363,7 +363,7 @@ cmd_verify_rotation() {
   fi
   [ "$new_parent" = "$old_sha" ] || die "$PIN: parent is $new_parent, the pin at $base is $old_sha"
   git cat-file -e "$new_source^{commit}" 2>/dev/null || die "$PIN: source commit $new_source is not in this clone"
-  git diff --quiet "$new_source" HEAD -- stage1 std runtime || die "stage1, std, or runtime differ from source commit $new_source: a seed ships with the tree it was built from"
+  git diff --quiet "$new_source" HEAD -- compiler std runtime || die "compiler, std, or runtime differ from source commit $new_source: a seed ships with the tree it was built from"
   fetch_pin "$d/SEED.old"
   old_path="$seed_path"
   echo "seed: rotation: old seed -> A"

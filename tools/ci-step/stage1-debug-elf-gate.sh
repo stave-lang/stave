@@ -73,7 +73,7 @@ if [ "${1:-}" = "--one" ]; then
     verdict="stage0 exit $r0"
   elif [ "$r1" = 0 ]; then
     if cmp -s "$d/exe0" "$d/exe1"; then verdict=equal; else verdict=differs; fi
-  elif [ "$r1" = 2 ] && grep -q '^stage1: ' "$d/s1.err"; then
+  elif [ "$r1" = 2 ] && grep -q '^stave: ' "$d/s1.err"; then
     verdict="stage1 refuses"
   else
     verdict="stage1 exit $r1"
@@ -95,7 +95,7 @@ if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli
 rm -rf "$OUT/w"
 mkdir -p "$OUT/w"
 if [ -z "$S1_BIN" ]; then
-  timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+  timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
     cat "$OUT/build.log" >&2
     exit 1
   }

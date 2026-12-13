@@ -56,13 +56,13 @@ test fn diff_is_a_sorted_multiset_difference() {
 test fn only_a_refusal_line_names_a_stage() {
     let mut line = vec.Vec::<u8>.new();
     fmt_cmd.push_refusal(&mut line, "typeck", mem.str_bytes("x"));
-    debug.assert(text.eq_str(line.as_slice(), "stage1: `typeck` is not implemented yet for this program: x\n"), "the refusal line");
+    debug.assert(text.eq_str(line.as_slice(), "stave: `typeck` is not implemented yet for this program: x\n"), "the refusal line");
     debug.assert(text.eq_str(fmt_cmd.refused_stage(line.as_slice()).unwrap().as_bytes(), "typeck"), "read back");
-    let others = ["stage1: building a library (`kind = \"lib\"`) is not implemented yet\n", "stage1: the program has no `fn main` in its root module: nothing to build\n", "stage1: not supported: x\n", "stage1: borrowck is not implemented yet for this program: x\n", "stage1: `typeck` is not implemented yet\n", "", "error: x\nstage1: `` is not implemented yet for this program: x\n"];
+    let others = ["stave: building a library (`kind = \"lib\"`) is not implemented yet\n", "stave: the program has no `fn main` in its root module: nothing to build\n", "stave: not supported: x\n", "stave: borrowck is not implemented yet for this program: x\n", "stave: `typeck` is not implemented yet\n", "", "error: x\nstave: `` is not implemented yet for this program: x\n"];
     for k in 0..others.len() {
         debug.assert(fmt_cmd.refused_stage(mem.str_bytes(others[k])).is_none(), "no refusal");
     }
-    debug.assert(fmt_cmd.refused_stage(mem.str_bytes("stage1: `mir` is not implemented yet for this program: a\nstage1: other\n")).is_none(), "the last line only");
+    debug.assert(fmt_cmd.refused_stage(mem.str_bytes("stave: `mir` is not implemented yet for this program: a\nstave: other\n")).is_none(), "the last line only");
 }
 
 fn spec_of(exp: harness.Observed) -> conf_spec.Spec {
@@ -73,7 +73,7 @@ fn spec_of(exp: harness.Observed) -> conf_spec.Spec {
 
 test fn a_refused_build_compares_only_final_codes() {
     let none = harness.Observed.new();
-    let ty = mem.str_bytes("stage1: `typeck` is not implemented yet for this program: x\n");
+    let ty = mem.str_bytes("stave: `typeck` is not implemented yet for this program: x\n");
     // a typeck code is not final before typeck: not run
     let s1 = spec_of(rows(&[0u8], &[201u16], &["a.stv"], &[3u32]));
     let v1 = conf_run.judge_incomplete(&s1, mem.str_bytes("typeck"), 2, ty, &none);
@@ -90,15 +90,15 @@ test fn a_refused_build_compares_only_final_codes() {
     // stopped at lowering: borrowck codes are final, an unexpected one fails
     let s3 = spec_of(harness.Observed.new());
     let o3 = rows(&[0u8], &[501u16], &["a.stv"], &[4u32]);
-    let v3 = conf_run.judge_incomplete(&s3, mem.str_bytes("lower"), 2, mem.str_bytes("stage1: `lower` is not implemented yet for this program: x\n"), &o3);
+    let v3 = conf_run.judge_incomplete(&s3, mem.str_bytes("lower"), 2, mem.str_bytes("stave: `lower` is not implemented yet for this program: x\n"), &o3);
     debug.assert(v3.o == conf_run.O_FAILED && v3.details.len() == 3, "unexpected final code");
     // a positive test with nothing final to compare is not run
-    let v4 = conf_run.judge_incomplete(&s3, mem.str_bytes("codegen"), 2, mem.str_bytes("stage1: `codegen` is not implemented yet for this program: x\n"), &none);
+    let v4 = conf_run.judge_incomplete(&s3, mem.str_bytes("codegen"), 2, mem.str_bytes("stave: `codegen` is not implemented yet for this program: x\n"), &none);
     debug.assert(v4.o == conf_run.O_NEEDS && lines_are(&v4.details, &["codegen", "compiler: `codegen` is not implemented yet for this program: x"]), "needs codegen");
 }
 
 test fn a_refused_build_fails_on_any_code_it_printed_unexpected() {
-    let ty = mem.str_bytes("stage1: `typeck` is not implemented yet for this program: x\n");
+    let ty = mem.str_bytes("stave: `typeck` is not implemented yet for this program: x\n");
     let stop_ty = "(stopped before `typeck`, not implemented yet)";
     let cmp_ty = "compiler: `typeck` is not implemented yet for this program: x";
     // a code of the refused stage on the wrong line: unexpected; its expected line is not final
@@ -120,7 +120,7 @@ test fn a_refused_build_fails_on_any_code_it_printed_unexpected() {
     let v4 = conf_run.judge_incomplete(&s4, mem.str_bytes("typeck"), 2, ty, &o1);
     debug.assert(v4.o == conf_run.O_NEEDS && lines_are(&v4.details, &["typeck", cmp_ty]), "expected and printed");
     // a positive test refused at `mir` that printed a borrow error
-    let mi = mem.str_bytes("stage1: `mir` is not implemented yet for this program: x\n");
+    let mi = mem.str_bytes("stave: `mir` is not implemented yet for this program: x\n");
     let o5 = rows(&[0u8], &[501u16], &["mir2_alone.stv"], &[24u32]);
     let v5 = conf_run.judge_incomplete(&spec_of(harness.Observed.new()), mem.str_bytes("mir"), 2, mi, &o5);
     debug.assert(v5.o == conf_run.O_FAILED && lines_are(&v5.details, &["unexpected: error E0501 at mir2_alone.stv:24", "(stopped before `mir`, not implemented yet)", "compiler: `mir` is not implemented yet for this program: x"]), "mir2_alone");
@@ -131,7 +131,7 @@ test fn a_refused_build_fails_on_any_code_it_printed_unexpected() {
 }
 
 test fn a_refused_build_counts_each_code_and_warning() {
-    let ty = mem.str_bytes("stage1: `typeck` is not implemented yet for this program: x\n");
+    let ty = mem.str_bytes("stave: `typeck` is not implemented yet for this program: x\n");
     let cmp_ty = "compiler: `typeck` is not implemented yet for this program: x";
     let once = rows(&[0u8], &[201u16], &["a.stv"], &[3u32]);
     let twice = rows(&[0u8, 0u8], &[201u16, 201u16], &["a.stv", "a.stv"], &[3u32, 3u32]);
@@ -153,7 +153,7 @@ test fn a_refused_build_counts_each_code_and_warning() {
 }
 
 test fn a_failed_refused_build_lists_its_codes_not_final() {
-    let ty = mem.str_bytes("stage1: `typeck` is not implemented yet for this program: x\n");
+    let ty = mem.str_bytes("stave: `typeck` is not implemented yet for this program: x\n");
     let cmp_ty = "compiler: `typeck` is not implemented yet for this program: x";
     let stop = "(stopped before `typeck`, not implemented yet; these codes are final)";
     // a final E0101 missing; the E0201 printed or not: two outputs, two results
@@ -172,37 +172,37 @@ test fn the_inherited_and_recursion_reasons_leave_type_check_codes_open() {
     let names = ["inherited", "recursion", "typeck", "sigs"];
     for k in 0..names.len() {
         let st = names[k];
-        let line = f"stage1: `{st}` is not implemented yet for this program: x\n";
+        let line = f"stave: `{st}` is not implemented yet for this program: x\n";
         let v = conf_run.judge_incomplete(&s, mem.str_bytes(st), 2, line.as_bytes(), &none);
         debug.assert(v.o == conf_run.O_NEEDS && v.details.len() == 3, st);
     }
     // `inherited` runs after borrowck: its codes stay final there, not under `typeck`
     let b = spec_of(rows(&[0u8], &[501u16], &["a.stv"], &[6u32]));
-    let inh = conf_run.judge_incomplete(&b, mem.str_bytes("inherited"), 2, mem.str_bytes("stage1: `inherited` is not implemented yet for this program: x\n"), &none);
+    let inh = conf_run.judge_incomplete(&b, mem.str_bytes("inherited"), 2, mem.str_bytes("stave: `inherited` is not implemented yet for this program: x\n"), &none);
     debug.assert(inh.o == conf_run.O_FAILED && test_kit.has(inh.details.as_slice()[0].as_bytes(), "missing: error E0501 at a.stv:6"), "inherited: a borrowck code is final");
-    let tyb = conf_run.judge_incomplete(&b, mem.str_bytes("typeck"), 2, mem.str_bytes("stage1: `typeck` is not implemented yet for this program: x\n"), &none);
+    let tyb = conf_run.judge_incomplete(&b, mem.str_bytes("typeck"), 2, mem.str_bytes("stave: `typeck` is not implemented yet for this program: x\n"), &none);
     debug.assert(tyb.o == conf_run.O_NEEDS, "typeck: a borrowck code is not final");
     debug.assert(fmt_cmd.is_final(mem.str_bytes("inherited"), fmt_cmd.ST_BORROWCK) && !fmt_cmd.is_final(mem.str_bytes("inherited"), fmt_cmd.ST_TYPECK) && !fmt_cmd.is_final(mem.str_bytes("inherited"), fmt_cmd.ST_LOWER) && !fmt_cmd.is_final(mem.str_bytes("recursion"), fmt_cmd.ST_BORROWCK), "finality");
     debug.assert(fmt_cmd.final_below(mem.str_bytes("inherited")) == fmt_cmd.ST_TYPECK && fmt_cmd.final_below(mem.str_bytes("mir")) == fmt_cmd.ST_BORROWCK && fmt_cmd.final_below(mem.str_bytes("lower")) == fmt_cmd.ST_LOWER, "stage ranks");
     debug.assert(fmt_cmd.final_below(mem.str_bytes("callgraph")) == fmt_cmd.ST_TYPECK && fmt_cmd.final_below(mem.str_bytes("effects")) == fmt_cmd.ST_LOWER && fmt_cmd.final_below(mem.str_bytes("codegen")) == fmt_cmd.ST_LOWER, "the graph's budget ranks with typeck, the report with lower");
     // a name not in the closed list: no rank, nothing final, and no refusal for the runner
     debug.assert(fmt_cmd.final_below(mem.str_bytes("mono")) == fmt_cmd.ST_NONE && !fmt_cmd.is_final(mem.str_bytes("mono"), fmt_cmd.ST_LEX), "an unknown stage makes nothing final");
-    debug.assert(fmt_cmd.refused_stage(mem.str_bytes("stage1: `mono` is not implemented yet for this program: x\n")).is_none(), "an unknown stage is no refusal");
+    debug.assert(fmt_cmd.refused_stage(mem.str_bytes("stave: `mono` is not implemented yet for this program: x\n")).is_none(), "an unknown stage is no refusal");
     let mut re = vec.Vec::<u8>.new();
-    fmt_cmd.push_restaged(&mut re, mem.str_bytes("stage1: `inherited` is not implemented yet for this program: a call\n"), "typeck");
-    debug.assert(text.eq_str(re.as_slice(), "stage1: `typeck` is not implemented yet for this program: a call\n"), "a line said again under another stage");
+    fmt_cmd.push_restaged(&mut re, mem.str_bytes("stave: `inherited` is not implemented yet for this program: a call\n"), "typeck");
+    debug.assert(text.eq_str(re.as_slice(), "stave: `typeck` is not implemented yet for this program: a call\n"), "a line said again under another stage");
 }
 
 test fn only_a_refusal_is_a_gap_every_other_exit_2_fails() {
     let none = harness.Observed.new();
     let pos = spec_of(harness.Observed.new());
-    let lib = conf_run.judge_build(&pos, 2, mem.str_bytes("stage1: the program has no `fn main` in its root module: nothing to build\n"), &none);
+    let lib = conf_run.judge_build(&pos, 2, mem.str_bytes("stave: the program has no `fn main` in its root module: nothing to build\n"), &none);
     debug.assert(lib.o == conf_run.O_FAILED && lines_are(&lib.details, &["compiler: the program has no `fn main` in its root module: nothing to build", "compiler exit 2, expected 0"]), "a library root fails as stage0's");
-    let unk = conf_run.judge_build(&pos, 2, mem.str_bytes("stage1: cannot write x\n"), &none);
+    let unk = conf_run.judge_build(&pos, 2, mem.str_bytes("stave: cannot write x\n"), &none);
     debug.assert(unk.o == conf_run.O_FAILED && lines_are(&unk.details, &["compiler: cannot write x", "compiler exit 2, expected 0"]), "any other exit 2 fails");
-    let gap = conf_run.judge_build(&pos, 2, mem.str_bytes("stage1: `mir` is not implemented yet for this program: match\n"), &none);
+    let gap = conf_run.judge_build(&pos, 2, mem.str_bytes("stave: `mir` is not implemented yet for this program: match\n"), &none);
     debug.assert(gap.o == conf_run.O_NEEDS && lines_are(&gap.details, &["mir", "compiler: `mir` is not implemented yet for this program: match"]), "a refusal needs its stage, its reason kept");
-    let ice = conf_run.judge_build(&pos, 3, mem.str_bytes("stage1: internal compiler error: x\n"), &none);
+    let ice = conf_run.judge_build(&pos, 3, mem.str_bytes("stave: internal compiler error: x\n"), &none);
     debug.assert(ice.o == conf_run.O_FAILED && lines_are(&ice.details, &["compiler: internal compiler error: x", "compiler exit 3 (internal compiler error), expected 0"]), "exit 3");
     debug.assert(conf_run.judge_build(&pos, 0, &[0u8][0..0], &none).o == conf_run.O_PASSED, "a clean build passes its part");
     let neg = spec_of(rows(&[0u8], &[201u16], &["a.stv"], &[3u32]));
@@ -214,14 +214,14 @@ test fn a_target_without_front_end_is_judged_on_its_parse() {
     // a typeck code: not final after parsing
     let neg = spec_of(rows(&[0u8], &[202u16], &["a.stv"], &[5u32]));
     let v1 = conf_run.judge_parsed_only(&neg, "gpu-sm86", 0, mem.str_bytes(""), &none);
-    debug.assert(v1.o == conf_run.O_NEEDS && lines_are(&v1.details, &["resolve", "missing, not final: error E0202 at a.stv:5", "compiler: `resolve` is not implemented yet for this program: target `gpu-sm86` has no stage1 front end"]), "needs resolve");
+    debug.assert(v1.o == conf_run.O_NEEDS && lines_are(&v1.details, &["resolve", "missing, not final: error E0202 at a.stv:5", "compiler: `resolve` is not implemented yet for this program: target `gpu-sm86` has no front end"]), "needs resolve");
     // a parse code is final: present, the test still needs the stages after parsing; absent, it
     // fails
     let p = spec_of(rows(&[0u8], &[4u16], &["a.stv"], &[2u32]));
     let v2 = conf_run.judge_parsed_only(&p, "gpu-sm86", 1, mem.str_bytes(""), &rows(&[0u8], &[4u16], &["a.stv"], &[2u32]));
-    debug.assert(v2.o == conf_run.O_NEEDS && lines_are(&v2.details, &["resolve", "compiler: `resolve` is not implemented yet for this program: target `gpu-sm86` has no stage1 front end"]), "parse error found: needs resolve, never ok");
+    debug.assert(v2.o == conf_run.O_NEEDS && lines_are(&v2.details, &["resolve", "compiler: `resolve` is not implemented yet for this program: target `gpu-sm86` has no front end"]), "parse error found: needs resolve, never ok");
     let v3 = conf_run.judge_parsed_only(&p, "gpu-sm86", 0, mem.str_bytes(""), &none);
-    debug.assert(v3.o == conf_run.O_FAILED && lines_are(&v3.details, &["missing: error E0004 at a.stv:2", "(stopped before `resolve`, not implemented yet; these codes are final)", "compiler: `resolve` is not implemented yet for this program: target `gpu-sm86` has no stage1 front end"]), "parse error missing");
+    debug.assert(v3.o == conf_run.O_FAILED && lines_are(&v3.details, &["missing: error E0004 at a.stv:2", "(stopped before `resolve`, not implemented yet; these codes are final)", "compiler: `resolve` is not implemented yet for this program: target `gpu-sm86` has no front end"]), "parse error missing");
     // a positive test with nothing final to compare: not run
     let pos = spec_of(harness.Observed.new());
     debug.assert(conf_run.judge_parsed_only(&pos, "gpu-sm86", 0, mem.str_bytes(""), &none).o == conf_run.O_NEEDS, "positive: needs resolve");
@@ -243,7 +243,7 @@ test fn args_take_release_and_compiler_choices() {
         c.push(string.String.from_str(bads[k]));
         match conf_run.release_from_args(c.as_slice()) {
             Result.Ok(_) => { debug.assert(false, bads[k]); }
-            Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), "not supported by the stage1 test compiler"), bads[k]); }
+            Result.Err(m) => { debug.assert(test_kit.has(m.as_bytes(), "not supported by the test compiler"), bads[k]); }
         }
     }
 }

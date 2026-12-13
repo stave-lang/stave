@@ -19,7 +19,7 @@ corpus_roots() {
   for _b in $(printf '%s\n' "$ROOT"/bench/kernels/* "$ROOT"/bench/simd/* | LC_ALL=C sort); do
     if [ -f "$_b/stave.toml" ] || { [ -f "$_b" ] && [ "${_b%.stv}" != "$_b" ]; }; then echo "$_b"; fi
   done
-  echo "$ROOT/stage1"
+  echo "$ROOT/compiler"
 }
 
 # corpus_norm_root FILE: when STAVE_GOLDEN != off, replaces embedded "$ROOT/" paths in IR text

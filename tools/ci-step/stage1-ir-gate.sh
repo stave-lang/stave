@@ -132,18 +132,18 @@ fi
 
 mkdir -p "$OUT"
 if [ "$STAVE_GOLDEN" != off ] && [ -n "${STAVE_STAGE1_BIN:-}" ]; then
-  "$S1" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+  "$S1" build "$ROOT/compiler/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
 elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
-  "$S1" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  "$S1" build "$ROOT/compiler/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
 else
   if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-  "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  "$S0" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
   if [ "$STAVE_GOLDEN" = off ]; then
-    "$S0" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+    "$S0" build "$ROOT/compiler/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
   else
-    "$S1" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
+    "$S1" build "$ROOT/compiler/irmut" -o "$OUT/irmut" >"$OUT/irmut-build.log" 2>&1 || { cat "$OUT/irmut-build.log"; exit 1; }
   fi
 fi
 
@@ -293,7 +293,7 @@ done <<'EOF'
 2|unknown or repeated flag `--passes=full`|--passes=base --passes=full @IN@
 2|unknown or repeated flag `--passes=none`|--passes=none @IN@
 2|unknown or repeated flag `--verify`|--verify @IN@
-2|stage1: usage: stage1 ir opt|--verify-phases
+2|stave: usage: stave ir opt|--verify-phases
 2|unknown or repeated flag `|@IN@ @IN@
 2|cannot read|@DIR@/none.ir
 1|error: ir opt reads a `release checked` module|@DIR@/debug.ir
@@ -301,12 +301,12 @@ done <<'EOF'
 1|error: ir opt reads a `release checked` module|--passes=base @OPT@
 1|bad.ir:|@DIR@/bad.ir
 EOF
-echo "stage1-ir-gate: opt command line $cliok / $clicases cases exit and report as cli-stage1.md says"
+echo "stage1-ir-gate: opt command line $cliok / $clicases cases exit and report as cli.md says"
 
 LIST="$OUT/roots.txt"
 {
   corpus_roots "$OUT"
-} | awk -v k="$K" -v n="$N" -v heavy="$ROOT/stage1" -v hw=250 '
+} | awk -v k="$K" -v n="$N" -v heavy="$ROOT/compiler" -v hw=250 '
   { root[NR] = $0; if ($0 == heavy) h = NR }
   END {
     for (i = 1; i <= n; i++) load[i] = 0

@@ -161,7 +161,7 @@ if [ -z "${STAGE1:-}" ]; then
   else
     cargo build -q --locked -p stave-cli
   fi
-  timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" > "$OUT/build.log" 2>&1 || {
+  timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" > "$OUT/build.log" 2>&1 || {
     cat "$OUT/build.log" >&2
     exit 1
   }

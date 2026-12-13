@@ -14,7 +14,7 @@ if [ "$STAVE_GOLDEN" = off ]; then
     echo "stage1-be-gate: x64vex: stage0 wrote no golden cases"
     fail=1
   elif ! { STAVE_X64VEX_GOLD="$D/gold.txt" STAVE_X64VEX_OUT="$D/report.txt" \
-    "$S0" test "$ROOT/stage1/x64" --filter test_enc_vex.golden --exact >"$D/test.log" 2>&1 || true
+    "$S0" test "$ROOT/compiler/x64" --filter test_enc_vex.golden --exact >"$D/test.log" 2>&1 || true
     [ -s "$D/report.txt" ]; }; then
     cat "$D/test.log"
     echo "stage1-be-gate: x64vex: the stage1 comparison did not run"
@@ -38,7 +38,7 @@ if [ "$STAVE_GOLDEN" = off ]; then
   fi
   # A case ends at its first error, so the golden text cannot show what a rejected step wrote: the
   # test fn below runs every encoder on operands it rejects and checks that nothing was written.
-  "$S0" test "$ROOT/stage1/x64" --filter test_enc_vex.rejected_forms_write_nothing --exact >"$D/unit.log" 2>&1 || true
+  "$S0" test "$ROOT/compiler/x64" --filter test_enc_vex.rejected_forms_write_nothing --exact >"$D/unit.log" 2>&1 || true
   if ! grep -q '^ok *test test_enc_vex.rejected_forms_write_nothing$' "$D/unit.log"; then
     cat "$D/unit.log"
     echo "stage1-be-gate: x64vex: a rejected encoding wrote bytes or relocations"
@@ -47,7 +47,7 @@ if [ "$STAVE_GOLDEN" = off ]; then
 else
   be_stage1
   if ! { env -u STAVE_X64VEX_GOLD STAVE_X64VEX_OUT="$D/report.txt" \
-    "$STAGE1" test "$ROOT/stage1/x64" --filter test_enc_vex.golden --exact >"$D/test.log" 2>&1 || true
+    "$STAGE1" test "$ROOT/compiler/x64" --filter test_enc_vex.golden --exact >"$D/test.log" 2>&1 || true
     [ -s "$D/report.txt" ]; }; then
     cat "$D/test.log"
     echo "stage1-be-gate: x64vex: the stage1 comparison did not run"
@@ -64,7 +64,7 @@ else
     fi
     golden_text be x64vex.txt "$D/report.txt" || fail=1
   fi
-  "$STAGE1" test "$ROOT/stage1/x64" --filter test_enc_vex.rejected_forms_write_nothing --exact >"$D/unit.log" 2>&1 || true
+  "$STAGE1" test "$ROOT/compiler/x64" --filter test_enc_vex.rejected_forms_write_nothing --exact >"$D/unit.log" 2>&1 || true
   if ! grep -q '^ok *test test_enc_vex.rejected_forms_write_nothing$' "$D/unit.log"; then
     cat "$D/unit.log"
     echo "stage1-be-gate: x64vex: a rejected encoding wrote bytes or relocations"

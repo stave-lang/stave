@@ -57,13 +57,13 @@ mkdir -p "$OUT/w"
 if [ -z "$S1_BIN" ]; then
   if [ -d "$ROOT/crates/stave-cli" ]; then
     if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
-    STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+    STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
       cat "$OUT/build.log" >&2
       exit 1
     }
   else
     seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || {
+    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || {
       cat "$OUT/build.log" >&2
       exit 1
     }
@@ -101,7 +101,7 @@ group() {
   # shellcheck disable=SC2086
   STAVE_STD_DIR="$std" timeout 300 "$S1" check "$DUMPS/$g_case/input" --target x86_64-linux $g_flag \
     --dump="$g_dumps" --dump-dir "$g_dir" >"$g_dir.out" 2>"$g_dir.err" </dev/null || g_rc=$?
-  g_why=$(grep -m1 '^stage1: ' "$g_dir.err" || true)
+  g_why=$(grep -m1 '^stave: ' "$g_dir.err" || true)
   if [ "$g_rc" -gt 2 ] || { [ "$g_rc" = 2 ] && [ -z "$g_why" ]; }; then
     note "$g_case" "($g_tag run)" different "exit $g_rc: $(head -c 200 "$g_dir.err" | tr '\n\t' '  ')"
   fi
@@ -114,7 +114,7 @@ group() {
       if [ "$g_w" = opt.txt ]; then
         g_orc=0
         timeout 300 "$S1" ir opt --passes=base "$g_dir/ir.txt" >"$g_dir/opt.txt" 2>"$g_dir/opt.err" </dev/null || g_orc=$?
-        g_owhy=$(grep -m1 '^stage1: ' "$g_dir/opt.err" || true)
+        g_owhy=$(grep -m1 '^stave: ' "$g_dir/opt.err" || true)
         if [ "$g_orc" != 0 ]; then
           if [ "$g_orc" = 2 ] && [ -n "$g_owhy" ]; then
             note "$g_case" "$g_g" refused "$g_owhy"

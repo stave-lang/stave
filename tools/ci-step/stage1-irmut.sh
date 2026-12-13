@@ -54,7 +54,7 @@ if [ "$STAVE_GOLDEN" != off ] && [ -n "$S1_BIN" ]; then
 elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
   mkdir -p "$OUT"
-  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/stage1" -o "$OUT/stage1" >"$OUT/build-stage1.log" 2>&1 || { cat "$OUT/build-stage1.log"; exit 1; }
+  PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$OUT/stage1" >"$OUT/build-stage1.log" 2>&1 || { cat "$OUT/build-stage1.log"; exit 1; }
   BUILDER="$OUT/stage1"
 else
   if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
@@ -66,8 +66,8 @@ if [ ! -x "$BUILDER" ]; then
 fi
 mkdir -p "$OUT"
 rm -rf "$OUT/s0" "$OUT/s1"
-"$BUILDER" test "$ROOT/stage1/irmut" >"$OUT/test.log" 2>&1 || { cat "$OUT/test.log"; exit 1; }
-"$BUILDER" build "$ROOT/stage1/irmut" -o "$OUT/irmut" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+"$BUILDER" test "$ROOT/compiler/irmut" >"$OUT/test.log" 2>&1 || { cat "$OUT/test.log"; exit 1; }
+"$BUILDER" build "$ROOT/compiler/irmut" -o "$OUT/irmut" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 
 for f in "$ROOT"/tests/conformance/dumps/*/*.txt "$ROOT"/tests/ir/print_golden/*.ir; do
   [ -f "$f" ] && [ "$(wc -c < "$f")" -le 65536 ] && [ "$(head -c 9 "$f")" = "stave.ir " ] && echo "$f"

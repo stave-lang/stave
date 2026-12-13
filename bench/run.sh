@@ -179,7 +179,7 @@ else
   if [ ! -x "$STAVE" ]; then
     mkdir -p target/stage1-run
     _seed=$(sh tools/ci-step/seed.sh fetch) || die "seed fetch failed"
-    PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build stage1 -o "$STAVE" >&2 || die "stage1 build failed"
+    PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build compiler -o "$STAVE" >&2 || die "stave build failed"
   fi
 fi
 export STAVE_STD_DIR="$PWD"

@@ -22,9 +22,9 @@ s/"([^"\\]|\\.)*"|'([^'\\]|\\.)[^']*'/""/g
 s|//.*||
 EOF
 # FILE:LINE:CODE of every source line
-grep -rn --include='*.stv' '' stage1 | LC_ALL=C sort -t: -k1,1 -k2,2n |
+grep -rn --include='*.stv' '' compiler | LC_ALL=C sort -t: -k1,1 -k2,2n |
   LC_ALL=C sed -E -f "$OUT/cut.sed" > "$OUT/code.txt"
-[ -s "$OUT/code.txt" ] || { echo "stage1-rules: no stage1 source found" >&2; exit 1; }
+[ -s "$OUT/code.txt" ] || { echo "stage1-rules: no compiler source found" >&2; exit 1; }
 
 fail=0
 # rule WHAT PATTERN: no line of code matches PATTERN.
@@ -41,12 +41,12 @@ origin="(copy +)?$name"
 # clause of the fn, or `;`
 rule 'parameter `from` clause' "(^|[^A-Za-z0-9_])from +$origin( *\+ *$origin)* *[,)]"
 rule 'stored borrow (a `Vec` of references)' '(^|[^A-Za-z0-9_])Vec(::)?<[^>;{]*&'
-rule "the signatures' type table named by lowering" '^stage1/src/(lw(_[a-z_]+)?|mono|inst|dump_lir)\.stv:[0-9]+:.*(^|[^A-Za-z0-9_])cx\.tab([^A-Za-z0-9_]|$)'
-rule 'witness.stv must stay data-only (0 fn definitions)' '^stage1/ir/src/witness\.stv:[0-9]+:.*(^|[^A-Za-z0-9_])fn([^A-Za-z0-9_]|$)'
-rule 'witness checker and remover must stay isolated from passes/prover/arith/cfg' '^stage1/ir/src/(wcheck|wremove)\.stv:[0-9]+:.*((^|[^A-Za-z0-9_])(bfacts|bsummary|baudit|bprove|bfindings|traps|verify|arith|vtypes|canon|cfg)([^A-Za-z0-9_]|$)|\.width *\()'
+rule "the signatures' type table named by lowering" '^compiler/src/(lw(_[a-z_]+)?|mono|inst|dump_lir)\.stv:[0-9]+:.*(^|[^A-Za-z0-9_])cx\.tab([^A-Za-z0-9_]|$)'
+rule 'witness.stv must stay data-only (0 fn definitions)' '^compiler/ir/src/witness\.stv:[0-9]+:.*(^|[^A-Za-z0-9_])fn([^A-Za-z0-9_]|$)'
+rule 'witness checker and remover must stay isolated from passes/prover/arith/cfg' '^compiler/ir/src/(wcheck|wremove)\.stv:[0-9]+:.*((^|[^A-Za-z0-9_])(bfacts|bsummary|baudit|bprove|bfindings|traps|verify|arith|vtypes|canon|cfg)([^A-Za-z0-9_]|$)|\.width *\()'
 
-if grep -E '^stage1/ir/src/(wcheck|wremove)\.stv:[0-9]+: *(pub +)?import +' "$OUT/code.txt" |
-  grep -Ev '^stage1/ir/src/(wcheck|wremove)\.stv:[0-9]+: *(pub +)?import +(model|types|known|witness|generated\.ir_text_terminals|prims\.(col|ragged)|std\.[A-Za-z0-9_]+)( +as +[A-Za-z0-9_]+)?; *$' > "$OUT/hits.txt"; then
+if grep -E '^compiler/ir/src/(wcheck|wremove)\.stv:[0-9]+: *(pub +)?import +' "$OUT/code.txt" |
+  grep -Ev '^compiler/ir/src/(wcheck|wremove)\.stv:[0-9]+: *(pub +)?import +(model|types|known|witness|generated\.ir_text_terminals|prims\.(col|ragged)|std\.[A-Za-z0-9_]+)( +as +[A-Za-z0-9_]+)?; *$' > "$OUT/hits.txt"; then
   echo "stage1-rules: wcheck.stv / wremove.stv import outside allowed core IR data modules:"
   cat "$OUT/hits.txt"
   fail=1
@@ -55,9 +55,9 @@ fi
 # The recursion stage1 still has, as `FILE COUNT` in file order. A new `rec fn` fails, and so
 # does a count that dropped, so the list only shrinks.
 cat > "$OUT/rec.want" <<'EOF'
-stage1/src/consteval.stv 1
-stage1/src/files.stv 1
-stage1/src/manifest.stv 1
+compiler/src/consteval.stv 1
+compiler/src/files.stv 1
+compiler/src/manifest.stv 1
 EOF
 { grep -E '(^|[^A-Za-z0-9_])rec +fn([^A-Za-z0-9_]|$)' "$OUT/code.txt" || true; } |
   cut -d: -f1 | uniq -c | awk '{ print $2, $1 }' > "$OUT/rec.got"

@@ -14,13 +14,13 @@
 set -eu
 cd "$(dirname "$0")/../.."
 list() {
-  for f in stage1/src/lw.stv stage1/src/lw_*.stv stage1/src/mono.stv stage1/src/dump_lir.stv; do
+  for f in compiler/src/lw.stv compiler/src/lw_*.stv compiler/src/mono.stv compiler/src/dump_lir.stv; do
     case "$f" in
-      stage1/src/lw.stv|stage1/src/lw_fn_st.stv|stage1/src/lw_build_st.stv|stage1/src/lw_job_st.stv|stage1/src/lw_known.stv) all=1 ;;
+      compiler/src/lw.stv|compiler/src/lw_fn_st.stv|compiler/src/lw_build_st.stv|compiler/src/lw_job_st.stv|compiler/src/lw_known.stv) all=1 ;;
       *_st.stv) continue ;;
       *) all=0 ;;
     esac
-    awk -v f="${f#stage1/src/}" -v all="$all" '
+    awk -v f="${f#compiler/src/}" -v all="$all" '
       { l = $0; sub(/^[ \t]+/, "", l) }
       l ~ /^pub fn / { sub(/ \{$/, "", l); print f ": " l; next }
       all == 1 && (l ~ /^pub const / || l ~ /^pub [a-z_0-9]+: /) { sub(/,$/, "", l); print f ": " l }' "$f"

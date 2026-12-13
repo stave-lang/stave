@@ -779,12 +779,12 @@ pub fn dump_bit(st: &[u8]) -> Result<u32, string.String> {
     if text.eq_str(st, "diags") { return Result.Ok(D_DIAGS); }
     if text.eq_str(st, "stats") { return Result.Ok(D_STATS); }
     let s = text.string_of(st);
-    return Result.Err(f"dump `{s}` is not implemented in stage1");
+    return Result.Err(f"dump `{s}` is not implemented");
 }
 
 fn push_io_err(action: &str, path: &str, e: io.Error, err: &mut vec.Vec<u8>) {
     let m = fmt_cmd.os_message(e);
-    let s = f"stage1: cannot {action} {path}: {m}\n";
+    let s = f"stave: cannot {action} {path}: {m}\n";
     err.extend_from_slice(s.as_bytes());
 }
 

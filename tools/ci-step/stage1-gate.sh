@@ -234,17 +234,17 @@ EFFECTS_EXACT_MIN=1294
 # stage0's (tools/ci-step/stage1-gate-effects-open.txt).
 EFFECTS_OPEN="$(awk '!/^#/' "$ROOT/tools/ci-step/stage1-gate-effects-open.txt" | tr '\n' ' ')"
 WCALL_REFUSED_MAX=0
-WCALL_LINE='stage1: `typeck` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved'
+WCALL_LINE='stave: `typeck` is not implemented yet for this program: the call graph is not whole: a call whose callee is not resolved'
 LIMIT_REFUSED_MAX=0
 INH_REFUSED_MAX=0
-INH_LINE="stage1: \`inherited\` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic"
-BODY_LINE='stage1: `typeck` is not implemented yet for this program: a body error without its diagnostic'
-LIMIT_LINE="stage1: \`typeck\` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits"
+INH_LINE="stave: \`inherited\` is not implemented yet for this program: a call whose instance's features stage0 may reject, without its diagnostic"
+BODY_LINE='stave: `typeck` is not implemented yet for this program: a body error without its diagnostic'
+LIMIT_LINE="stave: \`typeck\` is not implemented yet for this program: the call graph is not whole: an instance past stage0's instantiation limits"
 TC_REFUSED_MAX=0
-SIZE_LINE='stage1: `typeck` is not implemented yet for this program: a fn whose values or frame may pass the byte limits, sized by stage0'\''s checker as this stage does not'
-INST_LINE='stage1: `typeck` is not implemented yet for this program: a generic instance or drop glue whose types reach a type nested too deep or a by-value cycle, without its diagnostic'
-LITARG_LINE='stage1: `typeck` is not implemented yet for this program: a struct or enum whose generic arguments hold the error type, its literal or variant typed by stage0'\''s checker as this stage does not'
-LOOKUP_LINE='stage1: `typeck` is not implemented yet for this program: a method lookup whose impls the `view` rule refuses, decided by stage0'\''s checker as this stage does not'
+SIZE_LINE='stave: `typeck` is not implemented yet for this program: a fn whose values or frame may pass the byte limits, sized by stage0'\''s checker as this stage does not'
+INST_LINE='stave: `typeck` is not implemented yet for this program: a generic instance or drop glue whose types reach a type nested too deep or a by-value cycle, without its diagnostic'
+LITARG_LINE='stave: `typeck` is not implemented yet for this program: a struct or enum whose generic arguments hold the error type, its literal or variant typed by stage0'\''s checker as this stage does not'
+LOOKUP_LINE='stave: `typeck` is not implemented yet for this program: a method lookup whose impls the `view` rule refuses, decided by stage0'\''s checker as this stage does not'
 EFFECTS_REFUSED_MAX=0
 A64_DIAGS_EQUAL_MIN=123
 S1_SOME='^\{"kind":"diagnostic","code":"E14(02|09|11)"'
@@ -931,7 +931,7 @@ effects_report() {
   "$S1" effects "$3" >"$1/eff.o1" 2>"$1/eff.e1" || fx1=$?
   sed 's/^stage1:/stave:/' "$1/eff.e1" > "$1/eff.e1n"
   fxref=0
-  if [ ! -s "$1/eff.o1" ] && grep -qE '^stage1: `[a-z]+` is not implemented yet for this program:' "$1/eff.e1"; then fxref=1; fi
+  if [ ! -s "$1/eff.o1" ] && grep -qE '^stave: `[a-z]+` is not implemented yet for this program:' "$1/eff.e1"; then fxref=1; fi
   if [ "$fx0" = "$fx1" ] && cmp -s "$1/eff.o0" "$1/eff.o1" && cmp -s "$1/eff.e0" "$1/eff.e1n"; then
     echo "1 1 0" > "$1/eff.count"
   else
@@ -949,7 +949,7 @@ effects_report() {
 # `stats` notes is LINE) where stage0 exits 1 with an error stage1 does not report.
 graph_refused() {
   [ "$2" = 1 ] && [ "$3" = 2 ] || return 1
-  [ "$(grep '^stage1: ' "$1/stage1.err" | grep -v '^stage1: dump `stats`: ')" = "$4" ]
+  [ "$(grep '^stave: ' "$1/stage1.err" | grep -v '^stave: dump `stats`: ')" = "$4" ]
 }
 
 # root_key ROOT [TARGET]: deterministic key for ROOT under golden manifests/files.
@@ -957,7 +957,7 @@ root_key() {
   case "$1" in
     "$ROOT/tests/conformance/"*) _rk="conformance/${1#"$ROOT/tests/conformance/"}" ;;
     "$OUT/gen/"*) _rk="gen/${1#"$OUT/gen/"}" ;;
-    "$ROOT/stage1") _rk="stage1" ;;
+    "$ROOT/compiler") _rk="compiler" ;;
     *) _rk="$1" ;;
   esac
   if [ -n "${2:-}" ]; then
@@ -976,7 +976,7 @@ root_group() {
       ;;
     conformance/*) printf '_top\n' ;;
     gen/*) printf 'gen\n' ;;
-    stage1*) printf 'stage1\n' ;;
+    compiler*) printf 'compiler\n' ;;
     *) printf 'other\n' ;;
   esac
 }
@@ -1124,7 +1124,7 @@ if [ "${1:-}" = "--one" ]; then
   if [ "$s0" = 2 ] && grep -qE '^stave: `(codegen|link)` is not implemented yet for this program:' "$d/stage0.err"; then cg_refused=1; fi
   # stage1 refused a recursion error stage0 reports and stage1 does not word
   rec_refused=0
-  if [ "$s1" = 2 ] && [ "$s0" = 1 ] && grep -q '^stage1: `recursion` is not implemented yet for this program:' "$d/stage1.err" && [ "$(grep -cE '"code":"E14(02|09)"' "$d/1/diags.txt" 2>/dev/null)" -lt "$(grep -cE '"code":"E14(02|09)"' "$d/0/diags.txt" 2>/dev/null)" ]; then rec_refused=1; : > "$d/rec.refused"; fi
+  if [ "$s1" = 2 ] && [ "$s0" = 1 ] && grep -q '^stave: `recursion` is not implemented yet for this program:' "$d/stage1.err" && [ "$(grep -cE '"code":"E14(02|09)"' "$d/1/diags.txt" 2>/dev/null)" -lt "$(grep -cE '"code":"E14(02|09)"' "$d/0/diags.txt" 2>/dev/null)" ]; then rec_refused=1; : > "$d/rec.refused"; fi
   wcall=0
   if graph_refused "$d" "$s0" "$s1" "$WCALL_LINE"; then wcall=1; fi
   limit=0
@@ -1152,7 +1152,7 @@ if [ "${1:-}" = "--one" ]; then
   elif ! cmp -s "$d/0/names.txt" "$d/1/names.txt"; then
     echo "DIFF names $root $* (first: $(cmp "$d/0/names.txt" "$d/1/names.txt" 2>&1 | head -1))"
   elif ! body_dumps 1; then
-    echo "FAIL stage1 sigs, kinds, types, mir written past the type budget or missing before it: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
+    echo "FAIL stage1 sigs, kinds, types, mir written past the type budget or missing before it: $root $* ($(grep '^stave: ' "$d/stage1.err" | head -c 200))"
   elif [ "$(has_sigs 0)" != "$(has_sigs 1)" ]; then
     echo "DIFF sigs written by one compiler only: $root $*"
   elif [ -f "$d/0/sigs.txt" ] && ! cmp -s "$d/0/sigs.txt" "$d/1/sigs.txt"; then
@@ -1160,11 +1160,11 @@ if [ "${1:-}" = "--one" ]; then
   elif [ "$over" = 0 ] && ! cmp -s "$d/0/kinds.txt" "$d/1/kinds.txt"; then
     echo "DIFF kinds $root $* (first: $(cmp "$d/0/kinds.txt" "$d/1/kinds.txt" 2>&1 | head -1))"
   elif [ "$over" = 0 ] && [ ! -f "$d/1/types.txt" ]; then
-    echo "FAIL no stage1 types: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
+    echo "FAIL no stage1 types: $root $* ($(grep '^stave: ' "$d/stage1.err" | head -c 200))"
   elif [ "$over" = 0 ] && ! types_keyed "$d"; then
     echo "DIFF types $root $* (first: $(head -c 300 "$d/types.diff"))"
   elif [ "$over" = 0 ] && [ ! -f "$d/1/mir.txt" ]; then
-    echo "FAIL no stage1 mir: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
+    echo "FAIL no stage1 mir: $root $* ($(grep '^stave: ' "$d/stage1.err" | head -c 200))"
   elif [ "$over" = 0 ] && ! mir_keyed "$d"; then
     echo "DIFF mir $root $* (first: $(head -c 300 "$d/mir.diff"))"
   elif ! flow_keyed "$d"; then
@@ -1176,7 +1176,7 @@ if [ "${1:-}" = "--one" ]; then
   elif [ "$refused" = 0 ] && ! grep -q '"severity":"error"' "$d/0/diags.txt" && [ ! -s "$d/0/lir.txt" ]; then
     echo "FAIL no stage0 lir: $root $* ($(head -c 200 "$d/stage0.err"))"
   elif [ -s "$d/0/lir.txt" ] && [ ! -f "$d/1/lir.txt" ]; then
-    echo "FAIL no stage1 lir: $root $* ($(grep '^stage1: ' "$d/stage1.err" | head -c 200))"
+    echo "FAIL no stage1 lir: $root $* ($(grep '^stave: ' "$d/stage1.err" | head -c 200))"
   elif [ -s "$d/0/lir.txt" ] && ! lir_exact "$d"; then
     echo "DIFF lir $root $* (first: $(head -c 300 "$d/lir.diff"))"
   else
@@ -1278,11 +1278,11 @@ if [ "$STAVE_GOLDEN" != off ] && [ -n "$S1_BIN" ]; then
   :
 elif [ "$STAVE_GOLDEN" != off ] && [ ! -d "$ROOT/crates/stave-cli" ]; then
   seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
-  PATH="/bin:/usr/bin" "$seed" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+  PATH="/bin:/usr/bin" "$seed" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
 else
   if [ "$PROFILE" = release ]; then cargo build -q --locked --release -p stave-cli; else cargo build -q --locked -p stave-cli; fi
   if [ -z "$S1_BIN" ]; then
-    "$S0" build "$ROOT/stage1" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
+    "$S0" build "$ROOT/compiler" -o "$S1" >"$OUT/build.log" 2>&1 || { cat "$OUT/build.log"; exit 1; }
   fi
 fi
 
@@ -1339,8 +1339,8 @@ find "$CONF" -name stave.toml | sed 's|/stave.toml$||' | LC_ALL=C sort > "$OUT/p
     { inside = 0; for (i = 1; i <= n; i++) if (index($0, pkgs[i] "/") == 1) { inside = 1; break }
       if (!inside) print }'
   for g in "$GEN"/*; do echo "$g"; done
-  echo "$ROOT/stage1"
-  echo "$ROOT/stage1 aarch64-linux"
+  echo "$ROOT/compiler"
+  echo "$ROOT/compiler aarch64-linux"
 } | awk '{ print NR, $0 }' > "$LIST"
 
 start=$(date +%s)

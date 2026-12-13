@@ -1,83 +1,94 @@
-# Contract: `stave` command line (stage0)
+# Contract: `stave` command line
 
 One binary named `stave`. Every subcommand exits with **0** on success, **1** on a user error (the
-program has diagnostics), **2** on a usage error (bad flags), and **3** on an internal compiler
-error. An exit code of 3 is always a bug. Environment errors that are diagnostics,
-such as E1302 (`--compiler gpu` with no usable GPU), exit 1. These codes are the compiler's own; a
-built program's exit codes are in LANG.md §3 (101 on a panic).
+program has diagnostics), **2** on a usage error / I/O error / compiler refusal, and **3** on an
+internal compiler error (`exit status 3`). An exit code of 3 is always a bug. Environment errors that
+are diagnostics, such as E1302 (`--compiler gpu` with no usable GPU), exit 1. These codes are the
+compiler's own; a built program's exit codes are in LANG.md §3 (101 on a panic).
 
 | Command | Purpose |
 |---|---|
-| `stave build [PKG_DIR] [--release] [--target T] [--features F,...] [-o OUT]` | Build an executable or static library |
-| `stave run [PKG_DIR [ARGS...]] [--release] [--target T] [-- ARGS...]` | Build, then exec. `--target` only the host's targets (the triples of the host's arch, at any level the host CPU supports) or `gpu-sm86`; otherwise E1001 |
-| `stave run --interp [PKG_DIR [ARGS...]] [--release] [--target T] [--diagnostics human\|json] [-- ARGS...]` | Run in the reference interpreter with memory checks and borrow tracking, which report undefined behaviour of `unsafe` code that they see. Any CPU target, on any host |
-| `stave check [PKG_DIR]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen |
-| `stave test [PKG_DIR] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]` | Build and run `test fn`s and the conformance files. `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps execution (e.g. `sde64 -icx --`, `qemu-aarch64 -cpu max,...`). `--timeout S` limits the run time of each test process (default 60 s). A target the host cannot run without a runner is E1001: reported as not run, never as passed |
-| `stave unsafe-report [PKG_DIR] [--json]` | List the unsafe inventory |
+| `stave build [PATH] [--release] [--target T] [-o OUT] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Build a static executable (`PATH` defaults to `.`) |
+| `stave check [PATH] [--release] [--target T] [--dump=STAGE,... --dump-dir DIR] [--diagnostics human\|json] [--timings]` | Parse, resolve, type check, borrow check, and check deny clauses (`without(..)`). No codegen |
+| `stave run [PATH [ARGS...]] [--release] [--target T] [--diagnostics human\|json] [-- ARGS...]` | Build in memory, then exec. `--target` only runnable host targets; otherwise E1001 |
+| `stave test [PATH] [--release] [--target T] [--filter S [--exact]] [--runner CMD] [--input N] [--timeout S]` | Build and run `test fn`s and the conformance files (`--case NAME`: internal single-test child mode). `--filter S` selects those whose name contains `S`; with `--exact`, the one named `S` (`main.sums`; `--exact` without `--filter`: exit 2). `--input N` runs only input N of the selected `test fn`: a selection of no `test fn`, of several, or of one without parameters is exit 2, and so is a PKG_DIR without `stave.toml`. `--runner` wraps wasm32 execution. `--timeout S` limits the run time of each test process (default 60 s; 0: no limit). A target the CPU cannot run reports `not run` (E1001), never `ok` |
 | `stave effects [PKG_DIR] [--json]` | List the effect set of each fn of the program's own packages |
-| `stave loops [PKG_DIR] [--json] [--all]` | List the loops of the root package with their form and class |
+| `stave loops [PKG_DIR] [--target T] [--json] [--all]` | List the loops of the root package with their form and class |
 | `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json \| --baseline FILE \| --write-baseline FILE]` | List the classes of fns with the same code and the re-declared consts; with `--baseline`, fail on a new class |
+| `stave fmt [PKG_DIR \| FILE...] [--check]` | Rewrite sources in the one canonical layout |
+| `stave ir check\|fmt\|elide\|opt\|build FILE ...`, `stave ir emit [ROOT] ...` | Load, check, reprint, elide, optimize, or build IR text ([checked-ir.md](checked-ir.md)); print a program's IR text with its stack section |
+| `stave explain EXXXX [--json]` | Print the registry entry of a diagnostic code: its rule, holes, and the templates of each case (registry: `diagnostic-codes.md` ∪ `gpu-diagnostics.md` ∪ `gpu-program-diagnostics.md`) |
+| `-V` / `--version` | Only as the first argument (anywhere else it is an unknown/unsupported flag, exit 2); arguments after it are ignored, though a non-UTF-8 argument is still exit 2. Prints `stave <version>\n` on stdout, exit 0, nothing on stderr (`<version>` comes from `compiler/src/generated/version.stv`, written by `gen` from root `Cargo.toml`) |
+| `stave unsafe-report [PKG_DIR] [--json]` | Planned: list the unsafe inventory |
+| `stave fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human\|json]` | Planned: apply `exact` diagnostic fixes |
 | `stave caps-report [PKG_DIR] [--json]` | Planned: per package, the OS capability classes its code can reach |
 | `stave bounds-report [PKG_DIR] [--target T] [--json]` | Planned: every bounds check kept in release code, with the reason |
 | `stave branch-report [PKG_DIR] [--target T] [--json]` | Planned: branches in loops whose condition depends on loaded data, with a suggested fix |
-| `stave fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human\|json]` | Apply the `exact` fixes of the diagnostics, re-check, repeat |
-| `stave fmt [PKG_DIR \| FILE...] [--check]` | Rewrite sources in the one canonical layout |
-| `stave ir check\|fmt\|opt\|run\|build FILE ...`, `stave ir emit [PKG_DIR] ...` | Load, check, reprint, optimize, interpret, or build IR text ([checked-ir.md](checked-ir.md)); print a program's IR text with its stack section |
+| `stave lowering --target T [--op OP]` | Planned: print the lowering-class table |
 | `stave grammar [--format ebnf\|lark\|gbnf]` | Planned: print the grammar for constrained decoding |
-| `stave lowering --target T [--op OP]` | Print the lowering-class table |
-| `stave explain EXXXX [--json]` | Print the registry entry of a diagnostic code: its rule, holes, and the templates of each case (registry: `diagnostic-codes.md` ∪ `gpu-diagnostics.md` ∪ `gpu-program-diagnostics.md`) |
-| `stave build --watch` | Resident incremental mode (build-time targets are measured warm) |
-| `stave daemon status\|stop\|evict [PKG_DIR]` | Show or stop the resident stage1 daemon, or drop its sessions for one package root ([resident-protocol.md](resident-protocol.md) `Evict`). With no daemon running, `status` and `stop` print `daemon: not running` and exit 0 |
+| `stave build --watch`, `stave daemon status\|stop\|evict [PKG_DIR]` | Planned: resident GPU compiler daemon ([resident-protocol.md](resident-protocol.md)) |
+
+Usage errors print `stave: <msg>\nrun \`stave --help\` for usage\n` on stderr and exit 2. Usage
+messages for unimplemented flags (`--features`, `--compiler`, `--cache`, `--alloc-check`, `--watch`,
+`--dump`, `--dump-dir`, `--interp`, `--timings`, `--runner`, `--diagnostics` per subcommand rules)
+are exit 2 (`\`stave <cmd>\` does not take <flag>`), and any other flag is an unknown flag. Internal
+errors print `stave: internal compiler error: ...` and exit 3.
+
+A program construct the compiler does not implement yet is **refused** with exit 2 and last stderr
+line ``stave: `<stage>` is not implemented yet for this program: <reason>``, where `<stage>` is one
+of the closed rank list `resolve`, `sigs`, `typeck`, `recursion`, `inherited`, `callgraph`,
+`borrowck`, `mir`, `effects`, `lower`, `codegen`, `link` (`--case` conformance runner uses this
+line to classify `needs <stage>`).
 
 Outputs and statuses of the code-generating commands:
 
-- `stave build`: the static executable (ELF `ET_EXEC`, no `PT_INTERP`/`PT_DYNAMIC`) goes to `-o OUT`,
-  default `./<package name>` (a single `.stv` file: `./<file stem>`). The default name must be one
-  plain path component: a package `name` that is empty, `.` or `..`, contains `/`, `\`, or NUL,
-  or starts with `-` is E1002 `bad-name` (exit 1, in every command, `stave check` included); such a
-  file stem is refused (exit 2, nothing written) unless `-o` is given. Nothing is written when the
-  build has error diagnostics (exit 1); a program without `fn main` is E0108 (exit 1). A valid
-  program the compiler cannot build yet (a construct its back end does not support, `kind = "lib"`
-  until the static-library output exists) exits 2 with the reason, like any unimplemented command.
-- `stave run`: builds the executable in memory and writes no file (`stave build -o OUT` is the
-  way to get one). The program is named as the `stave build` default (refused the same way), runs
-  with `ARGS` and the inherited stdio, and `stave run` exits with the program's status (`128 + n`
-  when killed by signal `n`). A target the host cannot run is E1001 (exit 1) before anything is
-  built. `ARGS` are the words after `PKG_DIR` that are not flags, then everything after `--` (an
-  argument starting with `-` must come after `--`).
-- `stave run --interp`: checks and lowers the program (always stage0, no code generation, no file
-  written), then runs its `main` in the stave-ir reference interpreter ("Interpreter" below) with
-  the checking mode and borrow tracking both on, whatever `STAVE_INTERP_CHECK` says. `ARGS` as
-  for `stave run`. `--target` takes every CPU target on every host; `gpu-sm86` is E1001 (exit 1).
-  `--release` lowers what a release build lowers; no release pass runs. Besides `--interp` it
-  takes `--release`, `--target`, and `--diagnostics`: any other flag is a usage error (exit 2).
-  Diagnostics and their exit codes are those of `stave build` (a program without `fn main` is
-  E0108); `kind = "lib"` is exit 2. No summary, `stack:`, or `emulated:` line is printed. A
-  program that ends exits with its status (101 on a panic). A run that ends in a report of either
-  mode, that does what the interpreter cannot run (an `extern "C"` call), or that exceeds
-  20,000,000,000 interpreted instructions prints `stave: interp: ...` as the last text on stderr
-  (plain text in either `--diagnostics` format) and exits 1. The program's output is buffered:
-  it is written when the run ends, stdout, then stderr, then the report. A run without a report
-  says nothing about other inputs or interleavings, nor about the undefined behaviour no mode
-  finds ([known-limits.md](known-limits.md) section 2).
+- `stave build`: runs package/source discovery (reading `$STAVE_STD_DIR` or adjacent `std/` and
+  `runtime/`), lexing, item cutting, parsing, name resolution, signatures, kinds, type checking,
+  MIR building, borrow checking, call graph + recursion checks, `E0108` (`no_main` for non-library
+  `build` roots with no prior errors), effects + lock-rank checks, lowering (`lw.lower_mode`,
+  omitting unreachable `own` roots under `--release`), verified `lowered` IR promotion via
+  proven-check removal (`bfindings.remove_proven_checks` with `whole = true`, updating `fn_nodes`
+  for `@<inst>.u` clones and canonical order), verified `checked` IR, full `--release` passes +
+  post-opt bounds audit (`ir_cmd.full_pass` + `baudit`), stack bounds (`lw_stack` + `be.stack`), and
+  static x86-64 ELF64 linking (`x64.module` + `obj.elf.link`, written atomically with mode `0755`
+  via `io.write_file_atomic`, ignoring umask) to `-o OUT`, default `./<pkg.name>` (package) or
+  `./<file stem>` (single `.stv` file).
+  A package `name` that is empty, `.` or `..`, contains `/`, `\`, or NUL, or starts with `-` is
+  E1002 `bad-name` (exit 1, in every command, `stave check` included); such a file stem is refused
+  (exit 2, nothing written) unless `-o` is given. Nothing is written when the build has error
+  diagnostics (exit 1); a program without `fn main` is E0108 (exit 1, or exit 2 for `kind = "lib"`).
+  `build` refuses `kind = "lib"`, C-linking / called `extern "C"` imports, and non-x86-64 codegen
+  targets after dumps/IR passes (exit 2). `check` skips codegen and allows AArch64 targets and
+  libraries, rejecting `-o` (exit 2); `check` dumping no stage past `lir` stops at canonical `lowered`
+  IR. Accepts a trailing bare `--` (while `-- ARGS` is exit 2).
+- `stave run`: builds `PATH` as `stave build` does (refused the same way, writing no file), then
+  executes the ELF image from memory (`std.process.run_image`: an anonymous memory file, `execve` of
+  `/proc/self/fd/N`) with argv `NAME ARGS...`, this environment, working directory, inherited stdio,
+  and no time limit, exiting with the program's status (`128 + n` when killed by signal `n`). `ARGS`
+  are the words after `PATH` that are not flags, plus everything after `--`. A target this CPU
+  cannot run is E1001 (exit 1) before anything is built; non-x86-64 targets refuse at `codegen`
+  (exit 2). No summary, `stack:`, or `emulated:` line is printed; launch failure is
+  `stave: cannot run the program: <OS error>` (exit 2).
 - Scripts: `PKG_DIR` may be one `.stv` file, a program without a manifest, in every command. Its
   first line may be a shebang line (LANG.md §2), so an executable file starting with
   `#!/usr/bin/env -S stave run` runs directly: `./hello.stv a b` is `stave run ./hello.stv a b`.
-- `stave test [DIR]`: the conformance runner over DIR (contracts/conformance-annotations.md);
-  `--target T` applies to tests without a `TARGET` annotation, `--runner CMD` (split at
-  whitespace, the binary and its arguments appended) runs every binary. When DIR is a package,
-  its `test fn`s run too, each as its own executable from the package directory, passing iff it
-  exits 0 within the time limit (below); their summary line is `test fns: P passed, F failed, N
-  not run`. A `test fn` with parameters runs over its inputs (below).
-  A directory below DIR with its own `stave.toml` is another package (a path dependency): its
-  `test fn`s and its directives (a library's `CHECK-ONLY`) belong to `stave test` of that
-  package, which also reads them; `stave test DIR` runs and reads only DIR's own.
+- `stave test [PATH]`: runs the conformance suite over `PATH`
+  ([conformance-annotations.md](conformance-annotations.md), building each test debug unless
+  `ARGS --release`, under `CHECK-ONLY` via `check`, under `PARSE-ONLY` lex/parse only; symlinks below
+  the root are ignored, non-UTF-8 test paths are `not run` under lossy names, non-package directories
+  run each case in a child `/proc/self/exe` with `stave test PATH --case NAME ...`). When `PATH` is a
+  package, its `test fn`s are lowered once (`tests` mode, `--release` passes if `--release`),
+  filtered, linked into separate executables (parameters via generated caller), and run from memory
+  in the package directory (stdin `/dev/null`), printing `test fns: P passed, F failed, N not run`.
+  The exit status is the max rank `3 > 1 > 2 > 0` across conformance and `test fn` parts.
+  A directory below `PATH` with its own `stave.toml` is a path dependency, not scanned as a root's
+  own `test fn`s or directives.
 - **Time limit.** `--timeout S` bounds each test process, of a run test and of a `test fn` alike,
   to S seconds (default 60; 0: no limit). A `test fn` with parameters is one process, so the limit
   covers all its inputs together. A process that has not exited and closed its captured stdout and
-  stderr after S seconds is killed (with `--runner`: the runner; processes that one started are
-  not), and its test fails: a run test with `timed out: killed after S s` under its `FAILED`
-  line, a `test fn` with `TIMEOUT   test T after S s`, counted as failed. Builds are not bounded.
+  stderr after S seconds is killed (SIGTERM/SIGKILL), and its test fails: a run test with
+  `timed out: killed after S s` under its `FAILED` line, a `test fn` with `TIMEOUT   test T after S s`,
+  counted as failed. Builds are not bounded.
 - **Failed `test fn` reports.** `FAILED    test T (exit E)`, then the last 20 lines of its stdout
   (at most 4096 bytes, markers removed), each as `    stdout: <line>`, then its stderr lines,
   indented by four spaces. A `TIMEOUT` report has the same form, with only the end of stderr
@@ -149,47 +160,31 @@ Outputs and statuses of the code-generating commands:
   that `stave` process run from files in a fresh private temporary directory instead, and one
   line on stderr says so.
 
-- `stave unsafe-report [PKG_DIR] [--json]`: checks the program
-  through type checking; with error diagnostics they go to stderr (`--json`: as JSON lines),
-  nothing to stdout, exit 1. Otherwise stdout lists every site of every package of the program
-  (root, dependencies, `std`, `runtime`), one per line, in canonical (file F, offset) order, then
-  kind order: `block` (`unsafe("..") { }`), `expr` (`unsafe("..") e`), `fn` (unsafe fn, method, or
-  trait method signature; also an `unsafe("..")` export), `trait`, `impl`, `extern` (an
-  `unsafe("..") extern "C" { }` import block), `extern-call` (each use of an `extern "C"` import,
-  with the innermost enclosing block/expr obligation). Human: `<file>:<line>:<col>: <kind> in <fn>:
-  "<obligation>"`; `--json`: one object per line,
-  `{"file":"src/main.stv","line":21,"col":17,"fn":"main.read_raw","kind":"expr","obligation":"..."}`.
-  `file` is the diagnostics path inside the root package's directory, else
-  `<package>/<path in package>` (`runtime/alloc.stv`, never an install path); `line`/`col` (1-based,
-  col in bytes) locate the `unsafe` keyword (an `extern-call`: the callee name); `fn` is the
-  checked-IR path of the enclosing fn (`trait`/`impl`: the trait's path / the impl's self-type
-  head; `extern`: the module's path); strings are JSON-escaped in both forms. The package set follows `--target` selection of
-  dependencies (the host baseline: no `--target` flag).
-
-- `stave effects [PKG_DIR] [--json]`: checks the program as `stave check` does (`stave effects`
-  runs stage0 whatever `--compiler` says; `stage1 effects` is stage1's own run of it, host
-  baseline, [cli-stage1.md](cli-stage1.md)), computing `trap` from the checked IR of every fn (LANG.md §2, deny clause).
-  With error diagnostics before the effect pass they go to stderr (`--json`: as JSON lines),
-  nothing to stdout, exit 1. Otherwise stdout has one line per fn and closure of the root package
-  and its dependencies outside `std` and `runtime` (a generic fn once per instance the program
-  makes), in canonical (file F, offset) order, then by name. Human: `<file>:<line>:<col>: <fn>:
-  <effects>`, the effects space-separated in the order `alloc trap rec lock unsafe io
-  block park`, or `none`; `--json`: one object per line,
+- `stave effects [PKG_DIR] [--json]`: checks the program as `stave check` does for the host's
+  baseline target (`x86_64-linux` or `aarch64-linux`), computing `trap` from the checked IR of
+  every fn (LANG.md §2, deny clause). With error diagnostics before the effect pass they go to
+  stderr (`--json`: as JSON lines), nothing to stdout, exit 1. Otherwise stdout has one line per fn
+  and closure of the root package and its dependencies outside `std` and `runtime` (a generic fn
+  once per instance the program makes; a fn specialized on fn values once), in canonical
+  (file F, offset) order, then by name. Human: `<file>:<line>:<col>: <fn>: <effects>`, the effects
+  space-separated in the order `alloc trap rec lock unsafe io block park`, or `none`; `--json`: one
+  object per line,
   `{"file":"src/main.stv","line":9,"col":4,"fn":"main.add","effects":["trap"]}`. `file`, `line`,
-  `col` as in `unsafe-report`, at the fn's name (a closure: its `fn` token); `fn` is the
-  checked-IR path, with the type args of an instance (`main.id<u32>`), a closure `<fn>.<k>`.
-  Deny-clause violations (E1401, E1403) are printed on stderr after the report, exit 1.
+  `col` at the fn's name (a closure: its `fn` token); `fn` is the checked-IR path, with the type
+  args of an instance (`main.id<u32>`), a closure `<fn>.<k>`. Deny-clause violations (E1401, E1403)
+  follow the report on stderr, exit 1. Refused runs print no report on stdout (exit 2).
 
-- `stave loops [PKG_DIR] [--json] [--all]`: lists loops; it changes no acceptance and no build.
-  Checks the program as `stave check` does (always stage0, host baseline); with error diagnostics
-  they go to stderr (`--json`: as JSON lines), nothing to stdout, exit 1. Otherwise stdout has one
-  line per loop statement of the root package (`--all`: of every package, dependencies, `std`, and
-  `runtime` included), in canonical (file F, offset) order, then a summary line. A generic fn's
+- `stave loops [PKG_DIR] [--target T] [--json] [--all]`: lists loops; it changes no acceptance and
+  no build. Checks the program as `stave check` does (`--target` defaults to `x86_64-linux`, selects
+  the target's package tables, `needs(...)` availability, and baseline SIMD widths); with error
+  diagnostics they go to stderr (`--json`: as JSON lines), nothing to stdout, exit 1. Otherwise stdout
+  has one line per loop statement of the root package (`--all`: of every package, dependencies, `std`,
+  and `runtime` included), in canonical (file F, offset) order, then a summary line. A generic fn's
   loops are listed once, whatever its instances; a fn the target does not build has none. Human:
   `<file>:<line>:<col> <fn> <form> <class>[ <reason>][ <detail>]`; `--json`: one object per line,
   `{"file":"src/a.stv","line":12,"col":5,"fn":"a.norm","form":"range","class":"ready","reason":"","detail":"","sources":["xs","ys","&mut out"],"folds":["s"]}`.
-  `file` as in `unsafe-report`; `line`, `col` locate the `for`, `while`, or `loop` keyword; `fn`
-  is the checked-IR path of the enclosing fn (a closure's loops: of the fn that holds it).
+  `line`, `col` locate the `for`, `while`, or `loop` keyword; `fn` is the checked-IR path of the
+  enclosing fn (a closure's loops: of the fn that holds it).
 
   | Field | Values |
   |---|---|
@@ -252,21 +247,21 @@ Outputs and statuses of the code-generating commands:
   `{"summary":true,"chunk":1,"ready":5,"blocked":8,"sequential":9,"unread":3}`.
 
 - `stave dup [PKG_DIR] [--target T] [--all] [--min-size N] [--json]`: checks the program as
-  `stave check` does (always stage0; `--target` selects the arch packages and the fns built,
-  default the host baseline); with error diagnostics they go to stderr (`--json`: as JSON lines),
-  nothing to stdout, exit 1. Otherwise it lowers every fn instance of the call graph with a
-  checked body at level `lowered` (before the removal of proven checks and any optimization) and
-  compares their duplicate forms (`stave_ir::form`): the canonical IR text of the fn with its
-  closures, without its own name, instance id, type args, link symbol, and site rows (`!row`, and a
-  site row passed as an argument is `site`); the fn itself is `@self`, its closure `k` `@self.k`;
-  every other fn is spelled by the first fn of its class of equal code (the least fixpoint: calls
-  of fns with the same code are the same code), every type by its module type id. A **class** is
-  a set of instances with equal forms from at least two source fns; a generic fn takes part per
-  instance, and two generic fns whose instances differ at a type args tuple both are built with
-  are never in one class. `self` classes compare methods up to `Self`: the `Self` type of each
-  (the receiver, else a return type that is the impl's self type) and each type containing it are
-  spelled by their structure with `Self`, a call of a method of the same `Self` type by
-  `@Self.<trait path or ->.<name>` and its own type args; such a class needs two `Self` types.
+  `stave check` does (`--target` selects the arch packages and the fns built, default the host
+  baseline); with error diagnostics they go to stderr (`--json`: as JSON lines), nothing to stdout,
+  exit 1. Otherwise it lowers every fn instance of the call graph with a checked body at level
+  `lowered` (before the removal of proven checks and any optimization) and compares their duplicate
+  forms (`compiler/ir` `form`): the canonical IR text of the fn with its closures, without its own
+  name, instance id, type args, link symbol, and site rows (`!row`, and a site row passed as an
+  argument is `site`); the fn itself is `@self`, its closure `k` `@self.k`; every other fn is
+  spelled by the first fn of its class of equal code (the least fixpoint: calls of fns with the same
+  code are the same code), every type by its module type id. A **class** is a set of instances with
+  equal forms from at least two source fns; a generic fn takes part per instance, and two generic fns
+  whose instances differ at a type args tuple both are built with are never in one class. `self`
+  classes compare methods up to `Self`: the `Self` type of each (the receiver, else a return type
+  that is the impl's self type) and each type containing it are spelled by their structure with
+  `Self`, a call of a method of the same `Self` type by `@Self.<trait path or ->.<name>` and its own
+  type args; such a class needs two `Self` types.
   Not compared: fns whose size (instructions plus blocks, closures included) is below `N` (default
   5), `test fn`s, drop glue, fns the target does not build. A class is listed when a member is
   outside the built-in packages, or with `--all`. Human: per class, by saving (size times members
@@ -279,10 +274,8 @@ Outputs and statuses of the code-generating commands:
   const that other consts are declared as (`const X: T = m.Y;`, an `as`-family cast allowed),
   most aliases first: `alias of <path>: <n>` and a line per alias; then the summary line
   `dup: <c> classes (<e> exact, <s> up to Self) over <f> fns of size >= <N>; <g> const groups,
-  <a> aliases`. `file` and `line` as in `unsafe-report`, at the name. `--json`: one object per
-  class (`{"kind":"class","form":"exact","size":13,"saving":13,"members":[{"fn":"util.sum_mix",
-  "instances":[],"file":"src/util.stv","line":7,"marks":["pub"]}]}`), const group
-  (`{"kind":"const","name":..,"type":..,"value":..,"members":[{"const":..,"file":..,"line":..}]}`),
+  <a> aliases`. `--json`: one object per class (`{"kind":"class","form":"exact","size":13,"saving":13,"members":[{"fn":"util.sum_mix","instances":[],"file":"src/util.stv","line":7,"marks":["pub"]}]}`),
+  const group (`{"kind":"const","name":..,"type":..,"value":..,"members":[{"const":..,"file":..,"line":..}]}`),
   and alias group (`{"kind":"alias","of":..,"members":[..]}`), in the human order, no summary.
   The output is the same for every `STAVE_THREADS`.
   - `--write-baseline FILE`: writes the classes to FILE instead, a `#` header line, then one line
@@ -290,320 +283,160 @@ Outputs and statuses of the code-generating commands:
     lines sorted: no lines, sizes, or instances, so an edit elsewhere does not change it.
   - `--baseline FILE` (**the `dup-gate` check**): a class passes when one baseline line of its
     form holds all its paths. Each fn of a class that does not pass and is not on that line gets
-    one stdout line, `<file>:<line>: new duplicate (<form>, size <s>): `<fn>` is the same code
-    [up to `Self`] as `<existing>` (<file>:<line>): call it instead` (a `self` class: `write it
+    one stdout line, `<file>:<line>: new duplicate (<form>, size <s>): \`<fn>\` is the same code
+    [up to \`Self\`] as \`<existing>\` (<file>:<line>): call it instead` (a `self` class: `write it
     once, generic over a trait the types implement`), `<existing>` being a member the baseline
     had, a callable one first (`pub`, no other mark); then `dup: <n> new duplicates not in the
     baseline`, exit 1. Baseline lines that share no two fns with a class are allowed (one
     stderr line counts them): removing a class is always allowed, adding one takes
     `--write-baseline` and review. An unreadable or malformed FILE is exit 2.
 
-  The CI step `tools/ci-step/run.sh dup-gate` (part of `check`) runs `stave dup stage1 --all
-  --target x86_64-linux --baseline tools/ci-step/dup-baseline.txt` (stage1 with `ir`, `prims`, `std`,
-  `runtime`), then the same for `stage1/betool` (with `be`, `obj`, `x64`) and
+  The CI step `tools/ci-step/run.sh dup-gate` (part of `check`) runs `stave dup compiler --all
+  --target x86_64-linux --baseline tools/ci-step/dup-baseline.txt` (compiler with `ir`, `prims`,
+  `std`, `runtime`), then the same for `compiler/betool` (with `be`, `obj`, `x64`, `ptx`, `a64`) and
   `tools/ci-step/dup-baseline-be.txt`; `STAVE_BLESS=1` writes the baselines instead.
 
-- `stave fix [PKG_DIR] [--dry-run]`: runs `stave check` (always stage0), applies every fix whose
-  `applicability` is `exact` to the source files of the root package (never `std`, `runtime`, or
-  another dependency, inside the root directory or not), in canonical diagnostic order, skipping a
-  fix with an edit that overlaps one already applied in the round (sharing a byte, an insertion
-  inside a replaced range, or two insertions at one offset); then re-checks and repeats, at most 8
-  rounds or until a round applies nothing. Prints one line per applied fix on stdout,
-  `<file>:<line>:<col>: <code> fixed` (the diagnostic's location in the round that reported it),
-  then the remaining diagnostics on stderr (`--diagnostics` format). Exit 0 if no error remains,
-  1 otherwise. The files are written once, after the last round. `--dry-run` writes nothing and
-  prints, in place of the `fixed` lines, the edits as a unified diff (`--- a/<file>`,
-  `+++ b/<file>`, three context lines); the remaining diagnostics and the exit status are those
-  of the run without it.
-- `stave explain EXXXX [--json]`: prints the entry of a code from the registry the diagnostics
-  are built from ([diagnostics.toml](diagnostics.toml)); it reads no package and needs no library.
-  stdout: `<code>: <severity> (<area>)`, `rule: <rule>`, `location: none` for a location-less
-  code, one `hole <name>: <kind>` line per hole (a `text-literal` hole: `, one of "a", "b"`),
-  then per shape a blank line, `base shape` or `case <name>`, and indented `message:`,
-  `label at <role>:`, `fix (<applicability>):`, `edit at <role>:` (the replacement quoted), and
-  `help:` lines. In these templates a hole is written `<name>` and braces are literal. A retired
-  code prints `<code>: retired` and its rule. `--json`: one object,
+- `stave explain EXXXX [--json]`: prints the entry of a code from the registry tables
+  (`compiler/src/generated/diag_templates.stv`, built from [diagnostics.toml](diagnostics.toml)); it
+  reads no package and needs no library. stdout: `<code>: <severity> (<area>)`, `rule: <rule>`,
+  `location: none` for a location-less code, one `hole <name>: <kind>` line per hole (a
+  `text-literal` hole: `, one of "a", "b"`), then per shape a blank line, `base shape` or
+  `case <name>`, and indented `message:`, `label at <role>:`, `fix (<applicability>):`,
+  `edit at <role>:` (the replacement quoted), and `help:` lines. In these templates a hole is written
+  `<name>` and braces are literal. A retired code prints `<code>: retired` and its rule. `--json`:
+  one object,
   `{"code","retired","rule","severity","area","located","holes":[{"name","kind","choices"}],
   "shapes":[{"case","message","labels":[{"at","text"}],"fix":{"description","applicability",
   "edits":[{"at","replacement"}]},"help"}]}` on one line, templates as the registry writes them
   (`{name}` a hole, `{{` and `}}` literal braces), `fix` and `help` absent for a shape without
-  one, and a retired code only `code`, `retired`, `rule`. An unregistered code is exit 2.
-- `stave fmt [PKG_DIR | FILE...] [--check]`: rewrites each source file in the canonical
-  layout printed by `stave-syntax`'s round-trip printer. There are no options: the rules are the
-  module documentation of `crates/stave-syntax/src/print.rs`, fixed by the golden tests in
-  `crates/stave-syntax/tests/fmt.rs`. Only whitespace changes: tokens and comments are kept in
-  order, so the result parses to the same AST, and formatting it again changes nothing. An
-  argument is a file, or a directory standing for every `.stv` file below it (hidden directories
-  and symbolic links are skipped); no argument means the current directory. A file with any
-  lexical or syntax error is left unchanged and its diagnostics go to stderr (exit 1); the other
-  files are still formatted. `--check` writes nothing, prints the path of each file that would
-  change on stdout, one per line, and exits 1 if there is one. A path that cannot be read or
-  written is exit 2.
-- `stave ir VERB FILE`: works on IR text ([checked-ir.md](checked-ir.md), syntax
-  [ir-text.ebnf](ir-text.ebnf)). The target, mode, and level come from the file's header, so
-  these verbs take no `--target`, `--release`, or `--features`. Every verb first loads FILE
-  (checked-ir.md "Loading": lines, structure, verification, at level `lowered` the removal of
-  proven checks, at levels `lowered` and `checked` the bounds audit). An error prints
-  `FILE:LINE:COL: error: MSG` (lines and structure, at most 100) or `FILE:LINE: verify: MSG`
-  (verification, removal, audit) on stderr and exits 1: the text is input, so a rejected file
-  is never exit 3. The one exit 3 is a witness the witness checker refuses at level `lowered`
-  (a compiler bug). A FILE that cannot be read is exit 2. No verb prints a summary line, a stack
-  line, or an `emulated:` line, and every verb runs stage0.
-  - `check`: loads, prints nothing, exits 0.
-  - `fmt`: prints the canonical text of the loaded module on stdout, at the file's level (a
-    file a compiler printed comes back unchanged).
-  - `opt`: runs stage0's release passes (opt-passes.md, the base passes: rule P3) on the loaded
-    module, then the IR verifier on their output, and prints the module at level `opt` on
-    stdout in the file's form. For an emit-form file the stack section printed is that of the
-    module the passes read: for `checked` input the file's section unchanged; for `lowered`
-    input the file's section plus the `nodes` rows of the unchecked entries (`@<N>.u`) that the
-    removal of proven checks adds. The header must say `release` and a level other than `opt`
-    (exit 1 otherwise). The full
-    pipeline, inlining included, is stage1's `stage1 ir opt` (cli-stage1.md).
-  - `run [-- ARGS...]`: runs the loaded module's `main` in the stave-ir interpreter
-    ("Interpreter" below) with `ARGS`, writes the program's buffered output, and exits with the
-    program's status. A run without a status prints only `stave: interp: ...` and exits 1. A file
-    without a `main` line is exit 1. `STAVE_INTERP_CHECK` works as below, except that borrow
-    tracking is never on: the text has no borrow side table (`stave run --interp` tracks the
-    borrows of a program).
-  - `build [-o OUT]`: builds the static executable for the header's target, as `stave build`
-    does from the loaded module: a `release` file at level `lowered` or `checked` goes through
-    the release passes and their IR verifier; at level `opt` it skips the passes and still runs
-    the verifier. The stack table comes from the stack section; without one it is empty (every
-    stack gets the `[run] stack` default). Default OUT: `./<file stem>`, refused as for
-    `stave build`. A file without a `main` line is exit 1.
-- `stave ir emit [PKG_DIR] [--release] [--target T] [-o FILE]`: compiles the
-  program as `stave build` does, through the removal of proven checks, and prints its IR text at
-  level `checked` in the emit form (the gate form plus the stack-section lines) to FILE, default
-  stdout. Diagnostics, their exit codes, and the summary line are those of `stave build`.
+  one, and a retired code only `code`, `retired`, `rule`. `--compiler auto|cpu|gpu` is accepted
+  (changes nothing); `-h`/`--help` prints usage and exits 0; an unregistered or malformed code is
+  exit 2.
+
+- `stave fmt [PKG_DIR | FILE...] [--check]`: rewrites each source file in the canonical layout
+  (`compiler/src/pretty.stv`). Only `--check` and `-h`/`--help` are accepted. Only whitespace
+  changes: tokens and comments are kept in order, so the result parses to the same AST, and
+  formatting it again changes nothing. An argument is a file, or a directory standing for every
+  `.stv` file below it (hidden directories and symbolic links are skipped, files in `paths.cmp`
+  order, duplicates visited once); no argument means the current directory. A file with any lexical
+  or syntax error is left unchanged and its diagnostics go to stderr (exit 1); the other files are
+  still formatted. `--check` writes nothing, prints the path of each file that would change on
+  stdout, one per line, and exits 1 if there is one. A path that cannot be read or written is
+  exit 2; a printer self-check failure is exit 3.
+
+- `stave ir VERB ...`: works on IR text ([checked-ir.md](checked-ir.md), syntax
+  [ir-text.ebnf](ir-text.ebnf)). The target, mode, and level come from the file's header. Input
+  loading follows checked-ir.md "Loading" steps 1–5 (`FILE:LINE:COL: error: MSG` and
+  `FILE:LINE: verify: MSG` on stderr, at most 100 in steps 1–3 and step 5, exit 1). An unreadable
+  FILE or invalid flags exits 2; a refused witness or post-removal / phase verifier/audit failure is
+  exit 3.
+  - `check FILE`: loads (including bounds audit below level `opt` and proven-check removal on
+    `lowered` input), prints nothing, exits 0.
+  - `fmt FILE`: prints the canonical text of the loaded module on stdout, at FILE's level.
+  - `elide FILE`: requires a `lowered` FILE (non-`lowered`: exit 2) and prints the canonical
+    `checked` text on stdout (`claim` lines and `@<inst>.u` entries included).
+  - `opt [--passes=base|full] [--dump=inline] [--dump-phase=inline|clean|base] [--verify-phases] [--limit NAME=N]... FILE`:
+    runs the release passes of [opt-passes.md](opt-passes.md), `full` (default, rule P1) or `base`
+    (rule P3), on a `release checked` FILE, canonicalized before the first round, and prints the
+    module at level `opt` on stdout in the file's form (preserving the stack section). `--dump=inline`
+    prints decision tables (`--passes=base`: usage error); `--dump-phase=P` prints after phase P
+    (`inline` / `clean` require `--passes=full`); `--verify-phases` verifies every phase of every
+    round (`FILE: internal error: <phase>: @<inst>: MSG`, exit 3 on failure); `--limit NAME=N`
+    overrides `[limits]` (`opt.toml`) subject to opt-passes.md K3 (`rounds=0`: usage error).
+  - `build FILE [-o OUT]`: loads FILE (promoting `lowered` with `whole = true`), requires `main`,
+    refuses non-x86-64 ELF targets (exit 2; wasm32 supported), runs `base` passes when `release checked`,
+    builds `be.stack` bounds if present, lowers via `x64.module` / wasm, and links atomically to
+    `OUT` (default `./<file stem>`).
+  - `emit [ROOT] [--release] [--target T] [-o FILE]`: compiles `ROOT` as `stave build` does through
+    removal of proven checks (for target T, `--release` mode; no ELF generated) and prints level
+    `checked` IR in emit form (with `stack` section) to FILE or stdout; prints nothing on non-0 exit.
+
+Post-opt bounds audit (level `opt` of checked-ir.md "Loading" step 5, where inlining may have removed
+call summaries and `&` param fields): accepts from the body alone a `get`/`set` constant index at or
+past array length (traps `Bounds`, opt-passes.md P4); a loop bound (`cbr` condition unwrapping
+`not` to `k < n`, `n > k`, or `k <= m < n` / `k < m <= n` / `k < m == n`) whose index is `u64`
+constant `k` or proved below `m` and `n` is a slice length; a reload index from the same field path
+(through no `UnsafeCell`) from a `slot` or `&T` param with a dominating earlier `load` and no
+intervening potentially writing op; and a block-param + constant index when length is fixed above
+and every incoming edge proves `arg + const < len`.
 
 Planned commands (exit codes as above):
 
-- `stave grammar [--format ebnf|lark|gbnf]`: prints the grammar generated by
-  `tools/ll1gen` from `contracts/grammar.ebnf` (default `ebnf`: the contract text with comments
-  removed). `lark` (llguidance, Lark) and `gbnf` (llama.cpp, XGrammar) include the lexical rules,
-  whitespace, and `//` comments. The exported grammar accepts every file stage0 parses without a
-  syntax error; it may accept more (the three greedy overrides become plain alternatives, keywords
-  are not excluded from identifiers in `gbnf`).
-- `stave caps-report [PKG_DIR] [--json]`: checks through type checking (errors as for
-  `unsafe-report`), then prints one line per package of the program, in package order: `<package>:
-  <classes>`, the capability classes reachable from that package's own fns through the call graph
-  (calls through fn values: every fn item coerced to a fn value in the program), space-separated in
-  this order, or `none`: `fs` (read write pread64 pwrite64 openat close fstat lseek fsync fdatasync
-  ftruncate fcntl flock getdents64 unlinkat mkdirat renameat2 readlinkat fchmod memfd_create pipe2 dup3 chdir ppoll), `mem` (mmap munmap mremap mprotect
-  madvise), `thread` (clone3 clone futex sched_getaffinity sched_yield), `proc` (exit_group exit
-  getpid kill wait4), `exec` (execve), `time` (clock_gettime), `random` (getrandom), `signal` (rt_sigaction
-  rt_sigprocmask sigaltstack), `net` (none in v1; planned with `gpu-sm86` server ops). The classes are the
-  `runtime/syscalls.list` entries a `runtime.os` fn issues; an `extern "C"` call adds `ffi`.
-  `--json`: `{"package":"app","caps":["fs","time"]}` per line.
-- `stave bounds-report [PKG_DIR] [--target T] [--json]`: builds in release mode and
-  prints one line per bounds check kept in release code, in canonical (file, offset) order:
-  `<file>:<line>:<col> <fn> kept <reason>`, reason one of `no-fact index-from-memory len-unknown
-  call-arg step-limit`. Paths as in `unsafe-report`.
-
-- `stave branch-report [PKG_DIR] [--target T] [--json]`: builds in release mode and
-  prints one line per conditional branch that remains inside a loop and whose condition depends
-  (through the SSA graph) on a value loaded from memory, in canonical (file, offset) order:
-  `<file>:<line>:<col> <fn> branch-on-load <fix>`, fix one of `select` (both arms cheap and
-  trap free), `partition` (sort or partition the data first), `mask` (a SIMD mask over the loop).
-  `--target gpu-sm86` instead lists thread-varying branches in kernels.
+- `stave unsafe-report [PKG_DIR] [--json]`: list unsafe inventory (human `<file>:<line>:<col>:
+  <kind> in <fn>: "<obligation>"`, JSON objects, canonical order).
+- `stave fix [PKG_DIR] [--dry-run] [--target T] [--diagnostics human|json]`: apply `exact` fixes
+  iteratively (up to 8 rounds).
+- `stave grammar [--format ebnf|lark|gbnf]`: print grammar generated by `tools/ll1gen` from
+  `contracts/grammar.ebnf`.
+- `stave caps-report [PKG_DIR] [--json]`: reachable OS capability classes per package (`fs mem
+  thread proc exec time random signal net`, `ffi`).
+- `stave bounds-report [PKG_DIR] [--target T] [--json]`: release bounds checks kept with reasons.
+- `stave branch-report [PKG_DIR] [--target T] [--json]`: loop branches depending on loaded data.
+- `stave lowering --target T [--op OP]`: print lowering-class table.
 
 Common flags come after the subcommand (`stave build --release`, not `stave --release build`):
 
-- `--target T`: `x86_64-linux[-v2|-v3|-v4]` or `aarch64-linux[+sve|+sve2]`, or `gpu-sm86` (whole
-  program on the GPU, [gpu-program.md](gpu-program.md); never a default). Default: host
-  baseline (`-v2` or plain NEON). It is never auto-upgraded to the host's best level (no silent
-  choice).
-- `--features F,...`: adds features to the baseline. It may repeat; the lists accumulate. Unknown
-  names are usage errors. Planned: stage0 validates the names, then refuses features beyond the
-  baseline as not implemented (exit 2).
-- `--alloc-check`: device allocator checks for `gpu-sm86` builds
-  ([gpu-program.md](gpu-program.md) "Allocation checker"); with any other target it is a usage
-  error (exit 2).
-- `--compiler auto|cpu|gpu`: which compiler runs. `auto` (default): stage1 on GPU if a usable
-  GPU and a matching stage1 image exist, otherwise stage1 on CPU. `cpu`: stage1 on CPU. `gpu`:
-  stage1 on GPU, or E1302 (no usable GPU) / E1303 (target not supported by stage1). Probe order
-  (`auto` and `gpu`), stopping at the first failing step, whose reason is reported:
-
-  | Step | Check | Reason on failure | `gpu` reports |
-  |---|---|---|---|
-  | 1 | target supported by stage1 (code-generating commands; not AArch64 in v1) | `target <T> not supported by stage1` | E1303 |
-  | 1a | the package links no C objects, judged from its declared C-link inputs before stage1 starts | `C linking not supported by stage1` | E1304 |
-  | 2 | stage1 image present: `<stave install>/lib/stave/stage1-<build id>.img`, where `<stave install>` is the parent of the directory holding the `stave` binary and `<build id>` is this binary's build id (16 hex digits) | `stage1 image missing` | E1302 |
-  | 3 | NVIDIA driver loads (`libcuda.so.1`) and reports a device | `no NVIDIA driver`, `no device` | E1302 |
-  | 4 | device compute capability ≥ 8.6 | `compute capability <M>.<m> < 8.6` | E1302 |
-  | 5 | stage1 daemon reachable, or startable (resident-protocol.md) | `daemon not reachable` | E1302 |
-
-  Because the probe stops at the first failure, at most one of E1302, E1303, E1304 appears: when
-  several would apply, E1303 (step 1) comes before E1304 (step 1a), and both before E1302. The
-  memory estimate (cli-stage1.md, E1301) runs after a passing probe.
+- `--target T`: `x86_64-linux[-v2|-v3|-v4]` or `aarch64-linux[+sve|+sve2]`, `wasm32` /
+  `wasm32+simd128`, or `gpu-sm86` ([gpu-program.md](gpu-program.md); never a default). Default: host
+  baseline (`-v2` or plain NEON).
+- `--features F,...` (planned): add CPU features beyond baseline.
+- `--alloc-check` (planned): device allocator checks for `gpu-sm86` builds.
+- `--compiler auto|cpu|gpu` (planned for GPU daemon): select CPU vs resident GPU compiler. Probe
+  failures report E1302/E1303/E1304, memory estimates report E1301.
 - `--dump=STAGE[,STAGE...] --dump-dir DIR`: writes `DIR/STAGE.txt` per stage (`tokens items ast
   strings names sigs kinds types mir flow borrow lir ir opt diags stats`). `--dump` without `--dump-dir`,
   or `--dump-dir` without `--dump`, is a usage error (exit 2), and so is `--dump=opt` without
   `--release`. Formats and order: [stage-gates.md](stage-gates.md); `lir`, `ir`, and `opt` are the
-  IR text at the levels `lowered`, `checked`, and `opt` of [checked-ir.md](checked-ir.md). stage0
-  implements every stage.
-- `--diagnostics human|json`: JSON emits one object per line, following
-  `diagnostics.schema.json`. A diagnostic may add one advisory line (human `help:`, JSON key
-  `help`), which no dump holds. E0201 shows the declaration of the fn or
-  method whose call made the mismatched value, takes the mismatched or miscounted arguments, or
-  made the value a pattern takes apart. E0208 shows it for a member of a call's result and for a
-  method that takes no receiver; for `max` / `min` on a scalar it writes the comparison. Built-in
-  methods, variant constructors, and calls through fn values have no declaration to show, and a
-  result bound to a local first is not traced back.
-- `--timings`: per-stage wall time and throughput on stderr, in execution order, by the
-  schema stage names; stage0 reports `read lex items parse intern resolve typeck` and, for builds,
-  `lower` (mono and lowering fused), `codegen`, `link` (DWARF line tables fused). It also names the compiler
-  (`compiler: cpu (stage0)`, `compiler: cpu (stage1)`, or `compiler: gpu (stage1, <device>)`) and, per stage, `rounds` and
-  `fallbacks` where a stage has them ([cli-stage1.md](cli-stage1.md)). With `--diagnostics json` they appear as a
-  `{"kind":"timings",...}` line.
-- Scalar emulation of `unavailable` operations has no flag. The only opt-in is an `emulate { }`
-  block in the source, and every class U operation inside one is listed in the build summary:
-  one line `emulated: <file>:<line>:<col>: <op> on <type> (<target>)` each, on stderr before the
-  summary line, in source order.
-- The stack bound of a CPU executable is listed in the build summary of `build` and `run`, after
-  the `emulated:` lines: `stack: main: <n> bytes`, then one line per function a thread can
-  start with, `stack: spawn at <file>:<line>:<col>: <n> bytes` (a `spawn` body) or
-  ``stack: thread `<fn>`: <n> bytes`` (a closure `std.thread` starts, e.g.
-  `` `std.thread.join<u64, u64>.0` ``). `<n>` is the computed bound; the runtime maps it plus a
-  4 KiB margin, rounded up to the page size. A stack without a bound reads
-  ``unbounded (<why>), [run] stack <n> + <m> bytes``, `<why>` one of ``reaches rec fn `<fn>` `` (a call cycle through that `rec fn`),
-  ``reaches a call cycle through `<fn>` `` (a drop cycle of a recursive type), where `<m>` is
-  the bound with each cycle taken as one frame (intrinsics.md "stack table") and the runtime
-  maps `<n>` plus `<m>` plus the margin; or ``unbounded (<why>), [run] stack <n> bytes`` with
-  `<why>` one of ``calls a fn value with unknown targets in `<fn>` ``, ``calls C code in `<fn>` ``,
-  `the call graph is incomplete`, and the runtime maps `<n>`. The bound depends
-  on the build mode and target (frame sizes); it never fails a build.
-- `--cache DIR`: incremental cache location. Default: `PKG_DIR/.stave-cache`. Planned: stage0 has
-  no cache and refuses the flag as not implemented (exit 2).
+  IR text at levels `lowered`, `checked`, and `opt` of [checked-ir.md](checked-ir.md). Missing/unrun
+  requested dump stages fail with exit 2.
+- `--diagnostics human|json`: JSON emits one object per line following `diagnostics.schema.json`.
+- `--timings`: per-stage wall time and throughput on stderr, in execution order, naming the
+  compiler (`compiler: cpu` or `compiler: gpu (<device>)`), `total`, and under `--diagnostics json`
+  one `{"kind":"timings",...}` line.
+- Scalar emulation of `unavailable` operations uses `emulate { }`; every class U op prints
+  `emulated: <file>:<line>:<col>: <op> on <type> (<target>)` before the summary line.
+- Stack bounds of a CPU executable print after `emulated:`: `stack: main: <n> bytes`, plus per
+  thread entry `stack: spawn at <file>:<line>:<col>: <n> bytes` / ``stack: thread `<fn>`: <n> bytes``,
+  or `unbounded (<why>), [run] stack <n>[ + <m>] bytes`.
+- `--cache DIR` (planned): incremental build cache.
 
-**Summary line**: every compiling command prints one line on stderr naming the compiler used
-([cli-stage1.md](cli-stage1.md)), e.g.
-`compiled on GPU (stage1, NVIDIA RTX A6000) in 412 ms`, `compiled on CPU (stage1) in 412 ms` (the stage1 binary run directly), `compiled on CPU (--compiler cpu)`, or
-`compiled on CPU (no usable GPU: <reason>)`; for steps 1 and 1a the reason stands alone,
-`compiled on CPU (target aarch64-linux not supported by stage1)`. It is never part of a compared
-dump. `stave run` of a file whose first line is a shebang line prints no summary line: the stderr
-of a script holds only diagnostics and what the program writes. `stave run --interp` prints none
-either. With `--diagnostics json` the summary, the `emulated:` lines, and the stack lines are left out:
-stderr holds only the JSON objects.
+**Summary line** (printed by `build` and `check`, except under `--diagnostics json` or shebang scripts):
+- `compiled on CPU in <n> ms`
+- `compiled on GPU (<device>) in <n> ms` (planned)
 
-**Shipped library**: the built-in packages `std` and `runtime` are read from a *library
-directory* `D` (`D/std/`, holding `core.stv`, and `D/runtime/`). The compiler uses the first of:
-(1) `$STAVE_STD_DIR` when set and not empty; it must be a library directory, otherwise usage error
-(exit 2), with no fallback; (2) `<stave install>/lib/stave/` (`<stave install>` as in the probe table:
-the parent of the directory holding the `stave` binary); (3) for development, the nearest ancestor
-of the binary's directory that holds a `Cargo.toml` and is a library directory (the repository
-root, for `target/<profile>/stave`). None found: usage error (exit 2) naming the places tried.
-Every dump covers the whole program, `std` and `runtime` included.
+**`[compiler]` config and daemon** (planned, [resident-protocol.md](resident-protocol.md)):
+`$XDG_CONFIG_HOME/stave/config.toml` `[compiler]` keys `gpu_mem` (default `"50%"`) and `idle_exit`
+(default `"30m"`), overridden per project in `stave.toml`. `stave daemon status|stop|evict [PKG_DIR]`.
+GPU diagnostics range E13xx (`E1301` device memory estimate vs `heap_max`, `E1302` no usable GPU,
+`E1303` unsupported target with `--compiler gpu`, `E1304` C-link inputs with `--compiler gpu`).
 
-**Interpreter**: of the `stave` commands `stave run --interp` and `stave ir run` run the
-stave-ir reference interpreter; the test harness does too (`stave_driver::interp::run`: the
-interpreter legs of the run, SIMD, dispatch, and differential suites). The host it gives a
-program from either command: the arguments, an empty environment, an empty standard input,
-standard output and error collected in memory, no file to open, anonymous memory maps, one thread
-(a spawned body runs at its join), no CPU feature detected (a `dispatch` the target baseline does
-not decide takes its `_` arm), and `ENOSYS` from other system calls (`stave_ir::BufferHost`). It
-does not read `[run] stack` ([known-limits.md](known-limits.md) section 2).
+**Shipped library**: built-in `std` and `runtime` (or `runtime-wasm` for wasm32) are read from the
+first of: (1) `$STAVE_STD_DIR` when non-empty (must hold `std/core.stv` and `runtime/`, else exit 2);
+(2) `<stave install>/lib/stave/` (parent of the directory holding the `stave` binary); (3) the nearest
+ancestor of the binary's directory holding `Cargo.toml` and `std/core.stv` (repo root).
 
-**Interpreter checking mode**: `stave run --interp` turns it on; `STAVE_INTERP_CHECK=1` in the
-environment of the process turns it on for every run that takes the default limits
-(`Limits::check` in code). A memory error then ends the run as a failure whose text starts
-`interp: memory error [<class>]`, class one of `use-after-free double-free uninit-read
-out-of-bounds invalid-free free-size-mismatch copy-overlap` (a `copy_bytes` whose ranges share a
-byte, intrinsics.md "Untyped copy"), then the access, the allocation (id, kind `heap stack host`,
-size, state), and the access, allocation, and free traces (fn, instruction index,
-`file:line:col`, `near` for an instruction without a site of its own). Off, the interpreter
-behaves as without the switch.
+**Build model**: packages are distributed as source and compiled whole (`stave.toml` + `src/main.stv`
+or `src/lib.stv`, module path = file path). Dependencies `[dependencies]` and `[target.T.dependencies]`
+merge by exact triple and arch table (`x86_64-linux` / `aarch64-linux`), level-specific taking
+precedence. `[run] stack` (default `"8MiB"`, min `"4KiB"`, E1203 otherwise) sets stack size for
+unbounded/cyclic call stacks. `[target.<T>.link]` is reserved for C-link inputs (E1002 until read).
 
-**Borrow tracking** (`borrow-model.md`) is a further mode of the same interpreter, on top of the
-checking mode: `Limits::borrow` in code, on a module lowered with the borrow side table ("Side
-table" there). `stave run --interp` turns it on. `STAVE_INTERP_CHECK=borrow` turns on both
-modes for every run that takes the default limits; the pipeline then lowers each program a second
-time, with the side table, for the interpreter legs (`Options::tracked`, `Output::for_interp`).
-Dumps, goldens, and the backends get the canonical module in every case. A violation ends the run
-as a failure
-whose text starts `interp: borrow violation [<class>] <rule>`, class one of `write-under-shared
-two-exclusive use-after-referent second-owner`, rule `M1`..`M4`, `M9`, `M10`, or `M23`; then the
-event, its bytes, the allocation, the permission and kind of the failing tag; then three lines:
-`at` (the trace of the violating event), `cause` (the event that made the tag `Frozen` or `Dead`;
-for `M23` the call that protects the tag; for `M9` the move that emptied the place), `tag made
-at`. A `from` clause that a call did not keep (`M24`) is no violation and does not end the run: a
-run that ends without a violation and has such reports is a failure whose text starts `interp:
-borrow signature [signature] M24`, then what holds the reference (the result of a fn, or a param
-by its index; a closure body is `the closure at <file>:<line>:<col> in <fn>`), then two lines: `at` (the trace of the return), `tag made at`; a last line counts
-the further reports.
+## Bootstrap and pinned seed
 
-The `check` CI step runs every positive run test of `tests/conformance/` and every program of
-`tests/borrowcheck/` with borrow tracking (`crates/stave-driver/tests/interp_gate.rs`). A report
-on a program whose own packages have no site in the unsafe inventory (`stave unsafe-report`
-without `std`, `runtime`) fails it; a program with such sites runs clean or ends with the report
-it declares (`INTERP-REPORT`, [conformance-annotations.md](conformance-annotations.md)). A
-program the interpreter does not run as written fails it too, unless the gate names it with the
-reason; the number of such programs has a ceiling. The fuzzer `tools/fuzz-classes` runs its
-interpreter leg in the mode of `STAVE_INTERP_CHECK`, `borrow` when unset: a report on an
-accepted program is an `oracle` finding.
+Every build of `compiler/` starts from a pinned `x86_64-linux` `release` binary named by
+`tools/seed/SEED` (never a binary checked into git), managed through `tools/ci-step/run.sh seed`
+(`tools/ci-step/seed.sh`):
 
-**Build model**: a package is distributed as source, and a program is compiled whole. Every build
-reads the root package, its path dependencies, `std` and `runtime`, and stage0 keeps no cache
-between builds. There is no separate compilation: no interface files, no binary packages, and no
-stable Stave ABI (calling convention, symbol names). The binary interface with other code is C's:
-`extern "C"` and the struct layout rule (LANG.md §2). `extern "C"` imports check but cannot be
-linked yet. The planned `kind = "lib"` output is for C hosts, not for other Stave programs.
-
-Package layout: `stave.toml` plus `src/main.stv` (`kind = "bin"`) or
-`src/lib.stv` (`kind = "lib"`: a static `.a` plus a C header for `extern "C"` exports). Module path
-= file path (`src/a/b.stv` is `a.b`).
-
-```toml
-name = "app"
-kind = "bin"
-version = "0.1.0"
-
-[dependencies]
-prims = { path = "prims/cpu" }          # path-only in v1
-
-[run]
-stack = "8MiB"                          # stacks without a computed bound (gpu-program.md)
-
-[target.gpu-sm86.dependencies]          # per target
-prims = { path = "prims/gpu" }
-```
-
-For `--target T`, the dependencies are `[dependencies]` merged with `[target.T.dependencies]`,
-matched by exact canonical target name (`x86_64-linux-v2|-v3|-v4`, `aarch64-linux`,
-`aarch64-linux+sve`, `aarch64-linux+sve2`, `gpu-sm86`; `--target x86_64-linux` is
-`x86_64-linux-v2`; `--features` does not change the name), except that
-`[target.x86_64-linux.dependencies]` applies to every x86-64 level (v2/v3/v4) and
-`[target.aarch64-linux.dependencies]` to every AArch64 target (`+sve`, `+sve2` too); a
-level-specific table (`[target.x86_64-linux-v3.dependencies]`,
-`[target."aarch64-linux+sve".dependencies]`) is merged after it. A name in both takes the target
-entry (the specific one over the arch table). Built-in packages (`std`, `runtime`) may have a
-`stave.toml` too, read the same way (the runtime selects its syscall layer this way). No `cfg` expressions. Invalid manifests (unknown key or table, wrong value type,
-non-path dependency, unknown target name, TOML syntax error, duplicate key, bad `kind`, missing
-`name`, missing root file, missing dependency directory, unreadable manifest) are E1002, located
-in `stave.toml`; an unreadable source file is E1003. `[run] stack` (default
-`"8MiB"`, at least `"4KiB"`, size grammar of gpu-program.md "Manifest keys"; another value is
-E1203) is the stack size of `main` and of every runtime thread whose calls can reach a call
-cycle (recursion, or a drop cycle of a recursive type; a `rec fn` on no cycle does not count), on every target; on the CPU such a stack gets it
-plus the bound of what it can call outside the cycles, every other stack gets the
-computed bound of what it can call (intrinsics.md "stack table"), and each stack has a guard page
-below it.
-
-**Reserved: C link inputs.** The per-target table `[target.<T>.link]` is reserved for the files a
-program links when it calls C. Its keys are fixed now; stage0 links no C object, so it reads none of
-them: a manifest with such a table is invalid (E1002, unknown key `link`, at the key in
-`stave.toml`).
-
-```toml
-[target.x86_64-linux.link]              # reserved, not read yet
-objects  = ["c/x86/fast.o"]             # object files, paths relative to the package
-archives = ["c/x86/libz.a"]             # static archives, paths relative to the package
-libs     = ["m"]                        # names searched in the sysroot only
-libc     = false                        # true: link the C runtime start-up (default false)
-```
-
-Link inputs are per target (objects are per architecture) and live in no other table. Tables merge
-as `[target.T.dependencies]` do (the arch table, then the level table) and lists concatenate. A
-link table on `gpu-sm86`, an unknown key, or a missing file will be E1002. The sysroot and the C
-driver come from the build machine (`stave build` options or the environment), never from the
-manifest.
+- **`tools/seed/SEED` format**: plain text `KEY VALUE` lines (`format 1`, `target x86_64-linux`,
+  `mode release`, `sha256`, `bytes`, `xz-sha256`, `url`, `source HEX40` of `compiler/` + `std/` +
+  `runtime/`, `parent HEX64|none`, `ddc HEX40|none`, `ddc-seed HEX64|none`).
+- **`seed fetch`**: prints verified seed path on stdout (`$STAVE_SEED` or cached under
+  `$XDG_CACHE_HOME/stave/seed/<sha256>` / `$HOME/.cache/stave/seed/<sha256>`), verifying
+  `xz-sha256`, `sha256`, and `bytes`.
+- **`seed verify [release] [debug]`**: runs `seed -> A -> B -> C` in `PATH=/bin:/usr/bin` and
+  requires `B == C` byte-for-byte.
+- **`seed make --tag TAG [--from FILE] [--ddc]`**: builds fixed point `start -> A -> B -> C`
+  (`B == C`) from clean `compiler/`, `std/`, `runtime/`, writes `.xz` asset to `target/seed/make/`,
+  and updates `tools/seed/SEED`.
+- **`seed verify-rotation`**: validates parent chain and `old_seed -> A -> B == new_seed` against
+  `$STAVE_SEED_BASE` (default `origin/main`).

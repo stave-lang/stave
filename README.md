@@ -4,7 +4,7 @@ A systems language with C/Rust-like syntax, SIMD in the type system, and memory 
 lifetimes. Compiles to static ELF for x86-64 and AArch64 Linux; a PTX backend for NVIDIA GPUs is
 designed. Goal: whole programs, and the compiler itself, run on the GPU.
 
-**Status: pre-alpha, an experiment.** Not for production use. The self-hosted `stage1` compiler
+**Status: pre-alpha, an experiment.** Not for production use. The self-hosted `stave` compiler
 (written in Stave, bootstrapped from the pinned seed in `tools/seed/SEED`) builds and runs
 programs on x86-64, AArch64, and `wasm32`: front end, borrow checker, views, closures, threads,
 debug and `--release` code generation, SIMD (`SSE4.2`, `AVX2`, `AVX-512`, AArch64 NEON, `wasm32+simd128`),
@@ -23,9 +23,9 @@ describe designed but unbuilt things; they say so where they do.
 - **The GPU as a runtime target.** Whole programs run on the GPU, not only kernels: heap,
   recursion, function values, and I/O through a thin host shim. First target: PTX for NVIDIA.
   *Status: design.*
-- **The GPU as a compilation backend.** The stage1 compiler, written in Stave as a data-parallel
+- **The GPU as a compilation backend.** The `stave` compiler, written in Stave as a data-parallel
   program, is to run on the GPU itself. This already constrains the language: syntax and data model
-  must be parallel-parseable. *Status: stage1 self-hosts on CPU (x86-64, AArch64, wasm32).*
+  must be parallel-parseable. *Status: `stave` self-hosts on CPU (x86-64, AArch64, wasm32).*
 - **Safe and small.** Memory safety without lifetime annotations, and a reference short enough
   for a coding agent to load whole (`LANG.md`).
 
@@ -127,7 +127,7 @@ fn main() -> i32 {
 }
 ```
 
-SIMD (stage0 builds this): vector types, chunk loops with a mandatory tail, and runtime CPU
+SIMD: vector types, chunk loops with a mandatory tail, and runtime CPU
 dispatch:
 
 ```stave
@@ -176,19 +176,19 @@ fn run_gpu(hx: &[f32], hy: &mut [f32]) -> Result<(), gpu.Error> needs(cuda) {
 ## Build
 
 Linux only (x86-64 / AArch64; plus `wasm32` WebAssembly output); `stave run` executes the built ELF
-natively. The CI and default workflow bootstraps `stage1` from `tools/seed/SEED` via
+natively. The CI and default workflow bootstraps `stave` from `tools/seed/SEED` via
 `tools/ci-step/run.sh`; the Rust toolchain in `rust-toolchain.toml` is needed only for the
 standalone `tools/{ll1gen,diaggen,gen-tables}` generators.
 
 ```sh
-tools/ci-step/run.sh seed fetch                           # pinned stage1 seed binary
-tools/ci-step/run.sh check                                # stage1 build, tests, fmt, and golden gates
+tools/ci-step/run.sh seed fetch                           # pinned stave seed binary
+tools/ci-step/run.sh check                                # compiler build, tests, fmt, and golden gates
 ```
 
 ## Layout
 
 - `LANG.md`: language reference. `contracts/`: grammar, diagnostic registry, tables, file formats.
-- `stage1/`: the self-hosted compiler written in Stave (targets x86-64, AArch64, and `wasm32`).
+- `compiler/`: the self-hosted compiler written in Stave (targets x86-64, AArch64, and `wasm32`).
 - `std/`, `runtime/`, `runtime-wasm/`: Stave standard library and target runtimes.
 - `tests/conformance/`: language conformance suite. `tools/`: generators and CI steps.
 

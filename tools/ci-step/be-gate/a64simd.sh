@@ -21,7 +21,7 @@ if [ -z "$GOLD" ] || [ ! -s "$GOLD" ]; then
   echo "stage1-be-gate: a64simd: stage0 golden corpus not found ($ROOT/tests/golden/a64/enc_simd.txt)"
   fail=1
 elif ! { STAVE_A64SIMD_GOLD="$GOLD" STAVE_A64SIMD_OUT="$D/report.txt" \
-  "$S0" test "$ROOT/stage1/a64" --filter test_enc_simd.golden --exact >"$D/test.log" 2>&1 || true
+  "$S0" test "$ROOT/compiler/a64" --filter test_enc_simd.golden --exact >"$D/test.log" 2>&1 || true
   [ -s "$D/report.txt" ]; }; then
   cat "$D/test.log"
   echo "stage1-be-gate: a64simd: the stage1 comparison did not run"
@@ -46,7 +46,7 @@ fi
 
 # A case ends at its first error, so the golden text cannot show what a rejected step wrote: run
 # the unit suite (including `rejected_forms_write_nothing` and the embedded sample replay).
-if ! (unset STAVE_A64SIMD_GOLD STAVE_A64SIMD_OUT; exec "$S0" test "$ROOT/stage1/a64" --filter test_enc_simd >"$D/unit.log" 2>&1); then
+if ! (unset STAVE_A64SIMD_GOLD STAVE_A64SIMD_OUT; exec "$S0" test "$ROOT/compiler/a64" --filter test_enc_simd >"$D/unit.log" 2>&1); then
   cat "$D/unit.log"
   echo "stage1-be-gate: a64simd: unit tests failed"
   fail=1
@@ -58,7 +58,7 @@ fi
 else
   be_stage1
   if ! { env -u STAVE_A64SIMD_GOLD STAVE_A64SIMD_OUT="$D/report.txt" \
-    "$STAGE1" test "$ROOT/stage1/a64" --filter test_enc_simd.golden --exact >"$D/test.log" 2>&1 || true
+    "$STAGE1" test "$ROOT/compiler/a64" --filter test_enc_simd.golden --exact >"$D/test.log" 2>&1 || true
     [ -s "$D/report.txt" ]; }; then
     cat "$D/test.log"
     echo "stage1-be-gate: a64simd: the stage1 comparison did not run"
@@ -75,7 +75,7 @@ else
     fi
     golden_text be a64simd.txt "$D/report.txt" || fail=1
   fi
-  if ! (unset STAVE_A64SIMD_GOLD STAVE_A64SIMD_OUT; exec "$STAGE1" test "$ROOT/stage1/a64" --filter test_enc_simd >"$D/unit.log" 2>&1); then
+  if ! (unset STAVE_A64SIMD_GOLD STAVE_A64SIMD_OUT; exec "$STAGE1" test "$ROOT/compiler/a64" --filter test_enc_simd >"$D/unit.log" 2>&1); then
     cat "$D/unit.log"
     echo "stage1-be-gate: a64simd: unit tests failed"
     fail=1

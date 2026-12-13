@@ -3,12 +3,11 @@
 The release passes turn the canonical `checked` module of a `release` build into the module of
 level `opt` ([checked-ir.md](checked-ir.md) "Levels and forms"). This file is their whole
 specification: two implementations that follow it print byte-equal `opt` text from the same input.
-The full pipeline is stage1's (`stage1 ir opt`, [cli-stage1.md](cli-stage1.md)); stage0
-implements the base passes only (rule P3), for `stave build --release` and `stave ir opt`.
+The full pipeline (`stave ir opt`, [cli.md](cli.md)) transforms level `checked` to level `opt`; `--passes=base` runs rule P3 only.
 
 Every number below that is not a rule of the IR comes from the table
-`crates/stave-ir/tables/opt.toml` ("Constants"), the inlined known items from the `inline` column
-of `crates/stave-ir/tables/known.toml`; `tools/gen-tables` generates both into both compilers.
+`contracts/tables/opt.toml` ("Constants"), the inlined known items from the `inline` column
+of `contracts/tables/known.toml`; `tools/gen-tables` generates both into `compiler/ir/src/generated/`.
 
 ## 0. Terms and kinds
 
@@ -60,9 +59,9 @@ the type table and decls that `canon` derives from the bodies.
 **P3.** With `--passes=base` (and in stage0) the pipeline is `canon(B(M))`.
 
 **P4.** After each phase, and always on the output, the module satisfies the IR verifier and the
-invariants of section 7. A violation is a compiler bug. `stage1 ir opt` checks it on the module it
+invariants of section 7. A violation is a compiler bug. `stave ir opt` checks it on the module it
 prints (the output, or the module of `--dump-phase`) and, with `--verify-phases`, on the canonical
-module after every phase of every round (cli-stage1.md). A `switch` whose scrutinee is an int
+module after every phase of every round (cli.md). A `switch` whose scrutinee is an int
 constant is legal at level `opt` (checked-ir.md "Loading" step 3): X writes one when it
 substitutes a constant argument for a param a callee switches on, and C1 when it substitutes a
 constant for a param. C3 of the same clean-up round turns every such `switch` into a `br`, and

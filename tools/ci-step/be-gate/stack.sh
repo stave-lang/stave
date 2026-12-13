@@ -436,10 +436,10 @@ if [ "$emt_cmp" -lt "$emt_min_compared" ] || [ "$((emt_eq + emt_stack))" -lt "$e
   echo "stage1-be-gate: stack: emit: below a floor: $emt_cmp compared (floor $emt_min_compared), $((emt_eq + emt_stack)) equal outside the stack section (floor $emt_min_gate_equal), $emt_eq equal (floor $emt_min_equal), $emt_same with stage0's node count (floor $emt_min_same_nodes)"
   fail=1
 fi
-emt_vrf=$(grep '^UNLOWERED ' "$stk_dir/emit.txt" | grep -c '| stage1: `lower` is not implemented yet for this program: IR verifier: ' || true)
+emt_vrf=$(grep '^UNLOWERED ' "$stk_dir/emit.txt" | grep -c '| stave: `lower` is not implemented yet for this program: IR verifier: ' || true)
 if [ "$emt_vrf" != 0 ]; then
   echo "stage1-be-gate: stack: emit: $emt_vrf jobs stage0 compiles that stage1 refuses because the IR verifier rejects the lowered module:"
-  grep '^UNLOWERED ' "$stk_dir/emit.txt" | grep '| stage1: `lower` is not implemented yet for this program: IR verifier: ' | head -n 30
+  grep '^UNLOWERED ' "$stk_dir/emit.txt" | grep '| stave: `lower` is not implemented yet for this program: IR verifier: ' | head -n 30
   fail=1
 fi
 if [ "$emt_unl_roots" != "$emt_unlowered" ]; then

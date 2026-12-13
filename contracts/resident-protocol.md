@@ -10,12 +10,12 @@ connection, started with `--stdio`.
 
 **Build id and image**:
 - build id = the first 16 lowercase hex digits of XXH3-128 over, in this order: the sorted list of
-  (path, XXH3-128 of contents) of every file under `crates/`, `stage1/`, `contracts/`, `tools/`
+  (path, XXH3-128 of contents) of every file under `compiler/`, `contracts/`, `tools/`
   plus `Cargo.toml` and `Cargo.lock`; the `rustc -V` line; the pinned `libnvptxcompiler` version
   string. Compiler sources, toolchain, and PTX compiler version therefore all change it.
 - The image is `<stave install>/lib/stave/stage1-<build id>.img`, where `<stave install>` is the
-  directory above the `stave` binary's `bin/`. It is built by stage0 in release mode:
-  `stave build stage1 --target gpu-sm86 --release --compiler cpu`.
+  directory above the `stave` binary's `bin/`. It is built in release mode:
+  `stave build compiler --target gpu-sm86 --release --compiler cpu`.
 
 **Daemon lifetime**:
 - `stave` starts the daemon (`stave __stage1-daemon`, which runs the `gpu-sm86` shim with the stage1
@@ -25,7 +25,7 @@ connection, started with `--stdio`.
   its build id differs from the client's. In that last case the client sends `Shutdown` and starts a
   matching daemon. A mismatched daemon is never used.
 - **Config**: `[compiler]` in `$XDG_CONFIG_HOME/stave/config.toml`, overridden per project by
-  `[compiler]` in `stave.toml` ([cli-stage1.md](cli-stage1.md) "`[compiler]` config"). Read by the launcher when it
+  `[compiler]` in `stave.toml` ([cli.md](cli.md) "`[compiler]` config and daemon"). Read by the launcher when it
   starts the daemon.
 - **Memory**: the launcher sets the run-time override `STAVE_GPU_HEAP_MAX=<bytes|N%>`
   ([gpu-program.md](gpu-program.md)) in the shim's environment from `[compiler] gpu_mem` (default
