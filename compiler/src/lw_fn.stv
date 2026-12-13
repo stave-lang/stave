@@ -201,6 +201,15 @@ impl lw.Lower {
                 self.as_local.push(l);
                 // a store into a part writes the local's bytes in place
                 if self.is_part(x, dst) { self.root_list.push(l); }
+            } else if k == node_kinds.KIND_STMT && consteval.tk(x.t, tok[m]) == terminals.T_KW_LET {
+                // Keep uninit-declared locals in slots so conditional init joins never read dummy SSA values.
+                if consteval.expr_child(x.tree, self.base, m) == NONE {
+                    let ks = x.tree.kids.row(m);
+                    if ks.len() > 0 {
+                        let l = self.local_at((self.base + ks[0] as usize) as% u32);
+                        if l != NONE { self.root_list.push(l); }
+                    }
+                }
             }
         }
         for i in 0..self.root_list.len() {

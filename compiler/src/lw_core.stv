@@ -386,6 +386,7 @@ impl lw.Lower {
         let pat = (self.base + ks[0] as usize) as% u32;
         let mut ty_node = NONE;
         let mut init = NONE;
+        let mut els = NONE;
         for j in 0..ks.len() {
             let c = self.base + ks[j] as usize;
             let ck = consteval.kind(x.tree, c);
@@ -393,59 +394,209 @@ impl lw.Lower {
                 ty_node = c as% u32;
             } else if init == NONE && consteval.is_expr_kind(ck) {
                 init = c as% u32;
+            } else if ck == K_BLOCK {
+                els = c as% u32;
             }
         }
-        if init == NONE { return; }
+        if init == NONE {
+            let l = self.local_at(pat);
+            if l != NONE {
+                self.set_flag(x, l, false);
+                self.set_st(l, lw.GONE);
+                let li = l as usize;
+                if li < self.l_drop.len() && self.l_drop.as_slice()[li] && self.f.scopes() > 0 {
+                    self.f.scope_local(l);
+                }
+            }
+            return;
+        }
         let mut want = self.binding_ty(x, pat);
         if want == NONE && ty_node != NONE {
             want = self.lower_type(x, ty_node);
             if !self.going() { return; }
         }
-        let l = self.local_at(pat);
-        if l != NONE && !self.l_drop.as_slice()[l as usize] && (l as usize) < self.f.slot.len() && self.f.slot.as_slice()[l as usize] != lw.NO {
-            self.f.fill_node = init;
-            self.f.fill_local = l;
+        if els == NONE {
+            let l = self.local_at(pat);
+            if l != NONE && !self.l_drop.as_slice()[l as usize] && (l as usize) < self.f.slot.len() && self.f.slot.as_slice()[l as usize] != lw.NO {
+                self.f.fill_node = init;
+                self.f.fill_local = l;
+            }
         }
-        self.frame3(lw_core_st.FC_LET, s, init, pat, 0);
+        self.frame3(lw_core_st.FC_LET, s, init, pat, els);
         self.phase(self.frames() - 1, 1);
         self.push_expr(init, want);
+    }
+
+    fn save_le_stmt(&mut self, env_at: usize, b_match: u32, match_open: bool) {
+        let ns = self.f.stmts.len() - 1;
+        let t0 = self.f.stmts.as_slice()[ns] as usize;
+        let s_node = self.f.open.as_slice()[ns];
+        let s_depth = self.f.stmt_depth.as_slice()[ns];
+        let saved_own = self.f.own_temps;
+        let t_hi = self.f.temps.len();
+        let nt = t_hi - t0;
+        for k in t0..t_hi {
+            self.s_core.le_stk.push(self.f.temps.as_slice()[k]);
+        }
+        self.s_core.le_stk.push(nt as% u32);
+        self.s_core.le_stk.push(saved_own);
+        self.s_core.le_stk.push(t0 as% u32);
+        self.s_core.le_stk.push(s_node);
+        self.s_core.le_stk.push(s_depth);
+        self.s_core.le_stk.push(env_at as% u32);
+        self.s_core.le_stk.push(b_match);
+        self.s_core.le_stk.push(if match_open then 1u32 else 0u32);
+        // Protect hidden outer statement temporaries from `trim_temps` while lowering `else`.
+        self.f.own_temps = self.owners() as% u32;
+        self.f.stmts.truncate(ns);
+        self.f.open.truncate(ns);
+        self.f.stmt_depth.truncate(ns);
+        self.f.temps.truncate(t0);
+    }
+
+    fn restore_le_stmt(&mut self) -> (usize, u32, bool) {
+        let len = self.s_core.le_stk.len();
+        let match_open = self.s_core.le_stk.as_slice()[len - 1] != 0;
+        let b_match = self.s_core.le_stk.as_slice()[len - 2];
+        let env_at = self.s_core.le_stk.as_slice()[len - 3] as usize;
+        let s_depth = self.s_core.le_stk.as_slice()[len - 4];
+        let s_node = self.s_core.le_stk.as_slice()[len - 5];
+        let t0 = self.s_core.le_stk.as_slice()[len - 6] as usize;
+        let saved_own = self.s_core.le_stk.as_slice()[len - 7];
+        let nt = self.s_core.le_stk.as_slice()[len - 8] as usize;
+        let top = len - 8 - nt;
+        if self.going() && self.f.temps.len() != t0 {
+            self.internal(NONE, "let-else changed open statement temporaries");
+        }
+        self.f.own_temps = saved_own;
+        self.f.stmts.push(t0 as% u32);
+        self.f.open.push(s_node);
+        self.f.stmt_depth.push(s_depth);
+        for j in 0..nt {
+            let t = self.s_core.le_stk.as_slice()[top + j];
+            self.f.temps.push(t);
+        }
+        self.s_core.le_stk.truncate(top);
+        return (env_at, b_match, match_open);
+    }
+
+    fn discard_core_env(&mut self, at: usize) {
+        let vo = self.s_core.words.as_slice()[at] as usize;
+        let so = self.s_core.words.as_slice()[at + 1] as usize;
+        self.s_core.env_vals.truncate(vo);
+        self.s_core.env_st.truncate(so);
+        self.s_core.words.truncate(at);
     }
 
     fn f_let(&mut self, x: &lw.In, top: usize) {
         let init = self.f_a.as_slice()[top];
         let pat = self.f_b.as_slice()[top];
+        let els = self.f_c.as_slice()[top];
+        let ph = self.f_ph.as_slice()[top];
+        if ph == 2 {
+            if self.open() { self.unreachable(); }
+            let (env_at, b_match, match_open) = self.restore_le_stmt();
+            self.restore_core_env(env_at);
+            self.s_core.words.truncate(env_at);
+            if match_open && self.going() {
+                self.switch_to(b_match);
+                let e = self.values() - 1;
+                let ok = self.bind_pat(x, pat, e, lw.M_MOVE);
+                if ok && self.going() {
+                    self.commit(x, pat, e);
+                }
+            }
+            self.pop_value();
+            self.pop_frame();
+            return;
+        }
         self.f.fill_node = NONE;
         self.f.fill_local = NONE;
-        self.pop_frame();
+        if els == NONE {
+            self.pop_frame();
+            let e = self.values() - 1;
+            if self.e_kind.as_slice()[e] == lw.E_NEVER || !self.open() {
+                self.pop_value();
+                return;
+            }
+            if !self.place_of(x, e) {
+                self.pop_value();
+                return;
+            }
+            let (first, last) = self.value_key(x, init);
+            if consteval.tk(x.t, x.tree.tok.as_slice()[pat as usize]) == terminals.T_UNDERSCORE {
+                if self.e_base.as_slice()[e] == lw.B_VAL && self.e_pn.as_slice()[e] == 0 {
+                    let v = self.e_bop.as_slice()[e];
+                    let t = self.e_bty.as_slice()[e];
+                    self.pop_value();
+                    if self.needs_drop(x, t) {
+                        self.slot_temp(x, v, t, first, last);
+                        if self.going() { self.pop_value(); }
+                    } else if !self.has_stmt_temp(first, last) {
+                        self.no_temp(x, first, last);
+                    }
+                } else {
+                    self.pop_value();
+                }
+                return;
+            }
+            self.owned_for(x, pat, e, false, first, last);
+            if !self.going() { return; }
+            self.push_bind(pat);
+            return;
+        }
         let e = self.values() - 1;
         if self.e_kind.as_slice()[e] == lw.E_NEVER || !self.open() {
             self.pop_value();
+            self.pop_frame();
             return;
         }
         if !self.place_of(x, e) {
             self.pop_value();
+            self.pop_frame();
             return;
         }
         let (first, last) = self.value_key(x, init);
-        if consteval.tk(x.t, x.tree.tok.as_slice()[pat as usize]) == terminals.T_UNDERSCORE {
-            if self.e_base.as_slice()[e] == lw.B_VAL && self.e_pn.as_slice()[e] == 0 {
-                let v = self.e_bop.as_slice()[e];
-                let t = self.e_bty.as_slice()[e];
-                self.pop_value();
-                if self.needs_drop(x, t) {
-                    self.slot_temp(x, v, t, first, last);
-                    if self.going() { self.pop_value(); }
-                } else if !self.has_stmt_temp(first, last) {
-                    self.no_temp(x, first, last);
-                }
-            } else {
-                self.pop_value();
-            }
+        self.owned_for(x, pat, e, false, first, last);
+        if !self.going() {
+            self.pop_value();
+            self.pop_frame();
             return;
         }
-        self.owned_for(x, pat, e, false, first, last);
-        if !self.going() { return; }
-        self.push_bind(pat);
+        let env_at = self.s_core.words.len();
+        self.save_core_env();
+        let b_else = self.create_block();
+        let test_ok = self.test_pat(x, pat, e, lw.M_MOVE, b_else);
+        if !self.going() {
+            self.discard_core_env(env_at);
+            self.pop_value();
+            self.pop_frame();
+            return;
+        }
+        let match_open = test_ok && self.open();
+        let b_match = if match_open then self.current() else NONE;
+        self.switch_to(b_else);
+        let els_tok = x.tree.tok.as_slice()[els as usize];
+        let ns = self.f.stmts.len();
+        if ns == 0 {
+            self.internal(els_tok, "let-else outside an open statement");
+            self.discard_core_env(env_at);
+            self.pop_value();
+            self.pop_frame();
+            return;
+        }
+        let cur_stmts = ns - 1;
+        let t0 = self.f.stmts.as_slice()[cur_stmts] as usize;
+        self.exit_drops(x, lw_fn_st.PT_JUMP, els_tok, cur_stmts, self.f.scopes(), t0);
+        if !self.going() {
+            self.discard_core_env(env_at);
+            self.pop_value();
+            self.pop_frame();
+            return;
+        }
+        self.save_le_stmt(env_at, b_match, match_open);
+        self.phase(top, 2);
+        self.push_block(els);
     }
 
     // Place e, which pattern pat is matched against, becomes the place the pattern binds from:

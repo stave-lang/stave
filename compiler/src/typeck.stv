@@ -137,6 +137,13 @@ const K_GENERIC_PARAM: u8 = node_kinds.KIND_GENERIC_PARAM;
 const K_ARGS: u8 = node_kinds.KIND_ARGS;
 const K_FOR_STMT: u8 = node_kinds.KIND_FOR_STMT;
 const K_STMT_ARM: u8 = node_kinds.KIND_STMT_ARM;
+fn is_plain_ident_pat(tree: &ast.Ast, t: &lex.Tokens, p: usize) -> bool {
+    let a = tree.tok.as_slice()[p];
+    let e = tree.tok_end.as_slice()[p];
+    let n = e - a;
+    return (n == 1 && tk(t, a) == terminals.T_IDENT) || (n == 2 && tk(t, a) == terminals.T_KW_MUT && tk(t, a + 1) == terminals.T_IDENT);
+}
+
 const K_EXPR_ARM: u8 = node_kinds.KIND_EXPR_ARM;
 const K_ARM_PATTERN: u8 = node_kinds.KIND_ARM_PATTERN;
 const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
@@ -966,8 +973,7 @@ impl tc_rows.Typeck {
                 return false;
             }
             if is_expr(ck) {
-                let ks = tree.kids.row(r);
-                let typed = ks.len() >= 3;
+                let typed = consteval.child(tree, self.base, r, K_TYPE) != NONE;
                 let lt = self.acc.as_slice()[r];
                 if typed && lt == ERR {
                     self.set_err_hint(c, err_hint(t, tree, c));
@@ -976,6 +982,7 @@ impl tc_rows.Typeck {
                 }
                 return true;
             }
+            if ck == K_BLOCK { return true; }
             return false;
         }
         if a == terminals.T_KW_WHILE {
@@ -1257,22 +1264,50 @@ impl tc_rows.Typeck {
         let ks = tree.kids.row(r);
         if a == terminals.T_KW_LET {
             let pat = self.base + ks[0] as usize;
+            let ty_node = consteval.child(tree, self.base, r, K_TYPE);
+            let typed = ty_node != NONE;
             let init = self.expr_kid(tree, r);
-            let typed = ks.len() >= 3;
+            let els = consteval.child(tree, self.base, r, K_BLOCK);
+            if init == NONE {
+                if !typed {
+                    self.report(220, 0, r as% u32, NONE, NONE, NONE);
+                    self.let_pattern(sg, ds, nm, set, t, cut, tree, pat, ERR);
+                    return;
+                }
+                let ty = self.acc.as_slice()[r];
+                if !is_plain_ident_pat(tree, t, pat) {
+                    self.report(220, tc_rows.C_PATTERN, pat as% u32, NONE, NONE, NONE);
+                    self.let_pattern(sg, ds, nm, set, t, cut, tree, pat, ERR);
+                    return;
+                }
+                self.let_pattern(sg, ds, nm, set, t, cut, tree, pat, ty);
+                return;
+            }
             // neither a type nor a value: the error type (stage0's `let_stmt`)
             let mut ty = ERR;
             if typed {
                 ty = self.acc.as_slice()[r];
-                if init != NONE { self.coerce(&sg.cx.tab, init as usize, ty, consteval.child(tree, self.base, r, K_TYPE)); }
-            } else if init != NONE {
+                self.coerce(&sg.cx.tab, init as usize, ty, ty_node);
+            } else {
                 ty = self.force_e_at(init as usize);
             }
             // a value without a written type that is a declared call: its callee is the help of a
             // pattern that does not fit it
-            if !typed && init != NONE { self.help_callee = self.call_of_expr(tree, t, init); }
-            self.let_pattern(sg, ds, nm, set, t, cut, tree, pat, ty);
+            if !typed { self.help_callee = self.call_of_expr(tree, t, init); }
+            if els != NONE {
+                self.let_else_pattern(sg, ds, nm, set, t, cut, tree, pat, els as usize, ty);
+                let edv = self.dv.as_slice()[els as usize];
+                if edv == tc_rows.DV_NO {
+                    let close = tree.tok_end.as_slice()[els as usize] - 1;
+                    self.report_span(207, tc_rows.C_LET_ELSE, close, close, NONE, NONE, NONE, NONE);
+                } else if edv == tc_rows.DV_UNK {
+                    self.stage0_only();
+                }
+            } else {
+                self.let_pattern(sg, ds, nm, set, t, cut, tree, pat, ty);
+            }
             self.help_callee = NONE;
-            if init != NONE && self.loc.as_slice()[pat] != UNK { self.note_lhs(init); }
+            if self.loc.as_slice()[pat] != UNK { self.note_lhs(init); }
             return;
         }
         if a == terminals.T_KW_WHILE {
@@ -1413,6 +1448,10 @@ impl tc_rows.Typeck {
             return tc_rows.DV_YES;
         }
         if a == terminals.T_KW_CONTINUE { return tc_rows.DV_YES; }
+        if a == terminals.T_KW_LET {
+            let init = self.expr_kid(tree, r);
+            return if init != NONE then self.dv_at(init as usize) else tc_rows.DV_NO;
+        }
         if a == terminals.T_KW_MATCH {
             let e = self.exh;
             return tc_rows.dv_or(self.dv_at(self.base + ks[0] as usize), self.arms_dv(tree, r, e));

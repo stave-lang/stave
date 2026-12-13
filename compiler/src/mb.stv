@@ -206,6 +206,8 @@ pub struct Builder {
     pub depth: u32,
     pub tmp: vec.Vec<u32>,
     pub tmp64: vec.Vec<u64>,
+    // saved statement state and continuation data across nested `let ... else` blocks
+    pub le_stk: vec.Vec<u32>,
     // the scratch of `mb_place`, `mb_for`
     pub ps: mb_place_st.PlaceSt,
     pub fs: mb_for_st.ForSt,
@@ -272,6 +274,7 @@ pub fn builder() -> Builder {
         depth: 0,
         tmp: vec.Vec::<u32>.new(),
         tmp64: vec.Vec::<u64>.new(),
+        le_stk: vec.Vec::<u32>.new(),
         ps: mb_place_st.new(),
         fs: mb_for_st.new(),
         cl: mb_closure_st.new(),
@@ -974,6 +977,7 @@ impl Builder {
             self.by_node.push(NONE);
         }
         self.depth = 0;
+        self.le_stk.clear();
         self.ps.reset();
         self.fs.reset();
         self.diag.reset_scratch();

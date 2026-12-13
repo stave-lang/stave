@@ -142,6 +142,10 @@ pub fn atoms_of(m: &mir.Mir, b: usize) -> Option<Atoms> {
             if c.o_mode[o] == mir.O_MOVE { os[c.o_local[o] as usize] = 0; }
         }
     }
+    let l0 = m.lo(b, mir.P_LOCAL);
+    for l in 0..nl {
+        if m.l_flags.as_slice()[l0 + l] & mir.LF_UNINIT != 0 { os[l] = 0; }
+    }
     let mut local = vec.Vec::<u32>.new();
     for l in 0..nl {
         if os[l] == NONE { continue; }

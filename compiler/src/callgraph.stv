@@ -89,6 +89,7 @@ import bkinds;
 import cg_drops;
 import cg_vflow;
 import cg_whole;
+import consteval;
 import decls;
 import files;
 import generated.node_kinds;
@@ -1980,7 +1981,8 @@ fn compute_body_pos(x: &In, st: &mut St, fw: &mut cg_vflow.Fl, lo: usize, top: u
         if k == node_kinds.KIND_STMT && x.tk(a) == terminals.T_KW_RETURN {
             if ks.len() > 0 { mark(x, base, lo, pos, base + ks[ks.len() - 1] as usize, cg_vflow.M_READ); }
         } else if k == node_kinds.KIND_STMT && x.tk(a) == terminals.T_KW_LET {
-            if ks.len() >= 2 { mark(x, base, lo, pos, base + ks[ks.len() - 1] as usize, cg_vflow.M_READ); }
+            let init = consteval.expr_child(tree, base, r);
+            if init != NONE { mark(x, base, lo, pos, init as usize, cg_vflow.M_READ); }
         } else if k == node_kinds.KIND_EXPR_STMT {
             if ks.len() >= 3 && x.tk(tree.tok.as_slice()[base + ks[1] as usize]) == terminals.T_EQ {
                 mark(x, base, lo, pos, base + ks[0] as usize, cg_vflow.M_TARGET);
@@ -2166,7 +2168,9 @@ fn init_consts_whole(x: &In, g: &mut Graph, st: &mut St, fw: &mut cg_vflow.Fl, n
             let pt = tree.tok.as_slice()[pat];
             if !cg_drops.binds(x.t, tree.kind.as_slice()[pat], pt) || !fnish_sub(x, st, x.loc[pat]) { continue; }
             if x.dead(st, x.owner(st, n, pt), pt) { continue; }
-            let init = base + ks[ks.len() - 1] as usize;
+            let init_n = consteval.expr_child(tree, base, r);
+            if init_n == NONE { continue; }
+            let init = init_n as usize;
             let (s, v) = classify(x, g, st, fw, it, base, init, false);
             let pb_row = pat as% u32;
             let mut ci = NONE as usize;

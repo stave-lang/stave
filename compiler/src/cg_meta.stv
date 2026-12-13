@@ -322,8 +322,8 @@ fn fill_pos(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, loc: 
             mark_read_pos(ix, base, lo, pos, base + ks[ks.len() - 1] as usize, cg_meta_st.POS_READ);
         } else if k == node_kinds.KIND_STMT && ix.tk(tok) == terminals.T_KW_LET && ks.len() > 0 {
             let pat = base + ks[0] as usize;
-            let init = base + ks[ks.len() - 1] as usize;
-            if ks.len() >= 2 { mark_read_pos(ix, base, lo, pos, init, cg_meta_st.POS_READ); }
+            let init = consteval.expr_child(ix.tree, base, r);
+            if init != NONE { mark_read_pos(ix, base, lo, pos, init as usize, cg_meta_st.POS_READ); }
             if ix.tree.kind.as_slice()[pat] == node_kinds.KIND_PATTERN {
                 let pa = ix.tree.tok.as_slice()[pat];
                 let pz = ix.tree.tok_end.as_slice()[pat];
@@ -428,8 +428,11 @@ fn seed_consts(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, lo
         let mut lb = NONE;
         let mut re = NONE;
         if k == node_kinds.KIND_STMT && ix.tk(tok) == terminals.T_KW_LET && ks.len() >= 1 && search.contains(simple_sorted, (base + ks[0] as usize) as% u32) {
-            lb = (base + ks[0] as usize) as% u32;
-            if ks.len() >= 2 { re = (base + ks[ks.len() - 1] as usize) as% u32; }
+            let init = consteval.expr_child(ix.tree, base, r);
+            if init != NONE {
+                lb = (base + ks[0] as usize) as% u32;
+                re = init;
+            }
         } else if k == node_kinds.KIND_EXPR_STMT && ks.len() >= 3 && ix.tk(ix.tree.tok.as_slice()[base + ks[1] as usize]) == terminals.T_EQ && cg_meta_st.fnish_ty(s, ix, tab, nty[base + ks[2] as usize]) {
             let c = unwrap_core(ix, base, base + ks[0] as usize);
             if ix.tree.kind.as_slice()[c] == node_kinds.KIND_PRIMARY && (ix.tk(ix.tree.tok.as_slice()[c]) == terminals.T_IDENT || ix.tk(ix.tree.tok.as_slice()[c]) == terminals.T_KW_SELF) && ix.tree.tok_end.as_slice()[c] == ix.tree.tok.as_slice()[c] + 1 {
@@ -734,11 +737,11 @@ fn scan_body_ast(s: &mut cg_meta_st.State, ix: &inst.In, tab: &mut types.Table, 
             }
         } else if k == node_kinds.KIND_STMT && ix.tk(tok) == terminals.T_KW_LET && ks.len() > 0 {
             let pat = base + ks[0] as usize;
-            let init = base + ks[ks.len() - 1] as usize;
+            let init = consteval.expr_child(ix.tree, base, r);
             if search.contains(s_sorted, pat as% u32) {
                 let dst = s.flow.local_slot(n, pat as% u32);
-                if ks.len() >= 2 {
-                    let (vk, vid) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, init, &mut nodes_buf);
+                if init != NONE {
+                    let (vk, vid) = classify_expr(s, ix, tab, n, cl_lo, cl_node, it, base, init as usize, &mut nodes_buf);
                     s.flow.add_rhs(dst, vk, vid, nodes_buf.as_slice());
                 }
             }

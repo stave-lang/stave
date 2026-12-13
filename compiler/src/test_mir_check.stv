@@ -488,3 +488,19 @@ test fn mir_check_fstring_hole_byte_spans() {
     }
     debug.assert(found_a && found_b && a_off != b_off, "op_offsets must distinguish multiple holes inside one f-string token");
 }
+
+test fn mir_check_uninit_let_and_immut_reassign() {
+    let src = "import std.string;\nstruct P { pub a: u32, pub b: u32 }\nfn take(s: string.String) -> usize { return 1; }\nfn uninit_uses(c: bool) -> u32 {\n    let a: u32;\n    let b: string.String;\n    let mut d: u32;\n    let mut p: P;\n    let e: u32;\n    let r1 = &a;\n    let r2 = &mut d;\n    p.a = 1;\n    let f = fn() -> u32 { return e; };\n    if c { a = 1; }\n    let _ = a + f() + (*r1) + (*r2);\n    let _t = take(b);\n    return 0;\n}\nfn immut_reassign(c: bool, s1: string.String, s2: string.String) -> u32 {\n    let x: u32;\n    x = 1;\n    x = 2;\n    let y: string.String;\n    y = s1;\n    let _n = take(y);\n    y = s2;\n    let z: u32;\n    loop {\n        z = 1;\n        if c { break; }\n    }\n    return x + z;\n}\n";
+    let (p, _) = compile_tc_with(src, CORE, STD_STRING);
+    let cu = check_compiled(&p, body_of(&p, "uninit_uses"), false, false);
+    let mut uninit_hits: usize = 0;
+    for i in 0..cu.findings.len() {
+        if cu.findings.kind.as_slice()[i] == mir_check.FK_MOVED && cu.findings.blk.as_slice()[i] == NONE {
+            uninit_hits = uninit_hits + 1;
+        }
+    }
+    debug.assert(uninit_hits >= 5, "expected FK_MOVED with NONE site for read/borrow/capture/partial-write/move while uninit");
+
+    let ci = check_compiled(&p, body_of(&p, "immut_reassign"), false, false);
+    debug.assert(count_kind(&ci.findings, mir_check.FK_IMMUTABLE) == 3, "expected 3 FK_IMMUTABLE findings for reassign, post-move assign, and loop assign");
+}

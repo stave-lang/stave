@@ -1,0 +1,101 @@
+//~ CHECK-ONLY
+// Semantic checks for `let P = e else { .. };`: refutable patterns (E0301),
+// diverging `else` block (E0207), and pattern bindings out of scope in `else` (E0101).
+struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+enum Single {
+    Only(u32),
+}
+
+fn irrefutable_ident(v: u32) -> u32 {
+    let x = v else { return 0; }; //~ ERROR E0301
+    return x;
+}
+
+fn irrefutable_tuple(t: (u32, u32)) -> u32 {
+    let (a, b) = t else { return 0; }; //~ ERROR E0301
+    return a + b;
+}
+
+fn irrefutable_wild(v: u32) -> u32 {
+    let _ = v else { return 0; }; //~ ERROR E0301
+    return 1;
+}
+
+fn irrefutable_struct(p: Pair) -> u32 {
+    let Pair.{ a, b } = p else { return 0; }; //~ ERROR E0301
+    return a + b;
+}
+
+fn irrefutable_single_enum(s: Single) -> u32 {
+    let Single.Only(x) = s else { return 0; }; //~ ERROR E0301
+    return x;
+}
+
+fn empty_else_falls_through(o: Option<u32>) -> u32 {
+    let Option.Some(x) = o else {}; //~ ERROR E0207
+    return x;
+}
+
+fn non_diverging_else_stmt(o: Option<u32>) -> u32 {
+    let Option.Some(x) = o else {
+        let _y: u32 = 1;
+    }; //~ ERROR E0207
+    return x;
+}
+
+fn partial_return_in_else(o: Option<u32>, c: bool) -> u32 {
+    let Option.Some(x) = o else {
+        if c {
+            return 0;
+        }
+    }; //~ ERROR E0207
+    return x;
+}
+
+fn break_in_else_loop(o: Option<u32>) -> u32 {
+    let Option.Some(x) = o else {
+        loop {
+            break;
+        }
+    }; //~ ERROR E0207
+    return x;
+}
+
+fn binding_not_in_else_scope(o: Option<u32>) -> u32 {
+    let Option.Some(val) = o else {
+        return val; //~ ERROR E0101
+    };
+    return val;
+}
+
+fn abort_forever() -> never {
+    loop {
+    }
+}
+
+fn diverging_shapes_ok(o: Option<u32>, c: bool) -> u32 {
+    let mut i: u32 = 0;
+    loop {
+        let Option.Some(a) = o else {
+            if c {
+                break;
+            } else {
+                i = i + 1;
+                continue;
+            }
+        };
+        let Option.Some(b) = Option.Some(a) else {
+            abort_forever();
+        };
+        return b;
+    }
+    return i;
+}
+
+fn main() -> i32 {
+    return 0;
+}

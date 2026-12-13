@@ -179,7 +179,7 @@ ArrOrIdx     = (IntLit ("," IntLit)*)? | Type ( ";" Expr | "align" IntLit )? ;  
 
 (* ---------- statements ---------- *)
 Block        = "{" Stmt* "}" ;
-Stmt         = "let" Pattern (":" Type)? "=" Expr ";"          (* `let mut x` is Pattern "mut" Ident *)
+Stmt         = "let" Pattern (":" Type)? ("=" Expr ("else" Block)?)? ";"  (* `let mut x` is Pattern "mut" Ident *)
              | IfStmt
              | "while" Expr Block
              | "loop" Block

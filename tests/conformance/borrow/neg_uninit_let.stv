@@ -1,0 +1,115 @@
+//~ CHECK-ONLY
+// Definite initialization checks for `let [mut] x: T;`:
+// - E0502 on read, move, borrow (`&`/`&mut`), closure capture, or partial write while maybe uninit;
+// - E0503 on assigning more than once to a non-`mut` `let x: T;`.
+import std.string;
+
+struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+fn take(s: string.String) -> usize {
+    return s.len();
+}
+
+fn read_uninit_copy() -> u32 {
+    let x: u32;
+    return x; //~ ERROR E0502
+}
+
+fn move_uninit() -> usize {
+    let s: string.String;
+    return take(s); //~ ERROR E0502
+}
+
+fn borrow_shared_uninit() -> u32 {
+    let x: u32;
+    let r = &x; //~ ERROR E0502
+    return *r;
+}
+
+fn borrow_mut_uninit() {
+    let mut x: u32;
+    let r = &mut x; //~ ERROR E0502
+    *r = 1;
+}
+
+fn capture_uninit() -> u32 {
+    let x: u32;
+    let f = fn() -> u32 { return x; }; //~ ERROR E0502
+    return f();
+}
+
+fn partial_write_uninit() {
+    let mut p: Pair;
+    p.a = 1; //~ ERROR E0502
+}
+
+fn branch_partial_init(c: bool) -> u32 {
+    let x: u32;
+    if c {
+        x = 1;
+    }
+    return x; //~ ERROR E0502
+}
+
+fn reassign_immut() -> u32 {
+    let x: u32;
+    x = 1;
+    x = 2; //~ ERROR E0503
+    return x;
+}
+
+fn conditional_then_assign_immut(c: bool) -> u32 {
+    let x: u32;
+    if c {
+        x = 1;
+    }
+    x = 2; //~ ERROR E0503
+    return x;
+}
+
+fn reassign_after_move_immut(a: string.String, b: string.String) -> usize {
+    let s: string.String;
+    s = a;
+    let n = take(s);
+    s = b; //~ ERROR E0503
+    return n + s.len();
+}
+
+fn assign_in_loop_immut(c: bool) {
+    let x: u32;
+    loop {
+        x = 1; //~ ERROR E0503
+        if c { break; }
+    }
+}
+
+fn valid_cases(c: bool, s1: string.String, s2: string.String) -> u32 {
+    let x: u32;
+    if c {
+        x = 10;
+    } else {
+        x = 20;
+    }
+    let y = x;
+    let z: u32;
+    let mut i: u32 = 0;
+    loop {
+        if i == 2 {
+            z = i;
+            break;
+        }
+        i = i + 1;
+    }
+    let mut m: string.String;
+    m = s1;
+    let n = take(m);
+    m = s2;
+    return y + z + (n + m.len()) as% u32;
+}
+
+fn main() -> i32 {
+    return 0;
+}

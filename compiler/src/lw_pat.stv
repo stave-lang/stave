@@ -28,6 +28,9 @@ const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
 
 const PK_PAT: u8 = 0;
 const PK_NAME: u8 = 1;
+const PAT_ALL: u8 = 0;
+const PAT_TEST: u8 = 1;
+const PAT_BIND: u8 = 2;
 
 fn push_pat_task(st: &mut lw_pat_st.St, node: u32, kind: u8, mode: u8, skip: bool) {
     st.tk_node.push(node);
@@ -295,6 +298,20 @@ impl lw.Lower {
     // branching to `fail` (`NONE`: irrefutable) on mismatch. `skip_top`: the top-level
     // discriminant was already tested by a `switch`.
     pub fn run_pat(&mut self, x: &lw.In, p: u32, e_scrut: usize, mode: u8, fail: u32, skip_top: bool) -> bool {
+        return self.run_pat_phase(x, p, e_scrut, mode, fail, skip_top, PAT_ALL);
+    }
+
+    // Tests refutable checks of pattern `p` without binding names or moving parts.
+    pub fn test_pat(&mut self, x: &lw.In, p: u32, e_scrut: usize, mode: u8, fail: u32) -> bool {
+        return self.run_pat_phase(x, p, e_scrut, mode, fail, false, PAT_TEST);
+    }
+
+    // Binds names of pattern `p` assuming refutable checks have already succeeded.
+    pub fn bind_pat(&mut self, x: &lw.In, p: u32, e_scrut: usize, mode: u8) -> bool {
+        return self.run_pat_phase(x, p, e_scrut, mode, NONE, true, PAT_BIND);
+    }
+
+    fn run_pat_phase(&mut self, x: &lw.In, p: u32, e_scrut: usize, mode: u8, fail: u32, skip_top: bool, pat_phase: u8) -> bool {
         let tk_base = self.s_pat.tk_node.len();
         self.dup_value(e_scrut);
         push_pat_task(&mut self.s_pat, p, PK_PAT, mode, skip_top);
@@ -315,7 +332,7 @@ impl lw.Lower {
                 continue;
             }
             if tkind == PK_NAME {
-                ok = self.bind_pat_name(x, q, pe, md);
+                if pat_phase != PAT_TEST { ok = self.bind_pat_name(x, q, pe, md); }
                 self.pop_value();
                 continue;
             }
@@ -327,7 +344,7 @@ impl lw.Lower {
                 continue;
             }
             if ak == terminals.T_KW_MUT {
-                ok = self.bind_pat_name(x, q, pe, md);
+                if pat_phase != PAT_TEST { ok = self.bind_pat_name(x, q, pe, md); }
                 self.pop_value();
                 continue;
             }
@@ -340,7 +357,7 @@ impl lw.Lower {
                     self.pop_value();
                     continue;
                 }
-                if !skip {
+                if !skip && pat_phase != PAT_BIND {
                     let l1 = if ks.len() == 2 then (self.base + ks[1] as usize) as% u32 else NONE;
                     if consteval.tk(x.t, x.tree.tok.as_slice()[l0 as usize]) == terminals.T_STR_LIT {
                         if l1 != NONE {
@@ -401,7 +418,7 @@ impl lw.Lower {
             }
             let (is_name, pe_tok) = pat_shape.name_or_path(x.tree, x.t, qu);
             if is_name {
-                ok = self.bind_pat_name(x, q, pe, md);
+                if pat_phase != PAT_TEST { ok = self.bind_pat_name(x, q, pe, md); }
                 self.pop_value();
                 continue;
             }
@@ -421,7 +438,7 @@ impl lw.Lower {
             }
             let dk = x.ds.kind.as_slice()[d as usize];
             if dk == decls.DK_CONST {
-                if !skip {
+                if !skip && pat_phase != PAT_BIND {
                     let (cst, _, _, _) = consteval.const_value(&x.sg.cx, d);
                     if cst != consteval.CV_OK {
                         if cst == consteval.CV_NONE || cst == consteval.CV_UNSUP || cst == consteval.CV_LAYOUT {
@@ -483,7 +500,7 @@ impl lw.Lower {
             let fts_lo = self.s_pat.fts.len();
             self.s_pat.fts.extend_from_slice(&self.fields.as_slice()[vlo..vhi]);
             let nf = vhi - vlo;
-            if is_variant && !skip {
+            if is_variant && !skip && pat_phase != PAT_BIND {
                 let pv = self.peek(x, pe);
                 if pv == lw.NO || !self.going() {
                     self.s_pat.fts.truncate(fts_lo);

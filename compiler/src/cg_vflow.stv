@@ -536,7 +536,9 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
         } else if k == node_kinds.KIND_STMT && x.ix.tk(a) == terminals.T_KW_LET {
             if ks.len() == 0 { continue; }
             let pat = base + ks[0] as usize;
-            let init = base + ks[ks.len() - 1] as usize;
+            let init_n = consteval.expr_child(tree, base, r);
+            if init_n == NONE { continue; }
+            let init = init_n as usize;
             let pt = tree.tok.as_slice()[pat];
             if x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, pt), pt) { continue; }
             if cg_drops.binds(x.t, tree.kind.as_slice()[pat], pt) && fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.loc[pat]) {

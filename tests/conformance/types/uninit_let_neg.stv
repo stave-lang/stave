@@ -1,0 +1,43 @@
+//~ CHECK-ONLY
+// Uninitialized `let [mut] x: T;` declarations require an explicit `: Type` annotation
+// and a single `[mut] ident` pattern (E0220).
+struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+fn bad_untyped() {
+    let x; //~ ERROR E0220
+}
+
+fn bad_untyped_mut() {
+    let mut y; //~ ERROR E0220
+}
+
+fn bad_untyped_wild() {
+    let _; //~ ERROR E0220
+}
+
+fn bad_typed_wild() {
+    let _: u32; //~ ERROR E0220
+}
+
+fn bad_tuple_pat() {
+    let (a, b): (u32, u32); //~ ERROR E0220
+}
+
+fn bad_struct_pat() {
+    let Pair.{ a, b }: Pair; //~ ERROR E0220
+}
+
+fn bad_enum_pat() {
+    let Option.Some(v): Option<u32>; //~ ERROR E0220
+}
+
+fn bad_paren_pat() {
+    let (x): u32; //~ ERROR E0220
+}
+
+fn main() -> i32 {
+    return 0;
+}

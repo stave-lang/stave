@@ -926,6 +926,33 @@ impl tc_rows.Typeck {
         self.pats.truncate(mark);
     }
 
+    // A `let ... else` pattern: binds its names, checks fields, and rejects an irrefutable
+    // pattern (`E0301` case `let-else` at `els`).
+    pub fn let_else_pattern(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, p: usize, els: usize, ty: u32) {
+        let mark = self.pats.len();
+        let id = self.bind_pattern(sg, ds, nm, set, t, cut, tree, p, ty);
+        self.refutable(&mut sg.cx.tab, p, els, id, ty);
+        self.pats.truncate(mark);
+    }
+
+    fn refutable(&mut self, tab: &mut types.Table, n: usize, els: usize, p: u32, ty: u32) {
+        if p == NONE || ty == NONE || ty == UNK || ty == ERR || consteval.has_error(tab, ty) || self.pat_err { return; }
+        let tag = tab.tag_of(ty);
+        if self.pats.kind.as_slice()[p as usize] == tc_useful.P_WILD && tag != types.TK_ADT && tag != types.TK_TUPLE {
+            self.report(301, tc_rows.C_LET_ELSE, els as% u32, NONE, NONE, n as% u32);
+            return;
+        }
+        if tc_useful.describe_all(tab, &self.tq.sh, &mut self.tq.pa, ty) { tab.refused = tab.refused + 1; }
+        self.srch.begin();
+        self.srch.prev.push(p);
+        let open = self.srch.useful_row(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, 1, 0, ty);
+        if self.srch.exceeded {
+            self.report(300, tc_rows.C_LIMIT_SPLIT, n as% u32, ty, NONE, NONE);
+        } else if !open {
+            self.report(301, tc_rows.C_LET_ELSE, els as% u32, NONE, NONE, n as% u32);
+        }
+    }
+
     // A `let` or `for` pattern row n (lowered p) against type ty covers every value (E0300 case
     // `let` at it; `limit-split` past the search limit).
     fn irrefutable(&mut self, tab: &mut types.Table, n: usize, p: u32, ty: u32) {

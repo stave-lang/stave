@@ -1,0 +1,83 @@
+//~ STDOUT uninit_let_run.stdout
+//~ EXIT 0
+import std.io;
+
+struct Loud {
+    pub id: u32,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        let id = self.id;
+        io.print(f"drop {id}\n");
+    }
+}
+
+struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+fn cond_scalar(c: bool) -> u32 {
+    let x: u32;
+    if c { x = 10; } else { x = 20; }
+    let p: Pair;
+    if !c { p = Pair.{ a: 1, b: 2 }; } else { p = Pair.{ a: 3, b: 4 }; }
+    return x + p.a + p.b;
+}
+
+fn cond_drop(c: bool) {
+    let x: Loud;
+    io.print("before if\n");
+    if c {
+        x = Loud.{ id: 1 };
+    }
+    io.print("after if\n");
+}
+
+fn overwrite_drop(c: bool) {
+    let mut x: Loud;
+    if c {
+        x = Loud.{ id: 2 };
+    }
+    io.print("before overwrite\n");
+    x = Loud.{ id: 3 };
+    io.print("after overwrite\n");
+}
+
+fn loop_cond_drop() {
+    let mut i: u32 = 0;
+    while i < 3 {
+        let x: Loud;
+        if i != 1 {
+            x = Loud.{ id: 10 + i };
+        }
+        io.print(f"iter {i}\n");
+        i = i + 1;
+    }
+}
+
+fn early_ret_drop(c: bool) -> u32 {
+    let x: Loud;
+    if c {
+        x = Loud.{ id: 30 };
+        return x.id;
+    }
+    x = Loud.{ id: 31 };
+    return x.id;
+}
+
+fn main() -> i32 {
+    let s1 = cond_scalar(true);
+    let s2 = cond_scalar(false);
+    io.print(f"scalars {s1} {s2}\n");
+    cond_drop(false);
+    cond_drop(true);
+    overwrite_drop(false);
+    overwrite_drop(true);
+    loop_cond_drop();
+    let e1 = early_ret_drop(true);
+    let e2 = early_ret_drop(false);
+    io.print(f"early {e1} {e2}\n");
+    return 0;
+}
