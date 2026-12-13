@@ -4,12 +4,66 @@
 //! files of a directory share one namespace. Names are bytes plus offsets: a Stave const cannot
 //! hold a reference (LANG.md §3), so there is no `&str` table.
 
-use crate::emit_rust::{list, pack, packed_rhs, split_arrays};
 use crate::naming::Names;
-use crate::{Output, Profile, Tables};
+use crate::{Output, Profile, Sym, Tables};
 use std::fmt::Write;
 
 const W: usize = 100;
+
+/// Packs `items` into lines of at most `width` columns, each line indented by `indent` and every
+/// item followed by `,`.
+fn pack<I: IntoIterator<Item = String>>(items: I, indent: &str, width: usize) -> String {
+    let mut out = String::new();
+    let mut line = String::new();
+    for it in items {
+        if !line.is_empty() && indent.len() + line.len() + it.len() + 2 > width {
+            out += indent;
+            out += line.trim_end();
+            out.push('\n');
+            line.clear();
+        }
+        line += &it;
+        line += ", ";
+    }
+    if !line.is_empty() {
+        out += indent;
+        out += line.trim_end();
+        out.push('\n');
+    }
+    out
+}
+
+/// Right-hand sides reversed (push order), `NT_BIT | nt` for a nonterminal; and offsets.
+fn packed_rhs(t: &Tables) -> (Vec<u16>, Vec<u32>) {
+    let mut rhs = Vec::new();
+    let mut off = vec![0u32];
+    for p in &t.prods {
+        for s in p.rhs.iter().rev() {
+            rhs.push(match *s {
+                Sym::T(x) => x,
+                Sym::N(n) => 0x8000 | n,
+            });
+        }
+        off.push(rhs.len() as u32);
+    }
+    (rhs, off)
+}
+
+/// Per terminal: the first terminal and the rest of a split token, -1 for other terminals.
+fn split_arrays(t: &Tables) -> (Vec<i16>, Vec<i16>) {
+    let n = t.nterm();
+    let (mut first, mut rest) = (vec![-1i16; n], vec![-1i16; n]);
+    for &(tok, f, r) in &t.split {
+        first[tok as usize] = f as i16;
+        rest[tok as usize] = r as i16;
+    }
+    (first, rest)
+}
+
+/// Comma-separated values of one override field.
+fn list(t: &Tables, f: impl Fn(&crate::OverrideCell) -> u16) -> String {
+    t.overrides.iter().map(|c| f(c).to_string()).collect::<Vec<_>>().join(", ")
+}
 
 /// Writes the lines `(code, comment)`, a comment after its code. The comments of consecutive
 /// commented lines start in one column, one space after the longest code of the run: the layout

@@ -1,8 +1,10 @@
 //! `--pair` output: byte-identical per seed, the Stave and C texts define the same fns, and the
-//! Stave text passes the stage0 parser. No C compiler is needed.
+//! Stave text passes the LL(1) PDA over the language grammar. No C compiler is needed.
+
+#[path = "support/pda.rs"]
+mod pda;
 
 use gen_corpus::{PairOptions, PairTexts, pair_texts};
-use stave_diag::FileId;
 
 fn opts(lines: u64, seed: u64) -> PairOptions {
     PairOptions { lines, seed, units: 0, reps: 3 }
@@ -95,12 +97,9 @@ fn module_names_do_not_shadow_builtin_types() {
 #[test]
 fn stave_output_parses() {
     let t = pair_texts(&opts(20_000, 3));
-    for (i, (p, text)) in t.stave.iter().filter(|(p, _)| p.ends_with(".stv")).enumerate() {
-        let pf = stave_syntax::parse_file(text.as_bytes(), FileId(i as u32));
-        assert!(pf.stop.is_none(), "{p}: stopped: {:?}", pf.stop);
-        if let Some(d) = pf.diagnostics.first() {
-            panic!("{p}: {} diagnostics, first: {d:?}", pf.diagnostics.len());
+    for (p, text) in t.stave.iter().filter(|(p, _)| p.ends_with(".stv")) {
+        if let Err(e) = pda::parse(text) {
+            panic!("{p}: {e}\n{}", pda::locate(text, &e));
         }
-        assert!(pf.items.iter().all(|it| it.ok), "{p}: dropped item");
     }
 }

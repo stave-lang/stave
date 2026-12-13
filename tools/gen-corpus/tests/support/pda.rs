@@ -1,14 +1,58 @@
-//! Minimal Stave lexer and table-driven LL(1) PDA over the generated `stave-syntax` tables (same
-//! rules as tools/ll1gen/tests/pda.rs, split actions included). Shared by the gen-corpus and
-//! touch-fn tests.
+//! Minimal Stave lexer and table-driven LL(1) PDA over the language grammar (`ll1gen`). Shared
+//! by the gen-corpus and touch-fn tests.
 
 #![allow(dead_code)]
 
-use stave_syntax::generated::ll1_table as lt;
-use stave_syntax::generated::terminals::{SPLIT_FIRST, SPLIT_REST, TERM_IS_CLASS, TERM_TEXT, Term};
+use ll1gen::{Config, Sym, Tables};
+use std::path::Path;
+use std::sync::OnceLock;
+
+struct Pda {
+    tables: Tables,
+    split_first: Vec<i16>,
+    split_rest: Vec<i16>,
+    ident: u16,
+    int_lit: u16,
+    float_lit: u16,
+    str_lit: u16,
+    char_lit: u16,
+    fmt_lit: u16,
+    eof: u16,
+}
+
+fn tables() -> &'static Pda {
+    static PDA: OnceLock<Pda> = OnceLock::new();
+    PDA.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .find(|p| p.join("contracts/grammar.ebnf").is_file())
+            .expect("repository root with contracts/grammar.ebnf");
+        let src = std::fs::read_to_string(root.join("contracts/grammar.ebnf")).expect("read grammar");
+        let t = ll1gen::build_tables(&src, &Config::contract()).expect("build language tables");
+        let mut split_first = vec![-1i16; t.nterm()];
+        let mut split_rest = vec![-1i16; t.nterm()];
+        for &(tok, first, rest) in &t.split {
+            split_first[tok as usize] = first as i16;
+            split_rest[tok as usize] = rest as i16;
+        }
+        let id = |name: &str| t.term_id(name).unwrap_or_else(|| panic!("no terminal {name:?}"));
+        Pda {
+            ident: id("Ident"),
+            int_lit: id("IntLit"),
+            float_lit: id("FloatLit"),
+            str_lit: id("StrLit"),
+            char_lit: id("CharLit"),
+            fmt_lit: id("FmtLit"),
+            eof: id("EOF"),
+            split_first,
+            split_rest,
+            tables: t,
+        }
+    })
+}
 
 fn term(text: &str) -> u16 {
-    TERM_TEXT.iter().position(|t| *t == text).unwrap_or_else(|| panic!("no terminal {text:?}")) as u16
+    tables().tables.term_id(text).unwrap_or_else(|| panic!("no terminal {text:?}"))
 }
 
 pub fn is_idstart(b: u8) -> bool {
@@ -19,16 +63,19 @@ pub fn is_idcont(b: u8) -> bool {
     is_idstart(b) || b.is_ascii_digit()
 }
 
-/// Minimal Stave lexer producing terminal ids (same rules as tools/ll1gen/tests/pda.rs).
+/// Minimal Stave lexer producing terminal ids over the language grammar tables.
 pub fn lex(src: &str) -> Result<Vec<u16>, String> {
+    let pda = tables();
     let b = src.as_bytes();
     let n = b.len();
     let at = |j: usize| b.get(j).copied().unwrap_or(0);
-    let mut ops: Vec<(&str, u16)> = TERM_TEXT
+    let mut ops: Vec<(&str, u16)> = pda
+        .tables
+        .terms
         .iter()
         .enumerate()
-        .filter(|&(i, t)| !TERM_IS_CLASS[i] && !t.bytes().all(is_idcont))
-        .map(|(i, t)| (*t, i as u16))
+        .filter(|&(i, t)| !pda.tables.term_is_class[i] && !t.bytes().all(is_idcont))
+        .map(|(i, t)| (t.as_str(), i as u16))
         .collect();
     ops.sort_by_key(|&(t, _)| std::cmp::Reverse(t.len()));
     let mut out: Vec<u16> = Vec::new();
@@ -51,7 +98,7 @@ pub fn lex(src: &str) -> Result<Vec<u16>, String> {
             }
         } else if c == b'f' && at(i + 1) == b'"' {
             i = skip_quoted(i + 2, b'"')?;
-            out.push(Term::FmtLit.id());
+            out.push(pda.fmt_lit);
         } else if is_idstart(c) {
             let s = i;
             while i < n && is_idcont(b[i]) {
@@ -61,10 +108,10 @@ pub fn lex(src: &str) -> Result<Vec<u16>, String> {
             if word == "as" && matches!(at(i), b'%' | b'|' | b'?' | b'~') {
                 out.push(term(&src[s..i + 1]));
                 i += 1;
-            } else if let Some(k) = TERM_TEXT.iter().position(|t| *t == word) {
-                out.push(if TERM_IS_CLASS[k] { Term::Ident.id() } else { k as u16 });
+            } else if let Some(k) = pda.tables.term_id(word) {
+                out.push(if pda.tables.term_is_class[k as usize] { pda.ident } else { k });
             } else {
-                out.push(Term::Ident.id());
+                out.push(pda.ident);
             }
         } else if c.is_ascii_digit() {
             let mut float = false;
@@ -102,13 +149,13 @@ pub fn lex(src: &str) -> Result<Vec<u16>, String> {
                     i += 1;
                 }
             }
-            out.push(if float { Term::FloatLit.id() } else { Term::IntLit.id() });
+            out.push(if float { pda.float_lit } else { pda.int_lit });
         } else if c == b'"' {
             i = skip_quoted(i + 1, b'"')?;
-            out.push(Term::StrLit.id());
+            out.push(pda.str_lit);
         } else if c == b'\'' {
             i = skip_quoted(i + 1, b'\'')?;
-            out.push(Term::CharLit.id());
+            out.push(pda.char_lit);
         } else if let Some(&(t, id)) = ops.iter().find(|(t, _)| b[i..].starts_with(t.as_bytes())) {
             out.push(id);
             i += t.len();
@@ -121,33 +168,40 @@ pub fn lex(src: &str) -> Result<Vec<u16>, String> {
 
 /// Table-driven PDA over the generated tables (split actions included).
 pub fn parse(src: &str) -> Result<(), String> {
+    let pda = tables();
     let mut toks = lex(src)?;
-    toks.push(Term::Eof.id());
-    let mut stack = vec![lt::NT_BIT | lt::START];
+    toks.push(pda.eof);
+    let mut stack = vec![Sym::N(0)];
     let mut i = 0;
-    let name = |t: u16| TERM_TEXT[t as usize];
+    let name = |t: u16| pda.tables.terms[t as usize].as_str();
     while let Some(top) = stack.pop() {
         let tok = *toks.get(i).ok_or("input ended before the stack")?;
-        let first = SPLIT_FIRST[tok as usize];
-        if top & lt::NT_BIT == 0 {
-            if top == tok {
-                i += 1;
-            } else if first >= 0 && top == first as u16 {
-                toks[i] = SPLIT_REST[tok as usize] as u16;
-            } else {
-                return Err(format!("token {i}: expected {:?}, got {:?}", name(top), name(tok)));
+        let first = pda.split_first[tok as usize];
+        match top {
+            Sym::T(expected) => {
+                if expected == tok {
+                    i += 1;
+                } else if first >= 0 && expected == first as u16 {
+                    toks[i] = pda.split_rest[tok as usize] as u16;
+                } else {
+                    return Err(format!("token {i}: expected {:?}, got {:?}", name(expected), name(tok)));
+                }
             }
-            continue;
+            Sym::N(nt) => {
+                let mut p = pda.tables.action(nt, tok);
+                if p < 0 && first >= 0 {
+                    p = pda.tables.action(nt, first as u16);
+                }
+                if p < 0 {
+                    return Err(format!(
+                        "token {i}: {} cannot start with {:?}",
+                        pda.tables.nts[nt as usize].name,
+                        name(tok)
+                    ));
+                }
+                stack.extend(pda.tables.prods[p as usize].rhs.iter().rev().copied());
+            }
         }
-        let nt = top & !lt::NT_BIT;
-        let mut p = lt::action(nt, tok);
-        if p < 0 && first >= 0 {
-            p = lt::action(nt, first as u16);
-        }
-        if p < 0 {
-            return Err(format!("token {i}: {} cannot start with {:?}", lt::NT_NAME[nt as usize], name(tok)));
-        }
-        stack.extend_from_slice(lt::rhs_rev(p as u16));
     }
     if i != toks.len() {
         return Err(format!("trailing tokens at {i}"));

@@ -1,7 +1,6 @@
 //! stage1's form of the SIMD lowering tables (`stage1/src/generated/simd_classes.stv`): per entry
-//! its op, form, and keys, per cell its tier, extra feature, and class, in the order of
-//! [`crate::emit`]'s Rust tables, so stage1's lowering gates (E0700, E0701) read the cells
-//! stave-target's `lowering::lookup_with` reads. Recipes and costs stay in the Rust tables.
+//! its op, form, and keys, per cell its tier, extra feature, and class, so stage1's lowering
+//! gates (E0700, E0701) read the declared classes per target tier.
 
 use std::fmt::Write;
 
@@ -132,8 +131,8 @@ mod tests {
         }
     }
 
-    const X: Arch = Arch { table: "x.toml", out: "x.rs", tiers: &["v2", "v3"], sizes: ["b", "w", "d", "q"] };
-    const A: Arch = Arch { table: "a.toml", out: "a.rs", tiers: &["neon"], sizes: ["b", "h", "s", "d"] };
+    const X: Arch = Arch { table: "x.toml", tiers: &["v2", "v3"], sizes: ["b", "w", "d", "q"] };
+    const A: Arch = Arch { table: "a.toml", tiers: &["neon"], sizes: ["b", "h", "s", "d"] };
 
     #[test]
     fn rows_in_table_order() {

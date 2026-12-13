@@ -5,11 +5,11 @@ PTX for NVIDIA GPUs is designed. Goal: whole programs and the compiler itself ru
 
 - Stave is new: read `LANG.md` before writing Stave code. Don't guess syntax from Rust.
 - `stage1/`: self-hosted compiler in Stave, bootstrapped from `tools/seed/SEED`. `std/`, `runtime/`,
-  `runtime-wasm/`: Stave sources linked into every program. `crates/`: legacy stage0 reference (Rust).
-- `contracts/`: the one copy of machine-read contracts (grammar, diagnostic registry, formats).
-  `*/generated/` comes from them via the standalone Rust generators `tools/ll1gen`,
-  `tools/diaggen`, and `tools/gen-tables` (outside `check`): run the `gen` step, never edit
-  generated files by hand.
+  `runtime-wasm/`: Stave sources linked into every program.
+- `contracts/`: the one copy of machine-read contracts (grammar, diagnostic registry, formats,
+  `contracts/tables/`). `stage1/*/generated/` comes from them via the standalone Rust generators
+  `tools/ll1gen`, `tools/diaggen`, and `tools/gen-tables` (outside `check`): run the `gen` step,
+  never edit generated files by hand.
 - A language change updates `LANG.md`, the grammar, the diagnostic registry, and
   `tests/conformance/` together.
 - Build/test through `tools/ci-step/run.sh <step>` (`check`, `test`, `gen`, ...), Linux only.
