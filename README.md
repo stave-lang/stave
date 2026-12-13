@@ -4,12 +4,12 @@ A systems language with C/Rust-like syntax, SIMD in the type system, and memory 
 lifetimes. Compiles to static ELF for x86-64 and AArch64 Linux; a PTX backend for NVIDIA GPUs is
 designed. Goal: whole programs, and the compiler itself, run on the GPU.
 
-**Status: pre-alpha, an experiment.** Not for production use. The stage0 compiler (Rust) builds and
-runs programs on x86-64 and AArch64: front end, borrow checker, views, closures, threads, debug and
-release code generation. SIMD code is only partly type-checked; vector code is generated for x86-64
-(SSE4.2 and AVX2 levels) and AArch64 (Advanced SIMD). `--release` optimizes little. GPU support is
-design only. Parts of `contracts/` and `LANG.md` describe designed but unbuilt things (the GPU
-runtime, optimizer rules, planned diagnostics); they say so where they do.
+**Status: pre-alpha, an experiment.** Not for production use. The self-hosted `stage1` compiler
+(written in Stave, bootstrapped from the pinned seed in `tools/seed/SEED`) builds and runs
+programs on x86-64, AArch64, and `wasm32`: front end, borrow checker, views, closures, threads,
+debug and `--release` code generation, SIMD (`SSE4.2`, `AVX2`, `AVX-512`, AArch64 NEON, `wasm32+simd128`),
+and IR optimization. GPU support is partial / in progress. Parts of `contracts/` and `LANG.md`
+describe designed but unbuilt things; they say so where they do.
 
 ## Goals
 
@@ -24,9 +24,8 @@ runtime, optimizer rules, planned diagnostics); they say so where they do.
   recursion, function values, and I/O through a thin host shim. First target: PTX for NVIDIA.
   *Status: design.*
 - **The GPU as a compilation backend.** The stage1 compiler, written in Stave as a data-parallel
-  program, is to run on the GPU itself; stage0 stays as the bootstrap and the reference it is
-  checked against. This already constrains the language: syntax and data model must be
-  parallel-parseable. *Status: stage1 is partly written and runs on the CPU.*
+  program, is to run on the GPU itself. This already constrains the language: syntax and data model
+  must be parallel-parseable. *Status: stage1 self-hosts on CPU (x86-64, AArch64, wasm32).*
 - **Safe and small.** Memory safety without lifetime annotations, and a reference short enough
   for a coding agent to load whole (`LANG.md`).
 
@@ -176,24 +175,24 @@ fn run_gpu(hx: &[f32], hy: &mut [f32]) -> Result<(), gpu.Error> needs(cuda) {
 
 ## Build
 
-Linux only (x86-64 / AArch64); `stave run` executes the built ELF natively. Needs the Rust
-toolchain pinned in `rust-toolchain.toml` (1.100.0; rustup installs it automatically).
+Linux only (x86-64 / AArch64; plus `wasm32` WebAssembly output); `stave run` executes the built ELF
+natively. The CI and default workflow bootstraps `stage1` from `tools/seed/SEED` via
+`tools/ci-step/run.sh`; the Rust toolchain in `rust-toolchain.toml` is needed only for the
+standalone `tools/{ll1gen,diaggen,gen-tables}` generators or the legacy stage0 reference in
+`crates/`.
 
 ```sh
-cargo build --release --locked -p stave-cli          # target/release/stave
-target/release/stave run tests/conformance/run/fib   # a package: stave.toml + src/main.stv
-tools/ci-step/run.sh check                           # fmt, clippy, tests, generated-code check
+tools/ci-step/run.sh seed fetch                           # pinned stage1 seed binary
+tools/ci-step/run.sh check                                # stage1 build, tests, fmt, and golden gates
 ```
 
 ## Layout
 
 - `LANG.md`: language reference. `contracts/`: grammar, diagnostic registry, file formats.
-- `crates/`: stage0, the compiler in Rust (bootstrap and reference). `crates/stave-opt` holds the IR
-  passes and the register assignment of `--release`. `std/`, `runtime/`: Stave sources.
-- `stage1/`: the compiler written in Stave, unfinished. It parses, resolves and type-checks (not yet
-  every diagnostic) and optimizes IR text; it has no borrow checker and generates no machine code.
-- `tests/conformance/`: language conformance suite. `fuzz/`: cargo-fuzz targets for the front end.
-  `tools/`: generators and CI steps.
+- `stage1/`: the self-hosted compiler written in Stave (targets x86-64, AArch64, and `wasm32`).
+- `std/`, `runtime/`, `runtime-wasm/`: Stave standard library and target runtimes.
+- `crates/`: legacy stage0 compiler in Rust (reference / oracle).
+- `tests/conformance/`: language conformance suite. `tools/`: generators and CI steps.
 
 ## License
 
