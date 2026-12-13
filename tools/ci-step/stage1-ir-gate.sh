@@ -46,8 +46,8 @@
 # first, so the other roots run beside it. Each shard runs all the optimizer goldens and command
 # line cases, and its own STAVE_IR_MUTANTS mutants.
 # Env:
-#   STAVE_GOLDEN=off|write|check|measure  off (default) compares against stage0; non-off modes
-#     record/check/measure stage1's outputs under tests/golden/ir/ without running stage0.
+#   STAVE_GOLDEN=off|write|check|measure  check (default) compares against tests/golden/ir/;
+#     off compares against stage0.
 #   STAVE_STAGE1_BIN=PATH                 pre-built stage1 binary (skips stage0/stage1 build
 #     when STAVE_GOLDEN is non-off).
 #   tools/ci-step/run.sh stage1-ir-gate [K/N]
@@ -56,6 +56,7 @@ set -eu
 CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
+STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
 . "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-ir-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
