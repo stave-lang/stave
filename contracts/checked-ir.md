@@ -403,6 +403,9 @@ instructions; the trap kind is the matching panic kind (`Overflow`, `Bounds`, `D
 | `shl shr` † | `a amount` | amount ≥ bits traps `Overflow`; `shr` arithmetic iff signed. The front end gives the amount the left operand's type |
 | `and or xor`, `not` | `a b`, `a` | bitwise on ints, logical on `bool` |
 | `popcount clz ctz` | `a` | bit counts within the type's width; result type = operand type |
+| `abs sqrt floor ceil round trunc` | `a` | `f32`/`f64` scalar float ops, IEEE (`abs` bit-exact, `round` ties to even; result type = operand type) |
+| `copysign min max min_num max_num` | `a b` | `f32`/`f64` scalar float ops (`copysign` bit-exact; `min`/`max` propagate NaN with `-0.0 < +0.0`; `min_num`/`max_num` treat any NaN as missing and yield quiet NaN if both are NaN) |
+| `fma` | `a b c` | `f32`/`f64` fused `a * b + c` with one rounding |
 | `mul.wide` | `a b` | `i32`/`i64`/`u32`/`u64` → `tuple (hi, lo)`: the exact double-width product, `hi` signed iff the type is, `lo` its low bits |
 | `eq ne lt le gt ge` | `a b` | result `bool`; ints by signedness, floats IEEE (unordered: only `ne` true); pointers and fn values `eq`/`ne` only |
 | `select` | `c a b` | `c ? a : b`: `c` is `bool`, `a` and `b` have the result type (any type, aggregates included). Both operands are already computed; a backend emits no branch on `c` and no memory access whose address depends on `c` (a conditional move per scalar or per 8-byte word). A mask `c` with vector operands of its shape is the lane-wise form, verified when vector lowering lands |

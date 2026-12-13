@@ -12,7 +12,7 @@ const NONE: u32 = idx.NONE;
 // The decl of `Option` the tests give the table.
 const OPT: u32 = 7;
 
-const ALL: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select checked_add load_aligned store_aligned permute div_const";
+const ALL: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select checked_add load_aligned store_aligned permute div_const clamp is_nan is_finite";
 
 // The strings of a program that uses every name of ALL once.
 fn strings() -> intern.Table {
@@ -306,4 +306,52 @@ test fn mask_methods() {
     debug.assert(r == u64_, "64 lanes in a u64");
     let (n, r) = sig(&st, &mut tab, m4, "select", &mut a);
     debug.assert(n == 2 && r == UNK, "mask select's result is its operands'");
+}
+
+test fn scalar_float_methods() {
+    let st = strings();
+    let mut tab = types.Table.new();
+    let f16_ = tab.key(types.TK_FLOAT, 0, 0);
+    let f32_ = tab.key(types.TK_FLOAT, 1, 0);
+    let f64_ = tab.key(types.TK_FLOAT, 2, 0);
+    let bf16_ = tab.key(types.TK_FLOAT, 3, 0);
+    let bool_ = tab.key(types.TK_BOOL, 0, 0);
+    let i32_ = tab.int(true, types.W_32);
+    let mut a = [0u32, 0, 0];
+
+    let unary = ["abs", "sqrt", "floor", "ceil", "round", "trunc"];
+    for i in 0..unary.len() {
+        let (n32, r32) = sig(&st, &mut tab, f32_, unary[i], &mut a);
+        let (n64, r64) = sig(&st, &mut tab, f64_, unary[i], &mut a);
+        debug.assert(n32 == 0 && r32 == f32_ && n64 == 0 && r64 == f64_, "scalar float unary methods");
+        let (n16, _) = sig(&st, &mut tab, f16_, unary[i], &mut a);
+        let (nbf, _) = sig(&st, &mut tab, bf16_, unary[i], &mut a);
+        let (ni, _) = sig(&st, &mut tab, i32_, unary[i], &mut a);
+        debug.assert(n16 == UNK && nbf == UNK && ni == UNK, "not on f16, bf16, or ints");
+    }
+
+    let binary = ["copysign", "min", "max", "min_num", "max_num"];
+    for i in 0..binary.len() {
+        let (n32, r32) = sig(&st, &mut tab, f32_, binary[i], &mut a);
+        debug.assert(n32 == 1 && a[0] == f32_ && r32 == f32_, "f32 binary float method");
+        let (n64, r64) = sig(&st, &mut tab, f64_, binary[i], &mut a);
+        debug.assert(n64 == 1 && a[0] == f64_ && r64 == f64_, "f64 binary float method");
+        let (n16, _) = sig(&st, &mut tab, f16_, binary[i], &mut a);
+        debug.assert(n16 == UNK, "binary float method not on f16");
+    }
+
+    let (nf, rf) = sig(&st, &mut tab, f32_, "fma", &mut a);
+    debug.assert(nf == 2 && a[0] == f32_ && a[1] == f32_ && rf == f32_, "f32 fma");
+    let (nc, rc) = sig(&st, &mut tab, f64_, "clamp", &mut a);
+    debug.assert(nc == 2 && a[0] == f64_ && a[1] == f64_ && rc == f64_, "f64 clamp");
+    let (nn, rn) = sig(&st, &mut tab, f32_, "is_nan", &mut a);
+    debug.assert(nn == 0 && rn == bool_, "f32 is_nan -> bool");
+    let (nfi, rfi) = sig(&st, &mut tab, f64_, "is_finite", &mut a);
+    debug.assert(nfi == 0 && rfi == bool_, "f64 is_finite -> bool");
+
+    let vec_only = ["scan_add", "min_x86", "max_x86"];
+    for i in 0..vec_only.len() {
+        let (nv, _) = sig(&st, &mut tab, f32_, vec_only[i], &mut a);
+        debug.assert(nv == UNK, "vector-only float methods stay rejected on scalar f32");
+    }
 }

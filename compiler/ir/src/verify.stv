@@ -1029,6 +1029,24 @@ impl V {
             if !((c.k == vtypes.K_INT && c.signed) || (c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64))) { return self.fail_t(m, "neg on ", ty); }
             return self.args1(m, ol, ty);
         }
+        if op == ir_text_terminals.IR_T_KW_ABS || op == ir_text_terminals.IR_T_KW_SQRT || op == ir_text_terminals.IR_T_KW_FLOOR || op == ir_text_terminals.IR_T_KW_CEIL || op == ir_text_terminals.IR_T_KW_ROUND || op == ir_text_terminals.IR_T_KW_TRUNC {
+            if !self.arity(n, 1) || !self.res(ty) { return false; }
+            let c = vtypes.classify(m, ty);
+            if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "float op on ", ty); }
+            return self.args1(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_COPYSIGN || op == ir_text_terminals.IR_T_KW_MIN || op == ir_text_terminals.IR_T_KW_MAX || op == ir_text_terminals.IR_T_KW_MIN_NUM || op == ir_text_terminals.IR_T_KW_MAX_NUM {
+            if !self.arity(n, 2) || !self.res(ty) { return false; }
+            let c = vtypes.classify(m, ty);
+            if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "float op on ", ty); }
+            return self.args2(m, ol, ty);
+        }
+        if op == ir_text_terminals.IR_T_KW_FMA {
+            if !self.arity(n, 3) || !self.res(ty) { return false; }
+            let c = vtypes.classify(m, ty);
+            if !(c.k == vtypes.K_FLOAT && (c.fmt == vtypes.F32 || c.fmt == vtypes.F64)) { return self.fail_t(m, "fma on ", ty); }
+            return self.check_operand(m, ol, ty) && self.check_operand(m, ol + 1, ty) && self.check_operand(m, ol + 2, ty);
+        }
         if op == ir_text_terminals.IR_T_KW_SHL || op == ir_text_terminals.IR_T_KW_SHR || op == ir_text_terminals.IR_T_SHL_DOT_WRAP {
             if !self.arity(n, 2) || !self.res(ty) { return false; }
             if vtypes.classify(m, ty).k != vtypes.K_INT { return self.fail_t(m, "shift of ", ty); }

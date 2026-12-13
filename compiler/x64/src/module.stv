@@ -247,7 +247,7 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
     let mut soft_fma = false;
     for k in 0..order.len() {
         let f = order.as_slice()[k];
-        if !cx.feats(m, f).fma && has_op(m, f as usize, tk.IR_T_VEC_DOT_FMA, tk.IR_T_VEC_DOT_FMA) { soft_fma = true; }
+        if !cx.feats(m, f).fma && has_op(m, f as usize, tk.IR_T_VEC_DOT_FMA, tk.IR_T_KW_FMA) { soft_fma = true; }
     }
     if soft_fma {
         let (s32, s64) = softfma.define(img)?;

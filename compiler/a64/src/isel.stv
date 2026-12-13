@@ -19,6 +19,7 @@ const SELECT_UNROLL: i64 = 64;
 
 pub fn is_op(op: u16) -> bool {
     if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM || op == tk.IR_T_KW_NEG { return true; }
+    if is_float_math(op) { return true; }
     if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return true; }
     if op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT { return true; }
     if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP { return true; }
@@ -34,6 +35,11 @@ pub fn is_op(op: u16) -> bool {
     if op == tk.IR_T_MEM_DOT_PREFETCH_READ_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_READ_NTA { return true; }
     if op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L1 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L2 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_L3 || op == tk.IR_T_MEM_DOT_PREFETCH_WRITE_NTA { return true; }
     return false;
+}
+
+fn is_float_math(op: u16) -> bool {
+    if op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC { return true; }
+    return op == tk.IR_T_KW_COPYSIGN || op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX || op == tk.IR_T_KW_MIN_NUM || op == tk.IR_T_KW_MAX_NUM || op == tk.IR_T_KW_FMA;
 }
 
 fn sc_of(g: &cg.Cg, t: u32) -> Result<abi.Sc, cg.Fault> {
@@ -518,6 +524,84 @@ fn fbin(g: &mut cg.Cg, op: u16, s: abi.Sc, a: cg.Opnd, bo: cg.Opnd, v: u32) -> R
     let rd = g.def_f(v)?;
     let fop = if op == tk.IR_T_KW_ADD then inst.FpBin.Add else if op == tk.IR_T_KW_SUB then inst.FpBin.Sub else if op == tk.IR_T_KW_MUL then inst.FpBin.Mul else inst.FpBin.Div;
     g.a.fp_bin(fop, fp, rd, fa, fb);
+    return Result.Ok(());
+}
+
+fn float_math(g: &mut cg.Cg, op: u16, s: abi.Sc, args: cg.Args, v: u32) -> Result<(), cg.Fault> {
+    let fp = s.fp();
+    let is_s = match fp {
+        asm.Fp.S => true,
+        asm.Fp.D => false,
+    };
+    if op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC {
+        let fa = g.use_f(g.arg(args, 0)?, s)?;
+        let rd = g.def_f(v)?;
+        let u = if op == tk.IR_T_KW_ABS then inst.FpUn.Abs
+            else if op == tk.IR_T_KW_SQRT then inst.FpUn.Sqrt
+            else if op == tk.IR_T_KW_FLOOR then inst.FpUn.RintM
+            else if op == tk.IR_T_KW_CEIL then inst.FpUn.RintP
+            else if op == tk.IR_T_KW_ROUND then inst.FpUn.RintN
+            else inst.FpUn.RintZ;
+        g.a.fp_un(u, fp, rd, fa);
+        return Result.Ok(());
+    }
+    if op == tk.IR_T_KW_COPYSIGN {
+        let fa = g.use_f(g.arg(args, 0)?, s)?;
+        let fb = g.use_f(g.arg(args, 1)?, s)?;
+        let ra = g.tmp_g()?;
+        let rb = g.tmp_g()?;
+        let w = if is_s then cg.W else cg.X;
+        let mag_mask: u64 = if is_s then 0x7fff_ffffu64 else 0x7fff_ffff_ffff_ffffu64;
+        let sign_mask: u64 = if is_s then 0x8000_0000u64 else 0x8000_0000_0000_0000u64;
+        cg.ck(g.a.fmov_to_gpr(fp, ra, fa))?;
+        cg.ck(g.a.fmov_to_gpr(fp, rb, fb))?;
+        cg.ck(g.a.logic_imm(inst.Logic.And, w, ra, ra, mag_mask))?;
+        cg.ck(g.a.logic_imm(inst.Logic.And, w, rb, rb, sign_mask))?;
+        cg.ck(g.a.logic_reg(inst.Logic.Orr, w, ra, ra, rb, inst.Shift.Lsl, 0))?;
+        let rd = g.def_f(v)?;
+        return cg.ck(g.a.fmov_from_gpr(fp, rd, ra));
+    }
+    if op == tk.IR_T_KW_FMA {
+        let fa = g.use_f(g.arg(args, 0)?, s)?;
+        let fb = g.use_f(g.arg(args, 1)?, s)?;
+        let fc = g.use_f(g.arg(args, 2)?, s)?;
+        let rd = g.def_f(v)?;
+        g.a.fma(inst.FpFma.Madd, fp, rd, fa, fb, fc);
+        return Result.Ok(());
+    }
+    let is_min = op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MIN_NUM;
+    let fa = g.use_f(g.arg(args, 0)?, s)?;
+    let fb = g.use_f(g.arg(args, 1)?, s)?;
+    if op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX {
+        let rd = g.def_f(v)?;
+        g.a.fp_bin(if is_min then inst.FpBin.Min else inst.FpBin.Max, fp, rd, fa, fb);
+        return Result.Ok(());
+    }
+    // `min_num` / `max_num`: skip any NaN (quiet or signaling) and return the number bit-exact.
+    let t = g.tmp_f()?;
+    let a_nan = g.a.new_label();
+    let b_nan = g.a.new_label();
+    let both_nan = g.a.new_label();
+    let done = g.a.new_label();
+    g.a.fcmp(fp, fa, fa);
+    cg.ck(g.a.b_cond(asm.Cond.Vs, a_nan))?;
+    g.a.fcmp(fp, fb, fb);
+    cg.ck(g.a.b_cond(asm.Cond.Vs, b_nan))?;
+    g.a.fp_bin(if is_min then inst.FpBin.Min else inst.FpBin.Max, fp, t, fa, fb);
+    cg.ck(g.a.b(done))?;
+    cg.ck(g.a.bind(a_nan))?;
+    g.a.fcmp(fp, fb, fb);
+    cg.ck(g.a.b_cond(asm.Cond.Vs, both_nan))?;
+    g.a.fmov(fp, t, fb);
+    cg.ck(g.a.b(done))?;
+    cg.ck(g.a.bind(b_nan))?;
+    g.a.fmov(fp, t, fa);
+    cg.ck(g.a.b(done))?;
+    cg.ck(g.a.bind(both_nan))?;
+    g.a.fp_bin(inst.FpBin.Add, fp, t, fa, fb);
+    cg.ck(g.a.bind(done))?;
+    let rd = g.def_f(v)?;
+    if rd.num() != t.num() { g.a.fmov(fp, rd, t); }
     return Result.Ok(());
 }
 
@@ -1121,6 +1205,13 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
         }
         cg.ck(g.a.neg(cg.X, rd, ra))?;
         return cast.range_check(g, rd, s, l);
+    }
+    if is_float_math(op) {
+        let s = sc_of(g, ty)?;
+        if !s.is_fp() { return Result.Err(cg.bad("float op on a non-float type")); }
+        if s.is_half() { return Result.Err(cg.unsup("f16/bf16 scalar float op")); }
+        let v = res_of(g, i)?;
+        return float_math(g, op, s, args, v);
     }
     if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR {
         let v = res_of(g, i)?;

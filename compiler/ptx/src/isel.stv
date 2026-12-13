@@ -278,6 +278,34 @@ pub fn select(cx: &mut Cx, i: usize) {
         float_neg(cx, c, rc, d, ol);
         return;
     }
+    if op == ir_text_terminals.IR_T_KW_ABS || op == ir_text_terminals.IR_T_KW_SQRT || op == ir_text_terminals.IR_T_KW_FLOOR || op == ir_text_terminals.IR_T_KW_CEIL || op == ir_text_terminals.IR_T_KW_ROUND || op == ir_text_terminals.IR_T_KW_TRUNC {
+        if c.k != vtypes.K_FLOAT || (c.fmt != vtypes.F32 && c.fmt != vtypes.F64) || on != 1 {
+            cx.fail("scalar float unary op: one f32/f64 operand");
+            return;
+        }
+        float_un(cx, op, c, rc, d, ol);
+        return;
+    }
+    if op == ir_text_terminals.IR_T_KW_COPYSIGN || op == ir_text_terminals.IR_T_KW_MIN || op == ir_text_terminals.IR_T_KW_MAX || op == ir_text_terminals.IR_T_KW_MIN_NUM || op == ir_text_terminals.IR_T_KW_MAX_NUM {
+        if c.k != vtypes.K_FLOAT || (c.fmt != vtypes.F32 && c.fmt != vtypes.F64) || on != 2 {
+            cx.fail("scalar float binary op: two f32/f64 operands");
+            return;
+        }
+        if op == ir_text_terminals.IR_T_KW_COPYSIGN {
+            float_copysign(cx, c, rc, d, ol);
+        } else {
+            float_minmax(cx, op, c, rc, d, ol);
+        }
+        return;
+    }
+    if op == ir_text_terminals.IR_T_KW_FMA {
+        if c.k != vtypes.K_FLOAT || (c.fmt != vtypes.F32 && c.fmt != vtypes.F64) || on != 3 {
+            cx.fail("fma: three f32/f64 operands");
+            return;
+        }
+        float_fma(cx, c, rc, d, ol);
+        return;
+    }
     if op == ir_text_terminals.IR_T_SHL_DOT_WRAP {
         if c.k != vtypes.K_INT || on != 2 {
             cx.fail("shl.wrap: two int operands");
@@ -369,6 +397,212 @@ fn float_neg(cx: &mut Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
     cx.sep();
     cx.emit_reg(br, t);
     cx.end();
+}
+
+fn float_un(cx: &mut Cx, op: u16, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    if op == ir_text_terminals.IR_T_KW_ABS {
+        let s = cx.reg_of(ol, c, rc);
+        let wide = rc == regs.F64;
+        let br = if wide then regs.B64 else regs.B32;
+        let t = cx.r.fresh(br);
+        cx.op(if wide then "mov.b64 " else "mov.b32 ");
+        cx.emit_reg(br, t);
+        cx.sep();
+        cx.emit_reg(rc, s);
+        cx.end();
+        cx.op(if wide then "and.b64 " else "and.b32 ");
+        cx.emit_reg(br, t);
+        cx.sep();
+        cx.emit_reg(br, t);
+        bytes.push_str(&mut cx.out, if wide then ", 0x7fffffffffffffff" else ", 0x7fffffff");
+        cx.end();
+        cx.op(if wide then "mov.b64 " else "mov.b32 ");
+        cx.emit_reg(rc, d);
+        cx.sep();
+        cx.emit_reg(br, t);
+        cx.end();
+        return;
+    }
+    let s = cx.reg_of(ol, c, rc);
+    if op == ir_text_terminals.IR_T_KW_SQRT {
+        cx.op("sqrt.rn");
+        push_arith(&mut cx.out, c);
+    } else {
+        let mode = if op == ir_text_terminals.IR_T_KW_FLOOR then "cvt.rmi"
+            else if op == ir_text_terminals.IR_T_KW_CEIL then "cvt.rpi"
+            else if op == ir_text_terminals.IR_T_KW_ROUND then "cvt.rni"
+            else "cvt.rzi";
+        cx.op(mode);
+        push_arith(&mut cx.out, c);
+        push_arith(&mut cx.out, c);
+    }
+    cx.out.push(32);
+    cx.emit_reg(rc, d);
+    cx.sep();
+    cx.emit_reg(rc, s);
+    cx.end();
+}
+
+fn float_copysign(cx: &mut Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    let sa = cx.reg_of(ol, c, rc);
+    let sb = cx.reg_of(ol + 1, c, rc);
+    let wide = rc == regs.F64;
+    let br = if wide then regs.B64 else regs.B32;
+    let ta = cx.r.fresh(br);
+    let tb = cx.r.fresh(br);
+    cx.op(if wide then "mov.b64 " else "mov.b32 ");
+    cx.emit_reg(br, ta);
+    cx.sep();
+    cx.emit_reg(rc, sa);
+    cx.end();
+    cx.op(if wide then "mov.b64 " else "mov.b32 ");
+    cx.emit_reg(br, tb);
+    cx.sep();
+    cx.emit_reg(rc, sb);
+    cx.end();
+    cx.op(if wide then "and.b64 " else "and.b32 ");
+    cx.emit_reg(br, ta);
+    cx.sep();
+    cx.emit_reg(br, ta);
+    bytes.push_str(&mut cx.out, if wide then ", 0x7fffffffffffffff" else ", 0x7fffffff");
+    cx.end();
+    cx.op(if wide then "and.b64 " else "and.b32 ");
+    cx.emit_reg(br, tb);
+    cx.sep();
+    cx.emit_reg(br, tb);
+    bytes.push_str(&mut cx.out, if wide then ", 0x8000000000000000" else ", 0x80000000");
+    cx.end();
+    cx.op(if wide then "or.b64 " else "or.b32 ");
+    cx.emit_reg(br, ta);
+    cx.sep();
+    cx.emit_reg(br, ta);
+    cx.sep();
+    cx.emit_reg(br, tb);
+    cx.end();
+    cx.op(if wide then "mov.b64 " else "mov.b32 ");
+    cx.emit_reg(rc, d);
+    cx.sep();
+    cx.emit_reg(br, ta);
+    cx.end();
+}
+
+fn float_fma(cx: &mut Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    let sa = cx.reg_of(ol, c, rc);
+    let sb = cx.reg_of(ol + 1, c, rc);
+    let sc = cx.reg_of(ol + 2, c, rc);
+    cx.op("fma.rn");
+    push_arith(&mut cx.out, c);
+    cx.out.push(32);
+    cx.emit_reg(rc, d);
+    cx.sep();
+    cx.emit_reg(rc, sa);
+    cx.sep();
+    cx.emit_reg(rc, sb);
+    cx.sep();
+    cx.emit_reg(rc, sc);
+    cx.end();
+}
+
+fn ptx_setp(cx: &mut Cx, cmp: &str, c: vtypes.Cls, rc: u8, p: u32, a: u32, b: u32) {
+    cx.op(cmp);
+    push_arith(&mut cx.out, c);
+    cx.out.push(32);
+    cx.emit_reg(regs.PRED, p);
+    cx.sep();
+    cx.emit_reg(rc, a);
+    cx.sep();
+    cx.emit_reg(rc, b);
+    cx.end();
+}
+
+fn ptx_selp(cx: &mut Cx, rc: u8, d: u32, a: u32, b: u32, p: u32) {
+    cx.op("selp");
+    bytes.push_str(&mut cx.out, regs.reg_type(rc));
+    cx.out.push(32);
+    cx.emit_reg(rc, d);
+    cx.sep();
+    cx.emit_reg(rc, a);
+    cx.sep();
+    cx.emit_reg(rc, b);
+    cx.sep();
+    cx.emit_reg(regs.PRED, p);
+    cx.end();
+}
+
+fn float_minmax(cx: &mut Cx, op: u16, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    let is_min = op == ir_text_terminals.IR_T_KW_MIN || op == ir_text_terminals.IR_T_KW_MIN_NUM;
+    let is_num = op == ir_text_terminals.IR_T_KW_MIN_NUM || op == ir_text_terminals.IR_T_KW_MAX_NUM;
+    let sa = cx.reg_of(ol, c, rc);
+    let sb = cx.reg_of(ol + 1, c, rc);
+    let wide = rc == regs.F64;
+    let br = if wide then regs.B64 else regs.B32;
+    let ta = cx.r.fresh(br);
+    let tb = cx.r.fresh(br);
+    let t_zero = cx.r.fresh(rc);
+    cx.op(if wide then "mov.b64 " else "mov.b32 ");
+    cx.emit_reg(br, ta);
+    cx.sep();
+    cx.emit_reg(rc, sa);
+    cx.end();
+    cx.op(if wide then "mov.b64 " else "mov.b32 ");
+    cx.emit_reg(br, tb);
+    cx.sep();
+    cx.emit_reg(rc, sb);
+    cx.end();
+    cx.op(if is_min then (if wide then "or.b64 " else "or.b32 ") else (if wide then "and.b64 " else "and.b32 "));
+    cx.emit_reg(br, ta);
+    cx.sep();
+    cx.emit_reg(br, ta);
+    cx.sep();
+    cx.emit_reg(br, tb);
+    cx.end();
+    cx.op(if wide then "mov.b64 " else "mov.b32 ");
+    cx.emit_reg(rc, t_zero);
+    cx.sep();
+    cx.emit_reg(br, ta);
+    cx.end();
+
+    let p_lt = cx.r.fresh(regs.PRED);
+    let p_gt = cx.r.fresh(regs.PRED);
+    ptx_setp(cx, "setp.lt", c, rc, p_lt, sa, sb);
+    ptx_setp(cx, "setp.gt", c, rc, p_gt, sa, sb);
+    let t_ord = cx.r.fresh(rc);
+    if is_min {
+        ptx_selp(cx, rc, t_ord, sa, t_zero, p_lt);
+        ptx_selp(cx, rc, t_ord, sb, t_ord, p_gt);
+    } else {
+        ptx_selp(cx, rc, t_ord, sb, t_zero, p_lt);
+        ptx_selp(cx, rc, t_ord, sa, t_ord, p_gt);
+    }
+
+    let p_na = cx.r.fresh(regs.PRED);
+    let p_nb = cx.r.fresh(regs.PRED);
+    ptx_setp(cx, "setp.neu", c, rc, p_na, sa, sa);
+    ptx_setp(cx, "setp.neu", c, rc, p_nb, sb, sb);
+    let nan_q = cx.r.fresh(rc);
+    cx.op("add.rn");
+    push_arith(&mut cx.out, c);
+    cx.out.push(32);
+    cx.emit_reg(rc, nan_q);
+    cx.sep();
+    cx.emit_reg(rc, sa);
+    cx.sep();
+    cx.emit_reg(rc, sb);
+    cx.end();
+
+    if !is_num {
+        let p_unord = cx.r.fresh(regs.PRED);
+        pred3(cx, "or.pred ", p_unord, p_na, p_nb);
+        ptx_selp(cx, rc, d, nan_q, t_ord, p_unord);
+        return;
+    }
+    let p_both = cx.r.fresh(regs.PRED);
+    pred3(cx, "and.pred ", p_both, p_na, p_nb);
+    let t1 = cx.r.fresh(rc);
+    let t2 = cx.r.fresh(rc);
+    ptx_selp(cx, rc, t1, sb, t_ord, p_na);
+    ptx_selp(cx, rc, t2, sa, t1, p_nb);
+    ptx_selp(cx, rc, d, nan_q, t2, p_both);
 }
 
 // `<mn><arith> d, a, b;` over the two operand rows from ol.

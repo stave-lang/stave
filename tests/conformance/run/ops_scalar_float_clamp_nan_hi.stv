@@ -1,0 +1,15 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Assert at ops_scalar_float_clamp_nan_hi.stv:8:"
+//~ STDERR-CONTAINS "in main.bad_clamp (thread 0)"
+// `clamp(lo, hi)` traps with Assert when `hi` is NaN.
+import std.mem;
+
+fn bad_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    return x.clamp(lo, hi);
+}
+
+fn main() -> i32 {
+    let nan = mem.f32_from_bits(0x7fc0_0000);
+    let r = bad_clamp(1.0, 0.0, nan);
+    return mem.f32_bits(r) as% i32;
+}

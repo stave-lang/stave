@@ -201,11 +201,15 @@ pub fn emit_with_opts(m: &model.Module, opts: EmitOpts, out: &mut vec.Vec<u8>) -
                     if ty != NONE && m.types.tag_of(ty) == types.TK_FLOAT {
                         if m.types.a_of(ty) == vtypes.F32 { need_fmod32 = true; } else { need_fmod64 = true; }
                     }
-                } else if op == tk.IR_T_VEC_DOT_FMA {
+                } else if op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_KW_FMA {
                     let ty = m.ins_ty.as_slice()[i];
-                    if ty != NONE && m.types.tag_of(ty) == types.TK_VECTOR {
-                        let lane = m.types.a_of(ty);
-                        if lane != NONE && m.types.a_of(lane) == vtypes.F32 { need_fma32 = true; } else { need_fma64 = true; }
+                    if ty != NONE {
+                        if m.types.tag_of(ty) == types.TK_VECTOR {
+                            let lane = m.types.a_of(ty);
+                            if lane != NONE && m.types.a_of(lane) == vtypes.F32 { need_fma32 = true; } else { need_fma64 = true; }
+                        } else if m.types.tag_of(ty) == types.TK_FLOAT {
+                            if m.types.a_of(ty) == vtypes.F32 { need_fma32 = true; } else { need_fma64 = true; }
+                        }
                     }
                 } else if op == tk.IR_T_CALL_DOT_IND && on > 0 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                     any_call_indirect = true;

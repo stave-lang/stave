@@ -49,7 +49,7 @@ const B_END: u32 = 0xffff_fff0;
 
 // The names the table looks up, in the order of their k. The groups are what the guards below
 // test as ranges.
-const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to";
+const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite";
 
 // `len` of an array, slice, or `str`: no parameters, `usize`.
 const K_LEN: u32 = 0;
@@ -121,6 +121,10 @@ const K_BITCAST: u32 = 72;
 const K_TO_VEC: u32 = 73;
 const K_REWIDEN: u32 = 74;
 const K_ALIGN_TO: u32 = 75;
+// Scalar f32 / f64 built-in methods: `clamp is_nan is_finite`.
+const K_CLAMP: u32 = 76;
+const K_IS_NAN: u32 = 77;
+const K_IS_FINITE: u32 = 78;
 
 // Whether x is a built-in of this table.
 pub fn is_builtin(x: u32) -> bool {
@@ -394,6 +398,17 @@ pub fn shape(tab: &types.Table, t: u32) -> (u32, u32) {
     return (NONE, NONE);
 }
 
+// Whether c is scalar `f32` or `f64` (`f16` and `bf16` do not provide scalar math methods).
+fn scalar_float_ty(tab: &types.Table, c: u32) -> bool {
+    let f = tab.a_of(c);
+    return tab.tag_of(c) == types.TK_FLOAT && (f == 1 || f == 2);
+}
+
+// Whether built-in k is a scalar float method on `f32` / `f64`.
+fn scalar_float_ok(k: u32) -> bool {
+    return (k >= K_FLOAT0 && k < K_FLOAT1) || (k >= K_FLOAT2 && k <= K_FLOAT2 + 2) || (k >= K_FMA && k <= K_MAX) || k == K_CLAMP || k == K_IS_NAN || k == K_IS_FINITE;
+}
+
 // Whether the int method k exists on int type c.
 fn int_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     let w = tab.b_of(c);
@@ -431,7 +446,7 @@ impl Builtins {
         } else if tag == types.TK_INT {
             ok = int_ok(tab, k, c);
         } else if tag == types.TK_FLOAT {
-            ok = k == K_STORE_STREAM;
+            ok = k == K_STORE_STREAM || (scalar_float_ty(tab, c) && scalar_float_ok(k));
         } else if tag == types.TK_PTR {
             let inner = tab.b_of(c);
             let mutable = tab.a_of(c) == 1;
@@ -485,8 +500,8 @@ impl Builtins {
         if k == K_LEN { return 0; }
         if k >= K_FLOAT0 && k <= K_FLOAT1 { return 0; }
         if k >= K_FLOAT2 && k <= K_FLOAT3 { return 1; }
-        if k == K_FMA { return 2; }
-        if k == K_MIN || k == K_MAX { return 1; }
+        if k == K_FMA || k == K_CLAMP { return 2; }
+        if k == K_MIN || k == K_MAX || k == K_IS_NAN || k == K_IS_FINITE { return if k == K_MIN || k == K_MAX then 1 else 0; }
         if k >= K_POPCOUNT && k <= K_SCAN_ADD_WRAP { return 0; }
         if k >= K_ANDNOT && k <= K_LOOKUP { return 1; }
         if k >= K_ABS_WRAP && k <= K_REDUCE_OR { return 0; }
@@ -583,7 +598,7 @@ impl Builtins {
             return tab.mk_ref(true, s);
         }
         if k == K_WRITE || k == K_WRITE_STREAM { return tab.b_of(c); }
-        if k == K_MUL_WIDE || (k == K_MUL_HI && tag == types.TK_INT) { return c; }
+        if k == K_MUL_WIDE || (k == K_MUL_HI && tag == types.TK_INT) || (tag == types.TK_FLOAT && scalar_float_ok(k)) { return c; }
         if k == K_FIRST_N { return tab.usize_t(); }
         if tag != types.TK_VECTOR { return UNK; }
         let lane = tab.a_of(c);
@@ -630,6 +645,7 @@ impl Builtins {
             tab.push(c);
             return tab.intern(types.TK_TUPLE, 0, 0);
         }
+        if k == K_IS_NAN || k == K_IS_FINITE { return tab.key(types.TK_BOOL, 0, 0); }
         if tag == types.TK_INT || tag == types.TK_FLOAT { return c; }
         if tag != types.TK_VECTOR && tag != types.TK_MASK { return UNK; }
         if k == K_SELECT { return UNK; }

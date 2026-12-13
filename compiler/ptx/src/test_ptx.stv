@@ -264,3 +264,32 @@ test fn aggregate_and_vector_params() {
     debug.assert(refused(&["type t0 float 32", "type t1 vec t0 4", "type t2 ptr mut t1", "fn @0 main.k(t2) {", "b0(%0: t2):", "  %1 = load t1 %0", "  ret", "}"]), "non-scalar load refused");
     debug.assert(no_ptx(&["type t0 fn ()", "fn @0 main.k(t0) {", "b0(%0: t0):", "  ret", "}"]), "fn value param refused");
 }
+
+test fn scalar_float_math_passes_ptx_lint() {
+    let t = ptx(&[
+        "type t0 float 32",
+        "type t1 ptr mut t0",
+        "fn @0 main.k(t1, t0, t0, t0) {",
+        "b0(%0: t1, %1: t0, %2: t0, %3: t0):",
+        "  %4 = abs t0 %1",
+        "  %5 = sqrt t0 %4",
+        "  %6 = floor t0 %5",
+        "  %7 = ceil t0 %6",
+        "  %8 = round t0 %7",
+        "  %9 = trunc t0 %8",
+        "  %10 = copysign t0 %9 %2",
+        "  %11 = min t0 %10 %2",
+        "  %12 = max t0 %11 %3",
+        "  %13 = min_num t0 %12 %1",
+        "  %14 = max_num t0 %13 %2",
+        "  %15 = fma t0 %14 %2 %3",
+        "  store () %0 %15",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(has(s, "\tand.b32 "), "ptx abs masks sign bit");
+    debug.assert(has(s, "\tsqrt.rn.f32 "), "ptx sqrt uses .rn");
+    debug.assert(has(s, "\tcvt.rni.f32.f32 "), "ptx round uses cvt.rni");
+    debug.assert(has(s, "\tfma.rn.f32 "), "ptx fma uses .rn");
+}

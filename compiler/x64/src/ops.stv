@@ -12,6 +12,7 @@ import asm;
 import cg;
 import inst;
 import lay;
+import vex;
 import vex_ops;
 import be.layout;
 import be.opfam as be_opfam;
@@ -20,6 +21,7 @@ import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
 import ir.vtypes;
+import std.vec;
 
 const MIN64: i64 = -0x7fff_ffff_ffff_ffff - 1;
 const MAX64: i64 = 0x7fff_ffff_ffff_ffff;
@@ -691,6 +693,138 @@ impl cg.Cg {
         let r = self.take_x(self.arg(args, 0)?, p)?;
         cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
         return self.bind(v, cg.R.X(r));
+    }
+
+    // Scalar `f32` / `f64` math ops: `abs sqrt floor ceil round trunc copysign min max min_num
+    // max_num fma`.
+    pub fn float_math(&mut self, op: u16, p: inst.Prec, args: cg.Args, v: u32) -> Result<(), cg.Fault> {
+        let is32 = match p {
+            inst.Prec.F32 => true,
+            inst.Prec.F64 => false,
+        };
+        if op == tk.IR_T_KW_ABS {
+            let r = self.take_x(self.arg(args, 0)?, p)?;
+            if is32 {
+                cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x7fff_ffff))?;
+            } else {
+                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MAX64))?;
+            }
+            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            cg.ck(self.a.logic_p(inst.PLogic.And, p, r, asm.XRm.X(cg.xs0())))?;
+            return self.bind(v, cg.R.X(r));
+        }
+        if op == tk.IR_T_KW_SQRT {
+            let r = self.take_x(self.arg(args, 0)?, p)?;
+            cg.ck(self.a.sse(inst.SseOp.Sqrt, p, r, asm.XRm.X(r)))?;
+            return self.bind(v, cg.R.X(r));
+        }
+        if op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_TRUNC {
+            let r = self.take_x(self.arg(args, 0)?, p)?;
+            // imm8 bits 1:0 = nearest even / down / up / toward zero; bit 3 = no precision exception.
+            let imm: u8 = if op == tk.IR_T_KW_ROUND then 8u8 else if op == tk.IR_T_KW_FLOOR then 9u8 else if op == tk.IR_T_KW_CEIL then 10u8 else 11u8;
+            let rop = if is32 then vex_ops.VBinI.Roundss else vex_ops.VBinI.Roundsd;
+            self.vbi(rop, false, r, r, imm)?;
+            return self.bind(v, cg.R.X(r));
+        }
+        if op == tk.IR_T_KW_COPYSIGN {
+            let bx = self.read_x(self.arg(args, 1)?, p)?;
+            let r = self.new_x(self.arg(args, 0)?, p)?;
+            if is32 {
+                cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x7fff_ffff))?;
+            } else {
+                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MAX64))?;
+            }
+            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            cg.ck(self.a.logic_p(inst.PLogic.And, p, r, asm.XRm.X(cg.xs0())))?;
+            if is32 {
+                cg.ck(self.a.mov_ri(asm.Size.D, cg.S0, 0x8000_0000))?;
+            } else {
+                cg.ck(self.a.mov_ri(asm.Size.Q, cg.S0, MIN64))?;
+            }
+            cg.ck(self.a.mov_xg(asm.Size.Q, cg.xs0(), cg.S0))?;
+            cg.ck(self.a.logic_p(inst.PLogic.And, p, cg.xs0(), asm.XRm.X(bx)))?;
+            cg.ck(self.a.logic_p(inst.PLogic.Or, p, r, asm.XRm.X(cg.xs0())))?;
+            return self.bind(v, cg.R.X(r));
+        }
+        if op == tk.IR_T_KW_FMA {
+            return self.float_fma(p, is32, args, v);
+        }
+        return self.float_minmax(op, p, self.arg(args, 0)?, self.arg(args, 1)?, v);
+    }
+
+    fn float_minmax(&mut self, op: u16, p: inst.Prec, a: cg.Opnd, b: cg.Opnd, v: u32) -> Result<(), cg.Fault> {
+        let min = op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MIN_NUM;
+        let num = op == tk.IR_T_KW_MIN_NUM || op == tk.IR_T_KW_MAX_NUM;
+        let sop = if min then inst.SseOp.Min else inst.SseOp.Max;
+        let lop = if min then inst.PLogic.Or else inst.PLogic.And;
+        let ax = self.read_x(a, p)?;
+        let bx = self.read_x(b, p)?;
+        let r = self.alloc_x()?;
+        let done = self.a.new_label();
+        if !num {
+            let unord = self.a.new_label();
+            cg.ck(self.a.ucomis(p, ax, asm.XRm.X(bx)))?;
+            cg.ck(self.a.jcc(asm.Cond.P, unord))?;
+            cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
+            cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
+            cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.X(bx)))?;
+            cg.ck(self.a.sse(sop, p, cg.xs0(), asm.XRm.X(ax)))?;
+            cg.ck(self.a.logic_p(lop, p, r, asm.XRm.X(cg.xs0())))?;
+            cg.ck(self.a.jmp(done))?;
+            cg.ck(self.a.bind(unord))?;
+            cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
+            cg.ck(self.a.sse(inst.SseOp.Add, p, r, asm.XRm.X(bx)))?;
+            cg.ck(self.a.bind(done))?;
+            return self.bind(v, cg.R.X(r));
+        }
+        let a_nan = self.a.new_label();
+        let b_nan = self.a.new_label();
+        let both_nan = self.a.new_label();
+        cg.ck(self.a.ucomis(p, ax, asm.XRm.X(ax)))?;
+        cg.ck(self.a.jcc(asm.Cond.P, a_nan))?;
+        cg.ck(self.a.ucomis(p, bx, asm.XRm.X(bx)))?;
+        cg.ck(self.a.jcc(asm.Cond.P, b_nan))?;
+        cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
+        cg.ck(self.a.sse(sop, p, r, asm.XRm.X(bx)))?;
+        cg.ck(self.a.movs(p, cg.xs0(), asm.XRm.X(bx)))?;
+        cg.ck(self.a.sse(sop, p, cg.xs0(), asm.XRm.X(ax)))?;
+        cg.ck(self.a.logic_p(lop, p, r, asm.XRm.X(cg.xs0())))?;
+        cg.ck(self.a.jmp(done))?;
+        cg.ck(self.a.bind(a_nan))?;
+        cg.ck(self.a.ucomis(p, bx, asm.XRm.X(bx)))?;
+        cg.ck(self.a.jcc(asm.Cond.P, both_nan))?;
+        cg.ck(self.a.movs(p, r, asm.XRm.X(bx)))?;
+        cg.ck(self.a.jmp(done))?;
+        cg.ck(self.a.bind(b_nan))?;
+        cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
+        cg.ck(self.a.jmp(done))?;
+        cg.ck(self.a.bind(both_nan))?;
+        cg.ck(self.a.movs(p, r, asm.XRm.X(ax)))?;
+        cg.ck(self.a.sse(inst.SseOp.Add, p, r, asm.XRm.X(bx)))?;
+        cg.ck(self.a.bind(done))?;
+        return self.bind(v, cg.R.X(r));
+    }
+
+    fn float_fma(&mut self, p: inst.Prec, is32: bool, args: cg.Args, v: u32) -> Result<(), cg.Fault> {
+        if self.fx.fma {
+            let bx = self.read_x(self.arg(args, 1)?, p)?;
+            let cx = self.read_x(self.arg(args, 2)?, p)?;
+            let ax = self.new_x(self.arg(args, 0)?, p)?;
+            let fop = if is32 then vex_ops.VBin.Fmadd213ss else vex_ops.VBin.Fmadd213sd;
+            cg.ck(self.a.vex_bin(fop, ax, bx, vex.VRm.R(vex.VReg.X(cx))))?;
+            return self.bind(v, cg.R.X(ax));
+        }
+        if self.cx.fma32_sym == cg.NONE || self.cx.fma64_sym == cg.NONE {
+            return Result.Err(cg.bad("internal: no software fma in the image"));
+        }
+        let sym = if is32 then self.cx.fma32_sym else self.cx.fma64_sym;
+        let mut ca_args = vec.Vec::<abi.Loc>.new();
+        ca_args.push(abi.Loc.Reg(abi.Piece.X(asm.Xmm.of_low(0))));
+        ca_args.push(abi.Loc.Reg(abi.Piece.X(asm.Xmm.of_low(1))));
+        ca_args.push(abi.Loc.Reg(abi.Piece.X(asm.Xmm.of_low(2))));
+        let ca = abi.CallAbi.{ args: ca_args, ret: abi.RetLoc.Reg(abi.Piece.X(asm.Xmm.of_low(0))), stack: 0 };
+        if self.below < 8 { self.below = 8; }
+        return self.call(cg.Callee.Sym(sym), args, &ca, v, false);
     }
 
     // Truncated remainder (C `fmod`): exact via x87 `fprem`; a NaN operand propagates as in

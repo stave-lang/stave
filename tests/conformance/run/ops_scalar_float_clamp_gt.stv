@@ -1,0 +1,14 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Assert at ops_scalar_float_clamp_gt.stv:8:"
+//~ STDERR-CONTAINS "in main.bad_clamp (thread 0)"
+// `clamp(lo, hi)` traps with Assert when `lo > hi`.
+import std.mem;
+
+fn bad_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    return x.clamp(lo, hi);
+}
+
+fn main() -> i32 {
+    let r = bad_clamp(1.0, 5.0, 2.0);
+    return mem.f32_bits(r) as% i32;
+}

@@ -142,6 +142,13 @@ except `cuda` (a usable NVIDIA device), owned by x86-64, AArch64, and `gpu-sm86`
   signaling NaN keeps its signaling bit and payload.
 - `min_num`/`max_num`: a NaN operand, quiet or signaling, is missing, and the result is the other
   operand bit for bit; two NaNs give a quiet NaN.
+- `min`/`max` on floats propagate NaN (as a quiet NaN) and order `-0.0 < +0.0`.
+- Scalar `f32`/`f64` built-in methods (`abs`, `sqrt`, `floor`, `ceil`, `round`, `trunc`,
+  `copysign`, `fma`, `min`, `max`, `min_num`, `max_num`, `clamp`, `is_nan`, `is_finite`) share the
+  same IEEE/NaN semantics as lane ops (`clamp(lo, hi)` traps `Assert` unless `lo <= hi`, else
+  propagates NaN as `x.max(lo).min(hi)`). Unlike SIMD `vec.fma`, scalar `fma` is not gated by
+  `emulate` / `strict` (v2 / non-`+fma` functions call software `__stave_fma32` / `__stave_fma64`;
+  `+fma` functions emit native FMA).
 - A mask lane is all zeros (clear) or all ones (set). A lane read from memory is set iff any of
   its bits is: every typed load of a mask, or of an aggregate holding masks (`*p`, `p.read()`, a
   local, an element, a field), makes each lane all ones or all zeros, and a copy holds those

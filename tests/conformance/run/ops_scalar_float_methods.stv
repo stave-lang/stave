@@ -1,0 +1,213 @@
+//~ STDOUT ops_scalar_float_methods.stdout
+//~ EXIT 0
+// Comprehensive scalar `f32` and `f64` built-in method tests:
+// abs, sqrt, floor, ceil, round (ties-to-even), trunc, copysign, fma, min, max, min_num,
+// max_num, clamp, is_nan, is_finite across normal values, signed zeros, infinities,
+// subnormals, QNaN, and SNaN.
+import std.debug;
+import std.io;
+import std.mem;
+
+fn id32(x: f32) -> f32 { return x; }
+fn id64(x: f64) -> f64 { return x; }
+fn f32b(b: u32) -> f32 { return mem.f32_from_bits(b); }
+fn f64b(b: u64) -> f64 { return mem.f64_from_bits(b); }
+fn b32(x: f32) -> u32 { return mem.f32_bits(x); }
+fn b64(x: f64) -> u64 { return mem.f64_bits(x); }
+
+fn is_qnan32(x: f32) -> bool {
+    let b = b32(x);
+    return (b & 0x7f80_0000) == 0x7f80_0000
+        && (b & 0x007f_ffff) != 0
+        && (b & 0x0040_0000) != 0;
+}
+
+fn is_qnan64(x: f64) -> bool {
+    let b = b64(x);
+    return (b & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000
+        && (b & 0x000f_ffff_ffff_ffff) != 0
+        && (b & 0x0008_0000_0000_0000) != 0;
+}
+
+fn check_f32() {
+    let pz = f32b(0);
+    let nz = f32b(0x8000_0000);
+    let one = id32(1.0);
+    let two = id32(2.0);
+    let four = id32(4.0);
+    let n1 = id32(-1.0);
+    let inf = f32b(0x7f80_0000);
+    let ninf = f32b(0xff80_0000);
+    let qnan = f32b(0x7fc0_0000);
+    let neg_qnan = f32b(0xffc1_2345);
+    let snan = f32b(0x7f80_0001);
+    let neg_snan = f32b(0xff81_2345);
+    let sub = f32b(1);
+    let neg_sub = f32b(0x8000_0001);
+
+    // abs: bit-exact sign clear
+    debug.assert(b32(nz.abs()) == 0, "f32 abs(-0) == +0");
+    debug.assert(b32(pz.abs()) == 0, "f32 abs(+0) == +0");
+    debug.assert(b32(ninf.abs()) == 0x7f80_0000, "f32 abs(-inf) == +inf");
+    debug.assert(b32(id32(-3.25).abs()) == b32(3.25), "f32 abs(-3.25)");
+    debug.assert(b32(neg_sub.abs()) == 1, "f32 abs(-sub) == +sub");
+    debug.assert(b32(neg_qnan.abs()) == 0x7fc1_2345, "f32 abs preserves qnan payload");
+    debug.assert(b32(neg_snan.abs()) == 0x7f81_2345, "f32 abs preserves snan bit-exact");
+
+    // sqrt
+    debug.assert(b32(four.sqrt()) == b32(two), "f32 sqrt(4)");
+    debug.assert(b32(pz.sqrt()) == 0, "f32 sqrt(+0)");
+    debug.assert(b32(nz.sqrt()) == 0x8000_0000, "f32 sqrt(-0) == -0");
+    debug.assert(b32(inf.sqrt()) == 0x7f80_0000, "f32 sqrt(+inf)");
+    debug.assert(is_qnan32(n1.sqrt()), "f32 sqrt(-1) == QNaN");
+    debug.assert(is_qnan32(ninf.sqrt()), "f32 sqrt(-inf) == QNaN");
+    debug.assert(is_qnan32(snan.sqrt()), "f32 sqrt(SNaN) == QNaN");
+
+    // floor / ceil / round (ties-to-even) / trunc
+    let half = id32(0.5);
+    let nhalf = id32(-0.5);
+    debug.assert(b32(nz.floor()) == 0x8000_0000, "f32 floor(-0) == -0");
+    debug.assert(b32(nhalf.floor()) == b32(-1.0), "f32 floor(-0.5) == -1");
+    debug.assert(b32(id32(1.9).floor()) == b32(1.0), "f32 floor(1.9) == 1");
+    debug.assert(b32(ninf.floor()) == 0xff80_0000, "f32 floor(-inf)");
+    debug.assert(is_qnan32(snan.floor()), "f32 floor(SNaN) == QNaN");
+
+    debug.assert(b32(nhalf.ceil()) == 0x8000_0000, "f32 ceil(-0.5) == -0");
+    debug.assert(b32(half.ceil()) == b32(1.0), "f32 ceil(0.5) == 1");
+    debug.assert(b32(id32(-1.9).ceil()) == b32(-1.0), "f32 ceil(-1.9) == -1");
+    debug.assert(b32(inf.ceil()) == 0x7f80_0000, "f32 ceil(+inf)");
+    debug.assert(is_qnan32(snan.ceil()), "f32 ceil(SNaN) == QNaN");
+
+    debug.assert(b32(half.round()) == 0, "f32 round(0.5) == +0");
+    debug.assert(b32(nhalf.round()) == 0x8000_0000, "f32 round(-0.5) == -0");
+    debug.assert(b32(id32(1.5).round()) == b32(2.0), "f32 round(1.5) == 2");
+    debug.assert(b32(id32(2.5).round()) == b32(2.0), "f32 round(2.5) == 2");
+    debug.assert(b32(id32(-2.5).round()) == b32(-2.0), "f32 round(-2.5) == -2");
+    debug.assert(b32(id32(3.5).round()) == b32(4.0), "f32 round(3.5) == 4");
+    debug.assert(b32(id32(-3.5).round()) == b32(-4.0), "f32 round(-3.5) == -4");
+    debug.assert(is_qnan32(snan.round()), "f32 round(SNaN) == QNaN");
+
+    debug.assert(b32(nhalf.trunc()) == 0x8000_0000, "f32 trunc(-0.5) == -0");
+    debug.assert(b32(id32(1.9).trunc()) == b32(1.0), "f32 trunc(1.9) == 1");
+    debug.assert(b32(id32(-1.9).trunc()) == b32(-1.0), "f32 trunc(-1.9) == -1");
+    debug.assert(is_qnan32(snan.trunc()), "f32 trunc(SNaN) == QNaN");
+
+    // copysign: bit-exact
+    debug.assert(b32(two.copysign(n1)) == b32(-2.0), "f32 copysign(2, -1)");
+    debug.assert(b32(pz.copysign(nz)) == 0x8000_0000, "f32 copysign(+0, -0)");
+    debug.assert(b32(nz.copysign(pz)) == 0, "f32 copysign(-0, +0)");
+    debug.assert(b32(snan.copysign(n1)) == 0xff80_0001, "f32 copysign(snan, -1) exact");
+    debug.assert(b32(neg_snan.copysign(pz)) == 0x7f81_2345, "f32 copysign(neg_snan, +0) exact");
+    debug.assert(b32(inf.copysign(neg_qnan)) == 0xff80_0000, "f32 copysign(+inf, neg_qnan)");
+
+    // min / max (NaN-propagating, -0.0 < +0.0)
+    debug.assert(b32(nz.min(pz)) == 0x8000_0000, "f32 min(-0, +0) == -0");
+    debug.assert(b32(pz.min(nz)) == 0x8000_0000, "f32 min(+0, -0) == -0");
+    debug.assert(b32(nz.max(pz)) == 0, "f32 max(-0, +0) == +0");
+    debug.assert(b32(pz.max(nz)) == 0, "f32 max(+0, -0) == +0");
+    debug.assert(b32(ninf.min(one)) == 0xff80_0000, "f32 min(-inf, 1)");
+    debug.assert(b32(inf.max(one)) == 0x7f80_0000, "f32 max(+inf, 1)");
+    debug.assert(is_qnan32(qnan.min(one)) && is_qnan32(one.min(snan)), "f32 min propagates QNaN");
+    debug.assert(is_qnan32(snan.max(ninf)) && is_qnan32(one.max(qnan)), "f32 max propagates QNaN");
+
+    // min_num / max_num (number-preferring over QNaN and SNaN)
+    debug.assert(b32(nz.min_num(pz)) == 0x8000_0000, "f32 min_num(-0, +0) == -0");
+    debug.assert(b32(pz.max_num(nz)) == 0, "f32 max_num(+0, -0) == +0");
+    debug.assert(b32(snan.min_num(nz)) == 0x8000_0000, "f32 min_num(SNaN, -0) == -0 exact");
+    debug.assert(b32(one.min_num(neg_snan)) == b32(one), "f32 min_num(1, neg_snan) == 1");
+    debug.assert(b32(qnan.max_num(sub)) == 1, "f32 max_num(qnan, sub) == sub exact");
+    debug.assert(b32(nz.max_num(snan)) == 0x8000_0000, "f32 max_num(-0, SNaN) == -0 exact");
+    debug.assert(is_qnan32(neg_snan.min_num(snan)), "f32 min_num(SNaN, SNaN) == QNaN");
+    debug.assert(is_qnan32(qnan.max_num(snan)), "f32 max_num(QNaN, SNaN) == QNaN");
+
+    // fma (single rounding vs two roundings)
+    let fx = id32(1.000244140625);
+    let fc = id32(-1.00048828125);
+    let no_fma = fx * fx + fc;
+    let fused = fx.fma(fx, fc);
+    debug.assert(b32(no_fma) == 0, "f32 mul+add double rounds to 0");
+    debug.assert(b32(fused) == 0x3380_0000, "f32 fma single rounds to 2^-24");
+    debug.assert(b32(nz.fma(one, nz)) == 0x8000_0000, "f32 fma(-0, 1, -0) == -0");
+    debug.assert(is_qnan32(inf.fma(pz, one)), "f32 fma(+inf, 0, 1) == QNaN");
+    debug.assert(is_qnan32(snan.fma(one, two)), "f32 fma(SNaN, 1, 2) == QNaN");
+
+    // clamp(lo, hi) with valid lo <= hi
+    debug.assert(b32(id32(-5.0).clamp(pz, two)) == 0, "f32 clamp below");
+    debug.assert(b32(id32(5.0).clamp(pz, two)) == b32(two), "f32 clamp above");
+    debug.assert(b32(id32(1.25).clamp(pz, two)) == b32(1.25), "f32 clamp inside");
+    debug.assert(b32(nz.clamp(pz, one)) == 0, "f32 (-0).clamp(+0, 1) == +0");
+    debug.assert(b32(pz.clamp(n1, nz)) == 0x8000_0000, "f32 (+0).clamp(-1, -0) == -0");
+    debug.assert(b32(nz.clamp(nz, pz)) == 0x8000_0000, "f32 (-0).clamp(-0, +0) == -0");
+    debug.assert(is_qnan32(qnan.clamp(pz, one)), "f32 QNaN.clamp(0, 1) == QNaN");
+    debug.assert(is_qnan32(snan.clamp(ninf, inf)), "f32 SNaN.clamp(-inf, +inf) == QNaN");
+
+    // is_nan / is_finite
+    debug.assert(!pz.is_nan() && !nz.is_nan() && !sub.is_nan() && !inf.is_nan() && !ninf.is_nan(), "f32 non-NaNs");
+    debug.assert(qnan.is_nan() && neg_qnan.is_nan() && snan.is_nan() && neg_snan.is_nan(), "f32 NaNs");
+    debug.assert(pz.is_finite() && nz.is_finite() && sub.is_finite() && neg_sub.is_finite() && id32(3.4e38).is_finite(), "f32 finite");
+    debug.assert(!inf.is_finite() && !ninf.is_finite() && !qnan.is_finite() && !snan.is_finite(), "f32 non-finite");
+}
+
+fn check_f64() {
+    let pz = f64b(0);
+    let nz = f64b(0x8000_0000_0000_0000);
+    let one = id64(1.0);
+    let two = id64(2.0);
+    let four = id64(4.0);
+    let n1 = id64(-1.0);
+    let inf = f64b(0x7ff0_0000_0000_0000);
+    let ninf = f64b(0xfff0_0000_0000_0000);
+    let qnan = f64b(0x7ff8_0000_0000_0000);
+    let neg_qnan = f64b(0xfff1_2345_6789_abcd);
+    let snan = f64b(0x7ff0_0000_0000_0001);
+    let neg_snan = f64b(0xfff0_0000_0000_0002);
+    let sub = f64b(1);
+    let neg_sub = f64b(0x8000_0000_0000_0001);
+
+    debug.assert(b64(nz.abs()) == 0, "f64 abs(-0) == +0");
+    debug.assert(b64(neg_snan.abs()) == 0x7ff0_0000_0000_0002, "f64 abs preserves snan bit-exact");
+    debug.assert(b64(neg_sub.abs()) == 1, "f64 abs(-sub) exact");
+    debug.assert(b64(four.sqrt()) == b64(two) && b64(nz.sqrt()) == 0x8000_0000_0000_0000, "f64 sqrt");
+    debug.assert(is_qnan64(n1.sqrt()) && is_qnan64(snan.sqrt()), "f64 sqrt NaN");
+
+    debug.assert(b64(id64(-0.5).floor()) == b64(-1.0) && b64(nz.floor()) == 0x8000_0000_0000_0000, "f64 floor");
+    debug.assert(b64(id64(-0.5).ceil()) == 0x8000_0000_0000_0000 && b64(id64(0.5).ceil()) == b64(one), "f64 ceil");
+    debug.assert(b64(id64(2.5).round()) == b64(two) && b64(id64(3.5).round()) == b64(four), "f64 round ties-to-even");
+    debug.assert(b64(id64(-0.5).round()) == 0x8000_0000_0000_0000 && b64(id64(-3.5).round()) == b64(-4.0), "f64 round neg");
+    debug.assert(b64(id64(-1.9).trunc()) == b64(n1) && b64(id64(-0.5).trunc()) == 0x8000_0000_0000_0000, "f64 trunc");
+    debug.assert(is_qnan64(snan.round()) && is_qnan64(snan.floor()), "f64 round/floor SNaN");
+
+    debug.assert(b64(snan.copysign(n1)) == 0xfff0_0000_0000_0001, "f64 copysign snan exact");
+    debug.assert(b64(neg_qnan.copysign(pz)) == 0x7ff1_2345_6789_abcd, "f64 copysign qnan exact");
+    debug.assert(b64(pz.copysign(nz)) == 0x8000_0000_0000_0000, "f64 copysign zeros");
+
+    debug.assert(b64(nz.min(pz)) == 0x8000_0000_0000_0000 && b64(pz.min(nz)) == 0x8000_0000_0000_0000, "f64 min zeros");
+    debug.assert(b64(nz.max(pz)) == 0 && b64(pz.max(nz)) == 0, "f64 max zeros");
+    debug.assert(is_qnan64(snan.min(one)) && is_qnan64(one.max(qnan)), "f64 min/max NaN");
+
+    debug.assert(b64(snan.min_num(nz)) == 0x8000_0000_0000_0000, "f64 min_num(SNaN, -0) == -0");
+    debug.assert(b64(one.max_num(neg_snan)) == b64(one), "f64 max_num(1, neg_snan) == 1");
+    debug.assert(is_qnan64(neg_snan.min_num(snan)) && is_qnan64(qnan.max_num(snan)), "f64 min_num/max_num both NaN");
+
+    let a64 = f64b(0x3fb9_9999_9999_999a);
+    let b64_v = f64b(0x4024_0000_0000_0000);
+    let c64 = f64b(0xbff0_0000_0000_0000);
+    debug.assert(b64(a64.fma(b64_v, c64)) == 0x3c90_0000_0000_0000, "f64 fma single rounding");
+    debug.assert(is_qnan64(inf.fma(pz, one)), "f64 fma inf * 0 + 1");
+
+    debug.assert(b64(id64(-3.0).clamp(n1, two)) == b64(n1), "f64 clamp below");
+    debug.assert(b64(id64(3.0).clamp(n1, two)) == b64(two), "f64 clamp above");
+    debug.assert(b64(nz.clamp(pz, one)) == 0, "f64 (-0).clamp(+0, 1) == +0");
+    debug.assert(is_qnan64(snan.clamp(ninf, inf)), "f64 SNaN.clamp == QNaN");
+
+    debug.assert(!sub.is_nan() && sub.is_finite() && nz.is_finite(), "f64 finite");
+    debug.assert(!inf.is_finite() && !ninf.is_finite() && !qnan.is_finite() && !snan.is_finite(), "f64 non-finite");
+    debug.assert(qnan.is_nan() && snan.is_nan() && neg_snan.is_nan(), "f64 is_nan");
+}
+
+fn main() -> i32 {
+    check_f32();
+    check_f64();
+    io.print("scalar f32 methods ok\nscalar f64 methods ok\n");
+    return 0;
+}

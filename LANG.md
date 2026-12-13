@@ -68,7 +68,7 @@ Casts and overflow operators (outside the table: they contain `|`):
 | `pub(crate)`, struct update `..base`, `A = 1` discriminants | `pub`; write every field; undecided (§8) |
 | `b'a'`, `b".."`, `r".."` | the byte value (`97u8`); `"…"` with `\` escapes |
 | `i128`, `u128` (no such types) | multi-word math on `a.mul_wide(b) -> (hi, lo)` (i32/i64/u32/u64), `a.mul_hi(b)` (high half; any fixed-width int) |
-| `a.max(b)`, `x.abs()`, `x.sqrt()` on scalars (E0208; vectors have them) | `if a > b then a else b`; scalar ints have `popcount clz ctz mul_hi mul_wide` |
+| `a.max(b)`, `x.abs()`, `x.sqrt()` on scalar ints / `f16` / `bf16` (E0208; `f32`/`f64` and vectors have them) | `if a > b then a else b`; scalar ints have `popcount clz ctz mul_hi mul_wide`; `f32`/`f64` have §4 float ops |
 
 Notes:
 - `unsafe("..") expr` is for value positions only. At statement start `unsafe` always opens a block: `unsafe("..") { *p = 1; }`, not `unsafe("..") *p = 1;`.
@@ -208,6 +208,7 @@ dispatch fn sum(xs: &[f32]) -> f32 { v4 => sum_v4, avx2 => sum_v3, sve => sum_sv
 **Lowering gates.** Some ops are unavailable (class U) for some features (`fma` on v2 or with `needs(avx2)` alone, scatter below v4; all: `stave lowering`, contracts/simd-ops.md). Using one is E0700, unless inside `emulate { }` (scalar loop, the only opt-in; in the build summary). `strict { }` also rejects multi-instruction and unlisted ops (E0701). Both blocks are lexical (a closure inside counts) and check the fn's `needs` plus the target baseline; `gpu-sm86` is not gated (E0702 only, at 128 bits).
 
 **Float semantics.** IEEE, round-nearest-even, no FTZ, no auto-FMA. NaN results are quiet (sign and payload unspecified, §3). A float cast to its own type is a bit copy (a signaling NaN stays signaling). Lane op = scalar op per lane.
+- Scalar `f32` / `f64` built-in methods (no import; not on `f16` / `bf16` or gated by `emulate` / `strict`): `abs sqrt floor ceil round trunc copysign(s) fma(b, c) min(b) max(b) min_num(b) max_num(b) clamp(lo, hi) is_nan is_finite`, with the same IEEE/NaN semantics as lane ops (`round` ties to even; `min`/`max` propagate NaN with `-0.0 < +0.0`; `min_num`/`max_num` prefer numbers over quiet or signaling NaN; `clamp(lo, hi)` traps `Assert` unless `lo <= hi`, else evaluates as `x.max(lo).min(hi)`; `fma` uses native FMA when `+fma` is active and software FMA otherwise).
 - Float sums follow the logical-lane rule: with L logical lanes (a power of two), element i adds into lane i % L, each lane in index order from `-0.0`, then the L lanes reduce by the `reduce_add` tree; the bits depend only on L and the input, never on the vector width or a thread split along the tree (contracts/simd-ops.md Semantics). Pad a tail with `-0.0`, never `0.0` (inactive lanes of a masked load read `0.0`: select `-0.0` into them). Std `sum` and `dot` (each product rounded, never fused) fix L = 32 (f32) / 16 (f64) on every target, dispatch arm, and the GPU, and go two-level past 4096 elements (blocks, then a block tree). An empty sum is `-0.0`; a NaN result has the same class everywhere (§3).
 
 ## 5. Examples
