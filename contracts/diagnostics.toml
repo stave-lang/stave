@@ -1059,11 +1059,11 @@ fix = { description = "remove the `forget` call and let the view go out of scope
 code = "E0413"
 severity = "error"
 area = "kinds"
-rule = "view or reference in a `const`, `static`, or `static mut` (except `&str` initialized by a string literal or another such const: static strings); case `drop`: a `const` whose type has drop glue (a `Drop` impl anywhere inside, not behind a pointer): a const is a new copy of its value at each use, so a destructor would run at each use; one value with a destructor is a `static`"
+rule = "view or reference in a `const`, `static`, or `static mut` (except static `&str`, embedded `&[u8]`, and aggregates whose only reference/view leaves are those static-data slices); case `drop`: a `const` whose type has drop glue (a `Drop` impl anywhere inside, not behind a pointer): a const is a new copy of its value at each use, so a destructor would run at each use; one value with a destructor is a `static`"
 holes = { name = "name", type = "type" }
 message = "const `{name}` has reference or view type `{type}`"
 labels = [{ at = "primary", text = "borrowed type in a const" }]
-fix = { description = "give `{name}` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only `&str` from a string literal or another such const may be borrowed)" }
+fix = { description = "give `{name}` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)" }
 
 [diag.cases.drop]
 message = "const `{name}` has type `{type}`, which has drop glue"
@@ -1073,7 +1073,7 @@ fix = { description = "make `{name}` a `static` (one value, never dropped), or a
 [diag.cases.static]
 message = "static `{name}` has reference or view type `{type}`"
 labels = [{ at = "primary", text = "borrowed type in a static" }]
-fix = { description = "give `{name}` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)" }
+fix = { description = "give `{name}` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)" }
 
 [[diag]]
 code = "E0414"
@@ -2311,6 +2311,27 @@ choices = { reason = ["not found", "permission denied", "is a directory", "read 
 message = "this source file cannot be read: {reason}"
 labels = [{ at = "primary", text = "unreadable file" }]
 fix = { description = "make the file readable (check that it exists and its permissions), or remove it from `src/`" }
+
+[[diag]]
+code = "E1004"
+severity = "error"
+area = "driver"
+rule = "an `embed_bytes(\"..\")` call cannot embed the file: missing or unreadable file, directory, invalid or escaping path (empty, leading `/`, `\\`, NUL, or `..` past the package root), file over 67,108,864 bytes, or non-literal argument"
+holes = { reason = "text-literal", path = "source", bytes = "int" }
+choices = { reason = ["not found", "permission denied", "is a directory", "read error", "empty path", "absolute path", "contains a backslash", "contains a NUL byte", "escapes package root"] }
+message = "cannot embed `{path}`: {reason}"
+labels = [{ at = "primary", text = "cannot embed this file" }]
+fix = { description = "pass a relative path within the package root (`..` cannot leave it) to an existing readable file" }
+
+[diag.cases.too-large]
+message = "embedded file `{path}` is {bytes} bytes, more than 67,108,864"
+labels = [{ at = "primary", text = "file exceeds 64 MiB limit" }]
+fix = { description = "read `{path}` at run time (`std.io.read_file`), or shrink it to at most 67,108,864 bytes" }
+
+[diag.cases.not-literal]
+message = "`embed_bytes` expects a plain string literal path, found `{path}`"
+labels = [{ at = "primary", text = "not a string literal" }]
+fix = { description = "write a plain string literal path relative to this file, such as `embed_bytes(\"data.bin\")`" }
 
 [[diag]]
 code = "E1101"

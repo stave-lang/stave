@@ -1229,9 +1229,9 @@ impl mb.Builder {
         } else if k == tc_facts.T_VARIANT || k == tc_facts.T_STRUCT {
             self.operands(n, list, count, OM_MAKE, r);
         } else if k == tc_facts.T_BIFN {
-            // a type query evaluates nothing
+            // a type query or `embed_bytes` evaluates to a constant with no runtime value flow
             let s = x.fx.decl.as_slice()[r as usize];
-            if s != NONE && count == 0 && (s == x.q_size || s == x.q_align || s == x.q_drop) {
+            if s != NONE && ((count == 0 && (s == x.q_size || s == x.q_align || s == x.q_drop)) || (count == 1 && s == x.q_embed)) {
                 self.value(mb.V_CONST, 0, 0, 0, NONE);
             } else {
                 self.chain_step(x, m, n, p, u, kid);

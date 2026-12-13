@@ -489,4 +489,22 @@ impl lw.Lower {
         let n = self.op1(ir_text_terminals.IR_T_SLICE_DOT_LEN, us, v);
         return self.op2(ir_text_terminals.IR_T_SLICE_DOT_MAKE, dst, p, n);
     }
+
+    // Whether `ty` is `&[u8]` (shared, default alignment).
+    pub fn is_ref_u8_slice(&self, ty: u32) -> bool {
+        return consteval.is_ref_u8_slice(&self.tab, ty);
+    }
+
+    // Rebuilds an IR `O_STR` constant string `s` into an immutable `&[u8]` fat slice value.
+    pub fn emit_u8_slice_of_str(&mut self, s: u32) -> u64 {
+        let u8t = self.t_int(false, types.W_8);
+        let us = self.t_usize();
+        let ep = self.t_ref(false, u8t);
+        let sl = self.tab.key(types.TK_SLICE, u8t, 0);
+        let dst = self.t_ref(false, sl);
+        let sv = lw.opnd(model.O_STR, s);
+        let p = self.op1(ir_text_terminals.IR_T_SLICE_DOT_PTR, ep, sv);
+        let n = self.op1(ir_text_terminals.IR_T_SLICE_DOT_LEN, us, sv);
+        return self.op2(ir_text_terminals.IR_T_SLICE_DOT_MAKE, dst, p, n);
+    }
 }

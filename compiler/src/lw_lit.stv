@@ -697,7 +697,11 @@ impl lw.Lower {
             }
             if vk == consteval.VK_STR {
                 let s = self.string(x, pool.str_bytes(vid));
-                vals.push(lw.opnd(model.O_STR, s));
+                if self.is_ref_u8_slice(ty) {
+                    vals.push(self.emit_u8_slice_of_str(s));
+                } else {
+                    vals.push(lw.opnd(model.O_STR, s));
+                }
                 continue;
             }
             if vk == consteval.VK_AGG {

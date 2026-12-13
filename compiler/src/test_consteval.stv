@@ -20,6 +20,7 @@ import typeck;
 import ir.types;
 import std.debug;
 import std.idx;
+import std.io;
 import std.mem;
 import std.vec;
 
@@ -577,4 +578,117 @@ test fn repeat_array_over_type_depth_limit_does_not_panic() {
         if d.code.as_slice()[i] == 5 { e0005 = e0005 + 1; }
     }
     debug.assert(e0005 > 0, "E0005 reported for depth-exceeding repeat array const");
+}
+
+fn cleanup_embed_consteval_tmp() {
+    let _ = io.remove_file("/tmp/stave-test-embed-consteval/sub/nested.bin");
+    let _ = io.remove_dir("/tmp/stave-test-embed-consteval/sub");
+    let _ = io.remove_file("/tmp/stave-test-embed-consteval/raw.bin");
+    let _ = io.remove_file("/tmp/stave-test-embed-consteval/empty.bin");
+    let _ = io.remove_dir("/tmp/stave-test-embed-consteval");
+}
+
+test fn embed_bytes_resolution_reads_and_errors() {
+    // 1. Path resolution normalization and rejection rules.
+    let (st_e, _) = consteval.resolve_embed_path(mem.str_bytes("src"), mem.str_bytes(""));
+    debug.assert(st_e == consteval.EM_EMPTY, "empty path rejected");
+    let (st_nul, _) = consteval.resolve_embed_path(mem.str_bytes(""), &[97u8, 0u8, 98u8]);
+    debug.assert(st_nul == consteval.EM_NUL, "NUL byte rejected");
+    let (st_bs, _) = consteval.resolve_embed_path(mem.str_bytes("src"), mem.str_bytes("a\\b"));
+    debug.assert(st_bs == consteval.EM_BACKSLASH, "backslash rejected");
+    let (st_abs, _) = consteval.resolve_embed_path(mem.str_bytes("src"), mem.str_bytes("/etc/passwd"));
+    debug.assert(st_abs == consteval.EM_ABS, "leading slash rejected");
+    let (st_esc0, _) = consteval.resolve_embed_path(mem.str_bytes(""), mem.str_bytes("../outside"));
+    debug.assert(st_esc0 == consteval.EM_ESCAPE, "escape from package root rejected");
+    let (st_esc1, _) = consteval.resolve_embed_path(mem.str_bytes("src"), mem.str_bytes("../../outside"));
+    debug.assert(st_esc1 == consteval.EM_ESCAPE, "deep escape rejected");
+
+    let (st_up, p_up) = consteval.resolve_embed_path(mem.str_bytes("src/nested"), mem.str_bytes("../data/./file.bin"));
+    debug.assert(st_up == consteval.EM_OK && p_up.as_slice().eq(mem.str_bytes("src/data/file.bin")), "in-package .. resolves cleanly");
+    let (st_root, p_root) = consteval.resolve_embed_path(mem.str_bytes("src"), mem.str_bytes("../raw.bin"));
+    debug.assert(st_root == consteval.EM_OK && p_root.as_slice().eq(mem.str_bytes("raw.bin")), ".. reaching package root stays inside package");
+    debug.assert(mem.str_bytes(consteval.embed_reason(consteval.EM_NOT_FOUND)).eq(mem.str_bytes("not found")), "not found reason");
+    debug.assert(mem.str_bytes(consteval.embed_reason(consteval.EM_IS_DIR)).eq(mem.str_bytes("is a directory")), "dir reason");
+    debug.assert(mem.str_bytes(consteval.embed_reason(consteval.EM_ESCAPE)).eq(mem.str_bytes("escapes package root")), "escape reason");
+    debug.assert(mem.str_bytes(consteval.embed_reason(consteval.EM_BACKSLASH)).eq(mem.str_bytes("contains a backslash")), "backslash reason");
+    debug.assert(mem.str_bytes(consteval.embed_reason(consteval.EM_NUL)).eq(mem.str_bytes("contains a NUL byte")), "nul reason");
+
+    // 2. Real binary file reading (all 256 byte values, NULs, invalid UTF-8, empty file, subdirs, caching).
+    cleanup_embed_consteval_tmp();
+    debug.assert(io.create_dir_all("/tmp/stave-test-embed-consteval/sub").is_ok(), "create embed consteval tmp dir");
+    let mut raw = vec.Vec::<u8>.with_capacity(260);
+    for i in 0..256u32 { raw.push(i as% u8); }
+    raw.push(0xff);
+    raw.push(0x00);
+    raw.push(0xfe);
+    raw.push(0x80);
+    debug.assert(io.write_file("/tmp/stave-test-embed-consteval/raw.bin", raw.as_slice()).is_ok(), "write raw.bin");
+    let empty_bytes = vec.Vec::<u8>.new();
+    debug.assert(io.write_file("/tmp/stave-test-embed-consteval/empty.bin", empty_bytes.as_slice()).is_ok(), "write empty.bin");
+    debug.assert(io.write_file("/tmp/stave-test-embed-consteval/sub/nested.bin", &[0xdeu8, 0xadu8, 0xbeu8, 0xefu8]).is_ok(), "write nested.bin");
+
+    let mut k = test_kit.kit();
+    let pm = k.package_at("main", mem.str_bytes("/tmp/stave-test-embed-consteval"), false, true, false);
+    k.file(pm, "main", "import sub.mod;\npub enum Option<T: view> { None, Some(T) }\nview struct Entry { pub tag: &str, pub data: &[u8], pub code: u32 }\nview enum Tok { Empty, Str(&str), Bytes(&[u8]) }\nconst RAW: &[u8] = embed_bytes(\"raw.bin\");\nconst ALIAS: &[u8] = RAW;\nconst NAMES: [&str; 2] = [\"alpha\", \"beta\"];\nconst TABLE: [(&str, u32); 2] = [(\"a\", 1), (\"b\", 2)];\nconst FONTS: [&[u8]; 2] = [RAW, embed_bytes(\"empty.bin\")];\nconst OPT_S: Option<&str> = Option.Some(\"hi\");\nconst OPT_B: Option<&[u8]> = Option.Some(embed_bytes(\"raw.bin\"));\nconst ENT: Entry = Entry.{ tag: \"e\", data: ALIAS, code: 7 };\nconst TOK_B: Tok = Tok.Bytes(embed_bytes(\"raw.bin\"));\nconst REP_B: [&[u8]; 3] = [embed_bytes(\"raw.bin\"); 3];\nconst IF_B: &[u8] = if true then embed_bytes(\"raw.bin\") else embed_bytes(\"empty.bin\");\nstatic S_RAW: &[u8] = ALIAS;\nstatic S_EMPTY: &[u8] = embed_bytes(\"empty.bin\");\nstatic S_NAMES: [&str; 2] = NAMES;\nstatic S_FONTS: [&[u8]; 2] = FONTS;\nfn main() -> i32 { return 0; }\n");
+    k.file(pm, "sub/mod", "pub const UP: &[u8] = embed_bytes(\"../raw.bin\");\npub const HERE: &[u8] = embed_bytes(\"nested.bin\");\n");
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    debug.assert(d.len() == 0, "valid embed_bytes consts and statics report zero diagnostics");
+
+    let m_main = o.module("main");
+    let m_sub = o.module("sub.mod");
+    let d_raw = o.item(m_main, "RAW") as usize;
+    let d_alias = o.item(m_main, "ALIAS") as usize;
+    let d_fonts = o.item(m_main, "FONTS") as usize;
+    let d_optb = o.item(m_main, "OPT_B") as usize;
+    let d_ent = o.item(m_main, "ENT") as usize;
+    let d_tokb = o.item(m_main, "TOK_B") as usize;
+    let d_repb = o.item(m_main, "REP_B") as usize;
+    let d_ifb = o.item(m_main, "IF_B") as usize;
+    let d_sraw = o.item(m_main, "S_RAW") as usize;
+    let d_sempty = o.item(m_main, "S_EMPTY") as usize;
+    let d_sfonts = o.item(m_main, "S_FONTS") as usize;
+    let d_up = o.item(m_sub, "UP") as usize;
+    let d_here = o.item(m_sub, "HERE") as usize;
+    let pool = &sg.cx.consts;
+    debug.assert(pool.state.as_slice()[d_raw] == consteval.CV_OK && pool.state.as_slice()[d_alias] == consteval.CV_OK && pool.state.as_slice()[d_fonts] == consteval.CV_OK && pool.state.as_slice()[d_optb] == consteval.CV_OK && pool.state.as_slice()[d_ent] == consteval.CV_OK && pool.state.as_slice()[d_tokb] == consteval.CV_OK && pool.state.as_slice()[d_repb] == consteval.CV_OK && pool.state.as_slice()[d_ifb] == consteval.CV_OK && pool.state.as_slice()[d_sraw] == consteval.CV_OK && pool.state.as_slice()[d_sempty] == consteval.CV_OK && pool.state.as_slice()[d_sfonts] == consteval.CV_OK && pool.state.as_slice()[d_up] == consteval.CV_OK && pool.state.as_slice()[d_here] == consteval.CV_OK, "all embed consts, statics, and aggregates evaluate cleanly");
+    let v_raw = pool.val.as_slice()[d_raw];
+    let v_up = pool.val.as_slice()[d_up];
+    let v_emp = pool.val.as_slice()[d_sempty];
+    let v_here = pool.val.as_slice()[d_here];
+    let v_fonts = pool.val.as_slice()[d_fonts];
+    let v_ifb = pool.val.as_slice()[d_ifb];
+    let v_repb = pool.val.as_slice()[d_repb];
+    debug.assert(pool.kind_of(v_raw) == consteval.VK_STR && pool.str_bytes(v_raw).eq(raw.as_slice()), "RAW keeps all 260 raw bytes intact");
+    debug.assert(pool.kind_of(v_fonts) == consteval.VK_AGG && pool.agg_kids(v_fonts).len() == 2 && pool.str_bytes(pool.agg_kids(v_fonts)[0]).eq(raw.as_slice()) && pool.str_bytes(pool.agg_kids(v_fonts)[1]).len() == 0, "FONTS keeps embedded slices");
+    debug.assert(pool.kind_of(v_ifb) == consteval.VK_STR && pool.str_bytes(v_ifb).eq(raw.as_slice()), "if-then-else evaluates embed_bytes");
+    debug.assert(pool.kind_of(v_repb) == consteval.VK_REP && pool.rep_parts(v_repb).1 == 3 && pool.str_bytes(pool.rep_parts(v_repb).0).eq(raw.as_slice()), "repeat array evaluates embed_bytes");
+    debug.assert(pool.str_bytes(v_up).eq(raw.as_slice()) && sg.cx.emb.data.rows() == 3, "raw.bin and ../raw.bin share cached entry (3 distinct files)");
+    debug.assert(pool.kind_of(v_emp) == consteval.VK_STR && pool.str_bytes(v_emp).len() == 0, "empty file produces 0-byte value");
+    debug.assert(pool.str_bytes(v_here).eq(&[0xdeu8, 0xadu8, 0xbeu8, 0xefu8]), "subdir relative embed reads nested.bin");
+
+    // 3. Error cases in const contexts emit E1004 (typeck promotes deferred const embed errors).
+    let mut kb = test_kit.kit();
+    let pmb = kb.package_at("main", mem.str_bytes("/tmp/stave-test-embed-consteval"), false, true, false);
+    let psb = kb.package("std", true, false, false);
+    kb.dep(pmb, "std", psb);
+    kb.file(pmb, "main", "const MISS: &[u8] = embed_bytes(\"nope.bin\");\nconst DIR: &[u8] = embed_bytes(\"sub\");\nconst ABS: &[u8] = embed_bytes(\"/etc/hosts\");\nconst ESC: &[u8] = embed_bytes(\"../nope.bin\");\nconst BS: &[u8] = embed_bytes(\"a\\\\\\\\b\");\nconst NUL: &[u8] = embed_bytes(\"a\\\\0b\");\nconst EMP: &[u8] = embed_bytes(\"\");\nfn main() -> i32 { return 0; }\n");
+    kb.file(psb, "core", "pub enum Option<T: view> { None, Some(T) }\npub trait Copy {}\n");
+    let ob = kb.run();
+    let mut sgb = sigs.build(&ob.fl, &ob.md, &ob.ds, &ob.nm, &ob.set, &ob.toks, &ob.cut, &ob.tree, &ob.res);
+    let mut db = diag.Diags.new();
+    diag_sigs.sigs_diags(&mut db, &sgb, &ob.ds, &ob.nm, &ob.lx, &ob.set, &ob.toks, &ob.cut);
+    let (_, order_b) = dump.sigs_order(&sgb, &ob.ds);
+    let _ = kinds.build(&mut sgb, &ob.ds, &ob.fl, &ob.md, &ob.nm, order_b.as_slice());
+    let tcb = typeck.build(&mut sgb, &ob.ds, &ob.fl, &ob.md, &ob.nm, &ob.set, &ob.toks, &ob.cut, &ob.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut db, &tcb, &sgb, &ob.ds, &ob.md, &ob.nm, &ob.lx, &ob.set, &ob.toks, &ob.tree);
+    diag_sigs.eval_diags_in(&mut db, &sgb, &ob.ds, &ob.md, &ob.nm, &ob.lx, &ob.set, &ob.toks, &ob.cut);
+    debug.assert(!db.bad.get() && db.len() == 7, "all 7 invalid const embed_bytes paths report one diagnostic each");
+    for i in 0..db.len() {
+        debug.assert(db.code.as_slice()[i] == 1004, "each const embed error is E1004");
+    }
+    cleanup_embed_consteval_tmp();
 }

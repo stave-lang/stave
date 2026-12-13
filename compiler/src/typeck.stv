@@ -922,7 +922,7 @@ impl tc_rows.Typeck {
                 self.chain_start(sg, ds, nm, set, t, cut, tree, r);
             } else {
                 let prev = self.base + tree.kids.row(r)[k - 1] as usize;
-                self.chain_apply(sg, ds, tree, r, prev);
+                self.chain_apply(sg, ds, set, t, cut, tree, r, prev);
             }
             return self.chain_steps(sg, ds, nm, set, t, cut, tree, r, c as% u32);
         }
@@ -1494,7 +1494,7 @@ impl tc_rows.Typeck {
                 self.chain_start(sg, ds, nm, set, t, cut, tree, r);
             } else {
                 let last = self.base + ks[ks.len() - 1] as usize;
-                self.chain_apply(sg, ds, tree, r, last);
+                self.chain_apply(sg, ds, set, t, cut, tree, r, last);
             }
             let _ = self.chain_steps(sg, ds, nm, set, t, cut, tree, r, NONE);
             return self.chain_final(sg, ds, tree, r);
@@ -1589,7 +1589,7 @@ impl tc_rows.Typeck {
                 self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
                 return ERR;
             }
-            if named && s != self.old_s && ds.builtin_fn(s, self.module == self.soa_mod) && !sg.cx.uses.unresolved(self.it, n) && (ks.len() == 0 || !self.bt.is_fence(s)) {
+            if named && s != self.old_s && ds.builtin_fn(s, self.module == self.soa_mod) && !sg.cx.uses.unresolved(self.it, n) && (ks.len() == 0 || !self.bt.is_plain_fn(s)) {
                 // a built-in fn is called, never a value (E0201)
                 self.report(201, tc_rows.C_NOT_VALUE, r as% u32, NONE, NONE, NONE);
                 return ERR;
@@ -2778,7 +2778,7 @@ impl tc_rows.Typeck {
             let ty = sg.cx.ty.as_slice()[d];
             let no_drop = dk == decls.DK_STATIC || (d < sg.const_drop.len() && sg.const_drop.as_slice()[d] == sigs.DROP_NONE);
             let quiet = self.init_quiet.as_slice()[d] && fl & tc_facts.B_UNKNOWN == 0 && ty != ERR && no_drop;
-            if df.code == consteval.EV_DATA_SIZE || (quiet && (df.code == consteval.EV_LOSSY || df.code == consteval.EV_SHIFT || df.code == consteval.EV_FORM)) {
+            if df.code == consteval.EV_DATA_SIZE || (quiet && (df.code == consteval.EV_LOSSY || df.code == consteval.EV_SHIFT || df.code == consteval.EV_FORM || df.code == consteval.EV_EMBED)) {
                 sg.cx.rep.add_wide(df.code, df.it, df.lo, df.hi, df.ty, df.x, df.y);
             }
             self.fx.body.as_mut_slice()[d] = fl | tc_facts.B_ERROR | tc_facts.B_RULE_ERR;

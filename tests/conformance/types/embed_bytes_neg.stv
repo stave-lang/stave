@@ -1,0 +1,48 @@
+//~ CHECK-ONLY
+// Negative cases for `embed_bytes` and non-static reference/view globals.
+const PATH_CONST: &str = "a.bin";
+const VAL: u8 = 1;
+static S_VAL: u8 = 2;
+view struct BadView { p: &u8, s: &str }
+fn one_fn() -> u32 { return 1; }
+fn mk_str() -> &str { return "x"; }
+
+const BAD_SLICE: &[u8] = &[1u8]; //~ ERROR E0413
+static BAD_STATIC: &[u8] = &[1u8]; //~ ERROR E0413
+const BAD_ARR_BORROW: [&u8; 1] = [&VAL]; //~ ERROR E0413
+static BAD_STAT_BORROW: [&u8; 1] = [&S_VAL]; //~ ERROR E0413
+const BAD_SLICE_ARR: [&[u8]; 1] = [&[1u8]]; //~ ERROR E0413
+const BAD_PAIR: (&str, &u8) = ("a", &VAL); //~ ERROR E0413
+const BAD_OPT: Option<&u8> = Option.Some(&VAL); //~ ERROR E0413
+const BAD_VIEW: BadView = BadView.{ p: &VAL, s: "a" }; //~ ERROR E0413
+const BAD_FN_ARR: [fn() -> u32; 1] = [one_fn]; //~ ERROR E0413
+const BAD_CALL_ARR: [&str; 1] = [mk_str()]; //~ ERROR E0413
+const BAD_IF_SLICE: &[u8] = if true then embed_bytes("embed_bytes_neg.stv") else &[1u8]; //~ ERROR E0413
+static mut BAD_SMUT_ARR: [&str; 1] = ["a"]; //~ ERROR E0413
+//~^ ERROR E0809
+
+const MISS_CONST: &[u8] = embed_bytes("missing_embed_target.bin"); //~ ERROR E1004
+const ESC_CONST: &[u8] = embed_bytes("../outside.bin"); //~ ERROR E1004
+const ABS_CONST: &[u8] = embed_bytes("/etc/hosts"); //~ ERROR E1004
+const BS_CONST: &[u8] = embed_bytes("a\\b.bin"); //~ ERROR E1004
+const NUL_CONST: &[u8] = embed_bytes("a\0b.bin"); //~ ERROR E1004
+const EMPTY_CONST: &[u8] = embed_bytes(""); //~ ERROR E1004
+
+fn checks() {
+    let a = embed_bytes(); //~ ERROR E0201
+    let b = embed_bytes("embed_bytes_neg.stv", "embed_bytes_neg.stv"); //~ ERROR E0201
+    let c = embed_bytes::<u8>("embed_bytes_neg.stv"); //~ ERROR E0201
+    let d = embed_bytes(1u32); //~ ERROR E0201
+    let f = embed_bytes; //~ ERROR E0201
+    let p = "a.bin";
+    let g = embed_bytes(p); //~ ERROR E1004
+    let h = embed_bytes(PATH_CONST); //~ ERROR E1004
+    let j = embed_bytes(f"a.bin"); //~ ERROR E1004
+    let k = embed_bytes(("a.bin")); //~ ERROR E1004
+    let m = embed_bytes("../outside.bin"); //~ ERROR E1004
+    let n = embed_bytes("missing_embed_target.bin"); //~ ERROR E1004
+}
+
+fn main() -> i32 {
+    return 0;
+}

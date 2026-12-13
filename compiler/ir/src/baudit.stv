@@ -476,6 +476,7 @@ fn rebuild_type_ok(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses, m_i
     let raw_upgrade = dst.is_mut && !src.is_mut;
     if raw_upgrade && !(src.raw && dst.raw) { return false; }
     if src.is_str && dst.is_str { return true; }
+    if src.is_str && !dst.is_mut && !dst.has_al && vtypes.is_key(m, dst.elem, types.TK_INT, 0, types.W_8) { return true; }
     if src.is_str || dst.is_str { return false; }
     if src.elem != dst.elem { return false; }
     if raw_upgrade {

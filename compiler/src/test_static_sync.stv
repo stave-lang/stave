@@ -60,9 +60,10 @@ test fn a_static_not_sync() {
 }
 
 test fn sync_and_view_statics() {
-    let (d, tc, o) = run("import std.cell;\nstruct Shared { pub c: cell.UnsafeCell<u32> }\nunsafe(\"never written\") impl Sync for Shared {}\nstruct P { pub x: u32 }\nstatic A: Shared = Shared.{ c: cell.UnsafeCell::<u32>.{ v: 0 } };\nstatic B: P = P.{ x: 1 };\nstatic C: &str = \"c\";\nfn main() {}\n");
-    debug.assert(d.len() == 0, "an impl of Sync, a structural Sync type, and a view are accepted");
-    debug.assert(!has_error(&tc, &o, "A") && !has_error(&tc, &o, "B") && !has_error(&tc, &o, "C"), "no static has an error");
+    let (d, tc, o) = run("import std.cell;\nstruct Shared { pub c: cell.UnsafeCell<u32> }\nunsafe(\"never written\") impl Sync for Shared {}\nstruct P { pub x: u32 }\nview struct GoodView { pub s: &str, pub n: u32 }\nview struct BadSync { pub s: &str, pub c: cell.UnsafeCell<u32> }\nstatic A: Shared = Shared.{ c: cell.UnsafeCell::<u32>.{ v: 0 } };\nstatic B: P = P.{ x: 1 };\nstatic C: &str = \"c\";\nstatic V_OK: GoodView = GoodView.{ s: \"ok\", n: 1 };\nstatic T_OK: [(&str, u32); 2] = [(\"a\", 1), (\"b\", 2)];\nstatic V_BAD: BadSync = BadSync.{ s: \"no\", c: cell.UnsafeCell::<u32>.{ v: 0 } };\nfn main() {}\n");
+    debug.assert(d.len() == 1 && d.code.as_slice()[0] == 417, "static Sync accepts static view aggregates and rejects view struct holding UnsafeCell with E0417");
+    debug.assert(d.arg_value(0).eq(mem.str_bytes("BadSync")), "E0417 names BadSync");
+    debug.assert(!has_error(&tc, &o, "A") && !has_error(&tc, &o, "B") && !has_error(&tc, &o, "C") && !has_error(&tc, &o, "V_OK") && !has_error(&tc, &o, "T_OK") && has_error(&tc, &o, "V_BAD"), "only V_BAD has an error");
 }
 
 test fn a_static_mut_is_e0809_only() {

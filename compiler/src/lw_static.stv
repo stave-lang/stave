@@ -230,7 +230,7 @@ impl lw.Lower {
                 }
                 continue;
             }
-            if tag == types.TK_REF && self.tab.tag_of(self.tab.b_of(u)) == types.TK_STR && vk == consteval.VK_STR {
+            if vk == consteval.VK_STR && tag == types.TK_REF && self.tab.a_of(u) == 0 && (self.tab.tag_of(self.tab.b_of(u)) == types.TK_STR || consteval.is_ref_u8_slice(&self.tab, u)) {
                 let sbytes = pool.str_bytes(vid);
                 let sid = find_or_add_str(m, sbytes);
                 r_off.push(off as% u32);

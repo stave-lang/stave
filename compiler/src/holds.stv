@@ -1546,7 +1546,7 @@ fn ensure(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls,
             // an initializer is evaluated only under a valid type that is no view; the
             // evaluation stops at its first error
             let ty = sg.cx.ty.as_slice()[xu];
-            let is_view = ty != ERR && sigs.is_view_in(&sg.cx, ds, ty, consteval.no_scope()) && !is_ref_str(&sg.cx.tab, ty);
+            let is_view = ty != ERR && xu < sg.bad_view.len() && sg.bad_view.as_slice()[xu];
             if ty != ERR && !is_view {
                 let ks = tree.kids.row(gu);
                 for j in 0..ks.len() {
@@ -1564,10 +1564,6 @@ fn ensure(e: &mut Ens, d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls,
     }
     e.push(A_END, x, 0, 0);
     e.reverse_from(start);
-}
-
-fn is_ref_str(tab: &types.Table, ty: u32) -> bool {
-    return tab.tag_of(ty) == types.TK_REF && tab.tag_of(tab.b_of(ty)) == types.TK_STR;
 }
 
 // GEN x, as stage0 lowers generics once per decl: a method's parent's generics and self type
@@ -1921,7 +1917,7 @@ fn new_ens(sg: &sigs.Sigs, ds: &decls.Decls, typing: &[u64]) -> Ens {
     let mut at = vec.Vec::<u64>.new();
     for r in 0..sg.cx.rep.len() {
         let c = sg.cx.rep.code.as_slice()[r];
-        if c == consteval.EV_RANGE || c == consteval.EV_FLOAT || c == consteval.EV_NO_OP || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX || c == consteval.EV_DATA_SIZE || c == consteval.EV_NO_LAYOUT || consteval.is_vec_spelling(c) { continue; }
+        if c == consteval.EV_RANGE || c == consteval.EV_FLOAT || c == consteval.EV_NO_OP || c == consteval.EV_INDEX || c == consteval.EV_ALIGN_POWER || c == consteval.EV_ALIGN_MAX || c == consteval.EV_DATA_SIZE || c == consteval.EV_NO_LAYOUT || c == consteval.EV_EMBED || consteval.is_vec_spelling(c) { continue; }
         at.push(search.pair(sg.cx.rep.item.as_slice()[r], sg.cx.rep.lo.as_slice()[r]));
     }
     at.extend_from_slice(typing);

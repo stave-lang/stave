@@ -612,9 +612,9 @@ impl mb.Builder {
                     ph = PH_LIT;
                 } else if rk == tc_facts.T_BIFN {
                     let s = x.fx.decl.as_slice()[row as usize];
-                    if s != NONE && count == 0 && (s == x.q_size || s == x.q_align || s == x.q_drop) {
-                        // a type query evaluates nothing; a later step takes its value in a
-                        // temporary of the query's type, which the chain up to the call names
+                    if s != NONE && ((count == 0 && (s == x.q_size || s == x.q_align || s == x.q_drop)) || (count == 1 && s == x.q_embed)) {
+                        // a type query or `embed_bytes` evaluates nothing; a later step takes its
+                        // value in a temporary of the query's type, which the chain up to the call names
                         if close == pend {
                             self.value(mb.V_CONST, 0, 0, 0, NONE);
                         } else {

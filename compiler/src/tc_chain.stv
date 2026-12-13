@@ -47,6 +47,7 @@ const ERR: u32 = types.ERR;
 const UNK: u32 = tc_rows.UNK;
 
 const K_RANGE: u8 = node_kinds.KIND_RANGE_EXPR;
+const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_GENERIC_PARAM: u8 = node_kinds.KIND_GENERIC_PARAM;
 const K_ARGS: u8 = node_kinds.KIND_ARGS;
 const K_STRUCT_LIT: u8 = node_kinds.KIND_STRUCT_LIT;
@@ -277,10 +278,10 @@ impl tc_rows.Typeck {
     fn builtin_fn_state(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, s: u32, ga: u32, q: u32) {
         let mut ty = NONE;
         let mut ga = ga;
-        if ga != NONE && self.bt.is_fence(s) {
-            // `fence_stream` has no generic params: E0201 case `type-args` at its turbofish,
-            // whose arguments are not lowered (stage0 checks their count first); the call is then
-            // checked as if none were written
+        if ga != NONE && self.bt.is_plain_fn(s) {
+            // `fence_stream` and `embed_bytes` have no generic params: E0201 case `type-args` at
+            // their turbofish, whose arguments are not lowered (stage0 checks their count first);
+            // the call is then checked as if none were written
             let lo = tree.tok.as_slice()[ga as usize];
             let hi = tree.tok_end.as_slice()[ga as usize] - 1;
             self.report_span(201, tc_rows.C_TYPE_ARGS, lo, hi, NONE, 0, tree.kids.row(ga as usize).len() as% u32, NONE);
@@ -1372,7 +1373,7 @@ impl tc_rows.Typeck {
     }
 
     // The step waiting for child c (finished) of chain r.
-    pub fn chain_apply(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, r: usize, c: usize) {
+    pub fn chain_apply(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, r: usize, c: usize) {
         let p = self.pend.as_slice()[r];
         self.pend.as_mut_slice()[r] = P_NONE;
         if p == P_CALL {
@@ -1399,8 +1400,9 @@ impl tc_rows.Typeck {
             let inst = self.pos.as_slice()[c];
             let b = self.blo.as_slice()[c];
             let ch = self.hint.as_slice()[c];
-            let v = if b == NONE || callee == NONE then self.call_value(sg, ds, tree, callee, inst, c as% u32, NONE, r as% u32) else self.gen_call(sg, ds, tree, callee, b, c as% u32, ch, inst, r as% u32, NONE);
             let x = self.fx.call.as_slice()[c];
+            let is_eb = callee == FN_VALUE && x != NONE && self.fx.kind.as_slice()[x as usize] == tc_facts.T_BIFN && self.bt.is_embed(self.fx.decl.as_slice()[x as usize]);
+            let v = if is_eb then self.check_embed_call(sg, set, t, cut, tree, inst, c as% u32, r as% u32) else if b == NONE || callee == NONE then self.call_value(sg, ds, tree, callee, inst, c as% u32, NONE, r as% u32) else self.gen_call(sg, ds, tree, callee, b, c as% u32, ch, inst, r as% u32, NONE);
             self.call_done(sg, ds, r, x, v, self.pos.as_slice()[r] - 1);
             if !self.arity_bad { self.note_call(x, if self.ca_drop_args.as_slice()[c] then NONE else c as% u32); }
             self.set_chain(r, S_VAL, v);
@@ -1849,6 +1851,39 @@ impl tc_rows.Typeck {
         let x = self.fact(tree.tok.as_slice()[r], tc_facts.T_DISPLAY, m, 0, 0, 0, NONE, inner);
         self.fx.set_val(x, ty);
         return h;
+    }
+
+    // Checks `embed_bytes(arg)`: one plain string literal path within the package root of a
+    // readable file at most `MAX_DATA_BYTES` bytes.
+    fn check_embed_call(&mut self, sg: &mut sigs.Sigs, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, inst: u32, args: u32, at: u32) -> u32 {
+        self.arity_bad = false;
+        let np = sg.cx.tab.a_of(inst) as usize;
+        let n = tree.kids.row(args as usize).len();
+        if n != np { return self.arity(sg, tree, args, NONE, at, np, n, NONE); }
+        let ret = sg.cx.tab.x(inst)[np];
+        let a = self.base + tree.kids.row(args as usize)[0] as usize;
+        let tok0 = tree.tok.as_slice()[a];
+        if kind(tree, a) == K_PRIMARY && tk(t, tok0) == terminals.T_FMT_LIT {
+            let hi = tree.tok_end.as_slice()[a] - 1;
+            self.report_span(1004, tc_rows.C_EMBED_NOT_LIT, tok0, hi, a as% u32, 0, 0, consteval.EM_NOT_LIT as u32);
+            return ret;
+        }
+        let dg0 = self.dg.len();
+        let p = sg.cx.tab.x(inst)[0];
+        self.coerce_arg(&sg.cx.tab, a, p, NONE, NONE);
+        let aty = self.resolve_e_at(a);
+        if self.dg.len() > dg0 || aty == ERR || aty == UNK { return ret; }
+        let hi = tree.tok_end.as_slice()[a] - 1;
+        if !(kind(tree, a) == K_PRIMARY && tk(t, tok0) == terminals.T_STR_LIT && hi == tok0) {
+            self.report_span(1004, tc_rows.C_EMBED_NOT_LIT, tok0, hi, a as% u32, 0, 0, consteval.EM_NOT_LIT as u32);
+            return ret;
+        }
+        let (st, _, sz) = consteval.embed_eval(&mut sg.cx, set, tree, t, cut, self.it, a);
+        if st != consteval.EM_OK && st != consteval.EM_NOT_LIT {
+            let case = if st == consteval.EM_TOO_LARGE then tc_rows.C_EMBED_TOO_LARGE else 0u8;
+            self.report_span(1004, case, tok0, hi, a as% u32, (sz >> 32) as% u32, sz as% u32, st as u32);
+        }
+        return ret;
     }
 
     // A call of `callee` (a fn or method without generics of its own; NONE: a callee not checked

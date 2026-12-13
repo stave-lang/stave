@@ -1,0 +1,161 @@
+import std.debug;
+import std.io;
+import std.mem;
+import sub.assets;
+
+fn str_eq(a: &str, b: &str) -> bool {
+    return mem.str_bytes(a).eq(mem.str_bytes(b));
+}
+
+view struct Named { pub name: &str, pub code: u32 }
+view enum Tok { Empty, Text(&str), Bytes(&[u8]) }
+
+const ALL: &[u8] = embed_bytes("../all256.bin");
+const ALL_ALIAS: &[u8] = ALL;
+static S_ALL: &[u8] = ALL_ALIAS;
+static S_ALIAS: &[u8] = assets.ALIAS_UP;
+static S_BAD_UTF8: &[u8] = embed_bytes("../invalid_utf8.bin");
+static S_EMPTY: &[u8] = embed_bytes("../empty.bin");
+
+const NAMES: [&str; 3] = ["zero", "one", "two"];
+static S_NAMES: [&str; 3] = NAMES;
+const TABLE: [(&str, u32); 2] = [("alpha", 10), ("beta", 20)];
+static S_TABLE: [(&str, u32); 2] = TABLE;
+const FONTS: [&[u8]; 2] = [ALL, embed_bytes("../invalid_utf8.bin")];
+static S_FONTS: [&[u8]; 2] = FONTS;
+const PAIR: (&str, u32) = ("pair", 42);
+const OPT_S: Option<&str> = Option.Some("hello");
+const OPT_B: Option<&[u8]> = Option.Some(embed_bytes("../invalid_utf8.bin"));
+static S_OPT_NONE: Option<&str> = Option.None;
+const NAMED: Named = Named.{ name: "entry", code: 7 };
+const TOK: Tok = Tok.Bytes(ALL);
+const REPS: [&[u8]; 2] = [embed_bytes("../invalid_utf8.bin"); 2];
+const PICK_COND: &str = if true then "yes" else "no";
+static S_PICK_COND: &[u8] = if false then embed_bytes("../empty.bin") else ALL;
+
+fn table_name(i: usize) -> &str {
+    return NAMES[i];
+}
+
+fn pair_label() -> &str {
+    return TABLE[1].0;
+}
+
+fn font_at(i: usize) -> &[u8] {
+    return FONTS[i];
+}
+
+fn named_text() -> &str {
+    return NAMED.name;
+}
+
+fn no_from(x: &mut u32) -> &[u8] {
+    *x = *x + 1;
+    return embed_bytes("../invalid_utf8.bin");
+}
+
+fn pick_from(x: &[u8], use_static: bool) -> &[u8] from x {
+    if use_static { return S_ALL; }
+    return x;
+}
+
+fn direct_empty() -> &[u8] {
+    return embed_bytes("../empty.bin");
+}
+
+fn check_all_256(b: &[u8]) -> usize {
+    debug.assert(b.len() == 256, "all256 length");
+    let mut sum: usize = 0;
+    for i in 0..b.len() {
+        debug.assert(b[i] == (i as% u8), "byte mismatch");
+        sum = sum + (b[i] as usize);
+    }
+    return sum;
+}
+
+fn main() -> i32 {
+    let direct = embed_bytes("../all256.bin");
+    let sum_const = check_all_256(ALL);
+    let sum_direct = check_all_256(direct);
+    let sum_static = check_all_256(S_ALL);
+    let sum_alias = check_all_256(S_ALIAS);
+    let sum_sub = check_all_256(assets.UP);
+    debug.assert(sum_const == 32640 && sum_direct == 32640 && sum_static == 32640 && sum_alias == 32640 && sum_sub == 32640, "checksums");
+
+    let e0 = direct_empty();
+    debug.assert(S_EMPTY.len() == 0 && e0.len() == 0, "empty embed len");
+
+    debug.assert(S_BAD_UTF8.len() == 6, "invalid utf8 len");
+    let mut bad_sum: usize = 0;
+    for i in 0..S_BAD_UTF8.len() {
+        bad_sum = bad_sum + (S_BAD_UTF8[i] as usize);
+    }
+    let mut mut_cnt: u32 = 0;
+    let nf = no_from(&mut mut_cnt);
+    debug.assert(nf.len() == 6 && nf[0] == 0xff && nf[2] == 0x00 && nf[4] == 0xc3 && nf[5] == 0x28, "invalid utf8 bytes");
+
+    let mut deep_sum: usize = 0;
+    for i in 0..assets.DEEP.len() {
+        deep_sum = deep_sum + (assets.DEEP[i] as usize);
+    }
+
+    let local: [u8; 2] = [10u8, 20u8];
+    let p_stat = pick_from(&local, true);
+    let p_loc = pick_from(&local, false);
+    debug.assert(p_stat.len() == 256 && p_loc.len() == 2 && p_loc[1] == 20u8, "from clause satisfied");
+
+    debug.assert(str_eq(table_name(0), "zero") && str_eq(S_NAMES[2], "two"), "const and static [&str; 3]");
+    debug.assert(str_eq(pair_label(), "beta") && str_eq(S_TABLE[0].0, "alpha") && S_TABLE[0].1 == 10, "const and static tuple table");
+    debug.assert(check_all_256(font_at(0)) == 32640 && S_FONTS[1][0] == 0xff && S_FONTS[1][5] == 0x28, "const and static [&[u8]; 2]");
+    debug.assert(str_eq(PAIR.0, "pair") && PAIR.1 == 42, "const tuple pair");
+    debug.assert(str_eq(named_text(), "entry") && NAMED.code == 7, "const view struct");
+    debug.assert(REPS[0].len() == 6 && REPS[1][4] == 0xc3, "const repeat array of embed_bytes");
+    debug.assert(str_eq(PICK_COND, "yes") && S_PICK_COND.len() == 256, "const and static conditional view");
+
+    let mut opt_s_len: usize = 0;
+    match OPT_S {
+        Option.Some(s) => {
+            debug.assert(str_eq(s, "hello"), "Option<&str>");
+            opt_s_len = s.len();
+        }
+        Option.None => { debug.assert(false, "expected Some(&str)"); }
+    }
+    let mut opt_b_len: usize = 0;
+    match OPT_B {
+        Option.Some(b) => {
+            debug.assert(b.len() == 6 && b[0] == 0xff, "Option<&[u8]>");
+            opt_b_len = b.len();
+        }
+        Option.None => { debug.assert(false, "expected Some(&[u8])"); }
+    }
+    let mut none_ok = false;
+    match S_OPT_NONE {
+        Option.Some(_) => {}
+        Option.None => { none_ok = true; }
+    }
+    debug.assert(none_ok, "static Option<&str>.None");
+
+    let mut tok_len: usize = 0;
+    match TOK {
+        Tok.Bytes(b) => { tok_len = b.len(); }
+        Tok.Text(_) => {}
+        Tok.Empty => {}
+    }
+    debug.assert(tok_len == 256, "const view enum Tok.Bytes");
+
+    let n_all = ALL.len();
+    let n_empty = S_EMPTY.len();
+    let n_e0 = e0.len();
+    let agg_chk = table_name(1).len() + S_NAMES[2].len() + TABLE[0].0.len() + (TABLE[1].1 as usize) + font_at(0).len() + S_FONTS[1].len() + (PAIR.1 as usize) + opt_s_len + opt_b_len + named_text().len() + tok_len + REPS[1].len() + PICK_COND.len() + S_PICK_COND.len();
+    io.print(f"ok {n_all} {sum_const} {n_empty} {n_e0} {bad_sum} {deep_sum} {mut_cnt} {agg_chk}\n");
+    return 0;
+}
+
+test fn embed_bytes_runtime_checks() {
+    debug.assert(check_all_256(ALL) == 32640, "const all256");
+    debug.assert(check_all_256(S_ALL) == 32640, "static all256");
+    debug.assert(check_all_256(embed_bytes("../all256.bin")) == 32640, "direct all256");
+    debug.assert(S_EMPTY.len() == 0 && direct_empty().len() == 0, "empty");
+    debug.assert(assets.DEEP.len() == 4 && assets.DEEP[0] == 0xde && assets.DEEP[3] == 0xef, "subdir binary");
+    debug.assert(str_eq(table_name(2), "two") && str_eq(pair_label(), "beta") && font_at(1)[0] == 0xff && str_eq(named_text(), "entry"), "static view aggregates");
+}

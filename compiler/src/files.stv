@@ -63,10 +63,12 @@ pub struct FileList {
     pub pkg_name: vec.Vec<string.String>,
     // per file: its package rank
     pub file_pkg: vec.Vec<u32>,
-    // per package rank: built in, the root package, the root module is `lib` (else `main`)
+    // per package rank: built in, the root package, the root module is `lib` (else `main`),
+    // and raw package root directory bytes
     pub pkg_builtin: vec.Vec<bool>,
     pub pkg_root: vec.Vec<bool>,
     pub pkg_lib: vec.Vec<bool>,
+    pub pkg_dir_raw: ragged.Ragged<u8>,
     // package p binds `dep_name[k]` to package `dep_pkg[k]` for k in dep_off[p]..dep_off[p + 1]
     pub dep_off: vec.Vec<u32>,
     pub dep_name: vec.Vec<string.String>,
@@ -98,6 +100,7 @@ impl FileList {
             pkg_builtin: vec.Vec::<bool>.new(),
             pkg_root: vec.Vec::<bool>.new(),
             pkg_lib: vec.Vec::<bool>.new(),
+            pkg_dir_raw: ragged.Ragged::<u8>.new(),
             dep_off: off,
             dep_name: vec.Vec::<string.String>.new(),
             dep_pkg: vec.Vec::<u32>.new(),
@@ -632,6 +635,7 @@ fn ordered(l: &Loader) -> FileList {
         out.pkg_builtin.push(*l.builtin.get_ref(p));
         out.pkg_root.push(*l.root.get_ref(p));
         out.pkg_lib.push(*l.lib.get_ref(p));
+        out.pkg_dir_raw.push_row(l.dir_raw.row(p));
     }
     // bindings by (package rank, name, loader index); the first of a name stays
     let eorder = text.sorted(l.e_from.len(), fn(a: u32, b: u32) -> bool {

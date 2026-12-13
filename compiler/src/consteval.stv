@@ -20,12 +20,14 @@
 // exit; item evaluations compact newly reachable nodes above the entry watermark.
 import ast;
 import decls;
+import files;
 import generated.node_kinds;
 import generated.terminals;
 import intern;
 import items;
 import layout;
 import lex;
+import paths;
 import resolve;
 import source;
 import ir.arith as iarith;
@@ -34,9 +36,11 @@ import ir.types;
 import ir.umap;
 import ir.vtypes;
 import prims.col;
+import prims.ragged;
 import prims.search;
 import prims.sort;
 import std.idx;
+import std.io;
 import std.mem;
 import std.num;
 import std.string;
@@ -588,6 +592,283 @@ pub const EV_VEC_LANE_TYPE: u8 = 25;
 pub const EV_NEVER: u8 = 26;
 // E0101 case `not-trait`: a bound or an impl's trait path names a declaration that is no trait.
 pub const EV_NOT_TRAIT: u8 = 27;
+// E1004: an `embed_bytes("..")` call that failed path resolution, file read, size limit, or literal check.
+pub const EV_EMBED: u8 = 28;
+
+pub const EM_OK: u8 = 0;
+pub const EM_NOT_FOUND: u8 = 1;
+pub const EM_DENIED: u8 = 2;
+pub const EM_IS_DIR: u8 = 3;
+pub const EM_READ_ERR: u8 = 4;
+pub const EM_EMPTY: u8 = 5;
+pub const EM_ABS: u8 = 6;
+pub const EM_BACKSLASH: u8 = 7;
+pub const EM_NUL: u8 = 8;
+pub const EM_ESCAPE: u8 = 9;
+pub const EM_TOO_LARGE: u8 = 10;
+pub const EM_NOT_LIT: u8 = 11;
+
+pub fn embed_reason(st: u8) -> &str {
+    if st == EM_NOT_FOUND { return "not found"; }
+    if st == EM_DENIED { return "permission denied"; }
+    if st == EM_IS_DIR { return "is a directory"; }
+    if st == EM_EMPTY { return "empty path"; }
+    if st == EM_ABS { return "absolute path"; }
+    if st == EM_BACKSLASH { return "contains a backslash"; }
+    if st == EM_NUL { return "contains a NUL byte"; }
+    if st == EM_ESCAPE { return "escapes package root"; }
+    return "read error";
+}
+
+// Per-build directory info and memoized results of `embed_bytes` file reads.
+pub struct EmbedCache {
+    pub file_pkg: vec.Vec<u32>,
+    pub pkg_dir: ragged.Ragged<u8>,
+    pub file_rel_dir: ragged.Ragged<u8>,
+    pub keys: ragged.Ragged<u8>,
+    pub status: vec.Vec<u8>,
+    pub size: vec.Vec<u64>,
+    pub data: ragged.Ragged<u8>,
+}
+
+pub fn empty_embeds() -> EmbedCache {
+    return EmbedCache.{
+        file_pkg: vec.Vec::<u32>.new(),
+        pkg_dir: ragged.Ragged::<u8>.new(),
+        file_rel_dir: ragged.Ragged::<u8>.new(),
+        keys: ragged.Ragged::<u8>.new(),
+        status: vec.Vec::<u8>.new(),
+        size: vec.Vec::<u64>.new(),
+        data: ragged.Ragged::<u8>.new(),
+    };
+}
+
+pub fn embeds_from_files(fl: &files.FileList, nfiles: usize) -> EmbedCache {
+    let mut e = empty_embeds();
+    for p in 0..fl.pkg_name.len() {
+        if p < fl.pkg_dir_raw.rows() {
+            e.pkg_dir.push_row(fl.pkg_dir_raw.row(p));
+        } else {
+            e.pkg_dir.push_row(std_bytes(""));
+        }
+    }
+    for f in 0..nfiles {
+        if f < fl.file_pkg.len() {
+            e.file_pkg.push(fl.file_pkg.as_slice()[f]);
+        } else {
+            e.file_pkg.push(0);
+        }
+        if f < fl.rel_path.len() {
+            let rd = paths.parent_bytes(fl.rel_path.get_ref(f).as_bytes());
+            e.file_rel_dir.push_row(rd.as_slice());
+        } else {
+            e.file_rel_dir.push_row(std_bytes(""));
+        }
+    }
+    return e;
+}
+
+pub fn sync_embeds(dst: &mut EmbedCache, src: &EmbedCache) {
+    dst.file_pkg.clear();
+    dst.file_pkg.extend_from_slice(src.file_pkg.as_slice());
+    dst.pkg_dir = ragged.Ragged::<u8>.new();
+    for k in 0..src.pkg_dir.rows() { dst.pkg_dir.push_row(src.pkg_dir.row(k)); }
+    dst.file_rel_dir = ragged.Ragged::<u8>.new();
+    for k in 0..src.file_rel_dir.rows() { dst.file_rel_dir.push_row(src.file_rel_dir.row(k)); }
+    dst.keys = ragged.Ragged::<u8>.new();
+    for k in 0..src.keys.rows() { dst.keys.push_row(src.keys.row(k)); }
+    dst.status.clear();
+    dst.status.extend_from_slice(src.status.as_slice());
+    dst.size.clear();
+    dst.size.extend_from_slice(src.size.as_slice());
+    dst.data = ragged.Ragged::<u8>.new();
+    for k in 0..src.data.rows() { dst.data.push_row(src.data.row(k)); }
+}
+
+pub fn is_ref_u8_slice(tab: &types.Table, ty: u32) -> bool {
+    if ty == NONE || ty == types.ERR || tab.tag_of(ty) != types.TK_REF || tab.a_of(ty) != 0 { return false; }
+    let sl = tab.b_of(ty);
+    if sl == NONE || sl == types.ERR || tab.tag_of(sl) != types.TK_SLICE || tab.b_of(sl) != 0 { return false; }
+    let el = tab.a_of(sl);
+    return el != NONE && el != types.ERR && tab.tag_of(el) == types.TK_INT && tab.a_of(el) == 0 && tab.b_of(el) == types.W_8;
+}
+
+fn mk_ref_u8_slice(tab: &mut types.Table) -> u32 {
+    let u8t = tab.int(false, types.W_8);
+    let sl = tab.key(types.TK_SLICE, u8t, 0);
+    return tab.mk_ref(false, sl);
+}
+
+fn embed_key(pkg: u32, pkg_rel: &[u8]) -> vec.Vec<u8> {
+    let mut k = vec.Vec::<u8>.with_capacity(4 + pkg_rel.len());
+    k.push((pkg & 0xff) as% u8);
+    k.push(((pkg >> 8) & 0xff) as% u8);
+    k.push(((pkg >> 16) & 0xff) as% u8);
+    k.push(((pkg >> 24) & 0xff) as% u8);
+    k.extend_from_slice(pkg_rel);
+    return k;
+}
+
+// Validates the unescaped `embed_bytes` path `rel` relative to `base_rel_dir` inside the package
+// root: rejects empty paths, NUL bytes, backslashes, leading `/`, and `..` escaping the root.
+pub fn resolve_embed_path(base_rel_dir: &[u8], rel: &[u8]) -> (u8, vec.Vec<u8>) {
+    let empty = vec.Vec::<u8>.new();
+    if rel.len() == 0 { return (EM_EMPTY, empty); }
+    for i in 0..rel.len() {
+        if rel[i] == 0 { return (EM_NUL, empty); }
+    }
+    for i in 0..rel.len() {
+        if rel[i] == 92 { return (EM_BACKSLASH, empty); }
+    }
+    if rel[0] == 47 { return (EM_ABS, empty); }
+    let mut cs_lo = vec.Vec::<usize>.new();
+    let mut cs_hi = vec.Vec::<usize>.new();
+    let mut bi: usize = 0;
+    while bi < base_rel_dir.len() {
+        while bi < base_rel_dir.len() && base_rel_dir[bi] == 47 { bi = bi + 1; }
+        let bs = bi;
+        while bi < base_rel_dir.len() && base_rel_dir[bi] != 47 { bi = bi + 1; }
+        if bi > bs {
+            cs_lo.push(bs);
+            cs_hi.push(bi);
+        }
+    }
+    let base_count = cs_lo.len();
+    let mut stk = vec.Vec::<u32>.new();
+    for k in 0..base_count { stk.push(k as% u32); }
+    let mut ri: usize = 0;
+    while ri < rel.len() {
+        while ri < rel.len() && rel[ri] == 47 { ri = ri + 1; }
+        let rs = ri;
+        while ri < rel.len() && rel[ri] != 47 { ri = ri + 1; }
+        if ri == rs { continue; }
+        let seg = &rel[rs..ri];
+        if seg.len() == 1 && seg[0] == 46 { continue; }
+        if seg.len() == 2 && seg[0] == 46 && seg[1] == 46 {
+            if stk.len() == 0 { return (EM_ESCAPE, empty); }
+            let _ = stk.pop();
+            continue;
+        }
+        let idx = cs_lo.len() as% u32;
+        cs_lo.push(rs);
+        cs_hi.push(ri);
+        stk.push(idx);
+    }
+    let mut out = vec.Vec::<u8>.new();
+    for k in 0..stk.len() {
+        if k > 0 { out.push(47); }
+        let c = stk.as_slice()[k] as usize;
+        let lo = cs_lo.as_slice()[c];
+        let hi = cs_hi.as_slice()[c];
+        let src = if c < base_count then &base_rel_dir[lo..hi] else &rel[lo..hi];
+        out.extend_from_slice(src);
+    }
+    if rel[rel.len() - 1] == 47 && out.len() > 0 { out.push(47); }
+    return (EM_OK, out);
+}
+
+fn map_io_err(e: io.Error) -> u8 {
+    return match e {
+        io.Error.NotFound => EM_NOT_FOUND,
+        io.Error.PermissionDenied => EM_DENIED,
+        io.Error.IsDirectory => EM_IS_DIR,
+        _ => EM_READ_ERR,
+    };
+}
+
+// Validates and reads (with memoization in `emb`) the decoded string argument `rel` of an
+// `embed_bytes` call inside file `f`: returns `(EM_OK, cache_id, len)` or `(EM_*, NONE, bytes)`.
+pub fn embed_load_bytes(emb: &mut EmbedCache, f: usize, rel: &[u8]) -> (u8, u32, u64) {
+    let pkg: u32 = if f < emb.file_pkg.len() then emb.file_pkg.as_slice()[f] else 0u32;
+    let pkg_dir = if (pkg as usize) < emb.pkg_dir.rows() then emb.pkg_dir.row(pkg as usize) else std_bytes("");
+    let base_rel = if f < emb.file_rel_dir.rows() then emb.file_rel_dir.row(f) else std_bytes("");
+    let (pst, pkg_rel) = resolve_embed_path(base_rel, rel);
+    if pst != EM_OK { return (pst, NONE, 0); }
+    let key = embed_key(pkg, pkg_rel.as_slice());
+    let kb = key.as_slice();
+    for i in 0..emb.keys.rows() {
+        if emb.keys.row(i).eq(kb) {
+            return (emb.status.as_slice()[i], i as% u32, emb.size.as_slice()[i]);
+        }
+    }
+    let os_path = if pkg_rel.len() == 0 then (if pkg_dir.len() > 0 then dup_bytes(pkg_dir) else dup_bytes(std_bytes("."))) else if pkg_dir.len() > 0 then paths.join_bytes(pkg_dir, pkg_rel.as_slice()) else dup_bytes(pkg_rel.as_slice());
+    let mut st = EM_OK;
+    let mut sz: u64 = 0;
+    let mut body = vec.Vec::<u8>.new();
+    match io.kind_bytes(os_path.as_slice()) {
+        Result.Err(e) => { st = map_io_err(e); }
+        Result.Ok(k) => {
+            if k.is_dir() {
+                st = EM_IS_DIR;
+            } else if !k.is_file() {
+                st = EM_READ_ERR;
+            } else {
+                match io.read_file_bytes(os_path.as_slice()) {
+                    Result.Err(e) => { st = map_io_err(e); }
+                    Result.Ok(b) => {
+                        sz = b.len() as u64;
+                        if sz > MAX_DATA_BYTES {
+                            st = EM_TOO_LARGE;
+                        } else {
+                            body = b;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let id = emb.keys.rows() as% u32;
+    emb.keys.push_row(kb);
+    emb.status.push(st);
+    emb.size.push(sz);
+    emb.data.push_row(body.as_slice());
+    return (st, id, sz);
+}
+
+fn dup_bytes(b: &[u8]) -> vec.Vec<u8> {
+    let mut out = vec.Vec::<u8>.with_capacity(b.len());
+    out.extend_from_slice(b);
+    return out;
+}
+
+// Validates and loads the string literal AST node `arg` of an `embed_bytes` call inside item `it`.
+// Assumes the caller checked `arg` is a valid `T_STR_LIT`.
+pub fn embed_eval(cx: &mut Cx, set: &source.SourceSet, tree: &ast.Ast, t: &lex.Tokens, cut: &items.Items, it: u32, arg: usize) -> (u8, u32, u64) {
+    let q = quoted_text(t, set, cut, it, tree.tok.as_slice()[arg]);
+    let mut rel = vec.Vec::<u8>.new();
+    if q.len() < 2 || !decode_str_bytes(&q[1..q.len() - 1], &mut rel) {
+        return (EM_NOT_LIT, NONE, 0);
+    }
+    let f = cut.file.as_slice()[it as usize] as usize;
+    return embed_load_bytes(&mut cx.emb, f, rel.as_slice());
+}
+
+pub fn embed_cached_id_at(cx: &Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, it: u32, arg: usize) -> u32 {
+    let q = quoted_text(t, set, cut, it, tree.tok.as_slice()[arg]);
+    return embed_cached_id_tok(&cx.emb, cut, it, q);
+}
+
+fn embed_cached_id_tok(emb: &EmbedCache, cut: &items.Items, it: u32, q: &[u8]) -> u32 {
+    let mut rel = vec.Vec::<u8>.new();
+    if q.len() < 2 || !decode_str_bytes(&q[1..q.len() - 1], &mut rel) { return NONE; }
+    let f = cut.file.as_slice()[it as usize] as usize;
+    let pkg: u32 = if f < emb.file_pkg.len() then emb.file_pkg.as_slice()[f] else 0u32;
+    let base_rel = if f < emb.file_rel_dir.rows() then emb.file_rel_dir.row(f) else std_bytes("");
+    let (pst, pkg_rel) = resolve_embed_path(base_rel, rel.as_slice());
+    if pst != EM_OK { return NONE; }
+    let key = embed_key(pkg, pkg_rel.as_slice());
+    let kb = key.as_slice();
+    for i in 0..emb.keys.rows() {
+        if emb.keys.row(i).eq(kb) {
+            return if emb.status.as_slice()[i] == EM_OK then (i as% u32) else NONE;
+        }
+    }
+    return NONE;
+}
+
+fn push_embed_val(consts: &mut Consts, emb: &EmbedCache, eid: u32) -> u32 {
+    return consts.push_str(emb.data.row(eid as usize));
+}
 
 // The `what` of an E0904 `EV_FORM`.
 pub const W_CALL: u32 = 0;
@@ -598,7 +879,7 @@ pub const W_OUTSIDE: u32 = 3;
 // A code whose report a later evaluation of the same row repeats (a type lowered again, a body
 // checked again): reported once per span.
 pub fn from_lowering(c: u8) -> bool {
-    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || is_vec_spelling(c);
+    return c == EV_SHIFT || c == EV_ALIGN_POWER || c == EV_ALIGN_MAX || c == EV_NOT_TYPE || c == EV_NOT_TRAIT || c == EV_MALFORMED || c == EV_DUP_FIELD || c == EV_PRIVATE || c == EV_CONST_ARG || c == EV_FORM || c == EV_DEPTH || c == EV_GENERIC || c == EV_NEVER || c == EV_EMBED || is_vec_spelling(c);
 }
 
 // Whether c is an E0609 row (`EV_VEC_*`).
@@ -781,6 +1062,7 @@ pub struct Cx {
     pub lay_al: vec.Vec<u64>,
     pub lay_h: vec.Vec<u32>,
     pub lay_unk_d: vec.Vec<u32>,
+    pub emb: EmbedCache,
 }
 
 impl Cx {
@@ -3837,6 +4119,53 @@ fn plan_postfix_steps(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.I
                 alias_d = NONE;
             }
             let call_targs = targs;
+            if cur == NONE && alias_var == NONE && path_u == NONE && kind(tree, prim) == K_PRIMARY {
+                let pa = tree.tok.as_slice()[prim];
+                let ps = if tk(t, pa) == terminals.T_IDENT then name_of(nm, pa) else NONE;
+                if ps != NONE && nm.tab.text(ps as usize).eq(std_bytes("embed_bytes")) {
+                    targs = NONE;
+                    if call_targs != NONE || args.len() != 1 {
+                        ev.fail(CV_FAIL);
+                        return (NONE, 0, 0);
+                    }
+                    let arg = base + args.as_slice()[0] as usize;
+                    let arg_tok = tree.tok.as_slice()[arg];
+                    let is_str = kind(tree, arg) == K_PRIMARY && tk(t, arg_tok) == terminals.T_STR_LIT && tree.tok_end.as_slice()[arg] == arg_tok + 1;
+                    if !is_str {
+                        if !cx.typing_only && cx.dfr.code == 0 {
+                            cx.dfr = Defer.{ code: EV_EMBED, it: ev.it, lo: arg_tok, hi: tree.tok_end.as_slice()[arg] - 1, ty: 0, x: EM_NOT_LIT as u32, y: 0 };
+                        }
+                        ev.fail(CV_FAIL);
+                        return (NONE, 0, 0);
+                    }
+                    let q = quoted_text(t, set, cut, it, arg_tok);
+                    let mut rel = vec.Vec::<u8>.new();
+                    if q.len() < 2 || !decode_str_bytes(&q[1..q.len() - 1], &mut rel) {
+                        if !cx.typing_only { ev.defer(cx, tree, EV_MALFORMED, arg, NONE, NONE); }
+                        ev.fail(CV_FAIL);
+                        return (NONE, 0, 0);
+                    }
+                    if cx.typing_only {
+                        cur = mk_ref_u8_slice(&mut cx.tab);
+                        p = close + 1;
+                        continue;
+                    }
+                    let f = cut.file.as_slice()[it as usize] as usize;
+                    let (est, eid, esz) = embed_load_bytes(&mut cx.emb, f, rel.as_slice());
+                    if est != EM_OK {
+                        if cx.dfr.code == 0 {
+                            cx.dfr = Defer.{ code: EV_EMBED, it: ev.it, lo: arg_tok, hi: tree.tok_end.as_slice()[arg] - 1, ty: (esz >> 32) as% u32, x: est as u32, y: esz as% u32 };
+                        }
+                        ev.fail(CV_FAIL);
+                        return (NONE, 0, 0);
+                    }
+                    let vid = push_embed_val(&mut cx.consts, &cx.emb, eid);
+                    cur = mk_ref_u8_slice(&mut cx.tab);
+                    ev.push_step(SK_KNOWN, vid, 0, 0);
+                    p = close + 1;
+                    continue;
+                }
+            }
             if var_d != NONE {
                 targs = NONE;
             } else if cur == NONE && path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_DECL {

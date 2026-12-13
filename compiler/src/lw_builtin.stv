@@ -353,6 +353,30 @@ impl lw.Lower {
                 self.unit_value();
                 return;
             }
+            if name.eq(mem.str_bytes("embed_bytes")) {
+                if args_node == NONE {
+                    self.unsupported(lw.U_ERROR, "embed_bytes");
+                    return;
+                }
+                let ks = x.tree.kids.row(args_node as usize);
+                if ks.len() != 1 {
+                    self.unsupported(lw.U_ERROR, "embed_bytes");
+                    return;
+                }
+                let arg = self.base + ks[0] as usize;
+                let eid = consteval.embed_cached_id_at(&x.sg.cx, x.tree, x.t, x.set, x.cut, self.it, arg);
+                if eid == NONE {
+                    self.unsupported(lw.U_ERROR, "embed_bytes");
+                    return;
+                }
+                let s = self.string(x, x.sg.cx.emb.data.row(eid as usize));
+                let u8t = self.t_int(false, types.W_8);
+                let sl = self.tab.key(types.TK_SLICE, u8t, 0);
+                let dst = self.t_ref(false, sl);
+                let v = self.emit_u8_slice_of_str(s);
+                self.value(v, dst);
+                return;
+            }
             let t = self.sub(x, x.fx.ty.as_slice()[ri]);
             if !self.going() { return; }
             if name.eq(mem.str_bytes("needs_drop")) {

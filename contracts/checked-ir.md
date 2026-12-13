@@ -344,7 +344,8 @@ step stops before the next.
    against that type's length. A `slice.ptr` result points to the slice's element type, and its
    every use is such an access of its slice, a prefetch, a cast to an int, `slice.make` of it
    with `slice.len s` whose type is that of `s` with mutability or alignment dropped (raised
-   alignment only as the `Some` of `align_to`'s `select`), or an exact `cast` to a `*mut` element
+   alignment only as the `Some` of `align_to`'s `select`, or `&[u8]` without mutability or
+   alignment when `s` is `str`), or an exact `cast` to a `*mut` element
    pointer whose sole use is `slice.make` rebuilding a `*mut` slice/str raw pointer from a raw
    slice/str pointer with `slice.len s` and matching alignment; any other is refused as an
    unguarded access. An `addr.elem` on a raw pointer to one element that is, through

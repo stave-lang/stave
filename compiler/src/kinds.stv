@@ -148,7 +148,7 @@ fn const_drops(kd: &Kinds, sg: &sigs.Sigs, ds: &decls.Decls, order: &[u32]) -> v
     for c in 0..ds.decls() {
         if ds.kind.as_slice()[c] != decls.DK_CONST { continue; }
         let ty = sg.cx.ty.as_slice()[c];
-        if ty == types.ERR || sigs.is_view_in(&sg.cx, ds, ty, consteval.no_scope()) { continue; }
+        if ty == types.ERR || (c < sg.bad_view.len() && sg.bad_view.as_slice()[c]) { continue; }
         let x = search.lower_bound(sk.as_slice(), search.pair(ty, 0));
         if x == sk.len() || (sk.as_slice()[x] >> 32) as% u32 != ty { continue; }
         let k = (sk.as_slice()[x] & 0xffff_ffff) as usize;
