@@ -74,7 +74,9 @@ Outputs and statuses of the code-generating commands:
   `#!/usr/bin/env -S stave run` runs directly: `./hello.stv a b` is `stave run ./hello.stv a b`.
 - `stave test [PATH]`: runs the conformance suite over `PATH`
   ([conformance-annotations.md](conformance-annotations.md), building each test debug unless
-  `ARGS --release`, under `CHECK-ONLY` via `check`, under `PARSE-ONLY` lex/parse only; symlinks below
+  `ARGS --release`, under `CHECK-ONLY` or for a library package (`kind = "lib"`, or `src/lib.stv`
+  without `src/main.stv`) without run expectations via `check`, under `PARSE-ONLY` lex/parse only;
+  symlinks below
   the root are ignored, non-UTF-8 test paths are `not run` under lossy names, non-package directories
   run each case in a child `/proc/self/exe` with `stave test PATH --case NAME ...`). When `PATH` is a
   package, its `test fn`s are lowered once (`tests` mode, `--release` passes if `--release`),

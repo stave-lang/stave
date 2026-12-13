@@ -7,6 +7,7 @@ import std.debug;
 import std.io;
 import std.mem;
 import std.string;
+import std.time;
 import std.vec;
 
 // A file system: every path that exists and is no symlink (dirs), and the symlinks
@@ -277,4 +278,65 @@ test fn order_equals_rust_path_order() {
             debug.assert(got == wb[i * keys.len() + j], f"paths.cmp({a}, {b})");
         }
     }
+}
+
+test fn library_detection_matches_manifest_and_root_files() {
+    let some_lib = Option.Some(string.String.from_str("lib"));
+    let some_bin = Option.Some(string.String.from_str("bin"));
+    let some_other = Option.Some(string.String.from_str("exe"));
+    let no_kind: Option<string.String> = Option.None;
+    debug.assert(files.kind_is_lib(&some_lib, false, false), "kind lib without files");
+    debug.assert(files.kind_is_lib(&some_lib, true, true), "kind lib wins over main.stv");
+    debug.assert(!files.kind_is_lib(&some_bin, true, false), "kind bin wins over lib.stv");
+    debug.assert(files.kind_is_lib(&no_kind, true, false), "omitted kind with lib.stv only");
+    debug.assert(!files.kind_is_lib(&no_kind, true, true), "omitted kind with both lib.stv and main.stv");
+    debug.assert(!files.kind_is_lib(&no_kind, false, false), "omitted kind with neither");
+    debug.assert(files.kind_is_lib(&some_other, true, false), "unrecognized kind falls back to lib.stv");
+    debug.assert(!files.kind_is_lib(&some_other, true, true), "unrecognized kind with main.stv");
+
+    let pid = time.now_ns();
+    let base = f"/tmp/stave-test-files-lib-{pid}";
+    let lib_dir = f"{base}/explicit_lib";
+    let imp_dir = f"{base}/implicit_lib";
+    let both_dir = f"{base}/both_files";
+    let bin_dir = f"{base}/explicit_bin";
+    io.create_dir_all(f"{lib_dir}/src".as_str()).unwrap();
+    io.create_dir_all(f"{imp_dir}/src".as_str()).unwrap();
+    io.create_dir_all(f"{both_dir}/src".as_str()).unwrap();
+    io.create_dir_all(f"{bin_dir}/src".as_str()).unwrap();
+    io.write_file(f"{lib_dir}/stave.toml".as_str(), mem.str_bytes("name = \"explicit_lib\"\nkind = \"lib\"\n")).unwrap();
+    io.write_file(f"{lib_dir}/src/main.stv".as_str(), mem.str_bytes("fn main() {}\n")).unwrap();
+    io.write_file(f"{imp_dir}/stave.toml".as_str(), mem.str_bytes("name = \"implicit_lib\"\n")).unwrap();
+    io.write_file(f"{imp_dir}/src/lib.stv".as_str(), mem.str_bytes("pub fn f() -> i32 { return 1; }\n")).unwrap();
+    io.write_file(f"{both_dir}/stave.toml".as_str(), mem.str_bytes("name = \"both_files\"\n")).unwrap();
+    io.write_file(f"{both_dir}/src/lib.stv".as_str(), mem.str_bytes("pub fn f() -> i32 { return 1; }\n")).unwrap();
+    io.write_file(f"{both_dir}/src/main.stv".as_str(), mem.str_bytes("fn main() {}\n")).unwrap();
+    io.write_file(f"{bin_dir}/stave.toml".as_str(), mem.str_bytes("name = \"explicit_bin\"\nkind = \"bin\"\n")).unwrap();
+    io.write_file(f"{bin_dir}/src/lib.stv".as_str(), mem.str_bytes("pub fn f() -> i32 { return 1; }\n")).unwrap();
+
+    let ok_lib = files.is_lib_dir_bytes(lib_dir.as_bytes());
+    let ok_imp = files.is_lib_dir_bytes(imp_dir.as_bytes());
+    let ok_both = !files.is_lib_dir_bytes(both_dir.as_bytes());
+    let ok_bin = !files.is_lib_dir_bytes(bin_dir.as_bytes());
+
+    let _ = io.remove_file(f"{lib_dir}/src/main.stv".as_str());
+    let _ = io.remove_file(f"{lib_dir}/stave.toml".as_str());
+    let _ = io.remove_dir(f"{lib_dir}/src".as_str());
+    let _ = io.remove_dir(lib_dir.as_str());
+    let _ = io.remove_file(f"{imp_dir}/src/lib.stv".as_str());
+    let _ = io.remove_file(f"{imp_dir}/stave.toml".as_str());
+    let _ = io.remove_dir(f"{imp_dir}/src".as_str());
+    let _ = io.remove_dir(imp_dir.as_str());
+    let _ = io.remove_file(f"{both_dir}/src/lib.stv".as_str());
+    let _ = io.remove_file(f"{both_dir}/src/main.stv".as_str());
+    let _ = io.remove_file(f"{both_dir}/stave.toml".as_str());
+    let _ = io.remove_dir(f"{both_dir}/src".as_str());
+    let _ = io.remove_dir(both_dir.as_str());
+    let _ = io.remove_file(f"{bin_dir}/src/lib.stv".as_str());
+    let _ = io.remove_file(f"{bin_dir}/stave.toml".as_str());
+    let _ = io.remove_dir(f"{bin_dir}/src".as_str());
+    let _ = io.remove_dir(bin_dir.as_str());
+    let _ = io.remove_dir(base.as_str());
+
+    debug.assert(ok_lib && ok_imp && ok_both && ok_bin, "is_lib_dir_bytes matches discover");
 }

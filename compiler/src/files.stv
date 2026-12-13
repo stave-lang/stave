@@ -420,10 +420,6 @@ impl Loader {
         self.canonical.push(key);
         self.builtin.push(builtin);
         self.root.push(root);
-        let kind = match &m.kind {
-            Option.Some(k) => if text.eq_str(k.as_bytes(), "lib") then 1u8 else if text.eq_str(k.as_bytes(), "bin") then 2u8 else 0u8,
-            Option.None => 0u8,
-        };
         if builtin {
             self.lib.push(false);
             let fs = builtin_files(dir_lossy.as_str());
@@ -447,7 +443,7 @@ impl Loader {
             if text.eq_str(b, "lib.stv") { has_lib = true; }
             if text.eq_str(b, "main.stv") { has_main = true; }
         }
-        let is_lib = kind == 1 || (kind == 0 && has_lib && !has_main);
+        let is_lib = kind_is_lib(&m.kind, has_lib, has_main);
         self.lib.push(is_lib);
         if mi != NONE && !unreadable && !(if is_lib then has_lib else has_main) {
             let (lo, hi) = if m.kind_lo == manifest.NO_SPAN then (0u32, 0u32) else (m.kind_lo, m.kind_hi);
@@ -467,6 +463,29 @@ impl Loader {
         }
         return id;
     }
+}
+
+// Whether a package whose manifest has `kind` and whose `src/` has `lib.stv` / `main.stv` as
+// given resolves as a library package (`kind = "lib"`, else `src/lib.stv` without `src/main.stv`).
+pub fn kind_is_lib(m_kind: &Option<string.String>, has_lib: bool, has_main: bool) -> bool {
+    let kind = match m_kind {
+        Option.Some(k) => if text.eq_str(k.as_bytes(), "lib") then 1u8 else if text.eq_str(k.as_bytes(), "bin") then 2u8 else 0u8,
+        Option.None => 0u8,
+    };
+    return kind == 1 || (kind == 0 && has_lib && !has_main);
+}
+
+// Whether package directory `dir` (raw path bytes) is a library package, matching `discover_bytes`.
+pub fn is_lib_dir_bytes(dir: &[u8]) -> bool {
+    let mpath_b = paths.join_bytes(dir, mem.str_bytes("stave.toml"));
+    let m = match io.read_file_bytes(mpath_b.as_slice()) {
+        Result.Ok(b) => manifest.parse(b.as_slice()),
+        Result.Err(_) => manifest.parse(mem.str_bytes("")),
+    };
+    let src_b = paths.join_bytes(dir, mem.str_bytes("src"));
+    let has_lib = is_file_bytes(paths.join_bytes(src_b.as_slice(), mem.str_bytes("lib.stv")).as_slice());
+    let has_main = is_file_bytes(paths.join_bytes(src_b.as_slice(), mem.str_bytes("main.stv")).as_slice());
+    return kind_is_lib(&m.kind, has_lib, has_main);
 }
 
 fn is_builtin_name(n: &str) -> bool {

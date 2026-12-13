@@ -319,3 +319,126 @@ test fn wasm32_test_fns_and_conformance_end_to_end_with_node() {
     let _ = io.remove_dir(pkg_dir.as_str());
     let _ = io.remove_dir(work.as_str());
 }
+
+test fn lib_package_checks_without_check_only_and_runs_test_fns() {
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let std_dir = f"{prefix}std";
+    let rt_dir = f"{prefix}runtime";
+    if !files.is_dir(std_dir.as_str()) || !files.is_dir(rt_dir.as_str()) { return; }
+
+    let tgt = loops_cmd.target_of("x86_64-linux").unwrap();
+    let pid = time.now_ns();
+    let work = f"/tmp/stave-lib-e2e-{pid}";
+    let has_std_env = env.var("STAVE_STD_DIR").is_some();
+
+    let pkgs = ["lib_ok", "lib_implicit", "lib_bad_diag", "lib_neg_diag", "lib_fail_test", "lib_run_exit", "lib_parse_only", "lib_explicit_check"];
+    let tomls = [
+        "name = \"lib_ok\"\nkind = \"lib\"\n",
+        "name = \"lib_implicit\"\n",
+        "name = \"lib_bad_diag\"\nkind = \"lib\"\n",
+        "name = \"lib_neg_diag\"\nkind = \"lib\"\n",
+        "name = \"lib_fail_test\"\nkind = \"lib\"\n",
+        "name = \"lib_run_exit\"\nkind = \"lib\"\n",
+        "name = \"lib_parse_only\"\nkind = \"lib\"\n",
+        "name = \"lib_explicit_check\"\nkind = \"lib\"\n",
+    ];
+    let srcs = [
+        "import std.debug;\n\npub fn add(a: i32, b: i32) -> i32 {\n    return a + b;\n}\n\ntest fn add_ok() {\n    debug.assert(add(2, 3) == 5, \"add\");\n}\n\ntest fn add_param(x: u8) requires(x < 4) {\n    debug.assert(add(x as i32, 1) == (x as i32) + 1, \"param\");\n}\n",
+        "import std.debug;\n\npub fn mul(a: i32, b: i32) -> i32 {\n    return a * b;\n}\n\ntest fn mul_ok() {\n    debug.assert(mul(6, 7) == 42, \"mul\");\n}\n",
+        "pub fn broken() -> i32 {\n    return \"bad\";\n}\n",
+        "pub fn broken() -> i32 {\n    return \"bad\"; //~ ERROR E0201\n}\n",
+        "import std.debug;\n\npub fn one() -> i32 {\n    return 1;\n}\n\ntest fn fails() {\n    debug.assert(one() == 2, \"lib boom\");\n}\n",
+        "//~ EXIT 0\npub fn one() -> i32 {\n    return 1;\n}\n",
+        "//~ PARSE-ONLY\npub fn unresolved() -> i32 {\n    return nope;\n}\n",
+        "//~ CHECK-ONLY\npub fn ok() -> i32 {\n    return 7;\n}\n",
+    ];
+
+    for idx_p in 0..pkgs.len() {
+        let pname = pkgs[idx_p];
+        let pdir = f"{work}/{pname}";
+        let sdir = f"{pdir}/src";
+        io.create_dir_all(sdir.as_str()).unwrap();
+        io.write_file(f"{pdir}/stave.toml".as_str(), mem.str_bytes(tomls[idx_p])).unwrap();
+        io.write_file(f"{sdir}/lib.stv".as_str(), mem.str_bytes(srcs[idx_p])).unwrap();
+
+        let cs = conf_spec.Case.{ path: text.string_of(pdir.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str(pname), package: true, utf8: true };
+        let sp = conf_spec.load_spec(&cs).unwrap();
+        let chk = conf_run.is_check_only(&cs, &sp);
+
+        let fl = files.discover(pdir.as_str(), std_dir.as_str(), rt_dir.as_str(), &tgt);
+        let set = source.read_all(&fl);
+        let mut bcli = build_cmd.Cli.defaults(!chk && !sp.parse_only);
+        bcli.conformance = true;
+        bcli.parse_only = sp.parse_only;
+        bcli.root = text.string_of(pdir.as_bytes());
+        let conf_out = build_cmd.execute_set(&bcli, &fl, &set, &tgt);
+        let conf_status = &conf_out.err.as_slice()[conf_out.shown..conf_out.err.len()];
+        let v = conf_run.judge_build(&sp, conf_out.code, conf_status, &conf_out.observed);
+
+        if has_std_env {
+            let mut crep = conf_run.Report.new();
+            conf_run.run_here(&cs, "", 10000, &mut crep);
+            if idx_p == 2 || idx_p == 5 {
+                debug.assert(crep.passed == 0 && crep.failed == 1, pname);
+            } else {
+                debug.assert(crep.passed == 1 && crep.failed == 0, pname);
+            }
+        }
+
+        if idx_p == 0 {
+            debug.assert(chk && v.o == conf_run.O_PASSED, "lib_ok passes check without CHECK-ONLY");
+            let mut build_only = build_cmd.Cli.defaults(true);
+            build_only.root = text.string_of(pdir.as_bytes());
+            let bout = build_cmd.execute_set(&build_only, &fl, &set, &tgt);
+            debug.assert(bout.code == fmt_cmd.EXIT_USAGE && test_kit.has(bout.err.as_slice(), "kind = \"lib\""), "stave build on lib_ok still exits 2");
+
+            let mut tbuild = build_cmd.Cli.defaults(false);
+            tbuild.tests = true;
+            tbuild.root = text.string_of(pdir.as_bytes());
+            let mut tres = build_cmd.execute_set(&tbuild, &fl, &set, &tgt);
+            let tcli = test_cmd.parse_args(test_kit.arg_vec(&[pdir.as_str()]).as_slice(), 2).unwrap();
+            let mut trep = harness.TestFnReport.new();
+            let trc = test_cmd.run_test_set(&tcli, &tgt, true, 10000, &mut tres, &mut trep);
+            let ttxt = trep.render();
+            debug.assert(trc == fmt_cmd.EXIT_OK && trep.failed() == 0, "lib_ok test fns pass");
+            debug.assert(test_kit.has(ttxt.as_bytes(), "ok        test lib.add_ok\n") && test_kit.has(ttxt.as_bytes(), "ok        test lib.add_param: 4 inputs run, 0 skipped\n"), "lib_ok runs zero-arg and parameterized test fns");
+        } else if idx_p == 1 {
+            debug.assert(chk && v.o == conf_run.O_PASSED, "lib_implicit passes check without CHECK-ONLY");
+            let mut tbuild = build_cmd.Cli.defaults(false);
+            tbuild.tests = true;
+            tbuild.root = text.string_of(pdir.as_bytes());
+            let mut tres = build_cmd.execute_set(&tbuild, &fl, &set, &tgt);
+            let tcli = test_cmd.parse_args(test_kit.arg_vec(&[pdir.as_str()]).as_slice(), 2).unwrap();
+            let mut trep = harness.TestFnReport.new();
+            let trc = test_cmd.run_test_set(&tcli, &tgt, true, 10000, &mut tres, &mut trep);
+            debug.assert(trc == fmt_cmd.EXIT_OK && test_kit.has(trep.render().as_bytes(), "ok        test lib.mul_ok\n"), "lib_implicit runs test fn");
+        } else if idx_p == 2 {
+            debug.assert(chk && conf_out.code == fmt_cmd.EXIT_USER && v.o == conf_run.O_FAILED, "lib_bad_diag fails check on unexpected E0201");
+        } else if idx_p == 3 {
+            debug.assert(chk && conf_out.code == fmt_cmd.EXIT_USER && v.o == conf_run.O_PASSED, "lib_neg_diag passes negative check without CHECK-ONLY");
+        } else if idx_p == 4 {
+            debug.assert(chk && v.o == conf_run.O_PASSED, "lib_fail_test conformance check passes");
+            let mut tbuild = build_cmd.Cli.defaults(false);
+            tbuild.tests = true;
+            tbuild.root = text.string_of(pdir.as_bytes());
+            let mut tres = build_cmd.execute_set(&tbuild, &fl, &set, &tgt);
+            let tcli = test_cmd.parse_args(test_kit.arg_vec(&[pdir.as_str()]).as_slice(), 2).unwrap();
+            let mut trep = harness.TestFnReport.new();
+            let trc = test_cmd.run_test_set(&tcli, &tgt, true, 10000, &mut tres, &mut trep);
+            let ttxt = trep.render();
+            debug.assert(trc == fmt_cmd.EXIT_USER && trep.failed() == 1 && test_kit.has(ttxt.as_bytes(), "FAILED    test lib.fails (exit 101)\n") && test_kit.has(ttxt.as_bytes(), "lib boom"), "lib_fail_test failing test fn fails stave test");
+        } else if idx_p == 5 {
+            debug.assert(!chk && conf_out.code == fmt_cmd.EXIT_USAGE && v.o == conf_run.O_FAILED, "lib_run_exit with run expectation still builds and fails");
+        } else if idx_p == 6 {
+            debug.assert(!chk && sp.parse_only && conf_out.code == fmt_cmd.EXIT_OK && v.o == conf_run.O_PASSED, "lib_parse_only preserves PARSE-ONLY");
+        } else {
+            debug.assert(chk && conf_out.code == fmt_cmd.EXIT_OK && v.o == conf_run.O_PASSED, "lib_explicit_check preserves explicit CHECK-ONLY");
+        }
+
+        let _ = io.remove_file(f"{sdir}/lib.stv".as_str());
+        let _ = io.remove_file(f"{pdir}/stave.toml".as_str());
+        let _ = io.remove_dir(sdir.as_str());
+        let _ = io.remove_dir(pdir.as_str());
+    }
+    let _ = io.remove_dir(work.as_str());
+}
