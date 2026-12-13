@@ -20,7 +20,7 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-debug-elf-gate|stage1-guards [SECTION...]|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-debug-elf-gate|stage1-guards [SECTION...]|stage1-conformance|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
 # One tree always tests the same random cases in `test` and `test-shard`: proptest draws them from
@@ -31,7 +31,7 @@ rand_part() {
   cases=$(($1 * scale)); shift
   PROPTEST_CASES="$cases" cargo test --locked "$@" || rc=1
 }
-# Run a stave CLI command via STAVE_STAGE1_BIN, a seed-built stage1 when crates/ is absent, or stage0.
+# Run a stave CLI command via STAVE_STAGE1_BIN, a seed-built stage1 when SEED is present or crates/ is absent, or stage0.
 run_stave() {
   if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
     if [ ! -x "$STAVE_STAGE1_BIN" ]; then
@@ -39,7 +39,7 @@ run_stave() {
       exit 2
     fi
     STAVE_STD_DIR="$PWD" "$STAVE_STAGE1_BIN" "$@"
-  elif [ ! -d "$PWD/crates/stave-cli" ]; then
+  elif [ -f "$PWD/tools/seed/SEED" ] || [ ! -d "$PWD/crates/stave-cli" ]; then
     _s1="$PWD/target/stage1-run/stage1"
     if [ ! -x "$_s1" ]; then
       mkdir -p "$PWD/target/stage1-run"
@@ -49,6 +49,14 @@ run_stave() {
     STAVE_STD_DIR="$PWD" "$_s1" "$@"
   else
     cargo run -q --locked -p stave-cli -- "$@"
+  fi
+}
+# Verify the pinned seed fixed point once and share the resulting stage1 binary across `check` steps.
+ensure_stage1_bin() {
+  if [ -z "${STAVE_STAGE1_BIN:-}" ] && [ -f "$PWD/tools/seed/SEED" ]; then
+    "$0" seed verify release
+    STAVE_STAGE1_BIN="$PWD/target/seed/verify/release/B"
+    export STAVE_STAGE1_BIN
   fi
 }
 case "$step" in
@@ -143,8 +151,11 @@ case "$step" in
   stage1-debug-elf-gate) sh tools/ci-step/stage1-debug-elf-gate.sh ;;
   # The file-based guards of the Rust compiler's tests, held to stage1 alone: tests/borrowcheck,
   # the LANG.md blocks, the effects, loops, and dup goldens, the diagnostic JSON schema, the
-  # syntax limits (not in `check`; `stage1-guards SECTION...` runs the named sections).
+  # syntax limits (`stage1-guards SECTION...` runs the named sections).
   stage1-guards) sh tools/ci-step/stage1-guards.sh "$@" ;;
+  # The conformance corpus (`tests/conformance`, every non-`_` directory): checks every `//~`
+  # annotation and `expected.*` expectation with stage1.
+  stage1-conformance) run_stave test tests/conformance "$@" ;;
   # The pinned stage1 seed (tools/seed/SEED): `seed fetch`, `seed verify [release] [debug]`,
   # `seed make --tag TAG [--from stage0|FILE] [--ddc]`, `seed verify-rotation` (not in `check`).
   seed) sh tools/ci-step/seed.sh "$@" ;;
@@ -164,11 +175,10 @@ case "$step" in
                run_stave dup "${dup_pkg%%:*}" --all --target x86_64-linux --baseline "tools/ci-step/${dup_pkg#*:}"
              fi
            done ;;
-  # `check` in parts that need nothing from each other, so each can run on its own machine:
-  # `check-test` (whole, or shard 1 with the lints and shards 2 to 4), `check-gates-rest`,
-  # `stage1-gate`, `stage1-test`, `stage1-ir-gate` (whole or in shards), `stage1-opt-gate`,
-  # `stage1-selfhost-gate`, `stage1-run-test-gate`, `stage1-dump-goldens`, `stage1-explain-gate`,
-  # and `stage1-be-gate` with the units that compare something.
+  # `check` runs the stage1 gates without `cargo`: `check-gates-rest`, `stage1-guards`,
+  # `stage1-conformance`, `stage1-gate`, `stage1-test`, `stage1-ir-gate`, `stage1-opt-gate`,
+  # `stage1-selfhost-gate`, `stage1-run-test-gate`, `stage1-dump-goldens`, `stage1-be-gate`, and
+  # `wasm-gate`. `check-test` remains for manual or legacy stage0 runs.
   check-test)
            case "${1:-}" in
              ''|1) "$0" fmt; "$0" stave-fmt; "$0" clippy ;;
@@ -177,10 +187,10 @@ case "$step" in
            esac
            if [ -n "${1:-}" ]; then "$0" test-shard "$1"; else "$0" test; fi ;;
   check-gates-rest)
-           "$0" stage1-rules; "$0" interp-gate; "$0" stage1-fmt-gate; "$0" gen-check; "$0" gen-stale; "$0" lang-budget; "$0" dup-gate ;;
+           ensure_stage1_bin; "$0" stage1-rules; "$0" stave-fmt; "$0" stage1-fmt-gate; "$0" stage1-explain-gate; "$0" gen-stale; "$0" lang-budget; "$0" dup-gate ;;
   check-gates)
-           "$0" check-gates-rest; "$0" stage1-gate; "$0" stage1-test; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-selfhost-gate; "$0" stage1-run-test-gate; "$0" stage1-explain-gate; "$0" stage1-dump-goldens; "$0" stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn ;;
-  check)   "$0" check-test; "$0" check-gates ;;
+           ensure_stage1_bin; "$0" check-gates-rest; "$0" stage1-guards; "$0" stage1-conformance; "$0" stage1-gate; "$0" stage1-test; "$0" stage1-ir-gate; "$0" stage1-opt-gate; "$0" stage1-selfhost-gate; "$0" stage1-run-test-gate; "$0" stage1-dump-goldens; "$0" stage1-be-gate obj objdyn plan layout x64fn x64mod irbuild stack x64enc x64vex x64evex a64enc a64simd a64mod a64fn; "$0" wasm-gate ;;
+  check)   ensure_stage1_bin; "$0" check-gates ;;
   unsafe-diff) sh tools/ci-step/unsafe-diff.sh ;;
   gpu-ptx-gate|ptx-gate) sh tools/ci-step/gpu-ptx-gate.sh ;;
   gpu-run) sh tools/ci-step/gpu-run.sh ;;
