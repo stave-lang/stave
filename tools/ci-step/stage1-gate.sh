@@ -182,8 +182,8 @@
 #   tools/ci-step/run.sh stage1-gate
 # STAVE_STAGE1_BIN=PATH uses a pre-built stage1 binary instead of building from stage0 (or seed
 # when crates/stave-cli is absent and STAVE_GOLDEN != off).
-# STAVE_GOLDEN=off|write|check|measure:
-#   off (default): compares stage1 outputs/dumps against stage0 and enforces ratchets.
+# STAVE_GOLDEN=off|write|check|measure (default: check):
+#   off: compares stage1 outputs/dumps against stage0 and enforces ratchets.
 #   write|check|measure: stage0-free golden mode recording/checking/measuring stage1 outputs under
 #     tests/golden/gate/ (exit.txt, stats.txt, effects.txt, a64-diags.txt, diags/*.txt, dumps.sha).
 # Internal: stage1-gate.sh --one N ROOT [TARGET] compares one root (run in parallel by xargs).
@@ -192,6 +192,7 @@ CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 export ROOT
+STAVE_GOLDEN="${STAVE_GOLDEN:-check}"
 . "$ROOT/tools/ci-step/golden-lib.sh"
 OUT="$ROOT/target/stage1-gate"
 PROFILE="${STAVE_GATE_PROFILE:-debug}"
