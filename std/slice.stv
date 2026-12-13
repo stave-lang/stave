@@ -435,6 +435,45 @@ impl [u8] {
         let k = u8x16.splat(x);
         for v: &mut u8x16 in self { *v = k; } tail masked (v, m) { *v = k; }
     }
+
+    pub fn starts_with(&self, prefix: &[u8]) -> bool {
+        if prefix.len() > self.len() { return false; }
+        return self[0..prefix.len()].eq(prefix);
+    }
+
+    pub fn ends_with(&self, suffix: &[u8]) -> bool {
+        if suffix.len() > self.len() { return false; }
+        let off = self.len() - suffix.len();
+        return self[off..self.len()].eq(suffix);
+    }
+
+    pub fn find_slice(&self, needle: &[u8]) -> Option<usize> {
+        let m = needle.len();
+        if m == 0 { return Option.Some(0); }
+        if m > self.len() { return Option.None; }
+        if m == 1 { return self.find_byte(needle[0]); }
+        let b0 = needle[0];
+        let b_last = needle[m - 1];
+        let limit = self.len() - m;
+        let mut pos: usize = 0;
+        while pos <= limit {
+            match self[pos..(limit + 1)].find_byte(b0) {
+                Option.None => { return Option.None; }
+                Option.Some(rel) => {
+                    let at = pos + rel;
+                    if self[at + m - 1] == b_last && (m == 2 || self[(at + 1)..(at + m - 1)].eq(&needle[1..(m - 1)])) {
+                        return Option.Some(at);
+                    }
+                    pos = at + 1;
+                }
+            }
+        }
+        return Option.None;
+    }
+
+    pub fn contains(&self, needle: &[u8]) -> bool {
+        return self.find_slice(needle).is_some();
+    }
 }
 
 fn sum_u16(xs: &[u16]) -> Option<u16> {

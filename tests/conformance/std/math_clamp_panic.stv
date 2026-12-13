@@ -1,0 +1,10 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Assert at math_clamp_panic.stv:8:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+// `math.clamp` panics `Assert` at the caller when `lo > hi`.
+import std.math;
+
+fn main() -> i32 {
+    let _ = math.clamp(1.0, 2.0, 1.0);
+    return 0;
+}
