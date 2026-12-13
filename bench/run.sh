@@ -170,15 +170,19 @@ stages() {
 }
 
 # ---------- build the tools ----------
-say "building stave and gen-corpus (cargo --release)"
-if [ "$ALLOC_COUNT" = 1 ]; then
-  cargo build -q --release --locked --target-dir target/alloc-count -p stave-cli --features stave-cli/alloc-count >&2
-  cargo build -q --release --locked -p gen-corpus >&2
-  STAVE=target/alloc-count/release/stave
+say "building gen-corpus (cargo --release) and preparing stage1"
+cargo build -q --release --locked -p gen-corpus >&2
+if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+  STAVE="$STAVE_STAGE1_BIN"
 else
-  cargo build -q --release --locked -p stave-cli -p gen-corpus >&2
-  STAVE=target/release/stave
+  STAVE=target/stage1-run/stage1
+  if [ ! -x "$STAVE" ]; then
+    mkdir -p target/stage1-run
+    _seed=$(sh tools/ci-step/seed.sh fetch) || die "seed fetch failed"
+    PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build stage1 -o "$STAVE" >&2 || die "stage1 build failed"
+  fi
 fi
+export STAVE_STD_DIR="$PWD"
 GEN=target/release/gen-corpus
 rm -rf "$WORK"
 mkdir -p "$BIN" "$CACHE"

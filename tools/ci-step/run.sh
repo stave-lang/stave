@@ -2,10 +2,6 @@
 # Single entry point for every CI step. Runs on Linux only: tests execute the ELF binaries the
 # compiler produces.
 #   tools/ci-step/run.sh <step> [args...]
-# Env: STAVE_REQUIRE_LEGS=v2,v3,aarch64 makes a native test leg that cannot run here (CPU feature,
-# qemu-aarch64) fail instead of being skipped; CI sets it, unset skips (tests/support/legs.rs).
-# Leg v4 (AVX-512) runs natively or under the Intel SDE `sde64` that STAVE_SDE names; CI does
-# not list it.
 set -eu
 if [ "$(uname -s)" != Linux ]; then
   echo "run.sh: refusing to run on $(uname -s): steps run on Linux" >&2
@@ -20,18 +16,10 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 step="${1:-}"; [ $# -gt 0 ] && shift
 usage() {
-  echo "usage: run.sh fmt|stave-fmt|clippy|build|test|test-shard 1|2|3|4 [ARGS]|interp-gate|interp-gate-slow|rand|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-debug-elf-gate|stage1-guards [SECTION...]|stage1-conformance|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-test [1|2|3|4]|check-gates|check-gates-rest|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
+  echo "usage: run.sh fmt|stave-fmt|clippy|build|test [ARGS]|stage1-rules|stage1-gate|stage1-fmt-gate|stage1-ir-gate [K/N]|stage1-irmut|stage1-opt-gate|stage1-be-gate [UNIT...]|stage1-selfhost-gate|stage1-run-test-gate|stage1-explain-gate|stage1-dump-goldens|stage1-guards [SECTION...]|stage1-conformance|seed fetch|verify|make|verify-rotation|stage1-test|gen|gen-check|gen-stale|lang-budget|dup-gate|check|check-gates|check-gates-rest|unsafe-diff|gpu-ptx-gate|gpu-run|gpu-sanitize|wasm-gate|agent-eval ARGS|bench [ARGS]|cargo ARGS" >&2
   exit 2
 }
-# One tree always tests the same random cases in `test` and `test-shard`: proptest draws them from
-# this seed (the `rand` step draws fresh ones). PROPTEST_RNG_SEED overrides it.
-fixed_seed() { export PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-1}"; }
-# rand_part CASES ARGS..: `cargo test ARGS` with $scale times CASES cases per property.
-rand_part() {
-  cases=$(($1 * scale)); shift
-  PROPTEST_CASES="$cases" cargo test --locked "$@" || rc=1
-}
-# Run a stave CLI command via STAVE_STAGE1_BIN, a seed-built stage1 when SEED is present or crates/ is absent, or stage0.
+# Run a stave CLI command via STAVE_STAGE1_BIN or a seed-built stage1.
 run_stave() {
   if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
     if [ ! -x "$STAVE_STAGE1_BIN" ]; then
@@ -39,7 +27,7 @@ run_stave() {
       exit 2
     fi
     STAVE_STD_DIR="$PWD" "$STAVE_STAGE1_BIN" "$@"
-  elif [ -f "$PWD/tools/seed/SEED" ] || [ ! -d "$PWD/crates/stave-cli" ]; then
+  else
     _s1="$PWD/target/stage1-run/stage1"
     if [ ! -x "$_s1" ]; then
       mkdir -p "$PWD/target/stage1-run"
@@ -47,8 +35,6 @@ run_stave() {
       PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/stage1" -o "$_s1" || exit 1
     fi
     STAVE_STD_DIR="$PWD" "$_s1" "$@"
-  else
-    cargo run -q --locked -p stave-cli -- "$@"
   fi
 }
 # Verify the pinned seed fixed point once and share the resulting stage1 binary across `check` steps.
@@ -64,46 +50,7 @@ case "$step" in
   stave-fmt) run_stave fmt --check std runtime runtime-wasm stage1/src stage1/prims stage1/ir stage1/opt stage1/obj stage1/be stage1/x64 stage1/ptx stage1/wasm stage1/a64 stage1/betool stage1/irmut stage1/gpu_front stage1/gpu_sema stage1/gpu_opt stage1/daemon ;;
   clippy)  cargo clippy --locked --workspace --all-targets -- -D warnings ;;
   build)   cargo build --locked --workspace "$@" ;;
-  test)    fixed_seed; cargo test --locked --workspace "$@" ;;
-  # `test` in four shards: each builds every test binary and starts its own binaries or tests
-  # (tools/ci-step/test-shard.sh). Extra arguments go to cargo.
-  test-shard)
-           case "${1:-}" in 1|2|3|4) shard="$1"; shift ;; *) usage ;; esac
-           fixed_seed
-           STAVE_TEST_SHARD="$shard" cargo test --locked --workspace \
-             --config "target.'cfg(unix)'.runner=['sh', '$PWD/tools/ci-step/test-shard.sh']" "$@" ;;
-  # The accepted programs under borrow tracking (minutes);
-  # `test` leaves this ignored test out.
-  interp-gate)
-           cargo test --locked -p stave-driver --test interp_gate -- --ignored --nocapture --exact \
-             accepted_programs_run_clean_under_borrow_tracking ;;
-  # The same with the slow programs too (nightly).
-  interp-gate-slow)
-           cargo test --locked -p stave-driver --test interp_gate -- --ignored --nocapture --exact \
-             with_the_slow_programs ;;
-  # Every property test at STAVE_RAND_SCALE (default 50) times its usual case count, from a fresh
-  # proptest seed that is printed first: the same PROPTEST_RNG_SEED and scale repeat a run
-  # (nightly). `test` keeps one seed, so a property suite without a part here never sees new
-  # cases. Every part runs even when one fails.
-  rand)
-           scale="${STAVE_RAND_SCALE:-50}"
-           PROPTEST_RNG_SEED="${PROPTEST_RNG_SEED:-$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')}"
-           export PROPTEST_RNG_SEED
-           echo "run.sh rand: PROPTEST_RNG_SEED=$PROPTEST_RNG_SEED STAVE_RAND_SCALE=$scale"
-           rc=0
-           rand_part 200 -p stave-codegen-x64 --lib debug::tests::props::
-           rand_part 200 -p stave-codegen-a64 --test random
-           rand_part 2000 -p stave-codegen-x64 --lib enc::tests::props::
-           rand_part 3000 -p stave-codegen-a64 --lib enc::tests::props::
-           rand_part 3000 -p stave-ir --test fuzz never_panic
-           rand_part 2000 -p stave-ir --test fuzz int_chain_matches_rust
-           rand_part 256 -p stave-syntax --test roundtrip
-           rand_part 400 -p stave-syntax --test fmt
-           rand_part 256 -p stave-sema --test program fuzz::
-           rand_part 128 -p stave-diag --test order
-           rand_part 128 -p stave-obj --test static_elf props::
-           rand_part 256 -p stave-intern --lib
-           exit "$rc" ;;
+  test)    cargo test --locked --workspace "$@" ;;
   # The house rules of stage1 source, by search (no build).
   stage1-rules) sh tools/ci-step/stage1-rules.sh ;;
   # Each generated file's inputs line (line 2) against `sha256sum` of the input files (no build).
@@ -143,15 +90,8 @@ case "$step" in
   # stage1 `explain` against stage0's on every registry code (text and --json), unregistered codes,
   # and the command-line errors and flags.
   stage1-explain-gate) sh tools/ci-step/stage1-explain-gate.sh ;;
-  # `stage1 test` against `stave test` on every directory of tests/conformance (not in `check`).
-  stage1-corpus-diff) sh tools/ci-step/stage1-run-test-gate.sh corpus ;;
-  # `stage1 build` writes the same debug ELF as `stave build` on every program with run
-  # expectations, but for the programs of tools/ci-step/stage1-debug-elf-known.txt (capped; not in
-  # `check`).
-  stage1-debug-elf-gate) sh tools/ci-step/stage1-debug-elf-gate.sh ;;
-  # The file-based guards of the Rust compiler's tests, held to stage1 alone: tests/borrowcheck,
-  # the LANG.md blocks, the effects, loops, and dup goldens, the diagnostic JSON schema, the
-  # syntax limits (`stage1-guards SECTION...` runs the named sections).
+  # The file-based guards of tests/borrowcheck, the LANG.md blocks, the effects, loops, and dup
+  # goldens, the diagnostic JSON schema, and syntax limits (`stage1-guards SECTION...`).
   stage1-guards) sh tools/ci-step/stage1-guards.sh "$@" ;;
   # The conformance corpus (`tests/conformance`, every non-`_` directory): checks every `//~`
   # annotation and `expected.*` expectation with stage1.
@@ -178,14 +118,7 @@ case "$step" in
   # `check` runs the stage1 gates without `cargo`: `check-gates-rest`, `stage1-guards`,
   # `stage1-conformance`, `stage1-gate`, `stage1-test`, `stage1-ir-gate`, `stage1-opt-gate`,
   # `stage1-selfhost-gate`, `stage1-run-test-gate`, `stage1-dump-goldens`, `stage1-be-gate`, and
-  # `wasm-gate`. `check-test` remains for manual or legacy stage0 runs.
-  check-test)
-           case "${1:-}" in
-             ''|1) "$0" fmt; "$0" stave-fmt; "$0" clippy ;;
-             2|3|4) ;;
-             *) usage ;;
-           esac
-           if [ -n "${1:-}" ]; then "$0" test-shard "$1"; else "$0" test; fi ;;
+  # `wasm-gate`.
   check-gates-rest)
            ensure_stage1_bin; "$0" stage1-rules; "$0" stave-fmt; "$0" stage1-fmt-gate; "$0" stage1-explain-gate; "$0" gen-stale; "$0" lang-budget; "$0" dup-gate ;;
   check-gates)
@@ -197,11 +130,18 @@ case "$step" in
   gpu-sanitize) sh tools/ci-step/gpu-sanitize.sh ;;
   wasm-gate) sh tools/ci-step/wasm-gate.sh ;;
   # Scores a directory of answers (`--answers DIR`, `DIR/<task>/answer.stv`) against
-  # tests/agent-eval with the release compiler; the result goes to target/agent-eval/. `test`
+  # tests/agent-eval with stage1; the result goes to target/agent-eval/. `test`
   # runs the self-test over the reference answers.
   agent-eval)
-           cargo build -q --locked --release -p stave-cli -p agent-eval
-           target/release/agent-eval --stave target/release/stave --out target/agent-eval/result.json \
+           cargo build -q --locked --release -p agent-eval
+           ensure_stage1_bin
+           _s1="${STAVE_STAGE1_BIN:-$PWD/target/stage1-run/stage1}"
+           if [ ! -x "$_s1" ]; then
+             mkdir -p "$PWD/target/stage1-run"
+             _seed=$(sh "$PWD/tools/ci-step/seed.sh" fetch) || exit 1
+             PATH="/bin:/usr/bin" STAVE_STD_DIR="$PWD" timeout 1800 "$_seed" build "$PWD/stage1" -o "$_s1" || exit 1
+           fi
+           STAVE_STD_DIR="$PWD" target/release/agent-eval --stave "$_s1" --out target/agent-eval/result.json \
              --work target/agent-eval/work "$@" ;;
   bench)   sh bench/run.sh "$@" ;;
   cargo)   cargo "$@" ;;

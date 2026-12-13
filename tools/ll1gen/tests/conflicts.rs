@@ -210,7 +210,7 @@ fn output_is_byte_identical_across_runs() {
     let src = contract_src();
     let (_, a) = generate(&src, "contracts/grammar.ebnf", &LANGUAGE).expect("generate");
     let (_, b) = generate(&src, "contracts/grammar.ebnf", &LANGUAGE).expect("generate");
-    assert_eq!(a.len(), 7);
+    assert_eq!(a.len(), 3);
     for (x, y) in a.iter().zip(&b) {
         assert_eq!(x.path, y.path);
         assert!(x.content == y.content, "{} differs between runs", x.path);
@@ -264,7 +264,7 @@ fn cli_exits_1_on_unlisted_conflict() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("(Unary, \"Ident\")") && err.contains("Unary -> \"Ident\" \"!\""), "{err}");
-    assert!(!tmp.join(ll1gen::RUST_DIR).exists(), "nothing written on error");
+    assert!(!tmp.join(ll1gen::STAVE_DIR).exists(), "nothing written on error");
 }
 
 #[test]
