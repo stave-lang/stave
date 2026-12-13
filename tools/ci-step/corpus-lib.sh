@@ -22,6 +22,24 @@ corpus_roots() {
   echo "$ROOT/stage1"
 }
 
+# corpus_norm_root FILE: when STAVE_GOLDEN != off, replaces embedded "$ROOT/" paths in IR text
+# with "/stave/" so golden manifests and compiled outputs do not depend on the checkout directory.
+corpus_norm_root() {
+  [ "${STAVE_GOLDEN:-off}" != off ] || return 0
+  [ -n "${ROOT:-}" ] || return 0
+  [ -s "$1" ] || return 0
+  grep -qF "\"$ROOT/" "$1" || return 0
+  awk -v old="\"$ROOT/" -v rep='"/stave/' '{
+    out = ""
+    s = $0
+    while ((i = index(s, old)) > 0) {
+      out = out substr(s, 1, i - 1) rep
+      s = substr(s, i + length(old))
+    }
+    print out s
+  }' "$1" > "$1.norm" && mv "$1.norm" "$1"
+}
+
 # corpus_dump_as LABEL BIN ROOT DIR TARGET MODE FLAGS...: `BIN check ROOT --target TARGET FLAGS
 # --dump-dir DIR`, its stderr in DIR/LABEL.err. An exit of 0, 1 (error diagnostics), or 2 (not
 # implemented) is expected; any other status prints an `ICE` line (a compiler bug). MODE (`debug`
@@ -37,7 +55,11 @@ corpus_dump_as() {
   _status=0
   "$_bin" check "$_root" --target "$_target" "$@" --dump-dir "$_dir" >/dev/null 2>"$_dir/$_label.err" || _status=$?
   case "$_status" in
-    0 | 1 | 2) ;;
+    0 | 1 | 2)
+      for _f in "$_dir/lir.txt" "$_dir/ir.txt" "$_dir/opt.txt"; do
+        corpus_norm_root "$_f"
+      done
+      ;;
     *)
       _why=$({ grep -m1 -E 'internal compiler error|overflowed its stack' "$_dir/$_label.err" || tail -n 3 "$_dir/$_label.err"; } | tr '\n' ' ' | head -c 300)
       echo "ICE $_target $_mode $_root: $_label exit $_status ($_why)"

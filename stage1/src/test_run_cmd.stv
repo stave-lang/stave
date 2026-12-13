@@ -296,7 +296,7 @@ test fn wasm32_test_fns_and_conformance_end_to_end_with_node() {
 
     // 2. Single-file conformance execution on wasm32.
     let conf_stv = f"{work}/conf_ok.stv";
-    io.write_file(conf_stv.as_str(), mem.str_bytes("//~ EXIT 0\nimport std.debug;\nfn main() {\n    debug.assert(2 + 3 == 5, \"ok\");\n}\n")).unwrap();
+    io.write_file(conf_stv.as_str(), mem.str_bytes("//~ EXIT 0\nimport std.debug;\nfn main() {\n    debug.assert(2i32 + 3 == 5, \"ok\");\n}\n")).unwrap();
     let old_std = env.var("STAVE_STD_DIR");
     // Only test conf_run if STAVE_STD_DIR or adjacent library_dir resolves (e.g. via std_dir parent).
     if files.is_file("std/core.stv") || files.is_file("../std/core.stv") {
