@@ -1,0 +1,157 @@
+//~ STDOUT str_lit_patterns.stdout
+//~ EXIT 0
+import std.debug;
+import std.io;
+import std.string;
+
+view struct Token {
+    kind: &str,
+    line: i32,
+}
+
+fn classify_expr(s: &str) -> i32 {
+    return match s {
+        "" => 1,
+        "a" => 2,
+        "ab" => 3,
+        "abc" => 4,
+        "abd" => 5,
+        "\n" => 6,
+        "\x00" => 7,
+        "\\" => 8,
+        "\t\r\"" => 9,
+        "caf\u{e9}" => 10,
+        "\u{1F600}" => 11,
+        _ => 99,
+    };
+}
+
+fn classify_stmt(s: &str) -> i32 {
+    let mut res: i32 = -1;
+    match s {
+        "" => {
+            res = 100;
+        }
+        "\n" => {
+            res = 101;
+        }
+        "\x00a" => {
+            res = 102;
+        }
+        "\\" => {
+            res = 103;
+        }
+        "RGB" => {
+            res = 104;
+        }
+        _ => {
+            res = 199;
+        }
+    }
+    return res;
+}
+
+fn match_refs_or_guard(s: &str, flag: bool) -> i32 {
+    let mut r = s;
+    let r2 = &s;
+    let a: i32 = match &r {
+        "BPC" if flag => 10,
+        "BPC" => 11,
+        "RGB" | "DeviceRGB" => 12,
+        "" | "NONE" => 13,
+        _ => 19,
+    };
+    let b: i32 = match &r2 {
+        "BPC" => 100,
+        _ => 200,
+    };
+    let c: i32 = match &mut r {
+        "DeviceRGB" => 1000,
+        _ => 2000,
+    };
+    return a + b + c;
+}
+
+fn match_nested(o: Option<&str>, pair: (i32, &str), tok: Token) -> i32 {
+    let oa: i32 = match o {
+        Option.Some("BPC") => 1,
+        Option.Some("") => 2,
+        Option.Some(_) => 3,
+        Option.None => 4,
+    };
+    let pa: i32 = match pair {
+        (k, "RGB") => k * 10,
+        (k, "CMYK") | (k, "GRAY") => k * 20,
+        (k, _) => k,
+    };
+    let ta: i32 = match tok {
+        Token.{ kind: "KW", line: n } => n * 100,
+        Token.{ kind: "ID", line: n } | Token.{ kind: "OP", line: n } => n * 1000,
+        _ => -1,
+    };
+    return oa + pa + ta;
+}
+
+fn main() -> i32 {
+    // Heap-built strings test value equality rather than literal pointer equality.
+    let mut dyn_rgb = string.String.new();
+    dyn_rgb.push_str("RG");
+    dyn_rgb.push_str("B");
+    let mut dyn_empty = string.String.new();
+    let mut dyn_bpc = string.String.new();
+    dyn_bpc.push_str("BP");
+    dyn_bpc.push('C');
+    let dyn_nil = string.String.from_str("\x00a");
+    let dyn_emoji = string.String.from_str("\u{1F600}");
+
+    let e0 = classify_expr(dyn_empty.as_str());
+    let e1 = classify_expr("a");
+    let e2 = classify_expr("ab");
+    let e3 = classify_expr("abc");
+    let e4 = classify_expr("abd");
+    let e5 = classify_expr("abe");
+    let e6 = classify_expr("\x0a");
+    let e7 = classify_expr("\0");
+    let e8 = classify_expr("\\");
+    let e9 = classify_expr("\t\r\"");
+    let e10 = classify_expr("café");
+    let e11 = classify_expr(dyn_emoji.as_str());
+    io.print(f"expr {e0} {e1} {e2} {e3} {e4} {e5} {e6} {e7} {e8} {e9} {e10} {e11}\n");
+
+    let s0 = classify_stmt(dyn_empty.as_str());
+    let s1 = classify_stmt("\n");
+    let s2 = classify_stmt(dyn_nil.as_str());
+    let s3 = classify_stmt("\\");
+    let s4 = classify_stmt(dyn_rgb.as_str());
+    let s5 = classify_stmt("RGBA");
+    io.print(f"stmt {s0} {s1} {s2} {s3} {s4} {s5}\n");
+
+    let r0 = match_refs_or_guard(dyn_bpc.as_str(), true);
+    let r1 = match_refs_or_guard(dyn_bpc.as_str(), false);
+    let r2 = match_refs_or_guard(dyn_rgb.as_str(), false);
+    let r3 = match_refs_or_guard("DeviceRGB", false);
+    let r4 = match_refs_or_guard(dyn_empty.as_str(), false);
+    let r5 = match_refs_or_guard("other", true);
+    io.print(f"refs {r0} {r1} {r2} {r3} {r4} {r5}\n");
+
+    let n0 = match_nested(Option.Some(dyn_bpc.as_str()), (3i32, dyn_rgb.as_str()), Token.{ kind: "KW", line: 4 });
+    let n1 = match_nested(Option.Some(dyn_empty.as_str()), (2i32, "CMYK"), Token.{ kind: "OP", line: 5 });
+    let n2 = match_nested(Option.Some("X"), (7i32, "XYZ"), Token.{ kind: "WS", line: 1 });
+    let n3 = match_nested(Option::<&str>.None, (2i32, "GRAY"), Token.{ kind: "ID", line: 3 });
+    io.print(f"nested {n0} {n1} {n2} {n3}\n");
+
+    let lit: i32 = match "BPC" {
+        "BPC" => 7,
+        _ => 0,
+    };
+    io.print(f"lit {lit}\n");
+
+    debug.assert(e0 == 1 && e1 == 2 && e2 == 3 && e3 == 4 && e4 == 5 && e5 == 99, "expr basic");
+    debug.assert(e6 == 6 && e7 == 7 && e8 == 8 && e9 == 9 && e10 == 10 && e11 == 11, "expr escapes");
+    debug.assert(s0 == 100 && s1 == 101 && s2 == 102 && s3 == 103 && s4 == 104 && s5 == 199, "stmt arms");
+    debug.assert(r0 == 2110 && r1 == 2111 && r2 == 2212 && r3 == 1212 && r4 == 2213 && r5 == 2219, "refs or guard");
+    debug.assert(n0 == 431 && n1 == 5042 && n2 == 9 && n3 == 3044 && lit == 7, "nested and lit");
+
+    dyn_empty.push('z');
+    return 0;
+}

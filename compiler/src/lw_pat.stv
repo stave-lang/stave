@@ -106,6 +106,66 @@ impl lw.Lower {
         return true;
     }
 
+    fn str_lit_test(&mut self, x: &lw.In, l0: u32, pe: usize, fail: u32) -> bool {
+        if fail == NONE { return true; }
+        let s_op = self.e_bop.as_slice()[pe];
+        if self.e_base.as_slice()[pe] != lw.B_MEM || self.e_pn.as_slice()[pe] != 0 || self.tab.tag_of(self.e_ty.as_slice()[pe]) != types.TK_STR || s_op == lw.NO {
+            self.internal(l0, "a string literal pattern");
+            return false;
+        }
+        let tok = x.tree.tok.as_slice()[l0 as usize];
+        let q = consteval.quoted_text(x.t, x.set, x.cut, self.it, tok);
+        let mut bs = vec.Vec::<u8>.new();
+        if q.len() < 2 || !consteval.decode_str_bytes(&q[1..q.len() - 1], &mut bs) {
+            self.internal(l0, "string literal bytes");
+            return false;
+        }
+        let us = self.t_usize();
+        let bt = self.t_bool();
+        let len_s = self.op1(irt.IR_T_SLICE_DOT_LEN, us, s_op);
+        let lit_len = self.int(bs.len() as u64);
+        let len_ok = self.op2(irt.IR_T_KW_EQ, bt, len_s, lit_len);
+        if bs.len() == 0 {
+            return self.emit_pat_test(len_ok, fail);
+        }
+        let sid = self.string(x, bs.as_slice());
+        let lit_op = lw.opnd(model.O_STR, sid);
+        let len_l = self.op1(irt.IR_T_SLICE_DOT_LEN, us, lit_op);
+        let u8t = self.t_int(false, types.W_8);
+        let pu8 = self.t_ptr(false, u8t);
+        let hdr = self.create_block();
+        let i = self.add_param(hdr, us);
+        let hdr2 = self.create_block();
+        let body = self.create_block();
+        let step = self.create_block();
+        let cont = self.create_block();
+        let none = vec.Vec::<u64>.new();
+        let z = self.int(0);
+        self.cbr(len_ok, hdr, &[z], fail, none.as_slice());
+        self.switch_to(hdr);
+        let c1 = self.op2(irt.IR_T_KW_LT, bt, i, len_s);
+        self.cbr(c1, hdr2, none.as_slice(), cont, none.as_slice());
+        // Check both slice bounds explicitly so the bounds auditor sees `< slice.len` for each.
+        self.switch_to(hdr2);
+        let c2 = self.op2(irt.IR_T_KW_LT, bt, i, len_l);
+        self.cbr(c2, body, none.as_slice(), fail, none.as_slice());
+        self.switch_to(body);
+        let ptr_s = self.op1(irt.IR_T_SLICE_DOT_PTR, pu8, s_op);
+        let addr_s = self.op2(irt.IR_T_ADDR_DOT_ELEM, pu8, ptr_s, i);
+        let byte_s = self.op1(irt.IR_T_KW_LOAD, u8t, addr_s);
+        let ptr_l = self.op1(irt.IR_T_SLICE_DOT_PTR, pu8, lit_op);
+        let addr_l = self.op2(irt.IR_T_ADDR_DOT_ELEM, pu8, ptr_l, i);
+        let byte_l = self.op1(irt.IR_T_KW_LOAD, u8t, addr_l);
+        let beq = self.op2(irt.IR_T_KW_EQ, bt, byte_s, byte_l);
+        self.cbr(beq, step, none.as_slice(), fail, none.as_slice());
+        self.switch_to(step);
+        let one = self.int(1);
+        let next = self.op2(irt.IR_T_ADD_DOT_WRAP, us, i, one);
+        self.br(hdr, &[next]);
+        self.switch_to(cont);
+        return true;
+    }
+
     // Evaluates one literal child node `l` of a literal or range pattern to an operand of `t`.
     fn pat_lit_opnd(&mut self, x: &lw.In, l: u32, t: u32) -> u64 {
         let a = x.tree.tok.as_slice()[l as usize];
@@ -274,12 +334,6 @@ impl lw.Lower {
             let ks = x.tree.kids.row(qu);
             if ks.len() > 0 && consteval.kind(x.tree, self.base + ks[0] as usize) == K_LITERAL {
                 let l0 = (self.base + ks[0] as usize) as% u32;
-                if consteval.tk(x.t, x.tree.tok.as_slice()[l0 as usize]) == terminals.T_STR_LIT {
-                    self.internal(a, "a string literal pattern");
-                    ok = false;
-                    self.pop_value();
-                    continue;
-                }
                 let (pok, _) = self.peel_place(x, pe, md);
                 if !pok {
                     ok = false;
@@ -288,7 +342,16 @@ impl lw.Lower {
                 }
                 if !skip {
                     let l1 = if ks.len() == 2 then (self.base + ks[1] as usize) as% u32 else NONE;
-                    ok = self.lit_test(x, l0, l1, pe, fail);
+                    if consteval.tk(x.t, x.tree.tok.as_slice()[l0 as usize]) == terminals.T_STR_LIT {
+                        if l1 != NONE {
+                            self.internal(a, "string literal range pattern");
+                            ok = false;
+                        } else {
+                            ok = self.str_lit_test(x, l0, pe, fail);
+                        }
+                    } else {
+                        ok = self.lit_test(x, l0, l1, pe, fail);
+                    }
                 }
                 self.pop_value();
                 continue;

@@ -651,7 +651,19 @@ impl tc_rows.Typeck {
             }
         }
         let l0 = self.base + ks[0] as usize;
-        let (pt, _) = if kind[0] == L_STR then (ty, m) else peel(tab, ty, m);
+        let mut pt = ty;
+        if kind[0] == L_STR {
+            let mut cur = ty;
+            while tab.tag_of(cur) == types.TK_REF && tab.tag_of(tab.b_of(cur)) == types.TK_REF {
+                cur = tab.b_of(cur);
+            }
+            if tab.tag_of(cur) == types.TK_REF && tab.a_of(cur) == 0 && tab.tag_of(tab.b_of(cur)) == types.TK_STR {
+                pt = cur;
+            }
+        } else {
+            let (p, _) = peel(tab, ty, m);
+            pt = p;
+        }
         if pt == ERR {
             self.rejected(slot);
             return;
@@ -689,7 +701,8 @@ impl tc_rows.Typeck {
                 return;
             }
         }
-        if !scalar_eq(tab, pt) {
+        let str_lit = nl == 1 && kind[0] == L_STR && tag == types.TK_REF && tab.a_of(pt) == 0 && tab.tag_of(tab.b_of(pt)) == types.TK_STR;
+        if !str_lit && !scalar_eq(tab, pt) {
             self.no_eq_pattern(tab, n, pt);
             self.rejected(slot);
             return;
@@ -729,7 +742,24 @@ impl tc_rows.Typeck {
             self.set_ctor(slot, tc_useful.C_BOOL, 0, vl[0], 0, 0);
             return;
         }
-        let (h, known) = node_hash(set, t, cut, self.it, tree, n);
+        let mut h: u64 = 0;
+        let mut known = false;
+        if nl == 1 && kind[0] == L_STR {
+            let q = consteval.quoted_text(t, set, cut, self.it, tree.tok.as_slice()[l0]);
+            let mut bs = vec.Vec::<u8>.new();
+            if q.len() >= 2 && consteval.decode_str_bytes(&q[1..q.len() - 1], &mut bs) {
+                h = 14695981039346656037u64;
+                for b in bs.as_slice() {
+                    h = (h ^ (*b as u64)) *% 1099511628211u64;
+                }
+                h = (h ^ (bs.len() as u64)) *% 1099511628211u64;
+                known = true;
+            }
+        } else {
+            let (nh, nk) = node_hash(set, t, cut, self.it, tree, n);
+            h = nh;
+            known = nk;
+        }
         if known {
             self.set_ctor(slot, tc_useful.C_OPAQUE, 0, h, 0, 0);
         } else {

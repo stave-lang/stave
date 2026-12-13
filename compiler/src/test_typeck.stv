@@ -328,3 +328,17 @@ test fn diag_display_handles_sentinel_types() {
         debug.assert(text.eq_str(out.as_slice(), "_"), "sentinel type displays as _");
     }
 }
+
+test fn str_literal_pattern_exhaustiveness_and_duplicates() {
+    let (d_ok, _) = check_diags("import std.core;\nfn ok(s: &str, mut ms: &str, f: bool) -> i32 {\n    let a = match &s {\n        \"\" => 0,\n        \"BPC\" if f => 1,\n        \"RGB\" | \"DeviceRGB\" => 2,\n        _ => 3,\n    };\n    let b = match &mut ms {\n        \"\\n\" => 1,\n        _ => 0,\n    };\n    return a + b;\n}\nfn main() {}\n");
+    debug.assert(d_ok.len() == 0, "exhaustive string literal patterns on &str, &&str, &mut &str compile cleanly");
+
+    let (d_miss, _) = check_diags("fn miss(s: &str) -> i32 {\n    return match s {\n        \"RGB\" => 1,\n    };\n}\nfn main() {}\n");
+    debug.assert(d_miss.len() == 1 && test_ffi_check.count(&d_miss, 300) == 1, "missing wildcard on &str match reports E0300");
+
+    let (d_dup, _) = check_diags("fn dup(s: &str) -> i32 {\n    return match s {\n        \"\\n\" => 1,\n        \"\\x0a\" => 2,\n        \"A\" => 3,\n        \"\\x41\" => 4,\n        _ => 5,\n    };\n}\nfn main() {}\n");
+    debug.assert(d_dup.len() == 2 && test_ffi_check.count(&d_dup, 301) == 2, "equivalent escaped string literals trigger E0301");
+
+    let (d_ty, _) = check_diags("fn bad(u: &u32, s: &str) -> i32 {\n    let a = match u {\n        \"a\" => 1,\n        _ => 2,\n    };\n    let b = match s {\n        \"a\"..\"c\" => 1,\n        _ => 2,\n    };\n    return a + b;\n}\nfn main() {}\n");
+    debug.assert(test_ffi_check.count(&d_ty, 201) >= 1 && test_ffi_check.count(&d_ty, 206) == 1, "mismatched &u32 pattern reports E0201 and string range reports E0206");
+}

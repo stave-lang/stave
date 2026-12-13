@@ -422,7 +422,7 @@ test fn break_in_a_tail_clause() {
 }
 
 test fn casts_operators_and_patterns() {
-    let (d, _) = check("struct P { x: u32 }\nfn f(a: u64, b: f32, p: P, q: P, s: &str) {\n    let c = a as u32;\n    let e = b +% b;\n    let g = p == q;\n    let h = a[0];\n    match s {\n        \"x\" => {}\n        _ => {}\n    }\n}\nfn main() {}\n");
+    let (d, _) = check("struct P { x: u32 }\nfn f(a: u64, b: f32, p: P, q: P, s: &str) {\n    let c = a as u32;\n    let e = b +% b;\n    let g = p == q;\n    let h = a[0];\n    match s {\n        \"x\"..\"y\" => {}\n        _ => {}\n    }\n}\nfn main() {}\n");
     let m = messages(&d);
     let ms = m.as_slice();
     debug.assert(d.len() == 5, "one diagnostic per error");
