@@ -19,6 +19,7 @@ import std.idx;
 import std.mem;
 import std.vec;
 import traps;
+import umap;
 import wcheck;
 import witness;
 import wremove;
@@ -47,6 +48,7 @@ pub struct CallFindings {
     pub site: vec.Vec<u32>,
     pub clause_site: vec.Vec<u32>,
     pub fact_sites: ragged.Ragged<u32>,
+    pub root_generic: vec.Vec<bool>,
 }
 
 pub struct Elided {
@@ -86,6 +88,7 @@ pub fn call_findings_new() -> CallFindings {
         site: vec.Vec::<u32>.new(),
         clause_site: vec.Vec::<u32>.new(),
         fact_sites: ragged.Ragged::<u32>.new(),
+        root_generic: vec.Vec::<bool>.new(),
     };
 }
 
@@ -125,18 +128,224 @@ fn is_fail_block(m: &model.Module, bm: &bfacts_fold.BodyMap, t: usize, kr: u32, 
     return m.ins_op.as_slice()[row] == ops.IR_T_KW_CALL && bfacts_fold.fail_clause(m, row, kr, ke) != bfacts_fold.CL_NONE;
 }
 
-// Failure call of the contract check whose true-branch target is `block` when `sk == SRC_BRANCH`.
-fn contract_branch(m: &model.Module, bm: &bfacts_fold.BodyMap, sk: u8, sa: u32, kr: u32, ke: u32) -> u32 {
-    if sk != witness.SRC_BRANCH { return NONE; }
+struct SpanPrep {
+    fail_blk: vec.Vec<bool>,
+    cb_target: vec.Vec<u32>,
+    src_target: vec.Vec<u32>,
+}
+
+fn span_prep_new(m: &model.Module, bm: &bfacts_fold.BodyMap, kr: u32, ke: u32) -> SpanPrep {
+    let mut fail_blk = col.filled(bm.nb, false);
+    for bi in 0..bm.nb {
+        fail_blk.as_mut_slice()[bi] = is_fail_block(m, bm, bi, kr, ke);
+    }
+    let mut cb_target = col.filled(bm.nb, NONE);
+    let mut src_target = col.filled(bm.nb, NONE);
     for bi in 0..bm.nb {
         let b = bm.blo + bi;
         if m.blk_tkind.as_slice()[b] != model.TM_CBR || m.blk_tgt_n.as_slice()[b] < 2 { continue; }
         let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-        if m.tgt_blk.as_slice()[tl] != sa { continue; }
-        let fb = m.tgt_blk.as_slice()[tl + 1] as usize;
-        if is_fail_block(m, bm, fb, kr, ke) {
-            return bm.blk_ilo.as_slice()[fb];
+        let tt = m.tgt_blk.as_slice()[tl] as usize;
+        let ft = m.tgt_blk.as_slice()[tl + 1] as usize;
+        if tt < bm.nb && ft < bm.nb && fail_blk.as_slice()[ft] && cb_target.as_slice()[tt] == NONE {
+            cb_target.as_mut_slice()[tt] = bm.blk_ilo.as_slice()[ft];
         }
+        let top = m.blk_topnd.as_slice()[b];
+        if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
+            let v = m.opnd_id.as_slice()[top as usize] as usize;
+            let di = if v < bm.nv then bm.def_inst.as_slice()[v] else NONE;
+            if di != NONE {
+                if tt < bm.nb && src_target.as_slice()[tt] == NONE {
+                    src_target.as_mut_slice()[tt] = di;
+                }
+                if ft < bm.nb && src_target.as_slice()[ft] == NONE {
+                    src_target.as_mut_slice()[ft] = di;
+                }
+            }
+        }
+    }
+    return SpanPrep.{ fail_blk: fail_blk, cb_target: cb_target, src_target: src_target };
+}
+
+struct TrapsPrep {
+    fail_pred: vec.Vec<u32>,
+    dom_start: vec.Vec<u32>,
+    blk_traps: vec.Vec<bool>,
+    seen_stamp: vec.Vec<u32>,
+    stamp: u32,
+    quiet_state: vec.Vec<u8>,
+    work: vec.Vec<usize>,
+}
+
+fn traps_prep_new(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    g: &cfg.Cfg,
+    fail_blk: &[bool],
+    kr: u32,
+    ke: u32,
+) -> TrapsPrep {
+    let mut fail_pred = col.filled(bm.nb, NONE);
+    let mut prior_target = col.filled(bm.nb, false);
+    for bi in 0..bm.nb {
+        let b = bm.blo + bi;
+        if m.blk_tkind.as_slice()[b] != model.TM_CBR || m.blk_tgt_n.as_slice()[b] < 2 { continue; }
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tt = m.tgt_blk.as_slice()[tl] as usize;
+        let ft = m.tgt_blk.as_slice()[tl + 1] as usize;
+        if ft < bm.nb && fail_pred.as_slice()[ft] == NONE {
+            fail_pred.as_mut_slice()[ft] = bi as% u32;
+        }
+        if tt < bm.nb && ft < bm.nb && fail_blk[ft] {
+            prior_target.as_mut_slice()[tt] = true;
+        }
+    }
+    let mut dom_start = col.filled(bm.nb, 0u32);
+    for bi in 0..bm.nb {
+        if prior_target.as_slice()[bi] {
+            dom_start.as_mut_slice()[bi] = bi as% u32;
+        }
+    }
+    for ri in 0..g.rpo.len() {
+        let t = g.rpo.as_slice()[ri] as usize;
+        if t >= bm.nb || prior_target.as_slice()[t] { continue; }
+        let d = if t < g.idom.len() then g.idom.as_slice()[t] else NONE;
+        if d != NONE && (d as usize) != t && (d as usize) < bm.nb {
+            let ds = dom_start.as_slice()[d as usize];
+            dom_start.as_mut_slice()[t] = ds;
+        }
+    }
+    let vlo = m.fn_val_lo.as_slice()[bm.f] as usize;
+    let mut blk_traps = col.filled(bm.nb, false);
+    for bi in 0..bm.nb {
+        let b = bm.blo + bi;
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let inn = m.blk_ins_n.as_slice()[b] as usize;
+        for row in il..il + inn {
+            if m.ins_op.as_slice()[row] == ops.IR_T_KW_CALL || traps.trap_in_fn(m, vlo, bm.clo, row, kr, ke).0 {
+                blk_traps.as_mut_slice()[bi] = true;
+                break;
+            }
+        }
+    }
+    return TrapsPrep.{
+        fail_pred: fail_pred,
+        dom_start: dom_start,
+        blk_traps: blk_traps,
+        seen_stamp: col.filled(bm.nb, 0u32),
+        stamp: 0,
+        quiet_state: col.filled(bm.nb, 0u8),
+        work: vec.Vec::<usize>.new(),
+    };
+}
+
+fn has_unbounded_trap(
+    prep: &mut TrapsPrep,
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    fail_blk: &[bool],
+    start: usize,
+) -> bool {
+    prep.stamp = prep.stamp + 1;
+    let st = prep.stamp;
+    prep.work.clear();
+    prep.seen_stamp.as_mut_slice()[start] = st;
+    prep.work.push(start);
+    while prep.work.len() > 0 {
+        let cur = prep.work.as_slice()[prep.work.len() - 1];
+        prep.work.truncate(prep.work.len() - 1);
+        if prep.blk_traps.as_slice()[cur] { return true; }
+        let b = bm.blo + cur;
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        for ti in tl..tl + tn {
+            let s = m.tgt_blk.as_slice()[ti] as usize;
+            if s < bm.nb && prep.seen_stamp.as_slice()[s] != st && !fail_blk[s] {
+                prep.seen_stamp.as_mut_slice()[s] = st;
+                prep.work.push(s);
+            }
+        }
+    }
+    return false;
+}
+
+fn conjunct_traps_prep(
+    prep: &mut TrapsPrep,
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    fail_blk: &[bool],
+    call: u32,
+) -> bool {
+    if (call as usize) >= bm.ni { return true; }
+    let fb = bm.block_of.as_slice()[call as usize] as usize;
+    if fb >= bm.nb { return true; }
+    let p = prep.fail_pred.as_slice()[fb] as usize;
+    if p >= bm.nb { return true; }
+    let start = prep.dom_start.as_slice()[p] as usize;
+    let qs = prep.quiet_state.as_slice()[start];
+    if qs == 2 { return false; }
+    if qs == 1 {
+        if !has_unbounded_trap(prep, m, bm, fail_blk, start) {
+            prep.quiet_state.as_mut_slice()[start] = 2;
+            return false;
+        }
+        prep.quiet_state.as_mut_slice()[start] = 3;
+    }
+    prep.stamp = prep.stamp + 1;
+    let st = prep.stamp;
+    prep.work.clear();
+    prep.seen_stamp.as_mut_slice()[start] = st;
+    prep.work.push(start);
+    while prep.work.len() > 0 {
+        let cur = prep.work.as_slice()[prep.work.len() - 1];
+        prep.work.truncate(prep.work.len() - 1);
+        if prep.blk_traps.as_slice()[cur] { return true; }
+        if cur == p { continue; }
+        let b = bm.blo + cur;
+        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+        let tn = m.blk_tgt_n.as_slice()[b] as usize;
+        for ti in tl..tl + tn {
+            let s = m.tgt_blk.as_slice()[ti] as usize;
+            if s < bm.nb && prep.seen_stamp.as_slice()[s] != st && !fail_blk[s] {
+                prep.seen_stamp.as_mut_slice()[s] = st;
+                prep.work.push(s);
+            }
+        }
+    }
+    if qs == 0 {
+        prep.quiet_state.as_mut_slice()[start] = 1;
+    }
+    return false;
+}
+
+fn contract_branch_prep(sp: &SpanPrep, sk: u8, sa: u32) -> u32 {
+    if sk != witness.SRC_BRANCH || (sa as usize) >= sp.cb_target.len() { return NONE; }
+    return sp.cb_target.as_slice()[sa as usize];
+}
+
+fn source_inst_prep(bm: &bfacts_fold.BodyMap, sp: &SpanPrep, sk: u8, sa: u32) -> u32 {
+    if sk == witness.SRC_BRANCH {
+        if (sa as usize) >= sp.src_target.len() { return NONE; }
+        return sp.src_target.as_slice()[sa as usize];
+    }
+    if sk == witness.SRC_RANGE {
+        let v = sa as usize;
+        return if v < bm.nv then bm.def_inst.as_slice()[v] else NONE;
+    }
+    if sk == witness.SRC_REQUIRES { return NONE; }
+    if sk == witness.SRC_ASSERT
+        || sk == witness.SRC_CHECK
+        || sk == witness.SRC_ARITH
+        || sk == witness.SRC_SLICE_LEN
+        || sk == witness.SRC_SLICE_MAKE
+        || sk == witness.SRC_SUB_SAT
+        || sk == witness.SRC_BITS
+        || sk == witness.SRC_CAST
+        || sk == witness.SRC_FIELD_LOAD
+        || sk == witness.SRC_GETTER
+        || sk == witness.SRC_ENSURES
+        || sk == witness.SRC_ARG {
+        return sa;
     }
     return NONE;
 }
@@ -182,11 +391,10 @@ pub fn source_inst(m: &model.Module, bm: &bfacts_fold.BodyMap, sk: u8, sa: u32) 
 fn push_span_sites(
     m: &model.Module,
     bm: &bfacts_fold.BodyMap,
+    sp: &SpanPrep,
     w: &witness.FnWitness,
     elo: u32,
     en: u32,
-    kr: u32,
-    ke: u32,
     facts: &mut vec.Vec<u32>,
 ) {
     let lo = elo as usize;
@@ -196,12 +404,12 @@ fn push_span_sites(
     for ei in lo..hi {
         let sk = w.e_sk.as_slice()[ei];
         let sa = w.e_sa.as_slice()[ei];
-        let cb = contract_branch(m, bm, sk, sa, kr, ke);
+        let cb = contract_branch_prep(sp, sk, sa);
         let mut s = fn_site;
         if cb != NONE {
             s = inst_site(m, bm, cb);
         } else {
-            let si = source_inst(m, bm, sk, sa);
+            let si = source_inst_prep(bm, sp, sk, sa);
             if si != NONE { s = inst_site(m, bm, si); }
         }
         if s != NONE {
@@ -215,6 +423,20 @@ fn push_span_sites(
             if !seen_s { facts.push(s); }
         }
     }
+}
+
+fn cbr_false_pred_matches(m: &model.Module, bm: &bfacts_fold.BodyMap, bi: usize, fb: usize) -> bool {
+    let b = bm.blo + bi;
+    if m.blk_tkind.as_slice()[b] != model.TM_CBR || m.blk_tgt_n.as_slice()[b] < 2 { return false; }
+    let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+    return m.tgt_blk.as_slice()[tl + 1] as usize == fb;
+}
+
+fn has_prior_contract(m: &model.Module, bm: &bfacts_fold.BodyMap, bi: usize, t: usize, kr: u32, ke: u32) -> bool {
+    let b = bm.blo + bi;
+    if m.blk_tkind.as_slice()[b] != model.TM_CBR || m.blk_tgt_n.as_slice()[b] < 2 { return false; }
+    let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+    return m.tgt_blk.as_slice()[tl] as usize == t && is_fail_block(m, bm, m.tgt_blk.as_slice()[tl + 1] as usize, kr, ke);
 }
 
 // Whether evaluating the conjunct whose failure call is `call` can trap or execute a call,
@@ -232,11 +454,18 @@ pub fn conjunct_traps(
     let fb = bm.block_of.as_slice()[call as usize] as usize;
     if fb >= bm.nb { return true; }
     let mut p = NONE as usize;
-    for bi in 0..bm.nb {
-        let b = bm.blo + bi;
-        if m.blk_tkind.as_slice()[b] == model.TM_CBR && m.blk_tgt_n.as_slice()[b] >= 2 {
-            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-            if m.tgt_blk.as_slice()[tl + 1] as usize == fb {
+    if fb < g.reach.len() && g.reach.as_slice()[fb] {
+        let ps = g.preds(fb);
+        for pi in 0..ps.len() {
+            let bi = ps[pi] as usize;
+            if cbr_false_pred_matches(m, bm, bi, fb) {
+                p = bi;
+                break;
+            }
+        }
+    } else {
+        for bi in 0..bm.nb {
+            if cbr_false_pred_matches(m, bm, bi, fb) {
                 p = bi;
                 break;
             }
@@ -247,11 +476,17 @@ pub fn conjunct_traps(
     let mut t = p;
     while t < bm.nb {
         let mut entered = false;
-        for bi in 0..bm.nb {
-            let b = bm.blo + bi;
-            if m.blk_tkind.as_slice()[b] == model.TM_CBR && m.blk_tgt_n.as_slice()[b] >= 2 {
-                let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-                if m.tgt_blk.as_slice()[tl] as usize == t && is_fail_block(m, bm, m.tgt_blk.as_slice()[tl + 1] as usize, kr, ke) {
+        if t < g.reach.len() && g.reach.as_slice()[t] {
+            let ps = g.preds(t);
+            for pi in 0..ps.len() {
+                if has_prior_contract(m, bm, ps[pi] as usize, t, kr, ke) {
+                    entered = true;
+                    break;
+                }
+            }
+        } else {
+            for bi in 0..bm.nb {
+                if has_prior_contract(m, bm, bi, t, kr, ke) {
                     entered = true;
                     break;
                 }
@@ -265,6 +500,7 @@ pub fn conjunct_traps(
         if d == NONE || d as usize == t { break; }
         t = d as usize;
     }
+    let vlo = m.fn_val_lo.as_slice()[bm.f] as usize;
     let mut seen = col.filled(bm.nb, false);
     let mut work = vec.Vec::<usize>.new();
     seen.as_mut_slice()[start] = true;
@@ -276,7 +512,7 @@ pub fn conjunct_traps(
         let il = m.blk_ins_lo.as_slice()[b] as usize;
         let inn = m.blk_ins_n.as_slice()[b] as usize;
         for row in il..il + inn {
-            if m.ins_op.as_slice()[row] == ops.IR_T_KW_CALL || traps.trap_of(m, bm.blo, bm.clo, row, kr, ke).0 {
+            if m.ins_op.as_slice()[row] == ops.IR_T_KW_CALL || traps.trap_in_fn(m, vlo, bm.clo, row, kr, ke).0 {
                 return true;
             }
         }
@@ -307,7 +543,8 @@ fn ensures_ret_site(m: &model.Module, bm: &bfacts_fold.BodyMap, inst: u32, claus
 fn push_finding(
     m: &model.Module,
     bm: &bfacts_fold.BodyMap,
-    g: &cfg.Cfg,
+    sp: &SpanPrep,
+    tp: &mut TrapsPrep,
     w: &witness.FnWitness,
     inst: u32,
     clause: u8,
@@ -316,22 +553,20 @@ fn push_finding(
     en: u32,
     alo: u32,
     an: u32,
-    kr: u32,
-    ke: u32,
     facts: &mut vec.Vec<u32>,
     out: &mut Findings,
 ) {
     facts.clear();
-    push_span_sites(m, bm, w, elo, en, kr, ke, facts);
+    push_span_sites(m, bm, sp, w, elo, en, facts);
     if !refuted && an > 0 {
-        push_span_sites(m, bm, w, alo, an, kr, ke, facts);
+        push_span_sites(m, bm, sp, w, alo, an, facts);
     }
     out.func.push(w.func);
     out.clause.push(clause);
     out.refuted.push(refuted);
     out.site.push(inst_site(m, bm, inst));
     out.ret_site.push(ensures_ret_site(m, bm, inst, clause));
-    out.traps.push(conjunct_traps(m, bm, g, inst, kr, ke));
+    out.traps.push(conjunct_traps_prep(tp, m, bm, sp.fail_blk.as_slice(), inst));
     out.fact_sites.push_row(facts.as_slice());
 }
 
@@ -350,13 +585,16 @@ pub fn findings_in(m: &model.Module, p: &bprove.Proved, kr: u32, ke: u32, out: &
     if !has_any { return; }
     let bm = bfacts_fold.body_map(m, f);
     let g = cfg.of(m, f);
+    let sp = span_prep_new(m, &bm, kr, ke);
+    let mut tp = traps_prep_new(m, &bm, &g, sp.fail_blk.as_slice(), kr, ke);
     let mut facts = vec.Vec::<u32>.new();
     for k in 0..p.w.rm_inst.len() {
         if p.pkind.as_slice()[k] != bprove.PK_CLAUSE { continue; }
         push_finding(
             m,
             &bm,
-            &g,
+            &sp,
+            &mut tp,
             &p.w,
             p.w.rm_inst.as_slice()[k],
             p.pa.as_slice()[k] as% u8,
@@ -365,8 +603,6 @@ pub fn findings_in(m: &model.Module, p: &bprove.Proved, kr: u32, ke: u32, out: &
             p.w.rm_en.as_slice()[k],
             p.w.rm_alo.as_slice()[k],
             p.w.rm_an.as_slice()[k],
-            kr,
-            ke,
             &mut facts,
             out,
         );
@@ -375,7 +611,8 @@ pub fn findings_in(m: &model.Module, p: &bprove.Proved, kr: u32, ke: u32, out: &
         push_finding(
             m,
             &bm,
-            &g,
+            &sp,
+            &mut tp,
             &p.w,
             p.w.rf_inst.as_slice()[k],
             p.ref_clause.as_slice()[k],
@@ -384,8 +621,6 @@ pub fn findings_in(m: &model.Module, p: &bprove.Proved, kr: u32, ke: u32, out: &
             p.w.rf_en.as_slice()[k],
             0,
             0,
-            kr,
-            ke,
             &mut facts,
             out,
         );
@@ -413,6 +648,27 @@ fn callee_clause_site(m: &model.Module, cl: &witness.Claims, callee: usize, row:
     return inst_site(m, &cbm, q);
 }
 
+// Per-fn flag of functions whose root instance id belongs to a single-element generic `fn_inst`.
+pub fn generic_roots(m: &model.Module) -> vec.Vec<bool> {
+    let nf = m.fns();
+    let mut out = col.filled(nf, false);
+    let mut roots = umap.Map.new();
+    for g in 0..nf {
+        if !m.is_generic(g) { continue; }
+        let gi = m.fn_inst.row(g);
+        if gi.len() == 1 {
+            let _ = roots.insert(gi[0] as u64, 1);
+        }
+    }
+    for f in 0..nf {
+        let inst = m.fn_inst.row(f);
+        if inst.len() > 0 && roots.get(inst[0] as u64) != NONE {
+            out.as_mut_slice()[f] = true;
+        }
+    }
+    return out;
+}
+
 pub fn call_findings_in(
     m: &model.Module,
     p: &bprove.Proved,
@@ -423,7 +679,11 @@ pub fn call_findings_in(
 ) {
     let f = p.w.func as usize;
     if f >= m.fns() || !m.has_body(f) || p.w.cr_inst.len() == 0 { return; }
+    if out.root_generic.len() != m.fns() {
+        out.root_generic = generic_roots(m);
+    }
     let bm = bfacts_fold.body_map(m, f);
+    let sp = span_prep_new(m, &bm, kr, ke);
     let mut facts = vec.Vec::<u32>.new();
     for k in 0..p.w.cr_inst.len() {
         let q = p.w.cr_inst.as_slice()[k] as usize;
@@ -435,7 +695,7 @@ pub fn call_findings_in(
         let callee = m.opnd_id.as_slice()[ol];
         let csite = callee_clause_site(m, cl, callee as usize, p.w.cr_row.as_slice()[k] as usize, kr, ke);
         facts.clear();
-        push_span_sites(m, &bm, &p.w, p.w.cr_elo.as_slice()[k], p.w.cr_en.as_slice()[k], kr, ke, &mut facts);
+        push_span_sites(m, &bm, &sp, &p.w, p.w.cr_elo.as_slice()[k], p.w.cr_en.as_slice()[k], &mut facts);
         out.func.push(p.w.func);
         out.callee.push(callee);
         out.site.push(p.w.cr_site.as_slice()[k]);
@@ -481,6 +741,9 @@ pub fn call_reported(m: &model.Module, uncallable_fns: &[bool], calls: &CallFind
     let callee = calls.callee.as_slice()[idx] as usize;
     if f >= m.fns() || m.is_generic(f) { return false; }
     if callee < uncallable_fns.len() && uncallable_fns[callee] { return false; }
+    if calls.root_generic.len() == m.fns() {
+        return !calls.root_generic.as_slice()[f];
+    }
     let inst = m.fn_inst.row(f);
     if inst.len() > 0 {
         let root = inst[0];
@@ -585,6 +848,7 @@ pub fn remove_proven_checks(m: &mut model.Module, whole: bool) -> Result<CheckRe
     let cl = if has_cr then bsummary.claims_all(&*m, pids.req_fail, pids.ens_fail) else bsummary.claims_new(0);
     let mut found = findings_new();
     let mut calls = call_findings_new();
+    calls.root_generic = generic_roots(&*m);
     for k in 0..proved.len() {
         findings_in(&*m, &proved.as_slice()[k], pids.req_fail, pids.ens_fail, &mut found);
         call_findings_in(&*m, &proved.as_slice()[k], &cl, pids.req_fail, pids.ens_fail, &mut calls);

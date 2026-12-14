@@ -489,3 +489,83 @@ test fn dead_scalar_float_ops_are_removed() {
     ];
     debug.assert(based(&lines, &out), "unused scalar float ops have removable=float and are deleted");
 }
+
+test fn saturates_u64_slot_and_budget_sums() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 int u 8",
+        "type t2 array t1 9223372036854775808",
+        "type t3 ref mut t2",
+        "fn @0 m.two_huge(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t3",
+        "  %2 = slot t3",
+        "  ret %0",
+        "}",
+        "fn @1 m.one_huge(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = slot t3",
+        "  ret %0",
+        "}",
+        "fn @2 m.top(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  %1 = call t0 @0 %0",
+        "  %2 = call t0 @1 %1",
+        "  %3 = call t0 @1 %2",
+        "  ret %3",
+        "}",
+    ];
+    let ld = loaded(&lines);
+    let mut fx = facts.build(&ld.m);
+    let u64_max: u64 = 18446744073709551615;
+    let half_plus: u64 = 9223372036854775808;
+    debug.assert(fx.slot0.as_slice().eq(&[u64_max, half_plus, 0]), "two 2^63-byte slots saturate slot0 to u64 max");
+
+    let want_def = [
+        "round 1",
+        "fn @0 size 0 closed 0 slots 18446744073709551615 level 0",
+        "fn @1 size 0 closed 0 slots 9223372036854775808 level 0",
+        "fn @2 size 9 closed 9 slots 0 level 1",
+        "site @2 b0 0 @0 0 slots",
+        "site @2 b0 1 @1 0 slots",
+        "site @2 b0 2 @1 0 slots",
+    ];
+    debug.assert(dumps(&lines, &decide.Limits.table(), &want_def), "default slot_callee rejects huge callees without trapping");
+
+    let mut lim_callee = decide.Limits.table();
+    debug.assert(lim_callee.set(mem.str_bytes("slot_callee"), u64_max), "set slot_callee max");
+    let want_budget = [
+        "round 1",
+        "fn @0 size 0 closed 0 slots 18446744073709551615 level 0",
+        "fn @1 size 0 closed 0 slots 9223372036854775808 level 0",
+        "fn @2 size 9 closed 9 slots 0 level 1",
+        "site @2 b0 0 @0 0 budget",
+        "site @2 b0 1 @1 0 budget",
+        "site @2 b0 2 @1 0 budget",
+    ];
+    debug.assert(dumps(&lines, &lim_callee, &want_budget), "slot_callee = u64 max saturates sum_z at budget check");
+
+    let mut lim_both = lim_callee;
+    debug.assert(lim_both.set(mem.str_bytes("slot_caller"), u64_max), "set slot_caller max");
+    let want_inline = [
+        "round 1",
+        "fn @0 size 0 closed 0 slots 18446744073709551615 level 0",
+        "fn @1 size 0 closed 0 slots 9223372036854775808 level 0",
+        "fn @2 size 9 closed 0 slots 18446744073709551615 level 1",
+        "site @2 b0 0 @0 0 inline",
+        "site @2 b0 1 @1 0 inline",
+        "site @2 b0 2 @1 0 inline",
+    ];
+    debug.assert(dumps(&lines, &lim_both, &want_inline), "slot_caller = u64 max saturates sb without trapping");
+
+    let mut lim_size = lim_both;
+    debug.assert(lim_size.set(mem.str_bytes("threshold"), u64_max), "set threshold max");
+    debug.assert(lim_size.set(mem.str_bytes("cap"), u64_max), "set cap max");
+    fx.size0.as_mut_slice()[0] = half_plus + 100;
+    fx.size0.as_mut_slice()[1] = half_plus - 4;
+    fx.size0.as_mut_slice()[2] = 9;
+    let d = decide.decide(&ld.m, &fx, &lim_size);
+    debug.assert(d.verdict.as_slice().eq(&[facts.V_BUDGET, facts.V_INLINE, facts.V_INLINE]), "sum_a saturates without wrapping back under room");
+    debug.assert(d.closed.as_slice()[2] == u64_max - 6, "size0 + grow saturates before subtracting calls * call_saved");
+}

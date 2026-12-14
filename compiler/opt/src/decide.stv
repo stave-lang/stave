@@ -113,18 +113,18 @@ pub fn decide(m: &model.Module, fx: &facts.Facts, lim: &Limits) -> Decision {
             let g = fx.site_g.as_slice()[r] as usize;
             let s = d.closed.as_slice()[g];
             let z = d.slots.as_slice()[g];
-            sum_a = sum_a + (if s > lim.call_saved then s - lim.call_saved else 0);
-            sum_z = sum_z + z;
+            sum_a = sum_a +| (if s > lim.call_saved then s - lim.call_saved else 0);
+            sum_z = sum_z +| z;
             if sum_a <= room && sum_z <= lim.slot_caller {
                 d.verdict.as_mut_slice()[r] = facts.V_INLINE;
-                grow = grow + s;
+                grow = grow +| s;
                 calls = calls + 1;
-                sb = sb + z;
+                sb = sb +| z;
             } else {
                 d.verdict.as_mut_slice()[r] = facts.V_BUDGET;
             }
         }
-        let up = size0 + grow;
+        let up = size0 +| grow;
         debug.assert(up >= calls * lim.call_saved, "a closed size is never negative (K3)");
         d.closed.as_mut_slice()[f] = up - calls * lim.call_saved;
         d.slots.as_mut_slice()[f] = sb;

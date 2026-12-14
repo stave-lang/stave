@@ -1327,3 +1327,245 @@ test fn opt_level_reload_roots_paths_and_writes() {
     debug.assert(more_unguarded(reload_body("cast t10 %3", "  %20 = intrinsic.thread_block t0\n", "").as_slice(), true) == 1, "an intrinsic between the reads");
     debug.assert(more_unguarded(ok.as_slice(), false) == 1, "a module that names no UnsafeCell");
 }
+
+test fn dom_check_rollback_and_min_const() {
+    let body = text_of(&[
+        "fn @0 app.f(t4, t0, t2) -> t1 {",
+        "b0(%0: t4, %1: t0, %2: t2):",
+        "  cbr %2 b1() b2()",
+        "b1():",
+        "  check.bounds () %1 4",
+        "  %3 = addr.elem t5 %0 %1",
+        "  %4 = load t1 %3",
+        "  ret %4",
+        "b2():",
+        "  check.bounds () %1 5",
+        "  %5 = addr.elem t5 %0 %1",
+        "  %6 = load t1 %5",
+        "  cbr %2 b3() b4()",
+        "b3():",
+        "  check.bounds () %1 3",
+        "  %7 = addr.elem t5 %0 %1",
+        "  %8 = load t1 %7",
+        "  ret %8",
+        "b4():",
+        "  ret 0",
+        "}",
+    ]);
+    // b1 guarded (k=4 <= 4); b2 unguarded (k=5 > 4, b1's k=4 was rolled back); b3 guarded (min(5,3)=3 <= 4).
+    debug.assert(more_unguarded(body.as_slice(), true) == 1, "sibling rollback does not leak checks and tighter later check wins");
+
+    // Same-block min-k update inside check.bounds on vector sub.sat(const, 3).
+    let vbody = text_of(&[
+        "fn @0 app.v(t4, t0) -> t22 {",
+        "b0(%0: t4, %1: t0):",
+        "  %2 = sub.sat t0 5 3",
+        "  check.bounds () %1 %2",
+        "  %3 = sub.sat t0 4 3",
+        "  check.bounds () %1 %3",
+        "  %4 = vec.load t22 %0 %1",
+        "  ret %4",
+        "}",
+    ]);
+    debug.assert(more_unguarded(vbody.as_slice(), true) == 0, "tighter sub.sat(4, 3) dominates vec.load on array len 4");
+}
+
+fn chain_scc_body(mid_write: bool) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t2) -> t1 {\nb0(%0: t8, %1: t0, %2: t2):\n  %3 = slot t11\n  %4 = make t9 %0 %1\n  store () %3 %4\n  %5 = cast t10 %3\n  %6 = addr.field t12 %5 1\n  %7 = load t0 %6\n  br b1(0)\nb1(%8: t0):\n  cbr %2 b2() b3()\nb2():\n");
+    if mid_write {
+        bytes.push_str(&mut b, "  %9 = addr.field t16 %3 1\n  store () %9 %8\n");
+    }
+    bytes.push_str(&mut b, "  %10 = add.wrap t0 %8 1\n  br b1(%10)\nb3():\n  %11 = lt t2 %8 %7\n  cbr %11 b4() b5()\nb4():\n  %12 = addr.field t12 %5 1\n  %13 = load t0 %12\n  %14 = slice.make t7 %0 %13\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %8\n  %17 = load t1 %16\n  ret %17\nb5():\n  ret 0\n}\n");
+    return b;
+}
+
+fn depth_reload_ir(depth: usize) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, OPT_LEVEL);
+    bytes.push_str(&mut b, "decl d0 struct std.cell.UnsafeCell\ndecl d1 struct app.Leaf\n");
+    for k in 0..depth {
+        bytes.push_str(&mut b, "decl d");
+        bytes.push_u64(&mut b, (k + 2) as u64);
+        bytes.push_str(&mut b, " struct app.W");
+        bytes.push_u64(&mut b, k as u64);
+        b.push(10);
+    }
+    bytes.push_str(&mut b, "type t0 int u size\ntype t1 int u 32\ntype t2 bool\ntype t3 slice t1\ntype t4 ref t3\ntype t5 ptr const t1\ntype t6 ref t1\ntype t7 adt d1\ntype t8 ref t7\ntype t9 ref t0\ntype t10 adt d0\n");
+    for k in 0..depth {
+        let tid = 11 + k * 2;
+        bytes.push_str(&mut b, "type t");
+        bytes.push_u64(&mut b, tid as u64);
+        bytes.push_str(&mut b, " adt d");
+        bytes.push_u64(&mut b, (k + 2) as u64);
+        bytes.push_str(&mut b, "\ntype t");
+        bytes.push_u64(&mut b, (tid + 1) as u64);
+        bytes.push_str(&mut b, " ref t");
+        bytes.push_u64(&mut b, tid as u64);
+        b.push(10);
+    }
+    bytes.push_str(&mut b, "shape t7 struct t0\nshape t10 struct t0\n");
+    for k in 0..depth {
+        let tid = 11 + k * 2;
+        let inner = if k == 0 then 7 else 11 + (k - 1) * 2;
+        bytes.push_str(&mut b, "shape t");
+        bytes.push_u64(&mut b, tid as u64);
+        bytes.push_str(&mut b, " struct t");
+        bytes.push_u64(&mut b, inner as u64);
+        b.push(10);
+    }
+    bytes.push_str(&mut b, CELL_LINE);
+    let top_ref = if depth == 0 then 8 else 12 + (depth - 1) * 2;
+    bytes.push_str(&mut b, "fn @0 app.f(t");
+    bytes.push_u64(&mut b, top_ref as u64);
+    bytes.push_str(&mut b, ", t5, t0) -> t1 {\nb0(%0: t");
+    bytes.push_u64(&mut b, top_ref as u64);
+    bytes.push_str(&mut b, ", %1: t5, %2: t0):\n");
+    let mut cur_v: usize = 2;
+    let mut prev_a: usize = 0;
+    for k in 0..depth {
+        let step_ref = if depth - 1 - k == 0 then 8 else 12 + (depth - 2 - k) * 2;
+        cur_v = cur_v + 1;
+        bytes.push_str(&mut b, "  %");
+        bytes.push_u64(&mut b, cur_v as u64);
+        bytes.push_str(&mut b, " = addr.field t");
+        bytes.push_u64(&mut b, step_ref as u64);
+        bytes.push_str(&mut b, " %");
+        bytes.push_u64(&mut b, prev_a as u64);
+        bytes.push_str(&mut b, " 0\n");
+        prev_a = cur_v;
+    }
+    cur_v = cur_v + 1;
+    bytes.push_str(&mut b, "  %");
+    bytes.push_u64(&mut b, cur_v as u64);
+    bytes.push_str(&mut b, " = addr.field t9 %");
+    bytes.push_u64(&mut b, prev_a as u64);
+    bytes.push_str(&mut b, " 0\n");
+    let ptr1 = cur_v;
+    cur_v = cur_v + 1;
+    let l1_v = cur_v;
+    bytes.push_str(&mut b, "  %");
+    bytes.push_u64(&mut b, l1_v as u64);
+    bytes.push_str(&mut b, " = load t0 %");
+    bytes.push_u64(&mut b, ptr1 as u64);
+    b.push(10);
+    let mut prev_b: usize = 0;
+    for k in 0..depth {
+        let step_ref = if depth - 1 - k == 0 then 8 else 12 + (depth - 2 - k) * 2;
+        cur_v = cur_v + 1;
+        bytes.push_str(&mut b, "  %");
+        bytes.push_u64(&mut b, cur_v as u64);
+        bytes.push_str(&mut b, " = addr.field t");
+        bytes.push_u64(&mut b, step_ref as u64);
+        bytes.push_str(&mut b, " %");
+        bytes.push_u64(&mut b, prev_b as u64);
+        bytes.push_str(&mut b, " 0\n");
+        prev_b = cur_v;
+    }
+    cur_v = cur_v + 1;
+    bytes.push_str(&mut b, "  %");
+    bytes.push_u64(&mut b, cur_v as u64);
+    bytes.push_str(&mut b, " = addr.field t9 %");
+    bytes.push_u64(&mut b, prev_b as u64);
+    bytes.push_str(&mut b, " 0\n");
+    let ptr2 = cur_v;
+    cur_v = cur_v + 1;
+    let l2_v = cur_v;
+    bytes.push_str(&mut b, "  %");
+    bytes.push_u64(&mut b, l2_v as u64);
+    bytes.push_str(&mut b, " = load t0 %");
+    bytes.push_u64(&mut b, ptr2 as u64);
+    b.push(10);
+    let cmp_v = cur_v + 1;
+    let sl_v = cur_v + 2;
+    let sp_v = cur_v + 3;
+    let ae_v = cur_v + 4;
+    let ld_v = cur_v + 5;
+    bytes.push_str(&mut b, "  %");
+    bytes.push_u64(&mut b, cmp_v as u64);
+    bytes.push_str(&mut b, " = lt t2 %2 %");
+    bytes.push_u64(&mut b, l1_v as u64);
+    bytes.push_str(&mut b, "\n  cbr %");
+    bytes.push_u64(&mut b, cmp_v as u64);
+    bytes.push_str(&mut b, " b1() b2()\nb1():\n  %");
+    bytes.push_u64(&mut b, sl_v as u64);
+    bytes.push_str(&mut b, " = slice.make t4 %1 %");
+    bytes.push_u64(&mut b, l2_v as u64);
+    bytes.push_str(&mut b, "\n  %");
+    bytes.push_u64(&mut b, sp_v as u64);
+    bytes.push_str(&mut b, " = slice.ptr t5 %");
+    bytes.push_u64(&mut b, sl_v as u64);
+    bytes.push_str(&mut b, "\n  %");
+    bytes.push_u64(&mut b, ae_v as u64);
+    bytes.push_str(&mut b, " = addr.elem t6 %");
+    bytes.push_u64(&mut b, sp_v as u64);
+    bytes.push_str(&mut b, " %2\n  %");
+    bytes.push_u64(&mut b, ld_v as u64);
+    bytes.push_str(&mut b, " = load t1 %");
+    bytes.push_u64(&mut b, ae_v as u64);
+    bytes.push_str(&mut b, "\n  ret %");
+    bytes.push_u64(&mut b, ld_v as u64);
+    bytes.push_str(&mut b, "\nb2():\n  ret 0\n}\n");
+    return b;
+}
+
+fn same_blk_cyc_body(mid_write: bool) -> vec.Vec<u8> {
+    let mut b = vec.Vec::<u8>.new();
+    bytes.push_str(&mut b, "fn @0 app.f(t8, t0, t0, t2) -> t1 {\nb0(%0: t8, %1: t0, %2: t0, %3: t2):\n  %4 = slot t11\n  %5 = make t9 %0 %1\n  store () %4 %5\n  %6 = cast t10 %4\n  br b1()\nb1():\n  %7 = addr.field t12 %6 1\n  %8 = load t0 %7\n  %9 = addr.field t12 %6 1\n  %10 = load t0 %9\n  %11 = lt t2 %2 %8\n  cbr %11 b2() b3()\nb2():\n");
+    if mid_write {
+        bytes.push_str(&mut b, "  %12 = addr.field t16 %4 1\n  store () %12 %2\n");
+    }
+    bytes.push_str(&mut b, "  br b1()\nb3():\n  %13 = lt t2 %2 %8\n  cbr %13 b4() b5()\nb4():\n  %14 = slice.make t7 %0 %10\n  %15 = slice.ptr t8 %14\n  %16 = addr.elem t5 %15 %2\n  %17 = load t1 %16\n  ret %17\nb5():\n  ret 0\n}\n");
+    return b;
+}
+
+test fn opt_level_reload_scc_non_rpo_and_depth_limit() {
+    debug.assert(more_unguarded(chain_scc_body(false).as_slice(), true) == 0, "write-free intermediate SCC allows reload across it");
+    debug.assert(more_unguarded(chain_scc_body(true).as_slice(), true) == 1, "write inside intermediate SCC blocks reload across it");
+
+    // Non-RPO block ordering in IR text (`b0 -> b2(l1) -> b1(l2)`): `l1` has higher qi than `l2`.
+    let non_rpo = text_of(&[
+        "fn @0 app.f(t8, t0, t0) -> t1 {",
+        "b0(%0: t8, %1: t0, %2: t0):",
+        "  %3 = slot t11",
+        "  %4 = make t9 %0 %1",
+        "  store () %3 %4",
+        "  %5 = cast t10 %3",
+        "  br b2()",
+        "b1():",
+        "  %6 = addr.field t12 %5 1",
+        "  %7 = load t0 %6",
+        "  %8 = lt t2 %2 %9",
+        "  cbr %8 b3() b4()",
+        "b2():",
+        "  %10 = addr.field t12 %5 1",
+        "  %9 = load t0 %10",
+        "  br b1()",
+        "b3():",
+        "  %11 = slice.make t7 %0 %7",
+        "  %12 = slice.ptr t8 %11",
+        "  %13 = addr.elem t5 %12 %2",
+        "  %14 = load t1 %13",
+        "  ret %14",
+        "b4():",
+        "  ret 0",
+        "}",
+    ]);
+    debug.assert(more_unguarded(non_rpo.as_slice(), true) == 0, "dominating block with higher qi reloads in dominated block");
+
+    debug.assert(more_unguarded(same_blk_cyc_body(false).as_slice(), true) == 0, "same-block loads inside write-free SCC can reload");
+    debug.assert(more_unguarded(same_blk_cyc_body(true).as_slice(), true) == 1, "same-block loads inside write-containing SCC cannot reload");
+
+    // 6 nested layers + 1 field hop = 7 addr.field hops (passes DEPTH=8), 7 + 1 = 8 hops (fails DEPTH=8).
+    let d7 = depth_reload_ir(6);
+    let ld7 = load.load_no_audit(d7.as_slice());
+    debug.assert(ld7.ok(), "depth 7 loads");
+    let cl7 = claims_of(&ld7.m);
+    debug.assert(baudit.audit_module(&ld7.m, &cl7).1.inst.len() == 0, "7 addr.field hops matches DEPTH=8");
+
+    let d8 = depth_reload_ir(7);
+    let ld8 = load.load_no_audit(d8.as_slice());
+    debug.assert(ld8.ok(), "depth 8 loads");
+    let cl8 = claims_of(&ld8.m);
+    debug.assert(baudit.audit_module(&ld8.m, &cl8).1.inst.len() == 1, "8 addr.field hops exceeds DEPTH=8");
+}

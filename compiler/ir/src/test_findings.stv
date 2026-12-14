@@ -4,12 +4,15 @@
 // `load.load` step-5 audit diagnostics + 100-error cap.
 import arith;
 import baudit;
+import bfacts_fold;
 import bfindings;
 import bprove;
 import bytes;
 import canon;
+import cfg;
 import errs;
 import generated.ir_text_terminals as ops;
+import known;
 import load;
 import model;
 import print;
@@ -421,6 +424,7 @@ test fn call_findings_e0218_uncallable_and_generic_closure_suppression() {
 
     // 4: @4.0 -> @1 (suppressed: closure whose root @4 is generic)
     debug.assert(r.calls.func.as_slice()[4] == 6 && !bfindings.call_reported(&pre, unc.as_slice(), &r.calls, 4), "closure inside generic root suppressed");
+    debug.assert(r.calls.root_generic.len() == pre.fns() && r.calls.root_generic.as_slice()[5] && r.calls.root_generic.as_slice()[6] && !r.calls.root_generic.as_slice()[3] && !r.calls.root_generic.as_slice()[4], "generic_roots precomputed on CallFindings");
 }
 
 test fn remove_proven_checks_whole_vs_partial_itself_and_fn_nodes() {
@@ -621,4 +625,87 @@ test fn load_step5_audit_rejects_below_opt_and_caps_at_100() {
     bytes.push_str(&mut many, "  ret %3\n}\n");
     let ld_many = load.load(many.as_slice());
     debug.assert(!ld_many.ok() && ld_many.errs.len() == 100, "step-5 audit capped at 100 errors");
+}
+
+test fn conjunct_traps_get_set_multifn_and_shared_quiet_start() {
+    let lines = [
+        "type t0 int u 32",
+        "type t1 bool",
+        "type t2 array t0 4",
+        "type t3 int u size",
+        "site 0 \"src/q.stv\" 1 1 app.filler",
+        "site 1 \"src/q.stv\" 10 1 app.chk",
+        "site 2 \"src/q.stv\" 11 1 app.chk",
+        "site 3 \"src/q.stv\" 12 1 app.chk",
+        "fn @0 runtime.panic.requires_failed() known {",
+        "b0():",
+        "  panic.contract ()",
+        "  unreachable",
+        "}",
+        "fn @1 app.filler(t2, t3) -> t0 site 0 {",
+        "b0(%0: t2, %1: t3):",
+        "  %2 = get t0 %0 0",
+        "  ret %2",
+        "}",
+        "fn @2 app.chk(t2, t0, t0) -> t0 site 1 {",
+        "b0(%0: t2, %1: t0, %2: t0):",
+        "  %3 = lt t1 %2 20",
+        "  cbr %3 b1() b7()",
+        "b1():",
+        "  %4 = eq t1 %1 0",
+        "  cbr %4 b2() b3()",
+        "b2():",
+        "  %5 = get t0 %0 0",
+        "  %6 = lt t1 %2 30",
+        "  cbr %6 b4() b5()",
+        "b3():",
+        "  %7 = get t0 %0 1",
+        "  %8 = lt t1 %2 40",
+        "  cbr %8 b6() b8()",
+        "b4():",
+        "  ret %5",
+        "b5():",
+        "  call () @0 !2",
+        "  unreachable",
+        "b6():",
+        "  ret %7",
+        "b8():",
+        "  call () @0 !3",
+        "  unreachable",
+        "b7():",
+        "  ret 0",
+        "}",
+        "fn @3 app.dyn_trap(t2, t3, t0) -> t0 site 1 {",
+        "b0(%0: t2, %1: t3, %2: t0):",
+        "  %3 = lt t1 %2 20",
+        "  cbr %3 b1() b4()",
+        "b1():",
+        "  %4 = get t0 %0 %1",
+        "  %5 = lt t1 %2 30",
+        "  cbr %5 b2() b3()",
+        "b2():",
+        "  ret %4",
+        "b3():",
+        "  call () @0 !2",
+        "  unreachable",
+        "b4():",
+        "  ret 0",
+        "}",
+    ];
+    let pre = load_canon("stave.ir 4 \"x86_64-linux-v2\" release lowered", &lines);
+    let mut m = load_canon("stave.ir 4 \"x86_64-linux-v2\" release lowered", &lines);
+    let r = bfindings.remove_proven_checks(&mut m, true).unwrap();
+    debug.assert(r.found.func.len() == 3, "two E0216 findings in @2 and one trapping in @3");
+    debug.assert(!r.found.traps.as_slice()[0] && !r.found.traps.as_slice()[1] && r.found.traps.as_slice()[2], "in-bounds get quiet in @2 and dynamic get traps in @3");
+    debug.assert(bfindings.finding_code(&pre, &r.found, 0) == bfindings.DIAG_E0216 && bfindings.finding_code(&pre, &r.found, 1) == bfindings.DIAG_E0216, "both shared-start branches report E0216");
+    debug.assert(bfindings.finding_code(&pre, &r.found, 2) == bfindings.DIAG_NONE, "dynamic get suppresses E0216");
+
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let bm = bfacts_fold.body_map(&pre, 2);
+    let g = cfg.of(&pre, 2);
+    let b5_call = bm.blk_ilo.as_slice()[5];
+    let b8_call = bm.blk_ilo.as_slice()[7];
+    debug.assert(!bfindings.conjunct_traps(&pre, &bm, &g, b5_call, pids.req_fail, pids.ens_fail), "standalone conjunct_traps b5 quiet");
+    debug.assert(!bfindings.conjunct_traps(&pre, &bm, &g, b8_call, pids.req_fail, pids.ens_fail), "standalone conjunct_traps b8 quiet");
 }
