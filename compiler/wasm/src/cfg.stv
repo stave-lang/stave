@@ -17,6 +17,7 @@ import be.blocks;
 import be.layout;
 import ir.cfg as ir_cfg;
 import ir.model;
+import ir.types;
 import ir.vtypes;
 import ir.generated.ir_text_terminals as tk;
 import prims.col;
@@ -62,7 +63,9 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
     }
     if cx.frame_size > 0 {
         cx.sp32_local = cx.alloc_local(abi.VT_I32);
-        cx.fp64_local = cx.alloc_local(abi.VT_I64);
+        if cx.need_fp64 {
+            cx.fp64_local = cx.alloc_local(abi.VT_I64);
+        }
     }
 
     // Prologue: allocate shadow stack frame and guard against stack underflow (including 32-bit
@@ -88,9 +91,11 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
         cx.end_block();
         cx.local_get(cx.sp32_local);
         cx.op_u32(isel.OP_GLOBAL_SET, 0);
-        cx.local_get(cx.sp32_local);
-        cx.op(isel.OP_I64_EXTEND_I32_U);
-        cx.local_set(cx.fp64_local);
+        if cx.need_fp64 {
+            cx.local_get(cx.sp32_local);
+            cx.op(isel.OP_I64_EXTEND_I32_U);
+            cx.local_set(cx.fp64_local);
+        }
     }
 
     // Copy any aggregate entry parameters into their local frame homes.
@@ -99,7 +104,7 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
         let p = (p0 as usize) + k;
         let ptr_loc = cx.param_ptr_local.as_slice()[p];
         if ptr_loc != NONE {
-            let pr = abi.repr_of(m, cx.l, cx.vty(p as% u32));
+            let pr = cx.repr(cx.vty(p as% u32));
             let dst_off = cx.frame_off.as_slice()[p];
             cx.push_frame_addr32(dst_off);
             cx.local_get(ptr_loc);
@@ -154,13 +159,1387 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
     return Result.Ok(());
 }
 
+fn is_ptr_i32_consumer(cx: &isel.Cx, i: usize, pos: usize) -> bool {
+    let m = cx.m;
+    let op = m.ins_op.as_slice()[i];
+    if op == tk.IR_T_KW_LOAD || op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_GATHER || op == tk.IR_T_VEC_DOT_SCATTER {
+        return pos == 0;
+    }
+    if op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD {
+        return pos == 0;
+    }
+    if op == tk.IR_T_ADDR_DOT_ELEM {
+        if pos != 0 { return false; }
+        let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+        let pt = cx.oty(ol);
+        if pt == NONE { return false; }
+        let inner = vtypes.pointee(m, pt);
+        return m.types.tag_of(inner) != types.TK_SLICE;
+    }
+    if op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP {
+        if pos != 0 { return false; }
+        let ty = m.ins_ty.as_slice()[i];
+        let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+        let st = cx.oty(ol);
+        return st != NONE && ty != NONE && vtypes.classify(m, st).k == vtypes.K_PTR && vtypes.classify(m, ty).k == vtypes.K_PTR && cx.repr(st).kind == abi.RK_I64 && cx.repr(ty).kind == abi.RK_I64;
+    }
+    if op == tk.IR_T_INTR {
+        let iid = m.ins_intr.as_slice()[i] as usize;
+        if iid >= m.intr.rows() { return false; }
+        let name = m.intr.row(iid);
+        if name.eq(mem.str_bytes("copy_bytes")) { return pos <= 1; }
+        if name.eq(mem.str_bytes("zero_bytes")) || name.eq(mem.str_bytes("fill_bytes")) { return pos == 0; }
+        if name.eq(mem.str_bytes("atomic_load_u32")) || name.eq(mem.str_bytes("atomic_load_u64")) || name.eq(mem.str_bytes("atomic_xchg_u32")) || name.eq(mem.str_bytes("atomic_xchg_u64")) || name.eq(mem.str_bytes("atomic_add_u32")) || name.eq(mem.str_bytes("atomic_add_u64")) || name.eq(mem.str_bytes("atomic_cas_u32")) || name.eq(mem.str_bytes("atomic_cas_u64")) {
+            return pos == 0;
+        }
+    }
+    return false;
+}
+
+fn is_pure_omittable(cx: &isel.Cx, i: usize) -> bool {
+    let m = cx.m;
+    let op = m.ins_op.as_slice()[i];
+    let ty = m.ins_ty.as_slice()[i];
+    if m.ins_res.as_slice()[i] == NONE { return false; }
+    if op == tk.IR_T_KW_SLOT || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || (op >= tk.IR_T_KW_EQ && op <= tk.IR_T_KW_GE) || op == tk.IR_T_KW_SELECT || op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD || op == tk.IR_T_ADDR_DOT_ELEM || op == tk.IR_T_SLICE_DOT_MAKE || op == tk.IR_T_SLICE_DOT_PTR || op == tk.IR_T_SLICE_DOT_LEN || op == tk.IR_T_FN_DOT_MAKE {
+        return true;
+    }
+    if op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_SAT {
+        return vtypes.cast_kind(op) != vtypes.C_TRY;
+    }
+    if ty != NONE && vtypes.classify(m, ty).k == vtypes.K_FLOAT {
+        if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_NEG || vtypes.is_float_math(op) {
+            return true;
+        }
+    }
+    if op == tk.IR_T_INTR {
+        let iid = m.ins_intr.as_slice()[i] as usize;
+        if iid < m.intr.rows() {
+            let nm = m.intr.row(iid);
+            if nm.eq(mem.str_bytes("wasm_heap_base")) || nm.eq(mem.str_bytes("static_addr")) || nm.eq(mem.str_bytes("site_table")) || nm.eq(mem.str_bytes("pc_table")) || nm.eq(mem.str_bytes("stack_table")) || nm.eq(mem.str_bytes("link_dynamic")) || nm.eq(mem.str_bytes("thread_start_addr")) || nm.eq(mem.str_bytes("main_addr")) || nm.eq(mem.str_bytes("signal_handler_addr")) {
+                return true;
+            }
+        }
+    }
+    if op == tk.IR_T_VEC_DOT_SPLAT || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT || op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_BITCAST || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP || op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE || op == tk.IR_T_MASK_DOT_ALL || op == tk.IR_T_MASK_DOT_NONE || op == tk.IR_T_MASK_DOT_FIRST_N || op == tk.IR_T_MASK_DOT_TO_BITS || op == tk.IR_T_MASK_DOT_TO_VEC || op == tk.IR_T_MASK_DOT_REWIDEN || op == tk.IR_T_MASK_DOT_SELECT || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR || op == tk.IR_T_MASK_DOT_NOT {
+        return true;
+    }
+    return false;
+}
+
+// Resolves which IR value operand `(i, pos)` directly consumes after pointer folding and `i32` index elision.
+fn resolve_consumed_val(cx: &isel.Cx, i: usize, pos: usize, o: usize) -> u32 {
+    let m = cx.m;
+    if m.opnd_kind.as_slice()[o] != model.O_VALUE { return NONE; }
+    let v = m.opnd_id.as_slice()[o];
+    let op = m.ins_op.as_slice()[i];
+
+    // Index operands using the `i32` fast path consume `ext32_src` directly.
+    let is_idx_fast = (op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET) && pos == 1 || (op == tk.IR_T_CHECK_DOT_BOUNDS && cx.is_u32_bounded(m.ins_opnd_lo.as_slice()[i] as usize) && cx.is_u32_bounded((m.ins_opnd_lo.as_slice()[i] as usize) + 1));
+    if is_idx_fast && (v as usize) < cx.ext32_src.len() && cx.ext32_src.as_slice()[v as usize] != NONE {
+        return cx.ext32_src.as_slice()[v as usize];
+    }
+    if op == tk.IR_T_ADDR_DOT_ELEM && pos == 1 {
+        let res = m.ins_res.as_slice()[i];
+        if res != NONE && (res as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[res as usize] && (v as usize) < cx.ext32_src.len() && cx.ext32_src.as_slice()[v as usize] != NONE {
+            return cx.ext32_src.as_slice()[v as usize];
+        }
+    }
+    if (op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM) && pos == 1 {
+        let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+        let st = cx.oty(ol);
+        if st != NONE {
+            let (is_elem, _, _) = vtypes.elem_ptr_operand(m, st);
+            let inner = if !is_elem then m.types.b_of(st) else NONE;
+            let is_slice = !is_elem && inner != NONE && m.types.tag_of(inner) == types.TK_SLICE;
+            if !is_slice && (v as usize) < cx.ext32_src.len() && cx.ext32_src.as_slice()[v as usize] != NONE {
+                return cx.ext32_src.as_slice()[v as usize];
+            }
+        }
+    }
+    if op == tk.IR_T_INTR {
+        let iid = m.ins_intr.as_slice()[i] as usize;
+        if iid < m.intr.rows() {
+            let nm = m.intr.row(iid);
+            let is_len_arg = (nm.eq(mem.str_bytes("copy_bytes")) && pos == 2) || (nm.eq(mem.str_bytes("zero_bytes")) && pos == 1) || (nm.eq(mem.str_bytes("fill_bytes")) && pos == 2);
+            if is_len_arg && (v as usize) < cx.ext32_src.len() && cx.ext32_src.as_slice()[v as usize] != NONE {
+                return cx.ext32_src.as_slice()[v as usize];
+            }
+        }
+    }
+
+    // Memory / address pointer operands bypass folded offsets and non-escaping `slot`s.
+    if is_ptr_i32_consumer(cx, i, pos) {
+        if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_GATHER || op == tk.IR_T_VEC_DOT_SCATTER {
+            let st = cx.oty(o);
+            if st != NONE && cx.repr(st).kind == abi.RK_FAT { return v; }
+        }
+        let (kind, base, _) = cx.resolve_ptr_operand(o);
+        if kind == isel.PTR_SP32 { return NONE; }
+        return base;
+    }
+    return v;
+}
+
+// Returns `0` if not inlineable, `1` if `EFF_PURE`, `2` if `EFF_READ`.
+fn inline_eff(cx: &mut isel.Cx, i: usize, use_vec: bool) -> u8 {
+    let m = cx.m;
+    let op = m.ins_op.as_slice()[i];
+    let ty = m.ins_ty.as_slice()[i];
+    let res = m.ins_res.as_slice()[i];
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    if res == NONE || ty == NONE { return 0; }
+    let vr = cx.repr(ty);
+
+    if use_vec {
+        if !cx.has_simd128 || vr.kind != abi.RK_V128 { return 0; }
+        if !simd.is_vec_op(op) { return 0; }
+        if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED {
+            let st = cx.oty(ol);
+            let (is_elem, _, _) = vtypes.elem_ptr_operand(m, st);
+            if is_elem { return 2; }
+            let inner = m.types.b_of(st);
+            if m.types.tag_of(inner) == types.TK_ARRAY {
+                let (kc, khi, klo) = cx.int_const(ol + 1);
+                let (_, _, _, k) = vtypes.vec_shape(m, ty);
+                let arr_len = vtypes.array_len(m, inner);
+                if kc && khi == 0 && arr_len >= (k as u64) && klo <= arr_len - (k as u64) { return 2; }
+            }
+            return 0;
+        }
+        if op == tk.IR_T_VEC_DOT_SPLAT || op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT || op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_MASK_DOT_ALL || op == tk.IR_T_MASK_DOT_NONE || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR || op == tk.IR_T_MASK_DOT_NOT {
+            return 1;
+        }
+        if op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP {
+            let (_, _, _, vk) = vtypes.vec_shape(m, ty);
+            let _ = vk;
+            let (vok, lane, _, _) = vtypes.vec_shape(m, ty);
+            if vok && cx.l.size(lane) > 1 { return 1; }
+            return 0;
+        }
+        if op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC {
+            let (vok, lane, _, _) = vtypes.vec_shape(m, ty);
+            if vok && vtypes.classify(m, lane).k == vtypes.K_FLOAT { return 1; }
+            return 0;
+        }
+        if op == tk.IR_T_VEC_DOT_POPCOUNT {
+            let (vok, lane, _, _) = vtypes.vec_shape(m, ty);
+            if vok && cx.l.size(lane) == 1 { return 1; }
+            return 0;
+        }
+        if op == tk.IR_T_VEC_DOT_BITCAST {
+            let st = cx.oty(ol);
+            return if st != NONE && cx.repr(st).kind == abi.RK_V128 then 1 else 0;
+        }
+        if op == tk.IR_T_MASK_DOT_TO_VEC {
+            let mt = cx.oty(ol);
+            return if mt != NONE && cx.repr(mt).kind == abi.RK_V128 then 1 else 0;
+        }
+        if op == tk.IR_T_MASK_DOT_SELECT {
+            let mt = cx.oty(ol);
+            return if mt != NONE && cx.repr(mt).kind == abi.RK_V128 then 1 else 0;
+        }
+        if op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT {
+            let st = cx.oty(ol);
+            let sr = cx.repr(st);
+            if sr.kind != abi.RK_V128 { return 0; }
+            let (ok1, lane1, _, _) = vtypes.vec_shape(m, st);
+            let (ok2, lane2, _, _) = vtypes.vec_shape(m, ty);
+            if !ok1 || !ok2 { return 0; }
+            let c1 = vtypes.classify(m, lane1);
+            let c2 = vtypes.classify(m, lane2);
+            if c1.k != vtypes.K_FLOAT && cx.l.size(lane1) == 4 && c2.k == vtypes.K_FLOAT && c2.fmt == vtypes.F32 { return 1; }
+            if c1.k == vtypes.K_FLOAT && c1.fmt == vtypes.F32 && c2.k != vtypes.K_FLOAT && cx.l.size(lane2) == 4 && op == tk.IR_T_VEC_DOT_CAST_DOT_SAT { return 1; }
+            if c1.k != vtypes.K_FLOAT && c2.k != vtypes.K_FLOAT && cx.l.size(lane1) == cx.l.size(lane2) && op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP { return 1; }
+            return 0;
+        }
+        if op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE {
+            let vt = cx.oty(ol);
+            if vt == NONE || cx.repr(vt).kind != abi.RK_V128 { return 0; }
+            let (vok, lane, _, _) = vtypes.vec_shape(m, vt);
+            if !vok { return 0; }
+            let lc = vtypes.classify(m, lane);
+            if lc.k != vtypes.K_FLOAT && cx.l.size(lane) == 8 && op != tk.IR_T_VEC_DOT_EQ && op != tk.IR_T_VEC_DOT_NE && !lc.signed { return 0; }
+            return 1;
+        }
+        return 0;
+    }
+
+    if (res as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[res as usize] {
+        return 0;
+    }
+    if op == tk.IR_T_KW_LOAD || op == tk.IR_T_KW_GET {
+        if vr.kind != abi.RK_I32 && vr.kind != abi.RK_I64 && vr.kind != abi.RK_F32 && vr.kind != abi.RK_F64 && vr.kind != abi.RK_V128 { return 0; }
+        if cx.walk.may_hold_mask(cx.l, m, ty) { return 0; }
+        if op == tk.IR_T_KW_LOAD {
+            let pt = cx.oty(ol);
+            return if pt != NONE && vtypes.classify(m, pt).k == vtypes.K_PTR then 2 else 0;
+        }
+        let agg_ty = cx.oty(ol);
+        if agg_ty == NONE || m.opnd_kind.as_slice()[ol] != model.O_VALUE { return 0; }
+        if cx.repr(agg_ty).kind == abi.RK_ZERO { return 0; }
+        let sh = cx.l.shape(agg_ty);
+        if sh == layout.SH_FIELDS {
+            let (kc, _, _) = cx.int_const(ol + 1);
+            return if kc && cx.l.field_offs(agg_ty).is_some() then 2 else 0;
+        }
+        if sh == layout.SH_ARRAY {
+            let arr_opt = cx.l.array(m, agg_ty);
+            if arr_opt.is_none() { return 0; }
+            let (_, _, len) = arr_opt.unwrap();
+            let (kc, khi, klo) = cx.int_const(ol + 1);
+            return if kc && khi == 0 && klo < len then 2 else 0;
+        }
+        return 0;
+    }
+    if op == tk.IR_T_ENUM_DOT_TAG {
+        if vr.kind != abi.RK_I32 && vr.kind != abi.RK_I64 { return 0; }
+        return 2;
+    }
+    if vr.kind != abi.RK_I32 && vr.kind != abi.RK_I64 && vr.kind != abi.RK_F32 && vr.kind != abi.RK_F64 { return 0; }
+
+    if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP {
+        return if vtypes.classify(m, ty).k == vtypes.K_INT then 1 else 0;
+    }
+    if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_SHL_DOT_WRAP {
+        return 1;
+    }
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR {
+        let c = vtypes.classify(m, ty);
+        if c.k != vtypes.K_INT { return 0; }
+        let (ac, ahi, alo) = cx.int_const(ol + 1);
+        return if ac && ahi == 0 && alo < c.bits as u64 then 1 else 0;
+    }
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_NEG || op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC || op == tk.IR_T_KW_COPYSIGN || op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX {
+        return if vtypes.classify(m, ty).k == vtypes.K_FLOAT then 1 else 0;
+    }
+    if op >= tk.IR_T_KW_EQ && op <= tk.IR_T_KW_GE {
+        let mut t = cx.oty(ol);
+        if t == NONE { t = cx.oty(ol + 1); }
+        if (t != NONE && m.types.tag_of(t) == types.TK_FN) || m.opnd_kind.as_slice()[ol] == model.O_FUNC || m.opnd_kind.as_slice()[ol + 1] == model.O_FUNC {
+            return 0;
+        }
+        return 1;
+    }
+    if op == tk.IR_T_KW_SELECT { return 1; }
+    if op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_ROUND {
+        let st = cx.oty(ol);
+        if st == NONE { return 1; }
+        let ck = vtypes.cast_kind(op);
+        if ck == vtypes.C_TRY { return 0; }
+        let sc = vtypes.classify(m, st);
+        let dc = vtypes.classify(m, ty);
+        if ck == vtypes.C_SAT && dc.k == vtypes.K_INT && sc.k != vtypes.K_FLOAT { return 0; }
+        return 1;
+    }
+    if op == tk.IR_T_SLICE_DOT_PTR || op == tk.IR_T_SLICE_DOT_LEN {
+        return 1;
+    }
+    if op == tk.IR_T_INTR {
+        let iid = m.ins_intr.as_slice()[i] as usize;
+        if iid < m.intr.rows() {
+            let nm = m.intr.row(iid);
+            if nm.eq(mem.str_bytes("wasm_heap_base")) || nm.eq(mem.str_bytes("static_addr")) || nm.eq(mem.str_bytes("site_table")) || nm.eq(mem.str_bytes("pc_table")) || nm.eq(mem.str_bytes("stack_table")) || nm.eq(mem.str_bytes("link_dynamic")) || nm.eq(mem.str_bytes("thread_start_addr")) || nm.eq(mem.str_bytes("main_addr")) || nm.eq(mem.str_bytes("signal_handler_addr")) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if op == tk.IR_T_ADDR_DOT_FIELD || op == tk.IR_T_ADDR_DOT_ENUM_FIELD {
+        return if cx.oty(ol) != NONE then 1 else 0;
+    }
+    if op == tk.IR_T_ADDR_DOT_ELEM {
+        let pt = cx.oty(ol);
+        if pt == NONE || m.opnd_kind.as_slice()[ol] != model.O_VALUE { return 0; }
+        let inner = vtypes.pointee(m, pt);
+        return if m.types.tag_of(inner) != types.TK_SLICE then 1 else 0;
+    }
+    return 0;
+}
+
+fn is_mem_or_trap_barrier(cx: &isel.Cx, i: usize) -> bool {
+    let op = cx.m.ins_op.as_slice()[i];
+    if op == tk.IR_T_KW_LOAD || op == tk.IR_T_KW_GET || op == tk.IR_T_ENUM_DOT_TAG { return false; }
+    return !is_pure_omittable(cx, i);
+}
+
+fn can_consumer_inline_read(cx: &isel.Cx, u: usize, pos: usize) -> bool {
+    let op = cx.m.ins_op.as_slice()[u];
+    if op == tk.IR_T_KW_SELECT || op == tk.IR_T_KW_SET || op == tk.IR_T_MASK_DOT_SELECT || op == tk.IR_T_VEC_DOT_LOAD_MASKED || op == tk.IR_T_VEC_DOT_STORE_MASKED || op == tk.IR_T_VEC_DOT_GATHER || op == tk.IR_T_VEC_DOT_SCATTER || op == tk.IR_T_VEC_DOT_COMPRESS || op == tk.IR_T_VEC_DOT_EXPAND {
+        return false;
+    }
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_VEC_DOT_SHL || op == tk.IR_T_VEC_DOT_SHR || op == tk.IR_T_VEC_DOT_SHL_DOT_WRAP {
+        let ol = cx.m.ins_opnd_lo.as_slice()[u] as usize;
+        if cx.oty(ol + 1) != NONE && pos == 0 { return false; }
+    }
+    if op == tk.IR_T_VEC_DOT_LOAD || op == tk.IR_T_VEC_DOT_LOAD_ALIGNED || op == tk.IR_T_VEC_DOT_STORE || op == tk.IR_T_VEC_DOT_STORE_ALIGNED || op == tk.IR_T_VEC_DOT_STORE_STREAM {
+        if pos >= 2 { return false; }
+    }
+    return true;
+}
+
+fn first_direct_pushed_val(cx: &isel.Cx, bd: &blocks.Body, bi: usize, i: usize, want_vec: bool) -> u32 {
+    let m = cx.m;
+    let op = m.ins_op.as_slice()[i];
+    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+    let on = m.ins_opnd_n.as_slice()[i] as usize;
+
+    if want_vec {
+        if !simd.is_vec_op(op) { return NONE; }
+        if op == tk.IR_T_VEC_DOT_AND || op == tk.IR_T_VEC_DOT_OR || op == tk.IR_T_VEC_DOT_XOR || op == tk.IR_T_VEC_DOT_ANDNOT || op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_VEC_DOT_ADD_DOT_WRAP || op == tk.IR_T_VEC_DOT_SUB_DOT_WRAP || op == tk.IR_T_VEC_DOT_MUL_DOT_WRAP || op == tk.IR_T_VEC_DOT_ADD_DOT_SAT || op == tk.IR_T_VEC_DOT_SUB_DOT_SAT || op == tk.IR_T_VEC_DOT_ADD || op == tk.IR_T_VEC_DOT_SUB || op == tk.IR_T_VEC_DOT_MUL || op == tk.IR_T_VEC_DOT_DIV || op == tk.IR_T_VEC_DOT_COPYSIGN || op == tk.IR_T_VEC_DOT_ABS || op == tk.IR_T_VEC_DOT_ABS_WRAP || op == tk.IR_T_VEC_DOT_NEG || op == tk.IR_T_VEC_DOT_SQRT || op == tk.IR_T_VEC_DOT_FLOOR || op == tk.IR_T_VEC_DOT_CEIL || op == tk.IR_T_VEC_DOT_ROUND || op == tk.IR_T_VEC_DOT_TRUNC || op == tk.IR_T_VEC_DOT_POPCOUNT || op == tk.IR_T_VEC_DOT_BITCAST || op == tk.IR_T_VEC_DOT_CAST || op == tk.IR_T_VEC_DOT_CAST_DOT_WRAP || op == tk.IR_T_VEC_DOT_CAST_DOT_SAT || op == tk.IR_T_VEC_DOT_EQ || op == tk.IR_T_VEC_DOT_NE || op == tk.IR_T_VEC_DOT_LT || op == tk.IR_T_VEC_DOT_LE || op == tk.IR_T_VEC_DOT_GT || op == tk.IR_T_VEC_DOT_GE || op == tk.IR_T_MASK_DOT_NOT || op == tk.IR_T_MASK_DOT_AND || op == tk.IR_T_MASK_DOT_OR || op == tk.IR_T_MASK_DOT_XOR || op == tk.IR_T_MASK_DOT_TO_VEC {
+            if on > 0 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                let v = m.opnd_id.as_slice()[ol];
+                let vt = cx.vty(v);
+                if cx.repr(vt).kind == abi.RK_V128 { return v; }
+            }
+        }
+        return NONE;
+    }
+
+    if on == 0 { return NONE; }
+    if m.opnd_kind.as_slice()[ol] != model.O_VALUE { return NONE; }
+    let v = m.opnd_id.as_slice()[ol];
+    if (v as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[v as usize] { return NONE; }
+
+    if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_DIV || op == tk.IR_T_KW_REM || op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP || op == tk.IR_T_ADD_DOT_SAT || op == tk.IR_T_SUB_DOT_SAT || op == tk.IR_T_MUL_DOT_SAT || op == tk.IR_T_KW_NEG || op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT || op == tk.IR_T_KW_POPCOUNT || op == tk.IR_T_KW_CLZ || op == tk.IR_T_KW_CTZ || op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC || op == tk.IR_T_KW_COPYSIGN || op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX || op == tk.IR_T_KW_MIN_NUM || op == tk.IR_T_KW_MAX_NUM || op == tk.IR_T_KW_FMA {
+        return v;
+    }
+    if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR {
+        let (ac, ahi, alo) = cx.int_const(ol + 1);
+        let c = vtypes.classify(m, m.ins_ty.as_slice()[i]);
+        if ac && (ahi != 0 || alo >= c.bits as u64) { return NONE; }
+        return v;
+    }
+    if op >= tk.IR_T_KW_EQ && op <= tk.IR_T_KW_GE {
+        let t = cx.oty(ol);
+        if t != NONE && m.types.tag_of(t) == types.TK_FN { return NONE; }
+        return v;
+    }
+    if op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP || op == tk.IR_T_CAST_DOT_ROUND || op == tk.IR_T_CAST_DOT_SAT {
+        return if vtypes.cast_kind(op) != vtypes.C_TRY then v else NONE;
+    }
+    if op == tk.IR_T_KW_LOAD {
+        let (kind, base, _) = cx.resolve_ptr_operand(ol);
+        if kind == isel.PTR_VAL && base == v && (v as usize) < cx.ptr_folded.len() && !cx.ptr_folded.as_slice()[v as usize] {
+            let ty = m.ins_ty.as_slice()[i];
+            let r = cx.repr(ty);
+            if r.kind != abi.RK_ZERO && r.kind != abi.RK_FAT && r.kind != abi.RK_MEM { return v; }
+        }
+        return NONE;
+    }
+    if op == tk.IR_T_KW_STORE || op == tk.IR_T_MEM_DOT_STORE_STREAM {
+        let pt = cx.oty(ol);
+        if pt == NONE { return NONE; }
+        let vt = vtypes.pointee(m, pt);
+        let vr = cx.repr(vt);
+        if vr.kind == abi.RK_I32 || vr.kind == abi.RK_I64 || vr.kind == abi.RK_F32 || vr.kind == abi.RK_F64 || vr.kind == abi.RK_V128 {
+            let (kind, base, _) = cx.resolve_ptr_operand(ol);
+            if kind == isel.PTR_VAL && base == v && (v as usize) < cx.ptr_folded.len() && !cx.ptr_folded.as_slice()[v as usize] { return v; }
+        }
+        return NONE;
+    }
+    if op == tk.IR_T_KW_CALL {
+        if on > 1 && m.opnd_kind.as_slice()[ol] == model.O_FUNC && m.opnd_kind.as_slice()[ol + 1] == model.O_VALUE {
+            let g = m.opnd_id.as_slice()[ol] as usize;
+            let rr = cx.repr(m.fn_ret.as_slice()[g]);
+            if rr.kind != abi.RK_FAT && rr.kind != abi.RK_MEM && m.fn_params.row(g).len() > 0 {
+                let p0t = m.fn_params.row(g)[0];
+                let pr0 = cx.repr(p0t);
+                if pr0.kind != abi.RK_ZERO && pr0.kind != abi.RK_FAT && pr0.kind != abi.RK_MEM {
+                    return m.opnd_id.as_slice()[ol + 1];
+                }
+            }
+        }
+        return NONE;
+    }
+    let _ = bd;
+    let _ = bi;
+    return NONE;
+}
+
+fn first_term_pushed_val(cx: &isel.Cx, bd: &blocks.Body, bi: usize) -> u32 {
+    let m = cx.m;
+    let b = bd.blo + bi;
+    let kind = m.blk_tkind.as_slice()[b];
+    let top = m.blk_topnd.as_slice()[b];
+    if top == NONE || m.opnd_kind.as_slice()[top as usize] != model.O_VALUE { return NONE; }
+    let v = m.opnd_id.as_slice()[top as usize];
+    if (v as usize) < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[v as usize] { return NONE; }
+
+    if kind == model.TM_RET {
+        let rr = cx.repr(cx.ret_ty);
+        if rr.kind != abi.RK_ZERO && rr.kind != abi.RK_FAT && rr.kind != abi.RK_MEM { return v; }
+        return NONE;
+    }
+    if kind == model.TM_CBR {
+        let (tl, th) = bd.targets(m, bi);
+        if th != tl + 2 { return NONE; }
+        let t_blk = m.tgt_blk.as_slice()[tl] as usize;
+        let e_blk = m.tgt_blk.as_slice()[tl + 1] as usize;
+        if t_blk == e_blk && !edge_has_copies(cx, bd, tl) && !edge_has_copies(cx, bd, tl + 1) {
+            return NONE;
+        }
+        return v;
+    }
+    if kind == model.TM_SWITCH {
+        return v;
+    }
+    return NONE;
+}
+
+fn collect_leaf_uses(cx: &isel.Cx, i: usize, pos: usize, o: usize, out: &mut vec.Vec<u32>) {
+    let rv = resolve_consumed_val(cx, i, pos, o);
+    if rv == NONE { return; }
+    let mut stack = vec.Vec::<u32>.new();
+    stack.push(rv);
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        let v = stack.as_slice()[top];
+        stack.truncate(top);
+        let vu = v as usize;
+        if vu >= cx.inline_src.len() || cx.inline_src.as_slice()[vu] == NONE {
+            out.push(v);
+            continue;
+        }
+        let di = cx.inline_src.as_slice()[vu] as usize;
+        let dl = cx.m.ins_opnd_lo.as_slice()[di] as usize;
+        let dn = cx.m.ins_opnd_n.as_slice()[di] as usize;
+        for k in 0..dn {
+            let co = dl + k;
+            let cv = resolve_consumed_val(cx, di, k, co);
+            if cv != NONE { stack.push(cv); }
+        }
+    }
+}
+
+fn collect_term_leaf_uses(cx: &isel.Cx, bd: &blocks.Body, bi: usize, out: &mut vec.Vec<u32>) {
+    let m = cx.m;
+    let b = bd.blo + bi;
+    let top = m.blk_topnd.as_slice()[b];
+    if top == NONE || m.opnd_kind.as_slice()[top as usize] != model.O_VALUE { return; }
+    let mut stack = vec.Vec::<u32>.new();
+    stack.push(m.opnd_id.as_slice()[top as usize]);
+    while stack.len() > 0 {
+        let t = stack.len() - 1;
+        let v = stack.as_slice()[t];
+        stack.truncate(t);
+        let vu = v as usize;
+        if vu >= cx.inline_src.len() || cx.inline_src.as_slice()[vu] == NONE {
+            out.push(v);
+            continue;
+        }
+        let di = cx.inline_src.as_slice()[vu] as usize;
+        let dl = m.ins_opnd_lo.as_slice()[di] as usize;
+        let dn = m.ins_opnd_n.as_slice()[di] as usize;
+        for k in 0..dn {
+            let cv = resolve_consumed_val(cx, di, k, dl + k);
+            if cv != NONE { stack.push(cv); }
+        }
+    }
+}
+
+fn vt_pool_idx(cx: &isel.Cx, v: usize) -> usize {
+    if v < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[v] { return 0; }
+    let r = cx.repr(cx.vty(v as% u32));
+    if r.kind == abi.RK_FAT { return 5; }
+    if r.vt == abi.VT_I32 { return 0; }
+    if r.vt == abi.VT_I64 { return 1; }
+    if r.vt == abi.VT_F32 { return 2; }
+    if r.vt == abi.VT_F64 { return 3; }
+    return 4;
+}
+
+fn vt_of_pool_idx(p: usize) -> u8 {
+    if p == 0 { return abi.VT_I32; }
+    if p == 1 { return abi.VT_I64; }
+    if p == 2 { return abi.VT_F32; }
+    if p == 3 { return abi.VT_F64; }
+    return abi.VT_V128;
+}
+
+fn bs_has(bs: &[u64], v: usize) -> bool {
+    return (bs[v >> 6] & (1u64 << ((v & 63) as u64))) != 0;
+}
+
+fn bs_set(bs: &mut [u64], v: usize) {
+    bs[v >> 6] = bs[v >> 6] | (1u64 << ((v & 63) as u64));
+}
+
+fn bs_clr(bs: &mut [u64], v: usize) {
+    bs[v >> 6] = bs[v >> 6] & ((1u64 << ((v & 63) as u64)) ^ 0xffff_ffff_ffff_ffffu64);
+}
+
+fn analyze_and_alloc_locals(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], p0: u32, pn: u32) {
+    let m = cx.m;
+    let nv = cx.nv;
+    if nv == 0 { return; }
+
+    let mut def_kind = col.filled(nv, 0u8); // 0=none/entry, 1=blk param, 2=ins res
+    let mut def_blk = col.filled(nv, NONE);
+    let mut def_ins = col.filled(nv, NONE);
+    let mut def_pos = col.filled(nv, 0u32);
+    let mut slot_grp = col.filled(nv, NONE);
+
+    for oi in 0..ord.len() {
+        let bi = ord[oi] as usize;
+        let (pl, bpn) = bd.params(m, bi);
+        if bi != 0 {
+            for k in 0..bpn as usize {
+                let pv = (pl as usize) + k;
+                def_kind.as_mut_slice()[pv] = 1;
+                def_blk.as_mut_slice()[pv] = bi as% u32;
+            }
+        }
+        let (il, ih) = bd.insts(m, bi);
+        for i in il..ih {
+            let op = m.ins_op.as_slice()[i];
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let ty = m.ins_ty.as_slice()[i];
+            let res = m.ins_res.as_slice()[i];
+            if res != NONE {
+                let ru = res as usize;
+                def_kind.as_mut_slice()[ru] = 2;
+                def_blk.as_mut_slice()[ru] = bi as% u32;
+                def_ins.as_mut_slice()[ru] = i as% u32;
+                def_pos.as_mut_slice()[ru] = (i - il) as% u32;
+                if op == tk.IR_T_KW_SLOT {
+                    cx.is_slot.as_mut_slice()[ru] = true;
+                    slot_grp.as_mut_slice()[ru] = res;
+                    cx.ptr_root.as_mut_slice()[ru] = res;
+                    cx.ptr_disp.as_mut_slice()[ru] = 0;
+                } else if (op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP) && ty != NONE && cx.repr(ty).kind == abi.RK_I64 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                    let sx = m.opnd_id.as_slice()[ol];
+                    let st = cx.vty(sx);
+                    let sc = vtypes.classify(m, st);
+                    if sc.k == vtypes.K_BOOL || sc.k == vtypes.K_CHAR || (sc.k == vtypes.K_INT && !sc.signed && sc.bits <= 32) {
+                        cx.ext32_src.as_mut_slice()[ru] = sx;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Propagate non-wrapping pointer roots (`SLOT`, `ADDR_DOT_*`, thin-ptr `CAST`).
+    for _pass in 0usize..2 {
+        for oi in 0..ord.len() {
+            let bi = ord[oi] as usize;
+            let (il, ih) = bd.insts(m, bi);
+            for i in il..ih {
+                let op = m.ins_op.as_slice()[i];
+                let res = m.ins_res.as_slice()[i];
+                if res == NONE { continue; }
+                let ru = res as usize;
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                if op != tk.IR_T_ADDR_DOT_FIELD && op != tk.IR_T_ADDR_DOT_ENUM_FIELD && op != tk.IR_T_ADDR_DOT_ELEM && op != tk.IR_T_KW_CAST && op != tk.IR_T_CAST_DOT_WRAP {
+                    continue;
+                }
+                if m.opnd_kind.as_slice()[ol] != model.O_VALUE { continue; }
+                let b = m.opnd_id.as_slice()[ol];
+                let bu = b as usize;
+                let pt = cx.oty(ol);
+                if pt == NONE { continue; }
+
+                if op == tk.IR_T_KW_CAST || op == tk.IR_T_CAST_DOT_WRAP {
+                    let ty = m.ins_ty.as_slice()[i];
+                    if ty == NONE { continue; }
+                    if vtypes.classify(m, pt).k == vtypes.K_PTR && vtypes.classify(m, ty).k == vtypes.K_PTR && cx.repr(pt).kind == abi.RK_I64 && cx.repr(ty).kind == abi.RK_I64 {
+                        let sg = slot_grp.as_slice()[bu];
+                        slot_grp.as_mut_slice()[ru] = sg;
+                        let r = if cx.ptr_root.as_slice()[bu] != NONE then cx.ptr_root.as_slice()[bu] else b;
+                        let d = cx.ptr_disp.as_slice()[bu];
+                        cx.ptr_root.as_mut_slice()[ru] = r;
+                        cx.ptr_disp.as_mut_slice()[ru] = d;
+                        cx.ptr_folded.as_mut_slice()[ru] = true;
+                    }
+                    continue;
+                }
+
+                let inner = vtypes.pointee(m, pt);
+                if op == tk.IR_T_ADDR_DOT_ELEM && m.types.tag_of(inner) == types.TK_SLICE { continue; }
+                let sg = slot_grp.as_slice()[bu];
+                slot_grp.as_mut_slice()[ru] = sg;
+
+                let mut off_u64: u64 = 0;
+                let mut can_fold = false;
+                if op == tk.IR_T_ADDR_DOT_FIELD {
+                    let (kc, _, k) = cx.int_const(ol + 1);
+                    if kc {
+                        match cx.l.field_offs(inner) {
+                            Option.Some(os) => {
+                                if k < os.len() as u64 {
+                                    off_u64 = os[k as usize];
+                                    can_fold = true;
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                } else if op == tk.IR_T_ADDR_DOT_ENUM_FIELD {
+                    let (vc, _, v) = cx.int_const(ol + 1);
+                    let (fc, _, f) = cx.int_const(ol + 2);
+                    if vc && fc {
+                        match cx.l.variant_offs(inner, v as% u32) {
+                            Option.Some(os) => {
+                                if f < os.len() as u64 {
+                                    off_u64 = os[f as usize];
+                                    can_fold = true;
+                                }
+                            }
+                            Option.None => {}
+                        }
+                    }
+                } else {
+                    let (kc, khi, klo) = cx.int_const(ol + 1);
+                    if kc && khi == 0 {
+                        let itag = m.types.tag_of(inner);
+                        let elem = if itag == types.TK_ARRAY then m.types.a_of(inner) else inner;
+                        let stride = cx.l.size(elem);
+                        let in_arr = itag != types.TK_ARRAY || klo < vtypes.array_len(m, inner);
+                        if in_arr && (stride == 0 || klo <= 0x7fff_ffffu64 / stride) {
+                            off_u64 = klo *% stride;
+                            can_fold = true;
+                        }
+                    }
+                }
+                if can_fold && off_u64 <= 0x7fff_ffffu64 {
+                    let r = if cx.ptr_root.as_slice()[bu] != NONE then cx.ptr_root.as_slice()[bu] else b;
+                    let d = cx.ptr_disp.as_slice()[bu];
+                    let off32 = off_u64 as% u32;
+                    if d <= 0x7fff_ffffu32 && off32 <= 0x7fff_ffffu32 - d {
+                        cx.ptr_root.as_mut_slice()[ru] = r;
+                        cx.ptr_disp.as_mut_slice()[ru] = d + off32;
+                        cx.ptr_folded.as_mut_slice()[ru] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Escape analysis for `slot` families so non-escaping `slot` trees stay in `i32`.
+    let mut grp_escapes = col.filled(nv, false);
+    for oi in 0..ord.len() {
+        let bi = ord[oi] as usize;
+        let (il, ih) = bd.insts(m, bi);
+        for i in il..ih {
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            for pos in 0..on {
+                if m.opnd_kind.as_slice()[ol + pos] != model.O_VALUE { continue; }
+                let v = m.opnd_id.as_slice()[ol + pos] as usize;
+                let g = slot_grp.as_slice()[v];
+                if g != NONE && !is_ptr_i32_consumer(cx, i, pos) {
+                    grp_escapes.as_mut_slice()[g as usize] = true;
+                }
+            }
+        }
+        let b = bd.blo + bi;
+        let top = m.blk_topnd.as_slice()[b];
+        if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
+            let v = m.opnd_id.as_slice()[top as usize] as usize;
+            let g = slot_grp.as_slice()[v];
+            if g != NONE { grp_escapes.as_mut_slice()[g as usize] = true; }
+        }
+        let (tl, th) = bd.targets(m, bi);
+        for t in tl..th {
+            let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            let ton = m.tgt_opnd_n.as_slice()[t] as usize;
+            for pos in 0..ton {
+                if m.opnd_kind.as_slice()[tol + pos] != model.O_VALUE { continue; }
+                let v = m.opnd_id.as_slice()[tol + pos] as usize;
+                let g = slot_grp.as_slice()[v];
+                if g != NONE { grp_escapes.as_mut_slice()[g as usize] = true; }
+            }
+        }
+    }
+    for v in 0..nv {
+        let g = slot_grp.as_slice()[v];
+        if g != NONE && !grp_escapes.as_slice()[g as usize] {
+            cx.ptr_i32_local.as_mut_slice()[v] = true;
+        }
+    }
+
+    // 3. Liveness worklist after pointer folding & `ext32` elision: find dead pure ops + dead block params.
+    let mut alive = col.filled(nv, false);
+    let mut work = vec.Vec::<u32>.new();
+    let mut tgt_from_blk = col.filled(m.tgt_blk.len(), NONE);
+
+    // Seed entry params? Entry params stay live unconditionally (`n_params` fixed).
+    for k in 0..pn as usize {
+        alive.as_mut_slice()[(p0 as usize) + k] = true;
+    }
+
+    // Map target edges to incoming source blocks for reverse propagation along live block params.
+    let mut param_in_tgt = vec.Vec::<vec.Vec<u32>>.new();
+    for _ in 0..nv {
+        param_in_tgt.push(vec.Vec::<u32>.new());
+    }
+    for oi in 0..ord.len() {
+        let bi = ord[oi] as usize;
+        let (tl, th) = bd.targets(m, bi);
+        for t in tl..th {
+            tgt_from_blk.as_mut_slice()[t] = bi as% u32;
+            let tb = m.tgt_blk.as_slice()[t] as usize;
+            let (tpl, tpn) = bd.params(m, tb);
+            let ton = m.tgt_opnd_n.as_slice()[t] as usize;
+            if ton == (tpn as usize) {
+                for k in 0..ton {
+                    let pv = tpl + (k as% u32);
+                    param_in_tgt.as_mut_slice()[pv as usize].push(t as% u32);
+                }
+            }
+        }
+    }
+
+    for oi in 0..ord.len() {
+        let bi = ord[oi] as usize;
+        let (il, ih) = bd.insts(m, bi);
+        for i in il..ih {
+            if is_pure_omittable(cx, i) { continue; }
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            for pos in 0..on {
+                let rv = resolve_consumed_val(cx, i, pos, ol + pos);
+                if rv != NONE && !alive.as_slice()[rv as usize] {
+                    alive.as_mut_slice()[rv as usize] = true;
+                    work.push(rv);
+                }
+            }
+        }
+        let b = bd.blo + bi;
+        let top = m.blk_topnd.as_slice()[b];
+        if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
+            let rv = m.opnd_id.as_slice()[top as usize];
+            if !alive.as_slice()[rv as usize] {
+                alive.as_mut_slice()[rv as usize] = true;
+                work.push(rv);
+            }
+        }
+        // Keep `RK_MEM` block params always live so aggregate edge copies run uniformly.
+        let (bpl, bpn) = bd.params(m, bi);
+        for k in 0..bpn as usize {
+            let pv = bpl + (k as% u32);
+            if cx.repr(cx.vty(pv)).kind == abi.RK_MEM && !alive.as_slice()[pv as usize] {
+                alive.as_mut_slice()[pv as usize] = true;
+                work.push(pv);
+            }
+        }
+    }
+
+    let mut wh: usize = 0;
+    while wh < work.len() {
+        let v = work.as_slice()[wh] as usize;
+        wh = wh + 1;
+        let dk = def_kind.as_slice()[v];
+        if dk == 2 {
+            let i = def_ins.as_slice()[v] as usize;
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            for pos in 0..on {
+                let rv = resolve_consumed_val(cx, i, pos, ol + pos);
+                if rv != NONE && !alive.as_slice()[rv as usize] {
+                    alive.as_mut_slice()[rv as usize] = true;
+                    work.push(rv);
+                }
+            }
+        } else if dk == 1 {
+            let edges = param_in_tgt.as_slice()[v].as_slice();
+            for ei in 0..edges.len() {
+                let t = edges[ei] as usize;
+                let tb = m.tgt_blk.as_slice()[t] as usize;
+                let (tpl, _) = bd.params(m, tb);
+                let k = (v as% u32) - tpl;
+                let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+                let eo = tol + (k as usize);
+                if m.opnd_kind.as_slice()[eo] == model.O_VALUE {
+                    let sv = m.opnd_id.as_slice()[eo];
+                    if (sv as usize) != v && !alive.as_slice()[sv as usize] {
+                        alive.as_mut_slice()[sv as usize] = true;
+                        work.push(sv);
+                    }
+                }
+            }
+        }
+    }
+
+    // Exact post-pruning `use_count`, `dead_skip_res`, `used_outside`, and `need_fp64`.
+    let mut used_outside = col.filled(nv, false);
+    for oi in 0..ord.len() {
+        let bi = ord[oi] as usize;
+        let (il, ih) = bd.insts(m, bi);
+        for i in il..ih {
+            let res = m.ins_res.as_slice()[i];
+            if res != NONE && !alive.as_slice()[res as usize] && is_pure_omittable(cx, i) {
+                cx.dead_skip_res.as_mut_slice()[res as usize] = true;
+                continue;
+            }
+            let op = m.ins_op.as_slice()[i];
+            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND {
+                let rty = m.ins_ty.as_slice()[i];
+                let rr = cx.repr(rty);
+                if rr.kind == abi.RK_FAT || rr.kind == abi.RK_MEM { cx.need_fp64 = true; }
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                let on = m.ins_opnd_n.as_slice()[i] as usize;
+                for pos in 1..on {
+                    let ot = cx.oty(ol + pos);
+                    if ot != NONE && cx.repr(ot).kind == abi.RK_MEM { cx.need_fp64 = true; }
+                }
+            } else if op == tk.IR_T_KW_SLOT && res != NONE && !cx.dead_skip_res.as_slice()[res as usize] && !cx.ptr_i32_local.as_slice()[res as usize] {
+                cx.need_fp64 = true;
+            }
+
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            for pos in 0..on {
+                let rv = resolve_consumed_val(cx, i, pos, ol + pos);
+                if rv != NONE {
+                    let prev_u = cx.use_count.as_slice()[rv as usize];
+                    cx.use_count.as_mut_slice()[rv as usize] = prev_u + 1;
+                    if def_blk.as_slice()[rv as usize] != (bi as% u32) {
+                        used_outside.as_mut_slice()[rv as usize] = true;
+                    }
+                }
+            }
+        }
+        let b = bd.blo + bi;
+        let top = m.blk_topnd.as_slice()[b];
+        if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
+            let rv = m.opnd_id.as_slice()[top as usize];
+            let prev_u = cx.use_count.as_slice()[rv as usize];
+            cx.use_count.as_mut_slice()[rv as usize] = prev_u + 1;
+            if def_blk.as_slice()[rv as usize] != (bi as% u32) {
+                used_outside.as_mut_slice()[rv as usize] = true;
+            }
+        }
+        let (tl, th) = bd.targets(m, bi);
+        for t in tl..th {
+            let tb = m.tgt_blk.as_slice()[t] as usize;
+            let (tpl, tpn) = bd.params(m, tb);
+            let ton = m.tgt_opnd_n.as_slice()[t] as usize;
+            let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            if ton == (tpn as usize) {
+                for k in 0..ton {
+                    let pv = tpl + (k as% u32);
+                    if !alive.as_slice()[pv as usize] { continue; }
+                    let eo = tol + k;
+                    if m.opnd_kind.as_slice()[eo] == model.O_VALUE {
+                        let sv = m.opnd_id.as_slice()[eo];
+                        if sv != pv {
+                            let prev_u = cx.use_count.as_slice()[sv as usize];
+                            cx.use_count.as_mut_slice()[sv as usize] = prev_u + 1;
+                            if def_blk.as_slice()[sv as usize] != (bi as% u32) {
+                                used_outside.as_mut_slice()[sv as usize] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Identify single-use inlined chains (`inline_src`) and sequential `stack_only` / `tee_next` handoffs.
+    let mut in_edge_use = col.filled(nv, false);
+    for oi in 0..ord.len() {
+        let bi = ord[oi] as usize;
+        let (tl, th) = bd.targets(m, bi);
+        for t in tl..th {
+            let tb = m.tgt_blk.as_slice()[t] as usize;
+            let (tpl, tpn) = bd.params(m, tb);
+            let ton = m.tgt_opnd_n.as_slice()[t] as usize;
+            let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            if ton == (tpn as usize) {
+                for k in 0..ton {
+                    let pv = tpl + (k as% u32);
+                    if !alive.as_slice()[pv as usize] { continue; }
+                    if m.opnd_kind.as_slice()[tol + k] == model.O_VALUE {
+                        in_edge_use.as_mut_slice()[m.opnd_id.as_slice()[tol + k] as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut term_use_cnt = col.filled(nv, 0u32);
+    for oi in 0..ord.len() {
+        let bi = ord[oi] as usize;
+        let b = bd.blo + bi;
+        let top = m.blk_topnd.as_slice()[b];
+        if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
+            let rv = m.opnd_id.as_slice()[top as usize] as usize;
+            let prev_t = term_use_cnt.as_slice()[rv];
+            term_use_cnt.as_mut_slice()[rv] = prev_t + 1;
+        }
+    }
+
+    let mut val_eff = col.filled(nv, 0u8);
+    let mut val_min_read = col.filled(nv, NONE);
+    let mut val_max_read = col.filled(nv, 0u32);
+
+    for oi in 0..ord.len() {
+        let bi = ord[oi] as usize;
+        let (il, ih) = bd.insts(m, bi);
+        for i in il..ih {
+            let res = m.ins_res.as_slice()[i];
+            if res == NONE { continue; }
+            let ru = res as usize;
+            if cx.dead_skip_res.as_slice()[ru] || cx.use_count.as_slice()[ru] != 1 || used_outside.as_slice()[ru] || in_edge_use.as_slice()[ru] {
+                continue;
+            }
+            let op = m.ins_op.as_slice()[i];
+            let use_vec = simd.is_vec_op(op);
+            let mut eff = inline_eff(cx, i, use_vec);
+            if eff == 0 { continue; }
+
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            let mut min_r: u32 = if eff == 2 then (i as% u32) else NONE;
+            let mut max_r: u32 = if eff == 2 then (i as% u32) else 0;
+            for pos in 0..on {
+                let rv = resolve_consumed_val(cx, i, pos, ol + pos);
+                if rv != NONE && (rv as usize) < nv {
+                    let ce = val_eff.as_slice()[rv as usize];
+                    if ce > eff { eff = ce; }
+                    if ce == 2 {
+                        let cmn = val_min_read.as_slice()[rv as usize];
+                        let cmx = val_max_read.as_slice()[rv as usize];
+                        if cmn != NONE && (min_r == NONE || cmn < min_r) { min_r = cmn; }
+                        if cmx > max_r { max_r = cmx; }
+                    }
+                }
+            }
+            if eff == 2 && term_use_cnt.as_slice()[ru] > 0 { continue; }
+            if eff == 2 && op == tk.IR_T_KW_SELECT { continue; }
+            if eff == 2 && op == tk.IR_T_MASK_DOT_SELECT { continue; }
+
+            let mut can = false;
+            let mut barrier = false;
+            for u in (i + 1)..ih {
+                let ur = m.ins_res.as_slice()[u];
+                if ur != NONE && cx.dead_skip_res.as_slice()[ur as usize] {
+                    continue;
+                }
+                let uol = m.ins_opnd_lo.as_slice()[u] as usize;
+                let uon = m.ins_opnd_n.as_slice()[u] as usize;
+                let mut found_pos: usize = NONE as usize;
+                for pos in 0..uon {
+                    let rv = resolve_consumed_val(cx, u, pos, uol + pos);
+                    if rv == res {
+                        found_pos = pos;
+                        break;
+                    }
+                }
+                if found_pos != (NONE as usize) {
+                    if use_vec && !simd.is_vec_op(m.ins_op.as_slice()[u]) { break; }
+                    if eff == 2 {
+                        if !can_consumer_inline_read(cx, u, found_pos) { break; }
+                        let mut read_order_ok = true;
+                        for prev_p in 0..found_pos {
+                            let prv = resolve_consumed_val(cx, u, prev_p, uol + prev_p);
+                            if prv != NONE && (prv as usize) < nv && val_eff.as_slice()[prv as usize] == 2 {
+                                if min_r != NONE && val_max_read.as_slice()[prv as usize] > min_r {
+                                    read_order_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !read_order_ok { break; }
+                    }
+                    can = true;
+                    break;
+                }
+                if eff == 2 && is_mem_or_trap_barrier(cx, u) {
+                    barrier = true;
+                    break;
+                }
+            }
+            if !can && !barrier && eff == 1 && !use_vec && term_use_cnt.as_slice()[ru] == 1 {
+                let b = bd.blo + bi;
+                let top = m.blk_topnd.as_slice()[b];
+                if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE && m.opnd_id.as_slice()[top as usize] == res {
+                    let tk_kind = m.blk_tkind.as_slice()[b];
+                    if tk_kind == model.TM_CBR || tk_kind == model.TM_SWITCH || (tk_kind == model.TM_RET && cx.repr(cx.ret_ty).kind != abi.RK_FAT && cx.repr(cx.ret_ty).kind != abi.RK_MEM) {
+                        can = true;
+                    }
+                }
+            }
+            if can {
+                cx.inline_src.as_mut_slice()[ru] = i as% u32;
+                cx.dead_skip_res.as_mut_slice()[ru] = true;
+                val_eff.as_mut_slice()[ru] = eff;
+                val_min_read.as_mut_slice()[ru] = min_r;
+                val_max_read.as_mut_slice()[ru] = max_r;
+            }
+        }
+
+        // Sequential operand handoff (`stack_only` / `tee_next`) across non-skipped instructions in `bi`.
+        let mut emitted = vec.Vec::<u32>.new();
+        for i in il..ih {
+            let res = m.ins_res.as_slice()[i];
+            if res != NONE && cx.dead_skip_res.as_slice()[res as usize] { continue; }
+            emitted.push(i as% u32);
+        }
+        for k in 0..emitted.len() {
+            let i_prev = emitted.as_slice()[k] as usize;
+            let res = m.ins_res.as_slice()[i_prev];
+            if res == NONE { continue; }
+            let ru = res as usize;
+            if cx.use_count.as_slice()[ru] == 0 { continue; }
+            if ru < cx.ptr_i32_local.len() && cx.ptr_i32_local.as_slice()[ru] { continue; }
+            let r = cx.repr(m.ins_ty.as_slice()[i_prev]);
+            if r.kind != abi.RK_I32 && r.kind != abi.RK_I64 && r.kind != abi.RK_F32 && r.kind != abi.RK_F64 && r.kind != abi.RK_V128 { continue; }
+            let op_prev = m.ins_op.as_slice()[i_prev];
+            if op_prev == tk.IR_T_KW_MIN_NUM || op_prev == tk.IR_T_KW_MAX_NUM || op_prev == tk.IR_T_VEC_DOT_LOAD_MASKED || op_prev == tk.IR_T_KW_SLOT { continue; }
+            if op_prev == tk.IR_T_VEC_DOT_REDUCE_ADD || op_prev == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED || op_prev == tk.IR_T_VEC_DOT_REDUCE_ADD_WRAP || op_prev == tk.IR_T_VEC_DOT_REDUCE_MIN || op_prev == tk.IR_T_VEC_DOT_REDUCE_MAX || op_prev == tk.IR_T_VEC_DOT_REDUCE_AND || op_prev == tk.IR_T_VEC_DOT_REDUCE_OR || op_prev == tk.IR_T_VEC_DOT_CHECKED_ADD || op_prev == tk.IR_T_VEC_DOT_CHECKED_SUB || op_prev == tk.IR_T_VEC_DOT_CHECKED_MUL || op_prev == tk.IR_T_VEC_DOT_DIV_LANES || op_prev == tk.IR_T_VEC_DOT_DIV_CONST || op_prev == tk.IR_T_VEC_DOT_SCAN_ADD || op_prev == tk.IR_T_VEC_DOT_SCAN_ADD_WRAP || op_prev == tk.IR_T_VEC_DOT_WIDEN_LO || op_prev == tk.IR_T_VEC_DOT_WIDEN_HI || op_prev == tk.IR_T_VEC_DOT_NARROW_WRAP || op_prev == tk.IR_T_VEC_DOT_NARROW_SAT || op_prev == tk.IR_T_VEC_DOT_SPLIT || op_prev == tk.IR_T_VEC_DOT_JOIN || op_prev == tk.IR_T_VEC_DOT_PERMUTE || op_prev == tk.IR_T_VEC_DOT_LOOKUP || op_prev == tk.IR_T_VEC_DOT_COMPRESS || op_prev == tk.IR_T_VEC_DOT_EXPAND || op_prev == tk.IR_T_VEC_DOT_GATHER || op_prev == tk.IR_T_VEC_DOT_FMA {
+                continue;
+            }
+            if r.kind == abi.RK_V128 && simd.is_vec_op(op_prev) {
+                let (vok, _, _, vk) = vtypes.vec_shape(m, m.ins_ty.as_slice()[i_prev]);
+                let _ = vk;
+                if vok && cx.repr(m.ins_ty.as_slice()[i_prev]).kind != abi.RK_V128 { continue; }
+            }
+            let want_vec = r.kind == abi.RK_V128 && simd.is_vec_op(op_prev);
+            let next_first = if k + 1 < emitted.len() then first_direct_pushed_val(cx, bd, bi, emitted.as_slice()[k + 1] as usize, want_vec) else if !want_vec then first_term_pushed_val(cx, bd, bi) else NONE;
+            if next_first == res {
+                if cx.use_count.as_slice()[ru] == 1 && !used_outside.as_slice()[ru] && !in_edge_use.as_slice()[ru] {
+                    cx.stack_only_res.as_mut_slice()[ru] = true;
+                } else {
+                    cx.tee_next_res.as_mut_slice()[ru] = true;
+                }
+            }
+        }
+    }
+
+    // 5. Pool-based Wasm local assignment: Pool 1 (CFG liveness coloring) + Pool 2 (intra-block interval reuse).
+    let mut need_local = col.filled(nv, false);
+    let mut is_p1 = col.filled(nv, false);
+    for v in 0..nv {
+        if v >= (p0 as usize) && v < (p0 as usize) + (pn as usize) { continue; }
+        let vr = cx.repr(cx.vty(v as% u32));
+        if vr.kind == abi.RK_ZERO || vr.kind == abi.RK_MEM || vr.kind == abi.RK_BAD { continue; }
+        if !alive.as_slice()[v] || cx.dead_skip_res.as_slice()[v] || cx.stack_only_res.as_slice()[v] { continue; }
+        need_local.as_mut_slice()[v] = true;
+        if def_kind.as_slice()[v] == 1 || used_outside.as_slice()[v] {
+            is_p1.as_mut_slice()[v] = true;
+        }
+    }
+
+    let mut p1_vars = vec.Vec::<u32>.new();
+    let mut p1_id_of = col.filled(nv, NONE);
+    for v in 0..nv {
+        if is_p1.as_slice()[v] {
+            p1_id_of.as_mut_slice()[v] = p1_vars.len() as% u32;
+            p1_vars.push(v as% u32);
+        }
+    }
+
+    let np1 = p1_vars.len();
+    if np1 > 0 && nv <= 1024 && np1 <= 512 {
+        let nw = (nv + 63) / 64;
+        let nb = bd.nb;
+        let mut live_in = col.filled(nb * nw, 0u64);
+        let mut live_out = col.filled(nb * nw, 0u64);
+        let mut cur = col.filled(nw, 0u64);
+        let mut uses_buf = vec.Vec::<u32>.new();
+
+        // Precompute block leaf uses + instruction sequence per block once.
+        let mut blk_leaf_end = col.filled(nb * nw, 0u64);
+        for oi in 0..ord.len() {
+            let bi = ord[oi] as usize;
+            uses_buf.clear();
+            collect_term_leaf_uses(cx, bd, bi, &mut uses_buf);
+            let dst_base = bi * nw;
+            for ui in 0..uses_buf.len() {
+                let u = uses_buf.as_slice()[ui] as usize;
+                if is_p1.as_slice()[u] { bs_set(&mut blk_leaf_end.as_mut_slice()[dst_base..dst_base + nw], u); }
+            }
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let mut oi = ord.len();
+            while oi > 0 {
+                oi = oi - 1;
+                let bi = ord[oi] as usize;
+                let obase = bi * nw;
+                for w in 0..nw {
+                    cur.as_mut_slice()[w] = blk_leaf_end.as_slice()[obase + w];
+                }
+                let (tl, th) = bd.targets(m, bi);
+                for t in tl..th {
+                    let tb = m.tgt_blk.as_slice()[t] as usize;
+                    let (tpl, tpn) = bd.params(m, tb);
+                    let tbase = tb * nw;
+                    for w in 0..nw {
+                        let cw = cur.as_slice()[w];
+                        cur.as_mut_slice()[w] = cw | live_in.as_slice()[tbase + w];
+                    }
+                    for k in 0..tpn as usize {
+                        bs_clr(cur.as_mut_slice(), (tpl as usize) + k);
+                    }
+                    let ton = m.tgt_opnd_n.as_slice()[t] as usize;
+                    let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+                    if ton == (tpn as usize) {
+                        for k in 0..ton {
+                            let pv = tpl + (k as% u32);
+                            if !alive.as_slice()[pv as usize] { continue; }
+                            let eo = tol + k;
+                            if m.opnd_kind.as_slice()[eo] == model.O_VALUE {
+                                let sv = m.opnd_id.as_slice()[eo] as usize;
+                                if is_p1.as_slice()[sv] { bs_set(cur.as_mut_slice(), sv); }
+                            }
+                        }
+                    }
+                }
+                for w in 0..nw {
+                    live_out.as_mut_slice()[obase + w] = cur.as_slice()[w];
+                }
+
+                let (il, ih) = bd.insts(m, bi);
+                let mut i = ih;
+                while i > il {
+                    i = i - 1;
+                    let res = m.ins_res.as_slice()[i];
+                    if res != NONE && cx.dead_skip_res.as_slice()[res as usize] { continue; }
+                    if res != NONE { bs_clr(cur.as_mut_slice(), res as usize); }
+                    let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                    let on = m.ins_opnd_n.as_slice()[i] as usize;
+                    uses_buf.clear();
+                    for pos in 0..on {
+                        collect_leaf_uses(cx, i, pos, ol + pos, &mut uses_buf);
+                    }
+                    for ui in 0..uses_buf.len() {
+                        let u = uses_buf.as_slice()[ui] as usize;
+                        if is_p1.as_slice()[u] { bs_set(cur.as_mut_slice(), u); }
+                    }
+                }
+                for w in 0..nw {
+                    if live_in.as_slice()[obase + w] != cur.as_slice()[w] {
+                        live_in.as_mut_slice()[obase + w] = cur.as_slice()[w];
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Build interference graph across Pool 1 vars.
+        let p1_nw = (np1 + 63) / 64;
+        let mut adj = col.filled(np1 * p1_nw, 0u64);
+        for oi in 0..ord.len() {
+            let bi = ord[oi] as usize;
+            let obase = bi * nw;
+            for w in 0..nw {
+                cur.as_mut_slice()[w] = live_out.as_slice()[obase + w];
+            }
+            let (il, ih) = bd.insts(m, bi);
+            let mut i = ih;
+            while i > il {
+                i = i - 1;
+                let res = m.ins_res.as_slice()[i];
+                if res != NONE && cx.dead_skip_res.as_slice()[res as usize] { continue; }
+                if res != NONE {
+                    let ru = res as usize;
+                    let pid = p1_id_of.as_slice()[ru];
+                    if pid != NONE {
+                        let pbase = (pid as usize) * p1_nw;
+                        for q in 0..np1 {
+                            let qv = p1_vars.as_slice()[q] as usize;
+                            if qv != ru && bs_has(cur.as_slice(), qv) {
+                                bs_set(&mut adj.as_mut_slice()[pbase..pbase + p1_nw], q);
+                                let qbase = q * p1_nw;
+                                bs_set(&mut adj.as_mut_slice()[qbase..qbase + p1_nw], pid as usize);
+                            }
+                        }
+                    }
+                    bs_clr(cur.as_mut_slice(), ru);
+                }
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                let on = m.ins_opnd_n.as_slice()[i] as usize;
+                uses_buf.clear();
+                for pos in 0..on {
+                    collect_leaf_uses(cx, i, pos, ol + pos, &mut uses_buf);
+                }
+                for ui in 0..uses_buf.len() {
+                    let u = uses_buf.as_slice()[ui] as usize;
+                    if is_p1.as_slice()[u] { bs_set(cur.as_mut_slice(), u); }
+                }
+            }
+            // Interfere block params with each other and with live_in[bi].
+            let (bpl, bpn) = bd.params(m, bi);
+            for k in 0..bpn as usize {
+                let pv = (bpl as usize) + k;
+                let pid = p1_id_of.as_slice()[pv];
+                if pid == NONE { continue; }
+                let pbase = (pid as usize) * p1_nw;
+                for q in 0..np1 {
+                    let qv = p1_vars.as_slice()[q] as usize;
+                    if qv == pv { continue; }
+                    if bs_has(cur.as_slice(), qv) || (qv >= (bpl as usize) && qv < (bpl as usize) + (bpn as usize) && alive.as_slice()[qv]) {
+                        bs_set(&mut adj.as_mut_slice()[pbase..pbase + p1_nw], q);
+                        let qbase = q * p1_nw;
+                        bs_set(&mut adj.as_mut_slice()[qbase..qbase + p1_nw], pid as usize);
+                    }
+                }
+            }
+        }
+
+        let mut p1_pools = vec.Vec::<vec.Vec<u32>>.new();
+        for _ in 0usize..6 { p1_pools.push(vec.Vec::<u32>.new()); }
+        let mut p1_color = col.filled(np1, NONE);
+        let mut used_marks = col.filled(np1, 0u32);
+        let mut mark_gen: u32 = 1;
+        for pid in 0..np1 {
+            let v = p1_vars.as_slice()[pid] as usize;
+            let pk = vt_pool_idx(cx, v);
+            let pbase = pid * p1_nw;
+            mark_gen = mark_gen + 1;
+            for q in 0..np1 {
+                if p1_color.as_slice()[q] == NONE { continue; }
+                if !bs_has(&adj.as_slice()[pbase..pbase + p1_nw], q) { continue; }
+                let qv = p1_vars.as_slice()[q] as usize;
+                if vt_pool_idx(cx, qv) == pk {
+                    used_marks.as_mut_slice()[p1_color.as_slice()[q] as usize] = mark_gen;
+                }
+            }
+            let pool_len = p1_pools.as_slice()[pk].len();
+            let mut chosen = NONE;
+            for c in 0..pool_len {
+                if used_marks.as_slice()[c] != mark_gen {
+                    chosen = c as% u32;
+                    break;
+                }
+            }
+            if chosen == NONE {
+                chosen = pool_len as% u32;
+                let loc = if pk == 5 then cx.alloc_fat_local() else cx.alloc_local(vt_of_pool_idx(pk));
+                p1_pools.as_mut_slice()[pk].push(loc);
+            }
+            p1_color.as_mut_slice()[pid] = chosen;
+            cx.val_local.as_mut_slice()[v] = p1_pools.as_slice()[pk].as_slice()[chosen as usize];
+        }
+    } else {
+        for pid in 0..np1 {
+            let v = p1_vars.as_slice()[pid] as usize;
+            let pk = vt_pool_idx(cx, v);
+            let loc = if pk == 5 then cx.alloc_fat_local() else cx.alloc_local(vt_of_pool_idx(pk));
+            cx.val_local.as_mut_slice()[v] = loc;
+        }
+    }
+
+    // Pool 2: intra-block linear-scan reuse across disjoint intervals within each basic block.
+    let mut p2_pools = vec.Vec::<vec.Vec<u32>>.new();
+    let mut busy_end = vec.Vec::<vec.Vec<u32>>.new();
+    for _ in 0usize..6 {
+        p2_pools.push(vec.Vec::<u32>.new());
+        busy_end.push(vec.Vec::<u32>.new());
+    }
+    let mut uses_buf2 = vec.Vec::<u32>.new();
+    let mut end_pos = col.filled(nv, 0u32);
+    let mut blk_def_pos = col.filled(nv, 0u32);
+
+    for oi in 0..ord.len() {
+        let bi = ord[oi] as usize;
+        let (il, ih) = bd.insts(m, bi);
+        let mut p2_defs = vec.Vec::<u32>.new();
+        let mut epos: u32 = 0;
+        for i in il..ih {
+            let res = m.ins_res.as_slice()[i];
+            if res != NONE && cx.dead_skip_res.as_slice()[res as usize] { continue; }
+            epos = epos + 1;
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            uses_buf2.clear();
+            for pos in 0..on {
+                collect_leaf_uses(cx, i, pos, ol + pos, &mut uses_buf2);
+            }
+            for ui in 0..uses_buf2.len() {
+                let u = uses_buf2.as_slice()[ui] as usize;
+                if need_local.as_slice()[u] && !is_p1.as_slice()[u] {
+                    end_pos.as_mut_slice()[u] = epos;
+                }
+            }
+            if res != NONE {
+                let ru = res as usize;
+                if need_local.as_slice()[ru] && !is_p1.as_slice()[ru] {
+                    blk_def_pos.as_mut_slice()[ru] = epos;
+                    end_pos.as_mut_slice()[ru] = epos;
+                    p2_defs.push(res);
+                }
+            }
+        }
+        let term_pos = epos + 1;
+        uses_buf2.clear();
+        collect_term_leaf_uses(cx, bd, bi, &mut uses_buf2);
+        for ui in 0..uses_buf2.len() {
+            let u = uses_buf2.as_slice()[ui] as usize;
+            if need_local.as_slice()[u] && !is_p1.as_slice()[u] {
+                end_pos.as_mut_slice()[u] = term_pos;
+            }
+        }
+        let (tl, th) = bd.targets(m, bi);
+        for t in tl..th {
+            let tb = m.tgt_blk.as_slice()[t] as usize;
+            let (tpl, tpn) = bd.params(m, tb);
+            let ton = m.tgt_opnd_n.as_slice()[t] as usize;
+            let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
+            if ton == (tpn as usize) {
+                for k in 0..ton {
+                    let pv = tpl + (k as% u32);
+                    if !alive.as_slice()[pv as usize] { continue; }
+                    let eo = tol + k;
+                    if m.opnd_kind.as_slice()[eo] == model.O_VALUE {
+                        let sv = m.opnd_id.as_slice()[eo] as usize;
+                        if need_local.as_slice()[sv] && !is_p1.as_slice()[sv] {
+                            end_pos.as_mut_slice()[sv] = term_pos;
+                        }
+                    }
+                }
+            }
+        }
+
+        for pk in 0usize..6 {
+            let bs = busy_end.as_mut_slice()[pk].as_mut_slice();
+            for s in 0..bs.len() {
+                bs[s] = 0;
+            }
+        }
+        for di in 0..p2_defs.len() {
+            let v = p2_defs.as_slice()[di] as usize;
+            let dpos = blk_def_pos.as_slice()[v];
+            let pk = vt_pool_idx(cx, v);
+            let ins_i = def_ins.as_slice()[v] as usize;
+            let dop = m.ins_op.as_slice()[ins_i];
+            let can_same_pos = pk != 4 && pk != 5 && !simd.is_vec_op(dop);
+            let plen = p2_pools.as_slice()[pk].len();
+            let mut slot = NONE;
+            {
+                let bends = busy_end.as_slice()[pk].as_slice();
+                for s in 0..plen {
+                    let bend = bends[s];
+                    if bend < dpos || (can_same_pos && bend <= dpos) {
+                        slot = s as% u32;
+                        break;
+                    }
+                }
+            }
+            if slot == NONE {
+                slot = plen as% u32;
+                let loc = if pk == 5 then cx.alloc_fat_local() else cx.alloc_local(vt_of_pool_idx(pk));
+                p2_pools.as_mut_slice()[pk].push(loc);
+                busy_end.as_mut_slice()[pk].push(0);
+            }
+            busy_end.as_mut_slice()[pk].as_mut_slice()[slot as usize] = end_pos.as_slice()[v];
+            cx.val_local.as_mut_slice()[v] = p2_pools.as_slice()[pk].as_slice()[slot as usize];
+        }
+    }
+}
+
 fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
     let m = cx.m;
     let l = cx.l;
     let f = cx.f;
     let ps = m.fn_params.row(f);
     let ret = m.fn_ret.as_slice()[f];
-    let sig_opt = abi.internal_sig(m, l, ps, ret, false);
+    let sig_opt = abi.internal_sig_cached(cx.env.reprs, ps, ret, false);
     if sig_opt.is_none() {
         cx.fail("function signature has unsupported type");
         return;
@@ -178,7 +1557,7 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
     }
     for k in 0..ps.len() {
         let p = (p0 as usize) + k;
-        let pr = abi.repr_of(m, l, ps[k]);
+        let pr = cx.repr(ps[k]);
         if pr.kind == abi.RK_ZERO { continue; }
         if pr.kind == abi.RK_FAT {
             cx.val_local.as_mut_slice()[p] = cx.n_params;
@@ -188,6 +1567,7 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
             cx.n_params = cx.n_params + 1;
             let off = cx.alloc_frame(pr.size, pr.al);
             cx.frame_off.as_mut_slice()[p] = off;
+            cx.need_fp64 = true;
         } else {
             cx.val_local.as_mut_slice()[p] = cx.n_params;
             cx.n_params = cx.n_params + 1;
@@ -196,21 +1576,14 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
 
     for v in 0..cx.nv {
         if v >= (p0 as usize) && v < (p0 as usize) + (pn as usize) { continue; }
-        let vr = abi.repr_of(m, l, cx.vty(v as% u32));
+        let vr = cx.repr(cx.vty(v as% u32));
         if vr.kind == abi.RK_BAD {
             cx.fail("value has unsupported type");
             return;
         }
-        if vr.kind == abi.RK_ZERO { continue; }
-        if vr.kind == abi.RK_FAT {
-            let loc = cx.alloc_fat_local();
-            cx.val_local.as_mut_slice()[v] = loc;
-        } else if vr.kind == abi.RK_MEM {
+        if vr.kind == abi.RK_MEM {
             let off = cx.alloc_frame(vr.size, vr.al);
             cx.frame_off.as_mut_slice()[v] = off;
-        } else {
-            let loc = cx.alloc_local(vr.vt);
-            cx.val_local.as_mut_slice()[v] = loc;
         }
     }
 
@@ -239,7 +1612,7 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
                 cx.frame_off.as_mut_slice()[res as usize] = off;
             } else if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND {
                 let rty = m.ins_ty.as_slice()[i];
-                let rr = abi.repr_of(m, l, rty);
+                let rr = cx.repr(rty);
                 let res = m.ins_res.as_slice()[i];
                 if rr.kind == abi.RK_FAT || (rr.kind == abi.RK_MEM && res == NONE) {
                     if rr.size > need_sret_sz { need_sret_sz = rr.size; }
@@ -255,7 +1628,7 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
             let mut scr_sz: u32 = 0;
             for k in 0..tpn as usize {
                 let pv = tpl + (k as% u32);
-                let pr = abi.repr_of(m, l, cx.vty(pv));
+                let pr = cx.repr(cx.vty(pv));
                 if pr.kind != abi.RK_MEM { continue; }
                 if m.opnd_kind.as_slice()[tol + k] == model.O_VALUE {
                     let sv = m.opnd_id.as_slice()[tol + k];
@@ -274,9 +1647,11 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
         cx.agg_scratch_off = cx.alloc_frame(max_agg_scr, 8);
         cx.agg_scratch_size = max_agg_scr;
     }
-    if simd.fn_needs_vec_scratch(m, bd, ord) {
+    if simd.fn_needs_vec_scratch(m, l, f, bd, ord) {
         cx.vec_scratch_off = cx.alloc_frame(128, 16);
     }
+
+    analyze_and_alloc_locals(cx, bd, ord, p0, pn);
 }
 
 struct BlkSpan {
@@ -737,8 +2112,9 @@ fn edge_has_copies(cx: &isel.Cx, bd: &blocks.Body, t: usize) -> bool {
     if pn as usize != on || pn == 0 { return false; }
     for k in 0..on {
         let pv = pl + (k as% u32);
-        let pr = abi.repr_of(m, cx.l, cx.vty(pv));
+        let pr = cx.repr(cx.vty(pv));
         if pr.kind == abi.RK_ZERO { continue; }
+        if pr.kind != abi.RK_MEM && cx.is_dead_res(pv) { continue; }
         if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE && m.opnd_id.as_slice()[ol + k] == pv { continue; }
         return true;
     }
@@ -1189,7 +2565,7 @@ fn emit_edge(cx: &mut isel.Cx, bd: &blocks.Body, t: usize) {
     let mut cur_scr: u32 = 0;
     for k in 0..on {
         let pv = pl + (k as% u32);
-        let pr = abi.repr_of(m, cx.l, cx.vty(pv));
+        let pr = cx.repr(cx.vty(pv));
         if pr.kind == abi.RK_MEM { has_mem = true; }
         let mut saved = NONE;
         if pr.kind == abi.RK_MEM && m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
@@ -1210,7 +2586,7 @@ fn emit_edge(cx: &mut isel.Cx, bd: &blocks.Body, t: usize) {
     if has_mem {
         for k in 0..on {
             let pv = pl + (k as% u32);
-            let pr = abi.repr_of(m, cx.l, cx.vty(pv));
+            let pr = cx.repr(cx.vty(pv));
             if pr.kind != abi.RK_MEM { continue; }
             if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE && m.opnd_id.as_slice()[ol + k] == pv { continue; }
             let dst_off = cx.frame_off.as_slice()[pv as usize];
@@ -1234,8 +2610,8 @@ fn emit_edge(cx: &mut isel.Cx, bd: &blocks.Body, t: usize) {
     for k in 0..on {
         let pv = pl + (k as% u32);
         let pty = cx.vty(pv);
-        let pr = abi.repr_of(m, cx.l, pty);
-        if pr.kind == abi.RK_ZERO || pr.kind == abi.RK_MEM { continue; }
+        let pr = cx.repr(pty);
+        if pr.kind == abi.RK_ZERO || pr.kind == abi.RK_MEM || cx.is_dead_res(pv) { continue; }
         if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE && m.opnd_id.as_slice()[ol + k] == pv { continue; }
         if pr.kind == abi.RK_FAT {
             cx.push_fat(ol + k);
@@ -1247,8 +2623,8 @@ fn emit_edge(cx: &mut isel.Cx, bd: &blocks.Body, t: usize) {
     while k > 0 {
         k = k - 1;
         let pv = pl + (k as% u32);
-        let pr = abi.repr_of(m, cx.l, cx.vty(pv));
-        if pr.kind == abi.RK_ZERO || pr.kind == abi.RK_MEM { continue; }
+        let pr = cx.repr(cx.vty(pv));
+        if pr.kind == abi.RK_ZERO || pr.kind == abi.RK_MEM || cx.is_dead_res(pv) { continue; }
         if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE && m.opnd_id.as_slice()[ol + k] == pv { continue; }
         let dst = cx.val_local.as_slice()[pv as usize];
         if pr.kind == abi.RK_FAT {
@@ -1274,7 +2650,7 @@ fn emit_term(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, bi: usize) {
     }
     if kind == model.TM_RET {
         if top != NONE {
-            let rr = abi.repr_of(m, cx.l, cx.ret_ty);
+            let rr = cx.repr(cx.ret_ty);
             if rr.kind == abi.RK_FAT {
                 let sret32 = cx.scratch_i32();
                 let w0 = cx.scratch_i64();
@@ -1421,7 +2797,7 @@ fn emit_switch(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, tl: usize,
     }
 
     let st = cx.oty(top as usize);
-    let r = abi.repr_of(m, cx.l, st);
+    let r = cx.repr(st);
     let is64 = r.kind == abi.RK_I64;
     let c = vtypes.classify(m, st);
     let signed = c.k == vtypes.K_INT && c.signed;

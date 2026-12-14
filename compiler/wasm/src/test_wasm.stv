@@ -8,7 +8,9 @@ import leb;
 import module;
 import simd;
 import ir.bytes;
+import ir.generated.ir_text_terminals as tk;
 import ir.load;
+import ir.model;
 import ir.read;
 import std.debug;
 import std.mem;
@@ -647,4 +649,172 @@ test fn fma_shift_64_and_zero_sized_aggregates_and_64_lane_masked() {
         debug.assert(has_bytes(cd_m, &[isel.OP_I64_CLZ, isel.OP_I64_SUB]), "64-lane masked bounds check uses i64.clz");
         debug.assert(has_bytes(cd_m, &[isel.OP_I64_AND, isel.OP_I64_CONST, 0, isel.OP_I64_NE, isel.OP_IF]), "64-lane masked lane loop tests i64 mask bits");
     }
+}
+
+test fn memarg_offset_folding_and_negative_wrap_guard() {
+    let wasm = emit_ir(&[
+        "decl d0 struct app.Quad",
+        "type t0 int u 32",
+        "type t1 adt d0",
+        "type t2 ptr mut t1",
+        "type t3 ptr mut t0",
+        "shape t1 struct t0 t0 t0 t0",
+        "fn @0 app.fold_slot_fields(t0) -> t0 symbol \"fold_slot_fields\" {",
+        "b0(%0: t0):",
+        "  %1 = slot t2",
+        "  %2 = addr.field t3 %1 3",
+        "  store () %2 %0",
+        "  %3 = load t0 %2",
+        "  ret %3",
+        "}",
+        "fn @1 app.no_fold_neg_elem(t3) -> t0 symbol \"no_fold_neg_elem\" {",
+        "b0(%0: t3):",
+        "  %1 = addr.elem t3 %0 -1",
+        "  %2 = load t0 %1",
+        "  ret %2",
+        "}",
+    ], false);
+    let (ids, offs, lens) = parse_sections(wasm.as_slice());
+    assert_valid_section_order(ids.as_slice());
+    let (has_cd, co, cl) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_CODE);
+    debug.assert(has_cd, "code section present");
+    let cd = &wasm.as_slice()[co..co + cl];
+    debug.assert(has_bytes(cd, &[isel.OP_I32_STORE, 2, 12]), "slot+field folds offset=12 into store memarg");
+    debug.assert(has_bytes(cd, &[isel.OP_I32_LOAD, 2, 12]), "slot+field folds offset=12 into load memarg");
+    debug.assert(has_bytes(cd, &[isel.OP_I64_CONST, 0x7c, isel.OP_I64_ADD]), "negative addr.elem -1 stays 64-bit wrapping add");
+}
+
+test fn i32_slot_and_bounded_index_fast_path() {
+    let wasm = emit_ir(&[
+        "type t0 int u 32",
+        "type t1 array t0 8",
+        "type t2 int u size",
+        "fn @0 app.idx_fast(t1, t0) -> t0 {",
+        "b0(%0: t1, %1: t0):",
+        "  %2 = cast t2 %1",
+        "  check.bounds () %2 8",
+        "  %3 = get t0 %0 %2",
+        "  ret %3",
+        "}",
+    ], false);
+    let (ids, offs, lens) = parse_sections(wasm.as_slice());
+    assert_valid_section_order(ids.as_slice());
+    let (has_cd, co, cl) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_CODE);
+    debug.assert(has_cd, "code section present");
+    let cd = &wasm.as_slice()[co..co + cl];
+    debug.assert(has_bytes(cd, &[isel.OP_I32_GE_U]), "u32->usize cast elides extend/wrap for bounds check and get");
+    debug.assert(!has_bytes(cd, &[isel.OP_I64_GE_U]), "no i64 bounds compare on bounded i32 index");
+}
+
+test fn site_none_and_live_only_str_and_site_pruning() {
+    let src = ir_bytes(&[
+        "type t0 int u 32",
+        "type t1 int u 8",
+        "type t2 slice t1",
+        "type t3 never",
+        "type t4 int u size",
+        "str s0 \"DEAD_STR_PRUNED\"",
+        "str s1 \"LIVE_STR_PROBE\"",
+        "fn @0 app.dead() -> t4 {",
+        "b0():",
+        "  %0 = slice.len t4 s0",
+        "  ret %0",
+        "}",
+        "fn @1 runtime.panic.trap(t0, t0) -> t3 {",
+        "b0(%0: t0, %1: t0):",
+        "  unreachable",
+        "}",
+        "fn @2 app.live(t0) -> t4 symbol \"live\" {",
+        "b0(%0: t0):",
+        "  check.bounds () %0 10",
+        "  %1 = slice.len t4 s1",
+        "  ret %1",
+        "}",
+    ]);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "site/str pruning IR loads");
+    ld.m.target = 7;
+
+    ld.m.site_file.push_row(mem.str_bytes("live.stv"));
+    ld.m.site_line.push(11);
+    ld.m.site_col.push(2);
+    ld.m.site_fn.push_row(mem.str_bytes("app.live"));
+    ld.m.site_file.push_row(mem.str_bytes("dead.stv"));
+    ld.m.site_line.push(99);
+    ld.m.site_col.push(7);
+    ld.m.site_fn.push_row(mem.str_bytes("app.dead"));
+
+    let n_ins = ld.m.ins_op.len();
+    for i in 0..n_ins {
+        while ld.m.ins_site.len() <= i { ld.m.ins_site.push(model.NONE); }
+        if ld.m.ins_op.as_slice()[i] == tk.IR_T_CHECK_DOT_BOUNDS {
+            ld.m.ins_site.as_mut_slice()[i] = 0;
+        }
+    }
+
+    let mut opts_no_site = module.default_opts();
+    opts_no_site.emit_site_table = false;
+    opts_no_site.check_target = false;
+    let mut wasm_rel = vec.Vec::<u8>.new();
+    match module.emit_with_opts(&ld.m, opts_no_site, &mut wasm_rel) {
+        Result.Ok(()) => {}
+        Result.Err(_) => { debug.assert(false, "emit_with_opts rel succeeds"); }
+    }
+    let (ids_r, offs_r, lens_r) = parse_sections(wasm_rel.as_slice());
+    let (has_cd_r, co_r, cl_r) = find_section(ids_r.as_slice(), offs_r.as_slice(), lens_r.as_slice(), leb.SEC_CODE);
+    debug.assert(has_cd_r, "code section present");
+    let cd_r = &wasm_rel.as_slice()[co_r..co_r + cl_r];
+    debug.assert(has_bytes(cd_r, &[isel.OP_I32_CONST, 0, isel.OP_I32_CONST, 0x7f, isel.OP_CALL]), "disabled site table passes SITE_NONE (-1)");
+
+    let (has_dt_r, do_r, dl_r) = find_section(ids_r.as_slice(), offs_r.as_slice(), lens_r.as_slice(), leb.SEC_DATA);
+    debug.assert(has_dt_r, "data section present");
+    let dt_r = &wasm_rel.as_slice()[do_r..do_r + dl_r];
+    debug.assert(has_bytes(dt_r, mem.str_bytes("LIVE_STR_PROBE")), "live string emitted in data section");
+    debug.assert(!has_bytes(dt_r, mem.str_bytes("DEAD_STR_PRUNED")), "unreachable string pruned from data section");
+
+    let mut opts_site = module.default_opts();
+    opts_site.emit_site_table = true;
+    opts_site.check_target = false;
+    let mut wasm_dbg = vec.Vec::<u8>.new();
+    match module.emit_with_opts(&ld.m, opts_site, &mut wasm_dbg) {
+        Result.Ok(()) => {}
+        Result.Err(_) => { debug.assert(false, "emit_with_opts dbg succeeds"); }
+    }
+    let (ids_d, offs_d, lens_d) = parse_sections(wasm_dbg.as_slice());
+    let (has_dt_d, do_d, dl_d) = find_section(ids_d.as_slice(), offs_d.as_slice(), lens_d.as_slice(), leb.SEC_DATA);
+    debug.assert(has_dt_d, "dbg data section present");
+    let dt_d = &wasm_dbg.as_slice()[do_d..do_d + dl_d];
+    debug.assert(has_bytes(dt_d, mem.str_bytes("live.stv")), "live trap site included in site table");
+    debug.assert(!has_bytes(dt_d, mem.str_bytes("dead.stv")), "dead trap site pruned from site table");
+}
+
+test fn sig_table_hash_lookup_and_rehash_determinism() {
+    let mut sigs = abi.SigTable.new();
+    let mut expected = vec.Vec::<u32>.new();
+    for k in 0..40u32 {
+        let mut ps = vec.Vec::<u8>.new();
+        for j in 0..((k % 5) + 1) {
+            ps.push(if ((k + j) % 2) == 0 then abi.VT_I32 else abi.VT_I64);
+        }
+        let rs: [u8; 1] = [if (k % 3) == 0 then abi.VT_F32 else abi.VT_I64];
+        let id = sigs.intern(ps.as_slice(), &rs);
+        debug.assert(id == k, "SigTable assigns deterministic insertion-order indices across rehashes");
+        expected.push(id);
+    }
+    debug.assert(sigs.len() == 40, "all 40 signatures interned");
+    // Re-probe in reverse order to check post-rehash lookup equality.
+    let mut r = 40u32;
+    while r > 0 {
+        r = r - 1;
+        let mut ps = vec.Vec::<u8>.new();
+        for j in 0..((r % 5) + 1) {
+            ps.push(if ((r + j) % 2) == 0 then abi.VT_I32 else abi.VT_I64);
+        }
+        let rs: [u8; 1] = [if (r % 3) == 0 then abi.VT_F32 else abi.VT_I64];
+        let id = sigs.intern(ps.as_slice(), &rs);
+        debug.assert(id == expected.as_slice()[r as usize], "rehashed SigTable lookup returns original index");
+    }
+    let mut buf1 = vec.Vec::<u8>.new();
+    sigs.encode_payload(&mut buf1);
+    debug.assert(buf1.len() > 40, "encoded type section payload non-empty");
 }

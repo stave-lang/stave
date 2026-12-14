@@ -192,8 +192,8 @@ test fn reducible_loop_omits_pc_and_uses_br_if() {
     debug.assert(st.n_br_tables == 0, "no br_table dispatcher");
     debug.assert(st.n_br_ifs == 1, "cbr lowers directly to br_if");
     debug.assert(st.n_ifs == 0, "zero-copy cbr needs no if");
-    // Locals: only %1, %2, %3 (3 locals, no $pc local).
-    debug.assert(st.n_locals == 3, "pc local omitted on structured path");
+    // %2 (lt) stackifies into cbr; %1 (param) and %3 (loop step) remain (no $pc local).
+    debug.assert(st.n_locals == 2, "pc local omitted on structured path");
 }
 
 test fn irreducible_two_entry_loop_falls_back_cleanly() {
@@ -499,6 +499,51 @@ test fn switch_fallthrough_arm_and_asymmetric_cbr() {
     let st3 = scan_code_fn(wasm.as_slice(), 3);
     debug.assert(st0.n_loops == 0 && st0.n_br_tables == 1, "dense fallthrough switch emits br_table without loop");
     debug.assert(st1.n_loops == 0 && st1.n_br_tables == 0, "sparse fallthrough switch emits zero br_table");
-    debug.assert(st2.n_loops == 0 && st2.n_br_tables == 0 && st2.n_locals == 3, "asym_cbr omits pc local");
-    debug.assert(st3.n_loops == 0 && st3.n_br_tables == 0 && st3.n_br_ifs == 1 && st3.n_ifs == 0 && st3.n_locals == 3, "copy-on-fallthrough cbr lowers to single br_if");
+    debug.assert(st2.n_loops == 0 && st2.n_br_tables == 0 && st2.n_locals == 1, "asym_cbr omits pc local");
+    debug.assert(st3.n_loops == 0 && st3.n_br_tables == 0 && st3.n_br_ifs == 1 && st3.n_ifs == 0 && st3.n_locals == 1, "copy-on-fallthrough cbr lowers to single br_if");
+}
+
+test fn stackification_dead_omission_and_disjoint_local_reuse() {
+    let wasm = emit_ir_lines(&[
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 app.opt_locals(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        // Dead pure instructions (0 uses -> omitted).
+        "  %2 = add.wrap t0 %0 11",
+        "  %3 = mul.wrap t0 %2 3",
+        // Stackified pure expression chain.
+        "  %4 = add.wrap t0 %0 1",
+        "  %5 = xor t0 %4 %1",
+        // tee_next handoff: %6 used at %7 (next) and %8.
+        "  %6 = mul.wrap t0 %5 5",
+        "  %7 = add.wrap t0 %6 7",
+        "  %8 = xor t0 %7 %6",
+        // Disjoint intra-block temporaries: %6 died at %8, %9..%12 can reuse local slots.
+        "  %9 = add.wrap t0 %8 2",
+        "  %10 = sub.wrap t0 %8 3",
+        "  %11 = add.wrap t0 %9 %10",
+        "  %12 = eq t1 %11 0",
+        "  cbr %12 b1(%11) b2(%11)",
+        "b1(%13: t0):",
+        "  %14 = add.wrap t0 %13 9",
+        "  br b3(%14)",
+        "b2(%15: t0):",
+        "  %16 = sub.wrap t0 %15 9",
+        "  br b3(%16)",
+        "b3(%17: t0):",
+        "  ret %17",
+        "}",
+    ], false);
+    let st = scan_code_fn(wasm.as_slice(), 0);
+    // Out of 15 SSA defs (%2..%17 minus %12), dead omission, stackification, and Pool 1/2 coloring
+    // keep the total declared WASM locals small while preserving exact semantics.
+    debug.assert(st.n_locals <= 6, "stackification + dead omission + local coloring minimize locals");
+    let (co, cl_end) = find_code_section(wasm.as_slice());
+    let code_slice = &wasm.as_slice()[co..cl_end];
+    let mut saw_tee = false;
+    for b in 0..code_slice.len() {
+        if code_slice[b] == isel.OP_LOCAL_TEE { saw_tee = true; break; }
+    }
+    debug.assert(saw_tee, "tee_next emits local.tee");
 }

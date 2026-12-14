@@ -7,7 +7,10 @@ import ir.features;
 import ir.model;
 import ir.types;
 import ir.vtypes;
+import prims.col;
 import prims.ragged;
+import prims.xxhash;
+import std.idx;
 import std.vec;
 
 // WebAssembly binary type codes.
@@ -104,6 +107,22 @@ pub fn repr_of(m: &model.Module, l: &layout.Layouts, t: u32) -> ValRepr {
     return ValRepr.{ kind: RK_MEM, vt: VT_I64, size: sz as% u32, al: eff_al };
 }
 
+pub fn build_repr_table(m: &model.Module, l: &layout.Layouts) -> vec.Vec<ValRepr> {
+    let n = m.types.len();
+    let mut out = vec.Vec::<ValRepr>.with_capacity(n);
+    for t in 0..n {
+        out.push(repr_of(m, l, t as% u32));
+    }
+    return out;
+}
+
+pub fn repr_cached(reprs: &[ValRepr], t: u32) -> ValRepr {
+    if t == model.NONE || (t as usize) >= reprs.len() {
+        return ValRepr.{ kind: RK_ZERO, vt: VT_VOID, size: 0, al: 1 };
+    }
+    return reprs[t as usize];
+}
+
 // External C-ABI classification of type `t` on wasm32.
 pub const EXT_NONE: u8 = 0;
 pub const EXT_I32: u8 = 1;
@@ -146,32 +165,56 @@ pub struct WasmSig {
     pub has_sret: bool,
 }
 
+fn push_sig_ret(rr: ValRepr, ps: &mut vec.Vec<u8>, rs: &mut vec.Vec<u8>) -> u8 {
+    if rr.kind == RK_BAD { return 2; }
+    let has_sret = rr.kind == RK_FAT || rr.kind == RK_MEM;
+    if has_sret {
+        ps.push(VT_I64);
+        return 1;
+    }
+    if rr.kind != RK_ZERO {
+        rs.push(rr.vt);
+    }
+    return 0;
+}
+
+fn push_sig_param(pr: ValRepr, ps: &mut vec.Vec<u8>) -> bool {
+    if pr.kind == RK_BAD { return false; }
+    if pr.kind == RK_ZERO { return true; }
+    if pr.kind == RK_FAT {
+        ps.push(VT_I64);
+        ps.push(VT_I64);
+    } else {
+        ps.push(pr.vt);
+    }
+    return true;
+}
+
 // Builds the internal Option B WebAssembly signature for `(params) -> ret`.
 // Non-scalar returns (fat pointers, fn values, aggregates) use a hidden `sret` `i64` param 0.
 pub fn internal_sig(m: &model.Module, l: &layout.Layouts, params: &[u32], ret: u32, with_env: bool) -> Option<WasmSig> {
     let mut ps = vec.Vec::<u8>.new();
     let mut rs = vec.Vec::<u8>.new();
-    let rr = repr_of(m, l, ret);
-    if rr.kind == RK_BAD { return Option.None; }
-    let has_sret = rr.kind == RK_FAT || rr.kind == RK_MEM;
-    if has_sret {
-        ps.push(VT_I64);
-    } else if rr.kind != RK_ZERO {
-        rs.push(rr.vt);
-    }
+    let ret_rc = push_sig_ret(repr_of(m, l, ret), &mut ps, &mut rs);
+    if ret_rc == 2 { return Option.None; }
     for k in 0..params.len() {
-        let pr = repr_of(m, l, params[k]);
-        if pr.kind == RK_BAD { return Option.None; }
-        if pr.kind == RK_ZERO { continue; }
-        if pr.kind == RK_FAT {
-            ps.push(VT_I64);
-            ps.push(VT_I64);
-        } else {
-            ps.push(pr.vt);
-        }
+        if !push_sig_param(repr_of(m, l, params[k]), &mut ps) { return Option.None; }
     }
     if with_env { ps.push(VT_I64); }
-    return Option.Some(WasmSig.{ params: ps, results: rs, has_sret: has_sret });
+    return Option.Some(WasmSig.{ params: ps, results: rs, has_sret: ret_rc == 1 });
+}
+
+// Cached equivalent of `internal_sig` using a precomputed per-module `ValRepr` table.
+pub fn internal_sig_cached(reprs: &[ValRepr], params: &[u32], ret: u32, with_env: bool) -> Option<WasmSig> {
+    let mut ps = vec.Vec::<u8>.new();
+    let mut rs = vec.Vec::<u8>.new();
+    let ret_rc = push_sig_ret(repr_cached(reprs, ret), &mut ps, &mut rs);
+    if ret_rc == 2 { return Option.None; }
+    for k in 0..params.len() {
+        if !push_sig_param(repr_cached(reprs, params[k]), &mut ps) { return Option.None; }
+    }
+    if with_env { ps.push(VT_I64); }
+    return Option.Some(WasmSig.{ params: ps, results: rs, has_sret: ret_rc == 1 });
 }
 
 // Builds the external `wasm32` C-ABI WebAssembly signature for `extern "C"` imports/exports.
@@ -189,10 +232,22 @@ pub fn ext_c_sig(m: &model.Module, params: &[u32], ret: u32) -> Option<WasmSig> 
     return Option.Some(WasmSig.{ params: ps, results: rs, has_sret: false });
 }
 
+fn sig_hash(ps: &[u8], rs: &[u8]) -> u64 {
+    let h0 = xxhash.hash32(ps, 0x9e37_79b1 ^ (rs.len() as% u32));
+    let h1 = xxhash.hash32(rs, 0x85eb_ca77 ^ (ps.len() as% u32));
+    let mut h = ((h0 as u64) << 32) | (h1 as u64);
+    h = h ^ (h >> 33);
+    h = h *% 0xff51_afd7_ed55_8ccd;
+    return h ^ (h >> 33);
+}
+
 // Deduplicated table of WebAssembly function signatures for the Type section.
+// Entries preserve deterministic insertion order while lookups use open-addressed hashing.
 pub struct SigTable {
     params: ragged.Ragged<u8>,
     results: ragged.Ragged<u8>,
+    hashes: vec.Vec<u64>,
+    slots: vec.Vec<u32>,
 }
 
 impl SigTable {
@@ -200,6 +255,8 @@ impl SigTable {
         return SigTable.{
             params: ragged.Ragged::<u8>.new(),
             results: ragged.Ragged::<u8>.new(),
+            hashes: vec.Vec::<u64>.new(),
+            slots: col.filled(16, idx.NONE),
         };
     }
 
@@ -207,16 +264,53 @@ impl SigTable {
         return self.params.rows();
     }
 
+    fn rehash(&mut self, cap: usize) {
+        let mask = cap - 1;
+        let mut slots = col.filled(cap, idx.NONE);
+        let hs = self.hashes.as_slice();
+        let n = hs.len();
+        {
+            let s = slots.as_mut_slice();
+            for i in 0..n {
+                let mut at = (hs[i] as usize) & mask;
+                while s[at] != idx.NONE {
+                    at = (at + 1) & mask;
+                }
+                s[at] = i as% u32;
+            }
+        }
+        self.slots = slots;
+    }
+
     // Interns `(ps, rs)` and returns its Type section index.
     pub fn intern(&mut self, ps: &[u8], rs: &[u8]) -> u32 {
         let n = self.params.rows();
-        for i in 0..n {
-            if self.params.row(i).eq(ps) && self.results.row(i).eq(rs) {
-                return i as% u32;
+        if (n + 1) * 2 > self.slots.len() {
+            let mut cap = self.slots.len();
+            if cap < 16 { cap = 16; }
+            while (n + 1) * 2 > cap {
+                cap = cap * 2;
+            }
+            self.rehash(cap);
+        }
+        let h = sig_hash(ps, rs);
+        let mask = self.slots.len() - 1;
+        let mut at = (h as usize) & mask;
+        {
+            let s = self.slots.as_slice();
+            let hs = self.hashes.as_slice();
+            while s[at] != idx.NONE {
+                let id = s[at] as usize;
+                if hs[id] == h && self.params.row(id).eq(ps) && self.results.row(id).eq(rs) {
+                    return id as% u32;
+                }
+                at = (at + 1) & mask;
             }
         }
         self.params.push_row(ps);
         self.results.push_row(rs);
+        self.hashes.push(h);
+        self.slots.as_mut_slice()[at] = n as% u32;
         return n as% u32;
     }
 
