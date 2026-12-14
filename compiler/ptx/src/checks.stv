@@ -1,0 +1,774 @@
+// Checked integer arithmetic, bounds checks, panic traps, and the PTX error-record protocol.
+//
+// Every `.entry` takes two hidden trailing `.param`s: `error_record: .u64` (16-byte device record
+// `{ fail: u64, launch: u32, pad: u32 }`, all `0xFF` bytes when clean) and `launch_seq: .u64`.
+// Callers must pass a `launch_seq` satisfying `(launch_seq & 0xffff_ffff) != 0xffff_ffff` (the
+// runtime uses `1..=0xffff_fffe`), because `0xffffffff` is reserved as the clean `launch` sentinel.
+// When `error_record` is non-null, the prologue exits immediately if `(launch_seq as u32)` equals
+// `0xffffffff` or if `error_record.launch` is neither `0xffffffff` nor `(launch_seq as u32)`. When
+// the entry has runtime check stubs, the prologue also declares and initializes `.shared`
+// `__stave_blk_fail` under `$L__PROLOGUE_SHM` with `bar.sync 0;`.
+//
+// Runtime check failures branch to cold stubs emitted after all blocks ordered by `be.blocks`.
+// Each stub loads its 24-bit `(site_id << 2) | check_kind` payload (with `0x003f_ffff` reserved
+// for missing sites) and enters the shared handler, which forms `(linear_thread_id << 24) | site`,
+// skips the atomic if `fail < key`, records `(launch_seq as u32)` and updates `fail` with
+// `atom.global.min.u64`, marks `__stave_blk_fail`, and executes `exit;` (PTX `trap` is never used).
+import cx;
+import profile;
+import regs;
+import ir.arith;
+import ir.bytes;
+import ir.generated.ir_text_terminals;
+import ir.model;
+import ir.vtypes;
+import std.vec;
+
+pub const CK_BOUNDS: u32 = 0;
+pub const CK_OVERFLOW: u32 = 1;
+pub const CK_DIVZERO: u32 = 2;
+pub const CK_SHIFT: u32 = 3;
+
+const SITE_MAX: u32 = 0x003f_ffff;
+const ONES: u64 = 0xffff_ffff_ffff_ffff;
+
+fn emit_param_name(m: &model.Module, f: usize, suffix: &str, out: &mut vec.Vec<u8>) {
+    cx.push_name(m, f, out);
+    bytes.push_str(out, suffix);
+}
+
+// Hidden trailing `.param`s appended after all user parameters of an `.entry`.
+pub fn push_hidden_params(m: &model.Module, f: usize, has_prev: bool, out: &mut vec.Vec<u8>) {
+    bytes.push_str(out, if has_prev then ",\n\t.param .u64 " else "\n\t.param .u64 ");
+    emit_param_name(m, f, "_param_error_record", out);
+    bytes.push_str(out, ",\n\t.param .u64 ");
+    emit_param_name(m, f, "_param_launch_seq", out);
+}
+
+// Per-entry `.shared` block failure flag declaration when runtime check stubs are emitted.
+pub fn decls(c: &cx.Cx, out: &mut vec.Vec<u8>) {
+    if c.fail_sites.len() == 0 { return; }
+    bytes.push_str(out, "\t.shared .align 4 .u32 __stave_blk_fail;\n");
+}
+
+fn emit_ld_param_u64(c: &mut cx.Cx, m: &model.Module, f: usize, dst: u32, suffix: &str) {
+    c.op("ld.param.u64 ");
+    c.emit_reg(regs.B64, dst);
+    bytes.push_str(&mut c.out, ", [");
+    emit_param_name(m, f, suffix, &mut c.out);
+    c.out.push(93);
+    c.end();
+}
+
+fn emit_mov_sr(c: &mut cx.Cx, dst: u32, sr: &str) {
+    c.op("mov.u32 ");
+    c.emit_reg(regs.B32, dst);
+    c.sep();
+    bytes.push_str(&mut c.out, sr);
+    c.end();
+}
+
+fn emit_zero(c: &mut cx.Cx, rc: u8, d: u32) {
+    c.op("mov");
+    bytes.push_str(&mut c.out, regs.reg_type(rc));
+    c.out.push(32);
+    c.emit_reg(rc, d);
+    bytes.push_str(&mut c.out, ", 0");
+    c.end();
+}
+
+fn emit_cvt(c: &mut cx.Cx, dst_ty: &str, src_ty: &str, d_rc: u8, d: u32, s_rc: u8, s: u32) {
+    c.op("cvt.");
+    bytes.push_str(&mut c.out, dst_ty);
+    c.out.push(46);
+    bytes.push_str(&mut c.out, src_ty);
+    c.out.push(32);
+    c.emit_reg(d_rc, d);
+    c.sep();
+    c.emit_reg(s_rc, s);
+    c.end();
+}
+
+fn emit_bin(c: &mut cx.Cx, mn: &str, suffix: &str, rc: u8, d: u32, a: u32, b: u32) {
+    c.op(mn);
+    bytes.push_str(&mut c.out, suffix);
+    c.out.push(32);
+    c.emit_reg(rc, d);
+    c.sep();
+    c.emit_reg(rc, a);
+    c.sep();
+    c.emit_reg(rc, b);
+    c.end();
+}
+
+fn emit_setp_regs(c: &mut cx.Cx, cmp: &str, suffix: &str, p: u32, rc: u8, a: u32, b: u32) {
+    c.op("setp.");
+    bytes.push_str(&mut c.out, cmp);
+    bytes.push_str(&mut c.out, suffix);
+    c.out.push(32);
+    c.emit_reg(regs.PRED, p);
+    c.sep();
+    c.emit_reg(rc, a);
+    c.sep();
+    c.emit_reg(rc, b);
+    c.end();
+}
+
+fn emit_setp_int(c: &mut cx.Cx, cmp: &str, cls: vtypes.Cls, p: u32, rc: u8, a: u32, imm: u64) {
+    c.op("setp.");
+    bytes.push_str(&mut c.out, cmp);
+    cx.push_arith(&mut c.out, cls);
+    c.out.push(32);
+    c.emit_reg(regs.PRED, p);
+    c.sep();
+    c.emit_reg(rc, a);
+    c.sep();
+    cx.push_int(&mut c.out, cls, imm);
+    c.end();
+}
+
+fn ucls_of(bits: u32) -> vtypes.Cls {
+    return vtypes.Cls.{ k: vtypes.K_INT, bits: bits, signed: false, fmt: 0 };
+}
+
+fn emit_guard(c: &mut cx.Cx, p: u32) {
+    c.out.push(9);
+    c.out.push(64);
+    c.emit_reg(regs.PRED, p);
+}
+
+fn emit_bra_if(c: &mut cx.Cx, p: u32, lbl: &str) {
+    emit_guard(c, p);
+    bytes.push_str(&mut c.out, " bra ");
+    bytes.push_str(&mut c.out, lbl);
+    c.end();
+}
+
+fn emit_exit_if(c: &mut cx.Cx, p: u32) {
+    emit_guard(c, p);
+    bytes.push_str(&mut c.out, " exit;\n");
+}
+
+fn emit_fail_label(c: &mut cx.Cx, k: usize) {
+    bytes.push_str(&mut c.out, "$L__FAIL_");
+    bytes.push_u64(&mut c.out, k as u64);
+}
+
+fn fail_stub(c: &mut cx.Cx, i: usize, kind: u32) -> usize {
+    let site = c.m.ins_site.as_slice()[i];
+    if site != cx.NONE && site >= SITE_MAX {
+        c.fail("site id exceeds 22-bit error-record limit");
+        return 0;
+    }
+    let sid: u32 = if site == cx.NONE then SITE_MAX else site;
+    let packed = (sid << 2) | (kind & 3);
+    let n = c.fail_sites.len();
+    for k in 0..n {
+        if c.fail_sites.as_slice()[k] == packed { return k; }
+    }
+    if c.site_reg == cx.NONE { c.site_reg = c.r.fresh(regs.B32); }
+    c.fail_sites.push(packed);
+    return n;
+}
+
+pub fn branch_fail_if(c: &mut cx.Cx, p: u32, i: usize, kind: u32) {
+    let k = fail_stub(c, i, kind);
+    emit_guard(c, p);
+    bytes.push_str(&mut c.out, " bra ");
+    emit_fail_label(c, k);
+    c.end();
+}
+
+pub fn jump_fail(c: &mut cx.Cx, i: usize, kind: u32) {
+    let k = fail_stub(c, i, kind);
+    c.op("bra ");
+    emit_fail_label(c, k);
+    c.end();
+}
+
+// Kernel prologue: skips execution if `error_record` is non-null and either the 32-bit launch
+// sequence collides with the `0xffffffff` clean sentinel or another launch already failed. When
+// the entry has runtime check stubs, initializes `.shared __stave_blk_fail` before the body.
+pub fn prologue(c: &mut cx.Cx, m: &model.Module, f: usize) {
+    if c.fail_mode != profile.FAIL_EXIT {
+        c.fail("PTX fail_mode has no lowering yet");
+        return;
+    }
+    let has_checks = c.fail_sites.len() > 0;
+    let done_lbl = if has_checks then "$L__PROLOGUE_SHM" else "$L__PROLOGUE_DONE";
+    let err_rec = c.r.fresh(regs.B64);
+    let seq_reg = c.r.fresh(regs.B32);
+    let seq64 = c.r.fresh(regs.B64);
+    c.err_rec = err_rec;
+    c.seq_reg = seq_reg;
+    emit_ld_param_u64(c, m, f, err_rec, "_param_error_record");
+    emit_ld_param_u64(c, m, f, seq64, "_param_launch_seq");
+    emit_cvt(c, "u32", "u64", regs.B32, seq_reg, regs.B64, seq64);
+
+    let p_ok = c.r.fresh(regs.PRED);
+    emit_setp_int(c, "eq", ucls_of(64), p_ok, regs.B64, err_rec, 0);
+    emit_bra_if(c, p_ok, done_lbl);
+
+    emit_setp_int(c, "eq", ucls_of(32), p_ok, regs.B32, seq_reg, 0xffff_ffff);
+    emit_exit_if(c, p_ok);
+
+    let prev = c.r.fresh(regs.B32);
+    c.op("ld.relaxed.gpu.global.u32 ");
+    c.emit_reg(regs.B32, prev);
+    bytes.push_str(&mut c.out, ", [");
+    c.emit_reg(regs.B64, err_rec);
+    bytes.push_str(&mut c.out, "+8]");
+    c.end();
+
+    emit_setp_int(c, "eq", ucls_of(32), p_ok, regs.B32, prev, 0xffff_ffff);
+    emit_bra_if(c, p_ok, done_lbl);
+    emit_setp_regs(c, "eq", ".u32", p_ok, regs.B32, prev, seq_reg);
+    emit_bra_if(c, p_ok, done_lbl);
+    c.op("exit");
+    c.end();
+
+    bytes.push_str(&mut c.out, done_lbl);
+    bytes.push_str(&mut c.out, ":\n");
+    if !has_checks { return; }
+
+    let t0 = c.r.fresh(regs.B32);
+    let t1 = c.r.fresh(regs.B32);
+    emit_mov_sr(c, t0, "%tid.x");
+    emit_mov_sr(c, t1, "%tid.y");
+    emit_bin(c, "or", ".b32", regs.B32, t0, t0, t1);
+    emit_mov_sr(c, t1, "%tid.z");
+    emit_bin(c, "or", ".b32", regs.B32, t0, t0, t1);
+    let p_t0 = c.r.fresh(regs.PRED);
+    emit_setp_int(c, "eq", ucls_of(32), p_t0, regs.B32, t0, 0);
+    emit_zero(c, regs.B32, t1);
+    emit_guard(c, p_t0);
+    bytes.push_str(&mut c.out, " st.shared.u32 [__stave_blk_fail], ");
+    c.emit_reg(regs.B32, t1);
+    c.end();
+    c.op("bar.sync 0");
+    c.end();
+}
+
+// Cold failure stubs and shared error-record handler emitted after all IR blocks.
+pub fn emit_cold(c: &mut cx.Cx) {
+    let n = c.fail_sites.len();
+    if n == 0 { return; }
+    if c.fail_mode != profile.FAIL_EXIT {
+        c.fail("PTX fail_mode has no lowering yet");
+        return;
+    }
+    let site_reg = c.site_reg;
+    for k in 0..n {
+        emit_fail_label(c, k);
+        bytes.push_str(&mut c.out, ":\n");
+        c.op("mov.u32 ");
+        c.emit_reg(regs.B32, site_reg);
+        c.sep();
+        bytes.push_u32(&mut c.out, c.fail_sites.as_slice()[k]);
+        c.end();
+        if k + 1 < n {
+            c.op("bra $L__FAIL_COMMON");
+            c.end();
+        }
+    }
+    bytes.push_str(&mut c.out, "$L__FAIL_COMMON:\n");
+    let err_rec = c.err_rec;
+    let seq_reg = c.seq_reg;
+    let p_null = c.r.fresh(regs.PRED);
+    emit_setp_int(c, "eq", ucls_of(64), p_null, regs.B64, err_rec, 0);
+    emit_bra_if(c, p_null, "$L__FAIL_DONE");
+
+    let c0 = c.r.fresh(regs.B32);
+    let c1 = c.r.fresh(regs.B32);
+    let c2 = c.r.fresh(regs.B32);
+    emit_mov_sr(c, c0, "%ctaid.z");
+    emit_mov_sr(c, c1, "%nctaid.y");
+    emit_mov_sr(c, c2, "%ctaid.y");
+    c.op("mad.lo.u32 ");
+    c.emit_reg(regs.B32, c0);
+    c.sep();
+    c.emit_reg(regs.B32, c0);
+    c.sep();
+    c.emit_reg(regs.B32, c1);
+    c.sep();
+    c.emit_reg(regs.B32, c2);
+    c.end();
+
+    let rd_blk = c.r.fresh(regs.B64);
+    let rd_nx = c.r.fresh(regs.B64);
+    let rd_cx = c.r.fresh(regs.B64);
+    emit_cvt(c, "u64", "u32", regs.B64, rd_blk, regs.B32, c0);
+    emit_mov_sr(c, c1, "%nctaid.x");
+    emit_cvt(c, "u64", "u32", regs.B64, rd_nx, regs.B32, c1);
+    emit_mov_sr(c, c2, "%ctaid.x");
+    emit_cvt(c, "u64", "u32", regs.B64, rd_cx, regs.B32, c2);
+    c.op("mad.lo.u64 ");
+    c.emit_reg(regs.B64, rd_blk);
+    c.sep();
+    c.emit_reg(regs.B64, rd_blk);
+    c.sep();
+    c.emit_reg(regs.B64, rd_nx);
+    c.sep();
+    c.emit_reg(regs.B64, rd_cx);
+    c.end();
+
+    let t0 = c.r.fresh(regs.B32);
+    let t1 = c.r.fresh(regs.B32);
+    let t2 = c.r.fresh(regs.B32);
+    let xy = c.r.fresh(regs.B32);
+    let tpb = c.r.fresh(regs.B32);
+    emit_mov_sr(c, t0, "%ntid.x");
+    emit_mov_sr(c, t1, "%ntid.y");
+    emit_mov_sr(c, t2, "%ntid.z");
+    emit_bin(c, "mul.lo", ".u32", regs.B32, xy, t0, t1);
+    emit_bin(c, "mul.lo", ".u32", regs.B32, tpb, xy, t2);
+
+    let tx = c.r.fresh(regs.B32);
+    let ty = c.r.fresh(regs.B32);
+    let tz = c.r.fresh(regs.B32);
+    let ltib = c.r.fresh(regs.B32);
+    emit_mov_sr(c, tx, "%tid.x");
+    emit_mov_sr(c, ty, "%tid.y");
+    emit_mov_sr(c, tz, "%tid.z");
+    c.op("mad.lo.u32 ");
+    c.emit_reg(regs.B32, ltib);
+    c.sep();
+    c.emit_reg(regs.B32, ty);
+    c.sep();
+    c.emit_reg(regs.B32, t0);
+    c.sep();
+    c.emit_reg(regs.B32, tx);
+    c.end();
+    c.op("mad.lo.u32 ");
+    c.emit_reg(regs.B32, ltib);
+    c.sep();
+    c.emit_reg(regs.B32, tz);
+    c.sep();
+    c.emit_reg(regs.B32, xy);
+    c.sep();
+    c.emit_reg(regs.B32, ltib);
+    c.end();
+
+    let rd_tpb = c.r.fresh(regs.B64);
+    let rd_ltib = c.r.fresh(regs.B64);
+    let rd_ltid = c.r.fresh(regs.B64);
+    emit_cvt(c, "u64", "u32", regs.B64, rd_tpb, regs.B32, tpb);
+    emit_cvt(c, "u64", "u32", regs.B64, rd_ltib, regs.B32, ltib);
+    c.op("mad.lo.u64 ");
+    c.emit_reg(regs.B64, rd_ltid);
+    c.sep();
+    c.emit_reg(regs.B64, rd_blk);
+    c.sep();
+    c.emit_reg(regs.B64, rd_tpb);
+    c.sep();
+    c.emit_reg(regs.B64, rd_ltib);
+    c.end();
+
+    let rd_key = c.r.fresh(regs.B64);
+    let rd_site = c.r.fresh(regs.B64);
+    c.op("shl.b64 ");
+    c.emit_reg(regs.B64, rd_key);
+    c.sep();
+    c.emit_reg(regs.B64, rd_ltid);
+    bytes.push_str(&mut c.out, ", 24");
+    c.end();
+    emit_cvt(c, "u64", "u32", regs.B64, rd_site, regs.B32, site_reg);
+    emit_bin(c, "or", ".b64", regs.B64, rd_key, rd_key, rd_site);
+
+    let rd_cur = c.r.fresh(regs.B64);
+    c.op("ld.relaxed.gpu.global.u64 ");
+    c.emit_reg(regs.B64, rd_cur);
+    bytes.push_str(&mut c.out, ", [");
+    c.emit_reg(regs.B64, err_rec);
+    c.out.push(93);
+    c.end();
+
+    let p_skip = c.r.fresh(regs.PRED);
+    emit_setp_regs(c, "lt", ".u64", p_skip, regs.B64, rd_cur, rd_key);
+    emit_bra_if(c, p_skip, "$L__FAIL_DONE");
+
+    c.op("st.relaxed.gpu.global.u32 [");
+    c.emit_reg(regs.B64, err_rec);
+    bytes.push_str(&mut c.out, "+8], ");
+    c.emit_reg(regs.B32, seq_reg);
+    c.end();
+
+    let rd_old = c.r.fresh(regs.B64);
+    c.op("atom.global.min.u64 ");
+    c.emit_reg(regs.B64, rd_old);
+    bytes.push_str(&mut c.out, ", [");
+    c.emit_reg(regs.B64, err_rec);
+    bytes.push_str(&mut c.out, "], ");
+    c.emit_reg(regs.B64, rd_key);
+    c.end();
+
+    bytes.push_str(&mut c.out, "$L__FAIL_DONE:\n");
+    let one = c.r.fresh(regs.B32);
+    c.op("mov.u32 ");
+    c.emit_reg(regs.B32, one);
+    bytes.push_str(&mut c.out, ", 1");
+    c.end();
+    c.op("atom.shared.exch.b32 ");
+    c.emit_reg(regs.B32, one);
+    bytes.push_str(&mut c.out, ", [__stave_blk_fail], ");
+    c.emit_reg(regs.B32, one);
+    c.end();
+    c.op("exit");
+    c.end();
+}
+
+fn check_int_width(c: &mut cx.Cx, cls: vtypes.Cls, rc: u8) -> bool {
+    if cls.k != vtypes.K_INT || rc == regs.NONE {
+        c.fail("checked int op: an int type with a PTX register");
+        return false;
+    }
+    if cls.bits != 8 && cls.bits != 16 && cls.bits != 32 && cls.bits != 64 {
+        c.fail("checked int op: unsupported integer bit width");
+        return false;
+    }
+    return true;
+}
+
+fn signed_min_bits(bits: u32) -> u64 {
+    return arith.IntTy.new(bits as% u8, true).min().lo;
+}
+
+// 8-bit signed/unsigned values live in `.b16` extended to 16 bits, so the 16-bit result holds
+// the exact arithmetic sum/diff/product and overflows iff it leaves the 8-bit range.
+fn check_narrow8(c: &mut cx.Cx, i: usize, cls: vtypes.Cls, d: u32) {
+    let p = c.r.fresh(regs.PRED);
+    if cls.signed {
+        let chk = c.r.fresh(regs.B16);
+        emit_cvt(c, "s16", "s8", regs.B16, chk, regs.B16, d);
+        emit_setp_regs(c, "ne", ".u16", p, regs.B16, chk, d);
+    } else {
+        emit_setp_int(c, "gt", ucls_of(16), p, regs.B16, d, 255);
+    }
+    branch_fail_if(c, p, i, CK_OVERFLOW);
+}
+
+fn check_signed_add_sub(c: &mut cx.Cx, i: usize, is_sub: bool, cls: vtypes.Cls, rc: u8, d: u32, ar: u32, br: u32) {
+    let bt = regs.reg_type(rc);
+    let t1 = c.r.fresh(rc);
+    let t2 = c.r.fresh(rc);
+    emit_bin(c, "xor", bt, rc, t1, ar, if is_sub then br else d);
+    emit_bin(c, "xor", bt, rc, t2, if is_sub then ar else br, d);
+    emit_bin(c, "and", bt, rc, t1, t1, t2);
+    let p = c.r.fresh(regs.PRED);
+    emit_setp_int(c, "lt", cls, p, rc, t1, 0);
+    branch_fail_if(c, p, i, CK_OVERFLOW);
+}
+
+fn check_add_sub(c: &mut cx.Cx, i: usize, is_sub: bool, cls: vtypes.Cls, rc: u8, d: u32, ar: u32, br: u32) {
+    c.op(if is_sub then "sub" else "add");
+    cx.push_arith(&mut c.out, cls);
+    c.out.push(32);
+    c.emit_reg(rc, d);
+    c.sep();
+    c.emit_reg(rc, ar);
+    c.sep();
+    c.emit_reg(rc, br);
+    c.end();
+    if cls.bits == 8 {
+        if !cls.signed && is_sub {
+            let p = c.r.fresh(regs.PRED);
+            emit_setp_regs(c, "lt", ".u16", p, regs.B16, ar, br);
+            branch_fail_if(c, p, i, CK_OVERFLOW);
+        } else {
+            check_narrow8(c, i, cls, d);
+        }
+        return;
+    }
+    if !cls.signed {
+        let p = c.r.fresh(regs.PRED);
+        c.op("setp.lt");
+        cx.push_arith(&mut c.out, cls);
+        c.out.push(32);
+        c.emit_reg(regs.PRED, p);
+        c.sep();
+        c.emit_reg(rc, if is_sub then ar else d);
+        c.sep();
+        c.emit_reg(rc, if is_sub then br else ar);
+        c.end();
+        branch_fail_if(c, p, i, CK_OVERFLOW);
+        return;
+    }
+    check_signed_add_sub(c, i, is_sub, cls, rc, d, ar, br);
+}
+
+fn check_mul(c: &mut cx.Cx, i: usize, cls: vtypes.Cls, rc: u8, d: u32, ar: u32, br: u32) {
+    c.op("mul.lo");
+    cx.push_arith(&mut c.out, cls);
+    c.out.push(32);
+    c.emit_reg(rc, d);
+    c.sep();
+    c.emit_reg(rc, ar);
+    c.sep();
+    c.emit_reg(rc, br);
+    c.end();
+    if cls.bits == 8 {
+        check_narrow8(c, i, cls, d);
+        return;
+    }
+    let hi = c.r.fresh(rc);
+    c.op("mul.hi");
+    cx.push_arith(&mut c.out, cls);
+    c.out.push(32);
+    c.emit_reg(rc, hi);
+    c.sep();
+    c.emit_reg(rc, ar);
+    c.sep();
+    c.emit_reg(rc, br);
+    c.end();
+    let p = c.r.fresh(regs.PRED);
+    if !cls.signed {
+        emit_setp_int(c, "ne", cls, p, rc, hi, 0);
+        branch_fail_if(c, p, i, CK_OVERFLOW);
+        return;
+    }
+    let sgn = c.r.fresh(rc);
+    c.op("shr");
+    cx.push_arith(&mut c.out, cls);
+    c.out.push(32);
+    c.emit_reg(rc, sgn);
+    c.sep();
+    c.emit_reg(rc, d);
+    c.sep();
+    bytes.push_u32(&mut c.out, cls.bits - 1);
+    c.end();
+    c.op("setp.ne");
+    cx.push_arith(&mut c.out, cls);
+    c.out.push(32);
+    c.emit_reg(regs.PRED, p);
+    c.sep();
+    c.emit_reg(rc, hi);
+    c.sep();
+    c.emit_reg(rc, sgn);
+    c.end();
+    branch_fail_if(c, p, i, CK_OVERFLOW);
+}
+
+fn check_div_rem(c: &mut cx.Cx, i: usize, is_rem: bool, cls: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    let it = arith.IntTy.new(cls.bits as% u8, cls.signed);
+    let (bk, _, blo) = c.konst_i128(ol + 1);
+    let b_const = bk == model.C_INT;
+    let b_norm = if b_const then it.norm(blo) else 0u64;
+    if b_const && b_norm == 0 {
+        emit_zero(c, rc, d);
+        jump_fail(c, i, CK_DIVZERO);
+        return;
+    }
+    let b_neg1 = b_const && cls.signed && b_norm == ONES;
+    let (ak, _, alo) = c.konst_i128(ol);
+    let min_val = signed_min_bits(cls.bits);
+    if b_neg1 && ak == model.C_INT && it.norm(alo) == min_val {
+        emit_zero(c, rc, d);
+        jump_fail(c, i, CK_OVERFLOW);
+        return;
+    }
+    let ar = c.reg_of(ol, cls, rc);
+    let br = c.reg_of(ol + 1, cls, rc);
+    if !b_const {
+        let p_z = c.r.fresh(regs.PRED);
+        let ucls = vtypes.Cls.{ k: vtypes.K_INT, bits: cls.bits, signed: false, fmt: 0 };
+        c.op("setp.eq");
+        cx.push_arith(&mut c.out, ucls);
+        c.out.push(32);
+        c.emit_reg(regs.PRED, p_z);
+        c.sep();
+        c.emit_reg(rc, br);
+        bytes.push_str(&mut c.out, ", 0");
+        c.end();
+        branch_fail_if(c, p_z, i, CK_DIVZERO);
+    }
+    if cls.signed && (!b_const || b_neg1) {
+        let p_ov = c.r.fresh(regs.PRED);
+        emit_setp_int(c, "eq", cls, p_ov, rc, ar, min_val);
+        if !b_const {
+            let p_n1 = c.r.fresh(regs.PRED);
+            emit_setp_int(c, "eq", cls, p_n1, rc, br, ONES);
+            c.op("and.pred ");
+            c.emit_reg(regs.PRED, p_ov);
+            c.sep();
+            c.emit_reg(regs.PRED, p_ov);
+            c.sep();
+            c.emit_reg(regs.PRED, p_n1);
+            c.end();
+        }
+        branch_fail_if(c, p_ov, i, CK_OVERFLOW);
+    }
+    c.op(if is_rem then "rem" else "div");
+    cx.push_arith(&mut c.out, cls);
+    c.out.push(32);
+    c.emit_reg(rc, d);
+    c.sep();
+    c.emit_reg(rc, ar);
+    c.sep();
+    c.emit_reg(rc, br);
+    c.end();
+}
+
+// Checked `add`, `sub`, `mul`, `div`, `rem` on scalar integers.
+pub fn int_arith(c: &mut cx.Cx, i: usize, op: u16, cls: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    if !check_int_width(c, cls, rc) { return; }
+    if op == ir_text_terminals.IR_T_KW_DIV || op == ir_text_terminals.IR_T_KW_REM {
+        check_div_rem(c, i, op == ir_text_terminals.IR_T_KW_REM, cls, rc, d, ol);
+        return;
+    }
+    let ar = c.reg_of(ol, cls, rc);
+    let br = c.reg_of(ol + 1, cls, rc);
+    if op == ir_text_terminals.IR_T_KW_ADD || op == ir_text_terminals.IR_T_KW_SUB {
+        check_add_sub(c, i, op == ir_text_terminals.IR_T_KW_SUB, cls, rc, d, ar, br);
+        return;
+    }
+    if op == ir_text_terminals.IR_T_KW_MUL {
+        check_mul(c, i, cls, rc, d, ar, br);
+        return;
+    }
+    c.fail("checked int op has no PTX lowering");
+}
+
+// Checked `neg` on signed scalar integers (`-MIN` fails).
+pub fn int_neg(c: &mut cx.Cx, i: usize, cls: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    if !check_int_width(c, cls, rc) { return; }
+    if !cls.signed {
+        c.fail("int neg requires a signed integer type");
+        return;
+    }
+    let min_val = signed_min_bits(cls.bits);
+    let (ak, _, alo) = c.konst_i128(ol);
+    if ak == model.C_INT && arith.IntTy.new(cls.bits as% u8, true).norm(alo) == min_val {
+        emit_zero(c, rc, d);
+        jump_fail(c, i, CK_OVERFLOW);
+        return;
+    }
+    let ar = c.reg_of(ol, cls, rc);
+    let p_ov = c.r.fresh(regs.PRED);
+    emit_setp_int(c, "eq", cls, p_ov, rc, ar, min_val);
+    branch_fail_if(c, p_ov, i, CK_OVERFLOW);
+    c.op("neg");
+    cx.push_arith(&mut c.out, cls);
+    c.out.push(32);
+    c.emit_reg(rc, d);
+    c.sep();
+    c.emit_reg(rc, ar);
+    c.end();
+}
+
+// Checked `shl` / `shr`: any amount outside `0 .. bits - 1` (including negative amounts) fails.
+pub fn int_shift(c: &mut cx.Cx, i: usize, op: u16, cls: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    if !check_int_width(c, cls, rc) { return; }
+    let is_shl = op == ir_text_terminals.IR_T_KW_SHL;
+    let bits = cls.bits as u64;
+    let (ak, ahi, alo) = c.konst_i128(ol + 1);
+    let mut amt: u32 = 0;
+    if ak == model.C_INT {
+        if ahi != 0 || alo >= bits {
+            emit_zero(c, rc, d);
+            jump_fail(c, i, CK_SHIFT);
+            return;
+        }
+        amt = c.r.fresh(regs.B32);
+        c.op("mov.u32 ");
+        c.emit_reg(regs.B32, amt);
+        c.sep();
+        bytes.push_u64(&mut c.out, alo);
+        c.end();
+    } else {
+        let at = c.oty(ol + 1);
+        let ac = vtypes.classify(c.m, at);
+        let arc = regs.class_of(c.m, at);
+        if ac.k != vtypes.K_INT || arc == regs.NONE {
+            c.fail("shift: an int amount");
+            return;
+        }
+        let ar_amt = c.reg_of(ol + 1, ac, arc);
+        let p_bad = c.r.fresh(regs.PRED);
+        let abits: u32 = if arc == regs.B16 then 16 else if arc == regs.B32 then 32 else 64;
+        emit_setp_int(c, "ge", ucls_of(abits), p_bad, arc, ar_amt, bits);
+        branch_fail_if(c, p_bad, i, CK_SHIFT);
+        if arc == regs.B32 {
+            amt = ar_amt;
+        } else {
+            amt = c.r.fresh(regs.B32);
+            emit_cvt(c, "u32", if arc == regs.B16 then "u16" else "u64", regs.B32, amt, arc, ar_amt);
+        }
+    }
+    let ar = c.reg_of(ol, cls, rc);
+    if is_shl {
+        c.op("shl");
+        bytes.push_str(&mut c.out, regs.reg_type(rc));
+    } else {
+        c.op("shr");
+        cx.push_arith(&mut c.out, cls);
+    }
+    c.out.push(32);
+    c.emit_reg(rc, d);
+    c.sep();
+    c.emit_reg(rc, ar);
+    c.sep();
+    c.emit_reg(regs.B32, amt);
+    c.end();
+    if is_shl { c.renorm(cls, d); }
+}
+
+// Widens an unsigned int operand (or reads a constant `< 2^64`) to `.u64`.
+fn u64_operand(c: &mut cx.Cx, o: usize) -> (bool, bool, u64, u32) {
+    let (k, hi, lo) = c.konst_i128(o);
+    if k == model.C_INT {
+        if hi != 0 {
+            c.fail("check.bounds: constant operand out of 64-bit unsigned range");
+            return (false, true, 0, 0);
+        }
+        return (true, true, lo, 0);
+    }
+    let ty = c.oty(o);
+    if ty == cx.NONE {
+        c.fail("check.bounds: invalid operand");
+        return (false, false, 0, 0);
+    }
+    let cls = vtypes.classify(c.m, ty);
+    let rc = regs.class_of(c.m, ty);
+    if cls.k != vtypes.K_INT || cls.signed || rc == regs.NONE {
+        c.fail("check.bounds: unsigned int operands required");
+        return (false, false, 0, 0);
+    }
+    let rn = c.r.num.as_slice()[c.m.opnd_id.as_slice()[o] as usize];
+    if rc == regs.B64 { return (true, false, 0, rn); }
+    let rd = c.r.fresh(regs.B64);
+    emit_cvt(c, "u64", if rc == regs.B16 then "u16" else "u32", regs.B64, rd, rc, rn);
+    return (true, false, 0, rd);
+}
+
+// `check.bounds idx len`: branches to cold failure block unless `idx < len` (unsigned).
+pub fn bounds(c: &mut cx.Cx, i: usize, ol: usize) {
+    let (ok_k, k_const, k_val, k_reg) = u64_operand(c, ol);
+    if !ok_k { return; }
+    let (ok_n, n_const, n_val, n_reg) = u64_operand(c, ol + 1);
+    if !ok_n { return; }
+    if k_const && n_const {
+        if k_val >= n_val { jump_fail(c, i, CK_BOUNDS); }
+        return;
+    }
+    let p = c.r.fresh(regs.PRED);
+    if k_const {
+        emit_setp_int(c, "le", ucls_of(64), p, regs.B64, n_reg, k_val);
+    } else if n_const {
+        emit_setp_int(c, "ge", ucls_of(64), p, regs.B64, k_reg, n_val);
+    } else {
+        emit_setp_regs(c, "ge", ".u64", p, regs.B64, k_reg, n_reg);
+    }
+    branch_fail_if(c, p, i, CK_BOUNDS);
+}
+
+// `panic.<kind>`: unconditional jump to the cold failure path.
+pub fn panic_op(c: &mut cx.Cx, i: usize) {
+    let op = c.m.ins_op.as_slice()[i];
+    let mut kind = CK_BOUNDS;
+    if op == ir_text_terminals.IR_T_PANIC_DOT_OVERFLOW {
+        kind = CK_OVERFLOW;
+    } else if op == ir_text_terminals.IR_T_PANIC_DOT_DIV_BY_ZERO {
+        kind = CK_DIVZERO;
+    }
+    jump_fail(c, i, kind);
+}

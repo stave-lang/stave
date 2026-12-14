@@ -64,6 +64,20 @@ pub struct Known {
     pub cpu_word: u32,
     pub cpu_init: u32,
     pub cpu_trace: u32,
+    pub panic_trap: u32,
+    pub panic_trap_err: u32,
+    pub panic_user_site: u32,
+    pub panic_trap_msg: u32,
+    pub panic_abort: u32,
+    pub gpu_rt_launch: u32,
+}
+
+fn lookup_builtin_item(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, mod_name: &str, item_name: &str) -> u32 {
+    let m = sigs.builtin_module(fl, md, mem.str_bytes(mod_name));
+    if m == NONE { return NONE; }
+    let name = modules.lookup(&nm.tab, mem.str_bytes(item_name));
+    if name == NONE { return NONE; }
+    return ds.module_item(m, name);
 }
 
 impl Known {
@@ -124,6 +138,12 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         cpu_word: NONE,
         cpu_init: NONE,
         cpu_trace: NONE,
+        panic_trap: NONE,
+        panic_trap_err: NONE,
+        panic_user_site: NONE,
+        panic_trap_msg: NONE,
+        panic_abort: NONE,
+        gpu_rt_launch: NONE,
     };
     kn.t_option = kn.find("std.core.Option");
     kn.t_result = kn.find("std.core.Result");
@@ -158,5 +178,11 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     kn.cpu_word = kn.find("runtime.cpu.WORD");
     kn.cpu_init = kn.find("runtime.cpu.init");
     kn.cpu_trace = kn.find("runtime.cpu.trace");
+    kn.panic_trap = kn.find("runtime.panic.trap");
+    kn.panic_trap_err = kn.find("runtime.panic.trap_err");
+    kn.panic_user_site = lookup_builtin_item(fl, md, ds, nm, "runtime.panic", "user_site");
+    kn.panic_trap_msg = kn.find("runtime.panic.trap_msg");
+    kn.panic_abort = kn.find("runtime.panic.abort");
+    kn.gpu_rt_launch = lookup_builtin_item(fl, md, ds, nm, "std.gpu", "rt_launch");
     return kn;
 }

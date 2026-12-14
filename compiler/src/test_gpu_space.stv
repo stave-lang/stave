@@ -1,0 +1,171 @@
+// Tests of GPU memory-space checks (`E1106`, `E1103`, `E0803` on safe `gpu.Shared` reads),
+// kernel parameter `Flat` checks (`E1407`), and constant block/shared limits (`E1109`).
+import build_cmd;
+import files;
+import fmt_cmd;
+import harness;
+import loops_cmd;
+import source;
+import test_kit;
+import std.debug;
+import std.env;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+
+pub fn check_src(src: &str) -> build_cmd.BuildOut {
+    let prefix = if files.is_file("std/core.stv") then "" else "../";
+    let std_p = f"{prefix}std";
+    let rt_p = f"{prefix}runtime";
+    let base = match env.var("TMPDIR") {
+        Option.Some(t) => t,
+        Option.None => string.String.from_str("/tmp"),
+    };
+    let bstr = base.as_str();
+    let ns = time.now_ns();
+    let dir = f"{bstr}/stave-gpu-space-{ns}";
+    let _ = io.create_dir_all(dir.as_str());
+    let path = f"{dir}/main.stv";
+    let _ = io.write_file(path.as_str(), mem.str_bytes(src));
+    let mut cli = build_cmd.Cli.defaults(false);
+    cli.root = string.String.from_str(path.as_str());
+    let tgt = loops_cmd.target_of(cli.target.as_str()).unwrap();
+    let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
+    let set = source.read_all(&fl);
+    let _ = io.remove_file(path.as_str());
+    let _ = io.remove_dir(dir.as_str());
+    return build_cmd.execute_set(&cli, &fl, &set, &tgt);
+}
+
+pub fn count_code(ob: &harness.Observed, sev: u8, code: u16) -> usize {
+    let mut n: usize = 0;
+    for i in 0..ob.len() {
+        if ob.sev.as_slice()[i] == sev && ob.code.as_slice()[i] == code { n = n + 1; }
+    }
+    return n;
+}
+
+test fn e1106_space_mismatches() {
+    let mut s = string.String.new();
+    s.push_str("import std.gpu;\n");
+    s.push_str("fn need_in(x: gpu.In<f32>) {}\n");
+    s.push_str("fn need_out(y: gpu.Out<f32>) {}\n");
+    s.push_str("kernel fn kern(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, n: usize) {\n");
+    s.push_str("    let _ = x.len() + y.len() + n + t.global();\n}\n");
+    s.push_str("fn dev_spaces(hs: &[f32], x: gpu.In<f32>, y: gpu.Out<f32>, sh: gpu.Shared<[f32; 4]>) {\n");
+    s.push_str("    need_in(hs);\n    need_in(y);\n    need_out(x);\n    need_in(sh);\n}\n");
+    s.push_str("fn bad_launch_arg(s: &gpu.Stream, hs: &[f32], d_out: &mut gpu.Buf<f32>) -> Result<(), gpu.Error> {\n");
+    s.push_str("    let g = gpu.Grid1.cover(hs.len(), 256);\n");
+    s.push_str("    let l = kern.launch(s, g, hs, d_out, hs.len())?;\n");
+    s.push_str("    l.wait()?;\n    return Result.Ok(());\n}\n");
+    s.push_str("fn main() {\n    let _ = dev_spaces;\n    let _ = bad_launch_arg;\n}\n");
+    let r = check_src(s.as_str());
+    let b = r.err.as_slice();
+    debug.assert(r.code == fmt_cmd.EXIT_USER, "E1106 exits user");
+    debug.assert(count_code(&r.observed, 0, 1106) == 5, "all 5 memory-space mismatches report E1106");
+    debug.assert(count_code(&r.observed, 0, 201) == 0, "E1106 fires instead of generic E0201");
+    debug.assert(test_kit.has(b, "memory-space mismatch: expected `In<f32>`"), "E1106 renders template");
+    debug.assert(test_kit.has(b, "pass a `In<f32>`: copy host data to the device"), "E1106 renders fix");
+}
+
+test fn e1103_write_rule_and_e0803_shared_reads() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\n");
+    bad.push_str("kernel fn bad_writes(t: gpu.Thread1, y: gpu.Out<f32>, a: gpu.AtomicOut<u32>) {\n");
+    bad.push_str("    y[0] = 1.0f32;\n    a[0] = 2u32;\n    let _p = &mut y[0];\n    let _q = &mut a[0];\n    let _ = t.global();\n}\n");
+    bad.push_str("fn bad_shared(sh: gpu.Shared<[f32; 4]>) {\n");
+    bad.push_str("    sh[0] = 1.0f32;\n    let _v = sh[1];\n    let _r = &mut sh[2];\n}\n");
+    bad.push_str("fn main() {\n    let _ = bad_shared;\n}\n");
+    let rb = check_src(bad.as_str());
+    let bb = rb.err.as_slice();
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "E1103/E0803 exits user");
+    debug.assert(count_code(&rb.observed, 0, 1103) == 6, "6 direct writes and &mut borrows emit E1103");
+    debug.assert(count_code(&rb.observed, 0, 503) == 0, "E1103 does not cascade E0503");
+    debug.assert(count_code(&rb.observed, 0, 803) == 1, "safe Shared read emits E0803");
+    debug.assert(test_kit.has(bb, "write to `gpu.Out` not through `at(t)`"), "Out message");
+    debug.assert(test_kit.has(bb, "write to `gpu.AtomicOut` not through `at(t)`"), "AtomicOut message");
+    debug.assert(test_kit.has(bb, "write to `gpu.Shared` not through `at(t)`"), "Shared message");
+
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\n");
+    good.push_str("kernel fn good_writes(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, a: gpu.AtomicOut<u32>) {\n");
+    good.push_str("    let tile = gpu.tile_load::<f32, 8>(&t, x, 0);\n");
+    good.push_str("    let tv = tile.get(0) + x.get(0);\n");
+    good.push_str("    let _old = a.atomic_add(0, 1u32);\n    let _mn = a.atomic_min(0, 2u32);\n    let _mx = a.atomic_max(0, 3u32);\n");
+    good.push_str("    match y.at(t) {\n        Option.Some(p) => { *p = tv + 1.0f32; }\n        Option.None => {}\n    }\n}\n");
+    good.push_str("fn good_unsafe_shared(y: gpu.Out<f32>, sh: gpu.Shared<f32>) {\n");
+    good.push_str("    unsafe(\"threads access disjoint shared slots and verified output offsets\") {\n");
+    good.push_str("        sh.write(1.0f32);\n        let v = sh.read();\n        let _ = (y, v);\n    }\n}\n");
+    good.push_str("fn good_launch(s: &gpu.Stream, dx: &gpu.Buf<f32>, dy: &mut gpu.Buf<f32>, da: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {\n");
+    good.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n");
+    good.push_str("    let l = good_writes.launch(s, g, dx, dy, da)?;\n");
+    good.push_str("    l.wait()?;\n    return Result.Ok(());\n}\n");
+    good.push_str("fn main() {\n    let _ = (good_unsafe_shared, good_launch);\n}\n");
+    let rg = check_src(good.as_str());
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "valid at(t), panic traps, launch, atomic, and unsafe writes pass");
+}
+
+test fn e1109_block_shared_and_e1407_kernel_flat() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\nimport std.string;\n");
+    bad.push_str("struct NotFlat {\n    pub s: string.String,\n}\n");
+    bad.push_str("const BIG_GRID: gpu.Grid1 = gpu.Grid1.{ n: 4096, block: 1025u32 };\n");
+    bad.push_str("kernel fn big_shared(t: gpu.Thread1, x: gpu.In<u32>, bad_p: NotFlat) {\n");
+    bad.push_str("    let tile = gpu.tile_load::<u32, 16384>(&t, x, 0);\n    let _ = tile.get(0);\n    let _ = bad_p;\n}\n");
+    bad.push_str("fn launch_over(s: &gpu.Stream, dx: &gpu.Buf<u32>, n: usize) -> Result<(), gpu.Error> {\n");
+    bad.push_str("    let g1 = gpu.Grid1.cover(n, 2048u32);\n    let g2 = gpu.Grid2.cover(n, n, 64u32, 32u32);\n");
+    bad.push_str("    let l = big_shared.launch(s, BIG_GRID, dx, NotFlat.{ s: string.String.new() })?;\n");
+    bad.push_str("    l.wait()?;\n    let _ = (g1, g2);\n    return Result.Ok(());\n}\n");
+    bad.push_str("fn main() {\n    let _ = launch_over;\n}\n");
+    let rb = check_src(bad.as_str());
+    let bb = rb.err.as_slice();
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "E1109/E1407 exits user");
+    debug.assert(count_code(&rb.observed, 0, 1109) == 5, "const + shared + Grid1.cover + Grid2.cover + launch emit 5 E1109");
+    debug.assert(count_code(&rb.observed, 0, 904) == 0, "const checks emit zero spurious E0904");
+    debug.assert(count_code(&rb.observed, 0, 1407) == 1, "kernel non-Flat param emits E1407");
+    debug.assert(test_kit.has(bb, "exceeds the limit of 1024 threads per block"), "block limit message");
+    debug.assert(test_kit.has(bb, "block uses 65536 bytes of shared memory, over the limit of 49152 bytes"), "shared limit message");
+    debug.assert(test_kit.has(bb, "a kernel copies its by-value parameters to the device: pass device memory as `gpu.In<T>` / `gpu.Out<T>` (launcher argument `&gpu.Buf<T>`)"), "E1407 kernel role");
+
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\nstruct FlatCfg {\n    pub scale: u32,\n}\n");
+    good.push_str("kernel fn ok_bounds(t: gpu.Thread2, x: gpu.In<u32>, y: gpu.Out<u32>, cfg: FlatCfg) {\n");
+    good.push_str("    let _ = x.get(0) + cfg.scale;\n    match y.at(t) {\n        Option.Some(p) => { *p = 1u32; }\n        Option.None => {}\n    }\n}\n");
+    good.push_str("kernel fn ok_shared_exact(t: gpu.Thread1, x: gpu.In<u32>) {\n");
+    good.push_str("    let tile = gpu.tile_load::<u32, 12288>(&t, x, 0);\n    let _ = tile.get(0);\n}\n");
+    good.push_str("fn host_ok(n: usize) {\n");
+    good.push_str("    let _g1 = gpu.Grid1.cover(n, 1024u32);\n    let _g2 = gpu.Grid2.cover(n, n, 32u32, 32u32);\n");
+    good.push_str("    let _ = (ok_bounds, ok_shared_exact);\n}\nfn main() {\n    host_ok(64);\n}\n");
+    let rg = check_src(good.as_str());
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "exact 1024 threads, 49152 shared, and Flat kernel param pass");
+}
+
+test fn e1103_wrapper_projection_zero_grid2_and_result_unwrap() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\nview struct Wrap {\n    pub out: gpu.Out<f32>,\n    pub sh: gpu.Shared<[f32; 4]>,\n}\n");
+    bad.push_str("const G_ZERO_X: gpu.Grid2 = gpu.Grid2.{ nx: 4, ny: 4, bx: 0u32, by: 2048u32 };\n");
+    bad.push_str("const G_ZERO_Y: gpu.Grid2 = gpu.Grid2.{ nx: 4, ny: 4, bx: 2048u32, by: 0u32 };\n");
+    bad.push_str("fn bad_wrap(w_in: Wrap, imm_w: Wrap, idx: [usize; 2]) {\n    let mut w = w_in;\n");
+    bad.push_str("    w.out[0] = 1.0f32;\n    let _p = &mut imm_w.out[0];\n");
+    bad.push_str("    let _a = imm_w.sh[0];\n    let _b = imm_w.sh[idx[0]];\n}\n");
+    bad.push_str("fn bad_grid2(n: usize) {\n");
+    bad.push_str("    let _a = gpu.Grid2.cover(n, n, 0u32, 2048u32);\n");
+    bad.push_str("    let _b = gpu.Grid2.cover(n, n, 2048u32, 0u32);\n");
+    bad.push_str("}\nfn main() {\n    let _ = (bad_wrap, bad_grid2, G_ZERO_X, G_ZERO_Y);\n}\n");
+    let rb = check_src(bad.as_str());
+    let bb = rb.err.as_slice();
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "wrapper projection + zero-dim Grid2 exit user");
+    debug.assert(count_code(&rb.observed, 0, 1103) == 2, "wrapper Out write and &mut emit 2 E1103");
+    debug.assert(count_code(&rb.observed, 0, 503) == 0, "wrapper Out &mut does not cascade E0503");
+    debug.assert(count_code(&rb.observed, 0, 803) == 2, "wrapper Shared read and nested index emit 2 E0803");
+    debug.assert(count_code(&rb.observed, 0, 1109) == 4, "zero-dim >1024 Grid2 literals and covers emit 4 E1109");
+    debug.assert(test_kit.has(bb, "block of 2048 threads exceeds the limit of 1024 threads per block"), "Grid2 zero-dim reports nonzero thread count");
+    debug.assert(!test_kit.has(bb, "block of 0 threads") && !test_kit.has(bb, "block of 1025 threads"), "Grid2 zero-dim never reports 0 or 1025");
+
+    let mut ok = string.String.new();
+    ok.push_str("import std.gpu;\nkernel fn k_unwrap(t: gpu.Thread1) {\n");
+    ok.push_str("    let r: Result<u32, u32> = Result.Ok(1u32);\n    let _v = r.unwrap();\n    let _ = t.global();\n}\nfn main() {}\n");
+    let rok = check_src(ok.as_str());
+    debug.assert(rok.code == fmt_cmd.EXIT_OK && rok.err.len() == 0, "Result.unwrap in kernel causes zero E1101");
+}

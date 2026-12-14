@@ -30,6 +30,7 @@ import fmt_cmd;
 import harness;
 import ir_build;
 import loops_cmd;
+import lw_gpu;
 import paths;
 import run_cmd;
 import testgen;
@@ -202,11 +203,11 @@ struct Plan {
 }
 
 // The executable of m with entry fn main; Err: the exit status, its message printed.
-fn link(m: &mut model.Module, p: &Plan, main: u32) -> Result<vec.Vec<u8>, i32> {
+fn link(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, main: u32) -> Result<vec.Vec<u8>, i32> {
     m.main = main;
     let mut err = vec.Vec::<u8>.new();
     let mut unused = ir_build.Emit.new();
-    let r = ir_build.emit_and_link_wasm(&*m, p.wasm_init, p.wasm_max, &mut err, &mut unused);
+    let r = ir_build.emit_and_link_full(&*m, gpu, p.wasm_init, p.wasm_max, &mut err, &mut unused);
     if r.is_err() { let _ = io.write_all(2, err.as_slice()); }
     return r;
 }
@@ -269,16 +270,16 @@ pub fn run_built_test(root: &str, release: bool, target: &str, k: usize, name: &
 }
 
 // Builds and runs test k (name, fn f, domain dom) into rep. Err: the run stops with this status.
-fn run_test(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, dom: &Option<testgen.Domain>, rep: &mut harness.TestFnReport) -> Result<(), i32> {
+fn run_test(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, name: &[u8], f: u32, dom: &Option<testgen.Domain>, rep: &mut harness.TestFnReport) -> Result<(), i32> {
     match dom {
-        Option.None => { return run_plain(m, p, k, name, f, rep); }
-        Option.Some(d) => { return run_inputs(m, p, k, name, f, d, rep); }
+        Option.None => { return run_plain(m, gpu, p, k, name, f, rep); }
+        Option.Some(d) => { return run_inputs(m, gpu, p, k, name, f, d, rep); }
     }
 }
 
 // A `test fn` without parameters: the entry of its own executable.
-fn run_plain(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, rep: &mut harness.TestFnReport) -> Result<(), i32> {
-    let bin = link(m, p, f)?;
+fn run_plain(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, name: &[u8], f: u32, rep: &mut harness.TestFnReport) -> Result<(), i32> {
+    let bin = link(m, gpu, p, f)?;
     if !p.runnable {
         rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
         return Result.Ok(());
@@ -288,7 +289,7 @@ fn run_plain(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, rep:
 }
 
 // A `test fn` with parameters: its caller calls it once per chosen input, in one process.
-fn run_inputs(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, d: &testgen.Domain, rep: &mut harness.TestFnReport) -> Result<(), i32> {
+fn run_inputs(m: &mut model.Module, gpu: &lw_gpu.GpuData, p: &Plan, k: usize, name: &[u8], f: u32, d: &testgen.Domain, rep: &mut harness.TestFnReport) -> Result<(), i32> {
     let all = testgen.generate_inputs(d);
     let mut chosen = vec.Vec::<usize>.new();
     match p.input {
@@ -318,7 +319,7 @@ fn run_inputs(m: &mut model.Module, p: &Plan, k: usize, name: &[u8], f: u32, d: 
             return Result.Err(fmt_cmd.internal_error(what.as_str()));
         }
     }
-    let bin = link(m, p, caller)?;
+    let bin = link(m, gpu, p, caller)?;
     if !p.runnable {
         rep.push_simple(name, harness.OUT_NOT_RUN, 0, &[0u8][0..0], &[0u8][0..0], &[0u8][0..0]);
         return Result.Ok(());
@@ -410,7 +411,7 @@ pub fn run_test_set(cli: &TestCli, target: &files.Target, runnable: bool, limit_
     let p = Plan.{ root: text.string_of(cli.root.as_bytes()), target: text.string_of(target.name.as_bytes()), release: cli.release, runnable: runnable, is_wasm: is_wasm, wasm_init: ts.wasm_init, wasm_max: ts.wasm_max, runner: runner_copy, limit_ms: limit_ms, timeout_secs: if limit_ms == 0 then Option.None else Option.Some(limit_ms / 1000), input: cli.input };
     for j in 0..picked.len() {
         let k = picked.as_slice()[j];
-        match run_test(&mut module, &p, k, ts.names.row(k), ts.fns.as_slice()[k], &ts.doms.as_slice()[k], rep) {
+        match run_test(&mut module, &ts.gpu, &p, k, ts.names.row(k), ts.fns.as_slice()[k], &ts.doms.as_slice()[k], rep) {
             Result.Ok(_) => {}
             Result.Err(code) => { return code; }
         }

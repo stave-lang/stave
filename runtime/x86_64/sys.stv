@@ -21,6 +21,8 @@ extern "stave-intrinsic" {
     // its new stack, calls `__stave_thread_start(arg)` (runtime.thread.entry), then the `exit`
     // system call (NR_EXIT) with its result; the parent gets the call's result.
     fn thread_clone(nr: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, arg: usize) -> isize;
+    // 1 in a dynamically linked binary, 0 in a static one or the IR interpreter.
+    fn link_dynamic() -> usize;
 }
 
 pub const NR_READ: usize = 0;
@@ -128,7 +130,8 @@ pub const NR: [usize; 45] = [
 // (uc_mcontext.gregs[REG_RIP]: 40 + 16 * 8).
 pub const UCONTEXT_PC: usize = 168;
 
-// arch_prctl code: set the FS segment base.
+// arch_prctl codes: set the FS (static binaries) or GS (dynamic binaries, where glibc owns FS) segment base.
+pub const ARCH_SET_GS: usize = 0x1001;
 pub const ARCH_SET_FS: usize = 0x1002;
 
 // The system calls sc0..sc6: call `id` with untyped words. Each caller (runtime.os) states the
@@ -203,8 +206,9 @@ fn clone_thread(flags: usize, sp: usize, ptid: usize, ctid: usize, tls: usize, a
     return unsafe("sp is the 16-byte aligned top of the fresh stack, ptid and ctid are valid u32 words and tls the thread's block (this fn's obligation); the child starts runtime.thread.entry(arg) on that stack") thread_clone(NR_CLONE, flags, sp, ptid, ctid, tls, arg);
 }
 
-// The calling thread's thread pointer (FS base) := p.
+// The calling thread's thread pointer (FS base in static builds, GS base in dynamic builds) := p.
 pub unsafe("p is a runtime.state Block of this thread that outlives it")
 fn set_thread_pointer(p: usize) -> isize {
-    return unsafe("ARCH_SET_FS takes no memory; p is the caller's block") syscall2(NR_ARCH_PRCTL, ARCH_SET_FS, p);
+    let op = if unsafe("link_dynamic has no precondition") link_dynamic() != 0 then ARCH_SET_GS else ARCH_SET_FS;
+    return unsafe("ARCH_SET_FS/ARCH_SET_GS takes no memory; p is the caller's block") syscall2(NR_ARCH_PRCTL, op, p);
 }

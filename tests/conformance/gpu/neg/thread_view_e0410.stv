@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+// Device witnesses and Launch views cannot escape into non-view structs (E0410) or mem.forget (E0412).
+import std.gpu;
+import std.mem;
+
+struct HoldWitness {
+    w: gpu.Thread1, //~ ERROR E0410
+}
+
+struct HoldLaunch {
+    l: gpu.Launch, //~ ERROR E0410
+}
+
+fn drop_forget(l: gpu.Launch, t: gpu.Thread1) {
+    mem.forget(l); //~ ERROR E0412
+    mem.forget(t); //~ ERROR E0412
+}
+
+fn main() {
+    let _ = drop_forget;
+}

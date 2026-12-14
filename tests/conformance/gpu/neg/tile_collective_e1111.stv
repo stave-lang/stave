@@ -1,0 +1,43 @@
+//~ CHECK-ONLY
+// E1111: gpu.Tile / gpu.Tile2 used after a collective that ended its borrow.
+import std.gpu;
+
+fn helper_coll(t: &gpu.Thread1) {
+    let _ = gpu.block_reduce_add(t, 1.0f32);
+}
+
+kernel fn bad_reduce(t: gpu.Thread1, x: gpu.In<f32>) {
+    let t1 = gpu.tile_load::<f32, 16>(&t, x, 0);
+    let _r = gpu.block_reduce_add(&t, 1.0f32);
+    let _v = t1.get(0); //~ ERROR E1111
+}
+
+kernel fn bad_reload_2d(t: gpu.Thread2, x: gpu.In<f32>) {
+    let t1 = gpu.tile_load_2d::<f32, 4, 4>(&t, x, 4, 0, 0);
+    let _t2 = gpu.tile_load_2d::<f32, 4, 4>(&t, x, 4, 0, 0);
+    let _v = t1.get(0, 0); //~ ERROR E1111
+}
+
+kernel fn bad_callee(t: gpu.Thread1, x: gpu.In<f32>) {
+    let t1 = gpu.tile_load::<f32, 16>(&t, x, 0);
+    helper_coll(&t);
+    let _v = t1.get(0); //~ ERROR E1111
+}
+
+kernel fn bad_branch(t: gpu.Thread1, x: gpu.In<f32>, flag: u32) {
+    let t1 = gpu.tile_load::<f32, 16>(&t, x, 0);
+    if flag > 0u32 {
+        unsafe("barrier") { gpu.barrier(); }
+    }
+    let _v = t1.get(0); //~ ERROR E1111
+}
+
+kernel fn bad_loop(t: gpu.Thread1, x: gpu.In<f32>) {
+    let t1 = gpu.tile_load::<f32, 16>(&t, x, 0);
+    for _ in 0usize..2usize {
+        let _v = t1.get(0); //~ ERROR E1111
+        unsafe("barrier") { gpu.barrier(); }
+    }
+}
+
+fn main() {}

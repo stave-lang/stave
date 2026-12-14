@@ -28,6 +28,7 @@ pub const S_BSS: u8 = 4;
 // A function of a needed shared library: its address is that of its GOT slot, which the dynamic
 // loader fills (`R_X86_64_GLOB_DAT`); code calls it through the slot.
 pub const S_IMPORT: u8 = 5;
+pub const S_GPU: u8 = 6;
 
 // Relocation kinds (reloc.stv: their fields and machines). `R_A64_LDST_LO12 + shift`, shift 0..4,
 // is the load/store imm12 of an access of 2^shift bytes.
@@ -374,6 +375,10 @@ impl Image {
         return self.define(id, S_RODATA, b, b.len() as u64, alignment);
     }
 
+    pub fn define_gpu(&mut self, id: u32, b: &[u8], alignment: u32) -> u8 {
+        return self.define(id, S_GPU, b, b.len() as u64, alignment);
+    }
+
     pub fn define_data(&mut self, id: u32, b: &[u8], alignment: u32) -> u8 {
         return self.define(id, S_DATA, b, b.len() as u64, alignment);
     }
@@ -392,7 +397,7 @@ impl Image {
     pub fn add_reloc(&mut self, off: u32, kind: u8, sym: u32, addend: i64) -> bool {
         if self.open == NONE { return false; }
         let k = self.kind.as_slice()[self.open as usize];
-        if k != S_FUNC && k != S_RODATA && k != S_DATA { return false; }
+        if k != S_FUNC && k != S_RODATA && k != S_DATA && k != S_GPU { return false; }
         self.r_off.push(off);
         self.r_kind.push(kind);
         self.r_sym.push(sym);

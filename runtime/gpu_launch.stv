@@ -1,0 +1,225 @@
+// runtime.gpu_launch: per-stream device error record, pre-launch launch submission, and winner decode.
+
+import runtime.gpu_driver;
+import runtime.gpu_module;
+
+pub const ERR_REC_SIZE: usize = 16;
+pub const LAUNCH_NONE: u32 = 0xFFFF_FFFF;
+pub const LAUNCH_MAX_SEQ: u32 = 0xFFFF_FFFE;
+pub const FAIL_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+pub const SITE_NONE: u32 = 0x003F_FFFF;
+
+pub const CK_BOUNDS: u32 = 0;
+pub const CK_OVERFLOW: u32 = 1;
+pub const CK_DIV_ZERO: u32 = 2;
+pub const CK_SHIFT: u32 = 3;
+
+pub const LAUNCH_OK: u8 = 0;
+pub const LAUNCH_DRV: u8 = 1;
+
+// 16-byte device error record written by failed PTX checks.
+pub struct GpuErrorRecord {
+    pub fail: u64,
+    pub launch: u32,
+    pub pad: u32,
+}
+
+pub fn alloc_error_record(cu_ctx: usize, ctx_id: u64, out_dptr: &mut u64, out_code: &mut i32) -> &str {
+    *out_dptr = 0;
+    *out_code = gpu_driver.CUDA_SUCCESS;
+    let cr = gpu_driver.ensure_ctx(cu_ctx, ctx_id);
+    if cr != gpu_driver.CUDA_SUCCESS {
+        *out_code = cr;
+        return "cuCtxSetCurrent";
+    }
+    let mut dp: u64 = 0;
+    let ar = gpu_driver.mem_alloc(&mut dp, ERR_REC_SIZE);
+    if ar != gpu_driver.CUDA_SUCCESS {
+        *out_code = ar;
+        return "cuMemAlloc_v2";
+    }
+    let sr = gpu_driver.memset_d8(dp, 0xFF, ERR_REC_SIZE);
+    if sr != gpu_driver.CUDA_SUCCESS {
+        let _f = gpu_driver.mem_free(dp);
+        *out_code = sr;
+        return "cuMemsetD8_v2";
+    }
+    *out_dptr = dp;
+    return "";
+}
+
+pub fn reset_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64, out_code: &mut i32) -> &str {
+    *out_code = gpu_driver.CUDA_SUCCESS;
+    if dptr == 0 {
+        return "";
+    }
+    let cr = gpu_driver.ensure_ctx(cu_ctx, ctx_id);
+    if cr != gpu_driver.CUDA_SUCCESS {
+        *out_code = cr;
+        return "cuCtxSetCurrent";
+    }
+    let sr = gpu_driver.memset_d8(dptr, 0xFF, ERR_REC_SIZE);
+    if sr != gpu_driver.CUDA_SUCCESS {
+        *out_code = sr;
+        return "cuMemsetD8_v2";
+    }
+    return "";
+}
+
+pub fn free_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64) {
+    if dptr == 0 {
+        return;
+    }
+    let _c = gpu_driver.ensure_ctx(cu_ctx, ctx_id);
+    let _f = gpu_driver.mem_free(dptr);
+}
+
+pub fn read_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64, out: &mut GpuErrorRecord, out_code: &mut i32) -> &str {
+    *out_code = gpu_driver.CUDA_SUCCESS;
+    if dptr == 0 {
+        out.fail = FAIL_NONE;
+        out.launch = LAUNCH_NONE;
+        out.pad = LAUNCH_NONE;
+        return "";
+    }
+    let cr = gpu_driver.ensure_ctx(cu_ctx, ctx_id);
+    if cr != gpu_driver.CUDA_SUCCESS {
+        *out_code = cr;
+        return "cuCtxSetCurrent";
+    }
+    let mr = gpu_driver.memcpy_dtoh(out as *mut GpuErrorRecord as usize, dptr, ERR_REC_SIZE);
+    if mr != gpu_driver.CUDA_SUCCESS {
+        *out_code = mr;
+        return "cuMemcpyDtoH_v2";
+    }
+    return "";
+}
+
+// Appends `(err_dptr, seq)` to `params[n_user_params..+2]`, resolves `cu_func`, and submits
+// `cuLaunchKernel` on `hstream`. Empty return string on success, else driver call name.
+pub unsafe("params has n_user_params + 2 slots matching desc's PTX entry")
+fn launch_kernel_log(
+    cu_ctx: usize,
+    ctx_id: u64,
+    hstream: usize,
+    desc: *const gpu_module.KernelDesc,
+    k_idx: usize,
+    err_dptr: u64,
+    seq: u32,
+    gdx: u32,
+    gdy: u32,
+    gdz: u32,
+    bdx: u32,
+    bdy: u32,
+    bdz: u32,
+    params: *mut usize,
+    n_user_params: usize,
+    out_code: &mut i32,
+    out_log: &mut [u8],
+    out_log_len: &mut usize,
+) -> &str {
+    let mut cu_func: usize = 0;
+    let op = gpu_module.resolve_func_log(cu_ctx, ctx_id, k_idx, desc, &mut cu_func, out_code, out_log, out_log_len);
+    if op != gpu_module.OP_OK {
+        return gpu_module.driver_call_name(op);
+    }
+    let mut rec_arg: u64 = err_dptr;
+    let mut seq_arg: u64 = seq as u64;
+    unsafe("params has slots at n_user_params and n_user_params + 1") {
+        let p_rec = (params as usize + n_user_params * 8) as *mut usize;
+        let p_seq = (params as usize + (n_user_params + 1) * 8) as *mut usize;
+        *p_rec = &mut rec_arg as *mut u64 as usize;
+        *p_seq = &mut seq_arg as *mut u64 as usize;
+    }
+    let shared = unsafe("desc points to a static KernelDesc") (*desc).shared_bytes;
+    let lr = unsafe("cu_func, hstream, and params are valid for cuLaunchKernel") gpu_driver.launch_kernel(
+        cu_func,
+        gdx,
+        gdy,
+        gdz,
+        bdx,
+        bdy,
+        bdz,
+        shared,
+        hstream,
+        params as usize,
+    );
+    if lr != gpu_driver.CUDA_SUCCESS {
+        *out_code = lr;
+        return "cuLaunchKernel";
+    }
+    *out_code = gpu_driver.CUDA_SUCCESS;
+    return "";
+}
+
+pub unsafe("params has n_user_params + 2 slots matching desc's PTX entry")
+fn launch_kernel(
+    cu_ctx: usize,
+    ctx_id: u64,
+    hstream: usize,
+    desc: *const gpu_module.KernelDesc,
+    k_idx: usize,
+    err_dptr: u64,
+    seq: u32,
+    gdx: u32,
+    gdy: u32,
+    gdz: u32,
+    bdx: u32,
+    bdy: u32,
+    bdz: u32,
+    params: *mut usize,
+    n_user_params: usize,
+    out_code: &mut i32,
+) -> &str {
+    let mut empty: [u8; 0] = [];
+    let mut dummy: usize = 0;
+    return unsafe("params has n_user_params + 2 slots matching desc's PTX entry (caller)") launch_kernel_log(
+        cu_ctx,
+        ctx_id,
+        hstream,
+        desc,
+        k_idx,
+        err_dptr,
+        seq,
+        gdx,
+        gdy,
+        gdz,
+        bdx,
+        bdy,
+        bdz,
+        params,
+        n_user_params,
+        out_code,
+        &mut empty,
+        &mut dummy,
+    );
+}
+
+// Decodes a packed failure key `(ltid << 24) | (site_id << 2) | check_kind` using launch dims.
+pub fn decode_fail(fail: u64, gdx: u32, gdy: u32, bdx: u32, bdy: u32, bdz: u32) -> (u32, u32, [u32; 3], [u32; 3]) {
+    let payload = (fail & 0x00FF_FFFFu64) as% u32;
+    let site_id = payload >> 2;
+    let check_kind = payload & 3u32;
+    let ltid = fail >> 24;
+    let tpb = (bdx as u64) * (bdy as u64) * (bdz as u64);
+    let mut lin_blk: u64 = 0;
+    let mut ltib: u64 = 0;
+    if tpb > 0 {
+        lin_blk = ltid / tpb;
+        ltib = ltid % tpb;
+    }
+    let gx = if gdx > 0 then gdx as u64 else 1u64;
+    let gy = if gdy > 0 then gdy as u64 else 1u64;
+    let gxy = gx * gy;
+    let bx = (lin_blk % gx) as% u32;
+    let by = ((lin_blk / gx) % gy) as% u32;
+    let bz = (lin_blk / gxy) as% u32;
+
+    let bx_u = if bdx > 0 then bdx as u64 else 1u64;
+    let by_u = if bdy > 0 then bdy as u64 else 1u64;
+    let bxy = bx_u * by_u;
+    let tx = (ltib % bx_u) as% u32;
+    let ty = ((ltib / bx_u) % by_u) as% u32;
+    let tz = (ltib / bxy) as% u32;
+    return (site_id, check_kind, [bx, by, bz], [tx, ty, tz]);
+}

@@ -4,6 +4,7 @@
 # Exits 0 cleanly when tests/ptx/ has no PTX or IR inputs yet.
 #   tools/ci-step/run.sh ptx-gate
 set -eu
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 OUT="$ROOT/target/ptx-gate"
@@ -40,16 +41,32 @@ fail=0
 checked=0
 
 if [ "$has_ir" = 1 ]; then
-  PROFILE="${STAVE_GATE_PROFILE:-debug}"
-  S0="$ROOT/target/$PROFILE/stave"
   BETOOL_BIN="${BETOOL:-$OUT/betool}"
+  export STAVE_STD_DIR="$ROOT"
   if [ -z "${BETOOL:-}" ]; then
-    if [ "$PROFILE" = release ]; then
-      cargo build -q --locked --release -p stave-cli
+    if [ -n "${STAVE_STAGE1_BIN:-}" ]; then
+      case "$STAVE_STAGE1_BIN" in /*) S1="$STAVE_STAGE1_BIN" ;; *) S1="$CALLER/$STAVE_STAGE1_BIN" ;; esac
+      if [ ! -x "$S1" ]; then
+        echo "ptx-gate: STAVE_STAGE1_BIN is not executable: $STAVE_STAGE1_BIN" >&2
+        exit 2
+      fi
+    elif [ ! -d "$ROOT/crates/stave-cli" ]; then
+      S1="$OUT/stave"
+      seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+      PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" > "$OUT/stave.log" 2>&1 || {
+        cat "$OUT/stave.log" >&2
+        exit 1
+      }
     else
-      cargo build -q --locked -p stave-cli
+      PROFILE="${STAVE_GATE_PROFILE:-debug}"
+      S1="$ROOT/target/$PROFILE/stave"
+      if [ "$PROFILE" = release ]; then
+        cargo build -q --locked --release -p stave-cli
+      else
+        cargo build -q --locked -p stave-cli
+      fi
     fi
-    STAVE_STD_DIR="$ROOT" timeout 1800 "$S0" build "$ROOT/compiler/betool" -o "$BETOOL_BIN" > "$OUT/betool.log" 2>&1 || {
+    timeout 1800 "$S1" build "$ROOT/compiler/betool" -o "$BETOOL_BIN" > "$OUT/betool.log" 2>&1 || {
       cat "$OUT/betool.log" >&2
       exit 1
     }

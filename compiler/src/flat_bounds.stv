@@ -41,7 +41,9 @@ import diag;
 import diag_forget;
 import diag_sigs;
 import diag_tc;
+import generated.node_kinds;
 import generated.terminals;
+import gpu_types;
 import intern;
 import items;
 import layout;
@@ -203,7 +205,79 @@ pub fn check(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds
     return ps.gap;
 }
 
+fn kernel_param_span(tree: &ast.Ast, ds: &decls.Decls, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, d: u32, idx: usize) -> (u32, u32, u32) {
+    let it = ds.item.as_slice()[d as usize];
+    let g_rel = ds.node.as_slice()[d as usize];
+    if it == NONE || g_rel == NONE || !tree.ok(it as usize) { return (0, 0, 0); }
+    let base = tree.item_node.as_slice()[it as usize] as usize;
+    let g = base + g_rel as usize;
+    let pn = consteval.child(tree, base, g, node_kinds.KIND_PARAMS);
+    if pn == NONE { return (0, 0, 0); }
+    let ch = tree.kids.row(pn as usize);
+    let mut k: usize = 0;
+    for j in 0..ch.len() {
+        let p = base + ch[j] as usize;
+        if consteval.kind(tree, p) != node_kinds.KIND_PARAM { continue; }
+        if k == idx {
+            let tn = consteval.child(tree, base, p, node_kinds.KIND_TYPE);
+            return diag_tc.node_span(tree, lx, set, t, if tn != NONE then tn as% u32 else p as% u32);
+        }
+        k = k + 1;
+    }
+    return (0, 0, 0);
+}
+
+// `E1407` for by-value kernel parameters (`PK_VALUE`): every non-witness, non-buffer kernel
+// parameter must implement `Flat`.
+fn check_kernels(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, ps: &mut Pass, err: &mut vec.Vec<u32>) {
+    if ps.flat == NONE || !sg.gpu.gt.present() { return; }
+    let scw = [0u32, 0u32, 0u32, 0u32];
+    let mut buf = vec.Vec::<u8>.new();
+    for kd in 0..ds.decls() {
+        if !sg.gpu.is_kernel.as_slice()[kd] { continue; }
+        let pks = sg.gpu.param_row(kd as% u32);
+        let ptys = sg.params.row(kd);
+        for j in 1..ptys.len() {
+            if j >= pks.len() || pks[j] != gpu_types.PK_VALUE { continue; }
+            let pty = ptys[j];
+            if pty == NONE || pty == types.ERR || pty == tc_rows.UNK { continue; }
+            let h = tc.tq.holds(sg, 0, pty, ps.flat);
+            if h == tc_traits.A_WAIT { ps.waited = true; }
+            if !ps.report || h == tc_traits.A_YES { continue; }
+            if h != tc_traits.A_NO {
+                ps.gap = true;
+                continue;
+            }
+            let (ok, why, part, path) = bkinds_ext.check_derived_at(&tc.tq, sg, ds, nm, 0, pty, true);
+            if ok || why == bkinds_ext.NF_UNKNOWN || why == bkinds_ext.NF_NONE { continue; }
+            let (pf, ps0, pz) = kernel_param_span(tree, ds, lx, set, t, kd as% u32, j);
+            let (kf, ks, kz) = decls.span(ds, md, lx, set, t, kd as% u32);
+            d.begin(1407, if why == bkinds_ext.NF_DEPTH then "depth" else if path.len() == 0 then "self" else "");
+            buf.clear();
+            diag_sigs.display(&mut buf, sg, ds, nm, &scw, pty);
+            d.arg("type", buf.as_slice());
+            if why == bkinds_ext.NF_DEPTH {
+                buf.clear();
+                bytes.push_u32(&mut buf, layout.MAX_DEPTH);
+                d.arg("limit", buf.as_slice());
+            } else {
+                if path.len() > 0 {
+                    d.arg("path", path.as_slice());
+                    buf.clear();
+                    diag_sigs.display(&mut buf, sg, ds, nm, &scw, part);
+                    d.arg("part", buf.as_slice());
+                }
+                d.arg("reason", mem.str_bytes(reason(why, true)));
+            }
+            d.role("kernel", kf, ks, kz);
+            d.end(pf, ps0, pz);
+            err.push(kd as% u32);
+        }
+    }
+}
+
 fn scan(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, ps: &mut Pass, sig_sites: &sigs.Sites, body_sites: &sigs.Sites, sig_ex: &sigs.Sites, body_ex: &sigs.Sites, err: &mut vec.Vec<u32>) {
+    check_kernels(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, err);
     steps(d, tc, sg, ds, md, nm, lx, set, t, cut, tree, ps, err);
     written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, sig_sites, false, err);
     written(d, tc, sg, ds, md, nm, lx, set, t, tree, ps, sig_ex, false, err);

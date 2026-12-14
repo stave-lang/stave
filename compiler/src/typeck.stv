@@ -2241,7 +2241,7 @@ impl tc_rows.Typeck {
                 } else if b != ERR && b != UNK && e != UNK && e != ERR && e != b && !consteval.has_error(&sg.cx.tab, e) {
                     // an annotation that is not the element's type (it stays the binding's)
                     let want = sg.cx.tab.key(types.TK_RANGE, b, 0);
-                    self.mismatch(it as usize, src, want, NONE);
+                    self.mismatch_tab(&sg.cx.tab, it as usize, src, want, NONE);
                 }
             }
             let value = cls != tc_for.FS_UNKNOWN && !place;
@@ -2616,6 +2616,7 @@ fn build_in(sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modu
         soa: soa,
         soa_mod: md.soa_mod,
         vec_item: vec_item,
+        gt: sg.gpu.gt,
         op_tm: vec.Vec::<u32>.new(),
         op_imp: vec.Vec::<u32>.new(),
         op_im: vec.Vec::<u32>.new(),

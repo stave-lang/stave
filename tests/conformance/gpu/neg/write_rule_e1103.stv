@@ -1,0 +1,21 @@
+//~ CHECK-ONLY
+// E1103: direct writes and `&mut` borrows on Out, AtomicOut, Shared; E0803 on safe Shared indexing read.
+import std.gpu;
+
+kernel fn bad_global_writes(t: gpu.Thread1, y: gpu.Out<f32>, a: gpu.AtomicOut<u32>) {
+    y[0] = 1.0f32;      //~ ERROR E1103
+    a[0] = 2u32;        //~ ERROR E1103
+    let _p = &mut y[0]; //~ ERROR E1103
+    let _q = &mut a[0]; //~ ERROR E1103
+    let _ = t.local();
+}
+
+fn bad_shared(sh: gpu.Shared<[f32; 4]>) {
+    sh[0] = 1.0f32;      //~ ERROR E1103
+    let _v = sh[1];      //~ ERROR E0803
+    let _r = &mut sh[2]; //~ ERROR E1103
+}
+
+fn main() {
+    let _ = bad_shared;
+}

@@ -1,0 +1,37 @@
+//~ CHECK-ONLY
+// Valid uniform/block-uniform/reconvergent collectives and non-divergent loop branches (0 E1105, 0 E1112).
+import std.gpu;
+
+fn dev_red(t: &gpu.Thread1, v: f32) -> f32 {
+    return gpu.block_reduce_add(t, v);
+}
+
+kernel fn ok_uniform(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, mode: u32, n: usize) {
+    let b = t.block();
+    let v = x.get(0);
+    if mode > 0u32 && b == 0 {
+        let s = dev_red(&t, v);
+        if s > 0.0f32 {
+            unsafe("all threads in block enter together") { gpu.barrier(); }
+        }
+    }
+    let mut k = 0i32;
+    if t.local() < 16 {
+        k = 1;
+    } else {
+        k = 2;
+    }
+    let mut acc = gpu.block_reduce_add(&t, k as~ f32);
+    for i in 0usize..n {
+        if i % 2 == 0 {
+            let cond = x.get(t.global()) > 0.0f32;
+            acc = cond.select(acc + 1.0f32, acc);
+        }
+    }
+    match y.at(t) {
+        Option.Some(p) => { *p = acc; }
+        Option.None => {}
+    }
+}
+
+fn main() {}

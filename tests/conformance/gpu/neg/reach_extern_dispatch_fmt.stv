@@ -1,0 +1,32 @@
+//~ CHECK-ONLY
+// E1101: extern "C" call, `dispatch`, and f-string reachable from kernels.
+import std.gpu;
+import std.io;
+
+unsafe("test only") extern "C" {
+    fn c_ext();
+}
+
+fn cpu_branch() {
+    io.print("cpu branch\n");
+}
+
+dispatch fn choose() {
+    _ => cpu_branch,
+}
+
+kernel fn k_extern(t: gpu.Thread1) {
+    unsafe("test") {
+        c_ext(); //~ ERROR E1101
+    }
+}
+
+kernel fn k_dispatch(t: gpu.Thread1) {
+    choose(); //~ ERROR E1101
+}
+
+kernel fn k_fmt(t: gpu.Thread1) {
+    let _ = f"hello"; //~ ERROR E1101
+}
+
+fn main() {}

@@ -350,6 +350,15 @@ pub fn statics(m: &model.Module, l: &layout.Layouts, str_sym: &[u32], img: &mut 
             if b.as_slice()[k] != 0 { zero = false; }
         }
         if nref == 0 && zero {
+            if n == 8 && m.st_path.row(i).eq(mem.str_bytes("runtime.gpu_module.GPU_TABLE_ADDR")) {
+                let gpu_tbl = img.lookup(mem.str_bytes("__stave_gpu_table"));
+                if gpu_tbl != image.NONE {
+                    let r = img.define_data(sym, b.as_slice(), al as% u32);
+                    defined(img, r, sym)?;
+                    let _ = img.add_reloc(0, image.R_ABS64, gpu_tbl, 0);
+                    continue;
+                }
+            }
             let r = img.define_bss(sym, n, al as% u32);
             defined(img, r, sym)?;
             continue;

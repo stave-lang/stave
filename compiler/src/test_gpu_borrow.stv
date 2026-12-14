@@ -1,0 +1,136 @@
+// Tests of GPU borrow and linear safety checks:
+// `E1107` witness rules, `E1104` launch must-consume rules, `E0501` launch borrow origins,
+// and `E1111` tile invalidation across collectives.
+import fmt_cmd;
+import test_gpu_space;
+import test_kit;
+import std.debug;
+import std.string;
+
+test fn e1107_witness_copied_stored_returned_captured() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\nview struct Hold {\n    w: gpu.Thread1,\n}\nfn take_val(_t: gpu.Thread1) {}\n");
+    bad.push_str("kernel fn bad_copy(t: gpu.Thread1) {\n    let t2 = t;\n    let _ = t2.global();\n}\n");
+    bad.push_str("kernel fn bad_pass(t: gpu.Thread1) {\n    take_val(t);\n}\n");
+    bad.push_str("fn bad_store_a(t: gpu.Thread1) {\n    let _h = Hold.{ w: t };\n}\n");
+    bad.push_str("fn bad_store_b(t: gpu.Thread1) {\n    let _o = Option.Some(t);\n}\n");
+    bad.push_str("fn bad_ret(t: gpu.Thread1) -> gpu.Thread1 from t {\n    return t;\n}\n");
+    bad.push_str("fn bad_cap(t: gpu.Thread1, t2: gpu.Thread1) {\n");
+    bad.push_str("    let f = fn() -> usize { return t.global(); };\n");
+    bad.push_str("    let g = fn() -> usize { return t2.block(); };\n    let _ = f() + g();\n}\n");
+    bad.push_str("fn main() {\n    let _ = (bad_store_a, bad_store_b, bad_ret, bad_cap);\n}\n");
+    let rb = test_gpu_space.check_src(bad.as_str());
+    let bb = rb.err.as_slice();
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "E1107 exits user");
+    debug.assert(test_gpu_space.count_code(&rb.observed, 0, 1107) == 7, "copy + pass + 2 store + ret + 2 capture = 7 E1107");
+    debug.assert(test_kit.has(bb, "thread witness copied"), "copied");
+    debug.assert(test_kit.has(bb, "thread witness stored"), "stored");
+    debug.assert(test_kit.has(bb, "thread witness returned"), "returned");
+    debug.assert(test_kit.has(bb, "thread witness captured"), "captured");
+
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\nfn helper_inner(t: &gpu.Thread1) -> usize {\n    return t.local();\n}\n");
+    good.push_str("fn helper_outer(t: &gpu.Thread1) -> usize {\n    return t.block() + helper_inner(t);\n}\n");
+    good.push_str("kernel fn ok_wit(t: gpu.Thread1, y: gpu.Out<usize>) {\n");
+    good.push_str("    let b = helper_outer(&t);\n");
+    good.push_str("    match y.at(t) {\n        Option.Some(p) => { *p = b; }\n        Option.None => {}\n    }\n}\nfn main() {}\n");
+    let rg = test_gpu_space.check_src(good.as_str());
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "&t borrow, helper calls, and at(t) pass");
+}
+
+test fn e1104_must_consume_launch_and_valid_paths() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\nkernel fn k(t: gpu.Thread1, x: gpu.In<u32>, y: gpu.Out<u32>) {\n");
+    bad.push_str("    let v = x.get(0);\n    match y.at(t) { Option.Some(p) => { *p = v; } Option.None => {} }\n}\n");
+    bad.push_str("fn may_err(ok: bool) -> Result<u32, gpu.Error> {\n");
+    bad.push_str("    if !ok { return Result.Err(gpu.Error.NoDevice); }\n    return Result.Ok(1u32);\n}\n");
+    bad.push_str("fn bad_drop(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {\n");
+    bad.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n    let _l = k.launch(s, g, dx, dy)?;\n    return Result.Ok(());\n}\n");
+    bad.push_str("fn bad_try_after(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>, ok: bool) -> Result<(), gpu.Error> {\n");
+    bad.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n    let l1 = k.launch(s, g, dx, dy)?;\n");
+    bad.push_str("    let _ = may_err(ok)?;\n    l1.wait()?;\n    return Result.Ok(());\n}\n");
+    bad.push_str("fn bad_branch(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>, f: bool) -> Result<(), gpu.Error> {\n");
+    bad.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n    let l = k.launch(s, g, dx, dy)?;\n");
+    bad.push_str("    if f { l.wait()?; }\n    return Result.Ok(());\n}\n");
+    bad.push_str("fn main() {\n    let _ = (bad_drop, bad_try_after, bad_branch);\n}\n");
+    let rb = test_gpu_space.check_src(bad.as_str());
+    let bb = rb.err.as_slice();
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "E1104 exits user");
+    debug.assert(test_gpu_space.count_code(&rb.observed, 0, 1104) == 3, "drop + try-after + half-branch emit E1104");
+    debug.assert(test_kit.has(bb, "goes out of scope without `wait()`"), "E1104 message");
+
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\nkernel fn k(t: gpu.Thread1, x: gpu.In<u32>, y: gpu.Out<u32>) {\n");
+    good.push_str("    let v = x.get(0);\n    match y.at(t) { Option.Some(p) => { *p = v; } Option.None => {} }\n}\n");
+    good.push_str("fn ok_launches(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>, b: bool) -> Result<(), gpu.Error> {\n");
+    good.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n    let l1 = k.launch(s, g, dx, dy)?;\n");
+    good.push_str("    if b { l1.wait()?; } else { l1.wait()?; }\n");
+    good.push_str("    for _ in 0usize..2usize {\n        let li = k.launch(s, g, dx, dy)?;\n        li.wait()?;\n    }\n");
+    good.push_str("    match k.launch(s, g, dx, dy) {\n        Result.Ok(lm) => { lm.wait()?; }\n        Result.Err(e) => { return Result.Err(e); }\n    }\n");
+    good.push_str("    return Result.Ok(());\n}\nfn main() {\n    let _ = ok_launches;\n}\n");
+    let rg = test_gpu_space.check_src(good.as_str());
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "properly waited launches and Err arms pass cleanly");
+}
+
+test fn e0501_launch_borrow_origins() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\nimport std.mem;\n");
+    bad.push_str("kernel fn k(t: gpu.Thread1, x: gpu.In<u32>, y: gpu.Out<u32>, scale: u32) {\n");
+    bad.push_str("    let v = x.get(0) + scale;\n    match y.at(t) { Option.Some(p) => { *p = v; } Option.None => {} }\n}\n");
+    bad.push_str("fn bad_write(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {\n");
+    bad.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n    let l = k.launch(s, g, dx, dy, 1u32)?;\n");
+    bad.push_str("    let _ = dy.len();\n    l.wait()?;\n    return Result.Ok(());\n}\n");
+    bad.push_str("fn bad_drop_in(s: &gpu.Stream, dx: gpu.Buf<u32>, dy: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {\n");
+    bad.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n    let l = k.launch(s, g, &dx, dy, 1u32)?;\n");
+    bad.push_str("    mem.drop(dx);\n    l.wait()?;\n    return Result.Ok(());\n}\n");
+    bad.push_str("fn bad_two_overlap(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {\n");
+    bad.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n    let l1 = k.launch(s, g, dx, dy, 1u32)?;\n");
+    bad.push_str("    let l2 = k.launch(s, g, dx, dy, 2u32)?;\n    l1.wait()?;\n    l2.wait()?;\n    return Result.Ok(());\n}\n");
+    bad.push_str("fn main() {\n    let _ = (bad_write, bad_drop_in, bad_two_overlap);\n}\n");
+    let rb = test_gpu_space.check_src(bad.as_str());
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "E0501 launch conflicts exit user");
+    debug.assert(test_gpu_space.count_code(&rb.observed, 0, 501) == 3, "write + drop + overlapping mutable launch give 3 E0501");
+
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\nkernel fn k(t: gpu.Thread1, x: gpu.In<u32>, y: gpu.Out<u32>, scale: u32) {\n");
+    good.push_str("    let v = x.get(0) + scale;\n    match y.at(t) { Option.Some(p) => { *p = v; } Option.None => {} }\n}\n");
+    good.push_str("fn ok_concurrent(s: &gpu.Stream, dx: &gpu.Buf<u32>, dy1: &mut gpu.Buf<u32>, dy2: &mut gpu.Buf<u32>, host: &mut [u32]) -> Result<(), gpu.Error> {\n");
+    good.push_str("    let g = gpu.Grid1.cover(dx.len(), 256);\n    let l1 = k.launch(s, g, dx, dy1, 1u32)?;\n");
+    good.push_str("    match k.launch(s, g, dx, dy2, 2u32) {\n        Result.Ok(l2) => {\n            host[0] = 42u32;\n            let r1 = l1.wait();\n            l2.wait()?;\n            r1?;\n        }\n        Result.Err(e) => {\n            let _ = l1.wait();\n            return Result.Err(e);\n        }\n    }\n    dy1.to_host(host)?;\n    return Result.Ok(());\n}\n");
+    good.push_str("fn main() {\n    let _ = ok_concurrent;\n}\n");
+    let rg = test_gpu_space.check_src(good.as_str());
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "disjoint outputs + shared In + post-wait access pass");
+}
+
+test fn e1111_tile_invalidation_across_collectives() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\nfn helper_coll(t: &gpu.Thread1) {\n    let _ = gpu.block_reduce_add(t, 1.0f32);\n}\n");
+    bad.push_str("kernel fn k1(t: gpu.Thread1, x: gpu.In<f32>) {\n");
+    bad.push_str("    let t1 = gpu.tile_load::<f32, 16>(&t, x, 0);\n    let _r = gpu.block_reduce_add(&t, 1.0f32);\n    let _v = t1.get(0);\n}\n");
+    bad.push_str("kernel fn k2(t: gpu.Thread1, x: gpu.In<f32>) {\n");
+    bad.push_str("    let t2 = gpu.tile_load::<f32, 16>(&t, x, 0);\n    let _t3 = gpu.tile_load::<f32, 16>(&t, x, 16);\n    let _v = t2.get(0);\n}\n");
+    bad.push_str("kernel fn k3(t: gpu.Thread1, x: gpu.In<f32>) {\n");
+    bad.push_str("    let t3 = gpu.tile_load::<f32, 16>(&t, x, 0);\n    helper_coll(&t);\n    let _v = t3.get(0);\n}\n");
+    bad.push_str("kernel fn k4(t: gpu.Thread1, x: gpu.In<f32>, flag: u32) {\n");
+    bad.push_str("    let t4 = gpu.tile_load::<f32, 16>(&t, x, 0);\n");
+    bad.push_str("    if flag > 0u32 {\n        unsafe(\"barrier\") { gpu.barrier(); }\n    }\n    let _v = t4.get(0);\n}\n");
+    bad.push_str("kernel fn k5(t: gpu.Thread1, x: gpu.In<f32>) {\n");
+    bad.push_str("    let t5 = gpu.tile_load::<f32, 16>(&t, x, 0);\n");
+    bad.push_str("    for _ in 0usize..2usize {\n        let _v = t5.get(0);\n        unsafe(\"barrier\") { gpu.barrier(); }\n    }\n}\nfn main() {}\n");
+    let rb = test_gpu_space.check_src(bad.as_str());
+    let bb = rb.err.as_slice();
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "E1111 exits user");
+    debug.assert(test_gpu_space.count_code(&rb.observed, 0, 1111) == 5, "all 5 invalidated tile uses emit E1111");
+    debug.assert(test_kit.has(bb, "used after the collective that ended its borrow"), "E1111 message");
+
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\nkernel fn ok_tiles(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>) {\n");
+    good.push_str("    let t1 = gpu.tile_load::<f32, 16>(&t, x, 0);\n    let cached = t1.get(0);\n");
+    good.push_str("    let _r = gpu.block_reduce_add(&t, cached);\n    let mut sum = 0.0f32;\n");
+    good.push_str("    for i in 0usize..2usize {\n");
+    good.push_str("        let t_it = gpu.tile_load::<f32, 16>(&t, x, i * 16);\n        let cur = t_it.get(0);\n");
+    good.push_str("        sum = sum + gpu.block_reduce_add(&t, cur);\n    }\n");
+    good.push_str("    match y.at(t) {\n        Option.Some(p) => { *p = sum; }\n        Option.None => {}\n    }\n}\nfn main() {}\n");
+    let rg = test_gpu_space.check_src(good.as_str());
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "copy before collective and fresh tile_load per loop iteration pass");
+}

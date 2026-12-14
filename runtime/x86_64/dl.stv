@@ -1,0 +1,26 @@
+// runtime_x86_64.dl: dynamic-loader intrinsics on x86-64.
+// Imported by runtime.gpu_driver (`import arch.dl;`). Only lowered in dynamic builds;
+// callers guard every call with `link_dynamic() != 0`.
+
+pub const SUPPORTED: bool = true;
+pub const RTLD_LAZY: usize = 1;
+
+extern "stave-intrinsic" {
+    fn dl_open(path: usize, flags: usize) -> usize;
+    fn dl_sym(handle: usize, name: usize) -> usize;
+    fn dl_error() -> usize;
+}
+
+pub unsafe("path is a readable NUL-terminated C string and flags are valid dlopen flags")
+fn open(path: usize, flags: usize) -> usize {
+    return unsafe("caller guarantees path is NUL-terminated and flags are valid for dlopen") dl_open(path, flags);
+}
+
+pub unsafe("handle is 0 or an open dlopen handle and name is a readable NUL-terminated C symbol name")
+fn sym(handle: usize, name: usize) -> usize {
+    return unsafe("caller guarantees handle and NUL-terminated symbol name are valid for dlsym") dl_sym(handle, name);
+}
+
+pub fn error() -> usize {
+    return unsafe("dlerror returns 0 or the address of a static/thread-local C error string without dereferencing") dl_error();
+}

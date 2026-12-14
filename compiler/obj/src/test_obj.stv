@@ -578,3 +578,45 @@ test fn needed_without_imports_links_with_no_got_or_rela() {
         Result.Err(_) => { debug.assert(false, "needed-only dynamic image links"); }
     }
 }
+
+test fn gpu_section_lives_in_ro_segment_with_abs64_relocs_and_leaves_cpu_elf_unchanged() {
+    let mut cpu_img = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    let st0 = cpu_img.declare(mem.str_bytes("_start"));
+    let start_code = [0x31u8, 0xff, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05];
+    debug.assert(cpu_img.define_func(st0, &start_code) == image.DEF_OK, "define cpu _start");
+    debug.assert(cpu_img.set_entry(st0), "cpu entry");
+    let mut cpu_elf = vec.Vec::<u8>.new();
+    match elf.link(&cpu_img) {
+        Result.Ok(b) => { cpu_elf = b; }
+        Result.Err(_) => {
+            debug.assert(false, "cpu elf links");
+            return;
+        }
+    }
+    debug.assert(cpu_elf.as_slice()[56] == 3, "cpu elf unchanged phnum");
+
+    let mut gpu_img = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    let st1 = gpu_img.declare(mem.str_bytes("_start"));
+    let ptx = gpu_img.declare(mem.str_bytes("__stave_gpu_ptx.0"));
+    let tbl = gpu_img.declare(mem.str_bytes("__stave_gpu_table"));
+    debug.assert(gpu_img.define_func(st1, &start_code) == image.DEF_OK, "define gpu _start");
+    debug.assert(gpu_img.set_entry(st1), "gpu entry");
+    let ptx_bytes = [0x2eu8, 0x76, 0x65, 0x72, 0];
+    debug.assert(gpu_img.define_gpu(ptx, &ptx_bytes, 1) == image.DEF_OK, "define ptx");
+    let mut tbl_bytes = [0u8; 16];
+    tbl_bytes[0] = 0x56;
+    debug.assert(gpu_img.define_gpu(tbl, &tbl_bytes, 8) == image.DEF_OK, "define gpu table");
+    debug.assert(gpu_img.add_reloc(8, image.R_ABS64, ptx, 0), "add R_ABS64 reloc in S_GPU");
+    let mut gpu_elf = vec.Vec::<u8>.new();
+    match elf.link(&gpu_img) {
+        Result.Ok(b) => { gpu_elf = b; }
+        Result.Err(_) => {
+            debug.assert(false, "gpu elf links");
+            return;
+        }
+    }
+    let ge = gpu_elf.as_slice();
+    debug.assert(ge[56] == 3, "still 3 phdrs: PT_LOAD R, PT_LOAD RX, PT_GNU_STACK");
+    let seg0_filesz = rd64(ge, 64 + 32);
+    debug.assert(seg0_filesz > rd64(cpu_elf.as_slice(), 64 + 32), "S_GPU extended PT_LOAD R");
+}

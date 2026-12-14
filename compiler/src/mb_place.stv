@@ -81,6 +81,7 @@ const PH_CALL: u32 = 5;
 const PH_LIT: u32 = 6;
 const PH_BUILTIN: u32 = 7;
 const PH_TRY: u32 = 8;
+const PH_KLAUNCH: u32 = 9;
 
 // Whether evaluating expression row n may change a place, decided on its tokens and resolved
 // targets: scalar and string literals, names, paths, field and index steps, `&`, casts, and
@@ -426,6 +427,10 @@ impl mb.Builder {
                 self.call_finish(x, m, n, row, count, ret, NONE);
                 self.drop_env(x, ret);
                 self.finish_call_span(x, n, s0, close);
+            } else if ph == PH_KLAUNCH {
+                self.klaunch_finish(x, m, n, row, count, ret, NONE);
+                self.drop_env(x, ret);
+                self.finish_call_span(x, n, s0, close);
             } else if ph == PH_LIT {
                 if !mb_core.is_ty(val) {
                     self.unknown(mir.Q_TARGET);
@@ -480,6 +485,10 @@ impl mb.Builder {
                 let row = x.fx.find(seg);
                 let rk = if row == NONE then tc_facts.T_UNK else x.fx.kind.as_slice()[row as usize];
                 if !val {
+                    if called && rk == tc_facts.T_KERNEL_LAUNCH {
+                        if !self.klaunch_step(x, m, top, n, c, q, row) { return; }
+                        continue;
+                    }
                     // a member of the path's value, or a name found through a type
                     let member = if called then rk == tc_facts.T_METHOD || (rk == tc_facts.T_BUILTIN && self.value_res(x, self.cw(c, C_U))) else rk == tc_facts.T_FIELD || rk == tc_facts.T_COLUMN;
                     if !member {
@@ -606,7 +615,7 @@ impl mb.Builder {
                 let mut ph = PH_RUN;
                 if val {
                     ph = PH_RUN;
-                } else if rk == tc_facts.T_FN || rk == tc_facts.T_TRAIT {
+                } else if rk == tc_facts.T_FN || rk == tc_facts.T_TRAIT || rk == tc_facts.T_KERNEL_LAUNCH {
                     ph = PH_CALL;
                 } else if rk == tc_facts.T_VARIANT {
                     ph = PH_LIT;
@@ -825,6 +834,12 @@ impl mb.Builder {
                 return;
             }
             self.project(m, mir.PJ_ELEMS, 0, st);
+        } else if tag == types.TK_ADT && x.sg.gpu.gt.present() {
+            let adt = x.sg.cx.tab.a_of(bt);
+            if adt != x.sg.gpu.gt.out_ty && adt != x.sg.gpu.gt.atomic_out && adt != x.sg.gpu.gt.shared {
+                self.unknown(mir.Q_INDEX);
+                return;
+            }
         } else if tag != types.TK_ARRAY && tag != types.TK_SLICE {
             self.unknown(mir.Q_INDEX);
             return;
@@ -956,6 +971,40 @@ impl mb.Builder {
         self.pending_span(p, p);
         let _ = self.put_temp(x, m, mir.RV_USE, 1, pt, n);
         self.set_cw(c, C_VAL, 1);
+        return self.state != mir.S_UNKNOWN;
+    }
+
+    fn klaunch_step(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize, n: usize, c: usize, q: u32, row: u32) -> bool {
+        let ks = x.tree.kids.row(n);
+        let kid = self.cw(c, C_KID) as usize;
+        let close = x.mate[q as usize];
+        let mut list = n;
+        let mut count: usize = 0;
+        if close != q + 1 {
+            if kid >= ks.len() || consteval.kind(x.tree, self.base + ks[kid] as usize) != K_ARGS {
+                self.unknown(mir.Q_CHAIN);
+                return false;
+            }
+            list = self.base + ks[kid] as usize;
+            count = x.tree.kids.row(list).len();
+            self.set_cw(c, C_KID, (kid + 1) as% u32);
+        }
+        self.set_cw(c, C_P, q);
+        self.set_cw(c, C_ROW, row);
+        self.set_cw(c, C_COUNT, count as% u32);
+        if count > 0 {
+            self.f_ph.as_mut_slice()[top] = PH_KLAUNCH;
+            self.operands(n, list, count, mb_core.OM_LIST, NONE);
+            return false;
+        }
+        let last = close == x.tree.tok_end.as_slice()[n] - 1;
+        let ret = if last then x.nty[n] else x.fx.val.as_slice()[row as usize];
+        let s0 = self.stm.len();
+        self.klaunch_finish(x, m, n, row as usize, 0, ret, NONE);
+        self.drop_env(x, ret);
+        self.finish_call_span(x, n, s0, close);
+        self.set_cw(c, C_VAL, 1);
+        self.set_cw(c, C_P, close + 1);
         return self.state != mir.S_UNKNOWN;
     }
 

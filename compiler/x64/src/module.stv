@@ -230,6 +230,7 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
     cx.pc_table_sym = img.declare(mem.str_bytes(stubs.PC_TABLE));
     cx.stack_table_sym = img.declare(mem.str_bytes(stub.STACK_TABLE));
     cx.reserve_sym = img.declare(mem.str_bytes(stub.RESERVE_TABLE));
+    cx.gpu_table_sym = img.lookup(mem.str_bytes("__stave_gpu_table"));
     let mut reserve_count: usize = 0;
     for f in 0..reserve_slots.len() {
         let s = reserve_slots[f];

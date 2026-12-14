@@ -1,0 +1,40 @@
+//~ CHECK-ONLY
+// E1107: thread witness copied, stored, returned, or captured.
+import std.gpu;
+
+view struct Hold {
+    w: gpu.Thread1,
+}
+
+fn take_val(_t: gpu.Thread1) {}
+
+kernel fn bad_copy(t: gpu.Thread1) {
+    let t2 = t; //~ ERROR E1107
+    let _ = t2.global();
+}
+
+kernel fn bad_pass(t: gpu.Thread1) {
+    take_val(t); //~ ERROR E1107
+}
+
+fn bad_store_a(t: gpu.Thread1) {
+    let _h = Hold.{ w: t }; //~ ERROR E1107
+}
+
+fn bad_store_b(t: gpu.Thread1) {
+    let _o = Option.Some(t); //~ ERROR E1107
+}
+
+fn bad_ret(t: gpu.Thread1) -> gpu.Thread1 from t {
+    return t; //~ ERROR E1107
+}
+
+fn bad_cap(t: gpu.Thread1, t2: gpu.Thread1) {
+    let f = fn() -> usize { return t.global(); }; //~ ERROR E1107
+    let g = fn() -> usize { return t2.block(); }; //~ ERROR E1107
+    let _ = f() + g();
+}
+
+fn main() {
+    let _ = (bad_store_a, bad_store_b, bad_ret, bad_cap);
+}

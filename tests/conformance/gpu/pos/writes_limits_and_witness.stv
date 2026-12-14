@@ -1,0 +1,56 @@
+//~ CHECK-ONLY
+// Valid gpu.Out.at(t), atomics, unsafe shared writes/reads, exact 1024/49152 limits, Flat kernel param, and &t witness borrowing.
+import std.gpu;
+
+struct FlatParam {
+    pub scale: u32,
+}
+
+fn wit_leaf(t: &gpu.Thread1) -> usize {
+    return t.local();
+}
+
+fn wit_mid(t: &gpu.Thread1) -> usize {
+    return t.block() + wit_leaf(t);
+}
+
+kernel fn ok_1d(t: gpu.Thread1, x: gpu.In<u32>, y: gpu.Out<u32>, acc: gpu.AtomicOut<u32>, cfg: FlatParam) {
+    let b = wit_mid(&t);
+    let tile = gpu.tile_load::<u32, 12288>(&t, x, 0);
+    let tv = tile.get(0);
+    let _old = acc.atomic_add(0, cfg.scale + tv);
+    let _mn = acc.atomic_min(0, 1u32);
+    let _mx = acc.atomic_max(0, 2u32);
+    let _ = b;
+    match y.at(t) {
+        Option.Some(p) => { *p = tv + cfg.scale; }
+        Option.None => {}
+    }
+}
+
+kernel fn ok_2d(t: gpu.Thread2, y: gpu.Out<f32>) {
+    match y.at(t) {
+        Option.Some(p) => { *p = 1.0f32; }
+        Option.None => {}
+    }
+}
+
+fn ok_shared_unsafe(y: gpu.Out<f32>, sh: gpu.Shared<f32>) {
+    unsafe("threads use disjoint shared slots and bounds-checked output") {
+        sh.write(2.0f32);
+        let v = sh.read();
+        let _ = (y, v);
+    }
+}
+
+fn host_limits(n: usize) {
+    let _g1 = gpu.Grid1.cover(n, 1024u32);
+    let _g2 = gpu.Grid2.cover(n, n, 32u32, 32u32);
+    let _ = ok_1d;
+    let _ = ok_2d;
+    let _ = ok_shared_unsafe;
+}
+
+fn main() {
+    host_limits(16);
+}

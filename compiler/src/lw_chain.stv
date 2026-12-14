@@ -396,6 +396,30 @@ impl lw.Lower {
                         continue;
                     }
                 }
+                if cur == CUR_PATH && q <= pend && consteval.tk(x.t, q) == terminals.T_L_PAREN {
+                    let mut rk = x.fx.find(seg);
+                    if rk == NONE { rk = x.fx.find(q); }
+                    if rk != NONE && x.fx.kind.as_slice()[rk as usize] == tc_facts.T_KERNEL_LAUNCH {
+                        let close = self.close_of(x, q);
+                        let mut args_node = NONE;
+                        if close != q + 1 && (kid as usize) < ks.len() {
+                            let ac = self.base + ks[kid as usize] as usize;
+                            if x.tree.kind.as_slice()[ac] == node_kinds.KIND_ARGS {
+                                args_node = ac as% u32;
+                                kid = kid + 1;
+                            }
+                        }
+                        self.s_chain.ch_p.as_mut_slice()[cid] = close + 1;
+                        self.s_chain.ch_kid.as_mut_slice()[cid] = kid;
+                        if self.start_kernel_launch(x, top, cid, q, seg, args_node, rk) { return; }
+                        if !self.going() { return; }
+                        if self.values() <= vb || self.e_kind.as_slice()[vb] == lw.E_NEVER {
+                            self.finish_chain_never(top, cid);
+                            return;
+                        }
+                        continue;
+                    }
+                }
                 if !self.ensure_val(x, top, cid, false) {
                     if self.going() { self.finish_chain_never(top, cid); }
                     return;

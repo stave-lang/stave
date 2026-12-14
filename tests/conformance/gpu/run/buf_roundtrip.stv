@@ -1,0 +1,113 @@
+//~ STDOUT buf_roundtrip.stdout
+import std.debug;
+import std.gpu;
+import std.io;
+
+fn fail_err(ctx: &str, e: gpu.Error) -> never {
+    let msg = f"{ctx}: {e}";
+    io.eprint(f"{msg}\n");
+    debug.assert(false, msg.as_str());
+    loop {}
+}
+
+fn check_alloc_zero(dev: &gpu.Device) -> i32 {
+    let z = match dev.alloc::<u32>(32) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc", e),
+    };
+    debug.assert(z.len() == 32 && !z.is_empty(), "non-empty length");
+    let mut out: [u32; 32] = [99u32; 32];
+    match z.to_host(&mut out) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("to_host(zero)", e); }
+    }
+    for i in 0usize..32 {
+        debug.assert(out[i] == 0u32, "alloc must zero-fill");
+    }
+    let ebuf = match dev.alloc::<f32>(0) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc(0)", e),
+    };
+    debug.assert(ebuf.len() == 0 && ebuf.is_empty(), "zero-length buf");
+    let mut empty: [f32; 0] = [];
+    match ebuf.to_host(&mut empty) {
+        Result.Ok(_) => {}
+        Result.Err(err) => { fail_err("to_host(0)", err); }
+    }
+    return 0;
+}
+
+fn check_sync_and_async(dev: &gpu.Device, s: &gpu.Stream) -> i32 {
+    let src: [i32; 8] = [-7, 0, 1, 42, -1000, 123456, 777, 9999];
+    let mut buf = match dev.alloc_copy(&src) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc_copy", e),
+    };
+    let mut dst: [i32; 8] = [0; 8];
+    match buf.to_host(&mut dst) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("sync to_host", e); }
+    }
+    for i in 0usize..8 {
+        debug.assert(dst[i] == src[i], "sync roundtrip mismatch");
+    }
+    let src2: [i32; 8] = [10, 20, 30, 40, 50, 60, 70, 80];
+    let l1 = match s.copy_to_device(&src2, &mut buf) {
+        Result.Ok(l) => l,
+        Result.Err(e) => fail_err("copy_to_device", e),
+    };
+    match l1.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait(htod)", e); }
+    }
+    let l2 = match s.copy_to_host(&buf, &mut dst) {
+        Result.Ok(l) => l,
+        Result.Err(e) => fail_err("copy_to_host", e),
+    };
+    match l2.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait(dtoh)", e); }
+    }
+    for i in 0usize..8 {
+        debug.assert(dst[i] == src2[i], "async roundtrip mismatch");
+    }
+    return 0;
+}
+
+fn open_alloc_and_drop_dev(vals: &[u64; 4]) -> gpu.Buf<u64> {
+    let dev = match gpu.Device.open(0u32) {
+        Result.Ok(d) => d,
+        Result.Err(e) => fail_err("open(0) inner", e),
+    };
+    return match dev.alloc_copy(vals) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc_copy(vals)", e),
+    };
+}
+
+fn main() -> i32 {
+    let dev = match gpu.Device.open(0u32) {
+        Result.Ok(d) => d,
+        Result.Err(e) => fail_err("open(0)", e),
+    };
+    let s = match dev.stream() {
+        Result.Ok(st) => st,
+        Result.Err(e) => fail_err("stream", e),
+    };
+    let _ = check_alloc_zero(&dev);
+    let _ = check_sync_and_async(&dev, &s);
+
+    // Ensure Buf stays usable after its creating Device has been dropped.
+    let vals: [u64; 4] = [11u64, 22u64, 33u64, 44u64];
+    let keep = open_alloc_and_drop_dev(&vals);
+    let mut got: [u64; 4] = [0u64; 4];
+    match keep.to_host(&mut got) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("to_host after Device drop", e); }
+    }
+    for i in 0usize..4 {
+        debug.assert(got[i] == vals[i], "post-Device-drop roundtrip mismatch");
+    }
+    io.print("buf roundtrip ok\n");
+    return 0;
+}

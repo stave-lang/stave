@@ -1,0 +1,90 @@
+//~ CHECK-ONLY
+// Type-checks the host and device surface API of std.gpu.
+import std.gpu;
+
+struct Pair {
+    pub a: i32,
+    pub b: f32,
+}
+
+fn use_device_types_1d(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, acc: gpu.AtomicOut<i32>, sh: gpu.Shared<[f32; 32]>) {
+    let g: usize = t.global();
+    let _l: usize = t.local();
+    let _b: usize = t.block();
+    let v: f32 = if g < x.len() then x.get(g) else 0.0;
+    let s: f32 = gpu.block_reduce_add(&t, v);
+    let _mn: f32 = gpu.block_reduce_min(&t, v);
+    let _mx: f32 = gpu.block_reduce_max(&t, v);
+    let _sc: f32 = gpu.block_scan_add(&t, v);
+    let _se: f32 = gpu.block_scan_exclusive_add(&t, v);
+    let _wr: f32 = gpu.warp_reduce_add(&t, v);
+    let _sh: f32 = gpu.warp_shuffle(&t, v, 0u32);
+    let _su: f32 = gpu.warp_shuffle_up(&t, v, 1u32);
+    let _sd: f32 = gpu.warp_shuffle_down(&t, v, 1u32);
+    let _sx: f32 = gpu.warp_shuffle_xor(&t, v, 1u32);
+    let m: gpu.WarpMask = gpu.warp_ballot(&t, v > 0.0);
+    let _m2: gpu.WarpMask = (m & gpu.WarpMask.all()) | (gpu.WarpMask.none() ^ ~m);
+    let _sel: f32 = m.select(&t, s, v);
+    let _any: bool = gpu.warp_any(&t, v > 0.0);
+    let _all: bool = gpu.warp_all(&t, v > 0.0);
+    let tile = gpu.tile_load::<f32, 32>(&t, x, 0);
+    let tv: f32 = tile.get(t.local());
+    let _fx: f32 = gpu.fast_exp(gpu.fast_log(gpu.fast_sin(gpu.fast_cos(gpu.fast_rsqrt(gpu.fast_div(tv, gpu.fast_rcp(2.0)))))));
+    if t.local() == 0 {
+        let _old = acc.atomic_add(0, 1);
+        let _omn = acc.atomic_min(0, 1);
+        let _omx = acc.atomic_max(0, 1);
+    }
+    unsafe("every thread of the block reaches barrier and reads shared memory cleanly") {
+        let _sp: *mut [f32; 32] = sh.as_ptr();
+        gpu.barrier();
+    }
+    match y.at(t) {
+        Option.Some(yi) => { *yi = tv; }
+        Option.None => {}
+    }
+}
+
+fn use_device_types_2d(t: gpu.Thread2, x: gpu.In<f32>, y: gpu.Out<f32>) {
+    let (gx, gy) = t.global();
+    let (_lx, _ly) = t.local();
+    let (ix, iy) = t.block();
+    let tile = gpu.tile_load_2d::<f32, 16, 16>(&t, x, 64, iy * 16, ix * 16);
+    let t2v = tile.get(0, 0);
+    let _sum = gpu.block_reduce_add(&t, t2v);
+    let _len_ok = gx + gy >= 0;
+    match y.at(t) {
+        Option.Some(yi) => { *yi = t2v; }
+        Option.None => {}
+    }
+}
+
+fn use_host_types(host_in: &[Pair], host_out: &mut [Pair]) -> Result<(), gpu.Error> {
+    gpu.probe()?;
+    let dev = gpu.Device.open(0)?;
+    let _cc = dev.compute_capability();
+    let _mt = dev.max_threads_per_block();
+    let _sm = dev.shared_mem_per_block();
+    let _ws = dev.warp_size();
+    let _nm = dev.name();
+    let _ord = dev.ordinal();
+    let s = dev.stream()?;
+    let mut d_a = dev.alloc::<Pair>(host_in.len())?;
+    let d_b = dev.alloc_copy(host_in)?;
+    let l1 = s.copy_to_device(host_in, &mut d_a)?;
+    l1.wait()?;
+    let l2 = s.copy_to_host(&d_b, host_out)?;
+    l2.wait()?;
+    d_a.to_host(host_out)?;
+    let _g1 = gpu.Grid1.cover(host_in.len(), 256);
+    let _g2 = gpu.Grid2.cover(64, 32, 16, 16);
+    let _sh: usize = s.stream_handle();
+    s.sync()?;
+    return Result.Ok(());
+}
+
+fn main() {
+    let _f1 = use_device_types_1d;
+    let _f2 = use_device_types_2d;
+    let _f3 = use_host_types;
+}

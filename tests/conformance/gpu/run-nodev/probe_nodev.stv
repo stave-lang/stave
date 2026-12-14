@@ -1,0 +1,21 @@
+//~ STDOUT probe_nodev.stdout
+import std.gpu;
+import std.io;
+
+fn main() -> i32 {
+    match gpu.probe() {
+        Result.Ok(_) => {
+            io.eprint("expected NoDevice when CUDA_VISIBLE_DEVICES=\"\"\n");
+            return 1;
+        }
+        Result.Err(gpu.Error.NoDevice) => {
+            let e = gpu.Error.NoDevice;
+            io.print(f"{e}\n");
+            return 0;
+        }
+        Result.Err(e) => {
+            io.eprint(f"unexpected error: {e}\n");
+            return 1;
+        }
+    }
+}

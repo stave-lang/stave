@@ -383,11 +383,14 @@ impl Facts {
     // intrinsic outside the CPU table fails `gpu`.
     fn callee_tests(&mut self, m: &model.Module, sc: &Scan) {
         let inl = known_items.KNOWN_INLINE;
+        let on_gpu = m.target == 6;
         for g in 0..m.fns() {
             let flags = m.fn_flags.as_slice()[g];
             let kn = m.fn_known.as_slice()[g];
             let known = flags & model.F_KNOWN != 0 && (kn == NONE || !inl[kn as usize]);
-            let v = if !m.has_body(g) then V_NOBODY else if !sc.has_ret.as_slice()[g] || flags & model.F_UNBUILT != 0 then V_NORET else if self.cyc.as_slice()[g] then V_CYCLIC else if flags & model.F_SYMBOL != 0 then V_SYMBOL else if known then V_KNOWN else if sc.ind.as_slice()[g] then V_INDIRECT else if sc.gpu.as_slice()[g] then V_GPU else V_INLINE;
+            let no_ret = if on_gpu then (flags & model.F_UNBUILT != 0) else (!sc.has_ret.as_slice()[g] || flags & model.F_UNBUILT != 0);
+            let gpu_bad = !on_gpu && sc.gpu.as_slice()[g];
+            let v = if !m.has_body(g) then V_NOBODY else if no_ret then V_NORET else if self.cyc.as_slice()[g] then V_CYCLIC else if flags & model.F_SYMBOL != 0 then V_SYMBOL else if known then V_KNOWN else if sc.ind.as_slice()[g] then V_INDIRECT else if gpu_bad then V_GPU else V_INLINE;
             self.callee.push(v);
         }
     }
@@ -396,6 +399,7 @@ impl Facts {
     // outside the closure of the target baseline and the caller's needs.
     fn caller_tests(&mut self, m: &model.Module) {
         let base = features.baseline(m.target);
+        let on_gpu = m.target == 6;
         for r in 0..self.site_f.len() {
             let f = self.site_f.as_slice()[r] as usize;
             let g = self.site_g.as_slice()[r] as usize;
@@ -403,7 +407,8 @@ impl Facts {
             let need = features.closure(m.fn_feat.as_slice()[g]);
             let blk = m.fn_blk_lo.as_slice()[f] as usize + self.site_b.as_slice()[r] as usize;
             let alt = m.fn_flags.as_slice()[f] & model.F_ALTSTACK != 0;
-            let v = if alt then V_ALTSTACK else if need & ~have != 0 then V_FEATURES else if !self.ret.as_slice()[blk] then V_COLD else V_INLINE;
+            let cold = !on_gpu && !self.ret.as_slice()[blk];
+            let v = if alt then V_ALTSTACK else if need & ~have != 0 then V_FEATURES else if cold then V_COLD else V_INLINE;
             self.caller.push(v);
         }
     }
