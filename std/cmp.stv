@@ -1,6 +1,7 @@
 // std.cmp: Ordering, Eq, and Ord traits with built-in and core std implementations.
 
 import std.core;
+import std.debug;
 import std.idx;
 import std.mem;
 import std.string;
@@ -159,4 +160,21 @@ impl<T> Ord for idx.Id<T> {
     fn cmp(&self, other: &Self) -> Ordering {
         return cmp_u64(self.raw() as u64, other.raw() as u64);
     }
+}
+
+pub fn min<T: Ord>(a: T, b: T) -> T {
+    if a.cmp(&b).is_greater() { return b; }
+    return a;
+}
+
+pub fn max<T: Ord>(a: T, b: T) -> T {
+    if a.cmp(&b).is_greater() { return a; }
+    return b;
+}
+
+pub fn clamp<T: Ord>(x: T, lo: T, hi: T) -> T {
+    debug.assert(!lo.cmp(&hi).is_greater(), "clamp: lo > hi");
+    if x.cmp(&lo).is_less() { return lo; }
+    if x.cmp(&hi).is_greater() { return hi; }
+    return x;
 }

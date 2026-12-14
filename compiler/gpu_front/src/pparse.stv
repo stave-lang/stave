@@ -1323,10 +1323,6 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
                     matched = true;
                 }
             }
-            if !matched && la == (tbl.T_KW_ELSE as u16) && top_term == (tbl.T_SEMI as u16) && term_origin == (tbl.KIND_STMT as u32) && tok_kind_at(kinds, lo, hi, open_tok) == (tbl.T_KW_LET as u16) {
-                code = 20;
-                matched = true;
-            }
             if !matched && la == (tbl.T_R_BRACE as u16) && top_origin == (tbl.KIND_EXPR_STMT as u32) && f.open_tok != NONE {
                 code = 21;
                 at = open_tok;

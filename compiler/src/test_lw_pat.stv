@@ -30,8 +30,11 @@ import tc_rows;
 import tc_traits;
 import test_kit;
 import typeck;
+import ir.baudit;
+import ir.bsummary;
 import ir.canon;
 import ir.generated.ir_text_terminals as irt;
+import ir.known;
 import ir.model;
 import ir.print;
 import ir.read;
@@ -794,4 +797,20 @@ test fn type_alias_ctors_and_patterns_lower_cleanly() {
     debug.assert(!test_kit.has(b, " ?"), "type alias ctors and patterns lower with 0 ? refusals");
     let tag_ir = fn_slice(b, " main.eval_tag(");
     debug.assert(test_kit.has(tag_ir, "switch "), "match on alias variant patterns lowers to switch");
+}
+
+test fn str_literal_patterns_lower_and_audit() {
+    let src = "import std.core;\nview struct Boxed { k: i32, tag: &str }\nfn m_empty(s: &str) -> i32 {\n    return match s {\n        \"\" => 10,\n        _ => 20,\n    };\n}\nfn m_stmt(s: &str) -> i32 {\n    let mut out: i32 = 0;\n    match s {\n        \"\\n\" => { out = 1; }\n        \"\\x00\" => { out = 2; }\n        \"\\\\\" => { out = 3; }\n        \"RGB\" => { out = 4; }\n        _ => { out = 5; }\n    }\n    return out;\n}\nfn m_ref_or_guard(s: &str, flag: bool) -> i32 {\n    let mut r = s;\n    let a: i32 = match &r {\n        \"BPC\" if flag => 10,\n        \"RGB\" | \"DeviceRGB\" => 20,\n        _ => 30,\n    };\n    let b: i32 = match &mut r {\n        \"BPC\" => 1,\n        _ => 2,\n    };\n    return a + b;\n}\nfn m_nested(o: core.Option<&str>, p: (i32, &str), bx: Boxed) -> i32 {\n    let a: i32 = match o {\n        core.Option.Some(\"BPC\") => 10,\n        core.Option.Some(_) => 20,\n        core.Option.None => 30,\n    };\n    let b: i32 = match p {\n        (k, \"RGB\") => k,\n        (k, _) => k + 100,\n    };\n    let c: i32 = match bx {\n        Boxed.{ k: k, tag: \"OK\" } => k,\n        _ => 0,\n    };\n    return a + b + c;\n}\nfn main() -> i32 {\n    return m_empty(\"\") + m_stmt(\"RGB\") + m_ref_or_guard(\"RGB\", true) + m_nested(core.Option.Some(\"BPC\"), (1i32, \"RGB\"), Boxed.{ k: 2i32, tag: \"OK\" });\n}\n";
+    let (_, _, ir_m, txt) = compile_prog(src);
+    let b = txt.as_slice();
+    debug.assert(!test_kit.has(b, " ?"), "string literal patterns lower cleanly without ? refusals");
+    let empty_ir = fn_slice(b, " main.m_empty(");
+    debug.assert(test_kit.has(empty_ir, "slice.len ") && test_kit.has(empty_ir, " = eq ") && !test_kit.has(empty_ir, "slice.ptr "), "empty string pattern checks length 0 without loop");
+    let stmt_ir = fn_slice(b, " main.m_stmt(");
+    debug.assert(test_kit.has(stmt_ir, "slice.len ") && test_kit.has(stmt_ir, "slice.ptr ") && test_kit.has(stmt_ir, "addr.elem ") && test_kit.has(stmt_ir, " = load "), "non-empty string literal pattern emits byte comparison loop");
+    let kt = known.Table.new();
+    let pids = known.panic_ids(&kt);
+    let cl = bsummary.claims_from_module(&ir_m, pids.req_fail, pids.ens_fail);
+    let (_, bad) = baudit.audit_module(&ir_m, &cl);
+    debug.assert(bad.inst.len() == 0, "string literal pattern IR passes bounds audit");
 }

@@ -49,6 +49,9 @@ conformance/effects/report 0
 conformance/resolve/cycle 1
 conformance/resolve/import_ambiguous 1
 conformance/resolve/imports 1
+conformance/resolve/lib_check_default 0
+conformance/resolve/lib_implicit_default 0
+conformance/resolve/lib_neg_default 1
 conformance/resolve/manifest 1
 conformance/resolve/manifest_badname 1
 conformance/resolve/manifest_dep_forms 1
@@ -68,6 +71,7 @@ conformance/resolve/private 1
 conformance/resolve/private_field 1
 conformance/resolve/private_next 1
 conformance/resolve/two_allocators 1
+conformance/run/embed_bytes 0
 conformance/run/fib 0
 conformance/run/hello 0
 conformance/run/io_nul_path 0
@@ -94,6 +98,7 @@ conformance/types/coherence_neg 1
 conformance/types/coherence_scope 0
 conformance/types/const_patterns 1
 conformance/types/dep_dotted_name 1
+conformance/types/embed_bytes_neg_pkg 1
 conformance/types/ffi_symbols_ok 0
 conformance/types/ffi_symbols_pkg 1
 conformance/types/ffi_symbols_variadic_pkg 1
@@ -215,6 +220,7 @@ conformance/borrow/neg_for_source_held.stv 1
 conformance/borrow/neg_for_tail_never.stv 1
 conformance/borrow/neg_for_typed_binding.stv 1
 conformance/borrow/neg_hole_text_temporary_lines.stv 1
+conformance/borrow/neg_let_else_borrow.stv 1
 conformance/borrow/neg_literal_temp_types.stv 1
 conformance/borrow/neg_orpat.stv 1
 conformance/borrow/neg_place_fmt_and_op.stv 1
@@ -223,6 +229,7 @@ conformance/borrow/neg_soa_column_place.stv 1
 conformance/borrow/neg_subslice.stv 1
 conformance/borrow/neg_tail_scalar_pass.stv 1
 conformance/borrow/neg_try_error_origin.stv 1
+conformance/borrow/neg_uninit_let.stv 1
 conformance/borrow/neg_vec_for.stv 1
 conformance/borrow/neg_vec_place.stv 1
 conformance/borrow/neg_vec_place_uses.stv 1
@@ -373,6 +380,7 @@ conformance/dispatch/run_foreign_fn_value.stv 0
 conformance/dispatch/run_generic_needs.stv 0
 conformance/dispatch/run_glue_needs.stv 0
 conformance/dispatch/run_pick.stv 0
+conformance/dispatch/run_scalar_fma.stv 0
 conformance/dispatch/run_test_fn_dispatch.stv 0
 conformance/dispatch/run_vector_arms.stv 0
 conformance/driver/loops_forms.stv 0
@@ -714,6 +722,7 @@ conformance/run/fstring_hole_place.stv 0
 conformance/run/fstring_rvalue_temp.stv 0
 conformance/run/identity_casts_bool_half.stv 0
 conformance/run/instance_rec_ok.stv 0
+conformance/run/let_else_run.stv 0
 conformance/run/local_part_stores.stv 0
 conformance/run/local_part_stores_release.stv 0
 conformance/run/lock_pair_same.stv 0
@@ -728,6 +737,10 @@ conformance/run/once_reentry.stv 0
 conformance/run/operator_copy_order.stv 0
 conformance/run/operator_generic_copy.stv 0
 conformance/run/ops_scalar_float_cast_edges.stv 0
+conformance/run/ops_scalar_float_clamp_gt.stv 0
+conformance/run/ops_scalar_float_clamp_nan.stv 0
+conformance/run/ops_scalar_float_clamp_nan_hi.stv 0
+conformance/run/ops_scalar_float_methods.stv 0
 conformance/run/ops_scalar_int_edges.stv 0
 conformance/run/ops_simd_float_edges.stv 0
 conformance/run/ops_simd_int_edges.stv 0
@@ -784,6 +797,7 @@ conformance/run/soa_rows.stv 0
 conformance/run/ssa_local_address.stv 0
 conformance/run/stack_spawn.stv 0
 conformance/run/static_str.stv 0
+conformance/run/str_lit_patterns.stv 0
 conformance/run/str_match_guard.stv 0
 conformance/run/subslice.stv 0
 conformance/run/subslice_trap_const.stv 0
@@ -802,6 +816,7 @@ conformance/run/type_alias_ctors.stv 0
 conformance/run/type_depth_at_limit.stv 0
 conformance/run/type_relative_two_instances.stv 0
 conformance/run/type_relative_two_traits.stv 0
+conformance/run/uninit_let_run.stv 0
 conformance/run/vec_drop_paths.stv 0
 conformance/run/vec_drop_paths_release.stv 0
 conformance/run/vec_for.stv 0
@@ -886,6 +901,8 @@ conformance/std/bitset_bounds.stv 0
 conformance/std/bitset_len_mismatch.stv 0
 conformance/std/bitset_ops.stv 0
 conformance/std/buf_codec.stv 0
+conformance/std/cmp_clamp_panic.stv 0
+conformance/std/cmp_num_ops.stv 0
 conformance/std/env_var_edges.stv 0
 conformance/std/errtrace_io_env.stv 0
 conformance/std/idvec_at_bounds.stv 0
@@ -899,19 +916,28 @@ conformance/std/idx_of_bounds.stv 0
 conformance/std/map_btree.stv 0
 conformance/std/map_drops.stv 0
 conformance/std/map_hash.stv 0
+conformance/std/math_clamp_panic.stv 0
+conformance/std/math_ilog2_panic.stv 0
+conformance/std/math_ops.stv 0
+conformance/std/math_transcendentals.stv 0
+conformance/std/neg_vec_ergo_borrow.stv 1
 conformance/std/num_float_exp7.stv 0
 conformance/std/one_thread_spin_join.stv 0
 conformance/std/one_thread_spin_scope.stv 0
 conformance/std/path_ops.stv 0
 conformance/std/slice_sort.stv 0
+conformance/std/slice_u8_search.stv 0
 conformance/std/soa_permute_dup.stv 0
 conformance/std/soa_swap_remove_bounds.stv 0
+conformance/std/string_ergo.stv 0
 conformance/std/thread_non_guard_fault.stv 0
 conformance/std/time_monotonic.stv 0
+conformance/std/vec_ergo.stv 0
 conformance/std/vec_permute_len.stv 0
 conformance/std/vec_permute_range.stv 0
 conformance/std/vec_soa_reorder.stv 0
 conformance/std/vec_swap_bounds.stv 0
+conformance/syntax/let_else_and_uninit_parse.stv 1
 conformance/syntax/lex_as_space.stv 1
 conformance/syntax/lex_ascii_ident.stv 1
 conformance/syntax/lex_bad_char.stv 1
@@ -985,7 +1011,7 @@ conformance/syntax/refine_e0014.stv 1
 conformance/syntax/reserved_async.stv 1
 conformance/syntax/reserved_words.stv 1
 conformance/syntax/rustism_E0019.stv 1
-conformance/syntax/rustism_E0020.stv 1
+conformance/syntax/rustism_E0020.stv 0
 conformance/syntax/rustism_E0021.stv 1
 conformance/syntax/rustism_E0022.stv 1
 conformance/syntax/rustism_E0023.stv 1
@@ -1035,6 +1061,7 @@ conformance/types/doubling_type_values.stv 1
 conformance/types/drop.stv 1
 conformance/types/drop_glue_graph_limit.stv 1
 conformance/types/drop_rejected_impl_kinds.stv 1
+conformance/types/embed_bytes_neg.stv 1
 conformance/types/ffi_export_value.stv 1
 conformance/types/ffi_form_neg.stv 1
 conformance/types/ffi_form_ok.stv 0
@@ -1080,6 +1107,7 @@ conformance/types/instantiation_depth.stv 1
 conformance/types/instantiation_doubling.stv 1
 conformance/types/intrinsic_user.stv 1
 conformance/types/intrinsic_user_dl.stv 1
+conformance/types/let_else_neg.stv 1
 conformance/types/lit_errors.stv 1
 conformance/types/lit_escapes.stv 1
 conformance/types/lit_left_operand.stv 1
@@ -1178,7 +1206,9 @@ conformance/types/neg_nonplain_identity_casts.stv 1
 conformance/types/neg_pattern_lits_ranges_consts.stv 1
 conformance/types/neg_pattern_method_step.stv 1
 conformance/types/neg_polyrec_walks.stv 1
+conformance/types/neg_scalar_float_methods.stv 1
 conformance/types/neg_slice_align_and_const_arg_literals.stv 1
+conformance/types/neg_str_pat_exhaustive_dup.stv 1
 conformance/types/neg_type_alias_ctors.stv 1
 conformance/types/neg_type_height_signatures.stv 1
 conformance/types/neg_unsafe_calls_e0803.stv 1
@@ -1224,6 +1254,7 @@ conformance/types/thread_fn_values.stv 1
 conformance/types/trait_query_depth.stv 1
 conformance/types/type_depth_limit.stv 1
 conformance/types/type_height_built.stv 1
+conformance/types/uninit_let_neg.stv 1
 conformance/types/unsafe_ops.stv 1
 conformance/types/unsafe_trait_impl.stv 1
 conformance/types/value_size_overflow.stv 1

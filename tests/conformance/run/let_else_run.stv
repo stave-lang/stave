@@ -1,0 +1,101 @@
+//~ STDOUT let_else_run.stdout
+//~ EXIT 0
+import std.io;
+
+struct Loud {
+    pub id: u32,
+}
+
+impl Drop for Loud {
+    fn drop(&mut self) {
+        let id = self.id;
+        io.print(f"drop {id}\n");
+    }
+}
+
+enum Msg {
+    Pair(Loud, Loud),
+    One(Loud),
+    None,
+}
+
+fn take_pair(m: Msg) -> u32 {
+    let Msg.Pair(a, _) = m else {
+        io.print("pair else\n");
+        return 99;
+    };
+    io.print(f"pair ok {a.id}\n");
+    return a.id;
+}
+
+fn rvalue_else() -> u32 {
+    let Msg.None = Msg.One(Loud.{ id: 10 }) else {
+        io.print("rvalue else\n");
+        return 7;
+    };
+    return 0;
+}
+
+fn outer_preserved(keep: bool) -> u32 {
+    let m = if keep then Msg.One(Loud.{ id: 20 }) else Msg.None;
+    let Msg.None = m else {
+        io.print("outer else\n");
+        return 5;
+    };
+    io.print("outer none\n");
+    return 1;
+}
+
+fn nested_else(a: Option<u32>, b: Option<u32>) -> u32 {
+    let Option.Some(x) = a else {
+        let Option.Some(y) = b else {
+            io.print("nested both none\n");
+            return 0;
+        };
+        io.print(f"nested b {y}\n");
+        return y;
+    };
+    return x;
+}
+
+fn loop_ctrl(xs: &[Option<u32>]) -> u32 {
+    let mut sum: u32 = 0;
+    let mut i: usize = 0;
+    loop {
+        if i >= xs.len() { break; }
+        let cur = xs[i];
+        i = i + 1;
+        let Option.Some(v) = cur else {
+            if i == 2 { continue; }
+            break;
+        };
+        sum = sum + v;
+    }
+    return sum;
+}
+
+fn diverge_forever() -> never {
+    loop {
+    }
+}
+
+fn call_never(o: Option<u32>) -> u32 {
+    let Option.Some(v) = o else {
+        diverge_forever();
+    };
+    return v;
+}
+
+fn main() -> i32 {
+    let r1 = take_pair(Msg.Pair(Loud.{ id: 1 }, Loud.{ id: 2 }));
+    let r2 = take_pair(Msg.One(Loud.{ id: 3 }));
+    let r3 = rvalue_else();
+    let r4 = outer_preserved(true);
+    let r5 = outer_preserved(false);
+    let r6 = nested_else(Option.None, Option.Some(4u32)) + nested_else(Option.None, Option.None);
+    let arr = [Option.Some(10u32), Option.None, Option.Some(20u32), Option.None, Option.Some(99u32)];
+    let r7 = loop_ctrl(&arr);
+    let r8 = call_never(Option.Some(6u32));
+    io.print(f"res {r1} {r2} {r3} {r4} {r5} {r6} {r7} {r8}\n");
+    return 0;
+}

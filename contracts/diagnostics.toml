@@ -258,12 +258,8 @@ fix = { description = "write `match e {{ P => {{ .. }} _ => {{ }} }}` (`while le
 
 [[diag]]
 code = "E0020"
-severity = "error"
-area = "lex-parse"
-rule = "`let P = e else { .. };` (Rust `let … else`): write a `match`"
-message = "`let … else` is not Stave: use `match`"
-labels = [{ at = "primary", text = "`else` after a `let` initializer" }]
-fix = { description = "write `let x = match e {{ P(x) => x, _ => {{ .. }} }};` as a `match` statement whose other arm leaves the function" }
+rule = "retired: `let P = e else { .. };` is valid syntax"
+retired = true
 
 [[diag]]
 code = "E0021"
@@ -702,7 +698,7 @@ fix = { description = "index a `[T]` the value gives: `s.as_bytes()[i]` for a `S
 code = "E0207"
 severity = "error"
 area = "types"
-rule = "non-unit function can reach its end without `return` (a `()` function falling off its end is an implicit `return;`); a `-> never` function that can return (case `never`: a reachable `return` or end of body)"
+rule = "non-unit function can reach its end without `return` (a `()` function falling off its end is an implicit `return;`); a `-> never` function that can return (case `never`: a reachable `return` or end of body); case `let-else`: the `else` block of `let P = e else { .. };` can reach its end without diverging"
 holes = { name = "name", type = "type" }
 message = "function `{name}` can reach its end without returning `{type}`"
 labels = [{ at = "primary", text = "end of the body reached without `return`" }]
@@ -712,6 +708,11 @@ fix = { description = "add `return <value>;` of type `{type}` on every path that
 message = "function `{name}` returns `never` but can return"
 labels = [{ at = "primary", text = "this `return`, or the end of the body, is reachable" }]
 fix = { description = "end every path of `{name}` with a call of a `-> never` fn or a `loop` without `break`, and remove its `return`s" }
+
+[diag.cases.let-else]
+message = "`else` block of `let ... else` must diverge"
+labels = [{ at = "primary", text = "this `else` block can reach its end without diverging" }]
+fix = { description = "end every path of the `else` block with `return`, `break`, `continue`, a `loop` without `break`, or a call returning `never`" }
 
 [[diag]]
 code = "E0208"
@@ -982,6 +983,20 @@ labels = [{ at = "primary", text = "the loop calls `next` with this source alone
 fix = { description = "give the type `fn next(&mut self) -> Option<T>` (no other params, no generic params of its own), or call this `next` in a `loop` with its args" }
 
 [[diag]]
+code = "E0220"
+severity = "error"
+area = "types"
+rule = "uninitialized `let` declaration without a type annotation, or (case `pattern`) with a pattern other than a single identifier (`let [mut] x: T;`)"
+message = "`let` declaration without an initializer requires a type annotation"
+labels = [{ at = "primary", text = "missing `: <Type>` or `= <Expr>`" }]
+fix = { description = "give a type annotation (`let x: T;`) or an initializer (`let x = ..;`)" }
+
+[diag.cases.pattern]
+message = "uninitialized `let` requires a single identifier binding"
+labels = [{ at = "primary", text = "pattern cannot be declared without an initializer" }]
+fix = { description = "bind a plain identifier (`let x: T;` or `let mut x: T;`), or give an initializer (`let .. = ..;`)" }
+
+[[diag]]
 code = "E0300"
 severity = "error"
 area = "patterns"
@@ -1010,7 +1025,7 @@ fix = { description = "split the pattern: take the value apart in steps, matchin
 code = "E0301"
 severity = "error"
 area = "patterns"
-rule = "unreachable match arm. Case `alternative`: an alternative of an or-pattern (`A | B =>`) that never matches (covered by earlier arms or by earlier alternatives of its arm)"
+rule = "unreachable match arm. Case `alternative`: an alternative of an or-pattern (`A | B =>`) that never matches (covered by earlier arms or by earlier alternatives of its arm). Case `let-else`: the `else` block of `let P = e else { .. };` is unreachable because pattern `P` is irrefutable"
 message = "unreachable match arm"
 labels = [{ at = "primary", text = "this arm never matches" }, { at = "covering", text = "earlier arm that already covers it" }]
 fix = { description = "remove this arm, or move it before the arm that covers it" }
@@ -1019,6 +1034,11 @@ fix = { description = "remove this arm, or move it before the arm that covers it
 message = "unreachable alternative of a match arm"
 labels = [{ at = "primary", text = "this alternative never matches" }, { at = "covering", text = "earlier pattern that already covers it" }]
 fix = { description = "remove this alternative" }
+
+[diag.cases.let-else]
+message = "unreachable `else` block in `let ... else`: pattern is irrefutable"
+labels = [{ at = "primary", text = "this `else` block never runs" }, { at = "covering", text = "pattern covers every value" }]
+fix = { description = "remove the `else` block and write a plain `let` binding" }
 
 [[diag]]
 code = "E0302"
@@ -1059,11 +1079,11 @@ fix = { description = "remove the `forget` call and let the view go out of scope
 code = "E0413"
 severity = "error"
 area = "kinds"
-rule = "view or reference in a `const`, `static`, or `static mut` (except `&str` initialized by a string literal or another such const: static strings); case `drop`: a `const` whose type has drop glue (a `Drop` impl anywhere inside, not behind a pointer): a const is a new copy of its value at each use, so a destructor would run at each use; one value with a destructor is a `static`"
+rule = "view or reference in a `const` or `static` (except static `&str`, embedded `&[u8]`, and aggregates whose only reference/view leaves are those static-data slices), or in a `static mut`; case `drop`: a `const` whose type has drop glue (a `Drop` impl anywhere inside, not behind a pointer): a const is a new copy of its value at each use, so a destructor would run at each use; one value with a destructor is a `static`"
 holes = { name = "name", type = "type" }
 message = "const `{name}` has reference or view type `{type}`"
 labels = [{ at = "primary", text = "borrowed type in a const" }]
-fix = { description = "give `{name}` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only `&str` from a string literal or another such const may be borrowed)" }
+fix = { description = "give `{name}` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)" }
 
 [diag.cases.drop]
 message = "const `{name}` has type `{type}`, which has drop glue"
@@ -1073,7 +1093,7 @@ fix = { description = "make `{name}` a `static` (one value, never dropped), or a
 [diag.cases.static]
 message = "static `{name}` has reference or view type `{type}`"
 labels = [{ at = "primary", text = "borrowed type in a static" }]
-fix = { description = "give `{name}` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)" }
+fix = { description = "give `{name}` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)" }
 
 [[diag]]
 code = "E0414"
@@ -1285,7 +1305,7 @@ fix = { description = "bind the iterator to a local before the loop and iterate 
 code = "E0502"
 severity = "error"
 area = "borrow"
-rule = "use after move; case `operand`: by a later operand of the expression whose by-value operand moved the place (operands are evaluated left to right, the receiver first)"
+rule = "use after move; case `operand`: by a later operand of the expression whose by-value operand moved the place (operands are evaluated left to right, the receiver first); case `uninit`: use, borrow, capture, or partial write of a binding declared without an initializer before it is definitely initialized"
 holes = { place = "place", moved = "place" }
 message = "use of moved value `{place}`"
 labels = [{ at = "primary", text = "used here after the move" }, { at = "move", text = "`{place}` moved here" }]
@@ -1295,6 +1315,11 @@ fix = { description = "use `{place}` before it is moved, or pass a reference (`&
 message = "`{place}` is used after an earlier operand of the same expression moved `{moved}`"
 labels = [{ at = "primary", text = "used here, after the move" }, { at = "move", text = "`{moved}` moved here: operands are evaluated left to right" }]
 fix = { description = "compute the operand that uses `{place}` into a `let` before the expression and pass that local: operands are evaluated left to right, so `{moved}` is gone when it runs" }
+
+[diag.cases.uninit]
+message = "use of possibly-uninitialized variable `{place}`"
+labels = [{ at = "primary", text = "used here while possibly uninitialized" }, { at = "binding", text = "declared here without an initializer" }]
+fix = { description = "initialize `{place}` on every path before this point, or declare `let` with an initializer" }
 
 [[diag]]
 code = "E0503"
@@ -2311,6 +2336,27 @@ choices = { reason = ["not found", "permission denied", "is a directory", "read 
 message = "this source file cannot be read: {reason}"
 labels = [{ at = "primary", text = "unreadable file" }]
 fix = { description = "make the file readable (check that it exists and its permissions), or remove it from `src/`" }
+
+[[diag]]
+code = "E1004"
+severity = "error"
+area = "driver"
+rule = "an `embed_bytes(\"..\")` call cannot embed the file: missing or unreadable file, directory, invalid, symlinked, or escaping path (empty, leading `/`, `\\`, NUL, or `..` past the package root), file over 67,108,864 bytes, or non-literal argument"
+holes = { reason = "text-literal", path = "source", bytes = "int" }
+choices = { reason = ["not found", "permission denied", "is a directory", "read error", "empty path", "absolute path", "contains a backslash", "contains a NUL byte", "escapes package root"] }
+message = "cannot embed `{path}`: {reason}"
+labels = [{ at = "primary", text = "cannot embed this file" }]
+fix = { description = "pass a relative path within the package root (`..` cannot leave it) to an existing readable file" }
+
+[diag.cases.too-large]
+message = "embedded file `{path}` is {bytes} bytes, more than 67,108,864"
+labels = [{ at = "primary", text = "file exceeds 64 MiB limit" }]
+fix = { description = "read `{path}` at run time (`std.io.read_file`), or shrink it to at most 67,108,864 bytes" }
+
+[diag.cases.not-literal]
+message = "`embed_bytes` expects a plain string literal path, found `{path}`"
+labels = [{ at = "primary", text = "not a string literal" }]
+fix = { description = "write a plain string literal path relative to this file, such as `embed_bytes(\"data.bin\")`" }
 
 [[diag]]
 code = "E1101"

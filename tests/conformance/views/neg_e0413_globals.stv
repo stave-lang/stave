@@ -1,14 +1,17 @@
 //~ CHECK-ONLY
-// E0413: a `const` or `static` never has a reference or view type, except `&str`
-// from a string literal or another such const (static strings).
+// E0413: a `const` or `static` only allows static `&str`, embedded `&[u8]`, and aggregates
+// built from them; non-static borrows and `&mut` or `&T` fields are errors.
 view struct Lexer { src: &str, pos: usize }
+view struct PtrBox { src: &str, ptr: &u32 }
 
 const NAME: &str = "stave";
 const ALIAS: &str = NAME;
 
 const REF: &u32 = &1u32; //~ ERROR E0413
 const BYTES: &[u8] = &[1u8, 2u8]; //~ ERROR E0413
-const LEX: Lexer = Lexer.{ src: "x", pos: 0 }; //~ ERROR E0413
-const PAIR: (u32, &str) = (1, "x"); //~ ERROR E0413
+const LEX: Lexer = Lexer.{ src: "x", pos: 0 };
+const PAIR: (u32, &str) = (1, "x");
+const PTR_BOX: PtrBox = PtrBox.{ src: "x", ptr: &1u32 }; //~ ERROR E0413
+const BAD_SLICE_ARR: [&[u8]; 1] = [&[1u8, 2u8]]; //~ ERROR E0413
 static LAST: Option<&u8> = Option.None; //~ ERROR E0413
 static WORD: &str = "w"; // a static string: allowed

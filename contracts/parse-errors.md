@@ -30,7 +30,7 @@ are not keywords). "The open node" is the innermost named rule being parsed at t
 | # | Code | Condition | Primary span |
 |---|---|---|---|
 | 5 | E0019 | la is `let` and prev is `if` or `while` | prev |
-| 6 | E0020 | la is `else`, top is a `;` terminal pushed by rule `Stmt`, and the open node (that `Stmt`) starts with `let` | la |
+| 6 | E0020 | *(retired — `let P = e else { .. };` is valid syntax)* | — |
 | 7 | E0021 | la is `}` and top is a nonterminal whose origin rule is `ExprStmt` (its `(AssignOp Expr)?` helper: the statement has no `AssignOp` and no `;`) | the open node's (the statement's) first token |
 | 8 | E0022 | la is Ident `where` and la lies before the item's first depth-0 `{` (the item header) | la |
 | 9 | E0023 | (a) prev is `::` and la is not `<`; or (b) la is `::` and the token after la is not `<` | the `::` |

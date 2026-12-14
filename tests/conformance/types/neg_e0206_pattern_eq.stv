@@ -1,21 +1,21 @@
 //~ CHECK-ONLY
-// A literal pattern tests `==`, so its type must have `==`: `&str` and `str` have none
-// (E0206 case `pattern`, as `s == "a"` is E0206). Int, char, bool, and float literals, and int
-// and char ranges, stay patterns; a float range has no `..` (E0206).
+// String literal patterns match `&str` values (single literals, or-patterns, and nested places),
+// while `&str` ranges and unsized `str` (`*s`) are rejected (E0206 case `pattern-str`, alongside
+// `&str` const patterns). Int, char, bool, and float literals, and int and char ranges, stay
+// patterns; a float range has no `..` (E0206).
 fn stmt_arm(s: &str) -> u32 {
     match s {
-        "a" => { return 1; } //~ ERROR E0206
+        "a" => { return 1; }
         _ => { return 2; }
     }
 }
 
 fn value_arm(s: &str) -> u32 {
-    return match s { "a" => 1u32, _ => 2u32 }; //~ ERROR E0206
+    return match s { "a" => 1u32, _ => 2u32 };
 }
 
 fn or_arm(s: &str) -> u32 {
-    return match s { "a" | "b" => 1u32, _ => 2u32 }; //~ ERROR E0206
-    //~^ ERROR E0206
+    return match s { "a" | "b" => 1u32, _ => 2u32 };
 }
 
 fn range_arm(s: &str) -> u32 {
@@ -23,7 +23,7 @@ fn range_arm(s: &str) -> u32 {
 }
 
 fn nested(t: (&str, u32)) -> u32 {
-    return match t { ("a", n) => n, _ => 2u32 }; //~ ERROR E0206
+    return match t { ("a", n) => n, _ => 2u32 };
 }
 
 fn unsized_str(s: &str) -> u32 {

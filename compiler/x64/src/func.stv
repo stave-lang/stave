@@ -209,7 +209,7 @@ fn reg_classes(g: &cg.Cg, cls: &[Option<abi.VCls>]) -> (vec.Vec<u8>, vec.Vec<boo
             let iu = row as% u32;
             let op = g.op(iu);
             let res = g.ins_res(iu);
-            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR || (op == tk.IR_T_VEC_DOT_FMA && !g.fx.fma) {
+            if op == tk.IR_T_KW_CALL || op == tk.IR_T_CALL_DOT_IND || op == tk.IR_T_INTR || ((op == tk.IR_T_VEC_DOT_FMA || op == tk.IR_T_KW_FMA) && !g.fx.fma) {
                 if idx < clobbers.len() { clobbers.as_mut_slice()[idx] = true; }
             } else if op == tk.IR_T_KW_SLOT {
                 if res != cg.NONE && (res as usize) < nv { frame_addr.as_mut_slice()[res as usize] = true; }
@@ -337,6 +337,7 @@ fn use_counts(m: &model.Module, fi: usize) -> vec.Vec<u8> {
 
 fn is_hint_op(op: u16) -> bool {
     if op == tk.IR_T_KW_ADD || op == tk.IR_T_KW_SUB || op == tk.IR_T_KW_MUL || op == tk.IR_T_KW_NEG { return true; }
+    if op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC || op == tk.IR_T_KW_FMA { return true; }
     if op == tk.IR_T_ADD_DOT_WRAP || op == tk.IR_T_SUB_DOT_WRAP || op == tk.IR_T_MUL_DOT_WRAP { return true; }
     if op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
     if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP { return true; }

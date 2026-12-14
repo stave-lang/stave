@@ -476,6 +476,7 @@ fn rebuild_type_ok(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses, m_i
     let raw_upgrade = dst.is_mut && !src.is_mut;
     if raw_upgrade && !(src.raw && dst.raw) { return false; }
     if src.is_str && dst.is_str { return true; }
+    if src.is_str && !dst.is_mut && !dst.has_al && vtypes.is_key(m, dst.elem, types.TK_INT, 0, types.W_8) { return true; }
     if src.is_str || dst.is_str { return false; }
     if src.elem != dst.elem { return false; }
     if raw_upgrade {
@@ -673,6 +674,10 @@ fn never_writes(op: u16) -> bool {
         || op == ops.IR_T_KW_SUB || op == ops.IR_T_SUB_DOT_SAT || op == ops.IR_T_SUB_DOT_WRAP
         || op == ops.IR_T_KW_MUL || op == ops.IR_T_MUL_DOT_SAT || op == ops.IR_T_MUL_DOT_WRAP || op == ops.IR_T_MUL_DOT_WIDE
         || op == ops.IR_T_KW_DIV || op == ops.IR_T_KW_REM || op == ops.IR_T_KW_NEG
+        || op == ops.IR_T_KW_ABS || op == ops.IR_T_KW_SQRT || op == ops.IR_T_KW_FLOOR
+        || op == ops.IR_T_KW_CEIL || op == ops.IR_T_KW_ROUND || op == ops.IR_T_KW_TRUNC
+        || op == ops.IR_T_KW_COPYSIGN || op == ops.IR_T_KW_MIN || op == ops.IR_T_KW_MAX
+        || op == ops.IR_T_KW_MIN_NUM || op == ops.IR_T_KW_MAX_NUM || op == ops.IR_T_KW_FMA
         || op == ops.IR_T_KW_AND || op == ops.IR_T_KW_OR || op == ops.IR_T_KW_XOR || op == ops.IR_T_KW_NOT
         || op == ops.IR_T_KW_SHL || op == ops.IR_T_SHL_DOT_WRAP || op == ops.IR_T_KW_SHR
         || op == ops.IR_T_KW_EQ || op == ops.IR_T_KW_NE || op == ops.IR_T_KW_LT || op == ops.IR_T_KW_LE

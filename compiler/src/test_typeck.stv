@@ -328,3 +328,30 @@ test fn diag_display_handles_sentinel_types() {
         debug.assert(text.eq_str(out.as_slice(), "_"), "sentinel type displays as _");
     }
 }
+
+test fn str_literal_pattern_exhaustiveness_and_duplicates() {
+    let (d_ok, _) = check_diags("import std.core;\nfn ok(s: &str, mut ms: &str, f: bool) -> i32 {\n    let a = match &s {\n        \"\" => 0,\n        \"BPC\" if f => 1,\n        \"RGB\" | \"DeviceRGB\" => 2,\n        _ => 3,\n    };\n    let b = match &mut ms {\n        \"\\n\" => 1,\n        _ => 0,\n    };\n    return a + b;\n}\nfn main() {}\n");
+    debug.assert(d_ok.len() == 0, "exhaustive string literal patterns on &str, &&str, &mut &str compile cleanly");
+
+    let (d_miss, _) = check_diags("fn miss(s: &str) -> i32 {\n    return match s {\n        \"RGB\" => 1,\n    };\n}\nfn main() {}\n");
+    debug.assert(d_miss.len() == 1 && test_ffi_check.count(&d_miss, 300) == 1, "missing wildcard on &str match reports E0300");
+
+    let (d_dup, _) = check_diags("fn dup(s: &str) -> i32 {\n    return match s {\n        \"\\n\" => 1,\n        \"\\x0a\" => 2,\n        \"A\" => 3,\n        \"\\x41\" => 4,\n        _ => 5,\n    };\n}\nfn main() {}\n");
+    debug.assert(d_dup.len() == 2 && test_ffi_check.count(&d_dup, 301) == 2, "equivalent escaped string literals trigger E0301");
+
+    let (d_ty, _) = check_diags("fn bad(u: &u32, s: &str) -> i32 {\n    let a = match u {\n        \"a\" => 1,\n        _ => 2,\n    };\n    let b = match s {\n        \"a\"..\"c\" => 1,\n        _ => 2,\n    };\n    return a + b;\n}\nfn main() {}\n");
+    debug.assert(test_ffi_check.count(&d_ty, 201) >= 1 && test_ffi_check.count(&d_ty, 206) == 1, "mismatched &u32 pattern reports E0201 and string range reports E0206");
+}
+
+test fn let_else_and_uninit_decl_typeck() {
+    let ok_src = "fn div_forever() -> never { loop {} }\nfn ok(o: Option<u32>, c: bool) -> u32 {\n    let x: u32;\n    let mut y: u32;\n    if c { x = 1; y = 2; } else { x = 3; y = 4; }\n    let Option.Some(v): Option<u32> = o else {\n        if c { return x + y; }\n        div_forever();\n    };\n    return v;\n}\nfn main() -> i32 { return 0; }\n";
+    let (dok, _) = check_diags(ok_src);
+    debug.assert(dok.len() == 0, "valid let-else and typed uninit let pass typeck cleanly");
+
+    let bad_src = "struct Pair { pub a: u32, pub b: u32 }\nfn bad(o: Option<u32>, p: Pair, n: u32) -> u32 {\n    let u;\n    let _: u32;\n    let (pa, pb): (u32, u32);\n    let x = n else { return 0; };\n    let Pair.{ a, b } = p else { return 0; };\n    let Option.Some(y) = o else {};\n    let Option.Some(z) = o else { return z; };\n    return x + a + b + y + z;\n}\nfn main() -> i32 { return 0; }\n";
+    let (obad, _, _, dbad) = check_tc_full(bad_src);
+    debug.assert(test_ffi_check.count(&dbad, 220) == 3, "E0220 for untyped and non-ident uninit let");
+    debug.assert(test_ffi_check.count(&dbad, 301) == 2, "E0301 for irrefutable patterns in let-else");
+    debug.assert(test_ffi_check.count(&dbad, 207) == 1, "E0207 for non-diverging let-else block");
+    debug.assert(obad.rows.code.len() == 1 && obad.rows.code.as_slice()[0] == 101, "E0101 for binding used in else block");
+}

@@ -462,13 +462,17 @@ impl Cx {
             if off != NONE { self.findings.set_last_byte_span(off, len); }
             self.f_blk.push(blk);
         }
-        if !mir_check_sub.acc_ends(kind) && (st.moved.as_slice()[loc as usize] || mir_check_sub.index_of(self.moved_now.as_slice(), loc) != NONE) && !(kind == ACC_WRITE && pn == 0) {
-            let site = mir_check_sub.move_site(m, fl, self.b, self.pend_l.as_slice(), self.pend_s.as_slice(), blk, stm_i, loc, self.op_off.as_slice());
-            if site != NONE {
-                if verdict == VER_OK { verdict = VER_E0502; }
-                self.findings.push_moved(sa, sb, node, loc, plo, pn, ty, site);
-                if off != NONE { self.findings.set_last_byte_span(off, len); }
-                self.f_blk.push(blk);
+        if !mir_check_sub.acc_ends(kind) && !(kind == ACC_WRITE && pn == 0) {
+            let is_mv = st.moved.as_slice()[loc as usize] || mir_check_sub.index_of(self.moved_now.as_slice(), loc) != NONE;
+            let is_un = (loc as usize) < st.uninit.len() && st.uninit.as_slice()[loc as usize];
+            if is_mv || is_un {
+                let site = if is_mv then mir_check_sub.move_site(m, fl, self.b, self.pend_l.as_slice(), self.pend_s.as_slice(), blk, stm_i, loc, self.op_off.as_slice()) else NONE;
+                if site != NONE || is_un {
+                    if verdict == VER_OK { verdict = VER_E0502; }
+                    self.findings.push_moved(sa, sb, node, loc, plo, pn, ty, site);
+                    if off != NONE { self.findings.set_last_byte_span(off, len); }
+                    self.f_blk.push(blk);
+                }
             }
         }
         if self.want_dump && node != NONE {
@@ -520,6 +524,14 @@ impl Cx {
                     }
                 }
             }
+            let mut init_assign_ok = false;
+            if m.stm.flags.as_slice()[s_abs] & mir.SF_INIT == 0 {
+                let dloc = m.stm.local.as_slice()[s_abs];
+                let dpn = m.stm.pn.as_slice()[s_abs];
+                if dpn == 0 && (dloc as usize) < st.ever.len() && (m.l_flags.as_slice()[self.l0 + dloc as usize] & mir.LF_UNINIT != 0) && !st.ever.as_slice()[dloc as usize] {
+                    init_assign_ok = true;
+                }
+            }
             let mut stores = mir_check_sub.Findings.new();
             mir_check_sub.collect_stores(m, ek, fl, st, self.b, s_abs, &mut stores);
             self.step_stmt(m, ek, fl, st, s_abs, idx, d_lo, d_hi, dies_sl, born_loc);
@@ -543,7 +555,7 @@ impl Cx {
                 }
                 self.access_in(m, ek, fl, st, blk, stm_i, ACC_WRITE, dloc, dplo, dpn, dty, ssa, ssb, NONE, 0, snd, NONE, NONE, false);
                 let why = mir_ext.mutability(m, self.b, dloc, dplo, dpn);
-                if why != mir_ext.FIX_OK {
+                if why != mir_ext.FIX_OK && !(why == mir_ext.FIX_BINDING && init_assign_ok) {
                     self.findings.push_immutable(ssa, ssb, snd, dloc, dplo, dpn, dty, dloc, why, false);
                     self.f_blk.push(blk);
                 }

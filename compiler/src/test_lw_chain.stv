@@ -38,6 +38,7 @@ import ir.print;
 import ir.types;
 import prims.ragged;
 import std.debug;
+import std.io;
 import std.mem;
 import std.vec;
 
@@ -1870,4 +1871,58 @@ test fn alias_assoc_fn_value_and_method_recv() {
     lo.pop_values(lo.values());
     let out_v = finish_ir(&mut lo, mv, empty.as_slice(), ft);
     debug.assert(test_kit.has(out_v.as_slice(), "ret @"), "Alias.triple lowers to fn item reference");
+}
+
+fn cleanup_embed_lw_chain_tmp() {
+    let _ = io.remove_file("/tmp/stave-test-embed-lw-chain/raw.bin");
+    let _ = io.remove_file("/tmp/stave-test-embed-lw-chain/empty.bin");
+    let _ = io.remove_dir("/tmp/stave-test-embed-lw-chain");
+}
+
+test fn embed_bytes_direct_and_const_lowering() {
+    cleanup_embed_lw_chain_tmp();
+    debug.assert(io.create_dir_all("/tmp/stave-test-embed-lw-chain").is_ok(), "create embed lw_chain tmp dir");
+    debug.assert(io.write_file("/tmp/stave-test-embed-lw-chain/raw.bin", &[0u8, 1u8, 0xfeu8, 0xffu8]).is_ok(), "write raw.bin");
+    let zero = vec.Vec::<u8>.new();
+    debug.assert(io.write_file("/tmp/stave-test-embed-lw-chain/empty.bin", zero.as_slice()).is_ok(), "write empty.bin");
+
+    let src = "const C: &[u8] = embed_bytes(\"raw.bin\");\nfn direct() -> &[u8] {\n    return embed_bytes(\"raw.bin\");\n}\nfn const_use() -> &[u8] {\n    return C;\n}\nfn empty_use() -> &[u8] {\n    return embed_bytes(\"empty.bin\");\n}\nfn main() {}\n";
+    let mut k = test_kit.kit();
+    let mp = k.package_at("main", mem.str_bytes("/tmp/stave-test-embed-lw-chain"), false, true, false);
+    k.file(mp, "main", src);
+    let (c, mut lo) = build_out(k.run());
+
+    let u8t = lo.t_int(false, types.W_8);
+    let sl = lo.tab.key(types.TK_SLICE, u8t, 0);
+    let ret_ty = lo.t_ref(false, sl);
+    let empty = vec.Vec::<u32>.new();
+    let fns = ["direct", "const_use", "empty_use"];
+    for i in 0..fns.len() {
+        start_fn(&c, &mut lo, fns[i]);
+        seed_locals(&c, &mut lo);
+        let posts = find_nodes(&c, &lo, node_kinds.KIND_POSTFIX);
+        let mut n: u32 = 0;
+        if posts.len() >= 1 {
+            n = posts.as_slice()[posts.len() - 1];
+        } else {
+            let prims = find_nodes(&c, &lo, node_kinds.KIND_PRIMARY);
+            debug.assert(prims.len() >= 1, "primary expr found");
+            n = prims.as_slice()[prims.len() - 1];
+        }
+        let x = mk_in(&c);
+        let mut m = model.Module.new();
+        lo.fresh_fs(empty.as_slice(), ret_ty);
+        lo.b_new(empty.as_slice());
+        lo.enter_expr(&x, n, ret_ty);
+        lo.run(&x, &mut m);
+        debug.assert(lo.going() && lo.values() == 1, "embed_bytes chain lowers without error");
+        let rv = lo.operand_of(&x, 0);
+        lo.ret(rv);
+        lo.pop_values(lo.values());
+        let out = finish_ir(&mut lo, m, empty.as_slice(), ret_ty);
+        debug.assert(test_kit.has(out.as_slice(), "slice.ptr ") && test_kit.has(out.as_slice(), "slice.len ") && test_kit.has(out.as_slice(), "slice.make "), "embed_bytes lowers via slice.ptr/len/make");
+    }
+    // Three jobs lower direct embed_bytes, const C (sharing raw.bin bytes), and empty.bin.
+    debug.assert(lo.jobs.st_lo.len() == 3 && lo.jobs.str_of(0).eq(lo.jobs.str_of(1)), "direct and const C emit identical raw.bin bytes and empty.bin emits separate entry");
+    cleanup_embed_lw_chain_tmp();
 }

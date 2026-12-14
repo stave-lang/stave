@@ -560,7 +560,7 @@ fn turbofish(w: &mut Walk, sg: &sigs.Sigs, tc: &Option<tc_rows.Typeck>, ds: &dec
         }
         if nt == tree.tok.as_slice()[head] {
             let s = nm.tok_str.as_slice()[nt as usize];
-            if uses.unresolved(it, hkey) || !ds.builtin_fn(s, false) || text.eq_str(nm.tab.text(s as usize), "fence_stream") { continue; }
+            if uses.unresolved(it, hkey) || !ds.builtin_fn(s, false) || text.eq_str(nm.tab.text(s as usize), "fence_stream") || text.eq_str(nm.tab.text(s as usize), "embed_bytes") { continue; }
             w.typed_args(tree, sg, base, ga, 0, 0, A_TYPES, where_, fd);
             continue;
         }

@@ -8,6 +8,7 @@ import lw_chain_st;
 import modules;
 import tc_facts;
 import ir.generated.ir_text_terminals as irt;
+import ir.model;
 import ir.types;
 import std.mem;
 import std.vec;
@@ -22,6 +23,24 @@ const BL_STORE_STREAM: u8 = lw_chain_st.BL_STORE_STREAM;
 const BL_SELECT: u8 = lw_chain_st.BL_SELECT;
 const BL_PREFETCH: u8 = lw_chain_st.BL_PREFETCH;
 const BL_SOA: u8 = lw_chain_st.BL_SOA;
+const BL_FLOAT_OP: u8 = lw_chain_st.BL_FLOAT_OP;
+const BL_FLOAT_CLAMP: u8 = lw_chain_st.BL_FLOAT_CLAMP;
+
+fn scalar_float_ir_op(name: &[u8]) -> (u16, u8) {
+    if name.eq(mem.str_bytes("abs")) { return (irt.IR_T_KW_ABS, 0); }
+    if name.eq(mem.str_bytes("sqrt")) { return (irt.IR_T_KW_SQRT, 0); }
+    if name.eq(mem.str_bytes("floor")) { return (irt.IR_T_KW_FLOOR, 0); }
+    if name.eq(mem.str_bytes("ceil")) { return (irt.IR_T_KW_CEIL, 0); }
+    if name.eq(mem.str_bytes("round")) { return (irt.IR_T_KW_ROUND, 0); }
+    if name.eq(mem.str_bytes("trunc")) { return (irt.IR_T_KW_TRUNC, 0); }
+    if name.eq(mem.str_bytes("copysign")) { return (irt.IR_T_KW_COPYSIGN, 1); }
+    if name.eq(mem.str_bytes("min")) { return (irt.IR_T_KW_MIN, 1); }
+    if name.eq(mem.str_bytes("max")) { return (irt.IR_T_KW_MAX, 1); }
+    if name.eq(mem.str_bytes("min_num")) { return (irt.IR_T_KW_MIN_NUM, 1); }
+    if name.eq(mem.str_bytes("max_num")) { return (irt.IR_T_KW_MAX_NUM, 1); }
+    if name.eq(mem.str_bytes("fma")) { return (irt.IR_T_KW_FMA, 2); }
+    return (0xffffu16, 0);
+}
 
 fn prefetch_op(name: &[u8]) -> u16 {
     if name.eq(mem.str_bytes("prefetch_read_l1")) { return irt.IR_T_MEM_DOT_PREFETCH_READ_L1; }
@@ -125,10 +144,51 @@ impl lw.Lower {
             }
         } else if kind == BL_SOA {
             self.finish_soa_row(x, tok, ty, aux != 0, vs.as_slice());
+        } else if kind == BL_FLOAT_OP {
+            if op2 == irt.IR_T_KW_FMA {
+                if vs.len() < 2 {
+                    self.internal(tok, "fma");
+                    self.never_value();
+                } else {
+                    let r = self.opn(op2, ty, &[op0, vs.as_slice()[0], vs.as_slice()[1]]);
+                    self.value(r, ty);
+                }
+            } else if vs.len() < 1 {
+                self.internal(tok, "float op");
+                self.never_value();
+            } else {
+                let r = self.op2(op2, ty, op0, vs.as_slice()[0]);
+                self.value(r, ty);
+            }
+        } else if kind == BL_FLOAT_CLAMP {
+            self.finish_float_clamp(x, tok, ty, op0, vs.as_slice());
         }
         if !self.going() { return; }
         self.pop_builtin(bid);
         self.pop_frame();
+    }
+
+    fn finish_float_clamp(&mut self, x: &lw.In, tok: u32, ty: u32, v: u64, vs: &[u64]) {
+        if vs.len() < 2 {
+            self.internal(tok, "clamp");
+            self.never_value();
+            return;
+        }
+        let lo = vs[0];
+        let hi = vs[1];
+        let bt = self.t_bool();
+        let ok = self.op2(irt.IR_T_KW_LE, bt, lo, hi);
+        let ok_b = self.create_block();
+        let fail_b = self.create_block();
+        let empty = vec.Vec::<u64>.new();
+        self.cbr(ok, ok_b, empty.as_slice(), fail_b, empty.as_slice());
+        self.switch_to(fail_b);
+        let _ = self.trapping(x, tok, irt.IR_T_PANIC_DOT_ASSERT, NONE, empty.as_slice());
+        self.unreachable();
+        self.switch_to(ok_b);
+        let m = self.op2(irt.IR_T_KW_MAX, ty, v, lo);
+        let r = self.op2(irt.IR_T_KW_MIN, ty, m, hi);
+        self.value(r, ty);
     }
 
     pub fn finish_mul_hi(&mut self, x: &lw.In, tok: u32, t: u32, a: u64, aux: u32, vs: &[u64]) {
@@ -291,6 +351,30 @@ impl lw.Lower {
                 let empty = vec.Vec::<u64>.new();
                 let _ = self.inst(irt.IR_T_MEM_DOT_FENCE_STREAM, NONE, NONE, empty.as_slice());
                 self.unit_value();
+                return;
+            }
+            if name.eq(mem.str_bytes("embed_bytes")) {
+                if args_node == NONE {
+                    self.unsupported(lw.U_ERROR, "embed_bytes");
+                    return;
+                }
+                let ks = x.tree.kids.row(args_node as usize);
+                if ks.len() != 1 {
+                    self.unsupported(lw.U_ERROR, "embed_bytes");
+                    return;
+                }
+                let arg = self.base + ks[0] as usize;
+                let eid = consteval.embed_cached_id_at(&x.sg.cx, x.tree, x.t, x.set, x.cut, self.it, arg);
+                if eid == NONE {
+                    self.unsupported(lw.U_ERROR, "embed_bytes");
+                    return;
+                }
+                let s = self.string(x, x.sg.cx.emb.data.row(eid as usize));
+                let u8t = self.t_int(false, types.W_8);
+                let sl = self.tab.key(types.TK_SLICE, u8t, 0);
+                let dst = self.t_ref(false, sl);
+                let v = self.emit_u8_slice_of_str(s);
+                self.value(v, dst);
                 return;
             }
             let t = self.sub(x, x.fx.ty.as_slice()[ri]);
@@ -461,6 +545,7 @@ impl lw.Lower {
             self.value(r, pty);
             return;
         }
+        if self.tab.tag_of(pty) == types.TK_FLOAT && self.enter_scalar_float(x, e, pty, tok, name, args_node) { return; }
         if name.eq(mem.str_bytes("read")) {
             let (inner, _, _) = self.pointee(pty);
             if inner == NONE {
@@ -567,5 +652,70 @@ impl lw.Lower {
             return;
         }
         self.refuse(tok, "unsupported built-in method");
+    }
+
+    fn enter_scalar_float(&mut self, x: &lw.In, e: usize, pty: u32, tok: u32, name: &[u8], args_node: u32) -> bool {
+        if name.eq(mem.str_bytes("is_nan")) {
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return true;
+            }
+            let bt = self.t_bool();
+            let r = self.op2(irt.IR_T_KW_NE, bt, a, a);
+            self.value(r, bt);
+            return true;
+        }
+        if name.eq(mem.str_bytes("is_finite")) {
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return true;
+            }
+            let ax = self.op1(irt.IR_T_KW_ABS, pty, a);
+            let f = self.tab.a_of(pty);
+            let inf = self.konst_f(if f == 1 then model.C_F32 else model.C_F64, if f == 1 then 0x7f80_0000u64 else 0x7ff0_0000_0000_0000u64);
+            let bt = self.t_bool();
+            let r = self.op2(irt.IR_T_KW_LT, bt, ax, inf);
+            self.value(r, bt);
+            return true;
+        }
+        if name.eq(mem.str_bytes("clamp")) {
+            let a = self.read(x, e);
+            self.pop_value();
+            if a == lw.NO {
+                self.never_value();
+                return true;
+            }
+            self.sig.clear();
+            self.sig.push(pty);
+            self.sig.push(pty);
+            let bid = self.alloc_builtin(BL_FLOAT_CLAMP, tok, pty, a, 0, 0);
+            self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+            self.push_args(args_node);
+            return true;
+        }
+        let (ir_op, nargs) = scalar_float_ir_op(name);
+        if ir_op == 0xffffu16 { return false; }
+        let a = self.read(x, e);
+        self.pop_value();
+        if a == lw.NO {
+            self.never_value();
+            return true;
+        }
+        if nargs == 0 {
+            let r = self.op1(ir_op, pty, a);
+            self.value(r, pty);
+            return true;
+        }
+        self.sig.clear();
+        self.sig.push(pty);
+        if nargs == 2 { self.sig.push(pty); }
+        let bid = self.alloc_builtin(BL_FLOAT_OP, tok, pty, a, 0, ir_op);
+        self.frame3(lw_chain_st.OP_BUILTIN, NONE, bid as% u32, 0, 0);
+        self.push_args(args_node);
+        return true;
     }
 }

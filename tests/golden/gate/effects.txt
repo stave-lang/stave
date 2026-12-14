@@ -365,6 +365,18 @@ src/main.stv:13:4: error[E0105]: duplicate declaration of `s` in `main`
 src/main.stv:24:22: error[E0101]: cannot find `shapes` in this scope
   src/main.stv:24:22: not found
   fix: declare `shapes`, import the module that defines it, or correct the spelling
+=== conformance/resolve/lib_check_default exit 0
+src/lib.stv:3:8: lib.double: trap
+src/lib.stv:7:9: lib.double_works: trap
+=== conformance/resolve/lib_implicit_default exit 0
+src/lib.stv:3:8: lib.triple: trap
+src/lib.stv:7:9: lib.triple_works: trap
+=== conformance/resolve/lib_neg_default exit 1
+-- stderr --
+src/lib.stv:2:12: error[E0201]: mismatched types: expected `i32`, found `&str`
+  src/lib.stv:2:12: this is `&str`
+  src/lib.stv:1:17: `i32` required by this
+  fix: write a value of type `i32` here, or change what requires `i32`
 === conformance/resolve/manifest exit 1
 -- stderr --
 stave.toml:3:11: error[E1002]: `version` in `stave.toml` must be a string
@@ -549,6 +561,18 @@ src/main.stv:5:1: error[E0104]: more than one `allocator` declaration in this bi
   src/main.stv:5:1: another `allocator` declaration
   src/main.stv:3:1: first `allocator` declaration here
   fix: keep one `allocator` declaration in the binary and remove the others
+=== conformance/run/embed_bytes exit 0
+src/main.stv:6:4: main.str_eq: trap
+src/main.stv:36:4: main.table_name: trap
+src/main.stv:40:4: main.pair_label: none
+src/main.stv:44:4: main.font_at: trap
+src/main.stv:48:4: main.named_text: none
+src/main.stv:52:4: main.no_from: trap
+src/main.stv:57:4: main.pick_from: none
+src/main.stv:62:4: main.direct_empty: none
+src/main.stv:66:4: main.check_all_256: trap
+src/main.stv:76:4: main.main: alloc trap io block
+src/main.stv:154:9: main.embed_bytes_runtime_checks: trap
 === conformance/run/fib exit 0
 src/main.stv:5:8: main.fib_rec: trap rec
 src/main.stv:13:4: main.fib_iter: trap
@@ -801,6 +825,23 @@ dep/src/c.stv:1:1: error[E0107]: module `a.b.c` of package `a.b` comes from a na
 dep/src/lib.stv:1:1: error[E0107]: module `a.b` of package `a.b` comes from a name with a dot, `a.b`
   dep/src/lib.stv:1:1: no import can name this module
   fix: rename `a.b` without the dot: a module path's segments are a dependency's name and file and directory names, `src/a/b.stv` is `a.b`
+=== conformance/types/embed_bytes_neg_pkg exit 1
+-- stderr --
+src/main.stv:4:38: error[E1004]: cannot embed `"dir_target"`: is a directory
+  src/main.stv:4:38: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+src/main.stv:7:25: error[E1004]: cannot embed `"dir_target"`: is a directory
+  src/main.stv:7:25: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+src/main.stv:8:25: error[E1004]: cannot embed `"missing.bin"`: not found
+  src/main.stv:8:25: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+src/sub/child.stv:1:36: error[E1004]: cannot embed `"../../../outside.bin"`: escapes package root
+  src/sub/child.stv:1:36: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+src/sub/child.stv:4:24: error[E1004]: cannot embed `"../../outside.bin"`: not found
+  src/sub/child.stv:4:24: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
 === conformance/types/ffi_symbols_ok exit 0
 src/b.stv:2:8: b.strlen: alloc trap rec lock unsafe io block
 src/b.stv:5:8: b.len_of: alloc trap rec lock unsafe io block
@@ -3487,6 +3528,17 @@ neg_for_typed_binding.stv:18:26: error[E0501]: cannot borrow mutably `*xs`: it h
 neg_hole_text_temporary_lines.stv:14:5: error[E0503]: cannot assign to `S.{ a: [0u32; 4], }.a`: it is a part of a temporary value, dropped at the end of the statement
   neg_hole_text_temporary_lines.stv:14:5: assignment to a temporary
   fix: bind the value with `let mut` first and assign to the binding (a `const` is a new value at each use)
+=== conformance/borrow/neg_let_else_borrow.stv exit 1
+-- stderr --
+neg_let_else_borrow.stv:24:23: error[E0502]: use of moved value `p`
+  neg_let_else_borrow.stv:24:23: used here after the move
+  neg_let_else_borrow.stv:19:41: `p` moved here
+  fix: use `p` before it is moved, or pass a reference (`&p`) instead of moving it
+neg_let_else_borrow.stv:44:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  neg_let_else_borrow.stv:44:5: assign to here
+  neg_let_else_borrow.stv:40:37: `&` borrow of `x` created here
+  neg_let_else_borrow.stv:45:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
 === conformance/borrow/neg_literal_temp_types.stv exit 1
 -- stderr --
 neg_literal_temp_types.stv:66:13: error[E0501]: the temporary `GR.{ d: mk(1), r: &mut x }` ends with its statement, but a `&` borrow of it is used later
@@ -3702,6 +3754,52 @@ neg_try_error_origin.stv:52:18: error[E0512]: returned value borrows local `loca
   neg_try_error_origin.stv:52:18: returned here
   neg_try_error_origin.stv:50:13: `local` is dropped when the function returns
   fix: return an owned value, or borrow from a parameter named in the `from` clause
+=== conformance/borrow/neg_uninit_let.stv exit 1
+-- stderr --
+neg_uninit_let.stv:18:12: error[E0502]: use of possibly-uninitialized variable `x`
+  neg_uninit_let.stv:18:12: used here while possibly uninitialized
+  neg_uninit_let.stv:17:9: declared here without an initializer
+  fix: initialize `x` on every path before this point, or declare `let` with an initializer
+neg_uninit_let.stv:23:17: error[E0502]: use of possibly-uninitialized variable `s`
+  neg_uninit_let.stv:23:17: used here while possibly uninitialized
+  neg_uninit_let.stv:22:9: declared here without an initializer
+  fix: initialize `s` on every path before this point, or declare `let` with an initializer
+neg_uninit_let.stv:28:13: error[E0502]: use of possibly-uninitialized variable `x`
+  neg_uninit_let.stv:28:13: used here while possibly uninitialized
+  neg_uninit_let.stv:27:9: declared here without an initializer
+  fix: initialize `x` on every path before this point, or declare `let` with an initializer
+neg_uninit_let.stv:34:13: error[E0502]: use of possibly-uninitialized variable `x`
+  neg_uninit_let.stv:34:13: used here while possibly uninitialized
+  neg_uninit_let.stv:33:13: declared here without an initializer
+  fix: initialize `x` on every path before this point, or declare `let` with an initializer
+neg_uninit_let.stv:40:13: error[E0502]: use of possibly-uninitialized variable `x`
+  neg_uninit_let.stv:40:13: used here while possibly uninitialized
+  neg_uninit_let.stv:39:9: declared here without an initializer
+  fix: initialize `x` on every path before this point, or declare `let` with an initializer
+neg_uninit_let.stv:46:5: error[E0502]: use of possibly-uninitialized variable `p.a`
+  neg_uninit_let.stv:46:5: used here while possibly uninitialized
+  neg_uninit_let.stv:45:13: declared here without an initializer
+  fix: initialize `p.a` on every path before this point, or declare `let` with an initializer
+neg_uninit_let.stv:54:12: error[E0502]: use of possibly-uninitialized variable `x`
+  neg_uninit_let.stv:54:12: used here while possibly uninitialized
+  neg_uninit_let.stv:50:9: declared here without an initializer
+  fix: initialize `x` on every path before this point, or declare `let` with an initializer
+neg_uninit_let.stv:60:5: error[E0503]: cannot assign to `x`: the binding is not `mut`
+  neg_uninit_let.stv:60:5: assignment here
+  neg_uninit_let.stv:58:9: declared without `mut` here
+  fix: declare the binding with `let mut`
+neg_uninit_let.stv:69:5: error[E0503]: cannot assign to `x`: the binding is not `mut`
+  neg_uninit_let.stv:69:5: assignment here
+  neg_uninit_let.stv:65:9: declared without `mut` here
+  fix: declare the binding with `let mut`
+neg_uninit_let.stv:77:5: error[E0503]: cannot assign to `s`: the binding is not `mut`
+  neg_uninit_let.stv:77:5: assignment here
+  neg_uninit_let.stv:74:9: declared without `mut` here
+  fix: declare the binding with `let mut`
+neg_uninit_let.stv:84:9: error[E0503]: cannot assign to `x`: the binding is not `mut`
+  neg_uninit_let.stv:84:9: assignment here
+  neg_uninit_let.stv:82:9: declared without `mut` here
+  fix: declare the binding with `let mut`
 === conformance/borrow/neg_vec_for.stv exit 1
 -- stderr --
 neg_vec_for.stv:10:9: error[E0501]: cannot borrow mutably `*v`: it has a live `&` borrow
@@ -6114,6 +6212,12 @@ run_pick.stv:13:4: main.sum_v3: trap
 run_pick.stv:21:4: main.sum_base: trap
 run_pick.stv:33:4: main.expected: none
 run_pick.stv:40:4: main.main: alloc trap io block
+=== conformance/dispatch/run_scalar_fma.stv exit 0
+run_scalar_fma.stv:9:4: main.fma32_hw: none
+run_scalar_fma.stv:13:4: main.fma32_sw: none
+run_scalar_fma.stv:22:4: main.fma64_hw: none
+run_scalar_fma.stv:26:4: main.fma64_sw: none
+run_scalar_fma.stv:35:4: main.main: alloc trap io block
 === conformance/dispatch/run_test_fn_dispatch.stv exit 0
 run_test_fn_dispatch.stv:7:4: main.wide_sum: trap
 run_test_fn_dispatch.stv:11:4: main.no_sum: none
@@ -6225,7 +6329,7 @@ alloc_drop_neg.stv:9:4: main.main: alloc trap
 -- stderr --
 alloc_drop_neg.stv:6:31: error[E1401]: `main.g` denies `alloc`, but it reaches `runtime.alloc.free`, which frees memory
   alloc_drop_neg.stv:6:31: `main.g` must not have `alloc`
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   alloc_drop_neg.stv:6:6: drop on the way
   alloc_drop_neg.stv:6:6: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7020,7 +7124,7 @@ drop_impl_std_instances.stv:13:19: error[E1402]: recursive call cycle `main.T.dr
 drop_impl_std_instances.stv:23:13: error[E1402]: recursive call cycle `main.M.drop -> drop of Vec<M> -> std.vec.Vec.drop<M> -> std.vec.Vec.clear<M> -> std.vec.Vec.truncate<M> -> drop of M -> main.M.drop`: `main.M.drop` is not a `rec fn`
   drop_impl_std_instances.stv:23:13: `main.M.drop` calls the next fn of the cycle here
   drop_impl_std_instances.stv:30:36: next call of the cycle
-  <ROOT>/std/vec.stv:330:14: next call of the cycle
+  <ROOT>/std/vec.stv:395:14: next call of the cycle
   <ROOT>/std/vec.stv:215:14: next call of the cycle
   <ROOT>/std/vec.stv:226:21: next call of the cycle
   drop_impl_std_instances.stv:30:9: next call of the cycle
@@ -7115,7 +7219,7 @@ fn_value_arms_made.stv:38:41: error[E1403]: `main.noisy` cannot be used as a fn 
   fix: remove `io` from the fn type, or change the calls so that `runtime_x86_64.sys.sc3` is not reached
 fn_value_arms_made.stv:40:21: error[E1403]: `main.grow` cannot be used as a fn value that denies `alloc`: it reaches `runtime.alloc.free`, which frees memory
   fn_value_arms_made.stv:40:21: coerced here
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   fn_value_arms_made.stv:16:9: drop on the way
   <ROOT>/std/vec.stv:78:13: drop on the way
   fix: remove `alloc` from the fn type, or change the calls so that `runtime.alloc.free` is not reached
@@ -7373,7 +7477,7 @@ generic_trait_caller_effects.stv:63:25: error[E1401]: `main.deny_alloc` denies `
   generic_trait_caller_effects.stv:64:5: call on the way
   generic_trait_caller_effects.stv:25:7: call on the way
   generic_trait_caller_effects.stv:16:9: call on the way
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   generic_trait_caller_effects.stv:31:9: drop on the way
   generic_trait_caller_effects.stv:31:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7495,7 +7599,7 @@ helper_ptr_store.stv:16:28: error[E1401]: `main.work` denies `alloc`, but it rea
   helper_ptr_store.stv:16:28: `main.work` must not have `alloc`
   helper_ptr_store.stv:19:12: call on the way
   helper_ptr_store.stv:14:38: call on the way
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   helper_ptr_store.stv:8:9: drop on the way
   helper_ptr_store.stv:8:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7766,7 +7870,7 @@ ptr_store_alloc.stv:14:28: error[E1401]: `main.work` denies `alloc`, but it reac
   ptr_store_alloc.stv:14:28: `main.work` must not have `alloc`
   ptr_store_alloc.stv:18:12: call on the way
   ptr_store_alloc.stv:17:10: call on the way
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   ptr_store_alloc.stv:8:9: drop on the way
   ptr_store_alloc.stv:8:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7870,7 +7974,7 @@ replace_alloc.stv:15:28: error[E1401]: `main.work` denies `alloc`, but it reache
   replace_alloc.stv:15:28: `main.work` must not have `alloc`
   replace_alloc.stv:18:12: call on the way
   replace_alloc.stv:17:35: call on the way
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   replace_alloc.stv:9:9: drop on the way
   replace_alloc.stv:9:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7894,7 +7998,7 @@ replace_swap_io.stv:15:24: error[E1401]: `main.quiet` denies `alloc`, but it rea
   replace_swap_io.stv:15:24: `main.quiet` must not have `alloc`
   replace_swap_io.stv:21:5: call on the way
   replace_swap_io.stv:19:35: call on the way
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   replace_swap_io.stv:10:9: drop on the way
   replace_swap_io.stv:10:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7908,7 +8012,7 @@ replace_work_alloc.stv:15:28: error[E1401]: `main.work` denies `alloc`, but it r
   replace_work_alloc.stv:15:28: `main.work` must not have `alloc`
   replace_work_alloc.stv:18:12: call on the way
   replace_work_alloc.stv:17:35: call on the way
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   replace_work_alloc.stv:9:9: drop on the way
   replace_work_alloc.stv:9:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7965,7 +8069,7 @@ spec_set_once_ptr.stv:16:28: error[E1401]: `main.work` denies `alloc`, but it re
   spec_set_once_ptr.stv:22:12: call on the way
   spec_set_once_ptr.stv:14:46: call on the way
   spec_set_once_ptr.stv:20:14: call on the way
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   spec_set_once_ptr.stv:8:9: drop on the way
   spec_set_once_ptr.stv:8:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7984,7 +8088,7 @@ swap_alloc.stv:15:28: error[E1401]: `main.work` denies `alloc`, but it reaches `
   swap_alloc.stv:15:28: `main.work` must not have `alloc`
   swap_alloc.stv:19:12: call on the way
   swap_alloc.stv:17:32: call on the way
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   swap_alloc.stv:9:9: drop on the way
   swap_alloc.stv:9:9: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -7999,7 +8103,7 @@ generic_instance.stv:40:13: error[E1401]: `main.total<Grow>` denies `alloc`, but
   generic_instance.stv:40:13: `main.total<Grow>` must not have `alloc`
   generic_instance.stv:32:43: `alloc` denied here
   generic_instance.stv:33:14: call on the way
-  <ROOT>/std/vec.stv:334:23: call on the way
+  <ROOT>/std/vec.stv:399:23: call on the way
   generic_instance.stv:26:13: drop on the way
   generic_instance.stv:26:13: drop on the way
   fix: remove `alloc` from the deny clause, or change the calls so that `runtime.alloc.free` is not reached
@@ -11121,6 +11225,16 @@ instance_rec_ok.stv:8:8: main.deep<u8>: trap rec
 instance_rec_ok.stv:24:12: main.S.go: trap rec
 instance_rec_ok.stv:29:8: main.run<S>: trap rec
 instance_rec_ok.stv:40:4: main.main: alloc trap rec io block
+=== conformance/run/let_else_run.stv exit 0
+let_else_run.stv:10:8: main.Loud.drop: alloc trap io block
+let_else_run.stv:22:4: main.take_pair: alloc trap io block
+let_else_run.stv:31:4: main.rvalue_else: alloc trap io block
+let_else_run.stv:39:4: main.outer_preserved: alloc trap io block
+let_else_run.stv:49:4: main.nested_else: alloc trap io block
+let_else_run.stv:61:4: main.loop_ctrl: trap
+let_else_run.stv:77:4: main.diverge_forever: none
+let_else_run.stv:82:4: main.call_never: none
+let_else_run.stv:89:4: main.main: alloc trap io block
 === conformance/run/local_part_stores.stv exit 0
 local_part_stores.stv:25:8: main.D.drop: alloc trap io block
 local_part_stores.stv:35:4: main.show: alloc trap io block
@@ -11216,6 +11330,27 @@ ops_scalar_float_cast_edges.stv:34:4: main.id_char: none
 ops_scalar_float_cast_edges.stv:36:4: main.is_qnan64: none
 ops_scalar_float_cast_edges.stv:43:4: main.is_qnan32: none
 ops_scalar_float_cast_edges.stv:50:4: main.main: alloc trap unsafe io block
+=== conformance/run/ops_scalar_float_clamp_gt.stv exit 0
+ops_scalar_float_clamp_gt.stv:7:4: main.bad_clamp: trap
+ops_scalar_float_clamp_gt.stv:11:4: main.main: trap
+=== conformance/run/ops_scalar_float_clamp_nan.stv exit 0
+ops_scalar_float_clamp_nan.stv:7:4: main.bad_clamp: trap
+ops_scalar_float_clamp_nan.stv:11:4: main.main: trap
+=== conformance/run/ops_scalar_float_clamp_nan_hi.stv exit 0
+ops_scalar_float_clamp_nan_hi.stv:7:4: main.bad_clamp: trap
+ops_scalar_float_clamp_nan_hi.stv:11:4: main.main: trap
+=== conformance/run/ops_scalar_float_methods.stv exit 0
+ops_scalar_float_methods.stv:11:4: main.id32: none
+ops_scalar_float_methods.stv:12:4: main.id64: none
+ops_scalar_float_methods.stv:13:4: main.f32b: none
+ops_scalar_float_methods.stv:14:4: main.f64b: none
+ops_scalar_float_methods.stv:15:4: main.b32: none
+ops_scalar_float_methods.stv:16:4: main.b64: none
+ops_scalar_float_methods.stv:18:4: main.is_qnan32: none
+ops_scalar_float_methods.stv:25:4: main.is_qnan64: none
+ops_scalar_float_methods.stv:32:4: main.check_f32: trap
+ops_scalar_float_methods.stv:151:4: main.check_f64: trap
+ops_scalar_float_methods.stv:208:4: main.main: trap io block
 === conformance/run/ops_scalar_int_edges.stv exit 0
 ops_scalar_int_edges.stv:8:4: main.id_i8: none
 ops_scalar_int_edges.stv:9:4: main.id_u8: none
@@ -11540,6 +11675,12 @@ stack_spawn.stv:36:9: main.main.1: trap
 static_str.stv:17:4: main.show: alloc trap io block
 static_str.stv:21:4: main.total: trap
 static_str.stv:25:4: main.main: alloc trap io block
+=== conformance/run/str_lit_patterns.stv exit 0
+str_lit_patterns.stv:12:4: main.classify_expr: none
+str_lit_patterns.stv:29:4: main.classify_stmt: none
+str_lit_patterns.stv:54:4: main.match_refs_or_guard: trap
+str_lit_patterns.stv:75:4: main.match_nested: trap
+str_lit_patterns.stv:95:4: main.main: alloc trap io block
 === conformance/run/str_match_guard.stv exit 0
 str_match_guard.stv:8:4: main.f: trap
 str_match_guard.stv:19:4: main.main: alloc trap io block
@@ -11639,6 +11780,14 @@ type_relative_two_traits.stv:18:8: main.E.get: none
 type_relative_two_traits.stv:24:8: main.E.get: none
 type_relative_two_traits.stv:30:8: main.E.twice: trap
 type_relative_two_traits.stv:35:4: main.main: trap
+=== conformance/run/uninit_let_run.stv exit 0
+uninit_let_run.stv:10:8: main.Loud.drop: alloc trap io block
+uninit_let_run.stv:21:4: main.cond_scalar: trap
+uninit_let_run.stv:29:4: main.cond_drop: alloc trap io block
+uninit_let_run.stv:38:4: main.overwrite_drop: alloc trap io block
+uninit_let_run.stv:48:4: main.loop_cond_drop: alloc trap io block
+uninit_let_run.stv:60:4: main.early_ret_drop: alloc trap io block
+uninit_let_run.stv:70:4: main.main: alloc trap io block
 === conformance/run/vec_drop_paths.stv exit 0
 vec_drop_paths.stv:19:8: main.D.drop: alloc trap io block
 vec_drop_paths.stv:29:8: main.Z.drop: trap io block
@@ -12424,6 +12573,10 @@ buf_codec.stv:24:4: main.assert_vovf<u64>: trap
 buf_codec.stv:35:4: main.test_endian_and_floats: alloc trap io block
 buf_codec.stv:115:4: main.test_varints_and_bounds: alloc trap io block
 buf_codec.stv:196:4: main.main: alloc trap io block
+=== conformance/std/cmp_clamp_panic.stv exit 0
+cmp_clamp_panic.stv:7:4: main.main: trap
+=== conformance/std/cmp_num_ops.stv exit 0
+cmp_num_ops.stv:13:4: main.main: alloc trap io block
 === conformance/std/env_var_edges.stv exit 0
 env_var_edges.stv:7:4: main.main: alloc trap io block
 === conformance/std/errtrace_io_env.stv exit 0
@@ -12506,6 +12659,54 @@ map_hash.stv:253:9: main.check_zst_view_and_threads.2: trap
 map_hash.stv:257:9: main.check_zst_view_and_threads.3: alloc trap
 map_hash.stv:261:9: main.check_zst_view_and_threads.4: none
 map_hash.stv:267:4: main.main: alloc trap io block
+=== conformance/std/math_clamp_panic.stv exit 0
+math_clamp_panic.stv:7:4: main.main: trap
+=== conformance/std/math_ilog2_panic.stv exit 0
+math_ilog2_panic.stv:7:4: main.main: trap
+=== conformance/std/math_ops.stv exit 0
+math_ops.stv:11:4: main.bits64_eq: none
+math_ops.stv:15:4: main.bits32_eq: none
+math_ops.stv:19:4: main.simd_f64: none
+math_ops.stv:23:4: main.simd_f32: none
+math_ops.stv:27:4: main.lane0_64: none
+math_ops.stv:33:4: main.lane0_32: none
+math_ops.stv:39:4: main.check_constants: trap
+math_ops.stv:69:4: main.check_f64_helpers: trap
+math_ops.stv:130:4: main.check_f32_helpers: trap
+math_ops.stv:175:4: main.check_int_helpers: trap
+math_ops.stv:193:4: main.main: trap io block
+=== conformance/std/math_transcendentals.stv exit 0
+math_transcendentals.stv:11:4: main.ulp_close_f64: trap
+math_transcendentals.stv:17:4: main.ulp_close_f32: trap
+math_transcendentals.stv:23:4: main.bits64_eq: none
+math_transcendentals.stv:27:4: main.bits32_eq: none
+math_transcendentals.stv:31:4: main.check_special_cases: trap
+math_transcendentals.stv:91:4: main.check_accuracy_f64: trap
+math_transcendentals.stv:155:4: main.check_f32_transcendentals: trap
+math_transcendentals.stv:173:4: main.main: trap io block
+=== conformance/std/neg_vec_ergo_borrow.stv exit 1
+-- stderr --
+neg_vec_ergo_borrow.stv:7:12: error[E0512]: returned value borrows local `x`
+  neg_vec_ergo_borrow.stv:7:12: returned here
+  neg_vec_ergo_borrow.stv:6:9: `x` is dropped when the function returns
+  fix: return an owned value, or borrow from a parameter named in the `from` clause
+neg_vec_ergo_borrow.stv:13:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  neg_vec_ergo_borrow.stv:13:5: assign to here
+  neg_vec_ergo_borrow.stv:12:39: `&` borrow of `x` created here
+  neg_vec_ergo_borrow.stv:14:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
+neg_vec_ergo_borrow.stv:21:12: error[E0512]: returned value borrows local `x`
+  neg_vec_ergo_borrow.stv:21:12: returned here
+  neg_vec_ergo_borrow.stv:18:9: `x` is dropped when the function returns
+  fix: return an owned value, or borrow from a parameter named in the `from` clause
+neg_vec_ergo_borrow.stv:25:5: error[E0513]: cannot write into `v`: parameter `v` does not declare that it keeps a borrow of `x`
+  neg_vec_ergo_borrow.stv:25:5: write here
+  fix: add `from x` to parameter `v` (`+ x` after a `from` it already has)
+neg_vec_ergo_borrow.stv:32:5: error[E0501]: cannot assign to `x`: it has a live `&` borrow
+  neg_vec_ergo_borrow.stv:32:5: assign to here
+  neg_vec_ergo_borrow.stv:30:27: `&` borrow of `x` created here
+  neg_vec_ergo_borrow.stv:33:12: borrow used later here
+  fix: end the borrow before this point: move the later use before it, or copy the value out first
 === conformance/std/num_float_exp7.stv exit 0
 num_float_exp7.stv:11:4: main.zeros: alloc trap
 num_float_exp7.stv:15:4: main.show: alloc trap io block
@@ -12548,10 +12749,14 @@ slice_sort.stv:264:28: main.test_strings_and_views.6: none
 slice_sort.stv:269:38: main.test_strings_and_views.7: none
 slice_sort.stv:270:50: main.test_strings_and_views.8: none
 slice_sort.stv:276:4: main.main: alloc trap io block
+=== conformance/std/slice_u8_search.stv exit 0
+slice_u8_search.stv:9:4: main.main: alloc trap io block
 === conformance/std/soa_permute_dup.stv exit 0
 soa_permute_dup.stv:12:4: main.main: alloc trap
 === conformance/std/soa_swap_remove_bounds.stv exit 0
 soa_swap_remove_bounds.stv:14:4: main.main: alloc trap
+=== conformance/std/string_ergo.stv exit 0
+string_ergo.stv:8:4: main.main: alloc trap io block
 === conformance/std/thread_non_guard_fault.stv exit 0
 thread_non_guard_fault.stv:11:4: main.churn: alloc trap io block
 thread_non_guard_fault.stv:16:13: main.churn.0: trap
@@ -12565,6 +12770,9 @@ thread_non_guard_fault.stv:41:9: main.main.4: alloc trap io block
 thread_non_guard_fault.stv:42:9: main.main.5: unsafe
 === conformance/std/time_monotonic.stv exit 0
 time_monotonic.stv:6:4: main.main: alloc trap io block
+=== conformance/std/vec_ergo.stv exit 0
+vec_ergo.stv:22:4: main.take_from_temp_slice: alloc trap
+vec_ergo.stv:31:4: main.main: alloc trap io block
 === conformance/std/vec_permute_len.stv exit 0
 vec_permute_len.stv:7:4: main.main: alloc trap
 === conformance/std/vec_permute_range.stv exit 0
@@ -12581,6 +12789,14 @@ vec_soa_reorder.stv:113:4: main.soa_part: alloc trap io block
 vec_soa_reorder.stv:180:4: main.main: alloc trap io block
 === conformance/std/vec_swap_bounds.stv exit 0
 vec_swap_bounds.stv:7:4: main.main: alloc trap
+=== conformance/syntax/let_else_and_uninit_parse.stv exit 1
+-- stderr --
+let_else_and_uninit_parse.stv:20:32: error[E0004]: unexpected ;, expected one of: {
+  let_else_and_uninit_parse.stv:20:32: unexpected ;
+  fix: write one of { here, or remove ;
+let_else_and_uninit_parse.stv:24:33: error[E0004]: unexpected IntLit, expected one of: {
+  let_else_and_uninit_parse.stv:24:33: unexpected IntLit
+  fix: write one of { here, or remove IntLit
 === conformance/syntax/lex_as_space.stv exit 1
 -- stderr --
 lex_as_space.stv:4:17: error[E0004]: unexpected %, expected one of: &, (, *, Ident, Self, [, fn
@@ -12826,9 +13042,9 @@ parse_neg_extern.stv:9:37: error[E0004]: unexpected from, expected one of: ensur
 parse_neg_fn_type_from.stv:4:37: error[E0004]: unexpected from, expected one of: ,, }
   parse_neg_fn_type_from.stv:4:37: unexpected from
   fix: write one of ,, } here, or remove from
-parse_neg_fn_type_from.stv:7:29: error[E0004]: unexpected from, expected one of: =
+parse_neg_fn_type_from.stv:7:29: error[E0004]: unexpected from, expected one of: ;, =
   parse_neg_fn_type_from.stv:7:29: unexpected from
-  fix: write one of = here, or remove from
+  fix: write one of ;, = here, or remove from
 === conformance/syntax/parse_neg_rec_without.stv exit 1
 -- stderr --
 parse_neg_rec_without.stv:5:5: error[E0004]: unexpected rec, expected one of: fn
@@ -12957,9 +13173,6 @@ parse_patterns.stv:10:9: error[E0301]: unreachable match arm
   parse_patterns.stv:10:9: this arm never matches
   parse_patterns.stv:9:9: earlier arm that already covers it
   fix: remove this arm, or move it before the arm that covers it
-parse_patterns.stv:23:16: error[E0206]: this pattern tests `==`, which is not defined for `&str`
-  parse_patterns.stv:23:16: `==` on `&str`
-  fix: bind the string with a name and compare its bytes in a guard: `s if mem.str_bytes(s).eq(mem.str_bytes("a")) =>` (`import std.mem;`)
 parse_patterns.stv:24:30: error[E0206]: operator `..=` is not defined for `f64`
   parse_patterns.stv:24:30: `..=` on `f64`
   fix: use an operator that `f64` defines (floats: plain `+ - * /`), or convert the operands with `as` first
@@ -13106,9 +13319,9 @@ recover_unmatched.stv:4:1: error[E0016]: unmatched closing )
   fix: remove this ), or add its opener before it
 === conformance/syntax/refine_e0004_cmp.stv exit 1
 -- stderr --
-refine_e0004_cmp.stv:4:11: error[E0004]: unexpected <, expected one of: (, ), ,, ., .{, :, =, =>, if, in, |, }
+refine_e0004_cmp.stv:4:11: error[E0004]: unexpected <, expected one of: (, ), ,, ., .{, :, ;, =, =>, if, in, |, }
   refine_e0004_cmp.stv:4:11: unexpected <
-  fix: write one of (, ), ,, ., .{, :, =, =>, if, in, |, } here, or remove <
+  fix: write one of (, ), ,, ., .{, :, ;, =, =>, if, in, |, } here, or remove <
 === conformance/syntax/refine_e0011.stv exit 1
 -- stderr --
 refine_e0011.stv:4:23: error[E0011]: `<` after a cast type opens type arguments
@@ -13253,17 +13466,11 @@ rustism_E0019.stv:11:5: error[E0019]: `while let` is not Stave: use `match`
 rustism_E0019.stv:17:12: error[E0019]: `if let` is not Stave: use `match`
   rustism_E0019.stv:17:12: `if let` here
   fix: write `match e { P => { .. } _ => { } }` (`while let`: `loop { match e { P => { .. } _ => { break; } } }`)
-=== conformance/syntax/rustism_E0020.stv exit 1
--- stderr --
-rustism_E0020.stv:4:28: error[E0020]: `let … else` is not Stave: use `match`
-  rustism_E0020.stv:4:28: `else` after a `let` initializer
-  fix: write `let x = match e { P(x) => x, _ => { .. } };` as a `match` statement whose other arm leaves the function
-rustism_E0020.stv:9:41: error[E0020]: `let … else` is not Stave: use `match`
-  rustism_E0020.stv:9:41: `else` after a `let` initializer
-  fix: write `let x = match e { P(x) => x, _ => { .. } };` as a `match` statement whose other arm leaves the function
-rustism_E0020.stv:17:14: error[E0004]: unexpected else, expected one of: ;
-  rustism_E0020.stv:17:14: unexpected else
-  fix: write one of ; here, or remove else
+=== conformance/syntax/rustism_E0020.stv exit 0
+rustism_E0020.stv:3:4: main.first: none
+rustism_E0020.stv:8:4: main.typed: none
+rustism_E0020.stv:15:4: main.loop_else: none
+rustism_E0020.stv:23:4: main.main: trap
 === conformance/syntax/rustism_E0021.stv exit 1
 -- stderr --
 rustism_E0021.stv:5:5: error[E0021]: blocks are not values: write `return` and `;`
@@ -13476,9 +13683,9 @@ v07_from.stv:40:44: error[E0004]: unexpected {, expected one of: Ident, copy, se
 v07_or_pattern.stv:24:9: error[E0004]: unexpected |, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   v07_or_pattern.stv:24:9: unexpected |
   fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove |
-v07_or_pattern.stv:30:16: error[E0004]: unexpected |, expected one of: :, =
+v07_or_pattern.stv:30:16: error[E0004]: unexpected |, expected one of: :, ;, =
   v07_or_pattern.stv:30:16: unexpected |
-  fix: write one of :, = here, or remove |
+  fix: write one of :, ;, = here, or remove |
 === conformance/syntax/v07_static.stv exit 1
 -- stderr --
 v07_static.stv:5:1: error[E0809]: `static mut HITS` is only allowed in the `std` and `runtime` packages
@@ -13993,7 +14200,7 @@ data_size_tuples.stv:67:17: error[E0904]: compile-time data of type `([u8; 67108
   fix: fill the array at run time (a `[e; n]` in a fn body has no size limit), or use a heap buffer (`vec.Vec`)
 === conformance/types/data_total_limit.stv exit 1
 -- stderr --
-data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149286576 bytes together, more than 1,073,741,824
+data_total_limit.stv:9:8: error[E0904]: the `static`s and `const`s of the program take 1149287092 bytes together, more than 1,073,741,824
   data_total_limit.stv:9:8: `S0` is the largest of the program's own
   data_total_limit.stv:10:8: another of the largest
   data_total_limit.stv:11:8: another of the largest
@@ -14114,6 +14321,104 @@ drop_rejected_impl_kinds.stv:33:1: error[E0906]: impl of `std.core.Drop` lacks m
   drop_rejected_impl_kinds.stv:33:1: impl without `drop`
   <ROOT>/std/core.stv:153:8: `drop` declared here
   fix: add `fn drop` with the trait's signature to this impl
+=== conformance/types/embed_bytes_neg.stv exit 1
+-- stderr --
+embed_bytes_neg.stv:10:18: error[E0413]: const `BAD_SLICE` has reference or view type `&[u8]`
+  embed_bytes_neg.stv:10:18: borrowed type in a const
+  fix: give `BAD_SLICE` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:11:20: error[E0413]: static `BAD_STATIC` has reference or view type `&[u8]`
+  embed_bytes_neg.stv:11:20: borrowed type in a static
+  fix: give `BAD_STATIC` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:12:23: error[E0413]: const `BAD_ARR_BORROW` has reference or view type `[&u8; 1]`
+  embed_bytes_neg.stv:12:23: borrowed type in a const
+  fix: give `BAD_ARR_BORROW` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:13:25: error[E0413]: static `BAD_STAT_BORROW` has reference or view type `[&u8; 1]`
+  embed_bytes_neg.stv:13:25: borrowed type in a static
+  fix: give `BAD_STAT_BORROW` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:14:22: error[E0413]: const `BAD_SLICE_ARR` has reference or view type `[&[u8]; 1]`
+  embed_bytes_neg.stv:14:22: borrowed type in a const
+  fix: give `BAD_SLICE_ARR` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:15:17: error[E0413]: const `BAD_PAIR` has reference or view type `(&str, &u8)`
+  embed_bytes_neg.stv:15:17: borrowed type in a const
+  fix: give `BAD_PAIR` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:16:16: error[E0413]: const `BAD_OPT` has reference or view type `Option<&u8>`
+  embed_bytes_neg.stv:16:16: borrowed type in a const
+  fix: give `BAD_OPT` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:17:17: error[E0413]: const `BAD_VIEW` has reference or view type `BadView`
+  embed_bytes_neg.stv:17:17: borrowed type in a const
+  fix: give `BAD_VIEW` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:18:19: error[E0413]: const `BAD_FN_ARR` has reference or view type `[fn() -> u32; 1]`
+  embed_bytes_neg.stv:18:19: borrowed type in a const
+  fix: give `BAD_FN_ARR` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:19:21: error[E0413]: const `BAD_CALL_ARR` has reference or view type `[&str; 1]`
+  embed_bytes_neg.stv:19:21: borrowed type in a const
+  fix: give `BAD_CALL_ARR` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:20:21: error[E0413]: const `BAD_IF_SLICE` has reference or view type `&[u8]`
+  embed_bytes_neg.stv:20:21: borrowed type in a const
+  fix: give `BAD_IF_SLICE` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:21:1: error[E0809]: `static mut BAD_SMUT_STR` is only allowed in the `std` and `runtime` packages
+  embed_bytes_neg.stv:21:1: `static mut` here
+  fix: declare `static BAD_SMUT_STR: T = ..;` with a `Sync` type (`atomic.U64`, `sync.Mutex<T, R>`, `sync.Once<T, R>`)
+embed_bytes_neg.stv:21:26: error[E0413]: static `BAD_SMUT_STR` has reference or view type `&str`
+  embed_bytes_neg.stv:21:26: borrowed type in a static
+  fix: give `BAD_SMUT_STR` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:23:1: error[E0809]: `static mut BAD_SMUT_ARR` is only allowed in the `std` and `runtime` packages
+  embed_bytes_neg.stv:23:1: `static mut` here
+  fix: declare `static BAD_SMUT_ARR: T = ..;` with a `Sync` type (`atomic.U64`, `sync.Mutex<T, R>`, `sync.Once<T, R>`)
+embed_bytes_neg.stv:23:26: error[E0413]: static `BAD_SMUT_ARR` has reference or view type `[&str; 1]`
+  embed_bytes_neg.stv:23:26: borrowed type in a static
+  fix: give `BAD_SMUT_ARR` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+embed_bytes_neg.stv:26:39: error[E1004]: cannot embed `"missing_embed_target.bin"`: not found
+  embed_bytes_neg.stv:26:39: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+embed_bytes_neg.stv:27:38: error[E1004]: cannot embed `"../outside.bin"`: escapes package root
+  embed_bytes_neg.stv:27:38: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+embed_bytes_neg.stv:28:38: error[E1004]: cannot embed `"/etc/hosts"`: absolute path
+  embed_bytes_neg.stv:28:38: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+embed_bytes_neg.stv:29:37: error[E1004]: cannot embed `"a\\b.bin"`: contains a backslash
+  embed_bytes_neg.stv:29:37: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+embed_bytes_neg.stv:30:38: error[E1004]: cannot embed `"a\0b.bin"`: contains a NUL byte
+  embed_bytes_neg.stv:30:38: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+embed_bytes_neg.stv:31:40: error[E1004]: cannot embed `""`: empty path
+  embed_bytes_neg.stv:31:40: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+embed_bytes_neg.stv:34:24: error[E0201]: `embed_bytes` takes 1 arguments, found 0
+  embed_bytes_neg.stv:34:24: wrong number of arguments
+  fix: pass exactly 1 arguments
+embed_bytes_neg.stv:35:24: error[E0201]: `embed_bytes` takes 1 arguments, found 2
+  embed_bytes_neg.stv:35:24: wrong number of arguments
+  fix: pass exactly 1 arguments
+embed_bytes_neg.stv:36:26: error[E0201]: `<u8>` takes 0 generic arguments, found 1
+  embed_bytes_neg.stv:36:26: wrong number of generic arguments
+  fix: give exactly 0 generic arguments
+embed_bytes_neg.stv:37:25: error[E0201]: mismatched types: expected `&str`, found `u32`
+  embed_bytes_neg.stv:37:25: this is `u32`
+  fix: write a value of type `&str` here, or change what requires `&str`
+embed_bytes_neg.stv:38:13: error[E0201]: `embed_bytes` is not a value
+  embed_bytes_neg.stv:38:13: a module, type, or trait used as a value
+  fix: use a value here: a local, a const, a fn, or a variant
+embed_bytes_neg.stv:40:25: error[E1004]: `embed_bytes` expects a plain string literal path, found `p`
+  embed_bytes_neg.stv:40:25: not a string literal
+  fix: write a plain string literal path relative to this file, such as `embed_bytes("data.bin")`
+embed_bytes_neg.stv:41:25: error[E1004]: `embed_bytes` expects a plain string literal path, found `PATH_CONST`
+  embed_bytes_neg.stv:41:25: not a string literal
+  fix: write a plain string literal path relative to this file, such as `embed_bytes("data.bin")`
+embed_bytes_neg.stv:42:25: error[E1004]: `embed_bytes` expects a plain string literal path, found `f"a.bin"`
+  embed_bytes_neg.stv:42:25: not a string literal
+  fix: write a plain string literal path relative to this file, such as `embed_bytes("data.bin")`
+embed_bytes_neg.stv:43:25: error[E1004]: `embed_bytes` expects a plain string literal path, found `("a.bin")`
+  embed_bytes_neg.stv:43:25: not a string literal
+  fix: write a plain string literal path relative to this file, such as `embed_bytes("data.bin")`
+embed_bytes_neg.stv:44:25: error[E1004]: cannot embed `"../outside.bin"`: escapes package root
+  embed_bytes_neg.stv:44:25: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
+embed_bytes_neg.stv:45:25: error[E1004]: cannot embed `"missing_embed_target.bin"`: not found
+  embed_bytes_neg.stv:45:25: cannot embed this file
+  fix: pass a relative path within the package root (`..` cannot leave it) to an existing readable file
 === conformance/types/ffi_export_value.stv exit 1
 -- stderr --
 ffi_export_value.stv:14:13: error[E0807]: `extern "C"` export `main.add` cannot become a fn value
@@ -14956,6 +15261,43 @@ intrinsic_user.stv:3:8: error[E0805]: `extern "stave-intrinsic"` is only allowed
 intrinsic_user_dl.stv:3:8: error[E0805]: `extern "stave-intrinsic"` is only allowed in the `std`, `runtime`, and `runtime-gpu` packages
   intrinsic_user_dl.stv:3:8: intrinsic import outside the shipped packages
   fix: remove the intrinsic import and call the `std` function that wraps it
+=== conformance/types/let_else_neg.stv exit 1
+-- stderr --
+let_else_neg.stv:14:20: error[E0301]: unreachable `else` block in `let ... else`: pattern is irrefutable
+  let_else_neg.stv:14:20: this `else` block never runs
+  let_else_neg.stv:14:9: pattern covers every value
+  fix: remove the `else` block and write a plain `let` binding
+let_else_neg.stv:19:25: error[E0301]: unreachable `else` block in `let ... else`: pattern is irrefutable
+  let_else_neg.stv:19:25: this `else` block never runs
+  let_else_neg.stv:19:9: pattern covers every value
+  fix: remove the `else` block and write a plain `let` binding
+let_else_neg.stv:24:20: error[E0301]: unreachable `else` block in `let ... else`: pattern is irrefutable
+  let_else_neg.stv:24:20: this `else` block never runs
+  let_else_neg.stv:24:9: pattern covers every value
+  fix: remove the `else` block and write a plain `let` binding
+let_else_neg.stv:29:32: error[E0301]: unreachable `else` block in `let ... else`: pattern is irrefutable
+  let_else_neg.stv:29:32: this `else` block never runs
+  let_else_neg.stv:29:9: pattern covers every value
+  fix: remove the `else` block and write a plain `let` binding
+let_else_neg.stv:34:33: error[E0301]: unreachable `else` block in `let ... else`: pattern is irrefutable
+  let_else_neg.stv:34:33: this `else` block never runs
+  let_else_neg.stv:34:9: pattern covers every value
+  fix: remove the `else` block and write a plain `let` binding
+let_else_neg.stv:39:34: error[E0207]: `else` block of `let ... else` must diverge
+  let_else_neg.stv:39:34: this `else` block can reach its end without diverging
+  fix: end every path of the `else` block with `return`, `break`, `continue`, a `loop` without `break`, or a call returning `never`
+let_else_neg.stv:46:5: error[E0207]: `else` block of `let ... else` must diverge
+  let_else_neg.stv:46:5: this `else` block can reach its end without diverging
+  fix: end every path of the `else` block with `return`, `break`, `continue`, a `loop` without `break`, or a call returning `never`
+let_else_neg.stv:55:5: error[E0207]: `else` block of `let ... else` must diverge
+  let_else_neg.stv:55:5: this `else` block can reach its end without diverging
+  fix: end every path of the `else` block with `return`, `break`, `continue`, a `loop` without `break`, or a call returning `never`
+let_else_neg.stv:64:5: error[E0207]: `else` block of `let ... else` must diverge
+  let_else_neg.stv:64:5: this `else` block can reach its end without diverging
+  fix: end every path of the `else` block with `return`, `break`, `continue`, a `loop` without `break`, or a call returning `never`
+let_else_neg.stv:70:16: error[E0101]: cannot find `val` in this scope
+  let_else_neg.stv:70:16: not found
+  fix: declare `val`, import the module that defines it, or correct the spelling
 === conformance/types/lit_errors.stv exit 1
 -- stderr --
 lit_errors.stv:5:13: error[E0202]: literal `1` has no type context
@@ -16267,23 +16609,8 @@ neg_e0206_deref.stv:16:14: error[E0206]: operator `+` is not defined for `&u64`
   fix: `&u64` is a reference: apply `+` to the value behind it (`*a + *b`; the bindings of a `match` on a reference are references)
 === conformance/types/neg_e0206_pattern_eq.stv exit 1
 -- stderr --
-neg_e0206_pattern_eq.stv:7:9: error[E0206]: this pattern tests `==`, which is not defined for `&str`
-  neg_e0206_pattern_eq.stv:7:9: `==` on `&str`
-  fix: bind the string with a name and compare its bytes in a guard: `s if mem.str_bytes(s).eq(mem.str_bytes("a")) =>` (`import std.mem;`)
-neg_e0206_pattern_eq.stv:13:22: error[E0206]: this pattern tests `==`, which is not defined for `&str`
-  neg_e0206_pattern_eq.stv:13:22: `==` on `&str`
-  fix: bind the string with a name and compare its bytes in a guard: `s if mem.str_bytes(s).eq(mem.str_bytes("a")) =>` (`import std.mem;`)
-neg_e0206_pattern_eq.stv:17:22: error[E0206]: this pattern tests `==`, which is not defined for `&str`
-  neg_e0206_pattern_eq.stv:17:22: `==` on `&str`
-  fix: bind the string with a name and compare its bytes in a guard: `s if mem.str_bytes(s).eq(mem.str_bytes("a")) =>` (`import std.mem;`)
-neg_e0206_pattern_eq.stv:17:28: error[E0206]: this pattern tests `==`, which is not defined for `&str`
-  neg_e0206_pattern_eq.stv:17:28: `==` on `&str`
-  fix: bind the string with a name and compare its bytes in a guard: `s if mem.str_bytes(s).eq(mem.str_bytes("a")) =>` (`import std.mem;`)
 neg_e0206_pattern_eq.stv:22:22: error[E0206]: this pattern tests `==`, which is not defined for `&str`
   neg_e0206_pattern_eq.stv:22:22: `==` on `&str`
-  fix: bind the string with a name and compare its bytes in a guard: `s if mem.str_bytes(s).eq(mem.str_bytes("a")) =>` (`import std.mem;`)
-neg_e0206_pattern_eq.stv:26:23: error[E0206]: this pattern tests `==`, which is not defined for `&str`
-  neg_e0206_pattern_eq.stv:26:23: `==` on `&str`
   fix: bind the string with a name and compare its bytes in a guard: `s if mem.str_bytes(s).eq(mem.str_bytes("a")) =>` (`import std.mem;`)
 neg_e0206_pattern_eq.stv:30:23: error[E0206]: this pattern tests `==`, which is not defined for `str`
   neg_e0206_pattern_eq.stv:30:23: `==` on `str`
@@ -17832,6 +18159,69 @@ neg_polyrec_walks.stv:32:5: error[E0005]: type nested deeper than 1000 levels
 neg_polyrec_walks.stv:32:32: error[E0005]: type nested deeper than 1000 levels
   neg_polyrec_walks.stv:32:32: this type reaches nesting depth 1001
   fix: nest the type less deeply: hold the inner part behind a reference, pointer, or `Box`, or split it into several fields
+=== conformance/types/neg_scalar_float_methods.stv exit 1
+-- stderr --
+neg_scalar_float_methods.stv:5:15: error[E0208]: no method or field `abs` on type `f16`
+  neg_scalar_float_methods.stv:5:15: `f16` has no `abs`
+  fix: correct the spelling, or convert the value to a type that has `abs` (`stave explain E0208`)
+neg_scalar_float_methods.stv:6:15: error[E0208]: no method or field `sqrt` on type `f16`
+  neg_scalar_float_methods.stv:6:15: `f16` has no `sqrt`
+  fix: correct the spelling, or convert the value to a type that has `sqrt` (`stave explain E0208`)
+neg_scalar_float_methods.stv:7:15: error[E0208]: no method or field `min` on type `f16`
+  neg_scalar_float_methods.stv:7:15: `f16` has no `min`
+  fix: correct the spelling, or convert the value to a type that has `min` (`stave explain E0208`)
+  help: scalars have no `min`: write `if a < b then a else b`, in parentheses where it is an operand
+neg_scalar_float_methods.stv:8:15: error[E0208]: no method or field `clamp` on type `f16`
+  neg_scalar_float_methods.stv:8:15: `f16` has no `clamp`
+  fix: correct the spelling, or convert the value to a type that has `clamp` (`stave explain E0208`)
+neg_scalar_float_methods.stv:9:10: error[E0208]: no method or field `is_nan` on type `f16`
+  neg_scalar_float_methods.stv:9:10: `f16` has no `is_nan`
+  fix: correct the spelling, or convert the value to a type that has `is_nan` (`stave explain E0208`)
+neg_scalar_float_methods.stv:10:10: error[E0208]: no method or field `is_finite` on type `f16`
+  neg_scalar_float_methods.stv:10:10: `f16` has no `is_finite`
+  fix: correct the spelling, or convert the value to a type that has `is_finite` (`stave explain E0208`)
+neg_scalar_float_methods.stv:15:15: error[E0208]: no method or field `floor` on type `bf16`
+  neg_scalar_float_methods.stv:15:15: `bf16` has no `floor`
+  fix: correct the spelling, or convert the value to a type that has `floor` (`stave explain E0208`)
+neg_scalar_float_methods.stv:16:15: error[E0208]: no method or field `fma` on type `bf16`
+  neg_scalar_float_methods.stv:16:15: `bf16` has no `fma`
+  fix: correct the spelling, or convert the value to a type that has `fma` (`stave explain E0208`)
+neg_scalar_float_methods.stv:17:15: error[E0208]: no method or field `min_num` on type `bf16`
+  neg_scalar_float_methods.stv:17:15: `bf16` has no `min_num`
+  fix: correct the spelling, or convert the value to a type that has `min_num` (`stave explain E0208`)
+neg_scalar_float_methods.stv:22:15: error[E0208]: no method or field `abs` on type `i32`
+  neg_scalar_float_methods.stv:22:15: `i32` has no `abs`
+  fix: correct the spelling, or convert the value to a type that has `abs` (`stave explain E0208`)
+neg_scalar_float_methods.stv:23:15: error[E0208]: no method or field `clamp` on type `i32`
+  neg_scalar_float_methods.stv:23:15: `i32` has no `clamp`
+  fix: correct the spelling, or convert the value to a type that has `clamp` (`stave explain E0208`)
+neg_scalar_float_methods.stv:28:15: error[E0208]: no method or field `scan_add` on type `f32`
+  neg_scalar_float_methods.stv:28:15: `f32` has no `scan_add`
+  fix: correct the spelling, or convert the value to a type that has `scan_add` (`stave explain E0208`)
+neg_scalar_float_methods.stv:29:15: error[E0208]: no method or field `min_x86` on type `f32`
+  neg_scalar_float_methods.stv:29:15: `f32` has no `min_x86`
+  fix: correct the spelling, or convert the value to a type that has `min_x86` (`stave explain E0208`)
+neg_scalar_float_methods.stv:30:15: error[E0208]: no method or field `max_x86` on type `f64`
+  neg_scalar_float_methods.stv:30:15: `f64` has no `max_x86`
+  fix: correct the spelling, or convert the value to a type that has `max_x86` (`stave explain E0208`)
+neg_scalar_float_methods.stv:35:19: error[E0201]: mismatched types: expected `f32`, found `f64`
+  neg_scalar_float_methods.stv:35:19: this is `f64`
+  fix: convert explicitly: `b as~ f32` (plain `as` from `f64` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit neg_scalar_float_methods.stv:35:19 (1 byte): "b as~ f32"
+neg_scalar_float_methods.stv:36:24: error[E0201]: mismatched types: expected `f32`, found `f64`
+  neg_scalar_float_methods.stv:36:24: this is `f64`
+  fix: convert explicitly: `b as~ f32` (plain `as` from `f64` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit neg_scalar_float_methods.stv:36:24 (1 byte): "b as~ f32"
+neg_scalar_float_methods.stv:37:26: error[E0201]: mismatched types: expected `f32`, found `f64`
+  neg_scalar_float_methods.stv:37:26: this is `f64`
+  fix: convert explicitly: `b as~ f32` (plain `as` from `f64` can lose information, E0204; `as%` wraps or truncates, `as|` saturates, `as~` rounds)
+  edit neg_scalar_float_methods.stv:37:26 (1 byte): "b as~ f32"
+neg_scalar_float_methods.stv:38:18: error[E0201]: `a.fma` takes 2 arguments, found 1
+  neg_scalar_float_methods.stv:38:18: wrong number of arguments
+  fix: pass exactly 2 arguments
+neg_scalar_float_methods.stv:39:18: error[E0201]: `a.abs` takes 0 arguments, found 1
+  neg_scalar_float_methods.stv:39:18: wrong number of arguments
+  fix: pass exactly 0 arguments
 === conformance/types/neg_slice_align_and_const_arg_literals.stv exit 1
 -- stderr --
 neg_slice_align_and_const_arg_literals.stv:15:19: error[E0203]: literal `16abc` is malformed
@@ -17867,6 +18257,38 @@ neg_slice_align_and_const_arg_literals.stv:30:13: error[E0201]: mismatched types
 neg_slice_align_and_const_arg_literals.stv:31:13: error[E0201]: mismatched types: expected `usize`, found `f64`
   neg_slice_align_and_const_arg_literals.stv:31:13: this is `f64`
   fix: write a value of type `usize` here, or change what requires `usize`
+=== conformance/types/neg_str_pat_exhaustive_dup.stv exit 1
+-- stderr --
+neg_str_pat_exhaustive_dup.stv:6:18: error[E0300]: non-exhaustive match on `&str`
+  neg_str_pat_exhaustive_dup.stv:6:18: not every value of `&str` is covered
+  fix: add arms for the missing variants or values, or a final `_` arm
+neg_str_pat_exhaustive_dup.stv:13:18: error[E0300]: non-exhaustive match on `Option<&str>`
+  neg_str_pat_exhaustive_dup.stv:13:18: not every value of `Option<&str>` is covered
+  fix: add arms for the missing variants or values, or a final `_` arm
+neg_str_pat_exhaustive_dup.stv:22:9: error[E0301]: unreachable match arm
+  neg_str_pat_exhaustive_dup.stv:22:9: this arm never matches
+  neg_str_pat_exhaustive_dup.stv:21:9: earlier arm that already covers it
+  fix: remove this arm, or move it before the arm that covers it
+neg_str_pat_exhaustive_dup.stv:30:9: error[E0301]: unreachable match arm
+  neg_str_pat_exhaustive_dup.stv:30:9: this arm never matches
+  neg_str_pat_exhaustive_dup.stv:29:9: earlier arm that already covers it
+  fix: remove this arm, or move it before the arm that covers it
+neg_str_pat_exhaustive_dup.stv:32:9: error[E0301]: unreachable match arm
+  neg_str_pat_exhaustive_dup.stv:32:9: this arm never matches
+  neg_str_pat_exhaustive_dup.stv:31:9: earlier arm that already covers it
+  fix: remove this arm, or move it before the arm that covers it
+neg_str_pat_exhaustive_dup.stv:34:9: error[E0301]: unreachable match arm
+  neg_str_pat_exhaustive_dup.stv:34:9: this arm never matches
+  neg_str_pat_exhaustive_dup.stv:33:9: earlier arm that already covers it
+  fix: remove this arm, or move it before the arm that covers it
+neg_str_pat_exhaustive_dup.stv:36:9: error[E0301]: unreachable match arm
+  neg_str_pat_exhaustive_dup.stv:36:9: this arm never matches
+  neg_str_pat_exhaustive_dup.stv:35:9: earlier arm that already covers it
+  fix: remove this arm, or move it before the arm that covers it
+neg_str_pat_exhaustive_dup.stv:44:9: error[E0301]: unreachable match arm
+  neg_str_pat_exhaustive_dup.stv:44:9: this arm never matches
+  neg_str_pat_exhaustive_dup.stv:43:17: earlier arm that already covers it
+  fix: remove this arm, or move it before the arm that covers it
 === conformance/types/neg_type_alias_ctors.stv exit 1
 -- stderr --
 neg_type_alias_ctors.stv:20:26: error[E0201]: `Unit` takes 0 generic arguments, found 1
@@ -18320,33 +18742,24 @@ static_mutex_once.stv:23:31: main.main.3: trap
 static_mutex_once.stv:25:45: main.main.4: none
 === conformance/types/static_neg_e0413_refs.stv exit 1
 -- stderr --
-static_neg_e0413_refs.stv:12:15: error[E0413]: static `NAMES` has reference or view type `[&str; 3]`
-  static_neg_e0413_refs.stv:12:15: borrowed type in a static
-  fix: give `NAMES` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
-static_neg_e0413_refs.stv:13:14: error[E0413]: static `GRID` has reference or view type `[[&str; 2]; 2]`
-  static_neg_e0413_refs.stv:13:14: borrowed type in a static
-  fix: give `GRID` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
-static_neg_e0413_refs.stv:14:14: error[E0413]: static `PAIR` has reference or view type `(u32, &str)`
-  static_neg_e0413_refs.stv:14:14: borrowed type in a static
-  fix: give `PAIR` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
-static_neg_e0413_refs.stv:15:15: error[E0413]: static `MAYBE` has reference or view type `Option<&str>`
-  static_neg_e0413_refs.stv:15:15: borrowed type in a static
-  fix: give `MAYBE` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
-static_neg_e0413_refs.stv:16:15: error[E0413]: static `NAMED` has reference or view type `Named`
-  static_neg_e0413_refs.stv:16:15: borrowed type in a static
-  fix: give `NAMED` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
-static_neg_e0413_refs.stv:17:15: error[E0413]: static `SLICE` has reference or view type `&[u8]`
-  static_neg_e0413_refs.stv:17:15: borrowed type in a static
-  fix: give `SLICE` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
-static_neg_e0413_refs.stv:18:13: error[E0413]: static `PTR` has reference or view type `&u32`
-  static_neg_e0413_refs.stv:18:13: borrowed type in a static
-  fix: give `PTR` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
-static_neg_e0413_refs.stv:19:14: error[E0413]: static `FUNC` has reference or view type `fn() -> u32`
-  static_neg_e0413_refs.stv:19:14: borrowed type in a static
-  fix: give `FUNC` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
-static_neg_e0413_refs.stv:20:13: error[E0413]: const `LIST` has reference or view type `[&str; 2]`
-  static_neg_e0413_refs.stv:20:13: borrowed type in a const
-  fix: give `LIST` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only `&str` from a string literal or another such const may be borrowed)
+static_neg_e0413_refs.stv:18:15: error[E0413]: static `SLICE` has reference or view type `&[u8]`
+  static_neg_e0413_refs.stv:18:15: borrowed type in a static
+  fix: give `SLICE` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+static_neg_e0413_refs.stv:19:13: error[E0413]: static `PTR` has reference or view type `&u32`
+  static_neg_e0413_refs.stv:19:13: borrowed type in a static
+  fix: give `PTR` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+static_neg_e0413_refs.stv:20:14: error[E0413]: static `FUNC` has reference or view type `fn() -> u32`
+  static_neg_e0413_refs.stv:20:14: borrowed type in a static
+  fix: give `FUNC` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+static_neg_e0413_refs.stv:22:22: error[E0413]: const `BAD_SLICE_ARR` has reference or view type `[&[u8]; 1]`
+  static_neg_e0413_refs.stv:22:22: borrowed type in a const
+  fix: give `BAD_SLICE_ARR` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+static_neg_e0413_refs.stv:23:20: error[E0413]: const `BAD_PTR_ARR` has reference or view type `[&u32; 1]`
+  static_neg_e0413_refs.stv:23:20: borrowed type in a const
+  fix: give `BAD_PTR_ARR` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+static_neg_e0413_refs.stv:24:18: error[E0413]: static `BAD_VIEW` has reference or view type `BadView`
+  static_neg_e0413_refs.stv:24:18: borrowed type in a static
+  fix: give `BAD_VIEW` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
 === conformance/types/static_neg_e0417.stv exit 1
 -- stderr --
 static_neg_e0417.stv:15:11: error[E0417]: `static` of type `Slot`, which is not `Sync`
@@ -18538,6 +18951,32 @@ type_height_built.stv:44:11: error[E0005]: type nested deeper than 1000 levels
 type_height_built.stv:52:17: error[E0005]: type nested deeper than 1000 levels
   type_height_built.stv:52:17: this type reaches nesting depth 1001
   fix: nest the type less deeply: hold the inner part behind a reference, pointer, or `Box`, or split it into several fields
+=== conformance/types/uninit_let_neg.stv exit 1
+-- stderr --
+uninit_let_neg.stv:10:5: error[E0220]: `let` declaration without an initializer requires a type annotation
+  uninit_let_neg.stv:10:5: missing `: <Type>` or `= <Expr>`
+  fix: give a type annotation (`let x: T;`) or an initializer (`let x = ..;`)
+uninit_let_neg.stv:14:5: error[E0220]: `let` declaration without an initializer requires a type annotation
+  uninit_let_neg.stv:14:5: missing `: <Type>` or `= <Expr>`
+  fix: give a type annotation (`let x: T;`) or an initializer (`let x = ..;`)
+uninit_let_neg.stv:18:5: error[E0220]: `let` declaration without an initializer requires a type annotation
+  uninit_let_neg.stv:18:5: missing `: <Type>` or `= <Expr>`
+  fix: give a type annotation (`let x: T;`) or an initializer (`let x = ..;`)
+uninit_let_neg.stv:22:9: error[E0220]: uninitialized `let` requires a single identifier binding
+  uninit_let_neg.stv:22:9: pattern cannot be declared without an initializer
+  fix: bind a plain identifier (`let x: T;` or `let mut x: T;`), or give an initializer (`let .. = ..;`)
+uninit_let_neg.stv:26:9: error[E0220]: uninitialized `let` requires a single identifier binding
+  uninit_let_neg.stv:26:9: pattern cannot be declared without an initializer
+  fix: bind a plain identifier (`let x: T;` or `let mut x: T;`), or give an initializer (`let .. = ..;`)
+uninit_let_neg.stv:30:9: error[E0220]: uninitialized `let` requires a single identifier binding
+  uninit_let_neg.stv:30:9: pattern cannot be declared without an initializer
+  fix: bind a plain identifier (`let x: T;` or `let mut x: T;`), or give an initializer (`let .. = ..;`)
+uninit_let_neg.stv:34:9: error[E0220]: uninitialized `let` requires a single identifier binding
+  uninit_let_neg.stv:34:9: pattern cannot be declared without an initializer
+  fix: bind a plain identifier (`let x: T;` or `let mut x: T;`), or give an initializer (`let .. = ..;`)
+uninit_let_neg.stv:38:9: error[E0220]: uninitialized `let` requires a single identifier binding
+  uninit_let_neg.stv:38:9: pattern cannot be declared without an initializer
+  fix: bind a plain identifier (`let x: T;` or `let mut x: T;`), or give an initializer (`let .. = ..;`)
 === conformance/types/unsafe_ops.stv exit 1
 -- stderr --
 unsafe_ops.stv:9:12: error[E0803]: unsafe operation outside `unsafe(..)`
@@ -18589,7 +19028,7 @@ views.stv:11:16: error[E0410]: field `l` has reference or view type `Lex`, but `
   fix: declare `Holds` as `view struct` or `view enum`, or give `l` an owned type
 views.stv:15:12: error[E0413]: const `REF` has reference or view type `&u32`
   views.stv:15:12: borrowed type in a const
-  fix: give `REF` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only `&str` from a string literal or another such const may be borrowed)
+  fix: give `REF` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
 views.stv:23:15: error[E0414]: `&u32` is a view, but parameter `T` of `main.W` has no `view` bound
   views.stv:23:15: view type argument
   views.stv:21:10: `T` declared here
@@ -18627,10 +19066,10 @@ closure_neg_e0412.stv:7:9: error[E0412]: view of type `fn() -> u32` passed to `f
 -- stderr --
 closure_neg_e0413.stv:7:10: error[E0413]: const `F` has reference or view type `fn() -> u32`
   closure_neg_e0413.stv:7:10: borrowed type in a const
-  fix: give `F` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only `&str` from a string literal or another such const may be borrowed)
+  fix: give `F` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
 closure_neg_e0413.stv:9:11: error[E0413]: static `G` has reference or view type `fn() -> u32`
   closure_neg_e0413.stv:9:11: borrowed type in a static
-  fix: give `G` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
+  fix: give `G` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
 === conformance/views/closure_neg_e0501_coerced.stv exit 1
 -- stderr --
 closure_neg_e0501_coerced.stv:10:5: error[E0501]: cannot drop `x`: it has a live `&` borrow
@@ -20457,21 +20896,21 @@ neg_e0412_forget.stv:25:9: error[E0412]: view of type `fn(u32) -> u32` passed to
   fix: remove the `forget` call and let the view go out of scope
 === conformance/views/neg_e0413_globals.stv exit 1
 -- stderr --
-neg_e0413_globals.stv:9:12: error[E0413]: const `REF` has reference or view type `&u32`
-  neg_e0413_globals.stv:9:12: borrowed type in a const
-  fix: give `REF` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only `&str` from a string literal or another such const may be borrowed)
-neg_e0413_globals.stv:10:14: error[E0413]: const `BYTES` has reference or view type `&[u8]`
-  neg_e0413_globals.stv:10:14: borrowed type in a const
-  fix: give `BYTES` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only `&str` from a string literal or another such const may be borrowed)
-neg_e0413_globals.stv:11:12: error[E0413]: const `LEX` has reference or view type `Lexer`
-  neg_e0413_globals.stv:11:12: borrowed type in a const
-  fix: give `LEX` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only `&str` from a string literal or another such const may be borrowed)
-neg_e0413_globals.stv:12:13: error[E0413]: const `PAIR` has reference or view type `(u32, &str)`
-  neg_e0413_globals.stv:12:13: borrowed type in a const
-  fix: give `PAIR` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only `&str` from a string literal or another such const may be borrowed)
-neg_e0413_globals.stv:13:14: error[E0413]: static `LAST` has reference or view type `Option<&u8>`
-  neg_e0413_globals.stv:13:14: borrowed type in a static
-  fix: give `LAST` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
+neg_e0413_globals.stv:10:12: error[E0413]: const `REF` has reference or view type `&u32`
+  neg_e0413_globals.stv:10:12: borrowed type in a const
+  fix: give `REF` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+neg_e0413_globals.stv:11:14: error[E0413]: const `BYTES` has reference or view type `&[u8]`
+  neg_e0413_globals.stv:11:14: borrowed type in a const
+  fix: give `BYTES` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+neg_e0413_globals.stv:14:16: error[E0413]: const `PTR_BOX` has reference or view type `PtrBox`
+  neg_e0413_globals.stv:14:16: borrowed type in a const
+  fix: give `PTR_BOX` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+neg_e0413_globals.stv:15:22: error[E0413]: const `BAD_SLICE_ARR` has reference or view type `[&[u8]; 1]`
+  neg_e0413_globals.stv:15:22: borrowed type in a const
+  fix: give `BAD_SLICE_ARR` an owned type (an array `[T; N]` instead of `&[T]`), or build the value in a function (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
+neg_e0413_globals.stv:16:14: error[E0413]: static `LAST` has reference or view type `Option<&u8>`
+  neg_e0413_globals.stv:16:14: borrowed type in a static
+  fix: give `LAST` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
 === conformance/views/neg_e0414_bound_noview.stv exit 1
 -- stderr --
 neg_e0414_bound_noview.stv:24:5: error[E0414]: `Slot<&u32>` is a view, but parameter `S` of `main.through_bound` has no `view` bound
@@ -20565,7 +21004,7 @@ neg_e0414_impl_params.stv:67:5: error[E0901]: `Slot<&u32>` does not implement `M
   fix: implement `Merge` for `Slot<&u32>`, or pass a type that implements it
 neg_e0414_impl_params.stv:70:16: error[E0414]: `&u32` is a view, but parameter `T` of `std.slice.impl` has no `view` bound
   neg_e0414_impl_params.stv:70:16: view type argument
-  <ROOT>/std/slice.stv:2729:6: `T` declared here
+  <ROOT>/std/slice.stv:2768:6: `T` declared here
   fix: add the bound `T: view` to `std.slice.impl`, or pass an owned type
 neg_e0414_impl_params.stv:71:20: error[E0206]: operator `+` is not defined for `Slot<&u32>`
   neg_e0414_impl_params.stv:71:20: `+` on `Slot<&u32>`
@@ -20934,7 +21373,7 @@ safecpp_guard_escape.stv:12:12: error[E0510]: returned value borrows from `gs`, 
   fix: write `from gs` after the return type, or return a value that borrows nothing
 safecpp_guard_escape.stv:15:17: error[E0413]: static `CURRENT` has reference or view type `Option<Guard>`
   safecpp_guard_escape.stv:15:17: borrowed type in a static
-  fix: give `CURRENT` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
+  fix: give `CURRENT` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
 safecpp_guard_escape.stv:18:12: error[E0510]: returned value borrows from `c`, but the signature has no `from` clause
   safecpp_guard_escape.stv:18:12: returned here
   safecpp_guard_escape.stv:17:24: return type without `from`: the result may borrow nothing
@@ -21032,7 +21471,7 @@ vec_neg_bound_sites.stv:62:5: error[E0901]: `Vec<&str>` does not implement `Merg
   fix: implement `Merge` for `Vec<&str>`, or pass a type that implements it
 vec_neg_bound_sites.stv:63:25: error[E0414]: `&str` is a view, but parameter `T` of `std.slice.impl` has no `view` bound
   vec_neg_bound_sites.stv:63:25: view type argument
-  <ROOT>/std/slice.stv:2729:6: `T` declared here
+  <ROOT>/std/slice.stv:2768:6: `T` declared here
   fix: add the bound `T: view` to `std.slice.impl`, or pass an owned type
 vec_neg_bound_sites.stv:64:11: error[E0414]: `&str` is a view, but parameter `T` of `main.push` has no `view` bound
   vec_neg_bound_sites.stv:64:11: view type argument
@@ -21170,7 +21609,7 @@ vec_neg_escape.stv:23:12: error[E0512]: returned value borrows local `v`
   fix: return an owned value, or borrow from a parameter named in the `from` clause
 vec_neg_escape.stv:26:11: error[E0413]: static `V` has reference or view type `Vec<&u32>`
   vec_neg_escape.stv:26:11: borrowed type in a static
-  fix: give `V` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only `&str` from a string literal may be borrowed)
+  fix: give `V` an owned type, or store a raw pointer (`*const T`, `*mut T`) and keep its pointee alive yourself (only static `&str`, `embed_bytes` `&[u8]`, and aggregates of those may be borrowed)
 vec_neg_escape.stv:29:9: error[E0412]: view of type `Vec<&u32>` passed to `forget`
   vec_neg_escape.stv:29:9: view argument
   fix: remove the `forget` call and let the view go out of scope

@@ -1,0 +1,102 @@
+//~ STDOUT vec_ergo.stdout
+// `Vec.filled`, `Vec.try_filled`, `Vec.resize`, `Vec.try_resize`, `Vec.from_slice`, and
+// `Vec.try_from_slice` across empty, single-alloc, grow/shrink, ZST, padded struct, view (`&u32`),
+// and OOM error-trace cases.
+import std.debug;
+import std.io;
+import std.vec;
+
+const HUGE: usize = 0x4000_0000_0000_0000;
+
+struct Pad {
+    pub a: u8,
+    pub b: u32,
+}
+
+impl Copy for Pad {}
+
+struct Z {}
+
+impl Copy for Z {}
+
+fn take_from_temp_slice(a: &u32, b: &u32) -> vec.Vec<&u32> from a + b {
+    let mut v = vec.Vec::<&u32>.new();
+    {
+        let arr: [&u32; 2] = [a, b];
+        v = vec.Vec::<&u32>.from_slice(&arr);
+    }
+    return v;
+}
+
+fn main() -> i32 {
+    // filled / try_filled
+    let e = vec.Vec::<u32>.filled(0, 99);
+    debug.assert(e.len() == 0 && e.capacity() == 0, "filled(0) makes no alloc");
+    let f1 = vec.Vec::<u32>.filled(1, 42);
+    debug.assert(f1.len() == 1 && f1[0] == 42, "filled(1)");
+    let f10 = vec.Vec::<u32>.try_filled(10, 7).unwrap();
+    debug.assert(f10.len() == 10 && f10.capacity() >= 10, "try_filled(10)");
+    for i in 0..10usize {
+        debug.assert(f10[i] == 7, "try_filled element");
+    }
+
+    // ZST filled & resize
+    let mut zv = vec.Vec::<Z>.filled(5, Z.{});
+    debug.assert(zv.len() == 5, "ZST filled");
+    zv.resize(9, Z.{});
+    debug.assert(zv.len() == 9, "ZST grow");
+    zv.resize(2, Z.{});
+    debug.assert(zv.len() == 2, "ZST shrink");
+
+    // Padded Copy struct
+    let pv = vec.Vec::<Pad>.filled(4, Pad.{ a: 3, b: 101 });
+    debug.assert(pv.len() == 4 && pv[0].a == 3 && pv[3].b == 101, "padded filled");
+
+    // resize / try_resize
+    let mut r = vec.Vec::<u32>.new();
+    r.resize(0, 1);
+    debug.assert(r.len() == 0 && r.capacity() == 0, "resize 0->0");
+    r.resize(5, 11);
+    debug.assert(r.len() == 5 && r[0] == 11 && r[4] == 11, "resize 0->5");
+    r[2] = 99;
+    r.try_resize(8, 22).unwrap();
+    debug.assert(r.len() == 8 && r[0] == 11 && r[2] == 99 && r[5] == 22 && r[7] == 22, "try_resize 5->8");
+    r.resize(3, 55);
+    debug.assert(r.len() == 3 && r[0] == 11 && r[2] == 99, "resize 8->3");
+    r.resize(3, 77);
+    debug.assert(r.len() == 3 && r[2] == 99, "resize 3->3");
+
+    // try_resize OOM leaves Vec unchanged and restarts error trace at user site
+    let cap_before = r.capacity();
+    let oom_res = r.try_resize(HUGE, 5);
+    debug.assert(oom_res.is_err(), "try_resize HUGE fails");
+    debug.assert(r.len() == 3 && r.capacity() == cap_before && r[0] == 11 && r[2] == 99, "try_resize OOM unchanged");
+    let tr = debug.err_trace();
+    debug.assert(tr.origin().is_some(), "try_resize OOM sets origin");
+
+    let oom_filled = vec.Vec::<u64>.try_filled(HUGE, 1);
+    debug.assert(oom_filled.is_err(), "try_filled HUGE fails");
+
+    r.resize(0, 0);
+    debug.assert(r.is_empty(), "resize to 0");
+
+    // from_slice / try_from_slice
+    let empty_arr: [u32; 0] = [];
+    let fs0 = vec.Vec::<u32>.from_slice(&empty_arr);
+    debug.assert(fs0.len() == 0 && fs0.capacity() == 0, "from_slice empty");
+    let src: [Pad; 3] = [Pad.{ a: 1, b: 10 }, Pad.{ a: 2, b: 20 }, Pad.{ a: 3, b: 30 }];
+    let fsp = vec.Vec::<Pad>.try_from_slice(&src).unwrap();
+    debug.assert(fsp.len() == 3 && fsp[0].a == 1 && fsp[1].b == 20 && fsp[2].a == 3, "try_from_slice Pad");
+
+    // Views (`from val`, `from copy xs`)
+    let x: u32 = 10;
+    let y: u32 = 25;
+    let mut vr = vec.Vec::<&u32>.filled(2, &x);
+    vr.resize(4, &y);
+    debug.assert(*vr[0] == 10 && *vr[1] == 10 && *vr[2] == 25 && *vr[3] == 25, "view filled + resize");
+    let vt = take_from_temp_slice(&x, &y);
+    debug.assert(vt.len() == 2 && *vt[0] == 10 && *vt[1] == 25, "from_slice outlives slice borrow");
+
+    io.print("vec_ergo ok\n");
+    return 0;
+}

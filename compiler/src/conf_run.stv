@@ -1,7 +1,9 @@
 // The conformance runner of `stage1 test` (contracts/conformance-annotations.md "Test kinds and
 // pass rules"), with stage0's verdicts and report lines. A test builds once per `TARGET` (else
 // for `--target` or the host baseline), debug unless `ARGS --release`: `stage1 build`, `stage1
-// check` under `CHECK-ONLY`, lexing and parsing alone under `PARSE-ONLY` (exit 1 iff an error).
+// check` under `CHECK-ONLY` or for a library package (`kind = "lib"`, or `src/lib.stv` without
+// `src/main.stv`) with no run expectations, lexing and parsing alone under `PARSE-ONLY` (exit 1
+// iff an error).
 // A negative test passes iff the build exits 1 with exactly the annotated (severity, code, file,
 // line) multiset; a positive one iff it exits 0 with exactly the annotated warnings, and, as a
 // run test, its binary then runs from memory in the test's base directory (stdin `/dev/null`,
@@ -242,6 +244,7 @@ fn stage_of(code: u16) -> u8 {
     if code == 5 || code == 6 { return fmt_cmd.ST_TYPECK; }
     if code == 4 || (code >= 11 && code <= 14) || code == 30 || (code >= 19 && code <= 23) || (code >= 25 && code <= 28) { return fmt_cmd.ST_PARSE; }
     if code == 1002 || code == 1003 { return fmt_cmd.ST_READ; }
+    if code == 1004 { return fmt_cmd.ST_TYPECK; }
     if code == 108 || code == 211 || (code >= 215 && code <= 218) || code == 1401 || code == 1403 || code == 1405 || code == 1406 { return fmt_cmd.ST_LOWER; }
     if code == 1402 || code == 1404 || (code >= 1407 && code <= 1411) { return fmt_cmd.ST_TYPECK; }
     if code == 514 || code == 515 || code == 520 || code == 521 { return fmt_cmd.ST_TYPECK; }
@@ -769,6 +772,14 @@ fn judge_run_wasm(c: &conf_spec.Case, ts: &conf_spec.Spec, runner: &str, wasm: &
     }
 }
 
+// Whether test `c` with expectations `ts` defaults its conformance compile step to `check`
+// (explicit `CHECK-ONLY`, or a library package without run expectations).
+pub fn is_check_only(c: &conf_spec.Case, ts: &conf_spec.Spec) -> bool {
+    if ts.parse_only { return false; }
+    if ts.check_only { return true; }
+    return c.package && !ts.is_run() && files.is_lib_dir_bytes(c.raw());
+}
+
 // Builds test c for target tname ("": the host baseline) and judges it.
 fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option<string.String>, limit_ms: u64) -> Verdict {
     let tb = mem.str_bytes(tname);
@@ -782,7 +793,8 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
         Result.Ok(r) => { release = r; }
         Result.Err(m) => { return verdict(O_FAILED, f"harness: {m}"); }
     }
-    let mut b = build_cmd.Cli.defaults(!ts.check_only && !ts.parse_only);
+    let check_only = is_check_only(c, ts);
+    let mut b = build_cmd.Cli.defaults(!check_only && !ts.parse_only);
     b.conformance = true;
     b.parse_only = ts.parse_only || !front;
     b.release = release;
@@ -800,7 +812,7 @@ fn run_one(c: &conf_spec.Case, ts: &conf_spec.Spec, tname: &str, runner: &Option
     let obs = pick(&res.observed, &[0u8][0..0], P_ALL);
     if !front && !ts.parse_only { return judge_parsed_only(ts, tname, res.code, status, &obs); }
     let v = judge_build(ts, res.code, status, &obs);
-    if v.o != O_PASSED || ts.negative() || ts.check_only || ts.parse_only { return v; }
+    if v.o != O_PASSED || ts.negative() || check_only || ts.parse_only { return v; }
     let gated = gate_gpu_run(case_gpu_kind(c), gpu_run_enabled(), v);
     if gated.o != O_PASSED || !ts.is_run() { return gated; }
     let is_wasm = bytes.is_wasm_target(bytes.target_row(target.name.as_bytes()));

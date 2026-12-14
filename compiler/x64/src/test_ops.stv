@@ -362,3 +362,53 @@ test fn large_zst_stride_and_slot_align() {
         Result.Err(e) => { debug.assert(e.kind == cg.FK_UNSUPPORTED, "overaligned slot is unsupported"); }
     }
 }
+
+test fn scalar_float_math_v2_and_v3() {
+    let lines = [
+        "type t0 float 32",
+        "type t1 float 64",
+        "type t2 int s 32",
+        "main @0",
+        "fn @0 t.main() -> t2 {",
+        "b0():",
+        "  ret 0",
+        "}",
+        "fn @1 t.f32_v2(t0, t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0, %2: t0):",
+        "  %3 = abs t0 %0",
+        "  %4 = sqrt t0 %3",
+        "  %5 = floor t0 %4",
+        "  %6 = ceil t0 %5",
+        "  %7 = round t0 %6",
+        "  %8 = trunc t0 %7",
+        "  %9 = copysign t0 %8 %1",
+        "  %10 = min t0 %9 %1",
+        "  %11 = max t0 %10 %2",
+        "  %12 = min_num t0 %11 %0",
+        "  %13 = max_num t0 %12 %1",
+        "  %14 = fma t0 %13 %1 %2",
+        "  ret %14",
+        "}",
+        "fn @2 t.f64_fma_hw(t1, t1, t1) -> t1 needs(fma) {",
+        "b0(%0: t1, %1: t1, %2: t1):",
+        "  %3 = round t1 %0",
+        "  %4 = fma t1 %3 %1 %2",
+        "  ret %4",
+        "}",
+    ];
+    let ld = load_ir(&lines);
+    let mut cx = roles.ctx(&ld.m, false, features.baseline(ld.m.target));
+    cx.fma32_sym = 900;
+    cx.fma64_sym = 901;
+    let c1 = func.compile(&ld.m, &cx, 1).unwrap();
+    debug.assert(c1.code.relocs.len() == 1 && c1.code.relocs.as_slice()[0].sym == 900, "v2 scalar f32 fma calls fma32 stub");
+    // SSE4.1 roundss (0x66 0x0f 0x3a 0x0a)
+    let roundss: [u8; 4] = [0x66, 0x0f, 0x3a, 0x0a];
+    debug.assert(has_bytes(c1.code.code.as_slice(), &roundss), "v2 scalar floor/ceil/round/trunc uses roundss");
+
+    let c2 = func.compile(&ld.m, &cx, 2).unwrap();
+    debug.assert(c2.code.relocs.len() == 0, "needs(fma) emits hardware vfmadd213sd without stub reloc");
+    // VEX vfmadd213sd opcode byte 0xa9 in map 0x0F38 with W1.
+    let vfmadd_sd_opc: [u8; 1] = [0xa9];
+    debug.assert(has_bytes(c2.code.code.as_slice(), &vfmadd_sd_opc), "needs(fma) scalar f64 fma encodes vfmadd213sd");
+}

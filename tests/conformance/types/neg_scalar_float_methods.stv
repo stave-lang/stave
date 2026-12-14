@@ -1,0 +1,45 @@
+//~ CHECK-ONLY
+// Scalar float math methods exist on f32 and f64 only (`E0208` on f16/bf16/ints and vector-only
+// float ops; `E0201` on mismatched float width or wrong arity).
+fn bad_f16(x: f16) -> f16 {
+    let a = x.abs();               //~ ERROR E0208
+    let b = x.sqrt();              //~ ERROR E0208
+    let c = x.min(x);              //~ ERROR E0208
+    let d = x.clamp(x, x);         //~ ERROR E0208
+    if x.is_nan() { return a; }    //~ ERROR E0208
+    if x.is_finite() { return b; } //~ ERROR E0208
+    return c;
+}
+
+fn bad_bf16(x: bf16) -> bf16 {
+    let a = x.floor();    //~ ERROR E0208
+    let b = x.fma(x, x);  //~ ERROR E0208
+    let c = x.min_num(x); //~ ERROR E0208
+    return a;
+}
+
+fn bad_int(x: i32) -> i32 {
+    let a = x.abs();        //~ ERROR E0208
+    let b = x.clamp(0, 10); //~ ERROR E0208
+    return a;
+}
+
+fn bad_vec_only(x: f32, y: f64) -> f32 {
+    let a = x.scan_add(); //~ ERROR E0208
+    let b = x.min_x86(x); //~ ERROR E0208
+    let c = y.max_x86(y); //~ ERROR E0208
+    return a;
+}
+
+fn bad_args(a: f32, b: f64) -> f32 {
+    let c = a.min(b);        //~ ERROR E0201
+    let d = a.copysign(b);   //~ ERROR E0201
+    let e = a.clamp(0.0, b); //~ ERROR E0201
+    let f = a.fma(1.0);      //~ ERROR E0201
+    let g = a.abs(1.0);      //~ ERROR E0201
+    return c;
+}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -283,32 +283,123 @@ impl mb.Builder {
 
     // `let pat = init;`: the initializer, then the pattern bound to its value by move. `let _`
     // moves nothing.
+    // `let pat = init;`, `let [mut] x: T;`, or `let pat = init else { ... };`.
     fn f_let(&mut self, x: &mb.In, m: &mut mir.Mir, top: usize) {
         let s = self.f_n.as_slice()[top] as usize;
         let ks = x.tree.kids.row(s);
-        if self.f_ph.as_slice()[top] == 0 {
-            let mut init = NONE;
-            for j in 0..ks.len() {
-                let c = self.base + ks[j] as usize;
-                if init == NONE && consteval.is_expr_kind(consteval.kind(x.tree, c)) { init = c as% u32; }
-            }
+        let ph = self.f_ph.as_slice()[top];
+        if ph == 0 {
+            let init = consteval.expr_child(x.tree, self.base, s);
             if init == NONE {
                 self.pop_frame();
+                if !self.open() || ks.len() == 0 { return; }
+                let pat = self.base + ks[0] as usize;
+                let ty = x.loc[pat];
+                if !is_ty(ty) {
+                    self.unknown(mir.Q_TYPE);
+                    return;
+                }
+                let mutable = consteval.tk(x.t, x.tree.tok.as_slice()[pat]) == terminals.T_KW_MUT;
+                let fl = (if mutable then mir.LF_MUT else 0u16) | mir.LF_UNINIT;
+                let l = self.named_local(m, ty, mir.R_BIND, pat as% u32, fl);
+                let (sa, sb) = self.bind_tok(x, pat);
+                self.diag.set_local_span(self.body, l, sa, sb);
+                self.by_node.as_mut_slice()[pat - self.lo] = l;
+                self.sc_local.push(l);
                 return;
             }
+            let els = consteval.child(x.tree, self.base, s, K_BLOCK);
             self.f_ph.as_mut_slice()[top] = 1;
             self.f_a.as_mut_slice()[top] = init;
+            self.f_b.as_mut_slice()[top] = els;
             self.frame(mb.F_EXPR, init as usize);
             return;
         }
         let init = self.f_a.as_slice()[top] as usize;
+        let els = self.f_b.as_slice()[top];
         let pat = self.base + ks[0] as usize;
-        self.pop_frame();
+        if ph == 2 {
+            if self.open() { self.terminate(mir.T_UNREACHABLE, NONE, NONE); }
+            let hdr = self.le_stk.len() - 11;
+            let sl = self.le_stk.as_slice();
+            let local = sl[hdr];
+            let plo = sl[hdr + 1];
+            let pn = sl[hdr + 2];
+            let ty = sl[hdr + 3];
+            let b_match = sl[hdr + 4];
+            let os_nd = sl[hdr + 5];
+            let d0 = sl[hdr + 6];
+            let m0 = sl[hdr + 7];
+            let os_dp = sl[hdr + 8];
+            let nt = sl[hdr + 9] as usize;
+            let nm = sl[hdr + 10] as usize;
+            let mbase = hdr - nm;
+            let tbase = mbase - nt;
+            self.os_node.push(os_nd);
+            self.os_drops.push(d0);
+            self.os_made.push(m0);
+            self.os_depth.push(os_dp);
+            self.temps.extend_from_slice(&sl[tbase..mbase]);
+            self.made.extend_from_slice(&sl[mbase..hdr]);
+            self.le_stk.truncate(tbase);
+            self.pop_frame();
+            self.switch_to(b_match);
+            self.bind_let_else_pat(x, m, pat, local, plo, pn, ty, init);
+            return;
+        }
         let tag = self.v_tag.as_slice()[self.v_tag.len() - 1];
         if tag == mb.V_NEVER || !self.open() {
             self.pop_value();
+            self.pop_frame();
             return;
         }
+        if els != NONE {
+            if !self.place_of(x, m, init) {
+                self.pop_frame();
+                return;
+            }
+            let vi = self.v_tag.len() - 1;
+            let local = self.v_local.as_slice()[vi];
+            let plo = self.v_plo.as_slice()[vi];
+            let pn = self.v_pn.as_slice()[vi];
+            let ty = self.v_ty.as_slice()[vi];
+            self.pop_value();
+            self.test_pattern(x, m, pat, local, plo, pn, ty);
+            let b_match = self.new_block();
+            let b_else = self.new_block();
+            self.terminate(mir.T_BRANCH, b_match, b_else);
+            self.switch_to(b_else);
+            let i = self.os_node.len() - 1;
+            let d0 = self.os_drops.as_slice()[i] as usize;
+            let m0 = self.os_made.as_slice()[i] as usize;
+            let sc0 = self.sc_lo.len();
+            let os_nd = self.os_node.as_slice()[i];
+            let os_dp = self.os_depth.as_slice()[i];
+            let nt = self.temps.len() - d0;
+            let nm = self.made.len() - m0;
+            self.le_stk.extend_from_slice(&self.temps.as_slice()[d0..self.temps.len()]);
+            self.le_stk.extend_from_slice(&self.made.as_slice()[m0..self.made.len()]);
+            self.le_stk.push(local);
+            self.le_stk.push(plo);
+            self.le_stk.push(pn);
+            self.le_stk.push(ty);
+            self.le_stk.push(b_match);
+            self.le_stk.push(os_nd);
+            self.le_stk.push(d0 as% u32);
+            self.le_stk.push(m0 as% u32);
+            self.le_stk.push(os_dp);
+            self.le_stk.push(nt as% u32);
+            self.le_stk.push(nm as% u32);
+            let els_tok = x.tree.tok.as_slice()[els as usize];
+            self.exit_path_span(x, m, sc0, i, d0, m0, true, mir.DP_JUMP, els_tok, els_tok, els_tok);
+            self.temps.truncate(d0);
+            self.made.truncate(m0);
+            self.close_stmts(i);
+            self.f_ph.as_mut_slice()[top] = 2;
+            self.frame(mb.F_BLOCK, els as usize);
+            return;
+        }
+        self.pop_frame();
         let inner = consteval.peel_parens(x.tree, x.t, x.mate, self.base, pat);
         if consteval.tk(x.t, x.tree.tok.as_slice()[inner]) == terminals.T_UNDERSCORE {
             if tag == mb.V_PLACE {
@@ -1229,9 +1320,9 @@ impl mb.Builder {
         } else if k == tc_facts.T_VARIANT || k == tc_facts.T_STRUCT {
             self.operands(n, list, count, OM_MAKE, r);
         } else if k == tc_facts.T_BIFN {
-            // a type query evaluates nothing
+            // a type query or `embed_bytes` evaluates to a constant with no runtime value flow
             let s = x.fx.decl.as_slice()[r as usize];
-            if s != NONE && count == 0 && (s == x.q_size || s == x.q_align || s == x.q_drop) {
+            if s != NONE && ((count == 0 && (s == x.q_size || s == x.q_align || s == x.q_drop)) || (count == 1 && s == x.q_embed)) {
                 self.value(mb.V_CONST, 0, 0, 0, NONE);
             } else {
                 self.chain_step(x, m, n, p, u, kid);

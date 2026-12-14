@@ -536,3 +536,30 @@ test fn uses_built() {
     debug.assert(reports(&r, "n_loop_late", U_N_LOOP_LATE), "a use before the move in the loop body");
     debug.assert(reports(&r, "i_plain", "") && reports(&r, "i_branch", "") && reports(&r, "i_loop", ""), "no use after a move in the others");
 }
+
+test fn uninit_copy_atoms_and_let_else_drops() {
+    let src = "struct D { pub id: u32 }\nimpl Drop for D { fn drop(&mut self) {} }\nenum E { A(D), None }\nfn copy_uninit() -> u32 {\n    let x: u32;\n    x = 7;\n    return x;\n}\nfn le_drop(o: E) -> u32 {\n    let E.A(d) = if true then o else E.None else { return 0; };\n    return d.id;\n}\nfn main() -> i32 { return 0; }\n";
+    let r = test_mir_build.run_src(src);
+    let bc = body_of(&r, "copy_uninit");
+    debug.assert(r.m.state.as_slice()[bc] == mir.S_OK, "copy_uninit MIR builds cleanly");
+    let at_c = mir_init.atoms_of(&r.m, bc).unwrap();
+    debug.assert(at_c.local.len() >= 1, "uninit-declared Copy local is an init atom");
+
+    let bl = body_of(&r, "le_drop");
+    debug.assert(r.m.state.as_slice()[bl] == mir.S_OK, "le_drop MIR builds cleanly");
+    let d0 = r.m.lo(bl, mir.P_DROP);
+    let d1 = r.m.hi(bl, mir.P_DROP);
+    let mut saw_jump = false;
+    let mut saw_end = false;
+    for d in d0..d1 {
+        if r.m.d_point.as_slice()[d] == mir.DP_JUMP && r.m.d_owner.as_slice()[d] == mir.DO_TEMP {
+            debug.assert(r.m.d_runs.as_slice()[d] == mir.RUNS_ALWAYS, "else edge drops temp scrutinee always");
+            saw_jump = true;
+        }
+        if r.m.d_point.as_slice()[d] == mir.DP_END && r.m.d_owner.as_slice()[d] == mir.DO_TEMP {
+            debug.assert(r.m.d_runs.as_slice()[d] == mir.RUNS_NEVER, "match edge marks moved temp scrutinee never");
+            saw_end = true;
+        }
+    }
+    debug.assert(saw_jump && saw_end, "expected DP_JUMP ALWAYS and DP_END NEVER for let-else scrutinee temp");
+}

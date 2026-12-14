@@ -24,7 +24,7 @@ fn is_wrap_sat(op: u16) -> bool {
 // Never traps and has no effect besides its result. `float`: the result is a float; `fixed`: a
 // `get` / `set` that cannot trap.
 fn is_pure(op: u16, float: bool, fixed: bool) -> bool {
-    if is_arith(op) { return float; }
+    if is_arith(op) || vtypes.is_float_math(op) { return float; }
     if op == tk.IR_T_KW_GET || op == tk.IR_T_KW_SET { return fixed; }
     if is_wrap_sat(op) || vtypes.is_compare(op) || opfam.is_cast(op) { return true; }
     if op == tk.IR_T_SHL_DOT_WRAP || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR || op == tk.IR_T_KW_NOT { return true; }
@@ -102,6 +102,7 @@ impl cg.Cg {
             if is_pure(op, float, fixed) { return Result.Ok(()); }
         }
         if is_arith(op) || is_wrap_sat(op) || op == tk.IR_T_KW_AND || op == tk.IR_T_KW_OR || op == tk.IR_T_KW_XOR { return self.inst_arith(i, op, a); }
+        if vtypes.is_float_math(op) { return self.inst_float_math(i, op, a); }
         if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
             let rt = self.need_ty(i)?;
             match self.sk(rt) {
@@ -193,6 +194,26 @@ impl cg.Cg {
         }
         if is_arith(op) { return Result.Err(cg.unsup("arithmetic on this type")); }
         return Result.Err(cg.bad("int op on a non-int type"));
+    }
+
+    // Scalar `f32` / `f64` built-in math ops.
+    fn inst_float_math(&mut self, i: u32, op: u16, a: cg.Args) -> Result<(), cg.Fault> {
+        let rt = self.need_ty(i)?;
+        let v = self.need_res(i)?;
+        match self.sk(rt) {
+            Option.Some(k) => {
+                match k {
+                    cg.Sk.Float(f) => {
+                        if f == vtypes.F32 { return self.float_math(op, inst.Prec.F32, a, v); }
+                        if f == vtypes.F64 { return self.float_math(op, inst.Prec.F64, a, v); }
+                        return Result.Err(cg.unsup("float op on this type"));
+                    }
+                    _ => {}
+                }
+            }
+            Option.None => {}
+        }
+        return Result.Err(cg.bad("float op on a non-float type"));
     }
 
     // `call`: the callee is a fn item.

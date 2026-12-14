@@ -1,0 +1,34 @@
+//~ CHECK-ONLY
+// Borrow-check enforcement of `Vec.filled`, `Vec.resize`, and `Vec.from_slice` origin clauses.
+import std.vec;
+
+fn filled_escapes_local() -> vec.Vec<&u32> {
+    let x: u32 = 7;
+    return vec.Vec::<&u32>.filled(3, &x); //~ ERROR E0512
+}
+
+fn filled_keeps_loan() -> u32 {
+    let mut x: u32 = 7;
+    let v = vec.Vec::<&u32>.filled(2, &x);
+    x = 9; //~ ERROR E0501
+    return *v[0];
+}
+
+fn resize_stores_local() -> vec.Vec<&u32> {
+    let x: u32 = 5;
+    let mut v = vec.Vec::<&u32>.new();
+    v.resize(2, &x);
+    return v; //~ ERROR E0512
+}
+
+fn resize_without_from(v: &mut vec.Vec<&u32>, x: &u32) {
+    v.resize(4, x); //~ ERROR E0513
+}
+
+fn from_slice_keeps_element_loan() -> u32 {
+    let mut x: u32 = 1;
+    let arr: [&u32; 2] = [&x, &x];
+    let v = vec.Vec::<&u32>.from_slice(&arr);
+    x = 2; //~ ERROR E0501
+    return *v[1];
+}

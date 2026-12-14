@@ -1,0 +1,53 @@
+//~ STDOUT run_scalar_fma.stdout
+//~ TARGET x86_64-linux-v2
+//~ TARGET x86_64-linux-v3
+// Scalar `fma` across dispatch arms: `fma` (native vfmadd213ss/sd) vs `_` (v2 software FMA).
+import std.debug;
+import std.io;
+import std.mem;
+
+fn fma32_hw(a: f32, b: f32, c: f32) -> f32 needs(fma) {
+    return a.fma(b, c);
+}
+
+fn fma32_sw(a: f32, b: f32, c: f32) -> f32 {
+    return a.fma(b, c);
+}
+
+dispatch fn fma32(a: f32, b: f32, c: f32) -> f32 {
+    fma => fma32_hw,
+    _ => fma32_sw,
+}
+
+fn fma64_hw(a: f64, b: f64, c: f64) -> f64 needs(fma) {
+    return a.fma(b, c);
+}
+
+fn fma64_sw(a: f64, b: f64, c: f64) -> f64 {
+    return a.fma(b, c);
+}
+
+dispatch fn fma64(a: f64, b: f64, c: f64) -> f64 {
+    fma => fma64_hw,
+    _ => fma64_sw,
+}
+
+fn main() -> i32 {
+    let x32 = 1.000244140625f32;
+    let c32 = -1.00048828125f32;
+    let d32 = fma32(x32, x32, c32);
+    let s32 = fma32_sw(x32, x32, c32);
+    debug.assert(mem.f32_bits(d32) == 0x3380_0000 && mem.f32_bits(d32) == mem.f32_bits(s32), "dispatch fma32 matches software");
+
+    let x64 = mem.f64_from_bits(0x3fb9_9999_9999_999a);
+    let b64 = 10.0f64;
+    let c64 = -1.0f64;
+    let d64 = fma64(x64, b64, c64);
+    let s64 = fma64_sw(x64, b64, c64);
+    debug.assert(mem.f64_bits(d64) == 0x3c90_0000_0000_0000 && mem.f64_bits(d64) == mem.f64_bits(s64), "dispatch fma64 matches software");
+
+    let b32_res = mem.f32_bits(d32);
+    let b64_res = mem.f64_bits(d64);
+    io.print(f"fma32={b32_res} fma64={b64_res}\n");
+    return 0;
+}

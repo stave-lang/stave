@@ -49,7 +49,7 @@ const B_END: u32 = 0xffff_fff0;
 
 // The names the table looks up, in the order of their k. The groups are what the guards below
 // test as ranges.
-const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to";
+const NAMES: &str = "len sqrt abs floor ceil round trunc scan_add copysign min_num max_num min_x86 max_x86 fma min max popcount clz scan_add_wrap andnot div_lanes mul_hi lookup abs_wrap reduce_add reduce_add_wrap reduce_min reduce_max reduce_and reduce_or reduce_add_ordered split widen_lo widen_hi narrow_wrap narrow_sat compress expand store store_masked scatter ctz mul_wide store_stream to_bits read write write_stream prefetch_read_l1 prefetch_read_l2 prefetch_read_l3 prefetch_read_nta prefetch_write_l1 prefetch_write_l2 prefetch_write_l3 prefetch_write_nta splat load load_masked gather join first_n all none select permute load_aligned store_aligned checked_add checked_sub checked_mul div_const bitcast to_vec rewiden align_to clamp is_nan is_finite";
 
 // `len` of an array, slice, or `str`: no parameters, `usize`.
 const K_LEN: u32 = 0;
@@ -121,6 +121,10 @@ const K_BITCAST: u32 = 72;
 const K_TO_VEC: u32 = 73;
 const K_REWIDEN: u32 = 74;
 const K_ALIGN_TO: u32 = 75;
+// Scalar f32 / f64 built-in methods: `clamp is_nan is_finite`.
+const K_CLAMP: u32 = 76;
+const K_IS_NAN: u32 = 77;
+const K_IS_FINITE: u32 = 78;
 
 // Whether x is a built-in of this table.
 pub fn is_builtin(x: u32) -> bool {
@@ -176,14 +180,15 @@ pub fn name(b: u32) -> &[u8] {
 
 // The built-in fns, in this order (stage0's `prim.Builtin`); which of them a name is, the
 // resolver decides (`decls.builtin_fn`).
-const FNS: &str = "size_of align_of needs_drop fence_stream soa_row_size soa_read soa_write";
+const FNS: &str = "size_of align_of needs_drop fence_stream embed_bytes soa_row_size soa_read soa_write";
 const F_SIZE_OF: usize = 0;
 const F_ALIGN_OF: usize = 1;
 const F_NEEDS_DROP: usize = 2;
 const F_FENCE: usize = 3;
-const F_ROW_SIZE: usize = 4;
-const F_READ: usize = 5;
-const F_WRITE: usize = 6;
+const F_EMBED_BYTES: usize = 4;
+const F_ROW_SIZE: usize = 5;
+const F_READ: usize = 6;
+const F_WRITE: usize = 7;
 
 // The names the table looks up, as interned strings (NONE: not in this program).
 pub struct Builtins {
@@ -217,6 +222,16 @@ impl Builtins {
         return s != NONE && self.fns.as_slice()[F_FENCE] == s;
     }
 
+    // Whether built-in fn s is `embed_bytes`.
+    pub fn is_embed(&self, s: u32) -> bool {
+        return s != NONE && self.fns.as_slice()[F_EMBED_BYTES] == s;
+    }
+
+    // Whether built-in fn s takes no generic params (`fence_stream`, `embed_bytes`).
+    pub fn is_plain_fn(&self, s: u32) -> bool {
+        return self.is_fence(s) || self.is_embed(s);
+    }
+
     // Whether built-in fn s asks a question of the type in its turbofish (`size_of`,
     // `align_of`, `needs_drop`): a concrete type must have a layout there.
     pub fn is_type_query(&self, s: u32) -> bool {
@@ -246,12 +261,17 @@ impl Builtins {
             k = k + 1;
         }
         if s == NONE || k == self.fns.len() { return UNK; }
-        if (k == F_FENCE) != (ty == NONE) { return types.ERR; }
+        if (k == F_FENCE || k == F_EMBED_BYTES) != (ty == NONE) { return types.ERR; }
         let us = tab.usize_t();
         let u8t = tab.int(false, types.W_8);
-        let ret = if k == F_FENCE || k == F_WRITE then tab.unit() else if k == F_READ then ty else if k == F_NEEDS_DROP then tab.key(types.TK_BOOL, 0, 0) else us;
+        let str_t = tab.key(types.TK_STR, 0, 0);
+        let rstr_t = tab.mk_ref(false, str_t);
+        let u8s_t = tab.key(types.TK_SLICE, u8t, 0);
+        let ru8s_t = tab.mk_ref(false, u8s_t);
+        let ret = if k == F_FENCE || k == F_WRITE then tab.unit() else if k == F_READ then ty else if k == F_NEEDS_DROP then tab.key(types.TK_BOOL, 0, 0) else if k == F_EMBED_BYTES then ru8s_t else us;
         let p = tab.mk_ptr(k == F_WRITE, u8t);
         tab.begin();
+        if k == F_EMBED_BYTES { tab.push(rstr_t); }
         if k == F_READ || k == F_WRITE {
             tab.push(p);
             tab.push(us);
@@ -262,7 +282,7 @@ impl Builtins {
         tab.push(0);
         tab.push(0);
         tab.push(0);
-        let np: u32 = if k == F_READ then 3 else if k == F_WRITE then 4 else 0;
+        let np: u32 = if k == F_EMBED_BYTES then 1 else if k == F_READ then 3 else if k == F_WRITE then 4 else 0;
         return tab.intern(types.TK_FN, np, 0);
     }
 }
@@ -394,6 +414,17 @@ pub fn shape(tab: &types.Table, t: u32) -> (u32, u32) {
     return (NONE, NONE);
 }
 
+// Whether c is scalar `f32` or `f64` (`f16` and `bf16` do not provide scalar math methods).
+fn scalar_float_ty(tab: &types.Table, c: u32) -> bool {
+    let f = tab.a_of(c);
+    return tab.tag_of(c) == types.TK_FLOAT && (f == 1 || f == 2);
+}
+
+// Whether built-in k is a scalar float method on `f32` / `f64`.
+fn scalar_float_ok(k: u32) -> bool {
+    return (k >= K_FLOAT0 && k < K_FLOAT1) || (k >= K_FLOAT2 && k <= K_FLOAT2 + 2) || (k >= K_FMA && k <= K_MAX) || k == K_CLAMP || k == K_IS_NAN || k == K_IS_FINITE;
+}
+
 // Whether the int method k exists on int type c.
 fn int_ok(tab: &types.Table, k: u32, c: u32) -> bool {
     let w = tab.b_of(c);
@@ -431,7 +462,7 @@ impl Builtins {
         } else if tag == types.TK_INT {
             ok = int_ok(tab, k, c);
         } else if tag == types.TK_FLOAT {
-            ok = k == K_STORE_STREAM;
+            ok = k == K_STORE_STREAM || (scalar_float_ty(tab, c) && scalar_float_ok(k));
         } else if tag == types.TK_PTR {
             let inner = tab.b_of(c);
             let mutable = tab.a_of(c) == 1;
@@ -485,8 +516,8 @@ impl Builtins {
         if k == K_LEN { return 0; }
         if k >= K_FLOAT0 && k <= K_FLOAT1 { return 0; }
         if k >= K_FLOAT2 && k <= K_FLOAT3 { return 1; }
-        if k == K_FMA { return 2; }
-        if k == K_MIN || k == K_MAX { return 1; }
+        if k == K_FMA || k == K_CLAMP { return 2; }
+        if k == K_MIN || k == K_MAX || k == K_IS_NAN || k == K_IS_FINITE { return if k == K_MIN || k == K_MAX then 1 else 0; }
         if k >= K_POPCOUNT && k <= K_SCAN_ADD_WRAP { return 0; }
         if k >= K_ANDNOT && k <= K_LOOKUP { return 1; }
         if k >= K_ABS_WRAP && k <= K_REDUCE_OR { return 0; }
@@ -583,7 +614,7 @@ impl Builtins {
             return tab.mk_ref(true, s);
         }
         if k == K_WRITE || k == K_WRITE_STREAM { return tab.b_of(c); }
-        if k == K_MUL_WIDE || (k == K_MUL_HI && tag == types.TK_INT) { return c; }
+        if k == K_MUL_WIDE || (k == K_MUL_HI && tag == types.TK_INT) || (tag == types.TK_FLOAT && scalar_float_ok(k)) { return c; }
         if k == K_FIRST_N { return tab.usize_t(); }
         if tag != types.TK_VECTOR { return UNK; }
         let lane = tab.a_of(c);
@@ -630,6 +661,7 @@ impl Builtins {
             tab.push(c);
             return tab.intern(types.TK_TUPLE, 0, 0);
         }
+        if k == K_IS_NAN || k == K_IS_FINITE { return tab.key(types.TK_BOOL, 0, 0); }
         if tag == types.TK_INT || tag == types.TK_FLOAT { return c; }
         if tag != types.TK_VECTOR && tag != types.TK_MASK { return UNK; }
         if k == K_SELECT { return UNK; }

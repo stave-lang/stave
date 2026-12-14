@@ -1,0 +1,200 @@
+//~ STDOUT math_ops.stdout
+// `std.math` constants, bit-exact `f64`/`f32` helpers (cross-checked against SIMD lanes),
+// `sqrt` edge cases (0, -0, subnormal, negative, inf, NaN, tricky rounding), and integer
+// `ilog2_*` / overflow-free `abs_diff_*` helpers.
+import std.debug;
+import std.io;
+import std.math;
+import std.mem;
+import std.num;
+
+fn bits64_eq(a: f64, b: f64) -> bool {
+    return mem.f64_bits(a) == mem.f64_bits(b);
+}
+
+fn bits32_eq(a: f32, b: f32) -> bool {
+    return mem.f32_bits(a) == mem.f32_bits(b);
+}
+
+fn simd_f64(x: f64) -> f64x2 {
+    return f64x2.splat(x);
+}
+
+fn simd_f32(x: f32) -> f32x4 {
+    return f32x4.splat(x);
+}
+
+fn lane0_64(v: f64x2) -> f64 {
+    let mut out: [f64; 2] = [0.0; 2];
+    v.store(&mut out, 0);
+    return out[0];
+}
+
+fn lane0_32(v: f32x4) -> f32 {
+    let mut out: [f32; 4] = [0.0; 4];
+    v.store(&mut out, 0);
+    return out[0];
+}
+
+fn check_constants() {
+    debug.assert(mem.f64_bits(math.PI) == 0x4009_21FB_5444_2D18, "PI");
+    debug.assert(mem.f64_bits(math.TAU) == 0x4019_21FB_5444_2D18, "TAU");
+    debug.assert(mem.f64_bits(math.FRAC_PI_2) == 0x3FF9_21FB_5444_2D18, "FRAC_PI_2");
+    debug.assert(mem.f64_bits(math.FRAC_PI_4) == 0x3FE9_21FB_5444_2D18, "FRAC_PI_4");
+    debug.assert(mem.f64_bits(math.E) == 0x4005_BF0A_8B14_5769, "E");
+    debug.assert(mem.f64_bits(math.LN_2) == 0x3FE6_2E42_FEFA_39EF, "LN_2");
+    debug.assert(mem.f64_bits(math.LN_10) == 0x4002_6BB1_BBB5_5516, "LN_10");
+    debug.assert(mem.f64_bits(math.LOG2_E) == 0x3FF7_1547_652B_82FE, "LOG2_E");
+    debug.assert(mem.f64_bits(math.LOG10_E) == 0x3FDB_CB7B_1526_E50E, "LOG10_E");
+    debug.assert(mem.f64_bits(math.SQRT_2) == 0x3FF6_A09E_667F_3BCD, "SQRT_2");
+    debug.assert(mem.f64_bits(math.INF) == 0x7FF0_0000_0000_0000, "INF");
+    debug.assert(mem.f64_bits(math.NEG_INF) == 0xFFF0_0000_0000_0000, "NEG_INF");
+    debug.assert(math.is_nan(math.NAN), "NAN");
+
+    debug.assert(mem.f32_bits(math.PI_F32) == 0x4049_0FDB, "PI_F32");
+    debug.assert(mem.f32_bits(math.TAU_F32) == 0x40C9_0FDB, "TAU_F32");
+    debug.assert(mem.f32_bits(math.FRAC_PI_2_F32) == 0x3FC9_0FDB, "FRAC_PI_2_F32");
+    debug.assert(mem.f32_bits(math.FRAC_PI_4_F32) == 0x3F49_0FDB, "FRAC_PI_4_F32");
+    debug.assert(mem.f32_bits(math.E_F32) == 0x402D_F854, "E_F32");
+    debug.assert(mem.f32_bits(math.LN_2_F32) == 0x3F31_7218, "LN_2_F32");
+    debug.assert(mem.f32_bits(math.LN_10_F32) == 0x4013_5D8E, "LN_10_F32");
+    debug.assert(mem.f32_bits(math.LOG2_E_F32) == 0x3FB8_AA3B, "LOG2_E_F32");
+    debug.assert(mem.f32_bits(math.LOG10_E_F32) == 0x3EDE_5BD9, "LOG10_E_F32");
+    debug.assert(mem.f32_bits(math.SQRT_2_F32) == 0x3FB5_04F3, "SQRT_2_F32");
+    debug.assert(mem.f32_bits(math.INF_F32) == 0x7F80_0000, "INF_F32");
+    debug.assert(mem.f32_bits(math.NEG_INF_F32) == 0xFF80_0000, "NEG_INF_F32");
+    debug.assert(math.is_nan_f32(math.NAN_F32), "NAN_F32");
+}
+
+fn check_f64_helpers() {
+    let snan = mem.f64_from_bits(0x7FF0_0000_0000_0001);
+    let neg_snan = mem.f64_from_bits(0xFFF1_2345_6789_ABCD);
+    let sub = mem.f64_from_bits(1);
+    let nz = -0.0f64;
+
+    debug.assert(math.is_nan(math.NAN) && math.is_nan(snan) && math.is_nan(neg_snan), "is_nan");
+    debug.assert(!math.is_nan(math.INF) && !math.is_nan(0.0) && !math.is_nan(sub), "not is_nan");
+    debug.assert(math.is_inf(math.INF) && math.is_inf(math.NEG_INF), "is_inf");
+    debug.assert(!math.is_inf(math.NAN) && !math.is_inf(1.0), "not is_inf");
+    debug.assert(math.is_finite(0.0) && math.is_finite(nz) && math.is_finite(sub) && math.is_finite(1e308), "is_finite");
+    debug.assert(!math.is_finite(math.INF) && !math.is_finite(math.NEG_INF) && !math.is_finite(math.NAN), "not is_finite");
+
+    debug.assert(bits64_eq(math.abs(nz), 0.0), "abs(-0.0)");
+    debug.assert(mem.f64_bits(math.abs(neg_snan)) == 0x7FF1_2345_6789_ABCD, "abs bit-exact");
+    debug.assert(bits64_eq(math.copysign(3.5, nz), -3.5) && bits64_eq(math.copysign(-3.5, 0.0), 3.5), "copysign");
+
+    let vals: [f64; 18] = [
+        0.0, -0.0, 0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.5, -1.5,
+        2.5, -2.5, 3.7, -3.2, 4503599627370495.5, -4503599627370495.5,
+        math.INF, math.NEG_INF,
+    ];
+    for i in 0..vals.len() {
+        let x = vals[i];
+        let v = simd_f64(x);
+        debug.assert(bits64_eq(math.floor(x), lane0_64(v.floor())), "floor == simd");
+        debug.assert(bits64_eq(math.ceil(x), lane0_64(v.ceil())), "ceil == simd");
+        debug.assert(bits64_eq(math.trunc(x), lane0_64(v.trunc())), "trunc == simd");
+        debug.assert(bits64_eq(math.round(x), lane0_64(v.round())), "round == simd");
+    }
+    debug.assert(math.is_nan(math.floor(snan)) && (mem.f64_bits(math.floor(snan)) & 0x0008_0000_0000_0000) != 0, "floor quiets sNaN");
+    debug.assert(math.is_nan(math.round(snan)) && (mem.f64_bits(math.round(snan)) & 0x0008_0000_0000_0000) != 0, "round quiets sNaN");
+
+    // min / max / clamp
+    debug.assert(bits64_eq(math.min(0.0, nz), nz) && bits64_eq(math.min(nz, 0.0), nz), "min(-0, +0) == -0");
+    debug.assert(bits64_eq(math.max(0.0, nz), 0.0) && bits64_eq(math.max(nz, 0.0), 0.0), "max(-0, +0) == +0");
+    debug.assert(math.is_nan(math.min(1.0, math.NAN)) && math.is_nan(math.min(math.NAN, 1.0)), "min NaN");
+    debug.assert(math.is_nan(math.max(1.0, math.NAN)) && math.is_nan(math.max(math.NAN, 1.0)), "max NaN");
+    debug.assert(math.clamp(5.0, 1.0, 10.0) == 5.0 && math.clamp(-2.0, 1.0, 10.0) == 1.0 && math.clamp(99.0, 1.0, 10.0) == 10.0, "clamp");
+    debug.assert(bits64_eq(math.clamp(-1.0, nz, 1.0), nz), "clamp -0.0 lower");
+    debug.assert(math.is_nan(math.clamp(math.NAN, 0.0, 1.0)), "clamp NaN");
+
+    // sqrt exact bit comparison against hardware/SIMD sqrt
+    let sq_vals: [f64; 14] = [
+        0.0, -0.0, 1.0, 2.0, 3.0, 4.0, 1.0000000000000002, 1.0000000000000004,
+        3.999999999999999, 5e-324, 2.225073858507201e-308, 1.7976931348623157e308,
+        math.INF, -1.0,
+    ];
+    for i in 0..sq_vals.len() {
+        let x = sq_vals[i];
+        let g = math.sqrt(x);
+        let r = lane0_64(simd_f64(x).sqrt());
+        if math.is_nan(r) {
+            debug.assert(math.is_nan(g), "sqrt NaN");
+        } else {
+            debug.assert(bits64_eq(g, r), "sqrt bit-exact with IEEE SIMD");
+        }
+    }
+    debug.assert(math.is_nan(math.sqrt(math.NEG_INF)) && math.is_nan(math.sqrt(snan)), "sqrt -inf / sNaN");
+}
+
+fn check_f32_helpers() {
+    let snan = mem.f32_from_bits(0x7F80_0001);
+    let neg_snan = mem.f32_from_bits(0xFF81_2345);
+    let sub = mem.f32_from_bits(1);
+    let nz = -0.0f32;
+
+    debug.assert(math.is_nan_f32(math.NAN_F32) && math.is_nan_f32(snan) && math.is_nan_f32(neg_snan), "is_nan_f32");
+    debug.assert(math.is_inf_f32(math.INF_F32) && math.is_inf_f32(math.NEG_INF_F32), "is_inf_f32");
+    debug.assert(math.is_finite_f32(0.0f32) && math.is_finite_f32(sub) && !math.is_finite_f32(math.INF_F32), "is_finite_f32");
+    debug.assert(bits32_eq(math.abs_f32(nz), 0.0f32) && mem.f32_bits(math.abs_f32(neg_snan)) == 0x7F81_2345, "abs_f32");
+    debug.assert(bits32_eq(math.copysign_f32(2.0f32, nz), -2.0f32), "copysign_f32");
+
+    let vals: [f32; 14] = [
+        0.0f32, -0.0f32, 0.5f32, -0.5f32, 1.5f32, -1.5f32, 2.5f32, -2.5f32,
+        3.7f32, -3.2f32, 8388607.5f32, -8388607.5f32, math.INF_F32, math.NEG_INF_F32,
+    ];
+    for i in 0..vals.len() {
+        let x = vals[i];
+        let v = simd_f32(x);
+        debug.assert(bits32_eq(math.floor_f32(x), lane0_32(v.floor())), "floor_f32 == simd");
+        debug.assert(bits32_eq(math.ceil_f32(x), lane0_32(v.ceil())), "ceil_f32 == simd");
+        debug.assert(bits32_eq(math.trunc_f32(x), lane0_32(v.trunc())), "trunc_f32 == simd");
+        debug.assert(bits32_eq(math.round_f32(x), lane0_32(v.round())), "round_f32 == simd");
+    }
+
+    debug.assert(bits32_eq(math.min_f32(0.0f32, nz), nz) && bits32_eq(math.max_f32(nz, 0.0f32), 0.0f32), "min/max_f32 zero");
+    debug.assert(math.is_nan_f32(math.min_f32(1.0f32, math.NAN_F32)) && math.is_nan_f32(math.max_f32(math.NAN_F32, 1.0f32)), "min/max_f32 NaN");
+    debug.assert(math.clamp_f32(5.0f32, 1.0f32, 3.0f32) == 3.0f32, "clamp_f32");
+
+    let sq_vals: [f32; 10] = [
+        0.0f32, -0.0f32, 1.0f32, 2.0f32, 3.0f32, 1.0000001f32, 1e-45f32,
+        3.4028235e38f32, math.INF_F32, -2.0f32,
+    ];
+    for i in 0..sq_vals.len() {
+        let x = sq_vals[i];
+        let g = math.sqrt_f32(x);
+        let r = lane0_32(simd_f32(x).sqrt());
+        if math.is_nan_f32(r) {
+            debug.assert(math.is_nan_f32(g), "sqrt_f32 NaN");
+        } else {
+            debug.assert(bits32_eq(g, r), "sqrt_f32 bit-exact with IEEE SIMD");
+        }
+    }
+}
+
+fn check_int_helpers() {
+    debug.assert(math.ilog2_u32(1) == 0 && math.ilog2_u32(2) == 1 && math.ilog2_u32(3) == 1 && math.ilog2_u32(num.U32_MAX) == 31, "ilog2_u32");
+    debug.assert(math.ilog2_u64(1) == 0 && math.ilog2_u64(1u64 << 63) == 63 && math.ilog2_u64(num.U64_MAX) == 63, "ilog2_u64");
+    debug.assert(math.ilog2_usize(1) == 0 && math.ilog2_usize(1024) == 10 && math.ilog2_usize(num.USIZE_MAX) == 63, "ilog2_usize");
+
+    debug.assert(math.abs_diff_i32(num.I32_MIN, num.I32_MAX) == num.U32_MAX, "abs_diff_i32 MIN..MAX");
+    debug.assert(math.abs_diff_i32(num.I32_MAX, num.I32_MIN) == num.U32_MAX, "abs_diff_i32 MAX..MIN");
+    debug.assert(math.abs_diff_i32(-5, 3) == 8 && math.abs_diff_i32(-7, -7) == 0, "abs_diff_i32");
+
+    debug.assert(math.abs_diff_i64(num.I64_MIN, num.I64_MAX) == num.U64_MAX, "abs_diff_i64 MIN..MAX");
+    debug.assert(math.abs_diff_i64(num.I64_MAX, num.I64_MIN) == num.U64_MAX, "abs_diff_i64 MAX..MIN");
+    debug.assert(math.abs_diff_i64(num.I64_MIN, 0) == 9223372036854775808u64, "abs_diff_i64 MIN..0");
+
+    debug.assert(math.abs_diff_u32(10, 3) == 7 && math.abs_diff_u32(3, 10) == 7 && math.abs_diff_u32(0, num.U32_MAX) == num.U32_MAX, "abs_diff_u32");
+    debug.assert(math.abs_diff_u64(10, 3) == 7 && math.abs_diff_u64(0, num.U64_MAX) == num.U64_MAX, "abs_diff_u64");
+    debug.assert(math.abs_diff_usize(10, 3) == 7 && math.abs_diff_usize(0, num.USIZE_MAX) == num.USIZE_MAX, "abs_diff_usize");
+}
+
+fn main() -> i32 {
+    check_constants();
+    check_f64_helpers();
+    check_f32_helpers();
+    check_int_helpers();
+    io.print("math_ops ok\n");
+    return 0;
+}

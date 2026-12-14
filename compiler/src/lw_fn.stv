@@ -201,6 +201,15 @@ impl lw.Lower {
                 self.as_local.push(l);
                 // a store into a part writes the local's bytes in place
                 if self.is_part(x, dst) { self.root_list.push(l); }
+            } else if k == node_kinds.KIND_STMT && consteval.tk(x.t, tok[m]) == terminals.T_KW_LET {
+                // Keep uninit-declared locals in slots so conditional init joins never read dummy SSA values.
+                if consteval.expr_child(x.tree, self.base, m) == NONE {
+                    let ks = x.tree.kids.row(m);
+                    if ks.len() > 0 {
+                        let l = self.local_at((self.base + ks[0] as usize) as% u32);
+                        if l != NONE { self.root_list.push(l); }
+                    }
+                }
             }
         }
         for i in 0..self.root_list.len() {
@@ -487,6 +496,24 @@ impl lw.Lower {
             p = self.op1(ir_text_terminals.IR_T_KW_CAST, rp, p);
         }
         let n = self.op1(ir_text_terminals.IR_T_SLICE_DOT_LEN, us, v);
+        return self.op2(ir_text_terminals.IR_T_SLICE_DOT_MAKE, dst, p, n);
+    }
+
+    // Whether `ty` is `&[u8]` (shared, default alignment).
+    pub fn is_ref_u8_slice(&self, ty: u32) -> bool {
+        return consteval.is_ref_u8_slice(&self.tab, ty);
+    }
+
+    // Rebuilds an IR `O_STR` constant string `s` into an immutable `&[u8]` fat slice value.
+    pub fn emit_u8_slice_of_str(&mut self, s: u32) -> u64 {
+        let u8t = self.t_int(false, types.W_8);
+        let us = self.t_usize();
+        let ep = self.t_ref(false, u8t);
+        let sl = self.tab.key(types.TK_SLICE, u8t, 0);
+        let dst = self.t_ref(false, sl);
+        let sv = lw.opnd(model.O_STR, s);
+        let p = self.op1(ir_text_terminals.IR_T_SLICE_DOT_PTR, ep, sv);
+        let n = self.op1(ir_text_terminals.IR_T_SLICE_DOT_LEN, us, sv);
         return self.op2(ir_text_terminals.IR_T_SLICE_DOT_MAKE, dst, p, n);
     }
 }

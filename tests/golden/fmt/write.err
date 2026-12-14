@@ -62,6 +62,12 @@ tests/conformance/resolve/dropped.stv:13:31: error[E0004]: unexpected {, expecte
 tests/conformance/resolve/dropped.stv:15:1: error[E0004]: unexpected import, expected one of: EOF, allocator, const, dispatch, enum, extern, fn, impl, kernel, pub, rec, static, struct, test, trait, type, unsafe, view
   tests/conformance/resolve/dropped.stv:15:1: unexpected import
   fix: write one of EOF, allocator, const, dispatch, enum, extern, fn, impl, kernel, pub, rec, static, struct, test, trait, type, unsafe, view here, or remove import
+tests/conformance/syntax/let_else_and_uninit_parse.stv:20:32: error[E0004]: unexpected ;, expected one of: {
+  tests/conformance/syntax/let_else_and_uninit_parse.stv:20:32: unexpected ;
+  fix: write one of { here, or remove ;
+tests/conformance/syntax/let_else_and_uninit_parse.stv:24:33: error[E0004]: unexpected IntLit, expected one of: {
+  tests/conformance/syntax/let_else_and_uninit_parse.stv:24:33: unexpected IntLit
+  fix: write one of { here, or remove IntLit
 tests/conformance/syntax/lex_as_space.stv:4:17: error[E0004]: unexpected %, expected one of: &, (, *, Ident, Self, [, fn
   tests/conformance/syntax/lex_as_space.stv:4:17: unexpected %
   fix: write one of &, (, *, Ident, Self, [, fn here, or remove %
@@ -182,9 +188,9 @@ tests/conformance/syntax/parse_neg_extern.stv:9:37: error[E0004]: unexpected fro
 tests/conformance/syntax/parse_neg_fn_type_from.stv:4:37: error[E0004]: unexpected from, expected one of: ,, }
   tests/conformance/syntax/parse_neg_fn_type_from.stv:4:37: unexpected from
   fix: write one of ,, } here, or remove from
-tests/conformance/syntax/parse_neg_fn_type_from.stv:7:29: error[E0004]: unexpected from, expected one of: =
+tests/conformance/syntax/parse_neg_fn_type_from.stv:7:29: error[E0004]: unexpected from, expected one of: ;, =
   tests/conformance/syntax/parse_neg_fn_type_from.stv:7:29: unexpected from
-  fix: write one of = here, or remove from
+  fix: write one of ;, = here, or remove from
 tests/conformance/syntax/parse_neg_rec_without.stv:5:5: error[E0004]: unexpected rec, expected one of: fn
   tests/conformance/syntax/parse_neg_rec_without.stv:5:5: unexpected rec
   fix: write one of fn here, or remove rec
@@ -342,9 +348,9 @@ tests/conformance/syntax/recover_unclosed.stv:4:13: error[E0016]: { is never clo
 tests/conformance/syntax/recover_unmatched.stv:4:1: error[E0016]: unmatched closing )
   tests/conformance/syntax/recover_unmatched.stv:4:1: no opener for this )
   fix: remove this ), or add its opener before it
-tests/conformance/syntax/refine_e0004_cmp.stv:4:11: error[E0004]: unexpected <, expected one of: (, ), ,, ., .{, :, =, =>, if, in, |, }
+tests/conformance/syntax/refine_e0004_cmp.stv:4:11: error[E0004]: unexpected <, expected one of: (, ), ,, ., .{, :, ;, =, =>, if, in, |, }
   tests/conformance/syntax/refine_e0004_cmp.stv:4:11: unexpected <
-  fix: write one of (, ), ,, ., .{, :, =, =>, if, in, |, } here, or remove <
+  fix: write one of (, ), ,, ., .{, :, ;, =, =>, if, in, |, } here, or remove <
 tests/conformance/syntax/refine_e0011.stv:4:23: error[E0011]: `<` after a cast type opens type arguments
   tests/conformance/syntax/refine_e0011.stv:4:23: `<` here starts type arguments of the cast type
   fix: write `(x as T) < y`, or close the type arguments
@@ -475,15 +481,6 @@ tests/conformance/syntax/rustism_E0019.stv:11:5: error[E0019]: `while let` is no
 tests/conformance/syntax/rustism_E0019.stv:17:12: error[E0019]: `if let` is not Stave: use `match`
   tests/conformance/syntax/rustism_E0019.stv:17:12: `if let` here
   fix: write `match e { P => { .. } _ => { } }` (`while let`: `loop { match e { P => { .. } _ => { break; } } }`)
-tests/conformance/syntax/rustism_E0020.stv:4:28: error[E0020]: `let … else` is not Stave: use `match`
-  tests/conformance/syntax/rustism_E0020.stv:4:28: `else` after a `let` initializer
-  fix: write `let x = match e { P(x) => x, _ => { .. } };` as a `match` statement whose other arm leaves the function
-tests/conformance/syntax/rustism_E0020.stv:9:41: error[E0020]: `let … else` is not Stave: use `match`
-  tests/conformance/syntax/rustism_E0020.stv:9:41: `else` after a `let` initializer
-  fix: write `let x = match e { P(x) => x, _ => { .. } };` as a `match` statement whose other arm leaves the function
-tests/conformance/syntax/rustism_E0020.stv:17:14: error[E0004]: unexpected else, expected one of: ;
-  tests/conformance/syntax/rustism_E0020.stv:17:14: unexpected else
-  fix: write one of ; here, or remove else
 tests/conformance/syntax/rustism_E0021.stv:5:5: error[E0021]: blocks are not values: write `return` and `;`
   tests/conformance/syntax/rustism_E0021.stv:5:5: tail expression
   fix: write `return e;` to return the value, or end the statement with `;`
@@ -669,9 +666,9 @@ tests/conformance/syntax/v07_from.stv:40:44: error[E0004]: unexpected {, expecte
 tests/conformance/syntax/v07_or_pattern.stv:24:9: error[E0004]: unexpected |, expected one of: (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true
   tests/conformance/syntax/v07_or_pattern.stv:24:9: unexpected |
   fix: write one of (, -, CharLit, FloatLit, Ident, IntLit, StrLit, _, false, mut, true here, or remove |
-tests/conformance/syntax/v07_or_pattern.stv:30:16: error[E0004]: unexpected |, expected one of: :, =
+tests/conformance/syntax/v07_or_pattern.stv:30:16: error[E0004]: unexpected |, expected one of: :, ;, =
   tests/conformance/syntax/v07_or_pattern.stv:30:16: unexpected |
-  fix: write one of :, = here, or remove |
+  fix: write one of :, ;, = here, or remove |
 tests/conformance/syntax/v07_static.stv:8:16: error[E0004]: unexpected =, expected one of: :
   tests/conformance/syntax/v07_static.stv:8:16: unexpected =
   fix: write one of : here, or remove =

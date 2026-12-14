@@ -531,6 +531,89 @@ test fn elem_ptr_str_exact_cast_align_to_and_misuse() {
     let _ = assert_audit_bad(&m_raw_al, 1, baudit.AK_ELEM_PTR);
 }
 
+test fn str_to_u8_slice_make_and_misuse() {
+    let m_ok = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 8",
+        "type t2 slice t1",
+        "type t3 ref t2",
+        "type t4 ref t1",
+        "str s0 \"\\x00\\xff\\xfe\"",
+        "str s1 \"\"",
+        "fn @0 app.ok() -> t3 {",
+        "b0():",
+        "  %0 = slice.ptr t4 s0",
+        "  %1 = slice.len t0 s0",
+        "  %2 = slice.make t3 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @1 app.empty() -> t3 {",
+        "b0():",
+        "  %0 = slice.ptr t4 s1",
+        "  %1 = slice.len t0 s1",
+        "  %2 = slice.make t3 %0 %1",
+        "  ret %2",
+        "}",
+    ]);
+    let _ = assert_audit_ok(&m_ok);
+
+    let m_mut = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 8",
+        "type t2 slice t1",
+        "type t3 ref t1",
+        "type t4 ptr mut t1",
+        "type t5 ptr mut t2",
+        "str s0 \"\\x00\\xff\"",
+        "fn @0 app.bad_mut() -> t5 {",
+        "b0():",
+        "  %0 = slice.ptr t3 s0",
+        "  %1 = cast t4 %0",
+        "  %2 = slice.len t0 s0",
+        "  %3 = slice.make t5 %1 %2",
+        "  ret %3",
+        "}",
+    ]);
+    let _ = assert_audit_bad(&m_mut, 1, baudit.AK_ELEM_PTR);
+
+    let m_align = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 8",
+        "type t2 slice t1 align 16",
+        "type t3 ref t2",
+        "type t4 ref t1",
+        "str s0 \"\\x00\\xff\"",
+        "fn @0 app.bad_align() -> t3 {",
+        "b0():",
+        "  %0 = slice.ptr t4 s0",
+        "  %1 = slice.len t0 s0",
+        "  %2 = slice.make t3 %0 %1",
+        "  ret %2",
+        "}",
+    ]);
+    let _ = assert_audit_bad(&m_align, 1, baudit.AK_ELEM_PTR);
+
+    let m_elem = parse_ir(&[
+        "type t0 int u size",
+        "type t1 int u 8",
+        "type t2 ref t1",
+        "type t3 int u 16",
+        "type t4 slice t3",
+        "type t5 ref t4",
+        "type t6 ref t3",
+        "str s0 \"\\x00\\xff\"",
+        "fn @0 app.bad_elem() -> t5 {",
+        "b0():",
+        "  %0 = slice.ptr t2 s0",
+        "  %1 = cast t6 %0",
+        "  %2 = slice.len t0 s0",
+        "  %3 = slice.make t5 %1 %2",
+        "  ret %3",
+        "}",
+    ]);
+    let _ = assert_audit_bad(&m_elem, 1, baudit.AK_ELEM_PTR);
+}
+
 test fn signed_non_negative_and_assert_block_limit() {
     let m_neg = parse_ir(&[
         "type t0 int u 32",

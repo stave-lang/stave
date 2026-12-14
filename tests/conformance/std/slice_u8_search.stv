@@ -1,0 +1,69 @@
+//~ STDOUT slice_u8_search.stdout
+// `[u8]` `starts_with`, `ends_with`, `find_slice`, and `contains` across empty, 1-byte, 2-byte,
+// adversarial repeated prefix, UTF-8 byte sequences, and >1024-byte AVX2-dispatched slices.
+import std.debug;
+import std.io;
+import std.mem;
+import std.vec;
+
+fn main() -> i32 {
+    let empty = mem.str_bytes("");
+    let hello = mem.str_bytes("hello world");
+
+    // Empty needle / prefix / suffix
+    debug.assert(empty.starts_with(empty), "empty starts_with empty");
+    debug.assert(empty.ends_with(empty), "empty ends_with empty");
+    debug.assert(empty.find_slice(empty).unwrap() == 0, "empty find_slice empty == 0");
+    debug.assert(empty.contains(empty), "empty contains empty");
+    debug.assert(!empty.starts_with(mem.str_bytes("a")), "empty starts_with non-empty");
+    debug.assert(!empty.ends_with(mem.str_bytes("a")), "empty ends_with non-empty");
+    debug.assert(empty.find_slice(mem.str_bytes("a")).is_none(), "empty find_slice non-empty");
+    debug.assert(!empty.contains(mem.str_bytes("a")), "empty contains non-empty");
+
+    // starts_with / ends_with
+    debug.assert(hello.starts_with(empty), "starts_with empty");
+    debug.assert(hello.starts_with(mem.str_bytes("hello")), "starts_with hello");
+    debug.assert(hello.starts_with(hello), "starts_with self");
+    debug.assert(!hello.starts_with(mem.str_bytes("world")), "not starts_with world");
+    debug.assert(!hello.starts_with(mem.str_bytes("hello world!")), "starts_with longer");
+
+    debug.assert(hello.ends_with(empty), "ends_with empty");
+    debug.assert(hello.ends_with(mem.str_bytes("world")), "ends_with world");
+    debug.assert(hello.ends_with(hello), "ends_with self");
+    debug.assert(!hello.ends_with(mem.str_bytes("hello")), "not ends_with hello");
+    debug.assert(!hello.ends_with(mem.str_bytes("xhello world")), "ends_with longer");
+
+    // find_slice / contains: 1-byte, 2-byte, multi-byte, repeated prefix
+    debug.assert(hello.find_slice(mem.str_bytes("h")).unwrap() == 0, "find 1B start");
+    debug.assert(hello.find_slice(mem.str_bytes("d")).unwrap() == 10, "find 1B end");
+    debug.assert(hello.find_slice(mem.str_bytes("z")).is_none(), "find 1B miss");
+
+    let rep = mem.str_bytes("aaaaabaaab");
+    debug.assert(rep.find_slice(mem.str_bytes("ab")).unwrap() == 4, "find 2B repeated");
+    debug.assert(rep.find_slice(mem.str_bytes("aaab")).unwrap() == 2, "find 4B first");
+    debug.assert(rep.find_slice(mem.str_bytes("aaac")).is_none(), "find 4B miss");
+    debug.assert(rep.find_slice(mem.str_bytes("baaa")).unwrap() == 5, "find 4B mid");
+    debug.assert(rep.contains(mem.str_bytes("aaab")), "contains true");
+    debug.assert(!rep.contains(mem.str_bytes("baab")), "contains false");
+
+    let overlap = mem.str_bytes("abacabab");
+    debug.assert(overlap.find_slice(mem.str_bytes("abab")).unwrap() == 4, "find overlap at end");
+
+    // Large > 1024-byte haystack (exercises SIMD 16B & AVX2 32B paths)
+    let mut big = vec.Vec::<u8>.filled(1300, 97); // 'a'
+    let s = big.as_mut_slice();
+    s[0] = 120; // 'x'
+    s[1] = 121; // 'y'
+    s[1295] = 97;
+    s[1296] = 98; // 'b'
+    s[1297] = 99; // 'c'
+    s[1298] = 100; // 'd'
+    s[1299] = 101; // 'e'
+    debug.assert(big.as_slice().starts_with(mem.str_bytes("xyaaa")), "big starts_with");
+    debug.assert(big.as_slice().ends_with(mem.str_bytes("aabcde")), "big ends_with");
+    debug.assert(big.as_slice().find_slice(mem.str_bytes("aaabcde")).unwrap() == 1293, "big find_slice");
+    debug.assert(big.as_slice().find_slice(mem.str_bytes("aaabcdx")).is_none(), "big find_slice miss");
+
+    io.print("slice_u8_search ok\n");
+    return 0;
+}

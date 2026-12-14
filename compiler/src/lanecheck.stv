@@ -330,6 +330,10 @@ impl Ck {
         let ks = cx.tree.kids.row(s);
         if t == terminals.T_KW_LET {
             self.let_stmt(cx, s);
+            let els = consteval.child(cx.tree, cx.base, s, K_BLOCK);
+            if els != NONE {
+                self.push_block(cx, work, els as usize, pos, cond);
+            }
         } else if t == terminals.T_KW_IF {
             if ks.len() > 0 {
                 self.if_chain(cx, cx.base + (ks[0] as usize), pos, cond, work);

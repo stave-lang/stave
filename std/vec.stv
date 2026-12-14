@@ -323,6 +323,71 @@ impl<T: Copy + view> Vec<T> {
         self.len = self.len + n;
         return Result.Ok(());
     }
+
+    // Returns a Vec of n copies of val, allocated once and written directly.
+    pub fn filled(n: usize, val: T) -> Vec<T> from val {
+        match Self.try_filled(n, val) {
+            Result.Ok(v) => { return v; }
+            Result.Err(_) => { oom(); }
+        }
+    }
+
+    pub fn try_filled(n: usize, val: T) -> Result<Vec<T>, AllocError> from val {
+        let mut v = Self.try_with_capacity(n)?;
+        if mem.type_size::<T>() != 0 {
+            for i in 0..n {
+                let slot = mem.add_mut(v.ptr, i);
+                unsafe("i < n <= cap: slot is inside the buffer and uninitialized") { slot.write(val); }
+            }
+        }
+        v.len = n;
+        return Result.Ok(v);
+    }
+
+    // Resizes self to n elements: truncates if n < self.len, or reserves once and fills new
+    // slots with val if n > self.len.
+    pub fn resize(&mut self from val, n: usize, val: T) {
+        if self.try_resize(n, val).is_err() { oom(); }
+    }
+
+    pub fn try_resize(&mut self from val, n: usize, val: T) -> Result<(), AllocError> {
+        if n <= self.len {
+            self.truncate(n);
+            return Result.Ok(());
+        }
+        let extra = n - self.len;
+        self.try_reserve(extra)?;
+        if mem.type_size::<T>() != 0 {
+            for i in self.len..n {
+                let slot = mem.add_mut(self.ptr, i);
+                unsafe("len <= i < n <= cap: slot is inside the buffer and uninitialized") { slot.write(val); }
+            }
+        }
+        self.len = n;
+        return Result.Ok(());
+    }
+
+    // Copies the elements of xs into a newly allocated Vec.
+    pub fn from_slice(xs: &[T]) -> Vec<T> from copy xs {
+        match Self.try_from_slice(xs) {
+            Result.Ok(v) => { return v; }
+            Result.Err(_) => { oom(); }
+        }
+    }
+
+    pub fn try_from_slice(xs: &[T]) -> Result<Vec<T>, AllocError> from copy xs {
+        let n = xs.len();
+        let mut v = Self.try_with_capacity(n)?;
+        if n != 0 {
+            let d = v.ptr as *mut u8;
+            let s = mem.slice_ptr(xs) as *const u8;
+            unsafe("room for n elements is reserved: d..d+n*size is spare capacity, which xs does not reach; T is Copy") {
+                copy_bytes(d, s, n * mem.type_size::<T>());
+            }
+            v.len = n;
+        }
+        return Result.Ok(v);
+    }
 }
 
 impl<T: view> core.Drop for Vec<T> {

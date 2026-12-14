@@ -9,8 +9,10 @@ import harness;
 import test_kit;
 import text;
 import std.debug;
+import std.io;
 import std.mem;
 import std.string;
+import std.time;
 import std.vec;
 
 test fn codes_registry_and_golden_keys() {
@@ -331,4 +333,65 @@ test fn gpu_run_off_device_never_passes() {
     debug.assert(fail.o == conf_run.O_FAILED, "build failures stay failed off-device");
     let gap = conf_run.gate_gpu_run(conf_run.GPU_RUN, false, verdict_of(conf_run.O_NEEDS));
     debug.assert(gap.o == conf_run.O_NEEDS, "stage gaps stay needs off-device");
+}
+
+test fn library_packages_without_run_expectations_default_to_check() {
+    let pid = time.now_ns();
+    let base = f"/tmp/stave-test-conf-lib-{pid}";
+    let lib_dir = f"{base}/lib_pkg";
+    let imp_dir = f"{base}/imp_pkg";
+    let bin_dir = f"{base}/bin_pkg";
+    io.create_dir_all(f"{lib_dir}/src".as_str()).unwrap();
+    io.create_dir_all(f"{imp_dir}/src".as_str()).unwrap();
+    io.create_dir_all(f"{bin_dir}/src".as_str()).unwrap();
+    io.write_file(f"{lib_dir}/stave.toml".as_str(), mem.str_bytes("name = \"lib_pkg\"\nkind = \"lib\"\n")).unwrap();
+    io.write_file(f"{lib_dir}/src/lib.stv".as_str(), mem.str_bytes("pub fn ok() -> i32 { return 1; }\n")).unwrap();
+    io.write_file(f"{imp_dir}/stave.toml".as_str(), mem.str_bytes("name = \"imp_pkg\"\n")).unwrap();
+    io.write_file(f"{imp_dir}/src/lib.stv".as_str(), mem.str_bytes("pub fn ok() -> i32 { return 2; }\n")).unwrap();
+    io.write_file(f"{bin_dir}/stave.toml".as_str(), mem.str_bytes("name = \"bin_pkg\"\nkind = \"bin\"\n")).unwrap();
+    io.write_file(f"{bin_dir}/src/main.stv".as_str(), mem.str_bytes("fn main() {}\n")).unwrap();
+
+    let lib_case = conf_spec.Case.{ path: text.string_of(lib_dir.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("lib_pkg"), package: true, utf8: true };
+    let imp_case = conf_spec.Case.{ path: text.string_of(imp_dir.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("imp_pkg"), package: true, utf8: true };
+    let bin_case = conf_spec.Case.{ path: text.string_of(bin_dir.as_bytes()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("bin_pkg"), package: true, utf8: true };
+    let file_case = conf_spec.Case.{ path: string.String.from_str(f"{lib_dir}/src/lib.stv".as_str()), raw_path: vec.Vec::<u8>.new(), name: string.String.from_str("lib.stv"), package: false, utf8: true };
+
+    let plain = conf_spec.Spec.new();
+    let mut parse_s = conf_spec.Spec.new();
+    parse_s.parse_only = true;
+    let mut check_s = conf_spec.Spec.new();
+    check_s.check_only = true;
+    let mut exit_s = conf_spec.Spec.new();
+    exit_s.exit = Option.Some(0u8);
+    let mut stdout_s = conf_spec.Spec.new();
+    stdout_s.stdout = Option.Some(string.String.from_str("out.txt"));
+    let mut stderr_s = conf_spec.Spec.new();
+    stderr_s.stderr_contains.push(string.String.from_str("hi"));
+
+    let ok1 = conf_run.is_check_only(&lib_case, &plain);
+    let ok2 = conf_run.is_check_only(&imp_case, &plain);
+    let ok3 = !conf_run.is_check_only(&bin_case, &plain);
+    let ok4 = conf_run.is_check_only(&bin_case, &check_s);
+    let ok5 = !conf_run.is_check_only(&file_case, &plain);
+    let ok6 = !conf_run.is_check_only(&lib_case, &parse_s);
+    let ok7 = conf_run.is_check_only(&lib_case, &check_s);
+    let ok8 = !conf_run.is_check_only(&lib_case, &exit_s);
+    let ok9 = !conf_run.is_check_only(&lib_case, &stdout_s);
+    let ok10 = !conf_run.is_check_only(&lib_case, &stderr_s);
+
+    let _ = io.remove_file(f"{lib_dir}/src/lib.stv".as_str());
+    let _ = io.remove_file(f"{lib_dir}/stave.toml".as_str());
+    let _ = io.remove_dir(f"{lib_dir}/src".as_str());
+    let _ = io.remove_dir(lib_dir.as_str());
+    let _ = io.remove_file(f"{imp_dir}/src/lib.stv".as_str());
+    let _ = io.remove_file(f"{imp_dir}/stave.toml".as_str());
+    let _ = io.remove_dir(f"{imp_dir}/src".as_str());
+    let _ = io.remove_dir(imp_dir.as_str());
+    let _ = io.remove_file(f"{bin_dir}/src/main.stv".as_str());
+    let _ = io.remove_file(f"{bin_dir}/stave.toml".as_str());
+    let _ = io.remove_dir(f"{bin_dir}/src".as_str());
+    let _ = io.remove_dir(bin_dir.as_str());
+    let _ = io.remove_dir(base.as_str());
+
+    debug.assert(ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10, "is_check_only rules for libraries, run expectations, and PARSE-ONLY");
 }

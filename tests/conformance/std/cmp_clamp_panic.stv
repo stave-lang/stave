@@ -1,0 +1,10 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Assert at cmp_clamp_panic.stv:8:"
+//~ STDERR-CONTAINS "in main.main (thread 0)"
+// `cmp.clamp` panics `Assert` at the caller when `lo > hi`.
+import std.cmp;
+
+fn main() -> i32 {
+    let _ = cmp.clamp(5i32, 10, 2);
+    return 0;
+}

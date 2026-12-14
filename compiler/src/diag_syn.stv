@@ -183,7 +183,6 @@ fn rust_form(s: &Site, f: ast.Fail, li: i64, open_tok: i64, top_term: u8, top_or
         if s.kind(li - 1) == terminals.T_KW_IF { return flagged(19, li - 1, false); }
         if s.kind(li - 1) == terminals.T_KW_WHILE { return flagged(19, li - 1, true); }
     }
-    if la == terminals.T_KW_ELSE && top_term == terminals.T_SEMI && term_origin == K_STMT && s.kind(open_tok) == terminals.T_KW_LET { return verdict(20, li); }
     if la == terminals.T_R_BRACE && top_origin == K_EXPR_STMT && f.open_tok != ast.NONE { return verdict(21, open_tok); }
     if s.word(li, "where") && in_header(s, li) { return verdict(22, li); }
     if s.kind(li - 1) == terminals.T_COLON_COLON && la != terminals.T_LT { return verdict(23, li - 1); }

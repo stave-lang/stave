@@ -1,0 +1,59 @@
+//~ CHECK-ONLY
+// String literal patterns check exhaustiveness (`_`, E0300) and detect unreachable duplicate
+// arms by canonical decoded bytes (E0301), while guarded arms remain reachable before duplicates.
+
+fn miss_top(s: &str) -> i32 {
+    return match s { //~ ERROR E0300
+        "RGB" => 1,
+        "CMYK" => 2,
+    };
+}
+
+fn miss_opt(o: Option<&str>) -> i32 {
+    return match o { //~ ERROR E0300
+        Option.Some("BPC") => 1,
+        Option.None => 2,
+    };
+}
+
+fn dup_exact(s: &str) -> i32 {
+    return match s {
+        "RGB" => 1,
+        "RGB" => 2, //~ ERROR E0301
+        _ => 3,
+    };
+}
+
+fn dup_escapes(s: &str) -> i32 {
+    return match s {
+        "\n" => 1,
+        "\x0a" => 2, //~ ERROR E0301
+        "\0" => 3,
+        "\x00" => 4, //~ ERROR E0301
+        "A" => 5,
+        "\u{41}" => 6, //~ ERROR E0301
+        "\\" => 7,
+        "\x5c" => 8, //~ ERROR E0301
+        _ => 9,
+    };
+}
+
+fn dup_or(s: &str) -> i32 {
+    return match s {
+        "RGB" | "DeviceRGB" => 1,
+        "DeviceRGB" => 2, //~ ERROR E0301
+        _ => 3,
+    };
+}
+
+fn guarded_ok(s: &str, flag: bool) -> i32 {
+    return match s {
+        "BPC" if flag => 1,
+        "BPC" => 2,
+        _ => 3,
+    };
+}
+
+fn main() -> i32 {
+    return guarded_ok("BPC", false);
+}

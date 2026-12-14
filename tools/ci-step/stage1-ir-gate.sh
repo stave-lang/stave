@@ -539,7 +539,7 @@ fi
 # mutants
 MDIR="$OUT/mutants"
 mkdir -p "$MDIR"
-awk '$1 == "SAME" && $5 <= 65536 { print $6 }' "$OUT/result.txt" | LC_ALL=C sort > "$OUT/mutant-inputs.txt"
+awk '$1 == "SAME" && $5 <= 131072 { print $6 }' "$OUT/result.txt" | LC_ALL=C sort > "$OUT/mutant-inputs.txt"
 M1="$OUT/mutants-s1"
 rm -rf "$M1"
 if [ "$STAVE_GOLDEN" = off ]; then

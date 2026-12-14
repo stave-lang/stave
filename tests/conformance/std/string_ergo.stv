@@ -1,0 +1,75 @@
+//~ STDOUT string_ergo.stdout
+// `std.string`: `String` and `str` methods + free functions (`starts_with`, `ends_with`, `find`,
+// `contains`) across ASCII/UTF-8 and long strings, plus all 7 ASCII `u8` helpers over 0..=255.
+import std.debug;
+import std.io;
+import std.string;
+
+fn main() -> i32 {
+    let s = string.String.from_str("héllo 🌍 world");
+    let lit: &str = "héllo 🌍 world";
+
+    // String methods
+    debug.assert(s.starts_with(""), "String starts_with empty");
+    debug.assert(s.starts_with("héllo"), "String starts_with prefix");
+    debug.assert(!s.starts_with("world"), "String not starts_with");
+    debug.assert(s.ends_with(""), "String ends_with empty");
+    debug.assert(s.ends_with("world"), "String ends_with suffix");
+    debug.assert(!s.ends_with("héllo"), "String not ends_with");
+    debug.assert(s.find("").unwrap() == 0, "String find empty");
+    debug.assert(s.find("🌍").unwrap() == 7, "String find emoji byte offset");
+    debug.assert(s.find("nope").is_none(), "String find miss");
+    debug.assert(s.contains("🌍 world"), "String contains");
+    debug.assert(!s.contains("earth"), "String not contains");
+
+    // impl str methods (on &str and string literals)
+    debug.assert("abc".starts_with("ab") && lit.starts_with("hé"), "str starts_with");
+    debug.assert("abc".ends_with("bc") && lit.ends_with("🌍 world"), "str ends_with");
+    debug.assert("banana".find("na").unwrap() == 2 && lit.find("lo").unwrap() == 4, "str find");
+    debug.assert("banana".contains("nan") && !lit.contains("xyz"), "str contains");
+
+    // Free functions in std.string
+    debug.assert(string.starts_with(lit, "héllo"), "fn starts_with");
+    debug.assert(string.ends_with(s.as_str(), "world"), "fn ends_with");
+    debug.assert(string.find(lit, "world").unwrap() == 12, "fn find");
+    debug.assert(string.contains(lit, "🌍") && !string.contains("", "x"), "fn contains");
+
+    // Exhaustive ASCII u8 helper counts over all 256 byte values
+    let mut digits: u32 = 0;
+    let mut hexdigits: u32 = 0;
+    let mut ws: u32 = 0;
+    let mut alpha: u32 = 0;
+    let mut alnum: u32 = 0;
+    for i in 0u32..256 {
+        let b = i as% u8;
+        if string.is_ascii_digit(b) { digits = digits + 1; }
+        if string.is_ascii_hexdigit(b) { hexdigits = hexdigits + 1; }
+        if string.is_ascii_whitespace(b) { ws = ws + 1; }
+        if string.is_ascii_alpha(b) { alpha = alpha + 1; }
+        if string.is_ascii_alphanumeric(b) { alnum = alnum + 1; }
+    }
+    debug.assert(digits == 10, "10 digits");
+    debug.assert(hexdigits == 22, "22 hexdigits");
+    debug.assert(ws == 5, "5 ascii whitespace");
+    debug.assert(alpha == 52, "52 ascii alpha");
+    debug.assert(alnum == 62, "62 ascii alnum");
+
+    // Specific byte boundaries and case conversions
+    debug.assert(string.is_ascii_digit(48) && string.is_ascii_digit(57), "0 and 9");
+    debug.assert(!string.is_ascii_digit(47) && !string.is_ascii_digit(58), "digit bounds");
+    debug.assert(string.is_ascii_hexdigit(65) && string.is_ascii_hexdigit(70) && !string.is_ascii_hexdigit(71), "A-F bounds");
+    debug.assert(string.is_ascii_hexdigit(97) && string.is_ascii_hexdigit(102) && !string.is_ascii_hexdigit(103), "a-f bounds");
+    debug.assert(string.is_ascii_whitespace(9) && string.is_ascii_whitespace(10) && string.is_ascii_whitespace(12) && string.is_ascii_whitespace(13) && string.is_ascii_whitespace(32), "ws set");
+    debug.assert(!string.is_ascii_whitespace(11) && !string.is_ascii_whitespace(0) && !string.is_ascii_whitespace(33), "non-ws");
+    debug.assert(!string.is_ascii_alpha(64) && string.is_ascii_alpha(65) && string.is_ascii_alpha(90) && !string.is_ascii_alpha(91), "A-Z bounds");
+    debug.assert(!string.is_ascii_alpha(96) && string.is_ascii_alpha(97) && string.is_ascii_alpha(122) && !string.is_ascii_alpha(123), "a-z bounds");
+    debug.assert(!string.is_ascii_alpha(195), "non-ascii alpha");
+
+    debug.assert(string.to_ascii_lowercase(65) == 97 && string.to_ascii_lowercase(90) == 122, "A-Z -> a-z");
+    debug.assert(string.to_ascii_lowercase(97) == 97 && string.to_ascii_lowercase(64) == 64 && string.to_ascii_lowercase(200) == 200, "lowercase unchanged");
+    debug.assert(string.to_ascii_uppercase(97) == 65 && string.to_ascii_uppercase(122) == 90, "a-z -> A-Z");
+    debug.assert(string.to_ascii_uppercase(65) == 65 && string.to_ascii_uppercase(123) == 123 && string.is_ascii_alphanumeric(53), "uppercase unchanged");
+
+    io.print("string_ergo ok\n");
+    return 0;
+}

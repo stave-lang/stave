@@ -371,20 +371,26 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
         } else if code == 5 {
             d.begin(5, if case == tc_rows.C_TYPE || case == tc_rows.C_TYPE_DECL then "type" else "expr");
         } else if code == 207 {
-            // the body's decl by name (a closure's: its fn's), `_` at a body's end for none
-            d.begin(207, if case == 0 then "" else "never");
-            let name = nm.tab.text(ds.name.as_slice()[dd as usize] as usize);
-            d.arg("name", if name.len() == 0 && case != tc_rows.C_NEVER_RETURN then mem.str_bytes("_") else name);
-            if case == 0 {
-                ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
-                d.arg("type", buf.as_slice());
+            if case == tc_rows.C_LET_ELSE {
+                d.begin(207, "let-else");
+            } else {
+                // the body's decl by name (a closure's: its fn's), `_` at a body's end for none
+                d.begin(207, if case == 0 then "" else "never");
+                let name = nm.tab.text(ds.name.as_slice()[dd as usize] as usize);
+                d.arg("name", if name.len() == 0 && case != tc_rows.C_NEVER_RETURN then mem.str_bytes("_") else name);
+                if case == 0 {
+                    ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
+                    d.arg("type", buf.as_slice());
+                }
             }
+        } else if code == 220 {
+            d.begin(220, if case == tc_rows.C_PATTERN then "pattern" else "");
         } else if code == 300 {
             d.begin(300, if case == tc_rows.C_LET then "let" else if case == tc_rows.C_LIMIT then "limit" else if case == tc_rows.C_LIMIT_SPLIT then "limit-split" else "");
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             d.arg("type", buf.as_slice());
         } else if code == 301 {
-            d.begin(301, if case == tc_rows.C_ALTERNATIVE then "alternative" else "");
+            d.begin(301, if case == tc_rows.C_ALTERNATIVE then "alternative" else if case == tc_rows.C_LET_ELSE then "let-else" else "");
             let w = g.why.as_slice()[k];
             if w != NONE {
                 let (cf, cs, cz) = node_span(tree, lx, set, t, w);
@@ -681,6 +687,19 @@ pub fn typeck_diags(d: &mut diag.Diags, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds:
             ty_text(&mut buf, sg, ds, nm, sc, g.a.as_slice()[k]);
             view_arg(d, sg, ds, md, nm, lx, set, t, tree, imp as% u32, ds.item.as_slice()[imp], gp as usize, buf.as_slice(), f, s, z);
             continue;
+        } else if code == 1004 {
+            if case == tc_rows.C_EMBED_TOO_LARGE {
+                d.begin(1004, "too-large");
+                buf.clear();
+                text.push_u64(&mut buf, ((g.a.as_slice()[k] as u64) << 32) | (g.b.as_slice()[k] as u64));
+                d.arg("bytes", buf.as_slice());
+            } else if case == tc_rows.C_EMBED_NOT_LIT {
+                d.begin(1004, "not-literal");
+            } else {
+                d.begin(1004, "");
+                d.arg("reason", mem.str_bytes(consteval.embed_reason(g.why.as_slice()[k] as% u8)));
+            }
+            d.arg("path", &set.file(f as usize)[s as usize..(s + z) as usize]);
         } else if code == 700 || code == 701 {
             // the lowering gates name the target (`tc_gates.diags`)
             continue;

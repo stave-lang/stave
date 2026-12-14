@@ -37,6 +37,8 @@ pub struct St {
     // Environment snapshots saved across branches (`if` / `if_expr`).
     pub env_vals: vec.Vec<u64>,
     pub env_st: vec.Vec<u8>,
+    // Saved statement temps and state while lowering `let ... else` blocks.
+    pub le_stk: vec.Vec<u32>,
     // Cached const-evaluation context populated from `x.sg.cx` for non-generic type constants.
     pub ev: consteval.Cx,
     pub ev_ready: bool,
@@ -116,6 +118,7 @@ fn empty_ev() -> consteval.Cx {
         lay_al: vec.Vec::<u64>.new(),
         lay_h: vec.Vec::<u32>.new(),
         lay_unk_d: vec.Vec::<u32>.new(),
+        emb: consteval.empty_embeds(),
     };
 }
 
@@ -124,6 +127,7 @@ pub fn new() -> St {
         words: vec.Vec::<u32>.new(),
         env_vals: vec.Vec::<u64>.new(),
         env_st: vec.Vec::<u8>.new(),
+        le_stk: vec.Vec::<u32>.new(),
         ev: empty_ev(),
         ev_ready: false,
         lt_lay_wait: false,
@@ -136,5 +140,6 @@ impl St {
         self.words.clear();
         self.env_vals.clear();
         self.env_st.clear();
+        self.le_stk.clear();
     }
 }

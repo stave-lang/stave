@@ -90,6 +90,8 @@ const K_DISP_ARM: u8 = node_kinds.KIND_DISP_ARM;
 const K_FEATURE: u8 = node_kinds.KIND_FEATURE;
 const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 const K_POSTFIX: u8 = node_kinds.KIND_POSTFIX;
+const K_IF: u8 = node_kinds.KIND_IF_EXPR;
+const K_ARGS: u8 = node_kinds.KIND_ARGS;
 
 // Lowering frame ops.
 const OP_TY: u8 = 0;
@@ -457,6 +459,8 @@ pub struct Sigs {
     // (`depth_walk.AT_*`)
     pub dwalk: depth_walk.Walk,
     pub dwalk_at: u8,
+    // per decl: whether it failed E0413 as a `const` or `static` with a disallowed view/ref type or initializer
+    pub bad_view: vec.Vec<bool>,
 }
 
 pub const DROP_UNKNOWN: u8 = 0;
@@ -1822,8 +1826,9 @@ pub fn decl_row(tree: &ast.Ast, ds: &decls.Decls, d: usize) -> u32 {
     return tree.item_node.as_slice()[i as usize] + n;
 }
 
-// Whether type ty is or holds a reference or view in scope sc (a `T: view` param counts).
-pub fn is_view_in(cx: &consteval.Cx, ds: &decls.Decls, ty: u32, sc: consteval.Scope) -> bool {
+// Whether type ty is or holds a reference or view in scope sc (a `T: view` param counts),
+// against an explicit type table (the lowerer adopts `cx.tab` out before mono reads it).
+pub fn is_view_tab(tab: &types.Table, cx: &consteval.Cx, ds: &decls.Decls, ty: u32, sc: consteval.Scope) -> bool {
     let mut stack = vec.Vec::<u32>.new();
     // the components visited, by hash: a type may have many distinct ones
     let mut seen = umap.Map.new();
@@ -1832,21 +1837,26 @@ pub fn is_view_in(cx: &consteval.Cx, ds: &decls.Decls, ty: u32, sc: consteval.Sc
     while stack.len() > 0 {
         let x = stack.as_slice()[stack.len() - 1];
         stack.truncate(stack.len() - 1);
-        if x == ERR || seen.get(x as u64) != NONE { continue; }
+        if x == NONE || x == ERR || x as usize >= tab.len() || seen.get(x as u64) != NONE { continue; }
         let _ = seen.insert(x as u64, 0);
-        let tag = cx.tab.tag_of(x);
+        let tag = tab.tag_of(x);
         if tag == types.TK_REF || tag == types.TK_FN { return true; }
         if tag == types.TK_PTR || tag == types.TK_SELF { continue; }
         if tag == types.TK_PARAM {
-            let r = sc.row(cx.tab.a_of(x));
+            let r = sc.row(tab.a_of(x));
             if r != NONE && cx.gens.is_view.as_slice()[r as usize] { return true; }
             continue;
         }
-        if tag == types.TK_ADT && ds.flags.as_slice()[cx.tab.a_of(x) as usize] & decls.F_VIEW != 0 { return true; }
-        cx.tab.kids(x, &mut kids);
+        if tag == types.TK_ADT && ds.flags.as_slice()[tab.a_of(x) as usize] & decls.F_VIEW != 0 { return true; }
+        tab.kids(x, &mut kids);
         stack.extend_from_slice(kids.as_slice());
     }
     return false;
+}
+
+// Whether type ty is or holds a reference or view in scope sc (a `T: view` param counts).
+pub fn is_view_in(cx: &consteval.Cx, ds: &decls.Decls, ty: u32, sc: consteval.Scope) -> bool {
+    return is_view_tab(&cx.tab, cx, ds, ty, sc);
 }
 
 // The origin-table class of a param type: 0 none (an error), 1 `&T`, 2 `&V`, 3 a view, 4 owned.
@@ -2554,6 +2564,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         lay_al: vec.Vec::<u64>.new(),
         lay_h: vec.Vec::<u32>.new(),
         lay_unk_d: vec.Vec::<u32>.new(),
+        emb: consteval.embeds_from_files(fl, md.file_mod.len()),
     };
     let mut sg = Sigs.{
         cx: cx,
@@ -2576,6 +2587,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         const_drop: vec.Vec::<u8>.new(),
         dwalk: depth_walk.new_walk(),
         dwalk_at: depth_walk.AT_NONE,
+        bad_view: col.filled(n, false),
         rows: Rows.{ code: vec.Vec::<u16>.new(), item: vec.Vec::<u32>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new(), a: vec.Vec::<u32>.new(), b: vec.Vec::<u32>.new(), ty: vec.Vec::<u32>.new(), gscope: vec.Vec::<u32>.new(), pool: vec.Vec::<u32>.new() },
     };
     let mut lw = Lw.new();
@@ -2799,6 +2811,7 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
         let _ = try_alias_post(&mut sg, &mut lw, ds, nm, set, t, cut, tree, &mut done, seen.as_mut_slice(), typed.as_mut_slice(), bad_view.as_mut_slice(), stamp, d, true);
         al_order.push(d);
     }
+    sg.bad_view = bad_view;
     // 4. impl self types and traits
     for d in 0..n {
         if ds.kind.as_slice()[d] != decls.DK_IMPL { continue; }
@@ -3016,22 +3029,326 @@ fn is_ref_str(tab: &types.Table, ty: u32) -> bool {
     return tab.tag_of(ty) == types.TK_REF && tab.a_of(ty) == 0 && tab.tag_of(tab.b_of(ty)) == types.TK_STR;
 }
 
-// Whether initializer row e is a string literal or a path to a `&str` const (a static string).
-fn static_str(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, ds: &decls.Decls, it: u32, base: usize, e: usize) -> bool {
-    let k = kind(tree, e);
-    let mut prim = e;
-    if k == K_PRIMARY {
-        if tk(t, tree.tok.as_slice()[e]) == terminals.T_STR_LIT { return true; }
-    } else if k == K_POSTFIX {
-        let ks = tree.kids.row(e);
-        if ks.len() != 1 { return false; }
-        prim = base + ks[0] as usize;
-    } else {
+fn static_scalar_view(tab: &types.Table, ty: u32) -> bool {
+    return is_ref_str(tab, ty) || consteval.is_ref_u8_slice(tab, ty);
+}
+
+// Whether concrete type `ty` is allowed in a `const` or immutable `static`: every reference or
+// view leaf must be `&str` or `&[u8]` (no `&mut`, no `fn` values, no other `&T`, no generic
+// params, and every ADT inside must already have its variant/field layout built).
+fn static_view_type_ok(cx: &mut consteval.Cx, ty: u32) -> bool {
+    let mut stack = vec.Vec::<u32>.new();
+    let mut seen = umap.Map.new();
+    let mut kids = vec.Vec::<u32>.new();
+    let mut gargs = vec.Vec::<u32>.new();
+    stack.push(ty);
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        let x = stack.as_slice()[top];
+        stack.truncate(top);
+        if x == NONE || x == ERR || x as usize >= cx.tab.len() || seen.get(x as u64) != NONE { continue; }
+        let _ = seen.insert(x as u64, 0);
+        let tag = cx.tab.tag_of(x);
+        if tag == types.TK_INT || tag == types.TK_FLOAT || tag == types.TK_BOOL || tag == types.TK_CHAR || tag == types.TK_STR || tag == types.TK_NEVER || tag == types.TK_PTR {
+            continue;
+        }
+        if tag == types.TK_REF {
+            if !static_scalar_view(&cx.tab, x) { return false; }
+            continue;
+        }
+        if tag == types.TK_FN || tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF || tag == types.TK_SLICE {
+            return false;
+        }
+        if tag == types.TK_ADT {
+            let d = cx.tab.a_of(x) as usize;
+            if d >= cx.adt_vlo.len() || cx.adt_vlo.as_slice()[d] == NONE || (d < cx.wait.len() && cx.wait.as_slice()[d]) {
+                return false;
+            }
+            let vlo = cx.adt_vlo.as_slice()[d] as usize;
+            let vn = cx.adt_vn.as_slice()[d] as usize;
+            gargs.clear();
+            gargs.extend_from_slice(cx.tab.x(x));
+            for v in 0..vn {
+                let flo = cx.var_flo.as_slice()[vlo + v] as usize;
+                let fn_ = cx.var_fn.as_slice()[vlo + v] as usize;
+                for f in 0..fn_ {
+                    let raw = cx.fld_ty.as_slice()[flo + f];
+                    if raw == NONE || raw == ERR { continue; }
+                    if gargs.len() > 0 {
+                        if cx.tab.subst_height(raw, gargs.as_slice()) > types.MAX_HEIGHT { return false; }
+                        let sub = cx.tab.subst(raw, gargs.as_slice());
+                        stack.push(sub);
+                    } else {
+                        stack.push(raw);
+                    }
+                }
+            }
+            continue;
+        }
+        cx.tab.kids(x, &mut kids);
+        stack.extend_from_slice(kids.as_slice());
+    }
+    return true;
+}
+
+fn static_embed(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, cut: &items.Items, it: u32, base: usize, e: usize) -> bool {
+    if kind(tree, e) != K_POSTFIX { return false; }
+    let ks = tree.kids.row(e);
+    if ks.len() == 0 || ks.len() > 2 { return false; }
+    let head = base + ks[0] as usize;
+    if kind(tree, head) != K_PRIMARY { return false; }
+    let ha = tree.tok.as_slice()[head];
+    if tk(t, ha) != terminals.T_IDENT { return false; }
+    let s = nm.tok_str.as_slice()[ha as usize];
+    if s == NONE || !nm.tab.text(s as usize).eq(mem.str_bytes("embed_bytes")) { return false; }
+    let (ulo, uhi) = cx.uses.range(it, (head - base) as% u32);
+    if ulo != uhi { return false; }
+    let lp = tree.tok_end.as_slice()[head];
+    let end = tree.tok_end.as_slice()[e];
+    if lp >= end || tk(t, lp) != terminals.T_L_PAREN { return false; }
+    if cut.mate.as_slice()[lp as usize] + 1 != end { return false; }
+    return ks.len() == 1 || kind(tree, base + ks[1] as usize) == K_ARGS;
+}
+
+// Resolves the declaration at the end of a `const`/unit-variant path or before `(` / `.{` on
+// `K_PRIMARY` or `K_POSTFIX` row `g` (ending at token `stop` == 0 for whole node, `T_L_PAREN`, or
+// `T_DOT_L_BRACE`), returning `(d, arg_node_or_NONE)`.
+fn static_path_target(cx: &consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, cut: &items.Items, ds: &decls.Decls, it: u32, base: usize, g: usize, stop_tok: u8) -> (u32, u32) {
+    let k = kind(tree, g);
+    let is_post = k == K_POSTFIX;
+    if k != K_PRIMARY && !is_post { return (NONE, NONE); }
+    let ks = tree.kids.row(g);
+    let prim = if is_post then base + ks[0] as usize else g;
+    if kind(tree, prim) != K_PRIMARY { return (NONE, NONE); }
+    let pa = tree.tok.as_slice()[prim];
+    if tk(t, pa) != terminals.T_IDENT { return (NONE, NONE); }
+    if cx.uses.unresolved(it, (prim - base) as% u32) { return (NONE, NONE); }
+    let mut path_u = consteval.use_at(cx, it, (prim - base) as% u32, t.start.as_slice()[pa as usize]);
+    let mut cur_d = if path_u != NONE && cx.uses.tag.as_slice()[path_u as usize] == resolve.TAG_DECL then cx.uses.target.as_slice()[path_u as usize] else NONE;
+    let mut p = tree.tok_end.as_slice()[prim];
+    let end = tree.tok_end.as_slice()[g];
+    let mut kid: usize = 1;
+    let mut alias_var = NONE;
+    while p < end {
+        let tkp = tk(t, p);
+        if tkp == terminals.T_COLON_COLON {
+            if !is_post || kid >= ks.len() || kind(tree, base + ks[kid] as usize) != K_GENERIC_ARGS { return (NONE, NONE); }
+            p = tree.tok_end.as_slice()[base + ks[kid] as usize];
+            kid = kid + 1;
+            continue;
+        }
+        if tkp == terminals.T_DOT && p + 1 < end && tk(t, p + 1) == terminals.T_IDENT {
+            let seg = p + 1;
+            let u = consteval.use_at(cx, it, (prim - base) as% u32, t.start.as_slice()[seg as usize]);
+            if u != NONE {
+                if cx.uses.tag.as_slice()[u as usize] != resolve.TAG_DECL { return (NONE, NONE); }
+                path_u = u;
+                cur_d = cx.uses.target.as_slice()[u as usize];
+                alias_var = NONE;
+                p = p + 2;
+                continue;
+            }
+            if alias_var == NONE && cur_d != NONE && ds.kind.as_slice()[cur_d as usize] == decls.DK_TYPE_ALIAS {
+                let target_ty = cx.ty.as_slice()[cur_d as usize];
+                if target_ty != NONE && target_ty != ERR && cx.tab.tag_of(target_ty) == types.TK_ADT {
+                    let adt_d = cx.tab.a_of(target_ty);
+                    let sym = nm.tok_str.as_slice()[seg as usize];
+                    if ds.kind.as_slice()[adt_d as usize] == decls.DK_ENUM && sym != NONE {
+                        let vd = ds.member_kind(adt_d, sym, decls.DK_VARIANT);
+                        if vd != NONE {
+                            alias_var = vd;
+                            cur_d = vd;
+                            p = p + 2;
+                            continue;
+                        }
+                    }
+                }
+            }
+            return (NONE, NONE);
+        }
+        if stop_tok != 0 && tkp == stop_tok {
+            let close = cut.mate.as_slice()[p as usize];
+            if close == NONE || close + 1 != end { return (NONE, NONE); }
+            let want_k = if stop_tok == terminals.T_L_PAREN then K_ARGS else K_STRUCT_LIT;
+            let list = if is_post && kid < ks.len() && kind(tree, base + ks[kid] as usize) == want_k then (base + ks[kid] as usize) as% u32 else NONE;
+            return (cur_d, list);
+        }
+        return (NONE, NONE);
+    }
+    if stop_tok != 0 { return (NONE, NONE); }
+    return (cur_d, NONE);
+}
+
+fn static_adt_variant(cx: &consteval.Cx, ds: &decls.Decls, adt_d: u32, d: u32) -> u32 {
+    let mut tgt = d;
+    if ds.kind.as_slice()[tgt as usize] == decls.DK_TYPE_ALIAS {
+        let aty = cx.ty.as_slice()[tgt as usize];
+        if aty == NONE || aty == ERR || cx.tab.tag_of(aty) != types.TK_ADT { return NONE; }
+        tgt = cx.tab.a_of(aty);
+    }
+    let dk = ds.kind.as_slice()[tgt as usize];
+    if dk == decls.DK_STRUCT {
+        return if tgt == adt_d then 0u32 else NONE;
+    }
+    if dk == decls.DK_VARIANT {
+        if ds.parent.as_slice()[tgt as usize] != adt_d { return NONE; }
+        let vlo = cx.adt_vlo.as_slice()[adt_d as usize] as usize;
+        let vn = cx.adt_vn.as_slice()[adt_d as usize] as usize;
+        for i in 0..vn {
+            if cx.var_decl.as_slice()[vlo + i] == tgt { return i as% u32; }
+        }
+    }
+    return NONE;
+}
+
+// Whether initializer row `e` (of checked static-view type `ty`) is constructed purely from
+// static-data leaves (`&str` literals, `embed_bytes`, static-data `const`s, unit/tuple/record
+// enum/struct constructors, arrays/repeats/tuples, `if then else`).
+fn static_view_init(cx: &mut consteval.Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, cut: &items.Items, ds: &decls.Decls, bad_view: &[bool], it: u32, base: usize, e: usize, ty: u32) -> bool {
+    if ty == ERR || !is_view_in(cx, ds, ty, consteval.no_scope()) { return true; }
+    if !static_view_type_ok(cx, ty) { return false; }
+    let mut w_e = vec.Vec::<usize>.new();
+    let mut w_ty = vec.Vec::<u32>.new();
+    let mut gargs = vec.Vec::<u32>.new();
+    w_e.push(e);
+    w_ty.push(ty);
+    while w_e.len() > 0 {
+        let top = w_e.len() - 1;
+        let cur_e = w_e.as_slice()[top];
+        let cur_ty = w_ty.as_slice()[top];
+        w_e.truncate(top);
+        w_ty.truncate(top);
+        if cur_ty == ERR || !is_view_in(cx, ds, cur_ty, consteval.no_scope()) { continue; }
+        let q = consteval.peel_parens(tree, t, cut.mate.as_slice(), base, cur_e);
+        let k = kind(tree, q);
+        if k == K_IF {
+            let ks = tree.kids.row(q);
+            if ks.len() != 3 { return false; }
+            w_e.push(base + ks[1] as usize);
+            w_ty.push(cur_ty);
+            w_e.push(base + ks[2] as usize);
+            w_ty.push(cur_ty);
+            continue;
+        }
+        let (path_d, _) = static_path_target(cx, tree, t, nm, cut, ds, it, base, q, 0);
+        if path_d != NONE && ds.kind.as_slice()[path_d as usize] == decls.DK_CONST {
+            if (path_d as usize) < bad_view.len() && bad_view[path_d as usize] { return false; }
+            let dty = cx.ty.as_slice()[path_d as usize];
+            if dty != ERR && dty != cur_ty { return false; }
+            continue;
+        }
+        if is_ref_str(&cx.tab, cur_ty) {
+            if k == K_PRIMARY && tk(t, tree.tok.as_slice()[q]) == terminals.T_STR_LIT { continue; }
+            return false;
+        }
+        if consteval.is_ref_u8_slice(&cx.tab, cur_ty) {
+            if static_embed(cx, tree, t, nm, cut, it, base, q) { continue; }
+            return false;
+        }
+        let tag = cx.tab.tag_of(cur_ty);
+        if tag == types.TK_ARRAY {
+            if k != K_PRIMARY || tk(t, tree.tok.as_slice()[q]) != terminals.T_L_BRACKET { return false; }
+            let elem = cx.tab.a_of(cur_ty);
+            if elem == ERR || !is_view_in(cx, ds, elem, consteval.no_scope()) { continue; }
+            let ks = tree.kids.row(q);
+            let rep = ks.len() == 2 && tk(t, tree.tok_end.as_slice()[base + ks[0] as usize]) == terminals.T_SEMI;
+            if rep {
+                w_e.push(base + ks[0] as usize);
+                w_ty.push(elem);
+            } else {
+                for j in 0..ks.len() {
+                    let c = base + ks[j] as usize;
+                    if consteval.is_expr_kind(kind(tree, c)) {
+                        w_e.push(c);
+                        w_ty.push(elem);
+                    }
+                }
+            }
+            continue;
+        }
+        if tag == types.TK_TUPLE {
+            if k != K_PRIMARY || tk(t, tree.tok.as_slice()[q]) != terminals.T_L_PAREN { return false; }
+            let ks = tree.kids.row(q);
+            let n_ts = cx.tab.x(cur_ty).len();
+            let mut ti: usize = 0;
+            for j in 0..ks.len() {
+                let c = base + ks[j] as usize;
+                if !consteval.is_expr_kind(kind(tree, c)) { continue; }
+                if ti < n_ts {
+                    w_e.push(c);
+                    w_ty.push(cx.tab.x(cur_ty)[ti]);
+                }
+                ti = ti + 1;
+            }
+            continue;
+        }
+        if tag == types.TK_ADT {
+            let adt_d = cx.tab.a_of(cur_ty);
+            if path_d != NONE && ds.kind.as_slice()[path_d as usize] == decls.DK_VARIANT && ds.parent.as_slice()[path_d as usize] == adt_d && ds.flags.as_slice()[path_d as usize] & (decls.F_TUPLE | decls.F_RECORD) == 0 {
+                continue;
+            }
+            let vlo = cx.adt_vlo.as_slice()[adt_d as usize] as usize;
+            let (call_d, args_n) = static_path_target(cx, tree, t, nm, cut, ds, it, base, q, terminals.T_L_PAREN);
+            if call_d != NONE && ds.kind.as_slice()[call_d as usize] == decls.DK_VARIANT {
+                let vi = static_adt_variant(cx, ds, adt_d, call_d);
+                if vi == NONE { return false; }
+                let flo = cx.var_flo.as_slice()[vlo + vi as usize] as usize;
+                let fn_ = cx.var_fn.as_slice()[vlo + vi as usize] as usize;
+                if args_n != NONE {
+                    let aks = tree.kids.row(args_n as usize);
+                    gargs.clear();
+                    gargs.extend_from_slice(cx.tab.x(cur_ty));
+                    let mut ai: usize = 0;
+                    for j in 0..aks.len() {
+                        let c = base + aks[j] as usize;
+                        if !consteval.is_expr_kind(kind(tree, c)) { continue; }
+                        if ai < fn_ {
+                            let raw = cx.fld_ty.as_slice()[flo + ai];
+                            let ft = if gargs.len() > 0 && raw != NONE && raw != ERR then cx.tab.subst(raw, gargs.as_slice()) else raw;
+                            w_e.push(c);
+                            w_ty.push(ft);
+                        }
+                        ai = ai + 1;
+                    }
+                }
+                continue;
+            }
+            let (lit_d, sl_n) = static_path_target(cx, tree, t, nm, cut, ds, it, base, q, terminals.T_DOT_L_BRACE);
+            if lit_d != NONE {
+                let vi = static_adt_variant(cx, ds, adt_d, lit_d);
+                if vi == NONE { return false; }
+                if sl_n != NONE {
+                    let flo = cx.var_flo.as_slice()[vlo + vi as usize] as usize;
+                    let fn_ = cx.var_fn.as_slice()[vlo + vi as usize] as usize;
+                    let sks = tree.kids.row(sl_n as usize);
+                    gargs.clear();
+                    gargs.extend_from_slice(cx.tab.x(cur_ty));
+                    for j in 0..sks.len() {
+                        let fe = base + sks[j] as usize;
+                        let fe_tok = tree.tok.as_slice()[fe];
+                        if fe_tok < 2 { continue; }
+                        let s = nm.tok_str.as_slice()[fe_tok as usize - 2];
+                        let mut fi = NONE;
+                        for f in 0..fn_ {
+                            if s != NONE && cx.fld_name.as_slice()[flo + f] == s {
+                                fi = f as% u32;
+                                break;
+                            }
+                        }
+                        if fi == NONE { continue; }
+                        let raw = cx.fld_ty.as_slice()[flo + fi as usize];
+                        let ft = if gargs.len() > 0 && raw != NONE && raw != ERR then cx.tab.subst(raw, gargs.as_slice()) else raw;
+                        w_e.push(fe);
+                        w_ty.push(ft);
+                    }
+                }
+                continue;
+            }
+            return false;
+        }
         return false;
     }
-    let (tag, d) = path_res(cx, tree, t, nm, ds, it, base, prim);
-    if tag != R_DECL || ds.kind.as_slice()[d as usize] != decls.DK_CONST { return false; }
-    return is_ref_str(&cx.tab, cx.ty.as_slice()[d as usize]);
+    return true;
 }
 
 // The field types of struct d, lowered once its aliases and consts are done (step 6 does not
@@ -3947,26 +4264,45 @@ fn alias_or_const(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Inte
         let ty = if tn == NONE then ERR else lower(&mut sg.cx, lw, tree, t, nm, set, cut, ds, it, tn as usize, false, consteval.no_scope());
         sg.cx.ty.as_mut_slice()[du] = ty;
         sg.cx.consts.ty.as_mut_slice()[du] = ty;
-        if ty != ERR && is_view_in(&sg.cx, ds, ty, consteval.no_scope()) && !(is_ref_str(&sg.cx.tab, ty) && e != NONE && static_str(&sg.cx, tree, t, nm, ds, it, base, e as usize)) {
+    }
+    let ty = sg.cx.ty.as_slice()[du];
+    if !has_value(k) { return true; }
+    if e == NONE || consteval.has_error(&sg.cx.tab, ty) {
+        if e == NONE && ty != ERR && is_view_in(&sg.cx, ds, ty, consteval.no_scope()) && !bad_view[du] {
             let (lo, hi) = span_of(tree, t, cut, tn as usize);
             sg.rows.add(D_E0413, it, lo, hi, NONE, d, ty, consteval.no_scope());
             bad_view[du] = true;
         }
-    }
-    let ty = sg.cx.ty.as_slice()[du];
-    if !has_value(k) { return true; }
-    if e == NONE || consteval.has_error(&sg.cx.tab, ty) || bad_view[du] {
         sg.cx.consts.state.as_mut_slice()[du] = consteval.CV_FAIL;
         return true;
     }
     if !force && waits_on_adt(sg, ds, tree, t, done, seen, stamp, it, e as usize, ty) { return false; }
+    if is_view_in(&sg.cx, ds, ty, consteval.no_scope()) {
+        let mut ok_v = ds.flags.as_slice()[du] & decls.F_MUT == 0;
+        if ok_v {
+            ok_v = static_view_init(&mut sg.cx, tree, t, nm, cut, ds, bad_view, it, base, e as usize, ty);
+        }
+        if !ok_v {
+            if !bad_view[du] {
+                let (lo, hi) = span_of(tree, t, cut, tn as usize);
+                sg.rows.add(D_E0413, it, lo, hi, NONE, d, ty, consteval.no_scope());
+                bad_view[du] = true;
+            }
+            sg.cx.consts.state.as_mut_slice()[du] = consteval.CV_FAIL;
+            return true;
+        }
+    }
+    if bad_view[du] {
+        sg.cx.consts.state.as_mut_slice()[du] = consteval.CV_FAIL;
+        return true;
+    }
     sg.cx.sc = consteval.no_scope();
     let n_rep = sg.cx.rep.len();
     let (st, _, neg, mag, vid) = consteval.eval_keep(&mut sg.cx, tree, t, nm, set, cut, ds, it, e as usize, ty);
     if st == consteval.CV_LAYOUT {
         sg.cx.hits = sg.cx.hits + 1;
     }
-    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && (sg.cx.dfr.code == consteval.EV_DATA_SIZE || sg.cx.dfr.code == consteval.EV_LOSSY || sg.cx.dfr.code == consteval.EV_SHIFT || sg.cx.dfr.code == consteval.EV_FORM) then sg.cx.dfr else consteval.no_defer();
+    let dfr = if st == consteval.CV_FAIL && sg.cx.rep.len() == n_rep && (sg.cx.dfr.code == consteval.EV_DATA_SIZE || sg.cx.dfr.code == consteval.EV_LOSSY || sg.cx.dfr.code == consteval.EV_SHIFT || sg.cx.dfr.code == consteval.EV_FORM || sg.cx.dfr.code == consteval.EV_EMBED) then sg.cx.dfr else consteval.no_defer();
     let c = &mut sg.cx.consts;
     c.state.as_mut_slice()[du] = st;
     c.neg.as_mut_slice()[du] = neg;

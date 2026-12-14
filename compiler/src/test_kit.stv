@@ -45,14 +45,20 @@ pub fn kit() -> Kit {
 }
 
 impl Kit {
-    // Adds the next package by rank; returns its rank.
-    pub fn package(&mut self, name: &str, builtin: bool, root: bool, lib: bool) -> u32 {
+    // Adds the next package by rank at directory dir; returns its rank.
+    pub fn package_at(&mut self, name: &str, dir: &[u8], builtin: bool, root: bool, lib: bool) -> u32 {
         self.fl.pkg_name.push(string.String.from_str(name));
         self.fl.pkg_builtin.push(builtin);
         self.fl.pkg_root.push(root);
         self.fl.pkg_lib.push(lib);
+        self.fl.pkg_dir_raw.push_row(dir);
         self.dep_counts.push(0);
         return (self.fl.pkg_name.len() - 1) as% u32;
+    }
+
+    // Adds the next package by rank; returns its rank.
+    pub fn package(&mut self, name: &str, builtin: bool, root: bool, lib: bool) -> u32 {
+        return self.package_at(name, mem.str_bytes(""), builtin, root, lib);
     }
 
     // Package `pkg` binds `name` to package `to` (bindings of one package by name, packages in

@@ -985,6 +985,10 @@ pub fn select(cx: &mut Cx, i: usize) {
         emit_neg(cx, ty, res, ol);
         return;
     }
+    if vtypes.is_float_math(op) {
+        emit_float_math(cx, op, ty, res, ol);
+        return;
+    }
     if op == tk.IR_T_KW_SHL || op == tk.IR_T_KW_SHR || op == tk.IR_T_SHL_DOT_WRAP {
         emit_shift(cx, op, ty, res, ol);
         return;
@@ -1203,6 +1207,88 @@ fn emit_float_bin(cx: &mut Cx, op: u16, is64: bool, res: u32, ol: usize) {
     let wop = if is64 then (if op == tk.IR_T_KW_ADD then OP_F64_ADD else if op == tk.IR_T_KW_SUB then OP_F64_SUB else if op == tk.IR_T_KW_MUL then OP_F64_MUL else OP_F64_DIV) else (if op == tk.IR_T_KW_ADD then OP_F32_ADD else if op == tk.IR_T_KW_SUB then OP_F32_SUB else if op == tk.IR_T_KW_MUL then OP_F32_MUL else OP_F32_DIV);
     cx.op(wop);
     cx.local_set(dst);
+}
+
+fn emit_float_math(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
+    let c = vtypes.classify(cx.m, ty);
+    if c.k != vtypes.K_FLOAT || (c.fmt != vtypes.F32 && c.fmt != vtypes.F64) {
+        cx.fail("float op on non-f32/f64 type");
+        return;
+    }
+    let is64 = c.fmt == vtypes.F64;
+    let dst = cx.val_local.as_slice()[res as usize];
+    if op == tk.IR_T_KW_ABS || op == tk.IR_T_KW_SQRT || op == tk.IR_T_KW_FLOOR || op == tk.IR_T_KW_CEIL || op == tk.IR_T_KW_ROUND || op == tk.IR_T_KW_TRUNC {
+        cx.push_scalar(ol, ty);
+        let wop = if is64 then (if op == tk.IR_T_KW_ABS then OP_F64_ABS else if op == tk.IR_T_KW_SQRT then OP_F64_SQRT else if op == tk.IR_T_KW_FLOOR then OP_F64_FLOOR else if op == tk.IR_T_KW_CEIL then OP_F64_CEIL else if op == tk.IR_T_KW_ROUND then OP_F64_NEAREST else OP_F64_TRUNC)
+            else (if op == tk.IR_T_KW_ABS then OP_F32_ABS else if op == tk.IR_T_KW_SQRT then OP_F32_SQRT else if op == tk.IR_T_KW_FLOOR then OP_F32_FLOOR else if op == tk.IR_T_KW_CEIL then OP_F32_CEIL else if op == tk.IR_T_KW_ROUND then OP_F32_NEAREST else OP_F32_TRUNC);
+        cx.op(wop);
+        cx.local_set(dst);
+        return;
+    }
+    if op == tk.IR_T_KW_COPYSIGN || op == tk.IR_T_KW_MIN || op == tk.IR_T_KW_MAX {
+        cx.push_scalar(ol, ty);
+        cx.push_scalar(ol + 1, ty);
+        let wop = if is64 then (if op == tk.IR_T_KW_COPYSIGN then OP_F64_COPYSIGN else if op == tk.IR_T_KW_MIN then OP_F64_MIN else OP_F64_MAX)
+            else (if op == tk.IR_T_KW_COPYSIGN then OP_F32_COPYSIGN else if op == tk.IR_T_KW_MIN then OP_F32_MIN else OP_F32_MAX);
+        cx.op(wop);
+        cx.local_set(dst);
+        return;
+    }
+    if op == tk.IR_T_KW_FMA {
+        let f = if is64 then cx.env.fma64_func else cx.env.fma32_func;
+        if f == NONE {
+            cx.fail("float fma helper missing");
+            return;
+        }
+        cx.push_scalar(ol, ty);
+        cx.push_scalar(ol + 1, ty);
+        cx.push_scalar(ol + 2, ty);
+        cx.op_u32(OP_CALL, f);
+        cx.local_set(dst);
+        return;
+    }
+    let is_min = op == tk.IR_T_KW_MIN_NUM;
+    let sa = if is64 then cx.scratch_f64() else cx.scratch_f32();
+    let sb = if is64 then cx.scratch_f64() else cx.scratch_f32();
+    cx.push_scalar(ol, ty);
+    cx.local_set(sa);
+    cx.push_scalar(ol + 1, ty);
+    cx.local_set(sb);
+    let eq_op = if is64 then OP_F64_EQ else OP_F32_EQ;
+    let mm_op = if is64 then (if is_min then OP_F64_MIN else OP_F64_MAX) else (if is_min then OP_F32_MIN else OP_F32_MAX);
+    cx.local_get(sa);
+    cx.local_get(sa);
+    cx.op(eq_op);
+    cx.op(OP_I32_EQZ);
+    cx.begin_block(OP_IF);
+    cx.local_get(sb);
+    cx.local_get(sb);
+    cx.op(eq_op);
+    cx.op(OP_I32_EQZ);
+    cx.begin_block(OP_IF);
+    cx.local_get(sa);
+    cx.local_get(sb);
+    cx.op(mm_op);
+    cx.local_set(dst);
+    cx.emit_else();
+    cx.local_get(sb);
+    cx.local_set(dst);
+    cx.end_block();
+    cx.emit_else();
+    cx.local_get(sb);
+    cx.local_get(sb);
+    cx.op(eq_op);
+    cx.op(OP_I32_EQZ);
+    cx.begin_block(OP_IF);
+    cx.local_get(sa);
+    cx.local_set(dst);
+    cx.emit_else();
+    cx.local_get(sa);
+    cx.local_get(sb);
+    cx.op(mm_op);
+    cx.local_set(dst);
+    cx.end_block();
+    cx.end_block();
 }
 
 fn emit_bin_i32(cx: &mut Cx, op: u16, bits: u32, signed: bool, dst: u32, ol: usize, ty: u32) {

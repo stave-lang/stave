@@ -689,7 +689,7 @@ impl Work {
                     } else {
                         sep = style(pk, po, ck, co);
                     }
-                } else if prev_end {
+                } else if prev_end && ck != terminals.T_SEMI {
                     // `else` and `tail` stay on the line of a broken block's `}`; after a
                     // one-line block they keep the source's line break
                     let stays = if ck == terminals.T_KW_ELSE || ck == terminals.T_KW_TAIL then !(prev_flat && g.nl_at(i) > 0) else !top_ml;

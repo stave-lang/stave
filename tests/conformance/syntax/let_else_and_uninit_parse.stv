@@ -1,0 +1,29 @@
+//~ PARSE-ONLY
+// Syntax forms for `let P = e else { .. };` and `let [mut] x: T;`.
+struct Pair {
+    pub a: u32,
+    pub b: Option<u32>,
+}
+
+fn valid(p: Pair) -> u32 {
+    let x: u32;
+    let mut y: u32;
+    let Pair.{ a, b: Option.Some(v) } = p else {
+        return 0;
+    };
+    x = a;
+    y = v;
+    return x + y;
+}
+
+fn bad_missing_block(o: Option<u32>) {
+    let Option.Some(x) = o else; //~ ERROR E0004
+}
+
+fn bad_expr_else(o: Option<u32>) {
+    let Option.Some(x) = o else 0; //~ ERROR E0004
+}
+
+fn main() -> i32 {
+    return 0;
+}

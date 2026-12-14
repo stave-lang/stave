@@ -651,7 +651,19 @@ impl tc_rows.Typeck {
             }
         }
         let l0 = self.base + ks[0] as usize;
-        let (pt, _) = if kind[0] == L_STR then (ty, m) else peel(tab, ty, m);
+        let mut pt = ty;
+        if kind[0] == L_STR {
+            let mut cur = ty;
+            while tab.tag_of(cur) == types.TK_REF && tab.tag_of(tab.b_of(cur)) == types.TK_REF {
+                cur = tab.b_of(cur);
+            }
+            if tab.tag_of(cur) == types.TK_REF && tab.a_of(cur) == 0 && tab.tag_of(tab.b_of(cur)) == types.TK_STR {
+                pt = cur;
+            }
+        } else {
+            let (p, _) = peel(tab, ty, m);
+            pt = p;
+        }
         if pt == ERR {
             self.rejected(slot);
             return;
@@ -689,7 +701,8 @@ impl tc_rows.Typeck {
                 return;
             }
         }
-        if !scalar_eq(tab, pt) {
+        let str_lit = nl == 1 && kind[0] == L_STR && tag == types.TK_REF && tab.a_of(pt) == 0 && tab.tag_of(tab.b_of(pt)) == types.TK_STR;
+        if !str_lit && !scalar_eq(tab, pt) {
             self.no_eq_pattern(tab, n, pt);
             self.rejected(slot);
             return;
@@ -729,7 +742,24 @@ impl tc_rows.Typeck {
             self.set_ctor(slot, tc_useful.C_BOOL, 0, vl[0], 0, 0);
             return;
         }
-        let (h, known) = node_hash(set, t, cut, self.it, tree, n);
+        let mut h: u64 = 0;
+        let mut known = false;
+        if nl == 1 && kind[0] == L_STR {
+            let q = consteval.quoted_text(t, set, cut, self.it, tree.tok.as_slice()[l0]);
+            let mut bs = vec.Vec::<u8>.new();
+            if q.len() >= 2 && consteval.decode_str_bytes(&q[1..q.len() - 1], &mut bs) {
+                h = 14695981039346656037u64;
+                for b in bs.as_slice() {
+                    h = (h ^ (*b as u64)) *% 1099511628211u64;
+                }
+                h = (h ^ (bs.len() as u64)) *% 1099511628211u64;
+                known = true;
+            }
+        } else {
+            let (nh, nk) = node_hash(set, t, cut, self.it, tree, n);
+            h = nh;
+            known = nk;
+        }
         if known {
             self.set_ctor(slot, tc_useful.C_OPAQUE, 0, h, 0, 0);
         } else {
@@ -894,6 +924,33 @@ impl tc_rows.Typeck {
         let id = self.bind_pattern(sg, ds, nm, set, t, cut, tree, p, ty);
         self.irrefutable(&mut sg.cx.tab, p, id, ty);
         self.pats.truncate(mark);
+    }
+
+    // A `let ... else` pattern: binds its names, checks fields, and rejects an irrefutable
+    // pattern (`E0301` case `let-else` at `els`).
+    pub fn let_else_pattern(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, p: usize, els: usize, ty: u32) {
+        let mark = self.pats.len();
+        let id = self.bind_pattern(sg, ds, nm, set, t, cut, tree, p, ty);
+        self.refutable(&mut sg.cx.tab, p, els, id, ty);
+        self.pats.truncate(mark);
+    }
+
+    fn refutable(&mut self, tab: &mut types.Table, n: usize, els: usize, p: u32, ty: u32) {
+        if p == NONE || ty == NONE || ty == UNK || ty == ERR || consteval.has_error(tab, ty) || self.pat_err { return; }
+        let tag = tab.tag_of(ty);
+        if self.pats.kind.as_slice()[p as usize] == tc_useful.P_WILD && tag != types.TK_ADT && tag != types.TK_TUPLE {
+            self.report(301, tc_rows.C_LET_ELSE, els as% u32, NONE, NONE, n as% u32);
+            return;
+        }
+        if tc_useful.describe_all(tab, &self.tq.sh, &mut self.tq.pa, ty) { tab.refused = tab.refused + 1; }
+        self.srch.begin();
+        self.srch.prev.push(p);
+        let open = self.srch.useful_row(tab, &self.tq.sh, &mut self.tq.pa, &self.pats, 1, 0, ty);
+        if self.srch.exceeded {
+            self.report(300, tc_rows.C_LIMIT_SPLIT, n as% u32, ty, NONE, NONE);
+        } else if !open {
+            self.report(301, tc_rows.C_LET_ELSE, els as% u32, NONE, NONE, n as% u32);
+        }
     }
 
     // A `let` or `for` pattern row n (lowered p) against type ty covers every value (E0300 case

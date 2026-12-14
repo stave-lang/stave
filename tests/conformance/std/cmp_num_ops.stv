@@ -1,0 +1,51 @@
+//~ STDOUT cmp_num_ops.stdout
+// `std.cmp` (`min`, `max`, `clamp` on Copy and non-Copy `Ord` types) and `std.num` integer bound
+// constants (`I8_MIN..ISIZE_MAX`, `U8_MIN..USIZE_MAX`).
+import std.cmp;
+import std.debug;
+import std.idx;
+import std.io;
+import std.num;
+import std.string;
+
+struct Tag {}
+
+fn main() -> i32 {
+    // cmp.min / cmp.max / cmp.clamp on Copy types
+    debug.assert(cmp.min(3i32, 7) == 3 && cmp.min(7i32, 3) == 3 && cmp.min(-5i32, -5) == -5, "min i32");
+    debug.assert(cmp.max(3i32, 7) == 7 && cmp.max(7i32, 3) == 7 && cmp.max(-5i32, -5) == -5, "max i32");
+    debug.assert(cmp.clamp(5i32, 1, 10) == 5, "clamp inside");
+    debug.assert(cmp.clamp(0i32, 1, 10) == 1 && cmp.clamp(1i32, 1, 10) == 1, "clamp lo");
+    debug.assert(cmp.clamp(20i32, 1, 10) == 10 && cmp.clamp(10i32, 1, 10) == 10, "clamp hi");
+    debug.assert(cmp.clamp(42i32, 7, 7) == 7, "clamp lo == hi");
+
+    debug.assert(cmp.min('z', 'a') == 'a' && cmp.max('z', 'a') == 'z', "char min/max");
+    debug.assert(cmp.min(true, false) == false && cmp.max(false, true) == true, "bool min/max");
+    let id1 = idx.Id::<Tag>.new(1);
+    let id5 = idx.Id::<Tag>.new(5);
+    debug.assert(cmp.min(id5, id1).raw() == 1 && cmp.max(id1, id5).raw() == 5, "Id min/max");
+
+    // Non-Copy String
+    let smin = cmp.min(string.String.from_str("banana"), string.String.from_str("apple"));
+    let smax = cmp.max(string.String.from_str("banana"), string.String.from_str("apple"));
+    let scl = cmp.clamp(string.String.from_str("zebra"), string.String.from_str("b"), string.String.from_str("m"));
+    debug.assert(smin.as_str().cmp("apple").is_eq(), "String min");
+    debug.assert(smax.as_str().cmp("banana").is_eq(), "String max");
+    debug.assert(scl.as_str().cmp("m").is_eq(), "String clamp");
+
+    // std.num integer bound constants
+    debug.assert(num.I8_MIN == -128i8 && num.I8_MAX == 127i8 && (num.I8_MIN -% 1) == num.I8_MAX, "i8 bounds");
+    debug.assert(num.I16_MIN == -32768i16 && num.I16_MAX == 32767i16 && (num.I16_MIN -% 1) == num.I16_MAX, "i16 bounds");
+    debug.assert(num.I32_MIN == -2147483648i32 && num.I32_MAX == 2147483647i32 && (num.I32_MIN -% 1) == num.I32_MAX, "i32 bounds");
+    debug.assert(num.I64_MIN == -9223372036854775808i64 && num.I64_MAX == 9223372036854775807i64 && (num.I64_MIN -% 1) == num.I64_MAX, "i64 bounds");
+    debug.assert(num.ISIZE_MIN == -9223372036854775808isize && num.ISIZE_MAX == 9223372036854775807isize && (num.ISIZE_MIN -% 1) == num.ISIZE_MAX, "isize bounds");
+
+    debug.assert(num.U8_MIN == 0u8 && num.U8_MAX == 255u8 && (num.U8_MAX +% 1) == 0u8, "u8 bounds");
+    debug.assert(num.U16_MIN == 0u16 && num.U16_MAX == 65535u16 && (num.U16_MAX +% 1) == 0u16, "u16 bounds");
+    debug.assert(num.U32_MIN == 0u32 && num.U32_MAX == 4294967295u32 && (num.U32_MAX +% 1) == 0u32, "u32 bounds");
+    debug.assert(num.U64_MIN == 0u64 && num.U64_MAX == 18446744073709551615u64 && (num.U64_MAX +% 1) == 0u64, "u64 bounds");
+    debug.assert(num.USIZE_MIN == 0usize && num.USIZE_MAX == 18446744073709551615usize && (num.USIZE_MAX +% 1) == 0usize, "usize bounds");
+
+    io.print("cmp_num_ops ok\n");
+    return 0;
+}

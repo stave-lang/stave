@@ -30,7 +30,7 @@ lines that cannot hold a comment (e.g. E0015, where `//` would be inside the unc
 | `//~ EXIT <n>` | run test: the exit status is `n` (default 0) |
 | `//~ TARGET <t>` | build for target `t` (`--target` value). Repeatable: the test runs once per target. Default: the host baseline |
 | `//~ ARGS <flags>` | extra `stave` flags for the build, e.g. `--release`, `--compiler cpu`, `--features avx2` |
-| `//~ CHECK-ONLY` | run `stave check` only (no codegen, no run) |
+| `//~ CHECK-ONLY` | run `stave check` only (no codegen, no run); implied for library packages without run expectations |
 | `//~ PARSE-ONLY` | only lex and parse: semantic stages do not run, so only lexical and syntax diagnostics are compared. For syntax tests whose items are not (yet) semantically valid (e.g. `kernel fn`, `allocator` naming no module, unresolved names). Stage0 runs `stave-syntax` in process; there is no `stave` command for it |
 | `//~ RESOURCE-LIMIT` | the program fails on a resource limit (heap, stack); `stave test` ignores it, and the cross-target differential tool (CPU vs `gpu-sm86`) compares only the panic kind and exit status |
 | `//~ INTERP-REPORT <class>` | run test of a program with unsafe code of its own: run in the reference interpreter with borrow tracking ([cli.md](cli.md) "Borrow tracking"), it ends with a report of this class (`use-after-free`, `write-under-shared`, ...) instead of its run expectations; `stave test` ignores it. A program whose own packages have no unsafe site must run clean there, so the annotation on it is a failure of the interpreter gate |
@@ -43,13 +43,16 @@ number) gets the same meaning as `STDOUT expected.stdout` / `EXIT n`.
 ## Test kinds and pass rules
 
 - **Negative**: at least one `ERROR` annotation. The test builds (`stave build`, `stave check` under
-  `CHECK-ONLY`, lex + parse only under `PARSE-ONLY`, whose status is 1 iff there is an error
-  diagnostic) with `--diagnostics json`, expects exit 1, and passes iff the multiset of
+  `CHECK-ONLY` or for a library package (`kind = "lib"`, or `src/lib.stv` without `src/main.stv`)
+  with no run expectations, lex + parse only under `PARSE-ONLY`, whose status is 1 iff there is an
+  error diagnostic) with `--diagnostics json`, expects exit 1, and passes iff the multiset of
   (severity, code, file, line) of located diagnostics, plus (severity, code) of locationless ones,
   equals the annotated multiset exactly. `note` diagnostics are ignored.
-- **Positive**: no `ERROR` annotation. The build must exit 0 and emit exactly the annotated
+- **Positive**: no `ERROR` annotation. The build (or `stave check` under `CHECK-ONLY` or for a
+  library package with no run expectations) must exit 0 and emit exactly the annotated
   `WARNING`s (none if unannotated). With `STDOUT`, `STDERR-CONTAINS`, `EXIT`, or `expected.*`
-  files it is a **run test**: the binary runs and every stated expectation must hold. A run past
+  files it is a **run test**: the binary runs (a library package without `fn main` fails to build)
+  and every stated expectation must hold. A run past
   the `stave test` time limit ([cli.md](cli.md) "Time limit") is killed and fails the test.
 - A target the host cannot run (without `--runner`) is E1001 for run tests: reported as "not run",
   never "passed". Check-only and negative tests are not affected.

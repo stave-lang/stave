@@ -344,7 +344,8 @@ step stops before the next.
    against that type's length. A `slice.ptr` result points to the slice's element type, and its
    every use is such an access of its slice, a prefetch, a cast to an int, `slice.make` of it
    with `slice.len s` whose type is that of `s` with mutability or alignment dropped (raised
-   alignment only as the `Some` of `align_to`'s `select`), or an exact `cast` to a `*mut` element
+   alignment only as the `Some` of `align_to`'s `select`, or `&[u8]` without mutability or
+   alignment when `s` is `str`), or an exact `cast` to a `*mut` element
    pointer whose sole use is `slice.make` rebuilding a `*mut` slice/str raw pointer from a raw
    slice/str pointer with `slice.len s` and matching alignment; any other is refused as an
    unguarded access. An `addr.elem` on a raw pointer to one element that is, through
@@ -403,6 +404,9 @@ instructions; the trap kind is the matching panic kind (`Overflow`, `Bounds`, `D
 | `shl shr` † | `a amount` | amount ≥ bits traps `Overflow`; `shr` arithmetic iff signed. The front end gives the amount the left operand's type |
 | `and or xor`, `not` | `a b`, `a` | bitwise on ints, logical on `bool` |
 | `popcount clz ctz` | `a` | bit counts within the type's width; result type = operand type |
+| `abs sqrt floor ceil round trunc` | `a` | `f32`/`f64` scalar float ops, IEEE (`abs` bit-exact, `round` ties to even; result type = operand type) |
+| `copysign min max min_num max_num` | `a b` | `f32`/`f64` scalar float ops (`copysign` bit-exact; `min`/`max` propagate NaN with `-0.0 < +0.0`; `min_num`/`max_num` treat any NaN as missing and yield quiet NaN if both are NaN) |
+| `fma` | `a b c` | `f32`/`f64` fused `a * b + c` with one rounding |
 | `mul.wide` | `a b` | `i32`/`i64`/`u32`/`u64` → `tuple (hi, lo)`: the exact double-width product, `hi` signed iff the type is, `lo` its low bits |
 | `eq ne lt le gt ge` | `a b` | result `bool`; ints by signedness, floats IEEE (unordered: only `ne` true); pointers and fn values `eq`/`ne` only |
 | `select` | `c a b` | `c ? a : b`: `c` is `bool`, `a` and `b` have the result type (any type, aggregates included). Both operands are already computed; a backend emits no branch on `c` and no memory access whose address depends on `c` (a conditional move per scalar or per 8-byte word). A mask `c` with vector operands of its shape is the lane-wise form, verified when vector lowering lands |

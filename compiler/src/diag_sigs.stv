@@ -411,6 +411,7 @@ pub fn eval_code(code: u8) -> u16 {
     if consteval.is_vec_spelling(code) { return 609; }
     if code == consteval.EV_DUP_FIELD { return 105; }
     if code == consteval.EV_PRIVATE { return 106; }
+    if code == consteval.EV_EMBED { return 1004; }
     return 0;
 }
 
@@ -624,6 +625,19 @@ fn eval_diags_opt(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md: Opti
                     d.role("decl", f as% u32, s, e - s);
                 }
             }
+        } else if code == consteval.EV_EMBED {
+            if x as% u8 == consteval.EM_TOO_LARGE {
+                d.begin(1004, "too-large");
+                buf.clear();
+                text.push_u64(&mut buf, ((ty as u64) << 32) | (r.y.as_slice()[k] as u64));
+                d.arg("bytes", buf.as_slice());
+            } else if x as% u8 == consteval.EM_NOT_LIT {
+                d.begin(1004, "not-literal");
+            } else {
+                d.begin(1004, "");
+                d.arg("reason", mem.str_bytes(consteval.embed_reason(x as% u8)));
+            }
+            d.arg("path", src);
         } else {
             debug.assert(false, "a const evaluation report with no diagnostic");
         }

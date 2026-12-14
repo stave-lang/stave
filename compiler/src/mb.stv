@@ -121,10 +121,11 @@ pub view struct In {
     pub nm: &intern.Interned,
     // the items a signature of which has a rejected `from` entry, sorted
     pub bad_from: &[u32],
-    // the names of the type queries (`size_of`, `align_of`, `needs_drop`; NONE: not interned)
+    // the names of the type queries (`size_of`, `align_of`, `needs_drop`) and `embed_bytes` (NONE: not interned)
     pub q_size: u32,
     pub q_align: u32,
     pub q_drop: u32,
+    pub q_embed: u32,
     // the name `Some` (NONE: not interned)
     pub q_some: u32,
     // the source bytes and each item's file (an empty set: no f-string is built)
@@ -205,6 +206,8 @@ pub struct Builder {
     pub depth: u32,
     pub tmp: vec.Vec<u32>,
     pub tmp64: vec.Vec<u64>,
+    // saved statement state and continuation data across nested `let ... else` blocks
+    pub le_stk: vec.Vec<u32>,
     // the scratch of `mb_place`, `mb_for`
     pub ps: mb_place_st.PlaceSt,
     pub fs: mb_for_st.ForSt,
@@ -271,6 +274,7 @@ pub fn builder() -> Builder {
         depth: 0,
         tmp: vec.Vec::<u32>.new(),
         tmp64: vec.Vec::<u64>.new(),
+        le_stk: vec.Vec::<u32>.new(),
         ps: mb_place_st.new(),
         fs: mb_for_st.new(),
         cl: mb_closure_st.new(),
@@ -973,6 +977,7 @@ impl Builder {
             self.by_node.push(NONE);
         }
         self.depth = 0;
+        self.le_stk.clear();
         self.ps.reset();
         self.fs.reset();
         self.diag.reset_scratch();
@@ -1086,6 +1091,7 @@ fn build_diag_in(sg: &sigs.Sigs, ds: &decls.Decls, nm: &intern.Interned, t: &lex
         q_size: intern.find_str(&nm.tab, mem.str_bytes("size_of")),
         q_align: intern.find_str(&nm.tab, mem.str_bytes("align_of")),
         q_drop: intern.find_str(&nm.tab, mem.str_bytes("needs_drop")),
+        q_embed: intern.find_str(&nm.tab, mem.str_bytes("embed_bytes")),
         q_some: intern.find_str(&nm.tab, mem.str_bytes("Some")),
         set: set,
         file: cut.file.as_slice(),

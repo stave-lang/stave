@@ -37,7 +37,7 @@ fn asked(tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast) 
         if !static_mut.has_init(tree, tree.item_node.as_slice()[ds.item.as_slice()[d] as usize] as usize, g as usize) { continue; }
         let ty = sg.cx.ty.as_slice()[d];
         if ty == NONE || ty == types.ERR || consteval.has_error(&sg.cx.tab, ty) { continue; }
-        if sigs.is_view_in(&sg.cx, ds, ty, consteval.no_scope()) { continue; }
+        if d < sg.bad_view.len() && sg.bad_view.as_slice()[d] { continue; }
         out.push(d as% u32);
     }
     return out;

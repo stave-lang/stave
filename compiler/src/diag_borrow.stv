@@ -61,7 +61,18 @@ fn emit_e0502(d: &mut diag.Diags, s: &diag_borrow_sub.Src, b: usize, f: &mir_che
         if f.kind.as_slice()[r] != mir_check_sub.FK_MOVED { continue; }
         let site = f.blk.as_slice()[r];
         let sp = diag_borrow_sub.finding_span(s, f, r);
-        let found = mir_check_sub.index_of(m_site.as_slice(), site);
+        let mut found = NONE;
+        if site != NONE {
+            found = mir_check_sub.index_of(m_site.as_slice(), site);
+        } else {
+            let loc = f.local.as_slice()[r];
+            for k in 0..m_site.len() {
+                if m_site.as_slice()[k] == NONE && m_loc.as_slice()[k] == loc {
+                    found = k as% u32;
+                    break;
+                }
+            }
+        }
         if found == NONE {
             m_site.push(site);
             m_loc.push(f.local.as_slice()[r]);
@@ -84,7 +95,8 @@ fn emit_e0502(d: &mut diag.Diags, s: &diag_borrow_sub.Src, b: usize, f: &mir_che
     let ord = text.sorted(m_site.len(), fn(p: u32, q: u32) -> bool {
         let (a, c) = (p as usize, q as usize);
         if m_s.as_slice()[a] != m_s.as_slice()[c] { return m_s.as_slice()[a] < m_s.as_slice()[c]; }
-        return m_site.as_slice()[a] < m_site.as_slice()[c];
+        if m_site.as_slice()[a] != m_site.as_slice()[c] { return m_site.as_slice()[a] < m_site.as_slice()[c]; }
+        return m_loc.as_slice()[a] < m_loc.as_slice()[c];
     });
     let mut used_offs = vec.Vec::<u32>.new();
     let mut moved_buf = vec.Vec::<u8>.new();
@@ -97,8 +109,17 @@ fn emit_e0502(d: &mut diag.Diags, s: &diag_borrow_sub.Src, b: usize, f: &mir_che
         if mir_check_sub.index_of(used_offs.as_slice(), off) != NONE { continue; }
         used_offs.push(off);
         let site = m_site.as_slice()[i];
-        let sa = o0 + site as usize;
         let sp = (m_f.as_slice()[i], off, m_z.as_slice()[i]);
+        if site == NONE {
+            diag_borrow_sub.place_text(s, b, m_loc.as_slice()[i], m_plo.as_slice()[i], m_pn.as_slice()[i], &mut use_buf);
+            let bsp = diag_borrow_sub.local_span(s, b, m_loc.as_slice()[i]);
+            d.begin(502, "uninit");
+            d.arg("place", use_buf.as_slice());
+            d.role("binding", bsp.0, bsp.1, bsp.2);
+            d.end(sp.0, sp.1, sp.2);
+            continue;
+        }
+        let sa = o0 + site as usize;
         let mv_sp = diag_borrow_sub.opnd_span(s, sa);
         diag_borrow_sub.place_text(s, b, m.o_local.as_slice()[sa], m.o_plo.as_slice()[sa], m.o_pn.as_slice()[sa], &mut moved_buf);
         let wend = m.o_whole.as_slice()[sa];

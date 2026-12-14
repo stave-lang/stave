@@ -1,0 +1,50 @@
+//~ CHECK-ONLY
+// Borrow and move behavior for `let P = e else { .. };`.
+import std.string;
+
+struct Pair {
+    pub a: string.String,
+    pub b: Option<u32>,
+}
+
+fn take_pair(p: Pair) -> usize {
+    return p.a.len();
+}
+
+fn pick_ref(o: Option<&u32>) -> Option<&u32> from o {
+    return o;
+}
+
+fn match_moves_outer(p: Pair) -> u32 {
+    let Pair.{ a, b: Option.Some(n) } = p else {
+        // `p` is still unmoved inside `else`.
+        return p.a.len() as% u32;
+    };
+    let _ = a.len();
+    let _ = take_pair(p); //~ ERROR E0502
+    return n;
+}
+
+fn borrow_ends_on_else() -> u32 {
+    let mut x: u32 = 1;
+    let Option.Some(r) = pick_ref(Option.None) else {
+        x = 2;
+        return x;
+    };
+    let _ = r;
+    return x;
+}
+
+fn borrow_conflict_after_match(c: bool) -> u32 {
+    let mut x: u32 = 1;
+    let opt = if c then Option.Some(&x) else Option.None;
+    let Option.Some(r) = pick_ref(opt) else {
+        return 0;
+    };
+    x = 2; //~ ERROR E0501
+    return *r;
+}
+
+fn main() -> i32 {
+    return 0;
+}

@@ -266,7 +266,9 @@ impl lw.Lower {
             let t = x.sg.cx.ty.as_slice()[d];
             if t == NONE || t == ERR || t as usize >= self.tab.len() || self.tab.holds_param(t) { continue; }
             let c = self.cells(x, t);
-            if c != CELLS_NONE && c > CONST_INLINE_CELLS { let _ = self.add_static(d as% u32); }
+            let is_scalar_sv = self.tab.tag_of(t) == types.TK_REF && self.tab.a_of(t) == 0 && (self.tab.tag_of(self.tab.b_of(t)) == types.TK_STR || consteval.is_ref_u8_slice(&self.tab, t));
+            let promote_sv = sigs.is_view_tab(&self.tab, &x.sg.cx, x.ds, t, consteval.no_scope()) && !is_scalar_sv;
+            if c != CELLS_NONE && (c > CONST_INLINE_CELLS || (c > 0 && promote_sv)) { let _ = self.add_static(d as% u32); }
         }
     }
 

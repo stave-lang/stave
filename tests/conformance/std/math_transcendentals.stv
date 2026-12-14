@@ -1,0 +1,179 @@
+//~ STDOUT math_transcendentals.stdout
+// `std.math` transcendentals (`sin cos tan asin acos atan atan2 exp exp2 ln log2 log10 pow hypot`)
+// and their `*_f32` counterparts: exact IEEE special cases (`NaN`, `±0.0`, `±inf`, negative inputs),
+// ULP accuracy against reference bits (including Payne-Hanek range reduction up to `1e308`),
+// and algebraic identities.
+import std.debug;
+import std.io;
+import std.math;
+import std.mem;
+
+fn ulp_close_f64(got: f64, want_bits: u64, max_ulp: u64, msg: &str) {
+    let gb = mem.f64_bits(got);
+    let diff = if gb >= want_bits then gb - want_bits else want_bits - gb;
+    debug.assert(diff <= max_ulp, msg);
+}
+
+fn ulp_close_f32(got: f32, want_bits: u32, max_ulp: u32, msg: &str) {
+    let gb = mem.f32_bits(got);
+    let diff = if gb >= want_bits then gb - want_bits else want_bits - gb;
+    debug.assert(diff <= max_ulp, msg);
+}
+
+fn bits64_eq(a: f64, b: f64) -> bool {
+    return mem.f64_bits(a) == mem.f64_bits(b);
+}
+
+fn bits32_eq(a: f32, b: f32) -> bool {
+    return mem.f32_bits(a) == mem.f32_bits(b);
+}
+
+fn check_special_cases() {
+    let nz = -0.0f64;
+    // trig specials
+    debug.assert(math.is_nan(math.sin(math.NAN)) && math.is_nan(math.sin(math.INF)) && math.is_nan(math.sin(math.NEG_INF)), "sin NaN/inf");
+    debug.assert(bits64_eq(math.sin(0.0), 0.0) && bits64_eq(math.sin(nz), nz), "sin +-0");
+    debug.assert(math.is_nan(math.cos(math.NAN)) && math.is_nan(math.cos(math.INF)) && math.is_nan(math.cos(math.NEG_INF)), "cos NaN/inf");
+    debug.assert(math.cos(0.0) == 1.0 && math.cos(nz) == 1.0, "cos +-0");
+    debug.assert(math.is_nan(math.tan(math.NAN)) && math.is_nan(math.tan(math.INF)) && math.is_nan(math.tan(math.NEG_INF)), "tan NaN/inf");
+    debug.assert(bits64_eq(math.tan(0.0), 0.0) && bits64_eq(math.tan(nz), nz), "tan +-0");
+
+    // inverse trig specials
+    debug.assert(math.is_nan(math.asin(math.NAN)) && math.is_nan(math.asin(1.1)) && math.is_nan(math.asin(-1.1)) && math.is_nan(math.asin(math.INF)), "asin domain");
+    debug.assert(bits64_eq(math.asin(0.0), 0.0) && bits64_eq(math.asin(nz), nz), "asin +-0");
+    debug.assert(math.asin(1.0) == math.FRAC_PI_2 && math.asin(-1.0) == -math.FRAC_PI_2, "asin +-1");
+
+    debug.assert(math.is_nan(math.acos(math.NAN)) && math.is_nan(math.acos(1.1)) && math.is_nan(math.acos(-1.1)), "acos domain");
+    debug.assert(bits64_eq(math.acos(1.0), 0.0) && math.acos(-1.0) == math.PI, "acos +-1");
+
+    debug.assert(math.is_nan(math.atan(math.NAN)), "atan NaN");
+    debug.assert(bits64_eq(math.atan(0.0), 0.0) && bits64_eq(math.atan(nz), nz), "atan +-0");
+    debug.assert(math.atan(math.INF) == math.FRAC_PI_2 && math.atan(math.NEG_INF) == -math.FRAC_PI_2, "atan +-inf");
+
+    debug.assert(math.is_nan(math.atan2(math.NAN, 1.0)) && math.is_nan(math.atan2(1.0, math.NAN)), "atan2 NaN");
+    debug.assert(bits64_eq(math.atan2(0.0, 0.0), 0.0) && bits64_eq(math.atan2(nz, 0.0), nz), "atan2 +-0,+0");
+    debug.assert(math.atan2(0.0, nz) == math.PI && math.atan2(nz, nz) == -math.PI, "atan2 +-0,-0");
+    debug.assert(math.atan2(1.0, 0.0) == math.FRAC_PI_2 && math.atan2(-1.0, nz) == -math.FRAC_PI_2, "atan2 +-1,+-0");
+    debug.assert(bits64_eq(math.atan2(1.0, math.INF), 0.0) && bits64_eq(math.atan2(-1.0, math.INF), nz), "atan2 +-1,+inf");
+    debug.assert(math.atan2(1.0, math.NEG_INF) == math.PI && math.atan2(-1.0, math.NEG_INF) == -math.PI, "atan2 +-1,-inf");
+    debug.assert(math.atan2(math.INF, math.INF) == math.FRAC_PI_4 && math.atan2(-math.INF, math.INF) == -math.FRAC_PI_4, "atan2 +-inf,+inf");
+    debug.assert(math.atan2(math.INF, math.NEG_INF) == 3.0 * math.FRAC_PI_4 && math.atan2(-math.INF, math.NEG_INF) == -3.0 * math.FRAC_PI_4, "atan2 +-inf,-inf");
+
+    // exp / exp2 / ln / log2 / log10 specials
+    debug.assert(math.is_nan(math.exp(math.NAN)) && math.exp(math.INF) == math.INF && bits64_eq(math.exp(math.NEG_INF), 0.0), "exp specials");
+    debug.assert(math.exp(0.0) == 1.0 && math.exp(nz) == 1.0 && math.exp(800.0) == math.INF && bits64_eq(math.exp(-800.0), 0.0), "exp over/under");
+    debug.assert(math.is_nan(math.exp2(math.NAN)) && math.exp2(math.INF) == math.INF && bits64_eq(math.exp2(math.NEG_INF), 0.0), "exp2 specials");
+    debug.assert(math.exp2(0.0) == 1.0 && math.exp2(10.0) == 1024.0 && math.exp2(-2.0) == 0.25, "exp2 exact");
+    debug.assert(math.is_nan(math.ln(math.NAN)) && math.is_nan(math.ln(-1.0)) && math.is_nan(math.ln(math.NEG_INF)), "ln domain");
+    debug.assert(math.ln(0.0) == math.NEG_INF && math.ln(nz) == math.NEG_INF && math.ln(math.INF) == math.INF && bits64_eq(math.ln(1.0), 0.0), "ln poles");
+    debug.assert(math.log2(0.0) == math.NEG_INF && math.is_nan(math.log2(-1.0)) && bits64_eq(math.log2(1.0), 0.0) && math.log2(1024.0) == 10.0, "log2 specials");
+    debug.assert(math.log10(0.0) == math.NEG_INF && math.is_nan(math.log10(-1.0)) && bits64_eq(math.log10(1.0), 0.0), "log10 specials");
+
+    // pow specials (IEEE-754)
+    debug.assert(math.pow(math.NAN, 0.0) == 1.0 && math.pow(math.NAN, nz) == 1.0, "pow(NaN, +-0) == 1");
+    debug.assert(math.pow(1.0, math.NAN) == 1.0 && math.pow(1.0, math.INF) == 1.0, "pow(1, anything) == 1");
+    debug.assert(math.is_nan(math.pow(-1.0, math.NAN)) && math.is_nan(math.pow(2.0, math.NAN)), "pow(x!=1, NaN)");
+    debug.assert(math.pow(-1.0, math.INF) == 1.0 && math.pow(-1.0, math.NEG_INF) == 1.0, "pow(-1, +-inf) == 1");
+    debug.assert(math.pow(2.0, math.INF) == math.INF && bits64_eq(math.pow(2.0, math.NEG_INF), 0.0), "pow(2, +-inf)");
+    debug.assert(bits64_eq(math.pow(0.5, math.INF), 0.0) && math.pow(0.5, math.NEG_INF) == math.INF, "pow(0.5, +-inf)");
+    debug.assert(math.pow(nz, -3.0) == math.NEG_INF && math.pow(nz, -2.0) == math.INF && math.pow(0.0, -3.0) == math.INF, "pow(+-0, neg)");
+    debug.assert(bits64_eq(math.pow(nz, 3.0), nz) && bits64_eq(math.pow(nz, 2.0), 0.0), "pow(-0, pos)");
+    debug.assert(math.pow(math.NEG_INF, 3.0) == math.NEG_INF && math.pow(math.NEG_INF, 2.0) == math.INF, "pow(-inf, pos)");
+    debug.assert(bits64_eq(math.pow(math.NEG_INF, -3.0), nz) && bits64_eq(math.pow(math.NEG_INF, -2.0), 0.0), "pow(-inf, neg)");
+    debug.assert(math.is_nan(math.pow(-2.0, 0.5)) && math.pow(-2.0, 3.0) == -8.0 && math.pow(-2.0, 4.0) == 16.0, "pow negative base");
+
+    // hypot specials (inf overrides NaN)
+    debug.assert(math.hypot(math.INF, math.NAN) == math.INF && math.hypot(math.NAN, math.NEG_INF) == math.INF, "hypot(inf, NaN) == inf");
+    debug.assert(math.is_nan(math.hypot(math.NAN, 1.0)) && math.is_nan(math.hypot(1.0, math.NAN)), "hypot NaN");
+    debug.assert(bits64_eq(math.hypot(nz, nz), 0.0), "hypot(-0, -0) == +0");
+}
+
+fn check_accuracy_f64() {
+    ulp_close_f64(math.sin(0.5), 0x3FDE_AEE8_744B_05F0, 2, "sin(0.5)");
+    ulp_close_f64(math.cos(0.5), 0x3FEC_1528_065B_7D50, 2, "cos(0.5)");
+    ulp_close_f64(math.tan(0.5), 0x3FE1_7B4F_5BF3_474A, 2, "tan(0.5)");
+    ulp_close_f64(math.sin(1.0), 0x3FEA_ED54_8F09_0CEE, 2, "sin(1.0)");
+    ulp_close_f64(math.cos(1.0), 0x3FE1_4A28_0FB5_068C, 2, "cos(1.0)");
+    ulp_close_f64(math.tan(1.0), 0x3FF8_EB24_5CBE_E3A6, 2, "tan(1.0)");
+    ulp_close_f64(math.sin(2.0), 0x3FED_18F6_EAD1_B446, 2, "sin(2.0)");
+    ulp_close_f64(math.cos(2.0), 0xBFDA_A226_5753_7205, 2, "cos(2.0)");
+    ulp_close_f64(math.tan(2.0), 0xC001_7AF6_2E09_50F8, 2, "tan(2.0)");
+    ulp_close_f64(math.sin(100.0), 0xBFE0_3425_B78C_4DB8, 2, "sin(100.0)");
+    ulp_close_f64(math.cos(100.0), 0x3FEB_981D_BF66_5FDF, 2, "cos(100.0)");
+    ulp_close_f64(math.tan(100.0), 0xBFE2_CA74_D62B_5D38, 2, "tan(100.0)");
+
+    // Payne-Hanek large trig inputs + Kahan worst-case pi/2 multiple
+    ulp_close_f64(math.sin(1e20), 0xBFE4_A5E6_05FD_6450, 2, "sin(1e20)");
+    ulp_close_f64(math.cos(1e20), 0x3FE8_7272_0FC6_0D3D, 2, "cos(1e20)");
+    ulp_close_f64(math.tan(1e20), 0xBFEB_06FB_BE99_5394, 2, "tan(1e20)");
+    ulp_close_f64(math.sin(1e100), 0xBFD8_5C5E_5B92_9359, 2, "sin(1e100)");
+    ulp_close_f64(math.cos(1e100), 0x3FED_9757_4968_41F5, 2, "cos(1e100)");
+    ulp_close_f64(math.sin(1e308), 0x3FDD_0472_B6B4_D936, 2, "sin(1e308)");
+    ulp_close_f64(math.cos(1e308), 0xBFEC_859A_523F_F229, 2, "cos(1e308)");
+    let kahan: f64 = 5.319372648326541e255;
+    ulp_close_f64(math.sin(kahan), 0x3FF0_0000_0000_0000, 2, "sin(kahan)");
+    ulp_close_f64(math.cos(kahan), 0xBC21_4AE7_2E6B_A22F, 2, "cos(kahan)");
+    ulp_close_f64(math.tan(kahan), 0xC3BD_9BA9_A797_5636, 2, "tan(kahan)");
+
+    // inverse trig
+    ulp_close_f64(math.asin(0.5), 0x3FE0_C152_382D_7366, 2, "asin(0.5)");
+    ulp_close_f64(math.asin(0.99), 0x3FF6_DE3C_6F33_D51D, 2, "asin(0.99)");
+    ulp_close_f64(math.acos(0.5), 0x3FF0_C152_382D_7366, 2, "acos(0.5)");
+    ulp_close_f64(math.acos(-0.75), 0x4003_59D2_6F93_B6C3, 2, "acos(-0.75)");
+    ulp_close_f64(math.atan(0.5), 0x3FDD_AC67_0561_BB4F, 2, "atan(0.5)");
+    ulp_close_f64(math.atan(1.0), 0x3FE9_21FB_5444_2D18, 2, "atan(1.0)");
+    ulp_close_f64(math.atan(2.0), 0x3FF1_B6E1_92EB_BE44, 2, "atan(2.0)");
+    ulp_close_f64(math.atan(100.0), 0x3FF8_F905_EB2D_EF22, 2, "atan(100.0)");
+    ulp_close_f64(math.atan2(1.0, -1.0), 0x4002_D97C_7F33_21D2, 2, "atan2(1, -1)");
+    ulp_close_f64(math.atan2(-3.0, -4.0), 0xC003_FC17_6B7A_8560, 2, "atan2(-3, -4)");
+    ulp_close_f64(math.atan2(1e-100, 3.0), mem.f64_bits(1e-100 / 3.0), 1, "atan2(1e-100, 3)");
+    ulp_close_f64(math.atan2(-1e-100, 3.0), mem.f64_bits(-1e-100 / 3.0), 1, "atan2(-1e-100, 3)");
+    debug.assert(math.atan2(1e-100, -3.0) == math.PI && math.atan2(-1e-100, -3.0) == -math.PI, "atan2(+-1e-100, -3)");
+
+    // exp / exp2 / ln / log2 / log10 / pow / hypot
+    ulp_close_f64(math.exp(1.0), 0x4005_BF0A_8B14_5769, 2, "exp(1)");
+    ulp_close_f64(math.exp(-20.0), 0x3E21_B486_55F3_7267, 2, "exp(-20)");
+    ulp_close_f64(math.exp(709.0), 0x7FDD_422D_2BE5_DC9B, 2, "exp(709)");
+    ulp_close_f64(math.exp(-744.0), 0x0000_0000_0000_0002, 1, "exp(-744)");
+    ulp_close_f64(math.exp2(3.5), 0x4026_A09E_667F_3BCD, 2, "exp2(3.5)");
+    ulp_close_f64(math.exp2(-1074.0), 0x0000_0000_0000_0001, 0, "exp2(-1074)");
+    ulp_close_f64(math.ln(2.0), 0x3FE6_2E42_FEFA_39EF, 2, "ln(2)");
+    ulp_close_f64(math.ln(10.0), 0x4002_6BB1_BBB5_5516, 2, "ln(10)");
+    ulp_close_f64(math.ln(1.0000000000000002), 0x3CAF_FFFF_FFFF_FFFF, 2, "ln(1+2^-52)");
+    ulp_close_f64(math.log2(3.0), 0x3FF9_5C01_A39F_BD68, 2, "log2(3)");
+    ulp_close_f64(math.log10(2.0), 0x3FD3_4413_509F_79FF, 2, "log10(2)");
+    ulp_close_f64(math.log10(1e15), 0x402E_0000_0000_0000, 1, "log10(1e15)");
+    ulp_close_f64(math.pow(3.14, 2.71), 0x4036_3778_F751_770E, 2, "pow(3.14, 2.71)");
+    ulp_close_f64(math.pow(1.0000001, 1e7), 0x4005_BF0A_790C_E6F2, 2, "pow(1.0000001, 1e7)");
+    ulp_close_f64(math.pow(10.0, 15.0), 0x430C_6BF5_2634_0000, 1, "pow(10, 15)");
+    ulp_close_f64(math.hypot(3.0, 4.0), 0x4014_0000_0000_0000, 0, "hypot(3, 4)");
+    ulp_close_f64(math.hypot(1e308, 1e308), 0x7FE9_2C80_954C_51F5, 2, "hypot(1e308, 1e308)");
+    ulp_close_f64(math.hypot(0.6e308, 0.8e308), 0x7FE1_CCF3_85EB_C8A0, 2, "hypot(0.6e308, 0.8e308)");
+    ulp_close_f64(math.hypot(3e-320, 4e-320), 0x0000_0000_0000_2788, 2, "hypot subnormal");
+}
+
+fn check_f32_transcendentals() {
+    let nz = -0.0f32;
+    debug.assert(bits32_eq(math.sin_f32(nz), nz) && math.cos_f32(nz) == 1.0f32 && bits32_eq(math.tan_f32(nz), nz), "f32 trig +-0");
+    debug.assert(math.is_nan_f32(math.asin_f32(1.5f32)) && math.is_nan_f32(math.acos_f32(-1.5f32)), "f32 asin/acos domain");
+    debug.assert(math.atan_f32(math.INF_F32) == math.FRAC_PI_2_F32, "f32 atan inf");
+    debug.assert(math.atan2_f32(0.0f32, nz) == math.PI_F32, "f32 atan2(0, -0)");
+    debug.assert(math.exp2_f32(8.0f32) == 256.0f32 && math.log2_f32(256.0f32) == 8.0f32 && math.log10_f32(1000.0f32) == 3.0f32, "f32 exact exp2/log2/log10");
+    debug.assert(math.hypot_f32(3.0e38f32, 3.0e38f32) == math.INF_F32 && math.hypot_f32(math.INF_F32, math.NAN_F32) == math.INF_F32, "f32 hypot overflow/inf");
+    debug.assert(math.pow_f32(-2.0f32, 3.0f32) == -8.0f32 && math.pow_f32(math.NAN_F32, 0.0f32) == 1.0f32, "f32 pow specials");
+
+    ulp_close_f32(math.sin_f32(1.0f32), 0x3F57_6AA4, 1, "sin_f32(1)");
+    ulp_close_f32(math.cos_f32(1.0f32), 0x3F0A_5140, 1, "cos_f32(1)");
+    ulp_close_f32(math.tan_f32(1.0f32), 0x3FC7_5923, 1, "tan_f32(1)");
+    ulp_close_f32(math.exp_f32(1.0f32), 0x402D_F854, 1, "exp_f32(1)");
+    ulp_close_f32(math.ln_f32(2.0f32), 0x3F31_7218, 1, "ln_f32(2)");
+    ulp_close_f32(math.pow_f32(2.5f32, 3.5f32), 0x41C5_A471, 1, "pow_f32(2.5, 3.5)");
+}
+
+fn main() -> i32 {
+    check_special_cases();
+    check_accuracy_f64();
+    check_f32_transcendentals();
+    io.print("math_transcendentals ok\n");
+    return 0;
+}

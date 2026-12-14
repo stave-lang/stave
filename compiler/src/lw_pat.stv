@@ -28,6 +28,9 @@ const K_PATTERN: u8 = node_kinds.KIND_PATTERN;
 
 const PK_PAT: u8 = 0;
 const PK_NAME: u8 = 1;
+const PAT_ALL: u8 = 0;
+const PAT_TEST: u8 = 1;
+const PAT_BIND: u8 = 2;
 
 fn push_pat_task(st: &mut lw_pat_st.St, node: u32, kind: u8, mode: u8, skip: bool) {
     st.tk_node.push(node);
@@ -102,6 +105,66 @@ impl lw.Lower {
         let cont = self.create_block();
         let none = vec.Vec::<u64>.new();
         self.cbr(c, cont, none.as_slice(), fail, none.as_slice());
+        self.switch_to(cont);
+        return true;
+    }
+
+    fn str_lit_test(&mut self, x: &lw.In, l0: u32, pe: usize, fail: u32) -> bool {
+        if fail == NONE { return true; }
+        let s_op = self.e_bop.as_slice()[pe];
+        if self.e_base.as_slice()[pe] != lw.B_MEM || self.e_pn.as_slice()[pe] != 0 || self.tab.tag_of(self.e_ty.as_slice()[pe]) != types.TK_STR || s_op == lw.NO {
+            self.internal(l0, "a string literal pattern");
+            return false;
+        }
+        let tok = x.tree.tok.as_slice()[l0 as usize];
+        let q = consteval.quoted_text(x.t, x.set, x.cut, self.it, tok);
+        let mut bs = vec.Vec::<u8>.new();
+        if q.len() < 2 || !consteval.decode_str_bytes(&q[1..q.len() - 1], &mut bs) {
+            self.internal(l0, "string literal bytes");
+            return false;
+        }
+        let us = self.t_usize();
+        let bt = self.t_bool();
+        let len_s = self.op1(irt.IR_T_SLICE_DOT_LEN, us, s_op);
+        let lit_len = self.int(bs.len() as u64);
+        let len_ok = self.op2(irt.IR_T_KW_EQ, bt, len_s, lit_len);
+        if bs.len() == 0 {
+            return self.emit_pat_test(len_ok, fail);
+        }
+        let sid = self.string(x, bs.as_slice());
+        let lit_op = lw.opnd(model.O_STR, sid);
+        let len_l = self.op1(irt.IR_T_SLICE_DOT_LEN, us, lit_op);
+        let u8t = self.t_int(false, types.W_8);
+        let pu8 = self.t_ptr(false, u8t);
+        let hdr = self.create_block();
+        let i = self.add_param(hdr, us);
+        let hdr2 = self.create_block();
+        let body = self.create_block();
+        let step = self.create_block();
+        let cont = self.create_block();
+        let none = vec.Vec::<u64>.new();
+        let z = self.int(0);
+        self.cbr(len_ok, hdr, &[z], fail, none.as_slice());
+        self.switch_to(hdr);
+        let c1 = self.op2(irt.IR_T_KW_LT, bt, i, len_s);
+        self.cbr(c1, hdr2, none.as_slice(), cont, none.as_slice());
+        // Check both slice bounds explicitly so the bounds auditor sees `< slice.len` for each.
+        self.switch_to(hdr2);
+        let c2 = self.op2(irt.IR_T_KW_LT, bt, i, len_l);
+        self.cbr(c2, body, none.as_slice(), fail, none.as_slice());
+        self.switch_to(body);
+        let ptr_s = self.op1(irt.IR_T_SLICE_DOT_PTR, pu8, s_op);
+        let addr_s = self.op2(irt.IR_T_ADDR_DOT_ELEM, pu8, ptr_s, i);
+        let byte_s = self.op1(irt.IR_T_KW_LOAD, u8t, addr_s);
+        let ptr_l = self.op1(irt.IR_T_SLICE_DOT_PTR, pu8, lit_op);
+        let addr_l = self.op2(irt.IR_T_ADDR_DOT_ELEM, pu8, ptr_l, i);
+        let byte_l = self.op1(irt.IR_T_KW_LOAD, u8t, addr_l);
+        let beq = self.op2(irt.IR_T_KW_EQ, bt, byte_s, byte_l);
+        self.cbr(beq, step, none.as_slice(), fail, none.as_slice());
+        self.switch_to(step);
+        let one = self.int(1);
+        let next = self.op2(irt.IR_T_ADD_DOT_WRAP, us, i, one);
+        self.br(hdr, &[next]);
         self.switch_to(cont);
         return true;
     }
@@ -235,6 +298,20 @@ impl lw.Lower {
     // branching to `fail` (`NONE`: irrefutable) on mismatch. `skip_top`: the top-level
     // discriminant was already tested by a `switch`.
     pub fn run_pat(&mut self, x: &lw.In, p: u32, e_scrut: usize, mode: u8, fail: u32, skip_top: bool) -> bool {
+        return self.run_pat_phase(x, p, e_scrut, mode, fail, skip_top, PAT_ALL);
+    }
+
+    // Tests refutable checks of pattern `p` without binding names or moving parts.
+    pub fn test_pat(&mut self, x: &lw.In, p: u32, e_scrut: usize, mode: u8, fail: u32) -> bool {
+        return self.run_pat_phase(x, p, e_scrut, mode, fail, false, PAT_TEST);
+    }
+
+    // Binds names of pattern `p` assuming refutable checks have already succeeded.
+    pub fn bind_pat(&mut self, x: &lw.In, p: u32, e_scrut: usize, mode: u8) -> bool {
+        return self.run_pat_phase(x, p, e_scrut, mode, NONE, true, PAT_BIND);
+    }
+
+    fn run_pat_phase(&mut self, x: &lw.In, p: u32, e_scrut: usize, mode: u8, fail: u32, skip_top: bool, pat_phase: u8) -> bool {
         let tk_base = self.s_pat.tk_node.len();
         self.dup_value(e_scrut);
         push_pat_task(&mut self.s_pat, p, PK_PAT, mode, skip_top);
@@ -255,7 +332,7 @@ impl lw.Lower {
                 continue;
             }
             if tkind == PK_NAME {
-                ok = self.bind_pat_name(x, q, pe, md);
+                if pat_phase != PAT_TEST { ok = self.bind_pat_name(x, q, pe, md); }
                 self.pop_value();
                 continue;
             }
@@ -267,28 +344,31 @@ impl lw.Lower {
                 continue;
             }
             if ak == terminals.T_KW_MUT {
-                ok = self.bind_pat_name(x, q, pe, md);
+                if pat_phase != PAT_TEST { ok = self.bind_pat_name(x, q, pe, md); }
                 self.pop_value();
                 continue;
             }
             let ks = x.tree.kids.row(qu);
             if ks.len() > 0 && consteval.kind(x.tree, self.base + ks[0] as usize) == K_LITERAL {
                 let l0 = (self.base + ks[0] as usize) as% u32;
-                if consteval.tk(x.t, x.tree.tok.as_slice()[l0 as usize]) == terminals.T_STR_LIT {
-                    self.internal(a, "a string literal pattern");
-                    ok = false;
-                    self.pop_value();
-                    continue;
-                }
                 let (pok, _) = self.peel_place(x, pe, md);
                 if !pok {
                     ok = false;
                     self.pop_value();
                     continue;
                 }
-                if !skip {
+                if !skip && pat_phase != PAT_BIND {
                     let l1 = if ks.len() == 2 then (self.base + ks[1] as usize) as% u32 else NONE;
-                    ok = self.lit_test(x, l0, l1, pe, fail);
+                    if consteval.tk(x.t, x.tree.tok.as_slice()[l0 as usize]) == terminals.T_STR_LIT {
+                        if l1 != NONE {
+                            self.internal(a, "string literal range pattern");
+                            ok = false;
+                        } else {
+                            ok = self.str_lit_test(x, l0, pe, fail);
+                        }
+                    } else {
+                        ok = self.lit_test(x, l0, l1, pe, fail);
+                    }
                 }
                 self.pop_value();
                 continue;
@@ -338,7 +418,7 @@ impl lw.Lower {
             }
             let (is_name, pe_tok) = pat_shape.name_or_path(x.tree, x.t, qu);
             if is_name {
-                ok = self.bind_pat_name(x, q, pe, md);
+                if pat_phase != PAT_TEST { ok = self.bind_pat_name(x, q, pe, md); }
                 self.pop_value();
                 continue;
             }
@@ -358,7 +438,7 @@ impl lw.Lower {
             }
             let dk = x.ds.kind.as_slice()[d as usize];
             if dk == decls.DK_CONST {
-                if !skip {
+                if !skip && pat_phase != PAT_BIND {
                     let (cst, _, _, _) = consteval.const_value(&x.sg.cx, d);
                     if cst != consteval.CV_OK {
                         if cst == consteval.CV_NONE || cst == consteval.CV_UNSUP || cst == consteval.CV_LAYOUT {
@@ -420,7 +500,7 @@ impl lw.Lower {
             let fts_lo = self.s_pat.fts.len();
             self.s_pat.fts.extend_from_slice(&self.fields.as_slice()[vlo..vhi]);
             let nf = vhi - vlo;
-            if is_variant && !skip {
+            if is_variant && !skip && pat_phase != PAT_BIND {
                 let pv = self.peek(x, pe);
                 if pv == lw.NO || !self.going() {
                     self.s_pat.fts.truncate(fts_lo);

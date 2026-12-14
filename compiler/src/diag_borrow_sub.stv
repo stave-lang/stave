@@ -530,7 +530,7 @@ pub fn later_use(s: &Src, fl: &mut mir_loans.Flow, b: usize, at_blk: u32, at_stm
     let mut seen = col.filled(nb, false);
     let mut has_handed = col.filled(nb, false);
     let mut handed = vec.Vec::<mir_loans.Saved>.with_capacity(nb);
-    for _i in 0..nb { handed.push(mir_loans.Saved.{ o: vec.Vec::<u64>.new(), moved: vec.Vec::<u32>.new() }); }
+    for _i in 0..nb { handed.push(mir_loans.empty_saved()); }
     let mut work = Heap.new();
     work.push(0, NONE, at_blk, at_stm);
     let mut has_best = false;

@@ -482,7 +482,7 @@ printf 'fn main() -> i32 {\n    return x;\n}\n' >"$C/.hidden/bad.stv"
 cp "$C/.hidden/bad.stv" "$C/_skipped/bad.stv"
 cp "$C/.hidden/bad.stv" "$C/.bad.stv"
 cp "$C/.hidden/bad.stv" "$C/_bad.stv"
-# a library root fails as stage0's test pipeline fails it (no `fn main`, exit 2)
+# a library root defaults to `check` when it has no run expectations (and passes)
 mkdir -p "$C/lib_root/src"
 printf 'name = "lib_root"\nkind = "lib"\nversion = "0.1.0"\n' >"$C/lib_root/stave.toml"
 printf 'pub fn f() -> i32 {\n    return 1;\n}\n' >"$C/lib_root/src/lib.stv"

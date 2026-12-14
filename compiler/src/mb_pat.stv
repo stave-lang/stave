@@ -65,6 +65,7 @@ pub const PM_PEEK: u8 = 3;
 // apart, as a copy).
 pub const D_MATCHED: u32 = 1;
 pub const D_ARM_SCRUT: u32 = 2;
+const D_TEST_ONLY: u32 = 8;
 pub const D_OWNED: u32 = 4;
 
 // A `match` frame: `f_a` the join block (the arms' test blocks follow it), `f_b` the result
@@ -238,6 +239,68 @@ impl mb.Builder {
         self.destructure(x, m, pat, Place.{ local: local, plo: plo, pn: pn, ty: ty }, PM_MOVE, init, 0);
     }
 
+    // Emits the scrutinee test reads (`K_READ`) for refutable pattern `pat` against `local.(plo, pn)`.
+    pub fn test_pattern(&mut self, x: &mb.In, m: &mut mir.Mir, pat: usize, local: u32, plo: u32, pn: u32, ty: u32) {
+        let _ = self.bind_walk(x, m, pat, Place.{ local: local, plo: plo, pn: pn, ty: ty }, PM_MOVE, pn, D_TEST_ONLY);
+    }
+
+    // Returns whether matching `t` against `p` leaves no droppable part behind.
+    fn shape_empty(&mut self, x: &mb.In, p: usize, t: u32) -> bool {
+        if !self.needs_drop(x, t) { return true; }
+        let mut st_q = vec.Vec::<u32>.new();
+        let mut st_t = vec.Vec::<u32>.new();
+        let mut step = pat_shape.new_step();
+        st_q.push(p as% u32);
+        st_t.push(t);
+        let mut empty = true;
+        while st_q.len() > 0 {
+            let top = st_q.len() - 1;
+            let q = st_q.as_slice()[top] as usize;
+            let ct = st_t.as_slice()[top];
+            st_q.truncate(top);
+            st_t.truncate(top);
+            if !self.needs_drop(x, ct) { continue; }
+            pat_shape.pat_step(&mut step, x.tree, x.t, x.mate, x.nm, &x.sg.cx.uses, x.ds, &x.sg.cx.tab, x.tq, self.it, self.base, q, ct, pat_shape.PM_MOVE);
+            if step.shape != pat_shape.SH_PARTS {
+                empty = false;
+                continue;
+            }
+            if step.mode != pat_shape.PM_MOVE || self.bits(x, step.ty) & bkinds.B_DROP_IMPL != 0 {
+                empty = false;
+                continue;
+            }
+            let mut fi = step.sub_row.len();
+            while fi > 0 {
+                fi = fi - 1;
+                let ft = step.sub_ty.as_slice()[fi];
+                if step.sub_kind.as_slice()[fi] == pat_shape.SUB_PAT {
+                    st_q.push(step.sub_row.as_slice()[fi]);
+                    st_t.push(ft);
+                } else if self.needs_drop(x, ft) {
+                    empty = false;
+                }
+            }
+        }
+        return empty;
+    }
+
+    // Binds the pattern of `let P = e else { ... };` on the matching branch, ending empty-payload
+    // temporary scrutinees (`reads_empty`) so `mir_init` and `lw_pat.commit` agree on `DP_END`.
+    pub fn bind_let_else_pat(&mut self, x: &mb.In, m: &mut mir.Mir, pat: usize, local: u32, plo: u32, pn: u32, ty: u32, init: usize) {
+        let sp = Place.{ local: local, plo: plo, pn: pn, ty: ty };
+        self.destructure(x, m, pat, sp, PM_MOVE, init, 0);
+        if pn == 0 && self.open() {
+            let mut is_tmp = false;
+            for i in 0..self.temps.len() {
+                if self.temps.as_slice()[i] == local { is_tmp = true; }
+            }
+            if is_tmp && self.needs_drop(x, ty) && self.shape_empty(x, pat, ty) {
+                self.place_stmt(mir.K_DEAD, NONE, local, 0, 0, NONE);
+                if self.cur != NONE { self.stmt_span((self.stm.len() - 1) as% u32, x.tree.tok.as_slice()[init], self.last_tok(x, init)); }
+            }
+        }
+    }
+
     // Binds pattern row p against place src, the value of row n (`flags`: `D_*`). A pattern
     // that takes a non-Copy part of src by value takes the whole value apart: the parts are
     // read into the names, the parts it does not bind are dropped, then src moves as one value.
@@ -312,7 +375,7 @@ impl mb.Builder {
             let lvl = st.as_slice()[e + 6];
             st.truncate(e);
             if kind == E_NAME {
-                if self.bind_name(x, m, q, pl, md, top, flags) { took = true; }
+                if flags & D_TEST_ONLY == 0 && self.bind_name(x, m, q, pl, md, top, flags) { took = true; }
                 continue;
             }
             if self.depth + lvl > tc_rows.MAX_DEPTH {
@@ -324,7 +387,7 @@ impl mb.Builder {
             if ak == terminals.T_UNDERSCORE { continue; }
             let (name, pe) = pat_shape.name_or_path(x.tree, x.t, q);
             if name {
-                if self.bind_name(x, m, q, pl, md, top, flags) { took = true; }
+                if flags & D_TEST_ONLY == 0 && self.bind_name(x, m, q, pl, md, top, flags) { took = true; }
                 continue;
             }
             let ks = x.tree.kids.row(q);
