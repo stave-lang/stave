@@ -16,6 +16,10 @@
 // cut (case `graph`, the 257th instance on a chain; none worded at the graph's own node budget).
 import bkinds;
 import callgraph;
+import cg_ext;
+import cg_meta;
+import cg_meta_flow;
+import cg_meta_st;
 import cg_sizes;
 import decls;
 import diag;
@@ -25,6 +29,7 @@ import inst;
 import inst_depth;
 import kinds;
 import layout;
+import lw_known;
 import modules;
 import recursion;
 import sigs;
@@ -1442,4 +1447,89 @@ test fn postfix_generic_args_parens_not_open() {
     let main_src = "import std.extra;\nstruct U<T> {\n    x: T,\n}\nfn inc(x: u32) -> u32 {\n    return x + 1u32;\n}\nfn main() {\n    let u = U.{ x: 1u32 };\n    let a = extra.Pair::<(u32, u32)>.make((1u32, 2u32)).peek();\n    let b = extra.Pair::<extra.Pair<(u32, fn(u32) -> u32)>>.make(extra.Pair::<(u32, fn(u32) -> u32)>.make((u.x, inc))).peek();\n    let c = extra.id::<(u32, u32)>((1u32, 2u32));\n    let d = extra.id::<fn(u32) -> u32>(inc)(u.x);\n    let e = extra.use_pairs();\n    let _ = a + b + c.0 + d + e;\n}\n";
     let r = run_in(main_src, extra, true);
     debug.assert(!r.g.whole && r.g.why == callgraph.W_GENERIC && !r.g.unplaced && !r.g.lacks, "tuple and fn types in postfix generic args must not open nodes");
+}
+
+test fn unused_generic_rec_fns_indexed_accurately() {
+    let mut s = string.String.new();
+    for i in 0usize..120 {
+        let f = f"rec fn g_{i}<T>(x: T) -> T \{\n    return x;\n\}\n";
+        s.push_str(f.as_str());
+    }
+    s.push_str("fn hole_only(g_50: u32) -> u32 {\n    let msg = f\"{g_50}\";\n    return g_50;\n}\nfn main() {\n    let _ = g_0::<u32>(1u32);\n}\n");
+    let r = run_all(s.as_str());
+    let mut has_g0 = false;
+    let mut has_g50 = false;
+    let mut has_g1 = false;
+    let mut has_g119 = false;
+    let s0 = r.o.sym("g_0");
+    let s50 = r.o.sym("g_50");
+    let s1 = r.o.sym("g_1");
+    let s119 = r.o.sym("g_119");
+    for k in 0..r.g.rec_generic.len() {
+        let d = r.g.rec_generic.as_slice()[k] as usize;
+        let nm = r.o.ds.name.as_slice()[d];
+        if nm == s0 { has_g0 = true; }
+        if nm == s50 { has_g50 = true; }
+        if nm == s1 { has_g1 = true; }
+        if nm == s119 { has_g119 = true; }
+    }
+    debug.assert(has_g0 && has_g50 && !has_g1 && !has_g119, "indexed symbol occurrences match exact generic rec set");
+}
+
+test fn many_fns_closures_and_slot_flow_ext_and_meta() {
+    let mut s = string.String.new();
+    s.push_str("fn leaf() {}\n");
+    for i in 0usize..100 {
+        let fn_def = f"fn f_{i}() \{\n    let c = fn() \{\n        leaf();\n    \};\n    if false \{\n        let _d = fn() \{\n            leaf();\n        \};\n    \}\n    c();\n\}\n";
+        s.push_str(fn_def.as_str());
+    }
+    for i in 0usize..80 {
+        let m_def = f"fn m_{i}() \{\n\}\n";
+        s.push_str(m_def.as_str());
+    }
+    s.push_str("fn sink(f: fn()) {\n    f();\n}\nfn hop1(f: fn()) {\n    sink(f);\n}\nfn hop0(f: fn()) {\n    hop1(f);\n}\nfn pick(x: u32) {\n    let mut fp: fn() = m_0;\n");
+    for i in 1usize..80 {
+        let pick_m = f"    if x == {i} \{ fp = m_{i}; \}\n";
+        s.push_str(pick_m.as_str());
+    }
+    s.push_str("    hop0(fp);\n}\nfn main() {\n    f_0();\n    pick(0);\n}\n");
+
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let st_p = k.package("std", true, false, false);
+    k.dep(m, "std", st_p);
+    k.file(m, "main", s.as_str());
+    k.file(st_p, "core", CORE);
+    k.file(st_p, "util", UTIL);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let kd = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let (sizes, aligns) = kinds.sizes(&kd, order.as_slice(), sg.cx.tab.len(), callgraph.NO_SIZE);
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let mut bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let g = callgraph.build_all(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, sizes.as_slice(), aligns.as_slice(), true);
+    let ce = cg_ext.build_ext(&g, &sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &bk);
+    let rg = cg_meta.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.toks, &o.cut, &o.tree, &mut tc, &mut bk, true);
+
+    let mut n_closures: usize = 0;
+    for u in 0..g.nodes() {
+        if g.kind.as_slice()[u] == callgraph.NK_CLOSURE { n_closures = n_closures + 1; }
+    }
+    debug.assert(n_closures >= 200, "all live and dead closures represented in graph");
+    debug.assert(ce.taken.rows() == g.nodes(), "cg_ext builds taken rows for all nodes");
+
+    let mut sink_node = NONE;
+    let sink_sym = o.sym("sink");
+    for u in 0..rg.ag.nodes() {
+        let d = rg.ag.decl.as_slice()[u];
+        if d != NONE && o.ds.name.as_slice()[d as usize] == sink_sym {
+            sink_node = u as% u32;
+            break;
+        }
+    }
+    debug.assert(sink_node != NONE, "sink node present in RankGraph");
+    let lo = rg.ag.lo.as_slice()[sink_node as usize] as usize;
+    let hi = rg.ag.lo.as_slice()[sink_node as usize + 1] as usize;
+    debug.assert(hi - lo == 80, "sink receives all 80 m_i targets through hop0 -> hop1 -> sink");
 }

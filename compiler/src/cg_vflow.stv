@@ -782,25 +782,7 @@ pub fn std_flow(x: &In, fl: &mut Fl, rlo: &[u32], rows: &[u32]) {
     }
 }
 
-// The sorted union of sorted a and b into out.
-fn union_into(out: &mut vec.Vec<u32>, a: &[u32], b: &[u32]) {
-    out.clear();
-    let mut i: usize = 0;
-    let mut j: usize = 0;
-    while i < a.len() || j < b.len() {
-        if j >= b.len() || (i < a.len() && a[i] < b[j]) {
-            out.push(a[i]);
-            i = i + 1;
-        } else if i >= a.len() || b[j] < a[i] {
-            out.push(b[j]);
-            j = j + 1;
-        } else {
-            out.push(a[i]);
-            i = i + 1;
-            j = j + 1;
-        }
-    }
-}
+// Resolves fn-value sites into `Fl.s_to`.
 
 pub fn collect_site_targets(fl: &Fl, sets: &[vec.Vec<u32>], members: &[u64], si: usize, out: &mut vec.Vec<u32>) {
     out.clear();
@@ -862,7 +844,7 @@ pub fn propagate_step(fl: &mut Fl, sets: &mut vec.Vec<vec.Vec<u32>>, done_consts
         let v = fl.c_node.as_slice()[j];
         let one = [v];
         let mut out = vec.Vec::<u32>.new();
-        union_into(&mut out, sets.as_slice()[s].as_slice(), &one);
+        cg_whole.union_sorted(&mut out, sets.as_slice()[s].as_slice(), &one);
         sets.as_mut_slice()[s] = out;
     }
     *done_consts = fl.c_slot.len();
@@ -906,7 +888,7 @@ pub fn propagate_step(fl: &mut Fl, sets: &mut vec.Vec<vec.Vec<u32>>, done_consts
                 changed = true;
             }
             if sets.as_slice()[s].len() > 0 {
-                union_into(tmp, sets.as_slice()[d].as_slice(), sets.as_slice()[s].as_slice());
+                cg_whole.union_sorted(tmp, sets.as_slice()[d].as_slice(), sets.as_slice()[s].as_slice());
                 if tmp.len() != sets.as_slice()[d].len() {
                     let mut nv = vec.Vec::<u32>.with_capacity(tmp.len());
                     nv.extend_from_slice(tmp.as_slice());

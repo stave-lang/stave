@@ -410,3 +410,24 @@ test fn one_mebibyte_identifier_in_source() {
     debug.assert(ids.as_slice()[1] == ids.as_slice()[3], "one id for both");
     debug.assert(names.tab.text(ids.as_slice()[1] as usize).len() == n, "the whole name");
 }
+
+test fn collision_many_strings_sorted_and_deduped() {
+    let blk_a = mem.str_bytes("apubaaaaaaaaaaaawlmoaaaaaaaaaaaa");
+    let blk_b = mem.str_bytes("bmotaaaaaaaaaaaaokldaaaaaaaaaaaa");
+    let mut c = intern.Cands.new();
+    let mut buf = vec.Vec::<u8>.with_capacity(320);
+    for m in 0usize..1024 {
+        buf.clear();
+        for bit in 0usize..10 {
+            let blk = if ((m >> bit) & 1) == 0 then blk_a else blk_b;
+            buf.extend_from_slice(blk);
+        }
+        c.push(buf.as_slice());
+        if m % 2 == 0 { c.push(buf.as_slice()); }
+    }
+    let t = check(&c);
+    debug.assert(t.len() == 1024, "1024 distinct colliding strings");
+    for s in 0..1024usize {
+        debug.assert(t.str_hash.as_slice()[s] == 0xb33f_8f71u32, "shared xxHash32 across all 1024 entries");
+    }
+}

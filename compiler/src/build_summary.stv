@@ -156,9 +156,9 @@ pub fn render(out: &mut vec.Vec<u8>, e: &Env, r: &stack.Report, fl: &files.FileL
             bytes.push_str(&mut what, "spawn at ");
             what.extend_from_slice(path.as_slice());
             what.push(58);
-            text.push_u64(&mut what, line as u64);
+            text.push_u64(&mut what, line);
             what.push(58);
-            text.push_u64(&mut what, c as u64);
+            text.push_u64(&mut what, c);
         } else {
             bytes.push_str(&mut what, "thread `");
             let st = r.th_starts.row(k);
@@ -208,9 +208,9 @@ pub fn emulated(out: &mut vec.Vec<u8>, tc: &tc_rows.Typeck, sg: &sigs.Sigs, ds: 
         bytes.push_str(out, "emulated: ");
         out.extend_from_slice(path.as_slice());
         out.push(58);
-        text.push_u64(out, line as u64);
+        text.push_u64(out, line);
         out.push(58);
-        text.push_u64(out, c as u64);
+        text.push_u64(out, c);
         bytes.push_str(out, ": ");
         out.extend_from_slice(op.as_slice());
         bytes.push_str(out, " on ");

@@ -1,5 +1,6 @@
 // diag: the canonical order, duplicate removal, and template expansion.
 import diag;
+import diag_out;
 import diag_reg;
 import text;
 import std.debug;
@@ -152,4 +153,20 @@ test fn ranks_handles_many_buckets_and_long_shared_prefixes() {
         debug.assert(rk < rs.len() && !seen.as_slice()[rk], "ranks is a permutation of 0..n");
         seen.as_mut_slice()[rk] = true;
     }
+}
+
+test fn diag_lines_u32_max_offset() {
+    let l0 = diag_out.Lines.of_newlines(vec.Vec::<u32>.new());
+    let (ln0, col0) = l0.line_col(0, 0xffff_ffff);
+    debug.assert(ln0 == 1 && col0 == 4294967296u64, "u32 max offset on single-line file");
+    let (lns, cols) = l0.line_col(0, 0);
+    debug.assert(lns == 1 && cols == 1, "start of file");
+    let mut nl = vec.Vec::<u32>.new();
+    nl.push(0xffff_fffdu32);
+    nl.push(0xffff_fffe);
+    let l1 = diag_out.Lines.of_newlines(nl);
+    let (ln1, col1) = l1.line_col(0, 0xffff_fffe);
+    debug.assert(ln1 == 2 && col1 == 1, "u32 boundary newline");
+    let (ln2, col2) = l1.line_col(0, 0xffff_ffff);
+    debug.assert(ln2 == 3 && col2 == 1, "offset after u32 boundary newline");
 }

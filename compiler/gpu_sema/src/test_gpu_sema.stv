@@ -614,3 +614,150 @@ test fn ptypeck_edge_diagnostics_if_shift_match_unary_compound() {
     debug.assert(res.diags.off.as_slice().eq(&[10u32, 20, 24, 35, 40, 58, 78]), "edge diag offsets exact");
     debug.assert(res.diags.code.as_slice().eq(&[ptypeck.DIAG_MISMATCH, ptypeck.DIAG_LIT_NO_CONTEXT, ptypeck.DIAG_MISMATCH, ptypeck.DIAG_MISMATCH, ptypeck.DIAG_MISMATCH, ptypeck.DIAG_MISMATCH, ptypeck.DIAG_MISMATCH]), "edge diag codes exact");
 }
+
+test fn ptypeck_long_ref_lit_let_chain_converges() {
+    let mut env = ptypeck.TypeTable.new();
+    let mut bd = ptypeck.ExprBuilder.new();
+    let cond_slot = bd.add_local_slot(env.t_bool);
+    let mut prev_slot = bd.add_local_slot(env.t_u32);
+    let l0_val = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 1);
+    let mut stmts = vec.Vec::<u32>.new();
+    stmts.push(bd.push_node(ptypeck.NK_LET, 0, prev_slot, env.t_u32, &[l0_val], 0, 1));
+    for step in 1usize..18 {
+        let next_slot = bd.add_local_slot(ptypeck.NONE);
+        let c_ref = bd.push_node(ptypeck.NK_LOCAL, 0, cond_slot, 0, &[0u32; 0], 0, (step * 10 + 1) as% u32);
+        let lit1 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, (step * 10 + 2) as% u32);
+        let r_lit = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[lit1], 0, (step * 10 + 3) as% u32);
+        let p_ref = bd.push_node(ptypeck.NK_LOCAL, 0, prev_slot, 0, &[0u32; 0], 0, (step * 10 + 4) as% u32);
+        let r_prev = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[p_ref], 0, (step * 10 + 5) as% u32);
+        let if_n = bd.push_node(ptypeck.NK_IF, 0, 0, 0, &[c_ref, r_lit, r_prev], 0, (step * 10 + 6) as% u32);
+        let drf = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_DEREF, 0, 0, &[if_n], 0, (step * 10 + 7) as% u32);
+        stmts.push(bd.push_node(ptypeck.NK_LET, 0, next_slot, ptypeck.NONE, &[drf], 0, (step * 10) as% u32));
+        prev_slot = next_slot;
+    }
+    let ret_l = bd.push_node(ptypeck.NK_LOCAL, 0, prev_slot, 0, &[0u32; 0], 0, 200);
+    stmts.push(bd.push_node(ptypeck.NK_RETURN, 0, env.t_u32, 0, &[ret_l], 0, 199));
+    let _blk = bd.push_node(ptypeck.NK_BLOCK, 0, 0, 0, stmts.as_slice(), 0, 0);
+    let ast = bd.finish();
+    let res = ptypeck.check(&ast, &mut env);
+    debug.assert(res.diags.len() == 0, "ref+lit let chain converges without E0202");
+    debug.assert(res.local_ty.as_slice()[prev_slot as usize] == env.t_u32, "final local slot resolves to u32");
+}
+
+test fn ptypeck_never_in_unary_and_binary_ops() {
+    let mut env = ptypeck.TypeTable.new();
+    let (halt_sig, _) = env.add_fn_sig(&[0u32; 0], env.t_never);
+    let mut bd = ptypeck.ExprBuilder.new();
+    let su = bd.add_local_slot(ptypeck.NONE);
+    let sb = bd.add_local_slot(ptypeck.NONE);
+
+    // halt() + 1u32
+    let h1 = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, halt_sig, 0, &[0u32; 0], 0, 10);
+    let u1 = bd.push_node(ptypeck.NK_INT_LIT, 0, env.t_u32, 0, &[0u32; 0], 0, 12);
+    let add_n = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_ADD, 0, 0, &[h1, u1], 0, 11);
+    let s1 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[add_n], 0, 10);
+
+    // 1u32 + halt() and halt() << 1u32 and 1u32 << halt()
+    let u2 = bd.push_node(ptypeck.NK_INT_LIT, 0, env.t_u32, 0, &[0u32; 0], 0, 20);
+    let h2 = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, halt_sig, 0, &[0u32; 0], 0, 22);
+    let add_r = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_ADD, 0, 0, &[u2, h2], 0, 21);
+    let s2 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[add_r], 0, 20);
+
+    let h3 = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, halt_sig, 0, &[0u32; 0], 0, 30);
+    let u3 = bd.push_node(ptypeck.NK_INT_LIT, 0, env.t_u32, 0, &[0u32; 0], 0, 32);
+    let shl_l = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_SHL, 0, 0, &[h3, u3], 0, 31);
+    let s3 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[shl_l], 0, 30);
+
+    let u4 = bd.push_node(ptypeck.NK_INT_LIT, 0, env.t_u32, 0, &[0u32; 0], 0, 40);
+    let h4 = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, halt_sig, 0, &[0u32; 0], 0, 42);
+    let shl_r = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_SHL, 0, 0, &[u4, h4], 0, 41);
+    let s4 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[shl_r], 0, 40);
+
+    // -halt() and ~halt() coerced to u32, plus halt() == 1u32
+    let h5 = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, halt_sig, 0, &[0u32; 0], 0, 50);
+    let neg_h = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_NEG, 0, 0, &[h5], 0, 49);
+    let s5 = bd.push_node(ptypeck.NK_LET, 0, su, env.t_u32, &[neg_h], 0, 48);
+
+    let h6 = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, halt_sig, 0, &[0u32; 0], 0, 60);
+    let bnot_h = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_BIT_NOT, 0, 0, &[h6], 0, 59);
+    let s6 = bd.push_node(ptypeck.NK_LET, 0, sb, env.t_u32, &[bnot_h], 0, 58);
+
+    let h7 = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, halt_sig, 0, &[0u32; 0], 0, 70);
+    let u7 = bd.push_node(ptypeck.NK_INT_LIT, 0, env.t_u32, 0, &[0u32; 0], 0, 72);
+    let cmp_h = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_CMP_EQ, 0, 0, &[h7, u7], 0, 71);
+    let s7 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[cmp_h], 0, 70);
+
+    // Invalid RHS with never LHS still emits E0201: halt() + true
+    let h8 = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, halt_sig, 0, &[0u32; 0], 0, 80);
+    let b8 = bd.push_node(ptypeck.NK_BOOL_LIT, 0, 0, 0, &[0u32; 0], 0, 84);
+    let bad_h = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_ADD, 0, 0, &[h8, b8], 0, 82);
+    let s8 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[bad_h], 0, 80);
+
+    let _blk = bd.push_node(ptypeck.NK_BLOCK, 0, 0, 0, &[s1, s2, s3, s4, s5, s6, s7, s8], 0, 0);
+    let ast = bd.finish();
+    let res = ptypeck.check(&ast, &mut env);
+
+    debug.assert(res.node_ty.as_slice()[add_n as usize] == env.t_u32 && res.node_ty.as_slice()[add_r as usize] == env.t_u32, "never + u32 and u32 + never");
+    debug.assert(res.node_ty.as_slice()[shl_l as usize] == env.t_u32 && res.node_ty.as_slice()[shl_r as usize] == env.t_u32, "never << u32 and u32 << never");
+    debug.assert(res.node_ty.as_slice()[neg_h as usize] == env.t_never && res.node_ty.as_slice()[bnot_h as usize] == env.t_never, "-never and ~never stay never");
+    debug.assert(res.node_ty.as_slice()[cmp_h as usize] == env.t_bool, "never == u32 is bool");
+    debug.assert(res.diags.code.as_slice().eq(&[ptypeck.DIAG_MISMATCH]) && res.diags.off.as_slice().eq(&[84u32]), "only halt() + true reports E0201 on bool");
+}
+
+test fn ptypeck_pointer_cast_rules() {
+    let mut env = ptypeck.TypeTable.new();
+    let sl_u8 = env.mk_slice(env.t_u8);
+    let ptr_c_sl = env.mk_ptr(false, sl_u8);
+    let ptr_m_sl = env.mk_ptr(true, sl_u8);
+    let ptr_c_str = env.mk_ptr(false, env.t_str);
+    let ptr_c_u32 = env.mk_ptr(false, env.t_u32);
+    let ptr_c_u8 = env.mk_ptr(false, env.t_u8);
+    let ptr_m_u8 = env.mk_ptr(true, env.t_u8);
+
+    debug.assert(!env.cast_ok(ptypeck.CAST_AS, ptr_c_sl, env.t_usize), "fat ptr as usize rejected");
+    debug.assert(!env.cast_ok(ptypeck.CAST_AS, env.t_usize, ptr_c_str), "usize as fat str ptr rejected");
+    debug.assert(!env.cast_ok(ptypeck.CAST_WRAP, ptr_c_sl, env.t_usize), "fat ptr as% usize rejected");
+    debug.assert(!env.cast_ok(ptypeck.CAST_AS, ptr_c_sl, ptr_c_u8), "fat ptr as thin ptr rejected");
+    debug.assert(env.cast_ok(ptypeck.CAST_AS, ptr_c_sl, ptr_m_sl), "fat ptr mutability cast allowed");
+    debug.assert(env.cast_ok(ptypeck.CAST_AS, env.t_ref_str, ptr_c_str), "&str as *const str allowed");
+    debug.assert(env.cast_ok(ptypeck.CAST_AS, ptr_c_u32, ptr_c_u8), "distinct thin ptr cast allowed");
+    debug.assert(env.cast_ok(ptypeck.CAST_AS, ptr_c_u32, ptr_m_u8), "distinct thin ptr mut cast allowed");
+    debug.assert(env.cast_ok(ptypeck.CAST_AS, ptr_c_u32, env.t_usize), "thin ptr as usize allowed");
+    debug.assert(env.cast_ok(ptypeck.CAST_WRAP, ptr_c_u32, env.t_usize), "thin ptr as% usize allowed");
+
+    let mut bd = ptypeck.ExprBuilder.new();
+    let p_fat = bd.add_local_slot(ptr_c_sl);
+    let p_thin = bd.add_local_slot(ptr_c_u32);
+    let f_loc1 = bd.push_node(ptypeck.NK_LOCAL, 0, p_fat, 0, &[0u32; 0], 0, 10);
+    let c1 = bd.push_node(ptypeck.NK_CAST, ptypeck.CAST_AS, env.t_usize, 0, &[f_loc1], 0, 12);
+    let s1 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[c1], 0, 10);
+    let u_lit = bd.push_node(ptypeck.NK_INT_LIT, 0, env.t_usize, 0, &[0u32; 0], 0, 20);
+    let c2 = bd.push_node(ptypeck.NK_CAST, ptypeck.CAST_AS, ptr_c_str, 0, &[u_lit], 0, 22);
+    let s2 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[c2], 0, 20);
+    let f_loc2 = bd.push_node(ptypeck.NK_LOCAL, 0, p_fat, 0, &[0u32; 0], 0, 30);
+    let c3 = bd.push_node(ptypeck.NK_CAST, ptypeck.CAST_WRAP, env.t_usize, 0, &[f_loc2], 0, 32);
+    let s3 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[c3], 0, 30);
+    let t_loc = bd.push_node(ptypeck.NK_LOCAL, 0, p_thin, 0, &[0u32; 0], 0, 40);
+    let c4 = bd.push_node(ptypeck.NK_CAST, ptypeck.CAST_AS, ptr_c_u8, 0, &[t_loc], 0, 42);
+    let s4 = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[c4], 0, 40);
+    let _blk = bd.push_node(ptypeck.NK_BLOCK, 0, 0, 0, &[s1, s2, s3, s4], 0, 0);
+    let ast = bd.finish();
+    let res = ptypeck.check(&ast, &mut env);
+    debug.assert(res.node_ty.as_slice()[c4 as usize] == ptr_c_u8, "thin ptr cast produces *const u8");
+    debug.assert(res.diags.code.as_slice().eq(&[ptypeck.DIAG_BAD_CAST, ptypeck.DIAG_BAD_CAST, ptypeck.DIAG_BAD_CAST]) && res.diags.off.as_slice().eq(&[12u32, 22, 32]), "fat ptr casts report E0204 only");
+}
+
+test fn ptypeck_array_list_literal_conflict_after_never() {
+    let mut env = ptypeck.TypeTable.new();
+    let (halt_sig, _) = env.add_fn_sig(&[0u32; 0], env.t_never);
+    let mut bd = ptypeck.ExprBuilder.new();
+    let h = bd.push_node(ptypeck.NK_CALL, ptypeck.CALL_DIRECT, halt_sig, 0, &[0u32; 0], 0, 10);
+    let i1 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 15);
+    let f2 = bd.push_node(ptypeck.NK_FLOAT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, 20);
+    let arr = bd.push_node(ptypeck.NK_ARRAY, ptypeck.ARR_LIST, 0, 0, &[h, i1, f2], 0, 9);
+    let st = bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[arr], 0, 9);
+    let _blk = bd.push_node(ptypeck.NK_BLOCK, 0, 0, 0, &[st], 0, 0);
+    let ast = bd.finish();
+    let res = ptypeck.check(&ast, &mut env);
+    debug.assert(res.diags.code.as_slice().eq(&[ptypeck.DIAG_MISMATCH]) && res.diags.off.as_slice().eq(&[20u32]), "reports E0201 on conflicting float literal without spurious E0202");
+}

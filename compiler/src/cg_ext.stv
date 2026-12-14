@@ -24,6 +24,7 @@ import ir.types;
 import ir.umap;
 import prims.col;
 import prims.ragged;
+import prims.scan;
 import prims.search;
 import prims.sort;
 import std.idx;
@@ -167,9 +168,10 @@ struct Acc {
     fn_stats: vec.Vec<u32>,
     cl_nodes: vec.Vec<u32>,
     cl_stats: ragged.Ragged<u32>,
+    c_map: umap.Map,
 }
 
-fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut inst.St, kn: &lw_known.Known, string_ty: u32, rlo: &[u32], rows: &[u32], n: u32, acc: &mut Acc, ce: &mut CgExt) {
+fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut inst.St, kn: &lw_known.Known, string_ty: u32, rlo: &[u32], rows: &[u32], fn_closures: &[u32], n: u32, acc: &mut Acc, ce: &mut CgExt) {
     let d = g.decl.as_slice()[n as usize] as usize;
     if d >= ix.ds.decls() { return; }
     let it = ix.ds.item.as_slice()[d];
@@ -183,37 +185,38 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
     let top = base + nd as usize;
     let lo = top - tree.size.as_slice()[top] as usize;
 
-    let mut c_map = umap.Map.new();
-    for u in 0..g.nodes() {
-        if g.kind.as_slice()[u] == callgraph.NK_CLOSURE && g.up.as_slice()[u] == n {
-            let _ = c_map.insert(g.tok.as_slice()[u] as u64, u as% u32);
-        }
-    }
-    let mut keys = vec.Vec::<u64>.new();
-    let mut his = vec.Vec::<u32>.new();
-    for r in lo..top {
-        let k = tree.kind.as_slice()[r];
-        let a = tree.tok.as_slice()[r];
-        let is_cl = (k == node_kinds.KIND_PRIMARY && ix.tk(a) == terminals.T_KW_FN) || (k == node_kinds.KIND_STMT && ix.tk(a) == terminals.T_KW_SPAWN);
-        if is_cl && c_map.get(a as u64) != NONE {
-            keys.push(search.pair(a, 0xffff_ffff - tree.tok_end.as_slice()[r]));
-            his.push(tree.tok_end.as_slice()[r]);
-        }
-    }
-    let perm = sort.sort_perm(keys.as_slice());
     let mut r_lo = vec.Vec::<u32>.new();
     let mut r_hi = vec.Vec::<u32>.new();
     let mut r_node = vec.Vec::<u32>.new();
     let mut r_up = vec.Vec::<u32>.new();
-    for j in 0..perm.len() {
-        let i = perm.as_slice()[j] as usize;
-        let a = (keys.as_slice()[i] >> 32) as% u32;
-        let mut up = if j == 0 then NONE else (j - 1) as% u32;
-        while up != NONE && r_hi.as_slice()[up as usize] <= a { up = r_up.as_slice()[up as usize]; }
-        r_lo.push(a);
-        r_hi.push(his.as_slice()[i]);
-        r_node.push(c_map.get(a as u64));
-        r_up.push(up);
+    acc.c_map.reset();
+    if fn_closures.len() > 0 {
+        for k in 0..fn_closures.len() {
+            let cu = fn_closures[k] as usize;
+            let _ = acc.c_map.insert(g.tok.as_slice()[cu] as u64, fn_closures[k]);
+        }
+        let mut keys = vec.Vec::<u64>.new();
+        let mut his = vec.Vec::<u32>.new();
+        for r in lo..top {
+            let k = tree.kind.as_slice()[r];
+            let a = tree.tok.as_slice()[r];
+            let is_cl = (k == node_kinds.KIND_PRIMARY && ix.tk(a) == terminals.T_KW_FN) || (k == node_kinds.KIND_STMT && ix.tk(a) == terminals.T_KW_SPAWN);
+            if is_cl && acc.c_map.get(a as u64) != NONE {
+                keys.push(search.pair(a, 0xffff_ffff - tree.tok_end.as_slice()[r]));
+                his.push(tree.tok_end.as_slice()[r]);
+            }
+        }
+        let perm = sort.sort_perm(keys.as_slice());
+        for j in 0..perm.len() {
+            let i = perm.as_slice()[j] as usize;
+            let a = (keys.as_slice()[i] >> 32) as% u32;
+            let mut up = if j == 0 then NONE else (j - 1) as% u32;
+            while up != NONE && r_hi.as_slice()[up as usize] <= a { up = r_up.as_slice()[up as usize]; }
+            r_lo.push(a);
+            r_hi.push(his.as_slice()[i]);
+            r_node.push(acc.c_map.get(a as u64));
+            r_up.push(up);
+        }
     }
 
     st.enter(g.args(n));
@@ -298,7 +301,7 @@ fn scan_fn_body(g: &callgraph.Graph, ix: &inst.In, tc: &tc_rows.Typeck, st: &mut
                 let ck = tree.kind.as_slice()[cur];
                 let ca = tree.tok.as_slice()[cur];
                 if ck == node_kinds.KIND_PRIMARY && ix.tk(ca) == terminals.T_KW_FN {
-                    let cl = c_map.get(ca as u64);
+                    let cl = acc.c_map.get(ca as u64);
                     let have = fn_deny(tab, ix.sub(tab, st, tc.nty.as_slice()[arm]));
                     let extra = wdeny & ~have;
                     if extra != 0 && cl != NONE {
@@ -572,6 +575,34 @@ fn sort_triples(raw: &vec.Vec<(u32, u32, u32)>, calls_mode: bool) -> vec.Vec<(u3
     return out;
 }
 
+fn group_closures(g: &callgraph.Graph) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let nn = g.nodes();
+    let mut cnt = col.filled(nn, 0u32);
+    let ks = g.kind.as_slice();
+    let ups = g.up.as_slice();
+    for u in 0..nn {
+        if ks[u] == callgraph.NK_CLOSURE && (ups[u] as usize) < nn {
+            let p = ups[u] as usize;
+            let c = cnt.as_slice()[p] + 1;
+            cnt.as_mut_slice()[p] = c;
+        }
+    }
+    let off = scan.offsets(cnt.as_slice());
+    let total = off.as_slice()[nn] as usize;
+    let mut fill = vec.Vec::<u32>.with_capacity(nn);
+    fill.extend_from_slice(&off.as_slice()[0..nn]);
+    let mut rows = col.filled(total, 0u32);
+    for u in 0..nn {
+        if ks[u] == callgraph.NK_CLOSURE && (ups[u] as usize) < nn {
+            let p = ups[u] as usize;
+            let at = fill.as_slice()[p];
+            rows.as_mut_slice()[at as usize] = u as% u32;
+            fill.as_mut_slice()[p] = at + 1;
+        }
+    }
+    return (off, rows);
+}
+
 pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &tc_rows.Typeck, bk: &bkinds.BKinds) -> CgExt {
     let ix = inst.In.new(sg, ds, md, fl, tree, t, tc, bk, nm, cut);
     let mut st = inst.St.new(sg.cx.tab.len(), ds);
@@ -604,6 +635,7 @@ pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &fil
     }
 
     let nn = g.nodes();
+    let (cl_lo, cl_by_up) = group_closures(g);
     let mut ce = empty_for(g);
     let mut acc = Acc.{
         raw: RawEdges.new(),
@@ -613,6 +645,7 @@ pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &fil
         fn_stats: vec.Vec::<u32>.new(),
         cl_nodes: vec.Vec::<u32>.new(),
         cl_stats: ragged.Ragged::<u32>.new(),
+        c_map: umap.Map.new(),
     };
     let mut taken_rows = ragged.Ragged::<bool>.new();
     let mut stat_vecs = vec.Vec::<vec.Vec<u32>>.with_capacity(nn);
@@ -624,7 +657,9 @@ pub fn build_ext(g: &callgraph.Graph, sg: &sigs.Sigs, ds: &decls.Decls, fl: &fil
             acc.fn_stats.clear();
             acc.cl_nodes.clear();
             acc.cl_stats = ragged.Ragged::<u32>.new();
-            scan_fn_body(g, &ix, tc, &mut st, &kn, string_ty, rlo.as_slice(), rows.as_slice(), u as% u32, &mut acc, &mut ce);
+            let clo_a = cl_lo.as_slice()[u] as usize;
+            let clo_b = cl_lo.as_slice()[u + 1] as usize;
+            scan_fn_body(g, &ix, tc, &mut st, &kn, string_ty, rlo.as_slice(), rows.as_slice(), &cl_by_up.as_slice()[clo_a..clo_b], u as% u32, &mut acc, &mut ce);
             stat_vecs.as_mut_slice()[u].extend_from_slice(acc.fn_stats.as_slice());
             for ci in 0..acc.cl_nodes.len() {
                 let cn = acc.cl_nodes.as_slice()[ci] as usize;

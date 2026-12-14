@@ -1056,3 +1056,61 @@ test fn source_assert_getter_slice_cast_post_ensures_arg_and_const_bool() {
     push_rm(&mut w_km, 0, 0, 0, 0, 0);
     debug.assert(err_why(&ld_km.m, &w_km) == witness.RJ_OPERAND, "constant > 2^64 rejected");
 }
+
+test fn wremove_many_proved_calls_and_entry_checks() {
+    let mut src = vec.Vec::<u8>.new();
+    let hdr = ["stave.ir 4 \"x86_64-linux-v2\" release checked", "type t0 int u 64", "type t1 bool", "node 0", "node 1", "edge 1 0 call", "nodes @1 0", "nodes @2 1", "fn @0 runtime.panic.requires_failed() known {", "b0():", "  panic.contract ()", "  unreachable", "}", "fn @1 app.lim(t0) -> t0 {", "b0(%0: t0):", "  %1 = add t0 %0 1", "  %2 = gt t1 %1 5", "  cbr %2 b1() b2()", "b1():", "  ret %1", "b2():", "  call () @0", "  unreachable", "}"];
+    src.extend_from_slice(txt(&hdr).as_slice());
+    bytes.push_str(&mut src, "fn @2 app.caller() -> t0 {\nb0():\n");
+    let n_calls: usize = 200;
+    for i in 0..n_calls {
+        bytes.push_str(&mut src, "  %");
+        bytes.push_u32(&mut src, i as% u32);
+        bytes.push_str(&mut src, " = call t0 @1 10\n");
+    }
+    bytes.push_str(&mut src, "  ret %199\n}\n");
+    let mut ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "many-call IR module loads");
+
+    let mut w1 = empty_witness(1, 3);
+    push_pre(&mut w1, witness.TM_ZERO, 0, witness.TM_PARAM, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_fffb, 0, 0);
+    push_pre(&mut w1, witness.TM_PARAM, 0, witness.TM_ZERO, 0, 0, 0xffff_fffe, witness.NO_BLOCK, 0);
+    push_ent(&mut w1, 2, 0, 2, 0, 0);
+    push_edge(&mut w1, witness.ND_ZERO, 0, 0, witness.ND_VAL, 0, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_fffb, witness.SRC_REQUIRES, 0, 0, 1);
+    push_edge(&mut w1, witness.ND_VAL, 0, 0, witness.ND_VAL, 1, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, witness.SRC_ARITH, 0, 0, 1);
+    w1.sf_inst.push(0);
+    w1.sf_hilo.push(2);
+    w1.sf_hin.push(1);
+    w1.sf_lolo.push(3);
+    w1.sf_lon.push(1);
+    push_edge(&mut w1, witness.ND_VAL, 0, 0, witness.ND_ZERO, 0, 0, 0, 0xffff_fffe, witness.SRC_REQUIRES, 1, 0, 1);
+    push_edge(&mut w1, witness.ND_ZERO, 0, 0, witness.ND_VAL, 0, 0, 0, 0, witness.SRC_RANGE, 0, 0, 1);
+
+    let mut w2 = empty_witness(2, 1);
+    for i in 0..n_calls {
+        w2.cp_inst.push(i as% u32);
+        w2.cp_site.push(NONE);
+        w2.cp_rlo.push(0);
+        w2.cp_rn.push(2);
+    }
+    w2.cg_lo.push(0);
+    w2.cg_n.push(0);
+    w2.cg_lo.push(0);
+    w2.cg_n.push(0);
+
+    let mut ws = vec.Vec::<witness.FnWitness>.new();
+    ws.push(w1);
+    ws.push(w2);
+    let r_chk = wcheck.check_module(&ld.m, ws.as_slice());
+    debug.assert(r_chk.is_ok(), "200 proved calls accepted by wcheck");
+    let checked = r_chk.unwrap();
+    let rem = wremove.remove(&mut ld.m, checked.as_slice());
+    debug.assert(rem.refused == NONE && rem.unchecked_from.as_slice().eq(&[1u32]) && rem.unchecked_to.as_slice().eq(&[3u32]), "clone @1.u created");
+    debug.assert(rem.proved_caller.as_slice().eq(&[2u32]) && rem.proved_callee.as_slice().eq(&[1u32]), "caller 2 proves all 200 calls to 1");
+    let b2 = ld.m.fn_blk_lo.as_slice()[2] as usize;
+    let il = ld.m.blk_ins_lo.as_slice()[b2] as usize;
+    for i in 0..n_calls {
+        let ol = ld.m.ins_opnd_lo.as_slice()[il + i] as usize;
+        debug.assert(ld.m.opnd_id.as_slice()[ol] == 3, "every call retargeted to @1.u");
+    }
+}

@@ -237,9 +237,9 @@ fn render_in(
             bytes.push_str(&mut out, "{\"file\":");
             diag_out.push_json_string(&mut out, fpath.as_slice());
             bytes.push_str(&mut out, ",\"line\":");
-            text.push_u32(&mut out, line);
+            text.push_u64(&mut out, line);
             bytes.push_str(&mut out, ",\"col\":");
-            text.push_u32(&mut out, col_n);
+            text.push_u64(&mut out, col_n);
             bytes.push_str(&mut out, ",\"fn\":");
             diag_out.push_json_string(&mut out, name);
             bytes.push_str(&mut out, ",\"effects\":[");
@@ -248,9 +248,9 @@ fn render_in(
         } else {
             out.extend_from_slice(fpath.as_slice());
             out.push(58);
-            text.push_u32(&mut out, line);
+            text.push_u64(&mut out, line);
             out.push(58);
-            text.push_u32(&mut out, col_n);
+            text.push_u64(&mut out, col_n);
             bytes.push_str(&mut out, ": ");
             out.extend_from_slice(name);
             bytes.push_str(&mut out, ": ");
