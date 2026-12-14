@@ -1,0 +1,101 @@
+// runtime.gpu_module: WebAssembly no-device stubs matching the runtime.gpu_module surface.
+
+pub const FLAG_2D: u32 = 1;
+pub const FLAG_COLLECTIVE: u32 = 2;
+
+pub const CHECK_BOUNDS: u32 = 0;
+pub const CHECK_OVERFLOW: u32 = 1;
+pub const CHECK_DIV_ZERO: u32 = 2;
+pub const CHECK_SHIFT: u32 = 3;
+
+pub const OP_OK: u8 = 0;
+pub const OP_CTX: u8 = 1;
+pub const OP_LOAD_MOD: u8 = 2;
+pub const OP_GET_FUNC: u8 = 3;
+pub const OP_BAD_DESC: u8 = 4;
+
+pub struct GpuTableHeader {
+    pub count: u64,
+    pub reserved: u64,
+}
+
+pub struct KernelDesc {
+    pub ptx_ptr: u64,
+    pub entry_ptr: u64,
+    pub name_ptr: u64,
+    pub name_len: u32,
+    pub flags: u32,
+    pub n_params: u32,
+    pub shared_bytes: u32,
+    pub sites_ptr: u64,
+    pub n_sites: u32,
+    pub entry_len: u32,
+    pub ptx_len: u64,
+    pub reserved: u64,
+}
+
+pub struct KernelSiteRow {
+    pub file_ptr: u64,
+    pub file_len: u32,
+    pub line: u32,
+    pub col: u32,
+    pub check_kind: u32,
+}
+
+pub fn table_count() -> usize { return 0; }
+
+pub fn desc_at(k_idx: usize) -> *const KernelDesc {
+    let _ = k_idx;
+    return 0usize as *const KernelDesc;
+}
+
+pub fn site_at(desc: *const KernelDesc, site_id: u32) -> *const KernelSiteRow {
+    let _ = desc;
+    let _ = site_id;
+    return 0usize as *const KernelSiteRow;
+}
+
+pub fn driver_call_name(op: u8) -> &str {
+    if op == OP_CTX { return "cuCtxSetCurrent"; }
+    if op == OP_LOAD_MOD { return "cuModuleLoadDataEx"; }
+    if op == OP_GET_FUNC { return "cuModuleGetFunction"; }
+    return "gpuModule";
+}
+
+pub fn resolve_func_log(
+    cu_ctx: usize,
+    ctx_id: u64,
+    k_idx: usize,
+    desc: *const KernelDesc,
+    out_func: &mut usize,
+    out_code: &mut i32,
+    out_log: &mut [u8],
+    out_log_len: &mut usize,
+) -> u8 {
+    let _ = cu_ctx;
+    let _ = ctx_id;
+    let _ = k_idx;
+    let _ = desc;
+    let _ = out_log;
+    *out_func = 0;
+    *out_code = 100;
+    *out_log_len = 0;
+    return OP_BAD_DESC;
+}
+
+pub fn resolve_func(
+    cu_ctx: usize,
+    ctx_id: u64,
+    k_idx: usize,
+    desc: *const KernelDesc,
+    out_func: &mut usize,
+    out_code: &mut i32,
+) -> u8 {
+    let _ = cu_ctx;
+    let _ = ctx_id;
+    let _ = k_idx;
+    let _ = desc;
+    *out_func = 0;
+    *out_code = 100;
+    return OP_BAD_DESC;
+}

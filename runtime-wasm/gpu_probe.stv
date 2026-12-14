@@ -1,0 +1,39 @@
+// runtime.gpu_probe: WebAssembly no-device stubs matching the runtime.gpu_probe surface.
+
+pub const PROBE_UNINIT: u32 = 0;
+pub const PROBE_OK: u32 = 1;
+pub const PROBE_NO_DRIVER: u32 = 2;
+pub const PROBE_DRIVER_TOO_OLD: u32 = 3;
+pub const PROBE_NO_DEVICE: u32 = 4;
+pub const PROBE_CC_TOO_LOW: u32 = 5;
+pub const PROBE_DRIVER_ERR: u32 = 6;
+
+pub struct ProbeInfo {
+    pub status: u32,
+    pub driver_version: i32,
+    pub count: i32,
+    pub cc_device: u32,
+    pub cc_major: u32,
+    pub cc_minor: u32,
+    pub err_code: i32,
+    pub call_ptr: usize,
+    pub call_len: usize,
+    pub err_len: usize,
+    pub err_buf: [u8; 256],
+}
+
+pub fn probe(out: &mut ProbeInfo) -> bool {
+    out.status = PROBE_NO_DRIVER;
+    out.driver_version = 0;
+    out.count = 0;
+    out.cc_device = 0;
+    out.cc_major = 0;
+    out.cc_minor = 0;
+    out.err_code = 0;
+    out.call_ptr = 0;
+    out.call_len = 0;
+    out.err_len = 0;
+    return false;
+}
+
+pub fn available() -> bool { return false; }

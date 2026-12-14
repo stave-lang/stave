@@ -1,0 +1,225 @@
+// runtime.gpu_driver: WebAssembly no-device stubs matching the runtime.gpu_driver surface.
+
+pub const CUDA_SUCCESS: i32 = 0;
+pub const CUDA_ERROR_INVALID_VALUE: i32 = 1;
+pub const CUDA_ERROR_OUT_OF_MEMORY: i32 = 2;
+pub const CUDA_ERROR_NOT_INITIALIZED: i32 = 3;
+pub const CUDA_ERROR_NO_DEVICE: i32 = 100;
+pub const CUDA_ERROR_INVALID_DEVICE: i32 = 101;
+pub const CUDA_ERROR_UNSUPPORTED_PTX_VERSION: i32 = 222;
+
+pub const MIN_CUDA_DRIVER_VERSION: i32 = 11010;
+pub const REQ_CC_MAJOR: u32 = 8;
+pub const REQ_CC_MINOR: u32 = 6;
+
+pub const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK: i32 = 1;
+pub const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: i32 = 8;
+pub const CU_DEVICE_ATTRIBUTE_WARP_SIZE: i32 = 10;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
+pub const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: i32 = 76;
+
+pub const CU_JIT_ERROR_LOG_BUFFER: u32 = 5;
+pub const CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: u32 = 6;
+
+pub fn dl_supported() -> bool { return false; }
+
+pub unsafe("src is 0 or a valid NUL-terminated C string readable for the copy")
+fn copy_cstr(dst: &mut [u8], src: usize) -> usize {
+    let _ = dst;
+    let _ = src;
+    return 0;
+}
+
+pub fn ensure_probe_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
+    let _ = err_buf;
+    *err_len = 0;
+    return false;
+}
+
+pub fn ensure_loaded(err_buf: &mut [u8], err_len: &mut usize) -> bool {
+    let _ = err_buf;
+    *err_len = 0;
+    return false;
+}
+
+pub fn init(flags: u32) -> i32 {
+    let _ = flags;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn driver_get_version(ver_out: &mut i32) -> i32 {
+    *ver_out = 0;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn device_get_count(count_out: &mut i32) -> i32 {
+    *count_out = 0;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn device_get(dev_out: &mut i32, ordinal: i32) -> i32 {
+    *dev_out = 0;
+    let _ = ordinal;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn device_get_name(buf: &mut [u8], cu_dev: i32) -> i32 {
+    let _ = buf;
+    let _ = cu_dev;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn device_get_attribute(val_out: &mut i32, attrib: i32, cu_dev: i32) -> i32 {
+    *val_out = 0;
+    let _ = attrib;
+    let _ = cu_dev;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn acquire_primary_ctx(cu_dev: i32, ctx_out: &mut usize, ctx_id_out: &mut u64) -> i32 {
+    let _ = cu_dev;
+    *ctx_out = 0;
+    *ctx_id_out = 0;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn release_primary_ctx(cu_dev: i32, ctx_id: u64) -> i32 {
+    let _ = cu_dev;
+    let _ = ctx_id;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn ctx_is_live(ctx_id: u64) -> bool {
+    let _ = ctx_id;
+    return false;
+}
+
+pub fn ensure_ctx(ctx: usize, ctx_id: u64) -> i32 {
+    let _ = ctx;
+    let _ = ctx_id;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn mem_alloc(dptr_out: &mut u64, bytes: usize) -> i32 {
+    *dptr_out = 0;
+    let _ = bytes;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn mem_free(dptr: u64) -> i32 {
+    let _ = dptr;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn memcpy_htod(dst_dev: u64, src_host: usize, bytes: usize) -> i32 {
+    let _ = dst_dev;
+    let _ = src_host;
+    let _ = bytes;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn memcpy_dtoh(dst_host: usize, src_dev: u64, bytes: usize) -> i32 {
+    let _ = dst_host;
+    let _ = src_dev;
+    let _ = bytes;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn memcpy_htod_async(dst_dev: u64, src_host: usize, bytes: usize, stream: usize) -> i32 {
+    let _ = dst_dev;
+    let _ = src_host;
+    let _ = bytes;
+    let _ = stream;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn memcpy_dtoh_async(dst_host: usize, src_dev: u64, bytes: usize, stream: usize) -> i32 {
+    let _ = dst_host;
+    let _ = src_dev;
+    let _ = bytes;
+    let _ = stream;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn memset_d8(dst_dev: u64, val: u8, bytes: usize) -> i32 {
+    let _ = dst_dev;
+    let _ = val;
+    let _ = bytes;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn stream_create(stream_out: &mut usize, flags: u32) -> i32 {
+    *stream_out = 0;
+    let _ = flags;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn stream_destroy(stream: usize) -> i32 {
+    let _ = stream;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn stream_synchronize(stream: usize) -> i32 {
+    let _ = stream;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub unsafe("ptx_cstr is a valid NUL-terminated PTX image")
+fn module_load_data_ex(mod_out: &mut usize, ptx_cstr: usize, log_buf: &mut [u8], log_len: &mut usize) -> i32 {
+    *mod_out = 0;
+    let _ = ptx_cstr;
+    let _ = log_buf;
+    *log_len = 0;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn module_unload(hmod: usize) -> i32 {
+    let _ = hmod;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub unsafe("hmod is a loaded CUmodule and name_cstr is a NUL-terminated kernel name")
+fn module_get_function(fn_out: &mut usize, hmod: usize, name_cstr: usize) -> i32 {
+    *fn_out = 0;
+    let _ = hmod;
+    let _ = name_cstr;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub unsafe("kfunc, stream, and params must be valid for cuLaunchKernel")
+fn launch_kernel(
+    kfunc: usize,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    shared_bytes: u32,
+    stream: usize,
+    params: usize,
+) -> i32 {
+    let _ = kfunc;
+    let _ = gx;
+    let _ = gy;
+    let _ = gz;
+    let _ = bx;
+    let _ = by;
+    let _ = bz;
+    let _ = shared_bytes;
+    let _ = stream;
+    let _ = params;
+    return CUDA_ERROR_NO_DEVICE;
+}
+
+pub fn error_name(code: i32, buf: &mut [u8]) -> usize {
+    let _ = code;
+    let _ = buf;
+    return 0;
+}
+
+pub fn error_string(code: i32, buf: &mut [u8]) -> usize {
+    let _ = code;
+    let _ = buf;
+    return 0;
+}
