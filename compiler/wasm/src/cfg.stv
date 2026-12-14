@@ -1,9 +1,12 @@
-// Structured WebAssembly control flow and function body emission.
+// Structured WebAssembly control flow (Stackifier) and function body emission.
 //
-// - Single-block functions ending in `ret` or `unreachable` emit directly with zero loop
+// - Single-block functions ending in `ret` or `unreachable` emit directly with zero control
 //   overhead.
-// - Multi-block and cyclic functions lower to a structured `loop` + `br_table` `$pc` dispatcher
-//   (chunked into a binary tree above 32 blocks per group to bound control nesting depth).
+// - Reducible multi-block functions compute dominators, verify reducibility and strict loop
+//   nesting, reorder blocks into a loop-contiguous RPO, and emit native `block`/`loop`/`if`/
+//   `else`/`br`/`br_if` (plus `br_table` for dense `switch`es) with zero `$pc` local.
+// - Irreducible CFGs, unnestable loops, and functions exceeding the safe control nesting cap
+//   fall back cleanly to the `$pc` `loop` + `br_table` dispatcher.
 // - Branch arguments are transferred in parallel using the WebAssembly operand stack for
 //   scalars/fat-pointers and a frame scratch buffer for aliased aggregate parameters.
 import abi;
@@ -12,33 +15,49 @@ import leb;
 import simd;
 import be.blocks;
 import be.layout;
+import ir.cfg as ir_cfg;
 import ir.model;
 import ir.vtypes;
 import ir.generated.ir_text_terminals as tk;
 import prims.col;
+import prims.ragged;
+import prims.scan;
+import prims.sort;
 import std.mem;
 import std.vec;
 
 const NONE: u32 = model.NONE;
+const MAX_STRUCT_DEPTH: u32 = 128;
+const HEADROOM_DEPTH: u32 = 16;
 
 // Emits function `f` into `out` as a WebAssembly Code section body (local declarations + code + end).
 pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
     let mut cx = isel.Cx.new(env, sigs, f);
     let m = cx.m;
     let bd = blocks.body(m, f);
-    let ord = blocks.order(m, f);
-    if ord.len() == 0 {
+    let fallback_ord = blocks.order(m, f);
+    if fallback_ord.len() == 0 {
         cx.fail("function has no reachable blocks");
         return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new()));
     }
-    let b0 = ord.as_slice()[0] as usize;
+    let b0 = fallback_ord.as_slice()[0] as usize;
     let b0_tk = m.blk_tkind.as_slice()[bd.blo + b0];
-    let single_fast = ord.len() == 1 && (b0_tk == model.TM_RET || b0_tk == model.TM_UNREACHABLE);
+    let single_fast = fallback_ord.len() == 1 && (b0_tk == model.TM_RET || b0_tk == model.TM_UNREACHABLE);
 
-    setup_locals_and_frame(&mut cx, &bd, ord.as_slice());
+    let mut plan = empty_plan();
+    if !single_fast {
+        plan = plan_cfg(&cx, &bd);
+    }
+
+    let use_structured = !single_fast && plan.use_structured;
+    if use_structured {
+        setup_locals_and_frame(&mut cx, &bd, plan.ord.as_slice());
+    } else {
+        setup_locals_and_frame(&mut cx, &bd, fallback_ord.as_slice());
+    }
     if cx.failed() { return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new())); }
 
-    if !single_fast {
+    if !single_fast && !use_structured {
         cx.pc_local = cx.alloc_local(abi.VT_I32);
     }
     if cx.frame_size > 0 {
@@ -90,20 +109,40 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
         }
     }
 
-    let mut disp_of = col.filled(bd.nb, NONE);
-    for j in 0..ord.len() {
-        let bi = ord.as_slice()[j] as usize;
-        if bi < bd.nb { disp_of.as_mut_slice()[bi] = j as% u32; }
-    }
-
     if single_fast {
-        emit_block(&mut cx, &bd, b0, disp_of.as_slice());
+        let mut ec = EmitCtrl.{
+            structured: false,
+            cur_pos: 0,
+            sw_done_depth: NONE,
+            disp_of: col.filled(bd.nb, NONE),
+            pos_of: vec.Vec::<u32>.new(),
+            loop_depth: vec.Vec::<u32>.new(),
+            fwd_depth: vec.Vec::<u32>.new(),
+        };
+        ec.disp_of.as_mut_slice()[b0] = 0;
+        emit_block(&mut cx, &bd, &mut ec, b0);
+    } else if use_structured {
+        emit_structured(&mut cx, &bd, &plan);
     } else {
+        let mut disp_of = col.filled(bd.nb, NONE);
+        for j in 0..fallback_ord.len() {
+            let bi = fallback_ord.as_slice()[j] as usize;
+            if bi < bd.nb { disp_of.as_mut_slice()[bi] = j as% u32; }
+        }
+        let mut ec = EmitCtrl.{
+            structured: false,
+            cur_pos: 0,
+            sw_done_depth: NONE,
+            disp_of: disp_of,
+            pos_of: vec.Vec::<u32>.new(),
+            loop_depth: vec.Vec::<u32>.new(),
+            fwd_depth: vec.Vec::<u32>.new(),
+        };
         cx.i32_const(0);
         cx.local_set(cx.pc_local);
         cx.begin_block(isel.OP_LOOP);
         cx.dispatch_depth = cx.ctrl_depth;
-        emit_dispatch_range(&mut cx, &bd, ord.as_slice(), disp_of.as_slice(), 0, ord.len());
+        emit_dispatch_range(&mut cx, &bd, &mut ec, fallback_ord.as_slice(), 0, fallback_ord.len());
         cx.end_block();
         cx.op(isel.OP_UNREACHABLE);
     }
@@ -240,6 +279,768 @@ fn setup_locals_and_frame(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32]) {
     }
 }
 
+struct BlkSpan {
+    s: usize,
+    j: usize,
+}
+
+impl Copy for BlkSpan {}
+
+struct CtrlFrame {
+    is_loop: bool,
+    id: usize,
+}
+
+impl Copy for CtrlFrame {}
+
+struct DfsFrame {
+    item: u32,
+    edge: u32,
+}
+
+impl Copy for DfsFrame {}
+
+struct ExpandFrame {
+    kind: u8,
+    id: usize,
+    idx: usize,
+}
+
+impl Copy for ExpandFrame {}
+
+struct CfgPlan {
+    use_structured: bool,
+    ord: vec.Vec<u32>,
+    pos_of: vec.Vec<u32>,
+    loop_hdr: vec.Vec<u32>,
+    loop_lh: vec.Vec<usize>,
+    loop_le: vec.Vec<usize>,
+    hdr_loop: vec.Vec<u32>,
+    need_blk: vec.Vec<bool>,
+    blk_start: vec.Vec<usize>,
+}
+
+struct EmitCtrl {
+    structured: bool,
+    cur_pos: usize,
+    sw_done_depth: u32,
+    disp_of: vec.Vec<u32>,
+    pos_of: vec.Vec<u32>,
+    loop_depth: vec.Vec<u32>,
+    fwd_depth: vec.Vec<u32>,
+}
+
+fn empty_plan() -> CfgPlan {
+    return CfgPlan.{
+        use_structured: false,
+        ord: vec.Vec::<u32>.new(),
+        pos_of: vec.Vec::<u32>.new(),
+        loop_hdr: vec.Vec::<u32>.new(),
+        loop_lh: vec.Vec::<usize>.new(),
+        loop_le: vec.Vec::<usize>.new(),
+        hdr_loop: vec.Vec::<u32>.new(),
+        need_blk: vec.Vec::<bool>.new(),
+        blk_start: vec.Vec::<usize>.new(),
+    };
+}
+
+fn lca_scope(a0: u32, b0: u32, parent_scope: &[u32], scope_depth: &[u32]) -> u32 {
+    let mut a = a0;
+    let mut b = b0;
+    while scope_depth[a as usize] > scope_depth[b as usize] {
+        a = parent_scope[a as usize];
+    }
+    while scope_depth[b as usize] > scope_depth[a as usize] {
+        b = parent_scope[b as usize];
+    }
+    while a != b {
+        a = parent_scope[a as usize];
+        b = parent_scope[b as usize];
+    }
+    return a;
+}
+
+fn rep_in_scope(b: usize, b_scope: u32, target_scope: u32, nb: usize, parent_scope: &[u32]) -> u32 {
+    let mut cur = b_scope;
+    let mut item = b as% u32;
+    while cur != target_scope {
+        item = (nb as% u32) + cur;
+        cur = parent_scope[cur as usize];
+    }
+    return item;
+}
+
+fn plan_cfg(cx: &isel.Cx, bd: &blocks.Body) -> CfgPlan {
+    let m = cx.m;
+    let nb = bd.nb;
+    let g = ir_cfg.of(m, cx.f);
+    let nr = g.rpo.len();
+    if nr == 0 || nb == 0 { return empty_plan(); }
+
+    // Verify all branch targets of reachable blocks stay inside `0..nb` and are marked reachable.
+    for j in 0..nr {
+        let bi = g.rpo.as_slice()[j] as usize;
+        if bi >= nb { return empty_plan(); }
+        let (tl, th) = bd.targets(m, bi);
+        for t in tl..th {
+            let tb = m.tgt_blk.as_slice()[t] as usize;
+            if tb >= nb || !g.reach.as_slice()[tb] { return empty_plan(); }
+        }
+    }
+
+    // Verify reducibility: every DFS back-edge `u -> h` must have `h` dominating `u`.
+    let nback = g.back_from.len();
+    for k in 0..nback {
+        let u = g.back_from.as_slice()[k] as usize;
+        let h = g.back_to.as_slice()[k] as usize;
+        if !g.dominates(h, u) { return empty_plan(); }
+    }
+
+    // Collect merged natural loops by unique header.
+    let mut loop_hdr = vec.Vec::<u32>.new();
+    let mut loop_blks = ragged.Ragged::<u32>.new();
+    let mut hdr_loop = col.filled(nb, NONE);
+    if nback > 0 {
+        let mut keys = vec.Vec::<u64>.with_capacity(nback);
+        for k in 0..nback {
+            keys.push(((g.back_to.as_slice()[k] as u64) << 32) | (g.back_from.as_slice()[k] as u64));
+        }
+        let perm = sort.sort_perm(keys.as_slice());
+        let mut mark = col.filled(nb, NONE);
+        let mut work = vec.Vec::<u32>.new();
+        for j in 0..perm.len() {
+            let k = perm.as_slice()[j] as usize;
+            let header = g.back_to.as_slice()[k];
+            let latch = g.back_from.as_slice()[k];
+            let n = loop_hdr.len();
+            if n == 0 || loop_hdr.as_slice()[n - 1] != header {
+                if n > 0 { loop_blks.end_row(); }
+                let lid = n as% u32;
+                hdr_loop.as_mut_slice()[header as usize] = lid;
+                mark.as_mut_slice()[header as usize] = lid;
+                loop_hdr.push(header);
+                loop_blks.push(header);
+            }
+            let cur_lid = (loop_hdr.len() - 1) as% u32;
+            work.clear();
+            work.push(latch);
+            while work.len() > 0 {
+                let x = work.pop().unwrap() as usize;
+                if mark.as_slice()[x] == cur_lid { continue; }
+                if !g.dominates(header as usize, x) { return empty_plan(); }
+                mark.as_mut_slice()[x] = cur_lid;
+                loop_blks.push(x as% u32);
+                work.extend_from_slice(g.preds(x));
+            }
+        }
+        if loop_hdr.len() > 0 { loop_blks.end_row(); }
+    }
+
+    let nl = loop_hdr.len();
+    let mut innermost = col.filled(nb, NONE);
+    let mut parent_loop = col.filled(nl, NONE);
+    let mut loop_depth = col.filled(nl, 0u32);
+
+    if nl > 0 {
+        // Process outer (larger) loops before inner loops to assign nesting and detect overlap.
+        let mut skeys = vec.Vec::<u64>.with_capacity(nl);
+        for k in 0..nl {
+            let sz = loop_blks.row_len(k) as u64;
+            let inv_sz = 0xffff_ffffu64 - (if sz > 0xffff_ffffu64 then 0xffff_ffffu64 else sz);
+            skeys.push((inv_sz << 32) | (loop_hdr.as_slice()[k] as u64));
+        }
+        let sperm = sort.sort_perm(skeys.as_slice());
+        for si in 0..nl {
+            let k = sperm.as_slice()[si] as usize;
+            let h = loop_hdr.as_slice()[k] as usize;
+            let p = innermost.as_slice()[h];
+            parent_loop.as_mut_slice()[k] = p;
+            let d = if p == NONE then 1u32 else loop_depth.as_slice()[p as usize] + 1u32;
+            if d + HEADROOM_DEPTH > MAX_STRUCT_DEPTH { return empty_plan(); }
+            loop_depth.as_mut_slice()[k] = d;
+            let row = loop_blks.row(k);
+            for i in 0..row.len() {
+                let b = row[i] as usize;
+                if innermost.as_slice()[b] != p { return empty_plan(); }
+                innermost.as_mut_slice()[b] = k as% u32;
+            }
+        }
+    }
+
+    // Build collapsed-scope loop-contiguous RPO.
+    let root_scope = nl;
+    let nscopes = nl + 1;
+    let mut parent_scope = col.filled(nscopes, NONE);
+    let mut scope_depth = col.filled(nscopes, 0u32);
+    for k in 0..nl {
+        let p = parent_loop.as_slice()[k];
+        parent_scope.as_mut_slice()[k] = if p == NONE then root_scope as% u32 else p;
+        scope_depth.as_mut_slice()[k] = loop_depth.as_slice()[k];
+    }
+    let mut blk_scope = col.filled(nb, root_scope as% u32);
+    for b in 0..nb {
+        let inn = innermost.as_slice()[b];
+        if inn != NONE { blk_scope.as_mut_slice()[b] = inn; }
+    }
+
+    let cold = blocks.cold_blocks(m, cx.f, g.rpo.as_slice());
+    let nitems = nb + nl;
+    let mut item_cold = col.filled(nitems, false);
+    for b in 0..nb {
+        if b != 0 && cold.as_slice()[b] { item_cold.as_mut_slice()[b] = true; }
+    }
+    for k in 0..nl {
+        let h = loop_hdr.as_slice()[k] as usize;
+        if h != 0 && cold.as_slice()[h] { item_cold.as_mut_slice()[nb + k] = true; }
+    }
+
+    // Partition all non-back CFG edges into their exact LCA collapsed scope.
+    let mut raw_u = vec.Vec::<u32>.new();
+    let mut raw_v = vec.Vec::<u32>.new();
+    let mut raw_keys = vec.Vec::<u64>.new();
+    for j in 0..nr {
+        let u = g.rpo.as_slice()[j] as usize;
+        let su = blk_scope.as_slice()[u];
+        let (tl, th) = bd.targets(m, u);
+        for t in tl..th {
+            let v = m.tgt_blk.as_slice()[t] as usize;
+            let mut is_back = false;
+            let mut cur = su;
+            while cur < (root_scope as% u32) {
+                if loop_hdr.as_slice()[cur as usize] as usize == v {
+                    is_back = true;
+                    break;
+                }
+                cur = parent_scope.as_slice()[cur as usize];
+            }
+            if is_back { continue; }
+            let sv = blk_scope.as_slice()[v];
+            let lca = lca_scope(su, sv, parent_scope.as_slice(), scope_depth.as_slice());
+            let ui = rep_in_scope(u, su, lca, nb, parent_scope.as_slice());
+            let vi = rep_in_scope(v, sv, lca, nb, parent_scope.as_slice());
+            if (vi as usize) >= nb {
+                let cl = (vi as usize) - nb;
+                if loop_hdr.as_slice()[cl] as usize != v { return empty_plan(); }
+            }
+            if ui != vi {
+                let cbit: u64 = if item_cold.as_slice()[vi as usize] then 0u64 else 1u64;
+                raw_u.push(ui);
+                raw_v.push(vi);
+                raw_keys.push(((ui as u64) << 1) | cbit);
+            }
+        }
+    }
+
+    let mut item_cnt = col.filled(nitems, 0u32);
+    for e in 0..raw_u.len() {
+        let ui = raw_u.as_slice()[e] as usize;
+        let cur_cnt = item_cnt.as_slice()[ui] + 1;
+        item_cnt.as_mut_slice()[ui] = cur_cnt;
+    }
+    let item_off = scan.offsets(item_cnt.as_slice());
+    let mut item_succ = vec.Vec::<u32>.with_capacity(raw_v.len());
+    let eperm = sort.sort_perm(raw_keys.as_slice());
+    for e in 0..eperm.len() {
+        item_succ.push(raw_v.as_slice()[eperm.as_slice()[e] as usize]);
+    }
+
+    // Run iterative DFS postorder on each collapsed scope and reverse into `scope_rpo`.
+    let mut dfs_state = col.filled(nitems, 0u8);
+    let mut scope_rpo = ragged.Ragged::<u32>.new();
+    let mut post_buf = vec.Vec::<u32>.new();
+    let mut dfs_stk = vec.Vec::<DfsFrame>.new();
+    for s in 0..nscopes {
+        let entry = if s < nl then loop_hdr.as_slice()[s] else rep_in_scope(0, blk_scope.as_slice()[0], root_scope as% u32, nb, parent_scope.as_slice());
+        post_buf.clear();
+        dfs_stk.clear();
+        dfs_state.as_mut_slice()[entry as usize] = 1;
+        dfs_stk.push(DfsFrame.{ item: entry, edge: item_off.as_slice()[entry as usize] });
+        while dfs_stk.len() > 0 {
+            let top = dfs_stk.len() - 1;
+            let x = dfs_stk.as_slice()[top].item as usize;
+            let e = dfs_stk.as_slice()[top].edge;
+            if e < item_off.as_slice()[x + 1] {
+                dfs_stk.as_mut_slice()[top].edge = e + 1;
+                let y = item_succ.as_slice()[e as usize];
+                let st = dfs_state.as_slice()[y as usize];
+                if st == 0 {
+                    dfs_state.as_mut_slice()[y as usize] = 1;
+                    dfs_stk.push(DfsFrame.{ item: y, edge: item_off.as_slice()[y as usize] });
+                } else if st == 1 {
+                    return empty_plan();
+                }
+            } else {
+                dfs_state.as_mut_slice()[x] = 2;
+                post_buf.push(x as% u32);
+                dfs_stk.truncate(top);
+            }
+        }
+        let mut k = post_buf.len();
+        while k > 0 {
+            k = k - 1;
+            scope_rpo.push(post_buf.as_slice()[k]);
+        }
+        scope_rpo.end_row();
+    }
+
+    // Flatten `scope_rpo` iteratively starting from `root_scope`, recording `[lh..=le]` per loop.
+    let mut ord = vec.Vec::<u32>.with_capacity(nr);
+    let mut loop_lh = col.filled(nl, 0usize);
+    let mut loop_le = col.filled(nl, 0usize);
+    let mut estk = vec.Vec::<ExpandFrame>.new();
+    estk.push(ExpandFrame.{ kind: 0, id: root_scope, idx: 0 });
+    while estk.len() > 0 {
+        let top = estk.len() - 1;
+        let fr = estk.as_slice()[top];
+        if fr.kind == 1 {
+            estk.truncate(top);
+            if ord.len() == 0 { return empty_plan(); }
+            loop_le.as_mut_slice()[fr.id] = ord.len() - 1;
+            continue;
+        }
+        let row = scope_rpo.row(fr.id);
+        if fr.idx >= row.len() {
+            estk.truncate(top);
+            continue;
+        }
+        estk.as_mut_slice()[top].idx = fr.idx + 1;
+        let it = row[fr.idx] as usize;
+        if it < nb {
+            ord.push(it as% u32);
+        } else {
+            let cl = it - nb;
+            loop_lh.as_mut_slice()[cl] = ord.len();
+            estk.push(ExpandFrame.{ kind: 1, id: cl, idx: 0 });
+            estk.push(ExpandFrame.{ kind: 0, id: cl, idx: 0 });
+        }
+    }
+
+    if ord.len() != nr || ord.as_slice()[0] != 0 { return empty_plan(); }
+    let mut pos_of = col.filled(nb, NONE);
+    for p in 0..nr {
+        let bi = ord.as_slice()[p] as usize;
+        if bi >= nb || !g.reach.as_slice()[bi] || pos_of.as_slice()[bi] != NONE {
+            return empty_plan();
+        }
+        pos_of.as_mut_slice()[bi] = p as% u32;
+    }
+
+    // Verify contiguity of every natural loop and strict header/nesting invariants across all edges.
+    for k in 0..nl {
+        let lh = loop_lh.as_slice()[k];
+        let le = loop_le.as_slice()[k];
+        let sz = loop_blks.row_len(k);
+        if lh > le || le >= nr || (le - lh + 1) != sz { return empty_plan(); }
+        if ord.as_slice()[lh] != loop_hdr.as_slice()[k] { return empty_plan(); }
+        let row = loop_blks.row(k);
+        for i in 0..row.len() {
+            let b = row[i] as usize;
+            let pb = pos_of.as_slice()[b] as usize;
+            if pb < lh || pb > le { return empty_plan(); }
+        }
+        let pl = parent_loop.as_slice()[k];
+        if pl != NONE {
+            let plh = loop_lh.as_slice()[pl as usize];
+            let ple = loop_le.as_slice()[pl as usize];
+            if !(plh < lh && le <= ple) { return empty_plan(); }
+        }
+    }
+    for pu in 0..nr {
+        let u = ord.as_slice()[pu] as usize;
+        let (tl, th) = bd.targets(m, u);
+        for t in tl..th {
+            let v = m.tgt_blk.as_slice()[t] as usize;
+            let pv = pos_of.as_slice()[v] as usize;
+            if pv <= pu {
+                let kl = hdr_loop.as_slice()[v];
+                if kl == NONE { return empty_plan(); }
+                if pu < loop_lh.as_slice()[kl as usize] || pu > loop_le.as_slice()[kl as usize] {
+                    return empty_plan();
+                }
+            } else {
+                let kv = innermost.as_slice()[v];
+                if kv != NONE {
+                    let req = if loop_hdr.as_slice()[kv as usize] as usize == v then parent_loop.as_slice()[kv as usize] else kv;
+                    if req != NONE {
+                        if pu < loop_lh.as_slice()[req as usize] || pu > loop_le.as_slice()[req as usize] {
+                            return empty_plan();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Compute forward target `block` spans and expand outward to guarantee LIFO nesting.
+    let mut need_blk = col.filled(nr, false);
+    let mut blk_start = col.filled(nr, nr);
+    for p in 0..nr {
+        mark_term_fwd_targets(cx, bd, ord.as_slice()[p] as usize, p, pos_of.as_slice(), need_blk.as_mut_slice(), blk_start.as_mut_slice());
+    }
+
+    let mut stk = vec.Vec::<BlkSpan>.new();
+    for j in 1..nr {
+        if !need_blk.as_slice()[j] { continue; }
+        let mut s = blk_start.as_slice()[j];
+        if s >= j { return empty_plan(); }
+        loop {
+            let mut k = innermost.as_slice()[ord.as_slice()[s] as usize];
+            while k != NONE && j > loop_le.as_slice()[k as usize] {
+                s = loop_lh.as_slice()[k as usize];
+                k = parent_loop.as_slice()[k as usize];
+            }
+            if stk.len() > 0 {
+                let top = stk.as_slice()[stk.len() - 1];
+                if top.j > s {
+                    if top.s < s { s = top.s; }
+                    let _ = stk.pop();
+                    continue;
+                }
+            }
+            break;
+        }
+        blk_start.as_mut_slice()[j] = s;
+        stk.push(BlkSpan.{ s: s, j: j });
+    }
+
+    let mut plan = CfgPlan.{
+        use_structured: true,
+        ord: ord,
+        pos_of: pos_of,
+        loop_hdr: loop_hdr,
+        loop_lh: loop_lh,
+        loop_le: loop_le,
+        hdr_loop: hdr_loop,
+        need_blk: need_blk,
+        blk_start: blk_start,
+    };
+    if !verify_ctrl_depth(cx, bd, &plan) {
+        return empty_plan();
+    }
+    return plan;
+}
+
+fn record_fwd(from_pos: usize, to_pos: usize, need_blk: &mut [bool], blk_start: &mut [usize]) {
+    if to_pos <= from_pos + 1 { return; }
+    if !need_blk[to_pos] || from_pos < blk_start[to_pos] {
+        blk_start[to_pos] = from_pos;
+    }
+    need_blk[to_pos] = true;
+}
+
+fn edge_has_copies(cx: &isel.Cx, bd: &blocks.Body, t: usize) -> bool {
+    let m = cx.m;
+    let tb = m.tgt_blk.as_slice()[t] as usize;
+    let (pl, pn) = bd.params(m, tb);
+    let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
+    let on = m.tgt_opnd_n.as_slice()[t] as usize;
+    if pn as usize != on || pn == 0 { return false; }
+    for k in 0..on {
+        let pv = pl + (k as% u32);
+        let pr = abi.repr_of(m, cx.l, cx.vty(pv));
+        if pr.kind == abi.RK_ZERO { continue; }
+        if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE && m.opnd_id.as_slice()[ol + k] == pv { continue; }
+        return true;
+    }
+    return false;
+}
+
+fn find_switch_const_target(cx: &isel.Cx, tl: usize, def_t: usize, top: u32) -> (bool, usize) {
+    let m = cx.m;
+    let (sc, shi, slo) = cx.int_const(top as usize);
+    if !sc { return (false, def_t); }
+    for t in tl..def_t {
+        let w = m.tgt_case.as_slice()[t] as usize;
+        if m.wide.hi.as_slice()[w] == shi && m.wide.lo.as_slice()[w] == slo {
+            return (true, t);
+        }
+    }
+    return (true, def_t);
+}
+
+fn mark_term_fwd_targets(cx: &isel.Cx, bd: &blocks.Body, bi: usize, p: usize, pos_of: &[u32], need_blk: &mut [bool], blk_start: &mut [usize]) {
+    let m = cx.m;
+    let b = bd.blo + bi;
+    let kind = m.blk_tkind.as_slice()[b];
+    let (tl, th) = bd.targets(m, bi);
+    let top = m.blk_topnd.as_slice()[b];
+
+    if kind == model.TM_BR && th == tl + 1 {
+        let tpos = pos_of[m.tgt_blk.as_slice()[tl] as usize] as usize;
+        record_fwd(p, tpos, need_blk, blk_start);
+        return;
+    }
+    if kind == model.TM_CBR && th == tl + 2 && top != NONE {
+        let (kc, _, klo) = cx.int_const(top as usize);
+        if kc {
+            let t = if klo != 0 then tl else tl + 1;
+            let tpos = pos_of[m.tgt_blk.as_slice()[t] as usize] as usize;
+            record_fwd(p, tpos, need_blk, blk_start);
+            return;
+        }
+        let tpos = pos_of[m.tgt_blk.as_slice()[tl] as usize] as usize;
+        let epos = pos_of[m.tgt_blk.as_slice()[tl + 1] as usize] as usize;
+        let tcop = edge_has_copies(cx, bd, tl);
+        let ecop = edge_has_copies(cx, bd, tl + 1);
+        if tpos == epos && !tcop && !ecop {
+            record_fwd(p, tpos, need_blk, blk_start);
+        } else if epos == p + 1 && !ecop && tpos != p + 1 {
+            record_fwd(p, tpos, need_blk, blk_start);
+        } else if tpos == p + 1 && !tcop && epos != p + 1 {
+            record_fwd(p, epos, need_blk, blk_start);
+        } else {
+            record_fwd(p, tpos, need_blk, blk_start);
+            record_fwd(p, epos, need_blk, blk_start);
+        }
+        return;
+    }
+    if kind == model.TM_SWITCH && th > tl && top != NONE {
+        let def_t = th - 1;
+        let (sc, matched) = find_switch_const_target(cx, tl, def_t, top);
+        if sc {
+            let tpos = pos_of[m.tgt_blk.as_slice()[matched] as usize] as usize;
+            record_fwd(p, tpos, need_blk, blk_start);
+            return;
+        }
+        for t in tl..th {
+            let tpos = pos_of[m.tgt_blk.as_slice()[t] as usize] as usize;
+            record_fwd(p, tpos, need_blk, blk_start);
+        }
+    }
+}
+
+fn bucket_block_opens(nr: usize, need_blk: &[bool], blk_start: &[usize]) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let mut cnt = col.filled(nr, 0u32);
+    for j in 1..nr {
+        if need_blk[j] {
+            let s = blk_start[j];
+            let cur_cnt = cnt.as_slice()[s] + 1;
+            cnt.as_mut_slice()[s] = cur_cnt;
+        }
+    }
+    let off = scan.offsets(cnt.as_slice());
+    let total = off.as_slice()[nr] as usize;
+    let mut items = col.filled(total, 0u32);
+    let mut at = vec.Vec::<u32>.with_capacity(nr);
+    at.extend_from_slice(&off.as_slice()[0..nr]);
+    // Push in decreasing `j` order so larger `j` (outermost block) sits first per bucket.
+    let mut j = nr;
+    while j > 1 {
+        j = j - 1;
+        if need_blk[j] {
+            let s = blk_start[j];
+            let dst = at.as_slice()[s] as usize;
+            items.as_mut_slice()[dst] = j as% u32;
+            at.as_mut_slice()[s] = (dst as% u32) + 1;
+        }
+    }
+    return (off, items);
+}
+
+fn switch_term_depth(cx: &isel.Cx, bd: &blocks.Body, bi: usize, p: usize, pos_of: &[u32]) -> u32 {
+    let m = cx.m;
+    let b = bd.blo + bi;
+    let kind = m.blk_tkind.as_slice()[b];
+    if kind == model.TM_CBR {
+        let (tl, th) = bd.targets(m, bi);
+        let top = m.blk_topnd.as_slice()[b];
+        if th != tl + 2 || top == NONE { return 0; }
+        let (kc, _, _) = cx.int_const(top as usize);
+        return if kc then 0 else 1;
+    }
+    if kind != model.TM_SWITCH { return 0; }
+    let (tl, th) = bd.targets(m, bi);
+    let top = m.blk_topnd.as_slice()[b];
+    if th <= tl || top == NONE { return 0; }
+    let def_t = th - 1;
+    let (sc, _) = find_switch_const_target(cx, tl, def_t, top);
+    if sc { return 0; }
+    let ncase = def_t - tl;
+    let mut needs_done: u32 = 0;
+    for t in tl..def_t {
+        if pos_of[m.tgt_blk.as_slice()[t] as usize] as usize == p + 1 {
+            needs_done = 1;
+            break;
+        }
+    }
+    if ncase <= 16 { return needs_done + 1; }
+    let mut d: u32 = 1;
+    let mut n = ncase;
+    while n > 8 {
+        n = (n + 1) / 2;
+        d = d + 1;
+    }
+    return needs_done + d;
+}
+
+fn verify_ctrl_depth(cx: &isel.Cx, bd: &blocks.Body, plan: &CfgPlan) -> bool {
+    let m = cx.m;
+    let nr = plan.ord.len();
+    let nl = plan.loop_hdr.len();
+    let (open_off, open_items) = bucket_block_opens(nr, plan.need_blk.as_slice(), plan.blk_start.as_slice());
+
+    let mut frames = vec.Vec::<CtrlFrame>.new();
+    let mut active_loop = col.filled(nl, false);
+    let mut active_blk = col.filled(nr, false);
+
+    for p in 0..nr {
+        while frames.len() > 0 {
+            let top = frames.as_slice()[frames.len() - 1];
+            if top.is_loop && plan.loop_le.as_slice()[top.id] + 1 == p {
+                active_loop.as_mut_slice()[top.id] = false;
+                let _ = frames.pop();
+            } else {
+                break;
+            }
+        }
+        if frames.len() > 0 {
+            let top = frames.as_slice()[frames.len() - 1];
+            if !top.is_loop && top.id == p {
+                active_blk.as_mut_slice()[p] = false;
+                let _ = frames.pop();
+            }
+        }
+        if active_blk.as_slice()[p] { return false; }
+
+        let bi = plan.ord.as_slice()[p] as usize;
+        let kl = plan.hdr_loop.as_slice()[bi];
+        let olo = open_off.as_slice()[p] as usize;
+        let ohi = open_off.as_slice()[p + 1] as usize;
+        let mut loop_opened = kl == NONE;
+        let le_lim = if kl != NONE then plan.loop_le.as_slice()[kl as usize] else 0usize;
+
+        for oi in olo..ohi {
+            let j = open_items.as_slice()[oi] as usize;
+            if !loop_opened && j <= le_lim {
+                frames.push(CtrlFrame.{ is_loop: true, id: kl as usize });
+                active_loop.as_mut_slice()[kl as usize] = true;
+                loop_opened = true;
+            }
+            frames.push(CtrlFrame.{ is_loop: false, id: j });
+            active_blk.as_mut_slice()[j] = true;
+        }
+        if !loop_opened {
+            frames.push(CtrlFrame.{ is_loop: true, id: kl as usize });
+            active_loop.as_mut_slice()[kl as usize] = true;
+        }
+
+        let td = switch_term_depth(cx, bd, bi, p, plan.pos_of.as_slice());
+        if (frames.len() as% u32) + td + HEADROOM_DEPTH > MAX_STRUCT_DEPTH {
+            return false;
+        }
+
+        // Verify every branch target emitted at block `p` is open on `frames` (or falls through).
+        let (tl, th) = bd.targets(m, bi);
+        for t in tl..th {
+            let tb = m.tgt_blk.as_slice()[t] as usize;
+            let tp = plan.pos_of.as_slice()[tb] as usize;
+            if tp <= p {
+                let lk = plan.hdr_loop.as_slice()[tb];
+                if lk == NONE || !active_loop.as_slice()[lk as usize] { return false; }
+            } else if plan.need_blk.as_slice()[tp] && !active_blk.as_slice()[tp] {
+                return false;
+            }
+        }
+    }
+
+    while frames.len() > 0 {
+        let top = frames.as_slice()[frames.len() - 1];
+        if top.is_loop && plan.loop_le.as_slice()[top.id] + 1 == nr {
+            active_loop.as_mut_slice()[top.id] = false;
+            let _ = frames.pop();
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn emit_structured(cx: &mut isel.Cx, bd: &blocks.Body, plan: &CfgPlan) {
+    let nr = plan.ord.len();
+    let (open_off, open_items) = bucket_block_opens(nr, plan.need_blk.as_slice(), plan.blk_start.as_slice());
+
+    let mut pos_copy = vec.Vec::<u32>.with_capacity(plan.pos_of.len());
+    pos_copy.extend_from_slice(plan.pos_of.as_slice());
+    let mut ec = EmitCtrl.{
+        structured: true,
+        cur_pos: 0,
+        sw_done_depth: NONE,
+        disp_of: vec.Vec::<u32>.new(),
+        pos_of: pos_copy,
+        loop_depth: col.filled(bd.nb, NONE),
+        fwd_depth: col.filled(nr, NONE),
+    };
+    let mut frames = vec.Vec::<CtrlFrame>.new();
+
+    for p in 0..nr {
+        while frames.len() > 0 {
+            let top = frames.as_slice()[frames.len() - 1];
+            if top.is_loop && plan.loop_le.as_slice()[top.id] + 1 == p {
+                let _ = frames.pop();
+                cx.end_block();
+                let hb = plan.loop_hdr.as_slice()[top.id] as usize;
+                ec.loop_depth.as_mut_slice()[hb] = NONE;
+            } else {
+                break;
+            }
+        }
+        if frames.len() > 0 {
+            let top = frames.as_slice()[frames.len() - 1];
+            if !top.is_loop && top.id == p {
+                let _ = frames.pop();
+                cx.end_block();
+                ec.fwd_depth.as_mut_slice()[p] = NONE;
+            }
+        }
+
+        let bi = plan.ord.as_slice()[p] as usize;
+        let kl = plan.hdr_loop.as_slice()[bi];
+        let olo = open_off.as_slice()[p] as usize;
+        let ohi = open_off.as_slice()[p + 1] as usize;
+        let mut loop_opened = kl == NONE;
+        let le_lim = if kl != NONE then plan.loop_le.as_slice()[kl as usize] else 0usize;
+
+        for oi in olo..ohi {
+            let j = open_items.as_slice()[oi] as usize;
+            if !loop_opened && j <= le_lim {
+                frames.push(CtrlFrame.{ is_loop: true, id: kl as usize });
+                cx.begin_block(isel.OP_LOOP);
+                ec.loop_depth.as_mut_slice()[bi] = cx.ctrl_depth;
+                loop_opened = true;
+            }
+            frames.push(CtrlFrame.{ is_loop: false, id: j });
+            cx.begin_block(isel.OP_BLOCK);
+            ec.fwd_depth.as_mut_slice()[j] = cx.ctrl_depth;
+        }
+        if !loop_opened {
+            frames.push(CtrlFrame.{ is_loop: true, id: kl as usize });
+            cx.begin_block(isel.OP_LOOP);
+            ec.loop_depth.as_mut_slice()[bi] = cx.ctrl_depth;
+        }
+
+        ec.cur_pos = p;
+        emit_block(cx, bd, &mut ec, bi);
+        if cx.failed() { return; }
+    }
+
+    let mut closed_tail_loop = false;
+    while frames.len() > 0 {
+        let top = frames.as_slice()[frames.len() - 1];
+        let _ = frames.pop();
+        cx.end_block();
+        if top.is_loop {
+            closed_tail_loop = true;
+            let hb = plan.loop_hdr.as_slice()[top.id] as usize;
+            ec.loop_depth.as_mut_slice()[hb] = NONE;
+        }
+    }
+    let last_bi = plan.ord.as_slice()[nr - 1] as usize;
+    let last_tk = cx.m.blk_tkind.as_slice()[bd.blo + last_bi];
+    if closed_tail_loop || (last_tk != model.TM_RET && last_tk != model.TM_UNREACHABLE) {
+        cx.op(isel.OP_UNREACHABLE);
+    }
+}
+
 struct RangeStep {
     kind: u8,
     lo: usize,
@@ -248,7 +1049,7 @@ struct RangeStep {
 
 impl Copy for RangeStep {}
 
-fn emit_dispatch_range(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], disp_of: &[u32], lo0: usize, hi0: usize) {
+fn emit_dispatch_range(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, ord: &[u32], lo0: usize, hi0: usize) {
     let mut stack = vec.Vec::<RangeStep>.new();
     stack.push(RangeStep.{ kind: 0, lo: lo0, hi: hi0 });
     while stack.len() > 0 {
@@ -265,7 +1066,7 @@ fn emit_dispatch_range(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], disp_of:
         let hi = step.hi;
         let n = hi - lo;
         if n == 1 {
-            emit_block(cx, bd, ord[lo] as usize, disp_of);
+            emit_block(cx, bd, ec, ord[lo] as usize);
             if cx.failed() { return; }
             continue;
         }
@@ -286,7 +1087,7 @@ fn emit_dispatch_range(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], disp_of:
             leb.push_u32(&mut cx.out, (n - 1) as% u32);
             for j in 0..n {
                 cx.end_block();
-                emit_block(cx, bd, ord[lo + j] as usize, disp_of);
+                emit_block(cx, bd, ec, ord[lo + j] as usize);
                 if cx.failed() { return; }
             }
             continue;
@@ -303,7 +1104,7 @@ fn emit_dispatch_range(cx: &mut isel.Cx, bd: &blocks.Body, ord: &[u32], disp_of:
     }
 }
 
-fn emit_block(cx: &mut isel.Cx, bd: &blocks.Body, bi: usize, disp_of: &[u32]) {
+fn emit_block(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, bi: usize) {
     let (il, ih) = bd.insts(cx.m, bi);
     for i in il..ih {
         let op = cx.m.ins_op.as_slice()[i];
@@ -319,20 +1120,54 @@ fn emit_block(cx: &mut isel.Cx, bd: &blocks.Body, bi: usize, disp_of: &[u32]) {
         }
         if cx.failed() { return; }
     }
-    emit_term(cx, bd, bi, disp_of);
+    emit_term(cx, bd, ec, bi);
 }
 
-fn emit_jump(cx: &mut isel.Cx, bd: &blocks.Body, t: usize, disp_of: &[u32]) {
+fn label_of_pos(cx: &mut isel.Cx, ec: &EmitCtrl, tb: usize, tpos: usize) -> u32 {
+    if tpos <= ec.cur_pos {
+        if tb >= ec.loop_depth.len() || ec.loop_depth.as_slice()[tb] == NONE {
+            cx.fail("missing loop label for backward branch");
+            return 0;
+        }
+        return cx.ctrl_depth - ec.loop_depth.as_slice()[tb];
+    }
+    if tpos >= ec.fwd_depth.len() || ec.fwd_depth.as_slice()[tpos] == NONE {
+        cx.fail("missing block label for forward branch");
+        return 0;
+    }
+    return cx.ctrl_depth - ec.fwd_depth.as_slice()[tpos];
+}
+
+fn emit_jump(cx: &mut isel.Cx, bd: &blocks.Body, ec: &EmitCtrl, t: usize, allow_fallthrough: bool) {
     emit_edge(cx, bd, t);
     if cx.failed() { return; }
     let tb = cx.m.tgt_blk.as_slice()[t] as usize;
-    if tb >= disp_of.len() || disp_of[tb] == NONE {
+    if !ec.structured {
+        if tb >= ec.disp_of.len() || ec.disp_of.as_slice()[tb] == NONE {
+            cx.fail("branch to unreachable block");
+            return;
+        }
+        cx.i32_const(ec.disp_of.as_slice()[tb] as% i32);
+        cx.local_set(cx.pc_local);
+        cx.op_u32(isel.OP_BR, cx.ctrl_depth - cx.dispatch_depth);
+        return;
+    }
+    if tb >= ec.pos_of.len() || ec.pos_of.as_slice()[tb] == NONE {
         cx.fail("branch to unreachable block");
         return;
     }
-    cx.i32_const(disp_of[tb] as% i32);
-    cx.local_set(cx.pc_local);
-    cx.op_u32(isel.OP_BR, cx.ctrl_depth - cx.dispatch_depth);
+    let tpos = ec.pos_of.as_slice()[tb] as usize;
+    if tpos == ec.cur_pos + 1 {
+        if allow_fallthrough { return; }
+        if ec.sw_done_depth == NONE {
+            cx.fail("missing switch exit block for fallthrough arm");
+            return;
+        }
+        cx.op_u32(isel.OP_BR, cx.ctrl_depth - ec.sw_done_depth);
+        return;
+    }
+    let lbl = label_of_pos(cx, ec, tb, tpos);
+    if !cx.failed() { cx.op_u32(isel.OP_BR, lbl); }
 }
 
 // Parallel copy of branch arguments for target row `t` into the target block's parameters.
@@ -425,7 +1260,8 @@ fn emit_edge(cx: &mut isel.Cx, bd: &blocks.Body, t: usize) {
     }
 }
 
-fn emit_term(cx: &mut isel.Cx, bd: &blocks.Body, bi: usize, disp_of: &[u32]) {
+fn emit_term(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, bi: usize) {
+    cx.reset_scratch();
     let m = cx.m;
     let b = bd.blo + bi;
     let kind = m.blk_tkind.as_slice()[b];
@@ -476,35 +1312,101 @@ fn emit_term(cx: &mut isel.Cx, bd: &blocks.Body, bi: usize, disp_of: &[u32]) {
             cx.fail("br: expected 1 target");
             return;
         }
-        emit_jump(cx, bd, tl, disp_of);
+        emit_jump(cx, bd, ec, tl, true);
         return;
     }
     if kind == model.TM_CBR {
-        if th != tl + 2 || top == NONE {
-            cx.fail("cbr: expected condition and 2 targets");
-            return;
-        }
-        let (kc, _, klo) = cx.int_const(top as usize);
-        if kc {
-            emit_jump(cx, bd, if klo != 0 then tl else tl + 1, disp_of);
-            return;
-        }
-        cx.push_scalar(top as usize, cx.oty(top as usize));
-        cx.begin_block(isel.OP_IF);
-        emit_jump(cx, bd, tl, disp_of);
-        cx.emit_else();
-        emit_jump(cx, bd, tl + 1, disp_of);
-        cx.end_block();
+        emit_cbr(cx, bd, ec, tl, th, top);
         return;
     }
     if kind == model.TM_SWITCH {
-        emit_switch(cx, bd, tl, th, top, disp_of);
+        emit_switch(cx, bd, ec, tl, th, top);
         return;
     }
     cx.fail("unsupported terminator");
 }
 
-fn emit_switch(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, th: usize, top: u32, disp_of: &[u32]) {
+fn emit_cbr(cx: &mut isel.Cx, bd: &blocks.Body, ec: &EmitCtrl, tl: usize, th: usize, top: u32) {
+    if th != tl + 2 || top == NONE {
+        cx.fail("cbr: expected condition and 2 targets");
+        return;
+    }
+    let (kc, _, klo) = cx.int_const(top as usize);
+    if kc {
+        emit_jump(cx, bd, ec, if klo != 0 then tl else tl + 1, true);
+        return;
+    }
+    if !ec.structured {
+        cx.push_scalar(top as usize, cx.oty(top as usize));
+        cx.begin_block(isel.OP_IF);
+        emit_jump(cx, bd, ec, tl, false);
+        cx.emit_else();
+        emit_jump(cx, bd, ec, tl + 1, false);
+        cx.end_block();
+        return;
+    }
+
+    let t_blk = cx.m.tgt_blk.as_slice()[tl] as usize;
+    let e_blk = cx.m.tgt_blk.as_slice()[tl + 1] as usize;
+    let t_pos = ec.pos_of.as_slice()[t_blk] as usize;
+    let e_pos = ec.pos_of.as_slice()[e_blk] as usize;
+    let t_cop = edge_has_copies(cx, bd, tl);
+    let e_cop = edge_has_copies(cx, bd, tl + 1);
+    let fall = ec.cur_pos + 1;
+
+    if t_pos == e_pos && !t_cop && !e_cop {
+        emit_jump(cx, bd, ec, tl, true);
+        return;
+    }
+    if e_pos == fall && !e_cop && t_pos != fall {
+        cx.push_scalar(top as usize, cx.oty(top as usize));
+        if !t_cop {
+            let lbl = label_of_pos(cx, ec, t_blk, t_pos);
+            if !cx.failed() { cx.op_u32(isel.OP_BR_IF, lbl); }
+            return;
+        }
+        cx.begin_block(isel.OP_IF);
+        emit_jump(cx, bd, ec, tl, true);
+        cx.end_block();
+        return;
+    }
+    if t_pos == fall && !t_cop && e_pos != fall {
+        cx.push_scalar(top as usize, cx.oty(top as usize));
+        cx.op(isel.OP_I32_EQZ);
+        if !e_cop {
+            let lbl = label_of_pos(cx, ec, e_blk, e_pos);
+            if !cx.failed() { cx.op_u32(isel.OP_BR_IF, lbl); }
+            return;
+        }
+        cx.begin_block(isel.OP_IF);
+        emit_jump(cx, bd, ec, tl + 1, true);
+        cx.end_block();
+        return;
+    }
+    if t_pos == fall && !e_cop && e_pos != fall {
+        cx.push_scalar(top as usize, cx.oty(top as usize));
+        cx.op(isel.OP_I32_EQZ);
+        let lbl = label_of_pos(cx, ec, e_blk, e_pos);
+        if !cx.failed() { cx.op_u32(isel.OP_BR_IF, lbl); }
+        emit_edge(cx, bd, tl);
+        return;
+    }
+    if e_pos == fall && !t_cop && t_pos != fall {
+        cx.push_scalar(top as usize, cx.oty(top as usize));
+        let lbl = label_of_pos(cx, ec, t_blk, t_pos);
+        if !cx.failed() { cx.op_u32(isel.OP_BR_IF, lbl); }
+        emit_edge(cx, bd, tl + 1);
+        return;
+    }
+    cx.push_scalar(top as usize, cx.oty(top as usize));
+    cx.begin_block(isel.OP_IF);
+    emit_jump(cx, bd, ec, tl, true);
+    cx.emit_else();
+    emit_jump(cx, bd, ec, tl + 1, true);
+    cx.end_block();
+}
+
+fn emit_switch(cx: &mut isel.Cx, bd: &blocks.Body, ec: &mut EmitCtrl, tl: usize, th: usize, top: u32) {
     let m = cx.m;
     if th <= tl || top == NONE {
         cx.fail("switch: expected scrutinee and default");
@@ -512,18 +1414,12 @@ fn emit_switch(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, th: usize, top: u3
     }
     let ncase = th - tl - 1;
     let def_t = th - 1;
-    let (sc, shi, slo) = cx.int_const(top as usize);
+    let (sc, matched) = find_switch_const_target(cx, tl, def_t, top);
     if sc {
-        for t in tl..def_t {
-            let w = m.tgt_case.as_slice()[t] as usize;
-            if m.wide.hi.as_slice()[w] == shi && m.wide.lo.as_slice()[w] == slo {
-                emit_jump(cx, bd, t, disp_of);
-                return;
-            }
-        }
-        emit_jump(cx, bd, def_t, disp_of);
+        emit_jump(cx, bd, ec, matched, true);
         return;
     }
+
     let st = cx.oty(top as usize);
     let r = abi.repr_of(m, cx.l, st);
     let is64 = r.kind == abi.RK_I64;
@@ -532,6 +1428,32 @@ fn emit_switch(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, th: usize, top: u3
     let scrut = if is64 then cx.scratch_i64() else cx.scratch_i32();
     cx.push_scalar(top as usize, st);
     cx.local_set(scrut);
+
+    let mut need_done = false;
+    if ec.structured {
+        for t in tl..def_t {
+            let tb = m.tgt_blk.as_slice()[t] as usize;
+            if ec.pos_of.as_slice()[tb] as usize == ec.cur_pos + 1 {
+                need_done = true;
+                break;
+            }
+        }
+    }
+    let prev_done = ec.sw_done_depth;
+    if need_done {
+        cx.begin_block(isel.OP_BLOCK);
+        ec.sw_done_depth = cx.ctrl_depth;
+    }
+
+    if ncase >= 2 && ncase <= 32 && cx.ctrl_depth + (ncase as% u32) + 4 <= MAX_STRUCT_DEPTH {
+        if try_emit_switch_br_table(cx, bd, ec, tl, def_t, ncase, scrut, is64, signed) {
+            if need_done {
+                cx.end_block();
+                ec.sw_done_depth = prev_done;
+            }
+            return;
+        }
+    }
 
     if ncase <= 16 {
         for t in tl..def_t {
@@ -546,10 +1468,14 @@ fn emit_switch(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, th: usize, top: u3
                 cx.op(isel.OP_I32_EQ);
             }
             cx.begin_block(isel.OP_IF);
-            emit_jump(cx, bd, t, disp_of);
+            emit_jump(cx, bd, ec, t, false);
             cx.end_block();
         }
-        emit_jump(cx, bd, def_t, disp_of);
+        emit_jump(cx, bd, ec, def_t, true);
+        if need_done {
+            cx.end_block();
+            ec.sw_done_depth = prev_done;
+        }
         return;
     }
 
@@ -570,10 +1496,101 @@ fn emit_switch(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, th: usize, top: u3
             j = j - 1;
         }
     }
-    emit_switch_tree(cx, bd, tl, def_t, scrut, is64, signed, vals.as_slice(), order.as_slice(), 0, ncase, disp_of);
+    emit_switch_tree(cx, bd, ec, tl, def_t, scrut, is64, signed, vals.as_slice(), order.as_slice(), 0, ncase);
+    if need_done {
+        cx.end_block();
+        ec.sw_done_depth = prev_done;
+    }
 }
 
-fn emit_switch_tree(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, def_t: usize, scrut: u32, is64: bool, signed: bool, vals: &[u64], order: &[u32], lo0: usize, hi0: usize, disp_of: &[u32]) {
+fn try_emit_switch_br_table(cx: &mut isel.Cx, bd: &blocks.Body, ec: &EmitCtrl, tl: usize, def_t: usize, ncase: usize, scrut: u32, is64: bool, signed: bool) -> bool {
+    let m = cx.m;
+    let w0 = m.tgt_case.as_slice()[tl] as usize;
+    let v0 = m.wide.lo.as_slice()[w0];
+    let mut min64: u64 = v0;
+    let mut max64: u64 = v0;
+    let mut min32: u32 = v0 as% u32;
+    let mut max32: u32 = v0 as% u32;
+
+    for k in 1..ncase {
+        let wk = m.tgt_case.as_slice()[tl + k] as usize;
+        let vk = m.wide.lo.as_slice()[wk];
+        if is64 {
+            if signed {
+                if (vk as% i64) < (min64 as% i64) { min64 = vk; }
+                if (vk as% i64) > (max64 as% i64) { max64 = vk; }
+            } else {
+                if vk < min64 { min64 = vk; }
+                if vk > max64 { max64 = vk; }
+            }
+        } else {
+            let u = vk as% u32;
+            if signed {
+                if (u as% i32) < (min32 as% i32) { min32 = u; }
+                if (u as% i32) > (max32 as% i32) { max32 = u; }
+            } else {
+                if u < min32 { min32 = u; }
+                if u > max32 { max32 = u; }
+            }
+        }
+    }
+
+    let span_m1: u64 = if is64 then (max64 -% min64) else ((max32 -% min32) as u64);
+    if span_m1 == 0 || span_m1 >= 64 { return false; }
+    let span = (span_m1 as usize) + 1;
+    if span > ncase * 2 { return false; }
+
+    let mut tbl = col.filled(span, ncase as% u32);
+    let mut k = ncase;
+    while k > 0 {
+        k = k - 1;
+        let wk = m.tgt_case.as_slice()[tl + k] as usize;
+        let vk = m.wide.lo.as_slice()[wk];
+        let idx = if is64 then ((vk -% min64) as usize) else (((vk as% u32) -% min32) as usize);
+        tbl.as_mut_slice()[idx] = k as% u32;
+    }
+
+    for _ in 0..ncase + 1 {
+        cx.begin_block(isel.OP_BLOCK);
+    }
+    if is64 {
+        let delta64 = cx.scratch_i64();
+        cx.local_get(scrut);
+        if min64 != 0 {
+            cx.i64_const(min64 as% i64);
+            cx.op(isel.OP_I64_SUB);
+        }
+        cx.local_tee(delta64);
+        cx.i64_const(span as% i64);
+        cx.op(isel.OP_I64_GE_U);
+        cx.op_u32(isel.OP_BR_IF, ncase as% u32);
+        cx.local_get(delta64);
+        cx.op(isel.OP_I32_WRAP_I64);
+    } else {
+        cx.local_get(scrut);
+        if min32 != 0 {
+            cx.i32_const(min32 as% i32);
+            cx.op(isel.OP_I32_SUB);
+        }
+    }
+    cx.op(isel.OP_BR_TABLE);
+    leb.push_u32(&mut cx.out, span as% u32);
+    for i in 0..span {
+        leb.push_u32(&mut cx.out, tbl.as_slice()[i]);
+    }
+    leb.push_u32(&mut cx.out, ncase as% u32);
+
+    for j in 0..ncase {
+        cx.end_block();
+        emit_jump(cx, bd, ec, tl + j, false);
+        if cx.failed() { return true; }
+    }
+    cx.end_block();
+    emit_jump(cx, bd, ec, def_t, true);
+    return true;
+}
+
+fn emit_switch_tree(cx: &mut isel.Cx, bd: &blocks.Body, ec: &EmitCtrl, tl: usize, def_t: usize, scrut: u32, is64: bool, signed: bool, vals: &[u64], order: &[u32], lo0: usize, hi0: usize) {
     let mut stack = vec.Vec::<RangeStep>.new();
     stack.push(RangeStep.{ kind: 0, lo: lo0, hi: hi0 });
     while stack.len() > 0 {
@@ -601,10 +1618,10 @@ fn emit_switch_tree(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, def_t: usize,
                     cx.op(isel.OP_I32_EQ);
                 }
                 cx.begin_block(isel.OP_IF);
-                emit_jump(cx, bd, tl + c, disp_of);
+                emit_jump(cx, bd, ec, tl + c, false);
                 cx.end_block();
             }
-            emit_jump(cx, bd, def_t, disp_of);
+            emit_jump(cx, bd, ec, def_t, true);
             continue;
         }
         let mid = lo + (hi - lo) / 2;
@@ -619,7 +1636,7 @@ fn emit_switch_tree(cx: &mut isel.Cx, bd: &blocks.Body, tl: usize, def_t: usize,
             cx.op(isel.OP_I32_EQ);
         }
         cx.begin_block(isel.OP_IF);
-        emit_jump(cx, bd, tl + c, disp_of);
+        emit_jump(cx, bd, ec, tl + c, false);
         cx.end_block();
         cx.local_get(scrut);
         if is64 {

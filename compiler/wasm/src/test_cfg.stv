@@ -1,0 +1,504 @@
+// Unit tests for structured WebAssembly CFG lowering (Stackifier), dominator/reducibility
+// checks, loop-contiguous RPO ordering, forward block expansion, direct branch/fallthrough
+// emission, parallel block-parameter swaps, dense/sparse switches, and fallback paths.
+import abi;
+import isel;
+import leb;
+import module;
+import ir.bytes;
+import ir.load;
+import ir.read;
+import std.debug;
+import std.vec;
+
+fn read_leb(buf: &[u8], pos: &mut usize, signed: bool) -> u64 {
+    let mut res: u64 = 0;
+    let mut shift: u64 = 0;
+    loop {
+        let b = buf[*pos];
+        *pos = *pos + 1;
+        if !signed {
+            res = res | (((b & 0x7f) as u64) << shift);
+        }
+        if (b & 0x80) == 0 { return res; }
+        shift = shift + 7;
+    }
+}
+
+struct CodeStats {
+    n_locals: u32,
+    n_blocks: u32,
+    n_loops: u32,
+    n_ifs: u32,
+    n_brs: u32,
+    n_br_ifs: u32,
+    n_br_tables: u32,
+    n_local_sets: u32,
+}
+
+fn find_code_section(wasm: &[u8]) -> (usize, usize) {
+    let mut pos: usize = 8;
+    while pos < wasm.len() {
+        let id = wasm[pos];
+        pos = pos + 1;
+        let sz = read_leb(wasm, &mut pos, false) as usize;
+        if id == leb.SEC_CODE { return (pos, pos + sz); }
+        pos = pos + sz;
+    }
+    debug.assert(false, "code section exists");
+    return (0, 0);
+}
+
+// Parses body `fn_idx` from the Code section and counts decoded WASM control/local instructions.
+fn scan_code_fn(wasm: &[u8], fn_idx: usize) -> CodeStats {
+    let (code_start, code_end) = find_code_section(wasm);
+    let mut p = code_start;
+    let fn_cnt = read_leb(wasm, &mut p, false) as usize;
+    debug.assert(fn_idx < fn_cnt && p <= code_end, "fn_idx within code section");
+    for _ in 0..fn_idx {
+        let bsz = read_leb(wasm, &mut p, false) as usize;
+        p = p + bsz;
+    }
+    let bsz = read_leb(wasm, &mut p, false) as usize;
+    let bend = p + bsz;
+    let decl_cnt = read_leb(wasm, &mut p, false) as usize;
+    let mut n_locals: u32 = 0;
+    for _ in 0..decl_cnt {
+        let cnt = read_leb(wasm, &mut p, false) as% u32;
+        n_locals = n_locals + cnt;
+        p = p + 1;
+    }
+
+    let mut st = CodeStats.{
+        n_locals: n_locals,
+        n_blocks: 0,
+        n_loops: 0,
+        n_ifs: 0,
+        n_brs: 0,
+        n_br_ifs: 0,
+        n_br_tables: 0,
+        n_local_sets: 0,
+    };
+
+    while p < bend {
+        let op = wasm[p];
+        p = p + 1;
+        if op == isel.OP_BLOCK {
+            st.n_blocks = st.n_blocks + 1;
+            let bt = wasm[p];
+            p = p + 1;
+            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { let _ = read_leb(wasm, &mut p, true); }
+        } else if op == isel.OP_LOOP {
+            st.n_loops = st.n_loops + 1;
+            let bt = wasm[p];
+            p = p + 1;
+            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { let _ = read_leb(wasm, &mut p, true); }
+        } else if op == isel.OP_IF {
+            st.n_ifs = st.n_ifs + 1;
+            let bt = wasm[p];
+            p = p + 1;
+            if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { let _ = read_leb(wasm, &mut p, true); }
+        } else if op == isel.OP_BR {
+            st.n_brs = st.n_brs + 1;
+            let _ = read_leb(wasm, &mut p, false);
+        } else if op == isel.OP_BR_IF {
+            st.n_br_ifs = st.n_br_ifs + 1;
+            let _ = read_leb(wasm, &mut p, false);
+        } else if op == isel.OP_BR_TABLE {
+            st.n_br_tables = st.n_br_tables + 1;
+            let n = read_leb(wasm, &mut p, false) as usize;
+            for _ in 0..n + 1 {
+                let _ = read_leb(wasm, &mut p, false);
+            }
+        } else if op == isel.OP_LOCAL_SET {
+            st.n_local_sets = st.n_local_sets + 1;
+            let _ = read_leb(wasm, &mut p, false);
+        } else if op == isel.OP_CALL || op == isel.OP_LOCAL_GET || op == isel.OP_LOCAL_TEE || op == isel.OP_GLOBAL_GET || op == isel.OP_GLOBAL_SET || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW {
+            let _ = read_leb(wasm, &mut p, false);
+        } else if op == isel.OP_CALL_INDIRECT {
+            let _ = read_leb(wasm, &mut p, false);
+            let _ = read_leb(wasm, &mut p, false);
+        } else if op >= isel.OP_I32_LOAD && op <= isel.OP_I32_STORE16 {
+            let _ = read_leb(wasm, &mut p, false);
+            let _ = read_leb(wasm, &mut p, false);
+        } else if op == isel.OP_I32_CONST || op == isel.OP_I64_CONST {
+            let _ = read_leb(wasm, &mut p, true);
+        } else if op == isel.OP_F32_CONST {
+            p = p + 4;
+        } else if op == isel.OP_F64_CONST {
+            p = p + 8;
+        } else if op == isel.OP_PREFIX_FC {
+            let sub = read_leb(wasm, &mut p, false);
+            if sub == 10 || sub == 11 { p = p + 2; }
+        } else if op == isel.OP_PREFIX_FD {
+            let sub = read_leb(wasm, &mut p, false);
+            if sub <= 0x0b {
+                let _ = read_leb(wasm, &mut p, false);
+                let _ = read_leb(wasm, &mut p, false);
+            } else if sub == 0x0c || sub == 0x0d {
+                p = p + 16;
+            } else if sub >= 0x15 && sub <= 0x22 {
+                p = p + 1;
+            }
+        }
+    }
+    debug.assert(p == bend, "exact decoded body end");
+    return st;
+}
+
+fn emit_ir_text(src: &[u8], verify_ir: bool) -> vec.Vec<u8> {
+    let mut ld = if verify_ir then load.load(src) else read.read(src);
+    debug.assert(ld.ok(), "test IR loads");
+    ld.m.target = 7;
+    let mut out = vec.Vec::<u8>.new();
+    match module.emit(&ld.m, &mut out) {
+        Result.Ok(()) => {}
+        Result.Err(_) => { debug.assert(false, "wasm module emit succeeds"); }
+    }
+    return out;
+}
+
+fn emit_ir_lines(lines: &[&str], verify_ir: bool) -> vec.Vec<u8> {
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\n");
+    for i in 0..lines.len() {
+        bytes.push_str(&mut o, lines[i]);
+        o.push(10);
+    }
+    return emit_ir_text(o.as_slice(), verify_ir);
+}
+
+test fn reducible_loop_omits_pc_and_uses_br_if() {
+    // 4-block while-loop where `cbr` arms carry zero edge copies: lowers with 1 `loop`,
+    // `i32.eqz; br_if` fallthrough, 0 `$pc` local, 0 `br_table`, and 0 `if`.
+    let wasm = emit_ir_lines(&[
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 app.count(t0) -> t0 symbol \"count\" {",
+        "b0(%0: t0):",
+        "  br b1(%0)",
+        "b1(%1: t0):",
+        "  %2 = lt t1 %1 10",
+        "  cbr %2 b2() b3()",
+        "b2():",
+        "  %3 = add.wrap t0 %1 1",
+        "  br b1(%3)",
+        "b3():",
+        "  ret %1",
+        "}",
+    ], true);
+    let st = scan_code_fn(wasm.as_slice(), 0);
+    debug.assert(st.n_loops == 1, "single native loop");
+    debug.assert(st.n_br_tables == 0, "no br_table dispatcher");
+    debug.assert(st.n_br_ifs == 1, "cbr lowers directly to br_if");
+    debug.assert(st.n_ifs == 0, "zero-copy cbr needs no if");
+    // Locals: only %1, %2, %3 (3 locals, no $pc local).
+    debug.assert(st.n_locals == 3, "pc local omitted on structured path");
+}
+
+test fn irreducible_two_entry_loop_falls_back_cleanly() {
+    // 2-entry cycle b1 <-> b2 both entered directly from b0: neither dominates the other.
+    let wasm = emit_ir_lines(&[
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 app.irred(t0, t0) -> t0 symbol \"irred\" {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = eq t1 %0 0",
+        "  cbr %2 b1(%1) b2(%1)",
+        "b1(%3: t0):",
+        "  %4 = lt t1 %3 10",
+        "  cbr %4 b2(%3) b3(%3)",
+        "b2(%5: t0):",
+        "  %6 = add.wrap t0 %5 1",
+        "  %7 = lt t1 %6 10",
+        "  cbr %7 b1(%6) b3(%6)",
+        "b3(%8: t0):",
+        "  ret %8",
+        "}",
+    ], true);
+    let st = scan_code_fn(wasm.as_slice(), 0);
+    debug.assert(st.n_loops == 1, "fallback emits dispatcher loop");
+    debug.assert(st.n_br_tables == 1, "irreducible cfg falls back to br_table dispatcher");
+}
+
+test fn nested_loops_and_non_trivial_loop_contiguity() {
+    // Outer loop `b1..b5` with inner loop `b2, b3` where `b2` exits to `b6` outside `b1`:
+    // plain RPO interleaves `b6` before `b5`, whereas loop-contiguous RPO keeps `b1` contiguous.
+    let wasm = emit_ir_lines(&[
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 app.nested(t0) -> t0 symbol \"nested\" {",
+        "b0(%0: t0):",
+        "  br b1(%0, 0)",
+        "b1(%1: t0, %2: t0):",
+        "  %3 = lt t1 %1 10",
+        "  cbr %3 b2(%1, %2) b6(%2)",
+        "b2(%4: t0, %5: t0):",
+        "  %6 = lt t1 %4 20",
+        "  cbr %6 b3() b6(%5)",
+        "b3():",
+        "  %7 = add.wrap t0 %4 1",
+        "  %8 = add.wrap t0 %5 2",
+        "  %9 = lt t1 %7 15",
+        "  cbr %9 b2(%7, %8) b5()",
+        "b5():",
+        "  %10 = add.wrap t0 %1 1",
+        "  %11 = add.wrap t0 %2 3",
+        "  br b1(%10, %11)",
+        "b6(%12: t0):",
+        "  ret %12",
+        "}",
+    ], true);
+    let st = scan_code_fn(wasm.as_slice(), 0);
+    debug.assert(st.n_loops == 2, "two nested loops");
+    debug.assert(st.n_br_tables == 0, "nested loops emit zero br_table dispatcher");
+}
+
+test fn forward_block_crossing_expansion_and_entry_backedge() {
+    // Crossing forward skips b0 -> b3 and b1 -> b4 require block(b4) to expand to b0.
+    let wasm1 = emit_ir_lines(&[
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 app.cross(t0, t0) -> t0 symbol \"cross\" {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = eq t1 %0 0",
+        "  cbr %2 b1() b3(10)",
+        "b1():",
+        "  %3 = eq t1 %1 0",
+        "  cbr %3 b2() b4(20)",
+        "b2():",
+        "  %4 = eq t1 %0 1",
+        "  cbr %4 b3(30) b4(40)",
+        "b3(%5: t0):",
+        "  ret %5",
+        "b4(%6: t0):",
+        "  ret %6",
+        "}",
+    ], true);
+    let st1 = scan_code_fn(wasm1.as_slice(), 0);
+    debug.assert(st1.n_loops == 0 && st1.n_br_tables == 0, "crossing forward dag emits no loop or br_table");
+
+    // Back-edge directly into entry block b0 (unverified IR shape).
+    let wasm2 = emit_ir_lines(&[
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 app.entry_loop(t0) -> t0 symbol \"entry_loop\" {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 10",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  %2 = add.wrap t0 %0 1",
+        "  br b0(%2)",
+        "b2():",
+        "  ret %0",
+        "}",
+    ], false);
+    let st2 = scan_code_fn(wasm2.as_slice(), 0);
+    debug.assert(st2.n_loops == 1 && st2.n_br_tables == 0, "entry back-edge lowers to native loop");
+}
+
+test fn swapped_scalar_fat_and_mem_loop_params() {
+    // Swaps scalar u32, fat &str, and RK_MEM struct params across back-edges and critical edges.
+    let wasm = emit_ir_lines(&[
+        "decl d0 struct app.Pair",
+        "type t0 int u 32",
+        "type t1 bool",
+        "type t2 int u 64",
+        "type t3 adt d0",
+        "type t4 str",
+        "type t5 ref t4",
+        "type t6 int u size",
+        "shape t3 struct t0 t2",
+        "str s0 \"alpha\"",
+        "str s1 \"beta\"",
+        "fn @0 app.swap_all(t0, t3, t3) -> t0 {",
+        "b0(%0: t0, %1: t3, %2: t3):",
+        "  br b1(%0, 1, %1, %2, s0, s1)",
+        "b1(%3: t0, %4: t0, %5: t3, %6: t3, %7: t5, %8: t5):",
+        "  %9 = lt t1 %3 5",
+        "  cbr %9 b2() b3(%6, %5, %8, %7)",
+        "b2():",
+        "  %10 = add.wrap t0 %3 1",
+        "  %11 = add.wrap t0 %4 2",
+        "  br b1(%10, %11, %6, %5, %8, %7)",
+        "b3(%12: t3, %13: t3, %14: t5, %15: t5):",
+        "  %16 = get t0 %12 0",
+        "  %17 = slice.len t6 %14",
+        "  %18 = cast.wrap t0 %17",
+        "  %19 = add.wrap t0 %16 %18",
+        "  %20 = add.wrap t0 %19 %4",
+        "  ret %20",
+        "}",
+        "fn @1 app.run_swap(t0) -> t0 symbol \"run_swap\" {",
+        "b0(%0: t0):",
+        "  %1 = make t3 10 100",
+        "  %2 = make t3 20 200",
+        "  %3 = call t0 @0 %0 %1 %2",
+        "  ret %3",
+        "}",
+    ], true);
+    let st = scan_code_fn(wasm.as_slice(), 0);
+    debug.assert(st.n_loops == 1 && st.n_br_tables == 0, "swapped scalar/fat/mem loop uses native loop");
+}
+
+test fn dense_and_sparse_switches_with_block_args() {
+    // Sparse switch (0, 100, 1000) avoids br_table; dense switch uses br_table directly;
+    // large >16 sparse switch uses binary search without br_table.
+    let ws = emit_ir_lines(&[
+        "type t0 int u 32",
+        "fn @0 app.sw_sparse(t0) -> t0 symbol \"sw_sparse\" {",
+        "b0(%0: t0):",
+        "  switch %0 0:b1(10) 100:b2(20) 1000:b1(30) _:b2(40)",
+        "b1(%1: t0):",
+        "  %2 = add.wrap t0 %1 1",
+        "  ret %2",
+        "b2(%3: t0):",
+        "  %4 = add.wrap t0 %3 2",
+        "  ret %4",
+        "}",
+    ], true);
+    let sts = scan_code_fn(ws.as_slice(), 0);
+    debug.assert(sts.n_loops == 0 && sts.n_br_tables == 0, "sparse switch emits zero loop or br_table");
+
+    let wl = emit_ir_lines(&[
+        "type t0 int u 32",
+        "fn @0 app.sw_big_sparse(t0) -> t0 symbol \"sw_big_sparse\" {",
+        "b0(%0: t0):",
+        "  switch %0 0:b1(1) 100:b2(2) 200:b1(3) 300:b2(4) 400:b1(5) 500:b2(6) 600:b1(7) 700:b2(8) 800:b1(9) 900:b2(10) 1000:b1(11) 1100:b2(12) 1200:b1(13) 1300:b2(14) 1400:b1(15) 1500:b2(16) 1600:b1(17) 1700:b2(18) _:b1(99)",
+        "b1(%1: t0):",
+        "  ret %1",
+        "b2(%2: t0):",
+        "  %3 = add.wrap t0 %2 10",
+        "  ret %3",
+        "}",
+    ], true);
+    let stl = scan_code_fn(wl.as_slice(), 0);
+    debug.assert(stl.n_loops == 0 && stl.n_br_tables == 0 && stl.n_ifs > 0, "large sparse switch uses binary search tree");
+
+    let wd = emit_ir_lines(&[
+        "type t0 int s 32",
+        "type t1 int u 64",
+        "fn @0 app.sw_dense(t0) -> t0 symbol \"sw_dense\" {",
+        "b0(%0: t0):",
+        "  switch %0 -1:b1(11) 0:b2(22) 1:b1(33) 2:b2(44) _:b1(55)",
+        "b1(%1: t0):",
+        "  ret %1",
+        "b2(%2: t0):",
+        "  %3 = add.wrap t0 %2 5",
+        "  ret %3",
+        "}",
+        "fn @1 app.sw_dense64(t1) -> t1 symbol \"sw_dense64\" {",
+        "b0(%0: t1):",
+        "  switch %0 10:b1(100) 11:b2(200) 12:b1(300) _:b2(400)",
+        "b1(%1: t1):",
+        "  ret %1",
+        "b2(%2: t1):",
+        "  ret %2",
+        "}",
+    ], true);
+    let std0 = scan_code_fn(wd.as_slice(), 0);
+    let std1 = scan_code_fn(wd.as_slice(), 1);
+    debug.assert(std0.n_loops == 0 && std0.n_br_tables == 1, "dense i32 switch uses br_table without loop");
+    debug.assert(std1.n_loops == 0 && std1.n_br_tables == 1, "dense i64 switch uses br_table without loop");
+}
+
+test fn deep_nesting_cap_falls_back_to_dispatcher() {
+    // 130 nested natural loops exceed MAX_STRUCT_DEPTH (128) and fall back cleanly.
+    let mut o = vec.Vec::<u8>.new();
+    bytes.push_str(&mut o, "stave.ir 4 \"x86_64-linux-v2\" release checked\n");
+    bytes.push_str(&mut o, "type t0 int u 32\n");
+    bytes.push_str(&mut o, "type t1 bool\n");
+    bytes.push_str(&mut o, "fn @0 app.deep(t0) -> t0 symbol \"deep\" {\n");
+    let depth: usize = 130;
+    bytes.push_str(&mut o, "b0(%0: t0):\n");
+    bytes.push_str(&mut o, "  br b1(%0)\n");
+    // Blocks 1..=depth: loop headers; block depth+1: inner body; blocks depth+2..=2*depth+1: latches;
+    // block 2*depth+2: return block.
+    let inner_body = depth + 1;
+    let latch_base = depth + 2;
+    let ret_blk = 2 * depth + 2;
+    for i in 0..depth {
+        let hb = i + 1;
+        let vp = 1 + 2 * i;
+        let vc = vp + 1;
+        let next_b = if i + 1 < depth then hb + 1 else inner_body;
+        let exit_b = if i == 0 then ret_blk else latch_base + (i - 1);
+        bytes.push_str(&mut o, f"b{hb}(%{vp}: t0):\n");
+        bytes.push_str(&mut o, f"  %{vc} = lt t1 %{vp} 10\n");
+        bytes.push_str(&mut o, f"  cbr %{vc} b{next_b}(%{vp}) b{exit_b}()\n");
+    }
+    let v_in = 1 + 2 * depth;
+    let v_in_next = v_in + 1;
+    let last_latch = latch_base + (depth - 1);
+    bytes.push_str(&mut o, f"b{inner_body}(%{v_in}: t0):\n");
+    bytes.push_str(&mut o, f"  %{v_in_next} = add.wrap t0 %{v_in} 1\n");
+    bytes.push_str(&mut o, f"  br b{last_latch}()\n");
+    for i in 0..depth {
+        let lb = latch_base + i;
+        let hb = i + 1;
+        let vn = 1 + 2 * depth + 2 + i;
+        let v_hdr = 1 + 2 * i;
+        bytes.push_str(&mut o, f"b{lb}():\n");
+        bytes.push_str(&mut o, f"  %{vn} = add.wrap t0 %{v_hdr} 1\n");
+        bytes.push_str(&mut o, f"  br b{hb}(%{vn})\n");
+    }
+    bytes.push_str(&mut o, f"b{ret_blk}():\n");
+    bytes.push_str(&mut o, "  ret %1\n");
+    bytes.push_str(&mut o, "}\n");
+    let wasm = emit_ir_text(o.as_slice(), true);
+    let st = scan_code_fn(wasm.as_slice(), 0);
+    debug.assert(st.n_loops == 1 && st.n_br_tables >= 1, "deep nesting falls back to pc dispatcher");
+}
+
+test fn switch_fallthrough_arm_and_asymmetric_cbr() {
+    let wasm = emit_ir_lines(&[
+        "type t0 int u 32",
+        "type t1 bool",
+        "fn @0 app.sw_fall_dense(t0) -> t0 symbol \"sw_fall_dense\" {",
+        "b0(%0: t0):",
+        "  switch %0 0:b1(10) 1:b2(20) _:b2(30)",
+        "b1(%1: t0):",
+        "  ret %1",
+        "b2(%2: t0):",
+        "  %3 = add.wrap t0 %2 1",
+        "  ret %3",
+        "}",
+        "fn @1 app.sw_fall_sparse(t0) -> t0 symbol \"sw_fall_sparse\" {",
+        "b0(%0: t0):",
+        "  switch %0 0:b1(10) 100:b2(20) _:b2(30)",
+        "b1(%1: t0):",
+        "  ret %1",
+        "b2(%2: t0):",
+        "  %3 = add.wrap t0 %2 1",
+        "  ret %3",
+        "}",
+        "fn @2 app.asym_cbr(t0, t0) -> t0 symbol \"asym_cbr\" {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = lt t1 %0 %1",
+        "  cbr %2 b1(%1) b2()",
+        "b1(%3: t0):",
+        "  %4 = add.wrap t0 %3 7",
+        "  ret %4",
+        "b2():",
+        "  ret %0",
+        "}",
+        "fn @3 app.asym_cbr_copy_fall(t0, t0) -> t0 symbol \"asym_cbr_copy_fall\" {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = lt t1 %0 %1",
+        "  cbr %2 b1() b2(%1)",
+        "b1():",
+        "  ret %0",
+        "b2(%3: t0):",
+        "  %4 = add.wrap t0 %3 7",
+        "  ret %4",
+        "}",
+    ], true);
+    let st0 = scan_code_fn(wasm.as_slice(), 0);
+    let st1 = scan_code_fn(wasm.as_slice(), 1);
+    let st2 = scan_code_fn(wasm.as_slice(), 2);
+    let st3 = scan_code_fn(wasm.as_slice(), 3);
+    debug.assert(st0.n_loops == 0 && st0.n_br_tables == 1, "dense fallthrough switch emits br_table without loop");
+    debug.assert(st1.n_loops == 0 && st1.n_br_tables == 0, "sparse fallthrough switch emits zero br_table");
+    debug.assert(st2.n_loops == 0 && st2.n_br_tables == 0 && st2.n_locals == 3, "asym_cbr omits pc local");
+    debug.assert(st3.n_loops == 0 && st3.n_br_tables == 0 && st3.n_br_ifs == 1 && st3.n_ifs == 0 && st3.n_locals == 3, "copy-on-fallthrough cbr lowers to single br_if");
+}
