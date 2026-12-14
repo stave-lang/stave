@@ -16,7 +16,6 @@ import rle;
 import scan;
 import search;
 import seg_reduce;
-import select;
 import sort;
 import std.debug;
 import std.idx;
@@ -158,12 +157,12 @@ fn retire_wave(wave: &[u32], lo: &[u32], to: &[u32], rev_lo: &[u32], rev_from: &
 }
 
 // Multi-source frontier BFS confined to active nodes of the same color as each pivot.
-fn color_bfs(active_nodes: &[u32], pivots: &[u32], adj_lo: &[u32], adj_to: &[u32], active: &[bool], color: &[u32], reach: &mut [bool]) {
+fn color_bfs(active_nodes: &[u32], pivots: &[u32], adj_lo: &[u32], adj_to: &[u32], active: &[bool], color: &[u32], reach: &mut [bool], front: &mut vec.Vec<u32>, next: &mut vec.Vec<u32>) {
     for k in 0..active_nodes.len() {
         reach[active_nodes[k] as usize] = false;
     }
-    let mut front = vec.Vec::<u32>.new();
-    let mut next = vec.Vec::<u32>.new();
+    front.clear();
+    next.clear();
     for c in 0..pivots.len() {
         let p = pivots[c];
         if p != NONE {
@@ -189,7 +188,7 @@ fn color_bfs(active_nodes: &[u32], pivots: &[u32], adj_lo: &[u32], adj_to: &[u32
                 }
             }
         }
-        mem.swap(&mut front, &mut next);
+        mem.swap(front, next);
     }
 }
 
@@ -257,76 +256,73 @@ pub fn condense(n: usize, lo: &[u32], to: &[u32]) -> SccDag {
     let mut active_nodes = col.iota(n);
     let mut fwd = col.filled(n, false);
     let mut bwd = col.filled(n, false);
-    let mut trim_flags = vec.Vec::<bool>.new();
-    let mut keep_flags = vec.Vec::<bool>.new();
-    let mut scc_flags = vec.Vec::<bool>.new();
+    let mut wave_buf = vec.Vec::<u32>.new();
+    let mut next_active = vec.Vec::<u32>.new();
+    let mut active_colors = vec.Vec::<u32>.new();
+    let mut bfs_front = vec.Vec::<u32>.new();
+    let mut bfs_next = vec.Vec::<u32>.new();
     let mut ckeys = vec.Vec::<u64>.new();
 
     while active_nodes.len() > 0 {
         loop {
-            trim_flags.clear();
-            keep_flags.clear();
-            let mut has_trim = false;
+            wave_buf.clear();
+            next_active.clear();
             {
                 let an = active_nodes.as_slice();
                 let ind = in_deg.as_slice();
                 let outd = out_deg.as_slice();
-                for k in 0..an.len() {
-                    let v = an[k] as usize;
-                    let t = ind[v] == 0 || outd[v] == 0;
-                    trim_flags.push(t);
-                    keep_flags.push(!t);
-                    if t { has_trim = true; }
-                }
-            }
-            if !has_trim { break; }
-            let trim_wave = select.select(active_nodes.as_slice(), trim_flags.as_slice());
-            {
-                let tw = trim_wave.as_slice();
                 let rc = raw_comp.as_mut_slice();
-                for k in 0..tw.len() {
-                    let v = tw[k];
-                    rc[v as usize] = v;
+                for k in 0..an.len() {
+                    let v = an[k];
+                    let vu = v as usize;
+                    if ind[vu] == 0 || outd[vu] == 0 {
+                        wave_buf.push(v);
+                        rc[vu] = v;
+                    } else {
+                        next_active.push(v);
+                    }
                 }
             }
-            retire_wave(trim_wave.as_slice(), lo, to, rev_lo.as_slice(), rev_from.as_slice(), active.as_mut_slice(), in_deg.as_mut_slice(), out_deg.as_mut_slice());
-            let next_active = select.select(active_nodes.as_slice(), keep_flags.as_slice());
-            active_nodes = next_active;
+            if wave_buf.len() == 0 { break; }
+            retire_wave(wave_buf.as_slice(), lo, to, rev_lo.as_slice(), rev_from.as_slice(), active.as_mut_slice(), in_deg.as_mut_slice(), out_deg.as_mut_slice());
+            mem.swap(&mut active_nodes, &mut next_active);
         }
         if active_nodes.len() == 0 { break; }
 
-        let active_colors = perm.gather(color.as_slice(), active_nodes.as_slice());
+        active_colors.clear();
+        {
+            let an = active_nodes.as_slice();
+            let cl = color.as_slice();
+            for k in 0..an.len() {
+                active_colors.push(cl[an[k] as usize]);
+            }
+        }
         let pivots = seg_reduce.min_by_id(num_colors, active_nodes.as_slice(), active_colors.as_slice(), NONE);
-        color_bfs(active_nodes.as_slice(), pivots.as_slice(), lo, to, active.as_slice(), color.as_slice(), fwd.as_mut_slice());
-        color_bfs(active_nodes.as_slice(), pivots.as_slice(), rev_lo.as_slice(), rev_from.as_slice(), active.as_slice(), color.as_slice(), bwd.as_mut_slice());
+        color_bfs(active_nodes.as_slice(), pivots.as_slice(), lo, to, active.as_slice(), color.as_slice(), fwd.as_mut_slice(), &mut bfs_front, &mut bfs_next);
+        color_bfs(active_nodes.as_slice(), pivots.as_slice(), rev_lo.as_slice(), rev_from.as_slice(), active.as_slice(), color.as_slice(), bwd.as_mut_slice(), &mut bfs_front, &mut bfs_next);
 
-        scc_flags.clear();
-        keep_flags.clear();
+        wave_buf.clear();
+        next_active.clear();
         {
             let an = active_nodes.as_slice();
             let fw = fwd.as_slice();
             let bw = bwd.as_slice();
-            for k in 0..an.len() {
-                let v = an[k] as usize;
-                let same_scc = fw[v] && bw[v];
-                scc_flags.push(same_scc);
-                keep_flags.push(!same_scc);
-            }
-        }
-        let scc_wave = select.select(active_nodes.as_slice(), scc_flags.as_slice());
-        {
-            let sw = scc_wave.as_slice();
             let pv = pivots.as_slice();
             let cl = color.as_slice();
             let rc = raw_comp.as_mut_slice();
-            for k in 0..sw.len() {
-                let v = sw[k] as usize;
-                rc[v] = pv[cl[v] as usize];
+            for k in 0..an.len() {
+                let v = an[k];
+                let vu = v as usize;
+                if fw[vu] && bw[vu] {
+                    wave_buf.push(v);
+                    rc[vu] = pv[cl[vu] as usize];
+                } else {
+                    next_active.push(v);
+                }
             }
         }
-        retire_wave(scc_wave.as_slice(), lo, to, rev_lo.as_slice(), rev_from.as_slice(), active.as_mut_slice(), in_deg.as_mut_slice(), out_deg.as_mut_slice());
-        let next_active = select.select(active_nodes.as_slice(), keep_flags.as_slice());
-        active_nodes = next_active;
+        retire_wave(wave_buf.as_slice(), lo, to, rev_lo.as_slice(), rev_from.as_slice(), active.as_mut_slice(), in_deg.as_mut_slice(), out_deg.as_mut_slice());
+        mem.swap(&mut active_nodes, &mut next_active);
         if active_nodes.len() == 0 { break; }
 
         ckeys.clear();

@@ -80,3 +80,54 @@ test fn values_keep_their_order_and_type() {
     let kb = [true, false, true];
     debug.assert(select.select(&bs, &kb).as_slice().eq(&[1u8, 3]), "u8 values");
 }
+
+fn check_linear(keep: &[bool], what: &str) {
+    let n = keep.len();
+    let mut xs = vec.Vec::<u32>.with_capacity(n);
+    for i in 0..n {
+        xs.push((i as% u32) * 3 + 5);
+    }
+    let got = select.select(xs.as_slice(), keep);
+    let idx = select.indices(keep);
+    let total = select.count(keep);
+    let gs = got.as_slice();
+    let is = idx.as_slice();
+    let xss = xs.as_slice();
+    debug.assert(gs.len() == total && is.len() == total, what);
+    let mut k: usize = 0;
+    for i in 0..n {
+        if keep[i] {
+            debug.assert(k < total, what);
+            debug.assert(is[k] as usize == i, what);
+            debug.assert(gs[k] == xss[i], what);
+            k = k + 1;
+        }
+    }
+    debug.assert(k == total, what);
+}
+
+test fn simd_and_chunk_boundaries() {
+    let small = [15usize, 16, 17, 31, 32, 33, 63, 64, 65];
+    let mut r = test_util.Rng.new(777);
+    for k in 0..small.len() {
+        let f = flags(&mut r, small[k], 400);
+        check(f.as_slice(), "simd tail boundary");
+    }
+    let big = [4080usize, 4096, 4113];
+    for k in 0..big.len() {
+        let n = big[k];
+        let mut all_f = vec.Vec::<bool>.with_capacity(n);
+        let mut all_t = vec.Vec::<bool>.with_capacity(n);
+        let mut alt = vec.Vec::<bool>.with_capacity(n);
+        for i in 0..n {
+            all_f.push(false);
+            all_t.push(true);
+            alt.push(i % 7 == 0 || i == n - 1);
+        }
+        check_linear(all_f.as_slice(), "large all false");
+        check_linear(all_t.as_slice(), "large all true");
+        check_linear(alt.as_slice(), "large sparse + tail");
+        let rnd = flags(&mut r, n, 250);
+        check_linear(rnd.as_slice(), "large random");
+    }
+}

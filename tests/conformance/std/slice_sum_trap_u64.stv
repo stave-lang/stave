@@ -1,0 +1,18 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Overflow at std/slice.stv:"
+// Unsigned `u64` slice sum on >= LONG_B64 traps cleanly on horizontal overflow.
+import std.debug;
+import std.vec;
+
+fn main() -> i32 {
+    let mut v = vec.Vec::<u64>.filled(130, 0u64);
+    v.as_mut_slice()[0] = 0x4000_0000_0000_0000;
+    v.as_mut_slice()[1] = 0x4000_0000_0000_0000;
+    v.as_mut_slice()[2] = 0x4000_0000_0000_0000;
+    v.as_mut_slice()[3] = 0x3FFF_FFFF_FFFF_FFFF;
+    debug.assert(v.as_slice().sum() == ~0u64, "long max sum ok");
+    v.as_mut_slice()[129] = 1;
+    let bad = v.as_slice().sum();
+    debug.assert(bad == 0, "unreachable");
+    return 0;
+}

@@ -1,0 +1,78 @@
+//~ STDOUT string_utf8_edges.stdout
+// RFC 3629 UTF-8 well-formedness across ASCII SIMD chunks (16B/32B/1024B+), surrogates,
+// overlong encodings, U+10FFFF limits, truncated sequences, and mixed multi-byte buffers.
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.vec;
+
+fn main() -> i32 {
+    // Empty and pure ASCII around 16B, 32B, 64B, and 1024B dispatch boundaries.
+    debug.assert(string.valid_utf8(&[0u8; 0]), "empty");
+    let lens = [1usize, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1023, 1024, 1025, 2050];
+    for k in 0..lens.len() {
+        let n = lens[k];
+        let mut ascii = vec.Vec::<u8>.filled(n, 65u8);
+        debug.assert(string.valid_utf8(ascii.as_slice()), "pure ascii");
+        let mid = n / 2;
+        ascii.as_mut_slice()[mid] = 0x80;
+        debug.assert(!string.valid_utf8(ascii.as_slice()), "lone cont in ascii");
+        ascii.as_mut_slice()[mid] = 65;
+        ascii.as_mut_slice()[n - 1] = 0xFF;
+        debug.assert(!string.valid_utf8(ascii.as_slice()), "0xFF at end");
+    }
+
+    // Valid 2, 3, 4-byte boundary sequences (RFC 3629 Table 3-7)
+    debug.assert(string.valid_utf8(&[0xC2u8, 0x80]), "U+0080 min 2B");
+    debug.assert(string.valid_utf8(&[0xDFu8, 0xBF]), "U+07FF max 2B");
+    debug.assert(string.valid_utf8(&[0xE0u8, 0xA0, 0x80]), "U+0800 min 3B");
+    debug.assert(string.valid_utf8(&[0xE0u8, 0xBF, 0xBF]), "E0 max cont");
+    debug.assert(string.valid_utf8(&[0xECu8, 0xBF, 0xBF]), "EC max cont");
+    debug.assert(string.valid_utf8(&[0xEDu8, 0x80, 0x80]), "U+D000 pre-surrogate");
+    debug.assert(string.valid_utf8(&[0xEDu8, 0x9F, 0xBF]), "U+D7FF last pre-surrogate");
+    debug.assert(string.valid_utf8(&[0xEEu8, 0x80, 0x80]), "U+E000 post-surrogate");
+    debug.assert(string.valid_utf8(&[0xEFu8, 0xBF, 0xBF]), "U+FFFF max 3B");
+    debug.assert(string.valid_utf8(&[0xF0u8, 0x90, 0x80, 0x80]), "U+10000 min 4B");
+    debug.assert(string.valid_utf8(&[0xF0u8, 0xBF, 0xBF, 0xBF]), "F0 max cont");
+    debug.assert(string.valid_utf8(&[0xF1u8, 0x80, 0x80, 0x80]), "F1 min cont");
+    debug.assert(string.valid_utf8(&[0xF3u8, 0xBF, 0xBF, 0xBF]), "F3 max cont");
+    debug.assert(string.valid_utf8(&[0xF4u8, 0x80, 0x80, 0x80]), "U+100000 F4 min");
+    debug.assert(string.valid_utf8(&[0xF4u8, 0x8F, 0xBF, 0xBF]), "U+10FFFF max valid");
+
+    // Invalid lead/continuation bytes, overlong forms, surrogates, > U+10FFFF, truncated
+    debug.assert(!string.valid_utf8(&[0x80u8]), "lone 0x80");
+    debug.assert(!string.valid_utf8(&[0xBFu8]), "lone 0xBF");
+    debug.assert(!string.valid_utf8(&[0xC0u8, 0xAF]), "overlong C0");
+    debug.assert(!string.valid_utf8(&[0xC1u8, 0xBF]), "overlong C1");
+    debug.assert(!string.valid_utf8(&[0xE0u8, 0x80, 0x80]), "overlong E0 low");
+    debug.assert(!string.valid_utf8(&[0xE0u8, 0x9F, 0xBF]), "overlong E0 edge");
+    debug.assert(!string.valid_utf8(&[0xEDu8, 0xA0, 0x80]), "surrogate U+D800");
+    debug.assert(!string.valid_utf8(&[0xEDu8, 0xBF, 0xBF]), "surrogate U+DFFF");
+    debug.assert(!string.valid_utf8(&[0xF0u8, 0x80, 0x80, 0x80]), "overlong F0 low");
+    debug.assert(!string.valid_utf8(&[0xF0u8, 0x8F, 0xBF, 0xBF]), "overlong F0 edge");
+    debug.assert(!string.valid_utf8(&[0xF4u8, 0x90, 0x80, 0x80]), "> U+10FFFF F4 90");
+    debug.assert(!string.valid_utf8(&[0xF5u8, 0x80, 0x80, 0x80]), "invalid lead F5");
+    debug.assert(!string.valid_utf8(&[0xC2u8]), "trunc 2B");
+    debug.assert(!string.valid_utf8(&[0xC2u8, 0x7F]), "non-cont 2B");
+    debug.assert(!string.valid_utf8(&[0xC2u8, 0xC0]), "high non-cont 2B");
+    debug.assert(!string.valid_utf8(&[0xE2u8, 0x82]), "trunc 3B");
+    debug.assert(!string.valid_utf8(&[0xE2u8, 0x82, 0x41]), "bad tail 3B");
+    debug.assert(!string.valid_utf8(&[0xF0u8, 0x90, 0x80]), "trunc 4B");
+    debug.assert(!string.valid_utf8(&[0xF0u8, 0x90, 0x80, 0xC0]), "bad tail 4B");
+
+    // Mixed ASCII + multi-byte crossing >= 1024 dispatch (32B + 16B scalar prelude paths)
+    let unit = mem.str_bytes("ab\u{00E9}cd\u{20AC}\u{1F680}z");
+    let mut mixed = vec.Vec::<u8>.new();
+    for _ in 0usize..150 {
+        mixed.extend_from_slice(unit);
+    }
+    debug.assert(mixed.len() > 1500 && string.valid_utf8(mixed.as_slice()), "long mixed valid");
+    mixed.push(0xED);
+    mixed.push(0xA0);
+    mixed.push(0x80);
+    debug.assert(!string.valid_utf8(mixed.as_slice()), "long mixed surrogate tail");
+
+    io.print("string_utf8_edges ok\n");
+    return 0;
+}

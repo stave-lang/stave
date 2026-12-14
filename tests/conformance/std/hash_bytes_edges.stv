@@ -1,0 +1,35 @@
+//~ STDOUT hash_bytes_edges.stdout
+// Consistency of `std.hash.Hasher.write_bytes` across aligned and unaligned subslices
+// over offsets `0..8` and lengths `0..65`, plus collision resistance across boundaries.
+import std.debug;
+import std.hash;
+import std.io;
+import std.vec;
+
+fn hash_slice(xs: &[u8]) -> u64 {
+    let mut h = hash.Hasher.new();
+    h.write_bytes(xs);
+    return h.finish();
+}
+
+fn main() -> i32 {
+    let mut buf = vec.Vec::<u8>.with_capacity(128);
+    for i in 0usize..128 {
+        buf.push(((i * 37 + 11) & 0xFF) as% u8);
+    }
+    let bs = buf.as_slice();
+    let lens = [0usize, 1, 3, 4, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 33, 64, 65];
+    for off in 0usize..8 {
+        for k in 0..lens.len() {
+            let n = lens[k];
+            let sub = &bs[off..off + n];
+            let mut cp = vec.Vec::<u8>.new();
+            cp.extend_from_slice(sub);
+            debug.assert(hash_slice(sub) == hash_slice(cp.as_slice()), "aligned vs unaligned mismatch");
+        }
+    }
+    debug.assert(hash_slice(&bs[0..8]) != hash_slice(&bs[0..9]), "len 8 vs 9");
+    debug.assert(hash_slice(&bs[0..16]) != hash_slice(&bs[1..17]), "content sensitivity");
+    io.print("hash_bytes_edges ok\n");
+    return 0;
+}
