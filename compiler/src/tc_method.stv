@@ -775,6 +775,8 @@ impl tc_rows.Typeck {
                 if !self.tq.tr.holds_view(&sg.cx.tab, e, a) { continue; }
                 if tr != lang_copy { return true; }
                 // `Copy`: a struct or enum instance holding a view is answered by its impls
+                let ep = self.bump_dag(sg.cx.tab.len());
+                if (a as usize) < self.dag_mark.len() { self.dag_mark.as_mut_slice()[a as usize] = ep; }
                 st.clear();
                 st.push(a);
                 while st.len() > 0 {
@@ -784,7 +786,13 @@ impl tc_rows.Typeck {
                     if tag == types.TK_ADT && self.tq.tr.holds_view(&sg.cx.tab, e, x) { return true; }
                     if tag == types.TK_TUPLE || tag == types.TK_ARRAY {
                         sg.cx.tab.kids(x, &mut kids);
-                        st.extend_from_slice(kids.as_slice());
+                        for kc in 0..kids.len() {
+                            let c = kids.as_slice()[kc];
+                            if c != ERR && c != NONE && (c as usize) < self.dag_mark.len() && self.dag_mark.as_slice()[c as usize] != ep {
+                                self.dag_mark.as_mut_slice()[c as usize] = ep;
+                                st.push(c);
+                            }
+                        }
                     }
                 }
             }

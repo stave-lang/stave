@@ -9,6 +9,7 @@ import diag_out;
 import diag_reg;
 import diag_sigs;
 import files;
+import holds;
 import sigs;
 import test_kit;
 import text;
@@ -437,4 +438,51 @@ test fn discarded_cycle_alias_order_and_unresolved_cover() {
     let (o2, sg2) = build("type A = (Missing, Z);\ntype Z = (u8, Z);\nfn main() {}\n");
     let a = o2.item(o2.module("main"), "A");
     debug.assert(sg2.cx.fail_cover.as_slice()[a as usize] == NONE, "resolve-phase E0101 clears fail_cover");
+}
+
+fn bounded_alias_dag_src(depth: u32, leaf: &str, suffix: &str) -> vec.Vec<u8> {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("trait Copy {}\nstruct Box<T> { pub x: T }\ntype L0<T: Copy> = "));
+    src.extend_from_slice(mem.str_bytes(leaf));
+    src.extend_from_slice(mem.str_bytes(";\n"));
+    for k in 1..(depth + 1) {
+        src.extend_from_slice(mem.str_bytes("type L"));
+        text.push_u32(&mut src, k);
+        src.extend_from_slice(mem.str_bytes("<T: Copy> = (L"));
+        text.push_u32(&mut src, k - 1);
+        src.extend_from_slice(mem.str_bytes("<(T, u8)>, L"));
+        text.push_u32(&mut src, k - 1);
+        src.extend_from_slice(mem.str_bytes("<(T, u16)>);\n"));
+    }
+    src.extend_from_slice(mem.str_bytes(suffix));
+    return src;
+}
+
+// Bounded alias DAGs deduplicate identical alias sites in O(1) while the site count stays within
+// `MAX_DECL_TYPES`, and stop cleanly with E0902 once distinct sites exceed the budget.
+test fn alias_dag_site_dedup_and_budget_guard() {
+    let s12 = bounded_alias_dag_src(12, "Box<T>", "fn foo(x: L12<u8>) {}\nfn main() {}\n");
+    let (o12, mut sg12) = build(text.string_of(s12.as_slice()).as_str());
+    let mut d12 = diag.Diags.new();
+    diag_sigs.sigs_diags(&mut d12, &sg12, &o12.ds, &o12.nm, &o12.lx, &o12.set, &o12.toks, &o12.cut);
+    let over12 = holds.holds_itself(&mut d12, &mut sg12, &o12.ds, &o12.md, &o12.nm, &o12.lx, &o12.set, &o12.toks, &o12.cut, &o12.tree);
+    debug.assert(!d12.bad.get(), "valid diagnostic rows for L12");
+    debug.assert(over12 == holds.OVER_NONE && d12.len() == 0, "L12 bounded alias DAG succeeds under budget");
+    debug.assert(sg12.al_decl.len() < 32768, "deduplicated alias sites grow with distinct sites, not path count");
+
+    let s20 = bounded_alias_dag_src(20, "Box<T>", "fn main() {}\n");
+    let (o20, mut sg20) = build(text.string_of(s20.as_slice()).as_str());
+    let mut d20 = diag.Diags.new();
+    diag_sigs.sigs_diags(&mut d20, &sg20, &o20.ds, &o20.nm, &o20.lx, &o20.set, &o20.toks, &o20.cut);
+    let over20 = holds.holds_itself(&mut d20, &mut sg20, &o20.ds, &o20.md, &o20.nm, &o20.lx, &o20.set, &o20.toks, &o20.cut, &o20.tree);
+    debug.assert(!d20.bad.get(), "valid diagnostic rows for over-budget Box DAG");
+    debug.assert(over20 == holds.OVER_SIGS && d20.len() >= 1 && d20.code.as_slice()[0] == 902, "L20 Box DAG hits E0902 cleanly");
+
+    let s22 = bounded_alias_dag_src(22, "u32", "fn main() {}\n");
+    let (o22, mut sg22) = build(text.string_of(s22.as_slice()).as_str());
+    let mut d22 = diag.Diags.new();
+    diag_sigs.sigs_diags(&mut d22, &sg22, &o22.ds, &o22.nm, &o22.lx, &o22.set, &o22.toks, &o22.cut);
+    let over22 = holds.holds_itself(&mut d22, &mut sg22, &o22.ds, &o22.md, &o22.nm, &o22.lx, &o22.set, &o22.toks, &o22.cut, &o22.tree);
+    debug.assert(!d22.bad.get(), "valid diagnostic rows for over-budget discarded-param DAG");
+    debug.assert(over22 == holds.OVER_SIGS && d22.len() >= 1 && d22.code.as_slice()[0] == 902, "L22 discarded-param DAG hits E0902 without NONE span panic");
 }

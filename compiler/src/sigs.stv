@@ -41,6 +41,7 @@ import prims.col;
 import prims.ragged;
 import prims.search;
 import prims.sort;
+import std.hash;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -1567,14 +1568,14 @@ fn finish(cx: &mut consteval.Cx, lw: &mut Lw, tree: &ast.Ast, t: &lex.Tokens, nm
                 lw.sites.add(it, lo, hi, x, false, lw.cur, lw.rec_alias, lw.tmp.as_slice());
             }
             if !lw.counting && lw.discard > 0 && r != ERR && r != NONE { lw.dsc_tys.push(r); }
-            if lw.rec_alias && lw.discard > 0 && args_has_params(&cx.tab, lw.tmp.as_slice()) { lw.push_raw_tmp(false, true, x); }
+            if lw.rec_alias && !cx.tab.cnt_over && lw.discard > 0 && args_has_params(&cx.tab, lw.tmp.as_slice()) { lw.push_raw_tmp(false, true, x); }
             lw.vals.push(r);
             return;
         }
         let target = cx.ty.as_slice()[x as usize];
         // an alias whose target waited for a layout waits too
         if cx.wait.as_slice()[x as usize] { cx.hits = cx.hits + 1; }
-        if lw.rec_alias && args_has_params(&cx.tab, lw.tmp.as_slice()) { lw.push_raw_tmp(true, lw.discard > 0, x); }
+        if lw.rec_alias && !cx.tab.cnt_over && args_has_params(&cx.tab, lw.tmp.as_slice()) { lw.push_raw_tmp(true, lw.discard > 0, x); }
         let discarded = lw.discard > 0 && cx.tab.holds_param(target);
         let mut args = vec.Vec::<u32>.new();
         args.extend_from_slice(lw.tmp.as_slice());
@@ -2295,11 +2296,16 @@ fn settle(sg: &mut Sigs, ds: &decls.Decls, nm: &intern.Interned, set: &source.So
 
 // Generic argument words xs with the params replaced by `args` (3 words each), into out.
 pub fn subst_args(tab: &mut types.Table, xs: &[u32], args: &[u32], out: &mut vec.Vec<u32>) {
+    let mut memo = types.new_memo();
+    subst_args_with(tab, xs, args, out, &mut memo);
+}
+
+fn subst_args_with(tab: &mut types.Table, xs: &[u32], args: &[u32], out: &mut vec.Vec<u32>, memo: &mut types.Memo) {
     let mut k: usize = 0;
     while k + 2 < xs.len() {
         if xs[k] == types.GA_TYPE {
             out.push(types.GA_TYPE);
-            out.push(tab.subst(xs[k + 1], args));
+            out.push(tab.subst_with(xs[k + 1], args, memo));
             out.push(0);
         } else if xs[k] == types.GA_PARAM && 3 * (xs[k + 1] as usize) + 2 < args.len() && args[3 * (xs[k + 1] as usize)] != types.GA_TYPE {
             let i = 3 * xs[k + 1] as usize;
@@ -2328,7 +2334,14 @@ fn args_has_params(tab: &types.Table, xs: &[u32]) -> bool {
     return false;
 }
 
-fn push_alias_site(sg: &mut Sigs, owner: u32, decl: u32, args: &[u32], mask: &[u8]) {
+// Deduplication index for flattened alias sites keyed by (owner, decl, args, mask).
+struct AliasDedup {
+    map: umap.Map,
+    hnext: vec.Vec<u32>,
+    owners: vec.Vec<u32>,
+}
+
+fn push_alias_site(sg: &mut Sigs, dedup: &mut AliasDedup, owner: u32, decl: u32, args: &[u32], mask: &[u8]) {
     let mut any_m = false;
     for i in 0..mask.len() {
         if mask[i] != 0 {
@@ -2337,11 +2350,28 @@ fn push_alias_site(sg: &mut Sigs, owner: u32, decl: u32, args: &[u32], mask: &[u
         }
     }
     if !any_m { return; }
-    let mut k = sg.al_head.as_slice()[owner as usize];
+    let mut hasher = hash.Hasher.new();
+    hasher.write_u32(owner);
+    hasher.write_u32(decl);
+    hasher.write_u64(args.len() as u64);
+    for i in 0..args.len() {
+        hasher.write_u32(args[i]);
+    }
+    hasher.write_u64(mask.len() as u64);
+    hasher.write_bytes(mask);
+    let h = hasher.finish();
+    let mut k = dedup.map.get(h);
+    let mut last = NONE;
     while k != NONE {
         let ku = k as usize;
-        if sg.al_decl.as_slice()[ku] == decl && sg.al_sargs.row(ku).eq(args) && sg.al_mask.row(ku).eq(mask) { return; }
-        k = sg.al_next.as_slice()[ku];
+        if dedup.owners.as_slice()[ku] == owner && sg.al_decl.as_slice()[ku] == decl && sg.al_sargs.row(ku).eq(args) && sg.al_mask.row(ku).eq(mask) { return; }
+        last = k;
+        k = dedup.hnext.as_slice()[ku];
+    }
+    if sg.al_decl.len() >= MAX_DECL_TYPES as usize {
+        sg.cx.tab.cnt_over = true;
+        if sg.cx.tab.cnt_at == NONE { sg.cx.tab.cnt_at = owner; }
+        return;
     }
     let at = sg.al_decl.len() as% u32;
     sg.al_decl.push(decl);
@@ -2349,10 +2379,17 @@ fn push_alias_site(sg: &mut Sigs, owner: u32, decl: u32, args: &[u32], mask: &[u
     sg.al_mask.push_row(mask);
     sg.al_next.push(sg.al_head.as_slice()[owner as usize]);
     sg.al_head.as_mut_slice()[owner as usize] = at;
+    dedup.owners.push(owner);
+    dedup.hnext.push(NONE);
+    if last == NONE {
+        let _ = dedup.map.insert(h, at);
+    } else {
+        dedup.hnext.as_mut_slice()[last as usize] = at;
+    }
 }
 
-fn collect_target_adts(sg: &mut Sigs, owner: u32, sub_target: u32, call_args: &[u32]) {
-    if sub_target == ERR || !sg.cx.tab.holds_param(sub_target) { return; }
+fn collect_target_adts(sg: &mut Sigs, dedup: &mut AliasDedup, owner: u32, sub_target: u32, call_args: &[u32]) {
+    if sg.cx.tab.cnt_over || sub_target == ERR || !sg.cx.tab.holds_param(sub_target) { return; }
     let root = sg.cx.tab.subst(sub_target, call_args);
     if root == ERR || !sg.cx.tab.holds_param(root) { return; }
     let mut seen = umap.Map.new();
@@ -2362,6 +2399,7 @@ fn collect_target_adts(sg: &mut Sigs, owner: u32, sub_target: u32, call_args: &[
     let mut mask = vec.Vec::<u8>.new();
     st.push(root);
     while st.len() > 0 {
+        if sg.cx.tab.cnt_over { return; }
         let u = st.as_slice()[st.len() - 1];
         st.truncate(st.len() - 1);
         if u == ERR || !sg.cx.tab.holds_param(u) || seen.get(u as u64) != NONE { continue; }
@@ -2376,7 +2414,8 @@ fn collect_target_adts(sg: &mut Sigs, owner: u32, sub_target: u32, call_args: &[
                 mask.push(if arg_has_param(&sg.cx.tab, aargs.as_slice()[3 * i], aargs.as_slice()[3 * i + 1]) then 1u8 else 0u8);
                 i = i + 1;
             }
-            push_alias_site(sg, owner, def, aargs.as_slice(), mask.as_slice());
+            push_alias_site(sg, dedup, owner, def, aargs.as_slice(), mask.as_slice());
+            if sg.cx.tab.cnt_over { return; }
         }
         sg.cx.tab.kids(u, &mut kids);
         st.extend_from_slice(kids.as_slice());
@@ -2384,6 +2423,7 @@ fn collect_target_adts(sg: &mut Sigs, owner: u32, sub_target: u32, call_args: &[
 }
 
 fn flatten_aliases(sg: &mut Sigs, lw: &Lw, order: &[u32], n: usize) {
+    if sg.cx.tab.cnt_over { return; }
     let nr = lw.raw_owner.len();
     if nr == 0 { return; }
     let mut rhead = col.filled(n, NONE);
@@ -2394,12 +2434,14 @@ fn flatten_aliases(sg: &mut Sigs, lw: &Lw, order: &[u32], n: usize) {
         rnext.as_mut_slice()[j] = rhead.as_slice()[o];
         rhead.as_mut_slice()[o] = j as% u32;
     }
+    let mut dedup = AliasDedup.{ map: umap.Map.new(), hnext: vec.Vec::<u32>.new(), owners: vec.Vec::<u32>.new() };
     let mut rargs = vec.Vec::<u32>.new();
     let mut mask = vec.Vec::<u8>.new();
     let mut sub_ids = vec.Vec::<u32>.new();
     let mut s_raw = vec.Vec::<u32>.new();
     let mut s_sub = vec.Vec::<u32>.new();
     let mut s_mask = vec.Vec::<u8>.new();
+    let mut sub_memo = types.new_memo();
     for ok in 0..order.len() {
         let d = order[ok];
         let mut r = rhead.as_slice()[d as usize];
@@ -2418,7 +2460,8 @@ fn flatten_aliases(sg: &mut Sigs, lw: &Lw, order: &[u32], n: usize) {
                     mask.push(if arg_has_param(&sg.cx.tab, rargs.as_slice()[3 * i], rargs.as_slice()[3 * i + 1]) then 1u8 else 0u8);
                     i = i + 1;
                 }
-                push_alias_site(sg, d, sub, rargs.as_slice(), mask.as_slice());
+                push_alias_site(sg, &mut dedup, d, sub, rargs.as_slice(), mask.as_slice());
+                if sg.cx.tab.cnt_over { return; }
                 continue;
             }
             let glo = sg.cx.gens.lo.as_slice()[sub as usize] as usize;
@@ -2429,20 +2472,22 @@ fn flatten_aliases(sg: &mut Sigs, lw: &Lw, order: &[u32], n: usize) {
                 let hp = 3 * i + 2 < rargs.len() && arg_has_param(&sg.cx.tab, rargs.as_slice()[3 * i], rargs.as_slice()[3 * i + 1]);
                 mask.push(if has_b && hp then 1u8 else 0u8);
             }
-            push_alias_site(sg, d, sub, rargs.as_slice(), mask.as_slice());
+            push_alias_site(sg, &mut dedup, d, sub, rargs.as_slice(), mask.as_slice());
+            if sg.cx.tab.cnt_over { return; }
             sub_ids.clear();
             let mut sk = sg.al_head.as_slice()[sub as usize];
             while sk != NONE {
                 sub_ids.push(sk);
                 sk = sg.al_next.as_slice()[sk as usize];
             }
+            sub_memo.clear();
             for si in 0..sub_ids.len() {
                 let s = sub_ids.as_slice()[sub_ids.len() - 1 - si] as usize;
                 let sd = sg.al_decl.as_slice()[s];
                 s_raw.clear();
                 s_raw.extend_from_slice(sg.al_sargs.row(s));
                 s_sub.clear();
-                subst_args(&mut sg.cx.tab, s_raw.as_slice(), rargs.as_slice(), &mut s_sub);
+                subst_args_with(&mut sg.cx.tab, s_raw.as_slice(), rargs.as_slice(), &mut s_sub, &mut sub_memo);
                 s_mask.clear();
                 s_mask.extend_from_slice(sg.al_mask.row(s));
                 mask.clear();
@@ -2452,11 +2497,13 @@ fn flatten_aliases(sg: &mut Sigs, lw: &Lw, order: &[u32], n: usize) {
                     mask.push(if m0 && arg_has_param(&sg.cx.tab, s_sub.as_slice()[3 * i], s_sub.as_slice()[3 * i + 1]) then 1u8 else 0u8);
                     i = i + 1;
                 }
-                push_alias_site(sg, d, sd, s_sub.as_slice(), mask.as_slice());
+                push_alias_site(sg, &mut dedup, d, sd, s_sub.as_slice(), mask.as_slice());
+                if sg.cx.tab.cnt_over { return; }
             }
             if lw.raw_dsc.as_slice()[ru] {
                 let st = sg.cx.ty.as_slice()[sub as usize];
-                collect_target_adts(sg, d, st, rargs.as_slice());
+                collect_target_adts(sg, &mut dedup, d, st, rargs.as_slice());
+                if sg.cx.tab.cnt_over { return; }
             }
         }
     }
