@@ -70,6 +70,7 @@ pub struct Known {
     pub panic_trap_msg: u32,
     pub panic_abort: u32,
     pub gpu_rt_launch: u32,
+    pub gpu_available: u32,
 }
 
 fn lookup_builtin_item(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &intern.Interned, mod_name: &str, item_name: &str) -> u32 {
@@ -144,6 +145,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         panic_trap_msg: NONE,
         panic_abort: NONE,
         gpu_rt_launch: NONE,
+        gpu_available: NONE,
     };
     kn.t_option = kn.find("std.core.Option");
     kn.t_result = kn.find("std.core.Result");
@@ -184,5 +186,6 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     kn.panic_trap_msg = kn.find("runtime.panic.trap_msg");
     kn.panic_abort = kn.find("runtime.panic.abort");
     kn.gpu_rt_launch = lookup_builtin_item(fl, md, ds, nm, "std.gpu", "rt_launch");
+    kn.gpu_available = lookup_builtin_item(fl, md, ds, nm, "runtime.gpu_probe", "available");
     return kn;
 }

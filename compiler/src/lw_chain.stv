@@ -840,6 +840,84 @@ impl lw.Lower {
         return true;
     }
 
+    fn read_adt_field(&mut self, x: &lw.In, e: usize, tok: u32, adt: u32, flo: u32, fhi: u32, name: &str) -> (u64, u32) {
+        let sym = modules.lookup(&x.nm.tab, mem.str_bytes(name));
+        let fi = self.adt_field_by_sym(x, adt, sym);
+        if fi == NONE || fi >= fhi - flo {
+            self.internal(tok, "indexing ADT without expected field");
+            return (lw.NO, NONE);
+        }
+        let ft = self.fields.as_slice()[(flo + fi) as usize];
+        self.dup_value(e);
+        let q = self.values() - 1;
+        self.proj_field(x, q, fi, ft);
+        let v = self.peek(x, q);
+        self.pop_value();
+        return (v, ft);
+    }
+
+    fn gpu_index_place(&mut self, x: &lw.In, e: usize, tok: u32, pt: u32) -> (u32, bool, u64, bool) {
+        let adt = self.tab.a_of(pt);
+        if !x.sg.gpu.gt.present() || (adt != x.sg.gpu.gt.in_ty && adt != x.sg.gpu.gt.out_ty && adt != x.sg.gpu.gt.atomic_out && adt != x.sg.gpu.gt.shared) {
+            self.internal(tok, "indexing a non-array");
+            return (NONE, false, 0, false);
+        }
+        let xs = self.tab.x(pt);
+        if xs.len() < 3 || xs[0] != types.GA_TYPE || xs[1] == NONE || xs[1] == types.ERR || (xs[1] as usize) >= self.tab.len() {
+            self.internal(tok, "indexing a generic GPU memory view");
+            return (NONE, false, 0, false);
+        }
+        let arg0 = xs[1];
+        if !self.adt_fields(x, pt) || !self.going() || self.fields_lo.len() < 2 {
+            return (NONE, false, 0, false);
+        }
+        let flo = self.fields_lo.as_slice()[0];
+        let fhi = self.fields_lo.as_slice()[1];
+        let (ptr_v, _) = self.read_adt_field(x, e, tok, adt, flo, fhi, "ptr");
+        if ptr_v == lw.NO { return (NONE, false, 0, false); }
+        if adt == x.sg.gpu.gt.shared {
+            if self.tab.tag_of(arg0) == types.TK_ARRAY {
+                let elem = self.tab.a_of(arg0);
+                let ax = self.tab.x(arg0);
+                if ax.len() != 3 || ax[0] != types.GA_VALUE {
+                    self.internal(tok, "indexing a Shared array without constant length");
+                    return (NONE, false, 0, false);
+                }
+                let len = ((ax[1] as u64) << 32) | (ax[2] as u64);
+                let ept = self.t_ptr(true, elem);
+                let ep = self.op1(irt.IR_T_KW_CAST, ept, ptr_v);
+                let n_op = self.int(len);
+                let st = self.tab.key(types.TK_SLICE, elem, 0);
+                let srt = self.t_ref(true, st);
+                let s = self.op2(irt.IR_T_SLICE_DOT_MAKE, srt, ep, n_op);
+                self.set_mem_place(e, s, srt, st);
+                return (elem, true, len, false);
+            }
+            if self.tab.tag_of(arg0) == types.TK_SLICE {
+                let elem = self.tab.a_of(arg0);
+                let ept = self.t_ptr(true, elem);
+                let us = self.t_usize();
+                let ep = self.op1(irt.IR_T_SLICE_DOT_PTR, ept, ptr_v);
+                let n_op = self.op1(irt.IR_T_SLICE_DOT_LEN, us, ptr_v);
+                let srt = self.t_ref(true, arg0);
+                let s = self.op2(irt.IR_T_SLICE_DOT_MAKE, srt, ep, n_op);
+                self.set_mem_place(e, s, srt, arg0);
+                return (elem, false, 0, false);
+            }
+            let ept = self.t_ptr(true, arg0);
+            self.set_mem_place(e, ptr_v, ept, arg0);
+            return (arg0, false, 0, true);
+        }
+        let (len_v, _) = self.read_adt_field(x, e, tok, adt, flo, fhi, "len");
+        if len_v == lw.NO { return (NONE, false, 0, false); }
+        let mutable = adt != x.sg.gpu.gt.in_ty;
+        let st = self.tab.key(types.TK_SLICE, arg0, 0);
+        let srt = self.t_ref(mutable, st);
+        let s = self.op2(irt.IR_T_SLICE_DOT_MAKE, srt, ptr_v, len_v);
+        self.set_mem_place(e, s, srt, st);
+        return (arg0, false, 0, false);
+    }
+
     pub fn start_index_step(&mut self, x: &lw.In, top: usize, cid: usize, tok: u32, ie: u32, rk0: u32, rk1: u32) -> bool {
         let r = x.fx.find(tok);
         if r == NONE {
@@ -870,6 +948,7 @@ impl lw.Lower {
         let mut elem = NONE;
         let mut has_len = false;
         let mut len: u64 = 0;
+        let mut ptr_gep = false;
         if tag == types.TK_ARRAY {
             elem = self.tab.a_of(pt);
             let xs = self.tab.x(pt);
@@ -879,6 +958,13 @@ impl lw.Lower {
             }
         } else if tag == types.TK_SLICE {
             elem = self.tab.a_of(pt);
+        } else if tag == types.TK_ADT && !is_slice {
+            let (ge, ghl, gl, gpg) = self.gpu_index_place(x, e, tok, pt);
+            if ge == NONE { return false; }
+            elem = ge;
+            has_len = ghl;
+            len = gl;
+            ptr_gep = gpg;
         } else {
             self.internal(tok, if is_slice then "slicing a non-array" else "indexing a non-array");
             return false;
@@ -889,6 +975,7 @@ impl lw.Lower {
         self.s_chain.ch_len.as_mut_slice()[cid] = len;
         let us = self.t_usize();
         if !is_slice {
+            self.s_chain.ch_aux.as_mut_slice()[cid] = if ptr_gep then 1u32 else 0u32;
             self.phase(top, PH_INDEX as u32);
             self.push_expr(ie, us);
             return true;
@@ -924,6 +1011,14 @@ impl lw.Lower {
         let elem = self.s_chain.ch_elem.as_slice()[cid];
         let has_len = self.s_chain.ch_has_len.as_slice()[cid];
         let len = self.s_chain.ch_len.as_slice()[cid];
+        let ptr_gep = self.s_chain.ch_aux.as_slice()[cid] != 0;
+        if ptr_gep {
+            let base_ptr = self.e_bop.as_slice()[e];
+            let ept = self.e_bty.as_slice()[e];
+            let ep = self.op2(irt.IR_T_ADDR_DOT_ELEM, ept, base_ptr, i_op);
+            self.set_mem_place(e, ep, ept, elem);
+            return true;
+        }
         let (is_k, kh, kl) = self.kval(i_op);
         if is_k && has_len && (kh != 0 || kl >= len) {
             let empty = vec.Vec::<u64>.new();

@@ -14,7 +14,7 @@ import std.mem;
 import std.string;
 import std.time;
 
-pub fn check_src(src: &str) -> build_cmd.BuildOut {
+fn run_src(src: &str, emit_ir: bool) -> build_cmd.BuildOut {
     let prefix = if files.is_file("std/core.stv") then "" else "../";
     let std_p = f"{prefix}std";
     let rt_p = f"{prefix}runtime";
@@ -28,7 +28,8 @@ pub fn check_src(src: &str) -> build_cmd.BuildOut {
     let _ = io.create_dir_all(dir.as_str());
     let path = f"{dir}/main.stv";
     let _ = io.write_file(path.as_str(), mem.str_bytes(src));
-    let mut cli = build_cmd.Cli.defaults(false);
+    let mut cli = build_cmd.Cli.defaults(emit_ir);
+    if emit_ir { cli.emit = true; }
     cli.root = string.String.from_str(path.as_str());
     let tgt = loops_cmd.target_of(cli.target.as_str()).unwrap();
     let fl = files.discover(path.as_str(), std_p.as_str(), rt_p.as_str(), &tgt);
@@ -36,6 +37,10 @@ pub fn check_src(src: &str) -> build_cmd.BuildOut {
     let _ = io.remove_file(path.as_str());
     let _ = io.remove_dir(dir.as_str());
     return build_cmd.execute_set(&cli, &fl, &set, &tgt);
+}
+
+pub fn check_src(src: &str) -> build_cmd.BuildOut {
+    return run_src(src, false);
 }
 
 pub fn count_code(ob: &harness.Observed, sev: u8, code: u16) -> usize {
@@ -168,4 +173,33 @@ test fn e1103_wrapper_projection_zero_grid2_and_result_unwrap() {
     ok.push_str("    let r: Result<u32, u32> = Result.Ok(1u32);\n    let _v = r.unwrap();\n    let _ = t.global();\n}\nfn main() {}\n");
     let rok = check_src(ok.as_str());
     debug.assert(rok.code == fmt_cmd.EXIT_OK && rok.err.len() == 0, "Result.unwrap in kernel causes zero E1101");
+}
+
+test fn gpu_in_out_shared_indexing_checks_and_lowering() {
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\n");
+    bad.push_str("fn bad_in_write(x: gpu.In<f32>) {\n");
+    bad.push_str("    x[0] = 1.0f32;\n");
+    bad.push_str("    let _r = &mut x[0];\n");
+    bad.push_str("}\n");
+    bad.push_str("fn bad_out_with_in_idx(x: gpu.In<usize>, y: gpu.Out<u32>) {\n");
+    bad.push_str("    y[x[0]] = 1u32;\n");
+    bad.push_str("}\nfn main() {}\n");
+    let rb = check_src(bad.as_str());
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "In write/mut-ref and safe Out write exit user");
+    debug.assert(count_code(&rb.observed, 0, 206) == 2, "In[i] write and &mut In[i] emit 2 E0206 without rejecting x[0] inside y[x[0]]");
+    debug.assert(count_code(&rb.observed, 0, 1103) == 1, "y[x[0]] = 1 emits E1103 on y only");
+
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\n");
+    good.push_str("kernel fn k_in_idx(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>) {\n");
+    good.push_str("    let i = t.global();\n    let v = if i < x.len() then x[i] else 0.0f32;\n");
+    good.push_str("    match y.at(t) {\n        Option.Some(p) => { *p = v; }\n        Option.None => {}\n    }\n}\n");
+    good.push_str("fn use_unsafe_idx(x: gpu.In<usize>, y: gpu.Out<f32>, a: gpu.AtomicOut<u32>, sh: gpu.Shared<[f32; 4]>, sc: gpu.Shared<u32>) {\n");
+    good.push_str("    unsafe(\"test\") {\n");
+    good.push_str("        sh[0] = 1.0f32;\n        let v = sh[0];\n        y[x[0]] = v;\n        a[0] = 2u32;\n        sc[0] = 3u32;\n        let _z = sc[0];\n");
+    good.push_str("    }\n}\n");
+    good.push_str("fn main() {\n    let _ = (k_in_idx, use_unsafe_idx);\n}\n");
+    let rg = run_src(good.as_str(), true);
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "gpu.In[i] and unsafe Shared/Out/AtomicOut indexing lower without ICE");
 }

@@ -21,6 +21,7 @@ import mir;
 import mir_ext;
 import mir_set;
 import modules;
+import pat_shape;
 import sigs;
 import source;
 import tc_facts;
@@ -359,6 +360,97 @@ fn enum_variant_of_opnd(m: &mir.Mir, j0: usize, o_plo: u32, o_pn: u32) -> (bool,
     return (false, 0);
 }
 
+fn is_option_adt(s: &diag_borrow_sub.Src, adt: u32) -> bool {
+    let sn = modules.lookup(&s.nm.tab, mem.str_bytes("None"));
+    let ss = modules.lookup(&s.nm.tab, mem.str_bytes("Some"));
+    return sn != NONE && ss != NONE && s.ds.member_kind(adt, sn, decls.DK_VARIANT) != NONE && s.ds.member_kind(adt, ss, decls.DK_VARIANT) != NONE;
+}
+
+fn variant_clears_launch(is_opt: bool, vi: u32) -> bool {
+    return if is_opt then vi == 0 else vi != 0;
+}
+
+fn block_tests_variant(s: &diag_borrow_sub.Src, b: usize, blk: usize, loc: usize, is_opt: bool, adt: u32) -> (bool, bool) {
+    let m = s.m;
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let st0 = m.lo(b, mir.P_STMT);
+    let o0 = m.lo(b, mir.P_OPND);
+    let j0 = m.lo(b, mir.P_PROJ);
+    let s0 = st0 + m.b_stm.as_slice()[k0 + blk] as usize;
+    let ns = m.b_nstm.as_slice()[k0 + blk] as usize;
+    for st in s0..s0 + ns {
+        let sk = m.stm.kind.as_slice()[st];
+        if (sk == mir.K_DEAD || sk == mir.K_DROP) && m.stm.local.as_slice()[st] as usize == loc {
+            break;
+        }
+        let rv = m.stm.rv.as_slice()[st];
+        let is_read = sk == mir.K_READ;
+        let is_use = sk == mir.K_ASSIGN && (rv == mir.RV_USE || rv == mir.RV_REF || rv == mir.RV_REF_MUT);
+        if !is_read && !is_use { continue; }
+        if m.stm.opd_n.as_slice()[st] == 0 { continue; }
+        let oo = o0 + m.stm.opd_lo.as_slice()[st] as usize;
+        if m.o_mode.as_slice()[oo] == mir.O_CONST || m.o_local.as_slice()[oo] as usize != loc { continue; }
+        let (has_ev, ev_idx) = enum_variant_of_opnd(m, j0, m.o_plo.as_slice()[oo], m.o_pn.as_slice()[oo]);
+        if has_ev {
+            return (true, variant_clears_launch(is_opt, ev_idx));
+        }
+        if is_read && m.o_pn.as_slice()[oo] == 0 {
+            let nd = m.stm.node.as_slice()[st];
+            if nd != NONE && (nd as usize) < s.tree.kind.len() {
+                let q = consteval.peel_parens(s.tree, s.t, s.mate, 0, nd as usize);
+                if q < s.tree.tok.len() {
+                    let (_, pe) = pat_shape.name_or_path(s.tree, s.t, q);
+                    if pe != NONE && (pe as usize) < s.nm.tok_str.len() {
+                        let sym = s.nm.tok_str.as_slice()[pe as usize];
+                        let vd = if sym != NONE then s.ds.member_kind(adt, sym, decls.DK_VARIANT) else NONE;
+                        if vd != NONE {
+                            let vi = s.ds.index.as_slice()[vd as usize];
+                            return (true, variant_clears_launch(is_opt, vi));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return (false, false);
+}
+
+fn block_has_succ(m: &mir.Mir, b: usize, blk: usize, target: usize) -> bool {
+    let k0 = m.lo(b, mir.P_BLOCK);
+    let slo = m.lo(b, mir.P_SUCC) + m.b_succ.as_slice()[k0 + blk] as usize;
+    let ns = m.b_nsucc.as_slice()[k0 + blk] as usize;
+    for k in 0..ns {
+        if m.succ.as_slice()[slo + k] as usize == target { return true; }
+    }
+    return false;
+}
+
+fn is_err_branch_edge(s: &diag_borrow_sub.Src, b: usize, src_blk: usize, dst_blk: usize, loc: usize) -> bool {
+    let m = s.m;
+    let k0 = m.lo(b, mir.P_BLOCK);
+    if m.b_term.as_slice()[k0 + src_blk] != mir.T_BRANCH { return false; }
+    let l0 = m.lo(b, mir.P_LOCAL);
+    let ty = gpu_types.peel_refs(s.tab, m.l_ty.as_slice()[l0 + loc]);
+    if ty == NONE || ty == ERR || ty == UNK || tc_rows.is_lit(ty) || (ty as usize) >= s.tab.len() { return false; }
+    if s.tab.tag_of(ty) != types.TK_ADT { return false; }
+    let adt = s.tab.a_of(ty);
+    if adt == NONE { return false; }
+    let is_opt = is_option_adt(s, adt);
+    let (saw, non_launch) = block_tests_variant(s, b, dst_blk, loc, is_opt, adt);
+    if saw { return non_launch; }
+    let slo = m.lo(b, mir.P_SUCC) + m.b_succ.as_slice()[k0 + src_blk] as usize;
+    let ns = m.b_nsucc.as_slice()[k0 + src_blk] as usize;
+    for k in 0..ns {
+        let arm = m.succ.as_slice()[slo + k] as usize;
+        if arm == dst_blk { break; }
+        if !block_has_succ(m, b, arm, dst_blk) {
+            let (esaw, enon) = block_tests_variant(s, b, arm, loc, is_opt, adt);
+            if esaw && !enon { return true; }
+        }
+    }
+    return false;
+}
+
 fn is_mc_local_exempt(m: &mir.Mir, b: usize, loc: usize) -> bool {
     let l0 = m.lo(b, mir.P_LOCAL);
     let r = m.l_role.as_slice()[l0 + loc];
@@ -616,6 +708,7 @@ fn check_must_consume_body(
                         let ps = out_st.as_slice()[po + l];
                         if ps == MC_NONE { continue; }
                         if try_hold.as_slice()[blk] == l as% u32 && is_try_err_edge(m, b, p, blk, nl) == l as% u32 { continue; }
+                        if ps == MC_RESULT_LAUNCH && !is_launch.as_slice()[l] && is_err_branch_edge(s, b, p, blk, l) { continue; }
                         let psa = out_sa.as_slice()[po + l];
                         let psb = out_sb.as_slice()[po + l];
                         let cs = cur_st.as_slice()[l];

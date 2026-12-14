@@ -280,6 +280,22 @@ pub fn select(s: &mut cx.Cx, i: usize) {
         address(s, op == ir_text_terminals.IR_T_ADDR_DOT_ELEM, ty, d, ol);
         return;
     }
+    if op == ir_text_terminals.IR_T_SLICE_DOT_MAKE {
+        if on != 2 || s.is_reg(res) {
+            s.fail("slice.make: pointer, length, and aggregate result");
+            return;
+        }
+        op_slice_make(s, res, ol);
+        return;
+    }
+    if op == ir_text_terminals.IR_T_SLICE_DOT_PTR || op == ir_text_terminals.IR_T_SLICE_DOT_LEN {
+        if on != 1 || !s.is_reg(res) {
+            s.fail("slice part: one slice operand and scalar result");
+            return;
+        }
+        op_slice_part(s, op == ir_text_terminals.IR_T_SLICE_DOT_PTR, d, ol);
+        return;
+    }
     s.fail("op has no PTX lowering");
 }
 
@@ -623,15 +639,41 @@ fn shl_wrap(s: &mut cx.Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
     s.renorm(c, d);
 }
 
-// A compare into `.pred` d; the operand type comes from whichever operand is a value.
+// A compare into `.pred` d; the operand type comes from whichever operand is a value,
+// or from the constant kind when both operands are `O_CONST`.
 fn compare(s: &mut cx.Cx, op: u16, d: u32, ol: usize) {
     let mut t = s.oty(ol);
     if t == cx.NONE { t = s.oty(ol + 1); }
+    let mut c = vtypes.Cls.{ k: 0, bits: 0, signed: false, fmt: 0 };
+    let mut rc: u8 = regs.NONE;
     if t == cx.NONE {
-        s.fail("compare: no value operand");
-        return;
+        let (k0, hi0, lo0) = s.konst_i128(ol);
+        let (k1, hi1, lo1) = s.konst_i128(ol + 1);
+        if k0 == model.C_F32 && k1 == model.C_F32 {
+            c = vtypes.Cls.{ k: vtypes.K_FLOAT, bits: 32, signed: true, fmt: vtypes.F32 };
+            rc = regs.F32;
+        } else if k0 == model.C_F64 && k1 == model.C_F64 {
+            c = vtypes.Cls.{ k: vtypes.K_FLOAT, bits: 64, signed: true, fmt: vtypes.F64 };
+            rc = regs.F64;
+        } else if k0 == model.C_F16 || k0 == model.C_BF16 || k1 == model.C_F16 || k1 == model.C_BF16 {
+            s.fail("compare: no PTX compare for this type");
+            return;
+        } else if k0 == model.C_INT && k1 == model.C_INT {
+            let neg = (hi0 >> 63) == 1 || (hi1 >> 63) == 1;
+            if !vtypes.fits(neg, 64, hi0, lo0) || !vtypes.fits(neg, 64, hi1, lo1) {
+                s.fail("compare: no PTX compare for this type");
+                return;
+            }
+            c = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: neg, fmt: 0 };
+            rc = regs.B64;
+        } else {
+            s.fail("compare: no value operand");
+            return;
+        }
+    } else {
+        c = vtypes.classify(s.m, t);
+        rc = regs.class_of(s.m, t);
     }
-    let c = vtypes.classify(s.m, t);
     if c.k == vtypes.K_BOOL {
         if op != ir_text_terminals.IR_T_KW_EQ && op != ir_text_terminals.IR_T_KW_NE {
             s.fail("compare: bools compare by eq and ne only");
@@ -643,20 +685,22 @@ fn compare(s: &mut cx.Cx, op: u16, d: u32, ol: usize) {
         if op == ir_text_terminals.IR_T_KW_EQ { pred3(s, "not.pred ", d, d, cx.NONE); }
         return;
     }
-    let num = c.k == vtypes.K_INT || c.k == vtypes.K_CHAR || (c.k == vtypes.K_FLOAT && regs.is_reg(regs.class_of(s.m, t)));
+    let num = c.k == vtypes.K_INT || c.k == vtypes.K_CHAR || (c.k == vtypes.K_FLOAT && regs.is_reg(rc));
     let ptr_eq = c.k == vtypes.K_PTR && (op == ir_text_terminals.IR_T_KW_EQ || op == ir_text_terminals.IR_T_KW_NE);
     if !num && !ptr_eq {
         s.fail("compare: no PTX compare for this type");
         return;
     }
     let fl = c.k == vtypes.K_FLOAT;
+    // PTX `setp` requires the first source operand in a register when both are constants.
+    let a_reg = s.reg_of(ol, c, rc);
     s.op("setp.");
     bytes.push_str(&mut s.out, if op == ir_text_terminals.IR_T_KW_EQ then "eq" else if op == ir_text_terminals.IR_T_KW_NE then (if fl then "neu" else "ne") else if op == ir_text_terminals.IR_T_KW_LT then "lt" else if op == ir_text_terminals.IR_T_KW_LE then "le" else if op == ir_text_terminals.IR_T_KW_GT then "gt" else "ge");
     cx.push_arith(&mut s.out, c);
     s.out.push(32);
     s.emit_reg(regs.PRED, d);
     s.sep();
-    s.emit_opnd(ol, c);
+    s.emit_reg(rc, a_reg);
     s.sep();
     s.emit_opnd(ol + 1, c);
     s.end();
@@ -948,6 +992,11 @@ fn emit_space_label(s: &mut cx.Cx, prefix: &str, id: usize) {
 
 // Converts generic `ptr_reg` if mixed-space is enabled, calls load in the winning space.
 fn load_from_ptr(s: &mut cx.Cx, sp: u8, c: vtypes.Cls, rc: u8, d: u32, ptr_reg: u32, off: u64) {
+    if sp == cx.SP_CONST {
+        let r_con = emit_cvta_to(s, "const", ptr_reg);
+        ld_space(s, ".const", c, rc, d, r_con, off);
+        return;
+    }
     if !s.has_mixed || sp == cx.SP_GLOBAL || sp == cx.SP_SHARED || sp == cx.SP_NONE {
         ld_space(s, space_suffix(sp), c, rc, d, ptr_reg, off);
         return;
@@ -960,12 +1009,10 @@ fn load_from_ptr(s: &mut cx.Cx, sp: u8, c: vtypes.Cls, rc: u8, d: u32, ptr_reg: 
     let id = s.out.len();
     let has_loc = (sp & cx.SP_LOCAL) != 0;
     let has_shr = (sp & cx.SP_SHARED) != 0;
-    if has_loc {
-        emit_isspacep_bra(s, "local", ptr_reg, "$L__LDL_", id);
-    }
-    if has_shr {
-        emit_isspacep_bra(s, "shared", ptr_reg, "$L__LDS_", id);
-    }
+    let has_con = (sp & cx.SP_CONST) != 0;
+    if has_loc { emit_isspacep_bra(s, "local", ptr_reg, "$L__LDL_", id); }
+    if has_shr { emit_isspacep_bra(s, "shared", ptr_reg, "$L__LDS_", id); }
+    if has_con { emit_isspacep_bra(s, "const", ptr_reg, "$L__LDC_", id); }
     let r_glo = emit_cvta_to(s, "global", ptr_reg);
     ld_space(s, ".global", c, rc, d, r_glo, off);
     emit_space_bra(s, "$L__LDD_", id);
@@ -973,14 +1020,18 @@ fn load_from_ptr(s: &mut cx.Cx, sp: u8, c: vtypes.Cls, rc: u8, d: u32, ptr_reg: 
         emit_space_label(s, "$L__LDL_", id);
         let r_loc = emit_cvta_to(s, "local", ptr_reg);
         ld_space(s, ".local", c, rc, d, r_loc, off);
-        if has_shr {
-            emit_space_bra(s, "$L__LDD_", id);
-        }
+        if has_shr || has_con { emit_space_bra(s, "$L__LDD_", id); }
     }
     if has_shr {
         emit_space_label(s, "$L__LDS_", id);
         let r_shr = emit_cvta_to(s, "shared", ptr_reg);
         ld_space(s, ".shared", c, rc, d, r_shr, off);
+        if has_con { emit_space_bra(s, "$L__LDD_", id); }
+    }
+    if has_con {
+        emit_space_label(s, "$L__LDC_", id);
+        let r_con = emit_cvta_to(s, "const", ptr_reg);
+        ld_space(s, ".const", c, rc, d, r_con, off);
     }
     emit_space_label(s, "$L__LDD_", id);
 }
@@ -1085,7 +1136,44 @@ fn store(s: &mut cx.Cx, po: usize, vo: usize) {
         }
         let sz = s.l.size(vt);
         if sz == 0 { return; }
-        if s.m.opnd_kind.as_slice()[vo] != model.O_VALUE {
+        let vkind = s.m.opnd_kind.as_slice()[vo];
+        if vkind == model.O_STR {
+            let (p_reg, len) = s.str_ptr_len(s.m.opnd_id.as_slice()[vo]);
+            if s.failed() { return; }
+            let len_reg = s.r.fresh(regs.B64);
+            s.op("mov.u64 ");
+            s.emit_reg(regs.B64, len_reg);
+            s.sep();
+            bytes.push_u64(&mut s.out, len);
+            s.end();
+            let wc = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: false, fmt: 0 };
+            store_to_ptr(s, sp, wc, ptr_reg, 0, regs.B64, p_reg);
+            store_to_ptr(s, sp, wc, ptr_reg, 8, regs.B64, len_reg);
+            return;
+        }
+        if vkind == model.O_CONST {
+            let (ck, chi, clo) = s.konst_i128(vo);
+            if ck == model.C_INT && chi == 0 && clo == 0 {
+                let al = s.l.alignment(vt);
+                let mut off: u64 = 0;
+                while off < sz {
+                    let w = cx.copy_step(sz - off, off, al);
+                    let wrc = cx.width_reg(w);
+                    let wc = vtypes.Cls.{ k: vtypes.K_INT, bits: (w * 8) as% u32, signed: false, fmt: 0 };
+                    let z = s.r.fresh(wrc);
+                    s.op("mov");
+                    bytes.push_str(&mut s.out, regs.reg_type(wrc));
+                    s.out.push(32);
+                    s.emit_reg(wrc, z);
+                    bytes.push_str(&mut s.out, ", 0");
+                    s.end();
+                    store_to_ptr(s, sp, wc, ptr_reg, off, wrc, z);
+                    off = off + w;
+                }
+                return;
+            }
+        }
+        if vkind != model.O_VALUE {
             s.fail("store: aggregate operand must be a value");
             return;
         }
@@ -1581,12 +1669,64 @@ fn ptx_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usiz
     s.fail("intrinsic has no PTX lowering");
 }
 
+fn op_slice_make(s: &mut cx.Cx, res: u32, ol: usize) {
+    let dst_id = s.agg_local(res);
+    if dst_id == cx.NONE { return; }
+    let pc = vtypes.Cls.{ k: vtypes.K_PTR, bits: 64, signed: false, fmt: 0 };
+    let uc = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: false, fmt: 0 };
+    let pr = s.reg_of(ol, pc, regs.B64);
+    let lr = s.reg_of(ol + 1, uc, regs.B64);
+    s.op("st.local.u64 [");
+    regs.push_local(&mut s.out, dst_id);
+    bytes.push_str(&mut s.out, "], ");
+    s.emit_reg(regs.B64, pr);
+    s.end();
+    s.op("st.local.u64 [");
+    regs.push_local(&mut s.out, dst_id);
+    bytes.push_str(&mut s.out, "+8], ");
+    s.emit_reg(regs.B64, lr);
+    s.end();
+}
+
+fn op_slice_part(s: &mut cx.Cx, is_ptr: bool, d: u32, ol: usize) {
+    let okind = s.m.opnd_kind.as_slice()[ol];
+    if okind == model.O_STR {
+        let (p_reg, len) = s.str_ptr_len(s.m.opnd_id.as_slice()[ol]);
+        if s.failed() { return; }
+        s.op("mov.u64 ");
+        s.emit_reg(regs.B64, d);
+        s.sep();
+        if is_ptr {
+            s.emit_reg(regs.B64, p_reg);
+        } else {
+            bytes.push_u64(&mut s.out, len);
+        }
+        s.end();
+        return;
+    }
+    if okind != model.O_VALUE {
+        s.fail("slice part: slice value or string literal");
+        return;
+    }
+    let src_id = s.agg_local(s.m.opnd_id.as_slice()[ol]);
+    if src_id == cx.NONE { return; }
+    s.op("ld.local.u64 ");
+    s.emit_reg(regs.B64, d);
+    bytes.push_str(&mut s.out, ", [");
+    regs.push_local(&mut s.out, src_id);
+    if !is_ptr { bytes.push_str(&mut s.out, "+8"); }
+    s.out.push(93);
+    s.end();
+}
+
 // `addr.field p i` (p plus the field's offset) and `addr.elem p i` (p plus i times the element
 // size, wrapping), the sizes and offsets from `be.layout`.
 fn address(s: &mut cx.Cx, elem: bool, ty: u32, d: u32, ol: usize) {
     let pt = s.oty(ol);
     let base = vtypes.pointee(s.m, pt);
-    if base == vtypes.NONE || vtypes.classify(s.m, pt).k != vtypes.K_PTR {
+    let pc = vtypes.classify(s.m, pt);
+    let is_fat = elem && pc.k == vtypes.K_FAT;
+    if base == vtypes.NONE || (pc.k != vtypes.K_PTR && !is_fat) {
         s.fail("address op: a thin pointer");
         return;
     }
@@ -1619,11 +1759,23 @@ fn address(s: &mut cx.Cx, elem: bool, ty: u32, d: u32, ol: usize) {
         }
         step = s.l.size(et);
     }
+    let mut p_reg = 0u32;
+    if is_fat {
+        let src_id = s.agg_local(s.m.opnd_id.as_slice()[ol]);
+        if src_id == cx.NONE { return; }
+        p_reg = s.r.fresh(regs.B64);
+        s.op("ld.local.u64 ");
+        s.emit_reg(regs.B64, p_reg);
+        bytes.push_str(&mut s.out, ", [");
+        regs.push_local(&mut s.out, src_id);
+        s.out.push(93);
+        s.end();
+    }
     if !elem || k == model.C_INT {
         s.op("add.u64 ");
         s.emit_reg(regs.B64, d);
         s.sep();
-        s.emit_opnd(ol, u);
+        if is_fat { s.emit_reg(regs.B64, p_reg); } else { s.emit_opnd(ol, u); }
         s.sep();
         cx.push_int(&mut s.out, u, if elem then b *% step else step);
         s.end();
@@ -1640,6 +1792,6 @@ fn address(s: &mut cx.Cx, elem: bool, ty: u32, d: u32, ol: usize) {
     s.sep();
     cx.push_int(&mut s.out, u, step);
     s.sep();
-    s.emit_opnd(ol, u);
+    if is_fat { s.emit_reg(regs.B64, p_reg); } else { s.emit_opnd(ol, u); }
     s.end();
 }

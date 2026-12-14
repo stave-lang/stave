@@ -836,7 +836,7 @@ impl mb.Builder {
             self.project(m, mir.PJ_ELEMS, 0, st);
         } else if tag == types.TK_ADT && x.sg.gpu.gt.present() {
             let adt = x.sg.cx.tab.a_of(bt);
-            if adt != x.sg.gpu.gt.out_ty && adt != x.sg.gpu.gt.atomic_out && adt != x.sg.gpu.gt.shared {
+            if adt != x.sg.gpu.gt.in_ty && adt != x.sg.gpu.gt.out_ty && adt != x.sg.gpu.gt.atomic_out && adt != x.sg.gpu.gt.shared {
                 self.unknown(mir.Q_INDEX);
                 return;
             }

@@ -16,7 +16,8 @@ pub const SP_NONE: u8 = 0;
 pub const SP_GLOBAL: u8 = 1;
 pub const SP_LOCAL: u8 = 2;
 pub const SP_SHARED: u8 = 4;
-const SP_ALL: u8 = SP_GLOBAL | SP_LOCAL | SP_SHARED;
+pub const SP_CONST: u8 = 8;
+const SP_ALL: u8 = SP_GLOBAL | SP_LOCAL | SP_SHARED | SP_CONST;
 
 pub view struct Cx {
     pub m: &model.Module,
@@ -39,6 +40,7 @@ pub view struct Cx {
     pub val_sp: vec.Vec<u8>,
     pub ins_slot: vec.Vec<u32>,
     pub has_mixed: bool,
+    pub str_used: vec.Vec<bool>,
 }
 
 impl Cx {
@@ -227,19 +229,45 @@ impl Cx {
         }
     }
 
-    // Zero-fills `sz` bytes at `.local` buffer `dst_id`.
-    pub fn zero_local(&mut self, dst_id: u32, sz: u64, al: u64) {
+    // Emits pointer and byte length for string literal `sid` (`cvta.const.u64` or `0` if empty).
+    pub fn str_ptr_len(&mut self, sid: u32) -> (u32, u64) {
+        let idx = sid as usize;
+        if idx >= self.m.strs.rows() {
+            self.fail("string constant out of range");
+            return (0, 0);
+        }
+        let len = self.m.strs.row_len(idx) as u64;
+        let p = self.r.fresh(regs.B64);
+        if len == 0 {
+            self.op("mov.u64 ");
+            self.emit_reg(regs.B64, p);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+            return (p, 0);
+        }
+        self.str_used.as_mut_slice()[idx] = true;
+        self.op("cvta.const.u64 ");
+        self.emit_reg(regs.B64, p);
+        bytes.push_str(&mut self.out, ", __stave_str_");
+        bytes.push_u64(&mut self.out, sid as u64);
+        self.end();
+        return (p, len);
+    }
+
+    // Zero-fills `sz` bytes at `.local` buffer `dst_id + dst_off`.
+    pub fn zero_local_at(&mut self, dst_id: u32, dst_off: u64, sz: u64, al: u64) {
         let mut off: u64 = 0;
         while off < sz {
             let rem = sz - off;
-            let w = copy_step(rem, off, al);
+            let d_off = dst_off + off;
+            let w = copy_step(rem, d_off, al);
             self.op("st.local");
             push_uwidth(&mut self.out, w);
             bytes.push_str(&mut self.out, " [");
             regs.push_local(&mut self.out, dst_id);
-            if off > 0 {
+            if d_off > 0 {
                 self.out.push(43);
-                bytes.push_u64(&mut self.out, off);
+                bytes.push_u64(&mut self.out, d_off);
             }
             bytes.push_str(&mut self.out, "], 0");
             self.end();
@@ -247,22 +275,62 @@ impl Cx {
         }
     }
 
+    // Zero-fills `sz` bytes at `.local` buffer `dst_id`.
+    pub fn zero_local(&mut self, dst_id: u32, sz: u64, al: u64) {
+        self.zero_local_at(dst_id, 0, sz, al);
+    }
+
     // Stores value/constant operand `o` of IR type `t` into `.local` buffer `dst_id + off`.
     pub fn store_to_local(&mut self, o: usize, t: u32, dst_id: u32, off: u64) {
-        if self.m.opnd_kind.as_slice()[o] == model.O_VALUE {
+        let okind = self.m.opnd_kind.as_slice()[o];
+        if okind == model.O_VALUE {
             let sv = self.m.opnd_id.as_slice()[o];
             if !self.is_reg(sv) {
                 let s_id = self.agg_local(sv);
-                if s_id != NONE && dst_id != NONE {
+                if s_id != NONE && dst_id != NONE && (s_id != dst_id || off != 0) {
                     self.copy_local_local(dst_id, off, s_id, 0, self.l.size(t), self.l.alignment(t));
                 }
                 return;
             }
         }
         if dst_id == NONE { return; }
+        if okind == model.O_STR {
+            let (p_reg, len) = self.str_ptr_len(self.m.opnd_id.as_slice()[o]);
+            if self.failed() { return; }
+            self.op("st.local.u64 [");
+            regs.push_local(&mut self.out, dst_id);
+            if off > 0 {
+                self.out.push(43);
+                bytes.push_u64(&mut self.out, off);
+            }
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(regs.B64, p_reg);
+            self.end();
+            let len_reg = self.r.fresh(regs.B64);
+            self.op("mov.u64 ");
+            self.emit_reg(regs.B64, len_reg);
+            self.sep();
+            bytes.push_u64(&mut self.out, len);
+            self.end();
+            self.op("st.local.u64 [");
+            regs.push_local(&mut self.out, dst_id);
+            self.out.push(43);
+            bytes.push_u64(&mut self.out, off + 8);
+            bytes.push_str(&mut self.out, "], ");
+            self.emit_reg(regs.B64, len_reg);
+            self.end();
+            return;
+        }
         let c = vtypes.classify(self.m, t);
         let rc = regs.class_of(self.m, t);
         if !regs.is_reg(rc) {
+            if okind == model.O_CONST && regs.is_agg_type(self.m, self.l, t) {
+                let (ck, chi, clo) = self.konst_i128(o);
+                if ck == model.C_INT && chi == 0 && clo == 0 {
+                    self.zero_local_at(dst_id, off, self.l.size(t), self.l.alignment(t));
+                    return;
+                }
+            }
             self.fail("store_to_local: non-register scalar");
             return;
         }
@@ -419,7 +487,7 @@ impl Cx {
                     if op == ir_text_terminals.IR_T_KW_STORE && on >= 2 {
                         let p = if m.opnd_kind.as_slice()[ol] == model.O_VALUE then m.opnd_id.as_slice()[ol] else NONE;
                         let vo = ol + 1;
-                        let vsp = if m.opnd_kind.as_slice()[vo] == model.O_VALUE then (vs[m.opnd_id.as_slice()[vo] as usize] | ags[m.opnd_id.as_slice()[vo] as usize]) else SP_NONE;
+                        let vsp = if m.opnd_kind.as_slice()[vo] == model.O_VALUE then (vs[m.opnd_id.as_slice()[vo] as usize] | ags[m.opnd_id.as_slice()[vo] as usize]) else if m.opnd_kind.as_slice()[vo] == model.O_STR then SP_CONST else SP_NONE;
                         if p != NONE {
                             let sk = vsl[p as usize];
                             if sk == NONE - 1 || (sk == NONE && (vs[p as usize] & SP_LOCAL) != 0) {
@@ -446,8 +514,9 @@ impl Cx {
                     if op == ir_text_terminals.IR_T_ADDR_DOT_FIELD || op == ir_text_terminals.IR_T_ADDR_DOT_ELEM || op == ir_text_terminals.IR_T_KW_CAST || op == ir_text_terminals.IR_T_CAST_DOT_WRAP {
                         if on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                             let s = m.opnd_id.as_slice()[ol] as usize;
-                            if (vs[r] | vs[s]) != vs[r] {
-                                vs[r] = vs[r] | vs[s];
+                            let u = vs[s] | ags[s];
+                            if (vs[r] | u) != vs[r] {
+                                vs[r] = vs[r] | u;
                                 ch = true;
                             }
                             if vsl[s] != NONE && vsl[r] != vsl[s] {
@@ -477,7 +546,12 @@ impl Cx {
                         }
                     } else if op == ir_text_terminals.IR_T_KW_SELECT && on >= 3 {
                         for k in 1..3usize {
-                            if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                            if m.opnd_kind.as_slice()[ol + k] == model.O_STR {
+                                if (ags[r] | SP_CONST) != ags[r] {
+                                    ags[r] = ags[r] | SP_CONST;
+                                    ch = true;
+                                }
+                            } else if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
                                 let s = m.opnd_id.as_slice()[ol + k] as usize;
                                 if (vs[r] | vs[s]) != vs[r] {
                                     vs[r] = vs[r] | vs[s];
@@ -496,13 +570,34 @@ impl Cx {
                         }
                     } else if op == ir_text_terminals.IR_T_KW_MAKE || op == ir_text_terminals.IR_T_KW_SET || op == ir_text_terminals.IR_T_ENUM_DOT_MAKE {
                         for k in 0..on {
-                            if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                            if m.opnd_kind.as_slice()[ol + k] == model.O_STR {
+                                if (ags[r] | SP_CONST) != ags[r] {
+                                    ags[r] = ags[r] | SP_CONST;
+                                    ch = true;
+                                }
+                            } else if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
                                 let s = m.opnd_id.as_slice()[ol + k] as usize;
                                 let u = vs[s] | ags[s];
                                 if (ags[r] | u) != ags[r] {
                                     ags[r] = ags[r] | u;
                                     ch = true;
                                 }
+                            }
+                        }
+                    } else if op == ir_text_terminals.IR_T_SLICE_DOT_MAKE {
+                        if on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                            let s = m.opnd_id.as_slice()[ol] as usize;
+                            if (ags[r] | vs[s]) != ags[r] {
+                                ags[r] = ags[r] | vs[s];
+                                ch = true;
+                            }
+                        }
+                    } else if op == ir_text_terminals.IR_T_SLICE_DOT_PTR {
+                        if on >= 1 {
+                            let u = if m.opnd_kind.as_slice()[ol] == model.O_STR then SP_CONST else if m.opnd_kind.as_slice()[ol] == model.O_VALUE then ags[m.opnd_id.as_slice()[ol] as usize] else SP_NONE;
+                            if (vs[r] | u) != vs[r] {
+                                vs[r] = vs[r] | u;
+                                ch = true;
                             }
                         }
                     } else if op == ir_text_terminals.IR_T_KW_GET || op == ir_text_terminals.IR_T_ENUM_DOT_GET {
@@ -566,9 +661,17 @@ impl Cx {
                     let to = m.tgt_opnd_lo.as_slice()[t] as usize;
                     let pn = m.tgt_opnd_n.as_slice()[t] as usize;
                     for k in 0..pn {
-                        if m.opnd_kind.as_slice()[to + k] != model.O_VALUE { continue; }
-                        let s = m.opnd_id.as_slice()[to + k] as usize;
+                        let okind = m.opnd_kind.as_slice()[to + k];
                         let d = plo + k;
+                        if okind == model.O_STR {
+                            if (ags[d] | SP_CONST) != ags[d] {
+                                ags[d] = ags[d] | SP_CONST;
+                                ch = true;
+                            }
+                            continue;
+                        }
+                        if okind != model.O_VALUE { continue; }
+                        let s = m.opnd_id.as_slice()[to + k] as usize;
                         if (vs[d] | vs[s]) != vs[d] {
                             vs[d] = vs[d] | vs[s];
                             ch = true;
@@ -608,7 +711,7 @@ impl Cx {
                 let ol = m.ins_opnd_lo.as_slice()[i] as usize;
                 if m.opnd_kind.as_slice()[ol] == model.O_VALUE {
                     let sp = vs[m.opnd_id.as_slice()[ol] as usize];
-                    if sp != SP_GLOBAL && sp != SP_LOCAL && sp != SP_SHARED && sp != SP_NONE {
+                    if sp != SP_GLOBAL && sp != SP_LOCAL && sp != SP_SHARED && sp != SP_CONST && sp != SP_NONE {
                         self.has_mixed = true;
                         return;
                     }

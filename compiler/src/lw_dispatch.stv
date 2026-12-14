@@ -17,6 +17,8 @@ import std.vec;
 
 const NONE: u32 = lw.NONE;
 
+const CUDA_BIT: u64 = 1u64 << 23;
+const NO_CUDA_BIT: u64 = 1u64 << 62;
 const TRACE_BIT: u64 = 1u64 << 63;
 
 fn disp_target_ok(x: &lw.In, ii: &inst.In, t: u32) -> bool {
@@ -169,12 +171,28 @@ impl lw.Lower {
             for i in 0..test_decls.len() {
                 let mask = test_masks.as_slice()[i];
                 let t = test_decls.as_slice()[i];
+                if (mask & CUDA_BIT) != 0 && x.kn.gpu_available == NONE { continue; }
                 let hit = self.create_block();
                 let next = self.create_block();
-                let mv = self.int(mask);
-                let msk = self.op2(irt.IR_T_KW_AND, u64t, w, mv);
-                let cmp = self.op2(irt.IR_T_KW_EQ, bt, msk, mv);
-                self.cbr(cmp, hit, empty.as_slice(), next, empty.as_slice());
+                if (mask & CUDA_BIT) != 0 {
+                    let gp = x.kn.gpu_available;
+                    let probe_blk = self.create_block();
+                    let req = mask & ~CUDA_BIT;
+                    let mv = self.int(req | NO_CUDA_BIT);
+                    let want = self.int(req);
+                    let msk = self.op2(irt.IR_T_KW_AND, u64t, w, mv);
+                    let cpu_ok = self.op2(irt.IR_T_KW_EQ, bt, msk, want);
+                    self.cbr(cpu_ok, probe_blk, empty.as_slice(), next, empty.as_slice());
+                    self.switch_to(probe_blk);
+                    let gf = self.req_inst(x, gp, none32.as_slice());
+                    let avail = self.emit_call(x, gf, empty.as_slice(), self.ret_of(bt), NONE);
+                    self.cbr(avail, hit, empty.as_slice(), next, empty.as_slice());
+                } else {
+                    let mv = self.int(mask);
+                    let msk = self.op2(irt.IR_T_KW_AND, u64t, w, mv);
+                    let cmp = self.op2(irt.IR_T_KW_EQ, bt, msk, mv);
+                    self.cbr(cmp, hit, empty.as_slice(), next, empty.as_slice());
+                }
                 self.switch_to(hit);
                 self.trace_arm(x, d, w, t);
                 self.tail_call(x, t, none32.as_slice(), par_ops.as_slice(), ret);

@@ -62,7 +62,8 @@ pub const CUDA: u64 = 1 << 23;
 
 pub const NFEATURES: usize = 24;
 
-// The bit no feature uses: dispatch tracing is on. Dispatch bodies test it; std.cpu clears it.
+// Internal dispatch bits masked out of `std.cpu.features()`.
+pub const NO_CUDA: u64 = 1 << 62;
 pub const TRACE: u64 = 1 << 63;
 
 // The feature names in bit order, one space apart (a test checks them against the compiler).
@@ -129,7 +130,9 @@ fn init() {
     if detected & base != base { unsupported(base & ~detected); }
     // The removed set is closed upward, so the masked word stays closed downward; it holds no
     // baseline feature, since the baseline is closed downward.
-    let mut w = detected & ~env_removed(base);
+    let removed = env_removed(base);
+    let mut w = detected & ~removed;
+    if (removed & CUDA) != 0 && (base & CUDA) == 0 { w = w | NO_CUDA; }
     if env_trace() { w = w | TRACE; }
     unsafe("init runs once, before main and before any other thread exists (its obligation), so no other access to WORD overlaps this write") {
         WORD = w;

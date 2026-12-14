@@ -134,3 +134,52 @@ test fn e1111_tile_invalidation_across_collectives() {
     let rg = test_gpu_space.check_src(good.as_str());
     debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "copy before collective and fresh tile_load per loop iteration pass");
 }
+
+test fn e1104_nested_err_match_arm_order_and_wildcards() {
+    let mut good = string.String.new();
+    good.push_str("import std.gpu;\n");
+    good.push_str("kernel fn k(t: gpu.Thread1, y: gpu.Out<u32>) {\n");
+    good.push_str("    match y.at(t) { Option.Some(p) => { *p = 1u32; } Option.None => {} }\n}\n");
+    good.push_str("fn ok_first(s: &gpu.Stream, y: &mut gpu.Buf<u32>) {\n");
+    good.push_str("    match k.launch(s, gpu.Grid1.cover(4, 32), y) {\n");
+    good.push_str("        Result.Ok(l) => { let _ = l.wait(); }\n");
+    good.push_str("        Result.Err(gpu.Error.LaunchConfig.{ kernel_name: _, limit: _, value: _, max: _ }) => {}\n");
+    good.push_str("        Result.Err(_) => {}\n    }\n}\n");
+    good.push_str("fn ok_middle(s: &gpu.Stream, y: &mut gpu.Buf<u32>) {\n");
+    good.push_str("    match k.launch(s, gpu.Grid1.cover(4, 32), y) {\n");
+    good.push_str("        Result.Err(gpu.Error.LaunchConfig.{ kernel_name: _, limit: _, value: _, max: _ }) => {}\n");
+    good.push_str("        Result.Ok(l) => { let _ = l.wait(); }\n");
+    good.push_str("        Result.Err(_) => {}\n    }\n}\n");
+    good.push_str("fn ok_last(s: &gpu.Stream, y: &mut gpu.Buf<u32>) {\n");
+    good.push_str("    match k.launch(s, gpu.Grid1.cover(4, 32), y) {\n");
+    good.push_str("        Result.Err(gpu.Error.LaunchConfig.{ kernel_name: _, limit: _, value: _, max: _ }) => {}\n");
+    good.push_str("        Result.Err(_) => {}\n");
+    good.push_str("        Result.Ok(l) => { let _ = l.wait(); }\n    }\n}\n");
+    good.push_str("fn ok_wild_after(s: &gpu.Stream, y: &mut gpu.Buf<u32>) {\n");
+    good.push_str("    match k.launch(s, gpu.Grid1.cover(4, 32), y) {\n");
+    good.push_str("        Result.Ok(l) => { let _ = l.wait(); }\n");
+    good.push_str("        _ => {}\n    }\n}\n");
+    good.push_str("fn main() {\n    let _ = (ok_first, ok_middle, ok_last, ok_wild_after);\n}\n");
+    let rg = test_gpu_space.check_src(good.as_str());
+    debug.assert(rg.code == fmt_cmd.EXIT_OK && rg.err.len() == 0, "Result.Err nested and wildcard match arms emit no false E1104 regardless of order");
+
+    let mut bad = string.String.new();
+    bad.push_str("import std.gpu;\n");
+    bad.push_str("kernel fn k(t: gpu.Thread1, y: gpu.Out<u32>) {\n");
+    bad.push_str("    match y.at(t) { Option.Some(p) => { *p = 1u32; } Option.None => {} }\n}\n");
+    bad.push_str("fn drop_ok_wild(s: &gpu.Stream, y: &mut gpu.Buf<u32>) {\n");
+    bad.push_str("    match k.launch(s, gpu.Grid1.cover(4, 32), y) {\n");
+    bad.push_str("        Result.Err(_) => {}\n        Result.Ok(_) => {}\n    }\n}\n");
+    bad.push_str("fn drop_ok_bind(s: &gpu.Stream, y: &mut gpu.Buf<u32>) {\n");
+    bad.push_str("    match k.launch(s, gpu.Grid1.cover(4, 32), y) {\n");
+    bad.push_str("        Result.Err(_) => {}\n        Result.Ok(_l) => {}\n    }\n}\n");
+    bad.push_str("fn drop_all_wild(s: &gpu.Stream, y: &mut gpu.Buf<u32>) {\n");
+    bad.push_str("    match k.launch(s, gpu.Grid1.cover(4, 32), y) {\n        _ => {}\n    }\n}\n");
+    bad.push_str("fn drop_guarded_ok(s: &gpu.Stream, y: &mut gpu.Buf<u32>, c: bool) {\n");
+    bad.push_str("    match k.launch(s, gpu.Grid1.cover(4, 32), y) {\n");
+    bad.push_str("        Result.Ok(l) if c => { let _ = l.wait(); }\n        _ => {}\n    }\n}\n");
+    bad.push_str("fn main() {\n    let _ = (drop_ok_wild, drop_ok_bind, drop_all_wild, drop_guarded_ok);\n}\n");
+    let rb = test_gpu_space.check_src(bad.as_str());
+    debug.assert(rb.code == fmt_cmd.EXIT_USER, "unwaited Result.Ok and catch-all wildcards exit user");
+    debug.assert(test_gpu_space.count_code(&rb.observed, 0, 1104) == 4, "Ok(_), unwaited Ok(_l), bare _, and guarded Ok fallback emit 4 E1104");
+}

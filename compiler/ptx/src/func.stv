@@ -70,6 +70,10 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
             return Result.Err(why);
         }
     }
+    let mut su = vec.Vec::<bool>.with_capacity(m.strs.rows());
+    for _ in 0..m.strs.rows() {
+        su.push(false);
+    }
     let mut s = cx.Cx.{
         m: m,
         l: l,
@@ -87,6 +91,7 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
         val_sp: vec.Vec::<u8>.new(),
         ins_slot: vec.Vec::<u32>.new(),
         has_mixed: false,
+        str_used: su,
     };
     let bd = blocks.body(m, f);
     s.analyze_spaces();
@@ -132,10 +137,29 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
     bytes.push_str(out, "\n)\n{\n");
     s.r.decls(out);
     checks.decls(&s, out);
+    emit_str_decls(&s, out);
     out.push(10);
     out.extend_from_slice(s.out.as_slice());
     bytes.push_str(out, "}\n");
     return Result.Ok(());
+}
+
+fn emit_str_decls(s: &cx.Cx, out: &mut vec.Vec<u8>) {
+    for sid in 0..s.str_used.len() {
+        if !s.str_used.as_slice()[sid] { continue; }
+        let row = s.m.strs.row(sid);
+        if row.len() == 0 { continue; }
+        bytes.push_str(out, "\t.const .align 1 .b8 __stave_str_");
+        bytes.push_u64(out, sid as u64);
+        out.push(91);
+        bytes.push_u64(out, row.len() as u64);
+        bytes.push_str(out, "] = {");
+        for k in 0..row.len() {
+            if k > 0 { bytes.push_str(out, ", "); }
+            bytes.push_u64(out, row[k] as u64);
+        }
+        bytes.push_str(out, "};\n");
+    }
 }
 
 // One `.param` declaration for parameter k of type t: scalar memory type, or `.align A .b8
@@ -299,9 +323,12 @@ fn copies(s: &mut cx.Cx, bd: &blocks.Body, t: usize) {
             if d_id == cx.NONE { continue; }
             let ty = s.vty(p);
             let sv = src.as_slice()[k];
-            let s_id = if sv != cx.NONE then sv else if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE then s.agg_local(m.opnd_id.as_slice()[ol + k]) else cx.NONE;
-            if s_id != cx.NONE && s_id != d_id {
-                s.copy_local_local(d_id, 0, s_id, 0, s.l.size(ty), s.l.alignment(ty));
+            if sv != cx.NONE {
+                if sv != d_id {
+                    s.copy_local_local(d_id, 0, sv, 0, s.l.size(ty), s.l.alignment(ty));
+                }
+            } else {
+                s.store_to_local(ol + k, ty, d_id, 0);
             }
             continue;
         }
