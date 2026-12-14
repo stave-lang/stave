@@ -236,10 +236,13 @@ fn unfenced_observers(fa: &Facts, b: &lw_emit_st.St, at: &mut vec.Vec<u64>) {
 }
 
 // Places the fences of body b (every block reached); how many it inserted.
-fn fences(b: &mut lw_emit_st.St) -> u32 {
+pub fn fences(b: &mut lw_emit_st.St) -> u32 {
     let mut any = false;
     for i in 0..b.i_op.len() {
-        if is_stream_store(b.i_op.as_slice()[i]) { any = true; }
+        if is_stream_store(b.i_op.as_slice()[i]) {
+            any = true;
+            break;
+        }
     }
     if !any { return 0; }
     let mut total: u32 = 0;

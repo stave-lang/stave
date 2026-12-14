@@ -6,17 +6,59 @@
 // a `lw.OW_*`, oa: its node, part index, or statement, first and last: the tokens of a
 // temporary's value).
 import consteval;
+import decls;
 import generated.node_kinds;
 import lw;
 import lw_fn_st;
 import mir;
 import tc_rows;
 import ir.types;
+import prims.col;
 
 const NONE: u32 = lw.NONE;
+const TOMB: u32 = 0xFFFF_FFFE;
+const NEXT_END: u32 = 0x3FFF_FFFF;
+const NEXT_MASK: u32 = 0x3FFF_FFFF;
 
 const K_IF_EXPR: u8 = node_kinds.KIND_IF_EXPR;
 const K_IF_STMT: u8 = node_kinds.KIND_IF_STMT;
+
+fn pow2_at_least(need: usize, min_cap: usize) -> usize {
+    let mut cap = min_cap;
+    while cap < need {
+        cap = cap * 2;
+    }
+    return cap;
+}
+
+fn mix_u64(h: u64, x: u64) -> u64 {
+    let mut t = (h ^ x) *% 0x9e37_79b9_7f4a_7c15;
+    t = t ^ (t >> 29);
+    return t *% 0xbf58_476d_1ce4_e5b9;
+}
+
+fn hash_u32(k: u32) -> usize {
+    let t = mix_u64(0x243f_6a88_85a3_08d3, k as u64);
+    return (t ^ (t >> 32)) as usize;
+}
+
+fn hash3(a: u32, b: u32, c: u32) -> usize {
+    let mut h = mix_u64(0x1319_8a2e_0370_7344, ((a as u64) << 32) | (b as u64));
+    h = mix_u64(h, c as u64);
+    return (h ^ (h >> 32)) as usize;
+}
+
+fn hash4(k: u8, a: u32, b: u32, c: u32) -> usize {
+    let mut h = mix_u64(0xa409_3822_299f_31d0, ((k as u64) << 32) | (a as u64));
+    h = mix_u64(h, ((b as u64) << 32) | (c as u64));
+    return (h ^ (h >> 32)) as usize;
+}
+
+fn hash6(pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) -> usize {
+    let mut h = mix_u64(((pk as u64) << 8) | (ok as u64), ((ptok as u64) << 32) | (oa as u64));
+    h = mix_u64(h, ((first as u64) << 32) | (last as u64));
+    return (h ^ (h >> 32)) as usize;
+}
 
 // Whether row r of m has point (pk, ptok) and owner (ok, oa, first, last).
 fn row_is(m: &mir.Mir, r: usize, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) -> bool {
@@ -110,23 +152,29 @@ impl lw.Lower {
         return false;
     }
 
+    // First row offset `r - lo` matching key `(pk, ptok, ok, oa, first, last)`, or `NEXT_END`.
+    fn sched_head(&self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) -> u32 {
+        if self.s_drop.g_blk.len() == 0 { return NEXT_END; }
+        let mask = self.s_drop.g_blk.len() - 1;
+        let h = hash6(pk, ptok, ok, oa, first, last) & mask;
+        let lo = self.s_drop.lo as usize;
+        let gvi = self.s_drop.g_vi.as_slice();
+        let mut cur = self.s_drop.g_blk.as_slice()[h];
+        while cur != NEXT_END {
+            if row_is(x.mr, lo + cur as usize, pk, ptok, ok, oa, first, last) {
+                return cur;
+            }
+            cur = gvi[cur as usize] & NEXT_MASK;
+        }
+        return NEXT_END;
+    }
+
     // The joined `mir.RUNS_*` answer across all reached rows of (pk, ptok, ok, oa, first, last)
     // in `lo..hi`, or 0 when no path from the entry reaches it.
     fn sched_runs(&self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) -> u8 {
-        let lo = self.s_drop.lo as usize;
-        let hi = self.s_drop.hi as usize;
-        let mut out: u8 = 0;
-        for r in lo..hi {
-            if !row_is(x.mr, r, pk, ptok, ok, oa, first, last) { continue; }
-            let rn = x.mr.d_runs.as_slice()[r];
-            if rn != mir.RUNS_ALWAYS && rn != mir.RUNS_NEVER && rn != mir.RUNS_FLAG { continue; }
-            if out == 0 {
-                out = rn;
-            } else if out != rn {
-                out = mir.RUNS_FLAG;
-            }
-        }
-        return out;
+        let cur = self.sched_head(x, pk, ptok, ok, oa, first, last);
+        if cur == NEXT_END { return 0; }
+        return (self.s_drop.g_vi.as_slice()[cur as usize] >> 30) as% u8;
     }
 
     // Populates the MIR drop range `lo..hi`, the dead arms, and the kept/flag columns when
@@ -134,6 +182,90 @@ impl lw.Lower {
     fn ensure_sched(&mut self, x: &lw.In) -> bool {
         if !self.s_drop.ready { self.init_sched(x); }
         return self.s_drop.has_sched;
+    }
+
+    fn build_sched_index(&mut self, x: &lw.In) {
+        let lo = self.s_drop.lo as usize;
+        let hi = self.s_drop.hi as usize;
+        let n = hi - lo;
+        self.s_drop.g_blk.clear();
+        self.s_drop.g_vi.clear();
+        if n == 0 { return; }
+        let _ = col.ids(n);
+        if n > NEXT_END as usize {
+            self.internal(NONE, "drop schedule overflow");
+            return;
+        }
+        let cap = pow2_at_least(n * 2, 16);
+        self.s_drop.g_blk.resize(cap, NEXT_END);
+        self.s_drop.g_vi.resize(n, NEXT_END);
+        let mask = cap - 1;
+        let gbk = self.s_drop.g_blk.as_mut_slice();
+        let gvi = self.s_drop.g_vi.as_mut_slice();
+        let dpt = x.mr.d_point.as_slice();
+        let dat = x.mr.d_at.as_slice();
+        let dow = x.mr.d_owner.as_slice();
+        let doa = x.mr.d_oa.as_slice();
+        let dfr = x.mr.d_from.as_slice();
+        let dto = x.mr.d_to.as_slice();
+        let drn = x.mr.d_runs.as_slice();
+        let mut idx = n;
+        while idx > 0 {
+            idx = idx - 1;
+            let r = lo + idx;
+            let pk = dpt[r];
+            let ptok = dat[r];
+            let ok = dow[r];
+            let oa = doa[r];
+            let first = dfr[r];
+            let last = dto[r];
+            let h = hash6(pk, ptok, ok, oa, first, last) & mask;
+            let head = gbk[h];
+            let rn = drn[r];
+            let mut joined: u32 = if rn == mir.RUNS_ALWAYS || rn == mir.RUNS_NEVER || rn == mir.RUNS_FLAG then rn as u32 else 0u32;
+            let mut cur = head;
+            while cur != NEXT_END {
+                if row_is(x.mr, lo + cur as usize, pk, ptok, ok, oa, first, last) {
+                    let prev_rn = gvi[cur as usize] >> 30;
+                    if joined == 0 {
+                        joined = prev_rn;
+                    } else if prev_rn != 0 && joined != prev_rn {
+                        joined = mir.RUNS_FLAG as u32;
+                    }
+                    break;
+                }
+                cur = gvi[cur as usize] & NEXT_MASK;
+            }
+            gvi[idx] = (joined << 30) | head;
+            gbk[h] = idx as% u32;
+        }
+    }
+
+    fn build_flag_index(&mut self, x: &lw.In, flag_cnt: usize) {
+        self.s_drop.g_fts.clear();
+        self.s_drop.g_flos.clear();
+        if flag_cnt == 0 { return; }
+        let lo = self.s_drop.lo as usize;
+        let hi = self.s_drop.hi as usize;
+        let n = hi - lo;
+        let cap = pow2_at_least(flag_cnt * 2, 16);
+        let mask = cap - 1;
+        self.s_drop.g_fts.resize(cap, NONE);
+        self.s_drop.g_flos.resize(n, NONE);
+        let fts = self.s_drop.g_fts.as_mut_slice();
+        let flos = self.s_drop.g_flos.as_mut_slice();
+        let flg = self.s_drop.flag.as_slice();
+        let dhk = x.mr.d_hk.as_slice();
+        let dha = x.mr.d_ha.as_slice();
+        let dhf = x.mr.d_hf.as_slice();
+        let dht = x.mr.d_ht.as_slice();
+        for i in 0..n {
+            if !flg[i] { continue; }
+            let r = lo + i;
+            let h = hash4(dhk[r], dha[r], dhf[r], dht[r]) & mask;
+            flos[i] = fts[h];
+            fts[h] = i as% u32;
+        }
     }
 
     fn init_sched(&mut self, x: &lw.In) {
@@ -145,6 +277,10 @@ impl lw.Lower {
         self.s_drop.dead_o.clear();
         self.s_drop.dead_lo.clear();
         self.s_drop.dead_hi.clear();
+        self.s_drop.g_blk.clear();
+        self.s_drop.g_vi.clear();
+        self.s_drop.g_fts.clear();
+        self.s_drop.g_flos.clear();
         let mb = self.mir_body;
         if mb == NONE || (mb as usize) >= x.mr.bodies() || x.mr.state.as_slice()[mb as usize] != mir.S_OK {
             self.s_drop.has_sched = false;
@@ -166,17 +302,13 @@ impl lw.Lower {
         self.s_drop.lo = lo as% u32;
         self.s_drop.hi = hi as% u32;
         let n = hi - lo;
-        for _i in 0..n {
-            self.s_drop.kept.push(false);
-            self.s_drop.flag.push(false);
-        }
+        self.s_drop.kept.resize(n, false);
+        self.s_drop.flag.resize(n, false);
         if self.s_drop.asked.len() != n {
             self.s_drop.asked.clear();
             self.s_drop.consumed.clear();
-            for _i in 0..n {
-                self.s_drop.asked.push(false);
-                self.s_drop.consumed.push(false);
-            }
+            self.s_drop.asked.resize(n, false);
+            self.s_drop.consumed.resize(n, false);
         }
         if self.decl != NONE && self.g < x.tree.kind.len() {
             for r in self.cl_lo..self.cl_hi {
@@ -206,9 +338,19 @@ impl lw.Lower {
                 self.s_drop.cl_hi.as_mut_slice()[at] = hi_t;
             }
             let kind = x.tree.kind.as_slice();
+            let mut tk_cur: usize = 0;
             for r in self.lo..self.g + 1 {
                 if kind[r] != K_IF_STMT && kind[r] != K_IF_EXPR { continue; }
-                let v = self.const_cond(x, r as% u32);
+                let rn = r as% u32;
+                while tk_cur < self.tk_node.len() && self.tk_node.as_slice()[tk_cur] < rn {
+                    tk_cur = tk_cur + 1;
+                }
+                let mut v: u8 = 0;
+                if tk_cur < self.tk_node.len() && self.tk_node.as_slice()[tk_cur] == rn {
+                    v = self.tk_val.as_slice()[tk_cur];
+                } else {
+                    v = self.const_cond(x, rn);
+                }
                 if !self.going() { return; }
                 if v == lw.CC_NOT { continue; }
                 let arm = if v == lw.CC_TRUE then 2usize else 1usize;
@@ -222,6 +364,9 @@ impl lw.Lower {
                 }
             }
         }
+        self.build_sched_index(x);
+        if !self.going() { return; }
+        let mut flag_cnt: usize = 0;
         for r in lo..hi {
             let pk = x.mr.d_point.as_slice()[r];
             let ptok = x.mr.d_at.as_slice()[r];
@@ -235,24 +380,32 @@ impl lw.Lower {
             self.s_drop.kept.as_mut_slice()[r - lo] = true;
             if x.mr.d_hk.as_slice()[r] != mir.DO_NONE {
                 self.s_drop.flag.as_mut_slice()[r - lo] = true;
+                flag_cnt = flag_cnt + 1;
             }
         }
+        self.build_flag_index(x, flag_cnt);
     }
 
     // Whether owner key (ok, oa, first, last) has a drop flag in this instance. Without a
     // schedule, every owner of a body has one.
     pub fn has_owner_flag(&mut self, x: &lw.In, ok: u8, oa: u32, first: u32, last: u32) -> bool {
         if !self.ensure_sched(x) { return self.has_body; }
+        let fts = self.s_drop.g_fts.as_slice();
+        if fts.len() == 0 { return false; }
+        let flos = self.s_drop.g_flos.as_slice();
         let lo = self.s_drop.lo as usize;
-        let hi = self.s_drop.hi as usize;
-        for r in lo..hi {
-            if !self.s_drop.flag.as_slice()[r - lo] { continue; }
-            if x.mr.d_hk.as_slice()[r] == ok
-                && x.mr.d_ha.as_slice()[r] == oa
-                && x.mr.d_hf.as_slice()[r] == first
-                && x.mr.d_ht.as_slice()[r] == last {
+        let h = hash4(ok, oa, first, last) & (fts.len() - 1);
+        let dhk = x.mr.d_hk.as_slice();
+        let dha = x.mr.d_ha.as_slice();
+        let dhf = x.mr.d_hf.as_slice();
+        let dht = x.mr.d_ht.as_slice();
+        let mut cur = fts[h];
+        while cur != NONE {
+            let r = lo + cur as usize;
+            if dhk[r] == ok && dha[r] == oa && dhf[r] == first && dht[r] == last {
                 return true;
             }
+            cur = flos[cur as usize];
         }
         return false;
     }
@@ -276,15 +429,24 @@ impl lw.Lower {
         if !self.ensure_sched(x) { return; }
         let (h, hx) = self.head_of(t);
         let lo = self.s_drop.lo as usize;
-        let hi = self.s_drop.hi as usize;
         let mut fits = false;
         let mut already = false;
-        for r in lo..hi {
-            if !row_is(x.mr, r, pk, ptok, ok, oa, first, last) { continue; }
-            let rh = x.mr.d_head.as_slice()[r];
-            let rhx = x.mr.d_hx.as_slice()[r];
-            if (rh == h && rhx == hx) || rh == mir.H_ANY || h == mir.H_ANY { fits = true; }
-            if self.s_drop.consumed.as_slice()[r - lo] { already = true; }
+        let head = self.sched_head(x, pk, ptok, ok, oa, first, last);
+        let gvi = self.s_drop.g_vi.as_slice();
+        let dhead = x.mr.d_head.as_slice();
+        let dhx = x.mr.d_hx.as_slice();
+        let cons = self.s_drop.consumed.as_slice();
+        let mut cur = head;
+        while cur != NEXT_END {
+            let ci = cur as usize;
+            let r = lo + ci;
+            if row_is(x.mr, r, pk, ptok, ok, oa, first, last) {
+                let rh = dhead[r];
+                let rhx = dhx[r];
+                if (rh == h && rhx == hx) || rh == mir.H_ANY || h == mir.H_ANY { fits = true; }
+                if cons[ci] { already = true; }
+            }
+            cur = gvi[ci] & NEXT_MASK;
         }
         if !fits {
             let tok = self.cur_err_tok(x);
@@ -296,10 +458,14 @@ impl lw.Lower {
             self.internal(tok, "a scheduled drop emitted twice");
             return;
         }
-        for r in lo..hi {
-            if row_is(x.mr, r, pk, ptok, ok, oa, first, last) {
-                self.s_drop.consumed.as_mut_slice()[r - lo] = true;
+        cur = head;
+        while cur != NEXT_END {
+            let ci = cur as usize;
+            let next_c = self.s_drop.g_vi.as_slice()[ci] & NEXT_MASK;
+            if row_is(x.mr, lo + ci, pk, ptok, ok, oa, first, last) {
+                self.s_drop.consumed.as_mut_slice()[ci] = true;
             }
+            cur = next_c;
         }
     }
 
@@ -308,11 +474,14 @@ impl lw.Lower {
     pub fn decided(&mut self, x: &lw.In, pk: u8, ptok: u32, ok: u8, oa: u32, first: u32, last: u32) {
         if !self.ensure_sched(x) { return; }
         let lo = self.s_drop.lo as usize;
-        let hi = self.s_drop.hi as usize;
-        for r in lo..hi {
-            if row_is(x.mr, r, pk, ptok, ok, oa, first, last) {
-                self.s_drop.asked.as_mut_slice()[r - lo] = true;
+        let mut cur = self.sched_head(x, pk, ptok, ok, oa, first, last);
+        while cur != NEXT_END {
+            let ci = cur as usize;
+            let next_c = self.s_drop.g_vi.as_slice()[ci] & NEXT_MASK;
+            if row_is(x.mr, lo + ci, pk, ptok, ok, oa, first, last) {
+                self.s_drop.asked.as_mut_slice()[ci] = true;
             }
+            cur = next_c;
         }
     }
 
@@ -323,16 +492,23 @@ impl lw.Lower {
             if self.st(l) == lw.GONE { return (lw.RUNS_NEVER, false); }
             return (lw.RUNS_FLAG, false);
         }
-        let rn = self.sched_runs(x, pk, ptok, ok, oa, first, last);
+        let head = self.sched_head(x, pk, ptok, ok, oa, first, last);
+        if head == NEXT_END { return (lw.RUNS_NEVER, false); }
+        let rn = (self.s_drop.g_vi.as_slice()[head as usize] >> 30) as% u8;
         if rn == 0 { return (lw.RUNS_NEVER, false); }
         if rn != lw.RUNS_FLAG { return (rn, false); }
         let lo = self.s_drop.lo as usize;
-        let hi = self.s_drop.hi as usize;
         let mut is_kept = false;
-        for r in lo..hi {
-            if row_is(x.mr, r, pk, ptok, ok, oa, first, last) && self.s_drop.kept.as_slice()[r - lo] {
+        let gvi = self.s_drop.g_vi.as_slice();
+        let kept = self.s_drop.kept.as_slice();
+        let mut cur = head;
+        while cur != NEXT_END {
+            let ci = cur as usize;
+            if kept[ci] && row_is(x.mr, lo + ci, pk, ptok, ok, oa, first, last) {
                 is_kept = true;
+                break;
             }
+            cur = gvi[ci] & NEXT_MASK;
         }
         return (lw.RUNS_FLAG, !is_kept);
     }
@@ -363,22 +539,24 @@ impl lw.Lower {
         let pk = self.f.point_kind;
         let ptok = self.f.point_tok;
         let lo = self.s_drop.lo as usize;
-        let hi = self.s_drop.hi as usize;
-        let mut pos = lo;
+        let gvi = self.s_drop.g_vi.as_slice();
+        let mut pos: usize = 0;
         let mut in_ord = true;
         for k in 0..count {
             let rok = self.f.run.as_slice()[4 * k] as% u8;
             let roa = self.f.run.as_slice()[4 * k + 1];
             let rfrom = self.f.run.as_slice()[4 * k + 2];
             let rto = self.f.run.as_slice()[4 * k + 3];
+            let mut cur = self.sched_head(x, pk, ptok, rok, roa, rfrom, rto);
             let mut found = false;
-            while pos < hi {
-                let m = row_is(x.mr, pos, pk, ptok, rok, roa, rfrom, rto);
-                pos = pos + 1;
-                if m {
+            while cur != NEXT_END {
+                let ci = cur as usize;
+                if ci >= pos && row_is(x.mr, lo + ci, pk, ptok, rok, roa, rfrom, rto) {
+                    pos = ci + 1;
                     found = true;
                     break;
                 }
+                cur = gvi[ci] & NEXT_MASK;
             }
             if !found {
                 in_ord = false;
@@ -392,25 +570,83 @@ impl lw.Lower {
         }
     }
 
+    fn rebuild_md_index(&mut self) {
+        if self.s_drop.g_args.len() < 2 {
+            self.s_drop.g_args.clear();
+            self.s_drop.g_args.resize(2, 0u32);
+        } else {
+            self.s_drop.g_args.truncate(2);
+        }
+        let n = self.s_drop.md_stmt.len();
+        if n < 8 { return; }
+        let cap = pow2_at_least(n * 2, 16);
+        let mask = cap - 1;
+        self.s_drop.g_args.resize(2 + cap, NONE);
+        let slots = &mut self.s_drop.g_args.as_mut_slice()[2..2 + cap];
+        let ms = self.s_drop.md_stmt.as_slice();
+        let mf = self.s_drop.md_from.as_slice();
+        let mt = self.s_drop.md_to.as_slice();
+        for i in 0..n {
+            let mut p = hash3(ms[i], mf[i], mt[i]) & mask;
+            while slots[p] != NONE {
+                p = (p + 1) & mask;
+            }
+            slots[p] = i as% u32;
+        }
+    }
+
+    fn find_md(&self, stmt: u32, first: u32, last: u32) -> usize {
+        let ms = self.s_drop.md_stmt.as_slice();
+        let mf = self.s_drop.md_from.as_slice();
+        let mt = self.s_drop.md_to.as_slice();
+        if self.s_drop.g_args.len() > 2 {
+            let slots = &self.s_drop.g_args.as_slice()[2..self.s_drop.g_args.len()];
+            let mask = slots.len() - 1;
+            let mut p = hash3(stmt, first, last) & mask;
+            while slots[p] != NONE {
+                let i = slots[p] as usize;
+                if ms[i] == stmt && mf[i] == first && mt[i] == last { return i; }
+                p = (p + 1) & mask;
+            }
+            return ms.len();
+        }
+        for i in 0..ms.len() {
+            if ms[i] == stmt && mf[i] == first && mt[i] == last { return i; }
+        }
+        return ms.len();
+    }
+
     // Records value (first, last) of statement stmt in the ledger (`temp` true: a
     // temporary; false: a value without drop glue in this instance).
     pub fn made_value(&mut self, x: &lw.In, stmt: u32, first: u32, last: u32, temp: bool) {
-        for i in 0..self.s_drop.md_stmt.len() {
-            if self.s_drop.md_stmt.as_slice()[i] == stmt
-                && self.s_drop.md_from.as_slice()[i] == first
-                && self.s_drop.md_to.as_slice()[i] == last {
-                let was = self.s_drop.md_temp.as_slice()[i];
-                self.s_drop.md_temp.as_mut_slice()[i] = temp;
-                if was || temp {
-                    self.internal(NONE, "two values of one statement named alike");
-                }
-                return;
+        let hit = self.find_md(stmt, first, last);
+        let n = self.s_drop.md_stmt.len();
+        if hit < n {
+            let was = self.s_drop.md_temp.as_slice()[hit];
+            self.s_drop.md_temp.as_mut_slice()[hit] = temp;
+            if was || temp {
+                self.internal(NONE, "two values of one statement named alike");
             }
+            return;
         }
         self.s_drop.md_stmt.push(stmt);
         self.s_drop.md_from.push(first);
         self.s_drop.md_to.push(last);
         self.s_drop.md_temp.push(temp);
+        let nn = n + 1;
+        if nn < 8 { return; }
+        if self.s_drop.g_args.len() <= 2 || nn * 2 >= self.s_drop.g_args.len() - 2 {
+            self.rebuild_md_index();
+            return;
+        }
+        let alen = self.s_drop.g_args.len();
+        let mask = alen - 3;
+        let slots = &mut self.s_drop.g_args.as_mut_slice()[2..alen];
+        let mut p = hash3(stmt, first, last) & mask;
+        while slots[p] != NONE {
+            p = (p + 1) & mask;
+        }
+        slots[p] = n as% u32;
     }
 
     // Whether a due row of the schedule (inside `span_lo..=span_hi` when `has_span`, else
@@ -433,14 +669,8 @@ impl lw.Lower {
             }
             let mut due = true;
             if ok == lw.OW_TEMP {
-                for i in 0..self.s_drop.md_stmt.len() {
-                    if self.s_drop.md_stmt.as_slice()[i] == oa
-                        && self.s_drop.md_from.as_slice()[i] == first
-                        && self.s_drop.md_to.as_slice()[i] == last {
-                        due = self.s_drop.md_temp.as_slice()[i];
-                        break;
-                    }
-                }
+                let hit = self.find_md(oa, first, last);
+                if hit < self.s_drop.md_stmt.len() { due = self.s_drop.md_temp.as_slice()[hit]; }
             } else if ok == lw.OW_LOCAL {
                 let l = self.local_at(oa);
                 if l != NONE { due = self.l_drop.as_slice()[l as usize]; }
@@ -448,6 +678,36 @@ impl lw.Lower {
             if due { return true; }
         }
         return false;
+    }
+
+    fn rehash_op_table(&mut self, new_cap: usize) {
+        let mut next_node = col.filled(new_cap, NONE);
+        let mut next_tok = col.filled(new_cap, 0u32);
+        let mask = new_cap - 1;
+        let nn = next_node.as_mut_slice();
+        let nt = next_tok.as_mut_slice();
+        let on = self.s_drop.op_node.as_slice();
+        let ot = self.s_drop.op_tok.as_slice();
+        let mut live: u32 = 0;
+        for i in 0..on.len() {
+            let st = on[i];
+            if st == NONE || st == TOMB { continue; }
+            let mut p = hash_u32(st) & mask;
+            while nn[p] != NONE {
+                p = (p + 1) & mask;
+            }
+            nn[p] = st;
+            nt[p] = ot[i];
+            live = live + 1;
+        }
+        self.s_drop.op_node = next_node;
+        self.s_drop.op_tok = next_tok;
+        if self.s_drop.g_args.len() < 2 {
+            self.s_drop.g_args.clear();
+            self.s_drop.g_args.resize(2, 0u32);
+        }
+        self.s_drop.g_args.as_mut_slice()[0] = live;
+        self.s_drop.g_args.as_mut_slice()[1] = live;
     }
 
     // Opens statement stmt in the ledger: on a repeat lowering (such as an `ensures`
@@ -458,17 +718,43 @@ impl lw.Lower {
         let span_lo = x.tree.tok.as_slice()[su];
         let te = x.tree.tok_end.as_slice()[su];
         let span_hi = if te > span_lo then te - 1 else span_lo;
+        if self.s_drop.op_node.len() == 0 {
+            self.s_drop.op_node.resize(16, NONE);
+            self.s_drop.op_tok.resize(16, 0u32);
+            if self.s_drop.g_args.len() < 2 {
+                self.s_drop.g_args.clear();
+                self.s_drop.g_args.resize(2, 0u32);
+            } else {
+                self.s_drop.g_args.as_mut_slice()[0] = 0;
+                self.s_drop.g_args.as_mut_slice()[1] = 0;
+            }
+        }
+        if self.s_drop.g_args.as_slice()[1] as usize * 2 >= self.s_drop.op_node.len() {
+            self.rehash_op_table(self.s_drop.op_node.len() * 2);
+        }
+        let cap = self.s_drop.op_node.len();
+        let mask = cap - 1;
+        let mut p = hash_u32(stmt) & mask;
+        let mut tomb: usize = cap;
         let mut seen = false;
-        for i in 0..self.s_drop.op_node.len() {
-            if self.s_drop.op_node.as_slice()[i] == stmt {
-                self.s_drop.op_tok.as_mut_slice()[i] = span_lo;
+        let on = self.s_drop.op_node.as_slice();
+        while on[p] != NONE {
+            let cur = on[p];
+            if cur == stmt {
+                self.s_drop.op_tok.as_mut_slice()[p] = span_lo;
                 seen = true;
                 break;
             }
+            if cur == TOMB && tomb == cap { tomb = p; }
+            p = (p + 1) & mask;
         }
         if !seen {
-            self.s_drop.op_node.push(stmt);
-            self.s_drop.op_tok.push(span_lo);
+            let dst = if tomb != cap then tomb else p;
+            self.s_drop.op_node.as_mut_slice()[dst] = stmt;
+            self.s_drop.op_tok.as_mut_slice()[dst] = span_lo;
+            let gs = self.s_drop.g_args.as_mut_slice();
+            gs[0] = gs[0] + 1;
+            if tomb == cap { gs[1] = gs[1] + 1; }
             return;
         }
         if self.ensure_sched(x) {
@@ -479,6 +765,8 @@ impl lw.Lower {
             let lo = self.s_drop.lo as usize;
             let hi = self.s_drop.hi as usize;
             for r in lo..hi {
+                let ri = r - lo;
+                if !self.s_drop.asked.as_slice()[ri] && !self.s_drop.consumed.as_slice()[ri] { continue; }
                 let rtok = ledger_row_tok(
                     x,
                     x.mr.d_point.as_slice()[r],
@@ -488,8 +776,8 @@ impl lw.Lower {
                     x.mr.d_to.as_slice()[r],
                 );
                 if rtok != NONE && span_lo <= rtok && rtok <= span_hi {
-                    self.s_drop.asked.as_mut_slice()[r - lo] = false;
-                    self.s_drop.consumed.as_mut_slice()[r - lo] = false;
+                    self.s_drop.asked.as_mut_slice()[ri] = false;
+                    self.s_drop.consumed.as_mut_slice()[ri] = false;
                 }
             }
         }
@@ -510,17 +798,18 @@ impl lw.Lower {
         self.s_drop.md_from.truncate(mw);
         self.s_drop.md_to.truncate(mw);
         self.s_drop.md_temp.truncate(mw);
-        let mut ow: usize = 0;
+        if self.s_drop.g_args.len() > 2 || mw >= 8 { self.rebuild_md_index(); }
+        let mut live = self.s_drop.g_args.as_slice()[0];
         for i in 0..self.s_drop.op_node.len() {
-            let on = self.s_drop.op_node.as_slice()[i];
+            let s = self.s_drop.op_node.as_slice()[i];
+            if s == NONE || s == TOMB || s == stmt { continue; }
             let ot = self.s_drop.op_tok.as_slice()[i];
-            if on != stmt && span_lo <= ot && ot <= span_hi { continue; }
-            self.s_drop.op_node.as_mut_slice()[ow] = on;
-            self.s_drop.op_tok.as_mut_slice()[ow] = ot;
-            ow = ow + 1;
+            if span_lo <= ot && ot <= span_hi {
+                self.s_drop.op_node.as_mut_slice()[i] = TOMB;
+                live = live - 1;
+            }
         }
-        self.s_drop.op_node.truncate(ow);
-        self.s_drop.op_tok.truncate(ow);
+        self.s_drop.g_args.as_mut_slice()[0] = live;
     }
 
     // At the end of the job: every due row of the schedule was decided.

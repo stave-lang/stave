@@ -400,3 +400,18 @@ test fn mir_set_cfg_of_a_body() {
     let c0 = mir_set.of_body(&m, 0);
     debug.assert(shape(&c0, &[0u32], &[0u32], &[0u32; 0]), "the first body");
 }
+
+test fn mir_set_rows_wide_simd_and_add_words() {
+    // Covers 3, 4, 7, 8, 9, 10, and 17 words so scalar, u64x2, tail, and avx2 u64x4 paths run.
+    let sizes = [192usize, 256, 448, 449, 512, 577, 1025];
+    for i in 0..sizes.len() {
+        debug.assert(random_ops(71 + 97 * i as u64, sizes[i], 200), "wide row ops agree with model");
+        let mut r = mir_set.rows(sizes[i]);
+        let mut ws = col.filled(r.width(), 0u64);
+        ws.as_mut_slice()[0] = 0x8000_0000_0000_0001u64;
+        ws.as_mut_slice()[r.width() - 1] = 1u64;
+        let id = r.add_words(ws.as_slice());
+        debug.assert(id == 1 && r.has(id, 0) && r.has(id, 63) && r.has(id, ((r.width() - 1) * 64) as% u32), "add_words");
+        debug.assert(r.count(id) == (if r.width() == 1 then 2usize else 3usize), "add_words count");
+    }
+}

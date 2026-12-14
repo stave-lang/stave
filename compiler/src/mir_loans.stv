@@ -50,31 +50,209 @@ fn rehash_slots(rows: &mir_set.Rows, slots: &mut vec.Vec<u32>, cap: usize) {
     *slots = next;
 }
 
-fn intern_words(rows: &mut mir_set.Rows, slots: &mut vec.Vec<u32>, xs: &[u64]) -> u32 {
-    let mut nz = false;
-    for i in 0..xs.len() { nz = nz || xs[i] != 0; }
-    if !nz { return 0; }
+const LONG_WORDS: usize = 8;
+
+fn any_nz_v2(xs: &[u64]) -> bool {
+    let mut acc = u64x2.splat(0);
+    let mut i: usize = 0;
+    while i + 2 <= xs.len() {
+        acc = acc | u64x2.load(xs, i);
+        i = i + 2;
+    }
+    let mut rest: u64 = 0;
+    while i < xs.len() {
+        rest = rest | xs[i];
+        i = i + 1;
+    }
+    return (acc.reduce_or() | rest) != 0;
+}
+
+fn any_nz_v3(xs: &[u64]) -> bool needs(avx2) {
+    let mut acc = u64x4.splat(0);
+    let mut rest: u64 = 0;
+    for v: u64x4 in xs {
+        acc = acc | v;
+    } tail scalar (w) {
+        rest = rest | w;
+    }
+    return (acc.reduce_or() | rest) != 0;
+}
+
+dispatch fn any_nz_cpu(xs: &[u64]) -> bool { avx2 => any_nz_v3, _ => any_nz_v2, }
+
+fn fuse_union_v2(sc: &mut [u64], ra: &[u64], rb: &[u64], n: usize) -> u32 {
+    let mut da = u64x2.splat(0);
+    let mut db = u64x2.splat(0);
+    let mut i: usize = 0;
+    while i + 2 <= n {
+        let x = u64x2.load(ra, i);
+        let y = u64x2.load(rb, i);
+        let u = x | y;
+        u.store(sc, i);
+        da = da | (u ^ x);
+        db = db | (u ^ y);
+        i = i + 2;
+    }
+    let mut ta: u64 = 0;
+    let mut tb: u64 = 0;
+    while i < n {
+        let x = ra[i];
+        let y = rb[i];
+        let u = x | y;
+        sc[i] = u;
+        ta = ta | (u ^ x);
+        tb = tb | (u ^ y);
+        i = i + 1;
+    }
+    let f0: u32 = if (da.reduce_or() | ta) != 0 then 1 else 0;
+    let f1: u32 = if (db.reduce_or() | tb) != 0 then 2 else 0;
+    return f0 | f1;
+}
+
+fn fuse_union_v3(sc: &mut [u64], ra: &[u64], rb: &[u64], n: usize) -> u32 needs(avx2) {
+    let mut da = u64x4.splat(0);
+    let mut db = u64x4.splat(0);
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let x = u64x4.load(ra, i);
+        let y = u64x4.load(rb, i);
+        let u = x | y;
+        u.store(sc, i);
+        da = da | (u ^ x);
+        db = db | (u ^ y);
+        i = i + 4;
+    }
+    let mut ta: u64 = 0;
+    let mut tb: u64 = 0;
+    while i < n {
+        let x = ra[i];
+        let y = rb[i];
+        let u = x | y;
+        sc[i] = u;
+        ta = ta | (u ^ x);
+        tb = tb | (u ^ y);
+        i = i + 1;
+    }
+    let f0: u32 = if (da.reduce_or() | ta) != 0 then 1 else 0;
+    let f1: u32 = if (db.reduce_or() | tb) != 0 then 2 else 0;
+    return f0 | f1;
+}
+
+dispatch fn fuse_union_cpu(sc: &mut [u64], ra: &[u64], rb: &[u64], n: usize) -> u32 { avx2 => fuse_union_v3, _ => fuse_union_v2, }
+
+fn sub_v2(sc: &mut [u64], ra: &[u64], rb: &[u64], n: usize) -> u32 {
+    let mut nz = u64x2.splat(0);
+    let mut chg = u64x2.splat(0);
+    let mut i: usize = 0;
+    while i + 2 <= n {
+        let x = u64x2.load(ra, i);
+        let d = x.andnot(u64x2.load(rb, i));
+        d.store(sc, i);
+        nz = nz | d;
+        chg = chg | (x ^ d);
+        i = i + 2;
+    }
+    let mut tnz: u64 = 0;
+    let mut tchg: u64 = 0;
+    while i < n {
+        let x = ra[i];
+        let d = x & ~rb[i];
+        sc[i] = d;
+        tnz = tnz | d;
+        tchg = tchg | (x ^ d);
+        i = i + 1;
+    }
+    let f0: u32 = if (nz.reduce_or() | tnz) != 0 then 1 else 0;
+    let f1: u32 = if (chg.reduce_or() | tchg) != 0 then 2 else 0;
+    return f0 | f1;
+}
+
+fn sub_v3(sc: &mut [u64], ra: &[u64], rb: &[u64], n: usize) -> u32 needs(avx2) {
+    let mut nz = u64x4.splat(0);
+    let mut chg = u64x4.splat(0);
+    let mut i: usize = 0;
+    while i + 4 <= n {
+        let x = u64x4.load(ra, i);
+        let d = x.andnot(u64x4.load(rb, i));
+        d.store(sc, i);
+        nz = nz | d;
+        chg = chg | (x ^ d);
+        i = i + 4;
+    }
+    let mut tnz: u64 = 0;
+    let mut tchg: u64 = 0;
+    while i < n {
+        let x = ra[i];
+        let d = x & ~rb[i];
+        sc[i] = d;
+        tnz = tnz | d;
+        tchg = tchg | (x ^ d);
+        i = i + 1;
+    }
+    let f0: u32 = if (nz.reduce_or() | tnz) != 0 then 1 else 0;
+    let f1: u32 = if (chg.reduce_or() | tchg) != 0 then 2 else 0;
+    return f0 | f1;
+}
+
+dispatch fn sub_cpu(sc: &mut [u64], ra: &[u64], rb: &[u64], n: usize) -> u32 { avx2 => sub_v3, _ => sub_v2, }
+
+// Interns a known-nonzero `xs` slice (`xs.len() == rows.width() > 0`).
+fn intern_nonzero(rows: &mut mir_set.Rows, slots: &mut vec.Vec<u32>, xs: &[u64]) -> u32 {
     let mask = slots.len() - 1;
+    if xs.len() == 1 {
+        let x0 = xs[0];
+        let mut t = (x0 ^ (0x9e37_79b9_7f4a_7c15 ^ 1)) *% 0xbf58_476d_1ce4_e5b9;
+        t = (t ^ (t >> 27)) *% 0x94d0_49bb_1331_11eb;
+        let mut p = ((t ^ (t >> 31)) as usize) & mask;
+        while slots.as_slice()[p] != NONE {
+            let cand = slots.as_slice()[p];
+            if rows.row(cand)[0] == x0 { return cand; }
+            p = (p + 1) & mask;
+        }
+        let id = rows.add_words(xs);
+        slots.as_mut_slice()[p] = id;
+        if rows.len() * 2 >= slots.len() {
+            let ncap = slots.len() * 2;
+            rehash_slots(rows, slots, ncap);
+        }
+        return id;
+    }
     let mut p = (hash_words(xs) as usize) & mask;
     while slots.as_slice()[p] != NONE {
         let cand = slots.as_slice()[p];
         if rows.row(cand).eq(xs) { return cand; }
         p = (p + 1) & mask;
     }
-    let id = rows.add();
-    for wi in 0..xs.len() {
-        let (mut w, base) = (xs[wi], (wi * 64) as% u32);
-        while w != 0 {
-            let _ = rows.insert(id, base + w.ctz() as% u32);
-            w = w & (w - 1);
-        }
-    }
+    let id = rows.add_words(xs);
     slots.as_mut_slice()[p] = id;
     if rows.len() * 2 >= slots.len() {
         let ncap = slots.len() * 2;
         rehash_slots(rows, slots, ncap);
     }
     return id;
+}
+
+fn intern_words(rows: &mut mir_set.Rows, slots: &mut vec.Vec<u32>, xs: &[u64]) -> u32 {
+    if xs.len() == 0 { return 0; }
+    if xs.len() == 1 {
+        if xs[0] == 0 { return 0; }
+        return intern_nonzero(rows, slots, xs);
+    }
+    let mut nz = false;
+    if xs.len() >= LONG_WORDS {
+        nz = any_nz_cpu(xs);
+    } else {
+        let mut acc = u64x2.splat(0);
+        let mut rest: u64 = 0;
+        for v: u64x2 in xs {
+            acc = acc | v;
+        } tail scalar (w) {
+            rest = rest | w;
+        }
+        nz = (acc.reduce_or() | rest) != 0;
+    }
+    if !nz { return 0; }
+    return intern_nonzero(rows, slots, xs);
 }
 
 // Hash-consed pool over `mir_set.Rows`; row `0` is always empty.
@@ -118,29 +296,68 @@ impl RowPool {
     pub fn union(&mut self, a: u32, b: u32) -> u32 {
         if a == 0 { return b; }
         if b == 0 || a == b { return a; }
-        if self.rows.subset(b, a) { return a; }
-        if self.rows.subset(a, b) { return b; }
-        let (sc, ra, rb) = (self.scratch.as_mut_slice(), self.rows.row(a), self.rows.row(b));
-        for i in 0..self.w { sc[i] = ra[i] | rb[i]; }
-        self.work = self.work + self.w as u64;
-        return self.intern_scratch();
+        let n = self.w;
+        if n == 0 { return 0; }
+        if n == 1 {
+            let x = self.rows.row(a)[0];
+            let y = self.rows.row(b)[0];
+            let u = x | y;
+            if u == x { return a; }
+            if u == y { return b; }
+            self.scratch.as_mut_slice()[0] = u;
+            self.work = self.work + 1;
+            return intern_nonzero(&mut self.rows, &mut self.slots, self.scratch.as_slice());
+        }
+        let mut flags: u32 = 0;
+        {
+            let (sc, ra, rb) = (self.scratch.as_mut_slice(), self.rows.row(a), self.rows.row(b));
+            flags = if n >= LONG_WORDS then fuse_union_cpu(sc, ra, rb, n) else fuse_union_v2(sc, ra, rb, n);
+        }
+        if flags & 1 == 0 { return a; }
+        if flags & 2 == 0 { return b; }
+        self.work = self.work + n as u64;
+        return intern_nonzero(&mut self.rows, &mut self.slots, self.scratch.as_slice());
     }
 
     pub fn subtract(&mut self, a: u32, b: u32) -> u32 {
         if a == 0 || b == 0 { return a; }
         if a == b { return 0; }
-        let (sc, ra, rb) = (self.scratch.as_mut_slice(), self.rows.row(a), self.rows.row(b));
-        for i in 0..self.w { sc[i] = ra[i] & ~rb[i]; }
-        self.work = self.work + self.w as u64;
-        return self.intern_scratch();
+        let n = self.w;
+        if n == 0 { return 0; }
+        if n == 1 {
+            let x = self.rows.row(a)[0];
+            let y = self.rows.row(b)[0];
+            let d = x & ~y;
+            if d == 0 { return 0; }
+            if d == x { return a; }
+            self.scratch.as_mut_slice()[0] = d;
+            self.work = self.work + 1;
+            return intern_nonzero(&mut self.rows, &mut self.slots, self.scratch.as_slice());
+        }
+        let mut flags: u32 = 0;
+        {
+            let (sc, ra, rb) = (self.scratch.as_mut_slice(), self.rows.row(a), self.rows.row(b));
+            flags = if n >= LONG_WORDS then sub_cpu(sc, ra, rb, n) else sub_v2(sc, ra, rb, n);
+        }
+        if flags & 1 == 0 { return 0; }
+        if flags & 2 == 0 { return a; }
+        self.work = self.work + n as u64;
+        return intern_nonzero(&mut self.rows, &mut self.slots, self.scratch.as_slice());
     }
 
     pub fn tweak(&mut self, r: u32, clear_x: u32, set_x: u32) -> u32 {
+        if self.w == 0 { return 0; }
         let do_clr = clear_x != NONE && self.has(r, clear_x);
         let do_set = set_x != NONE && !self.has(r, set_x);
         if !do_clr && !do_set { return r; }
-        let (sc, rr) = (self.scratch.as_mut_slice(), self.rows.row(r));
-        for i in 0..self.w { sc[i] = rr[i]; }
+        if self.w == 1 {
+            let v = self.rows.row(r)[0];
+            self.scratch.as_mut_slice()[0] = v;
+        } else {
+            self.scratch.clear();
+            self.scratch.extend_from_slice(self.rows.row(r));
+        }
+        let sc = self.scratch.as_mut_slice();
         if do_clr { sc[clear_x as usize / 64] = sc[clear_x as usize / 64] & ~(1u64 << (clear_x as u64 % 64)); }
         if do_set { sc[set_x as usize / 64] = sc[set_x as usize / 64] | (1u64 << (set_x as u64 % 64)); }
         self.work = self.work + self.w as u64;

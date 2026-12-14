@@ -504,3 +504,21 @@ test fn mir_check_uninit_let_and_immut_reassign() {
     let ci = check_compiled(&p, body_of(&p, "immut_reassign"), false, false);
     debug.assert(count_kind(&ci.findings, mir_check.FK_IMMUTABLE) == 3, "expected 3 FK_IMMUTABLE findings for reassign, post-move assign, and loop assign");
 }
+
+test fn mir_check_findings_clear_and_many_loans() {
+    let mut f = mir_check_sub.Findings.new();
+    f.push_immutable(1, 2, 3, 0, 0, 0, 0, 0, mir_ext.FIX_BINDING, false);
+    f.push_conflict(4, 5, 6, 0, 0, 0, 0, 0, 0, mir_check.ACC_WRITE, &[1u32, 2u32]);
+    debug.assert(f.len() == 2, "two findings recorded");
+    f.clear();
+    debug.assert(f.len() == 0 && f.conflict_loans.len() == 0 && f.clause_adds.len() == 0, "Findings.clear resets all columns");
+    f.push_immutable(7, 8, 9, 0, 0, 0, 0, 0, mir_ext.FIX_BINDING, false);
+    debug.assert(f.len() == 1 && f.sa.as_slice()[0] == 7, "reusable after clear");
+
+    // 20 simultaneous shared borrows of `x` held across a write to `x` exercise >16 loan sort/dedup.
+    let src = "fn many() -> u32 {\n    let mut x: u32 = 1;\n    let r0 = &x; let r1 = &x; let r2 = &x; let r3 = &x;\n    let r4 = &x; let r5 = &x; let r6 = &x; let r7 = &x;\n    let r8 = &x; let r9 = &x; let r10 = &x; let r11 = &x;\n    let r12 = &x; let r13 = &x; let r14 = &x; let r15 = &x;\n    let r16 = &x; let r17 = &x; let r18 = &x; let r19 = &x;\n    x = 2;\n    return *r0 + *r1 + *r2 + *r3 + *r4 + *r5 + *r6 + *r7 + *r8 + *r9 + *r10 + *r11 + *r12 + *r13 + *r14 + *r15 + *r16 + *r17 + *r18 + *r19;\n}\n";
+    let (p, _) = compile_tc_with(src, CORE, "");
+    let cm = check_compiled(&p, body_of(&p, "many"), false, false);
+    debug.assert(count_kind(&cm.findings, mir_check.FK_CONFLICT) == 1, "expected 1 conflict spanning >16 loans");
+    debug.assert(cm.findings.loan_hi.as_slice()[0] - cm.findings.loan_lo.as_slice()[0] == 20, "all 20 unique loans recorded sorted");
+}

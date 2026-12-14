@@ -606,3 +606,40 @@ test fn mb_diag_records_e0503_e0504_e0505_and_ret() {
     let gl = p.diag.lo(b_gw, mir_ext.DP_GUARD_EFF);
     debug.assert(p.diag.hi(b_gw, mir_ext.DP_GUARD_EFF) > gl && p.diag.ge_kind.as_slice()[gl] == mir_ext.GE_BIND && p.diag.ge_wit_why.as_slice()[gl] == bkinds_ext.NF_UNSAFE_CELL, "GE_BIND carries UnsafeCell witness");
 }
+
+test fn mir_loans_row_pool_widths() {
+    let mut z = mir_loans.RowPool.new(0);
+    debug.assert(z.union(0, 0) == 0 && z.subtract(0, 0) == 0 && z.intern_slice(&[0u64; 0]) == 0, "empty pool");
+
+    let mut one = mir_loans.RowPool.new(1);
+    let o1 = one.singleton(0);
+    debug.assert(one.has(o1, 0) && one.union(o1, o1) == o1 && one.subtract(o1, o1) == 0, "1-atom pool");
+
+    let sizes = [2usize, 64, 65, 193, 449, 512, 577, 1025];
+    for si in 0..sizes.len() {
+        let atoms = sizes[si];
+        let mut p = mir_loans.RowPool.new(atoms);
+        let w = p.rows.width();
+        let last = (atoms - 1) as% u32;
+        let mid = (atoms / 2) as% u32;
+
+        let a = p.singleton(0);
+        let b = p.singleton(last);
+        let u = p.union(a, b);
+        debug.assert(p.has(u, 0) && p.has(u, last), "union ends");
+        debug.assert(p.union(u, a) == u && p.union(b, u) == u, "fused union short-circuits subset");
+        debug.assert(p.subtract(u, b) == a && p.subtract(a, b) == a && p.subtract(a, a) == 0 && p.subtract(a, u) == 0, "subtract edges");
+
+        let mut ws = col.filled(w, 0u64);
+        debug.assert(p.intern_slice(ws.as_slice()) == 0, "all-zero slice interns to 0");
+        ws.as_mut_slice()[0] = 1u64;
+        let last_w = ws.as_slice()[w - 1];
+        ws.as_mut_slice()[w - 1] = last_w | (1u64 << ((last as usize % 64) as u64));
+        debug.assert(p.intern_slice(ws.as_slice()) == u, "intern_slice hits union row");
+
+        let t = p.tweak(u, 0, mid);
+        debug.assert(!p.has(t, 0) && p.has(t, mid) && p.has(t, last), "tweak clears and sets");
+        debug.assert(p.tweak(t, 0, mid) == t, "noop tweak");
+        debug.assert(p.tweak(a, 0, NONE) == 0, "tweak to empty returns 0");
+    }
+}
