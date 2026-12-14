@@ -653,8 +653,8 @@ impl tc_rows.Typeck {
             // that (E0005 case `type`); the body's root reports at its decl what no node did
             if r == g {
                 let tall = self.tall_receiver(sg);
-                self.ensures_reach(sg, ds, tree, g);
-                if self.sizes_undecided(sg, ds, tree, g, self.lw.claimed > r0) { self.fx.open(self.cur_d, self.pass); }
+                self.ensures_reach(sg, tree, g);
+                if self.sizes_undecided(sg, tree, g, self.lw.claimed > r0) { self.fx.open(self.cur_d, self.pass); }
                 if self.lw.claim(sg.cx.tab.refused, r0) || tall { self.report_span(5, tc_rows.C_TYPE_DECL, NONE, NONE, r as% u32, NONE, NONE, NONE); }
             } else if owns_refusals(kind(tree, r)) && self.lw.claim(sg.cx.tab.refused, r0) {
                 let rk = kind(tree, r);
@@ -680,15 +680,13 @@ impl tc_rows.Typeck {
     // the body (E0005 at the decl when one is refused). A `&mut` in that reach ends stage0's walk
     // at a point that depends on its order, so a refusal anywhere in the reach is then undecided
     // (`Facts.open`).
-    fn ensures_reach(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, g: usize) {
+    fn ensures_reach(&mut self, sg: &mut sigs.Sigs, tree: &ast.Ast, g: usize) {
         let d = self.cur_d as usize;
         if kind(tree, g) != node_kinds.KIND_FN_DECL || consteval.child(tree, self.base, g, node_kinds.KIND_ENSURES) == NONE { return; }
         if d >= sg.rfrom.rows() || sg.rfrom.row_len(d) == 0 { return; }
         let r0 = sg.cx.tab.refused;
-        let nopend = col.filled(ds.decls(), false);
-        let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
         let ret = sg.cx.ty.as_slice()[d];
-        if clauses.mut_ref_reach(&mut sg.cx.tab, &sh, ret) && sg.cx.tab.refused > r0 { self.fx.open(self.cur_d, self.pass); }
+        if clauses.mut_ref_reach(&mut sg.cx.tab, &self.tq.sh, ret) && sg.cx.tab.refused > r0 { self.fx.open(self.cur_d, self.pass); }
     }
 
     // stage0 sizes a fn body's values before the body claims its refusals: it substitutes every
@@ -697,7 +695,7 @@ impl tc_rows.Typeck {
     // the decl). Not ported: true when either may refuse here. A refusal inside the body with a
     // call of no decided result, or a held type at least half the height limit with a field too
     // tall to build (by-value, through tuples and arrays).
-    fn sizes_undecided(&self, sg: &mut sigs.Sigs, ds: &decls.Decls, tree: &ast.Ast, g: usize, inner: bool) -> bool {
+    fn sizes_undecided(&self, sg: &mut sigs.Sigs, tree: &ast.Ast, g: usize, inner: bool) -> bool {
         if kind(tree, g) != node_kinds.KIND_FN_DECL { return false; }
         if inner {
             for i in self.fx_lo..self.fx.tok.len() {
@@ -721,8 +719,6 @@ impl tc_rows.Typeck {
             if kinds_real(&sg.cx.tab, ty) && sg.cx.tab.height.as_slice()[ty as usize] >= half { big = true; }
         }
         if !big { return false; }
-        let nopend = col.filled(ds.decls(), false);
-        let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
         let mut pa = layout.Parts.new();
         let mut kids = vec.Vec::<u32>.new();
         while work.len() > 0 {
@@ -730,7 +726,7 @@ impl tc_rows.Typeck {
             work.truncate(work.len() - 1);
             if !kinds_real(&sg.cx.tab, ty) || sg.cx.tab.height.as_slice()[ty as usize] < half || pa.made(ty) { continue; }
             let tag = sg.cx.tab.tag_of(ty);
-            pa.make(&mut sg.cx.tab, &sh, ty);
+            pa.make(&mut sg.cx.tab, &self.tq.sh, ty);
             if tag == types.TK_ADT {
                 let fs = pa.fields(ty);
                 for k in 0..fs.len() {

@@ -42,7 +42,6 @@ import tc_traits;
 import unsafety;
 import ir.types;
 import ir.umap;
-import prims.col;
 import prims.search;
 import std.idx;
 import std.mem;
@@ -190,9 +189,7 @@ fn clause(d: &mut diag.Diags, tc: &mut tc_rows.Typeck, sg: &mut sigs.Sigs, ds: &
     if fs.open != NONE { return OPEN; }
     if mut_read != NONE {
         let ret = sg.cx.ty.as_slice()[cx.b.d as usize];
-        let nopend = col.filled(ds.decls(), false);
-        let sh = layout.shapes(ds, sg.cx.ty.as_slice(), &sg.params, nopend.as_slice());
-        let m = mut_ref_in(&mut sg.cx.tab, &sh, ret);
+        let m = mut_ref_in(&mut sg.cx.tab, &tc.tq.sh, ret);
         if m == OPEN { return OPEN; }
         if m == BAD {
             if ps.report {

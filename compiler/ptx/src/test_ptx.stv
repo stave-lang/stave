@@ -293,3 +293,71 @@ test fn scalar_float_math_passes_ptx_lint() {
     debug.assert(has(s, "\tcvt.rni.f32.f32 "), "ptx round uses cvt.rni");
     debug.assert(has(s, "\tfma.rn.f32 "), "ptx fma uses .rn");
 }
+
+test fn cast_sat_float_to_int_nan_guard() {
+    let t = ptx(&[
+        "type t0 float 64",
+        "type t1 float 32",
+        "type t2 int s 64",
+        "type t3 int u 64",
+        "type t4 int s 32",
+        "type t5 int u 16",
+        "type t6 int u 32",
+        "type t7 ptr mut t2",
+        "type t8 ptr mut t3",
+        "type t9 ptr mut t4",
+        "type t10 ptr mut t5",
+        "type t11 ptr mut t6",
+        "fn @0 main.k(t0, t1, t7, t8, t9, t10, t11) {",
+        "b0(%0: t0, %1: t1, %2: t7, %3: t8, %4: t9, %5: t10, %6: t11):",
+        "  %7 = cast.sat t2 %0",
+        "  store () %2 %7",
+        "  %8 = cast.sat t3 %0",
+        "  store () %3 %8",
+        "  %9 = cast.sat t4 %0",
+        "  store () %4 %9",
+        "  %10 = cast.sat t5 %0",
+        "  store () %5 %10",
+        "  %11 = cast.sat t2 %1",
+        "  store () %2 %11",
+        "  %12 = cast.sat t3 %1",
+        "  store () %3 %12",
+        "  %13 = cast.sat t6 %1",
+        "  store () %6 %13",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(lint.check(s, true).is_ok(), "cast.sat NaN-guarded PTX passes lint");
+    debug.assert(has(s, "\tcvt.rzi.s64.f64 %rd5, %fd0;\n\tsetp.nan.f64 %p0, %fd0, %fd0;\n\tselp.b64 %rd5, 0, %rd5, %p0;\n"), "f64 -> i64 checks NaN");
+    debug.assert(has(s, "\tcvt.rzi.u64.f64 %rd6, %fd0;\n\tsetp.nan.f64 %p1, %fd0, %fd0;\n\tselp.b64 %rd6, 0, %rd6, %p1;\n"), "f64 -> u64 checks NaN");
+    debug.assert(has(s, "\tcvt.rzi.s32.f64 %r0, %fd0;\n\tsetp.nan.f64 %p2, %fd0, %fd0;\n\tselp.b32 %r0, 0, %r0, %p2;\n"), "f64 -> i32 checks NaN");
+    debug.assert(has(s, "\tcvt.rzi.u16.f64 %rs0, %fd0;\n\tsetp.nan.f64 %p3, %fd0, %fd0;\n\tselp.b16 %rs0, 0, %rs0, %p3;\n"), "f64 -> u16 checks NaN");
+    debug.assert(has(s, "\tcvt.rzi.s64.f32 %rd7, %f0;\n\tsetp.nan.f32 %p4, %f0, %f0;\n\tselp.b64 %rd7, 0, %rd7, %p4;\n"), "f32 -> i64 checks NaN");
+    debug.assert(has(s, "\tcvt.rzi.u64.f32 %rd8, %f0;\n\tsetp.nan.f32 %p5, %f0, %f0;\n\tselp.b64 %rd8, 0, %rd8, %p5;\n"), "f32 -> u64 checks NaN");
+    debug.assert(has(s, "\tcvt.rzi.u32.f32 %r1, %f0;\n\tst.global.u32 [%rd4], %r1;\n"), "f32 -> u32 needs no NaN guard");
+}
+
+test fn select_rejects_mem_types() {
+    debug.assert(refused(&[
+        "type t0 bool",
+        "type t1 tuple t0 t0",
+        "type t2 float 64",
+        "type t3 ptr mut t2",
+        "fn @0 main.k(t0, t1, t1, t3, t2) {",
+        "b0(%0: t0, %1: t1, %2: t1, %3: t3, %4: t2):",
+        "  %5 = select t1 %0 %1 %2",
+        "  store () %3 %4",
+        "  ret",
+        "}",
+    ]), "select on tuple MEM value is refused");
+    debug.assert(refused(&[
+        "type t0 bool",
+        "type t1 float 16",
+        "fn @0 main.k(t0, t1, t1) {",
+        "b0(%0: t0, %1: t1, %2: t1):",
+        "  %3 = select t1 %0 %1 %2",
+        "  ret",
+        "}",
+    ]), "select on f16 MEM value is refused");
+}

@@ -625,3 +625,51 @@ test fn effects_command_line_follows_stage0() {
     effects_args_err(&["a", "b", "--bogus"], "unknown flag `--bogus`");
     effects_args_err(&["--"], "`--` is only accepted by `stave run`, not `stave effects`");
 }
+
+test fn dead_arm_closures_and_spawns_do_not_leak_to_fn_values() {
+    let dead_lines = [
+        "import runtime.os;",
+        "fn quiet() {}",
+        "fn run_dead_closure(c: bool) without(io, block) {",
+        "    if false {",
+        "        let _dead = fn() { let _ = os.read(); };",
+        "        let _nested = fn() {",
+        "            let _inner = fn() { let _ = os.read(); };",
+        "            let _ = _inner;",
+        "            scope { spawn {} }",
+        "        };",
+        "        scope { spawn {} }",
+        "    }",
+        "    let f: fn() = if c then quiet else quiet;",
+        "    f();",
+        "}",
+        "fn main() { run_dead_closure(true); }",
+    ];
+    let rd = run_fx(test_cg_scc.join_lines(&dead_lines).as_str());
+    debug.assert(rd.st == effects_ir.ST_OK, "dead-arm closure and spawn effects pass succeeds");
+    debug.assert(count_code(&rd.d, 1401) == 0, "dead-arm closures and spawns do not leak into fn() table");
+
+    let live_lines = [
+        "import runtime.os;",
+        "fn quiet() {}",
+        "fn run_live_closure(c: bool) without(block) {",
+        "    if true {",
+        "        let _live = fn() { let _ = os.read(); };",
+        "        let _ = _live;",
+        "    }",
+        "    let f: fn() = if c then quiet else quiet;",
+        "    f();",
+        "}",
+        "fn run_live_spawn() without(io) {",
+        "    if true {",
+        "        scope { spawn {} }",
+        "    }",
+        "}",
+        "fn main() { run_live_closure(true); run_live_spawn(); }",
+    ];
+    let rl = run_fx(test_cg_scc.join_lines(&live_lines).as_str());
+    debug.assert(rl.st == effects_ir.ST_OK, "live-arm closure and spawn effects pass succeeds");
+    debug.assert(count_code(&rl.d, 1401) == 2, "live-arm closure and spawn still report E1401");
+    debug.assert(test_kit.has(rl.rendered.as_slice(), "`main.run_live_closure` denies `block`"), "live closure reaches block through fn()");
+    debug.assert(test_kit.has(rl.rendered.as_slice(), "`main.run_live_spawn` denies `io`"), "live spawn reports io");
+}

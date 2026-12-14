@@ -320,9 +320,9 @@ pub struct BodyRanges {
 }
 
 // The node owning token tok of the body of fn node fnode: the innermost closure or `spawn`
-// range holding it, else the fn.
+// range holding it, else the fn (a closure or `spawn` start token belongs to its maker).
 pub fn owner_of(ranges: &BodyRanges, fnode: u32, tok: u32) -> u32 {
-    let p = search.upper_bound(ranges.r_lo.as_slice(), tok);
+    let p = search.lower_bound(ranges.r_lo.as_slice(), tok);
     if p == 0 { return fnode; }
     let mut j = (p - 1) as% u32;
     while j != NONE && ranges.r_hi.as_slice()[j as usize] <= tok {
@@ -335,6 +335,15 @@ pub fn owner_of(ranges: &BodyRanges, fnode: u32, tok: u32) -> u32 {
 pub fn is_dead(ranges: &BodyRanges, o: u32, tok: u32) -> bool {
     for j in 0..ranges.dead_o.len() {
         if ranges.dead_o.as_slice()[j] == o && ranges.dead_lo.as_slice()[j] <= tok && tok < ranges.dead_hi.as_slice()[j] { return true; }
+    }
+    return false;
+}
+
+// Whether token tok lies anywhere inside a dead constant-`if` arm, including inside nested
+// closures or `spawn`s declared within that arm.
+pub fn in_dead_arm(ranges: &BodyRanges, tok: u32) -> bool {
+    for j in 0..ranges.dead_lo.len() {
+        if ranges.dead_lo.as_slice()[j] <= tok && tok < ranges.dead_hi.as_slice()[j] { return true; }
     }
     return false;
 }

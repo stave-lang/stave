@@ -10,6 +10,9 @@ import cfg;
 import generated.ir_text_terminals as ops;
 import model;
 import prims.col;
+import prims.scan;
+import prims.scc_condense;
+import prims.search;
 import print;
 import std.idx;
 import std.vec;
@@ -55,6 +58,15 @@ const UR_NO: u8 = 3;
 const USE_NONE: u8 = 0;
 const USE_ONE: u8 = 1;
 const USE_MANY: u8 = 2;
+
+const SB_NONE: u8 = 0;
+const SB_OK: u8 = 1;
+const SB_BAD: u8 = 2;
+
+const CK_CONST: u8 = 1;
+const CK_SLICE_LEN: u8 = 2;
+const CK_SUB_SLICE: u8 = 3;
+const CK_SUB_CONST: u8 = 4;
 
 pub struct Proof {
     pub kind: u8,
@@ -314,9 +326,10 @@ struct Uses {
     state: vec.Vec<u8>,
     inst: vec.Vec<u32>,
     pos: vec.Vec<u32>,
+    slice_base: vec.Vec<u8>,
 }
 
-fn record_use(u: &mut Uses, o: bfacts_fold.Opnd, has_inst: bool, inst: u32, pos: u32) {
+fn record_use(u: &mut Uses, o: bfacts_fold.Opnd, has_inst: bool, inst: u32, op: u16, pos: u32) {
     if o.kind != model.O_VALUE || (o.id as usize) >= u.state.len() { return; }
     let idx = o.id as usize;
     let st = u.state.as_slice()[idx];
@@ -327,6 +340,13 @@ fn record_use(u: &mut Uses, o: bfacts_fold.Opnd, has_inst: bool, inst: u32, pos:
     } else {
         u.state.as_mut_slice()[idx] = USE_MANY;
     }
+    if has_inst && op == ops.IR_T_SLICE_DOT_MAKE && pos == 0 {
+        if u.slice_base.as_slice()[idx] == SB_NONE {
+            u.slice_base.as_mut_slice()[idx] = SB_OK;
+        }
+    } else {
+        u.slice_base.as_mut_slice()[idx] = SB_BAD;
+    }
 }
 
 fn ensure_uses(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses) {
@@ -335,11 +355,13 @@ fn ensure_uses(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses) {
     u.state = col.filled(bm.nv, USE_NONE);
     u.inst = col.filled(bm.nv, NONE);
     u.pos = col.filled(bm.nv, 0u32);
+    u.slice_base = col.filled(bm.nv, SB_NONE);
     for k in 0..bm.ni {
         let row = bm.inst_row.as_slice()[k] as usize;
+        let op = m.ins_op.as_slice()[row];
         let ol = m.ins_opnd_lo.as_slice()[row] as usize;
         for pos in 0..m.ins_opnd_n.as_slice()[row] as usize {
-            record_use(u, bfacts_fold.opnd_at(m, ol + pos), true, k as% u32, pos as% u32);
+            record_use(u, bfacts_fold.opnd_at(m, ol + pos), true, k as% u32, op, pos as% u32);
         }
     }
     for bi in 0..bm.nb {
@@ -347,7 +369,7 @@ fn ensure_uses(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses) {
         let tk = m.blk_tkind.as_slice()[b];
         let top = m.blk_topnd.as_slice()[b];
         if (tk == model.TM_CBR || tk == model.TM_SWITCH || tk == model.TM_RET) && top != NONE {
-            record_use(u, bfacts_fold.opnd_at(m, top as usize), false, NONE, 0);
+            record_use(u, bfacts_fold.opnd_at(m, top as usize), false, NONE, 0, 0);
         }
         let tl = m.blk_tgt_lo.as_slice()[b] as usize;
         let tn = m.blk_tgt_n.as_slice()[b] as usize;
@@ -355,7 +377,7 @@ fn ensure_uses(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses) {
         for t in tl..tl + n_tgt {
             let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
             for x in tol..tol + m.tgt_opnd_n.as_slice()[t] as usize {
-                record_use(u, bfacts_fold.opnd_at(m, x), false, NONE, 0);
+                record_use(u, bfacts_fold.opnd_at(m, x), false, NONE, 0, 0);
             }
         }
     }
@@ -619,39 +641,11 @@ fn elem_base(m: &model.Module, bm: &bfacts_fold.BodyMap, memo: &mut vec.Vec<u8>,
     return (EB_UNKNOWN, z, false, 0);
 }
 
-fn only_slice_base(m: &model.Module, bm: &bfacts_fold.BodyMap, i: u32) -> bool {
+fn only_slice_base(m: &model.Module, bm: &bfacts_fold.BodyMap, u: &mut Uses, i: u32) -> bool {
     let r_id = m.ins_res.as_slice()[bm.inst_row.as_slice()[i as usize] as usize];
     if r_id == NONE { return false; }
-    let mut used = false;
-    for k in 0..bm.ni {
-        let row = bm.inst_row.as_slice()[k] as usize;
-        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
-        let op = m.ins_op.as_slice()[row];
-        for pos in 0..m.ins_opnd_n.as_slice()[row] as usize {
-            if m.opnd_kind.as_slice()[ol + pos] == model.O_VALUE && m.opnd_id.as_slice()[ol + pos] == r_id {
-                if op != ops.IR_T_SLICE_DOT_MAKE || pos != 0 { return false; }
-                used = true;
-            }
-        }
-    }
-    for bi in 0..bm.nb {
-        let b = bm.blo + bi;
-        let tk = m.blk_tkind.as_slice()[b];
-        let top = m.blk_topnd.as_slice()[b];
-        if (tk == model.TM_CBR || tk == model.TM_SWITCH || tk == model.TM_RET) && top != NONE {
-            if m.opnd_kind.as_slice()[top as usize] == model.O_VALUE && m.opnd_id.as_slice()[top as usize] == r_id { return false; }
-        }
-        let tl = m.blk_tgt_lo.as_slice()[b] as usize;
-        let tn = m.blk_tgt_n.as_slice()[b] as usize;
-        let n_tgt = if tk == model.TM_BR then (if tn >= 1 then 1usize else 0usize) else if tk == model.TM_CBR then (if tn >= 2 then 2usize else tn) else if tk == model.TM_SWITCH then tn else 0usize;
-        for t in tl..tl + n_tgt {
-            let tol = m.tgt_opnd_lo.as_slice()[t] as usize;
-            for x in tol..tol + m.tgt_opnd_n.as_slice()[t] as usize {
-                if m.opnd_kind.as_slice()[x] == model.O_VALUE && m.opnd_id.as_slice()[x] == r_id { return false; }
-            }
-        }
-    }
-    return used;
+    ensure_uses(m, bm, u);
+    return (r_id as usize) < u.slice_base.len() && u.slice_base.as_slice()[r_id as usize] == SB_OK;
 }
 
 pub fn inst_dominates(bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, a: u32, b: u32) -> bool {
@@ -702,108 +696,832 @@ fn plain_pointee(m: &model.Module, bm: &bfacts_fold.BodyMap, v: u32) -> u32 {
     return inner;
 }
 
-// Whether values `x` and `y` are one address whose contents change only by this thread's
-// writes: the same root, or `addr.field` with one field of such addresses. A root is a `slot`,
-// a `slot` cast to a reference or pointer of the same pointee, or a `&T` param of the entry
-// block; no step points to an `UnsafeCell`. A write by another thread to such memory while this
-// one reads it is a data race, as for the field facts of a `&T` param.
-fn same_plain_addr(m: &model.Module, bm: &bfacts_fold.BodyMap, x_in: u32, y_in: u32) -> bool {
-    let mut x = x_in;
-    let mut y = y_in;
-    for _ in 0..bfacts_fold.DEPTH {
-        if plain_pointee(m, bm, x) == NONE || plain_pointee(m, bm, y) == NONE { return false; }
-        if x == y && bfacts_fold.shared_param(m, bm, x) != NONE { return true; }
-        let dx = bm.def_inst.as_slice()[x as usize];
-        let dy = bm.def_inst.as_slice()[y as usize];
-        if dx == NONE || dy == NONE { return false; }
-        let rx = bm.inst_row.as_slice()[dx as usize] as usize;
-        let ry = bm.inst_row.as_slice()[dy as usize] as usize;
-        let op = m.ins_op.as_slice()[rx];
-        let olx = m.ins_opnd_lo.as_slice()[rx] as usize;
-        if x == y && op == ops.IR_T_KW_SLOT { return true; }
-        if x == y && vtypes.cast_kind(op) != 255 && m.ins_opnd_n.as_slice()[rx] == 1 {
-            let s = bfacts_fold.opnd_at(m, olx);
-            if s.kind != model.O_VALUE || (s.id as usize) >= bm.nv { return false; }
-            let ds = bm.def_inst.as_slice()[s.id as usize];
-            if ds == NONE || m.ins_op.as_slice()[bm.inst_row.as_slice()[ds as usize] as usize] != ops.IR_T_KW_SLOT { return false; }
-            return plain_pointee(m, bm, s.id) == plain_pointee(m, bm, x);
-        }
-        if op != ops.IR_T_ADDR_DOT_FIELD || m.ins_op.as_slice()[ry] != ops.IR_T_ADDR_DOT_FIELD { return false; }
-        if m.ins_opnd_n.as_slice()[rx] != 2 || m.ins_opnd_n.as_slice()[ry] != 2 || m.ins_ty.as_slice()[rx] != m.ins_ty.as_slice()[ry] { return false; }
-        let oly = m.ins_opnd_lo.as_slice()[ry] as usize;
-        let (okx, kx) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, olx + 1));
-        let (oky, ky) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, oly + 1));
-        if !okx || !oky || !arith.i128_eq(kx, ky) { return false; }
-        let bx = bfacts_fold.opnd_at(m, olx);
-        let by = bfacts_fold.opnd_at(m, oly);
-        if bx.kind != model.O_VALUE || by.kind != model.O_VALUE || (bx.id as usize) >= bm.nv || (by.id as usize) >= bm.nv { return false; }
-        x = bx.id;
-        y = by.id;
-    }
-    return false;
+struct CkKey {
+    tag: u8,
+    idx_k: u8,
+    p_k: u8,
+    idx_id: u32,
+    p_id: u32,
+    aux: u64,
 }
 
-// The blocks reached from block `b` over one or more edges (`fwd`), or that reach `b` so.
-fn reached(g: &cfg.Cfg, b: u32, fwd: bool) -> vec.Vec<bool> {
-    let mut seen = col.filled(g.nb, false);
-    let mut work = vec.Vec::<u32>.new();
-    work.push(b);
-    let mut head: usize = 0;
-    while head < work.len() {
-        let u = work.as_slice()[head] as usize;
-        head = head + 1;
-        let next = if fwd then g.succs(u) else g.preds(u);
-        for x in next {
-            if !seen.as_slice()[*x as usize] {
-                seen.as_mut_slice()[*x as usize] = true;
-                work.push(*x);
+impl Copy for CkKey {}
+
+fn ck_eq(a: CkKey, b: CkKey) -> bool {
+    return a.tag == b.tag && a.idx_k == b.idx_k && a.p_k == b.p_k && a.idx_id == b.idx_id && a.p_id == b.p_id && a.aux == b.aux;
+}
+
+fn ck_hash(k: CkKey) -> u64 {
+    let mut h = ((k.tag as u64) << 48) ^ ((k.idx_k as u64) << 40) ^ ((k.p_k as u64) << 32) ^ (k.idx_id as u64);
+    h = (h ^ (h >> 30)) *% 0xbf58476d1ce4e5b9;
+    h = h ^ ((k.p_id as u64) *% 0x9e3779b97f4a7c15) ^ k.aux;
+    h = (h ^ (h >> 27)) *% 0x94d049bb133111eb;
+    return h ^ (h >> 31);
+}
+
+struct CkUndo {
+    slot: u32,
+    prev_occ: bool,
+    prev_min: u64,
+    prev_inst: u32,
+}
+
+impl Copy for CkUndo {}
+
+struct CkMap {
+    occ: vec.Vec<bool>,
+    keys: vec.Vec<CkKey>,
+    best_min: vec.Vec<u64>,
+    inst: vec.Vec<u32>,
+}
+
+fn ck_map_new(nchecks: usize) -> CkMap {
+    let need = nchecks * 2 + 4;
+    let mut cap: usize = 16;
+    while cap < need {
+        cap = cap * 2;
+    }
+    let z = CkKey.{ tag: 0, idx_k: 0, p_k: 0, idx_id: 0, p_id: 0, aux: 0 };
+    return CkMap.{
+        occ: col.filled(cap, false),
+        keys: col.filled(cap, z),
+        best_min: col.filled(cap, 0u64),
+        inst: col.filled(cap, NONE),
+    };
+}
+
+fn ck_insert(map: &mut CkMap, k: CkKey, min_val: u64, c: u32, undo: &mut vec.Vec<CkUndo>) {
+    let mask = map.occ.len() - 1;
+    let mut pos = (ck_hash(k) as usize) & mask;
+    loop {
+        if !map.occ.as_slice()[pos] {
+            undo.push(CkUndo.{ slot: pos as% u32, prev_occ: false, prev_min: 0, prev_inst: NONE });
+            map.occ.as_mut_slice()[pos] = true;
+            map.keys.as_mut_slice()[pos] = k;
+            map.best_min.as_mut_slice()[pos] = min_val;
+            map.inst.as_mut_slice()[pos] = c;
+            return;
+        }
+        if ck_eq(map.keys.as_slice()[pos], k) {
+            if (k.tag == CK_CONST || k.tag == CK_SUB_CONST) && min_val < map.best_min.as_slice()[pos] {
+                undo.push(CkUndo.{ slot: pos as% u32, prev_occ: true, prev_min: map.best_min.as_slice()[pos], prev_inst: map.inst.as_slice()[pos] });
+                map.best_min.as_mut_slice()[pos] = min_val;
+                map.inst.as_mut_slice()[pos] = c;
+            }
+            return;
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+fn ck_rollback(map: &mut CkMap, undo: &mut vec.Vec<CkUndo>, mark: usize) {
+    while undo.len() > mark {
+        let top = undo.len() - 1;
+        let u = undo.as_slice()[top];
+        undo.truncate(top);
+        let pos = u.slot as usize;
+        if !u.prev_occ {
+            map.occ.as_mut_slice()[pos] = false;
+        } else {
+            map.best_min.as_mut_slice()[pos] = u.prev_min;
+            map.inst.as_mut_slice()[pos] = u.prev_inst;
+        }
+    }
+}
+
+fn ck_get(map: &CkMap, k: CkKey) -> (bool, u64, u32) {
+    let mask = map.occ.len() - 1;
+    let mut pos = (ck_hash(k) as usize) & mask;
+    loop {
+        if !map.occ.as_slice()[pos] { return (false, 0, NONE); }
+        if ck_eq(map.keys.as_slice()[pos], k) {
+            return (true, map.best_min.as_slice()[pos], map.inst.as_slice()[pos]);
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+fn classify_check(m: &model.Module, bm: &bfacts_fold.BodyMap, c: u32) -> (bool, CkKey, u64) {
+    let z = CkKey.{ tag: 0, idx_k: 0, p_k: 0, idx_id: 0, p_id: 0, aux: 0 };
+    let row = bm.inst_row.as_slice()[c as usize] as usize;
+    if m.ins_opnd_n.as_slice()[row] < 2 { return (false, z, 0); }
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let a0 = bfacts_fold.opnd_at(m, ol);
+    let a1 = bfacts_fold.opnd_at(m, ol + 1);
+    let (ok_k, k_val) = konst(m, bm, a1);
+    if ok_k {
+        return (true, CkKey.{ tag: CK_CONST, idx_k: a0.kind, p_k: 0, idx_id: a0.id, p_id: 0, aux: 0 }, k_val);
+    }
+    let d = def_inst_of(bm, a1);
+    if d == NONE { return (false, z, 0); }
+    let drow = bm.inst_row.as_slice()[d as usize] as usize;
+    let dop = m.ins_op.as_slice()[drow];
+    let don = m.ins_opnd_n.as_slice()[drow] as usize;
+    let dol = m.ins_opnd_lo.as_slice()[drow] as usize;
+    if dop == ops.IR_T_SLICE_DOT_LEN && don >= 1 {
+        let s = bfacts_fold.opnd_at(m, dol);
+        return (true, CkKey.{ tag: CK_SLICE_LEN, idx_k: a0.kind, p_k: s.kind, idx_id: a0.id, p_id: s.id, aux: 0 }, 0);
+    }
+    if dop == ops.IR_T_SUB_DOT_SAT && don == 2 {
+        let (ok_c, c_val) = konst(m, bm, bfacts_fold.opnd_at(m, dol + 1));
+        if !ok_c { return (false, z, 0); }
+        let x_op = bfacts_fold.opnd_at(m, dol);
+        let (ok_x, x_val) = konst(m, bm, x_op);
+        if ok_x {
+            return (true, CkKey.{ tag: CK_SUB_CONST, idx_k: a0.kind, p_k: 0, idx_id: a0.id, p_id: 0, aux: c_val }, x_val);
+        }
+        let dx = def_inst_of(bm, x_op);
+        if dx != NONE {
+            let xrow = bm.inst_row.as_slice()[dx as usize] as usize;
+            if m.ins_op.as_slice()[xrow] == ops.IR_T_SLICE_DOT_LEN && m.ins_opnd_n.as_slice()[xrow] >= 1 {
+                let s = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[xrow] as usize);
+                return (true, CkKey.{ tag: CK_SUB_SLICE, idx_k: a0.kind, p_k: s.kind, idx_id: a0.id, p_id: s.id, aux: c_val }, 0);
             }
         }
     }
-    return seen;
+    return (false, z, 0);
 }
 
-// Whether no instruction on any path from instruction `a` to instruction `b` may write memory.
-fn no_write_between(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, a: u32, b: u32) -> bool {
-    let ba = bm.block_of.as_slice()[a as usize];
-    let bb = bm.block_of.as_slice()[b as usize];
-    let from_a = reached(g, ba, true);
-    let to_b = reached(g, bb, false);
-    for q in 0..bm.ni {
-        let bq = bm.block_of.as_slice()[q];
-        let qi = q as% u32;
-        let after_a = (bq == ba && qi > a) || from_a.as_slice()[bq as usize];
-        let before_b = (bq == bb && qi < b) || to_b.as_slice()[bq as usize];
-        if after_a && before_b && !never_writes(m.ins_op.as_slice()[bm.inst_row.as_slice()[q] as usize]) { return false; }
+fn query_ck_map(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    memo: &mut vec.Vec<u8>,
+    map: &CkMap,
+    i: u32,
+    kind: u8,
+) -> u32 {
+    let row = bm.inst_row.as_slice()[i as usize] as usize;
+    if m.ins_opnd_n.as_slice()[row] < 2 { return NONE; }
+    let ol = m.ins_opnd_lo.as_slice()[row] as usize;
+    let a0 = bfacts_fold.opnd_at(m, ol);
+    let idx = bfacts_fold.opnd_at(m, ol + 1);
+    let (eb, p, has_len, arr_len) = elem_base(m, bm, memo, a0);
+    if eb != EB_OBJECT { return NONE; }
+    let is_vec = kind == AK_VECTOR;
+    let lanes = if is_vec then vec_lanes(m, bm, i, m.ins_op.as_slice()[row]) else 0u64;
+    if is_vec && lanes == 0 { return NONE; }
+    if !is_vec {
+        if has_len {
+            let (ok, min_k, c) = ck_get(map, CkKey.{ tag: CK_CONST, idx_k: idx.kind, p_k: 0, idx_id: idx.id, p_id: 0, aux: 0 });
+            return if ok && min_k <= arr_len then c else NONE;
+        }
+        let (ok, _, c) = ck_get(map, CkKey.{ tag: CK_SLICE_LEN, idx_k: idx.kind, p_k: p.kind, idx_id: idx.id, p_id: p.id, aux: 0 });
+        return if ok then c else NONE;
+    }
+    let off = lanes - 1;
+    if has_len {
+        let (ok, min_k, c) = ck_get(map, CkKey.{ tag: CK_CONST, idx_k: idx.kind, p_k: 0, idx_id: idx.id, p_id: 0, aux: 0 });
+        if ok && arr_len >= off && min_k <= arr_len - off { return c; }
+        let (ok2, min_x, c2) = ck_get(map, CkKey.{ tag: CK_SUB_CONST, idx_k: idx.kind, p_k: 0, idx_id: idx.id, p_id: 0, aux: off });
+        return if ok2 && min_x <= arr_len then c2 else NONE;
+    }
+    let (ok, _, c) = ck_get(map, CkKey.{ tag: CK_SUB_SLICE, idx_k: idx.kind, p_k: p.kind, idx_id: idx.id, p_id: p.id, aux: off });
+    return if ok then c else NONE;
+}
+
+struct DomCheckFrame {
+    blk: usize,
+    mark: usize,
+    kid_pos: usize,
+    entered: bool,
+}
+
+impl Copy for DomCheckFrame {}
+
+fn compute_dom_checks(
+    m: &model.Module,
+    bm: &bfacts_fold.BodyMap,
+    g: &cfg.Cfg,
+    memo: &mut vec.Vec<u8>,
+    chks: &[u32],
+    chk_keys: &[CkKey],
+    chk_mins: &[u64],
+    chk_blk_cnt: &[u32],
+    accs: &[u32],
+    acc_kinds: &[u8],
+    acc_blk_cnt: &[u32],
+) -> vec.Vec<u32> {
+    let mut out = col.filled(bm.ni, NONE);
+    if g.nb == 0 || chks.len() == 0 || accs.len() == 0 { return out; }
+    let chk_off = scan.offsets(chk_blk_cnt);
+    let mut chk_fill = vec.Vec::<u32>.with_capacity(g.nb);
+    chk_fill.extend_from_slice(&chk_off.as_slice()[0..g.nb]);
+    let mut blk_chk_idx = col.filled(chks.len(), 0u32);
+    for ci in 0..chks.len() {
+        let bk = bm.block_of.as_slice()[chks[ci] as usize] as usize;
+        let at = chk_fill.as_slice()[bk] as usize;
+        blk_chk_idx.as_mut_slice()[at] = ci as% u32;
+        chk_fill.as_mut_slice()[bk] = (at + 1) as% u32;
+    }
+    let acc_off = scan.offsets(acc_blk_cnt);
+    let mut acc_fill = vec.Vec::<u32>.with_capacity(g.nb);
+    acc_fill.extend_from_slice(&acc_off.as_slice()[0..g.nb]);
+    let mut blk_acc_qi = col.filled(accs.len(), 0u32);
+    let mut blk_acc_kind = col.filled(accs.len(), 0u8);
+    for ai in 0..accs.len() {
+        let qi = accs[ai];
+        let bk = bm.block_of.as_slice()[qi as usize] as usize;
+        let at = acc_fill.as_slice()[bk] as usize;
+        blk_acc_qi.as_mut_slice()[at] = qi;
+        blk_acc_kind.as_mut_slice()[at] = acc_kinds[ai];
+        acc_fill.as_mut_slice()[bk] = (at + 1) as% u32;
+    }
+    let mut map = ck_map_new(chks.len());
+    let mut undo = vec.Vec::<CkUndo>.new();
+    let mut stack = vec.Vec::<DomCheckFrame>.new();
+    stack.push(DomCheckFrame.{ blk: 0, mark: 0, kid_pos: 0, entered: false });
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        let f = stack.as_slice()[top];
+        if !f.entered {
+            let mark = undo.len();
+            stack.as_mut_slice()[top].entered = true;
+            stack.as_mut_slice()[top].mark = mark;
+            let clo = chk_off.as_slice()[f.blk] as usize;
+            let chi = chk_off.as_slice()[f.blk + 1] as usize;
+            let alo = acc_off.as_slice()[f.blk] as usize;
+            let ahi = acc_off.as_slice()[f.blk + 1] as usize;
+            let mut cp = clo;
+            let mut ap = alo;
+            while ap < ahi {
+                let qi = blk_acc_qi.as_slice()[ap];
+                while cp < chi {
+                    let ci = blk_chk_idx.as_slice()[cp] as usize;
+                    let c = chks[ci];
+                    if c >= qi { break; }
+                    ck_insert(&mut map, chk_keys[ci], chk_mins[ci], c, &mut undo);
+                    cp = cp + 1;
+                }
+                let res = query_ck_map(m, bm, memo, &map, qi, blk_acc_kind.as_slice()[ap]);
+                out.as_mut_slice()[qi as usize] = res;
+                ap = ap + 1;
+            }
+            while cp < chi {
+                let ci = blk_chk_idx.as_slice()[cp] as usize;
+                ck_insert(&mut map, chk_keys[ci], chk_mins[ci], chks[ci], &mut undo);
+                cp = cp + 1;
+            }
+        }
+        let ks = g.kids(f.blk);
+        let kp = stack.as_slice()[top].kid_pos;
+        if kp < ks.len() {
+            let ch = ks[kp] as usize;
+            stack.as_mut_slice()[top].kid_pos = kp + 1;
+            stack.push(DomCheckFrame.{ blk: ch, mark: 0, kid_pos: 0, entered: false });
+        } else {
+            ck_rollback(&mut map, &mut undo, stack.as_slice()[top].mark);
+            stack.truncate(top);
+        }
+    }
+    return out;
+}
+
+struct PlainAddrKey {
+    load_ty: u32,
+    root_val: u32,
+    nsteps: u8,
+    step_ty: [u32; 7],
+    step_hi: [u64; 7],
+    step_lo: [u64; 7],
+}
+
+impl Copy for PlainAddrKey {}
+
+fn addr_key_zero() -> PlainAddrKey {
+    return PlainAddrKey.{
+        load_ty: 0,
+        root_val: NONE,
+        nsteps: 0,
+        step_ty: [0u32; 7],
+        step_hi: [0u64; 7],
+        step_lo: [0u64; 7],
+    };
+}
+
+fn addr_key_eq(a: &PlainAddrKey, b: &PlainAddrKey) -> bool {
+    if a.load_ty != b.load_ty || a.root_val != b.root_val || a.nsteps != b.nsteps { return false; }
+    for s in 0..a.nsteps as usize {
+        if a.step_ty[s] != b.step_ty[s] || a.step_hi[s] != b.step_hi[s] || a.step_lo[s] != b.step_lo[s] {
+            return false;
+        }
     }
     return true;
+}
+
+fn mix64(x_in: u64) -> u64 {
+    let mut x = x_in;
+    x = (x ^ (x >> 30)) *% 0xbf58476d1ce4e5b9;
+    x = (x ^ (x >> 27)) *% 0x94d049bb133111eb;
+    return x ^ (x >> 31);
+}
+
+fn addr_key_hash(k: &PlainAddrKey) -> u64 {
+    let mut h = mix64(((k.load_ty as u64) << 32) ^ (k.root_val as u64) ^ ((k.nsteps as u64) << 56));
+    for s in 0..k.nsteps as usize {
+        h = mix64(h ^ (k.step_ty[s] as u64) ^ k.step_hi[s] ^ (k.step_lo[s] *% 0x9e3779b97f4a7c15));
+    }
+    return h;
+}
+
+fn plain_addr_key(m: &model.Module, bm: &bfacts_fold.BodyMap, q: usize) -> (bool, PlainAddrKey) {
+    let mut k = addr_key_zero();
+    let r = bm.inst_row.as_slice()[q] as usize;
+    if m.ins_op.as_slice()[r] != ops.IR_T_KW_LOAD || m.ins_opnd_n.as_slice()[r] != 1 { return (false, k); }
+    if m.ins_res.as_slice()[r] == NONE { return (false, k); }
+    k.load_ty = m.ins_ty.as_slice()[r];
+    let a = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[r] as usize);
+    if a.kind != model.O_VALUE || (a.id as usize) >= bm.nv { return (false, k); }
+    let mut cur = a.id;
+    for step in 0..bfacts_fold.DEPTH as usize {
+        let pp = plain_pointee(m, bm, cur);
+        if pp == NONE { return (false, k); }
+        if bfacts_fold.shared_param(m, bm, cur) != NONE {
+            k.root_val = cur;
+            k.nsteps = step as% u8;
+            return (true, k);
+        }
+        let d = bm.def_inst.as_slice()[cur as usize];
+        if d == NONE { return (false, k); }
+        let dr = bm.inst_row.as_slice()[d as usize] as usize;
+        let op = m.ins_op.as_slice()[dr];
+        let ol = m.ins_opnd_lo.as_slice()[dr] as usize;
+        if op == ops.IR_T_KW_SLOT {
+            k.root_val = cur;
+            k.nsteps = step as% u8;
+            return (true, k);
+        }
+        if vtypes.cast_kind(op) != 255 && m.ins_opnd_n.as_slice()[dr] == 1 {
+            let s = bfacts_fold.opnd_at(m, ol);
+            if s.kind != model.O_VALUE || (s.id as usize) >= bm.nv { return (false, k); }
+            let ds = bm.def_inst.as_slice()[s.id as usize];
+            if ds == NONE || m.ins_op.as_slice()[bm.inst_row.as_slice()[ds as usize] as usize] != ops.IR_T_KW_SLOT { return (false, k); }
+            if plain_pointee(m, bm, s.id) != pp { return (false, k); }
+            k.root_val = cur;
+            k.nsteps = step as% u8;
+            return (true, k);
+        }
+        if step == (bfacts_fold.DEPTH as usize) - 1 { return (false, k); }
+        if op != ops.IR_T_ADDR_DOT_FIELD || m.ins_opnd_n.as_slice()[dr] != 2 { return (false, k); }
+        let (ok_c, kc) = bfacts_fold.int_const(m, bm, bfacts_fold.opnd_at(m, ol + 1));
+        if !ok_c { return (false, k); }
+        let bx = bfacts_fold.opnd_at(m, ol);
+        if bx.kind != model.O_VALUE || (bx.id as usize) >= bm.nv { return (false, k); }
+        k.step_ty[step] = m.ins_ty.as_slice()[dr];
+        k.step_hi[step] = kc.hi;
+        k.step_lo[step] = kc.lo;
+        cur = bx.id;
+    }
+    return (false, k);
+}
+
+struct AddrMap {
+    occ: vec.Vec<bool>,
+    keys: vec.Vec<PlainAddrKey>,
+    gids: vec.Vec<u32>,
+    cnt: usize,
+}
+
+fn addr_map_new() -> AddrMap {
+    return AddrMap.{
+        occ: col.filled(32, false),
+        keys: col.filled(32, addr_key_zero()),
+        gids: col.filled(32, NONE),
+        cnt: 0,
+    };
+}
+
+fn addr_map_grow(map: &mut AddrMap) {
+    let old_cap = map.occ.len();
+    let new_cap = old_cap * 2;
+    let mask = new_cap - 1;
+    let mut new_occ = col.filled(new_cap, false);
+    let mut new_keys = col.filled(new_cap, addr_key_zero());
+    let mut new_gids = col.filled(new_cap, NONE);
+    for i in 0..old_cap {
+        if !map.occ.as_slice()[i] { continue; }
+        let k = map.keys.as_slice()[i];
+        let mut pos = (addr_key_hash(&k) as usize) & mask;
+        while new_occ.as_slice()[pos] {
+            pos = (pos + 1) & mask;
+        }
+        new_occ.as_mut_slice()[pos] = true;
+        new_keys.as_mut_slice()[pos] = k;
+        new_gids.as_mut_slice()[pos] = map.gids.as_slice()[i];
+    }
+    map.occ = new_occ;
+    map.keys = new_keys;
+    map.gids = new_gids;
+}
+
+fn addr_map_intern(map: &mut AddrMap, k: PlainAddrKey, grp_cnt: &mut vec.Vec<u32>) -> u32 {
+    if (map.cnt + 1) * 2 > map.occ.len() {
+        addr_map_grow(map);
+    }
+    let mask = map.occ.len() - 1;
+    let mut pos = (addr_key_hash(&k) as usize) & mask;
+    loop {
+        if !map.occ.as_slice()[pos] {
+            let gid = grp_cnt.len() as% u32;
+            grp_cnt.push(0);
+            map.occ.as_mut_slice()[pos] = true;
+            map.keys.as_mut_slice()[pos] = k;
+            map.gids.as_mut_slice()[pos] = gid;
+            map.cnt = map.cnt + 1;
+            return gid;
+        }
+        if addr_key_eq(&map.keys.as_slice()[pos], &k) {
+            return map.gids.as_slice()[pos];
+        }
+        pos = (pos + 1) & mask;
+    }
+}
+
+struct ReloadInfo {
+    ready: bool,
+    reload_of: vec.Vec<u32>,
+}
+
+struct ReloadFrame {
+    blk: usize,
+    push_mark: usize,
+    kid_pos: usize,
+    entered: bool,
+}
+
+impl Copy for ReloadFrame {}
+
+fn rmq_push(
+    tins: &mut vec.Vec<u32>,
+    rmq: &mut vec.Vec<u32>,
+    stk_base: usize,
+    rmq_base: usize,
+    cnt: usize,
+    stride: usize,
+    pos: usize,
+    tin_v: u32,
+    l1: u32,
+) {
+    tins.as_mut_slice()[stk_base + pos] = tin_v;
+    rmq.as_mut_slice()[rmq_base + pos] = l1;
+    let mut k: usize = 1;
+    while k < stride {
+        let span = 1usize << k;
+        if span > pos + 1 { break; }
+        let half = span >> 1;
+        let j = pos + 1 - span;
+        let prev = (k - 1) * cnt;
+        let a = rmq.as_slice()[rmq_base + prev + j];
+        let b = rmq.as_slice()[rmq_base + prev + j + half];
+        rmq.as_mut_slice()[rmq_base + k * cnt + j] = if a < b then a else b;
+        k = k + 1;
+    }
+}
+
+fn rmq_query(rmq: &[u32], rmq_base: usize, cnt: usize, lo: usize, hi: usize) -> u32 {
+    let len = hi - lo + 1;
+    let k = (63 - (len as u64).clz()) as usize;
+    let span = 1usize << k;
+    let row = k * cnt;
+    let a = rmq[rmq_base + row + lo];
+    let b = rmq[rmq_base + row + hi + 1 - span];
+    return if a < b then a else b;
+}
+
+fn ensure_reload(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &mut ReloadInfo) {
+    if rl.ready { return; }
+    rl.ready = true;
+    if m.cell == NONE || m.level != model.LEVEL_OPT || g.nb == 0 { return; }
+    let mut amap = addr_map_new();
+    let mut grp_cnt = vec.Vec::<u32>.new();
+    let mut load_q = vec.Vec::<u32>.new();
+    let mut load_gid = vec.Vec::<u32>.new();
+    for q in 0..bm.ni {
+        let bk = bm.block_of.as_slice()[q] as usize;
+        if bk >= g.nb || !g.reach.as_slice()[bk] { continue; }
+        let (ok_k, k) = plain_addr_key(m, bm, q);
+        if !ok_k { continue; }
+        let gid = addr_map_intern(&mut amap, k, &mut grp_cnt);
+        let gc = grp_cnt.as_slice()[gid as usize] + 1;
+        grp_cnt.as_mut_slice()[gid as usize] = gc;
+        load_q.push(q as% u32);
+        load_gid.push(gid);
+    }
+    let mut grp_to_act = col.filled(grp_cnt.len(), NONE);
+    let mut act_cnt = vec.Vec::<u32>.new();
+    for gid in 0..grp_cnt.len() {
+        let c = grp_cnt.as_slice()[gid];
+        if c >= 2 {
+            grp_to_act.as_mut_slice()[gid] = act_cnt.len() as% u32;
+            act_cnt.push(c);
+        }
+    }
+    let nact = act_cnt.len();
+    if nact == 0 { return; }
+
+    let mut blk_has_write = col.filled(g.nb, false);
+    let mut blk_last_write = col.filled(g.nb, NONE);
+    let mut write_prefix = col.filled(bm.ni, 0u32);
+    for bi in 0..g.nb {
+        if !g.reach.as_slice()[bi] { continue; }
+        let b = bm.blo + bi;
+        let ilo = bm.blk_ilo.as_slice()[bi] as usize;
+        let inn = m.blk_ins_n.as_slice()[b] as usize;
+        let mut wp: u32 = 0;
+        for off in 0..inn {
+            let q = ilo + off;
+            write_prefix.as_mut_slice()[q] = wp;
+            if !never_writes(m.ins_op.as_slice()[bm.inst_row.as_slice()[q] as usize]) {
+                blk_has_write.as_mut_slice()[bi] = true;
+                blk_last_write.as_mut_slice()[bi] = q as% u32;
+                wp = wp + 1;
+            }
+        }
+    }
+
+    let scc = scc_condense.condense(g.nb, g.succ_off.as_slice(), g.succ.as_slice());
+    let nscc = scc.scc_count();
+    let mut scc_has_write = col.filled(nscc, false);
+    let mut scc_rpo_cnt = col.filled(nscc, 0u32);
+    for s in 0..nscc {
+        let lo = scc.scc_start.as_slice()[s] as usize;
+        let hi = scc.scc_start.as_slice()[s + 1] as usize;
+        scc_rpo_cnt.as_mut_slice()[s] = (hi - lo) as% u32;
+        for idx in lo..hi {
+            let u = scc.scc_nodes.as_slice()[idx] as usize;
+            if u < g.nb && blk_has_write.as_slice()[u] {
+                scc_has_write.as_mut_slice()[s] = true;
+                break;
+            }
+        }
+    }
+    let scc_rpo_off = scan.offsets(scc_rpo_cnt.as_slice());
+    let mut scc_rpo_fill = vec.Vec::<u32>.with_capacity(nscc);
+    scc_rpo_fill.extend_from_slice(&scc_rpo_off.as_slice()[0..nscc]);
+    let mut scc_rpo = col.filled(g.nb, 0u32);
+    for ri in 0..g.rpo.len() {
+        let b = g.rpo.as_slice()[ri];
+        if (b as usize) >= g.nb { continue; }
+        let s = scc.scc_of.as_slice()[b as usize] as usize;
+        let at = scc_rpo_fill.as_slice()[s] as usize;
+        scc_rpo.as_mut_slice()[at] = b;
+        scc_rpo_fill.as_mut_slice()[s] = (at + 1) as% u32;
+    }
+
+    let mut clean_root = col.iota(g.nb);
+    let mut s_rev = nscc;
+    while s_rev > 0 {
+        s_rev = s_rev - 1;
+        let s = s_rev;
+        let lo = scc.scc_start.as_slice()[s] as usize;
+        let hi = scc.scc_start.as_slice()[s + 1] as usize;
+        if lo >= hi { continue; }
+        let first_u = scc.scc_nodes.as_slice()[lo] as usize;
+        if !g.reach.as_slice()[first_u] { continue; }
+        if scc.is_cycle.as_slice()[s] && scc_has_write.as_slice()[s] {
+            for idx in lo..hi {
+                let u = scc.scc_nodes.as_slice()[idx];
+                clean_root.as_mut_slice()[u as usize] = u;
+            }
+            continue;
+        }
+        if hi - lo == 1 {
+            let b = first_u;
+            if b == 0 {
+                clean_root.as_mut_slice()[0] = 0;
+                continue;
+            }
+            let d = g.idom.as_slice()[b] as usize;
+            let sd = scc.scc_of.as_slice()[d] as usize;
+            let mut ok = !(scc.is_cycle.as_slice()[sd] && scc_has_write.as_slice()[sd]);
+            if ok {
+                let ps = g.preds(b);
+                for pi in 0..ps.len() {
+                    let p = ps[pi] as usize;
+                    if p == b || p == d { continue; }
+                    if blk_has_write.as_slice()[p] || !g.dominates(clean_root.as_slice()[p] as usize, d) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            let cr_d = clean_root.as_slice()[d];
+            clean_root.as_mut_slice()[b] = if !ok then b as% u32 else if blk_has_write.as_slice()[d] then d as% u32 else cr_d;
+            continue;
+        }
+        let s0 = scc.scc_of.as_slice()[0] as usize;
+        if s0 == s {
+            for idx in lo..hi {
+                clean_root.as_mut_slice()[scc.scc_nodes.as_slice()[idx] as usize] = 0;
+            }
+            continue;
+        }
+        let mut d_out = NONE as usize;
+        for idx in lo..hi {
+            let u = scc.scc_nodes.as_slice()[idx] as usize;
+            let du = g.idom.as_slice()[u] as usize;
+            if (scc.scc_of.as_slice()[du] as usize) != s {
+                d_out = du;
+                break;
+            }
+        }
+        let sd = scc.scc_of.as_slice()[d_out] as usize;
+        let mut ext_clean = !(scc.is_cycle.as_slice()[sd] && scc_has_write.as_slice()[sd]);
+        if ext_clean {
+            for idx in lo..hi {
+                let u = scc.scc_nodes.as_slice()[idx] as usize;
+                let ps = g.preds(u);
+                for pi in 0..ps.len() {
+                    let p = ps[pi] as usize;
+                    if (scc.scc_of.as_slice()[p] as usize) == s || p == d_out { continue; }
+                    if blk_has_write.as_slice()[p] || !g.dominates(clean_root.as_slice()[p] as usize, d_out) {
+                        ext_clean = false;
+                        break;
+                    }
+                }
+                if !ext_clean { break; }
+            }
+        }
+        let rlo = scc_rpo_off.as_slice()[s] as usize;
+        let rhi = scc_rpo_fill.as_slice()[s] as usize;
+        for ri in rlo..rhi {
+            let b = scc_rpo.as_slice()[ri] as usize;
+            let d = g.idom.as_slice()[b] as usize;
+            if (scc.scc_of.as_slice()[d] as usize) == s {
+                let cr_d = clean_root.as_slice()[d];
+                clean_root.as_mut_slice()[b] = cr_d;
+            } else {
+                let cr_d = clean_root.as_slice()[d_out];
+                clean_root.as_mut_slice()[b] = if !ext_clean then b as% u32 else if blk_has_write.as_slice()[d_out] then d_out as% u32 else cr_d;
+            }
+        }
+    }
+
+    let mut blk_ld_cnt = col.filled(g.nb, 0u32);
+    let mut act_tot: usize = 0;
+    for k in 0..load_q.len() {
+        let ag = grp_to_act.as_slice()[load_gid.as_slice()[k] as usize];
+        if ag == NONE { continue; }
+        let bk = bm.block_of.as_slice()[load_q.as_slice()[k] as usize] as usize;
+        let bc = blk_ld_cnt.as_slice()[bk] + 1;
+        blk_ld_cnt.as_mut_slice()[bk] = bc;
+        act_tot = act_tot + 1;
+    }
+    let blk_load_off = scan.offsets(blk_ld_cnt.as_slice());
+    let mut blk_load_fill = vec.Vec::<u32>.with_capacity(g.nb);
+    blk_load_fill.extend_from_slice(&blk_load_off.as_slice()[0..g.nb]);
+    let mut blk_load_qi = col.filled(act_tot, 0u32);
+    let mut blk_load_act = col.filled(act_tot, 0u32);
+    for k in 0..load_q.len() {
+        let ag = grp_to_act.as_slice()[load_gid.as_slice()[k] as usize];
+        if ag == NONE { continue; }
+        let qi = load_q.as_slice()[k];
+        let bk = bm.block_of.as_slice()[qi as usize] as usize;
+        let at = blk_load_fill.as_slice()[bk] as usize;
+        blk_load_qi.as_mut_slice()[at] = qi;
+        blk_load_act.as_mut_slice()[at] = ag;
+        blk_load_fill.as_mut_slice()[bk] = (at + 1) as% u32;
+    }
+
+    let stk_off = scan.offsets(act_cnt.as_slice());
+    let mut tins = col.filled(stk_off.as_slice()[nact] as usize, 0u32);
+    let mut strides = col.filled(nact, 0u32);
+    let mut rmq_off = col.filled(nact, 0u32);
+    let mut cur_rmq: usize = 0;
+    for ag in 0..nact {
+        let cnt = act_cnt.as_slice()[ag] as usize;
+        let st = (64 - (cnt as u64).clz()) as usize;
+        strides.as_mut_slice()[ag] = st as% u32;
+        rmq_off.as_mut_slice()[ag] = cur_rmq as% u32;
+        cur_rmq = cur_rmq + st * cnt;
+    }
+    let mut rmq = col.filled(cur_rmq, NONE);
+    let mut stk_len = col.filled(nact, 0u32);
+    let mut last_bb = col.filled(nact, NONE);
+    let mut best_anc = col.filled(nact, NONE);
+    let mut same_ep = col.filled(nact, NONE);
+    let mut same_first = col.filled(nact, NONE);
+    let mut exit_first = col.filled(nact, NONE);
+    let mut bb_touched = vec.Vec::<u32>.new();
+    let mut exit_stack = vec.Vec::<u32>.new();
+
+    rl.reload_of = col.filled(bm.ni, NONE);
+    let mut dfs = vec.Vec::<ReloadFrame>.new();
+    dfs.push(ReloadFrame.{ blk: 0, push_mark: 0, kid_pos: 0, entered: false });
+    while dfs.len() > 0 {
+        let top = dfs.len() - 1;
+        let fr = dfs.as_slice()[top];
+        if !fr.entered {
+            let push_mark = exit_stack.len();
+            dfs.as_mut_slice()[top].entered = true;
+            dfs.as_mut_slice()[top].push_mark = push_mark;
+            let bb = fr.blk;
+            let llo = blk_load_off.as_slice()[bb] as usize;
+            let lhi = blk_load_off.as_slice()[bb + 1] as usize;
+            if llo < lhi {
+                let sbb = scc.scc_of.as_slice()[bb] as usize;
+                let in_write_cyc = scc.is_cycle.as_slice()[sbb] && scc_has_write.as_slice()[sbb];
+                let cr_bb = clean_root.as_slice()[bb] as usize;
+                let tin_cr = g.tin.as_slice()[cr_bb];
+                let bb_last_w = blk_last_write.as_slice()[bb];
+                for p in llo..lhi {
+                    let ag = blk_load_act.as_slice()[p] as usize;
+                    let l2 = blk_load_qi.as_slice()[p];
+                    if last_bb.as_slice()[ag] != bb as% u32 {
+                        last_bb.as_mut_slice()[ag] = bb as% u32;
+                        same_ep.as_mut_slice()[ag] = NONE;
+                        same_first.as_mut_slice()[ag] = NONE;
+                        exit_first.as_mut_slice()[ag] = NONE;
+                        let mut ba = NONE;
+                        let sl = stk_len.as_slice()[ag] as usize;
+                        if !in_write_cyc && cr_bb != bb && sl > 0 {
+                            let so = stk_off.as_slice()[ag] as usize;
+                            let lo_i = search.lower_bound(&tins.as_slice()[so..so + sl], tin_cr);
+                            if lo_i < sl {
+                                ba = rmq_query(rmq.as_slice(), rmq_off.as_slice()[ag] as usize, act_cnt.as_slice()[ag] as usize, lo_i, sl - 1);
+                            }
+                        }
+                        best_anc.as_mut_slice()[ag] = ba;
+                        bb_touched.push(ag as% u32);
+                    }
+                    if !in_write_cyc {
+                        let ep = write_prefix.as_slice()[l2 as usize];
+                        let mut ans = NONE;
+                        if ep == 0 {
+                            ans = best_anc.as_slice()[ag];
+                        }
+                        if same_ep.as_slice()[ag] == ep && same_first.as_slice()[ag] != NONE {
+                            let sf = same_first.as_slice()[ag];
+                            if ans == NONE || sf < ans { ans = sf; }
+                        }
+                        rl.reload_of.as_mut_slice()[l2 as usize] = ans;
+                        if same_ep.as_slice()[ag] != ep {
+                            same_ep.as_mut_slice()[ag] = ep;
+                            same_first.as_mut_slice()[ag] = l2;
+                        }
+                        if exit_first.as_slice()[ag] == NONE && (bb_last_w == NONE || l2 > bb_last_w) {
+                            exit_first.as_mut_slice()[ag] = l2;
+                        }
+                    }
+                }
+                let tin_bb = g.tin.as_slice()[bb];
+                for ti in 0..bb_touched.len() {
+                    let ag = bb_touched.as_slice()[ti] as usize;
+                    let ef = exit_first.as_slice()[ag];
+                    if ef != NONE {
+                        let pos = stk_len.as_slice()[ag] as usize;
+                        rmq_push(
+                            &mut tins,
+                            &mut rmq,
+                            stk_off.as_slice()[ag] as usize,
+                            rmq_off.as_slice()[ag] as usize,
+                            act_cnt.as_slice()[ag] as usize,
+                            strides.as_slice()[ag] as usize,
+                            pos,
+                            tin_bb,
+                            ef,
+                        );
+                        stk_len.as_mut_slice()[ag] = (pos + 1) as% u32;
+                        exit_stack.push(ag as% u32);
+                    }
+                }
+                bb_touched.clear();
+            }
+        }
+        let ks = g.kids(fr.blk);
+        let kp = dfs.as_slice()[top].kid_pos;
+        if kp < ks.len() {
+            let ch = ks[kp] as usize;
+            dfs.as_mut_slice()[top].kid_pos = kp + 1;
+            dfs.push(ReloadFrame.{ blk: ch, push_mark: 0, kid_pos: 0, entered: false });
+        } else {
+            let pm = dfs.as_slice()[top].push_mark;
+            while exit_stack.len() > pm {
+                let etop = exit_stack.len() - 1;
+                let ag = exit_stack.as_slice()[etop] as usize;
+                exit_stack.truncate(etop);
+                let nlen = stk_len.as_slice()[ag] - 1;
+                stk_len.as_mut_slice()[ag] = nlen;
+            }
+            dfs.truncate(top);
+        }
+    }
 }
 
 // `t` with its node, the value of an int `load`, replaced by the value of an earlier `load` of the
 // same plain address that dominates it with no possible write on any path between: both reads
 // see one value.
-fn reload_term(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, t: bfacts_fold.Term) -> bfacts_fold.Term {
+fn reload_term(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, rl: &mut ReloadInfo, t: bfacts_fold.Term) -> bfacts_fold.Term {
     let (nk, v, _) = bfacts_fold.node_of(t.node);
     if nk != witness.ND_VAL || (v as usize) >= bm.nv { return t; }
     let l2 = bm.def_inst.as_slice()[v as usize];
-    if l2 == NONE { return t; }
-    let r2 = bm.inst_row.as_slice()[l2 as usize] as usize;
-    if m.ins_op.as_slice()[r2] != ops.IR_T_KW_LOAD || m.ins_opnd_n.as_slice()[r2] != 1 { return t; }
-    let a2 = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[r2] as usize);
-    if a2.kind != model.O_VALUE || (a2.id as usize) >= bm.nv { return t; }
-    for q in 0..bm.ni {
-        let l1 = q as% u32;
-        let r1 = bm.inst_row.as_slice()[q] as usize;
-        let res1 = m.ins_res.as_slice()[r1];
-        if l1 == l2 || m.ins_op.as_slice()[r1] != ops.IR_T_KW_LOAD || m.ins_opnd_n.as_slice()[r1] != 1 || res1 == NONE { continue; }
-        if m.ins_ty.as_slice()[r1] != m.ins_ty.as_slice()[r2] { continue; }
-        let a1 = bfacts_fold.opnd_at(m, m.ins_opnd_lo.as_slice()[r1] as usize);
-        if a1.kind != model.O_VALUE || (a1.id as usize) >= bm.nv { continue; }
-        if !inst_dominates(bm, g, l1, l2) || !same_plain_addr(m, bm, a1.id, a2.id) { continue; }
-        if !no_write_between(m, bm, g, l1, l2) { continue; }
-        return bfacts_fold.Term.{ node: bfacts_fold.val_node(res1), khi: t.khi, klo: t.klo, root: t.root };
-    }
-    return t;
+    if l2 == NONE || (l2 as usize) >= bm.ni { return t; }
+    ensure_reload(m, bm, g, rl);
+    if (l2 as usize) >= rl.reload_of.len() { return t; }
+    let l1 = rl.reload_of.as_slice()[l2 as usize];
+    if l1 == NONE { return t; }
+    let res1 = m.ins_res.as_slice()[bm.inst_row.as_slice()[l1 as usize] as usize];
+    if res1 == NONE { return t; }
+    return bfacts_fold.Term.{ node: bfacts_fold.val_node(res1), khi: t.khi, klo: t.klo, root: t.root };
 }
 
 // Whether term `n` is one value from before block `b` on: a constant, a field node (one value
@@ -850,9 +1568,9 @@ fn param_join(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfac
 }
 
 // The level-`opt` proof of `t < n` right before access `i`, by a reload or a block param join.
-fn opt_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> u8 {
-    let t2 = reload_term(m, bm, g, t);
-    let n2 = reload_term(m, bm, g, n);
+fn opt_proof(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, rl: &mut ReloadInfo, i: u32, t: bfacts_fold.Term, n: bfacts_fold.Term) -> u8 {
+    let t2 = reload_term(m, bm, g, rl, t);
+    let n2 = reload_term(m, bm, g, rl, n);
     if t2.node != t.node || n2.node != n.node {
         let mut dummy = vec.Vec::<u32>.new();
         if bfacts.prove_lt(bm, fg, g, i, t2, n2, false, &mut dummy).kind != bfacts.PR_NONE { return PK_RELOAD; }
@@ -864,20 +1582,29 @@ fn target_ok(m: &model.Module, bm: &bfacts_fold.BodyMap, n: bfacts_fold.Opnd, p:
     return if is_vec then is_vec_lim(m, bm, n, p, has_len, arr_len, lanes) else is_len_of(m, bm, n, p, has_len, arr_len);
 }
 
-fn dominating_check(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, checks: &[u32], i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
-    for k in 0..checks.len() {
-        let c = checks[k];
-        let row = bm.inst_row.as_slice()[c as usize] as usize;
-        if m.ins_opnd_n.as_slice()[row] < 2 { continue; }
-        let ol = m.ins_opnd_lo.as_slice()[row] as usize;
-        let a0 = bfacts_fold.opnd_at(m, ol);
-        if a0.kind != idx.kind || a0.id != idx.id { continue; }
-        let a1 = bfacts_fold.opnd_at(m, ol + 1);
-        if target_ok(m, bm, a1, p, has_len, arr_len, is_vec, lanes) && inst_dominates(bm, g, c, i) {
-            return c;
+struct CondDom {
+    ready: bool,
+    dom: vec.Vec<u32>,
+}
+
+fn ensure_cond_dom(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, cd: &mut CondDom) {
+    if cd.ready { return; }
+    cd.ready = true;
+    cd.dom = col.filled(g.nb, NONE);
+    for ri in 0..g.rpo.len() {
+        let t = g.rpo.as_slice()[ri] as usize;
+        if t >= g.nb { continue; }
+        let (ok_e, _, _) = g.edge_cond(m, bm.blo, t);
+        if ok_e {
+            cd.dom.as_mut_slice()[t] = t as% u32;
+        } else if t < g.idom.len() {
+            let d = g.idom.as_slice()[t];
+            if d != NONE && (d as usize) != t && (d as usize) < g.nb {
+                let cdv = cd.dom.as_slice()[d as usize];
+                cd.dom.as_mut_slice()[t] = cdv;
+            }
         }
     }
-    return NONE;
 }
 
 // Whether `idx` (already known non-negative) is at or below `k_lim` (or strictly below when
@@ -938,17 +1665,20 @@ fn opt_loop_cond(
     return false;
 }
 
-fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
+fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph, g: &cfg.Cfg, cd: &mut CondDom, i: u32, idx: bfacts_fold.Opnd, p: bfacts_fold.Opnd, has_len: bool, arr_len: u64, is_vec: bool, lanes: u64) -> u32 {
     // At level `opt` the index may be a constant a param was replaced by, against a slice's length:
     // one a `u64` holds is non-negative, and the comparison against that `usize` length compares
     // unsigned. Against an array's constant length the comparison would compare two untyped
     // constants, and a constant below that length has its proof already, so there it is refused.
     if !unsigned_op(m, bm, idx) && !(m.level == model.LEVEL_OPT && !has_len && konst(m, bm, idx).0) { return NONE; }
-    let mut t = bm.block_of.as_slice()[i as usize] as usize;
-    while t < g.nb {
-        let (ok_e, top, pol) = g.edge_cond(m, bm.blo, t);
+    ensure_cond_dom(m, bm, g, cd);
+    let b0 = bm.block_of.as_slice()[i as usize] as usize;
+    let mut t = if b0 < cd.dom.len() then cd.dom.as_slice()[b0] else NONE;
+    while t != NONE {
+        let tu = t as usize;
+        let (ok_e, top, pol) = g.edge_cond(m, bm.blo, tu);
         if ok_e {
-            let d = g.single_from.as_slice()[t];
+            let d = g.single_from.as_slice()[tu];
             let cond = bfacts_fold.opnd_at(m, top as usize);
             if m.level == model.LEVEL_OPT {
                 if opt_loop_cond(m, bm, fg, g, i, cond, pol, idx, p, has_len, arr_len, is_vec, lanes) {
@@ -969,9 +1699,9 @@ fn loop_bound(m: &model.Module, bm: &bfacts_fold.BodyMap, fg: &bfacts.FuncGraph,
                 }
             }
         }
-        let parent = g.idom.as_slice()[t];
-        if parent == NONE || parent as usize == t { break; }
-        t = parent as usize;
+        let parent = g.idom.as_slice()[tu];
+        if parent == NONE || parent as usize == tu || (parent as usize) >= cd.dom.len() { break; }
+        t = cd.dom.as_slice()[parent as usize];
     }
     return NONE;
 }
@@ -1024,10 +1754,12 @@ fn guard_of(
     bm: &bfacts_fold.BodyMap,
     g: &cfg.Cfg,
     fg: &bfacts.FuncGraph,
-    checks: &[u32],
+    dom_checks: &[u32],
     uses: &mut Uses,
     memo: &mut vec.Vec<u8>,
     misuse: &mut vec.Vec<bool>,
+    cd: &mut CondDom,
+    rl: &mut ReloadInfo,
     i: u32,
     kind: u8,
 ) -> (bool, u8, u32, Proof) {
@@ -1079,15 +1811,15 @@ fn guard_of(
             }
         }
     }
-    let c = dominating_check(m, bm, g, checks, i, idx, p, has_len, arr_len, is_vec, lanes);
+    let c = if (i as usize) < dom_checks.len() then dom_checks[i as usize] else NONE;
     if c != NONE { return (true, GK_CHECK, c, PROOF_ZERO); }
     if !is_vec {
         let (ok_z, kz) = konst(m, bm, idx);
-        if ok_z && kz == 0 && only_slice_base(m, bm, i) {
+        if ok_z && kz == 0 && only_slice_base(m, bm, uses, i) {
             return (true, GK_PROOF, NONE, Proof.{ kind: PK_SLICE_BASE, a: 0, b: 0, has_base: false, base: NONE });
         }
     }
-    let br = loop_bound(m, bm, fg, g, i, idx, p, has_len, arr_len, is_vec, lanes);
+    let br = loop_bound(m, bm, fg, g, cd, i, idx, p, has_len, arr_len, is_vec, lanes);
     if br != NONE {
         let pk = if is_vec then PK_CHUNK_LOOP else PK_LOOP_BOUND;
         return (true, GK_PROOF, NONE, Proof.{ kind: pk, a: if is_vec then 0u64 else br as u64, b: 0, has_base: false, base: NONE });
@@ -1106,10 +1838,10 @@ fn guard_of(
     let pr = bfacts.prove_lt(bm, fg, g, i, query_t, n_term, false, &mut dummy);
     if pr.kind != bfacts.PR_NONE { return (true, GK_PROOF, NONE, proof_from_bfacts(pr)); }
     if m.level == model.LEVEL_OPT {
-        let pk = opt_proof(m, bm, g, fg, i, query_t, n_term);
+        let pk = opt_proof(m, bm, g, fg, rl, i, query_t, n_term);
         if pk != PK_NONE { return (true, GK_PROOF, NONE, Proof.{ kind: pk, a: 0, b: 0, has_base: false, base: NONE }); }
     }
-    if !is_vec && only_slice_base(m, bm, i) && bfacts.prove_le(bm, fg, g, i, t, n_term).kind != bfacts.PR_NONE {
+    if !is_vec && only_slice_base(m, bm, uses, i) && bfacts.prove_le(bm, fg, g, i, t, n_term).kind != bfacts.PR_NONE {
         return (true, GK_PROOF, NONE, Proof.{ kind: PK_SLICE_START, a: 0, b: 0, has_base: false, base: NONE });
     }
     return (false, 0, NONE, PROOF_ZERO);
@@ -1117,17 +1849,70 @@ fn guard_of(
 
 pub fn audit_func_with_bm(m: &model.Module, bm: &bfacts_fold.BodyMap, g: &cfg.Cfg, fg: &bfacts.FuncGraph, out_ok: &mut Accesses, out_bad: &mut Unguardeds) {
     if !has_access(m, bm.f) { return; }
-    let checks = collect_checks(m, bm, g);
-    let mut uses = Uses.{ ready: false, state: vec.Vec::<u8>.new(), inst: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new() };
+    let mut uses = Uses.{ ready: false, state: vec.Vec::<u8>.new(), inst: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new(), slice_base: vec.Vec::<u8>.new() };
     let mut memo = vec.Vec::<u8>.new();
     let mut misuse = vec.Vec::<bool>.new();
+    let mut cd = CondDom.{ ready: false, dom: vec.Vec::<u32>.new() };
+    let mut rl = ReloadInfo.{ ready: false, reload_of: vec.Vec::<u32>.new() };
+
+    let mut acc_qi = vec.Vec::<u32>.new();
+    let mut acc_kind = vec.Vec::<u8>.new();
+    let mut chks = vec.Vec::<u32>.new();
+    let mut chk_keys = vec.Vec::<CkKey>.new();
+    let mut chk_mins = vec.Vec::<u64>.new();
+    let mut chk_blk_cnt = col.filled(g.nb, 0u32);
+    let mut dom_acc_qi = vec.Vec::<u32>.new();
+    let mut dom_acc_kind = vec.Vec::<u8>.new();
+    let mut acc_blk_cnt = col.filled(g.nb, 0u32);
+
     for qi in 0..bm.ni {
-        let i = qi as% u32;
-        let (is_acc, kind) = access_kind(m, bm, &mut memo, i);
-        if !is_acc { continue; }
         let bk = bm.block_of.as_slice()[qi] as usize;
         if bk >= g.nb || !g.reach.as_slice()[bk] { continue; }
-        let (guarded, gk, gval, pr) = guard_of(m, bm, g, fg, checks.as_slice(), &mut uses, &mut memo, &mut misuse, i, kind);
+        let i = qi as% u32;
+        let row = bm.inst_row.as_slice()[qi] as usize;
+        let op = m.ins_op.as_slice()[row];
+        if op == ops.IR_T_CHECK_DOT_BOUNDS {
+            let (ok_c, ck, cm) = classify_check(m, bm, i);
+            if ok_c {
+                chks.push(i);
+                chk_keys.push(ck);
+                chk_mins.push(cm);
+                let cc = chk_blk_cnt.as_slice()[bk] + 1;
+                chk_blk_cnt.as_mut_slice()[bk] = cc;
+            }
+        }
+        let (is_acc, kind) = access_kind(m, bm, &mut memo, i);
+        if !is_acc { continue; }
+        acc_qi.push(i);
+        acc_kind.push(kind);
+        if kind == AK_ELEM || (kind == AK_VECTOR && !is_vec_self_checked(op)) {
+            dom_acc_qi.push(i);
+            dom_acc_kind.push(kind);
+            let ac = acc_blk_cnt.as_slice()[bk] + 1;
+            acc_blk_cnt.as_mut_slice()[bk] = ac;
+        }
+    }
+
+    let dom_checks = if chks.len() > 0 && dom_acc_qi.len() > 0
+        then compute_dom_checks(
+            m,
+            bm,
+            g,
+            &mut memo,
+            chks.as_slice(),
+            chk_keys.as_slice(),
+            chk_mins.as_slice(),
+            chk_blk_cnt.as_slice(),
+            dom_acc_qi.as_slice(),
+            dom_acc_kind.as_slice(),
+            acc_blk_cnt.as_slice(),
+        )
+        else vec.Vec::<u32>.new();
+
+    for ai in 0..acc_qi.len() {
+        let i = acc_qi.as_slice()[ai];
+        let kind = acc_kind.as_slice()[ai];
+        let (guarded, gk, gval, pr) = guard_of(m, bm, g, fg, dom_checks.as_slice(), &mut uses, &mut memo, &mut misuse, &mut cd, &mut rl, i, kind);
         if guarded {
             out_ok.func.push(bm.f as% u32);
             out_ok.inst.push(i);

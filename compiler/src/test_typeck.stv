@@ -1,6 +1,7 @@
 // Tests of `typeck`, `sigs`, and `tc_builtins` parity for non-plain identity casts, malformed
 // and mismatched-suffix slice alignments and const generic args, Adt error propagation,
 // `mask.to_vec` size exclusion, and `bf16`/float-suffixed int literal checks.
+import checker_diags;
 import consteval;
 import decls;
 import diag;
@@ -354,4 +355,91 @@ test fn let_else_and_uninit_decl_typeck() {
     debug.assert(test_ffi_check.count(&dbad, 301) == 2, "E0301 for irrefutable patterns in let-else");
     debug.assert(test_ffi_check.count(&dbad, 207) == 1, "E0207 for non-diverging let-else block");
     debug.assert(obad.rows.code.len() == 1 && obad.rows.code.as_slice()[0] == 101, "E0101 for binding used in else block");
+}
+
+fn append_dag_tuples(src: &mut vec.Vec<u8>, depth: u32, view_bound: bool) {
+    let bnd = if view_bound then ": view" else "";
+    src.extend_from_slice(mem.str_bytes("type D0<T"));
+    src.extend_from_slice(mem.str_bytes(bnd));
+    src.extend_from_slice(mem.str_bytes("> = (T, T, T, T);\n"));
+    for k in 1..(depth + 1) {
+        src.extend_from_slice(mem.str_bytes("type D"));
+        text.push_u32(src, k);
+        src.extend_from_slice(mem.str_bytes("<T"));
+        src.extend_from_slice(mem.str_bytes(bnd));
+        src.extend_from_slice(mem.str_bytes("> = (D"));
+        text.push_u32(src, k - 1);
+        src.extend_from_slice(mem.str_bytes("<T>, D"));
+        text.push_u32(src, k - 1);
+        src.extend_from_slice(mem.str_bytes("<T>, D"));
+        text.push_u32(src, k - 1);
+        src.extend_from_slice(mem.str_bytes("<T>, D"));
+        text.push_u32(src, k - 1);
+        src.extend_from_slice(mem.str_bytes("<T>);\n"));
+    }
+}
+
+fn run_checker_diags(src: &str) -> diag.Diags {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", src);
+    k.file(s, "core", "pub enum Option<T: view> { Some(T), None }\npub enum Result<T, E> { Ok(T), Err(E) }\npub trait Copy {}\npub trait Flat {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Display {\n    fn fmt(&self);\n}\n");
+    let o = k.run();
+    let mut d = diag.Diags.new();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let _ = checker_diags.report(&mut d, &mut tc, &mut sg, &o.rows, &o.ds, &o.md, &o.fl, &o.nm, &o.lx, &o.set, &o.toks, &o.cut, &o.tree, mem.str_bytes("x86_64-linux"));
+    diag_sigs.eval_diags_in(&mut d, &sg, &o.ds, &o.md, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    debug.assert(!d.bad.get(), "valid diagnostic rows");
+    return d;
+}
+
+// Type DAG walks in `view_in`, `view_bounds` (`refused_view`), and `match_ty` must deduplicate
+// visited nodes/pairs so D15 tuples finish linearly instead of walking 4^15 paths.
+test fn dag_view_in_refused_view_and_match_ty() {
+    let mut s1 = vec.Vec::<u8>.new();
+    s1.extend_from_slice(mem.str_bytes("trait Tr { fn poke(self); }\nimpl<T> Tr for T { fn poke(self) {} }\n"));
+    append_dag_tuples(&mut s1, 15, false);
+    s1.extend_from_slice(mem.str_bytes("fn call<P, V: view>(x: D15<P>, _v: V) {\n    x.poke();\n}\nfn main() {}\n"));
+    let (_, _, _, d1) = check_tc_full(text.string_of(s1.as_slice()).as_str());
+    debug.assert(d1.len() == 0, "D15 view_in blanket poke compiles without error or blowup");
+
+    let mut s2 = vec.Vec::<u8>.new();
+    s2.extend_from_slice(mem.str_bytes("trait Tr { fn poke(self); }\nimpl<T: Copy> Tr for T { fn poke(self) {} }\n"));
+    append_dag_tuples(&mut s2, 15, true);
+    s2.extend_from_slice(mem.str_bytes("fn call<V: view + Copy>(x: (D14<u32>, D14<V>), y: D15<(&u32, V)>) {\n    x.poke();\n    y.poke();\n}\nfn main() {}\n"));
+    let (_, _, _, d2) = check_tc_full(text.string_of(s2.as_slice()).as_str());
+    debug.assert(d2.len() == 2 && test_ffi_check.count(&d2, 414) == 2, "D15 refused_view/view_bounds emits E0414 cleanly");
+
+    let mut s3 = vec.Vec::<u8>.new();
+    s3.extend_from_slice(mem.str_bytes("trait Tr { fn poke(self); }\n"));
+    append_dag_tuples(&mut s3, 15, false);
+    s3.extend_from_slice(mem.str_bytes("impl<T> Tr for D15<T> { fn poke(self) {} }\nfn call(x: D15<()>) {\n    x.poke();\n}\nfn main() {}\n"));
+    let (_, _, _, d3) = check_tc_full(text.string_of(s3.as_slice()).as_str());
+    debug.assert(d3.len() == 0, "D15 match_ty impl specialization finishes without blowup");
+}
+
+// Contract checking (`typeck.ensures_reach`, `sizes_undecided`, and `clauses.check`) reuses
+// the shared shapes cache across functions and reports `mut-result` and valid clauses accurately.
+test fn contract_clauses_reuse_shapes_across_many_fns() {
+    let mut src = vec.Vec::<u8>.new();
+    src.extend_from_slice(mem.str_bytes("struct Pair { pub a: u32, pub b: u32 }\n"));
+    for i in 0..50u32 {
+        src.extend_from_slice(mem.str_bytes("fn keep"));
+        text.push_u32(&mut src, i);
+        src.extend_from_slice(mem.str_bytes("(p: &mut Pair, r: &mut u32) -> &mut Pair from p ensures(*r > 0) {\n    return p;\n}\n"));
+    }
+    src.extend_from_slice(mem.str_bytes("fn bad(a: &mut u32, b: &mut u32, first: bool) -> &mut u32 from a + b ensures(first || *b > 0) {\n    return if first then a else b;\n}\nfn main() {}\n"));
+    let d = run_checker_diags(text.string_of(src.as_slice()).as_str());
+    let mut msg = vec.Vec::<u8>.new();
+    for i in 0..d.len() {
+        d.message(i, &mut msg);
+        msg.push(10);
+    }
+    debug.assert(d.len() == 1 && test_kit.has(msg.as_slice(), "`ensures` cannot read `b`: `result` holds a `&mut` borrowed from it"), "one mut-result diagnostic across 51 contract functions");
 }

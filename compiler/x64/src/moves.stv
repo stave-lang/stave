@@ -297,7 +297,9 @@ impl cg.Cg {
             abi.VCls.V.{ size } => { return self.vec_store(o, dst, size); }
             abi.VCls.K.{ n, w } => {
                 let k = self.read_k(o)?;
-                return self.kmask_store(dst, k, n, w);
+                self.kmask_store(dst, k, n, w)?;
+                self.release(cg.R.K(k), dst);
+                return Result.Ok(());
             }
             abi.VCls.M.{ size, al: _ } => {
                 let s = self.msrc(o)?;

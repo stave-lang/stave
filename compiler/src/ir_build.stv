@@ -163,7 +163,8 @@ fn push_refuted_errs(file: &[u8], pre: &PreLines, r: &bfindings.CheckRemoval, er
         let callee = r.calls.callee.as_slice()[i] as usize;
         if f >= pre.nf || pre.fn_generic.as_slice()[f] { continue; }
         if callee < pre.nf && uncallable.as_slice()[callee] { continue; }
-        if pre_encloser_generic(pre, f) { continue; }
+        let root_gen = if r.calls.root_generic.len() == pre.nf then r.calls.root_generic.as_slice()[f] else pre_encloser_generic(pre, f);
+        if root_gen { continue; }
         err.extend_from_slice(file);
         err.push(58);
         bytes.push_u32(err, pre_line_of(pre, f, r.calls.site.as_slice()[i]));

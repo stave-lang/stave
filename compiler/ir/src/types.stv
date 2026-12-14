@@ -27,6 +27,7 @@
 import prims.col;
 import prims.ragged;
 import std.idx;
+import std.mem;
 import std.vec;
 
 pub const NONE: u32 = idx.NONE;
@@ -379,9 +380,16 @@ impl Table {
     // Type ty with the generic arguments `args` (3 words each) for its params: `ERR` if the result
     // holds the error type or is taller than `MAX_HEIGHT`.
     pub fn subst(&mut self, ty: u32, args: &[u32]) -> u32 {
-        if args.len() == 0 || ty == ERR || !self.pflag.as_slice()[ty as usize] { return ty; }
         let mut memo = new_memo();
-        return self.subst_memo(ty, args, &mut memo, NONE);
+        return self.subst_with(ty, args, &mut memo);
+    }
+
+    // `subst` reusing a caller-owned `Memo` valid for one fixed `args` slice.
+    pub fn subst_with(&mut self, ty: u32, args: &[u32], memo: &mut Memo) -> u32 {
+        if args.len() == 0 || ty == ERR || !self.pflag.as_slice()[ty as usize] { return ty; }
+        let hit = memo.get(ty);
+        if hit != NONE { return hit; }
+        return self.subst_memo(ty, args, memo, NONE);
     }
 
     // `subst`, returning `ERR` once more than `cap` non-trivial component internings run.
@@ -437,12 +445,15 @@ impl Table {
         let mut made: u32 = 0;
         // memo over the type's components that hold a parameter, by postorder with an explicit
         // stack; one without is its own result
-        let mut stack = vec.Vec::<u32>.new();
-        let mut done = vec.Vec::<bool>.new();
+        let mut stack = mem.replace(&mut memo.stack, vec.Vec::<u32>.new());
+        let mut done = mem.replace(&mut memo.done, vec.Vec::<bool>.new());
+        let mut kids = mem.replace(&mut memo.kids, vec.Vec::<u32>.new());
+        let mut xs = mem.replace(&mut memo.xs, vec.Vec::<u32>.new());
+        stack.clear();
+        done.clear();
         stack.push(ty);
         done.push(false);
-        let mut kids = vec.Vec::<u32>.new();
-        let mut xs = vec.Vec::<u32>.new();
+        let mut abend = false;
         loop {
             let n = stack.len();
             if n == 0 { break; }
@@ -541,17 +552,27 @@ impl Table {
                     self.push(xs.as_slice()[k]);
                 }
                 r = self.intern(tag, na, nb);
-                if r != ERR && self.created(r) { return ERR; }
+                if r != ERR && self.created(r) {
+                    abend = true;
+                    break;
+                }
                 if cap != NONE {
                     made = made + 1;
-                    if made > cap { return ERR; }
+                    if made > cap {
+                        abend = true;
+                        break;
+                    }
                 }
             }
             memo.put(u, r);
             stack.truncate(n - 1);
             done.truncate(n - 1);
         }
-        return memo.get(ty);
+        memo.stack = stack;
+        memo.done = done;
+        memo.kids = kids;
+        memo.xs = xs;
+        return if abend then ERR else memo.get(ty);
     }
 
     // The height of ty with the type arguments of `args` substituted (MAX_HEIGHT + 1 past it).
@@ -1016,18 +1037,37 @@ fn const_arg(xs: &[u32], k: usize, wh: &[u64], wl: &[u64]) -> (bool, u64, u64) {
 // scan quadratic).
 const MEMO_SCAN: usize = 32;
 
-struct Memo {
+pub struct Memo {
     ks: vec.Vec<u32>,
     vs: vec.Vec<u32>,
     // per slot, the position in `ks` plus one (0: empty); no slots while the list is short
     slots: vec.Vec<u32>,
+    stack: vec.Vec<u32>,
+    done: vec.Vec<bool>,
+    kids: vec.Vec<u32>,
+    xs: vec.Vec<u32>,
 }
 
-fn new_memo() -> Memo {
-    return Memo.{ ks: vec.Vec::<u32>.new(), vs: vec.Vec::<u32>.new(), slots: vec.Vec::<u32>.new() };
+pub fn new_memo() -> Memo {
+    return Memo.{
+        ks: vec.Vec::<u32>.new(),
+        vs: vec.Vec::<u32>.new(),
+        slots: vec.Vec::<u32>.new(),
+        stack: vec.Vec::<u32>.new(),
+        done: vec.Vec::<bool>.new(),
+        kids: vec.Vec::<u32>.new(),
+        xs: vec.Vec::<u32>.new(),
+    };
 }
 
 impl Memo {
+    pub fn clear(&mut self) {
+        self.ks.clear();
+        self.vs.clear();
+        self.slots.clear();
+        self.stack.clear();
+        self.done.clear();
+    }
     // The value of key u, or NONE.
     fn get(&self, u: u32) -> u32 {
         let ks = self.ks.as_slice();

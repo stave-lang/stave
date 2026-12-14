@@ -1982,6 +1982,38 @@ fn emit_vec_reduce(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
     if !ok { return; }
     let dst = cx.val_local.as_slice()[res as usize];
     let src32 = vec_addr32(cx, ol, vt, 0);
+    if op == tk.IR_T_VEC_DOT_REDUCE_ADD && sh.is_float {
+        let add_op = if sh.is_f64 then isel.OP_F64_ADD else isel.OP_F32_ADD;
+        if sh.k <= 1 {
+            load_lane_at(cx, src32, 0, sh.w, sh.signed, sh.is_float);
+            cx.local_set(dst);
+            return;
+        }
+        // Pairwise binary reduction tree: combine lane i with lane i + N/2 until one remains.
+        let mut h = sh.k / 2;
+        let mut lanes = vec.Vec::<u32>.with_capacity(h as usize);
+        for j in 0..h {
+            let l = alloc_lane_local(cx, sh.w, true);
+            load_lane_at(cx, src32, j * sh.w, sh.w, false, true);
+            load_lane_at(cx, src32, (j + h) * sh.w, sh.w, false, true);
+            cx.op(add_op);
+            cx.local_set(l);
+            lanes.push(l);
+        }
+        h = h / 2;
+        while h >= 1 {
+            for j in 0..h {
+                cx.local_get(lanes.as_slice()[j as usize]);
+                cx.local_get(lanes.as_slice()[(j + h) as usize]);
+                cx.op(add_op);
+                cx.local_set(lanes.as_slice()[j as usize]);
+            }
+            h = h / 2;
+        }
+        cx.local_get(lanes.as_slice()[0]);
+        cx.local_set(dst);
+        return;
+    }
     let acc = alloc_lane_local(cx, sh.w, sh.is_float);
     let cur = alloc_lane_local(cx, sh.w, sh.is_float);
     let is_ordered = op == tk.IR_T_VEC_DOT_REDUCE_ADD_ORDERED;
@@ -2981,66 +3013,86 @@ fn emit_vec_scatter(cx: &mut isel.Cx, ol: usize) {
     }
 }
 
-// Emits raw WASM opcodes for `__stave_fma32` or `__stave_fma64` body.
-struct FmaAsm {
-    out: vec.Vec<u8>,
+// Emits raw WASM opcodes for synthesized scalar math bodies (`fmod` / `fma`).
+pub struct FmaAsm {
+    pub out: vec.Vec<u8>,
 }
 
 impl FmaAsm {
-    fn new() -> FmaAsm {
+    pub fn new() -> FmaAsm {
         return FmaAsm.{ out: vec.Vec::<u8>.new() };
     }
 
-    fn op(&mut self, b: u8) {
+    pub fn op(&mut self, b: u8) {
         self.out.push(b);
     }
 
-    fn lget(&mut self, l: u32) {
-        self.out.push(isel.OP_LOCAL_GET);
-        leb.push_u32(&mut self.out, l);
+    pub fn op_u32(&mut self, b: u8, v: u32) {
+        self.out.push(b);
+        leb.push_u32(&mut self.out, v);
     }
 
-    fn lset(&mut self, l: u32) {
-        self.out.push(isel.OP_LOCAL_SET);
-        leb.push_u32(&mut self.out, l);
+    pub fn lget(&mut self, l: u32) {
+        self.op_u32(isel.OP_LOCAL_GET, l);
     }
 
-    fn ltee(&mut self, l: u32) {
-        self.out.push(isel.OP_LOCAL_TEE);
-        leb.push_u32(&mut self.out, l);
+    pub fn lset(&mut self, l: u32) {
+        self.op_u32(isel.OP_LOCAL_SET, l);
     }
 
-    fn i32c(&mut self, v: i32) {
+    pub fn ltee(&mut self, l: u32) {
+        self.op_u32(isel.OP_LOCAL_TEE, l);
+    }
+
+    pub fn i32c(&mut self, v: i32) {
         self.out.push(isel.OP_I32_CONST);
         leb.push_i32(&mut self.out, v);
     }
 
-    fn i64c(&mut self, v: i64) {
+    pub fn i64c(&mut self, v: i64) {
         self.out.push(isel.OP_I64_CONST);
         leb.push_i64(&mut self.out, v);
     }
 
-    fn f32c(&mut self, bits: u32) {
+    pub fn f32c(&mut self, bits: u32) {
         self.out.push(isel.OP_F32_CONST);
         leb.push_f32_bits(&mut self.out, bits);
     }
 
-    fn f64c(&mut self, bits: u64) {
+    pub fn f64c(&mut self, bits: u64) {
         self.out.push(isel.OP_F64_CONST);
         leb.push_f64_bits(&mut self.out, bits);
     }
 
-    fn begin_if(&mut self, rt: u8) {
+    pub fn begin_block(&mut self, rt: u8) {
+        self.out.push(isel.OP_BLOCK);
+        self.out.push(rt);
+    }
+
+    pub fn begin_loop(&mut self, rt: u8) {
+        self.out.push(isel.OP_LOOP);
+        self.out.push(rt);
+    }
+
+    pub fn begin_if(&mut self, rt: u8) {
         self.out.push(isel.OP_IF);
         self.out.push(rt);
     }
 
-    fn els(&mut self) {
+    pub fn els(&mut self) {
         self.out.push(isel.OP_ELSE);
     }
 
-    fn end(&mut self) {
+    pub fn end(&mut self) {
         self.out.push(isel.OP_END);
+    }
+
+    pub fn br(&mut self, d: u32) {
+        self.op_u32(isel.OP_BR, d);
+    }
+
+    pub fn br_if(&mut self, d: u32) {
+        self.op_u32(isel.OP_BR_IF, d);
     }
 }
 

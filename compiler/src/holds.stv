@@ -598,8 +598,9 @@ pub fn holds_itself(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md
     // past the budget in the signatures: the declaration is the one the recount in stage0's
     // order of building them finds (this compiler builds them in another order)
     if sg.cx.tab.cnt_over {
+        let fallback = sg.cx.tab.cnt_at;
         let at = over_at(sg, ds, md, nm, lx, set, t, cut, tree);
-        report_over(d, ds, md, nm, lx, set, t, if at == NONE then sg.cx.tab.cnt_at else at);
+        report_over(d, ds, md, nm, lx, set, t, if at == NONE then fallback else at);
         return OVER_SIGS;
     }
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());

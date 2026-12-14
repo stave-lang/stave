@@ -372,7 +372,7 @@ pub fn collect_non_plain_local_binds(x: &In, ranges: &cg_whole.BodyRanges, st_ix
             if x.t.start.as_slice()[tree.tok.as_slice()[h] as usize] == x.sg.cx.uses.off.as_slice()[u] { un = h; }
         }
         let ua = tree.tok.as_slice()[un];
-        if check_dead && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, ua), ua) { continue; }
+        if check_dead && cg_whole.in_dead_arm(ranges, ua) { continue; }
         let plain = tree.kind.as_slice()[un] == node_kinds.KIND_PRIMARY && x.t.start.as_slice()[ua as usize] == x.sg.cx.uses.off.as_slice()[u] && tree.tok_end.as_slice()[un] == ua + 1 && x.ix.tk(ua) != terminals.T_FMT_LIT;
         if plain && un >= lo && pos[un - lo] != 0 { continue; }
         out_binds.push(b as% u32);
@@ -530,7 +530,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
         let k = tree.kind.as_slice()[r];
         let a = tree.tok.as_slice()[r];
         let ks = tree.kids.row(r);
-        let dead = x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, a), a);
+        let dead = x.whole_builtins && cg_whole.in_dead_arm(ranges, a);
         if k == node_kinds.KIND_PATTERN {
             if !dead { struct_pattern_fields(x, fl, it, base, r, &mut ev_slot, &mut ev_src, &mut ev_val); }
         } else if k == node_kinds.KIND_STMT && x.ix.tk(a) == terminals.T_KW_LET {
@@ -540,7 +540,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
             if init_n == NONE { continue; }
             let init = init_n as usize;
             let pt = tree.tok.as_slice()[pat];
-            if x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, pt), pt) { continue; }
+            if x.whole_builtins && cg_whole.in_dead_arm(ranges, pt) { continue; }
             if cg_drops.binds(x.t, tree.kind.as_slice()[pat], pt) && fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.loc[pat]) {
                 simple.push(pat as% u32);
                 let (s, v) = classify_raw(x, fl, ranges.r_lo.as_slice(), ranges.r_node.as_slice(), of_decl, it, base, init, true);
@@ -615,7 +615,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
         let r = rows[j] as usize;
         if x.fx.kind.as_slice()[r] != tc_facts.T_FIELD { continue; }
         let t = x.fx.tok.as_slice()[r];
-        if x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, t), t) { continue; }
+        if x.whole_builtins && cg_whole.in_dead_arm(ranges, t) { continue; }
         let sd = x.fx.decl.as_slice()[r];
         let idx = x.fx.idx.as_slice()[r];
         let (fs, fv) = field_src(x, fl, sd, idx);
@@ -643,7 +643,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
         let k = tree.kind.as_slice()[r];
         let rt = tree.tok.as_slice()[r];
         if k != node_kinds.KIND_PATTERN && k != node_kinds.KIND_FIELD_PAT { continue; }
-        if x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, rt), rt) { continue; }
+        if x.whole_builtins && cg_whole.in_dead_arm(ranges, rt) { continue; }
         if !cg_drops.binds(x.t, k, rt) || !fnish_sub(tab, x.ix, st_ix, x.whole_builtins, x.loc[r]) { continue; }
         if search.contains(simple_s.as_slice(), r as% u32) { continue; }
         let (_, slot) = src_slot_for(fl, x, n, SRC_LOCAL, r as% u32);
@@ -656,7 +656,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
         let r = rows[j] as usize;
         if x.fx.kind.as_slice()[r] != tc_facts.T_FN || x.ix.tk(x.fx.tok.as_slice()[r]) == terminals.T_L_PAREN { continue; }
         let tok = x.fx.tok.as_slice()[r];
-        if x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, tok), tok) { continue; }
+        if x.whole_builtins && cg_whole.in_dead_arm(ranges, tok) { continue; }
         let c = x.fx.decl.as_slice()[r];
         let fty = if x.whole_builtins then x.ix.sub(tab, st_ix, x.fx.val.as_slice()[r]) else x.fx.val.as_slice()[r];
         let k = fn_key(tab, fl, fty);
@@ -681,7 +681,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
     for r in lo..top {
         let a = tree.tok.as_slice()[r];
         let k = tree.kind.as_slice()[r];
-        let dead = x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, a), a);
+        let dead = x.whole_builtins && cg_whole.in_dead_arm(ranges, a);
         if k == node_kinds.KIND_STMT && x.ix.tk(a) == terminals.T_KW_SPAWN {
             if !x.whole_builtins {
                 fl.unit_open = true;
@@ -711,7 +711,7 @@ pub fn body_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: 
         for r in lo..top {
             if tree.kind.as_slice()[r] != node_kinds.KIND_CAST { continue; }
             let a = tree.tok.as_slice()[r];
-            if x.whole_builtins && cg_whole.is_dead(ranges, cg_whole.owner_of(ranges, n, a), a) { continue; }
+            if x.whole_builtins && cg_whole.in_dead_arm(ranges, a) { continue; }
             if !x.whole_builtins {
                 let t = x.nty[r];
                 if t != NONE && t != UNK && t != ERR && (t as usize) < tab.len() && tab.tag_of(t) == types.TK_PTR { fl.cast = true; }
@@ -986,7 +986,7 @@ fn postfix_flow(x: &In, ranges: &cg_whole.BodyRanges, st_ix: &mut inst.St, fl: &
             if tree.tok.as_slice()[k] == lp + 1 && tree.kind.as_slice()[k] == node_kinds.KIND_ARGS { args = k; }
         }
         let o = cg_whole.owner_of(ranges, n, lp);
-        let dead = x.whole_builtins && cg_whole.is_dead(ranges, o, lp);
+        let dead = x.whole_builtins && cg_whole.in_dead_arm(ranges, lp);
         let vr = inst.row_at(x.ix, lp, tc_facts.T_FN_VALUE);
         if vr != NONE {
             if dead || (x.whole_builtins && x.kn_run_queued != NONE && d == x.kn_run_queued) { continue; }

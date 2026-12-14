@@ -38,6 +38,7 @@ import layout;
 import modules;
 import sigs;
 import ir.types;
+import ir.umap;
 import prims.col;
 import prims.ragged;
 import prims.search;
@@ -491,6 +492,11 @@ pub struct Traits {
     s_sub: vec.Vec<u32>,
     s_stack: vec.Vec<u32>,
     s_bargs: vec.Vec<u32>,
+    s_seen: umap.Map,
+    view_mark: vec.Vec<u32>,
+    view_epoch: u32,
+    s_vstack: vec.Vec<u32>,
+    s_vkids: vec.Vec<u32>,
     // whether the last `applies` refused the impl by the `view` rule alone so far (a param
     // without `view` matched a type that is a view)
     pub view_refused: bool,
@@ -546,6 +552,11 @@ pub fn new(sg: &sigs.Sigs, tab: &types.Table, ds: &decls.Decls, fl: &files.FileL
         s_sub: vec.Vec::<u32>.new(),
         s_stack: vec.Vec::<u32>.new(),
         s_bargs: vec.Vec::<u32>.new(),
+        s_seen: umap.Map.new(),
+        view_mark: vec.Vec::<u32>.new(),
+        view_epoch: 0,
+        s_vstack: vec.Vec::<u32>.new(),
+        s_vkids: vec.Vec::<u32>.new(),
         view_refused: false,
         any_view: false,
         matched: false,
@@ -665,11 +676,14 @@ fn real(t: u32) -> bool {
 }
 
 // Matches impl pattern `pat` (the impl's params are variables bound in `bk`, 3 words each, kind
-// NONE while unbound) against type t.
-fn match_ty(tab: &types.Table, comp: &Comp, pat: u32, t: u32, bk: &mut vec.Vec<u32>, stack: &mut vec.Vec<u32>) -> bool {
+// NONE while unbound) against type t. Pairs `(pat, x)` are memoized once a match traverses
+// beyond 64 steps so shared DAG types do not re-walk exponentially.
+fn match_ty(tab: &types.Table, comp: &Comp, pat: u32, t: u32, bk: &mut vec.Vec<u32>, stack: &mut vec.Vec<u32>, seen: &mut umap.Map) -> bool {
     stack.clear();
     stack.push(pat);
     stack.push(t);
+    let mut steps: u32 = 0;
+    let mut seen_on = false;
     while stack.len() > 0 {
         let n = stack.len();
         let x = stack.as_slice()[n - 1];
@@ -677,6 +691,16 @@ fn match_ty(tab: &types.Table, comp: &Comp, pat: u32, t: u32, bk: &mut vec.Vec<u
         stack.truncate(n - 2);
         if p == x && (p as usize) < comp.hasp.len() && !comp.hasp.as_slice()[p as usize] { continue; }
         if !real(x) { continue; }
+        steps = steps + 1;
+        if steps > 64 {
+            if !seen_on {
+                seen.reset();
+                seen_on = true;
+            }
+            let key = ((p as u64) << 32) | (x as u64);
+            if seen.get(key) != NONE { continue; }
+            let _ = seen.insert(key, 0);
+        }
         let tp = tab.tag_of(p);
         if tp == types.TK_PARAM {
             let i = tab.a_of(p) as usize;
@@ -835,7 +859,10 @@ impl Traits {
             args.push(0);
         }
         self.comp.ensure(tab, self.adt_view.as_slice());
-        if !match_ty(tab, &self.comp, st, t, args, stack) { return false; }
+        let comp = mem.replace(&mut self.comp, Comp.new());
+        let matched = match_ty(tab, &comp, st, t, args, stack, &mut self.s_seen);
+        self.comp = comp;
+        if !matched { return false; }
         self.matched = true;
         for k in 0..hi - lo {
             if args.as_slice()[3 * k] == NONE {
@@ -1360,27 +1387,56 @@ impl Traits {
 
     // Whether type t is or holds a reference or view in the current environment: a param with
     // `view` counts, outside a raw pointer.
-    fn view_in(&self, tab: &types.Table, t: u32) -> bool {
+    fn view_in(&mut self, tab: &types.Table, t: u32) -> bool {
+        if t == ERR || t == NONE || t as usize >= self.comp.is_view.len() { return false; }
         if self.comp.is_view.as_slice()[t as usize] { return true; }
         let e = self.cur_env;
         if e == 0 || !self.comp.hasp.as_slice()[t as usize] { return false; }
-        let mut stack = vec.Vec::<u32>.new();
-        let mut kids = vec.Vec::<u32>.new();
+        self.view_epoch = self.view_epoch + 1;
+        if self.view_epoch == 0 {
+            let m = self.view_mark.as_mut_slice();
+            for i in 0..m.len() {
+                m[i] = 0;
+            }
+            self.view_epoch = 1;
+        }
+        while self.view_mark.len() < tab.len() {
+            self.view_mark.push(0);
+        }
+        let ep = self.view_epoch;
+        let mut stack = mem.replace(&mut self.s_vstack, vec.Vec::<u32>.new());
+        let mut kids = mem.replace(&mut self.s_vkids, vec.Vec::<u32>.new());
+        stack.clear();
+        self.view_mark.as_mut_slice()[t as usize] = ep;
         stack.push(t);
+        let mut found = false;
         while stack.len() > 0 {
             let x = stack.as_slice()[stack.len() - 1];
             stack.truncate(stack.len() - 1);
             let tag = tab.tag_of(x);
             if tag == types.TK_PARAM {
                 let (_, _, v) = self.env_param(e, tab.a_of(x));
-                if v { return true; }
+                if v {
+                    found = true;
+                    break;
+                }
                 continue;
             }
-            if tag == types.TK_PTR { continue; }
+            if tag == types.TK_PTR || tag == types.TK_SELF { continue; }
             tab.kids(x, &mut kids);
-            stack.extend_from_slice(kids.as_slice());
+            for k in 0..kids.len() {
+                let c = kids.as_slice()[k];
+                if c == ERR || c == NONE || c as usize >= self.comp.hasp.len() { continue; }
+                if !self.comp.hasp.as_slice()[c as usize] { continue; }
+                if self.view_mark.as_slice()[c as usize] != ep {
+                    self.view_mark.as_mut_slice()[c as usize] = ep;
+                    stack.push(c);
+                }
+            }
         }
-        return false;
+        self.s_vstack = stack;
+        self.s_vkids = kids;
+        return found;
     }
 
     // A query in environment e: whether impl i applies to t, as `applies`; its bound goals into

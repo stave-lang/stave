@@ -903,21 +903,227 @@ fn emit_indirect_thunk(m: &model.Module, l: &layout.Layouts, target: u32, params
     out.push(isel.OP_END);
 }
 
+fn emit_fmod_norm_f64(g: &mut simd.FmaAsm, u_l: u32, e_l: u32, m_l: u32, sh_l: u32) {
+    g.lget(u_l);
+    g.i64c(52);
+    g.op(isel.OP_I64_SHR_U);
+    g.op(isel.OP_I32_WRAP_I64);
+    g.ltee(sh_l);
+    g.begin_if(abi.VT_VOID);
+    g.lget(sh_l);
+    g.lset(e_l);
+    g.lget(u_l);
+    g.i64c(0xf_ffff_ffff_ffff);
+    g.op(isel.OP_I64_AND);
+    g.i64c(0x10_0000_0000_0000);
+    g.op(isel.OP_I64_OR);
+    g.lset(m_l);
+    g.els();
+    g.lget(u_l);
+    g.op(isel.OP_I64_CLZ);
+    g.op(isel.OP_I32_WRAP_I64);
+    g.i32c(11);
+    g.op(isel.OP_I32_SUB);
+    g.lset(sh_l);
+    g.i32c(1);
+    g.lget(sh_l);
+    g.op(isel.OP_I32_SUB);
+    g.lset(e_l);
+    g.lget(u_l);
+    g.lget(sh_l);
+    g.op(isel.OP_I64_EXTEND_I32_U);
+    g.op(isel.OP_I64_SHL);
+    g.lset(m_l);
+    g.end();
+}
+
+// Emits exact IEEE-754 truncated remainder (`fmod`) in WebAssembly bytecode.
+// Promotes f32 operands to f64 because every finite f32 is an exact f64 and the exact remainder
+// of two f32 values requires no rounding when demoted back.
 fn emit_fmod_body(is64: bool, out: &mut vec.Vec<u8>) {
-    leb.push_u32(out, 0);
-    out.push(isel.OP_LOCAL_GET);
-    leb.push_u32(out, 0);
-    out.push(isel.OP_LOCAL_GET);
-    leb.push_u32(out, 0);
-    out.push(isel.OP_LOCAL_GET);
-    leb.push_u32(out, 1);
-    out.push(if is64 then isel.OP_F64_DIV else isel.OP_F32_DIV);
-    out.push(if is64 then isel.OP_F64_TRUNC else isel.OP_F32_TRUNC);
-    out.push(isel.OP_LOCAL_GET);
-    leb.push_u32(out, 1);
-    out.push(if is64 then isel.OP_F64_MUL else isel.OP_F32_MUL);
-    out.push(if is64 then isel.OP_F64_SUB else isel.OP_F32_SUB);
-    out.push(isel.OP_END);
+    leb.push_u32(out, 3);
+    leb.push_u32(out, 6);
+    out.push(abi.VT_I64);
+    leb.push_u32(out, 4);
+    out.push(abi.VT_I32);
+    leb.push_u32(out, 2);
+    out.push(abi.VT_F64);
+
+    let mut g = simd.FmaAsm.new();
+    let ux: u32 = 2;
+    let uy: u32 = 3;
+    let sign: u32 = 4;
+    let mx: u32 = 5;
+    let my: u32 = 6;
+    let hz: u32 = 7;
+    let ex: u32 = 8;
+    let ey: u32 = 9;
+    let n: u32 = 10;
+    let sh: u32 = 11;
+    let da: u32 = 12;
+    let db: u32 = 13;
+
+    g.lget(0);
+    if !is64 { g.op(isel.OP_F64_PROMOTE_F32); }
+    g.lset(da);
+    g.lget(1);
+    if !is64 { g.op(isel.OP_F64_PROMOTE_F32); }
+    g.lset(db);
+
+    g.lget(da);
+    g.op(isel.OP_I64_REINTERPRET_F64);
+    g.ltee(ux);
+    g.i64c((0x8000_0000_0000_0000u64) as% i64);
+    g.op(isel.OP_I64_AND);
+    g.lset(sign);
+    g.lget(ux);
+    g.i64c(0x7fff_ffff_ffff_ffff);
+    g.op(isel.OP_I64_AND);
+    g.lset(ux);
+    g.lget(db);
+    g.op(isel.OP_I64_REINTERPRET_F64);
+    g.i64c(0x7fff_ffff_ffff_ffff);
+    g.op(isel.OP_I64_AND);
+    g.lset(uy);
+
+    let ret_vt = if is64 then abi.VT_F64 else abi.VT_F32;
+
+    // NaN, |a| == inf, or b == 0 -> quiet NaN.
+    g.lget(ux);
+    g.i64c(0x7ff0_0000_0000_0000);
+    g.op(isel.OP_I64_GE_U);
+    g.lget(uy);
+    g.i64c(0x7ff0_0000_0000_0000);
+    g.op(isel.OP_I64_GT_U);
+    g.op(isel.OP_I32_OR);
+    g.lget(uy);
+    g.i64c(0);
+    g.op(isel.OP_I64_EQ);
+    g.op(isel.OP_I32_OR);
+    g.begin_if(ret_vt);
+    if is64 { g.f64c(0x7ff8_0000_0000_0000); } else { g.f32c(0x7fc0_0000); }
+    g.els();
+
+    // |a| < |b| (including a == +-0.0 and b == +-inf) -> a.
+    g.lget(ux);
+    g.lget(uy);
+    g.op(isel.OP_I64_LT_U);
+    g.begin_if(ret_vt);
+    g.lget(0);
+    g.els();
+
+    // |a| == |b| (finite nonzero) -> +-0.0 with sign of a.
+    g.lget(ux);
+    g.lget(uy);
+    g.op(isel.OP_I64_EQ);
+    g.begin_if(ret_vt);
+    g.lget(sign);
+    g.op(isel.OP_F64_REINTERPRET_I64);
+    if !is64 { g.op(isel.OP_F32_DEMOTE_F64); }
+    g.els();
+
+    emit_fmod_norm_f64(&mut g, ux, ex, mx, sh);
+    emit_fmod_norm_f64(&mut g, uy, ey, my, sh);
+    g.lget(ex);
+    g.lget(ey);
+    g.op(isel.OP_I32_SUB);
+    g.lset(n);
+    g.begin_block(abi.VT_VOID);
+    g.begin_loop(abi.VT_VOID);
+    g.lget(n);
+    g.i32c(0);
+    g.op(isel.OP_I32_LE_S);
+    g.br_if(1);
+    g.lget(mx);
+    g.lget(my);
+    g.op(isel.OP_I64_SUB);
+    g.ltee(hz);
+    g.i64c(0);
+    g.op(isel.OP_I64_GE_S);
+    g.begin_if(abi.VT_VOID);
+    g.lget(hz);
+    g.ltee(mx);
+    g.op(isel.OP_I64_EQZ);
+    g.br_if(2);
+    g.end();
+    g.lget(mx);
+    g.i64c(1);
+    g.op(isel.OP_I64_SHL);
+    g.lset(mx);
+    g.lget(n);
+    g.i32c(1);
+    g.op(isel.OP_I32_SUB);
+    g.lset(n);
+    g.br(0);
+    g.end();
+    g.end();
+
+    g.lget(mx);
+    g.lget(my);
+    g.op(isel.OP_I64_SUB);
+    g.ltee(hz);
+    g.i64c(0);
+    g.op(isel.OP_I64_GE_S);
+    g.begin_if(abi.VT_VOID);
+    g.lget(hz);
+    g.lset(mx);
+    g.end();
+
+    g.lget(mx);
+    g.op(isel.OP_I64_EQZ);
+    g.begin_if(ret_vt);
+    g.lget(sign);
+    g.op(isel.OP_F64_REINTERPRET_I64);
+    if !is64 { g.op(isel.OP_F32_DEMOTE_F64); }
+    g.els();
+    g.lget(mx);
+    g.op(isel.OP_I64_CLZ);
+    g.op(isel.OP_I32_WRAP_I64);
+    g.i32c(11);
+    g.op(isel.OP_I32_SUB);
+    g.lset(sh);
+    g.lget(mx);
+    g.lget(sh);
+    g.op(isel.OP_I64_EXTEND_I32_U);
+    g.op(isel.OP_I64_SHL);
+    g.lset(mx);
+    g.lget(ey);
+    g.lget(sh);
+    g.op(isel.OP_I32_SUB);
+    g.ltee(ey);
+    g.i32c(0);
+    g.op(isel.OP_I32_GT_S);
+    g.begin_if(ret_vt);
+    g.lget(sign);
+    g.lget(ey);
+    g.op(isel.OP_I64_EXTEND_I32_U);
+    g.i64c(52);
+    g.op(isel.OP_I64_SHL);
+    g.op(isel.OP_I64_OR);
+    g.lget(mx);
+    g.i64c(0xf_ffff_ffff_ffff);
+    g.op(isel.OP_I64_AND);
+    g.op(isel.OP_I64_OR);
+    g.op(isel.OP_F64_REINTERPRET_I64);
+    if !is64 { g.op(isel.OP_F32_DEMOTE_F64); }
+    g.els();
+    g.lget(sign);
+    g.lget(mx);
+    g.i32c(1);
+    g.lget(ey);
+    g.op(isel.OP_I32_SUB);
+    g.op(isel.OP_I64_EXTEND_I32_S);
+    g.op(isel.OP_I64_SHR_U);
+    g.op(isel.OP_I64_OR);
+    g.op(isel.OP_F64_REINTERPRET_I64);
+    if !is64 { g.op(isel.OP_F32_DEMOTE_F64); }
+    g.end();
+    g.end();
+    g.end();
+    g.end();
+    g.end();
+    g.end();
+    out.extend_from_slice(g.out.as_slice());
 }
 
 fn emit_start_body(m: &model.Module, l: &layout.Layouts, env: &isel.ModEnv, entry_wasm_fn: u32, main_fn: u32, out: &mut vec.Vec<u8>) {

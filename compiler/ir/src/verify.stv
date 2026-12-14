@@ -1320,9 +1320,27 @@ impl V {
             if self.opnd_cls(m, ol).k != vtypes.K_FAT { return self.fail("slice.len / slice.ptr of a thin value"); }
             if op == ir_text_terminals.IR_T_SLICE_DOT_LEN {
                 if !vtypes.is_usize(m, ty) { return self.fail("slice.len result must be usize"); }
-            } else if vtypes.classify(m, ty).k != vtypes.K_PTR {
+                return true;
+            }
+            if vtypes.classify(m, ty).k != vtypes.K_PTR {
                 return self.fail("slice.ptr result must be a thin pointer");
             }
+            let p = vtypes.pointee(m, ty);
+            let mut elem_ok = false;
+            if m.opnd_kind.as_slice()[ol] == model.O_STR {
+                elem_ok = p != NONE && vtypes.is_key(m, p, types.TK_INT, 0, types.W_8);
+            } else {
+                let inner = vtypes.pointee(m, self.opnd_ty(m, ol));
+                if inner != NONE {
+                    let it = m.types.tag_of(inner);
+                    if it == types.TK_SLICE {
+                        elem_ok = p != NONE && p == m.types.a_of(inner);
+                    } else if it == types.TK_STR {
+                        elem_ok = p != NONE && vtypes.is_key(m, p, types.TK_INT, 0, types.W_8);
+                    }
+                }
+            }
+            if !elem_ok { return self.fail("slice.ptr result must point to the element type"); }
             return true;
         }
         if op == ir_text_terminals.IR_T_FN_DOT_MAKE {

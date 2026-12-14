@@ -235,12 +235,12 @@ impl Facts {
                 for k in 0..m.blk_ins_n.as_slice()[blo + b] as usize {
                     let i = ilo + k;
                     let (w, gpu) = o.of(m, i);
-                    size = size + w as u64;
+                    size = size +| w as u64;
                     if gpu { sc.gpu.as_mut_slice()[f] = true; }
                     let op = m.ins_op.as_slice()[i];
                     if op == ir_text_terminals.IR_T_KW_SLOT {
                         let p = vtypes.pointee(m, m.ins_ty.as_slice()[i]);
-                        slot = slot + lay.size.as_slice()[p as usize];
+                        slot = slot +| lay.size.as_slice()[p as usize];
                     }
                     let ol = m.ins_opnd_lo.as_slice()[i] as usize;
                     let fn0 = m.ins_opnd_n.as_slice()[i] > 0 && m.opnd_kind.as_slice()[ol] == model.O_FUNC;
@@ -253,7 +253,7 @@ impl Facts {
                     if op == ir_text_terminals.IR_T_CALL_DOT_IND && !fn0 { sc.ind.as_mut_slice()[f] = true; }
                 }
                 let tk = m.blk_tkind.as_slice()[blo + b];
-                size = size + term_weight(tk);
+                size = size +| term_weight(tk);
                 if tk == model.TM_RET { sc.has_ret.as_mut_slice()[f] = true; }
             }
             self.size0.push(size);

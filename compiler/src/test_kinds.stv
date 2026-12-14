@@ -166,3 +166,45 @@ test fn method_signature_against_the_trait() {
     }
     debug.assert(test_kit.has(m.as_slice(), "method `g` does not match the trait's signature\n"), "a bound with another trait argument");
 }
+
+test fn unifier_occurs_dag_and_cycle_safety() {
+    let dag_src = "trait Tr {}\ntrait Tr2 {}\ntype D0<T> = (T, T, T, T);\ntype D1<T> = (D0<T>, D0<T>, D0<T>, D0<T>);\ntype D2<T> = (D1<T>, D1<T>, D1<T>, D1<T>);\ntype D3<T> = (D2<T>, D2<T>, D2<T>, D2<T>);\ntype D4<T> = (D3<T>, D3<T>, D3<T>, D3<T>);\ntype D5<T> = (D4<T>, D4<T>, D4<T>, D4<T>);\ntype D6<T> = (D5<T>, D5<T>, D5<T>, D5<T>);\ntype D7<T> = (D6<T>, D6<T>, D6<T>, D6<T>);\ntype D8<T> = (D7<T>, D7<T>, D7<T>, D7<T>);\ntype D9<T> = (D8<T>, D8<T>, D8<T>, D8<T>);\ntype D10<T> = (D9<T>, D9<T>, D9<T>, D9<T>);\nimpl<A> Tr for ((A, D10<u32>), (A, D10<u32>), A) {}\nimpl<B> Tr for ((B, D10<u32>), B, (B, D10<u32>)) {}\nimpl<A> Tr2 for D10<A> {}\nimpl<B> Tr2 for D10<B> {}\nfn main() {}\n";
+    let o = program(dag_src, CORE);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
+    debug.assert(d.len() == 1, "occurs stops cyclic Tr overlap cleanly and detects D10<A> vs D10<B> overlap");
+    let mut m = vec.Vec::<u8>.new();
+    d.message(0, &mut m);
+    debug.assert(test_kit.has(m.as_slice(), "overlapping impls of `main.Tr2`"), "only Tr2 reports E0903");
+}
+
+test fn copy_checks_and_bucketed_impl_overlap_ordering() {
+    let src = "struct S0 { x: u32 }\nstruct S1 { x: u8 }\nstruct NoCopy { x: u8 }\nenum E0 { Unit, Tup(u8, NoCopy), Rec { a: u8, b: NoCopy } }\nimpl Copy for S0 {}\nimpl Copy for E0 {}\nimpl Drop for S0 { fn drop(&mut self) {} }\ntrait Tr {}\ntrait Tr2 {}\nimpl Tr for S0 {}\nimpl<T> Tr for T {}\nimpl Tr for S0 {}\nimpl<T> Tr2 for T {}\nimpl Tr2 for S1 {}\nimpl Tr2 for S1 {}\nfn main() {}\n";
+    let o = program(src, CORE);
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    diag_kinds.impl_diags(&mut d, &mut sg, &o.ds, &o.md, &o.nm, &o.fl, &o.lx, &o.set, &o.toks, &o.tree);
+    let mut e415: usize = 0;
+    let mut e416: usize = 0;
+    let mut e903: usize = 0;
+    let mut roles = vec.Vec::<u32>.new();
+    for i in 0..d.len() {
+        let c = d.code.as_slice()[i];
+        if c == 415 { e415 = e415 + 1; }
+        if c == 416 { e416 = e416 + 1; }
+        if c == 903 {
+            e903 = e903 + 1;
+            let rl = d.rel_lo.as_slice()[i] as usize;
+            let rh = d.rel_hi.as_slice()[i] as usize;
+            roles.push(if rl < rh then d.rel_start.as_slice()[rl] else NONE);
+        }
+    }
+    debug.assert(e415 == 1 && e416 == 1 && e903 == 4, "1 E0415, 1 E0416, and 4 E0903 diagnostics");
+    // Tr: impl 1 (wild) and impl 2 (concrete) both match impl 0 (`impl Tr for S0 {}`) first.
+    // Tr2: impl 1 (concrete) and impl 2 (concrete) both match impl 0 (`impl<T> Tr2 for T {}`) first.
+    let tr_s0 = o.at(0, "impl Tr for S0 {}", 0);
+    let tr2_t = o.at(0, "impl<T> Tr2 for T {}", 0);
+    debug.assert(roles.as_slice()[0] == tr_s0 && roles.as_slice()[1] == tr_s0, "concrete-before-wild preserves earliest concrete role");
+    debug.assert(roles.as_slice()[2] == tr2_t && roles.as_slice()[3] == tr2_t, "wild-before-concrete preserves earliest wild role");
+}

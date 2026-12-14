@@ -10,8 +10,9 @@
 // - Floats: `add sub mul div` with `.rn`; `neg` flips the sign bit; float `rem` is refused.
 // - Compares give a `.pred`: ints by signedness, floats ordered except `ne` (unordered: `neu`).
 // - `cast`: int to int (`cvt` truncates or extends by the source's signedness), int to float
-//   (`.rn`), float to float, float to int under `cast.sat` (`cvt.rzi`: PTX clamps and maps NaN to
-//   0), bool to int (`selp`), between thin pointers and 64-bit ints (`mov`).
+//   (`.rn`), float to float, float to int under `cast.sat` (`cvt.rzi` clamps; `.f64` sources or
+//   64-bit destinations add a NaN check and `selp` so NaN maps to 0), bool to int (`selp`),
+//   between thin pointers and 64-bit ints (`mov`).
 // - `load` / `store` through a thin pointer address the `.global` space; a bool is one byte in
 //   memory, read as 1 iff nonzero.
 // - Anything else is refused: the fallback arm of every choice refuses.
@@ -739,6 +740,10 @@ fn compare(cx: &mut Cx, op: u16, d: u32, ol: usize) {
 
 // `select c a b`: `selp` for registers that hold numbers, (c and a) or (not c and b) for bools.
 fn select_op(cx: &mut Cx, c: vtypes.Cls, rc: u8, d: u32, ol: usize) {
+    if !regs.is_reg(rc) {
+        cx.fail("select: non-register value");
+        return;
+    }
     let p = cx.pred_of(ol);
     if rc == regs.PRED {
         let a = cx.pred_of(ol + 1);
@@ -855,6 +860,29 @@ fn cast(cx: &mut Cx, op: u16, dc: vtypes.Cls, rc: u8, d: u32, ol: usize) {
     }
     if op == ir_text_terminals.IR_T_CAST_DOT_SAT && sc.k == vtypes.K_FLOAT && dc.k == vtypes.K_INT && dc.bits >= 16 {
         convert(cx, "cvt.rzi", dc, sc, true, rc, d, src, s);
+        // PTX `cvt.rzi` returns `1 << (width - 1)` instead of 0 on NaN whenever the source is
+        // `.f64` or the destination is 64-bit.
+        if vtypes.float_width(sc.fmt) == 64 || dc.bits == 64 {
+            let p = cx.r.fresh(regs.PRED);
+            cx.op("setp.nan");
+            push_arith(&mut cx.out, sc);
+            cx.out.push(32);
+            cx.emit_reg(regs.PRED, p);
+            cx.sep();
+            cx.emit_reg(src, s);
+            cx.sep();
+            cx.emit_reg(src, s);
+            cx.end();
+            cx.op("selp");
+            bytes.push_str(&mut cx.out, regs.reg_type(rc));
+            cx.out.push(32);
+            cx.emit_reg(rc, d);
+            bytes.push_str(&mut cx.out, ", 0, ");
+            cx.emit_reg(rc, d);
+            cx.sep();
+            cx.emit_reg(regs.PRED, p);
+            cx.end();
+        }
         return;
     }
     if is_plain(op) && sc.k == vtypes.K_BOOL && dc.k == vtypes.K_INT {

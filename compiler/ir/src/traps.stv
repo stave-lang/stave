@@ -162,6 +162,12 @@ pub fn trap_of(m: &model.Module, blo: usize, clo: usize, i: usize, kr: u32, ke: 
     return trap_at(m, 0, false, blo, clo, i, kr, ke);
 }
 
+// Whether global instruction row `i` inside a function whose values start at `vlo` may trap at
+// run time, and the panic kind it raises.
+pub fn trap_in_fn(m: &model.Module, vlo: usize, clo: usize, i: usize, kr: u32, ke: u32) -> (bool, u8) {
+    return trap_at(m, vlo, true, 0, clo, i, kr, ke);
+}
+
 // The body-local instruction indices of kept `requires` checks in function `f` (sorted ascending).
 pub fn requires_checks(m: &model.Module, f: usize, kr: u32) -> vec.Vec<u32> {
     let mut out = vec.Vec::<u32>.new();
