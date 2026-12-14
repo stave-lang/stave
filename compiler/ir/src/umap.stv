@@ -18,26 +18,23 @@ fn mix(k: u64) -> u64 {
 pub struct Map {
     keys: vec.Vec<u64>,
     vals: vec.Vec<u32>,
-    used: vec.Vec<bool>,
+    used: vec.Vec<u8>,
     n: usize,
 }
 
 impl Map {
     pub fn new() -> Map {
-        return Map.{ keys: col.filled(16, 0u64), vals: col.filled(16, NONE), used: col.filled(16, false), n: 0 };
+        return Map.{ keys: col.filled(16, 0u64), vals: col.filled(16, NONE), used: col.filled(16, 0u8), n: 0 };
     }
 
     pub fn reset(&mut self) {
         if self.n == 0 { return; }
-        if self.used.len() > 64 {
+        if self.used.len() > 4096 {
             self.keys = col.filled(16, 0u64);
             self.vals = col.filled(16, NONE);
-            self.used = col.filled(16, false);
+            self.used = col.filled(16, 0u8);
         } else {
-            let u = self.used.as_mut_slice();
-            for i in 0..u.len() {
-                u[i] = false;
-            }
+            self.used.as_mut_slice().fill(0u8);
         }
         self.n = 0;
     }
@@ -46,7 +43,7 @@ impl Map {
         let mask = self.used.len() - 1;
         let mut at = (mix(k) as usize) & mask;
         loop {
-            if !self.used.as_slice()[at] { return NONE; }
+            if self.used.as_slice()[at] == 0 { return NONE; }
             if self.keys.as_slice()[at] == k { return self.vals.as_slice()[at]; }
             at = (at + 1) & mask;
         }
@@ -57,11 +54,11 @@ impl Map {
         let mask = self.used.len() - 1;
         let mut at = (mix(k) as usize) & mask;
         loop {
-            if !self.used.as_slice()[at] { break; }
+            if self.used.as_slice()[at] == 0 { break; }
             if self.keys.as_slice()[at] == k { return self.vals.as_slice()[at]; }
             at = (at + 1) & mask;
         }
-        self.used.as_mut_slice()[at] = true;
+        self.used.as_mut_slice()[at] = 1u8;
         self.keys.as_mut_slice()[at] = k;
         self.vals.as_mut_slice()[at] = v;
         self.n = self.n + 1;
@@ -74,15 +71,15 @@ impl Map {
         let mask = cap - 1;
         let mut keys = col.filled(cap, 0u64);
         let mut vals = col.filled(cap, NONE);
-        let mut used = col.filled(cap, false);
+        let mut used = col.filled(cap, 0u8);
         for i in 0..self.used.len() {
-            if !self.used.as_slice()[i] { continue; }
+            if self.used.as_slice()[i] == 0 { continue; }
             let k = self.keys.as_slice()[i];
             let mut at = (mix(k) as usize) & mask;
-            while used.as_slice()[at] {
+            while used.as_slice()[at] != 0 {
                 at = (at + 1) & mask;
             }
-            used.as_mut_slice()[at] = true;
+            used.as_mut_slice()[at] = 1u8;
             keys.as_mut_slice()[at] = k;
             vals.as_mut_slice()[at] = self.vals.as_slice()[i];
         }

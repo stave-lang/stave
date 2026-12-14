@@ -784,18 +784,45 @@ fn check_locks_in(d: &mut diag.Diags, lp: &mir_locks.LockProg, g: &cg_meta_st.Ra
     return if check_with(d, lp, g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk) then LOST_SITE else LOST_NONE;
 }
 
+fn has_lock_calls(ds: &decls.Decls, nm: &intern.Interned, l: &cg_meta_st.LockItems, tc: &tc_rows.Typeck) -> bool {
+    if l.lock == NONE && l.get_or_init == NONE && l.lock_pair == NONE { return false; }
+    let sync_mod = if l.lock != NONE then ds.module.as_slice()[l.lock as usize] else if l.get_or_init != NONE then ds.module.as_slice()[l.get_or_init as usize] else ds.module.as_slice()[l.lock_pair as usize];
+    let mut with_lock = NONE;
+    let wl_bytes = mem.str_bytes("with_lock");
+    for d in 0..ds.decls() {
+        if ds.module.as_slice()[d] == sync_mod && ds.kind.as_slice()[d] == decls.DK_METHOD && nm.tab.text(ds.name.as_slice()[d] as usize).eq(wl_bytes) {
+            with_lock = d as% u32;
+            break;
+        }
+    }
+    let kinds = tc.fx.kind.as_slice();
+    let targets = tc.fx.decl.as_slice();
+    let callers = tc.fx.d.as_slice();
+    for r in 0..targets.len() {
+        let k = kinds[r];
+        if k != tc_facts.T_FN && k != tc_facts.T_METHOD { continue; }
+        let td = targets[r];
+        if td == l.get_or_init || td == l.lock_pair { return true; }
+        if with_lock != NONE && td == with_lock { return true; }
+        if td == l.lock && callers[r] != with_lock { return true; }
+    }
+    return false;
+}
+
 // Runs whole-program lock-rank checking over built MIR (`m`, `dg`) and borrow-checker `bk`/`ek`;
 // what it left out, as `check_locks`.
 pub fn check(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, ek: &bkinds_ext.ExtKinds, m: &mir.Mir, dg: &mir_ext.MirDiag, x86: bool) -> u8 {
-    let kt = known_guard(fl, md, ds, nm);
-    let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, kt);
+    let l = cg_meta_st.find_locks(fl, md, ds, nm);
+    if !has_lock_calls(ds, nm, &l, tc) { return LOST_NONE; }
+    let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, l.guard);
     return check_locks(d, &lp, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk, x86);
 }
 
 // Whole-program lock-rank checking for target row `target` (`ir.bytes.TARGETS`).
 pub fn check_for(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, fl: &files.FileList, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, tc: &mut tc_rows.Typeck, bk: &mut bkinds.BKinds, ek: &bkinds_ext.ExtKinds, m: &mir.Mir, dg: &mir_ext.MirDiag, target: u32) -> u8 {
-    let kt = known_guard(fl, md, ds, nm);
-    let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, kt);
+    let l = cg_meta_st.find_locks(fl, md, ds, nm);
+    if !has_lock_calls(ds, nm, &l, tc) { return LOST_NONE; }
+    let lp = mir_locks.scan_program(m, dg, sg, ds, nm, tree, t, cut, lx, set, bk, ek, &tc.tq, l.guard);
     let g = cg_meta.build_for(sg, ds, fl, md, nm, t, cut, tree, tc, bk, target);
     return check_locks_in(d, &lp, &g, sg, ds, fl, md, nm, lx, set, t, cut, tree, tc, bk);
 }

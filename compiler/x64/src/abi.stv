@@ -154,6 +154,49 @@ pub enum Eb {
 
 impl Copy for Eb {}
 
+struct EbStack {
+    t: [u32; 16],
+    o: [u64; 16],
+    sp: usize,
+    ov_t: vec.Vec<u32>,
+    ov_o: vec.Vec<u64>,
+}
+
+impl EbStack {
+    fn new(t: u32) -> EbStack {
+        let mut st = EbStack.{ t: [0u32; 16], o: [0u64; 16], sp: 1, ov_t: vec.Vec::<u32>.new(), ov_o: vec.Vec::<u64>.new() };
+        st.t[0] = t;
+        return st;
+    }
+
+    fn push(&mut self, ty: u32, off: u64) {
+        if off >= 16 { return; }
+        if self.sp < 16 {
+            self.t[self.sp] = ty;
+            self.o[self.sp] = off;
+            self.sp = self.sp + 1;
+            return;
+        }
+        self.ov_t.push(ty);
+        self.ov_o.push(off);
+    }
+
+    fn pop(&mut self) -> (bool, u32, u64) {
+        match self.ov_t.pop() {
+            Option.Some(ty) => {
+                match self.ov_o.pop() {
+                    Option.Some(off) => { return (true, ty, off); }
+                    Option.None => { return (false, 0, 0); }
+                }
+            }
+            Option.None => {}
+        }
+        if self.sp == 0 { return (false, 0, 0); }
+        self.sp = self.sp - 1;
+        return (true, self.t[self.sp], self.o[self.sp]);
+    }
+}
+
 // The eightbyte classes of an aggregate of at most 16 bytes: (count, first, second); count 0
 // when it is larger, empty, or has a vector or mask inside (such an aggregate is MEMORY).
 pub fn eightbytes(m: &model.Module, l: &layout.Layouts, t: u32, size: u32) -> (u8, Eb, Eb) {
@@ -161,23 +204,12 @@ pub fn eightbytes(m: &model.Module, l: &layout.Layouts, t: u32, size: u32) -> (u
     // per eightbyte: 0 no leaf yet, 1 only float leaves, 2 an integer-class leaf
     let mut c0: u8 = 0;
     let mut c1: u8 = 0;
-    // The leaves below offset 16 from an explicit work list: a type of any nesting depth
-    // classifies, and zero-size parts have none.
-    let mut wt = vec.Vec::<u32>.new();
-    let mut wo = vec.Vec::<u64>.new();
-    wt.push(t);
-    wo.push(0);
+    // The leaves below offset 16 from an explicit work list: stack arrays handle typical depths
+    // with zero heap allocation, spilling to overflow vectors only past 16 live entries.
+    let mut st = EbStack.new(t);
     loop {
-        let mut ty: u32 = 0;
-        let mut off: u64 = 0;
-        match wt.pop() {
-            Option.Some(x) => { ty = x; }
-            Option.None => { break; }
-        }
-        match wo.pop() {
-            Option.Some(x) => { off = x; }
-            Option.None => { break; }
-        }
+        let (has, ty, off) = st.pop();
+        if !has { break; }
         if off >= 16 { continue; }
         let (ok, sz, al, shape) = lay.of(l, ty);
         if !ok { return (0, Eb.Int, Eb.Int); }
@@ -205,16 +237,14 @@ pub fn eightbytes(m: &model.Module, l: &layout.Layouts, t: u32, size: u32) -> (u
             for k in 0..n {
                 let (fok, fo, ft) = lay.field(l, ty, k);
                 if !fok { return (0, Eb.Int, Eb.Int); }
-                wt.push(ft);
-                wo.push(off +| fo);
+                st.push(ft, off +| fo);
             }
         } else if shape == layout.SH_ARRAY {
             let (aok, elem, stride, len) = lay.array(l, m, ty);
             if !aok { return (0, Eb.Int, Eb.Int); }
             let n = if len < 16 then len else 16u64;
             for k in 0..n {
-                wt.push(elem);
-                wo.push(off +| (k *| stride));
+                st.push(elem, off +| (k *| stride));
             }
         } else if shape == layout.SH_ENUM {
             if off < 8 {
@@ -228,8 +258,7 @@ pub fn eightbytes(m: &model.Module, l: &layout.Layouts, t: u32, size: u32) -> (u
                 for k in 0..n {
                     let (fok, fo, ft) = lay.variant_field(l, ty, v, k);
                     if !fok { return (0, Eb.Int, Eb.Int); }
-                    wt.push(ft);
-                    wo.push(off +| fo);
+                    st.push(ft, off +| fo);
                 }
             }
         } else {
@@ -299,7 +328,9 @@ pub const ARG_GPRS: [asm.Gpr; 6] = [asm.RDI, asm.RSI, asm.RDX, asm.RCX, asm.R8, 
 // The call ABI of a signature under the classes `cls`; `None` when a parameter or the return
 // type has no class. `ret`: the return type, `model.NONE` for none. `env`: one more INTEGER
 // argument after `params` (the environment of a fn value).
-pub fn call_abi(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], params: &[u32], ret: u32, env: bool) -> Option<CallAbi> {
+// Computes the call ABI into a caller-supplied `args` vector for scratch reuse.
+pub fn call_abi_into(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], params: &[u32], ret: u32, env: bool, args: &mut vec.Vec<Loc>) -> Option<(RetLoc, u32)> {
+    args.clear();
     let mut st = Slots.{ ng: 0, nx: 0, stack: 0 };
     let mut rl = RetLoc.None;
     if ret != model.NONE {
@@ -343,7 +374,8 @@ pub fn call_abi(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], para
             }
         }
     }
-    let mut args = vec.Vec::<Loc>.with_capacity(params.len() + 1);
+    let need = params.len() + (if env then 1 else 0);
+    if need > 0 { args.reserve(need); }
     for i in 0..params.len() {
         let p = params[i];
         match boundary_of(cls, p) {
@@ -409,7 +441,16 @@ pub fn call_abi(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], para
     }
     if env { args.push(st.int_arg()); }
     let total = (st.stack +| 15) & 0xffff_fff0;
-    return Option.Some(CallAbi.{ args: args, ret: rl, stack: total });
+    return Option.Some((rl, total));
+}
+
+pub fn call_abi(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>], params: &[u32], ret: u32, env: bool) -> Option<CallAbi> {
+    let need = params.len() + (if env then 1 else 0);
+    let mut args = if need == 0 then vec.Vec::<Loc>.new() else vec.Vec::<Loc>.with_capacity(need);
+    match call_abi_into(m, l, cls, params, ret, env, &mut args) {
+        Option.None => { return Option.None; }
+        Option.Some((rl, total)) => { return Option.Some(CallAbi.{ args: args, ret: rl, stack: total }); }
+    }
 }
 
 // The class of type t at a call, if it has one.

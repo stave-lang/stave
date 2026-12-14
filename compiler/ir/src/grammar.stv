@@ -12,48 +12,36 @@ import std.vec;
 
 const NONE: u32 = idx.NONE;
 
+static TERM_TEXT_OFF: [u32; ir_text_terminals.IR_NTERM + 1] = ir_text_terminals.IR_TERM_TEXT_OFF;
+static TERM_TEXT: [u8; 2244] = ir_text_terminals.IR_TERM_TEXT;
+static TERM_IS_CLASS: [bool; ir_text_terminals.IR_NTERM] = ir_text_terminals.IR_TERM_IS_CLASS;
+static TABLE: [i16; ir_text_ll1_table.IR_NNT * ir_text_ll1_table.IR_TABLE_STRIDE] = ir_text_ll1_table.IR_TABLE;
+static PROD_OFF: [u16; ir_text_ll1_table.IR_NPROD + 1] = ir_text_ll1_table.IR_PROD_OFF;
+static PROD_RHS: [u16; ir_text_ll1_table.IR_NRHS] = ir_text_ll1_table.IR_PROD_RHS;
+
 pub struct Grammar {
-    pub text_off: vec.Vec<u32>,
-    pub text: vec.Vec<u8>,
-    pub is_class: vec.Vec<bool>,
     pub is_word: vec.Vec<bool>,
-    pub table: vec.Vec<i16>,
-    pub prod_off: vec.Vec<u16>,
-    pub prod_rhs: vec.Vec<u16>,
     pub named: vec.Vec<bool>,
 }
 
 impl Grammar {
     pub fn new() -> Grammar {
         let mut g = Grammar.{
-            text_off: vec.Vec::<u32>.new(),
-            text: vec.Vec::<u8>.new(),
-            is_class: vec.Vec::<bool>.new(),
             is_word: vec.Vec::<bool>.new(),
-            table: vec.Vec::<i16>.new(),
-            prod_off: vec.Vec::<u16>.new(),
-            prod_rhs: vec.Vec::<u16>.new(),
             named: vec.Vec::<bool>.new(),
         };
-        g.text_off.extend_from_slice(&ir_text_terminals.IR_TERM_TEXT_OFF);
-        g.text.extend_from_slice(&ir_text_terminals.IR_TERM_TEXT);
-        g.is_class.extend_from_slice(&ir_text_terminals.IR_TERM_IS_CLASS);
         g.is_word.extend_from_slice(&ir_text_terminals.IR_TERM_IS_WORD);
-        g.table.extend_from_slice(&ir_text_ll1_table.IR_TABLE);
-        g.prod_off.extend_from_slice(&ir_text_ll1_table.IR_PROD_OFF);
-        g.prod_rhs.extend_from_slice(&ir_text_ll1_table.IR_PROD_RHS);
         g.named.extend_from_slice(&ir_text_ll1_table.IR_NT_NAMED);
         return g;
     }
 
     pub fn nterm(&self) -> usize {
-        return self.is_class.len();
+        return ir_text_terminals.IR_NTERM;
     }
 
     // The spelling of terminal t.
     pub fn spell(&self, t: u32) -> &[u8] from self {
-        let o = self.text_off.as_slice();
-        return &self.text.as_slice()[o[t as usize] as usize..o[t as usize + 1] as usize];
+        return &TERM_TEXT[TERM_TEXT_OFF[t as usize] as usize..TERM_TEXT_OFF[t as usize + 1] as usize];
     }
 
     // The keyword terminal spelled w (never a class name), or NONE.
@@ -65,7 +53,7 @@ impl Grammar {
             let mid = lo + (hi - lo) / 2;
             let c = cmp_bytes(self.spell(mid as% u32), w);
             if c == 0 {
-                if self.is_class.as_slice()[mid] { return NONE; }
+                if TERM_IS_CLASS[mid] { return NONE; }
                 return mid as% u32;
             }
             if c < 0 {
@@ -79,13 +67,12 @@ impl Grammar {
 
     // The production for nonterminal nt on terminal t, or -1.
     pub fn action(&self, nt: u32, t: u32) -> i32 {
-        return self.table.as_slice()[nt as usize * self.nterm() + t as usize] as i32;
+        return TABLE[nt as usize * ir_text_terminals.IR_NTERM + t as usize] as i32;
     }
 
     // Production p's right-hand side, reversed (push order).
     pub fn rhs_rev(&self, p: u32) -> &[u16] from self {
-        let o = self.prod_off.as_slice();
-        return &self.prod_rhs.as_slice()[o[p as usize] as usize..o[p as usize + 1] as usize];
+        return &PROD_RHS[PROD_OFF[p as usize] as usize..PROD_OFF[p as usize + 1] as usize];
     }
 }
 
@@ -102,6 +89,15 @@ pub fn cmp_bytes(a: &[u8], b: &[u8]) -> i32 {
 // bottom-up merge sort.
 pub fn sort_rows(rows: &ragged.Ragged<u8>, ids: vec.Vec<u32>) -> vec.Vec<u32> {
     let n = ids.len();
+    if n <= 1 { return ids; }
+    let mut sorted = true;
+    for i in 1..n {
+        if cmp_bytes(rows.row(ids.as_slice()[i - 1] as usize), rows.row(ids.as_slice()[i] as usize)) > 0 {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted { return ids; }
     let mut a = ids;
     let mut b = col.filled(n, 0u32);
     let mut w: usize = 1;

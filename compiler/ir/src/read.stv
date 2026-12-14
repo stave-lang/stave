@@ -120,10 +120,10 @@ pub fn read(src: &[u8]) -> Loaded {
     let mut no: u32 = 0;
     let n = src.len();
     while lo <= n {
-        let mut hi = lo;
-        while hi < n && src[hi] != 10 {
-            hi = hi + 1;
-        }
+        let hi = match (&src[lo..n]).find_byte(10) {
+            Option.Some(pos) => lo + pos,
+            Option.None => n,
+        };
         no = no +| 1;
         let line = &src[lo..hi];
         lo = hi + 1;

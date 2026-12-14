@@ -97,6 +97,14 @@ fn pad_u32(v: &mut vec.Vec<u32>, n: usize) {
 // or operand-only remap without double-remapping.
 pub fn order_funcs(m: &mut model.Module) -> vec.Vec<u32> {
     let n = m.fns();
+    let mut sorted = true;
+    for i in 1..n {
+        if bytes.cmp_inst(m.fn_inst.row(i - 1), m.fn_inst.row(i)) > 0 {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted { return col.iota(n); }
     let mut a = col.iota(n);
     let mut b = col.iota(n);
     let mut w: usize = 1;
