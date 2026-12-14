@@ -76,6 +76,18 @@ struct Val {
     hi: u32,
 }
 
+// One open `[` array or `{` inline table on `P.value`'s explicit container stack.
+struct ValFrame {
+    is_table: bool,
+    lo: u32,
+    table_id: u32,
+    key: KeyPath,
+}
+
+fn empty_key() -> KeyPath {
+    return KeyPath.{ names: vec.Vec::<vec.Vec<u8>>.new(), lo: vec.Vec::<u32>.new(), hi: vec.Vec::<u32>.new() };
+}
+
 impl Doc {
     fn new() -> Doc {
         let mut k = vec.Vec::<u8>.new();
@@ -450,80 +462,128 @@ impl P {
         return Result.Err(self.err());
     }
 
-    rec fn value(&mut self, d: &mut Doc, depth: usize) -> Result<Val, TErr> {
-        if depth > MAX_DEPTH { return Result.Err(self.err()); }
-        let c = self.peek();
-        let lo = self.pos();
-        if c == 34 {
-            let s = self.basic_string()?;
-            return Result.Ok(Val.{ kind: V_STR, s: s, sub: 0, lo: lo, hi: self.pos() });
-        }
-        if c == 39 {
-            let s = self.literal_string()?;
-            return Result.Ok(Val.{ kind: V_STR, s: s, sub: 0, lo: lo, hi: self.pos() });
-        }
-        if c == 91 {
+    fn table_next_key(&mut self, d: &mut Doc, tid: u32) -> Result<Option<KeyPath>, TErr> {
+        self.ws();
+        if self.peek() == 125 {
             self.i = self.i + 1;
-            loop {
-                self.ws_nl();
-                if self.peek() == 93 {
+            *d.table_hi.get_mut(tid as usize) = self.pos();
+            return Result.Ok(Option.None);
+        }
+        let key = self.key()?;
+        self.ws();
+        if self.peek() != 61 { return Result.Err(self.err()); }
+        self.i = self.i + 1;
+        self.ws();
+        return Result.Ok(Option.Some(key));
+    }
+
+    fn value(&mut self, d: &mut Doc) -> Result<Val, TErr> {
+        let mut stack = vec.Vec::<ValFrame>.new();
+        let mut has_val = false;
+        let mut cur = other_val(0, 0);
+        loop {
+            if !has_val {
+                if stack.len() > MAX_DEPTH { return Result.Err(self.err()); }
+                let c = self.peek();
+                let lo = self.pos();
+                if c == 34 {
+                    let s = self.basic_string()?;
+                    cur = Val.{ kind: V_STR, s: s, sub: 0, lo: lo, hi: self.pos() };
+                    has_val = true;
+                } else if c == 39 {
+                    let s = self.literal_string()?;
+                    cur = Val.{ kind: V_STR, s: s, sub: 0, lo: lo, hi: self.pos() };
+                    has_val = true;
+                } else if c == 91 {
                     self.i = self.i + 1;
-                    break;
+                    self.ws_nl();
+                    if self.peek() == 93 {
+                        self.i = self.i + 1;
+                        cur = other_val(lo, self.pos());
+                        has_val = true;
+                    } else {
+                        stack.push(ValFrame.{ is_table: false, lo: lo, table_id: 0, key: empty_key() });
+                    }
+                } else if c == 123 {
+                    self.i = self.i + 1;
+                    let t = d.new_table(TK_INLINE, lo, lo);
+                    match self.table_next_key(d, t)? {
+                        Option.None => {
+                            cur = table_val(t);
+                            has_val = true;
+                        }
+                        Option.Some(key) => {
+                            stack.push(ValFrame.{ is_table: true, lo: lo, table_id: t, key: key });
+                        }
+                    }
+                } else if c == 116 && text.starts_with(&self.s[self.i..self.s.len()], mem.str_bytes("true")) {
+                    self.i = self.i + 4;
+                    cur = other_val(lo, self.pos());
+                    has_val = true;
+                } else if c == 102 && text.starts_with(&self.s[self.i..self.s.len()], mem.str_bytes("false")) {
+                    self.i = self.i + 5;
+                    cur = other_val(lo, self.pos());
+                    has_val = true;
+                } else if (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 105 || c == 110 {
+                    cur = self.number()?;
+                    has_val = true;
+                } else {
+                    return Result.Err(self.err());
                 }
-                let item = self.value(d, depth + 1)?;
+                continue;
+            }
+            if stack.len() == 0 { return Result.Ok(cur); }
+            let top = stack.len() - 1;
+            if !stack.as_slice()[top].is_table {
                 self.ws_nl();
                 let b = self.peek();
                 if b == 44 {
                     self.i = self.i + 1;
+                    self.ws_nl();
+                    if self.peek() == 93 {
+                        self.i = self.i + 1;
+                        let lo = stack.as_slice()[top].lo;
+                        stack.truncate(top);
+                        cur = other_val(lo, self.pos());
+                    } else {
+                        has_val = false;
+                    }
                 } else if b == 93 {
                     self.i = self.i + 1;
-                    break;
+                    let lo = stack.as_slice()[top].lo;
+                    stack.truncate(top);
+                    cur = other_val(lo, self.pos());
                 } else {
                     return Result.Err(self.err());
                 }
-            }
-            return Result.Ok(other_val(lo, self.pos()));
-        }
-        if c == 123 {
-            self.i = self.i + 1;
-            let t = d.new_table(TK_INLINE, lo, lo);
-            loop {
-                self.ws();
-                if self.peek() == 125 {
-                    self.i = self.i + 1;
-                    break;
-                }
-                let key = self.key()?;
-                self.ws();
-                if self.peek() != 61 { return Result.Err(self.err()); }
-                self.i = self.i + 1;
-                self.ws();
-                let v = self.value(d, depth + 1)?;
-                d.insert_dotted(t, &key, v)?;
+            } else {
+                let tid = stack.as_slice()[top].table_id;
+                let v = mem.replace(&mut cur, other_val(0, 0));
+                d.insert_dotted(tid, &stack.get_ref(top).key, v)?;
                 self.ws();
                 let b = self.peek();
                 if b == 44 {
                     self.i = self.i + 1;
+                    match self.table_next_key(d, tid)? {
+                        Option.None => {
+                            stack.truncate(top);
+                            cur = table_val(tid);
+                        }
+                        Option.Some(key) => {
+                            stack.get_mut(top).key = key;
+                            has_val = false;
+                        }
+                    }
                 } else if b == 125 {
                     self.i = self.i + 1;
-                    break;
+                    *d.table_hi.get_mut(tid as usize) = self.pos();
+                    stack.truncate(top);
+                    cur = table_val(tid);
                 } else {
                     return Result.Err(self.err());
                 }
             }
-            *d.table_hi.get_mut(t as usize) = self.pos();
-            return Result.Ok(table_val(t));
         }
-        if c == 116 && text.starts_with(&self.s[self.i..self.s.len()], mem.str_bytes("true")) {
-            self.i = self.i + 4;
-            return Result.Ok(other_val(lo, self.pos()));
-        }
-        if c == 102 && text.starts_with(&self.s[self.i..self.s.len()], mem.str_bytes("false")) {
-            self.i = self.i + 5;
-            return Result.Ok(other_val(lo, self.pos()));
-        }
-        if (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 105 || c == 110 { return self.number(); }
-        return Result.Err(self.err());
     }
 
     // One header or key/value line.
@@ -548,7 +608,7 @@ impl P {
         if self.peek() != 61 { return Result.Err(self.err()); }
         self.i = self.i + 1;
         self.ws();
-        let v = self.value(d, 0)?;
+        let v = self.value(d)?;
         self.eol()?;
         let t = if current.len() == 0 then Option.Some(0u32) else d.existing(&*current);
         return match t {

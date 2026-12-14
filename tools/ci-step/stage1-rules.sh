@@ -2,7 +2,7 @@
 # The house rules of stage1 source (every `.stv` file below stage1/), checked by search:
 #   - no parameter `from` clause (a result's `-> R from x` is allowed);
 #   - no stored borrow: no `Vec` of references (ids and spans instead);
-#   - no recursion: no `rec fn` beyond the ones listed below (explicit stacks instead);
+#   - no recursion: zero `rec fn` in compiler sources (explicit stacks instead);
 #   - lowering and the instance facts (`src/lw*.stv`, `mono.stv`, `inst.stv`, `dump_lir.stv`)
 #     never name the signatures' type table (`cx.tab`): lowering owns the table while it runs,
 #     and the signatures hold an empty one;
@@ -52,13 +52,8 @@ if grep -E '^compiler/ir/src/(wcheck|wremove)\.stv:[0-9]+: *(pub +)?import +' "$
   fail=1
 fi
 
-# The recursion stage1 still has, as `FILE COUNT` in file order. A new `rec fn` fails, and so
-# does a count that dropped, so the list only shrinks.
-cat > "$OUT/rec.want" <<'EOF'
-compiler/src/consteval.stv 1
-compiler/src/files.stv 1
-compiler/src/manifest.stv 1
-EOF
+# No `rec fn` may remain in compiler sources (all tree/container walks use explicit stacks).
+: > "$OUT/rec.want"
 { grep -E '(^|[^A-Za-z0-9_])rec +fn([^A-Za-z0-9_]|$)' "$OUT/code.txt" || true; } |
   cut -d: -f1 | uniq -c | awk '{ print $2, $1 }' > "$OUT/rec.got"
 if ! cmp -s "$OUT/rec.want" "$OUT/rec.got"; then

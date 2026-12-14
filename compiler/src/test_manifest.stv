@@ -310,3 +310,138 @@ test fn wasm_manifest_table_and_pages_validation() {
     let (i2, m2) = manifest.read_wasm_pages(mem.str_bytes("name = \"a\"\n[wasm]\ninitial_pages = 0\nmax_pages = 70000\n"));
     debug.assert(i2.is_none() && m2.is_none(), "read_wasm_pages ignores out-of-range values");
 }
+
+fn read_err_is(src: &[u8], at: u32, dup: bool, why: &str) {
+    let (_, err) = manifest.read(src);
+    match &err {
+        Option.Some(e) => { debug.assert(e.offset == at && e.dup == dup, why); }
+        Option.None => { debug.assert(false, why); }
+    }
+}
+
+test fn deep_array_and_table_nesting_boundaries() {
+    let mut a64 = vec.Vec::<u8>.new();
+    push_str(&mut a64, "x = ");
+    for _ in 0..64usize { a64.push(91); }
+    a64.push(49);
+    for _ in 0..64usize { a64.push(93); }
+    a64.push(10);
+    let (da64, ea64) = manifest.read(a64.as_slice());
+    debug.assert(ea64.is_none(), "64 nested arrays around 1 succeed");
+    span_is(da64.value_span(entry(&da64, 0, "x")), 4, 133, "64-deep array span");
+
+    let mut a65 = vec.Vec::<u8>.new();
+    push_str(&mut a65, "x = ");
+    for _ in 0..65usize { a65.push(91); }
+    a65.push(49);
+    for _ in 0..65usize { a65.push(93); }
+    a65.push(10);
+    read_err_is(a65.as_slice(), 69, false, "65 nested arrays around 1 fail at inner value");
+
+    let mut e65 = vec.Vec::<u8>.new();
+    push_str(&mut e65, "x = ");
+    for _ in 0..65usize { e65.push(91); }
+    for _ in 0..65usize { e65.push(93); }
+    e65.push(10);
+    let (_, ee65) = manifest.read(e65.as_slice());
+    debug.assert(ee65.is_none(), "empty array at depth 64 succeeds");
+
+    let mut e66 = vec.Vec::<u8>.new();
+    push_str(&mut e66, "x = ");
+    for _ in 0..66usize { e66.push(91); }
+    for _ in 0..66usize { e66.push(93); }
+    e66.push(10);
+    read_err_is(e66.as_slice(), 69, false, "66 nested empty arrays fail at 66th [");
+
+    let mut t64 = vec.Vec::<u8>.new();
+    push_str(&mut t64, "x = ");
+    for _ in 0..64usize { push_str(&mut t64, "{ a = "); }
+    t64.push(49);
+    for _ in 0..64usize { push_str(&mut t64, " }"); }
+    t64.push(10);
+    let (dt64, et64) = manifest.read(t64.as_slice());
+    debug.assert(et64.is_none(), "64 nested inline tables around 1 succeed");
+    let mut cur = table_of(&dt64, 0, "x");
+    span_is(dt64.value_span(entry(&dt64, 0, "x")), 4, (t64.len() - 1) as% u32, "outer inline table span");
+    for level in 0..63usize {
+        let e = entry(&dt64, cur, "a");
+        let lo = (4 + (level + 1) * 6) as% u32;
+        let hi = ((t64.len() - 1) - (level + 1) * 2) as% u32;
+        span_is(dt64.value_span(e), lo, hi, "nested inline table_hi matches closing brace");
+        cur = table_of(&dt64, cur, "a");
+    }
+    let leaf = entry(&dt64, cur, "a");
+    span_is(dt64.value_span(leaf), 4u32 + 64 * 6, 4u32 + 64 * 6 + 1, "leaf value span in 64-deep table");
+
+    let mut t65 = vec.Vec::<u8>.new();
+    push_str(&mut t65, "x = ");
+    for _ in 0..65usize { push_str(&mut t65, "{ a = "); }
+    t65.push(49);
+    for _ in 0..65usize { push_str(&mut t65, " }"); }
+    t65.push(10);
+    read_err_is(t65.as_slice(), 4u32 + 65 * 6, false, "65 nested inline tables fail at inner value");
+
+    let mut te64 = vec.Vec::<u8>.new();
+    push_str(&mut te64, "x = ");
+    for _ in 0..64usize { push_str(&mut te64, "{ a = "); }
+    push_str(&mut te64, "{}");
+    for _ in 0..64usize { push_str(&mut te64, " }"); }
+    te64.push(10);
+    let (_, ete64) = manifest.read(te64.as_slice());
+    debug.assert(ete64.is_none(), "empty inline table at depth 64 succeeds");
+
+    let mut m64 = vec.Vec::<u8>.new();
+    push_str(&mut m64, "x = ");
+    for k in 0..64usize {
+        if k % 2 == 0 { m64.push(91); } else { push_str(&mut m64, "{ a = "); }
+    }
+    m64.push(49);
+    for k in 0..64usize {
+        let rev = 63 - k;
+        if rev % 2 == 0 { m64.push(93); } else { push_str(&mut m64, " }"); }
+    }
+    m64.push(10);
+    let (_, em64) = manifest.read(m64.as_slice());
+    debug.assert(em64.is_none(), "64 alternating array/inline-table containers succeed");
+
+    let mut m65 = vec.Vec::<u8>.new();
+    push_str(&mut m65, "x = ");
+    let mut off65: u32 = 4;
+    for k in 0..65usize {
+        if k % 2 == 0 {
+            m65.push(91);
+            off65 = off65 + 1;
+        } else {
+            push_str(&mut m65, "{ a = ");
+            off65 = off65 + 6;
+        }
+    }
+    m65.push(49);
+    for k in 0..65usize {
+        let rev = 64 - k;
+        if rev % 2 == 0 { m65.push(93); } else { push_str(&mut m65, " }"); }
+    }
+    m65.push(10);
+    read_err_is(m65.as_slice(), off65, false, "65 alternating containers fail at inner value");
+}
+
+test fn inline_table_dotted_keys_spans_and_errors() {
+    let src = "x = { a.b = [1, 2, ], c = { d.e = \"ok\", }, f = {} }\n";
+    let (d, err) = manifest.read(mem.str_bytes(src));
+    debug.assert(err.is_none(), "nested inline tables with dotted keys and trailing commas parse");
+    let xt = table_of(&d, 0, "x");
+    span_is(d.value_span(entry(&d, 0, "x")), 4, 51, "outer table span");
+    let at = table_of(&d, xt, "a");
+    span_is(d.value_span(entry(&d, at, "b")), 12, 20, "array span with trailing comma inside inline table");
+    let ct = table_of(&d, xt, "c");
+    span_is(d.value_span(entry(&d, xt, "c")), 26, 41, "inner inline table span with trailing comma");
+    let dt = table_of(&d, ct, "d");
+    debug.assert(d.e_kind.as_slice()[entry(&d, dt, "e")] == manifest.V_STR, "dotted string inside inner inline table");
+    span_is(d.value_span(entry(&d, xt, "f")), 47, 49, "empty inline table span");
+
+    located("x = { a = { b = 1, b = 2 } }\n", 19, true);
+    located("x = { a = { b = 1, b.c = 2 } }\n", 19, true);
+    located("x = { a = { b = { c = 1 }, b.d = 2 } }\n", 27, true);
+    located("x = { a = { b ? 1 } }\n", 14, false);
+    located("x = [1, { a = [2, { b ? 3 }] }]\n", 22, false);
+}
