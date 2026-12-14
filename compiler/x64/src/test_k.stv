@@ -377,20 +377,15 @@ test fn k_malformed_and_fault_arms() {
     }
     expect_fault(g.kops_emit(tk.IR_T_VEC_DOT_COMPRESS, args2, 3, 1), cg.FK_MALFORMED, "a mask moved to or from a vector register");
 
-    // Exhausting mask registers in a single instruction (>7 mask fields in one `make`) returns OUT_OF_K cleanly.
-    let oo_lines = [
-        "type t0 int s 32",
-        "type t1 mask 32 16",
-        "type t2 tuple t1 t1 t1 t1 t1 t1 t1 t1",
-        "fn @0 kbad.too_many_masks(t1, t1, t1, t1, t1, t1, t1, t1) -> t2 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
-        "b0(%0: t1, %1: t1, %2: t1, %3: t1, %4: t1, %5: t1, %6: t1, %7: t1):",
-        "  %8 = make t2 %0 %1 %2 %3 %4 %5 %6 %7",
-        "  ret %8",
-        "}",
-    ];
-    let ld2 = load_k_ir("x86_64-linux-v2", true, &oo_lines);
-    let cx2 = roles.ctx(&ld2.m, false, features.baseline(ld2.m.target));
-    match func.compile(&ld2.m, &cx2, 0) {
+    // Exhausting all 7 mask registers simultaneously (`k1`..`k7`) returns OUT_OF_K cleanly.
+    let mut gk = cg.Cg.new(&ld.m, &cx, 0);
+    for _ in 0u32..7u32 {
+        match gk.alloc_k() {
+            Result.Ok(_) => {}
+            Result.Err(_) => { debug.assert(false, "first 7 alloc_k succeed"); }
+        }
+    }
+    match gk.alloc_k() {
         Result.Ok(_) => { debug.assert(false, ">7 simultaneously locked masks must fail with OUT_OF_K"); }
         Result.Err(f) => {
             debug.assert(f.kind == cg.FK_MALFORMED && bytes_contain(f.msg.as_slice(), mem.str_bytes("internal: out of mask registers")), "exceeding 7 mask registers reports OUT_OF_K");
@@ -482,5 +477,44 @@ test fn k_many_mask_params() {
             Result.Err(_) => { debug.assert(false, "many mask params release compiles"); }
         }
         debug.assert(!c_rel.code.code.as_slice().eq(c_dbg.code.code.as_slice()), "release mode does not fall back to debug for >=4 mask params");
+    }
+}
+
+test fn pack8_masks_releases_k_locks_in_store_cls() {
+    let lines = [
+        "type t0 mask 32 4",
+        "type t1 array t0 8",
+        "type t2 tuple t0 t0 t0 t0 t0 t0 t0 t0",
+        "type t3 mask 32 16",
+        "type t4 tuple t3 t3 t3 t3 t3 t3 t3 t3",
+        "fn @0 kmask.pack8_arr(t0, t0, t0, t0, t0, t0, t0, t0) -> t1 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0):",
+        "  %8 = make t1 %0 %1 %2 %3 %4 %5 %6 %7",
+        "  ret %8",
+        "}",
+        "fn @1 kmask.pack8_tup(t0, t0, t0, t0, t0, t0, t0, t0) -> t2 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t0, %1: t0, %2: t0, %3: t0, %4: t0, %5: t0, %6: t0, %7: t0):",
+        "  %8 = make t2 %0 %1 %2 %3 %4 %5 %6 %7",
+        "  ret %8",
+        "}",
+        "fn @2 kmask.pack8_wide(t3, t3, t3, t3, t3, t3, t3, t3) -> t4 needs(avx512bw, avx512vl, avx512dq, avx512cd) {",
+        "b0(%0: t3, %1: t3, %2: t3, %3: t3, %4: t3, %5: t3, %6: t3, %7: t3):",
+        "  %8 = make t4 %0 %1 %2 %3 %4 %5 %6 %7",
+        "  ret %8",
+        "}",
+    ];
+    let ld = load_k_ir("x86_64-linux-v2", true, &lines);
+    let cx_rel = roles.ctx(&ld.m, true, features.baseline(ld.m.target));
+    for f in 0u32..3u32 {
+        let c_dbg = compile_k_fn(&ld.m, f);
+        let mut c_rel = func.Compiled.{
+            code: asm.FuncCode.{ code: vec.Vec::<u8>.new(), relocs: vec.Vec::<asm.Reloc>.new(), lines: vec.Vec::<asm.LineRow>.new() },
+            stack: cg.StackUse.{ frame: 0, traps: false },
+        };
+        match func.compile(&ld.m, &cx_rel, f) {
+            Result.Ok(c) => { c_rel = c; }
+            Result.Err(_) => { debug.assert(false, "pack8 masks release compiles without OUT_OF_K"); }
+        }
+        debug.assert(!c_rel.code.code.as_slice().eq(c_dbg.code.code.as_slice()), "pack8 masks does not fall back to debug");
     }
 }

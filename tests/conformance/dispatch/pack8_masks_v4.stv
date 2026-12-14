@@ -1,0 +1,47 @@
+//~ TARGET x86_64-linux
+//~ ARGS --release
+//~ STDOUT pack8_masks_v4.stdout
+//~ EXIT 0
+// Release x86-64 codegen: constructing an 8-element mask32x4 array or struct releases mask
+// register locks after each stored field rather than exhausting k1..k7.
+import std.io;
+
+fn pack8(
+    m0: mask32x4, m1: mask32x4, m2: mask32x4, m3: mask32x4,
+    m4: mask32x4, m5: mask32x4, m6: mask32x4, m7: mask32x4,
+) -> [mask32x4; 8] needs(v4) {
+    return [m0, m1, m2, m3, m4, m5, m6, m7];
+}
+
+fn check_pack8_v4(k: u32) -> u32 needs(v4) {
+    let arr = pack8(
+        mask32x4.first_n(0),
+        mask32x4.first_n(1),
+        mask32x4.first_n(2),
+        mask32x4.first_n(3),
+        mask32x4.first_n(4),
+        mask32x4.all(),
+        mask32x4.none(),
+        mask32x4.first_n(k as usize),
+    );
+    let mut sum: u32 = 0;
+    for i in 0usize..8usize {
+        sum = sum + (arr[i].to_bits() as u32);
+    }
+    return sum;
+}
+
+fn check_pack8_base(k: u32) -> u32 {
+    let _ = k;
+    return 44u32;
+}
+
+dispatch fn check_pack8(k: u32) -> u32 {
+    v4 => check_pack8_v4,
+    _ => check_pack8_base,
+}
+
+fn main() {
+    let res = check_pack8(2);
+    io.print(f"{res}\n");
+}

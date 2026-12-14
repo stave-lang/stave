@@ -46,15 +46,24 @@ pub fn emit_func(env: &isel.ModEnv, sigs: &mut abi.SigTable, f: usize, out: &mut
         cx.fp64_local = cx.alloc_local(abi.VT_I64);
     }
 
-    // Prologue: allocate shadow stack frame and guard against stack underflow.
+    // Prologue: allocate shadow stack frame and guard against stack underflow (including 32-bit
+    // unsigned wrap when aligned > $__stack_pointer).
     if cx.frame_size > 0 {
+        if cx.frame_size > 0xffff_fff0 {
+            cx.fail("stack frame exceeds 32-bit address space");
+            return Result.Err(mem.replace(&mut cx.err, vec.Vec::<u8>.new()));
+        }
         let aligned = (cx.frame_size + 15) / 16 * 16;
+        cx.op_u32(isel.OP_GLOBAL_GET, 0);
+        cx.i32_const(aligned as% i32);
+        cx.op(isel.OP_I32_LT_U);
         cx.op_u32(isel.OP_GLOBAL_GET, 0);
         cx.i32_const(aligned as% i32);
         cx.op(isel.OP_I32_SUB);
         cx.local_tee(cx.sp32_local);
         cx.i32_const(cx.env.stack_guard as% i32);
         cx.op(isel.OP_I32_LT_U);
+        cx.op(isel.OP_I32_OR);
         cx.begin_block(isel.OP_IF);
         cx.op(isel.OP_UNREACHABLE);
         cx.end_block();

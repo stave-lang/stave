@@ -485,3 +485,75 @@ test fn scalar_float_math_and_fma_helper() {
         debug.assert(has_bytes(cd, &[isel.OP_F32_COPYSIGN]), "f32.copysign emitted");
     }
 }
+
+test fn shadow_stack_guard_checks_underflow_before_subtract() {
+    let wasm = emit_ir(&[
+        "type t0 int u 8",
+        "type t1 array t0 1200000",
+        "type t2 ptr mut t1",
+        "fn @0 app.huge_frame() -> t0 symbol \"huge_frame\" {",
+        "b0():",
+        "  %0 = slot t2",
+        "  ret 0",
+        "}",
+    ], true);
+    let (ids, offs, lens) = parse_sections(wasm.as_slice());
+    assert_valid_section_order(ids.as_slice());
+    let (has_cd, cd_off, cd_len) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_CODE);
+    debug.assert(has_cd, "code section present");
+    let cd = &wasm.as_slice()[cd_off..cd_off + cd_len];
+    // Guard checks `sp <_u aligned` before subtracting and ORs with `(sp - aligned) <_u stack_guard`.
+    debug.assert(has_bytes(cd, &[isel.OP_I32_LT_U, isel.OP_GLOBAL_GET, 0]), "prologue checks sp <_u aligned before subtract");
+    debug.assert(has_bytes(cd, &[isel.OP_I32_LT_U, isel.OP_I32_OR, isel.OP_IF, abi.VT_VOID, isel.OP_UNREACHABLE, isel.OP_END]), "prologue traps if underflow or below guard");
+}
+
+test fn fmod_helper_and_float_reduce_add_tree() {
+    let lines = [
+        "type t0 float 32",
+        "type t1 float 64",
+        "type t2 vec t0 4",
+        "type t3 vec t1 4",
+        "type t4 vec t0 8",
+        "fn @0 app.rem32(t0, t0) -> t0 symbol \"rem32\" {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = rem t0 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @1 app.rem64(t1, t1) -> t1 symbol \"rem64\" {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = rem t1 %0 %1",
+        "  ret %2",
+        "}",
+        "fn @2 app.reduce_vecs(t2, t3, t4) -> t1 {",
+        "b0(%0: t2, %1: t3, %2: t4):",
+        "  %3 = vec.reduce_add t0 %0",
+        "  %4 = vec.reduce_add t1 %1",
+        "  %5 = vec.reduce_add t0 %2",
+        "  %6 = add t0 %3 %5",
+        "  %7 = cast t1 %6",
+        "  %8 = add t1 %7 %4",
+        "  ret %8",
+        "}",
+        "fn @3 app.reduce_entry(t0, t1) -> t1 symbol \"reduce_entry\" {",
+        "b0(%0: t0, %1: t1):",
+        "  %2 = vec.splat t2 %0",
+        "  %3 = vec.splat t3 %1",
+        "  %4 = vec.splat t4 %0",
+        "  %5 = call t1 @2 %2 %3 %4",
+        "  ret %5",
+        "}",
+    ];
+    for target in [7u32, 8u32] {
+        let wasm = emit_ir_target(&lines, true, target);
+        let (ids, offs, lens) = parse_sections(wasm.as_slice());
+        assert_valid_section_order(ids.as_slice());
+        let (has_cd, cd_off, cd_len) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_CODE);
+        debug.assert(has_cd, "code section present");
+        let cd = &wasm.as_slice()[cd_off..cd_off + cd_len];
+        debug.assert(has_bytes(cd, &[isel.OP_I64_CLZ, isel.OP_I32_WRAP_I64]), "exact bit-level fmod emits i64.clz");
+        debug.assert(!has_bytes(cd, &[isel.OP_F64_DIV, isel.OP_F64_TRUNC]) && !has_bytes(cd, &[isel.OP_F32_DIV, isel.OP_F32_TRUNC]), "exact fmod does not use div+trunc");
+        if target == 7 {
+            debug.assert(!has_bytes(cd, &[isel.OP_PREFIX_FD]), "plain wasm32 float reduce_add emits zero 0xFD");
+        }
+    }
+}
