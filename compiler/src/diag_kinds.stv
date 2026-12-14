@@ -32,9 +32,8 @@ import tc_traits;
 import text;
 import traits;
 import ir.types;
+import ir.umap;
 import prims.col;
-import prims.search;
-import prims.sort;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -50,58 +49,113 @@ fn pkg_of(ds: &decls.Decls, md: &modules.Modules, d: u32) -> u32 {
     return traits.decl_pkg(ds, md.mod_pkg.as_slice(), d);
 }
 
-// The members of every decl sorted by (parent, D): keys and decls.
-fn by_parent(ds: &decls.Decls) -> (vec.Vec<u64>, vec.Vec<u32>) {
-    let mut keys = vec.Vec::<u64>.new();
-    for e in 0..ds.decls() {
-        let p = ds.parent.as_slice()[e];
-        if p == NONE { continue; }
-        keys.push(search.pair(p, e as% u32));
+// Per decl p in 0..ds.decls(), its direct children in decl order: `ids[lo[p]..lo[p + 1]]`.
+fn parent_children(ds: &decls.Decls) -> (vec.Vec<u32>, vec.Vec<u32>) {
+    let n = ds.decls();
+    let mut lo = col.filled(n + 1, 0u32);
+    let ps = ds.parent.as_slice();
+    {
+        let ls = lo.as_mut_slice();
+        for e in 0..n {
+            let p = ps[e];
+            if p != NONE && (p as usize) < n {
+                let nxt = p as usize + 1;
+                ls[nxt] = ls[nxt] + 1;
+            }
+        }
+        for p in 0..n {
+            ls[p + 1] = ls[p] + ls[p + 1];
+        }
     }
-    let perm = sort.sort_perm(keys.as_slice());
-    let mut sk = vec.Vec::<u64>.new();
-    let mut si = vec.Vec::<u32>.new();
-    for j in 0..perm.len() {
-        let k = keys.as_slice()[perm.as_slice()[j] as usize];
-        sk.push(k);
-        si.push((k & 0xffff_ffff) as% u32);
+    let mut fill = col.filled(n, 0u32);
+    let mut ids = col.filled(lo.as_slice()[n] as usize, 0u32);
+    {
+        let ls = lo.as_slice();
+        let fs = fill.as_mut_slice();
+        let out = ids.as_mut_slice();
+        for e in 0..n {
+            let p = ps[e];
+            if p != NONE && (p as usize) < n {
+                let pu = p as usize;
+                let at = ls[pu] + fs[pu];
+                out[at as usize] = e as% u32;
+                fs[pu] = fs[pu] + 1;
+            }
+        }
     }
-    return (sk, si);
+    return (lo, ids);
 }
 
-fn members_of(keys: &[u64], ids: &[u32], p: u32, kind: u8, ds: &decls.Decls, out: &mut vec.Vec<u32>) {
+fn members_of(p_lo: &[u32], p_ids: &[u32], p: u32, kind: u8, ds: &decls.Decls, out: &mut vec.Vec<u32>) {
     out.clear();
-    let lo = search.lower_bound(keys, search.pair(p, 0));
-    let hi = search.lower_bound(keys, search.pair(p + 1, 0));
-    for j in lo..hi {
-        if ds.kind.as_slice()[ids[j] as usize] == kind { out.push(ids[j]); }
+    if p == NONE || (p as usize) + 1 >= p_lo.len() { return; }
+    let a = p_lo[p as usize] as usize;
+    let b = p_lo[p as usize + 1] as usize;
+    for j in a..b {
+        let d = p_ids[j];
+        if ds.kind.as_slice()[d as usize] == kind { out.push(d); }
+    }
+}
+
+// Reusable stamped visited array over interned type IDs `0..tab.len()` and pair memo map.
+struct OccurCache {
+    seen: vec.Vec<u32>,
+    stamp: u32,
+    pairs: umap.Map,
+}
+
+impl OccurCache {
+    fn new(cap: usize) -> OccurCache {
+        return OccurCache.{ seen: col.filled(cap, 0u32), stamp: 0, pairs: umap.Map.new() };
+    }
+
+    fn next(&mut self, n: usize) -> u32 {
+        while self.seen.len() < n {
+            self.seen.push(0);
+        }
+        if self.stamp == 0xffff_fffe {
+            self.seen.as_mut_slice().fill(0);
+            self.stamp = 1;
+        } else {
+            self.stamp = self.stamp + 1;
+        }
+        return self.stamp;
     }
 }
 
 // The generic params of impl d (rows lo..hi) that its self type does not name.
-fn unbound_params(tab: &types.Table, st: u32, n: usize, out: &mut vec.Vec<u32>) {
+fn unbound_params(tab: &types.Table, st: u32, n: usize, cache: &mut OccurCache, out: &mut vec.Vec<u32>) {
     out.clear();
-    if st == ERR { return; }
+    if st == ERR || n == 0 { return; }
     let mut used = col.filled(n, false);
-    let mut stack = vec.Vec::<u32>.new();
-    let mut kids = vec.Vec::<u32>.new();
-    stack.push(st);
-    while stack.len() > 0 {
-        let x = stack.as_slice()[stack.len() - 1];
-        stack.truncate(stack.len() - 1);
-        let tag = tab.tag_of(x);
-        let xs = tab.x(x);
-        if (tag == types.TK_PARAM || tag == types.TK_CONSTPARAM) && (tab.a_of(x) as usize) < n { used.as_mut_slice()[tab.a_of(x) as usize] = true; }
-        if tag == types.TK_ARRAY && xs[0] == types.GA_PARAM && (xs[1] as usize) < n { used.as_mut_slice()[xs[1] as usize] = true; }
-        if tag == types.TK_ADT {
-            let mut k: usize = 0;
-            while k + 2 < xs.len() {
-                if xs[k] == types.GA_PARAM && (xs[k + 1] as usize) < n { used.as_mut_slice()[xs[k + 1] as usize] = true; }
-                k = k + 3;
+    if tab.holds_param(st) {
+        let stamp = cache.next(tab.len());
+        let mut stack = vec.Vec::<u32>.new();
+        let mut kids = vec.Vec::<u32>.new();
+        stack.push(st);
+        while stack.len() > 0 {
+            let x = stack.as_slice()[stack.len() - 1];
+            stack.truncate(stack.len() - 1);
+            if (x as usize) >= tab.len() || cache.seen.as_slice()[x as usize] == stamp { continue; }
+            cache.seen.as_mut_slice()[x as usize] = stamp;
+            if !tab.holds_param(x) { continue; }
+            let tag = tab.tag_of(x);
+            let xs = tab.x(x);
+            if (tag == types.TK_PARAM || tag == types.TK_CONSTPARAM) && (tab.a_of(x) as usize) < n { used.as_mut_slice()[tab.a_of(x) as usize] = true; }
+            if tag == types.TK_ARRAY && xs[0] == types.GA_PARAM && (xs[1] as usize) < n { used.as_mut_slice()[xs[1] as usize] = true; }
+            if tag == types.TK_ADT {
+                let mut k: usize = 0;
+                while k + 2 < xs.len() {
+                    if xs[k] == types.GA_PARAM && (xs[k + 1] as usize) < n { used.as_mut_slice()[xs[k + 1] as usize] = true; }
+                    k = k + 3;
+                }
+            }
+            tab.kids(x, &mut kids);
+            for k in 0..kids.len() {
+                let c = kids.as_slice()[k];
+                if (c as usize) < tab.len() && cache.seen.as_slice()[c as usize] != stamp { stack.push(c); }
             }
         }
-        tab.kids(x, &mut kids);
-        stack.extend_from_slice(kids.as_slice());
     }
     for i in 0..n {
         if !used.as_slice()[i] { out.push(i as% u32); }
@@ -139,29 +193,45 @@ impl Unifier {
         }
     }
 
-    fn occurs(&self, tab: &types.Table, v: u32, t: u32) -> bool {
+    fn occurs(&self, tab: &types.Table, cache: &mut OccurCache, v: u32, t: u32) -> bool {
+        let t0 = self.resolve(tab, t);
+        if (t0 as usize) >= tab.len() { return false; }
+        if tab.tag_of(t0) == types.TK_PARAM { return tab.a_of(t0) == v; }
+        if !tab.holds_param(t0) { return false; }
+        let stamp = cache.next(tab.len());
         let mut stack = vec.Vec::<u32>.new();
         let mut kids = vec.Vec::<u32>.new();
-        stack.push(t);
-        let mut steps: usize = 0;
-        while stack.len() > 0 && steps < 1000000 {
-            steps = steps + 1;
+        stack.push(t0);
+        while stack.len() > 0 {
             let x0 = stack.as_slice()[stack.len() - 1];
             stack.truncate(stack.len() - 1);
+            if (x0 as usize) >= tab.len() || cache.seen.as_slice()[x0 as usize] == stamp { continue; }
+            cache.seen.as_mut_slice()[x0 as usize] = stamp;
             let x = self.resolve(tab, x0);
+            if (x as usize) >= tab.len() { continue; }
+            if x != x0 {
+                if cache.seen.as_slice()[x as usize] == stamp { continue; }
+                cache.seen.as_mut_slice()[x as usize] = stamp;
+            }
             if tab.tag_of(x) == types.TK_PARAM {
                 if tab.a_of(x) == v { return true; }
                 continue;
             }
+            if !tab.holds_param(x) { continue; }
             tab.kids(x, &mut kids);
-            stack.extend_from_slice(kids.as_slice());
+            for k in 0..kids.len() {
+                let c = kids.as_slice()[k];
+                if (c as usize) < tab.len() && cache.seen.as_slice()[c as usize] != stamp {
+                    stack.push(c);
+                }
+            }
         }
         return false;
     }
 
-    fn bind(&mut self, tab: &types.Table, v: u32, t: u32) -> bool {
+    fn bind(&mut self, tab: &types.Table, cache: &mut OccurCache, v: u32, t: u32) -> bool {
         if self.binds.as_slice()[3 * v as usize] != NONE { return false; }
-        if self.occurs(tab, v, t) { return false; }
+        if self.occurs(tab, cache, v, t) { return false; }
         self.binds.as_mut_slice()[3 * v as usize] = types.GA_TYPE;
         self.binds.as_mut_slice()[3 * v as usize + 1] = t;
         return true;
@@ -190,10 +260,13 @@ impl Unifier {
     }
 
     // Whether a and b have a common instance.
-    fn unify(&mut self, tab: &types.Table, a: u32, b: u32) -> bool {
+    fn unify(&mut self, tab: &types.Table, cache: &mut OccurCache, a: u32, b: u32) -> bool {
+        cache.pairs.reset();
         let mut stack = vec.Vec::<u32>.new();
         stack.push(a);
         stack.push(b);
+        let mut steps: usize = 0;
+        let mut pc: u32 = 0;
         while stack.len() > 0 {
             let n = stack.len();
             let x = self.resolve(tab, stack.as_slice()[n - 1]);
@@ -203,14 +276,20 @@ impl Unifier {
             let tp = tab.tag_of(p);
             let tx = tab.tag_of(x);
             if tp == types.TK_PARAM && tab.a_of(p) < self.nv {
-                if !self.bind(tab, tab.a_of(p), x) { return false; }
+                if !self.bind(tab, cache, tab.a_of(p), x) { return false; }
                 continue;
             }
             if tx == types.TK_PARAM && tab.a_of(x) < self.nv {
-                if !self.bind(tab, tab.a_of(x), p) { return false; }
+                if !self.bind(tab, cache, tab.a_of(x), p) { return false; }
                 continue;
             }
             if tp != tx { return false; }
+            steps = steps + 1;
+            if steps >= 64 {
+                let pk = ((p as u64) << 32) | (x as u64);
+                if cache.pairs.insert(pk, pc) != pc { continue; }
+                pc = pc + 1;
+            }
             let pa = tab.a_of(p);
             let xa = tab.a_of(x);
             let pb = tab.b_of(p);
@@ -276,7 +355,7 @@ impl Unifier {
 }
 
 // Whether the heads of impls a and b (and their trait arguments, when `args`) unify.
-fn heads_unify(tab: &mut types.Table, sg: &sigs.Sigs, a: u32, b: u32, args: bool) -> bool {
+fn heads_unify(tab: &mut types.Table, sg: &sigs.Sigs, cache: &mut OccurCache, a: u32, b: u32, args: bool) -> bool {
     let gl = &sg.cx.gens.lo;
     let na = gl.as_slice()[a as usize + 1] - gl.as_slice()[a as usize];
     let blo = gl.as_slice()[b as usize];
@@ -295,7 +374,7 @@ fn heads_unify(tab: &mut types.Table, sg: &sigs.Sigs, a: u32, b: u32, args: bool
     }
     let mut u = Unifier.{ binds: col.filled(3 * (na + nb) as usize, NONE), nv: na + nb };
     let bt = tab.subst(sg.cx.ty.as_slice()[b as usize], shift.as_slice());
-    if !u.unify(tab, sg.cx.ty.as_slice()[a as usize], bt) { return false; }
+    if !u.unify(tab, cache, sg.cx.ty.as_slice()[a as usize], bt) { return false; }
     if !args { return true; }
     let ra = sg.trait_ref.as_slice()[a as usize];
     let rb = sg.trait_ref.as_slice()[b as usize];
@@ -327,7 +406,7 @@ fn heads_unify(tab: &mut types.Table, sg: &sigs.Sigs, a: u32, b: u32, args: bool
     while j + 2 < xa.len() {
         let pa = xa.as_slice()[j];
         let pb = xb.as_slice()[j];
-        let ok = if pa == types.GA_TYPE && pb == types.GA_TYPE then u.unify(tab, xa.as_slice()[j + 1], xb.as_slice()[j + 1]) else if pa != types.GA_TYPE && pb != types.GA_TYPE then u.unify_const(pa, xa.as_slice()[j + 1], xa.as_slice()[j + 2], pb, xb.as_slice()[j + 1], xb.as_slice()[j + 2]) else false;
+        let ok = if pa == types.GA_TYPE && pb == types.GA_TYPE then u.unify(tab, cache, xa.as_slice()[j + 1], xb.as_slice()[j + 1]) else if pa != types.GA_TYPE && pb != types.GA_TYPE then u.unify_const(pa, xa.as_slice()[j + 1], xa.as_slice()[j + 2], pb, xb.as_slice()[j + 1], xb.as_slice()[j + 2]) else false;
         if !ok { return false; }
         j = j + 3;
     }
@@ -545,18 +624,19 @@ pub fn impl_diags(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: 
         texts.extend_from_slice(one.as_slice());
     }
     t_lo.as_mut_slice()[n] = texts.len() as% u32;
+    let (p_lo, p_ids) = parent_children(ds);
     let mut tab = mem.replace(&mut sg.cx.tab, types.Table.new());
     let mut ok = vec.Vec::<u32>.new();
-    check(d, &mut tab, sg, ds, md, nm, fl, lx, set, t, tree, texts.as_slice(), t_lo.as_slice(), &mut ok);
+    check(d, &mut tab, sg, ds, md, nm, fl, lx, set, t, tree, texts.as_slice(), t_lo.as_slice(), p_lo.as_slice(), p_ids.as_slice(), &mut ok);
     sg.cx.tab = tab;
-    copy_checks(d, sg, ds, md, nm, fl, lx, set, t, tree, texts.as_slice(), t_lo.as_slice(), ok.as_slice());
+    copy_checks(d, sg, ds, md, nm, fl, lx, set, t, tree, texts.as_slice(), t_lo.as_slice(), p_lo.as_slice(), p_ids.as_slice(), ok.as_slice());
 }
 
 // E0415 and E0422 for the impls of list ok (they passed the checks that skip an impl), as stage0
 // raises them: Copy is asked of each field type of a Copy impl's struct or enum (substituted by
 // its self type's arguments; an erroneous one is skipped) and of an operator impl's self type,
 // in the environment of the impl's own generics; the questions are solved in one round.
-fn copy_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, fl: &files.FileList, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, texts: &[u8], t_lo: &[u32], ok: &[u32]) {
+fn copy_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, fl: &files.FileList, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, texts: &[u8], t_lo: &[u32], p_lo: &[u32], p_ids: &[u32], ok: &[u32]) {
     let mut tq = tc_traits.new(sg, ds, fl, md, nm);
     let cp = tq.tr.lang.copy_tr;
     if cp == NONE { return; }
@@ -569,7 +649,6 @@ fn copy_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &mo
     let mut q_ty = vec.Vec::<u32>.new();
     let mut args = vec.Vec::<u32>.new();
     let none = vec.Vec::<u32>.new();
-    let n = ds.decls();
     for j in 0..ok.len() {
         let i = ok[j] as usize;
         let tr = tq.tr.im.trait_of.as_slice()[i];
@@ -583,41 +662,50 @@ fn copy_checks(d: &mut diag.Diags, sg: &mut sigs.Sigs, ds: &decls.Decls, md: &mo
             args.clear();
             args.extend_from_slice(sg.cx.tab.x(st));
             // the struct's fields, or each variant's in order
-            for v in 0..n {
-                let p = ds.parent.as_slice()[v];
-                let vk = ds.kind.as_slice()[v];
-                let own = p == def && (vk == decls.DK_FIELD || vk == decls.DK_VARIANT);
-                if !own { continue; }
-                let fl_v = ds.flags.as_slice()[v];
-                if vk == decls.DK_VARIANT && fl_v & decls.F_TUPLE != 0 {
-                    let ps = sg.params.row(v);
-                    for k in 0..ps.len() {
-                        let ft = sg.cx.tab.subst(ps[k], args.as_slice());
+            if def != NONE && (def as usize) + 1 < p_lo.len() {
+                let vlo = p_lo[def as usize] as usize;
+                let vhi = p_lo[def as usize + 1] as usize;
+                for vi in vlo..vhi {
+                    let v = p_ids[vi] as usize;
+                    let vk = ds.kind.as_slice()[v];
+                    if vk != decls.DK_FIELD && vk != decls.DK_VARIANT { continue; }
+                    if vk == decls.DK_FIELD {
+                        let ft = sg.cx.tab.subst(sg.cx.ty.as_slice()[v], args.as_slice());
                         if ft == ERR || ft == NONE { continue; }
                         q_imp.push(i as% u32);
                         q_goal.push(tq.tr.goal_env(&sg.cx.tab, e, ft, cp, none.as_slice()));
                         q_f.push(v as% u32);
-                        q_k.push(k as% u32);
+                        q_k.push(NONE);
+                        q_ty.push(ft);
+                        continue;
+                    }
+                    let fl_v = ds.flags.as_slice()[v];
+                    if fl_v & decls.F_TUPLE != 0 {
+                        let ps = sg.params.row(v);
+                        for k in 0..ps.len() {
+                            let ft = sg.cx.tab.subst(ps[k], args.as_slice());
+                            if ft == ERR || ft == NONE { continue; }
+                            q_imp.push(i as% u32);
+                            q_goal.push(tq.tr.goal_env(&sg.cx.tab, e, ft, cp, none.as_slice()));
+                            q_f.push(v as% u32);
+                            q_k.push(k as% u32);
+                            q_ty.push(ft);
+                        }
+                        continue;
+                    }
+                    let flo = p_lo[v] as usize;
+                    let fhi = p_lo[v + 1] as usize;
+                    for fi in flo..fhi {
+                        let fd = p_ids[fi] as usize;
+                        if ds.kind.as_slice()[fd] != decls.DK_FIELD { continue; }
+                        let ft = sg.cx.tab.subst(sg.cx.ty.as_slice()[fd], args.as_slice());
+                        if ft == ERR || ft == NONE { continue; }
+                        q_imp.push(i as% u32);
+                        q_goal.push(tq.tr.goal_env(&sg.cx.tab, e, ft, cp, none.as_slice()));
+                        q_f.push(fd as% u32);
+                        q_k.push(NONE);
                         q_ty.push(ft);
                     }
-                    continue;
-                }
-                // a struct's field, or the fields of a record variant (in its item, after it)
-                let it = ds.item.as_slice()[v];
-                let mut f = v;
-                while f < n && ds.item.as_slice()[f] == it {
-                    let fd = f;
-                    f = f + 1;
-                    let leaf = if vk == decls.DK_FIELD then fd == v else ds.parent.as_slice()[fd] == v as% u32 && ds.kind.as_slice()[fd] == decls.DK_FIELD;
-                    if !leaf { continue; }
-                    let ft = sg.cx.tab.subst(sg.cx.ty.as_slice()[fd], args.as_slice());
-                    if ft == ERR || ft == NONE { continue; }
-                    q_imp.push(i as% u32);
-                    q_goal.push(tq.tr.goal_env(&sg.cx.tab, e, ft, cp, none.as_slice()));
-                    q_f.push(fd as% u32);
-                    q_k.push(NONE);
-                    q_ty.push(ft);
-                    if vk == decls.DK_FIELD { break; }
                 }
             }
         }
@@ -702,13 +790,162 @@ pub fn payload_type(tree: &ast.Ast, ds: &decls.Decls, v: u32, k: usize) -> u32 {
     return g as% u32;
 }
 
-fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, fl: &files.FileList, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, texts: &[u8], t_lo: &[u32], ok: &mut vec.Vec<u32>) {
+// Bucketed index from `(tid, concrete_head_key)` to ordered linked-list of impls/entries.
+struct HeadBuckets {
+    b_tid: vec.Vec<u32>,
+    b_hk: vec.Vec<u64>,
+    b_head: vec.Vec<u32>,
+    b_tail: vec.Vec<u32>,
+    slots: vec.Vec<u32>,
+}
+
+impl HeadBuckets {
+    fn new() -> HeadBuckets {
+        return HeadBuckets.{
+            b_tid: vec.Vec::<u32>.new(),
+            b_hk: vec.Vec::<u64>.new(),
+            b_head: vec.Vec::<u32>.new(),
+            b_tail: vec.Vec::<u32>.new(),
+            slots: col.filled(64, NONE),
+        };
+    }
+
+    fn hash(tid: u32, hk: u64) -> usize {
+        let mut h = ((tid as u64) *% 0x9e37_79b9_7f4a_7c15) ^ hk;
+        h = (h ^ (h >> 30)) *% 0xbf58_476d_1ce4_e5b9;
+        return (h ^ (h >> 27)) as usize;
+    }
+
+    fn head_of(&self, tid: u32, hk: u64) -> u32 {
+        let mask = self.slots.len() - 1;
+        let mut at = HeadBuckets.hash(tid, hk) & mask;
+        loop {
+            let b = self.slots.as_slice()[at];
+            if b == NONE { return NONE; }
+            if self.b_tid.as_slice()[b as usize] == tid && self.b_hk.as_slice()[b as usize] == hk {
+                return self.b_head.as_slice()[b as usize];
+            }
+            at = (at + 1) & mask;
+        }
+    }
+
+    fn append(&mut self, tid: u32, hk: u64, elem: u32, next: &mut [u32]) {
+        let mask = self.slots.len() - 1;
+        let mut at = HeadBuckets.hash(tid, hk) & mask;
+        let mut b = NONE;
+        loop {
+            let s = self.slots.as_slice()[at];
+            if s == NONE { break; }
+            if self.b_tid.as_slice()[s as usize] == tid && self.b_hk.as_slice()[s as usize] == hk {
+                b = s;
+                break;
+            }
+            at = (at + 1) & mask;
+        }
+        if b == NONE {
+            b = self.b_tid.len() as% u32;
+            self.b_tid.push(tid);
+            self.b_hk.push(hk);
+            self.b_head.push(elem);
+            self.b_tail.push(elem);
+            self.slots.as_mut_slice()[at] = b;
+            if self.b_tid.len() * 2 > self.slots.len() { self.grow(); }
+            return;
+        }
+        let last_elem = self.b_tail.as_slice()[b as usize];
+        next[last_elem as usize] = elem;
+        self.b_tail.as_mut_slice()[b as usize] = elem;
+    }
+
+    fn grow(&mut self) {
+        let cap = self.slots.len() * 2;
+        let mask = cap - 1;
+        let mut slots = col.filled(cap, NONE);
+        for b in 0..self.b_tid.len() {
+            let mut at = HeadBuckets.hash(self.b_tid.as_slice()[b], self.b_hk.as_slice()[b]) & mask;
+            while slots.as_slice()[at] != NONE {
+                at = (at + 1) & mask;
+            }
+            slots.as_mut_slice()[at] = b as% u32;
+        }
+        self.slots = slots;
+    }
+}
+
+// Concrete head key `(is_wild, key)` matching `Unifier.unify`'s top-level constructor rules:
+// two non-wildcard types with different keys never unify.
+fn impl_head_key(tab: &types.Table, st: u32) -> (bool, u64) {
+    if st == ERR || st == NONE || (st as usize) >= tab.len() { return (true, 0); }
+    let tag = tab.tag_of(st);
+    if tag == types.TK_PARAM || tag == types.TK_CONSTPARAM || tag == types.TK_SELF { return (true, 0); }
+    let hi = (tag as u64) << 32;
+    if tag == types.TK_ADT || tag == types.TK_REF || tag == types.TK_PTR || tag == types.TK_FN {
+        return (false, hi | (tab.a_of(st) as u64));
+    }
+    if tag == types.TK_SLICE || tag == types.TK_RANGE || tag == types.TK_VECTOR {
+        return (false, hi | (tab.b_of(st) as u64));
+    }
+    if tag == types.TK_TUPLE {
+        return (false, hi | (tab.x(st).len() as u64));
+    }
+    if tag == types.TK_ARRAY {
+        return (false, hi);
+    }
+    return (false, hi | (st as u64));
+}
+
+fn append_list(heads: &mut [u32], tails: &mut [u32], next: &mut [u32], tid: usize, elem: u32) {
+    if heads[tid] == NONE {
+        heads[tid] = elem;
+        tails[tid] = elem;
+        return;
+    }
+    let last_elem = tails[tid];
+    next[last_elem as usize] = elem;
+    tails[tid] = elem;
+}
+
+fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, fl: &files.FileList, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, texts: &[u8], t_lo: &[u32], p_lo: &[u32], p_ids: &[u32], ok: &mut vec.Vec<u32>) {
     let n = ds.decls();
     let lang = traits.lang_items(fl, md, ds, nm);
     let im = traits.impls(sg, tab, ds);
-    let (mk, mi) = by_parent(ds);
     let copy_k = im.trait_pos(lang.copy_tr);
-    let mut seen = vec.Vec::<u32>.new();
+    let mut cache = OccurCache.new(tab.len());
+    let mut copy_cs = vec.Vec::<u32>.new();
+    let mut copy_next = vec.Vec::<u32>.new();
+    let mut copy_hb = HeadBuckets.new();
+    let mut copy_wild_head = NONE;
+    let mut copy_wild_tail = NONE;
+    if copy_k != NONE {
+        copy_cs.extend_from_slice(im.of(copy_k));
+        copy_next = col.filled(copy_cs.len(), NONE);
+        for j in 0..copy_cs.len() {
+            let ci = copy_cs.as_slice()[j];
+            let cst = sg.cx.ty.as_slice()[ci as usize];
+            if cst == ERR { continue; }
+            let (cw, chk) = impl_head_key(tab, cst);
+            let idx = j as% u32;
+            if cw {
+                if copy_wild_head == NONE {
+                    copy_wild_head = idx;
+                    copy_wild_tail = idx;
+                } else {
+                    copy_next.as_mut_slice()[copy_wild_tail as usize] = idx;
+                    copy_wild_tail = idx;
+                }
+            } else {
+                copy_hb.append(0, chk, idx, copy_next.as_mut_slice());
+            }
+        }
+    }
+    let mut trait_map = umap.Map.new();
+    let mut trait_all_head = vec.Vec::<u32>.new();
+    let mut trait_all_tail = vec.Vec::<u32>.new();
+    let mut trait_wild_head = vec.Vec::<u32>.new();
+    let mut trait_wild_tail = vec.Vec::<u32>.new();
+    let mut next_all = col.filled(n, NONE);
+    let mut next_bkt = col.filled(n, NONE);
+    let mut hb = HeadBuckets.new();
     let mut free = vec.Vec::<u32>.new();
     let mut ms = vec.Vec::<u32>.new();
     let mut tms = vec.Vec::<u32>.new();
@@ -723,7 +960,7 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
         let self_text = &texts[t_lo[x] as usize..t_lo[x + 1] as usize];
         let (f, s, z) = span_of(ds, md, lx, set, t, i);
         // E0421: a use of the impl binds its params from the self type alone
-        unbound_params(tab, st, hi - lo, &mut free);
+        unbound_params(tab, st, hi - lo, &mut cache, &mut free);
         if free.len() > 0 {
             for k in 0..free.len() {
                 let r = lo + free.as_slice()[k] as usize;
@@ -773,8 +1010,8 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
             d.end(f, s, z);
         }
         ok.push(i);
-        members_of(mk.as_slice(), mi.as_slice(), i, decls.DK_METHOD, ds, &mut ms);
-        members_of(mk.as_slice(), mi.as_slice(), tr, decls.DK_TRAIT_METHOD, ds, &mut tms);
+        members_of(p_lo, p_ids, i, decls.DK_METHOD, ds, &mut ms);
+        members_of(p_lo, p_ids, tr, decls.DK_TRAIT_METHOD, ds, &mut tms);
         // E0907: `pub` on a trait impl method
         for j in 0..ms.len() {
             let m = ms.as_slice()[j];
@@ -840,11 +1077,14 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
                 continue;
             }
             if copy_k != NONE {
-                let mut cs = vec.Vec::<u32>.new();
-                cs.extend_from_slice(im.of(copy_k));
-                for j in 0..cs.len() {
-                    let ci = cs.as_slice()[j];
-                    if sg.cx.ty.as_slice()[ci as usize] == ERR || !heads_unify(tab, sg, i, ci, false) { continue; }
+                let (_, dhk) = impl_head_key(tab, st);
+                let mut c_cur = copy_hb.head_of(0, dhk);
+                let mut w_cur = copy_wild_head;
+                while c_cur != NONE || w_cur != NONE {
+                    let j = if w_cur == NONE || (c_cur != NONE && c_cur < w_cur) then c_cur else w_cur;
+                    if j == c_cur { c_cur = copy_next.as_slice()[c_cur as usize]; } else { w_cur = copy_next.as_slice()[w_cur as usize]; }
+                    let ci = copy_cs.as_slice()[j as usize];
+                    if !heads_unify(tab, sg, &mut cache, i, ci, false) { continue; }
                     d.begin(416, "");
                     d.arg("type", self_text);
                     let (cf, cst, cz) = span_of(ds, md, lx, set, t, ci);
@@ -856,7 +1096,7 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
         }
         // E0414 case `drop`: the impl takes a view wherever its ADT does
         if tr == lang.drop && lang.drop != NONE && st != ERR && tab.tag_of(st) == types.TK_ADT {
-            drop_views(d, tab, sg, ds, md, nm, lx, set, t, tree, i, self_text, f, s, z);
+            drop_views(d, tab, sg, ds, md, nm, lx, set, t, tree, &mut cache, i, self_text, f, s, z);
         }
         // E0903: an operator impl beside the built-in one, or two impls whose heads unify
         let mut op = false;
@@ -870,29 +1110,61 @@ fn check(d: &mut diag.Diags, tab: &mut types.Table, sg: &sigs.Sigs, ds: &decls.D
             d.end(f, s, z);
             continue;
         }
-        let h = im.head_of.as_slice()[x];
-        for j in 0..seen.len() {
-            let o = seen.as_slice()[j];
-            if im.trait_of.as_slice()[o as usize] != tr { continue; }
-            let oh = im.head_of.as_slice()[o as usize];
-            if h != traits.H_NONE && oh != traits.H_NONE && oh != h { continue; }
-            if sg.cx.ty.as_slice()[o as usize] == ERR || st == ERR { continue; }
-            if !heads_unify(tab, sg, o, i, true) { continue; }
-            d.begin(903, "");
-            d.arg("trait", tpath);
-            d.arg("type", self_text);
-            let (of, ost, oz) = span_of(ds, md, lx, set, t, o);
-            d.role("other", of, ost, oz);
-            d.end(f, s, z);
-            break;
+        if st != ERR {
+            let new_tid = trait_all_head.len() as% u32;
+            let tid = trait_map.insert(tr as u64, new_tid);
+            if tid == new_tid {
+                trait_all_head.push(NONE);
+                trait_all_tail.push(NONE);
+                trait_wild_head.push(NONE);
+                trait_wild_tail.push(NONE);
+            }
+            let (is_wild, hk) = impl_head_key(tab, st);
+            if is_wild {
+                let mut o = trait_all_head.as_slice()[tid as usize];
+                while o != NONE {
+                    let nxt = next_all.as_slice()[o as usize];
+                    if heads_unify(tab, sg, &mut cache, o, i, true) {
+                        d.begin(903, "");
+                        d.arg("trait", tpath);
+                        d.arg("type", self_text);
+                        let (of, ost, oz) = span_of(ds, md, lx, set, t, o);
+                        d.role("other", of, ost, oz);
+                        d.end(f, s, z);
+                        break;
+                    }
+                    o = nxt;
+                }
+            } else {
+                let mut c_cur = hb.head_of(tid, hk);
+                let mut w_cur = trait_wild_head.as_slice()[tid as usize];
+                while c_cur != NONE || w_cur != NONE {
+                    let o = if w_cur == NONE || (c_cur != NONE && c_cur < w_cur) then c_cur else w_cur;
+                    if o == c_cur { c_cur = next_bkt.as_slice()[c_cur as usize]; } else { w_cur = next_bkt.as_slice()[w_cur as usize]; }
+                    if heads_unify(tab, sg, &mut cache, o, i, true) {
+                        d.begin(903, "");
+                        d.arg("trait", tpath);
+                        d.arg("type", self_text);
+                        let (of, ost, oz) = span_of(ds, md, lx, set, t, o);
+                        d.role("other", of, ost, oz);
+                        d.end(f, s, z);
+                        break;
+                    }
+                }
+            }
+            append_list(trait_all_head.as_mut_slice(), trait_all_tail.as_mut_slice(), next_all.as_mut_slice(), tid as usize, i);
+            if is_wild {
+                append_list(trait_wild_head.as_mut_slice(), trait_wild_tail.as_mut_slice(), next_bkt.as_mut_slice(), tid as usize, i);
+            } else {
+                hb.append(tid, hk, i, next_bkt.as_mut_slice());
+            }
         }
-        seen.push(i);
     }
 }
 
 // E0414 case `drop` for Drop impl i of an ADT instance: each param of the impl without `view`
 // that occurs in a type argument the ADT's own param with `view` takes, in param order.
-fn drop_views(d: &mut diag.Diags, tab: &types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, i: u32, self_text: &[u8], f: u32, s: u32, z: u32) {
+fn drop_views(d: &mut diag.Diags, tab: &types.Table, sg: &sigs.Sigs, ds: &decls.Decls, md: &modules.Modules, nm: &intern.Interned, lx: &lex.Lexer, set: &source.SourceSet, t: &lex.Tokens, tree: &ast.Ast, cache: &mut OccurCache, i: u32, self_text: &[u8], f: u32, s: u32, z: u32) {
     let st = sg.cx.ty.as_slice()[i as usize];
     let def = tab.a_of(st);
     let alo = sg.cx.gens.lo.as_slice()[def as usize] as usize;
@@ -907,17 +1179,24 @@ fn drop_views(d: &mut diag.Diags, tab: &types.Table, sg: &sigs.Sigs, ds: &decls.
     while k + 2 < xs.len() {
         let ai = k / 3;
         if xs[k] == types.GA_TYPE && ai < ahi - alo && sg.cx.gens.is_view.as_slice()[alo + ai] {
+            let stamp = cache.next(tab.len());
             stack.push(xs[k + 1]);
             while stack.len() > 0 {
                 let y = stack.as_slice()[stack.len() - 1];
                 stack.truncate(stack.len() - 1);
+                if (y as usize) >= tab.len() || cache.seen.as_slice()[y as usize] == stamp { continue; }
+                cache.seen.as_mut_slice()[y as usize] = stamp;
                 if tab.tag_of(y) == types.TK_PARAM {
                     let p = tab.a_of(y) as usize;
                     if p < ihi - ilo && !sg.cx.gens.is_view.as_slice()[ilo + p] { named.as_mut_slice()[p] = true; }
                     continue;
                 }
+                if !tab.holds_param(y) { continue; }
                 tab.kids(y, &mut kids);
-                stack.extend_from_slice(kids.as_slice());
+                for j in 0..kids.len() {
+                    let c = kids.as_slice()[j];
+                    if (c as usize) < tab.len() && cache.seen.as_slice()[c as usize] != stamp { stack.push(c); }
+                }
             }
         }
         k = k + 3;

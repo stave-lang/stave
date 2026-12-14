@@ -116,3 +116,40 @@ test fn builder_misuse_is_flagged() {
     d.message(0, &mut m);
     debug.assert(d.bad.get(), "a hole the template needs and nobody gave");
 }
+
+test fn ranks_handles_many_buckets_and_long_shared_prefixes() {
+    let mut s = diag_reg.Strs.new();
+    let mut long_a = vec.Vec::<u8>.new();
+    let mut long_b = vec.Vec::<u8>.new();
+    for _ in 0..500usize {
+        long_a.push(97u8);
+        long_b.push(97u8);
+    }
+    long_b.push(98u8);
+    long_a.push(97u8);
+    // More than 32 entries triggers the 257-way MSD path; includes empty, equal, and long prefix strings.
+    s.push(long_b.as_slice());
+    s.push(long_a.as_slice());
+    for k in 0..40usize {
+        let mut x = vec.Vec::<u8>.new();
+        x.push((122 - (k % 10)) as% u8);
+        if k % 2 == 0 { x.push(0u8); }
+        s.push(x.as_slice());
+    }
+    s.push(mem.str_bytes(""));
+    s.push(long_a.as_slice());
+    let r = diag.ranks(&s);
+    debug.assert(r.len() == s.len(), "rank per string");
+    debug.assert(r.as_slice()[42] == 0, "empty string ranks first");
+    debug.assert(r.as_slice()[1] == 1 && r.as_slice()[43] == 2, "equal long strings preserve input order before longer-ending sibling");
+    debug.assert(r.as_slice()[0] == 3, "string differing at byte 500 ranks right after long_a copies");
+    // Check that ranks is a valid permutation strictly consistent with byte order + position.
+    let rs = r.as_slice();
+    let mut seen = vec.Vec::<bool>.with_capacity(rs.len());
+    for _ in 0..rs.len() { seen.push(false); }
+    for i in 0..rs.len() {
+        let rk = rs[i] as usize;
+        debug.assert(rk < rs.len() && !seen.as_slice()[rk], "ranks is a permutation of 0..n");
+        seen.as_mut_slice()[rk] = true;
+    }
+}

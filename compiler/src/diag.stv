@@ -78,24 +78,146 @@ fn refine(p: vec.Vec<u32>, keys: &[u32]) -> vec.Vec<u32> {
 }
 
 // The rank of each string in byte order, a shorter prefix first; equal strings rank by position.
-// A stable radix pass per byte position, last position first (a byte is its value + 1, past the
-// end is 0).
+// MSD radix sort: only buckets of size > 1 are split, and only bytes within shared prefixes are
+// inspected.
 pub fn ranks(strs: &diag_reg.Strs) -> vec.Vec<u32> {
     let n = strs.len();
-    let mut longest: usize = 0;
-    for i in 0..n {
-        if strs.get(i).len() > longest { longest = strs.get(i).len(); }
-    }
     let mut p = col.iota(n);
-    let mut pos = longest;
-    while pos > 0 {
-        pos = pos - 1;
-        let mut key = vec.Vec::<u32>.with_capacity(n);
-        for i in 0..n {
-            let m = strs.get(i);
-            key.push(if pos < m.len() then ((m[pos] as u32) + 1) else 0);
+    if n < 2 { return perm.invert(p.as_slice()); }
+    let mut tmp = vec.Vec::<u32>.new();
+    let mut keys = vec.Vec::<u16>.new();
+    let mut st_lo = vec.Vec::<usize>.new();
+    let mut st_hi = vec.Vec::<usize>.new();
+    let mut st_pos = vec.Vec::<usize>.new();
+    let mut cnt = col.filled(257, 0u32);
+    let mut off = col.filled(257, 0u32);
+    let mut sub_lo = vec.Vec::<usize>.new();
+    let mut sub_hi = vec.Vec::<usize>.new();
+    st_lo.push(0);
+    st_hi.push(n);
+    st_pos.push(0);
+    {
+        let ps = p.as_mut_slice();
+        let cs = cnt.as_mut_slice();
+        let os = off.as_mut_slice();
+        while st_lo.len() > 0 {
+            let top = st_lo.len() - 1;
+            let mut lo = st_lo.as_slice()[top];
+            let mut hi = st_hi.as_slice()[top];
+            let mut pos = st_pos.as_slice()[top];
+            st_lo.truncate(top);
+            st_hi.truncate(top);
+            st_pos.truncate(top);
+            loop {
+                let m = hi - lo;
+                if m <= 1 { break; }
+                sub_lo.clear();
+                sub_hi.clear();
+                if m <= 32 {
+                    // Small bucket: stable insertion sort on the single byte key at `pos`,
+                    // avoiding 257-bucket histogram clears.
+                    keys.clear();
+                    for k in 0..m {
+                        let s = strs.get(ps[lo + k] as usize);
+                        keys.push(if pos < s.len() then ((s[pos] as u16) + 1) else 0);
+                    }
+                    let ks = keys.as_mut_slice();
+                    for i in 1..m {
+                        let kv = ks[i];
+                        let pv = ps[lo + i];
+                        let mut j = i;
+                        while j > 0 && ks[j - 1] > kv {
+                            ks[j] = ks[j - 1];
+                            ps[lo + j] = ps[lo + j - 1];
+                            j = j - 1;
+                        }
+                        ks[j] = kv;
+                        ps[lo + j] = pv;
+                    }
+                    let mut i: usize = 0;
+                    while i < m {
+                        let kv = ks[i];
+                        let mut e = i + 1;
+                        while e < m && ks[e] == kv {
+                            e = e + 1;
+                        }
+                        if kv > 0 && e - i > 1 {
+                            sub_lo.push(lo + i);
+                            sub_hi.push(lo + e);
+                        }
+                        i = e;
+                    }
+                } else {
+                    // Large bucket: 257-way counting pass (0 = past end, 1..256 = byte + 1).
+                    cs.fill(0);
+                    keys.clear();
+                    let mut first_k: u16 = 0xffff;
+                    let mut all_same = true;
+                    for i in lo..hi {
+                        let s = strs.get(ps[i] as usize);
+                        let kv = if pos < s.len() then ((s[pos] as u16) + 1) else 0;
+                        keys.push(kv);
+                        if i == lo {
+                            first_k = kv;
+                        } else if kv != first_k {
+                            all_same = false;
+                        }
+                        cs[kv as usize] = cs[kv as usize] + 1;
+                    }
+                    if all_same {
+                        if first_k == 0 { break; }
+                        pos = pos + 1;
+                        continue;
+                    }
+                    while tmp.len() < m {
+                        tmp.push(0u32);
+                    }
+                    let mut acc: u32 = 0;
+                    for b in 0..257usize {
+                        os[b] = acc;
+                        let c = cs[b];
+                        if b > 0 && c > 1 {
+                            sub_lo.push(lo + acc as usize);
+                            sub_hi.push(lo + (acc + c) as usize);
+                        }
+                        acc = acc + c;
+                    }
+                    let ks = keys.as_slice();
+                    let ts = tmp.as_mut_slice();
+                    for k in 0..m {
+                        let b = ks[k] as usize;
+                        let dst = os[b] as usize;
+                        os[b] = os[b] + 1;
+                        ts[dst] = ps[lo + k];
+                    }
+                    for k in 0..m {
+                        ps[lo + k] = ts[k];
+                    }
+                }
+                if sub_lo.len() == 0 { break; }
+                // Tail-recurse on the largest sub-bucket so stack height stays O(log n).
+                let mut best: usize = 0;
+                let mut best_sz = sub_hi.as_slice()[0] - sub_lo.as_slice()[0];
+                for s in 1..sub_lo.len() {
+                    let sz = sub_hi.as_slice()[s] - sub_lo.as_slice()[s];
+                    if sz > best_sz {
+                        best = s;
+                        best_sz = sz;
+                    }
+                }
+                let next_pos = pos + 1;
+                for s in 0..sub_lo.len() {
+                    if s != best {
+                        st_lo.push(sub_lo.as_slice()[s]);
+                        st_hi.push(sub_hi.as_slice()[s]);
+                        st_pos.push(next_pos);
+                    }
+                }
+                lo = sub_lo.as_slice()[best];
+                hi = sub_hi.as_slice()[best];
+                pos = next_pos;
+            }
         }
-        p = refine(p, key.as_slice());
     }
     return perm.invert(p.as_slice());
 }
