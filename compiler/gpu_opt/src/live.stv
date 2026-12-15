@@ -1,10 +1,10 @@
 // Parallel SSA path-exploration liveness over `ir.model.Module`.
 //
 // Each upward-exposed value use walks CFG predecessors backward to the value's defining block
-// using an atomic open-addressed visited set, emitting `(block_id, val_id)` `live_in` and
-// `live_out` entries without dense per-function bitmatrices. Outputs are sorted and deduplicated
-// deterministically via `prims.sort` and `prims.rle`.
-import ir.canon;
+// via level-synchronous frontier expansion over an atomic open-addressed visited set, emitting
+// `(block_id, val_id)` `live_in` and `live_out` entries via two-pass count + `prims.scan.offsets`
+// flat scatter buffers without per-worker dynamic `Vec` allocations. Outputs are sorted and
+// deduplicated deterministically via `prims.sort` and `prims.rle`.
 import ir.model;
 import prims.col;
 import prims.perm;
@@ -14,11 +14,15 @@ import prims.search;
 import prims.sort;
 import prims.xxhash;
 import std.atomic;
+import std.debug;
+import std.mem;
 import std.thread;
 import std.vec;
 
 const LIVE_HASH_EMPTY: u64 = 0xffff_ffff_ffff_ffff;
 const LIVE_DEFAULT_CHUNK: usize = 64;
+const LIVE_PAR_THRESHOLD: usize = 2048;
+const LIVE_TABLE_STEP: usize = 256;
 const CLAIM_NEW: u8 = 0;
 const CLAIM_SEEN: u8 = 1;
 const CLAIM_FULL: u8 = 2;
@@ -137,75 +141,83 @@ pub fn dedup_pairs_csr(n: usize, pairs: &[u64]) -> (vec.Vec<u32>, vec.Vec<u32>, 
     }
     let uniq = dedup_u64(pairs);
     let m = uniq.len();
-    let mut hi_out = vec.Vec::<u32>.with_capacity(m);
-    let mut lo_out = vec.Vec::<u32>.with_capacity(m);
+    let mut hi_out = col.filled(m, 0u32);
+    let mut lo_out = col.filled(m, 0u32);
     let vs = uniq.as_slice();
-    for k in 0..m {
-        let p = vs[k];
-        hi_out.push((p >> 32) as% u32);
-        lo_out.push((p & 0xffff_ffff) as% u32);
+    if m < LIVE_PAR_THRESHOLD {
+        let hs = hi_out.as_mut_slice();
+        let ls = lo_out.as_mut_slice();
+        for k in 0..m {
+            let p = vs[k];
+            hs[k] = (p >> 32) as% u32;
+            ls[k] = (p & 0xffff_ffff) as% u32;
+        }
+    } else {
+        let hi_base = mem.slice_ptr_mut(hi_out.as_mut_slice()) as usize;
+        let lo_base = mem.slice_ptr_mut(lo_out.as_mut_slice()) as usize;
+        let chunks = (m + LIVE_TABLE_STEP - 1) / LIVE_TABLE_STEP;
+        thread.par_for(0, chunks, fn(c: usize) {
+            let lo = c * LIVE_TABLE_STEP;
+            let hi = if m - lo < LIVE_TABLE_STEP then m else lo + LIVE_TABLE_STEP;
+            for k in lo..hi {
+                let p = vs[k];
+                let hp = (hi_base + k * 4) as *mut u32;
+                let lp = (lo_base + k * 4) as *mut u32;
+                unsafe("chunk range lo..hi exclusively owns slots lo..hi inside hi_out and lo_out") {
+                    *hp = (p >> 32) as% u32;
+                    *lp = (p & 0xffff_ffff) as% u32;
+                }
+            }
+        });
     }
     let hi_runs = rle.encode(hi_out.as_slice());
     let mut counts = col.filled(n, 0u32);
-    let cs = counts.as_mut_slice();
+    let nr = hi_runs.len();
     let rvals = hi_runs.value.as_slice();
-    for r in 0..hi_runs.len() {
-        cs[rvals[r] as usize] = col.ids(hi_runs.run_len(r));
+    let rstarts = hi_runs.start.as_slice();
+    if nr < LIVE_PAR_THRESHOLD {
+        let cs = counts.as_mut_slice();
+        for r in 0..nr {
+            cs[rvals[r] as usize] = col.ids((rstarts[r + 1] - rstarts[r]) as usize);
+        }
+    } else {
+        // Validate bounds before parallel raw scatter.
+        for r in 0..nr {
+            debug.assert((rvals[r] as usize) < n, "dedup_pairs_csr: row index out of bounds");
+            let _ = col.ids((rstarts[r + 1] - rstarts[r]) as usize);
+        }
+        let c_base = mem.slice_ptr_mut(counts.as_mut_slice()) as usize;
+        let chunks = (nr + LIVE_TABLE_STEP - 1) / LIVE_TABLE_STEP;
+        thread.par_for(0, chunks, fn(c: usize) {
+            let lo = c * LIVE_TABLE_STEP;
+            let hi = if nr - lo < LIVE_TABLE_STEP then nr else lo + LIVE_TABLE_STEP;
+            for r in lo..hi {
+                let row = rvals[r] as usize;
+                let len = (rstarts[r + 1] - rstarts[r]);
+                let p = (c_base + row * 4) as *mut u32;
+                unsafe("hi_runs values are strictly increasing unique indices < n") {
+                    *p = len;
+                }
+            }
+        });
     }
     let off = scan.offsets(counts.as_slice());
     return (off, hi_out, lo_out);
 }
 
-struct PairChunk {
-    pub lo: usize,
-    pub hi: usize,
-    pub pairs: vec.Vec<u64>,
+fn chunk_step(chunk_size: usize) -> usize {
+    return if chunk_size == 0 then 1usize else chunk_size;
 }
 
-struct WalkChunk {
-    pub lo: usize,
-    pub hi: usize,
-    pub live_in: vec.Vec<u64>,
-    pub live_out: vec.Vec<u64>,
-    pub overflow: vec.Vec<u64>,
+fn table_step(chunk_size: usize) -> usize {
+    let s = chunk_step(chunk_size);
+    return if s < LIVE_TABLE_STEP then LIVE_TABLE_STEP else s;
 }
 
-fn build_pair_chunks(n: usize, chunk_size: usize) -> vec.Vec<PairChunk> {
-    let ranges = make_chunks(n, chunk_size);
-    let mut out = vec.Vec::<PairChunk>.with_capacity(ranges.len());
-    for i in 0..ranges.len() {
-        let r = ranges.as_slice()[i];
-        out.push(PairChunk.{ lo: r.lo, hi: r.hi, pairs: vec.Vec::<u64>.new() });
-    }
-    return out;
-}
-
-fn build_walk_chunks(n: usize, chunk_size: usize) -> vec.Vec<WalkChunk> {
-    let ranges = make_chunks(n, chunk_size);
-    let mut out = vec.Vec::<WalkChunk>.with_capacity(ranges.len());
-    for i in 0..ranges.len() {
-        let r = ranges.as_slice()[i];
-        out.push(WalkChunk.{
-            lo: r.lo,
-            hi: r.hi,
-            live_in: vec.Vec::<u64>.new(),
-            live_out: vec.Vec::<u64>.new(),
-            overflow: vec.Vec::<u64>.new(),
-        });
-    }
-    return out;
-}
-
-fn flatten_pair_chunks(chunks: &[PairChunk]) -> vec.Vec<u64> {
-    let mut total: usize = 0;
-    for i in 0..chunks.len() {
-        total = total + chunks[i].pairs.len();
-    }
-    let mut out = vec.Vec::<u64>.with_capacity(total);
-    for i in 0..chunks.len() {
-        out.extend_from_slice(chunks[i].pairs.as_slice());
-    }
-    return out;
+fn chunk_bounds(total: usize, step: usize, c: usize) -> (usize, usize) {
+    let lo = c * step;
+    let hi = if total - lo < step then total else lo + step;
+    return (lo, hi);
 }
 
 fn next_pow2(n: usize) -> usize {
@@ -216,10 +228,23 @@ fn next_pow2(n: usize) -> usize {
     return cap;
 }
 
-fn alloc_empty_table(cap: usize) -> vec.Vec<atomic.U64> {
+fn alloc_empty_table(cap: usize, step: usize) -> vec.Vec<atomic.U64> {
     let mut slots = vec.Vec::<atomic.U64>.with_capacity(cap);
-    for _ in 0..cap {
-        slots.push(atomic.U64.new(LIVE_HASH_EMPTY));
+    if cap == 0 { return slots; }
+    let base = slots.spare_ptr() as usize;
+    let sz = mem.type_size::<atomic.U64>();
+    let chunks = (cap + step - 1) / step;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let (lo, hi) = chunk_bounds(cap, step, c);
+        for i in lo..hi {
+            let p = (base + i * sz) as *mut atomic.U64;
+            unsafe("slots lo..hi are disjoint inside allocated capacity cap") {
+                p.write(atomic.U64.new(LIVE_HASH_EMPTY));
+            }
+        }
+    });
+    unsafe("all cap slots were initialized within allocated capacity") {
+        slots.set_len(cap);
     }
     return slots;
 }
@@ -244,133 +269,548 @@ fn try_claim(slots: &[atomic.U64], mask: usize, max_probes: usize, key: u64) -> 
     return CLAIM_FULL;
 }
 
-fn repopulate_visited(keys: &[u64], slots: &[atomic.U64], mask: usize) {
+fn has_key(slots: &[atomic.U64], mask: usize, max_probes: usize, key: u64) -> bool {
+    let mut at = (hash_u64(key, 0) as usize) & mask;
+    let mut probes: usize = 0;
+    while probes < max_probes {
+        let cur = slots[at].load();
+        if cur == key { return true; }
+        if cur == LIVE_HASH_EMPTY { return false; }
+        at = (at + 1) & mask;
+        probes = probes + 1;
+    }
+    return false;
+}
+
+fn repopulate_visited(keys: &[u64], slots: &[atomic.U64], mask: usize, step: usize) {
+    let n = keys.len();
+    if n == 0 { return; }
     let limit = slots.len();
-    thread.par_for(0, keys.len(), fn(i: usize) {
-        let _ = try_claim(slots, mask, limit, keys[i]);
+    let chunks = (n + step - 1) / step;
+    thread.par_for(0, chunks, fn(c: usize) {
+        let (lo, hi) = chunk_bounds(n, step, c);
+        for i in lo..hi {
+            let _ = try_claim(slots, mask, limit, keys[i]);
+        }
     });
 }
 
-fn collect_pred_chunks(m: &model.Module, blk_func: &[u32], blk_reach: &[bool], chunks: &mut [PairChunk]) {
-    thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut PairChunk) {
-        for gb in ch.lo..ch.hi {
-            if !blk_reach[gb] { continue; }
-            let f = blk_func[gb];
-            if f == model.NONE { continue; }
-            let blo = m.fn_blk_lo.as_slice()[f as usize];
-            let nb = m.fn_blk_n.as_slice()[f as usize];
-            let tl = m.blk_tgt_lo.as_slice()[gb] as usize;
-            let tn = m.blk_tgt_n.as_slice()[gb] as usize;
-            for t in tl..tl + tn {
-                let ltgt = m.tgt_blk.as_slice()[t];
-                if ltgt < nb {
-                    let gtgt = blo + ltgt;
-                    if blk_reach[gtgt as usize] {
-                        ch.pairs.push(search.pair(gtgt, gb as% u32));
+fn scan_slots_chunk(slots: &[atomic.U64], lo: usize, hi: usize, write: bool, out_base: usize, pos_in: usize) -> usize {
+    let mut pos = pos_in;
+    for i in lo..hi {
+        let k = slots[i].load();
+        if k != LIVE_HASH_EMPTY {
+            if write {
+                let p = (out_base + pos * 8) as *mut u64;
+                unsafe("chunk exclusively owns output range off[c]..off[c+1]") {
+                    *p = k;
+                }
+            }
+            pos = pos + 1;
+        }
+    }
+    return pos;
+}
+
+fn extract_slots(slots: &[atomic.U64], step: usize) -> vec.Vec<u64> {
+    let cap = slots.len();
+    if cap == 0 { return vec.Vec::<u64>.new(); }
+    let num_chunks = (cap + step - 1) / step;
+    let mut counts = col.filled(num_chunks, 0u64);
+    thread.par_for_mut(counts.as_mut_slice(), fn(c: usize, out: &mut u64) {
+        let (lo, hi) = chunk_bounds(cap, step, c);
+        *out = scan_slots_chunk(slots, lo, hi, false, 0, 0) as u64;
+    });
+    let off = scan.offsets(counts.as_slice());
+    let total = off.as_slice()[num_chunks] as usize;
+    if total == 0 { return vec.Vec::<u64>.new(); }
+    let mut out = col.filled(total, 0u64);
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let off_s = off.as_slice();
+    thread.par_for(0, num_chunks, fn(c: usize) {
+        let (lo, hi) = chunk_bounds(cap, step, c);
+        let _ = scan_slots_chunk(slots, lo, hi, true, out_base, off_s[c] as usize);
+    });
+    return out;
+}
+
+fn intervals_disjoint(lo_arr: &[u32], n_arr: &[u32], has_body: &[u8], limit: usize) -> bool {
+    let nf = lo_arr.len();
+    let mut mono = true;
+    let mut end: usize = 0;
+    for f in 0..nf {
+        if has_body[f] & model.F_BODY == 0 { continue; }
+        let lo = lo_arr[f] as usize;
+        let len = n_arr[f] as usize;
+        if lo > limit || len > limit - lo { return false; }
+        if len == 0 { continue; }
+        if lo < end {
+            mono = false;
+            break;
+        }
+        end = lo + len;
+    }
+    if mono { return true; }
+    let order = sort.sort_perm(lo_arr);
+    let ord = order.as_slice();
+    let mut prev_end: usize = 0;
+    for k in 0..nf {
+        let f = ord[k] as usize;
+        if has_body[f] & model.F_BODY == 0 { continue; }
+        let lo = lo_arr[f] as usize;
+        let len = n_arr[f] as usize;
+        if lo > limit || len > limit - lo { return false; }
+        if len == 0 { continue; }
+        if lo < prev_end { return false; }
+        prev_end = lo + len;
+    }
+    return true;
+}
+
+fn populate_fn_range(
+    m: &model.Module,
+    f: usize,
+    bf_base: usize,
+    br_base: usize,
+    vf_base: usize,
+    vd_base: usize,
+    rs_base: usize,
+    bool_sz: usize,
+) {
+    if !m.has_body(f) { return; }
+    let blo = m.fn_blk_lo.as_slice()[f] as usize;
+    let nb = m.fn_blk_n.as_slice()[f] as usize;
+    let vlo = m.fn_val_lo.as_slice()[f] as usize;
+    let nv = m.fn_val_n.as_slice()[f] as usize;
+    let fu = f as% u32;
+
+    for lb in 0..nb {
+        let gb = blo + lb;
+        let bfp = (bf_base + gb * 4) as *mut u32;
+        unsafe("fn block ranges [blo, blo+nb) are pairwise disjoint across functions") {
+            *bfp = fu;
+        }
+    }
+    for lv in 0..nv {
+        let gv = vlo + lv;
+        let vfp = (vf_base + gv * 4) as *mut u32;
+        unsafe("fn value ranges [vlo, vlo+nv) are pairwise disjoint across functions") {
+            *vfp = fu;
+        }
+    }
+    if nb == 0 { return; }
+
+    let tgt_lo_s = m.blk_tgt_lo.as_slice();
+    let tgt_n_s = m.blk_tgt_n.as_slice();
+    let tgt_blk_s = m.tgt_blk.as_slice();
+    unsafe("fn block ranges [blo, blo+nb) are pairwise disjoint in blk_reach and reach_stack") {
+        let br0 = (br_base + blo * bool_sz) as *mut bool;
+        *br0 = true;
+        let rs0 = (rs_base + blo * 4) as *mut u32;
+        *rs0 = 0;
+    }
+    let mut sp: usize = 1;
+    while sp > 0 {
+        sp = sp - 1;
+        let x = unsafe("sp < nb and blo..blo+nb is exclusively owned by fn f") *((rs_base + (blo + sp) * 4) as *const u32) as usize;
+        let tl = tgt_lo_s[blo + x] as usize;
+        let tn = tgt_n_s[blo + x] as usize;
+        for g in tl..tl + tn {
+            let y = tgt_blk_s[g] as usize;
+            if y < nb {
+                let byp = (br_base + (blo + y) * bool_sz) as *mut bool;
+                let seen = unsafe("blo + y < blo + nb is exclusively owned by fn f") *byp;
+                if !seen {
+                    unsafe("blo + y and blo + sp lie inside [blo, blo+nb) exclusively owned by fn f") {
+                        *byp = true;
+                        let rsp = (rs_base + (blo + sp) * 4) as *mut u32;
+                        *rsp = y as% u32;
+                    }
+                    sp = sp + 1;
+                }
+            }
+        }
+    }
+
+    let blk_val_lo_s = m.blk_val_lo.as_slice();
+    let blk_param_n_s = m.blk_param_n.as_slice();
+    let blk_ins_lo_s = m.blk_ins_lo.as_slice();
+    let blk_ins_n_s = m.blk_ins_n.as_slice();
+    let ins_res_s = m.ins_res.as_slice();
+    for lb in 0..nb {
+        let gb = blo + lb;
+        let reach = unsafe("gb lies in [blo, blo+nb) exclusively owned by fn f") *((br_base + gb * bool_sz) as *const bool);
+        if !reach { continue; }
+        let gbu = gb as% u32;
+        let pv = blk_val_lo_s[gb] as usize;
+        let pn = blk_param_n_s[gb] as usize;
+        for j in 0..pn {
+            if pv + j < nv {
+                let vdp = (vd_base + (vlo + pv + j) * 4) as *mut u32;
+                unsafe("vlo + pv + j lies in [vlo, vlo+nv) exclusively owned by fn f") {
+                    *vdp = gbu;
+                }
+            }
+        }
+        let il = blk_ins_lo_s[gb] as usize;
+        let inum = blk_ins_n_s[gb] as usize;
+        for ins in il..il + inum {
+            let r = ins_res_s[ins];
+            if r != model.NONE && (r as usize) < nv {
+                let vdp = (vd_base + (vlo + (r as usize)) * 4) as *mut u32;
+                unsafe("vlo + r lies in [vlo, vlo+nv) exclusively owned by fn f") {
+                    *vdp = gbu;
+                }
+            }
+        }
+    }
+}
+
+fn populate_fn_metadata_serial(
+    m: &model.Module,
+    num_blks: usize,
+    blk_func: &mut [u32],
+    blk_reach: &mut [bool],
+    val_func: &mut [u32],
+    val_def_blk: &mut [u32],
+) {
+    let mut stack = vec.Vec::<u32>.new();
+    for f in 0..m.fns() {
+        if !m.has_body(f) { continue; }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb = m.fn_blk_n.as_slice()[f] as usize;
+        let vlo = m.fn_val_lo.as_slice()[f] as usize;
+        let nv = m.fn_val_n.as_slice()[f] as usize;
+        let fu = f as% u32;
+        for lb in 0..nb {
+            blk_func[blo + lb] = fu;
+        }
+        for lv in 0..nv {
+            val_func[vlo + lv] = fu;
+        }
+        if nb > 0 {
+            stack.clear();
+            blk_reach[blo] = true;
+            stack.push(0);
+            while stack.len() > 0 {
+                let top = stack.len() - 1;
+                let x = stack.as_slice()[top] as usize;
+                stack.truncate(top);
+                let tl = m.blk_tgt_lo.as_slice()[blo + x] as usize;
+                let tn = m.blk_tgt_n.as_slice()[blo + x] as usize;
+                for g in tl..tl + tn {
+                    let y = m.tgt_blk.as_slice()[g] as usize;
+                    if y < nb && !blk_reach[blo + y] {
+                        blk_reach[blo + y] = true;
+                        stack.push(y as% u32);
                     }
                 }
             }
         }
-    });
-}
-
-fn note_upward_use(m: &model.Module, o: usize, gb: u32, vlo: u32, nv: u32, val_def_blk: &[u32], out: &mut vec.Vec<u64>) {
-    if m.opnd_kind.as_slice()[o] != model.O_VALUE { return; }
-    let lv = m.opnd_id.as_slice()[o];
-    if lv >= nv { return; }
-    let gv = vlo + lv;
-    let db = val_def_blk[gv as usize];
-    if db != model.NONE && db != gb {
-        out.push(search.pair(gv, gb));
+    }
+    for gb in 0..num_blks {
+        if !blk_reach[gb] { continue; }
+        let f = blk_func[gb];
+        if f == model.NONE { continue; }
+        let vlo = m.fn_val_lo.as_slice()[f as usize] as usize;
+        let nv = m.fn_val_n.as_slice()[f as usize] as usize;
+        let pv = m.blk_val_lo.as_slice()[gb] as usize;
+        let pn = m.blk_param_n.as_slice()[gb] as usize;
+        let gbu = gb as% u32;
+        for j in 0..pn {
+            if pv + j < nv { val_def_blk[vlo + pv + j] = gbu; }
+        }
+        let il = m.blk_ins_lo.as_slice()[gb] as usize;
+        let inum = m.blk_ins_n.as_slice()[gb] as usize;
+        for ins in il..il + inum {
+            let r = m.ins_res.as_slice()[ins];
+            if r != model.NONE && (r as usize) < nv {
+                val_def_blk[vlo + (r as usize)] = gbu;
+            }
+        }
     }
 }
 
-fn collect_use_chunks(m: &model.Module, blk_func: &[u32], blk_reach: &[bool], val_def_blk: &[u32], chunks: &mut [PairChunk]) {
-    thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut PairChunk) {
-        for gb in ch.lo..ch.hi {
-            if !blk_reach[gb] { continue; }
-            let f = blk_func[gb];
-            if f == model.NONE { continue; }
-            let vlo = m.fn_val_lo.as_slice()[f as usize];
-            let nv = m.fn_val_n.as_slice()[f as usize];
-            let gbu = gb as% u32;
-            let il = m.blk_ins_lo.as_slice()[gb] as usize;
-            let inum = m.blk_ins_n.as_slice()[gb] as usize;
-            for ins in il..il + inum {
-                let ol = m.ins_opnd_lo.as_slice()[ins] as usize;
-                let on = m.ins_opnd_n.as_slice()[ins] as usize;
-                for o in ol..ol + on {
-                    note_upward_use(m, o, gbu, vlo, nv, val_def_blk, &mut ch.pairs);
-                }
-            }
-            let top = m.blk_topnd.as_slice()[gb];
-            if top != model.NONE {
-                note_upward_use(m, top as usize, gbu, vlo, nv, val_def_blk, &mut ch.pairs);
-            }
-            let tl = m.blk_tgt_lo.as_slice()[gb] as usize;
-            let tn = m.blk_tgt_n.as_slice()[gb] as usize;
-            for t in tl..tl + tn {
-                let ol = m.tgt_opnd_lo.as_slice()[t] as usize;
-                let on = m.tgt_opnd_n.as_slice()[t] as usize;
-                for o in ol..ol + on {
-                    note_upward_use(m, o, gbu, vlo, nv, val_def_blk, &mut ch.pairs);
+fn scan_pred_chunk(
+    m: &model.Module,
+    blk_func: &[u32],
+    blk_reach: &[bool],
+    lo: usize,
+    hi: usize,
+    write: bool,
+    out_base: usize,
+    pos_in: usize,
+) -> usize {
+    let mut pos = pos_in;
+    let fn_blk_lo_s = m.fn_blk_lo.as_slice();
+    let fn_blk_n_s = m.fn_blk_n.as_slice();
+    let blk_tgt_lo_s = m.blk_tgt_lo.as_slice();
+    let blk_tgt_n_s = m.blk_tgt_n.as_slice();
+    let tgt_blk_s = m.tgt_blk.as_slice();
+    for gb in lo..hi {
+        if !blk_reach[gb] { continue; }
+        let f = blk_func[gb];
+        if f == model.NONE { continue; }
+        let blo = fn_blk_lo_s[f as usize];
+        let nb = fn_blk_n_s[f as usize];
+        let tl = blk_tgt_lo_s[gb] as usize;
+        let tn = blk_tgt_n_s[gb] as usize;
+        let gbu = gb as% u32;
+        for t in tl..tl + tn {
+            let ltgt = tgt_blk_s[t];
+            if ltgt < nb {
+                let gtgt = blo + ltgt;
+                if blk_reach[gtgt as usize] {
+                    if write {
+                        let p = (out_base + pos * 8) as *mut u64;
+                        unsafe("chunk exclusively owns output range off[c]..off[c+1]") {
+                            *p = search.pair(gtgt, gbu);
+                        }
+                    }
+                    pos = pos + 1;
                 }
             }
         }
-    });
+    }
+    return pos;
 }
 
-fn walk_frontier_round(
+fn collect_preds(m: &model.Module, blk_func: &[u32], blk_reach: &[bool], num_blks: usize, step: usize) -> vec.Vec<u64> {
+    let num_chunks = (num_blks + step - 1) / step;
+    let mut counts = col.filled(num_chunks, 0u64);
+    thread.par_for_mut(counts.as_mut_slice(), fn(ci: usize, out: &mut u64) {
+        let (lo, hi) = chunk_bounds(num_blks, step, ci);
+        *out = scan_pred_chunk(m, blk_func, blk_reach, lo, hi, false, 0, 0) as u64;
+    });
+    let off = scan.offsets(counts.as_slice());
+    let total = off.as_slice()[num_chunks] as usize;
+    if total == 0 { return vec.Vec::<u64>.new(); }
+    let mut raw = col.filled(total, 0u64);
+    let out_base = mem.slice_ptr_mut(raw.as_mut_slice()) as usize;
+    let off_s = off.as_slice();
+    thread.par_for(0, num_chunks, fn(ci: usize) {
+        let (lo, hi) = chunk_bounds(num_blks, step, ci);
+        let _ = scan_pred_chunk(m, blk_func, blk_reach, lo, hi, true, out_base, off_s[ci] as usize);
+    });
+    return raw;
+}
+
+fn emit_upward_use(
+    m: &model.Module,
+    o: usize,
+    gb: u32,
+    vlo: u32,
+    nv: u32,
+    val_def_blk: &[u32],
+    write: bool,
+    out_base: usize,
+    pos: usize,
+) -> usize {
+    if m.opnd_kind.as_slice()[o] != model.O_VALUE { return pos; }
+    let lv = m.opnd_id.as_slice()[o];
+    if lv >= nv { return pos; }
+    let gv = vlo + lv;
+    let db = val_def_blk[gv as usize];
+    if db != model.NONE && db != gb {
+        if write {
+            let p = (out_base + pos * 8) as *mut u64;
+            unsafe("chunk exclusively owns output range off[c]..off[c+1]") {
+                *p = search.pair(gv, gb);
+            }
+        }
+        return pos + 1;
+    }
+    return pos;
+}
+
+fn scan_use_chunk(
+    m: &model.Module,
+    blk_func: &[u32],
+    blk_reach: &[bool],
+    val_def_blk: &[u32],
+    lo: usize,
+    hi: usize,
+    write: bool,
+    out_base: usize,
+    pos_in: usize,
+) -> usize {
+    let mut pos = pos_in;
+    let fn_val_lo_s = m.fn_val_lo.as_slice();
+    let fn_val_n_s = m.fn_val_n.as_slice();
+    let blk_ins_lo_s = m.blk_ins_lo.as_slice();
+    let blk_ins_n_s = m.blk_ins_n.as_slice();
+    let ins_opnd_lo_s = m.ins_opnd_lo.as_slice();
+    let ins_opnd_n_s = m.ins_opnd_n.as_slice();
+    let blk_topnd_s = m.blk_topnd.as_slice();
+    let blk_tgt_lo_s = m.blk_tgt_lo.as_slice();
+    let blk_tgt_n_s = m.blk_tgt_n.as_slice();
+    let tgt_opnd_lo_s = m.tgt_opnd_lo.as_slice();
+    let tgt_opnd_n_s = m.tgt_opnd_n.as_slice();
+    for gb in lo..hi {
+        if !blk_reach[gb] { continue; }
+        let f = blk_func[gb];
+        if f == model.NONE { continue; }
+        let vlo = fn_val_lo_s[f as usize];
+        let nv = fn_val_n_s[f as usize];
+        let gbu = gb as% u32;
+        let il = blk_ins_lo_s[gb] as usize;
+        let inum = blk_ins_n_s[gb] as usize;
+        for ins in il..il + inum {
+            let ol = ins_opnd_lo_s[ins] as usize;
+            let on = ins_opnd_n_s[ins] as usize;
+            for o in ol..ol + on {
+                pos = emit_upward_use(m, o, gbu, vlo, nv, val_def_blk, write, out_base, pos);
+            }
+        }
+        let top = blk_topnd_s[gb];
+        if top != model.NONE {
+            pos = emit_upward_use(m, top as usize, gbu, vlo, nv, val_def_blk, write, out_base, pos);
+        }
+        let tl = blk_tgt_lo_s[gb] as usize;
+        let tn = blk_tgt_n_s[gb] as usize;
+        for t in tl..tl + tn {
+            let ol = tgt_opnd_lo_s[t] as usize;
+            let on = tgt_opnd_n_s[t] as usize;
+            for o in ol..ol + on {
+                pos = emit_upward_use(m, o, gbu, vlo, nv, val_def_blk, write, out_base, pos);
+            }
+        }
+    }
+    return pos;
+}
+
+fn collect_uses(
+    m: &model.Module,
+    blk_func: &[u32],
+    blk_reach: &[bool],
+    val_def_blk: &[u32],
+    num_blks: usize,
+    step: usize,
+) -> vec.Vec<u64> {
+    let num_chunks = (num_blks + step - 1) / step;
+    let mut counts = col.filled(num_chunks, 0u64);
+    thread.par_for_mut(counts.as_mut_slice(), fn(ci: usize, out: &mut u64) {
+        let (lo, hi) = chunk_bounds(num_blks, step, ci);
+        *out = scan_use_chunk(m, blk_func, blk_reach, val_def_blk, lo, hi, false, 0, 0) as u64;
+    });
+    let off = scan.offsets(counts.as_slice());
+    let total = off.as_slice()[num_chunks] as usize;
+    if total == 0 { return vec.Vec::<u64>.new(); }
+    let mut raw = col.filled(total, 0u64);
+    let out_base = mem.slice_ptr_mut(raw.as_mut_slice()) as usize;
+    let off_s = off.as_slice();
+    thread.par_for(0, num_chunks, fn(ci: usize) {
+        let (lo, hi) = chunk_bounds(num_blks, step, ci);
+        let _ = scan_use_chunk(m, blk_func, blk_reach, val_def_blk, lo, hi, true, out_base, off_s[ci] as usize);
+    });
+    return raw;
+}
+
+fn scan_frontier_chunk(
+    lo: usize,
+    hi: usize,
     frontier: &[u64],
+    claim_res: &[u8],
     pred_off: &[u32],
     pred_blk: &[u32],
     val_def_blk: &[u32],
     slots: &[atomic.U64],
     mask: usize,
     max_probes: usize,
-    chunks: &mut [WalkChunk],
-) {
-    thread.par_for_mut(chunks, fn(_ci: usize, ch: &mut WalkChunk) {
-        let mut stack = vec.Vec::<u32>.new();
-        for idx in ch.lo..ch.hi {
-            let item = frontier[idx];
-            let gv = (item >> 32) as% u32;
-            let ub = (item & 0xffff_ffff) as% u32;
-            let db = val_def_blk[gv as usize];
-            if db == model.NONE || ub == db { continue; }
-            let uk = search.pair(ub, gv);
-            let st = try_claim(slots, mask, max_probes, uk);
-            if st == CLAIM_SEEN { continue; }
-            if st == CLAIM_FULL {
-                ch.overflow.push(item);
-                continue;
-            }
-            ch.live_in.push(uk);
-            stack.clear();
-            stack.push(ub);
-            while stack.len() > 0 {
-                let top = stack.len() - 1;
-                let b = stack.as_slice()[top] as usize;
-                stack.truncate(top);
-                let pa = pred_off[b] as usize;
-                let pb = pred_off[b + 1] as usize;
-                for e in pa..pb {
-                    let p = pred_blk[e];
-                    ch.live_out.push(search.pair(p, gv));
-                    if p != db {
-                        let pk = search.pair(p, gv);
-                        let pst = try_claim(slots, mask, max_probes, pk);
-                        if pst == CLAIM_NEW {
-                            ch.live_in.push(pk);
-                            stack.push(p);
-                        } else if pst == CLAIM_FULL {
-                            ch.overflow.push(search.pair(gv, p));
-                        }
-                    }
+    any_ovf: &atomic.Bool,
+    write: bool,
+    out_base: usize,
+    pos_in: usize,
+) -> usize {
+    let mut pos = pos_in;
+    for idx in lo..hi {
+        let st = claim_res[idx];
+        if st == 0 { continue; }
+        let item = frontier[idx];
+        if st == 2 {
+            if !write { any_ovf.store(true); }
+            if write {
+                let p = (out_base + pos * 8) as *mut u64;
+                unsafe("chunk exclusively owns output range off[c]..off[c+1]") {
+                    *p = item;
                 }
             }
+            pos = pos + 1;
+            continue;
         }
+        let gv = (item >> 32) as% u32;
+        let ub = (item & 0xffff_ffff) as usize;
+        let db = val_def_blk[gv as usize];
+        let pa = pred_off[ub] as usize;
+        let pb = pred_off[ub + 1] as usize;
+        for e in pa..pb {
+            let p = pred_blk[e];
+            if p != db && !has_key(slots, mask, max_probes, search.pair(p, gv)) {
+                if write {
+                    let dst = (out_base + pos * 8) as *mut u64;
+                    unsafe("chunk exclusively owns output range off[c]..off[c+1]") {
+                        *dst = search.pair(gv, p);
+                    }
+                }
+                pos = pos + 1;
+            }
+        }
+    }
+    return pos;
+}
+
+fn scan_out_chunk(
+    all_in: &[u64],
+    pred_off: &[u32],
+    pred_blk: &[u32],
+    lo: usize,
+    hi: usize,
+    write: bool,
+    out_base: usize,
+    pos_in: usize,
+) -> usize {
+    let mut pos = pos_in;
+    for k in lo..hi {
+        let entry = all_in[k];
+        let b = (entry >> 32) as usize;
+        let pa = pred_off[b] as usize;
+        let pb = pred_off[b + 1] as usize;
+        if !write {
+            pos = pos + (pb - pa);
+        } else {
+            let gv = (entry & 0xffff_ffff) as% u32;
+            for e in pa..pb {
+                let dst = (out_base + pos * 8) as *mut u64;
+                unsafe("chunk exclusively owns output range off[c]..off[c+1]") {
+                    *dst = search.pair(pred_blk[e], gv);
+                }
+                pos = pos + 1;
+            }
+        }
+    }
+    return pos;
+}
+
+fn expand_live_out(all_in: &[u64], pred_off: &[u32], pred_blk: &[u32], step: usize) -> vec.Vec<u64> {
+    let n = all_in.len();
+    if n == 0 { return vec.Vec::<u64>.new(); }
+    let num_chunks = (n + step - 1) / step;
+    let mut counts = col.filled(num_chunks, 0u64);
+    thread.par_for_mut(counts.as_mut_slice(), fn(ci: usize, out: &mut u64) {
+        let (lo, hi) = chunk_bounds(n, step, ci);
+        *out = scan_out_chunk(all_in, pred_off, pred_blk, lo, hi, false, 0, 0) as u64;
     });
+    let off = scan.offsets(counts.as_slice());
+    let total = off.as_slice()[num_chunks] as usize;
+    if total == 0 { return vec.Vec::<u64>.new(); }
+    let mut out = col.filled(total, 0u64);
+    let out_base = mem.slice_ptr_mut(out.as_mut_slice()) as usize;
+    let off_s = off.as_slice();
+    thread.par_for(0, num_chunks, fn(ci: usize) {
+        let (lo, hi) = chunk_bounds(n, step, ci);
+        let _ = scan_out_chunk(all_in, pred_off, pred_blk, lo, hi, true, out_base, off_s[ci] as usize);
+    });
+    return out;
 }
 
 pub fn compute_with_chunk(m: &model.Module, chunk_size: usize) -> Liveness {
@@ -401,99 +841,134 @@ pub fn compute_with_chunk(m: &model.Module, chunk_size: usize) -> Liveness {
         };
     }
 
-    for f in 0..m.fns() {
-        if !m.has_body(f) { continue; }
-        let blo = m.fn_blk_lo.as_slice()[f] as usize;
-        let nb = m.fn_blk_n.as_slice()[f] as usize;
-        let vlo = m.fn_val_lo.as_slice()[f] as usize;
-        let nv = m.fn_val_n.as_slice()[f] as usize;
-        let reach = canon.reached(m, blo, nb);
-        let rs = reach.as_slice();
-        let bfs = blk_func.as_mut_slice();
-        let brs = blk_reach.as_mut_slice();
-        for lb in 0..nb {
-            let gb = blo + lb;
-            bfs[gb] = f as% u32;
-            brs[gb] = rs[lb];
-        }
-        let vfs = val_func.as_mut_slice();
-        for lv in 0..nv {
-            vfs[vlo + lv] = f as% u32;
-        }
-    }
-
-    {
-        let dbs = val_def_blk.as_mut_slice();
-        for gb in 0..num_blks {
-            if !blk_reach.as_slice()[gb] { continue; }
-            let f = blk_func.as_slice()[gb];
-            if f == model.NONE { continue; }
-            let vlo = m.fn_val_lo.as_slice()[f as usize] as usize;
-            let nv = m.fn_val_n.as_slice()[f as usize] as usize;
-            let pv = m.blk_val_lo.as_slice()[gb] as usize;
-            let pn = m.blk_param_n.as_slice()[gb] as usize;
-            let gbu = gb as% u32;
-            for j in 0..pn {
-                if pv + j < nv { dbs[vlo + pv + j] = gbu; }
-            }
-            let il = m.blk_ins_lo.as_slice()[gb] as usize;
-            let inum = m.blk_ins_n.as_slice()[gb] as usize;
-            for ins in il..il + inum {
-                let r = m.ins_res.as_slice()[ins];
-                if r != model.NONE && (r as usize) < nv {
-                    dbs[vlo + (r as usize)] = gbu;
+    let step = chunk_step(chunk_size);
+    let tstep = table_step(chunk_size);
+    let num_fns = m.fns();
+    if num_fns > 0 {
+        let has_body = m.fn_flags.as_slice();
+        let blk_disjoint = intervals_disjoint(m.fn_blk_lo.as_slice(), m.fn_blk_n.as_slice(), has_body, num_blks);
+        let val_disjoint = intervals_disjoint(m.fn_val_lo.as_slice(), m.fn_val_n.as_slice(), has_body, num_vals);
+        if blk_disjoint && val_disjoint {
+            let mut reach_stack = col.filled(num_blks, 0u32);
+            let bf_base = mem.slice_ptr_mut(blk_func.as_mut_slice()) as usize;
+            let br_base = mem.slice_ptr_mut(blk_reach.as_mut_slice()) as usize;
+            let vf_base = mem.slice_ptr_mut(val_func.as_mut_slice()) as usize;
+            let vd_base = mem.slice_ptr_mut(val_def_blk.as_mut_slice()) as usize;
+            let rs_base = mem.slice_ptr_mut(reach_stack.as_mut_slice()) as usize;
+            let bool_sz = mem.type_size::<bool>();
+            let f_chunks = (num_fns + step - 1) / step;
+            thread.par_for(0, f_chunks, fn(ci: usize) {
+                let (lo, hi) = chunk_bounds(num_fns, step, ci);
+                for f in lo..hi {
+                    populate_fn_range(m, f, bf_base, br_base, vf_base, vd_base, rs_base, bool_sz);
                 }
-            }
+            });
+        } else {
+            populate_fn_metadata_serial(
+                m,
+                num_blks,
+                blk_func.as_mut_slice(),
+                blk_reach.as_mut_slice(),
+                val_func.as_mut_slice(),
+                val_def_blk.as_mut_slice(),
+            );
         }
     }
 
-    let mut p_chunks = build_pair_chunks(num_blks, chunk_size);
-    collect_pred_chunks(m, blk_func.as_slice(), blk_reach.as_slice(), p_chunks.as_mut_slice());
-    let raw_preds = flatten_pair_chunks(p_chunks.as_slice());
+    let raw_preds = collect_preds(m, blk_func.as_slice(), blk_reach.as_slice(), num_blks, step);
     let (pred_off, _, pred_blk) = dedup_pairs_csr(num_blks, raw_preds.as_slice());
 
-    let mut u_chunks = build_pair_chunks(num_blks, chunk_size);
-    collect_use_chunks(m, blk_func.as_slice(), blk_reach.as_slice(), val_def_blk.as_slice(), u_chunks.as_mut_slice());
-    let raw_uses = flatten_pair_chunks(u_chunks.as_slice());
+    let raw_uses = collect_uses(m, blk_func.as_slice(), blk_reach.as_slice(), val_def_blk.as_slice(), num_blks, step);
     let mut frontier = dedup_u64(raw_uses.as_slice());
 
     let mut all_in = vec.Vec::<u64>.new();
-    let mut all_out = vec.Vec::<u64>.new();
     if frontier.len() > 0 {
         let mut cap = next_pow2(frontier.len() * 4);
-        let mut visited = alloc_empty_table(cap);
+        let mut visited = alloc_empty_table(cap, tstep);
+        let pred_off_s = pred_off.as_slice();
+        let pred_blk_s = pred_blk.as_slice();
+        let val_def_s = val_def_blk.as_slice();
         while frontier.len() > 0 {
+            let n = frontier.len();
             let mask = cap - 1;
             let max_probes = if cap < 256 then cap else 256usize;
-            let mut w_chunks = build_walk_chunks(frontier.len(), chunk_size);
-            walk_frontier_round(
-                frontier.as_slice(),
-                pred_off.as_slice(),
-                pred_blk.as_slice(),
-                val_def_blk.as_slice(),
-                visited.as_slice(),
-                mask,
-                max_probes,
-                w_chunks.as_mut_slice(),
-            );
-            let mut next_frontier = vec.Vec::<u64>.new();
-            for c in 0..w_chunks.len() {
-                let wc = w_chunks.get_ref(c);
-                all_in.extend_from_slice(wc.live_in.as_slice());
-                all_out.extend_from_slice(wc.live_out.as_slice());
-                next_frontier.extend_from_slice(wc.overflow.as_slice());
+            let num_chunks = (n + step - 1) / step;
+            let mut claim_res = col.filled(n, 0u8);
+            {
+                let f_s = frontier.as_slice();
+                let v_s = visited.as_slice();
+                let cr_base = mem.slice_ptr_mut(claim_res.as_mut_slice()) as usize;
+                thread.par_for(0, num_chunks, fn(ci: usize) {
+                    let (lo, hi) = chunk_bounds(n, step, ci);
+                    for i in lo..hi {
+                        let item = f_s[i];
+                        let gv = (item >> 32) as% u32;
+                        let ub = (item & 0xffff_ffff) as% u32;
+                        let db = val_def_s[gv as usize];
+                        if db == model.NONE || ub == db { continue; }
+                        let uk = search.pair(ub, gv);
+                        let st = try_claim(v_s, mask, max_probes, uk);
+                        let tag: u8 = if st == CLAIM_NEW then 1 else if st == CLAIM_FULL then 2 else 0;
+                        if tag != 0 {
+                            let p = (cr_base + i) as *mut u8;
+                            unsafe("chunk range lo..hi exclusively owns claim_res[lo..hi]") {
+                                *p = tag;
+                            }
+                        }
+                    }
+                });
             }
-            if next_frontier.len() == 0 { break; }
+
+            let any_ovf = atomic.Bool.new(false);
+            let mut nf_counts = col.filled(num_chunks, 0u64);
+            {
+                let f_s = frontier.as_slice();
+                let cr_s = claim_res.as_slice();
+                let v_s = visited.as_slice();
+                thread.par_for_mut(nf_counts.as_mut_slice(), fn(ci: usize, out: &mut u64) {
+                    let (lo, hi) = chunk_bounds(n, step, ci);
+                    *out = scan_frontier_chunk(
+                        lo, hi, f_s, cr_s, pred_off_s, pred_blk_s, val_def_s,
+                        v_s, mask, max_probes, &any_ovf, false, 0, 0,
+                    ) as u64;
+                });
+            }
+            let nf_off = scan.offsets(nf_counts.as_slice());
+            let total_nf = nf_off.as_slice()[num_chunks] as usize;
+            if total_nf == 0 {
+                frontier = vec.Vec::<u64>.new();
+                break;
+            }
+            let mut next_frontier = col.filled(total_nf, 0u64);
+            {
+                let f_s = frontier.as_slice();
+                let cr_s = claim_res.as_slice();
+                let v_s = visited.as_slice();
+                let nf_base = mem.slice_ptr_mut(next_frontier.as_mut_slice()) as usize;
+                let nf_off_s = nf_off.as_slice();
+                thread.par_for(0, num_chunks, fn(ci: usize) {
+                    let (lo, hi) = chunk_bounds(n, step, ci);
+                    let _ = scan_frontier_chunk(
+                        lo, hi, f_s, cr_s, pred_off_s, pred_blk_s, val_def_s,
+                        v_s, mask, max_probes, &any_ovf, true, nf_base, nf_off_s[ci] as usize,
+                    );
+                });
+            }
             frontier = dedup_u64(next_frontier.as_slice());
-            let mut want = cap * 2;
-            let min_need = (all_in.len() + frontier.len()) * 4;
-            if want < min_need { want = min_need; }
-            cap = next_pow2(want);
-            visited = alloc_empty_table(cap);
-            repopulate_visited(all_in.as_slice(), visited.as_slice(), cap - 1);
+            if any_ovf.load() {
+                let cur_in = extract_slots(visited.as_slice(), tstep);
+                let mut want = cap * 2;
+                let min_need = (cur_in.len() + frontier.len()) * 4;
+                if want < min_need { want = min_need; }
+                cap = next_pow2(want);
+                visited = alloc_empty_table(cap, tstep);
+                repopulate_visited(cur_in.as_slice(), visited.as_slice(), cap - 1, tstep);
+            }
         }
+        all_in = extract_slots(visited.as_slice(), tstep);
     }
 
+    let all_out = expand_live_out(all_in.as_slice(), pred_off.as_slice(), pred_blk.as_slice(), step);
     let (live_in_off, live_in_blk, live_in_val) = dedup_pairs_csr(num_blks, all_in.as_slice());
     let (live_out_off, live_out_blk, live_out_val) = dedup_pairs_csr(num_blks, all_out.as_slice());
 
