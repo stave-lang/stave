@@ -111,7 +111,7 @@ fn fmt_hundredths_ms(ns: u64) -> string.String {
 fn fmt_heap_max(bytes: u64) -> string.String {
     let gib = 1024u64 * 1024 * 1024;
     if bytes >= gib {
-        let tenths = (bytes / gib) * 10 + ((bytes % gib) * 10) / gib;
+        let tenths = (bytes / gib) * 10 + ((bytes % gib) * 10 + gib / 2) / gib;
         let whole = tenths / 10;
         let frac = tenths % 10;
         return f"{whole}.{frac} GiB";

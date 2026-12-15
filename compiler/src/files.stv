@@ -69,6 +69,8 @@ pub struct FileList {
     pub pkg_root: vec.Vec<bool>,
     pub pkg_lib: vec.Vec<bool>,
     pub pkg_dir_raw: ragged.Ragged<u8>,
+    // ordered package index of the host GPU shim when it is the root package, else NONE
+    pub shim_intrinsic_pkg: u32,
     // package p binds `dep_name[k]` to package `dep_pkg[k]` for k in dep_off[p]..dep_off[p + 1]
     pub dep_off: vec.Vec<u32>,
     pub dep_name: vec.Vec<string.String>,
@@ -101,6 +103,7 @@ impl FileList {
             pkg_root: vec.Vec::<bool>.new(),
             pkg_lib: vec.Vec::<bool>.new(),
             pkg_dir_raw: ragged.Ragged::<u8>.new(),
+            shim_intrinsic_pkg: NONE,
             dep_off: off,
             dep_name: vec.Vec::<string.String>.new(),
             dep_pkg: vec.Vec::<u32>.new(),
@@ -571,8 +574,7 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
         let std_parent = paths.parent(std_dir);
         let shim_key = dir_key(paths.join(std_parent.as_str(), "runtime-gpu/shim").as_str(), cwd.as_str());
         root_is_shim = text.eq(root_key.as_bytes(), shim_key.as_bytes());
-        let has_src = is_dir(paths.join(root_lossy.as_str(), "src").as_str());
-        queue.push(l.add_package(root, root_key, root_is_shim && !has_src, true, t));
+        queue.push(l.add_package(root, root_key, false, true, t));
     }
     let s = l.add_package(mem.str_bytes(std_dir), dir_key(std_dir, cwd.as_str()), true, false, t);
     *l.name.get_mut(s as usize) = string.String.from_str("std");
@@ -622,9 +624,6 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
             l.bind(p as% u32, d.name.as_str(), id);
         }
     }
-    if root_is_shim {
-        *l.builtin.get_mut(0) = true;
-    }
     // a package that is not built in may not take a built-in package's name either
     for p in 0..l.name.len() {
         let mi = *l.man_of.get_ref(p);
@@ -634,9 +633,13 @@ pub fn discover_bytes(root: &[u8], std_dir: &str, runtime_dir: &str, t: &Target)
         }
     }
     for p in 0..l.name.len() {
-        if !*l.builtin.get_ref(p) || (root_is_shim && p == 0) { l.bind(p as% u32, "std", s); }
+        if !*l.builtin.get_ref(p) { l.bind(p as% u32, "std", s); }
     }
     let mut out = ordered(&l);
+    if root_is_shim {
+        let rp = root_pkg_idx(&out);
+        if rp < out.pkg_name.len() { out.shim_intrinsic_pkg = rp as% u32; }
+    }
     for m in 0..l.m_pkg.len() {
         out.man_pkg.push(dup(l.name.get_ref(*l.m_pkg.get_ref(m) as usize)));
         out.man_abs.push(dup(l.m_abs.get_ref(m)));

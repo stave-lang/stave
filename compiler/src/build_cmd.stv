@@ -1080,8 +1080,12 @@ fn lower_and_emit(
         return;
     }
     if !cli.is_build && !cli.tests { return; }
+    let is_wasm = bytes.is_wasm_target(target_row);
+    let is_gpu = bytes.is_gpu_target(target_row);
     if cli.emit {
-        stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+        if !is_gpu {
+            stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
+        }
         let t = print.print(&module);
         if !ir_build.verify_final(&module, t.as_slice(), false, ir_err) {
             *ir_err_code = fmt_cmd.EXIT_BUG;
@@ -1091,8 +1095,6 @@ fn lower_and_emit(
         *elf_bytes = t;
         return;
     }
-    let is_wasm = bytes.is_wasm_target(target_row);
-    let is_gpu = bytes.is_gpu_target(target_row);
     if !x86 && !is_wasm && !is_gpu {
         let tn = cli.target.as_str();
         let why = f"target `{tn}` is not supported for codegen";

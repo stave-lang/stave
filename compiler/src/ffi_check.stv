@@ -132,7 +132,7 @@ pub fn intrinsic_diags(d: &mut diag.Diags, sg: &sigs.Sigs, ds: &decls.Decls, md:
         let name = nm.tab.text(ds.name.as_slice()[k] as usize);
         let m = ds.module.as_slice()[k];
         let p = if m == NONE then NONE else md.mod_pkg.as_slice()[m as usize];
-        let shipped = p != NONE && (p as usize) < fl.pkg_builtin.len() && fl.pkg_builtin.as_slice()[p as usize];
+        let shipped = p != NONE && (p as usize) < fl.pkg_builtin.len() && (fl.pkg_builtin.as_slice()[p as usize] || p == fl.shim_intrinsic_pkg);
         if !shipped {
             let b = extern_item(sg, tree, (tree.item_node.as_slice()[it as usize] + n) as usize);
             if b == NONE || blocks.get(b as u64) != NONE { continue; }
