@@ -1972,8 +1972,16 @@ test fn gpu_sm86_links_dynamic_elf_with_manifest_config_and_errors_on_missing_sh
     opts.has_run = true;
     opts.run_stack = 16u64 * 1024 * 1024;
     opts.timings = true;
-    opts.alloc_check = true;
     opts.shim_path = Option.Some(text.string_of(shim_file.as_bytes()));
+    let mut ac_opts = ir_build.GpuBuildOpts.default();
+    ac_opts.alloc_check = true;
+    ac_opts.shim_path = Option.Some(text.string_of(shim_file.as_bytes()));
+    let mut ac_err = vec.Vec::<u8>.new();
+    let mut em_ac = ir_build.Emit.new();
+    match ir_build.emit_and_link_with(&ld.m, &empty_gpu, Option.None, Option.None, ac_opts, &mut ac_err, &mut em_ac) {
+        Result.Err(code) => { debug.assert(code == ir_build.EXIT_USAGE && test_kit.has(ac_err.as_slice(), "stave: `codegen` is not implemented yet for this program: --alloc-check: "), "--alloc-check refused on gpu-sm86"); }
+        Result.Ok(_) => { debug.assert(false, "--alloc-check must be refused"); }
+    }
 
     let mut ok_err = vec.Vec::<u8>.new();
     let mut em_ok = ir_build.Emit.new();
@@ -1985,7 +1993,7 @@ test fn gpu_sm86_links_dynamic_elf_with_manifest_config_and_errors_on_missing_sh
     debug.assert(ok_err.len() == 0 && out_elf.len() > shim_elf.len(), "gpu-sm86 dynamic ELF emitted");
     let (sec_lo, sec_hi) = shim_embed.find_section_range(out_elf.as_slice(), gpu_program_image.SECTION_NAME).unwrap();
     let dec = gpu_program_image.GpuProgramImage.decode(&out_elf.as_slice()[sec_lo..sec_hi]).unwrap();
-    debug.assert(dec.config.timings && dec.config.alloc_check && dec.config.poll_busy, "gpu config flags round-trip");
+    debug.assert(dec.config.timings && !dec.config.alloc_check && dec.config.poll_busy, "gpu config flags round-trip");
     debug.assert(dec.config.block_r == 512 && dec.config.maxnreg == 64 && dec.config.hw_stack_bytes == 4096 && dec.config.kernel_shared_bytes == 0, "gpu launch params round-trip");
     debug.assert(dec.config.frame_stack_limit == 16u64 * 1024 * 1024, "gpu frame_stack_limit round-trips");
     match dec.config.heap_max {

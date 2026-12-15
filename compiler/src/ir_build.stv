@@ -639,7 +639,15 @@ fn populate_site_table(img: &mut gpu_program_image.GpuProgramImage, rm: &model.M
     }
 }
 
+// The executable of `rm`: its `.stave.gpu` image embedded into `gpu_opts.shim_path`, or the bare
+// image when `gpu_opts.image_only`.
 fn emit_and_link_gpu_target(rm: &model.Module, gpu_opts: &GpuBuildOpts, t_start: u64, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
+    // The device allocator has neither red zones nor a leak report, so a checked build would
+    // print nothing and claim a clean run.
+    if gpu_opts.alloc_check {
+        fmt_cmd.push_refusal(err, "codegen", mem.str_bytes("--alloc-check: the device allocator checks (red zones, leak report) are not built yet"));
+        return Result.Err(EXIT_USAGE);
+    }
     let mut ptx_bytes = vec.Vec::<u8>.new();
     match ptx_module.emit(rm, &mut ptx_bytes) {
         Result.Ok(()) => {}
