@@ -1,0 +1,9 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Unwrap at core_result_unwrap_err_panic.stv:7:"
+//~ STDERR-CONTAINS "in main.main (thread 0)\n"
+// `Result.Ok.unwrap_err` panics `Unwrap` at the caller.
+fn main() -> i32 {
+    let r: Result<u32, u32> = Result.Ok(42u32);
+    let _ = r.unwrap_err();
+    return 0;
+}

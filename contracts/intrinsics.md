@@ -288,7 +288,7 @@ truth):
   the frame's own probe), so it is in the stack or in the guard, never past it.
 
 **Alternate stack.** The panic report entries (`runtime.panic.trap`, `trap_msg`, `trap_err`,
-`abort`, `requires_failed`, `ensures_failed`; `stave_ir::known::reports_on_alt_stack`) run on
+`trap_err_msg`, `abort`, `requires_failed`, `ensures_failed`; `stave_ir::known::reports_on_alt_stack`) run on
 the calling thread's report stack, one of its two alternate stacks (`runtime.panic.alt_len`:
 `[guard page][report: REPORT_STACK][guard page][signal: ALTSTACK]`, the signal one given to
 `sigaltstack`): their entry, before anything else, reads the thread's block (`alt_top` at +160,
@@ -316,7 +316,7 @@ list):
   &mut usize)` (the `scope { spawn { } }` lowering, checked-ir.md "Closures"),
   `runtime.thread.start(f: fn()) -> usize` (every fn value it can be given gets a stack-table
   row; it calls `f` itself where no thread can be created),
-  `runtime.panic.trap`, `runtime.panic.trap_msg`, `runtime.panic.on_signal`,
+  `runtime.panic.trap`, `runtime.panic.trap_msg`, `runtime.panic.trap_err`, `runtime.panic.trap_err_msg`, `runtime.panic.on_signal`,
   `runtime.panic.set_user_site`, the error-trace hooks `runtime.errtrace.push(site: u32)` (the
   error path of `?` on a `Result`, before its scope drops and `ensures` checks; site: the `?`
   token) and `runtime.errtrace.restart(site: u32)` (each evaluated `Result.Err(..)` constructor;

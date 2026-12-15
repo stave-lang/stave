@@ -4473,7 +4473,7 @@ fn eval_loop(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, 
             }
             if fail_st == CV_OK {
                 let ev_lo = ev.lo;
-                if !settle(cx, tree, t, set, cut, &mut ev, ev_lo, g, 0) { fail_st = ev.out; }
+                if !settle(cx, tree, t, set, cut, ds, &mut ev, ev_lo, g, 0) { fail_st = ev.out; }
             }
             if fail_st != CV_OK {
                 if ev.ce_row != NONE {
@@ -5283,7 +5283,7 @@ fn decide(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned, set
                 let mark = facc;
                 let elem = (mark >> 32) as% u32;
                 let clo = c - tree.size.as_slice()[c] as usize;
-                if !settle(cx, tree, t, set, cut, ev, clo, c, (mark & 0xffff_ffff) as usize) { return NO_TY; }
+                if !settle(cx, tree, t, set, cut, ds, ev, clo, c, (mark & 0xffff_ffff) as usize) { return NO_TY; }
                 let mut len: u64 = 0;
                 if !cx.typing_only {
                     let mut cached = false;
@@ -5494,7 +5494,7 @@ fn literal(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, 
 
 // ---------- Settle Pass ----------
 
-fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, ev: &mut Ev, first: usize, last: usize, g0: usize) -> bool {
+fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev, first: usize, last: usize, g0: usize) -> bool {
     for k in g0..ev.gpar.len() {
         let r = ev.find(k as% u32);
         if ev.gfix.as_slice()[r as usize] == NONE {
@@ -5552,13 +5552,16 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
             let ot = ev.resolve(a0);
             ev.aux.as_mut_slice()[x] = ot;
             bt = ot as% u32;
-            if ot & LIT != 0 || !scalar_ty(&cx.tab, bt) { bad = tree.tok.as_slice()[ev.base + tree.kids.row(row)[1] as usize]; }
+            let op = tk(t, tree.tok.as_slice()[ev.base + tree.kids.row(row)[1] as usize]);
+            let eq_only = op == terminals.T_EQ_EQ || op == terminals.T_BANG_EQ;
+            let enum_eq = eq_only && cx.tab.tag_of(bt) == types.TK_ADT && decls.is_fieldless_enum(ds, cx.tab.a_of(bt));
+            if ot & LIT != 0 || (!scalar_ty(&cx.tab, bt) && !enum_eq) { bad = tree.tok.as_slice()[ev.base + tree.kids.row(row)[1] as usize]; }
         }
         if bad != NONE {
             // stage0's E0206 at the operator (a user type's operator is a call, E0904; the error
             // type's was reported where it was made)
             if cx.dfr.code == 0 && !is_err(&cx.tab, bt) {
-                let adt = cx.tab.tag_of(bt) == types.TK_ADT;
+                let adt = k != K_CMP && cx.tab.tag_of(bt) == types.TK_ADT;
                 let (lo, hi) = if adt then (tree.tok.as_slice()[row], tree.tok_end.as_slice()[row] - 1) else (bad, bad);
                 cx.dfr = Defer.{ code: if adt then EV_FORM else EV_NO_OP, it: ev.it, lo: lo, hi: hi, ty: if adt then NONE else bt, x: if adt then W_CALL else NONE, y: 0 };
             }
@@ -5785,17 +5788,26 @@ fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, cu
                 let b = base + ks[2] as usize - ev.lo;
                 let op = tk(t, tree.tok.as_slice()[base + ks[1] as usize]);
                 let ot = ev.aux.as_slice()[x] as% u32;
-                let (an, am) = cx.consts.scalar_of(ev.vid.as_slice()[a]);
-                let (bn, bm) = cx.consts.scalar_of(ev.vid.as_slice()[b]);
                 let mut v = false;
-                if cx.tab.tag_of(ot) == types.TK_FLOAT {
-                    let ff = cx.tab.a_of(ot);
-                    let p = float_of(ff, am);
-                    let q = float_of(ff, bm);
-                    v = if op == terminals.T_EQ_EQ then p == q else if op == terminals.T_BANG_EQ then p != q else if op == terminals.T_LT then p < q else if op == terminals.T_LT_EQ then p <= q else if op == terminals.T_GT then p > q else p >= q;
+                if cx.tab.tag_of(ot) == types.TK_ADT {
+                    let va = ev.vid.as_slice()[a];
+                    let vb = ev.vid.as_slice()[b];
+                    if cx.consts.kind_of(va) != VK_VARIANT || cx.consts.kind_of(vb) != VK_VARIANT { return CV_FAIL; }
+                    let (ia, _) = cx.consts.variant_parts(va);
+                    let (ib, _) = cx.consts.variant_parts(vb);
+                    v = if op == terminals.T_EQ_EQ then ia == ib else ia != ib;
                 } else {
-                    let c = cmp_vals(an, am, bn, bm);
-                    v = if op == terminals.T_EQ_EQ then c == 0 else if op == terminals.T_BANG_EQ then c != 0 else if op == terminals.T_LT then c < 0 else if op == terminals.T_LT_EQ then c <= 0 else if op == terminals.T_GT then c > 0 else c >= 0;
+                    let (an, am) = cx.consts.scalar_of(ev.vid.as_slice()[a]);
+                    let (bn, bm) = cx.consts.scalar_of(ev.vid.as_slice()[b]);
+                    if cx.tab.tag_of(ot) == types.TK_FLOAT {
+                        let ff = cx.tab.a_of(ot);
+                        let p = float_of(ff, am);
+                        let q = float_of(ff, bm);
+                        v = if op == terminals.T_EQ_EQ then p == q else if op == terminals.T_BANG_EQ then p != q else if op == terminals.T_LT then p < q else if op == terminals.T_LT_EQ then p <= q else if op == terminals.T_GT then p > q else p >= q;
+                    } else {
+                        let c = cmp_vals(an, am, bn, bm);
+                        v = if op == terminals.T_EQ_EQ then c == 0 else if op == terminals.T_BANG_EQ then c != 0 else if op == terminals.T_LT then c < 0 else if op == terminals.T_LT_EQ then c <= 0 else if op == terminals.T_GT then c > 0 else c >= 0;
+                    }
                 }
                 ev.vid.as_mut_slice()[x] = cx.consts.push_bool(v);
             } else if k == K_PRIMARY || ((is_chain(k) || k == K_CAST || k == K_AND || k == K_OR || k == K_CMP || k == K_RANGE) && ks.len() == 1) {

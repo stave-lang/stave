@@ -1,0 +1,94 @@
+//~ STDOUT core_expect_unwrap.stdout
+// Positive behavior of `Option.expect`, `Result.expect`, `Result.unwrap_err`, and
+// `Result.expect_err` across Copy, Drop, view, and f-string message values.
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+
+struct Tracked {
+    pub id: u32,
+    pub drops: *mut u32,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        unsafe("drops points to a live stack counter in main") {
+            *self.drops = *self.drops + 1;
+        }
+    }
+}
+
+fn pick_opt(flag: bool, x: &u32) -> Option<&u32> from x {
+    return if flag then Option.Some(x) else Option.None;
+}
+
+fn pick_res(flag: bool, ok: &u32, err: &str) -> Result<&u32, &str> from ok + err {
+    return if flag then Result.Ok(ok) else Result.Err(err);
+}
+
+fn main() -> i32 {
+    let tag: u32 = 7;
+
+    let o_copy: Option<i32> = Option.Some(42);
+    debug.assert(o_copy.expect("copy some") == 42, "Option.expect Copy");
+
+    let o_str: Option<string.String> = Option.Some(string.String.from_str("hello"));
+    let s1 = o_str.expect(f"missing string {tag}");
+    debug.assert(mem.str_bytes(s1.as_str()).eq(mem.str_bytes("hello")), "Option.expect String");
+
+    let x: u32 = 99;
+    let o_ref = pick_opt(true, &x);
+    debug.assert(*o_ref.expect("ref some") == 99, "Option.expect view");
+
+    let r_copy: Result<u32, u32> = Result.Ok(15);
+    debug.assert(r_copy.expect("ok copy") == 15, "Result.expect Copy");
+
+    let r_str: Result<string.String, string.String> = Result.Ok(string.String.from_str("ok-val"));
+    let s2 = r_str.expect(f"expected ok {tag}");
+    debug.assert(mem.str_bytes(s2.as_str()).eq(mem.str_bytes("ok-val")), "Result.expect String");
+
+    let err_copy: Result<u32, u32> = Result.Err(88);
+    debug.assert(err_copy.unwrap_err() == 88, "Result.unwrap_err Copy");
+
+    let err_str: Result<string.String, string.String> = Result.Err(string.String.from_str("err-val"));
+    let s3 = err_str.unwrap_err();
+    debug.assert(mem.str_bytes(s3.as_str()).eq(mem.str_bytes("err-val")), "Result.unwrap_err String");
+
+    let err_exp: Result<u32, string.String> = Result.Err(string.String.from_str("bad"));
+    let s4 = err_exp.expect_err(f"expected err {tag}");
+    debug.assert(mem.str_bytes(s4.as_str()).eq(mem.str_bytes("bad")), "Result.expect_err String");
+
+    let r_view_ok = pick_res(true, &x, "nope");
+    debug.assert(*r_view_ok.expect("view ok") == 99, "Result.expect view");
+
+    let r_view_err1 = pick_res(false, &x, "err1");
+    debug.assert(mem.str_bytes(r_view_err1.unwrap_err()).eq(mem.str_bytes("err1")), "Result.unwrap_err view");
+
+    let r_view_err2 = pick_res(false, &x, "err2");
+    debug.assert(mem.str_bytes(r_view_err2.expect_err("view err")).eq(mem.str_bytes("err2")), "Result.expect_err view");
+
+    let mut drops: u32 = 0;
+    let dp = &mut drops as *mut u32;
+    {
+        let t1: Option<Tracked> = Option.Some(Tracked.{ id: 1, drops: dp });
+        let v1 = t1.expect("tracked opt");
+        debug.assert(v1.id == 1 && drops == 0, "Option.expect moves Tracked without extra drop");
+
+        let t2: Result<Tracked, Tracked> = Result.Ok(Tracked.{ id: 2, drops: dp });
+        let v2 = t2.expect("tracked ok");
+        debug.assert(v2.id == 2 && drops == 0, "Result.expect moves Tracked without extra drop");
+
+        let t3: Result<Tracked, Tracked> = Result.Err(Tracked.{ id: 3, drops: dp });
+        let v3 = t3.unwrap_err();
+        debug.assert(v3.id == 3 && drops == 0, "Result.unwrap_err moves Tracked without extra drop");
+
+        let t4: Result<Tracked, Tracked> = Result.Err(Tracked.{ id: 4, drops: dp });
+        let v4 = t4.expect_err("tracked err");
+        debug.assert(v4.id == 4 && drops == 0, "Result.expect_err moves Tracked without extra drop");
+    }
+    debug.assert(drops == 4, "all four moved Tracked values dropped once");
+
+    io.print("core_expect_unwrap ok\n");
+    return 0;
+}

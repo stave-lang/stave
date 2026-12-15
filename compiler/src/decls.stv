@@ -251,6 +251,22 @@ impl Decls {
     }
 }
 
+// Whether decl d is an enum whose variants all have no fields.
+pub fn is_fieldless_enum(ds: &Decls, d: u32) -> bool {
+    if d == NONE || (d as usize) >= ds.decls() || ds.kind.as_slice()[d as usize] != DK_ENUM {
+        return false;
+    }
+    let mut j = search.lower_bound(ds.mem_key.as_slice(), search.pair(d, 0));
+    while j < ds.mem_key.len() && (ds.mem_key.as_slice()[j] >> 32) == (d as u64) {
+        let v = ds.mem_decl.as_slice()[j] as usize;
+        if ds.kind.as_slice()[v] == DK_VARIANT && ds.flags.as_slice()[v] & (F_TUPLE | F_RECORD) != 0 {
+            return false;
+        }
+        j = j + 1;
+    }
+    return true;
+}
+
 // The position of key in the sorted keys, or keys.len().
 fn find(keys: &[u64], key: u64) -> usize {
     let k = search.lower_bound(keys, key);

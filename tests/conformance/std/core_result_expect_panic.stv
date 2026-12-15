@@ -1,0 +1,16 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Unwrap at core_result_expect_panic.stv:14:21 in main.main (thread 0)\nfailed to load\n  from core_result_expect_panic.stv:5:19 in main.fail\n  via core_result_expect_panic.stv:9:19 in main.outer\n"
+// `Result.Err.expect` panics `Unwrap` at the caller with `msg` followed by the error trace.
+fn fail() -> Result<u32, u32> {
+    return Result.Err(7u32);
+}
+
+fn outer() -> Result<u32, u32> {
+    let v = fail()?;
+    return Result.Ok(v);
+}
+
+fn main() -> i32 {
+    let _ = outer().expect("failed to load");
+    return 0;
+}

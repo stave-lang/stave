@@ -2,9 +2,10 @@
 //
 // Report: one line on fd 2, then exit_group(101):
 //     panic: <Kind> at <file>:<line>:<col> in <fn> (thread <n>)
-// `trap_msg` adds one more line holding the message (std.debug.assert); a failed contract
-// clause adds its source text the same way. `trap_err` (std's `Result.unwrap` of an `Err`) adds
-// the thread's error trace (runtime.errtrace), oldest first:
+// `trap_msg` adds one more line holding the message (std.debug.assert, Option.expect,
+// Result.expect_err); a failed contract clause adds its source text the same way. `trap_err`
+// (std's `Result.unwrap` of an `Err`) adds the thread's error trace (runtime.errtrace), oldest
+// first; `trap_err_msg` (`Result.expect`) prints the message line, then the error trace:
 //       from <file>:<line>:<col> in <fn>            the `Result.Err(..)` that restarted it, if any
 //       (<k> earlier via sites not kept)            when more than state.NRING were pushed
 //       via <file>:<line>:<col> in <fn>             one per kept `?`
@@ -20,7 +21,7 @@
 //   user code stores before every call that can reach one; a false `ensures` clause calls
 //   `ensures_failed(site, clause)`, located at the return;
 // - the compiler's C-ABI stub `__stave_signal(sig, info, uctx)` calls `on_signal`;
-// - `trap`, `trap_msg`, `trap_err`, `requires_failed`, `ensures_failed` and `abort` run on the
+// - `trap`, `trap_msg`, `trap_err`, `trap_err_msg`, `requires_failed`, `ensures_failed` and `abort` run on the
 //   thread's alternate signal stack: the compiler's entry of each moves there first unless it is
 //   there already (the block's `alt_top`/`alt_size`, contracts/intrinsics.md "Alternate stack"),
 //   so a report needs no stack where it was raised, and one raised during a report or in the
@@ -291,6 +292,19 @@ pub fn trap_err(kind: u32, site: u32) -> never {
     begin();
     let mut l = Line.new();
     head(&mut l, kind, site);
+    put_trace(&mut l);
+    l.flush();
+    os.exit_group(EXIT_PANIC);
+}
+
+// As `trap`, then `msg` and a newline on the next stderr line, then the calling thread's error
+// trace (std's `Result.expect`).
+pub fn trap_err_msg(kind: u32, site: u32, msg: &[u8]) -> never {
+    begin();
+    let mut l = Line.new();
+    head(&mut l, kind, site);
+    l.bytes(msg);
+    l.byte(10);
     put_trace(&mut l);
     l.flush();
     os.exit_group(EXIT_PANIC);

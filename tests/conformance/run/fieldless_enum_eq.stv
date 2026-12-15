@@ -1,0 +1,149 @@
+//~ STDOUT fieldless_enum_eq.stdout
+//~ EXIT 0
+import std.atomic;
+import std.debug;
+import std.io;
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+impl Copy for Color {}
+
+enum One {
+    Only,
+}
+
+enum Tag<T> {
+    A,
+    B,
+}
+
+enum NonCopy {
+    A,
+    B,
+}
+
+enum DropEnum {
+    A,
+    B,
+}
+
+static DROPS: atomic.U64 = atomic.U64.new(0);
+
+impl Drop for DropEnum {
+    fn drop(&mut self) {
+        let _ = DROPS.fetch_add(1);
+    }
+}
+
+struct Holder {
+    pub e: DropEnum,
+    pub n: u32,
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {}
+}
+
+type ColorAlias = Color;
+type TagU8 = Tag<u8>;
+
+const C_RED: Color = Color.Red;
+const C_EQ: bool = C_RED == Color.Red;
+const C_NE: bool = Color.Red != Color.Blue;
+const C_ONE: bool = One.Only == One.Only;
+const C_GEN: bool = Tag::<u16>.A == Tag.A && Tag::<u16>.A != Tag.B;
+const C_ALIAS: bool = ColorAlias.Green == Color.Green;
+const C_IF: bool = (if true then Color.Green else Color.Blue) != Color.Red;
+
+fn mk_drop(e: DropEnum) -> DropEnum {
+    return e;
+}
+
+fn maybe_drop(fail: bool) -> Result<DropEnum, u32> {
+    if fail { return Result.Err(1); }
+    return Result.Ok(DropEnum.A);
+}
+
+fn check_try(fail: bool) -> Result<bool, u32> {
+    let ok = mk_drop(DropEnum.A) == maybe_drop(fail)?;
+    return Result.Ok(ok);
+}
+
+fn check_contract(x: Color, y: &NonCopy) -> Color
+    requires(x == Color.Red && *y != NonCopy.B)
+    ensures(result != Color.Blue) {
+    return Color.Green;
+}
+
+fn check_non_copy_result(x: NonCopy) -> NonCopy
+    ensures(result == NonCopy.A) {
+    return x;
+}
+
+fn take_nc(x: NonCopy) -> bool {
+    return x == NonCopy.A;
+}
+
+fn main() -> i32 {
+    debug.assert(C_EQ && C_NE && C_ONE && C_GEN && C_ALIAS && C_IF, "const eval");
+
+    let one_a = One.Only;
+    let one_b = One.Only;
+    debug.assert(one_a == one_b && !(one_a != one_b), "1-variant");
+
+    let g1: Tag<u32> = Tag.A;
+    let g2 = Tag::<u32>.B;
+    debug.assert(g1 == Tag.A && g1 != g2 && g2 == Tag::<u32>.B, "generic");
+
+    let ta: TagU8 = TagU8.A;
+    let ca: ColorAlias = Color.Red;
+    debug.assert(ta == Tag.A && ca == Color.Red && ColorAlias.Blue != ca, "type alias");
+
+    // Non-Copy enum compared multiple times, then moved afterwards.
+    let nc = NonCopy.A;
+    debug.assert(nc == NonCopy.A && nc != NonCopy.B && NonCopy.A == nc, "non-Copy multi compare");
+    debug.assert(take_nc(nc), "still alive after compare");
+
+    // Contracts on Copy, &NonCopy, and NonCopy result.
+    let nc_ref = NonCopy.A;
+    let c_res = check_contract(Color.Red, &nc_ref);
+    debug.assert(c_res == Color.Green, "contract copy/ref");
+    let nc_res = check_non_copy_result(NonCopy.A);
+    debug.assert(nc_res == NonCopy.A, "contract non-Copy result");
+
+    // Drop enum: locals, temporaries, if-expr, struct fields, and `?` in RHS.
+    DROPS.store(0);
+    {
+        let d = DropEnum.A;
+        debug.assert(d == DropEnum.A, "local eq temp");
+        debug.assert(DROPS.load() == 1, "temp rhs dropped once");
+        debug.assert(d != DropEnum.B, "local ne temp");
+        debug.assert(DROPS.load() == 2, "second temp rhs dropped once");
+        debug.assert(d == d, "local eq local");
+        debug.assert(DROPS.load() == 2, "local not dropped yet");
+
+        let b1 = mk_drop(DropEnum.B) == DropEnum.A;
+        debug.assert(!b1 && DROPS.load() == 4, "two temp operands dropped");
+
+        let b2 = (if true then mk_drop(DropEnum.A) else DropEnum.B) == DropEnum.A;
+        debug.assert(b2 && DROPS.load() == 6, "if-expr temp and rhs dropped");
+
+        let h = Holder.{ e: DropEnum.A, n: 7 };
+        let b3 = h.e == DropEnum.A;
+        debug.assert(b3 && DROPS.load() == 7, "field peek without move");
+
+        let r_err = check_try(true);
+        debug.assert(r_err.is_err() && DROPS.load() == 8, "lhs temp dropped on ? early exit");
+
+        let r_ok = check_try(false);
+        debug.assert(r_ok.unwrap() && DROPS.load() == 10, "lhs and rhs temps dropped after ?");
+    }
+    debug.assert(DROPS.load() == 12, "local d and Holder.e dropped at scope end");
+
+    io.print("ok\n");
+    return 0;
+}

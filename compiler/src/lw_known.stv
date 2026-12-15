@@ -66,6 +66,7 @@ pub struct Known {
     pub cpu_trace: u32,
     pub panic_trap: u32,
     pub panic_trap_err: u32,
+    pub panic_trap_err_msg: u32,
     pub panic_user_site: u32,
     pub panic_trap_msg: u32,
     pub panic_abort: u32,
@@ -141,6 +142,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
         cpu_trace: NONE,
         panic_trap: NONE,
         panic_trap_err: NONE,
+        panic_trap_err_msg: NONE,
         panic_user_site: NONE,
         panic_trap_msg: NONE,
         panic_abort: NONE,
@@ -182,6 +184,7 @@ pub fn build(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: &i
     kn.cpu_trace = kn.find("runtime.cpu.trace");
     kn.panic_trap = kn.find("runtime.panic.trap");
     kn.panic_trap_err = kn.find("runtime.panic.trap_err");
+    kn.panic_trap_err_msg = kn.find("runtime.panic.trap_err_msg");
     kn.panic_user_site = lookup_builtin_item(fl, md, ds, nm, "runtime.panic", "user_site");
     kn.panic_trap_msg = kn.find("runtime.panic.trap_msg");
     kn.panic_abort = kn.find("runtime.panic.abort");
