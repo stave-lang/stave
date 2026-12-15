@@ -1,0 +1,56 @@
+stave.ir 4 "gpu-sm86" release opt
+type t0 int s 8
+type t1 int u 8
+type t2 int s 16
+type t3 int u 16
+type t4 int s 32
+type t5 int u 32
+type t6 int s 64
+type t7 int u 64
+type t8 ptr mut t6
+type t9 ptr mut t7
+type t10 ptr mut t4
+site 0 "checked.stv" 10 5 main.checked_ops
+site 1 "checked.stv" 14 5 main.checked_ops
+site 2 "checked.stv" 18 5 main.checked_ops
+fn @0 main.checked_ops(t8, t9, t10, t0, t1, t2, t3, t4, t5, t6, t7) {
+b0(%0: t8, %1: t9, %2: t10, %3: t0, %4: t1, %5: t2, %6: t3, %7: t4, %8: t5, %9: t6, %10: t7):
+  %11 = add t0 %3 1 !0
+  %12 = neg t0 %11 !0
+  %13 = shl t0 %12 %4 !0
+  %14 = shr t0 %13 1 !0
+  %15 = sub t1 %4 1 !0
+  %16 = mul t1 %15 3 !0
+  %17 = shl t1 %16 1 !0
+  %18 = shr t1 %17 1 !0
+  %19 = add t2 %5 -2 !1
+  %20 = mul t2 %19 3 !1
+  %21 = div t2 %20 %5 !1
+  %22 = sub t3 %6 2 !1
+  %23 = mul t3 %22 5 !1
+  %24 = rem t3 %23 %6 !1
+  %25 = div t4 %7 -1 !1
+  %26 = rem t4 %25 %7 !1
+  %27 = neg t4 %26 !1
+  store () %2 %27
+  %28 = add t5 %8 10 !1
+  %29 = sub t5 %28 3 !1
+  %30 = mul t5 %29 %8 !1
+  %31 = cast t6 %14
+  %32 = cast t6 %21
+  %33 = add t6 %9 %31 !2
+  %34 = sub t6 %33 %32 !2
+  %35 = mul t6 %34 3 !2
+  %36 = div t6 %35 %9 !2
+  store () %0 %36
+  %37 = cast t7 %18
+  %38 = cast t7 %24
+  %39 = cast t7 %30
+  %40 = add t7 %10 %37 !2
+  %41 = sub t7 %40 %38 !2
+  %42 = mul t7 %41 %39 !2
+  %43 = shl t7 %42 %4 !2
+  %44 = shr t7 %43 2 !2
+  store () %1 %44
+  ret
+}

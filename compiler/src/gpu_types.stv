@@ -1,0 +1,449 @@
+// Lang-item decl lookup for `std.gpu` built-in types, functions, and methods. Stays inert
+// (`present() == false`) when `std.gpu` is absent from the built-in module set so existing CPU
+// builds do not change.
+import decls;
+import intern;
+import modules;
+import text;
+import ir.types;
+import std.idx;
+import std.mem;
+
+const NONE: u32 = idx.NONE;
+const ERR: u32 = types.ERR;
+
+pub const WIT_NONE: u8 = 0;
+pub const WIT_1D: u8 = 1;
+pub const WIT_2D: u8 = 2;
+
+pub const PK_WITNESS: u8 = 0;
+pub const PK_IN: u8 = 1;
+pub const PK_OUT: u8 = 2;
+pub const PK_ATOMIC_OUT: u8 = 3;
+pub const PK_VALUE: u8 = 4;
+pub const PK_BAD: u8 = 5;
+
+pub const MS_NONE: u8 = 0;
+pub const MS_HOST: u8 = 1;
+pub const MS_IN: u8 = 2;
+pub const MS_OUT: u8 = 3;
+pub const MS_ATOMIC: u8 = 4;
+pub const MS_SHARED: u8 = 5;
+pub const MS_BUF: u8 = 6;
+pub const MS_TILE: u8 = 7;
+
+pub struct GpuTypes {
+    pub gpu_mod: u32,
+    pub thread1: u32,
+    pub thread2: u32,
+    pub in_ty: u32,
+    pub out_ty: u32,
+    pub atomic_out: u32,
+    pub buf: u32,
+    pub launch: u32,
+    pub grid1: u32,
+    pub grid2: u32,
+    pub tile: u32,
+    pub tile2: u32,
+    pub shared: u32,
+    pub warp_mask: u32,
+    pub stream: u32,
+    pub device: u32,
+    pub error_ty: u32,
+    pub witness_trait: u32,
+    pub grid1_cover: u32,
+    pub grid2_cover: u32,
+    pub grid1_blocks: u32,
+    pub grid1_block_size: u32,
+    pub grid2_blocks: u32,
+    pub grid2_block_size: u32,
+    pub launch_wait: u32,
+    pub stream_copy_to_device: u32,
+    pub stream_copy_to_host: u32,
+    pub in_len: u32,
+    pub in_get: u32,
+    pub in_get_unchecked: u32,
+    pub out_at: u32,
+    pub atomic_add: u32,
+    pub atomic_min: u32,
+    pub atomic_max: u32,
+    pub shared_as_ptr: u32,
+    pub shared_read: u32,
+    pub shared_write: u32,
+    pub tile_get: u32,
+    pub tile2_get: u32,
+    pub thread1_global: u32,
+    pub thread1_local: u32,
+    pub thread1_block: u32,
+    pub thread2_global: u32,
+    pub thread2_local: u32,
+    pub thread2_block: u32,
+    pub warp_mask_select: u32,
+    pub tile_load: u32,
+    pub tile_load_2d: u32,
+    pub block_reduce_add: u32,
+    pub block_reduce_min: u32,
+    pub block_reduce_max: u32,
+    pub block_reduce_and: u32,
+    pub block_reduce_or: u32,
+    pub block_scan_add: u32,
+    pub block_scan_exclusive_add: u32,
+    pub warp_reduce_add: u32,
+    pub warp_reduce_min: u32,
+    pub warp_reduce_max: u32,
+    pub warp_shuffle: u32,
+    pub warp_shuffle_up: u32,
+    pub warp_shuffle_down: u32,
+    pub warp_shuffle_xor: u32,
+    pub warp_ballot: u32,
+    pub warp_any: u32,
+    pub warp_all: u32,
+    pub barrier: u32,
+    pub shfl_sync: u32,
+}
+
+impl Copy for GpuTypes {}
+
+fn find_type(m: u32, ds: &decls.Decls, nm: &intern.Interned, name: &str) -> u32 {
+    let d = item_in_mod(m, ds, nm, name);
+    if d == NONE { return NONE; }
+    let k = ds.kind.as_slice()[d as usize];
+    if k != decls.DK_STRUCT && k != decls.DK_ENUM { return NONE; }
+    return d;
+}
+
+fn find_trait(m: u32, ds: &decls.Decls, nm: &intern.Interned, name: &str) -> u32 {
+    let d = item_in_mod(m, ds, nm, name);
+    if d == NONE { return NONE; }
+    if ds.kind.as_slice()[d as usize] != decls.DK_TRAIT { return NONE; }
+    return d;
+}
+
+fn find_fn(m: u32, ds: &decls.Decls, nm: &intern.Interned, name: &str) -> u32 {
+    let d = item_in_mod(m, ds, nm, name);
+    if d == NONE { return NONE; }
+    if ds.kind.as_slice()[d as usize] != decls.DK_FN { return NONE; }
+    return d;
+}
+
+pub fn item_in_mod(m: u32, ds: &decls.Decls, nm: &intern.Interned, name: &str) -> u32 {
+    if m == NONE { return NONE; }
+    let s = modules.lookup(&nm.tab, mem.str_bytes(name));
+    if s == NONE { return NONE; }
+    let d = ds.module_item(m, s);
+    if d == NONE || (d as usize) >= ds.decls() { return NONE; }
+    return d;
+}
+
+pub fn empty() -> GpuTypes {
+    return GpuTypes.{
+        gpu_mod: NONE,
+        thread1: NONE,
+        thread2: NONE,
+        in_ty: NONE,
+        out_ty: NONE,
+        atomic_out: NONE,
+        buf: NONE,
+        launch: NONE,
+        grid1: NONE,
+        grid2: NONE,
+        tile: NONE,
+        tile2: NONE,
+        shared: NONE,
+        warp_mask: NONE,
+        stream: NONE,
+        device: NONE,
+        error_ty: NONE,
+        witness_trait: NONE,
+        grid1_cover: NONE,
+        grid2_cover: NONE,
+        grid1_blocks: NONE,
+        grid1_block_size: NONE,
+        grid2_blocks: NONE,
+        grid2_block_size: NONE,
+        launch_wait: NONE,
+        stream_copy_to_device: NONE,
+        stream_copy_to_host: NONE,
+        in_len: NONE,
+        in_get: NONE,
+        in_get_unchecked: NONE,
+        out_at: NONE,
+        atomic_add: NONE,
+        atomic_min: NONE,
+        atomic_max: NONE,
+        shared_as_ptr: NONE,
+        shared_read: NONE,
+        shared_write: NONE,
+        tile_get: NONE,
+        tile2_get: NONE,
+        thread1_global: NONE,
+        thread1_local: NONE,
+        thread1_block: NONE,
+        thread2_global: NONE,
+        thread2_local: NONE,
+        thread2_block: NONE,
+        warp_mask_select: NONE,
+        tile_load: NONE,
+        tile_load_2d: NONE,
+        block_reduce_add: NONE,
+        block_reduce_min: NONE,
+        block_reduce_max: NONE,
+        block_reduce_and: NONE,
+        block_reduce_or: NONE,
+        block_scan_add: NONE,
+        block_scan_exclusive_add: NONE,
+        warp_reduce_add: NONE,
+        warp_reduce_min: NONE,
+        warp_reduce_max: NONE,
+        warp_shuffle: NONE,
+        warp_shuffle_up: NONE,
+        warp_shuffle_down: NONE,
+        warp_shuffle_xor: NONE,
+        warp_ballot: NONE,
+        warp_any: NONE,
+        warp_all: NONE,
+        barrier: NONE,
+        shfl_sync: NONE,
+    };
+}
+
+fn impl_head(ds: &decls.Decls, tab: &types.Table, decl_ty: &[u32], imp: u32) -> u32 {
+    if imp == NONE || (imp as usize) >= ds.decls() || (imp as usize) >= decl_ty.len() { return NONE; }
+    if ds.kind.as_slice()[imp as usize] != decls.DK_IMPL { return NONE; }
+    let t = decl_ty[imp as usize];
+    if t == NONE || t == ERR || (t as usize) >= tab.len() { return NONE; }
+    if tab.tag_of(t) != types.TK_ADT { return NONE; }
+    return tab.a_of(t);
+}
+
+// Resolves all `std.gpu` lang-item decls inside `gpu_mod` (`NONE` yields an inert table).
+pub fn from_mod(gpu_mod: u32, ds: &decls.Decls, nm: &intern.Interned) -> GpuTypes {
+    let empty_ty = [0u32; 0];
+    let empty_tab = types.Table.new();
+    return from_sigs(gpu_mod, ds, nm, &empty_tab, &empty_ty[0..0]);
+}
+
+// Resolves all `std.gpu` lang-item types, functions, and impl methods using settled signature types.
+pub fn from_sigs(gpu_mod: u32, ds: &decls.Decls, nm: &intern.Interned, tab: &types.Table, decl_ty: &[u32]) -> GpuTypes {
+    if gpu_mod == NONE { return empty(); }
+    let mut g = empty();
+    g.gpu_mod = gpu_mod;
+    g.thread1 = find_type(gpu_mod, ds, nm, "Thread1");
+    g.thread2 = find_type(gpu_mod, ds, nm, "Thread2");
+    g.in_ty = find_type(gpu_mod, ds, nm, "In");
+    g.out_ty = find_type(gpu_mod, ds, nm, "Out");
+    g.atomic_out = find_type(gpu_mod, ds, nm, "AtomicOut");
+    g.buf = find_type(gpu_mod, ds, nm, "Buf");
+    g.launch = find_type(gpu_mod, ds, nm, "Launch");
+    g.grid1 = find_type(gpu_mod, ds, nm, "Grid1");
+    g.grid2 = find_type(gpu_mod, ds, nm, "Grid2");
+    g.tile = find_type(gpu_mod, ds, nm, "Tile");
+    g.tile2 = find_type(gpu_mod, ds, nm, "Tile2");
+    g.shared = find_type(gpu_mod, ds, nm, "Shared");
+    g.warp_mask = find_type(gpu_mod, ds, nm, "WarpMask");
+    g.stream = find_type(gpu_mod, ds, nm, "Stream");
+    g.device = find_type(gpu_mod, ds, nm, "Device");
+    g.error_ty = find_type(gpu_mod, ds, nm, "Error");
+    g.witness_trait = find_trait(gpu_mod, ds, nm, "Witness");
+    g.tile_load = find_fn(gpu_mod, ds, nm, "tile_load");
+    g.tile_load_2d = find_fn(gpu_mod, ds, nm, "tile_load_2d");
+    g.block_reduce_add = find_fn(gpu_mod, ds, nm, "block_reduce_add");
+    g.block_reduce_min = find_fn(gpu_mod, ds, nm, "block_reduce_min");
+    g.block_reduce_max = find_fn(gpu_mod, ds, nm, "block_reduce_max");
+    g.block_reduce_and = find_fn(gpu_mod, ds, nm, "block_reduce_and");
+    g.block_reduce_or = find_fn(gpu_mod, ds, nm, "block_reduce_or");
+    g.block_scan_add = find_fn(gpu_mod, ds, nm, "block_scan_add");
+    g.block_scan_exclusive_add = find_fn(gpu_mod, ds, nm, "block_scan_exclusive_add");
+    g.warp_reduce_add = find_fn(gpu_mod, ds, nm, "warp_reduce_add");
+    g.warp_reduce_min = find_fn(gpu_mod, ds, nm, "warp_reduce_min");
+    g.warp_reduce_max = find_fn(gpu_mod, ds, nm, "warp_reduce_max");
+    g.warp_shuffle = find_fn(gpu_mod, ds, nm, "warp_shuffle");
+    g.warp_shuffle_up = find_fn(gpu_mod, ds, nm, "warp_shuffle_up");
+    g.warp_shuffle_down = find_fn(gpu_mod, ds, nm, "warp_shuffle_down");
+    g.warp_shuffle_xor = find_fn(gpu_mod, ds, nm, "warp_shuffle_xor");
+    g.warp_ballot = find_fn(gpu_mod, ds, nm, "warp_ballot");
+    g.warp_any = find_fn(gpu_mod, ds, nm, "warp_any");
+    g.warp_all = find_fn(gpu_mod, ds, nm, "warp_all");
+    g.barrier = find_fn(gpu_mod, ds, nm, "barrier");
+    g.shfl_sync = find_fn(gpu_mod, ds, nm, "shfl_sync");
+    for d in 0..ds.decls() {
+        if ds.module.as_slice()[d] != gpu_mod || ds.kind.as_slice()[d] != decls.DK_METHOD { continue; }
+        let imp = ds.parent.as_slice()[d];
+        let head = impl_head(ds, tab, decl_ty, imp);
+        let sym = ds.name.as_slice()[d];
+        if sym == NONE { continue; }
+        let name = nm.tab.text(sym as usize);
+        let dd = d as% u32;
+        if head == g.grid1 && g.grid1 != NONE {
+            if text.eq_str(name, "cover") { g.grid1_cover = dd; }
+            else if text.eq_str(name, "blocks") { g.grid1_blocks = dd; }
+            else if text.eq_str(name, "block_size") { g.grid1_block_size = dd; }
+        } else if head == g.grid2 && g.grid2 != NONE {
+            if text.eq_str(name, "cover") { g.grid2_cover = dd; }
+            else if text.eq_str(name, "blocks") { g.grid2_blocks = dd; }
+            else if text.eq_str(name, "block_size") { g.grid2_block_size = dd; }
+        } else if head == g.thread1 && g.thread1 != NONE {
+            if text.eq_str(name, "global") { g.thread1_global = dd; }
+            else if text.eq_str(name, "local") { g.thread1_local = dd; }
+            else if text.eq_str(name, "block") { g.thread1_block = dd; }
+        } else if head == g.thread2 && g.thread2 != NONE {
+            if text.eq_str(name, "global") { g.thread2_global = dd; }
+            else if text.eq_str(name, "local") { g.thread2_local = dd; }
+            else if text.eq_str(name, "block") { g.thread2_block = dd; }
+        } else if head == g.in_ty && g.in_ty != NONE {
+            if text.eq_str(name, "len") { g.in_len = dd; }
+            else if text.eq_str(name, "get") { g.in_get = dd; }
+            else if text.eq_str(name, "get_unchecked") { g.in_get_unchecked = dd; }
+        } else if head == g.out_ty && g.out_ty != NONE {
+            if text.eq_str(name, "at") { g.out_at = dd; }
+        } else if head == g.atomic_out && g.atomic_out != NONE {
+            if text.eq_str(name, "atomic_add") { g.atomic_add = dd; }
+            else if text.eq_str(name, "atomic_min") { g.atomic_min = dd; }
+            else if text.eq_str(name, "atomic_max") { g.atomic_max = dd; }
+        } else if head == g.shared && g.shared != NONE {
+            if text.eq_str(name, "as_ptr") { g.shared_as_ptr = dd; }
+            else if text.eq_str(name, "read") { g.shared_read = dd; }
+            else if text.eq_str(name, "write") { g.shared_write = dd; }
+        } else if head == g.tile && g.tile != NONE {
+            if text.eq_str(name, "get") { g.tile_get = dd; }
+        } else if head == g.tile2 && g.tile2 != NONE {
+            if text.eq_str(name, "get") { g.tile2_get = dd; }
+        } else if head == g.launch && g.launch != NONE {
+            if text.eq_str(name, "wait") { g.launch_wait = dd; }
+        } else if head == g.stream && g.stream != NONE {
+            if text.eq_str(name, "copy_to_device") { g.stream_copy_to_device = dd; }
+            else if text.eq_str(name, "copy_to_host") { g.stream_copy_to_host = dd; }
+        } else if head == g.warp_mask && g.warp_mask != NONE {
+            if text.eq_str(name, "select") { g.warp_mask_select = dd; }
+        } else {
+            if text.eq_str(name, "at") && g.out_at == NONE { g.out_at = dd; }
+            else if text.eq_str(name, "wait") && g.launch_wait == NONE { g.launch_wait = dd; }
+        }
+    }
+    return g;
+}
+
+impl GpuTypes {
+    pub fn present(&self) -> bool {
+        return self.gpu_mod != NONE;
+    }
+
+    pub fn is_mod_decl(&self, ds: &decls.Decls, d: u32) -> bool {
+        if self.gpu_mod == NONE || d == NONE || (d as usize) >= ds.decls() { return false; }
+        return ds.module.as_slice()[d as usize] == self.gpu_mod;
+    }
+
+    pub fn witness_kind(&self, tab: &types.Table, ty: u32) -> u8 {
+        if self.gpu_mod == NONE || ty == NONE || ty == ERR || (ty as usize) >= tab.len() { return WIT_NONE; }
+        if tab.tag_of(ty) != types.TK_ADT { return WIT_NONE; }
+        let d = tab.a_of(ty);
+        if self.thread1 != NONE && d == self.thread1 { return WIT_1D; }
+        if self.thread2 != NONE && d == self.thread2 { return WIT_2D; }
+        return WIT_NONE;
+    }
+
+    pub fn is_device_only_adt(&self, adt: u32) -> bool {
+        if self.gpu_mod == NONE || adt == NONE { return false; }
+        return adt == self.thread1 || adt == self.thread2 || adt == self.in_ty || adt == self.out_ty || adt == self.atomic_out || adt == self.tile || adt == self.tile2 || adt == self.shared || adt == self.warp_mask;
+    }
+
+    pub fn is_host_adt(&self, adt: u32) -> bool {
+        if self.gpu_mod == NONE || adt == NONE { return false; }
+        return adt == self.device || adt == self.stream || adt == self.buf || adt == self.launch || adt == self.grid1 || adt == self.grid2;
+    }
+
+    pub fn is_collective_decl(&self, d: u32) -> bool {
+        if self.gpu_mod == NONE || d == NONE { return false; }
+        return d == self.tile_load || d == self.tile_load_2d || d == self.barrier || d == self.shfl_sync || d == self.block_reduce_add || d == self.block_reduce_min || d == self.block_reduce_max || d == self.block_reduce_and || d == self.block_reduce_or || d == self.block_scan_add || d == self.block_scan_exclusive_add || d == self.warp_reduce_add || d == self.warp_reduce_min || d == self.warp_reduce_max || d == self.warp_shuffle || d == self.warp_shuffle_up || d == self.warp_shuffle_down || d == self.warp_shuffle_xor || d == self.warp_ballot || d == self.warp_any || d == self.warp_all;
+    }
+
+    pub fn is_block_collective_decl(&self, d: u32) -> bool {
+        if self.gpu_mod == NONE || d == NONE { return false; }
+        return d == self.tile_load || d == self.tile_load_2d || d == self.barrier || d == self.block_reduce_add || d == self.block_reduce_min || d == self.block_reduce_max || d == self.block_reduce_and || d == self.block_reduce_or || d == self.block_scan_add || d == self.block_scan_exclusive_add;
+    }
+
+    pub fn is_thread_varying_source(&self, d: u32) -> bool {
+        if self.gpu_mod == NONE || d == NONE { return false; }
+        return d == self.thread1_local || d == self.thread1_global || d == self.thread2_local || d == self.thread2_global || d == self.block_scan_add || d == self.block_scan_exclusive_add;
+    }
+
+    // Classifies a non-witness kernel parameter (`j >= 1`): allowed buffer spaces map to `PK_IN` /
+    // `PK_OUT` / `PK_ATOMIC_OUT`; any other `std.gpu` ADT maps to `PK_BAD` (`E1108` `param`); any
+    // other type maps to `PK_VALUE` so `Flat` checks run on it (`E1407`).
+    pub fn param_kind(&self, ds: &decls.Decls, tab: &types.Table, ty: u32) -> u8 {
+        if ty == NONE || ty == ERR || (ty as usize) >= tab.len() { return PK_BAD; }
+        if tab.tag_of(ty) == types.TK_ADT {
+            let d = tab.a_of(ty);
+            if self.in_ty != NONE && d == self.in_ty { return PK_IN; }
+            if self.out_ty != NONE && d == self.out_ty { return PK_OUT; }
+            if self.atomic_out != NONE && d == self.atomic_out { return PK_ATOMIC_OUT; }
+            if self.is_mod_decl(ds, d) { return PK_BAD; }
+        }
+        return PK_VALUE;
+    }
+}
+
+// Peels up to 8 layers of `&` / `&mut` reference wrappers from `ty0`.
+pub fn peel_refs(tab: &types.Table, ty0: u32) -> u32 {
+    let mut ty = ty0;
+    for _ in 0..8usize {
+        if ty == NONE || ty == ERR || (ty as usize) >= tab.len() { return ty; }
+        if tab.tag_of(ty) == types.TK_REF {
+            ty = tab.b_of(ty);
+        } else {
+            return ty;
+        }
+    }
+    return ty;
+}
+
+// Memory-space class of `ty` (host slice/array/ptr vs GPU buffer/shared/tile spaces).
+pub fn classify_space(tab: &types.Table, gt: &GpuTypes, ty: u32) -> u8 {
+    if !gt.present() || ty == NONE || ty == ERR || (ty as usize) >= tab.len() { return MS_NONE; }
+    let mut t = ty;
+    let mut via_ref = false;
+    let mut via_ptr = false;
+    for _ in 0..8usize {
+        if t == NONE || t == ERR || (t as usize) >= tab.len() { return MS_NONE; }
+        let tag = tab.tag_of(t);
+        if tag == types.TK_REF {
+            via_ref = true;
+            t = tab.b_of(t);
+            continue;
+        }
+        if tag == types.TK_PTR {
+            via_ptr = true;
+            t = tab.b_of(t);
+            continue;
+        }
+        break;
+    }
+    if t == NONE || t == ERR || (t as usize) >= tab.len() { return MS_NONE; }
+    let tag = tab.tag_of(t);
+    if tag == types.TK_ADT {
+        let d = tab.a_of(t);
+        if gt.in_ty != NONE && d == gt.in_ty { return MS_IN; }
+        if gt.out_ty != NONE && d == gt.out_ty { return MS_OUT; }
+        if gt.atomic_out != NONE && d == gt.atomic_out { return MS_ATOMIC; }
+        if gt.shared != NONE && d == gt.shared { return MS_SHARED; }
+        if gt.buf != NONE && d == gt.buf { return MS_BUF; }
+        if (gt.tile != NONE && d == gt.tile) || (gt.tile2 != NONE && d == gt.tile2) { return MS_TILE; }
+        if d == gt.thread1 || d == gt.thread2 || d == gt.stream || d == gt.device || d == gt.launch || d == gt.grid1 || d == gt.grid2 || d == gt.error_ty || d == gt.warp_mask {
+            return MS_NONE;
+        }
+        if via_ref || via_ptr { return MS_HOST; }
+        return MS_NONE;
+    }
+    if tag == types.TK_SLICE || tag == types.TK_ARRAY || via_ref || via_ptr { return MS_HOST; }
+    return MS_NONE;
+}
+
+// Whether mismatching `found` against `expected` crosses distinct host/device memory spaces.
+pub fn is_space_mismatch(tab: &types.Table, gt: &GpuTypes, found: u32, expected: u32) -> bool {
+    if !gt.present() || found == NONE || expected == NONE || found == ERR || expected == ERR { return false; }
+    if (found as usize) >= tab.len() || (expected as usize) >= tab.len() { return false; }
+    let mf = classify_space(tab, gt, found);
+    let me = classify_space(tab, gt, expected);
+    if mf == MS_NONE || me == MS_NONE || mf == me { return false; }
+    return mf >= MS_IN || me >= MS_IN;
+}

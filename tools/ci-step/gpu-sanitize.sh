@@ -4,6 +4,7 @@
 # cleanly when no programs exist under those directories yet.
 #   tools/ci-step/run.sh gpu-sanitize
 set -eu
+CALLER="$PWD"
 cd "$(dirname "$0")/../.."
 ROOT="$PWD"
 OUT="$ROOT/target/gpu-sanitize"
@@ -150,21 +151,36 @@ if [ ! -e /dev/nvidia0 ]; then
   exit 1
 fi
 
-PROFILE="${STAVE_GATE_PROFILE:-debug}"
-S0="$ROOT/target/$PROFILE/stave"
-S1="${STAGE1:-$OUT/stage1}"
+S1_BIN="${STAVE_STAGE1_BIN:-${STAGE1:-}}"
 export STAVE_STD_DIR="$ROOT"
 
-if [ -z "${STAGE1:-}" ]; then
-  if [ "$PROFILE" = release ]; then
-    cargo build -q --locked --release -p stave-cli
-  else
-    cargo build -q --locked -p stave-cli
+if [ -n "$S1_BIN" ]; then
+  case "$S1_BIN" in /*) S1="$S1_BIN" ;; *) S1="$CALLER/$S1_BIN" ;; esac
+  if [ ! -x "$S1" ]; then
+    echo "gpu-sanitize: STAVE_STAGE1_BIN is not executable: $S1_BIN" >&2
+    exit 2
   fi
-  timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" > "$OUT/build.log" 2>&1 || {
-    cat "$OUT/build.log" >&2
-    exit 1
-  }
+else
+  S1="$OUT/stave"
+  if [ ! -d "$ROOT/crates/stave-cli" ]; then
+    seed=$(sh "$ROOT/tools/ci-step/seed.sh" fetch) || exit 1
+    PATH="/bin:/usr/bin" STAVE_STD_DIR="$ROOT" timeout 1800 "$seed" build "$ROOT/compiler" -o "$S1" > "$OUT/build.log" 2>&1 || {
+      cat "$OUT/build.log" >&2
+      exit 1
+    }
+  else
+    PROFILE="${STAVE_GATE_PROFILE:-debug}"
+    S0="$ROOT/target/$PROFILE/stave"
+    if [ "$PROFILE" = release ]; then
+      cargo build -q --locked --release -p stave-cli
+    else
+      cargo build -q --locked -p stave-cli
+    fi
+    timeout 1800 "$S0" build "$ROOT/compiler" -o "$S1" > "$OUT/build.log" 2>&1 || {
+      cat "$OUT/build.log" >&2
+      exit 1
+    }
+  fi
 fi
 
 mkdir -p "$OUT/bin" "$OUT/logs"
@@ -187,8 +203,8 @@ while IFS='|' read -r root run_dir target release want_rc; do
   brc=0
   timeout 300 "$S1" build "$@" > "$blog" 2>&1 || brc=$?
   if [ "$brc" != 0 ]; then
-    if [ "$brc" = 2 ] && grep -qE 'is not implemented yet|is not supported by stage1' "$blog"; then
-      echo "gpu-sanitize: skip $label (stage1 unsupported)"
+    if [ "$brc" = 2 ] && grep -qE 'is not implemented yet|is not supported by (stave|stage1)' "$blog"; then
+      echo "gpu-sanitize: skip $label (stave unsupported)"
       continue
     fi
     echo "gpu-sanitize: build failed for $label (exit $brc):" >&2
@@ -201,8 +217,22 @@ while IFS='|' read -r root run_dir target release want_rc; do
   for tool in memcheck racecheck synccheck initcheck; do
     log="$OUT/logs/${idx}.${tool}.log"
     rc=0
-    (cd "$run_dir" && timeout "$SAN_TIMEOUT" compute-sanitizer --tool "$tool" --error-exitcode "$san_err_rc" "$bin" </dev/null > "$log" 2>&1) || rc=$?
-    if [ "$rc" = "$san_err_rc" ] || [ "$rc" = 124 ] || [ "$rc" != "$want_rc" ] || ! grep -q "ERROR SUMMARY: 0 errors" "$log"; then
+    san_api_flag=""
+    if [ "$tool" = memcheck ] && [ "$label" = "run/open_bad_ordinal.stv" ]; then
+      # Expects CUDA_ERROR_INVALID_DEVICE (101) directly from cuDeviceGet(9999).
+      san_api_flag="--report-api-errors=no"
+    fi
+    (cd "$run_dir" && timeout "$SAN_TIMEOUT" compute-sanitizer --tool "$tool" $san_api_flag --error-exitcode "$san_err_rc" "$bin" </dev/null > "$log" 2>&1) || rc=$?
+    san_sum_ok=0
+    case "$tool" in
+      racecheck)
+        if grep -q "RACECHECK SUMMARY: 0 hazards displayed (0 errors, 0 warnings)" "$log"; then san_sum_ok=1; fi
+        ;;
+      *)
+        if grep -q "ERROR SUMMARY: 0 errors" "$log"; then san_sum_ok=1; fi
+        ;;
+    esac
+    if [ "$rc" = "$san_err_rc" ] || [ "$rc" = 124 ] || [ "$rc" != "$want_rc" ] || [ "$san_sum_ok" != 1 ]; then
       echo "gpu-sanitize: FAIL $label ($tool, exit $rc, expected $want_rc):" >&2
       cat "$log" >&2
       fail=1

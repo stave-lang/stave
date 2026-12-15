@@ -1,0 +1,11 @@
+//~ CHECK-ONLY
+// E1108 base: first parameter of kernel must be a thread witness (`gpu.Thread1` or `gpu.Thread2`).
+import std.gpu;
+
+kernel fn scalar_first(x: i32) {} //~ ERROR E1108
+
+kernel fn buf_first(x: gpu.In<f32>) {} //~ ERROR E1108
+
+kernel fn ref_witness(t: &gpu.Thread1) {} //~ ERROR E1108
+
+fn main() {}

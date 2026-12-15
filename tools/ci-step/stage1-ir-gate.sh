@@ -12,7 +12,7 @@
 # (error diagnostics), or 2 (not implemented): any other status is a compiler bug (3, or a crash)
 # and fails the gate, whether the run wrote a text or not.
 #
-# Mutants: STAVE_IR_MUTANTS (default 4000) mutants of the round trip's texts of at most 64 KiB,
+# Mutants: STAVE_IR_MUTANTS (default 4000) mutants of the round trip's texts of at most 128 KiB,
 # written by `stage1/irmut` and, with stage0's verdicts, by the ignored stave-ir test
 # `ir_text_mutants` (the reader fuzz test's mutator): the two sets are equal byte for byte, and
 # `stage1 ir check` on each of irmut's must agree: accepted, refused in lines or structure (an

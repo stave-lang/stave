@@ -1,0 +1,19 @@
+// runtime_aarch64.dl: dynamic-loader stub on AArch64.
+// AArch64 binaries stay static; runtime.gpu_driver checks SUPPORTED before any dl call.
+
+pub const SUPPORTED: bool = false;
+pub const RTLD_LAZY: usize = 1;
+
+pub unsafe("stub on static-only AArch64 targets; never succeeds")
+fn open(_path: usize, _flags: usize) -> usize {
+    return 0;
+}
+
+pub unsafe("stub on static-only AArch64 targets; never finds a symbol")
+fn sym(_handle: usize, _name: usize) -> usize {
+    return 0;
+}
+
+pub fn error() -> usize {
+    return 0;
+}

@@ -1,0 +1,24 @@
+//~ CHECK-ONLY
+// E1102 case `indirect`: calls through fn values in device code.
+import std.gpu;
+
+fn inc(x: i32) -> i32 {
+    return x + 1;
+}
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 {
+    return f(x); //~ ERROR E1102
+}
+
+fn step() {}
+
+kernel fn k_apply(t: gpu.Thread1) {
+    let _ = apply(inc, 4);
+}
+
+kernel fn k_local_fn_val(t: gpu.Thread1) {
+    let f: fn() = step;
+    f(); //~ ERROR E1102
+}
+
+fn main() {}

@@ -126,7 +126,7 @@ impl tc_rows.Typeck {
                 if self.coercible(tab, v, want) {
                     self.fx.set_co(e, tc_facts.coercion(tab, v, want, self.string));
                 } else {
-                    self.mismatch(e, v, want, why);
+                    self.mismatch_tab(tab, e, v, want, why);
                 }
                 continue;
             }
@@ -135,7 +135,7 @@ impl tc_rows.Typeck {
                     self.fx.set_co(e, tc_facts.C_FMT_STR);
                 } else {
                     let v = self.resolve_at(e);
-                    self.mismatch(e, v, want, why);
+                    self.mismatch_tab(tab, e, v, want, why);
                 }
                 continue;
             }
@@ -167,7 +167,7 @@ impl tc_rows.Typeck {
                 }
                 continue;
             }
-            self.mismatch(e, v, want, why);
+            self.mismatch_tab(tab, e, v, want, why);
         }
         self.fc_node.clear();
         self.fc_want.clear();

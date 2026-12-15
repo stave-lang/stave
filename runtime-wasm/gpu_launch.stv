@@ -1,0 +1,146 @@
+// runtime.gpu_launch: WebAssembly no-device stubs matching the runtime.gpu_launch surface.
+
+import runtime.gpu_module;
+
+pub const ERR_REC_SIZE: usize = 16;
+pub const LAUNCH_NONE: u32 = 0xFFFF_FFFF;
+pub const LAUNCH_MAX_SEQ: u32 = 0xFFFF_FFFE;
+pub const FAIL_NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF;
+pub const SITE_NONE: u32 = 0x003F_FFFF;
+
+pub const CK_BOUNDS: u32 = 0;
+pub const CK_OVERFLOW: u32 = 1;
+pub const CK_DIV_ZERO: u32 = 2;
+pub const CK_SHIFT: u32 = 3;
+
+pub const LAUNCH_OK: u8 = 0;
+pub const LAUNCH_DRV: u8 = 1;
+
+pub struct GpuErrorRecord {
+    pub fail: u64,
+    pub launch: u32,
+    pub pad: u32,
+}
+
+pub fn alloc_error_record(cu_ctx: usize, ctx_id: u64, out_dptr: &mut u64, out_code: &mut i32) -> &str {
+    let _ = cu_ctx;
+    let _ = ctx_id;
+    *out_dptr = 0;
+    *out_code = 100;
+    return "cuInit";
+}
+
+pub fn reset_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64, out_code: &mut i32) -> &str {
+    let _ = cu_ctx;
+    let _ = ctx_id;
+    let _ = dptr;
+    *out_code = 100;
+    return "cuInit";
+}
+
+pub fn free_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64) {
+    let _ = cu_ctx;
+    let _ = ctx_id;
+    let _ = dptr;
+}
+
+pub fn read_error_record(cu_ctx: usize, ctx_id: u64, dptr: u64, out: &mut GpuErrorRecord, out_code: &mut i32) -> &str {
+    let _ = cu_ctx;
+    let _ = ctx_id;
+    let _ = dptr;
+    out.fail = FAIL_NONE;
+    out.launch = LAUNCH_NONE;
+    out.pad = LAUNCH_NONE;
+    *out_code = 100;
+    return "cuInit";
+}
+
+pub unsafe("params has n_user_params + 2 slots matching desc's PTX entry")
+fn launch_kernel_log(
+    cu_ctx: usize,
+    ctx_id: u64,
+    hstream: usize,
+    desc: *const gpu_module.KernelDesc,
+    k_idx: usize,
+    err_dptr: u64,
+    seq: u32,
+    gdx: u32,
+    gdy: u32,
+    gdz: u32,
+    bdx: u32,
+    bdy: u32,
+    bdz: u32,
+    params: *mut usize,
+    n_user_params: usize,
+    out_code: &mut i32,
+    out_log: &mut [u8],
+    out_log_len: &mut usize,
+) -> &str {
+    let _ = cu_ctx;
+    let _ = ctx_id;
+    let _ = hstream;
+    let _ = desc;
+    let _ = k_idx;
+    let _ = err_dptr;
+    let _ = seq;
+    let _ = gdx;
+    let _ = gdy;
+    let _ = gdz;
+    let _ = bdx;
+    let _ = bdy;
+    let _ = bdz;
+    let _ = params;
+    let _ = n_user_params;
+    let _ = out_log;
+    *out_code = 100;
+    *out_log_len = 0;
+    return "cuInit";
+}
+
+pub unsafe("params has n_user_params + 2 slots matching desc's PTX entry")
+fn launch_kernel(
+    cu_ctx: usize,
+    ctx_id: u64,
+    hstream: usize,
+    desc: *const gpu_module.KernelDesc,
+    k_idx: usize,
+    err_dptr: u64,
+    seq: u32,
+    gdx: u32,
+    gdy: u32,
+    gdz: u32,
+    bdx: u32,
+    bdy: u32,
+    bdz: u32,
+    params: *mut usize,
+    n_user_params: usize,
+    out_code: &mut i32,
+) -> &str {
+    let _ = cu_ctx;
+    let _ = ctx_id;
+    let _ = hstream;
+    let _ = desc;
+    let _ = k_idx;
+    let _ = err_dptr;
+    let _ = seq;
+    let _ = gdx;
+    let _ = gdy;
+    let _ = gdz;
+    let _ = bdx;
+    let _ = bdy;
+    let _ = bdz;
+    let _ = params;
+    let _ = n_user_params;
+    *out_code = 100;
+    return "cuInit";
+}
+
+pub fn decode_fail(fail: u64, gdx: u32, gdy: u32, bdx: u32, bdy: u32, bdz: u32) -> (u32, u32, [u32; 3], [u32; 3]) {
+    let _ = fail;
+    let _ = gdx;
+    let _ = gdy;
+    let _ = bdx;
+    let _ = bdy;
+    let _ = bdz;
+    return (0, 0, [0, 0, 0], [0, 0, 0]);
+}

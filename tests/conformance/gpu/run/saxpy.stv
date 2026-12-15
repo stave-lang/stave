@@ -1,0 +1,138 @@
+//~ STDOUT saxpy.stdout
+import std.debug;
+import std.gpu;
+import std.io;
+
+fn fail_err(ctx: &str, e: gpu.Error) -> never {
+    let msg = f"{ctx}: {e}";
+    io.eprint(f"{msg}\n");
+    debug.assert(false, msg.as_str());
+    loop {}
+}
+
+kernel fn saxpy(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, a: f32) {
+    let i = t.global();
+    if i < x.len() {
+        match y.at(t) {
+            Option.Some(dst) => { *dst = a * x.get(i) + *dst; }
+            Option.None => {}
+        }
+    }
+}
+
+kernel fn bad_bounds(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>) {
+    let i = t.global();
+    if i == 0 {
+        let v = x.get(x.len());
+        match y.at(t) {
+            Option.Some(dst) => { *dst = v; }
+            Option.None => {}
+        }
+    }
+}
+
+fn check_saxpy(dev: &gpu.Device, s: &gpu.Stream) {
+    let mut hx: [f32; 1024] = [0.0f32; 1024];
+    let mut hy: [f32; 1024] = [0.0f32; 1024];
+    for i in 0usize..1024 {
+        hx[i] = (i as% u16) as f32;
+        hy[i] = 1.0f32;
+    }
+    let dx = match dev.alloc_copy(&hx) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc_copy x", e),
+    };
+    let mut dy = match dev.alloc_copy(&hy) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc_copy y", e),
+    };
+
+    let l = match saxpy.launch(s, gpu.Grid1.cover(1024, 256), &dx, &mut dy, 2.5f32) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch saxpy", e),
+    };
+    match l.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait saxpy", e); }
+    }
+
+    match dy.to_host(&mut hy) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("to_host y", e); }
+    }
+    for i in 0usize..1024 {
+        let want = 2.5f32 * ((i as% u16) as f32) + 1.0f32;
+        debug.assert(hy[i] == want, "saxpy output mismatch");
+    }
+
+    // Empty grid launch must succeed as a no-op.
+    let le = match saxpy.launch(s, gpu.Grid1.cover(0, 256), &dx, &mut dy, 1.0f32) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch empty", e),
+    };
+    match le.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait empty", e); }
+    }
+
+    // Invalid block size triggers LaunchConfig error.
+    match saxpy.launch(s, gpu.Grid1.cover(1024, 0), &dx, &mut dy, 1.0f32) {
+        Result.Ok(v) => { let _ = v.wait(); debug.assert(false, "expected LaunchConfig error"); }
+        Result.Err(e) => {
+            match e {
+                gpu.Error.LaunchConfig.{ kernel_name: _, limit: _, value: _, max: _ } => {}
+                _ => { fail_err("expected LaunchConfig", e); }
+            }
+        }
+    }
+
+    // Kernel bounds error decodes KernelError and resets stream error state for subsequent work.
+    let lb = match bad_bounds.launch(s, gpu.Grid1.cover(32, 32), &dx, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch bad_bounds", e),
+    };
+    match lb.wait() {
+        Result.Ok(_) => { debug.assert(false, "expected KernelError"); }
+        Result.Err(e) => {
+            match e {
+                gpu.Error.KernelError.{ kernel_name: _, span: _, kind: _, block: _, thread: _ } => {}
+                _ => { fail_err("expected KernelError", e); }
+            }
+        }
+    }
+
+    let l2 = match saxpy.launch(s, gpu.Grid1.cover(1024, 256), &dx, &mut dy, 1.0f32) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("relaunch saxpy", e),
+    };
+    match l2.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait relaunch", e); }
+    }
+    match dy.to_host(&mut hy) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("to_host y2", e); }
+    }
+    for i in 0usize..1024 {
+        let want = 3.5f32 * ((i as% u16) as f32) + 1.0f32;
+        debug.assert(hy[i] == want, "saxpy second launch mismatch");
+    }
+}
+
+fn main() -> i32 {
+    match gpu.probe() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("probe", e); }
+    }
+    let dev = match gpu.Device.open(0) {
+        Result.Ok(d) => d,
+        Result.Err(e) => fail_err("Device.open(0)", e),
+    };
+    let s = match dev.stream() {
+        Result.Ok(st) => st,
+        Result.Err(e) => fail_err("dev.stream()", e),
+    };
+    check_saxpy(&dev, &s);
+    io.print("saxpy ok\n");
+    return 0;
+}

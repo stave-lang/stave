@@ -1,0 +1,18 @@
+//~ CHECK-ONLY
+// Reading or writing buffers borrowed by an active gpu.Launch is E0501.
+import std.gpu;
+
+fn host_conflict(s: &gpu.Stream, host_in: &[u32], host_out: &mut [u32], buf: &mut gpu.Buf<u32>) -> Result<(), gpu.Error> {
+    let l1 = s.copy_to_device(host_in, buf)?;
+    let _ = buf.len(); //~ ERROR E0501
+    l1.wait()?;
+
+    let l2 = s.copy_to_host(buf, host_out)?;
+    host_out[0] = 7u32; //~ ERROR E0501
+    l2.wait()?;
+    return Result.Ok(());
+}
+
+fn main() {
+    let _ = host_conflict;
+}

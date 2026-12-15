@@ -1,0 +1,39 @@
+//~ CHECK-ONLY
+// E1101: shortest chain from a kernel, ties broken by smallest caller decl id.
+import std.gpu;
+import std.io;
+
+fn shared_leaf() {
+    io.print("z"); //~ ERROR E1101
+}
+
+fn alpha_first() {
+    shared_leaf();
+}
+
+fn beta_second() {
+    shared_leaf();
+}
+
+kernel fn k_tie(t: gpu.Thread1) {
+    beta_second();
+    alpha_first();
+}
+
+fn hop_leaf() {
+    io.print("short\n"); //~ ERROR E1101
+}
+
+fn mid_hop() {
+    hop_leaf();
+}
+
+kernel fn k_long(t: gpu.Thread1) {
+    mid_hop();
+}
+
+kernel fn k_short(t: gpu.Thread1) {
+    hop_leaf();
+}
+
+fn main() {}

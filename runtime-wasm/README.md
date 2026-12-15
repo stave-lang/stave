@@ -16,6 +16,7 @@ prelude and uses no `Option`, `Result`, or `std` traits.
 | `runtime.thread` | `thread.stv` | `cpu_count() -> 1`; traps on OS thread spawn (`start`, `scope_spawn`) |
 | `runtime.config` | `config.stv` | Stack constants matching `runtime.config` |
 | `runtime.cpu` | `cpu.stv` | Constant feature word from `cpu_baseline()` (`SIMD128` bit 24 when enabled, else `0`) |
+| `runtime.gpu_*` | `gpu_{driver,launch,module,probe}.stv` | No-device stubs matching the CUDA runtime surface for `std.gpu` |
 
 ## Zero-Import Panic Contract
 

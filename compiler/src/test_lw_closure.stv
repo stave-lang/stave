@@ -49,6 +49,10 @@ struct Env {
 }
 
 fn make_env(src: &str, x86: bool, target: u32) -> (Env, lw.Lower) {
+    return make_env_opts(src, x86, target, false);
+}
+
+fn make_env_opts(src: &str, x86: bool, target: u32, with_probe: bool) -> (Env, lw.Lower) {
     let mut k = test_kit.kit();
     let mp = k.package("main", false, true, false);
     let rp = k.package("runtime", true, false, true);
@@ -61,6 +65,9 @@ fn make_env(src: &str, x86: bool, target: u32) -> (Env, lw.Lower) {
     k.file(rp, "errtrace", RT_ERRTRACE);
     k.file(rp, "panic", RT_PANIC);
     k.file(rp, "thread", RT_THREAD);
+    if with_probe {
+        k.file(rp, "gpu_probe", "pub fn available() -> bool { return true; }\n");
+    }
     k.file(sp, "core", STD_CORE);
     k.file(sp, "string", "pub struct String { n: usize }\n");
     let o = k.run();
@@ -115,7 +122,11 @@ fn assemble_ir(lo: &mut lw.Lower, x: &lw.In, m: &mut model.Module) -> (bool, boo
 }
 
 fn lower_ir(src: &str, x86: bool, target: u32, extra_fns: &[&str]) -> (bool, bool, u8, vec.Vec<u8>) {
-    let (mut e, mut lo) = make_env(src, x86, target);
+    return lower_ir_opts(src, x86, target, extra_fns, false);
+}
+
+fn lower_ir_opts(src: &str, x86: bool, target: u32, extra_fns: &[&str], with_probe: bool) -> (bool, bool, u8, vec.Vec<u8>) {
+    let (mut e, mut lo) = make_env_opts(src, x86, target, with_probe);
     let mut m = new_module(target);
     let mut ok = true;
     if extra_fns.len() == 0 {
@@ -557,4 +568,12 @@ test fn dispatch_group_masks_and_single_source_validation() {
     let d_pf = find_fn_decl(&eb, "bad_pfrom");
     let j_pf = lob.inst_job(d_pf, empty.as_slice(), NONE) as usize;
     debug.assert(lob.lower_job(&xb, &mut mb, j_pf) && lob.jobs.done.as_slice()[j_pf] == lw_job_st.D_REFUSED && lob.jobs.why.as_slice()[j_pf] == lw.U_DISPATCH, "mismatched param from clause refuses U_DISPATCH");
+
+    let cuda_src = "fn run_gpu() -> u32 needs(cuda) { return 111u32; }\nfn run_cpu() -> u32 { return 222u32; }\ndispatch fn pick_cuda() -> u32 {\n    cuda => run_gpu,\n    _ => run_cpu,\n}\nfn run_avx() -> u32 needs(avx2) { return 333u32; }\ndispatch fn pick_cpu() -> u32 {\n    avx2 => run_avx,\n    _ => run_cpu,\n}\nfn main() -> i32 { return (pick_cuda() + pick_cpu()) as% i32; }\n";
+    let (okc, partc, _, irc) = lower_ir_opts(cuda_src, true, 0, &["main"], true);
+    let sc = irc.as_slice();
+    debug.assert(okc && !partc, "cuda dispatch with runtime.gpu_probe.available lowers cleanly");
+    debug.assert(has_call_in(sc, "main.pick_cuda(", "runtime.gpu_probe.available("), "cuda dispatch lazily probes runtime.gpu_probe.available");
+    debug.assert(has_in_fn(sc, "main.pick_cuda(", "4611686018427387904"), "cuda dispatch masks NO_CUDA bit (1 << 62)");
+    debug.assert(!has_call_in(sc, "main.pick_cpu(", "runtime.gpu_probe.available("), "CPU-only dispatch does not reference runtime.gpu_probe.available");
 }

@@ -1,0 +1,144 @@
+// Tests of `gpu_types` lang-item lookup and `gpu_sig` (`KernelSig` and all `E1108` cases).
+import decls;
+import diag;
+import diag_out;
+import diag_sigs;
+import gpu_types;
+import sigs;
+import test_kit;
+import std.debug;
+import std.idx;
+import std.mem;
+import std.vec;
+
+const NONE: u32 = idx.NONE;
+
+const STD_CORE: &str = "pub enum Option<T> { Some(T), None }\npub trait Copy {}\npub trait Flat {}\n";
+
+const STD_GPU: &str = "pub struct Thread1 {}\npub struct Thread2 {}\npub struct In<T> { p: T }\npub struct Out<T> { p: T }\npub struct AtomicOut<T> { p: T }\npub struct Buf<T> { p: T }\npub struct Launch {}\npub struct Grid1 {}\npub struct Grid2 {}\npub struct Tile<T, const N: usize> { p: T }\npub struct Tile2<T, const R: usize, const C: usize> { p: T }\npub struct Shared<T> { p: T }\npub struct WarpMask {}\n";
+
+fn run_with_gpu(with_gpu: bool, main_src: &str) -> (test_kit.Out, sigs.Sigs, diag.Diags, vec.Vec<u8>) {
+    let dummy = [""];
+    return run_marked(with_gpu, main_src, &dummy[0..0]);
+}
+
+fn run_marked(with_gpu: bool, main_src: &str, kernel_fns: &[&str]) -> (test_kit.Out, sigs.Sigs, diag.Diags, vec.Vec<u8>) {
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(m, "main", main_src);
+    k.file(s, "core", STD_CORE);
+    if with_gpu { k.file(s, "gpu", STD_GPU); }
+    let mut o = k.run();
+    let mm = o.module("main");
+    for i in 0..kernel_fns.len() {
+        let fd = o.item(mm, kernel_fns[i]);
+        debug.assert(fd != NONE, "test fn decl exists");
+        let f0 = o.ds.flags.as_slice()[fd as usize];
+        o.ds.flags.as_mut_slice()[fd as usize] = f0 | decls.F_KERNEL;
+    }
+    let sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let mut d = diag.Diags.new();
+    diag_sigs.sigs_diags(&mut d, &sg, &o.ds, &o.nm, &o.lx, &o.set, &o.toks, &o.cut);
+    let mut ft = diag_out.FileTable.sources();
+    ft.rank.push(0);
+    ft.rank.push(1);
+    ft.path.push(mem.str_bytes("main.stv"));
+    ft.path.push(mem.str_bytes("std/core.stv"));
+    if with_gpu {
+        ft.rank.push(2);
+        ft.path.push(mem.str_bytes("std/gpu.stv"));
+    }
+    ft.nsrc = ft.rank.len();
+    let rows = d.order(ft.rank.as_slice());
+    let rendered = diag_out.render(&d, rows.as_slice(), &ft, &o.set, false);
+    return (o, sg, d, rendered);
+}
+
+test fn gpu_types_absent_and_present() {
+    let (o_no, sg_no, d_no, _) = run_with_gpu(false, "kernel fn k() {}\nfn main() {}\n");
+    debug.assert(!sg_no.gpu.gt.present(), "std.gpu absent: gt.present is false");
+    debug.assert(d_no.len() == 0, "std.gpu absent: kernel emits no E1108");
+    let kd = o_no.item(o_no.module("main"), "k");
+    debug.assert(kd != NONE && sg_no.gpu.is_kernel.as_slice()[kd as usize] && !sg_no.gpu.sig_ok.as_slice()[kd as usize], "kernel tracked without E1108 when std.gpu absent");
+
+    let (o_yes, sg_yes, d_yes, _) = run_with_gpu(true, "import std.gpu;\nkernel fn k(t: gpu.Thread1) {}\nfn main() {}\n");
+    let gt = &sg_yes.gpu.gt;
+    debug.assert(gt.present(), "std.gpu present");
+    debug.assert(gt.thread1 != NONE && gt.thread2 != NONE, "Thread1/Thread2 resolved");
+    debug.assert(gt.in_ty != NONE && gt.out_ty != NONE && gt.atomic_out != NONE, "In/Out/AtomicOut resolved");
+    debug.assert(gt.buf != NONE && gt.launch != NONE && gt.grid1 != NONE && gt.grid2 != NONE, "Buf/Launch/Grid1/Grid2 resolved");
+    debug.assert(gt.tile != NONE && gt.tile2 != NONE && gt.shared != NONE && gt.warp_mask != NONE, "Tile/Tile2/Shared/WarpMask resolved");
+    debug.assert(d_yes.len() == 0 && !d_yes.bad.get(), "valid kernel emits no diagnostics");
+    let ky = o_yes.item(o_yes.module("main"), "k");
+    debug.assert(sg_yes.gpu.sig_ok.as_slice()[ky as usize] && sg_yes.gpu.witness_kind.as_slice()[ky as usize] == gpu_types.WIT_1D, "1D kernel valid");
+}
+
+test fn valid_kernel_sigs_and_param_kinds() {
+    let src = "import std.gpu;\nkernel fn k1(t: gpu.Thread1, x: gpu.In<f32>, y: gpu.Out<f32>, a: gpu.AtomicOut<u32>, s: f32) {}\nkernel fn k2(t: gpu.Thread2, v: [f32; 4]) {}\nfn helper(x: gpu.Grid1) {}\n";
+    let (o, sg, d, _) = run_with_gpu(true, src);
+    debug.assert(d.len() == 0 && !d.bad.get(), "valid 1D/2D kernels and host helper pass");
+    let mm = o.module("main");
+    let k1 = o.item(mm, "k1");
+    let k2 = o.item(mm, "k2");
+    let h = o.item(mm, "helper");
+    debug.assert(sg.gpu.sig_ok.as_slice()[k1 as usize] && sg.gpu.witness_kind.as_slice()[k1 as usize] == gpu_types.WIT_1D, "k1 is 1D valid");
+    let r1 = sg.gpu.param_row(k1);
+    debug.assert(r1.len() == 5 && r1[0] == gpu_types.PK_WITNESS && r1[1] == gpu_types.PK_IN && r1[2] == gpu_types.PK_OUT && r1[3] == gpu_types.PK_ATOMIC_OUT && r1[4] == gpu_types.PK_VALUE, "k1 param kinds");
+    debug.assert(sg.gpu.sig_ok.as_slice()[k2 as usize] && sg.gpu.witness_kind.as_slice()[k2 as usize] == gpu_types.WIT_2D, "k2 is 2D valid");
+    let r2 = sg.gpu.param_row(k2);
+    debug.assert(r2.len() == 2 && r2[0] == gpu_types.PK_WITNESS && r2[1] == gpu_types.PK_VALUE, "k2 param kinds");
+    debug.assert(!sg.gpu.is_kernel.as_slice()[h as usize] && sg.gpu.param_row(h).len() == 0, "host fn not kernel");
+}
+
+test fn e1108_parseable_cases() {
+    let src = "import std.gpu;\nkernel fn k_empty() {}\nkernel fn k_bad_first(x: i32) {}\nkernel fn k_in_first(x: gpu.In<f32>) {}\nkernel fn k_bad_later(t: gpu.Thread1, g: gpu.Grid1, m: gpu.WarpMask, b: gpu.Buf<f32>, l: gpu.Launch, sh: gpu.Shared<f32>, ti: gpu.Tile<f32, 4>, t2: gpu.Thread2) {}\n";
+    let (o, sg, d, text) = run_with_gpu(true, src);
+    debug.assert(!d.bad.get(), "E1108 parseable diagnostics match templates cleanly");
+    let mm = o.module("main");
+    debug.assert(!sg.gpu.sig_ok.as_slice()[o.item(mm, "k_empty") as usize], "k_empty rejected");
+    debug.assert(!sg.gpu.sig_ok.as_slice()[o.item(mm, "k_bad_first") as usize], "k_bad_first rejected");
+    debug.assert(!sg.gpu.sig_ok.as_slice()[o.item(mm, "k_in_first") as usize], "k_in_first rejected");
+    debug.assert(!sg.gpu.sig_ok.as_slice()[o.item(mm, "k_bad_later") as usize], "k_bad_later rejected");
+    debug.assert(d.len() == 10, "expected 10 E1108 errors (1 none + 2 base + 7 param)");
+    for i in 0..d.len() {
+        debug.assert(d.code.as_slice()[i] == 1108, "all rows E1108");
+    }
+    let b = text.as_slice();
+    debug.assert(test_kit.has(b, "kernel `k_empty` has no thread witness parameter"), "none message");
+    debug.assert(test_kit.has(b, "parameters of `k_empty`"), "none label");
+    debug.assert(test_kit.has(b, "first parameter of kernel `k_bad_first` must be the thread witness"), "base message 1");
+    debug.assert(test_kit.has(b, "first parameter of kernel `k_in_first` must be the thread witness"), "base message 2");
+    debug.assert(test_kit.has(b, "not a thread witness"), "base label");
+    debug.assert(test_kit.has(b, "parameter type `Grid1` of kernel `k_bad_later` is not a kernel parameter type"), "param Grid1");
+    debug.assert(test_kit.has(b, "parameter type `WarpMask` of kernel `k_bad_later` is not a kernel parameter type"), "param WarpMask");
+    debug.assert(test_kit.has(b, "parameter type `Buf<f32>` of kernel `k_bad_later` is not a kernel parameter type"), "param Buf");
+    debug.assert(test_kit.has(b, "parameter type `Launch` of kernel `k_bad_later` is not a kernel parameter type"), "param Launch");
+    debug.assert(test_kit.has(b, "parameter type `Shared<f32>` of kernel `k_bad_later` is not a kernel parameter type"), "param Shared");
+    debug.assert(test_kit.has(b, "parameter type `Tile<f32, 4>` of kernel `k_bad_later` is not a kernel parameter type"), "param Tile");
+    debug.assert(test_kit.has(b, "parameter type `Thread2` of kernel `k_bad_later` is not a kernel parameter type"), "param Thread2");
+}
+
+test fn e1108_return_needs_generic_cases() {
+    let src = "import std.gpu;\nfn bad_ret(t: gpu.Thread1) -> i32 { return 0; }\nfn bad_needs(t: gpu.Thread1) needs(avx2) {}\nfn bad_gen<T>(t: gpu.Thread1) {}\nfn ok_unit_ret(t: gpu.Thread1) -> () {}\n";
+    let kfns = ["bad_ret", "bad_needs", "bad_gen", "ok_unit_ret"];
+    let (o, sg, d, text) = run_marked(true, src, &kfns);
+    debug.assert(!d.bad.get(), "E1108 return/needs/generic templates valid");
+    let mm = o.module("main");
+    debug.assert(!sg.gpu.sig_ok.as_slice()[o.item(mm, "bad_ret") as usize], "bad_ret invalid");
+    debug.assert(!sg.gpu.sig_ok.as_slice()[o.item(mm, "bad_needs") as usize], "bad_needs invalid");
+    debug.assert(!sg.gpu.sig_ok.as_slice()[o.item(mm, "bad_gen") as usize], "bad_gen invalid");
+    debug.assert(sg.gpu.sig_ok.as_slice()[o.item(mm, "ok_unit_ret") as usize], "unit return valid");
+    debug.assert(d.len() == 3, "3 E1108 diagnostics emitted");
+    for i in 0..d.len() {
+        debug.assert(d.code.as_slice()[i] == 1108, "all rows E1108");
+    }
+    let b = text.as_slice();
+    debug.assert(test_kit.has(b, "kernel `bad_ret` must return `()`"), "return message");
+    debug.assert(test_kit.has(b, "return type `i32`"), "return label");
+    debug.assert(test_kit.has(b, "kernel `bad_needs` cannot declare `needs`"), "needs message");
+    debug.assert(test_kit.has(b, "`needs` here"), "needs label");
+    debug.assert(test_kit.has(b, "kernel `bad_gen` cannot be generic"), "generic message");
+    debug.assert(test_kit.has(b, "generic parameters"), "generic label");
+}

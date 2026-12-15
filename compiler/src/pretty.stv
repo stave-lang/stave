@@ -45,6 +45,7 @@ import lex;
 import parse;
 import source;
 import text;
+import ir.bytes;
 import std.vec;
 
 const INDENT: usize = 4;
@@ -130,10 +131,6 @@ impl File {
     }
 }
 
-fn is_trailing_space(b: u8) -> bool {
-    return b == 32 || b == 9 || b == 13;
-}
-
 // What the source holds between consecutive tokens: the `//` comments (and the shebang line,
 // kept like a comment that starts the file) and the newlines.
 // - Comment c: `cs[c]..ce[c]` (trailing ` \t\r` cut), and `cn[c]` the newlines between the
@@ -165,7 +162,7 @@ impl Gaps {
                 let stop = if se < to then se else to;
                 if stop > 0 {
                     let mut end = stop;
-                    while end > 0 && is_trailing_space(src[end - 1]) { end = end - 1; }
+                    while end > 0 && bytes.is_ws_byte(src[end - 1]) { end = end - 1; }
                     g.push(0, end, 0);
                     j = stop;
                 }
@@ -180,7 +177,7 @@ impl Gaps {
                         Option.None => to,
                     };
                     let mut end = stop;
-                    while end > j && is_trailing_space(src[end - 1]) { end = end - 1; }
+                    while end > j && bytes.is_ws_byte(src[end - 1]) { end = end - 1; }
                     g.push(j, end, nl);
                     nl = 0;
                     j = stop;

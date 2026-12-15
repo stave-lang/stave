@@ -216,11 +216,22 @@ pub fn check(
     // narrower ones by a built-in (a body without features gets the written-type gate's E0702
     // there, and stage0's graph gives it no edges).
     let calls = mono.rule_target(target) && !cg.truncated && (x86 || widest > mono.max_vector_bits(base) || has_needs);
+    let dev = callgraph.device_only(cg, ds);
+    let mut seen_decl = col.filled(ds.decls(), false);
+    let mut host_decl = col.filled(ds.decls(), false);
+    for u in 0..cg.nodes() {
+        if cg.kind.as_slice()[u] != callgraph.NK_FN { continue; }
+        let ud = cg.decl.as_slice()[u];
+        if ud == NONE || (ud as usize) >= ds.decls() { continue; }
+        seen_decl.as_mut_slice()[ud as usize] = true;
+        if !dev.as_slice()[u] { host_decl.as_mut_slice()[ud as usize] = true; }
+    }
     let mut callers = vec.Vec::<u32>.new();
     let mut known = vec.Vec::<bool>.new();
     for c in 0..ds.decls() {
         let k = ds.kind.as_slice()[c];
         if k != decls.DK_FN && k != decls.DK_METHOD { continue; }
+        if (ds.flags.as_slice()[c] & decls.F_KERNEL) != 0 || (seen_decl.as_slice()[c] && !host_decl.as_slice()[c]) { continue; }
         let f = tc.fx.body.as_slice()[c];
         if f & tc_facts.B_CHECKED == 0 || f & tc_facts.B_ERROR != 0 { continue; }
         callers.push(c as% u32);

@@ -5,6 +5,7 @@
 // modules (`m.main != model.NONE`) are refused until program lowering is built. Any module whose
 // target is no GPU target, with two fns of one PTX name, with a fn the entry code refuses, or
 // failing the PTX lint check gives no text: the reason, naming the fn when applicable.
+import cx;
 import func;
 import lint;
 import profile;
@@ -33,7 +34,7 @@ pub fn first_repeat(names: &ragged.Ragged<u8>) -> usize {
 
 pub fn emit(m: &model.Module, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
     let mut why = vec.Vec::<u8>.new();
-    let mut p = profile.Profile.{ kind: 0, sm: 0, major: 0, minor: 0 };
+    let mut p = profile.Profile.{ kind: 0, sm: 0, major: 0, minor: 0, fail_mode: 0 };
     match profile.of_module(m) {
         Option.Some(x) => { p = x; }
         Option.None => {
@@ -51,7 +52,7 @@ pub fn emit(m: &model.Module, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> 
     for f in 0..m.fns() {
         if !m.has_body(f) { continue; }
         name.clear();
-        func.push_name(m, f, &mut name);
+        cx.push_name(m, f, &mut name);
         names.push_row(name.as_slice());
         fs.push(f);
     }
@@ -78,7 +79,7 @@ pub fn emit(m: &model.Module, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> 
     for k in 0..fs.len() {
         let f = fs.as_slice()[k];
         text.push(10);
-        match func.emit(m, &l, f, &mut text) {
+        match func.emit(m, &l, f, p.fail_mode, &mut text) {
             Result.Ok(()) => {}
             Result.Err(e) => {
                 bytes.push_str(&mut why, "fn ");

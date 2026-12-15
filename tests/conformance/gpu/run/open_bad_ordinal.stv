@@ -1,0 +1,63 @@
+//~ STDOUT open_bad_ordinal.stdout
+import std.gpu;
+import std.io;
+import std.mem;
+
+fn has_sub(hay: &str, needle: &str) -> bool {
+    let hb = mem.str_bytes(hay);
+    let nb = mem.str_bytes(needle);
+    if nb.len() == 0 {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let lim = hb.len() - nb.len() + 1;
+    for i in 0..lim {
+        if (&hb[i..(i + nb.len())]).eq(nb) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn main() -> i32 {
+    match gpu.probe() {
+        Result.Ok(_) => {}
+        Result.Err(e) => {
+            io.eprint(f"probe failed: {e}\n");
+            return 1;
+        }
+    }
+    match gpu.Device.open(9999u32) {
+        Result.Ok(_) => {
+            io.eprint("expected open(9999) to fail\n");
+            return 1;
+        }
+        Result.Err(e) => {
+            let msg = f"{e}";
+            match e {
+                gpu.Error.Driver.{ call, code, name, text } => {
+                    if !mem.str_bytes(call.as_str()).eq(mem.str_bytes("cuDeviceGet")) {
+                        io.eprint(f"unexpected driver call: {msg}\n");
+                        return 1;
+                    }
+                    if code != 101i32 || name.as_str().len() == 0 || text.as_str().len() == 0 {
+                        io.eprint(f"unexpected driver code/fields: {msg}\n");
+                        return 1;
+                    }
+                    if !has_sub(msg.as_str(), "CUDA driver error in cuDeviceGet:") || !has_sub(msg.as_str(), "(101):") {
+                        io.eprint(f"unexpected format: {msg}\n");
+                        return 1;
+                    }
+                }
+                _ => {
+                    io.eprint(f"expected Driver error, got: {msg}\n");
+                    return 1;
+                }
+            }
+            io.print("bad ordinal ok\n");
+            return 0;
+        }
+    }
+}
