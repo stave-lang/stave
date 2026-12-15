@@ -754,6 +754,10 @@ pub fn link_shim(shim: &[u8], img: &[u8], err: &mut vec.Vec<u8>) -> Result<vec.V
 
 // `emit_and_link_ex` with optional `.stave.gpu` payload and `[wasm]` memory page bounds.
 pub fn emit_and_link_full(rm: &model.Module, gpu: &lw_gpu.GpuData, wasm_init: Option<u32>, wasm_max: Option<u32>, err: &mut vec.Vec<u8>, out: &mut Emit) -> Result<vec.Vec<u8>, i32> {
+    if bytes.is_gpu_target(rm.target) {
+        fmt_cmd.push_refusal(err, "link", mem.str_bytes("a gpu-sm86 executable takes its [gpu] and [run] settings from stave.toml: only `stave build` and `stave run` link one"));
+        return Result.Err(EXIT_USAGE);
+    }
     return emit_and_link_with(rm, gpu, wasm_init, wasm_max, GpuBuildOpts.default(), err, out);
 }
 
