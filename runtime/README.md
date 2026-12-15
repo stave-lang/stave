@@ -59,8 +59,9 @@ below; this section restates what the runtime expects.
 
 ```
 runtime.panic.trap(kind: u32, site: u32) -> never
-runtime.panic.trap_msg(kind: u32, site: u32, msg: &[u8]) -> never  // + one line `msg` (std.debug.assert)
+runtime.panic.trap_msg(kind: u32, site: u32, msg: &[u8]) -> never  // + one line `msg` (std.debug.assert, Option.expect, Result.expect_err)
 runtime.panic.trap_err(kind: u32, site: u32) -> never  // + the thread's error trace (std's Result.unwrap)
+runtime.panic.trap_err_msg(kind: u32, site: u32, msg: &[u8]) -> never  // + `msg` line, then error trace (std's Result.expect)
 runtime.panic.requires_failed(clause: &str) -> never           // Contract at the user site, + the clause
 runtime.panic.ensures_failed(site: u32, clause: &str) -> never  // Contract at the return, + the clause
 ```

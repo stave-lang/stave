@@ -1,0 +1,34 @@
+//~ STDOUT core_expect_without_io.stdout
+// `Option.expect`, `Result.expect`, `Result.unwrap_err`, and `Result.expect_err` compile and run
+// inside `without(io)` (only the `trap` effect, cut at `runtime.panic`).
+import std.io;
+
+fn opt_exp(o: Option<u32>) -> u32 without(io) {
+    return o.expect("missing");
+}
+
+fn res_exp(r: Result<u32, u32>) -> u32 without(io) {
+    return r.expect("failed");
+}
+
+fn res_ue(r: Result<u32, u32>) -> u32 without(io) {
+    return r.unwrap_err();
+}
+
+fn res_ee(r: Result<u32, u32>) -> u32 without(io) {
+    return r.expect_err("expected err");
+}
+
+fn all_non_trap(o: Option<u32>, r1: Result<u32, u32>, r2: Result<u32, u32>, r3: Result<u32, u32>) -> u32 without(alloc, lock, unsafe, io, block) {
+    return o.expect("a") + r1.expect("b") + r2.unwrap_err() + r3.expect_err("c");
+}
+
+fn main() -> i32 {
+    let a = opt_exp(Option.Some(10u32));
+    let b = res_exp(Result.Ok(20u32));
+    let c = res_ue(Result.Err(30u32));
+    let d = res_ee(Result.Err(40u32));
+    let e = all_non_trap(Option.Some(1u32), Result.Ok(2u32), Result.Err(3u32), Result.Err(4u32));
+    io.print(f"{a} {b} {c} {d} {e}\n");
+    return 0;
+}

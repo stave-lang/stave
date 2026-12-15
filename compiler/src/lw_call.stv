@@ -178,9 +178,9 @@ impl lw.Lower {
                 self.value(z, ret);
                 return;
             }
-            if decl != NONE && (decl == x.kn.panic_trap || decl == x.kn.panic_trap_msg || decl == x.kn.panic_trap_err || decl == x.kn.panic_abort || decl == x.kn.requires_failed || decl == x.kn.ensures_failed) {
+            if decl != NONE && (decl == x.kn.panic_trap || decl == x.kn.panic_trap_msg || decl == x.kn.panic_trap_err || decl == x.kn.panic_trap_err_msg || decl == x.kn.panic_abort || decl == x.kn.requires_failed || decl == x.kn.ensures_failed) {
                 let mut p_op: u16 = ir_text_terminals.IR_T_PANIC_DOT_ASSERT;
-                if (decl == x.kn.panic_trap || decl == x.kn.panic_trap_err) && opnds.len() > 0 {
+                if (decl == x.kn.panic_trap || decl == x.kn.panic_trap_err || decl == x.kn.panic_trap_err_msg) && opnds.len() > 0 {
                     let (ok, hi, lo) = self.kval(opnds[0]);
                     if ok && hi == 0 {
                         if lo == 0 {
