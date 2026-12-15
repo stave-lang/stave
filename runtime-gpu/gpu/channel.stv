@@ -247,10 +247,12 @@ fn call(
     let lane = unsafe("PTX laneid") laneid();
     let my_bit = 1u32 << lane;
     let bad_inline = wire.inline_arg_invalid(inline_src as usize, inline_len);
-    let my_op_key = if bad_inline then 0xFFFF_FFFFu32 else (opcode as u32);
-    let my_op_mask = unsafe("PTX match_any across active lanes") match_any_u32(active, my_op_key);
-    let my_inline_u32 = if !bad_inline && (inline_src as usize) != 0 then inline_len as% u32 else 0u32;
     let bad_flag = if bad_inline then 1u32 else 0u32;
+    let op_key = ((flags as u32) << 16) | (opcode as u32);
+    let op_mask = unsafe("PTX match_any across active lanes") match_any_u32(active, op_key);
+    let bad_mask = unsafe("PTX match_any across active lanes") match_any_u32(active, bad_flag);
+    let my_op_mask = if bad_inline then bad_mask else (op_mask & bad_mask);
+    let my_inline_u32 = if !bad_inline && (inline_src as usize) != 0 then inline_len as% u32 else 0u32;
 
     let mut rem = active;
     let mut out_val: u64 = 0;
@@ -267,22 +269,28 @@ fn call(
                 out_val = 0;
                 out_err = EINVAL_I64;
             } else {
-                // Compute per-lane inline_out offsets and total inline payload size across the batch.
+                // Compute per-lane inline_out offsets, total inline payload size, and warp-uniform dst flag across the batch.
+                let my_has_dst: u32 = if (inline_dst as usize) != 0 then 1u32 else 0u32;
                 let mut my_off: usize = 0;
                 let mut total_inline: usize = 0;
+                let mut any_dst: usize = 0;
                 let mut rem_scan = batch;
                 while rem_scan != 0 {
                     let cur = ctz32(rem_scan);
                     rem_scan = rem_scan & (rem_scan - 1);
                     let cur_len = unsafe("all lanes in batch participate in shfl_idx") shfl_idx_u32(batch, my_inline_u32, cur) as usize;
+                    let cur_dst = unsafe("all lanes in batch participate in shfl_idx") shfl_idx_u32(batch, my_has_dst, cur);
                     if cur < lane {
                         my_off = my_off + cur_len;
                     }
                     total_inline = total_inline + cur_len;
+                    if cur_dst != 0 {
+                        any_dst = 1;
+                    }
                 }
 
                 let one_lane = (batch & (batch - 1)) == 0;
-                let can_batch = wire.inline_batch_allowed(opcode, total_inline, inline_dst as usize);
+                let can_batch = wire.inline_batch_allowed(opcode, total_inline, any_dst);
 
                 if one_lane || can_batch {
                     let lane_usize = lane as usize;
