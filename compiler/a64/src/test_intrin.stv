@@ -879,4 +879,28 @@ test fn x86_ptx_cpu_baseline_and_error_arms() {
         Result.Ok(_) => { debug.assert(false, "OOB inst index fails"); }
         Result.Err(e) => { debug.assert(e.kind == cg.FK_MALFORMED, "OOB inst index malformed"); }
     }
+
+    let copy_ld = load_ir(&[
+        "type t0 int u 8",
+        "type t1 ptr mut t0",
+        "type t2 ptr const t0",
+        "type t3 int u size",
+        "fn @0 std.slice.copy_raw(t1, t2, t3) known {",
+        "b0(%0: t1, %1: t2, %2: t3):",
+        "  ret",
+        "}",
+        "fn @1 app.copy_twice(t1, t2) {",
+        "b0(%0: t1, %1: t2):",
+        "  intrinsic.copy_bytes () %0 %1 8",
+        "  intrinsic.copy_bytes () %0 %1 16",
+        "  ret",
+        "}",
+    ], true);
+    let copy_cx = cg.Ctx.new(&copy_ld.m, false, features.baseline(copy_ld.m.target));
+    debug.assert(copy_cx.copy_raw_fn == 0, "Ctx caches std.slice.copy_raw fn id");
+    debug.assert(cx_b.copy_raw_fn == cg.NONE, "Ctx records NONE when std.slice.copy_raw is absent");
+    match run_intrin_fn(&copy_ld, &copy_cx, 1, false) {
+        Result.Ok(code) => { debug.assert(code.relocs.len() == 2, "cached copy_bytes emits two calls"); }
+        Result.Err(_) => { debug.assert(false, "copy_bytes with cached copy_raw compiles"); }
+    }
 }

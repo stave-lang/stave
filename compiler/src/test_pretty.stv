@@ -114,6 +114,9 @@ test fn comments_keep_their_lines() {
 
 test fn a_separator_that_would_join_tokens_is_a_space() {
     golden("fn f(x: &u32) { let a = & &x; let b = 1 .5; }\n", "fn f(x: &u32) {\n    let a = & &x;\n    let b = 1. 5;\n}\n");
+    fixed("fn f() { let _ = 1 .5e1; }\n");
+    golden("fn f() {\nlet _ = 1 .5e1;\n}\n", "fn f() {\n    let _ = 1 .5e1;\n}\n");
+    golden("fn f(t: ((i32, i32), i32)) { let _ = t.0 .5e1; let _ = 1 .5.0; }\n", "fn f(t: ((i32, i32), i32)) {\n    let _ = t.0.5e1;\n    let _ = 1. 5. 0;\n}\n");
 }
 
 test fn files_with_diagnostics_are_refused() {

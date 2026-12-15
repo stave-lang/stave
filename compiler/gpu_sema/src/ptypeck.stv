@@ -381,6 +381,12 @@ impl TypeTable {
         return k == TK_INT || k == TK_FLOAT;
     }
 
+    pub fn is_thin_ptr(&self, t: u32) -> bool {
+        if self.tag_of(t) != TK_PTR { return false; }
+        let it = self.tag_of(self.b_of(t));
+        return it != TK_SLICE && it != TK_STR;
+    }
+
     pub fn peel_refs(&self, t: u32) -> u32 {
         let mut cur = t;
         for _ in 0usize..16 {
@@ -401,7 +407,7 @@ impl TypeTable {
                 return self.b_of(src) == self.b_of(dst) && (self.a_of(src) == 1 || self.a_of(dst) == 0);
             }
             if fk == TK_PTR && tk == TK_PTR {
-                return self.b_of(src) == self.b_of(dst);
+                return self.b_of(src) == self.b_of(dst) || (self.is_thin_ptr(src) && self.is_thin_ptr(dst));
             }
             if fk == TK_INT && tk == TK_INT {
                 let fs = self.is_signed(src);
@@ -427,10 +433,12 @@ impl TypeTable {
                 let g = self.a_of(dst);
                 return ((f == F_16 || f == 3) && (g == F_32 || g == F_64)) || (f == F_32 && g == F_64);
             }
-            if (fk == TK_PTR && tk == TK_INT && self.int_bits(dst) == 64) || (fk == TK_INT && self.int_bits(src) == 64 && tk == TK_PTR) { return true; }
+            let fptr = self.is_thin_ptr(src);
+            let tptr = self.is_thin_ptr(dst);
+            if (fptr && tk == TK_INT && self.int_bits(dst) == 64) || (fk == TK_INT && self.int_bits(src) == 64 && tptr) { return true; }
             return false;
         }
-        if op == CAST_WRAP { return tk == TK_INT && (fk == TK_INT || fk == TK_BOOL || fk == TK_CHAR || fk == TK_PTR); }
+        if op == CAST_WRAP { return tk == TK_INT && (fk == TK_INT || fk == TK_BOOL || fk == TK_CHAR || self.is_thin_ptr(src)); }
         if op == CAST_SAT { return tk == TK_INT && (fk == TK_INT || fk == TK_FLOAT || fk == TK_CHAR); }
         if op == CAST_FLOAT { return tk == TK_FLOAT && (fk == TK_INT || fk == TK_FLOAT); }
         return false;
@@ -657,7 +665,7 @@ fn coerce_ok(env: &TypeTable, found: u32, expected: u32) -> bool {
 }
 
 fn binop_accepts(env: &TypeTable, op: u8, t: u32) -> bool {
-    if t == ERR || t == UNK || t == NONE { return true; }
+    if t == ERR || t == UNK || t == NONE || t == env.t_never { return true; }
     if op >= OP_ADD && op <= OP_REM {
         return env.is_numeric(t) || is_lit_ty(t);
     }
@@ -750,7 +758,7 @@ fn find_field_ty(env: &TypeTable, struct_id: u32, op: u8, extra0: u32) -> u32 {
 }
 
 fn push_hint(env: &TypeTable, hint: &[atomic.U32], changed: &atomic.U32, child: u32, ty: u32) {
-    if !env.is_concrete(ty) { return; }
+    if !env.is_concrete(ty) || ty == env.t_never { return; }
     let c = child as usize;
     if hint[c].load() == NONE {
         hint[c].store(ty);
@@ -806,18 +814,22 @@ fn top_down_node(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32], h
         }
         if op >= OP_SHL && op <= OP_WRAP_SHL {
             push_hint(env, hint, changed, ks[0], h);
-            if env.is_concrete(lt) { push_hint(env, hint, changed, ks[1], lt); }
+            if env.is_concrete(lt) && lt != env.t_never {
+                push_hint(env, hint, changed, ks[1], lt);
+            } else if lt == env.t_never && env.is_concrete(h) && h != env.t_never {
+                push_hint(env, hint, changed, ks[1], h);
+            }
             if is_lit_ty(cur_ty) {
                 push_top_lit(top_lit, ks[0], my_rep);
                 if rt == LIT_INT { push_top_lit(top_lit, ks[1], my_rep); }
             }
             return;
         }
-        if env.is_concrete(lt) {
+        if env.is_concrete(lt) && lt != env.t_never {
             push_hint(env, hint, changed, ks[1], lt);
-        } else if env.is_concrete(rt) {
+        } else if env.is_concrete(rt) && rt != env.t_never {
             push_hint(env, hint, changed, ks[0], rt);
-        } else if !(op >= OP_CMP_EQ && op <= OP_CMP_GE) && env.is_concrete(h) {
+        } else if !(op >= OP_CMP_EQ && op <= OP_CMP_GE) && env.is_concrete(h) && h != env.t_never {
             push_hint(env, hint, changed, ks[0], h);
             push_hint(env, hint, changed, ks[1], h);
         }
@@ -969,13 +981,13 @@ fn eval_bottom_up_node(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U
         let ct = nty[ks[0] as usize].load();
         let crep = lit_rep[ks[0] as usize].load();
         if op == OP_NEG {
-            if ct == ERR || ct == UNK { return (ct, NONE); }
+            if ct == ERR || ct == UNK || ct == env.t_never { return (ct, NONE); }
             if env.is_numeric(ct) || is_lit_ty(ct) { return (ct, crep); }
             return (ERR, NONE);
         }
         if op == OP_NOT { return (env.t_bool, NONE); }
         if op == OP_BIT_NOT {
-            if ct == ERR || ct == UNK { return (ct, NONE); }
+            if ct == ERR || ct == UNK || ct == env.t_never { return (ct, NONE); }
             if env.is_int(ct) || ct == LIT_INT { return (ct, crep); }
             return (ERR, NONE);
         }
@@ -1011,8 +1023,13 @@ fn eval_bottom_up_node(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U
             if lt == UNK { return (UNK, NONE); }
             if !binop_accepts(env, op, lt) { return (ERR, NONE); }
             if !binop_accepts(env, op, rt) { return (ERR, NONE); }
-            if env.is_concrete(lt) {
+            if env.is_concrete(lt) && lt != env.t_never {
                 return (if rt == ERR then ERR else if rt == UNK then UNK else if coerce_ok(env, rt, lt) then lt else ERR, NONE);
+            }
+            if lt == env.t_never {
+                if rt == UNK || rt == ERR { return (rt, NONE); }
+                if is_lit_ty(rt) { return (rt, rrep); }
+                return (rt, NONE);
             }
             if rt == UNK { return (UNK, NONE); }
             if rt == ERR { return (ERR, NONE); }
@@ -1167,6 +1184,27 @@ fn suppress_lit_node(lit_rep: &[atomic.U32], top_lit: &[atomic.U32], child: u32)
     if rep != NONE { top_lit[rep as usize].store(NONE); }
 }
 
+fn emit_lit_list_conflict(nty: &[atomic.U32], lit_rep: &[atomic.U32], top_lit: &[atomic.U32], d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32], ks: &[u32], lo: usize) {
+    let mut first_lit = NONE;
+    let mut conflict = false;
+    for j in lo..ks.len() {
+        let at = nty[ks[j] as usize].load();
+        if is_lit_ty(at) {
+            if first_lit == NONE {
+                first_lit = at;
+            } else if at != first_lit {
+                record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, first_lit, at);
+                conflict = true;
+            }
+        }
+    }
+    if conflict {
+        for j in lo..ks.len() {
+            if nty[ks[j] as usize].load() == first_lit { suppress_lit_node(lit_rep, top_lit, ks[j]); }
+        }
+    }
+}
+
 fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32], hint: &[atomic.U32], lit_rep: &[atomic.U32], top_lit: &[atomic.U32], d_code: &[atomic.U32], d_exp: &[atomic.U32], d_fnd: &[atomic.U32]) {
     let k = ast.kind.as_slice()[i];
     let op = ast.op.as_slice()[i];
@@ -1197,9 +1235,9 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
         let ct = nty[ks[0] as usize].load();
         if op == OP_NOT && !coerce_ok(env, ct, env.t_bool) {
             record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, env.t_bool, ct);
-        } else if op == OP_NEG && env.is_concrete(ct) && !env.is_numeric(ct) {
+        } else if op == OP_NEG && env.is_concrete(ct) && ct != env.t_never && !env.is_numeric(ct) {
             record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, NONE, ct);
-        } else if op == OP_BIT_NOT && (env.is_concrete(ct) || is_lit_ty(ct)) && !env.is_int(ct) && ct != LIT_INT {
+        } else if op == OP_BIT_NOT && (env.is_concrete(ct) || is_lit_ty(ct)) && ct != env.t_never && !env.is_int(ct) && ct != LIT_INT {
             record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, NONE, ct);
         }
         return;
@@ -1218,9 +1256,9 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
         if r_bad {
             record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, NONE, rt);
         } else if !l_bad {
-            if env.is_concrete(lt) && !coerce_ok(env, rt, lt) {
+            if env.is_concrete(lt) && lt != env.t_never && !coerce_ok(env, rt, lt) {
                 record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, lt, rt);
-            } else if is_lit_ty(lt) && env.is_concrete(rt) && !(op >= OP_SHL && op <= OP_WRAP_SHL) && !lit_matches_type(env, lt, rt) {
+            } else if is_lit_ty(lt) && env.is_concrete(rt) && rt != env.t_never && !(op >= OP_SHL && op <= OP_WRAP_SHL) && !lit_matches_type(env, lt, rt) {
                 record_diag(d_code, d_exp, d_fnd, ks[0], DIAG_MISMATCH, rt, lt);
             } else if is_lit_ty(lt) && is_lit_ty(rt) && lt != rt && !(op >= OP_SHL && op <= OP_WRAP_SHL) {
                 record_diag(d_code, d_exp, d_fnd, ks[1], DIAG_MISMATCH, lt, rt);
@@ -1257,24 +1295,7 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
                 if !coerce_ok(env, at, target) { record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, target, at); }
             }
         } else {
-            let mut first_lit = NONE;
-            let mut conflict = false;
-            for j in 1..ks.len() {
-                let at = nty[ks[j] as usize].load();
-                if is_lit_ty(at) {
-                    if first_lit == NONE {
-                        first_lit = at;
-                    } else if at != first_lit {
-                        record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, first_lit, at);
-                        conflict = true;
-                    }
-                }
-            }
-            if conflict {
-                for j in 1..ks.len() {
-                    if nty[ks[j] as usize].load() == first_lit { suppress_lit_node(lit_rep, top_lit, ks[j]); }
-                }
-            }
+            emit_lit_list_conflict(nty, lit_rep, top_lit, d_code, d_exp, d_fnd, ks, 1);
         }
         return;
     }
@@ -1321,22 +1342,7 @@ fn emit_child_diags(env: &TypeTable, ast: &ExprAst, i: usize, nty: &[atomic.U32]
                     if !coerce_ok(env, et, target) { record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, target, et); }
                 }
             } else {
-                let first_t = nty[ks[0] as usize].load();
-                if is_lit_ty(first_t) {
-                    let mut conflict = false;
-                    for j in 1..ks.len() {
-                        let et = nty[ks[j] as usize].load();
-                        if is_lit_ty(et) && et != first_t {
-                            record_diag(d_code, d_exp, d_fnd, ks[j], DIAG_MISMATCH, first_t, et);
-                            conflict = true;
-                        }
-                    }
-                    if conflict {
-                        for j in 0..ks.len() {
-                            if nty[ks[j] as usize].load() == first_t { suppress_lit_node(lit_rep, top_lit, ks[j]); }
-                        }
-                    }
-                }
+                emit_lit_list_conflict(nty, lit_rep, top_lit, d_code, d_exp, d_fnd, ks, 0);
             }
         }
         return;
@@ -1581,7 +1587,7 @@ pub fn check_chunked(ast: &ExprAst, env: &mut TypeTable, chunk_size: usize) -> C
         }
     }
 
-    let max_rounds = buckets.num_buckets() + nl + 4;
+    let max_rounds = n * 4 + nl * 2 + 8;
     let mut rounds: u32 = 0;
     for _ in 0..max_rounds {
         rounds = rounds + 1;

@@ -2904,15 +2904,36 @@ fn emit_make(cx: &mut Cx, ty: u32, res: u32, ol: usize, on: usize) {
     cx.fail("make: unsupported shape");
 }
 
+fn emit_array_bounds(cx: &mut Cx, idx_o: usize, len: u64) -> (bool, bool, u64, u32) {
+    let (kc, khi, klo) = cx.int_const(idx_o);
+    if kc {
+        if khi != 0 || klo >= len {
+            cx.emit_trap(PK_BOUNDS);
+            return (true, true, 0, 0);
+        }
+        return (true, false, klo, 0);
+    }
+    let idx64 = cx.scratch_i64();
+    let kt = cx.oty(idx_o);
+    cx.push_scalar(idx_o, kt);
+    if abi.repr_of(cx.m, cx.l, kt).kind != abi.RK_I64 { cx.op(OP_I64_EXTEND_I32_U); }
+    cx.local_tee(idx64);
+    cx.i64_const(len as% i64);
+    cx.op(OP_I64_GE_U);
+    cx.trap_if_nz(PK_BOUNDS);
+    return (false, false, 0, idx64);
+}
+
 fn emit_get(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
     let agg_ty = cx.oty(ol);
-    if agg_ty == NONE {
+    if agg_ty == NONE || cx.m.opnd_kind.as_slice()[ol] != model.O_VALUE {
         cx.fail("get: expected aggregate value");
         return;
     }
+    let agg_r = abi.repr_of(cx.m, cx.l, agg_ty);
     let agg_v = cx.m.opnd_id.as_slice()[ol] as usize;
     let src_off = cx.frame_off.as_slice()[agg_v];
-    if src_off == NONE {
+    if agg_r.kind != abi.RK_ZERO && src_off == NONE {
         cx.fail("get: aggregate missing home");
         return;
     }
@@ -2928,6 +2949,7 @@ fn emit_get(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
             cx.fail("get: field offset missing");
             return;
         }
+        if agg_r.kind == abi.RK_ZERO || abi.repr_of(cx.m, cx.l, ty).kind == abi.RK_ZERO { return; }
         let foff = foff_opt.unwrap()[k as usize] as% u32;
         let src32 = cx.scratch_i32();
         cx.push_frame_addr32(src_off + foff);
@@ -2942,12 +2964,9 @@ fn emit_get(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
             return;
         }
         let (el, stride, len) = arr_opt.unwrap();
-        let (kc, khi, klo) = cx.int_const(ol + 1);
+        let (kc, trapped, klo, idx64) = emit_array_bounds(cx, ol + 1, len);
+        if trapped || agg_r.kind == abi.RK_ZERO || abi.repr_of(cx.m, cx.l, el).kind == abi.RK_ZERO { return; }
         if kc {
-            if khi != 0 || klo >= len {
-                cx.emit_trap(PK_BOUNDS);
-                return;
-            }
             let off = (klo *% stride) as% u32;
             let src32 = cx.scratch_i32();
             cx.push_frame_addr32(src_off + off);
@@ -2955,14 +2974,6 @@ fn emit_get(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
             cx.load_into(src32, 0, el, res);
             return;
         }
-        let idx64 = cx.scratch_i64();
-        let kt = cx.oty(ol + 1);
-        cx.push_scalar(ol + 1, kt);
-        if abi.repr_of(cx.m, cx.l, kt).kind != abi.RK_I64 { cx.op(OP_I64_EXTEND_I32_U); }
-        cx.local_tee(idx64);
-        cx.i64_const(len as% i64);
-        cx.op(OP_I64_GE_U);
-        cx.trap_if_nz(PK_BOUNDS);
         let src32 = cx.scratch_i32();
         cx.push_frame_addr32(src_off);
         if stride != 0 {
@@ -2983,20 +2994,26 @@ fn emit_get(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
 
 fn emit_set(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
     let r = abi.repr_of(cx.m, cx.l, ty);
-    if r.kind == abi.RK_ZERO { return; }
     if cx.m.opnd_kind.as_slice()[ol] != model.O_VALUE {
         cx.fail("set: expected aggregate value");
         return;
     }
-    let agg_v = cx.m.opnd_id.as_slice()[ol] as usize;
-    let src_off = cx.frame_off.as_slice()[agg_v];
-    let dst_off = cx.frame_off.as_slice()[res as usize];
-    let dst32 = cx.scratch_i32();
-    cx.push_frame_addr32(dst_off);
-    cx.local_tee(dst32);
-    cx.push_frame_addr32(src_off);
-    cx.i32_const(r.size as% i32);
-    cx.emit_memory_copy();
+    let mut dst32 = 0u32;
+    if r.kind != abi.RK_ZERO {
+        let agg_v = cx.m.opnd_id.as_slice()[ol] as usize;
+        let src_off = cx.frame_off.as_slice()[agg_v];
+        let dst_off = cx.frame_off.as_slice()[res as usize];
+        if src_off == NONE || dst_off == NONE {
+            cx.fail("set: aggregate missing home");
+            return;
+        }
+        dst32 = cx.scratch_i32();
+        cx.push_frame_addr32(dst_off);
+        cx.local_tee(dst32);
+        cx.push_frame_addr32(src_off);
+        cx.i32_const(r.size as% i32);
+        cx.emit_memory_copy();
+    }
 
     let sh = cx.l.shape(ty);
     if sh == layout.SH_FIELDS {
@@ -3005,6 +3022,7 @@ fn emit_set(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
             cx.fail("set: constant field index");
             return;
         }
+        if r.kind == abi.RK_ZERO { return; }
         let foff = match cx.l.field_offs(ty) {
             Option.Some(os) => os[k as usize] as% u32,
             Option.None => 0u32,
@@ -3023,24 +3041,13 @@ fn emit_set(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
             return;
         }
         let (el, stride, len) = arr_opt.unwrap();
-        let (kc, khi, klo) = cx.int_const(ol + 1);
+        let (kc, trapped, klo, idx64) = emit_array_bounds(cx, ol + 1, len);
+        if trapped || r.kind == abi.RK_ZERO { return; }
         if kc {
-            if khi != 0 || klo >= len {
-                cx.emit_trap(PK_BOUNDS);
-                return;
-            }
             let off = (klo *% stride) as% u32;
             cx.store_opnd_at(dst32, off, ol + 2, el);
             return;
         }
-        let idx64 = cx.scratch_i64();
-        let kt = cx.oty(ol + 1);
-        cx.push_scalar(ol + 1, kt);
-        if abi.repr_of(cx.m, cx.l, kt).kind != abi.RK_I64 { cx.op(OP_I64_EXTEND_I32_U); }
-        cx.local_tee(idx64);
-        cx.i64_const(len as% i64);
-        cx.op(OP_I64_GE_U);
-        cx.trap_if_nz(PK_BOUNDS);
         if stride != 0 {
             cx.local_get(dst32);
             cx.local_get(idx64);

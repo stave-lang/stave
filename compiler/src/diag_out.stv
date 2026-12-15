@@ -82,7 +82,7 @@ fn newlines(src: &[u8]) -> vec.Vec<bool> {
 
 // The newline offsets of the files that diagnostics or reports point into.
 pub struct Lines {
-    first: vec.Vec<u32>,
+    first: vec.Vec<usize>,
     nl: vec.Vec<u32>,
 }
 
@@ -101,9 +101,9 @@ impl Lines {
     }
 
     pub fn of_needed(set: &source.SourceSet, ft: &FileTable, need: &[bool]) -> Lines {
-        let mut l = Lines.{ first: vec.Vec::<u32>.new(), nl: vec.Vec::<u32>.new() };
+        let mut l = Lines.{ first: vec.Vec::<usize>.new(), nl: vec.Vec::<u32>.new() };
         for f in 0..need.len() {
-            l.first.push(l.nl.len() as% u32);
+            l.first.push(l.nl.len());
             if !need[f] { continue; }
             let src = if f < ft.nsrc then set.file(f) else ft.manifest(f - ft.nsrc);
             if src.len() > 0xffff_ffff { continue; }
@@ -111,18 +111,25 @@ impl Lines {
             let at = select.indices(flags.as_slice());
             l.nl.extend_from_slice(at.as_slice());
         }
-        l.first.push(l.nl.len() as% u32);
+        l.first.push(l.nl.len());
         return l;
     }
 
+    pub fn of_newlines(nl: vec.Vec<u32>) -> Lines {
+        let mut first = vec.Vec::<usize>.with_capacity(2);
+        first.push(0);
+        first.push(nl.len());
+        return Lines.{ first: first, nl: nl };
+    }
+
     // The 1-based (line, column) of a byte offset of file f.
-    pub fn line_col(&self, f: usize, off: u32) -> (u32, u32) {
-        let lo = self.first.as_slice()[f] as usize;
-        let hi = self.first.as_slice()[f + 1] as usize;
+    pub fn line_col(&self, f: usize, off: u32) -> (u64, u64) {
+        let lo = self.first.as_slice()[f];
+        let hi = self.first.as_slice()[f + 1];
         let nl = &self.nl.as_slice()[lo..hi];
         let c = search.lower_bound(nl, off);
-        let col = if c == 0 then off + 1 else (off - nl[c - 1]);
-        return ((c as% u32) + 1, col);
+        let col = if c == 0 then (off as u64) + 1 else (off - nl[c - 1]) as u64;
+        return ((c as u64) + 1, col);
     }
 }
 
@@ -290,9 +297,9 @@ impl Printer {
         let (line, col) = self.lines.line_col(file as usize, start);
         out.extend_from_slice(ft.path.get(file as usize));
         out.push(58);
-        text.push_u32(out, line);
+        text.push_u64(out, line);
         out.push(58);
-        text.push_u32(out, col);
+        text.push_u64(out, col);
     }
 
     // `{"file":"..","line":L,"col":C,"len":N,"offset":O}`
@@ -301,9 +308,9 @@ impl Printer {
         push_str(out, "{\"file\":");
         push_json_string(out, ft.path.get(file as usize));
         push_str(out, ",\"line\":");
-        text.push_u32(out, line);
+        text.push_u64(out, line);
         push_str(out, ",\"col\":");
-        text.push_u32(out, col);
+        text.push_u64(out, col);
         push_str(out, ",\"len\":");
         text.push_u32(out, size);
         push_str(out, ",\"offset\":");

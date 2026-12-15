@@ -4,6 +4,7 @@ import cg_ext;
 import cg_flow;
 import cg_meta_st;
 import cg_scc;
+import cg_whole;
 import decls;
 import inst;
 import ir.types;
@@ -80,12 +81,16 @@ pub fn solve_flow(s: &mut cg_meta_st.State, ix: &inst.In, loc: &[u32], tab: &mut
     for _ in 0..nt { members.push(vec.Vec::<u32>.new()); }
     for i in 0..s.members.len() {
         let m = s.members.as_slice()[i];
-        let _ = cg_flow.push_unique_u32(&mut members.as_mut_slice()[m.0 as usize], m.1);
+        members.as_mut_slice()[m.0 as usize].push(m.1);
     }
     for ti in 0..nt {
         let p = sort.sort_perm(members.as_slice()[ti].as_slice());
+        let ms = members.as_slice()[ti].as_slice();
         let mut sorted = vec.Vec::<u32>.with_capacity(p.len());
-        for j in 0..p.len() { sorted.push(members.as_slice()[ti].as_slice()[p.as_slice()[j] as usize]); }
+        for j in 0..p.len() {
+            let v = ms[p.as_slice()[j] as usize];
+            if sorted.len() == 0 || sorted.as_slice()[sorted.len() - 1] != v { sorted.push(v); }
+        }
         members.as_mut_slice()[ti] = sorted;
     }
     let mut cover_map = umap.Map.new();
@@ -117,55 +122,79 @@ pub fn solve_flow(s: &mut cg_meta_st.State, ix: &inst.In, loc: &[u32], tab: &mut
     }
     let mut sets = vec.Vec::<vec.Vec<u32>>.new();
     let mut top = vec.Vec::<bool>.new();
+    let mut adj = vec.Vec::<vec.Vec<u32>>.new();
     let mut done_c: usize = 0;
+    let mut done_p: usize = 0;
     let mut passed = umap.Map.new();
     let mut tgts = vec.Vec::<u32>.new();
     let mut src_vals = vec.Vec::<u32>.new();
+    let mut tmp = vec.Vec::<u32>.new();
+    let mut batch_c = vec.Vec::<u32>.new();
+    let mut keys_c = vec.Vec::<u64>.new();
     loop {
         let ns = s.flow.s_top.len();
         while sets.len() < ns { sets.push(vec.Vec::<u32>.new()); }
         while top.len() < ns { top.push(false); }
+        while adj.len() < ns { adj.push(vec.Vec::<u32>.new()); }
         let mut work = vec.Vec::<u32>.new();
         let mut queued = col.filled(ns, false);
-        while done_c < s.flow.c_slot.len() {
-            let sl = s.flow.c_slot.as_slice()[done_c] as usize;
-            let _ = cg_flow.push_unique_u32(&mut sets.as_mut_slice()[sl], s.flow.c_node.as_slice()[done_c]);
-            if !queued.as_slice()[sl] {
-                queued.as_mut_slice()[sl] = true;
-                work.push(sl as% u32);
+        if done_c < s.flow.c_slot.len() {
+            keys_c.clear();
+            for k in done_c..s.flow.c_slot.len() {
+                keys_c.push(search.pair(s.flow.c_slot.as_slice()[k], s.flow.c_node.as_slice()[k]));
             }
-            done_c = done_c + 1;
+            let perm_c = sort.sort_perm(keys_c.as_slice());
+            let mut i: usize = 0;
+            while i < perm_c.len() {
+                let k0 = keys_c.as_slice()[perm_c.as_slice()[i] as usize];
+                let sl = (k0 >> 32) as usize;
+                batch_c.clear();
+                let mut prev = NONE;
+                while i < perm_c.len() {
+                    let kv = keys_c.as_slice()[perm_c.as_slice()[i] as usize];
+                    if (kv >> 32) as usize != sl { break; }
+                    let node = (kv & 0xffff_ffff) as% u32;
+                    if node != prev {
+                        batch_c.push(node);
+                        prev = node;
+                    }
+                    i = i + 1;
+                }
+                if !top.as_slice()[sl] {
+                    let old_len = sets.as_slice()[sl].len();
+                    if old_len == 0 {
+                        sets.as_mut_slice()[sl].extend_from_slice(batch_c.as_slice());
+                    } else {
+                        cg_whole.union_sorted(&mut tmp, sets.as_slice()[sl].as_slice(), batch_c.as_slice());
+                        if tmp.len() != old_len { mem.swap(&mut sets.as_mut_slice()[sl], &mut tmp); }
+                    }
+                    if sets.as_slice()[sl].len() != old_len && !queued.as_slice()[sl] {
+                        queued.as_mut_slice()[sl] = true;
+                        work.push(sl as% u32);
+                    }
+                }
+            }
+            done_c = s.flow.c_slot.len();
         }
         for i in 0..ns {
             if s.flow.s_top.as_slice()[i] && !top.as_slice()[i] {
                 top.as_mut_slice()[i] = true;
+                sets.as_mut_slice()[i].clear();
                 if !queued.as_slice()[i] {
                     queued.as_mut_slice()[i] = true;
                     work.push(i as% u32);
                 }
             }
         }
-        let mut clo = col.filled(ns + 1, 0u32);
-        for i in 0..s.flow.p_from.len() {
-            let a = s.flow.p_from.as_slice()[i] as usize;
-            let cv = clo.as_slice()[a + 1] + 1;
-            clo.as_mut_slice()[a + 1] = cv;
-        }
-        for i in 0..ns {
-            let cv = clo.as_slice()[i + 1] + clo.as_slice()[i];
-            clo.as_mut_slice()[i + 1] = cv;
-        }
-        let mut fill = col.filled(ns, 0u32);
-        let mut cto = col.filled(s.flow.p_from.len(), 0u32);
-        for i in 0..s.flow.p_from.len() {
-            let a = s.flow.p_from.as_slice()[i] as usize;
-            let fv = fill.as_slice()[a];
-            cto.as_mut_slice()[(clo.as_slice()[a] + fv) as usize] = s.flow.p_to.as_slice()[i];
-            fill.as_mut_slice()[a] = fv + 1;
-            if !queued.as_slice()[a] {
+        while done_p < s.flow.p_from.len() {
+            let a = s.flow.p_from.as_slice()[done_p] as usize;
+            let b = s.flow.p_to.as_slice()[done_p];
+            adj.as_mut_slice()[a].push(b);
+            if (top.as_slice()[a] || sets.as_slice()[a].len() > 0) && !queued.as_slice()[a] {
                 queued.as_mut_slice()[a] = true;
                 work.push(a as% u32);
             }
+            done_p = done_p + 1;
         }
         while work.len() > 0 {
             let u = work.as_slice()[work.len() - 1] as usize;
@@ -173,13 +202,29 @@ pub fn solve_flow(s: &mut cg_meta_st.State, ix: &inst.In, loc: &[u32], tab: &mut
             queued.as_mut_slice()[u] = false;
             let utop = top.as_slice()[u];
             src_vals.clear();
-            src_vals.extend_from_slice(sets.as_slice()[u].as_slice());
-            for e in clo.as_slice()[u] as usize..clo.as_slice()[u + 1] as usize {
-                let d_sl = cto.as_slice()[e] as usize;
-                let mut chg = utop && !top.as_slice()[d_sl];
-                if chg { top.as_mut_slice()[d_sl] = true; }
-                for q in 0..src_vals.len() {
-                    if cg_flow.push_unique_u32(&mut sets.as_mut_slice()[d_sl], src_vals.as_slice()[q]) { chg = true; }
+            if !utop { src_vals.extend_from_slice(sets.as_slice()[u].as_slice()); }
+            let dsts = adj.as_slice()[u].as_slice();
+            for e in 0..dsts.len() {
+                let d_sl = dsts[e] as usize;
+                let mut chg = false;
+                if utop {
+                    if !top.as_slice()[d_sl] {
+                        top.as_mut_slice()[d_sl] = true;
+                        sets.as_mut_slice()[d_sl].clear();
+                        chg = true;
+                    }
+                } else if !top.as_slice()[d_sl] && src_vals.len() > 0 {
+                    let old_len = sets.as_slice()[d_sl].len();
+                    if old_len == 0 {
+                        sets.as_mut_slice()[d_sl].extend_from_slice(src_vals.as_slice());
+                        chg = true;
+                    } else {
+                        cg_whole.union_sorted(&mut tmp, sets.as_slice()[d_sl].as_slice(), src_vals.as_slice());
+                        if tmp.len() != old_len {
+                            mem.swap(&mut sets.as_mut_slice()[d_sl], &mut tmp);
+                            chg = true;
+                        }
+                    }
                 }
                 if chg && !queued.as_slice()[d_sl] {
                     queued.as_mut_slice()[d_sl] = true;

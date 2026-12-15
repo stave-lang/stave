@@ -7,6 +7,7 @@
 // most once. The relocations and rows added after a definition belong to it, so each symbol's
 // relocations and rows are one run of their columns, in the order added.
 import ir.bytes;
+import ir.umap;
 import prims.col;
 import prims.ragged;
 import prims.xxhash;
@@ -140,6 +141,9 @@ pub struct Image {
     w_col: vec.Vec<u32>,
     file_dir: ragged.Ragged<u8>,
     file_name: ragged.Ragged<u8>,
+    file_map: umap.Map,
+    file_heads: vec.Vec<u32>,
+    file_next: vec.Vec<u32>,
     // the shared libraries of `DT_NEEDED`, in order; none: a static image
     needed: ragged.Ragged<u8>,
     // the symbol defined last: relocations and rows go to it
@@ -174,6 +178,9 @@ impl Image {
             w_col: vec.Vec::<u32>.new(),
             file_dir: ragged.Ragged::<u8>.new(),
             file_name: ragged.Ragged::<u8>.new(),
+            file_map: umap.Map.new(),
+            file_heads: vec.Vec::<u32>.new(),
+            file_next: vec.Vec::<u32>.new(),
             needed: ragged.Ragged::<u8>.new(),
             open: NONE,
         };
@@ -322,12 +329,20 @@ impl Image {
 
     // Adds a source file to the line table (an existing one returns its id).
     pub fn add_file(&mut self, dir: &[u8], name: &[u8]) -> u32 {
-        for f in 0..self.file_dir.rows() {
-            if self.file_dir.row(f).eq(dir) && self.file_name.row(f).eq(name) { return f as% u32; }
+        let h = ((xxhash.hash32(dir, 0) as u64) << 32) | (xxhash.hash32(name, 1) as u64);
+        let bkt = self.file_map.insert(h, self.file_heads.len() as% u32);
+        if (bkt as usize) == self.file_heads.len() { self.file_heads.push(NONE); }
+        let mut f = self.file_heads.as_slice()[bkt as usize];
+        while f != NONE {
+            if self.file_dir.row(f as usize).eq(dir) && self.file_name.row(f as usize).eq(name) { return f; }
+            f = self.file_next.as_slice()[f as usize];
         }
+        let id = col.ids(self.file_dir.rows());
         self.file_dir.push_row(dir);
         self.file_name.push_row(name);
-        return col.ids(self.file_dir.rows() - 1);
+        self.file_next.push(self.file_heads.as_slice()[bkt as usize]);
+        self.file_heads.as_mut_slice()[bkt as usize] = id;
+        return id;
     }
 
     pub fn needed_count(&self) -> usize {

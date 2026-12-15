@@ -12,33 +12,60 @@ import witness;
 
 const NONE: u32 = idx.NONE;
 
-fn sort_u32(xs: &mut [u32]) {
-    let n = xs.len();
-    for i in 1..n {
-        let k = xs[i];
-        let mut j = i;
-        while j > 0 && xs[j - 1] > k {
-            xs[j] = xs[j - 1];
-            j = j - 1;
-        }
-        xs[j] = k;
+fn less_at(a: &[u32], b: &[u32], has_b: bool, i: usize, j: usize) -> bool {
+    if a[i] != a[j] { return a[i] < a[j]; }
+    return has_b && b[i] < b[j];
+}
+
+fn swap_at(a: &mut [u32], b: &mut [u32], has_b: bool, i: usize, j: usize) {
+    let ta = a[i];
+    a[i] = a[j];
+    a[j] = ta;
+    if has_b {
+        let tb = b[i];
+        b[i] = b[j];
+        b[j] = tb;
     }
 }
 
-fn sort_pairs(a: &mut [u32], b: &mut [u32]) {
-    let n = a.len();
-    for i in 1..n {
-        let ka = a[i];
-        let kb = b[i];
-        let mut j = i;
-        while j > 0 && (a[j - 1] > ka || (a[j - 1] == ka && b[j - 1] > kb)) {
-            a[j] = a[j - 1];
-            b[j] = b[j - 1];
-            j = j - 1;
-        }
-        a[j] = ka;
-        b[j] = kb;
+fn sift_down(a: &mut [u32], b: &mut [u32], has_b: bool, start: usize, end: usize) {
+    let mut root = start;
+    loop {
+        let left = root * 2 + 1;
+        if left >= end { break; }
+        let mut big = root;
+        if less_at(a, b, has_b, big, left) { big = left; }
+        let right = left + 1;
+        if right < end && less_at(a, b, has_b, big, right) { big = right; }
+        if big == root { break; }
+        swap_at(a, b, has_b, root, big);
+        root = big;
     }
+}
+
+fn sort_u32_with(a: &mut [u32], b: &mut [u32], has_b: bool) {
+    let n = a.len();
+    if n < 2 { return; }
+    let mut i = n / 2;
+    while i > 0 {
+        i = i - 1;
+        sift_down(a, b, has_b, i, n);
+    }
+    let mut end = n;
+    while end > 1 {
+        end = end - 1;
+        swap_at(a, b, has_b, 0, end);
+        sift_down(a, b, has_b, 0, end);
+    }
+}
+
+fn sort_u32(xs: &mut [u32]) {
+    let mut empty = [0u32; 0];
+    sort_u32_with(xs, &mut empty, false);
+}
+
+fn sort_pairs(a: &mut [u32], b: &mut [u32]) {
+    sort_u32_with(a, b, true);
 }
 
 pub fn contains_u32(xs: &[u32], v: u32) -> bool {
@@ -48,12 +75,16 @@ pub fn contains_u32(xs: &[u32], v: u32) -> bool {
     return false;
 }
 
-fn sorted_count(xs: &[u32], g: u32) -> usize {
-    let mut c: usize = 0;
-    for i in 0..xs.len() {
-        if xs[i] == g { c = c + 1; }
+fn sorted_contains(xs: &[u32], v: u32) -> bool {
+    let mut lo: usize = 0;
+    let mut hi = xs.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let x = xs[mid];
+        if x == v { return true; }
+        if x < v { lo = mid + 1; } else { hi = mid; }
     }
-    return c;
+    return false;
 }
 
 fn body_inst_rows(m: &model.Module, f: usize) -> (vec.Vec<u32>, vec.Vec<u32>) {
@@ -349,6 +380,8 @@ fn remove_in(m: &mut model.Module, checked: &[witness.Checked], whole: bool) -> 
     let mut ret_k = vec.Vec::<u32>.new();
     let mut ret_i = vec.Vec::<u32>.new();
     let mut ret_g = vec.Vec::<u32>.new();
+    let mut cf_rows = vec.Vec::<vec.Vec<u32>>.with_capacity(checked.len());
+    for _ in 0..checked.len() { cf_rows.push(vec.Vec::<u32>.new()); }
     let mut to = vec.Vec::<u32>.new();
     let mut named = vec.Vec::<u32>.new();
     for k in 0..checked.len() {
@@ -374,23 +407,32 @@ fn remove_in(m: &mut model.Module, checked: &[witness.Checked], whole: bool) -> 
             }
         }
         if to.len() == 0 { continue; }
+        cf_rows.as_mut_slice()[k] = rows;
         sort_u32(to.as_mut_slice());
         f_refs.clear();
         collect_func_refs(&*m, cf, &mut f_refs);
         named.clear();
         for j in 0..f_refs.len() {
             let g = f_refs.as_slice()[j];
-            if contains_u32(to.as_slice(), g) { named.push(g); }
+            if sorted_contains(to.as_slice(), g) { named.push(g); }
         }
         sort_u32(named.as_mut_slice());
-        let mut last = NONE;
-        for j in 0..to.len() {
-            let g = to.as_slice()[j];
-            if last != g && sorted_count(to.as_slice(), g) == sorted_count(named.as_slice(), g) {
+        let ts = to.as_slice();
+        let ns = named.as_slice();
+        let mut ti: usize = 0;
+        let mut ni: usize = 0;
+        while ti < ts.len() {
+            let g = ts[ti];
+            let mut t_end = ti + 1;
+            while t_end < ts.len() && ts[t_end] == g { t_end = t_end + 1; }
+            while ni < ns.len() && ns[ni] < g { ni = ni + 1; }
+            let n_start = ni;
+            while ni < ns.len() && ns[ni] == g { ni = ni + 1; }
+            if t_end - ti == ni - n_start {
                 out.proved_caller.push(checked[k].func);
                 out.proved_callee.push(g);
             }
-            last = g;
+            ti = t_end;
         }
     }
     sort_pairs(out.proved_caller.as_mut_slice(), out.proved_callee.as_mut_slice());
@@ -413,12 +455,12 @@ fn remove_in(m: &mut model.Module, checked: &[witness.Checked], whole: bool) -> 
     let mut tmp_kind = vec.Vec::<u8>.new();
     let mut tmp_id = vec.Vec::<u32>.new();
     for j in 0..ret_k.len() {
-        let cf = checked[ret_k.as_slice()[j] as usize].func as usize;
+        let k = ret_k.as_slice()[j] as usize;
+        let cf = checked[k].func as usize;
         let g = ret_g.as_slice()[j] as usize;
         let to_id = target.as_slice()[g];
         if to_id == NONE || !m.has_body(cf) { continue; }
-        let (rows, _) = body_inst_rows(&*m, cf);
-        let row = rows.as_slice()[ret_i.as_slice()[j] as usize] as usize;
+        let row = cf_rows.as_slice()[k].as_slice()[ret_i.as_slice()[j] as usize] as usize;
         let ol = m.ins_opnd_lo.as_slice()[row] as usize;
         let on = m.ins_opnd_n.as_slice()[row] as usize;
         tmp_kind.clear();
@@ -476,6 +518,7 @@ fn remove_in(m: &mut model.Module, checked: &[witness.Checked], whole: bool) -> 
     let mut o = model.Module.new();
     let mut dead = vec.Vec::<u32>.new();
     let mut quiet = vec.Vec::<u32>.new();
+    let mut insts_sorted = vec.Vec::<u32>.new();
     let empty_u32 = vec.Vec::<u32>.new();
     let mut empty_mut = vec.Vec::<u32>.new();
     for f in 0..n {
@@ -498,9 +541,12 @@ fn remove_in(m: &mut model.Module, checked: &[witness.Checked], whole: bool) -> 
         if itself {
             dead.extend_from_slice(c.entry.as_slice());
         } else {
+            insts_sorted.clear();
+            insts_sorted.extend_from_slice(c.insts.as_slice());
+            sort_u32(insts_sorted.as_mut_slice());
             for j in 0..c.entry.len() {
                 let q = c.entry.as_slice()[j];
-                if !contains_u32(c.insts.as_slice(), q) { quiet.push(q); }
+                if !sorted_contains(insts_sorted.as_slice(), q) { quiet.push(q); }
             }
         }
         sort_u32(quiet.as_mut_slice());

@@ -918,3 +918,59 @@ test fn slice_ptr_must_match_slice_element_type() {
     ];
     debug.assert(load.load(text(&ok_cases).as_slice()).ok(), "matching slice.ptr variants verify at opt");
 }
+
+test fn verify_many_static_refs_and_switch_cases() {
+    let mut st_hdr = vec.Vec::<u8>.new();
+    bytes.push_str(&mut st_hdr, "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 64\ntype t1 array t0 1024\nstr s0 \"hi\"\nstatic 0 t1 m.TBL\n");
+    let mut st_ok = vec.Vec::<u8>.new();
+    st_ok.extend_from_slice(st_hdr.as_slice());
+    for k in 0usize..128 {
+        bytes.push_str(&mut st_ok, "data 0 ");
+        bytes.push_u32(&mut st_ok, (k * 64 + 8) as% u32);
+        bytes.push_str(&mut st_ok, " x0102030405060708\n");
+    }
+    let mut st_refs = vec.Vec::<u8>.new();
+    for k in 0usize..128 {
+        bytes.push_str(&mut st_refs, "ref 0 ");
+        bytes.push_u32(&mut st_refs, (k * 64) as% u32);
+        bytes.push_str(&mut st_refs, " s0 0\n");
+    }
+    st_ok.extend_from_slice(st_refs.as_slice());
+    debug.assert(load.load(st_ok.as_slice()).ok(), "128 interleaved static refs and nonzero data verify cleanly");
+
+    let mut st_bad = vec.Vec::<u8>.new();
+    st_bad.extend_from_slice(st_hdr.as_slice());
+    for k in 0usize..128 {
+        bytes.push_str(&mut st_bad, "data 0 ");
+        if k == 100 {
+            bytes.push_u32(&mut st_bad, (k * 64 + 3) as% u32);
+            bytes.push_str(&mut st_bad, " x01\n");
+        } else {
+            bytes.push_u32(&mut st_bad, (k * 64 + 8) as% u32);
+            bytes.push_str(&mut st_bad, " x0102030405060708\n");
+        }
+    }
+    st_bad.extend_from_slice(st_refs.as_slice());
+    let lb = load.load(st_bad.as_slice());
+    debug.assert(first_has(&lb, "address word at 6400 is misplaced"), "nonzero data inside ref word rejected");
+
+    let mut sw_ok = vec.Vec::<u8>.new();
+    bytes.push_str(&mut sw_ok, "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 32\nfn @0 m.sw(t0) -> t0 {\nb0(%0: t0):\n  switch %0");
+    for k in 0usize..200 {
+        bytes.push_str(&mut sw_ok, " ");
+        bytes.push_u32(&mut sw_ok, k as% u32);
+        bytes.push_str(&mut sw_ok, ":b1()");
+    }
+    bytes.push_str(&mut sw_ok, " _:b2()\nb1():\n  ret 1\nb2():\n  ret 2\n}\n");
+    debug.assert(load.load(sw_ok.as_slice()).ok(), "200 distinct switch cases verify cleanly");
+
+    let mut sw_dup = vec.Vec::<u8>.new();
+    bytes.push_str(&mut sw_dup, "stave.ir 4 \"x86_64-linux-v2\" release checked\ntype t0 int u 32\nfn @0 m.sw(t0) -> t0 {\nb0(%0: t0):\n  switch %0");
+    for k in 0usize..200 {
+        bytes.push_str(&mut sw_dup, " ");
+        bytes.push_u32(&mut sw_dup, (if k == 199 then 0 else k) as% u32);
+        bytes.push_str(&mut sw_dup, ":b1()");
+    }
+    bytes.push_str(&mut sw_dup, " _:b2()\nb1():\n  ret 1\nb2():\n  ret 2\n}\n");
+    debug.assert(first_has(&load.load(sw_dup.as_slice()), "duplicate switch case"), "duplicate switch case rejected");
+}

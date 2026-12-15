@@ -71,8 +71,11 @@ pub fn normalize_bytes(b: &[u8]) -> vec.Vec<u8> {
         if is_dot(c) { continue; }
         if is_dotdot(c) {
             if keep.len() > 0 {
-                let _ = keep.pop();
-                continue;
+                let (ps, pe) = *keep.get_ref(keep.len() - 1);
+                if !is_dotdot(&b[ps..pe]) {
+                    let _ = keep.pop();
+                    continue;
+                }
             }
         }
         keep.push((s, e));

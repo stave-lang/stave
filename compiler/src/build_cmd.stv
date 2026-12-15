@@ -1430,7 +1430,7 @@ fn observe(d: &diag.Diags, rows: &[u32], ft: &diag_out.FileTable, set: &source.S
         } else {
             let (ln, _) = lines.line_col(f as usize, d.start.as_slice()[i]);
             ob.file.push_row(ft.path.get(f as usize));
-            ob.line.push(ln);
+            ob.line.push(if ln > 0xffff_ffff then 0xffff_ffffu32 else ln as% u32);
         }
     }
     return ob;

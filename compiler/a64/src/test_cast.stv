@@ -433,4 +433,40 @@ test fn cast_helpers_and_faults() {
     mem.swap(&mut a, &mut g.a);
     let code = a.finish().unwrap();
     debug.assert(code.code.len() >= 32, "cast helpers emit valid A64 words");
+
+    let sh_ld = parse_raw_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "decl d0 struct t.S",
+        "decl d1 enum t.O1",
+        "decl d2 enum t.O2",
+        "decl d3 enum t.E3",
+        "type t0 int u 32",
+        "type t1 adt d0",
+        "type t2 adt d1",
+        "type t3 adt d2",
+        "type t4 adt d3",
+        "shape t1 struct t0",
+        "shape t2 enum | | t0",
+        "shape t3 enum | t0 |",
+        "shape t4 enum | | t0 | t0 t0",
+        "fn @0 t.sh(t0) -> t0 {",
+        "b0(%0: t0):",
+        "  ret %0",
+        "}",
+    ]);
+    let sh_cx = cg.Ctx.new(&sh_ld.m, false, features.baseline(sh_ld.m.target));
+    let mut sh_an = analysis.Analysis.new();
+    let mut sh_walk = layout.MaskWalk.new();
+    sh_an.run(&sh_ld.m, &sh_cx.layouts, &mut sh_walk, sh_cx.tys.as_slice(), false, 0).unwrap();
+    let sh_g = cg.Cg.with_analysis(&sh_ld.m, &sh_cx, 0, sh_an, false);
+    debug.assert(cast.option_shape(&sh_g, 1).is_none(), "struct is not option_shape");
+    match cast.option_shape(&sh_g, 2) {
+        Option.Some((n, s, p)) => { debug.assert(n == 0 && s == 1 && p == 0, "None-first option shape"); }
+        Option.None => { debug.assert(false, "expected option shape for t2"); }
+    }
+    match cast.option_shape(&sh_g, 3) {
+        Option.Some((n, s, p)) => { debug.assert(n == 1 && s == 0 && p == 0, "Some-first option shape"); }
+        Option.None => { debug.assert(false, "expected option shape for t3"); }
+    }
+    debug.assert(cast.option_shape(&sh_g, 4).is_none(), "3-variant enum is not option_shape");
 }

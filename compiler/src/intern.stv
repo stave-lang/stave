@@ -125,25 +125,10 @@ fn order3(a: &[u8], b: &[u8]) -> i32 {
     return text.cmp(a, b);
 }
 
-// Where t is or belongs in `reps`, the candidates of distinct strings in byte order: the
-// position of the first one not less than t, and whether it is equal to t.
-fn find(bytes: &[u8], co: &[u32], reps: &[u32], t: &[u8]) -> (usize, bool) {
-    let mut lo: usize = 0;
-    let mut hi: usize = reps.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let r = reps[mid] as usize;
-        let o = order3(&bytes[co[r] as usize..co[r + 1] as usize], t);
-        if o == 0 { return (mid, true); }
-        if o < 0 { lo = mid + 1; } else { hi = mid; }
-    }
-    return (lo, false);
-}
-
 // The candidates at the sorted positions lo..hi share one hash. Gives each the ordinal of its
 // string among the run's distinct strings in byte order (`local[lo..hi]`), and returns how many
-// distinct strings there are. `reps` is scratch; candidate k is `bytes[co[k]..co[k + 1]]`.
-fn split_run(bytes: &[u8], co: &[u32], order: &[u32], lo: usize, hi: usize, local: &mut [u32], reps: &mut vec.Vec<u32>) -> u32 {
+// distinct strings there are. Candidate k is `bytes[co[k]..co[k + 1]]`.
+fn split_run(bytes: &[u8], co: &[u32], order: &[u32], lo: usize, hi: usize, local: &mut [u32]) -> u32 {
     // the usual run: every candidate equals the first, one string, ordinal 0 (`local` is 0 on entry)
     let h0 = order[lo] as usize;
     let head = &bytes[co[h0] as usize..co[h0 + 1] as usize];
@@ -154,27 +139,29 @@ fn split_run(bytes: &[u8], co: &[u32], order: &[u32], lo: usize, hi: usize, loca
         j = j + 1;
     }
     if j == hi { return 1; }
-    reps.clear();
-    for k in lo..hi {
-        let cand = order[k];
-        let cu = cand as usize;
-        let (at, same) = find(bytes, co, reps.as_slice(), &bytes[co[cu] as usize..co[cu + 1] as usize]);
-        if same { continue; }
-        reps.push(cand);
-        let s = reps.as_mut_slice();
-        let mut j = s.len() - 1;
-        while j > at {
-            s[j] = s[j - 1];
-            j = j - 1;
+    let m = hi - lo;
+    let perm = text.sorted(m, fn(a: u32, b: u32) -> bool {
+        let ca = order[lo + a as usize] as usize;
+        let cb = order[lo + b as usize] as usize;
+        return order3(&bytes[co[ca] as usize..co[ca + 1] as usize], &bytes[co[cb] as usize..co[cb + 1] as usize]) < 0;
+    });
+    let ps = perm.as_slice();
+    let mut ord: u32 = 0;
+    let first_idx = ps[0] as usize;
+    let first_c = order[lo + first_idx] as usize;
+    let mut prev = &bytes[co[first_c] as usize..co[first_c + 1] as usize];
+    local[lo + first_idx] = 0;
+    for p in 1..m {
+        let idx = ps[p] as usize;
+        let c = order[lo + idx] as usize;
+        let cur = &bytes[co[c] as usize..co[c + 1] as usize];
+        if !cur.eq(prev) {
+            ord = ord + 1;
+            prev = cur;
         }
-        s[at] = cand;
+        local[lo + idx] = ord;
     }
-    for k in lo..hi {
-        let cu = order[k] as usize;
-        let (at, _) = find(bytes, co, reps.as_slice(), &bytes[co[cu] as usize..co[cu + 1] as usize]);
-        local[k] = at as% u32;
-    }
-    return reps.len() as% u32;
+    return ord + 1;
 }
 
 // The table of the distinct texts of `c`, by rank of (hash, bytes), and the id of each text.
@@ -200,14 +187,13 @@ pub fn rank(c: &Cands) -> Table {
     // the ordinal of each sorted position's string within its run, and the strings per run
     let mut local = col.filled(n, 0u32);
     let mut ndist = col.filled(nr, 1u32);
-    let mut reps = vec.Vec::<u32>.new();
     {
         let ls = local.as_mut_slice();
         let nd = ndist.as_mut_slice();
         for r in 0..nr {
             let lo = rs[r] as usize;
             let hi = rs[r + 1] as usize;
-            if hi - lo > 1 { nd[r] = split_run(bytes, co, ord, lo, hi, ls, &mut reps); }
+            if hi - lo > 1 { nd[r] = split_run(bytes, co, ord, lo, hi, ls); }
         }
     }
 

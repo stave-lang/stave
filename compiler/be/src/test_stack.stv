@@ -307,3 +307,62 @@ test fn depth_rules() {
     debug.assert(stack.max_d(a, b).why == stack.W_CYCLE, "no bound wins");
     debug.assert(stack.max_d(c, b).at == 4, "the first without a bound");
 }
+
+// Multi-hop chain and cycle of non-code nodes inside an SCC reaching both an acyclic leaf and
+// another cycle component.
+test fn non_code_chain_and_cycle_in_component() {
+    let t = [
+        "main @0",
+        "node 0",
+        "node 1 rec",
+        "node 2",
+        "node 3",
+        "node 4",
+        "node 5",
+        "edge 0 1 call",
+        "edge 1 1 call",
+        "edge 1 2 call",
+        "edge 2 3 call",
+        "edge 3 4 call",
+        "edge 4 2 call",
+        "edge 4 5 call",
+        "nodes @0 0",
+        "nodes @1 1",
+        "nodes @2 2",
+        "nodes @3 3",
+        "nodes @4 4",
+        "nodes @5 5",
+        "fn @0 main.main() {",
+        "b0():",
+        "  call () @1",
+        "  ret",
+        "}",
+        "fn @1 main.a() {",
+        "b0():",
+        "  ret",
+        "}",
+        "fn @2 main.t1()",
+        "fn @3 main.t2()",
+        "fn @4 main.t3()",
+        "fn @5 main.leaf() {",
+        "b0():",
+        "  ret",
+        "}",
+    ];
+    expect(
+        &t,
+        &["8 0 1", "32 0 1", "0 0 0", "0 0 0", "0 0 0", "128 0 1"],
+        &[
+            "fns 6 nodes 6",
+            "members 4 g1 g2 g3 g4",
+            "slots 1",
+            "slot 0 f1 128",
+            "main !rec:g1 184",
+            "threads 0",
+            "alt 0",
+            "signal 0",
+            "table 0 8392888 0",
+            "rtable 128",
+        ],
+    );
+}

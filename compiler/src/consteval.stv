@@ -5571,21 +5571,168 @@ fn settle(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, c
 
 // ---------- Value Pass ----------
 
-rec fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev, first: usize, last: usize, owner: u32) -> u8 {
+// Frame saved across a nested `SK_INDEX` evaluation inside `value`.
+struct ValueFrame {
+    row: usize,
+    last: usize,
+    owner: u32,
+    skip: usize,
+    step_s: usize,
+    st_end: usize,
+    cur_v: u32,
+}
+
+fn value_index_step(cx: &mut Cx, tree: &ast.Ast, ev: &Ev, s: usize, cur_v: u32) -> (bool, u32) {
+    let sa = ev.s_a.as_slice()[s];
+    let sb = ev.s_b.as_slice()[s];
+    let ie = sa as usize + ev.lo;
+    let (ineg, imag) = cx.consts.scalar_of(ev.vid.as_slice()[sa as usize]);
+    let vk = cx.consts.kind_of(cur_v);
+    if vk == VK_AGG {
+        let kids = cx.consts.agg_kids(cur_v);
+        let n = kids.len() as u64;
+        if ineg || imag >= n {
+            cx.rep.add(EV_INDEX, ev.it, tree.tok.as_slice()[ie], tree.tok_end.as_slice()[ie] - 1, sb, n as% u32);
+            return (false, NONE);
+        }
+        return (true, kids[imag as usize]);
+    }
+    if vk == VK_REP {
+        let (elem_v, len) = cx.consts.rep_parts(cur_v);
+        if ineg || imag >= len {
+            cx.rep.add(EV_INDEX, ev.it, tree.tok.as_slice()[ie], tree.tok_end.as_slice()[ie] - 1, sb, len as% u32);
+            return (false, NONE);
+        }
+        return (true, elem_v);
+    }
+    return (false, NONE);
+}
+
+fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet, cut: &items.Items, ds: &decls.Decls, ev: &mut Ev, first: usize, last: usize, owner: u32) -> u8 {
     let base = ev.base;
+    let mut stack = vec.Vec::<ValueFrame>.new();
+    let mut row = first;
+    let mut cur_last = last;
+    let mut cur_owner = owner;
     let mut skip = first;
-    for row in first..last + 1 {
-        if row < skip { continue; }
+    let mut resuming = false;
+    let mut res_s: usize = 0;
+    let mut res_end: usize = 0;
+    let mut res_cur_v: u32 = NONE;
+    loop {
+        if !resuming {
+            if row > cur_last {
+                match stack.pop() {
+                    Option.None => { return CV_OK; }
+                    Option.Some(f) => {
+                        row = f.row;
+                        cur_last = f.last;
+                        cur_owner = f.owner;
+                        skip = f.skip;
+                        resuming = true;
+                        res_s = f.step_s;
+                        res_end = f.st_end;
+                        res_cur_v = f.cur_v;
+                    }
+                }
+                continue;
+            }
+            if row < skip {
+                row = row + 1;
+                continue;
+            }
+            let x0 = row - ev.lo;
+            let ty0 = ev.nty.as_slice()[x0];
+            if ty0 == NO_TY || ev.own.as_slice()[x0] != cur_owner {
+                row = row + 1;
+                continue;
+            }
+        }
         let x = row - ev.lo;
-        let ty = ev.nty.as_slice()[x];
-        if ty == NO_TY || ev.own.as_slice()[x] != owner { continue; }
-        if !ev.done.as_slice()[x] {
+        if resuming || !ev.done.as_slice()[x] {
             let l = ev.lit.as_slice()[x];
             let k = kind(tree, row);
             let ks = tree.kids.row(row);
-            let tt = ty as% u32;
+            let tt = ev.nty.as_slice()[x] as% u32;
             let fm = ev.form.as_slice()[x];
-            if l == L_INT {
+            if resuming || (l == 0 && fm == F_STEPS) {
+                let mut s0: usize = 0;
+                let mut st_end: usize = 0;
+                let mut cur_v = NONE;
+                if resuming {
+                    resuming = false;
+                    let (ok, nv) = value_index_step(cx, tree, ev, res_s, res_cur_v);
+                    if !ok { return CV_FAIL; }
+                    cur_v = nv;
+                    s0 = res_s + 1;
+                    st_end = res_end;
+                } else {
+                    let a = ev.aux.as_slice()[x];
+                    let st_lo = (a >> 32) as usize;
+                    let st_cnt = (a & 0xffff_ffff) as usize;
+                    s0 = st_lo;
+                    st_end = st_lo + st_cnt;
+                    if ev.ctor_cur != NONE && ev.ctor_row == row {
+                        cur_v = ev.ctor_cur;
+                        ev.s_kind.as_mut_slice()[ev.ctor_step] = SK_KNOWN;
+                        ev.s_a.as_mut_slice()[ev.ctor_step] = cur_v;
+                        s0 = ev.ctor_step + 1;
+                        ev.ctor_cur = NONE;
+                    }
+                }
+                let mut pushed = false;
+                for s in s0..st_end {
+                    let sk = ev.s_kind.as_slice()[s];
+                    let sa = ev.s_a.as_slice()[s];
+                    let sb = ev.s_b.as_slice()[s];
+                    let sc = ev.s_c.as_slice()[s];
+                    if sk == SK_KNOWN {
+                        cur_v = sa;
+                    } else if sk == SK_NODE {
+                        cur_v = ev.vid.as_slice()[sa as usize];
+                    } else if sk == SK_PART {
+                        if cx.consts.kind_of(cur_v) != VK_AGG { return CV_FAIL; }
+                        let kids = cx.consts.agg_kids(cur_v);
+                        if (sa as usize) >= kids.len() { return CV_FAIL; }
+                        cur_v = kids[sa as usize];
+                    } else if sk == SK_INDEX {
+                        stack.push(ValueFrame.{ row: row, last: cur_last, owner: cur_owner, skip: skip, step_s: s, st_end: st_end, cur_v: cur_v });
+                        let ie = sa as usize + ev.lo;
+                        let child_first = ie - tree.size.as_slice()[ie] as usize;
+                        cur_owner = row as% u32;
+                        row = child_first;
+                        cur_last = ie;
+                        skip = child_first;
+                        pushed = true;
+                        break;
+                    } else if sk == SK_VARIANT {
+                        let mut kids = vec.Vec::<u32>.with_capacity(sc as usize);
+                        for q in 0..sc as usize {
+                            let kc = ev.s_kids.as_slice()[sb as usize + q] as usize;
+                            kids.push(ev.vid.as_slice()[kc]);
+                        }
+                        cur_v = cx.consts.push_variant(sa, kids.as_slice());
+                    } else if sk == SK_STRUCT {
+                        let is_enum = (sa & 0x8000_0000) != 0;
+                        let vi = sa & 0x7fff_ffff;
+                        let fn_ = (sc >> 16) as usize;
+                        let given = (sc & 0xffff) as usize;
+                        let mut kids = col.filled(fn_, NONE);
+                        for q in 0..given {
+                            let kc = ev.s_kids.as_slice()[sb as usize + q] as usize;
+                            let fi = ev.s_flds.as_slice()[sb as usize + q] as usize;
+                            kids.as_mut_slice()[fi] = ev.vid.as_slice()[kc];
+                        }
+                        cur_v = if is_enum then cx.consts.push_variant(vi, kids.as_slice()) else cx.consts.push_agg(kids.as_slice());
+                    } else if sk == SK_CTOR {
+                        ev.ctor_row = row;
+                        ev.ctor_step = s;
+                        return CV_CTOR;
+                    }
+                }
+                if pushed { continue; }
+                ev.vid.as_mut_slice()[x] = cur_v;
+            } else if l == L_INT {
                 ev.vid.as_mut_slice()[x] = cx.consts.push_int(ev.lneg.as_slice()[x], ev.lmag.as_slice()[x]);
             } else if l == L_FLOAT {
                 let ff = cx.tab.a_of(tt);
@@ -5616,83 +5763,6 @@ rec fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet
                     kids.push(ev.vid.as_slice()[base + ks[j] as usize - ev.lo]);
                 }
                 ev.vid.as_mut_slice()[x] = cx.consts.push_agg(kids.as_slice());
-            } else if fm == F_STEPS {
-                let a = ev.aux.as_slice()[x];
-                let st_lo = (a >> 32) as usize;
-                let st_cnt = (a & 0xffff_ffff) as usize;
-                let mut s0 = st_lo;
-                let mut cur_v = NONE;
-                if ev.ctor_cur != NONE && ev.ctor_row == row {
-                    cur_v = ev.ctor_cur;
-                    ev.s_kind.as_mut_slice()[ev.ctor_step] = SK_KNOWN;
-                    ev.s_a.as_mut_slice()[ev.ctor_step] = cur_v;
-                    s0 = ev.ctor_step + 1;
-                    ev.ctor_cur = NONE;
-                }
-                for s in s0..st_lo + st_cnt {
-                    let sk = ev.s_kind.as_slice()[s];
-                    let sa = ev.s_a.as_slice()[s];
-                    let sb = ev.s_b.as_slice()[s];
-                    let sc = ev.s_c.as_slice()[s];
-                    if sk == SK_KNOWN {
-                        cur_v = sa;
-                    } else if sk == SK_NODE {
-                        cur_v = ev.vid.as_slice()[sa as usize];
-                    } else if sk == SK_PART {
-                        if cx.consts.kind_of(cur_v) != VK_AGG { return CV_FAIL; }
-                        let kids = cx.consts.agg_kids(cur_v);
-                        if (sa as usize) >= kids.len() { return CV_FAIL; }
-                        cur_v = kids[sa as usize];
-                    } else if sk == SK_INDEX {
-                        let ie = sa as usize + ev.lo;
-                        let r = value(cx, tree, t, set, cut, ds, ev, ie - tree.size.as_slice()[ie] as usize, ie, row as% u32);
-                        if r != CV_OK { return r; }
-                        let (ineg, imag) = cx.consts.scalar_of(ev.vid.as_slice()[sa as usize]);
-                        let vk = cx.consts.kind_of(cur_v);
-                        if vk == VK_AGG {
-                            let kids = cx.consts.agg_kids(cur_v);
-                            let n = kids.len() as u64;
-                            if ineg || imag >= n {
-                                cx.rep.add(EV_INDEX, ev.it, tree.tok.as_slice()[ie], tree.tok_end.as_slice()[ie] - 1, sb, n as% u32);
-                                return CV_FAIL;
-                            }
-                            cur_v = kids[imag as usize];
-                        } else if vk == VK_REP {
-                            let (elem_v, len) = cx.consts.rep_parts(cur_v);
-                            if ineg || imag >= len {
-                                cx.rep.add(EV_INDEX, ev.it, tree.tok.as_slice()[ie], tree.tok_end.as_slice()[ie] - 1, sb, len as% u32);
-                                return CV_FAIL;
-                            }
-                            cur_v = elem_v;
-                        } else {
-                            return CV_FAIL;
-                        }
-                    } else if sk == SK_VARIANT {
-                        let mut kids = vec.Vec::<u32>.with_capacity(sc as usize);
-                        for q in 0..sc as usize {
-                            let kc = ev.s_kids.as_slice()[sb as usize + q] as usize;
-                            kids.push(ev.vid.as_slice()[kc]);
-                        }
-                        cur_v = cx.consts.push_variant(sa, kids.as_slice());
-                    } else if sk == SK_STRUCT {
-                        let is_enum = (sa & 0x8000_0000) != 0;
-                        let vi = sa & 0x7fff_ffff;
-                        let fn_ = (sc >> 16) as usize;
-                        let given = (sc & 0xffff) as usize;
-                        let mut kids = col.filled(fn_, NONE);
-                        for q in 0..given {
-                            let kc = ev.s_kids.as_slice()[sb as usize + q] as usize;
-                            let fi = ev.s_flds.as_slice()[sb as usize + q] as usize;
-                            kids.as_mut_slice()[fi] = ev.vid.as_slice()[kc];
-                        }
-                        cur_v = if is_enum then cx.consts.push_variant(vi, kids.as_slice()) else cx.consts.push_agg(kids.as_slice());
-                    } else if sk == SK_CTOR {
-                        ev.ctor_row = row;
-                        ev.ctor_step = s;
-                        return CV_CTOR;
-                    }
-                }
-                ev.vid.as_mut_slice()[x] = cur_v;
             } else if k == K_IF {
                 let c = base + ks[0] as usize - ev.lo;
                 let (_, cm) = cx.consts.scalar_of(ev.vid.as_slice()[c]);
@@ -5802,21 +5872,22 @@ rec fn value(cx: &mut Cx, tree: &ast.Ast, t: &lex.Tokens, set: &source.SourceSet
         // Re-apply short-circuit skips even for already-evaluated nodes so `CV_CTOR` resumption
         // skips dead branches identically to the initial pass.
         let p = cx.parent.as_slice()[row];
-        if p == NONE || p as usize > last { continue; }
-        let pk = kind(tree, p as usize);
-        let pks = tree.kids.row(p as usize);
-        if pk == K_IF && pks.len() == 3 {
-            let (_, vm) = cx.consts.scalar_of(ev.vid.as_slice()[x]);
-            let next_skip = if row == base + pks[0] as usize && vm == 0 then base + pks[1] as usize + 1 else if row == base + pks[1] as usize then base + pks[2] as usize + 1 else 0;
-            if next_skip > skip { skip = next_skip; }
+        if p != NONE && p as usize <= cur_last {
+            let pk = kind(tree, p as usize);
+            let pks = tree.kids.row(p as usize);
+            if pk == K_IF && pks.len() == 3 {
+                let (_, vm) = cx.consts.scalar_of(ev.vid.as_slice()[x]);
+                let next_skip = if row == base + pks[0] as usize && vm == 0 then base + pks[1] as usize + 1 else if row == base + pks[1] as usize then base + pks[2] as usize + 1 else 0;
+                if next_skip > skip { skip = next_skip; }
+            }
+            if (pk == K_AND || pk == K_OR) && pks.len() > 1 {
+                let (_, vm) = cx.consts.scalar_of(ev.vid.as_slice()[x]);
+                let next_skip = if (vm == 1) == (pk == K_OR) then base + pks[pks.len() - 1] as usize + 1 else 0;
+                if next_skip > skip { skip = next_skip; }
+            }
         }
-        if (pk == K_AND || pk == K_OR) && pks.len() > 1 {
-            let (_, vm) = cx.consts.scalar_of(ev.vid.as_slice()[x]);
-            let next_skip = if (vm == 1) == (pk == K_OR) then base + pks[pks.len() - 1] as usize + 1 else 0;
-            if next_skip > skip { skip = next_skip; }
-        }
+        row = row + 1;
     }
-    return CV_OK;
 }
 
 // ---------- Scalar & Float Arithmetic / Casts ----------

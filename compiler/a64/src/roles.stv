@@ -11,6 +11,9 @@ import be.link;
 import ir.bytes;
 import ir.known;
 import ir.model;
+import prims.hindex;
+import prims.xxhash;
+import std.idx;
 import std.mem;
 import std.vec;
 
@@ -44,6 +47,7 @@ pub struct Roles {
     pub stack_table_sym: u32,
     pub reserve_sym: u32,
     pub fmod_sym: u32,
+    pub copy_raw_fn: u32,
     pub fn_sites: vec.Vec<u32>,
     pub line_file: vec.Vec<u32>,
     pub line_line: vec.Vec<u32>,
@@ -89,6 +93,7 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
     let kt = known.Table.new();
     let trap_k = kt.find(mem.str_bytes("runtime.panic.trap"));
     let cpu_k = kt.find(mem.str_bytes("runtime.cpu.init"));
+    let copy_raw_k = kt.find(mem.str_bytes("std.slice.copy_raw"));
 
     let mut r = Roles.{
         release: release,
@@ -108,6 +113,7 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
         stack_table_sym: base + ROLE_STACK_TABLE,
         reserve_sym: base + ROLE_RESERVE_TABLE,
         fmod_sym: base + ROLE_FMOD,
+        copy_raw_fn: profile.NONE,
         fn_sites: vec.Vec::<u32>.with_capacity(nf),
         line_file: vec.Vec::<u32>.with_capacity(m.site_line.len()),
         line_line: vec.Vec::<u32>.with_capacity(m.site_line.len()),
@@ -125,6 +131,9 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
         if has_b && r.cpu_init_sym == profile.NONE && cpu_k != profile.NONE && fk == cpu_k {
             r.cpu_init_sym = f as% u32;
         }
+        if has_b && r.copy_raw_fn == profile.NONE && copy_raw_k != profile.NONE && fk == copy_raw_k {
+            r.copy_raw_fn = f as% u32;
+        }
         r.fn_sites.push(m.fn_site.as_slice()[f]);
     }
 
@@ -139,22 +148,36 @@ pub fn ctx(m: &model.Module, release: bool, baseline: u64) -> Roles {
         r.static_sym.push((nf + k) as% u32);
     }
 
-    let mut files = vec.Vec::<u32>.new();
-    for s in 0..m.site_line.len() {
+    let n_sites = m.site_line.len();
+    let mut keys = vec.Vec::<u64>.with_capacity(n_sites);
+    for s in 0..n_sites {
         let path = m.site_file.row(s);
-        let mut at = files.len();
-        for j in 0..files.len() {
-            if link.same_file(m.site_file.row(files.as_slice()[j] as usize), path) {
-                at = j;
-                break;
-            }
+        let sp = link.split_file(path);
+        let dir = link.dir_part(path, sp);
+        let name = &path[sp..path.len()];
+        keys.push(((xxhash.hash32(dir, 0) as u64) << 32) | (xxhash.hash32(name, 1) as u64));
+    }
+    let ix = hindex.HashIndex.build(keys.as_slice());
+    let mut next_file: u32 = 0;
+    for s in 0..n_sites {
+        let path = m.site_file.row(s);
+        let key = keys.as_slice()[s];
+        let mut j = ix.probe(key);
+        while j != idx.NONE && !link.same_file(m.site_file.row(j as usize), path) {
+            j = ix.probe_after(key, j);
         }
-        if at == files.len() { files.push(s as% u32); }
-        r.line_file.push(at as% u32);
+        let mut id: u32 = 0;
+        if (j as usize) == s {
+            id = next_file;
+            next_file = next_file + 1;
+        } else {
+            id = r.line_file.as_slice()[j as usize];
+        }
+        r.line_file.push(id);
         r.line_line.push(m.site_line.as_slice()[s]);
         r.line_col.push(m.site_col.as_slice()[s]);
     }
-    r.file_count = files.len() as% u32;
+    r.file_count = next_file;
     return r;
 }
 

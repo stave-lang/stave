@@ -256,12 +256,23 @@ fn stave_files_bytes(dir: &[u8]) -> vec.Vec<string.String> {
     return sorted;
 }
 
-rec fn walk(dir: &[u8], prefix: &str, depth: usize, out: &mut vec.Vec<string.String>) {
+struct WalkFrame {
+    dir: vec.Vec<u8>,
+    prefix: string.String,
+    depth: usize,
+    names: vec.Vec<string.String>,
+    kinds: vec.Vec<io.Kind>,
+    order: vec.Vec<u32>,
+    pos: usize,
+}
+
+fn push_walk(stack: &mut vec.Vec<WalkFrame>, dir: vec.Vec<u8>, prefix: string.String, depth: usize) {
     if depth > MAX_DIR_DEPTH { return; }
-    let entries = match io.read_dir_bytes(dir) {
+    let entries = match io.read_dir_bytes(dir.as_slice()) {
         Result.Ok(v) => v,
         Result.Err(_) => vec.Vec::<io.DirEntry>.new(),
     };
+    if entries.len() == 0 { return; }
     // names that are not UTF-8 are left out (stage0 reads them lossily)
     let mut names = vec.Vec::<string.String>.new();
     let mut kinds = vec.Vec::<io.Kind>.new();
@@ -277,19 +288,48 @@ rec fn walk(dir: &[u8], prefix: &str, depth: usize, out: &mut vec.Vec<string.Str
             Result.Err(_) => {}
         }
     }
+    if names.len() == 0 { return; }
     let order = text.sorted(names.len(), fn(a: u32, b: u32) -> bool {
         return text.cmp(names.get_ref(a as usize).as_bytes(), names.get_ref(b as usize).as_bytes()) < 0;
     });
-    for k in 0..order.len() {
-        let i = order.as_slice()[k] as usize;
-        let name = names.get_ref(i);
-        let kind = *kinds.get_ref(i);
-        let rel = if mem.str_bytes(prefix).len() == 0 then dup(name) else paths.join(prefix, name.as_str());
-        if kind.is_dir() {
-            let sub = paths.join_bytes(dir, name.as_bytes());
-            walk(sub.as_slice(), rel.as_str(), depth + 1, out);
-        } else if kind.is_file() && text.ends_with(name.as_bytes(), mem.str_bytes(".stv")) {
-            out.push(rel);
+    stack.push(WalkFrame.{ dir: dir, prefix: prefix, depth: depth, names: names, kinds: kinds, order: order, pos: 0 });
+}
+
+fn step_walk(f: &mut WalkFrame, out: &mut vec.Vec<string.String>) -> Option<(vec.Vec<u8>, string.String, usize)> {
+    let k = f.pos;
+    f.pos = k + 1;
+    let i = f.order.as_slice()[k] as usize;
+    let name = f.names.get_ref(i);
+    let kind = *f.kinds.get_ref(i);
+    let rel = if f.prefix.len() == 0 then dup(name) else paths.join(f.prefix.as_str(), name.as_str());
+    if kind.is_dir() {
+        let sub = paths.join_bytes(f.dir.as_slice(), name.as_bytes());
+        return Option.Some((sub, rel, f.depth + 1));
+    }
+    if kind.is_file() && text.ends_with(name.as_bytes(), mem.str_bytes(".stv")) {
+        out.push(rel);
+    }
+    return Option.None;
+}
+
+fn walk(dir: &[u8], prefix: &str, depth: usize, out: &mut vec.Vec<string.String>) {
+    let mut d = vec.Vec::<u8>.with_capacity(dir.len());
+    d.extend_from_slice(dir);
+    let mut stack = vec.Vec::<WalkFrame>.new();
+    push_walk(&mut stack, d, string.String.from_str(prefix), depth);
+    while stack.len() > 0 {
+        let top = stack.len() - 1;
+        if stack.as_slice()[top].pos >= stack.as_slice()[top].order.len() {
+            stack.truncate(top);
+            continue;
+        }
+        let next = step_walk(stack.get_mut(top), out);
+        match next {
+            Option.Some(sub) => {
+                let (sd, sp, sdepth) = sub;
+                push_walk(&mut stack, sd, sp, sdepth);
+            }
+            Option.None => {}
         }
     }
 }

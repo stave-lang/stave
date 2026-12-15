@@ -884,41 +884,6 @@ impl Calc {
     }
 }
 
-// What runs below a call of y, with `acyc` the depths below members so far: a member with code
-// counts `ENTRY`; a member without code stands for the call itself, so what it calls counts,
-// through any chain of such nodes; any other node its depth.
-fn below_call(g: &Graph, acyc: &[u64], y: u32, work: &mut vec.Vec<u32>, seen: &mut vec.Vec<bool>, touched: &mut vec.Vec<u32>) -> u64 {
-    let mut d: u64 = 0;
-    work.clear();
-    work.push(y);
-    seen[y as usize] = true;
-    touched.push(y);
-    while work.len() > 0 {
-        let top = work.len() - 1;
-        let z = work[top] as usize;
-        work.truncate(top);
-        if g.in_cycle(z) && !g.code[z] {
-            for k in g.start[z] as usize..g.start[z + 1] as usize {
-                let w = g.to[k];
-                if !seen[w as usize] {
-                    seen[w as usize] = true;
-                    touched.push(w);
-                    work.push(w);
-                }
-            }
-        } else if g.in_cycle(z) {
-            if ENTRY > d { d = ENTRY; }
-        } else if acyc[z] > d {
-            d = acyc[z];
-        }
-    }
-    for k in 0..touched.len() {
-        seen[touched[k] as usize] = false;
-    }
-    touched.clear();
-    return d;
-}
-
 // The bound of every stack of graph g of module m: `frame`, `traps` per fn (what its code takes
 // of the stack, whether it calls `runtime.panic.trap`), `main` the fn of `main`.
 pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main: u32) -> Report {
@@ -992,15 +957,47 @@ pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main:
         if utraps[x] { leaf0[x] = trap_leaf; }
     }
 
+    // Reverse edges between non-code members of the same cycle component for per-round propagation.
+    let mut rev_start = col.filled(total + 1, 0u32);
+    for u in 0..total {
+        if !g.in_cycle(u) || g.code[u] { continue; }
+        let cu = g.comp[u];
+        for e in g.start[u] as usize..g.start[u + 1] as usize {
+            let w = g.to[e] as usize;
+            if g.in_cycle(w) && !g.code[w] && g.comp[w] == cu {
+                rev_start[w + 1] = rev_start[w + 1] + 1;
+            }
+        }
+    }
+    for x in 0..total {
+        rev_start[x + 1] = rev_start[x + 1] + rev_start[x];
+    }
+    let mut rev_to = col.filled(rev_start[total] as usize, 0u32);
+    let mut rev_cur = vec.Vec::<u32>.with_capacity(total);
+    rev_cur.extend_from_slice(&rev_start.as_slice()[0..total]);
+    for u in 0..total {
+        if !g.in_cycle(u) || g.code[u] { continue; }
+        let cu = g.comp[u];
+        for e in g.start[u] as usize..g.start[u + 1] as usize {
+            let w = g.to[e] as usize;
+            if g.in_cycle(w) && !g.code[w] && g.comp[w] == cu {
+                let at = rev_cur[w] as usize;
+                rev_to[at] = u as% u32;
+                rev_cur[w] = (at + 1) as% u32;
+            }
+        }
+    }
+
     // nodes sinks first: by component, which numbers every callee's component below its caller's
     let order = sort.sort_perm(g.comp.as_slice());
     let mut reserve = col.filled(g.nslots, 0u64);
     let mut acyc = col.filled(total, 0u64);
     let mut next = col.filled(g.nslots, 0u64);
     let mut work = vec.Vec::<u32>.new();
-    let mut seen = col.filled(total, false);
-    let mut touched = vec.Vec::<u32>.new();
-    for _round in 0..RESERVE_ROUNDS {
+    let mut done_round = col.filled(total, 0u32);
+    let mut cyc_nodes = vec.Vec::<u32>.new();
+    let mut cyc_seeds = vec.Vec::<u64>.new();
+    for round in 0..RESERVE_ROUNDS {
         // each pass starts from nothing: a value of the pass before is never read
         for s in 0..next.len() {
             next[s] = 0;
@@ -1008,41 +1005,94 @@ pub fn compute(g: &Graph, m: &model.Module, frame: &[u32], traps: &[bool], main:
         for x in 0..total {
             acyc[x] = 0;
         }
-        for k in 0..order.len() {
-            let x = order[k] as usize;
-            if g.in_cycle(x) && !g.code[x] {
-                let mut d: u64 = 0;
-                for e in g.start[x] as usize..g.start[x + 1] as usize {
-                    let b = below_call(g, acyc.as_slice(), g.to[e], &mut work, &mut seen, &mut touched);
-                    if b > d { d = b; }
-                }
-                acyc[x] = d;
-            } else if g.in_cycle(x) {
-                acyc[x] = ENTRY;
-                let mut r = known_bytes(leaf0[x]);
-                for e in g.start[x] as usize..g.start[x + 1] as usize {
-                    if !g.plain(x, e) || g.alt[g.to[e] as usize] {
-                        let b = below_call(g, acyc.as_slice(), g.to[e], &mut work, &mut seen, &mut touched);
-                        if b > r { r = b; }
-                    }
-                }
-                let fs = g.funcs_of.row(x);
-                for j in 0..fs.len() {
-                    let s = g.slots[fs[j] as usize];
-                    if s != NO_SLOT && r > next[s as usize] { next[s as usize] = r; }
-                }
-            } else {
-                let mut d = known_bytes(leaf0[x]);
-                let fs = g.funcs_of.row(x);
+        let rtag = (round + 1) as% u32;
+        let mut k: usize = 0;
+        while k < order.len() {
+            let x0 = order[k] as usize;
+            if !g.in_cycle(x0) {
+                let mut d = known_bytes(leaf0[x0]);
+                let fs = g.funcs_of.row(x0);
                 for j in 0..fs.len() {
                     let s = g.slots[fs[j] as usize];
                     if s != NO_SLOT && reserve[s as usize] > d { d = reserve[s as usize]; }
                 }
-                for e in g.start[x] as usize..g.start[x + 1] as usize {
+                for e in g.start[x0] as usize..g.start[x0 + 1] as usize {
                     let y = g.to[e] as usize;
                     if acyc[y] > d { d = acyc[y]; }
                 }
-                acyc[x] = c.weight[x] +| d;
+                acyc[x0] = c.weight[x0] +| d;
+                k = k + 1;
+                continue;
+            }
+            let comp_id = g.comp[x0];
+            let k0 = k;
+            while k < order.len() && g.comp[order[k] as usize] == comp_id {
+                k = k + 1;
+            }
+            // Solve all non-code members of this component once in descending boundary-depth order.
+            cyc_nodes.clear();
+            cyc_seeds.clear();
+            for j in k0..k {
+                let u = order[j] as usize;
+                if g.code[u] { continue; }
+                let mut d: u64 = 0;
+                for e in g.start[u] as usize..g.start[u + 1] as usize {
+                    let w = g.to[e] as usize;
+                    if g.in_cycle(w) && g.code[w] {
+                        if ENTRY > d { d = ENTRY; }
+                    } else if !g.in_cycle(w) || g.comp[w] != comp_id {
+                        if acyc[w] > d { d = acyc[w]; }
+                    }
+                }
+                cyc_nodes.push(u as% u32);
+                cyc_seeds.push(d);
+            }
+            if cyc_nodes.len() > 0 {
+                let sp = sort.sort_perm(cyc_seeds.as_slice());
+                let mut si = sp.len();
+                while si > 0 {
+                    si = si - 1;
+                    let idx_u = sp[si] as usize;
+                    let val = cyc_seeds[idx_u];
+                    if val == 0 { break; }
+                    let root = cyc_nodes[idx_u] as usize;
+                    if done_round[root] == rtag { continue; }
+                    done_round[root] = rtag;
+                    acyc[root] = val;
+                    work.clear();
+                    work.push(root as% u32);
+                    while work.len() > 0 {
+                        let top = work.len() - 1;
+                        let z = work[top] as usize;
+                        work.truncate(top);
+                        for re in rev_start[z] as usize..rev_start[z + 1] as usize {
+                            let p = rev_to[re] as usize;
+                            if done_round[p] != rtag {
+                                done_round[p] = rtag;
+                                acyc[p] = val;
+                                work.push(p as% u32);
+                            }
+                        }
+                    }
+                }
+            }
+            for j in k0..k {
+                let x = order[j] as usize;
+                if !g.code[x] { continue; }
+                acyc[x] = ENTRY;
+                let mut r = known_bytes(leaf0[x]);
+                for e in g.start[x] as usize..g.start[x + 1] as usize {
+                    if !g.plain(x, e) || g.alt[g.to[e] as usize] {
+                        let y = g.to[e] as usize;
+                        let b = if g.in_cycle(y) && g.code[y] then ENTRY else acyc[y];
+                        if b > r { r = b; }
+                    }
+                }
+                let fs = g.funcs_of.row(x);
+                for fj in 0..fs.len() {
+                    let s = g.slots[fs[fj] as usize];
+                    if s != NO_SLOT && r > next[s as usize] { next[s as usize] = r; }
+                }
             }
         }
         let mut same = true;

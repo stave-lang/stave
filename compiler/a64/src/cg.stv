@@ -13,6 +13,7 @@ import be.link;
 import ir.arith;
 import ir.bytes;
 import ir.model;
+import ir.umap;
 import ir.vtypes;
 import std.mem;
 import std.vec;
@@ -222,6 +223,8 @@ pub struct Ctx {
     pub stack_table_sym: u32,
     pub reserve_sym: u32,
     pub fmod_sym: u32,
+    pub copy_raw_fn: u32,
+    pub shape_rows: vec.Vec<u32>,
     pub fn_sites: vec.Vec<u32>,
     pub line_file: vec.Vec<u32>,
     pub line_line: vec.Vec<u32>,
@@ -233,6 +236,7 @@ impl Ctx {
     pub fn from_roles(m: &model.Module, r: roles.Roles) -> Ctx {
         let layouts = layout.Layouts.compute(m);
         let tys = abi.classify_all(m, &layouts);
+        let shape_rows = vtypes.shape_rows(m);
         let roles.Roles.{
             release,
             baseline,
@@ -251,6 +255,7 @@ impl Ctx {
             stack_table_sym,
             reserve_sym,
             fmod_sym,
+            copy_raw_fn,
             fn_sites,
             line_file,
             line_line,
@@ -278,6 +283,8 @@ impl Ctx {
             stack_table_sym: stack_table_sym,
             reserve_sym: reserve_sym,
             fmod_sym: fmod_sym,
+            copy_raw_fn: copy_raw_fn,
+            shape_rows: shape_rows,
             fn_sites: fn_sites,
             line_file: line_file,
             line_line: line_line,
@@ -351,6 +358,7 @@ pub view struct Cg {
     pub clock: u32,
     pub labels: vec.Vec<asm.Label>,
     pub traps: vec.Vec<Trap>,
+    trap_map: umap.Map,
     // RPO index (`an.rpo_of[blk]`) and emission index (`0..an.emit.len()`) of the current block.
     pub cur: u32,
     pub at: usize,
@@ -421,6 +429,7 @@ impl Cg {
             clock: 0,
             labels: vec.Vec::<asm.Label>.new(),
             traps: vec.Vec::<Trap>.new(),
+            trap_map: umap.Map.new(),
             cur: 0,
             at: 0,
             hint: NOREG,
@@ -1256,14 +1265,15 @@ impl Cg {
     // ---- traps, source lines, and scratch copies ----
 
     pub fn trap(&mut self, kind: u8, site: u32) -> asm.Label {
-        let ts = self.traps.as_slice();
-        for idx in 0..ts.len() {
-            if ts[idx].kind == kind && ts[idx].site == site {
-                return ts[idx].label;
-            }
+        let key = ((kind as u64) << 32) | (site as u64);
+        let existing = self.trap_map.get(key);
+        if existing != NONE {
+            return self.traps.as_slice()[existing as usize].label;
         }
+        let idx = self.traps.len() as% u32;
         let l = self.a.new_label();
         self.traps.push(Trap.{ kind: kind, site: site, label: l });
+        let _ = self.trap_map.insert(key, idx);
         return l;
     }
 

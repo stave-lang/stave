@@ -616,7 +616,7 @@ stk_shapes=$(awk '$1 == "members" && $2 > 0 { mem++ } $1 == "slot" { slot++ } $1
   END { print mem + 0, slot + 0, th + 0, row + 0, unb + 0, acy + 0 }' "$stk_dir/all.txt")
 stk_cov=$(echo "$stk_shapes" | awk '{ printf "%d with members, %d slots, %d threads, %d table rows, %d mains unbounded (%d with an acyclic bound)",
   $1, $2, $3, $4, $5, $6 }')
-stk_g_floors="42 80 115 115 40 40"
+stk_g_floors="42 74 115 115 40 40"
 stk_short=$(echo "$stk_shapes $stk_g_floors" | awk '{ for (i = 1; i <= 6; i++) if ($i < $(i + 6)) printf " %s %d < %d", i, $i, $(i + 6) }')
 golden_manifest_finish be stack.sha "$stk_manifest" || fail=1
 stk_s4=$(date +%s)

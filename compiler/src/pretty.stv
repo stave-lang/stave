@@ -713,7 +713,12 @@ impl Work {
                 }
                 if has_comments { sep = SEP_NEWLINE; }
                 glued = sep == SEP_NONE;
-                if !relex_ok(f, last.as_slice(), glued, ts, te, ck, &mut self.buf, &mut self.got_kind, &mut self.got_start) {
+                let mut ok = relex_ok(f, last.as_slice(), glued, ts, te, ck, &mut self.buf, &mut self.got_kind, &mut self.got_start);
+                if ok && glued && ck == terminals.T_DOT && i + 1 < e && g.lo(i + 1) == g.hi(i + 1) {
+                    let (ns, ne) = f.span(i + 1);
+                    if dot_strands_next(f, last.as_slice(), ts, te, ns, ne, f.kinds[i + 1], &mut self.buf, &mut self.got_kind, &mut self.got_start) { ok = false; }
+                }
+                if !ok {
                     glued = !glued;
                     if has_comments || !relex_ok(f, last.as_slice(), glued, ts, te, ck, &mut self.buf, &mut self.got_kind, &mut self.got_start) { return false; }
                 }
@@ -782,6 +787,24 @@ fn top_level_comments(out: &mut vec.Vec<u8>, marks: &mut vec.Vec<usize>, g: &Gap
         }
         push_comment(out, g, src, c);
     }
+}
+
+// Whether gluing `.` after `last` leaves token `ns..ne` (`nk`) unable to re-lex either glued
+// to `.` or separated from it by a space.
+fn dot_strands_next(f: &File, last: &[Emitted], ts: usize, te: usize, ns: usize, ne: usize, nk: u8, buf: &mut vec.Vec<u8>, kinds: &mut vec.Vec<u8>, starts: &mut vec.Vec<u32>) -> bool {
+    let mut next_last = [Emitted.{ s: 0, e: 0, kind: 0, after_dot: false, glued: false }; 2];
+    let nl = last.len();
+    let dot_em = Emitted.{ s: ts, e: te, kind: terminals.T_DOT, after_dot: false, glued: true };
+    let nlen: usize = if nl == 0 then 1 else 2;
+    if nl == 0 {
+        next_last[0] = dot_em;
+    } else {
+        next_last[0] = last[nl - 1];
+        next_last[1] = dot_em;
+    }
+    if relex_ok(f, &next_last[0..nlen], true, ns, ne, nk, buf, kinds, starts) { return false; }
+    if relex_ok(f, &next_last[0..nlen], false, ns, ne, nk, buf, kinds, starts) { return false; }
+    return true;
 }
 
 // Whether appending the token at src[s..e] (kind `kind`) after the last emitted tokens, glued

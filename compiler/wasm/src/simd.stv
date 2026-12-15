@@ -717,6 +717,49 @@ fn store_mask_lane_from_bit(cx: &mut isel.Cx, dst32: u32, j: u32, w: u32, bit_lo
     }
 }
 
+fn pack_mask_bits_into(cx: &mut isel.Cx, m_o: usize, mt: u32, ms: VShape, is_i64: bool, dst: u32) {
+    if ms.native {
+        push_v128(cx, m_o, mt);
+        cx.op_fd(by_w(ms.w, FD_I8X16_BITMASK, FD_I16X8_BITMASK, FD_I32X4_BITMASK, FD_I64X2_BITMASK));
+        if is_i64 { cx.op(isel.OP_I64_EXTEND_I32_U); }
+        cx.local_set(dst);
+        return;
+    }
+    let src32 = vec_addr32(cx, m_o, mt, 0);
+    if is_i64 {
+        cx.i64_const(0);
+        cx.local_set(dst);
+        for j in 0..ms.k {
+            cx.local_get(dst);
+            load_lane_at(cx, src32, j * ms.w, 1, false, false);
+            cx.i32_const(1);
+            cx.op(isel.OP_I32_AND);
+            cx.op(isel.OP_I64_EXTEND_I32_U);
+            if j > 0 {
+                cx.i64_const(j as i64);
+                cx.op(isel.OP_I64_SHL);
+            }
+            cx.op(isel.OP_I64_OR);
+            cx.local_set(dst);
+        }
+        return;
+    }
+    cx.i32_const(0);
+    cx.local_set(dst);
+    for j in 0..ms.k {
+        cx.local_get(dst);
+        load_lane_at(cx, src32, j * ms.w, 1, false, false);
+        cx.i32_const(1);
+        cx.op(isel.OP_I32_AND);
+        if j > 0 {
+            cx.i32_const(j as% i32);
+            cx.op(isel.OP_I32_SHL);
+        }
+        cx.op(isel.OP_I32_OR);
+        cx.local_set(dst);
+    }
+}
+
 fn emit_mask_op(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
     if op == tk.IR_T_MASK_DOT_TO_BITS {
         let mt = cx.oty(ol);
@@ -724,52 +767,7 @@ fn emit_mask_op(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
         if !ok { return; }
         let dst = cx.val_local.as_slice()[res as usize];
         let is_i64_res = abi.repr_of(cx.m, cx.l, ty).kind == abi.RK_I64;
-        if ms.native {
-            push_v128(cx, ol, mt);
-            cx.op_fd(by_w(ms.w, FD_I8X16_BITMASK, FD_I16X8_BITMASK, FD_I32X4_BITMASK, FD_I64X2_BITMASK));
-            if is_i64_res { cx.op(isel.OP_I64_EXTEND_I32_U); }
-            cx.local_set(dst);
-            return;
-        }
-        let src32 = vec_addr32(cx, ol, mt, 0);
-        if is_i64_res {
-            let acc = cx.scratch_i64();
-            cx.i64_const(0);
-            cx.local_set(acc);
-            for j in 0..ms.k {
-                cx.local_get(acc);
-                load_lane_at(cx, src32, j * ms.w, 1, false, false);
-                cx.i32_const(1);
-                cx.op(isel.OP_I32_AND);
-                cx.op(isel.OP_I64_EXTEND_I32_U);
-                if j > 0 {
-                    cx.i64_const(j as i64);
-                    cx.op(isel.OP_I64_SHL);
-                }
-                cx.op(isel.OP_I64_OR);
-                cx.local_set(acc);
-            }
-            cx.local_get(acc);
-            cx.local_set(dst);
-            return;
-        }
-        let acc = cx.scratch_i32();
-        cx.i32_const(0);
-        cx.local_set(acc);
-        for j in 0..ms.k {
-            cx.local_get(acc);
-            load_lane_at(cx, src32, j * ms.w, 1, false, false);
-            cx.i32_const(1);
-            cx.op(isel.OP_I32_AND);
-            if j > 0 {
-                cx.i32_const(j as% i32);
-                cx.op(isel.OP_I32_SHL);
-            }
-            cx.op(isel.OP_I32_OR);
-            cx.local_set(acc);
-        }
-        cx.local_get(acc);
-        cx.local_set(dst);
+        pack_mask_bits_into(cx, ol, mt, ms, is_i64_res, dst);
         return;
     }
 
@@ -2782,45 +2780,54 @@ fn check_contiguous_bounds(cx: &mut isel.Cx, has_len: bool, len64: u32, idx64: u
     cx.trap_if_nz(isel.PK_BOUNDS);
 }
 
-fn mask_bits32(cx: &mut isel.Cx, m_o: usize, mt: u32, ms: VShape) -> u32 {
-    let bits = cx.scratch_i32();
-    if ms.native {
-        push_v128(cx, m_o, mt);
-        cx.op_fd(by_w(ms.w, FD_I8X16_BITMASK, FD_I16X8_BITMASK, FD_I32X4_BITMASK, FD_I64X2_BITMASK));
-        cx.local_set(bits);
-        return bits;
+fn mask_bits(cx: &mut isel.Cx, m_o: usize, mt: u32, ms: VShape) -> (u32, bool) {
+    let is_i64 = ms.k > 32;
+    let bits = if is_i64 then cx.scratch_i64() else cx.scratch_i32();
+    pack_mask_bits_into(cx, m_o, mt, ms, is_i64, bits);
+    return (bits, is_i64);
+}
+
+fn push_mask_nonzero(cx: &mut isel.Cx, bits: u32, is_i64: bool) {
+    cx.local_get(bits);
+    if is_i64 {
+        cx.i64_const(0);
+        cx.op(isel.OP_I64_NE);
     }
-    let m32 = vec_addr32(cx, m_o, mt, 0);
-    cx.i32_const(0);
-    cx.local_set(bits);
-    for j in 0..ms.k {
-        cx.local_get(bits);
-        load_lane_at(cx, m32, j * ms.w, 1, false, false);
-        cx.i32_const(1);
+}
+
+fn push_mask_lane_test(cx: &mut isel.Cx, bits: u32, is_i64: bool, j: u32) {
+    cx.local_get(bits);
+    if is_i64 {
+        cx.i64_const((1u64 << (j as u64)) as% i64);
+        cx.op(isel.OP_I64_AND);
+        cx.i64_const(0);
+        cx.op(isel.OP_I64_NE);
+    } else {
+        cx.i32_const(1i32 << (j as% i32));
         cx.op(isel.OP_I32_AND);
-        if j > 0 {
-            cx.i32_const(j as% i32);
-            cx.op(isel.OP_I32_SHL);
-        }
-        cx.op(isel.OP_I32_OR);
-        cx.local_set(bits);
     }
-    return bits;
 }
 
 // Traps Bounds iff active lanes exist and `idx64 + highest_active_lane >= len64`.
-fn check_masked_bounds(cx: &mut isel.Cx, len64: u32, idx64: u32, bits32: u32) {
-    cx.local_get(bits32);
+fn check_masked_bounds(cx: &mut isel.Cx, len64: u32, idx64: u32, bits: u32, is_i64: bool) {
+    push_mask_nonzero(cx, bits, is_i64);
     cx.begin_block(isel.OP_IF);
     cx.local_get(idx64);
     cx.local_get(len64);
     cx.op(isel.OP_I64_GE_U);
     cx.trap_if_nz(isel.PK_BOUNDS);
-    cx.i32_const(31);
-    cx.local_get(bits32);
-    cx.op(isel.OP_I32_CLZ);
-    cx.op(isel.OP_I32_SUB);
-    cx.op(isel.OP_I64_EXTEND_I32_U);
+    if is_i64 {
+        cx.i64_const(63);
+        cx.local_get(bits);
+        cx.op(isel.OP_I64_CLZ);
+        cx.op(isel.OP_I64_SUB);
+    } else {
+        cx.i32_const(31);
+        cx.local_get(bits);
+        cx.op(isel.OP_I32_CLZ);
+        cx.op(isel.OP_I32_SUB);
+        cx.op(isel.OP_I64_EXTEND_I32_U);
+    }
     cx.local_get(len64);
     cx.local_get(idx64);
     cx.op(isel.OP_I64_SUB);
@@ -2840,8 +2847,8 @@ fn emit_vec_load(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
     if op == tk.IR_T_VEC_DOT_LOAD_MASKED {
         let mt = cx.oty(ol + 2);
         let (_, ms) = shape_of(cx, mt);
-        let bits = mask_bits32(cx, ol + 2, mt, ms);
-        check_masked_bounds(cx, len64, idx64, bits);
+        let (bits, is_i64) = mask_bits(cx, ol + 2, mt, ms);
+        check_masked_bounds(cx, len64, idx64, bits, is_i64);
         let src32 = push_mem_addr32(cx, base64, idx64, sh.w);
         if sh.native && ms.native {
             let dst = cx.val_local.as_slice()[res as usize];
@@ -2893,12 +2900,10 @@ fn emit_vec_load(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
         cx.i32_const(0);
         cx.i32_const(sh.size as% i32);
         cx.emit_memory_fill();
-        cx.local_get(bits);
+        push_mask_nonzero(cx, bits, is_i64);
         cx.begin_block(isel.OP_IF);
         for j in 0..sh.k {
-            cx.local_get(bits);
-            cx.i32_const(1i32 << (j as% i32));
-            cx.op(isel.OP_I32_AND);
+            push_mask_lane_test(cx, bits, is_i64, j);
             cx.begin_block(isel.OP_IF);
             load_lane_at(cx, src32, j * sh.w, sh.w, false, sh.is_float);
             store_stack_lane(cx, dst32, j * sh.w, sh.w, sh.is_float);
@@ -2935,16 +2940,14 @@ fn emit_vec_store(cx: &mut isel.Cx, op: u16, ol: usize) {
     if op == tk.IR_T_VEC_DOT_STORE_MASKED {
         let mt = cx.oty(ol + 3);
         let (_, ms) = shape_of(cx, mt);
-        let bits = mask_bits32(cx, ol + 3, mt, ms);
-        check_masked_bounds(cx, len64, idx64, bits);
+        let (bits, is_i64) = mask_bits(cx, ol + 3, mt, ms);
+        check_masked_bounds(cx, len64, idx64, bits, is_i64);
         let dst32 = push_mem_addr32(cx, base64, idx64, sh.w);
         let val32 = vec_addr32(cx, ol + 2, vt, 64);
-        cx.local_get(bits);
+        push_mask_nonzero(cx, bits, is_i64);
         cx.begin_block(isel.OP_IF);
         for j in 0..sh.k {
-            cx.local_get(bits);
-            cx.i32_const(1i32 << (j as% i32));
-            cx.op(isel.OP_I32_AND);
+            push_mask_lane_test(cx, bits, is_i64, j);
             cx.begin_block(isel.OP_IF);
             load_lane_at(cx, val32, j * sh.w, sh.w, false, sh.is_float);
             store_stack_lane(cx, dst32, j * sh.w, sh.w, sh.is_float);
@@ -3184,6 +3187,19 @@ fn fma_shr128_sticky(g: &mut FmaAsm, hi_l: u32, lo_l: u32, cnt_l: u32, s64_l: u3
     g.op(isel.OP_I64_NE);
     g.op(isel.OP_I64_EXTEND_I32_U);
     g.lset(tmp_l);
+    g.lget(s64_l);
+    g.i64c(0);
+    g.op(isel.OP_I64_EQ);
+    g.begin_if(abi.VT_VOID);
+    g.lget(hi_l);
+    g.lget(tmp_l);
+    g.op(isel.OP_I64_OR);
+    g.lset(lo_l);
+    g.els();
+    // Avoid `i64.shl` by 64 when `k == 0`, since Wasm shifts modulo 64.
+    g.lget(hi_l);
+    g.lget(s64_l);
+    g.op(isel.OP_I64_SHR_U);
     g.lget(hi_l);
     g.i64c(64);
     g.lget(s64_l);
@@ -3194,20 +3210,6 @@ fn fma_shr128_sticky(g: &mut FmaAsm, hi_l: u32, lo_l: u32, cnt_l: u32, s64_l: u3
     g.op(isel.OP_I64_EXTEND_I32_U);
     g.lget(tmp_l);
     g.op(isel.OP_I64_OR);
-    g.lset(tmp_l);
-    g.lget(s64_l);
-    g.i64c(0);
-    g.op(isel.OP_I64_EQ);
-    g.begin_if(abi.VT_VOID);
-    g.lget(hi_l);
-    g.lget(tmp_l);
-    g.op(isel.OP_I64_OR);
-    g.lset(lo_l);
-    g.els();
-    g.lget(hi_l);
-    g.lget(s64_l);
-    g.op(isel.OP_I64_SHR_U);
-    g.lget(tmp_l);
     g.op(isel.OP_I64_OR);
     g.lset(lo_l);
     g.end();

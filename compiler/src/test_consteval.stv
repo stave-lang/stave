@@ -22,6 +22,7 @@ import std.debug;
 import std.idx;
 import std.io;
 import std.mem;
+import std.string;
 import std.vec;
 
 const NONE: u32 = idx.NONE;
@@ -691,4 +692,96 @@ test fn embed_bytes_resolution_reads_and_errors() {
         debug.assert(db.code.as_slice()[i] == 1004, "each const embed error is E1004");
     }
     cleanup_embed_consteval_tmp();
+}
+
+test fn sk_index_nested_deep_and_ctor_resume() {
+    let src = "const MAT: u32 = [[10u32, 20u32], [30u32, 40u32]][[0usize, 1usize][1usize]][[1usize, 0usize][1usize]];\nconst REP_IDX: u32 = [77u32; 4][[1usize, 3usize][1usize]];\nconst LEN_IDX: [u8; [[1usize, 2usize], [3usize, 4usize]][[0usize, 1usize][1usize]][[1usize, 0usize][0usize]]] = [0u8; 4];\nfn main() -> i32 { return 0; }\n";
+    let (o, sg, d, _) = eval_src(src);
+    debug.assert(d.len() == 0, "nested SK_INDEX consts evaluate with zero diagnostics");
+    debug.assert(int_is(&o, &sg, "MAT", false, 30), "2D SK_INDEX with nested SK_INDEX subscripts evaluates to 30");
+    debug.assert(int_is(&o, &sg, "REP_IDX", false, 77), "repeat array SK_INDEX with nested SK_INDEX subscript evaluates to 77");
+    let d_len = decl_of(&o, "LEN_IDX") as usize;
+    debug.assert(sg.cx.consts.state.as_slice()[d_len] == consteval.CV_OK && sg.cx.tab.x(sg.cx.ty.as_slice()[d_len])[2] == 4, "type-level nested SK_INDEX repeat array length evaluates to 4");
+
+    // Deeply nested SK_INDEX chain (400 levels): iterative value stack handles deep indexing.
+    let mut deep = string.String.from_str("const DEEP: usize = ");
+    for _ in 0..400usize {
+        deep.push_str("[0usize, 1usize][");
+    }
+    deep.push_str("1usize");
+    for _ in 0..400usize {
+        deep.push_str("]");
+    }
+    deep.push_str(";\nfn main() -> i32 { return 0; }\n");
+    let (o_deep, sg_deep, d_deep, _) = eval_src(deep.as_str());
+    debug.assert(d_deep.len() == 0 && int_is(&o_deep, &sg_deep, "DEEP", false, 1), "400-level nested SK_INDEX evaluates cleanly");
+
+    // SK_INDEX combined with CV_CTOR suspension/resume, repeat array lengths, and dead short-circuit branches.
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(s, "core", "pub enum Option<T> { None, Some(T) }\npub trait Copy {}\npub trait Send {}\npub trait Sync {}\n");
+    k.file(s, "cell", "pub struct UnsafeCell<T> { pub value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n}\n");
+    k.file(m, "main", "import std.cell;\nstatic IDX_SINGLE_CTOR: u32 = [10u32, 20u32][cell.UnsafeCell.new(1usize).value];\nstatic IDX_NESTED_CTOR: u32 = [100u32, 200u32][[0usize, 1usize][cell.UnsafeCell.new(1usize).value]];\nstatic IDX_BASE_AND_IDX_CTOR: u32 = cell.UnsafeCell.new([11u32, 22u32]).value[cell.UnsafeCell.new(1usize).value];\nstatic IDX_MULTI_STEP_CTOR: u32 = [[5u32, 6u32], [7u32, 8u32]][cell.UnsafeCell.new(1usize).value][cell.UnsafeCell.new(0usize).value];\nstatic IDX_SC_CTOR: u32 = [30u32, 40u32][if false then [0usize][99] else cell.UnsafeCell.new(1usize).value];\nstatic IDX_REP_CTOR: u32 = [99u32; 3][cell.UnsafeCell.new(2usize).value];\nconst LEN_CTOR: [u8; [1usize, 3usize][cell.UnsafeCell.new(1usize).value]] = [0u8; 3];\nfn main() -> i32 { return 0; }\n");
+    let ok_out = k.run();
+    let mut d_ok = diag.Diags.new();
+    let mut sg_ok = sigs.build(&ok_out.fl, &ok_out.md, &ok_out.ds, &ok_out.nm, &ok_out.set, &ok_out.toks, &ok_out.cut, &ok_out.tree, &ok_out.res);
+    diag_sigs.sigs_diags(&mut d_ok, &sg_ok, &ok_out.ds, &ok_out.nm, &ok_out.lx, &ok_out.set, &ok_out.toks, &ok_out.cut);
+    let (_, order_ok) = dump.sigs_order(&sg_ok, &ok_out.ds);
+    let _ = kinds.build(&mut sg_ok, &ok_out.ds, &ok_out.fl, &ok_out.md, &ok_out.nm, order_ok.as_slice());
+    let tc_ok = typeck.build(&mut sg_ok, &ok_out.ds, &ok_out.fl, &ok_out.md, &ok_out.nm, &ok_out.set, &ok_out.toks, &ok_out.cut, &ok_out.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut d_ok, &tc_ok, &sg_ok, &ok_out.ds, &ok_out.md, &ok_out.nm, &ok_out.lx, &ok_out.set, &ok_out.toks, &ok_out.tree);
+    diag_sigs.eval_diags_in(&mut d_ok, &sg_ok, &ok_out.ds, &ok_out.md, &ok_out.nm, &ok_out.lx, &ok_out.set, &ok_out.toks, &ok_out.cut);
+    debug.assert(!d_ok.bad.get() && d_ok.len() == 0, "SK_INDEX with CV_CTOR resume emits zero diagnostics");
+    debug.assert(int_is(&ok_out, &sg_ok, "IDX_SINGLE_CTOR", false, 20), "SK_INDEX with CV_CTOR subscript evaluates to 20");
+    debug.assert(int_is(&ok_out, &sg_ok, "IDX_NESTED_CTOR", false, 200), "nested SK_INDEX with inner CV_CTOR evaluates to 200");
+    debug.assert(int_is(&ok_out, &sg_ok, "IDX_BASE_AND_IDX_CTOR", false, 22), "SK_CTOR base followed by SK_INDEX with CV_CTOR evaluates to 22");
+    debug.assert(int_is(&ok_out, &sg_ok, "IDX_MULTI_STEP_CTOR", false, 7), "chained SK_INDEX steps with CV_CTOR evaluate to 7");
+    debug.assert(int_is(&ok_out, &sg_ok, "IDX_SC_CTOR", false, 40), "short-circuit skip inside SK_INDEX survives CV_CTOR resume");
+    debug.assert(int_is(&ok_out, &sg_ok, "IDX_REP_CTOR", false, 99), "repeat array SK_INDEX with CV_CTOR evaluates to 99");
+    let d_len_ct = decl_of(&ok_out, "LEN_CTOR") as usize;
+    debug.assert(sg_ok.cx.consts.state.as_slice()[d_len_ct] == consteval.CV_OK && sg_ok.cx.tab.x(sg_ok.cx.ty.as_slice()[d_len_ct])[2] == 3, "type-level SK_INDEX with CV_CTOR evaluates repeat array length to 3");
+}
+
+test fn sk_index_oob_spans_and_unwind() {
+    let bad_src = "const OOB_OUTER: u32 = [10u32, 20u32][[0usize, 99usize][1usize]];\nconst OOB_INNER: u32 = [10u32, 20u32][[0usize, 1usize][99usize]];\nconst OOB_REP: u32 = [7u32; 3][5usize];\nfn main() -> i32 { return 0; }\n";
+    let (ob, sgb, db, msgb) = eval_src(bad_src);
+    debug.assert(db.len() == 3, "three out-of-bounds SK_INDEX consts report one diagnostic each");
+    for i in 0..db.len() {
+        debug.assert(db.code.as_slice()[i] == 203, "EV_INDEX maps to E0203");
+    }
+    debug.assert(test_kit.has(msgb.as_slice(), "index `[0usize, 99usize][1usize]` is out of range for `[u32; 2]`"), "outer SK_INDEX failure names outer subscript span");
+    debug.assert(test_kit.has(msgb.as_slice(), "index `99usize` is out of range for `[usize; 2]`"), "inner SK_INDEX failure names inner subscript span");
+    debug.assert(test_kit.has(msgb.as_slice(), "index `5usize` is out of range for `[u32; 3]`"), "repeat array SK_INDEX failure names subscript span");
+    let mb = ob.module("main");
+    let pool_b = &sgb.cx.consts;
+    debug.assert(pool_b.state.as_slice()[ob.item(mb, "OOB_OUTER") as usize] == consteval.CV_FAIL, "OOB_OUTER unwinds to CV_FAIL");
+    debug.assert(pool_b.state.as_slice()[ob.item(mb, "OOB_INNER") as usize] == consteval.CV_FAIL, "OOB_INNER unwinds to CV_FAIL");
+    debug.assert(pool_b.state.as_slice()[ob.item(mb, "OOB_REP") as usize] == consteval.CV_FAIL, "OOB_REP unwinds to CV_FAIL");
+
+    let mut k = test_kit.kit();
+    let m = k.package("main", false, true, false);
+    let s = k.package("std", true, false, false);
+    k.dep(m, "std", s);
+    k.file(s, "core", "pub enum Option<T> { None, Some(T) }\npub trait Copy {}\npub trait Send {}\npub trait Sync {}\n");
+    k.file(s, "cell", "pub struct UnsafeCell<T> { pub value: T }\nimpl<T> UnsafeCell<T> {\n    pub fn new(v: T) -> UnsafeCell<T> { return UnsafeCell::<T>.{ value: v }; }\n}\n");
+    k.file(m, "main", "import std.cell;\nstatic OOB_CTOR: u32 = [10u32, 20u32][cell.UnsafeCell.new(5usize).value];\nfn main() -> i32 { return 0; }\n");
+    let oc = k.run();
+    let mut dc = diag.Diags.new();
+    let mut sgc = sigs.build(&oc.fl, &oc.md, &oc.ds, &oc.nm, &oc.set, &oc.toks, &oc.cut, &oc.tree, &oc.res);
+    diag_sigs.sigs_diags(&mut dc, &sgc, &oc.ds, &oc.nm, &oc.lx, &oc.set, &oc.toks, &oc.cut);
+    let (_, order_c) = dump.sigs_order(&sgc, &oc.ds);
+    let _ = kinds.build(&mut sgc, &oc.ds, &oc.fl, &oc.md, &oc.nm, order_c.as_slice());
+    let tcc = typeck.build(&mut sgc, &oc.ds, &oc.fl, &oc.md, &oc.nm, &oc.set, &oc.toks, &oc.cut, &oc.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    diag_tc.typeck_diags(&mut dc, &tcc, &sgc, &oc.ds, &oc.md, &oc.nm, &oc.lx, &oc.set, &oc.toks, &oc.tree);
+    diag_sigs.eval_diags_in(&mut dc, &sgc, &oc.ds, &oc.md, &oc.nm, &oc.lx, &oc.set, &oc.toks, &oc.cut);
+    let mut msgc = vec.Vec::<u8>.new();
+    for i in 0..dc.len() {
+        dc.message(i, &mut msgc);
+        msgc.push(10);
+    }
+    debug.assert(!dc.bad.get() && dc.len() == 1 && dc.code.as_slice()[0] == 203, "OOB SK_INDEX after CV_CTOR resume reports one E0203");
+    debug.assert(test_kit.has(msgc.as_slice(), "index `cell.UnsafeCell.new(5usize).value` is out of range for `[u32; 2]`"), "OOB SK_INDEX after CV_CTOR names exact subscript span");
+    debug.assert(sgc.cx.consts.state.as_slice()[decl_of(&oc, "OOB_CTOR") as usize] == consteval.CV_FAIL, "OOB_CTOR unwinds to CV_FAIL");
 }

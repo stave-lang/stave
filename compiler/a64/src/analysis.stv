@@ -11,6 +11,7 @@ import ir.model;
 import ir.types;
 import ir.vtypes;
 import ir.generated.ir_text_terminals as tk;
+import prims.col;
 import std.vec;
 
 pub const NONE: u32 = model.NONE;
@@ -395,6 +396,7 @@ impl Analysis {
         self.loop_end.clear();
         self.loop_parent.clear();
         if irreducible || !any_loop { return irreducible; }
+        let mut uf = vec.Vec::<u32>.new();
         let mut hr = nr;
         while hr > 0 {
             hr = hr - 1;
@@ -413,6 +415,7 @@ impl Analysis {
             self.loop_hdr.push(hr as% u32);
             self.loop_end.push(hr as% u32);
             self.loop_parent.push(NONE);
+            uf.push(NONE);
             self.block_loop.as_mut_slice()[hr] = l;
             let mut end = hr as% u32;
             self.work.clear();
@@ -441,9 +444,16 @@ impl Analysis {
                     self.block_loop.as_mut_slice()[xr] = l;
                     end = max_u32(end, xr as% u32);
                 } else {
+                    // Path-compress `uf` while keeping immediate links in `self.loop_parent` for `ext`.
                     let mut top = inner;
-                    while self.loop_parent.as_slice()[top as usize] != NONE {
-                        top = self.loop_parent.as_slice()[top as usize];
+                    while uf.as_slice()[top as usize] != NONE {
+                        top = uf.as_slice()[top as usize];
+                    }
+                    let mut cur = inner;
+                    while uf.as_slice()[cur as usize] != NONE {
+                        let next_u = uf.as_slice()[cur as usize];
+                        uf.as_mut_slice()[cur as usize] = top;
+                        cur = next_u;
                     }
                     if top == l { continue; }
                     let hdr_rpo = self.loop_hdr.as_slice()[top as usize] as usize;
@@ -456,6 +466,7 @@ impl Analysis {
                         return true;
                     }
                     self.loop_parent.as_mut_slice()[top as usize] = l;
+                    uf.as_mut_slice()[top as usize] = l;
                     end = max_u32(end, self.loop_end.as_slice()[top as usize]);
                     frm = hdr;
                 }
@@ -1068,11 +1079,26 @@ impl Analysis {
         if f >= m.fns() || !m.has_body(f) {
             return Result.Err(fault_at(profile.FK_MALFORMED, f, "function has no body"));
         }
+        let blo = m.fn_blk_lo.as_slice()[f] as usize;
+        let nb0 = m.fn_blk_n.as_slice()[f] as usize;
+        if nb0 == 0 {
+            return Result.Err(fault_at(profile.FK_MALFORMED, f, "body has no blocks"));
+        }
+        if blo + nb0 > m.blk_tkind.len() || blo + nb0 > m.blk_tgt_lo.len() || blo + nb0 > m.blk_tgt_n.len() || blo + nb0 > m.blk_topnd.len() || blo + nb0 > m.blk_ins_lo.len() || blo + nb0 > m.blk_ins_n.len() {
+            return Result.Err(fault_at(profile.FK_MALFORMED, f, "block span out of range"));
+        }
         let bd = blocks.body(m, f);
         let nb = bd.nb;
         let nv = bd.nv;
-        if nb == 0 {
-            return Result.Err(fault_at(profile.FK_MALFORMED, f, "body has no blocks"));
+        for blk in 0..nb {
+            let (il, ih) = bd.insts(m, blk);
+            if ih > m.ins_op.len() || ih > m.ins_opnd_lo.len() || ih > m.ins_opnd_n.len() {
+                return Result.Err(fault_at(profile.FK_MALFORMED, f, "instruction span out of range"));
+            }
+            let (tl, th) = bd.targets(m, blk);
+            if th > m.tgt_blk.len() || th > m.tgt_opnd_lo.len() || th > m.tgt_opnd_n.len() {
+                return Result.Err(fault_at(profile.FK_MALFORMED, f, "target span out of range"));
+            }
         }
         self.dfs(m, &bd);
         let nr = self.rpo.len();
@@ -1091,13 +1117,47 @@ impl Analysis {
             for k in il..ih {
                 let ol = m.ins_opnd_lo.as_slice()[k] as usize;
                 let on = m.ins_opnd_n.as_slice()[k] as usize;
+                if ol + on > m.opnd_kind.len() {
+                    return Result.Err(fault_at(profile.FK_MALFORMED, f, "instruction operand span out of range"));
+                }
                 for oi in ol..ol + on {
                     self.use_opnd(m, f, oi, iu, nv)?;
                 }
             }
-            let top = m.blk_topnd.as_slice()[bd.blo + blk];
-            if top != NONE { self.use_opnd(m, f, top as usize, iu, nv)?; }
+            let b = bd.blo + blk;
+            let tk_kind = m.blk_tkind.as_slice()[b];
+            let top = m.blk_topnd.as_slice()[b];
+            if top != NONE {
+                if (top as usize) >= m.opnd_kind.len() {
+                    return Result.Err(fault_at(profile.FK_MALFORMED, f, "terminator operand out of range"));
+                }
+                self.use_opnd(m, f, top as usize, iu, nv)?;
+            }
             let (tl, th) = bd.targets(m, blk);
+            let tn = th - tl;
+            if tk_kind == model.TM_BR {
+                if tn < 1 {
+                    return Result.Err(fault_at(profile.FK_MALFORMED, f, "br terminator missing target"));
+                }
+            } else if tk_kind == model.TM_CBR {
+                if top == NONE || tn < 2 {
+                    return Result.Err(fault_at(profile.FK_MALFORMED, f, "cbr terminator missing condition or target"));
+                }
+            } else if tk_kind == model.TM_SWITCH {
+                if top == NONE || tn < 1 {
+                    return Result.Err(fault_at(profile.FK_MALFORMED, f, "switch terminator missing scrutinee or default target"));
+                }
+                if th - 1 > m.tgt_case.len() {
+                    return Result.Err(fault_at(profile.FK_MALFORMED, f, "switch target case out of range"));
+                }
+                for c in tl..th - 1 {
+                    if (m.tgt_case.as_slice()[c] as usize) >= m.wide.lo.len() {
+                        return Result.Err(fault_at(profile.FK_MALFORMED, f, "switch case constant out of range"));
+                    }
+                }
+            } else if tk_kind != model.TM_RET && tk_kind != model.TM_UNREACHABLE {
+                return Result.Err(fault_at(profile.FK_MALFORMED, f, "unknown block terminator"));
+            }
             for ti in tl..th {
                 let tb = m.tgt_blk.as_slice()[ti];
                 let tr = if (tb as usize) < nb then self.rpo_of.as_slice()[tb as usize] else NONE;
@@ -1106,6 +1166,9 @@ impl Analysis {
                 }
                 let ol = m.tgt_opnd_lo.as_slice()[ti] as usize;
                 let on = m.tgt_opnd_n.as_slice()[ti] as usize;
+                if ol + on > m.opnd_kind.len() {
+                    return Result.Err(fault_at(profile.FK_MALFORMED, f, "target operand span out of range"));
+                }
                 let mut need = 0u64;
                 for pi in 0..on {
                     let oi = ol + pi;
@@ -1136,18 +1199,60 @@ impl Analysis {
             }
         }
         if !self.irreducible && !self.loop_hdr.is_empty() {
+            // Sweep `start` descending while merging active `(loop_hdr, loop_end]` intervals;
+            // each `end[v]` then resolves via binary search over disjoint merged intervals.
+            let mut head = col.filled(nr, NONE);
+            let mut next = col.filled(nv, NONE);
             for v in 0..nv {
                 if self.def_rpo.as_slice()[v] == NONE { continue; }
-                let st = self.start.as_slice()[v];
-                let mut en = self.end.as_slice()[v];
-                let mut li = self.loop_hdr.len();
-                while li > 0 {
-                    li = li - 1;
-                    let h = self.loop_hdr.as_slice()[li];
-                    if h > en { break; }
-                    if h > st { en = max_u32(en, self.loop_end.as_slice()[li]); }
+                let st = self.start.as_slice()[v] as usize;
+                if st < nr {
+                    next.as_mut_slice()[v] = head.as_slice()[st];
+                    head.as_mut_slice()[st] = v as% u32;
                 }
-                self.end.as_mut_slice()[v] = en;
+            }
+            let mut stk_lo = vec.Vec::<u32>.new();
+            let mut stk_hi = vec.Vec::<u32>.new();
+            let nloops = self.loop_hdr.len();
+            let mut li: usize = 0;
+            let mut st_idx = nr;
+            while st_idx > 0 {
+                st_idx = st_idx - 1;
+                let st = st_idx as% u32;
+                while li < nloops && self.loop_hdr.as_slice()[li] > st {
+                    let h = self.loop_hdr.as_slice()[li];
+                    let mut hi = self.loop_end.as_slice()[li];
+                    while !stk_lo.is_empty() && stk_lo.as_slice()[stk_lo.len() - 1] <= hi {
+                        let top = stk_lo.len() - 1;
+                        let top_hi = stk_hi.as_slice()[top];
+                        if top_hi > hi { hi = top_hi; }
+                        stk_lo.truncate(top);
+                        stk_hi.truncate(top);
+                    }
+                    stk_lo.push(h);
+                    stk_hi.push(hi);
+                    li = li + 1;
+                }
+                let mut v_u = head.as_slice()[st_idx];
+                while v_u != NONE {
+                    let v = v_u as usize;
+                    let mut en = self.end.as_slice()[v];
+                    let mut lo: usize = 0;
+                    let mut hi = stk_lo.len();
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if stk_lo.as_slice()[mid] <= en {
+                            hi = mid;
+                        } else {
+                            lo = mid + 1;
+                        }
+                    }
+                    if lo < stk_lo.len() {
+                        en = max_u32(en, stk_hi.as_slice()[lo]);
+                    }
+                    self.end.as_mut_slice()[v] = en;
+                    v_u = next.as_slice()[v];
+                }
             }
         }
         if self.irreducible && nr > 0 {

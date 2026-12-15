@@ -12,6 +12,7 @@ import be.link;
 import ir.bytes;
 import ir.known;
 import ir.model;
+import ir.vtypes;
 import obj.image;
 import obj.stub;
 import prims.col;
@@ -130,6 +131,7 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
     let thr_fn = known_body(m, &kt, "runtime.thread.entry");
     let cpu_fn = known_body(m, &kt, "runtime.cpu.init");
     let start_fn = known_body(m, &kt, "runtime.start.entry");
+    let copy_raw_fn = known_body(m, &kt, "std.slice.copy_raw");
 
     let (strings_sym, str_off) = stubs.strings(m, img)?;
     let layouts = layout.Layouts.compute(m);
@@ -207,6 +209,8 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
         stack_table_sym: stack_table_sym,
         reserve_sym: reserve_sym,
         fmod_sym: fmod_sym,
+        copy_raw_fn: copy_raw_fn,
+        shape_rows: vtypes.shape_rows(m),
         fn_sites: fn_sites,
         line_file: line_file,
         line_line: line_line,

@@ -367,20 +367,8 @@ pub fn check_layout(g: &cg.Cg, t: u32) -> Result<(), cg.Fault> {
     return Result.Err(cg.fault_bytes(cg.FK_UNSUPPORTED, msg));
 }
 
-pub fn option_shape(m: &model.Module, t: u32) -> Option<(u32, u32, u32)> {
-    let n = m.shape_ty.len();
-    for s in 0..n {
-        if m.shape_ty.as_slice()[s] != t { continue; }
-        if m.shape_kind.as_slice()[s] != model.KIND_ENUM { return Option.None; }
-        let vars = m.shape_vars.row(s);
-        if vars.len() != 2 { return Option.None; }
-        let a = m.var_fields.row(vars[0] as usize);
-        let b = m.var_fields.row(vars[1] as usize);
-        if a.len() == 0 && b.len() == 1 { return Option.Some((0u32, 1u32, b[0])); }
-        if a.len() == 1 && b.len() == 0 { return Option.Some((1u32, 0u32, a[0])); }
-        return Option.None;
-    }
-    return Option.None;
+pub fn option_shape(g: &cg.Cg, t: u32) -> Option<(u32, u32, u32)> {
+    return abi.option_shape(g.m, g.cx.shape_rows.as_slice(), t);
 }
 
 pub fn option_layout(g: &cg.Cg, t: u32, some: u32) -> Result<(u32, i64), cg.Fault> {
@@ -893,7 +881,7 @@ pub fn emit(g: &mut cg.Cg, i: u32) -> Result<(), cg.Fault> {
     let mut some: u32 = 0;
     let mut to_t: u32 = t;
     if kind == vtypes.C_TRY {
-        match option_shape(g.m, t) {
+        match option_shape(g, t) {
             Option.Some((n, s, p)) => {
                 has_opt = true;
                 none = n;

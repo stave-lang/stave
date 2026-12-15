@@ -15,7 +15,11 @@ import model;
 import print;
 import read;
 import types;
+import umap;
 import vtypes;
+import prims.col;
+import prims.search;
+import prims.sort;
 import generated.intrinsic_table;
 import generated.ir_text_terminals;
 import generated.known_items;
@@ -39,6 +43,7 @@ pub struct V {
     pub msg: vec.Vec<u8>,
     tmp: vec.Vec<u32>,
     tmp2: vec.Vec<u32>,
+    case_seen: umap.Map,
     // the fn being verified: its value, constant, block, and operand segment starts
     vlo: usize,
     clo: usize,
@@ -63,6 +68,7 @@ pub fn verify(ld: &mut read.Loaded) {
         msg: vec.Vec::<u8>.new(),
         tmp: vec.Vec::<u32>.new(),
         tmp2: vec.Vec::<u32>.new(),
+        case_seen: umap.Map.new(),
         vlo: 0,
         clo: 0,
         blo: 0,
@@ -185,23 +191,69 @@ fn well_formed(m: &model.Module) -> (u32, bool) {
 // bytes of its image, each into an existing string or static, at most one past its end.
 fn static_refs(m: &model.Module, st_size: &[u64], st_line: &[u32], me: &mut errs.Errs) {
     let mut e = vec.Vec::<u8>.new();
+    let mut cand_at = vec.Vec::<u32>.new();
+    let mut sorted_at = vec.Vec::<u32>.new();
+    let mut word_bad = vec.Vec::<bool>.new();
     for i in 0..m.st_ty.len() {
         let size = st_size[i];
-        let mut next: u64 = 0;
         let rl = m.st_ref_lo.as_slice()[i] as usize;
-        for r in rl..rl + m.st_ref_n.as_slice()[i] as usize {
-            let at = m.ref_off.as_slice()[r] as u64;
-            let mut misplaced = at < next || at % 8 != 0 || at + 8 > size;
-            if !misplaced {
-                // no nonzero `data` byte inside the word
-                let dl = m.st_data_lo.as_slice()[i] as usize;
-                for d in dl..dl + m.st_data_n.as_slice()[i] as usize {
+        let rn = m.st_ref_n.as_slice()[i] as usize;
+        let dl = m.st_data_lo.as_slice()[i] as usize;
+        let dn = m.st_data_n.as_slice()[i] as usize;
+        sorted_at.clear();
+        word_bad.clear();
+        if rn > 0 && dn > 0 {
+            cand_at.clear();
+            let mut next0: u64 = 0;
+            for r in rl..rl + rn {
+                let at = m.ref_off.as_slice()[r] as u64;
+                if at >= next0 && at % 8 == 0 && at + 8 <= size {
+                    cand_at.push(at as% u32);
+                }
+                next0 = at + 8;
+            }
+            if cand_at.len() > 0 {
+                let perm = sort.sort_perm(cand_at.as_slice());
+                let ca = cand_at.as_slice();
+                for j in 0..perm.len() {
+                    let w = ca[perm.as_slice()[j] as usize];
+                    if sorted_at.len() == 0 || sorted_at.as_slice()[sorted_at.len() - 1] != w {
+                        sorted_at.push(w);
+                    }
+                }
+                word_bad = col.filled(sorted_at.len(), false);
+                let sa = sorted_at.as_slice();
+                let wb = word_bad.as_mut_slice();
+                for d in dl..dl + dn {
                     let off = m.data_off.as_slice()[d] as u64;
                     let b = m.data_bytes.row(d);
-                    for k in 0..b.len() {
-                        let p = off + k as u64;
-                        if p >= at && p < at + 8 && b[k] != 0 { misplaced = true; }
+                    if b.len() == 0 { continue; }
+                    let end = off + b.len() as u64;
+                    let floor_off = (off & ~7u64) as% u32;
+                    let mut k = search.lower_bound(sa, floor_off);
+                    while k < sa.len() && (sa[k] as u64) < end {
+                        let wa = sa[k] as u64;
+                        let lo_b = if wa > off then (wa - off) as usize else 0;
+                        let hi_b = if wa + 8 < end then (wa + 8 - off) as usize else b.len();
+                        for p_b in lo_b..hi_b {
+                            if b[p_b] != 0 {
+                                wb[k] = true;
+                                break;
+                            }
+                        }
+                        k = k + 1;
                     }
+                }
+            }
+        }
+        let mut next: u64 = 0;
+        for r in rl..rl + rn {
+            let at = m.ref_off.as_slice()[r] as u64;
+            let mut misplaced = at < next || at % 8 != 0 || at + 8 > size;
+            if !misplaced && sorted_at.len() > 0 {
+                let k = search.lower_bound(sorted_at.as_slice(), at as% u32);
+                if k < sorted_at.len() && (sorted_at.as_slice()[k] as u64) == at && word_bad.as_slice()[k] {
+                    misplaced = true;
                 }
             }
             e.clear();
@@ -932,15 +984,16 @@ impl V {
             }
             let c = if t == NONE then vtypes.cls_of(vtypes.K_CONST) else vtypes.classify(m, t);
             if t != NONE && c.k != vtypes.K_INT && c.k != vtypes.K_BOOL && c.k != vtypes.K_CHAR { return self.fail_t(m, "switch on ", t); }
+            if tn <= 1 { return true; }
+            self.case_seen.reset();
             for g in tl..tl + tn - 1 {
                 let w = m.tgt_case.as_slice()[g];
                 let hi = m.wide.hi.as_slice()[w as usize];
                 let lo = m.wide.lo.as_slice()[w as usize];
                 let ok = if t == NONE then true else if c.k == vtypes.K_INT then vtypes.fits(c.signed, c.bits, hi, lo) else if c.k == vtypes.K_BOOL then hi == 0 && lo <= 1 else hi == 0 && lo <= 1114111;
                 if !ok { return self.fail_t(m, "switch case out of range of ", t); }
-                for h in tl..g {
-                    if m.tgt_case.as_slice()[h] == w { return self.fail("duplicate switch case"); }
-                }
+                let idx_c = (g - tl) as% u32;
+                if self.case_seen.insert(w as u64, idx_c) != idx_c { return self.fail("duplicate switch case"); }
             }
             return true;
         }

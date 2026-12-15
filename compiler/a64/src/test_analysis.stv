@@ -2,6 +2,8 @@
 // fusion, rotation fallback, and symbol role mapping.
 import abi;
 import analysis;
+import cg;
+import func;
 import profile;
 import roles;
 import be.blocks;
@@ -446,4 +448,115 @@ test fn unsupported_vector_and_roles_symbols_layout() {
     ]);
     let r2 = roles.ctx(&m2, false, 0);
     debug.assert(r2.trap_sym == profile.NONE && r2.cpu_init_sym == profile.NONE, "bodiless trap and missing cpu.init yield NONE");
+}
+
+test fn malformed_terminators_and_sequential_loops_and_site_dedup() {
+    let base_br = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 64",
+        "fn @0 t.br_fn() {",
+        "b0():",
+        "  br b1()",
+        "b1():",
+        "  ret",
+        "}",
+    ];
+    let mut m_br = load_ir(&base_br);
+    m_br.blk_tgt_n.as_mut_slice()[0] = 0;
+    let err_br = run_fn_err(&m_br, false, 0);
+    debug.assert(err_br.kind == profile.FK_MALFORMED, "br with 0 targets is FK_MALFORMED");
+    let cx_br = cg.Ctx.new(&m_br, false, 0);
+    debug.assert(func.compile(&m_br, &cx_br, 0).is_err(), "compile refuses br with 0 targets");
+
+    let base_cbr = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 bool",
+        "fn @0 t.cbr_fn(t0) {",
+        "b0(%0: t0):",
+        "  cbr %0 b1() b2()",
+        "b1():",
+        "  ret",
+        "b2():",
+        "  ret",
+        "}",
+    ];
+    let mut m_cbr1 = load_ir(&base_cbr);
+    m_cbr1.blk_topnd.as_mut_slice()[0] = profile.NONE;
+    debug.assert(run_fn_err(&m_cbr1, false, 0).kind == profile.FK_MALFORMED, "cbr with NONE condition is FK_MALFORMED");
+    let mut m_cbr2 = load_ir(&base_cbr);
+    m_cbr2.blk_tgt_n.as_mut_slice()[0] = 1;
+    debug.assert(run_fn_err(&m_cbr2, false, 0).kind == profile.FK_MALFORMED, "cbr with 1 target is FK_MALFORMED");
+
+    let base_sw = [
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "type t0 int u 64",
+        "fn @0 t.sw_fn(t0) {",
+        "b0(%0: t0):",
+        "  switch %0 0:b1() _:b2()",
+        "b1():",
+        "  ret",
+        "b2():",
+        "  ret",
+        "}",
+    ];
+    let mut m_sw1 = load_ir(&base_sw);
+    m_sw1.blk_topnd.as_mut_slice()[0] = profile.NONE;
+    debug.assert(run_fn_err(&m_sw1, false, 0).kind == profile.FK_MALFORMED, "switch with NONE scrutinee is FK_MALFORMED");
+    let mut m_sw2 = load_ir(&base_sw);
+    m_sw2.blk_tgt_n.as_mut_slice()[0] = 0;
+    debug.assert(run_fn_err(&m_sw2, false, 0).kind == profile.FK_MALFORMED, "switch with 0 targets is FK_MALFORMED");
+    let mut m_unk = load_ir(&base_br);
+    m_unk.blk_tkind.as_mut_slice()[0] = 99;
+    debug.assert(run_fn_err(&m_unk, false, 0).kind == profile.FK_MALFORMED, "unknown terminator kind is FK_MALFORMED");
+
+    // Sequential loops with entry values live across all loops + nested loop path compression.
+    let seq_lines = [
+        "stave.ir 4 \"aarch64-linux\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 t.seq(t0, t0) -> t0 {",
+        "b0(%0: t0, %1: t0):",
+        "  br b1(%0)",
+        "b1(%2: t0):",
+        "  %3 = lt t1 %2 5",
+        "  cbr %3 b2() b3()",
+        "b2():",
+        "  %4 = add.wrap t0 %2 1",
+        "  br b1(%4)",
+        "b3():",
+        "  br b4(%1)",
+        "b4(%5: t0):",
+        "  %6 = lt t1 %5 8",
+        "  cbr %6 b5() b6()",
+        "b5():",
+        "  %7 = add.wrap t0 %5 1",
+        "  br b4(%7)",
+        "b6():",
+        "  %8 = add.wrap t0 %0 %1",
+        "  ret %8",
+        "}",
+    ];
+    let m_seq = load_ir(&seq_lines);
+    let an_seq = run_fn(&m_seq, true, 0);
+    debug.assert(an_seq.loop_hdr.len() == 2, "two sequential loops detected");
+    let last_rpo = (an_seq.rpo.len() - 1) as% u32;
+    debug.assert(an_seq.start.as_slice()[0] == 0 && an_seq.end.as_slice()[0] == last_rpo, "entry %0 extends to exit across sequential loops");
+    debug.assert(an_seq.start.as_slice()[1] == 0 && an_seq.end.as_slice()[1] == last_rpo, "entry %1 extends to exit across sequential loops");
+
+    // Site file path deduplication preserves first-use order and normalized dir+name identity.
+    let m_sites = load_ir(&[
+        "stave.ir 4 \"aarch64-linux\" debug checked",
+        "site 0 \"a/x.stv\" 1 1 f",
+        "site 1 \"./b.stv\" 2 1 f",
+        "site 2 \"b.stv\" 3 1 f",
+        "site 3 \"c/x.stv\" 4 1 f",
+        "site 4 \"a/x.stv\" 5 1 f",
+        "fn @0 app.f() {",
+        "b0():",
+        "  ret",
+        "}",
+    ]);
+    let rs = roles.ctx(&m_sites, false, 0);
+    debug.assert(rs.file_count == 3, "three distinct normalized site files");
+    debug.assert(rs.line_file.as_slice().eq(&[0u32, 1, 1, 2, 0]), "site file deduplication preserves first-use ids");
 }

@@ -1,0 +1,110 @@
+// Tests of iterative directory traversal in `files.walk`: sorted DFS across sibling subtrees,
+// `.stv` filtering, and `MAX_DIR_DEPTH` cutoff.
+import files;
+import text;
+import std.debug;
+import std.io;
+import std.mem;
+import std.string;
+import std.time;
+import std.vec;
+
+fn nested_path(base: &str, depth: usize) -> string.String {
+    let mut s = string.String.from_str(base);
+    for _ in 0..depth {
+        s.push_str("/p");
+    }
+    return s;
+}
+
+test fn walk_nested_dfs_and_max_dir_depth() {
+    let pid = time.now_ns();
+    let base = f"/tmp/stave-test-files-walk-{pid}";
+    let src = f"{base}/src";
+    let d63 = nested_path(src.as_str(), 63);
+    let d64 = f"{d63}/p";
+    let d64q = f"{d63}/q";
+    let d65 = f"{d64}/p";
+    let d66 = f"{d65}/p";
+
+    let a_sub = f"{src}/a/sub";
+    let a_dir = f"{src}/a";
+    let man_path = f"{base}/stave.toml";
+    let main_path = f"{src}/main.stv";
+    let b_path = f"{src}/b.stv";
+    let txt_path = f"{src}/ignore.txt";
+    let az_path = f"{src}/a/z.stv";
+    let am_path = f"{src}/a/m.stv";
+    let asx_path = f"{src}/a/sub/x.stv";
+    let f64_path = f"{d64}/at64.stv";
+    let f64q_path = f"{d64q}/at64q.stv";
+    let f65_path = f"{d65}/at65.stv";
+    let f66_path = f"{d66}/at66.stv";
+
+    debug.assert(io.create_dir_all(a_sub.as_str()).is_ok(), "create nested a/sub");
+    debug.assert(io.create_dir_all(d66.as_str()).is_ok(), "create 66-deep subtree");
+    debug.assert(io.create_dir_all(d64q.as_str()).is_ok(), "create sibling depth-64 dir");
+
+    debug.assert(io.write_file(man_path.as_str(), mem.str_bytes("name = \"w\"\nkind = \"bin\"\nversion = \"0.1.0\"\n")).is_ok(), "write manifest");
+    debug.assert(io.write_file(main_path.as_str(), mem.str_bytes("fn main() -> i32 { return 0; }\n")).is_ok(), "write main");
+    debug.assert(io.write_file(b_path.as_str(), mem.str_bytes("pub fn b() -> i32 { return 1; }\n")).is_ok(), "write b");
+    debug.assert(io.write_file(txt_path.as_str(), mem.str_bytes("ignored")).is_ok(), "write non-stv");
+    debug.assert(io.write_file(az_path.as_str(), mem.str_bytes("pub fn z() -> i32 { return 2; }\n")).is_ok(), "write a/z");
+    debug.assert(io.write_file(am_path.as_str(), mem.str_bytes("pub fn m() -> i32 { return 3; }\n")).is_ok(), "write a/m");
+    debug.assert(io.write_file(asx_path.as_str(), mem.str_bytes("pub fn x() -> i32 { return 4; }\n")).is_ok(), "write a/sub/x");
+    debug.assert(io.write_file(f64_path.as_str(), mem.str_bytes("pub fn d64() -> i32 { return 64; }\n")).is_ok(), "write at64");
+    debug.assert(io.write_file(f64q_path.as_str(), mem.str_bytes("pub fn d64q() -> i32 { return 64; }\n")).is_ok(), "write at64q");
+    debug.assert(io.write_file(f65_path.as_str(), mem.str_bytes("pub fn d65() -> i32 { return 65; }\n")).is_ok(), "write at65");
+    debug.assert(io.write_file(f66_path.as_str(), mem.str_bytes("pub fn d66() -> i32 { return 66; }\n")).is_ok(), "write at66");
+
+    let std_dir = if files.is_dir("std") then "std" else "../std";
+    let rt_dir = if files.is_dir("runtime") then "runtime" else "../runtime";
+    let t = files.Target.{ name: string.String.from_str("x86_64-linux"), alias: string.String.from_str("x86_64-linux") };
+    let fl = files.discover(base.as_str(), std_dir, rt_dir, &t);
+
+    let rp = files.root_pkg_idx(&fl) as% u32;
+    let mut got = vec.Vec::<string.String>.new();
+    for k in 0..fl.file_pkg.len() {
+        if fl.file_pkg.as_slice()[k] == rp {
+            got.push(string.String.from_str(fl.rel_path.get_ref(k).as_str()));
+        }
+    }
+
+    let _ = io.remove_file(f66_path.as_str());
+    let _ = io.remove_file(f65_path.as_str());
+    let _ = io.remove_file(f64q_path.as_str());
+    let _ = io.remove_file(f64_path.as_str());
+    let _ = io.remove_file(asx_path.as_str());
+    let _ = io.remove_file(am_path.as_str());
+    let _ = io.remove_file(az_path.as_str());
+    let _ = io.remove_file(txt_path.as_str());
+    let _ = io.remove_file(b_path.as_str());
+    let _ = io.remove_file(main_path.as_str());
+    let _ = io.remove_file(man_path.as_str());
+    let _ = io.remove_dir(d66.as_str());
+    let _ = io.remove_dir(d65.as_str());
+    let _ = io.remove_dir(d64q.as_str());
+    let _ = io.remove_dir(d64.as_str());
+    for rev in 0..63usize {
+        let p = nested_path(src.as_str(), 63 - rev);
+        let _ = io.remove_dir(p.as_str());
+    }
+    let _ = io.remove_dir(a_sub.as_str());
+    let _ = io.remove_dir(a_dir.as_str());
+    let _ = io.remove_dir(src.as_str());
+    let _ = io.remove_dir(base.as_str());
+
+    let mut want64 = nested_path("src", 64);
+    want64.push_str("/at64.stv");
+    let mut want64q = nested_path("src", 63);
+    want64q.push_str("/q/at64q.stv");
+
+    debug.assert(got.len() == 7, "7 .stv files up to depth 64; depth 65+ and non-.stv excluded");
+    debug.assert(text.eq_str(got.get_ref(0).as_bytes(), "src/a/m.stv"), "sorted order 0: src/a/m.stv");
+    debug.assert(text.eq_str(got.get_ref(1).as_bytes(), "src/a/sub/x.stv"), "sorted order 1: src/a/sub/x.stv");
+    debug.assert(text.eq_str(got.get_ref(2).as_bytes(), "src/a/z.stv"), "sorted order 2: src/a/z.stv");
+    debug.assert(text.eq_str(got.get_ref(3).as_bytes(), "src/b.stv"), "sorted order 3: src/b.stv");
+    debug.assert(text.eq_str(got.get_ref(4).as_bytes(), "src/main.stv"), "sorted order 4: src/main.stv");
+    debug.assert(text.eq_str(got.get_ref(5).as_bytes(), want64.as_str()), "depth-64 file included before sibling q");
+    debug.assert(text.eq_str(got.get_ref(6).as_bytes(), want64q.as_str()), "depth-64 sibling q/at64q.stv included");
+}

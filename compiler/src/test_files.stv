@@ -340,3 +340,15 @@ test fn library_detection_matches_manifest_and_root_files() {
 
     debug.assert(ok_lib && ok_imp && ok_both && ok_bin, "is_lib_dir_bytes matches discover");
 }
+
+test fn paths_normalize_stacks_dotdot() {
+    let cases = [["../../a.stv", "../../a.stv"], ["../..", "../.."], ["a/../../b", "../b"], ["a/../b", "b"], ["./../..", "../.."], ["/..", "/.."], ["/../..", "/../.."]];
+    for i in 0..cases.len() {
+        let got = paths.normalize(cases[i][0]);
+        debug.assert(text.eq_str(got.as_bytes(), cases[i][1]), "normalize stacks leading dotdot");
+    }
+    let d1 = paths.display("../..", "../../a.stv");
+    debug.assert(text.eq_str(d1.as_bytes(), "a.stv"), "display strips matching relative dotdot root");
+    let d2 = paths.display("..", "../../a.stv");
+    debug.assert(text.eq_str(d2.as_bytes(), "../a.stv"), "display keeps extra dotdot beyond root");
+}
