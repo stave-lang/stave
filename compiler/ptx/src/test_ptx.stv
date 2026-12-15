@@ -854,6 +854,14 @@ test fn program_calls_thunks_and_entry_stub() {
     debug.assert(!has(s, "__stave_thunk_main$2eapply") && !has(s, "__stave_thunk_main$2eclos"), "direct and closure fns omit unused thunks");
     debug.assert(has(s, ".callprototype (.param .u32 _) _ (.param .u32 _, .param .u64 _);"), "indirect call emits callprototype with env");
     debug.assert(has(s, ".visible .entry __stave_rt(\n\t.param .u64 __stave_rt_param_ctl\n)") && has(s, "\t\tcall runtime$2egpu$2estart$2eentry, (__rt_a0);"), "__stave_rt forwards ctl to runtime.gpu.start.entry");
+    // A call that returns an aggregate stores to its destination slot right before its .param
+    // scope (`isel.emit_call_block`): without that store, -O3 and driver-JIT builds of such a
+    // call after a zero-trip loop fault on the device.
+    let at = find(s, "\tst.local.u8 [__s");
+    debug.assert(at < s.len(), "an aggregate-returning call anchors its destination slot");
+    let rest = &s[at..s.len()];
+    let eol = bytes.find_bytes(rest, mem.str_bytes("\n"));
+    debug.assert(bytes.find_bytes(rest, mem.str_bytes("], 0;\n\t{\n")) + 5 == eol, "the anchor store comes right before the call's .param scope");
 
     let no_rt = ptx(&[
         "type t0 int u 32",
