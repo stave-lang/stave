@@ -61,6 +61,7 @@ import lw_job_st;
 import lw_known;
 import lw_stack;
 import lw_sub;
+import manifest_check;
 import mb;
 import mir;
 import mir_ext;
@@ -989,7 +990,7 @@ fn lower_and_emit(
     run_stack: u64,
     wasm_init: Option<u32>,
     wasm_max: Option<u32>,
-    gpu_cfg: files.GpuConfig,
+    gpu_cfg: Option<manifest_check.GpuConfig>,
     lir_state: &mut u8,
     lir_stage: &mut string.String,
     lir_msg: &mut vec.Vec<u8>,
@@ -1131,8 +1132,20 @@ fn lower_and_emit(
                 stack_section(&mut module, &fn_nodes, cg, &*sg, ds, fl, md, nm, toks, cut, tree, c, &lo, &kn, target_row, has_run, run_stack);
             }
             let mut em = ir_build.Emit.new();
+            let mut cfg = manifest_check.GpuConfig.default();
+            match gpu_cfg {
+                Option.Some(g) => { cfg = g; }
+                Option.None => {
+                    if is_gpu {
+                        let s = "stave: internal compiler error: an invalid [gpu] table reached codegen\n";
+                        ir_err.extend_from_slice(mem.str_bytes(s));
+                        *ir_err_code = fmt_cmd.EXIT_BUG;
+                        return;
+                    }
+                }
+            }
             let gpu_opts = ir_build.GpuBuildOpts.{
-                cfg: gpu_cfg,
+                cfg: cfg,
                 has_run: has_run,
                 run_stack: run_stack,
                 timings: cli.timings,

@@ -12,12 +12,12 @@
 // target or op, 3 internal compiler error (witness/audit/verifier bug, unbuilt lowering,
 // codegen/link failure).
 import cg_drops;
-import files;
 import fmt_cmd;
 import generated.version;
 import lw;
 import lw_gpu;
 import lw_stack;
+import manifest_check;
 import paths;
 import text;
 import be.link;
@@ -571,7 +571,7 @@ pub fn emit_and_link_gpu_ex(rm: &model.Module, gpu: &lw_gpu.GpuData, err: &mut v
 
 // Options controlling `.stave.gpu` RuntimeConfig and host shim linking on `--target gpu-sm86`.
 pub struct GpuBuildOpts {
-    pub cfg: files.GpuConfig,
+    pub cfg: manifest_check.GpuConfig,
     pub has_run: bool,
     pub run_stack: u64,
     pub timings: bool,
@@ -582,7 +582,7 @@ pub struct GpuBuildOpts {
 impl GpuBuildOpts {
     pub fn default() -> GpuBuildOpts {
         return GpuBuildOpts.{
-            cfg: files.GpuConfig.default(),
+            cfg: manifest_check.GpuConfig.default(),
             has_run: false,
             run_stack: 0,
             timings: false,

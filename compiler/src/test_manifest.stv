@@ -453,7 +453,7 @@ test fn inline_table_dotted_keys_spans_and_errors() {
     located("x = [1, { a = [2, { b ? 3 }] }]\n", 22, false);
 }
 
-fn gpu_cfg_from(man_txt: &str, single: bool) -> files.GpuConfig {
+fn gpu_cfg_from(man_txt: &str, single: bool) -> Option<manifest_check.GpuConfig> {
     let mut fl = files.FileList.empty();
     if mem.str_bytes(man_txt).len() > 0 {
         fl.man_pkg.push(string.String.from_str("app"));
@@ -499,18 +499,21 @@ test fn gpu_manifest_table_validation_and_extraction() {
 
     expect("[gpu]\nfoo = 1\n", "|foo||6-9\n");
 
-    let d0 = gpu_cfg_from("", false);
+    let d0 = gpu_cfg_from("", false).unwrap();
     debug.assert(d0.heap_max_is_percent && d0.heap_max_val == 90 && d0.block_r == 256 && !d0.poll_busy, "defaults without manifest");
 
-    let d1 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"2GiB\"\nblock = 512\npoll = \"busy\"\n", true);
+    let d1 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"2GiB\"\nblock = 512\npoll = \"busy\"\n", true).unwrap();
     debug.assert(d1.heap_max_is_percent && d1.heap_max_val == 90 && d1.block_r == 256 && !d1.poll_busy, "single-file ignores manifest");
 
-    let c1 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"2GiB\"\nblock = 512\npoll = \"busy\"\n", false);
+    let c1 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"2GiB\"\nblock = 512\npoll = \"busy\"\n", false).unwrap();
     debug.assert(!c1.heap_max_is_percent && c1.heap_max_val == 2 * 1024 * 1024 * 1024 && c1.block_r == 512 && c1.poll_busy, "extracts size heap_max, block, busy poll");
 
-    let c2 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"75%\"\npoll = \"adaptive\"\n", false);
+    let c2 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"75%\"\npoll = \"adaptive\"\n", false).unwrap();
     debug.assert(c2.heap_max_is_percent && c2.heap_max_val == 75 && c2.block_r == 256 && !c2.poll_busy, "extracts percent heap_max and partial defaults");
 
-    let c3 = gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"1MiB\"\nblock = 17\npoll = \"other\"\n", false);
-    debug.assert(c3.heap_max_is_percent && c3.heap_max_val == 90 && c3.block_r == 256 && !c3.poll_busy, "invalid [gpu] values fall back to defaults");
+    debug.assert(gpu_cfg_from("name = \"app\"\n[gpu]\nheap_max = \"1MiB\"\n", false).is_none(), "invalid heap_max: no configuration");
+    debug.assert(gpu_cfg_from("name = \"app\"\n[gpu]\nblock = 17\n", false).is_none(), "invalid block: no configuration");
+    debug.assert(gpu_cfg_from("name = \"app\"\n[gpu]\npoll = \"other\"\n", false).is_none(), "invalid poll: no configuration");
+    debug.assert(gpu_cfg_from("name = \"app\"\n[gpu]\nfoo = 1\n", false).is_none(), "unknown key: no configuration");
+    debug.assert(gpu_cfg_from("name = \"app\"\ngpu = 5\n", false).is_none(), "non-table gpu: no configuration");
 }

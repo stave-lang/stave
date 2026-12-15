@@ -260,44 +260,101 @@ fn expect_wasm_int(d: &manifest.Doc, c: &Ctx, out: &mut Issues, e: usize) -> Opt
 
 const MIN_GPU_HEAP_MAX: u64 = 64 * 1024 * 1024;
 
+// `[gpu]` settings (defaults: `heap_max = "90%"`, `block = 256`, `poll = "adaptive"`).
+pub struct GpuConfig {
+    pub heap_max_is_percent: bool,
+    pub heap_max_val: u64,
+    pub block_r: u32,
+    pub poll_busy: bool,
+}
+
+impl Copy for GpuConfig {}
+
+impl GpuConfig {
+    pub fn default() -> GpuConfig {
+        return GpuConfig.{ heap_max_is_percent: true, heap_max_val: 90, block_r: 256, poll_busy: false };
+    }
+}
+
+// Applies `[gpu]` entry e (key and value) to cfg; Err(case): E1203 `case` at the value, or
+// `C_UNKNOWN_KEY` for a key `[gpu]` does not have. The one reading of a `[gpu]` entry: the
+// manifest check and the build's configuration both go through it.
+fn gpu_entry(d: &manifest.Doc, src: &[u8], e: usize, cfg: &mut GpuConfig) -> Result<(), u8> {
+    let key = d.e_key.get_ref(e).as_slice();
+    let is_str = d.e_kind.as_slice()[e] == manifest.V_STR;
+    if text.eq_str(key, "heap_max") {
+        if !is_str { return Result.Err(C_GPU_HEAP_MAX); }
+        let s = d.e_str.get_ref(e).as_slice();
+        let sz = parse_size(s);
+        if sz >= MIN_GPU_HEAP_MAX {
+            cfg.heap_max_is_percent = false;
+            cfg.heap_max_val = sz;
+            return Result.Ok(());
+        }
+        match parse_percent(s) {
+            Option.Some(pct) => {
+                cfg.heap_max_is_percent = true;
+                cfg.heap_max_val = pct;
+                return Result.Ok(());
+            }
+            Option.None => { return Result.Err(C_GPU_HEAP_MAX); }
+        }
+    }
+    if text.eq_str(key, "block") {
+        match parse_i64_entry(d, src, e) {
+            Option.Some(v) => {
+                if v >= 32 && v <= 1024 && v % 32 == 0 {
+                    cfg.block_r = v as% u32;
+                    return Result.Ok(());
+                }
+                return Result.Err(C_GPU_BLOCK);
+            }
+            Option.None => { return Result.Err(C_GPU_BLOCK); }
+        }
+    }
+    if text.eq_str(key, "poll") {
+        if !is_str { return Result.Err(C_GPU_POLL); }
+        let p = d.e_str.get_ref(e).as_slice();
+        if text.eq_str(p, "busy") {
+            cfg.poll_busy = true;
+            return Result.Ok(());
+        }
+        if text.eq_str(p, "adaptive") {
+            cfg.poll_busy = false;
+            return Result.Ok(());
+        }
+        return Result.Err(C_GPU_POLL);
+    }
+    return Result.Err(C_UNKNOWN_KEY);
+}
+
+// The configuration of `[gpu]` table t of manifest text src; None: an entry `gpu_table` reports.
+pub fn gpu_config(d: &manifest.Doc, src: &[u8], t: u32) -> Option<GpuConfig> {
+    let mut cfg = GpuConfig.default();
+    let es = d.entries(t);
+    for i in 0..es.len() {
+        if gpu_entry(d, src, es.as_slice()[i], &mut cfg).is_err() { return Option.None; }
+    }
+    return Option.Some(cfg);
+}
+
 // Validates `[gpu]` entries: `heap_max` (size >= 64 MiB or 1%..=100%), `block` (32..=1024,
 // multiple of 32), `poll` ("adaptive" or "busy"), and rejects unknown keys.
 fn gpu_table(d: &manifest.Doc, c: &Ctx, out: &mut Issues, t: u32) {
     let es = d.entries(t);
+    let mut cfg = GpuConfig.default();
     for i in 0..es.len() {
         let e = es.as_slice()[i];
-        let key = d.e_key.get_ref(e).as_slice();
-        if text.eq_str(key, "heap_max") {
-            let mut ok = false;
-            if d.e_kind.as_slice()[e] == manifest.V_STR {
-                let s = d.e_str.get_ref(e).as_slice();
-                ok = parse_size(s) >= MIN_GPU_HEAP_MAX || parse_percent(s).is_some();
+        match gpu_entry(d, c.src, e, &mut cfg) {
+            Result.Ok(()) => {}
+            Result.Err(case) => {
+                if case == C_UNKNOWN_KEY {
+                    unknown(d, c, out, e);
+                } else {
+                    let (lo, hi) = d.value_span(e);
+                    out.add(c.man, 1203, case, lo, hi, d.e_key.get_ref(e).as_slice(), mem.str_bytes(""));
+                }
             }
-            if !ok {
-                let (lo, hi) = d.value_span(e);
-                out.add(c.man, 1203, C_GPU_HEAP_MAX, lo, hi, mem.str_bytes("heap_max"), mem.str_bytes(""));
-            }
-        } else if text.eq_str(key, "block") {
-            let ok = match parse_i64_entry(d, c.src, e) {
-                Option.Some(v) => v >= 32 && v <= 1024 && v % 32 == 0,
-                Option.None => false,
-            };
-            if !ok {
-                let (lo, hi) = d.value_span(e);
-                out.add(c.man, 1203, C_GPU_BLOCK, lo, hi, mem.str_bytes("block"), mem.str_bytes(""));
-            }
-        } else if text.eq_str(key, "poll") {
-            let mut ok = false;
-            if d.e_kind.as_slice()[e] == manifest.V_STR {
-                let s = d.e_str.get_ref(e).as_slice();
-                ok = text.eq_str(s, "adaptive") || text.eq_str(s, "busy");
-            }
-            if !ok {
-                let (lo, hi) = d.value_span(e);
-                out.add(c.man, 1203, C_GPU_POLL, lo, hi, mem.str_bytes("poll"), mem.str_bytes(""));
-            }
-        } else {
-            unknown(d, c, out, e);
         }
     }
 }

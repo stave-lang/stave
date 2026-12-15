@@ -733,30 +733,6 @@ pub fn root_pkg_idx(fl: &FileList) -> usize {
     return NONE as usize;
 }
 
-const MIN_GPU_HEAP_MAX: u64 = 64 * 1024 * 1024;
-
-// Parsed `[gpu]` manifest configuration (defaults: `heap_max = 90%`, `block = 256`,
-// `poll = "adaptive"`).
-pub struct GpuConfig {
-    pub heap_max_is_percent: bool,
-    pub heap_max_val: u64,
-    pub block_r: u32,
-    pub poll_busy: bool,
-}
-
-impl Copy for GpuConfig {}
-
-impl GpuConfig {
-    pub fn default() -> GpuConfig {
-        return GpuConfig.{
-            heap_max_is_percent: true,
-            heap_max_val: 90,
-            block_r: 256,
-            poll_busy: false,
-        };
-    }
-}
-
 fn root_manifest_bytes(fl: &FileList, single: bool, pkg_name: &str) -> Option<&[u8]> from fl {
     if single || fl.man_pkg.len() == 0 || fl.man_off.len() < 2 || !text.eq(fl.man_pkg.get_ref(0).as_bytes(), mem.str_bytes(pkg_name)) {
         return Option.None;
@@ -820,73 +796,24 @@ pub fn root_wasm_pages(fl: &FileList, single: bool, pkg_name: &str) -> (Option<u
     };
 }
 
-// Extracts `[gpu]` manifest configuration (`heap_max`, `block`, `poll`) with defaults for
-// omitted or invalid entries.
-pub fn manifest_gpu_config(fl: &FileList, single: bool, pkg_name: &str) -> GpuConfig {
-    let mut cfg = GpuConfig.default();
+// The `[gpu]` configuration of the root package's manifest (`manifest_check.gpu_config`):
+// defaults without a manifest or `[gpu]` table; None when `[gpu]` is invalid (the manifest check
+// reports it, so a build that gets this far has no invalid `[gpu]`).
+pub fn manifest_gpu_config(fl: &FileList, single: bool, pkg_name: &str) -> Option<manifest_check.GpuConfig> {
     let empty: [u8; 0] = [];
     let mut src: &[u8] = &empty;
     match root_manifest_bytes(fl, single, pkg_name) {
         Option.Some(b) => { src = b; }
-        Option.None => { return cfg; }
+        Option.None => { return Option.Some(manifest_check.GpuConfig.default()); }
     }
     let (doc, _) = manifest.read(src);
     let mut ge: usize = 0;
     match doc.find(0, mem.str_bytes("gpu")) {
         Option.Some(x) => { ge = x; }
-        Option.None => { return cfg; }
+        Option.None => { return Option.Some(manifest_check.GpuConfig.default()); }
     }
-    let mut gt: u32 = 0;
-    match doc.sub_table(ge) {
-        Option.Some(x) => { gt = x; }
-        Option.None => { return cfg; }
-    }
-    match doc.find(gt, mem.str_bytes("heap_max")) {
-        Option.Some(he) => {
-            if doc.e_kind.as_slice()[he] == manifest.V_STR {
-                let s = doc.e_str.get_ref(he).as_slice();
-                let sz = manifest_check.parse_size(s);
-                if sz >= MIN_GPU_HEAP_MAX {
-                    cfg.heap_max_is_percent = false;
-                    cfg.heap_max_val = sz;
-                } else {
-                    match manifest_check.parse_percent(s) {
-                        Option.Some(pct) => {
-                            cfg.heap_max_is_percent = true;
-                            cfg.heap_max_val = pct;
-                        }
-                        Option.None => {}
-                    }
-                }
-            }
-        }
-        Option.None => {}
-    }
-    match doc.find(gt, mem.str_bytes("block")) {
-        Option.Some(be) => {
-            match manifest_check.parse_i64_entry(&doc, src, be) {
-                Option.Some(v) => {
-                    if v >= 32 && v <= 1024 && v % 32 == 0 {
-                        cfg.block_r = v as% u32;
-                    }
-                }
-                Option.None => {}
-            }
-        }
-        Option.None => {}
-    }
-    match doc.find(gt, mem.str_bytes("poll")) {
-        Option.Some(pe) => {
-            if doc.e_kind.as_slice()[pe] == manifest.V_STR {
-                let p = doc.e_str.get_ref(pe).as_slice();
-                if text.eq_str(p, "busy") {
-                    cfg.poll_busy = true;
-                } else if text.eq_str(p, "adaptive") {
-                    cfg.poll_busy = false;
-                }
-            }
-        }
-        Option.None => {}
-    }
-    return cfg;
+    return match doc.sub_table(ge) {
+        Option.Some(gt) => manifest_check.gpu_config(&doc, src, gt),
+        Option.None => Option.None,
+    };
 }
