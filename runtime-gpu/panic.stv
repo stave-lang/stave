@@ -138,6 +138,11 @@ pub fn trap_err(kind: u32, site: u32) -> never {
     emit_report(kind, site, &empty);
 }
 
+pub fn trap_err_msg(kind: u32, site: u32, msg: &[u8]) -> never {
+    let _ = errtrace.save();
+    emit_report(kind, site, msg);
+}
+
 pub fn requires_failed(clause: &str) -> never {
     trap_msg(KIND_CONTRACT, user_site(), str_bytes(clause));
 }
