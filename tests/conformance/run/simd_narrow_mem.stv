@@ -1,0 +1,358 @@
+//~ STDOUT simd_narrow_mem.stdout
+//~ EXIT 0
+// Sub-16-byte vector loads and stores of every narrow lane type at odd, vector-unaligned offsets (the
+// bytes around each store stay untouched); narrow lane-wise arithmetic, compares, selects, and mask bits;
+// same-width and widening casts; widen of narrow and 16-byte loads; splat from memory; gather, scatter,
+// and masked loads and stores (16-byte and narrow, sparse, and ending at the end of the slice). Every
+// printed line is also asserted, so the program checks itself where stdout is not captured.
+import std.debug;
+import std.io;
+
+fn show_u8(tag: &str, got: &[u8], want: &[u8]) {
+    io.print(tag);
+    io.print(":");
+    for i in 0..got.len() {
+        let x = got[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    debug.assert(got.eq(want), tag);
+}
+
+fn show_i8(tag: &str, got: &[i8], want: &[i8]) {
+    io.print(tag);
+    io.print(":");
+    for i in 0..got.len() {
+        let x = got[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    debug.assert(got.eq(want), tag);
+}
+
+fn show_u16(tag: &str, got: &[u16], want: &[u16]) {
+    io.print(tag);
+    io.print(":");
+    for i in 0..got.len() {
+        let x = got[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    debug.assert(got.eq(want), tag);
+}
+
+fn show_i16(tag: &str, got: &[i16], want: &[i16]) {
+    io.print(tag);
+    io.print(":");
+    for i in 0..got.len() {
+        let x = got[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    debug.assert(got.eq(want), tag);
+}
+
+fn show_u32(tag: &str, got: &[u32], want: &[u32]) {
+    io.print(tag);
+    io.print(":");
+    for i in 0..got.len() {
+        let x = got[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    debug.assert(got.eq(want), tag);
+}
+
+fn show_i32(tag: &str, got: &[i32], want: &[i32]) {
+    io.print(tag);
+    io.print(":");
+    for i in 0..got.len() {
+        let x = got[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    debug.assert(got.eq(want), tag);
+}
+
+fn show_i64(tag: &str, got: &[i64], want: &[i64]) {
+    io.print(tag);
+    io.print(":");
+    for i in 0..got.len() {
+        let x = got[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    debug.assert(got.eq(want), tag);
+}
+
+fn show_f32(tag: &str, got: &[f32], want: &[f32]) {
+    io.print(tag);
+    io.print(":");
+    for i in 0..got.len() {
+        let x = got[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    debug.assert(got.eq(want), tag);
+}
+
+fn show_f64(tag: &str, got: &[f64], want: &[f64]) {
+    io.print(tag);
+    io.print(":");
+    for i in 0..got.len() {
+        let x = got[i];
+        io.print(f" {x}");
+    }
+    io.print("\n");
+    debug.assert(got.eq(want), tag);
+}
+
+fn splat_ref32(p: &u32) -> u32x4 {
+    return u32x4.splat(*p);
+}
+
+fn splat_ref16(p: &u16) -> u16x4 {
+    return u16x4.splat(*p);
+}
+
+fn splat_ref64(p: &f64) -> f64x2 {
+    return f64x2.splat(*p);
+}
+
+fn main() {
+    // Narrow copies: load at one odd offset, store at another.
+    let s8: [u8; 20] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20];
+    let mut d8: [u8; 16] = [0; 16];
+    u8x8.load(&s8, 3).store(&mut d8, 5);
+    u8x4.load(&s8, 13).store(&mut d8, 0);
+    u8x2.load(&s8, 17).store(&mut d8, 13);
+    show_u8("cp_u8", &d8, &[14u8, 15, 16, 17, 0, 4, 5, 6, 7, 8, 9, 10, 11, 18, 19, 0]);
+
+    let si8: [i8; 12] = [-1, -2, -3, -4, -5, -6, -7, -8, -9, -10, -11, -12];
+    let mut di8: [i8; 15] = [0; 15];
+    i8x8.load(&si8, 1).store(&mut di8, 7);
+    i8x4.load(&si8, 7).store(&mut di8, 1);
+    i8x2.load(&si8, 10).store(&mut di8, 5);
+    show_i8("cp_i8", &di8, &[0i8, -8, -9, -10, -11, -11, -12, -2, -3, -4, -5, -6, -7, -8, -9]);
+
+    let s16: [u16; 9] = [100, 200, 300, 400, 500, 600, 700, 800, 65535];
+    let mut d16: [u16; 9] = [0; 9];
+    u16x4.load(&s16, 5).store(&mut d16, 1);
+    u16x2.load(&s16, 1).store(&mut d16, 6);
+    show_u16("cp_u16", &d16, &[0u16, 600, 700, 800, 65535, 0, 200, 300, 0]);
+
+    let si16: [i16; 7] = [-32768, 32767, -1, 2, -300, 400, -5];
+    let mut di16: [i16; 9] = [0; 9];
+    i16x4.load(&si16, 3).store(&mut di16, 5);
+    i16x2.load(&si16, 0).store(&mut di16, 1);
+    show_i16("cp_i16", &di16, &[0i16, -32768, 32767, 0, 0, 2, -300, 400, -5]);
+
+    let s32: [u32; 5] = [3735928559, 1, 4294967295, 7, 8];
+    let mut d32: [u32; 5] = [0; 5];
+    u32x2.load(&s32, 1).store(&mut d32, 3);
+    show_u32("cp_u32", &d32, &[0u32, 0, 0, 1, 4294967295]);
+
+    let si32: [i32; 5] = [-2147483648, 5, -6, 2147483647, 9];
+    let mut di32: [i32; 3] = [0; 3];
+    i32x2.load(&si32, 3).store(&mut di32, 1);
+    show_i32("cp_i32", &di32, &[0i32, 2147483647, 9]);
+
+    let sf: [f32; 3] = [1.5, -2.25, 3.5];
+    let mut df: [f32; 5] = [0.0; 5];
+    f32x2.load(&sf, 1).store(&mut df, 3);
+    show_f32("cp_f32", &df, &[0.0f32, 0.0, 0.0, -2.25, 3.5]);
+
+    // Narrow lane-wise ops.
+    let a8 = u8x8.load(&[250u8, 1, 2, 3, 128, 255, 0, 9], 0);
+    let b8 = u8x8.load(&[10u8, 2, 3, 4, 128, 1, 0, 9], 0);
+    let mut o8: [u8; 8] = [0; 8];
+    (a8 +% b8).store(&mut o8, 0);
+    show_u8("u8_addw", &o8, &[4u8, 3, 5, 7, 0, 0, 0, 18]);
+    (a8 +| b8).store(&mut o8, 0);
+    show_u8("u8_adds", &o8, &[255u8, 3, 5, 7, 255, 255, 0, 18]);
+    (a8 -% b8).store(&mut o8, 0);
+    show_u8("u8_subw", &o8, &[240u8, 255, 255, 255, 0, 254, 0, 0]);
+    a8.min(b8).store(&mut o8, 0);
+    show_u8("u8_min", &o8, &[10u8, 1, 2, 3, 128, 1, 0, 9]);
+    (a8 < b8).select(b8, a8).store(&mut o8, 0);
+    show_u8("u8_sel", &o8, &[250u8, 2, 3, 4, 128, 255, 0, 9]);
+    let eqb = (a8 == b8).to_bits() as u32;
+    show_u32("u8_eqbits", &[eqb], &[208u32]);
+
+    let c8 = i8x8.load(&[-128i8, 127, -1, 0, 5, -5, 100, -100], 0);
+    let e8 = i8x8.load(&[1i8, 1, -1, 1, -6, 6, 100, 100], 0);
+    let mut oi8: [i8; 8] = [0; 8];
+    (c8 +% e8).store(&mut oi8, 0);
+    show_i8("i8_addw", &oi8, &[-127i8, -128, -2, 1, -1, 1, -56, 0]);
+    (c8 -| e8).store(&mut oi8, 0);
+    show_i8("i8_subs", &oi8, &[-128i8, 126, 0, -1, 11, -11, 0, -128]);
+    c8.max(e8).store(&mut oi8, 0);
+    show_i8("i8_max", &oi8, &[1i8, 127, -1, 1, 5, 6, 100, 100]);
+    c8.abs_wrap().store(&mut oi8, 0);
+    show_i8("i8_absw", &oi8, &[-128i8, 127, 1, 0, 5, 5, 100, 100]);
+    let ltb = (c8 < e8).to_bits() as u32;
+    show_u32("i8_ltbits", &[ltb], &[169u32]);
+
+    let h = i16x4.load(&[-32768i16, 300, -7, 2], 0);
+    let g = i16x4.load(&[2i16, -300, 3, -4], 0);
+    let mut oi16: [i16; 4] = [0; 4];
+    (h *% g).store(&mut oi16, 0);
+    show_i16("i16_mulw", &oi16, &[0i16, -24464, -21, -8]);
+    h.abs_wrap().store(&mut oi16, 0);
+    show_i16("i16_absw", &oi16, &[-32768i16, 300, 7, 2]);
+    h.min(g).store(&mut oi16, 0);
+    show_i16("i16_min", &oi16, &[-32768i16, -300, -7, -4]);
+
+    let p = u16x2.load(&[65535u16, 300], 0);
+    let q = u16x2.load(&[2u16, 300], 0);
+    let mut ou16: [u16; 2] = [0; 2];
+    (p *% q).store(&mut ou16, 0);
+    show_u16("u16x2_mulw", &ou16, &[65534u16, 24464]);
+    (p +| q).store(&mut ou16, 0);
+    show_u16("u16x2_adds", &ou16, &[65535u16, 600]);
+    let peq = (p == q).to_bits() as u32;
+    show_u32("u16x2_eqbits", &[peq], &[2u32]);
+
+    let r = u8x2.load(&[200u8, 7], 0);
+    let t = u8x2.load(&[100u8, 9], 0);
+    let mut o2: [u8; 2] = [0; 2];
+    (r +| t).store(&mut o2, 0);
+    show_u8("u8x2_adds", &o2, &[255u8, 16]);
+    (r -| t).store(&mut o2, 0);
+    show_u8("u8x2_subs", &o2, &[100u8, 0]);
+    r.max(t).store(&mut o2, 0);
+    show_u8("u8x2_max", &o2, &[200u8, 9]);
+
+    let mut o4: [u8; 4] = [0; 4];
+    u8x4.load(&[0u8, 255, 7, 128], 0).popcount().store(&mut o4, 0);
+    show_u8("u8x4_popcnt", &o4, &[0u8, 8, 3, 1]);
+    (u8x4.splat(7) +% u8x4.splat(250)).store(&mut o4, 0);
+    show_u8("u8x4_splat", &o4, &[1u8, 1, 1, 1]);
+
+    let fa = f32x2.load(&[1.5f32, -4.0], 0);
+    let fb = f32x2.load(&[0.5f32, 2.0], 0);
+    let mut of: [f32; 2] = [0.0; 2];
+    (fa + fb).store(&mut of, 0);
+    show_f32("f32_add", &of, &[2.0f32, -2.0]);
+    (fa - fb).store(&mut of, 0);
+    show_f32("f32_sub", &of, &[1.0f32, -6.0]);
+    (fa * fb).store(&mut of, 0);
+    show_f32("f32_mul", &of, &[0.75f32, -8.0]);
+    (fa / fb).store(&mut of, 0);
+    show_f32("f32_div", &of, &[3.0f32, -2.0]);
+    fa.min(fb).store(&mut of, 0);
+    show_f32("f32_min", &of, &[0.5f32, -4.0]);
+    fa.max(fb).store(&mut of, 0);
+    show_f32("f32_max", &of, &[1.5f32, 2.0]);
+    (fa * fa).sqrt().store(&mut of, 0);
+    show_f32("f32_sqrt", &of, &[1.5f32, 4.0]);
+    fa.floor().store(&mut of, 0);
+    show_f32("f32_floor", &of, &[1.0f32, -4.0]);
+    fa.ceil().store(&mut of, 0);
+    show_f32("f32_ceil", &of, &[2.0f32, -4.0]);
+    fa.round().store(&mut of, 0);
+    show_f32("f32_round", &of, &[2.0f32, -4.0]);
+    fa.abs().store(&mut of, 0);
+    show_f32("f32_abs", &of, &[1.5f32, 4.0]);
+    fb.copysign(fa).store(&mut of, 0);
+    show_f32("f32_copysign", &of, &[0.5f32, -2.0]);
+    (fa < fb).select(fa, fb).store(&mut of, 0);
+    show_f32("f32_sel", &of, &[0.5f32, -4.0]);
+
+    // Same-width and widening casts.
+    (i32x2.load(&[-3i32, 7], 0) as~ f32x2).store(&mut of, 0);
+    show_f32("cast_i2f", &of, &[-3.0f32, 7.0]);
+    let mut oi32: [i32; 2] = [0; 2];
+    (f32x2.load(&[-2.75f32, 3e9], 0) as| i32x2).store(&mut oi32, 0);
+    show_i32("cast_f2i", &oi32, &[-2i32, 2147483647]);
+    let n8 = i8x8.load(&[-128i8, -1, 0, 1, 127, -2, 3, -4], 0);
+    let mut ow16: [i16; 8] = [0; 8];
+    (n8 as i16x8).store(&mut ow16, 0);
+    show_i16("cast_i8_i16", &ow16, &[-128i16, -1, 0, 1, 127, -2, 3, -4]);
+    let mut owu16: [u16; 8] = [0; 8];
+    (n8 as% u16x8).store(&mut owu16, 0);
+    show_u16("castw_i8_u16", &owu16, &[65408u16, 65535, 0, 1, 127, 65534, 3, 65532]);
+    (n8 as| u16x8).store(&mut owu16, 0);
+    show_u16("casts_i8_u16", &owu16, &[0u16, 0, 0, 1, 127, 0, 3, 0]);
+    (u8x8.load(&[255u8, 0, 1, 128, 2, 3, 4, 5], 0) as u16x8).store(&mut owu16, 0);
+    show_u16("cast_u8_u16", &owu16, &[255u16, 0, 1, 128, 2, 3, 4, 5]);
+
+    // Widen of narrow and 16-byte vectors.
+    let w4 = u16x4.load(&[1u16, 65535, 3, 40000], 0);
+    let mut ow32: [u32; 2] = [0; 2];
+    w4.widen_lo().store(&mut ow32, 0);
+    show_u32("widen_lo_u16x4", &ow32, &[1u32, 65535]);
+    w4.widen_hi().store(&mut ow32, 0);
+    show_u32("widen_hi_u16x4", &ow32, &[3u32, 40000]);
+    let w2 = i8x4.load(&[-1i8, 2, -128, 127], 0);
+    let mut ow2: [i16; 2] = [0; 2];
+    w2.widen_lo().store(&mut ow2, 0);
+    show_i16("widen_lo_i8x4", &ow2, &[-1i16, 2]);
+    w2.widen_hi().store(&mut ow2, 0);
+    show_i16("widen_hi_i8x4", &ow2, &[-128i16, 127]);
+    let wsrc: [u8; 16] = [200, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 255];
+    u8x16.load(&wsrc, 0).widen_lo().store(&mut owu16, 0);
+    show_u16("widen_lo_u8x16", &owu16, &[200u16, 1, 2, 3, 4, 5, 6, 7]);
+    u8x16.load(&wsrc, 0).widen_hi().store(&mut owu16, 0);
+    show_u16("widen_hi_u8x16", &owu16, &[8u16, 9, 10, 11, 12, 13, 14, 255]);
+    let wsi: [i8; 16] = [-1, 2, -3, 4, -5, 6, -7, 8, -9, 10, -11, 12, -13, 14, -15, -128];
+    i8x16.load(&wsi, 0).widen_hi().store(&mut ow16, 0);
+    show_i16("widen_hi_i8x16", &ow16, &[-9i16, 10, -11, 12, -13, 14, -15, -128]);
+
+    // Splat of a value read from memory.
+    let k32: u32 = 4000000000;
+    let mut o32: [u32; 4] = [0; 4];
+    splat_ref32(&k32).store(&mut o32, 0);
+    show_u32("splat_mem_u32", &o32, &[4000000000u32, 4000000000, 4000000000, 4000000000]);
+    let k16: u16 = 65000;
+    let mut o16: [u16; 4] = [0; 4];
+    splat_ref16(&k16).store(&mut o16, 0);
+    show_u16("splat_mem_u16x4", &o16, &[65000u16, 65000, 65000, 65000]);
+    let k64: f64 = -0.125;
+    let mut of64: [f64; 2] = [0.0; 2];
+    splat_ref64(&k64).store(&mut of64, 0);
+    show_f64("splat_mem_f64", &of64, &[-0.125f64, -0.125]);
+
+    // Gather and scatter.
+    let gsrc: [u32; 6] = [10, 11, 12, 13, 14, 15];
+    let mut sbuf: [u32; 6] = [0; 6];
+    let fsrc: [f64; 3] = [0.5, 1.25, -3.0];
+    let mut ibuf: [i64; 3] = [0; 3];
+    let mut og16: [u16; 4] = [0; 4];
+    emulate {
+        u32x4.gather(&gsrc, u32x4.load(&[5u32, 0, 3, 3], 0)).store(&mut o32, 0);
+        u32x4.load(&[1u32, 2, 3, 4], 0).scatter(&mut sbuf, u32x4.load(&[4u32, 0, 4, 1], 0));
+        f64x2.gather(&fsrc, u64x2.load(&[2u64, 0], 0)).store(&mut of64, 0);
+        i64x2.load(&[-9i64, 9], 0).scatter(&mut ibuf, u64x2.load(&[1u64, 1], 0));
+        u16x4.gather(&s16, u16x4.load(&[8u16, 0, 4, 1], 0)).store(&mut og16, 0);
+    }
+    show_u32("gather_u32", &o32, &[15u32, 10, 13, 13]);
+    show_u32("scatter_u32", &sbuf, &[2u32, 4, 0, 0, 3, 0]);
+    show_f64("gather_f64", &of64, &[-3.0f64, 0.5]);
+    show_i64("scatter_i64", &ibuf, &[0i64, 9, 0]);
+    show_u16("gather_u16x4", &og16, &[65535u16, 100, 500, 200]);
+
+    // Masked loads and stores: the inactive lanes past the end of the slice are never touched.
+    let m02 = u32x4.load(&[1u32, 0, 1, 0], 0) == u32x4.splat(1);
+    u32x4.load_masked(&gsrc, 3, mask32x4.first_n(3)).store(&mut o32, 0);
+    show_u32("lm_tail_u32", &o32, &[13u32, 14, 15, 0]);
+    u32x4.load_masked(&gsrc, 2, m02).store(&mut o32, 0);
+    show_u32("lm_full_u32", &o32, &[12u32, 0, 14, 0]);
+    u32x4.load_masked(&gsrc, 3, m02).store(&mut o32, 0);
+    show_u32("lm_tail_sparse_u32", &o32, &[13u32, 0, 15, 0]);
+    let mut o16b: [u8; 16] = [0; 16];
+    u8x16.load_masked(&s8, 10, mask8x16.first_n(10)).store(&mut o16b, 0);
+    show_u8("lm_tail_u8x16", &o16b, &[11u8, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0, 0, 0, 0, 0, 0]);
+    u16x4.load_masked(&s16, 6, mask16x4.first_n(3)).store(&mut o16, 0);
+    show_u16("lm_tail_u16x4", &o16, &[700u16, 800, 65535, 0]);
+
+    let mut mbuf: [u32; 6] = [0; 6];
+    u32x4.load(&[7u32, 8, 9, 10], 0).store_masked(&mut mbuf, 2, m02);
+    show_u32("sm_u32", &mbuf, &[0u32, 0, 7, 0, 9, 0]);
+    let mut fbuf: [f64; 3] = [0.0; 3];
+    f64x2.load(&[1.5f64, 2.5], 0).store_masked(&mut fbuf, 2, mask64x2.first_n(1));
+    show_f64("sm_tail_f64", &fbuf, &[0.0f64, 0.0, 1.5]);
+    let mut nb: [i8; 4] = [0; 4];
+    i8x4.load(&[-1i8, -2, -3, -4], 0).store_masked(&mut nb, 1, mask8x4.first_n(2));
+    show_i8("sm_i8x4", &nb, &[0i8, -1, -2, 0]);
+}

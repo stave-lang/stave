@@ -11,6 +11,9 @@
 #        indirect function calls, loops, switches, checked arithmetic, saturating float-to-int
 #        casts (`as|`), `memory.copy` / `memory.fill`, and trap/panic buffer inspection via
 #        `stave_last_panic_ptr` / `stave_last_panic_len`.
+#     3) `tests/conformance/run/simd_narrow_mem.stv` (`wasm32` debug, `wasm32+simd128` debug and
+#        `--release`): sub-16-byte, widening, splat, gather/scatter, and masked SIMD memory forms; the
+#        program asserts every lane itself.
 #   tools/ci-step/run.sh wasm-gate
 set -eu
 CALLER="$PWD"
@@ -498,6 +501,18 @@ EOF
 "$S1" ir build "$OUT/reactor.ir" -o "$OUT/reactor-ir.wasm"
 "$BETOOL" wasm "$OUT/reactor.ir" -o "$OUT/reactor-betool.wasm"
 
+# 3. Sub-16-byte and per-lane SIMD memory forms: the conformance case asserts every lane it prints, so a
+#    wrong lane traps in `_start` (its stdout goes nowhere on wasm32).
+mkdir -p "$OUT/narrow/src"
+cat > "$OUT/narrow/stave.toml" <<'EOF'
+name = "wasm_narrow"
+kind = "bin"
+EOF
+cp "$ROOT/tests/conformance/run/simd_narrow_mem.stv" "$OUT/narrow/src/main.stv"
+"$S1" build "$OUT/narrow" --target wasm32 -o "$OUT/narrow-dbg.wasm"
+"$S1" build "$OUT/narrow" --target wasm32+simd128 -o "$OUT/narrow-simd128.wasm"
+"$S1" build "$OUT/narrow" --release --target wasm32+simd128 -o "$OUT/narrow-simd128-rel.wasm"
+
 cat > "$OUT/verify.mjs" <<'EOF'
 import fs from 'node:fs';
 import assert from 'node:assert/strict';
@@ -800,6 +815,21 @@ for (const rName of [
     const msg = readPanic(pInst);
     assert.match(msg, /^panic: Contract at /, `${rName}: Contract ensures_trap header: ${msg}`);
     assert.match(msg, /result < 10/, `${rName}: Contract ensures_trap clause: ${msg}`);
+  }
+  passed++;
+}
+
+for (const nName of ['narrow-dbg.wasm', 'narrow-simd128.wasm', 'narrow-simd128-rel.wasm']) {
+  const nBytes = fs.readFileSync(`${dir}/${nName}`);
+  assert.equal(hasSimd128InCode(nBytes), nName !== 'narrow-dbg.wasm', `${nName}: 0xFD instructions iff simd128`);
+  const nInst = new WebAssembly.Instance(loadWasm(nName), { env: {} });
+  try {
+    nInst.exports._start();
+  } catch (e) {
+    const ptr = nInst.exports.stave_last_panic_ptr();
+    const len = nInst.exports.stave_last_panic_len();
+    const msg = new TextDecoder('utf-8').decode(new Uint8Array(nInst.exports.memory.buffer, ptr, len));
+    assert.fail(`${nName}: ${e} ${msg}`);
   }
   passed++;
 }
