@@ -11,6 +11,7 @@ import std.thread;
 import std.vec;
 
 pub const KIND_ERROR: u16 = tables.NTERM as% u16;
+pub const KIND_ERROR_U8: u8 = tables.NTERM as% u8;
 pub const NO_KIND: u16 = 255;
 
 pub const E_INVALID_UTF8: u16 = 1;
@@ -178,6 +179,65 @@ impl LexOut {
             && self.err_code.as_slice().eq(other.err_code.as_slice())
             && self.err_start.as_slice().eq(other.err_start.as_slice())
             && self.err_end.as_slice().eq(other.err_end.as_slice());
+    }
+}
+
+pub struct BatchLexOut {
+    pub kind: vec.Vec<u8>,
+    pub start: vec.Vec<u32>,
+    pub end: vec.Vec<u32>,
+    pub line: vec.Vec<u32>,
+    pub file_tok: vec.Vec<u32>,
+    pub stop: vec.Vec<u8>,
+    pub err_code: vec.Vec<u16>,
+    pub err_start: vec.Vec<u32>,
+    pub err_end: vec.Vec<u32>,
+    pub file_err: vec.Vec<u32>,
+    pub chunks_used: usize,
+    pub fallbacks: usize,
+}
+
+impl BatchLexOut {
+    pub fn files(&self) -> usize {
+        return self.stop.len();
+    }
+
+    pub fn len(&self) -> usize {
+        return self.kind.len();
+    }
+
+    pub fn tokens_eq(&self, other: &BatchLexOut) -> bool {
+        return self.kind.as_slice().eq(other.kind.as_slice())
+            && self.start.as_slice().eq(other.start.as_slice())
+            && self.end.as_slice().eq(other.end.as_slice())
+            && self.line.as_slice().eq(other.line.as_slice())
+            && self.file_tok.as_slice().eq(other.file_tok.as_slice())
+            && self.stop.as_slice().eq(other.stop.as_slice())
+            && self.err_code.as_slice().eq(other.err_code.as_slice())
+            && self.err_start.as_slice().eq(other.err_start.as_slice())
+            && self.err_end.as_slice().eq(other.err_end.as_slice())
+            && self.file_err.as_slice().eq(other.file_err.as_slice());
+    }
+
+    pub fn file_matches_single(&self, f: usize, single: &LexOut) -> bool {
+        if f >= self.files() { return false; }
+        if self.stop.as_slice()[f] != single.stop { return false; }
+        let ta = self.file_tok.as_slice()[f] as usize;
+        let tb = self.file_tok.as_slice()[f + 1] as usize;
+        if tb - ta != single.kind.len() { return false; }
+        let ks = self.kind.as_slice();
+        let sk = single.kind.as_slice();
+        for i in 0..sk.len() {
+            if (ks[ta + i] as u16) != sk[i] { return false; }
+        }
+        let ea = self.file_err.as_slice()[f] as usize;
+        let eb = self.file_err.as_slice()[f + 1] as usize;
+        return (&self.start.as_slice()[ta..tb]).eq(single.start.as_slice())
+            && (&self.end.as_slice()[ta..tb]).eq(single.end.as_slice())
+            && (&self.line.as_slice()[ta..tb]).eq(single.line.as_slice())
+            && (&self.err_code.as_slice()[ea..eb]).eq(single.err_code.as_slice())
+            && (&self.err_start.as_slice()[ea..eb]).eq(single.err_start.as_slice())
+            && (&self.err_end.as_slice()[ea..eb]).eq(single.err_end.as_slice());
     }
 }
 
@@ -610,6 +670,10 @@ impl Dfa {
         return self.spelling(kind as usize);
     }
 
+    pub fn kind_name_u8(&self, kind: u8) -> &[u8] from self {
+        return self.kind_name(kind as u16);
+    }
+
     fn is_idstart(&self, b: u8) -> bool {
         return self.class[b as usize] & C_IDSTART != 0;
     }
@@ -730,6 +794,17 @@ fn skip_leading_cont(src: &[u8], lo: usize) -> usize {
     return lo;
 }
 
+fn scan_utf8_range(src: &[u8], lo: usize, hi: usize, skip_first: bool) -> Utf8Res {
+    let n = src.len();
+    let mut i = if skip_first then skip_leading_cont(src, lo) else lo;
+    while i < hi {
+        let (ok, w) = utf8_step(src, i);
+        if !ok { return Utf8Res.{ pos: i, bad_len: w }; }
+        i = i + w;
+    }
+    return Utf8Res.{ pos: n, bad_len: 0 };
+}
+
 fn find_utf8_limit(src: &[u8], chunk_count: usize) -> (usize, usize) {
     let n = src.len();
     if n == 0 { return (0, 0); }
@@ -739,16 +814,7 @@ fn find_utf8_limit(src: &[u8], chunk_count: usize) -> (usize, usize) {
     thread.par_for_mut(res.as_mut_slice(), fn(c: usize, out: &mut Utf8Res) {
         let lo = (c * n) / m;
         let hi = ((c + 1) * n) / m;
-        let mut i = if c == 0 then 0 else skip_leading_cont(src, lo);
-        while i < hi {
-            let (ok, w) = utf8_step(src, i);
-            if !ok {
-                *out = Utf8Res.{ pos: i, bad_len: w };
-                return;
-            }
-            i = i + w;
-        }
-        *out = Utf8Res.{ pos: n, bad_len: 0 };
+        *out = scan_utf8_range(src, lo, hi, c != 0);
     });
     let rs = res.as_slice();
     let mut best_pos = n;
@@ -769,9 +835,19 @@ struct ChunkSummary {
 
 impl Copy for ChunkSummary {}
 
+struct BatchChunk {
+    file: u32,
+    lo: u32,
+    hi: u32,
+}
+
+impl Copy for BatchChunk {}
+
 struct TokWriter {
     write: bool,
+    write_u8: bool,
     kind_base: *mut u16,
+    kind_u8_base: *mut u8,
     start_base: *mut u32,
     end_base: *mut u32,
     line_base: *mut u32,
@@ -785,11 +861,14 @@ struct TokWriter {
 }
 
 fn count_writer() -> TokWriter {
+    let u8_d = mem.dangling::<u8>();
     let u16_d = mem.dangling::<u16>();
     let u32_d = mem.dangling::<u32>();
     return TokWriter.{
         write: false,
+        write_u8: false,
         kind_base: u16_d,
+        kind_u8_base: u8_d,
         start_base: u32_d,
         end_base: u32_d,
         line_base: u32_d,
@@ -863,7 +942,11 @@ fn push_tok(out: &mut TokWriter, k: u16, s: usize, e: usize, ln: u32) {
     if out.write {
         debug.assert(idx < out.tok_cap, "plex: token write out of chunk capacity");
         unsafe("idx < tok_cap: slot lies inside chunk's disjoint flat token slice") {
-            mem.add_mut(out.kind_base, idx).write(k);
+            if out.write_u8 {
+                mem.add_mut(out.kind_u8_base, idx).write(k as% u8);
+            } else {
+                mem.add_mut(out.kind_base, idx).write(k);
+            }
             mem.add_mut(out.start_base, idx).write(s as% u32);
             mem.add_mut(out.end_base, idx).write(e as% u32);
             mem.add_mut(out.line_base, idx).write(ln);
@@ -1323,7 +1406,9 @@ pub fn lex_with(d: &Dfa, src: &[u8], chunk_count: usize) -> LexOut {
         let hi = start_off + ((c + 1) * body_len) / m;
         let mut w = TokWriter.{
             write: true,
+            write_u8: false,
             kind_base: mem.add_mut(kind_base as *mut u16, ta),
+            kind_u8_base: mem.dangling::<u8>(),
             start_base: mem.add_mut(start_base as *mut u32, ta),
             end_base: mem.add_mut(end_base as *mut u32, ta),
             line_base: mem.add_mut(line_base as *mut u32, ta),
@@ -1385,4 +1470,417 @@ pub fn lex_chunked(src: &[u8], chunk_count: usize) -> LexOut {
 pub fn lex(src: &[u8]) -> LexOut {
     let d = dfa();
     return lex_with(&d, src, 0);
+}
+
+pub fn lex_batch_with(d: &Dfa, bytes: &[u8], file_off: &[u64], chunk_count: usize) -> BatchLexOut {
+    if file_off.len() <= 1 {
+        let mut ft = vec.Vec::<u32>.new();
+        ft.push(0);
+        let mut fe = vec.Vec::<u32>.new();
+        fe.push(0);
+        return BatchLexOut.{
+            kind: vec.Vec::<u8>.new(),
+            start: vec.Vec::<u32>.new(),
+            end: vec.Vec::<u32>.new(),
+            line: vec.Vec::<u32>.new(),
+            file_tok: ft,
+            stop: vec.Vec::<u8>.new(),
+            err_code: vec.Vec::<u16>.new(),
+            err_start: vec.Vec::<u32>.new(),
+            err_end: vec.Vec::<u32>.new(),
+            file_err: fe,
+            chunks_used: 0,
+            fallbacks: 0,
+        };
+    }
+
+    let nf = file_off.len() - 1;
+    debug.assert(file_off[0] == 0, "plex: batch file_off[0] must be 0");
+    for f in 0..nf {
+        debug.assert(file_off[f] <= file_off[f + 1], "plex: batch file_off must be monotonic");
+    }
+    debug.assert((file_off[nf] as usize) <= bytes.len(), "plex: batch file_off exceeds bytes");
+
+    let mut req_chunks = if chunk_count == 0 then thread.workers() else chunk_count;
+    if req_chunks == 0 { req_chunks = 1; }
+
+    let mut too_large = col.filled(nf, false);
+    let mut u8_cnt = col.filled(nf, 0u32);
+    for f in 0..nf {
+        let flen_u64 = file_off[f + 1] - file_off[f];
+        if flen_u64 > (MAX_FILE_LEN as u64) {
+            too_large.as_mut_slice()[f] = true;
+        } else {
+            let flen = flen_u64 as usize;
+            if flen > 0 {
+                let mc = if req_chunks > flen then flen else req_chunks;
+                u8_cnt.as_mut_slice()[f] = mc as% u32;
+            }
+        }
+    }
+
+    let u8_off = scan.offsets(u8_cnt.as_slice());
+    let u8o_s = u8_off.as_slice();
+    let total_u8 = u8o_s[nf] as usize;
+    let mut u8_chunks = col.filled(total_u8, BatchChunk.{ file: 0, lo: 0, hi: 0 });
+    let mut u8_res = col.filled(total_u8, Utf8Res.{ pos: 0, bad_len: 0 });
+    let u8c_base = mem.slice_ptr_mut(u8_chunks.as_mut_slice()) as usize;
+    thread.par_for(0, nf, fn(f: usize) {
+        let ca = u8o_s[f] as usize;
+        let cb = u8o_s[f + 1] as usize;
+        let mc = cb - ca;
+        if mc == 0 { return; }
+        let flen = (file_off[f + 1] - file_off[f]) as usize;
+        let dst = mem.add_mut(u8c_base as *mut BatchChunk, ca);
+        for c in 0..mc {
+            let lo = (c * flen) / mc;
+            let hi = ((c + 1) * flen) / mc;
+            unsafe("ca + c lies inside file f's disjoint UTF-8 chunk slice") {
+                mem.add_mut(dst, c).write(BatchChunk.{ file: f as% u32, lo: lo as% u32, hi: hi as% u32 });
+            }
+        }
+    });
+
+    let u8c_ro = u8_chunks.as_slice();
+    let u8r_base = mem.slice_ptr_mut(u8_res.as_mut_slice()) as usize;
+    thread.par_for(0, total_u8, fn(idx: usize) {
+        let ch = u8c_ro[idx];
+        let f = ch.file as usize;
+        let fa = file_off[f] as usize;
+        let fb = file_off[f + 1] as usize;
+        let src_f = &bytes[fa..fb];
+        let is_first = idx == (u8o_s[f] as usize);
+        let r = scan_utf8_range(src_f, ch.lo as usize, ch.hi as usize, !is_first);
+        unsafe("idx < total_u8: chunk exclusively owns u8_res[idx]") {
+            mem.add_mut(u8r_base as *mut Utf8Res, idx).write(r);
+        }
+    });
+
+    let mut limit = col.filled(nf, 0u32);
+    let mut bad_len = col.filled(nf, 0u32);
+    let mut stopped = col.filled(nf, false);
+    let mut has_bom = col.filled(nf, false);
+    let mut start_off = col.filled(nf, 0u32);
+    let mut body_len = col.filled(nf, 0u32);
+    let mut stop = col.filled(nf, STOP_NONE);
+    let mut pre_err_cnt = col.filled(nf, 0u32);
+    let mut post_err_cnt = col.filled(nf, 0u32);
+    let mut f_chunks = col.filled(nf, 0u32);
+
+    let tl_s = too_large.as_slice();
+    let u8r_ro = u8_res.as_slice();
+    let lim_base = mem.slice_ptr_mut(limit.as_mut_slice()) as usize;
+    let bl_base = mem.slice_ptr_mut(bad_len.as_mut_slice()) as usize;
+    let stp_base = mem.slice_ptr_mut(stopped.as_mut_slice()) as usize;
+    let bom_base = mem.slice_ptr_mut(has_bom.as_mut_slice()) as usize;
+    let soff_base = mem.slice_ptr_mut(start_off.as_mut_slice()) as usize;
+    let body_base = mem.slice_ptr_mut(body_len.as_mut_slice()) as usize;
+    let stop_base = mem.slice_ptr_mut(stop.as_mut_slice()) as usize;
+    let pre_base = mem.slice_ptr_mut(pre_err_cnt.as_mut_slice()) as usize;
+    let post_base = mem.slice_ptr_mut(post_err_cnt.as_mut_slice()) as usize;
+    let fc_base = mem.slice_ptr_mut(f_chunks.as_mut_slice()) as usize;
+
+    thread.par_for(0, nf, fn(f: usize) {
+        if tl_s[f] {
+            unsafe("file f exclusively owns its batch metadata slots") {
+                mem.add_mut(stop_base as *mut u8, f).write(STOP_TOO_LARGE);
+                mem.add_mut(pre_base as *mut u32, f).write(1);
+            }
+            return;
+        }
+        let fa = file_off[f] as usize;
+        let fb = file_off[f + 1] as usize;
+        let n_f = fb - fa;
+        let src_f = &bytes[fa..fb];
+        let mut best_pos = n_f;
+        let mut best_len: usize = 0;
+        let ua = u8o_s[f] as usize;
+        let ub = u8o_s[f + 1] as usize;
+        for c in ua..ub {
+            if u8r_ro[c].pos < best_pos {
+                best_pos = u8r_ro[c].pos;
+                best_len = u8r_ro[c].bad_len;
+            }
+        }
+        let is_stopped = best_pos < n_f;
+        let mut soff: usize = 0;
+        let mut bom = false;
+        if n_f >= 3 && src_f[0] == 0xef && src_f[1] == 0xbb && src_f[2] == 0xbf {
+            bom = true;
+            soff = 3;
+        } else if n_f >= 2 && src_f[0] == B_HASH && src_f[1] == B_BANG {
+            soff = line_end(src_f, 2);
+            if soff > best_pos { soff = best_pos; }
+        }
+        let blen = if best_pos > soff then best_pos - soff else 0;
+        let mc = if blen == 0 then 0 else if req_chunks > blen then blen else req_chunks;
+        unsafe("file f exclusively owns its batch metadata slots") {
+            mem.add_mut(lim_base as *mut u32, f).write(best_pos as% u32);
+            mem.add_mut(bl_base as *mut u32, f).write(best_len as% u32);
+            mem.add_mut(stp_base as *mut bool, f).write(is_stopped);
+            mem.add_mut(bom_base as *mut bool, f).write(bom);
+            mem.add_mut(soff_base as *mut u32, f).write(soff as% u32);
+            mem.add_mut(body_base as *mut u32, f).write(blen as% u32);
+            mem.add_mut(stop_base as *mut u8, f).write(if is_stopped then STOP_INVALID_UTF8 else STOP_NONE);
+            mem.add_mut(pre_base as *mut u32, f).write(if bom then 1 else 0);
+            mem.add_mut(post_base as *mut u32, f).write(if is_stopped then 1 else 0);
+            mem.add_mut(fc_base as *mut u32, f).write(mc as% u32);
+        }
+    });
+
+    let f_chunk_off = scan.offsets(f_chunks.as_slice());
+    let fco_s = f_chunk_off.as_slice();
+    let total_chunks = fco_s[nf] as usize;
+    let mut chunks = col.filled(total_chunks, BatchChunk.{ file: 0, lo: 0, hi: 0 });
+    let ch_base = mem.slice_ptr_mut(chunks.as_mut_slice()) as usize;
+    let soff_s = start_off.as_slice();
+    let body_s = body_len.as_slice();
+    thread.par_for(0, nf, fn(f: usize) {
+        let ca = fco_s[f] as usize;
+        let cb = fco_s[f + 1] as usize;
+        let mc = cb - ca;
+        if mc == 0 { return; }
+        let soff = soff_s[f] as usize;
+        let blen = body_s[f] as usize;
+        let dst = mem.add_mut(ch_base as *mut BatchChunk, ca);
+        for c in 0..mc {
+            let lo = soff + (c * blen) / mc;
+            let hi = soff + ((c + 1) * blen) / mc;
+            unsafe("ca + c lies inside file f's disjoint DFA chunk slice") {
+                mem.add_mut(dst, c).write(BatchChunk.{ file: f as% u32, lo: lo as% u32, hi: hi as% u32 });
+            }
+        }
+    });
+
+    let ch_ro = chunks.as_slice();
+    let mut summaries = col.filled(total_chunks, ChunkSummary.{ nl: 0, map: [0u8; 53] });
+    let sum_base = mem.slice_ptr_mut(summaries.as_mut_slice()) as usize;
+    thread.par_for(0, total_chunks, fn(c: usize) {
+        let ch = ch_ro[c];
+        let f = ch.file as usize;
+        let src_f = &bytes[(file_off[f] as usize)..(file_off[f + 1] as usize)];
+        let sm = summarize_chunk(d, src_f, ch.lo as usize, ch.hi as usize);
+        unsafe("c < total_chunks: chunk exclusively owns summaries[c]") {
+            mem.add_mut(sum_base as *mut ChunkSummary, c).write(sm);
+        }
+    });
+
+    let mut entry_states = col.filled(total_chunks, S_CODE);
+    let mut base_nls = col.filled(total_chunks, 0u32);
+    let mut file_total_nl = col.filled(nf, 0u32);
+    let sum_ro = summaries.as_slice();
+    let es_base = mem.slice_ptr_mut(entry_states.as_mut_slice()) as usize;
+    let bn_base = mem.slice_ptr_mut(base_nls.as_mut_slice()) as usize;
+    let fnl_base = mem.slice_ptr_mut(file_total_nl.as_mut_slice()) as usize;
+    thread.par_for(0, nf, fn(f: usize) {
+        let ca = fco_s[f] as usize;
+        let cb = fco_s[f + 1] as usize;
+        let mut st = S_CODE;
+        let mut nl_acc: u32 = 0;
+        for c in ca..cb {
+            unsafe("c lies inside file f's disjoint chunk slice") {
+                mem.add_mut(es_base as *mut u8, c).write(st);
+                mem.add_mut(bn_base as *mut u32, c).write(nl_acc);
+            }
+            nl_acc = nl_acc + sum_ro[c].nl;
+            st = sum_ro[c].map[st as usize];
+        }
+        unsafe("f < nf: file f exclusively owns file_total_nl[f]") {
+            mem.add_mut(fnl_base as *mut u32, f).write(nl_acc);
+        }
+    });
+
+    let mut chunk_tok_cnt = col.filled(total_chunks, 0u32);
+    let mut chunk_err_cnt = col.filled(total_chunks, 0u32);
+    let tc_base = mem.slice_ptr_mut(chunk_tok_cnt.as_mut_slice()) as usize;
+    let ec_base = mem.slice_ptr_mut(chunk_err_cnt.as_mut_slice()) as usize;
+    let es_ro = entry_states.as_slice();
+    let bn_ro = base_nls.as_slice();
+    let lim_ro = limit.as_slice();
+    let stp_ro = stopped.as_slice();
+    thread.par_for(0, total_chunks, fn(c: usize) {
+        let ch = ch_ro[c];
+        let f = ch.file as usize;
+        let src_f = &bytes[(file_off[f] as usize)..(file_off[f + 1] as usize)];
+        let mut w = count_writer();
+        scan_chunk_tokens(d, src_f, ch.lo as usize, ch.hi as usize, lim_ro[f] as usize, stp_ro[f], es_ro[c], 1 + bn_ro[c], &mut w);
+        unsafe("c < total_chunks: chunk exclusively owns chunk_tok_cnt[c] and chunk_err_cnt[c]") {
+            mem.add_mut(tc_base as *mut u32, c).write(w.tok_idx as% u32);
+            mem.add_mut(ec_base as *mut u32, c).write(w.err_idx as% u32);
+        }
+    });
+
+    let mut ftok_cnt = col.filled(nf, 0u32);
+    let mut ferr_cnt = col.filled(nf, 0u32);
+    let ctc_ro = chunk_tok_cnt.as_slice();
+    let cec_ro = chunk_err_cnt.as_slice();
+    let pre_ro = pre_err_cnt.as_slice();
+    let post_ro = post_err_cnt.as_slice();
+    let ftc_base = mem.slice_ptr_mut(ftok_cnt.as_mut_slice()) as usize;
+    let fec_base = mem.slice_ptr_mut(ferr_cnt.as_mut_slice()) as usize;
+    thread.par_for(0, nf, fn(f: usize) {
+        let ca = fco_s[f] as usize;
+        let cb = fco_s[f + 1] as usize;
+        let mut tsum: u32 = 1;
+        let mut esum: u32 = pre_ro[f] + post_ro[f];
+        for c in ca..cb {
+            tsum = tsum + ctc_ro[c];
+            esum = esum + cec_ro[c];
+        }
+        unsafe("f < nf: file f exclusively owns ftok_cnt[f] and ferr_cnt[f]") {
+            mem.add_mut(ftc_base as *mut u32, f).write(tsum);
+            mem.add_mut(fec_base as *mut u32, f).write(esum);
+        }
+    });
+
+    let file_tok = scan.offsets(ftok_cnt.as_slice());
+    let file_err = scan.offsets(ferr_cnt.as_slice());
+    let ft_s = file_tok.as_slice();
+    let fe_s = file_err.as_slice();
+    let total_toks = ft_s[nf] as usize;
+    let total_errs = fe_s[nf] as usize;
+
+    let mut chunk_tok_off = col.filled(total_chunks, 0u32);
+    let mut chunk_err_off = col.filled(total_chunks, 0u32);
+    let cto_base = mem.slice_ptr_mut(chunk_tok_off.as_mut_slice()) as usize;
+    let ceo_base = mem.slice_ptr_mut(chunk_err_off.as_mut_slice()) as usize;
+    thread.par_for(0, nf, fn(f: usize) {
+        let ca = fco_s[f] as usize;
+        let cb = fco_s[f + 1] as usize;
+        let mut to = ft_s[f];
+        let mut eo = fe_s[f] + pre_ro[f];
+        for c in ca..cb {
+            unsafe("c lies inside file f's disjoint chunk slice") {
+                mem.add_mut(cto_base as *mut u32, c).write(to);
+                mem.add_mut(ceo_base as *mut u32, c).write(eo);
+            }
+            to = to + ctc_ro[c];
+            eo = eo + cec_ro[c];
+        }
+    });
+
+    let mut kind = vec.Vec::<u8>.with_capacity(total_toks);
+    let mut start = vec.Vec::<u32>.with_capacity(total_toks);
+    let mut end = vec.Vec::<u32>.with_capacity(total_toks);
+    let mut line = vec.Vec::<u32>.with_capacity(total_toks);
+    let mut err_code = vec.Vec::<u16>.with_capacity(total_errs);
+    let mut err_start = vec.Vec::<u32>.with_capacity(total_errs);
+    let mut err_end = vec.Vec::<u32>.with_capacity(total_errs);
+
+    let kind_base = kind.spare_ptr() as usize;
+    let start_base = start.spare_ptr() as usize;
+    let end_base = end.spare_ptr() as usize;
+    let line_base = line.spare_ptr() as usize;
+    let ec_out_base = err_code.spare_ptr() as usize;
+    let es_out_base = err_start.spare_ptr() as usize;
+    let ee_out_base = err_end.spare_ptr() as usize;
+
+    let cto_s = chunk_tok_off.as_slice();
+    let ceo_s = chunk_err_off.as_slice();
+    thread.par_for(0, total_chunks, fn(c: usize) {
+        let tc = ctc_ro[c] as usize;
+        let ec = cec_ro[c] as usize;
+        if tc == 0 && ec == 0 { return; }
+        let ch = ch_ro[c];
+        let f = ch.file as usize;
+        let ta = cto_s[c] as usize;
+        let ea = ceo_s[c] as usize;
+        let src_f = &bytes[(file_off[f] as usize)..(file_off[f + 1] as usize)];
+        let mut w = TokWriter.{
+            write: true,
+            write_u8: true,
+            kind_base: mem.dangling::<u16>(),
+            kind_u8_base: mem.add_mut(kind_base as *mut u8, ta),
+            start_base: mem.add_mut(start_base as *mut u32, ta),
+            end_base: mem.add_mut(end_base as *mut u32, ta),
+            line_base: mem.add_mut(line_base as *mut u32, ta),
+            tok_idx: 0,
+            tok_cap: tc,
+            err_code_base: mem.add_mut(ec_out_base as *mut u16, ea),
+            err_start_base: mem.add_mut(es_out_base as *mut u32, ea),
+            err_end_base: mem.add_mut(ee_out_base as *mut u32, ea),
+            err_idx: 0,
+            err_cap: ec,
+        };
+        scan_chunk_tokens(d, src_f, ch.lo as usize, ch.hi as usize, lim_ro[f] as usize, stp_ro[f], es_ro[c], 1 + bn_ro[c], &mut w);
+        debug.assert(w.tok_idx == w.tok_cap, "plex: batch token scatter count mismatch");
+        debug.assert(w.err_idx == w.err_cap, "plex: batch error scatter count mismatch");
+    });
+
+    let bom_ro = has_bom.as_slice();
+    let bl_ro = bad_len.as_slice();
+    let fnl_ro = file_total_nl.as_slice();
+    thread.par_for(0, nf, fn(f: usize) {
+        let eof_idx = (ft_s[f + 1] as usize) - 1;
+        let eof_off = lim_ro[f];
+        let eof_ln = 1 + fnl_ro[f];
+        unsafe("eof_idx lies inside file f's disjoint token slice") {
+            mem.add_mut(kind_base as *mut u8, eof_idx).write(tables.T_EOF);
+            mem.add_mut(start_base as *mut u32, eof_idx).write(eof_off);
+            mem.add_mut(end_base as *mut u32, eof_idx).write(eof_off);
+            mem.add_mut(line_base as *mut u32, eof_idx).write(eof_ln);
+        }
+        let ea = fe_s[f] as usize;
+        let eb = fe_s[f + 1] as usize;
+        if tl_s[f] {
+            unsafe("ea lies inside file f's disjoint error slice") {
+                mem.add_mut(ec_out_base as *mut u16, ea).write(E_TOO_LARGE);
+                mem.add_mut(es_out_base as *mut u32, ea).write(0);
+                mem.add_mut(ee_out_base as *mut u32, ea).write(0);
+            }
+            return;
+        }
+        if bom_ro[f] {
+            unsafe("ea lies inside file f's disjoint error slice") {
+                mem.add_mut(ec_out_base as *mut u16, ea).write(E_BOM);
+                mem.add_mut(es_out_base as *mut u32, ea).write(0);
+                mem.add_mut(ee_out_base as *mut u32, ea).write(3);
+            }
+        }
+        if stp_ro[f] {
+            let post_idx = eb - 1;
+            unsafe("post_idx lies inside file f's disjoint error slice") {
+                mem.add_mut(ec_out_base as *mut u16, post_idx).write(E_INVALID_UTF8);
+                mem.add_mut(es_out_base as *mut u32, post_idx).write(eof_off);
+                mem.add_mut(ee_out_base as *mut u32, post_idx).write(eof_off + bl_ro[f]);
+            }
+        }
+    });
+
+    unsafe("all total_toks batch token slots were written across disjoint slices") {
+        kind.set_len(total_toks);
+        start.set_len(total_toks);
+        end.set_len(total_toks);
+        line.set_len(total_toks);
+    }
+    unsafe("all total_errs batch error slots were written across disjoint slices") {
+        err_code.set_len(total_errs);
+        err_start.set_len(total_errs);
+        err_end.set_len(total_errs);
+    }
+
+    return BatchLexOut.{
+        kind: kind,
+        start: start,
+        end: end,
+        line: line,
+        file_tok: file_tok,
+        stop: stop,
+        err_code: err_code,
+        err_start: err_start,
+        err_end: err_end,
+        file_err: file_err,
+        chunks_used: if total_chunks == 0 then nf else total_chunks,
+        fallbacks: 0,
+    };
+}
+
+pub fn lex_batch_chunked(bytes: &[u8], file_off: &[u64], chunk_count: usize) -> BatchLexOut {
+    let d = dfa();
+    return lex_batch_with(&d, bytes, file_off, chunk_count);
+}
+
+pub fn lex_batch(bytes: &[u8], file_off: &[u64]) -> BatchLexOut {
+    let d = dfa();
+    return lex_batch_with(&d, bytes, file_off, 0);
 }

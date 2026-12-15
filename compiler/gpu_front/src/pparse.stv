@@ -198,6 +198,250 @@ impl ParseOut {
     }
 }
 
+// Parse trace compatible with `compiler/src/parse.stv` `Trace`.
+pub struct Trace {
+    on: bool,
+    pub first: usize,
+    pub producer: vec.Vec<u32>,
+    pub owner: vec.Vec<u32>,
+    pub kind: vec.Vec<u32>,
+    pub parent: vec.Vec<u32>,
+    open: vec.Vec<u32>,
+}
+
+impl Trace {
+    pub fn off() -> Trace {
+        return Trace.{
+            on: false,
+            first: 0,
+            producer: vec.Vec::<u32>.new(),
+            owner: vec.Vec::<u32>.new(),
+            kind: vec.Vec::<u32>.new(),
+            parent: vec.Vec::<u32>.new(),
+            open: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn new() -> Trace {
+        let mut t = Trace.off();
+        t.on = true;
+        return t;
+    }
+
+    fn reset(&mut self, lo: usize, hi: usize) {
+        self.first = lo;
+        self.producer.clear();
+        self.owner.clear();
+        for _ in lo..hi {
+            self.producer.push(NONE16);
+            self.owner.push(NONE);
+        }
+        self.kind.clear();
+        self.parent.clear();
+        self.open.clear();
+    }
+
+    pub fn trace_eq(&self, other: &Trace) -> bool {
+        return self.first == other.first
+            && self.producer.as_slice().eq(other.producer.as_slice())
+            && self.owner.as_slice().eq(other.owner.as_slice())
+            && self.kind.as_slice().eq(other.kind.as_slice())
+            && self.parent.as_slice().eq(other.parent.as_slice());
+    }
+}
+
+pub struct BatchParseOut {
+    pub file_state: vec.Vec<u8>,
+    pub file_tok: vec.Vec<u32>,
+    pub file_item: vec.Vec<u32>,
+    pub file_diag: vec.Vec<u32>,
+    pub file_trace_node: vec.Vec<u32>,
+    pub depth: vec.Vec<i32>,
+    pub mate: vec.Vec<u32>,
+    pub item_file: vec.Vec<u32>,
+    pub item_kind: vec.Vec<u8>,
+    pub item_tok_lo: vec.Vec<u32>,
+    pub item_tok_hi: vec.Vec<u32>,
+    pub item_status: vec.Vec<u8>,
+    pub item_fail: vec.Vec<Fail>,
+    pub item_order: vec.Vec<u32>,
+    pub item_node: vec.Vec<u32>,
+    pub item_trace_node: vec.Vec<u32>,
+    pub node_kind: vec.Vec<u8>,
+    pub node_tok: vec.Vec<u32>,
+    pub node_tok_end: vec.Vec<u32>,
+    pub node_size: vec.Vec<u32>,
+    pub kids_off: vec.Vec<u32>,
+    pub kids_data: vec.Vec<u32>,
+    pub trace_producer: vec.Vec<u32>,
+    pub trace_owner: vec.Vec<u32>,
+    pub trace_kind: vec.Vec<u32>,
+    pub trace_parent: vec.Vec<u32>,
+    pub diags: vec.Vec<SynDiag>,
+    pub rounds: usize,
+    pub fallbacks: usize,
+    pub tasks_run: usize,
+    pub blocks_deferred: usize,
+    pub chunks_split: usize,
+}
+
+impl BatchParseOut {
+    pub fn files(&self) -> usize {
+        return self.file_state.len();
+    }
+
+    pub fn items(&self) -> usize {
+        return self.item_status.len();
+    }
+
+    pub fn nodes(&self) -> usize {
+        return self.node_kind.len();
+    }
+
+    pub fn trace_nodes(&self) -> usize {
+        return self.trace_kind.len();
+    }
+
+    pub fn item_ok(&self, i: usize) -> bool {
+        return self.item_status.as_slice()[i] == ITEM_OK;
+    }
+
+    pub fn item_trace(&self, r: usize) -> Trace {
+        let lo = self.item_tok_lo.as_slice()[r] as usize;
+        let hi = self.item_tok_hi.as_slice()[r] as usize;
+        let ta = self.item_trace_node.as_slice()[r] as usize;
+        let tb = self.item_trace_node.as_slice()[r + 1] as usize;
+        let mut prod = vec.Vec::<u32>.with_capacity(hi - lo);
+        prod.extend_from_slice(&self.trace_producer.as_slice()[lo..hi]);
+        let mut own = vec.Vec::<u32>.with_capacity(hi - lo);
+        own.extend_from_slice(&self.trace_owner.as_slice()[lo..hi]);
+        let mut tk = vec.Vec::<u32>.with_capacity(tb - ta);
+        tk.extend_from_slice(&self.trace_kind.as_slice()[ta..tb]);
+        let mut tp = vec.Vec::<u32>.with_capacity(tb - ta);
+        tp.extend_from_slice(&self.trace_parent.as_slice()[ta..tb]);
+        return Trace.{
+            on: true,
+            first: lo,
+            producer: prod,
+            owner: own,
+            kind: tk,
+            parent: tp,
+            open: vec.Vec::<u32>.new(),
+        };
+    }
+
+    pub fn ast_eq(&self, other: &BatchParseOut) -> bool {
+        return self.file_state.as_slice().eq(other.file_state.as_slice())
+            && self.file_tok.as_slice().eq(other.file_tok.as_slice())
+            && self.file_item.as_slice().eq(other.file_item.as_slice())
+            && self.file_diag.as_slice().eq(other.file_diag.as_slice())
+            && self.file_trace_node.as_slice().eq(other.file_trace_node.as_slice())
+            && self.depth.as_slice().eq(other.depth.as_slice())
+            && self.mate.as_slice().eq(other.mate.as_slice())
+            && self.item_file.as_slice().eq(other.item_file.as_slice())
+            && self.item_kind.as_slice().eq(other.item_kind.as_slice())
+            && self.item_tok_lo.as_slice().eq(other.item_tok_lo.as_slice())
+            && self.item_tok_hi.as_slice().eq(other.item_tok_hi.as_slice())
+            && self.item_status.as_slice().eq(other.item_status.as_slice())
+            && self.item_node.as_slice().eq(other.item_node.as_slice())
+            && self.item_trace_node.as_slice().eq(other.item_trace_node.as_slice())
+            && self.node_kind.as_slice().eq(other.node_kind.as_slice())
+            && self.node_tok.as_slice().eq(other.node_tok.as_slice())
+            && self.node_tok_end.as_slice().eq(other.node_tok_end.as_slice())
+            && self.node_size.as_slice().eq(other.node_size.as_slice())
+            && self.kids_off.as_slice().eq(other.kids_off.as_slice())
+            && self.kids_data.as_slice().eq(other.kids_data.as_slice())
+            && self.trace_producer.as_slice().eq(other.trace_producer.as_slice())
+            && self.trace_owner.as_slice().eq(other.trace_owner.as_slice())
+            && self.trace_kind.as_slice().eq(other.trace_kind.as_slice())
+            && self.trace_parent.as_slice().eq(other.trace_parent.as_slice())
+            && diags_eq(self.diags.as_slice(), other.diags.as_slice());
+    }
+
+    pub fn file_matches_single(&self, f: usize, single: &ParseOut) -> bool {
+        if f >= self.files() { return false; }
+        if self.file_state.as_slice()[f] != single.file_state { return false; }
+        let ta = self.file_tok.as_slice()[f] as usize;
+        let tb = self.file_tok.as_slice()[f + 1] as usize;
+        if tb - ta != single.depth.len() { return false; }
+        if !(&self.depth.as_slice()[ta..tb]).eq(single.depth.as_slice()) { return false; }
+        let bm = self.mate.as_slice();
+        let sm = single.mate.as_slice();
+        let ta32 = ta as% u32;
+        for i in 0..sm.len() {
+            let want = if sm[i] == NONE then NONE else sm[i] + ta32;
+            if bm[ta + i] != want { return false; }
+        }
+
+        let ia = self.file_item.as_slice()[f] as usize;
+        let ib = self.file_item.as_slice()[f + 1] as usize;
+        let ni = ib - ia;
+        if ni != single.items() { return false; }
+        if !(&self.item_kind.as_slice()[ia..ib]).eq(single.item_kind.as_slice()) { return false; }
+        if !(&self.item_status.as_slice()[ia..ib]).eq(single.item_status.as_slice()) { return false; }
+        let b_lo = self.item_tok_lo.as_slice();
+        let b_hi = self.item_tok_hi.as_slice();
+        let s_lo = single.item_tok_lo.as_slice();
+        let s_hi = single.item_tok_hi.as_slice();
+        for r in 0..ni {
+            if b_lo[ia + r] != s_lo[r] + ta32 || b_hi[ia + r] != s_hi[r] + ta32 { return false; }
+        }
+
+        let na = self.item_node.as_slice()[ia] as usize;
+        let nb = self.item_node.as_slice()[ib] as usize;
+        let nn = nb - na;
+        if nn != single.nodes() { return false; }
+        let bin = self.item_node.as_slice();
+        let sin = single.item_node.as_slice();
+        for r in 0..ni + 1 {
+            if bin[ia + r] - (na as% u32) != sin[r] { return false; }
+        }
+        if !(&self.node_kind.as_slice()[na..nb]).eq(single.node_kind.as_slice()) { return false; }
+        if !(&self.node_size.as_slice()[na..nb]).eq(single.node_size.as_slice()) { return false; }
+        let bnt = self.node_tok.as_slice();
+        let bne = self.node_tok_end.as_slice();
+        let snt = single.node_tok.as_slice();
+        let sne = single.node_tok_end.as_slice();
+        for n in 0..nn {
+            if bnt[na + n] != snt[n] + ta32 || bne[na + n] != sne[n] + ta32 { return false; }
+        }
+
+        let ka = self.kids_off.as_slice()[na] as usize;
+        let kb = self.kids_off.as_slice()[nb] as usize;
+        if kb - ka != single.kids_data.len() { return false; }
+        let bko = self.kids_off.as_slice();
+        let sko = single.kids_off.as_slice();
+        for n in 0..nn + 1 {
+            if bko[na + n] - (ka as% u32) != sko[n] { return false; }
+        }
+        if !(&self.kids_data.as_slice()[ka..kb]).eq(single.kids_data.as_slice()) { return false; }
+
+        let da = self.file_diag.as_slice()[f] as usize;
+        let db = self.file_diag.as_slice()[f + 1] as usize;
+        if db - da != single.diags.len() { return false; }
+        let bd = self.diags.as_slice();
+        let sd = single.diags.as_slice();
+        let ia32 = ia as% u32;
+        for k in 0..sd.len() {
+            let x = bd[da + k];
+            let y = sd[k];
+            let want_item = if y.item == NONE then NONE else y.item + ia32;
+            let want_tok = if y.tok == NONE then NONE else y.tok + ta32;
+            if x.code != y.code
+                || x.case_id != y.case_id
+                || x.item != want_item
+                || x.tok != want_tok
+                || x.span_start != y.span_start
+                || x.span_len != y.span_len
+                || x.role_start != y.role_start
+                || x.role_len != y.role_len {
+                return false;
+            }
+        }
+        return true;
+    }
+}
+
 fn diags_eq(a: &[SynDiag], b: &[SynDiag]) -> bool {
     if a.len() != b.len() { return false; }
     for i in 0..a.len() {
@@ -472,6 +716,22 @@ fn opener_len(k: u16) -> u32 {
     return if k == (tbl.T_DOT_L_BRACE as u16) then 2 else 1;
 }
 
+view struct TokSlice {
+    k16: &[u16],
+    k8: &[u8],
+    use_u8: bool,
+}
+
+impl TokSlice {
+    fn len(&self) -> usize {
+        return if self.use_u8 then self.k8.len() else self.k16.len();
+    }
+
+    fn get(&self, i: usize) -> u16 {
+        return if self.use_u8 then (self.k8[i] as u16) else self.k16[i];
+    }
+}
+
 // Computes nesting depths and matching partner indices via `prims.bracket`.
 pub fn bracket_match(tok_kind: &[u16]) -> (vec.Vec<i32>, vec.Vec<u32>) {
     let n = tok_kind.len();
@@ -491,8 +751,8 @@ pub fn bracket_match(tok_kind: &[u16]) -> (vec.Vec<i32>, vec.Vec<u32>) {
     return (depth, mate);
 }
 
-fn check_file_brackets(tok_kind: &[u16], tok_start: &[u32], depth: &[i32], mate: &[u32]) -> (u8, Option<SynDiag>) {
-    let n = tok_kind.len();
+fn check_file_brackets_range(ks: &TokSlice, tok_start: &[u32], depth: &[i32], mate: &[u32], lo: usize, hi: usize) -> (u8, Option<SynDiag>) {
+    let n = hi - lo;
     if n == 0 { return (FILE_OK, Option.None); }
     let mut mn: i32 = 0;
     let mut mx: i32 = 0;
@@ -503,27 +763,28 @@ fn check_file_brackets(tok_kind: &[u16], tok_start: &[u32], depth: &[i32], mate:
     let mut unbalanced = mn < 0 || depth[n - 1] != 0;
     if !unbalanced {
         for i in 0..n {
-            let k = tok_kind[i];
+            let k = ks.get(lo + i);
             if is_opener(k) {
                 let m = mate[i];
-                if m == NONE || closer_of(k) != tok_kind[m as usize] {
+                if m == NONE || closer_of(k) != ks.get(lo + (m as usize)) {
                     unbalanced = true;
                     break;
                 }
             }
         }
     }
+    let lo32 = lo as% u32;
     if unbalanced {
         for i in 0..n {
-            let k = tok_kind[i];
+            let k = ks.get(lo + i);
             if !is_closer(k) { continue; }
             if mate[i] == NONE {
                 return (FILE_UNBALANCED, Option.Some(SynDiag.{
                     code: 16,
                     case_id: CASE_UNMATCHED,
                     item: NONE,
-                    tok: i as% u32,
-                    span_start: tok_start[i],
+                    tok: lo32 + (i as% u32),
+                    span_start: tok_start[lo + i],
                     span_len: 1,
                     role_start: 0,
                     role_len: 0,
@@ -531,16 +792,16 @@ fn check_file_brackets(tok_kind: &[u16], tok_start: &[u32], depth: &[i32], mate:
                 }));
             }
             let o = mate[i] as usize;
-            let ok = tok_kind[o];
+            let ok = ks.get(lo + o);
             if closer_of(ok) != k {
                 return (FILE_UNBALANCED, Option.Some(SynDiag.{
                     code: 16,
                     case_id: CASE_MISMATCHED,
                     item: NONE,
-                    tok: i as% u32,
-                    span_start: tok_start[i],
+                    tok: lo32 + (i as% u32),
+                    span_start: tok_start[lo + i],
                     span_len: 1,
-                    role_start: tok_start[o],
+                    role_start: tok_start[lo + o],
                     role_len: opener_len(ok),
                     fail: no_fail(),
                 }));
@@ -549,14 +810,14 @@ fn check_file_brackets(tok_kind: &[u16], tok_start: &[u32], depth: &[i32], mate:
         let mut i = n;
         while i > 0 {
             i = i - 1;
-            let k = tok_kind[i];
+            let k = ks.get(lo + i);
             if is_opener(k) && mate[i] == NONE {
                 return (FILE_UNBALANCED, Option.Some(SynDiag.{
                     code: 16,
                     case_id: CASE_UNCLOSED,
                     item: NONE,
-                    tok: i as% u32,
-                    span_start: tok_start[i],
+                    tok: lo32 + (i as% u32),
+                    span_start: tok_start[lo + i],
                     span_len: opener_len(k),
                     role_start: 0,
                     role_len: 0,
@@ -572,9 +833,9 @@ fn check_file_brackets(tok_kind: &[u16], tok_start: &[u32], depth: &[i32], mate:
                     code: 5,
                     case_id: CASE_NONE,
                     item: NONE,
-                    tok: i as% u32,
-                    span_start: tok_start[i],
-                    span_len: opener_len(tok_kind[i]),
+                    tok: lo32 + (i as% u32),
+                    span_start: tok_start[lo + i],
+                    span_len: opener_len(ks.get(lo + i)),
                     role_start: 0,
                     role_len: 0,
                     fail: no_fail(),
@@ -630,14 +891,14 @@ struct Cands {
     pos: vec.Vec<u32>,
 }
 
-fn build_cands(tok_kind: &[u16], depth: &[i32], eof: usize) -> Cands {
-    if eof == 0 {
+fn build_cands_slice(ks: &TokSlice, depth: &[i32], n_lim: usize) -> Cands {
+    if n_lim == 0 {
         return Cands.{ depth: vec.Vec::<u32>.new(), pos: vec.Vec::<u32>.new() };
     }
-    let mut flags = col.filled(eof, false);
+    let mut flags = col.filled(n_lim, false);
     thread.par_for_mut(flags.as_mut_slice(), fn(i: usize, dst: &mut bool) {
-        let k = tok_kind[i];
-        *dst = k == (tbl.T_SEMI as u16) || (k == (tbl.T_R_BRACE as u16) && i + 1 < eof && is_stmt_kw_or_ident(tok_kind[i + 1]));
+        let k = ks.get(i);
+        *dst = depth[i] > 0 && (k == (tbl.T_SEMI as u16) || (k == (tbl.T_R_BRACE as u16) && i + 1 < n_lim && is_stmt_kw_or_ident(ks.get(i + 1))));
     });
     let cpos = select.indices(flags.as_slice());
     let nc = cpos.len();
@@ -770,7 +1031,7 @@ fn fail_at(d2: &vec.Vec<u32>, top: u32, la: usize, la_kind: u32, shift: u32, ope
     return f;
 }
 
-fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize, start: u32, base_bottom: u32, sentinel: u32, allow_split: bool, skip_first_block_defer: bool, item_id: u32, out: &mut TaskWriter) -> bool {
+fn run_pda(t: &Tables, ks: &TokSlice, mate: &[u32], begin: usize, end: usize, start: u32, base_bottom: u32, sentinel: u32, allow_split: bool, skip_first_block_defer: bool, item_id: u32, out: &mut TaskWriter) -> bool {
     let table = t.table.as_slice();
     let rhs = t.rhs.as_slice();
     let off = t.off.as_slice();
@@ -802,7 +1063,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
     let mut last_size: u32 = 0;
 
     let mut i = begin;
-    let mut cur: u32 = if i < end then tok_kind[i] as u32 else sentinel;
+    let mut cur: u32 = if i < end then ks.get(i) as u32 else sentinel;
     let mut shift: u32 = 0;
     let mut nterm: u32 = 0;
     let mut last_end: u32 = begin as% u32;
@@ -846,7 +1107,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
                 i = block_end;
                 last_end = block_end as% u32;
                 nterm = nterm + 2;
-                cur = if i < end then tok_kind[i] as u32 else sentinel;
+                cur = if i < end then ks.get(i) as u32 else sentinel;
                 shift = 0;
                 first_nt = false;
                 continue;
@@ -952,7 +1213,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
             nterm = nterm + 1;
             i = i + 1;
             last_end = i as% u32;
-            cur = if i < end then tok_kind[i] as u32 else sentinel;
+            cur = if i < end then ks.get(i) as u32 else sentinel;
             shift = 0;
             continue;
         }
@@ -972,7 +1233,7 @@ fn run_pda(t: &Tables, tok_kind: &[u16], mate: &[u32], begin: usize, end: usize,
     return true;
 }
 
-fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &Cands, task: &TaskSpec, stmt_stride: usize, out: &mut TaskWriter) {
+fn run_task(t: &Tables, ks: &TokSlice, mate: &[u32], depth: &[i32], cands: &Cands, task: &TaskSpec, stmt_stride: usize, out: &mut TaskWriter) {
     let lo = task.tok_lo as usize;
     let hi = task.tok_hi as usize;
     if task.kind == TK_BLOCK && task.allow_split && stmt_stride > 0 && hi >= lo + 2 {
@@ -1001,32 +1262,181 @@ fn run_task(t: &Tables, tok_kind: &[u16], mate: &[u32], depth: &[i32], cands: &C
     }
 
     if task.kind == TK_ITEM_IMPORT {
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, tbl.KIND_IMPORT as u32, EOF, EOF, task.allow_split, false, task.item, out);
+        out.ok = run_pda(t, ks, mate, lo, hi, tbl.KIND_IMPORT as u32, EOF, EOF, task.allow_split, false, task.item, out);
     } else if task.kind == TK_ITEM {
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, tbl.KIND_ITEM as u32, EOF, EOF, task.allow_split, false, task.item, out);
+        out.ok = run_pda(t, ks, mate, lo, hi, tbl.KIND_ITEM as u32, EOF, EOF, task.allow_split, false, task.item, out);
     } else if task.kind == TK_BLOCK {
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_nt, EOF, EOF, task.allow_split, true, task.item, out);
+        out.ok = run_pda(t, ks, mate, lo, hi, t.block_nt, EOF, EOF, task.allow_split, true, task.item, out);
     } else {
         let rb = tbl.T_R_BRACE as u32;
-        out.ok = run_pda(t, tok_kind, mate, lo, hi, t.block_star, rb, rb, task.allow_split, false, task.item, out);
+        out.ok = run_pda(t, ks, mate, lo, hi, t.block_star, rb, rb, task.allow_split, false, task.item, out);
     }
 }
 
-fn empty_obligation(kinds: &[u16], starts: &[u32], ends: &[u32], lo: usize, hi: usize) -> u32 {
+struct TraceWriter {
+    write: bool,
+    tok_lo: usize,
+    tok_hi: usize,
+    node_idx: usize,
+    node_cap: usize,
+    kind_base: *mut u32,
+    parent_base: *mut u32,
+    prod_base: *mut u32,
+    owner_base: *mut u32,
+}
+
+fn count_trace_writer(lo: usize, hi: usize) -> TraceWriter {
+    let u32_d = mem.dangling::<u32>();
+    return TraceWriter.{
+        write: false,
+        tok_lo: lo,
+        tok_hi: hi,
+        node_idx: 0,
+        node_cap: 0,
+        kind_base: u32_d,
+        parent_base: u32_d,
+        prod_base: u32_d,
+        owner_base: u32_d,
+    };
+}
+
+fn run_trace(t: &Tables, ks: &TokSlice, begin: usize, end: usize, start: u32, w: &mut TraceWriter) -> bool {
+    let table = t.table.as_slice();
+    let rhs = t.rhs.as_slice();
+    let off = t.off.as_slice();
+    let named = t.named.as_slice();
+    let sf = t.split_first.as_slice();
+    let sr = t.split_rest.as_slice();
+
+    let mut stack = col.filled(64, 0u32);
+    let mut open = col.filled(64, 0u32);
+    let mut st = stack.as_mut_slice();
+    let mut op = open.as_mut_slice();
+    st[0] = EOF;
+    st[1] = NT_BIT | start;
+    let mut sp: usize = 2;
+    let mut osp: usize = 0;
+    let mut i = begin;
+    let mut cur: u32 = if i < end then ks.get(i) as u32 else EOF;
+
+    while sp > 0 {
+        sp = sp - 1;
+        let e = st[sp];
+        let sym = e & SYM_MASK;
+        if sym == CLOSE {
+            if osp > 0 { osp = osp - 1; }
+            continue;
+        }
+        if sym & NT_BIT != 0 {
+            let nt = (sym & NT_MASK) as usize;
+            let p = cell_prod(table, sf, nt, cur);
+            if p < 0 { return false; }
+            let pu = p as% usize;
+            let ra = off[pu] as usize;
+            let rb = off[pu + 1] as usize;
+            if sp + (rb - ra) + 1 > st.len() {
+                grow(&mut stack, sp + (rb - ra) + 1);
+                st = stack.as_mut_slice();
+            }
+            if named[nt] {
+                let id = w.node_idx as% u32;
+                if w.write {
+                    debug.assert(w.node_idx < w.node_cap, "pparse: trace node write out of capacity");
+                    let pid = if osp == 0 then NONE else op[osp - 1];
+                    unsafe("node_idx < node_cap: slot lies inside item's disjoint trace node slice") {
+                        mem.add_mut(w.kind_base, w.node_idx).write(nt as% u32);
+                        mem.add_mut(w.parent_base, w.node_idx).write(pid);
+                    }
+                }
+                w.node_idx = w.node_idx + 1;
+                if osp + 1 > op.len() {
+                    grow(&mut open, osp + 1);
+                    op = open.as_mut_slice();
+                }
+                op[osp] = id;
+                osp = osp + 1;
+                st[sp] = CLOSE;
+                sp = sp + 1;
+            }
+            for k in ra..rb {
+                st[sp] = rhs[k];
+                sp = sp + 1;
+            }
+            continue;
+        }
+        let ts = e & SYM_MASK;
+        if ts == cur || (cur < W_U32 && sf[cur as usize] == ts) {
+            if w.write && i >= w.tok_lo && i < w.tok_hi {
+                let k = i - w.tok_lo;
+                unsafe("k < tok_hi - tok_lo: slot lies inside item's disjoint trace token slice") {
+                    let pp = mem.add_mut(w.prod_base, k);
+                    if pp.read() == NONE16 {
+                        pp.write((e >> PROD_SHIFT) & PROD_MASK);
+                        let top_id = if osp == 0 then NONE else op[osp - 1];
+                        mem.add_mut(w.owner_base, k).write(top_id);
+                    }
+                }
+            }
+            if ts == cur {
+                i = i + 1;
+                cur = if i < end then ks.get(i) as u32 else EOF;
+            } else {
+                cur = sr[cur as usize];
+            }
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
+
+pub fn trace_item(t: &Tables, tok_kind: &[u8], lo: usize, hi: usize, is_import: bool, tr: &mut Trace) -> bool {
+    tr.reset(lo, hi);
+    let empty16: [u16; 0] = [];
+    let ks = TokSlice.{ k16: &empty16, k8: tok_kind, use_u8: true };
+    let root = if is_import then (tbl.KIND_IMPORT as u32) else (tbl.KIND_ITEM as u32);
+    let mut w1 = count_trace_writer(lo, hi);
+    let ok = run_trace(t, &ks, lo, hi, root, &mut w1);
+    let cap = w1.node_idx;
+    if cap > 0 {
+        tr.kind.reserve(cap);
+        tr.parent.reserve(cap);
+        let mut w2 = TraceWriter.{
+            write: true,
+            tok_lo: lo,
+            tok_hi: hi,
+            node_idx: 0,
+            node_cap: cap,
+            kind_base: tr.kind.spare_ptr(),
+            parent_base: tr.parent.spare_ptr(),
+            prod_base: mem.slice_ptr_mut(tr.producer.as_mut_slice()),
+            owner_base: mem.slice_ptr_mut(tr.owner.as_mut_slice()),
+        };
+        let _ = run_trace(t, &ks, lo, hi, root, &mut w2);
+        debug.assert(w2.node_idx == cap, "pparse: trace_item node count mismatch");
+        unsafe("all cap trace nodes were written") {
+            tr.kind.set_len(cap);
+            tr.parent.set_len(cap);
+        }
+    }
+    return ok;
+}
+
+fn empty_obligation(ks: &TokSlice, starts: &[u32], ends: &[u32], lo: usize, hi: usize) -> u32 {
     if hi < lo + 3 { return NONE; }
     for i in lo..hi - 2 {
-        if kinds[i] == (tbl.T_KW_UNSAFE as u16) && kinds[i + 1] == (tbl.T_L_PAREN as u16) && kinds[i + 2] == (tbl.T_STR_LIT as u16) {
+        if ks.get(i) == (tbl.T_KW_UNSAFE as u16) && ks.get(i + 1) == (tbl.T_L_PAREN as u16) && ks.get(i + 2) == (tbl.T_STR_LIT as u16) {
             if ends[i + 2] - starts[i + 2] == 2 { return i as% u32; }
         }
     }
     return NONE;
 }
 
-fn ret_fn_clause(kinds: &[u16], nk: &[u8], ntok: &[u32], nsize: &[u32], lo: usize, hi: usize) -> (u32, u32, u32) {
+fn ret_fn_clause(ks: &TokSlice, nk: &[u8], ntok: &[u32], nsize: &[u32], lo: usize, hi: usize) -> (u32, u32, u32) {
     let mut best = (NONE, NONE, NONE);
     for n in 0..nk.len() {
         let ft = ntok[n] as usize;
-        if nk[n] != tbl.KIND_TYPE_BASE || ft >= hi || kinds[ft] != (tbl.T_KW_FN as u16) { continue; }
+        if nk[n] != tbl.KIND_TYPE_BASE || ft >= hi || ks.get(ft) != (tbl.T_KW_FN as u16) { continue; }
         let mut first = NONE;
         let mut last = NONE;
         let low = n - (nsize[n] as usize);
@@ -1044,7 +1454,7 @@ fn ret_fn_clause(kinds: &[u16], nk: &[u8], ntok: &[u32], nsize: &[u32], lo: usiz
         let mut arrow = false;
         while j > lo {
             j = j - 1;
-            let k = kinds[j];
+            let k = ks.get(j);
             if k == (tbl.T_MINUS_GT as u16) {
                 arrow = true;
                 break;
@@ -1053,7 +1463,7 @@ fn ret_fn_clause(kinds: &[u16], nk: &[u8], ntok: &[u32], nsize: &[u32], lo: usiz
         }
         if !arrow { continue; }
         let mut r = last as usize;
-        while r < hi && kinds[r] != (tbl.T_R_PAREN as u16) { r = r + 1; }
+        while r < hi && ks.get(r) != (tbl.T_R_PAREN as u16) { r = r + 1; }
         if r < hi { best = (first, ft as% u32, r as% u32); }
     }
     return best;
@@ -1177,24 +1587,25 @@ fn stitch_item(
 }
 
 // Diagnostic classification helpers matching stage1/src/diag_syn.stv.
-fn tok_word(src: &[u8], kinds: &[u16], starts: &[u32], ends: &[u32], lo: i64, hi: i64, j: i64, w: &str) -> bool {
+fn tok_word(src: &[u8], ks: &TokSlice, starts: &[u32], ends: &[u32], lo: i64, hi: i64, j: i64, w: &str) -> bool {
     if j < lo || j >= hi { return false; }
     let ju = j as% usize;
-    if kinds[ju] != (tbl.T_IDENT as u16) { return false; }
+    if ks.get(ju) != (tbl.T_IDENT as u16) { return false; }
     let s = starts[ju] as usize;
     let e = ends[ju] as usize;
     let wb = mem.str_bytes(w);
     return e - s == wb.len() && src[s..e].eq(wb);
 }
 
-fn tok_kind_at(kinds: &[u16], lo: i64, hi: i64, j: i64) -> u16 {
+fn tok_kind_at(ks: &TokSlice, lo: i64, hi: i64, j: i64) -> u16 {
     if j < lo || j >= hi { return plex.NO_KIND; }
-    return kinds[j as% usize];
+    return ks.get(j as% usize);
 }
 
-fn tok_span(src: &[u8], starts: &[u32], ends: &[u32], j: i64, shift: u32) -> (u32, u32) {
-    if j < 0 || (j as% usize) >= starts.len() { return (src.len() as% u32, 0); }
+fn tok_span_in(src_len: usize, starts: &[u32], ends: &[u32], f_tok_lo: usize, f_tok_hi: usize, j: i64, shift: u32) -> (u32, u32) {
+    if j < 0 { return (src_len as% u32, 0); }
     let ju = j as% usize;
+    if ju < f_tok_lo || ju >= f_tok_hi { return (src_len as% u32, 0); }
     let off = starts[ju] +| shift;
     let end = ends[ju];
     return (off, if end > off then end - off else 0);
@@ -1226,26 +1637,26 @@ fn is_param_rule(k: u32) -> bool {
         || k == (tbl.KIND_EXTERN_FN as u32);
 }
 
-fn brace_of(kinds: &[u16], lo: i64, hi: i64, li: i64, la: u16) -> i64 {
-    let ident_before = tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_IDENT as u16);
+fn brace_of(ks: &TokSlice, lo: i64, hi: i64, li: i64, la: u16) -> i64 {
+    let ident_before = tok_kind_at(ks, lo, hi, li - 1) == (tbl.T_IDENT as u16);
     if la == (tbl.T_L_BRACE as u16) && ident_before {
-        let n1 = tok_kind_at(kinds, lo, hi, li + 1);
-        let n2 = tok_kind_at(kinds, lo, hi, li + 2);
+        let n1 = tok_kind_at(ks, lo, hi, li + 1);
+        let n2 = tok_kind_at(ks, lo, hi, li + 2);
         if n1 == (tbl.T_R_BRACE as u16) || (n1 == (tbl.T_IDENT as u16) && (n2 == (tbl.T_COLON as u16) || n2 == (tbl.T_COMMA as u16) || n2 == (tbl.T_R_BRACE as u16))) {
             return li;
         }
     }
-    if la == (tbl.T_COLON as u16) && ident_before && tok_kind_at(kinds, lo, hi, li - 2) == (tbl.T_L_BRACE as u16) && tok_kind_at(kinds, lo, hi, li - 3) == (tbl.T_IDENT as u16) {
+    if la == (tbl.T_COLON as u16) && ident_before && tok_kind_at(ks, lo, hi, li - 2) == (tbl.T_L_BRACE as u16) && tok_kind_at(ks, lo, hi, li - 3) == (tbl.T_IDENT as u16) {
         return li - 2;
     }
     return -1;
 }
 
-fn in_header(kinds: &[u16], lo: i64, li: i64) -> bool {
+fn in_header(ks: &TokSlice, lo: i64, li: i64) -> bool {
     let mut d: i32 = 0;
     let mut j = lo;
     while j < li {
-        let k = kinds[j as% usize];
+        let k = ks.get(j as% usize);
         if k == (tbl.T_L_BRACE as u16) && d == 0 { return false; }
         if is_opener(k) {
             d = d + 1;
@@ -1257,7 +1668,7 @@ fn in_header(kinds: &[u16], lo: i64, li: i64) -> bool {
     return true;
 }
 
-fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], ends: &[u32], lo: i64, hi: i64, item: u32, f: Fail) -> SynDiag {
+fn classify_syntax_fail(t: &Tables, src: &[u8], ks: &TokSlice, starts: &[u32], ends: &[u32], f_tok_lo: usize, f_tok_hi: usize, lo: i64, hi: i64, item: u32, f: Fail) -> SynDiag {
     let sym = f.top & SYM_MASK;
     let is_term = sym & NT_BIT == 0;
     let top_term = if is_term then (sym as% u16) else plex.NO_KIND;
@@ -1275,7 +1686,7 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
     if (top_term == (tbl.T_L_PAREN as u16) || top_term == (tbl.T_STR_LIT as u16)) && f.open_kind == (tbl.KIND_UNSAFE as u32) {
         let mut k: i64 = 3;
         while k >= 1 {
-            if tok_kind_at(kinds, lo, hi, li - k) == (tbl.T_KW_UNSAFE as u16) { at = li - k; }
+            if tok_kind_at(ks, lo, hi, li - k) == (tbl.T_KW_UNSAFE as u16) { at = li - k; }
             k = k - 1;
         }
         code = 13;
@@ -1287,7 +1698,7 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
     } else {
         let mut matched = false;
         if f.shift == 0 {
-            let b = brace_of(kinds, lo, hi, li, la);
+            let b = brace_of(ks, lo, hi, li, la);
             if b >= 0 {
                 code = 14;
                 at = b;
@@ -1300,11 +1711,11 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
         }
         if !matched && f.shift == 0 {
             if la == (tbl.T_KW_LET as u16) {
-                if tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_KW_IF as u16) {
+                if tok_kind_at(ks, lo, hi, li - 1) == (tbl.T_KW_IF as u16) {
                     code = 19;
                     at = li - 1;
                     matched = true;
-                } else if tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_KW_WHILE as u16) {
+                } else if tok_kind_at(ks, lo, hi, li - 1) == (tbl.T_KW_WHILE as u16) {
                     code = 19;
                     case_id = CASE_WHILE;
                     at = li - 1;
@@ -1316,27 +1727,27 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
                 at = open_tok;
                 matched = true;
             }
-            if !matched && tok_word(src, kinds, starts, ends, lo, hi, li, "where") && in_header(kinds, lo, li) {
+            if !matched && tok_word(src, ks, starts, ends, lo, hi, li, "where") && in_header(ks, lo, li) {
                 code = 22;
                 matched = true;
             }
-            if !matched && tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_COLON_COLON as u16) && la != (tbl.T_LT as u16) {
+            if !matched && tok_kind_at(ks, lo, hi, li - 1) == (tbl.T_COLON_COLON as u16) && la != (tbl.T_LT as u16) {
                 code = 23;
                 at = li - 1;
                 matched = true;
             }
-            if !matched && la == (tbl.T_COLON_COLON as u16) && tok_kind_at(kinds, lo, hi, li + 1) != (tbl.T_LT as u16) {
+            if !matched && la == (tbl.T_COLON_COLON as u16) && tok_kind_at(ks, lo, hi, li + 1) != (tbl.T_LT as u16) {
                 code = 23;
                 matched = true;
             }
-            if !matched && la == (tbl.T_KW_MUT as u16) && (tok_kind_at(kinds, lo, hi, li + 1) == (tbl.T_IDENT as u16) || tok_kind_at(kinds, lo, hi, li + 1) == (tbl.T_KW_SELF as u16)) {
-                let closure = top_origin == (tbl.KIND_PRIMARY as u32) && tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_L_PAREN as u16) && tok_kind_at(kinds, lo, hi, li - 2) == (tbl.T_KW_FN as u16);
+            if !matched && la == (tbl.T_KW_MUT as u16) && (tok_kind_at(ks, lo, hi, li + 1) == (tbl.T_IDENT as u16) || tok_kind_at(ks, lo, hi, li + 1) == (tbl.T_KW_SELF as u16)) {
+                let closure = top_origin == (tbl.KIND_PRIMARY as u32) && tok_kind_at(ks, lo, hi, li - 1) == (tbl.T_L_PAREN as u16) && tok_kind_at(ks, lo, hi, li - 2) == (tbl.T_KW_FN as u16);
                 if closure || is_param_rule(top_origin) {
                     code = 25;
                     matched = true;
                 }
             }
-            if !matched && (la == (tbl.T_L_PAREN as u16) || la == (tbl.T_SEMI as u16)) && tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_IDENT as u16) && tok_kind_at(kinds, lo, hi, li - 2) == (tbl.T_KW_STRUCT as u16) && top_origin == (tbl.KIND_ADT_DECL as u32) {
+            if !matched && (la == (tbl.T_L_PAREN as u16) || la == (tbl.T_SEMI as u16)) && tok_kind_at(ks, lo, hi, li - 1) == (tbl.T_IDENT as u16) && tok_kind_at(ks, lo, hi, li - 2) == (tbl.T_KW_STRUCT as u16) && top_origin == (tbl.KIND_ADT_DECL as u32) {
                 code = 26;
                 if la == (tbl.T_SEMI as u16) { case_id = CASE_UNIT; }
                 matched = true;
@@ -1344,14 +1755,14 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
             let in_type = top_origin == (tbl.KIND_TYPE as u32) || top_origin == (tbl.KIND_TYPE_BASE as u32);
             if !matched && la == (tbl.T_BANG as u16) && (in_type || top_origin == (tbl.KIND_RET_CLAUSE as u32)) {
                 code = 27;
-                if tok_kind_at(kinds, lo, hi, li - 1) == (tbl.T_MINUS_GT as u16) { case_id = CASE_RET; }
+                if tok_kind_at(ks, lo, hi, li - 1) == (tbl.T_MINUS_GT as u16) { case_id = CASE_RET; }
                 matched = true;
             }
             if !matched && la == (tbl.T_KW_IMPL as u16) && in_type {
                 code = 28;
                 matched = true;
             }
-            if !matched && la == (tbl.T_IDENT as u16) && tok_word(src, kinds, starts, ends, lo, hi, li - 1, "dyn") {
+            if !matched && la == (tbl.T_IDENT as u16) && tok_word(src, ks, starts, ends, lo, hi, li - 1, "dyn") {
                 code = 28;
                 case_id = CASE_DYN;
                 at = li - 1;
@@ -1359,7 +1770,7 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
         }
     }
 
-    let (sp_s, sp_l) = tok_span(src, starts, ends, at, shift);
+    let (sp_s, sp_l) = tok_span_in(src.len(), starts, ends, f_tok_lo, f_tok_hi, at, shift);
     return SynDiag.{
         code: code,
         case_id: case_id,
@@ -1373,100 +1784,427 @@ fn classify_syntax_fail(t: &Tables, src: &[u8], kinds: &[u16], starts: &[u32], e
     };
 }
 
-fn empty_parse_out(file_state: u8, depth: vec.Vec<i32>, mate: vec.Vec<u32>, diags: vec.Vec<SynDiag>) -> ParseOut {
-    let mut item_node = vec.Vec::<u32>.new();
-    item_node.push(0);
-    let mut kids_off = vec.Vec::<u32>.new();
-    kids_off.push(0);
-    return ParseOut.{
-        file_state: file_state,
-        depth: depth,
-        mate: mate,
-        item_kind: vec.Vec::<u8>.new(),
-        item_tok_lo: vec.Vec::<u32>.new(),
-        item_tok_hi: vec.Vec::<u32>.new(),
-        item_status: vec.Vec::<u8>.new(),
-        item_fail: vec.Vec::<Fail>.new(),
-        item_order: vec.Vec::<u32>.new(),
-        item_node: item_node,
-        node_kind: vec.Vec::<u8>.new(),
-        node_tok: vec.Vec::<u32>.new(),
-        node_tok_end: vec.Vec::<u32>.new(),
-        node_size: vec.Vec::<u32>.new(),
-        kids_off: kids_off,
-        kids_data: vec.Vec::<u32>.new(),
-        diags: diags,
-        rounds: 0,
-        fallbacks: 0,
-        tasks_run: 0,
-        blocks_deferred: 0,
-        chunks_split: 0,
+fn empty_diag() -> SynDiag {
+    return SynDiag.{
+        code: 0,
+        case_id: CASE_NONE,
+        item: NONE,
+        tok: NONE,
+        span_start: 0,
+        span_len: 0,
+        role_start: 0,
+        role_len: 0,
+        fail: no_fail(),
     };
 }
 
-pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> ParseOut {
-    let tok_kind = lx.kind.as_slice();
-    let tok_start = lx.start.as_slice();
-    let tok_end = lx.end.as_slice();
-    let n = tok_kind.len();
-
-    if lx.stop != plex.STOP_NONE || n == 0 {
-        return empty_parse_out(FILE_LEX_STOP, col.filled(n, 0i32), col.filled(n, NONE), vec.Vec::<SynDiag>.new());
-    }
-
-    let (depth, mate) = bracket_match(tok_kind);
-    let (fstate, fdiag) = check_file_brackets(tok_kind, tok_start, depth.as_slice(), mate.as_slice());
-    if fstate != FILE_OK {
-        let mut ds = vec.Vec::<SynDiag>.new();
-        match fdiag {
-            Option.Some(d) => { ds.push(d); }
-            Option.None => {}
+fn build_batch_diags(
+    t: &Tables,
+    bytes: &[u8],
+    file_off: &[u64],
+    ks: &TokSlice,
+    tok_start: &[u32],
+    tok_end: &[u32],
+    file_tok: &[u32],
+    file_state: &[u8],
+    file_item: &[u32],
+    fdiag_has: &[bool],
+    file_fdiag: &[SynDiag],
+    item_status: &[u8],
+    item_fail: &[Fail],
+    item_tok_lo: &[u32],
+    item_tok_hi: &[u32],
+) -> (vec.Vec<u32>, vec.Vec<SynDiag>) {
+    let nf = file_state.len();
+    let mut fdiag_cnt = col.filled(nf, 0u32);
+    let fdc_base = mem.slice_ptr_mut(fdiag_cnt.as_mut_slice()) as usize;
+    thread.par_for(0, nf, fn(f: usize) {
+        let mut cnt: u32 = 0;
+        let fst = file_state[f];
+        if fst == FILE_UNBALANCED || fst == FILE_TOO_DEEP {
+            if fdiag_has[f] { cnt = 1; }
+        } else if fst == FILE_OK {
+            let ia = file_item[f] as usize;
+            let ib = file_item[f + 1] as usize;
+            for r in ia..ib {
+                let st = item_status[r];
+                if st != ITEM_OK && st != DROP_ERROR_TOKEN && st != DROP_EMPTY {
+                    cnt = cnt + 1;
+                }
+            }
         }
-        return empty_parse_out(fstate, depth, mate, ds);
+        unsafe("f < nf: file f exclusively owns fdiag_cnt[f]") {
+            mem.add_mut(fdc_base as *mut u32, f).write(cnt);
+        }
+    });
+
+    let file_diag = scan.offsets(fdiag_cnt.as_slice());
+    let fd_s = file_diag.as_slice();
+    let total_diags = fd_s[nf] as usize;
+    let mut diags = col.filled(total_diags, empty_diag());
+    let dg_base = mem.slice_ptr_mut(diags.as_mut_slice()) as usize;
+    thread.par_for(0, nf, fn(f: usize) {
+        let da = fd_s[f] as usize;
+        let db = fd_s[f + 1] as usize;
+        if da == db { return; }
+        let fst = file_state[f];
+        if fst == FILE_UNBALANCED || fst == FILE_TOO_DEEP {
+            unsafe("da < db: file f exclusively owns diags[da]") {
+                mem.add_mut(dg_base as *mut SynDiag, da).write(file_fdiag[f]);
+            }
+            return;
+        }
+        let src_f = &bytes[(file_off[f] as usize)..(file_off[f + 1] as usize)];
+        let f_tok_lo = file_tok[f] as usize;
+        let f_tok_hi = file_tok[f + 1] as usize;
+        let ia = file_item[f] as usize;
+        let ib = file_item[f + 1] as usize;
+        let mut pos = da;
+        for r in ia..ib {
+            let st = item_status[r];
+            if st == ITEM_OK || st == DROP_ERROR_TOKEN || st == DROP_EMPTY { continue; }
+            let fl = item_fail[r];
+            let lo = item_tok_lo[r] as i64;
+            let hi = item_tok_hi[r] as i64;
+            let mut dg = empty_diag();
+            if st == DROP_SYNTAX {
+                dg = classify_syntax_fail(t, src_f, ks, tok_start, tok_end, f_tok_lo, f_tok_hi, lo, hi, r as% u32, fl);
+            } else if st == DROP_EMPTY_OBLIGATION {
+                let (sp_s, sp_l) = tok_span_in(src_f.len(), tok_start, tok_end, f_tok_lo, f_tok_hi, fl.tok as i64, 0);
+                dg = SynDiag.{
+                    code: 13,
+                    case_id: CASE_EMPTY,
+                    item: r as% u32,
+                    tok: fl.tok,
+                    span_start: sp_s,
+                    span_len: sp_l,
+                    role_start: 0,
+                    role_len: 0,
+                    fail: fl,
+                };
+            } else if st == DROP_RET_FN_CLAUSE {
+                let (sp_s, sp_l) = tok_span_in(src_f.len(), tok_start, tok_end, f_tok_lo, f_tok_hi, fl.tok as i64, 0);
+                let (open_s, _) = tok_span_in(src_f.len(), tok_start, tok_end, f_tok_lo, f_tok_hi, fl.open_tok as i64, 0);
+                let close_e = if (fl.top as usize) >= f_tok_lo && (fl.top as usize) < f_tok_hi then tok_end[fl.top as usize] else (src_f.len() as% u32);
+                dg = SynDiag.{
+                    code: 30,
+                    case_id: CASE_NONE,
+                    item: r as% u32,
+                    tok: fl.tok,
+                    span_start: sp_s,
+                    span_len: sp_l,
+                    role_start: open_s,
+                    role_len: close_e,
+                    fail: fl,
+                };
+            } else {
+                let (sp_s, sp_l) = tok_span_in(src_f.len(), tok_start, tok_end, f_tok_lo, f_tok_hi, lo, 0);
+                dg = SynDiag.{
+                    code: 4,
+                    case_id: CASE_NONE,
+                    item: r as% u32,
+                    tok: lo as% u32,
+                    span_start: sp_s,
+                    span_len: sp_l,
+                    role_start: 0,
+                    role_len: 0,
+                    fail: fl,
+                };
+            }
+            debug.assert(pos < db, "pparse: batch diag write out of capacity");
+            unsafe("pos lies inside file f's disjoint diag slice") {
+                mem.add_mut(dg_base as *mut SynDiag, pos).write(dg);
+            }
+            pos = pos + 1;
+        }
+        debug.assert(pos == db, "pparse: batch diag scatter count mismatch");
+    });
+    return (file_diag, diags);
+}
+
+fn parse_items_core(
+    t: &Tables,
+    bytes: &[u8],
+    file_off: &[u64],
+    ks: &TokSlice,
+    tok_start: &[u32],
+    tok_end: &[u32],
+    file_tok: &[u32],
+    file_stop: &[u8],
+    opts: ParseOpts,
+    emit_trace: bool,
+) -> BatchParseOut {
+    let nf = file_stop.len();
+    let total_toks = ks.len();
+    let mut ft_copy = vec.Vec::<u32>.with_capacity(file_tok.len());
+    ft_copy.extend_from_slice(file_tok);
+
+    if nf == 0 {
+        let mut fi = vec.Vec::<u32>.new();
+        fi.push(0);
+        let mut fd = vec.Vec::<u32>.new();
+        fd.push(0);
+        let mut ftn = vec.Vec::<u32>.new();
+        ftn.push(0);
+        let mut inode = vec.Vec::<u32>.new();
+        inode.push(0);
+        let mut itn = vec.Vec::<u32>.new();
+        itn.push(0);
+        let mut ko = vec.Vec::<u32>.new();
+        ko.push(0);
+        return BatchParseOut.{
+            file_state: vec.Vec::<u8>.new(),
+            file_tok: ft_copy,
+            file_item: fi,
+            file_diag: fd,
+            file_trace_node: ftn,
+            depth: vec.Vec::<i32>.new(),
+            mate: vec.Vec::<u32>.new(),
+            item_file: vec.Vec::<u32>.new(),
+            item_kind: vec.Vec::<u8>.new(),
+            item_tok_lo: vec.Vec::<u32>.new(),
+            item_tok_hi: vec.Vec::<u32>.new(),
+            item_status: vec.Vec::<u8>.new(),
+            item_fail: vec.Vec::<Fail>.new(),
+            item_order: vec.Vec::<u32>.new(),
+            item_node: inode,
+            item_trace_node: itn,
+            node_kind: vec.Vec::<u8>.new(),
+            node_tok: vec.Vec::<u32>.new(),
+            node_tok_end: vec.Vec::<u32>.new(),
+            node_size: vec.Vec::<u32>.new(),
+            kids_off: ko,
+            kids_data: vec.Vec::<u32>.new(),
+            trace_producer: vec.Vec::<u32>.new(),
+            trace_owner: vec.Vec::<u32>.new(),
+            trace_kind: vec.Vec::<u32>.new(),
+            trace_parent: vec.Vec::<u32>.new(),
+            diags: vec.Vec::<SynDiag>.new(),
+            rounds: 0,
+            fallbacks: 0,
+            tasks_run: 0,
+            blocks_deferred: 0,
+            chunks_split: 0,
+        };
     }
 
-    let eof = n - 1;
-    let mut is_start = col.filled(eof, false);
-    if eof > 0 {
-        let ds = depth.as_slice();
-        thread.par_for_mut(is_start.as_mut_slice(), fn(i: usize, dst: &mut bool) {
-            let prev_ends = i == 0 || tok_kind[i - 1] == (tbl.T_SEMI as u16) || tok_kind[i - 1] == (tbl.T_R_BRACE as u16);
-            *dst = ds[i] == 0 && is_item_kw(tok_kind[i]) && prev_ends;
+    let mut steps = col.filled(total_toks, 0i8);
+    if total_toks > 0 {
+        let st_base = mem.slice_ptr_mut(steps.as_mut_slice()) as usize;
+        thread.par_for(0, total_toks, fn(i: usize) {
+            let k = ks.get(i);
+            let v: i8 = if is_opener(k) then 1 else if is_closer(k) then -1 else 0;
+            if v != 0 {
+                unsafe("i < total_toks: token exclusively owns steps[i]") {
+                    mem.add_mut(st_base as *mut i8, i).write(v);
+                }
+            }
         });
     }
+
+    let mut file_state = col.filled(nf, FILE_OK);
+    let mut fdiag_has = col.filled(nf, false);
+    let mut file_fdiag = col.filled(nf, empty_diag());
+    let mut depth = col.filled(total_toks, 0i32);
+    let mut mate = col.filled(total_toks, NONE);
+    let steps_s = steps.as_slice();
+    let fst_base = mem.slice_ptr_mut(file_state.as_mut_slice()) as usize;
+    let fdh_base = mem.slice_ptr_mut(fdiag_has.as_mut_slice()) as usize;
+    let fdg_base = mem.slice_ptr_mut(file_fdiag.as_mut_slice()) as usize;
+    let dep_base = mem.slice_ptr_mut(depth.as_mut_slice()) as usize;
+    let mat_base = mem.slice_ptr_mut(mate.as_mut_slice()) as usize;
+
+    thread.par_for(0, nf, fn(f: usize) {
+        let lo = file_tok[f] as usize;
+        let hi = file_tok[f + 1] as usize;
+        if file_stop[f] != plex.STOP_NONE || hi <= lo {
+            unsafe("f < nf: file f exclusively owns file_state[f]") {
+                mem.add_mut(fst_base as *mut u8, f).write(FILE_LEX_STOP);
+            }
+            return;
+        }
+        let fd = bracket.depth_of(&steps_s[lo..hi]);
+        let fm = bracket.mates(fd.as_slice());
+        let fds = fd.as_slice();
+        let fms = fm.as_slice();
+        let lo32 = lo as% u32;
+        for k in 0..(hi - lo) {
+            unsafe("lo + k lies inside file f's disjoint depth and mate slices") {
+                mem.add_mut(dep_base as *mut i32, lo + k).write(fds[k]);
+                mem.add_mut(mat_base as *mut u32, lo + k).write(if fms[k] == NONE then NONE else fms[k] + lo32);
+            }
+        }
+        let (st, odg) = check_file_brackets_range(ks, tok_start, fds, fms, lo, hi);
+        unsafe("f < nf: file f exclusively owns file_state[f] and file_fdiag[f]") {
+            mem.add_mut(fst_base as *mut u8, f).write(st);
+            match odg {
+                Option.Some(dg) => {
+                    mem.add_mut(fdh_base as *mut bool, f).write(true);
+                    mem.add_mut(fdg_base as *mut SynDiag, f).write(dg);
+                }
+                Option.None => {}
+            }
+        }
+    });
+
+    let mut is_start = col.filled(total_toks, false);
+    let fst_ro = file_state.as_slice();
+    let dep_ro = depth.as_slice();
+    let ist_base = mem.slice_ptr_mut(is_start.as_mut_slice()) as usize;
+    thread.par_for(0, nf, fn(f: usize) {
+        if fst_ro[f] != FILE_OK { return; }
+        let lo = file_tok[f] as usize;
+        let hi = file_tok[f + 1] as usize;
+        if hi <= lo + 1 { return; }
+        let eof = hi - 1;
+        for i in lo..eof {
+            let prev_ends = i == lo || ks.get(i - 1) == (tbl.T_SEMI as u16) || ks.get(i - 1) == (tbl.T_R_BRACE as u16);
+            if dep_ro[i] == 0 && is_item_kw(ks.get(i)) && prev_ends {
+                unsafe("i lies inside file f's disjoint token slice") {
+                    mem.add_mut(ist_base as *mut bool, i).write(true);
+                }
+            }
+        }
+    });
+
     let starts = select.indices(is_start.as_slice());
     let sl = starts.as_slice();
-    let ns = sl.len();
-    let first = if ns == 0 then eof else (sl[0] as usize);
-    let mut first_other = eof;
-    for k in 0..ns {
-        if tok_kind[sl[k] as usize] != (tbl.T_KW_IMPORT as u16) {
-            first_other = sl[k] as usize;
-            break;
+    let mut fitem_cnt = col.filled(nf, 0u32);
+    let fic_base = mem.slice_ptr_mut(fitem_cnt.as_mut_slice()) as usize;
+    thread.par_for(0, nf, fn(f: usize) {
+        if fst_ro[f] != FILE_OK { return; }
+        let lo = file_tok[f];
+        let hi = file_tok[f + 1];
+        if hi <= lo + 1 { return; }
+        let eof = hi - 1;
+        let sa = search.lower_bound(sl, lo);
+        let sb = search.lower_bound(sl, eof);
+        let first = if sa == sb then eof else sl[sa];
+        let has_pre: u32 = if first > lo then 1 else 0;
+        unsafe("f < nf: file f exclusively owns fitem_cnt[f]") {
+            mem.add_mut(fic_base as *mut u32, f).write(has_pre + ((sb - sa) as% u32));
         }
-    }
+    });
 
-    let mut item_kind = vec.Vec::<u8>.new();
-    let mut item_tok_lo = vec.Vec::<u32>.new();
-    let mut item_tok_hi = vec.Vec::<u32>.new();
-    if first > 0 {
-        item_kind.push(ITEM_PRE);
-        item_tok_lo.push(0);
-        item_tok_hi.push(first as% u32);
-    }
-    for k in 0..ns {
-        let s = sl[k] as usize;
-        let e = if k + 1 < ns then (sl[k + 1] as usize) else eof;
-        let kd = if tok_kind[s] != (tbl.T_KW_IMPORT as u16) then ITEM_ITEM else if s > first_other then ITEM_LATE_IMPORT else ITEM_IMPORT;
-        item_kind.push(kd);
-        item_tok_lo.push(s as% u32);
-        item_tok_hi.push(e as% u32);
-    }
+    let file_item = scan.offsets(fitem_cnt.as_slice());
+    let fi_s = file_item.as_slice();
+    let ni = fi_s[nf] as usize;
 
-    let ni = item_kind.len();
     if ni == 0 {
-        return empty_parse_out(FILE_OK, depth, mate, vec.Vec::<SynDiag>.new());
+        let empty_u8: [u8; 0] = [];
+        let empty_fail: [Fail; 0] = [];
+        let empty_u32: [u32; 0] = [];
+        let (file_diag, diags) = build_batch_diags(
+            t,
+            bytes,
+            file_off,
+            ks,
+            tok_start,
+            tok_end,
+            file_tok,
+            fst_ro,
+            fi_s,
+            fdiag_has.as_slice(),
+            file_fdiag.as_slice(),
+            &empty_u8,
+            &empty_fail,
+            &empty_u32,
+            &empty_u32,
+        );
+        let ftn = col.filled(nf + 1, 0u32);
+        let mut inode = vec.Vec::<u32>.new();
+        inode.push(0);
+        let mut itn = vec.Vec::<u32>.new();
+        itn.push(0);
+        let mut ko = vec.Vec::<u32>.new();
+        ko.push(0);
+        let tprod = if emit_trace then col.filled(total_toks, NONE16) else vec.Vec::<u32>.new();
+        let town = if emit_trace then col.filled(total_toks, NONE) else vec.Vec::<u32>.new();
+        return BatchParseOut.{
+            file_state: file_state,
+            file_tok: ft_copy,
+            file_item: file_item,
+            file_diag: file_diag,
+            file_trace_node: ftn,
+            depth: depth,
+            mate: mate,
+            item_file: vec.Vec::<u32>.new(),
+            item_kind: vec.Vec::<u8>.new(),
+            item_tok_lo: vec.Vec::<u32>.new(),
+            item_tok_hi: vec.Vec::<u32>.new(),
+            item_status: vec.Vec::<u8>.new(),
+            item_fail: vec.Vec::<Fail>.new(),
+            item_order: vec.Vec::<u32>.new(),
+            item_node: inode,
+            item_trace_node: itn,
+            node_kind: vec.Vec::<u8>.new(),
+            node_tok: vec.Vec::<u32>.new(),
+            node_tok_end: vec.Vec::<u32>.new(),
+            node_size: vec.Vec::<u32>.new(),
+            kids_off: ko,
+            kids_data: vec.Vec::<u32>.new(),
+            trace_producer: tprod,
+            trace_owner: town,
+            trace_kind: vec.Vec::<u32>.new(),
+            trace_parent: vec.Vec::<u32>.new(),
+            diags: diags,
+            rounds: 0,
+            fallbacks: 0,
+            tasks_run: 0,
+            blocks_deferred: 0,
+            chunks_split: 0,
+        };
     }
+
+    let mut item_file = col.filled(ni, 0u32);
+    let mut item_kind = col.filled(ni, ITEM_ITEM);
+    let mut item_tok_lo = col.filled(ni, 0u32);
+    let mut item_tok_hi = col.filled(ni, 0u32);
+    let if_base = mem.slice_ptr_mut(item_file.as_mut_slice()) as usize;
+    let ik_base = mem.slice_ptr_mut(item_kind.as_mut_slice()) as usize;
+    let ilo_base = mem.slice_ptr_mut(item_tok_lo.as_mut_slice()) as usize;
+    let ihi_base = mem.slice_ptr_mut(item_tok_hi.as_mut_slice()) as usize;
+
+    thread.par_for(0, nf, fn(f: usize) {
+        let ia = fi_s[f] as usize;
+        let ib = fi_s[f + 1] as usize;
+        if ia == ib { return; }
+        let lo = file_tok[f];
+        let eof = file_tok[f + 1] - 1;
+        let sa = search.lower_bound(sl, lo);
+        let sb = search.lower_bound(sl, eof);
+        let first = if sa == sb then eof else sl[sa];
+        let mut first_other = eof;
+        for k in sa..sb {
+            if ks.get(sl[k] as usize) != (tbl.T_KW_IMPORT as u16) {
+                first_other = sl[k];
+                break;
+            }
+        }
+        let mut out_r = ia;
+        if first > lo {
+            unsafe("out_r lies inside file f's disjoint item slice") {
+                mem.add_mut(if_base as *mut u32, out_r).write(f as% u32);
+                mem.add_mut(ik_base as *mut u8, out_r).write(ITEM_PRE);
+                mem.add_mut(ilo_base as *mut u32, out_r).write(lo);
+                mem.add_mut(ihi_base as *mut u32, out_r).write(first);
+            }
+            out_r = out_r + 1;
+        }
+        for k in sa..sb {
+            let s = sl[k];
+            let e = if k + 1 < sb then sl[k + 1] else eof;
+            let kd = if ks.get(s as usize) != (tbl.T_KW_IMPORT as u16) then ITEM_ITEM else if s > first_other then ITEM_LATE_IMPORT else ITEM_IMPORT;
+            unsafe("out_r lies inside file f's disjoint item slice") {
+                mem.add_mut(if_base as *mut u32, out_r).write(f as% u32);
+                mem.add_mut(ik_base as *mut u8, out_r).write(kd);
+                mem.add_mut(ilo_base as *mut u32, out_r).write(s);
+                mem.add_mut(ihi_base as *mut u32, out_r).write(e);
+            }
+            out_r = out_r + 1;
+        }
+        debug.assert(out_r == ib, "pparse: batch item cut count mismatch");
+    });
 
     let mut inv_len = vec.Vec::<u32>.with_capacity(ni);
     for r in 0..ni {
@@ -1491,7 +2229,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         }
         let mut has_lex_err = false;
         for i in lo..hi {
-            if tok_kind[i] >= plex.KIND_ERROR {
+            if ks.get(i) >= plex.KIND_ERROR {
                 has_lex_err = true;
                 break;
             }
@@ -1504,7 +2242,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
             let mut f = no_fail();
             f.tok = lo as% u32;
             f.expected = NT_BIT | (tbl.KIND_FILE as u32);
-            f.la_kind = tok_kind[lo] as u32;
+            f.la_kind = ks.get(lo) as u32;
             item_status.as_mut_slice()[r] = if kd == ITEM_PRE then DROP_PRE_ITEM else DROP_LATE_IMPORT;
             item_fail.as_mut_slice()[r] = f;
             continue;
@@ -1521,7 +2259,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         });
     }
 
-    let cands = build_cands(tok_kind, depth.as_slice(), eof);
+    let cands = build_cands_slice(ks, dep_ro, total_toks);
     let mut all_specs = vec.Vec::<TaskSpec>.new();
     let mut task_ok = vec.Vec::<bool>.new();
     let mut task_split = vec.Vec::<bool>.new();
@@ -1558,7 +2296,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         let stride = opts.stmt_stride;
         thread.par_for(0, fn_cnt, fn(idx: usize) {
             let mut w = count_task_writer((base_tid + idx) as% u32);
-            run_task(t, tok_kind, ms, ds, &cands, &fs[idx], stride, &mut w);
+            run_task(t, ks, ms, ds, &cands, &fs[idx], stride, &mut w);
             unsafe("idx < fn_cnt: task exclusively owns its round metadata slots") {
                 mem.add_mut(r_ok_base as *mut bool, idx).write(w.ok);
                 mem.add_mut(r_sp_base as *mut bool, idx).write(w.split_block);
@@ -1613,7 +2351,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
                 child_idx: 0,
                 child_cap: cb - ca,
             };
-            run_task(t, tok_kind, ms, ds, &cands, &fs[idx], stride, &mut w);
+            run_task(t, ks, ms, ds, &cands, &fs[idx], stride, &mut w);
             if w.write_nodes {
                 debug.assert(w.node_idx == w.node_cap, "pparse: task node scatter count mismatch");
             }
@@ -1682,7 +2420,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         let mut w1 = count_task_writer(pid as% u32);
         let ok_fb = run_pda(
             t,
-            tok_kind,
+            ks,
             mate.as_slice(),
             pspec.tok_lo as usize,
             pspec.tok_hi as usize,
@@ -1720,7 +2458,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
             };
             let _ = run_pda(
                 t,
-                tok_kind,
+                ks,
                 mate.as_slice(),
                 pspec.tok_lo as usize,
                 pspec.tok_hi as usize,
@@ -1777,7 +2515,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         } else if item_status.as_slice()[r] == ITEM_OK {
             let lo = item_tok_lo.as_slice()[r] as usize;
             let hi = item_tok_hi.as_slice()[r] as usize;
-            let at = empty_obligation(tok_kind, tok_start, tok_end, lo, hi);
+            let at = empty_obligation(ks, tok_start, tok_end, lo, hi);
             if at != NONE {
                 item_status.as_mut_slice()[r] = DROP_EMPTY_OBLIGATION;
                 let mut f = no_fail();
@@ -1908,7 +2646,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         let a = to_s[r] as usize;
         let b = to_s[r + 1] as usize;
         if a == b || ist_s[r] != ITEM_OK { return; }
-        let (kw, fn_tok, close_tok) = ret_fn_clause(tok_kind, &nk_ro[a..b], &nt_ro[a..b], &ns_ro[a..b], itl_s[r] as usize, ith_s[r] as usize);
+        let (kw, fn_tok, close_tok) = ret_fn_clause(ks, &nk_ro[a..b], &nt_ro[a..b], &ns_ro[a..b], itl_s[r] as usize, ith_s[r] as usize);
         if kw != NONE {
             let mut f = no_fail();
             f.tok = kw;
@@ -2018,61 +2756,170 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         kids_data.set_len(total_kids_data);
     }
 
-    let mut diags = vec.Vec::<SynDiag>.new();
-    for r in 0..ni {
-        let st = item_status.as_slice()[r];
-        if st == ITEM_OK || st == DROP_ERROR_TOKEN || st == DROP_EMPTY { continue; }
-        let fl = item_fail.as_slice()[r];
-        let lo = item_tok_lo.as_slice()[r] as i64;
-        let hi = item_tok_hi.as_slice()[r] as i64;
-        if st == DROP_SYNTAX {
-            diags.push(classify_syntax_fail(t, src, tok_kind, tok_start, tok_end, lo, hi, r as% u32, fl));
-        } else if st == DROP_EMPTY_OBLIGATION {
-            let (sp_s, sp_l) = tok_span(src, tok_start, tok_end, fl.tok as i64, 0);
-            diags.push(SynDiag.{
-                code: 13,
-                case_id: CASE_EMPTY,
-                item: r as% u32,
-                tok: fl.tok,
-                span_start: sp_s,
-                span_len: sp_l,
-                role_start: 0,
-                role_len: 0,
-                fail: fl,
-            });
-        } else if st == DROP_RET_FN_CLAUSE {
-            let (sp_s, sp_l) = tok_span(src, tok_start, tok_end, fl.tok as i64, 0);
-            let (open_s, _) = tok_span(src, tok_start, tok_end, fl.open_tok as i64, 0);
-            let close_e = if (fl.top as usize) < tok_end.len() then tok_end[fl.top as usize] else (src.len() as% u32);
-            diags.push(SynDiag.{
-                code: 30,
-                case_id: CASE_NONE,
-                item: r as% u32,
-                tok: fl.tok,
-                span_start: sp_s,
-                span_len: sp_l,
-                role_start: open_s,
-                role_len: close_e,
-                fail: fl,
-            });
-        } else {
-            let (sp_s, sp_l) = tok_span(src, tok_start, tok_end, lo, 0);
-            diags.push(SynDiag.{
-                code: 4,
-                case_id: CASE_NONE,
-                item: r as% u32,
-                tok: lo as% u32,
-                span_start: sp_s,
-                span_len: sp_l,
-                role_start: 0,
-                role_len: 0,
-                fail: fl,
-            });
+    let mut trace_producer = vec.Vec::<u32>.new();
+    let mut trace_owner = vec.Vec::<u32>.new();
+    let mut trace_kind = vec.Vec::<u32>.new();
+    let mut trace_parent = vec.Vec::<u32>.new();
+    let mut item_trace_node = vec.Vec::<u32>.new();
+    let mut file_trace_node = col.filled(nf + 1, 0u32);
+    if emit_trace {
+        let mut trace_cnt = col.filled(ni, 0u32);
+        let tc_base = mem.slice_ptr_mut(trace_cnt.as_mut_slice()) as usize;
+        let ik_ro = item_kind.as_slice();
+        let ist_fin = item_status.as_slice();
+        thread.par_for(0, ni, fn(r: usize) {
+            if ist_fin[r] != ITEM_OK { return; }
+            let lo = itl_s[r] as usize;
+            let hi = ith_s[r] as usize;
+            let root = if ik_ro[r] == ITEM_IMPORT then (tbl.KIND_IMPORT as u32) else (tbl.KIND_ITEM as u32);
+            let mut w1 = count_trace_writer(lo, hi);
+            let ok = run_trace(t, ks, lo, hi, root, &mut w1);
+            debug.assert(ok, "pparse: trace pass 1 failed on ITEM_OK item");
+            unsafe("r < ni: item exclusively owns trace_cnt[r]") {
+                mem.add_mut(tc_base as *mut u32, r).write(w1.node_idx as% u32);
+            }
+        });
+        item_trace_node = scan.offsets(trace_cnt.as_slice());
+        let itn_s = item_trace_node.as_slice();
+        for f in 0..nf + 1 {
+            file_trace_node.as_mut_slice()[f] = itn_s[fi_s[f] as usize];
         }
+        let total_trace_nodes = itn_s[ni] as usize;
+        trace_producer = col.filled(total_toks, NONE16);
+        trace_owner = col.filled(total_toks, NONE);
+        trace_kind = vec.Vec::<u32>.with_capacity(total_trace_nodes);
+        trace_parent = vec.Vec::<u32>.with_capacity(total_trace_nodes);
+        let tk_base = trace_kind.spare_ptr() as usize;
+        let tp_base = trace_parent.spare_ptr() as usize;
+        let tpr_base = mem.slice_ptr_mut(trace_producer.as_mut_slice()) as usize;
+        let tow_base = mem.slice_ptr_mut(trace_owner.as_mut_slice()) as usize;
+        thread.par_for(0, ni, fn(r: usize) {
+            if ist_fin[r] != ITEM_OK { return; }
+            let lo = itl_s[r] as usize;
+            let hi = ith_s[r] as usize;
+            let ta = itn_s[r] as usize;
+            let tb = itn_s[r + 1] as usize;
+            let root = if ik_ro[r] == ITEM_IMPORT then (tbl.KIND_IMPORT as u32) else (tbl.KIND_ITEM as u32);
+            let mut w2 = TraceWriter.{
+                write: true,
+                tok_lo: lo,
+                tok_hi: hi,
+                node_idx: 0,
+                node_cap: tb - ta,
+                kind_base: mem.add_mut(tk_base as *mut u32, ta),
+                parent_base: mem.add_mut(tp_base as *mut u32, ta),
+                prod_base: mem.add_mut(tpr_base as *mut u32, lo),
+                owner_base: mem.add_mut(tow_base as *mut u32, lo),
+            };
+            let ok = run_trace(t, ks, lo, hi, root, &mut w2);
+            debug.assert(ok && w2.node_idx == w2.node_cap, "pparse: trace scatter count mismatch");
+        });
+        unsafe("all total_trace_nodes slots were written across disjoint item slices") {
+            trace_kind.set_len(total_trace_nodes);
+            trace_parent.set_len(total_trace_nodes);
+        }
+    } else {
+        item_trace_node.push(0);
     }
 
+    let (file_diag, diags) = build_batch_diags(
+        t,
+        bytes,
+        file_off,
+        ks,
+        tok_start,
+        tok_end,
+        file_tok,
+        fst_ro,
+        fi_s,
+        fdiag_has.as_slice(),
+        file_fdiag.as_slice(),
+        item_status.as_slice(),
+        item_fail.as_slice(),
+        itl_s,
+        ith_s,
+    );
+
+    return BatchParseOut.{
+        file_state: file_state,
+        file_tok: ft_copy,
+        file_item: file_item,
+        file_diag: file_diag,
+        file_trace_node: file_trace_node,
+        depth: depth,
+        mate: mate,
+        item_file: item_file,
+        item_kind: item_kind,
+        item_tok_lo: item_tok_lo,
+        item_tok_hi: item_tok_hi,
+        item_status: item_status,
+        item_fail: item_fail,
+        item_order: item_order,
+        item_node: item_node,
+        item_trace_node: item_trace_node,
+        node_kind: node_kind,
+        node_tok: node_tok,
+        node_tok_end: node_tok_end,
+        node_size: node_size,
+        kids_off: kids_off,
+        kids_data: kids_data,
+        trace_producer: trace_producer,
+        trace_owner: trace_owner,
+        trace_kind: trace_kind,
+        trace_parent: trace_parent,
+        diags: diags,
+        rounds: rounds,
+        fallbacks: fallbacks,
+        tasks_run: ntasks,
+        blocks_deferred: blocks_deferred,
+        chunks_split: chunks_split,
+    };
+}
+
+pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> ParseOut {
+    let empty8: [u8; 0] = [];
+    let ks = TokSlice.{ k16: lx.kind.as_slice(), k8: &empty8, use_u8: false };
+    let foff: [u64; 2] = [0u64, src.len() as u64];
+    let ftok: [u32; 2] = [0u32, lx.kind.len() as% u32];
+    let fstop: [u8; 1] = [lx.stop];
+    let bo = parse_items_core(t, src, &foff, &ks, lx.start.as_slice(), lx.end.as_slice(), &ftok, &fstop, opts, false);
+    let fstate = bo.file_state.as_slice()[0];
+    let BatchParseOut.{
+        file_state: _,
+        file_tok: _,
+        file_item: _,
+        file_diag: _,
+        file_trace_node: _,
+        depth,
+        mate,
+        item_file: _,
+        item_kind,
+        item_tok_lo,
+        item_tok_hi,
+        item_status,
+        item_fail,
+        item_order,
+        item_node,
+        item_trace_node: _,
+        node_kind,
+        node_tok,
+        node_tok_end,
+        node_size,
+        kids_off,
+        kids_data,
+        trace_producer: _,
+        trace_owner: _,
+        trace_kind: _,
+        trace_parent: _,
+        diags,
+        rounds,
+        fallbacks,
+        tasks_run,
+        blocks_deferred,
+        chunks_split,
+    } = bo;
     return ParseOut.{
-        file_state: FILE_OK,
+        file_state: fstate,
         depth: depth,
         mate: mate,
         item_kind: item_kind,
@@ -2091,7 +2938,7 @@ pub fn parse_with(t: &Tables, src: &[u8], lx: &plex.LexOut, opts: ParseOpts) -> 
         diags: diags,
         rounds: rounds,
         fallbacks: fallbacks,
-        tasks_run: ntasks,
+        tasks_run: tasks_run,
         blocks_deferred: blocks_deferred,
         chunks_split: chunks_split,
     };
@@ -2105,4 +2952,20 @@ pub fn parse_opts(src: &[u8], opts: ParseOpts) -> ParseOut {
 
 pub fn parse(src: &[u8]) -> ParseOut {
     return parse_opts(src, default_opts());
+}
+
+pub fn parse_batch_with(t: &Tables, bytes: &[u8], file_off: &[u64], lx: &plex.BatchLexOut, opts: ParseOpts) -> BatchParseOut {
+    let empty16: [u16; 0] = [];
+    let ks = TokSlice.{ k16: &empty16, k8: lx.kind.as_slice(), use_u8: true };
+    return parse_items_core(t, bytes, file_off, &ks, lx.start.as_slice(), lx.end.as_slice(), lx.file_tok.as_slice(), lx.stop.as_slice(), opts, true);
+}
+
+pub fn parse_batch_opts(bytes: &[u8], file_off: &[u64], opts: ParseOpts) -> BatchParseOut {
+    let lx = plex.lex_batch_chunked(bytes, file_off, opts.chunk_count);
+    let t = tables();
+    return parse_batch_with(&t, bytes, file_off, &lx, opts);
+}
+
+pub fn parse_batch(bytes: &[u8], file_off: &[u64]) -> BatchParseOut {
+    return parse_batch_opts(bytes, file_off, default_opts());
 }
