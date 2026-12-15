@@ -77,8 +77,9 @@ pub const OP_EXIT: u16 = wire.OP_EXIT;
 pub const OP_PANIC_REPORT: u16 = wire.OP_PANIC_REPORT;
 pub const OP_PANIC_SINK: u16 = wire.OP_PANIC_SINK;
 
-const MAX_BACKOFF_NS: u32 = 20000;
+const MAX_BACKOFF_NS: u32 = wire.MAX_BACKOFF_NS;
 const ENOSYS_I64: i64 = -38;
+const EINVAL_I64: i64 = -22;
 
 static mut CTL_ADDR: u64 = 0;
 
@@ -190,14 +191,24 @@ fn submit_and_wait(req_ptr: usize, rep_ptr: usize, opcode: u16, flags: u16, lane
             return;
         }
         unsafe("nanosleep backs off while polling device reply_seq") { nanosleep(ns); }
-        if ns < MAX_BACKOFF_NS {
-            ns = ns * 2;
+        ns = wire.next_backoff_ns(ns, MAX_BACKOFF_NS);
+    }
+}
+
+unsafe("rep points to valid ReplySlot; inline_dst..+inline_dst_cap writable if non-null")
+fn copy_reply_inline(rep: *const ReplySlot, inline_dst: *mut u8, inline_dst_cap: usize, err: i64) {
+    if (inline_dst as usize) != 0 && inline_dst_cap > 0 && err == 0 {
+        let n = if inline_dst_cap > wire.INLINE_CAP then wire.INLINE_CAP else inline_dst_cap;
+        for i in 0..n {
+            unsafe("i < n <= inline_dst_cap; rep is ReplySlot and inline_dst is writable (caller)") {
+                *((inline_dst as usize + i) as *mut u8) = (*rep).inline_in[i];
+            }
         }
     }
 }
 
-// Executes a warp-batched host-service call when inline payloads do not collide across active
-// lanes, or serializes lane-by-lane within the warp when variable-length inline payloads collide.
+// Peels one opcode batch at a time from `active` with `bar_warp_sync(active)` between batches
+// so divergent warp lanes never race on the warp's single ReqSlot/ReplySlot.
 pub unsafe("inline_src..+inline_len readable if non-null; inline_dst..+inline_dst_cap writable if non-null")
 fn call(
     opcode: u16,
@@ -234,80 +245,95 @@ fn call(
 
     let active = unsafe("PTX activemask") activemask();
     let lane = unsafe("PTX laneid") laneid();
-    let batch = unsafe("PTX match_any") match_any_u32(active, opcode as u32);
-    let leader = ctz32(batch);
+    let my_bit = 1u32 << lane;
+    let bad_inline = wire.inline_arg_invalid(inline_src as usize, inline_len);
+    let my_op_key = if bad_inline then 0xFFFF_FFFFu32 else (opcode as u32);
+    let my_op_mask = unsafe("PTX match_any across active lanes") match_any_u32(active, my_op_key);
+    let my_inline_u32 = if !bad_inline && (inline_src as usize) != 0 then inline_len as% u32 else 0u32;
+    let bad_flag = if bad_inline then 1u32 else 0u32;
 
-    // Compute per-lane inline_out offsets and total inline payload size across the batch.
-    let my_inline_u32 = if (inline_src as usize) != 0 && inline_len <= wire.INLINE_CAP then inline_len as% u32 else 0u32;
-    let mut my_off: usize = 0;
-    let mut total_inline: usize = 0;
-    let mut rem_scan = batch;
-    while rem_scan != 0 {
-        let cur = ctz32(rem_scan);
-        rem_scan = rem_scan & (rem_scan - 1);
-        let cur_len = unsafe("all lanes in batch participate in shfl_idx") shfl_idx_u32(batch, my_inline_u32, cur) as usize;
-        if cur < lane {
-            my_off = my_off + cur_len;
-        }
-        total_inline = total_inline + cur_len;
-    }
-
-    let one_lane = (batch & (batch - 1)) == 0;
-    let can_batch = total_inline == 0 || (opcode == OP_WRITE && total_inline <= wire.INLINE_CAP && (inline_dst as usize) == 0);
-
-    if one_lane || can_batch {
-        let lane_usize = lane as usize;
-        unsafe("each active lane writes only its disjoint ReqSlot.args[lane] and inline_out slice") {
-            wire.encode_lane_args(&mut *req, lane_usize, a0, a1, a2, a3, a4, a5, 0, 0);
-            if my_inline_u32 > 0 {
-                let _ = wire.write_inline_raw(&mut *req, my_off, inline_src, my_inline_u32 as usize);
-            }
-            bar_warp_sync(batch);
-            if lane == leader {
-                let f = if total_inline > 0 then (flags | wire.REQ_FLAG_INLINE) else flags;
-                submit_and_wait(req_ptr, rep_ptr, opcode, f, batch);
-            }
-            bar_warp_sync(batch);
-            let res = wire.decode_lane_result(&*rep, lane_usize);
-            if (inline_dst as usize) != 0 && inline_dst_cap > 0 && res.1 == 0 {
-                let n = if inline_dst_cap > wire.INLINE_CAP then wire.INLINE_CAP else inline_dst_cap;
-                for i in 0..n {
-                    *((inline_dst as usize + i) as *mut u8) = (*rep).inline_in[i];
-                }
-            }
-            return res;
-        }
-    }
-
-    // Serialized lane-by-lane submission when multiple lanes in `batch` carry colliding inline buffers.
+    let mut rem = active;
     let mut out_val: u64 = 0;
     let mut out_err: i64 = ENOSYS_I64;
-    let mut rem = batch;
+
     while rem != 0 {
-        let cur = ctz32(rem);
-        rem = rem & (rem - 1);
-        if lane == cur {
-            let cur_usize = cur as usize;
-            unsafe("only lane cur accesses ReqSlot and ReplySlot during its serialized turn") {
-                wire.encode_lane_args(&mut *req, cur_usize, a0, a1, a2, a3, a4, a5, 0, 0);
-                let mut f = flags;
-                if (inline_src as usize) != 0 && inline_len > 0 {
-                    let _ = wire.write_inline_raw(&mut *req, 0, inline_src, inline_len);
-                    f = f | wire.REQ_FLAG_INLINE;
+        let head = ctz32(rem);
+        let batch = unsafe("all active lanes participate in shfl_idx") shfl_idx_u32(active, my_op_mask, head) & rem;
+        let batch_bad = unsafe("all active lanes participate in shfl_idx") shfl_idx_u32(active, bad_flag, head) != 0;
+        let leader = ctz32(batch);
+
+        if (batch & my_bit) != 0 {
+            if batch_bad {
+                out_val = 0;
+                out_err = EINVAL_I64;
+            } else {
+                // Compute per-lane inline_out offsets and total inline payload size across the batch.
+                let mut my_off: usize = 0;
+                let mut total_inline: usize = 0;
+                let mut rem_scan = batch;
+                while rem_scan != 0 {
+                    let cur = ctz32(rem_scan);
+                    rem_scan = rem_scan & (rem_scan - 1);
+                    let cur_len = unsafe("all lanes in batch participate in shfl_idx") shfl_idx_u32(batch, my_inline_u32, cur) as usize;
+                    if cur < lane {
+                        my_off = my_off + cur_len;
+                    }
+                    total_inline = total_inline + cur_len;
                 }
-                submit_and_wait(req_ptr, rep_ptr, opcode, f, 1u32 << cur);
-                let res = wire.decode_lane_result(&*rep, cur_usize);
-                out_val = res.0;
-                out_err = res.1;
-                if (inline_dst as usize) != 0 && inline_dst_cap > 0 && out_err == 0 {
-                    let n = if inline_dst_cap > wire.INLINE_CAP then wire.INLINE_CAP else inline_dst_cap;
-                    for i in 0..n {
-                        *((inline_dst as usize + i) as *mut u8) = (*rep).inline_in[i];
+
+                let one_lane = (batch & (batch - 1)) == 0;
+                let can_batch = wire.inline_batch_allowed(opcode, total_inline, inline_dst as usize);
+
+                if one_lane || can_batch {
+                    let lane_usize = lane as usize;
+                    unsafe("each lane in batch writes only its disjoint ReqSlot.args[lane] and inline_out slice") {
+                        wire.encode_lane_args(&mut *req, lane_usize, a0, a1, a2, a3, a4, a5, 0, 0);
+                        if my_inline_u32 > 0 {
+                            let _ = wire.write_inline_raw(&mut *req, my_off, inline_src, my_inline_u32 as usize);
+                        }
+                        bar_warp_sync(batch);
+                        if lane == leader {
+                            let f = if total_inline > 0 then (flags | wire.REQ_FLAG_INLINE) else flags;
+                            submit_and_wait(req_ptr, rep_ptr, opcode, f, batch);
+                        }
+                        bar_warp_sync(batch);
+                        let res = wire.decode_lane_result(&*rep, lane_usize);
+                        out_val = res.0;
+                        out_err = res.1;
+                        copy_reply_inline(rep, inline_dst, inline_dst_cap, out_err);
+                    }
+                } else {
+                    // Serialized lane-by-lane submission when multiple lanes in `batch` carry colliding inline buffers.
+                    let mut cur_rem = batch;
+                    while cur_rem != 0 {
+                        let cur = ctz32(cur_rem);
+                        cur_rem = cur_rem & (cur_rem - 1);
+                        if lane == cur {
+                            let cur_usize = cur as usize;
+                            unsafe("only lane cur accesses ReqSlot and ReplySlot during its serialized turn") {
+                                wire.encode_lane_args(&mut *req, cur_usize, a0, a1, a2, a3, a4, a5, 0, 0);
+                                let mut f = flags;
+                                if (inline_src as usize) != 0 && inline_len > 0 {
+                                    let _ = wire.write_inline_raw(&mut *req, 0, inline_src, inline_len);
+                                    f = f | wire.REQ_FLAG_INLINE;
+                                }
+                                submit_and_wait(req_ptr, rep_ptr, opcode, f, 1u32 << cur);
+                                let res = wire.decode_lane_result(&*rep, cur_usize);
+                                out_val = res.0;
+                                out_err = res.1;
+                                copy_reply_inline(rep, inline_dst, inline_dst_cap, out_err);
+                            }
+                        }
+                        unsafe("all lanes in batch reconverge after each serialized turn") { bar_warp_sync(batch); }
                     }
                 }
             }
         }
-        unsafe("all lanes in batch reconverge after each serialized turn") { bar_warp_sync(batch); }
+
+        unsafe("all active lanes reconverge before the next opcode batch uses the warp slot") {
+            bar_warp_sync(active);
+        }
+        rem = rem & (~batch);
     }
     return (out_val, out_err);
 }

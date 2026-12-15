@@ -83,3 +83,71 @@ test fn cstr_and_inline_in_and_panic_payload() {
     let rd = wire.read_inline_bytes(&rep, 0, &mut dst);
     debug.assert(rd == 3 && dst[0] == 65 && dst[1] == 66 && dst[2] == 67, "read_inline_bytes copies reply payload");
 }
+
+test fn error_record_msg_len_clamped_to_cap() {
+    let mut err_rec = wire.zero_error();
+    let long_msg = "0123456789abcdef0123456789abcdef01234567_EXTRA_BYTES_PAST_40_CAP!";
+    let lb = mem.str_bytes(long_msg);
+    debug.assert(lb.len() > wire.ERR_MSG_CAP, "test input exceeds ERR_MSG_CAP");
+    wire.fill_error_record(&mut err_rec, 99, wire.KIND_ASSERT, 3, 0, 0, 0, 1, 0, 0, lb);
+    debug.assert(err_rec.msg_len == wire.ERR_MSG_CAP as% u32, "msg_len clamped to 40");
+    for i in 0..wire.ERR_MSG_CAP {
+        debug.assert(err_rec.msg[i] == lb[i], "first 40 bytes copied");
+    }
+
+    let exact_msg = "0123456789abcdef0123456789abcdef01234567";
+    let eb = mem.str_bytes(exact_msg);
+    debug.assert(eb.len() == wire.ERR_MSG_CAP, "exact 40-byte message");
+    wire.fill_error_record(&mut err_rec, 100, wire.KIND_CONTRACT, 0, 0, 0, 0, 0, 0, 0, eb);
+    debug.assert(err_rec.msg_len == 40u32, "exact 40-byte msg_len");
+
+    let empty: [u8; 0] = [];
+    wire.fill_error_record(&mut err_rec, 101, wire.KIND_BOUNDS, 0, 0, 0, 0, 0, 0, 0, &empty);
+    debug.assert(err_rec.msg_len == 0u32 && err_rec.msg[0] == 0u8 && err_rec.msg[39] == 0u8, "empty msg clears buffer");
+}
+
+test fn backoff_clamps_at_max_20000() {
+    let mut ns: u32 = 64;
+    let expected: [u32; 11] = [128, 256, 512, 1024, 2048, 4096, 8192, 16384, 20000, 20000, 20000];
+    for i in 0usize..11 {
+        ns = wire.next_backoff_ns(ns, wire.MAX_BACKOFF_NS);
+        debug.assert(ns == expected[i], "backoff sequence matches and clamps at 20000");
+    }
+    debug.assert(wire.next_backoff_ns(10000, wire.MAX_BACKOFF_NS) == 20000, "10000 doubles to 20000");
+    debug.assert(wire.next_backoff_ns(10001, wire.MAX_BACKOFF_NS) == 20000, "10001 clamps to 20000");
+    debug.assert(wire.next_backoff_ns(19999, wire.MAX_BACKOFF_NS) == 20000, "19999 clamps to 20000");
+    debug.assert(wire.next_backoff_ns(30000, wire.MAX_BACKOFF_NS) == 20000, "30000 clamps to 20000");
+    debug.assert(wire.next_backoff_ns(0xFFFF_FFFFu32, wire.MAX_BACKOFF_NS) == 20000, "u32 max clamps without overflow");
+}
+
+test fn inline_cap_and_batch_guards() {
+    debug.assert(!wire.inline_arg_invalid(1024, 0), "non-null zero-len valid");
+    debug.assert(!wire.inline_arg_invalid(0, 0), "null zero-len valid");
+    debug.assert(!wire.inline_arg_invalid(1024, wire.INLINE_CAP), "exact INLINE_CAP valid");
+    debug.assert(wire.inline_arg_invalid(1024, wire.INLINE_CAP + 1), "over INLINE_CAP rejected");
+    debug.assert(wire.inline_arg_invalid(0, 1), "null non-zero-len rejected");
+
+    debug.assert(wire.inline_batch_allowed(wire.OP_OPEN, 0, 1024), "zero inline batches with dst");
+    debug.assert(wire.inline_batch_allowed(wire.OP_WRITE, wire.INLINE_CAP, 0), "OP_WRITE at INLINE_CAP batches");
+    debug.assert(!wire.inline_batch_allowed(wire.OP_WRITE, wire.INLINE_CAP + 1, 0), "OP_WRITE over INLINE_CAP does not batch");
+    debug.assert(!wire.inline_batch_allowed(wire.OP_WRITE, 16, 1024), "OP_WRITE with dst does not batch");
+    debug.assert(!wire.inline_batch_allowed(wire.OP_OPEN, 16, 0), "non-write with inline does not batch");
+
+    let mut req = wire.ReqSlot.{
+        req_seq: 0,
+        opcode: 0,
+        flags: 0,
+        lane_mask: 0,
+        args: [[0u64; 8]; 32],
+        inline_out: [0u8; wire.INLINE_CAP],
+    };
+    let mut exact_buf = [65u8; wire.INLINE_CAP];
+    exact_buf[wire.INLINE_CAP - 1] = 0u8;
+    let w_ok = unsafe("exact_buf is NUL-terminated at INLINE_CAP") wire.write_inline_cstr(&mut req, 0, &exact_buf[0] as *const u8);
+    debug.assert(w_ok == wire.INLINE_CAP, "exact INLINE_CAP cstr fits");
+
+    let mut too_long = [66u8; wire.INLINE_CAP + 1];
+    too_long[wire.INLINE_CAP] = 0u8;
+    let w_bad = unsafe("too_long is NUL-terminated past INLINE_CAP") wire.write_inline_cstr(&mut req, 0, &too_long[0] as *const u8);
+    debug.assert(w_bad == 0, "oversized cstr rejected");
+}

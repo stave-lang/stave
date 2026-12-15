@@ -472,16 +472,33 @@ pub fn ftruncate(fd: i32, len: u64) -> isize {
     );
 }
 
+const F_SETLK: i32 = 6;
+const F_SETLKW: i32 = 7;
+
 pub unsafe("arg is valid for cmd")
 fn fcntl(fd: i32, cmd: i32, arg: usize) -> isize {
+    if cmd != F_SETLK && cmd != F_SETLKW {
+        let _ = fd;
+        return -ENOSYS;
+    }
+    if arg == 0 {
+        return -EINVAL;
+    }
+    let l_type = unsafe("arg points to a readable struct flock (caller)") *(arg as *const i16);
+    let l_whence = unsafe("arg points to a readable struct flock (caller)") *((arg + 2) as *const i16);
+    if l_whence != 0 {
+        return -ENOSYS;
+    }
+    let l_start = unsafe("arg points to a readable struct flock (caller)") *((arg + 8) as *const i64);
+    let l_len = unsafe("arg points to a readable struct flock (caller)") *((arg + 16) as *const i64);
     return unsafe("no inline buffers") channel.call_posix(
         channel.OP_LOCK,
         0,
         fd as% u64,
         cmd as% u64,
-        0,
-        arg as u64,
-        0,
+        (l_type as i64) as% u64,
+        l_start as% u64,
+        l_len as% u64,
         0,
         0usize as *const u8,
         0,

@@ -11,6 +11,7 @@ pub const STAT_WIRE_SIZE: usize = 88;
 pub const INLINE_CAP: usize = 2032;
 pub const WARP_LANES: usize = 32;
 pub const ERR_MSG_CAP: usize = 40;
+pub const MAX_BACKOFF_NS: u32 = 20000;
 
 // ControlBlock field offsets (contracts/host-channel.md).
 pub const CTL_OFF_STOP: usize = 0;
@@ -237,7 +238,7 @@ pub fn fill_error_record(
     err_rec.thread = [tx, ty, tz];
     err_rec.operands = [0u64; 4];
     let n = if msg.len() > ERR_MSG_CAP then ERR_MSG_CAP else msg.len();
-    err_rec.msg_len = msg.len() as% u32;
+    err_rec.msg_len = n as% u32;
     err_rec.pad1 = 0;
     for i in 0..ERR_MSG_CAP {
         err_rec.msg[i] = if i < n then msg[i] else 0u8;
@@ -350,4 +351,19 @@ pub fn posix_result(val: u64, err: i64) -> isize {
         return e as% isize;
     }
     return val as% isize;
+}
+
+pub fn next_backoff_ns(ns: u32, max_ns: u32) -> u32 {
+    if ns >= max_ns || ns > max_ns / 2 {
+        return max_ns;
+    }
+    return ns * 2;
+}
+
+pub fn inline_arg_invalid(src_addr: usize, len: usize) -> bool {
+    return len > INLINE_CAP || (src_addr == 0 && len > 0);
+}
+
+pub fn inline_batch_allowed(opcode: u16, total_inline: usize, dst_addr: usize) -> bool {
+    return total_inline == 0 || (opcode == OP_WRITE && total_inline <= INLINE_CAP && dst_addr == 0);
 }

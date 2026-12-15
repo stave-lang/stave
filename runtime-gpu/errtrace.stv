@@ -13,6 +13,9 @@ const RING_MASK: usize = state.NRING - 1;
 
 pub fn restart(site: u32) {
     let b = state.block();
+    if (b as usize) == 0 {
+        return;
+    }
     unsafe("b is this thread's block; only this thread uses it") {
         (*b).origin = site;
         (*b).count = 0;
@@ -21,6 +24,9 @@ pub fn restart(site: u32) {
 
 pub fn push(site: u32) {
     let b = state.block();
+    if (b as usize) == 0 {
+        return;
+    }
     unsafe("b is this thread's block; only this thread uses it; masked index stays inside ring") {
         let c = (*b).count;
         let ring = &mut (*b).ring as *mut [u32; state.NRING] as usize;
@@ -36,6 +42,14 @@ pub fn clear() {
 
 pub fn save() -> Trace {
     let b = state.block();
+    if (b as usize) == 0 {
+        return Trace.{
+            origin: state.NO_SITE,
+            count: 0,
+            ring: [0u32; state.NRING],
+            site: state.NO_SITE,
+        };
+    }
     return unsafe("b is this thread's block; only this thread uses it") Trace.{
         origin: (*b).origin,
         count: (*b).count,
@@ -46,6 +60,9 @@ pub fn save() -> Trace {
 
 pub fn restore(t: &Trace) {
     let b = state.block();
+    if (b as usize) == 0 {
+        return;
+    }
     unsafe("b is this thread's block; only this thread uses it") {
         (*b).origin = t.origin;
         (*b).count = t.count;

@@ -42,16 +42,25 @@ const PC_ROW: usize = 16;
 
 pub fn set_user_site(site: u32) {
     let b = state.block();
+    if (b as usize) == 0 {
+        return;
+    }
     unsafe("b is this thread's block; only this thread uses it") { (*b).user_site = site; }
 }
 
 pub fn user_site() -> u32 {
     let b = state.block();
+    if (b as usize) == 0 {
+        return SITE_NONE;
+    }
     return unsafe("b is this thread's block; only this thread uses it") (*b).user_site;
 }
 
 pub fn thread_id() -> u64 {
     let b = state.block();
+    if (b as usize) == 0 {
+        return state.flat_thread_id() as u64;
+    }
     return unsafe("b is this thread's block; only this thread uses it") (*b).thread_id;
 }
 
@@ -88,6 +97,9 @@ fn begin() {
     let prev = unsafe("w is the 8-byte aligned panicking word") atomic.cas_u64(w, 0, me);
     if prev == 0 {
         return;
+    }
+    if prev == me {
+        channel.send_exit(EXIT_PANIC);
     }
     loop {
         channel.sleep_ns(20000);

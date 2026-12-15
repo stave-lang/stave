@@ -61,19 +61,33 @@ fn init_runtime(ctl: u64) {
 
     let hb = align_up_16(hb_raw);
     let drop_head = hb - hb_raw;
-    let hm = if hm_raw > drop_head then hm_raw - drop_head else 0;
+    let mut hm = if hm_raw > drop_head then hm_raw - drop_head else 0;
     let hx = if hx_raw > drop_head then hx_raw - drop_head else 0;
 
     let n_threads = state.grid_thread_count();
     let blk_sz = size_of::<state.Block>();
     let per_thread_bytes = n_threads * blk_sz;
-    let mut use_per_thread = per_thread_bytes > 0 && per_thread_bytes <= hm / 4;
+    let use_per_thread = per_thread_bytes > 0 && per_thread_bytes <= hm / 4;
     let blk_count = if use_per_thread then n_threads else if n_slots > 0 then n_slots else 1;
     let blk_bytes = align_up_16(blk_count * blk_sz);
+
+    if blk_bytes > 0 && blk_bytes >= hm && hx > blk_bytes {
+        let need = blk_bytes - hm + 4096;
+        let avail = hx - hm;
+        let ask = if need > avail then avail else need;
+        let gr = channel.heap_grow(ask as u64);
+        if gr.1 == 0 && (gr.0 as usize) > hb + hm {
+            let new_end = gr.0 as usize;
+            let cap_end = hb + hx;
+            let clamped = if new_end > cap_end then cap_end else new_end;
+            hm = clamped - hb;
+        }
+    }
 
     let mut alloc_base = hb;
     let mut alloc_mapped = hm;
     let mut alloc_max = hx;
+    let mut blocks_ok = false;
 
     if blk_bytes > 0 && blk_bytes < hm {
         for i in 0..blk_bytes {
@@ -87,6 +101,13 @@ fn init_runtime(ctl: u64) {
         alloc_base = hb + blk_bytes;
         alloc_mapped = hm - blk_bytes;
         alloc_max = if hx > blk_bytes then hx - blk_bytes else 0;
+        blocks_ok = true;
+    }
+
+    if !blocks_ok {
+        unsafe("st is STATE; thread 0 owns main_block before workers run") {
+            (*mb).use_tls_cache = 0;
+        }
     }
 
     alloc.init(alloc_base, alloc_mapped, alloc_max);
@@ -94,7 +115,7 @@ fn init_runtime(ctl: u64) {
 
     unsafe("st is STATE; single-threaded init before workers run") {
         (*st).ncpu = if n_slots > 1 then n_slots as u64 else 1u64;
-        (*st).tls_ready = 1;
+        (*st).tls_ready = if blocks_ok then 1u32 else 0u32;
     }
     unsafe("called once before main and before workers run") {
         cpu.init();
@@ -113,9 +134,7 @@ fn wait_init() {
             return;
         }
         channel.sleep_ns(ns);
-        if ns < 4096 {
-            ns = ns * 2;
-        }
+        ns = wire.next_backoff_ns(ns, 4096);
     }
 }
 
@@ -208,6 +227,7 @@ fn ensure_cstr_table(tab: *mut CstrTable, opcode: u16) {
                 }
             }
         }
+        let mut keep_buf = false;
         if ok && total > 0 && (buf as usize) != 0 {
             let used = if total > cap then cap else total;
             let base = buf as usize;
@@ -236,10 +256,12 @@ fn ensure_cstr_table(tab: *mut CstrTable, opcode: u16) {
                         (*tab).ptrs = ptrs;
                         (*tab).count = idx;
                     }
+                    keep_buf = true;
                 }
             }
-        } else if (buf as usize) != 0 {
-            unsafe("buf was allocated with cap and 16") { alloc.free(buf, cap, 16); }
+        }
+        if !keep_buf && (buf as usize) != 0 {
+            unsafe("buf was allocated with cap and 16 and not retained in tab") { alloc.free(buf, cap, 16); }
         }
         unsafe("tab.lock is held") {
             let _ = atomic.swap_u32(&mut (*tab).done as *mut u32, 1);

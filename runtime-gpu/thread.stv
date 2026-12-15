@@ -5,6 +5,7 @@
 // unclaimed tasks of their own region locally during `join` / `scope_join` wait.
 
 import core.src.queue_core;
+import core.src.wire;
 import runtime.alloc;
 import runtime.atomic;
 import runtime.errtrace;
@@ -242,9 +243,7 @@ pub fn worker_loop() {
             }
         } else {
             channel.sleep_ns(ns);
-            if ns < 20000 {
-                ns = ns * 2;
-            }
+            ns = wire.next_backoff_ns(ns, wire.MAX_BACKOFF_NS);
         }
     }
 }
