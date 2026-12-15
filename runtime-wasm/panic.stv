@@ -209,6 +209,15 @@ pub fn trap_err(kind: u32, site: u32) -> never {
     halt();
 }
 
+pub fn trap_err_msg(kind: u32, site: u32, msg: &[u8]) -> never {
+    begin();
+    head(kind, site);
+    buf_bytes(msg);
+    buf_byte(10);
+    put_trace();
+    halt();
+}
+
 fn put_trace() {
     let t = errtrace.save();
     if t.origin != SITE_NONE {

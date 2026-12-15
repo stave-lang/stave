@@ -1,0 +1,64 @@
+//~ CHECK-ONLY
+// Borrow-check rules for `Option.expect`, `Result.expect`, `Result.unwrap_err`, and
+// `Result.expect_err`: `from self` preserves the payload's loan and never borrows `msg`.
+import std.string;
+
+fn opt_expect_escapes_local() -> &u32 {
+    let x: u32 = 7;
+    let o: Option<&u32> = Option.Some(&x);
+    return o.expect("local"); //~ ERROR E0512
+}
+
+fn opt_expect_keeps_loan() -> u32 {
+    let mut x: u32 = 7;
+    let mut msg = string.String.from_str("why");
+    let o: Option<&u32> = Option.Some(&x);
+    let r = o.expect(msg.as_str());
+    msg.push_str("!");
+    x = 9; //~ ERROR E0501
+    return *r + (msg.len() as% u32);
+}
+
+fn res_expect_escapes_local() -> &u32 {
+    let x: u32 = 7;
+    let r: Result<&u32, u32> = Result.Ok(&x);
+    return r.expect("local"); //~ ERROR E0512
+}
+
+fn res_expect_keeps_loan() -> u32 {
+    let mut x: u32 = 7;
+    let r: Result<&u32, u32> = Result.Ok(&x);
+    let v = r.expect("err");
+    x = 9; //~ ERROR E0501
+    return *v;
+}
+
+fn res_unwrap_err_escapes_local() -> &u32 {
+    let x: u32 = 7;
+    let r: Result<u32, &u32> = Result.Err(&x);
+    return r.unwrap_err(); //~ ERROR E0512
+}
+
+fn res_unwrap_err_keeps_loan() -> u32 {
+    let mut x: u32 = 7;
+    let r: Result<u32, &u32> = Result.Err(&x);
+    let e = r.unwrap_err();
+    x = 9; //~ ERROR E0501
+    return *e;
+}
+
+fn res_expect_err_escapes_local() -> &u32 {
+    let x: u32 = 7;
+    let r: Result<u32, &u32> = Result.Err(&x);
+    return r.expect_err("local"); //~ ERROR E0512
+}
+
+fn res_expect_err_keeps_loan() -> u32 {
+    let mut x: u32 = 7;
+    let mut msg = string.String.from_str("why");
+    let r: Result<u32, &u32> = Result.Err(&x);
+    let e = r.expect_err(msg.as_str());
+    msg.push_str("!");
+    x = 9; //~ ERROR E0501
+    return *e + (msg.len() as% u32);
+}

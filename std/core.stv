@@ -64,6 +64,15 @@ impl<T: view> Option<T> {
         panic.trap(panic.KIND_UNWRAP, panic.user_site());
     }
 
+    // Panics `Unwrap` at the caller (user site) with `msg` on None.
+    pub fn expect(self, msg: &str) -> T from self {
+        match self {
+            Option.Some(v) => { return v; }
+            Option.None => {}
+        }
+        panic.trap_msg(panic.KIND_UNWRAP, panic.user_site(), panic.str_bytes(msg));
+    }
+
     pub fn unwrap_or(self, d: T) -> T from self + d {
         return match self { Option.Some(v) => v, Option.None => d };
     }
@@ -103,6 +112,33 @@ impl<T: view, E: view> Result<T, E> {
             Result.Err(_) => {}
         }
         panic.trap_err(panic.KIND_UNWRAP, panic.user_site());
+    }
+
+    // Panics `Unwrap` at the caller (user site) with `msg` and the error trace on Err.
+    pub fn expect(self, msg: &str) -> T from self {
+        match self {
+            Result.Ok(v) => { return v; }
+            Result.Err(_) => {}
+        }
+        panic.trap_err_msg(panic.KIND_UNWRAP, panic.user_site(), panic.str_bytes(msg));
+    }
+
+    // Panics `Unwrap` at the caller (user site) on Ok.
+    pub fn unwrap_err(self) -> E from self {
+        match self {
+            Result.Err(e) => { return e; }
+            Result.Ok(_) => {}
+        }
+        panic.trap(panic.KIND_UNWRAP, panic.user_site());
+    }
+
+    // Panics `Unwrap` at the caller (user site) with `msg` on Ok.
+    pub fn expect_err(self, msg: &str) -> E from self {
+        match self {
+            Result.Err(e) => { return e; }
+            Result.Ok(_) => {}
+        }
+        panic.trap_msg(panic.KIND_UNWRAP, panic.user_site(), panic.str_bytes(msg));
     }
 
     pub fn unwrap_or(self, d: T) -> T from self + d {

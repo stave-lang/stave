@@ -1,0 +1,9 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Unwrap at core_option_expect_panic.stv:7:"
+//~ STDERR-CONTAINS "in main.main (thread 0)\nmissing item\n"
+// `Option.None.expect` panics `Unwrap` at the caller and prints `msg` on the next line.
+fn main() -> i32 {
+    let v: Option<u32> = Option.None;
+    let _ = v.expect("missing item");
+    return 0;
+}

@@ -1,0 +1,10 @@
+//~ EXIT 101
+//~ STDERR-CONTAINS "panic: Unwrap at core_result_expect_err_panic.stv:8:"
+//~ STDERR-CONTAINS "in main.main (thread 0)\ngot ok 42\n"
+// `Result.Ok.expect_err` panics `Unwrap` at the caller and prints `msg` on the next line.
+fn main() -> i32 {
+    let code: u32 = 42;
+    let r: Result<u32, u32> = Result.Ok(code);
+    let _ = r.expect_err(f"got ok {code}");
+    return 0;
+}
