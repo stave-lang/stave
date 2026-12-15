@@ -351,3 +351,161 @@ test fn multi_run_and_chunk_determinism() {
         debug.assert(al.rounds == a0.rounds, "rounds deterministic");
     }
 }
+
+fn build_wide_pressure_ir(target: &str, n_live: usize, n_blocks: usize, per_blk: usize) -> read.Loaded {
+    let mut src = vec.Vec::<u8>.new();
+    bytes.push_str(&mut src, "stave.ir 4 \"");
+    bytes.push_str(&mut src, target);
+    bytes.push_str(&mut src, "\" release opt\ntype t0 int u 64\nfn @0 t.wide(t0) -> t0 {\nb0(%0: t0):\n");
+    let mut next_v: usize = 1;
+    for i in 1..n_live {
+        bytes.push_str(&mut src, "  %");
+        bytes.push_u64(&mut src, next_v as u64);
+        bytes.push_str(&mut src, " = add.wrap t0 %0 ");
+        bytes.push_u64(&mut src, i as u64);
+        src.push(10);
+        next_v = next_v + 1;
+    }
+    bytes.push_str(&mut src, "  br b1()\n");
+
+    let mut blk_acc = vec.Vec::<usize>.new();
+    for b in 1..n_blocks {
+        bytes.push_str(&mut src, "b");
+        bytes.push_u64(&mut src, b as u64);
+        bytes.push_str(&mut src, "():\n");
+        let mut prev: usize = 0;
+        for j in 0..per_blk {
+            let rhs = (b + j) % n_live;
+            bytes.push_str(&mut src, "  %");
+            bytes.push_u64(&mut src, next_v as u64);
+            bytes.push_str(&mut src, " = add.wrap t0 %");
+            bytes.push_u64(&mut src, prev as u64);
+            bytes.push_str(&mut src, " %");
+            bytes.push_u64(&mut src, rhs as u64);
+            src.push(10);
+            prev = next_v;
+            next_v = next_v + 1;
+        }
+        blk_acc.push(prev);
+        bytes.push_str(&mut src, "  br b");
+        bytes.push_u64(&mut src, (b + 1) as u64);
+        bytes.push_str(&mut src, "()\n");
+    }
+
+    bytes.push_str(&mut src, "b");
+    bytes.push_u64(&mut src, n_blocks as u64);
+    bytes.push_str(&mut src, "():\n");
+    let mut acc: usize = 0;
+    for i in 1..n_live {
+        bytes.push_str(&mut src, "  %");
+        bytes.push_u64(&mut src, next_v as u64);
+        bytes.push_str(&mut src, " = add.wrap t0 %");
+        bytes.push_u64(&mut src, acc as u64);
+        bytes.push_str(&mut src, " %");
+        bytes.push_u64(&mut src, i as u64);
+        src.push(10);
+        acc = next_v;
+        next_v = next_v + 1;
+    }
+    for j in 0..blk_acc.len() {
+        bytes.push_str(&mut src, "  %");
+        bytes.push_u64(&mut src, next_v as u64);
+        bytes.push_str(&mut src, " = add.wrap t0 %");
+        bytes.push_u64(&mut src, acc as u64);
+        bytes.push_str(&mut src, " %");
+        bytes.push_u64(&mut src, blk_acc.as_slice()[j] as u64);
+        src.push(10);
+        acc = next_v;
+        next_v = next_v + 1;
+    }
+    bytes.push_str(&mut src, "  ret %");
+    bytes.push_u64(&mut src, acc as u64);
+    bytes.push_str(&mut src, "\n}\n");
+
+    let ld = load.load(src.as_slice());
+    debug.assert(ld.ok(), "generated wide pressure IR failed to load");
+    return ld;
+}
+
+test fn ptx_target_profile_and_for_module() {
+    let ptx_def = regalloc.TargetRegs.ptx();
+    debug.assert(ptx_def.arch == regalloc.TARGET_PTX && ptx_def.gpr_k == 64 && ptx_def.vec_k == 64, "ptx default profile");
+
+    let ptx_custom = regalloc.TargetRegs.ptx_with(48, 16);
+    debug.assert(ptx_custom.arch == regalloc.TARGET_PTX && ptx_custom.gpr_k == 48 && ptx_custom.vec_k == 16, "ptx_with custom profile");
+
+    let ptx_clamped = regalloc.TargetRegs.ptx_with(regalloc.NO_REG, regalloc.NO_REG);
+    debug.assert(ptx_clamped.arch == regalloc.TARGET_PTX && ptx_clamped.gpr_k < regalloc.NO_REG - 2 && ptx_clamped.vec_k < regalloc.NO_REG - 2, "ptx_with clamps sentinel range");
+
+    let ld_x2 = build_ir("x86_64-linux-v2", "type t0 int u 64\n", "fn @0 t.f(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\n");
+    let rx2 = regalloc.TargetRegs.for_module(&ld_x2.m);
+    debug.assert(rx2.arch == regalloc.TARGET_X64 && rx2.gpr_k == 12 && rx2.vec_k == 14, "for_module x64-v2");
+
+    let ld_a4 = build_ir("aarch64-linux", "type t0 int u 64\n", "fn @0 t.f(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\n");
+    let ra4 = regalloc.TargetRegs.for_module(&ld_a4.m);
+    debug.assert(ra4.arch == regalloc.TARGET_A64 && ra4.gpr_k == 14 && ra4.vec_k == 22, "for_module a64");
+
+    let ld_gpu = build_ir("gpu-sm86", "type t0 int u 64\n", "fn @0 t.f(t0) -> t0 {\nb0(%0: t0):\n  ret %0\n}\n");
+    debug.assert(ld_gpu.m.target == 6, "gpu-sm86 target row is 6");
+    let rgpu = regalloc.TargetRegs.for_module(&ld_gpu.m);
+    debug.assert(rgpu.arch == regalloc.TARGET_PTX && rgpu.gpr_k == 64 && rgpu.vec_k == 64, "for_module gpu-sm86 selects ptx profile");
+}
+
+test fn ptx_coloring_and_register_budget() {
+    let types_src = "type t0 int u 64\ntype t1 bool\ntype t2 float 64\n";
+    let ld_gpu = build_ir("gpu-sm86", types_src, pressure_body());
+    let mg = &ld_gpu.m;
+    let lvg = live.compute(mg);
+    let regs = regalloc.TargetRegs.for_module(mg);
+    debug.assert(regs.arch == regalloc.TARGET_PTX, "gpu module uses TARGET_PTX");
+    let igg = regalloc.build_interference(mg, &lvg, regs.arch);
+    let ag_full = regalloc.color_graph(mg, &lvg, &igg, regs);
+    debug.assert(ag_full.fn_spills.as_slice()[0] == 0, "14 u64 + 4 f64 fit in PTX 64-reg budget");
+    debug.assert(regalloc.verify_allocation(mg, &lvg, &igg, &ag_full), "ptx full verify_allocation");
+    debug.assert(verify_ir_points(mg, &lvg, &ag_full), "ptx full points verify");
+
+    let ag_tight = regalloc.color_graph(mg, &lvg, &igg, regalloc.TargetRegs.ptx_with(4, 2));
+    debug.assert(ag_tight.fn_spills.as_slice()[0] >= 12, "ptx_with(4, 2) forces spills across both classes");
+    debug.assert(regalloc.verify_allocation(mg, &lvg, &igg, &ag_tight), "ptx tight verify_allocation");
+    debug.assert(verify_ir_points(mg, &lvg, &ag_tight), "ptx tight points verify");
+
+    // Exceeding the 64-register PTX budget forces spills, while a wider budget fits all 70.
+    let ld_70 = build_wide_pressure_ir("gpu-sm86", 70, 2, 4);
+    let m70 = &ld_70.m;
+    let lv70 = live.compute(m70);
+    let ig70 = regalloc.build_interference(m70, &lv70, regalloc.TARGET_PTX);
+    let a70_ptx = regalloc.color_graph(m70, &lv70, &ig70, regalloc.TargetRegs.ptx());
+    debug.assert(a70_ptx.fn_spills.as_slice()[0] >= 6, "70-clique spills >= 6 under 64-reg PTX budget");
+    debug.assert(regalloc.verify_allocation(m70, &lv70, &ig70, &a70_ptx), "70-clique ptx verify_allocation");
+
+    let a70_wide = regalloc.color_graph(m70, &lv70, &ig70, regalloc.TargetRegs.ptx_with(72, 64));
+    debug.assert(a70_wide.fn_spills.as_slice()[0] == 0, "70-clique fits with 72 regs");
+    debug.assert(regalloc.verify_allocation(m70, &lv70, &ig70, &a70_wide), "70-clique wide verify_allocation");
+}
+
+test fn large_graph_scaling_and_determinism() {
+    let targets = ["x86_64-linux-v2", "aarch64-linux", "gpu-sm86"];
+    let min_spills: [u32; 3] = [148, 146, 96];
+    for t in 0..targets.len() {
+        let ld = build_wide_pressure_ir(targets[t], 160, 8, 20);
+        let m = &ld.m;
+        let regs = regalloc.TargetRegs.for_module(m);
+
+        let lv0 = live.compute_with_chunk(m, 64);
+        let ig0 = regalloc.build_interference_with_chunk(m, &lv0, regs.arch, 64);
+        let a0 = regalloc.color_graph_with_chunk(m, &lv0, &ig0, regs, 64);
+        debug.assert(regalloc.verify_allocation(m, &lv0, &ig0, &a0), "large graph baseline verify_allocation");
+        debug.assert(a0.fn_spills.as_slice()[0] >= min_spills[t], "large graph forces expected minimum spills");
+
+        let lv1 = live.compute_with_chunk(m, 2);
+        let ig1 = regalloc.build_interference_with_chunk(m, &lv1, regs.arch, 2);
+        let a1 = regalloc.color_graph_with_chunk(m, &lv1, &ig1, regs, 2);
+        debug.assert(regalloc.verify_allocation(m, &lv1, &ig1, &a1), "large graph chunk=2 verify_allocation");
+        debug.assert(ig1.adj_off.as_slice().eq(ig0.adj_off.as_slice()), "large graph adj_off deterministic");
+        debug.assert(ig1.adj_to.as_slice().eq(ig0.adj_to.as_slice()), "large graph adj_to deterministic");
+        debug.assert(a1.reg.as_slice().eq(a0.reg.as_slice()), "large graph reg deterministic");
+        debug.assert(a1.spill_slot.as_slice().eq(a0.spill_slot.as_slice()), "large graph spill_slot deterministic");
+        debug.assert(a1.fn_spills.as_slice().eq(a0.fn_spills.as_slice()), "large graph fn_spills deterministic");
+        debug.assert(a1.rounds == a0.rounds, "large graph rounds deterministic");
+    }
+}
