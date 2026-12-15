@@ -1,0 +1,50 @@
+//~ STDOUT vec_cast_sat.stdout
+//~ EXIT 0
+import std.io;
+
+// Saturating int -> int vector casts (`as|`) clamp each lane; the wrapping cast (`as%`) of the
+// same lanes truncates. Every lane of a splat takes the same result as the scalar cast.
+
+fn cast_lane(c: usize, x: i64) -> i64 {
+    if c == 0 {
+        let mut t: [i16; 4] = [0; 4];
+        (i32x4.splat(x as% i32) as| i16x4).store(&mut t, 0);
+        return t[1] as i64;
+    }
+    if c == 1 {
+        let mut t: [u16; 4] = [0; 4];
+        (i32x4.splat(x as% i32) as| u16x4).store(&mut t, 0);
+        return t[1] as i64;
+    }
+    if c == 2 {
+        let mut t: [i64; 2] = [0; 2];
+        (u64x2.splat(x as% u64) as| i64x2).store(&mut t, 0);
+        return t[1];
+    }
+    if c == 3 {
+        let mut t: [u32; 2] = [0; 2];
+        (i64x2.splat(x) as| u32x2).store(&mut t, 0);
+        return t[1] as i64;
+    }
+    if c == 4 {
+        let mut t: [u8; 8] = [0; 8];
+        (i16x8.splat(x as% i16) as| u8x8).store(&mut t, 0);
+        return t[1] as i64;
+    }
+    let mut t: [i16; 4] = [0; 4];
+    (i32x4.splat(x as% i32) as% i16x4).store(&mut t, 0);
+    return t[1] as i64;
+}
+
+fn main() -> i32 {
+    let xs: [i64; 8] = [-1, 2147483647, -2147483648, 70000, 9223372036854775807, -5, -32769, 300];
+    for c in 0usize..6 {
+        io.print(f"case {c}:");
+        for k in 0usize..8 {
+            let r = cast_lane(c, xs[k]);
+            io.print(f" {r}");
+        }
+        io.print("\n");
+    }
+    return 0;
+}

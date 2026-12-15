@@ -2473,7 +2473,11 @@ fn emit_vec_cast(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
         }
     }
 
-    let ck = vtypes.cast_kind(op);
+    let ck = vtypes.vec_cast_kind(op);
+    if ck == 255 {
+        cx.fail("not a vec.cast op");
+        return;
+    }
     let src32 = vec_addr32(cx, ol, st, 0);
     let (dst32, is_v128) = res_addr32(cx, ty, res);
     for j in 0..ds.k {

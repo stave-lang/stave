@@ -257,6 +257,38 @@ pub extern "C" fn sat_f64_u32(x: f64) -> u32 {
     return x as| u32;
 }
 
+// One lane of a splat through an integer vector cast: kind 0..4 saturate, 5 wraps.
+pub extern "C" fn vec_cast_lane(c: u32, x: i64) -> i64 {
+    if c == 0 {
+        let mut t: [i16; 4] = [0; 4];
+        (i32x4.splat(x as% i32) as| i16x4).store(&mut t, 0);
+        return t[1] as i64;
+    }
+    if c == 1 {
+        let mut t: [u16; 4] = [0; 4];
+        (i32x4.splat(x as% i32) as| u16x4).store(&mut t, 0);
+        return t[1] as i64;
+    }
+    if c == 2 {
+        let mut t: [i64; 2] = [0; 2];
+        (u64x2.splat(x as% u64) as| i64x2).store(&mut t, 0);
+        return t[1];
+    }
+    if c == 3 {
+        let mut t: [u32; 2] = [0; 2];
+        (i64x2.splat(x) as| u32x2).store(&mut t, 0);
+        return t[1] as i64;
+    }
+    if c == 4 {
+        let mut t: [u8; 8] = [0; 8];
+        (i16x8.splat(x as% i16) as| u8x8).store(&mut t, 0);
+        return t[1] as i64;
+    }
+    let mut t: [i16; 4] = [0; 4];
+    (i32x4.splat(x as% i32) as% i16x4).store(&mut t, 0);
+    return t[1] as i64;
+}
+
 static SLOTS: sync.Once<sync.Mutex<vec.Vec<vec.Vec<u8>>, 1>, 0> = sync.Once::<sync.Mutex<vec.Vec<vec.Vec<u8>>, 1>, 0>.new();
 
 fn init_slots() -> sync.Mutex<vec.Vec<vec.Vec<u8>>, 1> {
@@ -666,6 +698,24 @@ for (const rName of [
   assert.equal(ex.sat_f64_u32(-5.0) >>> 0, 0, `${rName}: -5.0 as| u32 == 0`);
   assert.equal(ex.sat_f64_u32(1e20) >>> 0, 0xffffffff, `${rName}: +huge as| u32 == UINT_MAX`);
   assert.equal(ex.sat_f64_u32(NaN) >>> 0, 0, `${rName}: NaN as| u32 == 0`);
+
+  // Saturating integer vector casts clamp each lane; the wrapping cast truncates.
+  {
+    const xs = [-1n, 2147483647n, -2147483648n, 70000n, 9223372036854775807n, -5n, -32769n, 300n];
+    const want = [
+      [-1n, 32767n, -32768n, 32767n, -1n, -5n, -32768n, 300n],
+      [0n, 65535n, 0n, 65535n, 0n, 0n, 0n, 300n],
+      [9223372036854775807n, 2147483647n, 9223372036854775807n, 70000n, 9223372036854775807n, 9223372036854775807n, 9223372036854775807n, 300n],
+      [0n, 2147483647n, 0n, 70000n, 4294967295n, 0n, 0n, 300n],
+      [0n, 0n, 0n, 255n, 0n, 0n, 255n, 255n],
+      [-1n, -1n, 0n, 4464n, -1n, -5n, 32767n, 300n],
+    ];
+    for (let c = 0; c < want.length; c++) {
+      for (let k = 0; k < xs.length; k++) {
+        assert.equal(ex.vec_cast_lane(c, xs[k]), want[c][k], `${rName}: vec cast case ${c} lane ${k}`);
+      }
+    }
+  }
 
   // Allocator + realloc + dealloc + memory.copy + memory.fill + pointer args/returns.
   const srcPtr = ex.buf_alloc(64);
