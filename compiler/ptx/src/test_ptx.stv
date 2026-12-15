@@ -1597,3 +1597,58 @@ test fn simd_u32x4_and_f32x4_lowering() {
     debug.assert(has(s, "\tcvt.f64.f32 ") && has(s, "\tcvt.rn.f32.f64 "), "vec cast float widening/narrowing");
     debug.assert(has(s, "\tadd.rn.f32 "), "f32x4 reduce_add uses add.rn.f32");
 }
+
+// `vec.cast.sat` between int lanes clamps each lane to the target range; `vec.cast.wrap`
+// truncates. The two kinds must not share a lowering.
+test fn simd_int_cast_sat_clamps_and_wrap_truncates() {
+    let lines = [
+        "type t0 int s 32",
+        "type t1 vec t0 4",
+        "type t2 int s 16",
+        "type t3 vec t2 4",
+        "type t4 int u 16",
+        "type t5 vec t4 4",
+        "type t6 int u 64",
+        "type t7 vec t6 2",
+        "type t8 int s 64",
+        "type t9 vec t8 2",
+        "type t10 int u 32",
+        "type t11 vec t10 2",
+        "type t12 vec t2 8",
+        "type t13 int u 8",
+        "type t14 vec t13 8",
+        "fn @0 main.k(t1, t7, t9, t12) {",
+        "b0(%0: t1, %1: t7, %2: t9, %3: t12):",
+        "  %4 = vec.cast.sat t3 %0",
+        "  %5 = vec.cast.sat t5 %0",
+        "  %6 = vec.cast.sat t9 %1",
+        "  %7 = vec.cast.sat t11 %2",
+        "  %8 = vec.cast.sat t14 %3",
+        "  ret",
+        "}",
+    ];
+    let t = ptx(&lines);
+    let s = t.as_slice();
+    debug.assert(lint.check(s, true).is_ok(), "saturating vector casts pass PTX lint");
+    debug.assert(has(s, ", -32768;") && has(s, ", 32767;"), "i32 -> i16 clamps to [-32768, 32767]");
+    debug.assert(has(s, ", 65535;"), "i32 -> u16 clamps to 65535");
+    debug.assert(has(s, "\tsetp.gt.u64 ") && has(s, ", 9223372036854775807;"), "u64 -> i64 clamps to i64::MAX");
+    debug.assert(has(s, ", 4294967295;"), "i64 -> u32 clamps to u32::MAX");
+    debug.assert(has(s, ", 255;"), "i16 -> u8 clamps to 255");
+    debug.assert(!has(s, "\tcvt.s16.s32 ") && !has(s, "\tcvt.u16.s32 "), "no lane is truncated directly");
+    let wrap = [
+        "type t0 int s 32",
+        "type t1 vec t0 4",
+        "type t2 int s 16",
+        "type t3 vec t2 4",
+        "fn @0 main.k(t1) {",
+        "b0(%0: t1):",
+        "  %1 = vec.cast.wrap t3 %0",
+        "  ret",
+        "}",
+    ];
+    let w = ptx(&wrap);
+    let ws = w.as_slice();
+    debug.assert(has(ws, "\tcvt.s16.s32 "), "i32 -> i16 wrap truncates");
+    debug.assert(!has(ws, ", 32767;"), "a wrapping cast does not clamp");
+}

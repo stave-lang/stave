@@ -1,0 +1,114 @@
+//~ STDOUT vec_cast_sat.stdout
+import std.debug;
+import std.gpu;
+import std.io;
+
+// Saturating int -> int vector casts (`as|`) clamp each lane on the device exactly as on the
+// CPU; the wrapping cast (`as%`) of the same lanes truncates.
+
+const N_VALS: usize = 8;
+const N_CASES: usize = 6;
+
+fn fail_err(ctx: &str, e: gpu.Error) -> never {
+    let msg = f"{ctx}: {e}";
+    io.eprint(f"{msg}\n");
+    debug.assert(false, msg.as_str());
+    loop {}
+}
+
+// Lane `k % N` of cast `c` applied to the N values of `v` starting at `k - k % N`.
+fn cast_lane(c: usize, v: &[i64], k: usize) -> i64 {
+    if c <= 1 || c == 5 {
+        let b = k - k % 4;
+        let a = i32x4.load(&[v[b] as% i32, v[b + 1] as% i32, v[b + 2] as% i32, v[b + 3] as% i32], 0);
+        if c == 0 {
+            let mut t: [i16; 4] = [0; 4];
+            (a as| i16x4).store(&mut t, 0);
+            return t[k % 4] as i64;
+        }
+        if c == 1 {
+            let mut t: [u16; 4] = [0; 4];
+            (a as| u16x4).store(&mut t, 0);
+            return t[k % 4] as i64;
+        }
+        let mut t: [i16; 4] = [0; 4];
+        (a as% i16x4).store(&mut t, 0);
+        return t[k % 4] as i64;
+    }
+    if c == 2 {
+        let b = k - k % 2;
+        let a = u64x2.load(&[v[b] as% u64, v[b + 1] as% u64], 0);
+        let mut t: [i64; 2] = [0; 2];
+        (a as| i64x2).store(&mut t, 0);
+        return t[k % 2];
+    }
+    if c == 3 {
+        let b = k - k % 2;
+        let a = i64x2.load(&[v[b], v[b + 1]], 0);
+        let mut t: [u32; 2] = [0; 2];
+        (a as| u32x2).store(&mut t, 0);
+        return t[k % 2] as i64;
+    }
+    let mut s: [i16; 8] = [0; 8];
+    for j in 0usize..8 { s[j] = v[j] as% i16; }
+    let a = i16x8.load(&s, 0);
+    let mut t: [u8; 8] = [0; 8];
+    (a as| u8x8).store(&mut t, 0);
+    return t[k] as i64;
+}
+
+kernel fn casts(t: gpu.Thread1, x: gpu.In<i64>, y: gpu.Out<i64>) {
+    let i = t.global();
+    if i < N_VALS * N_CASES {
+        let mut v: [i64; 8] = [0; 8];
+        for j in 0usize..8 { v[j] = x.get(j); }
+        let r = cast_lane(i / N_VALS, &v, i % N_VALS);
+        match y.at(t) {
+            Option.Some(dst) => { *dst = r; }
+            Option.None => {}
+        }
+    }
+}
+
+fn main() -> i32 {
+    let dev = match gpu.Device.open(0) {
+        Result.Ok(d) => d,
+        Result.Err(e) => fail_err("Device.open(0)", e),
+    };
+    let s = match dev.stream() {
+        Result.Ok(st) => st,
+        Result.Err(e) => fail_err("dev.stream()", e),
+    };
+    let hx: [i64; 8] = [-1, 2147483647, -2147483648, 70000, 9223372036854775807, -5, -32769, 300];
+    let mut hy: [i64; 48] = [0; 48];
+    let dx = match dev.alloc_copy(&hx) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc_copy x", e),
+    };
+    let mut dy = match dev.alloc_copy(&hy) {
+        Result.Ok(b) => b,
+        Result.Err(e) => fail_err("alloc_copy y", e),
+    };
+    let l = match casts.launch(&s, gpu.Grid1.cover(48, 32), &dx, &mut dy) {
+        Result.Ok(v) => v,
+        Result.Err(e) => fail_err("launch casts", e),
+    };
+    match l.wait() {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("wait casts", e); }
+    }
+    match dy.to_host(&mut hy) {
+        Result.Ok(_) => {}
+        Result.Err(e) => { fail_err("to_host y", e); }
+    }
+    for c in 0usize..N_CASES {
+        io.print(f"case {c}:");
+        for k in 0usize..N_VALS {
+            let got = hy[c * N_VALS + k];
+            debug.assert(got == cast_lane(c, &hx, k), "device lane differs from the CPU");
+            io.print(f" {got}");
+        }
+        io.print("\n");
+    }
+    return 0;
+}

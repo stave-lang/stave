@@ -1443,6 +1443,15 @@ fn emit_vec_cast(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
         s.fail("f16/bf16 vector cast has no PTX lowering");
         return;
     }
+    // The lowering per (kind, lane classes) pair is chosen once, before any lane: a pair
+    // without a lowering here is refused rather than given another kind's semantics.
+    let ck = vtypes.vec_cast_kind(op);
+    let ii = !ss.is_float && !ds.is_float;
+    let ok_kind = if ii then ck == vtypes.C_EXACT || ck == vtypes.C_WRAP || ck == vtypes.C_SAT else if ss.is_float && !ds.is_float then ck == vtypes.C_SAT else ck == vtypes.C_EXACT || ck == vtypes.C_ROUND;
+    if !ok_kind {
+        s.fail("vector cast kind has no PTX lowering for these lanes");
+        return;
+    }
     let dst_id = s.agg_local(res);
     let (ok_src, src_id) = src_local_or_zero(s, ol);
     if !ok_src || dst_id == cx.NONE { return; }
@@ -1450,12 +1459,11 @@ fn emit_vec_cast(s: &mut cx.Cx, op: u16, ty: u32, res: u32, ol: usize) {
     let src_rc = lane_rc(ss);
     let dc = lane_cls(ds);
     let dst_rc = lane_rc(ds);
-    let ck = vtypes.cast_kind(op);
 
     for j in 0..ds.k {
         let ra = load_local_lane(s, src_id, (j as u64) * (ss.w as u64), sc, src_rc);
         let rd = s.r.fresh(dst_rc);
-        if !ss.is_float && !ds.is_float {
+        if ii {
             if ck == vtypes.C_SAT {
                 let sat_r = emit_sat_int_to_int(s, ra, sc, src_rc, dc, dst_rc);
                 store_local_lane(s, dst_id, (j as u64) * (ds.w as u64), dc, dst_rc, sat_r);
