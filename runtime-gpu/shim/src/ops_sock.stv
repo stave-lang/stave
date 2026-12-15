@@ -36,8 +36,8 @@ const NS_PER_MS_U64: u64 = 1_000_000;
 const NS_PER_SEC_U64: u64 = 1_000_000_000;
 
 // Returns true when `OP_RECV` populates `ReplySlot.inline_in` at `slot_idx * stride`.
-pub fn recv_uses_inline(in_cap: usize, n_read: usize, stride: usize) -> bool {
-    return in_cap > 0 && in_cap <= stride && n_read <= stride;
+pub fn recv_uses_inline(dev_ptr: u64, in_cap: usize, n_read: usize, stride: usize) -> bool {
+    return dev_ptr == 0 && in_cap > 0 && in_cap <= stride && n_read <= stride;
 }
 
 // Extracts a NUL-terminated path from `inline_out`, handling optional `out_nul` padding byte.
@@ -205,10 +205,13 @@ fn listen_unix_one(path_z: &[u8], dir_mode: u32, backlog: u32) -> Result<u64, i6
     return Result.Ok(fd as% u32 as u64);
 }
 
-fn handle_listen_unix(slot_addr: usize, mask: u32, stage: usize) {
+fn handle_listen_unix(slot_addr: usize, req_flags: u16, mask: u32, stage: usize) {
+    if (req_flags & chmem.REQ_FLAG_INLINE) == 0 {
+        unsafe("stage is writable") { chmem.set_err_all_lanes(stage, mask, chmem.EINVAL_I64); }
+        return;
+    }
     let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
     let inline_ptr = slot_addr + 2064;
-    let inline_limit = chmem.inline_stride(mask);
     let mut inline_cursor: usize = 0;
     let mut path_buf = vec.Vec::<u8>.new();
 
@@ -218,7 +221,7 @@ fn handle_listen_unix(slot_addr: usize, mask: u32, stage: usize) {
         let dir_mode = a[0] as% u32;
         let backlog = a[1] as% u32;
         let path_len = a[2] as usize;
-        match unsafe("inline_ptr points to ReqSlot.inline_out") read_sock_path(inline_ptr, &mut inline_cursor, inline_limit, path_len, &mut path_buf) {
+        match unsafe("inline_ptr points to ReqSlot.inline_out") read_sock_path(inline_ptr, &mut inline_cursor, chmem.INLINE_CAP, path_len, &mut path_buf) {
             Result.Ok(()) => {
                 match listen_unix_one(path_buf.as_slice(), dir_mode, backlog) {
                     Result.Ok(fd_u64) => {
@@ -275,8 +278,8 @@ fn handle_recv(
             unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
             continue;
         }
-        let use_inline_cap = len <= stride;
-        if !use_inline_cap && dev_ptr == 0 {
+        let want_inline = dev_ptr == 0 && len <= stride;
+        if !want_inline && dev_ptr == 0 {
             unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EFAULT_I64); }
             continue;
         }
@@ -297,7 +300,7 @@ fn handle_recv(
         }
         let n = r as% usize;
         if n > 0 {
-            if recv_uses_inline(len, n, stride) {
+            if recv_uses_inline(dev_ptr, len, n, stride) {
                 let off = chmem.reply_inline_offset(mask, lane);
                 let ok = unsafe("stage is writable ReplySlot mirror; host_buf..+n is readable") chmem.copy_into_reply_inline(stage, off, host_buf, n);
                 if !ok {
@@ -366,12 +369,13 @@ fn handle_send(
     api: &driver.DriverApi,
     dtoh_stg: &mut chmem.StagingBuffer,
     slot_addr: usize,
+    req_flags: u16,
     mask: u32,
     stage: usize,
 ) {
     let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
     let inline_ptr = slot_addr + 2064;
-    let inline_limit = chmem.inline_stride(mask);
+    let is_inline = (req_flags & chmem.REQ_FLAG_INLINE) != 0;
     let mut inline_cursor: usize = 0;
 
     for lane in 0..32usize {
@@ -384,11 +388,7 @@ fn handle_send(
             unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
             continue;
         }
-        if dev_ptr == 0 {
-            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EFAULT_I64); }
-            continue;
-        }
-        if len <= inline_limit {
+        if is_inline {
             if inline_cursor > chmem.INLINE_CAP || len > chmem.INLINE_CAP - inline_cursor {
                 unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
                 continue;
@@ -404,6 +404,10 @@ fn handle_send(
                 }
             }
         } else {
+            if dev_ptr == 0 {
+                unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EFAULT_I64); }
+                continue;
+            }
             match send_staged(api, dtoh_stg, fd, dev_ptr, len) {
                 Result.Ok(()) => {
                     unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, len as u64, 0); }
@@ -441,10 +445,10 @@ fn handle_peer_uid(slot_addr: usize, mask: u32, stage: usize) {
     }
 }
 
-fn handle_poll(slot_addr: usize, mask: u32, stage: usize) {
+fn handle_poll(slot_addr: usize, req_flags: u16, mask: u32, stage: usize) {
     let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
     let inline_ptr = slot_addr + 2064;
-    let inline_limit = chmem.inline_stride(mask);
+    let is_inline = (req_flags & chmem.REQ_FLAG_INLINE) != 0;
     let mut inline_cursor: usize = 0;
 
     for lane in 0..32usize {
@@ -461,7 +465,7 @@ fn handle_poll(slot_addr: usize, mask: u32, stage: usize) {
             continue;
         }
         let need_bytes = count * 4;
-        if need_bytes > inline_limit || inline_cursor > chmem.INLINE_CAP || need_bytes > chmem.INLINE_CAP - inline_cursor {
+        if !is_inline || inline_cursor > chmem.INLINE_CAP || need_bytes > chmem.INLINE_CAP - inline_cursor {
             unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
             continue;
         }
@@ -533,11 +537,12 @@ pub fn dispatch_sock(
     htod_pair: &mut chmem.StagingPair,
     slot_addr: usize,
     opcode: u16,
+    req_flags: u16,
     mask: u32,
     stage: usize,
 ) -> bool {
     if opcode == chmem.OP_LISTEN_UNIX {
-        handle_listen_unix(slot_addr, mask, stage);
+        handle_listen_unix(slot_addr, req_flags, mask, stage);
         return true;
     }
     if opcode == chmem.OP_ACCEPT {
@@ -549,7 +554,7 @@ pub fn dispatch_sock(
         return true;
     }
     if opcode == chmem.OP_SEND {
-        handle_send(api, dtoh_stg, slot_addr, mask, stage);
+        handle_send(api, dtoh_stg, slot_addr, req_flags, mask, stage);
         return true;
     }
     if opcode == chmem.OP_PEER_UID {
@@ -557,7 +562,7 @@ pub fn dispatch_sock(
         return true;
     }
     if opcode == chmem.OP_POLL {
-        handle_poll(slot_addr, mask, stage);
+        handle_poll(slot_addr, req_flags, mask, stage);
         return true;
     }
     return false;

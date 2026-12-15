@@ -95,6 +95,7 @@ pub struct WorkerPool {
     q_lock: sync.Mutex<WorkQueueState, 4>,
     notify_seq: atomic.U32,
     in_flight: atomic.U32,
+    reply_fault: atomic.U32,
 }
 
 impl WorkerPool {
@@ -108,7 +109,18 @@ impl WorkerPool {
             q_lock: sync.Mutex::<WorkQueueState, 4>.new(init_q),
             notify_seq: atomic.U32.new(0),
             in_flight: atomic.U32.new(0),
+            reply_fault: atomic.U32.new(0),
         };
+    }
+
+    pub fn record_fault(&self, code: i32) {
+        if code != driver.CUDA_SUCCESS && self.reply_fault.load() == 0 {
+            self.reply_fault.store(code as% u32);
+        }
+    }
+
+    pub fn fault_code(&self) -> i32 {
+        return self.reply_fault.load() as% i32;
     }
 
     pub fn has_in_flight(&self) -> bool {
@@ -224,7 +236,7 @@ fn op_needs_htod_pair(opcode: u16) -> bool {
         || opcode == chmem.OP_GETDENTS;
 }
 
-fn extract_panic_details(req_addr: usize, req_flags: u16, mask: u32, out: &mut PollOutcome) {
+pub fn extract_panic_details(req_addr: usize, req_flags: u16, mask: u32, out: &mut PollOutcome) {
     let inline_base = req_addr + 2064;
     let mut off: usize = chmem.ERROR_RECORD_SIZE;
     if (req_flags & chmem.REQ_FLAG_PANIC_TRACE) != 0 && off + chmem.ERR_TRACE_BYTES <= chmem.INLINE_CAP {
@@ -312,7 +324,10 @@ pub fn worker_loop(
         if !ensure_worker_staging(api, &mut copy_stream, &mut dtoh_stg, &mut htod_pair) {
             unsafe("stage is writable") { chmem.set_err_all_lanes(stage, item.mask, chmem.EIO_I64); }
             let err_stream = if copy_stream != 0 then copy_stream else ch.reply_stream;
-            chmem.send_reply_on_stream(api, ch, err_stream, item.slot, item.seq);
+            match chmem.send_reply_on_stream(api, ch, err_stream, item.slot, item.seq) {
+                Result.Ok(()) => {}
+                Result.Err(cu_err) => { pool.record_fault(cu_err); }
+            }
             pool.finish_one();
             continue;
         }
@@ -335,6 +350,7 @@ pub fn worker_loop(
                 &mut htod_pair,
                 req_addr,
                 item.opcode,
+                item.flags,
                 item.mask,
                 stage,
             );
@@ -354,7 +370,10 @@ pub fn worker_loop(
             unsafe("stage is writable") { chmem.set_err_all_lanes(stage, item.mask, chmem.ENOSYS_I64); }
         }
 
-        chmem.send_reply_on_stream(api, ch, copy_stream, item.slot, item.seq);
+        match chmem.send_reply_on_stream(api, ch, copy_stream, item.slot, item.seq) {
+            Result.Ok(()) => {}
+            Result.Err(cu_err) => { pool.record_fault(cu_err); }
+        }
         pool.finish_one();
     }
 }
@@ -396,6 +415,7 @@ fn dispatch_fast_op(
         poller_htod,
         req_addr,
         opcode,
+        req_flags,
         mask,
         stage,
         &svc.tables_lock,
@@ -427,6 +447,7 @@ fn dispatch_fast_op(
         poller_htod,
         req_addr,
         opcode,
+        req_flags,
         mask,
         stage,
     ) {
@@ -471,6 +492,25 @@ pub fn run_poller(
     let mut last_ctl_poll_ns = last_activity_ns;
 
     loop {
+        let term_sig = driver.poll_term_signal();
+        if term_sig != 0 {
+            let _ = api.stream_write_value32(
+                ch.reply_stream,
+                ch.ctl_dev_ptr,
+                1,
+                driver.CU_STREAM_WRITE_VALUE_DEFAULT,
+            );
+            let _ = api.stream_synchronize(ch.reply_stream);
+            driver.restore_default_signal(driver.SIGINT);
+            driver.restore_default_signal(driver.SIGTERM);
+            let _ = driver.sys_kill(driver.sys_getpid(), term_sig as% i32);
+            api.exit_immediate(128 + (term_sig as% i32));
+        }
+        let wf = pool.fault_code();
+        if wf != driver.CUDA_SUCCESS {
+            return make_outcome(StopReason.Fault(wf), time.now_ns(), idle_enter, idle_leave);
+        }
+
         let mut saw_work = false;
         let stream_finished = waiter.done.load();
 
@@ -501,18 +541,17 @@ pub fn run_poller(
                 let args_ptr = (req_addr + 16) as *const [[u64; 8]; 32];
                 let code = (unsafe("first < 32") (*args_ptr)[first][0]) as% i32;
                 let stop_ns = time.now_ns();
-                chmem.send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
+                let _ = chmem.send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
                 let _ = api.stream_synchronize(ch.reply_stream);
-                let _ = wait_briefly_for_stream(api, waiter, 50_000_000);
                 return make_outcome(StopReason.Exit(code), stop_ns, idle_enter, idle_leave);
             }
             if opcode == chmem.OP_PANIC_REPORT {
                 let stop_ns = time.now_ns();
-                let err_rec = unsafe("ReqSlot.inline_out at +2064 holds 8-aligned 128-byte ErrorRecord") *((req_addr + 2064) as *const chmem.ErrorRecord);
+                let err_rec = if (req_flags & chmem.REQ_FLAG_INLINE) != 0 then unsafe("ReqSlot.inline_out at +2064 holds 8-aligned 128-byte ErrorRecord") *((req_addr + 2064) as *const chmem.ErrorRecord) else chmem.ErrorRecord.zero();
                 let mut outcome = make_outcome(StopReason.Panic(err_rec), stop_ns, idle_enter, idle_leave);
                 extract_panic_details(req_addr, req_flags, mask, &mut outcome);
                 clear_reply_stage(stage);
-                chmem.send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
+                let _ = chmem.send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
                 let _ = api.stream_synchronize(ch.reply_stream);
                 let _ = wait_briefly_for_stream(api, waiter, 5_000_000);
                 return outcome;
@@ -541,7 +580,12 @@ pub fn run_poller(
                 stage,
                 svc,
             );
-            chmem.send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
+            match chmem.send_reply_on_stream(api, ch, ch.reply_stream, slot, seq) {
+                Result.Ok(()) => {}
+                Result.Err(cu_err) => {
+                    return make_outcome(StopReason.Fault(cu_err), time.now_ns(), idle_enter, idle_leave);
+                }
+            }
         }
 
         if !saw_work {

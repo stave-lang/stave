@@ -392,6 +392,9 @@ impl GpuProgramImage {
         if hm_kind == HEAP_MAX_BYTES {
             heap_max = HeapMax.Bytes(hm_val);
         } else if hm_kind == HEAP_MAX_PERCENT_FREE {
+            if hm_val == 0 || hm_val > 100 {
+                return Result.Err(truncated_err());
+            }
             heap_max = HeapMax.PercentFree(hm_val);
         } else {
             return Result.Err(truncated_err());

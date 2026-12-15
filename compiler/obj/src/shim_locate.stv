@@ -101,13 +101,14 @@ pub fn locate_with(
     let fname = shim_filename(build_id);
     match env_dir {
         Option.Some(dir) => {
-            if mem.str_bytes(dir).len() > 0 {
-                let candidate = join_path(dir, fname.as_str());
-                if path_exists(candidate.as_str()) {
-                    return Result.Ok(candidate);
-                }
-                return Result.Err(missing_err(candidate.as_str()));
+            if mem.str_bytes(dir).len() == 0 {
+                return Result.Err(string.String.from_str("missing GPU host shim: STAVE_SHIM_DIR is empty"));
             }
+            let candidate = join_path(dir, fname.as_str());
+            if path_exists(candidate.as_str()) {
+                return Result.Ok(candidate);
+            }
+            return Result.Err(missing_err(candidate.as_str()));
         }
         Option.None => {}
     }

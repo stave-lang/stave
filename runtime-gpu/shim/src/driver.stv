@@ -1,6 +1,7 @@
 // Lazy dynamic loader for `libcuda.so.1` via `dl_open`/`dl_sym`/`dl_error`/`ccallN` and direct
 // Linux syscalls via `syscall0..6`. All `extern "stave-intrinsic"` calls are isolated in this
 // module.
+import std.atomic;
 import std.core;
 import std.mem;
 import std.string;
@@ -54,9 +55,11 @@ const SYS_WRITE: usize = 1;
 const SYS_CLOSE: usize = 3;
 const SYS_FSTAT: usize = 5;
 const SYS_LSEEK: usize = 8;
+const SYS_RT_SIGACTION: usize = 13;
 const SYS_PREAD64: usize = 17;
 const SYS_PWRITE64: usize = 18;
 const SYS_NANOSLEEP: usize = 35;
+const SYS_GETPID: usize = 39;
 const SYS_SOCKET: usize = 41;
 const SYS_SENDTO: usize = 44;
 const SYS_RECVFROM: usize = 45;
@@ -67,6 +70,7 @@ const SYS_GETSOCKOPT: usize = 55;
 const SYS_FORK: usize = 57;
 const SYS_EXECVE: usize = 59;
 const SYS_WAIT4: usize = 61;
+const SYS_KILL: usize = 62;
 const SYS_FCNTL: usize = 72;
 const SYS_FLOCK: usize = 73;
 const SYS_FSYNC: usize = 74;
@@ -149,6 +153,10 @@ pub const CU_EVENT_DISABLE_TIMING: u32 = 2;
 pub const CU_STREAM_WRITE_VALUE_DEFAULT: u32 = 0;
 
 pub const PR_SET_TIMERSLACK: usize = 29;
+pub const SIGINT: i32 = 2;
+pub const SIGTERM: i32 = 15;
+
+static TERM_SIGNAL: atomic.U32 = atomic.U32.new(0);
 
 pub struct DriverApi {
     pub lib: usize,
@@ -189,6 +197,7 @@ pub struct DriverApi {
     pub cu_stream_create: usize,
     pub cu_stream_destroy_v2: usize,
     pub cu_stream_synchronize: usize,
+    pub cu_stream_write_value32: usize,
     pub cu_stream_write_value64: usize,
     pub cu_event_create: usize,
     pub cu_event_record: usize,
@@ -212,6 +221,68 @@ pub fn environ_ptr() -> usize {
     let sym = unsafe("static NUL-terminated C symbol name") dl_sym(0, mem.str_ptr("environ\0") as usize);
     if sym == 0 { return 0; }
     return unsafe("environ symbol holds char** pointer") *(sym as *const usize);
+}
+
+fn on_term_signal(sig: i32) {
+    let code = if sig > 0 then (sig as% u32) else (SIGTERM as% u32);
+    TERM_SIGNAL.store(code);
+}
+
+fn install_one_term_signal(sig_fn: usize, sig: i32, handler_addr: usize) {
+    let prev = unsafe("sig_fn is libc signal and SIG_IGN (1) is a valid handler") ccall2(
+        sig_fn,
+        sig as isize as% usize,
+        1usize,
+    );
+    if prev == 1usize || prev == (0xFFFF_FFFF_FFFF_FFFFu64 as usize) {
+        return;
+    }
+    let _ = unsafe("sig_fn is libc signal and handler_addr is C-ABI signal handler") ccall2(
+        sig_fn,
+        sig as isize as% usize,
+        handler_addr,
+    );
+}
+
+pub fn install_term_handlers() {
+    TERM_SIGNAL.store(0);
+    if !is_dynamic_build() {
+        return;
+    }
+    let sig_fn = unsafe("static NUL-terminated C symbol name") dl_sym(0, mem.str_ptr("signal\0") as usize);
+    if sig_fn == 0 {
+        return;
+    }
+    let h: fn(i32) = on_term_signal;
+    let h_addr = unsafe("fn value holds (code_ptr, env_ptr)") *(&h as *const fn(i32) as *const usize);
+    install_one_term_signal(sig_fn, SIGINT, h_addr);
+    install_one_term_signal(sig_fn, SIGTERM, h_addr);
+}
+
+pub fn restore_default_signal(sig: i32) {
+    if is_dynamic_build() {
+        let sig_fn = unsafe("static NUL-terminated C symbol name") dl_sym(0, mem.str_ptr("signal\0") as usize);
+        if sig_fn != 0 {
+            let _ = unsafe("sig_fn is libc signal and SIG_DFL (0) is valid") ccall2(
+                sig_fn,
+                sig as isize as% usize,
+                0usize,
+            );
+            return;
+        }
+    }
+    let dfl: [u64; 4] = [0u64; 4];
+    let _ = unsafe("dfl is 4-word SIG_DFL kernel sigaction") syscall4(
+        SYS_RT_SIGACTION,
+        sig as isize as% usize,
+        &dfl[0] as *const u64 as usize,
+        0,
+        8,
+    );
+}
+
+pub fn poll_term_signal() -> u32 {
+    return TERM_SIGNAL.load();
 }
 
 // ---- direct Linux x86-64 syscall helpers ----
@@ -408,6 +479,15 @@ fn sys_futex_wake_private(uaddr: usize, count: u32) -> isize {
     return unsafe("caller guarantees uaddr is valid 4-byte aligned u32") syscall3(SYS_FUTEX, uaddr, FUTEX_WAKE_PRIVATE, count as usize);
 }
 
+pub fn sys_getpid() -> i32 {
+    let r = unsafe("getpid takes no memory") syscall0(SYS_GETPID);
+    return r as% i32;
+}
+
+pub fn sys_kill(pid: i32, sig: i32) -> isize {
+    return unsafe("kill takes no memory") syscall2(SYS_KILL, pid as isize as% usize, sig as isize as% usize);
+}
+
 pub fn sys_exit_group_raw(code: i32) -> never {
     let _ = unsafe("sys_exit_group terminates the process") syscall1(SYS_EXIT_GROUP, code as isize as% usize);
     loop {}
@@ -509,6 +589,7 @@ impl DriverApi {
             cu_stream_create: 0,
             cu_stream_destroy_v2: 0,
             cu_stream_synchronize: 0,
+            cu_stream_write_value32: 0,
             cu_stream_write_value64: 0,
             cu_event_create: 0,
             cu_event_record: 0,
@@ -570,6 +651,12 @@ impl DriverApi {
         sym_req(lib, "cuStreamCreate\0", &mut api.cu_stream_create)?;
         sym_req(lib, "cuStreamDestroy_v2\0", &mut api.cu_stream_destroy_v2)?;
         sym_req(lib, "cuStreamSynchronize\0", &mut api.cu_stream_synchronize)?;
+        let w32_v2 = sym_opt(lib, "cuStreamWriteValue32_v2\0");
+        if w32_v2 != 0 {
+            api.cu_stream_write_value32 = w32_v2;
+        } else {
+            sym_req(lib, "cuStreamWriteValue32\0", &mut api.cu_stream_write_value32)?;
+        }
         let w64_v2 = sym_opt(lib, "cuStreamWriteValue64_v2\0");
         if w64_v2 != 0 {
             api.cu_stream_write_value64 = w64_v2;
@@ -873,6 +960,16 @@ impl DriverApi {
 
     pub fn stream_synchronize(&self, stream: usize) -> i32 {
         return (unsafe("stream is valid CUstream") ccall1(self.cu_stream_synchronize, stream)) as% i32;
+    }
+
+    pub fn stream_write_value32(&self, stream: usize, dev_addr: u64, val: u32, flags: u32) -> i32 {
+        return (unsafe("stream and dev_addr are valid 4-byte aligned GPU address") ccall4(
+            self.cu_stream_write_value32,
+            stream,
+            dev_addr as usize,
+            val as usize,
+            flags as usize,
+        )) as% i32;
     }
 
     pub fn stream_write_value64(&self, stream: usize, dev_addr: u64, val: u64, flags: u32) -> i32 {

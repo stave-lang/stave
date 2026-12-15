@@ -377,4 +377,33 @@ test fn report_and_timings_formatting() {
     let lmsg = report.format_leak_report(&img, &lr);
     debug.assert(str_contains(lmsg.as_str(), "alloc-check: 0 errors, 1 leaks (128 B)\n"), "leak summary line");
     debug.assert(str_contains(lmsg.as_str(), "alloc-check: leak 128 B allocated at src/demo.stv:14:9 in demo.main\n"), "leak entry line");
+
+    let mut assert_err = chmem.ErrorRecord.zero();
+    assert_err.status = 1;
+    assert_err.site_id = 0;
+    assert_err.kind = report.KIND_ASSERT;
+    assert_err.thread_id = 7;
+    assert_err.block = [1, 2, 3];
+    assert_err.thread = [4, 5, 6];
+    let mb = smem.str_bytes("bad index");
+    assert_err.msg_len = mb.len() as% u32;
+    for i in 0..mb.len() { assert_err.msg[i] = mb[i]; }
+    let assert_str = report.format_gpu_panic(&img, &assert_err);
+    debug.assert(str_contains(assert_str.as_str(), "panic: Assert at src/demo.stv:14:9 in demo.main (thread block (1,2,3) thread (4,5,6))\n  bad index\n"), "assert msg from ErrorRecord.msg");
+
+    let mut ctl = chmem.ControlBlock.zero();
+    ctl.heap_mapped = 512 * 1024 * 1024;
+    ctl.main_t0 = 12345;
+    ctl.clock_offset = 67890;
+    ctl.timing.regions = 11;
+    ctl.timing.virtual_grids = 22;
+    ctl.timing.idle_enter = 3;
+    ctl.timing.idle_leave = 2;
+    ctl.timing.heap_grow_steps = 4;
+    ctl.timing.frame_stack_hw = 16384;
+    let mut rt = timings.RunTimings.zero();
+    rt.apply_ctl(&ctl, 1, 1);
+    debug.assert(rt.regions == 11 && rt.vgrids == 22, "apply_ctl regions and virtual_grids");
+    debug.assert(rt.idle_enter == 3 && rt.idle_leave == 2, "apply_ctl idle counters");
+    debug.assert(rt.grow_steps == 4 && rt.frame_high_water == 16384, "apply_ctl heap_grow_steps and frame_stack_hw");
 }

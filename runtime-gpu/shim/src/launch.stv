@@ -25,6 +25,7 @@ pub fn launch_and_run(
     let mut kernel_params: [usize; 1] = [&mut arg0 as *mut u64 as usize];
 
     t.launch_t0_ns = time.now_ns();
+    driver.install_term_handlers();
     let r_launch = api.launch_cooperative_kernel(
         loaded.entry_func,
         loaded.grid_blocks,
@@ -98,7 +99,7 @@ fn needs_immediate_exit(
     }
     return match reason {
         poller.StopReason.StreamEnded => false,
-        poller.StopReason.Fault(_) => false,
+        poller.StopReason.Fault(_) => !waiter.done.load(),
         poller.StopReason.Exit(_) => !waiter.done.load(),
         poller.StopReason.Panic(_) => !waiter.done.load(),
         poller.StopReason.ControlStopped(_) => !waiter.done.load(),

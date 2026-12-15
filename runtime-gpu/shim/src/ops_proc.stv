@@ -273,13 +273,14 @@ fn handle_mem_info(
 
 fn handle_panic_sink(
     slot_addr: usize,
+    req_flags: u16,
     mask: u32,
     stage: usize,
     sink_lock: &sync.Mutex<report.PanicSink, 2>,
 ) {
     let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
     let inline_ptr = slot_addr + 2064;
-    let inline_limit = chmem.inline_stride(mask);
+    let is_inline = (req_flags & chmem.REQ_FLAG_INLINE) != 0;
     let mut inline_cursor: usize = 0;
     let mut pbuf = [0u8; report.MAX_PANIC_SINK_PREFIX];
 
@@ -299,7 +300,7 @@ fn handle_panic_sink(
             unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
             continue;
         }
-        if plen > report.MAX_PANIC_SINK_PREFIX || plen > inline_limit || inline_cursor > chmem.INLINE_CAP || plen > chmem.INLINE_CAP - inline_cursor {
+        if (plen > 0 && !is_inline) || plen > report.MAX_PANIC_SINK_PREFIX || inline_cursor > chmem.INLINE_CAP || plen > chmem.INLINE_CAP - inline_cursor {
             unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
             continue;
         }
@@ -326,6 +327,7 @@ pub fn dispatch_proc(
     htod_pair: &mut chmem.StagingPair,
     slot_addr: usize,
     opcode: u16,
+    req_flags: u16,
     mask: u32,
     stage: usize,
     tables_lock: &sync.Mutex<ProcTables, 3>,
@@ -352,7 +354,7 @@ pub fn dispatch_proc(
         return true;
     }
     if opcode == chmem.OP_PANIC_SINK {
-        handle_panic_sink(slot_addr, mask, stage, sink_lock);
+        handle_panic_sink(slot_addr, req_flags, mask, stage, sink_lock);
         return true;
     }
     return false;

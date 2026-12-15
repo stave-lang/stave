@@ -159,14 +159,15 @@ pub fn panic_kind_name(img: &image.GpuProgramImage, err: &chmem.ErrorRecord) -> 
     return string.String.from_str("Unknown");
 }
 
-fn extract_extra_msg(extra: &[u8; 56]) -> string.String {
+fn extract_record_msg(err: &chmem.ErrorRecord) -> string.String {
+    let max_n = if (err.msg_len as usize) < chmem.ERR_MSG_CAP then (err.msg_len as usize) else chmem.ERR_MSG_CAP;
     let mut n: usize = 0;
-    while n < 56 && extra[n] != 0 {
+    while n < max_n && err.msg[n] != 0 {
         n = n + 1;
     }
     if n == 0 { return string.String.new(); }
     let mut v = vec.Vec::<u8>.with_capacity(n);
-    v.extend_from_slice(&extra[0..n]);
+    v.extend_from_slice(&err.msg[0..n]);
     return match string.String.from_utf8(v) {
         Result.Ok(s) => s,
         Result.Err(_) => string.String.new(),
@@ -227,10 +228,10 @@ fn format_gpu_panic_header(
             v.extend_from_slice(full_msg);
             match string.String.from_utf8(v) {
                 Result.Ok(s) => { msg = s; }
-                Result.Err(_) => { msg = extract_extra_msg(&err.extra); }
+                Result.Err(_) => { msg = extract_record_msg(err); }
             }
         } else {
-            msg = extract_extra_msg(&err.extra);
+            msg = extract_record_msg(err);
         }
         if !msg.is_empty() {
             let line = f"  {msg}\n";

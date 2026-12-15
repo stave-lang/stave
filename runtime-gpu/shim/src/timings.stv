@@ -20,12 +20,12 @@ pub struct RunTimings {
     pub kernel_shared_bytes: u32,
     pub heap_mapped: u64,
     pub heap_max: u64,
-    pub grow_steps: u32,
+    pub grow_steps: u64,
     pub frame_high_water: u64,
     pub regions: u64,
     pub vgrids: u64,
-    pub idle_enter: u32,
-    pub idle_leave: u32,
+    pub idle_enter: u64,
+    pub idle_leave: u64,
     pub main_t0_dev_ns: u64,
     pub clock_offset_ns: i64,
     pub stop_req_host_ns: u64,
@@ -71,20 +71,22 @@ impl RunTimings {
         self.heap_mapped = ctl.heap_mapped;
         self.main_t0_dev_ns = ctl.main_t0;
         self.clock_offset_ns = ctl.clock_offset;
-        self.stop_t_dev_ns = ctl.timing.stop_t;
-        self.frame_high_water = ctl.timing.frame_high_water;
+        self.stop_t_dev_ns = 0;
+        self.frame_high_water = ctl.timing.frame_stack_hw;
         self.grow_steps = ctl.timing.heap_grow_steps;
         self.regions = ctl.timing.regions;
-        self.vgrids = ctl.timing.vgrids;
-        if ctl.timing.idle_enter > host_idle_enter {
+        self.vgrids = ctl.timing.virtual_grids;
+        let h_ie = host_idle_enter as u64;
+        let h_il = host_idle_leave as u64;
+        if ctl.timing.idle_enter > h_ie {
             self.idle_enter = ctl.timing.idle_enter;
         } else {
-            self.idle_enter = host_idle_enter;
+            self.idle_enter = h_ie;
         }
-        if ctl.timing.idle_leave > host_idle_leave {
+        if ctl.timing.idle_leave > h_il {
             self.idle_leave = ctl.timing.idle_leave;
         } else {
-            self.idle_leave = host_idle_leave;
+            self.idle_leave = h_il;
         }
     }
 }

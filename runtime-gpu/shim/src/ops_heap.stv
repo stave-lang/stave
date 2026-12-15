@@ -59,13 +59,13 @@ fn grow_heap_locked(
     h: &mut heap.DeviceHeap,
     req_bytes: u64,
     release_enabled: bool,
-) -> Result<u64, i64> {
+) -> Result<(u64, u64), i64> {
     if h.base == 0 {
         return Result.Err(chmem.ENOMEM_I64);
     }
     let step = plan_heap_grow(h.mapped_size, h.reserved_size, h.gran, req_bytes)?;
     if step == 0 {
-        return Result.Ok(h.mapped_size);
+        return Result.Ok((h.mapped_size, h.base + h.mapped_size));
     }
     let eff_gran = if h.gran > VMM_CHUNK_BYTES then h.gran else VMM_CHUNK_BYTES;
     let start_chunks = h.chunks.len();
@@ -102,7 +102,7 @@ fn grow_heap_locked(
     }
 
     h.mapped_size = start_off + step;
-    return Result.Ok(h.mapped_size);
+    return Result.Ok((h.mapped_size, h.base + h.mapped_size));
 }
 
 fn ensure_helper_ctx(api: &driver.DriverApi, h: &mut heap.DeviceHeap) -> bool {
@@ -209,9 +209,9 @@ pub fn dispatch_heap(
             let res = grow_heap_locked(api, g.get_mut(), req_bytes, release_enabled);
             smem.drop(g);
             match res {
-                Result.Ok(new_mapped) => {
+                Result.Ok((new_mapped, new_end)) => {
                     let _ = chmem.update_ctl_heap_mapped(api, ch, htod_stg, new_mapped);
-                    unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, new_mapped, 0); }
+                    unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, new_end, 0); }
                 }
                 Result.Err(eno) => {
                     unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, eno as% u64); }

@@ -151,6 +151,16 @@ test fn gpu_program_image_rejects_bad_and_truncated_bytes() {
     bad_kind.as_mut_slice()[48] = 7;
     debug.assert(gpu_program_image.GpuProgramImage.decode(bad_kind.as_slice()).is_err(), "rejects unknown heap_max kind");
 
+    let mut pct_img = gpu_program_image.GpuProgramImage.new(gpu_program_image.RuntimeConfig.default());
+    pct_img.config.heap_max = gpu_program_image.HeapMax.PercentFree(1);
+    debug.assert(gpu_program_image.GpuProgramImage.decode(pct_img.encode().unwrap().as_slice()).is_ok(), "accepts 1 percent free");
+    pct_img.config.heap_max = gpu_program_image.HeapMax.PercentFree(100);
+    debug.assert(gpu_program_image.GpuProgramImage.decode(pct_img.encode().unwrap().as_slice()).is_ok(), "accepts 100 percent free");
+    pct_img.config.heap_max = gpu_program_image.HeapMax.PercentFree(0);
+    debug.assert(gpu_program_image.GpuProgramImage.decode(pct_img.encode().unwrap().as_slice()).is_err(), "rejects 0 percent free");
+    pct_img.config.heap_max = gpu_program_image.HeapMax.PercentFree(101);
+    debug.assert(gpu_program_image.GpuProgramImage.decode(pct_img.encode().unwrap().as_slice()).is_err(), "rejects 101 percent free");
+
     let trunc = &good.as_slice()[0..good.len() - 4];
     debug.assert(gpu_program_image.GpuProgramImage.decode(trunc).is_err(), "rejects truncated payload");
 
@@ -209,7 +219,12 @@ test fn shim_locate_checks_env_without_fallback_and_install_prefix() {
         "0.1.0",
         exists_only_install,
     );
-    debug.assert(empty_env.is_ok() && str_eq(empty_env.unwrap().as_str(), "/opt/stave/lib/stave/gpu-shim-0.1.0"), "empty env uses install layout");
+    match empty_env {
+        Result.Ok(_) => { debug.assert(false, "empty STAVE_SHIM_DIR must error"); }
+        Result.Err(msg) => {
+            debug.assert(str_contains(msg.as_str(), "STAVE_SHIM_DIR"), "error mentions empty STAVE_SHIM_DIR");
+        }
+    }
 
     let miss_inst = shim_locate.locate_with(
         Option.None,
@@ -264,4 +279,18 @@ test fn shim_embed_static_and_dynamic_elf_deterministic_and_non_alloc() {
     verify_embed_on_elf(stat.as_slice(), sec.as_slice());
     let dyn_elf = build_dynamic_test_elf();
     verify_embed_on_elf(dyn_elf.as_slice(), sec.as_slice());
+
+    // Force `.shstrtab` relocation from an unaligned prefix with sh_addralign = 16.
+    let mut unaligned = vec.Vec::<u8>.new();
+    unaligned.extend_from_slice(stat.as_slice());
+    let shoff = gpu_program_image.rd64(unaligned.as_slice(), 40) as usize;
+    let shstrndx = shim_embed.rd16(unaligned.as_slice(), 62) as usize;
+    let strhdr = shoff + shstrndx * 64;
+    reloc.wr64(unaligned.as_mut_slice(), strhdr + 48, 16);
+    unaligned.push(0);
+    unaligned.push(0);
+    unaligned.push(0);
+    let reloc_out = shim_embed.embed_bytes(unaligned.as_slice(), sec.as_slice()).unwrap();
+    let (s_lo, s_hi) = shim_embed.find_section_range(reloc_out.as_slice(), ".shstrtab").unwrap();
+    debug.assert((s_lo & 15) == 0 && s_hi > s_lo, "relocated .shstrtab honors sh_addralign");
 }

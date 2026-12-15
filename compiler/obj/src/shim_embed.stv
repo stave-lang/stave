@@ -52,6 +52,7 @@ struct ElfShMeta {
     shstrndx: u16,
     shstr_off: usize,
     shstr_size: usize,
+    shstr_align: usize,
 }
 
 fn parse_elf64_shdrs(b: &[u8]) -> Result<ElfShMeta, string.String> {
@@ -87,15 +88,21 @@ fn parse_elf64_shdrs(b: &[u8]) -> Result<ElfShMeta, string.String> {
     }
     let ss_off_u64 = gpu_program_image.rd64(b, strhdr + 24);
     let ss_size_u64 = gpu_program_image.rd64(b, strhdr + 32);
+    let ss_align_u64 = gpu_program_image.rd64(b, strhdr + 48);
     if ss_off_u64 > len_u64 || ss_size_u64 > len_u64 - ss_off_u64 {
         return Result.Err(string.String.from_str("shim ELF .shstrtab extends past EOF"));
     }
+    if ss_align_u64 > 65536 {
+        return Result.Err(string.String.from_str("shim ELF .shstrtab has invalid alignment"));
+    }
+    let shstr_align = if ss_align_u64 > 1 then (ss_align_u64 as usize) else 1usize;
     return Result.Ok(ElfShMeta.{
         shoff: shoff,
         shnum: shnum,
         shstrndx: shstrndx,
         shstr_off: ss_off_u64 as usize,
         shstr_size: ss_size_u64 as usize,
+        shstr_align: shstr_align,
     });
 }
 
@@ -150,7 +157,7 @@ pub fn embed_bytes(shim_bytes: &[u8], section_bytes: &[u8]) -> Result<vec.Vec<u8
     }
 
     let prefix_end = if strtab_before_sh then (m.shstr_off + m.shstr_size) else if shdrs_at_eof then m.shoff else shim_bytes.len();
-    let extra_cap = sec_name.len() + 1 + section_bytes.len() + ((m.shnum as usize) + 1) * SHDR_SIZE + 32;
+    let extra_cap = m.shstr_align + sec_name.len() + 1 + section_bytes.len() + ((m.shnum as usize) + 1) * SHDR_SIZE + 32;
     let mut out = vec.Vec::<u8>.with_capacity(prefix_end + extra_cap);
     out.extend_from_slice(&shim_bytes[0..prefix_end]);
 
@@ -166,6 +173,12 @@ pub fn embed_bytes(shim_bytes: &[u8], section_bytes: &[u8]) -> Result<vec.Vec<u8
         out.extend_from_slice(sec_name);
         out.push(0);
     } else {
+        if m.shstr_align > 1 {
+            let aligned = align_up_usize(out.len(), m.shstr_align);
+            while out.len() < aligned {
+                out.push(0);
+            }
+        }
         final_shstr_off = out.len() as u64;
         out.extend_from_slice(strtab);
         if m.shstr_size == 0 || strtab[m.shstr_size - 1] != 0 {

@@ -83,15 +83,22 @@ pub fn is_blocking_fs_op(opcode: u16, slot_addr: usize, mask: u32) -> bool {
         return false;
     }
     if opcode == chmem.OP_WRITE {
-        let inline_limit = chmem.inline_stride(mask);
+        let req_flags = unsafe("req_seq synchronized slot header writes") *((slot_addr + 10) as *const u16);
+        let is_inline = (req_flags & chmem.REQ_FLAG_INLINE) != 0;
+        let mut total_inline: usize = 0;
         for lane in 0..32usize {
             if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
             let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
             let fd = a[0] as% i32;
             let len = a[2] as usize;
-            if len > inline_limit || (fd != 1 && fd != 2) {
+            if len == 0 { continue; }
+            if !is_inline || (fd != 1 && fd != 2) {
                 return true;
             }
+            if len > chmem.INLINE_CAP - total_inline {
+                return true;
+            }
+            total_inline = total_inline + len;
         }
         return false;
     }
@@ -151,13 +158,14 @@ fn handle_write_like(
     api: &driver.DriverApi,
     stg: &mut chmem.StagingBuffer,
     slot_addr: usize,
+    req_flags: u16,
     mask: u32,
     stage: usize,
     is_pwrite: bool,
 ) {
     let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
     let inline_ptr = slot_addr + 2064;
-    let inline_limit = chmem.inline_stride(mask);
+    let is_inline = (req_flags & chmem.REQ_FLAG_INLINE) != 0;
     let mut inline_cursor: usize = 0;
 
     for lane in 0..32usize {
@@ -171,11 +179,7 @@ fn handle_write_like(
             unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
             continue;
         }
-        if dev_ptr == 0 {
-            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EFAULT_I64); }
-            continue;
-        }
-        if len <= inline_limit {
+        if is_inline {
             if inline_cursor > chmem.INLINE_CAP || len > chmem.INLINE_CAP - inline_cursor {
                 unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
                 continue;
@@ -191,6 +195,10 @@ fn handle_write_like(
                 }
             }
         } else {
+            if dev_ptr == 0 {
+                unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EFAULT_I64); }
+                continue;
+            }
             match write_staged(api, stg, fd, dev_ptr, len, is_pwrite, off) {
                 Result.Ok(()) => {
                     unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, len as u64, 0); }
@@ -275,48 +283,41 @@ fn handle_read_like(
     }
 }
 
-fn fetch_path_buf(
-    api: &driver.DriverApi,
-    dtoh_stg: &mut chmem.StagingBuffer,
+unsafe("inline_ptr points to 2032 readable bytes of ReqSlot.inline_out")
+fn read_next_inline_cstr(
     inline_ptr: usize,
-    inline_cursor: &mut usize,
-    inline_limit: usize,
-    plen: usize,
-    fallback_dev_ptr: u64,
+    cursor: &mut usize,
     out_buf: &mut vec.Vec<u8>,
 ) -> Result<(), i64> {
-    if plen == 0 {
+    if *cursor >= chmem.INLINE_CAP {
         return Result.Err(chmem.EINVAL_I64);
     }
-    if plen <= inline_limit {
-        unsafe("inline_ptr points to ReqSlot.inline_out") {
-            chmem.read_inline_cstr(inline_ptr, *inline_cursor, plen, out_buf)?;
+    out_buf.clear();
+    let mut i = *cursor;
+    while i < chmem.INLINE_CAP {
+        let b = unsafe("i < INLINE_CAP within ReqSlot.inline_out") *((inline_ptr + i) as *const u8);
+        out_buf.push(b);
+        i = i + 1;
+        if b == 0 {
+            *cursor = i;
+            return Result.Ok(());
         }
-        *inline_cursor = *inline_cursor + plen;
-        return Result.Ok(());
-    }
-    if fallback_dev_ptr != 0 && plen <= 4096 {
-        let mut v = chmem.copy_dev_to_vec(api, dtoh_stg, fallback_dev_ptr, plen)?;
-        if v.len() == 0 || v.as_slice()[v.len() - 1] != 0 {
-            v.push(0);
-        }
-        *out_buf = v;
-        return Result.Ok(());
     }
     return Result.Err(chmem.ENAMETOOLONG_I64);
 }
 
 fn handle_open(
-    api: &driver.DriverApi,
-    dtoh_stg: &mut chmem.StagingBuffer,
     slot_addr: usize,
     req_flags: u16,
     mask: u32,
     stage: usize,
 ) {
+    if (req_flags & chmem.REQ_FLAG_INLINE) == 0 {
+        unsafe("stage is writable") { chmem.set_err_all_lanes(stage, mask, chmem.EINVAL_I64); }
+        return;
+    }
     let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
     let inline_ptr = slot_addr + 2064;
-    let inline_limit = chmem.inline_stride(mask);
     let mut inline_cursor: usize = 0;
     let mut path_buf = vec.Vec::<u8>.new();
 
@@ -325,9 +326,8 @@ fn handle_open(
         let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
         let oflags = a[0] as% u32;
         let mode = a[1] as% u32;
-        let plen = a[2] as usize;
-        let dirfd = if (req_flags & chmem.REQ_FLAG_OPEN_DIRFD) != 0 then (a[3] as% i32) else AT_FDCWD;
-        match fetch_path_buf(api, dtoh_stg, inline_ptr, &mut inline_cursor, inline_limit, plen, a[4], &mut path_buf) {
+        let dirfd = a[2] as% i32;
+        match unsafe("inline_ptr points to ReqSlot.inline_out") read_next_inline_cstr(inline_ptr, &mut inline_cursor, &mut path_buf) {
             Result.Ok(()) => {
                 let r = unsafe("path_buf holds a NUL-terminated path") driver.sys_openat(
                     dirfd,
@@ -464,16 +464,18 @@ fn handle_getdents(
 }
 
 fn handle_path_op(
-    api: &driver.DriverApi,
-    dtoh_stg: &mut chmem.StagingBuffer,
     slot_addr: usize,
+    req_flags: u16,
     mask: u32,
     stage: usize,
     is_mkdir: bool,
 ) {
+    if (req_flags & chmem.REQ_FLAG_INLINE) == 0 {
+        unsafe("stage is writable") { chmem.set_err_all_lanes(stage, mask, chmem.EINVAL_I64); }
+        return;
+    }
     let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
     let inline_ptr = slot_addr + 2064;
-    let inline_limit = chmem.inline_stride(mask);
     let mut inline_cursor: usize = 0;
     let mut path_buf = vec.Vec::<u8>.new();
 
@@ -481,11 +483,11 @@ fn handle_path_op(
         if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
         let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
         let arg0 = a[0] as% u32;
-        let plen = a[1] as usize;
-        match fetch_path_buf(api, dtoh_stg, inline_ptr, &mut inline_cursor, inline_limit, plen, a[2], &mut path_buf) {
+        let dirfd = a[1] as% i32;
+        match unsafe("inline_ptr points to ReqSlot.inline_out") read_next_inline_cstr(inline_ptr, &mut inline_cursor, &mut path_buf) {
             Result.Ok(()) => {
                 let p = smem.slice_ptr(path_buf.as_slice()) as usize;
-                let r = if is_mkdir then unsafe("p is NUL-terminated") driver.sys_mkdirat(AT_FDCWD, p, arg0) else unsafe("p is NUL-terminated") driver.sys_unlinkat(AT_FDCWD, p, arg0);
+                let r = if is_mkdir then unsafe("p is NUL-terminated") driver.sys_mkdirat(dirfd, p, arg0) else unsafe("p is NUL-terminated") driver.sys_unlinkat(dirfd, p, arg0);
                 reply_unit_res(stage, lane, r);
             }
             Result.Err(eno) => {
@@ -495,10 +497,13 @@ fn handle_path_op(
     }
 }
 
-fn handle_rename(slot_addr: usize, mask: u32, stage: usize) {
+fn handle_rename(slot_addr: usize, req_flags: u16, mask: u32, stage: usize) {
+    if (req_flags & chmem.REQ_FLAG_INLINE) == 0 {
+        unsafe("stage is writable") { chmem.set_err_all_lanes(stage, mask, chmem.EINVAL_I64); }
+        return;
+    }
     let args_ptr = (slot_addr + 16) as *const [[u64; 8]; 32];
     let inline_ptr = slot_addr + 2064;
-    let inline_limit = chmem.inline_stride(mask);
     let mut inline_cursor: usize = 0;
     let mut src_buf = vec.Vec::<u8>.new();
     let mut dst_buf = vec.Vec::<u8>.new();
@@ -508,7 +513,10 @@ fn handle_rename(slot_addr: usize, mask: u32, stage: usize) {
         let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
         let slen = a[0] as usize;
         let dlen = a[1] as usize;
-        if slen == 0 || dlen == 0 || slen > inline_limit || dlen > inline_limit - slen {
+        let rflags = a[2] as% u32;
+        let olddir = a[3] as% i32;
+        let newdir = a[4] as% i32;
+        if slen == 0 || dlen == 0 || inline_cursor > chmem.INLINE_CAP || slen > chmem.INLINE_CAP - inline_cursor || dlen > chmem.INLINE_CAP - inline_cursor - slen {
             unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.ENAMETOOLONG_I64); }
             continue;
         }
@@ -525,11 +533,11 @@ fn handle_rename(slot_addr: usize, mask: u32, stage: usize) {
         }
         inline_cursor = inline_cursor + dlen;
         let r = unsafe("src_buf and dst_buf are NUL-terminated") driver.sys_renameat2(
-            AT_FDCWD,
+            olddir,
             smem.slice_ptr(src_buf.as_slice()) as usize,
-            AT_FDCWD,
+            newdir,
             smem.slice_ptr(dst_buf.as_slice()) as usize,
-            0,
+            rflags,
         );
         reply_unit_res(stage, lane, r);
     }
@@ -573,7 +581,11 @@ fn handle_lock(slot_addr: usize, mask: u32, stage: usize) {
             reply_unit_res(stage, lane, r);
             continue;
         }
-        if cmd == F_GETLK || cmd == F_SETLK || cmd == F_SETLKW {
+        if cmd == F_GETLK {
+            unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.ENOSYS_I64); }
+            continue;
+        }
+        if cmd == F_SETLK || cmd == F_SETLKW {
             let mut fl: [u64; 4] = [0u64; 4];
             let fl_ptr = &mut fl[0] as *mut u64 as usize;
             unsafe("fl_ptr points to 32-byte struct flock") {
@@ -602,11 +614,11 @@ pub fn dispatch_fs_worker(
     sink_lock: &sync.Mutex<report.PanicSink, 2>,
 ) -> bool {
     if opcode == chmem.OP_WRITE {
-        handle_write_like(api, dtoh_stg, slot_addr, mask, stage, false);
+        handle_write_like(api, dtoh_stg, slot_addr, req_flags, mask, stage, false);
         return true;
     }
     if opcode == chmem.OP_PWRITE {
-        handle_write_like(api, dtoh_stg, slot_addr, mask, stage, true);
+        handle_write_like(api, dtoh_stg, slot_addr, req_flags, mask, stage, true);
         return true;
     }
     if opcode == chmem.OP_READ {
@@ -618,7 +630,7 @@ pub fn dispatch_fs_worker(
         return true;
     }
     if opcode == chmem.OP_OPEN {
-        handle_open(api, dtoh_stg, slot_addr, req_flags, mask, stage);
+        handle_open(slot_addr, req_flags, mask, stage);
         return true;
     }
     if opcode == chmem.OP_CLOSE {
@@ -646,15 +658,15 @@ pub fn dispatch_fs_worker(
         return true;
     }
     if opcode == chmem.OP_UNLINK {
-        handle_path_op(api, dtoh_stg, slot_addr, mask, stage, false);
+        handle_path_op(slot_addr, req_flags, mask, stage, false);
         return true;
     }
     if opcode == chmem.OP_MKDIR {
-        handle_path_op(api, dtoh_stg, slot_addr, mask, stage, true);
+        handle_path_op(slot_addr, req_flags, mask, stage, true);
         return true;
     }
     if opcode == chmem.OP_RENAME {
-        handle_rename(slot_addr, mask, stage);
+        handle_rename(slot_addr, req_flags, mask, stage);
         return true;
     }
     if opcode == chmem.OP_FSYNC {

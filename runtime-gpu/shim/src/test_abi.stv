@@ -41,25 +41,27 @@ test fn abi_control_block_field_offsets() {
 
     let tb = &ctl.timing;
     let tb_base = tb as *const chmem.TimingBlock as usize;
-    debug.assert((&tb.stop_t as *const u64 as usize) - tb_base == 0, "timing.stop_t @0");
-    debug.assert((&tb.frame_high_water as *const u64 as usize) - tb_base == 8, "timing.frame_high_water @8");
-    debug.assert((&tb.heap_grow_steps as *const u32 as usize) - tb_base == 16, "timing.heap_grow_steps @16");
-    debug.assert((&tb.idle_enter as *const u32 as usize) - tb_base == 20, "timing.idle_enter @20");
-    debug.assert((&tb.idle_leave as *const u32 as usize) - tb_base == 24, "timing.idle_leave @24");
-    debug.assert((&tb.pad as *const u32 as usize) - tb_base == 28, "timing.pad @28");
-    debug.assert((&tb.regions as *const u64 as usize) - tb_base == 32, "timing.regions @32");
-    debug.assert((&tb.vgrids as *const u64 as usize) - tb_base == 40, "timing.vgrids @40");
+    debug.assert((&tb.regions as *const u64 as usize) - tb_base == 0, "timing.regions @0");
+    debug.assert((&tb.virtual_grids as *const u64 as usize) - tb_base == 8, "timing.virtual_grids @8");
+    debug.assert((&tb.idle_enter as *const u64 as usize) - tb_base == 16, "timing.idle_enter @16");
+    debug.assert((&tb.idle_leave as *const u64 as usize) - tb_base == 24, "timing.idle_leave @24");
+    debug.assert((&tb.heap_grow_steps as *const u64 as usize) - tb_base == 32, "timing.heap_grow_steps @32");
+    debug.assert((&tb.frame_stack_hw as *const u64 as usize) - tb_base == 40, "timing.frame_stack_hw @40");
+    debug.assert((&tb.reserved as *const [u64; 10] as usize) - tb_base == 48, "timing.reserved @48");
 
     let er = &ctl.error;
     let er_base = er as *const chmem.ErrorRecord as usize;
     debug.assert((&er.status as *const u32 as usize) - er_base == 0, "error.status @0");
     debug.assert((&er.site_id as *const u32 as usize) - er_base == 4, "error.site_id @4");
     debug.assert((&er.kind as *const u32 as usize) - er_base == 8, "error.kind @8");
-    debug.assert((&er.msg_len as *const u32 as usize) - er_base == 12, "error.msg_len @12");
-    debug.assert((&er.block as *const [u32; 3] as usize) - er_base == 16, "error.block @16");
-    debug.assert((&er.thread as *const [u32; 3] as usize) - er_base == 28, "error.thread @28");
-    debug.assert((&er.operands as *const [u64; 4] as usize) - er_base == 40, "error.operands @40");
-    debug.assert((&er.extra as *const [u8; 56] as usize) - er_base == 72, "error.extra @72");
+    debug.assert((&er.pad0 as *const u32 as usize) - er_base == 12, "error.pad0 @12");
+    debug.assert((&er.thread_id as *const u64 as usize) - er_base == 16, "error.thread_id @16");
+    debug.assert((&er.block as *const [u32; 3] as usize) - er_base == 24, "error.block @24");
+    debug.assert((&er.thread as *const [u32; 3] as usize) - er_base == 36, "error.thread @36");
+    debug.assert((&er.operands as *const [u64; 4] as usize) - er_base == 48, "error.operands @48");
+    debug.assert((&er.msg_len as *const u32 as usize) - er_base == 80, "error.msg_len @80");
+    debug.assert((&er.pad1 as *const u32 as usize) - er_base == 84, "error.pad1 @84");
+    debug.assert((&er.msg as *const [u8; chmem.ERR_MSG_CAP] as usize) - er_base == 88, "error.msg @88");
 }
 
 test fn abi_slot_and_stat_field_offsets() {
@@ -144,4 +146,7 @@ test fn abi_channel_opcodes_match_contract() {
     debug.assert(chmem.OP_EXIT == 40 && chmem.OP_PANIC_REPORT == 41 && chmem.OP_PANIC_SINK == 42, "ops 40..42");
     debug.assert(chmem.OP_LISTEN_UNIX == 50 && chmem.OP_ACCEPT == 51 && chmem.OP_RECV == 52 && chmem.OP_SEND == 53, "ops 50..53");
     debug.assert(chmem.OP_PEER_UID == 54 && chmem.OP_POLL == 55 && chmem.OP_PTX_COMPILE == 60, "ops 54,55,60");
+    debug.assert(chmem.REQ_FLAG_INLINE == 1, "REQ_FLAG_INLINE bit 0");
+    debug.assert(chmem.REQ_FLAG_PANIC_TRACE == 2 && chmem.REQ_FLAG_PANIC_MSG == 4, "panic flags off bit 0");
+    debug.assert(chmem.ERR_MSG_CAP == 40, "ERR_MSG_CAP is 40");
 }

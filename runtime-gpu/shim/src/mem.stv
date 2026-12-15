@@ -21,9 +21,10 @@ pub const STAGING_CHUNK_SIZE: usize = 1024 * 1024;
 pub const WORKER_COUNT: usize = 8;
 pub const STAGING_CHUNKS_PER_WORKER: usize = 2;
 
-pub const REQ_FLAG_OPEN_DIRFD: u16 = 1;
-pub const REQ_FLAG_PANIC_TRACE: u16 = 1;
-pub const REQ_FLAG_PANIC_MSG: u16 = 2;
+pub const REQ_FLAG_INLINE: u16 = 1;
+pub const REQ_FLAG_PANIC_TRACE: u16 = 2;
+pub const REQ_FLAG_PANIC_MSG: u16 = 4;
+pub const ERR_MSG_CAP: usize = 40;
 pub const ERR_NRING: usize = 32;
 pub const ERR_TRACE_BYTES: usize = 136;
 
@@ -86,14 +87,12 @@ pub const OP_POLL: u16 = 55;
 pub const OP_PTX_COMPILE: u16 = 60;
 
 pub struct TimingBlock {
-    pub stop_t: u64,
-    pub frame_high_water: u64,
-    pub heap_grow_steps: u32,
-    pub idle_enter: u32,
-    pub idle_leave: u32,
-    pub pad: u32,
     pub regions: u64,
-    pub vgrids: u64,
+    pub virtual_grids: u64,
+    pub idle_enter: u64,
+    pub idle_leave: u64,
+    pub heap_grow_steps: u64,
+    pub frame_stack_hw: u64,
     pub reserved: [u64; 10],
 }
 
@@ -103,11 +102,14 @@ pub struct ErrorRecord {
     pub status: u32,
     pub site_id: u32,
     pub kind: u32,
-    pub msg_len: u32,
+    pub pad0: u32,
+    pub thread_id: u64,
     pub block: [u32; 3],
     pub thread: [u32; 3],
     pub operands: [u64; 4],
-    pub extra: [u8; 56],
+    pub msg_len: u32,
+    pub pad1: u32,
+    pub msg: [u8; ERR_MSG_CAP],
 }
 
 impl core.Copy for ErrorRecord {}
@@ -230,14 +232,12 @@ impl core.Copy for StagingPair {}
 impl TimingBlock {
     pub fn zero() -> TimingBlock {
         return TimingBlock.{
-            stop_t: 0,
-            frame_high_water: 0,
-            heap_grow_steps: 0,
+            regions: 0,
+            virtual_grids: 0,
             idle_enter: 0,
             idle_leave: 0,
-            pad: 0,
-            regions: 0,
-            vgrids: 0,
+            heap_grow_steps: 0,
+            frame_stack_hw: 0,
             reserved: [0u64; 10],
         };
     }
@@ -249,11 +249,14 @@ impl ErrorRecord {
             status: 0,
             site_id: image.NONE_U32,
             kind: 0,
-            msg_len: 0,
+            pad0: 0,
+            thread_id: 0,
             block: [0u32; 3],
             thread: [0u32; 3],
             operands: [0u64; 4],
-            extra: [0u8; 56],
+            msg_len: 0,
+            pad1: 0,
+            msg: [0u8; ERR_MSG_CAP],
         };
     }
 }
@@ -725,21 +728,28 @@ pub fn send_reply_on_stream(
     stream: usize,
     slot: u32,
     seq: u64,
-) {
+) -> Result<(), i32> {
     let stage = reply_stage_addr(ch, slot);
     let dev_slot = reply_slot_dev_addr(ch, slot);
-    let _ = api.memcpy_htod_async(
+    let r1 = api.memcpy_htod_async(
         dev_slot + 16,
         stage + 16,
         REPLY_SLOT_SIZE - 16,
         stream,
     );
-    let _ = api.stream_write_value64(
+    if r1 != driver.CUDA_SUCCESS {
+        return Result.Err(r1);
+    }
+    let r2 = api.stream_write_value64(
         stream,
         dev_slot,
         seq,
         driver.CU_STREAM_WRITE_VALUE_DEFAULT,
     );
+    if r2 != driver.CUDA_SUCCESS {
+        return Result.Err(r2);
+    }
+    return Result.Ok(());
 }
 
 pub fn send_reply(
@@ -747,8 +757,8 @@ pub fn send_reply(
     ch: &ChannelMem,
     slot: u32,
     seq: u64,
-) {
-    send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
+) -> Result<(), i32> {
+    return send_reply_on_stream(api, ch, ch.reply_stream, slot, seq);
 }
 
 fn stage_chunk_and_send_htod(
@@ -866,6 +876,9 @@ pub fn update_ctl_heap_mapped(
     new_mapped: u64,
 ) -> Result<(), i64> {
     if stg.wait_ready(api).is_err() {
+        return Result.Err(EIO_I64);
+    }
+    if stg.host_ptr == 0 || stg.size < 8 {
         return Result.Err(EIO_I64);
     }
     unsafe("stg.host_ptr holds at least 8 writable pinned bytes") {
