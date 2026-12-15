@@ -126,7 +126,7 @@ pub fn asserted(m: &model.Module, ca: &mut Cache, targ: usize) -> u64 {
     return mask;
 }
 
-fn empty_graph() -> FuncGraph {
+pub fn empty_graph() -> FuncGraph {
     return FuncGraph.{
         frm: vec.Vec::<u32>.new(),
         to: vec.Vec::<u32>.new(),
@@ -586,9 +586,9 @@ pub fn prove_at_with(fg: &FuncGraph, g: &cfg.Cfg, blk: u32, at: u32, idx: bfacts
         let flo = search.lower_bound(fg.frm.as_slice(), u);
         let fhi = search.upper_bound(fg.frm.as_slice(), u);
         for fi in flo..fhi {
+            if !holds(g, fg.blk.as_slice()[fi], fg.after.as_slice()[fi], blk, at) { continue; }
             steps = steps + 1;
             if steps > witness.BOUNDS_STEP_LIMIT { return PROOF_NONE; }
-            if !holds(g, fg.blk.as_slice()[fi], fg.after.as_slice()[fi], blk, at) { continue; }
             let (ok_d, d) = arith.i128_checked_add(du, arith.I128.{ hi: fg.whi.as_slice()[fi], lo: fg.wlo.as_slice()[fi] });
             if !ok_d { continue; }
             let feq = fg.eq.as_slice()[fi];

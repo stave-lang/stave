@@ -1415,6 +1415,7 @@ impl Cx {
         if r.kind == abi.RK_FAT {
             if self.is_dead_res(res) { return; }
             let dst = self.val_local.as_slice()[res as usize];
+            if dst == NONE { return; }
             self.local_get(addr32);
             self.memarg(OP_I64_LOAD, 3, disp);
             self.local_set(dst);
@@ -1718,6 +1719,7 @@ fn select_body(cx: &mut Cx, i: usize) {
     }
     if op == tk.IR_T_SLICE_DOT_MAKE {
         let dst = cx.val_local.as_slice()[res as usize];
+        if dst == NONE { return; }
         let pt = cx.oty(ol);
         let ut = cx.oty(ol + 1);
         cx.push_scalar(ol, if pt != NONE then pt else ty);
@@ -1748,6 +1750,7 @@ fn select_body(cx: &mut Cx, i: usize) {
             return;
         }
         let dst = cx.val_local.as_slice()[res as usize];
+        if dst == NONE { return; }
         let et = cx.oty(ol + 1);
         cx.i64_const(tidx as i64);
         if et != NONE {
@@ -1907,6 +1910,7 @@ fn emit_float_math(cx: &mut Cx, op: u16, ty: u32, res: u32, ol: usize) {
         return;
     }
     let dst = cx.val_local.as_slice()[res as usize];
+    if dst == NONE { return; }
     let is_min = op == tk.IR_T_KW_MIN_NUM;
     let sa = if is64 then cx.scratch_f64() else cx.scratch_f32();
     let sb = if is64 then cx.scratch_f64() else cx.scratch_f32();
@@ -2799,6 +2803,7 @@ fn emit_select(cx: &mut Cx, ty: u32, res: u32, ol: usize) {
         let b1 = cx.scratch_i64();
         let cond = cx.scratch_i32();
         let dst = cx.val_local.as_slice()[res as usize];
+        if dst == NONE { return; }
         cx.push_fat(ol + 1);
         cx.local_set(a1);
         cx.local_set(a0);
@@ -4098,6 +4103,7 @@ fn emit_call_common(cx: &mut Cx, indirect: bool, sig_idx: u32, target_or_fv: u32
     if rr.kind == abi.RK_ZERO || rr.kind == abi.RK_MEM { return; }
     if rr.kind == abi.RK_FAT {
         let dst = cx.val_local.as_slice()[res as usize];
+        if dst == NONE { return; }
         cx.local_get(cx.sp32_local);
         cx.memarg(OP_I64_LOAD, 3, sret_off);
         cx.local_set(dst);

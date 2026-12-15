@@ -7,12 +7,15 @@ import isel;
 import leb;
 import module;
 import simd;
+import be.blocks;
+import be.layout;
 import ir.bytes;
 import ir.generated.ir_text_terminals as tk;
 import ir.load;
 import ir.model;
 import ir.read;
 import std.debug;
+import std.io;
 import std.mem;
 import std.vec;
 
@@ -54,7 +57,10 @@ fn emit_ir_target(lines: &[&str], verify_ir: bool, target: u32) -> vec.Vec<u8> {
     let mut out = vec.Vec::<u8>.new();
     match module.emit(&ld.m, &mut out) {
         Result.Ok(()) => {}
-        Result.Err(_) => { debug.assert(false, "wasm module emit succeeds"); }
+        Result.Err(e) => {
+            let _ = io.write_all(2, e.as_slice());
+            debug.assert(false, "wasm module emit succeeds");
+        }
     }
     return out;
 }
@@ -826,4 +832,286 @@ test fn sig_table_hash_lookup_and_rehash_determinism() {
     let mut buf1 = vec.Vec::<u8>.new();
     sigs.encode_payload(&mut buf1);
     debug.assert(buf1.len() > 40, "encoded type section payload non-empty");
+}
+
+fn skip_leb(buf: &[u8], pos: &mut usize) {
+    loop {
+        let b = buf[*pos];
+        *pos = *pos + 1;
+        if (b & 0x80) == 0 { return; }
+    }
+}
+
+fn assert_valid_local_indices(wasm: &[u8]) {
+    let (ids, offs, lens) = parse_sections(wasm);
+    assert_valid_section_order(ids.as_slice());
+    let (has_ty, ty_off, _) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_TYPE);
+    let (has_fn, fn_off, _) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_FUNCTION);
+    let (has_cd, cd_off, cd_len) = find_section(ids.as_slice(), offs.as_slice(), lens.as_slice(), leb.SEC_CODE);
+    debug.assert(has_ty && has_fn && has_cd, "type, func, and code sections present");
+
+    let mut tp = ty_off;
+    let n_tys = read_uleb(wasm, &mut tp) as usize;
+    let mut ty_params = vec.Vec::<u32>.with_capacity(n_tys);
+    for _ in 0..n_tys {
+        let form = wasm[tp];
+        tp = tp + 1;
+        debug.assert(form == 0x60, "func type form 0x60");
+        let np = read_uleb(wasm, &mut tp) as% u32;
+        tp = tp + (np as usize);
+        let nr = read_uleb(wasm, &mut tp) as usize;
+        tp = tp + nr;
+        ty_params.push(np);
+    }
+
+    let mut fp = fn_off;
+    let n_fns = read_uleb(wasm, &mut fp) as usize;
+    let mut fn_tidx = vec.Vec::<usize>.with_capacity(n_fns);
+    for _ in 0..n_fns {
+        fn_tidx.push(read_uleb(wasm, &mut fp) as usize);
+    }
+
+    let mut cp = cd_off;
+    let n_bodies = read_uleb(wasm, &mut cp) as usize;
+    debug.assert(n_bodies == n_fns, "body count matches function count");
+    for fi in 0..n_bodies {
+        let bsz = read_uleb(wasm, &mut cp) as usize;
+        let bend = cp + bsz;
+        let n_decls = read_uleb(wasm, &mut cp) as usize;
+        let mut n_locals = ty_params.as_slice()[fn_tidx.as_slice()[fi]];
+        for _ in 0..n_decls {
+            let cnt = read_uleb(wasm, &mut cp) as% u32;
+            n_locals = n_locals + cnt;
+            cp = cp + 1;
+        }
+        while cp < bend {
+            let op = wasm[cp];
+            cp = cp + 1;
+            if op == isel.OP_BLOCK || op == isel.OP_LOOP || op == isel.OP_IF {
+                let bt = wasm[cp];
+                cp = cp + 1;
+                if (bt & 0x80) != 0 && bt != abi.VT_VOID && bt < 0x70 { skip_leb(wasm, &mut cp); }
+            } else if op == isel.OP_BR || op == isel.OP_BR_IF || op == isel.OP_CALL || op == isel.OP_GLOBAL_GET || op == isel.OP_GLOBAL_SET || op == isel.OP_MEM_SIZE || op == isel.OP_MEM_GROW {
+                skip_leb(wasm, &mut cp);
+            } else if op == isel.OP_LOCAL_GET || op == isel.OP_LOCAL_SET || op == isel.OP_LOCAL_TEE {
+                let idx = read_uleb(wasm, &mut cp);
+                debug.assert(idx < (n_locals as u64), "wasm local index within function bounds");
+            } else if op == isel.OP_BR_TABLE {
+                let n = read_uleb(wasm, &mut cp) as usize;
+                for _ in 0..n + 1 { skip_leb(wasm, &mut cp); }
+            } else if op == isel.OP_CALL_INDIRECT {
+                skip_leb(wasm, &mut cp);
+                skip_leb(wasm, &mut cp);
+            } else if op >= isel.OP_I32_LOAD && op <= isel.OP_I32_STORE16 {
+                skip_leb(wasm, &mut cp);
+                skip_leb(wasm, &mut cp);
+            } else if op == isel.OP_I32_CONST || op == isel.OP_I64_CONST {
+                skip_leb(wasm, &mut cp);
+            } else if op == isel.OP_F32_CONST {
+                cp = cp + 4;
+            } else if op == isel.OP_F64_CONST {
+                cp = cp + 8;
+            } else if op == isel.OP_PREFIX_FC {
+                let sub = read_uleb(wasm, &mut cp);
+                if sub == isel.FC_MEMORY_COPY as u64 { cp = cp + 2; } else if sub == isel.FC_MEMORY_FILL as u64 { cp = cp + 1; }
+            } else if op == isel.OP_PREFIX_FD {
+                let sub = read_uleb(wasm, &mut cp);
+                if sub <= simd.FD_V128_STORE as u64 {
+                    skip_leb(wasm, &mut cp);
+                    skip_leb(wasm, &mut cp);
+                } else if sub == simd.FD_V128_CONST as u64 || sub == simd.FD_I8X16_SHUFFLE as u64 {
+                    cp = cp + 16;
+                } else if sub >= simd.FD_I8X16_EXTRACT_S as u64 && sub <= simd.FD_F64X2_REPLACE as u64 {
+                    cp = cp + 1;
+                }
+            }
+        }
+        debug.assert(cp == bend, "exact decoded body end");
+    }
+    debug.assert(cp == cd_off + cd_len, "exact code section end");
+}
+
+test fn simd128_dead_results_emit_valid_locals_and_drop() {
+    let lines = [
+        "decl d0 enum std.core.Option",
+        "type t0 int u 8",
+        "type t1 int s 16",
+        "type t2 int u 32",
+        "type t3 float 32",
+        "type t4 float 64",
+        "type t5 vec t0 16",
+        "type t6 vec t1 8",
+        "type t7 vec t2 4",
+        "type t8 vec t3 4",
+        "type t9 vec t4 2",
+        "type t10 mask 8 16",
+        "type t11 vec t0 8",
+        "type t12 vec t1 4",
+        "type t13 mask 8 8",
+        "type t14 slice t0",
+        "type t15 ref t14",
+        "type t16 int u size",
+        "type t17 int s 32",
+        "type t18 vec t17 4",
+        "type t19 adt d0 t18",
+        "type t20 adt d0 t7",
+        "type t21 tuple t11 t11",
+        "type t22 int u 16",
+        "type t23 ptr mut t0",
+        "shape t19 enum | | t18",
+        "shape t20 enum | | t7",
+        "fn @0 app.dead_simd16(t15, t10, t5, t6, t7, t8, t18, t3) -> t0 {",
+        "b0(%0: t15, %1: t10, %2: t5, %3: t6, %4: t7, %5: t8, %6: t18, %7: t3):",
+        "  %8 = vec.load_masked t5 %0 0 %1",
+        "  %9 = vec.load t5 %0 0",
+        "  %10 = vec.reduce_add t3 %5",
+        "  %11 = vec.reduce_add_ordered t3 %5 %7",
+        "  %12 = vec.reduce_add_wrap t0 %2",
+        "  %13 = vec.reduce_min t2 %4",
+        "  %14 = vec.reduce_max t1 %3",
+        "  %15 = vec.reduce_and t2 %4",
+        "  %16 = vec.reduce_or t2 %4",
+        "  %17 = vec.widen_lo t6 %2",
+        "  %18 = vec.widen_hi t9 %5",
+        "  %19 = vec.narrow_wrap t5 %3 %3",
+        "  %20 = vec.narrow_sat t5 %3 %3",
+        "  %21 = vec.permute t7 %4 3 2 1 0",
+        "  %22 = vec.lookup t5 %2 %2",
+        "  %23 = vec.lookup t7 %4 %4",
+        "  %24 = mask.to_bits t22 %1",
+        "  %25 = vec.checked_add t19 %6 %6",
+        "  %26 = vec.cast.try t20 %5",
+        "  ret 0",
+        "}",
+        "fn @1 app.dead_simd_mem(t15, t13, t11, t12) -> t0 {",
+        "b0(%0: t15, %1: t13, %2: t11, %3: t12):",
+        "  %4 = vec.load_masked t11 %0 0 %1",
+        "  %5 = vec.load t11 %0 0",
+        "  %6 = vec.reduce_add_wrap t0 %2",
+        "  %7 = vec.widen_lo t12 %2",
+        "  %8 = vec.narrow_sat t11 %3 %3",
+        "  %9 = vec.permute t11 %2 7 6 5 4 3 2 1 0",
+        "  %10 = vec.lookup t11 %2 %2",
+        "  %11 = vec.split t21 %2",
+        "  ret 0",
+        "}",
+        "fn @2 app.dead_entry(t23, t0, t1, t2, t3, t17) -> t0 symbol \"dead_entry\" {",
+        "b0(%0: t23, %1: t0, %2: t1, %3: t2, %4: t3, %5: t17):",
+        "  %6 = slice.make t15 %0 16",
+        "  %7 = mask.all t10",
+        "  %8 = vec.splat t5 %1",
+        "  %9 = vec.splat t6 %2",
+        "  %10 = vec.splat t7 %3",
+        "  %11 = vec.splat t8 %4",
+        "  %12 = vec.splat t18 %5",
+        "  %13 = mask.all t13",
+        "  %14 = vec.splat t11 %1",
+        "  %15 = vec.splat t12 %2",
+        "  %16 = call t0 @0 %6 %7 %8 %9 %10 %11 %12 %4",
+        "  %17 = call t0 @1 %6 %13 %14 %15",
+        "  %18 = add.wrap t0 %16 %17",
+        "  ret %18",
+        "}",
+    ];
+    for target in [7u32, 8u32] {
+        let wasm = emit_ir_target(&lines, false, target);
+        assert_valid_local_indices(wasm.as_slice());
+    }
+}
+
+test fn simd128_vec_scratch_allowlist_covers_all_fallback_ops() {
+    let lines = [
+        "decl d0 enum std.core.Option",
+        "type t0 int u 32",
+        "type t1 vec t0 4",
+        "type t2 int u 16",
+        "type t3 vec t2 8",
+        "type t4 int s 32",
+        "type t5 vec t4 4",
+        "type t6 adt d0 t5",
+        "type t7 float 32",
+        "type t8 vec t7 4",
+        "type t9 int u 8",
+        "type t10 vec t9 16",
+        "shape t6 enum | | t5",
+        "fn @0 app.sc_clz(t1) -> t1 {",
+        "b0(%0: t1):",
+        "  %1 = vec.clz t1 %0",
+        "  ret %1",
+        "}",
+        "fn @1 app.sc_pop16(t3) -> t3 {",
+        "b0(%0: t3):",
+        "  %1 = vec.popcount t3 %0",
+        "  ret %1",
+        "}",
+        "fn @2 app.sc_checked(t5, t5) -> t6 {",
+        "b0(%0: t5, %1: t5):",
+        "  %2 = vec.checked_add t6 %0 %1",
+        "  %3 = vec.checked_sub t6 %0 %1",
+        "  %4 = vec.checked_mul t6 %0 %1",
+        "  ret %4",
+        "}",
+        "fn @3 app.sc_sat32(t5, t5) -> t5 {",
+        "b0(%0: t5, %1: t5):",
+        "  %2 = vec.add.sat t5 %0 %1",
+        "  %3 = vec.sub.sat t5 %2 %1",
+        "  %4 = vec.mul.sat t5 %3 %0",
+        "  ret %4",
+        "}",
+        "fn @4 app.sc_perlane_shift(t1, t1) -> t1 {",
+        "b0(%0: t1, %1: t1):",
+        "  %2 = vec.shl t1 %0 %1",
+        "  %3 = vec.shr t1 %2 %1",
+        "  %4 = vec.shl.wrap t1 %3 %1",
+        "  ret %4",
+        "}",
+        "fn @5 app.sc_cast_round(t1) -> t8 {",
+        "b0(%0: t1):",
+        "  %1 = vec.cast.round t8 %0",
+        "  ret %1",
+        "}",
+        "fn @6 app.native_no_scratch(t1, t3, t10, t0) -> t1 {",
+        "b0(%0: t1, %1: t3, %2: t10, %3: t0):",
+        "  %4 = vec.shl t1 %0 %3",
+        "  %5 = vec.popcount t10 %2",
+        "  %6 = vec.add.sat t3 %1 %1",
+        "  %7 = vec.add.wrap t1 %4 %0",
+        "  ret %7",
+        "}",
+        "fn @7 app.sc_entry(t0, t2, t4, t9) -> t0 symbol \"sc_entry\" {",
+        "b0(%0: t0, %1: t2, %2: t4, %3: t9):",
+        "  %4 = vec.splat t1 %0",
+        "  %5 = vec.splat t3 %1",
+        "  %6 = vec.splat t5 %2",
+        "  %7 = vec.splat t10 %3",
+        "  %8 = call t1 @0 %4",
+        "  %9 = call t3 @1 %5",
+        "  %10 = call t6 @2 %6 %6",
+        "  %11 = call t5 @3 %6 %6",
+        "  %12 = call t1 @4 %8 %4",
+        "  %13 = call t8 @5 %12",
+        "  %14 = call t1 @6 %12 %9 %7 %0",
+        "  %15 = vec.reduce_add_wrap t0 %14",
+        "  ret %15",
+        "}",
+    ];
+    let src = ir_bytes(&lines);
+    let mut ld = read.read(src.as_slice());
+    debug.assert(ld.ok(), "scratch test IR loads");
+    ld.m.target = 8;
+    let l = layout.Layouts.compute(&ld.m);
+    for f in 0usize..7usize {
+        let bd = blocks.body(&ld.m, f);
+        let ord = blocks.order(&ld.m, f);
+        let needs_sc = simd.fn_needs_vec_scratch(&ld.m, &l, f, &bd, ord.as_slice());
+        if f < 6 {
+            debug.assert(needs_sc, "fallback 16B op requires vec_scratch");
+        } else {
+            debug.assert(!needs_sc, "audited native 16B ops omit vec_scratch");
+        }
+    }
+    for target in [7u32, 8u32] {
+        let wasm = emit_ir_target(&lines, false, target);
+        assert_valid_local_indices(wasm.as_slice());
+    }
 }

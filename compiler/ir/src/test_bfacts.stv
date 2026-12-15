@@ -796,3 +796,62 @@ test fn bsummary_safe_post_diverging_const_bool_and_end_to_end() {
     debug.assert(cl_ir.has_sum.as_slice()[0] && cl_ir.pre_n.as_slice()[0] == 2 && cl_ir.post_n.as_slice()[0] == 1, "claims_from_module reads checked IR claims");
     debug.assert(cl_ir.pre_entry.as_slice()[0] == 0 && cl_ir.pre_entry.as_slice()[1] == witness.NO_BLOCK, "pre checked vs pre entry marker");
 }
+
+fn push_test_fg_edge(fg: &mut bfacts.FuncGraph, frm: u32, to: u32, blk: u32) {
+    fg.frm.push(frm);
+    fg.to.push(to);
+    fg.whi.push(0);
+    fg.wlo.push(0);
+    fg.blk.push(blk);
+    fg.after.push(NONE);
+    fg.eq.push(NONE);
+    fg.sk.push(witness.SRC_BRANCH);
+    fg.sa.push(0);
+    fg.sb.push(0);
+    fg.ak.push(0);
+    fg.aok.push(0);
+    fg.aid.push(0);
+    fg.bk.push(0);
+    fg.bok.push(0);
+    fg.bid.push(0);
+    fg.wophi.push(0);
+    fg.woplo.push(0);
+}
+
+test fn non_dominating_zero_edges_do_not_consume_step_budget() {
+    let lines = [
+        "stave.ir 4 \"x86_64-linux-v2\" release checked",
+        "type t0 int u 64",
+        "type t1 bool",
+        "fn @0 a.nd(t0) {",
+        "b0(%0: t0):",
+        "  %1 = lt t1 %0 10",
+        "  cbr %1 b1() b2()",
+        "b1():",
+        "  ret",
+        "b2():",
+        "  ret",
+        "}",
+    ];
+    let m = parse_lines(&lines);
+    let g = cfg.of(&m, 0);
+    let mut dummy = vec.Vec::<u32>.new();
+    let s_zero = bfacts_fold.Term.{ node: bfacts_fold.ZERO, khi: 0, klo: 0, root: NONE };
+    let e_999 = bfacts_fold.Term.{ node: bfacts_fold.val_node(999), khi: 0, klo: 1, root: 999 };
+
+    // 70 non-dominating ND_ZERO edges (from b2, queried at b1) must not exhaust BOUNDS_STEP_LIMIT=64.
+    let mut fg_nondom = bfacts.empty_graph();
+    for k in 0u32..70u32 {
+        push_test_fg_edge(&mut fg_nondom, bfacts_fold.ZERO, bfacts_fold.val_node(100 + k), 2);
+    }
+    push_test_fg_edge(&mut fg_nondom, bfacts_fold.ZERO, bfacts_fold.val_node(999), 0);
+    debug.assert(bfacts.prove_at(&fg_nondom, &g, 1, NONE, s_zero, e_999, false, &mut dummy).kind == bfacts.PR_OFFSET, "non-dominating ND_ZERO edges do not exhaust proof budget");
+
+    // 65 dominating ND_ZERO edges (from b0) before the valid edge still exceed BOUNDS_STEP_LIMIT=64.
+    let mut fg_dom65 = bfacts.empty_graph();
+    for k in 0u32..65u32 {
+        push_test_fg_edge(&mut fg_dom65, bfacts_fold.ZERO, bfacts_fold.val_node(100 + k), 0);
+    }
+    push_test_fg_edge(&mut fg_dom65, bfacts_fold.ZERO, bfacts_fold.val_node(999), 0);
+    debug.assert(bfacts.prove_at(&fg_dom65, &g, 1, NONE, s_zero, e_999, false, &mut dummy).kind == bfacts.PR_NONE, "65 dominating ND_ZERO edges still fail BOUNDS_STEP_LIMIT=64");
+}

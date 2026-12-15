@@ -86,14 +86,14 @@ pub fn run() -> i32 {
 pub fn base_pass(file: &string.String, m: &mut model.Module, err: &mut vec.Vec<u8>) -> i32 {
     let lim = decide.Limits.table();
     let mut out = vec.Vec::<u8>.new();
-    return optimize_in(file, m, &lim, 0, SHOW_OUTPUT, false, false, fn(mm: &mut model.Module, r: u64, ph: u8) {}, &mut out, err);
+    return optimize_direct(file, m, &lim, 0, SHOW_OUTPUT, false, false, &mut out, err);
 }
 
 // Runs the full release optimizer (`--passes=full`) on `release checked` module `m`, writing the
 // verified canonical `LEVEL_OPT` IR text into `out` (exit 3 on verifier failure).
 pub fn full_pass(file: &string.String, m: &mut model.Module, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
     let lim = decide.Limits.table();
-    return optimize_in(file, m, &lim, lim.rounds, SHOW_OUTPUT, false, true, fn(mm: &mut model.Module, r: u64, ph: u8) {}, out, err);
+    return optimize_direct(file, m, &lim, lim.rounds, SHOW_OUTPUT, false, true, out, err);
 }
 
 // What `ir opt` prints: the `inline` dump, the module after X or after C* of the last round, or
@@ -172,66 +172,93 @@ fn opt_run(a: &[string.String]) -> i32 {
     let mut out = vec.Vec::<u8>.new();
     let mut err = vec.Vec::<u8>.new();
     let n = if only_base then 0 else lim.rounds;
-    canon.canon(&mut ld.m);
-    let code = optimize(file, &mut ld.m, &lim, n, show, verify, fn(m: &mut model.Module, r: u64, ph: u8) {}, &mut out, &mut err);
+    let code = optimize_direct(file, &mut ld.m, &lim, n, show, verify, true, &mut out, &mut err);
     let _ = io.write_all(2, err.as_slice());
     if code == 0 { let _ = io.write_all(1, out.as_slice()); }
     return code;
 }
 
-// `ir opt` on the canonical `release checked` module m of FILE: n rounds of rule P1, then
-// (show SHOW_OUTPUT) the base passes and `canon` at level `opt`. Exit 0 with what `show` names
-// in out, or exit 3 with the stage1 verifier's faults of the first phase module that fails in
-// err. The printed module is always checked; with `verify` also the canonical module after every
-// phase of every round (P4). `after(m, r, ph)` runs on the canonical module after phase ph
-// (SHOW_INLINE, SHOW_CLEAN, SHOW_OUTPUT) of round r (0 for B) before it is checked; the command
-// passes one that does nothing.
-pub fn optimize(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
-    return optimize_in(file, m, lim, n, show, verify, true, after, out, err);
+fn expand_step(m: &mut model.Module, lim: &decide.Limits, r: u64, last: bool, show: u8, out: &mut vec.Vec<u8>) -> bool {
+    let fx = facts.build(&*m);
+    let d = decide.decide(&*m, &fx, lim);
+    if show == SHOW_DUMP {
+        decide.dump(&*m, &fx, &d, r as% u32, out);
+        if last { return true; }
+    }
+    expand.run(m, &fx, &d);
+    canon.canon(m);
+    return false;
 }
 
-fn optimize_in(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
-    let mut txt = vec.Vec::<u8>.new();
+fn clean_step(m: &mut model.Module) {
+    let _ = clean.run(m);
+    canon.canon(m);
+}
+
+fn base_step(m: &mut model.Module) {
+    base.run(m);
+    canon.canon(m);
+    m.level = model.LEVEL_OPT;
+}
+
+fn finish_phase(file: &string.String, ph: &str, m: &mut model.Module, want_out: bool, verify: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
+    if !verify && !want_out { return 0; }
+    let txt = if want_out then print.print(&*m) else vec.Vec::<u8>.new();
+    if !verify_module(file, ph, m, err) { return 3; }
+    if want_out { out.extend_from_slice(txt.as_slice()); }
+    return 0;
+}
+
+fn optimize_direct(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, want_text: bool, out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
+    canon.canon(m);
     let mut r: u64 = 1;
     while r <= n {
         let last = r == n;
-        let fx = facts.build(&*m);
-        let d = decide.decide(&*m, &fx, lim);
-        if show == SHOW_DUMP {
-            decide.dump(&*m, &fx, &d, r as% u32, out);
-            if last { return 0; }
-        }
-        expand.run(m, &fx, &d);
-        canon.canon(m);
-        after(m, r, SHOW_INLINE);
+        if expand_step(m, lim, r, last, show, out) { return 0; }
         let want_in = last && show == SHOW_INLINE && want_text;
-        if verify || want_in {
-            if want_in { txt = print.print(&*m); }
-            if !verify_module(file, "inline", m, err) { return 3; }
-            if want_in {
-                out.extend_from_slice(txt.as_slice());
-                return 0;
-            }
-        }
-        let _ = clean.run(m);
-        canon.canon(m);
-        after(m, r, SHOW_CLEAN);
-        let want_cl = last && show == SHOW_CLEAN && want_text;
-        if verify || want_cl {
-            if want_cl { txt = print.print(&*m); }
-            if !verify_module(file, "clean", m, err) { return 3; }
-        }
+        let rc_in = finish_phase(file, "inline", m, want_in, verify, out, err);
+        if rc_in != 0 { return rc_in; }
+        if want_in { return 0; }
+        clean_step(m);
+        let rc_cl = finish_phase(file, "clean", m, last && show == SHOW_CLEAN && want_text, verify, out, err);
+        if rc_cl != 0 { return rc_cl; }
         r = r + 1;
     }
     if show == SHOW_OUTPUT {
-        base.run(m);
-        canon.canon(m);
-        m.level = model.LEVEL_OPT;
-        after(m, 0, SHOW_OUTPUT);
-        if want_text { txt = print.print(&*m); }
-        if !verify_module(file, "base", m, err) { return 3; }
+        base_step(m);
+        return finish_phase(file, "base", m, want_text, true, out, err);
     }
-    if show != SHOW_DUMP && want_text { out.extend_from_slice(txt.as_slice()); }
+    return 0;
+}
+
+// `ir opt` on the loaded `release checked` module m of FILE: canonical, then n rounds of rule P1,
+// then (show SHOW_OUTPUT) the base passes and `canon` at level `opt`. Exit 0 with what `show`
+// names in out, or exit 3 with the stage1 verifier's faults of the first phase module that fails
+// in err. The printed module is always checked; with `verify` also the canonical module after
+// every phase of every round (P4). `after(m, r, ph)` runs on the canonical module after phase ph
+// (SHOW_INLINE, SHOW_CLEAN, SHOW_OUTPUT) of round r (0 for B) before it is checked.
+pub fn optimize(file: &string.String, m: &mut model.Module, lim: &decide.Limits, n: u64, show: u8, verify: bool, after: fn(&mut model.Module, u64, u8), out: &mut vec.Vec<u8>, err: &mut vec.Vec<u8>) -> i32 {
+    canon.canon(m);
+    let mut r: u64 = 1;
+    while r <= n {
+        let last = r == n;
+        if expand_step(m, lim, r, last, show, out) { return 0; }
+        after(m, r, SHOW_INLINE);
+        let want_in = last && show == SHOW_INLINE;
+        let rc_in = finish_phase(file, "inline", m, want_in, verify, out, err);
+        if rc_in != 0 { return rc_in; }
+        if want_in { return 0; }
+        clean_step(m);
+        after(m, r, SHOW_CLEAN);
+        let rc_cl = finish_phase(file, "clean", m, last && show == SHOW_CLEAN, verify, out, err);
+        if rc_cl != 0 { return rc_cl; }
+        r = r + 1;
+    }
+    if show == SHOW_OUTPUT {
+        base_step(m);
+        after(m, 0, SHOW_OUTPUT);
+        return finish_phase(file, "base", m, true, true, out, err);
+    }
     return 0;
 }
 
