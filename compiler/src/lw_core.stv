@@ -88,7 +88,18 @@ static COMPOUND_BS: [u8; 17] = [
     terminals.T_GT_GT,
     terminals.T_LT_LT_PERCENT,
 ];
-static DENY_EFFS: [&str; 8] = ["alloc", "trap", "rec", "lock", "unsafe", "io", "block", "park"];
+// Effect bit mask for one `without(...)` name; `block` also sets `park` (bit 7).
+fn deny_eff_mask(txt: &[u8]) -> u8 {
+    if txt.eq(mem.str_bytes("alloc")) { return 1u8; }
+    if txt.eq(mem.str_bytes("trap")) { return 2u8; }
+    if txt.eq(mem.str_bytes("rec")) { return 4u8; }
+    if txt.eq(mem.str_bytes("lock")) { return 8u8; }
+    if txt.eq(mem.str_bytes("unsafe")) { return 16u8; }
+    if txt.eq(mem.str_bytes("io")) { return 32u8; }
+    if txt.eq(mem.str_bytes("block")) { return 64u8 | 128u8; }
+    if txt.eq(mem.str_bytes("park")) { return 128u8; }
+    return 0u8;
+}
 
 // The binary operator token matching compound assignment token `op`, or 0.
 fn compound_bin(op: u8) -> u8 {
@@ -1932,13 +1943,7 @@ impl lw.Lower {
                 let tk = consteval.tk(x.t, tok);
                 let s = x.nm.tok_str.as_slice()[tok as usize];
                 let txt = if tk == terminals.T_KW_REC then mem.str_bytes("rec") else if tk == terminals.T_KW_UNSAFE then mem.str_bytes("unsafe") else if s == NONE then mem.str_bytes("") else x.nm.tab.text(s as usize);
-                for ei in 0..8usize {
-                    if txt.eq(mem.str_bytes(DENY_EFFS[ei])) {
-                        // `without block` denies `park` (bit 7) too.
-                        deny = deny | (1u32 << ei as% u32) as% u8;
-                        if ei == 6 { deny = deny | 128u8; }
-                    }
-                }
+                deny = deny | deny_eff_mask(txt);
             }
             deny = deny & ~128u8;
         }

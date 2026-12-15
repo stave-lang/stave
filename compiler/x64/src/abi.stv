@@ -155,8 +155,8 @@ pub enum Eb {
 impl Copy for Eb {}
 
 struct EbStack {
-    t: [u32; 16],
-    o: [u64; 16],
+    t: [u32; 32],
+    o: [u64; 32],
     sp: usize,
     ov_t: vec.Vec<u32>,
     ov_o: vec.Vec<u64>,
@@ -164,14 +164,14 @@ struct EbStack {
 
 impl EbStack {
     fn new(t: u32) -> EbStack {
-        let mut st = EbStack.{ t: [0u32; 16], o: [0u64; 16], sp: 1, ov_t: vec.Vec::<u32>.new(), ov_o: vec.Vec::<u64>.new() };
+        let mut st = EbStack.{ t: [0u32; 32], o: [0u64; 32], sp: 1, ov_t: vec.Vec::<u32>.new(), ov_o: vec.Vec::<u64>.new() };
         st.t[0] = t;
         return st;
     }
 
     fn push(&mut self, ty: u32, off: u64) {
         if off >= 16 { return; }
-        if self.sp < 16 {
+        if self.sp < 32 {
             self.t[self.sp] = ty;
             self.o[self.sp] = off;
             self.sp = self.sp + 1;
@@ -201,11 +201,22 @@ impl EbStack {
 // when it is larger, empty, or has a vector or mask inside (such an aggregate is MEMORY).
 pub fn eightbytes(m: &model.Module, l: &layout.Layouts, t: u32, size: u32) -> (u8, Eb, Eb) {
     if size == 0 || size > 16 { return (0, Eb.Int, Eb.Int); }
+    let (ok0, sz0, _, sh0) = lay.of(l, t);
+    if !ok0 { return (0, Eb.Int, Eb.Int); }
+    if sz0 == 0 || sh0 == layout.SH_FAT { return (if size > 8 then 2u8 else 1u8, Eb.Int, Eb.Int); }
+    if sh0 == layout.SH_SCALAR {
+        let mut e0 = Eb.Int;
+        if m.types.tag_of(t) == types.TK_FLOAT {
+            let f = m.types.a_of(t);
+            if f == vtypes.F32 || f == vtypes.F64 { e0 = Eb.Sse; }
+        }
+        return (if size > 8 then 2u8 else 1u8, e0, Eb.Int);
+    }
     // per eightbyte: 0 no leaf yet, 1 only float leaves, 2 an integer-class leaf
     let mut c0: u8 = 0;
     let mut c1: u8 = 0;
     // The leaves below offset 16 from an explicit work list: stack arrays handle typical depths
-    // with zero heap allocation, spilling to overflow vectors only past 16 live entries.
+    // with zero heap allocation, spilling to overflow vectors only past 32 live entries.
     let mut st = EbStack.new(t);
     loop {
         let (has, ty, off) = st.pop();
@@ -324,6 +335,7 @@ pub struct CallAbi {
 }
 
 pub const ARG_GPRS: [asm.Gpr; 6] = [asm.RDI, asm.RSI, asm.RDX, asm.RCX, asm.R8, asm.R9];
+pub static ARG_GPRS_RO: [asm.Gpr; 6] = [asm.RDI, asm.RSI, asm.RDX, asm.RCX, asm.R8, asm.R9];
 
 // The call ABI of a signature under the classes `cls`; `None` when a parameter or the return
 // type has no class. `ret`: the return type, `model.NONE` for none. `env`: one more INTEGER
@@ -420,7 +432,7 @@ pub fn call_abi_into(m: &model.Module, l: &layout.Layouts, cls: &[Option<VCls>],
                                     let e = if k == 0 then e0 else e1;
                                     match e {
                                         Eb.Int => {
-                                            ps.p[k] = Piece.G(ARG_GPRS[st.ng as usize]);
+                                            ps.p[k] = Piece.G(ARG_GPRS_RO[st.ng as usize]);
                                             st.ng = st.ng + 1;
                                         }
                                         Eb.Sse => {
@@ -483,7 +495,7 @@ impl Slots {
     fn int_arg(&mut self) -> Loc {
         if self.ng < 6 {
             self.ng = self.ng + 1;
-            return Loc.Reg(Piece.G(ARG_GPRS[(self.ng - 1) as usize]));
+            return Loc.Reg(Piece.G(ARG_GPRS_RO[(self.ng - 1) as usize]));
         }
         return Loc.Stack(self.on_stack(8, 8));
     }

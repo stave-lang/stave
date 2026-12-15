@@ -205,16 +205,15 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
         let s = stubs.rodata(img, name.as_slice(), m.strs.row(i), 1)?;
         cx.str_sym.push(s);
     }
-    let kt = known.Table.new();
-    let trap = known_sym(m, &kt, "runtime.panic.trap", func_sym.as_slice());
+    let trap = known_sym(m, &cx.known, "runtime.panic.trap", func_sym.as_slice());
     cx.trap_sym = if trap != cg.NONE then trap else stubs.panic_fallback(img)?;
     let main = m.main;
     if main != cg.NONE && (main as usize) < nf && m.has_body(main as usize) {
         cx.main_sym = stubs.stave_main(m, img, main, func_sym.as_slice()[main as usize])?;
     }
-    let signal = known_sym(m, &kt, "runtime.panic.on_signal", func_sym.as_slice());
+    let signal = known_sym(m, &cx.known, "runtime.panic.on_signal", func_sym.as_slice());
     if signal != cg.NONE { cx.signal_sym = stubs.tail_stub(img, stubs.SIGNAL, signal, true)?; }
-    let thread = known_sym(m, &kt, "runtime.thread.entry", func_sym.as_slice());
+    let thread = known_sym(m, &cx.known, "runtime.thread.entry", func_sym.as_slice());
     if thread != cg.NONE { cx.thread_sym = stubs.tail_stub(img, stubs.THREAD, thread, false)?; }
     // the site table: files in first-use order, each split into line-table directory and name
     let file_of = site_files(m);
@@ -289,7 +288,7 @@ pub fn emit(m: &model.Module, release: bool, baseline: u64, reserve_slots: &[u32
             }
         }
     }
-    let entry = known_sym(m, &kt, "runtime.start.entry", func_sym.as_slice());
+    let entry = known_sym(m, &cx.known, "runtime.start.entry", func_sym.as_slice());
     if entry != cg.NONE {
         // a pending fn named `_start` holds its symbol: stage0 defined the fn's code above
         let st = img.lookup(mem.str_bytes(stub.START));

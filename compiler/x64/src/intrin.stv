@@ -10,14 +10,10 @@ import lay;
 import be.layout;
 import ir.bytes;
 import ir.generated.intrinsic_table;
-import ir.generated.known_items;
 import ir.intrinsics;
 import std.mem;
 import std.vec;
 
-static KNOWN_OFF: [u32; known_items.KNOWN_N + 1] = known_items.KNOWN_PATH_OFF;
-static KNOWN_BYTES: [u8; 1711] = known_items.KNOWN_PATH;
-static ARG_GPRS_RO: [asm.Gpr; 6] = [asm.RDI, asm.RSI, asm.RDX, asm.RCX, asm.R8, asm.R9];
 static SYSCALL_ARGS: [asm.Gpr; 6] = [asm.RDI, asm.RSI, asm.RDX, asm.R10, asm.R8, asm.R9];
 static SYSCALL_CLOBBERS: [asm.Gpr; 7] = [asm.RAX, asm.RDI, asm.RSI, asm.RDX, asm.R8, asm.R9, asm.RCX];
 static CPUID_REGS: [asm.Gpr; 4] = [asm.RAX, asm.RBX, asm.RCX, asm.RDX];
@@ -30,15 +26,6 @@ static MOV_EDI_EAX: [u8; 2] = [0x89, 0xC7];
 static MOV_EAX_60: [u8; 5] = [0xB8, 60, 0, 0, 0];
 static MOV_SEG0_FS: [u8; 9] = [0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0];
 static MOV_SEG0_GS: [u8; 9] = [0x65, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0];
-
-fn find_known(p: &[u8]) -> u32 {
-    for k in 0..known_items.KNOWN_N {
-        let lo = KNOWN_OFF[k] as usize;
-        let hi = KNOWN_OFF[k + 1] as usize;
-        if (&KNOWN_BYTES[lo..hi]).eq(p) { return k as% u32; }
-    }
-    return cg.NONE;
-}
 
 const ATOMIC_LOAD: u8 = 0;
 const ATOMIC_XCHG: u8 = 1;
@@ -121,7 +108,7 @@ impl cg.Cg {
         if sym == cg.NONE { return Result.Err(cg.bad("missing loader import symbol")); }
         let mut locs = if nparams == 0 then vec.Vec::<abi.Loc>.new() else vec.Vec::<abi.Loc>.with_capacity(nparams);
         for j in 0..nparams {
-            locs.push(abi.Loc.Reg(abi.Piece.G(ARG_GPRS_RO[j])));
+            locs.push(abi.Loc.Reg(abi.Piece.G(abi.ARG_GPRS_RO[j])));
         }
         let ca = abi.CallAbi.{ args: locs, ret: abi.RetLoc.Reg(abi.Piece.G(asm.RAX)), stack: 0 };
         return self.call(cg.Callee.Got(sym), args, &ca, res, true);
@@ -136,7 +123,7 @@ impl cg.Cg {
 
     fn call_known(&mut self, path: &str, args: cg.Args, missing_msg: &str) -> Result<(), cg.Fault> {
         let m = self.m;
-        let k = find_known(mem.str_bytes(path));
+        let k = self.cx.known.find(mem.str_bytes(path));
         let mut g = cg.NONE;
         if k != cg.NONE {
             for f in 0..m.fns() {
@@ -150,9 +137,9 @@ impl cg.Cg {
             if mem.str_bytes(missing_msg).len() == 0 { return Result.Ok(()); }
             return Result.Err(cg.bad(missing_msg));
         }
-        let abi = self.abi_of_fast(m.fn_params.row(g as usize), m.fn_ret.as_slice()[g as usize], false)?;
+        let ca = self.abi_of(m.fn_params.row(g as usize), m.fn_ret.as_slice()[g as usize])?;
         let sym = self.func_sym(g)?;
-        return self.call(cg.Callee.Sym(sym), args, &abi, cg.NONE, false);
+        return self.call(cg.Callee.Sym(sym), args, &ca, cg.NONE, false);
     }
 
     // The `intrinsic.<name>` instruction i: its name is row `ins_intr[i]` of the module's
@@ -204,7 +191,7 @@ impl cg.Cg {
                 let mut locs = vec.Vec::<abi.Loc>.with_capacity(k);
                 for j in 0..k {
                     if j < 6 {
-                        locs.push(abi.Loc.Reg(abi.Piece.G(abi.ARG_GPRS[j])));
+                        locs.push(abi.Loc.Reg(abi.Piece.G(abi.ARG_GPRS_RO[j])));
                     } else {
                         locs.push(abi.Loc.Stack(8 * ((j as% u32) - 6)));
                     }

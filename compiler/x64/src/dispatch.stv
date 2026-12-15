@@ -3,263 +3,14 @@
 // (scalar ops, aggregates, memory), `cast`, `intrin`, `simd`, `simd_mem`, `simd_shape`,
 // `simd_arith` (vector and mask ops), `k` (every vector and mask op of a fn in the AVX-512 mode).
 // An op whose result is unused and that neither traps nor has another effect emits nothing.
-import abi;
-import asm;
 import cg;
 import inst;
-import lay;
 import opfam;
-import be.layout;
 import ir.arith;
 import ir.generated.ir_text_terminals as tk;
 import ir.model;
 import ir.types;
 import ir.vtypes;
-import std.vec;
-
-static ARG_GPRS_RO: [asm.Gpr; 6] = [asm.RDI, asm.RSI, asm.RDX, asm.RCX, asm.R8, asm.R9];
-
-fn eightbytes_fast(m: &model.Module, l: &layout.Layouts, t: u32, size: u32) -> (u8, abi.Eb, abi.Eb) {
-    if size == 0 || size > 16 { return (0, abi.Eb.Int, abi.Eb.Int); }
-    let (ok0, sz0, _, sh0) = lay.of(l, t);
-    if !ok0 { return (0, abi.Eb.Int, abi.Eb.Int); }
-    if sz0 == 0 || sh0 == layout.SH_FAT { return (if size > 8 then 2u8 else 1u8, abi.Eb.Int, abi.Eb.Int); }
-    if sh0 == layout.SH_SCALAR {
-        let mut e0 = abi.Eb.Int;
-        if m.types.tag_of(t) == types.TK_FLOAT {
-            let f = m.types.a_of(t);
-            if f == vtypes.F32 || f == vtypes.F64 { e0 = abi.Eb.Sse; }
-        }
-        return (if size > 8 then 2u8 else 1u8, e0, abi.Eb.Int);
-    }
-    return eightbytes_agg(m, l, t, size);
-}
-
-fn eightbytes_agg(m: &model.Module, l: &layout.Layouts, t: u32, size: u32) -> (u8, abi.Eb, abi.Eb) {
-    let mut c0: u8 = 0;
-    let mut c1: u8 = 0;
-    let mut wt: [u32; 32] = [0; 32];
-    let mut wo: [u64; 32] = [0; 32];
-    let mut sp: usize = 1;
-    wt[0] = t;
-    wo[0] = 0;
-    while sp > 0 {
-        sp = sp - 1;
-        let ty = wt[sp];
-        let off = wo[sp];
-        if off >= 16 { continue; }
-        let (ok, sz, _, shape) = lay.of(l, ty);
-        if !ok { return (0, abi.Eb.Int, abi.Eb.Int); }
-        if sz == 0 { continue; }
-        if shape == layout.SH_SCALAR {
-            let mut e: u8 = 2;
-            if m.types.tag_of(ty) == types.TK_FLOAT {
-                let f = m.types.a_of(ty);
-                if f == vtypes.F32 || f == vtypes.F64 { e = 1; }
-            }
-            if off < 8 {
-                if e > c0 { c0 = e; }
-            } else {
-                if e > c1 { c1 = e; }
-            }
-        } else if shape == layout.SH_FAT {
-            if off < 8 {
-                c0 = 2;
-                if off + 8 < 16 { c1 = 2; }
-            } else {
-                c1 = 2;
-            }
-        } else if shape == layout.SH_FIELDS {
-            let n = lay.fields(l, ty);
-            for k in 0..n {
-                let (fok, fo, ft) = lay.field(l, ty, k);
-                if !fok { return (0, abi.Eb.Int, abi.Eb.Int); }
-                let noff = off +| fo;
-                if noff < 16 {
-                    if sp >= 32 { return abi.eightbytes(m, l, t, size); }
-                    wt[sp] = ft;
-                    wo[sp] = noff;
-                    sp = sp + 1;
-                }
-            }
-        } else if shape == layout.SH_ARRAY {
-            let (aok, elem, stride, len) = lay.array(l, m, ty);
-            if !aok { return (0, abi.Eb.Int, abi.Eb.Int); }
-            let n = if len < 16 then len else 16u64;
-            for k in 0..n {
-                let noff = off +| (k *| stride);
-                if noff < 16 {
-                    if sp >= 32 { return abi.eightbytes(m, l, t, size); }
-                    wt[sp] = elem;
-                    wo[sp] = noff;
-                    sp = sp + 1;
-                }
-            }
-        } else if shape == layout.SH_ENUM {
-            if off < 8 {
-                c0 = 2;
-            } else {
-                c1 = 2;
-            }
-            let nv = lay.variants(l, ty);
-            for v in 0..nv {
-                let n = lay.variant_fields(l, ty, v);
-                for k in 0..n {
-                    let (fok, fo, ft) = lay.variant_field(l, ty, v, k);
-                    if !fok { return (0, abi.Eb.Int, abi.Eb.Int); }
-                    let noff = off +| fo;
-                    if noff < 16 {
-                        if sp >= 32 { return abi.eightbytes(m, l, t, size); }
-                        wt[sp] = ft;
-                        wo[sp] = noff;
-                        sp = sp + 1;
-                    }
-                }
-            }
-        } else {
-            return (0, abi.Eb.Int, abi.Eb.Int);
-        }
-    }
-    let e0 = if c0 == 1 then abi.Eb.Sse else abi.Eb.Int;
-    let e1 = if c1 == 1 then abi.Eb.Sse else abi.Eb.Int;
-    return (if size > 8 then 2u8 else 1u8, e0, e1);
-}
-
-fn slot_on_stack(stack: &mut u32, size: u32, al: u32) -> u32 {
-    let a = if al < 8 then 8u32 else if al > 16 then 16u32 else al;
-    let cur = *stack;
-    let up = (cur / a + (if cur % a != 0 then 1u32 else 0u32)) *| a;
-    *stack = up +| ((size / 8 + (if size % 8 != 0 then 1u32 else 0u32)) *| 8);
-    return up;
-}
-
-fn slot_int_arg(ng: &mut u8, stack: &mut u32) -> abi.Loc {
-    if *ng < 6 {
-        let g = ARG_GPRS_RO[*ng as usize];
-        *ng = *ng + 1;
-        return abi.Loc.Reg(abi.Piece.G(g));
-    }
-    return abi.Loc.Stack(slot_on_stack(stack, 8, 8));
-}
-
-fn call_abi_fast(m: &model.Module, l: &layout.Layouts, cls: &[Option<abi.VCls>], params: &[u32], ret: u32, env: bool) -> Option<abi.CallAbi> {
-    let mut ng: u8 = 0;
-    let mut nx: u8 = 0;
-    let mut stack: u32 = 0;
-    let mut rl = abi.RetLoc.None;
-    if ret != model.NONE {
-        if (ret as usize) >= cls.len() { return Option.None; }
-        match cls[ret as usize] {
-            Option.None => { return Option.None; }
-            Option.Some(c0) => {
-                let c = c0.boundary();
-                match c {
-                    abi.VCls.G.{ bytes: _, signed: _ } => { rl = abi.RetLoc.Reg(abi.Piece.G(asm.RAX)); }
-                    abi.VCls.X(_) => { rl = abi.RetLoc.Reg(abi.Piece.X(asm.Xmm.of_low(0))); }
-                    abi.VCls.V.{ size: _ } => { rl = abi.RetLoc.Vec; }
-                    abi.VCls.K.{ n: _, w: _ } => { return Option.None; }
-                    abi.VCls.M.{ size, al: _ } => {
-                        if size != 0 {
-                            let (n, e0, e1) = eightbytes_fast(m, l, ret, size);
-                            if n == 0 {
-                                ng = 1;
-                                rl = abi.RetLoc.Sret;
-                            } else {
-                                let mut ps = abi.Pieces.{ n: n, p: [abi.Piece.G(asm.RAX), abi.Piece.G(asm.RAX)] };
-                                let mut gi: u8 = 0;
-                                let mut xi: u8 = 0;
-                                for k in 0..(n as usize) {
-                                    let e = if k == 0 then e0 else e1;
-                                    match e {
-                                        abi.Eb.Int => {
-                                            ps.p[k] = abi.Piece.G(if gi == 0 then asm.RAX else asm.RDX);
-                                            gi = gi + 1;
-                                        }
-                                        abi.Eb.Sse => {
-                                            ps.p[k] = abi.Piece.X(asm.Xmm.of_low(xi));
-                                            xi = xi + 1;
-                                        }
-                                    }
-                                }
-                                rl = abi.RetLoc.Regs(ps);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let need = params.len() + (if env then 1usize else 0usize);
-    let mut args = if need == 0 then vec.Vec::<abi.Loc>.new() else vec.Vec::<abi.Loc>.with_capacity(need);
-    for i in 0..params.len() {
-        let p = params[i];
-        if (p as usize) >= cls.len() { return Option.None; }
-        match cls[p as usize] {
-            Option.None => { return Option.None; }
-            Option.Some(c0) => {
-                let c = c0.boundary();
-                match c {
-                    abi.VCls.G.{ bytes: _, signed: _ } => { args.push(slot_int_arg(&mut ng, &mut stack)); }
-                    abi.VCls.X(_) => {
-                        if nx < 8 {
-                            nx = nx + 1;
-                            args.push(abi.Loc.Reg(abi.Piece.X(asm.Xmm.of_low(nx - 1))));
-                        } else {
-                            args.push(abi.Loc.Stack(slot_on_stack(&mut stack, 8, 8)));
-                        }
-                    }
-                    abi.VCls.V.{ size } => {
-                        if nx < 8 {
-                            nx = nx + 1;
-                            args.push(abi.Loc.Vec(asm.Xmm.of_low(nx - 1)));
-                        } else {
-                            args.push(abi.Loc.Stack(slot_on_stack(&mut stack, size, size)));
-                        }
-                    }
-                    abi.VCls.K.{ n: _, w: _ } => { return Option.None; }
-                    abi.VCls.M.{ size, al } => {
-                        if size == 0 {
-                            args.push(abi.Loc.Ignore);
-                        } else {
-                            let (n, e0, e1) = eightbytes_fast(m, l, p, size);
-                            let mut need_g: u8 = 0;
-                            for k in 0..n {
-                                let e = if k == 0 then e0 else e1;
-                                match e {
-                                    abi.Eb.Int => { need_g = need_g + 1; }
-                                    abi.Eb.Sse => {}
-                                }
-                            }
-                            let need_x = n - need_g;
-                            if n != 0 && ng + need_g <= 6 && nx + need_x <= 8 {
-                                let mut ps = abi.Pieces.{ n: n, p: [abi.Piece.G(asm.RAX), abi.Piece.G(asm.RAX)] };
-                                for k in 0..(n as usize) {
-                                    let e = if k == 0 then e0 else e1;
-                                    match e {
-                                        abi.Eb.Int => {
-                                            ps.p[k] = abi.Piece.G(ARG_GPRS_RO[ng as usize]);
-                                            ng = ng + 1;
-                                        }
-                                        abi.Eb.Sse => {
-                                            ps.p[k] = abi.Piece.X(asm.Xmm.of_low(nx));
-                                            nx = nx + 1;
-                                        }
-                                    }
-                                }
-                                args.push(abi.Loc.Regs(ps));
-                            } else {
-                                args.push(abi.Loc.Stack(slot_on_stack(&mut stack, size, al)));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if env { args.push(slot_int_arg(&mut ng, &mut stack)); }
-    let total = (stack +| 15) & 0xffff_fff0;
-    return Option.Some(abi.CallAbi.{ args: args, ret: rl, stack: total });
-}
 
 // The arithmetic ops that trap on an int and never on a float.
 fn is_arith(op: u16) -> bool {
@@ -465,24 +216,13 @@ impl cg.Cg {
         return Result.Err(cg.bad("float op on a non-float type"));
     }
 
-    // Computes the call ABI using stack-local eightbyte classification, falling back to `abi_of`.
-    pub fn abi_of_fast(&self, params: &[u32], ret: u32, env: bool) -> Result<abi.CallAbi, cg.Fault> {
-        match call_abi_fast(self.m, &self.cx.layouts, self.cx.cls_of(self.fx), params, ret, env) {
-            Option.Some(ca) => { return Result.Ok(ca); }
-            Option.None => {
-                if env { return self.abi_of_env(params, ret); }
-                return self.abi_of(params, ret);
-            }
-        }
-    }
-
     // `call`: the callee is a fn item.
     fn inst_call(&mut self, a: cg.Args, res: u32) -> Result<(), cg.Fault> {
         let c = self.arg(a, 0)?;
         if c.kind != model.O_FUNC { return Result.Err(cg.bad("call callee must be a fn item")); }
         let m = self.m;
         if (c.id as usize) >= m.fns() { return Result.Err(cg.bad("callee out of range")); }
-        let ca = self.abi_of_fast(m.fn_params.row(c.id as usize), m.fn_ret.as_slice()[c.id as usize], false)?;
+        let ca = self.abi_of(m.fn_params.row(c.id as usize), m.fn_ret.as_slice()[c.id as usize])?;
         let sym = self.func_sym(c.id)?;
         return self.call(cg.Callee.Sym(sym), a.rest(1), &ca, res, false);
     }
@@ -493,7 +233,7 @@ impl cg.Cg {
         let m = self.m;
         if c.kind == model.O_FUNC {
             if (c.id as usize) >= m.fns() { return Result.Err(cg.bad("callee out of range")); }
-            let ca = self.abi_of_fast(m.fn_params.row(c.id as usize), m.fn_ret.as_slice()[c.id as usize], true)?;
+            let ca = self.abi_of_env(m.fn_params.row(c.id as usize), m.fn_ret.as_slice()[c.id as usize])?;
             return self.call(cg.Callee.Fn(c), a.rest(1), &ca, res, false);
         }
         let ft = self.oty(c);
@@ -501,7 +241,7 @@ impl cg.Cg {
         if m.types.tag_of(ft) != types.TK_FN { return Result.Err(cg.bad("call.ind of a non-fn value")); }
         let n = m.types.a_of(ft) as usize;
         let xs = m.types.x(ft);
-        let ca = self.abi_of_fast(&xs[0..n], xs[n], true)?;
+        let ca = self.abi_of_env(&xs[0..n], xs[n])?;
         return self.call(cg.Callee.Fn(c), a.rest(1), &ca, res, false);
     }
 
