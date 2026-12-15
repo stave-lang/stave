@@ -761,3 +761,278 @@ test fn ptypeck_array_list_literal_conflict_after_never() {
     let res = ptypeck.check(&ast, &mut env);
     debug.assert(res.diags.code.as_slice().eq(&[ptypeck.DIAG_MISMATCH]) && res.diags.off.as_slice().eq(&[20u32]), "reports E0201 on conflicting float literal without spurious E0202");
 }
+
+fn assert_typetable_eq(a: &ptypeck.TypeTable, b: &ptypeck.TypeTable, what: &str) {
+    debug.assert(a.tag.as_slice().eq(b.tag.as_slice()), what);
+    debug.assert(a.a.as_slice().eq(b.a.as_slice()), what);
+    debug.assert(a.b.as_slice().eq(b.b.as_slice()), what);
+}
+
+test fn ptypeck_batch_intern_table_refs_arrays_ptrs_with_dups() {
+    let mut env1 = ptypeck.TypeTable.new();
+    let mut env2 = ptypeck.TypeTable.new();
+    // Pre-populate one ref, one ptr, and one array to test mixed hits and misses.
+    let pre_ref = env1.mk_ref(false, env1.t_u32);
+    let pre_ptr = env1.mk_ptr(true, env1.t_i64);
+    let pre_arr = env1.mk_array(env1.t_u8, 4);
+    let _ = env2.mk_ref(false, env2.t_u32);
+    let _ = env2.mk_ptr(true, env2.t_i64);
+    let _ = env2.mk_array(env2.t_u8, 4);
+
+    // Forward batch with duplicates across TK_REF, TK_PTR, TK_ARRAY and existing hits.
+    let tags1 = [
+        ptypeck.TK_ARRAY,
+        ptypeck.TK_REF,
+        ptypeck.TK_PTR,
+        ptypeck.TK_REF,
+        ptypeck.TK_ARRAY,
+        ptypeck.TK_PTR,
+        ptypeck.TK_ARRAY,
+        ptypeck.TK_REF,
+        ptypeck.TK_PTR,
+        ptypeck.TK_ARRAY,
+    ];
+    let a1 = [
+        env1.t_i32,
+        1u32,
+        0u32,
+        0u32,
+        env1.t_u8,
+        1u32,
+        env1.t_i32,
+        1u32,
+        0u32,
+        env1.t_f64,
+    ];
+    let b1 = [
+        8u32,
+        env1.t_u32,
+        env1.t_u64,
+        env1.t_u32,
+        4u32,
+        env1.t_i64,
+        8u32,
+        env1.t_u32,
+        env1.t_u64,
+        3u32,
+    ];
+    let out1 = env1.intern_batch(&tags1, &a1, &b1);
+
+    // Reversed input order on env2 must produce identical TypeTable IDs and ordering.
+    let m = tags1.len();
+    let mut tags2 = vec.Vec::<u8>.with_capacity(m);
+    let mut a2 = vec.Vec::<u32>.with_capacity(m);
+    let mut b2 = vec.Vec::<u32>.with_capacity(m);
+    let mut r = m;
+    while r > 0 {
+        r = r - 1;
+        tags2.push(tags1[r]);
+        a2.push(a1[r]);
+        b2.push(b1[r]);
+    }
+    let out2 = env2.intern_batch(tags2.as_slice(), a2.as_slice(), b2.as_slice());
+
+    assert_typetable_eq(&env1, &env2, "batch intern canonical table equality");
+    for i in 0..m {
+        debug.assert(out1.as_slice()[i] == out2.as_slice()[m - 1 - i], "batch intern IDs invariant to input order");
+    }
+    debug.assert(out1.as_slice()[3] == pre_ref, "existing ref hit");
+    debug.assert(out1.as_slice()[5] == pre_ptr, "existing ptr hit");
+    debug.assert(out1.as_slice()[4] == pre_arr, "existing array hit");
+    debug.assert(out1.as_slice()[0] == out1.as_slice()[6], "duplicate array [i32; 8] shares ID");
+    debug.assert(out1.as_slice()[1] == out1.as_slice()[7], "duplicate &mut u32 shares ID");
+    debug.assert(out1.as_slice()[2] == out1.as_slice()[8], "duplicate *const u64 shares ID");
+    debug.assert(out1.as_slice()[0] == env1.mk_array(env1.t_i32, 8), "mk_array hits batch-interned ID");
+    debug.assert(out1.as_slice()[1] == env1.mk_ref(true, env1.t_u32), "mk_ref hits batch-interned ID");
+    debug.assert(out1.as_slice()[2] == env1.mk_ptr(false, env1.t_u64), "mk_ptr hits batch-interned ID");
+}
+
+test fn ptypeck_parallel_batch_intern_same_depth_refs_arrays_chunk_parity() {
+    let mut bd = ptypeck.ExprBuilder.new();
+    let sl_a = bd.add_local_slot(ptypeck.NONE);
+    let sl_b = bd.add_local_slot(ptypeck.NONE);
+    let sl_c = bd.add_local_slot(ptypeck.NONE);
+    let sl_d = bd.add_local_slot(ptypeck.NONE);
+    let mut stmts = vec.Vec::<u32>.new();
+
+    // Seed sl_a: u32 via multi-step propagation, sl_b: f64.
+    let lit_a = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.TypeTable.new().t_u32, 0, &[0u32; 0], 0, 1);
+    stmts.push(bd.push_node(ptypeck.NK_LET, 0, sl_a, ptypeck.NONE, &[lit_a], 0, 2));
+    let lit_b = bd.push_node(ptypeck.NK_FLOAT_LIT, 0, ptypeck.TypeTable.new().t_f64, 0, &[0u32; 0], 0, 3);
+    stmts.push(bd.push_node(ptypeck.NK_LET, 0, sl_b, ptypeck.NONE, &[lit_b], 0, 4));
+
+    // Many sibling refs, mut-refs, list-arrays, and repeat-arrays at the same depth with duplicates,
+    // plus nested &(&sl_a) and &[sl_a; 3] requiring multi-round convergence.
+    let mut same_depth_exprs = vec.Vec::<u32>.new();
+    for k in 0..16usize {
+        let off_k = (20 + k * 20) as% u32;
+        let ra = bd.push_node(ptypeck.NK_LOCAL, 0, sl_a, 0, &[0u32; 0], 0, off_k);
+        let r1 = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[ra], 0, off_k + 1);
+        let ra2 = bd.push_node(ptypeck.NK_LOCAL, 0, sl_a, 0, &[0u32; 0], 0, off_k + 2);
+        let rm1 = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF_MUT, 0, 0, &[ra2], 0, off_k + 3);
+        let rb = bd.push_node(ptypeck.NK_LOCAL, 0, sl_b, 0, &[0u32; 0], 0, off_k + 4);
+        let r2 = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[rb], 0, off_k + 5);
+
+        let e0 = bd.push_node(ptypeck.NK_LOCAL, 0, sl_a, 0, &[0u32; 0], 0, off_k + 6);
+        let e1 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, off_k + 7);
+        let e2 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, off_k + 8);
+        let arr_l = bd.push_node(ptypeck.NK_ARRAY, ptypeck.ARR_LIST, 0, 0, &[e0, e1, e2], 0, off_k + 9);
+        let arr_ref = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[arr_l], 0, off_k + 10);
+
+        let rep_v = bd.push_node(ptypeck.NK_LOCAL, 0, sl_b, 0, &[0u32; 0], 0, off_k + 11);
+        let rep_n = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 0, off_k + 12);
+        let arr_rep = bd.push_node(ptypeck.NK_ARRAY, ptypeck.ARR_REPEAT, 4, 0, &[rep_v, rep_n], 0, off_k + 13);
+
+        same_depth_exprs.push(bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[r1], 0, off_k + 14));
+        same_depth_exprs.push(bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[rm1], 0, off_k + 15));
+        same_depth_exprs.push(bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[r2], 0, off_k + 16));
+        same_depth_exprs.push(bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[arr_ref], 0, off_k + 17));
+        same_depth_exprs.push(bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[arr_rep], 0, off_k + 18));
+    }
+
+    // Multi-round convergence: let c = &if true then [1, 2, 3] else [x, 4, 5]; let d = c;
+    let cnd = bd.push_node(ptypeck.NK_BOOL_LIT, 0, 0, 0, &[0u32; 0], 1, 10);
+    let t0 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 1, 11);
+    let t1 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 1, 12);
+    let t2 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 1, 13);
+    let t_arr = bd.push_node(ptypeck.NK_ARRAY, ptypeck.ARR_LIST, 0, 0, &[t0, t1, t2], 1, 14);
+    let f0 = bd.push_node(ptypeck.NK_LOCAL, 0, sl_a, 0, &[0u32; 0], 1, 15);
+    let f1 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 1, 16);
+    let f2 = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], 1, 17);
+    let f_arr = bd.push_node(ptypeck.NK_ARRAY, ptypeck.ARR_LIST, 0, 0, &[f0, f1, f2], 1, 18);
+    let if_arr = bd.push_node(ptypeck.NK_IF, 0, 0, 0, &[cnd, t_arr, f_arr], 1, 19);
+    let ref_if_arr = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[if_arr], 1, 20);
+    stmts.push(bd.push_node(ptypeck.NK_LET, 0, sl_c, ptypeck.NONE, &[ref_if_arr], 1, 21));
+    let rd_c = bd.push_node(ptypeck.NK_LOCAL, 0, sl_c, 0, &[0u32; 0], 1, 22);
+    stmts.push(bd.push_node(ptypeck.NK_LET, 0, sl_d, ptypeck.NONE, &[rd_c], 1, 23));
+
+    for j in 0..same_depth_exprs.len() {
+        stmts.push(same_depth_exprs.as_slice()[j]);
+    }
+    let _root = bd.push_node(ptypeck.NK_BLOCK, 0, 0, 0, stmts.as_slice(), 0, 9999);
+    let ast = bd.finish();
+
+    let mut env1 = ptypeck.TypeTable.new();
+    let res1 = ptypeck.check_chunked(&ast, &mut env1, 1);
+    debug.assert(res1.diags.len() == 0, "parallel batch interning converges cleanly");
+    debug.assert(res1.rounds >= 2, "multi-round convergence exercised");
+    let want_arr = env1.mk_array(env1.t_u32, 3);
+    let want_ref_arr = env1.mk_ref(false, want_arr);
+    debug.assert(res1.local_ty.as_slice()[sl_d as usize] == want_ref_arr, "propagated &[u32; 3] through if and let");
+    debug.assert(res1.node_ty.as_slice()[t0 as usize] == env1.t_u32, "array branch literal inferred as u32");
+
+    let splits = [4usize, 64, 256];
+    for s in 0..splits.len() {
+        let mut env_s = ptypeck.TypeTable.new();
+        let got = ptypeck.check_chunked(&ast, &mut env_s, splits[s]);
+        debug.assert(got.rounds == res1.rounds, "rounds identical across chunk sizes");
+        assert_typeck_eq(&res1, &got, "same-depth batch interning chunk parity");
+        assert_typetable_eq(&env1, &env_s, "TypeTable IDs identical across chunk sizes");
+    }
+}
+
+test fn ptypeck_stress_batch_intern_multi_round_large() {
+    let mut bd = ptypeck.ExprBuilder.new();
+    let mut env_ref = ptypeck.TypeTable.new();
+    let base_types = [env_ref.t_u8, env_ref.t_u16, env_ref.t_u32, env_ref.t_u64, env_ref.t_i32, env_ref.t_i64, env_ref.t_f32, env_ref.t_f64];
+    let mut stmts = vec.Vec::<u32>.new();
+
+    // Build > 2,500 AST nodes with many refs, mut refs, repeat arrays, list arrays, and diagnostics
+    // across 3 files so parallel init/select/intern/scatter/compaction paths all execute at scale.
+    let mut prev_slot = bd.add_local_slot(env_ref.t_u32);
+    for step in 0..320usize {
+        let f = (step % 3) as% u32;
+        let off_b = ((319 - step) * 32) as% u32;
+        let elem_ty = base_types[step % base_types.len()];
+        let next_slot = bd.add_local_slot(ptypeck.NONE);
+
+        // Chained local -> literal add -> &mut -> & -> deref -> deref
+        let l0 = bd.push_node(ptypeck.NK_LOCAL, 0, prev_slot, 0, &[0u32; 0], f, off_b + 1);
+        let lit = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 2);
+        let sum = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_WRAP_ADD, 0, 0, &[l0, lit], f, off_b + 3);
+        let r1 = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[sum], f, off_b + 4);
+        let r2 = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF_MUT, 0, 0, &[r1], f, off_b + 5);
+        let d1 = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_DEREF, 0, 0, &[r2], f, off_b + 6);
+        let d2 = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_DEREF, 0, 0, &[d1], f, off_b + 7);
+        stmts.push(bd.push_node(ptypeck.NK_LET, 0, next_slot, ptypeck.NONE, &[d2], f, off_b));
+
+        // Sibling arrays with shared & varying lengths at identical depth.
+        let alen = ((step % 12) + 2) as% u32;
+        let av = if elem_ty == env_ref.t_f32 || elem_ty == env_ref.t_f64 then bd.push_node(ptypeck.NK_FLOAT_LIT, 0, elem_ty, 0, &[0u32; 0], f, off_b + 8) else bd.push_node(ptypeck.NK_INT_LIT, 0, elem_ty, 0, &[0u32; 0], f, off_b + 8);
+        let an = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 9);
+        let rep = bd.push_node(ptypeck.NK_ARRAY, ptypeck.ARR_REPEAT, alen, 0, &[av, an], f, off_b + 10);
+        let r_rep = bd.push_node(ptypeck.NK_UNARY, ptypeck.OP_REF, 0, 0, &[rep], f, off_b + 11);
+        stmts.push(bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[r_rep], f, off_b + 12));
+
+        if step % 64 == 7 {
+            let bad_l = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 20);
+            let bad_r = bd.push_node(ptypeck.NK_INT_LIT, 0, ptypeck.NONE, 0, &[0u32; 0], f, off_b + 22);
+            let bad_e = bd.push_node(ptypeck.NK_BINARY, ptypeck.OP_ADD, 0, 0, &[bad_l, bad_r], f, off_b + 21);
+            stmts.push(bd.push_node(ptypeck.NK_EXPR_STMT, 0, 0, 0, &[bad_e], f, off_b + 19));
+        }
+        prev_slot = next_slot;
+    }
+    let _root = bd.push_node(ptypeck.NK_BLOCK, 0, 0, 0, stmts.as_slice(), 0, 99999);
+    let ast = bd.finish();
+    debug.assert(ast.len() > 2500, "stress AST has > 2500 nodes");
+
+    let mut env1 = ptypeck.TypeTable.new();
+    let res1 = ptypeck.check_chunked(&ast, &mut env1, 1);
+    let (e201, e202, e204) = res1.diags.counts();
+    debug.assert(e201 == 0 && e202 == 5 && e204 == 0, "expected stress E0202 count");
+    debug.assert(res1.local_ty.as_slice()[prev_slot as usize] == env1.t_u32, "320-step chain converged");
+
+    let splits = [4usize, 64];
+    for s in 0..splits.len() {
+        let mut env_s = ptypeck.TypeTable.new();
+        let got = ptypeck.check_chunked(&ast, &mut env_s, splits[s]);
+        debug.assert(got.rounds == res1.rounds, "stress rounds identical across chunk sizes");
+        assert_typeck_eq(&res1, &got, "stress batch interning chunk parity");
+        assert_typetable_eq(&env1, &env_s, "stress TypeTable IDs identical across chunk sizes");
+    }
+}
+
+test fn presolve_large_scale_parallel_prep_parity() {
+    let mut sc = presolve.ScopeTree.new();
+    let num_scopes: usize = 2500;
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    for i in 0..num_scopes {
+        if i < 10 {
+            let _ = sc.add(presolve.NONE);
+        } else {
+            state = state *% 6364136223846793005 +% 1442695040888963407;
+            let p = ((state >> 32) % (i as u64)) as% u32;
+            let _ = sc.add(p);
+        }
+    }
+
+    let mut dc = presolve.RawDecls.new();
+    for i in 0..3000usize {
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        let scope_id = ((state >> 32) % (num_scopes as u64)) as% u32;
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        let sym = ((state >> 32) % 90) as% u32;
+        let file = (i % 5) as% u32;
+        let off = ((2999 - i) * 13) as% u32;
+        dc.push(scope_id, sym, (5000 + i) as% u32, file, off);
+    }
+
+    let mut qs = presolve.Queries.new();
+    for i in 0..3200usize {
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        let scope_id = ((state >> 32) % (num_scopes as u64)) as% u32;
+        state = state *% 6364136223846793005 +% 1442695040888963407;
+        let sym = ((state >> 32) % 110) as% u32;
+        let file = (i % 5) as% u32;
+        let off = ((3199 - i) * 11) as% u32;
+        qs.push(scope_id, sym, file, off);
+    }
+
+    let r1 = presolve.resolve_chunked(&sc, &dc, &qs, 1, 4);
+    let r4 = presolve.resolve_chunked(&sc, &dc, &qs, 4, 4);
+    let r64 = presolve.resolve_chunked(&sc, &dc, &qs, 64, 4);
+    let (unres, dups) = r1.diags.counts();
+    debug.assert(unres > 0 && dups > 0, "large presolve produced both E0101 and E0105");
+    assert_resolve_eq(&r1, &r4, true, "large presolve chunk 1 vs 4");
+    assert_resolve_eq(&r1, &r64, true, "large presolve chunk 1 vs 64");
+}

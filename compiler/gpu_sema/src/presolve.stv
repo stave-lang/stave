@@ -165,15 +165,6 @@ impl ResolveDiag {
         return (unres, dups);
     }
 
-    fn append_row(&mut self, code: u16, file: u32, off: u32, scope_id: u32, sym: u32, extra: u32) {
-        self.code.push(code);
-        self.file.push(file);
-        self.off.push(off);
-        self.scope_id.push(scope_id);
-        self.sym.push(sym);
-        self.extra.push(extra);
-    }
-
     fn extend_from(&mut self, other: &ResolveDiag) {
         self.code.extend_from_slice(other.code.as_slice());
         self.file.extend_from_slice(other.file.as_slice());
@@ -184,15 +175,6 @@ impl ResolveDiag {
     }
 }
 
-fn chunk_step(chunk_size: usize) -> usize {
-    return if chunk_size == 0 then 1usize else chunk_size;
-}
-
-fn chunk_count(n: usize, ch: usize) -> usize {
-    if n == 0 { return 0; }
-    return (n - 1) / ch + 1;
-}
-
 // Sorts `ResolveDiag` rows canonically by `(file, off, code, sym, scope, extra)`.
 pub fn sort_resolve_diags(d: &ResolveDiag) -> ResolveDiag {
     let n = d.len();
@@ -201,11 +183,13 @@ pub fn sort_resolve_diags(d: &ResolveDiag) -> ResolveDiag {
         out.extend_from(d);
         return out;
     }
-    let mut fo = vec.Vec::<u64>.with_capacity(n);
-    let fs = d.file.as_slice();
-    let os = d.off.as_slice();
-    for i in 0..n {
-        fo.push(search.pair(fs[i], os[i]));
+    let mut fo = col.filled(n, 0u64);
+    {
+        let fs = d.file.as_slice();
+        let os = d.off.as_slice();
+        thread.par_for_mut(fo.as_mut_slice(), fn(i: usize, dst: &mut u64) {
+            *dst = search.pair(fs[i], os[i]);
+        });
     }
     let mut p = sort.sort_perm(d.extra.as_slice());
     let k_scope = perm.gather(d.scope_id.as_slice(), p.as_slice());
@@ -264,16 +248,19 @@ impl ScopeTable {
     }
 
     pub fn build_chunked(raw: &RawDecls, chunk_size: usize) -> (ScopeTable, ResolveDiag) {
+        let _ = chunk_size;
         let n = raw.len();
         debug.assert(raw.sym.len() == n && raw.decl.len() == n && raw.vis_lo.len() == n && raw.vis_hi.len() == n && raw.file.len() == n && raw.off.len() == n, "presolve: RawDecls column lengths differ");
         if n == 0 { return (ScopeTable.empty(), ResolveDiag.new()); }
         let _ = col.ids(n);
 
-        let mut raw_keys = vec.Vec::<u64>.with_capacity(n);
-        let rs = raw.scope_id.as_slice();
-        let rm = raw.sym.as_slice();
-        for i in 0..n {
-            raw_keys.push(search.pair(rs[i], rm[i]));
+        let mut raw_keys = col.filled(n, 0u64);
+        {
+            let rs = raw.scope_id.as_slice();
+            let rm = raw.sym.as_slice();
+            thread.par_for_mut(raw_keys.as_mut_slice(), fn(i: usize, dst: &mut u64) {
+                *dst = search.pair(rs[i], rm[i]);
+            });
         }
 
         // Canonical total order: `(scope, sym, vis_lo, file, off, decl, vis_hi)`.
@@ -299,82 +286,55 @@ impl ScopeTable {
         let s_file = perm.gather(raw.file.as_slice(), ps);
         let s_off = perm.gather(raw.off.as_slice(), ps);
 
-        let mut head_u = vec.Vec::<atomic.U32>.with_capacity(n);
-        let mut has_dup = vec.Vec::<atomic.U32>.with_capacity(n);
-        for _ in 0..n {
-            head_u.push(atomic.U32.new(0));
-            has_dup.push(atomic.U32.new(0));
-        }
-
-        let ch = chunk_step(chunk_size);
-        let nc = chunk_count(n, ch);
+        let mut keep = col.filled(n, false);
         {
             let sk = s_keys.as_slice();
             let slo = s_lo.as_slice();
-            let hu = head_u.as_slice();
-            thread.par_for(0, nc, fn(c: usize) {
-                let lo = c * ch;
-                let hi = if n - lo < ch then n else lo + ch;
-                for i in lo..hi {
-                    let is_head = i == 0 || sk[i] != sk[i - 1] || slo[i] != slo[i - 1];
-                    hu[i].store(if is_head then 1u32 else 0u32);
-                }
+            thread.par_for_mut(keep.as_mut_slice(), fn(i: usize, dst: &mut bool) {
+                *dst = i == 0 || sk[i] != sk[i - 1] || slo[i] != slo[i - 1];
             });
         }
 
-        let mut keep = vec.Vec::<bool>.with_capacity(n);
-        let mut is_dup = vec.Vec::<bool>.with_capacity(n);
-        let mut seed = vec.Vec::<u32>.with_capacity(n);
+        let mut is_dup = col.filled(n, false);
+        let mut seed = col.filled(n, 0u32);
         {
-            let hu = head_u.as_slice();
-            for i in 0..n {
-                let h = hu[i].load() != 0;
-                keep.push(h);
-                is_dup.push(!h);
-                seed.push(if h then i as% u32 else 0u32);
-            }
+            let kp = keep.as_slice();
+            thread.par_for_mut(is_dup.as_mut_slice(), fn(i: usize, dst: &mut bool) {
+                *dst = !kp[i];
+            });
+            thread.par_for_mut(seed.as_mut_slice(), fn(i: usize, dst: &mut u32) {
+                *dst = if kp[i] then i as% u32 else 0u32;
+            });
         }
         let first_idx = seg_scan.inclusive(seed.as_slice(), keep.as_slice());
 
-        {
-            let kp = keep.as_slice();
-            let fi = first_idx.as_slice();
-            let hd = has_dup.as_slice();
-            thread.par_for(0, nc, fn(c: usize) {
-                let lo = c * ch;
-                let hi = if n - lo < ch then n else lo + ch;
-                for i in lo..hi {
-                    if !kp[i] { hd[fi[i] as usize].store(1); }
-                }
-            });
-        }
-
         let dup_pos = select.indices(is_dup.as_slice());
-        let mut dup_diags = ResolveDiag.new();
-        {
+        let nd = dup_pos.len();
+        let mut sorted_dup = ResolveDiag.new();
+        if nd != 0 {
             let dp = dup_pos.as_slice();
-            let fi = first_idx.as_slice();
-            let sfs = s_file.as_slice();
-            let sos = s_off.as_slice();
-            let ssc = s_scope.as_slice();
-            let ssm = s_sym.as_slice();
-            let sdc = s_decl.as_slice();
-            for j in 0..dp.len() {
-                let i = dp[j] as usize;
-                let first_decl = sdc[fi[i] as usize];
-                dup_diags.append_row(DIAG_DUPLICATE, sfs[i], sos[i], ssc[i], ssm[i], first_decl);
-            }
+            let first_dup_idx = perm.gather(first_idx.as_slice(), dp);
+            let dup_diags = ResolveDiag.{
+                code: col.filled(nd, DIAG_DUPLICATE),
+                file: perm.gather(s_file.as_slice(), dp),
+                off: perm.gather(s_off.as_slice(), dp),
+                scope_id: perm.gather(s_scope.as_slice(), dp),
+                sym: perm.gather(s_sym.as_slice(), dp),
+                extra: perm.gather(s_decl.as_slice(), first_dup_idx.as_slice()),
+            };
+            sorted_dup = sort_resolve_diags(&dup_diags);
         }
-        let sorted_dup = sort_resolve_diags(&dup_diags);
 
         let keep_pos = select.indices(keep.as_slice());
-        let mut ambig = vec.Vec::<bool>.with_capacity(keep_pos.len());
+        let mut ambig = col.filled(keep_pos.len(), false);
         {
             let kps = keep_pos.as_slice();
-            let hd = has_dup.as_slice();
-            for j in 0..kps.len() {
-                ambig.push(hd[kps[j] as usize].load() != 0);
-            }
+            let kp = keep.as_slice();
+            thread.par_for_mut(ambig.as_mut_slice(), fn(j: usize, dst: &mut bool) {
+                let k = kps[j] as usize;
+                // Equal `(scope, sym, vis_lo)` runs are contiguous, so a run has duplicates iff the next slot is not a new head.
+                *dst = k + 1 < n && !kp[k + 1];
+            });
         }
 
         let u_keys = select.select(s_keys.as_slice(), keep.as_slice());
@@ -431,6 +391,14 @@ impl ScopeTable {
     }
 }
 
+struct JumpState {
+    cur: u32,
+    dist: u32,
+    act: u32,
+}
+
+impl Copy for JumpState {}
+
 // Pointer-jumping ancestor tables for parallel scope traversal.
 pub struct ScopeJumps {
     pub depth: vec.Vec<u32>,
@@ -442,6 +410,7 @@ pub struct ScopeJumps {
 
 impl ScopeJumps {
     pub fn build(scopes: &ScopeTree, table: &ScopeTable, chunk_size: usize) -> ScopeJumps {
+        let _ = chunk_size;
         let ns = scopes.len();
         if ns == 0 {
             return ScopeJumps.{
@@ -453,50 +422,25 @@ impl ScopeJumps {
             };
         }
         let max_n = col.ids(ns);
-        let ch = chunk_step(chunk_size);
-        let nc = chunk_count(ns, ch);
 
-        let mut ne_u = vec.Vec::<atomic.U32>.with_capacity(ns);
-        let mut cur_a = vec.Vec::<atomic.U32>.with_capacity(ns);
-        let mut cur_b = vec.Vec::<atomic.U32>.with_capacity(ns);
-        let mut dist_a = vec.Vec::<atomic.U32>.with_capacity(ns);
-        let mut dist_b = vec.Vec::<atomic.U32>.with_capacity(ns);
-        let mut act_a = vec.Vec::<atomic.U32>.with_capacity(ns);
-        let mut act_b = vec.Vec::<atomic.U32>.with_capacity(ns);
-        {
-            let ps = scopes.parent.as_slice();
-            for s in 0..ns {
-                let raw_p = ps[s];
-                let p = if raw_p != NONE && (raw_p as usize) < ns && raw_p != (s as% u32) then raw_p else NONE;
-                ne_u.push(atomic.U32.new(0));
-                cur_a.push(atomic.U32.new(p));
-                cur_b.push(atomic.U32.new(NONE));
-                dist_a.push(atomic.U32.new(if p == NONE then 0u32 else 1u32));
-                dist_b.push(atomic.U32.new(0));
-                act_a.push(atomic.U32.new(p));
-                act_b.push(atomic.U32.new(p));
-            }
-        }
-
+        let mut nonempty = col.filled(ns, false);
         {
             let as_s = table.active_scopes.as_slice();
-            let neu = ne_u.as_slice();
-            thread.par_for(0, nc, fn(c: usize) {
-                let lo = c * ch;
-                let hi = if ns - lo < ch then ns else lo + ch;
-                for s in lo..hi {
-                    neu[s].store(if search.contains(as_s, s as% u32) then 1u32 else 0u32);
-                }
+            thread.par_for_mut(nonempty.as_mut_slice(), fn(s: usize, dst: &mut bool) {
+                *dst = search.contains(as_s, s as% u32);
             });
         }
 
-        let mut nonempty = vec.Vec::<bool>.with_capacity(ns);
+        let mut cur_a = col.filled(ns, JumpState.{ cur: NONE, dist: 0, act: NONE });
         {
-            let neu = ne_u.as_slice();
-            for s in 0..ns {
-                nonempty.push(neu[s].load() != 0);
-            }
+            let ps = scopes.parent.as_slice();
+            thread.par_for_mut(cur_a.as_mut_slice(), fn(s: usize, dst: &mut JumpState) {
+                let raw_p = ps[s];
+                let p = if raw_p != NONE && (raw_p as usize) < ns && raw_p != (s as% u32) then raw_p else NONE;
+                *dst = JumpState.{ cur: p, dist: if p == NONE then 0u32 else 1u32, act: p };
+            });
         }
+        let mut cur_b = col.filled(ns, JumpState.{ cur: NONE, dist: 0, act: NONE });
 
         let mut rounds: u32 = 0;
         let ne_sl = nonempty.as_slice();
@@ -504,60 +448,51 @@ impl ScopeJumps {
             let moved = atomic.U32.new(0);
             {
                 let cin = cur_a.as_slice();
-                let cout = cur_b.as_slice();
-                let din = dist_a.as_slice();
-                let dout = dist_b.as_slice();
-                let ain = act_a.as_slice();
-                let aout = act_b.as_slice();
-                thread.par_for(0, nc, fn(c: usize) {
-                    let lo = c * ch;
-                    let hi = if ns - lo < ch then ns else lo + ch;
-                    for s in lo..hi {
-                        let p = cin[s].load();
-                        let d = din[s].load();
-                        if p != NONE {
-                            let pp = cin[p as usize].load();
-                            let pd = din[p as usize].load();
-                            let sum = d +| pd;
-                            cout[s].store(if pp == (s as% u32) then NONE else pp);
-                            dout[s].store(if sum > max_n then max_n else sum);
-                            moved.store(1);
-                        } else {
-                            cout[s].store(NONE);
-                            dout[s].store(d);
-                        }
-                        let ap = ain[s].load();
-                        if ap != NONE && !ne_sl[ap as usize] {
-                            let app = ain[ap as usize].load();
-                            let next_ap = if app == (s as% u32) then NONE else app;
-                            aout[s].store(next_ap);
-                            if next_ap != ap { moved.store(1); }
-                        } else {
-                            aout[s].store(ap);
-                        }
+                thread.par_for_mut(cur_b.as_mut_slice(), fn(s: usize, dst: &mut JumpState) {
+                    let st = cin[s];
+                    let p = st.cur;
+                    let d = st.dist;
+                    let mut next_cur = NONE;
+                    let mut next_dist = d;
+                    if p != NONE {
+                        let pst = cin[p as usize];
+                        let pp = pst.cur;
+                        let pd = pst.dist;
+                        let sum = d +| pd;
+                        next_cur = if pp == (s as% u32) then NONE else pp;
+                        next_dist = if sum > max_n then max_n else sum;
+                        moved.store(1);
                     }
+                    let ap = st.act;
+                    let mut next_act = ap;
+                    if ap != NONE && !ne_sl[ap as usize] {
+                        let app = cin[ap as usize].act;
+                        next_act = if app == (s as% u32) then NONE else app;
+                        if next_act != ap { moved.store(1); }
+                    }
+                    *dst = JumpState.{ cur: next_cur, dist: next_dist, act: next_act };
                 });
             }
             rounds = rounds + 1;
             mem.swap(&mut cur_a, &mut cur_b);
-            mem.swap(&mut dist_a, &mut dist_b);
-            mem.swap(&mut act_a, &mut act_b);
             if moved.load() == 0 { break; }
         }
 
-        let mut depth = vec.Vec::<u32>.with_capacity(ns);
-        let mut next_active = vec.Vec::<u32>.with_capacity(ns);
-        let mut max_depth: u32 = 0;
+        let mut depth = col.filled(ns, 0u32);
+        let mut next_active = col.filled(ns, NONE);
         {
-            let ds = dist_a.as_slice();
-            let ac = act_a.as_slice();
-            for s in 0..ns {
-                let d = ds[s].load();
-                if d > max_depth { max_depth = d; }
-                depth.push(d);
-                next_active.push(ac[s].load());
-            }
+            let cs = cur_a.as_slice();
+            thread.par_for_mut(depth.as_mut_slice(), fn(s: usize, dst: &mut u32) {
+                *dst = cs[s].dist;
+            });
+            thread.par_for_mut(next_active.as_mut_slice(), fn(s: usize, dst: &mut u32) {
+                *dst = cs[s].act;
+            });
         }
+        let max_depth = match depth.as_slice().max() {
+            Option.Some(m) => m,
+            Option.None => 0u32,
+        };
         return ScopeJumps.{
             depth: depth,
             next_active: next_active,
@@ -567,6 +502,17 @@ impl ScopeJumps {
         };
     }
 }
+
+struct QueryState {
+    q: u32,
+    cur: u32,
+    rem: u32,
+    decl: u32,
+    ambig: bool,
+    active: bool,
+}
+
+impl Copy for QueryState {}
 
 pub struct ResolveResult {
     pub decl: vec.Vec<u32>,
@@ -587,6 +533,7 @@ pub fn resolve_chunked(scopes: &ScopeTree, raw: &RawDecls, queries: &Queries, ch
 }
 
 pub fn resolve_with_table(scopes: &ScopeTree, table: &ScopeTable, jumps: &ScopeJumps, dup_diags: &ResolveDiag, queries: &Queries, chunk_size: usize, batch_steps: usize) -> ResolveResult {
+    let _ = chunk_size;
     let nq = queries.len();
     let ns = scopes.len();
     debug.assert(queries.sym.len() == nq && queries.pos.len() == nq && queries.file.len() == nq && queries.off.len() == nq, "presolve: Queries column lengths differ");
@@ -602,21 +549,8 @@ pub fn resolve_with_table(scopes: &ScopeTree, table: &ScopeTable, jumps: &ScopeJ
     }
 
     let bsteps = if batch_steps == 0 then DEFAULT_BATCH_STEPS else batch_steps;
-    let ch = chunk_step(chunk_size);
-    let ncq = chunk_count(nq, ch);
 
-    let mut out_decl = vec.Vec::<atomic.U32>.with_capacity(nq);
-    let mut out_ambig = vec.Vec::<atomic.U32>.with_capacity(nq);
-    let mut cur_scope = vec.Vec::<atomic.U32>.with_capacity(nq);
-    let mut rem_steps = vec.Vec::<atomic.U32>.with_capacity(nq);
-    let mut active_u = vec.Vec::<atomic.U32>.with_capacity(nq);
-    for _ in 0..nq {
-        out_decl.push(atomic.U32.new(NONE));
-        out_ambig.push(atomic.U32.new(0));
-        cur_scope.push(atomic.U32.new(NONE));
-        rem_steps.push(atomic.U32.new(0));
-        active_u.push(atomic.U32.new(0));
-    }
+    let mut states = col.filled(nq, QueryState.{ q: 0, cur: NONE, rem: 0, decl: NONE, ambig: false, active: false });
 
     // Round 0: check immediate scope (if active) and filter absent symbols via binary search.
     {
@@ -626,133 +560,149 @@ pub fn resolve_with_table(scopes: &ScopeTree, table: &ScopeTable, jumps: &ScopeJ
         let ne = jumps.nonempty.as_slice();
         let na = jumps.next_active.as_slice();
         let dp = jumps.depth.as_slice();
-        let od = out_decl.as_slice();
-        let oa = out_ambig.as_slice();
-        let cs = cur_scope.as_slice();
-        let rs = rem_steps.as_slice();
-        let au = active_u.as_slice();
-        thread.par_for(0, ncq, fn(c: usize) {
-            let lo = c * ch;
-            let hi = if nq - lo < ch then nq else lo + ch;
-            for q in lo..hi {
-                let s = qs[q];
-                let sym = qm[q];
-                if s == NONE || (s as usize) >= ns || !table.has_sym(sym) { continue; }
+        thread.par_for_mut(states.as_mut_slice(), fn(q: usize, dst: &mut QueryState) {
+            let s = qs[q];
+            let sym = qm[q];
+            let mut out = QueryState.{ q: q as% u32, cur: NONE, rem: 0, decl: NONE, ambig: false, active: false };
+            if s != NONE && (s as usize) < ns && table.has_sym(sym) {
                 let su = s as usize;
+                let mut hit = false;
                 if ne[su] {
                     let (d, amb) = table.lookup(s, sym, qp[q]);
                     if d != NONE {
-                        od[q].store(d);
-                        oa[q].store(if amb then 1u32 else 0u32);
-                        continue;
+                        out.decl = d;
+                        out.ambig = amb;
+                        hit = true;
                     }
                 }
-                let next_s = na[su];
-                if next_s != NONE && dp[su] > 0 {
-                    cs[q].store(next_s);
-                    rs[q].store(dp[su]);
-                    au[q].store(1);
+                if !hit {
+                    let next_s = na[su];
+                    if next_s != NONE && dp[su] > 0 {
+                        out.cur = next_s;
+                        out.rem = dp[su];
+                        out.active = true;
+                    }
                 }
             }
+            *dst = out;
         });
     }
 
-    let mut active_flags = vec.Vec::<bool>.with_capacity(nq);
+    let mut decl = col.filled(nq, NONE);
+    let mut ambig = col.filled(nq, false);
+    let mut active_flags = col.filled(nq, false);
     {
-        let au = active_u.as_slice();
-        for q in 0..nq {
-            active_flags.push(au[q].load() != 0);
-        }
+        let ss = states.as_slice();
+        thread.par_for_mut(decl.as_mut_slice(), fn(q: usize, dst: &mut u32) {
+            *dst = ss[q].decl;
+        });
+        thread.par_for_mut(ambig.as_mut_slice(), fn(q: usize, dst: &mut bool) {
+            *dst = ss[q].ambig;
+        });
+        thread.par_for_mut(active_flags.as_mut_slice(), fn(q: usize, dst: &mut bool) {
+            *dst = ss[q].active;
+        });
     }
-    let mut active = select.indices(active_flags.as_slice());
+    let mut active = select.select(states.as_slice(), active_flags.as_slice());
     let mut walk_rounds: u32 = 0;
 
     // Bounded level-matching rounds along compressed active parent links.
     while active.len() > 0 {
         walk_rounds = walk_rounds + 1;
         let na_len = active.len();
-        let nca = chunk_count(na_len, ch);
         {
-            let act = active.as_slice();
             let qm = queries.sym.as_slice();
             let qp = queries.pos.as_slice();
             let na = jumps.next_active.as_slice();
-            let od = out_decl.as_slice();
-            let oa = out_ambig.as_slice();
-            let cs = cur_scope.as_slice();
-            let rs = rem_steps.as_slice();
-            let au = active_u.as_slice();
-            thread.par_for(0, nca, fn(c: usize) {
-                let lo = c * ch;
-                let hi = if na_len - lo < ch then na_len else lo + ch;
-                for idx_a in lo..hi {
-                    let q = act[idx_a] as usize;
-                    let sym = qm[q];
-                    let pos = qp[q];
-                    let mut cur = cs[q].load();
-                    let mut rem = rs[q].load();
-                    let mut step: usize = 0;
-                    let mut done = false;
-                    while step < bsteps && cur != NONE && rem > 0 {
-                        let (d, amb) = table.lookup(cur, sym, pos);
-                        if d != NONE {
-                            od[q].store(d);
-                            oa[q].store(if amb then 1u32 else 0u32);
-                            done = true;
-                            break;
-                        }
-                        cur = na[cur as usize];
-                        rem = rem - 1;
-                        step = step + 1;
+            thread.par_for_mut(active.as_mut_slice(), fn(_idx_a: usize, st: &mut QueryState) {
+                let q = st.q as usize;
+                let sym = qm[q];
+                let pos = qp[q];
+                let mut cur = st.cur;
+                let mut rem = st.rem;
+                let mut step: usize = 0;
+                let mut done = false;
+                while step < bsteps && cur != NONE && rem > 0 {
+                    let (d, amb) = table.lookup(cur, sym, pos);
+                    if d != NONE {
+                        st.decl = d;
+                        st.ambig = amb;
+                        done = true;
+                        break;
                     }
-                    if done || cur == NONE || rem == 0 {
-                        au[q].store(0);
-                        cs[q].store(NONE);
-                    } else {
-                        cs[q].store(cur);
-                        rs[q].store(rem);
-                    }
+                    cur = na[cur as usize];
+                    rem = rem - 1;
+                    step = step + 1;
+                }
+                if done || cur == NONE || rem == 0 {
+                    st.active = false;
+                    st.cur = NONE;
+                    st.rem = 0;
+                } else {
+                    st.cur = cur;
+                    st.rem = rem;
                 }
             });
         }
-        let mut keep_next = vec.Vec::<bool>.with_capacity(na_len);
+        let mut keep_next = col.filled(na_len, false);
+        let mut done_hit = col.filled(na_len, false);
         {
             let act = active.as_slice();
-            let au = active_u.as_slice();
-            for idx_a in 0..na_len {
-                keep_next.push(au[act[idx_a] as usize].load() != 0);
+            thread.par_for_mut(keep_next.as_mut_slice(), fn(idx_a: usize, dst: &mut bool) {
+                *dst = act[idx_a].active;
+            });
+            thread.par_for_mut(done_hit.as_mut_slice(), fn(idx_a: usize, dst: &mut bool) {
+                let st = act[idx_a];
+                *dst = !st.active && st.decl != NONE;
+            });
+        }
+        let resolved = select.select(active.as_slice(), done_hit.as_slice());
+        let nr = resolved.len();
+        if nr > 0 {
+            let mut rq = col.filled(nr, 0u32);
+            let mut rd = col.filled(nr, NONE);
+            let mut ra = col.filled(nr, false);
+            {
+                let rs = resolved.as_slice();
+                thread.par_for_mut(rq.as_mut_slice(), fn(j: usize, dst: &mut u32) {
+                    *dst = rs[j].q;
+                });
+                thread.par_for_mut(rd.as_mut_slice(), fn(j: usize, dst: &mut u32) {
+                    *dst = rs[j].decl;
+                });
+                thread.par_for_mut(ra.as_mut_slice(), fn(j: usize, dst: &mut bool) {
+                    *dst = rs[j].ambig;
+                });
             }
+            perm.scatter(decl.as_mut_slice(), rq.as_slice(), rd.as_slice());
+            perm.scatter(ambig.as_mut_slice(), rq.as_slice(), ra.as_slice());
         }
         active = select.select(active.as_slice(), keep_next.as_slice());
     }
 
-    let mut decl = vec.Vec::<u32>.with_capacity(nq);
-    let mut ambig = vec.Vec::<bool>.with_capacity(nq);
-    let mut miss = vec.Vec::<bool>.with_capacity(nq);
+    let mut miss = col.filled(nq, false);
     {
-        let od = out_decl.as_slice();
-        let oa = out_ambig.as_slice();
-        for q in 0..nq {
-            let d = od[q].load();
-            decl.push(d);
-            ambig.push(oa[q].load() != 0);
-            miss.push(d == NONE);
-        }
+        let ds = decl.as_slice();
+        thread.par_for_mut(miss.as_mut_slice(), fn(q: usize, dst: &mut bool) {
+            *dst = ds[q] == NONE;
+        });
     }
 
     let mut diags = ResolveDiag.new();
     diags.extend_from(dup_diags);
     let miss_ids = select.indices(miss.as_slice());
-    {
+    let nm = miss_ids.len();
+    if nm > 0 {
         let ms = miss_ids.as_slice();
-        let qf = queries.file.as_slice();
-        let qo = queries.off.as_slice();
-        let qs = queries.scope_id.as_slice();
-        let qm = queries.sym.as_slice();
-        for j in 0..ms.len() {
-            let q = ms[j] as usize;
-            diags.append_row(DIAG_UNRESOLVED, qf[q], qo[q], qs[q], qm[q], q as% u32);
-        }
+        let miss_diags = ResolveDiag.{
+            code: col.filled(nm, DIAG_UNRESOLVED),
+            file: perm.gather(queries.file.as_slice(), ms),
+            off: perm.gather(queries.off.as_slice(), ms),
+            scope_id: perm.gather(queries.scope_id.as_slice(), ms),
+            sym: perm.gather(queries.sym.as_slice(), ms),
+            extra: miss_ids,
+        };
+        diags.extend_from(&miss_diags);
     }
 
     return ResolveResult.{
