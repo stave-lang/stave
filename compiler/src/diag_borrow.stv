@@ -24,8 +24,41 @@ import source;
 import tc_rows;
 import ir.types;
 import std.mem;
+import std.thread;
 import std.vec;
 import text;
+
+const MIN_PAR_BODIES: usize = 16;
+
+struct BorrowJob {
+    body: usize,
+    unsolved: bool,
+    ck: Option<mir_check.CheckOut>,
+    fl: Option<mir_loans.Flow>,
+}
+
+fn run_borrow_job(
+    job: &mut BorrowJob,
+    m: &mir.Mir,
+    dg: &mir_ext.MirDiag,
+    ek: &bkinds_ext.ExtKinds,
+    t: &lex.Tokens,
+    tree: &ast.Ast,
+    want_borrow: bool,
+    want_flow: bool,
+    want_dumps: bool,
+) {
+    let mut fl = mir_loans.solve_body(m, dg, ek, job.body, mir_loans.MAX_ROUNDS);
+    let ck = mir_check.check_body_at(m, dg, ek, &mut fl, t, tree, want_borrow, want_flow);
+    job.unsolved = fl.unsolved;
+    let has_findings = ck.findings.len() > 0;
+    if has_findings {
+        job.fl = Option.Some(fl);
+    }
+    if want_dumps || has_findings {
+        job.ck = Option.Some(ck);
+    }
+}
 
 const NONE: u32 = diag_borrow_sub.NONE;
 
@@ -597,6 +630,8 @@ pub fn run_pass(
     let mut ck = if want_dumps then vec.Vec::<mir_check.CheckOut>.with_capacity(nb) else vec.Vec::<mir_check.CheckOut>.new();
     let bsrc = diag_borrow_sub.Src.{ m: m, md: dg, ek: ek, ds: ds, nm: nm, tab: &sg.cx.tab, mem_k: c.tq.mem_k.as_slice(), mem_d: c.tq.mem_d.as_slice(), tree: tree, t: t, mate: cut.mate.as_slice(), lx: lx, set: set };
     let mut unsolved = false;
+    let mut job_of = col.filled(nb, mir.NONE);
+    let mut jobs = vec.Vec::<BorrowJob>.new();
     let mut bi: usize = 0;
     while bi < nb {
         let top = bi;
@@ -604,34 +639,63 @@ pub fn run_pass(
         while end < nb && m.k.as_slice()[end] != mir.NONE { end = end + 1; }
         bi = end;
         if end == top + 1 && !want_dumps && m.state.as_slice()[top] != mir.S_OK { continue; }
-        let mut fls = vec.Vec::<mir_loans.Flow>.with_capacity(end - top);
-        let mut cks = vec.Vec::<mir_check.CheckOut>.with_capacity(end - top);
-        let mut bad = false;
         for x in top..end {
             if m.state.as_slice()[x] == mir.S_OK {
-                let mut fl_x = mir_loans.solve_body(m, dg, ek, x, mir_loans.MAX_ROUNDS);
-                let ck_x = mir_check.check_body_at(m, dg, ek, &mut fl_x, t, tree, want_borrow, want_flow);
-                if fl_x.unsolved { bad = true; }
-                fls.push(fl_x);
-                cks.push(ck_x);
-            } else {
-                fls.push(mir_loans.solve_body(m, dg, ek, x, 0));
-                cks.push(mir_check.empty_check(false, false));
+                job_of.as_mut_slice()[x] = jobs.len() as% u32;
+                jobs.push(BorrowJob.{ body: x, unsolved: false, ck: Option.None, fl: Option.None });
             }
+        }
+    }
+    if jobs.len() < MIN_PAR_BODIES {
+        for ji in 0..jobs.len() {
+            run_borrow_job(&mut jobs.as_mut_slice()[ji], m, dg, ek, t, tree, want_borrow, want_flow, want_dumps);
+        }
+    } else {
+        thread.par_for_mut(jobs.as_mut_slice(), fn(_i: usize, job: &mut BorrowJob) {
+            run_borrow_job(job, m, dg, ek, t, tree, want_borrow, want_flow, want_dumps);
+        });
+    }
+    bi = 0;
+    while bi < nb {
+        let top = bi;
+        let mut end = bi + 1;
+        while end < nb && m.k.as_slice()[end] != mir.NONE { end = end + 1; }
+        bi = end;
+        if end == top + 1 && !want_dumps && m.state.as_slice()[top] != mir.S_OK { continue; }
+        let mut bad = false;
+        for x in top..end {
+            let ji = job_of.as_slice()[x];
+            if ji != mir.NONE && jobs.as_slice()[ji as usize].unsolved { bad = true; }
         }
         if bad {
             unsolved = true;
+            for x in top..end {
+                let ji = job_of.as_slice()[x];
+                if ji != mir.NONE { jobs.as_mut_slice()[ji as usize].fl = Option.None; }
+            }
         } else {
-            for k in 0..(end - top) {
-                let x = top + k;
-                if m.state.as_slice()[x] == mir.S_OK {
-                    borrow_body(d, &bsrc, sg, x, &mut fls.as_mut_slice()[k], &cks.as_slice()[k]);
+            for x in top..end {
+                let ji = job_of.as_slice()[x];
+                if ji == mir.NONE { continue; }
+                let job = &mut jobs.as_mut_slice()[ji as usize];
+                match (&mut job.fl, &job.ck) {
+                    (Option.Some(fl_x), Option.Some(ck_x)) => { borrow_body(d, &bsrc, sg, x, fl_x, ck_x); }
+                    _ => {}
                 }
+                job.fl = Option.None;
             }
         }
         if want_dumps {
-            for k in 0..(end - top) {
-                ck.push(mem.replace(&mut cks.as_mut_slice()[k], mir_check.empty_check(false, false)));
+            for x in top..end {
+                let ji = job_of.as_slice()[x];
+                if ji == mir.NONE {
+                    ck.push(mir_check.empty_check(false, false));
+                } else {
+                    match mem.replace(&mut jobs.as_mut_slice()[ji as usize].ck, Option.None) {
+                        Option.Some(ck_x) => { ck.push(ck_x); }
+                        Option.None => { ck.push(mir_check.empty_check(false, false)); }
+                    }
+                }
             }
         }
     }

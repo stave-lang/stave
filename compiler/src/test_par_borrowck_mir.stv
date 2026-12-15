@@ -1,0 +1,121 @@
+// Parallel MIR lowering (`mb.build_diag`) and borrow checking (`diag_borrow.run_pass`) parity
+// tests: programs exceeding `MIN_PAR_DECLS` / `MIN_PAR_BODIES` with closures, `?` on `Option` and
+// `Result`, pattern/guard `MirDiag` byte pools, borrow conflicts, and refused/error bodies.
+import bkinds;
+import bkinds_ext;
+import captures;
+import diag;
+import diag_borrow;
+import diag_out;
+import dump;
+import dump_mir;
+import kinds;
+import mb;
+import mir;
+import mir_ext;
+import sigs;
+import stmts;
+import test_kit;
+import text;
+import typeck;
+import prims.col;
+import std.debug;
+import std.mem;
+import std.string;
+import std.vec;
+
+const CORE: &str = "pub trait Copy {}\npub trait Drop {\n    fn drop(&mut self);\n}\npub trait Flat {}\npub trait Frozen {}\npub enum Option<T: view> { None, Some(T) }\nimpl<T: Copy + view> Copy for Option<T> {}\npub enum Result<T: view, E: view> { Ok(T), Err(E) }\nimpl<T: Copy + view, E: Copy + view> Copy for Result<T, E> {}\n";
+const CELL: &str = "pub struct UnsafeCell<T> {\n    pub v: T,\n}\n";
+
+fn build_large_src() -> string.String {
+    let mut s = string.String.from_str(
+        "import std.cell;\nstruct D { pub id: u32 }\nimpl Drop for D {\n    fn drop(&mut self) {}\n}\nstruct S { pub d: D, pub n: u32 }\nstruct W { pub c: cell.UnsafeCell<u32>, pub k: u32 }\nfn mkd(v: u32) -> D { return D.{ id: v }; }\nfn mks(v: u32) -> S { return S.{ d: mkd(v), n: v }; }\nfn opt_ok(v: u32) -> Option<u32> { return Option.Some(v); }\nfn res_ok(v: u32) -> Result<u32, u32> { return Result.Ok(v); }\n",
+    );
+    for i in 0u32..40 {
+        let line = f"fn ok_fn_{i}(v: u32) -> Result<u32, u32> \{\n    let a = opt_ok(v);\n    let b = match a \{\n        Option.Some(x) => x,\n        Option.None => 0,\n    };\n    let mut k = b;\n    let cls = fn(d: u32) -> u32 \{ return k + d; };\n    let c = res_ok(cls(1))?;\n    let d_opt = if c > 0 then opt_ok(c) else Option.None;\n    match d_opt \{\n        Option.Some(_) => \{ return Result.Ok(c); }\n        Option.None => \{}\n    }\n    return Result.Err(1);\n}\n";
+        s.push_str(line.as_str());
+    }
+    for i in 0u32..6 {
+        let c1 = f"fn bad_borrow_{i}() -> u32 \{\n    let mut x: u32 = {i};\n    let r = &x;\n    x = 9;\n    return *r;\n}\n";
+        let c2 = f"fn bad_move_{i}(s: S) -> D \{\n    return s.d;\n}\n";
+        let c3 = f"fn bad_guard_{i}(w: W) -> u32 \{\n    match w \{\n        wb if wb.k > 0 => \{ return wb.k; }\n        _ => \{ return 0; }\n    }\n}\n";
+        let c4 = f"fn bad_closure_{i}() -> u32 \{\n    let mut x: u32 = 1;\n    let f = fn() -> u32 \{ return x; };\n    x = 2;\n    return f();\n}\n";
+        let c5 = f"fn bad_type_{i}(a: u32) -> bool \{ return a; }\n";
+        s.push_str(c1.as_str());
+        s.push_str(c2.as_str());
+        s.push_str(c3.as_str());
+        s.push_str(c4.as_str());
+        s.push_str(c5.as_str());
+    }
+    s.push_str("fn opt_try(v: u32) -> Option<u32> {\n    let x = opt_ok(v)?;\n    return Option.Some(x + 1);\n}\nfn main() -> i32 { return 0; }\n");
+    return s;
+}
+
+fn run_pipeline(src: &str) -> (vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8>, vec.Vec<u8>, usize) {
+    let mut k = test_kit.kit();
+    let pm = k.package("main", false, true, false);
+    let ps = k.package("std", true, false, false);
+    k.dep(pm, "std", ps);
+    k.file(pm, "main", src);
+    k.file(ps, "core", CORE);
+    k.file(ps, "cell", CELL);
+    let o = k.run();
+    let mut sg = sigs.build(&o.fl, &o.md, &o.ds, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, &o.res);
+    let (_, order) = dump.sigs_order(&sg, &o.ds);
+    let _ = kinds.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, order.as_slice());
+    let mut tc = typeck.build(&mut sg, &o.ds, &o.fl, &o.md, &o.nm, &o.set, &o.toks, &o.cut, &o.tree, true, sigs.baseline(mem.str_bytes("x86_64-linux")));
+    let st = stmts.build(&o.nm, &o.toks, &o.cut, &o.tree);
+    let bk = bkinds.build(&mut tc, &mut sg, &o.ds, &o.md, &o.tree);
+    let cp = captures.build(&sg, &o.ds, &o.set, &o.toks, &o.cut, &o.tree, &tc);
+    let (m, dg) = mb.build_diag(&sg, &o.ds, &o.nm, &o.toks, &o.cut, &o.tree, &tc, &st, &cp, &bk, true, &o.set);
+    let ek = bkinds_ext.build_ext(&bk, &tc.tq, &sg, &o.ds, &o.nm);
+    let mut d = diag.Diags.new();
+    let mut flow_out: Option<vec.Vec<u8>> = Option.None;
+    let mut borrow_out: Option<vec.Vec<u8>> = Option.None;
+    let unsolved = diag_borrow.run_pass(&mut d, &m, &dg, &ek, &sg, &o.ds, &o.nm, &tc, &o.tree, &o.toks, &o.cut, &o.lx, &o.set, true, true, &mut flow_out, &mut borrow_out);
+    debug.assert(!unsolved, "expected all bodies to solve");
+    debug.assert(!d.bad.get(), "expected valid borrow diagnostics");
+    for b in 0..m.bodies() {
+        if m.k.as_slice()[b] != mir.NONE {
+            let par = m.parent.as_slice()[b];
+            debug.assert(par != mir.NONE && (par as usize) < b && m.decl.as_slice()[par as usize] == m.decl.as_slice()[b], "closure parent links to enclosing decl body after segment append");
+        } else {
+            let decl = m.decl.as_slice()[b] as usize;
+            debug.assert(m.of_decl.as_slice()[decl] == b as% u32, "of_decl points to body after segment append");
+        }
+        let blo = dg.lo(b, mir_ext.DP_BAD_MOVE);
+        let bhi = dg.hi(b, mir_ext.DP_BAD_MOVE);
+        for r in blo..bhi {
+            debug.assert(dg.bm_pat_lo.as_slice()[r] <= dg.bm_pat_hi.as_slice()[r] && dg.bm_pat_hi.as_slice()[r] as usize <= dg.pat_bytes.len(), "bm_pat offsets stay inside pat_bytes");
+        }
+        let glo = dg.lo(b, mir_ext.DP_GUARD_EFF);
+        let ghi = dg.hi(b, mir_ext.DP_GUARD_EFF);
+        for r in glo..ghi {
+            debug.assert(dg.ge_wit_lo.as_slice()[r] <= dg.ge_wit_hi.as_slice()[r] && dg.ge_wit_hi.as_slice()[r] as usize <= dg.wit_bytes.len(), "ge_wit offsets stay inside wit_bytes");
+        }
+    }
+    let mir_txt = dump_mir.mir_txt_diag(&m, &dg, &sg, &o.ds, &o.cut, &o.toks, &o.tree);
+    let mut ft = diag_out.FileTable.sources();
+    ft.rank = col.iota(o.set.files());
+    ft.nsrc = o.set.files();
+    for f in 0..ft.nsrc { ft.path.push(o.fl.module.get_ref(f).as_bytes()); }
+    let rows = d.order(ft.rank.as_slice());
+    let json = diag_out.render(&d, rows.as_slice(), &ft, &o.set, true);
+    return (mir_txt, flow_out.unwrap(), borrow_out.unwrap(), json, m.bodies());
+}
+
+test fn parallel_mb_and_diag_borrow_are_deterministic_and_complete() {
+    let src = build_large_src();
+    let (mir1, flow1, bor1, json1, nb1) = run_pipeline(src.as_str());
+    let (mir2, flow2, bor2, json2, nb2) = run_pipeline(src.as_str());
+    debug.assert(nb1 >= 100 && nb1 == nb2, "expected >= 100 MIR bodies across parallel threshold");
+    debug.assert(text.eq(mir1.as_slice(), mir2.as_slice()), "MIR dump must be deterministic");
+    debug.assert(text.eq(flow1.as_slice(), flow2.as_slice()), "flow dump must be deterministic");
+    debug.assert(text.eq(bor1.as_slice(), bor2.as_slice()), "borrow dump must be deterministic");
+    debug.assert(text.eq(json1.as_slice(), json2.as_slice()), "borrow diagnostics JSON must be deterministic");
+    debug.assert(test_kit.has(json1.as_slice(), "\"code\":\"E0501\""), "expected E0501 across parallel borrowck");
+    debug.assert(test_kit.has(json1.as_slice(), "\"code\":\"E0504\""), "expected E0504 across parallel borrowck");
+    debug.assert(test_kit.has(json1.as_slice(), "\"code\":\"E0505\""), "expected E0505 across parallel borrowck");
+    debug.assert(test_kit.has(json1.as_slice(), "cannot move `s.d`"), "expected MirDiag BM_PART pattern text");
+    debug.assert(test_kit.has(json1.as_slice(), "`UnsafeCell` (interior mutability)"), "expected MirDiag GE_BIND witness text");
+}
