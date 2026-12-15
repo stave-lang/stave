@@ -204,18 +204,24 @@ pub fn block() -> *mut Block {
     return addr as *mut Block;
 }
 
-pub fn tls_block() -> *mut Block {
-    let st = get();
-    let ready = unsafe("st is STATE; tls_ready is published before workers run") ld_acquire_gpu_u32(&(*st).tls_ready as *const u32 as usize);
-    if ready == 0 {
-        return 0usize as *mut Block;
-    }
+// This thread's own block, or null for a thread that has none: `block()` gives such a thread
+// the shared scratch block, which is written by every such thread at once and so is never read.
+pub fn own_block() -> *mut Block {
     let b = block();
     let fb = unsafe("only comparing against the address of FALLBACK_BLOCK") &mut FALLBACK_BLOCK as *mut Block as usize;
     if (b as usize) == fb {
         return 0usize as *mut Block;
     }
     return b;
+}
+
+pub fn tls_block() -> *mut Block {
+    let st = get();
+    let ready = unsafe("st is STATE; tls_ready is published before workers run") ld_acquire_gpu_u32(&(*st).tls_ready as *const u32 as usize);
+    if ready == 0 {
+        return 0usize as *mut Block;
+    }
+    return own_block();
 }
 
 pub fn this_thread() -> *mut Block {

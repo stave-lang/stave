@@ -33,3 +33,20 @@ test fn state_block_lookup_never_falls_back_for_workers() {
     debug.assert(state_core.block_addr_for(64, main_addr, blocks_ptr, count, 0, stride) == blocks_ptr + 2 * stride, "per-warp valid slot");
     debug.assert(state_core.tls_block_addr_for(0, 64, main_addr, blocks_ptr, count, 0, stride) == 0, "per-warp tls_ready == 0 returns null");
 }
+
+test fn panic_owner_tokens_are_distinct_per_thread() {
+    // Threads with their own block: main (id 0) and slots 1..
+    let main_tok = state_core.panic_owner(true, 0, 0);
+    debug.assert(main_tok != 0, "a token is never the free value 0");
+    debug.assert(state_core.panic_owner(true, 0, 0) == main_tok, "same thread, same token");
+    // Threads sharing the scratch block: one token each, none equal to a block thread's.
+    for f in 1usize..200 {
+        let t = state_core.panic_owner(false, 0, f);
+        debug.assert(t != 0 && t != main_tok, "no-block thread differs from main");
+        debug.assert(t == state_core.panic_owner(false, 0, f), "no-block thread: same token twice");
+        debug.assert(t != state_core.panic_owner(false, 0, f + 1), "no-block threads differ");
+        for id in 0u64..200 {
+            debug.assert(t != state_core.panic_owner(true, id, f), "no-block thread differs from every slot thread");
+        }
+    }
+}

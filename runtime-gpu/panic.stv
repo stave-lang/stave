@@ -4,6 +4,7 @@
 // op 41 (`panic_report`) with the ErrorRecord in `inline_out`, and halts in a sleep loop until
 // the host shim exits 101 (never executing PTX `trap`, which would poison the CUDA context).
 
+import core.src.state_core;
 import core.src.wire;
 import runtime.atomic;
 import runtime.config;
@@ -46,7 +47,7 @@ pub fn set_user_site(site: u32) {
 }
 
 pub fn user_site() -> u32 {
-    let b = state.block();
+    let b = state.own_block();
     if (b as usize) == 0 {
         return SITE_NONE;
     }
@@ -54,7 +55,7 @@ pub fn user_site() -> u32 {
 }
 
 pub fn thread_id() -> u64 {
-    let b = state.block();
+    let b = state.own_block();
     if (b as usize) == 0 {
         return state.flat_thread_id() as u64;
     }
@@ -89,7 +90,13 @@ pub fn site_row(site: u32) -> usize {
 
 fn begin() {
     let st = state.get();
-    let me = thread_id() +% 1;
+    let b = state.own_block();
+    let has_block = (b as usize) != 0;
+    let mut btid = 0u64;
+    if has_block {
+        btid = unsafe("b is this thread's block; only this thread uses it") (*b).thread_id;
+    }
+    let me = state_core.panic_owner(has_block, btid, state.flat_thread_id());
     let w = unsafe("st is STATE; only the field address is taken") &mut (*st).panicking as *mut u64;
     let prev = unsafe("w is the 8-byte aligned panicking word") atomic.cas_u64(w, 0, me);
     if prev == 0 {

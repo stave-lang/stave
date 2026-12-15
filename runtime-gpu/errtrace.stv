@@ -12,7 +12,7 @@ pub struct Trace {
 const RING_MASK: usize = state.NRING - 1;
 
 pub fn restart(site: u32) {
-    let b = state.block();
+    let b = state.own_block();
     if (b as usize) == 0 {
         return;
     }
@@ -23,7 +23,7 @@ pub fn restart(site: u32) {
 }
 
 pub fn push(site: u32) {
-    let b = state.block();
+    let b = state.own_block();
     if (b as usize) == 0 {
         return;
     }
@@ -41,7 +41,7 @@ pub fn clear() {
 }
 
 pub fn save() -> Trace {
-    let b = state.block();
+    let b = state.own_block();
     if (b as usize) == 0 {
         return Trace.{
             origin: state.NO_SITE,
@@ -59,7 +59,7 @@ pub fn save() -> Trace {
 }
 
 pub fn restore(t: &Trace) {
-    let b = state.block();
+    let b = state.own_block();
     if (b as usize) == 0 {
         return;
     }
