@@ -1955,7 +1955,7 @@ test fn gpu_sm86_links_dynamic_elf_with_manifest_config_and_errors_on_missing_sh
     miss_opts.shim_path = Option.Some(string.String.from_str("/tmp/nonexistent-stave-gpu-shim-0.1.0"));
     match ir_build.emit_and_link_with(&ld.m, &empty_gpu, Option.None, Option.None, miss_opts, &mut missing_err, &mut em_miss) {
         Result.Err(code) => {
-            debug.assert(code == ir_build.EXIT_BUG && test_kit.has(missing_err.as_slice(), "internal compiler error") && test_kit.has(missing_err.as_slice(), "nonexistent-stave-gpu-shim"), "missing shim exits 3 naming path");
+            debug.assert(code == ir_build.EXIT_USAGE && test_kit.has(missing_err.as_slice(), "stave: cannot read GPU host shim /tmp/nonexistent-stave-gpu-shim-0.1.0: ") && !test_kit.has(missing_err.as_slice(), "internal compiler error"), "missing shim exits 2 naming path");
         }
         Result.Ok(_) => { debug.assert(false, "expected missing shim error"); }
     }
@@ -1966,6 +1966,20 @@ test fn gpu_sm86_links_dynamic_elf_with_manifest_config_and_errors_on_missing_sh
     io.create_dir_all(shim_dir.as_str()).unwrap();
     let shim_elf = synthetic_dynamic_shim_elf();
     io.write_file(shim_file.as_str(), shim_elf.as_slice()).unwrap();
+
+    let junk_file = f"{shim_dir}/junk";
+    io.write_file(junk_file.as_str(), mem.str_bytes("not an elf")).unwrap();
+    let mut junk_err = vec.Vec::<u8>.new();
+    match ir_build.read_shim(junk_file.as_str(), &mut junk_err) {
+        Result.Err(code) => { debug.assert(code == ir_build.EXIT_USAGE && test_kit.has(junk_err.as_slice(), "stave: invalid GPU host shim ") && test_kit.has(junk_err.as_slice(), "ELF"), "garbage shim exits 2"); }
+        Result.Ok(_) => { debug.assert(false, "garbage shim accepted"); }
+    }
+    let _ = io.remove_file(junk_file.as_str());
+    let mut dir_err = vec.Vec::<u8>.new();
+    match ir_build.read_shim(shim_dir.as_str(), &mut dir_err) {
+        Result.Err(code) => { debug.assert(code == ir_build.EXIT_USAGE && test_kit.has(dir_err.as_slice(), "stave: cannot read GPU host shim "), "directory as shim exits 2"); }
+        Result.Ok(_) => { debug.assert(false, "directory accepted as shim"); }
+    }
 
     let mut opts = ir_build.GpuBuildOpts.default();
     opts.cfg = manifest_check.GpuConfig.{ heap_max_is_percent: false, heap_max_val: 2u64 * 1024 * 1024 * 1024, block_r: 512, poll_busy: true };
@@ -1981,6 +1995,12 @@ test fn gpu_sm86_links_dynamic_elf_with_manifest_config_and_errors_on_missing_sh
     match ir_build.emit_and_link_with(&ld.m, &empty_gpu, Option.None, Option.None, ac_opts, &mut ac_err, &mut em_ac) {
         Result.Err(code) => { debug.assert(code == ir_build.EXIT_USAGE && test_kit.has(ac_err.as_slice(), "stave: `codegen` is not implemented yet for this program: --alloc-check: "), "--alloc-check refused on gpu-sm86"); }
         Result.Ok(_) => { debug.assert(false, "--alloc-check must be refused"); }
+    }
+    let mut bare_err = vec.Vec::<u8>.new();
+    let mut em_bare = ir_build.Emit.new();
+    match ir_build.emit_and_link_with(&ld.m, &empty_gpu, Option.None, Option.None, ir_build.GpuBuildOpts.default(), &mut bare_err, &mut em_bare) {
+        Result.Err(code) => { debug.assert(code == ir_build.EXIT_BUG && test_kit.has(bare_err.as_slice(), "internal compiler error: a gpu-sm86 link reached codegen without a host shim"), "no shim and no image_only: exit 3"); }
+        Result.Ok(_) => { debug.assert(false, "bare .stave.gpu image returned as an executable"); }
     }
 
     let mut ok_err = vec.Vec::<u8>.new();

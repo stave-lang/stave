@@ -131,14 +131,18 @@ pub fn section_count(elf_bytes: &[u8]) -> Result<u16, string.String> {
     return Result.Ok(m.shnum);
 }
 
-// Appends `.stave.gpu` with `section_bytes` to `shim_bytes`, rewriting the section header table
-// cleanly and deterministically. Refuses if `.stave.gpu` already exists.
-pub fn embed_bytes(shim_bytes: &[u8], section_bytes: &[u8]) -> Result<vec.Vec<u8>, string.String> {
+// Whether `shim_bytes` is a shim `embed_bytes` takes: an ELF64 little-endian file with a section
+// header table, room for one more section, and no `.stave.gpu` section. Err: why not.
+pub fn check_shim(shim_bytes: &[u8]) -> Result<(), string.String> {
+    let _ = shim_meta(shim_bytes)?;
+    return Result.Ok(());
+}
+
+fn shim_meta(shim_bytes: &[u8]) -> Result<ElfShMeta, string.String> {
     let m = parse_elf64_shdrs(shim_bytes)?;
     if m.shnum >= SHN_LORESERVE - 1 {
         return Result.Err(string.String.from_str("shim ELF has too many section headers"));
     }
-
     let strtab = &shim_bytes[m.shstr_off..m.shstr_off + m.shstr_size];
     let sec_name = mem.str_bytes(gpu_program_image.SECTION_NAME);
     for idx in 0..(m.shnum as usize) {
@@ -148,13 +152,22 @@ pub fn embed_bytes(shim_bytes: &[u8], section_bytes: &[u8]) -> Result<vec.Vec<u8
             return Result.Err(string.String.from_str("ELF already contains a .stave.gpu section"));
         }
     }
+    if m.shstr_size > 0xFFFF_FFFE - sec_name.len() - 2 {
+        return Result.Err(string.String.from_str(".shstrtab exceeds 32-bit offsets"));
+    }
+    return Result.Ok(m);
+}
+
+// Appends `.stave.gpu` with `section_bytes` to `shim_bytes`, rewriting the section header table
+// cleanly and deterministically. Refuses a shim `check_shim` refuses.
+pub fn embed_bytes(shim_bytes: &[u8], section_bytes: &[u8]) -> Result<vec.Vec<u8>, string.String> {
+    let m = shim_meta(shim_bytes)?;
+    let strtab = &shim_bytes[m.shstr_off..m.shstr_off + m.shstr_size];
+    let sec_name = mem.str_bytes(gpu_program_image.SECTION_NAME);
 
     let sh_end = m.shoff + (m.shnum as usize) * SHDR_SIZE;
     let shdrs_at_eof = sh_end == shim_bytes.len();
     let strtab_before_sh = shdrs_at_eof && align_up_usize(m.shstr_off + m.shstr_size, 8) == m.shoff;
-    if m.shstr_size > 0xFFFF_FFFE - sec_name.len() - 2 {
-        return Result.Err(string.String.from_str(".shstrtab exceeds 32-bit offsets"));
-    }
 
     let prefix_end = if strtab_before_sh then (m.shstr_off + m.shstr_size) else if shdrs_at_eof then m.shoff else shim_bytes.len();
     let extra_cap = m.shstr_align + sec_name.len() + 1 + section_bytes.len() + ((m.shnum as usize) + 1) * SHDR_SIZE + 32;

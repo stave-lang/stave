@@ -90,6 +90,7 @@ import ir.canon;
 import ir.model;
 import ir.print;
 import ir.types;
+import obj.shim_locate;
 import prims.ragged;
 import prims.search;
 import std.env;
@@ -152,13 +153,15 @@ pub struct Cli {
     pub timings: bool,
     // `--alloc-check`: device allocator red-zone/leak checks (gpu-sm86 only)
     pub alloc_check: bool,
+    // gpu-sm86: codegen returns the bare `.stave.gpu` image; set only by `build_root`, which links it
+    pub gpu_image_only: bool,
     // `stage1 build` and `stage1 check`: make the lines of the summary (`BuildOut.lines`)
     pub summary: bool,
 }
 
 impl Cli {
     pub fn defaults(is_build: bool) -> Cli {
-        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, summary: false };
+        return Cli.{ is_build: is_build, tests: false, conformance: false, parse_only: false, emit: false, help: false, version: false, release: false, root: string.String.from_str("."), raw_root: vec.Vec::<u8>.new(), out: Option.None, dump: string.String.new(), dump_dir: string.String.new(), target: string.String.from_str("x86_64-linux"), json: false, dumps: 0, effects: false, read_ns: 0, timings: false, alloc_check: false, gpu_image_only: false, summary: false };
     }
 
     pub fn wants(&self, bit: u32) -> bool {
@@ -1151,6 +1154,7 @@ fn lower_and_emit(
                 timings: cli.timings,
                 alloc_check: cli.alloc_check,
                 shim_path: Option.None,
+                image_only: cli.gpu_image_only,
             };
             match ir_build.emit_and_link_with(&module, &gpu_data, wasm_init, wasm_max, gpu_opts, ir_err, &mut em) {
                 Result.Ok(eb) => {
@@ -1927,7 +1931,64 @@ pub fn build_root(cli: &mut Cli, target: &files.Target) -> Result<BuildOut, stri
     let fl = files.discover_bytes(root_bytes, std_dir.as_str(), runtime_dir.as_str(), target);
     let set = source.read_all(&fl);
     cli.read_ns = time.now_ns() - t_read;
-    return Result.Ok(execute_set(cli, &fl, &set, target));
+    cli.gpu_image_only = bytes.is_gpu_target(tr);
+    let mut res = execute_set(cli, &fl, &set, target);
+    if bytes.is_gpu_target(tr) && res.code == fmt_cmd.EXIT_OK && res.has_elf && !cli.emit { link_gpu(&mut res, lib.as_str()); }
+    return Result.Ok(res);
+}
+
+// Links the `.stave.gpu` image of a `gpu-sm86` build (`res.elf`) into the host shim; on failure
+// `res` keeps no executable and gets the exit status and message.
+fn link_gpu(res: &mut BuildOut, lib: &str) {
+    let mut err = vec.Vec::<u8>.new();
+    let mut code = fmt_cmd.EXIT_OK;
+    match gpu_shim(lib, &mut err) {
+        Result.Ok(shim) => {
+            match ir_build.link_shim(shim.as_slice(), res.elf.as_slice(), &mut err) {
+                Result.Ok(elf) => {
+                    res.elf = elf;
+                    return;
+                }
+                Result.Err(c) => { code = c; }
+            }
+        }
+        Result.Err(c) => { code = c; }
+    }
+    res.code = code;
+    res.has_elf = false;
+    res.elf = vec.Vec::<u8>.new();
+    res.err.extend_from_slice(err.as_slice());
+}
+
+// The host shim of a `gpu-sm86` executable: the prebuilt `gpu-shim-<version>` when
+// `STAVE_SHIM_DIR` is set or one is installed beside the compiler, else one built (release) from
+// the library directory's `runtime-gpu/shim`. Err: the exit status, its message in `err`.
+fn gpu_shim(lib: &str, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    let rt_gpu = paths.join(lib, "runtime-gpu");
+    let src = paths.join(rt_gpu.as_str(), "shim");
+    let man = paths.join(src.as_str(), "stave.toml");
+    let explicit = env.var(shim_locate.ENV_SHIM_DIR).is_some();
+    if explicit || shim_locate.locate(version.VERSION).is_ok() || !files.is_file(man.as_str()) { return ir_build.prebuilt_shim(err); }
+    let mut host = files.Target.{ name: string.String.new(), alias: string.String.new() };
+    match loops_cmd.target_of("x86_64-linux") {
+        Option.Some(t) => { host = t; }
+        Option.None => { return ir_build.prebuilt_shim(err); }
+    }
+    let mut c = Cli.defaults(true);
+    c.release = true;
+    c.root = text.string_of(src.as_bytes());
+    c.target = text.string_of(host.name.as_bytes());
+    let std_dir = paths.join(lib, "std");
+    let rt = loops_cmd.runtime_dir(lib, &host);
+    let fl = files.discover_bytes(src.as_bytes(), std_dir.as_str(), rt.as_str(), &host);
+    let set = source.read_all(&fl);
+    let mut built = execute_set(&c, &fl, &set, &host);
+    if built.code == fmt_cmd.EXIT_OK && built.has_elf { return Result.Ok(mem.replace(&mut built.elf, vec.Vec::<u8>.new())); }
+    let s = f"stave: cannot build the GPU host shim from {src}:\n";
+    err.extend_from_slice(s.as_bytes());
+    err.extend_from_slice(built.err.as_slice());
+    let code = if built.code == fmt_cmd.EXIT_BUG then fmt_cmd.EXIT_BUG else fmt_cmd.EXIT_USAGE;
+    return Result.Err(code);
 }
 
 pub fn run() -> i32 {

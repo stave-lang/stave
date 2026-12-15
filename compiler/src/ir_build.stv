@@ -576,7 +576,12 @@ pub struct GpuBuildOpts {
     pub run_stack: u64,
     pub timings: bool,
     pub alloc_check: bool,
+    // The host shim to link into; None: `image_only` decides.
     pub shim_path: Option<string.String>,
+    // With no `shim_path`: return the bare `.stave.gpu` image for the caller to link
+    // (`build_cmd.build_root`). Unset, a gpu build without a shim is an internal error: the bare
+    // image is no executable.
+    pub image_only: bool,
 }
 
 impl GpuBuildOpts {
@@ -588,6 +593,7 @@ impl GpuBuildOpts {
             timings: false,
             alloc_check: false,
             shim_path: Option.None,
+            image_only: false,
         };
     }
 }
@@ -682,36 +688,62 @@ fn emit_and_link_gpu_target(rm: &model.Module, gpu_opts: &GpuBuildOpts, t_start:
         }
     }
 
-    let mut shim_path = string.String.new();
     match &gpu_opts.shim_path {
-        Option.Some(p) => { shim_path = text.string_of(p.as_bytes()); }
-        Option.None => {
-            match shim_locate.locate(version.VERSION) {
-                Result.Ok(p) => { shim_path = p; }
-                Result.Err(msg) => {
-                    push_ice(msg.as_bytes(), err);
-                    return Result.Err(EXIT_BUG);
-                }
-            }
+        Option.Some(p) => {
+            let shim = read_shim(p.as_str(), err)?;
+            let linked = link_shim(shim.as_slice(), img_bytes.as_slice(), err)?;
+            out.link_ns = time.now_ns() - t_emitted;
+            return Result.Ok(linked);
         }
-    }
-
-    let mut shim_bytes = vec.Vec::<u8>.new();
-    match io.read_file(shim_path.as_str()) {
-        Result.Ok(b) => { shim_bytes = b; }
-        Result.Err(e) => {
-            let m = fmt_cmd.os_message(e);
-            let msg = f"cannot read GPU host shim {shim_path}: {m}";
-            push_ice(msg.as_bytes(), err);
+        Option.None => {
+            if gpu_opts.image_only { return Result.Ok(img_bytes); }
+            push_ice(mem.str_bytes("a gpu-sm86 link reached codegen without a host shim"), err);
             return Result.Err(EXIT_BUG);
         }
     }
+}
 
-    match shim_embed.embed_bytes(shim_bytes.as_slice(), img_bytes.as_slice()) {
-        Result.Ok(elf_bytes) => {
-            out.link_ns = time.now_ns() - t_emitted;
-            return Result.Ok(elf_bytes);
+// The bytes of the GPU host shim at `path`; Err: exit 2 (unreadable, or no shim `link_shim`
+// takes), its message in `err`.
+pub fn read_shim(path: &str, err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    match io.read_file(path) {
+        Result.Ok(b) => {
+            match shim_embed.check_shim(b.as_slice()) {
+                Result.Ok(()) => { return Result.Ok(b); }
+                Result.Err(why) => {
+                    let s = f"stave: invalid GPU host shim {path}: {why}\n";
+                    err.extend_from_slice(s.as_bytes());
+                    return Result.Err(EXIT_USAGE);
+                }
+            }
         }
+        Result.Err(e) => {
+            let m = fmt_cmd.os_message(e);
+            let s = f"stave: cannot read GPU host shim {path}: {m}\n";
+            err.extend_from_slice(s.as_bytes());
+            return Result.Err(EXIT_USAGE);
+        }
+    }
+}
+
+// The prebuilt GPU host shim `gpu-shim-<version>` (`STAVE_SHIM_DIR`, else `<prefix>/lib/stave`
+// of the running compiler); Err: exit 2, its message in `err`.
+pub fn prebuilt_shim(err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    match shim_locate.locate(version.VERSION) {
+        Result.Ok(p) => { return read_shim(p.as_str(), err); }
+        Result.Err(msg) => {
+            let s = f"stave: {msg} (set STAVE_SHIM_DIR to the directory that holds it)\n";
+            err.extend_from_slice(s.as_bytes());
+            return Result.Err(EXIT_USAGE);
+        }
+    }
+}
+
+// The executable of a `gpu-sm86` program: `shim` (checked by `read_shim`) with its `.stave.gpu`
+// image `img` embedded. Err: exit 3, its message in `err`.
+pub fn link_shim(shim: &[u8], img: &[u8], err: &mut vec.Vec<u8>) -> Result<vec.Vec<u8>, i32> {
+    match shim_embed.embed_bytes(shim, img) {
+        Result.Ok(elf_bytes) => { return Result.Ok(elf_bytes); }
         Result.Err(msg) => {
             let full = f"link failed: {msg}";
             push_ice(full.as_bytes(), err);
