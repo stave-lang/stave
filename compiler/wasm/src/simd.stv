@@ -3680,6 +3680,26 @@ fn emit_vec_load(cx: &mut isel.Cx, op: u16, ty: u32, res: u32, ol: usize) {
         check_masked_bounds(cx, mkind, len_loc, arr_len, idx64, bits, is_i64);
         let base_disp: u32 = if mkind == VM_ARRAY then len_or_disp else 0u32;
         let src32 = push_mem_addr32(cx, mkind == VM_SLICE_VAL || mkind == VM_SLICE_SCR, base_or_fat, base_disp, idx64, sh.w);
+        if is_narrow_v128(cx, sh) {
+            let acc = cx.scratch_v128();
+            push_zero_v128(cx);
+            cx.local_set(acc);
+            push_mask_nonzero(cx, bits, is_i64);
+            cx.begin_block(isel.OP_IF);
+            for j in 0..sh.k {
+                push_mask_lane_test(cx, bits, is_i64, j);
+                cx.begin_block(isel.OP_IF);
+                cx.local_get(src32);
+                cx.local_get(acc);
+                emit_lane_load(cx, sh.w, mem_align_log2(sh.w), j * sh.w, j as% u8);
+                cx.local_set(acc);
+                cx.end_block();
+            }
+            cx.end_block();
+            cx.local_get(acc);
+            store_vec_v128(cx, res, sh, 0);
+            return;
+        }
         let (dst32, is_v128) = res_addr32(cx, ty, res);
         cx.local_get(dst32);
         cx.i32_const(0);
