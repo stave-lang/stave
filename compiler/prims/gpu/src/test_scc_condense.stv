@@ -315,3 +315,152 @@ test fn wide_parallel_waves_and_edges() {
     let (lo, to) = graph_from_edges(n, edges.as_slice());
     check_dag(n, lo.as_slice(), to.as_slice(), "wide parallel waves and edges");
 }
+
+fn check_dag_bit_identical(a: &scc_condense.SccDag, b: &scc_condense.SccDag, what: &str) {
+    debug.assert(a.scc_of.as_slice().eq(b.scc_of.as_slice()), what);
+    debug.assert(a.scc_start.as_slice().eq(b.scc_start.as_slice()), what);
+    debug.assert(a.scc_nodes.as_slice().eq(b.scc_nodes.as_slice()), what);
+    debug.assert(a.scc_level.as_slice().eq(b.scc_level.as_slice()), what);
+    debug.assert(a.is_cycle.as_slice().eq(b.is_cycle.as_slice()), what);
+    debug.assert(a.level_start.as_slice().eq(b.level_start.as_slice()), what);
+    debug.assert(a.dag_lo.as_slice().eq(b.dag_lo.as_slice()), what);
+    debug.assert(a.dag_to.as_slice().eq(b.dag_to.as_slice()), what);
+}
+
+fn reverse_csr_rows(n: usize, lo: &[u32], to: &[u32]) -> vec.Vec<u32> {
+    let mut rev = vec.Vec::<u32>.with_capacity(to.len());
+    rev.extend_from_slice(to);
+    let rs = rev.as_mut_slice();
+    for u in 0..n {
+        let a = lo[u] as usize;
+        let b = lo[u + 1] as usize;
+        if b - a > 1 {
+            let mut l = a;
+            let mut r = b - 1;
+            while l < r {
+                let tmp = rs[l];
+                rs[l] = rs[r];
+                rs[r] = tmp;
+                l = l + 1;
+                r = r - 1;
+            }
+        }
+    }
+    return rev;
+}
+
+test fn edge_order_invariance_and_thresholds() {
+    let mut r = test_util.Rng.new(0x5cc0_da60_7777_8888);
+    let sizes = [512usize, 4097, 16384, 16385, 20000];
+    for si in 0..sizes.len() {
+        let n = sizes[si];
+        let m = n * 3;
+        let mut edges = vec.Vec::<(u32, u32)>.with_capacity(m);
+        for i in 0..n {
+            if i % 7 == 0 && i + 3 < n {
+                edges.push((i as% u32, (i + 1) as% u32));
+                edges.push(((i + 1) as% u32, (i + 2) as% u32));
+                edges.push(((i + 2) as% u32, i as% u32));
+            }
+            edges.push((r.below(n as u64) as% u32, r.below(n as u64) as% u32));
+            edges.push((r.below(n as u64) as% u32, r.below(n as u64) as% u32));
+        }
+        let (lo, to) = graph_from_edges(n, edges.as_slice());
+        let rev_to = reverse_csr_rows(n, lo.as_slice(), to.as_slice());
+        check_dag(n, lo.as_slice(), to.as_slice(), "threshold parity forward");
+        let d_fwd = scc_condense.condense(n, lo.as_slice(), to.as_slice());
+        let d_rev = scc_condense.condense(n, lo.as_slice(), rev_to.as_slice());
+        check_dag_bit_identical(&d_fwd, &d_rev, "edge order invariance");
+    }
+}
+
+test fn stress_disconnected_and_chained_cycles() {
+    // 24,000 nodes: disconnected cycles, chained cycles with skip edges, multi-edges, and self-loops.
+    let n: usize = 24_000;
+    let mut edges = vec.Vec::<(u32, u32)>.with_capacity(60_000);
+    // 1000 disconnected 12-cycles (0..12000)
+    for g in 0usize..1000 {
+        let b = g * 12;
+        for i in 0usize..12 {
+            let u = (b + i) as% u32;
+            let v = (b + ((i + 1) % 12)) as% u32;
+            edges.push((u, v));
+            if i == 0 { edges.push((u, v)); }
+            if i == 5 { edges.push((u, u)); }
+        }
+    }
+    // 1000 chained 12-cycles with skip edges (12000..24000)
+    for g in 0usize..1000 {
+        let b = 12_000 + g * 12;
+        for i in 0usize..12 {
+            edges.push(((b + i) as% u32, (b + ((i + 1) % 12)) as% u32));
+        }
+        if g + 1 < 1000 {
+            edges.push(((b + 3) as% u32, (12_000 + (g + 1) * 12) as% u32));
+            edges.push(((b + 3) as% u32, (12_000 + (g + 1) * 12) as% u32));
+        }
+        if g + 13 < 1000 {
+            edges.push(((b + 7) as% u32, (12_000 + (g + 13) * 12 + 2) as% u32));
+        }
+    }
+    let (lo, to) = graph_from_edges(n, edges.as_slice());
+    check_dag(n, lo.as_slice(), to.as_slice(), "stress disconnected and chained cycles");
+}
+
+test fn stress_large_sparse_condensation() {
+    // 60,000-node CFG-like graph + 40,000-node random sparse graph verified against Tarjan.
+    let n1: usize = 60_000;
+    let mut e1 = vec.Vec::<(u32, u32)>.with_capacity(80_000);
+    for f in 0usize..1500 {
+        let b = f * 40;
+        for i in 0usize..39 {
+            e1.push(((b + i) as% u32, (b + i + 1) as% u32));
+        }
+        e1.push(((b + 5) as% u32, (b + 2) as% u32));
+        e1.push(((b + 12) as% u32, (b + 8) as% u32));
+        e1.push(((b + 20) as% u32, (b + 15) as% u32));
+        e1.push(((b + 30) as% u32, (b + 25) as% u32));
+        e1.push(((b + 10) as% u32, (b + 22) as% u32));
+        e1.push(((b + 18) as% u32, (b + 35) as% u32));
+        e1.push(((b + 39) as% u32, (b + 39) as% u32));
+        if f + 1 < 1500 {
+            e1.push(((b + 38) as% u32, ((f + 1) * 40) as% u32));
+        }
+        if f + 7 < 1500 {
+            e1.push(((b + 28) as% u32, ((f + 7) * 40 + 3) as% u32));
+        }
+    }
+    let (lo1, to1) = graph_from_edges(n1, e1.as_slice());
+    check_dag(n1, lo1.as_slice(), to1.as_slice(), "stress 60k cfg");
+
+    let mut r = test_util.Rng.new(0x1234_5678_9abc_def0);
+    let n2: usize = 40_000;
+    let mut e2 = vec.Vec::<(u32, u32)>.with_capacity(120_000);
+    for _ in 0usize..120_000 {
+        e2.push((r.below(n2 as u64) as% u32, r.below(n2 as u64) as% u32));
+    }
+    let (lo2, to2) = graph_from_edges(n2, e2.as_slice());
+    check_dag(n2, lo2.as_slice(), to2.as_slice(), "stress 40k random sparse");
+}
+
+test fn stress_high_scatter_threshold() {
+    // 135,000 nodes (>= PAR_SCATTER_THRESHOLD / PAR_FILL = 131072): tests all parallel paths.
+    let n: usize = 135_000;
+    let mut edges = vec.Vec::<(u32, u32)>.with_capacity(220_000);
+    for g in 0usize..27_000 {
+        let b = g * 5;
+        edges.push((b as% u32, (b + 1) as% u32));
+        edges.push(((b + 1) as% u32, (b + 2) as% u32));
+        edges.push(((b + 2) as% u32, b as% u32));
+        edges.push(((b + 2) as% u32, (b + 3) as% u32));
+        edges.push(((b + 3) as% u32, (b + 4) as% u32));
+        if g + 1 < 27_000 {
+            edges.push(((b + 4) as% u32, ((g + 1) * 5) as% u32));
+        }
+        if g + 11 < 27_000 {
+            edges.push(((b + 1) as% u32, ((g + 11) * 5 + 3) as% u32));
+        }
+    }
+    let (lo, to) = graph_from_edges(n, edges.as_slice());
+    check_dag(n, lo.as_slice(), to.as_slice(), "stress 135k high scatter threshold");
+}
