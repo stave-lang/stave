@@ -451,12 +451,16 @@ impl lw.Lower {
                 }
             }
             if bytes.is_gpu_target(x.target) && !self.kernel_only {
-                let m = sigs.builtin_module(x.fl, x.md, mem.str_bytes("runtime.gpu.start"));
-                let s = modules.lookup(&x.nm.tab, mem.str_bytes("entry"));
-                let d = if m == NONE || s == NONE then NONE else x.ds.module_item(m, s);
-                if d != NONE && !taken.as_slice()[d as usize] && root_fn(x, &ii, d as usize) {
-                    fixed.push(d);
-                    taken.as_mut_slice()[d as usize] = true;
+                let gpu_mods = ["runtime.gpu.start", "runtime.alloc", "runtime.alloc"];
+                let gpu_items = ["entry", "alloc", "free"];
+                for k in 0..gpu_mods.len() {
+                    let m = sigs.builtin_module(x.fl, x.md, mem.str_bytes(gpu_mods[k]));
+                    let s = modules.lookup(&x.nm.tab, mem.str_bytes(gpu_items[k]));
+                    let d = if m == NONE || s == NONE then NONE else x.ds.module_item(m, s);
+                    if d != NONE && !taken.as_slice()[d as usize] && root_fn(x, &ii, d as usize) {
+                        fixed.push(d);
+                        taken.as_mut_slice()[d as usize] = true;
+                    }
                 }
             }
         }

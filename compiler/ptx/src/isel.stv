@@ -83,7 +83,19 @@ pub fn select(s: &mut cx.Cx, i: usize) {
         }
         let blo = m.fn_blk_lo.as_slice()[s.f] as usize;
         let ilo_fn = m.blk_ins_lo.as_slice()[blo] as usize;
-        let sid = s.ins_slot.as_slice()[i - ilo_fn];
+        let ins_off = i - ilo_fn;
+        if ins_off < s.ins_in_frame.len() && s.ins_in_frame.as_slice()[ins_off] {
+            let d = s.r.num.as_slice()[res as usize];
+            s.op("add.u64 ");
+            s.emit_reg(regs.B64, d);
+            s.sep();
+            s.emit_reg(regs.B64, s.frame_reg);
+            s.sep();
+            bytes.push_u64(&mut s.out, s.ins_frame_off.as_slice()[ins_off]);
+            s.end();
+            return;
+        }
+        let sid = s.ins_slot.as_slice()[ins_off];
         if sid == cx.NONE {
             s.fail("slot: invalid slot layout");
             return;

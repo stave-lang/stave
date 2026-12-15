@@ -114,9 +114,18 @@ fn scan_program_fn_uses(
     return Result.Ok(());
 }
 
-fn find_special_fns(m: &model.Module, l: &layout.Layouts) -> Result<(u32, u32), vec.Vec<u8>> {
+fn is_u64_type(m: &model.Module, t: u32) -> bool {
+    let c = vtypes.classify(m, t);
+    return c.k == vtypes.K_INT && c.bits == 64 && !c.signed;
+}
+
+fn is_ptr_or_u64(m: &model.Module, t: u32) -> bool {
+    return vtypes.classify(m, t).k == vtypes.K_PTR || is_u64_type(m, t);
+}
+
+fn find_special_fns(m: &model.Module, l: &layout.Layouts) -> Result<(u32, cx.ProgramFns), vec.Vec<u8>> {
     let mut rt_entry_fn: u32 = idx.NONE;
-    let mut trap_fn: u32 = idx.NONE;
+    let mut pfns = cx.ProgramFns.{ trap_fn: idx.NONE, alloc_fn: idx.NONE, free_fn: idx.NONE };
     let mut pbuf = vec.Vec::<u8>.new();
     for f in 0..m.fns() {
         pbuf.clear();
@@ -127,12 +136,7 @@ fn find_special_fns(m: &model.Module, l: &layout.Layouts) -> Result<(u32, u32), 
             }
             let ps = m.fn_params.row(f);
             let rt = m.fn_ret.as_slice()[f];
-            let mut ok_p0 = false;
-            if ps.len() == 1 {
-                let c0 = vtypes.classify(m, ps[0]);
-                ok_p0 = (c0.k == vtypes.K_INT && c0.bits == 64 && !c0.signed) || c0.k == vtypes.K_PTR;
-            }
-            if !ok_p0 || cx.has_ret_val(m, l, rt) {
+            if ps.len() != 1 || !is_ptr_or_u64(m, ps[0]) || cx.has_ret_val(m, l, rt) {
                 return Result.Err(fn_err(m, f, "entry stub must have signature (u64/*mut u8) -> unit"));
             }
             rt_entry_fn = f as% u32;
@@ -151,10 +155,30 @@ fn find_special_fns(m: &model.Module, l: &layout.Layouts) -> Result<(u32, u32), 
             if !ok_ps || cx.has_ret_val(m, l, rt) {
                 return Result.Err(fn_err(m, f, "panic trap must have signature (u32, u32) -> unit"));
             }
-            trap_fn = f as% u32;
+            pfns.trap_fn = f as% u32;
+        } else if pbuf.as_slice().eq(mem.str_bytes("runtime.alloc.alloc")) {
+            if !m.has_body(f) {
+                return Result.Err(fn_err(m, f, "alloc has no body"));
+            }
+            let ps = m.fn_params.row(f);
+            let rt = m.fn_ret.as_slice()[f];
+            if ps.len() != 2 || !is_u64_type(m, ps[0]) || !is_u64_type(m, ps[1]) || rt == model.NONE || !is_ptr_or_u64(m, rt) {
+                return Result.Err(fn_err(m, f, "alloc must have signature (usize, usize) -> *mut u8"));
+            }
+            pfns.alloc_fn = f as% u32;
+        } else if pbuf.as_slice().eq(mem.str_bytes("runtime.alloc.free")) {
+            if !m.has_body(f) {
+                return Result.Err(fn_err(m, f, "free has no body"));
+            }
+            let ps = m.fn_params.row(f);
+            let rt = m.fn_ret.as_slice()[f];
+            if ps.len() != 3 || !is_ptr_or_u64(m, ps[0]) || !is_u64_type(m, ps[1]) || !is_u64_type(m, ps[2]) || cx.has_ret_val(m, l, rt) {
+                return Result.Err(fn_err(m, f, "free must have signature (*mut u8, usize, usize) -> unit"));
+            }
+            pfns.free_fn = f as% u32;
         }
     }
-    return Result.Ok((rt_entry_fn, trap_fn));
+    return Result.Ok((rt_entry_fn, pfns));
 }
 
 fn emit_one_static(m: &model.Module, l: &layout.Layouts, st: usize, out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
@@ -470,7 +494,7 @@ fn emit_program(
     let mut main_addr_used = false;
     let mut site_table_used = false;
     scan_program_fn_uses(m, fs, need_thunk.as_mut_slice(), &mut main_addr_used, &mut site_table_used)?;
-    let (rt_entry_fn, trap_fn) = find_special_fns(m, l)?;
+    let (rt_entry_fn, pfns) = find_special_fns(m, l)?;
 
     let mut str_used = col.filled(m.strs.rows(), false);
     let mut str_ref_used = col.filled(m.strs.rows(), false);
@@ -485,7 +509,7 @@ fn emit_program(
             m,
             l,
             f,
-            trap_fn,
+            pfns,
             need_thunk.as_slice(),
             &mut str_used,
             &mut rt_smem_used,

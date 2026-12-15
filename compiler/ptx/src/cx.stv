@@ -19,6 +19,14 @@ pub const SP_SHARED: u8 = 4;
 pub const SP_CONST: u8 = 8;
 const SP_ALL: u8 = SP_GLOBAL | SP_LOCAL | SP_SHARED | SP_CONST;
 
+pub struct ProgramFns {
+    pub trap_fn: u32,
+    pub alloc_fn: u32,
+    pub free_fn: u32,
+}
+
+impl Copy for ProgramFns {}
+
 pub view struct Cx {
     pub m: &model.Module,
     pub l: &layout.Layouts,
@@ -32,6 +40,11 @@ pub view struct Cx {
     pub fail_mode: u8,
     pub is_program: bool,
     pub trap_fn: u32,
+    pub alloc_fn: u32,
+    pub free_fn: u32,
+    pub frame_reg: u32,
+    pub frame_size: u64,
+    pub frame_align: u64,
     pub need_thunk: &[bool],
     pub call_seq: u32,
     pub rt_smem_used: bool,
@@ -43,9 +56,11 @@ pub view struct Cx {
     // Deduplicated packed `(site_id << 2) | check_kind` values (or `(site_id, panic_kind)` in program mode) for cold failure stubs.
     pub fail_sites: vec.Vec<u32>,
     pub fail_kinds: vec.Vec<u32>,
-    // Pointer address-space provenance per value (`SP_*` bitmask) and slot local ids.
+    // Pointer address-space provenance per value (`SP_*` bitmask) and slot local/frame mappings.
     pub val_sp: vec.Vec<u8>,
     pub ins_slot: vec.Vec<u32>,
+    pub ins_in_frame: vec.Vec<bool>,
+    pub ins_frame_off: vec.Vec<u64>,
     pub has_mixed: bool,
     pub str_used: vec.Vec<bool>,
 }
@@ -690,11 +705,18 @@ impl Cx {
         let nins = if iend_fn > ilo_fn then iend_fn - ilo_fn else 0usize;
         self.val_sp = col.filled(nv, SP_NONE);
         self.ins_slot = col.filled(nins, NONE);
+        self.ins_in_frame = col.filled(nins, false);
+        self.ins_frame_off = col.filled(nins, 0u64);
+        self.frame_reg = NONE;
+        self.frame_size = 0;
+        self.frame_align = 8;
+        let use_global = self.is_program && !is_non_global_slot_fn(m.fn_path.row(f));
+        let esc = if use_global then escape_analysis(m, nv, blo, nb) else vec.Vec::<bool>.new();
         let mut agg_sp = col.filled(nv, SP_NONE);
         let mut val_slot = col.filled(nv, NONE);
         let mut agg_slot = col.filled(nv, NONE);
         let mut slot_sp = vec.Vec::<u8>.new();
-        // Pre-allocate one `.local` slot ID per `slot` instruction.
+        // Allocate global-frame offsets for escaping slots and `.local` slots for the rest.
         for b in blo..blo + nb {
             let il = m.blk_ins_lo.as_slice()[b] as usize;
             let ih = il + m.blk_ins_n.as_slice()[b] as usize;
@@ -703,17 +725,40 @@ impl Cx {
                 let rt = m.ins_ty.as_slice()[i];
                 let pt = vtypes.pointee(m, rt);
                 if pt == NONE || self.l.err(pt) != layout.E_OK { continue; }
+                let rv = m.ins_res.as_slice()[i];
+                if use_global && rv != NONE && esc.as_slice()[rv as usize] {
+                    let sz_raw = self.l.size(pt);
+                    let sz = if sz_raw == 0 then 1u64 else sz_raw;
+                    let mut al = self.l.alignment(pt);
+                    if al == 0 { al = 1; }
+                    while (al & (al - 1)) != 0 {
+                        al = al + 1;
+                    }
+                    let off = (self.frame_size + al - 1) & (0u64 -% al);
+                    self.ins_in_frame.as_mut_slice()[i - ilo_fn] = true;
+                    self.ins_frame_off.as_mut_slice()[i - ilo_fn] = off;
+                    self.frame_size = off + sz;
+                    if al > self.frame_align { self.frame_align = al; }
+                    self.val_sp.as_mut_slice()[rv as usize] = SP_GLOBAL;
+                    continue;
+                }
                 let sid = self.r.fresh_local(self.l.size(pt), self.l.alignment(pt));
                 self.ins_slot.as_mut_slice()[i - ilo_fn] = sid;
                 while slot_sp.len() <= sid as usize {
                     slot_sp.push(SP_NONE);
                 }
-                let rv = m.ins_res.as_slice()[i];
                 if rv != NONE {
                     self.val_sp.as_mut_slice()[rv as usize] = SP_LOCAL;
                     val_slot.as_mut_slice()[rv as usize] = sid;
                 }
             }
+        }
+        if self.frame_size > 0 {
+            if self.alloc_fn == NONE || self.free_fn == NONE {
+                self.fail("escaping slot requires runtime.alloc.alloc and runtime.alloc.free");
+                return;
+            }
+            self.frame_reg = self.r.fresh(regs.B64);
         }
         // Entry block params: global in kernel mode, any generic space in program mode.
         if nb > 0 {
@@ -1059,6 +1104,139 @@ impl Cx {
         let sp = self.val_sp.as_slice()[self.m.opnd_id.as_slice()[po] as usize];
         return if sp == SP_NONE then SP_GLOBAL else sp;
     }
+}
+
+fn is_non_global_slot_fn(path: &[u8]) -> bool {
+    let rt = mem.str_bytes("runtime.");
+    if path.len() >= rt.len() && (&path[0..rt.len()]).eq(rt) { return true; }
+    let cs = mem.str_bytes("core.src.");
+    if path.len() >= cs.len() && (&path[0..cs.len()]).eq(cs) { return true; }
+    let gc = mem.str_bytes("rt_gpu_core.");
+    if path.len() >= gc.len() && (&path[0..gc.len()]).eq(gc) { return true; }
+    return false;
+}
+
+fn mark_esc(esc: &mut [bool], v: usize, ch: &mut bool) {
+    if v < esc.len() && !esc[v] {
+        esc[v] = true;
+        *ch = true;
+    }
+}
+
+fn is_non_esc_cmp_or_bounds(op: u16) -> bool {
+    return op == ir_text_terminals.IR_T_CHECK_DOT_BOUNDS
+        || op == ir_text_terminals.IR_T_KW_EQ
+        || op == ir_text_terminals.IR_T_KW_NE
+        || op == ir_text_terminals.IR_T_KW_LT
+        || op == ir_text_terminals.IR_T_KW_LE
+        || op == ir_text_terminals.IR_T_KW_GT
+        || op == ir_text_terminals.IR_T_KW_GE;
+}
+
+fn is_esc_prop_first(op: u16) -> bool {
+    return op == ir_text_terminals.IR_T_ADDR_DOT_FIELD
+        || op == ir_text_terminals.IR_T_ADDR_DOT_ELEM
+        || op == ir_text_terminals.IR_T_ADDR_DOT_ENUM_FIELD
+        || op == ir_text_terminals.IR_T_KW_CAST
+        || op == ir_text_terminals.IR_T_CAST_DOT_WRAP;
+}
+
+fn is_esc_prop_all(op: u16) -> bool {
+    return op == ir_text_terminals.IR_T_KW_ADD
+        || op == ir_text_terminals.IR_T_ADD_DOT_WRAP
+        || op == ir_text_terminals.IR_T_KW_SUB
+        || op == ir_text_terminals.IR_T_SUB_DOT_WRAP
+        || op == ir_text_terminals.IR_T_KW_MUL
+        || op == ir_text_terminals.IR_T_MUL_DOT_WRAP
+        || op == ir_text_terminals.IR_T_KW_AND
+        || op == ir_text_terminals.IR_T_KW_OR
+        || op == ir_text_terminals.IR_T_KW_XOR
+        || op == ir_text_terminals.IR_T_KW_SHL
+        || op == ir_text_terminals.IR_T_SHL_DOT_WRAP
+        || op == ir_text_terminals.IR_T_KW_SHR
+        || op == ir_text_terminals.IR_T_KW_NEG
+        || op == ir_text_terminals.IR_T_KW_NOT;
+}
+
+fn escape_analysis(m: &model.Module, nv: usize, blo: usize, nb: usize) -> vec.Vec<bool> {
+    let mut esc = col.filled(nv, false);
+    let es = esc.as_mut_slice();
+    let mut unused_ch = false;
+    for b in blo..blo + nb {
+        let il = m.blk_ins_lo.as_slice()[b] as usize;
+        let ih = il + m.blk_ins_n.as_slice()[b] as usize;
+        for i in il..ih {
+            let op = m.ins_op.as_slice()[i];
+            let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+            let on = m.ins_opnd_n.as_slice()[i] as usize;
+            if op == ir_text_terminals.IR_T_KW_SLOT
+                || op == ir_text_terminals.IR_T_KW_LOAD
+                || op == ir_text_terminals.IR_T_KW_SELECT
+                || is_non_esc_cmp_or_bounds(op)
+                || is_esc_prop_first(op)
+                || is_esc_prop_all(op) {
+                continue;
+            }
+            let start = if op == ir_text_terminals.IR_T_KW_STORE then 1usize else 0usize;
+            for k in start..on {
+                if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                    mark_esc(es, m.opnd_id.as_slice()[ol + k] as usize, &mut unused_ch);
+                }
+            }
+        }
+        if m.blk_tkind.as_slice()[b] == model.TM_RET {
+            let top = m.blk_topnd.as_slice()[b];
+            if top != NONE && m.opnd_kind.as_slice()[top as usize] == model.O_VALUE {
+                mark_esc(es, m.opnd_id.as_slice()[top as usize] as usize, &mut unused_ch);
+            }
+        }
+    }
+    loop {
+        let mut ch = false;
+        for b in blo..blo + nb {
+            let il = m.blk_ins_lo.as_slice()[b] as usize;
+            let ih = il + m.blk_ins_n.as_slice()[b] as usize;
+            for i in il..ih {
+                let res = m.ins_res.as_slice()[i];
+                if res == NONE || !es[res as usize] { continue; }
+                let op = m.ins_op.as_slice()[i];
+                let ol = m.ins_opnd_lo.as_slice()[i] as usize;
+                let on = m.ins_opnd_n.as_slice()[i] as usize;
+                if is_esc_prop_first(op) {
+                    if on >= 1 && m.opnd_kind.as_slice()[ol] == model.O_VALUE {
+                        mark_esc(es, m.opnd_id.as_slice()[ol] as usize, &mut ch);
+                    }
+                } else if is_esc_prop_all(op) {
+                    for k in 0..on {
+                        if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                            mark_esc(es, m.opnd_id.as_slice()[ol + k] as usize, &mut ch);
+                        }
+                    }
+                } else if op == ir_text_terminals.IR_T_KW_SELECT {
+                    for k in 1..on {
+                        if m.opnd_kind.as_slice()[ol + k] == model.O_VALUE {
+                            mark_esc(es, m.opnd_id.as_slice()[ol + k] as usize, &mut ch);
+                        }
+                    }
+                }
+            }
+            let tl = m.blk_tgt_lo.as_slice()[b] as usize;
+            let tn = m.blk_tgt_n.as_slice()[b] as usize;
+            for t in tl..tl + tn {
+                let dst = m.tgt_blk.as_slice()[t] as usize;
+                let plo = m.blk_val_lo.as_slice()[blo + dst] as usize;
+                let to = m.tgt_opnd_lo.as_slice()[t] as usize;
+                let pn = m.tgt_opnd_n.as_slice()[t] as usize;
+                for k in 0..pn {
+                    if es[plo + k] && m.opnd_kind.as_slice()[to + k] == model.O_VALUE {
+                        mark_esc(es, m.opnd_id.as_slice()[to + k] as usize, &mut ch);
+                    }
+                }
+            }
+        }
+        if !ch { break; }
+    }
+    return esc;
 }
 
 fn merge_slot(cur: u32, add: u32) -> u32 {

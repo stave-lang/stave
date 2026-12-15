@@ -83,7 +83,7 @@ fn check_sig(m: &model.Module, l: &layout.Layouts, f: usize, is_program: bool, w
     return true;
 }
 
-fn emit_body(m: &model.Module, l: &layout.Layouts, f: usize, is_program: bool, fail_mode: u8, trap_fn: u32, need_thunk: &[bool], su: &mut vec.Vec<bool>, rt_smem_used: &mut bool, body_decls: &mut vec.Vec<u8>, body_text: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+fn emit_body(m: &model.Module, l: &layout.Layouts, f: usize, is_program: bool, fail_mode: u8, pfns: cx.ProgramFns, need_thunk: &[bool], su: &mut vec.Vec<bool>, rt_smem_used: &mut bool, body_decls: &mut vec.Vec<u8>, body_text: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
     let mut why = vec.Vec::<u8>.new();
     let (r, bad) = regs.Regs.assign_with_layout(m, l, f);
     if bad < m.fn_val_n.as_slice()[f] as usize {
@@ -105,7 +105,12 @@ fn emit_body(m: &model.Module, l: &layout.Layouts, f: usize, is_program: bool, f
         err: vec.Vec::<u8>.new(),
         fail_mode: fail_mode,
         is_program: is_program,
-        trap_fn: trap_fn,
+        trap_fn: pfns.trap_fn,
+        alloc_fn: pfns.alloc_fn,
+        free_fn: pfns.free_fn,
+        frame_reg: cx.NONE,
+        frame_size: 0,
+        frame_align: 8,
         need_thunk: need_thunk,
         call_seq: 0,
         rt_smem_used: *rt_smem_used,
@@ -117,12 +122,17 @@ fn emit_body(m: &model.Module, l: &layout.Layouts, f: usize, is_program: bool, f
         fail_kinds: vec.Vec::<u32>.new(),
         val_sp: vec.Vec::<u8>.new(),
         ins_slot: vec.Vec::<u32>.new(),
+        ins_in_frame: vec.Vec::<bool>.new(),
+        ins_frame_off: vec.Vec::<u64>.new(),
         has_mixed: false,
         str_used: su_local,
     };
     let bd = blocks.body(m, f);
     s.analyze_spaces();
     load_params(&mut s, &bd);
+    if !s.failed() && s.frame_size > 0 {
+        emit_frame_call(&mut s, true);
+    }
     let ord = blocks.order(m, f);
     let o = ord.as_slice();
     for j in 0..o.len() {
@@ -177,7 +187,8 @@ pub fn emit(m: &model.Module, l: &layout.Layouts, f: usize, fail_mode: u8, out: 
     let mut rt_smem_used = false;
     let mut body_decls = vec.Vec::<u8>.new();
     let mut body_text = vec.Vec::<u8>.new();
-    emit_body(m, l, f, false, fail_mode, cx.NONE, &no_thunks, &mut su, &mut rt_smem_used, &mut body_decls, &mut body_text)?;
+    let no_pfns = cx.ProgramFns.{ trap_fn: cx.NONE, alloc_fn: cx.NONE, free_fn: cx.NONE };
+    emit_body(m, l, f, false, fail_mode, no_pfns, &no_thunks, &mut su, &mut rt_smem_used, &mut body_decls, &mut body_text)?;
     let ps = m.fn_params.row(f);
     bytes.push_str(out, ".visible .entry ");
     cx.push_name(m, f, out);
@@ -242,12 +253,12 @@ fn push_func_sig(m: &model.Module, l: &layout.Layouts, f: usize, is_thunk: bool,
 }
 
 // Emits fn f as a `.func` forward declaration (`decl_out`) and definition (`def_out`) in program mode.
-pub fn emit_program_func(m: &model.Module, l: &layout.Layouts, f: usize, trap_fn: u32, need_thunk: &[bool], su: &mut vec.Vec<bool>, rt_smem_used: &mut bool, decl_out: &mut vec.Vec<u8>, def_out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
+pub fn emit_program_func(m: &model.Module, l: &layout.Layouts, f: usize, pfns: cx.ProgramFns, need_thunk: &[bool], su: &mut vec.Vec<bool>, rt_smem_used: &mut bool, decl_out: &mut vec.Vec<u8>, def_out: &mut vec.Vec<u8>) -> Result<(), vec.Vec<u8>> {
     let mut why = vec.Vec::<u8>.new();
     if !check_sig(m, l, f, true, &mut why) { return Result.Err(why); }
     let mut body_decls = vec.Vec::<u8>.new();
     let mut body_text = vec.Vec::<u8>.new();
-    emit_body(m, l, f, true, profile.FAIL_PANIC, trap_fn, need_thunk, su, rt_smem_used, &mut body_decls, &mut body_text)?;
+    emit_body(m, l, f, true, profile.FAIL_PANIC, pfns, need_thunk, su, rt_smem_used, &mut body_decls, &mut body_text)?;
     push_func_sig(m, l, f, false, decl_out);
     bytes.push_str(decl_out, ";\n");
     push_func_sig(m, l, f, false, def_out);
@@ -515,6 +526,82 @@ fn push_param_decl(m: &model.Module, l: &layout.Layouts, f: usize, k: usize, t: 
     cx.push_param_suffix(m, l, t, false, out);
 }
 
+fn emit_frame_param_decl(s: &mut cx.Cx, cid: u32, suffix: &str) {
+    s.op("\t.param .u64 __gf");
+    bytes.push_u32(&mut s.out, cid);
+    bytes.push_str(&mut s.out, suffix);
+    s.end();
+}
+
+fn emit_frame_param_store(s: &mut cx.Cx, cid: u32, suffix: &str, reg: u32) {
+    s.op("\tst.param.u64 [__gf");
+    bytes.push_u32(&mut s.out, cid);
+    bytes.push_str(&mut s.out, suffix);
+    bytes.push_str(&mut s.out, "], ");
+    s.emit_reg(regs.B64, reg);
+    s.end();
+}
+
+fn emit_frame_call(s: &mut cx.Cx, is_alloc: bool) {
+    let cid = s.call_seq;
+    s.call_seq = s.call_seq + 1;
+    let sz_r = s.r.fresh(regs.B64);
+    let al_r = s.r.fresh(regs.B64);
+    s.op("mov.u64 ");
+    s.emit_reg(regs.B64, sz_r);
+    s.sep();
+    bytes.push_u64(&mut s.out, s.frame_size);
+    s.end();
+    s.op("mov.u64 ");
+    s.emit_reg(regs.B64, al_r);
+    s.sep();
+    bytes.push_u64(&mut s.out, s.frame_align);
+    s.end();
+    s.op("{\n");
+    if is_alloc {
+        emit_frame_param_decl(s, cid, "_a0");
+        emit_frame_param_decl(s, cid, "_a1");
+        emit_frame_param_decl(s, cid, "_r");
+        emit_frame_param_store(s, cid, "_a0", sz_r);
+        emit_frame_param_store(s, cid, "_a1", al_r);
+        s.op("\tcall (__gf");
+        bytes.push_u32(&mut s.out, cid);
+        bytes.push_str(&mut s.out, "_r), ");
+        cx.push_name(s.m, s.alloc_fn as usize, &mut s.out);
+        bytes.push_str(&mut s.out, ", (__gf");
+        bytes.push_u32(&mut s.out, cid);
+        bytes.push_str(&mut s.out, "_a0, __gf");
+        bytes.push_u32(&mut s.out, cid);
+        bytes.push_str(&mut s.out, "_a1)");
+        s.end();
+        s.op("\tld.param.u64 ");
+        s.emit_reg(regs.B64, s.frame_reg);
+        bytes.push_str(&mut s.out, ", [__gf");
+        bytes.push_u32(&mut s.out, cid);
+        bytes.push_str(&mut s.out, "_r]");
+        s.end();
+    } else {
+        emit_frame_param_decl(s, cid, "_f0");
+        emit_frame_param_decl(s, cid, "_f1");
+        emit_frame_param_decl(s, cid, "_f2");
+        let f_reg = s.frame_reg;
+        emit_frame_param_store(s, cid, "_f0", f_reg);
+        emit_frame_param_store(s, cid, "_f1", sz_r);
+        emit_frame_param_store(s, cid, "_f2", al_r);
+        s.op("\tcall ");
+        cx.push_name(s.m, s.free_fn as usize, &mut s.out);
+        bytes.push_str(&mut s.out, ", (__gf");
+        bytes.push_u32(&mut s.out, cid);
+        bytes.push_str(&mut s.out, "_f0, __gf");
+        bytes.push_u32(&mut s.out, cid);
+        bytes.push_str(&mut s.out, "_f1, __gf");
+        bytes.push_u32(&mut s.out, cid);
+        bytes.push_str(&mut s.out, "_f2)");
+        s.end();
+    }
+    s.op("}\n");
+}
+
 // `ld.param` of every fn param into block 0's param register or `.local` aggregate buffer.
 fn load_params(s: &mut cx.Cx, bd: &blocks.Body) {
     let (vl, n) = bd.params(s.m, 0);
@@ -694,6 +781,9 @@ fn terminator(s: &mut cx.Cx, bd: &blocks.Body, k: usize, next: u32) {
             let mut rname = vec.Vec::<u8>.new();
             push_ret_param(m, s.f, &mut rname);
             s.store_to_param(top as usize, rt, rname.as_slice());
+        }
+        if s.frame_size > 0 {
+            emit_frame_call(s, false);
         }
         s.op("ret");
         s.end();

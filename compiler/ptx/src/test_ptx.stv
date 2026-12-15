@@ -1223,7 +1223,7 @@ test fn program_escaped_local_slot_provenance() {
         "type t2 ptr mut t1",
         "type t3 tuple",
         "main @0",
-        "fn @0 main.main(t1) -> t0 {",
+        "fn @0 runtime.main(t1) -> t0 {",
         "b0(%0: t1):",
         "  %1 = slot t1",
         "  %2 = slot t2",
@@ -1234,7 +1234,7 @@ test fn program_escaped_local_slot_provenance() {
         "  %4 = load t0 %3",
         "  ret %4",
         "}",
-        "fn @1 main.overwrite(t2, t1) {",
+        "fn @1 runtime.overwrite(t2, t1) {",
         "b0(%0: t2, %1: t1):",
         "  store () %0 %1",
         "  ret",
@@ -1254,7 +1254,7 @@ test fn program_escaped_local_slot_provenance() {
         "type t6 ptr mut t2",
         "type t7 fntype t1 -> t3",
         "main @0",
-        "fn @0 main.main(t1, t4, t6) -> t0 {",
+        "fn @0 runtime.main(t1, t4, t6) -> t0 {",
         "b0(%0: t1, %1: t4, %2: t6):",
         "  %3 = slot t1",
         "  %4 = slot t2",
@@ -1285,13 +1285,13 @@ test fn program_escaped_local_slot_provenance() {
         "  %20 = add.wrap t0 %18 %19",
         "  ret %20",
         "}",
-        "fn @1 main.overwrite_agg(t5, t1) {",
+        "fn @1 runtime.overwrite_agg(t5, t1) {",
         "b0(%0: t5, %1: t1):",
         "  %2 = get t2 %0 0",
         "  store () %2 %1",
         "  ret",
         "}",
-        "fn @2 main.overwrite_clos(t1, t2) {",
+        "fn @2 runtime.overwrite_clos(t1, t2) {",
         "b0(%0: t1, %1: t2):",
         "  store () %1 %0",
         "  ret",
@@ -1350,4 +1350,149 @@ test fn program_intrinsics_and_duplicate_paths() {
         "}",
     ]);
     debug.assert(has(sub8.as_slice(), "\t\tcall (__rt_r), main$2emain, ();\n\t\tld.param.s8 %rs0, [__rt_r];\n\t}\n\tcvt.s64.s16 %rd0, %rs0;"), "__stave_main handles i8 return inside call block");
+}
+
+test fn program_global_slot_frames() {
+    // (a) Non-escaping slots (including derived pointers and phi edges used only for load/store) stay `.local` without alloc/free.
+    let non_esc = ptx(&[
+        "type t0 int u 64",
+        "type t1 ptr mut t0",
+        "type t2 bool",
+        "type t3 tuple t0 t0",
+        "type t4 ptr mut t3",
+        "type t5 int u 8",
+        "type t6 ptr mut t5",
+        "type t7 tuple",
+        "main @0",
+        "fn @0 main.main(t2) -> t0 {",
+        "b0(%0: t2):",
+        "  %1 = slot t4",
+        "  %2 = slot t1",
+        "  %3 = addr.field t1 %1 1",
+        "  store () %3 11",
+        "  store () %2 22",
+        "  cbr %0 b1(%3) b1(%2)",
+        "b1(%4: t1):",
+        "  store () %4 33",
+        "  %5 = load t0 %4",
+        "  ret %5",
+        "}",
+        "fn @1 runtime.alloc.alloc(t0, t0) -> t6 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = cast t6 0",
+        "  ret %2",
+        "}",
+        "fn @2 runtime.alloc.free(t6, t0, t0) {",
+        "b0(%0: t6, %1: t0, %2: t0):",
+        "  ret",
+        "}",
+    ]);
+    let sa = non_esc.as_slice();
+    debug.assert(has(sa, "\t.local .align 8 .b8 __s0[16];") && has(sa, "\t.local .align 8 .b8 __s1[8];"), "non-escaping slots keep .local decls");
+    debug.assert(!has(sa, "call (__gf") && !has(sa, "runtime$2ealloc$2ealloc,") && !has(sa, "runtime$2ealloc$2efree,"), "non-escaping slots emit zero alloc/free calls");
+
+    // (b) Escaping slots allocate a global frame in prologue, lower to add.u64, infer SP_GLOBAL, and free before every ret.
+    let esc = ptx(&[
+        "type t0 int u 64",
+        "type t1 ptr mut t0",
+        "type t2 bool",
+        "type t3 tuple t0 t0",
+        "type t4 ptr mut t3",
+        "type t5 int u 8",
+        "type t6 ptr mut t5",
+        "type t7 int u size",
+        "main @0",
+        "fn @0 main.main(t2) -> t0 {",
+        "b0(%0: t2):",
+        "  %1 = slot t4",
+        "  %2 = slot t1",
+        "  %3 = addr.field t1 %1 1",
+        "  store () %3 10",
+        "  store () %2 20",
+        "  cbr %0 b1(%3) b2(%2)",
+        "b1(%4: t1):",
+        "  %5 = cast t7 %4",
+        "  %6 = intrinsic.atom_add_gpu_u64_acqrel t0 %5 32",
+        "  ret %6",
+        "b2(%7: t1):",
+        "  %8 = load t0 %7",
+        "  ret %8",
+        "}",
+        "fn @1 runtime.alloc.alloc(t0, t0) -> t6 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = cast t6 0",
+        "  ret %2",
+        "}",
+        "fn @2 runtime.alloc.free(t6, t0, t0) {",
+        "b0(%0: t6, %1: t0, %2: t0):",
+        "  ret",
+        "}",
+    ]);
+    let sb = esc.as_slice();
+    let main_pos = find(sb, ".func (.param .u64 main$2emain_ret_0) main$2emain(");
+    debug.assert(main_pos < sb.len(), "main.main emitted");
+    let main_body = &sb[main_pos..find(&sb[main_pos..sb.len()], "\n}\n") + main_pos];
+    debug.assert(!has(main_body, "\t.local .align 8 .b8 __s0[16];"), "escaping slot omits .local decl");
+    debug.assert(has(main_body, "\t.local .align 8 .b8 __s0[8];"), "non-escaping slot in same fn keeps .local decl");
+    debug.assert(has(main_body, "call (__gf0_r), runtime$2ealloc$2ealloc, (__gf0_a0, __gf0_a1);"), "escaping slot emits prologue alloc call");
+    debug.assert(has(main_body, "\tadd.u64 %rd0, %rd"), "escaping slot lowers via add.u64 from frame ptr");
+    debug.assert(has(main_body, "\tcvta.to.global.u64 ") && has(main_body, "\tst.global.u64 "), "escaping slot store uses SP_GLOBAL directly");
+    let first_free = find(main_body, "call runtime$2ealloc$2efree, (");
+    debug.assert(first_free < main_body.len(), "first ret frees global frame");
+    let rest_after_free = &main_body[first_free + 10..main_body.len()];
+    debug.assert(has(rest_after_free, "call runtime$2ealloc$2efree, ("), "every ret path frees global frame");
+
+    // (c) runtime.*, core.src.*, and rt_gpu_core.* functions keep .local and never call alloc/free even when slots escape.
+    let rt_fn = ptx(&[
+        "type t0 int u 64",
+        "type t1 ptr mut t0",
+        "type t2 int u 8",
+        "type t3 ptr mut t2",
+        "type t4 int u size",
+        "main @0",
+        "fn @0 main.main() -> t0 {",
+        "b0():",
+        "  %0 = call t0 @1",
+        "  %1 = call t0 @2",
+        "  %2 = call t0 @3",
+        "  %3 = add.wrap t0 %0 %1",
+        "  %4 = add.wrap t0 %3 %2",
+        "  ret %4",
+        "}",
+        "fn @1 runtime.helper() -> t0 {",
+        "b0():",
+        "  %0 = slot t1",
+        "  store () %0 5",
+        "  %1 = cast t4 %0",
+        "  %2 = intrinsic.atom_add_gpu_u64_acqrel t0 %1 1",
+        "  ret %2",
+        "}",
+        "fn @2 core.src.helper() -> t0 {",
+        "b0():",
+        "  %0 = slot t1",
+        "  store () %0 7",
+        "  %1 = cast t4 %0",
+        "  %2 = intrinsic.atom_add_gpu_u64_acqrel t0 %1 1",
+        "  ret %2",
+        "}",
+        "fn @3 rt_gpu_core.helper() -> t0 {",
+        "b0():",
+        "  %0 = slot t1",
+        "  store () %0 9",
+        "  %1 = cast t4 %0",
+        "  %2 = intrinsic.atom_add_gpu_u64_acqrel t0 %1 1",
+        "  ret %2",
+        "}",
+        "fn @4 runtime.alloc.alloc(t0, t0) -> t3 {",
+        "b0(%0: t0, %1: t0):",
+        "  %2 = cast t3 0",
+        "  ret %2",
+        "}",
+        "fn @5 runtime.alloc.free(t3, t0, t0) {",
+        "b0(%0: t3, %1: t0, %2: t0):",
+        "  ret",
+        "}",
+    ]);
+    let sc = rt_fn.as_slice();
+    debug.assert(!has(sc, "runtime$2ealloc$2ealloc,") && !has(sc, "runtime$2ealloc$2efree,"), "runtime.*, core.src.*, and rt_gpu_core.* keep .local and never call alloc/free");
 }
