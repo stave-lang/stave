@@ -90,9 +90,10 @@ pub fn is_blocking_fs_op(opcode: u16, slot_addr: usize, mask: u32) -> bool {
             if (mask & (1u32 << (lane as% u32))) == 0 { continue; }
             let a = unsafe("lane < 32 in ReqSlot.args") (*args_ptr)[lane];
             let fd = a[0] as% i32;
+            let dev_ptr = a[1];
             let len = a[2] as usize;
             if len == 0 { continue; }
-            if !is_inline || (fd != 1 && fd != 2) {
+            if !is_inline || dev_ptr != 0 || (fd != 1 && fd != 2) {
                 return true;
             }
             if len > chmem.INLINE_CAP - total_inline {
@@ -179,7 +180,7 @@ fn handle_write_like(
             unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
             continue;
         }
-        if is_inline {
+        if is_inline && dev_ptr == 0 {
             if inline_cursor > chmem.INLINE_CAP || len > chmem.INLINE_CAP - inline_cursor {
                 unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
                 continue;

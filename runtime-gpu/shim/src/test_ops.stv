@@ -237,6 +237,15 @@ test fn jit_options_and_blocking_classification_and_pool() {
     req.args[0][0] = 5;
     req.args[0][2] = 16;
     debug.assert(ops_fs.is_blocking_fs_op(chmem.OP_WRITE, req_addr, 1), "file fd write goes to worker");
+    req.args[0][0] = 1;
+    req.args[0][1] = 0;
+    req.args[0][2] = 4;
+    req.args[1][0] = 2;
+    req.args[1][1] = 0;
+    req.args[1][2] = 8;
+    debug.assert(!ops_fs.is_blocking_fs_op(chmem.OP_WRITE, req_addr, 3), "all-inline stdout/stderr batch stays on poller");
+    req.args[1][1] = 0x1000;
+    debug.assert(ops_fs.is_blocking_fs_op(chmem.OP_WRITE, req_addr, 3), "mixed inline + staged stdout/stderr batch goes to worker");
 
     req.args[0][1] = 6;
     debug.assert(!ops_fs.is_blocking_fs_op(chmem.OP_LOCK, req_addr, 1), "F_SETLK is non-blocking");
@@ -458,4 +467,123 @@ test fn fs_sock_and_panic_dispatch_align_with_runtime_gpu_abi() {
         rep.results[0][1] == 0 && rep.results[0][0] == (0x7000_0000_0000u64 + 64 * 1024 * 1024),
         "OP_HEAP_GROW returns base + mapped_size",
     );
+}
+
+test fn mixed_inline_and_staged_write_and_send_batches() {
+    let api = driver.DriverApi.empty();
+    let mut dtoh = chmem.StagingBuffer.empty();
+    let mut htod = chmem.StagingPair.empty();
+    let sink_lock = sync.Mutex::<report.PanicSink, 2>.new(report.PanicSink.new());
+
+    let mut req = chmem.ReqSlot.{
+        req_seq: 1,
+        opcode: 0,
+        flags: 0,
+        lane_mask: 1,
+        args: [[0u64; 8]; 32],
+        inline_out: [0u8; chmem.INLINE_CAP],
+    };
+    let mut rep = chmem.ReplySlot.{
+        reply_seq: 0,
+        pad: 0,
+        results: [[0u64; 2]; 32],
+        inline_in: [0u8; chmem.INLINE_CAP],
+    };
+    let req_addr = &mut req as *mut chmem.ReqSlot as usize;
+    let stage = &mut rep as *mut chmem.ReplySlot as usize;
+
+    let mut fds: [i32; 2] = [0i32; 2];
+    debug.assert(unsafe("fds holds 2 writable i32s") driver.sys_pipe2(&mut fds[0] as *mut i32 as usize, 0) == 0, "pipe2");
+    let rfd = fds[0];
+    let wfd = fds[1];
+
+    // Mixed OP_WRITE batch with REQ_FLAG_INLINE: dev_ptr == 0 lanes share inline_out sequentially;
+    // dev_ptr != 0 lanes take staged path without advancing inline_cursor.
+    let p1 = smem.str_bytes("abc");
+    let p2 = smem.str_bytes("defgh");
+    for i in 0..p1.len() { req.inline_out[i] = p1[i]; }
+    for i in 0..p2.len() { req.inline_out[p1.len() + i] = p2[i]; }
+    let mask_w: u32 = (1u32 << 1) | (1u32 << 2) | (1u32 << 3) | (1u32 << 4);
+    req.args[1][0] = wfd as% u64;
+    req.args[1][1] = 0;
+    req.args[1][2] = p1.len() as u64;
+    req.args[2][0] = wfd as% u64;
+    req.args[2][1] = 0x1000;
+    req.args[2][2] = 100;
+    req.args[3][0] = wfd as% u64;
+    req.args[3][1] = 0x2000;
+    req.args[3][2] = 3000;
+    req.args[4][0] = wfd as% u64;
+    req.args[4][1] = 0;
+    req.args[4][2] = p2.len() as u64;
+    debug.assert(
+        ops_fs.dispatch_fs_worker(&api, &mut dtoh, &mut htod, req_addr, chmem.OP_WRITE, chmem.REQ_FLAG_INLINE, mask_w, stage, &sink_lock),
+        "mixed OP_WRITE handled",
+    );
+    debug.assert(rep.results[1][0] == 3 && rep.results[1][1] == 0, "lane 1 inline OP_WRITE ok");
+    debug.assert(rep.results[2][1] == (chmem.EIO_I64 as% u64), "lane 2 staged OP_WRITE uses dev_ptr");
+    debug.assert(rep.results[3][1] == (chmem.EIO_I64 as% u64), "lane 3 oversized staged OP_WRITE uses dev_ptr");
+    debug.assert(rep.results[4][0] == 5 && rep.results[4][1] == 0, "lane 4 inline OP_WRITE keeps aligned inline_cursor");
+
+    let mut read_buf = [0u8; 8];
+    let nr = unsafe("read_buf is writable") driver.sys_read(rfd, &mut read_buf[0] as *mut u8 as usize, 8);
+    debug.assert(nr == 8 && bytes_eq(&read_buf, smem.str_bytes("abcdefgh")), "pipe received only inline lanes in order");
+
+    // Mixed OP_PWRITE batch with REQ_FLAG_INLINE: dev_ptr != 0 lane takes staged path without advancing cursor.
+    rep.results = [[0u64; 2]; 32];
+    req.args[0][0] = (-99i32) as% u64;
+    req.args[0][1] = 0;
+    req.args[0][2] = 3;
+    req.args[1][0] = wfd as% u64;
+    req.args[1][1] = 0x1000;
+    req.args[1][2] = 2500;
+    req.args[2][0] = (-99i32) as% u64;
+    req.args[2][1] = 0;
+    req.args[2][2] = (chmem.INLINE_CAP - 3) as u64;
+    let mask_pw: u32 = (1u32 << 0) | (1u32 << 1) | (1u32 << 2);
+    debug.assert(
+        ops_fs.dispatch_fs_worker(&api, &mut dtoh, &mut htod, req_addr, chmem.OP_PWRITE, chmem.REQ_FLAG_INLINE, mask_pw, stage, &sink_lock),
+        "mixed OP_PWRITE handled",
+    );
+    debug.assert(rep.results[0][1] == (chmem.EBADF_I64 as% u64), "lane 0 inline OP_PWRITE reaches write_all_fd");
+    debug.assert(rep.results[1][1] == (chmem.EIO_I64 as% u64), "lane 1 staged OP_PWRITE uses dev_ptr");
+    debug.assert(rep.results[2][1] == (chmem.EBADF_I64 as% u64), "lane 2 inline OP_PWRITE fits remaining inline_out");
+
+    // Mixed OP_SEND batch with REQ_FLAG_INLINE: dev_ptr != 0 lanes take send_staged without advancing inline_cursor.
+    rep.results = [[0u64; 2]; 32];
+    req.args[1][0] = wfd as% u64;
+    req.args[1][1] = 0;
+    req.args[1][2] = 10;
+    req.args[2][0] = wfd as% u64;
+    req.args[2][1] = 0x1000;
+    req.args[2][2] = 100;
+    req.args[3][0] = wfd as% u64;
+    req.args[3][1] = 0x2000;
+    req.args[3][2] = 3000;
+    req.args[4][0] = wfd as% u64;
+    req.args[4][1] = 0;
+    req.args[4][2] = (chmem.INLINE_CAP - 10) as u64;
+    debug.assert(
+        ops_sock.dispatch_sock(&api, &mut dtoh, &mut htod, req_addr, chmem.OP_SEND, chmem.REQ_FLAG_INLINE, mask_w, stage),
+        "mixed OP_SEND handled",
+    );
+    debug.assert(
+        rep.results[1][1] != 0
+            && rep.results[1][1] != (chmem.EFAULT_I64 as% u64)
+            && rep.results[1][1] != (chmem.EINVAL_I64 as% u64)
+            && rep.results[1][1] != (chmem.EIO_I64 as% u64),
+        "lane 1 inline OP_SEND reaches sys_sendto",
+    );
+    debug.assert(rep.results[2][1] == (chmem.EIO_I64 as% u64), "lane 2 staged OP_SEND uses dev_ptr");
+    debug.assert(rep.results[3][1] == (chmem.EIO_I64 as% u64), "lane 3 oversized staged OP_SEND uses dev_ptr");
+    debug.assert(
+        rep.results[4][1] != 0
+            && rep.results[4][1] != (chmem.EFAULT_I64 as% u64)
+            && rep.results[4][1] != (chmem.EINVAL_I64 as% u64)
+            && rep.results[4][1] != (chmem.EIO_I64 as% u64),
+        "lane 4 inline OP_SEND fits remaining inline_out and reaches sys_sendto",
+    );
+
+    let _ = driver.sys_close(rfd);
+    let _ = driver.sys_close(wfd);
 }

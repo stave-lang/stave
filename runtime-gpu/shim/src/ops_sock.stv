@@ -388,7 +388,7 @@ fn handle_send(
             unsafe("stage is writable") { chmem.set_reply_lane(stage, lane, 0, 0); }
             continue;
         }
-        if is_inline {
+        if is_inline && dev_ptr == 0 {
             if inline_cursor > chmem.INLINE_CAP || len > chmem.INLINE_CAP - inline_cursor {
                 unsafe("stage is writable") { chmem.set_reply_err(stage, lane, chmem.EINVAL_I64); }
                 continue;
