@@ -19,32 +19,33 @@ const NONE: u32 = lw.NONE;
 const K_CMP_OP: u8 = node_kinds.KIND_CMP_OP;
 const K_PRIMARY: u8 = node_kinds.KIND_PRIMARY;
 
+static TRAIT_OPS: [u16; 19] = [
+    ir_text_terminals.IR_T_KW_ADD,
+    ir_text_terminals.IR_T_ADD_DOT_WRAP,
+    ir_text_terminals.IR_T_ADD_DOT_SAT,
+    ir_text_terminals.IR_T_KW_SUB,
+    ir_text_terminals.IR_T_SUB_DOT_WRAP,
+    ir_text_terminals.IR_T_SUB_DOT_SAT,
+    ir_text_terminals.IR_T_KW_MUL,
+    ir_text_terminals.IR_T_MUL_DOT_WRAP,
+    ir_text_terminals.IR_T_MUL_DOT_SAT,
+    ir_text_terminals.IR_T_KW_DIV,
+    ir_text_terminals.IR_T_KW_REM,
+    ir_text_terminals.IR_T_KW_SHL,
+    ir_text_terminals.IR_T_SHL_DOT_WRAP,
+    ir_text_terminals.IR_T_KW_SHR,
+    ir_text_terminals.IR_T_KW_AND,
+    ir_text_terminals.IR_T_KW_OR,
+    ir_text_terminals.IR_T_KW_XOR,
+    ir_text_terminals.IR_T_KW_NEG,
+    ir_text_terminals.IR_T_KW_NOT,
+];
+static TRAIT_TRAPS: [bool; 19] = [true, false, false, true, false, false, true, false, false, true, true, true, false, true, false, false, false, true, false];
+
 // `(ir_op, traps)` for operator trait index `k` in `traits.OPS` (0..=18).
 fn trait_ir_op(k: u32) -> (u16, bool) {
-    let ops = [
-        ir_text_terminals.IR_T_KW_ADD,
-        ir_text_terminals.IR_T_ADD_DOT_WRAP,
-        ir_text_terminals.IR_T_ADD_DOT_SAT,
-        ir_text_terminals.IR_T_KW_SUB,
-        ir_text_terminals.IR_T_SUB_DOT_WRAP,
-        ir_text_terminals.IR_T_SUB_DOT_SAT,
-        ir_text_terminals.IR_T_KW_MUL,
-        ir_text_terminals.IR_T_MUL_DOT_WRAP,
-        ir_text_terminals.IR_T_MUL_DOT_SAT,
-        ir_text_terminals.IR_T_KW_DIV,
-        ir_text_terminals.IR_T_KW_REM,
-        ir_text_terminals.IR_T_KW_SHL,
-        ir_text_terminals.IR_T_SHL_DOT_WRAP,
-        ir_text_terminals.IR_T_KW_SHR,
-        ir_text_terminals.IR_T_KW_AND,
-        ir_text_terminals.IR_T_KW_OR,
-        ir_text_terminals.IR_T_KW_XOR,
-        ir_text_terminals.IR_T_KW_NEG,
-        ir_text_terminals.IR_T_KW_NOT,
-    ];
-    let traps = [true, false, false, true, false, false, true, false, false, true, true, true, false, true, false, false, false, true, false];
     if k as usize >= 19 { return (0, false); }
-    return (ops[k as usize], traps[k as usize]);
+    return (TRAIT_OPS[k as usize], TRAIT_TRAPS[k as usize]);
 }
 
 pub fn cmp_ir_op(op: u8) -> u16 {

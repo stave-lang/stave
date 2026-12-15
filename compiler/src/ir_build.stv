@@ -11,6 +11,7 @@
 // Exit codes: 0 built, 1 IR/audit/contract fault or missing `main`, 2 usage / I/O / unsupported
 // target or op, 3 internal compiler error (witness/audit/verifier bug, unbuilt lowering,
 // codegen/link failure).
+import cg_drops;
 import fmt_cmd;
 import lw;
 import lw_gpu;
@@ -205,6 +206,18 @@ pub fn check_audit(m: &model.Module, stage: &str, err: &mut vec.Vec<u8>) -> bool
     return true;
 }
 
+fn verify_final_module(m: &mut model.Module, run_audit: bool, err: &mut vec.Vec<u8>) -> bool {
+    let msg = cg_drops.verify_msg(m);
+    if msg.len() > 0 {
+        push_lower_bug(msg.as_slice(), err);
+        return false;
+    }
+    if run_audit && m.level != model.LEVEL_OPT {
+        return check_audit(&*m, "lower", err);
+    }
+    return true;
+}
+
 pub fn verify_final(m: &model.Module, printed: &[u8], run_audit: bool, err: &mut vec.Vec<u8>) -> bool {
     let mut tmp = vec.Vec::<u8>.new();
     if printed.len() == 0 {
@@ -256,14 +269,19 @@ pub fn promote_and_opt(
 ) -> i32 {
     if release { m.mode = model.MODE_RELEASE; }
     canon.canon(m);
-    let lir_txt = print.print(&*m);
     // A lowered module the verifier rejects is refused, not built (`lw.VERIFY_STAGE`).
-    let why = verify_why(lir_txt.as_slice());
+    let mut why = vec.Vec::<u8>.new();
+    if want_lir {
+        let lir_txt = print.print(&*m);
+        why = verify_why(lir_txt.as_slice());
+        if why.len() == 0 { *lir_out = Option.Some(lir_txt); }
+    } else {
+        why = cg_drops.verify_msg(m);
+    }
     if why.len() > 0 {
         fmt_cmd.push_refusal(err, lw.VERIFY_STAGE, why.as_slice());
         return EXIT_USAGE;
     }
-    if want_lir { *lir_out = Option.Some(lir_txt); }
     match bfindings.remove_proven_checks(m, true) {
         Result.Err(msg) => {
             push_lower_bug(msg.as_slice(), err);
@@ -271,9 +289,15 @@ pub fn promote_and_opt(
         }
         Result.Ok(rem) => {
             *fn_nodes = lw_stack.extend_and_permute_nodes(&*fn_nodes, &rem.removal, rem.remap.as_slice());
-            let ir_txt = print.print(&*m);
-            if !verify_final(&*m, ir_txt.as_slice(), true, err) { return EXIT_BUG; }
-            if want_ir { *ir_out = Option.Some(ir_txt); }
+            // When `release && run_opt` is set, the `"opt"` audit runs right after `full_pass`.
+            let audit_lower = !(release && run_opt);
+            if want_ir {
+                let ir_txt = print.print(&*m);
+                if !verify_final(&*m, ir_txt.as_slice(), audit_lower, err) { return EXIT_BUG; }
+                *ir_out = Option.Some(ir_txt);
+            } else {
+                if !verify_final_module(m, audit_lower, err) { return EXIT_BUG; }
+            }
             if release && run_opt {
                 let mut o_txt = vec.Vec::<u8>.new();
                 let rc = full_pass(file, m, &mut o_txt, err);
@@ -304,10 +328,11 @@ fn lower_to_checked(
         }
     }
     if err.len() > 0 { return EXIT_USER; }
-    if want_elide { *out_txt = print.print(&*m); }
-    let empty: [u8; 0] = [];
-    if !verify_final(&*m, if want_elide then out_txt.as_slice() else &empty, true, err) {
-        return EXIT_BUG;
+    if want_elide {
+        *out_txt = print.print(&*m);
+        if !verify_final(&*m, out_txt.as_slice(), true, err) { return EXIT_BUG; }
+    } else {
+        if !verify_final_module(m, true, err) { return EXIT_BUG; }
     }
     return EXIT_OK;
 }
@@ -338,9 +363,10 @@ pub fn load_checked(
     canon.canon(&mut ld.m);
     if out_mode == OUT_FMT { *text_out = print.print(&ld.m); }
     if orig_level != model.LEVEL_LOWERED {
-        let empty: [u8; 0] = [];
-        if !verify_final(&ld.m, if out_mode == OUT_FMT then text_out.as_slice() else &empty, false, err) {
-            return Result.Err(EXIT_BUG);
+        if out_mode == OUT_FMT {
+            if !verify_final(&ld.m, text_out.as_slice(), false, err) { return Result.Err(EXIT_BUG); }
+        } else {
+            if !verify_final_module(&mut ld.m, false, err) { return Result.Err(EXIT_BUG); }
         }
         let read.Loaded.{ m, errs: _, hdr_line: _, ty_line: _, st_line: _, da_line: _, fn_line: _, blk_line: _, blk_tline: _, ins_line: _ } = ld;
         return Result.Ok((orig_level, m));

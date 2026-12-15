@@ -17,9 +17,22 @@ import ir.vtypes;
 import std.vec;
 
 // Bit counts of the nibbles 0..16.
-const POPCOUNT_LUT: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+static POPCOUNT_LUT: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
 // Leading zeros of the nibbles 0..16 within 4 bits.
-const CLZ_LUT: [u8; 16] = [4, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+static CLZ_LUT: [u8; 16] = [4, 3, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+static V_SMIN: [vex_ops.VBin; 3] = [vex_ops.VBin.Pminsb, vex_ops.VBin.Pminsw, vex_ops.VBin.Pminsd];
+static V_UMIN: [vex_ops.VBin; 3] = [vex_ops.VBin.Pminub, vex_ops.VBin.Pminuw, vex_ops.VBin.Pminud];
+static V_SMAX: [vex_ops.VBin; 3] = [vex_ops.VBin.Pmaxsb, vex_ops.VBin.Pmaxsw, vex_ops.VBin.Pmaxsd];
+static V_UMAX: [vex_ops.VBin; 3] = [vex_ops.VBin.Pmaxub, vex_ops.VBin.Pmaxuw, vex_ops.VBin.Pmaxud];
+static V_SADD_SAT: [vex_ops.VBin; 2] = [vex_ops.VBin.Paddsb, vex_ops.VBin.Paddsw];
+static V_UADD_SAT: [vex_ops.VBin; 2] = [vex_ops.VBin.Paddusb, vex_ops.VBin.Paddusw];
+static V_SSUB_SAT: [vex_ops.VBin; 2] = [vex_ops.VBin.Psubsb, vex_ops.VBin.Psubsw];
+static V_USUB_SAT: [vex_ops.VBin; 2] = [vex_ops.VBin.Psubusb, vex_ops.VBin.Psubusw];
+static V_PSRLS: [vex_ops.VShiftI; 4] = [vex_ops.VShiftI.Psrlw, vex_ops.VShiftI.Psrlw, vex_ops.VShiftI.Psrld, vex_ops.VShiftI.Psrlq];
+static V_PABSS: [vex_ops.VUn; 4] = [vex_ops.VUn.Pabsb, vex_ops.VUn.Pabsw, vex_ops.VUn.Pabsd, vex_ops.VUn.Pabsd];
+static NIBBLE_STEPS: [u32; 3] = [1, 2, 4];
+static V_SHLS: [vex_ops.VBin; 3] = [vex_ops.VBin.Psllw, vex_ops.VBin.Pslld, vex_ops.VBin.Psllq];
+static V_SHRS: [vex_ops.VBin; 3] = [vex_ops.VBin.Psrlw, vex_ops.VBin.Psrld, vex_ops.VBin.Psrlq];
 
 fn is_f32(p: inst.Prec) -> bool {
     return match p {
@@ -177,11 +190,7 @@ impl cg.Cg {
     pub fn viminmax(&mut self, w: u32, signed: bool, wide: bool, min: bool, a: asm.Xmm, b: asm.Xmm) -> Result<(), cg.Fault> {
         if w < 8 {
             let k = w.ctz() as usize;
-            let smin = [vex_ops.VBin.Pminsb, vex_ops.VBin.Pminsw, vex_ops.VBin.Pminsd];
-            let umin = [vex_ops.VBin.Pminub, vex_ops.VBin.Pminuw, vex_ops.VBin.Pminud];
-            let smax = [vex_ops.VBin.Pmaxsb, vex_ops.VBin.Pmaxsw, vex_ops.VBin.Pmaxsd];
-            let umax = [vex_ops.VBin.Pmaxub, vex_ops.VBin.Pmaxuw, vex_ops.VBin.Pmaxud];
-            let op = if min then (if signed then smin[k] else umin[k]) else (if signed then smax[k] else umax[k]);
+            let op = if min then (if signed then V_SMIN[k] else V_UMIN[k]) else (if signed then V_SMAX[k] else V_UMAX[k]);
             return self.vb(op, wide, a, b);
         }
         // cg.xs0() = a > b; a ^= (a ^ b) where b is to be taken
@@ -401,11 +410,7 @@ impl cg.Cg {
         let s = self.vget(b, sh.size)?;
         if sh.w <= 2 {
             let k = (sh.w - 1) as usize;
-            let sadd = [vex_ops.VBin.Paddsb, vex_ops.VBin.Paddsw];
-            let uadd = [vex_ops.VBin.Paddusb, vex_ops.VBin.Paddusw];
-            let ssub = [vex_ops.VBin.Psubsb, vex_ops.VBin.Psubsw];
-            let usub = [vex_ops.VBin.Psubusb, vex_ops.VBin.Psubusw];
-            let o = if add then (if t.signed then sadd[k] else uadd[k]) else (if t.signed then ssub[k] else usub[k]);
+            let o = if add then (if t.signed then V_SADD_SAT[k] else V_UADD_SAT[k]) else (if t.signed then V_SSUB_SAT[k] else V_USUB_SAT[k]);
             self.vb(o, wide, x, s)?;
             return self.vput(rv, x, sh.size);
         }
@@ -879,7 +884,6 @@ impl cg.Cg {
         let t = self.vint(sh)?;
         let wide = sh.wide();
         let x = self.vget(a, sh.size)?;
-        let psrls = [vex_ops.VShiftI.Psrlw, vex_ops.VShiftI.Psrlw, vex_ops.VShiftI.Psrld, vex_ops.VShiftI.Psrlq];
         let mut r = x;
         if op == tk.IR_T_VEC_DOT_NOT || op == tk.IR_T_MASK_DOT_NOT {
             self.vones(wide, cg.xs0())?;
@@ -887,8 +891,7 @@ impl cg.Cg {
             r = x;
         } else if op == tk.IR_T_VEC_DOT_ABS_WRAP {
             if t.signed && sh.w < 8 {
-                let pabss = [vex_ops.VUn.Pabsb, vex_ops.VUn.Pabsw, vex_ops.VUn.Pabsd, vex_ops.VUn.Pabsd];
-                self.vu(simd.by_w(sh.w, pabss), wide, x, x)?;
+                self.vu(simd.by_w(sh.w, V_PABSS), wide, x, x)?;
             } else if t.signed {
                 // (a ^ s) - s with s = all ones for a negative lane
                 self.vzero(cg.xs0())?;
@@ -903,13 +906,12 @@ impl cg.Cg {
             let (c, hi) = self.vnibbles(wide, x, &POPCOUNT_LUT)?;
             self.vb(vex_ops.VBin.Paddb, wide, c, hi)?;
             // sums of adjacent halves, up to the lane width
-            let steps: [u32; 3] = [1, 2, 4];
             for idx in 0..3usize {
-                let v = steps[idx];
+                let v = NIBBLE_STEPS[idx];
                 if sh.w > v {
                     let w2 = 2 * v;
                     self.vmov(wide, cg.xs0(), c)?;
-                    self.vsh(simd.by_w(w2, psrls), wide, cg.xs0(), (8 * v) as% u8)?;
+                    self.vsh(simd.by_w(w2, V_PSRLS), wide, cg.xs0(), (8 * v) as% u8)?;
                     self.vb(simd.by_w(w2, simd.PADD), wide, c, cg.xs0())?;
                     self.vsplat(cg.xs1(), wide, w2, (1u64 << ((8 * v) as u64)) - 1)?;
                     self.vb(vex_ops.VBin.Pand, wide, c, cg.xs1())?;
@@ -925,13 +927,12 @@ impl cg.Cg {
             self.vb(vex_ops.VBin.Paddb, wide, c, lo)?;
             // per doubled lane: clz(high half), plus clz(low half) when the high half is zero (its
             // count is its width)
-            let steps: [u32; 3] = [1, 2, 4];
             for idx in 0..3usize {
-                let v = steps[idx];
+                let v = NIBBLE_STEPS[idx];
                 if sh.w > v {
                     let w2 = 2 * v;
                     self.vmov(wide, cg.xs0(), c)?;
-                    self.vsh(simd.by_w(w2, psrls), wide, cg.xs0(), (8 * v) as% u8)?;
+                    self.vsh(simd.by_w(w2, V_PSRLS), wide, cg.xs0(), (8 * v) as% u8)?;
                     self.vsplat(cg.xs1(), wide, w2, (1u64 << ((8 * v) as u64)) - 1)?;
                     self.vb(vex_ops.VBin.Pand, wide, c, cg.xs1())?;
                     self.vsplat(cg.xs1(), wide, w2, (8 * v) as u64)?;
@@ -953,10 +954,8 @@ impl cg.Cg {
         let arith = right && signed;
         let tz = sh.w.ctz() as usize;
         let k = if tz > 0 then tz - 1 else 0usize;
-        let shls = [vex_ops.VBin.Psllw, vex_ops.VBin.Pslld, vex_ops.VBin.Psllq];
-        let shrs = [vex_ops.VBin.Psrlw, vex_ops.VBin.Psrld, vex_ops.VBin.Psrlq];
-        let shl = shls[k];
-        let shr = shrs[k];
+        let shl = V_SHLS[k];
+        let shr = V_SHRS[k];
         if sh.w == 1 {
             // even and odd bytes as words, each shifted in its own word
             let m = self.alloc_x()?;

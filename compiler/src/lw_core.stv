@@ -50,48 +50,50 @@ const LT_GARG_T: u8 = 8;
 const LT_GARG_ARR: u8 = 9;
 const LT_VECG: u8 = 10;
 
+static COMPOUND_CS: [u8; 17] = [
+    terminals.T_PLUS_EQ,
+    terminals.T_MINUS_EQ,
+    terminals.T_STAR_EQ,
+    terminals.T_SLASH_EQ,
+    terminals.T_PERCENT_EQ,
+    terminals.T_PLUS_PERCENT_EQ,
+    terminals.T_MINUS_PERCENT_EQ,
+    terminals.T_STAR_PERCENT_EQ,
+    terminals.T_PLUS_PIPE_EQ,
+    terminals.T_MINUS_PIPE_EQ,
+    terminals.T_STAR_PIPE_EQ,
+    terminals.T_AMP_EQ,
+    terminals.T_PIPE_EQ,
+    terminals.T_CARET_EQ,
+    terminals.T_LT_LT_EQ,
+    terminals.T_GT_GT_EQ,
+    terminals.T_LT_LT_PERCENT_EQ,
+];
+static COMPOUND_BS: [u8; 17] = [
+    terminals.T_PLUS,
+    terminals.T_MINUS,
+    terminals.T_STAR,
+    terminals.T_SLASH,
+    terminals.T_PERCENT,
+    terminals.T_PLUS_PERCENT,
+    terminals.T_MINUS_PERCENT,
+    terminals.T_STAR_PERCENT,
+    terminals.T_PLUS_PIPE,
+    terminals.T_MINUS_PIPE,
+    terminals.T_STAR_PIPE,
+    terminals.T_AMP,
+    terminals.T_PIPE,
+    terminals.T_CARET,
+    terminals.T_LT_LT,
+    terminals.T_GT_GT,
+    terminals.T_LT_LT_PERCENT,
+];
+static DENY_EFFS: [&str; 8] = ["alloc", "trap", "rec", "lock", "unsafe", "io", "block", "park"];
+
 // The binary operator token matching compound assignment token `op`, or 0.
 fn compound_bin(op: u8) -> u8 {
-    let cs = [
-        terminals.T_PLUS_EQ,
-        terminals.T_MINUS_EQ,
-        terminals.T_STAR_EQ,
-        terminals.T_SLASH_EQ,
-        terminals.T_PERCENT_EQ,
-        terminals.T_PLUS_PERCENT_EQ,
-        terminals.T_MINUS_PERCENT_EQ,
-        terminals.T_STAR_PERCENT_EQ,
-        terminals.T_PLUS_PIPE_EQ,
-        terminals.T_MINUS_PIPE_EQ,
-        terminals.T_STAR_PIPE_EQ,
-        terminals.T_AMP_EQ,
-        terminals.T_PIPE_EQ,
-        terminals.T_CARET_EQ,
-        terminals.T_LT_LT_EQ,
-        terminals.T_GT_GT_EQ,
-        terminals.T_LT_LT_PERCENT_EQ,
-    ];
-    let bs = [
-        terminals.T_PLUS,
-        terminals.T_MINUS,
-        terminals.T_STAR,
-        terminals.T_SLASH,
-        terminals.T_PERCENT,
-        terminals.T_PLUS_PERCENT,
-        terminals.T_MINUS_PERCENT,
-        terminals.T_STAR_PERCENT,
-        terminals.T_PLUS_PIPE,
-        terminals.T_MINUS_PIPE,
-        terminals.T_STAR_PIPE,
-        terminals.T_AMP,
-        terminals.T_PIPE,
-        terminals.T_CARET,
-        terminals.T_LT_LT,
-        terminals.T_GT_GT,
-        terminals.T_LT_LT_PERCENT,
-    ];
     for i in 0..17usize {
-        if cs[i] == op { return bs[i]; }
+        if COMPOUND_CS[i] == op { return COMPOUND_BS[i]; }
     }
     return 0;
 }
@@ -1924,7 +1926,6 @@ impl lw.Lower {
         let mut deny: u8 = 0;
         let wd = consteval.child(x.tree, self.base, g, K_WITHOUT);
         if wd != NONE {
-            let effs = ["alloc", "trap", "rec", "lock", "unsafe", "io", "block", "park"];
             let ks = x.tree.kids.row(wd as usize);
             for j in 0..ks.len() {
                 let tok = x.tree.tok.as_slice()[self.base + ks[j] as usize];
@@ -1932,7 +1933,7 @@ impl lw.Lower {
                 let s = x.nm.tok_str.as_slice()[tok as usize];
                 let txt = if tk == terminals.T_KW_REC then mem.str_bytes("rec") else if tk == terminals.T_KW_UNSAFE then mem.str_bytes("unsafe") else if s == NONE then mem.str_bytes("") else x.nm.tab.text(s as usize);
                 for ei in 0..8usize {
-                    if txt.eq(mem.str_bytes(effs[ei])) {
+                    if txt.eq(mem.str_bytes(DENY_EFFS[ei])) {
                         // `without block` denies `park` (bit 7) too.
                         deny = deny | (1u32 << ei as% u32) as% u8;
                         if ei == 6 { deny = deny | 128u8; }
