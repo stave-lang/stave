@@ -1757,14 +1757,17 @@ fn ptx_intrinsic(s: &mut cx.Cx, i: usize, res: u32, ty: u32, ol: usize, on: usiz
     }
     if nm.eq(mem.str_bytes("shfl_idx_u32")) && on == 3 && res != cx.NONE {
         let u32c = vtypes.Cls.{ k: vtypes.K_INT, bits: 32, signed: false, fmt: 0 };
+        let msk = s.reg_of(ol, u32c, regs.B32);
+        let val = s.reg_of(ol + 1, u32c, regs.B32);
+        let lane = s.reg_of(ol + 2, u32c, regs.B32);
         s.op("shfl.sync.idx.b32 ");
         s.emit_val(res);
         s.sep();
-        s.emit_opnd(ol, u32c);
+        s.emit_reg(regs.B32, val);
         s.sep();
-        s.emit_opnd(ol + 1, u32c);
+        s.emit_reg(regs.B32, lane);
         bytes.push_str(&mut s.out, ", 31, ");
-        s.emit_opnd(ol + 2, u32c);
+        s.emit_reg(regs.B32, msk);
         s.end();
         return;
     }
