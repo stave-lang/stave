@@ -8,8 +8,8 @@ import evex;
 import inst;
 import k;
 import simd;
+import simd_shape;
 import ir.arith;
-import ir.generated.ir_text_terminals as tk;
 import ir.vtypes;
 import std.mem;
 import std.vec;
@@ -25,16 +25,6 @@ const K_ORD: u8 = 0x07;
 const DOWN_WRAP: usize = 0;
 const DOWN_SIGNED: usize = 1;
 const DOWN_UNSIGNED: usize = 2;
-
-const CAST_KIND_OPS: [u16; 5] = [tk.IR_T_VEC_DOT_CAST, tk.IR_T_VEC_DOT_CAST_DOT_WRAP, tk.IR_T_VEC_DOT_CAST_DOT_SAT, tk.IR_T_VEC_DOT_CAST_DOT_ROUND, tk.IR_T_VEC_DOT_CAST_DOT_TRY];
-const CAST_KINDS: [u8; 5] = [vtypes.C_EXACT, vtypes.C_WRAP, vtypes.C_SAT, vtypes.C_ROUND, vtypes.C_TRY];
-
-fn cast_kind_of(op: u16) -> Result<u8, cg.Fault> {
-    for idx in 0usize..5 {
-        if CAST_KIND_OPS[idx] == op { return Result.Ok(CAST_KINDS[idx]); }
-    }
-    return Result.Err(cg.bad("not a vec.cast op"));
-}
 
 fn down_op(fw: u32, tw: u32, d: usize) -> evex.EOp {
     if fw == 2 { return [evex.EOp.Pmovwb, evex.EOp.Pmovswb, evex.EOp.Pmovuswb][d]; }
@@ -185,7 +175,7 @@ impl cg.Cg {
 
     // The vector cast `op` (`vec.cast` .. `vec.cast.wrap`) of a to type rt in the AVX-512 mode.
     pub fn k_cast(&mut self, op: u16, a: cg.Opnd, rt: u32, rv: u32) -> Result<(), cg.Fault> {
-        let kind = cast_kind_of(op)?;
+        let kind = simd_shape.vec_cast_kind(op)?;
         let fsh = self.voshape(a)?;
         if kind == vtypes.C_TRY { return self.k_cast_try(a, fsh, rt, rv); }
         let to = self.vshape(rt)?;

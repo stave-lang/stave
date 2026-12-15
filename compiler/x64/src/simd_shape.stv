@@ -17,7 +17,7 @@ import std.vec;
 import vex;
 import vex_ops;
 
-fn vec_cast_kind(op: u16) -> Result<u8, cg.Fault> {
+pub fn vec_cast_kind(op: u16) -> Result<u8, cg.Fault> {
     let k = vtypes.vec_cast_kind(op);
     if k == 255 { return Result.Err(cg.bad("not a vec.cast op")); }
     return Result.Ok(k);
