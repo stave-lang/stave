@@ -1640,8 +1640,8 @@ test fn simd_int_cast_sat_clamps_and_wrap_truncates() {
     debug.assert(lint.check(s, true).is_ok(), "saturating vector casts pass PTX lint");
     debug.assert(has(s, ", -32768;") && has(s, ", 32767;"), "i32 -> i16 clamps to [-32768, 32767]");
     debug.assert(has(s, ", 65535;"), "i32 -> u16 clamps to 65535");
-    debug.assert(has(s, "\tsetp.gt.u64 ") && has(s, ", 9223372036854775807;"), "u64 -> i64 clamps to i64::MAX");
-    debug.assert(has(s, ", 4294967295;"), "i64 -> u32 clamps to u32::MAX");
+    debug.assert(has(s, "\tsetp.gt.u64 ") && has(s, ", 0x7fffffffffffffff;"), "u64 -> i64 clamps to i64::MAX");
+    debug.assert(has(s, ", 0x00000000ffffffff;"), "i64 -> u32 clamps to u32::MAX");
     debug.assert(has(s, ", 255;"), "i16 -> u8 clamps to 255");
     debug.assert(!has(s, "\tcvt.s16.s32 ") && !has(s, "\tcvt.u16.s32 "), "no lane is truncated directly");
     let wrap = [
