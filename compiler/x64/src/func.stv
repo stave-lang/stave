@@ -23,6 +23,7 @@ import ir.types;
 import ir.vtypes;
 import obj.stub;
 import prims.col;
+import prims.sort;
 import std.mem;
 import std.vec;
 
@@ -1486,20 +1487,13 @@ impl cg.Cg {
                 labs.push(self.block_label(m.tgt_blk.as_slice()[t])?);
             }
         }
-        // the cases in ascending value order (stable)
-        let mut order = vec.Vec::<u32>.with_capacity(ncase);
+        // the cases in ascending value order (stable); flip the sign bit so unsigned radix sort orders signed i64
+        let mut skeys = vec.Vec::<u64>.with_capacity(ncase);
         for k in 0..ncase {
-            order.push(k as% u32);
-            let mut j = k;
-            while j > 0 {
-                let x = vals[order[j - 1] as usize];
-                let y = vals[order[j] as usize];
-                let less = if signed then y < x else (y as% u64) < (x as% u64);
-                if !less { break; }
-                order.swap(j - 1, j);
-                j = j - 1;
-            }
+            let u = vals[k] as% u64;
+            skeys.push(if signed then u ^ 0x8000_0000_0000_0000u64 else u);
         }
+        let order = sort.sort_perm(skeys.as_slice());
         let mut dl = self.epilogue;
         if self.has_copies(default) {
             dl = self.a.new_label();

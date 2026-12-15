@@ -935,13 +935,16 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
     let tl = g.m.blk_tgt_lo.as_slice()[b] as usize;
     let tn = g.m.blk_tgt_n.as_slice()[b] as usize;
     if tk_kind == model.TM_BR {
+        if tn < 1 { return Result.Err(cg.bad("br terminator missing target")); }
         let tgt_blk = g.m.tgt_blk.as_slice()[tl];
         g.flush_live_out()?;
         edge(g, tl)?;
         return jump(g, tgt_blk);
     }
     if tk_kind == model.TM_CBR {
-        let cond = g.opnd(g.m.blk_topnd.as_slice()[b]);
+        let top = g.m.blk_topnd.as_slice()[b];
+        if top == cg.NONE || tn < 2 { return Result.Err(cg.bad("cbr terminator")); }
+        let cond = g.opnd(top);
         let then_t = tl;
         let els_t = tl + 1;
         match g.int_const(cond) {
@@ -994,7 +997,9 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
         return jump(g, els_blk);
     }
     if tk_kind == model.TM_SWITCH {
-        let scrut = g.opnd(g.m.blk_topnd.as_slice()[b]);
+        let top = g.m.blk_topnd.as_slice()[b];
+        if top == cg.NONE || tn < 1 { return Result.Err(cg.bad("switch terminator")); }
+        let scrut = g.opnd(top);
         let def_t = tl + tn - 1;
         match g.int_const(scrut) {
             Option.Some(x) => {
@@ -1062,8 +1067,11 @@ fn term(g: &mut cg.Cg, blk: usize) -> Result<(), cg.Fault> {
         }
         return epilogue(g);
     }
-    g.a.brk(1);
-    return Result.Ok(());
+    if tk_kind == model.TM_UNREACHABLE {
+        g.a.brk(1);
+        return Result.Ok(());
+    }
+    return Result.Err(cg.bad("unknown terminator"));
 }
 
 fn ret_val(g: &mut cg.Cg, o: cg.Opnd) -> Result<(), cg.Fault> {

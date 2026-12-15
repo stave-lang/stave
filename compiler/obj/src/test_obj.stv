@@ -620,3 +620,47 @@ test fn gpu_section_lives_in_ro_segment_with_abs64_relocs_and_leaves_cpu_elf_unc
     let seg0_filesz = rd64(ge, 64 + 32);
     debug.assert(seg0_filesz > rd64(cpu_elf.as_slice(), 64 + 32), "S_GPU extended PT_LOAD R");
 }
+
+test fn add_file_and_debug_line_dedup_many_dirs() {
+    let mut img = image.Image.new(image.M_X86_64, image.Options.release(image.M_X86_64));
+    let f0 = img.add_file(mem.str_bytes("."), mem.str_bytes("main.stv"));
+    let f1 = img.add_file(mem.str_bytes("src"), mem.str_bytes("a.stv"));
+    let f2 = img.add_file(mem.str_bytes("src"), mem.str_bytes("b.stv"));
+    let f3 = img.add_file(mem.str_bytes("lib"), mem.str_bytes("a.stv"));
+    let f1_dup = img.add_file(mem.str_bytes("src"), mem.str_bytes("a.stv"));
+    debug.assert(f0 == 0 && f1 == 1 && f2 == 2 && f3 == 3 && f1_dup == 1, "add_file deduplicates (dir, name) pairs");
+    let mut many_dirs = vec.Vec::<u32>.new();
+    let mut dir_buf = vec.Vec::<u8>.new();
+    for k in 0..40u32 {
+        dir_buf.clear();
+        dir_buf.extend_from_slice(mem.str_bytes("pkg/d"));
+        let hi = ((k / 10) + 48) as% u8;
+        let lo = ((k % 10) + 48) as% u8;
+        dir_buf.push(hi);
+        dir_buf.push(lo);
+        let id = img.add_file(dir_buf.as_slice(), mem.str_bytes("mod.stv"));
+        many_dirs.push(id);
+        let dup_id = img.add_file(dir_buf.as_slice(), mem.str_bytes("mod.stv"));
+        debug.assert(id == dup_id, "add_file returns existing id across growth");
+    }
+    debug.assert(img.files() == 44, "44 distinct files recorded");
+
+    let st = img.declare(mem.str_bytes("_start"));
+    let start_code = [0x31u8, 0xff, 0xb8, 0xe7, 0, 0, 0, 0x0f, 0x05];
+    debug.assert(img.define_func(st, &start_code) == image.DEF_OK, "define _start");
+    debug.assert(img.add_row(0, f1, 10, 1), "row 0");
+    debug.assert(img.add_row(2, f2, 12, 1), "row 1");
+    debug.assert(img.add_row(4, f3, 14, 1), "row 2");
+    debug.assert(img.set_entry(st), "set entry");
+    let funcs = [st];
+    let addrs = [0x40_1000u64];
+    let order = [0u32, 1, 2];
+    let dl = dwarf.debug_line(&img, &funcs, &addrs, &order);
+    let b = dl.as_slice();
+    // DWARF5 unit header (12 bytes) + 6 standard header bytes + 12 opcode lengths = 30.
+    let mut pos: usize = 30;
+    // Skip directory entry format (1, path, string) -> read directories_count (43).
+    debug.assert(b[pos] == 1 && b[pos + 1] == 1 && b[pos + 2] == 8, "directory format header");
+    pos = pos + 3;
+    debug.assert(b[pos] == 43, "43 unique directories in debug_line (comp_dir + src + lib + 40)");
+}

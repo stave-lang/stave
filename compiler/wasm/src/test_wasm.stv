@@ -557,3 +557,94 @@ test fn fmod_helper_and_float_reduce_add_tree() {
         }
     }
 }
+
+test fn fma_shift_64_and_zero_sized_aggregates_and_64_lane_masked() {
+    // FMA shift-by-64 path skips i64.shl by (64 - 0) via an explicit zero check.
+    let mut fma_body = vec.Vec::<u8>.new();
+    simd.emit_fma_body(true, &mut fma_body);
+    debug.assert(has_bytes(fma_body.as_slice(), &[isel.OP_I32_CONST, 0xc0, 0x00, isel.OP_I32_SUB, isel.OP_I64_EXTEND_I32_U]), "fma shift-64 path present");
+    debug.assert(has_bytes(fma_body.as_slice(), &[isel.OP_I64_CONST, 0, isel.OP_I64_EQ, isel.OP_IF, abi.VT_VOID]), "fma shift-64 guards zero sub-shift before i64.shl");
+
+    // Zero-sized aggregate get/set compiles and preserves array bounds checks.
+    let wasm_zero = emit_ir(&[
+        "decl d0 struct app.Empty",
+        "type t0 adt d0",
+        "type t1 array t0 4",
+        "type t2 int u size",
+        "type t3 int u 8",
+        "type t4 array t3 0",
+        "shape t0 struct",
+        "fn @0 app.touch_zero(t2) -> t0 {",
+        "b0(%0: t2):",
+        "  %1 = make t0",
+        "  %2 = make t1 %1 %1 %1 %1",
+        "  %3 = set t1 %2 %0 %1",
+        "  %4 = get t0 %3 %0",
+        "  ret %4",
+        "}",
+        "fn @1 app.oob_empty_u8(t2) -> t3 {",
+        "b0(%0: t2):",
+        "  %1 = make t4",
+        "  %2 = get t3 %1 %0",
+        "  ret %2",
+        "}",
+        "fn @2 app.const_oob_zero() -> t0 {",
+        "b0():",
+        "  %0 = make t0",
+        "  %1 = make t1 %0 %0 %0 %0",
+        "  %2 = set t1 %1 4 %0",
+        "  %3 = get t0 %2 4",
+        "  ret %3",
+        "}",
+        "fn @3 app.zero_entry(t2) -> t3 symbol \"zero_entry\" {",
+        "b0(%0: t2):",
+        "  %1 = call t0 @0 %0",
+        "  %2 = call t3 @1 %0",
+        "  %3 = call t0 @2",
+        "  ret %2",
+        "}",
+    ], false);
+    let (ids_z, offs_z, lens_z) = parse_sections(wasm_zero.as_slice());
+    assert_valid_section_order(ids_z.as_slice());
+    let (has_cd_z, cd_off_z, cd_len_z) = find_section(ids_z.as_slice(), offs_z.as_slice(), lens_z.as_slice(), leb.SEC_CODE);
+    debug.assert(has_cd_z, "zero-sized aggregate code section emitted");
+    let cd_z = &wasm_zero.as_slice()[cd_off_z..cd_off_z + cd_len_z];
+    debug.assert(has_bytes(cd_z, &[isel.OP_I64_GE_U, isel.OP_IF, abi.VT_VOID, isel.OP_UNREACHABLE, isel.OP_END]), "zero-sized array get/set keeps dynamic bounds check");
+
+    // 64-lane masked load/store compiles cleanly using 64-bit mask bitmasks on both targets.
+    let masked64_lines = [
+        "type t0 int u 8",
+        "type t1 vec t0 64",
+        "type t2 mask 8 64",
+        "type t3 slice t0",
+        "type t4 ref t3",
+        "type t5 int u size",
+        "type t6 ref mut t3",
+        "type t7 ptr mut t0",
+        "fn @0 app.masked64(t4, t6, t5, t2) -> t1 {",
+        "b0(%0: t4, %1: t6, %2: t5, %3: t2):",
+        "  %4 = vec.load_masked t1 %0 %2 %3",
+        "  vec.store_masked () %1 %2 %4 %3",
+        "  ret %4",
+        "}",
+        "fn @1 app.masked64_entry(t7, t5) -> t0 symbol \"masked64_entry\" {",
+        "b0(%0: t7, %1: t5):",
+        "  %2 = slice.make t4 %0 64",
+        "  %3 = slice.make t6 %0 64",
+        "  %4 = mask.all t2",
+        "  %5 = call t1 @0 %2 %3 %1 %4",
+        "  %6 = vec.reduce_add_wrap t0 %5",
+        "  ret %6",
+        "}",
+    ];
+    for target in [7u32, 8u32] {
+        let wasm_m = emit_ir_target(&masked64_lines, false, target);
+        let (ids_m, offs_m, lens_m) = parse_sections(wasm_m.as_slice());
+        assert_valid_section_order(ids_m.as_slice());
+        let (has_cd_m, cd_off_m, cd_len_m) = find_section(ids_m.as_slice(), offs_m.as_slice(), lens_m.as_slice(), leb.SEC_CODE);
+        debug.assert(has_cd_m, "64-lane masked load/store code section present");
+        let cd_m = &wasm_m.as_slice()[cd_off_m..cd_off_m + cd_len_m];
+        debug.assert(has_bytes(cd_m, &[isel.OP_I64_CLZ, isel.OP_I64_SUB]), "64-lane masked bounds check uses i64.clz");
+        debug.assert(has_bytes(cd_m, &[isel.OP_I64_AND, isel.OP_I64_CONST, 0, isel.OP_I64_NE, isel.OP_IF]), "64-lane masked lane loop tests i64 mask bits");
+    }
+}

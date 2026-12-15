@@ -59,6 +59,19 @@ test fn a_fresh_fn_has_no_register_no_home_and_no_frame() {
     let k2 = [1u8, 2];
     let r = g.vpool_mem(&k2);
     debug.assert(g.vpool_label.len() == 2 && g.vpool_bytes.rows() == 2, "one pool entry per byte string");
+    let mut buf = [0u8; 4];
+    for idx_k in 0..80u32 {
+        buf[0] = (idx_k & 0xff) as% u8;
+        buf[1] = ((idx_k >> 8) & 0xff) as% u8;
+        buf[2] = 0x5au8;
+        buf[3] = 0xa5u8;
+        let _ = g.vpool_mem(&buf);
+    }
+    buf[0] = 42;
+    buf[1] = 0;
+    let dup = g.vpool_mem(&buf);
+    let _ = dup;
+    debug.assert(g.vpool_label.len() == 82 && g.vpool_bytes.rows() == 82, "vpool hash deduplicates across table growth");
 }
 
 test fn fault_texts_are_stage0s() {

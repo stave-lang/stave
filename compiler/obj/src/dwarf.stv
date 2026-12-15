@@ -2,6 +2,9 @@
 // and a one-unit `.debug_info` / `.debug_abbrev` whose `DW_AT_stmt_list` points at it.
 import image;
 import stub;
+import prims.hindex;
+import prims.xxhash;
+import std.idx;
 import std.mem;
 import std.vec;
 
@@ -106,19 +109,30 @@ pub fn debug_line(img: &image.Image, funcs: &[u32], addr: &[u64], order: &[u32])
     // directory of each file: 0 for comp_dir, else 1 + the index of the first file with that dir
     let mut first = vec.Vec::<u32>.new();
     let mut file_dir = vec.Vec::<u64>.with_capacity(nf);
+    let mut keys = vec.Vec::<u64>.with_capacity(nf);
     for f in 0..nf {
         let d = img.file_dir(f);
-        let mut k: u64 = 0;
-        if !d.eq(img.opts.comp_dir.as_slice()) {
-            let fs = first.as_slice();
-            let mut j: usize = 0;
-            while j < fs.len() && !img.file_dir(fs[j] as usize).eq(d) {
-                j = j + 1;
-            }
-            if j == fs.len() { first.push(f as% u32); }
-            k = (j + 1) as u64;
+        keys.push(((xxhash.hash32(d, 0) as u64) << 32) | (xxhash.hash32(d, 1) as u64));
+    }
+    let ix = hindex.HashIndex.build(keys.as_slice());
+    let comp = img.opts.comp_dir.as_slice();
+    for f in 0..nf {
+        let d = img.file_dir(f);
+        if d.eq(comp) {
+            file_dir.push(0);
+            continue;
         }
-        file_dir.push(k);
+        let key = keys.as_slice()[f];
+        let mut j = ix.probe(key);
+        while j != idx.NONE && !img.file_dir(j as usize).eq(d) {
+            j = ix.probe_after(key, j);
+        }
+        if (j as usize) == f {
+            first.push(f as% u32);
+            file_dir.push(first.len() as u64);
+        } else {
+            file_dir.push(file_dir.as_slice()[j as usize]);
+        }
     }
     let mut hdr = vec.Vec::<u8>.new();
     hdr.push(1);

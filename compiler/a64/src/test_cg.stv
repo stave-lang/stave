@@ -308,4 +308,16 @@ test fn switch_call_ind_frames_altstack_and_trap_sym() {
         Result.Ok(c5) => { debug.assert(c5.stack.frame >= 4096u32 + 16u32, "big frame probe compiled"); }
         Result.Err(_) => { debug.assert(false, "big frame compiles"); }
     }
+
+    let mut g_trap = cg.Cg.new(&ld.m, &cx, 1);
+    let mut first_labels = vec.Vec::<asm.Label>.new();
+    for s in 0..80u32 {
+        let l = g_trap.trap(cg.PK_OVERFLOW, s);
+        first_labels.push(l);
+        let l_dup = g_trap.trap(cg.PK_OVERFLOW, s);
+        debug.assert(l.id() == l_dup.id(), "Cg.trap returns the same label on repeat (kind, site)");
+    }
+    let l_diff_kind = g_trap.trap(cg.PK_BOUNDS, 0);
+    debug.assert(l_diff_kind.id() != first_labels.as_slice()[0].id(), "Cg.trap distinguishes kinds at the same site");
+    debug.assert(g_trap.traps.len() == 81, "Cg.trap stores one stub per distinct (kind, site)");
 }

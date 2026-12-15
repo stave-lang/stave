@@ -10,7 +10,6 @@ import inst;
 import profile;
 import ir.arith;
 import ir.intrinsics;
-import ir.known;
 import ir.model;
 import std.mem;
 import std.vec;
@@ -264,17 +263,7 @@ fn emit_thread_clone(g: &mut cg.Cg, args: cg.Args, res: u32) -> Result<(), cg.Fa
 }
 
 fn emit_copy_bytes(g: &mut cg.Cg, args: cg.Args) -> Result<(), cg.Fault> {
-    let kt = known.Table.new();
-    let kid = kt.find(mem.str_bytes("std.slice.copy_raw"));
-    let mut gf = cg.NONE;
-    if kid != cg.NONE {
-        for f in 0..g.m.fns() {
-            if g.m.fn_known.as_slice()[f] == kid && g.m.has_body(f) {
-                gf = f as% u32;
-                break;
-            }
-        }
-    }
+    let gf = g.cx.copy_raw_fn;
     if gf == cg.NONE {
         return Result.Err(cg.bad("intrinsic.copy_bytes without `std.slice.copy_raw`"));
     }
