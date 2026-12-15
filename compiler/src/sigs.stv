@@ -209,48 +209,114 @@ fn effect_of(b: &[u8]) -> (bool, u8) {
 // code, y = lanes), 3 a mask (x = width, y = lanes), 4 `vec`, 5 `mask`, 6 `never`; 0 none.
 // Scalar codes: 0..9 i8 i16 i32 i64 isize u8 u16 u32 u64 usize, 10 f16, 11 bf16, 12 f32, 13 f64,
 // 14 bool, 15 char, 16 str.
-const SCALARS: &str = "i8 i16 i32 i64 isize u8 u16 u32 u64 usize f16 bf16 f32 f64 bool char str";
-
 fn scalar_code(b: &[u8]) -> u32 {
-    return word_index(SCALARS, b);
+    let n = b.len();
+    if n < 2 || n > 5 { return NONE; }
+    let c0 = b[0];
+    if n == 2 {
+        if b[1] == 56 {
+            if c0 == 105 { return 0; }
+            if c0 == 117 { return 5; }
+        }
+        return NONE;
+    }
+    if n == 3 {
+        if c0 == 105 || c0 == 117 {
+            let base = if c0 == 105 then 0u32 else 5u32;
+            if b[1] == 49 && b[2] == 54 { return base + 1; }
+            if b[1] == 51 && b[2] == 50 { return base + 2; }
+            if b[1] == 54 && b[2] == 52 { return base + 3; }
+            return NONE;
+        }
+        if c0 == 102 {
+            if b[1] == 49 && b[2] == 54 { return 10; }
+            if b[1] == 51 && b[2] == 50 { return 12; }
+            if b[1] == 54 && b[2] == 52 { return 13; }
+            return NONE;
+        }
+        if c0 == 115 && b[1] == 116 && b[2] == 114 { return 16; }
+        return NONE;
+    }
+    if n == 4 {
+        if c0 == 98 {
+            if b[1] == 102 && b[2] == 49 && b[3] == 54 { return 11; }
+            if b[1] == 111 && b[2] == 111 && b[3] == 108 { return 14; }
+        }
+        if c0 == 99 && b[1] == 104 && b[2] == 97 && b[3] == 114 { return 15; }
+        return NONE;
+    }
+    if (c0 == 105 || c0 == 117) && b[1] == 115 && b[2] == 105 && b[3] == 122 && b[4] == 101 {
+        return if c0 == 105 then 4u32 else 9u32;
+    }
+    return NONE;
 }
 
 fn lanes_of(b: &[u8]) -> u32 {
-    let ok = ["2", "4", "8", "16", "32", "64"];
-    let v = [2u32, 4, 8, 16, 32, 64];
-    for k in 0..6usize {
-        if b.eq(mem.str_bytes(ok[k])) { return v[k]; }
+    if b.len() == 1 {
+        let c = b[0];
+        if c == 50 { return 2; }
+        if c == 52 { return 4; }
+        if c == 56 { return 8; }
+        return NONE;
+    }
+    if b.len() == 2 {
+        if b[0] == 49 && b[1] == 54 { return 16; }
+        if b[0] == 51 && b[1] == 50 { return 32; }
+        if b[0] == 54 && b[1] == 52 { return 64; }
     }
     return NONE;
 }
 
 pub fn prim_of(b: &[u8]) -> (u8, u32, u32) {
-    let s = scalar_code(b);
-    if s != NONE { return (1u8, s, 0); }
-    if b.eq(mem.str_bytes("vec")) { return (4u8, 0, 0); }
-    if b.eq(mem.str_bytes("mask")) { return (5u8, 0, 0); }
-    if b.eq(mem.str_bytes("never")) { return (6u8, 0, 0); }
-    // `TxN` / `maskWxN`: split at the last `x`
-    let mut x = b.len();
-    for k in 0..b.len() {
-        if b[k] == 120 { x = k; }
-    }
-    if x == b.len() { return (0u8, 0, 0); }
-    let n = lanes_of(&b[x + 1..b.len()]);
-    if n == NONE { return (0u8, 0, 0); }
-    let head = &b[0..x];
-    if head.len() >= 4 && head[0..4].eq(mem.str_bytes("mask")) {
-        let w = &head[4..head.len()];
-        let ws = ["8", "16", "32", "64"];
-        let wv = [8u32, 16, 32, 64];
-        for k in 0..4usize {
-            if w.eq(mem.str_bytes(ws[k])) { return (3u8, wv[k], n); }
+    let n = b.len();
+    if n < 2 || n > 9 { return (0u8, 0, 0); }
+    let c0 = b[0];
+    if c0 == 105 || c0 == 117 || c0 == 102 || c0 == 98 || c0 == 99 || c0 == 115 {
+        if n <= 5 {
+            let s = scalar_code(b);
+            if s != NONE { return (1u8, s, 0); }
+        }
+        if n >= 4 && n <= 7 && c0 != 99 && c0 != 115 {
+            let x: usize = if c0 == 98 then 4 else if b[2] == 120 then 2 else 3;
+            if x < n && b[x] == 120 {
+                let lanes = lanes_of(&b[x + 1..n]);
+                if lanes != NONE {
+                    let l = scalar_code(&b[0..x]);
+                    if l != NONE && l != 4 && l != 9 && l < 14 { return (2u8, l, lanes); }
+                }
+            }
         }
         return (0u8, 0, 0);
     }
-    let l = scalar_code(head);
-    if l == NONE || l == 4 || l == 9 || l >= 14 { return (0u8, 0, 0); }
-    return (2u8, l, n);
+    if c0 == 118 {
+        if n == 3 && b[1] == 101 && b[2] == 99 { return (4u8, 0, 0); }
+        return (0u8, 0, 0);
+    }
+    if c0 == 110 {
+        if n == 5 && b[1] == 101 && b[2] == 118 && b[3] == 101 && b[4] == 114 { return (6u8, 0, 0); }
+        return (0u8, 0, 0);
+    }
+    if c0 == 109 {
+        if n == 4 && b[1] == 97 && b[2] == 115 && b[3] == 107 { return (5u8, 0, 0); }
+        if n >= 7 && b[1] == 97 && b[2] == 115 && b[3] == 107 {
+            let mut w = NONE;
+            let mut x: usize = 0;
+            if b[5] == 120 && b[4] == 56 {
+                w = 8;
+                x = 5;
+            } else if b[6] == 120 {
+                x = 6;
+                if b[4] == 49 && b[5] == 54 { w = 16; }
+                if b[4] == 51 && b[5] == 50 { w = 32; }
+                if b[4] == 54 && b[5] == 52 { w = 64; }
+            }
+            if w != NONE {
+                let lanes = lanes_of(&b[x + 1..n]);
+                if lanes != NONE { return (3u8, w, lanes); }
+            }
+        }
+    }
+    return (0u8, 0, 0);
 }
 
 // The type of scalar code s.
@@ -628,11 +694,26 @@ pub struct Lw {
     nest: u32,
     pub claimed: u32,
     unready_hit: bool,
+    // Body checker type caches and scratch reused across bodies (`tc_silent`, `typeck`, `tc_method`).
+    pub simd_cache: vec.Vec<u8>,
+    pub has_adt: vec.Vec<bool>,
+    pub sad_mark: vec.Vec<u32>,
+    pub sad_epoch: u32,
+    pub sad_d: u32,
+    pub sad_pass: u32,
+    pub sad_st: vec.Vec<u32>,
+    pub sad_kids: vec.Vec<u32>,
+    pub sad_args: vec.Vec<u32>,
+    pub m_fargs: vec.Vec<u32>,
+    pub m_ms: vec.Vec<u32>,
+    pub m_qo: vec.Vec<u32>,
+    pub m_mn: vec.Vec<u32>,
+    pub m_qn: vec.Vec<u32>,
 }
 
 impl Lw {
     pub fn new() -> Lw {
-        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), sites: Sites.new(), nest: 0, claimed: 0, unready_hit: false };
+        return Lw.{ op: vec.Vec::<u8>.new(), row: vec.Vec::<u32>.new(), fx: vec.Vec::<u32>.new(), fy: vec.Vec::<u32>.new(), vals: vec.Vec::<u32>.new(), gas: vec.Vec::<u32>.new(), tmp: vec.Vec::<u32>.new(), prim: vec.Vec::<u32>.new(), ev_it: vec.Vec::<u32>.new(), ev_tok: vec.Vec::<u32>.new(), ev_ty: vec.Vec::<u32>.new(), ta_it: vec.Vec::<u32>.new(), ta_lo: vec.Vec::<u32>.new(), ta_hi: vec.Vec::<u32>.new(), ta_count: vec.Vec::<u32>.new(), ta_given: vec.Vec::<u32>.new(), counting: false, cur: NONE, discard: 0, dsc_tys: vec.Vec::<u32>.new(), dsc_al_d: vec.Vec::<u32>.new(), dsc_al_lo: vec.Vec::<u32>.new(), dsc_al_args: vec.Vec::<u32>.new(), rec_alias: false, raw_owner: vec.Vec::<u32>.new(), raw_alias: vec.Vec::<bool>.new(), raw_dsc: vec.Vec::<bool>.new(), raw_decl: vec.Vec::<u32>.new(), raw_lo: vec.Vec::<u32>.new(), raw_args: vec.Vec::<u32>.new(), um_at: vec.Vec::<u32>.new(), um_bits: vec.Vec::<bool>.new(), um_mark: vec.Vec::<u32>.new(), um_epoch: 0, um_stack: vec.Vec::<u32>.new(), um_kids: vec.Vec::<u32>.new(), hp_at: vec.Vec::<u32>.new(), hp_c: vec.Vec::<u32>.new(), hp_lo: vec.Vec::<u32>.new(), hp_a: vec.Vec::<u32>.new(), ap_map: umap.Map.new(), ap_next: vec.Vec::<u32>.new(), ap_off: vec.Vec::<u32>.new(), ap_words: vec.Vec::<u32>.new(), ap_res: vec.Vec::<u32>.new(), td_it: vec.Vec::<u32>.new(), td_lo: vec.Vec::<u32>.new(), td_hi: vec.Vec::<u32>.new(), sites: Sites.new(), nest: 0, claimed: 0, unready_hit: false, simd_cache: vec.Vec::<u8>.new(), has_adt: vec.Vec::<bool>.new(), sad_mark: vec.Vec::<u32>.new(), sad_epoch: 0, sad_d: NONE, sad_pass: 0, sad_st: vec.Vec::<u32>.new(), sad_kids: vec.Vec::<u32>.new(), sad_args: vec.Vec::<u32>.new(), m_fargs: vec.Vec::<u32>.new(), m_ms: vec.Vec::<u32>.new(), m_qo: vec.Vec::<u32>.new(), m_mn: vec.Vec::<u32>.new(), m_qn: vec.Vec::<u32>.new() };
     }
 
     // Claims the refusals (the table's count is `now`) made since `start` that no owner inside

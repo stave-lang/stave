@@ -17,7 +17,6 @@ import tc_facts;
 import tc_rows;
 import tc_traits;
 import ir.types;
-import ir.umap;
 import prims.col;
 import prims.search;
 import prims.sort;
@@ -135,12 +134,12 @@ impl tc_rows.Typeck {
         }
         keep_valid(&sg.cx.tab, &mut temps);
 
-        let mut place_pos = col.filled(g - lo + 1, false);
-        self.mark_places(sg, ds, t, cut, tree, it, base, lo, g, lhs_rows, &mut place_pos);
-
         let mut st_k = vec.Vec::<u8>.new();
         let mut st_a = vec.Vec::<u32>.new();
         let mut st_b = vec.Vec::<u32>.new();
+        let mut place_pos = col.filled(g - lo + 1, false);
+        self.mark_places(sg, ds, t, cut, tree, it, base, lo, g, lhs_rows, &mut place_pos, &mut st_k, &mut st_a, &mut st_b);
+
         for r in lo..g + 1 {
             if !consteval.is_expr_kind(consteval.kind(tree, r)) { continue; }
             let ty = self.nty.as_slice()[r];
@@ -178,14 +177,15 @@ impl tc_rows.Typeck {
         self.temp_n.as_mut_slice()[d as usize] = temps.len() as% u32;
         self.temp_ty.extend_from_slice(temps.as_slice());
 
-        let no_args = vec.Vec::<u32>.new();
-        let (first_idx, _, _, _, sum) = frame_of(sg, ds, ht.as_slice(), temps.as_slice(), no_args.as_slice());
+        let no_args: [u32; 0] = [];
+        let (first_idx, _, _, _, sum) = frame_of(sg, ds, ht.as_slice(), temps.as_slice(), &no_args);
         if first_idx != NONE {
-            let mut seen = umap.Map.new();
+            let ep = self.bump_dag(sg.cx.tab.len());
             for i in first_idx as usize..ht.len() {
                 let ty = ht.as_slice()[i];
-                if seen.get(ty as u64) != NONE || sigs.has_params(&sg.cx.tab, ty) || consteval.has_error(&sg.cx.tab, ty) { continue; }
-                let _ = seen.insert(ty as u64, 0);
+                if (ty as usize) < self.dag_mark.len() && self.dag_mark.as_slice()[ty as usize] == ep { continue; }
+                if sigs.has_params(&sg.cx.tab, ty) || consteval.has_error(&sg.cx.tab, ty) { continue; }
+                if (ty as usize) < self.dag_mark.len() { self.dag_mark.as_mut_slice()[ty as usize] = ep; }
                 let (st, b) = bytes_of(sg, ds, ty);
                 if st == V_SKIP || (st == V_OK && b <= tc_facts.MAX_VALUE_BYTES) { continue; }
                 let n = hn.as_slice()[i];
@@ -326,14 +326,11 @@ impl tc_rows.Typeck {
         return subst_safe(&mut sg.cx.tab, target, args.as_slice());
     }
 
-    fn mark_places(&self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, lo: usize, g: usize, lhs_rows: &[u32], place_pos: &mut vec.Vec<bool>) {
+    fn mark_places(&self, sg: &sigs.Sigs, ds: &decls.Decls, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, it: u32, base: usize, lo: usize, g: usize, lhs_rows: &[u32], place_pos: &mut vec.Vec<bool>, st_k: &mut vec.Vec<u8>, st_a: &mut vec.Vec<u32>, st_b: &mut vec.Vec<u32>) {
         let mut heads = vec.Vec::<u32>.with_capacity(lhs_rows.len());
         for i in 0..lhs_rows.len() {
             heads.push(self.lhs_node.as_slice()[lhs_rows[i] as usize]);
         }
-        let mut st_k = vec.Vec::<u8>.new();
-        let mut st_a = vec.Vec::<u32>.new();
-        let mut st_b = vec.Vec::<u32>.new();
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
             if k == node_kinds.KIND_UNARY {
@@ -345,8 +342,8 @@ impl tc_rows.Typeck {
             } else if k == node_kinds.KIND_POSTFIX {
                 let ks = tree.kids.row(r);
                 if ks.len() == 0 { continue; }
-                collect_steps(sg, t, cut, tree, it, base, r, &mut st_k, &mut st_a, &mut st_b);
-                if st_k.len() > 0 && st_k.as_slice()[0] == ST_PART && is_place(sg, ds, t, cut, tree, it, base, r, &mut st_k, &mut st_a, &mut st_b) {
+                collect_steps(sg, t, cut, tree, it, base, r, st_k, st_a, st_b);
+                if st_k.len() > 0 && st_k.as_slice()[0] == ST_PART && is_place(sg, ds, t, cut, tree, it, base, r, st_k, st_a, st_b) {
                     heads.push((base + ks[0] as usize) as% u32);
                 }
             }

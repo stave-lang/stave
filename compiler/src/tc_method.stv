@@ -182,11 +182,14 @@ impl tc_rows.Typeck {
         let key = search.pair(sg.cx.tab.a_of(c), s);
         let owner = self.owner_pkg(sg, ds, c);
         let mut wait = false;
-        let mut fargs = vec.Vec::<u32>.new();
+        let mut fargs = mem.replace(&mut self.lw.m_fargs, vec.Vec::<u32>.new());
+        let mut ms = mem.replace(&mut self.lw.m_ms, vec.Vec::<u32>.new());
+        let mut qo = mem.replace(&mut self.lw.m_qo, vec.Vec::<u32>.new());
+        fargs.clear();
+        ms.clear();
+        qo.clear();
         // the impl methods that apply, in impl_lists order (`at_key`, then headless `hl_name`),
         // each one's arguments at (start, count) in `fargs`
-        let mut ms = vec.Vec::<u32>.new();
-        let mut qo = vec.Vec::<u32>.new();
         let mut t = search.lower_bound(self.at_key.as_slice(), key);
         let mut prev = NONE;
         while t < self.at_key.len() && self.at_key.as_slice()[t] == key {
@@ -219,11 +222,16 @@ impl tc_rows.Typeck {
             qo.push(self.tq.qargs.len() as% u32);
             fargs.extend_from_slice(self.tq.qargs.as_slice());
         }
+        let mut res = (NONE, NONE, NONE, true);
         if wait {
             self.lk = tc_rows.LK_OPEN;
-            return (NONE, NONE, NONE, true);
+        } else {
+            res = self.pick_trait_method(sg, ds, s, c, noself, ms.as_slice(), qo.as_slice(), fargs.as_slice());
         }
-        return self.pick_trait_method(sg, ds, s, c, noself, ms.as_slice(), qo.as_slice(), fargs.as_slice());
+        self.lw.m_fargs = fargs;
+        self.lw.m_ms = ms;
+        self.lw.m_qo = qo;
+        return res;
     }
 
     // Method s at level c from the impls with no struct or enum head (c a built-in type, a
@@ -245,24 +253,14 @@ impl tc_rows.Typeck {
         }
         if lo == hi { return (NONE, NONE, NONE, false); }
         let e = self.tq.env_of(sg, self.sc);
-        let owner = if inherent then NONE else self.owner_pkg(sg, ds, c);
-        let mut wait = false;
-        let mut fargs = vec.Vec::<u32>.new();
-        // the trait impl methods that apply, in item order, those of impls with a head (a built-in
-        // type's) apart from the others: stage0's two impl lists; each one's arguments at
-        // (start, count) in `fargs`
-        let mut mh = vec.Vec::<u32>.new();
-        let mut qh = vec.Vec::<u32>.new();
-        let mut mn = vec.Vec::<u32>.new();
-        let mut qn = vec.Vec::<u32>.new();
-        // an impl's first method of the name is the one
-        let mut prev = NONE;
-        for k in lo..hi {
-            let m = self.hl_m.as_slice()[k];
-            let imp = ds.parent.as_slice()[m as usize];
-            if self.trait_impl(imp) == inherent || imp == prev { continue; }
-            prev = imp;
-            if inherent {
+        if inherent {
+            let mut wait = false;
+            let mut prev = NONE;
+            for k in lo..hi {
+                let m = self.hl_m.as_slice()[k];
+                let imp = ds.parent.as_slice()[m as usize];
+                if self.trait_impl(imp) || imp == prev { continue; }
+                prev = imp;
                 let st = sg.cx.ty.as_slice()[imp as usize];
                 if st == NONE {
                     self.lk = tc_rows.LK_OPEN;
@@ -275,6 +273,30 @@ impl tc_rows.Typeck {
                 let (x, y, z) = self.impl_method_in(sg, ds, m, c, noself);
                 return (x, y, z, true);
             }
+            return (NONE, NONE, NONE, wait);
+        }
+        let owner = self.owner_pkg(sg, ds, c);
+        let mut wait = false;
+        let mut fargs = mem.replace(&mut self.lw.m_fargs, vec.Vec::<u32>.new());
+        // the trait impl methods that apply, in item order, those of impls with a head (a built-in
+        // type's) apart from the others: stage0's two impl lists; each one's arguments at
+        // (start, count) in `fargs`
+        let mut mh = mem.replace(&mut self.lw.m_ms, vec.Vec::<u32>.new());
+        let mut qh = mem.replace(&mut self.lw.m_qo, vec.Vec::<u32>.new());
+        let mut mn = mem.replace(&mut self.lw.m_mn, vec.Vec::<u32>.new());
+        let mut qn = mem.replace(&mut self.lw.m_qn, vec.Vec::<u32>.new());
+        fargs.clear();
+        mh.clear();
+        qh.clear();
+        mn.clear();
+        qn.clear();
+        // an impl's first method of the name is the one
+        let mut prev = NONE;
+        for k in lo..hi {
+            let m = self.hl_m.as_slice()[k];
+            let imp = ds.parent.as_slice()[m as usize];
+            if !self.trait_impl(imp) || imp == prev { continue; }
+            prev = imp;
             let a = self.trait_cand(sg, ds, e, owner, c, imp);
             if a == tc_traits.A_WAIT { wait = true; }
             if a != tc_traits.A_YES { continue; }
@@ -290,13 +312,20 @@ impl tc_rows.Typeck {
             }
             fargs.extend_from_slice(q);
         }
+        let mut res = (NONE, NONE, NONE, true);
         if wait {
             self.lk = tc_rows.LK_OPEN;
-            return (NONE, NONE, NONE, true);
+        } else {
+            mh.extend_from_slice(mn.as_slice());
+            qh.extend_from_slice(qn.as_slice());
+            res = self.pick_trait_method(sg, ds, s, c, noself, mh.as_slice(), qh.as_slice(), fargs.as_slice());
         }
-        mh.extend_from_slice(mn.as_slice());
-        qh.extend_from_slice(qn.as_slice());
-        return self.pick_trait_method(sg, ds, s, c, noself, mh.as_slice(), qh.as_slice(), fargs.as_slice());
+        self.lw.m_fargs = fargs;
+        self.lw.m_ms = mh;
+        self.lw.m_qo = qh;
+        self.lw.m_mn = mn;
+        self.lw.m_qn = qn;
+        return res;
     }
 
     // Resolves the winning trait impl method from candidate list ms (in impl list order; each

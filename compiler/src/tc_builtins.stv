@@ -28,6 +28,7 @@ import intern;
 import modules;
 import sigs;
 import ir.types;
+import prims.hindex;
 import std.idx;
 import std.mem;
 import std.vec;
@@ -192,7 +193,7 @@ const F_WRITE: usize = 7;
 
 // The names the table looks up, as interned strings (NONE: not in this program).
 pub struct Builtins {
-    ids: vec.Vec<u32>,
+    index: hindex.HashIndex,
     fns: vec.Vec<u32>,
     // `std.core.Option` (NONE: none in this program)
     opt: u32,
@@ -200,7 +201,13 @@ pub struct Builtins {
 
 // The table of a program whose strings are tab and whose `Option` is decl opt (NONE: none).
 pub fn table(tab: &intern.Table, opt: u32) -> Builtins {
-    return Builtins.{ ids: lookups(tab, mem.str_bytes(NAMES)), fns: lookups(tab, mem.str_bytes(FNS)), opt: opt };
+    let ids = lookups(tab, mem.str_bytes(NAMES));
+    let mut keys = vec.Vec::<u64>.with_capacity(ids.len());
+    for k in 0..ids.len() {
+        let id = ids.as_slice()[k];
+        keys.push(if id == NONE then 0x1_0000_0000u64 else id as u64);
+    }
+    return Builtins.{ index: hindex.HashIndex.build(keys.as_slice()), fns: lookups(tab, mem.str_bytes(FNS)), opt: opt };
 }
 
 // The interned ids of the space-separated names w.
@@ -436,11 +443,8 @@ fn int_ok(tab: &types.Table, k: u32, c: u32) -> bool {
 impl Builtins {
     // The index of the name s in `NAMES`, or NONE.
     fn find(&self, s: u32) -> u32 {
-        let xs = self.ids.as_slice();
-        for k in 0..xs.len() {
-            if xs[k] == s { return k as% u32; }
-        }
-        return NONE;
+        if s == NONE { return NONE; }
+        return self.index.probe(s as u64);
     }
 
     // The built-in method named s of a receiver of type c at one level of auto-deref (c is no

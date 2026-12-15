@@ -342,19 +342,58 @@ impl tc_rows.Typeck {
         }
     }
 
+    fn prepare_sad(&mut self, n: usize) -> u32 {
+        if self.lw.sad_d != self.cur_d || self.lw.sad_pass != self.pass || self.lw.sad_epoch == 0 {
+            self.lw.sad_d = self.cur_d;
+            self.lw.sad_pass = self.pass;
+            self.lw.sad_epoch = self.lw.sad_epoch + 1;
+            if self.lw.sad_epoch == 0 {
+                let m = self.lw.sad_mark.as_mut_slice();
+                for i in 0..m.len() {
+                    m[i] = 0;
+                }
+                self.lw.sad_epoch = 1;
+            }
+        }
+        while self.lw.sad_mark.len() < n {
+            self.lw.sad_mark.push(0);
+        }
+        return self.lw.sad_epoch;
+    }
+
+    fn push_sad(&mut self, ty: u32, ep: u32, st: &mut vec.Vec<u32>) {
+        if ty == NONE || ty == UNK || ty == ERR || is_lit(ty) { return; }
+        let ti = ty as usize;
+        if ti < self.lw.has_adt.len() && self.lw.has_adt.as_slice()[ti] && self.lw.sad_mark.as_slice()[ti] != ep {
+            self.lw.sad_mark.as_mut_slice()[ti] = ep;
+            st.push(ty);
+        }
+    }
+
     // Marks the body `stage0_only` when any type or type alias reached by its nodes,
     // bindings, or step facts holds an application that stage0's bound, `view`, or `Soa` checks
     // reject.
     pub fn silent_adt_ty(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, root: u32) {
         let h0 = self.walk_silent_aliases(sg, ds);
-        let mut seen = umap.Map.new();
-        let mut st = vec.Vec::<u32>.new();
-        if root != NONE && root != UNK && root != ERR && !is_lit(root) { st.push(root); }
-        if self.lw.dsc_tys.len() > 0 {
-            st.extend_from_slice(self.lw.dsc_tys.as_slice());
-            self.lw.dsc_tys.clear();
+        let has_root = root != NONE && root != UNK && root != ERR && !is_lit(root);
+        let has_dsc = self.lw.dsc_tys.len() > 0;
+        let mut h1 = false;
+        if has_root || has_dsc {
+            ensure_has_adt(&mut self.lw.has_adt, &sg.cx.tab);
+            let ep = self.prepare_sad(sg.cx.tab.len());
+            let mut st = mem.replace(&mut self.lw.sad_st, vec.Vec::<u32>.new());
+            st.clear();
+            if has_root { self.push_sad(root, ep, &mut st); }
+            if has_dsc {
+                for i in 0..self.lw.dsc_tys.len() {
+                    let ty = self.lw.dsc_tys.as_slice()[i];
+                    self.push_sad(ty, ep, &mut st);
+                }
+                self.lw.dsc_tys.clear();
+            }
+            if st.len() > 0 { h1 = self.walk_silent_adts(sg, ds, ep, &mut st); }
+            self.lw.sad_st = st;
         }
-        let h1 = if st.len() > 0 then self.walk_silent_adts(sg, ds, &mut seen, &mut st) else false;
         if h0 || h1 { self.stage0_only(); }
     }
 
@@ -362,25 +401,31 @@ impl tc_rows.Typeck {
         let dk = ds.kind.as_slice()[self.cur_d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD { return; }
         let h0 = self.walk_silent_aliases(sg, ds);
-        let mut seen = umap.Map.new();
-        let mut st = vec.Vec::<u32>.new();
+        ensure_has_adt(&mut self.lw.has_adt, &sg.cx.tab);
+        let ep = self.prepare_sad(sg.cx.tab.len());
+        let mut st = mem.replace(&mut self.lw.sad_st, vec.Vec::<u32>.new());
+        st.clear();
         if self.lw.dsc_tys.len() > 0 {
-            st.extend_from_slice(self.lw.dsc_tys.as_slice());
+            for i in 0..self.lw.dsc_tys.len() {
+                let ty = self.lw.dsc_tys.as_slice()[i];
+                self.push_sad(ty, ep, &mut st);
+            }
             self.lw.dsc_tys.clear();
         }
         for r in lo..g + 1 {
             let nt = self.nty.as_slice()[r];
-            if nt != NONE && nt != UNK && nt != ERR && !is_lit(nt) { st.push(nt); }
+            self.push_sad(nt, ep, &mut st);
             let lt = self.loc.as_slice()[r];
-            if lt != NONE && lt != UNK && lt != ERR && !is_lit(lt) { st.push(lt); }
+            self.push_sad(lt, ep, &mut st);
         }
         for r in self.fx_lo..self.fx.rows() {
             let vt = self.fx.val.as_slice()[r];
-            if vt != NONE && vt != UNK && vt != ERR && !is_lit(vt) { st.push(vt); }
+            self.push_sad(vt, ep, &mut st);
             let ft = self.fx.ty.as_slice()[r];
-            if ft != NONE && ft != UNK && ft != ERR && !is_lit(ft) { st.push(ft); }
+            self.push_sad(ft, ep, &mut st);
         }
-        let h1 = self.walk_silent_adts(sg, ds, &mut seen, &mut st);
+        let h1 = if st.len() > 0 then self.walk_silent_adts(sg, ds, ep, &mut st) else false;
+        self.lw.sad_st = st;
         if h0 || h1 { self.stage0_only(); }
     }
 
@@ -450,26 +495,28 @@ impl tc_rows.Typeck {
         return hit;
     }
 
-    fn walk_silent_adts(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, seen: &mut umap.Map, st: &mut vec.Vec<u32>) -> bool {
+    fn walk_silent_adts(&mut self, sg: &mut sigs.Sigs, ds: &decls.Decls, ep: u32, st: &mut vec.Vec<u32>) -> bool {
         let mut hit = false;
-        let mut kids = vec.Vec::<u32>.new();
-        let mut adt_args = vec.Vec::<u32>.new();
-        let empty_mask = vec.Vec::<u8>.new();
+        let mut kids = mem.replace(&mut self.lw.sad_kids, vec.Vec::<u32>.new());
+        let mut adt_args = mem.replace(&mut self.lw.sad_args, vec.Vec::<u32>.new());
+        let empty_mask: [u8; 0] = [];
         while st.len() > 0 {
             let x = st.as_slice()[st.len() - 1];
             st.truncate(st.len() - 1);
-            if x == NONE || x == UNK || x == ERR || is_lit(x) { continue; }
-            if seen.get(x as u64) != NONE { continue; }
-            let _ = seen.insert(x as u64, 0);
             if sg.cx.tab.tag_of(x) == types.TK_ADT {
                 let d = sg.cx.tab.a_of(x);
                 adt_args.clear();
                 adt_args.extend_from_slice(sg.cx.tab.x(x));
-                if self.silent_decl_args(sg, ds, d, adt_args.as_slice(), empty_mask.as_slice()) { hit = true; }
+                if self.silent_decl_args(sg, ds, d, adt_args.as_slice(), &empty_mask) { hit = true; }
             }
             sg.cx.tab.kids(x, &mut kids);
-            st.extend_from_slice(kids.as_slice());
+            for k in 0..kids.len() {
+                let c = kids.as_slice()[k];
+                self.push_sad(c, ep, st);
+            }
         }
+        self.lw.sad_kids = kids;
+        self.lw.sad_args = adt_args;
         return hit;
     }
 
@@ -2415,25 +2462,67 @@ fn is_expr(k: u8) -> bool {
     return consteval.is_expr_kind(k);
 }
 
+// Populates per-`TypeId` ADT-presence cache up to `tab.len()` (component ids < holder id).
+fn ensure_has_adt(has_adt: &mut vec.Vec<bool>, tab: &types.Table) {
+    let n = tab.len();
+    while has_adt.len() < n {
+        let t = has_adt.len() as% u32;
+        let tag = tab.tag_of(t);
+        let mut v = tag == types.TK_ADT;
+        if !v {
+            if tag == types.TK_REF || tag == types.TK_PTR {
+                let c = tab.b_of(t);
+                if c < t { v = has_adt.as_slice()[c as usize]; }
+            } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
+                let c = tab.a_of(t);
+                if c < t { v = has_adt.as_slice()[c as usize]; }
+            } else if tag == types.TK_TUPLE {
+                let xs = tab.x(t);
+                for k in 0..xs.len() {
+                    let c = xs[k];
+                    if c < t && has_adt.as_slice()[c as usize] {
+                        v = true;
+                        break;
+                    }
+                }
+            } else if tag == types.TK_FN {
+                let np = tab.a_of(t) as usize;
+                let xs = tab.x(t);
+                for k in 0..np + 1 {
+                    let c = xs[k];
+                    if c < t && has_adt.as_slice()[c as usize] {
+                        v = true;
+                        break;
+                    }
+                }
+            }
+        }
+        has_adt.push(v);
+    }
+}
+
+const COMPOUND_OP: [u8; 256] = [
+    41, 41, 41, 2, 41, 41, 4, 41, 41, 41, 41, 10, 9, 41, 13, 41,
+    41, 16, 15, 41, 19, 41, 41, 41, 23, 22, 41, 41, 27, 41, 41, 41,
+    41, 41, 41, 34, 41, 41, 41, 41, 41, 41, 41, 40, 41, 41, 41, 41,
+    41, 41, 41, 50, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    63, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 133, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+    41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41, 41,
+];
+
 // The binary operator of compound assignment operator op.
 fn compound_op(op: u8) -> u8 {
-    if op == terminals.T_PLUS_EQ { return terminals.T_PLUS; }
-    if op == terminals.T_MINUS_EQ { return terminals.T_MINUS; }
-    if op == terminals.T_STAR_EQ { return terminals.T_STAR; }
-    if op == terminals.T_SLASH_EQ { return terminals.T_SLASH; }
-    if op == terminals.T_PERCENT_EQ { return terminals.T_PERCENT; }
-    if op == terminals.T_PLUS_PERCENT_EQ { return terminals.T_PLUS_PERCENT; }
-    if op == terminals.T_MINUS_PERCENT_EQ { return terminals.T_MINUS_PERCENT; }
-    if op == terminals.T_STAR_PERCENT_EQ { return terminals.T_STAR_PERCENT; }
-    if op == terminals.T_PLUS_PIPE_EQ { return terminals.T_PLUS_PIPE; }
-    if op == terminals.T_MINUS_PIPE_EQ { return terminals.T_MINUS_PIPE; }
-    if op == terminals.T_STAR_PIPE_EQ { return terminals.T_STAR_PIPE; }
-    if op == terminals.T_AMP_EQ { return terminals.T_AMP; }
-    if op == terminals.T_PIPE_EQ { return terminals.T_PIPE; }
-    if op == terminals.T_CARET_EQ { return terminals.T_CARET; }
-    if op == terminals.T_LT_LT_EQ { return terminals.T_LT_LT; }
-    if op == terminals.T_GT_GT_EQ { return terminals.T_GT_GT; }
-    return terminals.T_LT_LT_PERCENT;
+    return COMPOUND_OP[op as usize];
 }
 
 // Whether child k of row r is the first of its children of kind want.

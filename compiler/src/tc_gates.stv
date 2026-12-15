@@ -80,33 +80,44 @@ pub const V3_FLOOR: u64 = 0x4;
 pub const V4_FLOOR: u64 = 0x7c0;
 const SVE_FLOOR: u64 = 0x20_0000;
 
+// Lookup table from terminal id to OPS index: 0..15 scalar/vector binop, 19..24 compare,
+// 25..29 cast, 255 none.
+const TOK_OP_LUT: [u8; 256] = [
+    255, 20, 255, 255, 13, 255, 255, 255, 255, 2, 6, 255, 255, 9, 255, 0,
+    4, 255, 255, 7, 255, 255, 1, 5, 255, 255, 255, 8, 255, 255, 255, 255,
+    255, 255, 3, 255, 255, 255, 255, 21, 10, 12, 255, 255, 22, 255, 19, 255,
+    23, 24, 11, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 15,
+    255, 255, 255, 255, 25, 26, 29, 255, 27, 28, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 14, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
 // The binary operator token op's op on a vector (mask false) or mask, or NONE.
 fn binop_op(op: u8, mask: bool) -> u32 {
-    if op == terminals.T_AMP { return if mask then OP_MASK_AND else 13u32; }
-    if op == terminals.T_PIPE { return if mask then OP_MASK_AND + 1 else 14u32; }
-    if op == terminals.T_CARET { return if mask then OP_MASK_XOR else 15u32; }
-    if mask { return NONE; }
-    let ts = [terminals.T_PLUS, terminals.T_MINUS, terminals.T_STAR, terminals.T_SLASH, terminals.T_PLUS_PERCENT, terminals.T_MINUS_PERCENT, terminals.T_STAR_PERCENT, terminals.T_PLUS_PIPE, terminals.T_MINUS_PIPE, terminals.T_STAR_PIPE, terminals.T_LT_LT, terminals.T_GT_GT, terminals.T_LT_LT_PERCENT];
-    for i in 0..ts.len() {
-        if ts[i] == op { return i as% u32; }
+    let v = TOK_OP_LUT[op as usize];
+    if mask {
+        return if v >= 13 && v <= 15 then (v + 3) as u32 else NONE;
     }
-    return NONE;
+    return if v <= 15 then v as u32 else NONE;
 }
 
 fn compare_op(op: u8) -> u32 {
-    let ts = [terminals.T_EQ_EQ, terminals.T_BANG_EQ, terminals.T_LT, terminals.T_LT_EQ, terminals.T_GT, terminals.T_GT_EQ];
-    for i in 0..ts.len() {
-        if ts[i] == op { return OP_EQ + i as% u32; }
-    }
-    return NONE;
+    let v = TOK_OP_LUT[op as usize];
+    return if v >= OP_EQ as% u8 && v < OP_CAST as% u8 then v as u32 else NONE;
 }
 
 fn cast_op(op: u8) -> u32 {
-    let ts = [terminals.T_KW_AS, terminals.T_AS_PERCENT, terminals.T_AS_PIPE, terminals.T_AS_TILDE, terminals.T_AS_QUESTION];
-    for i in 0..ts.len() {
-        if ts[i] == op { return OP_CAST + i as% u32; }
-    }
-    return NONE;
+    let v = TOK_OP_LUT[op as usize];
+    return if v >= OP_CAST as% u8 && v <= (OP_CAST + 4) as% u8 then v as u32 else NONE;
 }
 
 // The op text of op code b on a value of type ty, into out.
@@ -250,10 +261,10 @@ impl tc_rows.Typeck {
 
     // Op code b at token tok on vector or mask type ty, keyed by it, with shift form `form`.
     fn gate(&mut self, tab: &types.Table, tok: u32, b: u32, ty: u32, form: u8) {
-        let mut key = vec.Vec::<u8>.new();
-        if !key_of(&mut key, tab, ty) { return; }
         let (_, hi, _) = self.gate_column();
         if hi == 0 { return; }
+        let mut key = vec.Vec::<u8>.new();
+        if !key_of(&mut key, tab, ty) { return; }
         let class = self.gate_cell(tab, b, ty, key.as_slice(), form);
         self.gate_class(tok, b, class, ty);
     }
@@ -282,12 +293,13 @@ impl tc_rows.Typeck {
     // Cast operator op (token tok) from type src to type dst (not `as` to its own type).
     pub fn gate_cast(&mut self, tab: &types.Table, tok: u32, op: u8, src: u32, dst: u32) {
         let b = cast_op(op);
-        let mut key = vec.Vec::<u8>.new();
-        if b == NONE || !key_of(&mut key, tab, src) { return; }
-        key.push(62);
-        if !key_of(&mut key, tab, dst) { return; }
+        if b == NONE { return; }
         let (_, hi, _) = self.gate_column();
         if hi == 0 { return; }
+        let mut key = vec.Vec::<u8>.new();
+        if !key_of(&mut key, tab, src) { return; }
+        key.push(62);
+        if !key_of(&mut key, tab, dst) { return; }
         let class = self.gate_cell(tab, b, src, key.as_slice(), F_NONE);
         self.gate_class(tok, b, class, src);
     }

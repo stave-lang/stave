@@ -35,26 +35,30 @@ pub fn user_ty(tab: &types.Table, ty: u32) -> bool {
     return tag != types.TK_INT && tag != types.TK_FLOAT && tag != types.TK_BOOL && tag != types.TK_MASK && tag != types.TK_VECTOR && tag != types.TK_NEVER;
 }
 
+// Lookup table from binary operator terminal id to `traits.OPS` index (255 = none).
+const BINOP_TRAIT: [u8; 256] = [
+    255, 255, 10, 255, 14, 255, 255, 255, 255, 6, 7, 255, 255, 8, 255, 0,
+    1, 255, 255, 2, 255, 255, 3, 4, 255, 255, 255, 5, 255, 255, 255, 255,
+    255, 255, 9, 255, 255, 255, 255, 255, 11, 12, 255, 255, 255, 255, 255, 255,
+    255, 255, 13, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 16,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+];
+
 // The position in `traits.OPS` of the trait of binary operator token op, or NONE.
 pub fn binop_trait(op: u8) -> usize {
-    if op == terminals.T_PLUS { return 0; }
-    if op == terminals.T_PLUS_PERCENT { return 1; }
-    if op == terminals.T_PLUS_PIPE { return 2; }
-    if op == terminals.T_MINUS { return 3; }
-    if op == terminals.T_MINUS_PERCENT { return 4; }
-    if op == terminals.T_MINUS_PIPE { return 5; }
-    if op == terminals.T_STAR { return 6; }
-    if op == terminals.T_STAR_PERCENT { return 7; }
-    if op == terminals.T_STAR_PIPE { return 8; }
-    if op == terminals.T_SLASH { return 9; }
-    if op == terminals.T_PERCENT { return 10; }
-    if op == terminals.T_LT_LT { return 11; }
-    if op == terminals.T_LT_LT_PERCENT { return 12; }
-    if op == terminals.T_GT_GT { return 13; }
-    if op == terminals.T_AMP { return 14; }
-    if op == terminals.T_PIPE { return 15; }
-    if op == terminals.T_CARET { return 16; }
-    return NONE as usize;
+    let t = BINOP_TRAIT[op as usize];
+    return if t == 255u8 then NONE as usize else t as usize;
 }
 
 impl tc_rows.Typeck {

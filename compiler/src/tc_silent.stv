@@ -47,7 +47,7 @@ import tc_rows;
 import tc_traits;
 import consteval;
 import ir.types;
-import ir.umap;
+import std.mem;
 import std.vec;
 
 // What `silent_forms` finds: no form, only a SIMD type, another form.
@@ -105,18 +105,27 @@ impl tc_rows.Typeck {
         let dk = ds.kind.as_slice()[d as usize];
         if dk != decls.DK_FN && dk != decls.DK_METHOD && dk != decls.DK_CONST && dk != decls.DK_STATIC { return F_OTHER; }
         let tab = &sg.cx.tab;
+        ensure_simd(&mut self.lw.simd_cache, tab);
+        let sc = self.lw.simd_cache.as_slice();
         let fl = ds.flags.as_slice()[d as usize];
         let ps = sg.params.row(d as usize);
         let mut f = F_NONE;
         for j in 0..ps.len() + 1 {
             let x = if j < ps.len() then ps[j] else sg.cx.ty.as_slice()[d as usize];
-            if simd_ty(tab, x) == F_SIMD { f = F_SIMD; }
+            if has_simd(sc, x) {
+                f = F_SIMD;
+                break;
+            }
         }
         if fl & decls.F_DISPATCH != 0 { return F_OTHER; }
         for r in lo..g + 1 {
             let k = consteval.kind(tree, r);
             let ks = tree.kids.row(r);
-            if simd_ty(tab, self.nty.as_slice()[r]) == F_SIMD || simd_ty(tab, self.loc.as_slice()[r]) == F_SIMD { f = F_SIMD; }
+            if f != F_SIMD {
+                let nt = self.nty.as_slice()[r];
+                let lt = self.loc.as_slice()[r];
+                if has_simd(sc, nt) || has_simd(sc, lt) { f = F_SIMD; }
+            }
             if k == K_EXPR_STMT {
                 let e = base + ks[ks.len() - 1] as usize;
                 let v = self.nty.as_slice()[e];
@@ -188,20 +197,28 @@ impl tc_rows.Typeck {
         let c = if k == tc_facts.T_OP then self.fx.meth.as_slice()[r] else self.fx.decl.as_slice()[r];
         if c == NONE || c as usize >= ds.decls() { return false; }
         // the decls whose generic params the bindings fill, in order
-        let mut owners = vec.Vec::<u32>.new();
+        let mut owners = [0u32; 2];
+        let mut n_owners: usize = 0;
         let ck = ds.kind.as_slice()[c as usize];
         let p = ds.parent.as_slice()[c as usize];
         if ck == decls.DK_METHOD || ck == decls.DK_TRAIT_METHOD || ck == decls.DK_VARIANT {
-            if p != NONE { owners.push(p); }
+            if p != NONE {
+                owners[n_owners] = p;
+                n_owners = n_owners + 1;
+            }
         }
-        if ck != decls.DK_VARIANT && k != tc_facts.T_OP { owners.push(c); }
+        if ck != decls.DK_VARIANT && k != tc_facts.T_OP {
+            owners[n_owners] = c;
+            n_owners = n_owners + 1;
+        }
         let mut total_p: usize = 0;
-        for j in 0..owners.len() {
-            let o = owners.as_slice()[j] as usize;
+        for j in 0..n_owners {
+            let o = owners[j] as usize;
             total_p = total_p + (sg.cx.gens.lo.as_slice()[o + 1] - sg.cx.gens.lo.as_slice()[o]) as usize;
         }
         if b as usize + total_p > self.binds.len() { return true; }
-        let mut sub_args = vec.Vec::<u32>.new();
+        let mut sub_args = mem.replace(&mut self.lw.sad_args, vec.Vec::<u32>.new());
+        sub_args.clear();
         self.args.clear();
         for k2 in 0..total_p {
             let bv = self.binds.as_slice()[b as usize + k2];
@@ -227,8 +244,8 @@ impl tc_rows.Typeck {
         }
         let mut i = b as usize;
         let mut wait = false;
-        for j in 0..owners.len() {
-            let o = owners.as_slice()[j] as usize;
+        for j in 0..n_owners {
+            let o = owners[j] as usize;
             let glo = sg.cx.gens.lo.as_slice()[o] as usize;
             let ghi = sg.cx.gens.lo.as_slice()[o + 1] as usize;
             for gp in glo..ghi {
@@ -242,6 +259,7 @@ impl tc_rows.Typeck {
                     let worded = w == VW_YES && tc_facts.view_step(k, consteval.tk(t, self.fx.tok.as_slice()[r]));
                     if w == VW_OPEN || (w == VW_YES && !worded) {
                         self.fx.open_why(self.cur_d, self.pass, tc_facts.O_VIEW_ARG);
+                        self.lw.sad_args = sub_args;
                         return true;
                     }
                     if w == VW_YES { continue; }
@@ -251,11 +269,15 @@ impl tc_rows.Typeck {
                 for q in 0..nbs {
                     let x = sg.gp_bounds.row(gp)[q] as usize;
                     let h = self.tq.bound_holds(sg, env, v, x, sub_args.as_slice(), sf);
-                    if h == tc_traits.A_NO || h == tc_traits.A_UNK { return true; }
+                    if h == tc_traits.A_NO || h == tc_traits.A_UNK {
+                        self.lw.sad_args = sub_args;
+                        return true;
+                    }
                     if h == tc_traits.A_WAIT { wait = true; }
                 }
             }
         }
+        self.lw.sad_args = sub_args;
         return wait;
     }
 
@@ -264,27 +286,32 @@ impl tc_rows.Typeck {
     // body's with `view`, at any depth, not through a raw pointer, `Self` as the impl's self
     // type; `VW_NO`), or this stage cannot say (`VW_OPEN`: a part not decided, or a view holding
     // `Self`, which `flat_bounds` does not word). A type holding the error type is `VW_NO`: stage0 checks no rule of such an argument.
-    pub fn view_of(&self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> u8 {
+    pub fn view_of(&mut self, sg: &sigs.Sigs, ds: &decls.Decls, v: u32) -> u8 {
+        if v == ERR { return VW_NO; }
+        if v == NONE || v == UNK { return VW_OPEN; }
+        if tc_rows.is_lit(v) { return VW_NO; }
         let tab = &sg.cx.tab;
+        let vtag = tab.tag_of(v);
+        if vtag == types.TK_INT || vtag == types.TK_FLOAT || vtag == types.TK_BOOL || vtag == types.TK_CHAR || vtag == types.TK_STR || vtag == types.TK_NEVER || vtag == types.TK_PTR { return VW_NO; }
         // each distinct type once: components are shared, so a type of n distinct parts may
         // hold 2^n leaves
-        let mut seen = umap.Map.new();
-        let mut st = vec.Vec::<u32>.new();
-        let mut kids = vec.Vec::<u32>.new();
+        let ep = self.bump_dag(tab.len());
+        self.mt_h.clear();
+        self.mt_k.clear();
         let mut yes = false;
         let mut open = false;
         let mut slf = false;
-        st.push(v);
-        while st.len() > 0 {
-            let x = st.as_slice()[st.len() - 1];
-            st.truncate(st.len() - 1);
+        self.mt_h.push(v);
+        while self.mt_h.len() > 0 {
+            let x = self.mt_h.as_slice()[self.mt_h.len() - 1];
+            self.mt_h.truncate(self.mt_h.len() - 1);
             if x == ERR { return VW_NO; }
             if x == NONE || x == UNK {
                 open = true;
                 continue;
             }
-            if tc_rows.is_lit(x) || seen.get(x as u64) != NONE { continue; }
-            let _ = seen.insert(x as u64, 0);
+            if tc_rows.is_lit(x) || (x as usize) >= self.dag_mark.len() || self.dag_mark.as_slice()[x as usize] == ep { continue; }
+            self.dag_mark.as_mut_slice()[x as usize] = ep;
             let tag = tab.tag_of(x);
             if tag == types.TK_SELF {
                 // the impl's self type (none known: not decided)
@@ -293,7 +320,7 @@ impl tc_rows.Typeck {
                 if st0 == NONE || st0 == ERR {
                     open = true;
                 } else {
-                    st.push(st0);
+                    self.mt_h.push(st0);
                 }
                 continue;
             }
@@ -305,51 +332,73 @@ impl tc_rows.Typeck {
                 continue;
             }
             if tag == types.TK_ADT && ds.flags.as_slice()[tab.a_of(x) as usize] & decls.F_VIEW != 0 { yes = true; }
-            tab.kids(x, &mut kids);
-            st.extend_from_slice(kids.as_slice());
+            tab.kids(x, &mut self.mt_k);
+            self.mt_h.extend_from_slice(self.mt_k.as_slice());
         }
         if open || (yes && slf) { return VW_OPEN; }
         return if yes then VW_YES else VW_NO;
     }
 }
 
-// Whether type x0 holds, at any depth, a vector, a mask, or a fn type that needs a target feature
-// (`F_SIMD`; the SIMD rules of the checker and its lowering gates), else `F_NONE`.
-fn simd_ty(tab: &types.Table, x0: u32) -> u8 {
-    let mut f = F_NONE;
-    // each distinct type once, as in `view_of`
-    let mut seen = umap.Map.new();
-    let mut st = vec.Vec::<u32>.new();
-    st.push(x0);
-    while st.len() > 0 {
-        let x = st.as_slice()[st.len() - 1];
-        st.truncate(st.len() - 1);
-        if x == NONE || x == UNK || x == ERR || tc_rows.is_lit(x) { continue; }
-        if seen.get(x as u64) != NONE { continue; }
-        let _ = seen.insert(x as u64, 0);
-        let tag = tab.tag_of(x);
-        if tag == types.TK_VECTOR || tag == types.TK_MASK { f = F_SIMD; }
-        if tag == types.TK_REF || tag == types.TK_PTR {
-            st.push(tab.b_of(x));
+fn has_simd(sc: &[u8], x: u32) -> bool {
+    if x == NONE || x == UNK || x == ERR || tc_rows.is_lit(x) || (x as usize) >= sc.len() { return false; }
+    return sc[x as usize] == F_SIMD;
+}
+
+// Populates per-`TypeId` SIMD-presence cache up to `tab.len()` (component ids < holder id).
+fn ensure_simd(cache: &mut vec.Vec<u8>, tab: &types.Table) {
+    let n = tab.len();
+    while cache.len() < n {
+        let t = cache.len() as% u32;
+        let tag = tab.tag_of(t);
+        let mut f = F_NONE;
+        if tag == types.TK_VECTOR || tag == types.TK_MASK {
+            f = F_SIMD;
+        } else if tag == types.TK_REF || tag == types.TK_PTR {
+            let c = tab.b_of(t);
+            if c < t { f = cache.as_slice()[c as usize]; }
         } else if tag == types.TK_ARRAY || tag == types.TK_SLICE || tag == types.TK_RANGE {
-            st.push(tab.a_of(x));
+            let c = tab.a_of(t);
+            if c < t { f = cache.as_slice()[c as usize]; }
         } else if tag == types.TK_TUPLE {
-            st.extend_from_slice(tab.x(x));
+            let xs = tab.x(t);
+            for k in 0..xs.len() {
+                let c = xs[k];
+                if c < t && cache.as_slice()[c as usize] == F_SIMD {
+                    f = F_SIMD;
+                    break;
+                }
+            }
         } else if tag == types.TK_ADT {
-            let xs = tab.x(x);
+            let xs = tab.x(t);
             let mut j: usize = 0;
             while j + 2 < xs.len() {
-                if xs[j] == types.GA_TYPE { st.push(xs[j + 1]); }
+                if xs[j] == types.GA_TYPE {
+                    let c = xs[j + 1];
+                    if c < t && cache.as_slice()[c as usize] == F_SIMD {
+                        f = F_SIMD;
+                        break;
+                    }
+                }
                 j = j + 3;
             }
         } else if tag == types.TK_FN {
-            let n = tab.a_of(x) as usize;
-            let xs = tab.x(x);
-            if xs[n + 1] != 0 || xs[n + 2] != 0 { f = F_SIMD; }
-            st.extend_from_slice(&xs[0..n + 1]);
+            let np = tab.a_of(t) as usize;
+            let xs = tab.x(t);
+            if xs[np + 1] != 0 || xs[np + 2] != 0 {
+                f = F_SIMD;
+            } else {
+                for k in 0..np + 1 {
+                    let c = xs[k];
+                    if c < t && cache.as_slice()[c as usize] == F_SIMD {
+                        f = F_SIMD;
+                        break;
+                    }
+                }
+            }
         }
+        cache.push(f);
     }
-    return f;
 }
 
 fn tk(t: &lex.Tokens, tok: u32) -> u8 {
