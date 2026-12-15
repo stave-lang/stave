@@ -498,14 +498,16 @@ test fn aggregate_and_vector_params() {
     debug.assert(has(s, ".param .u32 main$2ek_param_9"), "scalar u32 param kept");
     debug.assert(has(s, "\tld.param.u64 %rd0, [main$2ek_param_8];\n\tld.param.u32 %r0, [main$2ek_param_9];\n"), "scalar params loaded");
     debug.assert(has(s, "\tst.local.u64 [__s0], "), "fat param copied to local buffer");
-    debug.assert(!has(s, "main$2ek_param_3];"), "no scalar ld.param on vector param");
-    debug.assert(!has(s, "main$2ek_param_4];"), "no scalar ld.param on mask param");
+    debug.assert(has(s, "main$2ek_param_3];"), "vector param copied to local buffer");
+    debug.assert(has(s, "main$2ek_param_4];"), "mask param copied to local buffer");
     debug.assert(!has(s, "main$2ek_param_5];"), "no ld.param on zero-sized tuple param");
 
-    // Non-scalar block-1 param, load/store of non-scalar, and fn-typed param remain refused.
-    debug.assert(refused(&["type t0 float 32", "type t1 vec t0 4", "fn @0 main.k(t1) {", "b0(%0: t1):", "  br b1(%0)", "b1(%1: t1):", "  ret", "}"]), "non-scalar block param refused");
-    debug.assert(refused(&["type t0 float 32", "type t1 vec t0 4", "type t2 ptr mut t1", "fn @0 main.k(t2, t1) {", "b0(%0: t2, %1: t1):", "  store () %0 %1", "  ret", "}"]), "non-scalar store refused");
-    debug.assert(refused(&["type t0 float 32", "type t1 vec t0 4", "type t2 ptr mut t1", "fn @0 main.k(t2) {", "b0(%0: t2):", "  %1 = load t1 %0", "  ret", "}"]), "non-scalar load refused");
+    // Vector block-1 param, load, and store lower cleanly via AGG .local buffers; float16 and fn remain refused.
+    let v_blk = ptx(&["type t0 float 32", "type t1 vec t0 4", "fn @0 main.k(t1) {", "b0(%0: t1):", "  br b1(%0)", "b1(%1: t1):", "  ret", "}"]);
+    debug.assert(lint.check(v_blk.as_slice(), true).is_ok(), "vector block param lowers and passes lint");
+    let v_mem = ptx(&["type t0 float 32", "type t1 vec t0 4", "type t2 ptr mut t1", "fn @0 main.k(t2) {", "b0(%0: t2):", "  %1 = load t1 %0", "  store () %0 %1", "  ret", "}"]);
+    debug.assert(lint.check(v_mem.as_slice(), true).is_ok(), "vector ptr load/store lowers and passes lint");
+    debug.assert(refused(&["type t0 float 16", "fn @0 main.k(t0) {", "b0(%0: t0):", "  br b1(%0)", "b1(%1: t0):", "  ret", "}"]), "f16 block param refused");
     debug.assert(no_ptx(&["type t0 fn ()", "fn @0 main.k(t0) {", "b0(%0: t0):", "  ret", "}"]), "fn value param refused");
 }
 
@@ -1495,4 +1497,103 @@ test fn program_global_slot_frames() {
     ]);
     let sc = rt_fn.as_slice();
     debug.assert(!has(sc, "runtime$2ealloc$2ealloc,") && !has(sc, "runtime$2ealloc$2efree,"), "runtime.*, core.src.*, and rt_gpu_core.* keep .local and never call alloc/free");
+}
+
+test fn simd_mask_and_u8x16_lowering() {
+    let t = ptx(&[
+        "type t0 int u 8",
+        "type t1 slice t0",
+        "type t2 ref t1",
+        "type t3 ref mut t1",
+        "type t4 int u size",
+        "type t5 int u 16",
+        "type t6 vec t0 16",
+        "type t7 mask 8 16",
+        "type t8 mask 16 16",
+        "type t9 ptr mut t5",
+        "type t10 int s 8",
+        "type t11 vec t10 16",
+        "fn @0 main.k(t2, t3, t4, t0, t9) {",
+        "b0(%0: t2, %1: t3, %2: t4, %3: t0, %4: t9):",
+        "  %5 = mask.none t7",
+        "  %6 = mask.all t7",
+        "  %7 = mask.first_n t7 %2",
+        "  %8 = mask.and t7 %6 %7",
+        "  %9 = mask.or t7 %8 %5",
+        "  %10 = mask.xor t7 %9 %6",
+        "  %11 = mask.not t7 %10",
+        "  %12 = mask.rewiden t8 %11",
+        "  %13 = mask.to_vec t11 %11",
+        "  %14 = vec.splat t6 %3",
+        "  %15 = vec.load t6 %0 0",
+        "  %16 = vec.load_masked t6 %0 %2 %7",
+        "  %17 = vec.eq t7 %15 %14",
+        "  %18 = vec.ne t7 %16 %14",
+        "  %19 = mask.and t7 %17 %18",
+        "  %20 = mask.select t6 %19 %15 %16",
+        "  vec.store () %1 0 %20",
+        "  vec.store_masked () %1 %2 %14 %7",
+        "  %21 = mask.to_bits t5 %19",
+        "  store () %4 %21",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(lint.check(s, true).is_ok(), "u8x16 + mask ops pass PTX lint");
+    debug.assert(has(s, "\tld.global.u8 ") && has(s, "\tst.global.u8 "), "u8x16 uses byte-aligned u8 loads/stores");
+    debug.assert(!has(s, "ld.global.v4"), "u8x16 never emits v4 vector load");
+    debug.assert(has(s, "\tclz.b64 ") && has(s, "\tsetp.ge.u64 "), "masked load/store checks active lane bounds");
+    debug.assert(has(s, "\tselp.b16 "), "u8 mask ops emit selp.b16");
+}
+
+test fn simd_u32x4_and_f32x4_lowering() {
+    let t = ptx(&[
+        "type t0 int u 32",
+        "type t1 float 32",
+        "type t2 vec t0 4",
+        "type t3 vec t1 4",
+        "type t4 mask 32 4",
+        "type t5 slice t0 align 16",
+        "type t6 ref mut t5",
+        "type t7 ptr mut t0",
+        "type t8 ptr mut t1",
+        "type t9 int s 32",
+        "type t10 vec t9 4",
+        "type t11 float 64",
+        "type t12 vec t11 4",
+        "fn @0 main.k(t6, t2, t2, t3, t3, t7, t8) {",
+        "b0(%0: t6, %1: t2, %2: t2, %3: t3, %4: t3, %5: t7, %6: t8):",
+        "  %7 = vec.load_aligned t2 %0 0",
+        "  %8 = vec.max t2 %7 %1",
+        "  %9 = vec.add.wrap t2 %8 %2",
+        "  %10 = vec.scan_add_wrap t2 %9",
+        "  vec.store_aligned () %0 0 %10",
+        "  %11 = vec.reduce_max t0 %10",
+        "  store () %5 %11",
+        "  %12 = vec.add t3 %3 %4",
+        "  %13 = vec.fma t3 %12 %3 %4",
+        "  %14 = vec.min t3 %13 %3",
+        "  %15 = vec.max_num t3 %14 %4",
+        "  %16 = vec.min_x86 t3 %15 %3",
+        "  %17 = vec.ne t4 %16 %4",
+        "  %18 = vec.eq t4 %16 %4",
+        "  %19 = mask.xor t4 %17 %18",
+        "  %20 = mask.select t3 %19 %16 %3",
+        "  %21 = vec.permute t3 %20 3 2 1 0",
+        "  %22 = vec.bitcast t10 %21",
+        "  %23 = vec.cast t12 %21",
+        "  %24 = vec.cast.round t3 %23",
+        "  %25 = vec.reduce_add t1 %24",
+        "  store () %6 %25",
+        "  ret",
+        "}",
+    ]);
+    let s = t.as_slice();
+    debug.assert(lint.check(s, true).is_ok(), "u32x4 + f32x4 ops pass PTX lint");
+    debug.assert(has(s, "\tmax.u32 "), "u32x4 max lowers to max.u32");
+    debug.assert(has(s, "\tfma.rn.f32 "), "f32x4 fma lowers to fma.rn.f32");
+    debug.assert(has(s, "\tsetp.neu.f32 "), "f32x4 ne uses unordered setp.neu.f32");
+    debug.assert(has(s, "\tsetp.eq.f32 "), "f32x4 eq uses ordered setp.eq.f32");
+    debug.assert(has(s, "\tcvt.f64.f32 ") && has(s, "\tcvt.rn.f32.f64 "), "vec cast float widening/narrowing");
+    debug.assert(has(s, "\tadd.rn.f32 "), "f32x4 reduce_add uses add.rn.f32");
 }

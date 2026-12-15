@@ -58,11 +58,13 @@ pub view struct Cx {
     pub fail_kinds: vec.Vec<u32>,
     // Pointer address-space provenance per value (`SP_*` bitmask) and slot local/frame mappings.
     pub val_sp: vec.Vec<u8>,
+    pub agg_sp: vec.Vec<u8>,
     pub ins_slot: vec.Vec<u32>,
     pub ins_in_frame: vec.Vec<bool>,
     pub ins_frame_off: vec.Vec<u64>,
     pub has_mixed: bool,
     pub str_used: vec.Vec<bool>,
+    pub walk: layout.MaskWalk,
 }
 
 impl Cx {
@@ -1071,10 +1073,13 @@ impl Cx {
         if !converged {
             for v in 0..nv {
                 vs[v] = SP_ALL;
+                ags[v] = SP_ALL;
             }
+            self.agg_sp = agg_sp;
             self.has_mixed = true;
             return;
         }
+        self.agg_sp = agg_sp;
         // Detect if any `load` or `store` sees mixed address spaces.
         if self.is_program {
             self.has_mixed = true;
@@ -1086,10 +1091,11 @@ impl Cx {
             let ih = il + m.blk_ins_n.as_slice()[b] as usize;
             for i in il..ih {
                 let op = m.ins_op.as_slice()[i];
-                if op != ir_text_terminals.IR_T_KW_LOAD && op != ir_text_terminals.IR_T_KW_STORE { continue; }
+                if op != ir_text_terminals.IR_T_KW_LOAD && op != ir_text_terminals.IR_T_KW_STORE && !is_vec_mem_op(op) { continue; }
                 let ol = m.ins_opnd_lo.as_slice()[i] as usize;
                 if m.opnd_kind.as_slice()[ol] == model.O_VALUE {
-                    let sp = vs[m.opnd_id.as_slice()[ol] as usize];
+                    let id = m.opnd_id.as_slice()[ol] as usize;
+                    let sp = vs[id] | self.agg_sp.as_slice()[id];
                     if sp != SP_GLOBAL && sp != SP_LOCAL && sp != SP_SHARED && sp != SP_CONST && sp != SP_NONE {
                         self.has_mixed = true;
                         return;
@@ -1100,10 +1106,886 @@ impl Cx {
     }
 
     pub fn ptr_space(&self, po: usize) -> u8 {
-        if self.m.opnd_kind.as_slice()[po] != model.O_VALUE { return SP_GLOBAL; }
-        let sp = self.val_sp.as_slice()[self.m.opnd_id.as_slice()[po] as usize];
+        let ok = self.m.opnd_kind.as_slice()[po];
+        if ok == model.O_STR { return SP_CONST; }
+        if ok != model.O_VALUE { return SP_GLOBAL; }
+        let id = self.m.opnd_id.as_slice()[po] as usize;
+        let sp = self.val_sp.as_slice()[id] | self.agg_sp.as_slice()[id];
         return if sp == SP_NONE then SP_GLOBAL else sp;
     }
+
+    pub fn emit_local_ref(&mut self, id: u32, off: u64) {
+        self.out.push(91);
+        regs.push_local(&mut self.out, id);
+        if off > 0 {
+            self.out.push(43);
+            bytes.push_u64(&mut self.out, off);
+        }
+        self.out.push(93);
+    }
+
+    pub fn emit_ptr_off(&mut self, ptr_reg: u32, off: u64) {
+        self.out.push(91);
+        self.emit_reg(regs.B64, ptr_reg);
+        if off > 0 {
+            self.out.push(43);
+            bytes.push_u64(&mut self.out, off);
+        }
+        self.out.push(93);
+    }
+
+    pub fn emit_zero_reg(&mut self, rc: u8, d: u32) {
+        self.op("mov");
+        bytes.push_str(&mut self.out, regs.reg_type(rc));
+        self.out.push(32);
+        self.emit_reg(rc, d);
+        if rc == regs.F32 {
+            bytes.push_str(&mut self.out, ", 0f00000000");
+        } else if rc == regs.F64 {
+            bytes.push_str(&mut self.out, ", 0d0000000000000000");
+        } else {
+            bytes.push_str(&mut self.out, ", 0");
+        }
+        self.end();
+    }
+
+    pub fn ptx_setp(&mut self, cmp: &str, c: vtypes.Cls, rc: u8, p: u32, a: u32, b: u32) {
+        self.op(cmp);
+        push_arith(&mut self.out, c);
+        self.out.push(32);
+        self.emit_reg(regs.PRED, p);
+        self.sep();
+        self.emit_reg(rc, a);
+        self.sep();
+        self.emit_reg(rc, b);
+        self.end();
+    }
+
+    pub fn ptx_selp(&mut self, rc: u8, d: u32, a: u32, b: u32, p: u32) {
+        self.op("selp");
+        bytes.push_str(&mut self.out, regs.reg_type(rc));
+        self.out.push(32);
+        self.emit_reg(rc, d);
+        self.sep();
+        self.emit_reg(rc, a);
+        self.sep();
+        self.emit_reg(rc, b);
+        self.sep();
+        self.emit_reg(regs.PRED, p);
+        self.end();
+    }
+
+    pub fn pred3(&mut self, mn: &str, d: u32, a: u32, b: u32) {
+        self.op(mn);
+        self.emit_reg(regs.PRED, d);
+        self.sep();
+        self.emit_reg(regs.PRED, a);
+        if b != NONE {
+            self.sep();
+            self.emit_reg(regs.PRED, b);
+        }
+        self.end();
+    }
+
+    pub fn convert(&mut self, mn: &str, dc: vtypes.Cls, sc: vtypes.Cls, two: bool, rc: u8, d: u32, src: u8, sn: u32) {
+        self.op(mn);
+        if two {
+            push_arith(&mut self.out, dc);
+            push_arith(&mut self.out, sc);
+        } else {
+            bytes.push_str(&mut self.out, regs.reg_type(rc));
+        }
+        self.out.push(32);
+        self.emit_reg(rc, d);
+        self.sep();
+        self.emit_reg(src, sn);
+        self.end();
+    }
+
+    pub fn widen_index_to_u64(&mut self, idx_o: usize) -> u32 {
+        let it = self.oty(idx_o);
+        let mut ic = vtypes.Cls.{ k: vtypes.K_INT, bits: 64, signed: false, fmt: 0 };
+        let mut irc = regs.B64;
+        if it != NONE {
+            ic = vtypes.classify(self.m, it);
+            irc = regs.class_of(self.m, it);
+        }
+        let ir = self.reg_of(idx_o, ic, irc);
+        if irc == regs.B64 { return ir; }
+        let t = self.r.fresh(regs.B64);
+        self.op("cvt.u64");
+        push_arith(&mut self.out, ic);
+        self.out.push(32);
+        self.emit_reg(regs.B64, t);
+        self.sep();
+        self.emit_reg(irc, ir);
+        self.end();
+        return t;
+    }
+
+    pub fn emit_cvta_to(&mut self, space: &str, ptr_reg: u32) -> u32 {
+        let r = self.r.fresh(regs.B64);
+        self.op("cvta.to.");
+        bytes.push_str(&mut self.out, space);
+        bytes.push_str(&mut self.out, ".u64 ");
+        self.emit_reg(regs.B64, r);
+        self.sep();
+        self.emit_reg(regs.B64, ptr_reg);
+        self.end();
+        return r;
+    }
+
+    pub fn emit_isspacep_bra(&mut self, space: &str, ptr_reg: u32, label_prefix: &str, id: usize) {
+        let p = self.r.fresh(regs.PRED);
+        self.op("isspacep.");
+        bytes.push_str(&mut self.out, space);
+        self.out.push(32);
+        self.emit_reg(regs.PRED, p);
+        self.sep();
+        self.emit_reg(regs.B64, ptr_reg);
+        self.end();
+        self.out.push(9);
+        self.out.push(64);
+        self.emit_reg(regs.PRED, p);
+        bytes.push_str(&mut self.out, " bra ");
+        bytes.push_str(&mut self.out, label_prefix);
+        bytes.push_u64(&mut self.out, id as u64);
+        self.end();
+    }
+
+    pub fn emit_space_bra(&mut self, prefix: &str, id: usize) {
+        self.op("bra ");
+        bytes.push_str(&mut self.out, prefix);
+        bytes.push_u64(&mut self.out, id as u64);
+        self.end();
+    }
+
+    pub fn emit_space_label(&mut self, prefix: &str, id: usize) {
+        bytes.push_str(&mut self.out, prefix);
+        bytes.push_u64(&mut self.out, id as u64);
+        bytes.push_str(&mut self.out, ":\n");
+    }
+
+    pub fn ld_space(&mut self, sp_suffix: &str, c: vtypes.Cls, rc: u8, d: u32, ptr_reg: u32, off: u64) {
+        if rc == regs.PRED {
+            let t = self.r.fresh(regs.B16);
+            self.op("ld");
+            bytes.push_str(&mut self.out, sp_suffix);
+            bytes.push_str(&mut self.out, ".u8 ");
+            self.emit_reg(regs.B16, t);
+            self.sep();
+            self.emit_ptr_off(ptr_reg, off);
+            self.end();
+            self.op("setp.ne.u16 ");
+            self.emit_reg(regs.PRED, d);
+            self.sep();
+            self.emit_reg(regs.B16, t);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+            return;
+        }
+        self.op("ld");
+        bytes.push_str(&mut self.out, sp_suffix);
+        push_mem(&mut self.out, c);
+        self.out.push(32);
+        self.emit_reg(rc, d);
+        self.sep();
+        self.emit_ptr_off(ptr_reg, off);
+        self.end();
+    }
+
+    pub fn st_space(&mut self, sp_suffix: &str, c: vtypes.Cls, ptr_reg: u32, off: u64, src_rc: u8, v: u32) {
+        self.op("st");
+        bytes.push_str(&mut self.out, sp_suffix);
+        push_mem(&mut self.out, c);
+        self.out.push(32);
+        self.emit_ptr_off(ptr_reg, off);
+        self.sep();
+        self.emit_reg(src_rc, v);
+        self.end();
+    }
+
+    pub fn load_from_ptr(&mut self, sp: u8, c: vtypes.Cls, rc: u8, d: u32, ptr_reg: u32, off: u64) {
+        if sp == SP_CONST {
+            let r_con = self.emit_cvta_to("const", ptr_reg);
+            self.ld_space(".const", c, rc, d, r_con, off);
+            return;
+        }
+        if !self.has_mixed || (!self.is_program && sp == SP_GLOBAL) || sp == SP_SHARED || (!self.is_program && sp == SP_NONE) {
+            self.ld_space(space_suffix(sp), c, rc, d, ptr_reg, off);
+            return;
+        }
+        if sp == SP_GLOBAL || sp == SP_NONE {
+            let r_glo = self.emit_cvta_to("global", ptr_reg);
+            self.ld_space(".global", c, rc, d, r_glo, off);
+            return;
+        }
+        if sp == SP_LOCAL {
+            let r_loc = self.emit_cvta_to("local", ptr_reg);
+            self.ld_space(".local", c, rc, d, r_loc, off);
+            return;
+        }
+        let id = self.out.len();
+        let has_loc = (sp & SP_LOCAL) != 0;
+        let has_shr = (sp & SP_SHARED) != 0;
+        let has_con = (sp & SP_CONST) != 0;
+        if has_loc { self.emit_isspacep_bra("local", ptr_reg, "$L__LDL_", id); }
+        if has_shr { self.emit_isspacep_bra("shared", ptr_reg, "$L__LDS_", id); }
+        if has_con { self.emit_isspacep_bra("const", ptr_reg, "$L__LDC_", id); }
+        let r_glo = self.emit_cvta_to("global", ptr_reg);
+        self.ld_space(".global", c, rc, d, r_glo, off);
+        self.emit_space_bra("$L__LDD_", id);
+        if has_loc {
+            self.emit_space_label("$L__LDL_", id);
+            let r_loc = self.emit_cvta_to("local", ptr_reg);
+            self.ld_space(".local", c, rc, d, r_loc, off);
+            if has_shr || has_con { self.emit_space_bra("$L__LDD_", id); }
+        }
+        if has_shr {
+            self.emit_space_label("$L__LDS_", id);
+            let r_shr = self.emit_cvta_to("shared", ptr_reg);
+            self.ld_space(".shared", c, rc, d, r_shr, off);
+            if has_con { self.emit_space_bra("$L__LDD_", id); }
+        }
+        if has_con {
+            self.emit_space_label("$L__LDC_", id);
+            let r_con = self.emit_cvta_to("const", ptr_reg);
+            self.ld_space(".const", c, rc, d, r_con, off);
+        }
+        self.emit_space_label("$L__LDD_", id);
+    }
+
+    pub fn store_to_ptr(&mut self, sp: u8, c: vtypes.Cls, ptr_reg: u32, off: u64, src_rc: u8, v: u32) {
+        if !self.has_mixed || (!self.is_program && sp == SP_GLOBAL) || sp == SP_SHARED || (!self.is_program && sp == SP_NONE) {
+            self.st_space(space_suffix(sp), c, ptr_reg, off, src_rc, v);
+            return;
+        }
+        if sp == SP_GLOBAL || sp == SP_NONE {
+            let r_glo = self.emit_cvta_to("global", ptr_reg);
+            self.st_space(".global", c, r_glo, off, src_rc, v);
+            return;
+        }
+        if sp == SP_LOCAL {
+            let r_loc = self.emit_cvta_to("local", ptr_reg);
+            self.st_space(".local", c, r_loc, off, src_rc, v);
+            return;
+        }
+        let id = self.out.len();
+        let has_loc = (sp & SP_LOCAL) != 0;
+        let has_shr = (sp & SP_SHARED) != 0;
+        if has_loc { self.emit_isspacep_bra("local", ptr_reg, "$L__STL_", id); }
+        if has_shr { self.emit_isspacep_bra("shared", ptr_reg, "$L__STS_", id); }
+        let r_glo = self.emit_cvta_to("global", ptr_reg);
+        self.st_space(".global", c, r_glo, off, src_rc, v);
+        self.emit_space_bra("$L__STD_", id);
+        if has_loc {
+            self.emit_space_label("$L__STL_", id);
+            let r_loc = self.emit_cvta_to("local", ptr_reg);
+            self.st_space(".local", c, r_loc, off, src_rc, v);
+            if has_shr { self.emit_space_bra("$L__STD_", id); }
+        }
+        if has_shr {
+            self.emit_space_label("$L__STS_", id);
+            let r_shr = self.emit_cvta_to("shared", ptr_reg);
+            self.st_space(".shared", c, r_shr, off, src_rc, v);
+        }
+        self.emit_space_label("$L__STD_", id);
+    }
+
+    pub fn float_neg_reg(&mut self, rc: u8, d: u32, src: u32) {
+        let wide = rc == regs.F64;
+        let br = if wide then regs.B64 else regs.B32;
+        let t = self.r.fresh(br);
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(br, t);
+        self.sep();
+        self.emit_reg(rc, src);
+        self.end();
+        self.op(if wide then "xor.b64 " else "xor.b32 ");
+        self.emit_reg(br, t);
+        self.sep();
+        self.emit_reg(br, t);
+        bytes.push_str(&mut self.out, if wide then ", 0x8000000000000000" else ", 0x80000000");
+        self.end();
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(rc, d);
+        self.sep();
+        self.emit_reg(br, t);
+        self.end();
+    }
+
+    pub fn float_abs_reg(&mut self, rc: u8, d: u32, src: u32) {
+        let wide = rc == regs.F64;
+        let br = if wide then regs.B64 else regs.B32;
+        let t = self.r.fresh(br);
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(br, t);
+        self.sep();
+        self.emit_reg(rc, src);
+        self.end();
+        self.op(if wide then "and.b64 " else "and.b32 ");
+        self.emit_reg(br, t);
+        self.sep();
+        self.emit_reg(br, t);
+        bytes.push_str(&mut self.out, if wide then ", 0x7fffffffffffffff" else ", 0x7fffffff");
+        self.end();
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(rc, d);
+        self.sep();
+        self.emit_reg(br, t);
+        self.end();
+    }
+
+    pub fn float_copysign_regs(&mut self, rc: u8, d: u32, sa: u32, sb: u32) {
+        let wide = rc == regs.F64;
+        let br = if wide then regs.B64 else regs.B32;
+        let ta = self.r.fresh(br);
+        let tb = self.r.fresh(br);
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(br, ta);
+        self.sep();
+        self.emit_reg(rc, sa);
+        self.end();
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(br, tb);
+        self.sep();
+        self.emit_reg(rc, sb);
+        self.end();
+        self.op(if wide then "and.b64 " else "and.b32 ");
+        self.emit_reg(br, ta);
+        self.sep();
+        self.emit_reg(br, ta);
+        bytes.push_str(&mut self.out, if wide then ", 0x7fffffffffffffff" else ", 0x7fffffff");
+        self.end();
+        self.op(if wide then "and.b64 " else "and.b32 ");
+        self.emit_reg(br, tb);
+        self.sep();
+        self.emit_reg(br, tb);
+        bytes.push_str(&mut self.out, if wide then ", 0x8000000000000000" else ", 0x80000000");
+        self.end();
+        self.op(if wide then "or.b64 " else "or.b32 ");
+        self.emit_reg(br, ta);
+        self.sep();
+        self.emit_reg(br, ta);
+        self.sep();
+        self.emit_reg(br, tb);
+        self.end();
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(rc, d);
+        self.sep();
+        self.emit_reg(br, ta);
+        self.end();
+    }
+
+    pub fn float_minmax_regs(&mut self, is_min: bool, is_num: bool, c: vtypes.Cls, rc: u8, d: u32, sa: u32, sb: u32) {
+        let wide = rc == regs.F64;
+        let br = if wide then regs.B64 else regs.B32;
+        let ta = self.r.fresh(br);
+        let tb = self.r.fresh(br);
+        let t_zero = self.r.fresh(rc);
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(br, ta);
+        self.sep();
+        self.emit_reg(rc, sa);
+        self.end();
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(br, tb);
+        self.sep();
+        self.emit_reg(rc, sb);
+        self.end();
+        self.op(if is_min then (if wide then "or.b64 " else "or.b32 ") else (if wide then "and.b64 " else "and.b32 "));
+        self.emit_reg(br, ta);
+        self.sep();
+        self.emit_reg(br, ta);
+        self.sep();
+        self.emit_reg(br, tb);
+        self.end();
+        self.op(if wide then "mov.b64 " else "mov.b32 ");
+        self.emit_reg(rc, t_zero);
+        self.sep();
+        self.emit_reg(br, ta);
+        self.end();
+
+        let p_lt = self.r.fresh(regs.PRED);
+        let p_gt = self.r.fresh(regs.PRED);
+        self.ptx_setp("setp.lt", c, rc, p_lt, sa, sb);
+        self.ptx_setp("setp.gt", c, rc, p_gt, sa, sb);
+        let t_ord = self.r.fresh(rc);
+        if is_min {
+            self.ptx_selp(rc, t_ord, sa, t_zero, p_lt);
+            self.ptx_selp(rc, t_ord, sb, t_ord, p_gt);
+        } else {
+            self.ptx_selp(rc, t_ord, sb, t_zero, p_lt);
+            self.ptx_selp(rc, t_ord, sa, t_ord, p_gt);
+        }
+
+        let p_na = self.r.fresh(regs.PRED);
+        let p_nb = self.r.fresh(regs.PRED);
+        self.ptx_setp("setp.neu", c, rc, p_na, sa, sa);
+        self.ptx_setp("setp.neu", c, rc, p_nb, sb, sb);
+        let nan_q = self.r.fresh(rc);
+        self.op("add.rn");
+        push_arith(&mut self.out, c);
+        self.out.push(32);
+        self.emit_reg(rc, nan_q);
+        self.sep();
+        self.emit_reg(rc, sa);
+        self.sep();
+        self.emit_reg(rc, sb);
+        self.end();
+
+        if !is_num {
+            let p_unord = self.r.fresh(regs.PRED);
+            self.pred3("or.pred ", p_unord, p_na, p_nb);
+            self.ptx_selp(rc, d, nan_q, t_ord, p_unord);
+            return;
+        }
+        let p_both = self.r.fresh(regs.PRED);
+        self.pred3("and.pred ", p_both, p_na, p_nb);
+        let t1 = self.r.fresh(rc);
+        let t2 = self.r.fresh(rc);
+        self.ptx_selp(rc, t1, sb, t_ord, p_na);
+        self.ptx_selp(rc, t2, sa, t1, p_nb);
+        self.ptx_selp(rc, d, nan_q, t2, p_both);
+    }
+
+    pub fn sat_arith_regs(&mut self, kind: u8, c: vtypes.Cls, rc: u8, d: u32, ar: u32, br: u32) {
+        let bt = regs.reg_type(rc);
+        let is_add = kind == 0;
+        let is_sub = kind == 1;
+        if c.bits == 8 {
+            let mn = if is_add then "add" else if is_sub then "sub" else "mul.lo";
+            self.op(mn);
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(rc, d);
+            self.sep();
+            self.emit_reg(rc, ar);
+            self.sep();
+            self.emit_reg(rc, br);
+            self.end();
+            if !c.signed && is_sub {
+                let p = self.r.fresh(regs.PRED);
+                self.op("setp.lt.u16 ");
+                self.emit_reg(regs.PRED, p);
+                self.sep();
+                self.emit_reg(rc, ar);
+                self.sep();
+                self.emit_reg(rc, br);
+                self.end();
+                self.op("selp.b16 ");
+                self.emit_reg(rc, d);
+                bytes.push_str(&mut self.out, ", 0, ");
+                self.emit_reg(rc, d);
+                self.sep();
+                self.emit_reg(regs.PRED, p);
+                self.end();
+                return;
+            }
+            if !c.signed {
+                self.op("min.u16 ");
+                self.emit_reg(rc, d);
+                self.sep();
+                self.emit_reg(rc, d);
+                bytes.push_str(&mut self.out, ", 255");
+                self.end();
+                return;
+            }
+            self.op("min.s16 ");
+            self.emit_reg(rc, d);
+            self.sep();
+            self.emit_reg(rc, d);
+            bytes.push_str(&mut self.out, ", 127");
+            self.end();
+            self.op("max.s16 ");
+            self.emit_reg(rc, d);
+            self.sep();
+            self.emit_reg(rc, d);
+            bytes.push_str(&mut self.out, ", -128");
+            self.end();
+            return;
+        }
+        let max_u: u64 = if c.bits == 64 then 0xffff_ffff_ffff_ffff else (1u64 << (c.bits as u64)) - 1;
+        if !c.signed {
+            if is_add {
+                self.op("add");
+                push_arith(&mut self.out, c);
+                self.out.push(32);
+                self.emit_reg(rc, d);
+                self.sep();
+                self.emit_reg(rc, ar);
+                self.sep();
+                self.emit_reg(rc, br);
+                self.end();
+                let p = self.r.fresh(regs.PRED);
+                self.op("setp.lt");
+                push_arith(&mut self.out, c);
+                self.out.push(32);
+                self.emit_reg(regs.PRED, p);
+                self.sep();
+                self.emit_reg(rc, d);
+                self.sep();
+                self.emit_reg(rc, ar);
+                self.end();
+                self.op("selp");
+                bytes.push_str(&mut self.out, bt);
+                self.out.push(32);
+                self.emit_reg(rc, d);
+                self.sep();
+                push_int(&mut self.out, c, max_u);
+                self.sep();
+                self.emit_reg(rc, d);
+                self.sep();
+                self.emit_reg(regs.PRED, p);
+                self.end();
+                return;
+            }
+            if is_sub {
+                let p = self.r.fresh(regs.PRED);
+                self.op("setp.lt");
+                push_arith(&mut self.out, c);
+                self.out.push(32);
+                self.emit_reg(regs.PRED, p);
+                self.sep();
+                self.emit_reg(rc, ar);
+                self.sep();
+                self.emit_reg(rc, br);
+                self.end();
+                self.op("sub");
+                push_arith(&mut self.out, c);
+                self.out.push(32);
+                self.emit_reg(rc, d);
+                self.sep();
+                self.emit_reg(rc, ar);
+                self.sep();
+                self.emit_reg(rc, br);
+                self.end();
+                self.op("selp");
+                bytes.push_str(&mut self.out, bt);
+                self.out.push(32);
+                self.emit_reg(rc, d);
+                bytes.push_str(&mut self.out, ", 0, ");
+                self.emit_reg(rc, d);
+                self.sep();
+                self.emit_reg(regs.PRED, p);
+                self.end();
+                return;
+            }
+            self.op("mul.lo");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(rc, d);
+            self.sep();
+            self.emit_reg(rc, ar);
+            self.sep();
+            self.emit_reg(rc, br);
+            self.end();
+            let hi = self.r.fresh(rc);
+            self.op("mul.hi");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(rc, hi);
+            self.sep();
+            self.emit_reg(rc, ar);
+            self.sep();
+            self.emit_reg(rc, br);
+            self.end();
+            let p = self.r.fresh(regs.PRED);
+            self.op("setp.ne");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(regs.PRED, p);
+            self.sep();
+            self.emit_reg(rc, hi);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+            self.op("selp");
+            bytes.push_str(&mut self.out, bt);
+            self.out.push(32);
+            self.emit_reg(rc, d);
+            self.sep();
+            push_int(&mut self.out, c, max_u);
+            self.sep();
+            self.emit_reg(rc, d);
+            self.sep();
+            self.emit_reg(regs.PRED, p);
+            self.end();
+            return;
+        }
+        let half = 1u64 << ((c.bits - 1) as u64);
+        let min_s = if c.bits == 64 then half else (1u64 << (c.bits as u64)) - half;
+        let max_s = half - 1;
+        let t1 = self.r.fresh(rc);
+        let t2 = self.r.fresh(rc);
+        let p_ov = self.r.fresh(regs.PRED);
+        let p_neg = self.r.fresh(regs.PRED);
+        if is_add || is_sub {
+            self.op(if is_sub then "sub" else "add");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(rc, d);
+            self.sep();
+            self.emit_reg(rc, ar);
+            self.sep();
+            self.emit_reg(rc, br);
+            self.end();
+            self.op("xor");
+            bytes.push_str(&mut self.out, bt);
+            self.out.push(32);
+            self.emit_reg(rc, t1);
+            self.sep();
+            self.emit_reg(rc, ar);
+            self.sep();
+            self.emit_reg(rc, if is_sub then br else d);
+            self.end();
+            self.op("xor");
+            bytes.push_str(&mut self.out, bt);
+            self.out.push(32);
+            self.emit_reg(rc, t2);
+            self.sep();
+            self.emit_reg(rc, if is_sub then ar else br);
+            self.sep();
+            self.emit_reg(rc, d);
+            self.end();
+            self.op("and");
+            bytes.push_str(&mut self.out, bt);
+            self.out.push(32);
+            self.emit_reg(rc, t1);
+            self.sep();
+            self.emit_reg(rc, t1);
+            self.sep();
+            self.emit_reg(rc, t2);
+            self.end();
+            self.op("setp.lt");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(regs.PRED, p_ov);
+            self.sep();
+            self.emit_reg(rc, t1);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+            self.op("setp.lt");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(regs.PRED, p_neg);
+            self.sep();
+            self.emit_reg(rc, ar);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+        } else {
+            self.op("mul.lo");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(rc, d);
+            self.sep();
+            self.emit_reg(rc, ar);
+            self.sep();
+            self.emit_reg(rc, br);
+            self.end();
+            self.op("mul.hi");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(rc, t1);
+            self.sep();
+            self.emit_reg(rc, ar);
+            self.sep();
+            self.emit_reg(rc, br);
+            self.end();
+            self.op("shr");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(rc, t2);
+            self.sep();
+            self.emit_reg(rc, d);
+            self.sep();
+            bytes.push_u32(&mut self.out, c.bits - 1);
+            self.end();
+            self.op("setp.ne");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(regs.PRED, p_ov);
+            self.sep();
+            self.emit_reg(rc, t1);
+            self.sep();
+            self.emit_reg(rc, t2);
+            self.end();
+            self.op("xor");
+            bytes.push_str(&mut self.out, bt);
+            self.out.push(32);
+            self.emit_reg(rc, t1);
+            self.sep();
+            self.emit_reg(rc, ar);
+            self.sep();
+            self.emit_reg(rc, br);
+            self.end();
+            self.op("setp.lt");
+            push_arith(&mut self.out, c);
+            self.out.push(32);
+            self.emit_reg(regs.PRED, p_neg);
+            self.sep();
+            self.emit_reg(rc, t1);
+            bytes.push_str(&mut self.out, ", 0");
+            self.end();
+        }
+        let sat = self.r.fresh(rc);
+        self.op("selp");
+        bytes.push_str(&mut self.out, bt);
+        self.out.push(32);
+        self.emit_reg(rc, sat);
+        self.sep();
+        push_int(&mut self.out, c, min_s);
+        self.sep();
+        push_int(&mut self.out, c, max_s);
+        self.sep();
+        self.emit_reg(regs.PRED, p_neg);
+        self.end();
+        self.ptx_selp(rc, d, sat, d, p_ov);
+    }
+
+    pub fn bitcount_reg(&mut self, op_kind: u8, c: vtypes.Cls, rc: u8, d: u32, sr: u32) {
+        if c.bits == 64 {
+            let out32 = self.r.fresh(regs.B32);
+            if op_kind == 0 {
+                self.op("popc.b64 ");
+                self.emit_reg(regs.B32, out32);
+                self.sep();
+                self.emit_reg(regs.B64, sr);
+                self.end();
+            } else if op_kind == 1 {
+                self.op("clz.b64 ");
+                self.emit_reg(regs.B32, out32);
+                self.sep();
+                self.emit_reg(regs.B64, sr);
+                self.end();
+            } else {
+                let rev = self.r.fresh(regs.B64);
+                self.op("brev.b64 ");
+                self.emit_reg(regs.B64, rev);
+                self.sep();
+                self.emit_reg(regs.B64, sr);
+                self.end();
+                self.op("clz.b64 ");
+                self.emit_reg(regs.B32, out32);
+                self.sep();
+                self.emit_reg(regs.B64, rev);
+                self.end();
+            }
+            self.op("cvt.u64.u32 ");
+            self.emit_reg(regs.B64, d);
+            self.sep();
+            self.emit_reg(regs.B32, out32);
+            self.end();
+            return;
+        }
+        if c.bits == 32 {
+            if op_kind == 0 {
+                self.op("popc.b32 ");
+                self.emit_reg(regs.B32, d);
+                self.sep();
+                self.emit_reg(regs.B32, sr);
+                self.end();
+            } else if op_kind == 1 {
+                self.op("clz.b32 ");
+                self.emit_reg(regs.B32, d);
+                self.sep();
+                self.emit_reg(regs.B32, sr);
+                self.end();
+            } else {
+                let rev = self.r.fresh(regs.B32);
+                self.op("brev.b32 ");
+                self.emit_reg(regs.B32, rev);
+                self.sep();
+                self.emit_reg(regs.B32, sr);
+                self.end();
+                self.op("clz.b32 ");
+                self.emit_reg(regs.B32, d);
+                self.sep();
+                self.emit_reg(regs.B32, rev);
+                self.end();
+            }
+            return;
+        }
+        let w32 = self.r.fresh(regs.B32);
+        self.op("cvt.u32.u16 ");
+        self.emit_reg(regs.B32, w32);
+        self.sep();
+        self.emit_reg(regs.B16, sr);
+        self.end();
+        if c.bits == 8 && op_kind != 2 {
+            self.op("and.b32 ");
+            self.emit_reg(regs.B32, w32);
+            self.sep();
+            self.emit_reg(regs.B32, w32);
+            bytes.push_str(&mut self.out, ", 255");
+            self.end();
+        }
+        let r32 = self.r.fresh(regs.B32);
+        if op_kind == 0 {
+            self.op("popc.b32 ");
+            self.emit_reg(regs.B32, r32);
+            self.sep();
+            self.emit_reg(regs.B32, w32);
+            self.end();
+        } else if op_kind == 1 {
+            self.op("clz.b32 ");
+            self.emit_reg(regs.B32, r32);
+            self.sep();
+            self.emit_reg(regs.B32, w32);
+            self.end();
+            self.op("sub.u32 ");
+            self.emit_reg(regs.B32, r32);
+            self.sep();
+            self.emit_reg(regs.B32, r32);
+            bytes.push_str(&mut self.out, if c.bits == 8 then ", 24" else ", 16");
+            self.end();
+        } else {
+            self.op("or.b32 ");
+            self.emit_reg(regs.B32, w32);
+            self.sep();
+            self.emit_reg(regs.B32, w32);
+            bytes.push_str(&mut self.out, if c.bits == 8 then ", 256" else ", 65536");
+            self.end();
+            self.op("brev.b32 ");
+            self.emit_reg(regs.B32, w32);
+            self.sep();
+            self.emit_reg(regs.B32, w32);
+            self.end();
+            self.op("clz.b32 ");
+            self.emit_reg(regs.B32, r32);
+            self.sep();
+            self.emit_reg(regs.B32, w32);
+            self.end();
+        }
+        self.op("cvt.u16.u32 ");
+        self.emit_reg(regs.B16, d);
+        self.sep();
+        self.emit_reg(regs.B32, r32);
+        self.end();
+    }
+}
+
+pub fn space_suffix(sp: u8) -> &str {
+    if sp == SP_LOCAL { return ".local"; }
+    if sp == SP_SHARED { return ".shared"; }
+    return ".global";
+}
+
+fn is_vec_mem_op(op: u16) -> bool {
+    let ops = [
+        ir_text_terminals.IR_T_VEC_DOT_LOAD,
+        ir_text_terminals.IR_T_VEC_DOT_STORE,
+        ir_text_terminals.IR_T_VEC_DOT_LOAD_ALIGNED,
+        ir_text_terminals.IR_T_VEC_DOT_STORE_ALIGNED,
+        ir_text_terminals.IR_T_VEC_DOT_STORE_STREAM,
+        ir_text_terminals.IR_T_VEC_DOT_LOAD_MASKED,
+        ir_text_terminals.IR_T_VEC_DOT_STORE_MASKED,
+        ir_text_terminals.IR_T_VEC_DOT_GATHER,
+        ir_text_terminals.IR_T_VEC_DOT_SCATTER,
+    ];
+    for j in 0..9usize {
+        if ops[j] == op { return true; }
+    }
+    return false;
 }
 
 fn is_non_global_slot_fn(path: &[u8]) -> bool {

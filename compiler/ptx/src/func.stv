@@ -121,11 +121,13 @@ fn emit_body(m: &model.Module, l: &layout.Layouts, f: usize, is_program: bool, f
         fail_sites: vec.Vec::<u32>.new(),
         fail_kinds: vec.Vec::<u32>.new(),
         val_sp: vec.Vec::<u8>.new(),
+        agg_sp: vec.Vec::<u8>.new(),
         ins_slot: vec.Vec::<u32>.new(),
         ins_in_frame: vec.Vec::<bool>.new(),
         ins_frame_off: vec.Vec::<u64>.new(),
         has_mixed: false,
         str_used: su_local,
+        walk: layout.MaskWalk.new(),
     };
     let bd = blocks.body(m, f);
     s.analyze_spaces();
