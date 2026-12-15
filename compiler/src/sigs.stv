@@ -2810,21 +2810,41 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
     let mut done = col.filled(n, false);
     let mut al_order = vec.Vec::<u32>.new();
     let mut round = vec.Vec::<u32>.new();
+    let mut next = vec.Vec::<u32>.new();
+    let mut newly = vec.Vec::<u32>.new();
+    // a pending decl that is not ready waits in the list of the one decl it found not done; when
+    // that decl is done it looks again, so a round costs what its decls and their waiters cost
+    let mut wait_head = col.filled(n, NONE);
+    let mut wait_decl = vec.Vec::<u32>.new();
+    let mut wait_next = vec.Vec::<u32>.new();
     let mut seen = col.filled(n, 0u32);
     let mut typed = col.filled(n, false);
     let mut bad_view = col.filled(n, false);
     let mut stamp: u32 = 0;
     loop {
-        loop {
-            round.clear();
-            for j in 0..pend.len() {
-                let d = pend.as_slice()[j];
-                if done.as_slice()[d as usize] { continue; }
-                let ready = if sg.cx.is_const_ctor(d) then ctor_deps_done(&sg.cx, tree, ds, done.as_slice(), d) else deps_done(&sg.cx, ds, done.as_slice(), ds.item.as_slice()[d as usize]) && type_expr_deps_done(&sg.cx, tree, ds, done.as_slice(), d);
-                if ready { round.push(d); }
+        // a round holds the pending decls ready at its start, in declaration order: the decls of
+        // the last round that did not finish, and the waiters that now find nothing not done
+        round.clear();
+        wait_decl.clear();
+        wait_next.clear();
+        for d in 0..n {
+            wait_head.as_mut_slice()[d] = NONE;
+        }
+        for j in 0..pend.len() {
+            let d = pend.as_slice()[j];
+            if done.as_slice()[d as usize] { continue; }
+            let b = r3_blocker(&sg.cx, tree, ds, done.as_slice(), d);
+            if b == NONE {
+                round.push(d);
+            } else {
+                wait_decl.push(d);
+                wait_next.push(wait_head.as_slice()[b as usize]);
+                wait_head.as_mut_slice()[b as usize] = (wait_decl.len() - 1) as% u32;
             }
+        }
+        loop {
             if round.len() == 0 { break; }
-            let mut moved = false;
+            newly.clear();
             for j in 0..round.len() {
                 let d = round.as_slice()[j];
                 let h0 = sg.cx.hits;
@@ -2847,10 +2867,37 @@ fn build_round(fl: &files.FileList, md: &modules.Modules, ds: &decls.Decls, nm: 
                 if ok {
                     done.as_mut_slice()[d as usize] = true;
                     if ds.kind.as_slice()[d as usize] == decls.DK_TYPE_ALIAS { al_order.push(d); }
-                    moved = true;
+                    newly.push(d);
                 }
             }
-            if !moved { break; }
+            if newly.len() == 0 { break; }
+            next.clear();
+            for j in 0..round.len() {
+                let d = round.as_slice()[j];
+                if !done.as_slice()[d as usize] { next.push(d); }
+            }
+            for j in 0..newly.len() {
+                let x = newly.as_slice()[j] as usize;
+                let mut w = wait_head.as_slice()[x];
+                wait_head.as_mut_slice()[x] = NONE;
+                while w != NONE {
+                    let wn = wait_next.as_slice()[w as usize];
+                    let d = wait_decl.as_slice()[w as usize];
+                    let b = r3_blocker(&sg.cx, tree, ds, done.as_slice(), d);
+                    if b == NONE {
+                        next.push(d);
+                    } else {
+                        wait_next.as_mut_slice()[w as usize] = wait_head.as_slice()[b as usize];
+                        wait_head.as_mut_slice()[b as usize] = w;
+                    }
+                    w = wn;
+                }
+            }
+            let perm = sort.sort_perm(next.as_slice());
+            round.clear();
+            for j in 0..perm.len() {
+                round.push(next.as_slice()[perm.as_slice()[j] as usize]);
+            }
         }
         // resolve non-cyclic aliases that only discard cyclic alias operands before `left`
         // consts are frozen so dependent consts/statics still see their types in the main loop
@@ -3165,17 +3212,17 @@ fn syntactic(sg: &mut Sigs, tree: &ast.Ast, t: &lex.Tokens, nm: &intern.Interned
     }
 }
 
-// Whether every alias and const that item it's uses name is done.
-fn deps_done(cx: &consteval.Cx, ds: &decls.Decls, done: &[bool], it: u32) -> bool {
+// The first alias or const that item it's uses name and that is not done, or NONE.
+fn deps_blocker(cx: &consteval.Cx, ds: &decls.Decls, done: &[bool], it: u32) -> u32 {
     let lo = search.lower_bound(cx.uses.key.as_slice(), search.pair(it, 0));
     let hi = search.lower_bound(cx.uses.key.as_slice(), search.pair(it + 1, 0));
     for k in lo..hi {
         if cx.uses.tag.as_slice()[k] != resolve.TAG_DECL { continue; }
         let d = cx.uses.target.as_slice()[k] as usize;
         let dk = ds.kind.as_slice()[d];
-        if (dk == decls.DK_TYPE_ALIAS || dk == decls.DK_CONST) && !done[d] { return false; }
+        if (dk == decls.DK_TYPE_ALIAS || dk == decls.DK_CONST) && !done[d] { return d as% u32; }
     }
-    return true;
+    return NONE;
 }
 
 fn is_ref_str(tab: &types.Table, ty: u32) -> bool {
@@ -3623,10 +3670,10 @@ pub fn enum_variant_pos(ds: &decls.Decls, nm: &intern.Interned, e: u32, name: &s
     return ds.index.as_slice()[ds.mem_decl.as_slice()[j] as usize];
 }
 
-fn type_expr_deps_done(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done: &[bool], d: u32) -> bool {
+fn type_expr_blocker(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done: &[bool], d: u32) -> u32 {
     let it = ds.item.as_slice()[d as usize];
     let dn = ds.node.as_slice()[d as usize];
-    if it == NONE || dn == NONE { return true; }
+    if it == NONE || dn == NONE { return NONE; }
     let base = tree.item_node.as_slice()[it as usize] as usize;
     let hi = base + dn as usize;
     let lo = hi - tree.size.as_slice()[hi] as usize;
@@ -3642,7 +3689,8 @@ fn type_expr_deps_done(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done
         }
         if consteval.is_expr_kind(kind(tree, r)) {
             let rlo = r - tree.size.as_slice()[r] as usize;
-            if !range_deps_done(cx, ds, done, it, (rlo - base) as% u32, (r - base) as% u32, true) { return false; }
+            let b = range_deps_blocker(cx, ds, done, it, (rlo - base) as% u32, (r - base) as% u32, true);
+            if b != NONE { return b; }
             if rlo == 0 || rlo <= lo { break; }
             r = rlo - 1;
             continue;
@@ -3650,47 +3698,58 @@ fn type_expr_deps_done(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done
         if r == 0 || r == lo { break; }
         r = r - 1;
     }
-    return true;
+    return NONE;
 }
 
-fn ctor_deps_done(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done: &[bool], d: u32) -> bool {
+fn ctor_blocker(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done: &[bool], d: u32) -> u32 {
     let it = ds.item.as_slice()[d as usize];
     let dn = ds.node.as_slice()[d as usize];
-    if it == NONE || dn == NONE { return true; }
+    if it == NONE || dn == NONE { return NONE; }
     let base = tree.item_node.as_slice()[it as usize] as usize;
     let hi_n = dn as usize;
     let lo_n = hi_n - tree.size.as_slice()[base + hi_n] as usize;
-    if !range_deps_done(cx, ds, done, it, lo_n as% u32, hi_n as% u32, true) { return false; }
+    let b = range_deps_blocker(cx, ds, done, it, lo_n as% u32, hi_n as% u32, true);
+    if b != NONE { return b; }
     let p = ds.parent.as_slice()[d as usize];
     if p != NONE && ds.kind.as_slice()[p as usize] == decls.DK_IMPL {
         let sn = ds.impl_self_ty.as_slice()[p as usize];
         if sn != NONE {
             let shi = sn as usize;
             let slo = shi - tree.size.as_slice()[base + shi] as usize;
-            if !range_deps_done(cx, ds, done, it, slo as% u32, shi as% u32, true) { return false; }
+            return range_deps_blocker(cx, ds, done, it, slo as% u32, shi as% u32, true);
         }
     }
-    return true;
+    return NONE;
 }
 
-fn range_deps_done(cx: &consteval.Cx, ds: &decls.Decls, done: &[bool], it: u32, lo_n: u32, hi_n: u32, check_adts: bool) -> bool {
+// The first decl that a use in item it's node range lo_n..=hi_n waits on (an alias, a const,
+// and with check_adts an ADT, a variant's enum, or a const constructor not done), or NONE.
+fn range_deps_blocker(cx: &consteval.Cx, ds: &decls.Decls, done: &[bool], it: u32, lo_n: u32, hi_n: u32, check_adts: bool) -> u32 {
     let lo = search.lower_bound(cx.uses.key.as_slice(), search.pair(it, lo_n));
     let hi = search.upper_bound(cx.uses.key.as_slice(), search.pair(it, hi_n));
     for k in lo..hi {
         if cx.uses.tag.as_slice()[k] != resolve.TAG_DECL { continue; }
         let u = cx.uses.target.as_slice()[k] as usize;
         let dk = ds.kind.as_slice()[u];
-        if (dk == decls.DK_TYPE_ALIAS || dk == decls.DK_CONST) && !done[u] { return false; }
+        if (dk == decls.DK_TYPE_ALIAS || dk == decls.DK_CONST) && !done[u] { return u as% u32; }
         if check_adts {
-            if (dk == decls.DK_STRUCT || dk == decls.DK_ENUM) && !done[u] { return false; }
+            if (dk == decls.DK_STRUCT || dk == decls.DK_ENUM) && !done[u] { return u as% u32; }
             if dk == decls.DK_VARIANT {
                 let par = ds.parent.as_slice()[u];
-                if par != NONE && !done[par as usize] { return false; }
+                if par != NONE && !done[par as usize] { return par; }
             }
-            if cx.is_const_ctor(u as% u32) && !done[u] { return false; }
+            if cx.is_const_ctor(u as% u32) && !done[u] { return u as% u32; }
         }
     }
-    return true;
+    return NONE;
+}
+
+// The decl that pending decl d waits on before its signature can be built, or NONE when ready.
+fn r3_blocker(cx: &consteval.Cx, tree: &ast.Ast, ds: &decls.Decls, done: &[bool], d: u32) -> u32 {
+    if cx.is_const_ctor(d) { return ctor_blocker(cx, tree, ds, done, d); }
+    let b = deps_blocker(cx, ds, done, ds.item.as_slice()[d as usize]);
+    if b != NONE { return b; }
+    return type_expr_blocker(cx, tree, ds, done, d);
 }
 
 fn ctor_sig_now(sg: &mut Sigs, lw: &mut Lw, ds: &decls.Decls, nm: &intern.Interned, set: &source.SourceSet, t: &lex.Tokens, cut: &items.Items, tree: &ast.Ast, d: u32) {

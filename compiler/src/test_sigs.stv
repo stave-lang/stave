@@ -486,3 +486,35 @@ test fn alias_dag_site_dedup_and_budget_guard() {
     debug.assert(!d22.bad.get(), "valid diagnostic rows for over-budget discarded-param DAG");
     debug.assert(over22 == holds.OVER_SIGS && d22.len() >= 1 && d22.code.as_slice()[0] == 902, "L22 discarded-param DAG hits E0902 without NONE span panic");
 }
+
+fn push_decl(src: &mut vec.Vec<u8>, head: &str, k: u32, mid: &str, j: u32, end: &str) {
+    src.extend_from_slice(mem.str_bytes(head));
+    text.push_u32(src, k);
+    src.extend_from_slice(mem.str_bytes(mid));
+    if j != NONE { text.push_u32(src, j); }
+    src.extend_from_slice(mem.str_bytes(end));
+}
+
+// Chains declared against their dependency order: each decl waits on the one after it, so every
+// round finishes one link. Values, alias targets, and array lengths still settle, and a cycle
+// at the end of a chain leaves the whole chain without a value.
+test fn reverse_dependency_chains_settle() {
+    let n: u32 = 3000;
+    let mut src = vec.Vec::<u8>.new();
+    for k in 0..n - 1 {
+        push_decl(&mut src, "const C", k, ": usize = C", k + 1, " + 1;\n");
+        push_decl(&mut src, "type A", k, " = A", k + 1, ";\n");
+    }
+    push_decl(&mut src, "const C", n - 1, ": usize = 1;\n", NONE, "");
+    push_decl(&mut src, "type A", n - 1, " = [u8; C", n - 2, "];\n");
+    src.extend_from_slice(mem.str_bytes("const LEN: usize = size_of::<A0>();\nstruct S { a: [u16; C0] }\nconst SS: usize = size_of::<S>();\n"));
+    for k in 0..499u32 {
+        push_decl(&mut src, "const D", k, ": usize = D", k + 1, " + 1;\n");
+    }
+    src.extend_from_slice(mem.str_bytes("const D499: usize = D0;\nfn main() -> i32 { return 0; }\n"));
+    let (o, sg) = build(text.string_of(src.as_slice()).as_str());
+    debug.assert(sg.cx.skip == consteval.CV_NONE, "nothing undecided");
+    debug.assert(value_is(&o, &sg, "C0", false, 3000) && value_is(&o, &sg, "C2999", false, 1), "a reverse const chain has every value");
+    debug.assert(value_is(&o, &sg, "LEN", false, 2) && value_is(&o, &sg, "SS", false, 6000), "a reverse alias chain and a struct reach the chain's values");
+    debug.assert(fails(&o, &sg, "D0") && fails(&o, &sg, "D250") && fails(&o, &sg, "D499"), "a chain that ends in a cycle has no value");
+}
